@@ -4,6 +4,7 @@
 # LIBXML2_INCLUDE_DIR
 # LIBXML2_LIBRARY
 # LIBXML2_STATIC_LIBRARY
+# LIBXML2_STATIC_DEPS
 # LibXml2_FOUND
 #
 # Additionally, the following import targets will be defined:
@@ -75,13 +76,15 @@ find_package_handle_standard_args(LibXml2
 )
 
 if(LibXml2_FOUND)
-  # Static libraries need their transitive dependencies for linking.
-  set(LIBXML2_STATIC_DEPS)
-  foreach(lib IN LISTS PC_LIBXML_STATIC_LIBRARIES)
-    if(NOT lib STREQUAL "xml2")
-      list(APPEND LIBXML2_STATIC_DEPS ${lib})
-    endif()
-  endforeach()
+  # Static libraries need their transitive dependencies for linking. Keep any
+  # user-provided LIBXML2_STATIC_DEPS.
+  if(NOT LIBXML2_STATIC_DEPS)
+    foreach(lib IN LISTS PC_LIBXML_STATIC_LIBRARIES)
+      if(NOT lib STREQUAL "xml2")
+        list(APPEND LIBXML2_STATIC_DEPS ${lib})
+      endif()
+    endforeach()
+  endif()
 
   if(NOT TARGET LibXml2::LibXml2)
     add_library(LibXml2::LibXml2 UNKNOWN IMPORTED)
