@@ -92,7 +92,8 @@ bool MipsFrameLowering::hasFPImpl(const MachineFunction &MF) const {
   // frame objects from FP instead.
   return MF.disableFramePointerElim() || MFI.hasVarSizedObjects() ||
          MFI.isFrameAddressTaken() || TRI->hasStackRealignment(MF) ||
-         (MFI.isMaxCallFrameSizeComputed() && !hasReservedCallFrame(MF));
+         (MFI.isMaxCallFrameSizeComputed() && !hasReservedCallFrame(MF)) ||
+         (MF.hasEHFunclets() && STI.getTargetTriple().isOSWindows());
 }
 
 bool MipsFrameLowering::hasBP(const MachineFunction &MF) const {
