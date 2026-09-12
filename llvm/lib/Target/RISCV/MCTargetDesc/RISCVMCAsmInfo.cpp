@@ -13,8 +13,10 @@
 #include "RISCVMCAsmInfo.h"
 #include "llvm/BinaryFormat/Dwarf.h"
 #include "llvm/BinaryFormat/ELF.h"
+#include "llvm/MC/MCAssembler.h"
 #include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCStreamer.h"
+#include "llvm/MC/MCValue.h"
 #include "llvm/TargetParser/Triple.h"
 using namespace llvm;
 
@@ -50,6 +52,23 @@ RISCVMCAsmInfo::RISCVMCAsmInfo(const Triple &TT, const MCTargetOptions &Options)
   SpecifierExprPrintFn = printSpecifierExpr;
 }
 
+RISCVMCAsmInfoCOFF::RISCVMCAsmInfoCOFF(const Triple &TT,
+                                       const MCTargetOptions &Options)
+    : MCAsmInfoGNUCOFF(Options) {
+  IsLittleEndian = TT.isLittleEndian();
+  CodePointerSize = CalleeSaveStackSlotSize = TT.isArch64Bit() ? 8 : 4;
+  InternalSymbolPrefix = ".L";
+  CommentString = "#";
+  AlignmentIsInBytes = false;
+  SupportsDebugInformation = true;
+  ExceptionsType = ExceptionHandling::WinEH;
+  WinEHEncodingType = WinEH::EncodingType::Itanium;
+  DwarfRegNumForCFI = false;
+
+  SpecifierExprPrintFn = printSpecifierExpr;
+  SpecifierExprEvaluateFn = [](const MCSpecifierExpr &, MCValue &,
+                               const MCAssembler *) { return false; };
+}
 RISCVMCAsmInfoDarwin::RISCVMCAsmInfoDarwin(const MCTargetOptions &Options)
     : MCAsmInfoDarwin(Options) {
   CodePointerSize = 4;

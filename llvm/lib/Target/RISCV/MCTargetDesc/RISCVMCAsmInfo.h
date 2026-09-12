@@ -14,16 +14,26 @@
 #define LLVM_LIB_TARGET_RISCV_MCTARGETDESC_RISCVMCASMINFO_H
 
 #include "llvm/MC/MCAsmInfoDarwin.h"
+#include "llvm/MC/MCAsmInfoCOFF.h"
 #include "llvm/MC/MCAsmInfoELF.h"
 #include "llvm/MC/MCFixup.h"
 
 namespace llvm {
 class Triple;
+class MCAssembler;
+class MCValue;
+class MCSpecifierExpr;
 
 class RISCVMCAsmInfo : public MCAsmInfoELF {
 public:
   explicit RISCVMCAsmInfo(const Triple &TargetTriple,
                           const MCTargetOptions &Options);
+};
+
+class RISCVMCAsmInfoCOFF : public MCAsmInfoGNUCOFF {
+public:
+  explicit RISCVMCAsmInfoCOFF(const Triple &TargetTriple,
+                              const MCTargetOptions &Options);
 };
 
 namespace RISCV {
