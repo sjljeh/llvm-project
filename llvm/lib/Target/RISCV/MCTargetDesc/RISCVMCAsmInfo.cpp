@@ -66,9 +66,8 @@ RISCVMCAsmInfoCOFF::RISCVMCAsmInfoCOFF(const Triple &TT,
   DwarfRegNumForCFI = false;
 
   SpecifierExprPrintFn = printSpecifierExpr;
-  SpecifierExprEvaluateFn = [](const MCSpecifierExpr &, MCValue &,
-                               const MCAssembler *) { return false; };
 }
+
 RISCVMCAsmInfoDarwin::RISCVMCAsmInfoDarwin(const MCTargetOptions &Options)
     : MCAsmInfoDarwin(Options) {
   CodePointerSize = 4;

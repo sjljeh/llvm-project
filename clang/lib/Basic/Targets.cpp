@@ -491,7 +491,8 @@ std::unique_ptr<TargetInfo> AllocateTarget(const llvm::Triple &Triple,
     switch (os) {
     case llvm::Triple::RTEMS:
       return std::make_unique<RTEMSTargetInfo<RISCV64TargetInfo>>(Triple, Opts);
-    // case llvm::Triple::Win32:
+    case llvm::Triple::Win32:
+      return std::make_unique<WindowsRISCV64TargetInfo>(Triple, Opts);
     case llvm::Triple::FreeBSD:
       return std::make_unique<FreeBSDTargetInfo<RISCV64TargetInfo>>(Triple,
                                                                     Opts);
