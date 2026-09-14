@@ -470,6 +470,8 @@ std::unique_ptr<TargetInfo> AllocateTarget(const llvm::Triple &Triple,
     switch (os) {
     case llvm::Triple::RTEMS:
       return std::make_unique<RTEMSTargetInfo<RISCV32TargetInfo>>(Triple, Opts);
+    case llvm::Triple::Win32:
+      return std::make_unique<WindowsRISCV32TargetInfo>(Triple, Opts);
     case llvm::Triple::NetBSD:
       return std::make_unique<NetBSDTargetInfo<RISCV32TargetInfo>>(Triple,
                                                                    Opts);
