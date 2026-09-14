@@ -36,6 +36,9 @@ public:
   StackOffset getFrameIndexReference(const MachineFunction &MF, int FI,
                                      Register &FrameReg) const override;
 
+  StackOffset getNonLocalFrameIndexReference(const MachineFunction &MF,
+                                             int FI) const override;
+
   void determineCalleeSaves(MachineFunction &MF, BitVector &SavedRegs,
                             RegScavenger *RS) const override;
 
@@ -89,8 +92,9 @@ public:
 
   void allocateStack(MachineBasicBlock &MBB, MachineBasicBlock::iterator MBBI,
                      MachineFunction &MF, uint64_t Offset,
-                     uint64_t RealStackSize, bool EmitCFI, bool NeedProbe,
-                     uint64_t ProbeSize, uint64_t FollowupSize, bool SpillsToSP,
+                     uint64_t RealStackSize, bool EmitCFI, bool EmitRVUW,
+                     bool NeedProbe, uint64_t ProbeSize, uint64_t FollowupSize,
+                     bool SpillsToSP,
                      MachineInstr::MIFlag Flag) const;
 
   uint64_t getStackThreshold() const override;
