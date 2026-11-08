@@ -25,6 +25,7 @@ constexpr EnumStringDef<MCAsmInfo::AtSpecifierKind> COFFAtSpecifierDefs[] = {
     {{"IMGREL"}, MCSymbolRefExpr::VK_COFF_IMGREL32},
 };
 constexpr auto COFFAtSpecifiers = BUILD_ENUM_STRINGS(COFFAtSpecifierDefs);
+
 static void printImpl(const MCAsmInfo &MAI, raw_ostream &OS,
                       const MCSpecifierExpr &Expr) {
   int64_t AbsVal;
@@ -178,11 +179,14 @@ MipsELFMCAsmInfo::MipsELFMCAsmInfo(const Triple &TheTriple,
   SpecifierExprEvaluateFn = evaluate;
 }
 
-MipsCOFFMCAsmInfo::MipsCOFFMCAsmInfo(const MCTargetOptions &Options)
+MipsCOFFMCAsmInfo::MipsCOFFMCAsmInfo(const Triple &TheTriple,
+                                     const MCTargetOptions &Options)
     : MCAsmInfoGNUCOFF(Options) {
   initializeAtSpecifiers(COFFAtSpecifiers);
   HasSingleParameterDotFile = true;
-  WinEHEncodingType = WinEH::EncodingType::MIPS;
+  WinEHEncodingType = TheTriple.usesNTRISCTableUnwind()
+                          ? WinEH::EncodingType::NTUW
+                          : WinEH::EncodingType::MIPS;
 
   InternalSymbolPrefix = ".L";
   AllowAtInName = true;

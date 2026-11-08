@@ -28,7 +28,7 @@ public:
 
 class MipsCOFFMCAsmInfo : public MCAsmInfoGNUCOFF {
 public:
-  explicit MipsCOFFMCAsmInfo(const MCTargetOptions &Options);
+  MipsCOFFMCAsmInfo(const Triple &TheTriple, const MCTargetOptions &Options);
 };
 
 namespace Mips {
