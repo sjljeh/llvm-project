@@ -29,6 +29,7 @@
 #include "llvm/CodeGen/TargetFrameLowering.h"
 #include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/DiagnosticInfo.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
 #include "llvm/TargetParser/Triple.h"
 
@@ -323,6 +324,11 @@ const uint32_t *AArch64RegisterInfo::getCustomEHPadPreservedMask(
     const MachineFunction &MF) const {
   if (MF.getSubtarget<AArch64Subtarget>().isTargetLinux())
     return CSR_AArch64_AAPCS_RegMask;
+
+  const Function &F = MF.getFunction();
+  if (F.hasPersonalityFn() &&
+      classifyEHPersonality(F.getPersonalityFn()) == EHPersonality::MSVC_TableSEH)
+    return getCallPreservedMask(MF, F.getCallingConv());
 
   return nullptr;
 }
