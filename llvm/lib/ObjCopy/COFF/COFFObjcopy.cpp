@@ -13,6 +13,7 @@
 #include "llvm/ObjCopy/COFF/COFFConfig.h"
 #include "llvm/ObjCopy/CommonConfig.h"
 
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Object/Binary.h"
 #include "llvm/Object/COFF.h"
@@ -167,6 +168,55 @@ static Error dumpSection(Object &O, StringRef SectionName, StringRef FileName) {
                            SectionName.str().c_str());
 }
 
+static void updateAddrsigSections(Object &Obj) {
+  if (Obj.IsPE)
+    return;
+
+  DenseSet<ssize_t> SectionsToRemove;
+  bool AllSymbolsRemoved = Obj.getSymbols().empty();
+
+  for (Section &Sec : Obj.getMutableSections()) {
+    if (!Sec.AddrsigSyms)
+      continue;
+
+    std::vector<AddrsigEntry> Updated;
+    Updated.reserve(Sec.AddrsigSyms->size());
+    bool DropSection = false;
+    for (const AddrsigEntry &Entry : *Sec.AddrsigSyms) {
+      if (Obj.findSymbol(Entry.SymbolId) != nullptr) {
+        Updated.push_back(Entry);
+        continue;
+      }
+      // If all symbols were stripped (e.g. --strip-all), clear the table
+      // rather than removing the section.
+      if (AllSymbolsRemoved)
+        continue;
+      // If the symbol was removed because its defining section was removed,
+      // omitting it from the address-significance table is safe.
+      if (Entry.TargetSectionId > 0 &&
+          Obj.findSection(Entry.TargetSectionId) == nullptr)
+        continue;
+      // Otherwise, a symbol in a surviving section (or an external symbol)
+      // was stripped while other symbols remain. Keeping a partial addrsig
+      // table could allow unsafe ICF, so drop the .llvm_addrsig section so
+      // the linker conservatively treats remaining symbols as
+      // address-significant.
+      DropSection = true;
+      break;
+    }
+
+    if (DropSection)
+      SectionsToRemove.insert(Sec.UniqueId);
+    else
+      *Sec.AddrsigSyms = std::move(Updated);
+  }
+
+  if (!SectionsToRemove.empty())
+    Obj.removeSections([&SectionsToRemove](const Section &Sec) {
+      return SectionsToRemove.contains(Sec.UniqueId);
+    });
+}
+
 static Error handleArgs(const CommonConfig &Config,
                         const COFFConfig &COFFConfig, Object &Obj) {
   for (StringRef Op : Config.DumpSection) {
@@ -319,7 +369,11 @@ static Error handleArgs(const CommonConfig &Config,
           "new section cannot be larger than previous section");
     It->setOwnedContents({NewSection.SectionData->getBufferStart(),
                           NewSection.SectionData->getBufferEnd()});
+    It->AddrsigSyms.reset();
+    It->AddrsigError.reset();
   }
+
+  updateAddrsigSections(Obj);
 
   if (!Config.AddGnuDebugLink.empty())
     if (Error E = addGnuDebugLink(Obj, Config.AddGnuDebugLink))
