@@ -936,6 +936,15 @@ static bool TryToShrinkGlobalToBoolean(GlobalVariable *GV, Constant *OtherVal) {
   return true;
 }
 
+/// Returns true if \p GV is the leader (key symbol) of its COMDAT group on a
+/// COFF target. In COFF, every used COMDAT group must have a defined,
+/// non-private global value with the same name as the COMDAT.
+static bool isCOFFComdatLeader(const GlobalValue &GV) {
+  const Comdat *C = GV.getComdat();
+  return C && C->getName() == GV.getName() &&
+         GV.getParent()->getTargetTriple().isOSBinFormatCOFF();
+}
+
 static bool
 deleteIfDead(GlobalValue &GV,
              SmallPtrSetImpl<const Comdat *> &NotDiscardableComdats,
@@ -945,9 +954,28 @@ deleteIfDead(GlobalValue &GV,
   if (!GV.isDiscardableIfUnused() && !GV.isDeclaration())
     return false;
 
-  if (const Comdat *C = GV.getComdat())
+  if (const Comdat *C = GV.getComdat()) {
     if (!GV.hasLocalLinkage() && NotDiscardableComdats.count(C))
       return false;
+
+    if (isCOFFComdatLeader(GV)) {
+      if (auto *GA = dyn_cast<GlobalAlias>(&GV)) {
+        // A GlobalAlias is not tracked in Comdat::Users. Only delete it when
+        // its aliasee is the sole object in the COMDAT and will also be
+        // deleted once this alias is removed.
+        if (C->getUsers().size() > 1)
+          return false;
+        GlobalObject *GO = GA->getAliaseeObject();
+        if (!GO || GO != GA->getAliasee() || !GO->isDiscardableIfUnused())
+          return false;
+        GO->removeDeadConstantUsers();
+        if (!GO->hasOneUse())
+          return false;
+      } else if (C->getUsers().size() > 1) {
+        return false;
+      }
+    }
+  }
 
   bool Dead;
   if (auto *F = dyn_cast<Function>(&GV))
@@ -1289,6 +1317,11 @@ processGlobal(GlobalValue &GV,
     return Changed;
 
   if (GVar->isConstant() || !GVar->hasInitializer())
+    return Changed;
+
+  // Do not delete, split, or replace a COFF COMDAT leader while other globals
+  // still depend on its COMDAT group.
+  if (isCOFFComdatLeader(*GVar) && GVar->getComdat()->getUsers().size() > 1)
     return Changed;
 
   return processInternalGlobal(GVar, GS, GetTTI, LookupDomTree) || Changed;
@@ -1908,7 +1941,7 @@ static bool mayHaveOtherReferences(GlobalValue &GV, const LLVMUsed &U) {
 }
 
 static bool hasUsesToReplace(GlobalAlias &GA, const LLVMUsed &U,
-                             bool &RenameTarget) {
+                             bool &RenameTarget, bool IsCOFFComdatLeader) {
   if (GA.isWeakForLinker())
     return false;
 
@@ -1917,8 +1950,10 @@ static bool hasUsesToReplace(GlobalAlias &GA, const LLVMUsed &U,
   if (hasUseOtherThanLLVMUsed(GA, U))
     Ret = true;
 
-  // If the alias is externally visible, we may still be able to simplify it.
-  if (!mayHaveOtherReferences(GA, U))
+  // If the alias is externally visible or is a COFF COMDAT leader whose symbol
+  // name must remain defined, we may still be able to simplify it by
+  // transferring its name and linkage to the aliasee.
+  if (!mayHaveOtherReferences(GA, U) && !IsCOFFComdatLeader)
     return Ret;
 
   // If the aliasee has internal linkage and no other references (e.g.,
@@ -1981,8 +2016,9 @@ OptimizeGlobalAliases(Module &M,
     Target->removeDeadConstantUsers();
 
     // Make all users of the alias use the aliasee instead.
+    bool IsCOFFComdatLeader = isCOFFComdatLeader(J);
     bool RenameTarget;
-    if (!hasUsesToReplace(J, Used, RenameTarget))
+    if (!hasUsesToReplace(J, Used, RenameTarget, IsCOFFComdatLeader))
       continue;
 
     J.replaceAllUsesWith(Aliasee);
@@ -2002,7 +2038,7 @@ OptimizeGlobalAliases(Module &M,
 
       if (Used.compilerUsedErase(&J))
         Used.compilerUsedInsert(Target);
-    } else if (mayHaveOtherReferences(J, Used))
+    } else if (mayHaveOtherReferences(J, Used) || IsCOFFComdatLeader)
       continue;
 
     // Delete the alias.
