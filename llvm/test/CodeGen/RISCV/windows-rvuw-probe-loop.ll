@@ -23,6 +23,7 @@ declare void @g(ptr)
 ; CHECK-NEXT:    .seh_set_cfa x2, [[#LOOPCFA + 2048]]
 ; CHECK-NEXT:    addi sp, sp, -400
 ; CHECK-NEXT:    .seh_set_cfa x2, 70016
+; CHECK-NEXT:    sd zero, 0(sp)
 ; CHECK-NEXT:    .seh_endprologue
 define void @big() uwtable "probe-stack"="inline-asm" {
   %a = alloca [70000 x i8]

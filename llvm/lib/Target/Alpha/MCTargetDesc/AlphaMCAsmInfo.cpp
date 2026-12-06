@@ -20,23 +20,6 @@
 #include "llvm/Support/ErrorHandling.h"
 using namespace llvm;
 
-AlphaMCAsmInfo::AlphaMCAsmInfo(const Triple &TT, const MCTargetOptions &Options)
-    : MCAsmInfoELF(Options) {
-  AlignmentIsInBytes = false;
-  WeakRefDirective = "\t.weak\t";
-  if (TT.isOSBinFormatELF()) {
-    CodePointerSize = 8;
-    CalleeSaveStackSlotSize = 8;
-    SupportsDebugInformation = true;
-  }
-}
-
-// Image-relative references, which NTUW unwind and EH tables use.
-constexpr EnumStringDef<MCAsmInfo::AtSpecifierKind> COFFAtSpecifierDefs[] = {
-    {{"IMGREL"}, MCSymbolRefExpr::VK_COFF_IMGREL32},
-};
-constexpr auto COFFAtSpecifiers = BUILD_ENUM_STRINGS(COFFAtSpecifierDefs);
-
 static StringRef getAlphaSpecifierName(uint16_t Specifier) {
   switch (static_cast<Alpha::Specifier>(Specifier)) {
   case Alpha::S_LITERAL:
@@ -93,20 +76,27 @@ static StringRef getAlphaSpecifierName(uint16_t Specifier) {
   llvm_unreachable("invalid Alpha relocation specifier");
 }
 
-void AlphaMCAsmInfo::printSpecifierExpr(raw_ostream &OS,
-                                        const MCSpecifierExpr &Expr) const {
-  printExpr(OS, *Expr.getSubExpr());
-  OS << '!' << getAlphaSpecifierName(Expr.getSpecifier());
+AlphaMCAsmInfo::AlphaMCAsmInfo(const Triple &TT, const MCTargetOptions &Options)
+    : MCAsmInfoELF(TT, Options) {
+  AlignmentIsInBytes = false;
+  WeakRefDirective = "\t.weak\t";
+  if (TT.isOSBinFormatELF()) {
+    CodePointerSize = 8;
+    CalleeSaveStackSlotSize = 8;
+    SupportsDebugInformation = true;
+  }
+  SpecifierExprPrintFn = [](const MCAsmInfo &MAI, raw_ostream &OS,
+                            const MCSpecifierExpr &Expr) {
+    MAI.printExpr(OS, *Expr.getSubExpr());
+    OS << '!' << getAlphaSpecifierName(Expr.getSpecifier());
+  };
 }
 
-bool AlphaMCAsmInfo::evaluateAsRelocatableImpl(const MCSpecifierExpr &Expr,
-                                               MCValue &Res,
-                                               const MCAssembler *Asm) const {
-  if (!Expr.getSubExpr()->evaluateAsRelocatable(Res, Asm))
-    return false;
-  Res.setSpecifier(Expr.getSpecifier());
-  return !Res.getSubSym();
-}
+// Image-relative references, which NTUW unwind and EH tables use.
+constexpr EnumStringDef<MCAsmInfo::AtSpecifierKind> COFFAtSpecifierDefs[] = {
+    {{"IMGREL"}, MCSymbolRefExpr::VK_COFF_IMGREL32},
+};
+constexpr auto COFFAtSpecifiers = BUILD_ENUM_STRINGS(COFFAtSpecifierDefs);
 
 AlphaMCAsmInfoMicrosoftCOFF::AlphaMCAsmInfoMicrosoftCOFF(
     const Triple &TT, const MCTargetOptions &Options)

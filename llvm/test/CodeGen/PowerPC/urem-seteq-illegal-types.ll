@@ -296,17 +296,17 @@ define i1 @test_urem_oversized(i66 %X) nounwind {
 ; PPC-NEXT:    add 11, 30, 11
 ; PPC-NEXT:    stw 4, 120(1)
 ; PPC-NEXT:    addze 10, 10
-; PPC-NEXT:    stw 5, 124(1)
-; PPC-NEXT:    addze 12, 12
 ; PPC-NEXT:    stw 7, 140(1)
-; PPC-NEXT:    clrlwi 12, 12, 30
+; PPC-NEXT:    addze 12, 12
 ; PPC-NEXT:    stw 7, 136(1)
-; PPC-NEXT:    subfic 28, 0, 32
+; PPC-NEXT:    clrlwi 12, 12, 30
 ; PPC-NEXT:    stw 7, 132(1)
-; PPC-NEXT:    or 27, 9, 12
+; PPC-NEXT:    subfic 28, 0, 32
 ; PPC-NEXT:    stw 7, 128(1)
-; PPC-NEXT:    or. 27, 27, 10
+; PPC-NEXT:    or 27, 9, 12
 ; PPC-NEXT:    stw 7, 112(1)
+; PPC-NEXT:    or. 27, 27, 10
+; PPC-NEXT:    stw 5, 124(1)
 ; PPC-NEXT:    li 8, 1
 ; PPC-NEXT:    lwz 30, 12(11)
 ; PPC-NEXT:    lwz 29, 8(11)
@@ -328,13 +328,13 @@ define i1 @test_urem_oversized(i66 %X) nounwind {
 ; PPC-NEXT:    sub 28, 27, 28
 ; PPC-NEXT:    stw 4, 104(1)
 ; PPC-NEXT:    clrlwi 25, 9, 27
-; PPC-NEXT:    stw 5, 108(1)
-; PPC-NEXT:    subfic 23, 25, 32
 ; PPC-NEXT:    stw 7, 96(1)
+; PPC-NEXT:    subfic 23, 25, 32
 ; PPC-NEXT:    stw 7, 92(1)
 ; PPC-NEXT:    stw 7, 88(1)
 ; PPC-NEXT:    stw 7, 84(1)
 ; PPC-NEXT:    stw 7, 80(1)
+; PPC-NEXT:    stw 5, 108(1)
 ; PPC-NEXT:    lwz 27, 12(28)
 ; PPC-NEXT:    lwz 26, 8(28)
 ; PPC-NEXT:    lwz 24, 4(28)
@@ -374,9 +374,9 @@ define i1 @test_urem_oversized(i66 %X) nounwind {
 ; PPC-NEXT:    or 20, 20, 19
 ; PPC-NEXT:    stw 30, 72(1)
 ; PPC-NEXT:    slwi 29, 29, 1
-; PPC-NEXT:    stw 0, 76(1)
 ; PPC-NEXT:    stw 18, 68(1)
 ; PPC-NEXT:    sub 18, 17, 25
+; PPC-NEXT:    stw 0, 76(1)
 ; PPC-NEXT:    lwz 17, 12(18)
 ; PPC-NEXT:    lwz 21, 8(18)
 ; PPC-NEXT:    lwz 16, 4(18)

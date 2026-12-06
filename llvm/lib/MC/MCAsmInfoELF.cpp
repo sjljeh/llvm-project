@@ -125,7 +125,7 @@ static void printSwitchToSection(const MCAsmInfo &MAI, const MCSection &Section,
     if (Flags & ELF::SHF_HEX_GPREL)
       OS << 's';
   } else if (Arch == Triple::alpha) {
-    if (Sec.Flags & ELF::SHF_ALPHA_GPREL)
+    if (Flags & ELF::SHF_ALPHA_GPREL)
       OS << 's';
   } else if (Arch == Triple::x86_64) {
     if (Flags & ELF::SHF_X86_64_LARGE)

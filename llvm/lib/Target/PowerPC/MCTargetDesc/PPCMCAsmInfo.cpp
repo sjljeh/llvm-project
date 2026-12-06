@@ -271,15 +271,11 @@ PPCCOFFMCAsmInfo::PPCCOFFMCAsmInfo(const Triple &T,
   HasCOFFAssociativeComdats = T.isWindowsMSVCEnvironment();
   InternalSymbolPrefix = ".L";
   initializeAtSpecifiers(coffAtSpecifiers);
-}
 
-void PPCCOFFMCAsmInfo::printSpecifierExpr(
-    raw_ostream &OS, const MCSpecifierExpr &Expr) const {
-  printExpr(OS, *Expr.getSubExpr());
-  OS << '@' << getSpecifierName(Expr.getSpecifier());
-}
-
-bool PPCCOFFMCAsmInfo::evaluateAsRelocatableImpl(
-    const MCSpecifierExpr &Expr, MCValue &Res, const MCAssembler *Asm) const {
-  return evaluateAsRelocatable(Expr, Res, Asm);
+  SpecifierExprPrintFn = [](const MCAsmInfo &MAI, raw_ostream &OS,
+                            const MCSpecifierExpr &Expr) {
+    MAI.printExpr(OS, *Expr.getSubExpr());
+    OS << '@' << MAI.getSpecifierName(Expr.getSpecifier());
+  };
+  SpecifierExprEvaluateFn = evaluateAsRelocatable;
 }

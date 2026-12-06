@@ -3666,7 +3666,7 @@ void ARMASMParser::emitAllLiteralPools() {
 
 void ARMASMParser::emitAlignment(Align Alignment, std::optional<int64_t> Fill) {
   MCSection *Section = Out.getCurrentSectionOnly();
-  if (MAI.useCodeAlign(*Section) && !Fill)
+  if (Section->isText() && !Fill)
     Out.emitCodeAlignment(Alignment, getTargetParser().getSTI(), 0);
   else
     Out.emitValueToAlignment(Alignment, Fill.value_or(0), 1, 0);
