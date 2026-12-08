@@ -16,6 +16,8 @@
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/Errc.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/LEB128.h"
+#include "llvm/Support/raw_ostream.h"
 #include <cstddef>
 #include <cstdint>
 
@@ -165,6 +167,66 @@ Error COFFWriter::finalizeSymIdxContents() {
   return Error::success();
 }
 
+Error COFFWriter::finalizeAddrsigContents() {
+  if (Obj.IsPE)
+    return Error::success();
+
+  SmallDenseMap<ssize_t, coff_aux_section_definition *, 1> SecDefMap;
+  for (Symbol &Sym : Obj.getMutableSymbols()) {
+    if (Sym.Sym.StorageClass == IMAGE_SYM_CLASS_STATIC &&
+        Sym.Sym.NumberOfAuxSymbols == 1 && Sym.AuxData.size() == 1 &&
+        Sym.Sym.Value == 0 && Sym.TargetSectionId > 0 &&
+        Sym.Name == ".llvm_addrsig")
+      SecDefMap[Sym.TargetSectionId] =
+          reinterpret_cast<coff_aux_section_definition *>(
+              Sym.AuxData[0].Opaque);
+  }
+
+  for (Section &Sec : Obj.getMutableSections()) {
+    if (Sec.AddrsigError)
+      return createStringError(object_error::parse_failed, "%s",
+                               Sec.AddrsigError->c_str());
+    if (!Sec.AddrsigSyms)
+      continue;
+
+    SmallVector<char, 0> NewContents;
+    raw_svector_ostream OS(NewContents);
+    for (const AddrsigEntry &Entry : *Sec.AddrsigSyms) {
+      const Symbol *Sym = Obj.findSymbol(Entry.SymbolId);
+      if (!Sym)
+        return createStringError(object_error::invalid_symbol_index,
+                                 "symbol (%zu) in section '%s' was not found",
+                                 Entry.SymbolId, Sec.Name.str().c_str());
+      encodeULEB128(Sym->RawIndex, OS);
+    }
+
+    ArrayRef<uint8_t> NewBytes(
+        reinterpret_cast<const uint8_t *>(NewContents.data()),
+        NewContents.size());
+    if (NewBytes == Sec.getContents())
+      continue;
+
+    if (NewBytes.empty()) {
+      Sec.clearContents();
+      Sec.Header.SizeOfRawData = 0;
+    } else {
+      Sec.setOwnedContents(NewBytes.vec());
+    }
+
+    if (auto *SD = SecDefMap.lookup(Sec.UniqueId)) {
+      SD->Length = NewBytes.size();
+      if (NewBytes.empty()) {
+        SD->CheckSum = 0;
+      } else {
+        JamCRC JC(/*Init=*/0);
+        JC.update(NewBytes);
+        SD->CheckSum = JC.getCRC();
+      }
+    }
+  }
+  return Error::success();
+}
+
 void COFFWriter::layoutSections() {
   for (auto &S : Obj.getMutableSections()) {
     if (S.Header.SizeOfRawData > 0)
@@ -257,6 +319,8 @@ Error COFFWriter::finalize(bool IsBigObj) {
   if (Error E = finalizeSymbolContents())
     return E;
   if (Error E = finalizeSymIdxContents())
+    return E;
+  if (Error E = finalizeAddrsigContents())
     return E;
 
   size_t SizeOfHeaders = 0;
