@@ -1,0 +1,305 @@
+// RUN: %clang_cc1 %s -triple x86_64-pc-windows-msvc -fms-extensions \
+// RUN:   -Wno-jump-seh-finally -emit-llvm -O1 -disable-llvm-passes -o - \
+// RUN:   | opt -S -passes=verify | FileCheck %s
+// RUN: %clang_cc1 %s -triple i686-pc-windows-msvc -fms-extensions \
+// RUN:   -Wno-jump-seh-finally -emit-llvm -O1 -disable-llvm-passes -o - \
+// RUN:   | opt -passes=verify -disable-output
+// RUN: %clang_cc1 %s -triple i686-pc-windows-msvc -fms-extensions \
+// RUN:   -Wno-jump-seh-finally -emit-llvm -O1 -disable-llvm-passes -o - \
+// RUN:   | llc -mtriple=i686-pc-windows-msvc -o - \
+// RUN:   | FileCheck %s --check-prefix=X86-CODEGEN
+
+void use(int);
+void fail(void) __attribute__((noreturn));
+
+int break_from_finally(int value) {
+  while (value > 0) {
+    __try {
+      --value;
+    } __finally {
+      if (value == 2)
+        break;
+    }
+  }
+  return value;
+}
+
+// CHECK-LABEL: define dso_local i32 @break_from_finally(
+// CHECK: invoke void @"?fin$0@0@break_from_finally@@"(
+// CHECK: %[[DEST:.+]] = load i32, ptr %{{.+}}
+// CHECK: switch i32 %[[DEST]], label %{{.+}} [
+// CHECK-NEXT: i32 1, label %[[BREAK:.+]]
+// CHECK: [[BREAK]]:
+// CHECK: br label %[[EXIT:.+]]
+// CHECK: [[EXIT]]:
+// CHECK: ret i32
+
+// CHECK-LABEL: define internal void @"?fin$0@0@break_from_finally@@"(
+// CHECK: store i32 1, ptr %{{.+}}
+// CHECK: ret void
+
+int continue_from_finally(int value) {
+  for (int index = 0; index != 4; ++index) {
+    __try {
+      use(index);
+    } __finally {
+      if (index == value)
+        continue;
+    }
+    use(10);
+  }
+  return value;
+}
+
+// CHECK-LABEL: define dso_local i32 @continue_from_finally(
+// CHECK: invoke void @"?fin$0@0@continue_from_finally@@"(
+// CHECK: switch i32 %{{.+}}, label %{{.+}} [
+// CHECK-NEXT: i32 1, label %[[CONTINUE:.+]]
+// CHECK: [[CONTINUE]]:
+// CHECK: br label %[[INC:.+]]
+// CHECK: [[INC]]:
+// CHECK: add nsw i32
+
+// CHECK-LABEL: define internal void @"?fin$0@0@continue_from_finally@@"(
+// CHECK: store i32 1, ptr %{{.+}}
+// CHECK: ret void
+
+int goto_from_finally(int value) {
+  __try {
+    use(value);
+  } __finally {
+    if (value)
+      goto done;
+  }
+  value = 0;
+done:
+  return value;
+}
+
+// CHECK-LABEL: define dso_local i32 @goto_from_finally(
+// CHECK: invoke void @"?fin$0@0@goto_from_finally@@"(
+// CHECK: switch i32 %{{.+}}, label %{{.+}} [
+// CHECK-NEXT: i32 1, label %[[GOTO:.+]]
+// CHECK: [[GOTO]]:
+// CHECK: br label %[[DONE:.+]]
+// CHECK: [[DONE]]:
+// CHECK: ret i32
+
+// CHECK-LABEL: define internal void @"?fin$0@0@goto_from_finally@@"(
+// CHECK: store i32 1, ptr %{{.+}}
+// CHECK: ret void
+
+void internal_jumps(int value) {
+  __try {
+    use(value);
+  } __finally {
+  again:
+    while (value) {
+      if (--value)
+        continue;
+      break;
+    }
+    if (value)
+      goto again;
+  }
+}
+
+// Internal jumps remain entirely in the outlined helper and need no parent
+// bailout slot.
+// CHECK-LABEL: define dso_local void @internal_jumps(
+// CHECK-NOT: switch i32
+// CHECK: ret void
+// CHECK-LABEL: define internal void @"?fin$0@0@internal_jumps@@"(
+// CHECK-NOT: store i32 1
+// CHECK: ret void
+
+void nested_break_from_finally(int value) {
+  while (value) {
+    __try {
+      use(value);
+    } __finally {
+      __try {
+        use(value);
+      } __finally {
+        if (value)
+          break;
+      }
+    }
+    use(0);
+  }
+}
+
+// The inner helper propagates the same statement through the outer helper,
+// recovering its bailout slot from the root host function's frame.
+// CHECK-LABEL: define dso_local void @nested_break_from_finally(
+// CHECK: call void (...) @llvm.localescape(ptr %{{.+}}, ptr %{{.+}}, ptr %{{.+}})
+// CHECK-LABEL: define internal void @"?fin$0@0@nested_break_from_finally@@"(
+// CHECK-NOT: @llvm.localrecover(ptr @"?fin$0
+// CHECK: call ptr @llvm.localrecover(ptr @nested_break_from_finally, ptr %frame_pointer, i32 1)
+// CHECK: call ptr @llvm.localrecover(ptr @nested_break_from_finally, ptr %frame_pointer, i32 2)
+// CHECK: invoke void @"?fin$1@0@nested_break_from_finally@@"(
+// CHECK: store i32 1, ptr %{{.+}}
+// CHECK: ret void
+// CHECK-LABEL: define internal void @"?fin$1@0@nested_break_from_finally@@"(
+// CHECK-NOT: @llvm.localrecover(ptr @"?fin$0
+// CHECK: call ptr @llvm.localrecover(ptr @nested_break_from_finally, ptr %frame_pointer, i32 2)
+// CHECK: store i32 1, ptr %{{.+}}
+// CHECK: ret void
+
+int return_from_finally(int value) {
+  __try {
+    use(value);
+  } __finally {
+    if (value)
+      return 7;
+  }
+  return 3;
+}
+
+// CHECK-LABEL: define dso_local i32 @return_from_finally(
+// CHECK: invoke void @"?fin$0@0@return_from_finally@@"(
+// CHECK: switch i32 %{{.+}}, label %{{.+}} [
+// CHECK-NEXT: i32 1, label %[[RETURN:.+]]
+// CHECK: [[RETURN]]:
+// CHECK: br label %[[RETURN_BLOCK:.+]]
+// CHECK: invoke void @llvm.seh.localunwind()
+// CHECK: catchswitch within none [label %[[LOCAL_UNWIND:.+]]] unwind to caller
+// CHECK: [[LOCAL_UNWIND]]:
+// CHECK: catchpad within %{{.+}} [ptr @__IsLocalUnwind]
+// CHECK: catchret from %{{.+}} to label %[[LOCAL_UNWIND_RESUME:.+]]
+// CHECK: [[LOCAL_UNWIND_RESUME]]:
+// CHECK: switch i32
+// CHECK: [[RETURN_BLOCK]]:
+// CHECK: load i32, ptr %{{.+}}
+// CHECK-NEXT: ret i32
+
+// CHECK-LABEL: define internal void @"?fin$0@0@return_from_finally@@"(
+// CHECK: store i32 7, ptr %{{.+}}
+// CHECK: store i32 1, ptr %{{.+}}
+// CHECK: ret void
+
+int nested_return_from_finally(int value) {
+  __try {
+    use(value);
+  } __finally {
+    __try {
+      use(value);
+    } __finally {
+      if (value)
+        return 11;
+    }
+  }
+  return 5;
+}
+
+// The return value and destination propagate through both helpers using the
+// root host function's frame.
+// CHECK-LABEL: define internal void @"?fin$0@0@nested_return_from_finally@@"(
+// CHECK-NOT: @llvm.localrecover(ptr @"?fin$0
+// CHECK: call ptr @llvm.localrecover(ptr @nested_return_from_finally, ptr %frame_pointer, i32 1)
+// CHECK: call ptr @llvm.localrecover(ptr @nested_return_from_finally, ptr %frame_pointer, i32 2)
+// CHECK: call ptr @llvm.localrecover(ptr @nested_return_from_finally, ptr %frame_pointer, i32 3)
+// CHECK: invoke void @"?fin$1@0@nested_return_from_finally@@"(
+// CHECK: store i32 1, ptr %{{.+}}
+// CHECK: ret void
+// CHECK-LABEL: define internal void @"?fin$1@0@nested_return_from_finally@@"(
+// CHECK-NOT: @llvm.localrecover(ptr @"?fin$0
+// CHECK: call ptr @llvm.localrecover(ptr @nested_return_from_finally, ptr %frame_pointer, i32 3)
+// CHECK: call ptr @llvm.localrecover(ptr @nested_return_from_finally, ptr %frame_pointer, i32 2)
+// CHECK: store i32 11, ptr %{{.+}}
+// CHECK: store i32 1, ptr %{{.+}}
+// CHECK: ret void
+
+// X86-CODEGEN-LABEL: "?fin$0@0@nested_return_from_finally@@":
+// X86-CODEGEN: movl %esp, [[NESTED_SP:-[0-9]+]](%ebp)
+// X86-CODEGEN: [[NESTED_DISPATCH:LBB[0-9]+_[0-9]+]]:{{.*}}# %seh.finally.bailout.dispatch
+// X86-CODEGEN: [[NESTED_UNWIND:LBB[0-9]+_[0-9]+]]:{{.*}}# %__except.localunwind
+// X86-CODEGEN: movl -24(%ebp), %esp
+// X86-CODEGEN-NEXT: addl $12, %ebp
+// X86-CODEGEN-NEXT: jmp [[NESTED_DISPATCH]]
+// X86-CODEGEN: .def "?dtor$
+// X86-CODEGEN: movl %{{[a-z]+}}, %fs:0
+// X86-CODEGEN-NEXT: addl $-12, %ebp
+// X86-CODEGEN: jmp [[NESTED_UNWIND]]
+
+int return_from_noreturn_finally(void) {
+  __try {
+    fail();
+  } __finally {
+    return 9;
+  }
+}
+
+// X86-CODEGEN-LABEL: _return_from_noreturn_finally:
+// X86-CODEGEN: movl %esp, [[NORETURN_SP:-[0-9]+]](%ebp)
+// X86-CODEGEN: [[NORETURN_UNWIND:LBB[0-9]+_[0-9]+]]:{{.*}}# %__except.localunwind
+// X86-CODEGEN: movl -24(%ebp), %esp
+// X86-CODEGEN-NEXT: addl $12, %ebp
+// X86-CODEGEN: retl
+// X86-CODEGEN: .def "?dtor$
+// X86-CODEGEN: movl %{{[a-z]+}}, %fs:0
+// X86-CODEGEN-NEXT: addl $-12, %ebp
+// X86-CODEGEN: jmp [[NORETURN_UNWIND]]
+
+struct Big {
+  int a[8];
+};
+
+struct Big nested_sret_return_from_finally(int value) {
+  struct Big res = {1, 2, 3, 4, 5, 6, 7, 8};
+  struct Big fallback = {0, 2, 3, 4, 5, 6, 7, 8};
+  __try {
+    use(value);
+  } __finally {
+    __try {
+      use(value);
+    } __finally {
+      if (value)
+        return res;
+    }
+  }
+  return fallback;
+}
+
+// CHECK-LABEL: define dso_local void @nested_sret_return_from_finally(
+// CHECK-LABEL: define internal void @"?fin$0@0@nested_sret_return_from_finally@@"(
+// CHECK-NOT: @llvm.localrecover(ptr @"?fin$0
+// CHECK: call ptr @llvm.localrecover(ptr @nested_sret_return_from_finally, ptr %frame_pointer,
+// CHECK: load ptr, ptr %{{.+}}
+// CHECK: invoke void @"?fin$1@0@nested_sret_return_from_finally@@"(
+// CHECK-LABEL: define internal void @"?fin$1@0@nested_sret_return_from_finally@@"(
+// CHECK-NOT: @llvm.localrecover(ptr @"?fin$0
+// CHECK: call ptr @llvm.localrecover(ptr @nested_sret_return_from_finally, ptr %frame_pointer,
+// CHECK: load ptr, ptr %{{.+}}
+// CHECK: call void @llvm.memcpy
+// CHECK: store i32 1, ptr %{{.+}}
+// CHECK: ret void
+
+int return_expr_local_goto_in_finally(int value) {
+  __try {
+    use(value);
+  } __finally {
+    if (value)
+      return ({
+        if (value == 1)
+          goto stay;
+        42;
+      });
+  stay:
+    use(99);
+  }
+  return 0;
+}
+
+// Bailout code must only be stored after evaluating the return expression, so a
+// local jump out of the return expression does not poison the bailout slot.
+// CHECK-LABEL: define internal void @"?fin$0@0@return_expr_local_goto_in_finally@@"(
+// CHECK: icmp eq i32 %{{.+}}, 1
+// CHECK: br i1 %{{.+}}, label %[[THEN:.+]], label %[[ELSE:.+]]
+// CHECK: [[THEN]]:
+// CHECK-NEXT: br label %stay
+// CHECK: [[ELSE]]:
+// CHECK: store i32 42, ptr %{{.+}}
+// CHECK: store i32 1, ptr %{{.+}}
+// CHECK: stay:
+// CHECK: call void @use(i32 noundef 99)

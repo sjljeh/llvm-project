@@ -164,10 +164,11 @@ void *EHScopeStack::pushCleanup(CleanupKind Kind, size_t Size) {
 
   // Per C++ [except.terminate], it is implementation-defined whether none,
   // some, or all cleanups are called before std::terminate. Thus, when
-  // terminate is the current EH scope, we may skip adding any EH cleanup
-  // scopes.
-  if (InnermostEHScope != stable_end() &&
-      find(InnermostEHScope)->getKind() == EHScope::Terminate)
+  // terminate (or an FH4 noexcept boundary) is the current EH scope, we may
+  // skip adding any EH cleanup scopes.
+  if ((InnermostEHScope != stable_end() &&
+       find(InnermostEHScope)->getKind() == EHScope::Terminate) ||
+      (InnermostEHScope == stable_end() && CGF->MSVCXXEH4Noexcept))
     IsEHCleanup = false;
 
   EHCleanupScope *Scope =
@@ -789,9 +790,12 @@ void CodeGenFunction::PopCleanupBlock(bool FallthroughIsBranchThrough,
   if (Scope.isEHCleanup())
     cleanupFlags.setIsEHCleanupKind();
 
-  // Under -EHa, invoke seh.scope.end() to mark scope end before dtor
-  bool IsEHa = getLangOpts().EHAsynch && !Scope.isLifetimeMarker();
+  // Under -EHa, invoke seh.scope.end() to mark scope end before dtor.
+  // Explicit SEH finally scopes also need a seh.try.end marker.
+  bool IsEHa = getLangOpts().EHAsynch && !Scope.isLifetimeMarker() &&
+               Scope.isEHCleanup();
   bool IsSEHFinallyCleanup = Scope.isSEHFinallyCleanup();
+  bool EmitScopeEnd = IsEHa || IsSEHFinallyCleanup;
   if (!RequiresNormalCleanup) {
     // Mark CPP scope end for passed-by-value Arg temp
     //   per Windows ABI which is "normally" Cleanup in callee
@@ -816,7 +820,7 @@ void CodeGenFunction::PopCleanupBlock(bool FallthroughIsBranchThrough,
         !HasExistingBranches) {
 
       // mark SEH scope end for fall-through flow
-      if (IsEHa && getInvokeDest()) {
+      if (EmitScopeEnd && getInvokeDest()) {
         if (Scope.isSEHFinallyCleanup())
           EmitSehTryScopeEnd();
         else
@@ -834,6 +838,11 @@ void CodeGenFunction::PopCleanupBlock(bool FallthroughIsBranchThrough,
     } else {
       // Force the entry block to exist.
       llvm::BasicBlock *NormalEntry = CreateNormalEntry(*this, Scope);
+
+      // Every edge threaded through this cleanup carries a destination index.
+      // A SEH finally uses it to distinguish normal and abnormal exits even
+      // when all edges branch through to an enclosing cleanup without a switch.
+      cleanupFlags.setHasNormalCleanupDest();
 
       // I.  Set up the fallthrough edge in.
 
@@ -858,7 +867,7 @@ void CodeGenFunction::PopCleanupBlock(bool FallthroughIsBranchThrough,
       EmitBlock(NormalEntry);
 
       // intercept normal cleanup to mark SEH scope end
-      if (IsEHa && getInvokeDest()) {
+      if (EmitScopeEnd && getInvokeDest()) {
         if (Scope.isSEHFinallyCleanup())
           EmitSehTryScopeEnd();
         else
@@ -890,13 +899,13 @@ void CodeGenFunction::PopCleanupBlock(bool FallthroughIsBranchThrough,
 
       // If there's exactly one branch-after and no other threads,
       // we can route it without a switch.
-      // Skip for SEH, since ExitSwitch is used to generate code to indicate
+      // Skip for SEH, since the destination slot is used to indicate
       // abnormal termination. (SEH: Except _leave and fall-through at
       // the end, all other exits in a _try (return/goto/continue/break)
       // are considered as abnormal terminations, using NormalCleanupDestSlot
       // to indicate abnormal termination)
       if (!Scope.hasBranchThroughs() && !HasFixups && !HasFallthrough &&
-          !currentFunctionUsesSEHTry() && Scope.getNumBranchAfters() == 1) {
+          !Scope.isSEHFinallyCleanup() && Scope.getNumBranchAfters() == 1) {
         assert(!BranchThroughDest || !IsActive);
 
         // Clean up the possibly dead store to the cleanup dest slot.
@@ -925,9 +934,6 @@ void CodeGenFunction::PopCleanupBlock(bool FallthroughIsBranchThrough,
 
         // TODO: base this on the number of branch-afters and fixups
         const unsigned SwitchCapacity = 10;
-
-        // pass the abnormal exit flag to Fn (SEH cleanup)
-        cleanupFlags.setHasExitSwitch();
 
         llvm::LoadInst *Load = createLoadInstBefore(getNormalCleanupDestSlot(),
                                                     "cleanup.dest", *this);
@@ -1365,17 +1371,15 @@ void CodeGenFunction::EmitSehCppScopeEnd() {
   EmitSehScope(*this, SehCppScope);
 }
 
-// Invoke a llvm.seh.try.begin at the beginning of a SEH scope for -EHa
+// Invoke a llvm.seh.try.begin at the beginning of a SEH scope.
 void CodeGenFunction::EmitSehTryScopeBegin() {
-  assert(getLangOpts().EHAsynch);
   llvm::FunctionCallee SehCppScope =
       CGM.getIntrinsic(llvm::Intrinsic::seh_try_begin);
   EmitSehScope(*this, SehCppScope);
 }
 
-// Invoke a llvm.seh.try.end at the end of a SEH scope for -EHa
+// Invoke a llvm.seh.try.end at the end of a SEH scope.
 void CodeGenFunction::EmitSehTryScopeEnd() {
-  assert(getLangOpts().EHAsynch);
   llvm::FunctionCallee SehCppScope =
       CGM.getIntrinsic(llvm::Intrinsic::seh_try_end);
   EmitSehScope(*this, SehCppScope);

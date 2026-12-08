@@ -1,7 +1,7 @@
-// RUN: %clang_cc1 %s -triple x86_64-pc-win32 -fms-extensions -emit-llvm -O1 -disable-llvm-passes -o - | FileCheck %s
-// RUN: %clang_cc1 %s -triple i686-pc-win32 -fms-extensions -emit-llvm -O1 -disable-llvm-passes -o - | FileCheck %s
-// RUN: %clang_cc1 %s -triple aarch64-windows -fms-extensions -emit-llvm -O1 -disable-llvm-passes -o - | FileCheck %s
-// RUN: %clang_cc1 %s -triple thumbv7-windows -fms-extensions -emit-llvm -O1 -disable-llvm-passes -o - | FileCheck %s
+// RUN: %clang_cc1 %s -triple x86_64-pc-win32 -fms-extensions -emit-llvm -O1 -disable-llvm-passes -o - | FileCheck %s --check-prefixes=CHECK,NESTED64
+// RUN: %clang_cc1 %s -triple i686-pc-win32 -fms-extensions -emit-llvm -O1 -disable-llvm-passes -o - | FileCheck %s --check-prefixes=CHECK,NESTED32
+// RUN: %clang_cc1 %s -triple aarch64-windows -fms-extensions -emit-llvm -O1 -disable-llvm-passes -o - | FileCheck %s --check-prefixes=CHECK,NESTED64
+// RUN: %clang_cc1 %s -triple thumbv7-windows -fms-extensions -emit-llvm -O1 -disable-llvm-passes -o - | FileCheck %s --check-prefixes=CHECK,NESTED64
 // NOTE: we're passing "-O1 -disable-llvm-passes" to avoid adding optnone and noinline everywhere.
 
 void abort(void) __attribute__((noreturn));
@@ -34,6 +34,20 @@ void basic_finally(void) {
 // CHECK: define internal {{.*}}void @"?fin$0@0@basic_finally@@"({{.*}})
 // CHECK-SAME: [[finally_attrs:#[0-9]+]]
 // CHECK: call {{.*}}void @cleanup()
+
+void load_finally(int *p) {
+  __try {
+    *p = 1;
+  } __finally {
+    cleanup();
+  }
+}
+
+// CHECK-LABEL: define dso_local {{.*}}void @load_finally(
+// CHECK: invoke void @llvm.seh.try.begin()
+// CHECK: store volatile i32 1
+// CHECK: invoke void @llvm.seh.try.end()
+// CHECK: call {{.*}}void @"?fin$0@0@load_finally@@"(
 
 // Mostly check that we don't double emit 'r' which would crash.
 void decl_in_finally(void) {
@@ -180,17 +194,22 @@ int nested___finally___finally(void) {
 }
 
 // CHECK-LABEL: define dso_local {{.*}}i32 @nested___finally___finally
-// CHECK: invoke {{.*}}void @"?fin$1@0@nested___finally___finally@@"({{.*}})
-// CHECK:          to label %[[outercont:[^ ]*]] unwind label %[[lpad:[^ ]*]]
-//
-// CHECK: [[outercont]]
-// CHECK: call {{.*}}void @"?fin$0@0@nested___finally___finally@@"({{.*}})
-// CHECK-NEXT: ret i32 0
-//
-// CHECK: [[lpad]]
-// CHECK-NEXT: %[[pad:[^ ]*]] = cleanuppad
-// CHECK: call {{.*}}void @"?fin$0@0@nested___finally___finally@@"({{.*}})
-// CHECK-NEXT: cleanupret from %[[pad]] unwind to caller
+// NESTED64: invoke {{.*}}void @"?fin$1@0@nested___finally___finally@@"({{.*}})
+// NESTED64: switch i32 %{{.*}}, label %{{.*}} [
+// NESTED64: i32 1, label %{{.*}}
+// NESTED64: call {{.*}}void @"?fin$0@0@nested___finally___finally@@"({{.*}})
+// NESTED64: i32 1, label %[[RETURN64:[^ ]*]]
+// NESTED64: [[RETURN64]]:
+// NESTED64: ret i32
+// NESTED32: invoke {{.*}}void @"?fin$1@0@nested___finally___finally@@"({{.*}})
+// NESTED32: [[DISPATCH32:seh\.finally\.bailout\.dispatch[^:]*]]:
+// NESTED32: switch i32 %{{.*}}, label %{{.*}} [
+// NESTED32: i32 1, label %{{.*}}
+// NESTED32: catchret from %{{.*}} to label %[[DISPATCH32]]
+// NESTED32: call {{.*}}void @"?fin$0@0@nested___finally___finally@@"({{.*}})
+// NESTED32: i32 1, label %[[RETURN32:[^ ]*]]
+// NESTED32: [[RETURN32]]:
+// NESTED32: ret i32
 
 // CHECK-LABEL: define internal {{.*}}void @"?fin$0@0@nested___finally___finally@@"({{.*}})
 // CHECK-SAME: [[finally_attrs]]
@@ -198,9 +217,11 @@ int nested___finally___finally(void) {
 
 // CHECK-LABEL: define internal {{.*}}void @"?fin$1@0@nested___finally___finally@@"({{.*}})
 // CHECK-SAME: [[finally_attrs]]
-// CHECK: unreachable
-
-// FIXME: Our behavior seems suspiciously different.
+// CHECK: %[[BAILOUT:[^ ]*]] = call ptr @llvm.localrecover(ptr @nested___finally___finally, ptr %frame_pointer, i32 0)
+// CHECK: %[[RETVAL:[^ ]*]] = call ptr @llvm.localrecover(ptr @nested___finally___finally, ptr %frame_pointer, i32 1)
+// CHECK: store i32 1, ptr %[[RETVAL]]
+// CHECK: store i32 1, ptr %[[BAILOUT]]
+// CHECK: ret void
 
 int nested___finally___finally_with_eh_edge(void) {
   __try {
@@ -220,24 +241,29 @@ int nested___finally___finally_with_eh_edge(void) {
 //
 // [[invokecont]]
 // CHECK: invoke {{.*}}void @"?fin$1@0@nested___finally___finally_with_eh_edge@@"({{.*}})
-// CHECK-NEXT:       to label %[[outercont:[^ ]*]] unwind label %[[lpad2:[^ ]*]]
+// CHECK: switch i32 %{{.*}}, label %{{.*}} [
+// CHECK: i32 1, label %{{.*}}
 //
-// CHECK: [[outercont]]
-// CHECK: call {{.*}}void @"?fin$0@0@nested___finally___finally_with_eh_edge@@"({{.*}})
-// CHECK-NEXT: ret i32 912
-//
-// CHECK: [[lpad1]]
+// CHECK: [[lpad1]]:
 // CHECK-NEXT: %[[innerpad:[^ ]*]] = cleanuppad
 // CHECK: invoke {{.*}}void @"?fin$1@0@nested___finally___finally_with_eh_edge@@"({{.*}})
-// CHECK-NEXT:    label %[[innercleanupretbb:[^ ]*]] unwind label %[[lpad2:[^ ]*]]
+// CHECK-NEXT:    label %[[innercleanupretbb:[^ ]*]] unwind label %[[localcatch:[^ ]*]]
 //
-// CHECK: [[innercleanupretbb]]
-// CHECK-NEXT: cleanupret from %[[innerpad]] unwind label %[[lpad2]]
+// CHECK: [[innercleanupretbb]]:
+// CHECK: invoke {{.*}}void @llvm.seh.localunwind()
 //
-// CHECK: [[lpad2]]
+// CHECK: [[localcatch]]:
+// CHECK-NEXT: %{{.*}} = catchswitch within none [label %{{.*}}] unwind label %[[lpad2:[^ ]*]]
+//
+// CHECK: call {{.*}}void @"?fin$0@0@nested___finally___finally_with_eh_edge@@"({{.*}})
+// CHECK: i32 1, label %[[RETURN:[^ ]*]]
+//
+// CHECK: [[lpad2]]:
 // CHECK-NEXT: %[[outerpad:[^ ]*]] = cleanuppad
 // CHECK: call {{.*}}void @"?fin$0@0@nested___finally___finally_with_eh_edge@@"({{.*}})
 // CHECK-NEXT: cleanupret from %[[outerpad]] unwind to caller
+// CHECK: [[RETURN]]:
+// CHECK: ret i32
 
 // CHECK-LABEL: define internal {{.*}}void @"?fin$0@0@nested___finally___finally_with_eh_edge@@"({{.*}})
 // CHECK-SAME: [[finally_attrs]]
@@ -245,7 +271,11 @@ int nested___finally___finally_with_eh_edge(void) {
 
 // CHECK-LABEL: define internal {{.*}}void @"?fin$1@0@nested___finally___finally_with_eh_edge@@"({{.*}})
 // CHECK-SAME: [[finally_attrs]]
-// CHECK: unreachable
+// CHECK: %[[BAILOUT:[^ ]*]] = call ptr @llvm.localrecover(ptr @nested___finally___finally_with_eh_edge, ptr %frame_pointer, i32 0)
+// CHECK: %[[RETVAL:[^ ]*]] = call ptr @llvm.localrecover(ptr @nested___finally___finally_with_eh_edge, ptr %frame_pointer, i32 1)
+// CHECK: store i32 899, ptr %[[RETVAL]]
+// CHECK: store i32 1, ptr %[[BAILOUT]]
+// CHECK: ret void
 
 void finally_within_finally(void) {
   __try {
