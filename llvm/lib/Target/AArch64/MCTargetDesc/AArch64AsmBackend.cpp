@@ -11,6 +11,8 @@
 #include "MCTargetDesc/AArch64MCTargetDesc.h"
 #include "Utils/AArch64BaseInfo.h"
 #include "llvm/ADT/Enum.h"
+#include "llvm/ADT/StringSwitch.h"
+#include "llvm/BinaryFormat/COFF.h"
 #include "llvm/BinaryFormat/MachO.h"
 #include "llvm/MC/MCAsmBackend.h"
 #include "llvm/MC/MCAssembler.h"
@@ -38,19 +40,48 @@ public:
       : MCAsmBackend(IsLittleEndian ? llvm::endianness::little
                                     : llvm::endianness::big),
         TheTriple(TT) {
-    constexpr EnumStringDef<uint16_t> RelocKindDefs[] = {
+    if (TT.isOSBinFormatELF()) {
+      constexpr EnumStringDef<uint16_t> RelocKindDefs[] = {
 #define ELF_RELOC(X, Y) {{#X}, Y},
 #include "llvm/BinaryFormat/ELFRelocs/AArch64.def"
 #undef ELF_RELOC
-        {{"BFD_RELOC_NONE"}, ELF::R_AARCH64_NONE},
-        {{"BFD_RELOC_16"}, ELF::R_AARCH64_ABS16},
-        {{"BFD_RELOC_32"}, ELF::R_AARCH64_ABS32},
-        {{"BFD_RELOC_64"}, ELF::R_AARCH64_ABS64},
-    };
-    static constexpr auto RelocKinds = BUILD_ENUM_STRINGS(RelocKindDefs);
-
-    if (TT.isOSBinFormatELF())
+          {{"BFD_RELOC_NONE"}, ELF::R_AARCH64_NONE},
+          {{"BFD_RELOC_16"}, ELF::R_AARCH64_ABS16},
+          {{"BFD_RELOC_32"}, ELF::R_AARCH64_ABS32},
+          {{"BFD_RELOC_64"}, ELF::R_AARCH64_ABS64},
+      };
+      static constexpr auto RelocKinds = BUILD_ENUM_STRINGS(RelocKindDefs);
       TargetRelocKinds = RelocKinds;
+    } else if (TT.isOSBinFormatCOFF()) {
+      constexpr EnumStringDef<uint16_t> RelocKindDefs[] = {
+          {{"IMAGE_REL_ARM64_ABSOLUTE"}, COFF::IMAGE_REL_ARM64_ABSOLUTE},
+          {{"IMAGE_REL_ARM64_ADDR32"}, COFF::IMAGE_REL_ARM64_ADDR32},
+          {{"IMAGE_REL_ARM64_ADDR32NB"}, COFF::IMAGE_REL_ARM64_ADDR32NB},
+          {{"IMAGE_REL_ARM64_BRANCH26"}, COFF::IMAGE_REL_ARM64_BRANCH26},
+          {{"IMAGE_REL_ARM64_PAGEBASE_REL21"},
+           COFF::IMAGE_REL_ARM64_PAGEBASE_REL21},
+          {{"IMAGE_REL_ARM64_REL21"}, COFF::IMAGE_REL_ARM64_REL21},
+          {{"IMAGE_REL_ARM64_PAGEOFFSET_12A"},
+           COFF::IMAGE_REL_ARM64_PAGEOFFSET_12A},
+          {{"IMAGE_REL_ARM64_PAGEOFFSET_12L"},
+           COFF::IMAGE_REL_ARM64_PAGEOFFSET_12L},
+          {{"IMAGE_REL_ARM64_SECREL"}, COFF::IMAGE_REL_ARM64_SECREL},
+          {{"IMAGE_REL_ARM64_SECREL_LOW12A"},
+           COFF::IMAGE_REL_ARM64_SECREL_LOW12A},
+          {{"IMAGE_REL_ARM64_SECREL_HIGH12A"},
+           COFF::IMAGE_REL_ARM64_SECREL_HIGH12A},
+          {{"IMAGE_REL_ARM64_SECREL_LOW12L"},
+           COFF::IMAGE_REL_ARM64_SECREL_LOW12L},
+          {{"IMAGE_REL_ARM64_TOKEN"}, COFF::IMAGE_REL_ARM64_TOKEN},
+          {{"IMAGE_REL_ARM64_SECTION"}, COFF::IMAGE_REL_ARM64_SECTION},
+          {{"IMAGE_REL_ARM64_ADDR64"}, COFF::IMAGE_REL_ARM64_ADDR64},
+          {{"IMAGE_REL_ARM64_BRANCH19"}, COFF::IMAGE_REL_ARM64_BRANCH19},
+          {{"IMAGE_REL_ARM64_BRANCH14"}, COFF::IMAGE_REL_ARM64_BRANCH14},
+          {{"IMAGE_REL_ARM64_REL32"}, COFF::IMAGE_REL_ARM64_REL32},
+      };
+      static constexpr auto RelocKinds = BUILD_ENUM_STRINGS(RelocKindDefs);
+      TargetRelocKinds = RelocKinds;
+    }
   }
 
   MCFixupKindInfo getFixupKindInfo(MCFixupKind Kind) const override {
@@ -398,6 +429,13 @@ void AArch64AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
                                    const MCValue &Target, uint8_t *Data,
                                    uint64_t Value, bool IsResolved) {
   if (shouldForceRelocation(Fixup))
+    IsResolved = false;
+  // armasm64 leaves a BL to a symbol without an addend to the linker even
+  // within a section.
+  if (Fixup.getKind() == AArch64::fixup_aarch64_pcrel_call26 &&
+      Target.getAddSym() && !Target.getAddSym()->isTemporary() &&
+      !Target.getSubSym() && Target.getConstant() == 0 &&
+      getContext().getTargetOptions().isARMASMCompatible())
     IsResolved = false;
   maybeAddReloc(F, Fixup, Target, Value, IsResolved);
   MCFixupKind Kind = Fixup.getKind();

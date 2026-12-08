@@ -401,6 +401,20 @@ static std::string radixName(unsigned Radix) {
 ///   Hex integer: 0x[0-9a-fA-F]+ or [0x]?[0-9][0-9a-fA-F]*[hH]
 ///   Decimal integer: [1-9][0-9]*
 AsmToken AsmLexer::LexDigit() {
+  // ARMASM base-n integer: n_ddd for n in 2..9.
+  if (LexARMASM && CurPtr[-1] >= '2' && CurPtr[-1] <= '9' && *CurPtr == '_') {
+    unsigned Radix = CurPtr[-1] - '0';
+    const char *DigitsStart = ++CurPtr;
+    while (isAlnum(*CurPtr))
+      ++CurPtr;
+    StringRef Digits(DigitsStart, CurPtr - DigitsStart);
+    APInt Value(128, 0);
+    if (Digits.empty() || Digits.getAsInteger(Radix, Value))
+      return ReturnError(TokStart, "invalid base-" + std::to_string(Radix) +
+                                       " integer constant");
+    return intToken(StringRef(TokStart, CurPtr - TokStart), Value);
+  }
+
   // MASM-flavor binary integer: [01]+[yY] (if DefaultRadix < 16, [bByY])
   // MASM-flavor octal integer: [0-7]+[oOqQ]
   // MASM-flavor decimal integer: [0-9]+[tT] (if DefaultRadix < 16, [dDtT])
@@ -624,9 +638,16 @@ AsmToken AsmLexer::LexDigit() {
     return intToken(StringRef(TokStart, CurPtr - TokStart), Result);
   }
 
-  // Either octal or hexadecimal.
+  // Either octal (or decimal in ARMASM, which has no leading-zero octal
+  // syntax) or hexadecimal.
   APInt Value(128, 0, true);
-  unsigned Radix = doHexLookAhead(CurPtr, 8, LexMasmIntegers);
+  unsigned Radix = doHexLookAhead(CurPtr, LexARMASM ? 10 : 8, LexMasmIntegers);
+  if (LexARMASM && Radix == 10 &&
+      (*CurPtr == '.' || *CurPtr == 'e' || *CurPtr == 'E')) {
+    if (*CurPtr == '.')
+      ++CurPtr;
+    return LexFloatLiteral();
+  }
   StringRef Result(TokStart, CurPtr - TokStart);
   if (Result.getAsInteger(Radix, Value))
     return ReturnError(TokStart, "invalid " + radixName(Radix) + " number");
@@ -790,6 +811,9 @@ bool AsmLexer::isAtStartOfComment(const char *Ptr) {
   if (MAI.isHLASM() && !IsAtStartOfStatement)
     return false;
 
+  if (LexARMASM && *Ptr == ';')
+    return true;
+
   StringRef CommentString = MAI.getCommentString();
 
   if (CommentString.size() == 1)
@@ -946,6 +970,26 @@ AsmToken AsmLexer::LexToken() {
     }
     return AsmToken(AsmToken::Minus, StringRef(TokStart, 1));
   case '|':
+    if (LexARMASM) {
+      // |quoted symbol|: non-empty identifier enclosed in bars on this line.
+      // Per ARMASM rules (DUI0473M 7.1), ';' cannot appear inside |...|.
+      // Avoid swallowing standalone '|' operators (e.g. "1 | 2 | 3") by
+      // requiring non-whitespace immediately inside the bars, and let "||"
+      // fall through to PipePipe.
+      if (CurPtr != CurBuf.end() && *CurPtr != '|' && *CurPtr != ' ' &&
+          *CurPtr != '\t') {
+        const char *End = CurPtr;
+        while (End != CurBuf.end() && *End != '|' && *End != ';' &&
+               *End != '\n' && *End != '\r')
+          ++End;
+        if (End != CurBuf.end() && *End == '|' && End > CurPtr &&
+            End[-1] != ' ' && End[-1] != '\t') {
+          CurPtr = End + 1;
+          return AsmToken(AsmToken::Identifier,
+                          StringRef(TokStart, CurPtr - TokStart));
+        }
+      }
+    }
     if (*CurPtr == '|') {
       ++CurPtr;
       return AsmToken(AsmToken::PipePipe, StringRef(TokStart, 2));
@@ -953,6 +997,17 @@ AsmToken AsmLexer::LexToken() {
     return AsmToken(AsmToken::Pipe, StringRef(TokStart, 1));
   case '^': return AsmToken(AsmToken::Caret, StringRef(TokStart, 1));
   case '&':
+    if (LexARMASM && isHexDigit(*CurPtr)) {
+      // ARMASM hexadecimal integer: &FF.
+      const char *DigitsStart = CurPtr;
+      while (isAlnum(*CurPtr))
+        ++CurPtr;
+      StringRef Digits(DigitsStart, CurPtr - DigitsStart);
+      APInt Value(128, 0);
+      if (Digits.getAsInteger(16, Value))
+        return ReturnError(TokStart, "invalid hexadecimal number");
+      return intToken(StringRef(TokStart, CurPtr - TokStart), Value);
+    }
     if (*CurPtr == '&') {
       ++CurPtr;
       return AsmToken(AsmToken::AmpAmp, StringRef(TokStart, 2));

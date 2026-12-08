@@ -17,6 +17,7 @@
 #include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/MC/MCSubtargetInfo.h"
+#include "llvm/MC/MCTargetOptions.h"
 #include "llvm/Support/ARMBuildAttributes.h"
 
 using namespace llvm;
@@ -26,7 +27,10 @@ using namespace llvm;
 //
 
 ARMTargetStreamer::ARMTargetStreamer(MCStreamer &S)
-    : MCTargetStreamer(S), ConstantPools(new AssemblerConstantPools()) {}
+    : MCTargetStreamer(S), ConstantPools(new AssemblerConstantPools()) {
+  if (S.getContext().getTargetOptions().isARMASMCompatible())
+    ConstantPools->setARMASMLayout(true);
+}
 
 ARMTargetStreamer::~ARMTargetStreamer() = default;
 
@@ -36,8 +40,17 @@ const MCExpr *ARMTargetStreamer::addConstantPoolEntry(const MCExpr *Expr, SMLoc 
   return ConstantPools->addEntry(Streamer, Expr, 4, Loc);
 }
 
+bool ARMTargetStreamer::hasCurrentConstantPool() {
+  return ConstantPools->hasEntriesForCurrentSection(Streamer);
+}
+
 void ARMTargetStreamer::emitCurrentConstantPool() {
   ConstantPools->emitForCurrentSection(Streamer);
+  ConstantPools->clearCacheForCurrentSection(Streamer);
+}
+
+void ARMTargetStreamer::emitCurrentConstantPoolAtSectionEnd() {
+  ConstantPools->emitForCurrentSection(Streamer, /*AtSectionEnd=*/true);
   ConstantPools->clearCacheForCurrentSection(Streamer);
 }
 
