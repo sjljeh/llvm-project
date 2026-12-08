@@ -129,6 +129,20 @@ public:
 
   virtual void emitConstantPools();
 
+  /// Emit the constant pool for the current section (.ltorg), for targets
+  /// that implement ldr= constant pools.
+  virtual void emitCurrentConstantPool() {}
+
+  /// Emit the constant pool for the current section where the section ends,
+  /// which armasm aligns differently from a pool placed by LTORG.
+  virtual void emitCurrentConstantPoolAtSectionEnd() {
+    emitCurrentConstantPool();
+  }
+
+  /// Whether the current section has ldr= constant pool entries waiting to be
+  /// emitted.
+  virtual bool hasCurrentConstantPool() { return false; }
+
   virtual void finish();
 };
 
@@ -202,7 +216,9 @@ public:
 
   /// Callback used to implement the .ltorg directive.
   /// Emit contents of constant pool for the current section.
-  void emitCurrentConstantPool();
+  void emitCurrentConstantPool() override;
+  void emitCurrentConstantPoolAtSectionEnd() override;
+  bool hasCurrentConstantPool() override;
 
 private:
   std::unique_ptr<AssemblerConstantPools> ConstantPools;
@@ -266,6 +282,12 @@ protected:
 
   // Symbol of the current epilog for which we are processing SEH directives.
   WinEH::FrameInfo::Epilog *CurrentWinEpilog = nullptr;
+
+public:
+  class InstructionObserver;
+
+protected:
+  InstructionObserver *InstObserver = nullptr;
 
   MCFragment *CurFrag = nullptr;
 
@@ -361,6 +383,12 @@ public:
   unsigned getNumWinFrameInfos() { return WinFrameInfos.size(); }
   ArrayRef<std::unique_ptr<WinEH::FrameInfo>> getWinFrameInfos() const {
     return WinFrameInfos;
+  }
+
+  void setCurrentWinEHHandlerDataSymbol(MCSymbol *Symbol) {
+    assert(CurrentWinFrameInfo && !CurrentWinFrameInfo->End &&
+           "missing active WinEH frame");
+    CurrentWinFrameInfo->Symbol = Symbol;
   }
 
   WinEH::FrameInfo::Epilog *getCurrentWinEpilog() const {
@@ -783,6 +811,13 @@ public:
 
   virtual void emitSLEB128Value(const MCExpr *Value);
 
+  /// Emit an unsigned integer using the compact encoding consumed by
+  /// __CxxFrameHandler4. Symbol differences are relaxed after layout.
+  virtual void emitWinEH4Value(const MCExpr *Value);
+
+  /// Emit a constant in the compact EH4 encoding and return its encoded size.
+  unsigned emitWinEH4IntValue(uint32_t Value);
+
   /// Special case of EmitULEB128Value that avoids the client having to
   /// pass in a MCExpr for constant integers.
   unsigned emitULEB128IntValue(uint64_t Value, unsigned PadTo = 0);
@@ -1104,6 +1139,14 @@ public:
   virtual void emitWinCFIEndEpilogue(SMLoc Loc = SMLoc());
   virtual void emitWinCFIUnwindV2Start(SMLoc Loc = SMLoc());
   virtual void emitWinCFIUnwindVersion(uint8_t Version, SMLoc Loc = SMLoc());
+  /// Records an NTUW state rule (llvm/Support/NTRISCWinEH.h) that holds from
+  /// the current position on, in the prologue or in the current epilogue.
+  virtual void emitWinCFIStateRule(unsigned Opcode, unsigned Register,
+                                   int64_t Operand, SMLoc Loc = SMLoc());
+  /// Sets the NTUW establisher frame: Register + Offset, or CFA + Offset when
+  /// Register is 0.
+  virtual void emitWinCFIEstablisher(unsigned Register, int64_t Offset,
+                                     SMLoc Loc = SMLoc());
 
   /// Set the default unwind version for new WinCFI frames.
   void setDefaultWinCFIUnwindVersion(uint8_t V) {
@@ -1138,6 +1181,22 @@ public:
 
   /// Emit the given \p Instruction into the current section.
   virtual void emitInstruction(const MCInst &Inst, const MCSubtargetInfo &STI);
+
+  /// Receives every instruction just before a streamer emits it.
+  class LLVM_ABI InstructionObserver {
+  public:
+    virtual ~InstructionObserver();
+    virtual void observeInstruction(const MCInst &Inst,
+                                    const MCSubtargetInfo &STI) = 0;
+  };
+  void setInstructionObserver(InstructionObserver *Observer) {
+    InstObserver = Observer;
+  }
+  InstructionObserver *getInstructionObserver() const { return InstObserver; }
+  /// The Windows unwind frame being described, if any.
+  const WinEH::FrameInfo *getCurrentWinFrame() const {
+    return CurrentWinFrameInfo;
+  }
 
   /// Emit the a pseudo probe into the current section.
   virtual void emitPseudoProbe(uint64_t Guid, uint64_t Index, uint64_t Type,
