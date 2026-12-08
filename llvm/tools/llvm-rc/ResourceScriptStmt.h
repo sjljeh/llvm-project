@@ -340,6 +340,20 @@ public:
   Twine getResourceTypeName() const override { return "LANGUAGE"; }
 };
 
+// #pragma code_page(...) directive. Changes the active input code page for
+// subsequent strings until the next #pragma code_page(...). std::nullopt
+// represents #pragma code_page(default), restoring the CLI/default code page.
+class CodePageResource : public OptionalStmt {
+public:
+  std::optional<unsigned> CodePage;
+
+  explicit CodePageResource(std::optional<unsigned> CP) : CodePage(CP) {}
+  raw_ostream &log(raw_ostream &) const override;
+
+  Error visit(Visitor *V) const override { return V->visitCodePageStmt(this); }
+  Twine getResourceTypeName() const override { return "CODE_PAGE"; }
+};
+
 // ACCELERATORS resource. Defines a named table of accelerators for the app.
 //
 // Ref: msdn.microsoft.com/en-us/library/windows/desktop/aa380610(v=vs.85).aspx
@@ -696,6 +710,7 @@ public:
   std::optional<IntWithNotMask> Style;
   std::optional<uint32_t> ExtStyle, HelpID;
   IntOrString Class;
+  std::vector<IntOrString> CreationData;
 
   // Control classes as described in DLGITEMTEMPLATEEX documentation.
   //
@@ -720,10 +735,12 @@ public:
           uint32_t PosX, uint32_t PosY, uint32_t ItemWidth, uint32_t ItemHeight,
           std::optional<IntWithNotMask> ItemStyle,
           std::optional<uint32_t> ExtItemStyle,
-          std::optional<uint32_t> CtlHelpID, IntOrString CtlClass)
+          std::optional<uint32_t> CtlHelpID, IntOrString CtlClass,
+          std::vector<IntOrString> &&CtlCreationData)
       : Type(CtlType), Title(CtlTitle), ID(CtlID), X(PosX), Y(PosY),
         Width(ItemWidth), Height(ItemHeight), Style(ItemStyle),
-        ExtStyle(ExtItemStyle), HelpID(CtlHelpID), Class(CtlClass) {}
+        ExtStyle(ExtItemStyle), HelpID(CtlHelpID), Class(CtlClass),
+        CreationData(std::move(CtlCreationData)) {}
 
   static const StringMap<CtlInfo> SupportedCtls;
 

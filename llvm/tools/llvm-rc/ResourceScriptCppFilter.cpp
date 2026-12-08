@@ -12,8 +12,10 @@
 
 #include "ResourceScriptCppFilter.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/Support/Error.h"
 
-#include <vector>
+#include <optional>
+#include <string>
 
 using namespace llvm;
 
@@ -23,12 +25,11 @@ class Filter {
 public:
   explicit Filter(StringRef Input) : Data(Input), DataLength(Input.size()) {}
 
-  std::string run();
+  Expected<std::string> run();
 
 private:
-  // Parse the line, returning whether the line should be included in
-  // the output.
-  bool parseLine(StringRef Line);
+  // Parse the line and append any retained content to Output.
+  Error parseLine(StringRef RawLine, std::string &Output);
 
   bool streamEof() const;
 
@@ -39,8 +40,13 @@ private:
   bool Outputting = true;
 };
 
-std::string Filter::run() {
-  std::vector<StringRef> Output;
+Expected<std::string> Filter::run() {
+  std::string Output;
+  Output.reserve(DataLength);
+
+  // Skip a leading UTF-8 BOM so a #pragma on line 1 is recognized.
+  if (Data.starts_with("\xef\xbb\xbf"))
+    Pos = 3;
 
   while (!streamEof() && Pos != StringRef::npos) {
     size_t LineStart = Pos;
@@ -48,27 +54,93 @@ std::string Filter::run() {
     Pos = Data.find_first_not_of("\r\n", Pos);
     StringRef Line = Data.take_front(Pos).drop_front(LineStart);
 
-    if (parseLine(Line))
-      Output.push_back(Line);
+    if (Error Err = parseLine(Line, Output))
+      return std::move(Err);
   }
 
-  return llvm::join(Output, "");
+  return Output;
 }
 
-bool Filter::parseLine(StringRef Line) {
-  Line = Line.ltrim();
+Error Filter::parseLine(StringRef RawLine, std::string &Output) {
+  StringRef Line = RawLine.ltrim();
 
   if (!Line.consume_front("#")) {
     // A normal content line, filtered according to the current mode.
-    return Outputting;
+    if (Outputting)
+      Output += RawLine;
+    return Error::success();
   }
 
-  // Found a preprocessing directive line. From here on, we always return
-  // false since the preprocessing directives should be filtered out.
+  // Found a preprocessing directive line. Preserve #pragma code_page(...) as a
+  // normalized directive for the parser, and filter out all other directives.
+  StringRef Directive = Line.ltrim(" \t");
+  if (Outputting && Directive.consume_front_insensitive("pragma") &&
+      !Directive.empty() &&
+      (Directive.front() == ' ' || Directive.front() == '\t')) {
+    Directive = Directive.ltrim(" \t");
+    if (Directive.consume_front_insensitive("code_page") &&
+        (Directive.empty() ||
+         (!isAlnum(Directive.front()) && Directive.front() != '_'))) {
+      Directive = Directive.rtrim(" \t\r\n").ltrim(" \t");
+      if (!Directive.consume_front("("))
+        return make_error<StringError>(
+            "Invalid #pragma code_page directive: expected '('",
+            inconvertibleErrorCode());
+      Directive = Directive.ltrim(" \t");
+
+      std::optional<uint64_t> CodePage;
+      if (Directive.consume_front_insensitive("default")) {
+        if (!Directive.empty() &&
+            (isAlnum(Directive.front()) || Directive.front() == '_'))
+          return make_error<StringError>("Invalid #pragma code_page directive",
+                                         inconvertibleErrorCode());
+      } else {
+        uint64_t Value = 0;
+        if (Directive.consumeInteger(10, Value))
+          return make_error<StringError>(
+              "Invalid #pragma code_page directive: expected code page or "
+              "'default'",
+              inconvertibleErrorCode());
+        CodePage = Value;
+      }
+
+      Directive = Directive.ltrim(" \t");
+      if (!Directive.consume_front(")"))
+        return make_error<StringError>(
+            "Invalid #pragma code_page directive: expected ')'",
+            inconvertibleErrorCode());
+
+      Directive = Directive.ltrim(" \t");
+      while (Directive.consume_front("/*")) {
+        size_t EndComment = Directive.find("*/");
+        if (EndComment == StringRef::npos)
+          return make_error<StringError>(
+              "Invalid #pragma code_page directive: unclosed comment",
+              inconvertibleErrorCode());
+        Directive = Directive.drop_front(EndComment + 2).ltrim(" \t");
+      }
+      if (!Directive.empty() && !Directive.starts_with("//"))
+        return make_error<StringError>(
+            "Invalid #pragma code_page directive: unexpected trailing tokens",
+            inconvertibleErrorCode());
+
+      if (CodePage) {
+        if (*CodePage > 0xffff)
+          return make_error<StringError>(
+              "Invalid code page: " + Twine(*CodePage),
+              inconvertibleErrorCode());
+        Output += "#pragma code_page(" + std::to_string(*CodePage) + ")\n";
+      } else {
+        Output += "#pragma code_page(default)\n";
+      }
+      return Error::success();
+    }
+    return Error::success();
+  }
 
   Line.consume_front("line");
   if (!Line.starts_with(" "))
-    return false; // Not a line directive (pragma etc).
+    return Error::success(); // Not a line directive (pragma etc).
 
   // #line 123 "path/file.h"
   // # 123 "path/file.h" 1
@@ -78,12 +150,12 @@ bool Filter::parseLine(StringRef Line) {
 
   size_t N;
   if (Line.consumeInteger(10, N)) // Returns true to signify an error
-    return false;
+    return Error::success();
 
   Line = Line.ltrim();
 
   if (!Line.consume_front("\""))
-    return false; // Malformed line, no quote found.
+    return Error::success(); // Malformed line, no quote found.
 
   // Split the string at the last quote (in case the path name had
   // escaped quotes as well).
@@ -97,7 +169,7 @@ bool Filter::parseLine(StringRef Line) {
     Outputting = true;
   }
 
-  return false;
+  return Error::success();
 }
 
 bool Filter::streamEof() const { return Pos == DataLength; }
@@ -106,6 +178,8 @@ bool Filter::streamEof() const { return Pos == DataLength; }
 
 namespace llvm {
 
-std::string filterCppOutput(StringRef Input) { return Filter(Input).run(); }
+Expected<std::string> filterCppOutput(StringRef Input) {
+  return Filter(Input).run();
+}
 
 } // namespace llvm

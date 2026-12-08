@@ -43,6 +43,9 @@ RCParser::RCParser(std::vector<RCToken> TokenList)
 bool RCParser::isEof() const { return CurLoc == End; }
 
 RCParser::ParseType RCParser::parseSingleResource() {
+  if (isNextTokenKind(Kind::PragmaCodePage))
+    return parseCodePageResource();
+
   // The first thing we read is usually a resource's name. However, in some
   // cases (LANGUAGE and STRINGTABLE) the resources don't have their names
   // and the first token to be read is the type.
@@ -436,6 +439,9 @@ RCParser::parseOptionalStatements(OptStmtType StmtsType) {
 
 Expected<std::unique_ptr<OptionalStmt>>
 RCParser::parseSingleOptionalStatement(OptStmtType StmtsType) {
+  if (isNextTokenKind(Kind::PragmaCodePage))
+    return parseCodePageStmt();
+
   ASSIGN_OR_RETURN(TypeToken, readIdentifier());
   if (TypeToken->equals_insensitive("CHARACTERISTICS"))
     return parseCharacteristicsStmt();
@@ -461,6 +467,23 @@ RCParser::parseSingleOptionalStatement(OptStmtType StmtsType) {
 
   return getExpectedError("optional statement type, BEGIN or '{'",
                           /* IsAlreadyRead = */ true);
+}
+
+RCParser::ParseType RCParser::parseCodePageResource() {
+  return parseCodePageStmt();
+}
+
+RCParser::ParseOptionType RCParser::parseCodePageStmt() {
+  const RCToken &Tok = read();
+  StringRef Val = Tok.value();
+  if (!Val.consume_front("#pragma code_page(") || !Val.consume_back(")"))
+    return getExpectedError("valid #pragma code_page directive", true);
+  if (Val == "default")
+    return std::make_unique<CodePageResource>(std::nullopt);
+  unsigned CodePage = 0;
+  if (Val.getAsInteger(10, CodePage) || CodePage > 0xffff)
+    return getExpectedError("valid code page", true);
+  return std::make_unique<CodePageResource>(CodePage);
 }
 
 RCParser::ParseType RCParser::parseLanguageResource() {
@@ -527,7 +550,7 @@ RCParser::ParseType RCParser::parseDialogResource(bool IsExtended) {
       HelpID, std::move(*OptStatements), IsExtended, MemoryFlags);
 
   while (!consumeOptionalType(Kind::BlockEnd)) {
-    ASSIGN_OR_RETURN(ControlDefResult, parseControl());
+    ASSIGN_OR_RETURN(ControlDefResult, parseControl(IsExtended));
     Dialog->addControl(std::move(*ControlDefResult));
   }
 
@@ -551,6 +574,12 @@ RCParser::ParseType RCParser::parseUserDefinedResource(IntOrString Type) {
     break;
   }
 
+  ASSIGN_OR_RETURN(Data, parseDataBlock());
+  return std::make_unique<UserDefinedResource>(Type, std::move(*Data),
+                                               MemoryFlags);
+}
+
+Expected<std::vector<IntOrString>> RCParser::parseDataBlock() {
   RETURN_IF_ERROR(consumeType(Kind::BlockBegin));
   std::vector<IntOrString> Data;
 
@@ -564,8 +593,7 @@ RCParser::ParseType RCParser::parseUserDefinedResource(IntOrString Type) {
     }
   }
 
-  return std::make_unique<UserDefinedResource>(Type, std::move(Data),
-                                               MemoryFlags);
+  return Data;
 }
 
 RCParser::ParseType RCParser::parseVersionInfoResource() {
@@ -577,7 +605,7 @@ RCParser::ParseType RCParser::parseVersionInfoResource() {
       std::move(**BlockResult), std::move(*FixedResult), MemoryFlags);
 }
 
-Expected<Control> RCParser::parseControl() {
+Expected<Control> RCParser::parseControl(bool IsExtended) {
   // Each control definition (except CONTROL) follows one of the schemes below
   // depending on the control class:
   //  [class] text, id, x, y, width, height [, style] [, exstyle] [, helpID]
@@ -637,8 +665,17 @@ Expected<Control> RCParser::parseControl() {
     HelpID = *Val;
   }
 
+  std::vector<IntOrString> CreationData;
+  if (isNextTokenKind(Kind::BlockBegin)) {
+    if (!IsExtended)
+      return getExpectedError("control type, END or '}'");
+    ASSIGN_OR_RETURN(Data, parseDataBlock());
+    CreationData = std::move(*Data);
+  }
+
   return Control(*ClassResult, Caption, *ID, (*Args)[0], (*Args)[1], (*Args)[2],
-                 (*Args)[3], Style, ExStyle, HelpID, Class);
+                 (*Args)[3], Style, ExStyle, HelpID, Class,
+                 std::move(CreationData));
 }
 
 RCParser::ParseType RCParser::parseBitmapResource() {
