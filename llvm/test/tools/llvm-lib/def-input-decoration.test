@@ -1,0 +1,109 @@
+# RUN: rm -rf %t && split-file %s %t
+# RUN: llvm-mc -filetype=obj -triple=i686-windows-msvc %t/stub.s -o %t/stub.obj
+# RUN: llvm-lib /machine:x86 /def:%t/test.def /out:%t/test.lib %t/stub.obj
+# RUN: llvm-readobj %t/test.lib | FileCheck %s
+# RUN: llvm-mc -filetype=obj -triple=x86_64-windows-msvc %t/stub64.s -o %t/stub64.obj
+# RUN: llvm-lib /machine:x64 /def:%t/x64.def /out:%t/test64.lib %t/stub64.obj
+# RUN: llvm-readobj %t/test64.lib | FileCheck %s --check-prefix=X64
+
+# CHECK:      File: test.dll
+# CHECK-NEXT: Format: COFF-import-file-i386
+# CHECK-NEXT: Type: code
+# CHECK-NEXT: Name type: undecorate
+# CHECK-NEXT: Export name: func
+# CHECK-NEXT: Symbol: __imp__func@4
+# CHECK-NEXT: Symbol: _func@4
+# CHECK-EMPTY:
+# CHECK-NEXT: File: test.dll
+# CHECK-NEXT: Format: COFF-import-file-i386
+# CHECK-NEXT: Type: data
+# CHECK-NEXT: Name type: noprefix
+# CHECK-NEXT: Export name: data_sym
+# CHECK-NEXT: Symbol: __imp__data_sym
+# CHECK-EMPTY:
+# CHECK-NEXT: File: test.dll
+# CHECK-NEXT: Format: COFF-import-file-i386
+# CHECK-NEXT: Type: code
+# CHECK-NEXT: Name type: noprefix
+# CHECK-NEXT: Export name: already@4
+# CHECK-NEXT: Symbol: __imp__already@4
+# CHECK-NEXT: Symbol: _already@4
+# CHECK-EMPTY:
+# CHECK-NEXT: File: test.dll
+# CHECK-NEXT: Format: COFF-import-file-i386
+# CHECK-NEXT: Type: code
+# CHECK-NEXT: Name type: noprefix
+# CHECK-NEXT: Export name: nondigit
+# CHECK-NEXT: Symbol: __imp__nondigit
+# CHECK-NEXT: Symbol: _nondigit
+# CHECK-EMPTY:
+# CHECK-NEXT: File: test.dll
+# CHECK-NEXT: Format: COFF-import-file-i386
+# CHECK-NEXT: Type: code
+# CHECK-NEXT: Name type: noprefix
+# CHECK-NEXT: Export name: ambig
+# CHECK-NEXT: Symbol: __imp__ambig
+# CHECK-NEXT: Symbol: _ambig
+
+# X64:      File: test64.dll
+# X64-NEXT: Format: COFF-import-file-x86-64
+# X64-NEXT: Type: code
+# X64-NEXT: Name type: undecorate
+# X64-NEXT: Export name: vfunc
+# X64-NEXT: Symbol: __imp_vfunc@@16
+# X64-NEXT: Symbol: vfunc@@16
+# X64-EMPTY:
+# X64-NEXT: File: test64.dll
+# X64-NEXT: Format: COFF-import-file-x86-64
+# X64-NEXT: Type: code
+# X64-NEXT: Name type: undecorate
+# X64-NEXT: Export name: _uvfunc
+# X64-NEXT: Symbol: __imp__uvfunc@@16
+# X64-NEXT: Symbol: _uvfunc@@16
+# X64-EMPTY:
+# X64-NEXT: File: {{.*}}test64.lib(test64.dll)
+# X64-NEXT: Format: COFF-x86-64
+# X64-NOT:  Name type: export as
+
+#--- test.def
+LIBRARY test.dll
+EXPORTS
+        func=stub
+        data_sym DATA
+        _already@4=stub
+        nondigit
+        ambig
+
+#--- stub.s
+        .text
+        .globl  _stub@4
+_stub@4:
+        retl    $4
+        .globl  _data_sym@4
+_data_sym@4:
+        retl    $4
+        .globl  _nondigit@foo
+_nondigit@foo:
+        retl
+        .globl  _ambig@4
+_ambig@4:
+        retl    $4
+        .globl  _ambig@8
+_ambig@8:
+        retl    $8
+
+#--- x64.def
+LIBRARY test64.dll
+EXPORTS
+        vfunc
+        _uvfunc
+        alias == _uvfunc
+
+#--- stub64.s
+        .text
+        .globl  vfunc@@16
+vfunc@@16:
+        retq
+        .globl  _uvfunc@@16
+_uvfunc@@16:
+        retq

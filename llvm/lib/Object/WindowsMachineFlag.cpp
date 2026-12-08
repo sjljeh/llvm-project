@@ -22,6 +22,8 @@ using namespace llvm;
 COFF::MachineTypes llvm::getMachineType(StringRef S) {
   // Flags must be a superset of Microsoft lib.exe /machine flags.
   return StringSwitch<COFF::MachineTypes>(S.lower())
+      .Case("alpha", COFF::IMAGE_FILE_MACHINE_ALPHA)
+      .Case("alpha64", COFF::IMAGE_FILE_MACHINE_ALPHA64)
       .Cases({"x64", "amd64"}, COFF::IMAGE_FILE_MACHINE_AMD64)
       .Cases({"x86", "i386"}, COFF::IMAGE_FILE_MACHINE_I386)
       .Case("arm", COFF::IMAGE_FILE_MACHINE_ARMNT)
@@ -29,11 +31,18 @@ COFF::MachineTypes llvm::getMachineType(StringRef S) {
       .Case("arm64ec", COFF::IMAGE_FILE_MACHINE_ARM64EC)
       .Case("arm64x", COFF::IMAGE_FILE_MACHINE_ARM64X)
       .Case("mips", COFF::IMAGE_FILE_MACHINE_R4000)
+      .Case("ppc", COFF::IMAGE_FILE_MACHINE_POWERPC)
+      .Case("riscv32", COFF::IMAGE_FILE_MACHINE_RISCV32)
+      .Case("riscv64", COFF::IMAGE_FILE_MACHINE_RISCV64)
       .Default(COFF::IMAGE_FILE_MACHINE_UNKNOWN);
 }
 
 StringRef llvm::machineToStr(COFF::MachineTypes MT) {
   switch (MT) {
+  case COFF::IMAGE_FILE_MACHINE_ALPHA:
+    return "alpha";
+  case COFF::IMAGE_FILE_MACHINE_ALPHA64:
+    return "alpha64";
   case COFF::IMAGE_FILE_MACHINE_ARMNT:
     return "arm";
   case COFF::IMAGE_FILE_MACHINE_ARM64:
@@ -48,6 +57,12 @@ StringRef llvm::machineToStr(COFF::MachineTypes MT) {
     return "x86";
   case COFF::IMAGE_FILE_MACHINE_R4000:
     return "mips";
+  case COFF::IMAGE_FILE_MACHINE_POWERPC:
+    return "ppc";
+  case COFF::IMAGE_FILE_MACHINE_RISCV32:
+    return "riscv32";
+  case COFF::IMAGE_FILE_MACHINE_RISCV64:
+    return "riscv64";
   default:
     return "unknown";
   }

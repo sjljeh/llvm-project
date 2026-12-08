@@ -61,6 +61,8 @@ void ScalarEnumerationTraits<COFF::MachineTypes>::enumeration(
     IO &IO, COFF::MachineTypes &Value) {
   ECase(IMAGE_FILE_MACHINE_UNKNOWN);
   ECase(IMAGE_FILE_MACHINE_AM33);
+  ECase(IMAGE_FILE_MACHINE_ALPHA);
+  ECase(IMAGE_FILE_MACHINE_ALPHA64);
   ECase(IMAGE_FILE_MACHINE_AMD64);
   ECase(IMAGE_FILE_MACHINE_ARM);
   ECase(IMAGE_FILE_MACHINE_ARMNT);
@@ -202,6 +204,34 @@ void ScalarEnumerationTraits<COFF::RelocationTypesMips>::enumeration(
   ECase(IMAGE_REL_MIPS_PAIR);
 }
 
+void ScalarEnumerationTraits<COFF::RelocationTypesAlpha>::enumeration(
+    IO &IO, COFF::RelocationTypesAlpha &Value) {
+  ECase(IMAGE_REL_ALPHA_ABSOLUTE);
+  ECase(IMAGE_REL_ALPHA_REFLONG);
+  ECase(IMAGE_REL_ALPHA_REFQUAD);
+  ECase(IMAGE_REL_ALPHA_GPREL32);
+  ECase(IMAGE_REL_ALPHA_LITERAL);
+  ECase(IMAGE_REL_ALPHA_LITUSE);
+  ECase(IMAGE_REL_ALPHA_GPDISP);
+  ECase(IMAGE_REL_ALPHA_BRADDR);
+  ECase(IMAGE_REL_ALPHA_HINT);
+  ECase(IMAGE_REL_ALPHA_INLINE_REFLONG);
+  ECase(IMAGE_REL_ALPHA_REFHI);
+  ECase(IMAGE_REL_ALPHA_REFLO);
+  ECase(IMAGE_REL_ALPHA_PAIR);
+  ECase(IMAGE_REL_ALPHA_MATCH);
+  ECase(IMAGE_REL_ALPHA_SECTION);
+  ECase(IMAGE_REL_ALPHA_SECREL);
+  ECase(IMAGE_REL_ALPHA_REFLONGNB);
+  ECase(IMAGE_REL_ALPHA_SECRELLO);
+  ECase(IMAGE_REL_ALPHA_SECRELHI);
+  ECase(IMAGE_REL_ALPHA_REFQ3);
+  ECase(IMAGE_REL_ALPHA_REFQ2);
+  ECase(IMAGE_REL_ALPHA_REFQ1);
+  ECase(IMAGE_REL_ALPHA_GPRELLO);
+  ECase(IMAGE_REL_ALPHA_GPRELHI);
+}
+
 void ScalarEnumerationTraits<COFF::RelocationTypesARM>::enumeration(
     IO &IO, COFF::RelocationTypesARM &Value) {
   ECase(IMAGE_REL_ARM_ABSOLUTE);
@@ -243,6 +273,57 @@ void ScalarEnumerationTraits<COFF::RelocationTypesARM64>::enumeration(
   ECase(IMAGE_REL_ARM64_BRANCH19);
   ECase(IMAGE_REL_ARM64_BRANCH14);
   ECase(IMAGE_REL_ARM64_REL32);
+}
+
+void ScalarEnumerationTraits<COFF::RelocationTypesRISCV>::enumeration(
+    IO &IO, COFF::RelocationTypesRISCV &Value) {
+  ECase(IMAGE_REL_RISCV_ABSOLUTE);
+  ECase(IMAGE_REL_RISCV_ADDR32);
+  ECase(IMAGE_REL_RISCV_ADDR32NB);
+  ECase(IMAGE_REL_RISCV_ADDR64);
+  ECase(IMAGE_REL_RISCV_REL32);
+  ECase(IMAGE_REL_RISCV_BRANCH);
+  ECase(IMAGE_REL_RISCV_JAL);
+  ECase(IMAGE_REL_RISCV_CALL);
+  ECase(IMAGE_REL_RISCV_PCREL_HI20);
+  ECase(IMAGE_REL_RISCV_PCREL_LO12_I);
+  ECase(IMAGE_REL_RISCV_PCREL_LO12_S);
+  ECase(IMAGE_REL_RISCV_HI20);
+  ECase(IMAGE_REL_RISCV_LO12_I);
+  ECase(IMAGE_REL_RISCV_LO12_S);
+  ECase(IMAGE_REL_RISCV_SECTION);
+  ECase(IMAGE_REL_RISCV_SECREL);
+  ECase(IMAGE_REL_RISCV_RVC_JUMP);
+  ECase(IMAGE_REL_RISCV_RVC_BRANCH);
+}
+
+void ScalarEnumerationTraits<COFF::RelocationTypesPPC>::enumeration(
+    IO &IO, COFF::RelocationTypesPPC &Value) {
+  ECase(IMAGE_REL_PPC_ABSOLUTE);
+  ECase(IMAGE_REL_PPC_ADDR64);
+  ECase(IMAGE_REL_PPC_ADDR32);
+  ECase(IMAGE_REL_PPC_ADDR24);
+  ECase(IMAGE_REL_PPC_ADDR16);
+  ECase(IMAGE_REL_PPC_ADDR14);
+  ECase(IMAGE_REL_PPC_REL24);
+  ECase(IMAGE_REL_PPC_REL14);
+  ECase(IMAGE_REL_PPC_TOCREL16);
+  ECase(IMAGE_REL_PPC_TOCREL14);
+  ECase(IMAGE_REL_PPC_ADDR32NB);
+  ECase(IMAGE_REL_PPC_SECREL);
+  ECase(IMAGE_REL_PPC_SECTION);
+  ECase(IMAGE_REL_PPC_IFGLUE);
+  ECase(IMAGE_REL_PPC_IMGLUE);
+  ECase(IMAGE_REL_PPC_SECREL16);
+  ECase(IMAGE_REL_PPC_REFHI);
+  ECase(IMAGE_REL_PPC_REFLO);
+  ECase(IMAGE_REL_PPC_PAIR);
+  ECase(IMAGE_REL_PPC_SECRELLO);
+  ECase(IMAGE_REL_PPC_SECRELHI);
+  ECase(IMAGE_REL_PPC_GPREL);
+  ECase(IMAGE_REL_PPC_TOKEN);
+  // Types combined with the NEG, BRTAKEN, BRNTAKEN or TOCDEFN flags.
+  IO.enumFallback<Hex16>(Value);
 }
 
 void ScalarEnumerationTraits<COFF::WindowsSubsystem>::enumeration(
@@ -450,12 +531,25 @@ void MappingTraits<COFFYAML::Relocation>::mapping(IO &IO,
     MappingNormalization<NType<COFF::RelocationTypesMips>, uint16_t> NT(
         IO, Rel.Type);
     IO.mapRequired("Type", NT->Type);
+  } else if (H.Machine == COFF::IMAGE_FILE_MACHINE_ALPHA ||
+             H.Machine == COFF::IMAGE_FILE_MACHINE_ALPHA64) {
+    MappingNormalization<NType<COFF::RelocationTypesAlpha>, uint16_t> NT(
+        IO, Rel.Type);
+    IO.mapRequired("Type", NT->Type);
   } else if (H.Machine == COFF::IMAGE_FILE_MACHINE_ARMNT) {
     MappingNormalization<NType<COFF::RelocationTypesARM>, uint16_t> NT(
         IO, Rel.Type);
     IO.mapRequired("Type", NT->Type);
   } else if (COFF::isAnyArm64(H.Machine)) {
     MappingNormalization<NType<COFF::RelocationTypesARM64>, uint16_t> NT(
+        IO, Rel.Type);
+    IO.mapRequired("Type", NT->Type);
+  } else if (H.Machine == COFF::IMAGE_FILE_MACHINE_POWERPC) {
+    MappingNormalization<NType<COFF::RelocationTypesPPC>, uint16_t> NT(IO, Rel.Type);
+    IO.mapRequired("Type", NT->Type);
+  } else if (H.Machine == COFF::IMAGE_FILE_MACHINE_RISCV32 ||
+             H.Machine == COFF::IMAGE_FILE_MACHINE_RISCV64) {
+    MappingNormalization<NType<COFF::RelocationTypesRISCV>, uint16_t> NT(
         IO, Rel.Type);
     IO.mapRequired("Type", NT->Type);
   } else {
