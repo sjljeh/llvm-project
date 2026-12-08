@@ -123,6 +123,8 @@ void Object::truncateSections(function_ref<bool(const Section &)> ToTruncate) {
     if (ToTruncate(Sec)) {
       Sec.clearContents();
       Sec.Relocs.clear();
+      Sec.AddrsigSyms.reset();
+      Sec.AddrsigError.reset();
       Sec.Header.SizeOfRawData = 0;
     }
   }
