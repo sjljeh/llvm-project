@@ -279,20 +279,12 @@ void LiveIntervals::computeRegMasks() {
     std::pair<unsigned, unsigned> &RMB = RegMaskBlocks[MBB.getNumber()];
     RMB.first = RegMaskSlots.size();
 
-    // Some block starts, such as EH funclets, create masks.
+    // Some block starts, such as EH funclets and unwinder-clobbered EH pads,
+    // create masks.
     if (const uint32_t *Mask = MBB.getBeginClobberMask(TRI)) {
       RegMaskSlots.push_back(Indexes->getMBBStartIdx(&MBB));
       RegMaskBits.push_back(Mask);
     }
-
-    // Unwinders may clobber additional registers.
-    // FIXME: This functionality can possibly be merged into
-    // MachineBasicBlock::getBeginClobberMask().
-    if (MBB.isEHPad())
-      if (auto *Mask = TRI->getCustomEHPadPreservedMask(*MBB.getParent())) {
-        RegMaskSlots.push_back(Indexes->getMBBStartIdx(&MBB));
-        RegMaskBits.push_back(Mask);
-      }
 
     for (const MachineInstr &MI : MBB) {
       for (const MachineOperand &MO : MI.operands()) {
