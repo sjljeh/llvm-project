@@ -16,6 +16,7 @@
 #include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCFixup.h"
 #include "llvm/MC/MCObjectWriter.h"
+#include "llvm/MC/MCTargetOptions.h"
 #include "llvm/MC/MCValue.h"
 #include "llvm/MC/MCWinCOFFObjectWriter.h"
 #include "llvm/Support/Casting.h"
@@ -48,6 +49,9 @@ unsigned AArch64WinCOFFObjectWriter::getRelocType(
     MCContext &Ctx, const MCValue &Target, const MCFixup &Fixup,
     bool IsCrossSection, const MCAsmBackend &MAB) const {
   unsigned FixupKind = Fixup.getKind();
+  if (mc::isRelocation(Fixup.getKind()))
+    return Fixup.getKind() - FirstLiteralRelocationKind;
+
   bool PCRel = Fixup.isPCRel();
   if (IsCrossSection) {
     // IMAGE_REL_ARM64_REL64 does not exist. We treat FK_Data_8 as FK_PCRel_4 so
@@ -99,6 +103,10 @@ unsigned AArch64WinCOFFObjectWriter::getRelocType(
   case FK_Data_4:
     if (PCRel)
       return COFF::IMAGE_REL_ARM64_REL32;
+    // ARMASM64 uses ADDR64 relocations for symbolic DCD values even though the
+    // directive reserves four bytes.
+    if (!Spec && Ctx.getTargetOptions().isARMASMCompatible())
+      return COFF::IMAGE_REL_ARM64_ADDR64;
     switch (Spec) {
     default:
       return COFF::IMAGE_REL_ARM64_ADDR32;

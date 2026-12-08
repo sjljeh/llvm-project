@@ -10,6 +10,7 @@
 #include "ARMFeatures.h"
 #include "MCTargetDesc/ARMAddressingModes.h"
 #include "MCTargetDesc/ARMBaseInfo.h"
+#include "MCTargetDesc/ARMFixupKinds.h"
 #include "MCTargetDesc/ARMInstPrinter.h"
 #include "MCTargetDesc/ARMMCAsmInfo.h"
 #include "MCTargetDesc/ARMMCOptions.h"
@@ -32,6 +33,7 @@
 #include "llvm/MC/MCInst.h"
 #include "llvm/MC/MCInstrDesc.h"
 #include "llvm/MC/MCInstrInfo.h"
+#include "llvm/MC/MCParser/ARMASMParser.h"
 #include "llvm/MC/MCParser/AsmLexer.h"
 #include "llvm/MC/MCParser/MCAsmParser.h"
 #include "llvm/MC/MCParser/MCAsmParserExtension.h"
@@ -40,6 +42,7 @@
 #include "llvm/MC/MCParser/MCTargetAsmParser.h"
 #include "llvm/MC/MCRegisterInfo.h"
 #include "llvm/MC/MCSection.h"
+#include "llvm/MC/MCObjectStreamer.h"
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/MC/MCSymbol.h"
@@ -74,6 +77,14 @@ namespace {
 class ARMOperand;
 
 enum VectorLaneTy { NoLanes, AllLanes, IndexedLane };
+
+static StringRef stripARMASMBars(StringRef Name) {
+  if (Name.size() > 4 && Name.starts_with("||") && Name.ends_with("||"))
+    return Name.drop_front(2).drop_back(2);
+  if (Name.size() > 2 && Name.front() == '|' && Name.back() == '|')
+    return Name.drop_front().drop_back();
+  return Name;
+}
 
 static inline unsigned extractITMaskBit(unsigned Mask, unsigned Position) {
   // Position==0 means we're not in an IT block at all. Position==1
@@ -234,9 +245,24 @@ class ARMAsmParser : public MCTargetAsmParser {
   bool NextSymbolIsThumb;
 
   bool useImplicitITThumb() const {
+    // armasm always generates IT blocks for conditional Thumb instructions.
     return CLOpts.implicit_it == ImplicitItModeTy::Always ||
-           CLOpts.implicit_it == ImplicitItModeTy::ThumbOnly;
+           CLOpts.implicit_it == ImplicitItModeTy::ThumbOnly ||
+           getParser().isParsingARMASM();
   }
+
+  /// armasm gives each conditional instruction its own IT instruction, as
+  /// ARMv8 recommends, unless -oldit asks for pre-ARMv8 IT blocks.
+  bool useSingleInstructionITBlocks() const {
+    const ARMASMParserOptions *Options = getParser().getARMASMOptions();
+    return Options && !Options->LegacyITBlocks;
+  }
+
+  bool tryParseARMASMBasedField(OperandVector &Operands, bool &Handled);
+  bool validateARMASMPseudoInExplicitIT(SMLoc NameLoc, ARMCC::CondCodes Cond,
+                                        StringRef Mnemonic);
+  bool parseARMASMMov32(SMLoc NameLoc, ARMCC::CondCodes Cond);
+  bool parseARMASMAdrl(SMLoc NameLoc, ARMCC::CondCodes Cond);
 
   bool useImplicitITARM() const {
     return CLOpts.implicit_it == ImplicitItModeTy::Always ||
@@ -743,6 +769,8 @@ public:
 
   bool hasMVE() const { return getSTI().hasFeature(ARM::HasMVEIntegerOps); }
 
+  bool isParsingARMASM() const { return getParser().isParsingARMASM(); }
+
   // Return the low-subreg of a given Q register.
   MCRegister getDRegFromQReg(MCRegister QReg) const {
     return MRI->getSubReg(QReg, ARM::dsub_0);
@@ -1079,6 +1107,9 @@ public:
   bool isUnsignedOffset() const {
     if (!isImm()) return false;
     if (isa<MCSymbolRefExpr>(Imm.Val)) return true;
+    // armasm allows relocatable branch targets such as label+2 on cbz/cbnz.
+    if (Parser->isParsingARMASM() && !isa<MCConstantExpr>(Imm.Val))
+      return true;
     if (const MCConstantExpr *CE = dyn_cast<MCConstantExpr>(Imm.Val)) {
       int64_t Val = CE->getValue();
       int64_t Align = 1LL << scale;
@@ -1094,6 +1125,10 @@ public:
   bool isSignedOffset() const {
     if (!isImm()) return false;
     if (isa<MCSymbolRefExpr>(Imm.Val)) return true;
+    // armasm chooses a branch encoding by the distance to any relocatable
+    // target, such as label+2; relaxation widens the branch when needed.
+    if (Parser->isParsingARMASM() && !isa<MCConstantExpr>(Imm.Val))
+      return true;
     if (const MCConstantExpr *CE = dyn_cast<MCConstantExpr>(Imm.Val)) {
       int64_t Val = CE->getValue();
       int64_t Align = 1LL << scale;
@@ -2853,8 +2888,7 @@ public:
       Inst.addOperand(MCOperand::createImm(CE->getValue() >> 2));
       return;
     }
-    const MCSymbolRefExpr *SR = cast<MCSymbolRefExpr>(Imm.Val);
-    Inst.addOperand(MCOperand::createExpr(SR));
+    Inst.addOperand(MCOperand::createExpr(Imm.Val));
   }
 
   void addThumbMemPCOperands(MCInst &Inst, unsigned N) const {
@@ -4221,6 +4255,14 @@ MCRegister ARMAsmParser::tryParseRegister(bool AllowOutOfBoundReg) {
     return MCRegister();
 
   std::string lowerCase = Tok.getString().lower();
+  // ARMASM register aliases (RN, SN, DN, QN) shadow register names.
+  if (getParser().isParsingARMASM()) {
+    StringRef Name = stripARMASMBars(Tok.getString());
+    char Class;
+    unsigned Number;
+    if (getParser().lookUpARMASMRegisterAlias(Name, Class, Number))
+      lowerCase = (Twine(Class) + Twine(Number)).str();
+  }
   MCRegister Reg = MatchRegisterName(lowerCase);
   if (!Reg) {
     Reg = StringSwitch<MCRegister>(lowerCase)
@@ -6294,11 +6336,78 @@ ParseStatus ARMAsmParser::parseFPImm(OperandVector &Operands) {
   return Error(Loc, "invalid floating point immediate");
 }
 
+/// An ARMASM storage-map field declared with a base register stands for the
+/// memory operand [base, #offset].
+bool ARMAsmParser::tryParseARMASMBasedField(OperandVector &Operands,
+                                            bool &Handled) {
+  Handled = false;
+  MCAsmParser &Parser = getParser();
+  if (!Parser.isParsingARMASM() || Parser.getTok().isNot(AsmToken::Identifier))
+    return false;
+  StringRef Name = stripARMASMBars(Parser.getTok().getString());
+  StringRef BaseName;
+  int64_t Offset;
+  if (!Parser.lookUpARMASMBasedField(Name, BaseName, Offset))
+    return false;
+  Handled = true;
+  SMLoc S = Parser.getTok().getLoc();
+  SMLoc E = Parser.getTok().getEndLoc();
+
+  StringRef BaseLookup = stripARMASMBars(BaseName);
+  std::string LowerBase = BaseLookup.lower();
+  char AliasClass;
+  unsigned AliasNumber;
+  if (Parser.lookUpARMASMRegisterAlias(BaseLookup, AliasClass, AliasNumber))
+    LowerBase = (Twine(AliasClass) + Twine(AliasNumber)).str();
+
+  MCRegister Base = MatchRegisterName(LowerBase);
+  if (!Base) {
+    Base = StringSwitch<MCRegister>(LowerBase)
+               .Case("r13", ARM::SP)
+               .Case("r14", ARM::LR)
+               .Case("r15", ARM::PC)
+               .Case("ip", ARM::R12)
+               .Case("a1", ARM::R0)
+               .Case("a2", ARM::R1)
+               .Case("a3", ARM::R2)
+               .Case("a4", ARM::R3)
+               .Case("v1", ARM::R4)
+               .Case("v2", ARM::R5)
+               .Case("v3", ARM::R6)
+               .Case("v4", ARM::R7)
+               .Case("v5", ARM::R8)
+               .Case("v6", ARM::R9)
+               .Case("v7", ARM::R10)
+               .Case("v8", ARM::R11)
+               .Case("sb", ARM::R9)
+               .Case("sl", ARM::R10)
+               .Case("fp", ARM::R11)
+               .Default(MCRegister());
+  }
+  if (!Base || !MRI->getRegClass(ARM::GPRRegClassID).contains(Base))
+    return Error(S, "invalid storage map base register '" + BaseName + "'");
+
+  Parser.Lex();
+  const MCExpr *OffsetExpr =
+      (Offset == 0 && Base != ARM::PC)
+          ? nullptr
+          : MCConstantExpr::create(Offset, getContext());
+  Operands.push_back(ARMOperand::CreateMem(
+      Base, OffsetExpr, 0, ARM_AM::no_shift, 0, 0, false, S, E, *this));
+  return false;
+}
+
 /// Parse a arm instruction operand.  For now this parses the operand regardless
 /// of the mnemonic.
 bool ARMAsmParser::parseOperand(OperandVector &Operands, StringRef Mnemonic) {
   MCAsmParser &Parser = getParser();
   SMLoc S, E;
+
+  bool HandledField = false;
+  if (tryParseARMASMBasedField(Operands, HandledField))
+    return true;
+  if (HandledField)
+    return false;
 
   // Check if the current operand has a custom associated parser, if so, try to
   // custom parse the operand, or fallback to the general approach.
@@ -6310,6 +6419,18 @@ bool ARMAsmParser::parseOperand(OperandVector &Operands, StringRef Mnemonic) {
   // the operand parsing failed.
   if (ResTy.isFailure())
     return true;
+
+  // An ARMASM operand may be a numeric local label (%f1, %b2, etc.). ({PC} is
+  // a register list to armasm here, as to this parser.)
+  if (getParser().isParsingARMASM() && getLexer().is(AsmToken::Percent)) {
+    S = Parser.getTok().getLoc();
+    const MCExpr *Expr;
+    if (getParser().parseExpression(Expr))
+      return true;
+    E = SMLoc::getFromPointer(Parser.getTok().getLoc().getPointer() - 1);
+    Operands.push_back(ARMOperand::CreateImm(Expr, S, E, *this));
+    return false;
+  }
 
   switch (getLexer().getKind()) {
   default:
@@ -6450,6 +6571,237 @@ bool ARMAsmParser::parseOperand(OperandVector &Operands, StringRef Mnemonic) {
     return false;
   }
   }
+}
+
+bool ARMAsmParser::validateARMASMPseudoInExplicitIT(SMLoc NameLoc,
+                                                    ARMCC::CondCodes Cond,
+                                                    StringRef Mnemonic) {
+  assert(inExplicitITBlock());
+  unsigned TZ = llvm::countr_zero(ITState.Mask);
+  unsigned Remaining = (5 - TZ) - ITState.CurPosition;
+  if (Remaining < 2) {
+    forwardITPosition();
+    return Error(NameLoc, Mnemonic + " expands to two instructions and does "
+                                     "not fit in the current IT block");
+  }
+  auto condAt = [&](unsigned Pos) {
+    unsigned MaskBit = extractITMaskBit(ITState.Mask, Pos);
+    return MaskBit ? ARMCC::getOppositeCondition(ITState.Cond) : ITState.Cond;
+  };
+  ARMCC::CondCodes FirstCond = condAt(ITState.CurPosition);
+  ARMCC::CondCodes SecondCond = condAt(ITState.CurPosition + 1);
+  if (Cond != FirstCond || Cond != SecondCond) {
+    forwardITPosition();
+    forwardITPosition();
+    if (Cond != FirstCond)
+      return Error(NameLoc, "incorrect condition in IT block; got '" +
+                                StringRef(ARMCondCodeToString(Cond)) +
+                                "', but expected '" +
+                                StringRef(ARMCondCodeToString(FirstCond)) +
+                                "'");
+    return Error(NameLoc, "incorrect condition in IT block; " + Mnemonic +
+                              " expands to two instructions with condition '" +
+                              StringRef(ARMCondCodeToString(Cond)) +
+                              "', but second IT slot expects '" +
+                              StringRef(ARMCondCodeToString(SecondCond)) + "'");
+  }
+  return false;
+}
+
+/// ARMASM's MOV32 pseudo-instruction: MOVW of the low half followed by MOVT
+/// of the high half, with a MOV32T relocation for symbolic values.
+bool ARMAsmParser::parseARMASMMov32(SMLoc NameLoc, ARMCC::CondCodes Cond) {
+  MCContext &Ctx = getContext();
+  if (!isThumbTwo())
+    return Error(NameLoc, "MOV32 requires Thumb-2");
+  SMLoc RegLoc = getParser().getTok().getLoc();
+  MCRegister Reg = tryParseRegister();
+  if (!Reg || !MRI->getRegClass(ARM::rGPRRegClassID).contains(Reg))
+    return Error(RegLoc, "general-purpose register expected");
+  if (getParser().parseComma())
+    return true;
+  if (getLexer().is(AsmToken::Hash))
+    getParser().Lex();
+  SMLoc ValueLoc = getParser().getTok().getLoc();
+  const MCExpr *Value;
+  if (getParser().parseExpression(Value))
+    return true;
+  if (getLexer().isNot(AsmToken::EndOfStatement))
+    return Error(getLexer().getLoc(), "unexpected token in argument list");
+
+  MCOperand Low;
+  MCOperand High;
+  if (const auto *Constant = dyn_cast<MCConstantExpr>(Value)) {
+    int64_t SignedImm = Constant->getValue();
+    if (SignedImm < static_cast<int64_t>(INT32_MIN) ||
+        SignedImm > static_cast<int64_t>(UINT32_MAX))
+      return Error(ValueLoc, "A2209: Immediate value " + Twine(SignedImm) +
+                                 " out of range");
+    uint32_t Imm = static_cast<uint32_t>(SignedImm);
+    Low = MCOperand::createImm(Imm & 0xffff);
+    High = MCOperand::createImm(Imm >> 16);
+  } else {
+    Low = MCOperand::createExpr(
+        MCSpecifierExpr::create(Value, ARM::S_LO16, Ctx));
+    High = MCOperand::createExpr(
+        MCSpecifierExpr::create(Value, ARM::S_HI16, Ctx));
+  }
+
+  MCRegister PredReg =
+      (Cond == ARMCC::AL) ? MCRegister() : MCRegister(ARM::CPSR);
+  MCInst Movw;
+  Movw.setOpcode(ARM::t2MOVi16);
+  Movw.addOperand(MCOperand::createReg(Reg));
+  Movw.addOperand(Low);
+  Movw.addOperand(MCOperand::createImm(Cond));
+  Movw.addOperand(MCOperand::createReg(PredReg));
+  Movw.setLoc(NameLoc);
+  MCInst Movt;
+  Movt.setOpcode(ARM::t2MOVTi16);
+  Movt.addOperand(MCOperand::createReg(Reg));
+  Movt.addOperand(MCOperand::createReg(Reg));
+  Movt.addOperand(High);
+  Movt.addOperand(MCOperand::createImm(Cond));
+  Movt.addOperand(MCOperand::createReg(PredReg));
+  Movt.setLoc(NameLoc);
+
+  MCStreamer &Out = getParser().getStreamer();
+  if (inExplicitITBlock()) {
+    if (validateARMASMPseudoInExplicitIT(NameLoc, Cond, "MOV32"))
+      return true;
+    Out.emitInstruction(Movw, getSTI());
+    Out.emitInstruction(Movt, getSTI());
+    forwardITPosition();
+    forwardITPosition();
+    return false;
+  }
+
+  if (Cond == ARMCC::AL) {
+    flushPendingInstructions(Out);
+    Out.emitInstruction(Movw, getSTI());
+    Out.emitInstruction(Movt, getSTI());
+    return false;
+  }
+
+  if (!useImplicitITThumb())
+    return Error(NameLoc, "thumb conditional instruction should be in IT block");
+
+  if (!useSingleInstructionITBlocks()) {
+    if (inImplicitITBlock() && PendingConditionalInsts.size() <= 2 &&
+        (Cond == ITState.Cond ||
+         Cond == ARMCC::getOppositeCondition(ITState.Cond))) {
+      extendImplicitITBlock(Cond);
+      forwardITPosition();
+      extendImplicitITBlock(Cond);
+      forwardITPosition();
+      PendingConditionalInsts.push_back(Movw);
+      PendingConditionalInsts.push_back(Movt);
+      if (isITBlockFull())
+        flushPendingInstructions(Out);
+      return false;
+    }
+    flushPendingInstructions(Out);
+    startImplicitITBlock();
+    ITState.Cond = Cond;
+    forwardITPosition();
+    PendingConditionalInsts.push_back(Movw);
+    extendImplicitITBlock(Cond);
+    forwardITPosition();
+    PendingConditionalInsts.push_back(Movt);
+    return false;
+  }
+
+  flushPendingInstructions(Out);
+  MCInst ITInst;
+  ITInst.setOpcode(ARM::t2IT);
+  ITInst.addOperand(MCOperand::createImm(Cond));
+  ITInst.addOperand(MCOperand::createImm(0x4)); // ITT
+  ITInst.setLoc(NameLoc);
+  Out.emitInstruction(ITInst, getSTI());
+  Out.emitInstruction(Movw, getSTI());
+  Out.emitInstruction(Movt, getSTI());
+  return false;
+}
+
+/// ARMASM's ADRL pseudo-instruction, which armasm assembles as ADR.W of the
+/// label followed by ADD.W (or SUB.W) of the rest of the offset. In an object
+/// file one fixup covers both instructions and splits the offset; the target
+/// must be in the same section.
+bool ARMAsmParser::parseARMASMAdrl(SMLoc NameLoc, ARMCC::CondCodes Cond) {
+  if (!isThumbTwo())
+    return Error(NameLoc, "ADRL requires Thumb-2");
+  SMLoc RegLoc = getParser().getTok().getLoc();
+  MCRegister Reg = tryParseRegister();
+  if (!Reg || !MRI->getRegClass(ARM::rGPRRegClassID).contains(Reg))
+    return Error(RegLoc, "general-purpose register expected");
+  if (getParser().parseComma())
+    return true;
+  const MCExpr *Target;
+  if (getParser().parseExpression(Target))
+    return true;
+  if (getLexer().isNot(AsmToken::EndOfStatement))
+    return Error(getLexer().getLoc(), "unexpected token in argument list");
+
+  MCStreamer &Out = getParser().getStreamer();
+  bool ExplicitIT = inExplicitITBlock();
+  if (ExplicitIT) {
+    if (validateARMASMPseudoInExplicitIT(NameLoc, Cond, "ADRL"))
+      return true;
+  } else {
+    if (Cond != ARMCC::AL && !useImplicitITThumb())
+      return Error(NameLoc,
+                   "thumb conditional instruction should be in IT block");
+    flushPendingInstructions(Out);
+    if (Cond != ARMCC::AL) {
+      MCInst ITInst;
+      ITInst.setOpcode(ARM::t2IT);
+      ITInst.addOperand(MCOperand::createImm(Cond));
+      ITInst.addOperand(MCOperand::createImm(0x4)); // ITT
+      ITInst.setLoc(NameLoc);
+      Out.emitInstruction(ITInst, getSTI());
+    }
+  }
+
+  // Keep both instructions in one fragment so that the fixup can patch them.
+  MCObjectStreamer *ObjOut =
+      Out.isObj() ? static_cast<MCObjectStreamer *>(&Out) : nullptr;
+  if (ObjOut)
+    ObjOut->ensureHeadroom(8);
+  MCRegister PredReg =
+      (Cond == ARMCC::AL) ? MCRegister() : MCRegister(ARM::CPSR);
+  MCInst Adr;
+  Adr.setOpcode(ARM::t2ADR);
+  Adr.addOperand(MCOperand::createReg(Reg));
+  Adr.addOperand(ObjOut ? MCOperand::createImm(0)
+                        : MCOperand::createExpr(Target));
+  Adr.addOperand(MCOperand::createImm(Cond));
+  Adr.addOperand(MCOperand::createReg(PredReg));
+  Adr.setLoc(NameLoc);
+  MCInst Add;
+  Add.setOpcode(ARM::t2ADDri);
+  Add.addOperand(MCOperand::createReg(Reg));
+  Add.addOperand(MCOperand::createReg(Reg));
+  Add.addOperand(MCOperand::createImm(0));
+  Add.addOperand(MCOperand::createImm(Cond));
+  Add.addOperand(MCOperand::createReg(PredReg));
+  Add.addOperand(MCOperand::createReg(MCRegister()));
+  Add.setLoc(NameLoc);
+  MCFragment *Fragment = ObjOut ? ObjOut->getCurrentFragment() : nullptr;
+  size_t Offset = ObjOut ? ObjOut->getCurFragSize() : 0;
+  Out.emitInstruction(Adr, getSTI());
+  Out.emitInstruction(Add, getSTI());
+  if (ExplicitIT) {
+    forwardITPosition();
+    forwardITPosition();
+  }
+  if (ObjOut) {
+    if (ObjOut->getCurrentFragment() != Fragment ||
+        ObjOut->getCurFragSize() != Offset + 8)
+      return Error(NameLoc, "unable to emit ADRL");
+    Fragment->addFixup(MCFixup::create(
+        Offset, Target, MCFixupKind(ARM::fixup_t2_adrl_pcrel), /*PCRel=*/true));
+  }
+  return false;
 }
 
 bool ARMAsmParser::parseImmExpr(int64_t &Out) {
@@ -7089,6 +7441,37 @@ bool ARMAsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
     // We always return 'error' for this, as we're done with this
     // statement and don't need to match the 'instruction."
     return true;
+  }
+
+  // ARMASM's MOV32 and ADRL pseudo-instructions (with optional {cond} suffix)
+  // are emitted here; like .req, report 'error' so that no instruction is
+  // matched for the statement.
+  if (getParser().isParsingARMASM()) {
+    auto matchARMASMPseudo = [&](StringRef Base,
+                                 ARMCC::CondCodes &Cond) -> bool {
+      if (Name.equals_insensitive(Base)) {
+        Cond = ARMCC::AL;
+        return true;
+      }
+      if (Name.size() == Base.size() + 2 &&
+          Name.starts_with_insensitive(Base)) {
+        unsigned CC = ARMCondCodeFromString(Name.substr(Base.size()));
+        if (CC != ~0U) {
+          Cond = static_cast<ARMCC::CondCodes>(CC);
+          return true;
+        }
+      }
+      return false;
+    };
+    ARMCC::CondCodes PseudoCond = ARMCC::AL;
+    if (matchARMASMPseudo("mov32", PseudoCond)) {
+      parseARMASMMov32(NameLoc, PseudoCond);
+      return true;
+    }
+    if (matchARMASMPseudo("adrl", PseudoCond)) {
+      parseARMASMAdrl(NameLoc, PseudoCond);
+      return true;
+    }
   }
 
   // Create the leading tokens for the mnemonic, split by '.' characters.
@@ -11481,7 +11864,11 @@ bool ARMAsmParser::matchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
     Inst.setLoc(IDLoc);
     if (PendConditionalInstruction) {
       PendingConditionalInsts.push_back(Inst);
-      if (isITBlockFull() || isITBlockTerminator(Inst))
+      bool SingleIT = useSingleInstructionITBlocks();
+      if (SingleIT && !isV8EligibleForIT(&Inst))
+        Warning(IDLoc, "A4509: This form of conditional instruction is "
+                       "deprecated");
+      if (SingleIT || isITBlockFull() || isITBlockTerminator(Inst))
         flushPendingInstructions(Out);
     } else {
       Out.emitInstruction(Inst, getSTI());

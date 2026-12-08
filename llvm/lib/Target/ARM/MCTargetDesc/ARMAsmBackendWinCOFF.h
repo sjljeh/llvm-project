@@ -10,16 +10,19 @@
 #define LLVM_LIB_TARGET_ARM_MCTARGETDESC_ARMASMBACKENDWINCOFF_H
 
 #include "ARMAsmBackend.h"
+#include "llvm/BinaryFormat/COFF.h"
 #include "llvm/MC/MCObjectWriter.h"
 
 namespace llvm {
 class ARMAsmBackendWinCOFF : public ARMAsmBackend {
+  uint16_t Machine;
+
 public:
-  ARMAsmBackendWinCOFF(const Target &T)
-      : ARMAsmBackend(T, llvm::endianness::little) {}
+  ARMAsmBackendWinCOFF(const Target &T,
+                       uint16_t Machine = COFF::IMAGE_FILE_MACHINE_ARMNT);
   std::unique_ptr<MCObjectTargetWriter>
   createObjectTargetWriter() const override {
-    return createARMWinCOFFObjectWriter();
+    return createARMWinCOFFObjectWriter(Machine);
   }
 };
 } // namespace llvm

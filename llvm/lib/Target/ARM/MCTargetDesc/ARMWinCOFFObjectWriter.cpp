@@ -8,6 +8,7 @@
 
 #include "MCTargetDesc/ARMFixupKinds.h"
 #include "MCTargetDesc/ARMMCAsmInfo.h"
+#include "MCTargetDesc/ARMMCTargetDesc.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/BinaryFormat/COFF.h"
 #include "llvm/MC/MCAsmBackend.h"
@@ -25,9 +26,8 @@ namespace {
 
 class ARMWinCOFFObjectWriter : public MCWinCOFFObjectTargetWriter {
 public:
-  ARMWinCOFFObjectWriter()
-    : MCWinCOFFObjectTargetWriter(COFF::IMAGE_FILE_MACHINE_ARMNT) {
-  }
+  explicit ARMWinCOFFObjectWriter(uint16_t Machine)
+      : MCWinCOFFObjectTargetWriter(Machine) {}
 
   ~ARMWinCOFFObjectWriter() override = default;
 
@@ -45,6 +45,8 @@ unsigned ARMWinCOFFObjectWriter::getRelocType(MCContext &Ctx,
                                               const MCFixup &Fixup,
                                               bool IsCrossSection,
                                               const MCAsmBackend &MAB) const {
+  if (mc::isRelocation(Fixup.getKind()))
+    return Fixup.getKind() - FirstLiteralRelocationKind;
   auto Spec = Target.getSpecifier();
   unsigned FixupKind = Fixup.getKind();
   bool PCRel = false;
@@ -80,8 +82,13 @@ unsigned ARMWinCOFFObjectWriter::getRelocType(MCContext &Ctx,
     return COFF::IMAGE_REL_ARM_SECREL;
   case ARM::fixup_t2_condbranch:
     return COFF::IMAGE_REL_ARM_BRANCH20T;
-  case ARM::fixup_t2_uncondbranch:
   case ARM::fixup_arm_thumb_bl:
+    // armasm describes BL with the BLX23T relocation, which the linker
+    // resolves as a BL when the target is Thumb code.
+    if (Ctx.getTargetOptions().isARMASMCompatible())
+      return COFF::IMAGE_REL_ARM_BLX23T;
+    return COFF::IMAGE_REL_ARM_BRANCH24T;
+  case ARM::fixup_t2_uncondbranch:
     return COFF::IMAGE_REL_ARM_BRANCH24T;
   case ARM::fixup_arm_thumb_blx:
     return COFF::IMAGE_REL_ARM_BLX23T;
@@ -98,8 +105,8 @@ bool ARMWinCOFFObjectWriter::recordRelocation(const MCFixup &Fixup) const {
 namespace llvm {
 
 std::unique_ptr<MCObjectTargetWriter>
-createARMWinCOFFObjectWriter() {
-  return std::make_unique<ARMWinCOFFObjectWriter>();
+createARMWinCOFFObjectWriter(uint16_t Machine) {
+  return std::make_unique<ARMWinCOFFObjectWriter>(Machine);
 }
 
 } // end namespace llvm
