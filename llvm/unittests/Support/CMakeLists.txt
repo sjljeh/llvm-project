@@ -70,6 +70,7 @@ add_llvm_unittest(SupportTests
   MemoryTest.cpp
   MustacheTest.cpp
   ModRefTest.cpp
+  NTRISCWinEHTest.cpp
   NativeFormatTests.cpp
   OptimizedStructLayoutTest.cpp
   ParallelTest.cpp
@@ -85,6 +86,7 @@ add_llvm_unittest(SupportTests
   ReverseIterationTest.cpp
   ReplaceFileTest.cpp
   RISCVAttributeParserTest.cpp
+  RISCVWinEHTest.cpp
   ScaledNumberTest.cpp
   ScopedPrinterTest.cpp
   SHA256.cpp
