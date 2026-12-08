@@ -37,6 +37,10 @@ namespace object {
 
 StringRef COFFImportFile::getFileFormatName() const {
   switch (getMachine()) {
+  case COFF::IMAGE_FILE_MACHINE_ALPHA:
+    return "COFF-import-file-Alpha";
+  case COFF::IMAGE_FILE_MACHINE_ALPHA64:
+    return "COFF-import-file-Alpha64";
   case COFF::IMAGE_FILE_MACHINE_I386:
     return "COFF-import-file-i386";
   case COFF::IMAGE_FILE_MACHINE_AMD64:
@@ -49,22 +53,33 @@ StringRef COFFImportFile::getFileFormatName() const {
     return "COFF-import-file-ARM64EC";
   case COFF::IMAGE_FILE_MACHINE_ARM64X:
     return "COFF-import-file-ARM64X";
+  case COFF::IMAGE_FILE_MACHINE_R4000:
+    return "COFF-import-file-MIPS";
+  case COFF::IMAGE_FILE_MACHINE_RISCV32:
+    return "COFF-import-file-RISCV32";
+  case COFF::IMAGE_FILE_MACHINE_RISCV64:
+    return "COFF-import-file-RISCV64";
+  case COFF::IMAGE_FILE_MACHINE_POWERPC:
+    return "COFF-import-file-PowerPC";
   default:
     return "COFF-import-file-<unknown arch>";
   }
 }
 
-static StringRef applyNameType(ImportNameType Type, StringRef name) {
+static StringRef applyNameType(ImportNameType Type, StringRef name,
+                               bool isX86) {
   auto ltrim1 = [](StringRef s, StringRef chars) {
     return !s.empty() && chars.contains(s[0]) ? s.substr(1) : s;
   };
+  // Like link.exe, only strip a leading underscore (the C decoration) on x86.
+  StringRef prefixes = isX86 ? "?@_" : "?@";
 
   switch (Type) {
   case IMPORT_NAME_NOPREFIX:
-    name = ltrim1(name, "?@_");
+    name = ltrim1(name, prefixes);
     break;
   case IMPORT_NAME_UNDECORATE:
-    name = ltrim1(name, "?@_");
+    name = ltrim1(name, prefixes);
     name = name.substr(0, name.find('@'));
     break;
   default:
@@ -83,7 +98,8 @@ StringRef COFFImportFile::getExportName() const {
     break;
   case IMPORT_NAME_NOPREFIX:
   case IMPORT_NAME_UNDECORATE:
-    name = applyNameType(static_cast<ImportNameType>(hdr->getNameType()), name);
+    name = applyNameType(static_cast<ImportNameType>(hdr->getNameType()), name,
+                         hdr->Machine == COFF::IMAGE_FILE_MACHINE_I386);
     break;
   case IMPORT_NAME_EXPORTAS: {
     // Skip DLL name
@@ -104,7 +120,7 @@ Error COFFImportFile::printSymbolName(raw_ostream &OS, DataRefImpl Symb) const {
     OS << "__imp_";
     break;
   case ECAuxSymbol:
-    OS << "__imp_aux_";
+    OS << (getMachine() == IMAGE_FILE_MACHINE_POWERPC ? ".." : "__imp_aux_");
     break;
   }
   const char *Name = Data.getBufferStart() + sizeof(coff_import_header);
@@ -123,6 +139,9 @@ static uint16_t getImgRelRelocation(MachineTypes Machine) {
   switch (Machine) {
   default:
     llvm_unreachable("unsupported machine");
+  case IMAGE_FILE_MACHINE_ALPHA:
+  case IMAGE_FILE_MACHINE_ALPHA64:
+    return IMAGE_REL_ALPHA_REFLONGNB;
   case IMAGE_FILE_MACHINE_AMD64:
     return IMAGE_REL_AMD64_ADDR32NB;
   case IMAGE_FILE_MACHINE_ARMNT:
@@ -135,6 +154,11 @@ static uint16_t getImgRelRelocation(MachineTypes Machine) {
     return IMAGE_REL_I386_DIR32NB;
   case IMAGE_FILE_MACHINE_R4000:
     return IMAGE_REL_MIPS_REFWORDNB;
+  case IMAGE_FILE_MACHINE_RISCV32:
+  case IMAGE_FILE_MACHINE_RISCV64:
+    return IMAGE_REL_RISCV_ADDR32NB;
+  case IMAGE_FILE_MACHINE_POWERPC:
+    return IMAGE_REL_PPC_ADDR32NB;
   }
 }
 
@@ -254,8 +278,9 @@ public:
                                      MachineTypes Machine);
 
   // Create a weak external file which is described in PE/COFF Aux Format 3.
-  NewArchiveMember createWeakExternal(StringRef Sym, StringRef Weak, bool Imp,
-                                      MachineTypes Machine);
+  // Prefix is prepended to both names, e.g. "__imp_" for the IAT slot alias.
+  NewArchiveMember createWeakExternal(StringRef Sym, StringRef Weak,
+                                      StringRef Prefix, MachineTypes Machine);
 
   bool is64Bit() const { return COFF::is64Bit(NativeMachine); }
 };
@@ -577,7 +602,8 @@ ObjectFactory::createShortImport(StringRef Sym, uint16_t Ordinal,
 }
 
 NewArchiveMember ObjectFactory::createWeakExternal(StringRef Sym,
-                                                   StringRef Weak, bool Imp,
+                                                   StringRef Weak,
+                                                   StringRef Prefix,
                                                    MachineTypes Machine) {
   std::vector<uint8_t> Buffer;
   const uint32_t NumberOfSections = 1;
@@ -644,8 +670,7 @@ NewArchiveMember ObjectFactory::createWeakExternal(StringRef Sym,
   };
   SymbolTable[2].Name.Offset.Offset = sizeof(uint32_t);
 
-  //__imp_ String Table
-  StringRef Prefix = Imp ? "__imp_" : "";
+  // String Table
   SymbolTable[3].Name.Offset.Offset =
       sizeof(uint32_t) + Sym.size() + Prefix.size() + 1;
   append(Buffer, SymbolTable);
@@ -726,10 +751,12 @@ Error writeImportLibrary(StringRef ImportName, StringRef Path,
         // express ImportName based on the symbol name and a specific NameType,
         // prefer that over an alias.
         if (Machine == IMAGE_FILE_MACHINE_I386 &&
-            applyNameType(IMPORT_NAME_UNDECORATE, Name) == E.ImportName)
+            applyNameType(IMPORT_NAME_UNDECORATE, Name, /*isX86=*/true) ==
+                E.ImportName)
           NameType = IMPORT_NAME_UNDECORATE;
         else if (Machine == IMAGE_FILE_MACHINE_I386 &&
-                 applyNameType(IMPORT_NAME_NOPREFIX, Name) == E.ImportName)
+                 applyNameType(IMPORT_NAME_NOPREFIX, Name, /*isX86=*/true) ==
+                     E.ImportName)
           NameType = IMPORT_NAME_NOPREFIX;
         else if (isArm64EC(M)) {
           NameType = IMPORT_NAME_EXPORTAS;
@@ -770,7 +797,8 @@ Error writeImportLibrary(StringRef ImportName, StringRef Path,
         }
       }
 
-      RegularImports[applyNameType(NameType, Name)] = Name;
+      RegularImports[applyNameType(NameType, Name,
+                                   M == IMAGE_FILE_MACHINE_I386)] = Name;
       Members.push_back(OF.createShortImport(Name, E.Ordinal, ImportType,
                                              NameType, ExportName, M));
     }
@@ -780,9 +808,13 @@ Error writeImportLibrary(StringRef ImportName, StringRef Path,
         // We have a regular import entry for a symbol with the name we
         // want to reference; produce an alias pointing at that.
         StringRef Symbol = It->second;
-        if (D.ImpType == IMPORT_CODE)
-          Members.push_back(OF.createWeakExternal(Symbol, D.Name, false, M));
-        Members.push_back(OF.createWeakExternal(Symbol, D.Name, true, M));
+        if (D.ImpType == IMPORT_CODE) {
+          Members.push_back(OF.createWeakExternal(Symbol, D.Name, "", M));
+          // PowerPC calls bind to the "..name" code entry of the import glue.
+          if (M == IMAGE_FILE_MACHINE_POWERPC)
+            Members.push_back(OF.createWeakExternal(Symbol, D.Name, "..", M));
+        }
+        Members.push_back(OF.createWeakExternal(Symbol, D.Name, "__imp_", M));
       } else {
         Members.push_back(OF.createShortImport(D.Name, D.Export->Ordinal,
                                                D.ImpType, IMPORT_NAME_EXPORTAS,

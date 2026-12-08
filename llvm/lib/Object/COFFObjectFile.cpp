@@ -1117,11 +1117,15 @@ dynamic_reloc_iterator COFFObjectFile::dynamic_reloc_end() const {
 }
 
 uint8_t COFFObjectFile::getBytesInAddress() const {
-  return getArch() == Triple::x86_64 || getArch() == Triple::aarch64 ? 8 : 4;
+  return COFF::is64Bit(getMachine()) ? 8 : 4;
 }
 
 StringRef COFFObjectFile::getFileFormatName() const {
   switch(getMachine()) {
+  case COFF::IMAGE_FILE_MACHINE_ALPHA:
+    return "COFF-Alpha";
+  case COFF::IMAGE_FILE_MACHINE_ALPHA64:
+    return "COFF-Alpha64";
   case COFF::IMAGE_FILE_MACHINE_I386:
     return "COFF-i386";
   case COFF::IMAGE_FILE_MACHINE_AMD64:
@@ -1136,6 +1140,12 @@ StringRef COFFObjectFile::getFileFormatName() const {
     return "COFF-ARM64X";
   case COFF::IMAGE_FILE_MACHINE_R4000:
     return "COFF-MIPS";
+  case COFF::IMAGE_FILE_MACHINE_RISCV32:
+    return "COFF-RISCV32";
+  case COFF::IMAGE_FILE_MACHINE_RISCV64:
+    return "COFF-RISCV64";
+  case COFF::IMAGE_FILE_MACHINE_POWERPC:
+    return "COFF-PowerPC";
   default:
     return "COFF-<unknown arch>";
   }
@@ -1453,6 +1463,31 @@ StringRef object::getCOFFRelocationTypeName(Triple::ArchType Arch,
       return "Unknown";
     }
     break;
+  case Triple::riscv32:
+  case Triple::riscv64:
+    switch (Type) {
+    LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV_ABSOLUTE);
+    LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV_ADDR32);
+    LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV_ADDR32NB);
+    LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV_ADDR64);
+    LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV_REL32);
+    LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV_BRANCH);
+    LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV_JAL);
+    LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV_CALL);
+    LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV_PCREL_HI20);
+    LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV_PCREL_LO12_I);
+    LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV_PCREL_LO12_S);
+    LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV_HI20);
+    LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV_LO12_I);
+    LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV_LO12_S);
+    LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV_SECTION);
+    LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV_SECREL);
+    LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV_RVC_JUMP);
+    LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV_RVC_BRANCH);
+    default:
+      return "Unknown";
+    }
+    break;
   case Triple::x86:
     switch (Type) {
     LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_I386_ABSOLUTE);
@@ -1466,6 +1501,36 @@ StringRef object::getCOFFRelocationTypeName(Triple::ArchType Arch,
     LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_I386_TOKEN);
     LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_I386_SECREL7);
     LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_I386_REL32);
+    default:
+      return "Unknown";
+    }
+    break;
+  case Triple::alpha:
+    switch (Type) {
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_ALPHA_ABSOLUTE);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_ALPHA_REFLONG);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_ALPHA_REFQUAD);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_ALPHA_GPREL32);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_ALPHA_LITERAL);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_ALPHA_LITUSE);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_ALPHA_GPDISP);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_ALPHA_BRADDR);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_ALPHA_HINT);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_ALPHA_INLINE_REFLONG);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_ALPHA_REFHI);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_ALPHA_REFLO);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_ALPHA_PAIR);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_ALPHA_MATCH);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_ALPHA_SECTION);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_ALPHA_SECREL);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_ALPHA_REFLONGNB);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_ALPHA_SECRELLO);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_ALPHA_SECRELHI);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_ALPHA_REFQ3);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_ALPHA_REFQ2);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_ALPHA_REFQ1);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_ALPHA_GPRELLO);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_ALPHA_GPRELHI);
     default:
       return "Unknown";
     }
@@ -1487,6 +1552,36 @@ StringRef object::getCOFFRelocationTypeName(Triple::ArchType Arch,
       LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_MIPS_JMPADDR16);
       LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_MIPS_REFWORDNB);
       LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_MIPS_PAIR);
+    default:
+      return "Unknown";
+    }
+    break;
+  case Triple::ppcle:
+    Type &= COFF::IMAGE_REL_PPC_TYPEMASK;
+    switch (Type) {
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_PPC_ABSOLUTE);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_PPC_ADDR64);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_PPC_ADDR32);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_PPC_ADDR24);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_PPC_ADDR16);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_PPC_ADDR14);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_PPC_REL24);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_PPC_REL14);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_PPC_TOCREL16);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_PPC_TOCREL14);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_PPC_ADDR32NB);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_PPC_SECREL);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_PPC_SECTION);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_PPC_IFGLUE);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_PPC_IMGLUE);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_PPC_SECREL16);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_PPC_REFHI);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_PPC_REFLO);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_PPC_PAIR);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_PPC_SECRELLO);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_PPC_SECRELHI);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_PPC_GPREL);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_PPC_TOKEN);
     default:
       return "Unknown";
     }
@@ -1996,20 +2091,25 @@ bool BaseRelocRef::operator==(const BaseRelocRef &Other) const {
 }
 
 void BaseRelocRef::moveNext() {
+  auto *Entry =
+      reinterpret_cast<const coff_base_reloc_block_entry *>(Header + 1);
+  uint32_t Advance =
+      Entry[Index].getType() == COFF::IMAGE_REL_BASED_HIGHADJ ? 2 : 1;
+
   // Header->BlockSize is the size of the current block, including the
   // size of the header itself.
   uint32_t Size = sizeof(*Header) +
-      sizeof(coff_base_reloc_block_entry) * (Index + 1);
-  if (Size == Header->BlockSize) {
+      sizeof(coff_base_reloc_block_entry) * (Index + Advance);
+  if (Size >= Header->BlockSize) {
     // .reloc contains a list of base relocation blocks. Each block
     // consists of the header followed by entries. The header contains
-    // how many entories will follow. When we reach the end of the
+    // how many entries will follow. When we reach the end of the
     // current block, proceed to the next block.
     Header = reinterpret_cast<const coff_base_reloc_block_header *>(
-        reinterpret_cast<const uint8_t *>(Header) + Size);
+        reinterpret_cast<const uint8_t *>(Header) + Header->BlockSize);
     Index = 0;
   } else {
-    ++Index;
+    Index += Advance;
   }
 }
 
@@ -2443,8 +2543,18 @@ ResourceSectionRef::getContents(const coff_resource_data_entry &Entry) {
     case Triple::aarch64:
       RVAReloc = COFF::IMAGE_REL_ARM64_ADDR32NB;
       break;
+    case Triple::riscv32:
+    case Triple::riscv64:
+      RVAReloc = COFF::IMAGE_REL_RISCV_ADDR32NB;
+      break;
     case Triple::mipsel:
       RVAReloc = COFF::IMAGE_REL_MIPS_REFWORDNB;
+      break;
+    case Triple::ppcle:
+      RVAReloc = COFF::IMAGE_REL_PPC_ADDR32NB;
+      break;
+    case Triple::alpha:
+      RVAReloc = COFF::IMAGE_REL_ALPHA_REFLONGNB;
       break;
     default:
       return createStringError(object_error::parse_failed,
