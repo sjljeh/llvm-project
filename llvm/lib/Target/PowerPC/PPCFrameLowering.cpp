@@ -17,7 +17,10 @@
 #include "PPCMachineFunctionInfo.h"
 #include "PPCSubtarget.h"
 #include "PPCTargetMachine.h"
+#include "PPCWin32ABIInfo.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/Statistic.h"
+#include "llvm/CodeGen/Analysis.h"
 #include "llvm/CodeGen/LivePhysRegs.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -25,6 +28,8 @@
 #include "llvm/CodeGen/MachineModuleInfo.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/RegisterScavenging.h"
+#include "llvm/CodeGen/WinEHFuncInfo.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
 #include "llvm/Target/TargetOptions.h"
 
@@ -36,6 +41,10 @@ STATISTIC(NumPEReloadVSR, "Number of reloads from vector in epilogue");
 STATISTIC(NumPrologProbed, "Number of prologues probed");
 
 static unsigned computeReturnSaveOffset(const PPCSubtarget &STI) {
+  if (STI.isWin32ABI())
+    // Windows NT PowerPC saves LR in a callee-owned negative fixed stack slot
+    // (ReturnAddrSaveIndex), never in the caller's stack header.
+    return 0;
   if (STI.isAIXABI())
     return STI.isPPC64() ? 16 : 8;
   // SVR4 ABI:
@@ -43,6 +52,8 @@ static unsigned computeReturnSaveOffset(const PPCSubtarget &STI) {
 }
 
 static unsigned computeTOCSaveOffset(const PPCSubtarget &STI) {
+  if (STI.isWin32ABI())
+    return PPCWin32ABIInfo::TOCSaveOffset;
   if (STI.isAIXABI())
     return STI.isPPC64() ? 40 : 20;
   return STI.isELFv2ABI() ? 24 : 40;
@@ -54,6 +65,8 @@ static unsigned computeFramePointerSaveOffset(const PPCSubtarget &STI) {
 }
 
 static unsigned computeLinkageSize(const PPCSubtarget &STI) {
+  if (STI.isWin32ABI())
+    return PPCWin32ABIInfo::MinimumFrameSize;
   if (STI.isAIXABI() || STI.isPPC64())
     return (STI.isELFv2ABI() ? 4 : 6) * (STI.isPPC64() ? 8 : 4);
 
@@ -63,7 +76,8 @@ static unsigned computeLinkageSize(const PPCSubtarget &STI) {
 
 static unsigned computeBasePointerSaveOffset(const PPCSubtarget &STI) {
   // Third slot in the general purpose register save area.
-  if (STI.is32BitELFABI() && STI.getTargetMachine().isPositionIndependent())
+  if (STI.usesPPC32SVR4RegisterConvention() &&
+      STI.getTargetMachine().isPositionIndependent())
     return -12U;
 
   // Second slot in the general purpose register save area.
@@ -223,12 +237,12 @@ const PPCFrameLowering::SpillSlot *PPCFrameLowering::getCalleeSavedSpillSlots(
   static const SpillSlot AIXOffsets64[] = {
       CALLEE_SAVED_FPRS, CALLEE_SAVED_GPRS64, CALLEE_SAVED_VRS};
 
-  if (Subtarget.is64BitELFABI()) {
+  if (Subtarget.usesPPC64SVR4RegisterConvention()) {
     NumEntries = std::size(ELFOffsets64);
     return ELFOffsets64;
   }
 
-  if (Subtarget.is32BitELFABI()) {
+  if (Subtarget.usesPPC32SVR4RegisterConvention()) {
     NumEntries = std::size(ELFOffsets32);
     return ELFOffsets32;
   }
@@ -373,6 +387,7 @@ bool PPCFrameLowering::needsFP(const MachineFunction &MF) const {
 
   return MF.disableFramePointerElim() || MFI.hasVarSizedObjects() ||
          MFI.hasStackMap() || MFI.hasPatchPoint() || MF.exposesReturnsTwice() ||
+         (MF.hasEHFunclets() && Subtarget.isWin32ABI()) ||
          (MF.getTarget().Options.GuaranteedTailCallOpt &&
           MF.getInfo<PPCFunctionInfo>()->hasFastCall());
 }
@@ -535,7 +550,8 @@ PPCFrameLowering::twoUniqueScratchRegsRequired(MachineBasicBlock *MBB) const {
   bool IsLargeFrame = !isInt<16>(NegFrameSize);
   MachineFrameInfo &MFI = MF.getFrameInfo();
   Align MaxAlign = MFI.getMaxAlign();
-  bool HasRedZone = Subtarget.isPPC64() || !Subtarget.isSVR4ABI();
+  bool HasRedZone =
+      Subtarget.isPPC64() || !Subtarget.usesSVR4RegisterConvention();
   const PPCTargetLowering &TLI = *Subtarget.getTargetLowering();
 
   return ((IsLargeFrame || !HasRedZone) && HasBP && MaxAlign > 1) ||
@@ -544,6 +560,19 @@ PPCFrameLowering::twoUniqueScratchRegsRequired(MachineBasicBlock *MBB) const {
 
 bool PPCFrameLowering::canUseAsPrologue(const MachineBasicBlock &MBB) const {
   MachineBasicBlock *TmpMBB = const_cast<MachineBasicBlock *>(&MBB);
+  const MachineFunction &MF = *MBB.getParent();
+  if (usesNTFrame(MF)) {
+    // emitNTPrologue hardcodes R0 and R12, and inlineNTStackProbe loops use
+    // CTR.
+    RegScavenger RS;
+    RS.enterBasicBlock(*TmpMBB);
+    if (RS.isRegUsed(PPC::R0) || RS.isRegUsed(PPC::R12))
+      return false;
+    const PPCTargetLowering &TLI = *Subtarget.getTargetLowering();
+    if (TLI.hasInlineStackProbe(MF) && RS.isRegUsed(PPC::CTR))
+      return false;
+    return true;
+  }
 
   return findScratchRegister(TmpMBB, false,
                              twoUniqueScratchRegsRequired(TmpMBB));
@@ -551,6 +580,26 @@ bool PPCFrameLowering::canUseAsPrologue(const MachineBasicBlock &MBB) const {
 
 bool PPCFrameLowering::canUseAsEpilogue(const MachineBasicBlock &MBB) const {
   MachineBasicBlock *TmpMBB = const_cast<MachineBasicBlock *>(&MBB);
+  const MachineFunction &MF = *MBB.getParent();
+  if (usesNTFrame(MF)) {
+    // emitNTEpilogue hardcodes R0 and R12 before the first terminator.
+    RegScavenger RS;
+    MachineBasicBlock::iterator MBBI = TmpMBB->getFirstTerminator();
+    if (MBBI == TmpMBB->begin()) {
+      RS.enterBasicBlock(*TmpMBB);
+    } else {
+      RS.enterBasicBlockEnd(*TmpMBB);
+      RS.backward(MBBI);
+    }
+    if (RS.isRegUsed(PPC::R0) || RS.isRegUsed(PPC::R12))
+      return false;
+    if (!Subtarget.getTargetTriple().usesNTRISCTableUnwind()) {
+      for (MCRegister CR : {PPC::CR0, PPC::CR1, PPC::CR5, PPC::CR6, PPC::CR7})
+        if (RS.isRegUsed(CR))
+          return false;
+    }
+    return true;
+  }
 
   return findScratchRegister(TmpMBB, true);
 }
@@ -599,8 +648,508 @@ bool PPCFrameLowering::stackUpdateCanBeMoved(MachineFunction &MF) const {
   return !RegInfo->requiresFrameIndexScavenging(MF);
 }
 
+// Windows NT PowerPC frames.
+//
+// The NT unwinder (RtlVirtualUnwind) has no unwind codes. At any PC other
+// than a blr it reverse-executes the prologue from
+// PrologEnd (or the PC) back to the function start, honouring only:
+//   mflr rX / mfcr rX        -> LR / CR = rX
+//   stw rX,d(r1) / stfd fX,d(r1) -> rX / fX = mem[r1 + d]
+//   stwu r1,d(r1) / stwux r1,r1,rY -> r1 = mem[r1]  (the back chain)
+// Every other instruction is ignored, and at a blr the context is taken as is.
+// Hence:
+//  * Saved registers are stored with plain stw/stfd at negative offsets from
+//    the incoming r1 (the CFA) *before* the frame is allocated, as Windows'
+//    own code does. Reverse execution reaches those stores only after it
+//    has reloaded r1 from the back chain, so they are found even if r1 has
+//    since moved (alloca). Windows keeps 232 bytes below r1 intact for
+//    this.
+//  * The frame is allocated by a single stwu/stwux r1. Stack pages are probed
+//    beforehand through r12 without moving r1, as Windows' own stack check
+//    does.
+//  * Epilogues keep r1 at the body value until the instruction directly
+//    before the blr, restoring registers relative to the CFA.
+bool PPCFrameLowering::usesNTFrame(const MachineFunction &MF) const {
+  if (!Subtarget.isWin32ABI() || Subtarget.isPPC64())
+    return false;
+  if (MF.getFunction().hasFnAttribute(Attribute::Naked) ||
+      MF.getTarget().Options.GuaranteedTailCallOpt || Subtarget.hasROPProtect())
+    return false;
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  if (!MFI.isCalleeSavedInfoValid())
+    return false;
+  for (const CalleeSavedInfo &I : MFI.getCalleeSavedInfo()) {
+    MCRegister Reg = I.getReg();
+    if (I.isSpilledToReg())
+      return false;
+    if (!PPC::GPRCRegClass.contains(Reg) && !PPC::F8RCRegClass.contains(Reg) &&
+        !(PPC::CR2 <= Reg && Reg <= PPC::CR4))
+      return false;
+  }
+  return true;
+}
+
+/// Every epilogue of an NT frame is an NT epilogue: a return, a funclet
+/// return, a tail call (NTUW only), or a shrink-wrapped restore block that
+/// branches or falls through to code outside the frame.
+bool PPCFrameLowering::isNTEpilogueBlock(const MachineBasicBlock &MBB) const {
+  return usesNTFrame(*MBB.getParent());
+}
+
+namespace {
+struct NTSavedRegs {
+  SmallVector<std::pair<MCRegister, int64_t>, 20> GPRs;
+  SmallVector<std::pair<MCRegister, int64_t>, 18> FPRs;
+  SmallVector<MCRegister, 3> CRs;
+  int64_t CROffset = 0;
+  int64_t MinOffset = 0;
+};
+} // namespace
+
+static NTSavedRegs getNTSavedRegs(const MachineFunction &MF) {
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  NTSavedRegs Regs;
+  for (const CalleeSavedInfo &I : MFI.getCalleeSavedInfo()) {
+    MCRegister Reg = I.getReg();
+    int64_t Offset = MFI.getObjectOffset(I.getFrameIdx());
+    assert(MFI.isFixedObjectIndex(I.getFrameIdx()) && Offset < 0 &&
+           "NT callee saves must be at fixed offsets below the CFA");
+    Regs.MinOffset = std::min(Regs.MinOffset, Offset);
+    if (PPC::CR2 <= Reg && Reg <= PPC::CR4) {
+      Regs.CRs.push_back(Reg);
+      Regs.CROffset = Offset;
+    } else if (PPC::F8RCRegClass.contains(Reg)) {
+      Regs.FPRs.push_back({Reg, Offset});
+    } else {
+      Regs.GPRs.push_back({Reg, Offset});
+    }
+  }
+  return Regs;
+}
+
+void PPCFrameLowering::emitNTPrologue(MachineFunction &MF,
+                                      MachineBasicBlock &MBB) const {
+  MachineBasicBlock::iterator MBBI = MBB.begin();
+  MachineFrameInfo &MFI = MF.getFrameInfo();
+  const PPCInstrInfo &TII = *Subtarget.getInstrInfo();
+  const PPCRegisterInfo *RegInfo = Subtarget.getRegisterInfo();
+  const PPCTargetLowering &TLI = *Subtarget.getTargetLowering();
+  const MCRegisterInfo *MRI = MF.getContext().getRegisterInfo();
+  const MachineRegisterInfo &MRInfo = MF.getRegInfo();
+  PPCFunctionInfo *FI = MF.getInfo<PPCFunctionInfo>();
+  const bool NeedsCFI = MF.needsFrameMoves();
+  DebugLoc DL;
+
+  // A funclet allocates a frame of the parent's layout. Its callee saves
+  // belong to its own frame, at the same CFA-relative offsets.
+  const bool IsFunclet = MBB.isEHFuncletEntry();
+  uint64_t FrameSize =
+      IsFunclet ? MFI.getStackSize() : determineFrameLayoutAndUpdate(MF);
+  int64_t NegFrameSize = -(int64_t)FrameSize;
+  if (!isInt<32>(NegFrameSize))
+    llvm_unreachable("Unhandled stack size!");
+
+  if (!IsFunclet && MF.getFunction().hasPersonalityFn() &&
+      classifyEHPersonality(MF.getFunction().getPersonalityFn()) ==
+          EHPersonality::MSVC_TableSEH)
+    MF.getWinEHFuncInfo()->SEHSetFrameOffset = static_cast<int>(NegFrameSize);
+
+  if (MFI.isFrameAddressTaken())
+    replaceFPWithRealFP(MF);
+
+  auto EmitPrologEnd = [&]() {
+    if (MF.usesWindowsUnwindInfo() &&
+        (MF.hasWinCFI() || MF.hasEHFunclets() ||
+         MF.getFunction().needsUnwindTableEntry()))
+      BuildMI(MBB, MBBI, DL, TII.get(PPC::SEH_PrologEnd))
+          .setMIFlag(MachineInstr::FrameSetup);
+  };
+
+  const bool MustSaveLR = FI->mustSaveLR();
+  const bool HasFP = hasFP(MF);
+  const bool HasBP = RegInfo->hasBasePointer(MF);
+  const Register BPReg = RegInfo->getBaseRegister(MF);
+  const Align MaxAlign = MFI.getMaxAlign();
+  const bool IsNTUW = Subtarget.getTargetTriple().usesNTRISCTableUnwind();
+  // An NTUW funclet keeps its own frame unaligned: it holds only spills, and
+  // NTUW must find the funclet's CFA in a register (here, r1 + FrameSize).
+  const bool Realign = HasBP && MaxAlign > 1 && !(IsFunclet && IsNTUW);
+  // The establisher frame a funclet receives: NT 4.0 passes it in r2, NTUW
+  // as the second argument, in r4.
+  const Register FuncletFrame = IsNTUW ? PPC::R4 : PPC::R2;
+
+  assert((FrameSize ||
+          (!MustSaveLR && !HasFP && MFI.getCalleeSavedInfo().empty())) &&
+         "PPC32 must claim a frame to save registers");
+  if (!FrameSize) {
+    EmitPrologEnd();
+    return;
+  }
+
+  NTSavedRegs Saved = getNTSavedRegs(MF);
+  auto FixedOffset = [&](int Index) {
+    assert(Index && "Missing save slot");
+    int64_t Offset = MFI.getObjectOffset(Index);
+    Saved.MinOffset = std::min(Saved.MinOffset, Offset);
+    return Offset;
+  };
+  int64_t FPOffset = HasFP ? FixedOffset(FI->getFramePointerSaveIndex()) : 0;
+  int64_t BPOffset = HasBP ? FixedOffset(FI->getBasePointerSaveIndex()) : 0;
+  int64_t PBPOffset =
+      FI->usesPICBase() ? FixedOffset(FI->getPICBasePointerSaveIndex()) : 0;
+  int64_t LROffset =
+      MustSaveLR ? FixedOffset(FI->getReturnAddrSaveIndex()) : 0;
+  // NT keeps 232 (0xe8) bytes below r1 intact across exception and APC
+  // dispatch, so the registers may be saved there before allocating.
+  assert(Saved.MinOffset >= -232 && "NT register save area exceeds slack");
+
+  auto Setup = [&](unsigned Opc, Register Def = Register()) {
+    return (Def ? BuildMI(MBB, MBBI, DL, TII.get(Opc), Def)
+                : BuildMI(MBB, MBBI, DL, TII.get(Opc)))
+        .setMIFlag(MachineInstr::FrameSetup);
+  };
+  auto Store = [&](unsigned Opc, Register Reg, int64_t Offset, bool Kill) {
+    Setup(Opc)
+        .addReg(Reg, getKillRegState(Kill))
+        .addImm(Offset)
+        .addReg(PPC::R1);
+  };
+
+  // mflr r0; stw r0,lr(r1) (callee-owned negative slot, never caller header)
+  if (MustSaveLR) {
+    Setup(PPC::MFLR, PPC::R0);
+    Store(PPC::STW, PPC::R0, LROffset, true);
+  }
+  // mfcr r12; stw r12,cr(r1)
+  if (!Saved.CRs.empty()) {
+    MachineInstrBuilder MIB = Setup(PPC::MFCR, PPC::R12);
+    for (MCRegister CR : Saved.CRs)
+      MIB.addReg(CR, RegState::Implicit);
+    Store(PPC::STW, PPC::R12, Saved.CROffset, true);
+  }
+  if (HasFP)
+    Store(PPC::STW, PPC::R31, FPOffset, false);
+  if (FI->usesPICBase())
+    Store(PPC::STW, PPC::R30, PBPOffset, false);
+  if (HasBP)
+    Store(PPC::STW, BPReg, BPOffset, false);
+  for (auto [Reg, Offset] : Saved.GPRs)
+    Store(PPC::STW, Reg, Offset, !MRInfo.isLiveIn(Reg));
+  for (auto [Reg, Offset] : Saved.FPRs)
+    Store(PPC::STFD, Reg, Offset, !MRInfo.isLiveIn(Reg));
+
+  // The base pointer addresses fixed objects relative to the CFA. In a
+  // funclet those are the parent's (e.g. catch objects), so it is the parent's
+  // incoming SP passed in r2; "addi" keeps it invisible to the NT unwinder.
+  if (HasBP && IsFunclet)
+    Setup(PPC::ADDI, BPReg).addReg(FuncletFrame).addImm(0);
+  else if (HasBP)
+    Setup(PPC::OR, BPReg).addReg(PPC::R1).addReg(PPC::R1);
+
+  // Touch every page the allocation will cover, from the top down, without
+  // moving r1. The final stwu/stwux touches the lowest one.
+  uint64_t ProbeExtent = FrameSize + (Realign ? MaxAlign.value() - 1 : 0);
+  if (TLI.hasInlineStackProbe(MF) && ProbeExtent > TLI.getStackProbeSize(MF))
+    Setup(PPC::PROBED_STACKALLOC_32)
+        .addDef(PPC::R12)
+        .addDef(PPC::R0)
+        .addImm(-(int64_t)ProbeExtent);
+
+  // Allocate the frame with a single store-with-update of r1.
+  if (Realign) {
+    // r12 = -(CFA % MaxAlign) - FrameSize
+    Setup(PPC::RLWINM, PPC::R12)
+        .addReg(PPC::R1)
+        .addImm(0)
+        .addImm(32 - Log2(MaxAlign))
+        .addImm(31);
+    if (isInt<16>(NegFrameSize)) {
+      Setup(PPC::SUBFIC, PPC::R12)
+          .addReg(PPC::R12, RegState::Kill)
+          .addImm(NegFrameSize);
+    } else {
+      TII.materializeImmPostRA(MBB, MBBI, DL, PPC::R0, NegFrameSize);
+      Setup(PPC::SUBFC, PPC::R12)
+          .addReg(PPC::R12, RegState::Kill)
+          .addReg(PPC::R0, RegState::Kill);
+    }
+    Setup(PPC::STWUX, PPC::R1)
+        .addReg(PPC::R1)
+        .addReg(PPC::R1)
+        .addReg(PPC::R12, RegState::Kill);
+  } else if (isInt<16>(NegFrameSize)) {
+    Setup(PPC::STWU, PPC::R1)
+        .addReg(PPC::R1)
+        .addImm(NegFrameSize)
+        .addReg(PPC::R1);
+  } else {
+    TII.materializeImmPostRA(MBB, MBBI, DL, PPC::R12, NegFrameSize);
+    Setup(PPC::STWUX, PPC::R1)
+        .addReg(PPC::R1)
+        .addReg(PPC::R1)
+        .addReg(PPC::R12, RegState::Kill);
+  }
+  // materializeImmPostRA does not flag its instructions.
+  for (MachineInstr &MI : make_range(MBB.begin(), MBBI))
+    MI.setFlag(MachineInstr::FrameSetup);
+
+  // mr r31,r1 is ignored by the NT unwinder (it does not reverse "mr rX,r1"),
+  // and so are addi/addis/rlwinm into r31 or r2 in a funclet.
+  if (IsFunclet) {
+    // Save the establisher frame where __CxxFrameHandler3 looks for it, from
+    // the funclet's own CFA, which its back chain holds.
+    const WinEHFuncInfo *EHInfo = MF.getWinEHFuncInfo();
+    if (EHInfo &&
+        EHInfo->FuncletParentFrameIdx != std::numeric_limits<int>::max()) {
+      int64_t Slot = MFI.getObjectOffset(EHInfo->FuncletParentFrameIdx);
+      if (!isInt<16>(Slot))
+        report_fatal_error("Windows PowerPC C++ EH frame is too large");
+      Setup(PPC::LWZ, PPC::R12).addImm(0).addReg(PPC::R1);
+      Setup(PPC::STW)
+          .addReg(FuncletFrame)
+          .addImm(Slot)
+          .addReg(PPC::R12, RegState::Kill);
+    }
+    // r31 = the parent's frame pointer, derived from the parent's incoming SP
+    // that the runtime passes (FuncletFrame). A realigned parent aligned that
+    // SP before allocating.
+    assert(HasFP && "NT funclets address the parent frame through r31");
+    Register ParentSP = FuncletFrame;
+    MBB.addLiveIn(ParentSP);
+    if (HasBP && MaxAlign > 1) {
+      Setup(PPC::RLWINM, PPC::R31)
+          .addReg(ParentSP)
+          .addImm(0)
+          .addImm(0)
+          .addImm(31 - Log2(MaxAlign));
+      ParentSP = PPC::R31;
+    }
+    if (isInt<16>(NegFrameSize)) {
+      Setup(PPC::ADDI, PPC::R31).addReg(ParentSP).addImm(NegFrameSize);
+    } else {
+      MachineBasicBlock::iterator Before = std::prev(MBBI);
+      TII.materializeImmPostRA(MBB, MBBI, DL, PPC::R12, NegFrameSize);
+      for (MachineInstr &MI : make_range(std::next(Before), MBBI))
+        MI.setFlag(MachineInstr::FrameSetup);
+      Setup(PPC::ADD4, PPC::R31).addReg(ParentSP).addReg(PPC::R12);
+    }
+    // The incoming r2 is the parent frame pointer, not a TOC. Materialize
+    // this image's TOC directly.
+    Setup(PPC::LIS, PPC::R2).addExternalSymbol(".toc", PPCII::MO_HA);
+    Setup(PPC::ADDI, PPC::R2)
+        .addReg(PPC::R2)
+        .addExternalSymbol(".toc", PPCII::MO_LO);
+  } else if (HasFP) {
+    Setup(PPC::OR, PPC::R31).addReg(PPC::R1).addReg(PPC::R1);
+  }
+
+  if (NeedsCFI) {
+    auto CFI = [&](const MCCFIInstruction &Inst) {
+      Setup(TargetOpcode::CFI_INSTRUCTION).addCFIIndex(MF.addFrameInst(Inst));
+    };
+    auto Dwarf = [&](MCRegister Reg) { return MRI->getDwarfRegNum(Reg, true); };
+    if (HasBP)
+      CFI(MCCFIInstruction::createDefCfaRegister(nullptr, Dwarf(BPReg)));
+    else if (HasFP)
+      CFI(MCCFIInstruction::cfiDefCfa(nullptr, Dwarf(PPC::R31), FrameSize));
+    else
+      CFI(MCCFIInstruction::cfiDefCfaOffset(nullptr, FrameSize));
+    if (MustSaveLR)
+      CFI(MCCFIInstruction::createOffset(nullptr, Dwarf(PPC::LR), LROffset));
+    if (!Saved.CRs.empty())
+      CFI(MCCFIInstruction::createOffset(nullptr, Dwarf(PPC::CR2),
+                                         Saved.CROffset));
+    if (HasFP)
+      CFI(MCCFIInstruction::createOffset(nullptr, Dwarf(PPC::R31), FPOffset));
+    if (FI->usesPICBase())
+      CFI(MCCFIInstruction::createOffset(nullptr, Dwarf(PPC::R30), PBPOffset));
+    if (HasBP)
+      CFI(MCCFIInstruction::createOffset(nullptr, Dwarf(BPReg), BPOffset));
+    for (auto [Reg, Offset] : Saved.GPRs)
+      CFI(MCCFIInstruction::createOffset(nullptr, Dwarf(Reg), Offset));
+    for (auto [Reg, Offset] : Saved.FPRs)
+      CFI(MCCFIInstruction::createOffset(nullptr, Dwarf(Reg), Offset));
+  }
+  EmitPrologEnd();
+}
+
+void PPCFrameLowering::emitNTEpilogue(MachineFunction &MF,
+                                      MachineBasicBlock &MBB) const {
+  MachineBasicBlock::iterator MBBI = MBB.getFirstTerminator();
+  DebugLoc DL = MBBI != MBB.end() ? MBBI->getDebugLoc() : DebugLoc();
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  const PPCInstrInfo &TII = *Subtarget.getInstrInfo();
+  const PPCRegisterInfo *RegInfo = Subtarget.getRegisterInfo();
+  PPCFunctionInfo *FI = MF.getInfo<PPCFunctionInfo>();
+
+  // A tail call branches once the frame is released.
+  const bool IsTailCall =
+      MBBI != MBB.end() && (MBBI->getOpcode() == PPC::TCRETURNdi ||
+                            MBBI->getOpcode() == PPC::TCRETURNri ||
+                            MBBI->getOpcode() == PPC::TCRETURNai);
+  scope_exit FinishTailCall([&] {
+    if (IsTailCall)
+      createTailCallBranchInstr(MBB);
+  });
+
+  int64_t FrameSize = MFI.getStackSize();
+  if (!FrameSize)
+    return;
+
+  const bool MustSaveLR = FI->mustSaveLR();
+  const bool HasFP = hasFP(MF);
+  const bool HasBP = RegInfo->hasBasePointer(MF);
+  NTSavedRegs Saved = getNTSavedRegs(MF);
+  int64_t LROffset =
+      MustSaveLR ? MFI.getObjectOffset(FI->getReturnAddrSaveIndex()) : 0;
+
+  auto Build = [&](unsigned Opc, Register Def = Register()) {
+    return (Def ? BuildMI(MBB, MBBI, DL, TII.get(Opc), Def)
+                : BuildMI(MBB, MBBI, DL, TII.get(Opc)))
+        .setMIFlag(MachineInstr::FrameDestroy);
+  };
+
+  // Restore relative to the CFA. Where r1 never moves after the prologue,
+  // address it as r1 + FrameSize; otherwise take the CFA from the back chain,
+  // which the prologue and every dynamic allocation maintain.
+  Register Base = PPC::R1;
+  int64_t Adjust = FrameSize;
+  if (MFI.hasVarSizedObjects() || HasBP || MF.exposesReturnsTwice() ||
+      !isInt<16>(FrameSize)) {
+    Base = PPC::R12;
+    Adjust = 0;
+    Build(PPC::LWZ, PPC::R12).addImm(0).addReg(PPC::R1);
+  }
+  auto Load = [&](unsigned Opc, Register Reg, int64_t Offset) {
+    Build(Opc, Reg).addImm(Offset + Adjust).addReg(Base);
+  };
+
+  if (MustSaveLR) {
+    Load(PPC::LWZ, PPC::R0, LROffset);
+    Build(PPC::MTLR).addReg(PPC::R0, RegState::Kill);
+  }
+  if (!Saved.CRs.empty()) {
+    Load(PPC::LWZ, PPC::R0, Saved.CROffset);
+    if (Subtarget.getTargetTriple().usesNTRISCTableUnwind()) {
+      // NTUW recognizes mtcrf 0x38 (nonvolatile CR2-CR4 only), avoiding
+      // clobbering volatile CR fields across shrink-wrapped epilogues.
+      MachineInstrBuilder MIB =
+          Build(PPC::MTCRF).addImm(0x38).addReg(PPC::R0, RegState::Kill);
+      for (MCRegister CR : {PPC::CR2, PPC::CR3, PPC::CR4})
+        MIB.addReg(CR, RegState::ImplicitDefine);
+    } else {
+      // NT 4.0 RtlVirtualUnwind only recognizes mtcrf 255 in forward
+      // epilogues; volatile fields are dead at the return.
+      MachineInstrBuilder MIB =
+          Build(PPC::MTCRF).addImm(0xFF).addReg(PPC::R0, RegState::Kill);
+      for (MCRegister CR : {PPC::CR0, PPC::CR1, PPC::CR2, PPC::CR3, PPC::CR4,
+                            PPC::CR5, PPC::CR6, PPC::CR7})
+        MIB.addReg(CR, RegState::ImplicitDefine);
+    }
+  }
+  for (auto [Reg, Offset] : Saved.GPRs)
+    Load(PPC::LWZ, Reg, Offset);
+  for (auto [Reg, Offset] : Saved.FPRs)
+    Load(PPC::LFD, Reg, Offset);
+  if (HasBP)
+    Load(PPC::LWZ, RegInfo->getBaseRegister(MF),
+         MFI.getObjectOffset(FI->getBasePointerSaveIndex()));
+  if (FI->usesPICBase())
+    Load(PPC::LWZ, PPC::R30,
+         MFI.getObjectOffset(FI->getPICBasePointerSaveIndex()));
+  if (HasFP)
+    Load(PPC::LWZ, PPC::R31,
+         MFI.getObjectOffset(FI->getFramePointerSaveIndex()));
+
+  // Release the frame with the instruction directly before the blr. For a
+  // funclet return, CATCHRET first loads the continuation address into r3,
+  // so its expansion (PPCAsmPrinter) releases the frame instead.
+  if (MBBI != MBB.end() && (MBBI->getOpcode() == PPC::CATCHRET ||
+                            MBBI->getOpcode() == PPC::CLEANUPRET)) {
+    FI->setNTFuncletRelease(Base == PPC::R1 ? FrameSize : 0);
+    if (Base == PPC::R12)
+      MBBI->addOperand(MF, MachineOperand::CreateReg(PPC::R12, /*isDef=*/false,
+                                                     /*isImp=*/true));
+    return;
+  }
+  if (Base == PPC::R1)
+    Build(PPC::ADDI, PPC::R1).addReg(PPC::R1).addImm(FrameSize);
+  else
+    Build(PPC::OR, PPC::R1)
+        .addReg(PPC::R12, RegState::Kill)
+        .addReg(PPC::R12, RegState::Kill);
+}
+
+void PPCFrameLowering::inlineNTStackProbe(MachineFunction &MF,
+                                          MachineBasicBlock &MBB,
+                                          MachineInstr &MI) const {
+  const PPCInstrInfo &TII = *Subtarget.getInstrInfo();
+  const PPCTargetLowering &TLI = *Subtarget.getTargetLowering();
+  DebugLoc DL = MI.getDebugLoc();
+  MachineBasicBlock::iterator MBBI = MI;
+  int64_t Extent = -MI.getOperand(2).getImm();
+  int64_t ProbeSize = TLI.getStackProbeSize(MF);
+  assert(isInt<16>(-ProbeSize) && "Unhandled probe size");
+  // Probes at CFA - k * ProbeSize for k = 1..NumProbes leave less than one
+  // page above the lowest address the allocation can reach.
+  int64_t NumProbes = (Extent - 1) / ProbeSize;
+  auto Flag = [](MachineInstrBuilder MIB) {
+    return MIB.setMIFlag(MachineInstr::FrameSetup);
+  };
+  // r12 walks down from r1; the NT unwinder ignores r12-based stores and
+  // "mr r12,r1" while reverse-executing a prologue.
+  auto Probe = [&](MachineBasicBlock &B, MachineBasicBlock::iterator I,
+                   bool R0Defined) {
+    Flag(BuildMI(B, I, DL, TII.get(PPC::STWU), PPC::R12)
+             .addReg(PPC::R0, getUndefRegState(!R0Defined))
+             .addImm(-ProbeSize)
+             .addReg(PPC::R12));
+  };
+  if (NumProbes > 0)
+    Flag(BuildMI(MBB, MBBI, DL, TII.get(PPC::OR), PPC::R12)
+             .addReg(PPC::R1)
+             .addReg(PPC::R1));
+  if (NumProbes <= 4) {
+    for (int64_t I = 0; I < NumProbes; ++I)
+      Probe(MBB, MBBI, false);
+    ++NumPrologProbed;
+    MI.eraseFromParent();
+    return;
+  }
+
+  // mtctr NumProbes; loop: stwu r0,-ProbeSize(r12); bdnz loop
+  MachineBasicBlock::iterator BeforeImm =
+      MBBI == MBB.begin() ? MBB.end() : std::prev(MBBI);
+  TII.materializeImmPostRA(MBB, MBBI, DL, PPC::R0, NumProbes);
+  MachineBasicBlock::iterator FirstImm =
+      BeforeImm == MBB.end() ? MBB.begin() : std::next(BeforeImm);
+  for (MachineInstr &I : make_range(FirstImm, MBBI))
+    I.setFlag(MachineInstr::FrameSetup);
+  Flag(BuildMI(MBB, MBBI, DL, TII.get(PPC::MTCTR))
+           .addReg(PPC::R0, RegState::Kill));
+  const BasicBlock *BB = MBB.getBasicBlock();
+  MachineFunction::iterator InsertPt = std::next(MBB.getIterator());
+  MachineBasicBlock *LoopMBB = MF.CreateMachineBasicBlock(BB);
+  MF.insert(InsertPt, LoopMBB);
+  MachineBasicBlock *ExitMBB = MF.CreateMachineBasicBlock(BB);
+  MF.insert(InsertPt, ExitMBB);
+  Probe(*LoopMBB, LoopMBB->end(), false);
+  Flag(BuildMI(LoopMBB, DL, TII.get(PPC::BDNZ)).addMBB(LoopMBB));
+  LoopMBB->addSuccessor(LoopMBB);
+  LoopMBB->addSuccessor(ExitMBB);
+  ExitMBB->splice(ExitMBB->end(), &MBB, std::next(MBBI), MBB.end());
+  ExitMBB->transferSuccessorsAndUpdatePHIs(&MBB);
+  MBB.addSuccessor(LoopMBB);
+  ++NumPrologProbed;
+  MI.eraseFromParent();
+  fullyRecomputeLiveIns({ExitMBB, LoopMBB});
+}
+
 void PPCFrameLowering::emitPrologue(MachineFunction &MF,
                                     MachineBasicBlock &MBB) const {
+  if (usesNTFrame(MF))
+    return emitNTPrologue(MF, MBB);
+
   MachineBasicBlock::iterator MBBI = MBB.begin();
   MachineFrameInfo &MFI = MF.getFrameInfo();
   const PPCInstrInfo &TII = *Subtarget.getInstrInfo();
@@ -617,15 +1166,25 @@ void PPCFrameLowering::emitPrologue(MachineFunction &MF,
   // Get processor type.
   bool isPPC64 = Subtarget.isPPC64();
   // Get the ABI.
-  bool isSVR4ABI = Subtarget.isSVR4ABI();
+  bool UsesSVR4RegisterConvention = Subtarget.usesSVR4RegisterConvention();
   bool isELFv2ABI = Subtarget.isELFv2ABI();
-  assert((isSVR4ABI || Subtarget.isAIXABI()) && "Unsupported PPC ABI.");
+  assert((UsesSVR4RegisterConvention || Subtarget.isAIXABI()) &&
+         "Unsupported PPC ABI.");
 
   // Work out frame sizes.
-  uint64_t FrameSize = determineFrameLayoutAndUpdate(MF);
+  uint64_t FrameSize = MBB.isEHFuncletEntry()
+                           ? MFI.getStackSize()
+                           : determineFrameLayoutAndUpdate(MF);
   int64_t NegFrameSize = -FrameSize;
   if (!isPPC64 && (!isInt<32>(FrameSize) || !isInt<32>(NegFrameSize)))
     llvm_unreachable("Unhandled stack size!");
+
+  if (Subtarget.isWin32ABI() && !MBB.isEHFuncletEntry() &&
+      MF.getFunction().hasPersonalityFn() &&
+      classifyEHPersonality(MF.getFunction().getPersonalityFn()) ==
+          EHPersonality::MSVC_TableSEH)
+    MF.getWinEHFuncInfo()->SEHSetFrameOffset =
+        static_cast<int>(NegFrameSize);
 
   if (MFI.isFrameAddressTaken())
     replaceFPWithRealFP(MF);
@@ -634,12 +1193,13 @@ void PPCFrameLowering::emitPrologue(MachineFunction &MF,
   PPCFunctionInfo *FI = MF.getInfo<PPCFunctionInfo>();
   bool MustSaveLR = FI->mustSaveLR();
   bool MustSaveTOC = FI->mustSaveTOC();
+  const bool IsWinEHFunclet = Subtarget.isWin32ABI() && MBB.isEHFuncletEntry();
   const SmallVectorImpl<Register> &MustSaveCRs = FI->getMustSaveCRs();
   bool MustSaveCR = !MustSaveCRs.empty();
   // Do we have a frame pointer and/or base pointer for this function?
   bool HasFP = hasFP(MF);
   bool HasBP = RegInfo->hasBasePointer(MF);
-  bool HasRedZone = isPPC64 || !isSVR4ABI;
+  bool HasRedZone = isPPC64 || !UsesSVR4RegisterConvention;
   const bool HasROPProtect = Subtarget.hasROPProtect();
   bool HasPrivileged = Subtarget.hasPrivileged();
 
@@ -672,11 +1232,27 @@ void PPCFrameLowering::emitPrologue(MachineFunction &MF,
       TII.get(isPPC64 ? (HasPrivileged ? PPC::HASHSTP8 : PPC::HASHST8)
                       : (HasPrivileged ? PPC::HASHSTP : PPC::HASHST));
 
+  auto EmitPrologEnd = [&]() {
+    if (Subtarget.isWin32ABI() && MF.usesWindowsUnwindInfo() &&
+        (MF.hasWinCFI() || MF.hasEHFunclets() ||
+         MF.getFunction().needsUnwindTableEntry())) {
+      // The generic callee saves were inserted before emitPrologue. Include
+      // them in the range decoded by the NT PowerPC unwinder.
+      auto PrologEnd = MBBI;
+      while (PrologEnd != MBB.end() &&
+             PrologEnd->getFlag(MachineInstr::FrameSetup))
+        ++PrologEnd;
+      BuildMI(MBB, PrologEnd, dl, TII.get(PPC::SEH_PrologEnd))
+          .setMIFlag(MachineInstr::FrameSetup);
+    }
+  };
+
   // Regarding this assert: Even though LR is saved in the caller's frame (i.e.,
   // LROffset is positive), that slot is callee-owned. Because PPC32 SVR4 has no
   // Red Zone, an asynchronous event (a form of "callee") could claim a frame &
   // overwrite it, so PPC32 SVR4 must claim at least a minimal frame to save LR.
-  assert((isPPC64 || !isSVR4ABI || !(!FrameSize && (MustSaveLR || HasFP))) &&
+  assert((isPPC64 || !UsesSVR4RegisterConvention ||
+          !(!FrameSize && (MustSaveLR || HasFP))) &&
          "FrameSize must be >0 to save/restore the FP or LR for 32-bit SVR4.");
 
   // Using the same bool variable as below to suppress compiler warnings.
@@ -687,7 +1263,9 @@ void PPCFrameLowering::emitPrologue(MachineFunction &MF,
 
   SingleScratchReg = ScratchReg == TempReg;
 
-  int64_t LROffset = getReturnSaveOffset();
+  int64_t LROffset = (Subtarget.isWin32ABI() && MustSaveLR)
+                         ? MFI.getObjectOffset(FI->getReturnAddrSaveIndex())
+                         : static_cast<int64_t>(getReturnSaveOffset());
 
   int64_t FPOffset = 0;
   if (HasFP) {
@@ -878,6 +1456,7 @@ void PPCFrameLowering::emitPrologue(MachineFunction &MF,
   if (!FrameSize) {
     if (MustSaveLR && !HasFastMFLR)
       SaveLR(LROffset);
+    EmitPrologEnd();
     return;
   }
 
@@ -1157,11 +1736,58 @@ void PPCFrameLowering::emitPrologue(MachineFunction &MF,
     }
   }
 
-  // If there is a frame pointer, copy R1 into R31
+  // If there is a frame pointer, set it to the local frame for a parent or to
+  // the parent frame selected by the runtime for an NT PowerPC funclet.
   if (HasFP) {
-    BuildMI(MBB, MBBI, dl, OrInst, FPReg)
-      .addReg(SPReg)
-      .addReg(SPReg);
+    if (IsWinEHFunclet) {
+      // NT 4.0 passes the frame in r2; NTUW as the second argument, r4.
+      Register ParentSP = Subtarget.getTargetTriple().usesNTRISCTableUnwind()
+                              ? PPC::R4
+                              : PPC::R2;
+      MBB.addLiveIn(ParentSP);
+      // Only the NT frame layout saves the establisher frame where NTUW's
+      // __CxxFrameHandler3 reads it.
+      const WinEHFuncInfo *EHInfo = MF.getWinEHFuncInfo();
+      if (EHInfo &&
+          EHInfo->FuncletParentFrameIdx != std::numeric_limits<int>::max())
+        report_fatal_error("Windows PowerPC C++ EH funclets need the NT "
+                           "frame layout");
+      if (HasBP && MaxAlign > 1) {
+        // The parent aligned its incoming SP before allocating its frame.
+        // Reproduce that alignment before addressing its escaped locals.
+        BuildMI(MBB, MBBI, dl, TII.get(PPC::RLWINM), FPReg)
+            .addReg(ParentSP)
+            .addImm(0)
+            .addImm(0)
+            .addImm(31 - Log2(MaxAlign))
+            .setMIFlag(MachineInstr::FrameSetup);
+        ParentSP = FPReg;
+      }
+      if (isInt<16>(NegFrameSize)) {
+        BuildMI(MBB, MBBI, dl, TII.get(PPC::ADDI), FPReg)
+            .addReg(ParentSP)
+            .addImm(NegFrameSize)
+            .setMIFlag(MachineInstr::FrameSetup);
+      } else {
+        TII.materializeImmPostRA(MBB, MBBI, dl, ScratchReg, NegFrameSize);
+        BuildMI(MBB, MBBI, dl, TII.get(PPC::ADD4), FPReg)
+            .addReg(ParentSP)
+            .addReg(ScratchReg)
+            .setMIFlag(MachineInstr::FrameSetup);
+      }
+      // The incoming r2 is the parent frame pointer, not a TOC. Materialize
+      // this image's TOC directly. Saving it in the parent's incoming linkage
+      // area would overwrite a cross-image caller's TOC at 4(r1).
+      BuildMI(MBB, MBBI, dl, TII.get(PPC::LIS), PPC::R2)
+          .addExternalSymbol(".toc", PPCII::MO_HA)
+          .setMIFlag(MachineInstr::FrameSetup);
+      BuildMI(MBB, MBBI, dl, TII.get(PPC::ADDI), PPC::R2)
+          .addReg(PPC::R2)
+          .addExternalSymbol(".toc", PPCII::MO_LO)
+          .setMIFlag(MachineInstr::FrameSetup);
+    } else {
+      BuildMI(MBB, MBBI, dl, OrInst, FPReg).addReg(SPReg).addReg(SPReg);
+    }
 
     if (!HasBP && needsCFI) {
       // Change the definition of CFA from SP+offset to FP+offset, because SP
@@ -1193,7 +1819,8 @@ void PPCFrameLowering::emitPrologue(MachineFunction &MF,
 
       // For 64-bit SVR4 when we have spilled CRs, the spill location
       // is SP+8, not a frame-relative slot.
-      if (isSVR4ABI && isPPC64 && (PPC::CR2 <= Reg && Reg <= PPC::CR4)) {
+      if (UsesSVR4RegisterConvention && isPPC64 &&
+          (PPC::CR2 <= Reg && Reg <= PPC::CR4)) {
         // In the ELFv1 ABI, only CR2 is noted in CFI and stands in for
         // the whole CR word.  In the ELFv2 ABI, every CR that was
         // actually saved gets its own CFI record.
@@ -1227,6 +1854,7 @@ void PPCFrameLowering::emitPrologue(MachineFunction &MF,
       }
     }
   }
+  EmitPrologEnd();
 }
 
 void PPCFrameLowering::inlineStackProbe(MachineFunction &MF,
@@ -1244,6 +1872,8 @@ void PPCFrameLowering::inlineStackProbe(MachineFunction &MF,
   });
   if (StackAllocMIPos == PrologMBB.end())
     return;
+  if (usesNTFrame(MF))
+    return inlineNTStackProbe(MF, PrologMBB, *StackAllocMIPos);
   const BasicBlock *ProbedBB = PrologMBB.getBasicBlock();
   MachineBasicBlock *CurrentMBB = &PrologMBB;
   DebugLoc DL = PrologMBB.findDebugLoc(StackAllocMIPos);
@@ -1261,7 +1891,8 @@ void PPCFrameLowering::inlineStackProbe(MachineFunction &MF,
   bool HasBP = RegInfo->hasBasePointer(MF);
   Register BPReg = RegInfo->getBaseRegister(MF);
   Align MaxAlign = MFI.getMaxAlign();
-  bool HasRedZone = Subtarget.isPPC64() || !Subtarget.isSVR4ABI();
+  bool HasRedZone =
+      Subtarget.isPPC64() || !Subtarget.usesSVR4RegisterConvention();
   const MCInstrDesc &CopyInst = TII.get(isPPC64 ? PPC::OR8 : PPC::OR);
   // Subroutines to generate .cfi_* directives.
   auto buildDefCFAReg = [&](MachineBasicBlock &MBB,
@@ -1535,8 +2166,18 @@ void PPCFrameLowering::inlineStackProbe(MachineFunction &MF,
 
 void PPCFrameLowering::emitEpilogue(MachineFunction &MF,
                                     MachineBasicBlock &MBB) const {
+  if (isNTEpilogueBlock(MBB))
+    return emitNTEpilogue(MF, MBB);
+
   MachineBasicBlock::iterator MBBI = MBB.getFirstTerminator();
   DebugLoc dl;
+
+  // Funclet return blocks need not be their entry blocks. The terminator,
+  // rather than isEHFuncletEntry(), identifies the epilogue's frame owner.
+  const bool IsWinEHFuncletEpilogue =
+      Subtarget.isWin32ABI() && MBBI != MBB.end() &&
+      (MBBI->getOpcode() == PPC::CLEANUPRET ||
+       MBBI->getOpcode() == PPC::CATCHRET);
 
   if (MBBI != MBB.end())
     dl = MBBI->getDebugLoc();
@@ -1561,7 +2202,8 @@ void PPCFrameLowering::emitEpilogue(MachineFunction &MF,
   // Do we have a frame pointer and/or base pointer for this function?
   bool HasFP = hasFP(MF);
   bool HasBP = RegInfo->hasBasePointer(MF);
-  bool HasRedZone = Subtarget.isPPC64() || !Subtarget.isSVR4ABI();
+  bool HasRedZone =
+      Subtarget.isPPC64() || !Subtarget.usesSVR4RegisterConvention();
   bool HasROPProtect = Subtarget.hasROPProtect();
   bool HasPrivileged = Subtarget.hasPrivileged();
 
@@ -1591,7 +2233,9 @@ void PPCFrameLowering::emitEpilogue(MachineFunction &MF,
   const MCInstrDesc &HashChk =
       TII.get(isPPC64 ? (HasPrivileged ? PPC::HASHCHKP8 : PPC::HASHCHK8)
                       : (HasPrivileged ? PPC::HASHCHKP : PPC::HASHCHK));
-  int64_t LROffset = getReturnSaveOffset();
+  int64_t LROffset = (Subtarget.isWin32ABI() && MustSaveLR)
+                         ? MFI.getObjectOffset(FI->getReturnAddrSaveIndex())
+                         : static_cast<int64_t>(getReturnSaveOffset());
 
   int64_t FPOffset = 0;
 
@@ -1716,7 +2360,12 @@ void PPCFrameLowering::emitEpilogue(MachineFunction &MF,
     // enabled (=> hasFastCall()==true) the fastcc call might contain a tail
     // call which invalidates the stack pointer value in SP(0). So we use the
     // value of R31 in this case. Similar situation exists with setjmp.
-    else if (FI->hasFastCall() || MF.exposesReturnsTwice()) {
+    // A Windows funclet addresses escaped parent locals through FP, but its
+    // own stack frame is still rooted at SP. In particular, a setjmp in the
+    // parent marks the whole MachineFunction returns-twice; restoring a
+    // funclet's SP from its parent-relative FP skips the active unwind.
+    else if ((FI->hasFastCall() || MF.exposesReturnsTwice()) &&
+             !IsWinEHFuncletEpilogue) {
       assert(HasFP && "Expecting a valid frame pointer.");
       if (!HasRedZone)
         RBReg = FPReg;
@@ -1896,6 +2545,29 @@ void PPCFrameLowering::emitEpilogue(MachineFunction &MF,
     BuildMI(MBB, StackUpdateLoc, dl, MTLRInst).addReg(ScratchReg);
   }
 
+  // The NT unwinder recognizes an epilogue only at the blr and reverse-executes
+  // the prologue at every earlier PC, which requires r1 to still address this
+  // frame. Sink the instruction that releases the frame past any trailing
+  // instructions that neither read nor write r1 (mtlr, mtcrf, ...), so that it
+  // immediately precedes the return.
+  if (Subtarget.isWin32ABI() && !isPPC64 && MBBI != MBB.end() &&
+      MBBI != MBB.begin()) {
+    const TargetRegisterInfo *TRI = Subtarget.getRegisterInfo();
+    MachineBasicBlock::iterator I = std::prev(MBBI);
+    while (I != MBB.begin() && !I->modifiesRegister(SPReg, TRI) &&
+           !I->readsRegister(SPReg, TRI) && !I->isCall() && !I->isDebugInstr())
+      --I;
+    if (I != std::prev(MBBI) && I->modifiesRegister(SPReg, TRI) &&
+        !I->mayStore()) {
+      bool Movable = true;
+      for (MachineBasicBlock::iterator J = std::next(I); J != MBBI; ++J)
+        if (J->readsRegister(SPReg, TRI) || J->modifiesRegister(SPReg, TRI))
+          Movable = false;
+      if (Movable)
+        MBB.splice(MBBI, &MBB, I);
+    }
+  }
+
   // Callee pop calling convention. Pop parameter/linkage area. Used for tail
   // call optimization
   if (IsReturnBlock) {
@@ -2013,6 +2685,14 @@ void PPCFrameLowering::determineCalleeSaves(MachineFunction &MF,
   const bool isPPC64 = Subtarget.isPPC64();
   MachineFrameInfo &MFI = MF.getFrameInfo();
 
+  if (Subtarget.isWin32ABI() && FI->mustSaveLR()) {
+    int RASI = FI->getReturnAddrSaveIndex();
+    if (!RASI) {
+      RASI = MFI.CreateFixedObject(4, -4, /*IsImmutable=*/false);
+      FI->setReturnAddrSaveIndex(RASI);
+    }
+  }
+
   // If the frame pointer save index hasn't been defined yet.
   if (!FPSI && needsFP(MF)) {
     // Find out what the fix offset of the frame pointer save area.
@@ -2089,6 +2769,19 @@ void PPCFrameLowering::processFunctionBeforeFrameFinalized(MachineFunction &MF,
                                                        RegScavenger *RS) const {
   // Get callee saved register information.
   MachineFrameInfo &MFI = MF.getFrameInfo();
+
+  if (Subtarget.isWin32ABI()) {
+    // SEH unwind opcodes are only emitted under the WinEH exception model.
+    if (MF.usesWindowsUnwindInfo() &&
+        (MF.getFunction().needsUnwindTableEntry() || MF.hasEHFunclets()))
+      MF.setHasWinCFI(true);
+
+    if (MF.hasEHFunclets()) {
+      WinEHFuncInfo &EHInfo = *MF.getWinEHFuncInfo();
+      EHInfo.EHScopeMembership = getEHScopeMembership(MF);
+    }
+  }
+
   const std::vector<CalleeSavedInfo> &CSI = MFI.getCalleeSavedInfo();
 
   // If the function is shrink-wrapped, and if the function has a tail call, the
@@ -2104,8 +2797,13 @@ void PPCFrameLowering::processFunctionBeforeFrameFinalized(MachineFunction &MF,
     }
   }
 
-  // Early exit if no callee saved registers are modified!
-  if (CSI.empty() && !needsFP(MF)) {
+  PPCFunctionInfo *PFI = MF.getInfo<PPCFunctionInfo>();
+  const PPCRegisterInfo *RegInfo = Subtarget.getRegisterInfo();
+
+  // Early exit if no callee saved registers or callee-frame LR save exist!
+  if (CSI.empty() && !needsFP(MF) && !RegInfo->hasBasePointer(MF) &&
+      !(Subtarget.isWin32ABI() && PFI->getReturnAddrSaveIndex())) {
+    assignWinEHCatchObjectOffsets(MF);
     addScavengingSpillSlot(MF, RS);
     return;
   }
@@ -2173,7 +2871,6 @@ void PPCFrameLowering::processFunctionBeforeFrameFinalized(MachineFunction &MF,
     }
   }
 
-  PPCFunctionInfo *PFI = MF.getInfo<PPCFunctionInfo>();
   const TargetRegisterInfo *TRI = Subtarget.getRegisterInfo();
 
   int64_t LowerBound = 0;
@@ -2216,7 +2913,6 @@ void PPCFrameLowering::processFunctionBeforeFrameFinalized(MachineFunction &MF,
     HasGPSaveArea = true;
   }
 
-  const PPCRegisterInfo *RegInfo = Subtarget.getRegisterInfo();
   if (RegInfo->hasBasePointer(MF)) {
     int FI = PFI->getBasePointerSaveIndex();
     assert(FI && "No Base Pointer Save Slot!");
@@ -2266,10 +2962,15 @@ void PPCFrameLowering::processFunctionBeforeFrameFinalized(MachineFunction &MF,
   // to the stack pointer and hence does not need an adjustment here.
   // Only CR2 (the first nonvolatile spilled) has an associated frame
   // index so that we have a single uniform save area.
-  if (spillsCR(MF) && Subtarget.is32BitELFABI()) {
+  if (spillsCR(MF) && Subtarget.usesPPC32SVR4RegisterConvention()) {
     // Adjust the frame index of the CR spill slot.
     for (const auto &CSInfo : CSI) {
-      if (CSInfo.getReg() == PPC::CR2) {
+      // CR2-CR4 share one slot. On Windows, move it even if CR2 itself is not
+      // saved, so that it cannot overlap the GPR save area that the NT
+      // prologue stores before allocating the frame.
+      MCRegister CSReg = CSInfo.getReg();
+      if (CSReg == PPC::CR2 ||
+          (Subtarget.isWin32ABI() && PPC::CR2 <= CSReg && CSReg <= PPC::CR4)) {
         int FI = CSInfo.getFrameIdx();
         MFI.setObjectOffset(FI, LowerBound + MFI.getObjectOffset(FI));
         break;
@@ -2277,6 +2978,15 @@ void PPCFrameLowering::processFunctionBeforeFrameFinalized(MachineFunction &MF,
     }
 
     LowerBound -= 4; // The CR save area is always 4 bytes long.
+  }
+
+  // On Windows NT PowerPC, save LR in a dedicated callee-owned negative fixed
+  // slot below the FPR/GPR/CR save areas (inside the 232-byte NT stack slack),
+  // never in the caller's stack header (4(r1)/8(r1)).
+  if (Subtarget.isWin32ABI() && PFI->getReturnAddrSaveIndex()) {
+    int RASI = PFI->getReturnAddrSaveIndex();
+    LowerBound -= 4;
+    MFI.setObjectOffset(RASI, LowerBound);
   }
 
   // Both Altivec and SPE have the same alignment and padding requirements
@@ -2297,7 +3007,67 @@ void PPCFrameLowering::processFunctionBeforeFrameFinalized(MachineFunction &MF,
     }
   }
 
+  assignWinEHCatchObjectOffsets(MF);
   addScavengingSpillSlot(MF, RS);
+}
+
+void PPCFrameLowering::assignWinEHCatchObjectOffsets(
+    MachineFunction &MF) const {
+  if (!Subtarget.isWin32ABI() || !MF.hasEHFunclets())
+    return;
+  // Catch objects are addressed from the incoming SP (the establisher frame),
+  // so assign them fixed negative offsets in the parent's frame, below the
+  // register save area (whose offsets are final by now). The runtime writes
+  // the caught object there, so it must not overlap a saved register.
+  MachineFrameInfo &MFI = MF.getFrameInfo();
+  WinEHFuncInfo &EHInfo = *MF.getWinEHFuncInfo();
+  int64_t CurrentOffset = 0;
+  for (int I = MFI.getObjectIndexBegin(); I < 0; ++I)
+    CurrentOffset = std::min(CurrentOffset, MFI.getObjectOffset(I));
+  for (WinEHTryBlockMapEntry &TBME : EHInfo.TryBlockMap) {
+    for (WinEHHandlerType &Handler : TBME.HandlerArray) {
+      int FrameIndex = Handler.CatchObj.FrameIndex;
+      if (FrameIndex == INT_MAX || MFI.getObjectOffset(FrameIndex) != 0)
+        continue;
+      CurrentOffset -= MFI.getObjectSize(FrameIndex);
+      CurrentOffset =
+          alignDown(CurrentOffset, MFI.getObjectAlign(FrameIndex).value());
+      MFI.setObjectOffset(FrameIndex, CurrentOffset);
+    }
+  }
+
+  // NTUW's __CxxFrameHandler3 reads two words at fixed offsets from an
+  // establisher frame: UnwindHelp, the try-block state of a parent being
+  // unwound, which starts as -2; and, in a catch funclet's frame, the
+  // establisher frame the funclet was called with. Funclet frames have the
+  // parent's layout, so one fixed object serves every funclet.
+  const Function &F = MF.getFunction();
+  const auto *PerFn =
+      F.hasPersonalityFn()
+          ? dyn_cast<Function>(F.getPersonalityFn()->stripPointerCasts())
+          : nullptr;
+  if (!PerFn || PerFn->getName() != "__CxxFrameHandler3" ||
+      !Subtarget.getTargetTriple().usesNTRISCTableUnwind())
+    return;
+  for (int I = MFI.getObjectIndexBegin(); I < 0; ++I)
+    CurrentOffset = std::min(CurrentOffset, MFI.getObjectOffset(I));
+  CurrentOffset = alignDown(CurrentOffset - 4, 4);
+  EHInfo.FuncletParentFrameIdx =
+      MFI.CreateFixedObject(4, CurrentOffset, /*IsImmutable=*/false);
+  CurrentOffset -= 4;
+  int UnwindHelp =
+      MFI.CreateFixedObject(4, CurrentOffset, /*IsImmutable=*/false);
+  EHInfo.UnwindHelpFrameIdx = UnwindHelp;
+
+  MachineBasicBlock &Entry = MF.front();
+  MachineBasicBlock::iterator I = Entry.begin();
+  while (I != Entry.end() && I->getFlag(MachineInstr::FrameSetup))
+    ++I;
+  const PPCInstrInfo &TII = *Subtarget.getInstrInfo();
+  BuildMI(Entry, I, DebugLoc(), TII.get(PPC::LI), PPC::R0).addImm(-2);
+  addFrameReference(BuildMI(Entry, I, DebugLoc(), TII.get(PPC::STW))
+                        .addReg(PPC::R0, RegState::Kill),
+                    UnwindHelp);
 }
 
 void
@@ -2438,8 +3208,22 @@ bool PPCFrameLowering::spillCalleeSavedRegisters(
   bool CRSpilled = false;
   MachineInstrBuilder CRMIB;
   BitVector Spilled(TRI->getNumRegs());
+  auto BeforeSpills = MI == MBB.begin() ? MBB.end() : std::prev(MI);
 
   VSRContainingGPRs.clear();
+
+  // The NT prologue stores the callee saves itself, before allocating.
+  if (usesNTFrame(*MF)) {
+    const MachineRegisterInfo &MRI = MF->getRegInfo();
+    for (const CalleeSavedInfo &I : CSI) {
+      MCRegister Reg = I.getReg();
+      if (!MRI.isLiveIn(Reg) && !MBB.isLiveIn(Reg))
+        MBB.addLiveIn(Reg);
+      if (PPC::CR2 <= Reg && Reg <= PPC::CR4)
+        FI->setSpillsCR();
+    }
+    return true;
+  }
 
   // Map each VSR to GPRs to be spilled with into it. Single VSR can contain one
   // or two GPRs, so we need table to record information for later save/restore.
@@ -2483,7 +3267,7 @@ bool PPCFrameLowering::spillCalleeSavedRegisters(
     // Insert the spill to the stack frame.
     if (IsCRField) {
       PPCFunctionInfo *FuncInfo = MF->getInfo<PPCFunctionInfo>();
-      if (!Subtarget.is32BitELFABI()) {
+      if (!Subtarget.usesPPC32SVR4RegisterConvention()) {
         // The actual spill will happen at the start of the prologue.
         FuncInfo->addMustSaveCR(Reg);
       } else {
@@ -2545,6 +3329,12 @@ bool PPCFrameLowering::spillCalleeSavedRegisters(
                                   Register());
       }
     }
+  }
+  if (Subtarget.isWin32ABI()) {
+    auto FirstSpill =
+        BeforeSpills == MBB.end() ? MBB.begin() : std::next(BeforeSpills);
+    for (auto I = FirstSpill; I != MI; ++I)
+      I->setFlag(MachineInstr::FrameSetup);
   }
   return true;
 }
@@ -2654,6 +3444,10 @@ bool PPCFrameLowering::restoreCalleeSavedRegisters(
   unsigned CSIIndex = 0;
   BitVector Restored(TRI->getNumRegs());
 
+  // The NT epilogue restores the callee saves itself, relative to the CFA.
+  if (isNTEpilogueBlock(MBB))
+    return true;
+
   // Initialize insertion-point logic; we will be restoring in reverse
   // order of spill.
   MachineBasicBlock::iterator I = MI, BeforeI = I;
@@ -2670,7 +3464,7 @@ bool PPCFrameLowering::restoreCalleeSavedRegisters(
 
     // Restore of callee saved condition register field is handled during
     // epilogue insertion.
-    if (isCalleeSavedCR(Reg) && !Subtarget.is32BitELFABI())
+    if (isCalleeSavedCR(Reg) && !Subtarget.usesPPC32SVR4RegisterConvention())
       continue;
 
     if (Reg == PPC::CR2) {
@@ -2749,7 +3543,7 @@ bool PPCFrameLowering::restoreCalleeSavedRegisters(
 
   // If we haven't yet spilled the CRs, do so now.
   if (CR2Spilled || CR3Spilled || CR4Spilled) {
-    assert(Subtarget.is32BitELFABI() &&
+    assert(Subtarget.usesPPC32SVR4RegisterConvention() &&
            "Only set CR[2|3|4]Spilled on 32-bit SVR4.");
     bool is31 = needsFP(*MF);
     restoreCRs(is31, CR2Spilled, CR3Spilled, CR4Spilled, MBB, I, CSI, CSIIndex);
@@ -2773,7 +3567,23 @@ uint64_t PPCFrameLowering::getBasePointerSaveOffset() const {
 bool PPCFrameLowering::enableShrinkWrapping(const MachineFunction &MF) const {
   if (MF.getInfo<PPCFunctionInfo>()->shrinkWrapDisabled())
     return false;
-  return !MF.getSubtarget<PPCSubtarget>().is32BitELFABI();
+  const PPCSubtarget &Subtarget = MF.getSubtarget<PPCSubtarget>();
+  // NTUW rules describe a prologue anywhere in the function; NT 4.0 tables
+  // require it at the entry. Functions with EH funclets or a personality
+  // function initialize UnwindHelp in the entry block and require a fixed
+  // entry prologue.
+  if (Subtarget.isWin32ABI())
+    return Subtarget.getTargetTriple().usesNTRISCTableUnwind() &&
+           !MF.hasEHFunclets() && !MF.getFunction().hasPersonalityFn();
+  return !Subtarget.usesPPC32SVR4RegisterConvention();
+}
+
+// NTUW describes the state at every instruction, so code outside the frame
+// needs no prologue.
+bool PPCFrameLowering::enableWindowsCFIShrinkWrapping(
+    const MachineFunction &MF) const {
+  return MF.getSubtarget().getTargetTriple().usesNTRISCTableUnwind() &&
+         !MF.hasEHFunclets() && !MF.getFunction().hasPersonalityFn();
 }
 
 void PPCFrameLowering::updateCalleeSaves(const MachineFunction &MF,

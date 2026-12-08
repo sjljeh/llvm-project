@@ -17,11 +17,18 @@
 #include "llvm/CodeGen/MachinePassManager.h"
 #include "llvm/CodeGen/SelectionDAGISel.h"
 #include "llvm/Support/CodeGen.h"
+#include <memory>
 
 // GCC #defines PPC on Linux but we use it as our namespace name
 #undef PPC
 
 namespace llvm {
+class AsmPrinter;
+class AsmPrinterHandler;
+
+/// Synthesizes NTUW unwind rules from emitted instructions.
+std::unique_ptr<AsmPrinterHandler> createPPCNTUWRuleTracker(AsmPrinter &AP);
+
 class PPCRegisterBankInfo;
 class PPCSubtarget;
 class PPCTargetMachine;
@@ -98,6 +105,7 @@ class ModulePass;
   void initializePPCPrepareIFuncsOnAIXPass(PassRegistry &);
   void initializePPCLinuxAsmPrinterPass(PassRegistry &);
   void initializePPCAIXAsmPrinterPass(PassRegistry &);
+  void initializePPCWinCOFFAsmPrinterPass(PassRegistry &);
 
   extern char &PPCVSXFMAMutateID;
 
@@ -229,6 +237,11 @@ class ModulePass;
 
     /// MO_GOT_PCREL_FLAG = MO_PCREL_FLAG | MO_GOT_FLAG
     MO_GOT_PCREL_FLAG,
+
+    /// MO_SECREL_LO, MO_SECREL_HA - lo16 and ha16 of the section-relative
+    /// offset of a Windows TLS variable.
+    MO_SECREL_LO,
+    MO_SECREL_HA,
   };
   } // end namespace PPCII
 

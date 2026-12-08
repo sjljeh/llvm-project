@@ -84,6 +84,7 @@ LLVMInitializePowerPCTarget() {
   initializePPCPrepareIFuncsOnAIXPass(PR);
   initializePPCLinuxAsmPrinterPass(PR);
   initializePPCAIXAsmPrinterPass(PR);
+  initializePPCWinCOFFAsmPrinterPass(PR);
 }
 
 static std::string computeFSAdditions(StringRef FS, CodeGenOptLevel OL,
@@ -125,6 +126,8 @@ static std::string computeFSAdditions(StringRef FS, CodeGenOptLevel OL,
 static std::unique_ptr<TargetLoweringObjectFile> createTLOF(const Triple &TT) {
   if (TT.isOSAIX())
     return std::make_unique<TargetLoweringObjectFileXCOFF>();
+  if (TT.isOSBinFormatCOFF())
+    return std::make_unique<TargetLoweringObjectFileCOFF>();
 
   return std::make_unique<PPC64LinuxTargetObjectFile>();
 }
@@ -149,11 +152,35 @@ PPCABI PPCTargetMachine::computeABI(const Triple &TT, StringRef ABIName) {
   }
 }
 
+PPCABIKind PPCTargetMachine::computeABIKind(const Triple &TT, PPCABI ABI) {
+  if (TT.isOSAIX())
+    return PPCABIKind::AIX;
+  if (TT.isOSBinFormatCOFF() &&
+      (TT.getArch() == Triple::ppc || TT.getArch() == Triple::ppcle))
+    return PPCABIKind::Win32;
+  if (TT.isOSBinFormatMachO())
+    return PPCABIKind::Darwin;
+
+  switch (ABI) {
+  case PPC_ABI_ELFv1:
+    return PPCABIKind::ELF64v1;
+  case PPC_ABI_ELFv2:
+    return PPCABIKind::ELF64v2;
+  default:
+    return PPCABIKind::ELF32;
+  }
+}
+
 static Reloc::Model getEffectiveRelocModel(const Triple &TT,
                                            std::optional<Reloc::Model> RM) {
   if (TT.isOSAIX() && RM && *RM != Reloc::PIC_)
     report_fatal_error("invalid relocation model, AIX only supports PIC",
                        false);
+
+  // Windows NT PowerPC images are rebased through base relocations; the ELF
+  // PIC sequences (GOT, PIC base register) do not exist for COFF.
+  if (TT.isOSBinFormatCOFF())
+    return Reloc::Static;
 
   if (RM)
     return *RM;
@@ -185,6 +212,9 @@ getEffectivePPCCodeModel(const Triple &TT, std::optional<CodeModel::Model> CM,
       return CodeModel::Large;
     return CodeModel::Small;
   }
+
+  if (TT.isOSBinFormatCOFF())
+    return CodeModel::Small;
 
   assert(TT.isOSBinFormatELF() && "All remaining PPC OSes are ELF based.");
 

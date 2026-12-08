@@ -34,6 +34,7 @@
 #include "llvm/CodeGen/ScheduleDAG.h"
 #include "llvm/CodeGen/SlotIndexes.h"
 #include "llvm/CodeGen/StackMaps.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Module.h"
 #include "llvm/MC/MCInst.h"
 #include "llvm/MC/TargetRegistry.h"
@@ -2979,6 +2980,14 @@ unsigned PPCInstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
   unsigned Opcode = MI.getOpcode();
 
   switch (Opcode) {
+  case TargetOpcode::EH_LABEL: {
+    // With asynchronous EH, AsmPrinter emits a nop after an EH label that is
+    // followed by a memory access so the access lies inside the EH region.
+    auto Next = std::next(MI.getIterator());
+    if (usesAsynchronousEH(MI.getMF()->getFunction()) && Next != MI.getParent()->end() && (Next->mayLoadOrStore() || Next->mayRaiseFPException()))
+      return 4;
+    return 0;
+  }
   case PPC::INLINEASM:
   case PPC::INLINEASM_BR: {
     const MachineFunction *MF = MI.getParent()->getParent();
@@ -3060,6 +3069,8 @@ PPCInstrInfo::getSerializableDirectMachineOperandTargetFlags() const {
       {MO_TPREL_PCREL_FLAG, "ppc-tprel-pcrel"},
       {MO_TLS_PCREL_FLAG, "ppc-tls-pcrel"},
       {MO_GOT_PCREL_FLAG, "ppc-got-pcrel"},
+      {MO_SECREL_LO, "ppc-secrel-lo"},
+      {MO_SECREL_HA, "ppc-secrel-ha"},
   };
   return ArrayRef(TargetFlags);
 }
@@ -5371,7 +5382,7 @@ void PPCInstrInfo::promoteInstr32To64ForElimEXTSW(const Register &Reg,
     // In both ELFv1 and v2 ABI, method parameters and the return value
     // are sign- or zero-extended.
     const MachineFunction *MF = MI->getMF();
-    if (!MF->getSubtarget<PPCSubtarget>().isSVR4ABI()) {
+    if (!MF->getSubtarget<PPCSubtarget>().usesSVR4RegisterConvention()) {
       // If this is a copy from another register, we recursively promote the
       // source.
       promoteInstr32To64ForElimEXTSW(SrcReg, MRI, BinOpDepth);
@@ -5543,7 +5554,7 @@ PPCInstrInfo::isSignOrZeroExtended(const unsigned Reg,
     // are sign- or zero-extended.
     const MachineFunction *MF = MI->getMF();
 
-    if (!MF->getSubtarget<PPCSubtarget>().isSVR4ABI()) {
+    if (!MF->getSubtarget<PPCSubtarget>().usesSVR4RegisterConvention()) {
       // If this is a copy from another register, we recursively check source.
       auto SrcExt = isSignOrZeroExtended(SrcReg, BinOpDepth, MRI);
       return std::pair<bool, bool>(SrcExt.first || IsSExt,

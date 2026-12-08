@@ -11,7 +11,10 @@
 #include "MCTargetDesc/PPCTargetStreamer.h"
 #include "PPCInstrInfo.h"
 #include "TargetInfo/PowerPCTargetInfo.h"
+#include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Twine.h"
+#include "llvm/BinaryFormat/COFF.h"
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCInst.h"
@@ -20,9 +23,11 @@
 #include "llvm/MC/MCParser/MCAsmParser.h"
 #include "llvm/MC/MCParser/MCParsedAsmOperand.h"
 #include "llvm/MC/MCParser/MCTargetAsmParser.h"
+#include "llvm/MC/MCSection.h"
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/MC/MCSymbolELF.h"
+#include "llvm/MC/MCValue.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/SourceMgr.h"
@@ -101,7 +106,14 @@ namespace {
 struct PPCOperand;
 
 class PPCAsmParser : public MCTargetAsmParser {
+  enum class PASMBranchHint { None, Minus, Plus };
+
   const bool IsPPC64;
+  const bool IsPPCWinCOFF;
+  bool PASMIsLittleEndian = true;
+  PASMBranchHint CurrentPASMBranchHint = PASMBranchHint::None;
+  std::string CurrentPASMBranchMnemonic;
+  const MCSymbol *CurrentPCSymbol = nullptr;
 
   void Warning(SMLoc L, const Twine &Msg) { getParser().Warning(L, Msg); }
 
@@ -115,11 +127,20 @@ class PPCAsmParser : public MCTargetAsmParser {
 
   const MCExpr *extractSpecifier(const MCExpr *E,
                                  PPCMCExpr::Specifier &Variant);
+  bool parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc) override;
   bool parseExpression(const MCExpr *&EVal);
+  ParseStatus tryParseDataDirectiveOperand(StringRef Directive,
+                                           unsigned Size) override;
+  ParseStatus tryEmitDataDirectiveValue(const MCExpr *Value, unsigned Size,
+                                        SMLoc Loc) override;
 
   bool parseOperand(OperandVector &Operands);
 
   bool parseDirectiveWord(unsigned Size, AsmToken ID);
+  bool parseDirectiveAsciiZ();
+  bool parseDirectiveFunction(SMLoc L);
+  bool parseDirectiveZnop(SMLoc L);
+  bool parseDirectiveEndian(StringRef Directive, SMLoc L);
   bool parseDirectiveTC(unsigned Size, AsmToken ID);
   bool parseDirectiveMachine(SMLoc L);
   bool parseDirectiveAbiVersion(SMLoc L);
@@ -131,7 +152,9 @@ class PPCAsmParser : public MCTargetAsmParser {
                                uint64_t &ErrorInfo,
                                bool MatchingInlineAsm) override;
 
-  void processInstruction(MCInst &Inst, const OperandVector &Ops);
+  void processInstruction(MCInst &Inst, const OperandVector &Ops,
+                          MCStreamer &Out);
+  void applyPASMBranchHint(MCInst &Inst, MCStreamer &Out);
 
   /// @name Auto-generated Match Functions
   /// {
@@ -145,10 +168,18 @@ class PPCAsmParser : public MCTargetAsmParser {
 public:
   PPCAsmParser(const MCSubtargetInfo &STI, MCAsmParser &,
                const MCInstrInfo &MII)
-      : MCTargetAsmParser(STI, MII), IsPPC64(STI.getTargetTriple().isPPC64()) {
+      : MCTargetAsmParser(STI, MII), IsPPC64(STI.getTargetTriple().isPPC64()),
+        IsPPCWinCOFF(STI.getTargetTriple().getArch() == Triple::ppcle &&
+                     STI.getTargetTriple().isOSBinFormatCOFF()) {
     // Initialize the set of available features.
     setAvailableFeatures(ComputeAvailableFeatures(STI.getFeatureBits()));
   }
+
+  bool useSingleAngleBracketShiftOperators() const override {
+    return IsPPCWinCOFF;
+  }
+
+  bool usePASMAlignDirective() const override { return IsPPCWinCOFF; }
 
   bool parseInstruction(ParseInstructionInfo &Info, StringRef Name,
                         SMLoc NameLoc, OperandVector &Operands) override;
@@ -258,9 +289,13 @@ public:
   int64_t getImmS16Context() const {
     assert((Kind == Immediate || Kind == ContextImmediate) &&
            "Invalid access!");
-    if (Kind == Immediate)
-      return Imm.Val;
-    return static_cast<int16_t>(Imm.Val);
+    if (Kind == ContextImmediate)
+      return static_cast<int16_t>(Imm.Val);
+    // In 32-bit mode, an unsigned spelling of a negative 32-bit value has the
+    // same signed immediate interpretation. This also matches isDirectBr().
+    if (!IsPPC64 && isUInt<32>(Imm.Val))
+      return static_cast<int32_t>(Imm.Val);
+    return Imm.Val;
   }
   int64_t getImmU16Context() const {
     assert((Kind == Immediate || Kind == ContextImmediate) &&
@@ -842,8 +877,228 @@ addNegOperand(MCInst &Inst, MCOperand &Op, MCContext &Ctx) {
   Inst.addOperand(MCOperand::createExpr(MCUnaryExpr::createMinus(Expr, Ctx)));
 }
 
+static bool isPASMBackwardBranch(const MCInst &Inst, MCStreamer &Out,
+                                 const MCSymbol *CurrentPCSymbol) {
+  if (Inst.getNumOperands()) {
+    const MCOperand &Target = Inst.getOperand(Inst.getNumOperands() - 1);
+    if (Target.isImm() && Target.getImm() < 0)
+      return true;
+  }
+
+  for (const MCOperand &Op : llvm::reverse(Inst)) {
+    if (!Op.isExpr())
+      continue;
+
+    MCValue Value;
+    if (!Op.getExpr()->evaluateAsRelocatable(Value, nullptr))
+      return false;
+    if (Value.isAbsolute())
+      return Value.getConstant() < 0;
+    if (!Value.getAddSym())
+      return false;
+    const MCSymbol &Symbol = *Value.getAddSym();
+    if (&Symbol == CurrentPCSymbol)
+      return Value.getConstant() < 0;
+    MCSection *Section = Out.getCurrentSectionOnly();
+    return Symbol.isInSection() && Section && &Symbol.getSection() == Section;
+  }
+  return false;
+}
+
+void PPCAsmParser::applyPASMBranchHint(MCInst &Inst, MCStreamer &Out) {
+  if (!IsPPCWinCOFF || CurrentPASMBranchHint == PASMBranchHint::None)
+    return;
+
+  bool HintIsPlus = CurrentPASMBranchHint == PASMBranchHint::Plus;
+  bool IsBackward = isPASMBackwardBranch(Inst, Out, CurrentPCSymbol);
+  bool Toggle = HintIsPlus ^ IsBackward;
+  StringRef Mnemonic = CurrentPASMBranchMnemonic;
+
+  auto notifyBranchHint = [&](const MCInst &I) {
+    switch (I.getOpcode()) {
+    case PPC::PASM_BC:
+    case PPC::PASM_BCA:
+    case PPC::PASM_BCL:
+    case PPC::PASM_BCLA:
+      if (I.getNumOperands() >= 3 && I.getOperand(2).isExpr())
+        if (auto *TS =
+                static_cast<PPCTargetStreamer *>(Out.getTargetStreamer()))
+          TS->setPendingPASMBranchHint(HintIsPlus);
+      break;
+    default:
+      break;
+    }
+  };
+
+  // The 601-era BO hint used by PASM is the low BO bit. Its interpretation is
+  // reversed for backward branches, so '+' and '-' cannot be represented by
+  // LLVM's direction-independent extended branch aliases.
+  StringRef Suffix = Mnemonic;
+  unsigned BaseBO;
+  if (Suffix.consume_front("bdnz"))
+    BaseBO = 16;
+  else if (Suffix.consume_front("bdz"))
+    BaseBO = 18;
+  else
+    BaseBO = 0;
+
+  unsigned GenericOpcode = 0;
+  bool IsRegisterBranch = false;
+  if (BaseBO) {
+    if (Suffix.empty())
+      GenericOpcode = PPC::PASM_BC;
+    else if (Suffix == "a")
+      GenericOpcode = PPC::PASM_BCA;
+    else if (Suffix == "l")
+      GenericOpcode = PPC::PASM_BCL;
+    else if (Suffix == "la")
+      GenericOpcode = PPC::PASM_BCLA;
+    else if (Suffix == "lr") {
+      GenericOpcode = PPC::PASM_BCLR;
+      IsRegisterBranch = true;
+    } else if (Suffix == "lrl") {
+      GenericOpcode = PPC::PASM_BCLRL;
+      IsRegisterBranch = true;
+    }
+  }
+
+  if (GenericOpcode) {
+    MCInst TmpInst;
+    TmpInst.setOpcode(GenericOpcode);
+    TmpInst.addOperand(MCOperand::createImm(BaseBO | Toggle));
+    TmpInst.addOperand(MCOperand::createReg(CRBITRegs[0]));
+    if (IsRegisterBranch)
+      TmpInst.addOperand(MCOperand::createImm(0));
+    else
+      TmpInst.addOperand(Inst.getOperand(0));
+    Inst = TmpInst;
+    notifyBranchHint(Inst);
+    return;
+  }
+
+  switch (Inst.getOpcode()) {
+  case PPC::BCC:
+    GenericOpcode = PPC::PASM_BC;
+    break;
+  case PPC::BCCA:
+    GenericOpcode = PPC::PASM_BCA;
+    break;
+  case PPC::BCCL:
+    GenericOpcode = PPC::PASM_BCL;
+    break;
+  case PPC::BCCLA:
+    GenericOpcode = PPC::PASM_BCLA;
+    break;
+  case PPC::BCCLR:
+    GenericOpcode = PPC::PASM_BCLR;
+    IsRegisterBranch = true;
+    break;
+  case PPC::BCCLRL:
+    GenericOpcode = PPC::PASM_BCLRL;
+    IsRegisterBranch = true;
+    break;
+  case PPC::BCCCTR:
+    GenericOpcode = PPC::PASM_BCCTR;
+    IsRegisterBranch = true;
+    break;
+  case PPC::BCCCTRL:
+    GenericOpcode = PPC::PASM_BCCTRL;
+    IsRegisterBranch = true;
+    break;
+  default:
+    break;
+  }
+
+  if (GenericOpcode) {
+    int64_t Predicate = Inst.getOperand(0).getImm();
+    unsigned CRField = 0;
+    while (CRField != 8 && CRRegs[CRField] != Inst.getOperand(1).getReg())
+      ++CRField;
+    assert(CRField != 8 && "expected a condition register field");
+
+    unsigned BO = (Predicate & 31) & ~3U;
+    unsigned BI = CRField * 4 + (Predicate >> 5);
+    MCInst TmpInst;
+    TmpInst.setOpcode(GenericOpcode);
+    TmpInst.addOperand(MCOperand::createImm(BO | Toggle));
+    TmpInst.addOperand(MCOperand::createReg(CRBITRegs[BI]));
+    if (IsRegisterBranch)
+      TmpInst.addOperand(MCOperand::createImm(0));
+    else
+      TmpInst.addOperand(Inst.getOperand(2));
+    Inst = TmpInst;
+    notifyBranchHint(Inst);
+    return;
+  }
+
+  bool IsAtForm = false;
+  switch (Inst.getOpcode()) {
+  case PPC::gBC:
+    GenericOpcode = PPC::PASM_BC;
+    break;
+  case PPC::gBCA:
+    GenericOpcode = PPC::PASM_BCA;
+    break;
+  case PPC::gBCL:
+    GenericOpcode = PPC::PASM_BCL;
+    break;
+  case PPC::gBCLA:
+    GenericOpcode = PPC::PASM_BCLA;
+    break;
+  case PPC::gBCLR:
+    GenericOpcode = PPC::PASM_BCLR;
+    break;
+  case PPC::gBCLRL:
+    GenericOpcode = PPC::PASM_BCLRL;
+    break;
+  case PPC::gBCCTR:
+    GenericOpcode = PPC::PASM_BCCTR;
+    break;
+  case PPC::gBCCTRL:
+    GenericOpcode = PPC::PASM_BCCTRL;
+    break;
+  case PPC::gBCat:
+    GenericOpcode = PPC::PASM_BC;
+    IsAtForm = true;
+    break;
+  case PPC::gBCAat:
+    GenericOpcode = PPC::PASM_BCA;
+    IsAtForm = true;
+    break;
+  case PPC::gBCLat:
+    GenericOpcode = PPC::PASM_BCL;
+    IsAtForm = true;
+    break;
+  case PPC::gBCLAat:
+    GenericOpcode = PPC::PASM_BCLA;
+    IsAtForm = true;
+    break;
+  default:
+    return;
+  }
+  unsigned RawBO = Inst.getOperand(0).getImm();
+  // No-CTR-decrement forms (BO bit 2 = 0x04 set, e.g. bt/bf) encode ISA 2.00
+  // 'at' hints in the low two bits; clear both before applying the 601 y bit.
+  // CTR-decrement forms (BO bit 2 clear, e.g. bdnzt/bdzt) use bit 1 to select
+  // dz vs dnz, so clear only bit 0.
+  BaseBO = (RawBO & 4) ? (RawBO & ~3U) : (RawBO & ~1U);
+  if (IsAtForm) {
+    MCInst TmpInst;
+    TmpInst.setOpcode(GenericOpcode);
+    TmpInst.addOperand(MCOperand::createImm(BaseBO | Toggle));
+    TmpInst.addOperand(Inst.getOperand(2));
+    TmpInst.addOperand(Inst.getOperand(3));
+    Inst = TmpInst;
+  } else {
+    Inst.setOpcode(GenericOpcode);
+    Inst.getOperand(0).setImm(BaseBO | Toggle);
+  }
+  notifyBranchHint(Inst);
+}
+
 void PPCAsmParser::processInstruction(MCInst &Inst,
-                                      const OperandVector &Operands) {
+                                      const OperandVector &Operands,
+                                      MCStreamer &Out) {
   int Opcode = Inst.getOpcode();
   switch (Opcode) {
   case PPC::DCBTx:
@@ -1271,6 +1526,8 @@ void PPCAsmParser::processInstruction(MCInst &Inst,
     break;
   }
   }
+
+  applyPASMBranchHint(Inst, Out);
 }
 
 static std::string PPCMnemonicSpellCheck(StringRef S, const FeatureBitset &FBS,
@@ -1300,8 +1557,15 @@ bool PPCAsmParser::matchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
     if (!validateMemOp(Operands, TII->isMemriOp(Inst.getOpcode())))
       return Error(IDLoc, "invalid operand for instruction");
     // Post-process instructions (typically extended mnemonics)
-    processInstruction(Inst, Operands);
+    processInstruction(Inst, Operands, Out);
     Inst.setLoc(IDLoc);
+    if (IsPPCWinCOFF && Out.getAssemblerPtr()) {
+      if (MCSection *Section = Out.getCurrentSectionOnly()) {
+        Align SectionAlignment = Section->getAlign();
+        Out.emitValueToAlignment(Align(4));
+        Section->setAlignment(SectionAlignment);
+      }
+    }
     Out.emitInstruction(Inst, getSTI());
     return false;
   case Match_MissingFeature:
@@ -1333,7 +1597,38 @@ bool PPCAsmParser::matchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
 #define GET_REGISTER_MATCHER
 #include "PPCGenAsmMatcher.inc"
 
+static bool isPASMRegNum(StringRef Num, unsigned Max) {
+  unsigned V;
+  return !Num.empty() && !Num.getAsInteger(10, V) && V <= Max &&
+         (Num.size() == 1 || Num[0] != '0');
+}
+
+static bool isPASMGPRName(StringRef Name) {
+  std::string Lower = Name.lower();
+  StringRef S(Lower);
+  if (S == "sp" || S == "r.sp" || S == "rtoc" || S == "r.toc")
+    return true;
+  if (S.consume_front("r.") || S.consume_front("r"))
+    return isPASMRegNum(S, 31);
+  return false;
+}
+
+static bool isPASMRegisterName(StringRef Name) {
+  if (isPASMGPRName(Name))
+    return true;
+  std::string Lower = Name.lower();
+  StringRef S(Lower);
+  if (S == "lr" || S == "ctr" || S == "xer")
+    return true;
+  if (S.consume_front("f.") || S.consume_front("f"))
+    return isPASMRegNum(S, 31);
+  if (S.consume_front("cr.") || S.consume_front("cr"))
+    return isPASMRegNum(S, 7);
+  return false;
+}
+
 MCRegister PPCAsmParser::matchRegisterName(int64_t &IntVal) {
+  IntVal = 0;
   if (getParser().getTok().is(AsmToken::Percent))
     getParser().Lex(); // Eat the '%'.
 
@@ -1343,6 +1638,16 @@ MCRegister PPCAsmParser::matchRegisterName(int64_t &IntVal) {
   // MatchRegisterName() expects lower-case registers, but we want to support
   // case-insensitive spelling.
   std::string NameBuf = getParser().getTok().getString().lower();
+  if (IsPPCWinCOFF) {
+    if (NameBuf == "r.sp" || NameBuf == "sp")
+      NameBuf = "r1";
+    else if (NameBuf == "r.toc" || NameBuf == "rtoc")
+      NameBuf = "r2";
+    else if (StringRef(NameBuf).starts_with("r.") ||
+             StringRef(NameBuf).starts_with("f.") ||
+             StringRef(NameBuf).starts_with("cr."))
+      NameBuf.erase(NameBuf.find('.'), 1);
+  }
   StringRef Name(NameBuf);
   MCRegister RegNo = MatchRegisterName(Name);
   if (!RegNo)
@@ -1358,6 +1663,10 @@ MCRegister PPCAsmParser::matchRegisterName(int64_t &IntVal) {
   } else if (Name == "ctr") {
     RegNo = isPPC64() ? PPC::CTR8 : PPC::CTR;
     IntVal = 9;
+  } else if (Name == "xer") {
+    IntVal = 1;
+  } else if (Name == "spefscr") {
+    IntVal = 512;
   } else if (Name == "vrsave")
     IntVal = 256;
   else if (Name.starts_with("r"))
@@ -1449,6 +1758,60 @@ const MCExpr *PPCAsmParser::extractSpecifier(const MCExpr *E,
   return E;
 }
 
+bool PPCAsmParser::parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc) {
+  if (IsPPCWinCOFF && getLexer().is(AsmToken::LBrac)) {
+    SMLoc ModifierLoc = getParser().getTok().getLoc();
+    getParser().Lex();
+    if (getLexer().isNot(AsmToken::Identifier))
+      return Error(ModifierLoc, "expected PASM relocation modifier");
+
+    StringRef Modifier = getParser().getTok().getIdentifier();
+    PPCMCExpr::Specifier Specifier;
+    if (Modifier.equals_insensitive("toc"))
+      Specifier = PPC::S_TOC;
+    else if (Modifier.equals_insensitive("hia"))
+      Specifier = PPC::S_HA;
+    else if (Modifier.equals_insensitive("lo"))
+      Specifier = PPC::S_LO;
+    else
+      return Error(ModifierLoc,
+                   "unknown PASM relocation modifier '" + Modifier + "'");
+    getParser().Lex();
+    if (parseToken(AsmToken::RBrac, "expected ']'"))
+      return true;
+
+    MCSymbol *Symbol;
+    if (getParser().parseSymbol(Symbol))
+      return Error(getParser().getTok().getLoc(),
+                   "expected symbol after '[" + Modifier + "]'");
+
+    Res = MCSymbolRefExpr::create(Symbol, Specifier, getContext());
+    EndLoc = SMLoc::getFromPointer(getParser().getTok().getLoc().getPointer() -
+                                   1);
+    return false;
+  }
+
+  if (IsPPCWinCOFF && getLexer().is(AsmToken::Identifier)) {
+    StringRef Name = getLexer().getTok().getIdentifier();
+    int64_t RegisterNumber;
+    if (!getContext().lookupSymbol(Name) && isPASMRegisterName(Name) &&
+        matchRegisterName(RegisterNumber)) {
+      Res = MCConstantExpr::create(RegisterNumber, getContext());
+      EndLoc =
+          SMLoc::getFromPointer(getParser().getTok().getLoc().getPointer() - 1);
+      return false;
+    }
+  }
+  bool IsDollar = IsPPCWinCOFF && getLexer().is(AsmToken::Dollar);
+  if (getParser().parsePrimaryExpr(Res, EndLoc, nullptr))
+    return true;
+  if (IsDollar) {
+    if (const auto *SRE = dyn_cast<MCSymbolRefExpr>(Res))
+      CurrentPCSymbol = &SRE->getSymbol();
+  }
+  return false;
+}
+
 /// This differs from the default "parseExpression" in that it handles
 /// specifiers.
 bool PPCAsmParser::parseExpression(const MCExpr *&EVal) {
@@ -1487,6 +1850,12 @@ bool PPCAsmParser::parseOperand(OperandVector &Operands) {
     return false;
   }
   case AsmToken::Identifier:
+    // parsePrimaryExpr handles Microsoft register spellings as integer
+    // primaries, which also permits forms such as "cr.0 + LT". Parsing the
+    // complete expression here is important for D-form memory suffixes.
+    [[fallthrough]];
+  case AsmToken::String:
+  case AsmToken::LBrac:
   case AsmToken::LParen:
   case AsmToken::Plus:
   case AsmToken::Minus:
@@ -1503,9 +1872,18 @@ bool PPCAsmParser::parseOperand(OperandVector &Operands) {
     return Error(S, "unknown operand");
   }
 
-  // Push the parsed operand into the list of operands
-  Operands.push_back(
-      PPCOperand::CreateFromMCExpr(EVal, S, E, isPPC64(), getContext()));
+  // PASM folds absolute .set symbols before matching operands. This permits
+  // aliases for GPR/FPR/CR operands and named SPR numbers such as HID0.
+  // Preserve MCSpecifierExpr (such as 0xffff@l) so ContextImmediate applies
+  // context-dependent signedness.
+  int64_t AbsoluteValue;
+  if (IsPPCWinCOFF && !isa<MCSpecifierExpr>(EVal) &&
+      EVal->evaluateAsAbsolute(AbsoluteValue))
+    Operands.push_back(
+        PPCOperand::CreateImm(AbsoluteValue, S, E, isPPC64(), getContext()));
+  else
+    Operands.push_back(
+        PPCOperand::CreateFromMCExpr(EVal, S, E, isPPC64(), getContext()));
 
   // Check whether this is a TLS call expression
   const char TlsGetAddr[] = "__tls_get_addr";
@@ -1577,6 +1955,17 @@ bool PPCAsmParser::parseOperand(OperandVector &Operands) {
         return Error(S, "invalid register number");
       break;
     case AsmToken::Identifier:
+      if (IsPPCWinCOFF) {
+        StringRef TokName = getLexer().getTok().getIdentifier();
+        if (!getContext().lookupSymbol(TokName) &&
+            isPASMRegisterName(TokName) && !isPASMGPRName(TokName))
+          return Error(S, "invalid memory operand");
+        const MCExpr *BaseExpr;
+        if (parseExpression(BaseExpr) ||
+            !BaseExpr->evaluateAsAbsolute(IntVal) || IntVal < 0 || IntVal > 31)
+          return Error(S, "invalid memory operand");
+        break;
+      }
       if (getParser().parseParenExpression(EVal, E))
         return Error(S, "identifier does not expand to register number");
       if (!EVal->evaluateAsAbsolute(IntVal) || IntVal < 0 || IntVal > 31)
@@ -1600,6 +1989,10 @@ bool PPCAsmParser::parseOperand(OperandVector &Operands) {
 /// Parse an instruction mnemonic followed by its operands.
 bool PPCAsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
                                     SMLoc NameLoc, OperandVector &Operands) {
+  CurrentPASMBranchHint = PASMBranchHint::None;
+  CurrentPASMBranchMnemonic.clear();
+  CurrentPCSymbol = nullptr;
+
   // The first operand is the token for the instruction name.
   // If the next character is a '+' or '-', we need to add it to the
   // instruction name, to match what TableGen is doing.
@@ -1608,11 +2001,29 @@ bool PPCAsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
     NewOpcode = std::string(Name);
     NewOpcode += '+';
     Name = NewOpcode;
-  }
-  if (parseOptionalToken(AsmToken::Minus)) {
+  } else if (parseOptionalToken(AsmToken::Minus)) {
     NewOpcode = std::string(Name);
     NewOpcode += '-';
     Name = NewOpcode;
+  }
+  if (IsPPCWinCOFF && (Name.ends_with('+') || Name.ends_with('-'))) {
+    CurrentPASMBranchHint =
+        Name.ends_with('+') ? PASMBranchHint::Plus : PASMBranchHint::Minus;
+    StringRef BaseMnemonic = Name.drop_back();
+    CurrentPASMBranchMnemonic = BaseMnemonic.str();
+
+    // LLVM has no aliases for these redundant '-' spellings. Normalize them
+    // for matching and recover PASM's direction-sensitive BO value later.
+    if (CurrentPASMBranchHint == PASMBranchHint::Minus) {
+      StringRef Stem = BaseMnemonic;
+      if ((Stem.consume_front("bdnzt") || Stem.consume_front("bdnzf") ||
+           Stem.consume_front("bdzt") || Stem.consume_front("bdzf")) &&
+          (Stem.empty() || Stem == "a" || Stem == "l" || Stem == "la" ||
+           Stem == "lr" || Stem == "lrl")) {
+        NewOpcode = BaseMnemonic.str();
+        Name = NewOpcode;
+      }
+    }
   }
   // If the instruction ends in a '.', we need to create a separate
   // token for it, to match what TableGen is doing.
@@ -1680,27 +2091,101 @@ bool PPCAsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
 bool PPCAsmParser::ParseDirective(AsmToken DirectiveID) {
   StringRef IDVal = DirectiveID.getIdentifier();
   if (IDVal == ".word")
+    parseDirectiveWord(IsPPCWinCOFF ? 4 : 2, DirectiveID);
+  else if (IsPPCWinCOFF && IDVal == ".half")
     parseDirectiveWord(2, DirectiveID);
+  else if (IsPPCWinCOFF && IDVal == ".uashort")
+    parseDirectiveWord(2, DirectiveID);
+  else if (IsPPCWinCOFF && IDVal == ".ualong")
+    parseDirectiveWord(4, DirectiveID);
+  else if (IsPPCWinCOFF && IDVal == ".function")
+    parseDirectiveFunction(DirectiveID.getLoc());
+  else if (IsPPCWinCOFF && IDVal == ".znop")
+    parseDirectiveZnop(DirectiveID.getLoc());
+  else if (IsPPCWinCOFF &&
+           (IDVal == ".big_endian" || IDVal == ".little_endian"))
+    parseDirectiveEndian(IDVal, DirectiveID.getLoc());
+  else if (IsPPCWinCOFF && IDVal == ".asciiz")
+    parseDirectiveAsciiZ();
   else if (IDVal == ".llong")
     parseDirectiveWord(8, DirectiveID);
   else if (IDVal == ".tc")
     parseDirectiveTC(isPPC64() ? 8 : 4, DirectiveID);
   else if (IDVal == ".machine")
     parseDirectiveMachine(DirectiveID.getLoc());
-  else if (IDVal == ".abiversion")
+  else if (getContext().isELF() && IDVal == ".abiversion")
     parseDirectiveAbiVersion(DirectiveID.getLoc());
-  else if (IDVal == ".localentry")
+  else if (getContext().isELF() && IDVal == ".localentry")
     parseDirectiveLocalEntry(DirectiveID.getLoc());
-  else if (IDVal.starts_with(".gnu_attribute"))
+  else if (getContext().isELF() && IDVal.starts_with(".gnu_attribute"))
     parseGNUAttribute(DirectiveID.getLoc());
   else
     return true;
   return false;
 }
 
+bool PPCAsmParser::parseDirectiveAsciiZ() {
+  auto parseOp = [&]() -> bool {
+    std::string Data;
+    if (getParser().parseEscapedString(Data))
+      return true;
+    getStreamer().emitBytes(Data);
+    getStreamer().emitIntValue(0, 1);
+    return false;
+  };
+
+  if (parseMany(parseOp))
+    return addErrorSuffix(" in '.asciiz' directive");
+  return false;
+}
+
 ///  ::= .word [ expression (, expression)* ]
 bool PPCAsmParser::parseDirectiveWord(unsigned Size, AsmToken ID) {
   auto parseOp = [&]() -> bool {
+    if (IsPPCWinCOFF &&
+        (ID.getIdentifier() == ".ualong" ||
+         ID.getIdentifier() == ".uashort") &&
+        getLexer().is(AsmToken::LBrac)) {
+      SMLoc BracketLoc = getParser().getTok().getLoc();
+      getParser().Lex();
+
+      if (getLexer().isNot(AsmToken::Identifier))
+        return Error(getParser().getTok().getLoc(),
+                     "expected PASM relocation modifier");
+
+      StringRef Modifier = getParser().getTok().getIdentifier();
+      bool IsSecOff = Modifier.equals_insensitive("secoff");
+      bool IsSecNum = Modifier.equals_insensitive("secnum");
+      if (!IsSecOff && !IsSecNum)
+        return Error(getParser().getTok().getLoc(),
+                     "unknown PASM relocation modifier '" + Modifier + "'");
+      getParser().Lex();
+
+      if (parseToken(AsmToken::RBrac, "expected ']'"))
+        return true;
+
+      MCSymbol *Symbol;
+      if (getParser().parseSymbol(Symbol))
+        return Error(getParser().getTok().getLoc(),
+                     "expected symbol after PASM relocation modifier");
+
+      if (IsSecOff) {
+        if (Size != 4)
+          return Error(BracketLoc, "'[secoff]' requires a 4-byte directive");
+        int64_t Offset = 0;
+        if (getLexer().is(AsmToken::Plus) || getLexer().is(AsmToken::Minus)) {
+          if (getParser().parseAbsoluteExpression(Offset))
+            return true;
+        }
+        getStreamer().emitCOFFSecRel32(Symbol, Offset);
+      } else {
+        if (Size != 2)
+          return Error(BracketLoc, "'[secnum]' requires a 2-byte directive");
+        getStreamer().emitCOFFSectionIndex(Symbol);
+      }
+      return false;
+    }
+
     const MCExpr *Value;
     SMLoc ExprLoc = getParser().getTok().getLoc();
     if (getParser().parseExpression(Value))
@@ -1711,14 +2196,107 @@ bool PPCAsmParser::parseDirectiveWord(unsigned Size, AsmToken ID) {
       if (!isUIntN(8 * Size, IntValue) && !isIntN(8 * Size, IntValue))
         return Error(ExprLoc, "literal value out of range for '" +
                                   ID.getIdentifier() + "' directive");
-      getStreamer().emitIntValue(IntValue, Size);
-    } else
+      if (PASMIsLittleEndian) {
+        getStreamer().emitIntValue(IntValue, Size);
+      } else {
+        SmallString<8> Bytes;
+        for (unsigned I = Size; I != 0; --I)
+          Bytes.push_back(static_cast<char>(IntValue >> (8 * (I - 1))));
+        getStreamer().emitBytes(Bytes);
+      }
+    } else {
       getStreamer().emitValue(Value, Size, ExprLoc);
+    }
     return false;
   };
 
   if (parseMany(parseOp))
     return addErrorSuffix(" in '" + ID.getIdentifier() + "' directive");
+  return false;
+}
+
+ParseStatus PPCAsmParser::tryParseDataDirectiveOperand(StringRef Directive,
+                                                       unsigned Size) {
+  if (!IsPPCWinCOFF || Directive != ".byte" || Size != 1 ||
+      getLexer().isNot(AsmToken::String))
+    return ParseStatus::NoMatch;
+
+  std::string Data;
+  if (getParser().parseEscapedString(Data))
+    return ParseStatus::Failure;
+  getStreamer().emitBytes(Data);
+  return ParseStatus::Success;
+}
+
+ParseStatus PPCAsmParser::tryEmitDataDirectiveValue(const MCExpr *Value,
+                                                    unsigned Size, SMLoc Loc) {
+  if (!IsPPCWinCOFF || PASMIsLittleEndian)
+    return ParseStatus::NoMatch;
+
+  if (const auto *MCE = dyn_cast<MCConstantExpr>(Value)) {
+    assert(Size <= 8 && "Invalid size");
+    uint64_t IntValue = MCE->getValue();
+    if (!isUIntN(8 * Size, IntValue) && !isIntN(8 * Size, IntValue)) {
+      Error(Loc, "out of range literal value");
+      return ParseStatus::Failure;
+    }
+    SmallString<8> Bytes;
+    for (unsigned I = Size; I != 0; --I)
+      Bytes.push_back(static_cast<char>(IntValue >> (8 * (I - 1))));
+    getStreamer().emitBytes(Bytes);
+  } else {
+    getStreamer().emitValue(Value, Size, Loc);
+  }
+  return ParseStatus::Success;
+}
+
+///  ::= .function symbol
+bool PPCAsmParser::parseDirectiveFunction(SMLoc L) {
+  MCSymbol *Symbol;
+  if (getParser().parseSymbol(Symbol))
+    return Error(L, "expected identifier in '.function' directive");
+  if (parseToken(AsmToken::EndOfStatement))
+    return addErrorSuffix(" in '.function' directive");
+
+  MCStreamer &Streamer = getParser().getStreamer();
+  Streamer.beginCOFFSymbolDef(Symbol);
+  Streamer.emitCOFFSymbolType(COFF::IMAGE_SYM_DTYPE_FUNCTION
+                              << COFF::SCT_COMPLEX_TYPE_SHIFT);
+  Streamer.endCOFFSymbolDef();
+  return false;
+}
+
+///  ::= .znop symbol
+bool PPCAsmParser::parseDirectiveZnop(SMLoc L) {
+  MCSymbol *Symbol;
+  if (getParser().parseSymbol(Symbol))
+    return Error(L, "expected identifier in '.znop' directive");
+  if (parseToken(AsmToken::EndOfStatement))
+    return addErrorSuffix(" in '.znop' directive");
+
+  MCStreamer &Out = getStreamer();
+  if (Out.getAssemblerPtr()) {
+    if (MCSection *Section = Out.getCurrentSectionOnly()) {
+      Align SectionAlignment = Section->getAlign();
+      Out.emitValueToAlignment(Align(4));
+      Section->setAlignment(SectionAlignment);
+    }
+  }
+  if (auto *TStreamer =
+          static_cast<PPCTargetStreamer *>(Out.getTargetStreamer()))
+    TStreamer->emitIFGlueNop(*Symbol);
+  return false;
+}
+
+bool PPCAsmParser::parseDirectiveEndian(StringRef Directive, SMLoc) {
+  if (parseToken(AsmToken::EndOfStatement))
+    return addErrorSuffix(" in '" + Directive + "' directive");
+
+  PASMIsLittleEndian = Directive == ".little_endian";
+  auto *TStreamer = static_cast<PPCTargetStreamer *>(
+      getParser().getStreamer().getTargetStreamer());
+  if (TStreamer)
+    TStreamer->emitDirectiveEndian(PASMIsLittleEndian);
   return false;
 }
 
