@@ -118,4 +118,9 @@ ARM_FIXUP_KIND(bfcsel_else_target,, 0, 0, 32)
 ARM_FIXUP_KIND(wls,, 0, 0, 32)
 ARM_FIXUP_KIND(le,, 0, 0, 32)
 
+// Fixup for the armasm ADRL pseudo-instruction: an adr.w followed by an
+// add.w/sub.w of the same register, 8 bytes in all. The PC-relative offset
+// is split into the low 12 bits (adr.w) and a modified immediate (add.w).
+ARM_FIXUP_KIND(t2_adrl_pcrel,, 0, 0, 32)
+
 #undef ARM_FIXUP_KIND

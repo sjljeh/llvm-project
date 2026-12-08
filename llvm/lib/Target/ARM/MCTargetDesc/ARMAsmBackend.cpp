@@ -15,6 +15,7 @@
 #include "MCTargetDesc/ARMMCAsmInfo.h"
 #include "MCTargetDesc/ARMMCTargetDesc.h"
 #include "llvm/ADT/StringSwitch.h"
+#include "llvm/BinaryFormat/COFF.h"
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/BinaryFormat/MachO.h"
 #include "llvm/MC/MCAsmBackend.h"
@@ -43,6 +44,26 @@ public:
                                 /*HasRelocationAddend*/ false) {}
 };
 } // end anonymous namespace
+
+ARMAsmBackendWinCOFF::ARMAsmBackendWinCOFF(const Target &T, uint16_t Machine)
+    : ARMAsmBackend(T, llvm::endianness::little), Machine(Machine) {
+  constexpr EnumStringDef<uint16_t> RelocKindDefs[] = {
+      {{"IMAGE_REL_ARM_ABSOLUTE"}, COFF::IMAGE_REL_ARM_ABSOLUTE},
+      {{"IMAGE_REL_ARM_ADDR32"}, COFF::IMAGE_REL_ARM_ADDR32},
+      {{"IMAGE_REL_ARM_ADDR32NB"}, COFF::IMAGE_REL_ARM_ADDR32NB},
+      {{"IMAGE_REL_ARM_TOKEN"}, COFF::IMAGE_REL_ARM_TOKEN},
+      {{"IMAGE_REL_ARM_REL32"}, COFF::IMAGE_REL_ARM_REL32},
+      {{"IMAGE_REL_ARM_SECTION"}, COFF::IMAGE_REL_ARM_SECTION},
+      {{"IMAGE_REL_ARM_SECREL"}, COFF::IMAGE_REL_ARM_SECREL},
+      {{"IMAGE_REL_ARM_MOV32T"}, COFF::IMAGE_REL_ARM_MOV32T},
+      {{"IMAGE_REL_ARM_BRANCH20T"}, COFF::IMAGE_REL_ARM_BRANCH20T},
+      {{"IMAGE_REL_ARM_BRANCH24T"}, COFF::IMAGE_REL_ARM_BRANCH24T},
+      {{"IMAGE_REL_ARM_BLX23T"}, COFF::IMAGE_REL_ARM_BLX23T},
+      {{"IMAGE_REL_ARM_PAIR"}, COFF::IMAGE_REL_ARM_PAIR},
+  };
+  static constexpr auto RelocKinds = BUILD_ENUM_STRINGS(RelocKindDefs);
+  TargetRelocKinds = RelocKinds;
+}
 
 ARMAsmBackendELF::ARMAsmBackendELF(const Target &T, uint8_t OSABI,
                                    llvm::endianness Endian)
@@ -849,6 +870,24 @@ bool ARMAsmBackend::shouldForceRelocation(const MCFixup &Fixup,
   // different execution mode in ELF binaries.
   if (needsInterworking(*Asm, Sym, Fixup.getKind()))
     return true;
+  // armasm leaves BL, and wide branches, to a symbol without an addend to the
+  // linker even within a section, and resolves BLX where it can.
+  if (Sym && getContext().getTargetOptions().isARMASMCompatible()) {
+    if (Target.getSpecifier())
+      return true;
+    bool BareSymbol = !Sym->isTemporary() && !Target.getSubSym() &&
+                      Target.getConstant() == 0;
+    switch (FixupKind) {
+    case ARM::fixup_arm_thumb_bl:
+    case ARM::fixup_t2_uncondbranch:
+    case ARM::fixup_t2_condbranch:
+      return BareSymbol;
+    case ARM::fixup_arm_thumb_blx:
+      return false;
+    default:
+      break;
+    }
+  }
   // We must always generate a relocation for BL/BLX instructions if we have
   // a symbol to reference, as the linker relies on knowing the destination
   // symbol's thumb-ness to get interworking right.
@@ -999,6 +1038,7 @@ std::optional<bool> ARMAsmBackend::evaluateFixup(const MCFragment &F,
   case ARM::fixup_t2_pcrel_10:
   case ARM::fixup_t2_pcrel_9:
   case ARM::fixup_t2_adr_pcrel_12:
+  case ARM::fixup_t2_adrl_pcrel:
   case ARM::fixup_arm_thumb_blx:
     // These Thumb2/BLX fixups are not on relaxable fragments, so Stretch
     // (which is only nonzero during relaxation) must be zero here.
@@ -1015,16 +1055,58 @@ std::optional<bool> ARMAsmBackend::evaluateFixup(const MCFragment &F,
   return {};
 }
 
+/// Resolve an armasm ADRL pair (adr.w Rd, #lo; add.w Rd, Rd, #hi) the way
+/// armasm does: the low 12 bits of the offset go to adr.w and the rest, as a
+/// Thumb-2 modified immediate, to add.w. For a target behind the PC both
+/// instructions take their subtracting forms, even when the rest is zero.
+static void applyADRLFixup(MCContext &Ctx, const MCFixup &Fixup, uint8_t *Data,
+                           uint64_t Value, bool IsResolved) {
+  int64_t Offset = static_cast<int64_t>(Value) - 4;
+  bool Negative = Offset < 0;
+  uint64_t Magnitude = Negative ? -static_cast<uint64_t>(Offset) : Offset;
+  uint64_t Low = Magnitude & 0xfff;
+  uint64_t High = Magnitude & ~uint64_t(0xfff);
+  int HighEncoded = isUInt<32>(High) ? ARM_AM::getT2SOImmVal(High) : -1;
+  if (!IsResolved || HighEncoded == -1) {
+    Ctx.reportError(Fixup.getLoc(), "A2199: address out of range for adrl");
+    return;
+  }
+  // adr.w and add.w (op 0b1000) become their subtracting forms, adr.w with
+  // opc 0b101 and sub.w (op 0b1101), by setting bits 21 and 23.
+  uint32_t Subtract = Negative ? 5u << 21 : 0;
+  uint32_t Words[2] = {
+      Subtract | uint32_t((Low & 0x800) << 15) | uint32_t((Low & 0x700) << 4) |
+          uint32_t(Low & 0xff),
+      Subtract | (uint32_t(HighEncoded & 0x800) << 15) |
+          (uint32_t(HighEncoded & 0x700) << 4) | uint32_t(HighEncoded & 0xff)};
+  for (unsigned I = 0; I != 2; ++I) {
+    uint32_t Word = swapHalfWords(Words[I], /*IsLittleEndian=*/true);
+    for (unsigned J = 0; J != 4; ++J)
+      Data[I * 4 + J] |= uint8_t(Word >> (J * 8));
+  }
+}
+
 void ARMAsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
                                const MCValue &Target, uint8_t *Data,
                                uint64_t Value, bool IsResolved) {
   if (IsResolved && shouldForceRelocation(Fixup, Target))
     IsResolved = false;
+  if (Fixup.getKind() == ARM::fixup_t2_adrl_pcrel) {
+    assert(Endian == llvm::endianness::little && "ADRL is armasm-only");
+    assert(Fixup.getOffset() + 8 <= F.getSize() && "Invalid fixup offset!");
+    applyADRLFixup(getContext(), Fixup, Data, Value, IsResolved);
+    return;
+  }
   maybeAddReloc(F, Fixup, Target, Value, IsResolved);
   auto Kind = Fixup.getKind();
   if (mc::isRelocation(Kind))
     return;
   MCContext &Ctx = getContext();
+  // armasm writes a BLX that it leaves to the linker as BL, which BLX23T
+  // relocations describe; bit 12 of the second halfword selects BL.
+  if (!IsResolved && Kind == ARM::fixup_arm_thumb_blx &&
+      Ctx.getTargetOptions().isARMASMCompatible())
+    Data[Endian == llvm::endianness::little ? 3 : 2] |= 0x10;
   Value = adjustFixupValue(*Asm, Fixup, Target, Value, IsResolved, Ctx,
                            getSubtargetInfo(F));
   if (!Value)
@@ -1292,9 +1374,18 @@ static MCAsmBackend *createARMAsmBackend(const Target &T,
     llvm_unreachable("unsupported object format");
   case Triple::MachO:
     return new ARMAsmBackendDarwin(T, STI, MRI);
-  case Triple::COFF:
+  case Triple::COFF: {
     assert(TheTriple.isOSWindows() && "non-Windows ARM COFF is not supported");
-    return new ARMAsmBackendWinCOFF(T);
+    uint16_t Machine = COFF::IMAGE_FILE_MACHINE_ARMNT;
+    if (Options.isARMASMCompatible()) {
+      StringRef ABI = Options.getABIName();
+      if (ABI.equals_insensitive("thumb"))
+        Machine = COFF::IMAGE_FILE_MACHINE_THUMB;
+      else if (ABI.equals_insensitive("armce"))
+        Machine = COFF::IMAGE_FILE_MACHINE_ARM;
+    }
+    return new ARMAsmBackendWinCOFF(T, Machine);
+  }
   case Triple::ELF:
     assert(TheTriple.isOSBinFormatELF() && "using ELF for non-ELF target");
     uint8_t OSABI = Options.FDPIC
