@@ -43,6 +43,19 @@ public:
 
   bool canUseAsPrologue(const MachineBasicBlock &MBB) const override;
 
+  /// NTUW describes the state at every instruction, so code outside the frame
+  /// needs no prologue. Disable shrink-wrapping when a personality function is
+  /// present so EH handlers/funclets never precede the prologue.
+  bool enableWindowsCFIShrinkWrapping(const MachineFunction &MF) const override {
+    return MF.getTarget().getTargetTriple().usesNTRISCTableUnwind() &&
+           !MF.getFunction().hasPersonalityFn();
+  }
+
+  /// The NT EstablisherFrame of a Windows MIPS function lies this many bytes
+  /// below its incoming $sp (the first step of a two-step allocation, see
+  /// MipsFunctionInfo::getWinPrologueSaveAreaSize).
+  unsigned getWinEHParentFrameOffset(const MachineFunction &MF) const override;
+
   MachineBasicBlock::iterator
   eliminateCallFramePseudoInstr(MachineFunction &MF,
                                 MachineBasicBlock &MBB,

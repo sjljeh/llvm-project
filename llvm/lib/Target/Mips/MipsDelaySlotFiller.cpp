@@ -645,9 +645,12 @@ static int getEquivalentCallShort(int Opcode) {
 }
 
 static bool terminateSearch(const MachineInstr &Candidate) {
+  // LOCAL_ESCAPE emits no instruction, only the frame-escape symbols, which
+  // a delay slot would not define.
   return (Candidate.isTerminator() || Candidate.isCall() ||
           Candidate.isPosition() || Candidate.isInlineAsm() ||
-          Candidate.hasUnmodeledSideEffects());
+          Candidate.hasUnmodeledSideEffects() ||
+          Candidate.getOpcode() == TargetOpcode::LOCAL_ESCAPE);
 }
 
 /// Return the first instruction of MBB that emits code, or null if there is
@@ -1032,6 +1035,38 @@ runOnMachineBasicBlock(MachineBasicBlock &MBB,
                                       "short loop branch.\n");
       ++R5900ShortLoopNops;
       SkipForFixR5900 = true;
+    }
+
+    // The NT unwinder recognizes an epilogue only at `jr $ra` and only an $sp
+    // release in its delay slot. Any earlier PC is unwound as body code by
+    // reverse-executing the prologue, which is wrong once $sp has moved or a
+    // frame pointer has been reloaded. Keep the final $sp adjustment in the
+    // return's delay slot at every optimization level.
+    if (STI.getTargetTriple().isOSWindows() && I->isReturn() &&
+        I != MBB.begin()) {
+      Iter Prev = I;
+      while (Prev != MBB.begin()) {
+        --Prev;
+        if (!Prev->isMetaInstruction())
+          break;
+      }
+      if (!Prev->isMetaInstruction()) {
+        unsigned SP = STI.getABI().GetStackPtr();
+        bool IsSPRelease =
+            !Prev->isBundled() && Prev->getNumOperands() >= 3 &&
+            Prev->getOperand(0).isReg() && Prev->getOperand(0).getReg() == SP &&
+            Prev->getOperand(1).isReg() && Prev->getOperand(1).getReg() == SP &&
+            ((Prev->getOpcode() == STI.getABI().GetPtrAddiuOp() &&
+              Prev->getOperand(2).isImm() && Prev->getOperand(2).getImm() > 0) ||
+             Prev->getOpcode() == STI.getABI().GetPtrAdduOp());
+        if (IsSPRelease) {
+          MBB.splice(std::next(I), &MBB, Prev);
+          MIBundleBuilder(MBB, I, std::next(I, 2));
+          ++FilledSlots;
+          Changed = true;
+          continue;
+        }
+      }
     }
 
     // Delay slot filling is disabled at -O0, in microMIPS32R6, or for R5900

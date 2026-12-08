@@ -167,6 +167,10 @@ const uint32_t *MipsRegisterInfo::getMips16RetHelperMask() {
   return CSR_Mips16RetHelper_RegMask;
 }
 
+const uint32_t *MipsRegisterInfo::getNoPreservedMask() const {
+  return CSR_Mips_NoRegs_RegMask;
+}
+
 BitVector MipsRegisterInfo::
 getReservedRegs(const MachineFunction &MF) const {
   static const MCPhysReg ReservedGPR32[] = {Mips::R0, Mips::R26, Mips::R27,
@@ -224,9 +228,12 @@ getReservedRegs(const MachineFunction &MF) const {
       Reserved.set(Mips::FP_64);
 
       // Reserve the base register if we need to both realign the stack and
-      // allocate variable-sized objects at runtime. This should test the
-      // same conditions as MipsFrameLowering::hasBP().
-      if (hasStackRealignment(MF) && MF.getFrameInfo().hasVarSizedObjects()) {
+      // either allocate variable-sized objects at runtime or support Windows
+      // EH funclets (which need the parent's aligned frame base). This should
+      // test the same conditions as MipsFrameLowering::hasBP().
+      if (hasStackRealignment(MF) &&
+          (MF.getFrameInfo().hasVarSizedObjects() ||
+           (MF.hasEHFunclets() && Subtarget.getTargetTriple().isOSWindows()))) {
         const MipsABIInfo &ABI = Subtarget.getABI();
         Reserved.set(ABI.getSavedReg(7, false));
         Reserved.set(ABI.getSavedReg(7, true));
@@ -288,6 +295,17 @@ eliminateFrameIndex(MachineBasicBlock::iterator II, int SPAdj,
   uint64_t stackSize = MF.getFrameInfo().getStackSize();
   int64_t spOffset = MF.getFrameInfo().getObjectOffset(FrameIndex);
 
+  // LOCAL_ESCAPE names a constant that llvm.localrecover adds to
+  // llvm.localaddress, which Windows lowers to the frame's incoming $sp
+  // (or incoming $sp rounded down to MaxAlign in a realigned frame).
+  if (MI.getOpcode() == TargetOpcode::LOCAL_ESCAPE) {
+    if (MF.getFrameInfo().isFixedObjectIndex(FrameIndex) &&
+        hasStackRealignment(MF))
+      report_fatal_error("Cannot escape a fixed object of a realigned frame");
+    MI.getOperand(FIOperandNum).ChangeToImmediate(spOffset);
+    return false;
+  }
+
   LLVM_DEBUG(errs() << "FrameIndex : " << FrameIndex << "\n"
                     << "spOffset   : " << spOffset << "\n"
                     << "stackSize  : " << stackSize << "\n"
@@ -336,12 +354,14 @@ bool MipsRegisterInfo::canRealignStack(const MachineFunction &MF) const {
   if (!MF.getRegInfo().canReserveReg(FP))
     return false;
 
-  // We can realign the stack if we know the maximum call frame size and we
-  // don't have variable sized objects.
-  if (Subtarget.getFrameLowering()->hasReservedCallFrame(MF))
+  // We can realign the stack without a base pointer if we know the maximum
+  // call frame size, don't have variable sized objects, and don't have
+  // Windows EH funclets (which need BP to address parent locals).
+  if (Subtarget.getFrameLowering()->hasReservedCallFrame(MF) &&
+      !(MF.hasEHFunclets() && Subtarget.getTargetTriple().isOSWindows()))
     return true;
 
   // We have to reserve the base pointer register in the presence of variable
-  // sized objects.
+  // sized objects or Windows EH funclets.
   return MF.getRegInfo().canReserveReg(BP);
 }
