@@ -462,11 +462,13 @@ RcOptions parseWindresOptions(ArrayRef<const char *> ArgsArr,
     Opts.Preprocessor = InputArgs.getLastArgValue(WINDRES_preprocessor);
 
   Opts.Params.CodePage = CpWin1252; // Different default
+  Opts.Params.EscapeCodePage = CpWin1252;
   if (InputArgs.hasArg(WINDRES_codepage)) {
     if (InputArgs.getLastArgValue(WINDRES_codepage)
             .getAsInteger(0, Opts.Params.CodePage))
       fatalError("Invalid code page: " +
                  InputArgs.getLastArgValue(WINDRES_codepage));
+    Opts.Params.EscapeCodePage = Opts.Params.CodePage;
   }
   if (InputArgs.hasArg(WINDRES_language)) {
     StringRef Val = InputArgs.getLastArgValue(WINDRES_language);
@@ -502,7 +504,14 @@ RcOptions parseRcOptions(ArrayRef<const char *> ArgsArr,
   }
 
   Opts.PrintCmdAndExit = InputArgs.hasArg(OPT__HASH_HASH_HASH);
-  Opts.Triple = getClangClTriple();
+  if (InputArgs.hasArg(OPT_target)) {
+    StringRef TargetVal = InputArgs.getLastArgValue(OPT_target);
+    if (TargetVal.empty())
+      fatalError("Empty target triple provided to --target.");
+    Opts.Triple = TargetVal.str();
+  } else {
+    Opts.Triple = getClangClTriple();
+  }
   for (const auto *Arg :
        InputArgs.filtered(OPT_includepath, OPT_define, OPT_undef)) {
     switch (Arg->getOption().getID()) {
@@ -538,6 +547,7 @@ RcOptions parseRcOptions(ArrayRef<const char *> ArgsArr,
             .getAsInteger(10, Opts.Params.CodePage))
       fatalError("Invalid code page: " +
                  InputArgs.getLastArgValue(OPT_codepage));
+    Opts.Params.EscapeCodePage = Opts.Params.CodePage;
   }
   Opts.IsDryRun = InputArgs.hasArg(OPT_dry_run);
   auto OutArgsInfo = InputArgs.getAllArgValues(OPT_fileout);
@@ -596,7 +606,7 @@ void doRc(std::string Src, std::string Dest, RcOptions &Opts,
   std::unique_ptr<MemoryBuffer> FileContents = std::move(*File);
   StringRef Contents = FileContents->getBuffer();
 
-  std::string FilteredContents = filterCppOutput(Contents);
+  std::string FilteredContents = ExitOnErr(filterCppOutput(Contents));
   std::vector<RCToken> Tokens =
       ExitOnErr(tokenizeRC(FilteredContents, Opts.IsWindres));
 
@@ -622,14 +632,15 @@ void doRc(std::string Src, std::string Dest, RcOptions &Opts,
   llvm::sys::fs::make_absolute(InputFile);
   Params.InputFilePath = InputFile;
 
-  switch (Params.CodePage) {
-  case CpAcp:
-  case CpWin1252:
-  case CpUtf8:
-    break;
-  default:
-    fatalError("Unsupported code page, only 0, 1252 and 65001 are supported!");
-  }
+  if (Params.CodePage < 0 || Params.CodePage > 0xffff)
+    fatalError("Invalid code page: " + Twine(Params.CodePage));
+
+  // ResourceFileWriter can process an otherwise unsupported code page when
+  // every token that depends on it is ASCII. This is required for wrappers
+  // around precompiled message-table payloads: the localized bytes are in the
+  // referenced binary files, while the resource script contains only numeric
+  // declarations and ASCII filenames. Keep rejecting non-ASCII input unless
+  // the selected code page has a real conversion implementation.
 
   std::unique_ptr<ResourceFileWriter> Visitor;
 
@@ -702,6 +713,18 @@ void doCvtres(std::string Src, std::string Dest, std::string TargetTriple) {
     break;
   case Triple::mipsel:
     MachineType = COFF::IMAGE_FILE_MACHINE_R4000;
+    break;
+  case Triple::riscv32:
+    MachineType = COFF::IMAGE_FILE_MACHINE_RISCV32;
+    break;
+  case Triple::riscv64:
+    MachineType = COFF::IMAGE_FILE_MACHINE_RISCV64;
+    break;
+  case Triple::ppcle:
+    MachineType = COFF::IMAGE_FILE_MACHINE_POWERPC;
+    break;
+  case Triple::alpha:
+    MachineType = COFF::IMAGE_FILE_MACHINE_ALPHA;
     break;
   default:
     fatalError("Unsupported architecture in target '" + Twine(TargetTriple) +
