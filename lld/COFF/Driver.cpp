@@ -16,6 +16,7 @@
 #include "MinGW.h"
 #include "SymbolTable.h"
 #include "Symbols.h"
+#include "Target.h"
 #include "Writer.h"
 #include "lld/Common/Args.h"
 #include "lld/Common/CommonLinkerContext.h"
@@ -114,6 +115,33 @@ getOldNewOptions(COFFLinkerContext &ctx, opt::InputArgList &args, unsigned id) {
     Err(ctx) << arg->getSpelling() << " expects 'old;new' format, but got "
              << s;
   return ret;
+}
+
+static StringRef getPPCDescriptorName(SymbolTable &symtab, StringRef name) {
+  if (symtab.machine == IMAGE_FILE_MACHINE_POWERPC && name.starts_with(".."))
+    return saver().save(name.substr(2));
+  return name;
+}
+
+static Symbol *addEntryRoot(SymbolTable &symtab, StringRef entryName,
+                            bool aliasEC = true) {
+  if (symtab.machine != IMAGE_FILE_MACHINE_POWERPC)
+    return symtab.addGCRoot(entryName, aliasEC);
+
+  // Windows NT PowerPC PE headers name the function descriptor as the entry
+  // point. Keep the code entry live when explicitly named ("..foo") or
+  // present in the symbol table so archive extraction and GC see both sides
+  // of the descriptor ABI.
+  StringRef descName = getPPCDescriptorName(symtab, entryName);
+  Symbol *entry = symtab.addGCRoot(descName, aliasEC);
+  if (entryName.starts_with("..")) {
+    symtab.addGCRoot(entryName);
+  } else {
+    StringRef codeName = saver().save(".." + descName);
+    if (symtab.find(codeName))
+      symtab.addGCRoot(codeName);
+  }
+  return entry;
 }
 
 // Parse options of the form "old;new[;extra]".
@@ -221,6 +249,10 @@ perTargetRuntimeDirForMachineType(MachineTypes mt) {
     return {"x86_64-pc-windows-msvc"};
   case I386:
     return {"i686-pc-windows-msvc", "i386-pc-windows-msvc"};
+  case RISCV64:
+    return {"riscv64-pc-windows-msvc"};
+  case RISCV32:
+    return {"riscv32-pc-windows-msvc"};
   default:
     return {};
   }
@@ -357,6 +389,8 @@ void LinkerDriver::addBuffer(std::unique_ptr<MemoryBuffer> mb,
 
       return;
     }
+    ctx.archiveOrder.try_emplace(mbref.getBufferIdentifier(),
+                                 ctx.archiveOrder.size());
     addFile(make<ArchiveFile>(ctx, mbref, file));
     break;
   }
@@ -550,11 +584,16 @@ void LinkerDriver::enqueueArchiveMember(const Archive::Child &c,
     if (!mbOrErr)
       reportBufferError(mbOrErr.takeError());
     MemoryBufferRef mb = mbOrErr.get();
-    enqueueTask([=]() {
+    auto task = [=]() {
       llvm::TimeTraceScope timeScope("Archive: ", mb.getBufferIdentifier());
       ctx.driver.addArchiveBuffer(mb, toCOFFString(ctx, sym), parentName,
                                   offsetInArchive, false);
-    });
+    };
+    auto order = ctx.archiveOrder.find(parentName);
+    if (!ctx.config.mingw && order != ctx.archiveOrder.end())
+      memberQueues[order->second].push_back(std::move(task));
+    else
+      enqueueTask(std::move(task));
     return;
   }
 
@@ -634,6 +673,10 @@ void LinkerDriver::parseDirectives(InputFile *file) {
     case OPT_alternatename:
       file->symtab.parseAlternateName(arg->getValue());
       break;
+    case OPT_comment:
+      // Legacy MSVC CRT objects use /comment metadata in .drectve. It does not
+      // affect the link.
+      break;
     case OPT_arm64xsameaddress:
       if (file->symtab.isEC())
         parseSameAddress(arg->getValue());
@@ -650,11 +693,16 @@ void LinkerDriver::parseDirectives(InputFile *file) {
       if (!arg->getValue()[0])
         Fatal(ctx) << "missing entry point symbol name";
       ctx.forEachActiveSymtab([&](SymbolTable &symtab) {
-        symtab.entry = symtab.addGCRoot(symtab.mangle(arg->getValue()), true);
+        StringRef entryName = symtab.mangle(arg->getValue());
+        symtab.entry = addEntryRoot(symtab, entryName);
       });
       break;
     case OPT_failifmismatch:
       checkFailIfMismatch(arg->getValue(), file);
+      break;
+    case OPT_gpsize:
+      if (!ctx.config.alphaGpSizeSet)
+        parseNumbers(arg->getValue(), &ctx.config.alphaGpSize);
       break;
     case OPT_incl:
       file->symtab.addGCRoot(arg->getValue());
@@ -664,6 +712,7 @@ void LinkerDriver::parseDirectives(InputFile *file) {
       break;
     case OPT_merge:
       parseMerge(arg->getValue());
+      ctx.config.userMerges.insert(StringRef(arg->getValue()).split('=').first);
       break;
     case OPT_nodefaultlib:
       ctx.config.noDefaultLibs.insert(findLib(arg->getValue()).lower());
@@ -684,8 +733,11 @@ void LinkerDriver::parseDirectives(InputFile *file) {
                      &ctx.config.majorSubsystemVersion,
                      &ctx.config.minorSubsystemVersion, &gotVersion);
       if (gotVersion) {
-        ctx.config.majorOSVersion = ctx.config.majorSubsystemVersion;
-        ctx.config.minorOSVersion = ctx.config.minorSubsystemVersion;
+        if (!ctx.config.osVersionSet) {
+          ctx.config.majorOSVersion = ctx.config.majorSubsystemVersion;
+          ctx.config.minorOSVersion = ctx.config.minorSubsystemVersion;
+        }
+        ctx.config.subsystemVersionSet = true;
       }
       break;
     }
@@ -806,6 +858,12 @@ void LinkerDriver::setMachine(MachineTypes machine) {
   assert(machine != IMAGE_FILE_MACHINE_UNKNOWN);
 
   ctx.config.machine = machine;
+  ctx.target = createTargetInfo(ctx, machine);
+
+  if ((machine == IMAGE_FILE_MACHINE_ALPHA ||
+       machine == IMAGE_FILE_MACHINE_ALPHA64) &&
+      !ctx.config.alignSet)
+    ctx.config.align = 8192;
 
   if (!isArm64EC(machine)) {
     ctx.symtab.machine = machine;
@@ -975,6 +1033,11 @@ void LinkerDriver::addLibSearchPaths() {
 }
 
 uint64_t LinkerDriver::getDefaultImageBase() {
+  // link.exe puts a 64-bit executable that is not large address aware at the
+  // 32-bit default, below 2GB.
+  if (ctx.config.is64() && !ctx.config.dll && !ctx.config.largeAddressAware &&
+      ctx.config.linkExeLayout())
+    return 0x400000;
   if (ctx.config.is64())
     return ctx.config.dll ? 0x180000000 : 0x140000000;
   return ctx.config.dll ? 0x10000000 : 0x400000;
@@ -1202,10 +1265,31 @@ bool LinkerDriver::run() {
   llvm::TimeTraceScope timeScope("Read input files");
   ScopedTimer t(ctx.inputFileTimer);
 
-  bool didWork = !taskQueue.empty();
-  while (!taskQueue.empty()) {
-    taskQueue.front()();
-    taskQueue.pop_front();
+  bool didWork = false;
+  auto runTasks = [&]() {
+    while (!taskQueue.empty()) {
+      didWork = true;
+      taskQueue.front()();
+      taskQueue.pop_front();
+    }
+  };
+  runTasks();
+  // Like link.exe, take what is needed from one library before moving to the
+  // next one in search order (wrapping around), so that members load library
+  // by library.
+  while (!memberQueues.empty()) {
+    auto it = memberQueues.lower_bound(currentArchive);
+    if (it == memberQueues.end())
+      it = memberQueues.begin();
+    currentArchive = it->first;
+    while (!it->second.empty()) {
+      didWork = true;
+      std::function<void()> task = std::move(it->second.front());
+      it->second.pop_front();
+      task();
+      runTasks();
+    }
+    memberQueues.erase(it);
   }
   return didWork;
 }
@@ -1990,6 +2074,10 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   config->appContainer =
       args.hasFlag(OPT_appcontainer, OPT_appcontainer_no, false);
 
+  // Handle /volatilemetadata
+  config->volatileMetadata =
+      args.hasFlag(OPT_volatilemetadata, OPT_volatilemetadata_no, true);
+
   // Handle /machine
   {
     llvm::TimeTraceScope timeScope2("Machine arg");
@@ -2023,6 +2111,12 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
       Err(ctx) << "/filealign: not a power of two: " << config->fileAlign;
   }
 
+  // Alpha uses /GPSIZE to place sufficiently small common symbols in .sdata.
+  if (auto *arg = args.getLastArg(OPT_gpsize)) {
+    parseNumbers(arg->getValue(), &config->alphaGpSize);
+    config->alphaGpSizeSet = true;
+  }
+
   // Handle /stack
   if (auto *arg = args.getLastArg(OPT_stack))
     parseNumbers(arg->getValue(), &config->stackReserve, &config->stackCommit);
@@ -2044,12 +2138,14 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   if (auto *arg = args.getLastArg(OPT_subsystem))
     parseSubsystem(arg->getValue(), &config->subsystem,
                    &config->majorSubsystemVersion,
-                   &config->minorSubsystemVersion);
+                   &config->minorSubsystemVersion,
+                   &config->subsystemVersionSet);
 
   // Handle /osversion
   if (auto *arg = args.getLastArg(OPT_osversion)) {
     parseVersion(arg->getValue(), &config->majorOSVersion,
                  &config->minorOSVersion);
+    config->osVersionSet = true;
   } else {
     config->majorOSVersion = config->majorSubsystemVersion;
     config->minorOSVersion = config->minorSubsystemVersion;
@@ -2087,6 +2183,16 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // Handle /include
   for (auto *arg : args.filtered(OPT_incl))
     ctx.symtab.addGCRoot(arg->getValue());
+
+  // PPC function entry points are named "..foo", while PE headers and archive
+  // indices use the descriptor symbol "foo". Root both before archive
+  // extraction so the right startup member is loaded first.
+  if (ctx.symtab.machine == IMAGE_FILE_MACHINE_POWERPC) {
+    if (auto *arg = args.getLastArg(OPT_entry)) {
+      if (arg->getValue()[0])
+        addEntryRoot(ctx.symtab, ctx.symtab.mangle(arg->getValue()), false);
+    }
+  }
 
   // Handle /implib
   if (auto *arg = args.getLastArg(OPT_implib))
@@ -2199,8 +2305,10 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     checkFailIfMismatch(arg->getValue(), nullptr);
 
   // Handle /merge
-  for (auto *arg : args.filtered(OPT_merge))
+  for (auto *arg : args.filtered(OPT_merge)) {
     parseMerge(arg->getValue());
+    config->userMerges.insert(StringRef(arg->getValue()).split('=').first);
+  }
 
   // Handle /discard-section
   for (auto *arg : args.filtered(OPT_discard_section))
@@ -2235,6 +2343,7 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // Handle /align
   if (auto *arg = args.getLastArg(OPT_align)) {
     parseNumbers(arg->getValue(), &config->align);
+    config->alignSet = true;
     if (!isPowerOf2_64(config->align))
       Err(ctx) << "/align: not a power of two: " << StringRef(arg->getValue());
     if (!args.hasArg(OPT_driver))
@@ -2533,14 +2642,44 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
         createResponseFile(args, ArrayRef<StringRef>(searchPaths).slice(1)));
   }
 
-  // Handle /largeaddressaware
+  // link.exe places the TLS template (.tls) in .rdata.
+  if (config->linkExeLayout())
+    parseMerge(".tls=.rdata");
+
+  // Handle /largeaddressaware. link.exe sets it by default for ARM images too.
+  bool laaByDefault =
+      config->is64() || (!config->mingw && config->machine == ARMNT);
   config->largeAddressAware = args.hasFlag(
-      OPT_largeaddressaware, OPT_largeaddressaware_no, config->is64());
+      OPT_largeaddressaware, OPT_largeaddressaware_no, laaByDefault);
+  // link.exe ignores /largeaddressaware:no where the image must be large
+  // address aware: DLLs and ARM64 images.
+  if (!config->largeAddressAware && laaByDefault && config->linkExeLayout() &&
+      (config->dll || config->machine == ARM64)) {
+    Warn(ctx) << "ignoring /largeaddressaware:no due to "
+              << (config->dll ? "/dll" : "/machine:arm64");
+    config->largeAddressAware = true;
+  }
+
+  // link.exe defaults ARM and ARM64 images, and app containers, to OS and
+  // subsystem version 6.02.
+  if (!config->mingw && !config->subsystemVersionSet &&
+      (config->machine == ARMNT || isAnyArm64(config->machine) ||
+       (config->appContainer && config->linkExeLayout()))) {
+    config->majorSubsystemVersion = 6;
+    config->minorSubsystemVersion = 2;
+    if (!config->osVersionSet) {
+      config->majorOSVersion = 6;
+      config->minorOSVersion = 2;
+    }
+  }
 
   // Handle /highentropyva
+  // link.exe leaves it off by default when the image is not large address
+  // aware.
   config->highEntropyVA =
       config->is64() &&
-      args.hasFlag(OPT_highentropyva, OPT_highentropyva_no, true);
+      args.hasFlag(OPT_highentropyva, OPT_highentropyva_no,
+                   config->largeAddressAware || !config->linkExeLayout());
 
   // Handle /nodbgdirmerge
   config->mergeDebugDirectory = !args.hasArg(OPT_nodbgdirmerge);
@@ -2565,20 +2704,22 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     }
   }
 
+  bool isImportLibOnly = !args.hasArg(OPT_INPUT, OPT_wholearchive_file);
+
   // Handle /def
   if (auto *arg = args.getLastArg(OPT_deffile)) {
     // parseModuleDefs mutates Config object.
-    ctx.symtab.parseModuleDefs(arg->getValue());
+    ctx.symtab.parseModuleDefs(arg->getValue(), isImportLibOnly);
     if (ctx.config.machine == ARM64X) {
       // MSVC ignores the /defArm64Native argument on non-ARM64X targets.
       // It is also ignored if the /def option is not specified.
       if (auto *arg = args.getLastArg(OPT_defarm64native))
-        ctx.hybridSymtab->parseModuleDefs(arg->getValue());
+        ctx.hybridSymtab->parseModuleDefs(arg->getValue(), isImportLibOnly);
     }
   }
 
   // Handle generation of import library from a def file.
-  if (!args.hasArg(OPT_INPUT, OPT_wholearchive_file)) {
+  if (isImportLibOnly) {
     ctx.forEachSymtab([](SymbolTable &symtab) { symtab.fixupExports(); });
     if (!config->noimplib)
       createImportLibrary(/*asLib=*/true);
@@ -2595,28 +2736,42 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
       Fatal(ctx) << "subsystem must be defined";
   }
 
+  // link.exe makes a regular executable with /dynamicbase:no fixed unless
+  // /fixed:no is given, while keeping kernel drivers and EFI images relocatable.
+  auto isEFISubsystem = [](WindowsSubsystem sub) {
+    return sub == IMAGE_SUBSYSTEM_EFI_APPLICATION ||
+           sub == IMAGE_SUBSYSTEM_EFI_BOOT_SERVICE_DRIVER ||
+           sub == IMAGE_SUBSYSTEM_EFI_RUNTIME_DRIVER ||
+           sub == IMAGE_SUBSYSTEM_EFI_ROM;
+  };
+  if (!config->dll && !config->driver && !config->mingw &&
+      !config->dynamicBase && !isEFISubsystem(config->subsystem) &&
+      !args.hasArg(OPT_fixed, OPT_fixed_no))
+    config->relocatable = false;
+
   // Handle /entry and /dll
   ctx.forEachActiveSymtab([&](SymbolTable &symtab) {
     llvm::TimeTraceScope timeScope("Entry point");
     if (auto *arg = args.getLastArg(OPT_entry)) {
       if (!arg->getValue()[0])
         Fatal(ctx) << "missing entry point symbol name";
-      symtab.entry = symtab.addGCRoot(symtab.mangle(arg->getValue()), true);
+      StringRef entryName = symtab.mangle(arg->getValue());
+      symtab.entry = addEntryRoot(symtab, entryName);
     } else if (!symtab.entry && !config->noEntry) {
       if (args.hasArg(OPT_dll)) {
         StringRef s = DllDefaultEntryPoint(config->machine, config->mingw);
-        symtab.entry = symtab.addGCRoot(s, true);
+        symtab.entry = addEntryRoot(symtab, s);
       } else if (config->driverWdm) {
         // /driver:wdm implies /entry:_NtProcessStartup
-        symtab.entry =
-            symtab.addGCRoot(symtab.mangle("_NtProcessStartup"), true);
+        StringRef entryName = symtab.mangleEntry("_NtProcessStartup");
+        symtab.entry = addEntryRoot(symtab, entryName);
       } else {
         // Windows specific -- If entry point name is not given, we need to
         // infer that from user-defined entry name.
         StringRef s = symtab.findDefaultEntry();
         if (s.empty())
           Fatal(ctx) << "entry point must be defined";
-        symtab.entry = symtab.addGCRoot(s, true);
+        symtab.entry = addEntryRoot(symtab, s);
         Log(ctx) << "Entry name inferred: " << s;
       }
     }
@@ -2700,11 +2855,35 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   }
 
   // Set default image base if /base is not given.
-  if (config->imageBase == uint64_t(-1))
+  bool explicitBase = config->imageBase != uint64_t(-1);
+  if (!explicitBase)
     config->imageBase = getDefaultImageBase();
+  // Like link.exe, reject a base that isn't 64KB aligned or doesn't fit a
+  // 32-bit image (LNK1224), rather than writing a truncated one.
+  if (config->linkExeLayout()) {
+    if ((config->imageBase & 0xffff) ||
+        (!config->is64() && !isUInt<32>(config->imageBase)) ||
+        (config->machine == AMD64 && !config->largeAddressAware &&
+         config->imageBase >= 0x80000000))
+      Err(ctx) << "invalid image base 0x"
+               << Twine::utohexstr(config->imageBase);
+    else if (config->machine == ARM64 && config->imageBase < 0x100000000)
+      Err(ctx) << "invalid base address 0x"
+               << Twine::utohexstr(config->imageBase)
+               << "; ARM64 image cannot have base address below 4GB";
+    else if (explicitBase && config->machine == AMD64 &&
+             config->largeAddressAware && config->dynamicBase &&
+             config->imageBase < 0x100000000)
+      Warn(ctx) << "undesirable base address 0x"
+                << Twine::utohexstr(config->imageBase)
+                << " for x64 image; set base address above 4GB for best ASLR "
+                   "optimization";
+  }
 
   ctx.forEachSymtab([&](SymbolTable &symtab) {
     symtab.addSynthetic(symtab.mangle("__ImageBase"), nullptr);
+    if (symtab.machine == IMAGE_FILE_MACHINE_POWERPC)
+      symtab.addSynthetic(".toc", nullptr);
     if (symtab.machine == I386) {
       symtab.addAbsolute("___safe_se_handler_table", 0);
       symtab.addAbsolute("___safe_se_handler_count", 0);
@@ -2774,8 +2953,23 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
         for (Export &e : symtab.exports) {
           if (!e.forwardTo.empty())
             continue;
-          e.sym = symtab.addGCRoot(e.name, !e.data);
-          if (e.source != ExportSource::Directives)
+          StringRef rootName = e.symbolName.empty() ? e.name : e.symbolName;
+          if (e.source != ExportSource::Directives && e.symbolName.empty() &&
+              !e.data && ctx.config.machine == I386) {
+            // link.exe infers an x86 decorated export target before extracting
+            // an exact undecorated match from an archive.
+            Symbol *exact = symtab.find(e.name);
+            if (exact && exact->isLazy()) {
+              if (Symbol *mangled = symtab.findMangle(e.name, false)) {
+                if (isa<Defined>(mangled) || mangled->isLazy()) {
+                  rootName = mangled->getName();
+                  e.symbolName = rootName;
+                }
+              }
+            }
+          }
+          e.sym = symtab.addGCRoot(rootName, !e.data);
+          if (e.source != ExportSource::Directives && e.symbolName.empty())
             e.symbolName = symtab.mangleMaybe(e.sym);
         }
 

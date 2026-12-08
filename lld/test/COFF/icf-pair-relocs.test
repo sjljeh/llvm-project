@@ -1,0 +1,94 @@
+# RUN: yaml2obj %s -o %t.obj
+# RUN: lld-link /machine:mips /entry:entry /subsystem:native /nodefaultlib \
+# RUN:   /opt:icf /fixed /verbose /out:%t.exe %t.obj 2>&1 | FileCheck %s
+
+# f1 and f2 are identical COMDAT code sections except their IMAGE_REL_MIPS_PAIR
+# addends differ (0 vs 2), both of which are < symbols.size(). ICF must compare
+# PAIR SymbolTableIndex as an immediate addend rather than indexing symbols[].
+# CHECK-NOT: Selected {{f1|f2}}
+# CHECK-NOT: Removed {{f1|f2}}
+
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_R4000
+  Characteristics: []
+sections:
+  - Name:            .text$e
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     0000000000000000
+    Relocations:
+      - VirtualAddress:  0
+        SymbolName:      f1
+        Type:            IMAGE_REL_MIPS_REFWORDNB
+      - VirtualAddress:  4
+        SymbolName:      f2
+        Type:            IMAGE_REL_MIPS_REFWORDNB
+  - Name:            .text$1
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_LNK_COMDAT ]
+    Alignment:       4
+    SectionData:     0000083c0800e00300000000
+    Relocations:
+      - VirtualAddress:  0
+        SymbolName:      entry
+        Type:            IMAGE_REL_MIPS_REFHI
+      - VirtualAddress:  0
+        SymbolTableIndex: 0
+        Type:            IMAGE_REL_MIPS_PAIR
+  - Name:            .text$2
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_LNK_COMDAT ]
+    Alignment:       4
+    SectionData:     0000083c0800e00300000000
+    Relocations:
+      - VirtualAddress:  0
+        SymbolName:      entry
+        Type:            IMAGE_REL_MIPS_REFHI
+      - VirtualAddress:  0
+        SymbolTableIndex: 2
+        Type:            IMAGE_REL_MIPS_PAIR
+symbols:
+  - Name:            .text$1
+    Value:           0
+    SectionNumber:   2
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+    SectionDefinition:
+      Length:          12
+      NumberOfRelocations: 2
+      NumberOfLinenumbers: 0
+      CheckSum:        0
+      Number:          2
+      Selection:       IMAGE_COMDAT_SELECT_NODUPLICATES
+  - Name:            .text$2
+    Value:           0
+    SectionNumber:   3
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+    SectionDefinition:
+      Length:          12
+      NumberOfRelocations: 2
+      NumberOfLinenumbers: 0
+      CheckSum:        0
+      Number:          3
+      Selection:       IMAGE_COMDAT_SELECT_NODUPLICATES
+  - Name:            entry
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            f1
+    Value:           0
+    SectionNumber:   2
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            f2
+    Value:           0
+    SectionNumber:   3
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...

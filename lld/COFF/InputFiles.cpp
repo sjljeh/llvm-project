@@ -18,13 +18,17 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/BinaryFormat/COFF.h"
+#include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/DebugInfo/CodeView/DebugSubsectionRecord.h"
 #include "llvm/DebugInfo/CodeView/SymbolDeserializer.h"
 #include "llvm/DebugInfo/CodeView/SymbolRecord.h"
 #include "llvm/DebugInfo/CodeView/TypeDeserializer.h"
 #include "llvm/DebugInfo/PDB/Native/NativeSession.h"
 #include "llvm/DebugInfo/PDB/Native/PDBFile.h"
+#include "llvm/IR/DataLayout.h"
+#include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Mangler.h"
+#include "llvm/IR/Module.h"
 #include "llvm/LTO/LTO.h"
 #include "llvm/Object/Binary.h"
 #include "llvm/Object/COFF.h"
@@ -33,6 +37,7 @@
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/NTRISCWinEH.h"
 #include "llvm/Support/Path.h"
 #include "llvm/TargetParser/Triple.h"
 #include <cstring>
@@ -107,7 +112,8 @@ static void checkAndSetWeakAlias(SymbolTable &symtab, InputFile *f,
 }
 
 static bool ignoredSymbolName(StringRef name) {
-  return name == "@feat.00" || name == "@comp.id";
+  return name == "@feat.00" || name == "@comp.id" ||
+         name == NTRISCWinEH::UnwindObjectMarker;
 }
 
 static coff_symbol_generic *cloneSymbol(COFFSymbolRef sym) {
@@ -159,11 +165,23 @@ void ArchiveFile::parse() {
   COFFLinkerContext &ctx = symtab.ctx;
   SymbolTable *archiveSymtab = &symtab;
 
+  // Members needed for symbols that are already undefined are loaded in the
+  // order the symbols became undefined, as link.exe does.
+  bool collect = !ctx.config.mingw;
+  SmallVector<SymbolTable *, 2> collecting;
+  auto startCollecting = [&](SymbolTable *t) {
+    if (!collect || llvm::is_contained(collecting, t))
+      return;
+    t->collectingArchiveLoads = true;
+    collecting.push_back(t);
+  };
+
   // Try to read symbols from ECSYMBOLS section on ARM64EC.
   if (ctx.symtab.isEC()) {
     iterator_range<Archive::symbol_iterator> symbols =
         CHECK(file->ec_symbols(), this);
     if (!symbols.empty()) {
+      startCollecting(&ctx.symtab);
       for (const Archive::Symbol &sym : symbols)
         ctx.symtab.addLazyArchive(this, sym);
 
@@ -222,6 +240,7 @@ void ArchiveFile::parse() {
   }
 
   // Read the symbol table to construct Lazy objects.
+  startCollecting(archiveSymtab);
   for (const Archive::Symbol &sym : file->symbols()) {
     // If an import library provides the DllMain symbol, skip importing it, as
     // we should be using our own DllMain, not another DLL's DllMain.
@@ -231,6 +250,14 @@ void ArchiveFile::parse() {
         continue;
     }
     archiveSymtab->addLazyArchive(this, sym);
+  }
+  for (SymbolTable *t : collecting) {
+    t->collectingArchiveLoads = false;
+    auto loads = std::move(t->collectedArchiveLoads);
+    t->collectedArchiveLoads.clear();
+    llvm::stable_sort(loads, [](auto &a, auto &b) { return a.first < b.first; });
+    for (auto &[order, load] : loads)
+      load.first->addMember(load.second);
   }
 }
 
@@ -351,6 +378,14 @@ void ObjFile::initializeECThunks() {
   }
 }
 
+// We set SectionChunk pointers in the SparseChunks vector to this value
+// temporarily to mark comdat sections as having an unknown resolution. As we
+// walk the object file's symbol table, once we visit either a leader symbol or
+// an associative section definition together with the parent comdat's leader,
+// we set the pointer to either nullptr (to mark the section as discarded) or a
+// valid SectionChunk for that section.
+static SectionChunk *const pendingComdat = reinterpret_cast<SectionChunk *>(1);
+
 void ObjFile::parse() {
   // Read section and symbol tables.
   initializeChunks();
@@ -366,14 +401,6 @@ const coff_section *ObjFile::getSection(uint32_t i) {
     Fatal(symtab.ctx) << "getSection failed: #" << i << ": " << sec.takeError();
   return *sec;
 }
-
-// We set SectionChunk pointers in the SparseChunks vector to this value
-// temporarily to mark comdat sections as having an unknown resolution. As we
-// walk the object file's symbol table, once we visit either a leader symbol or
-// an associative section definition together with the parent comdat's leader,
-// we set the pointer to either nullptr (to mark the section as discarded) or a
-// valid SectionChunk for that section.
-static SectionChunk *const pendingComdat = reinterpret_cast<SectionChunk *>(1);
 
 void ObjFile::initializeChunks() {
   uint32_t numSections = coffObj->getNumberOfSections();
@@ -520,6 +547,7 @@ void ObjFile::readAssociativeDefinition(COFFSymbolRef sym,
     }
   } else {
     sparseChunks[sectionNumber] = nullptr;
+    discardedComdats.push_back(getSection(sectionNumber));
   }
 }
 
@@ -600,7 +628,15 @@ void ObjFile::initializeSymbols() {
   for (uint32_t i = 0; i < numSymbols; ++i) {
     COFFSymbolRef coffSym = check(coffObj->getSymbol(i));
     bool prevailingComdat;
-    if (coffSym.isUndefined()) {
+    if ((getMachineType() == IMAGE_FILE_MACHINE_ALPHA ||
+         getMachineType() == IMAGE_FILE_MACHINE_ALPHA64) &&
+        !coffSym.isExternal() &&
+        coffSym.getSectionNumber() == COFF::IMAGE_SYM_UNDEFINED &&
+        coffSym.getValue() == 0 && coffSym.getNumberOfAuxSymbols() == 0 &&
+        !coffSym.isSection()) {
+      // VC4 Alpha objects can contain stale static undefined symbol records.
+      symbols[i] = nullptr;
+    } else if (coffSym.isUndefined()) {
       symbols[i] = createUndefined(coffSym, false);
     } else if (coffSym.isWeakExternal()) {
       auto aux = coffSym.getAux<coff_aux_weak_external>();
@@ -674,6 +710,20 @@ void ObjFile::initializeSymbols() {
                              IMAGE_WEAK_EXTERN_ANTI_DEPENDENCY);
   }
 
+  // COMDAT sections are read as their symbols are, after the others. link.exe
+  // keeps an object's contributions in section table order.
+  if (!symtab.ctx.config.mingw) {
+    DenseMap<Chunk *, uint32_t> index;
+    for (uint32_t i = 1; i < sparseChunks.size(); ++i)
+      if (sparseChunks[i] && sparseChunks[i] != pendingComdat)
+        index[sparseChunks[i]] = i;
+    llvm::stable_sort(chunks, [&](Chunk *a, Chunk *b) {
+      auto x = index.find(a), y = index.find(b);
+      if (x == index.end() || y == index.end())
+        return x != index.end() && y == index.end();
+      return x->second < y->second;
+    });
+  }
   // Free the memory used by sparseChunks now that symbol loading is finished.
   decltype(sparseChunks)().swap(sparseChunks);
 }
@@ -733,6 +783,13 @@ void ObjFile::handleComdatSelection(
     selection = leaderSelection = IMAGE_COMDAT_SELECT_ANY;
   }
 
+  // link.exe rejects an object that defines a COMDAT twice (LNK1179).
+  if (!ctx.config.mingw && leader->file == this) {
+    Err(ctx) << this << ": invalid or corrupt file: duplicate COMDAT '"
+             << leader->getName() << "'";
+    return;
+  }
+
   if ((selection == IMAGE_COMDAT_SELECT_ANY &&
        leaderSelection == IMAGE_COMDAT_SELECT_LARGEST) ||
       (selection == IMAGE_COMDAT_SELECT_LARGEST &&
@@ -753,6 +810,14 @@ void ObjFile::handleComdatSelection(
                             leaderSelection == IMAGE_COMDAT_SELECT_ANY))) {
     leaderSelection = selection = IMAGE_COMDAT_SELECT_SAME_SIZE;
   }
+
+  // link.exe also takes "largest" over any other selection that follows it,
+  // and after anything but "no duplicates".
+  if (!ctx.config.mingw && selection != leaderSelection &&
+      (leaderSelection == IMAGE_COMDAT_SELECT_LARGEST ||
+       (selection == IMAGE_COMDAT_SELECT_LARGEST &&
+        leaderSelection != IMAGE_COMDAT_SELECT_NODUPLICATES)))
+    leaderSelection = selection = IMAGE_COMDAT_SELECT_LARGEST;
 
   // Other than that, comdat selections must match.  This is a bit more
   // strict than link.exe which allows merging "any" and "largest" if "any"
@@ -779,29 +844,29 @@ void ObjFile::handleComdatSelection(
     break;
 
   case IMAGE_COMDAT_SELECT_SAME_SIZE:
-    if (leaderChunk->getSize() != getSection(sym)->SizeOfRawData) {
-      if (!ctx.config.mingw) {
+  case IMAGE_COMDAT_SELECT_EXACT_MATCH:
+    // link.exe compares neither sizes nor contents for these, only the
+    // checksums in the section definitions.
+    if (!ctx.config.mingw) {
+      if (leaderChunk->checksum != def->CheckSum)
         symtab.reportDuplicate(leader, this);
-      } else {
-        const coff_aux_section_definition *leaderDef = nullptr;
-        if (leaderChunk->file)
-          leaderDef = findSectionDef(leaderChunk->file->getCOFFObj(),
-                                     leaderChunk->getSectionNumber());
-        if (!leaderDef || leaderDef->Length != def->Length)
-          symtab.reportDuplicate(leader, this);
-      }
+      break;
+    }
+    if (selection == IMAGE_COMDAT_SELECT_EXACT_MATCH) {
+      SectionChunk newChunk(this, getSection(sym));
+      if (leaderChunk->getContents() != newChunk.getContents())
+        symtab.reportDuplicate(leader, this, &newChunk, sym.getValue());
+      break;
+    }
+    if (leaderChunk->getSize() != getSection(sym)->SizeOfRawData) {
+      const coff_aux_section_definition *leaderDef = nullptr;
+      if (leaderChunk->file)
+        leaderDef = findSectionDef(leaderChunk->file->getCOFFObj(),
+                                   leaderChunk->getSectionNumber());
+      if (!leaderDef || leaderDef->Length != def->Length)
+        symtab.reportDuplicate(leader, this);
     }
     break;
-
-  case IMAGE_COMDAT_SELECT_EXACT_MATCH: {
-    SectionChunk newChunk(this, getSection(sym));
-    // link.exe only compares section contents here and doesn't complain
-    // if the two comdat sections have e.g. different alignment.
-    // Match that.
-    if (leaderChunk->getContents() != newChunk.getContents())
-      symtab.reportDuplicate(leader, this, &newChunk, sym.getValue());
-    break;
-  }
 
   case IMAGE_COMDAT_SELECT_ASSOCIATIVE:
     // createDefined() is never called for IMAGE_COMDAT_SELECT_ASSOCIATIVE.
@@ -814,12 +879,17 @@ void ObjFile::handleComdatSelection(
     if (leaderChunk->getSize() < getSection(sym)->SizeOfRawData) {
       // Replace the existing comdat symbol with the new one.
       StringRef name = check(coffObj->getSymbolName(sym));
-      // FIXME: This is incorrect: With /opt:noref, the previous sections
-      // make it into the final executable as well. Correct handling would
-      // be to undo reading of the whole old section that's being replaced,
-      // or doing one pass that determines what the final largest comdat
-      // is for all IMAGE_COMDAT_SELECT_LARGEST comdats and then reading
-      // only the largest one.
+      // Discard the replaced section and its associated sections, so they
+      // don't make it into the output (and their relocations aren't
+      // applied) even with /opt:noref, as with link.exe.
+      if (SectionChunk *old = leader->getChunk()) {
+        old->live = false;
+        old->file->discardedComdats.push_back(old->header);
+        for (SectionChunk &child : old->children()) {
+          child.live = false;
+          child.file->discardedComdats.push_back(child.header);
+        }
+      }
       replaceSymbol<DefinedRegular>(leader, this, name, /*IsCOMDAT*/ true,
                                     /*IsExternal*/ true, sym.getGeneric(),
                                     nullptr);
@@ -840,7 +910,7 @@ std::optional<Symbol *> ObjFile::createDefined(
   auto getName = [&]() { return check(coffObj->getSymbolName(sym)); };
 
   if (sym.isCommon()) {
-    auto *c = make<CommonChunk>(sym);
+    auto *c = make<CommonChunk>(symtab.ctx, sym);
     chunks.push_back(c);
     return symtab.addCommon(this, getName(), sym.getValue(), sym.getGeneric(),
                             c);
@@ -852,6 +922,8 @@ std::optional<Symbol *> ObjFile::createDefined(
 
     if (name == "@feat.00")
       feat00Flags = sym.getValue();
+    if (name == NTRISCWinEH::UnwindObjectMarker)
+      usesNTUW = true;
     // Skip special symbols.
     if (ignoredSymbolName(name))
       return nullptr;
@@ -927,15 +999,21 @@ std::optional<Symbol *> ObjFile::createDefined(
       prevailing = true;
     }
 
-    if (def->Selection < (int)IMAGE_COMDAT_SELECT_NODUPLICATES ||
+    COMDATType selection =
+        ((getMachineType() == IMAGE_FILE_MACHINE_ALPHA ||
+          getMachineType() == IMAGE_FILE_MACHINE_ALPHA64) &&
+         !sym.isExternal() && def->Selection == 0)
+            ? IMAGE_COMDAT_SELECT_NODUPLICATES
+            : (COMDATType)def->Selection;
+
+    if (selection < IMAGE_COMDAT_SELECT_NODUPLICATES ||
         // Intentionally ends at IMAGE_COMDAT_SELECT_LARGEST: link.exe
         // doesn't understand IMAGE_COMDAT_SELECT_NEWEST either.
-        def->Selection > (int)IMAGE_COMDAT_SELECT_LARGEST) {
+        selection > IMAGE_COMDAT_SELECT_LARGEST) {
       Fatal(ctx) << "unknown comdat type "
                  << std::to_string((int)def->Selection) << " for " << getName()
                  << " in " << toString(this);
     }
-    COMDATType selection = (COMDATType)def->Selection;
 
     if (leader->isCOMDAT)
       handleComdatSelection(sym, selection, prevailing, leader, def);
@@ -950,6 +1028,7 @@ std::optional<Symbol *> ObjFile::createDefined(
       cast<DefinedRegular>(leader)->data = &c->repl;
     } else {
       sparseChunks[sectionNumber] = nullptr;
+      discardedComdats.push_back(getSection(sectionNumber));
     }
     return leader;
   }
@@ -972,8 +1051,18 @@ MachineTypes ObjFile::getMachineType() const {
 }
 
 ArrayRef<uint8_t> ObjFile::getDebugSection(StringRef secName) {
-  if (SectionChunk *sec = SectionChunk::findByName(debugChunks, secName))
-    return sec->consumeDebugMagic();
+  if (SectionChunk *sec = SectionChunk::findByName(debugChunks, secName)) {
+    ArrayRef<uint8_t> contents = sec->getContents();
+    // The Visual C++ 4.0 PowerPC libraries carry legacy CodeView C7 streams
+    // (signature 1). LLD cannot consume that format, but these records are not
+    // needed for linking; silently skip them instead of warning once per
+    // archive member during an otherwise non-debug link.
+    if (getMachineType() == IMAGE_FILE_MACHINE_POWERPC &&
+        contents.size() >= sizeof(uint32_t) &&
+        support::endian::read32le(contents.data()) == 1)
+      return {};
+    return SectionChunk::consumeDebugMagic(contents, secName);
+  }
   return {};
 }
 
@@ -1252,8 +1341,20 @@ ImportThunkChunk *ImportFile::makeImportThunk() {
     return make<ImportThunkChunkARM64>(symtab.ctx, impSym, ARM64);
   case ARMNT:
     return make<ImportThunkChunkARM>(symtab.ctx, impSym);
+  case RISCV32:
+  case RISCV64:
+    return make<ImportThunkChunkRISCV>(symtab.ctx, impSym, getMachineType());
+  case IMAGE_FILE_MACHINE_POWERPC:
+    return make<ImportThunkChunkPPC>(symtab.ctx, impSym);
+  case IMAGE_FILE_MACHINE_R4000:
+    return make<ImportThunkChunkMIPS>(symtab.ctx, impSym);
+  case IMAGE_FILE_MACHINE_ALPHA:
+  case IMAGE_FILE_MACHINE_ALPHA64:
+    return make<ImportThunkChunkAlpha>(symtab.ctx, impSym, getMachineType());
+  default:
+    Fatal(symtab.ctx) << "unsupported machine type for import thunk: 0x"
+                      << Twine::utohexstr(hdr->Machine);
   }
-  llvm_unreachable("unknown machine type");
 }
 
 void ImportFile::parse() {
@@ -1280,6 +1381,8 @@ void ImportFile::parse() {
   StringRef impName = saver().save("__imp_" + name);
   dllName = buf.split('\0').first;
   StringRef extName;
+  // Like link.exe, only strip a leading underscore (the C decoration) on x86.
+  const char *prefixes = hdr->Machine == I386 ? "?@_" : "?@";
   switch (hdr->getNameType()) {
   case IMPORT_ORDINAL:
     extName = "";
@@ -1288,10 +1391,10 @@ void ImportFile::parse() {
     extName = name;
     break;
   case IMPORT_NAME_NOPREFIX:
-    extName = ltrim1(name, "?@_");
+    extName = ltrim1(name, prefixes);
     break;
   case IMPORT_NAME_UNDECORATE:
-    extName = ltrim1(name, "?@_");
+    extName = ltrim1(name, prefixes);
     extName = extName.substr(0, extName.find('@'));
     break;
   case IMPORT_NAME_EXPORTAS:
@@ -1340,7 +1443,23 @@ void ImportFile::parse() {
   // address pointed by the __imp_ symbol. (This allows you to call
   // DLL functions just like regular non-DLL functions.)
   if (isCode) {
-    if (!symtab.isEC()) {
+    if (hdr->Machine == IMAGE_FILE_MACHINE_POWERPC) {
+      // Calls reference the "..name" code entry, while "name" denotes the
+      // function descriptor. A member pulled in only for its __imp_ symbol
+      // must not clash with an object that already defines the function:
+      // that definition keeps serving direct calls.
+      auto addThunk = [&](StringRef symName, auto makeChunk) -> Defined * {
+        Symbol *existing = symtab.find(symName);
+        if (existing && isa<Defined>(existing) && !isa<DefinedImportThunk>(existing))
+          return nullptr;
+        return symtab.addImportThunk(symName, impSym, makeChunk());
+      };
+      thunkSym = addThunk(saver().save(".." + name),
+                          [&]() { return makeImportThunk(); });
+      auxThunkSym = addThunk(name, [&]() {
+        return make<ImportDescriptorChunkPPC>(symtab.ctx, impSym);
+      });
+    } else if (!symtab.isEC()) {
       thunkSym = symtab.addImportThunk(name, impSym, makeImportThunk());
     } else {
       thunkSym = symtab.addImportThunk(
@@ -1477,11 +1596,30 @@ MachineTypes BitcodeFile::getMachineType(const llvm::lto::InputFile *obj) {
     return AMD64;
   case Triple::x86:
     return I386;
+  case Triple::alpha: {
+    LLVMContext llvmCtx;
+    if (Expected<std::unique_ptr<Module>> m = getLazyBitcodeModule(
+            obj->getFileBuffer(), llvmCtx, /*ShouldLazyLoadMetadata=*/true)) {
+      if ((*m)->getDataLayout().getPointerSizeInBits() == 32)
+        return IMAGE_FILE_MACHINE_ALPHA;
+    } else {
+      consumeError(m.takeError());
+    }
+    return IMAGE_FILE_MACHINE_ALPHA64;
+  }
   case Triple::arm:
   case Triple::thumb:
     return ARMNT;
+  case Triple::mipsel:
+    return IMAGE_FILE_MACHINE_R4000;
+  case Triple::ppcle:
+    return IMAGE_FILE_MACHINE_POWERPC;
   case Triple::aarch64:
     return t.isWindowsArm64EC() ? ARM64EC : ARM64;
+  case Triple::riscv32:
+    return IMAGE_FILE_MACHINE_RISCV32;
+  case Triple::riscv64:
+    return IMAGE_FILE_MACHINE_RISCV64;
   default:
     return IMAGE_FILE_MACHINE_UNKNOWN;
   }

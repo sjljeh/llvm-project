@@ -19,15 +19,21 @@
 #include "Writer.h"
 #include "lld/Common/CommonLinkerContext.h"
 #include "lld/Common/Timer.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/StringMap.h"
+#include <memory>
 
 namespace lld::coff {
+
+class TargetInfo;
 
 class COFFLinkerContext : public CommonLinkerContext {
 public:
   COFFLinkerContext();
   COFFLinkerContext(const COFFLinkerContext &) = delete;
   COFFLinkerContext &operator=(const COFFLinkerContext &) = delete;
-  ~COFFLinkerContext() = default;
+  ~COFFLinkerContext();
 
   LinkerDriver driver;
   SymbolTable symtab;
@@ -62,6 +68,16 @@ public:
   std::vector<ObjFile *> objFileInstances;
   std::map<std::string, PDBInputFile *> pdbInputFileInstances;
   std::vector<ImportFile *> importFileInstances;
+  // The order in which archives were added, for ordering import descriptors
+  // like link.exe.
+  llvm::StringMap<size_t> archiveOrder;
+
+  // When .tls is merged into another section (as link.exe merges it into
+  // .rdata), section-relative relocations against TLS data stay relative to
+  // the TLS template; tlsTemplateSection stands in for the .tls section.
+  llvm::DenseSet<Chunk *> mergedTlsChunks;
+  Chunk *tlsTemplateStart = nullptr;
+  OutputSection *tlsTemplateSection = nullptr;
   std::int64_t consumedInputsSize = 0;
 
   MergeChunk *mergeChunkInstances[Log2MaxSectionAlignment + 1] = {};
@@ -125,6 +141,23 @@ public:
   std::optional<PDBStats> pdbStats;
 
   Configuration config;
+  std::unique_ptr<TargetInfo> target;
+
+  // Final Alpha .sdata range and its quadword-aligned midpoint. Microsoft
+  // Alpha LITERAL/GPREL32 relocations and PE's GLOBAL_PTR directory use these
+  // RVAs. This remains unset for images without .sdata.
+  std::optional<uint32_t> alphaGlobalPointerRVA;
+  uint32_t alphaSmallDataStartRVA = 0;
+  uint32_t alphaSmallDataEndRVA = 0;
+
+  // PowerPC synthesized TOC slots for non-TOCDEFN TOCREL16/TOCREL14 relocs
+  // and pre-indexed IMGLUE restore instructions for live sections.
+  Chunk *ppcTocChunk = nullptr;
+  llvm::DenseMap<Defined *, uint32_t> ppcTocOffsets;
+  llvm::DenseMap<Symbol *, uint32_t> ppcImglueInsts;
+
+  // True when an Alpha, MIPS, or PowerPC image contains NTUW unwind tables.
+  bool ntuwImage = false;
 
   DynamicRelocsChunk *dynamicRelocs = nullptr;
 };

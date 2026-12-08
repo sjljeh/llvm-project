@@ -29,6 +29,9 @@ public:
   StringRef name;
   unsigned characteristics;
   std::vector<Chunk *> chunks;
+  // The largest alignment of the group's discarded COMDAT sections, which
+  // link.exe still aligns the group to.
+  uint32_t discardedAlign = 1;
 };
 
 // OutputSection represents a section in an output file. It's a
@@ -45,6 +48,7 @@ public:
   void insertChunkAtStart(Chunk *c);
   void merge(OutputSection *other);
   void setPermissions(uint32_t c);
+  uint32_t getPermissions() const { return header.Characteristics & permMask; }
   uint64_t getRVA() const { return header.VirtualAddress; }
   uint64_t getFileOff() const { return header.PointerToRawData; }
   void writeHeaderTo(uint8_t *buf, bool isDebug);

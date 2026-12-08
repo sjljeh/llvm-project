@@ -21,10 +21,13 @@
 #include "COFFLinkerContext.h"
 #include "Chunks.h"
 #include "SymbolTable.h"
+#include "Target.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Object/COFF.h"
 #include "llvm/Support/Endian.h"
+#include "llvm/Support/NTRISCWinEH.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/RISCVWinEH.h"
 
 using namespace llvm;
 using namespace llvm::object;
@@ -226,12 +229,15 @@ public:
     e->ModuleHandle = moduleHandle->getRVA();
     e->DelayImportAddressTable = addressTab->getRVA();
     e->DelayImportNameTable = nameTab->getRVA();
+    if (boundTab)
+      e->BoundDelayImportTable = boundTab->getRVA();
   }
 
   Chunk *dllName;
   Chunk *moduleHandle;
   Chunk *addressTab;
   Chunk *nameTab;
+  Chunk *boundTab = nullptr;
 };
 
 // Initial contents for delay-loaded functions.
@@ -293,10 +299,13 @@ static const uint8_t tailMergeX86[] = {
     0xFF, 0xE0,        // jmp   eax
 };
 
+// As link.exe does, jump to the tail merge through a literal, which needs a
+// word-aligned thunk and a base relocation.
 static const uint8_t thunkARM[] = {
     0x40, 0xf2, 0x00, 0x0c, // mov.w   ip, #0 __imp_<FUNCNAME>
     0xc0, 0xf2, 0x00, 0x0c, // mov.t   ip, #0 __imp_<FUNCNAME>
-    0x00, 0xf0, 0x00, 0xb8, // b.w     __tailMerge_<lib>
+    0xdf, 0xf8, 0x00, 0xf0, // ldr.w   pc, [pc, #0]
+    0x00, 0x00, 0x00, 0x00, // .word   __tailMerge_<lib> + 1
 };
 
 static const uint8_t tailMergeARM[] = {
@@ -319,6 +328,62 @@ static const uint8_t thunkARM64[] = {
     0x11, 0x00, 0x00, 0x90, // adrp    x17, #0      __imp_<FUNCNAME>
     0x31, 0x02, 0x00, 0x91, // add     x17, x17, #0 :lo12:__imp_<FUNCNAME>
     0x00, 0x00, 0x00, 0x14, // b       __tailMerge_<lib>
+};
+
+static const uint8_t thunkRISCV64[] = {
+    0x97, 0x02, 0x00, 0x00, // auipc t0, 0     __imp_<FUNCNAME>
+    0x93, 0x82, 0x02, 0x00, // addi  t0, t0, 0
+    0x17, 0x03, 0x00, 0x00, // auipc t1, 0     __tailMerge_<lib>
+    0x67, 0x00, 0x03, 0x00, // jr    t1
+};
+
+// Preserve all integer and floating-point argument registers and the caller's
+// return address. The default RISC-V Windows profile uses the lp64d ABI, so a
+// delayed function can receive arguments in either a0-a7 or fa0-fa7.
+static const uint8_t tailMergeRISCV64[] = {
+    0x13, 0x01, 0x01, 0xf7, // addi sp, sp, -144
+    0x23, 0x30, 0x11, 0x04, // sd   ra, 64(sp)
+    0x23, 0x30, 0xa1, 0x00, // sd   a0, 0(sp)
+    0x23, 0x34, 0xb1, 0x00, // sd   a1, 8(sp)
+    0x23, 0x38, 0xc1, 0x00, // sd   a2, 16(sp)
+    0x23, 0x3c, 0xd1, 0x00, // sd   a3, 24(sp)
+    0x23, 0x30, 0xe1, 0x02, // sd   a4, 32(sp)
+    0x23, 0x34, 0xf1, 0x02, // sd   a5, 40(sp)
+    0x23, 0x38, 0x01, 0x03, // sd   a6, 48(sp)
+    0x23, 0x3c, 0x11, 0x03, // sd   a7, 56(sp)
+    0x27, 0x34, 0xa1, 0x04, // fsd  fa0, 72(sp)
+    0x27, 0x38, 0xb1, 0x04, // fsd  fa1, 80(sp)
+    0x27, 0x3c, 0xc1, 0x04, // fsd  fa2, 88(sp)
+    0x27, 0x30, 0xd1, 0x06, // fsd  fa3, 96(sp)
+    0x27, 0x34, 0xe1, 0x06, // fsd  fa4, 104(sp)
+    0x27, 0x38, 0xf1, 0x06, // fsd  fa5, 112(sp)
+    0x27, 0x3c, 0x01, 0x07, // fsd  fa6, 120(sp)
+    0x27, 0x30, 0x11, 0x09, // fsd  fa7, 128(sp)
+    0x93, 0x85, 0x02, 0x00, // mv   a1, t0
+    0x17, 0x05, 0x00, 0x00, // auipc a0, 0    DELAY_IMPORT_DESCRIPTOR
+    0x13, 0x05, 0x05, 0x00, // addi a0, a0, 0
+    0x97, 0x00, 0x00, 0x00, // auipc ra, 0    __delayLoadHelper2
+    0xe7, 0x80, 0x00, 0x00, // jalr ra
+    0x13, 0x03, 0x05, 0x00, // mv   t1, a0
+    0x03, 0x35, 0x01, 0x00, // ld   a0, 0(sp)
+    0x83, 0x35, 0x81, 0x00, // ld   a1, 8(sp)
+    0x03, 0x36, 0x01, 0x01, // ld   a2, 16(sp)
+    0x83, 0x36, 0x81, 0x01, // ld   a3, 24(sp)
+    0x03, 0x37, 0x01, 0x02, // ld   a4, 32(sp)
+    0x83, 0x37, 0x81, 0x02, // ld   a5, 40(sp)
+    0x03, 0x38, 0x01, 0x03, // ld   a6, 48(sp)
+    0x83, 0x38, 0x81, 0x03, // ld   a7, 56(sp)
+    0x07, 0x35, 0x81, 0x04, // fld  fa0, 72(sp)
+    0x87, 0x35, 0x01, 0x05, // fld  fa1, 80(sp)
+    0x07, 0x36, 0x81, 0x05, // fld  fa2, 88(sp)
+    0x87, 0x36, 0x01, 0x06, // fld  fa3, 96(sp)
+    0x07, 0x37, 0x81, 0x06, // fld  fa4, 104(sp)
+    0x87, 0x37, 0x01, 0x07, // fld  fa5, 112(sp)
+    0x07, 0x38, 0x81, 0x07, // fld  fa6, 120(sp)
+    0x87, 0x38, 0x01, 0x08, // fld  fa7, 128(sp)
+    0x83, 0x30, 0x01, 0x04, // ld   ra, 64(sp)
+    0x13, 0x01, 0x01, 0x09, // addi sp, sp, 144
+    0x67, 0x00, 0x03, 0x00, // jr   t1
 };
 
 static const uint8_t tailMergeARM64[] = {
@@ -352,6 +417,21 @@ static const uint8_t tailMergeARM64[] = {
     0xfd, 0x7b, 0xce, 0xa8, // ldp     x29, x30, [sp], #224
     0x00, 0x02, 0x1f, 0xd6, // br      x16
 };
+
+// See
+// https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling#xdata-records
+static const uint8_t tailMergeUnwindInfoARM64[] = {
+    0x1d, 0x00, 0x40, 0x30, // FunctionLength=29, EpilogCount=1, CodeWords=6
+    0x12, 0x00, 0x00, 0x03, // Epilog at instruction 18, codes at index 12
+    0xe3, 0xe3, 0xe3, 0xe3, // nop x4 (stp q6..q0)
+    0xe3, 0xe3, 0xe3, 0xe3, // nop x4 (str x8, stp x6..x2)
+    0xe3, 0xe1, 0x9b, 0xe4, // nop (stp x0, x1), set_fp, save_fplr_x #224, end
+    0xe3, 0xe3, 0xe3, 0xe3, // nop x4 (ldp q6..q0)
+    0xe3, 0xe3, 0xe3, 0xe3, // nop x4 (ldr x8, ldp x6..x2)
+    0xe3, 0x9b, 0xe4, 0xe3, // nop (ldp x0, x1), save_fplr_x #224, end, padding
+};
+static_assert(sizeof(tailMergeARM64) == 29 * 4,
+              "tailMergeUnwindInfoARM64 describes 29 instructions");
 
 // A chunk for the delay import thunk.
 class ThunkChunkX64 : public NonSectionCodeChunk {
@@ -425,6 +505,52 @@ public:
   }
 };
 
+// Unwind data for TailMergeChunkARM, as written by link.exe: a function that
+// pushes {r0-r3, r11, lr} and {d0-d7}, and ends in "bx r12". FunctionLength is
+// written from the chunk's final size (38 bytes for short BL, 44 for MOVW/MOVT).
+static const uint8_t tailMergeUnwindInfoARM[] = {
+    0x13, 0x00, 0x20, 0x33, // FunctionLength=19, E=1, EpilogueStart=6,
+                            // CodeWords=3
+    0xf5, 0x07,             // vpush {d0-d7}
+    0xfc,                   // nop.w
+    0xa8, 0x0f,             // push.w {r0-r3, r11, lr}
+    0xff,                   // end
+    0xf5, 0x07,             // vpop {d0-d7}
+    0xa8, 0x0f,             // pop.w {r0-r3, r11, lr}
+    0xfd,                   // bx <reg>
+    0x00,
+};
+
+class TailMergeUnwindInfoARM : public NonSectionChunk {
+public:
+  explicit TailMergeUnwindInfoARM(Chunk *tm) : tm(tm) { setAlignment(4); }
+  size_t getSize() const override { return sizeof(tailMergeUnwindInfoARM); }
+  MachineTypes getMachine() const override { return ARMNT; }
+  void writeTo(uint8_t *buf) const override {
+    memcpy(buf, tailMergeUnwindInfoARM, sizeof(tailMergeUnwindInfoARM));
+    uint32_t len = tm->getSize() / 2;
+    write32le(buf, (read32le(buf) & ~0x3ffffu) | (len & 0x3ffffu));
+  }
+
+  Chunk *tm;
+};
+
+class TailMergePDataChunkARM : public NonSectionChunk {
+public:
+  TailMergePDataChunkARM(Chunk *tm, Chunk *unwind) : tm(tm), unwind(unwind) {
+    setAlignment(4);
+  }
+  size_t getSize() const override { return 2 * sizeof(uint32_t); }
+  MachineTypes getMachine() const override { return ARMNT; }
+  void writeTo(uint8_t *buf) const override {
+    write32le(buf + 0, tm->getRVA() | 1); // Thumb code
+    write32le(buf + 4, unwind->getRVA());
+  }
+
+  Chunk *tm;
+  Chunk *unwind;
+};
+
 class ThunkChunkX86 : public NonSectionCodeChunk {
 public:
   ThunkChunkX86(COFFLinkerContext &ctx, Defined *i, Chunk *tm)
@@ -479,7 +605,7 @@ class ThunkChunkARM : public NonSectionCodeChunk {
 public:
   ThunkChunkARM(COFFLinkerContext &ctx, Defined *i, Chunk *tm)
       : imp(i), tailMerge(tm), ctx(ctx) {
-    setAlignment(2);
+    setAlignment(4);
   }
 
   size_t getSize() const override { return sizeof(thunkARM); }
@@ -488,11 +614,12 @@ public:
   void writeTo(uint8_t *buf) const override {
     memcpy(buf, thunkARM, sizeof(thunkARM));
     applyMOV32T(buf + 0, imp->getRVA() + ctx.config.imageBase);
-    applyBranch24T(buf + 8, tailMerge->getRVA() - rva - 12);
+    write32le(buf + 12, tailMerge->getRVA() + ctx.config.imageBase + 1);
   }
 
   void getBaserels(std::vector<Baserel> *res) override {
     res->emplace_back(rva + 0, IMAGE_REL_BASED_ARM_MOV32T);
+    res->emplace_back(rva + 12, IMAGE_REL_BASED_HIGHLOW);
   }
 
   Defined *imp = nullptr;
@@ -504,28 +631,66 @@ private:
 
 class TailMergeChunkARM : public NonSectionCodeChunk {
 public:
-  TailMergeChunkARM(COFFLinkerContext &ctx, Chunk *d, Defined *h)
-      : desc(d), helper(h), ctx(ctx) {
+  // link.exe calls __delayLoadHelper2 with a BL (shortCall), which makes the
+  // function 6 bytes shorter but reaches only 16 MiB. Otherwise the helper's
+  // address is loaded with MOVW/MOVT and called with BLX, since it can be
+  // further away.
+  TailMergeChunkARM(COFFLinkerContext &ctx, Chunk *d, Defined *h,
+                    bool shortCall)
+      : desc(d), helper(h), shortCall(shortCall), ctx(ctx) {
     setAlignment(2);
   }
 
-  size_t getSize() const override { return sizeof(tailMergeARM); }
+  size_t getSize() const override {
+    return sizeof(tailMergeARM) - (shortCall ? 6 : 0);
+  }
   MachineTypes getMachine() const override { return ARMNT; }
 
+  bool needsLongCall() const {
+    if (!helper)
+      return false;
+    if (!isARMThumbTarget(helper))
+      return true;
+    int64_t diff = int64_t(helper->getRVA()) - int64_t(rva) - 26;
+    return !isInt<25>(diff);
+  }
+
+  bool verifyRanges() override { return !shortCall || !needsLongCall(); }
+
+  uint32_t extendRanges() override {
+    if (shortCall && needsLongCall()) {
+      shortCall = false;
+      return 6;
+    }
+    return 0;
+  }
+
   void writeTo(uint8_t *buf) const override {
-    memcpy(buf, tailMergeARM, sizeof(tailMergeARM));
+    if (shortCall) {
+      memcpy(buf, tailMergeARM, 22);
+      write32le(buf + 22, 0xd000f000); // bl __delayLoadHelper2
+      memcpy(buf + 26, tailMergeARM + 32, sizeof(tailMergeARM) - 32);
+    } else {
+      memcpy(buf, tailMergeARM, sizeof(tailMergeARM));
+    }
     applyMOV32T(buf + 14, desc->getRVA() + ctx.config.imageBase);
-    // The helper can be more than 16 MiB away, out of reach of a bl.
-    applyMOV32T(buf + 22, (helper->getRVA() + ctx.config.imageBase) | 1);
+    if (!helper)
+      return;
+    if (shortCall)
+      applyBranch24T(buf + 22, int64_t(helper->getRVA()) - int64_t(rva) - 26);
+    else
+      applyMOV32T(buf + 22, getARMTargetRVA(helper) + ctx.config.imageBase);
   }
 
   void getBaserels(std::vector<Baserel> *res) override {
     res->emplace_back(rva + 14, IMAGE_REL_BASED_ARM_MOV32T);
-    res->emplace_back(rva + 22, IMAGE_REL_BASED_ARM_MOV32T);
+    if (!shortCall)
+      res->emplace_back(rva + 22, IMAGE_REL_BASED_ARM_MOV32T);
   }
 
   Chunk *desc = nullptr;
   Defined *helper = nullptr;
+  bool shortCall;
 
 private:
   const COFFLinkerContext &ctx;
@@ -544,7 +709,7 @@ public:
     memcpy(buf, thunkARM64, sizeof(thunkARM64));
     applyArm64Addr(buf + 0, imp->getRVA(), rva + 0, 12);
     applyArm64Imm(buf + 4, imp->getRVA() & 0xfff, 0);
-    applyArm64Branch26(buf + 8, tailMerge->getRVA() - rva - 8);
+    applyArm64Branch26(buf + 8, int64_t(tailMerge->getRVA()) - rva - 8);
   }
 
   Defined *imp = nullptr;
@@ -553,18 +718,50 @@ public:
 
 class TailMergeChunkARM64 : public NonSectionCodeChunk {
 public:
-  TailMergeChunkARM64(Chunk *d, Defined *h) : desc(d), helper(h) {
+  // link.exe calls __delayLoadHelper2 with a BL instead of ADRP/ADD/BLR
+  // (shortCall), which makes the function 8 bytes shorter.
+  TailMergeChunkARM64(Chunk *d, Defined *h, bool shortCall)
+      : desc(d), helper(h), shortCall(shortCall) {
     setAlignment(4);
   }
 
-  size_t getSize() const override { return sizeof(tailMergeARM64); }
+  size_t getSize() const override {
+    return sizeof(tailMergeARM64) - (shortCall ? 8 : 0);
+  }
   MachineTypes getMachine() const override { return ARM64; }
 
+  bool needsLongCall() const {
+    if (!helper)
+      return false;
+    int64_t diff = int64_t(helper->getRVA()) - int64_t(rva + 56);
+    return !isInt<28>(diff);
+  }
+
+  bool verifyRanges() override { return !shortCall || !needsLongCall(); }
+
+  uint32_t extendRanges() override {
+    if (shortCall && needsLongCall()) {
+      shortCall = false;
+      return 8;
+    }
+    return 0;
+  }
+
   void writeTo(uint8_t *buf) const override {
-    memcpy(buf, tailMergeARM64, sizeof(tailMergeARM64));
+    if (shortCall) {
+      memcpy(buf, tailMergeARM64, 56);
+      write32le(buf + 56, 0x94000000); // bl __delayLoadHelper2
+      memcpy(buf + 60, tailMergeARM64 + 68, sizeof(tailMergeARM64) - 68);
+    } else {
+      memcpy(buf, tailMergeARM64, sizeof(tailMergeARM64));
+    }
     applyArm64Addr(buf + 48, desc->getRVA(), rva + 48, 12);
     applyArm64Imm(buf + 52, desc->getRVA() & 0xfff, 0);
-    if (helper) {
+    if (!helper)
+      return;
+    if (shortCall) {
+      applyArm64Branch26(buf + 56, int64_t(helper->getRVA()) - (rva + 56));
+    } else {
       applyArm64Addr(buf + 56, helper->getRVA(), rva + 56, 12);
       applyArm64Imm(buf + 60, helper->getRVA() & 0xfff, 0);
     }
@@ -572,6 +769,432 @@ public:
 
   Chunk *desc = nullptr;
   Defined *helper = nullptr;
+  bool shortCall;
+};
+
+// Packed unwind data for the short form of TailMergeChunkARM64, as written
+// by link.exe: a 108-byte function with a 224-byte frame record (CR=3).
+class TailMergePackedPDataChunkARM64 : public NonSectionChunk {
+public:
+  TailMergePackedPDataChunkARM64(Chunk *tm) : tm(tm) { setAlignment(4); }
+  size_t getSize() const override { return 2 * sizeof(uint32_t); }
+  MachineTypes getMachine() const override { return ARM64; }
+
+  void writeTo(uint8_t *buf) const override {
+    write32le(buf, tm->getRVA());
+    uint32_t len = tm->getSize() / 4;
+    write32le(buf + 4, 1 | (len << 2) | (3 << 21) | ((224 / 16) << 23));
+  }
+
+  Chunk *tm;
+};
+
+class TailMergePDataChunkARM64 : public NonSectionChunk {
+public:
+  TailMergePDataChunkARM64(Chunk *tm, Chunk *unwind) : tm(tm), unwind(unwind) {
+    // See
+    // https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling#pdata-records
+    setAlignment(4);
+  }
+
+  size_t getSize() const override { return 2 * sizeof(uint32_t); }
+  MachineTypes getMachine() const override { return ARM64; }
+
+  void writeTo(uint8_t *buf) const override {
+    write32le(buf + 0, tm->getRVA());     // TailMergeChunk start RVA
+    write32le(buf + 4, unwind->getRVA()); // UnwindInfo RVA
+  }
+
+  Chunk *tm = nullptr;
+  Chunk *unwind = nullptr;
+};
+
+class TailMergeUnwindInfoARM64 : public NonSectionChunk {
+public:
+  TailMergeUnwindInfoARM64() { setAlignment(4); }
+
+  size_t getSize() const override { return sizeof(tailMergeUnwindInfoARM64); }
+  MachineTypes getMachine() const override { return ARM64; }
+
+  void writeTo(uint8_t *buf) const override {
+    memcpy(buf, tailMergeUnwindInfoARM64, sizeof(tailMergeUnwindInfoARM64));
+  }
+};
+
+class ThunkChunkRISCV64 : public NonSectionCodeChunk {
+public:
+  ThunkChunkRISCV64(Defined *i, Chunk *tm) : imp(i), tailMerge(tm) {
+    setAlignment(4);
+  }
+  size_t getSize() const override { return sizeof(thunkRISCV64); }
+  MachineTypes getMachine() const override { return RISCV64; }
+
+  void writeTo(uint8_t *buf) const override {
+    memcpy(buf, thunkRISCV64, sizeof(thunkRISCV64));
+    applyRISCVPCRelPair(buf, int64_t(imp->getRVA()) - rva, "delay import thunk");
+    applyRISCVPCRelPair(buf + 8, int64_t(tailMerge->getRVA()) - rva - 8, "delay import tail branch");
+  }
+
+  Defined *imp = nullptr;
+  Chunk *tailMerge = nullptr;
+};
+
+// Windows NT PowerPC IAT slots hold function descriptors, so each delay-load
+// thunk starts with its own {code, TOC} descriptor. The code loads the IAT
+// slot address into r12 and branches to the shared tail merge.
+static void writePPCHaLo(uint8_t *buf, uint32_t va) {
+  write16le(buf, (va + 0x8000) >> 16);
+  write16le(buf + 4, va & 0xffff);
+}
+
+static void addPPCHaLoBaserels(std::vector<Baserel> *res, uint32_t rva, uint32_t va) {
+  res->emplace_back(rva, IMAGE_REL_BASED_HIGHADJ, va & 0xffff);
+  res->emplace_back(rva + 4, IMAGE_REL_BASED_LOW);
+}
+
+static uint32_t getPPCTocVA(COFFLinkerContext &ctx) {
+  if (auto *d = dyn_cast_or_null<Defined>(ctx.symtab.find(".toc")))
+    return d->getRVA() + ctx.config.imageBase;
+  return 0;
+}
+
+class ThunkChunkPPC : public NonSectionCodeChunk {
+public:
+  ThunkChunkPPC(COFFLinkerContext &ctx, Defined *i, Chunk *tm) : imp(i), tailMerge(tm), ctx(ctx) {
+    setAlignment(4);
+  }
+  size_t getSize() const override { return 20; }
+  MachineTypes getMachine() const override { return IMAGE_FILE_MACHINE_POWERPC; }
+
+  void writeTo(uint8_t *buf) const override {
+    uint32_t base = ctx.config.imageBase;
+    write32le(buf, rva + 8 + base);
+    write32le(buf + 4, getPPCTocVA(ctx));
+    write32le(buf + 8, 0x3d800000);  // lis   r12, __imp_x@ha
+    write32le(buf + 12, 0x398c0000); // addi  r12, r12, __imp_x@l
+    writePPCHaLo(buf + 8, imp->getRVA() + base);
+    int32_t disp = int32_t(tailMerge->getRVA()) - int32_t(rva + 16);
+    if (!isInt<26>(disp))
+      error("PowerPC delay-load tail merge is out of branch range");
+    write32le(buf + 16, 0x48000000 | (disp & 0x03fffffc)); // b tailMerge
+  }
+
+  void getBaserels(std::vector<Baserel> *res) override {
+    res->emplace_back(rva, IMAGE_REL_BASED_HIGHLOW);
+    if (getPPCTocVA(ctx) != 0)
+      res->emplace_back(rva + 4, IMAGE_REL_BASED_HIGHLOW);
+    addPPCHaLoBaserels(res, rva + 8, imp->getRVA() + ctx.config.imageBase);
+  }
+
+  Defined *imp = nullptr;
+  Chunk *tailMerge = nullptr;
+  COFFLinkerContext &ctx;
+};
+
+// Calls __delayLoadHelper2(descriptor, IAT slot) through the helper's
+// descriptor, preserving the argument registers r3-r10 and f1-f13, saving LR
+// in its own frame (never clobbering caller's 8(r1) CfSavedRtoc) and saving/
+// loading/restoring r2 across the helper call, then jumps through the returned
+// function descriptor.
+class TailMergeChunkPPC : public NonSectionCodeChunk {
+public:
+  static constexpr uint32_t frameSize = 200;
+  static constexpr uint32_t gprSave = 56;
+  static constexpr uint32_t fprSave = 88;
+  static constexpr uint32_t lrSave = 196; // -4 below incoming r1
+  static constexpr uint32_t prologSize = 12;
+  static constexpr uint32_t epilogStart = 57 * 4;
+  static constexpr uint32_t totalSize = 64 * 4;
+
+  TailMergeChunkPPC(COFFLinkerContext &ctx, Chunk *d, Defined *h)
+      : desc(d), helper(h), ctx(ctx) {
+    setAlignment(4);
+  }
+  MachineTypes getMachine() const override { return IMAGE_FILE_MACHINE_POWERPC; }
+  size_t getSize() const override { return totalSize; }
+
+  std::vector<uint32_t> getCode() const {
+    std::vector<uint32_t> code;
+    code.push_back(0x7c0802a6);                      // mflr  r0
+    code.push_back(0x9001fffc);                      // stw   r0, -4(r1)
+    code.push_back(0x94210000 | (-frameSize & 0xffff)); // stwu r1, -frameSize(r1)
+    for (uint32_t r = 3; r <= 10; ++r)               // stw   rN, save(r1)
+      code.push_back(0x90010000 | r << 21 | (gprSave + (r - 3) * 4));
+    for (uint32_t f = 1; f <= 13; ++f)               // stfd  fN, save(r1)
+      code.push_back(0xd8010000 | f << 21 | (fprSave + (f - 1) * 8));
+    code.push_back(0x7d846378);                      // mr    r4, r12
+    code.push_back(0x3c600000);                      // lis   r3, desc@ha
+    code.push_back(0x38630000);                      // addi  r3, r3, desc@l
+    code.push_back(0x3d600000);                      // lis   r11, helper@ha
+    code.push_back(0x396b0000);                      // addi  r11, r11, helper@l
+    code.push_back(0x90410004);                      // stw   r2, 4(r1)
+    code.push_back(0x800b0000);                      // lwz   r0, 0(r11)
+    code.push_back(0x804b0004);                      // lwz   r2, 4(r11)
+    code.push_back(0x7c0903a6);                      // mtctr r0
+    code.push_back(0x4e800421);                      // bctrl
+    code.push_back(0x80410004);                      // lwz   r2, 4(r1)
+    code.push_back(0x7c6b1b78);                      // mr    r11, r3
+    for (uint32_t r = 3; r <= 10; ++r)               // lwz   rN, save(r1)
+      code.push_back(0x80010000 | r << 21 | (gprSave + (r - 3) * 4));
+    for (uint32_t f = 1; f <= 13; ++f)               // lfd   fN, save(r1)
+      code.push_back(0xc8010000 | f << 21 | (fprSave + (f - 1) * 8));
+    code.push_back(0x80010000 | lrSave);             // lwz   r0, lrSave(r1)
+    code.push_back(0x7c0803a6);                      // mtlr  r0
+    code.push_back(0x38210000 | frameSize);          // addi  r1, r1, frameSize
+    code.push_back(0x800b0000);                      // lwz   r0, 0(r11)
+    code.push_back(0x804b0004);                      // lwz   r2, 4(r11)
+    code.push_back(0x7c0903a6);                      // mtctr r0
+    code.push_back(0x4e800420);                      // bctr
+    assert(code.size() * 4 == totalSize);
+    return code;
+  }
+
+  // Offset of "lis r3, desc@ha"; the helper's lis/addi pair follows it.
+  static constexpr uint32_t descOffset = (3 + 8 + 13 + 1) * 4;
+
+  void writeTo(uint8_t *buf) const override {
+    std::vector<uint32_t> code = getCode();
+    for (size_t i = 0; i != code.size(); ++i)
+      write32le(buf + i * 4, code[i]);
+    writePPCHaLo(buf + descOffset, desc->getRVA() + ctx.config.imageBase);
+    if (helper)
+      writePPCHaLo(buf + descOffset + 8, helper->getRVA() + ctx.config.imageBase);
+  }
+
+  void getBaserels(std::vector<Baserel> *res) override {
+    addPPCHaLoBaserels(res, rva + descOffset, desc->getRVA() + ctx.config.imageBase);
+    if (helper)
+      addPPCHaLoBaserels(res, rva + descOffset + 8, helper->getRVA() + ctx.config.imageBase);
+  }
+
+  Chunk *desc = nullptr;
+  Defined *helper = nullptr;
+  COFFLinkerContext &ctx;
+};
+
+// Legacy NT 4.0 PowerPC 20-byte RUNTIME_FUNCTION entry for TailMergeChunkPPC.
+class TailMergePDataChunkPPC : public NonSectionChunk {
+public:
+  TailMergePDataChunkPPC(COFFLinkerContext &ctx, Chunk *tm)
+      : ctx(ctx), tm(tm) {
+    setAlignment(4);
+  }
+  size_t getSize() const override { return 20; }
+  MachineTypes getMachine() const override {
+    return IMAGE_FILE_MACHINE_POWERPC;
+  }
+
+  std::optional<uint64_t>
+  getAbsolutePdataBegin(uint64_t imageBase) const override {
+    return tm->getRVA() + imageBase;
+  }
+
+  void writeTo(uint8_t *buf) const override {
+    uint32_t base = static_cast<uint32_t>(ctx.config.imageBase);
+    uint32_t begin = tm->getRVA() + base;
+    write32le(buf + 0, begin);
+    write32le(buf + 4, begin + static_cast<uint32_t>(tm->getSize()));
+    write32le(buf + 8, 0);
+    write32le(buf + 12, 0);
+    write32le(buf + 16, begin + TailMergeChunkPPC::prologSize);
+  }
+
+  void getBaserels(std::vector<Baserel> *res) override {
+    res->emplace_back(rva + 0, IMAGE_REL_BASED_HIGHLOW);
+    res->emplace_back(rva + 4, IMAGE_REL_BASED_HIGHLOW);
+    res->emplace_back(rva + 16, IMAGE_REL_BASED_HIGHLOW);
+  }
+
+  COFFLinkerContext &ctx;
+  Chunk *tm;
+};
+
+// NTUW .xdata record describing TailMergeChunkPPC.
+class TailMergeUnwindInfoPPCNTUW : public NonSectionChunk {
+public:
+  TailMergeUnwindInfoPPCNTUW() { setAlignment(4); }
+  static constexpr uint32_t prologSlots = 5;
+  static constexpr uint32_t epilogSlots = 3;
+  static constexpr uint32_t recordSize =
+      NTRISCWinEH::UnwindHeaderSize +
+      prologSlots * NTRISCWinEH::UnwindCodeSize +
+      NTRISCWinEH::EpilogScopeSize +
+      epilogSlots * NTRISCWinEH::UnwindCodeSize;
+
+  size_t getSize() const override { return recordSize; }
+  MachineTypes getMachine() const override {
+    return IMAGE_FILE_MACHINE_POWERPC;
+  }
+
+  void writeTo(uint8_t *buf) const override {
+    using namespace NTRISCWinEH;
+    auto encodeSmall = [](unsigned op, unsigned reg, int32_t imm) -> uint32_t {
+      return (op & OpcodeMask) | ((reg & RegisterMask) << RegisterShift) |
+             ((uint32_t(imm) & OperandMask) << OperandShift);
+    };
+    auto encodeExt = [](unsigned op, unsigned reg) -> uint32_t {
+      return (op & OpcodeMask) | ((reg & RegisterMask) << RegisterShift);
+    };
+    memset(buf, 0, recordSize);
+    write32le(buf + 0, UnwindMagic);
+    write16le(buf + 4, UnwindHeaderSize);
+    write32le(buf + 8, recordSize);
+    write32le(buf + 12, 0);
+    write32le(buf + 16, TailMergeChunkPPC::prologSize);
+    write32le(buf + 20, 0);
+    write16le(buf + 24, prologSlots);
+    write16le(buf + 26, 1); // EpilogScopeCount
+    write16le(buf + 28, epilogSlots);
+    write16le(buf + 30, STATE_Integer);
+    write32le(buf + 32, TailMergeChunkPPC::totalSize);
+
+    uint8_t *p = buf + UnwindHeaderSize;
+    // Prologue: mflr r0 (off 4), stw r0, -4(r1) (off 8), stwu r1, -200(r1) (off 12)
+    write32le(p + 0, 4);
+    write32le(p + 4, encodeExt(UOP_SPRFromGPR, SPR_LR));
+    write32le(p + 8, 0); // r0
+    write32le(p + 12, 0);
+    write32le(p + 16, 8);
+    write32le(p + 20, encodeExt(UOP_SaveSPR, SPR_LR));
+    write32le(p + 24, static_cast<uint32_t>(-4));
+    write32le(p + 28, 0);
+    write32le(p + 32, 12);
+    write32le(p + 36, encodeSmall(UOP_SetCFA, 1, TailMergeChunkPPC::frameSize));
+    p += prologSlots * UnwindCodeSize;
+
+    // Epilog scope: [epilogStart, totalSize), firstSlot=0, slots=3
+    write32le(p + 0, TailMergeChunkPPC::epilogStart);
+    write32le(p + 4, TailMergeChunkPPC::totalSize);
+    write16le(p + 8, 0);
+    write16le(p + 10, epilogSlots);
+    write32le(p + 12, 0);
+    p += EpilogScopeSize;
+
+    // Epilogue: lwz r0,196(r1); mtlr r0 (rel off 8); addi r1,r1,200 (rel off 12)
+    write32le(p + 0, 8);
+    write32le(p + 4, encodeExt(UOP_SameSPR, SPR_LR));
+    write32le(p + 8, 0);
+    write32le(p + 12, 0);
+    write32le(p + 16, 12);
+    write32le(p + 20, encodeSmall(UOP_SetCFA, 1, 0));
+  }
+};
+
+class TailMergePDataChunkPPCNTUW : public NonSectionChunk {
+public:
+  TailMergePDataChunkPPCNTUW(Chunk *tm, Chunk *unwind)
+      : tm(tm), unwind(unwind) {
+    setAlignment(4);
+  }
+  size_t getSize() const override { return 2 * sizeof(uint32_t); }
+  MachineTypes getMachine() const override {
+    return IMAGE_FILE_MACHINE_POWERPC;
+  }
+  void writeTo(uint8_t *buf) const override {
+    write32le(buf + 0, tm->getRVA());
+    write32le(buf + 4, unwind->getRVA());
+  }
+
+  Chunk *tm;
+  Chunk *unwind;
+};
+
+class TailMergeChunkRISCV64 : public NonSectionCodeChunk {
+public:
+  TailMergeChunkRISCV64(Chunk *d, Defined *h) : desc(d), helper(h) {
+    setAlignment(4);
+  }
+  size_t getSize() const override { return sizeof(tailMergeRISCV64); }
+  MachineTypes getMachine() const override { return RISCV64; }
+
+  void writeTo(uint8_t *buf) const override {
+    memcpy(buf, tailMergeRISCV64, sizeof(tailMergeRISCV64));
+    applyRISCVPCRelPair(buf + 76, int64_t(desc->getRVA()) - rva - 76,
+                        "delay import descriptor");
+    if (helper)
+      applyRISCVPCRelPair(buf + 84, int64_t(helper->getRVA()) - rva - 84,
+                          "delay import helper");
+  }
+
+  Chunk *desc = nullptr;
+  Defined *helper = nullptr;
+};
+
+// RVUW .xdata record describing TailMergeChunkRISCV64.
+class TailMergeUnwindInfoRISCV64 : public NonSectionChunk {
+public:
+  TailMergeUnwindInfoRISCV64() { setAlignment(4); }
+  static constexpr uint32_t prologSlots = 2;
+  static constexpr uint32_t epilogSlots = 2;
+  static constexpr uint32_t recordSize =
+      RISCVWinEH::UnwindHeaderSize +
+      prologSlots * RISCVWinEH::UnwindCodeSize +
+      RISCVWinEH::EpilogScopeSize +
+      epilogSlots * RISCVWinEH::UnwindCodeSize;
+
+  size_t getSize() const override { return recordSize; }
+  MachineTypes getMachine() const override { return RISCV64; }
+
+  void writeTo(uint8_t *buf) const override {
+    using namespace RISCVWinEH;
+    auto encodeSmall = [](unsigned op, unsigned reg, int32_t imm) -> uint32_t {
+      return (op & OpcodeMask) | ((reg & RegisterMask) << RegisterShift) |
+             ((uint32_t(imm) & OperandMask) << OperandShift);
+    };
+    memset(buf, 0, recordSize);
+    write32le(buf + 0, UnwindMagic);
+    write16le(buf + 4, UnwindHeaderSize);
+    write32le(buf + 8, recordSize);
+    write32le(buf + 12, 0);
+    write32le(buf + 16, 8); // PrologEndOffset: addi sp,-144; sd ra,64(sp)
+    write32le(buf + 20, 0);
+    write16le(buf + 24, prologSlots);
+    write16le(buf + 26, 1); // EpilogScopeCount
+    write16le(buf + 28, epilogSlots);
+    write16le(buf + 30, STATE_Integer);
+
+    uint8_t *p = buf + UnwindHeaderSize;
+    // Prologue: addi sp, sp, -144 (off 4); sd ra, 64(sp) == CFA - 80 (off 8)
+    write32le(p + 0, 4);
+    write32le(p + 4, encodeSmall(UOP_SetCFA, 2, 144));
+    write32le(p + 8, 8);
+    write32le(p + 12, encodeSmall(UOP_SaveGPR, 1, -80));
+    p += prologSlots * UnwindCodeSize;
+
+    // Epilog scope: [160, 172), firstSlot=0, slots=2
+    static_assert(sizeof(tailMergeRISCV64) == 172,
+                  "tailMergeUnwindInfoRISCV64 describes 43 instructions");
+    write32le(p + 0, 160);
+    write32le(p + 4, sizeof(tailMergeRISCV64));
+    write16le(p + 8, 0);
+    write16le(p + 10, epilogSlots);
+    write32le(p + 12, 0);
+    p += EpilogScopeSize;
+
+    // Epilogue: ld ra, 64(sp) (rel off 4); addi sp, sp, 144 (rel off 8); jr t1
+    write32le(p + 0, 4);
+    write32le(p + 4, encodeSmall(UOP_SameGPR, 1, 0));
+    write32le(p + 8, 8);
+    write32le(p + 12, encodeSmall(UOP_SetCFA, 2, 0));
+  }
+};
+
+class TailMergePDataChunkRISCV64 : public NonSectionChunk {
+public:
+  TailMergePDataChunkRISCV64(Chunk *tm, Chunk *unwind)
+      : tm(tm), unwind(unwind) {
+    setAlignment(4);
+  }
+  size_t getSize() const override { return 3 * sizeof(uint32_t); }
+  MachineTypes getMachine() const override { return RISCV64; }
+  void writeTo(uint8_t *buf) const override {
+    write32le(buf + 0, tm->getRVA());
+    write32le(buf + 4, tm->getRVA() + tm->getSize());
+    write32le(buf + 8, unwind->getRVA());
+  }
+
+  Chunk *tm;
+  Chunk *unwind;
 };
 
 // A chunk for the import descriptor table.
@@ -612,10 +1235,11 @@ private:
 class ExportDirectoryChunk : public NonSectionChunk {
 public:
   ExportDirectoryChunk(int baseOrdinal, int maxOrdinal, int nameTabSize,
-                       Chunk *d, Chunk *a, Chunk *n, Chunk *o)
+                       Chunk *d, Chunk *a, Chunk *n, Chunk *o,
+                       uint32_t timeDateStamp)
       : baseOrdinal(baseOrdinal), maxOrdinal(maxOrdinal),
         nameTabSize(nameTabSize), dllName(d), addressTab(a), nameTab(n),
-        ordinalTab(o) {}
+        ordinalTab(o), timeDateStamp(timeDateStamp) {}
 
   size_t getSize() const override {
     return sizeof(export_directory_table_entry);
@@ -625,6 +1249,7 @@ public:
     memset(buf, 0, getSize());
 
     auto *e = (export_directory_table_entry *)(buf);
+    e->TimeDateStamp = timeDateStamp;
     e->NameRVA = dllName->getRVA();
     e->OrdinalBase = baseOrdinal;
     e->AddressTableEntries = (maxOrdinal - baseOrdinal) + 1;
@@ -641,6 +1266,7 @@ public:
   Chunk *addressTab;
   Chunk *nameTab;
   Chunk *ordinalTab;
+  uint32_t timeDateStamp;
 };
 
 class AddressTableChunk : public NonSectionChunk {
@@ -658,16 +1284,16 @@ public:
       assert(e.ordinal >= baseOrdinal && "Export symbol has invalid ordinal");
       // Subtract the OrdinalBase to get the index.
       uint8_t *p = buf + (e.ordinal - baseOrdinal) * 4;
-      uint32_t bit = 0;
-      // Pointer to thumb code must have the LSB set, so adjust it.
-      if (symtab.machine == ARMNT && !e.data)
-        bit = 1;
       if (e.forwardChunk) {
-        write32le(p, e.forwardChunk->getRVA() | bit);
+        // The RVA of a forwarder's name string.
+        write32le(p, e.forwardChunk->getRVA());
       } else {
-        assert(cast<Defined>(e.sym)->getRVA() != 0 &&
-               "Exported symbol unmapped");
-        write32le(p, cast<Defined>(e.sym)->getRVA() | bit);
+        auto *sym = cast<Defined>(e.sym);
+        assert(sym->getRVA() != 0 && "Exported symbol unmapped");
+        // Exports of Thumb code have the LSB set. Like link.exe, this follows
+        // the defining section rather than whether the export is DATA.
+        write32le(p, symtab.machine == ARMNT ? getARMTargetRVA(sym)
+                                             : sym->getRVA());
       }
     }
   }
@@ -720,7 +1346,141 @@ private:
 
 } // anonymous namespace
 
+DenseMap<ImportFile *, size_t> getImportLoadOrder(COFFLinkerContext &ctx) {
+  DenseMap<ImportFile *, size_t> loadIndex;
+  for (ImportFile *f : ctx.importFileInstances)
+    loadIndex.try_emplace(f, loadIndex.size());
+  return loadIndex;
+}
+
+DenseMap<Symbol *, size_t> getFirstReferenceOrder(COFFLinkerContext &ctx) {
+  DenseMap<Symbol *, size_t> refIndex;
+  for (ObjFile *file : ctx.objFileInstances)
+    for (Symbol *sym : file->getSymbols())
+      if (sym)
+        refIndex.try_emplace(sym, refIndex.size());
+  return refIndex;
+}
+
+size_t getFirstReference(const DenseMap<Symbol *, size_t> &refIndex,
+                         ImportFile *file) {
+  size_t r = SIZE_MAX;
+  for (Symbol *s : {static_cast<Symbol *>(file->impSym),
+                    static_cast<Symbol *>(file->thunkSym)}) {
+    auto it = s ? refIndex.find(s) : refIndex.end();
+    if (it != refIndex.end())
+      r = std::min(r, it->second);
+  }
+  return r;
+}
+
+// Lay out the import tables as link.exe does:
+//  - the import address and lookup tables group the imports by DLL, in order
+//    of DLL name, and list each DLL's imports in the order the input first
+//    references them, except that with fewer than 8 imports from a DLL the
+//    first one is listed last;
+//  - the import directory and the names follow the order of the import
+//    libraries, each DLL's hint/name entries (in reference order) followed by
+//    its name.
+void IdataContents::createLikeLinkExe(COFFLinkerContext &ctx) {
+  struct Group {
+    StringRef dllName;
+    std::vector<DefinedImportData *> syms;
+    size_t first;
+    size_t archive;
+    Chunk *lookupTab = nullptr;
+    Chunk *addressTab = nullptr;
+  };
+  std::vector<DefinedImportData *> ordered = imports;
+  ordered.insert(ordered.end(), deadImports.begin(), deadImports.end());
+  DenseSet<DefinedImportData *> dead(deadImports.begin(), deadImports.end());
+  sortImportsByFirstReference(ctx, ordered, [](DefinedImportData *sym) {
+    return sym->file;
+  });
+
+  std::vector<Group> groups;
+  StringMap<size_t> index;
+  for (DefinedImportData *sym : ordered) {
+    auto [it, inserted] =
+        index.try_emplace(sym->getDLLName().lower(), groups.size());
+    if (inserted) {
+      Group g;
+      g.dllName = sym->getDLLName();
+      g.first = groups.size();
+      g.archive = ctx.archiveOrder.lookup(sym->file->parentName);
+      groups.push_back(g);
+    }
+    groups[it->second].syms.push_back(sym);
+  }
+
+  std::vector<Group *> byName, byArchive;
+  for (Group &g : groups) {
+    byName.push_back(&g);
+    byArchive.push_back(&g);
+  }
+  llvm::stable_sort(byName, [](const Group *a, const Group *b) {
+    return a->dllName < b->dllName;
+  });
+  llvm::stable_sort(byArchive, [](const Group *a, const Group *b) {
+    return std::make_pair(a->archive, a->first) <
+           std::make_pair(b->archive, b->first);
+  });
+
+  DenseMap<DefinedImportData *, HintNameChunk *> hintOf;
+  for (Group *g : byName) {
+    std::vector<DefinedImportData *> syms = g->syms;
+    if (syms.size() < 8)
+      std::rotate(syms.begin(), syms.begin() + 1, syms.end());
+    llvm::erase_if(syms, [&](DefinedImportData *s) { return dead.contains(s); });
+    if (syms.empty())
+      continue;
+    size_t base = lookups.size();
+    for (DefinedImportData *s : syms) {
+      uint16_t ord = s->getOrdinal();
+      if (s->getExternalName().empty()) {
+        lookups.push_back(make<OrdinalOnlyChunk>(ctx, ord));
+        addresses.push_back(make<OrdinalOnlyChunk>(ctx, ord));
+      } else {
+        auto *hint = make<HintNameChunk>(s->getExternalName(), ord);
+        hint->setAlignment(2);
+        hintOf[s] = hint;
+        lookups.push_back(make<LookupChunk>(ctx, hint));
+        addresses.push_back(make<LookupChunk>(ctx, hint));
+      }
+      s->setLocation(addresses.back());
+    }
+    g->lookupTab = lookups[base];
+    g->addressTab = addresses[base];
+    lookups.push_back(make<NullChunk>(ctx));
+    addresses.push_back(make<NullChunk>(ctx));
+  }
+
+  for (Group *g : byArchive) {
+    if (!g->lookupTab)
+      continue;
+    for (DefinedImportData *s : g->syms)
+      if (HintNameChunk *hint = hintOf.lookup(s))
+        hints.push_back(hint);
+    // link.exe pads each DLL name to an even size.
+    StringRef dllName = g->dllName;
+    if (dllName.size() % 2 == 0)
+      dllName = saver().save(StringRef(std::string(dllName) + '\0'));
+    auto *name = make<StringChunk>(dllName);
+    name->setAlignment(2);
+    hints.push_back(name);
+    auto *dir = make<ImportDirectoryChunk>(name);
+    dir->lookupTab = g->lookupTab;
+    dir->addressTab = g->addressTab;
+    dirs.push_back(dir);
+  }
+  dirs.push_back(make<NullChunk>(sizeof(ImportDirectoryTableEntry), 4));
+}
+
 void IdataContents::create(COFFLinkerContext &ctx) {
+  if (ctx.config.linkExeLayout() && !ctx.hybridSymtab) {
+    createLikeLinkExe(ctx);
+    return;
+  }
   std::vector<std::vector<DefinedImportData *>> v = binImports(ctx, imports);
 
   // In hybrid images, EC and native code are usually very similar,
@@ -906,6 +1666,7 @@ std::vector<Chunk *> DelayLoadContents::getChunks() {
   v.insert(v.end(), dirs.begin(), dirs.end());
   v.insert(v.end(), names.begin(), names.end());
   v.insert(v.end(), hintNames.begin(), hintNames.end());
+  v.insert(v.end(), boundTabs.begin(), boundTabs.end());
   v.insert(v.end(), dllNames.begin(), dllNames.end());
   return v;
 }
@@ -924,8 +1685,30 @@ uint64_t DelayLoadContents::getDirSize() {
 void DelayLoadContents::create() {
   std::vector<std::vector<DefinedImportData *>> v = binImports(ctx, imports);
 
+  // Like link.exe, list each DLL's hint/name entries in the order the imports
+  // were first referenced, and their table entries in that order too except
+  // that the first and last entries are swapped in short lists, and the
+  // second to last entry is moved second in longer ones.
+  bool linkExe = ctx.config.linkExeDelayLoadLayout();
+
   // Create .didat contents for each DLL.
   for (std::vector<DefinedImportData *> &syms : v) {
+    std::vector<DefinedImportData *> hintOrder;
+    DenseMap<DefinedImportData *, Chunk *> hintOf;
+    // (For ARM64EC, link.exe's order is closer to lld's sorted one.)
+    if (ctx.config.linkExeLayout()) {
+      sortImportsByFirstReference(ctx, syms, [](DefinedImportData *sym) {
+        return sym->file;
+      });
+      hintOrder = syms;
+      size_t n = syms.size();
+      if (n < 8)
+        std::swap(syms[0], syms[n - 1]);
+      else
+        std::rotate(syms.begin() + 1, syms.begin() + n - 2,
+                    syms.begin() + n - 1);
+    }
+
     // Create the delay import table header.
     dllNames.push_back(make<StringChunk>(syms[0]->getDLLName()));
     auto *dir = make<DelayDirectoryChunk>(dllNames.back());
@@ -954,6 +1737,7 @@ void DelayLoadContents::create() {
       }
 
       Chunk *tm = nullptr;
+      size_t firstThunk = thunks.size();
 
       for (DefinedImportData *s : syms) {
         // Process only the symbols belonging to the current symtab.
@@ -976,9 +1760,13 @@ void DelayLoadContents::create() {
         if (extName.empty()) {
           names.push_back(make<OrdinalOnlyChunk>(ctx, s->getOrdinal()));
         } else {
-          auto *c = make<HintNameChunk>(extName, 0);
+          auto *c = make<HintNameChunk>(extName,
+                                        linkExe ? s->getOrdinal() : 0);
           names.push_back(make<LookupChunk>(ctx, c));
-          hintNames.push_back(c);
+          if (linkExe)
+            hintOf[s] = c;
+          else
+            hintNames.push_back(c);
           // Add a synthetic symbol for this load thunk, using the
           // "__imp___load" prefix, in case this thunk needs to be added to the
           // list of valid call targets for Control Flow Guard.
@@ -1003,7 +1791,11 @@ void DelayLoadContents::create() {
       }
 
       if (tm) {
-        thunks.push_back(tm);
+        // link.exe puts the tail-merge code before the thunks.
+        if (linkExe)
+          thunks.insert(thunks.begin() + firstThunk, tm);
+        else
+          thunks.push_back(tm);
         StringRef tmName =
             saver().save("__tailMerge_" + syms[0]->getDLLName().lower());
         symtab.addSynthetic(tmName, tm);
@@ -1014,15 +1806,18 @@ void DelayLoadContents::create() {
         return;
 
       // Terminate with null values.
-      addresses.push_back(make<NullChunk>(ctx, 8));
-      names.push_back(make<NullChunk>(ctx, 8));
+      // link.exe uses pointer-sized terminators (and module handles).
+      size_t nullSize = linkExe ? ctx.config.wordsize : 8;
+      addresses.push_back(make<NullChunk>(ctx, nullSize));
+      names.push_back(make<NullChunk>(ctx, nullSize));
       if (ctx.symtab.isEC()) {
         auxIat.push_back(make<NullChunk>(ctx, 8));
         auxIatCopy.push_back(make<NullChunk>(ctx, 8));
       }
     });
 
-    auto *mh = make<NullChunk>(8, 8);
+    size_t mhSize = linkExe ? ctx.config.wordsize : 8;
+    auto *mh = make<NullChunk>(mhSize, mhSize);
     moduleHandles.push_back(mh);
 
     // Fill the delay import table header fields.
@@ -1030,6 +1825,20 @@ void DelayLoadContents::create() {
     dir->addressTab = addresses[base];
     dir->nameTab = names[base];
     dirs.push_back(dir);
+
+    if (linkExe) {
+      if (hintOrder.empty())
+        hintOrder = syms;
+      for (DefinedImportData *s : hintOrder)
+        if (Chunk *c = hintOf.lookup(s))
+          hintNames.push_back(c);
+      // link.exe also emits an (unbound, all-zero) bound import address
+      // table the size of the import address table.
+      dir->boundTab = make<NullChunk>((addresses.size() - base) *
+                                          ctx.config.wordsize,
+                                      ctx.config.wordsize);
+      boundTabs.push_back(dir->boundTab);
+    }
   }
 
   ctx.forEachSymtab([&](SymbolTable &symtab) {
@@ -1050,11 +1859,17 @@ Chunk *DelayLoadContents::newTailMergeChunk(SymbolTable &symtab, Chunk *dir) {
   case I386:
     return make<TailMergeChunkX86>(ctx, dir, helper);
   case ARMNT:
-    return make<TailMergeChunkARM>(ctx, dir, helper);
+    return make<TailMergeChunkARM>(ctx, dir, helper,
+                                   ctx.config.linkExeLayout());
   case ARM64:
-    return make<TailMergeChunkARM64>(dir, helper);
+    return make<TailMergeChunkARM64>(
+        dir, helper, ctx.config.linkExeLayout() && !ctx.hybridSymtab);
+  case RISCV64:
+    return make<TailMergeChunkRISCV64>(dir, helper);
+  case IMAGE_FILE_MACHINE_POWERPC:
+    return make<TailMergeChunkPPC>(ctx, dir, helper);
   default:
-    llvm_unreachable("unsupported machine type");
+    fatal("delay loading is not supported for this machine type");
   }
 }
 
@@ -1066,7 +1881,37 @@ Chunk *DelayLoadContents::newTailMergePDataChunk(SymbolTable &symtab,
     if (!symtab.tailMergeUnwindInfoChunk)
       symtab.tailMergeUnwindInfoChunk = make<TailMergeUnwindInfoX64>();
     return make<TailMergePDataChunkX64>(tm, symtab.tailMergeUnwindInfoChunk);
-    // FIXME: Add support for other architectures.
+  case ARM64:
+    // The short form written for link.exe-compatible layouts is described by
+    // link.exe's packed unwind data; the long form needs an .xdata record.
+    if (cast<TailMergeChunkARM64>(tm)->shortCall)
+      return make<TailMergePackedPDataChunkARM64>(tm);
+    if (!symtab.tailMergeUnwindInfoChunk)
+      symtab.tailMergeUnwindInfoChunk = make<TailMergeUnwindInfoARM64>();
+    return make<TailMergePDataChunkARM64>(tm, symtab.tailMergeUnwindInfoChunk);
+  case ARMNT: {
+    // Like link.exe, describe how to unwind through the tail-merge code. Give
+    // each tail-merge chunk its own unwind record so FunctionLength updates if
+    // it dynamically extends from BL to MOVW/MOVT+BLX.
+    if (!cast<TailMergeChunkARM>(tm)->shortCall)
+      return nullptr;
+    Chunk *unwind = make<TailMergeUnwindInfoARM>(tm);
+    unwindinfo.push_back(unwind);
+    return make<TailMergePDataChunkARM>(tm, unwind);
+  }
+  case RISCV64:
+    if (!symtab.tailMergeUnwindInfoChunk)
+      symtab.tailMergeUnwindInfoChunk = make<TailMergeUnwindInfoRISCV64>();
+    return make<TailMergePDataChunkRISCV64>(tm,
+                                            symtab.tailMergeUnwindInfoChunk);
+  case IMAGE_FILE_MACHINE_POWERPC:
+    if (ctx.ntuwImage) {
+      if (!symtab.tailMergeUnwindInfoChunk)
+        symtab.tailMergeUnwindInfoChunk = make<TailMergeUnwindInfoPPCNTUW>();
+      return make<TailMergePDataChunkPPCNTUW>(tm,
+                                              symtab.tailMergeUnwindInfoChunk);
+    }
+    return make<TailMergePDataChunkPPC>(ctx, tm);
   default:
     return nullptr; // Just don't generate unwind info.
   }
@@ -1084,8 +1929,12 @@ Chunk *DelayLoadContents::newThunkChunk(DefinedImportData *s,
     return make<ThunkChunkARM>(ctx, s, tailMerge);
   case ARM64:
     return make<ThunkChunkARM64>(s, tailMerge);
+  case RISCV64:
+    return make<ThunkChunkRISCV64>(s, tailMerge);
+  case IMAGE_FILE_MACHINE_POWERPC:
+    return make<ThunkChunkPPC>(ctx, s, tailMerge);
   default:
-    llvm_unreachable("unsupported machine type");
+    fatal("delay loading is not supported for this machine type");
   }
 }
 
@@ -1099,8 +1948,14 @@ void createEdataChunks(SymbolTable &symtab, std::vector<Chunk *> &chunks) {
   // https://learn.microsoft.com/en-us/cpp/build/reference/export-exports-a-function?view=msvc-170
   assert(baseOrdinal >= 1);
 
-  auto *dllName =
-      make<StringChunk>(sys::path::filename(symtab.ctx.config.outputFile));
+  // link.exe names the module as the .def file's LIBRARY statement does, if
+  // there is one.
+  Configuration &config = symtab.ctx.config;
+  bool linkExe = config.linkExeLayout();
+  auto *dllName = make<StringChunk>(
+      linkExe && !config.importName.empty()
+          ? StringRef(config.importName)
+          : sys::path::filename(config.outputFile));
   auto *addressTab = make<AddressTableChunk>(symtab, baseOrdinal, maxOrdinal);
   std::vector<Chunk *> names;
   for (Export &e : symtab.exports)
@@ -1118,14 +1973,19 @@ void createEdataChunks(SymbolTable &symtab, std::vector<Chunk *> &chunks) {
   auto *nameTab = make<NamePointersChunk>(names);
   auto *ordinalTab =
       make<ExportOrdinalChunk>(symtab, baseOrdinal, names.size());
-  auto *dir =
-      make<ExportDirectoryChunk>(baseOrdinal, maxOrdinal, names.size(), dllName,
-                                 addressTab, nameTab, ordinalTab);
+  // link.exe writes -1 as the export table's time stamp.
+  auto *dir = make<ExportDirectoryChunk>(baseOrdinal, maxOrdinal, names.size(),
+                                         dllName, addressTab, nameTab,
+                                         ordinalTab, linkExe ? 0xffffffff : 0);
   chunks.push_back(dir);
-  chunks.push_back(dllName);
+  if (!linkExe)
+    chunks.push_back(dllName);
   chunks.push_back(addressTab);
   chunks.push_back(nameTab);
   chunks.push_back(ordinalTab);
+  // link.exe puts the module name after the tables.
+  if (linkExe)
+    chunks.push_back(dllName);
   chunks.insert(chunks.end(), names.begin(), names.end());
   chunks.insert(chunks.end(), forwards.begin(), forwards.end());
 }

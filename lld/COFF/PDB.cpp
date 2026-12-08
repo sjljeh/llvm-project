@@ -1348,6 +1348,9 @@ void PDBLinker::addNamedStreams() {
 
 static codeview::CPUType toCodeViewMachine(COFF::MachineTypes machine) {
   switch (machine) {
+  case COFF::IMAGE_FILE_MACHINE_ALPHA:
+  case COFF::IMAGE_FILE_MACHINE_ALPHA64:
+    return codeview::CPUType::Alpha;
   case COFF::IMAGE_FILE_MACHINE_AMD64:
     return codeview::CPUType::X64;
   case COFF::IMAGE_FILE_MACHINE_ARM:
@@ -1362,6 +1365,14 @@ static codeview::CPUType toCodeViewMachine(COFF::MachineTypes machine) {
     return codeview::CPUType::ARMNT;
   case COFF::IMAGE_FILE_MACHINE_I386:
     return codeview::CPUType::Intel80386;
+  case COFF::IMAGE_FILE_MACHINE_POWERPC:
+    return codeview::CPUType::PPC601;
+  case COFF::IMAGE_FILE_MACHINE_R4000:
+    return codeview::CPUType::MIPS;
+  case COFF::IMAGE_FILE_MACHINE_RISCV32:
+    return codeview::CPUType::RISCV32;
+  case COFF::IMAGE_FILE_MACHINE_RISCV64:
+    return codeview::CPUType::RISCV64;
   default:
     llvm_unreachable("Unsupported CPU Type");
   }
@@ -1504,10 +1515,17 @@ static void addLinkerModuleSectionSymbol(pdb::DbiModuleDescriptorBuilder &mod,
   if (isMinGW)
     return;
 
-  // Output COFF groups for individual chunks of this section.
-  for (PartialSection *sec : os.contribSections) {
+  // Output COFF groups for individual chunks of this section, in address
+  // order as link.exe does.
+  std::vector<PartialSection *> groups;
+  for (PartialSection *sec : os.contribSections)
+    if (!sec->chunks.empty())
+      groups.push_back(sec);
+  llvm::stable_sort(groups, [](PartialSection *a, PartialSection *b) {
+    return a->chunks.front()->getRVA() < b->chunks.front()->getRVA();
+  });
+  for (PartialSection *sec : groups)
     addLinkerModuleCoffGroup(sec, mod, os);
-  }
 }
 
 // Add all import files as modules to the PDB.
@@ -1893,10 +1911,19 @@ static uint32_t getSecrelReloc(Triple::ArchType arch) {
     return COFF::IMAGE_REL_AMD64_SECREL;
   case Triple::x86:
     return COFF::IMAGE_REL_I386_SECREL;
+  case Triple::alpha:
+    return COFF::IMAGE_REL_ALPHA_SECREL;
+  case Triple::mipsel:
+    return COFF::IMAGE_REL_MIPS_SECREL;
+  case Triple::ppcle:
+    return COFF::IMAGE_REL_PPC_SECREL;
   case Triple::thumb:
     return COFF::IMAGE_REL_ARM_SECREL;
   case Triple::aarch64:
     return COFF::IMAGE_REL_ARM64_SECREL;
+  case Triple::riscv32:
+  case Triple::riscv64:
+    return COFF::IMAGE_REL_RISCV_SECREL;
   default:
     llvm_unreachable("unknown machine type");
   }

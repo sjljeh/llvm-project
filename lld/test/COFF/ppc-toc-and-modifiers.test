@@ -1,0 +1,105 @@
+# RUN: split-file %s %t.dir
+# RUN: yaml2obj %t.dir/toc.yaml -o %t.dir/toc.obj
+# RUN: lld-link /machine:ppc /entry:entry /subsystem:native /nodefaultlib \
+# RUN:   /out:%t.dir/toc.exe %t.dir/toc.obj
+# RUN: llvm-readobj --hex-dump=.text --hex-dump=.rdata --coff-basereloc %t.dir/toc.exe \
+# RUN:   | FileCheck %s --check-prefix=TOC
+# RUN: yaml2obj %t.dir/neg.yaml -o %t.dir/neg.obj
+# RUN: not lld-link /machine:ppc /entry:entry /subsystem:native /nodefaultlib \
+# RUN:   /out:%t.dir/neg-fail.exe %t.dir/neg.obj 2>&1 | FileCheck %s --check-prefix=NEG-ERR
+# RUN: lld-link /machine:ppc /entry:entry /subsystem:native /nodefaultlib \
+# RUN:   /fixed /out:%t.dir/neg.exe %t.dir/neg.obj
+# RUN: llvm-readobj --hex-dump=.text %t.dir/neg.exe | FileCheck %s --check-prefix=NEG-OK
+
+# TOCREL16 without TOCDEFN synthesizes a 4-byte TOC slot at .rdata+0 holding
+# VA(target) = 0x403000 with a HIGHLOW base reloc; displacement is -0x8000 (0x8000).
+# BRTAKEN on forward REL14 sets the y prediction bit (0x00200000); BRNTAKEN clears it.
+# TOC: Hex dump of section '.text':
+# TOC-NEXT: 0x00401000 00806280 0800a241 04008241 00000000
+# TOC: Hex dump of section '.rdata':
+# TOC-NEXT: 0x00402000 00304000
+# TOC:      BaseReloc [
+# TOC-NEXT:   Entry {
+# TOC-NEXT:     Type: HIGHLOW
+# TOC-NEXT:     Address: 0x2000
+
+# NEG-ERR: error: PowerPC NEG relocation against relocatable symbol requires /fixed
+
+# NEG on ADDR32 with /fixed writes -VA(target) = -0x00401004 = 0xffbfeffc.
+# NEG-OK: Hex dump of section '.text':
+# NEG-OK-NEXT: 0x00401000 fcefbfff
+
+#--- toc.yaml
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_POWERPC
+  Characteristics: []
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    # lwz r3,0(r2); beq +0 (pre-biased -4, BRTAKEN); beq+ +0 (pre-biased -8, BRNTAKEN); nop
+    SectionData:     00006280fcff8241f8ffa24100000000
+    Relocations:
+      - VirtualAddress:  0
+        SymbolName:      target
+        Type:            8 # IMAGE_REL_PPC_TOCREL16 (no TOCDEFN -> synthesize slot)
+      - VirtualAddress:  4
+        SymbolName:      fwd
+        Type:            519 # IMAGE_REL_PPC_REL14 | IMAGE_REL_PPC_BRTAKEN
+      - VirtualAddress:  8
+        SymbolName:      fwd
+        Type:            1031 # IMAGE_REL_PPC_REL14 | IMAGE_REL_PPC_BRNTAKEN
+  - Name:            .data
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE ]
+    Alignment:       4
+    SectionData:     78563412
+symbols:
+  - Name:            entry
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            fwd
+    Value:           12
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+  - Name:            target
+    Value:           0
+    SectionNumber:   2
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...
+
+#--- neg.yaml
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_POWERPC
+  Characteristics: []
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     0000000000000000
+    Relocations:
+      - VirtualAddress:  0
+        SymbolName:      target
+        Type:            258 # IMAGE_REL_PPC_ADDR32 | IMAGE_REL_PPC_NEG
+symbols:
+  - Name:            entry
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            target
+    Value:           4
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...

@@ -17,6 +17,7 @@
 #include "PDB.h"
 #include "SymbolTable.h"
 #include "Symbols.h"
+#include "Target.h"
 #include "lld/Common/ErrorHandler.h"
 #include "lld/Common/Memory.h"
 #include "lld/Common/Timer.h"
@@ -25,12 +26,15 @@
 #include "llvm/ADT/StringSet.h"
 #include "llvm/BinaryFormat/COFF.h"
 #include "llvm/DebugInfo/PDB/Native/RawTypes.h"
+#include "llvm/IR/Mangler.h"
 #include "llvm/MC/StringTableBuilder.h"
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/FileOutputBuffer.h"
 #include "llvm/Support/FormatAdapters.h"
 #include "llvm/Support/FormatVariadic.h"
+#include "llvm/Support/NTRISCWinEH.h"
 #include "llvm/Support/Parallel.h"
+#include "llvm/Support/RISCVWinEH.h"
 #include "llvm/Support/RandomNumberGenerator.h"
 #include "llvm/Support/TimeProfiler.h"
 #include "llvm/Support/xxhash.h"
@@ -75,6 +79,17 @@ static unsigned char dosProgram[] = {
   0x20, 0x72, 0x75, 0x6e, 0x20, 0x69, 0x6e, 0x20, 0x44, 0x4f, 0x53, 0x20,
   0x6d, 0x6f, 0x64, 0x65, 0x2e, 0x24, 0x00, 0x00
 };
+// The DOS program link.exe writes.
+static unsigned char dosProgramLinkExe[] = {
+  0x0e, 0x1f, 0xba, 0x0e, 0x00, 0xb4, 0x09, 0xcd, 0x21, 0xb8, 0x01, 0x4c,
+  0xcd, 0x21, 0x54, 0x68, 0x69, 0x73, 0x20, 0x70, 0x72, 0x6f, 0x67, 0x72,
+  0x61, 0x6d, 0x20, 0x63, 0x61, 0x6e, 0x6e, 0x6f, 0x74, 0x20, 0x62, 0x65,
+  0x20, 0x72, 0x75, 0x6e, 0x20, 0x69, 0x6e, 0x20, 0x44, 0x4f, 0x53, 0x20,
+  0x6d, 0x6f, 0x64, 0x65, 0x2e, 0x0d, 0x0d, 0x0a, 0x24, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00
+};
+static_assert(sizeof(dosProgramLinkExe) == 64, "");
+
 static_assert(sizeof(dosProgram) % 8 == 0,
               "DOSProgram size must be multiple of 8");
 static_assert((sizeof(dos_header) + sizeof(dosProgram)) % 8 == 0,
@@ -218,6 +233,134 @@ struct ChunkRange {
 };
 
 // The writer writes a SymbolTable result to a file.
+// An empty volatile metadata directory (IMAGE_VOLATILE_METADATA), as link.exe
+// emits for x86 and x64.
+class VolatileMetadataChunk : public NonSectionChunk {
+public:
+  VolatileMetadataChunk() { setAlignment(4); }
+  size_t getSize() const override { return 24; }
+  void writeTo(uint8_t *buf) const override {
+    memset(buf, 0, 24);
+    write32le(buf, 24);
+    write32le(buf + 4, 0x80008000);
+  }
+};
+
+// NTUW images on Alpha, MIPS and PowerPC
+// hold 8-byte .pdata entries. A 20-byte NT 4.0 entry from a legacy object is
+// embedded verbatim in an UNW_Legacy .xdata record, which an 8-byte entry
+// points to.
+class NTUWLegacyRecordsChunk : public NonSectionChunk {
+public:
+  NTUWLegacyRecordsChunk(COFFLinkerContext &ctx, SectionChunk *legacy)
+      : ctx(ctx), legacy(legacy) {
+    setAlignment(4);
+    for (const coff_relocation &rel : legacy->getRelocs()) {
+      if (ctx.target->isMetadataRelocation(rel) || !isAbsolute32(rel.Type))
+        continue;
+      relocMap.try_emplace(rel.VirtualAddress,
+                           legacy->file->getSymbol(rel.SymbolTableIndex));
+    }
+  }
+  static constexpr uint32_t recordSize =
+      NTRISCWinEH::UnwindHeaderSize + NTRISCWinEH::LegacyEntrySize;
+  size_t numEntries() const {
+    return legacy->getSize() / NTRISCWinEH::LegacyEntrySize;
+  }
+  size_t getSize() const override { return numEntries() * recordSize; }
+  MachineTypes getMachine() const override { return legacy->getMachine(); }
+
+  // The relocated value of the word at offset off of the legacy section, and
+  // whether it needs a base relocation.
+  std::pair<uint32_t, bool> field(uint32_t off) const {
+    ArrayRef<uint8_t> contents = legacy->getContents();
+    uint32_t value = read32le(contents.data() + off);
+    auto it = relocMap.find(off);
+    if (it != relocMap.end()) {
+      auto *d = dyn_cast_or_null<Defined>(it->second);
+      if (!d)
+        return {value, false};
+      if (auto *a = dyn_cast<DefinedAbsolute>(d))
+        return {uint32_t(a->getVA() + value), false};
+      return {uint32_t(ctx.config.imageBase + d->getRVA() + value), true};
+    }
+    return {value, false};
+  }
+
+  uint32_t beginRVA(size_t i) const {
+    return field(i * NTRISCWinEH::LegacyEntrySize).first - ctx.config.imageBase;
+  }
+
+  void writeTo(uint8_t *buf) const override {
+    for (size_t i = 0, e = numEntries(); i != e; ++i) {
+      uint8_t *p = buf + i * recordSize;
+      uint32_t base = i * NTRISCWinEH::LegacyEntrySize;
+      uint32_t words[5];
+      for (unsigned f = 0; f != 5; ++f)
+        words[f] = field(base + 4 * f).first;
+      memset(p, 0, recordSize);
+      write32le(p + 0, NTRISCWinEH::UnwindMagic);
+      write16le(p + 4, NTRISCWinEH::UnwindHeaderSize);
+      write32le(p + 8, recordSize);
+      write32le(p + 12, NTRISCWinEH::UNW_Legacy);
+      write32le(p + 16, words[4] - words[0]);
+      write16le(p + 30, NTRISCWinEH::STATE_Integer);
+      write32le(p + 32, words[1] - words[0]);
+      for (unsigned f = 0; f != 5; ++f)
+        write32le(p + NTRISCWinEH::UnwindHeaderSize + 4 * f, words[f]);
+    }
+  }
+
+  void getBaserels(std::vector<Baserel> *res) override {
+    for (size_t i = 0, e = numEntries(); i != e; ++i)
+      for (unsigned f = 0; f != 5; ++f)
+        if (field(i * NTRISCWinEH::LegacyEntrySize + 4 * f).second)
+          res->emplace_back(rva + i * recordSize +
+                                NTRISCWinEH::UnwindHeaderSize + 4 * f,
+                            getMachine());
+  }
+
+private:
+  bool isAbsolute32(uint16_t type) const {
+    switch (legacy->getMachine()) {
+    case IMAGE_FILE_MACHINE_ALPHA:
+      return type == IMAGE_REL_ALPHA_REFLONG;
+    case IMAGE_FILE_MACHINE_R4000:
+      return type == IMAGE_REL_MIPS_REFWORD;
+    case IMAGE_FILE_MACHINE_POWERPC:
+      return type == IMAGE_REL_PPC_ADDR32;
+    default:
+      return false;
+    }
+  }
+
+  COFFLinkerContext &ctx;
+  SectionChunk *legacy;
+  DenseMap<uint32_t, Symbol *> relocMap;
+};
+
+class NTUWLegacyPdataChunk : public NonSectionChunk {
+public:
+  explicit NTUWLegacyPdataChunk(NTUWLegacyRecordsChunk *records)
+      : records(records) {
+    setAlignment(4);
+  }
+  size_t getSize() const override {
+    return records->numEntries() * NTRISCWinEH::RuntimeFunctionSize;
+  }
+  MachineTypes getMachine() const override { return records->getMachine(); }
+  void writeTo(uint8_t *buf) const override {
+    for (size_t i = 0, e = records->numEntries(); i != e; ++i) {
+      write32le(buf + 8 * i, records->beginRVA(i));
+      write32le(buf + 8 * i + 4,
+                records->getRVA() + i * NTUWLegacyRecordsChunk::recordSize);
+    }
+  }
+
+private:
+  NTUWLegacyRecordsChunk *records;
+};
+
 class Writer {
 public:
   Writer(COFFLinkerContext &c)
@@ -236,6 +379,9 @@ private:
   StringRef getMergeDestination(StringRef fromSection, StringRef toSection);
   void mergeSection(const std::map<StringRef, StringRef>::value_type &p);
   void mergeSections();
+  void sortSectionsLikeLinkExe();
+
+  void sortSectionsByRank();
   void sortECChunks();
   void appendECImportTables();
   void removeUnusedSections();
@@ -243,11 +389,22 @@ private:
   void assignAddresses();
   bool isInRange(uint16_t relType, uint64_t s, uint64_t p, int margin,
                  MachineTypes machine);
-  std::pair<Defined *, bool> getThunk(DenseMap<uint64_t, Defined *> &lastThunks,
-                                      Defined *target, uint64_t p,
-                                      uint16_t type, int margin,
-                                      MachineTypes machine);
-  bool createThunks(OutputSection *os, int margin);
+  std::pair<Defined *, bool>
+  getThunk(DenseMap<std::pair<uint64_t, int64_t>, Defined *> &lastThunks,
+           Defined *target, int64_t addend, uint64_t p, uint16_t type,
+           int margin, MachineTypes machine);
+  bool createThunks(OutputSection *os, int margin, bool exact);
+  // Whether thunks are added like link.exe does: only for branches that are
+  // out of range, keeping the thunks of earlier passes (ARMNT).
+  bool useExactThunks() const { return ctx.config.machine == ARMNT; }
+  struct RangeThunk {
+    Defined *sym;
+    Defined *target;
+    int64_t addend;
+  };
+  // Thunks created so far, kept across passes with useExactThunks().
+  DenseMap<Chunk *, RangeThunk> rangeThunks;
+  DenseMap<std::pair<ObjFile *, Defined *>, uint32_t> rangeThunkSymtabIndices;
   bool verifyRanges(const std::vector<Chunk *> chunks);
   void createECCodeMap();
   void finalizeAddresses();
@@ -279,6 +436,7 @@ private:
   void sortSections();
   template <typename T>
   void sortExceptionTable(const ChunkRange &exceptionTable);
+  void sortRISCV64ExceptionTable(ChunkRange &exceptionTable);
   void sortExceptionTables();
   void sortCRTSectionChunks(std::vector<Chunk *> &chunks);
   void addSyntheticIdata();
@@ -289,6 +447,27 @@ private:
   void fixTlsAlignment(SymbolTable &symtab);
   PartialSection *createPartialSection(StringRef name, uint32_t outChars);
   PartialSection *findPartialSection(StringRef name, uint32_t outChars);
+  void addRdataGroupChunks(StringRef name, Chunk *c);
+  void addGroupChunk(OutputSection *sec, StringRef name, uint32_t chars,
+                     Chunk *c);
+  void addImportThunk(Chunk *c);
+  Chunk *nextGroupChunk(Chunk *c);
+  bool needsLinkExeGroupPadding();
+  bool hasCrossSectionBranch();
+
+  // link.exe starts every group at a 4-byte boundary in some ARM/ARM64 links
+  // (see needsLinkExeGroupPadding), including its empty .edata group, which
+  // edataPlaceholder stands in for.
+  bool groupPad4 = false;
+  Chunk *edataPlaceholder = nullptr;
+  Chunk *voltmdChunk = nullptr;
+  // Whether we made the export tables (in link.exe's layout).
+  bool syntheticEdata = false;
+  bool reportedExtent = false;
+  // The index of each input chunk in input order, computed on demand.
+  llvm::DenseMap<Chunk *, size_t> inputOrder;
+  // Empty chunks standing in for groups whose COMDATs were all discarded.
+  llvm::DenseSet<Chunk *> groupPlaceholders;
 
   std::optional<coff_symbol16> createSymbol(Defined *d);
   size_t addEntryToStringTable(StringRef str);
@@ -296,9 +475,18 @@ private:
   OutputSection *findSection(StringRef name);
   void addBaserels();
   void addBaserelBlocks(std::vector<Baserel> &v);
+  bool hasAbsolutePdata() const;
+  bool isNTRISCMachine() const;
+  void embedLegacyPdata();
+  // An Alpha, MIPS or PowerPC image whose exception directory holds NTUW
+  // entries.
+  bool ntuwImage = false;
+  void orderAbsolutePdata(OutputSection *sec, std::vector<Baserel> &v);
   void createDynamicRelocs();
 
   uint32_t getSizeOfInitializedData();
+  uint32_t getSizeOfUninitializedData();
+  uint32_t getSectionSizeForHeader(OutputSection *s);
 
   void prepareLoadConfig();
   template <typename T>
@@ -350,6 +538,9 @@ private:
   OutputSection *idataSec;
   OutputSection *edataSec;
   OutputSection *didatSec;
+  // With /guard:cf, link.exe puts the delay-load IAT in a .didat section of
+  // its own, so the delay-load helper can protect it.
+  OutputSection *delayIatSec = nullptr;
   OutputSection *a64xrmSec;
   OutputSection *rsrcSec;
   OutputSection *relocSec;
@@ -371,6 +562,10 @@ private:
 
   // x86_64 .pdata sections on ARM64EC/ARM64X targets.
   ChunkRange hybridPdata;
+
+  // Sorted order of .pdata entries that hold absolute addresses (new index to
+  // original index), fixed while base relocations are collected.
+  std::vector<uint32_t> pdataOrder;
 
   // CHPE metadata symbol on ARM64C target.
   DefinedRegular *chpeSym = nullptr;
@@ -442,8 +637,16 @@ void OutputSection::splitECChunks() {
 // of type relType at address P.
 bool Writer::isInRange(uint16_t relType, uint64_t s, uint64_t p, int margin,
                        MachineTypes machine) {
-  if (machine == ARMNT) {
-    int64_t diff = AbsoluteDifference(s, p + 4) + margin;
+  if (machine == IMAGE_FILE_MACHINE_ALPHA ||
+      machine == IMAGE_FILE_MACHINE_ALPHA64) {
+    if (relType != IMAGE_REL_ALPHA_BRADDR)
+      return true;
+    int64_t diff = static_cast<int64_t>(s) - static_cast<int64_t>(p + 4);
+    diff += diff < 0 ? -margin : margin;
+    return isInt<23>(diff);
+  } else if (machine == ARMNT) {
+    int64_t diff = static_cast<int64_t>(s) - static_cast<int64_t>(p + 4);
+    diff += diff < 0 ? -margin : margin;
     switch (relType) {
     case IMAGE_REL_ARM_BRANCH20T:
       return isInt<21>(diff);
@@ -465,6 +668,12 @@ bool Writer::isInRange(uint16_t relType, uint64_t s, uint64_t p, int margin,
     default:
       return true;
     }
+  } else if (machine == IMAGE_FILE_MACHINE_POWERPC) {
+    if ((relType & IMAGE_REL_PPC_TYPEMASK) != IMAGE_REL_PPC_REL24)
+      return true;
+    int64_t diff = static_cast<int64_t>(s) - static_cast<int64_t>(p);
+    diff += diff < 0 ? -margin : margin;
+    return isInt<26>(diff);
   } else {
     return true;
   }
@@ -473,23 +682,48 @@ bool Writer::isInRange(uint16_t relType, uint64_t s, uint64_t p, int margin,
 // Return the last thunk for the given target if it is in range,
 // or create a new one.
 std::pair<Defined *, bool>
-Writer::getThunk(DenseMap<uint64_t, Defined *> &lastThunks, Defined *target,
-                 uint64_t p, uint16_t type, int margin, MachineTypes machine) {
-  Defined *&lastThunk = lastThunks[target->getRVA()];
-  if (lastThunk && isInRange(type, lastThunk->getRVA(), p, margin, machine))
-    return {lastThunk, false};
-  Chunk *c;
-  switch (getMachineArchType(machine)) {
-  case Triple::thumb:
-    c = make<RangeExtensionThunkARM>(ctx, target);
-    break;
-  case Triple::aarch64:
-    c = make<RangeExtensionThunkARM64>(machine, target);
-    break;
-  default:
-    llvm_unreachable("Unexpected architecture");
+Writer::getThunk(DenseMap<std::pair<uint64_t, int64_t>, Defined *> &lastThunks,
+                 Defined *target, int64_t addend, uint64_t p, uint16_t type,
+                 int margin, MachineTypes machine) {
+  Defined *&lastThunk = lastThunks[{target->getRVA(), addend}];
+  if (lastThunk) {
+    uint64_t lastThunkRVA = lastThunk->getRVA();
+    if (machine == IMAGE_FILE_MACHINE_ALPHA ||
+        machine == IMAGE_FILE_MACHINE_ALPHA64 ||
+        machine == IMAGE_FILE_MACHINE_POWERPC || machine == ARMNT)
+      lastThunkRVA = static_cast<uint32_t>(lastThunkRVA + addend);
+    if (isInRange(type, lastThunkRVA, p, margin, machine))
+      return {lastThunk, false};
   }
-  Defined *d = make<DefinedSynthetic>("range_extension_thunk", c);
+  Chunk *c;
+  if (machine == IMAGE_FILE_MACHINE_ALPHA) {
+    c = make<RangeExtensionThunkAlpha>(ctx, target, addend);
+  } else if (machine == IMAGE_FILE_MACHINE_ALPHA64) {
+    c = make<RangeExtensionThunkAlpha64>(ctx, target, addend);
+  } else if (machine == IMAGE_FILE_MACHINE_POWERPC) {
+    c = make<RangeExtensionThunkPPC>(target, addend);
+  } else {
+    switch (getMachineArchType(machine)) {
+    case Triple::thumb:
+      c = make<RangeExtensionThunkARM>(ctx, target, addend);
+      break;
+    case Triple::aarch64:
+      c = make<RangeExtensionThunkARM64>(machine, target);
+      break;
+    default:
+      llvm_unreachable("Unexpected architecture");
+    }
+  }
+  // Alpha, PPC and ARM input branches carry their source addend in the
+  // instruction. Bias the synthetic symbol by -A so relocating the branch
+  // reaches the thunk itself; the thunk then jumps to the original S + A
+  // destination.
+  bool hasEncodedAddend = machine == IMAGE_FILE_MACHINE_ALPHA ||
+                          machine == IMAGE_FILE_MACHINE_ALPHA64 ||
+                          machine == IMAGE_FILE_MACHINE_POWERPC ||
+                          machine == ARMNT;
+  uint32_t symbolOffset = hasEncodedAddend ? uint32_t(-addend) : 0;
+  Defined *d = make<DefinedSynthetic>("range_extension_thunk", c, symbolOffset);
   lastThunk = d;
   return {d, true};
 }
@@ -505,15 +739,18 @@ Writer::getThunk(DenseMap<uint64_t, Defined *> &lastThunks, Defined *target,
 // After adding thunks, we verify that all relocations are in range (with
 // no extra margin requirements). If this failed, we restart (throwing away
 // the previously created thunks) and retry with a wider margin.
-bool Writer::createThunks(OutputSection *os, int margin) {
+bool Writer::createThunks(OutputSection *os, int margin, bool exact) {
   bool addressesChanged = false;
-  DenseMap<uint64_t, Defined *> lastThunks;
-  DenseMap<std::pair<ObjFile *, Defined *>, uint32_t> thunkSymtabIndices;
+  DenseMap<std::pair<uint64_t, int64_t>, Defined *> lastThunks;
+  DenseMap<std::pair<ObjFile *, Defined *>, uint32_t> localSymtabIndices;
+  auto &thunkSymtabIndices =
+      exact ? rangeThunkSymtabIndices : localSymtabIndices;
   size_t thunksSize = 0;
   // Append thunks without repeatedly shifting the remaining chunks.
   std::vector<Chunk *> newChunks;
   newChunks.reserve(os->chunks.size());
-  for (Chunk *c : os->chunks) {
+  for (size_t i = 0, e = os->chunks.size(); i != e; ++i) {
+    Chunk *c = os->chunks[i];
     newChunks.push_back(c);
     SectionChunk *sc = dyn_cast<SectionChunk>(c);
     if (!sc) {
@@ -526,6 +763,20 @@ bool Writer::createThunks(OutputSection *os, int margin) {
     }
     MachineTypes machine = sc->getMachine();
 
+    // link.exe shares a thunk only among the branches of the section it
+    // follows. Those include the thunks this section got in earlier passes,
+    // which follow it in os->chunks; this pass's thunks go to newChunks.
+    if (exact) {
+      lastThunks.clear();
+      for (size_t j = i + 1; j != os->chunks.size(); ++j) {
+        auto it = rangeThunks.find(os->chunks[j]);
+        if (it == rangeThunks.end())
+          break;
+        lastThunks[{it->second.target->getRVA(), it->second.addend}] =
+            it->second.sym;
+      }
+    }
+
     // Try to get a good enough estimate of where new thunks will be placed.
     // Offset this by the size of the new thunks added so far, to make the
     // estimate slightly better.
@@ -536,6 +787,15 @@ bool Writer::createThunks(OutputSection *os, int margin) {
         file->getCOFFObj()->getRelocations(sc->header);
     for (size_t j = 0, e = originalRelocs.size(); j < e; ++j) {
       const coff_relocation &rel = originalRelocs[j];
+      if ((machine == IMAGE_FILE_MACHINE_ALPHA ||
+           machine == IMAGE_FILE_MACHINE_ALPHA64) &&
+          rel.Type != IMAGE_REL_ALPHA_BRADDR)
+        continue;
+      if (machine == IMAGE_FILE_MACHINE_POWERPC) {
+        uint16_t type = rel.Type & IMAGE_REL_PPC_TYPEMASK;
+        if (type == IMAGE_REL_PPC_PAIR || type == IMAGE_REL_PPC_IMGLUE)
+          continue;
+      }
       Symbol *relocTarget = file->getSymbol(rel.SymbolTableIndex);
 
       // The estimate of the source address P should be pretty accurate,
@@ -547,8 +807,23 @@ bool Writer::createThunks(OutputSection *os, int margin) {
       Defined *sym = dyn_cast_or_null<Defined>(relocTarget);
       if (!sym)
         continue;
+      // Thumb branches to absolute symbols are diagnosed when relocating.
+      if (machine == ARMNT && isa<DefinedAbsolute>(sym))
+        continue;
 
-      uint64_t s = sym->getRVA();
+      int64_t addend = 0;
+      if ((machine == IMAGE_FILE_MACHINE_ALPHA ||
+           machine == IMAGE_FILE_MACHINE_ALPHA64) &&
+          rel.Type == IMAGE_REL_ALPHA_BRADDR)
+        addend = sc->getAlphaBranchAddend(rel);
+      else if (machine == IMAGE_FILE_MACHINE_POWERPC &&
+               (rel.Type & IMAGE_REL_PPC_TYPEMASK) == IMAGE_REL_PPC_REL24)
+        addend = sc->getPPCBranchAddend(rel);
+      else if (machine == ARMNT &&
+               rel.VirtualAddress + 4 <= sc->getContents().size())
+        addend = getARMBranchAddend(
+            rel.Type, sc->getContents().data() + rel.VirtualAddress);
+      uint64_t s = static_cast<uint32_t>(sym->getRVA() + addend);
 
       // A target in the relocation's own chunk needs no margin: thunks are
       // only inserted between chunks, so this distance cannot change.
@@ -563,9 +838,11 @@ bool Writer::createThunks(OutputSection *os, int margin) {
 
       // If the target isn't in range, hook it up to an existing or new thunk.
       auto [thunk, wasNew] =
-          getThunk(lastThunks, sym, p, rel.Type, margin, machine);
+          getThunk(lastThunks, sym, addend, p, rel.Type, margin, machine);
       if (wasNew) {
         Chunk *thunkChunk = thunk->getChunk();
+        if (exact)
+          rangeThunks[thunkChunk] = {thunk, sym, addend};
         thunkChunk->setRVA(
             thunkInsertionRVA); // Estimate of where it will be located.
         newChunks.push_back(thunkChunk);
@@ -672,14 +949,37 @@ bool Writer::verifyRanges(const std::vector<Chunk *> chunks) {
 
     ArrayRef<coff_relocation> relocs = sc->getRelocs();
     for (const coff_relocation &rel : relocs) {
+      if ((machine == IMAGE_FILE_MACHINE_ALPHA ||
+           machine == IMAGE_FILE_MACHINE_ALPHA64) &&
+          rel.Type != IMAGE_REL_ALPHA_BRADDR)
+        continue;
+      if (machine == IMAGE_FILE_MACHINE_POWERPC) {
+        uint16_t type = rel.Type & IMAGE_REL_PPC_TYPEMASK;
+        if (type == IMAGE_REL_PPC_PAIR || type == IMAGE_REL_PPC_IMGLUE)
+          continue;
+      }
       Symbol *relocTarget = sc->file->getSymbol(rel.SymbolTableIndex);
 
       Defined *sym = dyn_cast_or_null<Defined>(relocTarget);
       if (!sym)
         continue;
+      if (machine == ARMNT && isa<DefinedAbsolute>(sym))
+        continue;
 
       uint64_t p = sc->getRVA() + rel.VirtualAddress;
-      uint64_t s = sym->getRVA();
+      int64_t addend = 0;
+      if ((machine == IMAGE_FILE_MACHINE_ALPHA ||
+           machine == IMAGE_FILE_MACHINE_ALPHA64) &&
+          rel.Type == IMAGE_REL_ALPHA_BRADDR)
+        addend = sc->getAlphaBranchAddend(rel);
+      else if (machine == IMAGE_FILE_MACHINE_POWERPC &&
+               (rel.Type & IMAGE_REL_PPC_TYPEMASK) == IMAGE_REL_PPC_REL24)
+        addend = sc->getPPCBranchAddend(rel);
+      else if (machine == ARMNT &&
+               rel.VirtualAddress + 4 <= sc->getContents().size())
+        addend = getARMBranchAddend(
+            rel.Type, sc->getContents().data() + rel.VirtualAddress);
+      uint64_t s = static_cast<uint32_t>(sym->getRVA() + addend);
 
       if (!isInRange(rel.Type, s, p, 0, machine))
         return false;
@@ -691,17 +991,29 @@ bool Writer::verifyRanges(const std::vector<Chunk *> chunks) {
 // Assign addresses and add thunks if necessary.
 void Writer::finalizeAddresses() {
   assignAddresses();
-  if (ctx.config.machine != ARMNT && !isAnyArm64(ctx.config.machine))
+  if (ctx.config.machine != IMAGE_FILE_MACHINE_ALPHA &&
+      ctx.config.machine != IMAGE_FILE_MACHINE_ALPHA64 &&
+      ctx.config.machine != ARMNT && !isAnyArm64(ctx.config.machine) &&
+      ctx.config.machine != IMAGE_FILE_MACHINE_POWERPC)
     return;
 
+  // Base relocation blocks are laid out with the other sections and may grow
+  // as thunks are added; leave them out of the thunk count.
   size_t origNumChunks = 0;
   for (OutputSection *sec : ctx.outputSections) {
     sec->origChunks = sec->chunks;
-    origNumChunks += sec->chunks.size();
+    if (sec != relocSec)
+      origNumChunks += sec->chunks.size();
   }
 
   int pass = 0;
-  int margin = 1024 * 100;
+  // link.exe only adds thunks for branches that are out of range; when the
+  // added thunks push further branches out of range, it adds more. Elsewhere,
+  // thunks are added with a margin and the margin grows if that fails.
+  // If exact-mode thunks fail to converge within 5 passes, fall back to a
+  // growing nonzero margin.
+  bool exact = useExactThunks();
+  int margin = exact ? 0 : 1024 * 100;
   while (true) {
     llvm::TimeTraceScope timeScope2("Add thunks pass");
 
@@ -716,7 +1028,8 @@ void Writer::finalizeAddresses() {
           rangesOk = false;
           break;
         }
-        numChunks += sec->chunks.size();
+        if (sec != relocSec)
+          numChunks += sec->chunks.size();
       }
     }
     if (rangesOk) {
@@ -730,13 +1043,20 @@ void Writer::finalizeAddresses() {
       Fatal(ctx) << "adding thunks hasn't converged after " << pass
                  << " passes";
 
-    if (pass > 0) {
+    if (pass > 0 && (!exact || pass >= 5)) {
       // If the previous pass didn't work out, reset everything back to the
       // original conditions before retrying with a wider margin. This should
       // ideally never happen under real circumstances.
+      if (exact) {
+        exact = false;
+        rangeThunks.clear();
+        rangeThunkSymtabIndices.clear();
+        margin = 1024 * 100;
+      } else {
+        margin *= 2;
+      }
       for (OutputSection *sec : ctx.outputSections)
         sec->chunks = sec->origChunks;
-      margin *= 2;
     }
 
     // Try adding thunks everywhere where it is needed, with a margin
@@ -745,7 +1065,7 @@ void Writer::finalizeAddresses() {
     {
       llvm::TimeTraceScope timeScope3("Create thunks");
       for (OutputSection *sec : ctx.outputSections)
-        addressesChanged |= createThunks(sec, margin);
+        addressesChanged |= createThunks(sec, margin, exact);
     }
     // If the verification above thought we needed thunks, we should have
     // added some.
@@ -807,19 +1127,58 @@ void Writer::run() {
     if (ctx.config.machine == ARM64X)
       ctx.dynamicRelocs = make<DynamicRelocsChunk>();
     createImportTables();
+    ntuwImage = isNTRISCMachine() &&
+                llvm::any_of(ctx.objFileInstances,
+                             [](ObjFile *f) { return f->usesNTUW; });
+    ctx.ntuwImage = ntuwImage;
+    // An NT 4.0 loader reads the exception directory as 20-byte entries.
+    const Configuration &cfg = ctx.config;
+    if (ntuwImage && (cfg.majorSubsystemVersion < 5 || cfg.majorOSVersion < 5))
+      Warn(ctx) << "the image targets Windows NT "
+                << std::min(cfg.majorSubsystemVersion, cfg.majorOSVersion)
+                << ".x but holds NTUW unwind tables, which that system "
+                   "cannot read; build its objects for MSVC 12.0 or earlier "
+                   "(for example -target mipsel-pc-windows-msvc12.0)";
     createSections();
+    if (ntuwImage)
+      embedLegacyPdata();
     appendImportThunks();
     // Import thunks must be added before the Control Flow Guard tables are
     // added.
     createMiscChunks();
     createExportTable();
     mergeSections();
+    sortSectionsLikeLinkExe();
     sortECChunks();
     appendECImportTables();
     createDynamicRelocs();
     removeUnusedSections();
     layoutSections();
     finalizeAddresses();
+    if (ctx.config.machine == IMAGE_FILE_MACHINE_ALPHA ||
+        ctx.config.machine == IMAGE_FILE_MACHINE_ALPHA64) {
+      for (OutputSection *sec : ctx.outputSections) {
+        if (sec->name != ".sdata" || sec->getVirtualSize() == 0)
+          continue;
+        uint32_t start = sec->getRVA();
+        uint32_t end = start + sec->getVirtualSize();
+        if (!ctx.alphaGlobalPointerRVA) {
+          ctx.alphaSmallDataStartRVA = start;
+          ctx.alphaSmallDataEndRVA = end;
+          ctx.alphaGlobalPointerRVA = 0;
+        } else {
+          ctx.alphaSmallDataStartRVA =
+              std::min(ctx.alphaSmallDataStartRVA, start);
+          ctx.alphaSmallDataEndRVA = std::max(ctx.alphaSmallDataEndRVA, end);
+        }
+      }
+      if (ctx.alphaGlobalPointerRVA)
+        ctx.alphaGlobalPointerRVA =
+            ((uint64_t(ctx.alphaSmallDataStartRVA) +
+              ctx.alphaSmallDataEndRVA) /
+             2) &
+            ~uint64_t(7);
+    }
     removeEmptySections();
     assignOutputSectionIndices();
     setSectionPermissions();
@@ -930,6 +1289,53 @@ bool Writer::fixGnuImportChunks() {
   // be sorted into the same sections as our own synthesized .idata chunks.
   fixPartialSectionChars(".idata", rdata);
 
+  auto getImportDescriptorName = [](ObjFile *file, SectionChunk *chunk =
+                                                       nullptr) -> StringRef {
+    for (Symbol *sym : file->getSymbols()) {
+      if (!sym)
+        continue;
+      StringRef name = sym->getName();
+      if (!name.consume_front("__IMPORT_DESCRIPTOR_"))
+        continue;
+      if (chunk) {
+        auto *d = dyn_cast<DefinedRegular>(sym);
+        if (!d || d->getChunk() != chunk)
+          continue;
+      }
+      return name;
+    }
+    return StringRef();
+  };
+
+  auto isNullThunkObject = [](ObjFile *file) {
+    for (Symbol *sym : file->getSymbols()) {
+      if (!sym || !isa<Defined>(sym))
+        continue;
+      StringRef name = sym->getName();
+      if (name.starts_with("\x7f") && name.ends_with("_NULL_THUNK_DATA"))
+        return true;
+    }
+    return false;
+  };
+
+  auto getNullThunkDllName = [](ObjFile *file) -> StringRef {
+    for (Symbol *sym : file->getSymbols()) {
+      if (!sym || !isa<Defined>(sym))
+        continue;
+      StringRef name = sym->getName();
+      if (name.consume_front("\x7f") &&
+          name.consume_back("_NULL_THUNK_DATA"))
+        return name;
+    }
+    return StringRef();
+  };
+
+  auto getImportDllName = [&](ObjFile *file) -> StringRef {
+    if (StringRef name = getImportDescriptorName(file); !name.empty())
+      return name;
+    return getNullThunkDllName(file);
+  };
+
   bool hasIdata = false;
   // Sort all .idata$* chunks, grouping chunks from the same library,
   // with alphabetical ordering of the object files within a library.
@@ -940,6 +1346,7 @@ bool Writer::fixGnuImportChunks() {
 
     if (!pSec->chunks.empty())
       hasIdata = true;
+    bool isThunkList = pSec->name == ".idata$4" || pSec->name == ".idata$5";
     llvm::stable_sort(pSec->chunks, [&](Chunk *s, Chunk *t) {
       SectionChunk *sc1 = dyn_cast<SectionChunk>(s);
       SectionChunk *sc2 = dyn_cast<SectionChunk>(t);
@@ -948,6 +1355,20 @@ bool Writer::fixGnuImportChunks() {
         // S is not less than T.
         return sc1 != nullptr;
       }
+
+      if (isThunkList) {
+        StringRef dll1 = getImportDllName(sc1->file);
+        StringRef dll2 = getImportDllName(sc2->file);
+        if (!dll1.empty() && !dll2.empty()) {
+          if (dll1 != dll2)
+            return dll1 < dll2;
+          bool null1 = isNullThunkObject(sc1->file);
+          bool null2 = isNullThunkObject(sc2->file);
+          if (null1 != null2)
+            return !null1;
+        }
+      }
+
       // Make a string with "libraryname/objectfile" for sorting, achieving
       // both grouping by library and sorting of objects within a library,
       // at once.
@@ -957,6 +1378,59 @@ bool Writer::fixGnuImportChunks() {
           (sc2->file->parentName + "/" + sc2->file->getName()).str();
       return key1 < key2;
     });
+  }
+
+  DenseMap<StringRef, SectionChunk *> firstLookups;
+  DenseMap<StringRef, SectionChunk *> firstAddresses;
+
+  // Old COFF import libraries use descriptor relocations against section
+  // symbols named .idata$4/.idata$5. Retarget those local references to the
+  // first real thunk for the descriptor's DLL; the *_NULL_THUNK_DATA chunk is
+  // only the terminator and must not become the descriptor's table start.
+  for (auto it : partialSections) {
+    PartialSection *pSec = it.second;
+    DenseMap<StringRef, SectionChunk *> *firstChunk = nullptr;
+    if (pSec->name == ".idata$4")
+      firstChunk = &firstLookups;
+    else if (pSec->name == ".idata$5")
+      firstChunk = &firstAddresses;
+    else
+      continue;
+
+    for (Chunk *c : pSec->chunks) {
+      auto *sc = dyn_cast<SectionChunk>(c);
+      if (!sc || isNullThunkObject(sc->file))
+        continue;
+      StringRef dll = getImportDescriptorName(sc->file);
+      if (!dll.empty())
+        firstChunk->try_emplace(dll, sc);
+    }
+  }
+
+  auto retargetIdataSectionSymbol = [](SectionChunk *sc, StringRef name,
+                                       SectionChunk *target) {
+    for (Symbol *&sym : sc->file->getMutableSymbols())
+      if (sym && (isa<Undefined>(sym) || isa<DefinedCOFF>(sym)) &&
+          sym->getName() == name)
+        sym = make<DefinedSynthetic>(name, target);
+  };
+
+  for (auto it : partialSections) {
+    PartialSection *pSec = it.second;
+    if (pSec->name != ".idata$2")
+      continue;
+    for (Chunk *c : pSec->chunks) {
+      auto *sc = dyn_cast<SectionChunk>(c);
+      if (!sc)
+        continue;
+      StringRef dll = getImportDescriptorName(sc->file, sc);
+      if (dll.empty())
+        continue;
+      if (SectionChunk *lookup = firstLookups.lookup(dll))
+        retargetIdataSectionSymbol(sc, ".idata$4", lookup);
+      if (SectionChunk *address = firstAddresses.lookup(dll))
+        retargetIdataSectionSymbol(sc, ".idata$5", address);
+    }
   }
   return hasIdata;
 }
@@ -971,6 +1445,9 @@ void Writer::addSyntheticIdata() {
   // chunks from other linked in object files to be grouped together.
   // See Microsoft PE/COFF spec 5.4 for details.
   auto add = [&](StringRef n, std::vector<Chunk *> &v) {
+    // An empty group would show up as a zero-chunk COFF group in the PDB.
+    if (v.empty())
+      return;
     PartialSection *pSec = createPartialSection(n, rdata);
     pSec->chunks.insert(pSec->chunks.end(), v.begin(), v.end());
   };
@@ -990,8 +1467,24 @@ void Writer::addSyntheticIdata() {
 }
 
 void Writer::appendECImportTables() {
-  if (!isArm64EC(ctx.config.machine))
+  if (!isArm64EC(ctx.config.machine)) {
+    // link.exe places the IAT at the start of .rdata.
+    const uint32_t rdata = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+    PartialSection *iat = findPartialSection(".idata$5", rdata);
+    if (!ctx.config.linkExeLayout() || !iat || iat->chunks.empty())
+      return;
+    for (OutputSection *sec : ctx.outputSections) {
+      auto &chunks = sec->chunks;
+      auto first = llvm::find(chunks, iat->chunks.front());
+      if (first == chunks.end())
+        continue;
+      if (size_t(chunks.end() - first) >= iat->chunks.size() &&
+          std::equal(iat->chunks.begin(), iat->chunks.end(), first))
+        std::rotate(chunks.begin(), first, first + iat->chunks.size());
+      break;
+    }
     return;
+  }
 
   const uint32_t rdata = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
 
@@ -1092,7 +1585,9 @@ void Writer::calculateStubDependentSizes() {
   if (ctx.config.dosStub)
     dosStubSize = alignTo(ctx.config.dosStub->getBufferSize(), 8);
   else
-    dosStubSize = sizeof(dos_header) + sizeof(dosProgram);
+    dosStubSize = sizeof(dos_header) + (ctx.config.linkExeLayout()
+                                            ? sizeof(dosProgramLinkExe)
+                                            : sizeof(dosProgram));
 
   coffHeaderOffset = dosStubSize + sizeof(PEMagic);
   peHeaderOffset = coffHeaderOffset + sizeof(coff_file_header);
@@ -1149,11 +1644,23 @@ void Writer::createSections() {
     if (sc && !sc->live) {
       if (ctx.config.verbose)
         sc->printDiscardedMessage();
+      // link.exe lays out groups before discarding unreferenced COMDATs, so
+      // their alignment still applies to the group (even an empty one).
+      if (ctx.config.linkExeLayout() && sc->isCOMDAT() && !sc->isDWARF()) {
+        StringRef name = sc->getSectionName();
+        if (shouldStripSectionSuffix(sc, name, ctx.config.mingw))
+          name = name.split('$').first;
+        PartialSection *pSec =
+            createPartialSection(name, sc->getOutputCharacteristics());
+        pSec->discardedAlign =
+            std::max(pSec->discardedAlign, sc->getAlignment());
+      }
       continue;
     }
     if (auto *cc = dyn_cast<CommonChunk>(c)) {
       if (!cc->live)
         continue;
+      cc->hasData = cc->isAlphaSmallData();
     }
     StringRef name = c->getSectionName();
     if (shouldStripSectionSuffix(sc, name, ctx.config.mingw))
@@ -1162,9 +1669,49 @@ void Writer::createSections() {
     if (name.starts_with(".tls"))
       tlsAlignment = std::max(tlsAlignment, c->getAlignment());
 
-    PartialSection *pSec = createPartialSection(name,
-                                                c->getOutputCharacteristics());
+    uint32_t chars = c->getOutputCharacteristics();
+    // On x86, link.exe treats writable .CRT contributions as read-only (see
+    // below), so they share groups with the read-only ones, in input order.
+    if (ctx.config.linkExeLayout() && ctx.config.machine == I386 &&
+        getOutputSectionName(name, false) == ".CRT" &&
+        chars == (IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ |
+                  IMAGE_SCN_MEM_WRITE))
+      chars = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+    PartialSection *pSec = createPartialSection(name, chars);
     pSec->chunks.push_back(c);
+  }
+
+  // The same goes for the copies of COMDATs that lost to another copy.
+  if (ctx.config.linkExeLayout()) {
+    for (ObjFile *file : ctx.objFileInstances) {
+      for (const coff_section *hdr : file->discardedComdats) {
+        if (hdr->Characteristics &
+            (IMAGE_SCN_LNK_INFO | IMAGE_SCN_LNK_REMOVE))
+          continue;
+        Expected<StringRef> name = file->getCOFFObj()->getSectionName(hdr);
+        if (!name) {
+          consumeError(name.takeError());
+          continue;
+        }
+        if (name->starts_with(".debug"))
+          continue;
+        PartialSection *pSec = createPartialSection(
+            *name, hdr->Characteristics & (permMask | typeMask));
+        pSec->discardedAlign =
+            std::max(pSec->discardedAlign, hdr->getAlignment());
+      }
+    }
+  }
+
+  // link.exe emits an empty volatile metadata directory for x86 and x64. (When
+  // nothing else is in .rdata, link.exe leaves the last section out of the
+  // section count, which can drop .reloc from the image; lld counts it.)
+  if (ctx.config.linkExeLayout() && ctx.config.volatileMetadata &&
+      (ctx.config.machine == I386 || ctx.config.machine == AMD64) &&
+      !ctx.config.discardSection.contains(".rdata")) {
+    PartialSection *pSec = createPartialSection(".rdata$voltmd", data | r);
+    voltmdChunk = make<VolatileMetadataChunk>();
+    pSec->chunks.push_back(voltmdChunk);
   }
 
   fixPartialSectionChars(".rsrc", data | r);
@@ -1186,6 +1733,8 @@ void Writer::createSections() {
   for (auto thunk : ctx.symtab.sameAddressThunks)
     wowthkSec->addChunk(thunk);
 
+  groupPad4 = needsLinkExeGroupPadding();
+
   // Then create an OutputSection for each section.
   // '$' and all following characters in input section names are
   // discarded when determining output section. So, .text$foo
@@ -1199,8 +1748,10 @@ void Writer::createSections() {
       // In link.exe, there is a special case for the I386 target where .CRT
       // sections are treated as if they have output characteristics DATA | R if
       // their characteristics are DATA | R | W. This implements the same
-      // special case for all architectures.
-      outChars = data | r;
+      // special case for all architectures, except where we follow link.exe's
+      // layout (which keeps a writable .CRT writable on other targets).
+      if (!ctx.config.linkExeLayout() || ctx.config.machine == I386)
+        outChars = data | r;
 
       Log(ctx) << "Processing section " << pSec->name << " -> " << name;
 
@@ -1213,11 +1764,108 @@ void Writer::createSections() {
         (pSec->name == ".idata$5" || pSec->name == ".idata$9"))
       continue;
 
-    OutputSection *sec = createSection(name, outChars);
+    if (ctx.config.linkExeLayout() && pSec->chunks.empty() &&
+        pSec->discardedAlign > 1) {
+      auto *e = make<EmptyChunk>();
+      e->setAlignment(pSec->discardedAlign);
+      pSec->chunks.push_back(e);
+      groupPlaceholders.insert(e);
+    }
+    if (pSec->chunks.empty())
+      continue;
+
+    OutputSection *sec;
+    if (ctx.config.linkExeLayout() && name == ".didat" &&
+        !pSec->chunks.empty() && isa<SectionChunk>(pSec->chunks.front())) {
+      // link.exe merges only its own delay-load tables into .rdata; input
+      // .didat sections stay in a .didat section of their own.
+      sec = nullptr;
+      for (OutputSection *s : ctx.outputSections)
+        if (s != didatSec && s->name == ".didat" &&
+            s->header.Characteristics == outChars)
+          sec = s;
+      if (!sec) {
+        sec = make<OutputSection>(".didat", outChars);
+        ctx.outputSections.push_back(sec);
+      }
+    } else {
+      sec = createSection(name, outChars);
+    }
+    // link.exe aligns the start of each group of same-named input sections to
+    // the largest alignment in the group (and at least 4 in some ARM links).
+    if (ctx.config.linkExeLayout() && !pSec->chunks.empty()) {
+      uint32_t maxAlign = std::max(groupPad4 ? 4u : 1u, pSec->discardedAlign);
+      for (Chunk *c : pSec->chunks)
+        maxAlign = std::max(maxAlign, c->getAlignment());
+      Chunk *first = pSec->chunks.front();
+      if (first->getAlignment() < maxAlign)
+        first->setAlignment(maxAlign);
+    }
     for (Chunk *c : pSec->chunks)
       sec->addChunk(c);
 
     sec->addContributingPartialSection(pSec);
+  }
+
+  // Like link.exe (LNK4078), point out input sections of the same name that
+  // end up in different output sections because their attributes differ.
+  if (ctx.config.linkExeLayout()) {
+    StringMap<OutputSection *> seen;
+    for (OutputSection *sec : ctx.outputSections) {
+      if (sec->chunks.empty() || sec == didatSec)
+        continue;
+      auto [it, inserted] = seen.try_emplace(sec->name, sec);
+      if (!inserted && it->second->header.Characteristics !=
+                           sec->header.Characteristics)
+        Warn(ctx) << "multiple '" << sec->name
+                  << "' sections found with different attributes (0x"
+                  << llvm::utohexstr(sec->header.Characteristics, /*LowerCase=*/false)
+                  << ")";
+    }
+  }
+
+  // A section of nothing but discarded groups doesn't exist.
+  for (OutputSection *sec : ctx.outputSections)
+    if (!sec->chunks.empty() &&
+        llvm::all_of(sec->chunks,
+                     [&](Chunk *c) { return groupPlaceholders.contains(c); }))
+      sec->chunks.clear();
+
+  // link.exe merges its .edata group into .rdata right after the input
+  // groups (before the linker's own groups such as $voltmd and $zzzdbg). It
+  // is empty without exports, which only matters when groups are 4-aligned.
+  // createExportTable puts the export tables here.
+  bool exports = !ctx.symtab.exports.empty();
+  if (ctx.config.linkExeLayout() && !ctx.hybridSymtab &&
+      edataSec->chunks.empty() &&
+      (exports || (groupPad4 && !rdataSec->chunks.empty())) &&
+      llvm::any_of(ctx.config.merge,
+                   [](auto &p) {
+                     return p.first == ".edata" && p.second == ".rdata";
+                   }) &&
+      !ctx.config.merge.count(".rdata")) {
+    edataPlaceholder = make<EmptyChunk>();
+    edataPlaceholder->setAlignment(groupPad4 ? 4 : 1);
+    auto &chunks = rdataSec->chunks;
+    auto pos = chunks.end();
+    while (pos != chunks.begin() && *(pos - 1) == voltmdChunk)
+      --pos;
+    chunks.insert(pos, edataPlaceholder);
+  }
+
+  // When import library members were loaded but none of their imports
+  // survived, link.exe still lays out the (empty) .idata groups at the end of
+  // .rdata, so the section ends aligned like the import lookup table.
+  if (ctx.config.linkExeLayout() && !ctx.hybridSymtab && !hasIdata &&
+      !idata.deadImports.empty() && !rdataSec->chunks.empty() &&
+      llvm::any_of(ctx.config.merge,
+                   [](auto &p) {
+                     return p.first == ".idata" && p.second == ".rdata";
+                   }) &&
+      !ctx.config.merge.count(".rdata")) {
+    Chunk *pad = make<EmptyChunk>();
+    pad->setAlignment(ctx.config.wordsize);
+    rdataSec->chunks.push_back(pad);
   }
 
   if (ctx.hybridSymtab) {
@@ -1226,16 +1874,23 @@ void Writer::createSections() {
   }
 
   // Finally, move some output sections to the end.
+  sortSectionsByRank();
+}
+
+void Writer::sortSectionsByRank() {
   auto sectionOrder = [&](const OutputSection *s) {
     // Move DISCARDABLE (or non-memory-mapped) sections to the end of file
-    // because the loader cannot handle holes. Stripping can remove other
-    // discardable ones than .reloc, which is first of them (created early).
+    // because the loader cannot handle holes. Runtime sections must precede
+    // .reloc so their RVAs are assigned before base relocations are collected.
+    // Keep strippable debug sections after .reloc to avoid leaving holes.
     if (s->header.Characteristics & IMAGE_SCN_MEM_DISCARDABLE) {
+      if (s == relocSec)
+        return 3;
       // Move discardable sections named .debug_ to the end, after other
       // discardable sections. Stripping only removes the sections named
       // .debug_* - thus try to avoid leaving holes after stripping.
       if (s->name.starts_with(".debug_"))
-        return 3;
+        return 4;
       return 2;
     }
     // .rsrc should come at the end of the non-discardable sections because its
@@ -1264,9 +1919,64 @@ void Writer::createMiscChunks() {
 
   // Create thunks for locally-dllimported symbols.
   ctx.forEachSymtab([&](SymbolTable &symtab) {
+    if (symtab.machine == IMAGE_FILE_MACHINE_POWERPC) {
+      if (auto *toc = dyn_cast_or_null<DefinedSynthetic>(symtab.find(".toc"))) {
+        auto *tocChunk = make<PPCTocChunk>(ctx);
+        bool tocReferenced = false;
+        for (ObjFile *file : ctx.objFileInstances) {
+          for (Chunk *c : file->getChunks()) {
+            auto *sc = dyn_cast<SectionChunk>(c);
+            if (!sc || !sc->live)
+              continue;
+            for (const coff_relocation &rel : sc->getRelocs()) {
+              uint16_t type = rel.Type & IMAGE_REL_PPC_TYPEMASK;
+              if (type == IMAGE_REL_PPC_IMGLUE) {
+                if (Symbol *s = file->getSymbol(rel.SymbolTableIndex))
+                  ctx.ppcImglueInsts.try_emplace(s, rel.VirtualAddress);
+                continue;
+              }
+              if (ctx.target->isMetadataRelocation(rel))
+                continue;
+              Symbol *s = file->getSymbol(rel.SymbolTableIndex);
+              if (s == toc)
+                tocReferenced = true;
+              if ((type == IMAGE_REL_PPC_TOCREL16 ||
+                   type == IMAGE_REL_PPC_TOCREL14) &&
+                  !(rel.Type & IMAGE_REL_PPC_TOCDEFN)) {
+                if (auto *def = dyn_cast_or_null<Defined>(s)) {
+                  auto [it, inserted] = ctx.ppcTocOffsets.try_emplace(
+                      def, tocChunk->entries.size() * sizeof(uint32_t));
+                  if (inserted)
+                    tocChunk->entries.push_back(def);
+                }
+              }
+            }
+          }
+        }
+        bool rdataHasData = llvm::any_of(rdataSec->chunks, [](Chunk *c) {
+          return c->getSize() != 0;
+        });
+        if (tocReferenced && tocChunk->entries.empty() && !rdataHasData)
+          tocChunk->keepNonEmpty = true;
+        ctx.ppcTocChunk = tocChunk;
+        rdataSec->insertChunkAtStart(tocChunk);
+        // The NT PowerPC ABI uses r2 as a biased TOC anchor, allowing signed
+        // 16-bit offsets to address data before and after the anchor.
+        replaceSymbol<DefinedSynthetic>(toc, toc->getName(), tocChunk, 0x8000);
+      }
+    }
+
     if (!symtab.localImportChunks.empty()) {
-      for (Chunk *c : symtab.localImportChunks)
-        rdataSec->addChunk(c);
+      // link.exe places locally imported pointers at the start of .rdata
+      // (after the import address table).
+      if (config->linkExeLayout()) {
+        auto &chunks = rdataSec->chunks;
+        chunks.insert(chunks.begin(), symtab.localImportChunks.begin(),
+                      symtab.localImportChunks.end());
+      } else {
+        for (Chunk *c : symtab.localImportChunks)
+          rdataSec->addChunk(c);
+      }
     }
   });
 
@@ -1278,6 +1988,10 @@ void Writer::createMiscChunks() {
   } else {
     debugInfoSec = rdataSec;
   }
+  // link.exe puts the debug directory at the end of the plain .rdata group and
+  // the records it points to in .rdata$zzzdbg.
+  bool linkExeDebugGroups =
+      config->linkExeLayout() && debugInfoSec == rdataSec;
   if (config->buildIDHash != BuildIDHash::None || config->debug ||
       config->repro || config->cetCompat || config->cetCompatStrict ||
       config->cetCompatIpValidationRelaxed ||
@@ -1285,7 +1999,10 @@ void Writer::createMiscChunks() {
     debugDirectory =
         make<DebugDirectoryChunk>(ctx, debugRecords, config->repro);
     debugDirectory->setAlignment(4);
-    debugInfoSec->addChunk(debugDirectory);
+    if (linkExeDebugGroups)
+      addRdataGroupChunks(".rdata", debugDirectory);
+    else
+      debugInfoSec->addChunk(debugDirectory);
   }
 
   if (config->debug || config->buildIDHash != BuildIDHash::None) {
@@ -1327,7 +2044,10 @@ void Writer::createMiscChunks() {
   // Align and add each chunk referenced by the debug data directory.
   for (std::pair<COFF::DebugType, Chunk *> r : debugRecords) {
     r.second->setAlignment(4);
-    debugInfoSec->addChunk(r.second);
+    if (linkExeDebugGroups)
+      addRdataGroupChunks(".rdata$zzzdbg", r.second);
+    else
+      debugInfoSec->addChunk(r.second);
   }
 
   // Create SEH table. x86-only.
@@ -1339,7 +2059,10 @@ void Writer::createMiscChunks() {
 
   createECChunks();
 
-  if (config->autoImport)
+  // Runtime pseudo-relocation mode also owns the start and end marker
+  // symbols. Materialize an empty table when auto-import is disabled so the
+  // CRT receives valid in-image addresses instead of absolute zero symbols.
+  if (config->autoImport || config->pseudoRelocs)
     createRuntimePseudoRelocs();
 
   if (config->mingw) {
@@ -1358,8 +2081,13 @@ void Writer::createImportTables() {
   // the same order as in the command line. (That affects DLL
   // initialization order, and this ordering is MSVC-compatible.)
   for (ImportFile *file : ctx.importFileInstances) {
-    if (!file->live)
+    if (!file->live) {
+      if (ctx.config.linkExeLayout() && file->impSym &&
+          isa<DefinedImportData>(file->impSym) &&
+          !ctx.config.delayLoads.contains(StringRef(file->dllName).lower()))
+        idata.deadImports.push_back(cast<DefinedImportData>(file->impSym));
       continue;
+    }
 
     std::string dll = StringRef(file->dllName).lower();
     ctx.config.dllOrder.try_emplace(dll, ctx.config.dllOrder.size());
@@ -1379,12 +2107,25 @@ void Writer::createImportTables() {
   }
 }
 
+// link.exe puts import thunks at the end of the .text$mn group.
+void Writer::addImportThunk(Chunk *c) {
+  if (ctx.config.linkExeLayout() && !ctx.hybridSymtab)
+    addGroupChunk(textSec, ".text$mn",
+                  IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ,
+                  c);
+  else
+    textSec->addChunk(c);
+}
+
 void Writer::appendImportThunks() {
   if (ctx.importFileInstances.empty())
     return;
 
   llvm::TimeTraceScope timeScope("Import thunks");
-  for (ImportFile *file : ctx.importFileInstances) {
+  std::vector<ImportFile *> files = ctx.importFileInstances;
+  if (ctx.config.linkExeLayout() && !ctx.hybridSymtab)
+    sortImportsByFirstReference(ctx, files, [](ImportFile *f) { return f; });
+  for (ImportFile *file : files) {
     if (!file->live)
       continue;
 
@@ -1394,7 +2135,7 @@ void Writer::appendImportThunks() {
                    << " was replaced";
       auto *chunk = cast<DefinedImportThunk>(file->thunkSym)->getChunk();
       if (chunk->live)
-        textSec->addChunk(chunk);
+        addImportThunk(chunk);
     }
 
     if (file->auxThunkSym) {
@@ -1410,14 +2151,41 @@ void Writer::appendImportThunks() {
       textSec->addChunk(file->impchkThunk);
   }
 
+  // On ARM, link.exe creates its (word-aligned) import thunk group once an
+  // import library member is loaded, even if no thunk ends up in it.
+  if (ctx.config.linkExeLayout() && !ctx.hybridSymtab &&
+      ctx.config.machine == ARMNT &&
+      llvm::any_of(files, [&](ImportFile *f) {
+        return !ctx.config.delayLoads.contains(StringRef(f->dllName).lower());
+      })) {
+    Chunk *slot = make<EmptyChunk>();
+    slot->setAlignment(4);
+    addImportThunk(slot);
+  }
+
   if (!delayIdata.empty()) {
     delayIdata.create();
     for (Chunk *c : delayIdata.getChunks())
       didatSec->addChunk(c);
-    for (Chunk *c : delayIdata.getDataChunks())
-      dataSec->addChunk(c);
+    if (ctx.config.linkExeDelayLoadLayout()) {
+      // link.exe puts the delay-load IAT before the module handles, or with
+      // /guard:cf in its own writable .didat section.
+      if (ctx.config.guardCF != GuardCFLevel::Off) {
+        delayIatSec = make<OutputSection>(
+            ".didat", IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ |
+                          IMAGE_SCN_MEM_WRITE);
+        ctx.outputSections.push_back(delayIatSec);
+      }
+      for (Chunk *c : delayIdata.getAddresses())
+        (delayIatSec ? delayIatSec : dataSec)->addChunk(c);
+      for (Chunk *c : delayIdata.getModuleHandles())
+        dataSec->addChunk(c);
+    } else {
+      for (Chunk *c : delayIdata.getDataChunks())
+        dataSec->addChunk(c);
+    }
     for (Chunk *c : delayIdata.getCodeChunks())
-      textSec->addChunk(c);
+      addImportThunk(c);
     for (Chunk *c : delayIdata.getCodePData())
       pdataSec->addChunk(c);
     for (Chunk *c : delayIdata.getAuxIatCopy())
@@ -1461,8 +2229,19 @@ void Writer::createExportTable() {
     } else if (!symtab.exports.empty()) {
       std::vector<Chunk *> edataChunks;
       createEdataChunks(symtab, edataChunks);
-      for (Chunk *c : edataChunks)
-        edataSec->addChunk(c);
+      // link.exe starts the export directory on a 16-byte boundary.
+      if (ctx.config.linkExeLayout()) {
+        edataChunks.front()->setAlignment(16);
+        syntheticEdata = true;
+      }
+      if (edataPlaceholder) {
+        auto &chunks = rdataSec->chunks;
+        chunks.insert(llvm::find(chunks, edataPlaceholder) + 1,
+                      edataChunks.begin(), edataChunks.end());
+      } else {
+        for (Chunk *c : edataChunks)
+          edataSec->addChunk(c);
+      }
       symtab.edataStart = edataChunks.front();
       symtab.edataEnd = edataChunks.back();
     }
@@ -1481,9 +2260,9 @@ void Writer::removeUnusedSections() {
   auto isUnused = [this](OutputSection *s) {
     if (s == relocSec)
       return false; // This section is populated later.
-    // MergeChunks have zero size at this point, as their size is finalized
-    // later. Only remove sections that have no Chunks at all.
-    return s->chunks.empty();
+    return llvm::all_of(s->chunks, [](Chunk *c) {
+      return isa<SectionChunk>(c) && c->getSize() == 0 && !c->getEntryThunk();
+    });
   };
   llvm::erase_if(ctx.outputSections, isUnused);
 }
@@ -1533,6 +2312,14 @@ void Writer::assignOutputSectionIndices() {
     for (Chunk *c : os->chunks)
       c->setOutputSectionIdx(idx);
     ++idx;
+  }
+
+  // The merged TLS template keeps its own base for section-relative
+  // relocations, within the section it was merged into.
+  if (OutputSection *tls = ctx.tlsTemplateSection) {
+    OutputSection *host = ctx.getOutputSection(ctx.tlsTemplateStart);
+    tls->header.VirtualAddress = ctx.tlsTemplateStart->getRVA();
+    tls->sectionIndex = host ? host->sectionIndex : 0;
   }
 
   // Merge chunks are containers of chunks, so assign those an output section
@@ -1712,14 +2499,159 @@ void Writer::mergeSection(const std::map<StringRef, StringRef>::value_type &p) {
   StringRef toSection = getMergeDestination(p.first, p.second);
 
   OutputSection *from = findSection(p.first);
+  // Of several sections by that name (with different attributes), link.exe
+  // merges the one the input contributes to first.
+  if (ctx.config.linkExeLayout() && from && p.first != ".didat") {
+    if (inputOrder.empty())
+      for (Chunk *c : ctx.driver.getChunks())
+        inputOrder.try_emplace(c, inputOrder.size());
+    auto firstInput = [&](OutputSection *s) {
+      size_t first = SIZE_MAX;
+      for (Chunk *c : s->chunks) {
+        auto it = inputOrder.find(c);
+        if (it != inputOrder.end())
+          first = std::min(first, it->second);
+      }
+      return first;
+    };
+    size_t best = firstInput(from);
+    for (OutputSection *s : ctx.outputSections) {
+      if (s == from || s->name != p.first)
+        continue;
+      size_t f = firstInput(s);
+      if (f < best) {
+        best = f;
+        from = s;
+      }
+    }
+  }
   OutputSection *to = findSection(toSection);
   if (!from)
     return;
+  // link.exe moves only a writable .tls (the usual TLS template) into .rdata.
+  if (ctx.config.linkExeLayout() && p.first == ".tls" && p.second == ".rdata") {
+    if (!(from->header.Characteristics & IMAGE_SCN_MEM_WRITE))
+      return;
+    if (to && !from->chunks.empty()) {
+      ctx.mergedTlsChunks.insert(from->chunks.begin(), from->chunks.end());
+      ctx.tlsTemplateStart = from->chunks.front();
+      ctx.tlsTemplateSection =
+          make<OutputSection>(".tls", from->header.Characteristics);
+    }
+  }
   if (!to) {
     from->name = toSection;
     return;
   }
   to->merge(from);
+
+  // link.exe orders the contributions of a merged section by section name, as
+  // if they had the same name before the '$'. Only reorder sections that hold
+  // nothing but input sections. Merged .bss stays at the end, as in link.exe,
+  // so that its zeros take no space in the file.
+  if (!ctx.config.linkExeLayout())
+    return;
+  // The import and export tables and the zeros of .bss keep their own places;
+  // the other sections link.exe merges itself (.xdata, .00cfg) are sorted in
+  // by name like the rest.
+  if (llvm::is_contained({".bss", ".idata", ".didat", ".edata", ".tls"},
+                         p.first))
+    return;
+  // Chunks outside any group keep their place if they lead the section (like
+  // locally imported pointers) and otherwise follow the merged groups (like
+  // the .edata group link.exe merges in afterwards).
+  DenseSet<Chunk *> grouped;
+  for (PartialSection *ps : to->contribSections)
+    grouped.insert(ps->chunks.begin(), ps->chunks.end());
+  size_t present = llvm::count_if(
+      to->chunks, [&](Chunk *c) { return grouped.contains(c); });
+  if (present != grouped.size())
+    return;
+  std::vector<Chunk *> leading, trailing;
+  bool seenGroup = false;
+  for (Chunk *c : to->chunks) {
+    if (grouped.contains(c))
+      seenGroup = true;
+    else
+      (seenGroup ? trailing : leading).push_back(c);
+  }
+  // The import, delay import and export tables, which link.exe merges in last,
+  // follow the sorted groups in their own order.
+  auto key = [](const PartialSection *p) {
+    StringRef n = p->name;
+    bool tables = n.starts_with(".idata") || n.starts_with(".didat") ||
+                  n.starts_with(".edata");
+    return std::make_pair(tables, tables ? StringRef() : n);
+  };
+  llvm::stable_sort(to->contribSections,
+                    [&](const PartialSection *a, const PartialSection *b) {
+                      return key(a) < key(b);
+                    });
+  to->chunks = std::move(leading);
+  for (PartialSection *ps : to->contribSections)
+    to->chunks.insert(to->chunks.end(), ps->chunks.begin(), ps->chunks.end());
+  to->chunks.insert(to->chunks.end(), trailing.begin(), trailing.end());
+}
+
+// Order the sections as link.exe does: code, then uninitialized data, then
+// initialized data, each in the order the input first contributes to them
+// under the section's own name, except that .rdata and .data lead the
+// initialized data. Contributions merged in from other names (/merge) do not
+// move a section; a section made only of merged contributions follows the
+// others, in the order of those contributions. A section is code if any
+// contribution is code, otherwise uninitialized data if all contributions
+// are. Sections without input contributions come last.
+void Writer::sortSectionsLikeLinkExe() {
+  if (!ctx.config.linkExeLayout())
+    return;
+  DenseMap<Chunk *, size_t> inputOrder;
+  for (Chunk *c : ctx.driver.getChunks())
+    inputOrder.try_emplace(c, inputOrder.size());
+  using Key = std::tuple<int, int, size_t, size_t>;
+  DenseMap<OutputSection *, Key> keys;
+  for (OutputSection *sec : ctx.outputSections) {
+    size_t own = SIZE_MAX, first = SIZE_MAX;
+    bool anyCode = false, allBss = true;
+    for (Chunk *c : sec->chunks) {
+      auto it = inputOrder.find(c);
+      if (it == inputOrder.end())
+        continue;
+      first = std::min(first, it->second);
+      if (it->second < own &&
+          getOutputSectionName(c->getSectionName(), ctx.config.mingw) ==
+              sec->name)
+        own = it->second;
+      uint32_t ch = c->getOutputCharacteristics();
+      anyCode |= (ch & IMAGE_SCN_CNT_CODE) != 0;
+      allBss &= (ch & IMAGE_SCN_CNT_UNINITIALIZED_DATA) &&
+                !(ch & (IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_CNT_CODE));
+    }
+    if (first == SIZE_MAX) {
+      uint32_t ch = sec->header.Characteristics;
+      anyCode = ch & IMAGE_SCN_CNT_CODE;
+      allBss = (ch & IMAGE_SCN_CNT_UNINITIALIZED_DATA) &&
+               !(ch & IMAGE_SCN_CNT_INITIALIZED_DATA);
+    }
+    int category = anyCode ? 0 : allBss ? 1 : 2;
+    int lead = 4;
+    if (sec == rdataSec)
+      lead = 0;
+    else if (sec == dataSec)
+      lead = 1;
+    else if (sec == idataSec)
+      lead = 2;
+    else if (sec->name == ".didat" && sec != delayIatSec &&
+             (sec->header.Characteristics & IMAGE_SCN_MEM_WRITE))
+      lead = 3;
+    // .rdata and .data are initialized data even if they hold merged .bss.
+    if (lead != 4)
+      category = 2;
+    keys[sec] = Key(category, category == 2 ? lead : 4, own, first);
+  }
+  llvm::stable_sort(ctx.outputSections, [&](OutputSection *a, OutputSection *b) {
+    return keys[a] < keys[b];
+  });
+  sortSectionsByRank();
 }
 
 void Writer::mergeSections() {
@@ -1749,9 +2681,24 @@ void Writer::mergeSections() {
     }
   }
 
-  for (auto &p : ctx.config.merge) {
-    if (p.first != ".bss")
+  // link.exe applies the /merge options before its own default merges.
+  for (int pass = 0; pass < 2; ++pass) {
+    for (auto &p : ctx.config.merge) {
+      if (p.first == ".bss")
+        continue;
+      bool user = ctx.config.userMerges.contains(p.first);
+      if (ctx.config.linkExeLayout() ? user != (pass == 0) : pass == 1)
+        continue;
+      // When .rdata itself is merged elsewhere, link.exe keeps the import
+      // tables in their own .idata section.
+      if (ctx.config.linkExeLayout() && p.first == ".idata" &&
+          p.second == ".rdata") {
+        auto it = ctx.config.merge.find(".rdata");
+        if (it != ctx.config.merge.end() && it->second != ".rdata")
+          continue;
+      }
       mergeSection(p);
+    }
   }
 
   // Because .bss contains all zeros, it should be merged at the end of
@@ -1764,9 +2711,13 @@ void Writer::mergeSections() {
     // Don't merge .bss into a shared section. MSVC link.exe keeps .bss
     // separate when the target has IMAGE_SCN_MEM_SHARED, preventing unexpected
     // sharing across processes.
+    OutputSection *target = findSection(toSection);
+    uint32_t permissions =
+        target ? target->getPermissions() : bssSec->getPermissions();
     auto secIt = ctx.config.section.find(toSection);
-    if (secIt == ctx.config.section.end() ||
-        !(secIt->second & IMAGE_SCN_MEM_SHARED))
+    if (secIt != ctx.config.section.end())
+      permissions = secIt->second.apply(permissions);
+    if (!(permissions & IMAGE_SCN_MEM_SHARED))
       mergeSection({it->first, toSection});
   }
 }
@@ -1858,6 +2809,17 @@ void Writer::assignAddresses() {
     fileSize += alignTo(rawSize, config->fileAlign);
   }
   sizeOfImage = alignTo(rva, config->align);
+  // A 32-bit image must end below 2GB, or 4GB if large address aware
+  // (link.exe: LNK1249).
+  if (!config->is64() && config->linkExeLayout() && !reportedExtent &&
+      config->imageBase + sizeOfImage >=
+          (config->largeAddressAware ? 0x100000000ull : 0x80000000ull))
+  {
+    reportedExtent = true;
+    Err(ctx) << "image exceeds maximum extent with base address 0x"
+             << Twine::utohexstr(config->imageBase) << " and size 0x"
+             << Twine::utohexstr(sizeOfImage);
+  }
 
   // Assign addresses to sections in MergeChunks.
   for (MergeChunk *mc : ctx.mergeChunkInstances)
@@ -1897,8 +2859,18 @@ template <typename PEHeaderTy> void Writer::writeHeader() {
     dos->AddressOfRelocationTable = sizeof(dos_header);
     dos->AddressOfNewExeHeader = dosStubSize;
 
-    memcpy(buf, dosProgram, sizeof(dosProgram));
-    buf += sizeof(dosProgram);
+    if (config->linkExeLayout()) {
+      // The header values link.exe writes.
+      dos->UsedBytesInTheLastPage = 0x90;
+      dos->FileSizeInPages = 3;
+      dos->MaximumExtraParagraphs = 0xffff;
+      dos->InitialSP = 0xb8;
+      memcpy(buf, dosProgramLinkExe, sizeof(dosProgramLinkExe));
+      buf += sizeof(dosProgramLinkExe);
+    } else {
+      memcpy(buf, dosProgram, sizeof(dosProgram));
+      buf += sizeof(dosProgram);
+    }
   }
 
   // Make sure DOS stub is aligned to 8 bytes at this point
@@ -1963,10 +2935,10 @@ template <typename PEHeaderTy> void Writer::writeHeader() {
   pe->SizeOfHeaders = sizeOfHeaders;
   if (!config->noEntry) {
     Defined *entry = cast<Defined>(symtab.entry);
-    pe->AddressOfEntryPoint = entry->getRVA();
-    // Pointer to thumb code must have the LSB set, so adjust it.
-    if (config->machine == ARMNT)
-      pe->AddressOfEntryPoint |= 1;
+    // An entry point in Thumb code must have the LSB set.
+    pe->AddressOfEntryPoint = config->machine == ARMNT
+                                  ? getARMTargetRVA(entry)
+                                  : entry->getRVA();
   }
   pe->SizeOfStackReserve = config->stackReserve;
   pe->SizeOfStackCommit = config->stackCommit;
@@ -1995,11 +2967,29 @@ template <typename PEHeaderTy> void Writer::writeHeader() {
   if (config->terminalServerAware)
     pe->DLLCharacteristics |= IMAGE_DLL_CHARACTERISTICS_TERMINAL_SERVER_AWARE;
   pe->NumberOfRvaAndSize = numberOfDataDirectory;
-  if (textSec->getVirtualSize()) {
-    pe->BaseOfCode = textSec->getRVA();
-    pe->SizeOfCode = textSec->getRawSize();
+  // Like link.exe, SizeOfCode covers every code section, BaseOfCode is the
+  // first of them and the PE32 BaseOfData is the first section after code
+  // (or the end of the image if there is none).
+  for (OutputSection *sec : ctx.outputSections) {
+    if (!(sec->header.Characteristics & IMAGE_SCN_CNT_CODE) ||
+        !sec->getVirtualSize())
+      continue;
+    if (!pe->BaseOfCode)
+      pe->BaseOfCode = sec->getRVA();
+    pe->SizeOfCode += getSectionSizeForHeader(sec);
+  }
+  if constexpr (std::is_same_v<PEHeaderTy, pe32_header>) {
+    pe->BaseOfData = sizeOfImage;
+    for (OutputSection *sec : ctx.outputSections) {
+      if (!(sec->header.Characteristics & IMAGE_SCN_CNT_CODE) &&
+          sec->getVirtualSize()) {
+        pe->BaseOfData = sec->getRVA();
+        break;
+      }
+    }
   }
   pe->SizeOfInitializedData = getSizeOfInitializedData();
+  pe->SizeOfUninitializedData = getSizeOfUninitializedData();
 
   // Write data directory
   assert(!ctx.config.is64() ||
@@ -2012,6 +3002,12 @@ template <typename PEHeaderTy> void Writer::writeHeader() {
     dir[EXPORT_TABLE].Size = symtab.edataEnd->getRVA() +
                              symtab.edataEnd->getSize() -
                              symtab.edataStart->getRVA();
+    // link.exe gives the size of the .edata group it makes, which runs up to
+    // the start of the next group.
+    if (syntheticEdata) {
+      if (Chunk *next = nextGroupChunk(symtab.edataEnd))
+        dir[EXPORT_TABLE].Size = next->getRVA() - symtab.edataStart->getRVA();
+    }
   }
   if (importTableStart) {
     dir[IMPORT_TABLE].RelativeVirtualAddress = importTableStart->getRVA();
@@ -2020,6 +3016,15 @@ template <typename PEHeaderTy> void Writer::writeHeader() {
   if (iatStart) {
     dir[IAT].RelativeVirtualAddress = iatStart->getRVA();
     dir[IAT].Size = iatSize;
+    // link.exe gives the size of the IAT group, which runs up to the start of
+    // the next group.
+    if (config->linkExeLayout() && !isArm64EC(config->machine)) {
+      if (PartialSection *ia = findPartialSection(
+              ".idata$5", IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ)) {
+        if (Chunk *next = nextGroupChunk(ia->chunks.back()))
+          dir[IAT].Size = next->getRVA() - iatStart->getRVA();
+      }
+    }
   }
   if (rsrcSec->getVirtualSize()) {
     dir[RESOURCE_TABLE].RelativeVirtualAddress = rsrcSec->getRVA();
@@ -2042,6 +3047,8 @@ template <typename PEHeaderTy> void Writer::writeHeader() {
     dir[BASE_RELOCATION_TABLE].RelativeVirtualAddress = relocSec->getRVA();
     dir[BASE_RELOCATION_TABLE].Size = relocSize;
   }
+  if (ctx.alphaGlobalPointerRVA)
+    dir[GLOBAL_PTR].RelativeVirtualAddress = *ctx.alphaGlobalPointerRVA;
   if (Symbol *sym = symtab.findUnderscore("_tls_used")) {
     if (Defined *b = dyn_cast<Defined>(sym)) {
       dir[TLS_TABLE].RelativeVirtualAddress = b->getRVA();
@@ -2058,6 +3065,11 @@ template <typename PEHeaderTy> void Writer::writeHeader() {
     dir[LOAD_CONFIG_TABLE].RelativeVirtualAddress =
         symtab.loadConfigSym->getRVA();
     dir[LOAD_CONFIG_TABLE].Size = symtab.loadConfigSize;
+    // For older loaders, link.exe gives the x86 load configuration's size as
+    // 64; current ones read the structure's own Size field.
+    if (config->machine == I386 && config->linkExeLayout() &&
+        symtab.loadConfigSize > 64)
+      dir[LOAD_CONFIG_TABLE].Size = 64;
   }
   if (!delayIdata.empty()) {
     dir[DELAY_IMPORT_DESCRIPTOR].RelativeVirtualAddress =
@@ -2194,6 +3206,8 @@ void Writer::markSymbolsWithRelocations(ObjFile *file,
       continue;
 
     for (const coff_relocation &reloc : sc->getRelocs()) {
+      if (ctx.target->isMetadataRelocation(reloc))
+        continue;
       if (ctx.config.machine == I386 &&
           reloc.Type == COFF::IMAGE_REL_I386_REL32)
         // Ignore relative relocations on x86. On x86_64 they can't be ignored
@@ -2263,6 +3277,35 @@ void Writer::createGuardCFTables() {
       maybeAddAddressTakenFunction(addressTakenSyms, e.sym);
   });
 
+  // On ARM64EC, link.exe also lists the x64 entry thunks of the entry point
+  // and exports, and the import check thunks and their exit thunks, which
+  // may be called indirectly.
+  if (ctx.hybridSymtab) {
+    SymbolTable &ecSymtab = ctx.symtab;
+    auto addExpThunk = [&](Symbol *s) {
+      if (!s)
+        return;
+      StringRef name = s->getName();
+      std::optional<std::string> mangled =
+          getArm64ECMangledFunctionName(name);
+      Symbol *thunk = ecSymtab.find(
+          "EXP+" + (mangled ? StringRef(*mangled) : name).str());
+      if (auto *d = dyn_cast_or_null<Defined>(thunk))
+        addSymbolToRVASet(addressTakenSyms, d);
+    };
+    addExpThunk(ecSymtab.entry);
+    for (Export &e : ecSymtab.exports)
+      if (!e.data)
+        addExpThunk(e.sym);
+    for (ImportFile *file : ctx.importFileInstances)
+      if (file->live && file->impchkThunk) {
+        addressTakenSyms.insert({file->impchkThunk, 0});
+        if (auto *exitThunk =
+                dyn_cast_or_null<Defined>(file->impchkThunk->exitThunk))
+          addSymbolToRVASet(addressTakenSyms, exitThunk);
+      }
+  }
+
   // For each entry in the .giats table, check if it has a corresponding load
   // thunk (e.g. because the DLL that defines it will be delay-loaded) and, if
   // so, add the load thunk to the address taken (.gfids) table.
@@ -2303,6 +3346,11 @@ void Writer::createGuardCFTables() {
     guardFlags |= uint32_t(GuardFlags::CF_LONGJUMP_TABLE_PRESENT);
   if (config->guardCF & GuardCFLevel::EHCont)
     guardFlags |= uint32_t(GuardFlags::EH_CONTINUATION_TABLE_PRESENT);
+  // Like link.exe, let the delay-load helper protect the delay-load IAT,
+  // which is in a section of its own (see appendImportThunks).
+  if (config->linkExeDelayLoadLayout())
+    guardFlags |= uint32_t(GuardFlags::PROTECT_DELAYLOAD_IAT) |
+                  uint32_t(GuardFlags::DELAYLOAD_IAT_IN_ITS_OWN_SECTION);
   ctx.forEachSymtab([guardFlags](SymbolTable &symtab) {
     Symbol *flagSym = symtab.findUnderscore("__guard_flags");
     cast<DefinedAbsolute>(flagSym)->setVA(guardFlags);
@@ -2561,10 +3609,10 @@ void Writer::setSectionPermissions() {
   llvm::TimeTraceScope timeScope("Sections permissions");
   for (auto &p : ctx.config.section) {
     StringRef name = p.first;
-    uint32_t perm = p.second;
+    const auto &perm = p.second;
     for (OutputSection *sec : ctx.outputSections)
       if (sec->name == name)
-        sec->setPermissions(perm);
+        sec->setPermissions(perm.apply(sec->getPermissions()));
   }
 }
 
@@ -2664,25 +3712,66 @@ void Writer::writeSections() {
   uint8_t *buf = buffer->getBufferStart();
   for (OutputSection *sec : ctx.outputSections) {
     uint8_t *secBuf = buf + sec->getFileOff();
-    // Fill gaps between functions in .text with INT3 instructions
-    // instead of leaving as NUL bytes (which can be interpreted as
-    // ADD instructions). Only fill the gaps between chunks. Most
-    // chunks overwrite it anyway, but uninitialized data chunks
-    // merged into a code section don't.
-    if ((sec->header.Characteristics & IMAGE_SCN_CNT_CODE) &&
+    // link.exe fills the padding after a code contribution with int3, in any
+    // section, and other padding (including the file alignment padding at
+    // the end of a section) with zeros.
+    if (ctx.config.linkExeLayout() &&
         (ctx.config.machine == AMD64 || ctx.config.machine == I386)) {
+      uint32_t rawSize = sec->getRawSize();
+      Chunk *prev = nullptr;
+      uint32_t prevEnd = 0;
+      for (Chunk *c : sec->chunks) {
+        uint32_t off = c->getRVA() - sec->getRVA();
+        if (off >= rawSize)
+          break;
+        // Only padding between two contributions is filled; padding before
+        // empty groups at the end of the section stays zero.
+        // /functionpadmin's padding before a function is always int3.
+        bool hotPatchPad = ctx.config.functionPadMin &&
+                           sec->isCodeSection() && c->isHotPatchable();
+        if (off > prevEnd && c->getSize() &&
+            (hotPatchPad ||
+             (prev && (prev->getOutputCharacteristics() &
+                       (IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE)))))
+          memset(secBuf + prevEnd, 0xCC, off - prevEnd);
+        if (c->getSize()) {
+          prev = c;
+          prevEnd = std::min(off + static_cast<uint32_t>(c->getSize()), rawSize);
+        }
+      }
+    } else if ((sec->header.Characteristics & IMAGE_SCN_CNT_CODE) &&
+        (ctx.config.machine == AMD64 || ctx.config.machine == I386 ||
+         ctx.config.machine == ALPHA ||
+         ctx.config.machine == IMAGE_FILE_MACHINE_ALPHA64)) {
       uint32_t prevEnd = 0;
       uint32_t rawSize = sec->getRawSize();
+      auto fillCodeGap = [&](uint32_t begin, uint32_t end) {
+        if (ctx.config.machine == ALPHA ||
+            ctx.config.machine == IMAGE_FILE_MACHINE_ALPHA64) {
+          uint32_t aligned = alignTo(begin, 4);
+          if (aligned > begin)
+            memset(secBuf + begin, 0, std::min(aligned, end) - begin);
+          for (uint32_t i = aligned; i + 4 <= end; i += 4)
+            write32le(secBuf + i, 0x2ffe0000);
+          if (aligned < end) {
+            uint32_t tail = end - (end - aligned) % 4;
+            if (tail < end)
+              memset(secBuf + tail, 0, end - tail);
+          }
+          return;
+        }
+        memset(secBuf + begin, 0xCC, end - begin);
+      };
       for (Chunk *c : sec->chunks) {
         uint32_t off = c->getRVA() - sec->getRVA();
         // Chunks without data (e.g., .bss) have virtual addresses beyond
         // rawSize; stop filling when we reach the end of raw data.
         if (off >= rawSize)
           break;
-        memset(secBuf + prevEnd, 0xCC, off - prevEnd);
+        fillCodeGap(prevEnd, off);
         prevEnd = std::min(off + static_cast<uint32_t>(c->getSize()), rawSize);
       }
-      memset(secBuf + prevEnd, 0xCC, rawSize - prevEnd);
+      fillCodeGap(prevEnd, rawSize);
     }
 
     parallelForEach(sec->chunks, [&](Chunk *c) {
@@ -2810,6 +3899,81 @@ void Writer::sortExceptionTable(const ChunkRange &exceptionTable) {
   ctx.pdataSortMaps.push_back(std::move(map));
 }
 
+void Writer::sortRISCV64ExceptionTable(ChunkRange &exceptionTable) {
+  struct EntryRISCV64 {
+    ulittle32_t begin, end, unwind;
+  };
+
+  sortExceptionTable<EntryRISCV64>(exceptionTable);
+  if (!exceptionTable.first)
+    return;
+
+  auto bufAddr = [&](Chunk *c) {
+    OutputSection *os = ctx.getOutputSection(c);
+    return buffer->getBufferStart() + os->getFileOff() + c->getRVA() -
+           os->getRVA();
+  };
+  auto findSection = [&](uint32_t rva) -> OutputSection * {
+    for (OutputSection *sec : ctx.outputSections)
+      if (rva >= sec->getRVA() &&
+          uint64_t(rva) < uint64_t(sec->getRVA()) + sec->getVirtualSize())
+        return sec;
+    return nullptr;
+  };
+
+  uint8_t *begin = bufAddr(exceptionTable.first);
+  uint8_t *end = bufAddr(exceptionTable.last) + exceptionTable.last->getSize();
+  ArrayRef<EntryRISCV64> entries(reinterpret_cast<EntryRISCV64 *>(begin), reinterpret_cast<EntryRISCV64 *>(end));
+  uint32_t previousEnd = 0;
+  for (size_t i = 0; i != entries.size(); ++i) {
+    uint32_t functionBegin = entries[i].begin;
+    uint32_t functionEnd = entries[i].end;
+    uint32_t unwind = entries[i].unwind;
+    auto fail = [&](const Twine &message) {
+      Fatal(ctx) << "invalid RISC-V64 .pdata record " << i << ": "
+                 << message;
+    };
+
+    if ((functionBegin | functionEnd) & 1)
+      fail("function range is not two-byte aligned");
+    if (functionBegin >= functionEnd)
+      fail("function range is empty or reversed");
+    if (i && functionBegin < previousEnd)
+      fail("function range overlaps the previous record");
+    if (unwind & 3)
+      fail("unwind-data RVA is not four-byte aligned");
+
+    OutputSection *beginSection = findSection(functionBegin);
+    OutputSection *endSection = findSection(functionEnd - 1);
+    if (!beginSection || beginSection != endSection ||
+        !beginSection->isCodeSection())
+      fail("function range is outside one executable code section");
+
+    OutputSection *unwindSection = findSection(unwind);
+    if (!unwindSection ||
+        uint64_t(unwind) + RISCVWinEH::UnwindHeaderSize >
+            uint64_t(unwindSection->getRVA()) + unwindSection->getRawSize())
+      fail("unwind-data RVA is outside initialized image data");
+    uint32_t unwindPermissions = unwindSection->getPermissions();
+    if (!(unwindPermissions & IMAGE_SCN_MEM_READ) ||
+        (unwindPermissions & IMAGE_SCN_MEM_WRITE))
+      fail("unwind data is not in a read-only section");
+
+    uint64_t unwindOff = uint64_t(unwind) - unwindSection->getRVA();
+    ArrayRef<uint8_t> unwindData(
+        buffer->getBufferStart() + unwindSection->getFileOff() + unwindOff,
+        unwindSection->getRawSize() - unwindOff);
+    if (Expected<RISCVWinEH::DecodedUnwindInfo> decoded =
+            RISCVWinEH::decodeUnwindInfo(unwindData,
+                                         functionEnd - functionBegin,
+                                         /*Relocatable=*/false);
+        !decoded)
+      fail(toString(decoded.takeError()));
+
+    previousEnd = functionEnd;
+  }
+}
+
 // Sort .pdata section contents according to PE/COFF spec 5.5.
 void Writer::sortExceptionTables() {
   llvm::TimeTraceScope timeScope("Sort exception table");
@@ -2820,10 +3984,58 @@ void Writer::sortExceptionTables() {
   struct EntryArm {
     ulittle32_t begin, unwind;
   };
+  struct EntryRISC {
+    ulittle32_t begin, end, exceptionHandler, handlerData, prologEnd;
+  };
+  struct EntryAlpha64 {
+    ulittle64_t begin, end, exceptionHandler, handlerData, prologEnd;
+  };
 
   switch (ctx.config.machine) {
   case AMD64:
     sortExceptionTable<EntryX64>(pdata);
+    break;
+  case IMAGE_FILE_MACHINE_ALPHA64:
+    if (ntuwImage) {
+      sortExceptionTable<EntryArm>(pdata);
+      break;
+    }
+    if (pdataOrder.empty()) {
+      sortExceptionTable<EntryAlpha64>(pdata);
+      break;
+    }
+    {
+      OutputSection *os = ctx.getOutputSection(pdata.first);
+      auto *entries = reinterpret_cast<EntryAlpha64 *>(
+          buffer->getBufferStart() + os->getFileOff() + pdata.first->getRVA() -
+          os->getRVA());
+      std::vector<EntryAlpha64> original(entries, entries + pdataOrder.size());
+      for (size_t i = 0, e = pdataOrder.size(); i != e; ++i)
+        entries[i] = original[pdataOrder[i]];
+    }
+    break;
+  case IMAGE_FILE_MACHINE_POWERPC:
+  case IMAGE_FILE_MACHINE_ALPHA:
+  case IMAGE_FILE_MACHINE_R4000:
+    if (ntuwImage) {
+      sortExceptionTable<EntryArm>(pdata);
+      break;
+    }
+    if (pdataOrder.empty()) {
+      sortExceptionTable<EntryRISC>(pdata);
+      break;
+    }
+    {
+      // Apply the order the base relocations were laid out for.
+      OutputSection *os = ctx.getOutputSection(pdata.first);
+      auto *entries = reinterpret_cast<EntryRISC *>(buffer->getBufferStart() + os->getFileOff() + pdata.first->getRVA() - os->getRVA());
+      std::vector<EntryRISC> original(entries, entries + pdataOrder.size());
+      for (size_t i = 0, e = pdataOrder.size(); i != e; ++i)
+        entries[i] = original[pdataOrder[i]];
+    }
+    break;
+  case RISCV64:
+    sortRISCV64ExceptionTable(pdata);
     break;
   case ARM64EC:
   case ARM64X:
@@ -2883,11 +4095,29 @@ OutputSection *Writer::findSection(StringRef name) {
   return nullptr;
 }
 
+// Like link.exe, count each section's virtual size rounded up to the file
+// alignment, so that, e.g., a .data holding only merged .bss counts.
+uint32_t Writer::getSectionSizeForHeader(OutputSection *s) {
+  if (!ctx.config.linkExeLayout())
+    return s->getRawSize();
+  return alignTo(s->getVirtualSize(), ctx.config.fileAlign);
+}
+
 uint32_t Writer::getSizeOfInitializedData() {
   uint32_t res = 0;
   for (OutputSection *s : ctx.outputSections)
     if (s->header.Characteristics & IMAGE_SCN_CNT_INITIALIZED_DATA)
-      res += s->getRawSize();
+      res += getSectionSizeForHeader(s);
+  return res;
+}
+
+uint32_t Writer::getSizeOfUninitializedData() {
+  uint32_t res = 0;
+  if (!ctx.config.linkExeLayout())
+    return res;
+  for (OutputSection *s : ctx.outputSections)
+    if (s->header.Characteristics & IMAGE_SCN_CNT_UNINITIALIZED_DATA)
+      res += getSectionSizeForHeader(s);
   return res;
 }
 
@@ -2897,26 +4127,200 @@ void Writer::addBaserels() {
     return;
   std::vector<Baserel> v;
   for (OutputSection *sec : ctx.outputSections) {
-    if (sec->header.Characteristics & IMAGE_SCN_MEM_DISCARDABLE)
+    uint32_t chars = sec->header.Characteristics;
+    // Debug sections can be stripped after linking. Other discardable
+    // sections may contain initialization code or data that needs relocation.
+    if (sec == relocSec ||
+        ((chars & IMAGE_SCN_MEM_DISCARDABLE) &&
+         sec->name.starts_with(".debug")))
       continue;
     llvm::TimeTraceScope timeScope("Base relocations: ", sec->name);
     // Collect all locations for base relocations.
     for (Chunk *c : sec->chunks)
       c->getBaserels(&v);
+    if (hasAbsolutePdata() && pdata.first && llvm::is_contained(sec->chunks, pdata.first))
+      orderAbsolutePdata(sec, v);
     // Add the addresses to .reloc section.
     if (!v.empty())
       addBaserelBlocks(v);
     v.clear();
   }
+  // Without /opt:ref, ARM link.exe keeps a .reloc section for a branch into
+  // another input section even when there is nothing to relocate, as a single
+  // empty block for page 0.
+  if (relocSec->chunks.empty() && ctx.config.machine == ARMNT &&
+      !ctx.config.doGC && hasCrossSectionBranch())
+    relocSec->addChunk(make<BaserelChunk>(0, nullptr, nullptr));
+}
+
+// PowerPC, Alpha and MIPS function table entries hold absolute addresses, so
+// every nonzero field carries a base relocation. Sorting the table moves the
+// fields; the relocations have to move with them.
+bool Writer::isNTRISCMachine() const {
+  switch (ctx.config.machine) {
+  case IMAGE_FILE_MACHINE_POWERPC:
+  case IMAGE_FILE_MACHINE_ALPHA:
+  case IMAGE_FILE_MACHINE_ALPHA64:
+  case IMAGE_FILE_MACHINE_R4000:
+    return true;
+  default:
+    return false;
+  }
+}
+
+/// Replaces the .pdata of each legacy object in an NTUW image with 8-byte
+/// entries that point to UNW_Legacy records, which embed the NT 4.0 entries.
+void Writer::embedLegacyPdata() {
+  std::vector<Chunk *> chunks;
+  DenseSet<Chunk *> replaced;
+  for (Chunk *c : pdataSec->chunks) {
+    auto *sc = dyn_cast<SectionChunk>(c);
+    if (!sc || !sc->file || sc->file->usesNTUW) {
+      chunks.push_back(c);
+      continue;
+    }
+    if (ctx.config.machine == IMAGE_FILE_MACHINE_ALPHA64) {
+      Err(ctx) << toString(sc->file)
+               << ": cannot embed AXP64 .pdata in an NTUW image";
+      continue;
+    }
+    if (sc->getSize() % NTRISCWinEH::LegacyEntrySize) {
+      Err(ctx) << toString(sc->file)
+               << ": NT 4.0 .pdata size is not a multiple of 20";
+      continue;
+    }
+    sc->live = false;
+    replaced.insert(sc);
+    if (!sc->getSize())
+      continue;
+    auto *records = make<NTUWLegacyRecordsChunk>(ctx, sc);
+    rdataSec->addChunk(records);
+    chunks.push_back(make<NTUWLegacyPdataChunk>(records));
+  }
+  if (!replaced.empty()) {
+    for (PartialSection *ps : pdataSec->contribSections)
+      llvm::erase_if(ps->chunks,
+                     [&](Chunk *c) { return replaced.contains(c); });
+  }
+  pdataSec->chunks = std::move(chunks);
+}
+
+bool Writer::hasAbsolutePdata() const {
+  if (ntuwImage)
+    return false;
+  switch (ctx.config.machine) {
+  case IMAGE_FILE_MACHINE_POWERPC:
+  case IMAGE_FILE_MACHINE_ALPHA:
+  case IMAGE_FILE_MACHINE_ALPHA64:
+  case IMAGE_FILE_MACHINE_R4000:
+    return true;
+  default:
+    return false;
+  }
+}
+
+// Fix the sorted order of the function table from the relocated begin
+// addresses and move the table's base relocations to the sorted positions.
+// sortExceptionTables applies the same order to the written table.
+void Writer::orderAbsolutePdata(OutputSection *sec, std::vector<Baserel> &v) {
+  const bool isAlpha64 = ctx.config.machine == IMAGE_FILE_MACHINE_ALPHA64;
+  const uint32_t entrySize = isAlpha64 ? 40 : 20;
+  const uint32_t addrSize = isAlpha64 ? 8 : 4;
+  uint32_t begin = pdata.first->getRVA();
+  uint32_t end = pdata.last->getRVA() + pdata.last->getSize();
+  if ((end - begin) % entrySize != 0)
+    Fatal(ctx) << "unexpected .pdata size: " << (end - begin)
+               << " is not a multiple of " << entrySize;
+
+  auto isAbsolutePdataReloc = [](MachineTypes machine, uint16_t type) {
+    switch (machine) {
+    case IMAGE_FILE_MACHINE_ALPHA:
+      return type == IMAGE_REL_ALPHA_REFLONG;
+    case IMAGE_FILE_MACHINE_ALPHA64:
+      return type == IMAGE_REL_ALPHA_REFQUAD;
+    case IMAGE_FILE_MACHINE_R4000:
+      return type == IMAGE_REL_MIPS_REFWORD;
+    case IMAGE_FILE_MACHINE_POWERPC:
+      return (type & IMAGE_REL_PPC_TYPEMASK) == IMAGE_REL_PPC_ADDR32;
+    default:
+      return false;
+    }
+  };
+
+  // Begin addresses as sortExceptionTable would read them after relocation.
+  uint32_t count = (end - begin) / entrySize;
+  std::vector<std::pair<uint64_t, uint32_t>> keys(count);
+  for (uint32_t i = 0; i != count; ++i)
+    keys[i] = {0, i};
+  bool inRange = false;
+  for (Chunk *c : sec->chunks) {
+    if (c == pdata.first)
+      inRange = true;
+    if (!inRange)
+      continue;
+    if ((c->getRVA() - begin) % entrySize != 0 || c->getSize() % entrySize != 0)
+      Fatal(ctx) << "misaligned .pdata chunk; cannot synchronize base "
+                    "relocations";
+    uint32_t base = (c->getRVA() - begin) / entrySize;
+    if (auto *sc = dyn_cast<SectionChunk>(c)) {
+      ArrayRef<uint8_t> contents = sc->getContents();
+      if (contents.size() % entrySize != 0)
+        Fatal(ctx) << "misaligned .pdata section contents; cannot synchronize "
+                      "base relocations";
+      for (uint32_t off = 0; off + entrySize <= contents.size();
+           off += entrySize)
+        keys[base + off / entrySize].first =
+            isAlpha64 ? read64le(contents.data() + off)
+                      : read32le(contents.data() + off);
+      for (const coff_relocation &rel : sc->getRelocs()) {
+        if (ctx.target->isMetadataRelocation(rel) ||
+            !isAbsolutePdataReloc(sc->getMachine(), rel.Type))
+          continue;
+        if (rel.VirtualAddress % entrySize != 0 ||
+            rel.VirtualAddress + addrSize > contents.size())
+          continue;
+        auto *target =
+            dyn_cast_or_null<Defined>(sc->file->getSymbol(rel.SymbolTableIndex));
+        if (!target || isa<DefinedAbsolute>(target))
+          continue;
+        uint64_t addend = isAlpha64
+                              ? read64le(contents.data() + rel.VirtualAddress)
+                              : read32le(contents.data() + rel.VirtualAddress);
+        uint64_t va = ctx.config.imageBase + target->getRVA() + addend;
+        keys[base + rel.VirtualAddress / entrySize].first =
+            isAlpha64 ? va : uint32_t(va);
+      }
+    } else if (auto *nsc = dyn_cast<NonSectionChunk>(c)) {
+      std::optional<uint64_t> beginVA =
+          nsc->getAbsolutePdataBegin(ctx.config.imageBase);
+      if (!beginVA || c->getSize() != entrySize)
+        Fatal(ctx) << "unsupported synthetic .pdata chunk; cannot synchronize "
+                      "base relocations";
+      keys[base].first = isAlpha64 ? *beginVA : uint32_t(*beginVA);
+    }
+    if (c == pdata.last)
+      break;
+  }
+
+  llvm::stable_sort(keys, [](const auto &a, const auto &b) { return a.first < b.first; });
+  std::vector<uint32_t> position(count);
+  pdataOrder.resize(count);
+  for (uint32_t i = 0; i != count; ++i) {
+    pdataOrder[i] = keys[i].second;
+    position[keys[i].second] = i;
+  }
+  for (Baserel &r : v)
+    if (r.rva >= begin && r.rva < end)
+      r.rva = begin + position[(r.rva - begin) / entrySize] * entrySize + (r.rva - begin) % entrySize;
 }
 
 // Add addresses to .reloc section. Note that addresses are grouped by page.
 void Writer::addBaserelBlocks(std::vector<Baserel> &v) {
   const uint32_t mask = ~uint32_t(pageSize - 1);
-  uint32_t page = v[0].rva & mask;
-  size_t i = 0, j = 1;
   llvm::sort(v,
              [](const Baserel &x, const Baserel &y) { return x.rva < y.rva; });
+  uint32_t page = v[0].rva & mask;
+  size_t i = 0, j = 1;
   for (size_t e = v.size(); j < e; ++j) {
     uint32_t p = v[j].rva & mask;
     if (p == page)
@@ -3037,6 +4441,92 @@ PartialSection *Writer::createPartialSection(StringRef name,
     return pSec;
   pSec = make<PartialSection>(name, outChars);
   return pSec;
+}
+
+// Under /opt:ref, ARM and ARM64 link.exe lays out the image a second time when
+// a branch relocation reaches into another input section, and in that layout
+// every group starts at least 4-byte aligned. Report whether that happens.
+bool Writer::needsLinkExeGroupPadding() {
+  return ctx.config.doGC && hasCrossSectionBranch();
+}
+
+// Whether an ARM or ARM64 branch relocation targets another input section.
+bool Writer::hasCrossSectionBranch() {
+  Configuration *config = &ctx.config;
+  if (!config->linkExeLayout() ||
+      (config->machine != ARMNT && config->machine != ARM64))
+    return false;
+  for (Chunk *c : ctx.driver.getChunks()) {
+    auto *sc = dyn_cast<SectionChunk>(c);
+    if (!sc || !sc->live)
+      continue;
+    for (const coff_relocation &rel : sc->getRelocs()) {
+      bool branch =
+          config->machine == ARMNT
+              ? (rel.Type == IMAGE_REL_ARM_BRANCH20T ||
+                 rel.Type == IMAGE_REL_ARM_BRANCH24T ||
+                 rel.Type == IMAGE_REL_ARM_BLX23T)
+              : (rel.Type == IMAGE_REL_ARM64_BRANCH26 ||
+                 rel.Type == IMAGE_REL_ARM64_BRANCH19 ||
+                 rel.Type == IMAGE_REL_ARM64_BRANCH14);
+      if (!branch)
+        continue;
+      auto *d = dyn_cast_or_null<Defined>(sc->file->getSymbol(rel.SymbolTableIndex));
+      if (d && d->getChunk() != sc)
+        return true;
+    }
+  }
+  return false;
+}
+
+// The chunk that starts what follows `c` in its section, for the sizes
+// link.exe gives to groups: the next contribution or empty group, skipping
+// zero-size markers. Null at the end of the section.
+Chunk *Writer::nextGroupChunk(Chunk *c) {
+  OutputSection *os = ctx.getOutputSection(c);
+  if (!os)
+    return nullptr;
+  auto it = llvm::find(os->chunks, c);
+  if (it == os->chunks.end())
+    return nullptr;
+  for (++it; it != os->chunks.end(); ++it)
+    if ((*it)->getSize() || groupPlaceholders.contains(*it))
+      return *it;
+  return nullptr;
+}
+
+// Add a synthetic chunk to .rdata as part of the group `name`, where link.exe
+// would put it: groups are ordered by name, and a chunk added to a group
+// follows the group's input contributions.
+void Writer::addRdataGroupChunks(StringRef name, Chunk *c) {
+  addGroupChunk(rdataSec, name,
+                IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ, c);
+}
+
+// Add a synthetic chunk to `sec` as part of the group `name`, where link.exe
+// would put it: groups are ordered by name, and a chunk added to a group
+// follows the group's input contributions.
+void Writer::addGroupChunk(OutputSection *sec, StringRef name, uint32_t chars,
+                           Chunk *c) {
+  PartialSection *ps = createPartialSection(name, chars);
+  std::vector<PartialSection *> &contribs = sec->contribSections;
+  auto next = llvm::find_if(contribs, [&](PartialSection *p) {
+    return p != ps && p->name > name && !p->chunks.empty();
+  });
+  auto pos = sec->chunks.end();
+  if (next != contribs.end())
+    pos = llvm::find(sec->chunks, (*next)->chunks.front());
+  // link.exe makes the plain .rdata group before merging in .edata, and the
+  // linker's other groups after.
+  if (sec == rdataSec && edataPlaceholder && name == ".rdata") {
+    auto e = llvm::find(sec->chunks, edataPlaceholder);
+    if (e < pos)
+      pos = e;
+  }
+  sec->chunks.insert(pos, c);
+  ps->chunks.push_back(c);
+  if (!llvm::is_contained(contribs, ps))
+    contribs.insert(next, ps);
 }
 
 PartialSection *Writer::findPartialSection(StringRef name, uint32_t outChars) {

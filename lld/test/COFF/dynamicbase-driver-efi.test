@@ -1,0 +1,31 @@
+# REQUIRES: x86
+# RUN: split-file %s %t.dir
+# RUN: llvm-mc -triple=x86_64-windows-msvc -filetype=obj %t.dir/main.s -o %t.dir/main.obj
+
+# /dynamicbase:no must NOT force /fixed on /driver or EFI images.
+# RUN: lld-link /driver /dynamicbase:no /entry:main /subsystem:native /out:%t.dir/drv.sys %t.dir/main.obj
+# RUN: llvm-readobj --file-headers --coff-basereloc %t.dir/drv.sys | FileCheck %s --check-prefix=RELOC
+# RUN: lld-link /dynamicbase:no /entry:main /subsystem:efi_application /out:%t.dir/app.efi %t.dir/main.obj
+# RUN: llvm-readobj --file-headers --coff-basereloc %t.dir/app.efi | FileCheck %s --check-prefix=RELOC
+
+# Import-library-only /def: with /out:*.lib must not emit a spurious /out: warning.
+# RUN: lld-link /machine:x64 /def:%t.dir/foo.def /out:%t.dir/foo.lib 2>&1 | count 0
+
+# RELOC-NOT: IMAGE_FILE_RELOCS_STRIPPED
+# RELOC:     BaseReloc [
+# RELOC:       Type: DIR64
+
+#--- main.s
+.text
+.globl main
+main:
+  ret
+.data
+.globl ptr
+ptr:
+  .quad main
+
+#--- foo.def
+LIBRARY foo.dll
+EXPORTS
+  bar
