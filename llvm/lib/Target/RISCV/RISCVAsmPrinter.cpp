@@ -25,6 +25,7 @@
 #include "TargetInfo/RISCVTargetInfo.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/CodeGen/AsmPrinter.h"
@@ -33,6 +34,7 @@
 #include "llvm/CodeGen/MachineFunctionAnalysisManager.h"
 #include "llvm/CodeGen/MachineInstr.h"
 #include "llvm/CodeGen/MachineModuleInfo.h"
+#include "llvm/CodeGen/MachineModuleInfoImpls.h"
 #include "llvm/IR/Module.h"
 #include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCContext.h"
@@ -64,6 +66,7 @@ public:
 private:
   const RISCVMCOptions &CLOpts;
   const RISCVSubtarget *STI;
+  bool EndRVUWEpilogAfterNextInstruction = false;
 
 public:
   explicit RISCVAsmPrinter(TargetMachine &TM,
@@ -389,6 +392,16 @@ void RISCVAsmPrinter::emitNTLHint(const MachineInstr *MI) {
 }
 
 void RISCVAsmPrinter::emitInstruction(const MachineInstr *MI) {
+  bool FinishRVUWEpilog = EndRVUWEpilogAfterNextInstruction &&
+                          !MI->isDebugInstr() && !MI->isMetaInstruction() &&
+                          MI->isTerminator();
+  if (FinishRVUWEpilog)
+    EndRVUWEpilogAfterNextInstruction = false;
+  scope_exit FinishRVUWEpilogGuard([&] {
+    if (FinishRVUWEpilog)
+      getTargetStreamer().emitRVUWEpilogEnd();
+  });
+
   RISCV_MC::verifyInstructionPredicates(MI->getOpcode(), STI->getFeatureBits());
 
   emitNTLHint(MI);
@@ -411,6 +424,69 @@ void RISCVAsmPrinter::emitInstruction(const MachineInstr *MI) {
     EmitToStreamer(*OutStreamer, TmpInst);
     return;
   }
+  case RISCV::CATCHRET: {
+    const MachineBasicBlock *TargetMBB = MI->getOperand(0).getMBB();
+    const MCSymbol *TargetSym = TargetMBB->isEHContTarget()
+                                    ? TargetMBB->getEHContSymbol()
+                                    : TargetMBB->getSymbol();
+    const MCSymbolRefExpr *Target =
+        MCSymbolRefExpr::create(TargetSym, OutContext);
+    const MCExpr *Hi =
+        MCSpecifierExpr::create(Target, RISCV::S_PCREL_HI, OutContext);
+    MCSymbol *Anchor = OutContext.createTempSymbol("pcrel_hi");
+    OutStreamer->emitLabel(Anchor);
+    const MCExpr *Lo = MCSpecifierExpr::create(
+        MCSymbolRefExpr::create(Anchor, OutContext), RISCV::S_PCREL_LO,
+        OutContext);
+    EmitToStreamer(*OutStreamer,
+                   MCInstBuilder(RISCV::AUIPC).addReg(RISCV::X10).addExpr(Hi));
+    EmitToStreamer(*OutStreamer, MCInstBuilder(RISCV::ADDI)
+                                       .addReg(RISCV::X10)
+                                       .addReg(RISCV::X10)
+                                       .addExpr(Lo));
+    EmitToStreamer(*OutStreamer, MCInstBuilder(RISCV::JALR)
+                                       .addReg(RISCV::X0)
+                                       .addReg(RISCV::X1)
+                                       .addImm(0));
+    return;
+  }
+  case RISCV::PseudoMovMCSym: {
+    Register DestReg = MI->getOperand(0).getReg();
+    MCSymbol *FrameAlloc = MI->getOperand(1).getMCSymbol();
+    const MCExpr *SymExpr = MCSymbolRefExpr::create(FrameAlloc, OutContext);
+    const MCExpr *HiExpr =
+        MCSpecifierExpr::create(SymExpr, ELF::R_RISCV_HI20, OutContext);
+    const MCExpr *LoExpr =
+        MCSpecifierExpr::create(SymExpr, RISCV::S_LO, OutContext);
+    EmitToStreamer(*OutStreamer,
+                   MCInstBuilder(RISCV::LUI).addReg(DestReg).addExpr(HiExpr));
+    EmitToStreamer(*OutStreamer, MCInstBuilder(RISCV::ADDI)
+                                     .addReg(DestReg)
+                                     .addReg(DestReg)
+                                     .addExpr(LoExpr));
+    return;
+  }
+  case RISCV::RVUW_Rule:
+    getTargetStreamer().emitRVUWRule(
+        MI->getOperand(0).getImm(), MI->getOperand(1).getImm(),
+        MI->getOperand(2).getImm(), MI->getOperand(3).getImm());
+    return;
+  case RISCV::RVUW_Establisher:
+    getTargetStreamer().emitRVUWEstablisher(MI->getOperand(0).getImm(),
+                                            MI->getOperand(1).getImm());
+    return;
+  case RISCV::RVUW_PrologEnd:
+    getTargetStreamer().emitRVUWPrologEnd();
+    return;
+  case RISCV::RVUW_EpilogStart:
+    getTargetStreamer().emitRVUWEpilogStart();
+    return;
+  case RISCV::RVUW_EpilogEnd:
+    // The scope is end-exclusive and includes the return or tail branch. The
+    // marker is kept before the terminator in MachineIR, but its MC label must
+    // be emitted after that instruction's final encoded byte.
+    EndRVUWEpilogAfterNextInstruction = true;
+    return;
   case RISCV::HWASAN_CHECK_MEMACCESS_SHORTGRANULES:
     LowerHWASAN_CHECK_MEMACCESS(*MI);
     return;
@@ -583,12 +659,16 @@ void RISCVAsmPrinter::emitTargetFeaturePop(const MCSubtargetInfo &STI,
 }
 
 bool RISCVAsmPrinter::runOnMachineFunction(MachineFunction &MF) {
+  assert(!EndRVUWEpilogAfterNextInstruction &&
+         "unterminated RISC-V64 RVUW epilogue in previous function");
   STI = &MF.getSubtarget<RISCVSubtarget>();
 
   bool EmittedOptionArch = emitTargetFeaturePush(*STI);
 
   SetupMachineFunction(MF);
   emitFunctionBody();
+  assert(!EndRVUWEpilogAfterNextInstruction &&
+         "RISC-V64 RVUW epilogue marker was not followed by a terminator");
 
   // Emit the XRay table
   emitXRayTable();
@@ -1101,7 +1181,7 @@ static MCOperand lowerSymbolOperand(const MachineOperand &MO, MCSymbol *Sym,
   MCContext &Ctx = AP.OutContext;
   RISCV::Specifier Kind;
 
-  switch (MO.getTargetFlags()) {
+  switch (MO.getTargetFlags() & RISCVII::MO_DIRECT_FLAG_MASK) {
   default:
     llvm_unreachable("Unknown target flag on GV operand");
   case RISCVII::MO_None:
@@ -1188,9 +1268,22 @@ bool RISCVAsmPrinter::lowerOperand(const MachineOperand &MO,
   case MachineOperand::MO_MachineBasicBlock:
     MCOp = lowerSymbolOperand(MO, MO.getMBB()->getSymbol(), *this);
     break;
-  case MachineOperand::MO_GlobalAddress:
-    MCOp = lowerSymbolOperand(MO, getSymbolPreferLocal(*MO.getGlobal()), *this);
+  case MachineOperand::MO_GlobalAddress: {
+    MCSymbol *Symbol = getSymbolPreferLocal(*MO.getGlobal());
+
+    if (MO.getTargetFlags() & RISCVII::MO_COFFSTUB) {
+      assert(TM.getTargetTriple().isOSBinFormatCOFF() && "COFF pointer cell requested for a non-COFF target");
+      MCSymbol *Stub = OutContext.getOrCreateSymbol(Twine(".refptr.") + Symbol->getName());
+      MachineModuleInfoCOFF &MMICOFF = MMI->getObjFileInfo<MachineModuleInfoCOFF>();
+      MachineModuleInfoImpl::StubValueTy &StubValue = MMICOFF.getGVStubEntry(Stub);
+      if (!StubValue.getPointer())
+        StubValue = MachineModuleInfoImpl::StubValueTy(getSymbol(MO.getGlobal()), true);
+      Symbol = Stub;
+    }
+
+    MCOp = lowerSymbolOperand(MO, Symbol, *this);
     break;
+  }
   case MachineOperand::MO_BlockAddress:
     MCOp = lowerSymbolOperand(MO, GetBlockAddressSymbol(MO.getBlockAddress()),
                               *this);
@@ -1353,6 +1446,13 @@ void RISCVAsmPrinter::emitMachineConstantPoolValue(
   }
 
   const MCExpr *Expr = MCSymbolRefExpr::create(MCSym, OutContext);
+  if (RCPV->isSecRel()) {
+    assert(TM.getTargetTriple().isOSBinFormatCOFF() &&
+           "section-relative constant on a non-COFF target");
+    OutStreamer->emitCOFFSecRel32(MCSym, 0);
+    return;
+  }
+
   uint64_t Size = getDataLayout().getTypeAllocSize(RCPV->getType());
   OutStreamer->emitValue(Expr, Size);
 }

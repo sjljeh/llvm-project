@@ -164,6 +164,11 @@ def riscv_hi : RVSDNode<"HI", SDTIntUnaryOp>;
 // Represents an AUIPC+ADDI pair. Selected to PseudoLLA.
 def riscv_lla : RVSDNode<"LLA", SDTIntUnaryOp>;
 
+// Materializes the absolute frame offset assigned by llvm.localescape.
+def riscv_local_recover : SDNode<"ISD::LOCAL_RECOVER",
+                                  SDTypeProfile<1, 1, [SDTCisSameAs<0, 1>,
+                                                       SDTCisInt<1>]>>;
+
 // Selected as PseudoAddTPRel. Used to emit a TP-relative relocation.
 def riscv_add_tprel : RVSDNode<"ADD_TPREL",
                                SDTypeProfile<1, 3, [SDTCisSameAs<0, 1>,
@@ -176,6 +181,12 @@ def riscv_add_tprel : RVSDNode<"ADD_TPREL",
 def riscv_probed_alloca : RVSDNode<"PROBED_ALLOCA",
                                    SDTypeProfile<0, 1, [SDTCisPtrTy<0>]>,
                                    [SDNPHasChain, SDNPMayStore]>;
+
+// Windows dynamic stack allocation: __chkstk probes and allocates the given,
+// stack-aligned number of bytes.
+def riscv_win_chkstk_alloca : RVSDNode<"WIN_CHKSTK_ALLOCA",
+                                       SDTypeProfile<0, 1, [SDTCisPtrTy<0>]>,
+                                       [SDNPHasChain, SDNPMayStore]>;
 
 
 defvar GPRPairVT = untyped;
@@ -1639,6 +1650,26 @@ def GIBrindRegImm :
   GIComplexOperandMatcher<s32, "selectBrindRegImm">,
   GIComplexPatternEquiv<BrindRegImm>;
 
+/// ReactOS RISC-V64 RVUW state transitions. A rule pseudo is
+/// placed immediately after the machine instruction whose completed effect it
+/// describes, so its label remains exact with mixed 16/32-bit instructions.
+/// Treat metadata updates as side effects: hoisting an epilogue start out of
+/// two successors would merge their scopes while leaving two epilogue ends.
+let hasSideEffects = 1, mayLoad = 0, mayStore = 0, isCodeGenOnly = 1,
+    Size = 0 in {
+// $opcode is a RISCVWinEH::UnwindOpcodes value, $reg an architectural
+// register number, $operand the fixed operand, and $scale the VLENB
+// multiplier of a scaled rule.
+def RVUW_Rule : Pseudo<(outs), (ins i32imm:$opcode, i32imm:$reg,
+                                    i64imm:$operand, i32imm:$scale), []>,
+                Sched<[]>;
+def RVUW_Establisher : Pseudo<(outs), (ins i32imm:$reg, i32imm:$offset), []>,
+                       Sched<[]>;
+def RVUW_PrologEnd : Pseudo<(outs), (ins), []>, Sched<[]>;
+def RVUW_EpilogStart : Pseudo<(outs), (ins), []>, Sched<[]>;
+def RVUW_EpilogEnd : Pseudo<(outs), (ins), []>, Sched<[]>;
+}
+
 /// Stack probing
 
 let hasSideEffects = 1, mayLoad = 1, mayStore = 1, isCodeGenOnly = 1,
@@ -1661,6 +1692,10 @@ def PROBED_STACKALLOC_DYN : Pseudo<(outs),
                                (ins GPR:$target),
                                [(riscv_probed_alloca GPR:$target)]>,
                                Sched<[]>;
+let usesCustomInserter = 1 in
+def PseudoWinChkStkAlloca : Pseudo<(outs), (ins GPR:$size),
+                                   [(riscv_win_chkstk_alloca GPR:$size)]>,
+                            Sched<[]>;
 }
 
 /// HI and ADD_LO address nodes.
@@ -1959,6 +1994,21 @@ let isBarrier = 1, isReturn = 1, isTerminator = 1 in
 def PseudoRET : Pseudo<(outs), (ins), [(riscv_ret_glue)]>,
                 PseudoInstExpansion<(JALR X0, X1, 0)>;
 
+// Return from an outlined Windows cleanup funclet to the exception runtime.
+let isBarrier = 1, isReturn = 1, isTerminator = 1, isEHScopeReturn = 1,
+    hasSideEffects = 1, hasCtrlDep = 1, isCodeGenOnly = 1 in
+def CLEANUPRET : Pseudo<(outs), (ins), [(cleanupret bb)]>,
+                 PseudoInstExpansion<(JALR X0, X1, 0)>;
+
+// Return from an outlined Windows catch funclet with the continuation address
+// in a0, following the RISC-V Windows exception ABI.
+let isBarrier = 1, isReturn = 1, isTerminator = 1, isEHScopeReturn = 1,
+    hasSideEffects = 1, hasCtrlDep = 1, isCodeGenOnly = 1, Defs = [X10],
+    Size = 12 in
+def CATCHRET : Pseudo<
+    (outs), (ins simm21_lsb0_jal:$dst, simm21_lsb0_jal:$from),
+    [(catchret bb:$dst, bb:$from)]>;
+
 // PseudoTAIL is a pseudo instruction similar to PseudoCALL and will eventually
 // expand to auipc and jalr while encoding.
 // Define AsmString to print "tail" when compile with -S flag.
@@ -2023,6 +2073,20 @@ let hasSideEffects = 0, mayLoad = 0, mayStore = 0, Size = 8,
 def PseudoMovImm : Pseudo<(outs GPR:$dst), (ins i32imm:$imm), []>,
                    Sched<[WriteIALU]>;
 
+// A LOCAL_RECOVER symbol is an absolute signed frame offset, not an address.
+// It is expanded to lui/addi %hi/%lo so MC resolves forward references cleanly.
+let hasSideEffects = 0, mayLoad = 0, mayStore = 0, Size = 8 in
+def PseudoMovMCSym : Pseudo<(outs GPR:$dst), (ins bare_symbol:$sym), []>,
+                     Sched<[WriteIALU]>;
+def : Pat<(XLenVT (riscv_local_recover mcsym:$sym)),
+          (PseudoMovMCSym mcsym:$sym)>;
+
+// Materializes the Windows EH establisher frame register (s0, or s1 when the
+// frame is realigned). Resolved during PEI after stack realignment is final.
+let hasSideEffects = 0, mayLoad = 0, mayStore = 0, Size = 4 in
+def PseudoLocalAddress : Pseudo<(outs GPR:$dst), (ins), []>,
+                         Sched<[WriteIALU]>;
+
 // Materializes "$base + (imm << 12)" as a single pseudo so that
 // MachineLateInstrsCleanup can CSE identical upper-immediate additions.
 // Expanded to LUI+ADD by RISCVPostRAExpandPseudo.
@@ -2042,6 +2106,7 @@ let hasSideEffects = 0, mayLoad = 0, mayStore = 0, Size = 8,
 def PseudoLLAImm : Pseudo<(outs GPR:$dst), (ins ixlenimm_li_restricted:$imm), [],
                           "lla", "$dst, $imm">;
 def : Pat<(riscv_lla tglobaladdr:$in), (PseudoLLA tglobaladdr:$in)>;
+def : Pat<(riscv_lla texternalsym:$in), (PseudoLLA texternalsym:$in)>;
 def : Pat<(riscv_lla tblockaddress:$in), (PseudoLLA tblockaddress:$in)>;
 def : Pat<(riscv_lla tjumptable:$in), (PseudoLLA tjumptable:$in)>;
 def : Pat<(riscv_lla tconstpool:$in), (PseudoLLA tconstpool:$in)>;

@@ -42,7 +42,7 @@ RISCVMachineFunctionInfo::RISCVMachineFunctionInfo(const Function &F,
   else if (const auto *PS = mdconst::extract_or_null<ConstantInt>(
                F.getParent()->getModuleFlag("stack-probe-size")))
     ProbeSize = PS->getZExtValue();
-  assert(int64_t(ProbeSize) > 0 && "Invalid stack probe size");
+  assert(int64_t(ProbeSize) >= 0 && "Invalid stack probe size");
 
   // Round down to the stack alignment.
   uint64_t StackAlign =

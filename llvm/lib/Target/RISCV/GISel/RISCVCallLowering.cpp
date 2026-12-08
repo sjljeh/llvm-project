@@ -674,6 +674,14 @@ bool RISCVCallLowering::lowerCall(MachineIRBuilder &MIRBuilder,
   MIRBuilder.insertInstr(Call);
 
   CallSeqStart.addImm(ArgAssigner.StackSize).addImm(0);
+  const RISCVTargetLowering *TLI = Subtarget.getTargetLowering();
+  const RISCVFrameLowering *TFI = Subtarget.getFrameLowering();
+  if (TLI->usesWindowsStackProbe(MF) &&
+      static_cast<uint64_t>(TFI->alignSPAdjust(ArgAssigner.StackSize)) >=
+          TLI->getStackProbeSize(MF, TFI->getStackAlign())) {
+    CallSeqStart.addDef(RISCV::X5, RegState::Implicit | RegState::Dead);
+    CallSeqStart.addDef(RISCV::X6, RegState::Implicit | RegState::Dead);
+  }
   MIRBuilder.buildInstr(RISCV::ADJCALLSTACKUP)
       .addImm(ArgAssigner.StackSize)
       .addImm(0);

@@ -885,6 +885,7 @@ RISCVTargetLowering::RISCVTargetLowering(const TargetMachine &TM,
 
   setOperationAction({ISD::TRAP, ISD::DEBUGTRAP}, MVT::Other, Legal);
   setOperationAction(ISD::INTRINSIC_WO_CHAIN, MVT::Other, Custom);
+  setOperationAction(ISD::INTRINSIC_WO_CHAIN, XLenVT, Custom);
   if (Subtarget.is64Bit())
     setOperationAction(ISD::INTRINSIC_WO_CHAIN, MVT::i32, Custom);
 
@@ -10298,6 +10299,11 @@ static SDValue getTargetNode(GlobalAddressSDNode *N, const SDLoc &DL, EVT Ty,
   return DAG.getTargetGlobalAddress(N->getGlobal(), DL, Ty, 0, Flags);
 }
 
+static SDValue getTargetNode(ExternalSymbolSDNode *N, const SDLoc &DL, EVT Ty,
+                             SelectionDAG &DAG, unsigned Flags) {
+  return DAG.getTargetExternalSymbol(N->getSymbol(), Ty, Flags);
+}
+
 static SDValue getTargetNode(BlockAddressSDNode *N, const SDLoc &DL, EVT Ty,
                              SelectionDAG &DAG, unsigned Flags) {
   return DAG.getTargetBlockAddress(N->getBlockAddress(), Ty, N->getOffset(),
@@ -10428,7 +10434,44 @@ SDValue RISCVTargetLowering::lowerGlobalAddress(SDValue Op,
   GlobalAddressSDNode *N = cast<GlobalAddressSDNode>(Op);
   assert(N->getOffset() == 0 && "unexpected offset in global node");
   const GlobalValue *GV = N->getGlobal();
+
+  // A COFF dllimport global names an IAT slot rather than storage in this
+  // image. Form the __imp_ symbol address and load the imported address from
+  // that slot. Direct calls are handled separately by LowerCall and continue
+  // to use the import-library thunk.
+  if (Subtarget.getTargetTriple().isOSBinFormatCOFF() &&
+      GV->hasDLLImportStorageClass()) {
+    const TargetMachine &TM = getTargetMachine();
+    SmallString<128> ImportName("__imp_");
+    TM.getNameWithPrefix(ImportName, GV, TM.getObjFileLowering()->getMangler());
+
+    MachineFunction &MF = DAG.getMachineFunction();
+    const char *Symbol = MF.createExternalSymbolName(ImportName);
+    EVT Ty = getPointerTy(DAG.getDataLayout());
+    SDValue Import = DAG.getExternalSymbol(Symbol, Ty);
+    SDValue ImportAddr =
+        getAddr(cast<ExternalSymbolSDNode>(Import), DAG, /*IsLocal=*/true);
+    return DAG.getLoad(Ty, SDLoc(N), DAG.getEntryNode(), ImportAddr,
+                       MachinePointerInfo::getGOT(MF));
+  }
+
   bool IsLocal = getTargetMachine().shouldAssumeDSOLocal(GV);
+
+  // COFF represents a potentially null external weak address or non-dso_local
+  // global (e.g. MinGW auto-import) through an in-image .refptr cell. Unlike
+  // an ELF GOT entry, that cell receives an ordinary image relocation and
+  // remains reachable at any PE image base.
+  if (Subtarget.getTargetTriple().isOSBinFormatCOFF() &&
+      (GV->hasExternalWeakLinkage() || !IsLocal)) {
+    EVT Ty = getPointerTy(DAG.getDataLayout());
+    SDLoc DL(N);
+    SDValue Stub =
+        DAG.getTargetGlobalAddress(GV, DL, Ty, 0, RISCVII::MO_COFFSTUB);
+    SDValue StubAddress = DAG.getNode(RISCVISD::LLA, DL, Ty, Stub);
+    return DAG.getLoad(Ty, DL, DAG.getEntryNode(), StubAddress,
+                       MachinePointerInfo::getGOT(DAG.getMachineFunction()));
+  }
+
   return getAddr(N, DAG, IsLocal, GV->hasExternalWeakLinkage());
 }
 
@@ -10500,6 +10543,63 @@ SDValue RISCVTargetLowering::getStaticTLSAddr(GlobalAddressSDNode *N,
   return DAG.getNode(RISCVISD::ADD_LO, DL, Ty, MNAdd, AddrLo);
 }
 
+SDValue RISCVTargetLowering::getWindowsTLSAddr(GlobalAddressSDNode *N,
+                                               SelectionDAG &DAG) const {
+  assert(Subtarget.getTargetTriple().isOSWindows() &&
+         "Windows-specific TLS lowering on a non-Windows target");
+
+  SDLoc DL(N);
+  EVT PtrVT = getPointerTy(DAG.getDataLayout());
+  bool Is64Bit = Subtarget.is64Bit();
+  SDValue Chain = DAG.getEntryNode();
+
+  // On Windows/RISC-V, x4 points at the TEB. ThreadLocalStoragePointer is at
+  // TEB offset 0x58 on RV64 (0x2c on RV32) and points at the process TLS array.
+  SDValue TEB = DAG.getRegister(RISCV::X4, PtrVT);
+  SDValue TLSArrayAddr = DAG.getNode(
+      ISD::ADD, DL, PtrVT, TEB,
+      DAG.getIntPtrConstant(Is64Bit ? 0x58 : 0x2c, DL));
+  SDValue TLSArray = DAG.getLoad(
+      PtrVT, DL, Chain, TLSArrayAddr, MachinePointerInfo());
+  Chain = TLSArray.getValue(1);
+
+  // Each image owns a 32-bit _tls_index, assigned by the loader. Use a local
+  // PC-relative address because the symbol belongs to the current image.
+  SDValue TLSIndexSym = DAG.getExternalSymbol("_tls_index", PtrVT);
+  SDValue TLSIndexAddr =
+      getAddr(cast<ExternalSymbolSDNode>(TLSIndexSym), DAG, /*IsLocal=*/true);
+  SDValue TLSIndex =
+      Is64Bit ? DAG.getExtLoad(ISD::ZEXTLOAD, DL, PtrVT, Chain, TLSIndexAddr,
+                               MachinePointerInfo(), MVT::i32)
+              : DAG.getLoad(PtrVT, DL, Chain, TLSIndexAddr,
+                            MachinePointerInfo());
+  Chain = TLSIndex.getValue(1);
+
+  // The TLS array contains one pointer-sized entry per loaded image.
+  SDValue Slot = DAG.getNode(ISD::SHL, DL, PtrVT, TLSIndex,
+                             DAG.getConstant(Is64Bit ? 3 : 2, DL, PtrVT));
+  SDValue TLSBlockAddr = DAG.getNode(ISD::ADD, DL, PtrVT, TLSArray, Slot);
+  SDValue TLSBlock = DAG.getLoad(
+      PtrVT, DL, Chain, TLSBlockAddr, MachinePointerInfo());
+  Chain = TLSBlock.getValue(1);
+
+  // IMAGE_REL_RISCV_SECREL is a whole 32-bit relocation, unlike ARM64's
+  // split section-relative relocations. Put it in a constant-pool word and
+  // load that linker-filled offset PC-relatively.
+  RISCVConstantPoolValue *CPV =
+      RISCVConstantPoolValue::CreateSecRel(N->getGlobal());
+  SDValue CPAddr = DAG.getTargetConstantPool(CPV, PtrVT, Align(4));
+  CPAddr = DAG.getNode(RISCVISD::LLA, DL, PtrVT, CPAddr);
+  MachinePointerInfo CPInfo =
+      MachinePointerInfo::getConstantPool(DAG.getMachineFunction());
+  SDValue Offset =
+      Is64Bit ? DAG.getExtLoad(ISD::ZEXTLOAD, DL, PtrVT, Chain, CPAddr, CPInfo,
+                               MVT::i32)
+              : DAG.getLoad(PtrVT, DL, Chain, CPAddr, CPInfo);
+
+  return DAG.getNode(ISD::ADD, DL, PtrVT, TLSBlock, Offset);
+}
+
 SDValue RISCVTargetLowering::getDynamicTLSAddr(GlobalAddressSDNode *N,
                                                SelectionDAG &DAG) const {
   SDLoc DL(N);
@@ -10553,6 +10653,9 @@ SDValue RISCVTargetLowering::lowerGlobalTLSAddress(SDValue Op,
 
   if (DAG.getTarget().useEmulatedTLS())
     return LowerToTLSEmulatedModel(N, DAG);
+
+  if (Subtarget.getTargetTriple().isOSWindows())
+    return getWindowsTLSAddr(N, DAG);
 
   TLSModel::Model Model = getTargetMachine().getTLSModel(N->getGlobal());
 
@@ -13160,6 +13263,33 @@ SDValue RISCVTargetLowering::LowerINTRINSIC_WO_CHAIN(SDValue Op,
   switch (IntNo) {
   default:
     break; // Don't custom lower most intrinsics.
+  case Intrinsic::localaddress: {
+    MachineFunction &MF = DAG.getMachineFunction();
+    MachineFrameInfo &MFI = MF.getFrameInfo();
+    MFI.setFrameAddressIsTaken(true);
+    // Defer the FP (s0) vs. BP (s1) choice until PEI, after stack realignment
+    // is final (e.g. post-ISel RVV alignment or spills may enable realignment).
+    if (MF.hasEHFunclets())
+      return SDValue(
+          DAG.getMachineNode(RISCV::PseudoLocalAddress, DL,
+                             Op.getSimpleValueType()),
+          0);
+    const RISCVRegisterInfo *TRI = Subtarget.getRegisterInfo();
+    return DAG.getCopyFromReg(DAG.getEntryNode(), DL, TRI->getFrameRegister(MF),
+                              Op.getSimpleValueType());
+  }
+  case Intrinsic::eh_recoverfp: {
+    SDValue FnOp = Op.getOperand(1);
+    SDValue IncomingFPOp = Op.getOperand(2);
+    GlobalAddressSDNode *GSD = dyn_cast<GlobalAddressSDNode>(FnOp);
+    auto *Fn = dyn_cast_or_null<Function>(GSD ? GSD->getGlobal() : nullptr);
+    if (!Fn)
+      report_fatal_error("llvm.eh.recoverfp must take a function as the first argument");
+
+    // The RISC-V64 dispatcher passes the parent's RVUW establisher frame,
+    // which is the same frame value returned by llvm.localaddress.
+    return IncomingFPOp;
+  }
   case Intrinsic::riscv_tuple_insert: {
     SDValue Vec = Op.getOperand(1);
     SDValue SubVec = Op.getOperand(2);
@@ -28945,6 +29075,8 @@ RISCVTargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
     return emitFROUND(MI, BB, Subtarget);
   case RISCV::PROBED_STACKALLOC_DYN:
     return emitDynamicProbedAlloc(MI, BB);
+  case RISCV::PseudoWinChkStkAlloca:
+    return emitWindowsDynamicStackAlloc(MI, BB);
   case TargetOpcode::STATEPOINT:
     // STATEPOINT is a pseudo instruction which has no implicit defs/uses
     // while jal call instruction (where statepoint will be lowered at the end)
@@ -29916,7 +30048,10 @@ SDValue RISCVTargetLowering::LowerCall(CallLoweringInfo &CLI,
       Callee = getLargeExternalSymbol(S, DL, PtrVT, DAG);
   } else if (GlobalAddressSDNode *S = dyn_cast<GlobalAddressSDNode>(Callee)) {
     const GlobalValue *GV = S->getGlobal();
-    Callee = DAG.getTargetGlobalAddress(GV, DL, PtrVT, 0, RISCVII::MO_CALL);
+    if (Subtarget.getTargetTriple().isOSBinFormatCOFF() && GV->hasExternalWeakLinkage())
+      Callee = lowerGlobalAddress(Callee, DAG);
+    else
+      Callee = DAG.getTargetGlobalAddress(GV, DL, PtrVT, 0, RISCVII::MO_CALL);
   } else if (ExternalSymbolSDNode *S = dyn_cast<ExternalSymbolSDNode>(Callee)) {
     Callee = DAG.getTargetExternalSymbol(S->getSymbol(), PtrVT, RISCVII::MO_CALL);
   }
@@ -31440,7 +31575,61 @@ bool RISCVTargetLowering::isIntDivCheap(EVT VT, AttributeList Attr) const {
 }
 
 void RISCVTargetLowering::finalizeLowering(MachineFunction &MF) const {
-  MF.getFrameInfo().computeMaxCallFrameSize(MF);
+  MachineFrameInfo &MFI = MF.getFrameInfo();
+
+  if (Subtarget.hasVInstructions()) {
+    auto *RVFI = MF.getInfo<RISCVMachineFunctionInfo>();
+    const MachineRegisterInfo &MRI = MF.getRegInfo();
+    for (unsigned I = 0, E = MRI.getNumVirtRegs();
+         I != E && !RVFI->usesVectorRegisters(); ++I) {
+      Register Reg = Register::index2VirtReg(I);
+      const TargetRegisterClass *RC = MRI.getRegClassOrNull(Reg);
+      if (RC && RISCVRegisterInfo::isRVVRegClass(RC) &&
+          !MRI.reg_nodbg_empty(Reg))
+        RVFI->setUsesVectorRegisters(true);
+    }
+    for (int FI = MFI.getObjectIndexBegin(), E = MFI.getObjectIndexEnd();
+         FI != E && !RVFI->usesVectorRegisters(); ++FI)
+      if (MFI.getStackID(FI) == TargetStackID::ScalableVector)
+        RVFI->setUsesVectorRegisters(true);
+    if (!RVFI->usesVectorRegisters()) {
+      const RISCVRegisterInfo *TRI = Subtarget.getRegisterInfo();
+      for (MCPhysReg VReg : RISCV::VRRegClass) {
+        for (MCRegister Alias : TRI->superregs_inclusive(VReg)) {
+          if (!MRI.reg_nodbg_empty(Alias)) {
+            RVFI->setUsesVectorRegisters(true);
+            break;
+          }
+        }
+        if (RVFI->usesVectorRegisters())
+          break;
+      }
+    }
+  }
+
+  // On Windows, eliminateCallFramePseudoInstr may call __chkstk (clobbering t0
+  // and t1) when lowering a large ADJCALLSTACKDOWN. Tell RA now so live values
+  // are never allocated to X5/X6 across it.
+  if (usesWindowsStackProbe(MF)) {
+    const RISCVFrameLowering *TFI = Subtarget.getFrameLowering();
+    uint64_t ProbeSize = getStackProbeSize(MF, TFI->getStackAlign());
+    for (MachineBasicBlock &MBB : MF) {
+      for (MachineInstr &MI : MBB) {
+        if (MI.getOpcode() == RISCV::ADJCALLSTACKDOWN &&
+            static_cast<uint64_t>(
+                TFI->alignSPAdjust(MI.getOperand(0).getImm())) >= ProbeSize) {
+          MI.addOperand(MF, MachineOperand::CreateReg(
+                                RISCV::X5, /*isDef=*/true, /*isImp=*/true,
+                                /*isKill=*/false, /*isDead=*/true));
+          MI.addOperand(MF, MachineOperand::CreateReg(
+                                RISCV::X6, /*isDef=*/true, /*isImp=*/true,
+                                /*isKill=*/false, /*isDead=*/true));
+        }
+      }
+    }
+  }
+
+  MFI.computeMaxCallFrameSize(MF);
   TargetLoweringBase::finalizeLowering(MF);
 }
 
@@ -31796,6 +31985,9 @@ namespace llvm::RISCVVIntrinsicsTable {
 } // namespace llvm::RISCVVIntrinsicsTable
 
 bool RISCVTargetLowering::hasInlineStackProbe(const MachineFunction &MF) const {
+  // Windows probes the stack through __chkstk instead.
+  if (Subtarget.getTargetTriple().isOSWindows())
+    return false;
 
   // If the function specifically requests inline stack probes, emit them.
   if (MF.getFunction().hasFnAttribute("probe-stack"))
@@ -31817,9 +32009,55 @@ unsigned RISCVTargetLowering::getStackProbeSize(const MachineFunction &MF,
   return StackProbeSize ? StackProbeSize : StackAlign.value();
 }
 
+bool RISCVTargetLowering::usesWindowsStackProbe(
+    const MachineFunction &MF) const {
+  return Subtarget.getTargetTriple().isOSWindows() &&
+         !MF.getFunction().hasFnAttribute("no-stack-arg-probe");
+}
+
 SDValue RISCVTargetLowering::lowerDYNAMIC_STACKALLOC(SDValue Op,
                                                      SelectionDAG &DAG) const {
   MachineFunction &MF = DAG.getMachineFunction();
+  if (usesWindowsStackProbe(MF)) {
+    // Let __chkstk probe and perform the entire allocation, including any
+    // over-alignment padding (which may itself exceed a page).
+    MVT XLenVT = Subtarget.getXLenVT();
+    SDLoc DL(Op);
+    SDValue Chain = Op.getOperand(0);
+    SDValue Size = Op.getOperand(1);
+    MaybeAlign Alignment =
+        cast<ConstantSDNode>(Op.getOperand(2))->getMaybeAlignValue();
+    Align StackAlign = Subtarget.getFrameLowering()->getStackAlign();
+
+    if (Alignment && *Alignment > StackAlign) {
+      SDValue CurSP = DAG.getCopyFromReg(Chain, DL, RISCV::X2, XLenVT);
+      Chain = CurSP.getValue(1);
+      SDValue NewSP = DAG.getNode(ISD::SUB, DL, XLenVT, CurSP, Size);
+      NewSP = DAG.getNode(
+          ISD::AND, DL, XLenVT, NewSP,
+          DAG.getSignedConstant(-static_cast<int64_t>(Alignment->value()), DL,
+                                XLenVT));
+      SDValue TotalSize = DAG.getNode(ISD::SUB, DL, XLenVT, CurSP, NewSP);
+      Chain = DAG.getNode(RISCVISD::WIN_CHKSTK_ALLOCA, DL, MVT::Other, Chain,
+                          TotalSize);
+      SDValue SP = DAG.getCopyFromReg(Chain, DL, RISCV::X2, XLenVT);
+      Chain = SP.getValue(1);
+      return DAG.getMergeValues({SP, Chain}, DL);
+    }
+
+    Size = DAG.getNode(ISD::ADD, DL, XLenVT, Size,
+                       DAG.getConstant(StackAlign.value() - 1, DL, XLenVT));
+    Size = DAG.getNode(
+        ISD::AND, DL, XLenVT, Size,
+        DAG.getSignedConstant(-static_cast<int64_t>(StackAlign.value()), DL,
+                              XLenVT));
+    Chain = DAG.getNode(RISCVISD::WIN_CHKSTK_ALLOCA, DL, MVT::Other, Chain,
+                        Size);
+    SDValue SP = DAG.getCopyFromReg(Chain, DL, RISCV::X2, XLenVT);
+    Chain = SP.getValue(1);
+    return DAG.getMergeValues({SP, Chain}, DL);
+  }
+
   if (!hasInlineStackProbe(MF))
     return SDValue();
 
@@ -31844,6 +32082,25 @@ SDValue RISCVTargetLowering::lowerDYNAMIC_STACKALLOC(SDValue Op,
   // Set the real SP to the new value with a probing loop.
   Chain = DAG.getNode(RISCVISD::PROBED_ALLOCA, dl, MVT::Other, Chain, SP);
   return DAG.getMergeValues({SP, Chain}, dl);
+}
+
+MachineBasicBlock *
+RISCVTargetLowering::emitWindowsDynamicStackAlloc(MachineInstr &MI,
+                                                  MachineBasicBlock *MBB) const {
+  // Pass the size in t1 and call __chkstk with t0 as the link register. See
+  // usesWindowsStackProbe() for the contract.
+  const RISCVInstrInfo *TII = Subtarget.getInstrInfo();
+  DebugLoc DL = MI.getDebugLoc();
+  BuildMI(*MBB, MI, DL, TII->get(TargetOpcode::COPY), RISCV::X6)
+      .add(MI.getOperand(0));
+  BuildMI(*MBB, MI, DL, TII->get(RISCV::PseudoCALLReg), RISCV::X5)
+      .addExternalSymbol("__chkstk", RISCVII::MO_CALL)
+      .addUse(RISCV::X6, RegState::Implicit)
+      .addDef(RISCV::X6, RegState::ImplicitDefine)
+      .addUse(RISCV::X2, RegState::Implicit)
+      .addDef(RISCV::X2, RegState::ImplicitDefine);
+  MI.eraseFromParent();
+  return MBB;
 }
 
 MachineBasicBlock *

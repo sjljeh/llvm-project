@@ -345,7 +345,8 @@ void RISCVAsmBackend::relaxInstruction(MCFragment &F) const {
   case RISCV::PseudoLongQC_E_BGEUI:
   case RISCV::PseudoLongCV_BEQIMM:
   case RISCV::PseudoLongCV_BNEIMM:
-    if (STI.hasFeature(RISCV::FeatureRelax)) {
+    if (STI.hasFeature(RISCV::FeatureRelax) &&
+        !STI.getTargetTriple().isOSBinFormatCOFF()) {
       // F must be linker-relaxable, or the skip would resolve to a constant.
       assert(F.isLinkerRelaxable() && F.getNext());
       MCSymbol *Skip = getContext().createTempSymbol();
@@ -363,6 +364,8 @@ void RISCVAsmBackend::relaxInstruction(MCFragment &F) const {
 // If conditions are met, compute the padding size and create a fixup encoding
 // the padding size in the addend.
 bool RISCVAsmBackend::relaxAlign(MCFragment &F, unsigned &Size) {
+  if (STI.getTargetTriple().isOSBinFormatCOFF())
+    return false;
   // Alignments before the first linker-relaxable instruction have fixed sizes
   // and do not require relocations. Alignments after a linker-relaxable
   // instruction require a relocation, even if the STI specifies norelax.
@@ -442,6 +445,8 @@ bool RISCVAsmBackend::relaxDwarfLineAddr(MCFragment &F) const {
 }
 
 bool RISCVAsmBackend::relaxDwarfCFA(MCFragment &F) const {
+  if (STI.getTargetTriple().isOSBinFormatCOFF())
+    return false;
   const MCExpr &AddrDelta = F.getDwarfAddrDelta();
   SmallVector<MCFixup, 2> Fixups;
   int64_t Value;
@@ -496,7 +501,7 @@ std::pair<bool, bool> RISCVAsmBackend::relaxLEB128(MCFragment &LF,
   if (LF.isLEBSigned())
     return std::make_pair(false, false);
   const MCExpr &Expr = LF.getLEBValue();
-  if (CLOpts.uleb128_reloc) {
+  if (CLOpts.uleb128_reloc && !STI.getTargetTriple().isOSBinFormatCOFF()) {
     LF.setVarFixups({MCFixup::create(0, &Expr, FK_Data_leb128)});
   }
   return std::make_pair(Expr.evaluateKnownAbsolute(Value, *Asm), false);
@@ -553,6 +558,8 @@ static uint64_t adjustFixupValue(const MCFixup &Fixup, uint64_t Value,
   case FK_Data_4:
   case FK_Data_8:
   case FK_Data_leb128:
+  case FK_SecRel_2:
+  case FK_SecRel_4:
     return Value;
   case RISCV::fixup_riscv_lo12_i:
   case RISCV::fixup_riscv_pcrel_lo12_i:
@@ -787,6 +794,14 @@ std::optional<bool> RISCVAsmBackend::evaluateFixup(const MCFragment &,
   case RISCV::fixup_qc_access_32:
     // Never resolved in the assembler
     return false;
+  case RISCV::fixup_riscv_pcrel_hi20:
+    // COFF represents a PC-relative address as a private HI/LO relocation
+    // pair. Keep the high half even when its target is in the same section;
+    // the low half is always emitted below and both records are required for
+    // the linker to reconstruct the implicit addend.
+    if (STI.getTargetTriple().isOSBinFormatCOFF())
+      return false;
+    return {};
   case RISCV::fixup_riscv_pcrel_lo12_i:
   case RISCV::fixup_riscv_pcrel_lo12_s: {
     AUIPCFixup =
@@ -802,6 +817,15 @@ std::optional<bool> RISCVAsmBackend::evaluateFixup(const MCFragment &,
     const MCExpr *AUIPCExpr = AUIPCFixup->getValue();
     if (!AUIPCExpr->evaluateAsRelocatable(AUIPCTarget, Asm))
       return true;
+
+    // COFF has no addend field. The low half keeps referencing the AUIPC
+    // label so the linker can pair it exactly with the high relocation, and
+    // the instruction immediate carries the low 12 bits of the AUIPC target
+    // addend. addReloc preserves that value across recordRelocation.
+    if (STI.getTargetTriple().isOSBinFormatCOFF()) {
+      Value = AUIPCTarget.getConstant();
+      return false;
+    }
     break;
   }
   }
@@ -893,6 +917,21 @@ static bool relaxableFixupNeedsRelocation(const MCFixupKind Kind) {
 bool RISCVAsmBackend::addReloc(const MCFragment &F, const MCFixup &Fixup,
                                const MCValue &Target, uint64_t &FixedValue,
                                bool IsResolved) {
+  if (STI.getTargetTriple().isOSBinFormatCOFF()) {
+    if (!IsResolved) {
+      // A PC-relative low half references the AUIPC label, but its encoded
+      // immediate is the addend computed by evaluateFixup, not the label's
+      // constant that recordRelocation would otherwise derive.
+      unsigned Kind = Fixup.getKind();
+      bool IsPCRelLo = Kind == RISCV::fixup_riscv_pcrel_lo12_i || Kind == RISCV::fixup_riscv_pcrel_lo12_s;
+      uint64_t LoAddend = FixedValue;
+      Asm->getWriter().recordRelocation(F, Fixup, Target, FixedValue);
+      if (IsPCRelLo)
+        FixedValue = LoAddend;
+    }
+    return false;
+  }
+
   uint64_t FixedValueA, FixedValueB;
   if (Target.getSubSym()) {
     assert(Target.getSpecifier() == 0 &&
@@ -1015,6 +1054,18 @@ RISCVAsmBackend::createObjectTargetWriter() const {
   return createRISCVELFObjectWriter(OSABI, Is64Bit);
 }
 
+class COFFRISCVAsmBackend : public RISCVAsmBackend {
+public:
+  COFFRISCVAsmBackend(const MCSubtargetInfo &STI, uint8_t OSABI, bool Is64Bit,
+                      bool IsLittleEndian, const MCTargetOptions &Options)
+      : RISCVAsmBackend(STI, OSABI, Is64Bit, IsLittleEndian, Options) {}
+
+  std::unique_ptr<MCObjectTargetWriter>
+  createObjectTargetWriter() const override {
+    return createRISCVWinCOFFObjectWriter(STI.getTargetTriple());
+  }
+};
+
 class DarwinRISCVAsmBackend : public RISCVAsmBackend {
 public:
   DarwinRISCVAsmBackend(const MCSubtargetInfo &STI, uint8_t OSABI, bool Is64Bit,
@@ -1061,6 +1112,9 @@ MCAsmBackend *llvm::createRISCVAsmBackend(const Target &T,
                                           const MCTargetOptions &Options) {
   const Triple &TT = STI.getTargetTriple();
   uint8_t OSABI = MCELFObjectTargetWriter::getOSABI(TT.getOS());
+  if (TT.isOSBinFormatCOFF())
+    return new COFFRISCVAsmBackend(STI, OSABI, TT.isArch64Bit(),
+                                    TT.isLittleEndian(), Options);
   if (TT.isOSBinFormatMachO())
     return new DarwinRISCVAsmBackend(STI, OSABI, TT.isArch64Bit(),
                                      TT.isLittleEndian(), Options);
