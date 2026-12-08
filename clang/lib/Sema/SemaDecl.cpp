@@ -33,6 +33,7 @@
 #include "clang/Basic/HLSLRuntime.h"
 #include "clang/Basic/PartialDiagnostic.h"
 #include "clang/Basic/SourceManager.h"
+#include "clang/Basic/TargetBuiltins.h"
 #include "clang/Basic/TargetInfo.h"
 #include "clang/Lex/HeaderSearch.h" // TODO: Sema shouldn't depend on Lex
 #include "clang/Lex/Lexer.h" // TODO: Extract static functions to fix layering.
@@ -3619,6 +3620,39 @@ struct GNUCompatibleParamWarning {
   QualType PromotedType;
 };
 
+static bool
+findMSVCCompatiblePointerParams(Sema &S, const FunctionDecl *New,
+                                const FunctionDecl *Old,
+                                SmallVectorImpl<unsigned> &MismatchedParams) {
+  if (S.getLangOpts().CPlusPlus || !S.getLangOpts().MSVCCompat)
+    return false;
+  if (Old->isImplicit() && Old->getBuiltinID())
+    return false;
+
+  const auto *NewType = New->getType()->getAs<FunctionProtoType>();
+  const auto *OldType = Old->getType()->getAs<FunctionProtoType>();
+  if (!NewType || !OldType ||
+      NewType->getNumParams() != OldType->getNumParams() ||
+      NewType->isVariadic() != OldType->isVariadic() ||
+      !S.Context.typesAreCompatible(NewType->getReturnType(),
+                                    OldType->getReturnType()))
+    return false;
+
+  for (unsigned I = 0, E = NewType->getNumParams(); I != E; ++I) {
+    QualType NewParam = NewType->getParamType(I).getUnqualifiedType();
+    QualType OldParam = OldType->getParamType(I).getUnqualifiedType();
+    if (S.Context.typesAreCompatible(NewParam, OldParam))
+      continue;
+    if (!NewParam->isPointerType() || !OldParam->isPointerType())
+      return false;
+    if (NewParam->getPointeeType().getAddressSpace() !=
+        OldParam->getPointeeType().getAddressSpace())
+      return false;
+    MismatchedParams.push_back(I);
+  }
+  return !MismatchedParams.empty();
+}
+
 } // end anonymous namespace
 
 // Determine whether the previous declaration was a definition, implicit
@@ -4535,6 +4569,16 @@ bool Sema::MergeFunctionDecl(FunctionDecl *New, NamedDecl *&OldD, Scope *S,
   // declaration, then at the very least we should use a specialized note.
   unsigned BuiltinID;
   if (Old->isImplicit() && (BuiltinID = Old->getBuiltinID())) {
+    // The NT PowerPC headers declare this builtin with the actual TEB pointer
+    // type, which is more specific than the void pointer used by the builtin
+    // table.
+    const llvm::Triple &Triple = Context.getTargetInfo().getTriple();
+    if (Triple.isPPC32() && Triple.isOSWindows() &&
+        BuiltinID == PPC::BI__builtin_get_gpr13 &&
+        New->getReturnType()->isPointerType() && New->getNumParams() == 0 &&
+        !New->isVariadic())
+      return MergeCompatibleFunctionDecls(New, Old, S, MergeTypeWithOld);
+
     // If it's actually a library-defined builtin function like 'malloc'
     // or 'printf', just warn about the incompatible redeclaration.
     if (Context.BuiltinInfo.isPredefinedLibFunction(BuiltinID)) {
@@ -4545,6 +4589,16 @@ bool Sema::MergeFunctionDecl(FunctionDecl *New, NamedDecl *&OldD, Scope *S,
     }
 
     PrevDiag = diag::note_previous_builtin_declaration;
+  }
+
+  SmallVector<unsigned, 4> MismatchedParams;
+  if (findMSVCCompatiblePointerParams(*this, New, Old, MismatchedParams)) {
+    for (unsigned I : MismatchedParams)
+      Diag(New->getParamDecl(I)->getLocation(),
+           diag::ext_ms_incompatible_function_redeclaration)
+          << I + 1 << New;
+    Diag(OldLocation, PrevDiag) << Old << Old->getType();
+    return MergeCompatibleFunctionDecls(New, Old, S, MergeTypeWithOld);
   }
 
   Diag(New->getLocation(), diag::err_conflicting_types) << New->getDeclName();
@@ -16664,9 +16718,12 @@ Decl *Sema::ActOnStartOfFunctionDef(Scope *FnBodyScope, Decl *D,
     PushFunctionScope();
   }
 
-  // Builtin functions cannot be defined.
+  // Builtin functions cannot be defined unless #pragma function selected an
+  // out-of-line implementation.
   if (unsigned BuiltinID = FD->getBuiltinID()) {
-    if (!Context.BuiltinInfo.isPredefinedLibFunction(BuiltinID) &&
+    IdentifierInfo *II = FD->getIdentifier();
+    if (!(II && MSFunctionNoBuiltins.contains(II->getName())) &&
+        !Context.BuiltinInfo.isPredefinedLibFunction(BuiltinID) &&
         !Context.BuiltinInfo.isPredefinedRuntimeFunction(BuiltinID)) {
       Diag(FD->getLocation(), diag::err_builtin_definition) << FD;
       FD->setInvalidDecl();
