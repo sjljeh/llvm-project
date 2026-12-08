@@ -12,6 +12,7 @@
 
 #include "RISCVRegisterInfo.h"
 #include "RISCV.h"
+#include "MCTargetDesc/RISCVMCTargetDesc.h"
 #include "RISCVSubtarget.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/BinaryFormat/Dwarf.h"
@@ -51,6 +52,8 @@ RISCVRegisterInfo::RISCVRegisterInfo(unsigned HwMode,
     : RISCVGenRegisterInfo(RISCV::X1, /*DwarfFlavour*/ 0, /*EHFlavor*/ 0,
                            /*PC*/ 0, HwMode),
       UserReservedRegs(getNumRegs()) {
+  RISCV_MC::initLLVMToCVRegMapping(this);
+
   // Expand the reserve-xN features to include aliases.
   for (unsigned I = 1; I != 32; ++I) {
     if (!UserReservedXRegs[I])
@@ -654,6 +657,20 @@ bool RISCVRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
   DebugLoc DL = MI.getDebugLoc();
 
   int FrameIndex = MI.getOperand(FIOperandNum).getIndex();
+
+  // LOCAL_ESCAPE does not address the frame at run time. It defines the
+  // constant consumed by llvm.localrecover in an outlined Windows SEH
+  // funclet, relative to the value returned by llvm.localaddress.
+  if (MI.getOpcode() == TargetOpcode::LOCAL_ESCAPE) {
+    MachineOperand &FI = MI.getOperand(FIOperandNum);
+    StackOffset Offset =
+        getFrameLowering(MF)->getNonLocalFrameIndexReference(MF, FrameIndex);
+    assert(!Offset.getScalable() &&
+           "nonlocal scalable frame offsets are not supported");
+    FI.ChangeToImmediate(Offset.getFixed());
+    return false;
+  }
+
   Register FrameReg;
   StackOffset Offset =
       getFrameLowering(MF)->getFrameIndexReference(MF, FrameIndex, FrameReg);
@@ -1282,4 +1299,11 @@ RISCVRegisterInfo::findVRegWithEncoding(const TargetRegisterClass &RegClass,
   if (RISCVRI::getLMul(RegClass.TSFlags) == RISCVVType::LMUL_1)
     return Reg;
   return getMatchingSuperReg(Reg, RISCV::sub_vrm1_0, &RegClass);
+}
+
+bool RISCVRegisterInfo::isIgnoredCVReg(MCRegister LLVMReg) const {
+  return !RISCV::GPRRegClass.contains(LLVMReg) &&
+         !RISCV::GPRF32RegClass.contains(LLVMReg) &&
+         !RISCV::GPRF16RegClass.contains(LLVMReg) &&
+         !isFPRegister(LLVMReg) && !RISCV::VRRegClass.contains(LLVMReg);
 }

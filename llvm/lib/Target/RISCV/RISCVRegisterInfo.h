@@ -138,6 +138,8 @@ struct RISCVRegisterInfo : public RISCVGenRegisterInfo {
   bool isArgumentRegister(const MachineFunction &MF,
                           MCRegister Reg) const override;
 
+  bool isIgnoredCVReg(MCRegister LLVMReg) const override;
+
   StringRef getRegAsmName(MCRegister Reg) const override;
 
   bool requiresRegisterScavenging(const MachineFunction &MF) const override {

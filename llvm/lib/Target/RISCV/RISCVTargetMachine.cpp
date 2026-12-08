@@ -96,7 +96,16 @@ static Reloc::Model getEffectiveRelocModel(const Triple &TT,
 static std::unique_ptr<TargetLoweringObjectFile> createTLOF(const Triple &TT) {
   if (TT.isOSBinFormatMachO())
     return std::make_unique<RISCVMachOTargetObjectFile>();
+  if (TT.isOSBinFormatCOFF())
+    return std::make_unique<TargetLoweringObjectFileCOFF>();
   return std::make_unique<RISCVELFTargetObjectFile>();
+}
+
+// PE images are placed above the first 2 GiB of the address space by default,
+// so the absolute LUI/ADDI sequences of the small code model cannot reach
+// them. Default COFF targets to PC-relative addressing instead.
+static CodeModel::Model getDefaultCodeModel(const Triple &TT) {
+  return TT.isOSBinFormatCOFF() ? CodeModel::Medium : CodeModel::Small;
 }
 
 RISCVTargetMachine::RISCVTargetMachine(const Target &T, const Triple &TT,
@@ -107,13 +116,21 @@ RISCVTargetMachine::RISCVTargetMachine(const Target &T, const Triple &TT,
                                        CodeGenOptLevel OL, bool JIT)
     : CodeGenTargetMachineImpl(T, TT, CPU, FS, Options,
                                getEffectiveRelocModel(TT, RM),
-                               getEffectiveCodeModel(CM, CodeModel::Small), OL),
+                               getEffectiveCodeModel(CM, getDefaultCodeModel(TT)),
+                               OL),
       CLOpts(cl::LibraryOptionsContext::get<RISCVOptions>(
           Options.MCOptions.LibraryOptions)),
       TLOF(createTLOF(TT)) {
   initAsmInfo();
 
   LLT::setUseExtended(true);
+
+  if (getMCAsmInfo().usesWindowsCFI()) {
+    // Unwinding can get confused if the last instruction in an
+    // exception-handling region (function, funclet, try block, etc.)
+    // is a call, and an empty function has no address range to describe.
+    this->Options.TrapUnreachable = true;
+  }
 
   // RISC-V supports the MachineOutliner.
   setMachineOutliner(true);

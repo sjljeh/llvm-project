@@ -294,6 +294,10 @@ public:
   getExceptionSelectorRegister(ExceptionHandling EH,
                                const Constant *PersonalityFn) const override;
 
+  /// Windows EH on RISC-V addresses catch objects as ordinary stack objects
+  /// relative to FP (s0) or BP (s1 when realigned).
+  bool needsFixedCatchObjects() const override { return false; }
+
   bool shouldExtendTypeInLibCall(EVT Type) const override;
   bool shouldSignExtendTypeInLibCall(Type *Ty, bool IsSigned) const override;
 
@@ -491,8 +495,22 @@ public:
 
   unsigned getStackProbeSize(const MachineFunction &MF, Align StackAlign) const;
 
+  /// True if stack allocations of at least getStackProbeSize() bytes must be
+  /// performed by the Windows stack probe routine (__chkstk).
+  ///
+  /// The RISC-V Windows __chkstk contract: the allocation size in bytes, a
+  /// multiple of the stack alignment, is passed in t1 (x6) and the routine is
+  /// called with t0 (x5) as the link register ("call t0, __chkstk"). It touches
+  /// every page of the new allocation in order, from the current SP downwards,
+  /// lowers SP by t1 and returns through t0. It may clobber t0 and t1 only.
+  /// t0 and t1 are never used to pass arguments, so they are free in prologues.
+  bool usesWindowsStackProbe(const MachineFunction &MF) const;
+
   MachineBasicBlock *emitDynamicProbedAlloc(MachineInstr &MI,
                                             MachineBasicBlock *MBB) const;
+
+  MachineBasicBlock *emitWindowsDynamicStackAlloc(MachineInstr &MI,
+                                                  MachineBasicBlock *MBB) const;
 
   ArrayRef<MCPhysReg> getRoundingControlRegisters() const override;
 
@@ -515,6 +533,7 @@ private:
                   bool IsExternWeak = false) const;
   SDValue getStaticTLSAddr(GlobalAddressSDNode *N, SelectionDAG &DAG,
                            bool UseGOT) const;
+  SDValue getWindowsTLSAddr(GlobalAddressSDNode *N, SelectionDAG &DAG) const;
   SDValue getDynamicTLSAddr(GlobalAddressSDNode *N, SelectionDAG &DAG) const;
   SDValue getTLSDescAddr(GlobalAddressSDNode *N, SelectionDAG &DAG) const;
 

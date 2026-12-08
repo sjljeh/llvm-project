@@ -38,11 +38,23 @@ public:
 
   DwarfFrameBase getDwarfFrameBase(const MachineFunction &MF) const override;
 
+  StackOffset getNonLocalFrameIndexReference(const MachineFunction &MF,
+                                             int FI) const override;
+
+  // RISC-V funclets receive the parent's frame pointer directly in s0, so the
+  // C++ EH metadata does not need an x86-style displacement to recover it.
+  unsigned getWinEHParentFrameOffset(const MachineFunction &) const override {
+    return 0;
+  }
+
   void determineCalleeSaves(MachineFunction &MF, BitVector &SavedRegs,
                             RegScavenger *RS) const override;
 
   void processFunctionBeforeFrameFinalized(MachineFunction &MF,
                                            RegScavenger *RS) const override;
+
+  void processFunctionBeforeFrameIndicesReplaced(
+      MachineFunction &MF, RegScavenger *RS) const override;
 
   bool hasBP(const MachineFunction &MF) const;
 
@@ -91,9 +103,10 @@ public:
 
   void allocateStack(MachineBasicBlock &MBB, MachineBasicBlock::iterator MBBI,
                      MachineFunction &MF, uint64_t Offset,
-                     uint64_t RealStackSize, bool EmitCFI, bool NeedProbe,
-                     uint64_t ProbeSize, uint64_t FollowupSize, bool SpillsToSP,
-                     MachineInstr::MIFlag Flag) const;
+                     uint64_t RealStackSize, bool EmitCFI, bool EmitRVUW,
+                     bool NeedProbe, uint64_t ProbeSize, uint64_t FollowupSize,
+                     bool SpillsToSP, MachineInstr::MIFlag Flag,
+                     bool ForceWinProbe = false) const;
 
   uint64_t getStackThreshold() const override;
 
@@ -105,9 +118,11 @@ protected:
 private:
   void determineFrameLayout(MachineFunction &MF) const;
   void emitCalleeSavedRVVPrologCFI(MachineBasicBlock &MBB,
-                                   MachineBasicBlock::iterator MI) const;
+                                   MachineBasicBlock::iterator MI, bool EmitCFI,
+                                   bool EmitRVUW) const;
   void emitCalleeSavedRVVEpilogCFI(MachineBasicBlock &MBB,
-                                   MachineBasicBlock::iterator MI) const;
+                                   MachineBasicBlock::iterator MI, bool EmitCFI,
+                                   bool EmitRVUW) const;
   void deallocateStack(MachineFunction &MF, MachineBasicBlock &MBB,
                        MachineBasicBlock::iterator MBBI, const DebugLoc &DL,
                        uint64_t &StackSize, int64_t CFAOffset) const;
