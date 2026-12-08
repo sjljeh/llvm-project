@@ -28149,9 +28149,10 @@ SDValue X86TargetLowering::LowerINTRINSIC_WO_CHAIN(SDValue Op,
     MachineFunction &MF = DAG.getMachineFunction();
     const X86RegisterInfo *RegInfo = Subtarget.getRegisterInfo();
     Register Reg;
-    if (RegInfo->hasBasePointer(MF))
+    if (RegInfo->hasBasePointer(MF)) {
       Reg = RegInfo->getBaseRegister();
-    else { // Handles the SP or FP case.
+      MF.getInfo<X86MachineFunctionInfo>()->setHasBasePointerUse(true);
+    } else { // Handles the SP or FP case.
       bool CantUseFP = RegInfo->hasStackRealignment(MF);
       if (CantUseFP)
         Reg = RegInfo->getPtrSizedStackRegister(MF);

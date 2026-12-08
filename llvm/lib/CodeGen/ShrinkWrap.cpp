@@ -1038,7 +1038,10 @@ bool ShrinkWrapImpl::isShrinkWrapEnabled(const MachineFunction &MF) {
   case BoolOrDefault::Default:
     return TFI->enableShrinkWrapping(MF) &&
            (!MF.usesWindowsUnwindInfo() ||
-            TFI->enableWindowsCFIShrinkWrapping(MF)) &&
+            (TFI->enableWindowsCFIShrinkWrapping(MF) &&
+             !(MF.getTarget().getMCAsmInfo().getWinEHEncodingType() ==
+                   WinEH::EncodingType::NTUW &&
+               (MF.hasEHFunclets() || MF.getFunction().hasPersonalityFn())))) &&
            // Sanitizers look at the value of the stack at the location
            // of the crash. Since a crash can happen anywhere, the
            // frame must be lowered before anything else happen for the

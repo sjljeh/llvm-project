@@ -134,8 +134,17 @@ static CPUType mapArchToCVCPUType(Triple::ArchType Type) {
     return CPUType::ARMNT;
   case Triple::ArchType::aarch64:
     return CPUType::ARM64;
+  case Triple::ArchType::alpha:
+    return CPUType::Alpha;
   case Triple::ArchType::mipsel:
     return CPUType::MIPS;
+  case Triple::ArchType::ppc:
+  case Triple::ArchType::ppcle:
+    return CPUType::PPC601;
+  case Triple::ArchType::riscv32:
+    return CPUType::RISCV32;
+  case Triple::ArchType::riscv64:
+    return CPUType::RISCV64;
   case Triple::ArchType::UnknownArch:
     return CPUType::Unknown;
   default:
@@ -1255,7 +1264,7 @@ void CodeViewDebug::emitDebugInfoForFunction(const Function *GV,
                                              FunctionInfo &FI) {
   // For each function there is a separate subsection which holds the PC to
   // file:line table.
-  const MCSymbol *Fn = Asm->getSymbol(GV);
+  const MCSymbol *Fn = Asm->getFunctionSymbolForDebug(GV);
   assert(Fn);
 
   // Switch to the to a comdat section, if appropriate.

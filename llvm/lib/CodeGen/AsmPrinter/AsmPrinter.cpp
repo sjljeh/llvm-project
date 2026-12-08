@@ -686,7 +686,13 @@ bool AsmPrinter::doInitialization(Module &M) {
     case WinEH::EncodingType::Invalid:
       break;
     case WinEH::EncodingType::X86:
+    case WinEH::EncodingType::Alpha64:
+    case WinEH::EncodingType::MIPS:
+    case WinEH::EncodingType::PPC:
+    case WinEH::EncodingType::CE:
     case WinEH::EncodingType::Itanium:
+    case WinEH::EncodingType::NTUW:
+    case WinEH::EncodingType::RISCV64:
       ES = new WinException(this);
       break;
     }
@@ -2135,8 +2141,10 @@ void AsmPrinter::emitFunctionBody() {
   int NumInstsInFunction = 0;
   // Only x86 needs this padding; the Arm unwinders back the PC up themselves.
   const Module *M = MMI->getModule();
-  bool NeedsEHaNops =
-      M->getTargetTriple().isX86() && M->getModuleFlag("eh-asynch");
+  const Function &Fn = MF->getFunction();
+  bool NeedsEHaNops = M->getTargetTriple().isX86() &&
+                      (M->getModuleFlag("eh-asynch") ||
+                       (Fn.hasPersonalityFn() && usesAsynchronousEH(Fn)));
 
   const MCSubtargetInfo *STI = nullptr;
   if (this->MF)
@@ -2184,7 +2192,7 @@ void AsmPrinter::emitFunctionBody() {
 
       // Print the assembly for the instruction.
       if (!MI.isPosition() && !MI.isImplicitDef() && !MI.isKill() &&
-          !MI.isDebugInstr()) {
+          !MI.isDebugInstr() && !MI.isMetaInstruction()) {
         HasAnyRealCode = true;
       }
 

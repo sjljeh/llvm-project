@@ -1814,11 +1814,7 @@ MCSection *TargetLoweringObjectFileCOFF::getExplicitSectionGlobal(
   StringRef COMDATSymName = "";
   if (GO->hasComdat()) {
     Selection = getSelectionForCOFF(GO);
-    const GlobalValue *ComdatGV;
-    if (Selection == COFF::IMAGE_COMDAT_SELECT_ASSOCIATIVE)
-      ComdatGV = getComdatGVForCOFF(GO);
-    else
-      ComdatGV = GO;
+    const GlobalValue *ComdatGV = getComdatGVForCOFF(GO);
 
     if (!ComdatGV->hasPrivateLinkage()) {
       MCSymbol *Sym = TM.getSymbol(ComdatGV);

@@ -109,6 +109,24 @@ SSPLayoutInfo SSPLayoutAnalysis::run(Function &F,
 
 AnalysisKey SSPLayoutAnalysis::Key;
 
+/// Whether \p F uses funclet-based EH that the stack protector cannot handle.
+/// The guard lives in the parent frame and is checked before the parent's
+/// returns; funclets end in catchret/cleanupret, never ret, so they neither
+/// read nor check it. That holds for the MSVC table-based personalities
+/// (__C_specific_handler and C++ EH) except on 32-bit x86, whose EH
+/// registration node has a fixed place in the frame.
+static bool hasUnsupportedFuncletEH(const Function &F) {
+  if (!F.hasPersonalityFn())
+    return false;
+  EHPersonality Personality = classifyEHPersonality(F.getPersonalityFn());
+  if (!isFuncletEHPersonality(Personality))
+    return false;
+  if (Personality != EHPersonality::MSVC_TableSEH &&
+      Personality != EHPersonality::MSVC_CXX)
+    return true;
+  return F.getParent()->getTargetTriple().getArch() == Triple::x86;
+}
+
 PreservedAnalyses StackProtectorPass::run(Function &F,
                                           FunctionAnalysisManager &FAM) {
   auto &Info = FAM.getResult<SSPLayoutAnalysis>(F);
@@ -118,13 +136,8 @@ PreservedAnalyses StackProtectorPass::run(Function &F,
   if (!Info.RequireStackProtector)
     return PreservedAnalyses::all();
 
-  // TODO(etienneb): Functions with funclets are not correctly supported now.
-  // Do nothing if this is funclet-based personality.
-  if (F.hasPersonalityFn()) {
-    EHPersonality Personality = classifyEHPersonality(F.getPersonalityFn());
-    if (isFuncletEHPersonality(Personality))
-      return PreservedAnalyses::all();
-  }
+  if (hasUnsupportedFuncletEH(F))
+    return PreservedAnalyses::all();
 
   auto &MAMProxy = FAM.getResult<ModuleAnalysisManagerFunctionProxy>(F);
   const ModuleLibcallLoweringInfo *LibcallLowering =
@@ -190,13 +203,8 @@ bool StackProtector::runOnFunction(Function &Fn) {
   if (!requiresStackProtector(F, &LayoutInfo.Layout))
     return false;
 
-  // TODO(etienneb): Functions with funclets are not correctly supported now.
-  // Do nothing if this is funclet-based personality.
-  if (Fn.hasPersonalityFn()) {
-    EHPersonality Personality = classifyEHPersonality(Fn.getPersonalityFn());
-    if (isFuncletEHPersonality(Personality))
-      return false;
-  }
+  if (hasUnsupportedFuncletEH(Fn))
+    return false;
 
   const TargetSubtargetInfo *Subtarget = TM->getSubtargetImpl(Fn);
   const LibcallLoweringInfo &Libcalls =
@@ -312,7 +320,11 @@ static bool HasAddressTaken(const Instruction *AI, TypeSize AllocSize,
       // Ignore intrinsics that do not become real instructions.
       // TODO: Narrow this to intrinsics that have store-like effects.
       const auto *CI = cast<CallInst>(I);
-      if (!isa<PseudoProbeInst>(CI) && !CI->isLifetimeStartOrEnd())
+      // llvm.localescape only records the local's frame offset, which SEH
+      // filters and __finally funclets use to reach it exactly as the parent
+      // does. Arrays among the escaped locals are still found by type.
+      if (!isa<PseudoProbeInst>(CI) && !CI->isLifetimeStartOrEnd() &&
+          CI->getIntrinsicID() != Intrinsic::localescape)
         return true;
       break;
     }
@@ -607,10 +619,24 @@ bool InsertStackProtectors(const TargetLowering &TLI,
   AllocaInst *AI = nullptr; // Place on stack that stores the stack guard.
   BasicBlock *FailBB = nullptr;
 
+  // Funclets execute on their own stack frame; never instrument blocks that
+  // belong to (or are shared with) an EH funclet.
+  DenseMap<BasicBlock *, ColorVector> BlockColors;
+  const BasicBlock *EntryBB = &F->getEntryBlock();
+  if (F->hasPersonalityFn() &&
+      isFuncletEHPersonality(classifyEHPersonality(F->getPersonalityFn())))
+    BlockColors = colorEHFunclets(*F);
+
   for (BasicBlock &BB : llvm::make_early_inc_range(*F)) {
     // This is stack protector auto generated check BB, skip it.
     if (&BB == FailBB)
       continue;
+    if (!BlockColors.empty()) {
+      auto It = BlockColors.find(&BB);
+      if (It == BlockColors.end() || It->second.size() != 1 ||
+          It->second.front() != EntryBB)
+        continue;
+    }
     Instruction *CheckLoc = dyn_cast<ReturnInst>(BB.getTerminator());
     if (!CheckLoc && Opts.stack_protector_check_noreturn_call)
       for (auto &Inst : BB) {
@@ -623,8 +649,9 @@ bool InsertStackProtectors(const TargetLowering &TLI,
         }
         if (auto *CB = dyn_cast<CallBase>(&Inst))
           // Do stack check before noreturn calls that aren't nounwind (e.g:
-          // __cxa_throw).
-          if (CB->doesNotReturn() && !CB->doesNotThrow()) {
+          // __cxa_throw). Never instrument calls inside an EH funclet.
+          if (CB->doesNotReturn() && !CB->doesNotThrow() &&
+              !CB->getOperandBundle(LLVMContext::OB_funclet)) {
             CheckLoc = CB;
             break;
           }
