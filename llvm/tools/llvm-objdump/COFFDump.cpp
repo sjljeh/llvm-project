@@ -22,6 +22,8 @@
 #include "llvm/Object/COFFImportFile.h"
 #include "llvm/Object/ObjectFile.h"
 #include "llvm/Support/Format.h"
+#include "llvm/Support/NTRISCWinEH.h"
+#include "llvm/Support/RISCVWinEH.h"
 #include "llvm/Support/ScopedPrinter.h"
 #include "llvm/Support/Win64EH.h"
 #include "llvm/Support/WithColor.h"
@@ -400,13 +402,14 @@ static void printCOFFSymbolAddress(raw_ostream &Out,
                                    const std::vector<RelocationRef> &Rels,
                                    uint64_t Offset, uint32_t Disp) {
   StringRef Sym;
-  if (!resolveSymbolName(Rels, Offset, Sym)) {
-    Out << Sym;
-    if (Disp > 0)
-      Out << format(" + 0x%04x", Disp);
-  } else {
+  if (Error E = resolveSymbolName(Rels, Offset, Sym)) {
+    consumeError(std::move(E));
     Out << format("0x%04x", Disp);
+    return;
   }
+  Out << Sym;
+  if (Disp > 0)
+    Out << format(" + 0x%04x", Disp);
 }
 
 static void
@@ -1051,7 +1054,574 @@ static void printRuntimeFunctionRels(const COFFObjectFile *Obj,
   }
 }
 
+namespace {
+
+struct RISCVLocatedData {
+  ArrayRef<uint8_t> Contents;
+  const coff_section *Section = nullptr;
+  std::vector<RelocationRef> Relocations;
+  uint64_t Offset = 0;
+};
+
+static Expected<RISCVLocatedData>
+locateRISCVObjectData(const COFFObjectFile *Obj,
+                      const std::vector<RelocationRef> &SourceRelocations,
+                      uint64_t RelocationOffset, uint32_t Value) {
+  SymbolRef Symbol;
+  if (Error E = resolveSymbol(SourceRelocations, RelocationOffset, Symbol))
+    return std::move(E);
+  Expected<section_iterator> SectionIt = Symbol.getSection();
+  if (!SectionIt)
+    return SectionIt.takeError();
+  if (*SectionIt == Obj->section_end())
+    return createStringError("RVUW relocation names no section");
+  const coff_section *Section = Obj->getCOFFSection(**SectionIt);
+  COFFSymbolRef COFFSym = Obj->getCOFFSymbol(Symbol);
+  uint64_t SymValue = COFFSym.getValue();
+  if (SymValue > UINT64_MAX - Value)
+    return createStringError("RVUW section offset overflows");
+  uint64_t Offset = SymValue + Value;
+  ArrayRef<uint8_t> Contents;
+  if (Error E = Obj->getSectionContents(Section, Contents))
+    return std::move(E);
+  if (Offset > Contents.size())
+    return createStringError("RVUW section offset is outside its section");
+
+  RISCVLocatedData Result{Contents.drop_front(Offset), Section, {}, Offset};
+  append_range(Result.Relocations, (**SectionIt).relocations());
+  llvm::sort(Result.Relocations, isRelocAddressLess);
+  return Result;
+}
+
+static Expected<RISCVLocatedData>
+locateRISCVImageData(const COFFObjectFile *Obj, uint32_t RVA,
+                     uint32_t MinimumSize, StringRef Description) {
+  for (const SectionRef &S : Obj->sections()) {
+    const coff_section *Section = Obj->getCOFFSection(S);
+    uint32_t SectionStart = Section->VirtualAddress;
+    if (RVA < SectionStart)
+      continue;
+    uint32_t OffsetIntoSection = RVA - SectionStart;
+    uint32_t SectionSize = Section->VirtualSize ? Section->VirtualSize
+                                                : Section->SizeOfRawData;
+    if (OffsetIntoSection >= SectionSize)
+      continue;
+    ArrayRef<uint8_t> Contents;
+    if (Error E = Obj->getSectionContents(Section, Contents))
+      return std::move(E);
+    // Bound the slice to the containing section's raw/virtual data so a
+    // malformed record cannot read across PE section boundaries.
+    uint64_t Bound = std::min<uint64_t>(Contents.size(), SectionSize);
+    if (OffsetIntoSection > Bound || MinimumSize > Bound - OffsetIntoSection)
+      return createStringError(
+          formatv("RVA 0x{0:X} for {1} exceeds section bounds", RVA,
+                  Description)
+              .str());
+    ArrayRef<uint8_t> Slice =
+        Contents.slice(OffsetIntoSection, Bound - OffsetIntoSection);
+    StringRef File = Obj->getData();
+    const uint8_t *FileBegin = reinterpret_cast<const uint8_t *>(File.begin());
+    const uint8_t *FileEnd = reinterpret_cast<const uint8_t *>(File.end());
+    if (Slice.begin() < FileBegin || Slice.end() > FileEnd)
+      return createStringError("RVUW pointer is outside the file");
+    return RISCVLocatedData{Slice, nullptr, {}, RVA};
+  }
+  return createStringError(
+      formatv("RVA 0x{0:X} for {1} not found", RVA, Description).str());
+}
+
+static void printRISCVCode(const RISCVWinEH::DecodedCode &Code,
+                           StringRef Indent) {
+  using namespace RISCVWinEH;
+  outs() << formatv("{0}+{1:X4}: {2}", Indent, Code.CodeOffset,
+                    getOpcodeName(Code.Opcode));
+  const char *Prefix = "";
+  switch (getRegisterClass(Code.Opcode)) {
+  case RegisterClass::GPR:
+    Prefix = "x";
+    break;
+  case RegisterClass::FPR:
+    Prefix = "f";
+    break;
+  case RegisterClass::VR:
+    Prefix = "v";
+    break;
+  case RegisterClass::None:
+    break;
+  }
+  bool HasOperands = false;
+  auto PrintSep = [&]() {
+    outs() << (HasOperands ? ", " : " ");
+    HasOperands = true;
+  };
+  if (*Prefix) {
+    PrintSep();
+    outs() << Prefix << unsigned(Code.Register);
+  }
+  if (Code.Opcode == UOP_GPRFromGPR || Code.Opcode == UOP_FPRFromFPR) {
+    PrintSep();
+    outs() << Prefix << Code.Operand;
+  } else if (Code.Opcode != UOP_SameGPR && Code.Opcode != UOP_SameFPR &&
+             Code.Opcode != UOP_SameFCSR && Code.Opcode != UOP_SameVR &&
+             (Code.Opcode != UOP_ReturnFromGPR || Code.Operand)) {
+    PrintSep();
+    outs() << Code.Operand;
+  }
+  if (isScaledOpcode(Code.Opcode))
+    outs() << formatv(" + {0} * vlenb", Code.Scale);
+  outs() << formatv(" (slot {0}, opinfo {1:X8})\n", Code.SlotIndex, Code.OpInfo);
+}
+
+static void printRISCVAddress(const RISCVLocatedData &Data, StringRef Label,
+                              uint64_t RelativeOffset, uint32_t Value) {
+  outs() << Label << ": ";
+  if (Data.Section)
+    printCOFFSymbolAddress(outs(), Data.Relocations, Data.Offset + RelativeOffset, Value);
+  else
+    outs() << format("0x%X", Value);
+  outs() << "\n";
+}
+
+static void printRISCVScopeTable(const COFFObjectFile *Obj,
+                                 const RISCVLocatedData &Data) {
+  if (Data.Contents.size() < 4) {
+    outs() << "      Validation Error: truncated C scope-table count\n";
+    return;
+  }
+  uint32_t Count = support::endian::read32le(Data.Contents.data());
+  if (uint64_t(Count) * 16 + 4 > Data.Contents.size()) {
+    outs() << "      Validation Error: C scope table exceeds available data\n";
+    return;
+  }
+  outs() << format("      C Scope Table (%u records):\n", Count);
+  for (uint32_t Index = 0; Index != Count; ++Index) {
+    uint64_t Offset = 4 + uint64_t(Index) * 16;
+    outs() << format("        Scope %u:\n", Index);
+    uint32_t Begin =
+        support::endian::read32le(Data.Contents.data() + Offset);
+    uint32_t End =
+        support::endian::read32le(Data.Contents.data() + Offset + 4);
+    uint32_t Handler =
+        support::endian::read32le(Data.Contents.data() + Offset + 8);
+    uint32_t Target =
+        support::endian::read32le(Data.Contents.data() + Offset + 12);
+    printRISCVAddress(Data, "          Begin Address", Offset, Begin);
+    printRISCVAddress(Data, "          End Address", Offset + 4, End);
+    printRISCVAddress(Data, "          Handler Address", Offset + 8, Handler);
+    printRISCVAddress(Data, "          Jump Target", Offset + 12, Target);
+  }
+}
+
+static void printRISCVUnwindInfo(const COFFObjectFile *Obj,
+                                 const RISCVLocatedData &Data,
+                                 uint32_t FunctionLength, bool Relocatable) {
+  using namespace RISCVWinEH;
+  outs() << "  RVUW Unwind Info:\n";
+  if (Data.Contents.size() < UnwindHeaderSize) {
+    outs() << "    Validation Error: truncated RVUW header\n\n";
+    return;
+  }
+  outs() << format("    Magic: 0x%08X\n",
+                   support::endian::read32le(Data.Contents.data()))
+         << format("    Header Size: %u\n",
+                   support::endian::read16le(Data.Contents.data() + 4))
+         << format("    Record Size: %u\n",
+                   support::endian::read32le(Data.Contents.data() + 8))
+         << format("    Flags: 0x%X\n",
+                   support::endian::read32le(Data.Contents.data() + 12))
+         << format("    Prologue End: 0x%X\n",
+                   support::endian::read32le(Data.Contents.data() + 16))
+         << format("    Establisher Frame Offset: %d\n",
+                   static_cast<int32_t>(
+                       support::endian::read32le(Data.Contents.data() + 20)))
+         << format("    Prologue Code Slots: %u\n",
+                   support::endian::read16le(Data.Contents.data() + 24))
+         << format("    Epilogue Scope Count: %u\n",
+                   support::endian::read16le(Data.Contents.data() + 26))
+         << format("    Epilogue Code Slots: %u\n",
+                   support::endian::read16le(Data.Contents.data() + 28))
+         << format("    Required State: 0x%X\n",
+                   support::endian::read16le(Data.Contents.data() + 30))
+         << format("    Establisher Register: %u\n",
+                   unsigned(Data.Contents[6]));
+
+  Expected<DecodedUnwindInfo> Decoded =
+      decodeUnwindInfo(Data.Contents, FunctionLength, Relocatable);
+  if (!Decoded) {
+    outs() << "    Validation Error: " << toString(Decoded.takeError())
+           << "\n\n";
+    return;
+  }
+
+  outs() << "    Prologue Codes:\n";
+  for (const DecodedCode &Code : Decoded->PrologCodes)
+    printRISCVCode(Code, "      ");
+  outs() << "    Epilogue Scopes:\n";
+  for (const DecodedEpilogScope &Scope : Decoded->EpilogScopes) {
+    outs() << format("      [0x%X, 0x%X), slots %u..%u:\n", Scope.StartOffset,
+                     Scope.EndOffset, Scope.FirstCodeSlot,
+                     Scope.FirstCodeSlot + Scope.CodeSlots);
+    for (const DecodedCode &Code : Scope.Codes)
+      printRISCVCode(Code, "        ");
+  }
+
+  if (Decoded->HandlerInfo) {
+    uint64_t TailOffset = Decoded->RecordSize - sizeof(Handler);
+    bool IsCSpecificHandler = false;
+    if (Relocatable && Data.Section) {
+      SymbolRef HandlerSym;
+      if (Error E = resolveSymbol(Data.Relocations, Data.Offset + TailOffset,
+                                  HandlerSym)) {
+        consumeError(std::move(E));
+      } else if (Expected<StringRef> Name = HandlerSym.getName()) {
+        IsCSpecificHandler = *Name == "__C_specific_handler";
+      } else {
+        consumeError(Name.takeError());
+      }
+    }
+    printRISCVAddress(Data, "    Exception Handler", TailOffset,
+                      Decoded->HandlerInfo->ExceptionHandlerRVA);
+    printRISCVAddress(Data, "    Handler Data", TailOffset + 4,
+                      Decoded->HandlerInfo->HandlerDataRVA);
+    // Handler data is personality-specific. Decode it as a C scope table only
+    // when the relocation identifies __C_specific_handler; C++ personalities
+    // use an unrelated FuncInfo structure, and images may not retain enough
+    // symbol information to distinguish the formats safely.
+    if (IsCSpecificHandler) {
+      Expected<RISCVLocatedData> HandlerData =
+          locateRISCVObjectData(Obj, Data.Relocations,
+                                Data.Offset + TailOffset + 4,
+                                Decoded->HandlerInfo->HandlerDataRVA);
+      if (HandlerData)
+        printRISCVScopeTable(Obj, *HandlerData);
+      else
+        consumeError(HandlerData.takeError());
+    }
+  } else if (Decoded->Chained) {
+    uint64_t TailOffset =
+        Decoded->RecordSize - sizeof(RISCVWinEH::RuntimeFunction);
+    outs() << "    Chained Runtime Function:\n";
+    printRISCVAddress(Data, "      Begin Address", TailOffset, Decoded->Chained->BeginAddress);
+    printRISCVAddress(Data, "      End Address", TailOffset + 4, Decoded->Chained->EndAddress);
+    printRISCVAddress(Data, "      Unwind Data", TailOffset + 8, Decoded->Chained->UnwindData);
+  }
+  outs() << "\n";
+}
+
+static void printRISCVUnwindInfo(const COFFObjectFile *Obj) {
+  bool Relocatable = !(Obj->getPE32Header() || Obj->getPE32PlusHeader());
+  auto PrintTable = [&](ArrayRef<uint8_t> Contents, const coff_section *PData,
+                        const std::vector<RelocationRef> &PDataRelocations) {
+    if (Contents.size() % sizeof(RISCVWinEH::RuntimeFunction)) {
+      WithColor::warning(errs())
+          << "RISC-V64 .pdata size is not a multiple of 12\n";
+      return;
+    }
+    RISCVLocatedData PDataLocation{Contents, Relocatable ? PData : nullptr,
+                                   PDataRelocations, 0};
+
+    for (uint64_t Offset = 0; Offset != Contents.size();
+         Offset += sizeof(RISCVWinEH::RuntimeFunction)) {
+      RISCVWinEH::RuntimeFunction Entry;
+      Entry.BeginAddress = support::endian::read32le(Contents.data() + Offset);
+      Entry.EndAddress =
+          support::endian::read32le(Contents.data() + Offset + 4);
+      Entry.UnwindData =
+          support::endian::read32le(Contents.data() + Offset + 8);
+      outs() << "RISC-V64 Function Table:\n";
+      printRISCVAddress(PDataLocation, "  Begin Address", Offset,
+                        Entry.BeginAddress);
+      printRISCVAddress(PDataLocation, "  End Address", Offset + 4,
+                        Entry.EndAddress);
+      printRISCVAddress(PDataLocation, "  Unwind Data", Offset + 8,
+                        Entry.UnwindData);
+
+      uint32_t FunctionLength = std::numeric_limits<uint32_t>::max();
+      if (!Relocatable) {
+        uint32_t Begin = Entry.BeginAddress;
+        uint32_t End = Entry.EndAddress;
+        if ((Begin & 1) || (End & 1)) {
+          outs() << "  Validation Error: RISC-V64 function addresses must be "
+                    "2-byte aligned\n\n";
+          continue;
+        }
+        if (End <= Begin) {
+          outs() << "  Validation Error: RISC-V64 EndAddress must be greater "
+                    "than BeginAddress\n\n";
+          continue;
+        }
+        FunctionLength = End - Begin;
+      }
+
+      Expected<RISCVLocatedData> Data =
+          Relocatable
+              ? locateRISCVObjectData(Obj, PDataRelocations, Offset + 8,
+                                      Entry.UnwindData)
+              : locateRISCVImageData(Obj, Entry.UnwindData,
+                                     RISCVWinEH::UnwindHeaderSize,
+                                     "RISC-V64 RVUW record");
+      if (!Data) {
+        WithColor::warning(errs()) << toString(Data.takeError()) << "\n";
+        continue;
+      }
+      printRISCVUnwindInfo(Obj, *Data, FunctionLength, Relocatable);
+    }
+  };
+
+  if (!Relocatable) {
+    const data_directory *Dir = Obj->getDataDirectory(COFF::EXCEPTION_TABLE);
+    if (!Dir || !Dir->Size)
+      return;
+    ArrayRef<uint8_t> Contents;
+    if (Error E = Obj->getRvaAndSizeAsBytes(
+            Dir->RelativeVirtualAddress, Dir->Size, Contents,
+            "RISC-V64 exception table")) {
+      reportError(std::move(E), Obj->getFileName());
+      return;
+    }
+    PrintTable(Contents, nullptr, {});
+    return;
+  }
+
+  for (const SectionRef &SectionRef : Obj->sections()) {
+    StringRef Name = unwrapOrError(SectionRef.getName(), Obj->getFileName());
+    if (Name != ".pdata" && !Name.starts_with(".pdata$"))
+      continue;
+    const coff_section *PData = Obj->getCOFFSection(SectionRef);
+    ArrayRef<uint8_t> Contents;
+    if (Error E = Obj->getSectionContents(PData, Contents))
+      reportError(std::move(E), Obj->getFileName());
+    std::vector<RelocationRef> PDataRelocations;
+    append_range(PDataRelocations, SectionRef.relocations());
+    llvm::sort(PDataRelocations, isRelocAddressLess);
+    PrintTable(Contents, PData, PDataRelocations);
+  }
+}
+
+// Alpha, MIPS and PowerPC: NTUW records
+// or NT 4.0 function tables.
+
+static void printNTUWCode(NTRISCWinEH::Machine M,
+                          const NTRISCWinEH::DecodedCode &Code,
+                          StringRef Indent) {
+  using namespace NTRISCWinEH;
+  outs() << formatv("{0}+{1:X4}: {2}", Indent, Code.CodeOffset,
+                    getOpcodeName(Code.Opcode));
+  unsigned Opcode = getBaseOpcode(Code.Opcode);
+  ListSeparator LS(", ");
+  outs() << " ";
+  if (directiveHasRegister(Opcode))
+    outs() << LS << getRegisterName(M, getRegisterClass(Opcode), Code.Register);
+  RegisterClass OperandClass = getOperandRegisterClass(Opcode);
+  if (OperandClass != RegisterClass::None)
+    outs() << LS << getRegisterName(M, OperandClass, Code.Operand);
+  else if (directiveHasOperand(Opcode) &&
+           (Opcode != UOP_ReturnFromGPR || Code.Operand))
+    outs() << LS << Code.Operand;
+  outs() << "\n";
+}
+
+static void printNTUWUnwindInfo(const COFFObjectFile *Obj,
+                                NTRISCWinEH::Machine M,
+                                const RISCVLocatedData &Data,
+                                bool Relocatable) {
+  using namespace NTRISCWinEH;
+  outs() << "  NTUW Unwind Info:\n";
+  Expected<DecodedUnwindInfo> Decoded =
+      decodeUnwindInfo(M, Data.Contents, Relocatable);
+  if (!Decoded) {
+    outs() << "    Validation Error: " << toString(Decoded.takeError())
+           << "\n\n";
+    return;
+  }
+  outs() << format("    Record Size: %u\n", Decoded->RecordSize)
+         << format("    Flags: 0x%X\n", Decoded->Flags)
+         << format("    Function Length: 0x%X\n", Decoded->FunctionLength)
+         << format("    Prologue End: 0x%X\n", Decoded->PrologEndOffset)
+         << "    Establisher Frame: "
+         << (Decoded->EstablisherRegister
+                 ? getRegisterName(M, RegisterClass::GPR,
+                                   Decoded->EstablisherRegister)
+                 : std::string("CFA"))
+         << format("%+d\n", Decoded->EstablisherFrameOffset)
+         << format("    Required State: 0x%X\n", Decoded->RequiredState);
+  outs() << "    Prologue Codes:\n";
+  for (const DecodedCode &Code : Decoded->PrologCodes)
+    printNTUWCode(M, Code, "      ");
+  outs() << "    Epilogue Scopes:\n";
+  for (const DecodedEpilogScope &Scope : Decoded->EpilogScopes) {
+    outs() << format("      [0x%X, 0x%X):\n", Scope.StartOffset,
+                     Scope.EndOffset);
+    for (const DecodedCode &Code : Scope.Codes)
+      printNTUWCode(M, Code, "        ");
+  }
+  if (Decoded->HandlerInfo) {
+    uint64_t TailOffset = Decoded->RecordSize - HandlerSize;
+    printRISCVAddress(Data, "    Exception Handler", TailOffset,
+                      Decoded->HandlerInfo->first);
+    printRISCVAddress(Data, "    Handler Data", TailOffset + 4,
+                      Decoded->HandlerInfo->second);
+  } else if (Decoded->Chained) {
+    uint64_t TailOffset = Decoded->RecordSize - RuntimeFunctionSize;
+    outs() << "    Chained Runtime Function:\n";
+    printRISCVAddress(Data, "      Begin Address", TailOffset,
+                      Decoded->Chained->first);
+    printRISCVAddress(Data, "      Unwind Data", TailOffset + 4,
+                      Decoded->Chained->second);
+  } else if (Decoded->Legacy) {
+    const LegacyEntry &E = *Decoded->Legacy;
+    outs() << format("    Legacy Entry: Begin 0x%X, End 0x%X, Handler 0x%X, "
+                     "Handler Data 0x%X, Prolog End 0x%X\n",
+                     E.BeginAddress, E.EndAddress, E.ExceptionHandler,
+                     E.HandlerData, E.PrologEndAddress);
+  }
+  outs() << "\n";
+}
+
+static void printNTLegacyTable(ArrayRef<uint8_t> Contents,
+                               const RISCVLocatedData &PData) {
+  using namespace NTRISCWinEH;
+  for (uint64_t Offset = 0; Offset + LegacyEntrySize <= Contents.size();
+       Offset += LegacyEntrySize) {
+    static const char *const Labels[] = {
+        "  Begin Address", "  End Address", "  Exception Handler",
+        "  Handler Data", "  Prolog End Address"};
+    outs() << "NT 4.0 Function Table:\n";
+    for (unsigned I = 0; I != 5; ++I)
+      printRISCVAddress(
+          PData, Labels[I], Offset + I * 4,
+          support::endian::read32le(Contents.data() + Offset + I * 4));
+    outs() << "\n";
+  }
+}
+
+static void printNTRISCUnwindInfo(const COFFObjectFile *Obj,
+                                  NTRISCWinEH::Machine M) {
+  using namespace NTRISCWinEH;
+  bool Relocatable = !(Obj->getPE32Header() || Obj->getPE32PlusHeader());
+  // An object marks NTUW with an absolute symbol; an image is classified by
+  // its contents.
+  bool ObjectIsNTUW = false;
+  if (Relocatable)
+    for (const SymbolRef &Sym : Obj->symbols())
+      if (Expected<StringRef> Name = Sym.getName())
+        ObjectIsNTUW |= *Name == UnwindObjectMarker;
+      else
+        consumeError(Name.takeError());
+
+  auto PrintTable = [&](ArrayRef<uint8_t> Contents, const coff_section *PData,
+                        const std::vector<RelocationRef> &PDataRelocations) {
+    RISCVLocatedData PDataLocation{Contents, Relocatable ? PData : nullptr,
+                                   PDataRelocations, 0};
+
+    bool IsNTUW = ObjectIsNTUW;
+    if (!Relocatable) {
+      TableFormat Format = classifyExceptionDirectory(
+          Contents, [&](uint32_t RVA, uint32_t Size) {
+            ArrayRef<uint8_t> Bytes;
+            if (Error E = Obj->getRvaAndSizeAsBytes(RVA, Size, Bytes)) {
+              consumeError(std::move(E));
+              return ArrayRef<uint8_t>();
+            }
+            return Bytes;
+          });
+      if (Format == TableFormat::Invalid) {
+        WithColor::warning(errs())
+            << "the exception directory is neither NTUW nor NT 4.0\n";
+        return;
+      }
+      IsNTUW = Format == TableFormat::NTUW;
+    }
+    if (!IsNTUW) {
+      if (Obj->getMachine() == COFF::IMAGE_FILE_MACHINE_ALPHA64) {
+        // AXP64's own function table format is not decoded.
+        outs() << "AXP64 Function Table (not decoded)\n";
+        return;
+      }
+      if (Contents.size() % LegacyEntrySize)
+        WithColor::warning(errs())
+            << "NT 4.0 .pdata size is not a multiple of 20\n";
+      printNTLegacyTable(Contents, PDataLocation);
+      return;
+    }
+    if (Contents.size() % RuntimeFunctionSize) {
+      WithColor::warning(errs()) << "NTUW .pdata size is not a multiple of 8\n";
+      return;
+    }
+    for (uint64_t Offset = 0; Offset != Contents.size();
+         Offset += RuntimeFunctionSize) {
+      uint32_t Begin = support::endian::read32le(Contents.data() + Offset);
+      uint32_t UnwindData =
+          support::endian::read32le(Contents.data() + Offset + 4);
+      outs() << "NTUW Function Table:\n";
+      printRISCVAddress(PDataLocation, "  Begin Address", Offset, Begin);
+      printRISCVAddress(PDataLocation, "  Unwind Data", Offset + 4, UnwindData);
+      if (UnwindData & PackedFlag) {
+        Expected<DecodedUnwindInfo> Packed =
+            decodePackedUnwindData(M, UnwindData);
+        if (Packed)
+          outs() << format("  Packed: Frameless, Function Length: 0x%X\n\n",
+                           Packed->FunctionLength);
+        else
+          outs() << "  Validation Error: " << toString(Packed.takeError())
+                 << "\n\n";
+        continue;
+      }
+      Expected<RISCVLocatedData> Data =
+          Relocatable ? locateRISCVObjectData(Obj, PDataRelocations, Offset + 4,
+                                              UnwindData)
+                      : locateRISCVImageData(Obj, UnwindData, UnwindHeaderSize,
+                                             "NTUW record");
+      if (!Data) {
+        WithColor::warning(errs()) << toString(Data.takeError()) << "\n";
+        continue;
+      }
+      printNTUWUnwindInfo(Obj, M, *Data, Relocatable);
+    }
+  };
+
+  if (!Relocatable) {
+    const data_directory *Dir = Obj->getDataDirectory(COFF::EXCEPTION_TABLE);
+    if (!Dir || !Dir->Size)
+      return;
+    ArrayRef<uint8_t> Contents;
+    if (Error E = Obj->getRvaAndSizeAsBytes(
+            Dir->RelativeVirtualAddress, Dir->Size, Contents,
+            "NT RISC exception table")) {
+      reportError(std::move(E), Obj->getFileName());
+      return;
+    }
+    PrintTable(Contents, nullptr, {});
+    return;
+  }
+
+  for (const SectionRef &SectionRef : Obj->sections()) {
+    StringRef Name = unwrapOrError(SectionRef.getName(), Obj->getFileName());
+    if (Name != ".pdata" && !Name.starts_with(".pdata$"))
+      continue;
+    const coff_section *PData = Obj->getCOFFSection(SectionRef);
+    ArrayRef<uint8_t> Contents;
+    if (Error E = Obj->getSectionContents(PData, Contents))
+      reportError(std::move(E), Obj->getFileName());
+    std::vector<RelocationRef> PDataRelocations;
+    append_range(PDataRelocations, SectionRef.relocations());
+    llvm::sort(PDataRelocations, isRelocAddressLess);
+    PrintTable(Contents, PData, PDataRelocations);
+  }
+}
+
+} // namespace
+
 void objdump::printCOFFUnwindInfo(const COFFObjectFile *Obj) {
+  if (Obj->getMachine() == COFF::IMAGE_FILE_MACHINE_RISCV64) {
+    printRISCVUnwindInfo(Obj);
+    return;
+  }
+  if (std::optional<NTRISCWinEH::Machine> M =
+          NTRISCWinEH::getMachine(Obj->getMachine())) {
+    printNTRISCUnwindInfo(Obj, *M);
+    return;
+  }
   if (Obj->getMachine() != COFF::IMAGE_FILE_MACHINE_AMD64) {
     WithColor::error(errs(), "llvm-objdump")
         << "unsupported image machine type "

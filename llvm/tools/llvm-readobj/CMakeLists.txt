@@ -20,7 +20,9 @@ add_llvm_tool(llvm-readobj
   ELFDumper.cpp
   llvm-readobj.cpp
   MachODumper.cpp
+  NTRISCWinEHDumper.cpp
   ObjDumper.cpp
+  RISCVWinEHDumper.cpp
   WasmDumper.cpp
   Win64EHDumper.cpp
   WindowsResourceDumper.cpp

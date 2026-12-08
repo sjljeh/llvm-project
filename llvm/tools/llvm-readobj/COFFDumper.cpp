@@ -12,7 +12,9 @@
 //===----------------------------------------------------------------------===//
 
 #include "ARMWinEHPrinter.h"
+#include "NTRISCWinEHDumper.h"
 #include "ObjDumper.h"
+#include "RISCVWinEHDumper.h"
 #include "StackMapPrinter.h"
 #include "Win64EHDumper.h"
 #include "llvm-readobj.h"
@@ -86,6 +88,7 @@ public:
   void printSectionHeaders() override;
   void printRelocations() override;
   void printUnwindInfo() override;
+  void printPPCRuntimeFunctions();
 
   void printNeededLibraries() override;
 
@@ -343,6 +346,8 @@ void COFFDumper::printBinaryBlockWithRelocs(StringRef Label,
 constexpr EnumStringDef<COFF::MachineTypes> ImageFileMachineTypeDefs[] = {
     LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_FILE_MACHINE_UNKNOWN),
     LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_FILE_MACHINE_AM33),
+    LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_FILE_MACHINE_ALPHA),
+    LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_FILE_MACHINE_ALPHA64),
     LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_FILE_MACHINE_AMD64),
     LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_FILE_MACHINE_ARM),
     LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_FILE_MACHINE_ARM64),
@@ -359,6 +364,8 @@ constexpr EnumStringDef<COFF::MachineTypes> ImageFileMachineTypeDefs[] = {
     LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_FILE_MACHINE_POWERPC),
     LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_FILE_MACHINE_POWERPCFP),
     LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_FILE_MACHINE_R4000),
+    LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_FILE_MACHINE_RISCV32),
+    LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_FILE_MACHINE_RISCV64),
     LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_FILE_MACHINE_SH3),
     LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_FILE_MACHINE_SH3DSP),
     LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_FILE_MACHINE_SH4),
@@ -1829,6 +1836,58 @@ void COFFDumper::printSymbol(const SymbolRef &Sym) {
   }
 }
 
+// Windows NT PowerPC function table entries have no unwind codes; the
+// unwinder decodes the prologue that ends at PrologEndAddress.
+void COFFDumper::printPPCRuntimeFunctions() {
+  static const char *const Fields[] = {"BeginAddress", "EndAddress",
+                                       "ExceptionHandler", "HandlerData",
+                                       "PrologEndAddress"};
+  auto PrintEntries = [&](ArrayRef<uint8_t> Contents,
+                          const coff_section *PData) {
+    for (size_t Offset = 0; Offset + 20 <= Contents.size(); Offset += 20) {
+      DictScope RF(W, "RuntimeFunction");
+      for (unsigned I = 0; I != std::size(Fields); ++I) {
+        uint32_t Value =
+            support::endian::read32le(Contents.data() + Offset + I * 4);
+        StringRef SymName;
+        if (PData && Obj->isRelocatableObject() &&
+            !resolveSymbolName(PData, Offset + I * 4, SymName)) {
+          W.startLine() << Fields[I] << ": " << SymName;
+          if (Value)
+            W.getOStream() << " +0x" << utohexstr(Value);
+          W.getOStream() << "\n";
+        } else {
+          W.printHex(Fields[I], Value);
+        }
+      }
+    }
+  };
+
+  if (!Obj->isRelocatableObject()) {
+    const data_directory *Dir = Obj->getDataDirectory(COFF::EXCEPTION_TABLE);
+    if (!Dir || !Dir->Size)
+      return;
+    ArrayRef<uint8_t> Contents;
+    if (Error E = Obj->getRvaAndSizeAsBytes(
+            Dir->RelativeVirtualAddress, Dir->Size, Contents,
+            "PowerPC exception table"))
+      reportError(std::move(E), Obj->getFileName());
+    PrintEntries(Contents, nullptr);
+    return;
+  }
+
+  for (const SectionRef &Section : Obj->sections()) {
+    StringRef Name = unwrapOrError(Obj->getFileName(), Section.getName());
+    if (Name != ".pdata" && !Name.starts_with(".pdata$"))
+      continue;
+    const coff_section *PData = Obj->getCOFFSection(Section);
+    ArrayRef<uint8_t> Contents;
+    if (Error E = Obj->getSectionContents(PData, Contents))
+      reportError(std::move(E), Obj->getFileName());
+    PrintEntries(Contents, PData);
+  }
+}
+
 void COFFDumper::printUnwindInfo() {
   ListScope D(W, "UnwindInformation");
   switch (Obj->getMachine()) {
@@ -1852,6 +1911,38 @@ void COFFDumper::printUnwindInfo() {
                                        COFF::IMAGE_FILE_MACHINE_ARMNT);
     // TODO Propagate the error.
     consumeError(Decoder.dumpProcedureData(*Obj));
+    break;
+  }
+  case COFF::IMAGE_FILE_MACHINE_POWERPC:
+    if (!NTRISCWinEH::Dumper::usesNTUW(*Obj)) {
+      printPPCRuntimeFunctions();
+      break;
+    }
+    [[fallthrough]];
+  case COFF::IMAGE_FILE_MACHINE_ALPHA:
+  case COFF::IMAGE_FILE_MACHINE_ALPHA64:
+  case COFF::IMAGE_FILE_MACHINE_R4000: {
+    NTRISCWinEH::Dumper Dumper(W);
+    NTRISCWinEH::Dumper::SymbolResolver Resolver =
+        [](const object::coff_section *Section, uint64_t Offset,
+           SymbolRef &Symbol, void *UserData) -> std::error_code {
+      auto *COFF = reinterpret_cast<COFFDumper *>(UserData);
+      return COFF->resolveSymbol(Section, Offset, Symbol);
+    };
+    NTRISCWinEH::Dumper::Context Ctx(*Obj, Resolver, this);
+    Dumper.printData(Ctx);
+    break;
+  }
+  case COFF::IMAGE_FILE_MACHINE_RISCV64: {
+    RISCVWinEH::Dumper Dumper(W);
+    RISCVWinEH::Dumper::SymbolResolver Resolver =
+        [](const object::coff_section *Section, uint64_t Offset,
+           SymbolRef &Symbol, void *UserData) -> std::error_code {
+      auto *COFF = reinterpret_cast<COFFDumper *>(UserData);
+      return COFF->resolveSymbol(Section, Offset, Symbol);
+    };
+    RISCVWinEH::Dumper::Context Ctx(*Obj, Resolver, this);
+    Dumper.printData(Ctx);
     break;
   }
   default:
@@ -2003,7 +2094,7 @@ void COFFDumper::printCOFFDirectives() {
   }
 }
 
-static std::string getBaseRelocTypeName(uint8_t Type) {
+static std::string getBaseRelocTypeName(uint8_t Type, uint16_t Machine) {
   switch (Type) {
   case COFF::IMAGE_REL_BASED_ABSOLUTE:
     return "ABSOLUTE";
@@ -2015,8 +2106,27 @@ static std::string getBaseRelocTypeName(uint8_t Type) {
     return "HIGHLOW";
   case COFF::IMAGE_REL_BASED_HIGHADJ:
     return "HIGHADJ";
+  case COFF::IMAGE_REL_BASED_MIPS_JMPADDR:
+    if (Machine == COFF::IMAGE_FILE_MACHINE_R4000)
+      return "MIPS_JMPADDR";
+    if (Machine == COFF::IMAGE_FILE_MACHINE_RISCV32 ||
+        Machine == COFF::IMAGE_FILE_MACHINE_RISCV64)
+      return "RISCV_HIGH20";
+    return "unknown (" + llvm::utostr(Type) + ")";
   case COFF::IMAGE_REL_BASED_ARM_MOV32T:
+    if (Machine == COFF::IMAGE_FILE_MACHINE_RISCV32 ||
+        Machine == COFF::IMAGE_FILE_MACHINE_RISCV64)
+      return "RISCV_LOW12I";
     return "ARM_MOV32(T)";
+  case COFF::IMAGE_REL_BASED_RISCV_LOW12S:
+    if (Machine == COFF::IMAGE_FILE_MACHINE_RISCV32 ||
+        Machine == COFF::IMAGE_FILE_MACHINE_RISCV64)
+      return "RISCV_LOW12S";
+    return "unknown (" + llvm::utostr(Type) + ")";
+  case COFF::IMAGE_REL_BASED_MIPS_JMPADDR16:
+    if (Machine == COFF::IMAGE_FILE_MACHINE_R4000)
+      return "MIPS_JMPADDR16";
+    return "unknown (" + llvm::utostr(Type) + ")";
   case COFF::IMAGE_REL_BASED_DIR64:
     return "DIR64";
   default:
@@ -2034,7 +2144,7 @@ void COFFDumper::printCOFFBaseReloc() {
     if (Error E = I.getType(Type))
       reportError(std::move(E), Obj->getFileName());
     DictScope Import(W, "Entry");
-    W.printString("Type", getBaseRelocTypeName(Type));
+    W.printString("Type", getBaseRelocTypeName(Type, Obj->getMachine()));
     W.printHex("Address", RVA);
   }
 }
