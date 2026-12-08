@@ -62,6 +62,17 @@ public:
   virtual void emitIntTextAttribute(unsigned Attribute, unsigned IntValue,
                                     StringRef StringValue);
 
+  // ReactOS RISC-V64 RVUW state directives. Opcode is a
+  // RISCVWinEH::UnwindOpcodes value (always the small form; the encoder picks
+  // the large form). Register operands are architectural register numbers in
+  // the register file the opcode names, not LLVM register identifiers.
+  virtual void emitRVUWRule(unsigned Opcode, unsigned Register, int64_t Operand,
+                            int64_t Scale = 0) {}
+  virtual void emitRVUWEstablisher(unsigned Register, int64_t Offset) {}
+  virtual void emitRVUWPrologEnd() {}
+  virtual void emitRVUWEpilogStart() {}
+  virtual void emitRVUWEpilogEnd() {}
+
   void emitTargetAttributes(const MCSubtargetInfo &STI, bool EmitStackAlign);
   void setTargetABI(RISCVABI::ABI ABI);
   RISCVABI::ABI getTargetABI() const { return TargetABI; }
@@ -96,6 +107,25 @@ public:
   void emitDirectiveOptionRVC() override;
   void emitDirectiveOptionNoRVC() override;
   void emitDirectiveVariantCC(MCSymbol &Symbol) override;
+  void emitRVUWRule(unsigned Opcode, unsigned Register, int64_t Operand,
+                    int64_t Scale = 0) override;
+  void emitRVUWEstablisher(unsigned Register, int64_t Offset) override;
+  void emitRVUWPrologEnd() override;
+  void emitRVUWEpilogStart() override;
+  void emitRVUWEpilogEnd() override;
+};
+
+class RISCVTargetWinCOFFStreamer : public RISCVTargetStreamer {
+public:
+  RISCVTargetWinCOFFStreamer(MCStreamer &S) : RISCVTargetStreamer(S) {}
+
+  void emitRVUWRule(unsigned Opcode, unsigned Register, int64_t Operand,
+                    int64_t Scale = 0) override;
+  void emitRVUWEstablisher(unsigned Register, int64_t Offset) override;
+  void emitRVUWPrologEnd() override;
+  void emitRVUWEpilogStart() override;
+  void emitRVUWEpilogEnd() override;
+
 };
 
 }

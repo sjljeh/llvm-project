@@ -66,6 +66,9 @@ private:
   uint64_t RVVPadding = 0;
   /// Size of stack frame to save callee saved registers
   unsigned CalleeSavedStackSize = 0;
+  /// True when instruction selection produced vector registers or scalable
+  /// stack objects, so register allocation may create RVV stack state.
+  bool UsesVectorRegisters = false;
 
   /// Incoming indirect argument pointers saved as virtual registers, keyed by
   /// formal parameter index. Used for musttail forwarding of indirect args.
@@ -100,6 +103,10 @@ private:
 
   /// Whether the function has cf-protection-branch module flag set.
   bool CFProtectionBranch = false;
+
+  /// Outgoing call frame size reserved in Windows EH funclets when the parent
+  /// cannot reserve a call frame (e.g., due to dynamic allocas or RVV stack).
+  uint64_t WinEHFuncletCallFrameSize = 0;
 
 public:
   RISCVMachineFunctionInfo(const Function &F, const RISCVSubtarget *STI);
@@ -139,12 +146,18 @@ public:
 
   bool useSaveRestoreLibCalls(const MachineFunction &MF) const {
     // We cannot use fixed locations for the callee saved spill slots if the
-    // function uses a varargs save area, or is an interrupt handler.
+    // function uses a varargs save area, is an interrupt handler, or has
+    // Windows EH funclets (whose CATCHRET/CLEANUPRET terminators cannot be
+    // replaced by a tail call to __riscv_restore_N).
     return !isPushable(MF) &&
            MF.getSubtarget<RISCVSubtarget>().enableSaveRestore() &&
            VarArgsSaveSize == 0 && !MF.getFrameInfo().hasTailCall() &&
-           !MF.getFunction().hasFnAttribute("interrupt");
+           !MF.getFunction().hasFnAttribute("interrupt") &&
+           !MF.hasEHFunclets();
   }
+
+  bool usesVectorRegisters() const { return UsesVectorRegisters; }
+  void setUsesVectorRegisters(bool Value) { UsesVectorRegisters = Value; }
 
   uint64_t getRVVStackSize() const { return RVVStackSize; }
   void setRVVStackSize(uint64_t Size) { RVVStackSize = Size; }
@@ -292,6 +305,13 @@ public:
   void setDynamicAllocation() { HasDynamicAllocation = true; }
 
   bool hasCFProtectionBranch() const { return CFProtectionBranch; }
+
+  uint64_t getWinEHFuncletCallFrameSize() const {
+    return WinEHFuncletCallFrameSize;
+  }
+  void setWinEHFuncletCallFrameSize(uint64_t Size) {
+    WinEHFuncletCallFrameSize = Size;
+  }
 };
 
 } // end namespace llvm

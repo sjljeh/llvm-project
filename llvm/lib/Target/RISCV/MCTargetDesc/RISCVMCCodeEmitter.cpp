@@ -314,7 +314,8 @@ void RISCVMCCodeEmitter::expandAddTPRel(const MCInst &MI,
          "Expected tprel_add relocation on TP-relative symbol");
 
   addFixup(Fixups, 0, Expr, ELF::R_RISCV_TPREL_ADD);
-  if (STI.hasFeature(RISCV::FeatureRelax))
+  if (STI.hasFeature(RISCV::FeatureRelax) &&
+      !STI.getTargetTriple().isOSBinFormatCOFF())
     Fixups.back().setLinkerRelaxable();
 
   // Emit a normal ADD instruction with the given operands.
@@ -554,7 +555,8 @@ void RISCVMCCodeEmitter::expandPseudoQCAccess(
   // Only emit the qc.access fixup if linker relaxation is enabled. The pass has
   // already checked for this before using the Pseudos, but the user may have
   // written the instructions directly in assembly.
-  if (!STI.hasFeature(RISCV::FeatureRelax))
+  if (!STI.hasFeature(RISCV::FeatureRelax) ||
+      STI.getTargetTriple().isOSBinFormatCOFF())
     return;
 
   const MCOperand &AccessSymbol = MI.getOperand(3);
@@ -783,7 +785,8 @@ RISCVMCCodeEmitter::getImmOpValueZibi(const MCInst &MI, unsigned OpNo,
 uint64_t RISCVMCCodeEmitter::getImmOpValue(const MCInst &MI, unsigned OpNo,
                                            SmallVectorImpl<MCFixup> &Fixups,
                                            const MCSubtargetInfo &STI) const {
-  bool EnableRelax = STI.hasFeature(RISCV::FeatureRelax);
+  bool EnableRelax = STI.hasFeature(RISCV::FeatureRelax) &&
+                     !STI.getTargetTriple().isOSBinFormatCOFF();
   const MCOperand &MO = MI.getOperand(OpNo);
 
   MCInstrDesc const &Desc = MCII.get(MI.getOpcode());

@@ -11,10 +11,10 @@
 //===----------------------------------------------------------------------===//
 
 #include "RISCVMCAsmInfo.h"
+#include "llvm/ADT/Enum.h"
 #include "llvm/BinaryFormat/Dwarf.h"
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/MC/MCExpr.h"
-#include "llvm/MC/MCStreamer.h"
 #include "llvm/TargetParser/Triple.h"
 using namespace llvm;
 
@@ -28,6 +28,11 @@ static void printSpecifierExpr(const MCAsmInfo &MAI, raw_ostream &OS,
   if (HasSpecifier)
     OS << ')';
 }
+
+constexpr EnumStringDef<MCAsmInfo::AtSpecifierKind> COFFAtSpecifierDefs[] = {
+    {{"IMGREL"}, MCSymbolRefExpr::VK_COFF_IMGREL32},
+};
+constexpr auto COFFAtSpecifiers = BUILD_ENUM_STRINGS(COFFAtSpecifierDefs);
 
 RISCVMCAsmInfo::RISCVMCAsmInfo(const Triple &TT, const MCTargetOptions &Options)
     : MCAsmInfoELF(TT, Options) {
@@ -47,6 +52,43 @@ RISCVMCAsmInfo::RISCVMCAsmInfo(const Triple &TT, const MCTargetOptions &Options)
   // .bss is supported without .section.
   SectionDirectives.insert(".bss");
 
+  SpecifierExprPrintFn = printSpecifierExpr;
+}
+
+RISCVMCAsmInfoMicrosoftCOFF::RISCVMCAsmInfoMicrosoftCOFF(
+    const Triple &TT, const MCTargetOptions &Options)
+    : MCAsmInfoMicrosoft(Options) {
+  IsLittleEndian = TT.isLittleEndian();
+  CodePointerSize = CalleeSaveStackSlotSize = TT.isArch64Bit() ? 8 : 4;
+  InternalSymbolPrefix = ".L";
+  CommentString = "#";
+  AlignmentIsInBytes = false;
+  SupportsDebugInformation = true;
+  if (TT.isRISCV64())
+    WinEHEncodingType = WinEH::EncodingType::RISCV64;
+  DwarfRegNumForCFI = false;
+  initializeAtSpecifiers(COFFAtSpecifiers);
+  SpecifierExprPrintFn = printSpecifierExpr;
+}
+
+RISCVMCAsmInfoGNUCOFF::RISCVMCAsmInfoGNUCOFF(const Triple &TT,
+                                             const MCTargetOptions &Options)
+    : MCAsmInfoGNUCOFF(Options) {
+  IsLittleEndian = TT.isLittleEndian();
+  CodePointerSize = CalleeSaveStackSlotSize = TT.isArch64Bit() ? 8 : 4;
+  InternalSymbolPrefix = ".L";
+  CommentString = "#";
+  AlignmentIsInBytes = false;
+  SupportsDebugInformation = true;
+  if (TT.isRISCV64()) {
+    WinEHEncodingType = WinEH::EncodingType::RISCV64;
+    // RVUW metadata has the same lifetime as the function it describes.  Use
+    // real associative COMDATs even in the GNU environment so dead stripping
+    // and COMDAT selection cannot orphan .pdata, .xdata, or handler data.
+    HasCOFFAssociativeComdats = true;
+  }
+  DwarfRegNumForCFI = false;
+  initializeAtSpecifiers(COFFAtSpecifiers);
   SpecifierExprPrintFn = printSpecifierExpr;
 }
 

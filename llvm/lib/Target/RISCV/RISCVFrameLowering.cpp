@@ -16,6 +16,7 @@
 #include "RISCVMachineFunctionInfo.h"
 #include "RISCVSubtarget.h"
 #include "llvm/BinaryFormat/Dwarf.h"
+#include "llvm/CodeGen/Analysis.h"
 #include "llvm/CodeGen/CFIInstBuilder.h"
 #include "llvm/CodeGen/LivePhysRegs.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
@@ -24,9 +25,13 @@
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/RegisterScavenging.h"
 #include "llvm/CodeGen/TargetFrameLowering.h"
+#include "llvm/CodeGen/WinEHFuncInfo.h"
 #include "llvm/IR/DiagnosticInfo.h"
+#include "llvm/IR/EHPersonalities.h"
+#include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCDwarf.h"
 #include "llvm/Support/LEB128.h"
+#include "llvm/Support/RISCVWinEH.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -117,6 +122,94 @@ static const std::pair<MCPhysReg, int8_t> FixedCSRFIQCIInterruptMap[] = {
 /// Returns true if DWARF CFI instructions ("frame moves") should be emitted.
 static bool needsDwarfCFI(const MachineFunction &MF) {
   return MF.needsFrameMoves();
+}
+
+/// Returns true when the ReactOS RISC-V64 Windows unwind format (RVUW) is the
+/// runtime unwind authority for this function.
+static bool needsRVUW(const MachineFunction &MF) {
+  const Triple &TT = MF.getTarget().getTargetTriple();
+  return TT.isRISCV64() && TT.isOSBinFormatCOFF() && MF.needsWinCFI();
+}
+
+/// Emits an RVUW state transition that takes effect after the instruction
+/// preceding MBBI. Register numbers are architectural encodings.
+static void emitRVUWRule(MachineBasicBlock &MBB,
+                         MachineBasicBlock::iterator MBBI, const DebugLoc &DL,
+                         const TargetInstrInfo &TII, unsigned Opcode,
+                         unsigned Reg, int64_t Operand, int64_t Scale,
+                         MachineInstr::MIFlag Flag) {
+  BuildMI(MBB, MBBI, DL, TII.get(RISCV::RVUW_Rule))
+      .addImm(Opcode)
+      .addImm(Reg)
+      .addImm(Operand)
+      .addImm(Scale)
+      .setMIFlag(Flag);
+}
+
+/// Adjusts SP by a fixed Delta. With EmitRVUW, describes CFA = sp + offset
+/// after every instruction that writes SP, so that an intermediate SP (an
+/// adjustment split into two ADDIs) never has a stale rule; CFAAfter is the
+/// CFA offset once the whole adjustment is done.
+static void adjustSPForRVUW(const RISCVSubtarget &STI, MachineBasicBlock &MBB,
+                            MachineBasicBlock::iterator MBBI,
+                            const DebugLoc &DL, int64_t Delta, int64_t CFAAfter,
+                            bool EmitRVUW, MachineInstr::MIFlag Flag,
+                            Align StackAlign) {
+  const RISCVRegisterInfo *RI = STI.getRegisterInfo();
+  MachineInstr *Before = MBBI == MBB.begin() ? nullptr : &*std::prev(MBBI);
+  RI->adjustReg(MBB, MBBI, DL, RISCV::X2, RISCV::X2,
+                StackOffset::getFixed(Delta), Flag, StackAlign);
+  if (!EmitRVUW)
+    return;
+
+  SmallVector<MachineInstr *, 4> SPWriters;
+  for (auto I = Before ? std::next(Before->getIterator()) : MBB.begin();
+       I != MBBI; ++I)
+    if (I->modifiesRegister(RISCV::X2, RI))
+      SPWriters.push_back(&*I);
+  int64_t CFAOffset = CFAAfter + Delta;
+  for (MachineInstr *MI : SPWriters) {
+    if (MI->getOpcode() == RISCV::ADDI && MI->getOperand(1).isReg() &&
+        MI->getOperand(1).getReg() == RISCV::X2 && MI->getOperand(2).isImm())
+      CFAOffset -= MI->getOperand(2).getImm();
+    else
+      CFAOffset = CFAAfter;
+    if (MI == SPWriters.back())
+      CFAOffset = CFAAfter;
+    emitRVUWRule(MBB, std::next(MI->getIterator()), DL, *STI.getInstrInfo(),
+                 RISCVWinEH::UOP_SetCFA, RI->getEncodingValue(RISCV::X2),
+                 CFAOffset, 0, Flag);
+  }
+}
+
+/// Describes the save of a callee-saved register at CFA + Offset.
+static void emitRVUWSave(MachineBasicBlock &MBB,
+                         MachineBasicBlock::iterator MBBI, const DebugLoc &DL,
+                         const RISCVSubtarget &STI, MCRegister Reg,
+                         int64_t Offset, MachineInstr::MIFlag Flag) {
+  const RISCVRegisterInfo *RI = STI.getRegisterInfo();
+  unsigned Opcode = RISCV::FPR64RegClass.contains(Reg) ||
+                            RISCV::FPR32RegClass.contains(Reg) ||
+                            RISCV::FPR16RegClass.contains(Reg)
+                        ? RISCVWinEH::UOP_SaveFPR
+                        : RISCVWinEH::UOP_SaveGPR;
+  emitRVUWRule(MBB, MBBI, DL, *STI.getInstrInfo(), Opcode,
+               RI->getEncodingValue(Reg), Offset, 0, Flag);
+}
+
+/// Describes the restore of a callee-saved register.
+static void emitRVUWSame(MachineBasicBlock &MBB,
+                         MachineBasicBlock::iterator MBBI, const DebugLoc &DL,
+                         const RISCVSubtarget &STI, MCRegister Reg,
+                         MachineInstr::MIFlag Flag) {
+  const RISCVRegisterInfo *RI = STI.getRegisterInfo();
+  unsigned Opcode = RISCV::FPR64RegClass.contains(Reg) ||
+                            RISCV::FPR32RegClass.contains(Reg) ||
+                            RISCV::FPR16RegClass.contains(Reg)
+                        ? RISCVWinEH::UOP_SameFPR
+                        : RISCVWinEH::UOP_SameGPR;
+  emitRVUWRule(MBB, MBBI, DL, *STI.getInstrInfo(), Opcode,
+               RI->getEncodingValue(Reg), 0, 0, Flag);
 }
 
 // For now we use x3, a.k.a gp, as pointer to shadow call stack.
@@ -635,8 +728,17 @@ bool RISCVFrameLowering::hasFPImpl(const MachineFunction &MF) const {
   const TargetRegisterInfo *RegInfo = MF.getSubtarget().getRegisterInfo();
 
   const MachineFrameInfo &MFI = MF.getFrameInfo();
-  if (MF.disableFramePointerElim() || RegInfo->hasStackRealignment(MF) ||
-      MFI.hasVarSizedObjects() || MFI.isFrameAddressTaken())
+  if (MF.hasEHFunclets() || MF.disableFramePointerElim() ||
+      RegInfo->hasStackRealignment(MF) || MFI.hasVarSizedObjects() ||
+      MFI.isFrameAddressTaken())
+    return true;
+
+  // The inline RVV probe loop decrements SP and the remaining-size register
+  // in separate steps, so at its probing store the CFA is not a register plus
+  // a (scaled) constant. Keep the RVUW CFA on the frame pointer there.
+  if (needsRVUW(MF) &&
+      MF.getInfo<RISCVMachineFunctionInfo>()->usesVectorRegisters() &&
+      STI.getTargetLowering()->hasInlineStackProbe(MF))
     return true;
 
   // With large callframes around we may need to use FP to access the scavenging
@@ -659,6 +761,12 @@ bool RISCVFrameLowering::hasFPImpl(const MachineFunction &MF) const {
 bool RISCVFrameLowering::hasBP(const MachineFunction &MF) const {
   const MachineFrameInfo &MFI = MF.getFrameInfo();
   const TargetRegisterInfo *TRI = STI.getRegisterInfo();
+
+  // A realigned frame with Windows EH funclets publishes BP as its
+  // establisher frame: funclets reach the parent's locals through it, because
+  // the realignment gap makes them unreachable at a constant offset from FP.
+  if (MF.hasEHFunclets() && TRI->hasStackRealignment(MF))
+    return true;
 
   // If we do not reserve stack space for outgoing arguments in prologue,
   // we will adjust the stack pointer before call instruction. After the
@@ -688,6 +796,29 @@ void RISCVFrameLowering::determineFrameLayout(MachineFunction &MF) const {
   // Make sure the frame is aligned.
   FrameSize = alignTo(FrameSize, StackAlign);
 
+  // In a realigned frame with Windows C++ EH, catch objects are addressed
+  // relative to BP (s1). WinException reserves offset 0 to mean "no catch
+  // object", so ensure no catch object lands at BP + 0 while preserving
+  // MaxAlign alignment of the frame.
+  const TargetRegisterInfo *TRI = STI.getRegisterInfo();
+  if (MF.hasEHFunclets() && TRI->hasStackRealignment(MF)) {
+    if (const WinEHFuncInfo *EHInfo = MF.getWinEHFuncInfo()) {
+      bool CatchObjAtZero = false;
+      for (const WinEHTryBlockMapEntry &TBME : EHInfo->TryBlockMap) {
+        for (const WinEHHandlerType &H : TBME.HandlerArray) {
+          int FI = H.CatchObj.FrameIndex;
+          if (FI != INT_MAX &&
+              MFI.getObjectOffset(FI) + MFI.getOffsetAdjustment() +
+                      static_cast<int64_t>(FrameSize) ==
+                  0)
+            CatchObjAtZero = true;
+        }
+      }
+      if (CatchObjAtZero)
+        FrameSize += std::max(MFI.getMaxAlign(), StackAlign).value();
+    }
+  }
+
   // Update frame info.
   MFI.setStackSize(FrameSize);
 
@@ -695,7 +826,6 @@ void RISCVFrameLowering::determineFrameLayout(MachineFunction &MF) const {
   // to ensure the bottom of the RVV stack is correctly aligned within the main
   // stack. We calculate this as the amount required to align the scalar local
   // variable section up to the RVV alignment.
-  const TargetRegisterInfo *TRI = STI.getRegisterInfo();
   if (RVFI->getRVVStackSize() && (!hasFP(MF) || TRI->hasStackRealignment(MF))) {
     int ScalarLocalVarSize = FrameSize - RVFI->getCalleeSavedStackSize() -
                              RVFI->getVarArgsSaveSize();
@@ -999,9 +1129,11 @@ void RISCVFrameLowering::allocateStack(MachineBasicBlock &MBB,
                                        MachineBasicBlock::iterator MBBI,
                                        MachineFunction &MF, uint64_t Offset,
                                        uint64_t RealStackSize, bool EmitCFI,
-                                       bool NeedProbe, uint64_t ProbeSize,
+                                       bool EmitRVUW, bool NeedProbe,
+                                       uint64_t ProbeSize,
                                        uint64_t FollowupSize, bool SpillsToSP,
-                                       MachineInstr::MIFlag Flag) const {
+                                       MachineInstr::MIFlag Flag,
+                                       bool ForceWinProbe) const {
   DebugLoc DL;
   const RISCVRegisterInfo *RI = STI.getRegisterInfo();
   const RISCVInstrInfo *TII = STI.getInstrInfo();
@@ -1011,11 +1143,40 @@ void RISCVFrameLowering::allocateStack(MachineBasicBlock &MBB,
     return NeedProbe && !SpillsToSP && Unprobed != 0 &&
            Unprobed + FollowupSize > StackProbeMaxUnprobedStack;
   };
+  // RVUW rules take effect after the preceding instruction, so each one is
+  // emitted right after the instruction that establishes it and before any
+  // probing store that may fault.
+  auto EmitRVUWCFA = [&](Register Base, uint64_t CFAOffset) {
+    if (EmitRVUW)
+      emitRVUWRule(MBB, MBBI, DL, *TII, RISCVWinEH::UOP_SetCFA,
+                   RI->getEncodingValue(Base), CFAOffset, 0, Flag);
+  };
+
+  // Windows: __chkstk probes and performs allocations of at least one probe
+  // interval (or when cumulative unprobed stack growth requires a probe).
+  // See RISCVTargetLowering::usesWindowsStackProbe().
+  if (STI.getTargetLowering()->usesWindowsStackProbe(MF) &&
+      (ForceWinProbe || Offset >= ProbeSize || RealStackSize >= ProbeSize)) {
+    TII->movImm(MBB, MBBI, DL, RISCV::X6, Offset, Flag);
+    BuildMI(MBB, MBBI, DL, TII->get(RISCV::PseudoCALLReg), RISCV::X5)
+        .addExternalSymbol("__chkstk", RISCVII::MO_CALL)
+        .addUse(RISCV::X6, RegState::Implicit)
+        .addDef(RISCV::X6, RegState::ImplicitDefine)
+        .addUse(SPReg, RegState::Implicit)
+        .addDef(SPReg, RegState::ImplicitDefine)
+        .setMIFlags(Flag);
+
+    EmitRVUWCFA(SPReg, RealStackSize);
+
+    if (EmitCFI)
+      CFIBuilder.buildDefCFAOffset(RealStackSize);
+    return;
+  }
 
   // Simply allocate the stack if it's not big enough to require a probe loop.
   if (!NeedProbe || Offset <= ProbeSize) {
-    RI->adjustReg(MBB, MBBI, DL, SPReg, SPReg, StackOffset::getFixed(-Offset),
-                  Flag, getStackAlign());
+    adjustSPForRVUW(STI, MBB, MBBI, DL, -(int64_t)Offset, RealStackSize,
+                    EmitRVUW, Flag, getStackAlign());
 
     if (EmitCFI)
       CFIBuilder.buildDefCFAOffset(RealStackSize);
@@ -1039,8 +1200,9 @@ void RISCVFrameLowering::allocateStack(MachineBasicBlock &MBB,
   if (Offset < ProbeSize * 5) {
     uint64_t CurrentOffset = 0;
     while (CurrentOffset + ProbeSize <= Offset) {
-      RI->adjustReg(MBB, MBBI, DL, SPReg, SPReg,
-                    StackOffset::getFixed(-ProbeSize), Flag, getStackAlign());
+      adjustSPForRVUW(STI, MBB, MBBI, DL, -(int64_t)ProbeSize,
+                      CurrentOffset + ProbeSize + CFAAdjust, EmitRVUW, Flag,
+                      getStackAlign());
       // s[d|w] zero, 0(sp)
       BuildMI(MBB, MBBI, DL, TII->get(IsRV64 ? RISCV::SD : RISCV::SW))
           .addReg(RISCV::X0)
@@ -1055,8 +1217,8 @@ void RISCVFrameLowering::allocateStack(MachineBasicBlock &MBB,
 
     uint64_t Residual = Offset - CurrentOffset;
     if (Residual) {
-      RI->adjustReg(MBB, MBBI, DL, SPReg, SPReg,
-                    StackOffset::getFixed(-Residual), Flag, getStackAlign());
+      adjustSPForRVUW(STI, MBB, MBBI, DL, -(int64_t)Residual, RealStackSize,
+                      EmitRVUW, Flag, getStackAlign());
       if (EmitCFI)
         CFIBuilder.buildDefCFAOffset(RealStackSize);
 
@@ -1084,6 +1246,11 @@ void RISCVFrameLowering::allocateStack(MachineBasicBlock &MBB,
   RI->adjustReg(MBB, MBBI, DL, TargetReg, SPReg,
                 StackOffset::getFixed(-RoundedSize), Flag, getStackAlign());
 
+  // The loop moves SP towards TargetReg, which stays fixed: describe the CFA
+  // through TargetReg until the loop ends. The loop makes no calls, so a
+  // volatile CFA base is sound.
+  EmitRVUWCFA(TargetReg, RoundedSize + CFAAdjust);
+
   if (EmitCFI) {
     // Set the CFA register to TargetReg.
     CFIBuilder.buildDefCFA(TargetReg, RoundedSize + CFAAdjust);
@@ -1092,14 +1259,16 @@ void RISCVFrameLowering::allocateStack(MachineBasicBlock &MBB,
   // It will be expanded to a probe loop in `inlineStackProbe`.
   BuildMI(MBB, MBBI, DL, TII->get(RISCV::PROBED_STACKALLOC)).addReg(TargetReg);
 
+  EmitRVUWCFA(SPReg, RoundedSize + CFAAdjust);
+
   if (EmitCFI) {
     // Set the CFA register back to SP.
     CFIBuilder.buildDefCFARegister(SPReg);
   }
 
   if (Residual)
-    RI->adjustReg(MBB, MBBI, DL, SPReg, SPReg, StackOffset::getFixed(-Residual),
-                  Flag, getStackAlign());
+    adjustSPForRVUW(STI, MBB, MBBI, DL, -(int64_t)Residual, RealStackSize,
+                    EmitRVUW, Flag, getStackAlign());
 
   if (EmitCFI)
     CFIBuilder.buildDefCFAOffset(RealStackSize);
@@ -1169,6 +1338,8 @@ void RISCVFrameLowering::emitPrologue(MachineFunction &MF,
   const RISCVRegisterInfo *RI = STI.getRegisterInfo();
   MachineBasicBlock::iterator MBBI = MBB.begin();
   bool PreferAscendingLS = STI.preferAscendingLoadStore();
+  bool NeedsRVUW = needsRVUW(MF);
+  const bool IsFunclet = MBB.isEHFuncletEntry();
 
   Register BPReg = RISCVABI::getBPReg();
 
@@ -1178,8 +1349,11 @@ void RISCVFrameLowering::emitPrologue(MachineFunction &MF,
 
   // All calls are tail calls in GHC calling conv, and functions have no
   // prologue/epilogue.
-  if (MF.getFunction().getCallingConv() == CallingConv::GHC)
+  if (MF.getFunction().getCallingConv() == CallingConv::GHC) {
+    if (NeedsRVUW)
+      MF.getFunction().getContext().diagnose(DiagnosticInfoUnsupported{ MF.getFunction(), "RISC-V64 RVUW does not support the GHC calling convention"});
     return;
+  }
 
   // The CFA is the SP before the Smip/Ssip hardware push, so describe it
   // before any other prologue code.
@@ -1211,13 +1385,15 @@ void RISCVFrameLowering::emitPrologue(MachineFunction &MF,
   determineFrameLayout(MF);
 
   const auto &CSI = MFI.getCalleeSavedInfo();
+  const auto UnmanagedCSI =
+      getUnmanagedInterruptCSI(MF, CSI, PreferAscendingLS);
+  const auto RVVCSI = getRVVCalleeSavedInfo(MF, CSI);
 
   // Skip to before the spills of scalar callee-saved registers
   // FIXME: assumes exactly one instruction is used to restore each
   // callee-saved register.
-  MBBI = std::prev(
-      MBBI, getRVVCalleeSavedInfo(MF, CSI).size() +
-                getUnmanagedInterruptCSI(MF, CSI, PreferAscendingLS).size());
+  MBBI = std::prev(MBBI, (IsFunclet ? 0 : RVVCSI.size()) + UnmanagedCSI.size());
+  auto FirstScalarCSRSpillInsn = MBBI;
   CFIInstBuilder CFIBuilder(MBB, MBBI, MachineInstr::FrameSetup);
   bool NeedsDwarfCFI = needsDwarfCFI(MF);
 
@@ -1228,6 +1404,17 @@ void RISCVFrameLowering::emitPrologue(MachineFunction &MF,
         CFIBuilder.buildOffset(CS.getReg(),
                                MFI.getObjectOffset(CS.getFrameIdx()));
     }
+    // The `call t0, __riscv_save_<N>` returns with the frame allocated and
+    // the registers saved; __riscv_save_<N> carries its own RVUW record.
+    if (NeedsRVUW) {
+      emitRVUWRule(MBB, MBBI, DL, *STI.getInstrInfo(), RISCVWinEH::UOP_SetCFA,
+                   RI->getEncodingValue(SPReg), LibCallFrameSize, 0,
+                   MachineInstr::FrameSetup);
+      for (const CalleeSavedInfo &CS : getPushOrLibCallsSavedInfo(MF, CSI))
+        emitRVUWSave(MBB, MBBI, DL, STI, CS.getReg(),
+                     MFI.getObjectOffset(CS.getFrameIdx()),
+                     MachineInstr::FrameSetup);
+    }
   }
 
   // FIXME (note copied from Lanai): This appears to be overallocating.  Needs
@@ -1235,16 +1422,52 @@ void RISCVFrameLowering::emitPrologue(MachineFunction &MF,
   uint64_t RealStackSize = getStackSizeWithRVVPadding(MF);
   uint64_t StackSize = RealStackSize - RVFI->getReservedSpillsSize();
   uint64_t RVVStackSize = RVFI->getRVVStackSize();
+  uint64_t FuncletCallFrameSize =
+      IsFunclet ? RVFI->getWinEHFuncletCallFrameSize() : 0;
+
+  if (NeedsRVUW) {
+    MF.setHasWinCFI(true);
+    // A SAVE_FPR rule describes the 64-bit register image. Without D, a
+    // callee-saved FPR is spilled as 32 bits; no Windows ABI uses that.
+    if (llvm::any_of(CSI, [&](const CalleeSavedInfo &CS) {
+          return RISCV::FPR32RegClass.contains(CS.getReg()) ||
+                 RISCV::FPR16RegClass.contains(CS.getReg());
+        }))
+      MF.getFunction().getContext().diagnose(DiagnosticInfoUnsupported{
+          MF.getFunction(), "RISC-V64 RVUW requires the D extension to "
+                            "describe floating-point callee saves"});
+    if (MF.hasEHFunclets() && !RVVCSI.empty() && !IsFunclet)
+      MF.getFunction().getContext().diagnose(DiagnosticInfoUnsupported{
+          MF.getFunction(), "RISC-V64 RVUW does not support vector "
+                            "callee-saved registers with Windows EH funclets"});
+    // A realigned frame with funclets is reached through BP; see hasBP().
+    if (MF.hasEHFunclets() && RI->hasStackRealignment(MF) && !IsFunclet)
+      BuildMI(MBB, MBBI, DL, STI.getInstrInfo()->get(RISCV::RVUW_Establisher))
+          .addImm(RI->getEncodingValue(BPReg))
+          .addImm(0)
+          .setMIFlag(MachineInstr::FrameSetup);
+  }
 
   // Early exit if there is no need to allocate on the stack
-  if (RealStackSize == 0 && !MFI.adjustsStack() && RVVStackSize == 0)
+  if (RealStackSize == 0 && !MFI.adjustsStack() && RVVStackSize == 0 &&
+      FuncletCallFrameSize == 0) {
+    if (NeedsRVUW)
+      BuildMI(MBB, MBBI, DL, STI.getInstrInfo()->get(RISCV::RVUW_PrologEnd))
+          .setMIFlag(MachineInstr::FrameSetup);
     return;
+  }
 
   // If the stack pointer has been marked as reserved, then produce an error if
   // the frame requires stack allocation
   if (STI.isRegisterReservedByUser(SPReg))
     MF.getFunction().getContext().diagnose(DiagnosticInfoUnsupported{
         MF.getFunction(), "Stack pointer required, but has been reserved."});
+
+  auto &Subtarget = MF.getSubtarget<RISCVSubtarget>();
+  const RISCVTargetLowering *TLI = Subtarget.getTargetLowering();
+  bool NeedProbe = TLI->hasInlineStackProbe(MF);
+  bool UsesWinProbe = TLI->usesWindowsStackProbe(MF);
+  uint64_t ProbeSize = TLI->getStackProbeSize(MF, getStackAlign());
 
   uint64_t FirstSPAdjustAmount = getFirstSPAdjustAmount(MF);
   // Split the SP adjustment to reduce the offsets of callee saved spill.
@@ -1275,10 +1498,13 @@ void RISCVFrameLowering::emitPrologue(MachineFunction &MF,
       isPush(PossiblePush->getOpcode())) {
     // Use available stack adjustment in push instruction to allocate additional
     // stack space. Align the stack size down to a multiple of 16. This is
-    // needed for RVE.
+    // needed for RVE. When Windows __chkstk probing is needed, keep StackAdj=0
+    // so cm.push does not leave unprobed padding below its register stores.
     // FIXME: Can we increase the stack size to a multiple of 16 instead?
     uint64_t StackAdj =
-        std::min(alignDown(StackSize, 16), static_cast<uint64_t>(48));
+        (UsesWinProbe && RealStackSize >= ProbeSize)
+            ? 0
+            : std::min(alignDown(StackSize, 16), static_cast<uint64_t>(48));
     PossiblePush->getOperand(1).setImm(StackAdj);
     StackSize -= StackAdj;
 
@@ -1288,13 +1514,21 @@ void RISCVFrameLowering::emitPrologue(MachineFunction &MF,
         CFIBuilder.buildOffset(CS.getReg(),
                                MFI.getObjectOffset(CS.getFrameIdx()));
     }
+    // cm.push allocates and saves in one instruction.
+    if (NeedsRVUW) {
+      if (!hasFP(MF) || !RVFI->hasImplicitFPUpdates(MF) || StackSize != 0 ||
+          !UnmanagedCSI.empty())
+        emitRVUWRule(MBB, MBBI, DL, *STI.getInstrInfo(), RISCVWinEH::UOP_SetCFA,
+                     RI->getEncodingValue(SPReg), RealStackSize - StackSize, 0,
+                     MachineInstr::FrameSetup);
+      for (const CalleeSavedInfo &CS : getPushOrLibCallsSavedInfo(MF, CSI))
+        emitRVUWSave(MBB, MBBI, DL, STI, CS.getReg(),
+                     MFI.getObjectOffset(CS.getFrameIdx()),
+                     MachineInstr::FrameSetup);
+    }
   }
 
   // Allocate space on the stack if necessary.
-  auto &Subtarget = MF.getSubtarget<RISCVSubtarget>();
-  const RISCVTargetLowering *TLI = Subtarget.getTargetLowering();
-  bool NeedProbe = TLI->hasInlineStackProbe(MF);
-  uint64_t ProbeSize = TLI->getStackProbeSize(MF, getStackAlign());
   // With inline stack probing, at most StackProbeMaxUnprobedStack bytes above
   // SP may be left unprobed at a call, and a probing loop starts from a probed
   // SP. Each allocation is given what may follow it before the next probe;
@@ -1317,6 +1551,16 @@ void RISCVFrameLowering::emitPrologue(MachineFunction &MF,
       RealignStack && MFI.getMaxAlign() > getStackAlign()
           ? MFI.getMaxAlign().value() - getStackAlign().value()
           : 0;
+  uint64_t MaxRVVBytes =
+      (RVVStackSize && !IsFunclet)
+          ? (RVVStackSize / RISCV::RVVBytesPerBlock) *
+                (STI.getRealMaxVLen() / 8)
+          : 0;
+  bool WinProbeRVV = UsesWinProbe && RVVStackSize && !IsFunclet &&
+                     (MaxRVVBytes >= ProbeSize ||
+                      RealStackSize + MaxRVVBytes >= ProbeSize);
+  bool WinProbeRealign = UsesWinProbe && hasFP(MF) && !IsFunclet &&
+                         RealignStack && RealignPadding >= ProbeSize;
   bool ProbeRealignLoop = NeedProbe && RealignPadding >= ProbeSize;
   bool ProbeRealignedSP = NeedProbe && RealignStack &&
                           (ProbeRealignLoop || RealignPadding + BodyAllocSize >
@@ -1341,11 +1585,24 @@ void RISCVFrameLowering::emitPrologue(MachineFunction &MF,
               return FrameReg == SPReg && !Offset.getScalable() &&
                      Offset.getFixed() == 0;
             });
+    // On Windows, if scalar locals leave unprobed space below CSR spills and
+    // subsequent RVV, realignment, or funclet call-frame growth can push total
+    // unprobed distance to >= ProbeSize, probe the scalar allocation first.
+    bool HasUnprobedScalarLocals =
+        RealStackSize >
+        RVFI->getCalleeSavedStackSize() + RVFI->getVarArgsSaveSize();
+    bool ForceWinProbeScalar =
+        UsesWinProbe && HasUnprobedScalarLocals &&
+        (WinProbeRVV ||
+         (RealignStack && !IsFunclet &&
+          RealStackSize + RealignPadding >= ProbeSize) ||
+         (FuncletCallFrameSize &&
+          RealStackSize + FuncletCallFrameSize >= ProbeSize));
     // A second SP adjustment starts from a probed SP.
     allocateStack(MBB, MBBI, MF, StackSize, RealStackSize, NeedsDwarfCFI,
-                  NeedProbe, ProbeSize,
+                  /*EmitRVUW=*/NeedsRVUW, NeedProbe, ProbeSize,
                   FirstSPAdjustAmount ? FromProbedSP : FollowupSize, SpillsToSP,
-                  MachineInstr::FrameSetup);
+                  MachineInstr::FrameSetup, ForceWinProbeScalar);
   }
 
   emitACLICPreemptibleSaves(MF, MBB, MBBI, DL);
@@ -1359,15 +1616,24 @@ void RISCVFrameLowering::emitPrologue(MachineFunction &MF,
   // to the stack, not before.
   // FIXME: assumes exactly one instruction is used to save each callee-saved
   // register.
-  std::advance(MBBI,
-               getUnmanagedInterruptCSI(MF, CSI, PreferAscendingLS).size());
+  std::advance(MBBI, UnmanagedCSI.size());
   CFIBuilder.setInsertPoint(MBBI);
+
+  if (NeedsRVUW) {
+    auto SpillI = FirstScalarCSRSpillInsn;
+    for (const CalleeSavedInfo &CS : UnmanagedCSI) {
+      auto NextSpillI = std::next(SpillI);
+      emitRVUWSave(MBB, NextSpillI, DL, STI, CS.getReg(),
+                   MFI.getObjectOffset(CS.getFrameIdx()),
+                   MachineInstr::FrameSetup);
+      SpillI = NextSpillI;
+    }
+  }
 
   // Iterate over list of callee-saved registers and emit .cfi_offset
   // directives.
   if (NeedsDwarfCFI) {
-    for (const CalleeSavedInfo &CS :
-         getUnmanagedInterruptCSI(MF, CSI, PreferAscendingLS)) {
+    for (const CalleeSavedInfo &CS : UnmanagedCSI) {
       MCRegister Reg = CS.getReg();
       int64_t Offset = MFI.getObjectOffset(CS.getFrameIdx());
       // Emit CFI for both sub-registers. The even register is at the base
@@ -1393,14 +1659,31 @@ void RISCVFrameLowering::emitPrologue(MachineFunction &MF,
 
     // Some stack management variants automatically keep FP updated, so we don't
     // need an instruction to do so.
-    if (!RVFI->hasImplicitFPUpdates(MF)) {
+    if (IsFunclet) {
+      // C SEH passes the parent establisher frame in a1. Preserve our own
+      // saved s0 and stack, but use the parent frame for localaddress and
+      // escaped locals. The funclet's CFA must remain relative to its own SP.
+      // A realigned parent publishes BP as its establisher frame.
+      Register ParentFrameReg =
+          RI->hasStackRealignment(MF) ? BPReg : Register(FPReg);
+      BuildMI(MBB, MBBI, DL, STI.getInstrInfo()->get(TargetOpcode::COPY),
+              ParentFrameReg)
+          .addReg(RISCV::X11)
+          .setMIFlag(MachineInstr::FrameSetup);
+      MBB.addLiveIn(RISCV::X11);
+    } else if (!RVFI->hasImplicitFPUpdates(MF)) {
       RI->adjustReg(
           MBB, MBBI, DL, FPReg, SPReg,
           StackOffset::getFixed(RealStackSize - RVFI->getVarArgsSaveSize()),
           MachineInstr::FrameSetup, getStackAlign());
     }
 
-    if (NeedsDwarfCFI)
+    if (NeedsRVUW && !IsFunclet)
+      emitRVUWRule(MBB, MBBI, DL, *STI.getInstrInfo(), RISCVWinEH::UOP_SetCFA,
+                   RI->getEncodingValue(FPReg), RVFI->getVarArgsSaveSize(), 0,
+                   MachineInstr::FrameSetup);
+
+    if (NeedsDwarfCFI && !IsFunclet)
       CFIBuilder.buildDefCFA(FPReg, RVFI->getVarArgsSaveSize());
   }
 
@@ -1413,22 +1696,53 @@ void RISCVFrameLowering::emitPrologue(MachineFunction &MF,
 
     // The first SP adjustment left SP probed.
     allocateStack(MBB, MBBI, MF, SecondSPAdjustAmount,
-                  getStackSizeWithRVVPadding(MF), NeedsDwarfCFI && !hasFP(MF),
-                  NeedProbe, ProbeSize, FollowupSize, /*SpillsToSP=*/false,
+                  getStackSizeWithRVVPadding(MF),
+                  NeedsDwarfCFI && (!hasFP(MF) || IsFunclet),
+                  /*EmitRVUW=*/NeedsRVUW && (!hasFP(MF) || IsFunclet), NeedProbe,
+                  ProbeSize, FollowupSize, /*SpillsToSP=*/false,
                   MachineInstr::FrameSetup);
   }
 
-  if (RVVStackSize) {
+  if (RVVStackSize && !IsFunclet) {
     if (NeedProbe) {
       allocateAndProbeStackForRVV(MF, MBB, MBBI, DL, RVVStackSize,
                                   MachineInstr::FrameSetup,
                                   NeedsDwarfCFI && !hasFP(MF));
+    } else if (WinProbeRVV) {
+      const RISCVInstrInfo *TII = STI.getInstrInfo();
+      uint32_t NumOfVReg = RVVStackSize / RISCV::RVVBytesPerBlock;
+      if (STI.preferVsetvliOverReadVLENB())
+        BuildMI(MBB, MBBI, DL, TII->get(RISCV::PseudoReadVLENBViaVSETVLIX0),
+                RISCV::X6)
+            .addImm(1)
+            .setMIFlag(MachineInstr::FrameSetup);
+      else
+        BuildMI(MBB, MBBI, DL, TII->get(RISCV::PseudoReadVLENB), RISCV::X6)
+            .setMIFlag(MachineInstr::FrameSetup);
+      TII->mulImm(MF, MBB, MBBI, DL, RISCV::X6, NumOfVReg,
+                  MachineInstr::FrameSetup);
+      BuildMI(MBB, MBBI, DL, TII->get(RISCV::PseudoCALLReg), RISCV::X5)
+          .addExternalSymbol("__chkstk", RISCVII::MO_CALL)
+          .addUse(RISCV::X6, RegState::Implicit)
+          .addDef(RISCV::X6, RegState::ImplicitDefine)
+          .addUse(SPReg, RegState::Implicit)
+          .addDef(SPReg, RegState::ImplicitDefine)
+          .setMIFlag(MachineInstr::FrameSetup);
     } else {
       // We must keep the stack pointer aligned through any intermediate
       // updates.
       RI->adjustReg(MBB, MBBI, DL, SPReg, SPReg,
                     StackOffset::getScalable(-RVVStackSize),
                     MachineInstr::FrameSetup, getStackAlign());
+    }
+
+    if (NeedsRVUW && !hasFP(MF)) {
+      assert(!NeedProbe && "the RVV probe loop requires a frame pointer");
+      // CFA = sp + StackSize + RVVStackSize / 8 * vlenb.
+      emitRVUWRule(MBB, MBBI, DL, *STI.getInstrInfo(),
+                   RISCVWinEH::UOP_SetCFAScaled, RI->getEncodingValue(SPReg),
+                   getStackSizeWithRVVPadding(MF), RVVStackSize / 8,
+                   MachineInstr::FrameSetup);
     }
 
     if (NeedsDwarfCFI && !hasFP(MF)) {
@@ -1450,12 +1764,13 @@ void RISCVFrameLowering::emitPrologue(MachineFunction &MF,
     }
 
     std::advance(MBBI, getRVVCalleeSavedInfo(MF, CSI).size());
-    if (NeedsDwarfCFI)
-      emitCalleeSavedRVVPrologCFI(MBB, MBBI);
+    if (NeedsDwarfCFI || NeedsRVUW)
+      emitCalleeSavedRVVPrologCFI(MBB, MBBI, NeedsDwarfCFI, NeedsRVUW);
   }
 
-  if (hasFP(MF)) {
-    // Realign Stack
+  if (hasFP(MF) && !IsFunclet) {
+    // Realign Stack. A funclet does not realign: it reaches the parent's
+    // aligned objects through the parent's BP.
     const RISCVRegisterInfo *RI = STI.getRegisterInfo();
     if (RI->hasStackRealignment(MF)) {
       Align MaxAlignment = MFI.getMaxAlign();
@@ -1484,6 +1799,25 @@ void RISCVFrameLowering::emitPrologue(MachineFunction &MF,
         BuildMI(MBB, MBBI, DL, TII->get(RISCV::SUB), SPReg)
             .addReg(SPReg)
             .addReg(AmountReg)
+            .setMIFlag(MachineInstr::FrameSetup);
+      } else if (WinProbeRealign) {
+        // Realigning may move SP down by at least ProbeSize bytes. Compute
+        // (SP mod MaxAlignment) in t1 and let __chkstk probe and subtract it.
+        unsigned ShiftAmount = STI.getXLen() - Log2(MaxAlignment);
+        BuildMI(MBB, MBBI, DL, TII->get(RISCV::SLLI), RISCV::X6)
+            .addReg(SPReg)
+            .addImm(ShiftAmount)
+            .setMIFlag(MachineInstr::FrameSetup);
+        BuildMI(MBB, MBBI, DL, TII->get(RISCV::SRLI), RISCV::X6)
+            .addReg(RISCV::X6)
+            .addImm(ShiftAmount)
+            .setMIFlag(MachineInstr::FrameSetup);
+        BuildMI(MBB, MBBI, DL, TII->get(RISCV::PseudoCALLReg), RISCV::X5)
+            .addExternalSymbol("__chkstk", RISCVII::MO_CALL)
+            .addUse(RISCV::X6, RegState::Implicit)
+            .addDef(RISCV::X6, RegState::ImplicitDefine)
+            .addUse(SPReg, RegState::Implicit)
+            .addDef(SPReg, RegState::ImplicitDefine)
             .setMIFlag(MachineInstr::FrameSetup);
       } else if (isInt<12>(-(int64_t)MaxAlignment.value())) {
         BuildMI(MBB, MBBI, DL, TII->get(RISCV::ANDI), SPReg)
@@ -1523,6 +1857,19 @@ void RISCVFrameLowering::emitPrologue(MachineFunction &MF,
       }
     }
   }
+
+  if (IsFunclet && FuncletCallFrameSize) {
+    uint64_t TotalFuncletStack =
+        getStackSizeWithRVVPadding(MF) + FuncletCallFrameSize;
+    allocateStack(MBB, MBBI, MF, FuncletCallFrameSize, TotalFuncletStack,
+                  NeedsDwarfCFI, /*EmitRVUW=*/NeedsRVUW, NeedProbe, ProbeSize,
+                  /*FollowupSize=*/0, /*SpillsToSP=*/false,
+                  MachineInstr::FrameSetup);
+  }
+
+  if (NeedsRVUW)
+    BuildMI(MBB, MBBI, DL, STI.getInstrInfo()->get(RISCV::RVUW_PrologEnd))
+        .setMIFlag(MachineInstr::FrameSetup);
 }
 
 void RISCVFrameLowering::deallocateStack(MachineFunction &MF,
@@ -1533,8 +1880,8 @@ void RISCVFrameLowering::deallocateStack(MachineFunction &MF,
                                          int64_t CFAOffset) const {
   const RISCVRegisterInfo *RI = STI.getRegisterInfo();
 
-  RI->adjustReg(MBB, MBBI, DL, SPReg, SPReg, StackOffset::getFixed(StackSize),
-                MachineInstr::FrameDestroy, getStackAlign());
+  adjustSPForRVUW(STI, MBB, MBBI, DL, StackSize, CFAOffset, needsRVUW(MF),
+                  MachineInstr::FrameDestroy, getStackAlign());
   StackSize = 0;
 
   if (needsDwarfCFI(MF))
@@ -1548,6 +1895,7 @@ void RISCVFrameLowering::emitEpilogue(MachineFunction &MF,
   MachineFrameInfo &MFI = MF.getFrameInfo();
   auto *RVFI = MF.getInfo<RISCVMachineFunctionInfo>();
   bool PreferAscendingLS = STI.preferAscendingLoadStore();
+  bool NeedsRVUW = needsRVUW(MF);
 
   // All calls are tail calls in GHC calling conv, and functions have no
   // prologue/epilogue.
@@ -1572,15 +1920,38 @@ void RISCVFrameLowering::emitEpilogue(MachineFunction &MF,
   }
 
   const auto &CSI = MFI.getCalleeSavedInfo();
+  const auto UnmanagedCSI =
+      getUnmanagedInterruptCSI(MF, CSI, PreferAscendingLS);
+  const auto RVVCSI = getRVVCalleeSavedInfo(MF, CSI);
+
+  if (NeedsRVUW)
+    BuildMI(MBB, MBBI, DL, STI.getInstrInfo()->get(RISCV::RVUW_EpilogStart))
+        .setMIFlag(MachineInstr::FrameDestroy);
+
+  MachineBasicBlock::iterator TermI = MBB.getFirstTerminator();
+  bool IsFuncletReturn =
+      TermI != MBB.end() && (TermI->getOpcode() == RISCV::CATCHRET ||
+                             TermI->getOpcode() == RISCV::CLEANUPRET);
 
   // Skip to before the restores of scalar callee-saved registers
   // FIXME: assumes exactly one instruction is used to restore each
   // callee-saved register.
   auto FirstScalarCSRRestoreInsn =
-      std::next(MBBI, getRVVCalleeSavedInfo(MF, CSI).size());
+      std::next(MBBI, IsFuncletReturn ? 0 : RVVCSI.size());
   CFIInstBuilder CFIBuilder(MBB, FirstScalarCSRRestoreInsn,
                             MachineInstr::FrameDestroy);
   bool NeedsDwarfCFI = needsDwarfCFI(MF);
+
+  if (IsFuncletReturn) {
+    if (uint64_t FuncletCallFrameSize = RVFI->getWinEHFuncletCallFrameSize()) {
+      uint64_t BaseStack = getStackSizeWithRVVPadding(MF);
+      adjustSPForRVUW(STI, MBB, FirstScalarCSRRestoreInsn, DL,
+                      FuncletCallFrameSize, BaseStack, NeedsRVUW,
+                      MachineInstr::FrameDestroy, getStackAlign());
+      if (NeedsDwarfCFI)
+        CFIBuilder.buildDefCFAOffset(BaseStack);
+    }
+  }
 
   uint64_t FirstSPAdjustAmount = getFirstSPAdjustAmount(MF);
   uint64_t RealStackSize = FirstSPAdjustAmount ? FirstSPAdjustAmount
@@ -1600,10 +1971,17 @@ void RISCVFrameLowering::emitEpilogue(MachineFunction &MF,
       !hasReservedCallFrame(MF) &&
       (!MFI.isMaxCallFrameSizeComputed() || MFI.getMaxCallFrameSize() != 0);
   bool RestoreSPFromFP =
-      RI->hasStackRealignment(MF) || MFI.hasVarSizedObjects() ||
-      CallFrameMovesSP ||
-      (!hasReservedCallFrame(MF) && (RVVStackSize || FirstSPAdjustAmount));
-  if (RVVStackSize) {
+      !IsFuncletReturn &&
+      (RI->hasStackRealignment(MF) || MFI.hasVarSizedObjects() ||
+       CallFrameMovesSP ||
+       (!hasReservedCallFrame(MF) && (RVVStackSize || FirstSPAdjustAmount)));
+  if (RVVStackSize && !IsFuncletReturn) {
+    // The vector registers are restored; describe that before the save area
+    // is released.
+    if (NeedsRVUW)
+      emitCalleeSavedRVVEpilogCFI(MBB, FirstScalarCSRRestoreInsn,
+                                  /*EmitCFI=*/false, /*EmitRVUW=*/true);
+
     // If RestoreSPFromFP the stack pointer will be restored using the frame
     // pointer value.
     if (!RestoreSPFromFP)
@@ -1611,10 +1989,17 @@ void RISCVFrameLowering::emitEpilogue(MachineFunction &MF,
                     StackOffset::getScalable(RVVStackSize),
                     MachineInstr::FrameDestroy, getStackAlign());
 
+    if (NeedsRVUW && !hasFP(MF))
+      emitRVUWRule(MBB, FirstScalarCSRRestoreInsn, DL, *STI.getInstrInfo(),
+                   RISCVWinEH::UOP_SetCFA, RI->getEncodingValue(SPReg),
+                   getStackSizeWithRVVPadding(MF), 0,
+                   MachineInstr::FrameDestroy);
+
     if (NeedsDwarfCFI) {
       if (!hasFP(MF))
-        CFIBuilder.buildDefCFA(SPReg, RealStackSize);
-      emitCalleeSavedRVVEpilogCFI(MBB, FirstScalarCSRRestoreInsn);
+        CFIBuilder.buildDefCFA(SPReg, getStackSizeWithRVVPadding(MF));
+      emitCalleeSavedRVVEpilogCFI(MBB, FirstScalarCSRRestoreInsn,
+                                  /*EmitCFI=*/true, /*EmitRVUW=*/false);
     }
   }
 
@@ -1627,9 +2012,9 @@ void RISCVFrameLowering::emitEpilogue(MachineFunction &MF,
     // If RestoreSPFromFP the stack pointer will be restored using the frame
     // pointer value.
     if (!RestoreSPFromFP)
-      RI->adjustReg(MBB, FirstScalarCSRRestoreInsn, DL, SPReg, SPReg,
-                    StackOffset::getFixed(SecondSPAdjustAmount),
-                    MachineInstr::FrameDestroy, getStackAlign());
+      adjustSPForRVUW(STI, MBB, FirstScalarCSRRestoreInsn, DL,
+                      SecondSPAdjustAmount, FirstSPAdjustAmount, NeedsRVUW,
+                      MachineInstr::FrameDestroy, getStackAlign());
 
     if (NeedsDwarfCFI && !hasFP(MF))
       CFIBuilder.buildDefCFAOffset(FirstSPAdjustAmount);
@@ -1652,17 +2037,34 @@ void RISCVFrameLowering::emitEpilogue(MachineFunction &MF,
                   getStackAlign());
   }
 
+  // Before s0 itself is restored, move the CFA rule away from the frame
+  // pointer. At this point SP names the fixed scalar frame again.
+  if (NeedsRVUW && hasFP(MF) && !IsFuncletReturn &&
+      (!FirstSPAdjustAmount || RestoreSPFromFP))
+    emitRVUWRule(MBB, FirstScalarCSRRestoreInsn, DL, *STI.getInstrInfo(),
+                 RISCVWinEH::UOP_SetCFA, RI->getEncodingValue(SPReg),
+                 RealStackSize, 0, MachineInstr::FrameDestroy);
+
   if (NeedsDwarfCFI && hasFP(MF))
     CFIBuilder.buildDefCFA(SPReg, RealStackSize);
 
   // Skip to after the restores of scalar callee-saved registers
   // FIXME: assumes exactly one instruction is used to restore each
   // callee-saved register.
-  MBBI = std::next(FirstScalarCSRRestoreInsn,
-                   getUnmanagedInterruptCSI(MF, CSI, PreferAscendingLS).size());
+  MBBI = std::next(FirstScalarCSRRestoreInsn, UnmanagedCSI.size());
   CFIBuilder.setInsertPoint(MBBI);
   emitSiFiveCLICPreemptibleRestores(MF, MBB, MBBI, CFIBuilder, DL);
   emitACLICPreemptibleRestores(MF, MBB, MBBI, CFIBuilder, DL);
+
+  if (NeedsRVUW) {
+    auto RestoreI = FirstScalarCSRRestoreInsn;
+    for (const CalleeSavedInfo &CS : UnmanagedCSI) {
+      auto NextRestoreI = std::next(RestoreI);
+      emitRVUWSame(MBB, NextRestoreI, DL, STI, CS.getReg(),
+                   MachineInstr::FrameDestroy);
+      RestoreI = NextRestoreI;
+    }
+  }
 
   auto emitRestoreCFI = [&](auto CSInfo) {
     for (auto &CS : CSInfo) {
@@ -1689,8 +2091,19 @@ void RISCVFrameLowering::emitEpilogue(MachineFunction &MF,
 
       SmallVector<CalleeSavedInfo, 8> LibcallCSI =
           getPushOrLibCallsSavedInfo(MF, CSI);
+      auto FirstLibcallRestoreInsn = MBBI;
       MBBI = std::next(MBBI, LibcallCSI.size());
       CFIBuilder.setInsertPoint(MBBI);
+
+      if (NeedsRVUW) {
+        auto RestoreI = FirstLibcallRestoreInsn;
+        for (const CalleeSavedInfo &CS : LibcallCSI) {
+          auto NextRestoreI = std::next(RestoreI);
+          emitRVUWSame(MBB, NextRestoreI, DL, STI, CS.getReg(),
+                       MachineInstr::FrameDestroy);
+          RestoreI = NextRestoreI;
+        }
+      }
 
       if (NeedsDwarfCFI)
         emitRestoreCFI(LibcallCSI);
@@ -1704,6 +2117,10 @@ void RISCVFrameLowering::emitEpilogue(MachineFunction &MF,
 
       // Emit epilogue for shadow call stack.
       emitSCSEpilogue(MF, MBB, MBBI, DL);
+      if (NeedsRVUW)
+        BuildMI(MBB, MBB.getFirstTerminator(), DL,
+                STI.getInstrInfo()->get(RISCV::RVUW_EpilogEnd))
+            .setMIFlag(MachineInstr::FrameDestroy);
       return;
     }
   }
@@ -1725,6 +2142,19 @@ void RISCVFrameLowering::emitEpilogue(MachineFunction &MF,
     if (StackSize != 0)
       deallocateStack(MF, MBB, MBBI, DL, StackSize,
                       /*stack_adj of cm.pop instr*/ RealStackSize - StackSize);
+
+    // cm.pop restores and deallocates in one instruction. The rules after it
+    // keep RISCVPushPopOptimizer from fusing it with a following ret, which
+    // would leave them past the terminator.
+    if (NeedsRVUW) {
+      auto AfterPop = std::next(MBBI);
+      for (const CalleeSavedInfo &CS : getPushOrLibCallsSavedInfo(MF, CSI))
+        emitRVUWSame(MBB, AfterPop, DL, STI, CS.getReg(),
+                     MachineInstr::FrameDestroy);
+      emitRVUWRule(MBB, AfterPop, DL, *STI.getInstrInfo(),
+                   RISCVWinEH::UOP_SetCFA, RI->getEncodingValue(SPReg), 0, 0,
+                   MachineInstr::FrameDestroy);
+    }
 
     if (NeedsDwarfCFI) {
       CFIBuilder.setInsertPoint(++MBBI);
@@ -1748,6 +2178,10 @@ void RISCVFrameLowering::emitEpilogue(MachineFunction &MF,
 
   // SiFive CLIC needs to swap `sf.mscratchcsw` into `sp`
   emitSiFiveCLICStackSwap(MF, MBB, MBBI, DL, MachineInstr::FrameDestroy);
+
+  if (NeedsRVUW)
+    BuildMI(MBB, MBB.getFirstTerminator(), DL, STI.getInstrInfo()->get(RISCV::RVUW_EpilogEnd))
+        .setMIFlag(MachineInstr::FrameDestroy);
 }
 
 static MCRegister getPhysicalGPR(const TargetRegisterInfo &TRI,
@@ -1811,6 +2245,14 @@ void RISCVFrameLowering::emitZeroCallUsedRegs(BitVector RegsToZero,
   DebugLoc DL;
   if (MBBI != MBB.end())
     DL = MBBI->getDebugLoc();
+
+  // Keep register-zeroing instructions inside any RVUW epilogue scope (before
+  // RVUW_EpilogEnd, which must immediately precede the terminator).
+  if (MBBI != MBB.begin()) {
+    auto PrevI = prev_nodbg(MBBI, MBB.begin());
+    if (PrevI->getOpcode() == RISCV::RVUW_EpilogEnd)
+      MBBI = PrevI;
+  }
 
   const MachineFunction &MF = *MBB.getParent();
   const RISCVRegisterInfo &TRI = *STI.getRegisterInfo();
@@ -1944,6 +2386,27 @@ RISCVFrameLowering::getFrameIndexReference(const MachineFunction &MF, int FI,
                                     MFI.getStackSize() - RVFI->getRVVPadding();
     return Offset + StackOffset::getFixed(-StackAlignmentPadding -
                                           RVFI->getCalleeSavedStackSize());
+  }
+
+  if (MF.hasEHFunclets() && !RI->hasStackRealignment(MF)) {
+    // Parent locals are shared by all funclets. Register-allocation spill
+    // slots belong to the currently executing frame instead, unless SP moves
+    // in the body (variable-sized objects or RVV stack): then every frame
+    // that runs this code reaches them through the parent frame in s0, as on
+    // AArch64 and x86-64, and funclets allocate no RVV area of their own. In
+    // particular, never choose an SP-relative compressed access for an
+    // escaped local. A realigned frame instead reaches every local through
+    // BP, which holds the parent's aligned frame in the parent and in each
+    // funclet (see hasBP()).
+    if (MFI.isSpillSlotObjectIndex(FI) && hasReservedCallFrame(MF)) {
+      FrameReg = SPReg;
+      return Offset + StackOffset::getFixed(getStackSizeWithRVVPadding(MF));
+    }
+    FrameReg = FPReg;
+    Offset += StackOffset::getFixed(RVFI->getVarArgsSaveSize());
+    if (StackID == TargetStackID::ScalableVector)
+      Offset -= StackOffset::getFixed(getStackSizeWithRVVPadding(MF));
+    return Offset;
   }
 
   if (RI->hasStackRealignment(MF) && !MFI.isFixedObjectIndex(FI)) {
@@ -2103,6 +2566,29 @@ RISCVFrameLowering::getFrameIndexReference(const MachineFunction &MF, int FI,
     Offset += StackOffset::get(ScalarLocalVarSize, RVFI->getRVVStackSize());
   }
   return Offset;
+}
+
+StackOffset RISCVFrameLowering::getNonLocalFrameIndexReference(
+    const MachineFunction &MF, int FI) const {
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+
+  // A Windows SEH funclet receives the fixed parent frame represented by s0,
+  // or by BP in a realigned frame. Do not inherit getFrameIndexReference's
+  // code-size preference for an SP-relative address: llvm.localrecover must
+  // use the same base for every escaped local, independent of the selected
+  // load/store encoding.
+  if (MF.hasEHFunclets()) {
+    assert(MFI.getStackID(FI) == TargetStackID::Default &&
+           !MFI.isFixedObjectIndex(FI) &&
+           "unsupported nonlocal RISC-V frame object");
+    int64_t Offset = MFI.getObjectOffset(FI) + MFI.getOffsetAdjustment();
+    if (STI.getRegisterInfo()->hasStackRealignment(MF))
+      return StackOffset::getFixed(Offset + MFI.getStackSize());
+    const auto *RVFI = MF.getInfo<RISCVMachineFunctionInfo>();
+    return StackOffset::getFixed(Offset + RVFI->getVarArgsSaveSize());
+  }
+
+  return TargetFrameLowering::getNonLocalFrameIndexReference(MF, FI);
 }
 
 static MCRegister getRVVBaseRegister(const RISCVRegisterInfo &TRI,
@@ -2637,6 +3123,46 @@ void RISCVFrameLowering::processFunctionBeforeFrameFinalized(
   RVFI->setRVVStackSize(RVVStackSize);
   RVFI->setRVVStackAlign(RVVStackAlign);
 
+  // Allocate and initialize the UnwindHelp slot (-2) required by
+  // __CxxFrameHandler3 on RISC-V64 Windows.
+  if (STI.is64Bit() && MF.hasEHFunclets() &&
+      MF.getFunction().hasPersonalityFn() &&
+      classifyEHPersonality(MF.getFunction().getPersonalityFn()) ==
+          EHPersonality::MSVC_CXX &&
+      !isMSVCXXFrameHandler4(MF.getFunction().getPersonalityFn())) {
+    if (WinEHFuncInfo *EHInfo = MF.getWinEHFuncInfo()) {
+      int UnwindHelpFI =
+          MFI.CreateStackObject(8, Align(8), /*isSpillSlot=*/false);
+      EHInfo->UnwindHelpFrameIdx = UnwindHelpFI;
+
+      MachineBasicBlock &EntryMBB = MF.front();
+      auto MBBI = EntryMBB.begin();
+      while (MBBI != EntryMBB.end() && MBBI->getFlag(MachineInstr::FrameSetup))
+        ++MBBI;
+
+      Register DstReg;
+      for (MCPhysReg Cand : {RISCV::X5, RISCV::X6, RISCV::X7, RISCV::X28,
+                             RISCV::X29, RISCV::X30, RISCV::X31}) {
+        if (!MF.getRegInfo().isReserved(Cand) && !EntryMBB.isLiveIn(Cand)) {
+          DstReg = Cand;
+          break;
+        }
+      }
+      assert(DstReg.isValid() &&
+             "No free scratch register to initialize UnwindHelp");
+      DebugLoc DL;
+      BuildMI(EntryMBB, MBBI, DL, TII->get(RISCV::ADDI), DstReg)
+          .addReg(RISCV::X0)
+          .addImm(-2);
+      BuildMI(EntryMBB, MBBI, DL, TII->get(RISCV::SD))
+          .addReg(DstReg, RegState::Kill)
+          .addFrameIndex(UnwindHelpFI)
+          .addImm(0)
+          .addMemOperand(MF.getMachineMemOperand(
+              MachinePointerInfo::getFixedStack(MF, UnwindHelpFI),
+              MachineMemOperand::MOStore, 8, Align(8)));
+    }
+  }
   unsigned ScavSlotsNum = 0;
 
   // estimateStackSize has been observed to under-estimate the final stack
@@ -2675,11 +3201,43 @@ void RISCVFrameLowering::processFunctionBeforeFrameFinalized(
   RVFI->setCalleeSavedStackSize(Size);
 }
 
+void RISCVFrameLowering::processFunctionBeforeFrameIndicesReplaced(
+    MachineFunction &MF, RegScavenger *RS) const {
+  if (!MF.hasEHFunclets())
+    return;
+
+  const RISCVRegisterInfo *RI = STI.getRegisterInfo();
+  const RISCVInstrInfo *TII = STI.getInstrInfo();
+  Register FrameReg = RI->hasStackRealignment(MF)
+                          ? Register(RISCVABI::getBPReg())
+                          : Register(FPReg);
+  for (MachineBasicBlock &MBB : MF) {
+    for (MachineInstr &MI : llvm::make_early_inc_range(MBB)) {
+      if (MI.getOpcode() != RISCV::PseudoLocalAddress)
+        continue;
+      BuildMI(MBB, MI, MI.getDebugLoc(), TII->get(RISCV::ADDI))
+          .add(MI.getOperand(0))
+          .addReg(FrameReg)
+          .addImm(0);
+      MI.eraseFromParent();
+    }
+  }
+}
+
 // Not preserve stack space within prologue for outgoing variables when the
 // function contains variable size objects or there are vector objects accessed
 // by the frame pointer.
 // Let eliminateCallFramePseudoInstr preserve stack space for it.
 bool RISCVFrameLowering::hasReservedCallFrame(const MachineFunction &MF) const {
+  // hasRVVFrameObject() deliberately uses the presence of V instructions as a
+  // conservative proxy, which is stable across register allocation. For
+  // Windows EH funclets, keep a reserved call frame unless the function
+  // actually has variable-sized objects or uses vector registers.
+  if (MF.hasEHFunclets() &&
+      MF.getSubtarget<RISCVSubtarget>().getTargetTriple().isOSWindows())
+    return !MF.getFrameInfo().hasVarSizedObjects() &&
+           !MF.getInfo<RISCVMachineFunctionInfo>()->usesVectorRegisters();
+
   return !MF.getFrameInfo().hasVarSizedObjects() &&
          !(hasFP(MF) && hasRVVFrameObject(MF));
 }
@@ -2702,14 +3260,29 @@ MachineBasicBlock::iterator RISCVFrameLowering::eliminateCallFramePseudoInstr(
       // Ensure the stack remains aligned after adjustment.
       Amount = alignSPAdjust(Amount);
 
+      // Windows RVUW funclets keep CFA on SP and cannot represent body SP
+      // adjustments; reserve their outgoing call frame in the funclet prologue.
+      if (MF.hasEHFunclets() && needsRVUW(MF)) {
+        DenseMap<const MachineBasicBlock *, int> Scope =
+            getEHScopeMembership(MF);
+        auto It = Scope.find(&MBB);
+        if (It != Scope.end() && It->second != MF.front().getNumber()) {
+          auto *RVFI = MF.getInfo<RISCVMachineFunctionInfo>();
+          RVFI->setWinEHFuncletCallFrameSize(std::max<uint64_t>(
+              RVFI->getWinEHFuncletCallFrameSize(), Amount));
+          return MBB.erase(MI);
+        }
+      }
+
       if (MI->getOpcode() == RISCV::ADJCALLSTACKDOWN)
         Amount = -Amount;
 
       const RISCVTargetLowering *TLI =
           MF.getSubtarget<RISCVSubtarget>().getTargetLowering();
       int64_t ProbeSize = TLI->getStackProbeSize(MF, getStackAlign());
-      if (TLI->hasInlineStackProbe(MF) &&
-          -Amount > StackProbeMaxUnprobedStack) {
+      if ((TLI->hasInlineStackProbe(MF) &&
+           -Amount > StackProbeMaxUnprobedStack) ||
+          (TLI->usesWindowsStackProbe(MF) && -Amount >= ProbeSize)) {
         // When stack probing is enabled, the decrement of SP may need to be
         // probed. We only need to do this if the call frame is larger than
         // what may be left unprobed at the call, as SP has been probed at
@@ -2718,8 +3291,9 @@ MachineBasicBlock::iterator RISCVFrameLowering::eliminateCallFramePseudoInstr(
         // allocateStack.
         allocateStack(MBB, MI, MF, -Amount, -Amount,
                       needsDwarfCFI(MF) && !hasFP(MF),
-                      /*NeedProbe=*/true, ProbeSize, /*FollowupSize=*/0,
-                      /*SpillsToSP=*/false, MachineInstr::NoFlags);
+                      /*EmitRVUW=*/false, /*NeedProbe=*/true, ProbeSize,
+                      /*FollowupSize=*/0, /*SpillsToSP=*/false,
+                      MachineInstr::NoFlags);
         inlineStackProbe(MF, MBB);
       } else {
         const RISCVRegisterInfo &RI = *STI.getRegisterInfo();
@@ -2760,6 +3334,30 @@ RISCVFrameLowering::getFirstSPAdjustAmount(const MachineFunction &MF) const {
   if (RVFI->getLibCallStackSize() || RVFI->getRVPushStackSize() ||
       RVFI->getQCIInterruptStackSize())
     return 0;
+
+  // On Windows, do not split SP adjustments when cumulative stack allocation
+  // requires __chkstk probing: splitting could drop both halves below
+  // ProbeSize or leave unprobed space above the __chkstk call.
+  const RISCVTargetLowering *TLI = STI.getTargetLowering();
+  if (TLI->usesWindowsStackProbe(MF)) {
+    uint64_t ProbeSize = TLI->getStackProbeSize(MF, getStackAlign());
+    const RISCVRegisterInfo *RI = STI.getRegisterInfo();
+    uint64_t RealignPadding =
+        RI->hasStackRealignment(MF) && MFI.getMaxAlign() > getStackAlign()
+            ? MFI.getMaxAlign().value() - getStackAlign().value()
+            : 0;
+    uint64_t MaxRVVBytes =
+        RVFI->getRVVStackSize()
+            ? (RVFI->getRVVStackSize() / RISCV::RVVBytesPerBlock) *
+                  (STI.getRealMaxVLen() / 8)
+            : 0;
+    uint64_t FuncletCallFrameSize =
+        MF.hasEHFunclets() ? RVFI->getWinEHFuncletCallFrameSize() : 0;
+    if (StackSize >= ProbeSize || StackSize + RealignPadding >= ProbeSize ||
+        StackSize + MaxRVVBytes >= ProbeSize ||
+        StackSize + FuncletCallFrameSize >= ProbeSize)
+      return 0;
+  }
 
   // Return the FirstSPAdjustAmount if the StackSize can not fit in a signed
   // 12-bit and there exists a callee-saved register needing to be pushed.
@@ -3054,13 +3652,18 @@ bool RISCVFrameLowering::spillCalleeSavedRegisters(
       // Insert the spill to the stack frame.
       MCRegister Reg = CS.getReg();
       const TargetRegisterClass *RC = TRI->getMinimalPhysRegClass(Reg);
-      TII.storeRegToStackSlot(MBB, MI, Reg, !MBB.isLiveIn(Reg),
-                              CS.getFrameIdx(), RC, Register(),
-                              MachineInstr::FrameSetup);
+      bool IsKill = !MBB.isLiveIn(Reg);
+      // PEI marks callee-saved registers live only from the function's save
+      // point; a funclet entry saves the values its caller passed in.
+      if (IsKill && MBB.isEHFuncletEntry() && !MF->getRegInfo().isReserved(Reg))
+        MBB.addLiveIn(Reg);
+      TII.storeRegToStackSlot(MBB, MI, Reg, IsKill, CS.getFrameIdx(), RC,
+                              Register(), MachineInstr::FrameSetup);
     }
   };
   storeRegsToStackSlots(UnmanagedCSI);
-  storeRegsToStackSlots(RVVCSI);
+  if (!MBB.isEHFuncletEntry())
+    storeRegsToStackSlots(RVVCSI);
 
   return true;
 }
@@ -3073,7 +3676,8 @@ static unsigned getCalleeSavedRVVNumRegs(const Register &BaseReg) {
 }
 
 void RISCVFrameLowering::emitCalleeSavedRVVPrologCFI(
-    MachineBasicBlock &MBB, MachineBasicBlock::iterator MI) const {
+    MachineBasicBlock &MBB, MachineBasicBlock::iterator MI, bool EmitCFI,
+    bool EmitRVUW) const {
   MachineFunction *MF = MBB.getParent();
   const MachineFrameInfo &MFI = MF->getFrameInfo();
   RISCVMachineFunctionInfo *RVFI = MF->getInfo<RISCVMachineFunctionInfo>();
@@ -3098,15 +3702,22 @@ void RISCVFrameLowering::emitCalleeSavedRVVPrologCFI(
     MCRegister BaseReg = getRVVBaseRegister(TRI, CS.getReg());
     unsigned NumRegs = getCalleeSavedRVVNumRegs(CS.getReg());
     for (unsigned i = 0; i < NumRegs; ++i) {
-      CFIBuilder.insertCFIInst(createDefCFAOffset(
-          TRI, BaseReg + i,
-          StackOffset::get(Offset.getFixed(), Offset.getScalable() / 8 + i)));
+      if (EmitCFI)
+        CFIBuilder.insertCFIInst(createDefCFAOffset(
+            TRI, BaseReg + i,
+            StackOffset::get(Offset.getFixed(), Offset.getScalable() / 8 + i)));
+      if (EmitRVUW)
+        emitRVUWRule(MBB, MI, DebugLoc(), *STI.getInstrInfo(),
+                     RISCVWinEH::UOP_SaveVR, TRI.getEncodingValue(BaseReg + i),
+                     Offset.getFixed(), Offset.getScalable() / 8 + i,
+                     MachineInstr::FrameSetup);
     }
   }
 }
 
 void RISCVFrameLowering::emitCalleeSavedRVVEpilogCFI(
-    MachineBasicBlock &MBB, MachineBasicBlock::iterator MI) const {
+    MachineBasicBlock &MBB, MachineBasicBlock::iterator MI, bool EmitCFI,
+    bool EmitRVUW) const {
   MachineFunction *MF = MBB.getParent();
   const MachineFrameInfo &MFI = MF->getFrameInfo();
   const RISCVRegisterInfo &TRI = *STI.getRegisterInfo();
@@ -3116,8 +3727,14 @@ void RISCVFrameLowering::emitCalleeSavedRVVEpilogCFI(
   for (auto &CS : RVVCSI) {
     MCRegister BaseReg = getRVVBaseRegister(TRI, CS.getReg());
     unsigned NumRegs = getCalleeSavedRVVNumRegs(CS.getReg());
-    for (unsigned i = 0; i < NumRegs; ++i)
-      CFIHelper.buildRestore(BaseReg + i);
+    for (unsigned i = 0; i < NumRegs; ++i) {
+      if (EmitCFI)
+        CFIHelper.buildRestore(BaseReg + i);
+      if (EmitRVUW)
+        emitRVUWRule(MBB, MI, DebugLoc(), *STI.getInstrInfo(),
+                     RISCVWinEH::UOP_SameVR, TRI.getEncodingValue(BaseReg + i),
+                     0, 0, MachineInstr::FrameDestroy);
+    }
   }
 }
 
@@ -3154,7 +3771,11 @@ bool RISCVFrameLowering::restoreCalleeSavedRegisters(
              "loadRegFromStackSlot didn't insert any code!");
     }
   };
-  loadRegFromStackSlot(RVVCSI);
+  bool IsFuncletReturn =
+      MI != MBB.end() && (MI->getOpcode() == RISCV::CATCHRET ||
+                          MI->getOpcode() == RISCV::CLEANUPRET);
+  if (!IsFuncletReturn)
+    loadRegFromStackSlot(RVVCSI);
   loadRegFromStackSlot(UnmanagedCSI);
 
   RISCVMachineFunctionInfo *RVFI = MF->getInfo<RISCVMachineFunctionInfo>();
@@ -3217,6 +3838,9 @@ bool RISCVFrameLowering::restoreCalleeSavedRegisters(
 }
 
 bool RISCVFrameLowering::enableShrinkWrapping(const MachineFunction &MF) const {
+  if (needsRVUW(MF))
+    return false;
+
   const auto *RVFI = MF.getInfo<RISCVMachineFunctionInfo>();
   if (RVFI->isACLICPreemptibleInterrupt(MF) ||
       RVFI->isACLICPushPopInterrupt(MF))
@@ -3249,6 +3873,15 @@ bool RISCVFrameLowering::canUseAsPrologue(const MachineBasicBlock &MBB) const {
   if (STI.preferVsetvliOverReadVLENB() &&
       (MBB.isLiveIn(RISCV::VTYPE) || MBB.isLiveIn(RISCV::VL)))
     return false;
+
+  // A Windows __chkstk call in the prologue uses t0 (X5) as its link register
+  // and passes the allocation size in t1 (X6).
+  if (STI.getTargetLowering()->usesWindowsStackProbe(*MF)) {
+    RegScavenger RS;
+    RS.enterBasicBlock(*TmpMBB);
+    if (RS.isRegUsed(RISCV::X5) || RS.isRegUsed(RISCV::X6))
+      return false;
+  }
 
   if (!RVFI->useSaveRestoreLibCalls(*MF))
     return true;
