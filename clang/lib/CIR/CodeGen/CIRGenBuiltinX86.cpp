@@ -2657,6 +2657,26 @@ CIRGenFunction::emitX86BuiltinExpr(unsigned builtinID, const CallExpr *expr) {
         getMaskVecValue(builder, getLoc(expr->getExprLoc()), ops[0], numElts);
     return builder.createBitcast(resVec, ops[0].getType());
   }
+  case X86::BI__builtin_ia32_sqrtps:
+  case X86::BI__builtin_ia32_sqrtpd: {
+    CIRGenFPOptionsRAII FPOptsRAII(*this, expr);
+    mlir::Location loc = getLoc(expr->getExprLoc());
+    return cir::SqrtOp::create(builder, loc, ops[0].getType(), ops[0],
+                               builder.getConstrainedFPAttr())
+        .getResult();
+  }
+  case X86::BI__builtin_ia32_sqrtss:
+  case X86::BI__builtin_ia32_sqrtsd: {
+    CIRGenFPOptionsRAII FPOptsRAII(*this, expr);
+    mlir::Location loc = getLoc(expr->getExprLoc());
+    mlir::Value elt =
+        builder.createExtractElement(loc, ops[0], builder.getSInt32Ty(), 0);
+    elt = cir::SqrtOp::create(builder, loc, elt.getType(), elt,
+                              builder.getConstrainedFPAttr())
+              .getResult();
+    return builder.createInsertElement(loc, ops[0], elt, builder.getSInt32Ty(),
+                                       0);
+  }
   case X86::BI__builtin_ia32_sqrtsh_round_mask:
   case X86::BI__builtin_ia32_sqrtsd_round_mask:
   case X86::BI__builtin_ia32_sqrtss_round_mask:
