@@ -468,6 +468,9 @@ static bool initTargetOptions(const CompilerInstance &CI,
   if (CodeGenOpts.OutputAsmVariant != 3) // 3 (default): not specified
     Options.MCOptions.OutputAsmVariant = CodeGenOpts.OutputAsmVariant;
   Options.MCOptions.ABIName = TargetOpts.ABI;
+  if (Options.MCOptions.ABIName.empty() && CI.hasTarget() &&
+      CI.getTarget().getTriple().isAlpha())
+    Options.MCOptions.ABIName = CI.getTarget().getABI().str();
   for (const auto &Entry : HSOpts.UserEntries)
     if (!Entry.IsFramework &&
         (Entry.Group == frontend::IncludeDirGroup::Quoted ||

@@ -78,6 +78,9 @@ void visualstudio::Linker::ConstructJob(Compilation &C, const JobAction &JA,
     CmdArgs.push_back("-machine:arm64x");
   else if (TC.getTriple().isWindowsArm64EC())
     CmdArgs.push_back("-machine:arm64ec");
+  else if (TC.getTriple().isAlpha())
+    CmdArgs.push_back(Args.hasArg(options::OPT_mtaso) ? "-machine:alpha"
+                                                       : "-machine:alpha64");
 
   if (const Arg *A = Args.getLastArg(options::OPT_fveclib)) {
     StringRef V = A->getValue();
@@ -590,7 +593,9 @@ MSVCToolChain::getDefaultUnwindTableLevel(const ArgList &Args) const {
   // doesn't know how to generate them for all targets, so only enable
   // the ones that are actually implemented.
   if (getArch() == llvm::Triple::x86_64 || getArch() == llvm::Triple::arm ||
-      getArch() == llvm::Triple::thumb || getArch() == llvm::Triple::aarch64)
+      getArch() == llvm::Triple::thumb || getArch() == llvm::Triple::aarch64 ||
+      getArch() == llvm::Triple::alpha || getArch() == llvm::Triple::mipsel ||
+      getArch() == llvm::Triple::riscv64 || getArch() == llvm::Triple::ppcle)
     return UnwindTableLevel::Asynchronous;
 
   return UnwindTableLevel::None;
@@ -607,7 +612,8 @@ bool MSVCToolChain::isPIEDefault(const llvm::opt::ArgList &Args) const {
 
 bool MSVCToolChain::isPICDefaultForced() const {
   return getArch() == llvm::Triple::x86_64 ||
-         getArch() == llvm::Triple::aarch64;
+         getArch() == llvm::Triple::aarch64 ||
+         getArch() == llvm::Triple::riscv64;
 }
 
 void MSVCToolChain::AddCudaIncludeArgs(const ArgList &DriverArgs,
