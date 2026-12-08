@@ -1,0 +1,116 @@
+# RUN: rm -rf %t && split-file %s %t
+# RUN: not llvm-armasm64 %t/adrl-xzr.asm %t/adrl-xzr.obj 2>&1 | FileCheck %s --check-prefix=ADRL-XZR
+# RUN: not llvm-armasm64 %t/bar-export.asm %t/bar-export.obj 2>&1 | FileCheck %s --check-prefix=BAR-ERR
+# RUN: not llvm-armasm64 %t/bar-area.asm %t/bar-area.obj 2>&1 | FileCheck %s --check-prefix=BAR-AREA
+# RUN: not llvm-armasm64 %t/bar-gbla.asm %t/bar-gbla.obj 2>&1 | FileCheck %s --check-prefix=BAR-GBLA
+# RUN: not llvm-armasm64 %t/align14.asm %t/align14.obj 2>&1 | FileCheck %s --check-prefix=ALIGN14
+# RUN: not llvm-armasm64 %t/assoc-empty.asm %t/assoc-empty.obj 2>&1 | FileCheck %s --check-prefix=ASSOC-ERR
+# RUN: not llvm-armasm64 %t/noinit-data.asm %t/noinit-data.obj 2>&1 | FileCheck %s --check-prefix=NOINIT-DATA
+# RUN: llvm-armasm64 -guard:ehcont -g %t/valid.asm %t/valid.obj
+# RUN: llvm-readobj --sections --symbols %t/valid.obj | FileCheck %s --check-prefix=VALID-OBJ
+# RUN: llvm-objdump -s -d %t/valid.obj | FileCheck %s --check-prefix=VALID-DUMP
+
+# ADRL-XZR: error: expected a 64-bit general-purpose register
+# BAR-ERR: error A2003: improper line syntax
+# BAR-AREA: error: expected COMDAT symbol
+# BAR-GBLA: error: expected one variable name after GBLA
+# ALIGN14: error A2069: immediate value 14 out of range; expected values: [0..13]
+# ASSOC-ERR: error A2084: improper line syntax
+# NOINIT-DATA: error A2048: initialized data in an uninitialized data section
+
+# VALID-OBJ:      Name: .data
+# VALID-OBJ:      RelocationCount: 0
+# VALID-OBJ:      Name: @feat.00
+# VALID-OBJ-NEXT: Value: 16400
+
+# VALID-DUMP:      Contents of section .data:
+# VALID-DUMP-NEXT: 0000 2a000000 0c000c00 46464646 46464646
+# VALID-DUMP-NEXT: 0010 01000000 02000000 012a0000 00000000
+# VALID-DUMP-LABEL: Disassembly of section .text:
+# VALID-DUMP:      ldadd w0, w1, [x2]
+# VALID-DUMP:      crc32b w0, w1, w2
+# VALID-DUMP:      aese v0.16b, v1.16b
+# VALID-DUMP:      sha256h q0, q1, v2.4s
+# VALID-DUMP:      paciasp
+# VALID-DUMP:      ldapr w0, [x1]
+# VALID-DUMP:      smmla v0.4s, v1.16b, v2.16b
+# VALID-DUMP:      add v0.4s, v1.4s, v2.4s
+
+#--- adrl-xzr.asm
+        AREA |.text|, CODE, READONLY
+        IMPORT ext_sym
+        ADRL xzr, ext_sym
+        END
+
+#--- bar-export.asm
+        EXPORT |
+        END
+
+#--- bar-area.asm
+        AREA foo{|}, DATA
+        END
+
+#--- bar-gbla.asm
+        GBLA |||
+        END
+
+#--- align14.asm
+        AREA foo, DATA, ALIGN=14
+        END
+
+#--- assoc-empty.asm
+        AREA |.text|{|f|}, CODE, READONLY
+f       ret
+        AREA |.pdata|, DATA, READONLY, ASSOC=|.text|{|f|}
+        END
+
+#--- noinit-data.asm
+        AREA |.bss|, DATA, NOINIT
+        DCB 1
+        END
+
+#--- valid.asm
+        AREA |.data|, DATA, READWRITE, ALIGN=3
+        DCD FWD_CONST
+        DCB (end_lbl - start_lbl), 0
+        DCW (end_lbl - start_lbl)
+        DCB :STR:(-1)
+        DCD 1, \
+            2
+        [ {FALSE}
+        DCB 0
+        | ; else comment after pipe
+        DCB 1
+        ]
+        GBLA VAL
+VAL     SETA 42
+        MACRO
+        EMIT_SECOND $a=0, $b=0
+        DCB $b
+        MEND
+        EMIT_SECOND |, 0x$VAL
+        ALIGN 8
+FWD_CONST EQU 42
+
+|myq|   QN q1
+        AREA |.text|, CODE, READONLY
+start_lbl
+        b %f1
+1       b %f2
+2       ret
+end_lbl
+
+        EXPORT ext_proc
+ext_proc PROC
+        ldadd w0, w1, [x2]
+        crc32b w0, w1, w2
+        aese v0.16b, v1.16b
+        sha256h q0, q1, v2.4s
+        paciasp
+        ldapr w0, [x1]
+        smmla v0.4s, v1.16b, v2.16b
+        add v0.4s, |myq|.4s, v2.4s
+        AREA |.rodata|, DATA, READONLY
+        DCD 0
+        ENDP
+        END

@@ -165,6 +165,10 @@ set(LLVM_TEST_DEPENDS
   yaml2obj
   )
 
+if(TARGET llvm-armasm)
+  list(APPEND LLVM_TEST_DEPENDS llvm-armasm llvm-armasm64)
+endif()
+
 if(TARGET llvm-lto)
   set(LLVM_TEST_DEPENDS ${LLVM_TEST_DEPENDS} llvm-lto)
 endif()
