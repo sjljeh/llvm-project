@@ -1,0 +1,120 @@
+# RUN: rm -rf %t && split-file %s %t
+
+# Unsupported CLI flags must error rather than being silently ignored.
+# RUN: not llvm-ms-mc -o -h %t -r %t %t/valid.mc 2>&1 | FileCheck %s --check-prefix=ERR_O
+# ERR_O: -o (OLE2 HRESULT output) is not yet supported
+
+# RUN: not llvm-ms-mc -x %t -h %t -r %t %t/valid.mc 2>&1 | FileCheck %s --check-prefix=ERR_X
+# ERR_X: -x (debug header output) is not yet supported
+
+# Bit-field range checks (no silent masking/wraparound).
+# RUN: not llvm-ms-mc -h %t -r %t %t/bad-code.mc 2>&1 | FileCheck %s --check-prefix=ERR_CODE
+# ERR_CODE: message ID 65536 out of range
+
+# RUN: not llvm-ms-mc -h %t -r %t %t/bad-sev.mc 2>&1 | FileCheck %s --check-prefix=ERR_SEV
+# ERR_SEV: severity value 4 out of range
+
+# RUN: not llvm-ms-mc -h %t -r %t %t/bad-fac.mc 2>&1 | FileCheck %s --check-prefix=ERR_FAC
+# ERR_FAC: facility value 4096 out of range
+
+# RUN: not llvm-ms-mc -h %t -r %t %t/bad-lang-id.mc 2>&1 | FileCheck %s --check-prefix=ERR_LANG_ID
+# ERR_LANG_ID: language ID 65536 out of range
+
+# Duplicate message ID and duplicate language in a message.
+# RUN: not llvm-ms-mc -h %t -r %t %t/dup-id.mc 2>&1 | FileCheck %s --check-prefix=ERR_DUP_ID
+# ERR_DUP_ID: duplicate message ID 0x00000001
+
+# RUN: not llvm-ms-mc -h %t -r %t %t/dup-lang.mc 2>&1 | FileCheck %s --check-prefix=ERR_DUP_LANG
+# ERR_DUP_LANG: duplicate language 'ENGLISH' in message
+
+# Empty message (no Language= block).
+# RUN: not llvm-ms-mc -h %t -r %t %t/empty-msg.mc 2>&1 | FileCheck %s --check-prefix=ERR_EMPTY
+# ERR_EMPTY: message has no language text
+
+# Invalid OutputBase.
+# RUN: not llvm-ms-mc -h %t -r %t %t/bad-base.mc 2>&1 | FileCheck %s --check-prefix=ERR_BASE
+# ERR_BASE: invalid OutputBase '8'
+
+# Path traversal in LanguageNames binary suffix.
+# RUN: not llvm-ms-mc -h %t -r %t %t/bad-path.mc 2>&1 | FileCheck %s --check-prefix=ERR_PATH
+# ERR_PATH: invalid binary filename suffix '../escape'
+
+# UTF-16BE BOM rejected.
+# RUN: %python -c "import pathlib; pathlib.Path(r'%t/utf16be.mc').write_bytes(bytes([0xfe, 0xff]) + pathlib.Path(r'%t/valid.mc').read_text(encoding='ascii').encode('utf-16be'))"
+# RUN: not llvm-ms-mc -h %t -r %t %t/utf16be.mc 2>&1 | FileCheck %s --check-prefix=ERR_UTF16BE
+# ERR_UTF16BE: UTF-16BE input is not supported
+
+# Invalid UTF-8 after UTF-8 BOM rejected.
+# RUN: %python -c "import pathlib; pathlib.Path(r'%t/bad-utf8.mc').write_bytes(bytes([0xef, 0xbb, 0xbf]) + pathlib.Path(r'%t/valid.mc').read_bytes() + bytes([0xff]))"
+# RUN: not llvm-ms-mc -h %t -r %t %t/bad-utf8.mc 2>&1 | FileCheck %s --check-prefix=ERR_UTF8
+# ERR_UTF8: invalid UTF-8 input
+
+#--- valid.mc
+MessageId=1
+Language=English
+ok
+.
+
+#--- bad-code.mc
+MessageId=0x10000
+Language=English
+bad
+.
+
+#--- bad-sev.mc
+MessageId=1
+Severity=4
+Language=English
+bad
+.
+
+#--- bad-fac.mc
+MessageId=1
+Facility=0x1000
+Language=English
+bad
+.
+
+#--- bad-lang-id.mc
+LanguageNames=(Bad=0x10000:MSG10000)
+MessageId=1
+Language=Bad
+bad
+.
+
+#--- dup-id.mc
+MessageId=1
+Language=English
+one
+.
+MessageId=1
+Language=English
+two
+.
+
+#--- dup-lang.mc
+MessageId=1
+Language=English
+one
+.
+Language=ENGLISH
+two
+.
+
+#--- empty-msg.mc
+MessageId=1
+SymbolicName=NO_TEXT
+
+#--- bad-base.mc
+OutputBase=8
+MessageId=1
+Language=English
+bad
+.
+
+#--- bad-path.mc
+LanguageNames=(Bad=0x409:../escape)
+MessageId=1
+Language=Bad
+bad
+.

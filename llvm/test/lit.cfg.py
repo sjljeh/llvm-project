@@ -288,6 +288,7 @@ tools.extend(
         "llvm-mc",
         "llvm-mca",
         "llvm-modextract",
+        "llvm-ms-mc",
         "llvm-nm",
         "llvm-objcopy",
         "llvm-objdump",
