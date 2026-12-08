@@ -398,11 +398,33 @@ public:
   virtual bool parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc) {
     return getParser().parsePrimaryExpr(Res, EndLoc, nullptr);
   }
+
+  /// Whether single '<' and '>' tokens are shift operators in expressions.
+  virtual bool useSingleAngleBracketShiftOperators() const { return false; }
+
+  /// Whether .align uses a base-two exponent, accepts no fill operands, changes
+  /// only the location counter, and leaves external section alignment alone.
+  virtual bool usePASMAlignDirective() const { return false; }
+
   // Parse an expression in a data directive, possibly with a relocation
   // specifier.
   virtual bool parseDataExpr(const MCExpr *&Res) {
     SMLoc EndLoc;
     return getParser().parseExpression(Res, EndLoc);
+  }
+
+  /// Parse and emit a target-specific operand in a generic data directive.
+  /// Return NoMatch without consuming tokens to use the generic expression
+  /// parser.
+  virtual ParseStatus tryParseDataDirectiveOperand(StringRef Directive,
+                                                   unsigned Size) {
+    return ParseStatus::NoMatch;
+  }
+
+  /// Try to emit a parsed value using target-specific data byte order.
+  virtual ParseStatus tryEmitDataDirectiveValue(const MCExpr *Value,
+                                                unsigned Size, SMLoc Loc) {
+    return ParseStatus::NoMatch;
   }
 
   virtual bool parseRegister(MCRegister &Reg, SMLoc &StartLoc,
@@ -460,6 +482,13 @@ public:
   ///
   /// \param DirectiveID - The token identifying the directive.
   virtual ParseStatus parseDirective(AsmToken DirectiveID);
+
+  /// Switch instruction parsing and emission to the requested code mode.
+  /// Returns true if the target does not support the mode.
+  virtual bool setCodeMode(unsigned) { return true; }
+
+  /// Return the current code mode, or zero if the target has no code modes.
+  virtual unsigned getCodeMode() const { return 0; }
 
   /// Recognize a series of operands of a parsed
   /// instruction as an actual MCInst and emit it to the specified MCStreamer.

@@ -13,6 +13,7 @@
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
@@ -27,6 +28,7 @@
 #include "llvm/MC/MCSectionCOFF.h"
 #include "llvm/MC/MCSymbol.h"
 #include "llvm/MC/MCSymbolCOFF.h"
+#include "llvm/MC/MCTargetOptions.h"
 #include "llvm/MC/MCValue.h"
 #include "llvm/MC/MCWinCOFFObjectWriter.h"
 #include "llvm/MC/StringTableBuilder.h"
@@ -56,7 +58,13 @@ constexpr int OffsetLabelIntervalBits = 20;
 
 using name = SmallString<COFF::NameSize>;
 
-enum AuxiliaryType { ATWeakExternal, ATFile, ATSectionDefinition };
+enum AuxiliaryType {
+  ATWeakExternal,
+  ATFile,
+  ATSectionDefinition,
+  ATFunctionDefinition,
+  ATbfAndefSymbol
+};
 
 struct AuxSymbol {
   AuxiliaryType AuxType;
@@ -237,6 +245,9 @@ WinCOFFWriter::WinCOFFWriter(WinCOFFObjectWriter &OWriter,
                              raw_pwrite_stream &OS, DwoMode Mode)
     : OWriter(OWriter), W(OS, llvm::endianness::little), Mode(Mode) {
   Header.Machine = OWriter.TargetObjectWriter->getMachine();
+  if (Header.Machine == COFF::IMAGE_FILE_MACHINE_POWERPC)
+    Header.Characteristics = COFF::IMAGE_FILE_32BIT_MACHINE |
+                             COFF::IMAGE_FILE_BYTES_REVERSED_LO;
   // Some relocations on ARM64 (the 21 bit ADRP relocations) have a slightly
   // limited range for the immediate offset (+/- 1 MB); create extra offset
   // label symbols with regular intervals to allow referencing a
@@ -350,7 +361,15 @@ void WinCOFFWriter::defineSection(const MCSectionCOFF &MCSec) {
 
   // Set section alignment.
   Section->Header.Characteristics = MCSec.getCharacteristics();
-  Section->Header.Characteristics |= getAlignment(MCSec);
+  if (!MCSec.shouldOmitAlignment() || MCSec.getAlign() > Align(1))
+    Section->Header.Characteristics |= getAlignment(MCSec);
+  const MCTargetOptions &TargetOptions = getContext().getTargetOptions();
+  if ((TargetOptions.isARMASMCompatible() ||
+       TargetOptions.getAssemblyLanguage().equals_insensitive("masm")) &&
+      MCSec.getName().starts_with(".debug$")) {
+    Section->Header.Characteristics &= ~COFF::IMAGE_SCN_ALIGN_MASK;
+    Section->Header.Characteristics |= COFF::IMAGE_SCN_ALIGN_1BYTES;
+  }
 
   // Bind internal COFF section to MC section.
   Section->MCSection = &MCSec;
@@ -562,6 +581,24 @@ void WinCOFFWriter::WriteAuxiliarySymbols(
       if (UseBigObj)
         W.OS.write_zeros(COFF::Symbol32Size - COFF::Symbol16Size);
       break;
+    case ATFunctionDefinition:
+      W.write<uint32_t>(i.Aux.FunctionDefinition.TagIndex);
+      W.write<uint32_t>(i.Aux.FunctionDefinition.TotalSize);
+      W.write<uint32_t>(i.Aux.FunctionDefinition.PointerToLinenumber);
+      W.write<uint32_t>(i.Aux.FunctionDefinition.PointerToNextFunction);
+      W.OS.write_zeros(sizeof(i.Aux.FunctionDefinition.unused));
+      if (UseBigObj)
+        W.OS.write_zeros(COFF::Symbol32Size - COFF::Symbol16Size);
+      break;
+    case ATbfAndefSymbol:
+      W.OS.write_zeros(sizeof(i.Aux.bfAndefSymbol.unused1));
+      W.write<uint16_t>(i.Aux.bfAndefSymbol.Linenumber);
+      W.OS.write_zeros(sizeof(i.Aux.bfAndefSymbol.unused2));
+      W.write<uint32_t>(i.Aux.bfAndefSymbol.PointerToNextFunction);
+      W.OS.write_zeros(sizeof(i.Aux.bfAndefSymbol.unused3));
+      if (UseBigObj)
+        W.OS.write_zeros(COFF::Symbol32Size - COFF::Symbol16Size);
+      break;
     }
   }
 }
@@ -639,7 +676,8 @@ void WinCOFFWriter::writeSection(const COFFSection &Sec) {
     COFFSymbol::AuxiliarySymbols &AuxSyms = Sec.Symbol->Aux;
     assert(AuxSyms.size() == 1 && AuxSyms[0].AuxType == ATSectionDefinition);
     AuxSymbol &SecDef = AuxSyms[0];
-    SecDef.Aux.SectionDefinition.CheckSum = CRC;
+    if (!getContext().getTargetOptions().isARMASMCompatible())
+      SecDef.Aux.SectionDefinition.CheckSum = CRC;
   } else if (isUninitializedData(Sec)) {
     // Error if fixups or non-zero bytes are present.
     writeSectionContents(*Sec.MCSection);
@@ -676,6 +714,9 @@ void WinCOFFWriter::createFileSymbols() {
     const std::string &Name = It.first;
     unsigned SymbolSize = UseBigObj ? COFF::Symbol32Size : COFF::Symbol16Size;
     unsigned Count = (Name.size() + SymbolSize - 1) / SymbolSize;
+    // armasm and armasm64 always leave room for a terminating NUL.
+    if (getContext().getTargetOptions().isARMASMCompatible())
+      Count = Name.size() / SymbolSize + 1;
 
     COFFSymbol *File = createSymbol(".file");
     File->Data.SectionNumber = COFF::IMAGE_SYM_DEBUG;
@@ -687,16 +728,16 @@ void WinCOFFWriter::createFileSymbols() {
     for (auto &Aux : File->Aux) {
       Aux.AuxType = ATFile;
 
-      if (Length > SymbolSize) {
+      if (Length >= SymbolSize) {
         memcpy(&Aux.Aux, Name.c_str() + Offset, SymbolSize);
-        Length = Length - SymbolSize;
+        Length -= SymbolSize;
+        Offset += SymbolSize;
       } else {
-        memcpy(&Aux.Aux, Name.c_str() + Offset, Length);
+        if (Length)
+          memcpy(&Aux.Aux, Name.c_str() + Offset, Length);
         memset((char *)&Aux.Aux + Length, 0, SymbolSize - Length);
-        break;
+        Length = 0;
       }
-
-      Offset += SymbolSize;
     }
   }
 }
@@ -752,7 +793,8 @@ void WinCOFFWriter::assignSectionNumbers() {
   auto Assign = [&](COFFSection &Section) {
     Section.Number = I;
     Section.Symbol->Data.SectionNumber = I;
-    Section.Symbol->Aux[0].Aux.SectionDefinition.Number = I;
+    if (!getContext().getTargetOptions().isARMASMCompatible())
+      Section.Symbol->Aux[0].Aux.SectionDefinition.Number = I;
     ++I;
   };
 
@@ -808,8 +850,13 @@ void WinCOFFWriter::assignFileOffsets() {
 
       for (auto &Relocation : Sec->Relocations) {
         assert(Relocation.Symb->getIndex() != -1);
-        if (Header.Machine != COFF::IMAGE_FILE_MACHINE_R4000 ||
-            Relocation.Data.Type != COFF::IMAGE_REL_MIPS_PAIR) {
+        if (!((Header.Machine == COFF::IMAGE_FILE_MACHINE_R4000 &&
+               Relocation.Data.Type == COFF::IMAGE_REL_MIPS_PAIR) ||
+              (Header.Machine == COFF::IMAGE_FILE_MACHINE_POWERPC &&
+               Relocation.Data.Type == COFF::IMAGE_REL_PPC_PAIR) ||
+              ((Header.Machine == COFF::IMAGE_FILE_MACHINE_ALPHA ||
+                Header.Machine == COFF::IMAGE_FILE_MACHINE_ALPHA64) &&
+               Relocation.Data.Type == COFF::IMAGE_REL_ALPHA_PAIR))) {
           Relocation.Data.SymbolTableIndex = Relocation.Symb->getIndex();
         }
       }
@@ -833,6 +880,9 @@ void WinCOFFWriter::assignFileOffsets() {
 void WinCOFFWriter::reset() {
   memset(&Header, 0, sizeof(Header));
   Header.Machine = OWriter.TargetObjectWriter->getMachine();
+  if (Header.Machine == COFF::IMAGE_FILE_MACHINE_POWERPC)
+    Header.Characteristics = COFF::IMAGE_FILE_32BIT_MACHINE |
+                             COFF::IMAGE_FILE_BYTES_REVERSED_LO;
   Sections.clear();
   Symbols.clear();
   Strings.clear();
@@ -844,18 +894,73 @@ void WinCOFFWriter::reset() {
 }
 
 void WinCOFFWriter::executePostLayoutBinding() {
+  // armasm leaves out an area that has neither contents nor symbols, except
+  // the default area it creates when the source needs one.
+  SmallPtrSet<const MCSection *, 4> UsedSections;
+  SmallPtrSet<const MCSection *, 4> DroppedSections;
+  bool DropEmptySections =
+      getContext().getTargetOptions().isARMASMCompatible();
+  if (DropEmptySections) {
+    auto MarkExprSections = [&](const MCExpr *Expr, bool AsValue) {
+      if (!Expr)
+        return;
+      MCValue Target;
+      bool Evaluated = AsValue ? Expr->evaluateAsValue(Target, *Asm)
+                               : Expr->evaluateAsRelocatable(Target, Asm);
+      if (!Evaluated)
+        return;
+      if (const MCSymbol *A = Target.getAddSym(); A && A->isInSection())
+        UsedSections.insert(&A->getSection());
+      if (const MCSymbol *B = Target.getSubSym(); B && B->isInSection())
+        UsedSections.insert(&B->getSection());
+    };
+    for (const MCSymbol &Symbol : Asm->symbols())
+      if (Symbol.isInSection() &&
+          (Symbol.isUsedInReloc() ||
+           (Symbol.getSection().getBeginSymbol() != &Symbol &&
+            (!Symbol.isTemporary() ||
+             static_cast<const MCSymbolCOFF &>(Symbol).getClass() ==
+                 COFF::IMAGE_SYM_CLASS_STATIC))))
+        UsedSections.insert(&Symbol.getSection());
+    for (const MCSection &Section : *Asm) {
+      if (!Section.curFragList())
+        continue;
+      for (const MCFragment &F : Section) {
+        if (!F.getFixups().empty() || !F.getVarFixups().empty())
+          UsedSections.insert(&Section);
+        for (const MCFixup &Fixup : F.getFixups())
+          MarkExprSections(Fixup.getValue(), /*AsValue=*/false);
+        for (const MCFixup &Fixup : F.getVarFixups())
+          MarkExprSections(Fixup.getValue(), /*AsValue=*/false);
+      }
+    }
+    for (const MCAssembler::RelocDirective &RD : Asm->getRelocDirectives()) {
+      MarkExprSections(&RD.Offset, /*AsValue=*/true);
+      MarkExprSections(RD.Expr, /*AsValue=*/false);
+    }
+  }
+
   // "Define" each section & symbol. This creates section & symbol
   // entries in the staging area.
   for (const auto &Section : *Asm) {
     if ((Mode == NonDwoOnly && isDwoSection(Section)) ||
         (Mode == DwoOnly && !isDwoSection(Section)))
       continue;
+    if (DropEmptySections && !UsedSections.contains(&Section) &&
+        Asm->getSectionAddressSize(Section) == 0 &&
+        !static_cast<const MCSectionCOFF &>(Section).getCOMDATSymbol() &&
+        Section.getName() != "__DefaultSection") {
+      DroppedSections.insert(&Section);
+      continue;
+    }
     defineSection(static_cast<const MCSectionCOFF &>(Section));
   }
 
   if (Mode != DwoOnly) {
     for (const MCSymbol &Symbol : Asm->symbols()) {
       auto &Sym = static_cast<const MCSymbolCOFF &>(Symbol);
+      if (Sym.isInSection() && DroppedSections.contains(&Sym.getSection()))
+        continue;
       // Define non-temporary or temporary static (private-linkage) symbols
       if (!Sym.isTemporary() || Sym.getClass() == COFF::IMAGE_SYM_CLASS_STATIC)
         defineSymbol(Sym);
@@ -939,6 +1044,20 @@ void WinCOFFWriter::recordRelocation(const MCFragment &F, const MCFixup &Fixup,
     }
   }
 
+  bool IsRISCVPCRelLo = false;
+  bool IsRISCVPCRelHi = false;
+  if (Header.Machine == COFF::IMAGE_FILE_MACHINE_RISCV32 || Header.Machine == COFF::IMAGE_FILE_MACHINE_RISCV64) {
+    switch (Reloc.Data.Type) {
+    case COFF::IMAGE_REL_RISCV_PCREL_HI20:
+      IsRISCVPCRelHi = true;
+      break;
+    case COFF::IMAGE_REL_RISCV_PCREL_LO12_I:
+    case COFF::IMAGE_REL_RISCV_PCREL_LO12_S:
+      IsRISCVPCRelLo = true;
+      break;
+    }
+  }
+
   bool NeedsSecRelSymbol = false;
   bool UseSectionSymbol = A.isTemporary() && !SymbolMap.lookup(&A);
   uint64_t SecRelSymbolOffset = 0;
@@ -948,6 +1067,17 @@ void WinCOFFWriter::recordRelocation(const MCFragment &F, const MCFixup &Fixup,
       SecRelFixedValue += Asm->getSymbolOffset(A);
     NeedsSecRelSymbol = !isUInt<12>(SecRelFixedValue);
     SecRelSymbolOffset = Asm->getSymbolOffset(A) + FixedValue;
+  } else if ((IsRISCVPCRelLo || IsRISCVPCRelHi) && UseSectionSymbol &&
+             A.isInSection()) {
+    // The linker pairs a RISC-V PC-relative low half with its AUIPC through
+    // the label's address, so the temporary AUIPC label must survive as a
+    // real symbol instead of collapsing into a section-relative offset.
+    // Preserve a temporary high target too: the low instruction carries the
+    // expression constant, so folding the target's section offset into only
+    // the high instruction would lose that offset's low bits.
+    NeedsSecRelSymbol = true;
+    SecRelSymbolOffset =
+        Asm->getSymbolOffset(A) + (IsRISCVPCRelLo ? FixedValue : 0);
   }
 
   if (NeedsSecRelSymbol) {
@@ -957,7 +1087,8 @@ void WinCOFFWriter::recordRelocation(const MCFragment &F, const MCFixup &Fixup,
       return;
     }
     Reloc.Symb = getOrCreateSecRelSymbol(A, SecRelSymbolOffset);
-    FixedValue = 0;
+    if (!IsRISCVPCRelHi)
+      FixedValue = 0;
   } else if (UseSectionSymbol) {
     MCSection *TargetSection = &A.getSection();
     assert(
@@ -997,13 +1128,20 @@ void WinCOFFWriter::recordRelocation(const MCFragment &F, const MCFixup &Fixup,
        Reloc.Data.Type == COFF::IMAGE_REL_AMD64_REL32) ||
       (Header.Machine == COFF::IMAGE_FILE_MACHINE_I386 &&
        Reloc.Data.Type == COFF::IMAGE_REL_I386_REL32) ||
-      (Header.Machine == COFF::IMAGE_FILE_MACHINE_ARMNT &&
+      ((Header.Machine == COFF::IMAGE_FILE_MACHINE_ARMNT ||
+        Header.Machine == COFF::IMAGE_FILE_MACHINE_THUMB ||
+        Header.Machine == COFF::IMAGE_FILE_MACHINE_ARM) &&
        Reloc.Data.Type == COFF::IMAGE_REL_ARM_REL32) ||
       (COFF::isAnyArm64(Header.Machine) &&
-       Reloc.Data.Type == COFF::IMAGE_REL_ARM64_REL32))
+       Reloc.Data.Type == COFF::IMAGE_REL_ARM64_REL32) ||
+      ((Header.Machine == COFF::IMAGE_FILE_MACHINE_RISCV32 ||
+        Header.Machine == COFF::IMAGE_FILE_MACHINE_RISCV64) &&
+       Reloc.Data.Type == COFF::IMAGE_REL_RISCV_REL32))
     FixedValue += 4;
 
-  if (Header.Machine == COFF::IMAGE_FILE_MACHINE_ARMNT) {
+  if (Header.Machine == COFF::IMAGE_FILE_MACHINE_ARMNT ||
+      Header.Machine == COFF::IMAGE_FILE_MACHINE_THUMB ||
+      Header.Machine == COFF::IMAGE_FILE_MACHINE_ARM) {
     switch (Reloc.Data.Type) {
     case COFF::IMAGE_REL_ARM_ABSOLUTE:
     case COFF::IMAGE_REL_ARM_ADDR32:
@@ -1025,8 +1163,9 @@ void WinCOFFWriter::recordRelocation(const MCFragment &F, const MCFixup &Fixup,
       // by Windows on ARM.  Empirical proof indicates that masm is able to
       // generate the relocations however the rest of the MSVC toolchain is
       // unable to handle it.
-      llvm_unreachable("unsupported relocation");
-      break;
+      --Reloc.Symb->Relocations;
+      getContext().reportError(Fixup.getLoc(), "unsupported relocation");
+      return;
     case COFF::IMAGE_REL_ARM_MOV32T:
       break;
     case COFF::IMAGE_REL_ARM_BRANCH20T:
@@ -1047,16 +1186,40 @@ void WinCOFFWriter::recordRelocation(const MCFragment &F, const MCFixup &Fixup,
 
   if (OWriter.TargetObjectWriter->recordRelocation(Fixup)) {
     Sec->Relocations.push_back(Reloc);
-    if (Header.Machine == COFF::IMAGE_FILE_MACHINE_R4000 &&
-        (Reloc.Data.Type == COFF::IMAGE_REL_MIPS_REFHI ||
-         Reloc.Data.Type == COFF::IMAGE_REL_MIPS_SECRELHI)) {
-      // IMAGE_REL_MIPS_REFHI and IMAGE_REL_MIPS_SECRELHI *must*
-      // be followed by IMAGE_REL_MIPS_PAIR
+    if ((Header.Machine == COFF::IMAGE_FILE_MACHINE_R4000 &&
+         (Reloc.Data.Type == COFF::IMAGE_REL_MIPS_REFHI ||
+          Reloc.Data.Type == COFF::IMAGE_REL_MIPS_SECRELHI)) ||
+        (Header.Machine == COFF::IMAGE_FILE_MACHINE_POWERPC &&
+         ((Reloc.Data.Type & COFF::IMAGE_REL_PPC_TYPEMASK) ==
+              COFF::IMAGE_REL_PPC_REFHI ||
+          (Reloc.Data.Type & COFF::IMAGE_REL_PPC_TYPEMASK) ==
+              COFF::IMAGE_REL_PPC_SECRELHI)) ||
+        ((Header.Machine == COFF::IMAGE_FILE_MACHINE_ALPHA ||
+          Header.Machine == COFF::IMAGE_FILE_MACHINE_ALPHA64) &&
+         Reloc.Data.Type == COFF::IMAGE_REL_ALPHA_REFHI)) {
+      // MIPS, PowerPC, and Alpha HI relocations must be followed by a PAIR. The pair's
+      // symbol-table-index field stores the signed low 16-bit addend.
       auto RelocPair = Reloc;
-      RelocPair.Data.Type = COFF::IMAGE_REL_MIPS_PAIR;
+      if (Header.Machine == COFF::IMAGE_FILE_MACHINE_R4000)
+        RelocPair.Data.Type = COFF::IMAGE_REL_MIPS_PAIR;
+      else if (Header.Machine == COFF::IMAGE_FILE_MACHINE_POWERPC)
+        RelocPair.Data.Type = COFF::IMAGE_REL_PPC_PAIR;
+      else
+        RelocPair.Data.Type = COFF::IMAGE_REL_ALPHA_PAIR;
+      RelocPair.Data.SymbolTableIndex = FixedValue & 0xffff;
       Sec->Relocations.push_back(RelocPair);
     }
   }
+}
+
+unsigned llvm::getARMASMSymbolBucket(StringRef Name) {
+  uint32_t Hash = 0;
+  for (char C : Name) {
+    Hash = (Hash << 4) + static_cast<uint32_t>(static_cast<signed char>(C));
+    if (uint32_t High = Hash & 0xf0000000)
+      Hash ^= High | (High >> 24);
+  }
+  return Hash % 503;
 }
 
 static std::time_t getTime() {
@@ -1073,6 +1236,104 @@ uint64_t WinCOFFWriter::writeObject() {
   if (Mode != DwoOnly)
     createFileSymbols();
 
+  // armasm and armasm64 start the symbol table with @comp.id and @feat.00,
+  // then the .file symbol, then one symbol per section. The other symbols
+  // follow in the order of armasm's symbol hash table: COMDAT key symbols
+  // first, then the rest, each by bucket, and within a bucket the most
+  // recently entered name first. Names enter the table where the source
+  // first mentions them, which is when the assembler registers them.
+  if (getContext().getTargetOptions().isARMASMCompatible()) {
+    DenseMap<const MCSymbol *, unsigned> Registration;
+    for (const MCSymbol &Symbol : Asm->symbols())
+      Registration.try_emplace(&Symbol, Registration.size());
+    SmallPtrSet<const MCSymbol *, 4> COMDATKeys;
+    COMDATKeys.insert_range(OWriter.ARMASMCOMDATKeys);
+    for (const MCSection &Section : *Asm)
+      if (const MCSymbol *Key =
+              static_cast<const MCSectionCOFF &>(Section).getCOMDATSymbol())
+        COMDATKeys.insert(Key);
+    auto Key = [&](const std::unique_ptr<COFFSymbol> &Symbol) {
+      enum { CompId, Features, File, Section, COMDATKey, Other };
+      unsigned Rank = Other;
+      if (Symbol->Name == "@comp.id")
+        Rank = CompId;
+      else if (Symbol->Name == "@feat.00")
+        Rank = Features;
+      else if (Symbol->Data.StorageClass == COFF::IMAGE_SYM_CLASS_FILE)
+        Rank = File;
+      else if (Symbol->Section && Symbol->Section->Symbol == Symbol.get())
+        Rank = Section;
+      else if (Symbol->MC && COMDATKeys.contains(Symbol->MC))
+        Rank = COMDATKey;
+      if (Rank < COMDATKey)
+        return std::make_tuple(Rank, 0u, 0u);
+      // Symbols the assembler never registered (such as weak external
+      // defaults) count as entered last.
+      unsigned Entered = unsigned(Registration.size());
+      if (Symbol->MC) {
+        if (auto It = Registration.find(Symbol->MC); It != Registration.end())
+          Entered = It->second;
+      }
+      return std::make_tuple(Rank, getARMASMSymbolBucket(Symbol->Name),
+                             ~Entered);
+    };
+    llvm::stable_sort(Symbols, [&](const auto &A, const auto &B) {
+      return Key(A) < Key(B);
+    });
+  }
+
+  // Under -g armasm follows each procedure's symbol with .bf and .ef symbols
+  // naming the lines of its PROC and ENDP, gives .bf the value 0 and .ef the
+  // procedure's size, and chains the procedures in symbol table order.
+  struct FunctionSymbols {
+    COFFSymbol *Function, *Begin;
+  };
+  SmallVector<FunctionSymbols, 0> Functions;
+  if (Mode != DwoOnly && !OWriter.ARMASMFunctions.empty()) {
+    DenseMap<const MCSymbol *, const WinCOFFObjectWriter::ARMASMFunction *>
+        BySymbol;
+    for (const auto &Function : OWriter.ARMASMFunctions)
+      BySymbol[Function.Symbol] = &Function;
+    symbols Ordered;
+    for (auto &Symbol : Symbols) {
+      COFFSymbol *Function = Symbol.get();
+      Ordered.push_back(std::move(Symbol));
+      const WinCOFFObjectWriter::ARMASMFunction *Info =
+          Function->MC ? BySymbol.lookup(Function->MC) : nullptr;
+      if (!Info || !Function->Aux.empty())
+        continue;
+      if (!Info->End || !Info->End->isInSection() ||
+          !Info->Symbol->isInSection() ||
+          &Info->End->getSection() != &Info->Symbol->getSection())
+        continue;
+      uint64_t EndOffset = Asm->getSymbolOffset(*Info->End);
+      uint64_t StartOffset = Asm->getSymbolOffset(*Info->Symbol);
+      uint32_t Size = EndOffset >= StartOffset
+                          ? static_cast<uint32_t>(EndOffset - StartOffset)
+                          : 0;
+      auto AddMarker = [&](StringRef Name, uint32_t Value, unsigned Line) {
+        auto Marker = std::make_unique<COFFSymbol>(Name);
+        Marker->Data.Value = Value;
+        Marker->Data.StorageClass = COFF::IMAGE_SYM_CLASS_FUNCTION;
+        Marker->Section = Function->Section;
+        Marker->Aux.resize(1);
+        Marker->Aux[0].AuxType = ATbfAndefSymbol;
+        Marker->Aux[0].Aux = {};
+        Marker->Aux[0].Aux.bfAndefSymbol.Linenumber = Line;
+        Ordered.push_back(std::move(Marker));
+        return Ordered.back().get();
+      };
+      COFFSymbol *Begin = AddMarker(".bf", 0, Info->BeginLine);
+      AddMarker(".ef", Size, Info->EndLine);
+      Function->Aux.resize(1);
+      Function->Aux[0].AuxType = ATFunctionDefinition;
+      Function->Aux[0].Aux = {};
+      Function->Aux[0].Aux.FunctionDefinition.TotalSize = Size;
+      Functions.push_back({Function, Begin});
+    }
+    Symbols = std::move(Ordered);
+  }
+
   for (auto &Symbol : Symbols) {
     // Update section number & offset for symbols that have them.
     if (Symbol->Section)
@@ -1081,6 +1342,15 @@ uint64_t WinCOFFWriter::writeObject() {
     // Update auxiliary symbol info.
     Symbol->Data.NumberOfAuxSymbols = Symbol->Aux.size();
     Header.NumberOfSymbols += Symbol->Data.NumberOfAuxSymbols;
+  }
+
+  for (size_t I = 0, E = Functions.size(); I != E; ++I) {
+    const FunctionSymbols *Next = I + 1 != E ? &Functions[I + 1] : nullptr;
+    auto &Definition = Functions[I].Function->Aux[0].Aux.FunctionDefinition;
+    Definition.TagIndex = Functions[I].Begin->getIndex();
+    Definition.PointerToNextFunction = Next ? Next->Function->getIndex() : 0;
+    Functions[I].Begin->Aux[0].Aux.bfAndefSymbol.PointerToNextFunction =
+        Next ? Next->Begin->getIndex() : 0;
   }
 
   // Build string table.
@@ -1238,6 +1508,8 @@ int WinCOFFWriter::getSectionNumber(const MCSection &Section) const {
 
 void WinCOFFObjectWriter::reset() {
   IncrementalLinkerCompatible = false;
+  ARMASMFunctions.clear();
+  ARMASMCOMDATKeys.clear();
   ObjWriter->reset();
   if (DwoWriter)
     DwoWriter->reset();

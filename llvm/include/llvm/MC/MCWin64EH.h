@@ -14,12 +14,16 @@
 #ifndef LLVM_MC_MCWIN64EH_H
 #define LLVM_MC_MCWIN64EH_H
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/MC/MCWinEH.h"
+#include "llvm/Support/NTRISCWinEH.h"
 #include "llvm/Support/Win64EH.h"
 
 namespace llvm {
 class MCStreamer;
 class MCSymbol;
+class Triple;
 
 namespace Win64EH {
 struct Instruction {
@@ -58,6 +62,37 @@ public:
   void Emit(MCStreamer &Streamer) const override;
   void EmitUnwindInfo(MCStreamer &Streamer, WinEH::FrameInfo *FI,
                       bool HandlerData) const override;
+};
+
+/// Emit the five-field runtime-function records used by historical Windows
+/// MIPS, PowerPC, and Alpha targets. This is not the RISC-V unwind format.
+class LLVM_ABI RISCUnwindEmitter : public WinEH::UnwindEmitter {
+public:
+  void Emit(MCStreamer &Streamer) const override;
+  void EmitUnwindInfo(MCStreamer &Streamer, WinEH::FrameInfo *FI,
+                      bool HandlerData) const override;
+};
+
+/// Emit NTUW records and 8-byte image-relative runtime-function entries for
+/// Alpha, MIPS and PowerPC code built for MSVC 13.0 or later. Records are
+/// written when the streamer finishes, after any language-specific data.
+class LLVM_ABI NTUWUnwindEmitter : public WinEH::UnwindEmitter {
+  mutable DenseMap<const WinEH::FrameInfo *, MCSymbol *> HandlerDataSymbols;
+  /// Frames described by a packed .pdata word instead of a record, and
+  /// frames that chained records name as their parent (never packed).
+  mutable SmallPtrSet<const WinEH::FrameInfo *, 16> PackedFrames;
+  mutable SmallPtrSet<const WinEH::FrameInfo *, 4> ChainParents;
+
+  void emitRecord(MCStreamer &Streamer, WinEH::FrameInfo *Info) const;
+
+public:
+  void Emit(MCStreamer &Streamer) const override;
+  void EmitUnwindInfo(MCStreamer &Streamer, WinEH::FrameInfo *FI,
+                      bool HandlerData) const override;
+  /// Defines the @unwind.00 symbol that marks an NTUW object.
+  static void emitObjectMarker(MCStreamer &Streamer);
+  /// The NTUW machine of a target, if NTUW defines one for its architecture.
+  static std::optional<NTRISCWinEH::Machine> getMachine(const Triple &TT);
 };
 
 class LLVM_ABI ARMUnwindEmitter : public WinEH::UnwindEmitter {

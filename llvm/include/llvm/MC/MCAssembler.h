@@ -47,6 +47,12 @@ public:
   using SectionListType = SmallVector<MCSection *, 0>;
   using const_iterator = pointee_iterator<SectionListType::const_iterator>;
 
+  struct RelocDirective {
+    const MCExpr &Offset;
+    const MCExpr *Expr;
+    uint32_t Kind;
+  };
+
 private:
   MCContext &Context;
 
@@ -69,11 +75,6 @@ private:
 
   SmallVector<const MCSymbol *, 0> Symbols;
 
-  struct RelocDirective {
-    const MCExpr &Offset;
-    const MCExpr *Expr;
-    uint32_t Kind;
-  };
   SmallVector<RelocDirective, 0> relocDirectives;
 
   mutable SmallVector<std::pair<SMLoc, std::string>, 0> PendingErrors;
@@ -118,6 +119,7 @@ private:
   void relaxPrefAlign(MCFragment &F);
   void relaxInstruction(MCFragment &F);
   void relaxLEB(MCFragment &F);
+  void relaxWinEH4(MCFragment &F);
   void relaxBoundaryAlign(MCBoundaryAlignFragment &BF);
   void relaxDwarfLineAddr(MCFragment &F);
   void relaxDwarfCallFrameFragment(MCFragment &F);
@@ -219,6 +221,9 @@ public:
   LLVM_ABI bool registerSection(MCSection &Section);
   LLVM_ABI bool registerSymbol(const MCSymbol &Symbol);
   LLVM_ABI void addRelocDirective(RelocDirective RD);
+  ArrayRef<RelocDirective> getRelocDirectives() const {
+    return relocDirectives;
+  }
 
   LLVM_ABI void reportError(SMLoc L, const Twine &Msg) const;
   // Record pending errors during layout iteration, as they may go away once the

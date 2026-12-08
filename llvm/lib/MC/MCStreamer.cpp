@@ -30,10 +30,12 @@
 #include "llvm/MC/MCSymbol.h"
 #include "llvm/MC/MCWin64EH.h"
 #include "llvm/MC/MCWinEH.h"
+#include "llvm/MC/MCWinEH4.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/LEB128.h"
 #include "llvm/Support/MathExtras.h"
+#include "llvm/Support/NTRISCWinEH.h"
 #include "llvm/Support/raw_ostream.h"
 #include <cassert>
 #include <cstdint>
@@ -171,6 +173,27 @@ unsigned MCStreamer::emitSLEB128IntValue(int64_t Value) {
   encodeSLEB128(Value, OSE);
   emitBytes(OSE.str());
   return Tmp.size();
+}
+
+unsigned MCStreamer::emitWinEH4IntValue(uint32_t Value) {
+  uint8_t Buffer[5];
+  unsigned Size = encodeWinEH4Unsigned(Value, Buffer);
+  emitBytes(StringRef(reinterpret_cast<const char *>(Buffer), Size));
+  return Size;
+}
+
+void MCStreamer::emitWinEH4Value(const MCExpr *Value) {
+  int64_t IntValue;
+  if (Value->evaluateAsAbsolute(IntValue) && IntValue >= 0 &&
+      uint64_t(IntValue) <= UINT32_MAX) {
+    emitWinEH4IntValue(uint32_t(IntValue));
+    return;
+  }
+
+  // Textual assembly has no directive for this encoding. Use its always-valid
+  // five-byte form; the object streamer overrides this with layout relaxation.
+  emitInt8(0x0f);
+  emitValue(Value, 4);
 }
 
 void MCStreamer::emitValue(const MCExpr *Value, unsigned Size, SMLoc Loc) {
@@ -889,6 +912,8 @@ void MCStreamer::emitWinCFIFuncletOrFuncEnd(SMLoc Loc) {
   *FuncletOrFuncEndPtr = Label;
 }
 
+static std::optional<NTRISCWinEH::Machine> getNTUWMachine(MCContext &Context);
+
 void MCStreamer::emitWinCFISplitChained(SMLoc Loc) {
   WinEH::FrameInfo *CurFrame = EnsureValidWinFrameInfo(Loc);
   if (!CurFrame)
@@ -898,6 +923,12 @@ void MCStreamer::emitWinCFISplitChained(SMLoc Loc) {
     return getContext().reportError(
         Loc, "can't split into a new chained region (.seh_splitchained) in the "
              "middle of a prolog in " +
+                 CurFrame->Function->getName());
+
+  if (CurrentWinEpilog)
+    return getContext().reportError(
+        Loc, "can't split into a new chained region (.seh_splitchained) in the "
+             "middle of an epilogue in " +
                  CurFrame->Function->getName());
 
   MCSymbol *Label = emitCFILabel();
@@ -913,6 +944,12 @@ void MCStreamer::emitWinCFISplitChained(SMLoc Loc) {
       CurFrame->Function, Label, ChainedParent));
   CurrentWinFrameInfo = WinFrameInfos.back().get();
   CurrentWinFrameInfo->TextSection = getCurrentSectionOnly();
+  // An NTUW or RVUW chained fragment continues the parent's body state: it has
+  // no prologue, and its epilogue scopes start from that state.
+  if (getNTUWMachine(getContext()) ||
+      getContext().getAsmInfo().getWinEHEncodingType() ==
+          WinEH::EncodingType::RISCV64)
+    CurrentWinFrameInfo->PrologEnd = Label;
 }
 
 void MCStreamer::emitWinEHHandler(const MCSymbol *Sym, bool Unwind, bool Except,
@@ -971,6 +1008,26 @@ static MCSection *getWinCFISection(MCContext &Context, unsigned *NextWinCFIID,
                                     MainCFISecCOFF->getCharacteristics() |
                                         COFF::IMAGE_SCN_LNK_COMDAT,
                                     "", COFF::IMAGE_COMDAT_SELECT_ANY);
+    }
+
+    // RVUW gives each function's metadata an explicit section identity as
+    // well as an associative lifetime.  Keeping the function suffix is useful
+    // to object tools and prevents independent same-name metadata groups from
+    // being mistaken for one logical record before final .pdata/.xdata
+    // merging.
+    if (KeySym && Context.getAsmInfo().getWinEHEncodingType() ==
+                      WinEH::EncodingType::RISCV64) {
+      StringRef Suffix = TextSecCOFF->getName().split('$').second;
+      if (Suffix.empty())
+        Suffix = KeySym->getName();
+      std::string SectionName =
+          (MainCFISecCOFF->getName() + "$" + Suffix).str();
+      return Context.getCOFFSection(SectionName,
+                                    MainCFISecCOFF->getCharacteristics() |
+                                        COFF::IMAGE_SCN_LNK_COMDAT,
+                                    KeySym->getName(),
+                                    COFF::IMAGE_COMDAT_SELECT_ASSOCIATIVE,
+                                    UniqueID);
     }
   }
 
@@ -1217,6 +1274,66 @@ void MCStreamer::emitWinCFIBeginEpilogue(SMLoc Loc) {
   CurrentWinEpilog->Loc = Loc;
 }
 
+static std::optional<NTRISCWinEH::Machine> getNTUWMachine(MCContext &Context) {
+  if (Context.getAsmInfo().getWinEHEncodingType() != WinEH::EncodingType::NTUW)
+    return std::nullopt;
+  return Win64EH::NTUWUnwindEmitter::getMachine(Context.getTargetTriple());
+}
+
+void MCStreamer::emitWinCFIStateRule(unsigned Opcode, unsigned Register,
+                                     int64_t Operand, SMLoc Loc) {
+  std::optional<NTRISCWinEH::Machine> Machine = getNTUWMachine(getContext());
+  if (!Machine)
+    return getContext().reportError(
+        Loc, "NTUW state rules need an Alpha, MIPS or PowerPC target that "
+             "uses NTUW");
+  WinEH::FrameInfo *CurFrame = EnsureValidWinFrameInfo(Loc);
+  if (!CurFrame)
+    return;
+  if (CurFrame->PrologEnd && !CurrentWinEpilog)
+    return getContext().reportError(
+        Loc, "NTUW state rule outside the prologue and the epilogues of " +
+                 CurFrame->Function->getName());
+  if (NTRISCWinEH::isLargeOpcode(Opcode) ||
+      !NTRISCWinEH::getDirectiveName(Opcode))
+    return getContext().reportError(Loc, "invalid NTUW state opcode");
+  if (StringRef Message =
+          NTRISCWinEH::validateRule(*Machine, Opcode, Register, Operand);
+      !Message.empty())
+    return getContext().reportError(Loc,
+                                    Twine("invalid NTUW rule: ") + Message);
+
+  MCSymbol *Label = emitCFILabel();
+  WinEH::Instruction Inst(Opcode, Label, Register,
+                          static_cast<uint32_t>(Operand));
+  if (CurrentWinEpilog)
+    CurrentWinEpilog->Instructions.push_back(Inst);
+  else
+    CurFrame->Instructions.push_back(Inst);
+}
+
+void MCStreamer::emitWinCFIEstablisher(unsigned Register, int64_t Offset,
+                                       SMLoc Loc) {
+  std::optional<NTRISCWinEH::Machine> Machine = getNTUWMachine(getContext());
+  if (!Machine)
+    return getContext().reportError(
+        Loc, "'.seh_establisher' needs an Alpha, MIPS or PowerPC target that "
+             "uses NTUW");
+  WinEH::FrameInfo *CurFrame = EnsureValidWinFrameInfo(Loc);
+  if (!CurFrame)
+    return;
+  if ((Register && !NTRISCWinEH::isEstablisherRegister(*Machine, Register)) ||
+      !isInt<32>(Offset))
+    return getContext().reportError(
+        Loc, "the NTUW establisher must be sp or a nonvolatile register, or "
+             "the CFA, with a 32-bit offset");
+  if (CurFrame->Establisher)
+    return getContext().reportError(Loc, "duplicate '.seh_establisher' in " +
+                                             CurFrame->Function->getName());
+  CurFrame->Establisher = {static_cast<uint8_t>(Register),
+                           static_cast<int32_t>(Offset)};
+}
+
 void MCStreamer::emitWinCFIEndEpilogue(SMLoc Loc) {
   WinEH::FrameInfo *CurFrame = EnsureValidWinFrameInfo(Loc);
   if (!CurFrame)
@@ -1418,6 +1535,8 @@ void MCStreamer::visitUsedExpr(const MCExpr &Expr) {
   }
 }
 
+MCStreamer::InstructionObserver::~InstructionObserver() = default;
+
 void MCStreamer::emitInstruction(const MCInst &Inst, const MCSubtargetInfo &) {
   // Scan for values.
   for (unsigned i = Inst.getNumOperands(); i--;)
@@ -1598,6 +1717,8 @@ bool MCStreamer::popSection() {
 
   if (NewSec.first && OldSec != NewSec)
     changeSection(NewSec.first, NewSec.second);
+  else if (!NewSec.first)
+    CurFrag = nullptr;
   SectionStack.pop_back();
   return true;
 }

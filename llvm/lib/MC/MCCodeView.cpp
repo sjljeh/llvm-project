@@ -19,6 +19,7 @@
 #include "llvm/MC/MCAssembler.h"
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCObjectStreamer.h"
+#include "llvm/MC/MCTargetOptions.h"
 #include "llvm/MC/MCValue.h"
 #include "llvm/Support/EndianStream.h"
 
@@ -134,6 +135,9 @@ void CodeViewContext::recordCVLoc(MCContext &Ctx, const MCSymbol *Label,
 }
 
 std::pair<StringRef, unsigned> CodeViewContext::addToStringTable(StringRef S) {
+  // ARMASM starts its CodeView string table with the first source path.
+  if (StringTable.empty() && MCCtx->getTargetOptions().isARMASMCompatible())
+    StrTab.clear();
   auto Insertion =
       StringTable.insert(std::make_pair(S, unsigned(StrTab.size())));
   // Return the string from the table, since it is stable.
@@ -201,7 +205,10 @@ void CodeViewContext::emitFileChecksums(MCObjectStreamer &OS) {
     OS.emitAssignment(File.ChecksumTableOffset,
                       MCConstantExpr::create(CurrentOffset, Ctx));
     CurrentOffset += 4; // String table offset.
-    if (!File.ChecksumKind) {
+    // A checksum of no kind may still carry bytes (armasm writes 32 zero
+    // bytes for files it cannot read).
+    bool HasChecksum = File.ChecksumKind || !File.Checksum.empty();
+    if (!HasChecksum) {
       CurrentOffset +=
           4; // One byte each for checksum size and kind, then align to 4 bytes.
     } else {
@@ -212,7 +219,7 @@ void CodeViewContext::emitFileChecksums(MCObjectStreamer &OS) {
 
     OS.emitInt32(File.StringTableOffset);
 
-    if (!File.ChecksumKind) {
+    if (!HasChecksum) {
       // There is no checksum.  Therefore zero the next two fields and align
       // back to 4 bytes.
       OS.emitInt32(0);

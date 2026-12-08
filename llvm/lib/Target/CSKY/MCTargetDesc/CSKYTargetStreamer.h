@@ -72,7 +72,7 @@ public:
   const MCExpr *addConstantPoolEntry(const MCExpr *, SMLoc Loc,
                                      const MCExpr *AdjustExpr = nullptr);
 
-  void emitCurrentConstantPool();
+  void emitCurrentConstantPool() override;
 
   void finish() override;
 };
