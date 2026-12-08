@@ -291,6 +291,12 @@ public:
     unsigned Index;
   };
 
+  struct SEHFinallyBailoutInfo {
+    Address DestinationSlot = Address::invalid();
+    llvm::SmallVector<const Stmt *, 4> Statements;
+    llvm::BasicBlock *DispatchBlock = nullptr;
+  };
+
   CodeGenModule &CGM; // Per-module state.
   const TargetInfo &Target;
 
@@ -711,6 +717,9 @@ public:
   llvm::DenseMap<const VarDecl *, llvm::Value *> NRVOFlags;
 
   EHScopeStack EHStack;
+  /// A function-level noexcept specification enforced by FH4 metadata. The
+  /// personality is installed lazily when a potentially throwing call appears.
+  bool MSVCXXEH4Noexcept = false;
   llvm::SmallVector<char, 256> LifetimeExtendedCleanupStack;
 
   // A stack of cleanups which were added to EHStack but have to be deactivated
@@ -758,6 +767,24 @@ public:
   };
 
   llvm::SmallVector<const JumpDest *, 2> SEHTryEpilogueStack;
+
+  /// Outbound jumps in an outlined __finally helper are performed by its
+  /// parent after the helper returns.
+  llvm::DenseMap<llvm::Function *, SEHFinallyBailoutInfo> SEHFinallyBailouts;
+  llvm::DenseMap<const SEHTryStmt *, llvm::Function *>
+      SEHFinallyLocalUnwindScopes;
+  Address SEHFinallyBailoutParentAlloca = Address::invalid();
+  Address SEHFinallyBailoutParent = Address::invalid();
+  llvm::DenseMap<const Stmt *, unsigned> SEHFinallyBailoutStmtToCode;
+  Address SEHFinallyReturnValueParentAlloca = Address::invalid();
+  Address SEHFinallyReturnValueParent = Address::invalid();
+  Address SEHFinallyReturnValuePtrSlot = Address::invalid();
+  bool SEHFinallyReturnValueIsIndirect = false;
+  llvm::Type *SEHFinallyReturnValueElementType = nullptr;
+  CharUnits SEHFinallyReturnValueAlignment;
+  llvm::SmallVector<const VarDecl *, 2> SEHFinallyNRVOCandidates;
+  QualType SEHFinallyParentReturnType;
+  const CGFunctionInfo *SEHFinallyParentFnInfo = nullptr;
 
   llvm::Instruction *CurrentFuncletPad = nullptr;
 
@@ -830,6 +857,8 @@ public:
   llvm::BasicBlock *EmitLandingPad();
 
   llvm::BasicBlock *getInvokeDestImpl();
+
+  void activateMSVCXXEH4Noexcept();
 
   /// Parent loop-based directive for scan directive.
   const OMPExecutableDirective *OMPParentLoopDirectiveForScan = nullptr;
@@ -2315,6 +2344,8 @@ public:
   }
 
   llvm::BasicBlock *getInvokeDest() {
+    if (MSVCXXEH4Noexcept)
+      activateMSVCXXEH4Noexcept();
     if (!EHStack.requiresLandingPad())
       return nullptr;
     return getInvokeDestImpl();
@@ -3798,6 +3829,9 @@ public:
   void EmitAsmStmt(const AsmStmt &S);
 
   const BreakContinue *GetDestForLoopControlStmt(const LoopControlStmt &S);
+  const BreakContinue *
+  TryGetDestForLoopControlStmt(const LoopControlStmt &S) const;
+  bool EmitSEHFinallyBailout(const Stmt &S);
 
   void EmitObjCForCollectionStmt(const ObjCForCollectionStmt &S);
   void EmitObjCAtTryStmt(const ObjCAtTryStmt &S);
@@ -3839,6 +3873,8 @@ public:
 
   llvm::Function *GenerateSEHFinallyFunction(CodeGenFunction &ParentCGF,
                                              const SEHFinallyStmt &Finally);
+  llvm::Function *GenerateSEHLocalUnwindFunction();
+  void EmitSEHLocalUnwind();
 
   void EmitSEHExceptionCodeSave(CodeGenFunction &ParentCGF,
                                 llvm::Value *ParentFP, llvm::Value *EntryEBP);
@@ -3854,6 +3890,19 @@ public:
   /// llvm.localrecover. Insert the localrecover result into the LocalDeclMap.
   void EmitCapturedLocals(CodeGenFunction &ParentCGF, const Stmt *OutlinedStmt,
                           bool IsFilter);
+
+  /// Returns the outermost non-outlined host CodeGenFunction for SEH helpers.
+  CodeGenFunction &getSEHRootCGF() {
+    CodeGenFunction *Root = this;
+    while (Root->IsOutlinedSEHHelper && Root->ParentCGF)
+      Root = Root->ParentCGF;
+    return *Root;
+  }
+
+  /// Returns (creating if needed) an alloca in the root host function's entry
+  /// block holding the indirect ReturnValue pointer for sret/inalloca returns
+  /// from outlined __finally helpers.
+  Address getOrCreateSEHReturnValuePtrSlot();
 
   /// Recovers the address of a local in a parent function. ParentVar is the
   /// address of the variable used in the immediate parent function. It can
