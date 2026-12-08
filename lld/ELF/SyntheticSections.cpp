@@ -4713,6 +4713,8 @@ template <class ELFT> void elf::createSyntheticSections(Ctx &ctx) {
     else
       ctx.in.got->hasGotOffRel = true;
   }
+  if (ctx.sym.alphaGp)
+    ctx.in.got->hasGotOffRel = true;
 
   // We always need to add rel[a].plt to output if it has entries.
   // Even for static linking it can contain R_[*]_IRELATIVE relocations.

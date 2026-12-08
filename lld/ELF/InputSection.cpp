@@ -769,7 +769,7 @@ static int64_t getTlsTpOffset(Ctx &ctx, const Symbol &s) {
   // while most others use Variant 1. At run time TP will be aligned to p_align.
 
   // Variant 1. TP will be followed by an optional gap (which is the size of 2
-  // pointers on ARM/AArch64, 0 on other targets), followed by alignment
+  // pointers on Alpha/ARM/AArch64, 0 on other targets), followed by alignment
   // padding, then the static TLS blocks. The alignment padding is added so that
   // (TP + gap + padding) is congruent to p_vaddr modulo p_align.
   //
@@ -781,6 +781,8 @@ static int64_t getTlsTpOffset(Ctx &ctx, const Symbol &s) {
     return 0;
   switch (ctx.arg.emachine) {
     // Variant 1.
+  case EM_ALPHA:
+  case EM_ALPHA_STD:
   case EM_ARM:
   case EM_AARCH64:
     return s.getVA(ctx, 0) + ctx.arg.wordsize * 2 +
