@@ -331,6 +331,7 @@ def : Proc<"mips32r6", [FeatureMips32r6]>;
 
 def : Proc<"mips3", [FeatureMips3]>;
 def : Proc<"r4000", [FeatureMips3]>;
+def : Proc<"r4200", [FeatureMips3]>;
 def : Proc<"r4400", [FeatureMips3]>;
 def : Proc<"r4600", [FeatureMips3]>;
 def : Proc<"orion", [FeatureMips3]>;
@@ -339,6 +340,7 @@ def : Proc<"vr4300", [FeatureMips3]>;
 def : Proc<"loongson2e", [FeatureLoongson2E]>;
 def : Proc<"loongson2f", [FeatureLoongson2F]>;
 def : Proc<"mips4", [FeatureMips4]>;
+def : Proc<"r10000", [FeatureMips4]>;
 def : Proc<"mips5", [FeatureMips5]>;
 def : Proc<"mips64", [FeatureMips64]>;
 def : Proc<"mips64r2", [FeatureMips64r2]>;
