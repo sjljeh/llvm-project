@@ -39,11 +39,14 @@ class SectionChunk;
 
 // Short aliases.
 static const auto AMD64 = llvm::COFF::IMAGE_FILE_MACHINE_AMD64;
+static const auto ALPHA = llvm::COFF::IMAGE_FILE_MACHINE_ALPHA;
 static const auto ARM64 = llvm::COFF::IMAGE_FILE_MACHINE_ARM64;
 static const auto ARM64EC = llvm::COFF::IMAGE_FILE_MACHINE_ARM64EC;
 static const auto ARM64X = llvm::COFF::IMAGE_FILE_MACHINE_ARM64X;
 static const auto ARMNT = llvm::COFF::IMAGE_FILE_MACHINE_ARMNT;
 static const auto I386 = llvm::COFF::IMAGE_FILE_MACHINE_I386;
+static const auto RISCV32 = llvm::COFF::IMAGE_FILE_MACHINE_RISCV32;
+static const auto RISCV64 = llvm::COFF::IMAGE_FILE_MACHINE_RISCV64;
 
 enum class ExportSource {
   Unset,
@@ -117,6 +120,25 @@ enum class BuildIDHash {
 struct Configuration {
   enum ManifestKind { Default, SideBySide, Embed, No };
   bool is64() const { return llvm::COFF::is64Bit(machine); }
+
+  // Whether to lay out delay-load tables as link.exe does. Unlike the rest of
+  // the link.exe layout this also applies to ARM64EC (but not ARM64X, where
+  // the delay-load tables are shared by the native and EC views).
+  bool linkExeDelayLoadLayout() const {
+    return linkExeLayout() ||
+           (!mingw && machine == llvm::COFF::IMAGE_FILE_MACHINE_ARM64EC);
+  }
+
+  // Whether to lay out the image as current versions of link.exe do (section
+  // order, import tables, header sizes). Other targets keep lld's layout.
+  bool linkExeLayout() const {
+    using namespace llvm::COFF;
+    return !mingw &&
+           (machine == IMAGE_FILE_MACHINE_I386 ||
+            machine == IMAGE_FILE_MACHINE_AMD64 ||
+            machine == IMAGE_FILE_MACHINE_ARMNT ||
+            machine == IMAGE_FILE_MACHINE_ARM64);
+  }
 
   std::unique_ptr<MemoryBuffer> dosStub;
   llvm::COFF::MachineTypes machine = IMAGE_FILE_MACHINE_UNKNOWN;
@@ -224,12 +246,21 @@ struct Configuration {
 
   // Used for /merge:from=to (e.g. /merge:.rdata=.text)
   std::map<StringRef, StringRef> merge;
+  // The sections named on the left of /merge options.
+  llvm::StringSet<> userMerges;
 
   // Used for /discard-section:.name
   llvm::StringSet<> discardSection;
 
+  struct SectionAttributes {
+    uint32_t set = 0;
+    uint32_t clear = 0;
+
+    uint32_t apply(uint32_t value) const { return (value & ~clear) | set; }
+  };
+
   // Used for /section=.name,{DEKPRSW} to set section attributes.
-  std::map<StringRef, uint32_t> section;
+  std::map<StringRef, SectionAttributes> section;
   // Used for /sectionlayout: to layout sections in specified order.
   std::map<std::string, int> sectionOrder;
 
@@ -309,8 +340,11 @@ struct Configuration {
   std::unique_ptr<llvm::vfs::FileSystem> vfs;
 
   uint64_t align = 4096;
+  bool alignSet = false;
   uint64_t imageBase = -1;
   uint64_t fileAlign = 512;
+  uint64_t alphaGpSize = 0;
+  bool alphaGpSizeSet = false;
   uint64_t stackReserve = 1024 * 1024;
   uint64_t stackCommit = 4096;
   uint64_t heapReserve = 1024 * 1024;
@@ -323,6 +357,10 @@ struct Configuration {
   uint32_t minorOSVersion = 0;
   uint32_t majorSubsystemVersion = 6;
   uint32_t minorSubsystemVersion = 0;
+  // Whether the versions above were given explicitly (/subsystem:x,ver,
+  // /osversion or a module-definition file) rather than defaulted.
+  bool subsystemVersionSet = false;
+  bool osVersionSet = false;
   uint32_t timestamp = 0;
   uint32_t functionPadMin = 0;
   uint32_t timeTraceGranularity = 0;
@@ -340,6 +378,7 @@ struct Configuration {
   bool largeAddressAware = false;
   bool highEntropyVA = false;
   bool appContainer = false;
+  bool volatileMetadata = true;
   bool mergeDebugDirectory = true;
   bool mingw = false;
   bool warnMissingOrderSymbol = true;

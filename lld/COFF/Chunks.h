@@ -204,6 +204,14 @@ public:
 
   virtual Defined *getEntryThunk() const { return nullptr; };
 
+  // For synthetic absolute-address .pdata chunks (e.g. PowerPC delay-load
+  // tail-merge unwind records), returns the BeginAddress VA used to sort
+  // .pdata and synchronize its base relocations.
+  virtual std::optional<uint64_t>
+  getAbsolutePdataBegin(uint64_t imageBase) const {
+    return std::nullopt;
+  }
+
   static bool classof(const Chunk *c) { return c->kind() >= OtherKind; }
 
 protected:
@@ -256,13 +264,15 @@ public:
   public:
     symbol_iterator() = default;
 
-    Symbol *operator*() const { return file->getSymbol(I->SymbolTableIndex); }
+    Symbol *operator*() const;
   };
 
   SectionChunk(ObjFile *file, const coff_section *header, Kind k = SectionKind);
   static bool classof(const Chunk *c) { return c->kind() <= SectionECKind; }
   size_t getSize() const { return header->SizeOfRawData; }
   ArrayRef<uint8_t> getContents() const;
+  int64_t getAlphaBranchAddend(const coff_relocation &rel) const;
+  int64_t getPPCBranchAddend(const coff_relocation &rel) const;
   void writeTo(uint8_t *buf) const;
   MachineTypes getMachine() const;
 
@@ -284,17 +294,6 @@ public:
   void getBaserels(std::vector<Baserel> *res);
   bool isCOMDAT() const;
   void applyRelocation(uint8_t *off, const coff_relocation &rel) const;
-  void applyRelX64(uint8_t *off, uint16_t type, OutputSection *os, uint64_t s,
-                   uint64_t p, uint64_t imageBase) const;
-  void applyRelX86(uint8_t *off, uint16_t type, OutputSection *os, uint64_t s,
-                   uint64_t p, uint64_t imageBase) const;
-  void applyRelARM(uint8_t *off, uint16_t type, OutputSection *os, uint64_t s,
-                   uint64_t p, uint64_t imageBase) const;
-  void applyRelARM64(uint8_t *off, uint16_t type, OutputSection *os, uint64_t s,
-                     uint64_t p, uint64_t imageBase) const;
-  void applyRelMIPS(uint8_t *off, uint16_t type, OutputSection *os, uint64_t s,
-                    uint64_t p, uint64_t imageBase) const;
-
   void getRuntimePseudoRelocs(std::vector<RuntimePseudoReloc> &res);
 
   // Called if the garbage collector decides to not include this chunk
@@ -529,14 +528,16 @@ private:
 // A chunk for common symbols. Common chunks don't have actual data.
 class CommonChunk : public NonSectionChunk {
 public:
-  CommonChunk(const COFFSymbolRef sym);
+  CommonChunk(COFFLinkerContext &ctx, const COFFSymbolRef sym);
   size_t getSize() const override { return sym.getValue(); }
   uint32_t getOutputCharacteristics() const override;
-  StringRef getSectionName() const override { return ".bss"; }
+  StringRef getSectionName() const override;
+  bool isAlphaSmallData() const;
 
   bool live;
 
 private:
+  COFFLinkerContext &ctx;
   const COFFSymbolRef sym;
 };
 
@@ -565,6 +566,36 @@ static const uint8_t importThunkARM64[] = {
     0x10, 0x00, 0x00, 0x90, // adrp x16, #0
     0x10, 0x02, 0x40, 0xf9, // ldr  x16, [x16]
     0x00, 0x02, 0x1f, 0xd6, // br   x16
+};
+
+static const uint8_t importThunkRISCV[] = {
+    0x17, 0x0e, 0x00, 0x00, // auipc t3, 0
+    0x03, 0x3e, 0x0e, 0x00, // ld    t3, 0(t3)   (lw on riscv32)
+    0x67, 0x00, 0x0e, 0x00, // jalr  zero, 0(t3)
+};
+
+// Windows NT PowerPC import glue. Callers branch to "..name" and follow the
+// call with an IFGLUE nop that the linker turns into "lwz r2,4(r1)".
+static const uint32_t importThunkPPC[] = {
+    0x3d600000, // lis   r11, __imp_name@ha
+    0x816b0000, // lwz   r11, __imp_name@l(r11)
+    0x818b0000, // lwz   r12, 0(r11)
+    0x90410004, // stw   r2, 4(r1)
+    0x7d8903a6, // mtctr r12
+    0x804b0004, // lwz   r2, 4(r11)
+    0x4e800420, // bctr
+};
+
+// Code of a Windows NT PowerPC import descriptor. A caller that enters through
+// a descriptor has already saved its TOC: a pointer call keeps its own, and
+// glue in another image saved it at 4(r1). This code must not overwrite it.
+static const uint32_t importDescriptorThunkPPC[] = {
+    0x3d600000, // lis   r11, __imp_name@ha
+    0x816b0000, // lwz   r11, __imp_name@l(r11)
+    0x818b0000, // lwz   r12, 0(r11)
+    0x7d8903a6, // mtctr r12
+    0x804b0004, // lwz   r2, 4(r11)
+    0x4e800420, // bctr
 };
 
 static const uint8_t importThunkARM64EC[] = {
@@ -616,10 +647,7 @@ public:
 
 class ImportThunkChunkARM : public ImportThunkChunk {
 public:
-  explicit ImportThunkChunkARM(COFFLinkerContext &ctx, Defined *s)
-      : ImportThunkChunk(ctx, s) {
-    setAlignment(2);
-  }
+  explicit ImportThunkChunkARM(COFFLinkerContext &ctx, Defined *s);
   size_t getSize() const override { return sizeof(importThunkARM); }
   void getBaserels(std::vector<Baserel> *res) override;
   void writeTo(uint8_t *buf) const override;
@@ -641,6 +669,107 @@ public:
 
 private:
   MachineTypes machine;
+};
+
+class ImportThunkChunkRISCV : public ImportThunkChunk {
+public:
+  explicit ImportThunkChunkRISCV(COFFLinkerContext &ctx, Defined *s,
+                                 MachineTypes machine)
+      : ImportThunkChunk(ctx, s), machine(machine) {
+    setAlignment(4);
+  }
+  size_t getSize() const override { return sizeof(importThunkRISCV); }
+  void writeTo(uint8_t *buf) const override;
+  MachineTypes getMachine() const override { return machine; }
+
+private:
+  MachineTypes machine;
+};
+
+class ImportThunkChunkPPC : public ImportThunkChunk {
+public:
+  explicit ImportThunkChunkPPC(COFFLinkerContext &ctx, Defined *s)
+      : ImportThunkChunk(ctx, s) {
+    setAlignment(4);
+  }
+  size_t getSize() const override { return sizeof(importThunkPPC); }
+  void getBaserels(std::vector<Baserel> *res) override;
+  void writeTo(uint8_t *buf) const override;
+  MachineTypes getMachine() const override { return llvm::COFF::IMAGE_FILE_MACHINE_POWERPC; }
+};
+
+// The {code entry, TOC} descriptor that the plain function name denotes on
+// Windows NT PowerPC, followed by its code. It lets code take the address of an
+// imported function without dllimport, and it is what a DLL exports when it
+// re-exports an imported function.
+class ImportDescriptorChunkPPC : public ImportThunkChunk {
+public:
+  ImportDescriptorChunkPPC(COFFLinkerContext &ctx, Defined *s)
+      : ImportThunkChunk(ctx, s) {
+    setAlignment(4);
+  }
+  size_t getSize() const override { return 8 + sizeof(importDescriptorThunkPPC); }
+  void getBaserels(std::vector<Baserel> *res) override;
+  void writeTo(uint8_t *buf) const override;
+  MachineTypes getMachine() const override { return llvm::COFF::IMAGE_FILE_MACHINE_POWERPC; }
+};
+
+// Windows NT MIPS import thunk (matches NT4 link.exe).
+class ImportThunkChunkMIPS : public ImportThunkChunk {
+public:
+  explicit ImportThunkChunkMIPS(COFFLinkerContext &ctx, Defined *s)
+      : ImportThunkChunk(ctx, s) {
+    setAlignment(4);
+  }
+  size_t getSize() const override { return 16; }
+  void getBaserels(std::vector<Baserel> *res) override;
+  void writeTo(uint8_t *buf) const override;
+  MachineTypes getMachine() const override {
+    return llvm::COFF::IMAGE_FILE_MACHINE_R4000;
+  }
+};
+
+// Windows NT Alpha (32-bit TASO) and Alpha64 (64-bit) import thunk.
+class ImportThunkChunkAlpha : public ImportThunkChunk {
+public:
+  explicit ImportThunkChunkAlpha(COFFLinkerContext &ctx, Defined *s,
+                                 MachineTypes machine)
+      : ImportThunkChunk(ctx, s), machine(machine) {
+    setAlignment(machine == llvm::COFF::IMAGE_FILE_MACHINE_ALPHA64 ? 8 : 4);
+  }
+  size_t getSize() const override {
+    return machine == llvm::COFF::IMAGE_FILE_MACHINE_ALPHA64 ? 24 : 16;
+  }
+  void getBaserels(std::vector<Baserel> *res) override;
+  void writeTo(uint8_t *buf) const override;
+  MachineTypes getMachine() const override { return machine; }
+
+private:
+  MachineTypes machine;
+};
+
+// Linker-synthesized PowerPC TOC slot table for non-TOCDEFN TOCREL16/TOCREL14
+// relocations. Placed at the start of .rdata so the biased .toc anchor reaches
+// both synthesized slots and adjacent .rdata constants.
+class PPCTocChunk : public NonSectionChunk {
+public:
+  explicit PPCTocChunk(COFFLinkerContext &ctx) : ctx(ctx) { setAlignment(4); }
+  size_t getSize() const override {
+    if (!entries.empty())
+      return entries.size() * sizeof(uint32_t);
+    return keepNonEmpty ? sizeof(uint32_t) : 0;
+  }
+  void getBaserels(std::vector<Baserel> *res) override;
+  void writeTo(uint8_t *buf) const override;
+  MachineTypes getMachine() const override {
+    return llvm::COFF::IMAGE_FILE_MACHINE_POWERPC;
+  }
+
+  std::vector<Defined *> entries;
+  bool keepNonEmpty = false;
+
+private:
+  COFFLinkerContext &ctx;
 };
 
 // ARM64EC __impchk_* thunk implementation.
@@ -665,15 +794,19 @@ private:
 
 class RangeExtensionThunkARM : public NonSectionCodeChunk {
 public:
-  explicit RangeExtensionThunkARM(COFFLinkerContext &ctx, Defined *t)
-      : target(t), ctx(ctx) {
-    setAlignment(2);
+  explicit RangeExtensionThunkARM(COFFLinkerContext &ctx, Defined *t,
+                                  int64_t addend = 0)
+      : target(t), addend(addend), ctx(ctx) {
+    // link.exe word-aligns its ARM thunks.
+    setAlignment(4);
   }
   size_t getSize() const override;
   void writeTo(uint8_t *buf) const override;
+  void getBaserels(std::vector<Baserel> *res) override;
   MachineTypes getMachine() const override { return ARMNT; }
 
   Defined *target;
+  int64_t addend;
 
 private:
   COFFLinkerContext &ctx;
@@ -697,6 +830,68 @@ public:
 
 private:
   MachineTypes machine;
+};
+
+// Microsoft LINK's 32-bit Alpha range-extension thunk. It loads the absolute
+// destination into the ABI scratch register at (R28) and tail-jumps through it.
+class RangeExtensionThunkAlpha : public NonSectionCodeChunk {
+public:
+  RangeExtensionThunkAlpha(COFFLinkerContext &ctx, Defined *target,
+                           int64_t addend)
+      : ctx(ctx), target(target), addend(addend) {
+    setAlignment(16);
+  }
+  size_t getSize() const override;
+  void getBaserels(std::vector<Baserel> *res) override;
+  void writeTo(uint8_t *buf) const override;
+  MachineTypes getMachine() const override {
+    return llvm::COFF::IMAGE_FILE_MACHINE_ALPHA;
+  }
+
+private:
+  COFFLinkerContext &ctx;
+  Defined *target;
+  int64_t addend;
+};
+
+// 64-bit Alpha (AXP64) range-extension thunk using a PC-relative 64-bit
+// literal slot with an IMAGE_REL_BASED_DIR64 base relocation.
+class RangeExtensionThunkAlpha64 : public NonSectionCodeChunk {
+public:
+  RangeExtensionThunkAlpha64(COFFLinkerContext &ctx, Defined *target,
+                             int64_t addend)
+      : ctx(ctx), target(target), addend(addend) {
+    setAlignment(16);
+  }
+  size_t getSize() const override { return 24; }
+  void getBaserels(std::vector<Baserel> *res) override;
+  void writeTo(uint8_t *buf) const override;
+  MachineTypes getMachine() const override {
+    return llvm::COFF::IMAGE_FILE_MACHINE_ALPHA64;
+  }
+
+private:
+  COFFLinkerContext &ctx;
+  Defined *target;
+  int64_t addend;
+};
+
+// A position-independent PowerPC range extension thunk. It preserves the
+// caller's link register and TOC pointer and tail-branches through CTR.
+class RangeExtensionThunkPPC : public NonSectionCodeChunk {
+public:
+  RangeExtensionThunkPPC(Defined *target, int64_t addend)
+      : target(target), addend(addend) {
+    setAlignment(4);
+  }
+  size_t getSize() const override;
+  void writeTo(uint8_t *buf) const override;
+  MachineTypes getMachine() const override {
+    return llvm::COFF::IMAGE_FILE_MACHINE_POWERPC;
+  }
+
+  Defined *target;
+  int64_t addend;
 };
 
 // A chunk used to guarantee the same address for a function in both views of
@@ -792,13 +987,15 @@ private:
 
 class Baserel {
 public:
-  Baserel(uint32_t v, uint8_t ty) : rva(v), type(ty) {}
+  Baserel(uint32_t v, uint8_t ty, uint16_t extra = 0)
+      : rva(v), type(ty), extra(extra) {}
   explicit Baserel(uint32_t v, llvm::COFF::MachineTypes machine)
       : Baserel(v, getDefaultType(machine)) {}
   static uint8_t getDefaultType(llvm::COFF::MachineTypes machine);
 
   uint32_t rva;
   uint8_t type;
+  uint16_t extra;
 };
 
 // This is a placeholder Chunk, to allow attaching a DefinedSynthetic to a
@@ -990,12 +1187,6 @@ inline void Chunk::setEntryThunk(Defined *entryThunk) {
     c->entryThunk = entryThunk;
 }
 
-void applyMOV32T(uint8_t *off, uint32_t v);
-void applyBranch24T(uint8_t *off, int32_t v);
-
-void applyArm64Addr(uint8_t *off, uint64_t s, uint64_t p, int shift);
-void applyArm64Imm(uint8_t *off, uint64_t imm, uint32_t rangeLimit);
-void applyArm64Branch26(uint8_t *off, int64_t v);
 uint16_t getAddr32NBRelocType(MachineTypes machine);
 
 // Convenience class for initializing a coff_section with specific flags.

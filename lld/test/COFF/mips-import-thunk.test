@@ -1,0 +1,60 @@
+# RUN: split-file %s %t.dir
+# RUN: llvm-lib /machine:mips /def:%t.dir/lib.def /out:%t.dir/lib.lib
+# RUN: yaml2obj %t.dir/main.yaml -o %t.dir/main.obj
+# RUN: lld-link /machine:mips /entry:main /subsystem:console /out:%t.dir/out.exe \
+# RUN:   %t.dir/main.obj %t.dir/lib.lib
+# RUN: llvm-readobj --coff-imports --coff-basereloc %t.dir/out.exe | FileCheck %s --check-prefix=IMPORT
+# RUN: llvm-readobj --hex-dump=.text %t.dir/out.exe | FileCheck %s --check-prefix=CODE
+
+# IMPORT:      Import {
+# IMPORT-NEXT:   Name: lib.dll
+# IMPORT:        Symbol: foo (0)
+# IMPORT:      BaseReloc [
+# IMPORT:        Type: HIGH
+# IMPORT-NEXT:   Address: 0x1008
+# IMPORT:        Type: HIGHADJ
+# IMPORT-NEXT:   Address: 0x1010
+# IMPORT:        Type: LOW
+# IMPORT-NEXT:   Address: 0x1014
+
+# Verify REFHALF wrote the high 16 bits of main's VA (0x0040) at offset 8, and
+# ImportThunkChunkMIPS emitted lui/lw/jr/nop at 0x1010..0x101f.
+# CODE:      0x00401000 {{.*}} 40000000 00000000
+# CODE-NEXT: 0x00401010 {{..}}00083c {{..}}{{..}}088d 08000001 00000000
+
+#--- lib.def
+LIBRARY lib.dll
+EXPORTS
+  foo
+
+#--- main.yaml
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_R4000
+  Characteristics: []
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     0000000c000000000000000000000000
+    Relocations:
+      - VirtualAddress:  0
+        SymbolName:      foo
+        Type:            IMAGE_REL_MIPS_JMPADDR
+      - VirtualAddress:  8
+        SymbolName:      main
+        Type:            IMAGE_REL_MIPS_REFHALF
+symbols:
+  - Name:            main
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            foo
+    Value:           0
+    SectionNumber:   0
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...
