@@ -14,6 +14,7 @@
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
@@ -62,6 +63,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -122,6 +124,18 @@ private:
   std::unique_ptr<MCAsmParserExtension> LFIParser;
   SMLoc StartTokLoc;
   std::optional<SMLoc> CFIStartProcLoc;
+
+  /// Current offset while parsing a GNU .struct absolute layout.
+  std::optional<uint64_t> StructOffset;
+  /// Saved .struct offset for .previous toggling.
+  std::optional<uint64_t> PreviousStructOffset;
+  /// Saved .struct state stack mirroring MCStreamer's section stack for
+  /// .pushsection / .popsection.
+  SmallVector<std::pair<std::optional<uint64_t>, std::optional<uint64_t>>, 4>
+      StructOffsetStack;
+  /// Symbols declared via .comm / .lcomm (tracked independently because
+  /// MCAsmStreamer does not mark MCSymbol::isCommon()).
+  SmallPtrSet<const MCSymbol *, 4> CommonSymbols;
 
   /// This is the current buffer index we're lexing from as managed by the
   /// SourceMgr object.
@@ -350,6 +364,7 @@ private:
   };
 
   bool parseAssignment(StringRef Name, AssignmentKind Kind);
+  bool advanceStructOffset(uint64_t Delta, SMLoc Loc);
 
   unsigned getBinOpPrecedence(AsmToken::TokenKind K,
                               MCBinaryExpr::Opcode &Kind);
@@ -419,6 +434,7 @@ private:
     DK_P2ALIGNL,
     DK_PREFALIGN,
     DK_ORG,
+    DK_STRUCT,
     DK_FILL,
     DK_ENDR,
     DK_BUNDLE_ALIGN_MODE,
@@ -574,7 +590,8 @@ private:
   bool parseDirectiveSet(StringRef IDVal, AssignmentKind Kind);
   bool parseDirectiveOrg(); // ".org"
   // ".align{,32}", ".p2align{,w,l}"
-  bool parseDirectiveAlign(bool IsPow2, uint8_t ValueSize);
+  bool parseDirectiveAlign(bool IsPow2, uint8_t ValueSize,
+                           bool IsAlignDirective);
   bool parseDirectivePrefAlign();
 
   // ".file", ".line", ".loc", ".loc_label", ".stabs"
@@ -639,6 +656,7 @@ private:
 
   // ".space", ".skip"
   bool parseDirectiveSpace(StringRef IDVal);
+  bool parseDirectiveStruct();
 
   // ".dcb"
   bool parseDirectiveDCB(StringRef IDVal, unsigned Size);
@@ -1301,6 +1319,13 @@ bool AsmParser::parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc,
     if (MAI.isHLASM())
       return TokError("cannot use . as current PC");
 
+    if (StructOffset) {
+      Res = MCConstantExpr::create(*StructOffset, getContext());
+      EndLoc = Lexer.getTok().getEndLoc();
+      Lex(); // Eat '.'.
+      return false;
+    }
+
     // This is a '.' reference, which references the current PC.  Emit a
     // temporary label to the streamer and refer to it.
     MCSymbol *Sym = Ctx.createTempSymbol();
@@ -1683,6 +1708,12 @@ static unsigned getGNUBinOpPrecedence(const MCAsmInfo &MAI,
 
 unsigned AsmParser::getBinOpPrecedence(AsmToken::TokenKind K,
                                        MCBinaryExpr::Opcode &Kind) {
+  if (getTargetParser().useSingleAngleBracketShiftOperators()) {
+    if (K == AsmToken::Less)
+      K = AsmToken::LessLess;
+    else if (K == AsmToken::Greater)
+      K = AsmToken::GreaterGreater;
+  }
   bool ShouldUseLogicalShr = MAI.shouldUseLogicalShr();
   return IsDarwin ? getDarwinBinOpPrecedence(K, Kind, ShouldUseLogicalShr)
                   : getGNUBinOpPrecedence(MAI, K, Kind, ShouldUseLogicalShr);
@@ -1840,7 +1871,7 @@ bool AsmParser::parseStatement(ParseStatementInfo &Info,
   //   ::= identifier ':'
   //   ::= number ':'
   if (Lexer.is(AsmToken::Colon) && getTargetParser().isLabel(ID)) {
-    if (checkForValidSection())
+    if (!StructOffset && checkForValidSection())
       return true;
 
     Lex(); // Consume the ':'.
@@ -1895,6 +1926,15 @@ bool AsmParser::parseStatement(ParseStatementInfo &Info,
     if (discardLTOSymbol(IDVal))
       return false;
 
+    if (StructOffset) {
+      if (Sym->isCommon() || CommonSymbols.contains(Sym) || Sym->isDefined() ||
+          Sym->isVariable())
+        return Error(IDLoc, "symbol '" + IDVal + "' is already defined");
+      Out.emitAssignment(Sym,
+                         MCConstantExpr::create(*StructOffset, getContext()));
+      return false;
+    }
+
     getTargetParser().doBeforeLabelEmit(Sym, IDLoc);
 
     // Emit the label.
@@ -1941,20 +1981,102 @@ bool AsmParser::parseStatement(ParseStatementInfo &Info,
 
     getTargetParser().flushPendingInstructions(getStreamer());
 
+    // Handle .previous and .subsection while .struct state is active so that
+    // .previous returns to the real section active before .struct (and can
+    // toggle back) and .subsection does not mutate the real section or exit
+    // .struct.
+    if (IDVal.equals_insensitive(".previous") &&
+        (StructOffset || PreviousStructOffset)) {
+      if (parseEOL())
+        return true;
+      std::swap(StructOffset, PreviousStructOffset);
+      return false;
+    }
+    if (StructOffset && IDVal.equals_insensitive(".subsection")) {
+      int64_t Subsection;
+      if (parseAbsoluteExpression(Subsection) || parseEOL())
+        return true;
+      return false;
+    }
+
+    bool IsPushSection = IDVal.equals_insensitive(".pushsection");
+    bool IsPopSection = IDVal.equals_insensitive(".popsection");
+    MCSectionSubPair BeforeSec = Out.getCurrentSection();
+    MCSectionSubPair BeforePrevSec = Out.getPreviousSection();
+
+    auto onExtensionOrTargetDirectiveSucceeded = [&]() {
+      if (IsPushSection) {
+        StructOffsetStack.emplace_back(StructOffset, PreviousStructOffset);
+        StructOffset.reset();
+        PreviousStructOffset.reset();
+        return;
+      }
+      if (IsPopSection) {
+        if (!StructOffsetStack.empty()) {
+          std::tie(StructOffset, PreviousStructOffset) =
+              StructOffsetStack.pop_back_val();
+        } else {
+          StructOffset.reset();
+          PreviousStructOffset.reset();
+        }
+        return;
+      }
+      bool SectionChanged = Out.getCurrentSection() != BeforeSec ||
+                            Out.getPreviousSection() != BeforePrevSec;
+      bool IsSectionSwitch =
+          SectionChanged || IDVal.equals_insensitive(".text") ||
+          IDVal.equals_insensitive(".data") ||
+          IDVal.equals_insensitive(".bss") ||
+          IDVal.equals_insensitive(".rodata") ||
+          IDVal.equals_insensitive(".sdata") ||
+          IDVal.equals_insensitive(".sbss") ||
+          IDVal.equals_insensitive(".tdata") ||
+          IDVal.equals_insensitive(".tbss") ||
+          IDVal.equals_insensitive(".section") ||
+          IDVal.equals_insensitive(".new_section") ||
+          IDVal.equals_insensitive(".csect") ||
+          IDVal.equals_insensitive(".rdata") ||
+          IDVal.equals_insensitive(".ydata") ||
+          IDVal.equals_insensitive(".pdata") ||
+          IDVal.equals_insensitive(".reldata") ||
+          IDVal.equals_insensitive(".debug$S") ||
+          IDVal.equals_insensitive(".const") ||
+          IDVal.equals_insensitive(".const_data") ||
+          IDVal.equals_insensitive(".cstring") ||
+          IDVal.equals_insensitive(".static_data") ||
+          IDVal.equals_insensitive(".literal4") ||
+          IDVal.equals_insensitive(".literal8") ||
+          IDVal.equals_insensitive(".literal16");
+      if (IsSectionSwitch) {
+        if (StructOffset) {
+          PreviousStructOffset = StructOffset;
+          StructOffset.reset();
+        } else {
+          PreviousStructOffset.reset();
+        }
+      }
+    };
+
     ParseStatus TPDirectiveReturn = getTargetParser().parseDirective(ID);
     assert(TPDirectiveReturn.isFailure() == hasPendingError() &&
            "Should only return Failure iff there was an error");
     if (TPDirectiveReturn.isFailure())
       return true;
-    if (TPDirectiveReturn.isSuccess())
+    if (TPDirectiveReturn.isSuccess()) {
+      onExtensionOrTargetDirectiveSucceeded();
       return false;
+    }
 
     // Next, check the extension directive map to see if any extension has
     // registered itself to parse this directive.
     std::pair<MCAsmParserExtension *, DirectiveHandler> Handler =
         ExtensionDirectiveMap.lookup(IDVal);
-    if (Handler.first)
-      return (*Handler.second)(Handler.first, IDVal, IDLoc);
+    if (Handler.first) {
+      if ((*Handler.second)(Handler.first, IDVal, IDLoc))
+        return true;
+      onExtensionOrTargetDirectiveSucceeded();
+      return false;
+    }
 
     // Finally, if no one else is interested in this directive, it must be
     // generic and familiar to this class.
@@ -2006,28 +2128,38 @@ bool AsmParser::parseStatement(ParseStatementInfo &Info,
       return parseDirectiveRealValue(IDVal, APFloat::IEEEdouble());
     case DK_ALIGN: {
       bool IsPow2 = !getContext().getAsmInfo().getAlignmentIsInBytes();
-      return parseDirectiveAlign(IsPow2, /*ExprSize=*/1);
+      return parseDirectiveAlign(IsPow2, /*ExprSize=*/1,
+                                 /*IsAlignDirective=*/true);
     }
     case DK_ALIGN32: {
       bool IsPow2 = !getContext().getAsmInfo().getAlignmentIsInBytes();
-      return parseDirectiveAlign(IsPow2, /*ExprSize=*/4);
+      return parseDirectiveAlign(IsPow2, /*ExprSize=*/4,
+                                 /*IsAlignDirective=*/false);
     }
     case DK_BALIGN:
-      return parseDirectiveAlign(/*IsPow2=*/false, /*ExprSize=*/1);
+      return parseDirectiveAlign(/*IsPow2=*/false, /*ExprSize=*/1,
+                                 /*IsAlignDirective=*/false);
     case DK_BALIGNW:
-      return parseDirectiveAlign(/*IsPow2=*/false, /*ExprSize=*/2);
+      return parseDirectiveAlign(/*IsPow2=*/false, /*ExprSize=*/2,
+                                 /*IsAlignDirective=*/false);
     case DK_BALIGNL:
-      return parseDirectiveAlign(/*IsPow2=*/false, /*ExprSize=*/4);
+      return parseDirectiveAlign(/*IsPow2=*/false, /*ExprSize=*/4,
+                                 /*IsAlignDirective=*/false);
     case DK_P2ALIGN:
-      return parseDirectiveAlign(/*IsPow2=*/true, /*ExprSize=*/1);
+      return parseDirectiveAlign(/*IsPow2=*/true, /*ExprSize=*/1,
+                                 /*IsAlignDirective=*/false);
     case DK_P2ALIGNW:
-      return parseDirectiveAlign(/*IsPow2=*/true, /*ExprSize=*/2);
+      return parseDirectiveAlign(/*IsPow2=*/true, /*ExprSize=*/2,
+                                 /*IsAlignDirective=*/false);
     case DK_P2ALIGNL:
-      return parseDirectiveAlign(/*IsPow2=*/true, /*ExprSize=*/4);
+      return parseDirectiveAlign(/*IsPow2=*/true, /*ExprSize=*/4,
+                                 /*IsAlignDirective=*/false);
     case DK_PREFALIGN:
       return parseDirectivePrefAlign();
     case DK_ORG:
       return parseDirectiveOrg();
+    case DK_STRUCT:
+      return parseDirectiveStruct();
     case DK_FILL:
       return parseDirectiveFill();
     case DK_ZERO:
@@ -2263,6 +2395,8 @@ bool AsmParser::parseStatement(ParseStatementInfo &Info,
 
   if (ParsingMSInlineAsm && (IDVal == "even" || IDVal == "EVEN"))
     Info.AsmRewrites->emplace_back(AOK_EVEN, IDLoc, 4);
+  if (StructOffset)
+    return Error(IDLoc, "instructions are not allowed in '.struct'");
   if (checkForValidSection())
     return true;
 
@@ -2447,7 +2581,7 @@ void AsmParser::DiagHandler(const SMDiagnostic &Diag, void *Context) {
                        Diag.getLineContents(), Diag.getRanges());
 
   if (Parser->SavedDiagHandler)
-    Parser->SavedDiagHandler(Diag, Parser->SavedDiagContext);
+    Parser->SavedDiagHandler(NewDiag, Parser->SavedDiagContext);
   else
     Parser->getContext().diagnose(NewDiag);
 }
@@ -2888,11 +3022,30 @@ void AsmParser::handleMacroExit() {
   ActiveMacros.pop_back();
 }
 
+bool AsmParser::advanceStructOffset(uint64_t Delta, SMLoc Loc) {
+  assert(StructOffset && "not in '.struct'");
+  if (Delta > uint64_t(std::numeric_limits<int64_t>::max()) - *StructOffset)
+    return Error(Loc, "'.struct' offset overflow");
+  *StructOffset += Delta;
+  return false;
+}
+
 bool AsmParser::parseAssignment(StringRef Name, AssignmentKind Kind) {
   // If the LTO library has asked us to discard this symbol, skip the
   // assignment without ever calling parseAssignmentExpression.
   if (discardLTOSymbol(Name)) {
     eatToEndOfStatement();
+    return false;
+  }
+
+  if (StructOffset && Name == ".") {
+    SMLoc ExprLoc = getTok().getLoc();
+    int64_t NewOffset;
+    if (parseAbsoluteExpression(NewOffset) || parseEOL())
+      return true;
+    if (NewOffset < 0 || uint64_t(NewOffset) < *StructOffset)
+      return Error(ExprLoc, "cannot move '.struct' location counter backwards");
+    *StructOffset = uint64_t(NewOffset);
     return false;
   }
 
@@ -3093,28 +3246,53 @@ bool AsmParser::parseAngleBracketString(std::string &Data) {
 //    ::= .ascii [ "string"+ ( , "string"+ )* ]
 ///   ::= ( .asciz | .string ) [ "string" ( , "string" )* ]
 bool AsmParser::parseDirectiveAscii(StringRef IDVal, bool ZeroTerminated) {
+  uint64_t StructSize = 0;
   auto parseOp = [&]() -> bool {
     std::string Data;
-    if (checkForValidSection())
+    SMLoc StrLoc = getTok().getLoc();
+    if (!StructOffset && checkForValidSection())
       return true;
     // Only support spaces as separators for .ascii directive for now. See the
     // discusssion at https://reviews.llvm.org/D91460 for more details.
     do {
       if (parseEscapedString(Data))
         return true;
-      getStreamer().emitBytes(Data);
+      if (StructOffset) {
+        if (llvm::any_of(Data, [](char C) { return C != '\0'; }))
+          return Error(StrLoc,
+                       "non-zero data expression is not allowed in '.struct'");
+        if (Data.size() >
+            uint64_t(std::numeric_limits<int64_t>::max()) - StructSize)
+          return Error(StrLoc, "'.struct' offset overflow");
+        StructSize += Data.size();
+      } else {
+        getStreamer().emitBytes(Data);
+      }
     } while (!ZeroTerminated && getTok().is(AsmToken::String));
-    if (ZeroTerminated)
-      getStreamer().emitBytes(StringRef("\0", 1));
+    if (ZeroTerminated) {
+      if (StructOffset) {
+        if (1 > uint64_t(std::numeric_limits<int64_t>::max()) - StructSize)
+          return Error(StrLoc, "'.struct' offset overflow");
+        StructSize += 1;
+      } else {
+        getStreamer().emitBytes(StringRef("\0", 1));
+      }
+    }
     return false;
   };
 
-  return parseMany(parseOp);
+  if (parseMany(parseOp))
+    return true;
+  if (StructOffset)
+    return advanceStructOffset(StructSize, StartTokLoc);
+  return false;
 }
 
 /// parseDirectiveBase64:
 //    ::= .base64 "string" (, "string" )*
 bool AsmParser::parseDirectiveBase64() {
+  if (StructOffset)
+    return Error(StartTokLoc, "directive '.base64' is not allowed in '.struct'");
   auto parseOp = [&]() -> bool {
     if (checkForValidSection())
       return true;
@@ -3180,11 +3358,53 @@ bool AsmParser::parseDirectiveReloc(SMLoc DirectiveLoc) {
 /// parseDirectiveValue
 ///  ::= (.byte | .short | ... ) [ expression (, expression)* ]
 bool AsmParser::parseDirectiveValue(StringRef IDVal, unsigned Size) {
+  uint64_t StructSize = 0;
   auto parseOp = [&]() -> bool {
+    if (StructOffset && Size == 1 && IDVal == ".byte" &&
+        getTargetParser().usePASMAlignDirective() &&
+        getLexer().is(AsmToken::String)) {
+      std::string Data;
+      SMLoc StrLoc = getTok().getLoc();
+      if (parseEscapedString(Data))
+        return true;
+      if (Data.size() >
+          uint64_t(std::numeric_limits<int64_t>::max()) - StructSize)
+        return Error(StrLoc, "'.struct' offset overflow");
+      StructSize += Data.size();
+      return false;
+    }
+
     const MCExpr *Value;
     SMLoc ExprLoc = getLexer().getLoc();
-    if (checkForValidSection() || getTargetParser().parseDataExpr(Value))
+    if (!StructOffset && checkForValidSection())
       return true;
+
+    if (StructOffset) {
+      if (getTargetParser().parseDataExpr(Value))
+        return true;
+      int64_t IntVal;
+      if (!Value->evaluateAsAbsolute(IntVal) || IntVal != 0)
+        return Error(ExprLoc,
+                     "non-zero data expression is not allowed in '.struct'");
+      if (Size > uint64_t(std::numeric_limits<int64_t>::max()) - StructSize)
+        return Error(ExprLoc, "'.struct' offset overflow");
+      StructSize += Size;
+      return false;
+    }
+
+    ParseStatus Result =
+        getTargetParser().tryParseDataDirectiveOperand(IDVal, Size);
+    if (Result.isSuccess())
+      return false;
+    if (Result.isFailure() || getTargetParser().parseDataExpr(Value))
+      return true;
+
+    Result = getTargetParser().tryEmitDataDirectiveValue(Value, Size, ExprLoc);
+    if (Result.isSuccess())
+      return false;
+    if (Result.isFailure())
+      return true;
+
     // Special case constant expressions to match code generator.
     if (const MCConstantExpr *MCE = dyn_cast<MCConstantExpr>(Value)) {
       assert(Size <= 8 && "Invalid size");
@@ -3197,7 +3417,11 @@ bool AsmParser::parseDirectiveValue(StringRef IDVal, unsigned Size) {
     return false;
   };
 
-  return parseMany(parseOp);
+  if (parseMany(parseOp))
+    return true;
+  if (StructOffset)
+    return advanceStructOffset(StructSize, StartTokLoc);
+  return false;
 }
 
 static bool parseHexOcta(AsmParser &Asm, uint64_t &hi, uint64_t &lo) {
@@ -3223,12 +3447,23 @@ static bool parseHexOcta(AsmParser &Asm, uint64_t &hi, uint64_t &lo) {
 ///  ::= .octa [ hexconstant (, hexconstant)* ]
 
 bool AsmParser::parseDirectiveOctaValue(StringRef IDVal) {
+  uint64_t StructSize = 0;
   auto parseOp = [&]() -> bool {
-    if (checkForValidSection())
+    SMLoc ExprLoc = getTok().getLoc();
+    if (!StructOffset && checkForValidSection())
       return true;
     uint64_t hi, lo;
     if (parseHexOcta(*this, hi, lo))
       return true;
+    if (StructOffset) {
+      if (hi != 0 || lo != 0)
+        return Error(ExprLoc,
+                     "non-zero data expression is not allowed in '.struct'");
+      if (16 > uint64_t(std::numeric_limits<int64_t>::max()) - StructSize)
+        return Error(ExprLoc, "'.struct' offset overflow");
+      StructSize += 16;
+      return false;
+    }
     if (MAI.isLittleEndian()) {
       getStreamer().emitInt64(lo);
       getStreamer().emitInt64(hi);
@@ -3239,7 +3474,11 @@ bool AsmParser::parseDirectiveOctaValue(StringRef IDVal) {
     return false;
   };
 
-  return parseMany(parseOp);
+  if (parseMany(parseOp))
+    return true;
+  if (StructOffset)
+    return advanceStructOffset(StructSize, StartTokLoc);
+  return false;
 }
 
 bool AsmParser::parseRealValue(const fltSemantics &Semantics, APInt &Res) {
@@ -3288,22 +3527,59 @@ bool AsmParser::parseRealValue(const fltSemantics &Semantics, APInt &Res) {
 ///  ::= (.single | .double) [ expression (, expression)* ]
 bool AsmParser::parseDirectiveRealValue(StringRef IDVal,
                                         const fltSemantics &Semantics) {
+  uint64_t StructSize = 0;
   auto parseOp = [&]() -> bool {
+    SMLoc ExprLoc = getTok().getLoc();
     APInt AsInt;
-    if (checkForValidSection() || parseRealValue(Semantics, AsInt))
+    if ((!StructOffset && checkForValidSection()) ||
+        parseRealValue(Semantics, AsInt))
       return true;
-    getStreamer().emitIntValue(AsInt.getLimitedValue(),
-                               AsInt.getBitWidth() / 8);
+    uint64_t Size = AsInt.getBitWidth() / 8;
+    if (StructOffset) {
+      if (!AsInt.isZero())
+        return Error(ExprLoc,
+                     "non-zero data expression is not allowed in '.struct'");
+      if (Size > uint64_t(std::numeric_limits<int64_t>::max()) - StructSize)
+        return Error(ExprLoc, "'.struct' offset overflow");
+      StructSize += Size;
+      return false;
+    }
+    getStreamer().emitIntValue(AsInt.getLimitedValue(), Size);
     return false;
   };
 
-  return parseMany(parseOp);
+  if (parseMany(parseOp))
+    return true;
+  if (StructOffset)
+    return advanceStructOffset(StructSize, StartTokLoc);
+  return false;
 }
 
 /// parseDirectiveZero
 ///  ::= .zero expression
 bool AsmParser::parseDirectiveZero() {
   SMLoc NumBytesLoc = Lexer.getLoc();
+  if (StructOffset) {
+    int64_t NumBytes;
+    if (parseAbsoluteExpression(NumBytes))
+      return true;
+    int64_t Val = 0;
+    SMLoc ValLoc;
+    if (getLexer().is(AsmToken::Comma)) {
+      Lex();
+      ValLoc = Lexer.getLoc();
+      if (parseAbsoluteExpression(Val))
+        return true;
+    }
+    if (parseEOL())
+      return true;
+    if (Val != 0)
+      return Error(ValLoc, "non-zero fill value is not allowed in '.struct'");
+    if (NumBytes < 0)
+      return Error(NumBytesLoc, "invalid '.struct' space size");
+    return advanceStructOffset(uint64_t(NumBytes), NumBytesLoc);
+  }
+
   const MCExpr *NumBytes;
   if (checkForValidSection() || parseExpression(NumBytes))
     return true;
@@ -3326,6 +3602,47 @@ bool AsmParser::parseDirectiveZero() {
 ///  ::= .fill expression [ , expression [ , expression ] ]
 bool AsmParser::parseDirectiveFill() {
   SMLoc NumValuesLoc = Lexer.getLoc();
+  if (StructOffset) {
+    int64_t NumValues;
+    if (parseAbsoluteExpression(NumValues))
+      return true;
+    int64_t FillSize = 1;
+    int64_t FillExpr = 0;
+    SMLoc SizeLoc, ExprLoc;
+    if (parseOptionalToken(AsmToken::Comma)) {
+      SizeLoc = getTok().getLoc();
+      if (parseAbsoluteExpression(FillSize))
+        return true;
+      if (parseOptionalToken(AsmToken::Comma)) {
+        ExprLoc = getTok().getLoc();
+        if (parseAbsoluteExpression(FillExpr))
+          return true;
+      }
+    }
+    if (parseEOL())
+      return true;
+    if (FillSize < 0) {
+      Warning(SizeLoc, "'.fill' directive with negative size has no effect");
+      return false;
+    }
+    if (FillSize > 8) {
+      Warning(SizeLoc,
+              "'.fill' directive with size greater than 8 has been truncated to 8");
+      FillSize = 8;
+    }
+    if (FillExpr != 0)
+      return Error(ExprLoc, "non-zero fill value is not allowed in '.struct'");
+    if (NumValues < 0)
+      return Error(NumValuesLoc, "invalid '.struct' space size");
+    if (FillSize != 0 &&
+        uint64_t(NumValues) >
+            (uint64_t(std::numeric_limits<int64_t>::max()) - *StructOffset) /
+                uint64_t(FillSize))
+      return Error(NumValuesLoc, "'.struct' offset overflow");
+    *StructOffset += uint64_t(NumValues) * uint64_t(FillSize);
+    return false;
+  }
+
   const MCExpr *NumValues;
   if (checkForValidSection() || parseExpression(NumValues))
     return true;
@@ -3370,6 +3687,27 @@ bool AsmParser::parseDirectiveFill() {
 bool AsmParser::parseDirectiveOrg() {
   const MCExpr *Offset;
   SMLoc OffsetLoc = Lexer.getLoc();
+  if (StructOffset) {
+    int64_t NewOffset;
+    if (parseAbsoluteExpression(NewOffset))
+      return true;
+    int64_t FillExpr = 0;
+    SMLoc FillLoc;
+    if (parseOptionalToken(AsmToken::Comma)) {
+      FillLoc = Lexer.getLoc();
+      if (parseAbsoluteExpression(FillExpr))
+        return true;
+    }
+    if (parseEOL())
+      return true;
+    if (FillExpr != 0)
+      return Error(FillLoc, "non-zero fill value is not allowed in '.struct'");
+    if (NewOffset < 0 || uint64_t(NewOffset) < *StructOffset)
+      return Error(OffsetLoc,
+                   "cannot move '.struct' location counter backwards");
+    *StructOffset = uint64_t(NewOffset);
+    return false;
+  }
   if (checkForValidSection() || parseExpression(Offset))
     return true;
 
@@ -3387,7 +3725,8 @@ bool AsmParser::parseDirectiveOrg() {
 
 /// parseDirectiveAlign
 ///  ::= {.align, ...} expression [ , expression [ , expression ]]
-bool AsmParser::parseDirectiveAlign(bool IsPow2, uint8_t ValueSize) {
+bool AsmParser::parseDirectiveAlign(bool IsPow2, uint8_t ValueSize,
+                                    bool IsAlignDirective) {
   SMLoc AlignmentLoc = getLexer().getLoc();
   int64_t Alignment;
   SMLoc MaxBytesLoc;
@@ -3395,10 +3734,14 @@ bool AsmParser::parseDirectiveAlign(bool IsPow2, uint8_t ValueSize) {
   int64_t FillExpr = 0;
   int64_t MaxBytesToFill = 0;
   SMLoc FillExprLoc;
+  bool IsPASMAlign =
+      IsAlignDirective && getTargetParser().usePASMAlignDirective();
 
   auto parseAlign = [&]() -> bool {
     if (parseAbsoluteExpression(Alignment))
       return true;
+    if (IsPASMAlign)
+      return parseEOL();
     if (parseOptionalToken(AsmToken::Comma)) {
       // The fill expression can be omitted while specifying a maximum number of
       // alignment bytes, e.g:
@@ -3416,7 +3759,7 @@ bool AsmParser::parseDirectiveAlign(bool IsPow2, uint8_t ValueSize) {
     return parseEOL();
   };
 
-  if (checkForValidSection())
+  if (!StructOffset && checkForValidSection())
     return true;
   // Ignore empty '.p2align' directives for GNU-as compatibility
   if (IsPow2 && (ValueSize == 1) && getTok().is(AsmToken::EndOfStatement)) {
@@ -3430,6 +3773,12 @@ bool AsmParser::parseDirectiveAlign(bool IsPow2, uint8_t ValueSize) {
   bool ReturnVal = false;
 
   // Compute alignment in bytes.
+  if (IsPASMAlign && (Alignment < 0 || Alignment > 31)) {
+    ReturnVal |=
+        Error(AlignmentLoc, "expected alignment exponent between 0 and 31");
+    Alignment = std::clamp<int64_t>(Alignment, 0, 31);
+  }
+  int64_t AlignmentExponent = Alignment;
   if (IsPow2) {
     if (Alignment < 0 || Alignment >= 32) {
       ReturnVal |= Error(AlignmentLoc, "invalid alignment value");
@@ -3469,7 +3818,27 @@ bool AsmParser::parseDirectiveAlign(bool IsPow2, uint8_t ValueSize) {
     }
   }
 
-  const MCSection *Section = getStreamer().getCurrentSectionOnly();
+  if (StructOffset) {
+    if (HasFillExpr && FillExpr != 0)
+      return Error(FillExprLoc,
+                   "non-zero fill value is not allowed in '.struct'");
+    if (*StructOffset > uint64_t(std::numeric_limits<int64_t>::max()) -
+                            (uint64_t(Alignment) - 1))
+      return Error(AlignmentLoc, "'.struct' offset overflow");
+    uint64_t AlignedOffset = alignTo(*StructOffset, uint64_t(Alignment));
+    if (!MaxBytesToFill ||
+        AlignedOffset - *StructOffset <= uint64_t(MaxBytesToFill))
+      *StructOffset = AlignedOffset;
+    return ReturnVal;
+  }
+
+  if (IsPASMAlign && getStreamer().hasRawTextSupport()) {
+    getStreamer().emitRawText(
+        (Twine("\t.align\t") + Twine(AlignmentExponent)).str());
+    return ReturnVal;
+  }
+
+  MCSection *Section = getStreamer().getCurrentSectionOnly();
   assert(Section && "must have section to emit alignment");
 
   if (HasFillExpr && FillExpr != 0 && Section->isBssSection()) {
@@ -3479,9 +3848,11 @@ bool AsmParser::parseDirectiveAlign(bool IsPow2, uint8_t ValueSize) {
     FillExpr = 0;
   }
 
+  Align SectionAlignment = Section->getAlign();
+
   // Check whether we should use optimal code alignment for this .align
   // directive.
-  if (Section->isText() && !HasFillExpr) {
+  if (!IsPASMAlign && Section->isText() && !HasFillExpr) {
     getStreamer().emitCodeAlignment(Align(Alignment),
                                     getTargetParser().getSTI(), MaxBytesToFill);
   } else {
@@ -3489,6 +3860,8 @@ bool AsmParser::parseDirectiveAlign(bool IsPow2, uint8_t ValueSize) {
     getStreamer().emitValueToAlignment(Align(Alignment), FillExpr, ValueSize,
                                        MaxBytesToFill);
   }
+  if (IsPASMAlign)
+    Section->setAlignment(SectionAlignment);
 
   return ReturnVal;
 }
@@ -4988,6 +5361,27 @@ bool AsmParser::parseDirectivePurgeMacro(SMLoc DirectiveLoc) {
 /// ::= (.skip | .space) expression [ , expression ]
 bool AsmParser::parseDirectiveSpace(StringRef IDVal) {
   SMLoc NumBytesLoc = Lexer.getLoc();
+
+  if (StructOffset) {
+    int64_t NumBytes;
+    if (parseAbsoluteExpression(NumBytes))
+      return true;
+    int64_t FillExpr = 0;
+    SMLoc FillLoc;
+    if (parseOptionalToken(AsmToken::Comma)) {
+      FillLoc = Lexer.getLoc();
+      if (parseAbsoluteExpression(FillExpr))
+        return true;
+    }
+    if (parseEOL())
+      return true;
+    if (FillExpr != 0)
+      return Error(FillLoc, "non-zero fill value is not allowed in '.struct'");
+    if (NumBytes < 0)
+      return Error(NumBytesLoc, "invalid '.struct' space size");
+    return advanceStructOffset(uint64_t(NumBytes), NumBytesLoc);
+  }
+
   const MCExpr *NumBytes;
   if (checkForValidSection() || parseExpression(NumBytes))
     return true;
@@ -5005,12 +5399,30 @@ bool AsmParser::parseDirectiveSpace(StringRef IDVal) {
   return false;
 }
 
+bool AsmParser::parseDirectiveStruct() {
+  SMLoc OffsetLoc = Lexer.getLoc();
+  int64_t Offset = 0;
+  if (getLexer().isNot(AsmToken::EndOfStatement)) {
+    if (parseAbsoluteExpression(Offset))
+      return true;
+  }
+  if (parseEOL())
+    return true;
+  if (Offset < 0)
+    return Error(OffsetLoc, "'.struct' offset must be non-negative");
+  if (!StructOffset)
+    PreviousStructOffset.reset();
+  StructOffset = uint64_t(Offset);
+  return false;
+}
+
 /// parseDirectiveDCB
 /// ::= .dcb.{b, l, w} expression, expression
 bool AsmParser::parseDirectiveDCB(StringRef IDVal, unsigned Size) {
   SMLoc NumValuesLoc = Lexer.getLoc();
   int64_t NumValues;
-  if (checkForValidSection() || parseAbsoluteExpression(NumValues))
+  if ((!StructOffset && checkForValidSection()) ||
+      parseAbsoluteExpression(NumValues))
     return true;
 
   if (NumValues < 0) {
@@ -5025,6 +5437,20 @@ bool AsmParser::parseDirectiveDCB(StringRef IDVal, unsigned Size) {
   SMLoc ExprLoc = getLexer().getLoc();
   if (parseExpression(Value))
     return true;
+
+  if (StructOffset) {
+    if (parseEOL())
+      return true;
+    int64_t IntVal;
+    if (!Value->evaluateAsAbsolute(IntVal) || IntVal != 0)
+      return Error(ExprLoc,
+                   "non-zero data expression is not allowed in '.struct'");
+    if (uint64_t(NumValues) >
+        (uint64_t(std::numeric_limits<int64_t>::max()) - *StructOffset) / Size)
+      return Error(NumValuesLoc, "'.struct' offset overflow");
+    *StructOffset += uint64_t(NumValues) * Size;
+    return false;
+  }
 
   // Special case constant expressions to match code generator.
   if (const MCConstantExpr *MCE = dyn_cast<MCConstantExpr>(Value)) {
@@ -5047,7 +5473,8 @@ bool AsmParser::parseDirectiveDCB(StringRef IDVal, unsigned Size) {
 bool AsmParser::parseDirectiveRealDCB(StringRef IDVal, const fltSemantics &Semantics) {
   SMLoc NumValuesLoc = Lexer.getLoc();
   int64_t NumValues;
-  if (checkForValidSection() || parseAbsoluteExpression(NumValues))
+  if ((!StructOffset && checkForValidSection()) ||
+      parseAbsoluteExpression(NumValues))
     return true;
 
   if (NumValues < 0) {
@@ -5058,13 +5485,26 @@ bool AsmParser::parseDirectiveRealDCB(StringRef IDVal, const fltSemantics &Seman
   if (parseComma())
     return true;
 
+  SMLoc ExprLoc = getLexer().getLoc();
   APInt AsInt;
   if (parseRealValue(Semantics, AsInt) || parseEOL())
     return true;
 
+  uint64_t ElemSize = AsInt.getBitWidth() / 8;
+  if (StructOffset) {
+    if (!AsInt.isZero())
+      return Error(ExprLoc,
+                   "non-zero data expression is not allowed in '.struct'");
+    if (uint64_t(NumValues) >
+        (uint64_t(std::numeric_limits<int64_t>::max()) - *StructOffset) /
+            ElemSize)
+      return Error(NumValuesLoc, "'.struct' offset overflow");
+    *StructOffset += uint64_t(NumValues) * ElemSize;
+    return false;
+  }
+
   for (uint64_t i = 0, e = NumValues; i != e; ++i)
-    getStreamer().emitIntValue(AsInt.getLimitedValue(),
-                               AsInt.getBitWidth() / 8);
+    getStreamer().emitIntValue(AsInt.getLimitedValue(), ElemSize);
 
   return false;
 }
@@ -5074,12 +5514,20 @@ bool AsmParser::parseDirectiveRealDCB(StringRef IDVal, const fltSemantics &Seman
 bool AsmParser::parseDirectiveDS(StringRef IDVal, unsigned Size) {
   SMLoc NumValuesLoc = Lexer.getLoc();
   int64_t NumValues;
-  if (checkForValidSection() || parseAbsoluteExpression(NumValues) ||
-      parseEOL())
+  if ((!StructOffset && checkForValidSection()) ||
+      parseAbsoluteExpression(NumValues) || parseEOL())
     return true;
 
   if (NumValues < 0) {
     Warning(NumValuesLoc, "'" + Twine(IDVal) + "' directive with negative repeat count has no effect");
+    return false;
+  }
+
+  if (StructOffset) {
+    if (uint64_t(NumValues) >
+        (uint64_t(std::numeric_limits<int64_t>::max()) - *StructOffset) / Size)
+      return Error(NumValuesLoc, "'.struct' offset overflow");
+    *StructOffset += uint64_t(NumValues) * Size;
     return false;
   }
 
@@ -5092,6 +5540,8 @@ bool AsmParser::parseDirectiveDS(StringRef IDVal, unsigned Size) {
 /// parseDirectiveLEB128
 /// ::= (.sleb128 | .uleb128) [ expression (, expression)* ]
 bool AsmParser::parseDirectiveLEB128(bool Signed) {
+  if (StructOffset)
+    return Error(StartTokLoc, "LEB128 directives are not allowed in '.struct'");
   if (checkForValidSection())
     return true;
 
@@ -5192,6 +5642,7 @@ bool AsmParser::parseDirectiveComm(bool IsLocal) {
     return Error(IDLoc, "invalid symbol redefinition");
 
   // Create the Symbol as a common or local common with Size and Pow2Alignment
+  CommonSymbols.insert(Sym);
   if (IsLocal) {
     getStreamer().emitLocalCommonSymbol(Sym, Size,
                                         Align::fromLog2(Pow2Alignment));
@@ -5241,6 +5692,8 @@ bool AsmParser::parseDirectiveInclude() {
 /// parseDirectiveIncbin
 ///  ::= .incbin "filename" [ , skip [ , count ] ]
 bool AsmParser::parseDirectiveIncbin() {
+  if (StructOffset)
+    return Error(StartTokLoc, "directive '.incbin' is not allowed in '.struct'");
   // Allow the strings to have escaped octal character sequence.
   std::string Filename;
   SMLoc IncbinLoc = getTok().getLoc();
@@ -5607,6 +6060,7 @@ void AsmParser::initializeDirectiveKindMap() {
   DirectiveKindMap[".p2alignl"] = DK_P2ALIGNL;
   DirectiveKindMap[".prefalign"] = DK_PREFALIGN;
   DirectiveKindMap[".org"] = DK_ORG;
+  DirectiveKindMap[".struct"] = DK_STRUCT;
   DirectiveKindMap[".fill"] = DK_FILL;
   DirectiveKindMap[".zero"] = DK_ZERO;
   DirectiveKindMap[".extern"] = DK_EXTERN;

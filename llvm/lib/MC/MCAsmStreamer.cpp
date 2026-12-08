@@ -30,12 +30,14 @@
 #include "llvm/MC/MCSectionMachO.h"
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/MC/MCSymbolXCOFF.h"
+#include "llvm/MC/MCWin64EH.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/FormattedStream.h"
 #include "llvm/Support/LEB128.h"
 #include "llvm/Support/MathExtras.h"
+#include "llvm/Support/NTRISCWinEH.h"
 #include "llvm/Support/Path.h"
 #include <algorithm>
 #include <optional>
@@ -548,6 +550,10 @@ public:
   void emitWinCFIEndEpilogue(SMLoc Loc) override;
   void emitWinCFIUnwindV2Start(SMLoc Loc) override;
   void emitWinCFIUnwindVersion(uint8_t Version, SMLoc Loc) override;
+  void emitWinCFIStateRule(unsigned Opcode, unsigned Register, int64_t Operand,
+                           SMLoc Loc) override;
+  void emitWinCFIEstablisher(unsigned Register, int64_t Offset,
+                             SMLoc Loc) override;
 
   void emitWinEHHandler(const MCSymbol *Sym, bool Unwind, bool Except,
                         SMLoc Loc) override;
@@ -2615,6 +2621,58 @@ void MCAsmStreamer::emitWinCFIEndEpilogue(SMLoc Loc) {
   EmitEOL();
 }
 
+void MCAsmStreamer::emitWinCFIStateRule(unsigned Opcode, unsigned Register,
+                                        int64_t Operand, SMLoc Loc) {
+  MCStreamer::emitWinCFIStateRule(Opcode, Register, Operand, Loc);
+
+  const char *Name = NTRISCWinEH::getDirectiveName(Opcode);
+  if (!Name)
+    return;
+  std::optional<NTRISCWinEH::Machine> M =
+      Win64EH::NTUWUnwindEmitter::getMachine(getContext().getTargetTriple());
+  auto PrintRegister = [&](NTRISCWinEH::RegisterClass C, unsigned Reg) {
+    if (M && Reg < 32)
+      OS << NTRISCWinEH::getRegisterName(*M, C, Reg);
+    else
+      OS << Reg;
+  };
+  OS << "	.seh_" << Name;
+  const char *Separator = " ";
+  if (NTRISCWinEH::directiveHasRegister(Opcode)) {
+    OS << Separator;
+    PrintRegister(NTRISCWinEH::getRegisterClass(Opcode), Register);
+    Separator = ", ";
+  }
+  if (NTRISCWinEH::directiveHasOperand(Opcode)) {
+    OS << Separator;
+    NTRISCWinEH::RegisterClass OperandClass =
+        NTRISCWinEH::getOperandRegisterClass(Opcode);
+    if (OperandClass != NTRISCWinEH::RegisterClass::None)
+      PrintRegister(OperandClass, Operand);
+    else
+      OS << Operand;
+  }
+  EmitEOL();
+}
+
+void MCAsmStreamer::emitWinCFIEstablisher(unsigned Register, int64_t Offset,
+                                          SMLoc Loc) {
+  MCStreamer::emitWinCFIEstablisher(Register, Offset, Loc);
+
+  OS << "	.seh_establisher ";
+  std::optional<NTRISCWinEH::Machine> M =
+      Win64EH::NTUWUnwindEmitter::getMachine(getContext().getTargetTriple());
+  if (Register && M)
+    OS << NTRISCWinEH::getRegisterName(*M, NTRISCWinEH::RegisterClass::GPR,
+                                       Register);
+  else if (Register)
+    OS << Register;
+  else
+    OS << "cfa";
+  OS << ", " << Offset;
+  EmitEOL();
+}
+
 void MCAsmStreamer::emitWinCFIUnwindV2Start(SMLoc Loc) {
   MCStreamer::emitWinCFIUnwindV2Start(Loc);
 
@@ -2644,6 +2702,16 @@ void MCAsmStreamer::emitInstruction(const MCInst &Inst,
                                     const MCSubtargetInfo &STI) {
   if (LFIRewriter && LFIRewriter->rewriteInst(Inst, *this, STI))
     return;
+
+  if (InstructionObserver *Observer = getInstructionObserver()) {
+    // The comments pending for this instruction stay with it, not with a
+    // directive the observer emits first.
+    SmallString<128> InstComments(CommentToEmit);
+    CommentToEmit.clear();
+    Observer->observeInstruction(Inst, STI);
+    InstComments.append(CommentToEmit);
+    CommentToEmit = std::move(InstComments);
+  }
 
   if (CurFrag) {
     MCSection *Sec = getCurrentSectionOnly();

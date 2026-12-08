@@ -76,6 +76,13 @@ protected:
 public:
   /// state management
   void reset() override;
+  bool popSection() override {
+    if (!MCStreamer::popSection())
+      return false;
+    if (!CurFrag)
+      FragSpace = 0;
+    return true;
+  }
 
   /// Object streamers require the integrated assembler.
   bool isIntegratedAssemblerRequired() const override { return true; }
@@ -130,6 +137,7 @@ public:
                      SMLoc Loc = SMLoc()) override;
   void emitULEB128Value(const MCExpr *Value) override;
   void emitSLEB128Value(const MCExpr *Value) override;
+  void emitWinEH4Value(const MCExpr *Value) override;
   void emitWeakReference(MCSymbol *Alias, const MCSymbol *Target) override;
   void changeSection(MCSection *Section, uint32_t Subsection = 0) override;
   void emitInstruction(const MCInst &Inst, const MCSubtargetInfo &STI) override;
