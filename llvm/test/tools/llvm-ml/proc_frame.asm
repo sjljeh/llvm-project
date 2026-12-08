@@ -3,6 +3,8 @@
 
 .code
 
+EXTERN handler:PROC
+
 t1 PROC FRAME
   push rbp
   .pushreg rbp
@@ -15,7 +17,7 @@ t1 PROC FRAME
 t1 ENDP
 
 ; CHECK: .seh_proc t1
-
+; CHECK-NOT: .seh_handler
 ; CHECK: t1:
 ; CHECK: push rbp
 ; CHECK: .seh_pushreg rbp
@@ -34,6 +36,18 @@ t2 ENDP
 
 ; CHECK: .seh_proc t2
 ; CHECK: t2:
+; CHECK: .seh_endprologue
+; CHECK: ret
+; CHECK: .seh_endproc
+
+t4 PROC FRAME:handler
+  .endprolog
+  ret
+t4 ENDP
+
+; CHECK: .seh_proc t4
+; CHECK: .seh_handler handler, @unwind, @except
+; CHECK: t4:
 ; CHECK: .seh_endprologue
 ; CHECK: ret
 ; CHECK: .seh_endproc

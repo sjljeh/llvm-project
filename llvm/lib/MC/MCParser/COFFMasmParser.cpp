@@ -19,6 +19,7 @@
 #include "llvm/MC/MCSymbolCOFF.h"
 #include "llvm/MC/SectionKind.h"
 #include "llvm/Support/SMLoc.h"
+#include "llvm/TargetParser/Triple.h"
 #include <cstdint>
 
 using namespace llvm;
@@ -130,8 +131,8 @@ class COFFMasmParser : public MCAsmParserExtension {
 
     // Miscellaneous directives
     addDirectiveHandler<&COFFMasmParser::parseDirectiveAlias>("alias");
-    // assume
-    // .fpo
+    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>("assume");
+    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".fpo");
     addDirectiveHandler<&COFFMasmParser::parseDirectiveIncludelib>(
         "includelib");
     addDirectiveHandler<&COFFMasmParser::parseDirectiveOption>("option");
@@ -173,7 +174,8 @@ class COFFMasmParser : public MCAsmParserExtension {
 
     // Simplified segment directives
     addDirectiveHandler<&COFFMasmParser::parseSectionDirectiveCode>(".code");
-    // .const
+    addDirectiveHandler<&COFFMasmParser::parseSectionDirectiveReadOnlyData>(
+        ".const");
     addDirectiveHandler<&COFFMasmParser::parseSectionDirectiveInitializedData>(
         ".data");
     addDirectiveHandler<
@@ -196,10 +198,18 @@ class COFFMasmParser : public MCAsmParserExtension {
     // typedef
   }
 
-  bool parseSectionDirectiveCode(StringRef, SMLoc) {
+  bool parseSectionDirectiveCode(StringRef, SMLoc Loc) {
+    unsigned Mode = getContext().getTargetTriple().isArch64Bit() ? 64 : 32;
+    if (getParser().getTargetParser().setCodeMode(Mode))
+      return Error(Loc, "unsupported code mode");
     return parseSectionSwitch(".text", COFF::IMAGE_SCN_CNT_CODE |
                                            COFF::IMAGE_SCN_MEM_EXECUTE |
                                            COFF::IMAGE_SCN_MEM_READ);
+  }
+
+  bool parseSectionDirectiveReadOnlyData(StringRef, SMLoc) {
+    return parseSectionSwitch(".rdata", COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
+                                            COFF::IMAGE_SCN_MEM_READ);
   }
 
   bool parseSectionDirectiveInitializedData(StringRef, SMLoc) {
@@ -217,6 +227,9 @@ class COFFMasmParser : public MCAsmParserExtension {
   /// Stack of active procedure definitions.
   SmallVector<StringRef, 1> CurrentProcedures;
   SmallVector<bool, 1> CurrentProceduresFramed;
+
+  /// Segment names and the code modes to restore when they end.
+  SmallVector<std::pair<StringRef, unsigned>, 1> CurrentSegments;
 
 public:
   COFFMasmParser() = default;
@@ -274,6 +287,7 @@ bool COFFMasmParser::parseDirectiveSegment(StringRef Directive, SMLoc Loc) {
   // Default flags are used only if no characteristics are set.
   bool DefaultCharacteristics = true;
   unsigned Flags = 0;
+  unsigned CodeMode = 0;
   // "obsolete" according to the documentation, but still supported.
   bool Readonly = false;
   while (getLexer().isNot(AsmToken::EndOfStatement)) {
@@ -328,6 +342,14 @@ bool COFFMasmParser::parseDirectiveSegment(StringRef Directive, SMLoc Loc) {
               "Expected (string) following ALIAS in SEGMENT directive");
       } else if (Keyword.equals_insensitive("readonly")) {
         Readonly = true;
+      } else if (Keyword.equals_insensitive("use16")) {
+        CodeMode = 16;
+      } else if (Keyword.equals_insensitive("use32")) {
+        CodeMode = 32;
+      } else if (Keyword.equals_insensitive("use64")) {
+        CodeMode = 64;
+      } else if (Keyword.equals_insensitive("public")) {
+        // Same-named COFF sections are combined by default.
       } else {
         unsigned Characteristic =
             StringSwitch<unsigned>(Keyword)
@@ -356,6 +378,7 @@ bool COFFMasmParser::parseDirectiveSegment(StringRef Directive, SMLoc Loc) {
                          .CaseLower("data", SectionKind::getData())
                          .CaseLower("code", SectionKind::getText())
                          .CaseLower("const", SectionKind::getReadOnly())
+                         .CaseLower("bss", SectionKind::getBSS())
                          .Default(SectionKind::getData());
   if (Kind.isText()) {
     if (DefaultCharacteristics) {
@@ -366,17 +389,24 @@ bool COFFMasmParser::parseDirectiveSegment(StringRef Directive, SMLoc Loc) {
     if (DefaultCharacteristics) {
       Flags |= COFF::IMAGE_SCN_MEM_READ | COFF::IMAGE_SCN_MEM_WRITE;
     }
-    Flags |= COFF::IMAGE_SCN_CNT_INITIALIZED_DATA;
+    Flags |= Kind.isBSS() ? COFF::IMAGE_SCN_CNT_UNINITIALIZED_DATA
+                          : COFF::IMAGE_SCN_CNT_INITIALIZED_DATA;
   }
   if (Readonly) {
     Flags &= ~COFF::IMAGE_SCN_MEM_WRITE;
   }
+
+  unsigned PreviousCodeMode = getParser().getTargetParser().getCodeMode();
+  if (CodeMode && getParser().getTargetParser().setCodeMode(CodeMode))
+    return Error(Loc, "unsupported code mode in SEGMENT directive");
 
   MCSection *Section = getContext().getCOFFSection(SectionName, Flags, "",
                                                    (COFF::COMDATType)(0));
   if (Alignment != 0) {
     Section->setAlignment(Align(Alignment));
   }
+  getStreamer().pushSection();
+  CurrentSegments.emplace_back(SegmentName, PreviousCodeMode);
   getStreamer().switchSection(Section);
   return false;
 }
@@ -388,9 +418,21 @@ bool COFFMasmParser::parseDirectiveSegmentEnd(StringRef Directive, SMLoc Loc) {
   if (!getLexer().is(AsmToken::Identifier))
     return TokError("expected identifier in directive");
   SegmentName = getTok().getIdentifier();
-
-  // Ignore; no action necessary.
   Lex();
+
+  if (CurrentSegments.empty())
+    return Error(Loc, "ENDS directive without matching SEGMENT");
+  if (!SegmentName.equals_insensitive(CurrentSegments.back().first))
+    return Error(Loc, "mismatched SEGMENT and ENDS directives");
+
+  unsigned PreviousCodeMode = CurrentSegments.back().second;
+  if (PreviousCodeMode &&
+      PreviousCodeMode != getParser().getTargetParser().getCodeMode() &&
+      getParser().getTargetParser().setCodeMode(PreviousCodeMode))
+    return Error(Loc, "unsupported code mode in ENDS directive");
+  CurrentSegments.pop_back();
+  if (!getStreamer().popSection())
+    llvm_unreachable("missing section saved by SEGMENT directive");
   return false;
 }
 
@@ -441,6 +483,10 @@ bool COFFMasmParser::parseDirectiveOption(StringRef Directive, SMLoc Loc) {
       }
       return TokError("OPTION EPILOGUE is currently unsupported");
     }
+    if (Option.equals_insensitive("dotname")) {
+      getParser().setMasmDotName(true);
+      return false;
+    }
     return TokError("OPTION '" + Option + "' is currently unsupported");
   };
 
@@ -460,6 +506,7 @@ bool COFFMasmParser::parseDirectiveProc(StringRef Directive, SMLoc Loc) {
   if (!getStreamer().getCurrentFragment())
     return Error(getTok().getLoc(), "expected section directive");
 
+  StringRef DisplayName = getTok().getString();
   MCSymbol *Sym;
   if (getParser().parseSymbol(Sym))
     return Error(Loc, "expected identifier for procedure");
@@ -494,9 +541,13 @@ bool COFFMasmParser::parseDirectiveProc(StringRef Directive, SMLoc Loc) {
   }
 
   bool Framed = false;
+  MCSymbol *Handler = nullptr;
   if (getLexer().is(AsmToken::Identifier) &&
       getTok().getString().equals_insensitive("frame")) {
     Lex();
+    if (parseOptionalToken(AsmToken::Colon) && getParser().parseSymbol(Handler))
+      return Error(getTok().getLoc(),
+                   "expected exception handler after FRAME:");
     Framed = true;
   }
   if (parseEOL())
@@ -508,12 +559,17 @@ bool COFFMasmParser::parseDirectiveProc(StringRef Directive, SMLoc Loc) {
   COFFSym->setType(COFF::IMAGE_SYM_DTYPE_FUNCTION
                    << COFF::SCT_COMPLEX_TYPE_SHIFT);
 
-  if (Framed)
+  if (Framed) {
     getStreamer().emitWinCFIStartProc(Sym, Loc);
+    if (Handler)
+      getStreamer().emitWinEHHandler(Handler, /*Unwind=*/true,
+                                     /*Except=*/true, Loc);
+  }
   getStreamer().emitLabel(Sym, Loc);
 
   CurrentProcedures.push_back(Sym->getName());
   CurrentProceduresFramed.push_back(Framed);
+  getParser().enterMasmProcedure(Sym, DisplayName, Loc);
   return false;
 }
 bool COFFMasmParser::parseDirectiveEndProc(StringRef Directive, SMLoc Loc) {
@@ -531,6 +587,7 @@ bool COFFMasmParser::parseDirectiveEndProc(StringRef Directive, SMLoc Loc) {
   if (CurrentProceduresFramed.back()) {
     getStreamer().emitWinCFIEndProc(Loc);
   }
+  getParser().exitMasmProcedure();
   CurrentProcedures.pop_back();
   CurrentProceduresFramed.pop_back();
   if (parseEOL())
