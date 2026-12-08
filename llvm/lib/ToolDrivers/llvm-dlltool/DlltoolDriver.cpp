@@ -67,6 +67,8 @@ MachineTypes getEmulation(StringRef S) {
       .Case("arm", IMAGE_FILE_MACHINE_ARMNT)
       .Case("arm64", IMAGE_FILE_MACHINE_ARM64)
       .Case("arm64ec", IMAGE_FILE_MACHINE_ARM64EC)
+      .Case("riscv32", IMAGE_FILE_MACHINE_RISCV32)
+      .Case("riscv64", IMAGE_FILE_MACHINE_RISCV64)
       .Case("r4000", IMAGE_FILE_MACHINE_R4000)
       .Default(IMAGE_FILE_MACHINE_UNKNOWN);
 }
@@ -84,6 +86,10 @@ MachineTypes getMachine(Triple T) {
                                 : COFF::IMAGE_FILE_MACHINE_ARM64;
   case Triple::mipsel:
     return COFF::IMAGE_FILE_MACHINE_R4000;
+  case Triple::riscv32:
+    return COFF::IMAGE_FILE_MACHINE_RISCV32;
+  case Triple::riscv64:
+    return COFF::IMAGE_FILE_MACHINE_RISCV64;
   default:
     return COFF::IMAGE_FILE_MACHINE_UNKNOWN;
   }
@@ -303,7 +309,8 @@ int llvm::dlltoolDriverMain(llvm::ArrayRef<const char *> ArgsArr) {
     Table.printHelp(outs(), "llvm-dlltool [options] file...", "llvm-dlltool",
                     false);
     llvm::outs()
-        << "\nTARGETS: i386, i386:x86-64, arm, arm64, arm64ec, r4000\n";
+        << "\nTARGETS: i386, i386:x86-64, arm, arm64, arm64ec, r4000, "
+           "riscv32, riscv64\n";
     return 1;
   }
 

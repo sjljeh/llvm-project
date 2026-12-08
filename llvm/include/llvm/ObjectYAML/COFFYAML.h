@@ -187,8 +187,14 @@ struct ScalarEnumerationTraits<COFF::RelocationTypeAMD64> {
   LLVM_ABI static void enumeration(IO &IO, COFF::RelocationTypeAMD64 &Value);
 };
 
-template <> struct ScalarEnumerationTraits<COFF::RelocationTypesMips> {
+template <>
+struct ScalarEnumerationTraits<COFF::RelocationTypesMips> {
   LLVM_ABI static void enumeration(IO &IO, COFF::RelocationTypesMips &Value);
+};
+
+template <>
+struct ScalarEnumerationTraits<COFF::RelocationTypesAlpha> {
+  LLVM_ABI static void enumeration(IO &IO, COFF::RelocationTypesAlpha &Value);
 };
 
 template <>
@@ -199,6 +205,16 @@ struct ScalarEnumerationTraits<COFF::RelocationTypesARM> {
 template <>
 struct ScalarEnumerationTraits<COFF::RelocationTypesARM64> {
   LLVM_ABI static void enumeration(IO &IO, COFF::RelocationTypesARM64 &Value);
+};
+
+template <>
+struct ScalarEnumerationTraits<COFF::RelocationTypesRISCV> {
+  LLVM_ABI static void enumeration(IO &IO, COFF::RelocationTypesRISCV &Value);
+};
+
+template <>
+struct ScalarEnumerationTraits<COFF::RelocationTypesPPC> {
+  LLVM_ABI static void enumeration(IO &IO, COFF::RelocationTypesPPC &Value);
 };
 
 template <>

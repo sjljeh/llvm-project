@@ -1,6 +1,7 @@
 set(LLVM_LINK_COMPONENTS
   BinaryFormat
   BitReader
+  Core
   Object
   Option
   Support
@@ -19,6 +20,7 @@ add_llvm_component_library(LLVMLibDriver
   LINK_COMPONENTS
   BinaryFormat
   BitReader
+  Core
   Object
   Option
   Support

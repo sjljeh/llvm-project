@@ -992,8 +992,18 @@ void WindowsResourceCOFFWriter::writeFirstSectionRelocations() {
     case Triple::aarch64:
       Reloc->Type = COFF::IMAGE_REL_ARM64_ADDR32NB;
       break;
+    case Triple::riscv32:
+    case Triple::riscv64:
+      Reloc->Type = COFF::IMAGE_REL_RISCV_ADDR32NB;
+      break;
     case Triple::mipsel:
       Reloc->Type = COFF::IMAGE_REL_MIPS_REFWORDNB;
+      break;
+    case Triple::ppcle:
+      Reloc->Type = COFF::IMAGE_REL_PPC_ADDR32NB;
+      break;
+    case Triple::alpha:
+      Reloc->Type = COFF::IMAGE_REL_ALPHA_REFLONGNB;
       break;
     default:
       llvm_unreachable("unknown machine type");

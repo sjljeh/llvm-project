@@ -12,14 +12,21 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/ToolDrivers/llvm-lib/LibDriver.h"
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/BinaryFormat/COFF.h"
 #include "llvm/BinaryFormat/Magic.h"
 #include "llvm/Bitcode/BitcodeReader.h"
+#include "llvm/IR/DataLayout.h"
+#include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/Module.h"
 #include "llvm/Object/ArchiveWriter.h"
 #include "llvm/Object/COFF.h"
 #include "llvm/Object/COFFModuleDefinition.h"
+#include "llvm/Object/SymbolicFile.h"
 #include "llvm/Object/WindowsMachineFlag.h"
 #include "llvm/Option/Arg.h"
 #include "llvm/Option/ArgList.h"
@@ -156,9 +163,14 @@ static Expected<COFF::MachineTypes> getCOFFFileMachine(MemoryBufferRef MB) {
     return Obj.takeError();
 
   uint16_t Machine = (*Obj)->getMachine();
-  if (Machine != COFF::IMAGE_FILE_MACHINE_I386 &&
+  if (Machine != COFF::IMAGE_FILE_MACHINE_ALPHA &&
+      Machine != COFF::IMAGE_FILE_MACHINE_ALPHA64 &&
+      Machine != COFF::IMAGE_FILE_MACHINE_I386 &&
       Machine != COFF::IMAGE_FILE_MACHINE_AMD64 &&
       Machine != COFF::IMAGE_FILE_MACHINE_R4000 &&
+      Machine != COFF::IMAGE_FILE_MACHINE_RISCV32 &&
+      Machine != COFF::IMAGE_FILE_MACHINE_RISCV64 &&
+      Machine != COFF::IMAGE_FILE_MACHINE_POWERPC &&
       Machine != COFF::IMAGE_FILE_MACHINE_ARMNT && !COFF::isAnyArm64(Machine)) {
     return createStringError(inconvertibleErrorCode(),
                              "unknown machine: " + std::to_string(Machine));
@@ -174,6 +186,17 @@ static Expected<COFF::MachineTypes> getBitcodeFileMachine(MemoryBufferRef MB) {
 
   Triple T(*TripleStr);
   switch (T.getArch()) {
+  case Triple::alpha: {
+    LLVMContext Context;
+    Expected<std::unique_ptr<Module>> M =
+        getLazyBitcodeModule(MB, Context, /*ShouldLazyLoadMetadata=*/true);
+    if (!M)
+      return M.takeError();
+    if (!(*M)->getDataLayoutStr().empty() &&
+        (*M)->getDataLayout().getPointerSizeInBits() == 32)
+      return COFF::IMAGE_FILE_MACHINE_ALPHA;
+    return COFF::IMAGE_FILE_MACHINE_ALPHA64;
+  }
   case Triple::x86:
     return COFF::IMAGE_FILE_MACHINE_I386;
   case Triple::x86_64:
@@ -186,6 +209,12 @@ static Expected<COFF::MachineTypes> getBitcodeFileMachine(MemoryBufferRef MB) {
                                 : COFF::IMAGE_FILE_MACHINE_ARM64;
   case Triple::mipsel:
     return COFF::IMAGE_FILE_MACHINE_R4000;
+  case Triple::riscv32:
+    return COFF::IMAGE_FILE_MACHINE_RISCV32;
+  case Triple::riscv64:
+    return COFF::IMAGE_FILE_MACHINE_RISCV64;
+  case Triple::ppcle:
+    return COFF::IMAGE_FILE_MACHINE_POWERPC;
   default:
     return createStringError(inconvertibleErrorCode(),
                              "unknown arch in target triple: " + *TripleStr);
@@ -301,6 +330,125 @@ static void appendFile(std::vector<NewArchiveMember> &Members,
   Members.emplace_back(MB);
 }
 
+static Error collectDefinedSymbols(MemoryBufferRef MB, LLVMContext &Context,
+                                   StringSet<> &Symbols) {
+  file_magic Magic = identify_magic(MB.getBuffer());
+  if (Magic == file_magic::archive) {
+    Error Err = Error::success();
+    object::Archive Archive(MB, Err);
+    if (Err)
+      return Err;
+
+    for (auto &C : Archive.children(Err)) {
+      Expected<MemoryBufferRef> ChildMB = C.getMemoryBufferRef();
+      if (!ChildMB) {
+        consumeError(std::move(Err));
+        return ChildMB.takeError();
+      }
+      if (Error E = collectDefinedSymbols(*ChildMB, Context, Symbols)) {
+        consumeError(std::move(Err));
+        return E;
+      }
+    }
+    return Err;
+  }
+
+  if (Magic != file_magic::coff_object && Magic != file_magic::bitcode &&
+      Magic != file_magic::coff_import_library)
+    return Error::success();
+
+  Expected<std::unique_ptr<SymbolicFile>> Obj =
+      SymbolicFile::createSymbolicFile(MB, Magic, &Context);
+  if (!Obj)
+    return Obj.takeError();
+
+  for (BasicSymbolRef Sym : (*Obj)->symbols()) {
+    Expected<uint32_t> Flags = Sym.getFlags();
+    if (!Flags)
+      return Flags.takeError();
+    if (!(*Flags & BasicSymbolRef::SF_Global) ||
+        (*Flags & BasicSymbolRef::SF_Undefined))
+      continue;
+
+    SmallString<128> Name;
+    raw_svector_ostream OS(Name);
+    if (Error E = Sym.printName(OS))
+      return E;
+    Symbols.insert(Name);
+  }
+  return Error::success();
+}
+
+static bool isDecoratedExportName(StringRef Name) {
+  return Name.starts_with("@") || Name.starts_with("?") || Name.contains('@');
+}
+
+static StringRef findMangledSymbol(StringRef Name, const StringSet<> &Symbols,
+                                   COFF::MachineTypes Machine) {
+  if (auto It = Symbols.find(Name); It != Symbols.end())
+    return It->getKey();
+
+  auto IsDigits = [](StringRef S) {
+    return !S.empty() && llvm::all_of(S, isDigit);
+  };
+
+  SmallVector<StringRef, 2> Matches;
+  if (Machine == COFF::IMAGE_FILE_MACHINE_I386) {
+    if (!Name.starts_with("_"))
+      return {};
+    StringRef Base = Name.drop_front();
+    std::string StdcallPrefix = (Name + "@").str();
+    std::string FastcallPrefix = ("@" + Base + "@").str();
+    std::string VectorcallPrefix = (Base + "@@").str();
+    std::string CxxPrefix = ("?" + Base + "@@Y").str();
+
+    for (const auto &Entry : Symbols) {
+      StringRef Sym = Entry.getKey();
+      if ((Sym.starts_with(StdcallPrefix) &&
+           IsDigits(Sym.drop_front(StdcallPrefix.size()))) ||
+          (Sym.starts_with(FastcallPrefix) &&
+           IsDigits(Sym.drop_front(FastcallPrefix.size()))) ||
+          (Sym.starts_with(VectorcallPrefix) &&
+           IsDigits(Sym.drop_front(VectorcallPrefix.size()))) ||
+          Sym.starts_with(CxxPrefix))
+        Matches.push_back(Sym);
+    }
+  } else {
+    std::string VectorcallPrefix = (Name + "@@").str();
+    std::string CxxPrefix = ("?" + Name + "@@Y").str();
+    for (const auto &Entry : Symbols) {
+      StringRef Sym = Entry.getKey();
+      if ((Machine == COFF::IMAGE_FILE_MACHINE_AMD64 &&
+           Sym.starts_with(VectorcallPrefix) &&
+           IsDigits(Sym.drop_front(VectorcallPrefix.size()))) ||
+          Sym.starts_with(CxxPrefix))
+        Matches.push_back(Sym);
+    }
+  }
+
+  // Only apply decoration when there is a single unambiguous candidate so
+  // symbol selection never depends on StringSet hash iteration order.
+  if (Matches.size() == 1)
+    return Matches[0];
+  return {};
+}
+
+static void applyExportDecorations(MutableArrayRef<COFFShortExport> Exports,
+                                   const StringSet<> &Symbols,
+                                   COFF::MachineTypes Machine) {
+  if (Symbols.empty())
+    return;
+  for (COFFShortExport &Export : Exports) {
+    if (Export.Data || isDecoratedExportName(Export.Name) ||
+        (!Export.ExtName.empty() && isDecoratedExportName(Export.ExtName)) ||
+        StringRef(Export.Name).contains('.'))
+      continue;
+    if (StringRef Mangled = findMangledSymbol(Export.Name, Symbols, Machine);
+        !Mangled.empty())
+      Export.SymbolName = Mangled.str();
+  }
+}
+
 int llvm::libDriverMain(ArrayRef<const char *> ArgsArr) {
   BumpPtrAllocator Alloc;
   StringSaver Saver(Alloc);
@@ -355,6 +503,8 @@ int llvm::libDriverMain(ArrayRef<const char *> ArgsArr) {
         std::string(" (from '/machine:") + Arg->getValue() + "' flag)";
   }
 
+  std::vector<StringRef> SearchPaths = getSearchPaths(&Args, Saver);
+
   // create an import library
   if (Args.hasArg(OPT_deffile)) {
 
@@ -387,6 +537,25 @@ int llvm::libDriverMain(ArrayRef<const char *> ArgsArr) {
       return 1;
     }
 
+    // Input objects provide decorations omitted from names in the def file.
+    StringSet<> Symbols;
+    LLVMContext Context;
+    for (auto *Arg : Args.filtered(OPT_INPUT)) {
+      std::string Path = findInputFile(Arg->getValue(), SearchPaths);
+      if (Path.empty()) {
+        llvm::errs() << Arg->getValue() << ": no such file or directory\n";
+        return 1;
+      }
+
+      ErrorOr<std::unique_ptr<MemoryBuffer>> MOrErr = MemoryBuffer::getFile(
+          Path, /*IsText=*/false, /*RequiresNullTerminator=*/false);
+      fatalOpenError(errorCodeToError(MOrErr.getError()), Path);
+      fatalOpenError(collectDefinedSymbols((*MOrErr)->getMemBufferRef(), Context,
+                                           Symbols),
+                     Path);
+    }
+    applyExportDecorations(Def->Exports, Symbols, LibMachine);
+
     std::vector<COFFShortExport> NativeExports;
     std::string OutputFile = Def->OutputFile;
 
@@ -410,6 +579,8 @@ int llvm::libDriverMain(ArrayRef<const char *> ArgsArr) {
         return 1;
       }
       NativeExports = std::move(NativeDef->Exports);
+      applyExportDecorations(NativeExports, Symbols,
+                             COFF::IMAGE_FILE_MACHINE_ARM64);
       OutputFile = std::move(NativeDef->OutputFile);
     }
 
@@ -443,8 +614,6 @@ int llvm::libDriverMain(ArrayRef<const char *> ArgsArr) {
     doList(Args);
     return 0;
   }
-
-  std::vector<StringRef> SearchPaths = getSearchPaths(&Args, Saver);
 
   std::vector<std::unique_ptr<MemoryBuffer>> MBs;
   StringSet<> Seen;

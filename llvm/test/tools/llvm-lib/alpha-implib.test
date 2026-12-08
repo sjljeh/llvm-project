@@ -1,0 +1,54 @@
+# RUN: rm -rf %t && split-file %s %t
+
+# RUN: llvm-lib /machine:alpha /def:%t/test.def /out:%t/alpha.lib
+# RUN: llvm-readobj %t/alpha.lib | FileCheck %s --check-prefix=ALPHA
+
+# RUN: llvm-lib /machine:alpha64 /def:%t/test.def /out:%t/alpha64.lib
+# RUN: llvm-readobj %t/alpha64.lib | FileCheck %s --check-prefix=ALPHA64
+
+# RUN: llvm-as %t/taso.ll -o %t/taso.bc
+# RUN: llvm-as %t/axp64.ll -o %t/axp64.bc
+# RUN: llvm-lib /machine:alpha /out:%t/taso.lib %t/taso.bc
+# RUN: llvm-lib /machine:alpha64 /out:%t/axp64.lib %t/axp64.bc
+# RUN: not llvm-lib /machine:alpha64 /out:%t/bad1.lib %t/taso.bc 2>&1 | FileCheck %s --check-prefix=MISMATCH-TASO
+# RUN: not llvm-lib /machine:alpha /out:%t/bad2.lib %t/axp64.bc 2>&1 | FileCheck %s --check-prefix=MISMATCH-AXP64
+
+# ALPHA:      File: test.dll
+# ALPHA-NEXT: Format: COFF-import-file-Alpha
+# ALPHA-NEXT: Type: code
+# ALPHA-NEXT: Name type: name
+# ALPHA-NEXT: Export name: foo
+# ALPHA-NEXT: Symbol: __imp_foo
+# ALPHA-NEXT: Symbol: foo
+
+# ALPHA64:      File: test.dll
+# ALPHA64-NEXT: Format: COFF-import-file-Alpha64
+# ALPHA64-NEXT: Type: code
+# ALPHA64-NEXT: Name type: name
+# ALPHA64-NEXT: Export name: foo
+# ALPHA64-NEXT: Symbol: __imp_foo
+# ALPHA64-NEXT: Symbol: foo
+
+# MISMATCH-TASO: file machine type alpha conflicts with library machine type alpha64
+# MISMATCH-AXP64: file machine type alpha64 conflicts with library machine type alpha
+
+#--- test.def
+LIBRARY test.dll
+EXPORTS
+        foo
+
+#--- taso.ll
+target datalayout = "e-m:w-p:32:32-i64:64-n8:16:32:64-S128"
+target triple = "alpha-pc-windows-msvc"
+
+define void @foo() {
+  ret void
+}
+
+#--- axp64.ll
+target datalayout = "e-m:w-p:64:64-i64:64-n8:16:32:64-S128"
+target triple = "alpha-pc-windows-msvc"
+
+define void @foo() {
+  ret void
+}

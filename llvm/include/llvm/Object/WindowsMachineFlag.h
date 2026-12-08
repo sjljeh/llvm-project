@@ -34,6 +34,9 @@ LLVM_ABI COFF::MachineTypes getMachineType(StringRef S);
 
 template <typename T> Triple::ArchType getMachineArchType(T machine) {
   switch (machine) {
+  case COFF::IMAGE_FILE_MACHINE_ALPHA:
+  case COFF::IMAGE_FILE_MACHINE_ALPHA64:
+    return llvm::Triple::ArchType::alpha;
   case COFF::IMAGE_FILE_MACHINE_I386:
     return llvm::Triple::ArchType::x86;
   case COFF::IMAGE_FILE_MACHINE_AMD64:
@@ -46,6 +49,12 @@ template <typename T> Triple::ArchType getMachineArchType(T machine) {
     return llvm::Triple::ArchType::aarch64;
   case COFF::IMAGE_FILE_MACHINE_R4000:
     return llvm::Triple::ArchType::mipsel;
+  case COFF::IMAGE_FILE_MACHINE_POWERPC:
+    return llvm::Triple::ArchType::ppcle;
+  case COFF::IMAGE_FILE_MACHINE_RISCV32:
+    return llvm::Triple::ArchType::riscv32;
+  case COFF::IMAGE_FILE_MACHINE_RISCV64:
+    return llvm::Triple::ArchType::riscv64;
   default:
     return llvm::Triple::ArchType::UnknownArch;
   }
