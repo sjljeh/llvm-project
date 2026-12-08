@@ -61,180 +61,188 @@ float _m_to_float(__m64);
 #endif
 
 /* Other assorted instruction intrinsics. */
-void __addfsbyte(unsigned long, unsigned char);
-void __addfsdword(unsigned long, unsigned long);
-void __addfsword(unsigned long, unsigned short);
-void __code_seg(const char *);
-void __cpuid(int[4], int);
-void __cpuidex(int[4], int, int);
-__int64 __emul(int, int);
-unsigned __int64 __emulu(unsigned int, unsigned int);
-unsigned int __getcallerseflags(void);
-void __halt(void);
-unsigned char __inbyte(unsigned short);
-void __inbytestring(unsigned short, unsigned char *, unsigned long);
-void __incfsbyte(unsigned long);
-void __incfsdword(unsigned long);
-void __incfsword(unsigned long);
-unsigned long __indword(unsigned short);
-void __indwordstring(unsigned short, unsigned long *, unsigned long);
-void __int2c(void);
-void __invlpg(void *);
-unsigned short __inword(unsigned short);
-void __inwordstring(unsigned short, unsigned short *, unsigned long);
-void __lidt(void *);
-unsigned __int64 __ll_lshift(unsigned __int64, int);
-__int64 __ll_rshift(__int64, int);
-void __movsb(unsigned char *, unsigned char const *, size_t);
-void __movsd(unsigned long *, unsigned long const *, size_t);
-void __movsw(unsigned short *, unsigned short const *, size_t);
-void __nop(void);
-void __nvreg_restore_fence(void);
-void __nvreg_save_fence(void);
-void __outbyte(unsigned short, unsigned char);
-void __outbytestring(unsigned short, unsigned char *, unsigned long);
-void __outdword(unsigned short, unsigned long);
-void __outdwordstring(unsigned short, unsigned long *, unsigned long);
-void __outword(unsigned short, unsigned short);
-void __outwordstring(unsigned short, unsigned short *, unsigned long);
-unsigned __LPTRINT_TYPE__ __readcr0(void);
-unsigned __LPTRINT_TYPE__ __readcr2(void);
-unsigned __LPTRINT_TYPE__ __readcr3(void);
-unsigned __LPTRINT_TYPE__ __readcr4(void);
-unsigned __LPTRINT_TYPE__ __readcr8(void);
-unsigned __IPTRINT_TYPE__ __readdr(unsigned int);
+void __cdecl __addfsbyte(unsigned long, unsigned char);
+void __cdecl __addfsdword(unsigned long, unsigned long);
+void __cdecl __addfsword(unsigned long, unsigned short);
+void __cdecl __code_seg(const char *);
+void __cdecl __cpuid(int[4], int);
+void __cdecl __cpuidex(int[4], int, int);
+__int64 __cdecl __emul(int, int);
+unsigned __int64 __cdecl __emulu(unsigned int, unsigned int);
+unsigned int __cdecl __getcallerseflags(void);
+void __cdecl __halt(void);
+unsigned char __cdecl __inbyte(unsigned short);
+void __cdecl __inbytestring(unsigned short, unsigned char *, unsigned long);
+void __cdecl __incfsbyte(unsigned long);
+void __cdecl __incfsdword(unsigned long);
+void __cdecl __incfsword(unsigned long);
+unsigned long __cdecl __indword(unsigned short);
+void __cdecl __indwordstring(unsigned short, unsigned long *, unsigned long);
+void __cdecl __int2c(void);
+void __cdecl __invlpg(void *);
+unsigned short __cdecl __inword(unsigned short);
+void __cdecl __inwordstring(unsigned short, unsigned short *, unsigned long);
+void __cdecl __lidt(void *);
+unsigned __int64 __cdecl __ll_lshift(unsigned __int64, int);
+__int64 __cdecl __ll_rshift(__int64, int);
+void __cdecl __movsb(unsigned char *, unsigned char const *, size_t);
+void __cdecl __movsd(unsigned long *, unsigned long const *, size_t);
+void __cdecl __movsw(unsigned short *, unsigned short const *, size_t);
+void __cdecl __nop(void);
+void __cdecl __nvreg_restore_fence(void);
+void __cdecl __nvreg_save_fence(void);
+void __cdecl __outbyte(unsigned short, unsigned char);
+void __cdecl __outbytestring(unsigned short, unsigned char *, unsigned long);
+void __cdecl __outdword(unsigned short, unsigned long);
+void __cdecl __outdwordstring(unsigned short, unsigned long *, unsigned long);
+void __cdecl __outword(unsigned short, unsigned short);
+void __cdecl __outwordstring(unsigned short, unsigned short *, unsigned long);
+unsigned __LPTRINT_TYPE__ __cdecl __readcr0(void);
+unsigned __LPTRINT_TYPE__ __cdecl __readcr2(void);
+unsigned __LPTRINT_TYPE__ __cdecl __readcr3(void);
+unsigned __LPTRINT_TYPE__ __cdecl __readcr4(void);
+unsigned __LPTRINT_TYPE__ __cdecl __readcr8(void);
+unsigned __IPTRINT_TYPE__ __cdecl __readdr(unsigned int);
 #ifdef __i386__
-unsigned char __readfsbyte(unsigned long);
-unsigned short __readfsword(unsigned long);
-unsigned long __readfsdword(unsigned long);
-unsigned __int64 __readfsqword(unsigned long);
+unsigned char __cdecl __readfsbyte(unsigned long);
+unsigned short __cdecl __readfsword(unsigned long);
+unsigned long __cdecl __readfsdword(unsigned long);
+unsigned __int64 __cdecl __readfsqword(unsigned long);
 #endif
-unsigned __int64 __readmsr(unsigned long);
-unsigned __int64 __readpmc(unsigned long);
-unsigned long __segmentlimit(unsigned long);
-void __sidt(void *);
-void __stosb(unsigned char *, unsigned char, size_t);
-void __stosd(unsigned long *, unsigned long, size_t);
-void __stosw(unsigned short *, unsigned short, size_t);
-void __svm_clgi(void);
-void __svm_invlpga(void *, int);
-void __svm_skinit(int);
-void __svm_stgi(void);
-void __svm_vmload(size_t);
-void __svm_vmrun(size_t);
-void __svm_vmsave(size_t);
-void __ud2(void);
-unsigned __int64 __ull_rshift(unsigned __int64, int);
-void __vmx_off(void);
-void __vmx_vmptrst(unsigned __int64 *);
-void __wbinvd(void);
-void __writecr0(unsigned __IPTRINT_TYPE__);
-void __writecr2(unsigned __IPTRINT_TYPE__);
-void __writecr3(unsigned __IPTRINT_TYPE__);
-void __writecr4(unsigned __IPTRINT_TYPE__);
-void __writecr8(unsigned __IPTRINT_TYPE__);
-void __writedr(unsigned int, unsigned __IPTRINT_TYPE__);
-void __writefsbyte(unsigned long, unsigned char);
-void __writefsdword(unsigned long, unsigned long);
-void __writefsqword(unsigned long, unsigned __int64);
-void __writefsword(unsigned long, unsigned short);
-void __writemsr(unsigned long, unsigned __int64);
-void *_AddressOfReturnAddress(void);
-unsigned char _bittest(long const *, long);
-unsigned char _bittestandcomplement(long *, long);
-unsigned char _bittestandreset(long *, long);
-unsigned char _bittestandset(long *, long);
+unsigned __int64 __cdecl __readmsr(unsigned long);
+unsigned __int64 __cdecl __readpmc(unsigned long);
+unsigned long __cdecl __segmentlimit(unsigned long);
+void __cdecl __sidt(void *);
+void __cdecl __stosb(unsigned char *, unsigned char, size_t);
+void __cdecl __stosd(unsigned long *, unsigned long, size_t);
+void __cdecl __stosw(unsigned short *, unsigned short, size_t);
+void __cdecl __svm_clgi(void);
+void __cdecl __svm_invlpga(void *, int);
+void __cdecl __svm_skinit(int);
+void __cdecl __svm_stgi(void);
+void __cdecl __svm_vmload(size_t);
+void __cdecl __svm_vmrun(size_t);
+void __cdecl __svm_vmsave(size_t);
+void __cdecl __ud2(void);
+unsigned __int64 __cdecl __ull_rshift(unsigned __int64, int);
+void __cdecl __vmx_off(void);
+void __cdecl __vmx_vmptrst(unsigned __int64 *);
+void __cdecl __wbinvd(void);
+void __cdecl __writecr0(unsigned __IPTRINT_TYPE__);
+void __cdecl __writecr2(unsigned __IPTRINT_TYPE__);
+void __cdecl __writecr3(unsigned __IPTRINT_TYPE__);
+void __cdecl __writecr4(unsigned __IPTRINT_TYPE__);
+void __cdecl __writecr8(unsigned __IPTRINT_TYPE__);
+void __cdecl __writedr(unsigned int, unsigned __IPTRINT_TYPE__);
+void __cdecl __writefsbyte(unsigned long, unsigned char);
+void __cdecl __writefsdword(unsigned long, unsigned long);
+void __cdecl __writefsqword(unsigned long, unsigned __int64);
+void __cdecl __writefsword(unsigned long, unsigned short);
+void __cdecl __writemsr(unsigned long, unsigned __int64);
+void *__cdecl _AddressOfReturnAddress(void);
+unsigned char __cdecl _bittest(long const *, long);
+unsigned char __cdecl _bittestandcomplement(long *, long);
+unsigned char __cdecl _bittestandreset(long *, long);
+unsigned char __cdecl _bittestandset(long *, long);
 void __cdecl _disable(void);
 void __cdecl _enable(void);
-long _InterlockedAddLargeStatistic(__int64 volatile *_Addend, long _Value);
-unsigned char _interlockedbittestandreset(long volatile *, long);
-unsigned char _interlockedbittestandset(long volatile *, long);
-void *_InterlockedCompareExchangePointer_HLEAcquire(void *volatile *, void *,
-                                                    void *);
-void *_InterlockedCompareExchangePointer_HLERelease(void *volatile *, void *,
-                                                    void *);
-long _InterlockedExchangeAdd_HLEAcquire(long volatile *, long);
-long _InterlockedExchangeAdd_HLERelease(long volatile *, long);
-__int64 _InterlockedExchangeAdd64_HLEAcquire(__int64 volatile *, __int64);
-__int64 _InterlockedExchangeAdd64_HLERelease(__int64 volatile *, __int64);
-void _ReadBarrier(void);
-unsigned int _rorx_u32(unsigned int, const unsigned int);
-int _sarx_i32(int, unsigned int);
+#ifdef __i386__
+long __cdecl _InterlockedAddLargeStatistic(__int64 volatile *_Addend,
+                                           long _Value);
+#endif
+unsigned char __cdecl _interlockedbittestandreset(long volatile *, long);
+unsigned char __cdecl _interlockedbittestandset(long volatile *, long);
+void *__cdecl _InterlockedCompareExchangePointer_HLEAcquire(void *volatile *,
+                                                            void *, void *);
+void *__cdecl _InterlockedCompareExchangePointer_HLERelease(void *volatile *,
+                                                            void *, void *);
+long __cdecl _InterlockedExchangeAdd_HLEAcquire(long volatile *, long);
+long __cdecl _InterlockedExchangeAdd_HLERelease(long volatile *, long);
+__int64 __cdecl _InterlockedExchangeAdd64_HLEAcquire(__int64 volatile *,
+                                                     __int64);
+__int64 __cdecl _InterlockedExchangeAdd64_HLERelease(__int64 volatile *,
+                                                     __int64);
+void __cdecl _ReadBarrier(void);
+unsigned int __cdecl _rorx_u32(unsigned int, const unsigned int);
+int __cdecl _sarx_i32(int, unsigned int);
 #if __STDC_HOSTED__
 int __cdecl _setjmp(jmp_buf);
 #endif
-unsigned int _shlx_u32(unsigned int, unsigned int);
-unsigned int _shrx_u32(unsigned int, unsigned int);
-void _Store_HLERelease(long volatile *, long);
-void _Store64_HLERelease(__int64 volatile *, __int64);
-void _StorePointer_HLERelease(void *volatile *, void *);
-void _WriteBarrier(void);
+unsigned int __cdecl _shlx_u32(unsigned int, unsigned int);
+unsigned int __cdecl _shrx_u32(unsigned int, unsigned int);
+void __cdecl _Store_HLERelease(long volatile *, long);
+void __cdecl _Store64_HLERelease(__int64 volatile *, __int64);
+void __cdecl _StorePointer_HLERelease(void *volatile *, void *);
+void __cdecl _WriteBarrier(void);
 
 /* These additional intrinsics are turned on in x64/amd64/x86_64 mode. */
 #if defined(__x86_64__) && !defined(__arm64ec__)
-void __addgsbyte(unsigned long, unsigned char);
-void __addgsdword(unsigned long, unsigned long);
-void __addgsqword(unsigned long, unsigned __int64);
-void __addgsword(unsigned long, unsigned short);
-void __faststorefence(void);
-void __incgsbyte(unsigned long);
-void __incgsdword(unsigned long);
-void __incgsqword(unsigned long);
-void __incgsword(unsigned long);
-void __movsq(unsigned long long *, unsigned long long const *, size_t);
-unsigned char __readgsbyte(unsigned long);
-unsigned long __readgsdword(unsigned long);
-unsigned __int64 __readgsqword(unsigned long);
-unsigned short __readgsword(unsigned long);
-void __stosq(unsigned __int64 *, unsigned __int64, size_t);
-unsigned char __vmx_on(unsigned __int64 *);
-unsigned char __vmx_vmclear(unsigned __int64 *);
-unsigned char __vmx_vmlaunch(void);
-unsigned char __vmx_vmptrld(unsigned __int64 *);
-unsigned char __vmx_vmread(size_t, size_t *);
-unsigned char __vmx_vmresume(void);
-unsigned char __vmx_vmwrite(size_t, size_t);
-void __writegsbyte(unsigned long, unsigned char);
-void __writegsdword(unsigned long, unsigned long);
-void __writegsqword(unsigned long, unsigned __int64);
-void __writegsword(unsigned long, unsigned short);
-unsigned char _bittest64(__int64 const *, __int64);
-unsigned char _bittestandcomplement64(__int64 *, __int64);
-unsigned char _bittestandreset64(__int64 *, __int64);
-unsigned char _bittestandset64(__int64 *, __int64);
-long _InterlockedAnd_np(long volatile *_Value, long _Mask);
-short _InterlockedAnd16_np(short volatile *_Value, short _Mask);
-__int64 _InterlockedAnd64_np(__int64 volatile *_Value, __int64 _Mask);
-char _InterlockedAnd8_np(char volatile *_Value, char _Mask);
-unsigned char _interlockedbittestandreset64(__int64 volatile *, __int64);
-unsigned char _interlockedbittestandset64(__int64 volatile *, __int64);
-long _InterlockedCompareExchange_np(long volatile *_Destination, long _Exchange,
-                                    long _Comparand);
-unsigned char _InterlockedCompareExchange128_np(__int64 volatile *_Destination,
-                                                __int64 _ExchangeHigh,
-                                                __int64 _ExchangeLow,
-                                                __int64 *_ComparandResult);
-short _InterlockedCompareExchange16_np(short volatile *_Destination,
-                                       short _Exchange, short _Comparand);
-__int64 _InterlockedCompareExchange64_np(__int64 volatile *_Destination,
-                                         __int64 _Exchange, __int64 _Comparand);
-void *_InterlockedCompareExchangePointer_np(void *volatile *_Destination,
-                                            void *_Exchange, void *_Comparand);
-long _InterlockedOr_np(long volatile *_Value, long _Mask);
-short _InterlockedOr16_np(short volatile *_Value, short _Mask);
-__int64 _InterlockedOr64_np(__int64 volatile *_Value, __int64 _Mask);
-char _InterlockedOr8_np(char volatile *_Value, char _Mask);
-long _InterlockedXor_np(long volatile *_Value, long _Mask);
-short _InterlockedXor16_np(short volatile *_Value, short _Mask);
-__int64 _InterlockedXor64_np(__int64 volatile *_Value, __int64 _Mask);
-char _InterlockedXor8_np(char volatile *_Value, char _Mask);
-unsigned __int64 _rorx_u64(unsigned __int64, const unsigned int);
-__int64 _sarx_i64(__int64, unsigned int);
-unsigned __int64 _shlx_u64(unsigned __int64, unsigned int);
-unsigned __int64 _shrx_u64(unsigned __int64, unsigned int);
-__int64 __mulh(__int64, __int64);
-unsigned __int64 __umulh(unsigned __int64, unsigned __int64);
-__int64 _mul128(__int64, __int64, __int64 *);
+void __cdecl __addgsbyte(unsigned long, unsigned char);
+void __cdecl __addgsdword(unsigned long, unsigned long);
+void __cdecl __addgsqword(unsigned long, unsigned __int64);
+void __cdecl __addgsword(unsigned long, unsigned short);
+void __cdecl __faststorefence(void);
+void __cdecl __incgsbyte(unsigned long);
+void __cdecl __incgsdword(unsigned long);
+void __cdecl __incgsqword(unsigned long);
+void __cdecl __incgsword(unsigned long);
+void __cdecl __movsq(unsigned long long *, unsigned long long const *, size_t);
+unsigned char __cdecl __readgsbyte(unsigned long);
+unsigned long __cdecl __readgsdword(unsigned long);
+unsigned __int64 __cdecl __readgsqword(unsigned long);
+unsigned short __cdecl __readgsword(unsigned long);
+void __cdecl __stosq(unsigned __int64 *, unsigned __int64, size_t);
+unsigned char __cdecl __vmx_on(unsigned __int64 *);
+unsigned char __cdecl __vmx_vmclear(unsigned __int64 *);
+unsigned char __cdecl __vmx_vmlaunch(void);
+unsigned char __cdecl __vmx_vmptrld(unsigned __int64 *);
+unsigned char __cdecl __vmx_vmread(size_t, size_t *);
+unsigned char __cdecl __vmx_vmresume(void);
+unsigned char __cdecl __vmx_vmwrite(size_t, size_t);
+void __cdecl __writegsbyte(unsigned long, unsigned char);
+void __cdecl __writegsdword(unsigned long, unsigned long);
+void __cdecl __writegsqword(unsigned long, unsigned __int64);
+void __cdecl __writegsword(unsigned long, unsigned short);
+unsigned char __cdecl _bittest64(__int64 const *, __int64);
+unsigned char __cdecl _bittestandcomplement64(__int64 *, __int64);
+unsigned char __cdecl _bittestandreset64(__int64 *, __int64);
+unsigned char __cdecl _bittestandset64(__int64 *, __int64);
+long __cdecl _InterlockedAnd_np(long volatile *_Value, long _Mask);
+short __cdecl _InterlockedAnd16_np(short volatile *_Value, short _Mask);
+__int64 __cdecl _InterlockedAnd64_np(__int64 volatile *_Value, __int64 _Mask);
+char __cdecl _InterlockedAnd8_np(char volatile *_Value, char _Mask);
+unsigned char __cdecl _interlockedbittestandreset64(__int64 volatile *,
+                                                    __int64);
+unsigned char __cdecl _interlockedbittestandset64(__int64 volatile *, __int64);
+long __cdecl _InterlockedCompareExchange_np(long volatile *_Destination,
+                                            long _Exchange, long _Comparand);
+unsigned char __cdecl _InterlockedCompareExchange128_np(
+    __int64 volatile *_Destination, __int64 _ExchangeHigh, __int64 _ExchangeLow,
+    __int64 *_ComparandResult);
+short __cdecl _InterlockedCompareExchange16_np(short volatile *_Destination,
+                                               short _Exchange,
+                                               short _Comparand);
+__int64 __cdecl _InterlockedCompareExchange64_np(__int64 volatile *_Destination,
+                                                 __int64 _Exchange,
+                                                 __int64 _Comparand);
+void *__cdecl _InterlockedCompareExchangePointer_np(void *volatile *_Destination,
+                                                    void *_Exchange,
+                                                    void *_Comparand);
+long __cdecl _InterlockedOr_np(long volatile *_Value, long _Mask);
+short __cdecl _InterlockedOr16_np(short volatile *_Value, short _Mask);
+__int64 __cdecl _InterlockedOr64_np(__int64 volatile *_Value, __int64 _Mask);
+char __cdecl _InterlockedOr8_np(char volatile *_Value, char _Mask);
+long __cdecl _InterlockedXor_np(long volatile *_Value, long _Mask);
+short __cdecl _InterlockedXor16_np(short volatile *_Value, short _Mask);
+__int64 __cdecl _InterlockedXor64_np(__int64 volatile *_Value, __int64 _Mask);
+char __cdecl _InterlockedXor8_np(char volatile *_Value, char _Mask);
+unsigned __int64 __cdecl _rorx_u64(unsigned __int64, const unsigned int);
+__int64 __cdecl _sarx_i64(__int64, unsigned int);
+unsigned __int64 __cdecl _shlx_u64(unsigned __int64, unsigned int);
+unsigned __int64 __cdecl _shrx_u64(unsigned __int64, unsigned int);
+__int64 __cdecl __mulh(__int64, __int64);
+unsigned __int64 __cdecl __umulh(unsigned __int64, unsigned __int64);
+__int64 __cdecl _mul128(__int64, __int64, __int64 *);
 
 #endif /* __x86_64__ */
 
@@ -243,6 +251,7 @@ __int64 _mul128(__int64, __int64, __int64 *);
 \*----------------------------------------------------------------------------*/
 
 #if defined(__i386__) || (defined(__x86_64__) && !defined(__arm64ec__))
+#if !defined(_MSC_VER) || !__has_builtin(__movsb)
 static __inline__ void __DEFAULT_FN_ATTRS __movsb(unsigned char *__dst,
                                                   unsigned char const *__src,
                                                   size_t __n) {
@@ -311,7 +320,9 @@ static __inline__ void __DEFAULT_FN_ATTRS __stosw(unsigned short *__dst,
                        : "memory");
 }
 #endif
+#endif
 #if defined(__x86_64__) && !defined(__arm64ec__)
+#if !defined(_MSC_VER) || !__has_builtin(__movsq)
 static __inline__ void __DEFAULT_FN_ATTRS __movsq(
     unsigned long long *__dst, unsigned long long const *__src, size_t __n) {
   __asm__ __volatile__("rep movsq"
@@ -326,15 +337,19 @@ static __inline__ void __DEFAULT_FN_ATTRS __stosq(unsigned __int64 *__dst,
                        : "memory");
 }
 #endif
+#endif
 
 /*----------------------------------------------------------------------------*\
 |* Misc
 \*----------------------------------------------------------------------------*/
 #if defined(__i386__) || (defined(__x86_64__) && !defined(__arm64ec__))
+#if !defined(_MSC_VER) || !__has_builtin(__halt)
 static __inline__ void __DEFAULT_FN_ATTRS __halt(void) {
   __asm__ volatile("hlt");
 }
+#endif
 
+#if !defined(_MSC_VER) || !__has_builtin(__inbyte)
 static __inline__ unsigned char __inbyte(unsigned short port) {
   unsigned char ret;
   __asm__ __volatile__("inb %w1, %b0" : "=a"(ret) : "Nd"(port));
@@ -365,8 +380,10 @@ static __inline__ void __outdword(unsigned short port, unsigned long data) {
   __asm__ __volatile__("outl %k0, %w1" : : "a"(data), "Nd"(port));
 }
 #endif
+#endif
 
-#if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__)
+#if (defined(__i386__) || defined(__x86_64__) || defined(__aarch64__)) &&      \
+    (!defined(_MSC_VER) || !__has_builtin(__nop))
 static __inline__ void __DEFAULT_FN_ATTRS __nop(void) {
   __asm__ volatile("nop");
 }
@@ -474,6 +491,7 @@ void __cdecl __prefetch2(const void *, unsigned char);
 |* Privileged intrinsics
 \*----------------------------------------------------------------------------*/
 #if defined(__i386__) || (defined(__x86_64__) && !defined(__arm64ec__))
+#if !defined(_MSC_VER) || !__has_builtin(__readmsr)
 static __inline__ unsigned __int64 __DEFAULT_FN_ATTRS
 __readmsr(unsigned long __register) {
   // Loads the contents of a 64-bit model specific register (MSR) specified in
@@ -502,6 +520,7 @@ static __inline__ void __DEFAULT_FN_ATTRS
 __writecr3(unsigned __IPTRINT_TYPE__ __cr3_val) {
   __asm__ ("mov {%0, %%cr3|cr3, %0}" : : "r"(__cr3_val) : "memory");
 }
+#endif
 #endif
 
 #ifdef __cplusplus
