@@ -1,0 +1,63 @@
+# REQUIRES: aarch64-registered-target
+# The program name selects armasm (Thumb-2) or armasm64 (AArch64), and
+# -machine overrides it.
+
+# RUN: rm -rf %t && split-file %s %t
+# RUN: llvm-armasm -help | FileCheck %s --check-prefix=HELP
+# RUN: llvm-armasm64 -help | FileCheck %s --check-prefix=HELP64
+# RUN: llvm-armasm -machine ARM64 %t/aarch64.asm %t/aarch64.obj
+# RUN: llvm-readobj --file-headers %t/aarch64.obj | FileCheck %s --check-prefix=ARM64
+# RUN: llvm-armasm -machine ARM64EC -g %t/aarch64.asm %t/arm64ec.obj
+# RUN: llvm-readobj --file-headers --codeview %t/arm64ec.obj | FileCheck %s --check-prefix=ARM64EC
+# RUN: llvm-armasm -machine ARM %t/thumb.asm %t/armnt.obj
+# RUN: llvm-readobj --file-headers %t/armnt.obj | FileCheck %s --check-prefix=ARMNT
+# RUN: llvm-armasm -machine THUMB %t/thumb.asm %t/thumb.obj
+# RUN: llvm-readobj --file-headers %t/thumb.obj | FileCheck %s --check-prefix=THUMB
+# RUN: llvm-armasm -machine ARMCE %t/thumb.asm %t/armce.obj
+# RUN: llvm-readobj --file-headers %t/armce.obj | FileCheck %s --check-prefix=ARMCE
+# RUN: not llvm-armasm -32 %t/thumb.asm %t/arm.obj 2>&1 | FileCheck %s --check-prefix=ARM-MODE
+# RUN: not llvm-armasm64 -32 %t/aarch64.asm %t/arm64-32.obj 2>&1 | FileCheck %s --check-prefix=ARM32-ONLY
+# RUN: not llvm-armasm64 -oldit %t/aarch64.asm %t/arm64-oldit.obj 2>&1 | FileCheck %s --check-prefix=ARM32-ONLY
+# RUN: not llvm-armasm64 -funcOverride:foo %t/aarch64.asm %t/arm64-fo.obj 2>&1 | FileCheck %s --check-prefix=FUNCOVERRIDE
+# RUN: not llvm-armasm %t/code32.asm %t/code32.obj 2>&1 | FileCheck %s --check-prefix=CODE32
+# RUN: not llvm-armasm -machine X86 %t/thumb.asm %t/x86.obj 2>&1 | FileCheck %s --check-prefix=MACHINE
+# RUN: llvm-armasm %t/rn64.asm %t/rn32.obj
+# RUN: not llvm-armasm64 %t/rn64.asm %t/rn64.obj 2>&1 | FileCheck %s --check-prefix=RN64
+
+# HELP: OVERVIEW: LLVM ARMASM Assembler
+# HELP: USAGE: llvm-armasm{{(.exe)?}} [options] sourcefile [objectfile]
+# HELP: -oldit
+# HELP64: OVERVIEW: LLVM ARMASM64 Assembler
+# HELP64-NOT: -oldit
+# ARM64: Machine: IMAGE_FILE_MACHINE_ARM64 (0xAA64)
+# ARM64EC: Machine: IMAGE_FILE_MACHINE_ARM64EC (0xA641)
+# ARM64EC: Machine: ARM64EC (0xF8)
+# ARMNT: Machine: IMAGE_FILE_MACHINE_ARMNT (0x1C4)
+# THUMB: Machine: IMAGE_FILE_MACHINE_THUMB (0x1C2)
+# ARMCE: Machine: IMAGE_FILE_MACHINE_ARM (0x1C0)
+# ARM-MODE: error: -32 (ARM instruction set) is not supported
+# ARM32-ONLY: is only supported for 32-bit ARM assembly
+# FUNCOVERRIDE: (function overriding) is not supported
+# CODE32: code32.asm(2) : error: ARM instructions are not supported; only Thumb-2 code can be assembled for Windows on ARM
+# MACHINE: error: invalid machine type 'X86'
+# RN64: rn64.asm(1) : error A2034: unknown opcode: RN
+
+#--- aarch64.asm
+        AREA |.text|, CODE, READONLY
+        ret
+        END
+#--- thumb.asm
+        AREA |.text|, CODE, READONLY
+        THUMB
+        PRESERVE8
+        bx lr
+        END
+#--- code32.asm
+        AREA |.text|, CODE, READONLY
+        CODE32
+        END
+#--- rn64.asm
+alias   RN r1
+        AREA |.text|, CODE, READONLY
+        mov alias, #1
+        END
