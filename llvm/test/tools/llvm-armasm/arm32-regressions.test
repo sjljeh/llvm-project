@@ -1,0 +1,56 @@
+# RUN: rm -rf %t && split-file %s %t
+# RUN: llvm-armasm -oldit %t/oldit.asm %t/oldit.obj
+# RUN: llvm-objdump -d %t/oldit.obj | FileCheck %s --check-prefix=OLDIT
+# RUN: llvm-armasm %t/features.asm %t/features.obj
+# RUN: llvm-objdump -s -d --mattr=+hwdiv %t/features.obj | FileCheck %s --check-prefix=FEAT
+
+# OLDIT-LABEL: Disassembly of section .text:
+# OLDIT:      it eq
+# OLDIT-NEXT: moveq r0, #0x1
+# OLDIT-LABEL: <lbl>:
+# OLDIT:      mov{{(\.w)?}} r1, #0x2
+# OLDIT:      it ne
+# OLDIT-NEXT: movne r2, #0x3
+
+# FEAT:      Contents of section .pad:
+# FEAT-NEXT: 0000 010000bf
+# FEAT-LABEL: Disassembly of section .text:
+# FEAT:      vpush {d8, d9}
+# FEAT:      sdiv r0, r1, r2
+# FEAT:      vpop {d8, d9}
+# FEAT:      ldr r0, [r4, #0x4]
+# FEAT:      it{{.*}} eq
+# FEAT:      movw{{.*}} r0, #0x5678
+# FEAT:      movt{{.*}} r0, #0x1234
+# FEAT:      adr{{(\.w)?}} r0, {{.*}}
+
+#--- oldit.asm
+        AREA |.text|, CODE, READONLY
+        moveq r0, #1
+lbl     mov r1, #2
+        movne r2, #3
+        END
+
+#--- features.asm
+        AREA |.pad|, CODE, READONLY, ALIGN=1
+        DCB 1
+        THUMB
+        nop
+
+        AREA |.text|, CODE, READONLY, CODEALIGN, ALIGN=3
+        vpush {d8-d9}
+        sdiv r0, r1, r2
+        vpop {d8-d9}
+
+        MAP 4, r4
+myfld   FIELD 4
+        ldr r0, myfld
+
+        ALIGN 8
+        nop
+        ALIGN 8
+        mov32eq r0, #0x12345678
+        adr r0, %f1
+        nop
+1       bx lr
+        END
