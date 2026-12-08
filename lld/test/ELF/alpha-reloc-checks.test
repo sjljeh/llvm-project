@@ -1,0 +1,191 @@
+# RUN: split-file %s %t
+
+## R_ALPHA_GPDISP must validate that addend is positive, 4-byte aligned, and
+## refers to an in-bounds instruction within the section.
+# RUN: yaml2obj %t/gpdisp-oob.yaml -o %t/gpdisp-oob.o
+# RUN: not ld.lld -e _start -o /dev/null %t/gpdisp-oob.o 2>&1 | FileCheck %s --check-prefix=GPDISP-OOB
+# RUN: yaml2obj %t/gpdisp-misaligned.yaml -o %t/gpdisp-misaligned.o
+# RUN: not ld.lld -e _start -o /dev/null %t/gpdisp-misaligned.o 2>&1 | FileCheck %s --check-prefix=GPDISP-ALIGN
+# RUN: yaml2obj %t/gpdisp-neg.yaml -o %t/gpdisp-neg.o
+# RUN: not ld.lld -e _start -o /dev/null %t/gpdisp-neg.o 2>&1 | FileCheck %s --check-prefix=GPDISP-NEG
+
+## R_ALPHA_DTPMOD64 must write module ID 1 in executables (not the symbol VA)
+## and emit dynamic R_ALPHA_DTPMOD64 relocations in shared objects.
+# RUN: yaml2obj %t/dtpmod.yaml -o %t/dtpmod.o
+# RUN: ld.lld -o %t/dtpmod.exe %t/dtpmod.o
+# RUN: llvm-readobj --relocations --hex-dump=.data %t/dtpmod.exe | FileCheck %s --check-prefix=DTPMOD-EXE
+# RUN: ld.lld -shared -o %t/dtpmod.so %t/dtpmod.o
+# RUN: llvm-readobj --relocations %t/dtpmod.so | FileCheck %s --check-prefix=DTPMOD-SO
+
+## EM_ALPHA_STD with ELFOSABI_NETBSD defaults to __start entry point.
+# RUN: yaml2obj %t/nbsd-std.yaml -o %t/nbsd-std.o
+# RUN: ld.lld --fatal-warnings -o %t/nbsd-std.exe %t/nbsd-std.o
+# RUN: llvm-readobj --file-headers --symbols %t/nbsd-std.exe | FileCheck %s --check-prefix=NBSD-STD
+
+# GPDISP-OOB: error: {{.*}}R_ALPHA_GPDISP addend (256) is out of range or misaligned
+# GPDISP-ALIGN: error: {{.*}}R_ALPHA_GPDISP addend (2) is out of range or misaligned
+# GPDISP-NEG: error: {{.*}}R_ALPHA_GPDISP addend (-4) is out of range or misaligned
+
+# DTPMOD-EXE: Relocations [
+# DTPMOD-EXE-NEXT: ]
+# DTPMOD-EXE: Hex dump of section '.data':
+# DTPMOD-EXE-NEXT: 0x{{[0-9a-f]+}} 01000000 00000000 01000000 00000000
+
+# DTPMOD-SO:      Section ({{.*}}) .rela.dyn {
+# DTPMOD-SO-NEXT:   0x{{[0-9A-Fa-f]+}} R_ALPHA_DTPMOD64 - 0x0
+# DTPMOD-SO-NEXT:   0x{{[0-9A-Fa-f]+}} R_ALPHA_DTPMOD64 tls 0x0
+# DTPMOD-SO-NEXT: }
+
+# NBSD-STD: Machine: EM_ALPHA_STD (0x29)
+# NBSD-STD: Entry: 0x[[#%X,ENTRY:]]
+# NBSD-STD: Name: __start
+# NBSD-STD-NEXT: Value: 0x[[#%X,ENTRY]]
+
+#--- gpdisp-oob.yaml
+--- !ELF
+FileHeader:
+  Class:   ELFCLASS64
+  Data:    ELFDATA2LSB
+  Type:    ET_REL
+  Machine: EM_ALPHA
+Sections:
+  - Name:    .text
+    Type:    SHT_PROGBITS
+    Flags:   [ SHF_ALLOC, SHF_EXECINSTR ]
+    Content: '0000bb270000bd23'
+  - Name:    .rela.text
+    Type:    SHT_RELA
+    Link:    .symtab
+    Info:    .text
+    Relocations:
+      - Offset: 0x0
+        Type:   0x6
+        Addend: 0x100
+Symbols:
+  - Name:    _start
+    Section: .text
+    Binding: STB_GLOBAL
+
+#--- gpdisp-misaligned.yaml
+--- !ELF
+FileHeader:
+  Class:   ELFCLASS64
+  Data:    ELFDATA2LSB
+  Type:    ET_REL
+  Machine: EM_ALPHA
+Sections:
+  - Name:    .text
+    Type:    SHT_PROGBITS
+    Flags:   [ SHF_ALLOC, SHF_EXECINSTR ]
+    Content: '0000bb270000bd23'
+  - Name:    .rela.text
+    Type:    SHT_RELA
+    Link:    .symtab
+    Info:    .text
+    Relocations:
+      - Offset: 0x0
+        Type:   0x6
+        Addend: 2
+Symbols:
+  - Name:    _start
+    Section: .text
+    Binding: STB_GLOBAL
+
+#--- gpdisp-neg.yaml
+--- !ELF
+FileHeader:
+  Class:   ELFCLASS64
+  Data:    ELFDATA2LSB
+  Type:    ET_REL
+  Machine: EM_ALPHA
+Sections:
+  - Name:    .text
+    Type:    SHT_PROGBITS
+    Flags:   [ SHF_ALLOC, SHF_EXECINSTR ]
+    Content: '0000bb270000bd23'
+  - Name:    .rela.text
+    Type:    SHT_RELA
+    Link:    .symtab
+    Info:    .text
+    Relocations:
+      - Offset: 0x4
+        Type:   0x6
+        Addend: -4
+Symbols:
+  - Name:    _start
+    Section: .text
+    Binding: STB_GLOBAL
+
+#--- dtpmod.yaml
+--- !ELF
+FileHeader:
+  Class:   ELFCLASS64
+  Data:    ELFDATA2LSB
+  Type:    ET_REL
+  Machine: EM_ALPHA
+Sections:
+  - Name:    .text
+    Type:    SHT_PROGBITS
+    Flags:   [ SHF_ALLOC, SHF_EXECINSTR ]
+    Content: '0180fa6b'
+  - Name:    .tdata
+    Type:    SHT_PROGBITS
+    Flags:   [ SHF_ALLOC, SHF_WRITE, SHF_TLS ]
+    AddressAlign: 8
+    Content: '11000000000000002200000000000000'
+  - Name:    .data
+    Type:    SHT_PROGBITS
+    Flags:   [ SHF_ALLOC, SHF_WRITE ]
+    AddressAlign: 8
+    Content: '00000000000000000000000000000000'
+  - Name:    .rela.data
+    Type:    SHT_RELA
+    Link:    .symtab
+    Info:    .data
+    Relocations:
+      - Offset: 0x0
+        Symbol: ltls
+        Type:   0x1f
+      - Offset: 0x8
+        Symbol: tls
+        Type:   0x1f
+Symbols:
+  - Name:    ltls
+    Type:    STT_TLS
+    Section: .tdata
+    Value:   0x0
+    Size:    8
+    Binding: STB_LOCAL
+  - Name:    _start
+    Type:    STT_FUNC
+    Section: .text
+    Value:   0x0
+    Size:    4
+    Binding: STB_GLOBAL
+  - Name:    tls
+    Type:    STT_TLS
+    Section: .tdata
+    Value:   0x8
+    Size:    8
+    Binding: STB_GLOBAL
+
+#--- nbsd-std.yaml
+--- !ELF
+FileHeader:
+  Class:   ELFCLASS64
+  Data:    ELFDATA2LSB
+  OSABI:   ELFOSABI_NETBSD
+  Type:    ET_REL
+  Machine: EM_ALPHA_STD
+Sections:
+  - Name:    .text
+    Type:    SHT_PROGBITS
+    Flags:   [ SHF_ALLOC, SHF_EXECINSTR ]
+    Content: '0180fa6b0180fa6b'
+Symbols:
+  - Name:    __start
+    Type:    STT_FUNC
+    Section: .text
+    Value:   0x4
+    Size:    4
+    Binding: STB_GLOBAL
