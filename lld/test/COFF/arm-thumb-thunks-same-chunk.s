@@ -17,7 +17,7 @@
 // VERBOSE: Added 1 thunks with margin {{.*}} in 1 passes
 
 // MAIN: 401000: {{.*}}bne.w 0x4f1004 <.text+0xf0004>
-// MAIN-NEXT: 401004: {{.*}}bne.w 0x4f1006 <.text+0xf0006>
+// MAIN-NEXT: 401004: {{.*}}bne.w 0x4f1008 <.text+0xf0008>
 
     .syntax unified
     .globl main

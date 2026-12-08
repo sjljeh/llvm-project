@@ -168,6 +168,10 @@ public:
   // Returns a Symbol object for the symbolIndex'th symbol in the
   // underlying object file.
   Symbol *getSymbol(uint32_t symbolIndex) {
+    // MIPS, PowerPC and Alpha PAIR relocations store an addend, not a symbol
+    // index, in this field.
+    if (symbolIndex >= symbols.size())
+      return nullptr;
     return symbols[symbolIndex];
   }
 
@@ -189,6 +193,10 @@ public:
   // indicate if an object was compiled with certain security features enabled
   // like stack guard, safeseh, /guard:cf, or other things.
   uint32_t feat00Flags = 0;
+
+  // True if the object defines @unwind.00: its Alpha, MIPS or PowerPC .pdata
+  // holds 8-byte NTUW entries rather than 20-byte NT 4.0 ones.
+  bool usesNTUW = false;
 
   // True if this object file is compatible with SEH.  COFF-specific and
   // x86-only. COFF spec 5.10.1. The .sxdata section.
@@ -325,6 +333,13 @@ private:
   // (Because section number is 1-based, the first slot is always a
   // null pointer.) This vector is only valid during initialization.
   std::vector<SectionChunk *> sparseChunks;
+
+public:
+  // COMDAT sections dropped for another copy of the COMDAT (link.exe still
+  // aligns their groups).
+  std::vector<const llvm::object::coff_section *> discardedComdats;
+
+private:
 
   DWARFCache *dwarf = nullptr;
 };

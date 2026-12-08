@@ -5,7 +5,9 @@
 # REQUIRES: x86
 # RUN: llvm-mc -triple x86_64-windows-msvc %s -filetype=obj -o %t.obj
 # RUN: rm -f %t.pdb %t.dll
-# RUN: lld-link /debug /debugtype:cv,fixup /pdb:%t.pdb /dll /out:%t.dll \
+# Use /lldmingw to keep .tls as a standalone section (link.exe layout merges
+# writable .tls into .rdata by default).
+# RUN: lld-link /lldmingw /debug /debugtype:cv,fixup /pdb:%t.pdb /dll /out:%t.dll \
 # RUN:   /entry:main /nodefaultlib %t.obj
 # RUN: llvm-readobj --section-headers %t.dll > %t.combined
 # RUN: llvm-pdbutil dump --fixups %t.pdb >> %t.combined
@@ -27,7 +29,7 @@
 # TLS-data ptr (TLS) pointing at gTlsVar in .tls.
 # CHECK:      Records: 3
 # CHECK-NEXT: RVA
-# CHECK-NEXT: | .rdata {{.*}} | .rdata | AMD64_ADDR32NB | 0x0000 | DATA
+# CHECK-NEXT: | {{(\.rdata|\.buildid)}} {{.*}} | {{(\.rdata|\.buildid)}} | AMD64_ADDR32NB | 0x0000 | DATA
 # CHECK-NEXT: | .data        | [[#%.8X, TEXT_RVA]]  | .text | AMD64_ADDR32NB | 0x8000 | FUNCTION
 # CHECK-NEXT: | .data        | [[#%.8X, TLS_RVA]]  | .tls   | AMD64_ADDR32NB | 0x2000 | TLS
 

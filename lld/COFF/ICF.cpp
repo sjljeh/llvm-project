@@ -21,6 +21,7 @@
 #include "COFFLinkerContext.h"
 #include "Chunks.h"
 #include "Symbols.h"
+#include "Target.h"
 #include "lld/Common/Timer.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/Support/Parallel.h"
@@ -173,8 +174,14 @@ bool ICF::sectionsEqual(const SectionChunk *a, const SectionChunk *b) {
     if constexpr (constant)
       if (r1.Type != r2.Type || r1.VirtualAddress != r2.VirtualAddress)
         return false;
-    return eqSym(a->file->getSymbol(r1.SymbolTableIndex),
-                 b->file->getSymbol(r2.SymbolTableIndex));
+    // PAIR/LITUSE relocations carry an immediate addend/hint in SymbolTableIndex.
+    if (ctx.target->isAddendRelocation(r1))
+      return r1.SymbolTableIndex == r2.SymbolTableIndex;
+    Symbol *b1 = a->file->getSymbol(r1.SymbolTableIndex);
+    Symbol *b2 = b->file->getSymbol(r2.SymbolTableIndex);
+    if (!b1 || !b2)
+      return b1 == b2 && r1.SymbolTableIndex == r2.SymbolTableIndex;
+    return eqSym(b1, b2);
   };
   if (!llvm::equal(a->getRelocs(), b->getRelocs(), eqReloc))
     return false;
@@ -215,6 +222,10 @@ void ICF::hashRelocs(const SectionChunk &sc, uint64_t &h,
   for (const coff_relocation &r : sc.getRelocs()) {
     h = mix(h, r.Type);
     h = mix(h, r.VirtualAddress);
+    if (ctx.target->isAddendRelocation(r)) {
+      h = mix(h, r.SymbolTableIndex);
+      continue;
+    }
     Symbol *sym = sc.file->getSymbol(r.SymbolTableIndex);
     if (auto *d = dyn_cast_or_null<DefinedRegular>(sym)) {
       h = mix(h, d->getValue());

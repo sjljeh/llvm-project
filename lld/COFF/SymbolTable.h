@@ -88,11 +88,12 @@ public:
   // mangled symbol. This function tries to find a mangled name
   // for U from the symbol table, and if found, set the symbol as
   // a weak alias for U.
-  Symbol *findMangle(StringRef name);
+  Symbol *findMangle(StringRef name, bool includeExact = true);
   StringRef mangleMaybe(Symbol *s);
 
   // Symbol names are mangled by prepending "_" on x86.
   StringRef mangle(StringRef sym);
+  StringRef mangleEntry(StringRef sym);
 
   // Windows specific -- "main" is not the only main function in Windows.
   // You can choose one from these four -- {w,}{WinMain,main}.
@@ -187,7 +188,7 @@ public:
 
   void fixupExports();
   void assignExportOrdinals();
-  void parseModuleDefs(StringRef path);
+  void parseModuleDefs(StringRef path, bool isImportLibOnly = false);
   void parseAlternateName(StringRef);
   void parseAligncomm(StringRef);
 
@@ -218,6 +219,27 @@ private:
   std::vector<Symbol *> getSymsWithPrefix(StringRef prefix);
 
   llvm::DenseMap<llvm::CachedHashStringRef, Symbol *> symMap;
+  // The other archives that define a symbol held as LazyArchive, for picking
+  // the archive link.exe would search first.
+  llvm::DenseMap<llvm::CachedHashStringRef,
+                 llvm::SmallVector<std::pair<ArchiveFile *, Archive::Symbol>, 1>>
+      lazyAlternates;
+  void preferArchiveLikeLinkExe(Symbol *s, InputFile *f);
+  void addFunctionOverrideDefault(Symbol *s);
+
+public:
+  // While an archive's symbols are read, its members that resolve undefined
+  // symbols are collected here, to be loaded in the order the symbols became
+  // undefined (as link.exe searches its list of undefined symbols).
+  bool collectingArchiveLoads = false;
+  std::vector<std::pair<size_t, std::pair<ArchiveFile *, Archive::Symbol>>>
+      collectedArchiveLoads;
+  llvm::DenseMap<Symbol *, size_t> undefinedOrder;
+  void noteUndefined(Symbol *s) {
+    undefinedOrder.try_emplace(s, undefinedOrder.size());
+  }
+
+private:
   std::unique_ptr<BitcodeCompiler> lto;
   std::vector<std::pair<Symbol *, Symbol *>> entryThunks;
   llvm::DenseMap<Symbol *, Symbol *> exitThunks;
