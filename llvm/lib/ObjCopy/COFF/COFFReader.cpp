@@ -10,9 +10,11 @@
 #include "COFFObject.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/ADT/Twine.h"
 #include "llvm/BinaryFormat/COFF.h"
 #include "llvm/Object/COFF.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/LEB128.h"
 #include <cstddef>
 #include <cstdint>
 
@@ -185,6 +187,39 @@ Error COFFReader::setSymbolTargets(Object &Obj) const {
                                  "invalid SymbolTableIndex");
       R.Target = Sym->UniqueId;
       R.TargetName = Sym->Name;
+    }
+    if (!Obj.IsPE && Sec.Name == ".llvm_addrsig") {
+      ArrayRef<uint8_t> Contents = Sec.getContents();
+      const uint8_t *Cur = Contents.begin();
+      const uint8_t *End = Contents.end();
+      std::vector<AddrsigEntry> Entries;
+      while (Cur != End) {
+        unsigned Size;
+        const char *Err = nullptr;
+        uint64_t SymIndex = decodeULEB128(Cur, &Size, End, &Err);
+        if (Err) {
+          Sec.AddrsigError =
+              ("could not decode '.llvm_addrsig' section: " + Twine(Err)).str();
+          break;
+        }
+        if (SymIndex >= RawSymbolTable.size()) {
+          Sec.AddrsigError = ("symbol index " + Twine(SymIndex) +
+                              " out of range in '.llvm_addrsig' section")
+                                 .str();
+          break;
+        }
+        const Symbol *Sym = RawSymbolTable[SymIndex];
+        if (Sym == nullptr) {
+          Sec.AddrsigError = ("invalid symbol index " + Twine(SymIndex) +
+                              " in '.llvm_addrsig' section")
+                                 .str();
+          break;
+        }
+        Entries.push_back({Sym->UniqueId, Sym->TargetSectionId});
+        Cur += Size;
+      }
+      if (!Sec.AddrsigError)
+        Sec.AddrsigSyms = std::move(Entries);
     }
   }
   return Error::success();
