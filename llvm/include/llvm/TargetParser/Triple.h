@@ -55,6 +55,7 @@ public:
     aarch64,     // AArch64 (little endian): aarch64
     aarch64_be,  // AArch64 (big endian): aarch64_be
     aarch64_32,  // AArch64 (little endian) ILP32: aarch64_32
+    alpha,       // Alpha: alpha
     arc,         // ARC: Synopsys ARC
     avr,         // AVR: Atmel AVR microcontroller
     bpfel,       // eBPF or extended BPF or 64-bit BPF (little endian)
@@ -792,6 +793,19 @@ public:
     return isOSWindows() && getEnvironment() == Triple::MSVC;
   }
 
+  /// Tests whether Alpha, MIPS or PowerPC Windows code uses the NTUW
+  /// table-based unwind format rather than the NT 4.0 one. An MSVC
+  /// compatibility version of 13.0 (VC 7.0) or later in the environment
+  /// selects NTUW; an unversioned triple keeps the NT 4.0 format.
+  bool usesNTRISCTableUnwind() const {
+    if (!isKnownWindowsMSVCEnvironment())
+      return false;
+    if (getArch() != Triple::alpha && getArch() != Triple::mipsel &&
+        getArch() != Triple::ppcle)
+      return false;
+    return getEnvironmentVersion() >= VersionTuple(13);
+  }
+
   /// Checks if the environment could be MSVC.
   bool isWindowsMSVCEnvironment() const {
     return isKnownWindowsMSVCEnvironment() ||
@@ -1121,6 +1135,8 @@ public:
   }
 
   bool isAVR() const { return getArch() == Triple::avr; }
+
+  bool isAlpha() const { return getArch() == Triple::alpha; }
 
   /// Tests whether the target is 32-bit LoongArch.
   bool isLoongArch32() const { return getArch() == Triple::loongarch32; }

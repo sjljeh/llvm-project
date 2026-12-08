@@ -3294,6 +3294,16 @@ TEST(TripleTest, FileFormat) {
   EXPECT_EQ(Triple::MachO, Triple("powerpc-apple-macosx").getObjectFormat());
 
   EXPECT_EQ(Triple::COFF, Triple("i686--win32").getObjectFormat());
+  EXPECT_EQ(Triple::COFF,
+            Triple("riscv32-w64-windows-gnu").getObjectFormat());
+  EXPECT_EQ(Triple::COFF,
+            Triple("riscv64-w64-windows-gnu").getObjectFormat());
+  EXPECT_EQ(Triple::COFF,
+            Triple(Triple::normalize("riscv32-w64-mingw32"))
+                .getObjectFormat());
+  EXPECT_EQ(Triple::COFF,
+            Triple(Triple::normalize("riscv64-w64-mingw32"))
+                .getObjectFormat());
 
   EXPECT_EQ(Triple::ELF, Triple("i686-pc-windows-msvc-elf").getObjectFormat());
   EXPECT_EQ(Triple::ELF, Triple("i686-pc-cygwin-elf").getObjectFormat());
@@ -4135,11 +4145,44 @@ TEST(TripleTest, Merge) {
                 .merge(Triple(Triple::normalize("amdgpu9-amd-amdhsa"))));
 }
 
+TEST(DataLayoutTest, Alpha) {
+  EXPECT_EQ(Triple("alpha-unknown-linux-gnu").computeDataLayout(),
+            "e-m:e-p:64:64-i64:64-i128:128-f128:128:128-n64-S128");
+  EXPECT_EQ(Triple("alpha-pc-windows-msvc").computeDataLayout(),
+            "e-p:64:64-f64:64-n32:64");
+}
+
+TEST(DataLayoutTest, RISCVWindows) {
+  EXPECT_EQ(Triple("riscv32-pc-windows-msvc").computeDataLayout("ilp32"),
+            "e-m:w-p:32:32-i64:64-n32-S128");
+  EXPECT_EQ(Triple("riscv64-pc-windows-msvc").computeDataLayout("lp64d"),
+            "e-m:w-p:64:64-i64:64-i128:128-n32:64-S128");
+  EXPECT_EQ(Triple("riscv64-unknown-linux-gnu").computeDataLayout("lp64d"),
+            "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128");
+}
+
 TEST(DataLayoutTest, UEFI) {
   Triple TT = Triple("x86_64-unknown-uefi");
 
   // Test UEFI X86_64 Mangling Component.
   EXPECT_THAT(TT.computeDataLayout(), testing::HasSubstr("-m:w-"));
+}
+
+TEST(TripleTest, NTRISCTableUnwind) {
+  // MSVC 13.0 (VC 7.0) or later selects NTUW on Alpha, MIPS and PowerPC.
+  EXPECT_TRUE(Triple("mipsel-pc-windows-msvc13.0").usesNTRISCTableUnwind());
+  EXPECT_TRUE(Triple("alpha-pc-windows-msvc19.33").usesNTRISCTableUnwind());
+  EXPECT_TRUE(Triple("powerpcle-pc-windows-msvc14.0").usesNTRISCTableUnwind());
+  // Unversioned and VC 6.0 triples keep the NT 4.0 format.
+  EXPECT_FALSE(Triple("mipsel-pc-windows-msvc").usesNTRISCTableUnwind());
+  EXPECT_FALSE(Triple("alpha-pc-windows-msvc12.0").usesNTRISCTableUnwind());
+  EXPECT_FALSE(
+      Triple("powerpcle-pc-windows-msvc12.99").usesNTRISCTableUnwind());
+  // Only these machines, and only MSVC environments.
+  EXPECT_FALSE(Triple("x86_64-pc-windows-msvc19.33").usesNTRISCTableUnwind());
+  EXPECT_FALSE(Triple("riscv64-pc-windows-msvc19.33").usesNTRISCTableUnwind());
+  EXPECT_FALSE(Triple("mipsel-pc-windows-gnu").usesNTRISCTableUnwind());
+  EXPECT_FALSE(Triple("mipsel-unknown-linux-gnu").usesNTRISCTableUnwind());
 }
 
 TEST(TripleTest, WindowsOrUEFI) {
