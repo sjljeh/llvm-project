@@ -2662,6 +2662,37 @@ llvm::InlineResult llvm::CanInlineCallSite(const CallBase &CB,
       return InlineResult::failure("incompatible GC");
   }
 
+  // FH4 represents noexcept as a function-wide flag. It cannot be preserved
+  // when a marked callee is inlined into an unmarked caller, or when an
+  // exception escaping the callee would be caught or unwound locally instead
+  // of terminating.
+  auto HasFH4NoexceptBoundary = [&]() {
+    for (const BasicBlock &CalledBB : *CalledFunc) {
+      for (const Instruction &I : CalledBB) {
+        if (const auto *CI = dyn_cast<CallInst>(&I)) {
+          if (!CI->doesNotThrow())
+            return true;
+        }
+      }
+      const Instruction *Term = CalledBB.getTerminator();
+      if (const auto *CRI = dyn_cast<CleanupReturnInst>(Term)) {
+        if (CRI->unwindsToCaller())
+          return true;
+      } else if (const auto *CSI = dyn_cast<CatchSwitchInst>(Term)) {
+        if (CSI->unwindsToCaller())
+          return true;
+      }
+    }
+    return false;
+  };
+  if (CalledFunc->hasFnAttribute(MSVCXXEH4NoexceptAttr)) {
+    if (!Caller->hasFnAttribute(MSVCXXEH4NoexceptAttr))
+      return InlineResult::failure("incompatible Microsoft C++ EH4 noexcept");
+    if (isa<InvokeInst>(CB) && HasFH4NoexceptBoundary())
+      return InlineResult::failure(
+          "Microsoft C++ EH4 noexcept callee at invoke");
+  }
+
   // Get the personality function from the callee if it contains a landing pad.
   Constant *CalledPersonality =
       CalledFunc->hasPersonalityFn()
@@ -2698,6 +2729,22 @@ llvm::InlineResult llvm::CanInlineCallSite(const CallBase &CB,
 
       if (IFI.CallSiteEHPad) {
         if (Personality == EHPersonality::MSVC_CXX) {
+          // An exception escaping an FH4 noexcept callee must terminate rather
+          // than unwind to an enclosing try/catch or cleanup in the caller.
+          // Inside a locally-unwinding funclet (such as a catch inside an outer
+          // try or cleanup), VCRuntime propagates exceptions out of the funclet
+          // to the enclosing handler instead of terminating, and the generic
+          // inliner would also replace escaping cleanuprets with unreachable.
+          if (CalledFunc->hasFnAttribute(MSVCXXEH4NoexceptAttr) &&
+              HasFH4NoexceptBoundary()) {
+            UnwindDestMemoTy FuncletUnwindMap;
+            Value *UnwindDest =
+                getUnwindDestToken(IFI.CallSiteEHPad, FuncletUnwindMap);
+            if (UnwindDest && !isa<ConstantTokenNone>(UnwindDest))
+              return InlineResult::failure(
+                  "Microsoft C++ EH4 noexcept callee in local-unwind funclet");
+          }
+
           // The MSVC personality cannot tolerate catches getting inlined into
           // cleanup funclets.
           if (isa<CleanupPadInst>(IFI.CallSiteEHPad)) {
@@ -3067,7 +3114,13 @@ void llvm::InlineFunctionImpl(CallBase &CB, InlineFunctionInfo &IFI,
 
   // If the call to the callee cannot throw, set the 'nounwind' flag on any
   // calls that we inline.
-  bool MarkNoUnwind = CB.doesNotThrow();
+  // An FH4 noexcept function is marked nounwind because its personality
+  // handler turns escaping exceptions into std::terminate(), not because calls
+  // inside it cannot throw. Marking cloned throwing calls nounwind would allow
+  // enclosing try/catch blocks in the caller to merge across them or middle-end
+  // passes to remove them.
+  bool MarkNoUnwind =
+      CB.doesNotThrow() && !CalledFunc->hasFnAttribute(MSVCXXEH4NoexceptAttr);
 
   SmallVector<Value*,4> VarArgsToForward;
   SmallVector<AttributeSet, 4> VarArgsAttrs;

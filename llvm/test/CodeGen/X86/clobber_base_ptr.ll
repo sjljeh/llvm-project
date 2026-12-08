@@ -117,3 +117,74 @@ entry:
   ret i32 %retval
 }
 
+declare ptr @llvm.localaddress()
+declare ptr @llvm.frameaddress(i32)
+declare void @use(ptr)
+
+; llvm.localaddress reads the base pointer in a realigned frame. It must not be
+; mistaken for a base-pointer clobber when the function also has inline asm.
+define void @localaddress_with_base_pointer(i32 %size) {
+; CHECK-LABEL: localaddress_with_base_pointer:
+; CHECK:       movl %esp, %esi
+; CHECK:       #APP
+; CHECK-NOT:   pushl %esi
+; CHECK:       #NO_APP
+; CHECK-NOT:   popl %esi
+; CHECK:       calll _use
+entry:
+  %local = alloca i32, align 4
+  %var_array = alloca i8, i32 %size, align 16
+  store volatile i32 0, ptr %local, align 4
+  store volatile i8 0, ptr %var_array, align 16
+  call void asm sideeffect "", ""()
+  %local_address = call ptr @llvm.localaddress()
+  call void @use(ptr %local_address)
+  ret void
+}
+
+; When inline asm clobbers the base pointer before llvm.localaddress(), %esi
+; must be restored before llvm.localaddress() reads it.
+define void @clobber_bp_before_localaddress(i32 %size) {
+; CHECK-LABEL: clobber_bp_before_localaddress:
+; CHECK:       movl %esp, %esi
+; CHECK:       pushl %esi
+; CHECK-NEXT:  #APP
+; CHECK-NEXT:  #NO_APP
+; CHECK-NEXT:  popl %esi
+; CHECK:       %esi
+; CHECK:       calll _use
+entry:
+  %local = alloca i32, align 4
+  %var_array = alloca i8, i32 %size, align 16
+  store volatile i32 0, ptr %local, align 4
+  store volatile i8 0, ptr %var_array, align 16
+  call void asm sideeffect "", "~{esi}"()
+  %local_address = call ptr @llvm.localaddress()
+  call void @use(ptr %local_address)
+  ret void
+}
+
+; A trailing llvm.frameaddress() must not drag a preceding base-pointer spill
+; backward across unrelated instructions/calls or spuriously spill %ebp.
+define void @clobber_bp_before_frameaddress(i32 %size) {
+; CHECK-LABEL: clobber_bp_before_frameaddress:
+; CHECK:       movl %esp, %esi
+; CHECK:       calll _use
+; CHECK-NOT:   pushl %ebp
+; CHECK:       pushl %esi
+; CHECK-NEXT:  #APP
+; CHECK-NEXT:  #NO_APP
+; CHECK-NEXT:  popl %esi
+; CHECK-NOT:   popl %ebp
+; CHECK:       calll _use
+entry:
+  %local = alloca i32, align 4
+  %var_array = alloca i8, i32 %size, align 16
+  store volatile i32 0, ptr %local, align 4
+  store volatile i8 0, ptr %var_array, align 16
+  call void @use(ptr %local)
+  call void asm sideeffect "", "~{esi}"()
+  %frame_address = call ptr @llvm.frameaddress(i32 0)
+  call void @use(ptr %frame_address)
+  ret void
+}

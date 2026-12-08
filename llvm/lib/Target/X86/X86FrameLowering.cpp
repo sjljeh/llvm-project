@@ -18,7 +18,9 @@
 #include "X86MachineFunctionInfo.h"
 #include "X86Subtarget.h"
 #include "X86TargetMachine.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Statistic.h"
+#include "llvm/CodeGen/Analysis.h"
 #include "llvm/CodeGen/LivePhysRegs.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -3388,6 +3390,46 @@ void X86FrameLowering::emitCatchRetReturnValue(MachineBasicBlock &MBB,
   const DebugLoc &DL = CatchRet->getDebugLoc();
   MachineBasicBlock *CatchRetTarget = CatchRet->getOperand(0).getMBB();
 
+  const Function &F = MBB.getParent()->getFunction();
+  if (STI.is64Bit() && isMSVCXXFrameHandler4(F.getPersonalityFn())) {
+    if (const WinEHFuncInfo *EHInfo = MBB.getParent()->getWinEHFuncInfo()) {
+      auto ScopeIt = EHInfo->EHScopeMembership.find(&MBB);
+      if (ScopeIt != EHInfo->EHScopeMembership.end()) {
+        const WinEHHandlerType *OwningHandler = nullptr;
+        for (const WinEHTryBlockMapEntry &TBME : EHInfo->TryBlockMap) {
+          for (const WinEHHandlerType &Handler : TBME.HandlerArray) {
+            auto *HandlerMBB =
+                dyn_cast_if_present<MachineBasicBlock *>(Handler.Handler);
+            if (!HandlerMBB || HandlerMBB->getNumber() != ScopeIt->second)
+              continue;
+            OwningHandler = &Handler;
+            break;
+          }
+          if (OwningHandler)
+            break;
+        }
+
+        if (OwningHandler && OwningHandler->Continuations.size() <= 2) {
+          auto It = llvm::find(OwningHandler->Continuations, CatchRetTarget);
+          if (It != OwningHandler->Continuations.end()) {
+            unsigned ContinuationIndex =
+                It - OwningHandler->Continuations.begin();
+            if (ContinuationIndex == 0)
+              BuildMI(MBB, MBBI, DL, TII.get(X86::XOR32rr), X86::EAX)
+                  .addReg(X86::EAX, RegState::Undef)
+                  .addReg(X86::EAX, RegState::Undef);
+            else
+              BuildMI(MBB, MBBI, DL, TII.get(X86::MOV32ri), X86::EAX)
+                  .addImm(ContinuationIndex);
+
+            CatchRetTarget->setMachineBlockAddressTaken();
+            return;
+          }
+        }
+      }
+    }
+  }
+
   // Fill EAX/RAX with the address of the target block.
   if (STI.is64Bit()) {
     // LEA64r CatchRetTarget(%rip), %rax
@@ -4532,16 +4574,17 @@ void X86FrameLowering::processFunctionBeforeFrameFinalized(
   if (STI.is64Bit() && MF.hasEHFunclets() &&
       classifyEHPersonality(MF.getFunction().getPersonalityFn()) ==
           EHPersonality::MSVC_CXX) {
-    adjustFrameForMsvcCxxEh(MF);
+    adjustFrameForMsvcCxxEh(
+        MF, !isMSVCXXFrameHandler4(MF.getFunction().getPersonalityFn()));
+    if (isMSVCXXFrameHandler4(MF.getFunction().getPersonalityFn()))
+      MF.getWinEHFuncInfo()->EHScopeMembership = getEHScopeMembership(MF);
   }
 }
 
-void X86FrameLowering::adjustFrameForMsvcCxxEh(MachineFunction &MF) const {
-  // Win64 C++ EH needs to allocate the UnwindHelp object at some fixed offset
-  // relative to RSP after the prologue.  Find the offset of the last fixed
-  // object, so that we can allocate a slot immediately following it. If there
-  // were no fixed objects, use offset -SlotSize, which is immediately after the
-  // return address. Fixed objects have negative frame indices.
+void X86FrameLowering::adjustFrameForMsvcCxxEh(MachineFunction &MF,
+                                               bool NeedsUnwindHelp) const {
+  // Catch objects need fixed offsets. FrameHandler3 also needs an UnwindHelp
+  // object at a fixed offset relative to RSP after the prologue.
   MachineFrameInfo &MFI = MF.getFrameInfo();
   WinEHFuncInfo &EHInfo = *MF.getWinEHFuncInfo();
   int64_t MinFixedObjOffset = -SlotSize;
@@ -4560,6 +4603,9 @@ void X86FrameLowering::adjustFrameForMsvcCxxEh(MachineFunction &MF) const {
       }
     }
   }
+
+  if (!NeedsUnwindHelp)
+    return;
 
   // Ensure alignment.
   MinFixedObjOffset -= std::abs(MinFixedObjOffset) % 8;
@@ -4774,21 +4820,29 @@ bool X86FrameLowering::skipSpillFPBP(
   return false;
 }
 
-static bool isFPBPAccess(const MachineInstr &MI, Register FP, Register BP,
-                         const TargetRegisterInfo *TRI, bool &AccessFP,
-                         bool &AccessBP) {
-  AccessFP = AccessBP = false;
-  if (FP) {
-    if (MI.findRegisterUseOperandIdx(FP, TRI, false) != -1 ||
-        MI.findRegisterDefOperandIdx(FP, TRI, false, true) != -1)
-      AccessFP = true;
+static bool modifiesFPBPReg(const MachineInstr &MI, Register Reg,
+                            const TargetRegisterInfo *TRI) {
+  return Reg && MI.findRegisterDefOperandIdx(Reg, TRI, /*isDead=*/false,
+                                             /*Overlap=*/true) != -1;
+}
+
+static bool hasLiveFPBPRegDef(const MachineInstr &MI, Register Reg,
+                              const TargetRegisterInfo *TRI) {
+  if (!Reg)
+    return false;
+  for (const MachineOperand &MO : MI.operands()) {
+    if (!MO.isReg() || !MO.isDef() || MO.isDead())
+      continue;
+    Register MOReg = MO.getReg();
+    if (MOReg && TRI->regsOverlap(MOReg, Reg))
+      return true;
   }
-  if (BP) {
-    if (MI.findRegisterUseOperandIdx(BP, TRI, false) != -1 ||
-        MI.findRegisterDefOperandIdx(BP, TRI, false, true) != -1)
-      AccessBP = true;
-  }
-  return AccessFP || AccessBP;
+  return false;
+}
+
+static bool usesFPBPReg(const MachineInstr &MI, Register Reg,
+                        const TargetRegisterInfo *TRI) {
+  return Reg && MI.findRegisterUseOperandIdx(Reg, TRI, /*isKill=*/false) != -1;
 }
 
 // Invoke instruction has been lowered to normal function call. We try to figure
@@ -4888,6 +4942,34 @@ void X86FrameLowering::spillFPBP(MachineFunction &MF) const {
       continue;
     MI = *(std::prev(TermMI));
 
+    auto IsScanBoundary = [&](const MachineInstr &I) {
+      return I.getFlag(MachineInstr::MIFlag::FrameSetup) ||
+             I.getFlag(MachineInstr::MIFlag::FrameDestroy) ||
+             isInvoke(I, InsideEHLabels) ||
+             I.getOpcode() == X86::LCMPXCHG16B_SAVE_RBX ||
+             I.getOpcode() == TargetOpcode::EH_LABEL;
+    };
+
+    // Return true if FromMI's use of Reg consumes a live (non-dead) definition
+    // earlier in this basic block rather than reading the real FP/BP register.
+    auto HasPrecedingLiveDef = [&](MachineBasicBlock::reverse_iterator FromMI,
+                                   Register Reg) -> bool {
+      if (!Reg)
+        return false;
+      for (auto It = std::next(FromMI); It != ME; ++It) {
+        if (IsScanBoundary(*It))
+          return false;
+        if (modifiesFPBPReg(*It, Reg, TRI))
+          return hasLiveFPBPRegDef(*It, Reg, TRI);
+        // An earlier use without an intervening def already consumes any
+        // preceding live def (e.g. an inline-asm output copy), and calls or
+        // inline asms that do not modify Reg separate independent accesses.
+        if (usesFPBPReg(*It, Reg, TRI) || It->isCall() || It->isInlineAsm())
+          return false;
+      }
+      return false;
+    };
+
     while (MI != ME) {
       // Skip frame setup/destroy instructions.
       // Skip Invoke (call inside try block) instructions.
@@ -4905,9 +4987,17 @@ void X86FrameLowering::spillFPBP(MachineFunction &MF) const {
         continue;
       }
 
-      bool AccessFP, AccessBP;
-      // Check if fp or bp is used in MI.
-      if (!isFPBPAccess(*MI, FP, BP, TRI, AccessFP, AccessBP)) {
+      bool DefFP = modifiesFPBPReg(*MI, FP, TRI);
+      bool DefBP = modifiesFPBPReg(*MI, BP, TRI);
+      bool LiveUseFP =
+          usesFPBPReg(*MI, FP, TRI) && HasPrecedingLiveDef(MI, FP);
+      bool LiveUseBP =
+          usesFPBPReg(*MI, BP, TRI) && HasPrecedingLiveDef(MI, BP);
+
+      // Skip instructions that neither modify FP/BP nor consume a live
+      // preceding clobber/def (such as read-only llvm.frameaddress or
+      // llvm.localaddress accesses).
+      if (!DefFP && !DefBP && !LiveUseFP && !LiveUseBP) {
         ++MI;
         continue;
       }
@@ -4918,26 +5008,26 @@ void X86FrameLowering::spillFPBP(MachineFunction &MF) const {
       bool SpillFP = false, SpillBP = false;
       auto DefMI = MI, KillMI = MI;
       do {
-        SpillFP |= AccessFP;
-        SpillBP |= AccessBP;
+        bool CurDefFP = modifiesFPBPReg(*MI, FP, TRI);
+        bool CurDefBP = modifiesFPBPReg(*MI, BP, TRI);
+        SpillFP |= CurDefFP;
+        SpillBP |= CurDefBP;
 
-        // Maintain FPLive and BPLive.
-        if (FPLive && MI->findRegisterDefOperandIdx(FP, TRI, false, true) != -1)
+        // Maintain FPLive and BPLive, only propagating backwards for uses
+        // backed by a preceding live def (never for read-only FP/BP accesses).
+        if (FPLive && CurDefFP)
           FPLive = false;
-        if (FP && MI->findRegisterUseOperandIdx(FP, TRI, false) != -1)
+        if (usesFPBPReg(*MI, FP, TRI) && HasPrecedingLiveDef(MI, FP))
           FPLive = true;
-        if (BPLive && MI->findRegisterDefOperandIdx(BP, TRI, false, true) != -1)
+        if (BPLive && CurDefBP)
           BPLive = false;
-        if (BP && MI->findRegisterUseOperandIdx(BP, TRI, false) != -1)
+        if (usesFPBPReg(*MI, BP, TRI) && HasPrecedingLiveDef(MI, BP))
           BPLive = true;
 
         DefMI = MI++;
-      } while ((MI != ME) &&
-               (FPLive || BPLive ||
-                isFPBPAccess(*MI, FP, BP, TRI, AccessFP, AccessBP)));
+      } while ((MI != ME) && !IsScanBoundary(*MI) && (FPLive || BPLive));
 
-      // Don't need to save/restore if FP is accessed through llvm.frameaddress.
-      if (FPLive && !SpillBP)
+      if (!SpillFP && !SpillBP)
         continue;
 
       // If the bp is clobbered by a call, we should save and restore outside of

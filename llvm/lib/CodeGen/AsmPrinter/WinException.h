@@ -14,6 +14,7 @@
 #define LLVM_LIB_CODEGEN_ASMPRINTER_WIN64EXCEPTION_H
 
 #include "EHStreamer.h"
+#include <optional>
 #include <vector>
 
 namespace llvm {
@@ -33,6 +34,13 @@ class LLVM_LIBRARY_VISIBILITY WinException : public EHStreamer {
   /// Per-function flag to indicate if frame moves info should be emitted.
   bool shouldEmitMoves = false;
 
+  /// Whether the current function or funclet has its own personality data.
+  bool CurrentFuncletUsesPersonality = false;
+
+  /// For NTUW, the establisher-relative offset of the /GS cookie slot when
+  /// the function's language handler checks the cookie (__GSHandlerCheck*).
+  std::optional<int> GSCookieOffset;
+
   /// True if this is a 64-bit target and we should use image relative offsets.
   bool useImageRel32 = false;
 
@@ -51,7 +59,22 @@ class LLVM_LIBRARY_VISIBILITY WinException : public EHStreamer {
   /// The list of symbols to add to the ehcont section
   std::vector<const MCSymbol *> EHContTargets;
 
+  /// Synthesized 2-instruction leaf catch-all filter (returning 1) for legacy
+  /// NT 4.0 targets (Alpha, PowerPC) whose __C_specific_handler does not
+  /// recognize literal 1 as EXCEPTION_EXECUTE_HANDLER.
+  MCSymbol *LegacyCatchAllFilterSym = nullptr;
+
+  /// Synthesized 2-instruction leaf filter (returning 0 /
+  /// EXCEPTION_CONTINUE_SEARCH) used for nested table-SEH __IsLocalUnwind
+  /// scope-table barriers so _local_unwind stops before enclosing __finallys.
+  MCSymbol *LocalUnwindFilterSym = nullptr;
+
   void emitCSpecificHandlerTable(const MachineFunction *MF);
+
+  /// NTUW /GS handler support.
+  std::optional<int> getNTUWGSCookieOffset(const MachineFunction &MF);
+  const MCSymbol *getNTUWGSHandler(const Function &F);
+  void emitNTUWGSHandlerData();
 
   void emitSEHActionsForRange(const WinEHFuncInfo &FuncInfo,
                               const MCSymbol *BeginLabel,
@@ -59,7 +82,16 @@ class LLVM_LIBRARY_VISIBILITY WinException : public EHStreamer {
 
   /// Emit the EH table data for 32-bit and 64-bit functions using
   /// the __CxxFrameHandler3 personality.
-  void emitCXXFrameHandler3Table(const MachineFunction *MF);
+  void emitCXXFrameHandler3Table(
+      const MachineFunction *MF,
+      const MachineBasicBlock *LegacyCatchEntry = nullptr);
+
+  /// Emit compact x64 C++ EH data for __CxxFrameHandler4.
+  void emitCXXFrameHandler4Table(const MachineFunction *MF);
+
+  bool
+  funcletNeedsCXXFrameHandler4Personality(const MachineBasicBlock &MBB) const;
+  MCSymbol *getCXXFuncInfoSymbol(const MachineBasicBlock &MBB) const;
 
   /// Emit the EH table data for _except_handler3 and _except_handler4
   /// personality functions. These are only used on 32-bit and do not use CFI
@@ -91,6 +123,7 @@ class LLVM_LIBRARY_VISIBILITY WinException : public EHStreamer {
   int getFrameIndexOffset(int FrameIndex, const WinEHFuncInfo &FuncInfo);
 
   void endFuncletImpl();
+
 public:
   //===--------------------------------------------------------------------===//
   // Main entry points.
@@ -117,4 +150,3 @@ public:
 }
 
 #endif
-

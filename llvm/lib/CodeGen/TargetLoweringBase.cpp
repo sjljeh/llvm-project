@@ -2210,6 +2210,17 @@ void TargetLoweringBase::insertSSPDeclarations(
   if (StackGuardImpl == RTLIB::Unsupported)
     return;
 
+  // The MSVC CRT holds the cookie in __security_cookie and validates it with
+  // __security_check_cookie(cookie), which reports the failure itself.
+  RTLIB::LibcallImpl SecurityCheckCookieImpl =
+      Libcalls.getLibcallImpl(RTLIB::SECURITY_CHECK_COOKIE);
+  if (SecurityCheckCookieImpl != RTLIB::Unsupported) {
+    const RTLIB::RuntimeLibcallsInfo &RTLCI = Libcalls.getRuntimeLibcallsInfo();
+    RTLCI.getOrInsertImplGlobal(M, StackGuardImpl);
+    RTLCI.getOrInsertLibcallDecl(M, SecurityCheckCookieImpl);
+    return;
+  }
+
   StringRef StackGuardVarName = getLibcallImplName(StackGuardImpl);
   M.getOrInsertGlobal(
       StackGuardVarName, PointerType::getUnqual(M.getContext()), [=, &M]() {

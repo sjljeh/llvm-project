@@ -568,8 +568,16 @@ static bool isSehScopeEnd(const CallBase &Call) {
   return isIntrinsic(Call, Intrinsic::seh_scope_end);
 }
 
+static bool isSehTryEnd(const CallBase &Call) {
+  return isIntrinsic(Call, Intrinsic::seh_try_end);
+}
+
 static bool isSehScopeBegin(const CallBase &Call) {
   return isIntrinsic(Call, Intrinsic::seh_scope_begin);
+}
+
+static bool isSehTryBegin(const CallBase &Call) {
+  return isIntrinsic(Call, Intrinsic::seh_try_begin);
 }
 
 // Calculate the state a call-site is in.
@@ -577,6 +585,14 @@ int WinEHStateFnPassImpl::getStateForCall(
     DenseMap<BasicBlock *, ColorVector> &BlockColors, WinEHFuncInfo &FuncInfo,
     CallBase &Call) {
   if (auto *II = dyn_cast<InvokeInst>(&Call)) {
+    if (isSehTryEnd(*II)) {
+      auto It = FuncInfo.BlockToStateMap.find(II->getNormalDest());
+      assert(It != FuncInfo.BlockToStateMap.end() &&
+             "SEH try end has no normal destination state");
+      return It->second < 0
+                 ? getBaseStateForBB(BlockColors, FuncInfo, II->getNormalDest())
+                 : It->second;
+    }
     if (isSehScopeEnd(*II)) {
       return getBaseStateForBB(BlockColors, FuncInfo, II->getNormalDest());
     }
@@ -585,8 +601,22 @@ int WinEHStateFnPassImpl::getStateForCall(
     assert(FuncInfo.InvokeStateMap.count(II) && "invoke has no state!");
     return FuncInfo.InvokeStateMap[II];
   }
+
+  // Nounwind calls (such as memory intrinsics) cannot unwind via IR edges, but
+  // can still hardware-fault under asynchronous SEH. Preserve the active
+  // explicit SEH scope state for them, translating the generic -1 base state to
+  // this personality's base state (e.g. -2 for _except_handler4).
+  if (isAsynchronousEHPersonality(Personality) && Call.doesNotThrow()) {
+    if (auto It = FuncInfo.BlockToStateMap.find(Call.getParent());
+        It != FuncInfo.BlockToStateMap.end())
+      return It->second < 0
+                 ? getBaseStateForBB(BlockColors, FuncInfo, Call.getParent())
+                 : It->second;
+  }
+
   // Possibly throwing call instructions have no actions to take after
-  // an unwind. Ensure they are in the -1 state.
+  // an unwind. Ensure they are in the base state (-1, or -2 for
+  // _except_handler4).
   return getBaseStateForBB(BlockColors, FuncInfo, Call.getParent());
 }
 
@@ -669,7 +699,8 @@ static int getSuccState(DenseMap<BasicBlock *, int> &InitialStates, Function &F,
 
 bool WinEHStateFnPassImpl::isStateStoreNeeded(EHPersonality Personality,
                                               CallBase &Call) {
-  if (isSehScopeBegin(Call) || isSehScopeEnd(Call)) {
+  if (isSehScopeBegin(Call) || isSehScopeEnd(Call) || isSehTryBegin(Call) ||
+      isSehTryEnd(Call)) {
     return true;
   }
 

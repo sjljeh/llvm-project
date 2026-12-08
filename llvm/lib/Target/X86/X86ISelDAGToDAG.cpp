@@ -15,12 +15,15 @@
 #include "X86MachineFunctionInfo.h"
 #include "X86Subtarget.h"
 #include "X86TargetMachine.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineModuleInfo.h"
 #include "llvm/CodeGen/SelectionDAGISel.h"
+#include "llvm/CodeGen/WinEHFuncInfo.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/IR/ConstantRange.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Intrinsics.h"
@@ -40,6 +43,77 @@ using namespace llvm;
 #define PASS_NAME "X86 DAG->DAG Instruction Selection"
 
 STATISTIC(NumLoadMoved, "Number of loads moved below TokenFactor");
+
+static bool removeFH4DirectCleanupFunclets(MachineFunction &MF) {
+  const Function &F = MF.getFunction();
+  if (!MF.getSubtarget<X86Subtarget>().is64Bit() || !F.hasPersonalityFn() ||
+      !isMSVCXXFrameHandler4(F.getPersonalityFn()))
+    return false;
+
+  WinEHFuncInfo *EHInfo = MF.getWinEHFuncInfo();
+  if (!EHInfo)
+    return false;
+  SmallVector<MachineBasicBlock *, 2> DirectCleanups;
+  for (CxxUnwindMapEntry &UME : EHInfo->CxxUnwindMap) {
+    if (UME.Type != CxxUnwindMapEntry::ActionType::DtorWithObj &&
+        UME.Type != CxxUnwindMapEntry::ActionType::DtorWithPtrToObj)
+      continue;
+    MachineBasicBlock *Cleanup =
+        dyn_cast_if_present<MachineBasicBlock *>(UME.Cleanup);
+    if (Cleanup && !llvm::is_contained(DirectCleanups, Cleanup))
+      DirectCleanups.push_back(Cleanup);
+  }
+
+  bool Changed = false;
+  for (MachineBasicBlock *Cleanup : DirectCleanups) {
+    bool HasFallbackReference =
+        llvm::any_of(EHInfo->CxxUnwindMap, [&](const CxxUnwindMapEntry &UME) {
+          return dyn_cast_if_present<MachineBasicBlock *>(UME.Cleanup) ==
+                     Cleanup &&
+                 UME.Type == CxxUnwindMapEntry::ActionType::Cleanup;
+        });
+    if (HasFallbackReference)
+      continue;
+
+    for (CxxUnwindMapEntry &UME : EHInfo->CxxUnwindMap)
+      if (dyn_cast_if_present<MachineBasicBlock *>(UME.Cleanup) == Cleanup)
+        UME.Cleanup = nullptr;
+
+    // Preserve EH reachability through a removed cleanup. Its successors can
+    // still contain outer catches referenced by the handler map.
+    SmallVector<MachineBasicBlock *, 2> Successors(Cleanup->successors());
+    SmallVector<MachineBasicBlock *, 2> Predecessors(Cleanup->predecessors());
+    for (MachineBasicBlock *Pred : Predecessors) {
+      bool HasProbabilities = Pred->hasSuccessorProbabilities();
+      auto CleanupIt = llvm::find(Pred->successors(), Cleanup);
+      BranchProbability CleanupProbability =
+          Pred->getSuccProbability(CleanupIt);
+      Pred->removeSuccessor(Cleanup);
+      for (MachineBasicBlock *Succ : Successors) {
+        auto SuccIt = llvm::find(Cleanup->successors(), Succ);
+        BranchProbability Probability =
+            CleanupProbability * Cleanup->getSuccProbability(SuccIt);
+        auto Existing = llvm::find(Pred->successors(), Succ);
+        if (Existing == Pred->succ_end()) {
+          if (HasProbabilities)
+            Pred->addSuccessor(Succ, Probability);
+          else
+            Pred->addSuccessorWithoutProb(Succ);
+        } else if (HasProbabilities) {
+          Probability += Pred->getSuccProbability(Existing);
+          Pred->setSuccProbability(Existing, Probability);
+        }
+      }
+      if (HasProbabilities)
+        Pred->normalizeSuccProbs();
+    }
+    while (!Cleanup->succ_empty())
+      Cleanup->removeSuccessor(Cleanup->succ_begin());
+    MF.erase(Cleanup);
+    Changed = true;
+  }
+  return Changed;
+}
 
 //===----------------------------------------------------------------------===//
 //                      Pattern Matcher Implementation
@@ -181,7 +255,6 @@ namespace {
       // OptFor[Min]Size are used in pattern predicates that isel is matching.
       OptForMinSize = MF.getFunction().hasMinSize();
       bool Changed = SelectionDAGISel::runOnMachineFunction(MF);
-
       // The models arrive in any order, so check for a mix after selection.
       const X86MachineFunctionInfo *MFI = MF.getInfo<X86MachineFunctionInfo>();
       bool HasAMX = MFI->getAMXProgModel() != AMXProgModelEnum::None;
@@ -191,6 +264,8 @@ namespace {
         MF.getFunction().getContext().emitError(
             MF.getName() + ": Failed to config tile register, AMX and ACE "
                            "tiles need different configurations");
+      if (Subtarget->is64Bit() && removeFH4DirectCleanupFunclets(MF))
+        Changed = true;
       return Changed;
     }
 

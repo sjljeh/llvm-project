@@ -16,6 +16,8 @@
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/Passes.h"
+#include "llvm/CodeGen/TargetInstrInfo.h"
+#include "llvm/CodeGen/TargetSubtargetInfo.h"
 #include "llvm/InitializePasses.h"
 using namespace llvm;
 
@@ -30,6 +32,12 @@ static bool runFuncletLayout(MachineFunction &F) {
   if (FuncletMembership.empty())
     return false;
 
+  DenseMap<MachineBasicBlock *, MachineBasicBlock *> PrevLayoutSucc;
+  for (auto It = F.begin(), End = F.end(); It != End; ++It) {
+    auto NextIt = std::next(It);
+    PrevLayoutSucc[&*It] = NextIt == End ? nullptr : &*NextIt;
+  }
+
   F.sort([&](MachineBasicBlock &X, MachineBasicBlock &Y) {
     auto FuncletX = FuncletMembership.find(&X);
     auto FuncletY = FuncletMembership.find(&Y);
@@ -37,6 +45,27 @@ static bool runFuncletLayout(MachineFunction &F) {
     assert(FuncletY != FuncletMembership.end());
     return FuncletX->second < FuncletY->second;
   });
+
+  // If reordering separated a block from a fallthrough successor (e.g. a
+  // funclet transferring control back to a parent-scope block via
+  // seh.localunwind), materialize an explicit branch.
+  const TargetInstrInfo *TII = F.getSubtarget().getInstrInfo();
+  for (auto It = F.begin(), End = F.end(); It != End; ++It) {
+    auto NextIt = std::next(It);
+    MachineBasicBlock *NewSucc = NextIt == End ? nullptr : &*NextIt;
+    MachineBasicBlock *OldSucc = PrevLayoutSucc[&*It];
+    if (OldSucc && NewSucc != OldSucc && It->isSuccessor(OldSucc)) {
+      if (OldSucc->isEHPad() && !OldSucc->isEHFuncletEntry()) {
+        MachineBasicBlock *TBB = nullptr, *FBB = nullptr;
+        SmallVector<MachineOperand, 4> Cond;
+        if (!TII->analyzeBranch(*It, TBB, FBB, Cond) && !TBB && Cond.empty())
+          TII->insertBranch(*It, OldSucc, nullptr, Cond,
+                            It->findBranchDebugLoc());
+      } else {
+        It->updateTerminator(OldSucc);
+      }
+    }
+  }
 
   // Conservatively assume we changed something.
   return true;

@@ -38,8 +38,24 @@ class MCSymbol;
 using MBBOrBasicBlock = PointerUnion<const BasicBlock *, MachineBasicBlock *>;
 
 struct CxxUnwindMapEntry {
+  enum class ActionType : uint8_t {
+    NoUW,
+    DtorWithObj,
+    DtorWithPtrToObj,
+    Cleanup,
+  } Type = ActionType::NoUW;
+
   int ToState;
   MBBOrBasicBlock Cleanup;
+  const FuncletPadInst *Owner = nullptr;
+
+  /// Direct FH4 destructor action and its parent-frame object slot. Cleanup is
+  /// retained until machine lowering so FrameHandler3 can keep using funclets.
+  const Function *Action = nullptr;
+  union {
+    const AllocaInst *Alloca;
+    int FrameIndex;
+  } Object = {};
 };
 
 /// Similar to CxxUnwindMapEntry, but supports SEH filters.
@@ -67,6 +83,9 @@ struct WinEHHandlerType {
   } CatchObj = {};
   GlobalVariable *TypeDescriptor;
   MBBOrBasicBlock Handler;
+  /// FH4 continuation targets. Records with at most two targets use their
+  /// indices; larger records retain the address-return convention.
+  SmallVector<MBBOrBasicBlock, 2> Continuations;
 };
 
 struct WinEHTryBlockMapEntry {
@@ -74,6 +93,7 @@ struct WinEHTryBlockMapEntry {
   int TryHigh = -1;
   int CatchHigh = -1;
   SmallVector<WinEHHandlerType, 1> HandlerArray;
+  const FuncletPadInst *Owner = nullptr;
 };
 
 enum class ClrHandlerType { Catch, Finally, Fault, Filter };
@@ -93,12 +113,17 @@ struct WinEHFuncInfo {
   DenseMap<const InvokeInst *, int> InvokeStateMap;
   DenseMap<MCSymbol *, std::pair<int, MCSymbol *>> LabelToStateMap;
   DenseMap<const BasicBlock *, int> BlockToStateMap; // for AsynchEH
+  DenseMap<const MachineBasicBlock *, int> EHScopeMembership;
   SmallVector<CxxUnwindMapEntry, 4> CxxUnwindMap;
   SmallVector<WinEHTryBlockMapEntry, 4> TryBlockMap;
   SmallVector<SEHUnwindMapEntry, 4> SEHUnwindMap;
   SmallVector<ClrEHUnwindMapEntry, 4> ClrEHUnwindMap;
   int UnwindHelpFrameIdx = std::numeric_limits<int>::max();
   int PSPSymFrameIdx = std::numeric_limits<int>::max();
+  /// NTUW: the slot, at the same offset in the parent and in each funclet
+  /// frame, where a funclet saves the establisher frame it was called with.
+  /// __CxxFrameHandler3 reads it as a catch handler's dispFrame.
+  int FuncletParentFrameIdx = std::numeric_limits<int>::max();
 
   int getLastStateNumber() const { return CxxUnwindMap.size() - 1; }
 
