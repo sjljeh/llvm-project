@@ -26,6 +26,13 @@ public:
   void emitPrologue(MachineFunction &MF, MachineBasicBlock &MBB) const override;
   void emitEpilogue(MachineFunction &MF, MachineBasicBlock &MBB) const override;
 
+  /// Expand the NT_PROBE_STACK that emitPrologue placed before a Windows
+  /// frame allocation into stores to every page of the new frame.
+  void inlineStackProbe(MachineFunction &MF,
+                        MachineBasicBlock &PrologMBB) const override;
+
+  bool canUseAsPrologue(const MachineBasicBlock &MBB) const override;
+
   StackOffset getFrameIndexReference(const MachineFunction &MF, int FI,
                                      Register &FrameReg) const override;
 
@@ -33,6 +40,12 @@ public:
                                  MachineBasicBlock::iterator MI,
                                  ArrayRef<CalleeSavedInfo> CSI,
                                  const TargetRegisterInfo *TRI) const override;
+
+  bool
+  restoreCalleeSavedRegisters(MachineBasicBlock &MBB,
+                              MachineBasicBlock::iterator MI,
+                              MutableArrayRef<CalleeSavedInfo> CSI,
+                              const TargetRegisterInfo *TRI) const override;
 
   bool hasReservedCallFrame(const MachineFunction &MF) const override;
 
@@ -43,6 +56,9 @@ public:
                                            RegScavenger *RS) const override;
 
 private:
+  MachineBasicBlock *expandStackProbe(MachineFunction &MF,
+                                      MachineBasicBlock &MBB,
+                                      MachineInstr &MI) const;
   void emitInterruptEpilogueStub(MachineFunction &MF,
                                  MachineBasicBlock &MBB) const;
   void emitInterruptPrologueStub(MachineFunction &MF, MachineBasicBlock &MBB,

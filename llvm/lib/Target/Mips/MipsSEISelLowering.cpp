@@ -11,6 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "MipsSEISelLowering.h"
+#include "Mips.h"
 #include "MipsMachineFunction.h"
 #include "MipsRegisterInfo.h"
 #include "MipsSubtarget.h"
@@ -31,7 +32,9 @@
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
 #include "llvm/CodeGen/ValueTypes.h"
 #include "llvm/CodeGenTypes/MachineValueType.h"
+#include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DebugLoc.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/IntrinsicsMips.h"
 #include "llvm/Support/Casting.h"
@@ -264,6 +267,9 @@ MipsSETargetLowering::MipsSETargetLowering(const MipsTargetMachine &TM,
 
   setOperationAction(ISD::INTRINSIC_WO_CHAIN, MVT::i64, Custom);
   setOperationAction(ISD::INTRINSIC_W_CHAIN,  MVT::i64, Custom);
+  // llvm.localaddress and llvm.eh.recoverfp for Windows SEH.
+  if (Subtarget.getTargetTriple().isOSWindows())
+    setOperationAction(ISD::INTRINSIC_WO_CHAIN, MVT::i32, Custom);
 
   setOperationAction(ISD::SDIVREM, MVT::i32, Custom);
   setOperationAction(ISD::UDIVREM, MVT::i32, Custom);
@@ -1792,6 +1798,41 @@ static SDValue lowerMSABitClearImm(SDValue Op, SelectionDAG &DAG) {
   return DAG.getNode(ISD::AND, DL, ResTy, Op->getOperand(1), BitMask);
 }
 
+static bool mayParentRealignStack(const Function &Fn,
+                                  const MachineFunction &FilterMF,
+                                  const MipsSubtarget &Subtarget) {
+  if (Fn.isDeclaration())
+    return true;
+  if (Fn.hasFnAttribute("no-realign-stack"))
+    return false;
+  if (Fn.hasFnAttribute("stackrealign") ||
+      Fn.hasFnAttribute(Attribute::StackAlignment))
+    return true;
+  const Align StackAlign = Subtarget.getFrameLowering()->getStackAlign();
+  const DataLayout &DL = Fn.getDataLayout();
+  for (const Argument &Arg : Fn.args()) {
+    if (Arg.hasByValAttr()) {
+      if (MaybeAlign A = Arg.getParamAlign(); A && *A > StackAlign)
+        return true;
+      if (Type *Ty = Arg.getParamByValType();
+          Ty && Ty->isSized() && DL.getABITypeAlign(Ty) > StackAlign)
+        return true;
+    }
+  }
+  for (const BasicBlock &BB : Fn) {
+    for (const Instruction &I : BB) {
+      if (const auto *AI = dyn_cast<AllocaInst>(&I)) {
+        if (AI->getAlign() > StackAlign)
+          return true;
+      } else if (I.getType()->isSized() &&
+                 DL.getABITypeAlign(I.getType()) > StackAlign) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 SDValue MipsSETargetLowering::lowerINTRINSIC_WO_CHAIN(SDValue Op,
                                                       SelectionDAG &DAG) const {
   SDLoc DL(Op);
@@ -1799,6 +1840,40 @@ SDValue MipsSETargetLowering::lowerINTRINSIC_WO_CHAIN(SDValue Op,
   switch (Intrinsic) {
   default:
     return SDValue();
+  case Intrinsic::localaddress: {
+    // Outlined SEH code addresses the parent's escaped locals from its
+    // incoming $sp (or incoming $sp rounded down to MaxAlign in a realigned
+    // frame). Frame index elimination resolves that from $sp, $fp, or $s7.
+    MachineFunction &MF = DAG.getMachineFunction();
+    int FI = MF.getInfo<MipsFunctionInfo>()->getWinEHLocalAddressFI(MF);
+    return DAG.getFrameIndex(FI, Op.getValueType());
+  }
+  case Intrinsic::eh_recoverfp: {
+    // The NT dispatcher passes a filter the parent's establisher frame. It is
+    // the parent's incoming $sp, less the first step of a two-step frame
+    // allocation, which the parent publishes as $parent_frame_offset. When the
+    // parent may dynamically realign its stack, also mask with the published
+    // $parent_frame_mask (-MaxAlign, or -1 if not realigned).
+    SDValue IncomingFP = Op.getOperand(2);
+    auto *GSD = dyn_cast<GlobalAddressSDNode>(Op.getOperand(1));
+    auto *Fn = dyn_cast_or_null<Function>(GSD ? GSD->getGlobal() : nullptr);
+    if (!Fn || !Fn->hasPersonalityFn())
+      return IncomingFP;
+    StringRef ParentName = GlobalValue::dropLLVMManglingEscape(Fn->getName());
+    MCContext &Ctx = DAG.getMachineFunction().getContext();
+    MCSymbol *OffsetSym = Ctx.getOrCreateParentFrameOffsetSymbol(ParentName);
+    EVT VT = Op.getValueType();
+    SDValue Offset =
+        DAG.getNode(ISD::LOCAL_RECOVER, DL, VT, DAG.getMCSymbol(OffsetSym, VT));
+    SDValue Addr = DAG.getNode(ISD::ADD, DL, VT, IncomingFP, Offset);
+    if (mayParentRealignStack(*Fn, DAG.getMachineFunction(), Subtarget)) {
+      MCSymbol *MaskSym = getMipsParentFrameMaskSymbol(Ctx, ParentName);
+      SDValue Mask =
+          DAG.getNode(ISD::LOCAL_RECOVER, DL, VT, DAG.getMCSymbol(MaskSym, VT));
+      Addr = DAG.getNode(ISD::AND, DL, VT, Addr, Mask);
+    }
+    return Addr;
+  }
   case Intrinsic::mips_shilo:
     return lowerDSPIntr(Op, DAG, MipsISD::SHILO);
   case Intrinsic::mips_dpau_h_qbl:

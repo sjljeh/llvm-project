@@ -16,6 +16,7 @@
 ; MIPSEL-LABEL: _Z3fooi:
 ; MIPSEL:       # %bb.0: # %entry
 ; MIPSEL-NEXT:    addiu $sp, $sp, -16
+; MIPSEL-NEXT:    .seh_endprologue
 ; MIPSEL-NEXT:    sltiu	$1, $4, 7
 ; MIPSEL-NEXT:    beqz $1, .LBB0_6
 ; MIPSEL-NEXT:    sw $4, 4($sp)

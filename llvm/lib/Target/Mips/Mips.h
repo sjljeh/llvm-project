@@ -22,20 +22,31 @@
 #include "llvm/IR/PassManager.h"
 #include "llvm/Support/CodeGen.h"
 #include "llvm/Target/TargetMachine.h"
+#include <memory>
 
 #define IsMFLOMFHI(instr)                                                      \
   (instr == Mips::MFLO || instr == Mips::MFLO64 || instr == Mips::MFHI ||      \
    instr == Mips::MFHI64)
 
 namespace llvm {
+class AsmPrinter;
+class AsmPrinterHandler;
 class FunctionPass;
 class InstructionSelector;
+class MCContext;
+class MCSymbol;
 class MipsRegisterBankInfo;
 class MipsSubtarget;
 class MipsTargetMachine;
-class MipsTargetMachine;
 class ModulePass;
 class PassRegistry;
+
+/// Synthesizes NTUW unwind rules from emitted instructions.
+std::unique_ptr<AsmPrinterHandler> createMipsNTUWRuleTracker(AsmPrinter &AP);
+
+/// Returns the assembler symbol holding the stack realignment mask applied to
+/// a Windows SEH parent's recovered incoming $sp (-MaxAlign or -1).
+MCSymbol *getMipsParentFrameMaskSymbol(MCContext &Ctx, StringRef FuncName);
 
 class Mips16ISelDAGPass : public SelectionDAGISelPass {
 public:

@@ -2416,6 +2416,49 @@ class PseudoReturnBase<RegisterOperand RO> : MipsPseudo<(outs), (ins RO:$rs),
 
 def PseudoReturn : PseudoReturnBase<GPR32Opnd>;
 
+let isCodeGenOnly = 1, hasSideEffects = 1, hasNoSchedulingInfo = 1,
+    isMeta = 1 in
+def SEH_PrologEnd : MipsPseudo<(outs), (ins), []>;
+// NTUW: the establisher frame is the CFA less $offset (two-step frames).
+let isCodeGenOnly = 1, hasSideEffects = 1, hasNoSchedulingInfo = 1,
+    isMeta = 1 in
+def SEH_Establisher : MipsPseudo<(outs), (ins i32imm:$offset), []>;
+
+// Windows stack probes. PROBED_ALLOCA_NT touches each page between $sp and
+// the new $sp, then sets $sp (MipsTargetLowering::emitProbedAlloca).
+// NT_PROBE_STACK marks where the prologue probes the fixed frame; its
+// operands are the current and final $sp, as offsets below the incoming $sp
+// (MipsSEFrameLowering::inlineStackProbe).
+def MipsProbedAlloca : SDNode<"MipsISD::PROBED_ALLOCA",
+                              SDTypeProfile<0, 1, [SDTCisVT<0, i32>]>,
+                              [SDNPHasChain, SDNPMayStore]>;
+let isCodeGenOnly = 1, hasSideEffects = 1, hasNoSchedulingInfo = 1,
+    usesCustomInserter = 1, Defs = [R29], Uses = [R29] in
+def PROBED_ALLOCA_NT : MipsPseudo<(outs), (ins GPR32Opnd:$newsp),
+                                  [(MipsProbedAlloca GPR32Opnd:$newsp)]>;
+let isCodeGenOnly = 1, hasSideEffects = 1, hasNoSchedulingInfo = 1,
+    Uses = [R29] in
+def NT_PROBE_STACK : MipsPseudo<(outs), (ins i32imm:$cur, i32imm:$final), []>;
+
+// The assembler-time offset from a parent function's NT establisher frame to
+// its llvm.localaddress, used by llvm.eh.recoverfp in SEH filters.
+def MipsLocalRecover : SDNode<"ISD::LOCAL_RECOVER",
+                              SDTypeProfile<1, 1, [SDTCisSameAs<0, 1>,
+                                                   SDTCisInt<1>]>>;
+let isCodeGenOnly = 1, hasSideEffects = 0, hasNoSchedulingInfo = 1,
+    Size = 8 in
+def SEH_RecoverFrameOffset : MipsPseudo<
+    (outs GPR32Opnd:$dst), (ins i32imm:$offset),
+    [(set GPR32Opnd:$dst, (MipsLocalRecover mcsym:$offset))]>;
+
+let isTerminator = 1, hasSideEffects = 1, isBarrier = 1, hasCtrlDep = 1,
+    isCodeGenOnly = 1, isReturn = 1, isEHScopeReturn = 1,
+    hasNoSchedulingInfo = 1 in {
+  def CLEANUPRET : MipsPseudo<(outs), (ins), [(cleanupret bb)]>;
+  def CATCHRET : MipsPseudo<(outs), (ins brtarget:$dst, brtarget:$from),
+                            [(catchret bb:$dst, bb:$from)]>;
+}
+
 // Exception handling related node and instructions.
 // The conversion sequence is:
 // ISD::EH_RETURN -> MipsISD::EH_RETURN ->
