@@ -14,6 +14,7 @@
 #include "Targets.h"
 
 #include "Targets/AArch64.h"
+#include "Targets/Alpha.h"
 #include "Targets/AMDGPU.h"
 #include "Targets/ARC.h"
 #include "Targets/ARM.h"
@@ -42,6 +43,7 @@
 #include "Targets/Xtensa.h"
 #include "clang/Basic/Diagnostic.h"
 #include "clang/Basic/DiagnosticFrontend.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/TargetParser/Triple.h"
 
@@ -134,6 +136,41 @@ std::unique_ptr<TargetInfo> AllocateTarget(const llvm::Triple &Triple,
 
   case llvm::Triple::lanai:
     return std::make_unique<LanaiTargetInfo>(Triple, Opts);
+
+  case llvm::Triple::alpha:
+    switch (os) {
+    case llvm::Triple::Win32: {
+      bool IsTASO = Opts.ABI == "taso";
+      auto UpdateTASO = [&](const std::vector<std::string> &Features) {
+        for (const StringRef Feature : Features) {
+          if (Feature == "+taso")
+            IsTASO = true;
+          else if (Feature == "-taso")
+            IsTASO = false;
+        }
+      };
+      UpdateTASO(Opts.Features);
+      UpdateTASO(Opts.FeaturesAsWritten);
+      if (Triple.isKnownWindowsMSVCEnvironment()) {
+        if (IsTASO)
+          return std::make_unique<MicrosoftAlphaTargetInfo>(Triple, Opts);
+        return std::make_unique<MicrosoftAlpha64TargetInfo>(Triple, Opts);
+      }
+      if (IsTASO)
+        return std::make_unique<WindowsAlphaTargetInfo>(Triple, Opts);
+      return std::make_unique<WindowsAlpha64TargetInfo>(Triple, Opts);
+    }
+    case llvm::Triple::Linux:
+      return std::make_unique<LinuxTargetInfo<Alpha64TargetInfo>>(Triple, Opts);
+    case llvm::Triple::NetBSD:
+      return std::make_unique<NetBSDTargetInfo<Alpha64TargetInfo>>(Triple,
+                                                                   Opts);
+    case llvm::Triple::OpenBSD:
+      return std::make_unique<OpenBSDTargetInfo<Alpha64TargetInfo>>(Triple,
+                                                                    Opts);
+    default:
+      return std::make_unique<Alpha64TargetInfo>(Triple, Opts);
+    }
 
   case llvm::Triple::aarch64_32:
     if (Triple.isOSDarwin())
@@ -393,6 +430,14 @@ std::unique_ptr<TargetInfo> AllocateTarget(const llvm::Triple &Triple,
       return std::make_unique<LinuxTargetInfo<PPC32TargetInfo>>(Triple, Opts);
     case llvm::Triple::FreeBSD:
       return std::make_unique<FreeBSDTargetInfo<PPC32TargetInfo>>(Triple, Opts);
+    case llvm::Triple::Win32:
+      switch (Triple.getEnvironment()) {
+      case llvm::Triple::MSVC:
+      case llvm::Triple::UnknownEnvironment:
+        return std::make_unique<MicrosoftPPC32TargetInfo>(Triple, Opts);
+      default:
+        return nullptr;
+      }
     default:
       return std::make_unique<PPC32TargetInfo>(Triple, Opts);
     }
@@ -443,6 +488,15 @@ std::unique_ptr<TargetInfo> AllocateTarget(const llvm::Triple &Triple,
     switch (os) {
     case llvm::Triple::RTEMS:
       return std::make_unique<RTEMSTargetInfo<RISCV32TargetInfo>>(Triple, Opts);
+    case llvm::Triple::Win32:
+      switch (Triple.getEnvironment()) {
+      case llvm::Triple::GNU:
+      case llvm::Triple::Cygnus:
+        return std::make_unique<MinGWRISCV32TargetInfo>(Triple, Opts);
+      case llvm::Triple::MSVC:
+      default: // Assume MSVC for unknown environments
+        return std::make_unique<MicrosoftRISCV32TargetInfo>(Triple, Opts);
+      }
     case llvm::Triple::NetBSD:
       return std::make_unique<NetBSDTargetInfo<RISCV32TargetInfo>>(Triple,
                                                                    Opts);
@@ -464,6 +518,15 @@ std::unique_ptr<TargetInfo> AllocateTarget(const llvm::Triple &Triple,
     switch (os) {
     case llvm::Triple::RTEMS:
       return std::make_unique<RTEMSTargetInfo<RISCV64TargetInfo>>(Triple, Opts);
+    case llvm::Triple::Win32:
+      switch (Triple.getEnvironment()) {
+      case llvm::Triple::GNU:
+      case llvm::Triple::Cygnus:
+        return std::make_unique<MinGWRISCV64TargetInfo>(Triple, Opts);
+      case llvm::Triple::MSVC:
+      default: // Assume MSVC for unknown environments
+        return std::make_unique<MicrosoftRISCV64TargetInfo>(Triple, Opts);
+      }
     case llvm::Triple::FreeBSD:
       return std::make_unique<FreeBSDTargetInfo<RISCV64TargetInfo>>(Triple,
                                                                     Opts);

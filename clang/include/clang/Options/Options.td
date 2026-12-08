@@ -3700,6 +3700,12 @@ def fms_compatibility_version
       HelpText<"Dot-separated value representing the Microsoft compiler "
                "version number to report in _MSC_VER (0 = don't define it "
                "(default))">;
+def fms_cxx_eh4 : Flag<["-"], "fms-cxx-eh4">, Group<f_Group>,
+  Visibility<[ClangOption, CC1Option]>,
+  HelpText<"Use the compact Microsoft C++ exception handling metadata">;
+def fno_ms_cxx_eh4 : Flag<["-"], "fno-ms-cxx-eh4">, Group<f_Group>,
+  Visibility<[ClangOption, CC1Option]>,
+  HelpText<"Use legacy Microsoft C++ exception handling metadata">;
 def fms_runtime_lib_EQ : Joined<["-"], "fms-runtime-lib=">, Group<f_Group>,
   Flags<[]>, Visibility<[ClangOption, CLOption, FlangOption]>,
   Values<"static,static_dbg,dll,dll_dbg">,
@@ -5732,6 +5738,8 @@ def mmcu_EQ : Joined<["-"], "mmcu=">, Group<m_Group>;
 def msim : Flag<["-"], "msim">, Group<m_Group>;
 def mfix_and_continue : Flag<["-"], "mfix-and-continue">, Group<clang_ignored_m_Group>;
 def mieee_fp : Flag<["-"], "mieee-fp">, Group<clang_ignored_m_Group>;
+def mtaso : Flag<["-"], "mtaso">, Group<m_Group>,
+  HelpText<"Constrain Alpha code to the low address space">;
 def minline_all_stringops : Flag<["-"], "minline-all-stringops">, Group<clang_ignored_m_Group>;
 def mno_inline_all_stringops : Flag<["-"], "mno-inline-all-stringops">, Group<clang_ignored_m_Group>;
 } // let Flags = [TargetSpecific]
@@ -9658,6 +9666,8 @@ def _SLASH_help : CLFlag<"help", [CLOption, DXCOption]>, Alias<help>,
 def _SLASH_HELP : CLFlag<"HELP">, Alias<help>;
 def _SLASH_hotpatch : CLFlag<"hotpatch">, Alias<fms_hotpatch>,
   HelpText<"Create hotpatchable image">;
+def _SLASH_d2FH4 : CLFlag<"d2FH4">, Alias<fms_cxx_eh4>;
+def _SLASH_d2FH4_ : CLFlag<"d2FH4-">, Alias<fno_ms_cxx_eh4>;
 def _SLASH_I : CLJoinedOrSeparate<"I", [CLOption, DXCOption]>,
   HelpText<"Add directory to include search path">, MetaVarName<"<dir>">,
   Alias<I>;
@@ -9706,6 +9716,12 @@ def _SLASH_Qvec : CLFlag<"Qvec">,
   HelpText<"Enable the loop vectorization passes">, Alias<fvectorize>;
 def _SLASH_Qvec_ : CLFlag<"Qvec-">,
   HelpText<"Disable the loop vectorization passes">, Alias<fno_vectorize>;
+def _SLASH_QA : CLCompileJoined<"QA">,
+  HelpText<"Alpha-specific CPU options">;
+def _SLASH_QM : CLCompileJoined<"QM">,
+  HelpText<"MIPS-specific CPU options">;
+def _SLASH_QP : CLCompileJoined<"QP">,
+  HelpText<"PowerPC-specific CPU options">;
 def _SLASH_showIncludes : CLFlag<"showIncludes">,
   HelpText<"Print info about included files to stderr">;
 def _SLASH_showIncludes_user : CLFlag<"showIncludes:user">,

@@ -123,6 +123,11 @@ createTargetCodeGenInfo(CodeGenModule &CGM) {
   default:
     return createDefaultTargetCodeGenInfo(CGM);
 
+  case llvm::Triple::alpha:
+    if (Triple.isOSWindows())
+      return createWindowsAlphaTargetCodeGenInfo(CGM);
+    return createAlphaTargetCodeGenInfo(CGM);
+
   case llvm::Triple::m68k:
     return createM68kTargetCodeGenInfo(CGM);
   case llvm::Triple::mips:
@@ -241,6 +246,8 @@ createTargetCodeGenInfo(CodeGenModule &CGM) {
     else if (ABIStr.ends_with("d"))
       ABIFLen = 64;
     bool EABI = ABIStr.ends_with("e");
+    if (Triple.isOSWindows())
+      return createWindowsRISCVTargetCodeGenInfo(CGM, XLen, ABIFLen, EABI);
     return createRISCVTargetCodeGenInfo(CGM, XLen, ABIFLen, EABI);
   }
 
@@ -1598,7 +1605,8 @@ void CodeGenModule::Release() {
   // non-empty value.
   if (StringRef ABIStr = Target.getABI();
       !ABIStr.empty() && (T.isARM() || T.isThumb() || T.isRISCV() ||
-                          T.isPPC() || T.isLoongArch() || T.isWasm())) {
+                          T.isPPC() || T.isLoongArch() || T.isWasm() ||
+                          T.isAlpha())) {
     getModule().addModuleFlag(llvm::Module::Error, "target-abi",
                               llvm::MDString::get(VMContext, ABIStr));
   }

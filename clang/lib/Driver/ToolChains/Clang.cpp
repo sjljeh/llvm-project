@@ -1237,13 +1237,15 @@ static bool isSignedCharDefault(const llvm::Triple &Triple) {
       return true;
     return false;
 
+  case llvm::Triple::ppcle:
+  case llvm::Triple::riscv32:
+  case llvm::Triple::riscv64:
+    return Triple.isOSWindows();
+
   case llvm::Triple::csky:
   case llvm::Triple::hexagon:
   case llvm::Triple::msp430:
-  case llvm::Triple::ppcle:
   case llvm::Triple::ppc64le:
-  case llvm::Triple::riscv32:
-  case llvm::Triple::riscv64:
   case llvm::Triple::riscv32be:
   case llvm::Triple::riscv64be:
   case llvm::Triple::systemz:
@@ -1621,6 +1623,13 @@ void Clang::RenderTargetOptions(const llvm::Triple &EffectiveTriple,
   case llvm::Triple::aarch64_32:
   case llvm::Triple::aarch64_be:
     AddAArch64TargetArgs(Args, CmdArgs);
+    break;
+
+  case llvm::Triple::alpha:
+    if (EffectiveTriple.isOSWindows() && Args.hasArg(options::OPT_mtaso)) {
+      CmdArgs.push_back("-target-abi");
+      CmdArgs.push_back("taso");
+    }
     break;
 
   case llvm::Triple::amdgpu:
@@ -3903,6 +3912,25 @@ static void RenderSSPOptions(const Driver &D, const ToolChain &TC,
 static void RenderSCPOptions(const ToolChain &TC, const ArgList &Args,
                              ArgStringList &CmdArgs) {
   const llvm::Triple &EffectiveTriple = TC.getEffectiveTriple();
+
+  if (EffectiveTriple.isOSWindows() &&
+      (EffectiveTriple.getArch() == llvm::Triple::ppcle ||
+       EffectiveTriple.getArch() == llvm::Triple::mipsel ||
+       EffectiveTriple.getArch() == llvm::Triple::alpha)) {
+    // Windows guard pages require every page of a growing stack to be touched.
+    // PowerPC, MIPS and Alpha use inline probes instead of a stack checking
+    // helper.
+    bool Enable = true;
+    if (const Arg *A = Args.getLastArg(options::OPT_fstack_clash_protection,
+                                       options::OPT_fno_stack_clash_protection,
+                                       options::OPT_mstack_arg_probe,
+                                       options::OPT_mno_stack_arg_probe))
+      Enable = A->getOption().matches(options::OPT_fstack_clash_protection) ||
+               A->getOption().matches(options::OPT_mstack_arg_probe);
+    if (Enable)
+      CmdArgs.push_back("-fstack-clash-protection");
+    return;
+  }
 
   if (!EffectiveTriple.isOSFreeBSD() && !EffectiveTriple.isOSLinux() &&
       !EffectiveTriple.isOSFuchsia())
@@ -7353,6 +7381,8 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
   }
 
   Args.AddLastArg(CmdArgs, options::OPT_fms_hotpatch);
+  Args.AddLastArg(CmdArgs, options::OPT_fms_cxx_eh4,
+                  options::OPT_fno_ms_cxx_eh4);
 
   if (Args.hasArg(options::OPT_fms_secure_hotpatch_functions_file))
     Args.AddLastArg(CmdArgs, options::OPT_fms_secure_hotpatch_functions_file);
@@ -9007,6 +9037,30 @@ void Clang::AddClangCLArgs(const ArgList &Args, types::ID InputType,
       CmdArgs.push_back("-sys-header-deps");
   }
 
+  if (getToolChain().getTriple().isAlpha()) {
+    const Arg *LastIEEEArg = nullptr;
+    for (const Arg *A : Args.filtered(options::OPT__SLASH_QA)) {
+      StringRef Value = A->getValue();
+      if (Value.equals_insensitive("ieee") ||
+          Value.equals_insensitive("ieee0") ||
+          Value.equals_insensitive("ieee1") ||
+          Value.equals_insensitive("ieee2")) {
+        A->claim();
+        LastIEEEArg = A;
+      }
+    }
+    if (LastIEEEArg) {
+      StringRef Value = LastIEEEArg->getValue();
+      if (Value.equals_insensitive("ieee0")) {
+        CmdArgs.push_back("-ffp-exception-behavior=ignore");
+        CmdArgs.push_back("-fdenormal-fp-math=positive-zero");
+      } else {
+        CmdArgs.push_back("-ffp-exception-behavior=strict");
+        CmdArgs.push_back("-fdenormal-fp-math=ieee");
+      }
+    }
+  }
+
   // This controls whether or not we emit RTTI data for polymorphic types.
   if (Args.hasFlag(options::OPT__SLASH_GR_, options::OPT__SLASH_GR,
                    /*Default=*/false))
@@ -9591,6 +9645,14 @@ void ClangAs::ConstructJob(Compilation &C, const JobAction &JA,
   case llvm::Triple::riscv32be:
   case llvm::Triple::riscv64be:
     AddRISCVTargetArgs(Args, CmdArgs);
+    break;
+
+  case llvm::Triple::alpha:
+    if (getToolChain().getTriple().isOSWindows() &&
+        Args.hasArg(options::OPT_mtaso)) {
+      CmdArgs.push_back("-target-abi");
+      CmdArgs.push_back("taso");
+    }
     break;
 
   case llvm::Triple::hexagon:
