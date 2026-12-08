@@ -40,15 +40,17 @@ struct WriterParams {
   std::vector<std::string> Include;   // Additional folders to search for files.
   bool NoInclude;                     // Ignore the INCLUDE variable.
   StringRef InputFilePath;            // The full path of the input file.
-  int CodePage = CpAcp;               // The codepage for interpreting characters.
-  bool ShowIncludes = false;          // Report resource-file dependencies.
+  int CodePage = CpAcp;             // The initial/default codepage for input characters.
+  int EscapeCodePage = CpWin1252;   // The codepage for narrow escape sequences.
+  bool ShowIncludes = false;        // Report resource-file dependencies.
 };
 
 class ResourceFileWriter : public Visitor {
 public:
   ResourceFileWriter(const WriterParams &Params,
                      std::unique_ptr<raw_fd_ostream> Stream)
-      : Params(Params), FS(std::move(Stream)), IconCursorID(1) {
+      : Params(Params), ActiveCodePage(Params.CodePage), FS(std::move(Stream)),
+        IconCursorID(1) {
     assert(FS && "Output stream needs to be provided to the serializator");
   }
 
@@ -66,6 +68,7 @@ public:
 
   Error visitCaptionStmt(const CaptionStmt *) override;
   Error visitCharacteristicsStmt(const CharacteristicsStmt *) override;
+  Error visitCodePageStmt(const CodePageResource *) override;
   Error visitClassStmt(const ClassStmt *) override;
   Error visitExStyleStmt(const ExStyleStmt *) override;
   Error visitFontStmt(const FontStmt *) override;
@@ -110,7 +113,11 @@ public:
     using BundleKey = std::pair<uint16_t, uint16_t>;
     // Each bundle is in fact an array of 16 strings.
     struct Bundle {
-      std::array<std::optional<std::vector<StringRef>>, 16> Data;
+      struct StringEntry {
+        std::vector<StringRef> Strings;
+        int CodePage;
+      };
+      std::array<std::optional<StringEntry>, 16> Data;
       ObjectInfo DeclTimeInfo;
       uint16_t MemoryFlags;
       Bundle(const ObjectInfo &Info, uint16_t Flags)
@@ -180,6 +187,7 @@ private:
   Error writeVersionInfoValue(const VersionInfoValue &);
 
   const WriterParams &Params;
+  int ActiveCodePage;
 
   // Output stream handling.
   std::unique_ptr<raw_fd_ostream> FS;
@@ -210,6 +218,7 @@ private:
   Error writeIntOrString(const IntOrString &Data);
 
   void writeRCInt(RCInt);
+  Error writeDataElements(ArrayRef<IntOrString> Data, StringRef Context);
 
   Error appendFile(StringRef Filename);
 

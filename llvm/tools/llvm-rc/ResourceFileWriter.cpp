@@ -21,6 +21,8 @@
 #include "llvm/Support/Process.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <limits>
+
 using namespace llvm::support;
 
 // Take an expression returning llvm::Error and forward the error if it exists.
@@ -62,25 +64,6 @@ static Error checkNumberFits(uint32_t Number, size_t MaxBits,
 template <typename FitType>
 static Error checkNumberFits(uint32_t Number, const Twine &FieldName) {
   return checkNumberFits(Number, sizeof(FitType) * 8, FieldName);
-}
-
-// A similar function for signed integers.
-template <typename FitType>
-static Error checkSignedNumberFits(uint32_t Number, const Twine &FieldName,
-                                   bool CanBeNegative) {
-  int32_t SignedNum = Number;
-  if (SignedNum < std::numeric_limits<FitType>::min() ||
-      SignedNum > std::numeric_limits<FitType>::max())
-    return createError(FieldName + " (" + Twine(SignedNum) +
-                           ") does not fit in " + Twine(sizeof(FitType) * 8) +
-                           "-bit signed integer type.",
-                       std::errc::value_too_large);
-
-  if (!CanBeNegative && SignedNum < 0)
-    return createError(FieldName + " (" + Twine(SignedNum) +
-                       ") cannot be negative.");
-
-  return Error::success();
 }
 
 static Error checkRCInt(RCInt Number, const Twine &FieldName) {
@@ -146,7 +129,7 @@ enum class NullHandlingMethod {
 // For identifiers, this is no-op.
 static Error processString(StringRef Str, NullHandlingMethod NullHandler,
                            bool &IsLongString, SmallVectorImpl<UTF16> &Result,
-                           int CodePage) {
+                           int CodePage, int EscapeCodePage) {
   bool IsString = stripQuotes(Str, IsLongString);
   SmallVector<UTF16, 128> Chars;
 
@@ -192,20 +175,20 @@ static Error processString(StringRef Str, NullHandlingMethod NullHandler,
     Result.push_back(Char);
     return Error::success();
   };
-  auto AddEscapedChar = [AddRes, IsLongString, CodePage](UTF16 Char) -> Error {
+  auto AddEscapedChar = [AddRes, IsLongString,
+                         EscapeCodePage](UTF16 Char) -> Error {
     if (!IsLongString) {
-      // Escaped chars in narrow strings have to be interpreted according to
-      // the chosen code page.
       if (Char > 0xFF)
         return createError("Non-8-bit escaped char (" + Twine(Char) +
                            ") can't occur in narrow string");
-      if (CodePage == CpUtf8) {
-        if (Char >= 0x80)
-          return createError("Unable to interpret single byte (" + Twine(Char) +
-                             ") as UTF-8");
-      } else if (CodePage == CpWin1252) {
+
+      // Narrow escape sequences are interpreted using the CLI/default escape
+      // code page (CP1252 by default, matching rc.exe).
+      if (EscapeCodePage == CpUtf8 && Char > 0x7F) {
+        Char = UNI_REPLACEMENT_CHAR;
+      } else if (EscapeCodePage == CpWin1252) {
         Char = cp1252ToUnicode(Char);
-      } else {
+      } else if (EscapeCodePage != CpUtf8) {
         // Unknown/unsupported codepage, only allow ASCII input.
         if (Char > 0x7F)
           return createError("Non-ASCII 8-bit codepoint (" + Twine(Char) +
@@ -371,8 +354,8 @@ Error ResourceFileWriter::writeCString(StringRef Str, bool WriteTerminator) {
   SmallVector<UTF16, 128> ProcessedString;
   bool IsLongString;
   RETURN_IF_ERROR(processString(Str, NullHandlingMethod::CutAtNull,
-                                IsLongString, ProcessedString,
-                                Params.CodePage));
+                                IsLongString, ProcessedString, ActiveCodePage,
+                                Params.EscapeCodePage));
   for (auto Ch : ProcessedString)
     writeInt<uint16_t>(Ch);
   if (WriteTerminator)
@@ -398,6 +381,36 @@ void ResourceFileWriter::writeRCInt(RCInt Value) {
     writeInt<uint32_t>(Value);
   else
     writeInt<uint16_t>(Value);
+}
+
+Error ResourceFileWriter::writeDataElements(ArrayRef<IntOrString> Data,
+                                            StringRef Context) {
+  for (const auto &Elem : Data) {
+    if (Elem.isInt()) {
+      RETURN_IF_ERROR(checkRCInt(Elem.getInt(), Twine("Number in ") + Context));
+      writeRCInt(Elem.getInt());
+      continue;
+    }
+
+    SmallVector<UTF16, 128> ProcessedString;
+    bool IsLongString;
+    RETURN_IF_ERROR(processString(
+        Elem.getString(), NullHandlingMethod::UserResource, IsLongString,
+        ProcessedString, ActiveCodePage, Params.EscapeCodePage));
+
+    for (auto Ch : ProcessedString) {
+      if (IsLongString) {
+        writeInt(Ch);
+        continue;
+      }
+
+      RETURN_IF_ERROR(checkNumberFits<uint8_t>(
+          Ch, Twine("Character in narrow string in ") + Context));
+      writeInt<uint8_t>(Ch);
+    }
+  }
+
+  return Error::success();
 }
 
 Error ResourceFileWriter::appendFile(StringRef Filename) {
@@ -516,6 +529,17 @@ Error ResourceFileWriter::visitVersionInfoResource(const RCResource *Res) {
 Error ResourceFileWriter::visitCharacteristicsStmt(
     const CharacteristicsStmt *Stmt) {
   ObjectData.Characteristics = Stmt->Value;
+  return Error::success();
+}
+
+Error ResourceFileWriter::visitCodePageStmt(const CodePageResource *Stmt) {
+  if (!Stmt->CodePage) {
+    ActiveCodePage = Params.CodePage;
+    return Error::success();
+  }
+  if (*Stmt->CodePage > 0xffff)
+    return createError("Invalid code page: " + Twine(*Stmt->CodePage));
+  ActiveCodePage = static_cast<int>(*Stmt->CodePage);
   return Error::success();
 }
 
@@ -1036,15 +1060,7 @@ Error ResourceFileWriter::writeSingleDialogControl(const Control &Ctl,
     writeObject(Prefix);
   }
 
-  // Common fixed-length part.
-  RETURN_IF_ERROR(checkSignedNumberFits<int16_t>(
-      Ctl.X, "Dialog control x-coordinate", true));
-  RETURN_IF_ERROR(checkSignedNumberFits<int16_t>(
-      Ctl.Y, "Dialog control y-coordinate", true));
-  RETURN_IF_ERROR(
-      checkSignedNumberFits<int16_t>(Ctl.Width, "Dialog control width", false));
-  RETURN_IF_ERROR(checkSignedNumberFits<int16_t>(
-      Ctl.Height, "Dialog control height", false));
+  // Common fixed-length part. rc.exe truncates these values to 16 bits.
   struct {
     ulittle16_t X;
     ulittle16_t Y;
@@ -1080,8 +1096,21 @@ Error ResourceFileWriter::writeSingleDialogControl(const Control &Ctl,
   RETURN_IF_ERROR(checkIntOrString(Ctl.Title, "Control reference ID"));
   RETURN_IF_ERROR(writeIntOrString(Ctl.Title));
 
-  // # bytes of extra creation data count. Don't pass any.
-  writeInt<uint16_t>(0);
+  // The creation data is prefixed by its size in bytes.
+  uint64_t DataSizeLoc = writeInt<uint16_t>(0);
+  uint64_t DataLoc = tell();
+  if (!Ctl.CreationData.empty()) {
+    if (!IsExtended)
+      return createError("Control creation data is only supported in DIALOGEX");
+    RETURN_IF_ERROR(
+        writeDataElements(Ctl.CreationData, "control creation data"));
+  }
+  uint64_t DataSize = tell() - DataLoc;
+  if (DataSize > std::numeric_limits<uint16_t>::max())
+    return createError("Control creation data size (" + Twine(DataSize) +
+                           ") does not fit in 16 bits.",
+                       std::errc::value_too_large);
+  writeObjectAt(ulittle16_t(DataSize), DataSizeLoc);
 
   return Error::success();
 }
@@ -1144,14 +1173,7 @@ Error ResourceFileWriter::writeDialogBody(const RCResource *Base) {
   // Now, a common part. First, fixed-length fields.
   RETURN_IF_ERROR(checkNumberFits<uint16_t>(Res->Controls.size(),
                                             "Number of dialog controls"));
-  RETURN_IF_ERROR(
-      checkSignedNumberFits<int16_t>(Res->X, "Dialog x-coordinate", true));
-  RETURN_IF_ERROR(
-      checkSignedNumberFits<int16_t>(Res->Y, "Dialog y-coordinate", true));
-  RETURN_IF_ERROR(
-      checkSignedNumberFits<int16_t>(Res->Width, "Dialog width", false));
-  RETURN_IF_ERROR(
-      checkSignedNumberFits<int16_t>(Res->Height, "Dialog height", false));
+  // rc.exe truncates coordinates and dimensions to 16 bits.
   struct {
     ulittle16_t Count;
     ulittle16_t PosX;
@@ -1341,7 +1363,8 @@ Error ResourceFileWriter::insertStringIntoBundle(
   if (Bundle.Data[StringLoc])
     return createError("Multiple STRINGTABLE strings located under ID " +
                        Twine(StringID));
-  Bundle.Data[StringLoc] = String;
+  Bundle.Data[StringLoc] =
+      StringTableInfo::Bundle::StringEntry{String, ActiveCodePage};
   return Error::success();
 }
 
@@ -1354,9 +1377,11 @@ Error ResourceFileWriter::writeStringTableBundleBody(const RCResource *Base) {
     SmallVector<UTF16, 128> Data;
     if (Res->Bundle.Data[ID]) {
       bool IsLongString;
-      for (StringRef S : *Res->Bundle.Data[ID])
+      for (StringRef S : Res->Bundle.Data[ID]->Strings)
         RETURN_IF_ERROR(processString(S, NullHandlingMethod::CutAtDoubleNull,
-                                      IsLongString, Data, Params.CodePage));
+                                      IsLongString, Data,
+                                      Res->Bundle.Data[ID]->CodePage,
+                                      Params.EscapeCodePage));
       if (AppendNull)
         Data.push_back('\0');
     }
@@ -1394,33 +1419,7 @@ Error ResourceFileWriter::writeUserDefinedBody(const RCResource *Base) {
   if (Res->IsFileResource)
     return appendFile(Res->FileLoc);
 
-  for (auto &Elem : Res->Contents) {
-    if (Elem.isInt()) {
-      RETURN_IF_ERROR(
-          checkRCInt(Elem.getInt(), "Number in user-defined resource"));
-      writeRCInt(Elem.getInt());
-      continue;
-    }
-
-    SmallVector<UTF16, 128> ProcessedString;
-    bool IsLongString;
-    RETURN_IF_ERROR(
-        processString(Elem.getString(), NullHandlingMethod::UserResource,
-                      IsLongString, ProcessedString, Params.CodePage));
-
-    for (auto Ch : ProcessedString) {
-      if (IsLongString) {
-        writeInt(Ch);
-        continue;
-      }
-
-      RETURN_IF_ERROR(checkNumberFits<uint8_t>(
-          Ch, "Character in narrow string in user-defined resource"));
-      writeInt<uint8_t>(Ch);
-    }
-  }
-
-  return Error::success();
+  return writeDataElements(Res->Contents, "user-defined resource");
 }
 
 // --- VersionInfoResourceResource helpers. --- //
@@ -1558,16 +1557,16 @@ Error ResourceFileWriter::writeVersionInfoBody(const RCResource *Base) {
   };
 
   auto FileVer = GetField(VersionInfoFixed::FtFileVersion);
-  RETURN_IF_ERROR(checkNumberFits<uint16_t>(*llvm::max_element(FileVer),
-                                            "FILEVERSION fields"));
-  FixedInfo.FileVersionMS = (FileVer[0] << 16) | FileVer[1];
-  FixedInfo.FileVersionLS = (FileVer[2] << 16) | FileVer[3];
+  FixedInfo.FileVersionMS =
+      ((FileVer[0] & 0xffff) << 16) | (FileVer[1] & 0xffff);
+  FixedInfo.FileVersionLS =
+      ((FileVer[2] & 0xffff) << 16) | (FileVer[3] & 0xffff);
 
   auto ProdVer = GetField(VersionInfoFixed::FtProductVersion);
-  RETURN_IF_ERROR(checkNumberFits<uint16_t>(*llvm::max_element(ProdVer),
-                                            "PRODUCTVERSION fields"));
-  FixedInfo.ProductVersionMS = (ProdVer[0] << 16) | ProdVer[1];
-  FixedInfo.ProductVersionLS = (ProdVer[2] << 16) | ProdVer[3];
+  FixedInfo.ProductVersionMS =
+      ((ProdVer[0] & 0xffff) << 16) | (ProdVer[1] & 0xffff);
+  FixedInfo.ProductVersionLS =
+      ((ProdVer[2] & 0xffff) << 16) | (ProdVer[3] & 0xffff);
 
   FixedInfo.FileFlagsMask = GetField(VersionInfoFixed::FtFileFlagsMask)[0];
   FixedInfo.FileFlags = GetField(VersionInfoFixed::FtFileFlags)[0];
