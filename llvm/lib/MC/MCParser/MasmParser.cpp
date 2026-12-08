@@ -20,8 +20,11 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/ADT/Twine.h"
+#include "llvm/Config/llvm-config.h"
+#include "llvm/DebugInfo/CodeView/CodeView.h"
 #include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCCodeView.h"
 #include "llvm/MC/MCContext.h"
@@ -30,6 +33,7 @@
 #include "llvm/MC/MCInstPrinter.h"
 #include "llvm/MC/MCInstrDesc.h"
 #include "llvm/MC/MCInstrInfo.h"
+#include "llvm/MC/MCObjectFileInfo.h"
 #include "llvm/MC/MCParser/AsmCond.h"
 #include "llvm/MC/MCParser/AsmLexer.h"
 #include "llvm/MC/MCParser/MCAsmParser.h"
@@ -43,11 +47,13 @@
 #include "llvm/MC/MCTargetOptions.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/MD5.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/SHA256.h"
 #include "llvm/Support/SMLoc.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/raw_ostream.h"
@@ -118,6 +124,7 @@ struct FieldInfo;
 struct StructInfo {
   StringRef Name;
   bool IsUnion = false;
+  bool CaseSensitiveIdentifiers = false;
   bool Initializable = true;
   unsigned Alignment = 0;
   unsigned AlignmentSize = 0;
@@ -130,7 +137,8 @@ struct StructInfo {
                       unsigned FieldAlignmentSize);
 
   StructInfo() = default;
-  StructInfo(StringRef StructName, bool Union, unsigned AlignmentValue);
+  StructInfo(StringRef StructName, bool Union, unsigned AlignmentValue,
+             bool CaseSensitive);
 };
 
 // FIXME: This should probably use a class hierarchy, raw pointers between the
@@ -214,13 +222,15 @@ StructFieldInfo::StructFieldInfo(std::vector<StructInitializer> V,
 }
 
 StructInfo::StructInfo(StringRef StructName, bool Union,
-                       unsigned AlignmentValue)
-    : Name(StructName), IsUnion(Union), Alignment(AlignmentValue) {}
+                       unsigned AlignmentValue, bool CaseSensitive)
+    : Name(StructName), IsUnion(Union), CaseSensitiveIdentifiers(CaseSensitive),
+      Alignment(AlignmentValue) {}
 
 FieldInfo &StructInfo::addField(StringRef FieldName, FieldType FT,
                                 unsigned FieldAlignmentSize) {
   if (!FieldName.empty())
-    FieldsByName[FieldName.lower()] = Fields.size();
+    FieldsByName[CaseSensitiveIdentifiers ? FieldName.str()
+                                          : FieldName.lower()] = Fields.size();
   Fields.emplace_back(FT);
   FieldInfo &Field = Fields.back();
   Field.Offset =
@@ -401,6 +411,26 @@ private:
     std::string TextValue;
   };
   StringMap<Variable> Variables;
+  StringMap<bool> PublicSymbols;
+
+  StringMap<uint64_t> RecordFieldMasks;
+  StringMap<unsigned> RecordWidths;
+
+  struct ProcedureSymbol {
+    std::string Name;
+    MCSymbol *Symbol;
+  };
+  struct ProcedureContext {
+    StringMap<ProcedureSymbol> Symbols;
+    SmallVector<std::string, 4> SymbolOrder;
+  };
+  SmallVector<ProcedureContext, 1> ProcedureContexts;
+
+  MCSymbol *getProcedureSymbol(StringRef Name, bool IsDefinition);
+  MCSymbol *lookupSymbolCaseAware(StringRef Name);
+  unsigned findEnclosingSourceBuffer(SMLoc &Loc) const;
+  bool expandTextMacrosInString(StringRef Body, SMLoc Loc,
+                                SmallVectorImpl<char> &OutBuf);
 
   /// Stack of active struct definitions.
   SmallVector<StructInfo, 1> StructInProgress;
@@ -445,6 +475,46 @@ private:
 
   // Current <...> expression depth.
   unsigned AngleBracketDepth = 0U;
+
+  bool CaseSensitiveIdentifiers = false;
+  bool DotName = false;
+
+  MasmDebugInfoKind CodeViewKind = MasmDebugInfoKind::Disabled;
+  std::string CodeViewObjectFilename;
+  std::string CodeViewToolName;
+  bool CodeViewUseMD5 = false;
+
+  struct CodeViewSectionInfo {
+    MCSection *Section;
+    MCSymbol *Begin;
+    MCSymbol *End;
+    unsigned FunctionId;
+  };
+  SmallVector<CodeViewSectionInfo, 2> CodeViewSections;
+  SmallVector<std::pair<unsigned, unsigned>, 4> CodeViewFiles;
+  StringMap<unsigned> CodeViewFileNumbers;
+  unsigned NextCodeViewFileNumber = 1;
+
+  struct CodeViewProcedureInfo {
+    MCSymbol *Begin;
+    MCSymbol *End;
+    MCSection *Section;
+    std::string DisplayName;
+  };
+  SmallVector<CodeViewProcedureInfo, 4> CodeViewProcedures;
+  SmallVector<unsigned, 1> ActiveCodeViewProcedures;
+
+  unsigned getCodeViewFileNumber(unsigned Buffer);
+  void recordCodeViewLine(SMLoc Loc);
+  void emitCodeViewDebugInfo();
+
+  std::string identifierKey(StringRef Name) const {
+    return CaseSensitiveIdentifiers ? Name.str() : Name.lower();
+  }
+
+  bool identifiersEqual(StringRef LHS, StringRef RHS) const {
+    return CaseSensitiveIdentifiers ? LHS == RHS : LHS.equals_insensitive(RHS);
+  }
 
   // Number of locals defined.
   uint16_t LocalCounter = 0;
@@ -498,6 +568,22 @@ public:
   bool isParsingMSInlineAsm() override { return ParsingMSInlineAsm; }
 
   bool isParsingMasm() const override { return true; }
+
+  void setMasmIdentifierCaseSensitive(bool Value) override {
+    CaseSensitiveIdentifiers = Value;
+  }
+
+  void setMasmDotName(bool Value) override { DotName = Value; }
+
+  bool isMasmDotName() const override { return DotName; }
+
+  void setMasmDebugInfo(MasmDebugInfoKind Kind, StringRef ObjectFilename,
+                        StringRef ToolName, bool UseMD5) override;
+
+  void enterMasmProcedure(MCSymbol *Symbol, StringRef DisplayName,
+                          SMLoc Loc) override;
+
+  void exitMasmProcedure() override;
 
   bool defineMacro(StringRef Name, StringRef Value) override;
 
@@ -714,6 +800,7 @@ private:
     DK_ECHO,
     DK_STRUCT,
     DK_UNION,
+    DK_RECORD,
     DK_ENDS,
     DK_END,
     DK_PUSHFRAME,
@@ -875,6 +962,7 @@ private:
 
   bool parseDirectiveStruct(StringRef Directive, DirectiveKind DirKind,
                             StringRef Name, SMLoc NameLoc);
+  bool parseDirectiveRecord(StringRef Name, SMLoc NameLoc);
   bool parseDirectiveNestedStruct(StringRef Directive, DirectiveKind DirKind);
   bool parseDirectiveEnds(StringRef Name, SMLoc NameLoc);
   bool parseDirectiveNestedEnds();
@@ -1003,6 +1091,399 @@ MasmParser::~MasmParser() {
   SrcMgr.setDiagHandler(SavedDiagHandler, SavedDiagContext);
 }
 
+MCSymbol *MasmParser::lookupSymbolCaseAware(StringRef Name) {
+  if (MCSymbol *Sym = getContext().lookupSymbol(Name))
+    return Sym;
+  if (!CaseSensitiveIdentifiers) {
+    if (MCSymbol *Sym = getContext().lookupSymbol(identifierKey(Name)))
+      return Sym;
+    for (const auto &Entry : getContext().getSymbols()) {
+      if (Entry.first().equals_insensitive(Name) && Entry.second.Symbol)
+        return Entry.second.Symbol;
+    }
+  }
+  return nullptr;
+}
+
+unsigned MasmParser::findEnclosingSourceBuffer(SMLoc &Loc) const {
+  if (!ActiveMacros.empty())
+    Loc = ActiveMacros.front()->InstantiationLoc;
+  unsigned Buffer =
+      Loc.isValid() ? SrcMgr.FindBufferContainingLoc(Loc) : CurBuffer;
+  while (Buffer && Buffer != SrcMgr.getMainFileID()) {
+    StringRef BufName = SrcMgr.getMemoryBuffer(Buffer)->getBufferIdentifier();
+    if (!BufName.starts_with("<"))
+      break;
+    SMLoc ParentLoc = SrcMgr.getParentIncludeLoc(Buffer);
+    if (!ParentLoc.isValid())
+      break;
+    Loc = ParentLoc;
+    Buffer = SrcMgr.FindBufferContainingLoc(Loc);
+  }
+  return Buffer;
+}
+
+MCSymbol *MasmParser::getProcedureSymbol(StringRef Name, bool IsDefinition) {
+  if (ProcedureContexts.empty())
+    return getContext().parseSymbol(Name);
+
+  ProcedureContext &Procedure = ProcedureContexts.back();
+  std::string Key = identifierKey(Name);
+  auto Local = Procedure.Symbols.find(Key);
+  if (Local != Procedure.Symbols.end())
+    return Local->getValue().Symbol;
+
+  if (!IsDefinition) {
+    // Check enclosing procedures from innermost to outermost before global
+    // scope so nested PROCs resolve labels in their enclosing PROC.
+    for (size_t I = ProcedureContexts.size() - 1; I > 0; --I) {
+      auto Enclosing = ProcedureContexts[I - 1].Symbols.find(Key);
+      if (Enclosing != ProcedureContexts[I - 1].Symbols.end())
+        return Enclosing->getValue().Symbol;
+    }
+    if (MCSymbol *Global = lookupSymbolCaseAware(Name)) {
+      auto *COFFGlobal = static_cast<MCSymbolCOFF *>(Global);
+      if (Global->isDefined() || Global->isVariable() ||
+          COFFGlobal->isExternal())
+        return Global;
+    }
+  }
+
+  // When emitting an object file, procedure-local labels must be temporary so
+  // they are not emitted into the COFF symbol table (matching ml/ml64 and
+  // avoiding malformed undefined STATIC symbols when aliased at ENDP).
+  MCSymbol *Symbol = getStreamer().getAssemblerPtr()
+                         ? getContext().createTempSymbol()
+                         : getContext().createLocalSymbol(Name);
+  if (Procedure.Symbols.try_emplace(Key, ProcedureSymbol{Name.str(), Symbol})
+          .second)
+    Procedure.SymbolOrder.push_back(Key);
+  return Symbol;
+}
+
+void MasmParser::setMasmDebugInfo(MasmDebugInfoKind Kind,
+                                  StringRef ObjectFilename, StringRef ToolName,
+                                  bool UseMD5) {
+  CodeViewKind = Kind;
+  CodeViewObjectFilename = ObjectFilename.str();
+  CodeViewToolName = ToolName.str();
+  CodeViewUseMD5 = UseMD5;
+  if (CodeViewKind == MasmDebugInfoKind::LineTablesOnly ||
+      CodeViewKind == MasmDebugInfoKind::Full)
+    (void)getCodeViewFileNumber(SrcMgr.getMainFileID());
+}
+
+void MasmParser::enterMasmProcedure(MCSymbol *Symbol, StringRef DisplayName,
+                                    SMLoc Loc) {
+  ProcedureContexts.emplace_back();
+  if (CodeViewKind == MasmDebugInfoKind::Disabled ||
+      CodeViewKind == MasmDebugInfoKind::None)
+    return;
+
+  recordCodeViewLine(Loc);
+  if (CodeViewKind != MasmDebugInfoKind::Full)
+    return;
+
+  MCSymbol *End = getContext().createTempSymbol("masm_proc_end");
+  ActiveCodeViewProcedures.push_back(CodeViewProcedures.size());
+  CodeViewProcedures.push_back(
+      {Symbol, End, getStreamer().getCurrentSectionOnly(), DisplayName.str()});
+}
+
+void MasmParser::exitMasmProcedure() {
+  assert(!ProcedureContexts.empty() && "exiting procedure outside PROC block");
+  if (CodeViewKind == MasmDebugInfoKind::Full) {
+    assert(!ActiveCodeViewProcedures.empty() &&
+           "missing CodeView procedure state");
+    CodeViewProcedureInfo &Proc =
+        CodeViewProcedures[ActiveCodeViewProcedures.pop_back_val()];
+    if (Proc.Section && getStreamer().getCurrentSectionOnly() != Proc.Section) {
+      getStreamer().pushSection();
+      getStreamer().switchSection(Proc.Section);
+      getStreamer().emitLabel(Proc.End);
+      getStreamer().popSection();
+    } else {
+      getStreamer().emitLabel(Proc.End);
+    }
+  }
+  ProcedureContext Closing = std::move(ProcedureContexts.back());
+  ProcedureContexts.pop_back();
+  for (const std::string &Key : Closing.SymbolOrder) {
+    auto EntryIt = Closing.Symbols.find(Key);
+    if (EntryIt == Closing.Symbols.end())
+      continue;
+    ProcedureSymbol &Local = EntryIt->getValue();
+    if (!Local.Symbol->isUndefined())
+      continue;
+
+    if (!ProcedureContexts.empty()) {
+      ProcedureContext &Parent = ProcedureContexts.back();
+      auto [ParentIt, Inserted] =
+          Parent.Symbols.try_emplace(Key, std::move(Local));
+      if (Inserted) {
+        Parent.SymbolOrder.push_back(Key);
+      } else {
+        const MCExpr *Target =
+            MCSymbolRefExpr::create(ParentIt->getValue().Symbol, getContext());
+        if (getStreamer().getAssemblerPtr())
+          Out.emitAssignment(Local.Symbol, Target);
+        else
+          Local.Symbol->setVariableValue(Target);
+      }
+      continue;
+    }
+
+    MCSymbol *Global = getContext().parseSymbol(Local.Name);
+    const MCExpr *Target = MCSymbolRefExpr::create(Global, getContext());
+    if (getStreamer().getAssemblerPtr())
+      Out.emitAssignment(Local.Symbol, Target);
+    else
+      Local.Symbol->setVariableValue(Target);
+  }
+}
+
+unsigned MasmParser::getCodeViewFileNumber(unsigned Buffer) {
+  for (auto [ExistingBuffer, FileNumber] : CodeViewFiles)
+    if (ExistingBuffer == Buffer)
+      return FileNumber;
+
+  const MemoryBuffer *Source = SrcMgr.getMemoryBuffer(Buffer);
+  SmallString<256> Filename(Source->getBufferIdentifier());
+  if (!Filename.starts_with("<") && !sys::path::is_absolute(Filename)) {
+    SmallString<256> Absolute(getContext().getCompilationDir());
+    sys::path::append(Absolute, Filename);
+    Filename = Absolute;
+  }
+  sys::path::remove_dots(Filename, /*remove_dot_dot=*/true);
+
+  if (auto Existing = CodeViewFileNumbers.find(Filename);
+      Existing != CodeViewFileNumbers.end()) {
+    CodeViewFiles.emplace_back(Buffer, Existing->second);
+    return Existing->second;
+  }
+
+  StringRef Contents = Source->getBuffer();
+  ArrayRef<uint8_t> Bytes(reinterpret_cast<const uint8_t *>(Contents.data()),
+                          Contents.size());
+  SmallVector<uint8_t, 32> Checksum;
+  unsigned ChecksumKind;
+  if (CodeViewUseMD5) {
+    MD5::MD5Result Result = MD5::hash(Bytes);
+    Checksum.append(Result.begin(), Result.end());
+    ChecksumKind = static_cast<unsigned>(codeview::FileChecksumKind::MD5);
+  } else {
+    std::array<uint8_t, 32> Result = SHA256::hash(Bytes);
+    Checksum.append(Result.begin(), Result.end());
+    ChecksumKind = static_cast<unsigned>(codeview::FileChecksumKind::SHA256);
+  }
+
+  void *ChecksumMemory = getContext().allocate(Checksum.size(), 1);
+  llvm::copy(Checksum, static_cast<uint8_t *>(ChecksumMemory));
+  ArrayRef<uint8_t> StoredChecksum(static_cast<uint8_t *>(ChecksumMemory),
+                                   Checksum.size());
+
+  unsigned FileNumber = NextCodeViewFileNumber++;
+  if (!getStreamer().emitCVFileDirective(FileNumber, Filename, StoredChecksum,
+                                         ChecksumKind))
+    llvm_unreachable("duplicate CodeView file number");
+  CodeViewFileNumbers[Filename] = FileNumber;
+  CodeViewFiles.emplace_back(Buffer, FileNumber);
+  return FileNumber;
+}
+
+void MasmParser::recordCodeViewLine(SMLoc Loc) {
+  if (CodeViewKind == MasmDebugInfoKind::Disabled ||
+      CodeViewKind == MasmDebugInfoKind::None)
+    return;
+
+  MCSection *Section = getStreamer().getCurrentSectionOnly();
+  if (!Section)
+    return;
+
+  SMLoc ResolvedLoc = Loc;
+  unsigned Buffer = findEnclosingSourceBuffer(ResolvedLoc);
+  if (!ResolvedLoc.isValid() || !Buffer)
+    return;
+
+  auto SectionIt = llvm::find_if(CodeViewSections, [Section](const auto &Info) {
+    return Info.Section == Section;
+  });
+  if (SectionIt == CodeViewSections.end()) {
+    unsigned FunctionId = CodeViewSections.size();
+    unsigned Suffix = FunctionId;
+    MCSymbol *Begin = nullptr;
+    while (!Begin) {
+      SmallString<16> BeginName;
+      raw_svector_ostream(BeginName) << "$$" << format("%06u", Suffix++);
+      if (!getContext().lookupSymbol(BeginName))
+        Begin = getContext().getOrCreateSymbol(BeginName);
+    }
+    MCSymbol *End = getContext().createTempSymbol("masm_code_end");
+    getStreamer().emitLabel(Begin, ResolvedLoc);
+    if (!getStreamer().emitCVFuncIdDirective(FunctionId))
+      llvm_unreachable("duplicate CodeView function id");
+    CodeViewSections.push_back({Section, Begin, End, FunctionId});
+    SectionIt = std::prev(CodeViewSections.end());
+  }
+
+  unsigned FileNumber = getCodeViewFileNumber(Buffer);
+  unsigned Line = SrcMgr.FindLineNumber(ResolvedLoc, Buffer);
+  getStreamer().emitCVLocDirective(SectionIt->FunctionId, FileNumber, Line,
+                                   /*Column=*/0, /*PrologueEnd=*/false,
+                                   /*IsStmt=*/true, StringRef(), ResolvedLoc);
+}
+
+void MasmParser::emitCodeViewDebugInfo() {
+  using namespace codeview;
+
+  for (CodeViewSectionInfo &Section : CodeViewSections) {
+    getStreamer().switchSection(Section.Section);
+    getStreamer().emitLabel(Section.End);
+  }
+
+  MCStreamer &OS = getStreamer();
+  OS.switchSection(
+      getContext().getObjectFileInfo()->getCOFFDebugSymbolsSection());
+  OS.emitInt32(4); // CodeView debug section magic.
+
+  if (CodeViewKind == MasmDebugInfoKind::LineTablesOnly ||
+      CodeViewKind == MasmDebugInfoKind::Full) {
+    OS.emitCVStringTableDirective();
+    OS.emitCVFileChecksumsDirective();
+    for (const CodeViewSectionInfo &Section : CodeViewSections)
+      OS.emitCVLinetableDirective(Section.FunctionId, Section.Begin,
+                                  Section.End);
+  }
+
+  auto BeginSubsection = [&](DebugSubsectionKind Kind) {
+    MCSymbol *Begin = getContext().createTempSymbol();
+    MCSymbol *End = getContext().createTempSymbol();
+    OS.emitInt32(static_cast<unsigned>(Kind));
+    OS.emitAbsoluteSymbolDiff(End, Begin, 4);
+    OS.emitLabel(Begin);
+    return End;
+  };
+  auto EndSubsection = [&](MCSymbol *End) {
+    OS.emitLabel(End);
+    OS.emitValueToAlignment(Align(4));
+  };
+  auto BeginSymbolRecord = [&](SymbolKind Kind) {
+    MCSymbol *Begin = getContext().createTempSymbol();
+    MCSymbol *End = getContext().createTempSymbol();
+    OS.emitAbsoluteSymbolDiff(End, Begin, 2);
+    OS.emitLabel(Begin);
+    OS.emitInt16(static_cast<unsigned>(Kind));
+    return End;
+  };
+  auto EndSymbolRecord = [&](MCSymbol *End) {
+    OS.emitValueToAlignment(Align(4));
+    OS.emitLabel(End);
+  };
+  auto EmitCString = [&](StringRef Value) {
+    OS.emitBytes(Value);
+    OS.emitInt8(0);
+  };
+
+  MCSymbol *SymbolsEnd = BeginSubsection(DebugSubsectionKind::Symbols);
+  MCSymbol *RecordEnd = BeginSymbolRecord(SymbolKind::S_OBJNAME);
+  OS.emitInt32(0);
+  EmitCString(CodeViewObjectFilename);
+  EndSymbolRecord(RecordEnd);
+
+  RecordEnd = BeginSymbolRecord(SymbolKind::S_COMPILE3);
+  uint32_t Flags = 3; // CV_CFL_MASM.
+  if (CodeViewKind != MasmDebugInfoKind::Full)
+    Flags |= static_cast<uint32_t>(CompileSym3Flags::NoDbgInfo);
+  OS.emitInt32(Flags);
+  CPUType CPU = getContext().getTargetTriple().isArch64Bit()
+                    ? CPUType::X64
+                    : CPUType::Intel80386;
+  OS.emitInt16(static_cast<unsigned>(CPU));
+  for (unsigned I = 0; I != 4; ++I)
+    OS.emitInt16(0);
+  OS.emitInt16(LLVM_VERSION_MAJOR);
+  OS.emitInt16(LLVM_VERSION_MINOR);
+  OS.emitInt16(LLVM_VERSION_PATCH);
+  OS.emitInt16(0);
+  EmitCString("LLVM MASM Assembler " LLVM_VERSION_STRING);
+  EndSymbolRecord(RecordEnd);
+
+  if (CodeViewKind == MasmDebugInfoKind::Full) {
+    RecordEnd = BeginSymbolRecord(SymbolKind::S_ENVBLOCK);
+    OS.emitInt8(0);
+    EmitCString("cwd");
+    EmitCString(getContext().getCompilationDir());
+    EmitCString("exe");
+    EmitCString(CodeViewToolName);
+    EmitCString("src");
+    SmallString<256> SourceFilename(
+        SrcMgr.getMemoryBuffer(SrcMgr.getMainFileID())->getBufferIdentifier());
+    if (!SourceFilename.starts_with("<") &&
+        !sys::path::is_absolute(SourceFilename)) {
+      SmallString<256> Absolute(getContext().getCompilationDir());
+      sys::path::append(Absolute, SourceFilename);
+      SourceFilename = Absolute;
+    }
+    sys::path::remove_dots(SourceFilename, /*remove_dot_dot=*/true);
+    EmitCString(SourceFilename);
+    OS.emitInt8(0);
+    EndSymbolRecord(RecordEnd);
+
+    size_t EmittedProcedureCount = 0;
+    for (const CodeViewProcedureInfo &Procedure : CodeViewProcedures) {
+      if (!Procedure.Begin || !Procedure.End || !Procedure.Begin->isInSection() ||
+          !Procedure.End->isInSection() ||
+          &Procedure.Begin->getSection() != &Procedure.End->getSection())
+        continue;
+      bool IsExternal =
+          static_cast<const MCSymbolCOFF *>(Procedure.Begin)->isExternal();
+      RecordEnd = BeginSymbolRecord(IsExternal ? SymbolKind::S_GPROC32
+                                               : SymbolKind::S_LPROC32);
+      OS.emitInt32(0); // Parent.
+      OS.emitInt32(0); // End.
+      OS.emitInt32(0); // Next.
+      OS.emitAbsoluteSymbolDiff(Procedure.End, Procedure.Begin, 4);
+      OS.emitInt32(0); // Debug start.
+      OS.emitAbsoluteSymbolDiff(Procedure.End, Procedure.Begin, 4);
+      OS.emitInt32(0x1001 + 2 * EmittedProcedureCount); // void () type.
+      OS.emitCOFFSecRel32(Procedure.Begin, 0);
+      OS.emitCOFFSectionIndex(Procedure.Begin);
+      OS.emitInt8(0);
+      EmitCString(Procedure.DisplayName);
+      EndSymbolRecord(RecordEnd);
+      OS.emitInt16(2);
+      OS.emitInt16(static_cast<unsigned>(SymbolKind::S_END));
+      ++EmittedProcedureCount;
+    }
+  }
+  EndSubsection(SymbolsEnd);
+
+  size_t ValidProcedureCount = 0;
+  for (const CodeViewProcedureInfo &Procedure : CodeViewProcedures)
+    if (Procedure.Begin && Procedure.End && Procedure.Begin->isInSection() &&
+        Procedure.End->isInSection() &&
+        &Procedure.Begin->getSection() == &Procedure.End->getSection())
+      ++ValidProcedureCount;
+
+  if (CodeViewKind == MasmDebugInfoKind::Full && ValidProcedureCount > 0) {
+    OS.switchSection(
+        getContext().getObjectFileInfo()->getCOFFDebugTypesSection());
+    OS.emitInt32(4); // CodeView debug section magic.
+    for (size_t Index = 0; Index != ValidProcedureCount; ++Index) {
+      OS.emitInt16(6);
+      OS.emitInt16(0x1201); // LF_ARGLIST.
+      OS.emitInt32(0);
+      OS.emitInt16(14);
+      OS.emitInt16(0x1008);             // LF_PROCEDURE.
+      OS.emitInt32(3);                  // void.
+      OS.emitInt8(0);                   // Near C calling convention.
+      OS.emitInt8(0);                   // Function options.
+      OS.emitInt16(0);                  // Parameter count.
+      OS.emitInt32(0x1000 + 2 * Index); // Argument list type.
+    }
+  }
+}
+
 void MasmParser::printMacroInstantiations() {
   // Print the active macro instantiation stack.
   for (std::vector<MacroInstantiation *>::const_reverse_iterator
@@ -1040,6 +1521,26 @@ bool MasmParser::enterIncludeFile(const std::string &Filename) {
   std::string IncludedFile;
   unsigned NewBuf =
       SrcMgr.AddIncludeFile(Filename, Lexer.getLoc(), IncludedFile);
+  if (!NewBuf && !sys::path::is_absolute(Filename)) {
+    SMLoc Loc = Lexer.getLoc();
+    unsigned SourceBuf = findEnclosingSourceBuffer(Loc);
+    if (SourceBuf) {
+      StringRef SourceName =
+          SrcMgr.getMemoryBuffer(SourceBuf)->getBufferIdentifier();
+      if (!SourceName.starts_with("<")) {
+        SmallString<128> IncludedPath(SourceName);
+        sys::path::remove_filename(IncludedPath);
+        if (!IncludedPath.empty()) {
+          sys::path::append(IncludedPath, Filename);
+          sys::fs::make_absolute(IncludedPath);
+          sys::path::remove_dots(IncludedPath, /*remove_dot_dot=*/true);
+          if (sys::fs::exists(IncludedPath))
+            NewBuf = SrcMgr.AddIncludeFile(IncludedPath.str().str(),
+                                           Lexer.getLoc(), IncludedFile);
+        }
+      }
+    }
+  }
   if (!NewBuf)
     return true;
 
@@ -1059,8 +1560,9 @@ void MasmParser::jumpToLoc(SMLoc Loc, unsigned InBuffer,
 bool MasmParser::expandMacros() {
   const AsmToken &Tok = getTok();
   const std::string IDLower = Tok.getIdentifier().lower();
+  const std::string IDKey = identifierKey(Tok.getIdentifier());
 
-  const llvm::MCAsmMacro *M = getContext().lookupMacro(IDLower);
+  const llvm::MCAsmMacro *M = getContext().lookupMacro(IDKey);
   if (M && M->IsFunction && peekTok().is(AsmToken::LParen)) {
     // This is a macro function invocation; expand it in place.
     const SMLoc MacroLoc = Tok.getLoc();
@@ -1090,13 +1592,19 @@ bool MasmParser::expandMacros() {
       return true;
     }
     ExpandedValue = Res;
-  } else if (auto VarIt = Variables.find(IDLower);
+  } else if (auto VarIt = Variables.find(IDKey);
              VarIt != Variables.end() && VarIt->getValue().IsText) {
     ExpandedValue = VarIt->getValue().TextValue;
   }
 
   if (!ExpandedValue)
     return true;
+  if (EndStatementAtEOFStack.size() - EndStatementAtEOFStack.count() >=
+      MAI.getAsmMacroMaxNestingDepth()) {
+    Error(Tok.getLoc(), "text macro expansion of '" + Tok.getIdentifier() +
+                            "' exceeds the maximum nesting depth");
+    return true;
+  }
   std::unique_ptr<MemoryBuffer> Instantiation =
       MemoryBuffer::getMemBufferCopy(*ExpandedValue, "<instantiation>");
 
@@ -1113,7 +1621,6 @@ bool MasmParser::expandMacros() {
 const AsmToken &MasmParser::Lex(ExpandKind ExpandNextToken) {
   if (Lexer.getTok().is(AsmToken::Error))
     Error(Lexer.getErrLoc(), Lexer.getErr());
-  bool StartOfStatement = false;
 
   // if it's a end of statement with a comment in it
   if (getTok().is(AsmToken::EndOfStatement)) {
@@ -1121,23 +1628,20 @@ const AsmToken &MasmParser::Lex(ExpandKind ExpandNextToken) {
     if (!getTok().getString().empty() && getTok().getString().front() != '\n' &&
         getTok().getString().front() != '\r' && MAI.preserveAsmComments())
       Out.addExplicitComment(Twine(getTok().getString()));
-    StartOfStatement = true;
   }
 
   const AsmToken *tok = &Lexer.Lex();
 
   while (ExpandNextToken == ExpandMacros && tok->is(AsmToken::Identifier)) {
-    if (StartOfStatement) {
-      AsmToken NextTok;
-      MutableArrayRef<AsmToken> Buf(NextTok);
-      size_t ReadCount = Lexer.peekTokens(Buf);
-      if (ReadCount && NextTok.is(AsmToken::Identifier) &&
-          (NextTok.getString().equals_insensitive("equ") ||
-           NextTok.getString().equals_insensitive("textequ"))) {
-        // This looks like an EQU or TEXTEQU directive; don't expand the
-        // identifier, allowing for redefinitions.
-        break;
-      }
+    AsmToken NextTok;
+    MutableArrayRef<AsmToken> Buf(NextTok);
+    size_t ReadCount = Lexer.peekTokens(Buf);
+    if (ReadCount && NextTok.is(AsmToken::Identifier) &&
+        (NextTok.getString().equals_insensitive("equ") ||
+         NextTok.getString().equals_insensitive("textequ"))) {
+      // This looks like an EQU or TEXTEQU directive; don't expand the
+      // identifier, allowing for redefinitions.
+      break;
     }
     if (expandMacros())
       break;
@@ -1229,7 +1733,9 @@ bool MasmParser::Run(bool NoInitialTextSection, bool NoFinalize) {
     printPendingErrors();
 
     // Skipping to the next line if needed.
-    if (HasError && !getLexer().justConsumedEOL())
+    if (HasError &&
+        (!getLexer().justConsumedEOL() ||
+         (!EndStatementAtEOFStack.empty() && !EndStatementAtEOFStack.back())))
       eatToEndOfStatement();
   }
 
@@ -1241,6 +1747,12 @@ bool MasmParser::Run(bool NoInitialTextSection, bool NoFinalize) {
   if (TheCondState.TheCond != StartingCondState.TheCond ||
       TheCondState.Ignore != StartingCondState.Ignore)
     printError(getTok().getLoc(), "unmatched .ifs or .elses");
+
+  // Close any open PROC contexts before finalizing / emitting CodeView so
+  // unresolved procedure-local references bind to globals and CodeView
+  // procedure end labels are emitted in their opening sections.
+  while (!ProcedureContexts.empty())
+    exitMasmProcedure();
 
   // Check to see that all assembler local symbols were actually defined.
   // Targets that don't do subsections via symbols may not want this, though,
@@ -1261,15 +1773,18 @@ bool MasmParser::Run(bool NoInitialTextSection, bool NoFinalize) {
 
   // Finalize the output stream if there are no errors and if the client wants
   // us to.
-  if (!HadError && !NoFinalize)
+  if (!HadError && !NoFinalize) {
+    if (CodeViewKind != MasmDebugInfoKind::Disabled)
+      emitCodeViewDebugInfo();
     Out.finish(Lexer.getLoc());
+  }
 
   return HadError || getContext().hadError();
 }
 
 bool MasmParser::checkForValidSection() {
   if (!ParsingMSInlineAsm && !(getStreamer().getCurrentFragment() &&
-                               getStreamer().getCurrentSectionOnly())) {
+                               getStreamer().getCurrentSection().first)) {
     Out.initSections(getTargetParser().getSTI());
     return Error(getTok().getLoc(),
                  "expected section directive before assembly directive");
@@ -1313,7 +1828,7 @@ MasmParser::parseStringRefsTo(AsmToken::TokenKind EndTok) {
       EndStatementAtEOFStack.pop_back();
       jumpToLoc(ParentIncludeLoc, 0, EndStatementAtEOFStack.back());
       Lexer.Lex();
-      Start = getTok().getLoc().getPointer();
+      Start = ParentIncludeLoc.getPointer();
     } else {
       Lexer.Lex();
     }
@@ -1429,6 +1944,36 @@ bool MasmParser::parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc,
       }
       return Error(FirstTokenLoc, "cannot apply 'imagerel' to this expression");
     }
+    if (Identifier.equals_insensitive("mask")) {
+      SMLoc FieldLoc = getTok().getLoc();
+      StringRef Field;
+      if (parseIdentifier(Field))
+        return Error(FieldLoc, "expected record or record field after MASK");
+      std::string Key = identifierKey(Field);
+      if (auto Mask = RecordFieldMasks.find(Key);
+          Mask != RecordFieldMasks.end()) {
+        Res = MCConstantExpr::create(Mask->getValue(), getContext());
+      } else if (auto Width = RecordWidths.find(Key);
+                 Width != RecordWidths.end()) {
+        uint64_t RecordMask = Width->getValue() == 64
+                                  ? UINT64_MAX
+                                  : (1ULL << Width->getValue()) - 1;
+        Res = MCConstantExpr::create(RecordMask, getContext());
+      } else {
+        return Error(FieldLoc, "expected record or record field after MASK");
+      }
+      EndLoc = SMLoc::getFromPointer(Field.end());
+      return false;
+    }
+    if (Identifier == "$") {
+      if (checkForValidSection())
+        return true;
+      MCSymbol *Sym = getContext().createTempSymbol();
+      getStreamer().emitLabel(Sym);
+      Res = MCSymbolRefExpr::create(Sym, getContext(), FirstTokenLoc);
+      EndLoc = FirstTokenLoc;
+      return false;
+    }
     // Parse directional local label references.
     if (Identifier.equals_insensitive("@b") ||
         Identifier.equals_insensitive("@f")) {
@@ -1449,18 +1994,22 @@ bool MasmParser::parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc,
 
     // Find the field offset if used.
     AsmFieldInfo Info;
-    auto Split = SymbolName.split('.');
-    if (Split.second.empty()) {
-    } else {
-      SymbolName = Split.first;
-      if (lookUpField(SymbolName, Split.second, Info)) {
-        std::pair<StringRef, StringRef> BaseMember = Split.second.split('.');
-        StringRef Base = BaseMember.first, Member = BaseMember.second;
-        lookUpField(Base, Member, Info);
-      } else if (Structs.count(SymbolName.lower())) {
-        // This is actually a reference to a field offset.
-        Res = MCConstantExpr::create(Info.Offset, getContext());
-        return false;
+    size_t DotPos =
+        SymbolName.find('.', (DotName && SymbolName.starts_with(".")) ? 1 : 0);
+    if (DotPos != StringRef::npos) {
+      StringRef BaseSym = SymbolName.slice(0, DotPos);
+      StringRef FieldPart = SymbolName.substr(DotPos + 1);
+      if (!FieldPart.empty()) {
+        SymbolName = BaseSym;
+        if (lookUpField(SymbolName, FieldPart, Info)) {
+          std::pair<StringRef, StringRef> BaseMember = FieldPart.split('.');
+          StringRef Base = BaseMember.first, Member = BaseMember.second;
+          lookUpField(Base, Member, Info);
+        } else if (Structs.count(identifierKey(SymbolName))) {
+          // This is actually a reference to a field offset.
+          Res = MCConstantExpr::create(Info.Offset, getContext());
+          return false;
+        }
       }
     }
 
@@ -1481,10 +2030,13 @@ bool MasmParser::parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc,
 
       // Variables use case-insensitive symbol names; if this is a variable, we
       // find the symbol using its canonical name.
-      auto VarIt = Variables.find(SymbolName.lower());
+      auto VarIt = Variables.find(identifierKey(SymbolName));
       if (VarIt != Variables.end())
         SymbolName = VarIt->second.Name;
-      Sym = getContext().parseSymbol(SymbolName);
+      if (VarIt != Variables.end())
+        Sym = getContext().parseSymbol(SymbolName);
+      else
+        Sym = getProcedureSymbol(SymbolName, /*IsDefinition=*/false);
     }
 
     // If this is an absolute variable reference, substitute it now to preserve
@@ -1512,7 +2064,7 @@ bool MasmParser::parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc,
     }
     if (TypeInfo) {
       if (Info.Type.Name.empty()) {
-        auto TypeIt = KnownType.find(Identifier.lower());
+        auto TypeIt = KnownType.find(identifierKey(Identifier));
         if (TypeIt != KnownType.end()) {
           Info.Type = TypeIt->second;
         }
@@ -1833,7 +2385,11 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
 
   // If preceded by an expansion operator, first expand all text macros and
   // macro functions.
-  if (getTok().is(AsmToken::Percent)) {
+  unsigned ExpansionDepth = 0;
+  while (getTok().is(AsmToken::Percent)) {
+    if (ExpansionDepth++ == MAI.getAsmMacroMaxNestingDepth())
+      return Error(getTok().getLoc(),
+                   "statement expansion exceeds the maximum nesting depth");
     SMLoc ExpansionLoc = getTok().getLoc();
     if (parseToken(AsmToken::Percent) || expandStatement(ExpansionLoc))
       return true;
@@ -1938,13 +2494,19 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
 
   // Check for a label.
   //   ::= identifier ':'
+  //   ::= identifier '::'
   //   ::= number ':'
   if (Lexer.is(AsmToken::Colon) && getTargetParser().isLabel(ID)) {
     if (checkForValidSection())
       return true;
 
-    // identifier ':'   -> Label.
+    bool IsGlobal = peekTok(false).is(AsmToken::Colon);
+
+    // identifier ':'   -> procedure-local label.
+    // identifier '::'  -> global label.
     Lex();
+    if (IsGlobal)
+      Lex();
 
     // Diagnose attempt to use '.' as a label.
     if (IDVal == ".")
@@ -1968,8 +2530,20 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
     // Handle directional local labels
     if (IDVal == "@@") {
       Sym = Ctx.createDirectionalLocalSymbol(0);
-    } else {
+    } else if (IsGlobal) {
       Sym = getContext().parseSymbol(IDVal);
+    } else {
+      if (!ProcedureContexts.empty()) {
+        if (MCSymbol *Global = lookupSymbolCaseAware(IDVal)) {
+          auto *COFFGlobal = static_cast<MCSymbolCOFF *>(Global);
+          if (Global->isDefined() || Global->isVariable() ||
+              COFFGlobal->isExternal())
+            return Error(IDLoc, "symbol '" + IDVal + "' is already defined");
+        }
+      }
+      Sym = getProcedureSymbol(IDVal, /*IsDefinition=*/true);
+      if (Sym->isDefined())
+        return Error(IDLoc, "symbol '" + IDVal + "' is already defined");
     }
 
     // End of Labels should be treated as end of line for lexing
@@ -1995,11 +2569,17 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
   }
 
   // If macros are enabled, check to see if this is a macro instantiation.
-  if (const MCAsmMacro *M = getContext().lookupMacro(IDVal.lower())) {
+  if (const MCAsmMacro *M = getContext().lookupMacro(identifierKey(IDVal))) {
     AsmToken::TokenKind ArgumentEndTok = parseOptionalToken(AsmToken::LParen)
                                              ? AsmToken::RParen
                                              : AsmToken::EndOfStatement;
     return handleMacroEntry(M, IDLoc, ArgumentEndTok);
+  }
+
+  if (DotName && IDVal.starts_with(".") && getTok().is(AsmToken::Identifier) &&
+      getTok().getIdentifier().equals_insensitive("macro")) {
+    Lex();
+    return parseDirectiveMacro(IDVal, IDLoc);
   }
 
   // Otherwise, we have a normal instruction or directive.
@@ -2152,7 +2732,7 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
   }
 
   // We also check if this is allocating memory with user-defined type.
-  auto IDIt = Structs.find(IDVal.lower());
+  auto IDIt = Structs.find(identifierKey(IDVal));
   if (IDIt != Structs.end())
     return parseDirectiveStructValue(/*Structure=*/IDIt->getValue(), IDVal,
                                      IDLoc);
@@ -2278,6 +2858,9 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
   case DK_UNION:
     Lex();
     return parseDirectiveStruct(nextVal, DirKind, IDVal, IDLoc);
+  case DK_RECORD:
+    Lex();
+    return parseDirectiveRecord(IDVal, IDLoc);
   case DK_ENDS:
     Lex();
     return parseDirectiveEnds(IDVal, IDLoc);
@@ -2287,7 +2870,7 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
   }
 
   // Finally, we check if this is allocating a variable with user-defined type.
-  auto NextIt = Structs.find(nextVal.lower());
+  auto NextIt = Structs.find(identifierKey(nextVal));
   if (NextIt != Structs.end()) {
     Lex();
     return parseDirectiveNamedStructValue(/*Structure=*/NextIt->getValue(),
@@ -2333,6 +2916,11 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
   // Fail even if ParseInstruction erroneously returns false.
   if (hasPendingError() || ParseHadError)
     return true;
+
+  // Record the source location before emitting the instruction so the line
+  // table points at its first byte.
+  if (!ParseHadError)
+    recordCodeViewLine(IDLoc);
 
   // If parsing succeeded, match the instruction.
   if (!ParseHadError) {
@@ -2462,7 +3050,7 @@ bool MasmParser::expandMacro(raw_svector_ostream &OS, StringRef Body,
     raw_string_ostream LocalName(Name);
     LocalName << "??"
               << format_hex_no_prefix(LocalCounter++, 4, /*Upper=*/true);
-    LocalSymbols.insert({Local, Name});
+    LocalSymbols.insert({identifierKey(Local), Name});
     Name.clear();
   }
 
@@ -2524,36 +3112,47 @@ bool MasmParser::expandMacro(raw_svector_ostream &OS, StringRef Body,
 
     const char *Begin = Body.data() + Pos;
     StringRef Argument(Begin, I - Pos);
-    const std::string ArgumentLower = Argument.lower();
+    const std::string ArgumentKey = identifierKey(Argument);
     unsigned Index = 0;
 
     for (; Index < NParameters; ++Index)
-      if (Parameters[Index].Name.equals_insensitive(ArgumentLower))
+      if (identifiersEqual(Parameters[Index].Name, Argument))
         break;
 
     if (Index == NParameters) {
       if (InitialAmpersand)
         OS << '&';
-      auto it = LocalSymbols.find(ArgumentLower);
+      auto it = LocalSymbols.find(ArgumentKey);
       if (it != LocalSymbols.end())
         OS << it->second;
       else
         OS << Argument;
       Pos = I;
     } else {
+      bool PrevEndedWithParamChar = false;
       for (const AsmToken &Token : A[Index]) {
-        // In MASM, you can write '%expr'.
-        // The prefix '%' evaluates the expression 'expr'
-        // and uses the result as a string (e.g. replace %(1+2) with the
-        // string "3").
-        // Here, we identify the integer token which is the result of the
-        // absolute expression evaluation and replace it with its string
-        // representation.
-        if (Token.getString().front() == '%' && Token.is(AsmToken::Integer))
-          // Emit an integer value to the buffer.
-          OS << Token.getIntVal();
-        else
-          OS << Token.getString();
+        StringRef TokenText = Token.getString();
+        bool IsPercentInt = !TokenText.empty() && TokenText.front() == '%' &&
+                            Token.is(AsmToken::Integer);
+        std::string EmittedStorage;
+        StringRef EmittedText;
+        if (IsPercentInt) {
+          // In MASM, you can write '%expr'.
+          // The prefix '%' evaluates the expression 'expr'
+          // and uses the result as a string (e.g. replace %(1+2) with the
+          // string "3").
+          EmittedStorage = std::to_string(Token.getIntVal());
+          EmittedText = EmittedStorage;
+        } else {
+          EmittedText = TokenText;
+        }
+        if (PrevEndedWithParamChar && !EmittedText.empty() &&
+            isMacroParameterChar(EmittedText.front()))
+          OS << ' ';
+
+        OS << EmittedText;
+        if (!EmittedText.empty())
+          PrevEndedWithParamChar = isMacroParameterChar(EmittedText.back());
       }
 
       Pos += Argument.size();
@@ -2670,7 +3269,7 @@ bool MasmParser::parseMacroArguments(const MCAsmMacro *M,
       assert(M && "expected macro to be defined");
       unsigned FAI = 0;
       for (FAI = 0; FAI < NParameters; ++FAI)
-        if (M->Parameters[FAI].Name == FA.Name)
+        if (identifiersEqual(M->Parameters[FAI].Name, FA.Name))
           break;
 
       if (FAI >= NParameters) {
@@ -2841,7 +3440,9 @@ bool MasmParser::handleMacroInvocation(const MCAsmMacro *M, SMLoc NameLoc) {
     printPendingErrors();
 
     // Skipping to the next line if needed.
-    if (HasError && !getLexer().justConsumedEOL())
+    if (HasError &&
+        (!getLexer().justConsumedEOL() ||
+         (!EndStatementAtEOFStack.empty() && !EndStatementAtEOFStack.back())))
       eatToEndOfStatement();
   }
 
@@ -2925,7 +3526,7 @@ bool MasmParser::parseDirectiveEquate(StringRef IDVal, StringRef Name,
   if (BuiltinIt != BuiltinSymbolMap.end())
     return Error(NameLoc, "cannot redefine a built-in symbol");
 
-  Variable &Var = Variables[Name.lower()];
+  Variable &Var = Variables[identifierKey(Name)];
   if (Var.Name.empty()) {
     Var.Name = Name;
   }
@@ -2942,9 +3543,19 @@ bool MasmParser::parseDirectiveEquate(StringRef IDVal, StringRef Name,
   }
   case DK_EQU: {
     // equDir: EQU accepts equType ::= immExpr | textLiteral.
-    // Only try textLiteral (angle-bracket syntax) for the text path;
-    // otherwise fall through to expression parsing.
+    // Only try textLiteral (angle-bracket syntax) or % text-expansion for the
+    // text path; otherwise fall through to expression parsing.
     std::string Value;
+    if (getTok().is(AsmToken::Percent)) {
+      SMLoc PercentLoc = getTok().getLoc();
+      Lex(); // Consume '%'.
+      std::string Raw = parseStringTo(AsmToken::EndOfStatement);
+      SmallString<80> Expanded;
+      if (expandTextMacrosInString(Raw, PercentLoc, Expanded))
+        return true;
+      return setTextVariable(Var, Name, StringRef(Expanded).trim(), NameLoc,
+                             Variable::REDEFINABLE);
+    }
     if (!parseAngleBracketString(Value))
       return setTextVariable(Var, Name, Value, NameLoc, Variable::REDEFINABLE);
     break;
@@ -2961,25 +3572,24 @@ bool MasmParser::parseDirectiveEquate(StringRef IDVal, StringRef Name,
   StringRef ExprAsString = StringRef(
       StartLoc.getPointer(), EndLoc.getPointer() - StartLoc.getPointer());
 
-  int64_t Value;
-  if (!Expr->evaluateAsAbsolute(Value, getStreamer().getAssemblerPtr())) {
-    if (DirKind == DK_ASSIGN)
-      return Error(
-          StartLoc,
-          "expected absolute expression; not all symbols have known values",
-          {StartLoc, EndLoc});
-
+  int64_t Value = 0;
+  bool IsAbsolute =
+      Expr->evaluateAsAbsolute(Value, getStreamer().getAssemblerPtr());
+  if (!IsAbsolute && DirKind != DK_ASSIGN) {
     // Not an absolute expression; define as a text replacement.
     return setTextVariable(Var, Name, ExprAsString, NameLoc,
                            Variable::REDEFINABLE);
   }
 
   auto *Sym = static_cast<MCSymbolCOFF *>(getContext().parseSymbol(Var.Name));
+  if (Sym->isDefined() && !Sym->isVariable())
+    return Error(NameLoc, "symbol '" + Name + "' is already defined");
   const MCConstantExpr *PrevValue =
       Sym->isVariable()
           ? dyn_cast_or_null<MCConstantExpr>(Sym->getVariableValue())
           : nullptr;
-  if (Var.IsText || !PrevValue || PrevValue->getValue() != Value) {
+  if (Var.IsText || !PrevValue || !IsAbsolute ||
+      PrevValue->getValue() != Value) {
     switch (Var.Redefinable) {
     case Variable::NOT_REDEFINABLE:
       return Error(getTok().getLoc(), "invalid variable redefinition");
@@ -2999,8 +3609,11 @@ bool MasmParser::parseDirectiveEquate(StringRef IDVal, StringRef Name,
                                            : Variable::NOT_REDEFINABLE;
 
   Sym->setRedefinable(Var.Redefinable != Variable::NOT_REDEFINABLE);
-  Sym->setVariableValue(Expr);
-  Sym->setExternal(false);
+  if (getStreamer().getAssemblerPtr())
+    Out.emitAssignment(Sym, Expr);
+  else
+    Sym->setVariableValue(Expr);
+  Sym->setExternal(PublicSymbols.contains(identifierKey(Var.Name)));
 
   return false;
 }
@@ -3100,7 +3713,7 @@ bool MasmParser::parseTextItem(std::string &Data) {
       }
 
       // Try to resolve as a variable text macro
-      auto VarIt = Variables.find(ID.lower());
+      auto VarIt = Variables.find(identifierKey(ID));
       if (VarIt != Variables.end()) {
         const Variable &Var = VarIt->getValue();
         if (!Var.IsText) {
@@ -3320,7 +3933,7 @@ bool MasmParser::parseDirectiveValue(StringRef IDVal, unsigned Size) {
 bool MasmParser::parseDirectiveNamedValue(StringRef TypeName, unsigned Size,
                                           StringRef Name, SMLoc NameLoc) {
   if (StructInProgress.empty()) {
-    // Initialize named data value.
+    // Initialize named data value (module-scoped, matching ml/ml64).
     MCSymbol *Sym = getContext().parseSymbol(Name);
     getStreamer().emitLabel(Sym);
     unsigned Count;
@@ -3332,7 +3945,7 @@ bool MasmParser::parseDirectiveNamedValue(StringRef TypeName, unsigned Size,
     Type.Size = Size * Count;
     Type.ElementSize = Size;
     Type.Length = Count;
-    KnownType[Name.lower()] = Type;
+    KnownType[identifierKey(Name)] = Type;
   } else if (addIntegralField(Name, Size)) {
     return addErrorSuffix(" in '" + Twine(TypeName) + "' directive");
   }
@@ -3511,7 +4124,7 @@ bool MasmParser::parseDirectiveNamedRealValue(StringRef TypeName,
                                               unsigned Size, StringRef Name,
                                               SMLoc NameLoc) {
   if (StructInProgress.empty()) {
-    // Initialize named data value.
+    // Initialize named data value (module-scoped, matching ml/ml64).
     MCSymbol *Sym = getContext().parseSymbol(Name);
     getStreamer().emitLabel(Sym);
     unsigned Count;
@@ -3523,7 +4136,7 @@ bool MasmParser::parseDirectiveNamedRealValue(StringRef TypeName,
     Type.Size = Size * Count;
     Type.ElementSize = Size;
     Type.Length = Count;
-    KnownType[Name.lower()] = Type;
+    KnownType[identifierKey(Name)] = Type;
   } else if (addRealField(Name, Semantics, Size)) {
     return addErrorSuffix(" in '" + TypeName + "' directive");
   }
@@ -4005,7 +4618,7 @@ bool MasmParser::parseDirectiveNamedStructValue(const StructInfo &Structure,
                                                 StringRef Directive,
                                                 SMLoc DirLoc, StringRef Name) {
   if (StructInProgress.empty()) {
-    // Initialize named data value.
+    // Initialize named data value (module-scoped, matching ml/ml64).
     MCSymbol *Sym = getContext().parseSymbol(Name);
     getStreamer().emitLabel(Sym);
     unsigned Count;
@@ -4016,11 +4629,98 @@ bool MasmParser::parseDirectiveNamedStructValue(const StructInfo &Structure,
     Type.Size = Structure.Size * Count;
     Type.ElementSize = Structure.Size;
     Type.Length = Count;
-    KnownType[Name.lower()] = Type;
+    KnownType[identifierKey(Name)] = Type;
   } else if (addStructField(Name, Structure)) {
     return addErrorSuffix(" in '" + Twine(Directive) + "' directive");
   }
 
+  return false;
+}
+
+/// parseDirectiveRecord
+///   ::= name RECORD field:width[=value] [, field:width[=value]]*
+bool MasmParser::parseDirectiveRecord(StringRef Name, SMLoc NameLoc) {
+  if (RecordWidths.contains(identifierKey(Name)))
+    return Error(NameLoc, "record '" + Name + "' is already defined");
+
+  struct FieldInfo {
+    StringRef Name;
+    SMLoc Loc;
+    unsigned Width;
+  };
+  SmallVector<FieldInfo, 8> Fields;
+  unsigned TotalWidth = 0;
+
+  while (true) {
+    SMLoc FieldLoc = getTok().getLoc();
+    StringRef FieldName;
+    if (parseIdentifier(FieldName))
+      return Error(FieldLoc, "expected field name in RECORD directive");
+    if (parseToken(AsmToken::Colon, "expected ':' after record field name"))
+      return true;
+
+    int64_t Width;
+    SMLoc WidthLoc = getTok().getLoc();
+    if (parseAbsoluteExpression(Width))
+      return Error(WidthLoc, "expected record field width");
+    if (Width <= 0 || Width > 64 || TotalWidth + Width > 64)
+      return Error(WidthLoc, "record width must be between 1 and 64 bits");
+
+    if (parseOptionalToken(AsmToken::Equal)) {
+      SMLoc InitLoc = getTok().getLoc();
+      int64_t InitialValue;
+      if (parseAbsoluteExpression(InitialValue))
+        return Error(InitLoc, "expected record field value");
+      if (Width < 64) {
+        uint64_t MaxValue = (1ULL << Width) - 1;
+        if (InitialValue < 0 || static_cast<uint64_t>(InitialValue) > MaxValue)
+          return Error(InitLoc, "record field value does not fit its width");
+      }
+    }
+
+    Fields.push_back({FieldName, FieldLoc, static_cast<unsigned>(Width)});
+    TotalWidth += Width;
+
+    if (!parseOptionalToken(AsmToken::Comma))
+      break;
+    while (getTok().is(AsmToken::EndOfStatement))
+      Lex();
+  }
+
+  if (parseEOL())
+    return true;
+
+  // Validate all field names before mutating parser state so a late duplicate
+  // field error does not leave partial definitions behind.
+  StringSet<> SeenFields;
+  for (const FieldInfo &Field : Fields) {
+    std::string Key = identifierKey(Field.Name);
+    if (!SeenFields.insert(Key).second || Variables.contains(Key) ||
+        RecordFieldMasks.contains(Key))
+      return Error(Field.Loc,
+                   "record field '" + Field.Name + "' is already defined");
+  }
+
+  unsigned Offset = TotalWidth;
+  for (const FieldInfo &Field : Fields) {
+    Offset -= Field.Width;
+    std::string Key = identifierKey(Field.Name);
+
+    uint64_t Mask =
+        Field.Width == 64 ? UINT64_MAX : ((1ULL << Field.Width) - 1) << Offset;
+    RecordFieldMasks[Key] = Mask;
+
+    Variable &Var = Variables[Key];
+    Var.Name = Field.Name;
+    Var.Redefinable = Variable::NOT_REDEFINABLE;
+    auto *Sym =
+        static_cast<MCSymbolCOFF *>(getContext().parseSymbol(Field.Name));
+    Sym->setRedefinable(false);
+    Sym->setVariableValue(MCConstantExpr::create(Offset, getContext()));
+    Sym->setExternal(false);
+  }
+
+  RecordWidths[identifierKey(Name)] = TotalWidth;
   return false;
 }
 
@@ -4063,7 +4763,8 @@ bool MasmParser::parseDirectiveStruct(StringRef Directive,
   if (parseEOL())
     return addErrorSuffix(" in '" + Twine(Directive) + "' directive");
 
-  StructInProgress.emplace_back(Name, DirKind == DK_UNION, AlignmentValue);
+  StructInProgress.emplace_back(Name, DirKind == DK_UNION, AlignmentValue,
+                                CaseSensitiveIdentifiers);
   return false;
 }
 
@@ -4089,7 +4790,8 @@ bool MasmParser::parseDirectiveNestedStruct(StringRef Directive,
   // StructInProgress grows.
   StructInProgress.reserve(StructInProgress.size() + 1);
   StructInProgress.emplace_back(Name, DirKind == DK_UNION,
-                                StructInProgress.back().Alignment);
+                                StructInProgress.back().Alignment,
+                                CaseSensitiveIdentifiers);
   return false;
 }
 
@@ -4098,7 +4800,7 @@ bool MasmParser::parseDirectiveEnds(StringRef Name, SMLoc NameLoc) {
     return Error(NameLoc, "ENDS directive without matching STRUC/STRUCT/UNION");
   if (StructInProgress.size() > 1)
     return Error(NameLoc, "unexpected name in nested ENDS directive");
-  if (StructInProgress.back().Name.compare_insensitive(Name))
+  if (!identifiersEqual(StructInProgress.back().Name, Name))
     return Error(NameLoc, "mismatched name in ENDS directive; expected '" +
                               StructInProgress.back().Name + "'");
   StructInfo Structure = StructInProgress.pop_back_val();
@@ -4106,7 +4808,7 @@ bool MasmParser::parseDirectiveEnds(StringRef Name, SMLoc NameLoc) {
   // and the size of its largest field.
   Structure.Size = llvm::alignTo(
       Structure.Size, std::min(Structure.Alignment, Structure.AlignmentSize));
-  Structs[Name.lower()] = std::move(Structure);
+  Structs[identifierKey(Name)] = std::move(Structure);
 
   if (parseEOL())
     return addErrorSuffix(" in ENDS directive");
@@ -4311,7 +5013,7 @@ bool MasmParser::parseDirectiveMacro(StringRef Name, SMLoc NameLoc) {
 
     // Emit an error if two (or more) named parameters share the same name.
     for (const MCAsmMacroParameter& CurrParam : Parameters)
-      if (CurrParam.Name.equals_insensitive(Parameter.Name))
+      if (identifiersEqual(CurrParam.Name, Parameter.Name))
         return TokError("macro '" + Name + "' has multiple parameters"
                         " named '" + Parameter.Name + "'");
 
@@ -4357,15 +5059,20 @@ bool MasmParser::parseDirectiveMacro(StringRef Name, SMLoc NameLoc) {
   Lexer.Lex();
 
   std::vector<std::string> Locals;
-  if (getTok().is(AsmToken::Identifier) &&
-      getTok().getIdentifier().equals_insensitive("local")) {
+  while (true) {
+    while (getTok().is(AsmToken::EndOfStatement))
+      Lexer.Lex();
+    if (getTok().isNot(AsmToken::Identifier) ||
+        !getTok().getIdentifier().equals_insensitive("local"))
+      break;
+
     Lex(); // Eat the LOCAL directive.
 
     StringRef ID;
     while (true) {
       if (parseIdentifier(ID))
         return true;
-      Locals.push_back(ID.lower());
+      Locals.push_back(identifierKey(ID));
 
       // If we see a comma, continue (and allow line continuation).
       if (!parseOptionalToken(AsmToken::Comma))
@@ -4419,7 +5126,7 @@ bool MasmParser::parseDirectiveMacro(StringRef Name, SMLoc NameLoc) {
     eatToEndOfStatement();
   }
 
-  if (getContext().lookupMacro(Name.lower())) {
+  if (getContext().lookupMacro(identifierKey(Name))) {
     return Error(NameLoc, "macro '" + Name + "' is already defined");
   }
 
@@ -4430,7 +5137,7 @@ bool MasmParser::parseDirectiveMacro(StringRef Name, SMLoc NameLoc) {
                    IsMacroFunction);
   DEBUG_WITH_TYPE("asm-macros", dbgs() << "Defining new macro:\n";
                   Macro.dump());
-  getContext().defineMacro(Name.lower(), std::move(Macro));
+  getContext().defineMacro(identifierKey(Name), std::move(Macro));
   return false;
 }
 
@@ -4491,9 +5198,9 @@ bool MasmParser::parseDirectivePurgeMacro(SMLoc DirectiveLoc) {
 
     DEBUG_WITH_TYPE("asm-macros", dbgs()
                                       << "Un-defining macro: " << Name << "\n");
-    if (!getContext().lookupMacro(Name.lower()))
+    if (!getContext().lookupMacro(identifierKey(Name)))
       return Error(NameLoc, "macro '" + Name + "' is not defined");
-    getContext().undefineMacro(Name.lower());
+    getContext().undefineMacro(identifierKey(Name));
 
     if (!parseOptionalToken(AsmToken::Comma))
       break;
@@ -4517,11 +5224,12 @@ bool MasmParser::parseDirectiveExtern() {
     SMLoc TypeLoc = getTok().getLoc();
     if (parseIdentifier(TypeName))
       return Error(TypeLoc, "expected type");
-    if (!TypeName.equals_insensitive("proc")) {
+    if (!TypeName.equals_insensitive("proc") &&
+        !TypeName.equals_insensitive("abs")) {
       AsmTypeInfo Type;
       if (lookUpType(TypeName, Type))
         return Error(TypeLoc, "unrecognized type");
-      KnownType[Sym->getName().lower()] = Type;
+      KnownType[identifierKey(Sym->getName())] = Type;
     }
 
     static_cast<MCSymbolCOFF *>(Sym)->setExternal(true);
@@ -4550,6 +5258,8 @@ bool MasmParser::parseDirectiveSymbolAttribute(MCSymbolAttr Attr) {
 
     if (!getStreamer().emitSymbolAttribute(Sym, Attr))
       return Error(Loc, "unable to emit symbol attribute");
+    if (Attr == MCSA_Global)
+      PublicSymbols[identifierKey(Sym->getName())] = true;
     return false;
   };
 
@@ -4785,10 +5495,10 @@ bool MasmParser::parseDirectiveIfdef(SMLoc DirectiveLoc, bool expect_defined) {
 
       if (BuiltinSymbolMap.contains(Name.lower())) {
         is_defined = true;
-      } else if (Variables.contains(Name.lower())) {
+      } else if (Variables.contains(identifierKey(Name))) {
         is_defined = true;
       } else {
-        MCSymbol *Sym = getContext().lookupSymbol(Name.lower());
+        MCSymbol *Sym = lookupSymbolCaseAware(Name);
         is_defined = (Sym && !Sym->isUndefined());
       }
     }
@@ -4906,10 +5616,10 @@ bool MasmParser::parseDirectiveElseIfdef(SMLoc DirectiveLoc,
 
       if (BuiltinSymbolMap.contains(Name.lower())) {
         is_defined = true;
-      } else if (Variables.contains(Name.lower())) {
+      } else if (Variables.contains(identifierKey(Name))) {
         is_defined = true;
       } else {
-        MCSymbol *Sym = getContext().lookupSymbol(Name);
+        MCSymbol *Sym = lookupSymbolCaseAware(Name);
         is_defined = (Sym && !Sym->isUndefined());
       }
     }
@@ -5076,10 +5786,10 @@ bool MasmParser::parseDirectiveErrorIfdef(SMLoc DirectiveLoc,
 
     if (BuiltinSymbolMap.contains(Name.lower())) {
       IsDefined = true;
-    } else if (Variables.contains(Name.lower())) {
+    } else if (Variables.contains(identifierKey(Name))) {
       IsDefined = true;
     } else {
-      MCSymbol *Sym = getContext().lookupSymbol(Name);
+      MCSymbol *Sym = lookupSymbolCaseAware(Name);
       IsDefined = (Sym && !Sym->isUndefined());
     }
   }
@@ -5220,6 +5930,7 @@ void MasmParser::initializeDirectiveKindMap() {
   DirectiveKindMap["real4"] = DK_REAL4;
   DirectiveKindMap["real8"] = DK_REAL8;
   DirectiveKindMap["real10"] = DK_REAL10;
+  DirectiveKindMap["record"] = DK_RECORD;
   DirectiveKindMap["align"] = DK_ALIGN;
   DirectiveKindMap["even"] = DK_EVEN;
   DirectiveKindMap["org"] = DK_ORG;
@@ -5396,10 +6107,8 @@ MCAsmMacro *MasmParser::parseMacroLikeBody(SMLoc DirectiveLoc) {
   return &MacroLikeBodies.back();
 }
 
-bool MasmParser::expandStatement(SMLoc Loc) {
-  std::string Body = parseStringTo(AsmToken::EndOfStatement);
-  SMLoc EndLoc = getTok().getLoc();
-
+bool MasmParser::expandTextMacrosInString(StringRef Body, SMLoc Loc,
+                                          SmallVectorImpl<char> &OutBuf) {
   MCAsmMacroParameters Parameters;
   MCAsmMacroArguments Arguments;
 
@@ -5437,17 +6146,25 @@ bool MasmParser::expandStatement(SMLoc Loc) {
   MacroLikeBodies.emplace_back(StringRef(), Body, Parameters);
   MCAsmMacro M = MacroLikeBodies.back();
 
+  raw_svector_ostream OS(OutBuf);
+  return expandMacro(OS, M.Body, M.Parameters, Arguments, M.Locals, Loc);
+}
+
+bool MasmParser::expandStatement(SMLoc Loc) {
+  std::string Body = parseStringTo(AsmToken::EndOfStatement);
+  SMLoc EndLoc = getTok().getLoc();
+
   // Expand the statement in a new buffer.
   SmallString<80> Buf;
-  raw_svector_ostream OS(Buf);
-  if (expandMacro(OS, M.Body, M.Parameters, Arguments, M.Locals, EndLoc))
+  if (expandTextMacrosInString(Body, Loc, Buf))
     return true;
   std::unique_ptr<MemoryBuffer> Expansion =
-      MemoryBuffer::getMemBufferCopy(OS.str(), "<expansion>");
+      MemoryBuffer::getMemBufferCopy(Buf.str(), "<expansion>");
 
   // Jump to the expanded statement and prime the lexer.
   CurBuffer = SrcMgr.AddNewSourceBuffer(std::move(Expansion), EndLoc);
-  Lexer.setBuffer(SrcMgr.getMemoryBuffer(CurBuffer)->getBuffer());
+  Lexer.setBuffer(SrcMgr.getMemoryBuffer(CurBuffer)->getBuffer(), nullptr,
+                  /*EndStatementAtEOF=*/false);
   EndStatementAtEOFStack.push_back(false);
   Lex();
   return false;
@@ -5769,7 +6486,7 @@ static int rewritesSort(const AsmRewrite *AsmRewriteA,
 }
 
 bool MasmParser::defineMacro(StringRef Name, StringRef Value) {
-  Variable &Var = Variables[Name.lower()];
+  Variable &Var = Variables[identifierKey(Name)];
   if (Var.Name.empty())
     Var.Name = Name;
   return setTextVariable(Var, Name, Value, SMLoc(),
@@ -5777,8 +6494,11 @@ bool MasmParser::defineMacro(StringRef Name, StringRef Value) {
 }
 
 bool MasmParser::lookUpField(StringRef Name, AsmFieldInfo &Info) const {
-  const std::pair<StringRef, StringRef> BaseMember = Name.split('.');
-  const StringRef Base = BaseMember.first, Member = BaseMember.second;
+  size_t DotPos = Name.find('.', (DotName && Name.starts_with(".")) ? 1 : 0);
+  if (DotPos == StringRef::npos)
+    return true;
+  const StringRef Base = Name.slice(0, DotPos);
+  const StringRef Member = Name.substr(DotPos + 1);
   return lookUpField(Base, Member, Info);
 }
 
@@ -5788,13 +6508,14 @@ bool MasmParser::lookUpField(StringRef Base, StringRef Member,
     return true;
 
   AsmFieldInfo BaseInfo;
-  if (Base.contains('.') && !lookUpField(Base, BaseInfo))
+  size_t BaseDot = Base.find('.', (DotName && Base.starts_with(".")) ? 1 : 0);
+  if (BaseDot != StringRef::npos && !lookUpField(Base, BaseInfo))
     Base = BaseInfo.Type.Name;
 
-  auto StructIt = Structs.find(Base.lower());
-  auto TypeIt = KnownType.find(Base.lower());
+  auto StructIt = Structs.find(identifierKey(Base));
+  auto TypeIt = KnownType.find(identifierKey(Base));
   if (TypeIt != KnownType.end()) {
-    StructIt = Structs.find(TypeIt->second.Name.lower());
+    StructIt = Structs.find(identifierKey(TypeIt->second.Name));
   }
   if (StructIt != Structs.end())
     return lookUpField(StructIt->second, Member, Info);
@@ -5815,11 +6536,11 @@ bool MasmParser::lookUpField(const StructInfo &Structure, StringRef Member,
   std::pair<StringRef, StringRef> Split = Member.split('.');
   const StringRef FieldName = Split.first, FieldMember = Split.second;
 
-  auto StructIt = Structs.find(FieldName.lower());
+  auto StructIt = Structs.find(identifierKey(FieldName));
   if (StructIt != Structs.end())
     return lookUpField(StructIt->second, FieldMember, Info);
 
-  auto FieldIt = Structure.FieldsByName.find(FieldName.lower());
+  auto FieldIt = Structure.FieldsByName.find(identifierKey(FieldName));
   if (FieldIt == Structure.FieldsByName.end())
     return true;
 
@@ -5866,7 +6587,7 @@ bool MasmParser::lookUpType(StringRef Name, AsmTypeInfo &Info) const {
     return false;
   }
 
-  auto StructIt = Structs.find(Name.lower());
+  auto StructIt = Structs.find(identifierKey(Name));
   if (StructIt != Structs.end()) {
     const StructInfo &Structure = StructIt->second;
     Info.Name = Name;
