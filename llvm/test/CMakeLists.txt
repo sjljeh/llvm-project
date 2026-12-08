@@ -125,6 +125,7 @@ set(LLVM_TEST_DEPENDS
   llvm-ml
   llvm-ml64
   llvm-modextract
+  llvm-ms-mc
   llvm-nm
   llvm-objcopy
   llvm-objdump
