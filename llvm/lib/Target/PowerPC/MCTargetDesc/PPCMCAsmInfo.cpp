@@ -96,6 +96,18 @@ constexpr EnumStringDef<MCAsmInfo::AtSpecifierKind> ELFAtSpecifierDefs[] = {
 };
 constexpr auto elfAtSpecifiers = BUILD_ENUM_STRINGS(ELFAtSpecifierDefs);
 
+constexpr EnumStringDef<MCAsmInfo::AtSpecifierKind> COFFAtSpecifierDefs[] = {
+    {{"ha"}, PPC::S_HA},
+    {{"h"}, PPC::S_HI},
+    {{"l"}, PPC::S_LO},
+    {{"toc"}, PPC::S_TOC},
+    {{"<<ifglue>>"}, PPC::S_IFGLUE},
+    {{"secrel@ha"}, PPC::S_SECREL_HA},
+    {{"secrel@l"}, PPC::S_SECREL_LO},
+    {{"IMGREL"}, MCSymbolRefExpr::VK_COFF_IMGREL32},
+};
+constexpr auto coffAtSpecifiers = BUILD_ENUM_STRINGS(COFFAtSpecifierDefs);
+
 constexpr EnumStringDef<MCAsmInfo::AtSpecifierKind> XCOFFAtSpecifierDefs[] = {
     // clang-format off
     {{"gd"}, PPC::S_AIX_TLSGD},
@@ -233,6 +245,34 @@ PPCXCOFFMCAsmInfo::PPCXCOFFMCAsmInfo(bool Is64Bit, const Triple &T,
   UsesSetToEquateSymbol = true;
 
   initializeAtSpecifiers(xcoffAtSpecifiers);
+
+  SpecifierExprPrintFn = [](const MCAsmInfo &MAI, raw_ostream &OS,
+                            const MCSpecifierExpr &Expr) {
+    MAI.printExpr(OS, *Expr.getSubExpr());
+    OS << '@' << MAI.getSpecifierName(Expr.getSpecifier());
+  };
+  SpecifierExprEvaluateFn = evaluateAsRelocatable;
+}
+
+PPCCOFFMCAsmInfo::PPCCOFFMCAsmInfo(const Triple &T,
+                                   const MCTargetOptions &Options)
+    : MCAsmInfoGNUCOFF(Options) {
+  CodePointerSize = CalleeSaveStackSlotSize = T.isPPC64() ? 8 : 4;
+  IsLittleEndian = T.isLittleEndian();
+  AlignmentIsInBytes = false;
+  CommentString = "#";
+  DollarIsPC = true;
+  MinInstAlignment = 4;
+  SupportsDebugInformation = true;
+  WinEHEncodingType = T.usesNTRISCTableUnwind() ? WinEH::EncodingType::NTUW
+                                                : WinEH::EncodingType::PPC;
+  HasCOFFAssociativeComdats = T.isWindowsMSVCEnvironment();
+  InternalSymbolPrefix = ".L";
+  // Preserve PASM shorthand section directives (and their 8-byte COFF
+  // alignment) when round-tripping through assembly.
+  SectionDirectives.insert(".ydata");
+  SectionDirectives.insert(".reldata");
+  initializeAtSpecifiers(coffAtSpecifiers);
 
   SpecifierExprPrintFn = [](const MCAsmInfo &MAI, raw_ostream &OS,
                             const MCSpecifierExpr &Expr) {

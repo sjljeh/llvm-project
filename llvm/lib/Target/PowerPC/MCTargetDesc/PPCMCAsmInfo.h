@@ -13,6 +13,7 @@
 #ifndef LLVM_LIB_TARGET_POWERPC_MCTARGETDESC_PPCMCASMINFO_H
 #define LLVM_LIB_TARGET_POWERPC_MCTARGETDESC_PPCMCASMINFO_H
 
+#include "llvm/MC/MCAsmInfoCOFF.h"
 #include "llvm/MC/MCAsmInfoELF.h"
 #include "llvm/MC/MCAsmInfoXCOFF.h"
 #include "llvm/MC/MCExpr.h"
@@ -33,11 +34,18 @@ public:
                              const MCTargetOptions &Options);
 };
 
+class PPCCOFFMCAsmInfo : public MCAsmInfoGNUCOFF {
+public:
+  explicit PPCCOFFMCAsmInfo(const Triple &, const MCTargetOptions &Options);
+};
+
 namespace PPC {
 enum Specifier {
   S_None,
 
-  S_LO,
+  // Target specifiers follow the generic ones, such as VK_COFF_IMGREL32 used
+  // by the COFF PASM syntax, so both kinds can share a specifier table.
+  S_LO = MCSymbolRefExpr::FirstTargetSpecifier,
   S_HI,
   S_HA,
   S_HIGH,
@@ -114,6 +122,9 @@ enum Specifier {
   S_TPREL_HIGHESTA, // symbol@tprel@highesta
   S_TPREL_LO,       // symbol@tprel@l
   S_U,              // symbol@u
+  S_IFGLUE,         // internal specifier for PASM .znop
+  S_SECREL_HA,      // symbol@secrel@ha (COFF IMAGE_REL_PPC_SECRELHI)
+  S_SECREL_LO,      // symbol@secrel@l (COFF IMAGE_REL_PPC_SECRELLO)
 };
 
 bool evaluateAsConstant(const MCSpecifierExpr &Expr, int64_t &Res);

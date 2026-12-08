@@ -12,6 +12,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "PPCRegisterInfo.h"
+#include "MCTargetDesc/PPCMCTargetDesc.h"
 #include "PPCFrameLowering.h"
 #include "PPCInstrBuilder.h"
 #include "PPCMachineFunctionInfo.h"
@@ -19,6 +20,7 @@
 #include "PPCTargetMachine.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/Statistic.h"
+#include "llvm/CodeGen/Analysis.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
@@ -28,6 +30,7 @@
 #include "llvm/CodeGen/TargetFrameLowering.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/CodeGen/VirtRegMap.h"
+#include "llvm/CodeGen/WinEHFuncInfo.h"
 #include "llvm/IR/CallingConv.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Type.h"
@@ -64,6 +67,7 @@ PPCRegisterInfo::PPCRegisterInfo(const PPCTargetMachine &TM)
                        TM.isPPC64() ? 0 : 1,
                        TM.isPPC64() ? 0 : 1),
     TM(TM) {
+  PPC_MC::initLLVMToCVRegMapping(this);
   ImmToIdxMap[PPC::LD]   = PPC::LDX;    ImmToIdxMap[PPC::STD]  = PPC::STDX;
   ImmToIdxMap[PPC::LBZ]  = PPC::LBZX;   ImmToIdxMap[PPC::STB]  = PPC::STBX;
   ImmToIdxMap[PPC::LHZ]  = PPC::LHZX;   ImmToIdxMap[PPC::LHA]  = PPC::LHAX;
@@ -125,6 +129,53 @@ PPCRegisterInfo::PPCRegisterInfo(const PPCTargetMachine &TM)
   ImmToIdxMap[PPC::STXVP]  = PPC::STXVPX;
   ImmToIdxMap[PPC::PLXVP]  = PPC::LXVPX;
   ImmToIdxMap[PPC::PSTXVP] = PPC::STXVPX;
+}
+
+bool PPCRegisterInfo::isIgnoredCVReg(MCRegister LLVMReg) const {
+  switch (LLVMReg) {
+#define PPC_CV_GPR_CASE(N) case PPC::R##N:
+    PPC_CV_GPR_CASE(0)  PPC_CV_GPR_CASE(1)  PPC_CV_GPR_CASE(2)
+    PPC_CV_GPR_CASE(3)  PPC_CV_GPR_CASE(4)  PPC_CV_GPR_CASE(5)
+    PPC_CV_GPR_CASE(6)  PPC_CV_GPR_CASE(7)  PPC_CV_GPR_CASE(8)
+    PPC_CV_GPR_CASE(9)  PPC_CV_GPR_CASE(10) PPC_CV_GPR_CASE(11)
+    PPC_CV_GPR_CASE(12) PPC_CV_GPR_CASE(13) PPC_CV_GPR_CASE(14)
+    PPC_CV_GPR_CASE(15) PPC_CV_GPR_CASE(16) PPC_CV_GPR_CASE(17)
+    PPC_CV_GPR_CASE(18) PPC_CV_GPR_CASE(19) PPC_CV_GPR_CASE(20)
+    PPC_CV_GPR_CASE(21) PPC_CV_GPR_CASE(22) PPC_CV_GPR_CASE(23)
+    PPC_CV_GPR_CASE(24) PPC_CV_GPR_CASE(25) PPC_CV_GPR_CASE(26)
+    PPC_CV_GPR_CASE(27) PPC_CV_GPR_CASE(28) PPC_CV_GPR_CASE(29)
+    PPC_CV_GPR_CASE(30) PPC_CV_GPR_CASE(31)
+#undef PPC_CV_GPR_CASE
+#define PPC_CV_FPR_CASE(N) case PPC::F##N:
+    PPC_CV_FPR_CASE(0)  PPC_CV_FPR_CASE(1)  PPC_CV_FPR_CASE(2)
+    PPC_CV_FPR_CASE(3)  PPC_CV_FPR_CASE(4)  PPC_CV_FPR_CASE(5)
+    PPC_CV_FPR_CASE(6)  PPC_CV_FPR_CASE(7)  PPC_CV_FPR_CASE(8)
+    PPC_CV_FPR_CASE(9)  PPC_CV_FPR_CASE(10) PPC_CV_FPR_CASE(11)
+    PPC_CV_FPR_CASE(12) PPC_CV_FPR_CASE(13) PPC_CV_FPR_CASE(14)
+    PPC_CV_FPR_CASE(15) PPC_CV_FPR_CASE(16) PPC_CV_FPR_CASE(17)
+    PPC_CV_FPR_CASE(18) PPC_CV_FPR_CASE(19) PPC_CV_FPR_CASE(20)
+    PPC_CV_FPR_CASE(21) PPC_CV_FPR_CASE(22) PPC_CV_FPR_CASE(23)
+    PPC_CV_FPR_CASE(24) PPC_CV_FPR_CASE(25) PPC_CV_FPR_CASE(26)
+    PPC_CV_FPR_CASE(27) PPC_CV_FPR_CASE(28) PPC_CV_FPR_CASE(29)
+    PPC_CV_FPR_CASE(30) PPC_CV_FPR_CASE(31)
+#undef PPC_CV_FPR_CASE
+  case PPC::CR0:
+  case PPC::CR1:
+  case PPC::CR2:
+  case PPC::CR3:
+  case PPC::CR4:
+  case PPC::CR5:
+  case PPC::CR6:
+  case PPC::CR7:
+  case PPC::XER:
+  case PPC::LR:
+  case PPC::CTR:
+  case PPC::FP:
+  case PPC::BP:
+    return false;
+  default:
+    return true;
+  }
 }
 
 const MCPhysReg*
@@ -330,7 +381,7 @@ BitVector PPCRegisterInfo::getReservedRegs(const MachineFunction &MF) const {
   const PPCFunctionInfo *FuncInfo = MF.getInfo<PPCFunctionInfo>();
   bool UsesTOCBasePtr = FuncInfo->usesTOCBasePtr();
   // The SVR4 ABI reserves r2 and r13
-  if (Subtarget.isSVR4ABI() || Subtarget.isAIXABI()) {
+  if (Subtarget.usesSVR4RegisterConvention() || Subtarget.isAIXABI()) {
     // We only reserve r2 if we need to use the TOC pointer. If we have no
     // explicit uses of the TOC pointer (meaning we're a leaf function with
     // no constant-pool loads, etc.) and we have no potential uses inside an
@@ -339,7 +390,7 @@ BitVector PPCRegisterInfo::getReservedRegs(const MachineFunction &MF) const {
     if (!TM.isPPC64() || UsesTOCBasePtr || MF.hasInlineAsm())
       markSuperRegs(Reserved, PPC::R2); // System-reserved register.
 
-    if (Subtarget.isSVR4ABI())
+    if (Subtarget.usesSVR4RegisterConvention())
       markSuperRegs(Reserved, PPC::R13); // Small Data Area pointer register.
   }
 
@@ -352,13 +403,13 @@ BitVector PPCRegisterInfo::getReservedRegs(const MachineFunction &MF) const {
 
   bool IsPositionIndependent = TM.isPositionIndependent();
   if (hasBasePointer(MF)) {
-    if (Subtarget.is32BitELFABI() && IsPositionIndependent)
+    if (Subtarget.usesPPC32SVR4RegisterConvention() && IsPositionIndependent)
       markSuperRegs(Reserved, PPC::R29);
     else
       markSuperRegs(Reserved, PPC::R30);
   }
 
-  if (Subtarget.is32BitELFABI() && IsPositionIndependent)
+  if (Subtarget.usesPPC32SVR4RegisterConvention() && IsPositionIndependent)
     markSuperRegs(Reserved, PPC::R30);
 
   // Reserve Altivec registers when Altivec is unavailable.
@@ -484,7 +535,7 @@ bool PPCRegisterInfo::isCallerPreservedPhysReg(MCRegister PhysReg,
   const PPCSubtarget &Subtarget = MF.getSubtarget<PPCSubtarget>();
   const MachineFrameInfo &MFI = MF.getFrameInfo();
 
-  if (!Subtarget.is64BitELFABI() && !Subtarget.isAIXABI())
+  if (!Subtarget.usesPPC64SVR4RegisterConvention() && !Subtarget.isAIXABI())
     return false;
   if (PhysReg == Subtarget.getTOCPointerRegister())
     // X2/R2 is guaranteed to be preserved within a function if it is reserved.
@@ -1644,6 +1695,21 @@ PPCRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
   MachineFrameInfo &MFI = MF.getFrameInfo();
   DebugLoc dl = MI.getDebugLoc();
 
+  // LOCAL_ESCAPE names a frame object offset rather than a memory operand.
+  // The generic WinEH lowering recovers this value relative to the local
+  // address register, so materialize the same finalized offset that ordinary
+  // frame-index references use. Treating it as a PPC ri-form instruction
+  // would look for a nonexistent displacement operand.
+  if (MI.getOpcode() == TargetOpcode::LOCAL_ESCAPE) {
+    int FrameIndex = MI.getOperand(FIOperandNum).getIndex();
+    int64_t Offset = MFI.getObjectOffset(FrameIndex);
+    if (!MF.getFunction().hasFnAttribute(Attribute::Naked) &&
+        !(hasBasePointer(MF) && FrameIndex < 0))
+      Offset += MFI.getStackSize();
+    MI.getOperand(FIOperandNum).ChangeToImmediate(Offset);
+    return false;
+  }
+
   unsigned OffsetOperandNo = getOffsetONFromFION(MI, FIOperandNum);
 
   // Get the frame index.
@@ -1733,9 +1799,27 @@ PPCRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
     return true;
   }
 
-  // Replace the FrameIndex with base register with GPR1 (SP) or GPR31 (FP).
-  MI.getOperand(FIOperandNum).ChangeToRegister(
-    FrameIndex < 0 ? getBaseRegister(MF) : getFrameRegister(MF), false);
+  // A Windows funclet uses r31 (and r30 as parent BP when realigned) to access
+  // its parent's locals/fixed objects, but its callee saves belong to its own
+  // frame. Never overwrite the parent's saved caller registers while entering a
+  // funclet. Keep parent-frame references unchanged.
+  Register FrameReg =
+      FrameIndex < 0 ? getBaseRegister(MF) : getFrameRegister(MF);
+  bool IsWinFuncletCSRSave = false;
+  if (Subtarget.isWin32ABI() && MF.hasEHFunclets() &&
+      llvm::any_of(MFI.getCalleeSavedInfo(), [&](const CalleeSavedInfo &CSI) {
+        return !CSI.isSpilledToReg() && CSI.getFrameIdx() == FrameIndex;
+      })) {
+    auto &Scopes = MF.getWinEHFuncInfo()->EHScopeMembership;
+    // Inline stack probes may have split a block since frame finalization.
+    if (!Scopes.contains(&MBB))
+      Scopes = getEHScopeMembership(MF);
+    if (Scopes.lookup(&MBB) != MF.front().getNumber()) {
+      FrameReg = PPC::R1;
+      IsWinFuncletCSRSave = true;
+    }
+  }
+  MI.getOperand(FIOperandNum).ChangeToRegister(FrameReg, false);
 
   // If the instruction is not present in ImmToIdxMap, then it has no immediate
   // form (and must be r+r).
@@ -1753,7 +1837,7 @@ PPCRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
   // that because we didn't call all the pieces that compute it for naked
   // functions.
   if (!MF.getFunction().hasFnAttribute(Attribute::Naked)) {
-    if (!(hasBasePointer(MF) && FrameIndex < 0))
+    if (IsWinFuncletCSRSave || !(hasBasePointer(MF) && FrameIndex < 0))
       Offset += MFI.getStackSize();
   }
 
@@ -1893,7 +1977,7 @@ Register PPCRegisterInfo::getBaseRegister(const MachineFunction &MF) const {
   if (TM.isPPC64())
     return PPC::X30;
 
-  if (Subtarget.isSVR4ABI() && TM.isPositionIndependent())
+  if (Subtarget.usesSVR4RegisterConvention() && TM.isPositionIndependent())
     return PPC::R29;
 
   return PPC::R30;

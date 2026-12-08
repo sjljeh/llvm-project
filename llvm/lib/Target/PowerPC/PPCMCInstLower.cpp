@@ -15,6 +15,7 @@
 #include "PPC.h"
 #include "PPCMachineFunctionInfo.h"
 #include "PPCSubtarget.h"
+#include "PPCTargetMachine.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/CodeGen/AsmPrinter.h"
@@ -29,10 +30,57 @@
 #include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCInst.h"
 #include "llvm/Target/TargetLoweringObjectFile.h"
+#include "llvm/TargetParser/Triple.h"
 using namespace llvm;
+
+static bool isDirectCallLikeOpcode(unsigned Opcode) {
+  switch (Opcode) {
+  case PPC::BL:
+  case PPC::BL8:
+  case PPC::BL_RM:
+  case PPC::BL8_RM:
+  case PPC::BL_NOP:
+  case PPC::BL8_NOP:
+  case PPC::BL_NOP_RM:
+  case PPC::BL8_NOP_RM:
+  case PPC::BLA:
+  case PPC::BLA8:
+  case PPC::BLA_RM:
+  case PPC::BLA8_RM:
+  case PPC::TAILB:
+  case PPC::TAILB8:
+  case PPC::TAILBA:
+  case PPC::TAILBA8:
+  case PPC::TCRETURNdi:
+  case PPC::TCRETURNdi8:
+  case PPC::TCRETURNai:
+  case PPC::TCRETURNai8:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static MCSymbol *getPPCWinCOFFEntryPointSymbol(const MachineOperand &MO,
+                                               AsmPrinter &AP) {
+  SmallString<128> Name;
+  if (MO.isGlobal()) {
+    AP.getObjFileLowering().getNameWithPrefix(Name, MO.getGlobal(), AP.TM);
+  } else {
+    const DataLayout &DL = AP.getDataLayout();
+    Mangler::getNameWithPrefix(Name, MO.getSymbolName(), DL);
+  }
+
+  return AP.OutContext.getOrCreateSymbol(Twine("..") + Name);
+}
 
 static MCSymbol *GetSymbolFromOperand(const MachineOperand &MO,
                                       AsmPrinter &AP) {
+  const MachineInstr *MI = MO.getParent();
+  const auto &TM = static_cast<const PPCTargetMachine &>(AP.TM);
+  if (MI && TM.isWin32ABI() && isDirectCallLikeOpcode(MI->getOpcode()))
+    return getPPCWinCOFFEntryPointSymbol(MO, AP);
+
   if (MO.isGlobal()) {
     // Get the symbol from the global, accounting for XCOFF-specific
     // intricacies (see TargetLoweringObjectFileXCOFF::getTargetSymbol).
@@ -164,6 +212,12 @@ static MCOperand GetSymbolRef(unsigned MIOpcode, const MachineOperand &MO,
     case PPCII::MO_HA:
     case PPCII::MO_PIC_HA_FLAG:
       Expr = MCSpecifierExpr::create(Expr, PPC::S_HA, Ctx);
+      break;
+    case PPCII::MO_SECREL_LO:
+      Expr = MCSpecifierExpr::create(Expr, PPC::S_SECREL_LO, Ctx);
+      break;
+    case PPCII::MO_SECREL_HA:
+      Expr = MCSpecifierExpr::create(Expr, PPC::S_SECREL_HA, Ctx);
       break;
   }
 

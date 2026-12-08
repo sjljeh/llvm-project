@@ -13,6 +13,7 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCStreamer.h"
+#include <optional>
 
 namespace llvm {
 
@@ -29,6 +30,12 @@ public:
   virtual void emitMachine(StringRef CPU){};
   virtual void emitAbiVersion(int AbiVersion){};
   virtual void emitLocalEntry(MCSymbolELF *S, const MCExpr *LocalOffset){};
+  virtual void emitDirectiveEndian(bool IsLittleEndian);
+  /// Record a PASM '+' (true) or '-' (false) branch prediction hint for the
+  /// next emitted conditional branch instruction on WinCOFF.
+  virtual void setPendingPASMBranchHint(std::optional<bool> IsTaken) {}
+  /// Emit the Windows NT nop that follows a call which may reach import glue.
+  virtual void emitIFGlueNop(const MCSymbol &Callee);
 };
 
 } // end namespace llvm
