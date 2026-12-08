@@ -43,6 +43,8 @@ StringRef Triple::getArchTypeName(ArchType Kind) {
     return "aarch64";
   case aarch64_32:
     return "aarch64_32";
+  case alpha:
+    return "alpha";
   case aarch64_be:
     return "aarch64_be";
   case amdgpu:
@@ -274,6 +276,9 @@ StringRef Triple::getArchTypePrefix(ArchType Kind) {
   case arc:
     return "arc";
 
+  case alpha:
+    return "alpha";
+
   case arm:
   case armeb:
   case thumb:
@@ -470,6 +475,7 @@ Triple::ArchType Triple::getArchTypeForLLVMName(StringRef Name) {
       .Case("aarch64", aarch64)
       .Case("aarch64_be", aarch64_be)
       .Case("aarch64_32", aarch64_32)
+      .Case("alpha", alpha)
       .Case("arc", arc)
       .Case("arm64", aarch64) // "arm64" is an alias for "aarch64"
       .Case("arm64_32", aarch64_32)
@@ -621,6 +627,7 @@ Triple::ArchType Triple::parseArch(StringRef ArchName) {
           .Case("aarch64", Triple::aarch64)
           .Case("aarch64_be", Triple::aarch64_be)
           .Case("aarch64_32", Triple::aarch64_32)
+          .Case("alpha", Triple::alpha)
           .Case("aarch64_lfi", Triple::aarch64)
           .Case("arc", Triple::arc)
           .Case("arm64", Triple::aarch64)
@@ -979,6 +986,10 @@ static Triple::ObjectFormatType getDefaultFormat(const Triple &T) {
     default:
       return T.isOSDarwin() ? Triple::MachO : Triple::ELF;
     }
+  case Triple::alpha:
+    if (T.isOSWindows())
+      return Triple::COFF;
+    return Triple::ELF;
   case Triple::aarch64_be:
   case Triple::amdgpu:
   case Triple::amdil64:
@@ -1006,14 +1017,9 @@ static Triple::ObjectFormatType getDefaultFormat(const Triple &T) {
   case Triple::nvptx:
   case Triple::pisa:
   case Triple::ppc64le:
-  case Triple::ppcle:
   case Triple::r600:
   case Triple::renderscript32:
   case Triple::renderscript64:
-  case Triple::riscv32:
-  case Triple::riscv64:
-  case Triple::riscv32be:
-  case Triple::riscv64be:
   case Triple::shave:
   case Triple::sparc:
   case Triple::sparcel:
@@ -1027,6 +1033,17 @@ static Triple::ObjectFormatType getDefaultFormat(const Triple &T) {
   case Triple::ve:
   case Triple::xcore:
   case Triple::xtensa:
+    return Triple::ELF;
+
+  case Triple::riscv32:
+  case Triple::riscv64:
+  case Triple::riscv32be:
+  case Triple::riscv64be:
+    return T.isOSWindows() ? Triple::COFF : Triple::ELF;
+
+  case Triple::ppcle:
+    if (T.isOSWindows())
+      return Triple::COFF;
     return Triple::ELF;
 
   case Triple::mipsel:
@@ -1800,6 +1817,7 @@ unsigned Triple::getArchPointerBitWidth(llvm::Triple::ArchType Arch) {
 
   case llvm::Triple::aarch64:
   case llvm::Triple::aarch64_be:
+  case llvm::Triple::alpha:
   case llvm::Triple::amdgpu:
   case llvm::Triple::amdil64:
   case llvm::Triple::bpfeb:
@@ -1864,6 +1882,7 @@ Triple Triple::get32BitArchVariant() const {
   switch (getArch()) {
   case Triple::UnknownArch:
   case Triple::amdgpu:
+  case Triple::alpha:
   case Triple::avr:
   case Triple::bpfeb:
   case Triple::bpfel:
@@ -2000,6 +2019,7 @@ Triple Triple::get64BitArchVariant() const {
 
   case Triple::aarch64:
   case Triple::aarch64_be:
+  case Triple::alpha:
   case Triple::amdgpu:
   case Triple::amdil64:
   case Triple::bpfeb:
@@ -2241,6 +2261,7 @@ bool Triple::isLittleEndian() const {
   switch (getArch()) {
   case Triple::aarch64:
   case Triple::aarch64_32:
+  case Triple::alpha:
   case Triple::amdgpu:
   case Triple::amdil64:
   case Triple::amdil:
@@ -2562,6 +2583,7 @@ ExceptionHandling Triple::getDefaultExceptionHandling() const {
     return ExceptionHandling::DwarfCFI;
 
   switch (getArch()) {
+  case Triple::alpha:
   case Triple::arc:
   case Triple::csky:
   case Triple::hexagon:
