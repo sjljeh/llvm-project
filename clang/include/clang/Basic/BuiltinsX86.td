@@ -143,6 +143,22 @@ let Features = "sse", Attributes = [NoThrow] in {
   def sfence : X86Builtin<"void()">;
 }
 
+class X86NoPrefixLangBuiltin<string prototype, string languages = "">
+    : LangBuiltin<languages> {
+  let Spellings = [NAME];
+  let Prototype = prototype;
+}
+
+let Languages = "ALL_MS_LANGUAGES", Attributes = [NoThrow, RequiredVectorWidth<128>] in {
+  def __builtin_msvc_mm_cvtss_f32 : X86NoPrefixLangBuiltin<"float(_Vector<4, float>)">;
+  def __builtin_msvc_mm_div_ps : X86NoPrefixLangBuiltin<"_Vector<4, float>(_Vector<4, float>, _Vector<4, float>)">;
+  def __builtin_msvc_mm_load_ss : X86NoPrefixLangBuiltin<"_Vector<4, float>(float const *)">;
+  def __builtin_msvc_mm_set_ps1 : X86NoPrefixLangBuiltin<"_Vector<4, float>(float)">;
+  def __builtin_msvc_mm_set_ss : X86NoPrefixLangBuiltin<"_Vector<4, float>(float)">;
+  def __builtin_msvc_mm_sqrt_ss : X86NoPrefixLangBuiltin<"_Vector<4, float>(_Vector<4, float>)">;
+  def __builtin_msvc_mm_store_ss : X86NoPrefixLangBuiltin<"void(float *, _Vector<4, float>)">;
+}
+
 let Features = "sse", Header = "xmmintrin.h", Attributes = [NoThrow, RequireDeclaration] in {
   def _mm_sfence : X86LibBuiltin<"void()">;
 }
@@ -156,10 +172,26 @@ let Features = "sse", Attributes = [NoThrow, Const, Constexpr, RequiredVectorWid
 }
 
 let Features = "sse", Attributes = [NoThrow, Const, RequiredVectorWidth<128>] in {
+  def sqrtps : X86Builtin<"_Vector<4, float>(_Vector<4, float>)">;
+  def sqrtss : X86Builtin<"_Vector<4, float>(_Vector<4, float>)">;
   def rcpps : X86Builtin<"_Vector<4, float>(_Vector<4, float>)">;
   def rcpss : X86Builtin<"_Vector<4, float>(_Vector<4, float>)">;
   def rsqrtps : X86Builtin<"_Vector<4, float>(_Vector<4, float>)">;
   def rsqrtss : X86Builtin<"_Vector<4, float>(_Vector<4, float>)">;
+}
+
+let Features = "mmx,sse", Attributes = [NoThrow, Const, RequiredVectorWidth<64>] in {
+  def cvtps2pi : X86Builtin<"_Vector<2, int>(_Vector<4, float>)">;
+  def cvttps2pi : X86Builtin<"_Vector<2, int>(_Vector<4, float>)">;
+  def cvtpi2ps : X86Builtin<"_Vector<4, float>(_Vector<4, float>, _Vector<2, int>)">;
+  def pmaxsw : X86Builtin<"_Vector<4, short>(_Vector<4, short>, _Vector<4, short>)">;
+  def pmaxub : X86Builtin<"_Vector<8, char>(_Vector<8, char>, _Vector<8, char>)">;
+  def pminsw : X86Builtin<"_Vector<4, short>(_Vector<4, short>, _Vector<4, short>)">;
+  def pminub : X86Builtin<"_Vector<8, char>(_Vector<8, char>, _Vector<8, char>)">;
+}
+
+let Features = "mmx", Attributes = [NoThrow, RequiredVectorWidth<64>] in {
+  def movntq : X86Builtin<"void(_Vector<1, long long int>*, _Vector<1, long long int>)">;
 }
 
 let Features = "sse2", Attributes = [NoThrow, RequiredVectorWidth<128>] in {
@@ -180,6 +212,8 @@ let Features = "avx512f", Attributes = [NoThrow, Const, Constexpr, RequiredVecto
 }
 
 let Features = "sse2", Attributes = [NoThrow, Const, Constexpr, RequiredVectorWidth<128>] in {
+  def sqrtpd : X86Builtin<"_Vector<2, double>(_Vector<2, double>)">;
+  def sqrtsd : X86Builtin<"_Vector<2, double>(_Vector<2, double>)">;
   def cvtpd2dq : X86Builtin<"_Vector<4, int>(_Vector<2, double>)">;
   def cvttpd2dq : X86Builtin<"_Vector<4, int>(_Vector<2, double>)">;
   def cvtsd2si : X86Builtin<"int(_Vector<2, double>)">;
@@ -194,6 +228,44 @@ let Features = "sse2", Attributes = [NoThrow] in {
 
 let Features = "sse2", Header = "emmintrin.h", Attributes = [NoThrow, RequireDeclaration] in {
   def _mm_clflush : X86LibBuiltin<"void(void const *)">;
+}
+
+let Languages = "ALL_MS_LANGUAGES", Attributes = [NoThrow, RequiredVectorWidth<128>] in {
+  def __builtin_msvc_mm_cmpeq_epi16 : X86NoPrefixLangBuiltin<"_Vector<8, short>(_Vector<8, short>, _Vector<8, short>)">;
+  def __builtin_msvc_mm_cmpeq_epi8 : X86NoPrefixLangBuiltin<"_Vector<16, char>(_Vector<16, char>, _Vector<16, char>)">;
+  def __builtin_msvc_mm_cvtpd_ps : X86NoPrefixLangBuiltin<"_Vector<4, float>(_Vector<2, double>)">;
+  def __builtin_msvc_mm_cvtsd_f64 : X86NoPrefixLangBuiltin<"double(_Vector<2, double>)">;
+  def __builtin_msvc_mm_cvtss_sd : X86NoPrefixLangBuiltin<"_Vector<2, double>(_Vector<2, double>, _Vector<4, float>)">;
+  def __builtin_msvc_mm_cvtsi32_si128 : X86NoPrefixLangBuiltin<"_Vector<4, int>(int)">;
+  def __builtin_msvc_mm_load_sd : X86NoPrefixLangBuiltin<"_Vector<2, double>(double const *)">;
+  def __builtin_msvc_mm_loadu_si128 : X86NoPrefixLangBuiltin<"_Vector<2, long long int>(void const *)">;
+  def __builtin_msvc_mm_movemask_epi8 : X86NoPrefixLangBuiltin<"int(_Vector<16, char>)">;
+  def __builtin_msvc_mm_or_si128 : X86NoPrefixLangBuiltin<"_Vector<2, long long int>(_Vector<2, long long int>, _Vector<2, long long int>)">;
+  def __builtin_msvc_mm_set_sd : X86NoPrefixLangBuiltin<"_Vector<2, double>(double)">;
+  def __builtin_msvc_mm_setzero_pd : X86NoPrefixLangBuiltin<"_Vector<2, double>()">;
+  def __builtin_msvc_mm_setzero_si128 : X86NoPrefixLangBuiltin<"_Vector<2, long long int>()">;
+  def __builtin_msvc_mm_shuffle_epi32 : X86NoPrefixLangBuiltin<"_Vector<4, int>(_Vector<4, int>, _Constant int)">;
+  def __builtin_msvc_mm_slli_si128 : X86NoPrefixLangBuiltin<"_Vector<2, long long int>(_Vector<2, long long int>, _Constant int)">;
+  def __builtin_msvc_mm_sqrt_sd : X86NoPrefixLangBuiltin<"_Vector<2, double>(_Vector<2, double>, _Vector<2, double>)">;
+  def __builtin_msvc_mm_srli_si128 : X86NoPrefixLangBuiltin<"_Vector<2, long long int>(_Vector<2, long long int>, _Constant int)">;
+  def __builtin_msvc_mm_store_sd : X86NoPrefixLangBuiltin<"void(double *, _Vector<2, double>)">;
+  def __builtin_msvc_mm_storeu_si128 : X86NoPrefixLangBuiltin<"void(void *, _Vector<2, long long int>)">;
+  def __builtin_msvc_mm_unpackhi_epi16 : X86NoPrefixLangBuiltin<"_Vector<8, short>(_Vector<8, short>, _Vector<8, short>)">;
+  def __builtin_msvc_mm_unpackhi_epi8 : X86NoPrefixLangBuiltin<"_Vector<16, char>(_Vector<16, char>, _Vector<16, char>)">;
+  def __builtin_msvc_mm_unpacklo_epi16 : X86NoPrefixLangBuiltin<"_Vector<8, short>(_Vector<8, short>, _Vector<8, short>)">;
+  def __builtin_msvc_mm_unpacklo_epi8 : X86NoPrefixLangBuiltin<"_Vector<16, char>(_Vector<16, char>, _Vector<16, char>)">;
+  def __builtin_msvc_mm_xor_si128 : X86NoPrefixLangBuiltin<"_Vector<2, long long int>(_Vector<2, long long int>, _Vector<2, long long int>)">;
+}
+
+let Languages = "ALL_MS_LANGUAGES", Attributes = [NoThrow, RequiredVectorWidth<256>] in {
+  def __builtin_msvc_mm256_cmpeq_epi16 : X86NoPrefixLangBuiltin<"_Vector<16, short>(_Vector<16, short>, _Vector<16, short>)">;
+  def __builtin_msvc_mm256_cmpeq_epi8 : X86NoPrefixLangBuiltin<"_Vector<32, char>(_Vector<32, char>, _Vector<32, char>)">;
+  def __builtin_msvc_mm256_movemask_epi8 : X86NoPrefixLangBuiltin<"int(_Vector<32, char>)">;
+  def __builtin_msvc_mm256_setzero_si256 : X86NoPrefixLangBuiltin<"_Vector<4, long long int>()">;
+}
+
+let Languages = "ALL_MS_LANGUAGES", Attributes = [NoThrow] in {
+  def __builtin_msvc_mm256_zeroupper : X86NoPrefixLangBuiltin<"void()">;
 }
 
 let Features = "sse2", Attributes = [NoThrow] in {
@@ -739,6 +811,10 @@ let Features = "xsave", Attributes = [NoThrow] in {
 }
 
 let Header = "immintrin.h", Languages = "ALL_MS_LANGUAGES", Attributes = [NoThrow, RequireDeclaration] in {
+  def _rdrand16_step : X86LibBuiltin<"int(unsigned short *)">;
+  def _rdrand32_step : X86LibBuiltin<"int(unsigned int *)">;
+  def _rdseed16_step : X86LibBuiltin<"int(unsigned short *)">;
+  def _rdseed32_step : X86LibBuiltin<"int(unsigned int *)">;
   def _xgetbv : X86LibBuiltin<"unsigned long long int(unsigned int)">;
 }
 
@@ -764,6 +840,17 @@ let Features = "xsavec", Attributes = [NoThrow] in {
 
 let Features = "xsaves", Attributes = [NoThrow] in {
   def xsaves : X86Builtin<"void(void *, unsigned long long int)">;
+}
+
+let Header = "immintrin.h", Languages = "ALL_MS_LANGUAGES", Attributes = [NoThrow, RequireDeclaration] in {
+  def _fxrstor : X86LibBuiltin<"void(void const *)">;
+  def _fxsave : X86LibBuiltin<"void(void *)">;
+  def _xrstor : X86LibBuiltin<"void(void const *, unsigned long long int)">;
+  def _xsave : X86LibBuiltin<"void(void *, unsigned long long int)">;
+  def _xsavec : X86LibBuiltin<"void(void *, unsigned long long int)">;
+  def _xsaveopt : X86LibBuiltin<"void(void *, unsigned long long int)">;
+  def _xrstors : X86LibBuiltin<"void(void const *, unsigned long long int)">;
+  def _xsaves : X86LibBuiltin<"void(void *, unsigned long long int)">;
 }
 
 let Features = "shstk", Attributes = [NoThrow] in {
@@ -4197,21 +4284,67 @@ let Features = "raoint", Attributes = [NoThrow] in {
 let Header = "intrin.h", Languages = "ALL_MS_LANGUAGES", Attributes = [NoThrow, RequireDeclaration] in {
   def _BitScanForward : X86LibBuiltin<"unsigned char(msuint32_t *, msuint32_t)">;
   def _BitScanReverse : X86LibBuiltin<"unsigned char(msuint32_t *, msuint32_t)">;
+  def _InterlockedAddLargeStatistic : X86LibBuiltin<"msint32_t(long long int volatile *, msint32_t)">;
   def _ReadWriteBarrier : X86LibBuiltin<"void()">;
   def _ReadBarrier : X86LibBuiltin<"void()">;
   def _WriteBarrier : X86LibBuiltin<"void()">;
+  def _disable : X86LibBuiltin<"void()">;
+  def _enable : X86LibBuiltin<"void()">;
+  def __halt : X86LibBuiltin<"void()">;
+  def __nop : X86LibBuiltin<"void()">;
   def __cpuid : X86LibBuiltin<"void(int *, int)">;
   def __cpuidex : X86LibBuiltin<"void(int *, int, int)">;
+  def __wbinvd : X86LibBuiltin<"void()">;
 }
 
 let Header = "intrin.h", Languages = "ALL_MS_LANGUAGES", Attributes = [NoThrow, Const, RequireDeclaration] in {
   def __emul : X86LibBuiltin<"long long int(int, int)">;
   def __emulu : X86LibBuiltin<"unsigned long long int(unsigned int, unsigned int)">;
+  def __ll_lshift : X86LibBuiltin<"unsigned long long int(unsigned long long int, int)">;
+  def __ll_rshift : X86LibBuiltin<"long long int(long long int, int)">;
+  def __ull_rshift : X86LibBuiltin<"unsigned long long int(unsigned long long int, int)">;
+}
+
+let Header = "intrin.h", Languages = "ALL_MS_LANGUAGES", Attributes = [NoThrow, RequireDeclaration] in {
+  def __invlpg : X86LibBuiltin<"void(void *)">;
+  def __lidt : X86LibBuiltin<"void(void *)">;
+  def __readcr0 : X86LibBuiltin<"lptrint_t()">;
+  def __readcr2 : X86LibBuiltin<"lptrint_t()">;
+  def __readcr3 : X86LibBuiltin<"lptrint_t()">;
+  def __readcr4 : X86LibBuiltin<"lptrint_t()">;
+  def __readdr : X86LibBuiltin<"size_t(_Constant unsigned int)">;
+  def __readeflags : X86LibBuiltin<"size_t()">;
+  def __readmsr : X86LibBuiltin<"unsigned long long int(msuint32_t)">;
+  def __sidt : X86LibBuiltin<"void(void *)">;
+  def __writecr0 : X86LibBuiltin<"void(size_t)">;
+  def __writecr2 : X86LibBuiltin<"void(size_t)">;
+  def __writecr3 : X86LibBuiltin<"void(size_t)">;
+  def __writecr4 : X86LibBuiltin<"void(size_t)">;
+  def __writedr : X86LibBuiltin<"void(_Constant unsigned int, size_t)">;
+  def __writeeflags : X86LibBuiltin<"void(size_t)">;
+  def __writemsr : X86LibBuiltin<"void(msuint32_t, unsigned long long int)">;
+  def __inbyte : X86LibBuiltin<"unsigned char(unsigned short)">;
+  def __inword : X86LibBuiltin<"unsigned short(unsigned short)">;
+  def __indword : X86LibBuiltin<"msuint32_t(unsigned short)">;
+  def __inbytestring : X86LibBuiltin<"void(unsigned short, unsigned char *, msuint32_t)">;
+  def __inwordstring : X86LibBuiltin<"void(unsigned short, unsigned short *, msuint32_t)">;
+  def __indwordstring : X86LibBuiltin<"void(unsigned short, msuint32_t *, msuint32_t)">;
+  def __outbyte : X86LibBuiltin<"void(unsigned short, unsigned char)">;
+  def __outword : X86LibBuiltin<"void(unsigned short, unsigned short)">;
+  def __outdword : X86LibBuiltin<"void(unsigned short, msuint32_t)">;
+  def __outbytestring : X86LibBuiltin<"void(unsigned short, unsigned char *, msuint32_t)">;
+  def __outwordstring : X86LibBuiltin<"void(unsigned short, unsigned short *, msuint32_t)">;
+  def __outdwordstring : X86LibBuiltin<"void(unsigned short, msuint32_t *, msuint32_t)">;
 }
 
 let Header = "intrin.h", Languages = "ALL_MS_LANGUAGES", Attributes = [NoThrow, RequireDeclaration] in {
   def _AddressOfReturnAddress : X86LibBuiltin<"void *()">;
+  def __movsb : X86LibBuiltin<"void(unsigned char *, unsigned char const *, size_t)">;
+  def __movsw : X86LibBuiltin<"void(unsigned short *, unsigned short const *, size_t)">;
+  def __movsd : X86LibBuiltin<"void(msuint32_t *, msuint32_t const *, size_t)">;
   def __stosb : X86LibBuiltin<"void(unsigned char *, unsigned char, size_t)">;
+  def __stosw : X86LibBuiltin<"void(unsigned short *, unsigned short, size_t)">;
+  def __stosd : X86LibBuiltin<"void(msuint32_t *, msuint32_t, size_t)">;
 }
 
 let Header = "intrin.h", Languages = "ALL_MS_LANGUAGES", Attributes = [NoThrow, RequireDeclaration, NoReturn] in {
@@ -4224,6 +4357,10 @@ let Header = "intrin.h", Languages = "ALL_MS_LANGUAGES", Attributes = [NoThrow, 
   def __readfsword : X86LibBuiltin<"unsigned short(msuint32_t)">;
   def __readfsdword : X86LibBuiltin<"msuint32_t(msuint32_t)">;
   def __readfsqword : X86LibBuiltin<"unsigned long long int(msuint32_t)">;
+  def __writefsbyte : X86LibBuiltin<"void(msuint32_t, unsigned char)">;
+  def __writefsword : X86LibBuiltin<"void(msuint32_t, unsigned short)">;
+  def __writefsdword : X86LibBuiltin<"void(msuint32_t, msuint32_t)">;
+  def __writefsqword : X86LibBuiltin<"void(msuint32_t, unsigned long long int)">;
   def __readgsbyte : X86LibBuiltin<"unsigned char(msuint32_t)">;
   def __readgsword : X86LibBuiltin<"unsigned short(msuint32_t)">;
   def __readgsdword : X86LibBuiltin<"msuint32_t(msuint32_t)">;
