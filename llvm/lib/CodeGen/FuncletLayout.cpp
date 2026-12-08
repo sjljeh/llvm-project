@@ -54,7 +54,8 @@ static bool runFuncletLayout(MachineFunction &F) {
     auto NextIt = std::next(It);
     MachineBasicBlock *NewSucc = NextIt == End ? nullptr : &*NextIt;
     MachineBasicBlock *OldSucc = PrevLayoutSucc[&*It];
-    if (OldSucc && NewSucc != OldSucc && It->isSuccessor(OldSucc)) {
+    if (!It->isReturnBlock() && OldSucc && NewSucc != OldSucc &&
+        It->isSuccessor(OldSucc)) {
       if (OldSucc->isEHPad() && !OldSucc->isEHFuncletEntry()) {
         MachineBasicBlock *TBB = nullptr, *FBB = nullptr;
         SmallVector<MachineOperand, 4> Cond;
