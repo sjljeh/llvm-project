@@ -73,10 +73,50 @@ EnumStrings<uint16_t> getRegisterNames(CPUType Cpu) {
   static constexpr auto RegisterNames_ARM64 =
       BUILD_ENUM_STRINGS(RegisterNameDefs_ARM64);
 
+  constexpr EnumStringDef<uint16_t> RegisterNameDefs_ALPHA[] = {
+#define CV_REGISTERS_ALPHA
+#define CV_REGISTER(name, val) CV_ENUM_CLASS_ENT(RegisterId, name),
+#include "llvm/DebugInfo/CodeView/CodeViewRegisters.def"
+#undef CV_REGISTER
+#undef CV_REGISTERS_ALPHA
+  };
+  static constexpr auto RegisterNames_ALPHA =
+      BUILD_ENUM_STRINGS(RegisterNameDefs_ALPHA);
+
+  constexpr EnumStringDef<uint16_t> RegisterNameDefs_RISCV[] = {
+#define CV_REGISTERS_RISCV
+#define CV_REGISTER(name, val) CV_ENUM_CLASS_ENT(RegisterId, name),
+#include "llvm/DebugInfo/CodeView/CodeViewRegisters.def"
+#undef CV_REGISTER
+#undef CV_REGISTERS_RISCV
+  };
+  static constexpr auto RegisterNames_RISCV =
+      BUILD_ENUM_STRINGS(RegisterNameDefs_RISCV);
+
+  constexpr EnumStringDef<uint16_t> RegisterNameDefs_PPC[] = {
+#define CV_REGISTERS_PPC
+#define CV_REGISTER(name, val) CV_ENUM_CLASS_ENT(RegisterId, name),
+#include "llvm/DebugInfo/CodeView/CodeViewRegisters.def"
+#undef CV_REGISTER
+#undef CV_REGISTERS_PPC
+  };
+  static constexpr auto RegisterNames_PPC =
+      BUILD_ENUM_STRINGS(RegisterNameDefs_PPC);
+
   if (Cpu == CPUType::ARMNT) {
     return RegisterNames_ARM;
   } else if (Cpu == CPUType::ARM64) {
     return RegisterNames_ARM64;
+  } else if (Cpu == CPUType::Alpha || Cpu == CPUType::Alpha21164 ||
+             Cpu == CPUType::Alpha21164A || Cpu == CPUType::Alpha21264 ||
+             Cpu == CPUType::Alpha21364) {
+    return RegisterNames_ALPHA;
+  } else if (Cpu == CPUType::PPC601 || Cpu == CPUType::PPC603 ||
+             Cpu == CPUType::PPC604 || Cpu == CPUType::PPC620 ||
+             Cpu == CPUType::PPCFP || Cpu == CPUType::PPCBE) {
+    return RegisterNames_PPC;
+  } else if (Cpu == CPUType::RISCV32 || Cpu == CPUType::RISCV64) {
+    return RegisterNames_RISCV;
   }
   return RegisterNames_X86;
 }
@@ -285,6 +325,8 @@ EnumStrings<unsigned> getCPUTypeNames() {
       CV_ENUM_CLASS_ENT(CPUType, HybridX86ARM64),
       CV_ENUM_CLASS_ENT(CPUType, ARM64EC),
       CV_ENUM_CLASS_ENT(CPUType, ARM64X),
+      CV_ENUM_CLASS_ENT(CPUType, RISCV64),
+      CV_ENUM_CLASS_ENT(CPUType, RISCV32),
       CV_ENUM_CLASS_ENT(CPUType, Unknown),
       CV_ENUM_CLASS_ENT(CPUType, D3D11_Shader),
   };
