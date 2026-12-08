@@ -1062,6 +1062,9 @@ def int_seh_try_end : Intrinsic<[], [], [IntrWriteMem, IntrWillReturn]>;
 def int_seh_scope_begin : Intrinsic<[], [], [IntrNoMem]>;
 def int_seh_scope_end : Intrinsic<[], [], [IntrNoMem]>;
 
+// Unwind to a local SEH catchpad and continue execution in the current frame.
+def int_seh_localunwind : Intrinsic<[], [], [IntrNoReturn]>;
+
 // Note: we treat stacksave/stackrestore as writemem because we don't otherwise
 // model their dependencies on allocas.
 def int_stacksave     : DefaultAttrsIntrinsic<[llvm_anyptr_ty]>,
@@ -2973,6 +2976,7 @@ include "llvm/IR/IntrinsicsPowerPC.td"
 include "llvm/IR/IntrinsicsX86.td"
 include "llvm/IR/IntrinsicsARM.td"
 include "llvm/IR/IntrinsicsAArch64.td"
+include "llvm/IR/IntrinsicsAlpha.td"
 include "llvm/IR/IntrinsicsXCore.td"
 include "llvm/IR/IntrinsicsHexagon.td"
 include "llvm/IR/IntrinsicsNVVM.td"

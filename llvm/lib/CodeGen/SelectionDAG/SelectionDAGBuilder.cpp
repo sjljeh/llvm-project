@@ -3541,6 +3541,93 @@ void SelectionDAGBuilder::visitInvoke(const InvokeInst &I) {
           // so dtor-funclet not removed by opts
           EHPadMBB->setMachineBlockAddressTaken();
       break;
+    case Intrinsic::seh_localunwind: {
+      auto *CatchSwitch = dyn_cast<CatchSwitchInst>(EHPadBB->getTerminator());
+      if (!CatchSwitch || CatchSwitch->getNumHandlers() == 0)
+        report_fatal_error("local unwind must target a catchswitch");
+
+      const TargetLowering &TLI = DAG.getTargetLoweringInfo();
+      Type *PtrTy = PointerType::getUnqual(*DAG.getContext());
+      EVT PtrVT = TLI.getPointerTy(DAG.getDataLayout());
+
+      BasicBlock *HandlerBB =
+          const_cast<BasicBlock *>(*CatchSwitch->handler_begin());
+      if (DAG.getMachineFunction().getTarget().getTargetTriple().getArch() ==
+          Triple::x86) {
+        MachineFunction &MF = DAG.getMachineFunction();
+        WinEHFuncInfo *EHInfo = MF.getWinEHFuncInfo();
+        if (!EHInfo ||
+            EHInfo->EHRegNodeFrameIndex == std::numeric_limits<int>::max())
+          report_fatal_error("local unwind requires an SEH registration node");
+        SDLoc DL = getCurSDLoc();
+        unsigned PtrSize = DAG.getDataLayout().getPointerSize();
+        SDValue RegNode = DAG.getFrameIndex(EHInfo->EHRegNodeFrameIndex, PtrVT);
+        // Unlink the SEH registration nodes pushed below this frame by
+        // RtlUnwind / _local_unwind2 before leaving the funclet, so fs:[0]
+        // never points below ESP. SubRecord starts at offset +8 (after SavedESP
+        // and ExceptionPointers).
+        SDValue SubRecord =
+            DAG.getNode(ISD::ADD, DL, PtrVT, RegNode,
+                        DAG.getConstant(2 * PtrSize, DL, PtrVT));
+        SDValue Chain = DAG.getStore(
+            getControlRoot(), DL, SubRecord, DAG.getConstant(0, DL, PtrVT),
+            MachinePointerInfo(/*AddressSpace=*/257u), Align(PtrSize),
+            MachineMemOperand::MOVolatile);
+
+        // Transfer through the __IsLocalUnwind catchpad EHPad block so live
+        // parent CSRs (EBX/ESI/EDI) respect the x86-32 SEH clobber boundary
+        // and the parent resume block does not leak into the funclet EH scope.
+        // X86FrameLowering::restoreWinEHStackPointersInParent prepends
+        // restoreWin32EHStackPointers to every non-funclet EHPad, expecting
+        // EBP == &RegNode + EHRegSize and restoring ESP (and EBP/ESI) from it.
+        uint64_t EHRegSize =
+            MF.getFrameInfo().getObjectSize(EHInfo->EHRegNodeFrameIndex);
+        SDValue RegNodeEnd =
+            DAG.getNode(ISD::ADD, DL, PtrVT, RegNode,
+                        DAG.getConstant(EHRegSize, DL, PtrVT));
+        Register FP =
+            MF.getSubtarget().getRegisterInfo()->getFrameRegister(MF);
+        DAG.setRoot(DAG.getCopyToReg(Chain, DL, FP, RegNodeEnd));
+
+        MachineBasicBlock *HandlerMBB = FuncInfo.getMBB(HandlerBB);
+        HandlerMBB->setIsEHPad();
+        Return = HandlerMBB;
+      } else {
+        MachineBasicBlock *HandlerMBB = FuncInfo.getMBB(HandlerBB);
+        HandlerMBB->setMachineBlockAddressTaken();
+        HandlerMBB->setAddressTakenIRBlock(HandlerBB);
+        SDValue Destination =
+            DAG.getBlockAddress(BlockAddress::get(HandlerBB), PtrVT);
+        const Triple &TT =
+            DAG.getMachineFunction().getTarget().getTargetTriple();
+        SDValue Frame;
+        if (TT.isAlpha() || TT.isRISCV()) {
+          // Alpha does not implement ISD::FRAMEADDR, and realigned RISC-V
+          // funclets publish BP rather than FP as the establisher frame.
+          Frame = DAG.getNode(
+              ISD::INTRINSIC_WO_CHAIN, getCurSDLoc(), PtrVT,
+              DAG.getTargetConstant(Intrinsic::localaddress, getCurSDLoc(),
+                                    PtrVT));
+        } else {
+          Frame = DAG.getNode(ISD::FRAMEADDR, getCurSDLoc(), PtrVT,
+                              DAG.getIntPtrConstant(0, getCurSDLoc()));
+        }
+
+        TargetLowering::ArgListTy Args;
+        Args.emplace_back(Frame, PtrTy);
+        Args.emplace_back(Destination, PtrTy);
+        SDValue Callee = DAG.getExternalSymbol("_local_unwind", PtrVT);
+        TargetLowering::CallLoweringInfo CLI(DAG);
+        CLI.setDebugLoc(getCurSDLoc())
+            .setChain(getControlRoot())
+            .setCallee(CallingConv::C, Type::getVoidTy(*DAG.getContext()),
+                       Callee, std::move(Args))
+            .setNoReturn();
+        CLI.CB = &I;
+        lowerInvokable(CLI, EHPadBB);
+      }
+      break;
+    }
     case Intrinsic::experimental_patchpoint_void:
     case Intrinsic::experimental_patchpoint:
       visitPatchpoint(I, EHPadBB);
@@ -3619,7 +3706,8 @@ void SelectionDAGBuilder::visitInvoke(const InvokeInst &I) {
   addSuccessorWithProb(InvokeMBB, Return);
   for (auto &UnwindDest : UnwindDests) {
     UnwindDest.first->setIsEHPad();
-    addSuccessorWithProb(InvokeMBB, UnwindDest.first, UnwindDest.second);
+    if (!InvokeMBB->isSuccessor(UnwindDest.first))
+      addSuccessorWithProb(InvokeMBB, UnwindDest.first, UnwindDest.second);
   }
   InvokeMBB->normalizeSuccProbs();
 
@@ -7894,9 +7982,17 @@ void SelectionDAGBuilder::visitIntrinsicCall(const CallInst &I,
       }
 
       Align Align = DAG.getDataLayout().getPrefTypeAlign(Global->getType());
-      Res = DAG.getLoad(PtrTy, sdl, Chain, getValue(Global),
-                        MachinePointerInfo(Global, 0), Align,
-                        MachineMemOperand::MOVolatile);
+      // A pointer may be narrower in memory than in a register (Alpha with
+      // 32-bit pointers).
+      EVT MemTy = TLI.getMemValueType(DAG.getDataLayout(), I.getType());
+      if (MemTy != PtrTy)
+        Res = DAG.getExtLoad(ISD::ZEXTLOAD, sdl, PtrTy, Chain, getValue(Global),
+                             MachinePointerInfo(Global, 0), MemTy, Align,
+                             MachineMemOperand::MOVolatile);
+      else
+        Res = DAG.getLoad(PtrTy, sdl, Chain, getValue(Global),
+                          MachinePointerInfo(Global, 0), Align,
+                          MachineMemOperand::MOVolatile);
     }
     // Mix the cookie with FP if enabled. Skip if using LOAD_STACK_GUARD
     // with post-RA mixing (AArch64 MSVCRT), as the mixing will be done during
@@ -7927,11 +8023,19 @@ void SelectionDAGBuilder::visitIntrinsicCall(const CallInst &I,
 
     SDValue FIN = DAG.getFrameIndex(FI, PtrTy);
 
-    // Store the stack protector onto the stack.
-    Res = DAG.getStore(
-        Chain, sdl, Src, FIN,
-        MachinePointerInfo::getFixedStack(DAG.getMachineFunction(), FI),
-        MaybeAlign(), MachineMemOperand::MOVolatile);
+    // Store the stack protector onto the stack, in the slot's pointer width.
+    EVT MemTy =
+        TLI.getMemValueType(DAG.getDataLayout(), I.getArgOperand(0)->getType());
+    if (MemTy != Src.getValueType())
+      Res = DAG.getTruncStore(
+          Chain, sdl, Src, FIN,
+          MachinePointerInfo::getFixedStack(DAG.getMachineFunction(), FI),
+          MemTy, MaybeAlign(), MachineMemOperand::MOVolatile);
+    else
+      Res = DAG.getStore(
+          Chain, sdl, Src, FIN,
+          MachinePointerInfo::getFixedStack(DAG.getMachineFunction(), FI),
+          MaybeAlign(), MachineMemOperand::MOVolatile);
     setValue(&I, Res);
     DAG.setRoot(Res);
     return;

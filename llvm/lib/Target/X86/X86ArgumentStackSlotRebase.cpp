@@ -113,30 +113,61 @@ static bool argumentStackSlotRebase(MachineFunction &MF) {
     return false;
   if (!TRI->hasBasePointer(MF))
     return false;
+  // If ISel already materialized a direct read of the base pointer (e.g.
+  // llvm.localaddress), we cannot drop and unreserve it.
+  if (X86FI->hasBasePointerUse())
+    return false;
   // Don't support X32
   if (STI.isTarget64BitILP32())
     return false;
 
   Register BasePtr = TRI->getBaseRegister();
-  auto IsBaseRegisterClobbered = [&]() {
-    for (MachineBasicBlock &MBB : MF) {
-      for (MachineInstr &MI : MBB) {
-        if (!MI.isInlineAsm())
-          continue;
-        for (MachineOperand &MO : MI.operands()) {
-          if (!MO.isReg())
+  bool IsBaseRegisterClobbered = false;
+  for (MachineBasicBlock &MBB : MF) {
+    bool BasePtrLive = false;
+    for (MachineInstr &MI : MBB) {
+      bool IsInlineAsm = MI.isInlineAsm();
+      if (!IsInlineAsm && !MI.isDebugInstr()) {
+        for (const MachineOperand &MO : MI.uses()) {
+          if (!MO.isReg() || MO.isUndef())
             continue;
           Register Reg = MO.getReg();
-          if (!Reg.isPhysical())
-            continue;
-          if (TRI->isSuperOrSubRegisterEq(BasePtr, Reg))
-            return true;
+          if (Reg.isPhysical() && TRI->regsOverlap(BasePtr, Reg) &&
+              !BasePtrLive)
+            return false;
         }
       }
+      bool KillsBasePtr = false;
+      bool DefinesLiveBasePtr = false;
+      bool DefinesDeadBasePtr = false;
+      for (const MachineOperand &MO : MI.operands()) {
+        if (MO.isRegMask() && MO.clobbersPhysReg(BasePtr)) {
+          KillsBasePtr = true;
+          continue;
+        }
+        if (!MO.isReg())
+          continue;
+        Register Reg = MO.getReg();
+        if (!Reg.isPhysical() || !TRI->regsOverlap(BasePtr, Reg))
+          continue;
+        if (IsInlineAsm)
+          IsBaseRegisterClobbered = true;
+        if (MO.isUse() && MO.isKill())
+          KillsBasePtr = true;
+        if (MO.isDef()) {
+          if (MO.isDead())
+            DefinesDeadBasePtr = true;
+          else
+            DefinesLiveBasePtr = true;
+        }
+      }
+      if (DefinesLiveBasePtr)
+        BasePtrLive = true;
+      else if (DefinesDeadBasePtr || KillsBasePtr)
+        BasePtrLive = false;
     }
-    return false;
-  };
-  if (!IsBaseRegisterClobbered())
+  }
+  if (!IsBaseRegisterClobbered)
     return false;
 
   Register ArgBaseReg = getArgBaseReg(MF);

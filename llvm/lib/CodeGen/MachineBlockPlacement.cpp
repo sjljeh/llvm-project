@@ -40,6 +40,7 @@
 #include "llvm/CodeGen/MachineBasicBlock.h"
 #include "llvm/CodeGen/MachineBlockFrequencyInfo.h"
 #include "llvm/CodeGen/MachineBranchProbabilityInfo.h"
+#include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineLoopInfo.h"
@@ -55,6 +56,7 @@
 #include "llvm/IR/Function.h"
 #include "llvm/IR/PrintPasses.h"
 #include "llvm/InitializePasses.h"
+#include "llvm/MC/MCAsmInfo.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/Allocator.h"
 #include "llvm/Support/BlockFrequency.h"
@@ -3693,6 +3695,59 @@ bool MachineBlockPlacement::run(MachineFunction &MF) {
 
   optimizeBranches();
   alignBlocks();
+
+  // NTUW requires every inside-frame block (blocks only reachable through the
+  // shrink-wrapped SavePoint) to be laid out after SavePoint, because blocks
+  // preceding .seh_endprologue are emitted in Prologue mode with entry rules.
+  if (F->usesWindowsUnwindInfo() &&
+      F->getTarget().getMCAsmInfo().getWinEHEncodingType() ==
+          WinEH::EncodingType::NTUW) {
+    const SaveRestorePoints &SavePoints = F->getFrameInfo().getSavePoints();
+    if (SavePoints.size() == 1) {
+      MachineBasicBlock *SaveMBB = SavePoints.begin()->first;
+      auto SaveIt = llvm::find_if(*F, [SaveMBB](const MachineBasicBlock &MBB) {
+        return &MBB == SaveMBB;
+      });
+      if (SaveIt != F->end() && SaveMBB != &F->front()) {
+        SmallPtrSet<const MachineBasicBlock *, 16> BeforeSave;
+        SmallVector<const MachineBasicBlock *, 16> Worklist = {&F->front()};
+        BeforeSave.insert(&F->front());
+        while (!Worklist.empty()) {
+          const MachineBasicBlock *Cur = Worklist.pop_back_val();
+          for (const MachineBasicBlock *Succ : Cur->successors()) {
+            if (Succ == SaveMBB || !BeforeSave.insert(Succ).second)
+              continue;
+            Worklist.push_back(Succ);
+          }
+        }
+        SmallVector<MachineBasicBlock *, 8> ToMove;
+        for (auto It = F->begin(); It != SaveIt; ++It)
+          if (!BeforeSave.contains(&*It))
+            ToMove.push_back(&*It);
+        if (!ToMove.empty()) {
+          DenseMap<MachineBasicBlock *, MachineBasicBlock *> PrevLayoutSucc;
+          for (auto It = F->begin(), End = F->end(); It != End; ++It) {
+            auto NextIt = std::next(It);
+            PrevLayoutSucc[&*It] = NextIt == End ? nullptr : &*NextIt;
+          }
+          MachineFunction::iterator InsertPos = std::next(SaveIt);
+          for (MachineBasicBlock *MBB : ToMove)
+            F->splice(InsertPos, MBB);
+          for (auto It = F->begin(), End = F->end(); It != End; ++It) {
+            auto NextIt = std::next(It);
+            MachineBasicBlock *NewSucc = NextIt == End ? nullptr : &*NextIt;
+            MachineBasicBlock *OldSucc = PrevLayoutSucc[&*It];
+            if (NewSucc == OldSucc)
+              continue;
+            MachineBasicBlock *TBB = nullptr, *FBB = nullptr;
+            SmallVector<MachineOperand, 4> Cond;
+            if (!TII->analyzeBranch(*It, TBB, FBB, Cond))
+              It->updateTerminator(OldSucc);
+          }
+        }
+      }
+    }
+  }
 
   BlockToChain.clear();
   ComputedEdges.clear();
