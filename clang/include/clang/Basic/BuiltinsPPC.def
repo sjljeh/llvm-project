@@ -27,6 +27,10 @@
 #define TARGET_BUILTIN(ID, TYPE, ATTRS, FEATURE) BUILTIN(ID, TYPE, ATTRS)
 #endif
 
+#if defined(BUILTIN) && !defined(LIBBUILTIN)
+#define LIBBUILTIN(ID, TYPE, ATTRS, HEADER, LANG) BUILTIN(ID, TYPE, ATTRS)
+#endif
+
 // Built-ins requiring custom code generation.
 // Because these built-ins rely on target-dependent types and to avoid pervasive
 // change, they are type checked manually in Sema using custom type descriptors.
@@ -90,6 +94,10 @@
 #undef __builtin_vsx_xvnmsubadp
 #undef __builtin_vsx_xvmaddasp
 #endif
+
+// Microsoft PowerPC compatibility built-ins used by the NT headers.
+LIBBUILTIN(__emit, "vIUi", "n", NO_HEADER, ALL_MS_LANGUAGES)
+LIBBUILTIN(__builtin_get_gpr13, "v*", "nTh", NO_HEADER, ALL_MS_LANGUAGES)
 
 // XL Compatibility built-ins
 BUILTIN(__builtin_ppc_popcntb, "ULiULi", "")
@@ -1280,6 +1288,7 @@ CUSTOM_BUILTIN(galois_field_mult_xts, galois_field_mult, "VVV", false,
 // FIXME: Obviously incomplete.
 
 #undef BUILTIN
+#undef LIBBUILTIN
 #undef TARGET_BUILTIN
 #undef CUSTOM_BUILTIN
 #undef UNALIASED_CUSTOM_BUILTIN

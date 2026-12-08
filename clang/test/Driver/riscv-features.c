@@ -86,6 +86,36 @@
 // FUCHSIA-SAME: "-target-feature" "+zbb"
 // FUCHSIA-SAME: "-target-feature" "+zbs"
 
+// Windows defaults to RVA22U64, which has no vector or RVA23-only extensions.
+// RUN: %clang --target=riscv64-pc-windows-msvc -### %s -fsyntax-only 2>&1 \
+// RUN:   | FileCheck %s -check-prefixes=WINDOWS,NORVA23
+// Explicit -mabi=lp64d must not downgrade Windows from RVA22U64.
+// RUN: %clang --target=riscv64-pc-windows-msvc -mabi=lp64d -### %s -fsyntax-only 2>&1 \
+// RUN:   | FileCheck %s -check-prefixes=WINDOWS,NORVA23
+// -mrelax followed by -mno-relax must be accepted on COFF without error.
+// RUN: %clang --target=riscv64-pc-windows-msvc -mrelax -mno-relax -### %s -fsyntax-only 2>&1 \
+// RUN:   | FileCheck %s -check-prefix=COFF-NO-RELAX
+// RUN: not %clang --target=riscv64-pc-windows-msvc -mrelax -### %s -fsyntax-only 2>&1 \
+// RUN:   | FileCheck %s -check-prefix=COFF-RELAX-ERR
+// COFF-NO-RELAX-NOT: error:
+// COFF-NO-RELAX: "-target-feature" "-relax"
+// COFF-RELAX-ERR: error: unsupported option '-mrelax' for target 'riscv64-pc-windows-msvc{{.*}}'
+// COFF-RELAX-ERR: "-target-feature" "-relax"
+// COFF-RELAX-ERR-NOT: "-target-feature" "+relax"
+// WINDOWS: "-target-feature" "+m"
+// WINDOWS-SAME: "-target-feature" "+a"
+// WINDOWS-SAME: "-target-feature" "+f"
+// WINDOWS-SAME: "-target-feature" "+d"
+// WINDOWS-SAME: "-target-feature" "+c"
+// WINDOWS-SAME: "-target-feature" "+zicbom"
+// WINDOWS-SAME: "-target-feature" "+zba"
+// WINDOWS-SAME: "-target-feature" "+zbb"
+// WINDOWS-SAME: "-target-feature" "+zbs"
+// NORVA23-NOT: "-target-feature" "+v"
+// NORVA23-NOT: "-target-feature" "+zicond"
+// NORVA23-NOT: "-target-feature" "+zfa"
+// NORVA23-NOT: "-target-feature" "+zcb"
+
 
 // RUN: %clang --target=riscv32-unknown-elf -### -march=rv32i %s -fsyntax-only 2>&1 | FileCheck %s -check-prefix=RVI
 // RUN: %clang --target=riscv32-unknown-elf -### -march=rv64i %s -fsyntax-only 2>&1 | FileCheck %s -check-prefix=RVI

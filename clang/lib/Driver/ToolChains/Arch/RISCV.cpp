@@ -137,11 +137,20 @@ void riscv::getRISCVTargetFeatures(const Driver &D, const llvm::Triple &Triple,
   RESERVE_REG(x31)
 #undef RESERVE_REG
 
-  // -mrelax is default, unless -mno-relax is specified.
-  if (Args.hasFlag(options::OPT_mrelax, options::OPT_mno_relax, true))
-    Features.push_back("+relax");
-  else
+  // COFF defines no RISC-V relaxation relocation, so a COFF object cannot
+  // carry relaxable code.
+  bool IsCOFF = Triple.isOSBinFormatCOFF();
+  if (IsCOFF) {
+    if (Args.hasFlag(options::OPT_mrelax, options::OPT_mno_relax, false))
+      D.Diag(diag::err_drv_unsupported_opt_for_target)
+          << Args.getLastArg(options::OPT_mrelax)->getAsString(Args)
+          << Triple.getTriple();
     Features.push_back("-relax");
+  } else if (Args.hasFlag(options::OPT_mrelax, options::OPT_mno_relax, true)) {
+    Features.push_back("+relax");
+  } else {
+    Features.push_back("-relax");
+  }
 
   // If -mstrict-align, -mno-strict-align, -mscalar-strict-align, or
   // -mno-scalar-strict-align is passed, use it. Otherwise, the
@@ -385,6 +394,8 @@ std::string riscv::getRISCVArch(const llvm::opt::ArgList &Args,
     if (MABI.starts_with_insensitive("ilp32"))
       return "rv32imafdc";
     if (MABI.starts_with_insensitive("lp64")) {
+      if (Triple.isOSWindows())
+        return "rva22u64";
       if (Triple.isAndroid())
         return "rv64imafdcv_zba_zbb_zbs";
       if (Triple.isOSFuchsia())
@@ -406,6 +417,8 @@ std::string riscv::getRISCVArch(const llvm::opt::ArgList &Args,
 
   if (Triple.getOS() == llvm::Triple::UnknownOS)
     return "rv64imac";
+  if (Triple.isOSWindows())
+    return "rva22u64";
   if (Triple.isAndroid())
     return "rv64imafdcv_zba_zbb_zbs";
   if (Triple.isOSFuchsia())

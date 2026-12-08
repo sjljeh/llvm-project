@@ -762,6 +762,89 @@ static std::string getLanaiTargetCPU(const ArgList &Args) {
   return "";
 }
 
+static std::string getClangCLAlphaTargetCPU(const Driver &D,
+                                            const ArgList &Args) {
+  const Arg *LastCPUArg = nullptr;
+  for (const Arg *A :
+       Args.filtered(options::OPT_mcpu_EQ, options::OPT__SLASH_QA)) {
+    if (A->getOption().matches(options::OPT__SLASH_QA)) {
+      StringRef Value = A->getValue();
+      if (Value.equals_insensitive("ieee") ||
+          Value.equals_insensitive("ieee0") ||
+          Value.equals_insensitive("ieee1") ||
+          Value.equals_insensitive("ieee2"))
+        continue;
+    }
+    A->claim();
+    LastCPUArg = A;
+  }
+
+  if (!LastCPUArg)
+    return "";
+
+  if (LastCPUArg->getOption().matches(options::OPT_mcpu_EQ))
+    return LastCPUArg->getValue();
+
+  StringRef Value = LastCPUArg->getValue();
+  std::string CPU = llvm::StringSwitch<std::string>(Value.lower())
+                        .Case("21064", "ev4")
+                        .Case("21064a", "ev4")
+                        .Case("21066", "ev4")
+                        .Case("21066a", "ev4")
+                        .Case("21068", "ev4")
+                        .Case("21164", "ev5")
+                        .Case("21164a", "ev56")
+                        .Case("21164pc", "pca56")
+                        .Case("21264", "ev6")
+                        .Default("");
+  if (CPU.empty())
+    D.Diag(diag::err_drv_invalid_value)
+        << LastCPUArg->getAsString(Args) << Value;
+  return CPU;
+}
+
+static std::string getClangCLMipsTargetCPU(const Driver &D,
+                                           const ArgList &Args) {
+  const Arg *A = Args.getLastArg(options::OPT__SLASH_QM);
+  if (!A)
+    return "";
+
+  A->claim();
+  StringRef Value = A->getValue();
+  std::string CPU = llvm::StringSwitch<std::string>(Value.lower())
+                        .Case("mips1", "mips1")
+                        .Case("mips2", "mips2")
+                        .Case("mips3", "mips3")
+                        .Case("mips4", "mips4")
+                        .Case("r3000", "r3000")
+                        .Case("r4000", "r4000")
+                        .Case("r4200", "r4200")
+                        .Case("r4400", "r4400")
+                        .Case("r4600", "r4600")
+                        .Case("r10000", "r10000")
+                        .Default("");
+  if (CPU.empty())
+    D.Diag(diag::err_drv_invalid_value) << A->getAsString(Args) << Value;
+  return CPU;
+}
+
+static std::string getClangCLPPCTargetCPU(const Driver &D, const ArgList &Args,
+                                          const Arg *A) {
+  A->claim();
+  StringRef Value = A->getValue();
+  std::string CPU = llvm::StringSwitch<std::string>(Value.lower())
+                        .Case("601", "601")
+                        .Case("603", "603")
+                        .Case("603e", "603e")
+                        .Case("604", "604")
+                        .Case("604e", "604e")
+                        .Case("620", "620")
+                        .Default("");
+  if (CPU.empty())
+    D.Diag(diag::err_drv_invalid_value) << A->getAsString(Args) << Value;
+  return CPU;
+}
+
 /// Get the (LLVM) name of the WebAssembly cpu we are targeting.
 static StringRef getWebAssemblyTargetCPU(const ArgList &Args) {
   // If we have -mcpu=, use that.
@@ -789,6 +872,9 @@ std::string tools::getCPUName(const Driver &D, const ArgList &Args,
   default:
     return "";
 
+  case llvm::Triple::alpha:
+    return getClangCLAlphaTargetCPU(D, Args);
+
   case llvm::Triple::aarch64:
   case llvm::Triple::aarch64_32:
   case llvm::Triple::aarch64_be:
@@ -815,6 +901,9 @@ std::string tools::getCPUName(const Driver &D, const ArgList &Args,
   case llvm::Triple::mipsel:
   case llvm::Triple::mips64:
   case llvm::Triple::mips64el: {
+    if (D.IsCLMode())
+      if (std::string CPU = getClangCLMipsTargetCPU(D, Args); !CPU.empty())
+        return CPU;
     StringRef CPUName;
     StringRef ABIName;
     mips::getMipsCPUAndABI(Args, T, CPUName, ABIName);
@@ -830,11 +919,23 @@ std::string tools::getCPUName(const Driver &D, const ArgList &Args,
   case llvm::Triple::ppc:
   case llvm::Triple::ppcle:
   case llvm::Triple::ppc64:
-  case llvm::Triple::ppc64le:
-    if (Arg *A = Args.getLastArg(options::OPT_mcpu_EQ))
-      return std::string(
-          llvm::PPC::getNormalizedPPCTargetCPU(T, A->getValue()));
+  case llvm::Triple::ppc64le: {
+    const Arg *CPUArg =
+        D.IsCLMode()
+            ? Args.getLastArg(options::OPT_mcpu_EQ, options::OPT__SLASH_QP)
+            : Args.getLastArg(options::OPT_mcpu_EQ);
+    if (CPUArg) {
+      if (CPUArg->getOption().matches(options::OPT__SLASH_QP)) {
+        if (std::string CPU = getClangCLPPCTargetCPU(D, Args, CPUArg);
+            !CPU.empty())
+          return CPU;
+      } else {
+        return std::string(
+            llvm::PPC::getNormalizedPPCTargetCPU(T, CPUArg->getValue()));
+      }
+    }
     return std::string(llvm::PPC::getNormalizedPPCTargetCPU(T));
+  }
 
   case llvm::Triple::csky:
     if (const Arg *A = Args.getLastArg(options::OPT_mcpu_EQ))
@@ -949,6 +1050,10 @@ void tools::getTargetFeatures(const Driver &D, const llvm::Triple &Triple,
   case llvm::Triple::wasm32:
   case llvm::Triple::wasm64:
     getWebAssemblyTargetFeatures(D, Triple, Args, Features);
+    break;
+  case llvm::Triple::alpha:
+    if (Args.hasArg(options::OPT_mtaso))
+      Features.push_back("+taso");
     break;
   case llvm::Triple::sparc:
   case llvm::Triple::sparcel:

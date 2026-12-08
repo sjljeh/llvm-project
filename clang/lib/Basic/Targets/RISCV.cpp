@@ -144,6 +144,98 @@ static unsigned getVersionValue(unsigned MajorVersion, unsigned MinorVersion) {
   return MajorVersion * 1000000 + MinorVersion * 1000;
 }
 
+TargetInfo::CallingConvCheckResult
+WindowsRISCV32TargetInfo::checkCallingConvention(CallingConv CC) const {
+  switch (CC) {
+  case CC_X86StdCall:
+  case CC_X86ThisCall:
+  case CC_X86FastCall:
+  case CC_X86VectorCall:
+    return CCCR_Ignore;
+  default:
+    return WindowsTargetInfo<RISCV32TargetInfo>::checkCallingConvention(CC);
+  }
+}
+
+MicrosoftRISCV32TargetInfo::MicrosoftRISCV32TargetInfo(
+    const llvm::Triple &Triple, const TargetOptions &Opts)
+    : WindowsRISCV32TargetInfo(Triple, Opts) {
+  TheCXXABI.set(TargetCXXABI::Microsoft);
+  HasMicrosoftRecordLayout = true;
+}
+
+void MicrosoftRISCV32TargetInfo::getTargetDefines(const LangOptions &Opts,
+                                                  MacroBuilder &Builder) const {
+  WindowsRISCV32TargetInfo::getTargetDefines(Opts, Builder);
+  Builder.defineMacro("_M_RISCV32", "100");
+}
+
+MinGWRISCV32TargetInfo::MinGWRISCV32TargetInfo(const llvm::Triple &Triple,
+                                               const TargetOptions &Opts)
+    : WindowsRISCV32TargetInfo(Triple, Opts) {
+  TheCXXABI.set(TargetCXXABI::GenericItanium);
+}
+
+WindowsRISCV64TargetInfo::WindowsRISCV64TargetInfo(
+    const llvm::Triple &Triple, const TargetOptions &Opts)
+    : WindowsTargetInfo<RISCV64TargetInfo>(Triple, Opts) {
+  // Keep the Windows LLP64 type model independent of the object format.
+  // ELF intermediates used for PE conversion need the same C ABI as COFF.
+  LongWidth = LongAlign = 32;
+  LongDoubleWidth = LongDoubleAlign = 64;
+  LongDoubleFormat = &llvm::APFloat::IEEEdouble();
+  IntMaxType = Int64Type = SignedLongLong;
+  SizeType = UnsignedLongLong;
+  PtrDiffType = IntPtrType = SignedLongLong;
+}
+
+TargetInfo::CallingConvCheckResult
+WindowsRISCV64TargetInfo::checkCallingConvention(CallingConv CC) const {
+  switch (CC) {
+  case CC_X86StdCall:
+  case CC_X86ThisCall:
+  case CC_X86FastCall:
+  case CC_X86VectorCall:
+    return CCCR_Ignore;
+  case CC_Win64:
+    return CCCR_OK;
+  default:
+    return WindowsTargetInfo<RISCV64TargetInfo>::checkCallingConvention(CC);
+  }
+}
+
+MicrosoftRISCV64TargetInfo::MicrosoftRISCV64TargetInfo(
+    const llvm::Triple &Triple, const TargetOptions &Opts)
+    : WindowsRISCV64TargetInfo(Triple, Opts) {
+  TheCXXABI.set(TargetCXXABI::Microsoft);
+  HasMicrosoftRecordLayout = true;
+}
+
+void MicrosoftRISCV64TargetInfo::getTargetDefines(const LangOptions &Opts,
+                                                  MacroBuilder &Builder) const {
+  WindowsRISCV64TargetInfo::getTargetDefines(Opts, Builder);
+  Builder.defineMacro("_M_RISCV64", "100");
+}
+
+TargetInfo::CallingConvKind
+MicrosoftRISCV64TargetInfo::getCallingConvKind(bool ClangABICompat4) const {
+  return CCK_MicrosoftWin64;
+}
+
+unsigned
+MicrosoftRISCV64TargetInfo::getMinGlobalAlign(uint64_t TypeSize,
+                                              bool HasNonWeakDef) const {
+  unsigned Align =
+      WindowsRISCV64TargetInfo::getMinGlobalAlign(TypeSize, HasNonWeakDef);
+  return std::max(Align, Microsoft64BitMinGlobalAlign(TypeSize));
+}
+
+MinGWRISCV64TargetInfo::MinGWRISCV64TargetInfo(const llvm::Triple &Triple,
+                                               const TargetOptions &Opts)
+    : WindowsRISCV64TargetInfo(Triple, Opts) {
+  TheCXXABI.set(TargetCXXABI::GenericItanium);
+}
+
 void RISCVTargetInfo::getTargetDefines(const LangOptions &Opts,
                                        MacroBuilder &Builder) const {
   Builder.defineMacro("__riscv");
@@ -155,7 +247,7 @@ void RISCVTargetInfo::getTargetDefines(const LangOptions &Opts,
   unsigned MaxELen = ISAInfo->getMaxELen();
   unsigned MaxELenFp = ISAInfo->getMaxELenFp();
   if (CodeModel == "default")
-    CodeModel = "small";
+    CodeModel = getTriple().isOSBinFormatCOFF() ? "medium" : "small";
 
   if (CodeModel == "small")
     Builder.defineMacro("__riscv_cmodel_medlow");
