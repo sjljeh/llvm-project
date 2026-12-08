@@ -17,6 +17,8 @@
 #include "llvm/Object/COFF.h"
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <string>
 #include <vector>
 
 namespace llvm {
@@ -32,12 +34,19 @@ struct Relocation {
   StringRef TargetName; // Used for diagnostics only
 };
 
+struct AddrsigEntry {
+  size_t SymbolId = 0;
+  ssize_t TargetSectionId = 0;
+};
+
 struct Section {
   object::coff_section Header;
   std::vector<Relocation> Relocs;
   StringRef Name;
   ssize_t UniqueId;
   size_t Index;
+  std::optional<std::vector<AddrsigEntry>> AddrsigSyms;
+  std::optional<std::string> AddrsigError;
 
   ArrayRef<uint8_t> getContents() const {
     if (!OwnedContents.empty())

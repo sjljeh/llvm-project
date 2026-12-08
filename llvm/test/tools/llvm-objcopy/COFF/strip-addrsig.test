@@ -1,0 +1,155 @@
+## Check that .llvm_addrsig symbol indices are updated (or the section is
+## safely handled) when sections or symbols are stripped.
+
+# RUN: yaml2obj %s -o %t.in.o
+
+## --strip-debug removes .debug$S (2 symbol slots), shifting subsequent
+## symbols down by 2.
+# RUN: llvm-objcopy --strip-debug %t.in.o %t.strip-debug.o
+# RUN: llvm-readobj --sections --symbols --addrsig %t.strip-debug.o | FileCheck %s --check-prefix=STRIP-DEBUG
+
+## Also verify llvm-strip --strip-debug on an archive (.lib).
+# RUN: rm -f %t.lib
+# RUN: llvm-ar rcs %t.lib %t.in.o
+# RUN: llvm-strip --strip-debug %t.lib
+# RUN: llvm-ar p %t.lib > %t.ar-member.o
+# RUN: cmp %t.strip-debug.o %t.ar-member.o
+
+## --remove-section=.data removes .data and its symbol 'in_data'; .llvm_addrsig
+## omits 'in_data' and remaps the surviving entries.
+# RUN: llvm-objcopy --remove-section=.data %t.in.o %t.rm-data.o
+# RUN: llvm-readobj --sections --symbols --addrsig %t.rm-data.o | FileCheck %s --check-prefix=RM-DATA
+
+## --discard-all removes unreferenced static symbol 'local_sym' while .text
+## survives; .llvm_addrsig must be dropped so linkers conservatively treat
+## remaining symbols as address-significant.
+# RUN: llvm-objcopy --discard-all %t.in.o %t.discard-all.o
+# RUN: llvm-readobj --sections --addrsig %t.discard-all.o | FileCheck %s --check-prefix=DROPPED
+
+## --strip-symbol on a symbol referenced by .llvm_addrsig also drops
+## .llvm_addrsig.
+# RUN: llvm-objcopy --strip-symbol=local_sym %t.in.o %t.strip-sym.o
+# RUN: llvm-readobj --sections --addrsig %t.strip-sym.o | FileCheck %s --check-prefix=DROPPED
+
+## --strip-all removes all symbols and clears .llvm_addrsig contents.
+# RUN: llvm-objcopy --strip-all %t.in.o %t.strip-all.o
+# RUN: llvm-readobj --sections --addrsig %t.strip-all.o | FileCheck %s --check-prefix=STRIP-ALL
+
+# STRIP-DEBUG:      Name: .llvm_addrsig
+# STRIP-DEBUG:      RawDataSize: 0x3
+# STRIP-DEBUG:      Name: .llvm_addrsig
+# STRIP-DEBUG:      AuxSectionDef {
+# STRIP-DEBUG-NEXT:   Length: 3
+# STRIP-DEBUG:        Checksum: 0x45176247
+# STRIP-DEBUG:      Addrsig [
+# STRIP-DEBUG-NEXT:   Sym: ext_sym (6)
+# STRIP-DEBUG-NEXT:   Sym: local_sym (7)
+# STRIP-DEBUG-NEXT:   Sym: in_data (8)
+# STRIP-DEBUG-NEXT: ]
+
+# RM-DATA:      Name: .llvm_addrsig
+# RM-DATA:      RawDataSize: 0x2
+# RM-DATA:      Name: .llvm_addrsig
+# RM-DATA:      AuxSectionDef {
+# RM-DATA-NEXT:   Length: 2
+# RM-DATA:        Checksum: 0xC83E3225
+# RM-DATA:      Addrsig [
+# RM-DATA-NEXT:   Sym: ext_sym (6)
+# RM-DATA-NEXT:   Sym: local_sym (7)
+# RM-DATA-NEXT: ]
+
+# DROPPED-NOT: Name: .llvm_addrsig
+# DROPPED-NOT: Addrsig [
+
+# STRIP-ALL:      Name: .llvm_addrsig
+# STRIP-ALL:      RawDataSize: 0x0
+# STRIP-ALL-NEXT: PointerToRawData: 0x0
+# STRIP-ALL:      Addrsig [
+# STRIP-ALL-NEXT: ]
+
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_AMD64
+  Characteristics: [  ]
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    SectionData:     C3
+  - Name:            .data
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE ]
+    SectionData:     '01000000'
+  - Name:            '.debug$S'
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_DISCARDABLE, IMAGE_SCN_MEM_READ ]
+    SectionData:     '04000000'
+  - Name:            .llvm_addrsig
+    Characteristics: [ IMAGE_SCN_LNK_REMOVE ]
+    Alignment:       1
+    SectionData:     '08090A'
+symbols:
+  - Name:            .text
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+    SectionDefinition:
+      Length:          1
+      NumberOfRelocations: 0
+      NumberOfLinenumbers: 0
+      CheckSum:        0
+      Number:          1
+  - Name:            .data
+    Value:           0
+    SectionNumber:   2
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+    SectionDefinition:
+      Length:          4
+      NumberOfRelocations: 0
+      NumberOfLinenumbers: 0
+      CheckSum:        0
+      Number:          2
+  - Name:            '.debug$S'
+    Value:           0
+    SectionNumber:   3
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+    SectionDefinition:
+      Length:          4
+      NumberOfRelocations: 0
+      NumberOfLinenumbers: 0
+      CheckSum:        0
+      Number:          3
+  - Name:            .llvm_addrsig
+    Value:           0
+    SectionNumber:   4
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+    SectionDefinition:
+      Length:          3
+      NumberOfRelocations: 0
+      NumberOfLinenumbers: 0
+      CheckSum:        0
+      Number:          4
+  - Name:            ext_sym
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            local_sym
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+  - Name:            in_data
+    Value:           0
+    SectionNumber:   2
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...

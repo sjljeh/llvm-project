@@ -35,6 +35,7 @@ class COFFWriter {
   Error finalizeRelocTargets();
   Error finalizeSymbolContents();
   Error finalizeSymIdxContents();
+  Error finalizeAddrsigContents();
   void layoutSections();
   Expected<size_t> finalizeStringTable();
 
