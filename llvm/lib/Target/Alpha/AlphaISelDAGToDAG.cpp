@@ -1,0 +1,634 @@
+//===-- AlphaISelDAGToDAG.cpp - Alpha pattern matching inst selector ------===//
+//
+//                     The LLVM Compiler Infrastructure
+//
+// This file is distributed under the University of Illinois Open Source
+// License. See LICENSE.TXT for details.
+//
+//===----------------------------------------------------------------------===//
+//
+// This file defines a pattern matching instruction selector for Alpha,
+// converting from a legalized dag to a Alpha dag.
+//
+//===----------------------------------------------------------------------===//
+
+#include "Alpha.h"
+#include "AlphaSubtarget.h"
+#include "AlphaTargetMachine.h"
+#include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/CodeGen/MachineFrameInfo.h"
+#include "llvm/CodeGen/MachineFunction.h"
+#include "llvm/CodeGen/MachineRegisterInfo.h"
+#include "llvm/CodeGen/SelectionDAG.h"
+#include "llvm/CodeGen/SelectionDAGISel.h"
+#include "llvm/Target/TargetOptions.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/DerivedTypes.h"
+#include "llvm/IR/GlobalValue.h"
+#include "llvm/IR/Intrinsics.h"
+#include "llvm/IR/LLVMContext.h"
+#include "llvm/Support/Compiler.h"
+#include "llvm/Support/Debug.h"
+#include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/MathExtras.h"
+#include "llvm/Support/raw_ostream.h"
+#include <algorithm>
+#include <cstdlib>
+#include <memory>
+
+#define DEBUG_TYPE "alpha-isel"
+using namespace llvm;
+
+namespace {
+
+  //===--------------------------------------------------------------------===//
+  /// AlphaDAGToDAGISel - Alpha specific code to select Alpha machine
+  /// instructions for SelectionDAG operations.
+  class AlphaDAGToDAGISel : public SelectionDAGISel {
+    const AlphaSubtarget *Subtarget = nullptr;
+    static const int64_t IMM_LOW  = -32768;
+    static const int64_t IMM_HIGH = 32767;
+    static const int64_t IMM_MULT = 65536;
+    static const int64_t IMM_FULLHIGH = IMM_HIGH + IMM_HIGH * IMM_MULT;
+    static const int64_t IMM_FULLLOW = IMM_LOW + IMM_LOW  * IMM_MULT;
+
+    static int64_t get_ldah16(int64_t x) {
+      int64_t y = x / IMM_MULT;
+      int64_t r = x % IMM_MULT;
+      if (r > IMM_HIGH)
+        ++y;
+      else if (r < IMM_LOW)
+        --y;
+      return y;
+    }
+
+    static int64_t get_lda16(int64_t x) {
+      return x - get_ldah16(x) * IMM_MULT;
+    }
+
+    /// get_zapImm - Return a zap mask if X is a valid immediate for a zapnot
+    /// instruction (if not, return 0).  Note that this code accepts partial
+    /// zap masks.  For example (and LHS, 1) is a valid zap, as long we know
+    /// that the bits 1-7 of LHS are already zero.  If LHS is non-null, we are
+    /// in checking mode.  If LHS is null, we assume that the mask has already
+    /// been validated before.
+    uint64_t get_zapImm(SDValue LHS, uint64_t Constant) const {
+      uint64_t BitsToCheck = 0;
+      unsigned Result = 0;
+      for (unsigned i = 0; i != 8; ++i) {
+        if (((Constant >> 8*i) & 0xFF) == 0) {
+          // nothing to do.
+        } else {
+          Result |= 1 << i;
+          if (((Constant >> 8*i) & 0xFF) == 0xFF) {
+            // If the entire byte is set, zapnot the byte.
+          } else if (LHS.getNode() == 0) {
+            // Otherwise, if the mask was previously validated, we know its okay
+            // to zapnot this entire byte even though all the bits aren't set.
+          } else {
+            // Otherwise we don't know that the it's okay to zapnot this entire
+            // byte.  Only do this iff we can prove that the missing bits are
+            // already null, so the bytezap doesn't need to really null them.
+            BitsToCheck |= ~Constant & (0xFFULL << 8*i);
+          }
+        }
+      }
+      
+      // If there are missing bits in a byte (for example, X & 0xEF00), check to
+      // see if the missing bits (0x1000) are already known zero if not, the zap
+      // isn't okay to do, as it won't clear all the required bits.
+      if (BitsToCheck &&
+          !CurDAG->MaskedValueIsZero(LHS,
+                                     APInt(LHS.getValueSizeInBits(),
+                                           BitsToCheck)))
+        return 0;
+      
+      return Result;
+    }
+    
+    static uint64_t get_zapImm(uint64_t x) {
+      unsigned build = 0;
+      for(int i = 0; i != 8; ++i) {
+        if ((x & 0x00FF) == 0x00FF)
+          build |= 1 << i;
+        else if ((x & 0x00FF) != 0)
+          return 0;
+        x >>= 8;
+      }
+      return build;
+    }
+      
+    
+    static uint64_t getNearPower2(uint64_t x) {
+      if (!x) return 0;
+      unsigned at = countl_zero(x);
+      uint64_t complow = 1ULL << (63 - at);
+      if (at == 0)
+        return complow;
+      uint64_t comphigh = complow << 1;
+      if (x - complow <= comphigh - x)
+        return complow;
+      else
+        return comphigh;
+    }
+
+    static bool chkRemNearPower2(uint64_t x, uint64_t r, bool swap) {
+      uint64_t y = getNearPower2(x);
+      if (swap)
+        return (y - x) == r;
+      else
+        return (x - y) == r;
+    }
+
+    static uint64_t abs64(int64_t x) { return x < 0 ? -uint64_t(x) : x; }
+
+  public:
+    explicit AlphaDAGToDAGISel(AlphaTargetMachine &TM)
+      : SelectionDAGISel(TM)
+    {}
+
+    bool runOnMachineFunction(MachineFunction &MF) override {
+      Subtarget = &MF.getSubtarget<AlphaSubtarget>();
+      return SelectionDAGISel::runOnMachineFunction(MF);
+    }
+
+    /// getI64Imm - Return a target constant with the specified value, of type
+    /// i64.
+    inline SDValue getI64Imm(int64_t Imm) {
+      return CurDAG->getTargetConstant(Imm, SDLoc(), MVT::i64);
+    }
+
+    // Select - Convert the specified operand from a target-independent to a
+    // target-specific node if it hasn't already been changed.
+    void Select(SDNode *N) override;
+    
+    StringRef getPassName() const {
+      return "Alpha DAG->DAG Pattern Instruction Selection";
+    } 
+
+    /// SelectInlineAsmMemoryOperand - Implement addressing mode selection for
+    /// inline asm expressions.
+    bool SelectInlineAsmMemoryOperand(
+        const SDValue &Op, InlineAsm::ConstraintCode ConstraintCode,
+        std::vector<SDValue> &OutOps) override {
+      SDValue Op0;
+      switch (ConstraintCode) {
+      default: return true;
+      case InlineAsm::ConstraintCode::m:   // memory
+        Op0 = Op;
+        break;
+      }
+      
+      OutOps.push_back(Op0);
+      return false;
+    }
+    
+// Include the pieces autogenerated from the target description.
+#include "AlphaGenDAGISel.inc"
+    
+private:
+    /// getTargetMachine - Return a reference to the TargetMachine, casted
+    /// to the target-specific type.
+    const AlphaTargetMachine &getTargetMachine() {
+      return static_cast<const AlphaTargetMachine &>(TM);
+    }
+
+    /// getInstrInfo - Return a reference to the TargetInstrInfo, casted
+    /// to the target-specific type.
+    const AlphaInstrInfo *getInstrInfo() {
+      return static_cast<const AlphaInstrInfo *>(MF->getSubtarget().getInstrInfo());
+    }
+
+    SDNode *getGlobalBaseReg();
+    SDNode *getGlobalRetAddr();
+    void SelectCALL(SDNode *Op);
+
+  };
+
+  class AlphaDAGToDAGISelLegacy : public SelectionDAGISelLegacy {
+  public:
+    static char ID;
+    explicit AlphaDAGToDAGISelLegacy(AlphaTargetMachine &TM)
+        : SelectionDAGISelLegacy(ID,
+                                 std::make_unique<AlphaDAGToDAGISel>(TM)) {}
+  };
+}
+
+char AlphaDAGToDAGISelLegacy::ID = 0;
+
+/// getGlobalBaseReg - Output the instructions required to put the
+/// GOT address into a register.
+///
+SDNode *AlphaDAGToDAGISel::getGlobalBaseReg() {
+  unsigned GlobalBaseReg = getInstrInfo()->getGlobalBaseReg(MF);
+  return CurDAG->getRegister(GlobalBaseReg,
+                             TLI->getPointerTy(CurDAG->getDataLayout())).getNode();
+}
+
+/// getGlobalRetAddr - Grab the return address.
+///
+SDNode *AlphaDAGToDAGISel::getGlobalRetAddr() {
+  unsigned GlobalRetAddr = getInstrInfo()->getGlobalRetAddr(MF);
+  return CurDAG->getRegister(GlobalRetAddr,
+                             TLI->getPointerTy(CurDAG->getDataLayout())).getNode();
+}
+
+// Select - Convert the specified operand from a target-independent to a
+// target-specific node if it hasn't already been changed.
+void AlphaDAGToDAGISel::Select(SDNode *N) {
+  if (N->isMachineOpcode())
+    return;   // Already selected.
+  SDLoc dl(N);
+
+  switch (N->getOpcode()) {
+  default: break;
+  case AlphaISD::CALL:
+    SelectCALL(N);
+    return;
+
+  case AlphaISD::TC_RETURN: {
+    // CHAIN = TC_RETURN CHAIN, CALLEE, REGS... [, INFLAG]
+    SmallVector<SDValue, 8> Ops;
+    for (unsigned I = 1, E = N->getNumOperands(); I != E; ++I)
+      if (N->getOperand(I).getValueType() != MVT::Glue)
+        Ops.push_back(N->getOperand(I));
+    Ops.push_back(N->getOperand(0));
+    if (N->getOperand(N->getNumOperands() - 1).getValueType() == MVT::Glue)
+      Ops.push_back(N->getOperand(N->getNumOperands() - 1));
+    CurDAG->SelectNodeTo(N, Alpha::TCRETURNdi, MVT::Other, Ops);
+    return;
+  }
+
+  case ISD::FrameIndex: {
+    int FI = cast<FrameIndexSDNode>(N)->getIndex();
+    CurDAG->SelectNodeTo(N, Alpha::LDA, MVT::i64,
+                         CurDAG->getTargetFrameIndex(FI, MVT::i32),
+                         CurDAG->getRegister(Alpha::R31, MVT::i64));
+    return;
+  }
+  case ISD::GLOBAL_OFFSET_TABLE:
+    ReplaceNode(N, getGlobalBaseReg());
+    return;
+  case AlphaISD::GlobalRetAddr:
+    ReplaceNode(N, getGlobalRetAddr());
+    return;
+  
+  case AlphaISD::DivCall: {
+    SDValue Chain = CurDAG->getEntryNode();
+    SDValue N0 = N->getOperand(0);
+    SDValue N1 = N->getOperand(1);
+    SDValue N2 = N->getOperand(2);
+
+    if (getTargetMachine().getTargetTriple().isOSBinFormatCOFF()) {
+      Chain = CurDAG->getCopyToReg(Chain, dl, Alpha::R16, N1, SDValue(0, 0));
+      Chain = CurDAG->getCopyToReg(Chain, dl, Alpha::R17, N2,
+                                   Chain.getValue(1));
+      Chain = CurDAG->getCopyToReg(Chain, dl, Alpha::R27, N0,
+                                   Chain.getValue(1));
+      const TargetRegisterInfo *TRI = Subtarget->getRegisterInfo();
+      SDValue RegMask =
+          CurDAG->getRegisterMask(TRI->getCallPreservedMask(*MF, CallingConv::C));
+      SDValue CallOps[] = {
+          CurDAG->getRegister(Alpha::R16, MVT::i64),
+          CurDAG->getRegister(Alpha::R17, MVT::i64),
+          CurDAG->getRegister(Alpha::R27, MVT::i64),
+          RegMask,
+          Chain,
+          Chain.getValue(1),
+      };
+      SDNode *CNode = CurDAG->getMachineNode(
+          Alpha::JSR, dl, MVT::Other, MVT::Glue, CallOps);
+      Chain = CurDAG->getCopyFromReg(SDValue(CNode, 0), dl, Alpha::R0,
+                                     MVT::i64, SDValue(CNode, 1));
+      CurDAG->SelectNodeTo(N, Alpha::BISr, MVT::i64, Chain, Chain);
+      return;
+    }
+
+    Chain = CurDAG->getCopyToReg(Chain, dl, Alpha::R24, N1, 
+                                 SDValue(0,0));
+    Chain = CurDAG->getCopyToReg(Chain, dl, Alpha::R25, N2, 
+                                 Chain.getValue(1));
+    Chain = CurDAG->getCopyToReg(Chain, dl, Alpha::R27, N0, 
+                                 Chain.getValue(1));
+    SDNode *CNode =
+      CurDAG->getMachineNode(Alpha::JSRs, dl, MVT::Other, MVT::Glue, 
+                             Chain, Chain.getValue(1));
+    Chain = CurDAG->getCopyFromReg(SDValue(CNode, 0), dl, Alpha::R27, MVT::i64,
+                                   SDValue(CNode, 1));
+    CurDAG->SelectNodeTo(N, Alpha::BISr, MVT::i64, Chain, Chain);
+    return;
+  }
+
+  case ISD::READCYCLECOUNTER: {
+    SDValue Chain = N->getOperand(0);
+    ReplaceNode(N, CurDAG->getMachineNode(Alpha::RPCC, dl, MVT::i64,
+                                          MVT::Other, Chain));
+    return;
+  }
+
+  case ISD::Constant: {
+    uint64_t uval = cast<ConstantSDNode>(N)->getZExtValue();
+    
+    if (uval == 0) {
+      SDValue Result = CurDAG->getCopyFromReg(CurDAG->getEntryNode(), dl,
+                                                Alpha::R31, MVT::i64);
+      ReplaceUses(SDValue(N, 0), Result);
+      return;
+    }
+
+    int64_t val = (int64_t)uval;
+    int32_t val32 = (int32_t)val;
+    if (val <= IMM_HIGH + IMM_HIGH * IMM_MULT &&
+        val >= IMM_LOW  + IMM_LOW  * IMM_MULT)
+      break; //(LDAH (LDA))
+    if ((uval >> 31) == 0 && //empty upper bits after signed 32-bit materialize
+        val32 <= IMM_HIGH + IMM_HIGH * IMM_MULT)
+      // val32 >= IMM_LOW  + IMM_LOW  * IMM_MULT) //always true
+      break; //(zext (LDAH (LDA)))
+    // A zero-extended 32-bit value with bit 31 set, such as a promoted i32
+    // -1: materialize it sign-extended and clear the upper half. The constant
+    // pool below is addressed from $gp, which Windows NT does not set up.
+    if ((uval >> 32) == 0) {
+      SDValue Reg = CurDAG->getRegister(Alpha::R31, MVT::i64);
+      // For uval in [0x7FFF8000, 0x7FFFFFFF], get_ldah16(val32) returns +32768
+      // which overflows int16_t. Wrap to -32768 (int16_t): the low 32 bits of
+      // ((-32768LL << 16) + Lo) equal uval and ZAPNOTi 15 clears bits 63:32.
+      int64_t Hi = static_cast<int16_t>(get_ldah16(val32));
+      int64_t Lo = get_lda16(val32);
+      if (Hi) {
+        SDNode *LDAH = CurDAG->getMachineNode(Alpha::LDAH, dl, MVT::i64,
+                                              getI64Imm(Hi), Reg);
+        Reg = SDValue(LDAH, 0);
+      }
+      SDNode *LDA =
+          CurDAG->getMachineNode(Alpha::LDA, dl, MVT::i64, getI64Imm(Lo), Reg);
+      CurDAG->SelectNodeTo(N, Alpha::ZAPNOTi, MVT::i64, SDValue(LDA, 0),
+                           getI64Imm(15));
+      return;
+    }
+    //Else use the constant pool
+    ConstantInt *C = ConstantInt::get(
+                                Type::getInt64Ty(*CurDAG->getContext()), uval);
+    SDValue CPI = CurDAG->getTargetConstantPool(C, MVT::i64);
+    SDNode *Tmp = CurDAG->getMachineNode(Alpha::LDAHr, dl, MVT::i64, CPI,
+                                         SDValue(getGlobalBaseReg(), 0));
+    SDValue Ops[] = {CPI, SDValue(Tmp, 0), CurDAG->getEntryNode()};
+    CurDAG->SelectNodeTo(N, Alpha::LDQr,
+                         CurDAG->getVTList(MVT::i64, MVT::Other), Ops);
+    return;
+  }
+  case ISD::TargetConstantFP:
+  case ISD::ConstantFP: {
+    ConstantFPSDNode *CN = cast<ConstantFPSDNode>(N);
+    bool isDouble = N->getValueType(0) == MVT::f64;
+    EVT T = isDouble ? MVT::f64 : MVT::f32;
+    if (CN->getValueAPF().isPosZero()) {
+      CurDAG->SelectNodeTo(N, isDouble ? Alpha::CPYST : Alpha::CPYSS,
+                           T, CurDAG->getRegister(Alpha::F31, T),
+                           CurDAG->getRegister(Alpha::F31, T));
+      return;
+    } else if (CN->getValueAPF().isNegZero()) {
+      CurDAG->SelectNodeTo(N, isDouble ? Alpha::CPYSNT : Alpha::CPYSNS,
+                           T, CurDAG->getRegister(Alpha::F31, T),
+                           CurDAG->getRegister(Alpha::F31, T));
+      return;
+    } else {
+      report_fatal_error("Unhandled FP constant type");
+    }
+    break;
+  }
+
+  case ISD::SETCC:
+    if (N->getOperand(0).getNode()->getValueType(0).isFloatingPoint()) {
+      ISD::CondCode CC = cast<CondCodeSDNode>(N->getOperand(2))->get();
+      SDValue LHS = N->getOperand(0);
+      SDValue RHS = N->getOperand(1);
+      SDNode *cmp = nullptr;
+
+      switch (CC) {
+      default:
+        LLVM_DEBUG(N->dump(CurDAG));
+        llvm_unreachable("Unknown FP comparison!");
+      case ISD::SETEQ:
+      case ISD::SETOEQ:
+        cmp = CurDAG->getMachineNode(Alpha::CMPTEQ, dl, MVT::f64, LHS, RHS);
+        break;
+      case ISD::SETUEQ: {
+        SDNode *Eq =
+            CurDAG->getMachineNode(Alpha::CMPTEQ, dl, MVT::f64, LHS, RHS);
+        SDNode *Un =
+            CurDAG->getMachineNode(Alpha::CMPTUN, dl, MVT::f64, LHS, RHS);
+        cmp = CurDAG->getMachineNode(Alpha::ADDT, dl, MVT::f64, SDValue(Eq, 0),
+                                     SDValue(Un, 0));
+        break;
+      }
+      case ISD::SETLT:
+      case ISD::SETOLT:
+        cmp = CurDAG->getMachineNode(Alpha::CMPTLT, dl, MVT::f64, LHS, RHS);
+        break;
+      case ISD::SETULT: {
+        // !(RHS <= LHS) == (LHS < RHS) || unordered
+        SDNode *Ge =
+            CurDAG->getMachineNode(Alpha::CMPTLE, dl, MVT::f64, RHS, LHS);
+        cmp = CurDAG->getMachineNode(Alpha::CMPTEQ, dl, MVT::f64,
+                                     SDValue(Ge, 0),
+                                     CurDAG->getRegister(Alpha::F31, MVT::f64));
+        break;
+      }
+      case ISD::SETLE:
+      case ISD::SETOLE:
+        cmp = CurDAG->getMachineNode(Alpha::CMPTLE, dl, MVT::f64, LHS, RHS);
+        break;
+      case ISD::SETULE: {
+        // !(RHS < LHS) == (LHS <= RHS) || unordered
+        SDNode *Gt =
+            CurDAG->getMachineNode(Alpha::CMPTLT, dl, MVT::f64, RHS, LHS);
+        cmp = CurDAG->getMachineNode(Alpha::CMPTEQ, dl, MVT::f64,
+                                     SDValue(Gt, 0),
+                                     CurDAG->getRegister(Alpha::F31, MVT::f64));
+        break;
+      }
+      case ISD::SETGT:
+      case ISD::SETOGT:
+        cmp = CurDAG->getMachineNode(Alpha::CMPTLT, dl, MVT::f64, RHS, LHS);
+        break;
+      case ISD::SETUGT: {
+        // !(LHS <= RHS) == (LHS > RHS) || unordered
+        SDNode *Le =
+            CurDAG->getMachineNode(Alpha::CMPTLE, dl, MVT::f64, LHS, RHS);
+        cmp = CurDAG->getMachineNode(Alpha::CMPTEQ, dl, MVT::f64,
+                                     SDValue(Le, 0),
+                                     CurDAG->getRegister(Alpha::F31, MVT::f64));
+        break;
+      }
+      case ISD::SETGE:
+      case ISD::SETOGE:
+        cmp = CurDAG->getMachineNode(Alpha::CMPTLE, dl, MVT::f64, RHS, LHS);
+        break;
+      case ISD::SETUGE: {
+        // !(LHS < RHS) == (LHS >= RHS) || unordered
+        SDNode *Lt =
+            CurDAG->getMachineNode(Alpha::CMPTLT, dl, MVT::f64, LHS, RHS);
+        cmp = CurDAG->getMachineNode(Alpha::CMPTEQ, dl, MVT::f64,
+                                     SDValue(Lt, 0),
+                                     CurDAG->getRegister(Alpha::F31, MVT::f64));
+        break;
+      }
+      case ISD::SETONE: {
+        // Ordered not-equal: (LHS < RHS) || (RHS < LHS); false on NaN.
+        SDNode *Lt1 =
+            CurDAG->getMachineNode(Alpha::CMPTLT, dl, MVT::f64, LHS, RHS);
+        SDNode *Lt2 =
+            CurDAG->getMachineNode(Alpha::CMPTLT, dl, MVT::f64, RHS, LHS);
+        cmp = CurDAG->getMachineNode(Alpha::ADDT, dl, MVT::f64, SDValue(Lt1, 0),
+                                     SDValue(Lt2, 0));
+        break;
+      }
+      case ISD::SETNE:
+      case ISD::SETUNE: {
+        // !(LHS == RHS) is true on both unequal ordered values and NaN.
+        SDNode *Eq =
+            CurDAG->getMachineNode(Alpha::CMPTEQ, dl, MVT::f64, LHS, RHS);
+        cmp = CurDAG->getMachineNode(Alpha::CMPTEQ, dl, MVT::f64,
+                                     SDValue(Eq, 0),
+                                     CurDAG->getRegister(Alpha::F31, MVT::f64));
+        break;
+      }
+      case ISD::SETO: {
+        SDNode *Un =
+            CurDAG->getMachineNode(Alpha::CMPTUN, dl, MVT::f64, LHS, RHS);
+        cmp = CurDAG->getMachineNode(Alpha::CMPTEQ, dl, MVT::f64,
+                                     SDValue(Un, 0),
+                                     CurDAG->getRegister(Alpha::F31, MVT::f64));
+        break;
+      }
+      case ISD::SETUO:
+        cmp = CurDAG->getMachineNode(Alpha::CMPTUN, dl, MVT::f64, LHS, RHS);
+        break;
+      }
+
+      SDValue IntCmp;
+      if (Subtarget->hasFIX()) {
+        IntCmp = SDValue(
+            CurDAG->getMachineNode(Alpha::FTOIT, dl, MVT::i64, SDValue(cmp, 0)),
+            0);
+      } else {
+        int FI = MF->getFrameInfo().CreateStackObject(8, Align(8), false);
+        SDValue TFI = CurDAG->getTargetFrameIndex(FI, MVT::i32);
+        SDValue Zero = CurDAG->getRegister(Alpha::R31, MVT::i64);
+        SDValue StOps[] = {SDValue(cmp, 0), TFI, Zero, CurDAG->getEntryNode()};
+        SDValue St = SDValue(
+            CurDAG->getMachineNode(Alpha::STT, dl, MVT::Other, StOps), 0);
+        IntCmp = SDValue(
+            CurDAG->getMachineNode(Alpha::LDQ, dl, MVT::i64, MVT::Other, TFI,
+                                   Zero, St),
+            0);
+      }
+      ReplaceNode(N, CurDAG->getMachineNode(
+                         Alpha::CMPULT, dl, MVT::i64,
+                         CurDAG->getRegister(Alpha::R31, MVT::i64), IntCmp));
+      return;
+    }
+    break;
+
+  case ISD::AND: {
+    ConstantSDNode* SC = NULL;
+    ConstantSDNode* MC = NULL;
+    if (N->getOperand(0).getOpcode() == ISD::SRL &&
+        (MC = dyn_cast<ConstantSDNode>(N->getOperand(1))) &&
+        (SC = dyn_cast<ConstantSDNode>(N->getOperand(0).getOperand(1)))) {
+      uint64_t sval = SC->getZExtValue();
+      uint64_t mval = MC->getZExtValue();
+      if (sval == 0 || sval >= 64)
+        break;
+      // If the result is a zap, let the autogened stuff handle it.
+      if (get_zapImm(N->getOperand(0), mval))
+        break;
+      // given mask X, and shift S, we want to see if there is any zap in the
+      // mask if we play around with the bottom S bits
+      uint64_t dontcare = (~0ULL) >> (64 - sval);
+      uint64_t mask = mval << sval;
+      
+      if (get_zapImm(mask | dontcare))
+        mask = mask | dontcare;
+      
+      if (get_zapImm(mask)) {
+        SDValue Z = 
+          SDValue(CurDAG->getMachineNode(Alpha::ZAPNOTi, dl, MVT::i64,
+                                         N->getOperand(0).getOperand(0),
+                                         getI64Imm(get_zapImm(mask))), 0);
+        ReplaceNode(N, CurDAG->getMachineNode(Alpha::SRLi, dl, MVT::i64, Z,
+                                              getI64Imm(sval)));
+        return;
+      }
+    }
+    break;
+  }
+
+  }
+
+  SelectCode(N);
+}
+
+void AlphaDAGToDAGISel::SelectCALL(SDNode *N) {
+  SDValue Chain = N->getOperand(0);
+  SDValue Addr = N->getOperand(1);
+  SDValue InFlag;
+  unsigned NumOps = N->getNumOperands();
+  if (N->getOperand(NumOps - 1).getValueType() == MVT::Glue) {
+    InFlag = N->getOperand(NumOps - 1);
+    --NumOps;
+  }
+  SDLoc dl(N);
+
+  // Preserve the real argument physical register uses and call-preserved
+  // RegMask operands passed from AlphaTargetLowering::LowerCall.
+  SmallVector<SDValue, 10> ExtraOps;
+  for (unsigned I = 2; I != NumOps; ++I)
+    ExtraOps.push_back(N->getOperand(I));
+
+  bool IsDirect = Addr.getOpcode() == ISD::TargetGlobalAddress ||
+                  Addr.getOpcode() == ISD::TargetExternalSymbol;
+  if (IsDirect && getTargetMachine().getTargetTriple().isOSBinFormatCOFF()) {
+    SmallVector<SDValue, 12> Ops;
+    Ops.push_back(Addr);
+    Ops.append(ExtraOps.begin(), ExtraOps.end());
+    Ops.push_back(Chain);
+    if (InFlag)
+      Ops.push_back(InFlag);
+    CurDAG->SelectNodeTo(N, Alpha::BSR,
+                         CurDAG->getVTList(MVT::Other, MVT::Glue), Ops);
+    return;
+  }
+
+  // ELF direct calls use the atomic CALL_ELF_LIT pseudo so LDQl (!literal),
+  // JSRl (!lituse_jsr), and the post-call !gpdisp $gp reload stay bundled.
+  if (IsDirect) {
+    SmallVector<SDValue, 12> Ops;
+    Ops.push_back(Addr);
+    Ops.append(ExtraOps.begin(), ExtraOps.end());
+    Ops.push_back(Chain);
+    if (InFlag)
+      Ops.push_back(InFlag);
+    CurDAG->SelectNodeTo(N, Alpha::CALL_ELF_LIT,
+                         CurDAG->getVTList(MVT::Other, MVT::Glue), Ops);
+    return;
+  }
+
+  Chain = CurDAG->getCopyToReg(Chain, dl, Alpha::R27, Addr, InFlag);
+  InFlag = Chain.getValue(1);
+  SmallVector<SDValue, 12> Ops;
+  Ops.append(ExtraOps.begin(), ExtraOps.end());
+  Ops.push_back(Chain);
+  Ops.push_back(InFlag);
+  CurDAG->SelectNodeTo(N, Alpha::JSR,
+                       CurDAG->getVTList(MVT::Other, MVT::Glue), Ops);
+}
+
+
+/// createAlphaISelDag - This pass converts a legalized DAG into a 
+/// Alpha-specific DAG, ready for instruction scheduling.
+///
+FunctionPass *llvm::createAlphaISelDag(AlphaTargetMachine &TM) {
+  return new AlphaDAGToDAGISelLegacy(TM);
+}
