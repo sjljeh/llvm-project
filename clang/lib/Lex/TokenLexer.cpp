@@ -892,7 +892,8 @@ bool TokenLexer::pasteTokens(Token &LHSTok, ArrayRef<Token> TokenStream,
       if (isInvalid) {
         bool IsMSVCIgnoredPaste =
             PP.getLangOpts().MSVCCompat &&
-            (((LHSTok.is(tok::period) || LHSTok.is(tok::arrow)) &&
+            (((LHSTok.is(tok::period) || LHSTok.is(tok::arrow) ||
+               LHSTok.is(tok::amp)) &&
               RHS.isAnyIdentifier()) ||
              ((LHSTok.isAnyIdentifier() || LHSTok.is(tok::kw___FUNCTION__)) &&
               tok::isStringLiteral(RHS.getKind())) ||
@@ -915,12 +916,16 @@ bool TokenLexer::pasteTokens(Token &LHSTok, ArrayRef<Token> TokenStream,
 
         // Do not emit the error when preprocessing assembler code.
         if (!PP.getLangOpts().AsmPreprocessor && !IsMSVCIgnoredPaste) {
-          // If we're in microsoft extensions mode, downgrade this from a hard
-          // error to an extension that defaults to an error.  This allows
-          // disabling it.
-          PP.Diag(Loc, PP.getLangOpts().MicrosoftExt ? diag::ext_pp_bad_paste_ms
-                                                     : diag::err_pp_bad_paste)
-              << Buffer;
+          // Under -fms-compatibility, downgrade invalid token paste to a
+          // warning (matching MSVC legacy preprocessor behavior, e.g. WDK
+          // headers included via /I). Under -fms-extensions alone, keep it as
+          // DefaultError so it can still be disabled with -Wno-invalid-token-paste.
+          unsigned DiagID = diag::err_pp_bad_paste;
+          if (PP.getLangOpts().MSVCCompat)
+            DiagID = diag::ext_pp_bad_paste_ms_compat;
+          else if (PP.getLangOpts().MicrosoftExt)
+            DiagID = diag::ext_pp_bad_paste_ms;
+          PP.Diag(Loc, DiagID) << Buffer;
         }
 
         // An error has occurred so exit loop.
