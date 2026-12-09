@@ -2400,6 +2400,11 @@ public:
   ActOnPragmaMSFunction(SourceLocation Loc,
                         const llvm::SmallVectorImpl<StringRef> &NoBuiltins);
 
+  /// Call on well formed \#pragma intrinsic.
+  void
+  ActOnPragmaMSIntrinsic(SourceLocation Loc,
+                         const llvm::SmallVectorImpl<StringRef> &Builtins);
+
   NamedDecl *lookupExternCFunctionOrVariable(IdentifierInfo *IdentId,
                                              SourceLocation NameLoc,
                                              Scope *curScope);

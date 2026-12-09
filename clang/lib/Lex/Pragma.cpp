@@ -1636,6 +1636,20 @@ struct PragmaExecCharsetHandler : public PragmaHandler {
       PP.Lex(Tok);
       if (Callbacks)
         Callbacks->PragmaExecCharsetPop(DiagLoc);
+    } else if (tok::isStringLiteral(Tok.getKind())) {
+      // #pragma execution_character_set( "utf-8" )
+      std::string ExecCharset;
+      if (!PP.FinishLexStringLiteral(Tok, ExecCharset,
+                                     "pragma execution_character_set",
+                                     /*AllowMacroExpansion=*/false))
+        return;
+
+      if (ExecCharset != "UTF-8" && ExecCharset != "utf-8") {
+        PP.Diag(Tok, diag::warn_pragma_exec_charset_push_invalid) << ExecCharset;
+        return;
+      }
+      if (Callbacks)
+        Callbacks->PragmaExecCharsetPush(DiagLoc, "UTF-8");
     } else {
       PP.Diag(Tok, diag::warn_pragma_exec_charset_spec_invalid);
       return;
@@ -2268,6 +2282,8 @@ void Preprocessor::RegisterBuiltinPragmas() {
     AddPragmaHandler(new PragmaSystemHeaderHandler());
     AddPragmaHandler(new PragmaManagedHandler("managed"));
     AddPragmaHandler(new PragmaManagedHandler("unmanaged"));
+    AddPragmaHandler(new EmptyPragmaHandler("check_stack"));
+    AddPragmaHandler(new EmptyPragmaHandler("file_hash"));
   }
 
   // Pragmas added by plugins

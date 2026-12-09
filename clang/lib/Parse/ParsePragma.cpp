@@ -356,6 +356,64 @@ struct PragmaMSFenvAccessHandler : public PragmaHandler {
   }
 };
 
+// "\#pragma fp_contract(on|off)".
+struct PragmaMSFPContractHandler : public PragmaHandler {
+  PragmaMSFPContractHandler() : PragmaHandler("fp_contract") {}
+  void HandlePragma(Preprocessor &PP, PragmaIntroducer Introducer,
+                    Token &FirstToken) override {
+    StringRef PragmaName = FirstToken.getIdentifierInfo()->getName();
+    Token Tok;
+    PP.Lex(Tok);
+    if (Tok.isNot(tok::l_paren)) {
+      PP.Diag(Tok.getLocation(), diag::warn_pragma_expected_lparen)
+          << PragmaName;
+      return;
+    }
+    PP.Lex(Tok); // Consume '('.
+    const IdentifierInfo *II = Tok.getIdentifierInfoOrNull();
+    tok::OnOffSwitch OOS;
+    if (II && II->isStr("on")) {
+      OOS = tok::OOS_ON;
+      PP.Lex(Tok);
+    } else if (II && II->isStr("off")) {
+      OOS = tok::OOS_OFF;
+      PP.Lex(Tok);
+    } else {
+      PP.Diag(Tok.getLocation(), diag::warn_pragma_invalid_argument)
+          << (Tok.isAnnotation() ? "" : PP.getSpelling(Tok)) << PragmaName
+          << /*Expected=*/true << "'on' or 'off'";
+      return;
+    }
+    if (Tok.isNot(tok::r_paren)) {
+      PP.Diag(Tok.getLocation(), diag::warn_pragma_expected_rparen)
+          << PragmaName;
+      return;
+    }
+    PP.Lex(Tok); // Consume ')'.
+    if (Tok.isNot(tok::eod)) {
+      PP.Diag(Tok.getLocation(), diag::warn_pragma_extra_tokens_at_eol)
+          << PragmaName;
+      return;
+    }
+
+    MutableArrayRef<Token> Toks(
+        PP.getPreprocessorAllocator().Allocate<Token>(1), 1);
+    Toks[0] = Token::createAnnotation(
+        tok::annot_pragma_fp_contract,
+        SourceRange(FirstToken.getLocation(), Tok.getLocation()),
+        reinterpret_cast<void *>(static_cast<uintptr_t>(OOS)));
+    PP.EnterTokenStream(Toks, /*DisableMacroExpansion=*/true,
+                        /*IsReinject=*/false);
+  }
+};
+
+// "\#pragma loop(no_vector | ivdep | hint_parallel(n))".
+struct PragmaMSLoopHintHandler : public PragmaHandler {
+  PragmaMSLoopHintHandler() : PragmaHandler("loop") {}
+  void HandlePragma(Preprocessor &PP, PragmaIntroducer Introducer,
+                    Token &FirstToken) override;
+};
+
 struct PragmaForceCUDAHostDeviceHandler : public PragmaHandler {
   PragmaForceCUDAHostDeviceHandler(Sema &Actions)
       : PragmaHandler("force_cuda_host_device"), Actions(Actions) {}
@@ -516,6 +574,10 @@ void Parser::initializePragmaHandlers() {
     PP.AddPragmaHandler(MSIntrinsic.get());
     MSFenvAccess = std::make_unique<PragmaMSFenvAccessHandler>();
     PP.AddPragmaHandler(MSFenvAccess.get());
+    MSFPContract = std::make_unique<PragmaMSFPContractHandler>();
+    PP.AddPragmaHandler(MSFPContract.get());
+    MSLoopHint = std::make_unique<PragmaMSLoopHintHandler>();
+    PP.AddPragmaHandler(MSLoopHint.get());
   }
 
   if (getLangOpts().CUDA) {
@@ -645,6 +707,10 @@ void Parser::resetPragmaHandlers() {
     MSOptimize.reset();
     PP.RemovePragmaHandler(MSFenvAccess.get());
     MSFenvAccess.reset();
+    PP.RemovePragmaHandler(MSFPContract.get());
+    MSFPContract.reset();
+    PP.RemovePragmaHandler(MSLoopHint.get());
+    MSLoopHint.reset();
   }
 
   if (getLangOpts().CUDA) {
@@ -3826,6 +3892,102 @@ void PragmaUnrollHintHandler::HandlePragma(Preprocessor &PP,
                       /*DisableMacroExpansion=*/false, /*IsReinject=*/false);
 }
 
+void PragmaMSLoopHintHandler::HandlePragma(Preprocessor &PP,
+                                           PragmaIntroducer Introducer,
+                                           Token &Tok) {
+  Token PragmaName = Tok;
+  PP.Lex(Tok);
+  if (Tok.isNot(tok::l_paren)) {
+    PP.Diag(Tok.getLocation(), diag::warn_pragma_expected_lparen) << "loop";
+    return;
+  }
+  PP.Lex(Tok); // Consume '('.
+
+  if (Tok.isNot(tok::identifier)) {
+    PP.Diag(Tok.getLocation(), diag::warn_pragma_expected_identifier) << "loop";
+    return;
+  }
+
+  Token HintTok = Tok;
+  StringRef HintName = HintTok.getIdentifierInfo()->getName();
+  StringRef MappedState;
+  if (HintName == "no_vector") {
+    MappedState = "disable";
+    PP.Lex(Tok);
+  } else if (HintName == "ivdep") {
+    MappedState = "assume_safety";
+    PP.Lex(Tok);
+  } else if (HintName == "hint_parallel") {
+    PP.Lex(Tok);
+    if (Tok.isNot(tok::l_paren)) {
+      PP.Diag(Tok.getLocation(), diag::warn_pragma_expected_lparen)
+          << "hint_parallel";
+      return;
+    }
+    PP.Lex(Tok);
+    int OpenParens = 1;
+    while (Tok.isNot(tok::eod) && OpenParens > 0) {
+      if (Tok.is(tok::l_paren))
+        ++OpenParens;
+      else if (Tok.is(tok::r_paren))
+        --OpenParens;
+      PP.Lex(Tok);
+    }
+    if (OpenParens != 0) {
+      PP.Diag(Tok.getLocation(), diag::warn_pragma_expected_rparen)
+          << "hint_parallel";
+      return;
+    }
+  } else {
+    PP.Diag(Tok.getLocation(), diag::warn_pragma_invalid_argument)
+        << HintName << "loop" << /*Expected=*/true
+        << "'no_vector', 'ivdep', or 'hint_parallel'";
+    return;
+  }
+
+  if (Tok.isNot(tok::r_paren)) {
+    PP.Diag(Tok.getLocation(), diag::warn_pragma_expected_rparen) << "loop";
+    return;
+  }
+  PP.Lex(Tok); // Consume ')'.
+
+  if (Tok.isNot(tok::eod)) {
+    PP.Diag(Tok.getLocation(), diag::warn_pragma_extra_tokens_at_eol) << "loop";
+    return;
+  }
+
+  if (MappedState.empty())
+    return;
+
+  auto *Info = new (PP.getPreprocessorAllocator()) PragmaLoopHintInfo;
+  Info->PragmaName = PragmaName;
+
+  Token OptTok;
+  OptTok.startToken();
+  OptTok.setKind(tok::identifier);
+  OptTok.setLocation(HintTok.getLocation());
+  OptTok.setIdentifierInfo(PP.getIdentifierInfo("vectorize"));
+  Info->Option = OptTok;
+
+  Token StateTok;
+  StateTok.startToken();
+  StateTok.setKind(tok::identifier);
+  StateTok.setLocation(HintTok.getLocation());
+  StateTok.setIdentifierInfo(PP.getIdentifierInfo(MappedState));
+
+  Token EOFTok = Token::createEof(Tok.getLocation());
+  SmallVector<Token, 2> ValueList = {StateTok, EOFTok};
+  Info->Toks = llvm::ArrayRef(ValueList).copy(PP.getPreprocessorAllocator());
+
+  auto TokenArray = std::make_unique<Token[]>(1);
+  TokenArray[0] = Token::createAnnotation(
+      tok::annot_pragma_loop_hint,
+      SourceRange(Introducer.Loc, Tok.getLocation()),
+      static_cast<void *>(Info));
+  PP.EnterTokenStream(std::move(TokenArray), 1,
+                      /*DisableMacroExpansion=*/false, /*IsReinject=*/false);
+}
+
 bool Parser::HandlePragmaMSFunction(StringRef PragmaName,
                                     SourceLocation PragmaLocation) {
   Token FirstTok = Tok;
@@ -3941,12 +4103,15 @@ bool Parser::HandlePragmaMSIntrinsic(StringRef PragmaName,
     return false;
 
   bool SuggestIntrinH = !PP.isMacroDefined("__INTRIN_H");
+  llvm::SmallVector<StringRef> Builtins;
 
   while (Tok.is(tok::identifier)) {
     IdentifierInfo *II = Tok.getIdentifierInfo();
     if (!II->getBuiltinID())
       PP.Diag(Tok.getLocation(), diag::warn_pragma_intrinsic_builtin)
           << II << SuggestIntrinH;
+    else
+      Builtins.emplace_back(II->getName());
     // If the builtin hasn't already been declared, declare it now.
     DeclarationNameInfo NameInfo(II, Tok.getLocation());
     LookupResult Previous(Actions, NameInfo, Sema::LookupOrdinaryName,
@@ -3968,6 +4133,8 @@ bool Parser::HandlePragmaMSIntrinsic(StringRef PragmaName,
   if (ExpectAndConsume(tok::eof, diag::warn_pragma_extra_tokens_at_eol,
                        PragmaName))
     return false;
+
+  Actions.ActOnPragmaMSIntrinsic(PragmaLocation, Builtins);
   return true;
 }
 

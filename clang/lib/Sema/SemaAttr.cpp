@@ -1424,6 +1424,12 @@ void Sema::ActOnPragmaMSFunction(
   MSFunctionNoBuiltins.insert_range(NoBuiltins);
 }
 
+void Sema::ActOnPragmaMSIntrinsic(
+    SourceLocation /*Loc*/, const llvm::SmallVectorImpl<StringRef> &Builtins) {
+  for (StringRef Name : Builtins)
+    MSFunctionNoBuiltins.remove(Name);
+}
+
 void Sema::AddRangeBasedOptnone(FunctionDecl *FD) {
   // In the future, check other pragmas if they're implemented (e.g. pragma
   // optimize 0 will probably map to this functionality too).

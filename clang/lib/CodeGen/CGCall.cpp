@@ -6410,6 +6410,17 @@ RValue CodeGenFunction::EmitCall(const CGFunctionInfo &CallInfo,
     if (FD->hasAttr<OptimizeNoneAttr>() && getLangOpts().FastMath)
       CGM.AdjustMemoryAttribute(CalleePtr->getName(), Callee.getAbstractInfo(),
                                 Attrs);
+
+    // If the caller disables builtin recognition for this callee (via
+    // #pragma function(...) or __attribute__((no_builtin(...)))), mark the
+    // call site nobuiltin so backend/IR passes (e.g., ExpandMemCmp,
+    // LibCallSimplifier) do not inline or rewrite the call.
+    if (CurFn && !CalleePtr->getName().empty()) {
+      if (CurFn->hasFnAttribute("no-builtins") ||
+          CurFn->hasFnAttribute(("no-builtin-" + CalleePtr->getName()).str()))
+        Attrs =
+            Attrs.addFnAttribute(getLLVMContext(), llvm::Attribute::NoBuiltin);
+    }
   }
   // Add call-site nomerge attribute if exists.
   if (InNoMergeAttributedStmt)
