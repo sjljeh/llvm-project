@@ -1059,8 +1059,8 @@ def int_eh_recoverfp : DefaultAttrsIntrinsic<[llvm_ptr_ty],
 //   after EH tables are generated
 def int_seh_try_begin : Intrinsic<[], [], [IntrWriteMem, IntrWillReturn]>;
 def int_seh_try_end : Intrinsic<[], [], [IntrWriteMem, IntrWillReturn]>;
-def int_seh_scope_begin : Intrinsic<[], [], [IntrNoMem]>;
-def int_seh_scope_end : Intrinsic<[], [], [IntrNoMem]>;
+def int_seh_scope_begin : Intrinsic<[], [], [IntrWriteMem, IntrWillReturn]>;
+def int_seh_scope_end : Intrinsic<[], [], [IntrWriteMem, IntrWillReturn]>;
 
 // Unwind to a local SEH catchpad and continue execution in the current frame.
 def int_seh_localunwind : Intrinsic<[], [], [IntrNoReturn]>;

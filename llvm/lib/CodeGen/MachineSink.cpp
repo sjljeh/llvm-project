@@ -1802,6 +1802,22 @@ bool MachineSinking::SinkInstruction(MachineInstr &MI, bool &SawStore,
   if (!SuccToSinkTo)
     return false;
 
+  // Under asynchronous exceptions (/EHa), potentially trapping instructions
+  // (e.g. loads, stores, integer divisions) must remain in their original EH
+  // state. Do not sink instructions across an EH-scope boundary.
+  if (const Module *M = ParentBlock->getParent()->getFunction().getParent();
+      M && M->getModuleFlag("eh-asynch")) {
+    auto getFirstEHPadSucc =
+        [](const MachineBasicBlock *MBB) -> const MachineBasicBlock * {
+      for (const MachineBasicBlock *Succ : MBB->successors())
+        if (Succ->isEHPad())
+          return Succ;
+      return nullptr;
+    };
+    if (getFirstEHPadSucc(ParentBlock) != getFirstEHPadSucc(SuccToSinkTo))
+      return false;
+  }
+
   // If the instruction to move defines a dead physical register which is live
   // when leaving the basic block, don't move it because it could turn into a
   // "zombie" define of that preg. E.g., EFLAGS.

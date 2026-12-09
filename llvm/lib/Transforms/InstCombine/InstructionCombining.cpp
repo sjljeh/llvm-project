@@ -5592,6 +5592,43 @@ bool InstCombinerImpl::tryToSinkInstruction(Instruction *I,
       return false;
   }
 
+  // Do not sink potentially trapping instructions (e.g. load, sdiv, udiv,
+  // srem, urem) across asynchronous SEH scope/try boundaries, because moving
+  // a faulting instruction past seh.scope/try begin/end changes the active EH
+  // state and can skip destructors or catch handlers under /EHa.
+  if (!isSafeToSpeculativelyExecute(I, nullptr, &AC, &DT)) {
+    auto isSEHScopeBoundary = [](const Instruction &Inst) {
+      if (const auto *CB = dyn_cast<CallBase>(&Inst)) {
+        switch (CB->getIntrinsicID()) {
+        case Intrinsic::seh_scope_begin:
+        case Intrinsic::seh_scope_end:
+        case Intrinsic::seh_try_begin:
+        case Intrinsic::seh_try_end:
+          return true;
+        default:
+          break;
+        }
+      }
+      return false;
+    };
+    for (BasicBlock::iterator Scan = std::next(I->getIterator()),
+                              E = SrcBlock->end();
+         Scan != E; ++Scan)
+      if (isSEHScopeBoundary(*Scan))
+        return false;
+    if (DestBlock->getUniquePredecessor() != SrcBlock) {
+      const Function *F = SrcBlock->getParent();
+      const Module *M = F->getParent();
+      if (M->getModuleFlag("eh-asynch") ||
+          (F->hasPersonalityFn() &&
+           (M->getFunction("llvm.seh.scope.begin") ||
+            M->getFunction("llvm.seh.scope.end") ||
+            M->getFunction("llvm.seh.try.begin") ||
+            M->getFunction("llvm.seh.try.end"))))
+        return false;
+    }
+  }
+
   // Unless we can prove that the memory write isn't visibile except on the
   // path we're sinking to, we must bail.
   if (I->mayWriteToMemory()) {
