@@ -1,0 +1,250 @@
+# RUN: rm -rf %t && split-file %s %t
+
+# 1. Classic COM / WDK / Windows SDK grammar fixes (Bugs #1, #2, #3).
+# RUN: llvm-midl /no_cpp /nologo /no_stamp /sal /env x64 /out %t/out_classic %t/classic_r4.idl
+# RUN: FileCheck %s --check-prefix=CLASSIC --input-file=%t/out_classic/classic_r4.h
+
+# CLASSIC: typedef struct _xml_error
+# CLASSIC:     unsigned int _nLine;
+# CLASSIC:     signed int _nBias;
+# CLASSIC:     const unsigned int _cchBuf;
+# CLASSIC:     unsigned int * pFlags;
+# CLASSIC:     unsigned long _dwMask;
+# CLASSIC: } XML_ERROR;
+# CLASSIC: typedef unsigned int MY_UINT;
+# CLASSIC: typedef unsigned int * PMY_UINT;
+# CLASSIC: typedef HRESULT (__stdcall *PFNProgressNotification)(void * pvData, unsigned long uFrameNum, double dblProgress);
+# CLASSIC: typedef HRESULT (__stdcall *PFNCONTEXTCALL)(void * pParam);
+# CLASSIC: typedef HRESULT (__stdcall *PFNTraditional)(long ctx);
+# CLASSIC: IAudioClientR4 : public IUnknown
+# CLASSIC:     virtual HRESULT STDMETHODCALLTYPE GetAllVolumes(
+# CLASSIC:         /* [in][annotation] */ unsigned int dwCount,
+# CLASSIC:         /* [out][size_is][annotation] */ float * pfVolumes) = 0;
+# CLASSIC:     virtual HRESULT STDMETHODCALLTYPE QueryVersion(
+# CLASSIC:         /* [out][annotation] */ long * pVersion) = 0;
+# CLASSIC:     virtual HRESULT STDMETHODCALLTYPE CheckLine(
+# CLASSIC:         /* [in] */ unsigned int lineNum,
+# CLASSIC:         /* [out] */ signed int * pOffset,
+# CLASSIC:         /* [in][out] */ long * pInOut) = 0;
+# CLASSIC:     virtual HRESULT STDMETHODCALLTYPE RunCallback(
+# CLASSIC:         /* [in] */ long * pfnContinue) = 0;
+
+# 2. WinRT SDK grammar fixes (Bugs #4, #5) + WinMD sequence-0 return Param rows
+#    and parameterized InterfaceImpl TypeSpec emission.
+# RUN: llvm-midl /winrt /no_cpp /nologo /no_stamp /ns_prefix /nomidl /out %t/out_winrt /winmd %t/out_winrt/Contoso.R4.winmd %t/winrt_r4.idl
+# RUN: FileCheck %s --check-prefix=WINRT_HDR --input-file=%t/out_winrt/winrt_r4.h
+# RUN: %python %t/check_winmd.py %t/out_winrt/Contoso.R4.winmd | FileCheck %s --check-prefix=WINMD
+
+# WINRT_HDR: IAsyncActionCompletedHandler : public IUnknown
+# WINRT_HDR: ISampleOps : public IInspectable
+# WINRT_HDR: virtual HRESULT STDMETHODCALLTYPE get_Label(
+# WINRT_HDR: virtual HRESULT STDMETHODCALLTYPE put_Label(
+# WINRT_HDR: virtual HRESULT STDMETHODCALLTYPE Compute(
+# WINRT_HDR: virtual HRESULT STDMETHODCALLTYPE Notify(
+# WINRT_HDR: RuntimeClass_Contoso_R4_PropertySet[] = L"Contoso.R4.PropertySet";
+# WINRT_HDR: RuntimeClass_Contoso_R4_StringMap[] = L"Contoso.R4.StringMap";
+# WINRT_HDR: RuntimeClass_Contoso_R4_DerivedBox[] = L"Contoso.R4.DerivedBox";
+
+# WINMD: METHOD get_Label=[(0, 0, 'value')]
+# WINMD: METHOD put_Label=[(1, 1, 'value')]
+# WINMD: METHOD Compute=[(0, 0, 'mySum'), (1, 1, 'a')]
+# WINMD: METHOD Notify=[(1, 1, 'code')]
+# WINMD: HAS_GENERIC_ITFS=True
+
+#--- classic_r4.idl
+// Bug #1 (um\msxml.idl): bare unsigned / signed without trailing int
+typedef struct _xml_error {
+    unsigned _nLine;
+    signed _nBias;
+    unsigned const _cchBuf;
+    unsigned *pFlags;
+    unsigned long _dwMask;
+} XML_ERROR;
+
+typedef unsigned MY_UINT, *PMY_UINT;
+
+[
+    object,
+    uuid(11111111-2222-3333-4444-555555555501)
+]
+interface IAudioClientR4 : IUnknown
+{
+    // Bug #3 (um\wincodec.idl, um\ctxtcall.idl): calling convention before (*PFN)
+    typedef HRESULT __stdcall (*PFNProgressNotification)(
+        void *pvData,
+        unsigned long uFrameNum,
+        double dblProgress
+    );
+    typedef [ref] HRESULT __stdcall (*PFNCONTEXTCALL)(void *pParam);
+    typedef HRESULT (__stdcall *PFNTraditional)(long ctx);
+
+    // Bug #2 (um\audioclient.idl, um\axextend.idl): empty/leading/trailing commas in [...]
+    HRESULT GetAllVolumes(
+        [in, annotation("_In_")] unsigned dwCount,
+        [out, size_is(dwCount), , annotation("_Out_writes_(dwCount)")] float *pfVolumes
+    );
+    HRESULT QueryVersion([, out, annotation("_Out_")] long *pVersion);
+    HRESULT CheckLine(
+        [in] unsigned lineNum,
+        [out] signed *pOffset,
+        [in, , out, ] long *pInOut
+    );
+    HRESULT RunCallback([in] long __stdcall (*pfnContinue)(unsigned long ctx));
+};
+
+#--- winrt_r4.idl
+namespace Contoso
+{
+    namespace R4
+    {
+        // Forward declarations (Bug #4: winrt\Windows.Foundation.idl:43)
+        apicontract UniversalApiContract;
+        delegate AsyncActionCompletedHandler;
+        delegate TypedEventHandler<TSender, TArgs>;
+        interface IPropertySet;
+        interface IGenericBox<T>;
+        runtimeclass PropertySet;
+        runtimeclass StringMap;
+
+        [uuid(A4ED5C81-76C9-40BD-8BE6-B1D90FB20AE7)]
+        delegate HRESULT AsyncActionCompletedHandler(
+            [in] IInspectable* asyncInfo,
+            [in] INT32 asyncStatus
+        );
+
+        [uuid(9DE1C534-6AE1-11E0-84E1-18A905BCC53F)]
+        delegate HRESULT TypedEventHandler<TSender, TArgs>(
+            [in] TSender sender,
+            [in] TArgs args
+        );
+
+        [uuid(8A43ED9F-F4E6-4421-ACF9-1DAB2986820C)]
+        interface IPropertySet : IInspectable
+            requires
+                Windows.Foundation.Collections.IObservableMap<HSTRING, IInspectable*>,
+                Windows.Foundation.Collections.IMap<HSTRING, IInspectable*>,
+                Windows.Foundation.Collections.IIterable<Windows.Foundation.Collections.IKeyValuePair<HSTRING, IInspectable*>*>
+        {
+        }
+
+        [uuid(11111111-2222-3333-4444-555555555502)]
+        interface ISampleOps : IInspectable
+        {
+            [propget] HRESULT Label([out] [retval] HSTRING* value);
+            [propput] HRESULT Label([in] HSTRING value);
+            HRESULT Compute([in] INT32 a, [out] [retval] DOUBLE* mySum);
+            HRESULT Notify([in] INT32 code);
+        }
+
+        // Bug #5 (winrt\Windows.Foundation.idl:817): generic interfaces in runtimeclass
+        [marshaling_behavior(agile)]
+        [threading(both)]
+        runtimeclass PropertySet
+        {
+            [default] interface Contoso.R4.IPropertySet;
+            interface Windows.Foundation.Collections.IObservableMap<HSTRING, IInspectable*>;
+            interface Windows.Foundation.Collections.IMap<HSTRING, IInspectable*>;
+            interface Windows.Foundation.Collections.IIterable<Windows.Foundation.Collections.IKeyValuePair<HSTRING, IInspectable*>*>;
+        }
+
+        [marshaling_behavior(agile)]
+        [threading(both)]
+        runtimeclass StringMap
+        {
+            [default] interface Windows.Foundation.Collections.IMap<HSTRING, HSTRING>;
+            interface Windows.Foundation.Collections.IIterable<Windows.Foundation.Collections.IKeyValuePair<HSTRING, HSTRING>*>;
+            interface Windows.Foundation.Collections.IObservableMap<HSTRING, HSTRING>;
+        }
+
+        // MIDL 3.0 colon-list nested generic with '>>' closing tokens
+        runtimeclass DerivedBox : Windows.Foundation.IReference<Windows.Foundation.IReference<Int32>>
+        {
+            DerivedBox();
+        }
+    }
+}
+
+#--- check_winmd.py
+import pathlib, struct, sys
+
+d = pathlib.Path(sys.argv[1]).read_bytes()
+bsjb = d.index(b"BSJB")
+vlen = struct.unpack_from("<I", d, bsjb + 12)[0]
+pos = bsjb + 16 + vlen + 2
+nstreams = struct.unpack_from("<H", d, pos)[0]
+pos += 2
+streams = {}
+for _ in range(nstreams):
+    off, sz = struct.unpack_from("<II", d, pos)
+    pos += 8
+    end = d.index(b"\x00", pos)
+    name = d[pos:end].decode()
+    pos = (end + 4) & ~3
+    streams[name] = d[bsjb + off : bsjb + off + sz]
+
+s = streams["#~"]
+strs = streams["#Strings"]
+
+def gstr(o):
+    return strs[o : strs.index(b"\x00", o)].decode()
+
+heaps = s[6]
+strw = 4 if (heaps & 1) else 2
+guidw = 4 if (heaps & 2) else 2
+blobw = 4 if (heaps & 4) else 2
+valid = struct.unpack_from("<Q", s, 8)[0]
+p = 24
+counts = {}
+for tid in range(64):
+    if (valid >> tid) & 1:
+        counts[tid] = struct.unpack_from("<I", s, p)[0]
+        p += 4
+
+def tw(tid):
+    return 4 if counts.get(tid, 0) >= 65536 else 2
+
+def ciw(tids, bits):
+    m = max(counts.get(t, 0) for t in tids)
+    return 4 if m >= (1 << (16 - bits)) else 2
+
+def rd(buf, off, w):
+    return struct.unpack_from("<I" if w == 4 else "<H", buf, off)[0]
+
+sizes = {
+    0: 2 + strw + 3 * guidw,
+    1: ciw([0, 0x1A, 0x23, 1], 2) + 2 * strw,
+    2: 4 + 2 * strw + ciw([2, 1, 0x1B], 2) + tw(4) + tw(6),
+    4: 2 + strw + blobw,
+}
+for tid in (0, 1, 2, 4):
+    if tid in counts:
+        p += counts[tid] * sizes[tid]
+
+methods = []
+for _ in range(counts.get(6, 0)):
+    name_idx = rd(s, p + 8, strw)
+    plist = rd(s, p + 8 + strw + blobw, tw(8))
+    methods.append((gstr(name_idx), plist))
+    p += 8 + strw + blobw + tw(8)
+
+params = []
+for _ in range(counts.get(8, 0)):
+    fl, seq = struct.unpack_from("<HH", s, p)
+    nm = rd(s, p + 4, strw)
+    params.append((fl, seq, gstr(nm)))
+    p += 4 + strw
+
+method_params = {}
+for i, (mname, begin) in enumerate(methods):
+    end = methods[i + 1][1] if i + 1 < len(methods) else len(params) + 1
+    if mname not in method_params:
+        method_params[mname] = params[begin - 1 : end - 1]
+
+for mname in ("get_Label", "put_Label", "Compute", "Notify"):
+    print(f"METHOD {mname}={method_params.get(mname)}")
+
+has_generic_itfs = all(
+    tok in d
+    for tok in (b"IObservableMap`2", b"IMap`2", b"IIterable`1", b"IKeyValuePair`2", b"IReference`1")
+)
+print(f"HAS_GENERIC_ITFS={has_generic_itfs}")
