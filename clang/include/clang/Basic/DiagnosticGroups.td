@@ -1698,6 +1698,7 @@ def GccCompat : DiagGroup<"gcc-compat">;
 
 // A warning group for warnings about code that may be incompatible on AIX.
 def AIXCompat : DiagGroup<"aix-compat">;
+def InvalidTokenPaste : DiagGroup<"invalid-token-paste">;
 
 // Warnings for Microsoft extensions.
 def MicrosoftCharize : DiagGroup<"microsoft-charize">;
