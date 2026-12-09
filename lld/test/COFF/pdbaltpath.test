@@ -32,8 +32,10 @@
 # RUN: llvm-readobj --coff-debug-directory %t.exe | FileCheck --check-prefix CLOSETWO2 %s
 # CLOSETWO2:       PDBFileName: foopdbaltpath.test.tmp.pdbbarexea
 
-# RUN: lld-link /entry:main %t.obj /out:%t.exe /debug /pdbaltpath:foo%FoO%bar%r%a 2>&1 | FileCheck --check-prefix UNKNOWN-WARN %s
+# RUN: env -u FoO -u r lld-link /entry:main %t.obj /out:%t.exe /debug /pdbaltpath:foo%FoO%bar%r%a 2>&1 | count 0
 # RUN: llvm-readobj --coff-debug-directory %t.exe | FileCheck --check-prefix ENVVARS %s
-# UNKNOWN-WARN: only %_PDB% and %_EXT% supported in /pdbaltpath:, keeping %FoO% as literal
-# UNKNOWN-WARN: only %_PDB% and %_EXT% supported in /pdbaltpath:, keeping %r% as literal
 # ENVVARS:       PDBFileName: foo%FoO%bar%r%a
+
+# RUN: env MY_PDB_DIR=C:\CustomPdbRoot lld-link /entry:main %t.obj /out:%t.exe /debug /pdbaltpath:%MY_PDB_DIR%\%_PDB%.%_EXT% 2>&1 | count 0
+# RUN: llvm-readobj --coff-debug-directory %t.exe | FileCheck --check-prefix EXPANDED %s
+# EXPANDED:      PDBFileName: C:\CustomPdbRoot\pdbaltpath.test.tmp.pdb.exe

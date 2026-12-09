@@ -239,17 +239,67 @@ struct ChunkRange {
 };
 
 // The writer writes a SymbolTable result to a file.
-// An empty volatile metadata directory (IMAGE_VOLATILE_METADATA), as link.exe
-// emits for x86 and x64.
+// Volatile metadata directory (IMAGE_VOLATILE_METADATA) plus its sorted
+// volatile access RVA table and info range table, as link.exe emits in
+// .rdata$voltmd for x86 and x64.
 class VolatileMetadataChunk : public NonSectionChunk {
 public:
+  struct InfoRange {
+    Chunk *first;
+    Chunk *last;
+  };
+
   VolatileMetadataChunk() { setAlignment(4); }
-  size_t getSize() const override { return 24; }
-  void writeTo(uint8_t *buf) const override {
-    memset(buf, 0, 24);
-    write32le(buf, 24);
-    write32le(buf + 4, 0x80008000);
+
+  size_t getSize() const override {
+    return 24 + accesses.size() * sizeof(uint32_t) +
+           ranges.size() * 2 * sizeof(uint32_t);
   }
+
+  void writeTo(uint8_t *buf) const override {
+    memset(buf, 0, getSize());
+    write32le(buf + 0, 24);
+    write16le(buf + 4, minVersion);
+    write16le(buf + 6, maxVersion);
+
+    uint32_t accessOff = 24;
+    uint32_t accessSize = static_cast<uint32_t>(accesses.size() * 4);
+    if (accessSize) {
+      write32le(buf + 8, rva + accessOff);
+      write32le(buf + 12, accessSize);
+      std::vector<uint32_t> rvas;
+      rvas.reserve(accesses.size());
+      for (const ChunkAndOffset &co : accesses)
+        rvas.push_back(co.inputChunk->getRVA() + co.offset);
+      llvm::sort(rvas);
+      for (size_t i = 0; i != rvas.size(); ++i)
+        write32le(buf + accessOff + i * 4, rvas[i]);
+    }
+
+    uint32_t rangeOff = accessOff + accessSize;
+    uint32_t rangeSize = static_cast<uint32_t>(ranges.size() * 8);
+    if (rangeSize) {
+      write32le(buf + 16, rva + rangeOff);
+      write32le(buf + 20, rangeSize);
+      std::vector<std::pair<uint32_t, uint32_t>> rangePairs;
+      rangePairs.reserve(ranges.size());
+      for (const InfoRange &r : ranges) {
+        uint32_t start = r.first->getRVA();
+        uint32_t end = r.last->getRVA() + r.last->getSize();
+        rangePairs.emplace_back(start, end - start);
+      }
+      llvm::sort(rangePairs);
+      for (size_t i = 0; i != rangePairs.size(); ++i) {
+        write32le(buf + rangeOff + i * 8, rangePairs[i].first);
+        write32le(buf + rangeOff + i * 8 + 4, rangePairs[i].second);
+      }
+    }
+  }
+
+  uint16_t minVersion = 0x8000;
+  uint16_t maxVersion = 0x8000;
+  std::vector<ChunkAndOffset> accesses;
+  std::vector<InfoRange> ranges;
 };
 
 // NTUW images on Alpha, MIPS and PowerPC
@@ -435,6 +485,7 @@ private:
   void maybeAddRVATable(SymbolRVASet tableSymbols, StringRef tableSym,
                         StringRef countSym, bool hasFlag=false);
   void setSectionPermissions();
+  void populateVolatileMetadata();
   void setECSymbols();
   void writeSections();
   void writeBuildId();
@@ -466,7 +517,7 @@ private:
   // edataPlaceholder stands in for.
   bool groupPad4 = false;
   Chunk *edataPlaceholder = nullptr;
-  Chunk *voltmdChunk = nullptr;
+  VolatileMetadataChunk *voltmdChunk = nullptr;
   // Whether we made the export tables (in link.exe's layout).
   bool syntheticEdata = false;
   bool reportedExtent = false;
@@ -1174,12 +1225,16 @@ void Writer::run() {
       });
     }
     mergeSections();
+    setSectionPermissions();
     sortSectionsLikeLinkExe();
+    if (!ctx.config.linkExeLayout())
+      sortSectionsByRank();
     sortECChunks();
     appendECImportTables();
     createDynamicRelocs();
     removeUnusedSections();
     layoutSections();
+    populateVolatileMetadata();
     finalizeAddresses();
     if (ctx.config.machine == IMAGE_FILE_MACHINE_ALPHA ||
         ctx.config.machine == IMAGE_FILE_MACHINE_ALPHA64) {
@@ -1207,7 +1262,6 @@ void Writer::run() {
     }
     removeEmptySections();
     assignOutputSectionIndices();
-    setSectionPermissions();
     setECSymbols();
     createSymbolAndStringTable();
 
@@ -2774,6 +2828,9 @@ void Writer::mergeSections() {
     OutputSection *target = findSection(toSection);
     uint32_t permissions =
         target ? target->getPermissions() : bssSec->getPermissions();
+    if (auto defSecIt = ctx.config.defSection.find(toSection);
+        defSecIt != ctx.config.defSection.end())
+      permissions = defSecIt->second.apply(permissions);
     auto secIt = ctx.config.section.find(toSection);
     if (secIt != ctx.config.section.end())
       permissions = secIt->second.apply(permissions);
@@ -2971,7 +3028,11 @@ template <typename PEHeaderTy> void Writer::writeHeader() {
     coff->Characteristics |= IMAGE_FILE_LARGE_ADDRESS_AWARE;
   if (!config->is64())
     coff->Characteristics |= IMAGE_FILE_32BIT_MACHINE;
-  if (config->dll)
+  bool isEFI = config->subsystem == IMAGE_SUBSYSTEM_EFI_APPLICATION ||
+               config->subsystem == IMAGE_SUBSYSTEM_EFI_BOOT_SERVICE_DRIVER ||
+               config->subsystem == IMAGE_SUBSYSTEM_EFI_RUNTIME_DRIVER ||
+               config->subsystem == IMAGE_SUBSYSTEM_EFI_ROM;
+  if (config->dll || (!config->mingw && isEFI))
     coff->Characteristics |= IMAGE_FILE_DLL;
   if (config->driverUponly)
     coff->Characteristics |= IMAGE_FILE_UP_SYSTEM_ONLY;
@@ -3680,10 +3741,28 @@ void Writer::insertBssDataStartEndSymbols() {
   }
 }
 
-// Handles /section options to allow users to overwrite
-// section attributes.
+// Handles /driver defaults, .def SECTIONS directives, and /section options
+// to set section attributes.
 void Writer::setSectionPermissions() {
   llvm::TimeTraceScope timeScope("Sections permissions");
+  if (ctx.config.driver) {
+    for (OutputSection *sec : ctx.outputSections) {
+      if (sec->name == "INIT") {
+        sec->setPermissions(sec->getPermissions() | IMAGE_SCN_MEM_DISCARDABLE);
+      } else if (!sec->name.starts_with("PAGE") && sec != rsrcSec &&
+                 sec != relocSec && !sec->name.starts_with(".debug") &&
+                 !(sec->header.Characteristics & IMAGE_SCN_MEM_DISCARDABLE)) {
+        sec->setPermissions(sec->getPermissions() | IMAGE_SCN_MEM_NOT_PAGED);
+      }
+    }
+  }
+  for (auto &p : ctx.config.defSection) {
+    StringRef name = p.first;
+    const auto &perm = p.second;
+    for (OutputSection *sec : ctx.outputSections)
+      if (sec->name == name)
+        sec->setPermissions(perm.apply(sec->getPermissions()));
+  }
   for (auto &p : ctx.config.section) {
     StringRef name = p.first;
     const auto &perm = p.second;
@@ -3691,6 +3770,84 @@ void Writer::setSectionPermissions() {
       if (sec->name == name)
         sec->setPermissions(perm.apply(sec->getPermissions()));
   }
+}
+
+// Aggregate .voltbl associative sections and @vol.md code ranges into
+// .rdata$voltmd before final addresses are assigned.
+void Writer::populateVolatileMetadata() {
+  if (!voltmdChunk)
+    return;
+
+  uint16_t minVer = UINT16_MAX;
+  uint16_t maxVer = 0;
+  bool foundVer = false;
+
+  for (OutputSection *sec : ctx.outputSections) {
+    if (!(sec->header.Characteristics & IMAGE_SCN_MEM_EXECUTE))
+      continue;
+    Chunk *rangeFirst = nullptr;
+    Chunk *rangeLast = nullptr;
+    auto flushRange = [&]() {
+      if (rangeFirst) {
+        voltmdChunk->ranges.push_back({rangeFirst, rangeLast});
+        rangeFirst = rangeLast = nullptr;
+      }
+    };
+    for (Chunk *c : sec->chunks) {
+      if (c->getSize() == 0)
+        continue;
+      auto *sc = dyn_cast<SectionChunk>(c);
+      if (sc && sc->live && sc->file && sc->file->hasVolatileMetadata()) {
+        uint16_t ver = *sc->file->volMdVersion;
+        minVer = std::min(minVer, ver);
+        maxVer = std::max(maxVer, ver);
+        foundVer = true;
+        if (!rangeFirst)
+          rangeFirst = c;
+        rangeLast = c;
+      } else {
+        flushRange();
+      }
+    }
+    flushRange();
+  }
+
+  if (foundVer) {
+    voltmdChunk->minVersion = static_cast<uint16_t>(0x8000u | minVer);
+    voltmdChunk->maxVersion = static_cast<uint16_t>(0x8000u | maxVer);
+  }
+
+  SymbolRVASet accessSet;
+  for (ObjFile *file : ctx.objFileInstances) {
+    for (const ObjFile::VolTblEntry &entry : file->getVolTblEntries()) {
+      SectionChunk *parent = entry.parent;
+      SectionChunk *voltbl = entry.voltbl;
+      if (!parent || !parent->live || !voltbl || !voltbl->live)
+        continue;
+      SectionChunk *target = parent->repl;
+      if (!target || !target->live)
+        continue;
+      ArrayRef<uint8_t> data = voltbl->getContents();
+      uint32_t width = voltbl->getAlignment();
+      if (width != 1 && width != 2 && width != 4)
+        continue;
+      if (data.size() % width != 0)
+        continue;
+      size_t count = data.size() / width;
+      for (size_t i = 0; i != count; ++i) {
+        uint32_t off = 0;
+        if (width == 1)
+          off = data[i];
+        else if (width == 2)
+          off = read16le(data.data() + i * 2);
+        else
+          off = read32le(data.data() + i * 4);
+        if (off < target->getSize())
+          accessSet.insert({target, off});
+      }
+    }
+  }
+  voltmdChunk->accesses.assign(accessSet.begin(), accessSet.end());
 }
 
 // Set symbols used by ARM64EC metadata.

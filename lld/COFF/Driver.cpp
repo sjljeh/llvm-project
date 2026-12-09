@@ -41,6 +41,7 @@
 #include "llvm/Remarks/HotnessThresholdParser.h"
 #include "llvm/Support/BinaryStreamReader.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/ConvertUTF.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/LEB128.h"
 #include "llvm/Support/MathExtras.h"
@@ -707,7 +708,9 @@ void LinkerDriver::parseDirectives(InputFile *file) {
       break;
     case OPT_defaultlib:
       if (std::optional<StringRef> path = findLibIfNew(arg->getValue()))
-        enqueuePath(*path, false, InputOpt::DefaultLib);
+        enqueuePath(*path, false,
+                    isWholeArchivePath(*path) ? InputOpt::WholeArchive
+                                              : InputOpt::DefaultLib);
       break;
     case OPT_entry:
       if (!arg->getValue()[0])
@@ -810,6 +813,34 @@ static std::optional<sys::fs::UniqueID> getUniqueID(StringRef path) {
   if (sys::fs::getUniqueID(path, ret))
     return std::nullopt;
   return ret;
+}
+
+static std::string normalizeWholeArchiveKey(StringRef name) {
+  std::string lower =
+      sys::path::filename(name, sys::path::Style::windows).lower();
+  if (!sys::path::has_extension(lower, sys::path::Style::windows))
+    lower += ".lib";
+  return lower;
+}
+
+bool LinkerDriver::isWholeArchivePath(StringRef path) {
+  if (wholeArchiveAll)
+    return true;
+  if (std::optional<sys::fs::UniqueID> id = getUniqueID(path))
+    if (wholeArchiveIDs.contains(*id))
+      return true;
+  StringRef base = sys::path::filename(path, sys::path::Style::windows);
+  std::string baseLower = base.lower();
+  std::string normKey = normalizeWholeArchiveKey(base);
+  if (wholeArchiveNames.contains(baseLower)) {
+    matchedWholeArchiveNames.insert(baseLower);
+    return true;
+  }
+  if (wholeArchiveNames.contains(normKey)) {
+    matchedWholeArchiveNames.insert(normKey);
+    return true;
+  }
+  return false;
 }
 
 // Resolves a file path. This never returns the same path
@@ -1180,7 +1211,7 @@ static unsigned parseDebugTypes(COFFLinkerContext &ctx,
 
   // Default debug types
   debugTypes = static_cast<unsigned>(DebugType::CV);
-  if (args.hasArg(OPT_driver))
+  if (ctx.config.driver)
     debugTypes |= static_cast<unsigned>(DebugType::PData);
   if (args.hasArg(OPT_profile))
     debugTypes |= static_cast<unsigned>(DebugType::Fixup);
@@ -1369,8 +1400,25 @@ void LinkerDriver::parseOrderFile(StringRef arg) {
   // All symbols that were not present in a given order file are
   // considered to have the lowest priority 0 and are placed at
   // end of an output section.
-  for (StringRef arg : args::getLines(mb->getMemBufferRef())) {
-    std::string s(arg);
+  StringRef buf = mb->getBuffer();
+  std::string decoded;
+  if (buf.starts_with("\xEF\xBB\xBF")) {
+    buf = buf.drop_front(3);
+  } else if (hasUTF16ByteOrderMark(ArrayRef<char>(buf.data(), buf.size()))) {
+    if (convertUTF16ToUTF8String(ArrayRef<char>(buf.data(), buf.size()),
+                                 decoded)) {
+      buf = decoded;
+      buf.consume_front("\xEF\xBB\xBF");
+    }
+  }
+  SmallVector<StringRef, 0> lines;
+  buf.split(lines, '\n');
+  int orderIdx = INT_MIN;
+  for (StringRef line : lines) {
+    line = line.split('#').first.split(';').first.trim();
+    if (line.empty())
+      continue;
+    std::string s(line);
     if (ctx.config.machine == I386 && !isDecorated(s))
       s = "_" + s;
 
@@ -1378,8 +1426,14 @@ void LinkerDriver::parseOrderFile(StringRef arg) {
       if (ctx.config.warnMissingOrderSymbol)
         Warn(ctx, 4037) << "/order:" << arg << ": missing symbol: " << s
                         << " [LNK4037]";
-    } else
-      ctx.config.order[s] = INT_MIN + ctx.config.order.size();
+    } else {
+      auto [it, inserted] = ctx.config.order.try_emplace(s, orderIdx++);
+      if (!inserted) {
+        Warn(ctx, 4097) << "/order:" << arg << ": duplicate name '" << s
+                        << "' in order file; using last one [LNK4097]";
+        it->second = orderIdx++;
+      }
+    }
   }
 
   // Include in /reproduce: output if applicable.
@@ -1511,9 +1565,7 @@ static void findKeepUniqueSections(COFFLinkerContext &ctx) {
 // link.exe replaces each %foo% in altPath with the contents of environment
 // variable foo, and adds the two magic env vars _PDB (expands to the basename
 // of pdb's output path) and _EXT (expands to the extension of the output
-// binary).
-// lld only supports %_PDB% and %_EXT% and warns on references to all other env
-// vars.
+// binary). Undefined variables are kept verbatim.
 void LinkerDriver::parsePDBAltPath() {
   SmallString<128> buf;
   StringRef pdbBasename =
@@ -1551,9 +1603,12 @@ void LinkerDriver::parsePDBAltPath() {
     else if (var.equals_insensitive("%_ext%"))
       buf.append(binaryExtension);
     else {
-      Warn(ctx) << "only %_PDB% and %_EXT% supported in /pdbaltpath:, keeping "
-                << var << " as literal";
-      buf.append(var);
+      StringRef envName = var.slice(1, var.size() - 1);
+      if (std::optional<std::string> envVal =
+              !envName.empty() ? Process::GetEnv(envName) : std::nullopt)
+        buf.append(*envVal);
+      else
+        buf.append(var);
     }
 
     cursor = secondMark + 1;
@@ -2130,9 +2185,6 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // Handle /demangle
   config->demangle = args.hasFlag(OPT_demangle, OPT_demangle_no, true);
 
-  // Handle /debugtype
-  config->debugTypes = parseDebugTypes(ctx, args);
-
   // Handle /driver[:uponly|:wdm].
   config->driverUponly = args.hasArg(OPT_driver_uponly) ||
                          args.hasArg(OPT_driver_uponly_wdm) ||
@@ -2142,6 +2194,9 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
                       args.hasArg(OPT_driver_wdm_uponly);
   config->driver =
       config->driverUponly || config->driverWdm || args.hasArg(OPT_driver);
+
+  // Handle /debugtype
+  config->debugTypes = parseDebugTypes(ctx, args);
 
   // Handle /pdb
   if (shouldCreatePDB) {
@@ -2317,8 +2372,8 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   if (auto *arg = args.getLastArg(OPT_stack))
     parseNumbers(arg->getValue(), &config->stackReserve, &config->stackCommit);
 
-  // Handle /guard:cf
-  if (auto *arg = args.getLastArg(OPT_guard))
+  // Handle /guard (accumulate all /guard: options in order, matching link.exe).
+  for (auto *arg : args.filtered(OPT_guard))
     parseGuard(arg->getValue());
 
   // Handle /heap
@@ -2546,7 +2601,7 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     config->alignSet = true;
     if (!isPowerOf2_64(config->align))
       Err(ctx) << "/align: not a power of two: " << StringRef(arg->getValue());
-    if (!args.hasArg(OPT_driver))
+    if (!config->driver)
       Warn(ctx, 4108) << "/align specified without /driver; image may not run";
   }
 
@@ -2710,27 +2765,56 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   if (errCount(ctx))
     return;
 
-  SmallSet<sys::fs::UniqueID, 0> wholeArchives;
-  for (auto *arg : args.filtered(OPT_wholearchive_file))
-    if (std::optional<StringRef> path = findFile(arg->getValue()))
-      if (std::optional<sys::fs::UniqueID> id = getUniqueID(*path))
-        wholeArchives.insert(*id);
+  wholeArchiveAll = args.hasArg(OPT_wholearchive_flag);
 
-  // A predicate returning true if a given path is an argument for
-  // /wholearchive:, or /wholearchive is enabled globally.
-  // This function is a bit tricky because "foo.obj /wholearchive:././foo.obj"
-  // needs to be handled as "/wholearchive:foo.obj foo.obj".
-  auto isWholeArchive = [&](StringRef path) -> bool {
-    if (args.hasArg(OPT_wholearchive_flag))
-      return true;
-    if (std::optional<sys::fs::UniqueID> id = getUniqueID(path))
-      return wholeArchives.contains(*id);
-    return false;
+  // Map lowercased basenames and normalized library names of OPT_INPUT args to
+  // their resolved paths so /wholearchive:foo or /wholearchive:foo.lib matches
+  // an input passed with a directory prefix (e.g. sub\foo.lib).
+  StringMap<StringRef> inputByBase;
+  for (auto *arg : args.filtered(OPT_INPUT)) {
+    StringRef resolved = findFile(arg->getValue());
+    StringRef base = sys::path::filename(resolved, sys::path::Style::windows);
+    inputByBase.try_emplace(base.lower(), resolved);
+    inputByBase.try_emplace(normalizeWholeArchiveKey(base), resolved);
+  }
+
+  auto pathExists = [&](StringRef p) -> bool {
+    return sys::fs::exists(p) ||
+           (ctx.config.vfs && static_cast<bool>(ctx.config.vfs->status(p)));
   };
+
+  auto resolveWholeArchive = [&](StringRef spec) -> std::optional<StringRef> {
+    if (!spec.contains('/') && !spec.contains('\\')) {
+      if (auto it = inputByBase.find(spec.lower()); it != inputByBase.end())
+        return it->second;
+      if (auto it = inputByBase.find(normalizeWholeArchiveKey(spec));
+          it != inputByBase.end())
+        return it->second;
+    }
+    StringRef path = findFile(spec);
+    if (pathExists(path))
+      return path;
+    StringRef libPath = findLib(spec);
+    if (pathExists(libPath))
+      return libPath;
+    return std::nullopt;
+  };
+
+  for (auto *arg : args.filtered(OPT_wholearchive_file)) {
+    StringRef spec = arg->getValue();
+    if (std::optional<StringRef> path = resolveWholeArchive(spec))
+      if (std::optional<sys::fs::UniqueID> id = getUniqueID(*path))
+        wholeArchiveIDs.insert(*id);
+    if (!spec.contains('/') && !spec.contains('\\')) {
+      wholeArchiveNames.insert(spec.lower());
+      wholeArchiveNames.insert(normalizeWholeArchiveKey(spec));
+    }
+  }
 
   // Create a list of input files. These can be given as OPT_INPUT options
   // and OPT_wholearchive_file options, and we also need to track OPT_start_lib
   // and OPT_end_lib.
+  std::vector<std::pair<StringRef, bool>> pendingWholeArchives;
   {
     llvm::TimeTraceScope timeScope2("Parse & queue inputs");
     bool inLib = false;
@@ -2746,15 +2830,24 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
           Err(ctx) << "nested " << arg->getSpelling();
         inLib = true;
         break;
-      case OPT_wholearchive_file:
-        if (std::optional<StringRef> path = findFileIfNew(arg->getValue()))
-          enqueuePath(*path, inLib, InputOpt::WholeArchive);
+      case OPT_wholearchive_file: {
+        StringRef spec = arg->getValue();
+        if (std::optional<StringRef> resolved = resolveWholeArchive(spec)) {
+          if (std::optional<StringRef> path = findFileIfNew(*resolved))
+            enqueuePath(*path, inLib, InputOpt::WholeArchive);
+        } else if (!spec.contains('/') && !spec.contains('\\')) {
+          pendingWholeArchives.emplace_back(spec, inLib);
+        } else {
+          if (std::optional<StringRef> path = findFileIfNew(spec))
+            enqueuePath(*path, inLib, InputOpt::WholeArchive);
+        }
         break;
+      }
       case OPT_INPUT:
         if (std::optional<StringRef> path = findFileIfNew(arg->getValue()))
           enqueuePath(*path, inLib,
-                      isWholeArchive(*path) ? InputOpt::WholeArchive
-                                            : InputOpt::None);
+                      isWholeArchivePath(*path) ? InputOpt::WholeArchive
+                                                : InputOpt::None);
         break;
       default:
         // Ignore other options.
@@ -2800,7 +2893,26 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // addWinSysRootLibSearchPaths(), which is why they are in a separate loop.
   for (auto *arg : args.filtered(OPT_defaultlib))
     if (std::optional<StringRef> path = findLibIfNew(arg->getValue()))
-      enqueuePath(*path, false, InputOpt::DefaultLib);
+      enqueuePath(*path, false,
+                  isWholeArchivePath(*path) ? InputOpt::WholeArchive
+                                            : InputOpt::DefaultLib);
+  run();
+  if (errorCount())
+    return;
+
+  // Retry any bare /wholearchive:<name> arguments that didn't resolve before
+  // machine inference or match a library pulled in via /defaultlib:/.drectve.
+  for (auto [spec, inLib] : pendingWholeArchives) {
+    if (matchedWholeArchiveNames.contains(spec.lower()) ||
+        matchedWholeArchiveNames.contains(normalizeWholeArchiveKey(spec)))
+      continue;
+    if (std::optional<StringRef> resolved = resolveWholeArchive(spec)) {
+      if (std::optional<StringRef> path = findFileIfNew(*resolved))
+        enqueuePath(*path, inLib, InputOpt::WholeArchive);
+    } else if (std::optional<StringRef> path = findFileIfNew(spec)) {
+      enqueuePath(*path, inLib, InputOpt::WholeArchive);
+    }
+  }
   run();
   if (errorCount())
     return;
@@ -2899,6 +3011,21 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     Err(ctx) << "/dynamicbase:no is not compatible with "
              << machineToStr(config->machine);
 
+  bool isImportLibOnly = !args.hasArg(OPT_INPUT, OPT_wholearchive_file);
+
+  // Handle /def before /export so /def takes precedence on conflicting export
+  // specifications, matching link.exe.
+  if (auto *arg = args.getLastArg(OPT_deffile)) {
+    // parseModuleDefs mutates Config object.
+    ctx.symtab.parseModuleDefs(arg->getValue(), isImportLibOnly);
+    if (ctx.config.machine == ARM64X) {
+      // MSVC ignores the /defArm64Native argument on non-ARM64X targets.
+      // It is also ignored if the /def option is not specified.
+      if (auto *arg = args.getLastArg(OPT_defarm64native))
+        ctx.hybridSymtab->parseModuleDefs(arg->getValue(), isImportLibOnly);
+    }
+  }
+
   // Handle /export
   {
     llvm::TimeTraceScope timeScope("Parse /export");
@@ -2911,20 +3038,6 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
           e.extName = saver().save("_" + e.extName);
       }
       ctx.symtab.exports.push_back(e);
-    }
-  }
-
-  bool isImportLibOnly = !args.hasArg(OPT_INPUT, OPT_wholearchive_file);
-
-  // Handle /def
-  if (auto *arg = args.getLastArg(OPT_deffile)) {
-    // parseModuleDefs mutates Config object.
-    ctx.symtab.parseModuleDefs(arg->getValue(), isImportLibOnly);
-    if (ctx.config.machine == ARM64X) {
-      // MSVC ignores the /defArm64Native argument on non-ARM64X targets.
-      // It is also ignored if the /def option is not specified.
-      if (auto *arg = args.getLastArg(OPT_defarm64native))
-        ctx.hybridSymtab->parseModuleDefs(arg->getValue(), isImportLibOnly);
     }
   }
 
@@ -2954,8 +3067,72 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
            sub == IMAGE_SUBSYSTEM_EFI_RUNTIME_DRIVER ||
            sub == IMAGE_SUBSYSTEM_EFI_ROM;
   };
+  bool isEFI = isEFISubsystem(config->subsystem);
+  bool isBootApp =
+      config->subsystem == IMAGE_SUBSYSTEM_WINDOWS_BOOT_APPLICATION;
+
+  // link.exe automatically computes the PE checksum for drivers, native
+  // images, EFI images, and boot applications.
+  if (config->driver || config->subsystem == IMAGE_SUBSYSTEM_NATIVE || isEFI ||
+      isBootApp)
+    config->writeCheckSum = true;
+
+  // Apply MSVC subsystem and /DRIVER defaults unless overridden explicitly.
+  if (!config->mingw) {
+    if (isEFI || isBootApp) {
+      if (!args.hasArg(OPT_dynamicbase, OPT_dynamicbase_no))
+        config->dynamicBase = false;
+      if (!args.hasArg(OPT_highentropyva, OPT_highentropyva_no))
+        config->highEntropyVA = false;
+      if (!args.hasArg(OPT_nxcompat, OPT_nxcompat_no))
+        config->nxCompat = false;
+      if (!args.hasArg(OPT_tsaware, OPT_tsaware_no))
+        config->terminalServerAware = false;
+      if (!config->subsystemVersionSet) {
+        config->majorSubsystemVersion = 1;
+        config->minorSubsystemVersion = 0;
+      }
+      if (!config->osVersionSet) {
+        config->majorOSVersion = 0;
+        config->minorOSVersion = 0;
+      }
+      if (config->subsystem == IMAGE_SUBSYSTEM_EFI_ROM &&
+          !args.hasArg(OPT_filealign))
+        config->fileAlign = 16;
+    } else if (config->subsystem == IMAGE_SUBSYSTEM_POSIX_CUI) {
+      if (!args.hasArg(OPT_tsaware, OPT_tsaware_no))
+        config->terminalServerAware = false;
+      if (!config->subsystemVersionSet) {
+        config->majorSubsystemVersion = 19;
+        config->minorSubsystemVersion = 90;
+      }
+      if (!config->osVersionSet) {
+        config->majorOSVersion = 0;
+        config->minorOSVersion = 0;
+      }
+    } else if (config->subsystem == IMAGE_SUBSYSTEM_NATIVE ||
+               config->driverWdm) {
+      if (!args.hasArg(OPT_tsaware, OPT_tsaware_no))
+        config->terminalServerAware = false;
+    }
+    if (config->driverWdm) {
+      if (!config->subsystemVersionSet) {
+        config->majorSubsystemVersion = 1;
+        config->minorSubsystemVersion = 10;
+      }
+      if (!config->osVersionSet) {
+        config->majorOSVersion = 1;
+        config->minorOSVersion = 10;
+      }
+    }
+  }
+
+  // PE requires FileAlignment <= SectionAlignment; clamp matching link.exe.
+  if (config->fileAlign > config->align)
+    config->fileAlign = config->align;
+
   if (!config->dll && !config->driver && !config->mingw &&
-      !config->dynamicBase && !isEFISubsystem(config->subsystem) &&
+      !config->dynamicBase && !isEFI && !isBootApp &&
       !args.hasArg(OPT_fixed, OPT_fixed_no))
     config->relocatable = false;
 
@@ -2987,10 +3164,23 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     }
   });
 
-  // Handle /delayload (defer rooting __delayLoadHelper2 until an import from a
-  // delay-loaded DLL is actually referenced, matching link.exe).
+  // Handle /delay (UNLOAD, NOBIND) and /delayload (defer rooting
+  // __delayLoadHelper2 until an import from a delay-loaded DLL is actually
+  // referenced, matching link.exe).
   {
     llvm::TimeTraceScope timeScope("Delay load");
+    for (auto *arg : args.filtered(OPT_delay)) {
+      SmallVector<StringRef, 2> vec;
+      StringRef(arg->getValue()).split(vec, ',');
+      for (StringRef s : vec) {
+        if (s.equals_insensitive("unload"))
+          config->delayUnload = true;
+        else if (s.equals_insensitive("nobind"))
+          config->delayNoBind = true;
+        else
+          Warn(ctx) << "/delay: unknown option: " << s;
+      }
+    }
     for (auto *arg : args.filtered(OPT_delayload)) {
       StringRef name = arg->getValue();
       if (config->delayLoads.insert(name.lower()).second)

@@ -222,15 +222,13 @@ void LinkerDriver::parsePDBPageSize(StringRef s) {
   ctx.config.pdbPageSize = v;
 }
 
-static Configuration::SectionAttributes
-parseSectionAttributes(COFFLinkerContext &ctx, StringRef s) {
+static void parseSectionAttributes(COFFLinkerContext &ctx, StringRef s,
+                                   uint32_t &explicitSet,
+                                   uint32_t &explicitClear) {
   const uint32_t rwx = IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE |
                        IMAGE_SCN_MEM_EXECUTE;
-  Configuration::SectionAttributes ret;
-  // Omitted D/S attributes are disabled. K/P use inverse PE flags, so their
-  // omitted state is represented by clearing those flags as well.
-  ret.clear = IMAGE_SCN_MEM_DISCARDABLE | IMAGE_SCN_MEM_NOT_CACHED |
-              IMAGE_SCN_MEM_NOT_PAGED | IMAGE_SCN_MEM_SHARED;
+  explicitSet = 0;
+  explicitClear = 0;
 
   bool hasRWX = false;
   std::string attrs = s.lower();
@@ -238,7 +236,7 @@ parseSectionAttributes(COFFLinkerContext &ctx, StringRef s) {
     bool negated = attrs[i] == '!';
     if (negated && (++i == attrs.size() || attrs[i] == '!')) {
       Fatal(ctx) << "/section: invalid argument: " << s;
-      return ret;
+      return;
     }
 
     uint32_t mask;
@@ -276,24 +274,22 @@ parseSectionAttributes(COFFLinkerContext &ctx, StringRef s) {
       break;
     default:
       Fatal(ctx) << "/section: invalid argument: " << s;
-      return ret;
+      return;
     }
 
     if (enable) {
-      ret.set |= mask;
-      ret.clear &= ~mask;
+      explicitSet |= mask;
+      explicitClear &= ~mask;
     } else {
-      ret.clear |= mask;
-      ret.set &= ~mask;
+      explicitClear |= mask;
+      explicitSet &= ~mask;
     }
   }
 
   // Specifying any R/W/E attribute opts into replacing that group. Otherwise
-  // link.exe preserves the input section's existing R/W/E permissions.
+  // link.exe preserves the section's existing R/W/E permissions.
   if (hasRWX)
-    ret.clear |= rwx & ~ret.set;
-  ret.hasAttrs = true;
-  return ret;
+    explicitClear |= rwx & ~explicitSet;
 }
 
 // Parses /section option argument: name,[attrs][,ALIGN=#].
@@ -310,11 +306,19 @@ void LinkerDriver::parseSection(StringRef s) {
     Fatal(ctx) << "/section: invalid argument: " << s;
   auto &secAttr = ctx.config.section[name];
   if (!attrs.empty()) {
-    Configuration::SectionAttributes parsed =
-        parseSectionAttributes(ctx, attrs);
-    secAttr.set = parsed.set;
-    secAttr.clear = parsed.clear;
-    secAttr.hasAttrs = true;
+    uint32_t explicitSet = 0, explicitClear = 0;
+    parseSectionAttributes(ctx, attrs, explicitSet, explicitClear);
+    if (!secAttr.hasAttrs) {
+      // On the first /section: attribute specification for a section, omitted
+      // D/S attributes are disabled and omitted K/P clear the inverse PE flags.
+      // Subsequent /section: flags for the same section accumulate.
+      secAttr.clear = IMAGE_SCN_MEM_DISCARDABLE | IMAGE_SCN_MEM_NOT_CACHED |
+                      IMAGE_SCN_MEM_NOT_PAGED | IMAGE_SCN_MEM_SHARED;
+      secAttr.set = 0;
+      secAttr.hasAttrs = true;
+    }
+    secAttr.set = (secAttr.set & ~explicitClear) | explicitSet;
+    secAttr.clear = (secAttr.clear & ~explicitSet) | explicitClear;
   }
   if (!alignPart.empty()) {
     if (alignPart.contains(',') ||
