@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <set>
 
 using namespace llvm;
 using namespace llvm::midl;
@@ -67,6 +68,23 @@ enum VarType : uint16_t {
   VT_LPWSTR = 31,
 };
 
+// OLE Automation VARKIND values.
+enum VarKind : uint16_t {
+  VAR_PERINSTANCE = 0,
+  VAR_STATIC = 1,
+  VAR_CONST = 2,
+  VAR_DISPATCH = 3,
+};
+
+// OLE Automation FUNCKIND values.
+enum FuncKind : uint32_t {
+  FUNC_VIRTUAL = 0,
+  FUNC_PUREVIRTUAL = 1,
+  FUNC_NONVIRTUAL = 2,
+  FUNC_STATIC = 3,
+  FUNC_DISPATCH = 4,
+};
+
 static void putU16(std::vector<uint8_t> &Out, uint16_t V) {
   uint8_t B[2];
   write16le(B, V);
@@ -100,12 +118,23 @@ static uint32_t computeGuidBucket(const std::array<uint8_t, 16> &G) {
   return Sum % 32u;
 }
 
+static uint32_t countVtblSlots(const InterfaceDecl &Itf) {
+  uint32_t C = 0;
+  for (const auto &M : Itf.Methods)
+    if (!M.Attrs.has("call_as"))
+      ++C;
+  return C;
+}
+
 class MsftV2Builder {
 public:
-  MsftV2Builder(const MIDLUnit &Unit, const LibraryDecl &Lib, TargetEnv Env)
-      : Unit(Unit), Lib(Lib), Env(Env) {
+  MsftV2Builder(const MIDLUnit &Unit, const LibraryDecl &Lib,
+                const MidlOptions &Opts)
+      : Unit(Unit), Lib(Lib), Env(Opts.Env), PackAlign(Opts.PackAlign) {
     PtrSize = getPointerSize(Env);
     IsWin64 = (PtrSize == 8);
+    if (PackAlign == 0)
+      PackAlign = 8;
     GuidHashBuckets.assign(32, -1);
     NameHashBuckets.assign(128, -1);
   }
@@ -120,7 +149,7 @@ public:
     if (auto HS = Lib.Attrs.getFirstArg("helpstring"))
       HelpStrOff = addString(*HS);
 
-    // 2. Register imported libraries (e.g. stdole2.tlb) & IUnknown/IDispatch.
+    // 2. Register imported libraries (stdole2.tlb) & IUnknown/IDispatch.
     uint32_t StdOleFileOff = 0xFFFFFFFFu;
     uint32_t IUnknownImpOff = 0xFFFFFFFFu;
     uint32_t IDispatchImpOff = 0xFFFFFFFFu;
@@ -129,14 +158,16 @@ public:
       Guid StdOleGuid =
           Guid::parse("00020430-0000-0000-c000-000000000046").value();
       StdOleFileOff = addImportFile("stdole2.tlb", StdOleGuid, 2, 0);
-      Guid IUnkGuid =
-          Guid::parse("00000000-0000-0000-c000-000000000046").value();
       Guid IDispGuid =
           Guid::parse("00020400-0000-0000-c000-000000000046").value();
+      Guid IUnkGuid =
+          Guid::parse("00000000-0000-0000-c000-000000000046").value();
+      // MSFT v2 imports IDispatch with TKIND_INTERFACE so both dual interfaces
+      // and pure dispinterfaces can resolve GetRefTypeInfo cleanly.
+      IDispatchImpOff =
+          addImportInfo(StdOleFileOff, TKIND_INTERFACE, IDispGuid);
       IUnknownImpOff =
           addImportInfo(StdOleFileOff, TKIND_INTERFACE, IUnkGuid);
-      IDispatchImpOff =
-          addImportInfo(StdOleFileOff, TKIND_DISPATCH, IDispGuid);
     }
 
     // 3. Collect all TypeInfos to include in this library.
@@ -153,28 +184,39 @@ public:
     std::vector<PendingTI> Items;
 
     auto addUnique = [&](PendingTI Item) {
-      if (TypeInfoIndex.count(Item.Name))
+      if (Item.Name.empty() || TypeInfoIndex.count(Item.Name))
         return;
       uint32_t Idx = static_cast<uint32_t>(Items.size());
       TypeInfoIndex[Item.Name] = Idx;
       Items.push_back(std::move(Item));
     };
 
-    // Include top-level types referenced by library interfaces/coclasses plus
+    auto kindForInterface = [](const InterfaceDecl &I) -> TKind {
+      // In MSFT v2, both pure dispinterfaces and [dual] interfaces are stored
+      // with TKIND_DISPATCH (with bit 4 set in typekind word for [dual]).
+      if (I.IsDispInterface || I.Attrs.has("dual"))
+        return TKIND_DISPATCH;
+      return TKIND_INTERFACE;
+    };
+
+    // Include non-imported top-level types referenced by library plus
     // library-local declarations.
     for (const auto &E : Unit.Enums)
-      addUnique({TKIND_ENUM, E.effectiveName(), &E, nullptr, nullptr, nullptr,
-                 nullptr, nullptr});
+      if (!E.IsImported)
+        addUnique({TKIND_ENUM, E.effectiveName(), &E, nullptr, nullptr, nullptr,
+                   nullptr, nullptr});
     for (const auto &S : Unit.Structs)
-      addUnique({S.IsUnion ? TKIND_UNION : TKIND_RECORD, S.effectiveName(),
-                 nullptr, &S, nullptr, nullptr, nullptr, nullptr});
+      if (!S.IsImported)
+        addUnique({S.IsUnion ? TKIND_UNION : TKIND_RECORD, S.effectiveName(),
+                   nullptr, &S, nullptr, nullptr, nullptr, nullptr});
     for (const auto &TD : Unit.Typedefs)
-      addUnique({TKIND_ALIAS, TD.Name, nullptr, nullptr, &TD, nullptr, nullptr,
-                 nullptr});
+      if (!TD.IsImported)
+        addUnique({TKIND_ALIAS, TD.Name, nullptr, nullptr, &TD, nullptr, nullptr,
+                   nullptr});
     for (const auto &I : Unit.Interfaces)
-      if (!I.IsForwardDecl && I.isObjectInterface())
-        addUnique({I.IsDispInterface ? TKIND_DISPATCH : TKIND_INTERFACE, I.Name,
-                   nullptr, nullptr, nullptr, &I, nullptr, nullptr});
+      if (!I.IsImported && !I.IsForwardDecl && I.isObjectInterface())
+        addUnique({kindForInterface(I), I.Name, nullptr, nullptr, nullptr, &I,
+                   nullptr, nullptr});
 
     for (const auto &E : Lib.Enums)
       addUnique({TKIND_ENUM, E.effectiveName(), &E, nullptr, nullptr, nullptr,
@@ -187,8 +229,8 @@ public:
                  nullptr});
     for (const auto &I : Lib.Interfaces)
       if (!I.IsForwardDecl)
-        addUnique({I.IsDispInterface ? TKIND_DISPATCH : TKIND_INTERFACE, I.Name,
-                   nullptr, nullptr, nullptr, &I, nullptr, nullptr});
+        addUnique({kindForInterface(I), I.Name, nullptr, nullptr, nullptr, &I,
+                   nullptr, nullptr});
     for (const auto &CC : Lib.CoClasses)
       addUnique({TKIND_COCLASS, CC.Name, nullptr, nullptr, nullptr, nullptr,
                  &CC, nullptr});
@@ -218,83 +260,143 @@ public:
       uint16_t CImplTypes = 0;
       uint32_t DataType1 = 0xFFFFFFFFu;
       uint32_t DataType2 = 0;
+      uint32_t TypeAlign = PtrSize;
+      bool IsDual = false;
 
       if (Item.Enum) {
         if (auto G = Item.Enum->Attrs.getUuid())
           GuidOff = addGuid(*G, static_cast<int32_t>(HRefType));
         SizeInst = 4;
+        TypeAlign = 4;
         CVars = static_cast<uint16_t>(Item.Enum->Values.size());
-        BuiltTIs[Idx].MemberBlob = buildEnumMembers(*Item.Enum);
+        if (CVars > 0)
+          BuiltTIs[Idx].MemberBlob = buildEnumMembers(*Item.Enum);
       } else if (Item.Struct) {
         if (auto G = Item.Struct->Attrs.getUuid())
           GuidOff = addGuid(*G, static_cast<int32_t>(HRefType));
         CVars = static_cast<uint16_t>(Item.Struct->Fields.size());
-        SizeInst = static_cast<uint32_t>(
-            std::max<size_t>(4, Item.Struct->Fields.size() * 4));
-        BuiltTIs[Idx].MemberBlob = buildStructMembers(*Item.Struct);
+        uint32_t ComputedSize = 4;
+        uint32_t ComputedAlign = 4;
+        if (CVars > 0)
+          BuiltTIs[Idx].MemberBlob =
+              buildStructMembers(*Item.Struct, ComputedSize, ComputedAlign);
+        SizeInst = ComputedSize;
+        TypeAlign = ComputedAlign;
       } else if (Item.Typedef) {
-        SizeInst = 4;
+        auto [Sz, Al] = computeTypeSizeAndAlign(Item.Typedef->Underlying);
+        SizeInst = Sz;
+        TypeAlign = Al;
         DataType1 = encodeType(Item.Typedef->Underlying);
       } else if (Item.Itf) {
         const auto &Itf = *Item.Itf;
+        IsDual = Itf.Attrs.has("dual") && !Itf.IsDispInterface;
         if (auto G = Itf.Attrs.getUuid())
           GuidOff = addGuid(*G, static_cast<int32_t>(HRefType));
         if (auto HS = Itf.Attrs.getFirstArg("helpstring"))
           HelpOff = addString(*HS);
-        if (Itf.Attrs.has("dual"))
-          TypeFlags |= 0x0040; // TYPEFLAG_FDUAL
+        if (IsDual) {
+          TypeFlags |= 0x0040u; // TYPEFLAG_FDUAL
+          TypeFlags |= 0x1000u; // TYPEFLAG_FDISPATCHABLE
+        }
+        if (Itf.IsDispInterface)
+          TypeFlags |= 0x1000u; // TYPEFLAG_FDISPATCHABLE
         if (Itf.Attrs.has("oleautomation"))
-          TypeFlags |= 0x1000; // TYPEFLAG_FOLEAUTOMATION
+          TypeFlags |= 0x0100u; // TYPEFLAG_FOLEAUTOMATION
         if (Itf.Attrs.has("hidden"))
-          TypeFlags |= 0x0010;
+          TypeFlags |= 0x0010u; // TYPEFLAG_FHIDDEN
         if (Itf.Attrs.has("nonextensible"))
-          TypeFlags |= 0x0080;
+          TypeFlags |= 0x0080u; // TYPEFLAG_FNONEXTENSIBLE
 
-        uint32_t BaseSlots = 3;
-        if (Itf.BaseName == "IDispatch" || Itf.IsDispInterface) {
-          BaseSlots = 7;
-          if (IDispatchImpOff != 0xFFFFFFFFu) {
-            DataType1 = IDispatchImpOff | 1u; // Imported reference
+        if (Itf.IsDispInterface) {
+          // Pure dispinterface: inherits IDispatch via Header.IDispatchImpOff.
+          TypeAlign = 4;
+          CImplTypes = 1;
+          SizeVft = static_cast<uint16_t>(PtrSize);
+          DataType1 = 0xFFFFFFFFu;
+          DataType2 = 0;
+
+          // If this dispinterface wraps an interface (`dispinterface D {
+          // interface IBase; };`), pull methods from the wrapped interface.
+          const InterfaceDecl *Wrapped = nullptr;
+          if (Itf.Methods.empty() && Itf.DispProperties.empty() &&
+              !Itf.BaseName.empty())
+            Wrapped = Unit.findInterface(Itf.BaseName);
+
+          const auto &Methods = Wrapped ? Wrapped->Methods : Itf.Methods;
+          const auto &Props = Itf.DispProperties;
+          CFuncs = static_cast<uint16_t>(Methods.size());
+          CVars = static_cast<uint16_t>(Props.size());
+          if (CFuncs > 0 || CVars > 0)
+            BuiltTIs[Idx].MemberBlob = buildDispInterfaceMembers(Methods, Props);
+        } else {
+          // Classic COM interface or [dual] interface.
+          auto [BaseSlots, InheritDepth] =
+              computeBaseInfo(Itf.BaseName.empty() ? "IUnknown" : Itf.BaseName);
+          if (Itf.BaseName == "IDispatch") {
+            if (IDispatchImpOff != 0xFFFFFFFFu) {
+              DataType1 = IDispatchImpOff | 1u;
+              CImplTypes = 1;
+            }
+          } else if (Itf.BaseName == "IUnknown" || Itf.BaseName.empty()) {
+            if (IUnknownImpOff != 0xFFFFFFFFu) {
+              DataType1 = IUnknownImpOff | 1u;
+              CImplTypes = 1;
+            }
+          } else if (auto It = TypeInfoIndex.find(Itf.BaseName);
+                     It != TypeInfoIndex.end()) {
+            DataType1 = It->second * 0x64u;
             CImplTypes = 1;
-          }
-        } else if (Itf.BaseName == "IUnknown" || Itf.BaseName.empty()) {
-          BaseSlots = 3;
-          if (IUnknownImpOff != 0xFFFFFFFFu) {
+          } else if (IUnknownImpOff != 0xFFFFFFFFu) {
             DataType1 = IUnknownImpOff | 1u;
             CImplTypes = 1;
           }
-        } else if (auto It = TypeInfoIndex.find(Itf.BaseName);
-                   It != TypeInfoIndex.end()) {
-          DataType1 = It->second * 0x64u;
-          CImplTypes = 1;
-        }
 
-        CFuncs = static_cast<uint16_t>(Itf.Methods.size());
-        CVars = static_cast<uint16_t>(Itf.DispProperties.size());
-        SizeVft = static_cast<uint16_t>((BaseSlots + CFuncs) * PtrSize);
-        BuiltTIs[Idx].MemberBlob =
-            buildInterfaceMembers(Itf, BaseSlots * PtrSize);
+          DataType2 = (BaseSlots << 16) | (InheritDepth & 0xFFFFu);
+          // Only non-[call_as] methods appear in the vtable / typelib.
+          std::vector<const MethodDecl *> VisibleMethods;
+          for (const auto &M : Itf.Methods)
+            if (!M.Attrs.has("call_as"))
+              VisibleMethods.push_back(&M);
+
+          CFuncs = static_cast<uint16_t>(VisibleMethods.size());
+          CVars = 0;
+          SizeVft = static_cast<uint16_t>((BaseSlots + CFuncs) * PtrSize);
+          if (CFuncs > 0)
+            BuiltTIs[Idx].MemberBlob =
+                buildInterfaceMembers(VisibleMethods, BaseSlots * PtrSize);
+        }
       } else if (Item.CoClass) {
         const auto &CC = *Item.CoClass;
         if (auto G = CC.Attrs.getUuid())
           GuidOff = addGuid(*G, static_cast<int32_t>(HRefType));
         if (auto HS = CC.Attrs.getFirstArg("helpstring"))
           HelpOff = addString(*HS);
-        TypeFlags |= 0x0002; // TYPEFLAG_FCANCREATE
+        if (!CC.Attrs.has("noncreatable"))
+          TypeFlags |= 0x0002u; // TYPEFLAG_FCANCREATE
         CImplTypes = static_cast<uint16_t>(CC.Interfaces.size());
-        if (!CC.Interfaces.empty()) {
+        if (!CC.Interfaces.empty())
           DataType1 = addCoClassRefs(CC);
-        }
       } else if (Item.Mod) {
-        CFuncs = static_cast<uint16_t>(Item.Mod->Functions.size());
-        CVars = static_cast<uint16_t>(Item.Mod->Constants.size());
+        const auto &Mod = *Item.Mod;
+        TypeAlign = 1;
+        SizeInst = 2;
+        if (auto DllName = Mod.Attrs.getFirstArg("dllname"))
+          DataType1 = addString(*DllName);
+        if (auto HS = Mod.Attrs.getFirstArg("helpstring"))
+          HelpOff = addString(*HS);
+        CFuncs = static_cast<uint16_t>(Mod.Functions.size());
+        CVars = static_cast<uint16_t>(Mod.Constants.size());
+        if (CFuncs > 0 || CVars > 0)
+          BuiltTIs[Idx].MemberBlob = buildModuleMembers(Mod);
       }
 
       // Fill MSFT_TypeInfoBase (25 x uint32 = 0x64 bytes)
-      // Word 0: typekind | (align << 11) | ...
-      uint32_t AlignLog = (PtrSize == 8 ? 3u : 2u);
-      W[0] = static_cast<uint32_t>(Item.Kind) | (AlignLog << 11) |
-             (Item.Kind == TKIND_INTERFACE ? 0x0100u : 0u);
+      // Word 0: (Idx << 16) | (align << 11) | (align << 6) | 0x20 |
+      //         (IsDual ? 0x10 : 0) | typekind
+      uint32_t ClampedAlign = std::min<uint32_t>(TypeAlign, 16u);
+      W[0] = (Idx << 16) | (ClampedAlign << 11) | (ClampedAlign << 6) |
+             0x0020u | (IsDual ? 0x0010u : 0u) |
+             static_cast<uint32_t>(Item.Kind);
       W[1] = 0; // memoffset (patched after layout)
       W[2] = 0; // res2
       W[3] = 0; // res3
@@ -343,7 +445,6 @@ public:
     uint32_t SegDirSize = 15u * 16u;
     uint32_t CurOff = HeaderSize + TiOffArraySize + SegDirSize;
 
-    // Placeholder TypeInfoTable size
     uint32_t TiTabSize = NTI * 0x64u;
 
     struct SegInfo {
@@ -374,6 +475,7 @@ public:
     placeSeg(8, &StringTab);         // Seg 8: StringTable
     placeSeg(9, &TypeDescTab);       // Seg 9: TypeDesc
     placeSeg(10, &ArrayDescTab);     // Seg 10: ArrayDesc
+    placeSeg(11, &CustDataTab);      // Seg 11: CustData
 
     // Place member blobs and patch each TypeInfo's memoffset (Word 1).
     uint32_t MemberBaseOff = CurOff;
@@ -401,8 +503,9 @@ public:
     // Header (0x54 bytes)
     auto [LibMaj, LibMin] = Lib.Attrs.getVersion();
     uint32_t SysKind = IsWin64 ? 3u : 1u; // SYS_WIN64=3, SYS_WIN32=1
-    (void)Env;
     uint32_t VarFlags = SysKind | 0x40u;
+    uint32_t HeaderIDisp =
+        (IDispatchImpOff != 0xFFFFFFFFu) ? (IDispatchImpOff | 1u) : 0xFFFFFFFFu;
 
     putU32(Out, 0x5446534Du); // "MSFT"
     putU32(Out, 0x00010002u); // format version 2.1
@@ -424,7 +527,7 @@ public:
     putU32(Out, 0xFFFFFFFFu); // CustomDataOffset
     putU32(Out, 0x20u);       // GuidHash bucket count
     putU32(Out, 0x80u);       // NameHash bucket count
-    putU32(Out, IDispatchImpOff);
+    putU32(Out, HeaderIDisp); // IDispatch HRefType (ImpInfoOff | 1)
     putU32(Out, ImpInfoCount);
 
     // TypeInfo offset table
@@ -440,7 +543,7 @@ public:
     }
 
     // Emit placed segments in offset order.
-    int PlaceOrder[] = {0, 4, 5, 3, 1, 2, 6, 7, 8, 9, 10};
+    int PlaceOrder[] = {0, 4, 5, 3, 1, 2, 6, 7, 8, 9, 10, 11};
     for (int S : PlaceOrder) {
       if (Segs[S].Length > 0 && Segs[S].Data)
         Out.insert(Out.end(), Segs[S].Data->begin(), Segs[S].Data->end());
@@ -457,6 +560,7 @@ private:
   const MIDLUnit &Unit;
   const LibraryDecl &Lib;
   TargetEnv Env;
+  uint32_t PackAlign = 8;
   uint32_t PtrSize = 8;
   bool IsWin64 = true;
 
@@ -471,6 +575,7 @@ private:
   std::vector<uint8_t> StringTab;
   std::vector<uint8_t> TypeDescTab;
   std::vector<uint8_t> ArrayDescTab;
+  std::vector<uint8_t> CustDataTab;
   std::vector<uint8_t> ImpInfoTab;
   uint32_t ImpInfoCount = 0;
   std::vector<uint8_t> ImpFilesTab;
@@ -526,10 +631,39 @@ private:
     return Off;
   }
 
+  uint32_t addCustDataI4(int32_t Val) {
+    uint32_t Off = static_cast<uint32_t>(CustDataTab.size());
+    putU16(CustDataTab, VT_I4);
+    putU32(CustDataTab, static_cast<uint32_t>(Val));
+    while (CustDataTab.size() % 4 != 0)
+      CustDataTab.push_back('W');
+    return Off;
+  }
+
+  uint32_t addCustDataBstr(StringRef S) {
+    uint32_t Off = static_cast<uint32_t>(CustDataTab.size());
+    putU16(CustDataTab, VT_BSTR);
+    putU32(CustDataTab, static_cast<uint32_t>(S.size()));
+    CustDataTab.insert(CustDataTab.end(), S.bytes_begin(), S.bytes_end());
+    while (CustDataTab.size() % 4 != 0)
+      CustDataTab.push_back('W');
+    return Off;
+  }
+
+  uint32_t encodeConstI4(int64_t Val) {
+    // MSFT v2 inline constant encoding: bit 31 = 1, bits 26..30 = VT,
+    // bits 0..25 = 26-bit unsigned integer value. Negative or large values
+    // must be stored out-of-line in Segment 11 (CustData).
+    if (Val >= 0 && Val <= 0x03FFFFFFLL)
+      return 0x80000000u | (static_cast<uint32_t>(VT_I4) << 26) |
+             static_cast<uint32_t>(Val);
+    return addCustDataI4(static_cast<int32_t>(Val));
+  }
+
   uint32_t addImportFile(StringRef Filename, const Guid &G, uint16_t Maj,
                          uint16_t Min) {
     uint32_t Off = static_cast<uint32_t>(ImpFilesTab.size());
-    uint32_t GuidOff = addGuid(G, -1);
+    uint32_t GuidOff = addGuid(G, static_cast<int32_t>(Off | 2u));
     putU32(ImpFilesTab, GuidOff);
     putU32(ImpFilesTab, 0); // lcid
     putU16(ImpFilesTab, Maj);
@@ -545,8 +679,8 @@ private:
 
   uint32_t addImportInfo(uint32_t ImpFileOff, TKind Kind, const Guid &G) {
     uint32_t Off = static_cast<uint32_t>(ImpInfoTab.size());
-    uint32_t GuidOff = addGuid(G, -1);
-    putU16(ImpInfoTab, 1); // count / flags
+    uint32_t GuidOff = addGuid(G, static_cast<int32_t>(Off | 1u));
+    putU16(ImpInfoTab, 0);      // count
     ImpInfoTab.push_back(0x01); // flags: guid-based import
     ImpInfoTab.push_back(static_cast<uint8_t>(Kind));
     putU32(ImpInfoTab, ImpFileOff);
@@ -561,6 +695,117 @@ private:
     putU16(TypeDescTab, 0x7FFE);
     putU32(TypeDescTab, Payload);
     return Off;
+  }
+
+  std::pair<uint32_t, uint32_t> computeBaseInfo(StringRef BaseName) const {
+    std::set<std::string> Visited;
+    uint32_t Slots = 0;
+    uint32_t Depth = 0;
+    std::string Cur = BaseName.str();
+    while (!Cur.empty() && Visited.insert(Cur).second) {
+      if (Cur == "IUnknown") {
+        Slots += 3;
+        Depth += 1;
+        return {Slots, Depth};
+      }
+      if (Cur == "IDispatch") {
+        Slots += 7;
+        Depth += 2;
+        return {Slots, Depth};
+      }
+      if (const InterfaceDecl *Parent = Unit.findInterface(Cur)) {
+        Slots += countVtblSlots(*Parent);
+        Depth += 1;
+        Cur = Parent->BaseName.empty() ? "IUnknown" : Parent->BaseName;
+      } else {
+        Slots += 3;
+        Depth += 1;
+        return {Slots, Depth};
+      }
+    }
+    return {3, 1};
+  }
+
+  std::pair<uint32_t, uint32_t>
+  computeTypeSizeAndAlign(const TypeRef &T,
+                          std::set<std::string> *Visited = nullptr) const {
+    if (T.PointerDepth > 0 || T.IsSafeArray)
+      return {PtrSize, PtrSize};
+    StringRef B = T.BaseName;
+    if (B == "char" || B == "CHAR" || B == "small" || B == "byte" ||
+        B == "BYTE" || B == "boolean")
+      return {1, 1};
+    if (B == "short" || B == "SHORT" || B == "USHORT" || B == "WORD" ||
+        B == "INT16" || B == "UINT16" || B == "VARIANT_BOOL" ||
+        B == "wchar_t" || B == "WCHAR" || B == "OLECHAR")
+      return {2, 2};
+    if (B == "long" || B == "LONG" || B == "ULONG" || B == "DWORD" ||
+        B == "int" || B == "UINT" || B == "INT32" || B == "UINT32" ||
+        B == "float" || B == "FLOAT" || B == "HRESULT" || B == "SCODE")
+      return {4, 4};
+    if (B == "double" || B == "DOUBLE" || B == "hyper" || B == "__int64" ||
+        B == "long long" || B == "INT64" || B == "UINT64" || B == "CY" ||
+        B == "DATE")
+      return {8, 8};
+    if (B == "BSTR" || B == "LPSTR" || B == "LPCSTR" || B == "LPWSTR" ||
+        B == "LPCWSTR" || B == "IUnknown" || B == "IDispatch" || B == "HWND" ||
+        B == "HANDLE" || B == "HINSTANCE" || B == "PVOID" || B == "LPVOID")
+      return {PtrSize, PtrSize};
+    if (B == "VARIANT")
+      return {IsWin64 ? 24u : 16u, PtrSize};
+    if (B == "GUID" || B == "IID" || B == "CLSID")
+      return {16, 4};
+
+    // Check user-defined enums, typedefs, structs in Unit & Lib.
+    std::set<std::string> LocalVisited;
+    if (!Visited)
+      Visited = &LocalVisited;
+    if (!Visited->insert(B.str()).second)
+      return {4, 4};
+
+    for (const auto &E : Unit.Enums)
+      if (E.effectiveName() == B || E.Name == B)
+        return {4, 4};
+    for (const auto &E : Lib.Enums)
+      if (E.effectiveName() == B || E.Name == B)
+        return {4, 4};
+    for (const auto &TD : Unit.Typedefs)
+      if (TD.Name == B)
+        return computeTypeSizeAndAlign(TD.Underlying, Visited);
+    for (const auto &TD : Lib.Typedefs)
+      if (TD.Name == B)
+        return computeTypeSizeAndAlign(TD.Underlying, Visited);
+
+    auto measureStruct = [&](const StructDecl &SD) -> std::pair<uint32_t, uint32_t> {
+      uint32_t Off = 0;
+      uint32_t MaxAlign = 1;
+      uint32_t MaxSize = 0;
+      for (const auto &F : SD.Fields) {
+        auto [FSz, FAl] = computeTypeSizeAndAlign(F.Type, Visited);
+        FAl = std::min(FAl, PackAlign);
+        if (FAl == 0)
+          FAl = 1;
+        MaxAlign = std::max(MaxAlign, FAl);
+        if (SD.IsUnion) {
+          MaxSize = std::max(MaxSize, FSz);
+        } else {
+          Off = static_cast<uint32_t>(alignTo(Off, FAl));
+          Off += FSz;
+        }
+      }
+      uint32_t Total = SD.IsUnion ? MaxSize : Off;
+      Total = static_cast<uint32_t>(alignTo(std::max<uint32_t>(Total, 1u), MaxAlign));
+      return {Total, MaxAlign};
+    };
+
+    for (const auto &S : Unit.Structs)
+      if (S.effectiveName() == B || S.Name == B)
+        return measureStruct(S);
+    for (const auto &S : Lib.Structs)
+      if (S.effectiveName() == B || S.Name == B)
+        return measureStruct(S);
+
+    return {4, 4};
   }
 
   uint32_t encodeBaseType(const TypeRef &T) {
@@ -599,7 +844,7 @@ private:
       return builtin(VT_R4);
     if (B == "double" || B == "DOUBLE")
       return builtin(VT_R8);
-    if (B == "hyper" || B == "__int64" || B == "INT64")
+    if (B == "hyper" || B == "__int64" || B == "long long" || B == "INT64")
       return builtin(T.IsUnsigned ? VT_UI8 : VT_I8);
     if (B == "UINT64")
       return builtin(VT_UI8);
@@ -615,8 +860,23 @@ private:
   }
 
   uint32_t encodeType(const TypeRef &T) {
+    if (T.IsSafeArray && !T.GenericArgs.empty()) {
+      uint32_t Elem = encodeType(T.GenericArgs[0]);
+      uint32_t SA = addTypeDesc(VT_SAFEARRAY, Elem);
+      for (int I = 0; I < T.PointerDepth; ++I)
+        SA = addTypeDesc(VT_PTR, SA);
+      return SA;
+    }
+
     uint32_t Inner = encodeBaseType(T);
-    for (int I = 0; I < T.PointerDepth; ++I)
+    int EffectivePtrs = T.PointerDepth;
+    // VT_UNKNOWN and VT_DISPATCH already represent single-indirection
+    // interface pointers (IUnknown* / IDispatch*) in OLE Automation.
+    if ((T.BaseName == "IUnknown" || T.BaseName == "IDispatch") &&
+        EffectivePtrs > 0)
+      --EffectivePtrs;
+
+    for (int I = 0; I < EffectivePtrs; ++I)
       Inner = addTypeDesc(VT_PTR, Inner);
     return Inner;
   }
@@ -648,11 +908,34 @@ private:
     return FirstOff;
   }
 
+  static void appendVarRecord(std::vector<uint8_t> &Records, uint16_t VarIdx,
+                              uint32_t DataType, uint32_t VarFlags,
+                              uint16_t VKind, uint16_t CbSizeVarDesc,
+                              uint32_t OffsValue) {
+    // MSFT_VarRecord (20 bytes):
+    // +0:  uint16 recSize (20), uint16 varIndex
+    // +4:  uint32 dataType
+    // +8:  uint32 varFlags
+    // +12: uint16 varKind, uint16 cbSizeVARDESC
+    // +16: uint32 offsValue (oInst or inline/CustData constant)
+    putU16(Records, 20);
+    putU16(Records, VarIdx);
+    putU32(Records, DataType);
+    putU32(Records, VarFlags);
+    putU16(Records, VKind);
+    putU16(Records, CbSizeVarDesc);
+    putU32(Records, OffsValue);
+  }
+
   std::vector<uint8_t> buildEnumMembers(const EnumDecl &ED) {
     std::vector<uint8_t> Records;
     std::vector<uint32_t> MemberIds;
     std::vector<uint32_t> NameOffs;
     std::vector<uint32_t> RecOffs;
+
+    // Enum constants use VT_INT (0x16) / VT_I4 (0x03): 0x80030016.
+    const uint32_t EnumDT = 0x80000000u | (static_cast<uint32_t>(VT_I4) << 16) |
+                            static_cast<uint32_t>(VT_INT);
 
     for (size_t I = 0; I < ED.Values.size(); ++I) {
       const auto &V = ED.Values[I];
@@ -660,112 +943,284 @@ private:
       MemberIds.push_back(0x40000000u + static_cast<uint32_t>(I));
       NameOffs.push_back(addName(V.Name, -1));
 
-      // MSFT_VarRecord (20 bytes)
-      putU16(Records, 20);
-      putU16(Records, static_cast<uint16_t>(I));
-      putU32(Records, 0x80000000u | (static_cast<uint32_t>(VT_I4) << 16) |
-                          static_cast<uint32_t>(VT_I4));
-      putU32(Records, 0); // varFlags
-      putU32(Records, 0x80000000u | (static_cast<uint32_t>(V.Value) & 0x3FFFFFFFu));
-      putU16(Records, 2); // VAR_CONST
-      putU16(Records, 0);
+      appendVarRecord(Records, static_cast<uint16_t>(I), EnumDT, /*Flags=*/0,
+                      VAR_CONST, /*cbSizeVARDESC=*/0x0034,
+                      encodeConstI4(V.Value));
     }
 
     return finalizeMemberBlob(Records, MemberIds, NameOffs, RecOffs);
   }
 
-  std::vector<uint8_t> buildStructMembers(const StructDecl &SD) {
+  std::vector<uint8_t> buildStructMembers(const StructDecl &SD,
+                                          uint32_t &OutSizeInst,
+                                          uint32_t &OutAlign) {
     std::vector<uint8_t> Records;
     std::vector<uint32_t> MemberIds;
     std::vector<uint32_t> NameOffs;
     std::vector<uint32_t> RecOffs;
 
-    uint32_t FieldOff = 0;
+    uint32_t CurOff = 0;
+    uint32_t MaxAlign = 1;
+    uint32_t MaxSize = 0;
+
     for (size_t I = 0; I < SD.Fields.size(); ++I) {
       const auto &F = SD.Fields[I];
+      auto [FSz, FAl] = computeTypeSizeAndAlign(F.Type);
+      FAl = std::min(FAl, PackAlign);
+      if (FAl == 0)
+        FAl = 1;
+      MaxAlign = std::max(MaxAlign, FAl);
+
+      uint32_t FieldOff = 0;
+      if (SD.IsUnion) {
+        FieldOff = 0;
+        MaxSize = std::max(MaxSize, FSz);
+      } else {
+        CurOff = static_cast<uint32_t>(alignTo(CurOff, FAl));
+        FieldOff = CurOff;
+        CurOff += FSz;
+      }
+
       RecOffs.push_back(static_cast<uint32_t>(Records.size()));
       MemberIds.push_back(0x40000000u + static_cast<uint32_t>(I));
-      NameOffs.push_back(addName(F.Name, -1));
+      NameOffs.push_back(addName(F.Name.empty() ? ("field" + std::to_string(I))
+                                                : F.Name,
+                                 -1));
 
-      putU16(Records, 20);
-      putU16(Records, 0x0014);
-      putU32(Records, encodeType(F.Type));
-      putU32(Records, 0);
-      putU32(Records, FieldOff);
-      putU16(Records, 0); // VAR_PERINSTANCE
-      putU16(Records, 0);
-      FieldOff += (F.Type.PointerDepth > 0 ? PtrSize : 4u);
+      appendVarRecord(Records, static_cast<uint16_t>(I), encodeType(F.Type),
+                      /*Flags=*/0, VAR_PERINSTANCE, /*cbSizeVARDESC=*/0x0024,
+                      FieldOff);
     }
+
+    uint32_t Total = SD.IsUnion ? MaxSize : CurOff;
+    OutSizeInst =
+        static_cast<uint32_t>(alignTo(std::max<uint32_t>(Total, 1u), MaxAlign));
+    OutAlign = MaxAlign;
 
     return finalizeMemberBlob(Records, MemberIds, NameOffs, RecOffs);
   }
 
-  std::vector<uint8_t> buildInterfaceMembers(const InterfaceDecl &Itf,
-                                             uint32_t StartOVft) {
+  void appendFuncRecord(std::vector<uint8_t> &Records,
+                        std::vector<uint32_t> &MemberIds,
+                        std::vector<uint32_t> &NameOffs,
+                        std::vector<uint32_t> &RecOffs, uint16_t FuncIdx,
+                        const MethodDecl &M, uint32_t FKind, uint16_t OVft,
+                        uint32_t DefaultDispId,
+                        std::optional<uint32_t> EntryOff = std::nullopt,
+                        bool EntryIsOrdinal = false) {
+    RecOffs.push_back(static_cast<uint32_t>(Records.size()));
+
+    uint32_t DispId = DefaultDispId;
+    if (auto IdStr = M.Attrs.getFirstArg("id")) {
+      uint64_t Parsed = 0;
+      if (!StringRef(*IdStr).getAsInteger(0, Parsed))
+        DispId = static_cast<uint32_t>(Parsed);
+    }
+    MemberIds.push_back(DispId);
+    NameOffs.push_back(addName(M.Name, -1));
+
+    // InvokeKind: FUNC=1, PROPERTYGET=2, PROPERTYPUT=4, PROPERTYPUTREF=8
+    uint32_t InvKind = 1;
+    if (M.Attrs.has("propget"))
+      InvKind = 2;
+    else if (M.Attrs.has("propput"))
+      InvKind = 4;
+    else if (M.Attrs.has("propputref"))
+      InvKind = 8;
+
+    bool HasRetval = false;
+    uint16_t NumOpt = 0;
+    for (const auto &P : M.Params) {
+      if (P.Attrs.has("retval"))
+        HasRetval = true;
+      if (P.Attrs.has("optional"))
+        ++NumOpt;
+    }
+
+    uint16_t NumParams = static_cast<uint16_t>(M.Params.size());
+    bool HasEntry = EntryOff.has_value();
+    uint16_t HeaderBytes = HasEntry ? 36 : 24;
+    uint16_t RecSize = static_cast<uint16_t>(HeaderBytes + NumParams * 12);
+
+    // FKCCIC:
+    //   bits 0..2:   funcKind (PUREVIRTUAL=1, STATIC=3, DISPATCH=4)
+    //   bits 3..6:   invokeKind (FUNC=1, GET=2, PUT=4, PUTREF=8)
+    //   bits 8..11:  callconv (CC_STDCALL=4)
+    //   bit 13:      oEntry is ordinal (0x2000)
+    //   bit 14:      has [retval] parameter (0x4000)
+    //   bits 16..31: function index
+    uint32_t FKCCIC = (FKind & 0x7u) | (InvKind << 3) | (4u << 8) |
+                      (EntryIsOrdinal ? 0x2000u : 0u) |
+                      (HasRetval ? 0x4000u : 0u) |
+                      (static_cast<uint32_t>(FuncIdx) << 16);
+
+    putU16(Records, RecSize);
+    putU16(Records, FuncIdx);
+    putU32(Records, encodeType(M.ReturnType));
+    putU32(Records, 0); // funcFlags
+    putU16(Records, OVft);
+    putU16(Records, static_cast<uint16_t>(0x34u + NumParams * 0x10u));
+    putU32(Records, FKCCIC);
+    putU16(Records, NumParams);
+    putU16(Records, NumOpt);
+
+    if (HasEntry) {
+      putU32(Records, 0);           // HelpContext
+      putU32(Records, 0xFFFFFFFFu); // oHelpString
+      putU32(Records, *EntryOff);   // oEntry (StringTab offset or ordinal)
+    }
+
+    for (size_t PI = 0; PI < M.Params.size(); ++PI) {
+      const auto &P = M.Params[PI];
+      uint32_t PFlags = 0;
+      if (P.Attrs.has("in"))
+        PFlags |= 0x01; // PARAMFLAG_FIN
+      if (P.Attrs.has("out"))
+        PFlags |= 0x02; // PARAMFLAG_FOUT
+      if (P.Attrs.has("retval"))
+        PFlags |= 0x08; // PARAMFLAG_FRETVAL
+      if (P.Attrs.has("optional"))
+        PFlags |= 0x10; // PARAMFLAG_FOPT
+      if (PFlags == 0)
+        PFlags = 0x01; // Default [in]
+
+      // For propput/propputref, MSFT v2 leaves the last value parameter name
+      // offset as 0xFFFFFFFF.
+      uint32_t PNameOff =
+          ((InvKind == 4 || InvKind == 8) && PI + 1 == M.Params.size())
+              ? 0xFFFFFFFFu
+              : addName(P.Name, -1);
+
+      putU32(Records, encodeType(P.Type));
+      putU32(Records, PNameOff);
+      putU32(Records, PFlags);
+    }
+  }
+
+  std::vector<uint8_t>
+  buildInterfaceMembers(ArrayRef<const MethodDecl *> Methods,
+                        uint32_t StartOVft) {
     std::vector<uint8_t> Records;
     std::vector<uint32_t> MemberIds;
     std::vector<uint32_t> NameOffs;
     std::vector<uint32_t> RecOffs;
 
     uint32_t CurOVft = StartOVft;
-    for (size_t I = 0; I < Itf.Methods.size(); ++I) {
-      const auto &M = Itf.Methods[I];
-      RecOffs.push_back(static_cast<uint32_t>(Records.size()));
+    for (size_t I = 0; I < Methods.size(); ++I) {
+      appendFuncRecord(Records, MemberIds, NameOffs, RecOffs,
+                       static_cast<uint16_t>(I), *Methods[I], FUNC_PUREVIRTUAL,
+                       static_cast<uint16_t>(CurOVft),
+                       0x60020000u + static_cast<uint32_t>(I));
+      CurOVft += PtrSize;
+    }
 
-      uint32_t DispId = 0x60020000u + static_cast<uint32_t>(I);
-      if (auto IdStr = M.Attrs.getFirstArg("id")) {
+    return finalizeMemberBlob(Records, MemberIds, NameOffs, RecOffs);
+  }
+
+  std::vector<uint8_t>
+  buildDispInterfaceMembers(const std::vector<MethodDecl> &Methods,
+                            const std::vector<FieldDecl> &Props) {
+    std::vector<uint8_t> Records;
+    std::vector<uint32_t> MemberIds;
+    std::vector<uint32_t> NameOffs;
+    std::vector<uint32_t> RecOffs;
+
+    for (size_t I = 0; I < Methods.size(); ++I) {
+      appendFuncRecord(Records, MemberIds, NameOffs, RecOffs,
+                       static_cast<uint16_t>(I), Methods[I], FUNC_DISPATCH,
+                       /*OVft=*/0, 0x60020000u + static_cast<uint32_t>(I));
+    }
+
+    for (size_t I = 0; I < Props.size(); ++I) {
+      const auto &P = Props[I];
+      RecOffs.push_back(static_cast<uint32_t>(Records.size()));
+      uint32_t DispId = 0x40000000u + static_cast<uint32_t>(I);
+      if (auto IdStr = P.Attrs.getFirstArg("id")) {
         uint64_t Parsed = 0;
         if (!StringRef(*IdStr).getAsInteger(0, Parsed))
           DispId = static_cast<uint32_t>(Parsed);
       }
       MemberIds.push_back(DispId);
-      NameOffs.push_back(addName(M.Name, -1));
+      NameOffs.push_back(addName(P.Name, -1));
 
-      uint16_t NumParams = static_cast<uint16_t>(M.Params.size());
-      uint16_t RecSize = static_cast<uint16_t>(24 + NumParams * 12);
+      uint32_t VarFlags = P.Attrs.has("readonly") ? 0x0001u : 0u;
+      appendVarRecord(Records, static_cast<uint16_t>(I), encodeType(P.Type),
+                      VarFlags, VAR_DISPATCH, /*cbSizeVARDESC=*/0x0024,
+                      /*OffsValue=*/0);
+    }
 
-      // InvokeKind: FUNC=1, PROPERTYGET=2, PROPERTYPUT=4, PROPERTYPUTREF=8
-      uint32_t InvKind = 1;
-      if (M.Attrs.has("propget"))
-        InvKind = 2;
-      else if (M.Attrs.has("propput"))
-        InvKind = 4;
-      else if (M.Attrs.has("propputref"))
-        InvKind = 8;
+    return finalizeMemberBlob(Records, MemberIds, NameOffs, RecOffs);
+  }
 
-      // FKCCIC: funcKind(bits 0..2)=FUNC_PUREVIRTUAL(1), invokeKind(3..6),
-      // callconv(8..11)=CC_STDCALL(4), bit 14 = has param names, bits 16..31 =
-      // 0-based function index.
-      uint32_t FKCCIC = 1u | (InvKind << 3) | (4u << 8) |
-                        (NumParams > 0 ? 0x4000u : 0u) |
-                        (static_cast<uint32_t>(I) << 16);
+  std::vector<uint8_t> buildModuleMembers(const ModuleDecl &Mod) {
+    std::vector<uint8_t> Records;
+    std::vector<uint32_t> MemberIds;
+    std::vector<uint32_t> NameOffs;
+    std::vector<uint32_t> RecOffs;
 
-      putU16(Records, RecSize);
-      putU16(Records, static_cast<uint16_t>(I));
-      putU32(Records, encodeType(M.ReturnType));
-      putU32(Records, 0);
-      putU16(Records, static_cast<uint16_t>(CurOVft));
-      putU16(Records, static_cast<uint16_t>(0x3Cu + NumParams * 0x10u));
-      putU32(Records, FKCCIC);
-      putU16(Records, NumParams);
-      putU16(Records, 0); // cParamsOpt
-
-      for (const auto &P : M.Params) {
-        uint32_t PFlags = 0;
-        if (P.Attrs.has("in"))
-          PFlags |= 0x01; // PARAMFLAG_FIN
-        if (P.Attrs.has("out"))
-          PFlags |= 0x02; // PARAMFLAG_FOUT
-        if (P.Attrs.has("retval"))
-          PFlags |= 0x08; // PARAMFLAG_FRETVAL
-        if (P.Attrs.has("optional"))
-          PFlags |= 0x10; // PARAMFLAG_FOPT
-        putU32(Records, encodeType(P.Type));
-        putU32(Records, addName(P.Name, -1));
-        putU32(Records, PFlags);
+    for (size_t I = 0; I < Mod.Functions.size(); ++I) {
+      const auto &Fn = Mod.Functions[I];
+      uint32_t EntryVal = 0xFFFFFFFFu;
+      bool IsOrd = false;
+      if (auto E = Fn.Attrs.getFirstArg("entry")) {
+        StringRef ES = StringRef(*E).trim();
+        uint64_t Ord = 0;
+        if (!ES.empty() && !ES.getAsInteger(0, Ord)) {
+          EntryVal = static_cast<uint32_t>(Ord) | 0x80000000u;
+          IsOrd = true;
+        } else {
+          if (ES.size() >= 2 && ES.front() == '"' && ES.back() == '"')
+            ES = ES.drop_front().drop_back();
+          EntryVal = addString(ES);
+        }
+      } else {
+        EntryVal = addString(Fn.Name);
       }
 
-      CurOVft += PtrSize;
+      appendFuncRecord(Records, MemberIds, NameOffs, RecOffs,
+                       static_cast<uint16_t>(I), Fn, FUNC_STATIC, /*OVft=*/0,
+                       0x60000000u + static_cast<uint32_t>(I), EntryVal, IsOrd);
+    }
+
+    for (size_t I = 0; I < Mod.Constants.size(); ++I) {
+      const auto &C = Mod.Constants[I];
+      RecOffs.push_back(static_cast<uint32_t>(Records.size()));
+      MemberIds.push_back(0x40000000u +
+                          static_cast<uint32_t>(Mod.Functions.size() + I));
+      NameOffs.push_back(addName(C.Name, -1));
+
+      StringRef ValStr = StringRef(C.ValueExpr).trim();
+      uint32_t DT = encodeType(C.Type);
+      uint32_t OffsVal = 0;
+
+      // Determine whether this is a string constant or integer constant.
+      bool IsStr = false;
+      StringRef Unquoted = ValStr;
+      if (Unquoted.consume_front("L\"") && Unquoted.consume_back("\""))
+        IsStr = true;
+      else if (Unquoted.consume_front("\"") && Unquoted.consume_back("\""))
+        IsStr = true;
+      else if (C.Type.BaseName == "LPSTR" || C.Type.BaseName == "LPCSTR" ||
+               C.Type.BaseName == "LPWSTR" || C.Type.BaseName == "LPCWSTR" ||
+               C.Type.BaseName == "BSTR")
+        IsStr = true;
+
+      if (IsStr) {
+        DT = 0xFFFE0000u | static_cast<uint32_t>(VT_LPSTR);
+        OffsVal = addCustDataBstr(Unquoted);
+      } else {
+        int64_t IntVal = 0;
+        StringRef Clean = ValStr;
+        while (!Clean.empty() &&
+               (Clean.back() == 'u' || Clean.back() == 'U' ||
+                Clean.back() == 'l' || Clean.back() == 'L'))
+          Clean = Clean.drop_back();
+        Clean.getAsInteger(0, IntVal);
+        OffsVal = encodeConstI4(IntVal);
+      }
+
+      appendVarRecord(Records, static_cast<uint16_t>(I), DT, /*Flags=*/0,
+                      VAR_CONST, /*cbSizeVARDESC=*/0x0034, OffsVal);
     }
 
     return finalizeMemberBlob(Records, MemberIds, NameOffs, RecOffs);
@@ -796,6 +1251,6 @@ Expected<std::vector<uint8_t>> llvm::midl::emitTypeLib(const MIDLUnit &Unit,
   if (Unit.Libraries.empty())
     return createStringError(inconvertibleErrorCode(),
                              "no library block found for .tlb generation");
-  MsftV2Builder Builder(Unit, Unit.Libraries[0], Opts.Env);
+  MsftV2Builder Builder(Unit, Unit.Libraries[0], Opts);
   return Builder.build();
 }

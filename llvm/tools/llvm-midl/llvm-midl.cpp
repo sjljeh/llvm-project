@@ -117,14 +117,14 @@ static void writeOutputText(StringRef Path, StringRef Text) {
   writeOutputBytes(Path, arrayRefFromStringRef(Text));
 }
 
-static Expected<std::string> preprocessInput(const MidlOptions &Opts,
-                                             const ToolContext &TC) {
+static Expected<std::string> preprocessFile(StringRef FilePath,
+                                            const MidlOptions &Opts,
+                                            const ToolContext &TC) {
   auto readRawFile = [&]() -> Expected<std::string> {
-    auto Buf = MemoryBuffer::getFile(Opts.InputFile);
+    auto Buf = MemoryBuffer::getFile(FilePath);
     if (!Buf)
       return createStringError(Buf.getError(),
-                               "cannot open input file '" + Opts.InputFile +
-                                   "'");
+                               "cannot open input file '" + FilePath + "'");
     return (*Buf)->getBuffer().str();
   };
 
@@ -223,7 +223,7 @@ static Expected<std::string> preprocessInput(const MidlOptions &Opts,
     for (StringRef Tok : Extra)
       ArgStorage.push_back(Tok.str());
   }
-  ArgStorage.push_back(Opts.InputFile);
+  ArgStorage.push_back(FilePath.str());
 
   SmallVector<StringRef, 32> ExecArgs;
   for (const auto &A : ArgStorage)
@@ -290,19 +290,23 @@ static std::string determineWinMDAssemblyName(const MIDLUnit &Unit,
   if (!ExplicitWinMD.empty() && !isNullDevice(ExplicitWinMD))
     return sys::path::stem(ExplicitWinMD).str();
 
-  // Derive from the first namespace declared in the IDL (matches midlrt.exe).
+  // Derive from the first non-imported namespace declared in the IDL (matches
+  // midlrt.exe).
   for (const auto &RC : Unit.RuntimeClasses)
-    if (!RC.Namespace.empty())
+    if (!RC.IsImported && !RC.Namespace.empty())
       return RC.Namespace;
   for (const auto &I : Unit.Interfaces)
-    if (!I.Namespace.empty())
+    if (!I.IsImported && !I.Namespace.empty())
       return I.Namespace;
   for (const auto &S : Unit.Structs)
-    if (!S.Namespace.empty())
+    if (!S.IsImported && !S.Namespace.empty())
       return S.Namespace;
   for (const auto &E : Unit.Enums)
-    if (!E.Namespace.empty())
+    if (!E.IsImported && !E.Namespace.empty())
       return E.Namespace;
+  for (const auto &D : Unit.Delegates)
+    if (!D.IsImported && !D.Namespace.empty())
+      return D.Namespace;
   return DefaultStem.str();
 }
 
@@ -453,12 +457,15 @@ int llvm_midl_main(int Argc, char **Argv, const ToolContext &TC) {
   Opts.InputFile = Inputs[0];
 
   // Step 1: Preprocess (or read directly if /no_cpp).
-  auto SourceOrErr = preprocessInput(Opts, TC);
+  auto SourceOrErr = preprocessFile(Opts.InputFile, Opts, TC);
   if (!SourceOrErr)
     reportError(toString(SourceOrErr.takeError()));
 
-  // Step 2: Parse IDL (+ WinRT MIDL 3.0 lowering if /winrt).
-  auto UnitOrErr = parseIDL(*SourceOrErr, Opts.InputFile, Opts);
+  // Step 2: Parse IDL (+ resolve imports + WinRT MIDL 3.0 lowering if /winrt).
+  auto ImportReader = [&](StringRef ImpPath) -> Expected<std::string> {
+    return preprocessFile(ImpPath, Opts, TC);
+  };
+  auto UnitOrErr = parseIDL(*SourceOrErr, Opts.InputFile, Opts, ImportReader);
   if (!UnitOrErr)
     reportError(toString(UnitOrErr.takeError()));
   MIDLUnit Unit = std::move(*UnitOrErr);

@@ -1,0 +1,91 @@
+# RUN: rm -rf %t && split-file %s %t
+# RUN: llvm-midl /winrt /no_cpp /nologo /ns_prefix /nomidl /out %t/out /winmd %t/out/Contoso.Full.winmd %t/winrt_p1.idl
+# RUN: FileCheck %s --check-prefix=HDR --input-file=%t/out/winrt_p1.h
+# RUN: %python %t/check_winmd.py %t/out/Contoso.Full.winmd | FileCheck %s --check-prefix=WINMD
+
+# HDR: #include <windows.foundation.h>
+# HDR: #include <windows.foundation.collections.h>
+# HDR: interface IValueChangedHandler;
+# HDR: IValueChangedHandler : public IUnknown
+# HDR: virtual HRESULT STDMETHODCALLTYPE Invoke(/* [in] */ IInspectable * sender, /* [in] */ INT32 newValue) = 0;
+# HDR: IWidget : public IInspectable
+# HDR: virtual HRESULT STDMETHODCALLTYPE get_Items(/* [out][retval] */ ABI::Windows::Foundation::Collections::IVector<HSTRING> ** value) = 0;
+# HDR: virtual HRESULT STDMETHODCALLTYPE ComputeAsync(/* [in] */ UINT32 __inputSize, /* [in] */ INT32 * input, /* [out][retval] */ ABI::Windows::Foundation::IAsyncOperation<INT32> ** result) = 0;
+# HDR: virtual HRESULT STDMETHODCALLTYPE add_ValueChanged(/* [in] */ IValueChangedHandler * handler, /* [out][retval] */ EventRegistrationToken * token) = 0;
+# HDR: virtual HRESULT STDMETHODCALLTYPE ProcessInt(/* [in] */ INT32 x) = 0;
+# HDR: virtual HRESULT STDMETHODCALLTYPE ProcessStr(/* [in] */ HSTRING s) = 0;
+# HDR: IWidgetStatics : public IInspectable
+# HDR: virtual HRESULT STDMETHODCALLTYPE Square(/* [in] */ INT32 x, /* [out][retval] */ INT32 * result) = 0;
+# HDR: IWidgetFactory : public IInspectable
+# HDR: virtual HRESULT STDMETHODCALLTYPE CreateInstance(/* [in] */ HSTRING name, /* [out][retval] */ IWidget ** value) = 0;
+# Verify C ABI typedef enum & typedef struct for /TC /DCINTERFACE compatibility!
+# HDR: typedef enum __x_ABI_CContoso_CFull_CWidgetFlags
+# HDR: } __x_ABI_CContoso_CFull_CWidgetFlags;
+# HDR: typedef struct __x_ABI_CContoso_CFull_CPoint2D
+# HDR: } __x_ABI_CContoso_CFull_CPoint2D;
+
+# WINMD: GENERIC_ARITY_OK=True
+# WINMD: SZARRAY_OK=True
+# WINMD: GENERICINST_OK=True
+# WINMD: HAS_STATICS=True
+# WINMD: HAS_FACTORY=True
+# WINMD: HAS_EVENTMAP=True
+# WINMD: HAS_OVERLOAD=True
+
+#--- check_winmd.py
+import sys, pathlib
+d = pathlib.Path(sys.argv[1]).read_bytes()
+print("GENERIC_ARITY_OK=" + str(b"IVector`1" in d and b"IAsyncOperation`1" in d))
+print("SZARRAY_OK=" + str(bytes([0x1D, 0x08]) in d))
+print("GENERICINST_OK=" + str(bytes([0x15, 0x12]) in d))
+print("HAS_STATICS=" + str(b"IWidgetStatics" in d and b"StaticAttribute" in d))
+print("HAS_FACTORY=" + str(b"IWidgetFactory" in d and b"CreateInstance" in d))
+print("HAS_EVENTMAP=" + str(b"ValueChanged" in d and b"add_ValueChanged" in d and b"remove_ValueChanged" in d))
+print("HAS_OVERLOAD=" + str(b"OverloadAttribute" in d and b"DefaultOverloadAttribute" in d and b"ProcessInt" in d))
+
+#--- winrt_p1.idl
+namespace Contoso.Full
+{
+    [contractversion(2.0)]
+    apicontract FullContract {};
+
+    [flags]
+    enum WidgetFlags
+    {
+        None = 0,
+        Visible = 1,
+    };
+
+    struct Point2D
+    {
+        Double X;
+        Double Y;
+    };
+
+    delegate void ValueChangedHandler(Object sender, Int32 newValue);
+
+    interface IBaseItem
+    {
+        String Id { get; };
+    };
+
+    interface IDerivedItem requires IBaseItem
+    {
+        Int32 Priority { get; set; };
+    };
+
+    unsealed runtimeclass Widget
+    {
+        Widget();
+        Widget(String name);
+        static Int32 Square(Int32 x);
+        Windows.Foundation.Collections.IVector<String> Items { get; };
+        Windows.Foundation.IAsyncOperation<Int32> ComputeAsync(Int32[] input);
+        event ValueChangedHandler ValueChanged;
+        [default_overload]
+        [method_name("ProcessInt")]
+        void Process(Int32 x);
+        [method_name("ProcessStr")]
+        void Process(String s);
+    };
+}

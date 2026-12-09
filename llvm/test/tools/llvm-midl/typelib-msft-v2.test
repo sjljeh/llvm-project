@@ -1,0 +1,146 @@
+# RUN: rm -rf %t && split-file %s %t
+# RUN: llvm-midl /no_cpp /nologo /env x64 /out %t/out %t/full_tlb.idl
+# RUN: %python %t/verify_tlb.py %t/out/full_tlb.tlb | FileCheck %s
+
+# CHECK: HEADER_OK idisp=0x1
+# CHECK: ENUM _Color cV=5 vals=[0, -1, -5, 305419896, 1879048192]
+# CHECK: STRUCT _MyRect cV=6 szInst=40 offs=[0, 2, 8, 16, 24, 32]
+# CHECK: DUAL ICalc tk=4 dual_bit=1 flags=0x1140 cF=4 retval_bits=[1, 1, 0, 1]
+# CHECK: DISP _IEvents tk=4 cF=1 cV=1 prop_vk=3
+# CHECK: MODULE ModHelpers tk=2 cF=1 cV=2 has_dll=1 has_cust_str=1
+
+#--- verify_tlb.py
+import struct, sys, pathlib
+
+d = pathlib.Path(sys.argv[1]).read_bytes()
+hdr = struct.unpack_from("<21I", d, 0)
+magic, ver, _, _, _, _, _, _, nti, _, _, _, _, _, _, _, _, _, _, idisp, impcnt = hdr
+assert magic == 0x5446534D and ver == 0x10002
+print(f"HEADER_OK idisp={hex(idisp)}")
+
+seg_base = 0x54 + nti * 4
+segs = [struct.unpack_from("<4I", d, seg_base + i * 16) for i in range(15)]
+n_off, n_len = segs[7][0], segs[7][1]
+s8_off, s8_len = segs[8][0], segs[8][1]
+s11_off, s11_len = segs[11][0], segs[11][1]
+
+def get_name(o):
+    p = n_off + o
+    ln = d[p + 8]
+    return d[p + 12 : p + 12 + ln].decode("latin1")
+
+def decode_const_i4(ov):
+    if ov & 0x80000000:
+        return ov & 0x03FFFFFF
+    vt, val = struct.unpack_from("<Hi", d, s11_off + ov)
+    assert vt == 3
+    return val
+
+ti_off = segs[0][0]
+for i in range(nti):
+    w = struct.unpack_from("<25I", d, ti_off + i * 0x64)
+    name = get_name(w[13])
+    tk = w[0] & 0xF
+    cf = w[6] & 0xFFFF
+    cv = (w[6] >> 16) & 0xFFFF
+    m = w[1]
+    rec_sz = struct.unpack_from("<I", d, m)[0]
+    cur = m + 4
+    ntot = cf + cv
+    roffs = struct.unpack_from(f"<{ntot}I", d, cur + rec_sz + ntot * 8) if ntot else ()
+
+    if name == "_Color":
+        vals = []
+        for j in range(cv):
+            ro = cur + roffs[j]
+            rsz, vidx, dt, vfl, vk, cbsz, ov = struct.unpack_from("<HHIIHHI", d, ro)
+            assert vk == 2 and cbsz == 0x34
+            vals.append(decode_const_i4(ov))
+        print(f"ENUM {name} cV={cv} vals={vals}")
+    elif name == "_MyRect":
+        offs = []
+        for j in range(cv):
+            ro = cur + roffs[j]
+            rsz, vidx, dt, vfl, vk, cbsz, ov = struct.unpack_from("<HHIIHHI", d, ro)
+            assert vk == 0 and cbsz == 0x24
+            offs.append(ov)
+        print(f"STRUCT {name} cV={cv} szInst={w[20]} offs={offs}")
+    elif name == "ICalc":
+        rbits = []
+        for j in range(cf):
+            ro = cur + roffs[j]
+            fkccic = struct.unpack_from("<I", d, ro + 16)[0]
+            rbits.append(1 if (fkccic & 0x4000) else 0)
+        dual_bit = 1 if (w[0] & 0x10) else 0
+        print(f"DUAL {name} tk={tk} dual_bit={dual_bit} flags={hex(w[12])} cF={cf} retval_bits={rbits}")
+    elif name == "_IEvents":
+        ro_prop = cur + roffs[cf]
+        _, _, _, _, vk, _, _ = struct.unpack_from("<HHIIHHI", d, ro_prop)
+        print(f"DISP {name} tk={tk} cF={cf} cV={cv} prop_vk={vk}")
+    elif name == "ModHelpers":
+        has_dll = 1 if w[21] != 0xFFFFFFFF else 0
+        ro_str = cur + roffs[cf]
+        _, _, _, _, vk, _, ov = struct.unpack_from("<HHIIHHI", d, ro_str)
+        vt, slen = struct.unpack_from("<HI", d, s11_off + ov)
+        sval = d[s11_off + ov + 6 : s11_off + ov + 6 + slen]
+        has_str = 1 if (vk == 2 and vt == 8 and sval == b"hello") else 0
+        print(f"MODULE {name} tk={tk} cF={cf} cV={cv} has_dll={has_dll} has_cust_str={has_str}")
+
+#--- full_tlb.idl
+typedef enum _Color {
+    Color_Red = 0,
+    Color_Neg1 = -1,
+    Color_Neg5 = -5,
+    Color_Hex = 0x12345678,
+    Color_Big = 0x70000000
+} _Color;
+
+typedef struct _MyRect {
+    short left;
+    short top;
+    double width;
+    double height;
+    long right;
+    BSTR label;
+} _MyRect;
+
+[
+    object,
+    uuid(a1b2c3d4-1111-2222-3333-444455556601),
+    dual,
+    oleautomation
+]
+interface ICalc : IDispatch
+{
+    [id(1)] HRESULT Add([in] long a, [in] long b, [out, retval] long *pRes);
+    [id(2), propget] HRESULT Title([out, retval] BSTR *pVal);
+    [id(2), propput] HRESULT Title([in] BSTR newVal);
+    [id(3)] HRESULT PassObj([in] IDispatch *pDisp, [in] IUnknown *pUnk, [out, retval] VARIANT *pOut);
+};
+
+[
+    uuid(a1b2c3d4-1111-2222-3333-444455556600),
+    version(1.0)
+]
+library FullTlbLib
+{
+    importlib("stdole2.tlb");
+
+    [uuid(a1b2c3d4-1111-2222-3333-444455556602)]
+    dispinterface _IEvents
+    {
+        properties:
+            [id(1)] long LastError;
+        methods:
+            [id(2)] void OnChanged([in] BSTR msg);
+    };
+
+    [dllname("user32.dll")]
+    module ModHelpers
+    {
+        const LPSTR MOD_STR = "hello";
+        const long MOD_NUM = 99;
+        [entry("MessageBeep")]
+        long __stdcall MessageBeep([in] unsigned long uType);
+    };
+};

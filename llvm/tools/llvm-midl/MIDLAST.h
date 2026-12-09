@@ -15,6 +15,8 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -131,11 +133,14 @@ struct TypeRef {
   bool IsStructTag = false;
   bool IsEnumTag = false;
   bool IsUnionTag = false;
+  bool IsSafeArray = false;
   std::string BaseName;       // e.g. "long", "HRESULT", "MyPoint", "Contoso.Demo.Vec2"
+  std::string WinMDOverrideBase; // e.g. runtimeclass name when ABI header uses I<Class>
   std::vector<TypeRef> GenericArgs; // e.g. IVector<Int32>
   int PointerDepth = 0;
   bool IsArray = false;
   std::string ArraySizeExpr;
+  std::vector<std::string> ArrayDims; // multi-dim arrays, e.g. {"4", "4"}
 
   /// Render C/C++ type spelling for classic or WinRT headers.
   std::string toCType(bool WinRT = false, bool NsPrefix = false,
@@ -179,10 +184,14 @@ struct EventDecl {
   SourceLoc Loc;
 };
 
+struct StructDecl;
+
 struct FieldDecl {
   AttributeList Attrs;
   TypeRef Type;
   std::string Name;
+  int BitWidth = -1;
+  std::shared_ptr<StructDecl> NestedStruct;
   SourceLoc Loc;
 };
 
@@ -198,6 +207,7 @@ struct EnumDecl {
   std::string Name;
   std::string TypedefName;
   std::string Namespace;
+  bool IsImported = false;
   std::vector<EnumeratorDecl> Values;
   SourceLoc Loc;
 
@@ -212,6 +222,11 @@ struct StructDecl {
   std::string TypedefName;
   std::string Namespace;
   bool IsUnion = false;
+  bool IsImported = false;
+  bool IsEncapsulatedUnion = false;
+  TypeRef SwitchType;
+  std::string SwitchName;
+  std::string UnionMemberName;
   std::vector<FieldDecl> Fields;
   SourceLoc Loc;
 
@@ -225,6 +240,10 @@ struct TypedefDecl {
   TypeRef Underlying;
   std::string Name;
   std::string Namespace;
+  bool IsImported = false;
+  bool IsFuncPtr = false;
+  std::string CallConv;
+  std::vector<ParamDecl> FuncParams;
   SourceLoc Loc;
 };
 
@@ -234,6 +253,7 @@ struct ConstDecl {
   std::string Name;
   std::string ValueExpr;
   std::string Namespace;
+  bool IsImported = false;
   SourceLoc Loc;
 };
 
@@ -244,9 +264,13 @@ struct InterfaceDecl {
   std::string Namespace;
   bool IsDispInterface = false;
   bool IsForwardDecl = false;
+  bool IsImported = false;
   bool IsSynthesizedDefault = false;
+  bool IsSynthesizedFactory = false;
+  bool IsSynthesizedStatics = false;
   std::string SynthesizedForClass;
   std::string SeedComment;
+  std::vector<TypeRef> RequiredInterfaces;
   std::vector<MethodDecl> Methods;
   std::vector<PropertyDecl> Properties;
   std::vector<EventDecl> Events;
@@ -268,23 +292,31 @@ struct CoClassDecl {
   AttributeList Attrs;
   std::string Name;
   std::string Namespace;
+  bool IsImported = false;
   std::vector<CoClassInterfaceRef> Interfaces;
   SourceLoc Loc;
 };
 
 struct RuntimeClassDecl {
+  struct MemberOrderItem {
+    enum Kind { Method, Property, Event } ItemKind;
+    size_t Index = 0;
+  };
+
   AttributeList Attrs;
   std::string Name;
   std::string BaseName;
   std::string Namespace;
   bool IsForwardDecl = false;
+  bool IsImported = false;
   std::vector<CoClassInterfaceRef> ImplementedInterfaces;
-  // MIDL 3.0 inline members (lowered into synthesized exclusive default
-  // interface I<ClassName> by WinRT lowering pass).
+  // MIDL 3.0 inline members (lowered into synthesized exclusive default,
+  // statics, and factory interfaces by WinRT lowering pass).
   std::vector<MethodDecl> Constructors;
   std::vector<MethodDecl> Methods;
   std::vector<PropertyDecl> Properties;
   std::vector<EventDecl> Events;
+  std::vector<MemberOrderItem> MemberOrder;
   SourceLoc Loc;
 };
 
@@ -293,6 +325,8 @@ struct DelegateDecl {
   TypeRef ReturnType;
   std::string Name;
   std::string Namespace;
+  bool IsImported = false;
+  std::string SeedComment;
   std::vector<ParamDecl> Params;
   SourceLoc Loc;
 };
@@ -301,12 +335,14 @@ struct ApiContractDecl {
   AttributeList Attrs;
   std::string Name;
   std::string Namespace;
+  bool IsImported = false;
   SourceLoc Loc;
 };
 
 struct ModuleDecl {
   AttributeList Attrs;
   std::string Name;
+  bool IsImported = false;
   std::vector<ConstDecl> Constants;
   std::vector<MethodDecl> Functions;
   SourceLoc Loc;
@@ -314,6 +350,7 @@ struct ModuleDecl {
 
 struct CppQuoteDecl {
   std::string Text;
+  bool IsImported = false;
   SourceLoc Loc;
 };
 
@@ -383,9 +420,13 @@ struct MIDLUnit {
 // Frontend & Emitter Entry Points
 //===----------------------------------------------------------------------===//
 
-/// Parse preprocessed (or raw) IDL text into a MIDLUnit.
+using ImportReaderFn = std::function<Expected<std::string>(StringRef)>;
+
+/// Parse preprocessed (or raw) IDL text into a MIDLUnit, resolving and parsing
+/// imported .idl files when available on disk.
 Expected<MIDLUnit> parseIDL(StringRef SourceText, StringRef Filename,
-                            const MidlOptions &Opts);
+                            const MidlOptions &Opts,
+                            ImportReaderFn ImportReader = nullptr);
 
 /// Lower MIDL 3.0 runtimeclass inline members into synthesized exclusive
 /// default interfaces with deterministic RFC 4122 UUIDv5s.

@@ -255,6 +255,14 @@ static void emitByteArray(raw_ostream &OS, const std::vector<uint8_t> &Bytes) {
   }
 }
 
+static uint32_t countVtblMethods(const InterfaceDecl &Itf) {
+  uint32_t Count = 0;
+  for (const auto &M : Itf.Methods)
+    if (!M.Attrs.has("call_as"))
+      ++Count;
+  return Count;
+}
+
 static uint32_t countInheritedSlots(const MIDLUnit &Unit, StringRef BaseName,
                                     std::set<std::string> &Visited) {
   if (BaseName.empty() || !Visited.insert(BaseName.str()).second)
@@ -267,7 +275,7 @@ static uint32_t countInheritedSlots(const MIDLUnit &Unit, StringRef BaseName,
     return 6;
   if (const InterfaceDecl *Parent = Unit.findInterface(BaseName))
     return countInheritedSlots(Unit, Parent->BaseName, Visited) +
-           static_cast<uint32_t>(Parent->Methods.size());
+           countVtblMethods(*Parent);
   return 3;
 }
 
@@ -275,10 +283,11 @@ static std::string formatRpcSyntaxGuid(const Guid &G) {
   return formatv(
              "{{0x{0:x-8},0x{1:x-4},0x{2:x-4},"
              "{{0x{3:x-2},0x{4:x-2},0x{5:x-2},0x{6:x-2},"
-             "0x{7:x-2},0x{8:x-2},0x{9:x-2},0x{10:x-2}}}}}",
+             "0x{7:x-2},0x{8:x-2},0x{9:x-2},0x{10:x-2}",
              G.Data1, G.Data2, G.Data3, G.Data4[0], G.Data4[1], G.Data4[2],
              G.Data4[3], G.Data4[4], G.Data4[5], G.Data4[6], G.Data4[7])
-      .str();
+             .str() +
+         "}}";
 }
 
 } // namespace
@@ -295,10 +304,12 @@ std::string llvm::midl::emitProxyFile(const MIDLUnit &Unit,
   uint32_t PtrSize = getPointerSize(Opts.Env);
   StringRef ArchGuard = getArchGuardMacro(Opts.Env);
 
-  // Collect all non-forward, non-local, non-dispinterface [object] interfaces.
+  // Collect all non-imported, non-forward, non-local, non-dispinterface
+  // [object] interfaces.
   std::vector<const InterfaceDecl *> ProxyIfaces;
   auto collectItf = [&](const InterfaceDecl &Itf) {
-    if (Itf.IsForwardDecl || Itf.IsDispInterface || !Itf.isObjectInterface())
+    if (Itf.IsImported || Itf.IsForwardDecl || Itf.IsDispInterface ||
+        !Itf.isObjectInterface())
       return;
     if (Itf.Attrs.has("local"))
       return;
@@ -316,6 +327,7 @@ std::string llvm::midl::emitProxyFile(const MIDLUnit &Unit,
     uint32_t BaseSlots;
     uint32_t TotalSlots;
     std::vector<uint16_t> FormatOffsets;
+    std::vector<const MethodDecl *> VtblMethods;
   };
   std::vector<IfaceNdrInfo> Infos;
 
@@ -323,16 +335,37 @@ std::string llvm::midl::emitProxyFile(const MIDLUnit &Unit,
     std::set<std::string> Visited;
     uint32_t BaseSlots = countInheritedSlots(
         Unit, Itf->BaseName.empty() ? "IUnknown" : Itf->BaseName, Visited);
+    std::vector<const MethodDecl *> VtblMethods;
+    for (const auto &M : Itf->Methods)
+      if (!M.Attrs.has("call_as"))
+        VtblMethods.push_back(&M);
+
     IfaceNdrInfo Info{Itf, BaseSlots,
-                      BaseSlots + static_cast<uint32_t>(Itf->Methods.size()),
-                      {}};
+                      BaseSlots + static_cast<uint32_t>(VtblMethods.size()),
+                      {}, VtblMethods};
     for (uint32_t S = 0; S < BaseSlots; ++S)
       Info.FormatOffsets.push_back(0xFFFFu);
-    for (uint32_t M = 0; M < Itf->Methods.size(); ++M) {
-      uint16_t Off = Ndr.addProc(static_cast<uint16_t>(BaseSlots + M),
-                                 Itf->Methods[M], /*IsObject=*/true,
-                                 Opts.Robust);
-      Info.FormatOffsets.push_back(Off);
+    for (uint32_t MIdx = 0; MIdx < VtblMethods.size(); ++MIdx) {
+      const MethodDecl *M = VtblMethods[MIdx];
+      const MethodDecl *RemoteM = M;
+      if (M->Attrs.has("local")) {
+        RemoteM = nullptr;
+        for (const auto &Cand : Itf->Methods) {
+          if (auto Target = Cand.Attrs.getFirstArg("call_as")) {
+            if (*Target == M->Name) {
+              RemoteM = &Cand;
+              break;
+            }
+          }
+        }
+      }
+      if (!RemoteM) {
+        Info.FormatOffsets.push_back(0xFFFFu);
+      } else {
+        uint16_t Off = Ndr.addProc(static_cast<uint16_t>(BaseSlots + MIdx),
+                                   *RemoteM, /*IsObject=*/true, Opts.Robust);
+        Info.FormatOffsets.push_back(Off);
+      }
     }
     Infos.push_back(std::move(Info));
   }
@@ -426,9 +459,12 @@ std::string llvm::midl::emitProxyFile(const MIDLUnit &Unit,
       OS << ",\n    ";
       if (S < Info.BaseSlots)
         OS << "0 /* delegated */";
+      else if (Info.FormatOffsets[S] == 0xFFFFu)
+        OS << "0 /* local: " << Name << "::"
+           << Info.VtblMethods[S - Info.BaseSlots]->getEffectiveName() << " */";
       else
         OS << "(void *) (INT_PTR) -1 /* " << Name << "::"
-           << Info.Itf->Methods[S - Info.BaseSlots].getEffectiveName() << " */";
+           << Info.VtblMethods[S - Info.BaseSlots]->getEffectiveName() << " */";
     }
     OS << "\n};\n\n";
 
@@ -460,10 +496,12 @@ std::string llvm::midl::emitProxyFile(const MIDLUnit &Unit,
   OS << "    1, /* -error bounds_check flag */\n";
   OS << "    0x50002, /* Ndr library version */\n";
   OS << "    0,\n    0x8010274, /* MIDL Version */\n";
-  OS << "    0,\n    0,\n    0,\n";
-  OS << "    0x1, /* notify & notify_flag routine table */\n";
+  OS << "    0,\n    0,\n";
+  OS << "    0, /* notify & notify_flag routine table */\n";
   OS << "    0x1, /* MIDL flag */\n";
-  OS << "    0,\n    0,\n    0,\n    0\n};\n\n";
+  OS << "    0, /* cs routines */\n";
+  OS << "    0, /* proxy/server info */\n";
+  OS << "    0\n};\n\n";
 
   // Format string tables
   OS << "static const " << CStem << "_MIDL_PROC_FORMAT_STRING " << CStem
@@ -562,7 +600,7 @@ std::string llvm::midl::emitRpcClientStub(const MIDLUnit &Unit,
   };
   std::vector<RpcIfaceData> RpcIfaces;
   for (const auto &Itf : Unit.Interfaces) {
-    if (Itf.IsForwardDecl || Itf.isObjectInterface())
+    if (Itf.IsImported || Itf.IsForwardDecl || Itf.isObjectInterface())
       continue;
     RpcIfaceData D{&Itf, {}};
     for (uint32_t M = 0; M < Itf.Methods.size(); ++M) {
@@ -658,7 +696,7 @@ std::string llvm::midl::emitRpcClientStub(const MIDLUnit &Unit,
     OS << "    0,\n    0,\n    0,\n    0,\n    0,\n";
     OS << "    " << CStem << "__MIDL_TypeFormatString.Format,\n";
     OS << "    1,\n    0x50002,\n    0,\n    0x8010274,\n    0,\n    0,\n    0,\n";
-    OS << "    0x1,\n    0x1,\n    0,\n    0,\n    0,\n    0\n};\n\n";
+    OS << "    0x1,\n    0,\n    0,\n    0\n};\n\n";
   }
 
   OS << "static const " << CStem << "_MIDL_PROC_FORMAT_STRING " << CStem
@@ -690,7 +728,7 @@ std::string llvm::midl::emitRpcServerStub(const MIDLUnit &Unit,
   };
   std::vector<RpcIfaceData> RpcIfaces;
   for (const auto &Itf : Unit.Interfaces) {
-    if (Itf.IsForwardDecl || Itf.isObjectInterface())
+    if (Itf.IsImported || Itf.IsForwardDecl || Itf.isObjectInterface())
       continue;
     RpcIfaceData D{&Itf, {}};
     for (uint32_t M = 0; M < Itf.Methods.size(); ++M) {
@@ -762,7 +800,7 @@ std::string llvm::midl::emitRpcServerStub(const MIDLUnit &Unit,
     OS << "    0,\n    0,\n    0,\n    0,\n    0,\n";
     OS << "    " << CStem << "__MIDL_TypeFormatString.Format,\n";
     OS << "    1,\n    0x50002,\n    0,\n    0x8010274,\n    0,\n    0,\n    0,\n";
-    OS << "    0x1,\n    0x1,\n    0,\n    0,\n    0,\n    0\n};\n\n";
+    OS << "    0x1,\n    0,\n    0,\n    0\n};\n\n";
 
     OS << "static const SERVER_ROUTINE " << Itf.Name
        << "_ServerRoutineTable[] =\n{\n";

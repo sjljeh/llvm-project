@@ -1,0 +1,122 @@
+# RUN: rm -rf %t && split-file %s %t
+# RUN: llvm-midl /no_cpp /nologo /I %t/inc /env x64 /out %t/out %t/sdk_test.idl
+# RUN: FileCheck %s --check-prefix=HDR --input-file=%t/out/sdk_test.h
+# RUN: FileCheck %s --check-prefix=PROXY --input-file=%t/out/sdk_test_p.c
+# RUN: FileCheck %s --check-prefix=IID --input-file=%t/out/sdk_test_i.c
+
+# Verify imported base interface header is included, NOT duplicated, while
+# inherited vtable methods ARE populated in C Vtbl and proxy vtable slot count!
+# HDR: #include "base_stream.h"
+# HDR-NOT: IBaseStream : public
+# HDR: // echoed via pragma
+# HDR: typedef unsigned long MYULONG;
+# HDR: typedef unsigned long * PMYULONG;
+# HDR: typedef struct tagMyPt * PMYPT;
+# HDR: typedef struct _MyEncapUnion
+# HDR:     long disc;
+# HDR:     union
+# HDR:         long lVal;
+# HDR:         double dVal;
+# HDR:     } u;
+# HDR: } MyEncapUnion;
+# HDR:     long m[4][4];
+# HDR:     unsigned long flag1 : 1;
+# HDR:     long a;
+# HDR:     long b;
+# HDR:     union
+# HDR:         long i;
+# HDR:         double d;
+# HDR:     };
+# HDR:     E_CHR = 90
+# HDR: typedef void (__stdcall *PFN_CB)(long ctx);
+# HDR: SAFEARRAY * * ppItems
+# HDR: SAFEARRAY * items
+# HDR: typedef struct IDerivedStreamVtbl
+# HDR: Read
+# HDR: Write
+# HDR: CustomFlush
+# HDR: AsyncIMyAsync : public IUnknown
+# HDR: Begin_DoWork(
+# HDR: Finish_DoWork(
+# HDR: LPSAFEARRAY_UserSize
+
+# 3 (IUnknown) + 2 (IBaseStream: Read, Write) + 1 (CustomFlush) = 6 slots!
+# PROXY: CINTERFACE_PROXY_VTABLE(6) _IDerivedStreamProxyVtbl
+# IID: MIDL_DEFINE_GUID(IID, IID_AsyncIMyAsync,0x22222222,0x1111,0x1111,0x11,0x11,0x11,0x11,0x11,0x11,0x11,0x0b);
+
+#--- inc/base_stream.idl
+[
+    object,
+    uuid(10000000-0000-0000-0000-000000000001)
+]
+interface IBaseStream : IUnknown
+{
+    [local] HRESULT Read([out] void *pv, [in] unsigned long cb);
+    [call_as(Read)] HRESULT RemoteRead([out] byte *pv, [in] unsigned long cb);
+    HRESULT Write([in] const void *pv, [in] unsigned long cb);
+};
+
+#--- sdk_test.idl
+midl_pragma warning( disable: 2039 2495 )
+#pragma midl_echo("// echoed via pragma")
+import "base_stream.idl";
+
+typedef unsigned long MYULONG, *PMYULONG;
+typedef struct tagMyPt *PMYPT;
+
+typedef union _MyEncapUnion switch (long disc) u {
+    case 1: long lVal;
+    case 2: double dVal;
+    default: ;
+} MyEncapUnion;
+
+typedef [switch_type(long)] union _MyNonEncap {
+    [case(1)] long a;
+    [default] ;
+} MyNonEncap;
+
+typedef struct _Matrix {
+    long m[4][4];
+    unsigned long flag1 : 1;
+    unsigned long flag2 : 3;
+    long a, b;
+    union {
+        long i;
+        double d;
+    };
+} Matrix;
+
+const HRESULT E_MYERR = (HRESULT)0x80040200L;
+
+typedef enum _CharEnum {
+    E_CHR = 'Z',
+    E_EXPR = (1 << 4) | 0x3
+} CharEnum;
+
+[
+    object,
+    uuid(11111111-1111-1111-1111-111111111110)
+]
+interface IDerivedStream : IBaseStream
+{
+    typedef void (__stdcall *PFN_CB)(long ctx);
+    enum InnerEnum { IE_A = 1 };
+    struct InnerStruct { long v; };
+    HRESULT CustomFlush([out, retval] SAFEARRAY(BSTR) *ppItems, [in] SAFEARRAY(long) items);
+};
+
+[
+    object,
+    uuid(11111111-1111-1111-1111-11111111110b),
+    async_uuid(22222222-1111-1111-1111-11111111110b)
+]
+interface IMyAsync : IUnknown
+{
+    HRESULT DoWork([in] long x, [out] long *pRes);
+};
+
+[uuid(33333333-1111-1111-1111-111111111100), version(1.0)]
+library FwdEnumLib
+{
+    enum _CharEnum;
+};
