@@ -585,15 +585,10 @@ int WinEHStateFnPassImpl::getStateForCall(
     DenseMap<BasicBlock *, ColorVector> &BlockColors, WinEHFuncInfo &FuncInfo,
     CallBase &Call) {
   if (auto *II = dyn_cast<InvokeInst>(&Call)) {
-    if (isSehTryEnd(*II)) {
+    if (isSehTryEnd(*II) || isSehScopeEnd(*II)) {
       auto It = FuncInfo.BlockToStateMap.find(II->getNormalDest());
-      assert(It != FuncInfo.BlockToStateMap.end() &&
-             "SEH try end has no normal destination state");
-      return It->second < 0
-                 ? getBaseStateForBB(BlockColors, FuncInfo, II->getNormalDest())
-                 : It->second;
-    }
-    if (isSehScopeEnd(*II)) {
+      if (It != FuncInfo.BlockToStateMap.end() && It->second >= 0)
+        return It->second;
       return getBaseStateForBB(BlockColors, FuncInfo, II->getNormalDest());
     }
 
@@ -602,11 +597,14 @@ int WinEHStateFnPassImpl::getStateForCall(
     return FuncInfo.InvokeStateMap[II];
   }
 
-  // Nounwind calls (such as memory intrinsics) cannot unwind via IR edges, but
-  // can still hardware-fault under asynchronous SEH. Preserve the active
-  // explicit SEH scope state for them, translating the generic -1 base state to
-  // this personality's base state (e.g. -2 for _except_handler4).
-  if (isAsynchronousEHPersonality(Personality) && Call.doesNotThrow()) {
+  // Nounwind calls (such as memory intrinsics) and inline asm cannot unwind
+  // via IR edges, but can still hardware-fault under asynchronous SEH or C++
+  // /EHa. Preserve the active explicit EH scope state for them, translating
+  // the generic -1 base state to this personality's base state (e.g. -2 for
+  // _except_handler4).
+  bool IsAsynchEH = isAsynchronousEHPersonality(Personality) ||
+                    (TheModule && TheModule->getModuleFlag("eh-asynch"));
+  if (IsAsynchEH && (Call.doesNotThrow() || Call.isInlineAsm())) {
     if (auto It = FuncInfo.BlockToStateMap.find(Call.getParent());
         It != FuncInfo.BlockToStateMap.end())
       return It->second < 0
