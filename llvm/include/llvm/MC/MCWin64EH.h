@@ -48,8 +48,8 @@ struct Instruction {
   }
   static WinEH::Instruction SaveXMM(MCSymbol *L, unsigned Reg,
                                     unsigned Offset) {
-    return WinEH::Instruction(Offset > 512 * 1024 - 8 ? UOP_SaveXMM128Big
-                                                      : UOP_SaveXMM128,
+    return WinEH::Instruction(Offset > 1024 * 1024 - 16 ? UOP_SaveXMM128Big
+                                                        : UOP_SaveXMM128,
                               L, Reg, Offset);
   }
   static WinEH::Instruction SetFPReg(MCSymbol *L, unsigned Reg, unsigned Off) {

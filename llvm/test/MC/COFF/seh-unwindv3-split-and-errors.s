@@ -1,0 +1,112 @@
+// RUN: rm -rf %t && split-file %s %t
+// RUN: llvm-mc -triple x86_64-pc-win32 -filetype=obj %t/ok.s -o %t/ok.obj
+// RUN: llvm-readobj --unwind %t/ok.obj | FileCheck %s --check-prefix=OK
+// RUN: not llvm-mc -triple x86_64-pc-win32 -filetype=obj %t/err.s -o /dev/null 2>&1 | FileCheck %s --check-prefix=ERR
+
+//--- ok.s
+.text
+.seh_unwindversion 3
+
+// V3-1: Matching ops with different IpOffsetOfLastInstruction must not inherit.
+diff_lastinst:
+    .seh_proc diff_lastinst
+    .seh_pushreg %rbx
+    pushq %rbx
+    .seh_endprologue
+    testl %ecx, %ecx
+    je .Lshort
+    .seh_startepilogue
+    .seh_pushreg %rbx
+    popq %rbx
+    nop
+    nop
+    nop
+    .seh_endepilogue
+    retq
+.Lshort:
+    .seh_startepilogue
+    .seh_pushreg %rbx
+    popq %rbx
+    .seh_endepilogue
+    retq
+    .seh_endproc
+
+// OK-LABEL: StartAddress: diff_lastinst
+// OK:       Version: 3
+// OK:       NumberOfEpilogs: 2
+// OK:       Epilog [0] {
+// OK:         NumberOfOps: 1
+// OK:         IpOffsetOfLastInstruction: 0x1
+// OK:       Epilog [1] {
+// OK:         NumberOfOps: 1
+// OK:         IpOffsetOfLastInstruction: 0x4
+
+// V3-2: >7 epilogs automatically split into chained RUNTIME_FUNCTIONs.
+ep9:
+    .seh_proc ep9
+    .seh_pushreg %rbx
+    pushq %rbx
+    .seh_endprologue
+    .rept 8
+    .seh_startepilogue
+    .seh_pushreg %rbx
+    popq %rbx
+    .seh_endepilogue
+    retq
+    .endr
+    .seh_startepilogue
+    .seh_pushreg %rbx
+    popq %rbx
+    .seh_endepilogue
+    retq
+    .seh_endproc
+
+// OK-LABEL: StartAddress: ep9
+// OK:       Version: 3
+// OK:       Flags [ (0x0)
+// OK:       NumberOfEpilogs: 7
+// OK:       RuntimeFunction {
+// OK:         StartAddress: ep9 +0x
+// OK:         Version: 3
+// OK:         Flags [ (0x4)
+// OK:           ChainInfo (0x4)
+// OK:         ]
+// OK:         NumberOfEpilogs: 2
+// OK:         Chained {
+// OK:           StartAddress: ep9
+
+// V3-3: SAVE_XMM128 boundary at 1048560 (0xFFFF0) vs 1048576 (0x100000).
+savexmm_boundary:
+    .seh_proc savexmm_boundary
+    .seh_stackalloc 1048576
+    subq $1048576, %rsp
+    .seh_savexmm %xmm8, 1048560
+    .seh_savexmm %xmm9, 1048576
+    .seh_endprologue
+    addq $1048576, %rsp
+    retq
+    .seh_endproc
+
+// OK-LABEL: StartAddress: savexmm_boundary
+// OK:       Prolog [3 ops]:
+// OK-NEXT:    [0] IP +0x0007: SAVE_XMM128_FAR Reg=XMM9, Disp=0x100000
+// OK-NEXT:    [1] IP +0x0007: SAVE_XMM128 Reg=XMM8, Disp=0xFFFF0
+// OK-NEXT:    [2] IP +0x0000: ALLOC_HUGE Size=0x100000
+
+//--- err.s
+.text
+.seh_unwindversion 3
+
+bad_v3_regs:
+    .seh_proc bad_v3_regs
+    .seh_stackalloc 32
+    subq $32, %rsp
+    .seh_setframe %r16, 0
+    .seh_savexmm %xmm16, 0
+    .seh_endprologue
+    addq $32, %rsp
+    retq
+    .seh_endproc
+
+// ERR: error: SET_FPREG frame register does not fit in 4 bits (R16-R31 unsupported)
+// ERR: error: SAVE_XMM128 register does not fit in 4 bits (XMM16-XMM31 unsupported)
