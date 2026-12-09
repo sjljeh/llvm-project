@@ -1,0 +1,125 @@
+# REQUIRES: libxml2
+
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: yaml2obj %s --docnum=1 -o %t/norsrc.exe
+# RUN: yaml2obj %s --docnum=2 -o %t/emptyrsrc.exe
+# RUN: yaml2obj %s --docnum=3 -o %t/shortrsrc.exe
+
+## PE image with no .rsrc section emits a clean human-readable error.
+# RUN: not llvm-mt -nologo -inputresource:%t/norsrc.exe -out:%t/out1.manifest 2>&1 | FileCheck %s --check-prefix=NORSRC
+# NORSRC-NOT: Stream Error
+# NORSRC: llvm-mt: error: no resource section found in '{{.*}}norsrc.exe'
+
+## PE image with a zero-sized .rsrc section and ResourceTable.Size == 0 emits a clean error.
+# RUN: not llvm-mt -nologo -inputresource:%t/emptyrsrc.exe -out:%t/out2.manifest 2>&1 | FileCheck %s --check-prefix=EMPTYRSRC
+# EMPTYRSRC-NOT: Stream Error
+# EMPTYRSRC: llvm-mt: error: no resource section found in '{{.*}}emptyrsrc.exe'
+
+## PE image with a truncated/empty .rsrc section payload emits a clean error instead of raw Stream Error.
+# RUN: not llvm-mt -nologo -inputresource:%t/shortrsrc.exe -out:%t/out3.manifest 2>&1 | FileCheck %s --check-prefix=SHORTRSRC
+# SHORTRSRC-NOT: Stream Error
+# SHORTRSRC: llvm-mt: error: no resource section found in '{{.*}}shortrsrc.exe'
+
+--- !COFF
+OptionalHeader:
+  AddressOfEntryPoint: 4096
+  ImageBase:       5368709120
+  SectionAlignment: 4096
+  FileAlignment:   512
+  MajorOperatingSystemVersion: 6
+  MinorOperatingSystemVersion: 0
+  MajorImageVersion: 0
+  MinorImageVersion: 0
+  MajorSubsystemVersion: 6
+  MinorSubsystemVersion: 0
+  Subsystem:       IMAGE_SUBSYSTEM_WINDOWS_CUI
+  DLLCharacteristics: [ ]
+  SizeOfStackReserve: 1048576
+  SizeOfStackCommit: 4096
+  SizeOfHeapReserve: 1048576
+  SizeOfHeapCommit: 4096
+header:
+  Machine:         IMAGE_FILE_MACHINE_AMD64
+  Characteristics: [ IMAGE_FILE_EXECUTABLE_IMAGE, IMAGE_FILE_LARGE_ADDRESS_AWARE ]
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    VirtualAddress:  4096
+    VirtualSize:     4
+    SectionData:     C3909090
+symbols:         []
+...
+--- !COFF
+OptionalHeader:
+  AddressOfEntryPoint: 4096
+  ImageBase:       5368709120
+  SectionAlignment: 4096
+  FileAlignment:   512
+  MajorOperatingSystemVersion: 6
+  MinorOperatingSystemVersion: 0
+  MajorImageVersion: 0
+  MinorImageVersion: 0
+  MajorSubsystemVersion: 6
+  MinorSubsystemVersion: 0
+  Subsystem:       IMAGE_SUBSYSTEM_WINDOWS_CUI
+  DLLCharacteristics: [ ]
+  SizeOfStackReserve: 1048576
+  SizeOfStackCommit: 4096
+  SizeOfHeapReserve: 1048576
+  SizeOfHeapCommit: 4096
+  ResourceTable:
+    RelativeVirtualAddress: 8192
+    Size:            0
+header:
+  Machine:         IMAGE_FILE_MACHINE_AMD64
+  Characteristics: [ IMAGE_FILE_EXECUTABLE_IMAGE, IMAGE_FILE_LARGE_ADDRESS_AWARE ]
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    VirtualAddress:  4096
+    VirtualSize:     4
+    SectionData:     C3909090
+  - Name:            .rsrc
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ ]
+    VirtualAddress:  8192
+    VirtualSize:     0
+    SectionData:     ''
+symbols:         []
+...
+--- !COFF
+OptionalHeader:
+  AddressOfEntryPoint: 4096
+  ImageBase:       5368709120
+  SectionAlignment: 4096
+  FileAlignment:   512
+  MajorOperatingSystemVersion: 6
+  MinorOperatingSystemVersion: 0
+  MajorImageVersion: 0
+  MinorImageVersion: 0
+  MajorSubsystemVersion: 6
+  MinorSubsystemVersion: 0
+  Subsystem:       IMAGE_SUBSYSTEM_WINDOWS_CUI
+  DLLCharacteristics: [ ]
+  SizeOfStackReserve: 1048576
+  SizeOfStackCommit: 4096
+  SizeOfHeapReserve: 1048576
+  SizeOfHeapCommit: 4096
+  ResourceTable:
+    RelativeVirtualAddress: 8192
+    Size:            16
+header:
+  Machine:         IMAGE_FILE_MACHINE_AMD64
+  Characteristics: [ IMAGE_FILE_EXECUTABLE_IMAGE, IMAGE_FILE_LARGE_ADDRESS_AWARE ]
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    VirtualAddress:  4096
+    VirtualSize:     4
+    SectionData:     C3909090
+  - Name:            .rsrc
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ ]
+    VirtualAddress:  8192
+    VirtualSize:     0
+    SectionData:     ''
+symbols:         []
+...

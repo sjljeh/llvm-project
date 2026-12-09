@@ -51,6 +51,9 @@ def guard : P<"GUARD", "Enable or disable Control Flow Guard (CF|NO)">,
 defm tsaware : B<"TSAWARE",
     "Mark image as Terminal Server aware",
     "Clear Terminal Server aware flag">;
+defm cetcompat : B<"CETCOMPAT",
+    "Mark image as compatible with CET Shadow Stack",
+    "Clear CET Shadow Stack compatibility flag">;
 
 // OptionalHeader numeric fields
 def stack : P<"STACK", "Set stack reserve and optional commit size">,

@@ -125,6 +125,10 @@ struct EditOptions {
   uint16_t DllCharSet = 0;
   uint16_t DllCharClear = 0;
 
+  // Extended DLLCharacteristics (IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS).
+  uint32_t ExDllCharSet = 0;
+  uint32_t ExDllCharClear = 0;
+
   // OptionalHeader numeric fields.
   std::optional<uint64_t> StackReserve;
   std::optional<uint64_t> StackCommit;
@@ -172,6 +176,17 @@ struct EditOptions {
     } else {
       DllCharClear |= Bit;
       DllCharSet &= static_cast<uint16_t>(~Bit);
+    }
+  }
+
+  void setExDllChar(uint32_t Bit, bool Enable) {
+    HasEdits = true;
+    if (Enable) {
+      ExDllCharSet |= Bit;
+      ExDllCharClear &= ~Bit;
+    } else {
+      ExDllCharClear |= Bit;
+      ExDllCharSet &= ~Bit;
     }
   }
 };
@@ -787,6 +802,67 @@ static bool applyBaseRelocations(PEImage &Img, uint64_t Delta) {
   return true;
 }
 
+static bool applyExDllCharacteristics(PEImage &Img, uint32_t SetMask,
+                                      uint32_t ClearMask) {
+  if (Img.NumDataDirs > COFF::DEBUG_DIRECTORY) {
+    const data_directory &DbgDir = Img.DataDirs[COFF::DEBUG_DIRECTORY];
+    if (DbgDir.RelativeVirtualAddress != 0 &&
+        DbgDir.Size >= sizeof(debug_directory)) {
+      std::optional<uint64_t> DbgFileOff =
+          Img.rvaToFileOffset(DbgDir.RelativeVirtualAddress, DbgDir.Size);
+      if (!DbgFileOff) {
+        printError(Img.Path + ": debug directory RVA 0x" +
+                   utohexstr(DbgDir.RelativeVirtualAddress) +
+                   " is out of bounds");
+        return false;
+      }
+
+      uint32_t NumEntries =
+          static_cast<uint32_t>(DbgDir.Size / sizeof(debug_directory));
+      for (uint32_t I = 0; I < NumEntries; ++I) {
+        const auto *Entry = reinterpret_cast<const debug_directory *>(
+            Img.Data.data() + *DbgFileOff +
+            uint64_t(I) * sizeof(debug_directory));
+        if (Entry->Type != COFF::IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS)
+          continue;
+
+        if (Entry->SizeOfData < sizeof(uint32_t)) {
+          printError(Img.Path +
+                     ": truncated IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS debug "
+                     "directory entry");
+          return false;
+        }
+
+        std::optional<uint64_t> PayloadOff;
+        if (Entry->AddressOfRawData != 0)
+          PayloadOff = Img.rvaToFileOffset(Entry->AddressOfRawData,
+                                           sizeof(uint32_t));
+        else if (Entry->PointerToRawData != 0 &&
+                 Entry->PointerToRawData <= Img.Data.size() &&
+                 sizeof(uint32_t) <= Img.Data.size() - Entry->PointerToRawData)
+          PayloadOff = Entry->PointerToRawData;
+
+        if (!PayloadOff) {
+          printError(Img.Path +
+                     ": IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS payload is out "
+                     "of bounds");
+          return false;
+        }
+
+        uint32_t Val = support::endian::read32le(Img.Data.data() + *PayloadOff);
+        Val = (Val & ~ClearMask) | SetMask;
+        support::endian::write32le(Img.Data.data() + *PayloadOff, Val);
+        return true;
+      }
+    }
+  }
+
+  printWarning(Img.Path +
+               ": no IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS debug directory "
+               "entry found; cannot update /CETCOMPAT");
+  return true;
+}
+
 static bool applyDependentLoadFlag(PEImage &Img, uint16_t Flag) {
   if (Img.NumDataDirs <= COFF::LOAD_CONFIG_TABLE) {
     printError(Img.Path +
@@ -845,6 +921,13 @@ static bool applyEdits(PEImage &Img, const EditOptions &Opts,
     DllChars = static_cast<uint16_t>((DllChars & ~Opts.DllCharClear) |
                                      Opts.DllCharSet);
     Img.setDllCharacteristics(DllChars);
+  }
+
+  // 2b. Extended DLLCharacteristics (IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS)
+  if (Opts.ExDllCharSet || Opts.ExDllCharClear) {
+    if (!applyExDllCharacteristics(Img, Opts.ExDllCharSet,
+                                   Opts.ExDllCharClear))
+      return false;
   }
 
   // 3. OptionalHeader stack / heap sizes
@@ -1152,6 +1235,12 @@ int llvm_editbin_main(int Argc, char **Argv, const ToolContext &) {
     case OPT_tsaware_no:
       Opts.setDllChar(COFF::IMAGE_DLL_CHARACTERISTICS_TERMINAL_SERVER_AWARE,
                       false);
+      break;
+    case OPT_cetcompat:
+      Opts.setExDllChar(COFF::IMAGE_DLL_CHARACTERISTICS_EX_CET_COMPAT, true);
+      break;
+    case OPT_cetcompat_no:
+      Opts.setExDllChar(COFF::IMAGE_DLL_CHARACTERISTICS_EX_CET_COMPAT, false);
       break;
     case OPT_stack:
       if (!parseReserveCommit("/STACK", A->getValue(), Opts.StackReserve,
