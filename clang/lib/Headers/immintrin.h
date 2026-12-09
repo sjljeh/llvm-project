@@ -696,4 +696,107 @@ _div128(__int64 _HighDividend, __int64 _LowDividend, __int64 _Divisor,
 
 #endif /* defined(_MSC_VER) && __has_extension(gnu_asm) */
 
+#if defined(_MSC_VER) && (defined(__i386__) || defined(__x86_64__)) &&         \
+    !defined(__arm64ec__)
+#define __DEFAULT_FN_ATTRS __attribute__((__always_inline__, __nodebug__))
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* MSVC runtime and compile-time ISA dispatch helpers (feature bits are defined
+ * in <isa_availability.h>). __isa_inverted and __arch_inverted() use cleared
+ * bits (0) to signal ISA support. */
+extern unsigned long long __isa_inverted;
+extern unsigned __avx10_version;
+
+#ifdef __cplusplus
+static __inline__ bool __DEFAULT_FN_ATTRS
+__check_isa_support(unsigned __x, unsigned __v = 0)
+#else
+static __inline__ _Bool __DEFAULT_FN_ATTRS
+__check_isa_support(unsigned __x, unsigned __v)
+#endif
+{
+  return ((__x & __isa_inverted) == 0) && (__avx10_version >= __v);
+}
+
+static __inline__ unsigned __DEFAULT_FN_ATTRS __arch_inverted(void) {
+  unsigned __inv = ~0u;
+#if defined(__SSE2__)
+  __inv &= ~0x00000001u; /* __IA_SUPPORT_VECTOR128 */
+#endif
+#if defined(__AVX2__)
+  __inv &= ~0x00000002u; /* __IA_SUPPORT_VECTOR256 */
+#endif
+#if defined(__AVX512F__) || defined(__AVX10_1_512__) || defined(__AVX10_2_512__)
+  __inv &= ~0x00000004u; /* __IA_SUPPORT_VECTOR512 */
+#endif
+#if defined(__AVX10_1__) || defined(__AVX10_2__) || defined(__AVX10_VER__)
+  __inv &= ~0x00000008u; /* __IA_SUPPORT_AVX10 */
+#endif
+#if defined(__SSE4_2__)
+  __inv &= ~0x00000010u; /* __IA_SUPPORT_SSE42 */
+#endif
+#if defined(__AVX512F__) || defined(__AVX10_1__) || defined(__AVX10_2__)
+  __inv &= ~0x00000020u; /* __IA_SUPPORT_SV128X */
+#endif
+#if defined(__AVX10_2__) || (defined(__AVX10_VER__) && __AVX10_VER__ >= 2)
+  __inv &= ~0x00000040u; /* __IA_SUPPORT_AVX10_2 */
+#endif
+#if defined(__APX_F__)
+  __inv &= ~0x00000080u; /* __IA_SUPPORT_APX */
+#endif
+#if defined(__AVX512FP16__) || defined(__AVX10_1__) || defined(__AVX10_2__)
+  __inv &= ~0x01000000u; /* __IA_SUPPORT_FP16 */
+#endif
+  return __inv;
+}
+
+static __inline__ unsigned __DEFAULT_FN_ATTRS __arch_avx10ver(void) {
+#if defined(__AVX10_VER__)
+  return __AVX10_VER__;
+#elif defined(__AVX10_2__)
+  return 2u;
+#elif defined(__AVX10_1__)
+  return 1u;
+#else
+  return 0u;
+#endif
+}
+
+#ifdef __cplusplus
+static __inline__ bool __DEFAULT_FN_ATTRS
+__check_arch_support(unsigned __x, unsigned __v = 0)
+#else
+static __inline__ _Bool __DEFAULT_FN_ATTRS
+__check_arch_support(unsigned __x, unsigned __v)
+#endif
+{
+  return ((__x & __arch_inverted()) == 0) && (__arch_avx10ver() >= __v);
+}
+
+#if !defined(__IA_SUPPORT_VECTOR128)
+#define __IA_SUPPORT_VECTOR128 0x00000001
+#define __IA_SUPPORT_VECTOR256 0x00000002
+#define __IA_SUPPORT_VECTOR512 0x00000004
+#endif
+
+static __inline__ unsigned __DEFAULT_FN_ATTRS _get_vlen(void) {
+  unsigned __arch_inv = __arch_inverted();
+  if ((__arch_inv & __IA_SUPPORT_VECTOR512) == 0)
+    return 512u;
+  else if ((__arch_inv & __IA_SUPPORT_VECTOR256) == 0)
+    return 256u;
+  else if ((__arch_inv & __IA_SUPPORT_VECTOR128) == 0)
+    return 128u;
+  else
+    return 0u;
+}
+
+#ifdef __cplusplus
+}
+#endif
+#undef __DEFAULT_FN_ATTRS
+#endif /* defined(_MSC_VER) && (defined(__i386__) || defined(__x86_64__)) && !defined(__arm64ec__) */
+
 #endif /* __IMMINTRIN_H */

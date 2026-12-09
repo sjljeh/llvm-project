@@ -503,7 +503,176 @@ unsigned int __svc(unsigned int, ...);
 
 void __cdecl __prefetch2(const void *, unsigned char);
 
+#define __emit(__opcode)                                                       \
+  __asm__ __volatile__(".inst %c0"                                             \
+                       :                                                       \
+                       : "i"((unsigned __int64)(unsigned __int32)(__opcode)))
+
 #endif
+
+#if defined(__arm64ec__)
+static __inline__ void __DEFAULT_FN_ATTRS
+_Arm64XGenerateThunk(unsigned int __kind) {
+  (void)__kind;
+}
+#endif
+
+/*----------------------------------------------------------------------------*\
+|* Saturating arithmetic intrinsics (MSVC 17.11+)
+\*----------------------------------------------------------------------------*/
+static __inline__ signed char __DEFAULT_FN_ATTRS
+_sat_add_i8(signed char __a, signed char __b) {
+  signed char __res;
+  if (__builtin_add_overflow(__a, __b, &__res)) {
+    if (__a < 0)
+      return (signed char)(-127 - 1);
+    return (signed char)127;
+  }
+  return __res;
+}
+
+static __inline__ signed short __DEFAULT_FN_ATTRS
+_sat_add_i16(signed short __a, signed short __b) {
+  signed short __res;
+  if (__builtin_add_overflow(__a, __b, &__res)) {
+    if (__a < 0)
+      return (signed short)(-32767 - 1);
+    return (signed short)32767;
+  }
+  return __res;
+}
+
+static __inline__ signed int __DEFAULT_FN_ATTRS
+_sat_add_i32(signed int __a, signed int __b) {
+  signed int __res;
+  if (__builtin_add_overflow(__a, __b, &__res)) {
+    if (__a < 0)
+      return -2147483647 - 1;
+    return 2147483647;
+  }
+  return __res;
+}
+
+static __inline__ signed __int64 __DEFAULT_FN_ATTRS
+_sat_add_i64(signed __int64 __a, signed __int64 __b) {
+  signed __int64 __res;
+  if (__builtin_add_overflow(__a, __b, &__res)) {
+    signed __int64 __max = (signed __int64)(~((unsigned __int64)0) >> 1);
+    if (__a < 0)
+      return -__max - 1;
+    return __max;
+  }
+  return __res;
+}
+
+static __inline__ unsigned char __DEFAULT_FN_ATTRS
+_sat_add_u8(unsigned char __a, unsigned char __b) {
+  unsigned char __res;
+  if (__builtin_add_overflow(__a, __b, &__res))
+    return (unsigned char)0xFFu;
+  return __res;
+}
+
+static __inline__ unsigned short __DEFAULT_FN_ATTRS
+_sat_add_u16(unsigned short __a, unsigned short __b) {
+  unsigned short __res;
+  if (__builtin_add_overflow(__a, __b, &__res))
+    return (unsigned short)0xFFFFu;
+  return __res;
+}
+
+static __inline__ unsigned int __DEFAULT_FN_ATTRS
+_sat_add_u32(unsigned int __a, unsigned int __b) {
+  unsigned int __res;
+  if (__builtin_add_overflow(__a, __b, &__res))
+    return ~0u;
+  return __res;
+}
+
+static __inline__ unsigned __int64 __DEFAULT_FN_ATTRS
+_sat_add_u64(unsigned __int64 __a, unsigned __int64 __b) {
+  unsigned __int64 __res;
+  if (__builtin_add_overflow(__a, __b, &__res))
+    return ~((unsigned __int64)0);
+  return __res;
+}
+
+static __inline__ signed char __DEFAULT_FN_ATTRS
+_sat_sub_i8(signed char __a, signed char __b) {
+  signed char __res;
+  if (__builtin_sub_overflow(__a, __b, &__res)) {
+    if (__a < 0)
+      return (signed char)(-127 - 1);
+    return (signed char)127;
+  }
+  return __res;
+}
+
+static __inline__ signed short __DEFAULT_FN_ATTRS
+_sat_sub_i16(signed short __a, signed short __b) {
+  signed short __res;
+  if (__builtin_sub_overflow(__a, __b, &__res)) {
+    if (__a < 0)
+      return (signed short)(-32767 - 1);
+    return (signed short)32767;
+  }
+  return __res;
+}
+
+static __inline__ signed int __DEFAULT_FN_ATTRS
+_sat_sub_i32(signed int __a, signed int __b) {
+  signed int __res;
+  if (__builtin_sub_overflow(__a, __b, &__res)) {
+    if (__a < 0)
+      return -2147483647 - 1;
+    return 2147483647;
+  }
+  return __res;
+}
+
+static __inline__ signed __int64 __DEFAULT_FN_ATTRS
+_sat_sub_i64(signed __int64 __a, signed __int64 __b) {
+  signed __int64 __res;
+  if (__builtin_sub_overflow(__a, __b, &__res)) {
+    signed __int64 __max = (signed __int64)(~((unsigned __int64)0) >> 1);
+    if (__a < 0)
+      return -__max - 1;
+    return __max;
+  }
+  return __res;
+}
+
+static __inline__ unsigned char __DEFAULT_FN_ATTRS
+_sat_sub_u8(unsigned char __a, unsigned char __b) {
+  unsigned char __res;
+  if (__builtin_sub_overflow(__a, __b, &__res))
+    return 0;
+  return __res;
+}
+
+static __inline__ unsigned short __DEFAULT_FN_ATTRS
+_sat_sub_u16(unsigned short __a, unsigned short __b) {
+  unsigned short __res;
+  if (__builtin_sub_overflow(__a, __b, &__res))
+    return 0;
+  return __res;
+}
+
+static __inline__ unsigned int __DEFAULT_FN_ATTRS
+_sat_sub_u32(unsigned int __a, unsigned int __b) {
+  unsigned int __res;
+  if (__builtin_sub_overflow(__a, __b, &__res))
+    return 0;
+  return __res;
+}
+
+static __inline__ unsigned __int64 __DEFAULT_FN_ATTRS
+_sat_sub_u64(unsigned __int64 __a, unsigned __int64 __b) {
+  unsigned __int64 __res;
+  if (__builtin_sub_overflow(__a, __b, &__res))
+    return 0;
+  return __res;
+}
 
 /*----------------------------------------------------------------------------*\
 |* Privileged intrinsics
