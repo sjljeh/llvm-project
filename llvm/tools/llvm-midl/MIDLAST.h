@@ -69,6 +69,9 @@ struct MidlOptions {
   bool EmitServerStub = true;
   bool Robust = true;
   bool NoLogo = false;
+  bool NoStamp = false;
+  bool Sal = false;
+  bool SalLocal = false;
   bool WarnAsError = false;
   bool NoWarn = false;
   int WarnLevel = 1;
