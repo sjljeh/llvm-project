@@ -48,6 +48,12 @@
 # ALL-NEXT:   VolatileMetadataPointer: 0x2
 # ALL-NEXT:   GuardEHContinuationTable: 0x0
 # ALL-NEXT:   GuardEHContinuationCount: 0
+# ALL-NEXT:   GuardXFGCheckFunctionPointer: 0x5
+# ALL-NEXT:   GuardXFGDispatchFunctionPointer: 0x6
+# ALL-NEXT:   GuardXFGTableDispatchFunctionPointer: 0x7
+# ALL-NEXT:   CastGuardOsDeterminedFailureMode: 0x8
+# ALL-NEXT:   GuardMemcpyFunctionPointer: 0x0
+# ALL-NEXT:   UmaFunctionPointers: 0x0
 # ALL-NEXT: ]
 
 --- !COFF
@@ -170,7 +176,7 @@ symbols: []
 # DEF: Arch: x86_64
 # DEF: AddressSize: 64bit
 # DEF: LoadConfig [
-# DEF:   Size: 0x138
+# DEF:   Size: 0x148
 # DEF:   MajorVersion: 0x0
 # DEF:   MinorVersion: 0x0
 # DEF:   GuardEHContinuationCount: 0
