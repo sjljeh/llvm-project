@@ -11,8 +11,13 @@
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringMap.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/Support/Endian.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/FormatVariadic.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Path.h"
+#include "llvm/Support/Process.h"
 #include "llvm/Support/SHA1.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -184,8 +189,53 @@ std::pair<uint16_t, uint16_t> AttributeList::getVersion() const {
   return {static_cast<uint16_t>(Maj), static_cast<uint16_t>(Min)};
 }
 
+static std::string mangleCGenericArg(const TypeRef &T, bool NsPrefix,
+                                     StringRef CurNamespace) {
+  StringRef B = T.BaseName;
+  if (B == "String" || B == "HSTRING")
+    return "HSTRING";
+  if (B == "Int32" || B == "INT32")
+    return "int";
+  if (B == "UInt32" || B == "UINT32")
+    return "UINT32";
+  if (B == "Int64" || B == "INT64")
+    return "INT64";
+  if (B == "UInt64" || B == "UINT64")
+    return "UINT64";
+  if (B == "Int16" || B == "INT16")
+    return "INT16";
+  if (B == "UInt16" || B == "UINT16")
+    return "UINT16";
+  if (B == "UInt8" || B == "Byte")
+    return "BYTE";
+  if (B == "Boolean" || B == "boolean")
+    return "boolean";
+  if (B == "Single")
+    return "FLOAT";
+  if (B == "Double")
+    return "DOUBLE";
+  if (B == "Guid" || B == "GUID")
+    return "GUID";
+  if (B == "Object" || B == "IInspectable")
+    return "IInspectable";
+  std::string Raw = T.toCType(/*WinRT=*/true, NsPrefix, /*IsCpp=*/false,
+                              CurNamespace);
+  std::string Out;
+  for (char C : Raw)
+    if (std::isalnum(static_cast<unsigned char>(C)) || C == '_')
+      Out.push_back(C);
+  return Out;
+}
+
 std::string TypeRef::toCType(bool WinRT, bool NsPrefix, bool IsCpp,
                              StringRef CurNamespace) const {
+  if (IsSafeArray && !WinRT) {
+    std::string Out = "SAFEARRAY *";
+    for (int I = 0; I < PointerDepth; ++I)
+      Out += " *";
+    return Out;
+  }
+
   std::string Out;
   if (IsConst)
     Out += "const ";
@@ -225,7 +275,44 @@ std::string TypeRef::toCType(bool WinRT, bool NsPrefix, bool IsCpp,
   };
 
   if (WinRT) {
-    if (auto Mapped = mapWinRTPrimitive(BaseName)) {
+    if (!GenericArgs.empty()) {
+      if (IsCpp) {
+        if (BaseName.find('.') != std::string::npos) {
+          if (NsPrefix)
+            Out += "ABI::";
+          for (char C : BaseName) {
+            if (C == '.')
+              Out += "::";
+            else
+              Out.push_back(C);
+          }
+        } else {
+          Out += BaseName;
+        }
+        Out += "<";
+        for (size_t I = 0; I < GenericArgs.size(); ++I) {
+          if (I > 0)
+            Out += ", ";
+          Out += GenericArgs[I].toCType(WinRT, NsPrefix, /*IsCpp=*/true,
+                                        CurNamespace);
+        }
+        Out += ">";
+      } else {
+        // C ABI mangled parameterized interface name: __F<Short>_<Arity>_<Arg>
+        StringRef Short = BaseName;
+        size_t Dot = Short.rfind('.');
+        if (Dot != StringRef::npos)
+          Short = Short.slice(Dot + 1, Short.size());
+        Out += "__F";
+        Out += Short.str();
+        Out += "_";
+        Out += std::to_string(GenericArgs.size());
+        for (const auto &Arg : GenericArgs) {
+          Out += "_";
+          Out += mangleCGenericArg(Arg, NsPrefix, CurNamespace);
+        }
+      }
+    } else if (auto Mapped = mapWinRTPrimitive(BaseName)) {
       Out += Mapped->str();
     } else if (BaseName.find('.') != std::string::npos) {
       if (IsCpp) {
@@ -288,7 +375,7 @@ std::string TypeRef::toCType(bool WinRT, bool NsPrefix, bool IsCpp,
 }
 
 std::string TypeRef::toWinRTSeedType(StringRef CurNamespace) const {
-  std::string Base = BaseName;
+  std::string Base = WinMDOverrideBase.empty() ? BaseName : WinMDOverrideBase;
   if (Base == "INT32" || Base == "int" || Base == "long")
     Base = "Int32";
   else if (Base == "UINT32" || Base == "unsigned int" || Base == "unsigned long")
@@ -315,21 +402,42 @@ std::string TypeRef::toWinRTSeedType(StringRef CurNamespace) const {
     Base = "Char";
   else if (Base == "GUID")
     Base = "Guid";
-  else if (Base != "void" && Base != "HRESULT" && Base != "Boolean" &&
-           Base != "Int8" && Base != "UInt8" && Base != "Int16" &&
-           Base != "UInt16" && Base != "Int32" && Base != "UInt32" &&
-           Base != "Int64" && Base != "UInt64" && Base != "Single" &&
-           Base != "Double" && Base != "Char" && Base != "String" &&
-           Base != "Guid" && Base != "Object" && Base != "IInspectable" &&
-           Base.find('.') == std::string::npos && !CurNamespace.empty()) {
+  else if (Base == "EventRegistrationToken") {
+    if (PointerDepth > 0)
+      Base = "Windows.Foundation.EventRegistrationToken";
+  } else if (Base == "Object" || Base == "IInspectable") {
+    Base = "Object*";
+  } else if (Base != "void" && Base != "HRESULT" && Base != "Boolean" &&
+             Base != "Int8" && Base != "UInt8" && Base != "Int16" &&
+             Base != "UInt16" && Base != "Int32" && Base != "UInt32" &&
+             Base != "Int64" && Base != "UInt64" && Base != "Single" &&
+             Base != "Double" && Base != "Char" && Base != "String" &&
+             Base != "Guid" && Base.find('.') == std::string::npos &&
+             !CurNamespace.empty()) {
     Base = (CurNamespace + "." + Base).str();
   }
+
+  if (!GenericArgs.empty()) {
+    Base += "<";
+    for (size_t I = 0; I < GenericArgs.size(); ++I) {
+      if (I > 0)
+        Base += ",";
+      Base += GenericArgs[I].toWinRTSeedType(CurNamespace);
+    }
+    Base += ">";
+  }
+
+  if (IsArray)
+    Base = "UInt32," + Base + "*";
+
   for (int I = 0; I < PointerDepth; ++I)
     Base += "*";
   return Base;
 }
 
 std::string MethodDecl::getEffectiveName() const {
+  if (auto MN = Attrs.getFirstArg("method_name"))
+    return *MN;
   if (Attrs.has("propget"))
     return "get_" + Name;
   if (Attrs.has("propput"))
@@ -341,18 +449,21 @@ std::string MethodDecl::getEffectiveName() const {
 
 bool MIDLUnit::hasObjectInterfaces() const {
   for (const auto &I : Interfaces)
-    if (!I.IsForwardDecl && I.isObjectInterface())
+    if (!I.IsImported && !I.IsForwardDecl && I.isObjectInterface())
       return true;
   for (const auto &L : Libraries)
     for (const auto &I : L.Interfaces)
-      if (!I.IsForwardDecl && I.isObjectInterface())
+      if (!I.IsImported && !I.IsForwardDecl && I.isObjectInterface())
         return true;
-  return !RuntimeClasses.empty();
+  for (const auto &RC : RuntimeClasses)
+    if (!RC.IsImported)
+      return true;
+  return false;
 }
 
 bool MIDLUnit::hasRpcInterfaces() const {
   for (const auto &I : Interfaces)
-    if (!I.IsForwardDecl && !I.isObjectInterface())
+    if (!I.IsImported && !I.IsForwardDecl && !I.isObjectInterface())
       return true;
   return false;
 }
@@ -413,7 +524,61 @@ struct Token {
   TokKind Kind = TokKind::Eof;
   std::string Text;
   SourceLoc Loc;
+  bool IsWide = false;
 };
+
+static std::string unescapeCString(StringRef Raw) {
+  std::string Out;
+  Out.reserve(Raw.size());
+  for (size_t I = 0; I < Raw.size(); ++I) {
+    if (Raw[I] == '\\' && I + 1 < Raw.size()) {
+      ++I;
+      switch (Raw[I]) {
+      case 'n': Out.push_back('\n'); break;
+      case 'r': Out.push_back('\r'); break;
+      case 't': Out.push_back('\t'); break;
+      case '\\': Out.push_back('\\'); break;
+      case '"': Out.push_back('"'); break;
+      case '\'': Out.push_back('\''); break;
+      case '0': Out.push_back('\0'); break;
+      default: Out.push_back(Raw[I]); break;
+      }
+    } else {
+      Out.push_back(Raw[I]);
+    }
+  }
+  return Out;
+}
+
+static int64_t decodeCharLiteral(StringRef Raw) {
+  if (Raw.empty())
+    return 0;
+  if (Raw[0] == '\\' && Raw.size() >= 2) {
+    switch (Raw[1]) {
+    case 'n': return '\n';
+    case 'r': return '\r';
+    case 't': return '\t';
+    case '\\': return '\\';
+    case '\'': return '\'';
+    case '"': return '"';
+    case '0': return '\0';
+    case 'x':
+    case 'X': {
+      uint64_t V = 0;
+      Raw.drop_front(2).getAsInteger(16, V);
+      return static_cast<int64_t>(V);
+    }
+    default:
+      if (Raw[1] >= '0' && Raw[1] <= '7') {
+        uint64_t V = 0;
+        Raw.drop_front(1).getAsInteger(8, V);
+        return static_cast<int64_t>(V);
+      }
+      return static_cast<unsigned char>(Raw[1]);
+    }
+  }
+  return static_cast<unsigned char>(Raw[0]);
+}
 
 class Lexer {
 public:
@@ -426,9 +591,9 @@ public:
       if (Pos >= Src.size())
         break;
 
-      // Preprocessor line directives (#line N "file" or # N "file")
+      // Preprocessor directives (#line N "file", # N "file", #pragma midl_echo)
       if (Src[Pos] == '#' && AtLineStart) {
-        parseLineDirective();
+        parseLineDirective(Tokens);
         continue;
       }
 
@@ -437,8 +602,10 @@ public:
       char C = Src[Pos];
 
       // Wide string / char prefix
+      bool IsWide = false;
       if (C == 'L' && Pos + 1 < Src.size() &&
           (Src[Pos + 1] == '"' || Src[Pos + 1] == '\'')) {
+        IsWide = true;
         advance();
         C = Src[Pos];
       }
@@ -447,14 +614,14 @@ public:
         auto S = lexString(Loc);
         if (!S)
           return S.takeError();
-        Tokens.push_back({TokKind::String, std::move(*S), Loc});
+        Tokens.push_back({TokKind::String, std::move(*S), Loc, IsWide});
         continue;
       }
       if (C == '\'') {
         auto Ch = lexChar(Loc);
         if (!Ch)
           return Ch.takeError();
-        Tokens.push_back({TokKind::Char, std::move(*Ch), Loc});
+        Tokens.push_back({TokKind::Char, std::move(*Ch), Loc, IsWide});
         continue;
       }
       if (std::isalpha(static_cast<unsigned char>(C)) || C == '_') {
@@ -464,7 +631,7 @@ public:
                 Src[Pos] == '_'))
           advance();
         Tokens.push_back(
-            {TokKind::Ident, Src.slice(Start, Pos).str(), Loc});
+            {TokKind::Ident, Src.slice(Start, Pos).str(), Loc, false});
         continue;
       }
       if (std::isdigit(static_cast<unsigned char>(C))) {
@@ -474,7 +641,7 @@ public:
                 Src[Pos] == '.'))
           advance();
         Tokens.push_back(
-            {TokKind::Number, Src.slice(Start, Pos).str(), Loc});
+            {TokKind::Number, Src.slice(Start, Pos).str(), Loc, false});
         continue;
       }
 
@@ -484,19 +651,19 @@ public:
         if (C == ':' && N == ':') {
           advance();
           advance();
-          Tokens.push_back({TokKind::ColonColon, "::", Loc});
+          Tokens.push_back({TokKind::ColonColon, "::", Loc, false});
           continue;
         }
         if (C == '<' && N == '<') {
           advance();
           advance();
-          Tokens.push_back({TokKind::ShiftLeft, "<<", Loc});
+          Tokens.push_back({TokKind::ShiftLeft, "<<", Loc, false});
           continue;
         }
         if (C == '>' && N == '>') {
           advance();
           advance();
-          Tokens.push_back({TokKind::ShiftRight, ">>", Loc});
+          Tokens.push_back({TokKind::ShiftRight, ">>", Loc, false});
           continue;
         }
       }
@@ -529,13 +696,14 @@ public:
       case '!': K = TokKind::Bang; break;
       case '?': K = TokKind::Question; break;
       default:
-        return createStringError(inconvertibleErrorCode(),
-                                 formatv("{0}:{1}:{2}: error: unexpected character '{3}'",
-                                         Loc.File, Loc.Line, Loc.Col, C));
+        return createStringError(
+            inconvertibleErrorCode(),
+            formatv("{0}:{1}:{2}: error: unexpected character '{3}'", Loc.File,
+                    Loc.Line, Loc.Col, C));
       }
-      Tokens.push_back({K, std::string(1, C), Loc});
+      Tokens.push_back({K, std::string(1, C), Loc, false});
     }
-    Tokens.push_back({TokKind::Eof, "", {CurFile, Line, Col}});
+    Tokens.push_back({TokKind::Eof, "", {CurFile, Line, Col}, false});
     return Tokens;
   }
 
@@ -589,13 +757,39 @@ private:
     }
   }
 
-  void parseLineDirective() {
+  void parseLineDirective(std::vector<Token> &Tokens) {
+    SourceLoc Loc{CurFile, Line, Col};
     // Skip '#'
     advance();
     size_t LineStart = Pos;
     while (Pos < Src.size() && Src[Pos] != '\n')
       advance();
     StringRef Dir = Src.slice(LineStart, Pos).trim();
+
+    // Handle #pragma midl_echo("...") by injecting a synthetic cpp_quote.
+    StringRef PragmaRest = Dir;
+    if (PragmaRest.consume_front("pragma")) {
+      PragmaRest = PragmaRest.ltrim();
+      if (PragmaRest.consume_front("midl_echo")) {
+        PragmaRest = PragmaRest.trim();
+        if (PragmaRest.consume_front("(") && PragmaRest.consume_back(")")) {
+          PragmaRest = PragmaRest.trim();
+          std::string Text;
+          if (PragmaRest.consume_front("\"") && PragmaRest.consume_back("\""))
+            Text = unescapeCString(PragmaRest);
+          else
+            Text = PragmaRest.str();
+          Tokens.push_back({TokKind::Ident, "cpp_quote", Loc, false});
+          Tokens.push_back({TokKind::LParen, "(", Loc, false});
+          Tokens.push_back({TokKind::String, std::move(Text), Loc, false});
+          Tokens.push_back({TokKind::RParen, ")", Loc, false});
+        }
+      }
+      if (Pos < Src.size() && Src[Pos] == '\n')
+        advance();
+      return;
+    }
+
     if (Dir.consume_front("line"))
       Dir = Dir.ltrim();
     unsigned NewLine = 0;
@@ -623,8 +817,8 @@ private:
       if (Src[Pos] == '\n')
         return createStringError(
             inconvertibleErrorCode(),
-            formatv("{0}:{1}:{2}: error: unterminated string literal",
-                    Loc.File, Loc.Line, Loc.Col));
+            formatv("{0}:{1}:{2}: error: unterminated string literal", Loc.File,
+                    Loc.Line, Loc.Col));
       if (Src[Pos] == '\\' && Pos + 1 < Src.size()) {
         advance();
         char Esc = Src[Pos];
@@ -647,8 +841,8 @@ private:
     if (Pos >= Src.size())
       return createStringError(
           inconvertibleErrorCode(),
-          formatv("{0}:{1}:{2}: error: unterminated string literal",
-                  Loc.File, Loc.Line, Loc.Col));
+          formatv("{0}:{1}:{2}: error: unterminated string literal", Loc.File,
+                  Loc.Line, Loc.Col));
     advance(); // closing '"'
     return Out;
   }
@@ -675,34 +869,109 @@ private:
 };
 
 //===----------------------------------------------------------------------===//
+// Import Resolution Context
+//===----------------------------------------------------------------------===//
+
+struct ImportContext {
+  const MidlOptions &Opts;
+  ImportReaderFn Reader;
+  StringSet<> VisitedFiles;
+  StringMap<int64_t> ConstValues;
+  MIDLUnit *RootUnit = nullptr;
+
+  std::optional<std::string> resolveImportPath(StringRef ImportName,
+                                               StringRef ImportingFile) const {
+    if (sys::path::is_absolute(ImportName) && sys::fs::exists(ImportName))
+      return ImportName.str();
+
+    // 1. Directory of the importing file.
+    StringRef CurDir = sys::path::parent_path(ImportingFile);
+    if (!CurDir.empty()) {
+      SmallString<256> Cand(CurDir);
+      sys::path::append(Cand, ImportName);
+      if (sys::fs::exists(Cand))
+        return std::string(Cand.str());
+    }
+
+    // 2. Explicit /I include directories.
+    for (const auto &Dir : Opts.IncludeDirs) {
+      SmallString<256> Cand(Dir);
+      sys::path::append(Cand, ImportName);
+      if (sys::fs::exists(Cand))
+        return std::string(Cand.str());
+    }
+
+    // 3. Default INCLUDE environment variable (unless /no_def_idir).
+    if (!Opts.NoDefInclude) {
+      if (auto IncEnv = sys::Process::GetEnv("INCLUDE")) {
+        SmallVector<StringRef, 8> Dirs;
+#ifdef _WIN32
+        StringRef(*IncEnv).split(Dirs, ';', -1, false);
+#else
+        StringRef(*IncEnv).split(Dirs, ':', -1, false);
+#endif
+        for (StringRef Dir : Dirs) {
+          SmallString<256> Cand(Dir.trim());
+          if (Cand.empty())
+            continue;
+          sys::path::append(Cand, ImportName);
+          if (sys::fs::exists(Cand))
+            return std::string(Cand.str());
+        }
+      }
+    }
+    return std::nullopt;
+  }
+};
+
+static std::string canonicalizePathKey(StringRef Path) {
+  SmallString<256> Real;
+  if (!sys::fs::real_path(Path, Real)) {
+    std::string S(Real.str());
+#ifdef _WIN32
+    for (char &C : S)
+      C = static_cast<char>(std::tolower(static_cast<unsigned char>(C)));
+#endif
+    return S;
+  }
+  std::string S = Path.str();
+#ifdef _WIN32
+  for (char &C : S)
+    C = static_cast<char>(std::tolower(static_cast<unsigned char>(C)));
+#endif
+  return S;
+}
+
+//===----------------------------------------------------------------------===//
 // Recursive-Descent IDL Parser
 //===----------------------------------------------------------------------===//
 
 class Parser {
 public:
-  Parser(std::vector<Token> Toks, StringRef File, const MidlOptions &Opts)
-      : Toks(std::move(Toks)), Opts(Opts) {
-    Unit.SourceFile = File.str();
-  }
+  Parser(std::vector<Token> Toks, StringRef File, ImportContext &Ctx,
+         bool IsImported)
+      : Toks(std::move(Toks)), CurFile(File.str()), Ctx(Ctx),
+        IsImported(IsImported) {}
 
-  Expected<MIDLUnit> parse() {
+  Error parseIntoUnit() {
     while (!at(TokKind::Eof)) {
       if (Error E = parseTopLevelItem(/*InLibrary=*/nullptr))
-        return std::move(E);
+        return E;
     }
-    (void)Opts;
-    return std::move(Unit);
+    return Error::success();
   }
 
 private:
   std::vector<Token> Toks;
   size_t Idx = 0;
-  const MidlOptions &Opts;
-  MIDLUnit Unit;
+  std::string CurFile;
+  ImportContext &Ctx;
+  bool IsImported = false;
   std::string CurNamespace;
-  StringMap<int64_t> ConstValues;
 
+  MIDLUnit &unit() { return *Ctx.RootUnit; }
   const Token &cur() const { return Toks[Idx]; }
+  Token &curMut() { return Toks[Idx]; }
   const Token &peek(size_t Offset) const {
     return (Idx + Offset < Toks.size()) ? Toks[Idx + Offset] : Toks.back();
   }
@@ -759,6 +1028,19 @@ private:
     }
   }
 
+  static bool isPointerOrTypeQual(StringRef S) {
+    return S == "const" || S == "volatile" || S == "far" || S == "near" ||
+           S == "FAR" || S == "NEAR" || S == "__RPC_FAR" || S == "MIDL_PASS" ||
+           S == "__RPC_UNIQUE_POINTER" || S == "__RPC_REF_POINTER" ||
+           S == "__unaligned";
+  }
+
+  static bool isCallingConv(StringRef S) {
+    return S == "__stdcall" || S == "__cdecl" || S == "__fastcall" ||
+           S == "STDMETHODCALLTYPE" || S == "CALLBACK" || S == "WINAPI" ||
+           S == "APIENTRY" || S == "__RPC_API" || S == "RPC_ENTRY";
+  }
+
   Expected<AttributeList> parseAttributes() {
     AttributeList List;
     while (match(TokKind::LBracket)) {
@@ -770,8 +1052,6 @@ private:
         Attr.Name = consume().Text;
 
         if (match(TokKind::LParen)) {
-          // Parse comma-separated attribute arguments, carefully preserving
-          // GUIDs (11111111-2222-...), dotted names, expressions, and strings.
           while (!at(TokKind::RParen) && !at(TokKind::Eof)) {
             std::string Arg;
             int ParenDepth = 0;
@@ -784,10 +1064,7 @@ private:
               else if (at(TokKind::RParen))
                 --ParenDepth;
               Token T = consume();
-              if (T.Kind == TokKind::String)
-                Arg += T.Text;
-              else
-                Arg += T.Text;
+              Arg += T.Text;
             }
             Attr.Args.push_back(std::move(Arg));
             if (!match(TokKind::Comma))
@@ -819,9 +1096,9 @@ private:
     return Name;
   }
 
-  Expected<TypeRef> parseTypeRef() {
+  /// Parse the base type portion (without declarator-level '*' stars).
+  Expected<TypeRef> parseBaseTypeRef() {
     TypeRef TR;
-    // Leading qualifiers / storage / SAL-like specifiers
     bool KeepReading = true;
     while (KeepReading) {
       KeepReading = false;
@@ -843,9 +1120,8 @@ private:
       } else if (matchIdent("union")) {
         TR.IsUnionTag = true;
         KeepReading = true;
-      } else if (matchIdent("volatile") || matchIdent("far") ||
-                 matchIdent("near") || matchIdent("__RPC_FAR") ||
-                 matchIdent("MIDL_PASS")) {
+      } else if (at(TokKind::Ident) && isPointerOrTypeQual(cur().Text)) {
+        consume();
         KeepReading = true;
       }
     }
@@ -856,14 +1132,27 @@ private:
         return QName.takeError();
       TR.BaseName = std::move(*QName);
 
-      // Handle multi-word C integer types: "long long", "short int", "long int",
-      // "__int64", "unsigned long", etc.
-      if (TR.BaseName == "long" && (atIdent("long") || atIdent("int"))) {
-        TR.BaseName += " ";
-        TR.BaseName += consume().Text;
-      } else if (TR.BaseName == "short" && atIdent("int")) {
-        TR.BaseName += " ";
-        TR.BaseName += consume().Text;
+      // Handle SAFEARRAY(ElemType)
+      if (TR.BaseName == "SAFEARRAY" && match(TokKind::LParen)) {
+        TR.IsSafeArray = true;
+        auto Elem = parseTypeRef();
+        if (!Elem)
+          return Elem.takeError();
+        TR.GenericArgs.push_back(std::move(*Elem));
+        if (Error E = expect(TokKind::RParen, "')' after SAFEARRAY element type"))
+          return std::move(E);
+      } else {
+        // Multi-word C integer types: "long long", "short int", "long int",
+        // "hyper int", etc.
+        if (TR.BaseName == "long" && (atIdent("long") || atIdent("int"))) {
+          TR.BaseName += " ";
+          TR.BaseName += consume().Text;
+          if (TR.BaseName == "long long" && atIdent("int"))
+            consume();
+        } else if (TR.BaseName == "short" && atIdent("int")) {
+          TR.BaseName += " ";
+          TR.BaseName += consume().Text;
+        }
       }
     } else if (TR.IsUnsigned || TR.IsSigned) {
       TR.BaseName = "int";
@@ -871,13 +1160,17 @@ private:
       return errorHere("expected type name");
     }
 
-    // Optional trailing const (e.g. "long const *")
-    if (matchIdent("const"))
-      TR.IsConst = true;
+    // Optional trailing const / qualifiers (e.g. "long const *")
+    while (at(TokKind::Ident) && isPointerOrTypeQual(cur().Text)) {
+      if (cur().Text == "const")
+        TR.IsConst = true;
+      consume();
+    }
 
-    // Optional generic arguments: IVector<Int32>
+    // Optional generic arguments: IVector<Int32>, IMap<String, IVector<Int32>>
     if (match(TokKind::Less)) {
-      while (!at(TokKind::Greater) && !at(TokKind::Eof)) {
+      while (!at(TokKind::Greater) && !at(TokKind::ShiftRight) &&
+             !at(TokKind::Eof)) {
         auto Arg = parseTypeRef();
         if (!Arg)
           return Arg.takeError();
@@ -885,28 +1178,72 @@ private:
         if (!match(TokKind::Comma))
           break;
       }
-      if (Error E = expect(TokKind::Greater, "'>' after generic type arguments"))
+      if (at(TokKind::ShiftRight)) {
+        // Split '>>' into two '>' tokens by mutating current token to '>'
+        // without advancing Idx so the outer generic sees the second '>'.
+        curMut().Kind = TokKind::Greater;
+        curMut().Text = ">";
+      } else if (Error E =
+                     expect(TokKind::Greater, "'>' after generic type arguments")) {
         return std::move(E);
-    }
-
-    // Pointer stars (and pointer-level const/attributes)
-    while (at(TokKind::Star) || at(TokKind::LBracket)) {
-      if (match(TokKind::Star)) {
-        ++TR.PointerDepth;
-        matchIdent("const");
-      } else if (at(TokKind::LBracket)) {
-        // Inline pointer attributes like [unique] *
-        auto Ignored = parseAttributes();
-        if (!Ignored)
-          return Ignored.takeError();
       }
     }
+
     return TR;
   }
 
-  Expected<int64_t> parseConstExpr() {
-    return parseBitOr();
+  Error parseDeclaratorPointers(TypeRef &TR) {
+    while (true) {
+      if (match(TokKind::Star)) {
+        ++TR.PointerDepth;
+        while (at(TokKind::Ident) && isPointerOrTypeQual(cur().Text))
+          consume();
+      } else if (at(TokKind::LBracket) && peek(1).Kind == TokKind::RBracket) {
+        // MIDL 3.0 / WinRT array syntax: `Int32[] input`
+        consume();
+        consume();
+        TR.IsArray = true;
+      } else if (at(TokKind::LBracket)) {
+        // Inline pointer attributes like `[unique] *`
+        auto Ignored = parseAttributes();
+        if (!Ignored)
+          return Ignored.takeError();
+      } else if (at(TokKind::Ident) && isPointerOrTypeQual(cur().Text)) {
+        if (cur().Text == "const")
+          TR.IsConst = true;
+        consume();
+      } else {
+        break;
+      }
+    }
+    return Error::success();
   }
+
+  Expected<TypeRef> parseTypeRef() {
+    auto Base = parseBaseTypeRef();
+    if (!Base)
+      return Base.takeError();
+    if (Error E = parseDeclaratorPointers(*Base))
+      return std::move(E);
+    return Base;
+  }
+
+  Error parseArrayDims(TypeRef &TR) {
+    while (match(TokKind::LBracket)) {
+      TR.IsArray = true;
+      std::string Dim;
+      while (!at(TokKind::RBracket) && !at(TokKind::Eof))
+        Dim += consume().Text;
+      if (Error E = expect(TokKind::RBracket, "']'"))
+        return E;
+      if (TR.ArrayDims.empty())
+        TR.ArraySizeExpr = Dim;
+      TR.ArrayDims.push_back(std::move(Dim));
+    }
+    return Error::success();
+  }
+
+  Expected<int64_t> parseConstExpr() { return parseBitOr(); }
 
   Expected<int64_t> parseBitOr() {
     auto LHS = parseBitXor();
@@ -1000,6 +1337,30 @@ private:
     return Val;
   }
 
+  /// Check whether '(' ... ')' at current position is a C-style cast
+  /// like `(HRESULT)0x80040200L` or `(unsigned long)-1`.
+  bool looksLikeCast() const {
+    if (!at(TokKind::LParen))
+      return false;
+    size_t P = Idx + 1;
+    if (P >= Toks.size() || Toks[P].Kind != TokKind::Ident)
+      return false;
+    // Consume type words and stars until ')'.
+    while (P < Toks.size() &&
+           (Toks[P].Kind == TokKind::Ident || Toks[P].Kind == TokKind::Star))
+      ++P;
+    if (P >= Toks.size() || Toks[P].Kind != TokKind::RParen)
+      return false;
+    ++P;
+    if (P >= Toks.size())
+      return false;
+    TokKind After = Toks[P].Kind;
+    return After == TokKind::Number || After == TokKind::Char ||
+           After == TokKind::Ident || After == TokKind::LParen ||
+           After == TokKind::Plus || After == TokKind::Minus ||
+           After == TokKind::Tilde;
+  }
+
   Expected<int64_t> parseUnary() {
     if (match(TokKind::Plus))
       return parseUnary();
@@ -1015,7 +1376,12 @@ private:
         return V.takeError();
       return ~*V;
     }
-    if (match(TokKind::LParen)) {
+    if (at(TokKind::LParen)) {
+      if (looksLikeCast()) {
+        skipBalanced(TokKind::LParen, TokKind::RParen);
+        return parseUnary();
+      }
+      consume();
       auto V = parseConstExpr();
       if (!V)
         return V.takeError();
@@ -1038,14 +1404,132 @@ private:
         return static_cast<int64_t>(UVal);
       return errorHere("invalid integer literal '" + S + "'");
     }
+    if (at(TokKind::Char)) {
+      std::string Raw = consume().Text;
+      return decodeCharLiteral(Raw);
+    }
+    if (atIdent("sizeof")) {
+      consume();
+      skipBalanced(TokKind::LParen, TokKind::RParen);
+      return 4;
+    }
     if (at(TokKind::Ident)) {
       std::string Name = consume().Text;
-      auto It = ConstValues.find(Name);
-      if (It != ConstValues.end())
+      auto It = Ctx.ConstValues.find(Name);
+      if (It != Ctx.ConstValues.end())
         return It->second;
       return 0;
     }
     return errorHere("expected constant expression");
+  }
+
+  Error parseMidlPragma() {
+    consume(); // 'midl_pragma'
+    if (at(TokKind::Ident))
+      consume(); // e.g. 'warning'
+    if (at(TokKind::LParen))
+      skipBalanced(TokKind::LParen, TokKind::RParen);
+    match(TokKind::Semi);
+    return Error::success();
+  }
+
+  Error handleImportFile(StringRef ImportName) {
+    if (!IsImported)
+      unit().Imports.push_back(ImportName.str());
+
+    auto Resolved = Ctx.resolveImportPath(ImportName, CurFile);
+    if (!Resolved)
+      return Error::success(); // Not found on disk; keep #include only.
+
+    std::string Key = canonicalizePathKey(*Resolved);
+    if (!Ctx.VisitedFiles.insert(Key).second)
+      return Error::success(); // Already imported.
+
+    std::string ImpText;
+    if (Ctx.Reader) {
+      auto TextOrErr = Ctx.Reader(*Resolved);
+      if (!TextOrErr)
+        return TextOrErr.takeError();
+      ImpText = std::move(*TextOrErr);
+    } else {
+      auto Buf = MemoryBuffer::getFile(*Resolved);
+      if (!Buf)
+        return createStringError(Buf.getError(),
+                                 "cannot open imported file '" + *Resolved +
+                                     "'");
+      ImpText = (*Buf)->getBuffer().str();
+    }
+
+    Lexer ImpLexer(ImpText, *Resolved);
+    auto ImpToks = ImpLexer.tokenize();
+    if (!ImpToks)
+      return ImpToks.takeError();
+
+    Parser ImpParser(std::move(*ImpToks), *Resolved, Ctx, /*IsImported=*/true);
+    return ImpParser.parseIntoUnit();
+  }
+
+  /// Look ahead to decide if `struct`/`union` at `Idx` is a definition (`{`
+  /// follows optional tag and optional `switch(...) [name]`).
+  bool isStructOrUnionDefinition() const {
+    size_t P = Idx + 1; // past 'struct' / 'union'
+    if (P < Toks.size() && Toks[P].Kind == TokKind::Ident &&
+        Toks[P].Text != "switch")
+      ++P;
+    if (P < Toks.size() && Toks[P].Kind == TokKind::Ident &&
+        Toks[P].Text == "switch") {
+      ++P;
+      if (P < Toks.size() && Toks[P].Kind == TokKind::LParen) {
+        int Depth = 1;
+        ++P;
+        while (P < Toks.size() && Depth > 0) {
+          if (Toks[P].Kind == TokKind::LParen)
+            ++Depth;
+          else if (Toks[P].Kind == TokKind::RParen)
+            --Depth;
+          ++P;
+        }
+      }
+      if (P < Toks.size() && Toks[P].Kind == TokKind::Ident)
+        ++P;
+    }
+    return P < Toks.size() && Toks[P].Kind == TokKind::LBrace;
+  }
+
+  /// Look ahead to decide if `enum` at `Idx` is a definition (`{` follows
+  /// optional tag and optional `: underlying`).
+  bool isEnumDefinition() const {
+    size_t P = Idx + 1; // past 'enum'
+    if (P < Toks.size() && Toks[P].Kind == TokKind::Ident)
+      ++P;
+    if (P < Toks.size() && Toks[P].Kind == TokKind::Colon) {
+      ++P;
+      while (P < Toks.size() && Toks[P].Kind == TokKind::Ident)
+        ++P;
+    }
+    return P < Toks.size() && Toks[P].Kind == TokKind::LBrace;
+  }
+
+  bool isStructOrEnumDeclStart() const {
+    if (atIdent("enum")) {
+      if (isEnumDefinition())
+        return true;
+      // Forward decl: `enum Foo;`
+      size_t P = Idx + 1;
+      if (P < Toks.size() && Toks[P].Kind == TokKind::Ident)
+        ++P;
+      return P < Toks.size() && Toks[P].Kind == TokKind::Semi;
+    }
+    if (atIdent("struct") || atIdent("union")) {
+      if (isStructOrUnionDefinition())
+        return true;
+      // Forward decl: `struct Foo;`
+      size_t P = Idx + 1;
+      if (P < Toks.size() && Toks[P].Kind == TokKind::Ident)
+        ++P;
+      return P < Toks.size() && Toks[P].Kind == TokKind::Semi;
+    }
+    return false;
   }
 
   Error parseTopLevelItem(LibraryDecl *InLib) {
@@ -1053,14 +1537,24 @@ private:
     if (match(TokKind::Semi))
       return Error::success();
 
+    // midl_pragma warning(...)
+    if (atIdent("midl_pragma"))
+      return parseMidlPragma();
+
     // import "foo.idl";
     if (matchIdent("import")) {
+      std::vector<std::string> Files;
       do {
         if (!at(TokKind::String))
           return errorHere("expected string literal after 'import'");
-        Unit.Imports.push_back(consume().Text);
+        Files.push_back(consume().Text);
       } while (match(TokKind::Comma));
-      return expect(TokKind::Semi, "';' after import");
+      if (Error E = expect(TokKind::Semi, "';' after import"))
+        return E;
+      for (const auto &F : Files)
+        if (Error E = handleImportFile(F))
+          return E;
+      return Error::success();
     }
 
     // importlib("stdole2.tlb");
@@ -1085,12 +1579,17 @@ private:
         return E;
       if (!at(TokKind::String))
         return errorHere("expected string literal in cpp_quote");
-      std::string Text = consume().Text;
+      std::string Text;
+      while (at(TokKind::String))
+        Text += consume().Text;
       if (Error E = expect(TokKind::RParen, "')' after cpp_quote"))
         return E;
       match(TokKind::Semi);
-      Unit.CppQuotes.push_back({std::move(Text), Loc});
-      Unit.Order.push_back({TopLevelKind::CppQuote, Unit.CppQuotes.size() - 1});
+      if (!IsImported) {
+        unit().CppQuotes.push_back({std::move(Text), IsImported, Loc});
+        unit().Order.push_back(
+            {TopLevelKind::CppQuote, unit().CppQuotes.size() - 1});
+      }
       return Error::success();
     }
 
@@ -1130,6 +1629,15 @@ private:
     if (at(TokKind::Eof))
       return Error::success();
 
+    // MIDL 3.0 `unsealed runtimeclass Foo`
+    if (atIdent("unsealed")) {
+      SourceLoc ULoc = consume().Loc;
+      Attrs.Items.push_back({"unsealed", {}, ULoc});
+      if (atIdent("runtimeclass"))
+        return parseRuntimeClass(std::move(Attrs));
+      return errorHere("expected 'runtimeclass' after 'unsealed'");
+    }
+
     if (atIdent("typedef"))
       return parseTypedef(std::move(Attrs), InLib);
     if (atIdent("enum"))
@@ -1164,6 +1672,16 @@ private:
     return errorHere("unexpected token '" + cur().Text + "' at top level");
   }
 
+  void addTypedef(TypedefDecl TD, LibraryDecl *InLib) {
+    if (InLib) {
+      InLib->Typedefs.push_back(std::move(TD));
+    } else {
+      unit().Typedefs.push_back(std::move(TD));
+      unit().Order.push_back(
+          {TopLevelKind::Typedef, unit().Typedefs.size() - 1});
+    }
+  }
+
   Error parseTypedef(AttributeList Attrs, LibraryDecl *InLib) {
     SourceLoc Loc = consume().Loc; // 'typedef'
     auto ExtraAttrs = parseAttributes();
@@ -1172,36 +1690,84 @@ private:
     Attrs.Items.insert(Attrs.Items.end(), ExtraAttrs->Items.begin(),
                        ExtraAttrs->Items.end());
 
-    if (atIdent("enum"))
+    // Only dispatch to enum/struct body parser when a definition `{` follows!
+    if (atIdent("enum") && isEnumDefinition())
       return parseEnum(std::move(Attrs), /*IsTypedef=*/true, InLib);
-    if (atIdent("struct") || atIdent("union"))
+    if ((atIdent("struct") || atIdent("union")) && isStructOrUnionDefinition())
       return parseStruct(std::move(Attrs), /*IsTypedef=*/true, InLib);
 
-    auto Underlying = parseTypeRef();
-    if (!Underlying)
-      return Underlying.takeError();
-    if (!at(TokKind::Ident))
-      return errorHere("expected typedef alias name");
-    std::string Alias = consume().Text;
-    if (match(TokKind::LBracket)) {
-      Underlying->IsArray = true;
-      while (!at(TokKind::RBracket) && !at(TokKind::Eof))
-        Underlying->ArraySizeExpr += consume().Text;
-      if (Error E = expect(TokKind::RBracket, "']'"))
-        return E;
-    }
-    if (Error E = expect(TokKind::Semi, "';' after typedef"))
-      return E;
+    auto BaseTypeOrErr = parseBaseTypeRef();
+    if (!BaseTypeOrErr)
+      return BaseTypeOrErr.takeError();
+    TypeRef BaseType = std::move(*BaseTypeOrErr);
 
-    TypedefDecl TD{std::move(Attrs), std::move(*Underlying), std::move(Alias),
-                   CurNamespace, Loc};
-    if (InLib) {
-      InLib->Typedefs.push_back(std::move(TD));
-    } else {
-      Unit.Typedefs.push_back(std::move(TD));
-      Unit.Order.push_back({TopLevelKind::Typedef, Unit.Typedefs.size() - 1});
-    }
-    return Error::success();
+    // Loop for comma-separated declarators: `typedef unsigned long A, *PA;`
+    bool First = true;
+    do {
+      if (!First) {
+        auto DeclAttrs = parseAttributes();
+        if (!DeclAttrs)
+          return DeclAttrs.takeError();
+      }
+      First = false;
+
+      TypeRef CurType = BaseType;
+      if (Error E = parseDeclaratorPointers(CurType))
+        return E;
+
+      // Function pointer typedef: `typedef Ret (__stdcall *PFN)(Params);`
+      if (match(TokKind::LParen)) {
+        std::string CallConv;
+        while (at(TokKind::Ident) &&
+               (isCallingConv(cur().Text) || isPointerOrTypeQual(cur().Text))) {
+          if (isCallingConv(cur().Text))
+            CallConv = cur().Text;
+          consume();
+        }
+        while (match(TokKind::Star))
+          ;
+        while (at(TokKind::Ident) && isPointerOrTypeQual(cur().Text))
+          consume();
+        if (!at(TokKind::Ident))
+          return errorHere("expected function pointer typedef name");
+        std::string Alias = consume().Text;
+        if (Error E = expect(TokKind::RParen, "')' after function pointer name"))
+          return E;
+        auto Params = parseParamList();
+        if (!Params)
+          return Params.takeError();
+
+        TypedefDecl TD;
+        TD.Attrs = Attrs;
+        TD.Underlying = std::move(CurType);
+        TD.Name = std::move(Alias);
+        TD.Namespace = CurNamespace;
+        TD.IsImported = IsImported;
+        TD.IsFuncPtr = true;
+        TD.CallConv = std::move(CallConv);
+        TD.FuncParams = std::move(*Params);
+        TD.Loc = Loc;
+        addTypedef(std::move(TD), InLib);
+        continue;
+      }
+
+      if (!at(TokKind::Ident))
+        return errorHere("expected typedef alias name");
+      std::string Alias = consume().Text;
+      if (Error E = parseArrayDims(CurType))
+        return E;
+
+      TypedefDecl TD;
+      TD.Attrs = Attrs;
+      TD.Underlying = std::move(CurType);
+      TD.Name = std::move(Alias);
+      TD.Namespace = CurNamespace;
+      TD.IsImported = IsImported;
+      TD.Loc = Loc;
+      addTypedef(std::move(TD), InLib);
+    } while (match(TokKind::Comma));
+
+    return expect(TokKind::Semi, "';' after typedef");
   }
 
   Error parseEnum(AttributeList Attrs, bool IsTypedef, LibraryDecl *InLib) {
@@ -1209,6 +1775,7 @@ private:
     EnumDecl ED;
     ED.Attrs = std::move(Attrs);
     ED.Namespace = CurNamespace;
+    ED.IsImported = IsImported;
     ED.Loc = Loc;
 
     if (at(TokKind::Ident))
@@ -1220,6 +1787,10 @@ private:
       if (!Ignored)
         return Ignored.takeError();
     }
+
+    // Forward enum declaration: `enum _E;`
+    if (!IsTypedef && match(TokKind::Semi))
+      return Error::success();
 
     if (Error E = expect(TokKind::LBrace, "'{' in enum"))
       return E;
@@ -1244,7 +1815,7 @@ private:
       } else {
         Ev.Value = NextVal++;
       }
-      ConstValues[Ev.Name] = Ev.Value;
+      Ctx.ConstValues[Ev.Name] = Ev.Value;
       ED.Values.push_back(std::move(Ev));
       if (!match(TokKind::Comma))
         break;
@@ -1253,15 +1824,54 @@ private:
     if (Error E = expect(TokKind::RBrace, "'}' closing enum"))
       return E;
 
+    std::vector<TypedefDecl> ExtraAliases;
     if (IsTypedef) {
-      if (at(TokKind::Ident))
-        ED.TypedefName = consume().Text;
-      // Handle optional pointer typedef alias like ", *PMyEnum"
-      while (match(TokKind::Comma)) {
-        while (match(TokKind::Star))
-          ;
-        if (at(TokKind::Ident))
+      int FirstStars = 0;
+      while (true) {
+        if (match(TokKind::Star))
+          ++FirstStars;
+        else if (at(TokKind::Ident) && isPointerOrTypeQual(cur().Text))
           consume();
+        else
+          break;
+      }
+      if (at(TokKind::Ident)) {
+        std::string FirstAlias = consume().Text;
+        if (FirstStars == 0) {
+          ED.TypedefName = std::move(FirstAlias);
+        } else {
+          TypeRef PtrRef;
+          PtrRef.IsEnumTag = true;
+          PtrRef.BaseName = ED.Name;
+          PtrRef.PointerDepth = FirstStars;
+          TypedefDecl Extra;
+          Extra.Underlying = std::move(PtrRef);
+          Extra.Name = std::move(FirstAlias);
+          Extra.Namespace = CurNamespace;
+          Extra.IsImported = IsImported;
+          Extra.Loc = Loc;
+          ExtraAliases.push_back(std::move(Extra));
+        }
+      }
+      while (match(TokKind::Comma)) {
+        TypeRef PtrRef;
+        if (!ED.TypedefName.empty()) {
+          PtrRef.BaseName = ED.TypedefName;
+        } else {
+          PtrRef.IsEnumTag = true;
+          PtrRef.BaseName = ED.Name;
+        }
+        if (Error E = parseDeclaratorPointers(PtrRef))
+          return E;
+        if (at(TokKind::Ident)) {
+          TypedefDecl Extra;
+          Extra.Underlying = std::move(PtrRef);
+          Extra.Name = consume().Text;
+          Extra.Namespace = CurNamespace;
+          Extra.IsImported = IsImported;
+          Extra.Loc = Loc;
+          ExtraAliases.push_back(std::move(Extra));
+        }
       }
     }
     if (Error E = expect(TokKind::Semi, "';' after enum"))
@@ -1270,10 +1880,167 @@ private:
     if (InLib) {
       InLib->Enums.push_back(std::move(ED));
     } else {
-      Unit.Enums.push_back(std::move(ED));
-      Unit.Order.push_back({TopLevelKind::Enum, Unit.Enums.size() - 1});
+      unit().Enums.push_back(std::move(ED));
+      unit().Order.push_back({TopLevelKind::Enum, unit().Enums.size() - 1});
     }
+    for (auto &EA : ExtraAliases)
+      addTypedef(std::move(EA), InLib);
     return Error::success();
+  }
+
+  /// Parse the `{ ... }` body of a struct or union into `SD`.
+  Error parseStructBody(StructDecl &SD) {
+    if (Error E = expect(TokKind::LBrace, "'{' in struct/union"))
+      return E;
+
+    while (!at(TokKind::RBrace) && !at(TokKind::Eof)) {
+      if (match(TokKind::Semi))
+        continue;
+
+      auto FAttrs = parseAttributes();
+      if (!FAttrs)
+        return FAttrs.takeError();
+
+      // Encapsulated union case/default labels:
+      // `case 1: case 2: [attrs] Type Field;` or `default: ;`
+      if (SD.IsUnion) {
+        bool SawLabel = false;
+        while (atIdent("case") || atIdent("default")) {
+          SawLabel = true;
+          if (matchIdent("case")) {
+            auto CaseVal = parseConstExpr();
+            if (!CaseVal)
+              return CaseVal.takeError();
+            if (Error E = expect(TokKind::Colon, "':' after union case value"))
+              return E;
+          } else if (matchIdent("default")) {
+            if (Error E = expect(TokKind::Colon, "':' after union default"))
+              return E;
+          }
+        }
+        if (SawLabel) {
+          // Attributes may also appear after `case X:`:
+          // `case WDT_REMOTE_CALL: [string] wchar_t * pwszName;`
+          auto PostLabelAttrs = parseAttributes();
+          if (!PostLabelAttrs)
+            return PostLabelAttrs.takeError();
+          FAttrs->Items.insert(FAttrs->Items.end(),
+                               PostLabelAttrs->Items.begin(),
+                               PostLabelAttrs->Items.end());
+        }
+        // Empty union arm: `default: ;` or `[default] ;` or `[case(0)] ;`
+        if (match(TokKind::Semi))
+          continue;
+      }
+
+      // Nested anonymous or named struct/union inside struct/union body!
+      if ((atIdent("struct") || atIdent("union")) &&
+          isStructOrUnionDefinition()) {
+        Token SubKw = consume();
+        auto Nested = std::make_shared<StructDecl>();
+        Nested->Attrs = std::move(*FAttrs);
+        Nested->IsUnion = (SubKw.Text == "union");
+        Nested->Namespace = CurNamespace;
+        Nested->IsImported = IsImported;
+        Nested->Loc = SubKw.Loc;
+
+        if (at(TokKind::Ident) && !atIdent("switch"))
+          Nested->Name = consume().Text;
+
+        if (Nested->IsUnion && matchIdent("switch")) {
+          if (Error E = expect(TokKind::LParen, "'(' after switch"))
+            return E;
+          auto SwType = parseTypeRef();
+          if (!SwType)
+            return SwType.takeError();
+          Nested->IsEncapsulatedUnion = true;
+          Nested->SwitchType = std::move(*SwType);
+          if (at(TokKind::Ident))
+            Nested->SwitchName = consume().Text;
+          if (Error E = expect(TokKind::RParen, "')' after switch"))
+            return E;
+          if (at(TokKind::Ident))
+            Nested->UnionMemberName = consume().Text;
+        }
+
+        if (Error E = parseStructBody(*Nested))
+          return E;
+
+        FieldDecl FD;
+        FD.NestedStruct = Nested;
+        FD.Loc = SubKw.Loc;
+        if (at(TokKind::Ident)) {
+          FD.Name = consume().Text;
+          if (Error E = parseArrayDims(FD.Type))
+            return E;
+        }
+        if (Error E = expect(TokKind::Semi, "';' after nested struct/union"))
+          return E;
+        SD.Fields.push_back(std::move(FD));
+        continue;
+      }
+
+      auto BaseType = parseBaseTypeRef();
+      if (!BaseType)
+        return BaseType.takeError();
+
+      // Multi-field declaration loop: `long a, b;` or `long *a, b[2];`
+      do {
+        TypeRef FieldType = *BaseType;
+        if (Error E = parseDeclaratorPointers(FieldType))
+          return E;
+
+        // Function pointer field: `HRESULT (__stdcall *pfn)(void);`
+        if (match(TokKind::LParen)) {
+          while (at(TokKind::Ident) &&
+                 (isCallingConv(cur().Text) || isPointerOrTypeQual(cur().Text)))
+            consume();
+          while (match(TokKind::Star))
+            ++FieldType.PointerDepth;
+          std::string FName;
+          SourceLoc FLoc = cur().Loc;
+          if (at(TokKind::Ident))
+            FName = consume().Text;
+          if (Error E = expect(TokKind::RParen, "')' in function pointer field"))
+            return E;
+          if (at(TokKind::LParen))
+            skipBalanced(TokKind::LParen, TokKind::RParen);
+          FieldDecl FD;
+          FD.Attrs = *FAttrs;
+          FD.Type = std::move(FieldType);
+          FD.Name = std::move(FName);
+          FD.Loc = FLoc;
+          SD.Fields.push_back(std::move(FD));
+          continue;
+        }
+
+        if (!at(TokKind::Ident))
+          return errorHere("expected field name in struct");
+        FieldDecl FD;
+        FD.Attrs = *FAttrs;
+        FD.Type = std::move(FieldType);
+        FD.Loc = cur().Loc;
+        FD.Name = consume().Text;
+
+        if (Error E = parseArrayDims(FD.Type))
+          return E;
+
+        // Optional bitfield width: `unsigned long flag : 1;`
+        if (match(TokKind::Colon)) {
+          auto WidthOrErr = parseConstExpr();
+          if (!WidthOrErr)
+            return WidthOrErr.takeError();
+          FD.BitWidth = static_cast<int>(*WidthOrErr);
+        }
+
+        SD.Fields.push_back(std::move(FD));
+      } while (match(TokKind::Comma));
+
+      if (Error E = expect(TokKind::Semi, "';' after struct field"))
+        return E;
+    }
+
+    return expect(TokKind::RBrace, "'}' closing struct");
   }
 
   Error parseStruct(AttributeList Attrs, bool IsTypedef, LibraryDecl *InLib) {
@@ -1282,55 +2049,86 @@ private:
     SD.Attrs = std::move(Attrs);
     SD.IsUnion = (Kw.Text == "union");
     SD.Namespace = CurNamespace;
+    SD.IsImported = IsImported;
     SD.Loc = Kw.Loc;
 
-    if (at(TokKind::Ident))
+    if (at(TokKind::Ident) && !atIdent("switch"))
       SD.Name = consume().Text;
 
     // Forward struct declaration: "struct Foo;"
     if (!IsTypedef && match(TokKind::Semi))
       return Error::success();
 
-    if (Error E = expect(TokKind::LBrace, "'{' in struct/union"))
-      return E;
-
-    while (!at(TokKind::RBrace) && !at(TokKind::Eof)) {
-      auto FAttrs = parseAttributes();
-      if (!FAttrs)
-        return FAttrs.takeError();
-      auto FType = parseTypeRef();
-      if (!FType)
-        return FType.takeError();
-      if (!at(TokKind::Ident))
-        return errorHere("expected field name in struct");
-      FieldDecl FD;
-      FD.Attrs = std::move(*FAttrs);
-      FD.Type = std::move(*FType);
-      FD.Loc = cur().Loc;
-      FD.Name = consume().Text;
-      if (match(TokKind::LBracket)) {
-        FD.Type.IsArray = true;
-        while (!at(TokKind::RBracket) && !at(TokKind::Eof))
-          FD.Type.ArraySizeExpr += consume().Text;
-        if (Error E = expect(TokKind::RBracket, "']'"))
-          return E;
-      }
-      if (Error E = expect(TokKind::Semi, "';' after struct field"))
+    // Encapsulated union header: `union _U switch (long disc) u { ... }`
+    if (SD.IsUnion && matchIdent("switch")) {
+      if (Error E = expect(TokKind::LParen, "'(' after switch"))
         return E;
-      SD.Fields.push_back(std::move(FD));
+      auto SwType = parseTypeRef();
+      if (!SwType)
+        return SwType.takeError();
+      SD.IsEncapsulatedUnion = true;
+      SD.SwitchType = std::move(*SwType);
+      if (at(TokKind::Ident))
+        SD.SwitchName = consume().Text;
+      if (Error E = expect(TokKind::RParen, "')' after switch"))
+        return E;
+      if (at(TokKind::Ident))
+        SD.UnionMemberName = consume().Text;
     }
 
-    if (Error E = expect(TokKind::RBrace, "'}' closing struct"))
+    if (Error E = parseStructBody(SD))
       return E;
 
+    std::vector<TypedefDecl> ExtraAliases;
     if (IsTypedef) {
-      if (at(TokKind::Ident))
-        SD.TypedefName = consume().Text;
-      while (match(TokKind::Comma)) {
-        while (match(TokKind::Star))
-          ;
-        if (at(TokKind::Ident))
+      int FirstStars = 0;
+      while (true) {
+        if (match(TokKind::Star))
+          ++FirstStars;
+        else if (at(TokKind::Ident) && isPointerOrTypeQual(cur().Text))
           consume();
+        else
+          break;
+      }
+      if (at(TokKind::Ident)) {
+        std::string FirstAlias = consume().Text;
+        if (FirstStars == 0) {
+          SD.TypedefName = std::move(FirstAlias);
+        } else {
+          TypeRef PtrRef;
+          PtrRef.IsStructTag = !SD.IsUnion;
+          PtrRef.IsUnionTag = SD.IsUnion;
+          PtrRef.BaseName = SD.Name;
+          PtrRef.PointerDepth = FirstStars;
+          TypedefDecl Extra;
+          Extra.Underlying = std::move(PtrRef);
+          Extra.Name = std::move(FirstAlias);
+          Extra.Namespace = CurNamespace;
+          Extra.IsImported = IsImported;
+          Extra.Loc = Kw.Loc;
+          ExtraAliases.push_back(std::move(Extra));
+        }
+      }
+      while (match(TokKind::Comma)) {
+        TypeRef PtrRef;
+        if (!SD.TypedefName.empty()) {
+          PtrRef.BaseName = SD.TypedefName;
+        } else {
+          PtrRef.IsStructTag = !SD.IsUnion;
+          PtrRef.IsUnionTag = SD.IsUnion;
+          PtrRef.BaseName = SD.Name;
+        }
+        if (Error E = parseDeclaratorPointers(PtrRef))
+          return E;
+        if (at(TokKind::Ident)) {
+          TypedefDecl Extra;
+          Extra.Underlying = std::move(PtrRef);
+          Extra.Name = consume().Text;
+          Extra.Namespace = CurNamespace;
+          Extra.IsImported = IsImported;
+          Extra.Loc = Kw.Loc;
+          ExtraAliases.push_back(std::move(Extra));
+        }
       }
     }
     if (Error E = expect(TokKind::Semi, "';' after struct"))
@@ -1339,10 +2137,31 @@ private:
     if (InLib) {
       InLib->Structs.push_back(std::move(SD));
     } else {
-      Unit.Structs.push_back(std::move(SD));
-      Unit.Order.push_back({TopLevelKind::Struct, Unit.Structs.size() - 1});
+      unit().Structs.push_back(std::move(SD));
+      unit().Order.push_back({TopLevelKind::Struct, unit().Structs.size() - 1});
     }
+    for (auto &EA : ExtraAliases)
+      addTypedef(std::move(EA), InLib);
     return Error::success();
+  }
+
+  std::string formatConstExprTokens() {
+    std::string Expr;
+    while (!at(TokKind::Semi) && !at(TokKind::Eof)) {
+      Token T = consume();
+      if (T.Kind == TokKind::String) {
+        if (T.IsWide)
+          Expr += "L";
+        Expr += "\"" + T.Text + "\"";
+      } else if (T.Kind == TokKind::Char) {
+        if (T.IsWide)
+          Expr += "L";
+        Expr += "'" + T.Text + "'";
+      } else {
+        Expr += T.Text;
+      }
+    }
+    return Expr;
   }
 
   Error parseConst(AttributeList Attrs, LibraryDecl *InLib) {
@@ -1355,24 +2174,30 @@ private:
     std::string Name = consume().Text;
     if (Error E = expect(TokKind::Equal, "'=' in const declaration"))
       return E;
-    std::string Expr;
-    while (!at(TokKind::Semi) && !at(TokKind::Eof)) {
-      Token T = consume();
-      if (T.Kind == TokKind::String)
-        Expr += "\"" + T.Text + "\"";
-      else
-        Expr += T.Text;
+
+    // Try evaluating integer constant expressions for downstream enum/case use.
+    size_t SavedIdx = Idx;
+    if (auto Eval = parseConstExpr()) {
+      if (at(TokKind::Semi))
+        Ctx.ConstValues[Name] = *Eval;
+    } else {
+      consumeError(Eval.takeError());
     }
+    Idx = SavedIdx;
+
+    std::string Expr = formatConstExprTokens();
     if (Error E = expect(TokKind::Semi, "';' after const declaration"))
       return E;
 
     ConstDecl CD{std::move(Attrs), std::move(*TR), std::move(Name),
-                 std::move(Expr), CurNamespace, Loc};
+                 std::move(Expr),  CurNamespace,   IsImported,
+                 Loc};
     if (InLib) {
       InLib->Constants.push_back(std::move(CD));
     } else {
-      Unit.Constants.push_back(std::move(CD));
-      Unit.Order.push_back({TopLevelKind::Const, Unit.Constants.size() - 1});
+      unit().Constants.push_back(std::move(CD));
+      unit().Order.push_back(
+          {TopLevelKind::Const, unit().Constants.size() - 1});
     }
     return Error::success();
   }
@@ -1391,6 +2216,15 @@ private:
       auto PAttrs = parseAttributes();
       if (!PAttrs)
         return PAttrs.takeError();
+
+      // Optional MIDL 3.0 parameter direction keywords (`ref`, `out`).
+      if (matchIdent("ref")) {
+        PAttrs->Items.push_back({"in", {}, cur().Loc});
+        PAttrs->Items.push_back({"out", {}, cur().Loc});
+      } else if (matchIdent("out")) {
+        PAttrs->Items.push_back({"out", {}, cur().Loc});
+      }
+
       auto PType = parseTypeRef();
       if (!PType)
         return PType.takeError();
@@ -1404,13 +2238,8 @@ private:
       } else {
         P.Name = "p" + std::to_string(Params.size());
       }
-      if (match(TokKind::LBracket)) {
-        P.Type.IsArray = true;
-        while (!at(TokKind::RBracket) && !at(TokKind::Eof))
-          P.Type.ArraySizeExpr += consume().Text;
-        if (Error E = expect(TokKind::RBracket, "']'"))
-          return std::move(E);
-      }
+      if (Error E = parseArrayDims(P.Type))
+        return std::move(E);
       Params.push_back(std::move(P));
       if (!match(TokKind::Comma))
         break;
@@ -1420,12 +2249,65 @@ private:
     return Params;
   }
 
+  void synthesizeAsyncInterface(const InterfaceDecl &SyncItf,
+                                LibraryDecl *InLib) {
+    auto AsyncRaw = SyncItf.Attrs.getFirstArg("async_uuid");
+    if (!AsyncRaw)
+      return;
+    auto AsyncGuid = Guid::parse(*AsyncRaw);
+    if (!AsyncGuid)
+      return;
+
+    InterfaceDecl Async;
+    Async.Name = "Async" + SyncItf.Name;
+    Async.BaseName = SyncItf.BaseName.empty() ? "IUnknown" : SyncItf.BaseName;
+    Async.Namespace = SyncItf.Namespace;
+    Async.IsImported = SyncItf.IsImported;
+    Async.Loc = SyncItf.Loc;
+    Async.Attrs.Items.push_back({"object", {}, SyncItf.Loc});
+    Async.Attrs.Items.push_back({"uuid", {AsyncGuid->toString()}, SyncItf.Loc});
+
+    for (const auto &M : SyncItf.Methods) {
+      if (M.Attrs.has("call_as"))
+        continue;
+      MethodDecl BeginM;
+      BeginM.ReturnType.BaseName = "HRESULT";
+      BeginM.Name = "Begin_" + M.Name;
+      BeginM.Loc = M.Loc;
+
+      MethodDecl FinishM;
+      FinishM.ReturnType = M.ReturnType;
+      FinishM.Name = "Finish_" + M.Name;
+      FinishM.Loc = M.Loc;
+
+      for (const auto &P : M.Params) {
+        bool IsIn = P.Attrs.has("in") || !P.Attrs.has("out");
+        bool IsOut = P.Attrs.has("out");
+        if (IsIn)
+          BeginM.Params.push_back(P);
+        if (IsOut)
+          FinishM.Params.push_back(P);
+      }
+      Async.Methods.push_back(std::move(BeginM));
+      Async.Methods.push_back(std::move(FinishM));
+    }
+
+    if (InLib) {
+      InLib->Interfaces.push_back(std::move(Async));
+    } else {
+      unit().Interfaces.push_back(std::move(Async));
+      unit().Order.push_back(
+          {TopLevelKind::Interface, unit().Interfaces.size() - 1});
+    }
+  }
+
   Error parseInterface(AttributeList Attrs, LibraryDecl *InLib) {
     Token Kw = consume(); // 'interface' or 'dispinterface'
     InterfaceDecl ID;
     ID.Attrs = std::move(Attrs);
     ID.IsDispInterface = (Kw.Text == "dispinterface");
     ID.Namespace = CurNamespace;
+    ID.IsImported = IsImported;
     ID.Loc = Kw.Loc;
 
     if (!at(TokKind::Ident))
@@ -1438,12 +2320,22 @@ private:
       if (!Base)
         return Base.takeError();
       ID.BaseName = std::move(*Base);
-      // Skip additional requires interfaces in WinRT (e.g. ": IBase, IOther")
       while (match(TokKind::Comma)) {
-        auto Extra = parseQualifiedName();
+        auto Extra = parseTypeRef();
         if (!Extra)
           return Extra.takeError();
+        ID.RequiredInterfaces.push_back(std::move(*Extra));
       }
+    }
+
+    // Optional MIDL 3.0 `requires IBaseItem, IOther`
+    if (matchIdent("requires")) {
+      do {
+        auto Req = parseTypeRef();
+        if (!Req)
+          return Req.takeError();
+        ID.RequiredInterfaces.push_back(std::move(*Req));
+      } while (match(TokKind::Comma));
     }
 
     // Forward declaration: "interface IFoo;"
@@ -1452,9 +2344,9 @@ private:
       if (InLib)
         InLib->Interfaces.push_back(std::move(ID));
       else {
-        Unit.Interfaces.push_back(std::move(ID));
-        Unit.Order.push_back(
-            {TopLevelKind::Interface, Unit.Interfaces.size() - 1});
+        unit().Interfaces.push_back(std::move(ID));
+        unit().Order.push_back(
+            {TopLevelKind::Interface, unit().Interfaces.size() - 1});
       }
       return Error::success();
     }
@@ -1466,6 +2358,11 @@ private:
     while (!at(TokKind::RBrace) && !at(TokKind::Eof)) {
       if (match(TokKind::Semi))
         continue;
+      if (atIdent("midl_pragma")) {
+        if (Error E = parseMidlPragma())
+          return E;
+        continue;
+      }
       if (ID.IsDispInterface && atIdent("properties") &&
           peek(1).Kind == TokKind::Colon) {
         consume();
@@ -1508,6 +2405,20 @@ private:
           return E;
         continue;
       }
+      // Inner enum/struct/union declarations inside an interface body.
+      if (isStructOrEnumDeclStart()) {
+        if (atIdent("enum")) {
+          if (Error E = parseEnum(std::move(*MAttrs), /*IsTypedef=*/false, InLib))
+            return E;
+          continue;
+        }
+        if (atIdent("struct") || atIdent("union")) {
+          if (Error E =
+                  parseStruct(std::move(*MAttrs), /*IsTypedef=*/false, InLib))
+            return E;
+          continue;
+        }
+      }
       if (matchIdent("event")) {
         auto HandlerType = parseTypeRef();
         if (!HandlerType)
@@ -1527,8 +2438,7 @@ private:
         return RetType.takeError();
 
       // Skip optional calling convention (__stdcall / STDMETHODCALLTYPE)
-      if (atIdent("__stdcall") || atIdent("__cdecl") ||
-          atIdent("STDMETHODCALLTYPE"))
+      while (at(TokKind::Ident) && isCallingConv(cur().Text))
         consume();
 
       if (!at(TokKind::Ident))
@@ -1537,8 +2447,12 @@ private:
       std::string MName = consume().Text;
 
       if (InDispProps && match(TokKind::Semi)) {
-        ID.DispProperties.push_back(
-            {std::move(*MAttrs), std::move(*RetType), std::move(MName), MLoc});
+        FieldDecl PropField;
+        PropField.Attrs = std::move(*MAttrs);
+        PropField.Type = std::move(*RetType);
+        PropField.Name = std::move(MName);
+        PropField.Loc = MLoc;
+        ID.DispProperties.push_back(std::move(PropField));
         continue;
       }
 
@@ -1592,12 +2506,19 @@ private:
       return E;
     match(TokKind::Semi);
 
+    bool HasAsyncUuid = ID.Attrs.has("async_uuid");
     if (InLib) {
       InLib->Interfaces.push_back(std::move(ID));
+      if (HasAsyncUuid)
+        synthesizeAsyncInterface(InLib->Interfaces.back(), InLib);
     } else {
-      Unit.Interfaces.push_back(std::move(ID));
-      Unit.Order.push_back(
-          {TopLevelKind::Interface, Unit.Interfaces.size() - 1});
+      unit().Interfaces.push_back(std::move(ID));
+      size_t SyncIdx = unit().Interfaces.size() - 1;
+      unit().Order.push_back({TopLevelKind::Interface, SyncIdx});
+      if (HasAsyncUuid) {
+        InterfaceDecl Copy = unit().Interfaces[SyncIdx];
+        synthesizeAsyncInterface(Copy, nullptr);
+      }
     }
     return Error::success();
   }
@@ -1607,6 +2528,7 @@ private:
     CoClassDecl CC;
     CC.Attrs = std::move(Attrs);
     CC.Namespace = CurNamespace;
+    CC.IsImported = IsImported;
     CC.Loc = Loc;
     if (!at(TokKind::Ident))
       return errorHere("expected coclass name");
@@ -1642,8 +2564,9 @@ private:
     if (InLib) {
       InLib->CoClasses.push_back(std::move(CC));
     } else {
-      Unit.CoClasses.push_back(std::move(CC));
-      Unit.Order.push_back({TopLevelKind::CoClass, Unit.CoClasses.size() - 1});
+      unit().CoClasses.push_back(std::move(CC));
+      unit().Order.push_back(
+          {TopLevelKind::CoClass, unit().CoClasses.size() - 1});
     }
     return Error::success();
   }
@@ -1653,6 +2576,7 @@ private:
     RuntimeClassDecl RC;
     RC.Attrs = std::move(Attrs);
     RC.Namespace = CurNamespace;
+    RC.IsImported = IsImported;
     RC.Loc = Loc;
 
     if (!at(TokKind::Ident))
@@ -1660,25 +2584,46 @@ private:
     RC.Name = consume().Text;
 
     // Optional base class / implemented interfaces in MIDL 3.0:
-    // "runtimeclass Foo : Base, IBar"
+    // "runtimeclass Foo : Base, IBar" or "runtimeclass TaskItem : [default] IDerivedItem"
     if (match(TokKind::Colon)) {
-      auto First = parseQualifiedName();
-      if (!First)
-        return First.takeError();
-      RC.BaseName = std::move(*First);
-      while (match(TokKind::Comma)) {
-        auto Itf = parseQualifiedName();
-        if (!Itf)
-          return Itf.takeError();
-        RC.ImplementedInterfaces.push_back({{}, std::move(*Itf), false});
-      }
+      bool IsFirst = true;
+      do {
+        auto BaseAttrs = parseAttributes();
+        if (!BaseAttrs)
+          return BaseAttrs.takeError();
+        auto Ref = parseQualifiedName();
+        if (!Ref)
+          return Ref.takeError();
+        // Skip optional generic args on implemented interface in `:` list.
+        if (at(TokKind::Less))
+          skipBalanced(TokKind::Less, TokKind::Greater);
+
+        StringRef Short = *Ref;
+        size_t Dot = Short.rfind('.');
+        if (Dot != StringRef::npos)
+          Short = Short.slice(Dot + 1, Short.size());
+        bool LooksLikeInterface =
+            !BaseAttrs->Items.empty() ||
+            (Short.size() >= 2 && Short[0] == 'I' &&
+             std::isupper(static_cast<unsigned char>(Short[1]))) ||
+            unit().findInterface(*Ref) != nullptr ||
+            unit().findInterface(Short) != nullptr;
+
+        if (IsFirst && !LooksLikeInterface) {
+          RC.BaseName = std::move(*Ref);
+        } else {
+          RC.ImplementedInterfaces.push_back(
+              {std::move(*BaseAttrs), std::move(*Ref), false});
+        }
+        IsFirst = false;
+      } while (match(TokKind::Comma));
     }
 
     if (match(TokKind::Semi)) {
       RC.IsForwardDecl = true;
-      Unit.RuntimeClasses.push_back(std::move(RC));
-      Unit.Order.push_back(
-          {TopLevelKind::RuntimeClass, Unit.RuntimeClasses.size() - 1});
+      unit().RuntimeClasses.push_back(std::move(RC));
+      unit().Order.push_back(
+          {TopLevelKind::RuntimeClass, unit().RuntimeClasses.size() - 1});
       return Error::success();
     }
 
@@ -1697,14 +2642,37 @@ private:
         auto IName = parseQualifiedName();
         if (!IName)
           return IName.takeError();
-        if (Error E = expect(TokKind::Semi, "';' after interface in runtimeclass"))
+        if (Error E =
+                expect(TokKind::Semi, "';' after interface in runtimeclass"))
           return E;
         RC.ImplementedInterfaces.push_back(
             {std::move(*MAttrs), std::move(*IName), false});
         continue;
       }
 
-      // MIDL 3.0 event: "event TypedEventHandler<...> Changed;"
+      // Parse optional MIDL 3.0 member modifiers ("static", "overridable",
+      // "protected", "unsealed")
+      bool IsStatic = false;
+      bool IsOverridable = false;
+      bool IsProtected = false;
+      while (atIdent("static") || atIdent("overridable") ||
+             atIdent("protected") || atIdent("unsealed")) {
+        if (atIdent("static"))
+          IsStatic = true;
+        else if (atIdent("overridable"))
+          IsOverridable = true;
+        else if (atIdent("protected"))
+          IsProtected = true;
+        consume();
+      }
+      if (IsStatic)
+        MAttrs->Items.push_back({"static", {}, cur().Loc});
+      if (IsOverridable)
+        MAttrs->Items.push_back({"overridable", {}, cur().Loc});
+      if (IsProtected)
+        MAttrs->Items.push_back({"protected", {}, cur().Loc});
+
+      // MIDL 3.0 event: "[static] event TypedEventHandler<...> Changed;"
       if (matchIdent("event")) {
         auto Handler = parseTypeRef();
         if (!Handler)
@@ -1715,21 +2683,11 @@ private:
                      cur().Loc};
         if (Error E = expect(TokKind::Semi, "';' after event"))
           return E;
+        RC.MemberOrder.push_back(
+            {RuntimeClassDecl::MemberOrderItem::Event, RC.Events.size()});
         RC.Events.push_back(std::move(Ev));
         continue;
       }
-
-      // Skip optional MIDL 3.0 member modifiers ("static", "overridable",
-      // "protected", "unsealed")
-      bool IsStatic = false;
-      while (atIdent("static") || atIdent("overridable") ||
-             atIdent("protected") || atIdent("unsealed")) {
-        if (atIdent("static"))
-          IsStatic = true;
-        consume();
-      }
-      if (IsStatic)
-        MAttrs->Items.push_back({"static", {}, cur().Loc});
 
       // MIDL 3.0 constructor: "ClassName(...);"
       if (atIdent(RC.Name) && peek(1).Kind == TokKind::LParen) {
@@ -1750,7 +2708,7 @@ private:
         continue;
       }
 
-      // MIDL 3.0 method or property: "Type Name(...);" or "Type Name { get; set; };" or "Type Name;"
+      // MIDL 3.0 method or property
       auto MemberType = parseTypeRef();
       if (!MemberType)
         return MemberType.takeError();
@@ -1771,6 +2729,8 @@ private:
         MD.Name = std::move(MName);
         MD.Params = std::move(*Params);
         MD.Loc = MLoc;
+        RC.MemberOrder.push_back(
+            {RuntimeClassDecl::MemberOrderItem::Method, RC.Methods.size()});
         RC.Methods.push_back(std::move(MD));
       } else if (match(TokKind::LBrace)) {
         PropertyDecl PD;
@@ -1792,6 +2752,8 @@ private:
         if (Error E = expect(TokKind::RBrace, "'}' closing property"))
           return E;
         match(TokKind::Semi);
+        RC.MemberOrder.push_back(
+            {RuntimeClassDecl::MemberOrderItem::Property, RC.Properties.size()});
         RC.Properties.push_back(std::move(PD));
       } else if (match(TokKind::Semi)) {
         PropertyDecl PD;
@@ -1801,6 +2763,8 @@ private:
         PD.HasGetter = true;
         PD.HasSetter = true;
         PD.Loc = MLoc;
+        RC.MemberOrder.push_back(
+            {RuntimeClassDecl::MemberOrderItem::Property, RC.Properties.size()});
         RC.Properties.push_back(std::move(PD));
       } else {
         return errorHere("expected '(', '{', or ';' after runtimeclass member");
@@ -1811,9 +2775,9 @@ private:
       return E;
     match(TokKind::Semi);
 
-    Unit.RuntimeClasses.push_back(std::move(RC));
-    Unit.Order.push_back(
-        {TopLevelKind::RuntimeClass, Unit.RuntimeClasses.size() - 1});
+    unit().RuntimeClasses.push_back(std::move(RC));
+    unit().Order.push_back(
+        {TopLevelKind::RuntimeClass, unit().RuntimeClasses.size() - 1});
     return Error::success();
   }
 
@@ -1830,10 +2794,17 @@ private:
       return Params.takeError();
     if (Error E = expect(TokKind::Semi, "';' after delegate"))
       return E;
-    Unit.Delegates.push_back({std::move(Attrs), std::move(*RetType),
-                              std::move(Name), CurNamespace, std::move(*Params),
-                              Loc});
-    Unit.Order.push_back({TopLevelKind::Delegate, Unit.Delegates.size() - 1});
+    DelegateDecl DD;
+    DD.Attrs = std::move(Attrs);
+    DD.ReturnType = std::move(*RetType);
+    DD.Name = std::move(Name);
+    DD.Namespace = CurNamespace;
+    DD.IsImported = IsImported;
+    DD.Params = std::move(*Params);
+    DD.Loc = Loc;
+    unit().Delegates.push_back(std::move(DD));
+    unit().Order.push_back(
+        {TopLevelKind::Delegate, unit().Delegates.size() - 1});
     return Error::success();
   }
 
@@ -1845,10 +2816,10 @@ private:
     if (at(TokKind::LBrace))
       skipBalanced(TokKind::LBrace, TokKind::RBrace);
     match(TokKind::Semi);
-    Unit.ApiContracts.push_back({std::move(Attrs), std::move(Name),
-                                 CurNamespace, Loc});
-    Unit.Order.push_back(
-        {TopLevelKind::ApiContract, Unit.ApiContracts.size() - 1});
+    unit().ApiContracts.push_back(
+        {std::move(Attrs), std::move(Name), CurNamespace, IsImported, Loc});
+    unit().Order.push_back(
+        {TopLevelKind::ApiContract, unit().ApiContracts.size() - 1});
     return Error::success();
   }
 
@@ -1856,6 +2827,7 @@ private:
     SourceLoc Loc = consume().Loc; // 'module'
     ModuleDecl Mod;
     Mod.Attrs = std::move(Attrs);
+    Mod.IsImported = IsImported;
     Mod.Loc = Loc;
     if (!at(TokKind::Ident))
       return errorHere("expected module name");
@@ -1877,20 +2849,18 @@ private:
         std::string N = consume().Text;
         if (Error E = expect(TokKind::Equal, "'='"))
           return E;
-        std::string Val;
-        while (!at(TokKind::Semi) && !at(TokKind::Eof))
-          Val += consume().Text;
+        std::string Val = formatConstExprTokens();
         if (Error E = expect(TokKind::Semi, "';'"))
           return E;
         Mod.Constants.push_back({std::move(*MAttrs), std::move(*T),
                                  std::move(N), std::move(Val), CurNamespace,
-                                 cur().Loc});
+                                 IsImported, cur().Loc});
         continue;
       }
       auto Ret = parseTypeRef();
       if (!Ret)
         return Ret.takeError();
-      if (atIdent("__stdcall") || atIdent("__cdecl"))
+      while (at(TokKind::Ident) && isCallingConv(cur().Text))
         consume();
       if (!at(TokKind::Ident))
         return errorHere("expected function name in module");
@@ -1912,8 +2882,8 @@ private:
     if (InLib) {
       InLib->Modules.push_back(std::move(Mod));
     } else {
-      Unit.Modules.push_back(std::move(Mod));
-      Unit.Order.push_back({TopLevelKind::Module, Unit.Modules.size() - 1});
+      unit().Modules.push_back(std::move(Mod));
+      unit().Order.push_back({TopLevelKind::Module, unit().Modules.size() - 1});
     }
     return Error::success();
   }
@@ -1937,8 +2907,11 @@ private:
       return E;
     match(TokKind::Semi);
 
-    Unit.Libraries.push_back(std::move(Lib));
-    Unit.Order.push_back({TopLevelKind::Library, Unit.Libraries.size() - 1});
+    if (!IsImported) {
+      unit().Libraries.push_back(std::move(Lib));
+      unit().Order.push_back(
+          {TopLevelKind::Library, unit().Libraries.size() - 1});
+    }
     return Error::success();
   }
 };
@@ -1947,222 +2920,443 @@ private:
 
 Expected<MIDLUnit> llvm::midl::parseIDL(StringRef SourceText,
                                         StringRef Filename,
-                                        const MidlOptions &Opts) {
+                                        const MidlOptions &Opts,
+                                        ImportReaderFn ImportReader) {
   Lexer L(SourceText, Filename);
   auto ToksOrErr = L.tokenize();
   if (!ToksOrErr)
     return ToksOrErr.takeError();
 
-  Parser P(std::move(*ToksOrErr), Filename, Opts);
-  auto UnitOrErr = P.parse();
-  if (!UnitOrErr)
-    return UnitOrErr.takeError();
+  MIDLUnit Unit;
+  Unit.SourceFile = Filename.str();
+
+  ImportContext Ctx{Opts, std::move(ImportReader), {}, {}, &Unit};
+  Ctx.VisitedFiles.insert(canonicalizePathKey(Filename));
+
+  Parser P(std::move(*ToksOrErr), Filename, Ctx, /*IsImported=*/false);
+  if (Error E = P.parseIntoUnit())
+    return std::move(E);
 
   if (Opts.WinRT)
-    lowerWinRTUnit(*UnitOrErr, Opts);
-  return UnitOrErr;
+    lowerWinRTUnit(Unit, Opts);
+  return Unit;
 }
 
 //===----------------------------------------------------------------------===//
 // WinRT / MIDL 3.0 Lowering Pass
 //===----------------------------------------------------------------------===//
 
+namespace {
+
+static bool isWinRTValueOrPrimitive(const MIDLUnit &Unit, StringRef BaseName,
+                                    StringRef CurNS) {
+  if (BaseName == "Boolean" || BaseName == "boolean" || BaseName == "bool" ||
+      BaseName == "Int8" || BaseName == "UInt8" || BaseName == "Byte" ||
+      BaseName == "BYTE" || BaseName == "Int16" || BaseName == "UInt16" ||
+      BaseName == "Int32" || BaseName == "INT32" || BaseName == "UInt32" ||
+      BaseName == "UINT32" || BaseName == "Int64" || BaseName == "INT64" ||
+      BaseName == "UInt64" || BaseName == "UINT64" || BaseName == "Single" ||
+      BaseName == "FLOAT" || BaseName == "Double" || BaseName == "DOUBLE" ||
+      BaseName == "Char" || BaseName == "Char16" || BaseName == "WCHAR" ||
+      BaseName == "String" || BaseName == "HSTRING" || BaseName == "Guid" ||
+      BaseName == "GUID" || BaseName == "EventRegistrationToken" ||
+      BaseName == "void" || BaseName == "HRESULT")
+    return true;
+
+  std::string Qual = (BaseName.contains('.') || CurNS.empty())
+                         ? BaseName.str()
+                         : (CurNS + "." + BaseName).str();
+  for (const auto &E : Unit.Enums) {
+    std::string Full = E.Namespace.empty() ? E.effectiveName()
+                                           : (E.Namespace + "." + E.effectiveName());
+    if (E.effectiveName() == BaseName || Full == Qual)
+      return true;
+  }
+  for (const auto &S : Unit.Structs) {
+    std::string Full = S.Namespace.empty() ? S.effectiveName()
+                                           : (S.Namespace + "." + S.effectiveName());
+    if (S.effectiveName() == BaseName || Full == Qual)
+      return true;
+  }
+  return false;
+}
+
+static void appendSeedParam(std::string &Seed, const MIDLUnit &Unit,
+                            const TypeRef &T, StringRef CurNS) {
+  std::string S = T.toWinRTSeedType(CurNS);
+  // Reference types (interfaces, delegates, runtimeclasses, generics) carry an
+  // extra '*' in WinRT IID seeds when PointerDepth == 0 (already handled for
+  // Object* in toWinRTSeedType).
+  if (T.BaseName != "Object" && T.BaseName != "IInspectable" && !T.IsArray &&
+      (!T.GenericArgs.empty() || !isWinRTValueOrPrimitive(Unit, T.BaseName, CurNS))) {
+    S += "*";
+  }
+  Seed += S;
+}
+
+static void assignInterfaceUUIDv5(InterfaceDecl &Itf, const MIDLUnit &Unit) {
+  if (Itf.Attrs.getUuid())
+    return;
+  std::string FullItfName =
+      Itf.Namespace.empty() ? Itf.Name : (Itf.Namespace + "." + Itf.Name);
+  std::string Seed = FullItfName + ":";
+  for (const auto &M : Itf.Methods) {
+    Seed += "HRESULT " + M.getEffectiveName() + "(";
+    for (size_t I = 0; I < M.Params.size(); ++I) {
+      if (I > 0)
+        Seed += ",";
+      appendSeedParam(Seed, Unit, M.Params[I].Type, Itf.Namespace);
+    }
+    Seed += ");";
+  }
+  Guid SynthUuid = Guid::computeWinRTUUIDv5(Seed);
+  Itf.SeedComment = Seed;
+  Itf.Attrs.Items.push_back({"uuid", {SynthUuid.toString()}, Itf.Loc});
+}
+
+static void appendLoweredMethod(InterfaceDecl &Target, const MethodDecl &M) {
+  MethodDecl ABI;
+  ABI.Attrs = M.Attrs;
+  ABI.ReturnType.BaseName = "HRESULT";
+  ABI.Name = M.Name;
+  ABI.Loc = M.Loc;
+  for (const auto &P : M.Params) {
+    ParamDecl ABIP = P;
+    if (!ABIP.Attrs.has("in") && !ABIP.Attrs.has("out"))
+      ABIP.Attrs.Items.push_back({"in", {}, P.Loc});
+    ABI.Params.push_back(std::move(ABIP));
+  }
+  if (!M.ReturnType.BaseName.empty() && M.ReturnType.BaseName != "void" &&
+      M.ReturnType.BaseName != "HRESULT") {
+    ParamDecl RetP;
+    RetP.Attrs.Items.push_back({"out", {}, M.Loc});
+    RetP.Attrs.Items.push_back({"retval", {}, M.Loc});
+    RetP.Type = M.ReturnType;
+    RetP.Type.PointerDepth += 1;
+    RetP.Name = "result";
+    ABI.Params.push_back(std::move(RetP));
+  }
+  Target.Methods.push_back(std::move(ABI));
+}
+
+static void appendLoweredProperty(InterfaceDecl &Target,
+                                  const PropertyDecl &Prop) {
+  Target.Properties.push_back(Prop);
+  if (Prop.HasGetter) {
+    MethodDecl GetM;
+    GetM.Attrs = Prop.Attrs;
+    GetM.Attrs.Items.push_back({"propget", {}, Prop.Loc});
+    GetM.ReturnType.BaseName = "HRESULT";
+    GetM.Name = Prop.Name;
+    GetM.Loc = Prop.Loc;
+    ParamDecl OutP;
+    OutP.Attrs.Items.push_back({"out", {}, Prop.Loc});
+    OutP.Attrs.Items.push_back({"retval", {}, Prop.Loc});
+    OutP.Type = Prop.Type;
+    OutP.Type.PointerDepth += 1;
+    OutP.Name = "value";
+    GetM.Params.push_back(std::move(OutP));
+    Target.Methods.push_back(std::move(GetM));
+  }
+  if (Prop.HasSetter) {
+    MethodDecl PutM;
+    PutM.Attrs = Prop.Attrs;
+    PutM.Attrs.Items.push_back({"propput", {}, Prop.Loc});
+    PutM.ReturnType.BaseName = "HRESULT";
+    PutM.Name = Prop.Name;
+    PutM.Loc = Prop.Loc;
+    ParamDecl InP;
+    InP.Attrs.Items.push_back({"in", {}, Prop.Loc});
+    InP.Type = Prop.Type;
+    InP.Name = "value";
+    PutM.Params.push_back(std::move(InP));
+    Target.Methods.push_back(std::move(PutM));
+  }
+}
+
+static void appendLoweredEvent(InterfaceDecl &Target, const EventDecl &Ev) {
+  Target.Events.push_back(Ev);
+
+  MethodDecl AddM;
+  AddM.Attrs = Ev.Attrs;
+  AddM.Attrs.Items.push_back({"eventadd", {}, Ev.Loc});
+  AddM.ReturnType.BaseName = "HRESULT";
+  AddM.Name = "add_" + Ev.Name;
+  AddM.Loc = Ev.Loc;
+  ParamDecl HandlerP;
+  HandlerP.Attrs.Items.push_back({"in", {}, Ev.Loc});
+  // Keep PointerDepth == 0 for the delegate handler type so .winmd emits
+  // ELEMENT_TYPE_CLASS (single indirection) rather than ELEMENT_TYPE_BYREF.
+  HandlerP.Type = Ev.HandlerType;
+  HandlerP.Name = "handler";
+  ParamDecl TokenOutP;
+  TokenOutP.Attrs.Items.push_back({"out", {}, Ev.Loc});
+  TokenOutP.Attrs.Items.push_back({"retval", {}, Ev.Loc});
+  TokenOutP.Type.BaseName = "EventRegistrationToken";
+  TokenOutP.Type.PointerDepth = 1;
+  TokenOutP.Name = "token";
+  AddM.Params.push_back(std::move(HandlerP));
+  AddM.Params.push_back(std::move(TokenOutP));
+  Target.Methods.push_back(std::move(AddM));
+
+  MethodDecl RemM;
+  RemM.Attrs = Ev.Attrs;
+  RemM.Attrs.Items.push_back({"eventremove", {}, Ev.Loc});
+  RemM.ReturnType.BaseName = "HRESULT";
+  RemM.Name = "remove_" + Ev.Name;
+  RemM.Loc = Ev.Loc;
+  ParamDecl TokenInP;
+  TokenInP.Attrs.Items.push_back({"in", {}, Ev.Loc});
+  TokenInP.Type.BaseName = "EventRegistrationToken";
+  TokenInP.Name = "token";
+  RemM.Params.push_back(std::move(TokenInP));
+  Target.Methods.push_back(std::move(RemM));
+}
+
+} // namespace
+
 void llvm::midl::lowerWinRTUnit(MIDLUnit &Unit, const MidlOptions &Opts) {
   (void)Opts;
 
-  // Lower MIDL 3.0 inline interface properties into [propget]/[propput] methods.
+  // 1. Synthesize deterministic RFC 4122 UUIDv5 for delegates missing [uuid]
+  //    and default [in] direction on unannotated delegate parameters.
+  for (auto &Del : Unit.Delegates) {
+    if (Del.IsImported)
+      continue;
+    for (auto &P : Del.Params) {
+      if (!P.Attrs.has("in") && !P.Attrs.has("out"))
+        P.Attrs.Items.push_back({"in", {}, P.Loc});
+    }
+    if (!Del.Attrs.getUuid()) {
+      std::string FullDelName =
+          Del.Namespace.empty() ? Del.Name : (Del.Namespace + "." + Del.Name);
+      std::string Seed = FullDelName + ":HRESULT Invoke(";
+      for (size_t I = 0; I < Del.Params.size(); ++I) {
+        if (I > 0)
+          Seed += ",";
+        appendSeedParam(Seed, Unit, Del.Params[I].Type, Del.Namespace);
+      }
+      if (!Del.ReturnType.BaseName.empty() && Del.ReturnType.BaseName != "void" &&
+          Del.ReturnType.BaseName != "HRESULT") {
+        if (!Del.Params.empty())
+          Seed += ",";
+        TypeRef RetP = Del.ReturnType;
+        RetP.PointerDepth += 1;
+        appendSeedParam(Seed, Unit, RetP, Del.Namespace);
+      }
+      Seed += ");";
+      Guid DelUuid = Guid::computeWinRTUUIDv5(Seed);
+      Del.SeedComment = Seed;
+      Del.Attrs.Items.push_back({"uuid", {DelUuid.toString()}, Del.Loc});
+    }
+  }
+
+  // 2. Lower MIDL 3.0 inline interface properties & events, and synthesize
+  //    UUIDv5 for explicit WinRT interfaces missing [uuid].
   for (auto &Itf : Unit.Interfaces) {
-    if (Itf.IsForwardDecl)
+    if (Itf.IsForwardDecl || Itf.IsImported)
       continue;
     if (Itf.BaseName.empty() && !Itf.IsDispInterface)
       Itf.BaseName = "IInspectable";
     if (!Itf.Attrs.has("object"))
       Itf.Attrs.Items.push_back({"object", {}, Itf.Loc});
 
-    for (const auto &Prop : Itf.Properties) {
-      if (Prop.HasGetter) {
-        MethodDecl GetM;
-        GetM.Attrs = Prop.Attrs;
-        GetM.Attrs.Items.push_back({"propget", {}, Prop.Loc});
-        GetM.ReturnType.BaseName = "HRESULT";
-        GetM.Name = Prop.Name;
-        ParamDecl OutP;
-        OutP.Attrs.Items.push_back({"out", {}, Prop.Loc});
-        OutP.Attrs.Items.push_back({"retval", {}, Prop.Loc});
-        OutP.Type = Prop.Type;
-        OutP.Type.PointerDepth += 1;
-        OutP.Name = "value";
-        GetM.Params.push_back(std::move(OutP));
-        Itf.Methods.push_back(std::move(GetM));
-      }
-      if (Prop.HasSetter) {
-        MethodDecl PutM;
-        PutM.Attrs = Prop.Attrs;
-        PutM.Attrs.Items.push_back({"propput", {}, Prop.Loc});
-        PutM.ReturnType.BaseName = "HRESULT";
-        PutM.Name = Prop.Name;
-        ParamDecl InP;
-        InP.Attrs.Items.push_back({"in", {}, Prop.Loc});
-        InP.Type = Prop.Type;
-        InP.Name = "value";
-        PutM.Params.push_back(std::move(InP));
-        Itf.Methods.push_back(std::move(PutM));
+    std::vector<PropertyDecl> OrigProps = std::move(Itf.Properties);
+    Itf.Properties.clear();
+    for (const auto &Prop : OrigProps)
+      appendLoweredProperty(Itf, Prop);
+
+    std::vector<EventDecl> OrigEvents = std::move(Itf.Events);
+    Itf.Events.clear();
+    for (const auto &Ev : OrigEvents)
+      appendLoweredEvent(Itf, Ev);
+
+    // Lower non-HRESULT return types on explicit MIDL 3.0 interface methods.
+    for (auto &M : Itf.Methods) {
+      if (!M.ReturnType.BaseName.empty() && M.ReturnType.BaseName != "HRESULT") {
+        TypeRef OrigRet = M.ReturnType;
+        M.ReturnType = TypeRef{};
+        M.ReturnType.BaseName = "HRESULT";
+        if (OrigRet.BaseName != "void") {
+          ParamDecl RetP;
+          RetP.Attrs.Items.push_back({"out", {}, M.Loc});
+          RetP.Attrs.Items.push_back({"retval", {}, M.Loc});
+          RetP.Type = std::move(OrigRet);
+          RetP.Type.PointerDepth += 1;
+          RetP.Name = "result";
+          M.Params.push_back(std::move(RetP));
+        }
       }
     }
+
+    assignInterfaceUUIDv5(Itf, Unit);
   }
 
-  // Synthesize exclusive default interfaces for MIDL 3.0 runtimeclasses that
-  // declare inline methods, properties, or events.
-  for (size_t RCIdx = 0; RCIdx < Unit.RuntimeClasses.size(); ++RCIdx) {
+  // 3. Synthesize exclusive default (I<Class>), statics (I<Class>Statics), and
+  //    factory (I<Class>Factory) interfaces for MIDL 3.0 runtimeclasses.
+  size_t NumRCs = Unit.RuntimeClasses.size();
+  for (size_t RCIdx = 0; RCIdx < NumRCs; ++RCIdx) {
+    // Re-fetch by index since pushing interfaces doesn't invalidate RCs,
+    // keeping clean references throughout.
     auto &RC = Unit.RuntimeClasses[RCIdx];
-    if (RC.IsForwardDecl)
+    if (RC.IsForwardDecl || RC.IsImported)
       continue;
 
-    // Add default WinRT runtimeclass attributes if omitted.
     if (!RC.Attrs.has("version") && !RC.Attrs.has("contract"))
       RC.Attrs.Items.push_back({"version", {"1.0"}, RC.Loc});
-    if (!RC.Constructors.empty() && !RC.Attrs.has("activatable"))
-      RC.Attrs.Items.push_back({"activatable", {"1.0"}, RC.Loc});
     if (!RC.Attrs.has("marshaling_behavior"))
       RC.Attrs.Items.push_back({"marshaling_behavior", {"agile"}, RC.Loc});
     if (!RC.Attrs.has("threading"))
       RC.Attrs.Items.push_back({"threading", {"both"}, RC.Loc});
 
-    if (RC.Methods.empty() && RC.Properties.empty() && RC.Events.empty())
-      continue;
+    // Separate default (0-arg) vs parameterized constructors.
+    bool HasDefaultCtor = false;
+    std::vector<const MethodDecl *> FactoryCtors;
+    for (const auto &Ctor : RC.Constructors) {
+      if (Ctor.Params.empty())
+        HasDefaultCtor = true;
+      else
+        FactoryCtors.push_back(&Ctor);
+    }
+    if (HasDefaultCtor && !RC.Attrs.has("activatable"))
+      RC.Attrs.Items.push_back({"activatable", {"1.0"}, RC.Loc});
 
-    InterfaceDecl Synth;
-    Synth.Name = "I" + RC.Name;
-    Synth.BaseName = "IInspectable";
-    Synth.Namespace = RC.Namespace;
-    Synth.IsSynthesizedDefault = true;
-    Synth.SynthesizedForClass = RC.Name;
-    Synth.Loc = RC.Loc;
-    Synth.Attrs.Items.push_back({"object", {}, RC.Loc});
-    Synth.Attrs.Items.push_back({"version", {"1.0"}, RC.Loc});
-    Synth.Attrs.Items.push_back({"exclusiveto", {RC.Name}, RC.Loc});
+    // Build instance & static interfaces preserving member declaration order.
+    InterfaceDecl InstItf;
+    InstItf.Name = "I" + RC.Name;
+    InstItf.BaseName = "IInspectable";
+    InstItf.Namespace = RC.Namespace;
+    InstItf.IsSynthesizedDefault = true;
+    InstItf.SynthesizedForClass = RC.Name;
+    InstItf.Loc = RC.Loc;
+    InstItf.Attrs.Items.push_back({"object", {}, RC.Loc});
+    InstItf.Attrs.Items.push_back({"version", {"1.0"}, RC.Loc});
+    InstItf.Attrs.Items.push_back({"exclusiveto", {RC.Name}, RC.Loc});
 
-    // Lower inline methods to WinRT ABI signatures (HRESULT + [out, retval]).
-    for (const auto &M : RC.Methods) {
-      MethodDecl ABI;
-      ABI.Attrs = M.Attrs;
-      ABI.ReturnType.BaseName = "HRESULT";
-      ABI.Name = M.Name;
-      ABI.Loc = M.Loc;
-      for (const auto &P : M.Params) {
-        ParamDecl ABIP = P;
-        if (!ABIP.Attrs.has("in") && !ABIP.Attrs.has("out"))
-          ABIP.Attrs.Items.push_back({"in", {}, P.Loc});
-        ABI.Params.push_back(std::move(ABIP));
+    InterfaceDecl StaticItf;
+    StaticItf.Name = "I" + RC.Name + "Statics";
+    StaticItf.BaseName = "IInspectable";
+    StaticItf.Namespace = RC.Namespace;
+    StaticItf.IsSynthesizedStatics = true;
+    StaticItf.SynthesizedForClass = RC.Name;
+    StaticItf.Loc = RC.Loc;
+    StaticItf.Attrs.Items.push_back({"object", {}, RC.Loc});
+    StaticItf.Attrs.Items.push_back({"version", {"1.0"}, RC.Loc});
+    StaticItf.Attrs.Items.push_back({"exclusiveto", {RC.Name}, RC.Loc});
+
+    auto dispatchMember = [&](RuntimeClassDecl::MemberOrderItem::Kind K,
+                              size_t Idx) {
+      if (K == RuntimeClassDecl::MemberOrderItem::Method) {
+        const auto &M = RC.Methods[Idx];
+        appendLoweredMethod(M.Attrs.has("static") ? StaticItf : InstItf, M);
+      } else if (K == RuntimeClassDecl::MemberOrderItem::Property) {
+        const auto &P = RC.Properties[Idx];
+        appendLoweredProperty(P.Attrs.has("static") ? StaticItf : InstItf, P);
+      } else {
+        const auto &E = RC.Events[Idx];
+        appendLoweredEvent(E.Attrs.has("static") ? StaticItf : InstItf, E);
       }
-      if (!M.ReturnType.BaseName.empty() && M.ReturnType.BaseName != "void" &&
-          M.ReturnType.BaseName != "HRESULT") {
-        ParamDecl RetP;
-        RetP.Attrs.Items.push_back({"out", {}, M.Loc});
-        RetP.Attrs.Items.push_back({"retval", {}, M.Loc});
-        RetP.Type = M.ReturnType;
-        RetP.Type.PointerDepth += 1;
-        RetP.Name = "result";
-        ABI.Params.push_back(std::move(RetP));
-      }
-      Synth.Methods.push_back(std::move(ABI));
+    };
+
+    if (!RC.MemberOrder.empty()) {
+      for (const auto &Item : RC.MemberOrder)
+        dispatchMember(Item.ItemKind, Item.Index);
+    } else {
+      for (size_t I = 0; I < RC.Properties.size(); ++I)
+        dispatchMember(RuntimeClassDecl::MemberOrderItem::Property, I);
+      for (size_t I = 0; I < RC.Methods.size(); ++I)
+        dispatchMember(RuntimeClassDecl::MemberOrderItem::Method, I);
+      for (size_t I = 0; I < RC.Events.size(); ++I)
+        dispatchMember(RuntimeClassDecl::MemberOrderItem::Event, I);
     }
 
-    // Lower inline properties to [propget]/[propput] methods.
-    for (const auto &Prop : RC.Properties) {
-      Synth.Properties.push_back(Prop);
-      if (Prop.HasGetter) {
-        MethodDecl GetM;
-        GetM.Attrs = Prop.Attrs;
-        GetM.Attrs.Items.push_back({"propget", {}, Prop.Loc});
-        GetM.ReturnType.BaseName = "HRESULT";
-        GetM.Name = Prop.Name;
-        GetM.Loc = Prop.Loc;
-        ParamDecl OutP;
-        OutP.Attrs.Items.push_back({"out", {}, Prop.Loc});
-        OutP.Attrs.Items.push_back({"retval", {}, Prop.Loc});
-        OutP.Type = Prop.Type;
-        OutP.Type.PointerDepth += 1;
-        OutP.Name = "value";
-        GetM.Params.push_back(std::move(OutP));
-        Synth.Methods.push_back(std::move(GetM));
-      }
-      if (Prop.HasSetter) {
-        MethodDecl PutM;
-        PutM.Attrs = Prop.Attrs;
-        PutM.Attrs.Items.push_back({"propput", {}, Prop.Loc});
-        PutM.ReturnType.BaseName = "HRESULT";
-        PutM.Name = Prop.Name;
-        PutM.Loc = Prop.Loc;
-        ParamDecl InP;
-        InP.Attrs.Items.push_back({"in", {}, Prop.Loc});
-        InP.Type = Prop.Type;
-        InP.Name = "value";
-        PutM.Params.push_back(std::move(InP));
-        Synth.Methods.push_back(std::move(PutM));
-      }
+    if (!InstItf.Methods.empty()) {
+      assignInterfaceUUIDv5(InstItf, Unit);
+      Unit.Interfaces.push_back(std::move(InstItf));
+      Unit.Order.push_back(
+          {TopLevelKind::Interface, Unit.Interfaces.size() - 1});
+
+      CoClassInterfaceRef Ref;
+      Ref.Attrs.Items.push_back({"default", {}, RC.Loc});
+      Ref.InterfaceName = "I" + RC.Name;
+      RC.ImplementedInterfaces.insert(RC.ImplementedInterfaces.begin(),
+                                      std::move(Ref));
     }
 
-    // Lower inline events to add_<Name> / remove_<Name>.
-    for (const auto &Ev : RC.Events) {
-      Synth.Events.push_back(Ev);
-      MethodDecl AddM;
-      AddM.ReturnType.BaseName = "HRESULT";
-      AddM.Name = "add_" + Ev.Name;
-      AddM.Loc = Ev.Loc;
-      ParamDecl HandlerP;
-      HandlerP.Attrs.Items.push_back({"in", {}, Ev.Loc});
-      HandlerP.Type = Ev.HandlerType;
-      HandlerP.Type.PointerDepth += 1;
-      HandlerP.Name = "handler";
-      ParamDecl TokenOutP;
-      TokenOutP.Attrs.Items.push_back({"out", {}, Ev.Loc});
-      TokenOutP.Attrs.Items.push_back({"retval", {}, Ev.Loc});
-      TokenOutP.Type.BaseName = "EventRegistrationToken";
-      TokenOutP.Type.PointerDepth = 1;
-      TokenOutP.Name = "token";
-      AddM.Params.push_back(std::move(HandlerP));
-      AddM.Params.push_back(std::move(TokenOutP));
-      Synth.Methods.push_back(std::move(AddM));
-
-      MethodDecl RemM;
-      RemM.ReturnType.BaseName = "HRESULT";
-      RemM.Name = "remove_" + Ev.Name;
-      RemM.Loc = Ev.Loc;
-      ParamDecl TokenInP;
-      TokenInP.Attrs.Items.push_back({"in", {}, Ev.Loc});
-      TokenInP.Type.BaseName = "EventRegistrationToken";
-      TokenInP.Name = "token";
-      RemM.Params.push_back(std::move(TokenInP));
-      Synth.Methods.push_back(std::move(RemM));
+    if (!StaticItf.Methods.empty()) {
+      assignInterfaceUUIDv5(StaticItf, Unit);
+      std::string FullStatics =
+          StaticItf.Namespace.empty()
+              ? StaticItf.Name
+              : (StaticItf.Namespace + "." + StaticItf.Name);
+      Unit.Interfaces.push_back(std::move(StaticItf));
+      Unit.Order.push_back(
+          {TopLevelKind::Interface, Unit.Interfaces.size() - 1});
+      RC.Attrs.Items.push_back({"static", {FullStatics, "1.0"}, RC.Loc});
     }
 
-    // Build canonical signature seed string & compute deterministic RFC 4122
-    // UUIDv5.
-    std::string FullItfName =
-        Synth.Namespace.empty() ? Synth.Name : (Synth.Namespace + "." + Synth.Name);
-    std::string Seed = FullItfName + ":";
-    for (const auto &M : Synth.Methods) {
-      Seed += "HRESULT " + M.getEffectiveName() + "(";
-      for (size_t I = 0; I < M.Params.size(); ++I) {
-        if (I > 0)
-          Seed += ",";
-        Seed += M.Params[I].Type.toWinRTSeedType(Synth.Namespace);
+    // Synthesize I<ClassName>Factory for parameterized constructors.
+    if (!FactoryCtors.empty()) {
+      InterfaceDecl FactItf;
+      FactItf.Name = "I" + RC.Name + "Factory";
+      FactItf.BaseName = "IInspectable";
+      FactItf.Namespace = RC.Namespace;
+      FactItf.IsSynthesizedFactory = true;
+      FactItf.SynthesizedForClass = RC.Name;
+      FactItf.Loc = RC.Loc;
+      FactItf.Attrs.Items.push_back({"object", {}, RC.Loc});
+      FactItf.Attrs.Items.push_back({"version", {"1.0"}, RC.Loc});
+      FactItf.Attrs.Items.push_back({"exclusiveto", {RC.Name}, RC.Loc});
+
+      std::string FullRCName =
+          RC.Namespace.empty() ? RC.Name : (RC.Namespace + "." + RC.Name);
+
+      std::string DefaultItfName = "IInspectable";
+      for (const auto &Impl : RC.ImplementedInterfaces) {
+        if (Impl.Attrs.has("default")) {
+          DefaultItfName = Impl.InterfaceName;
+          break;
+        }
       }
-      Seed += ");";
+      if (DefaultItfName == "IInspectable" && !RC.ImplementedInterfaces.empty())
+        DefaultItfName = RC.ImplementedInterfaces[0].InterfaceName;
+
+      for (size_t CI = 0; CI < FactoryCtors.size(); ++CI) {
+        const MethodDecl &Ctor = *FactoryCtors[CI];
+        MethodDecl CreateM;
+        CreateM.Attrs = Ctor.Attrs;
+        CreateM.ReturnType.BaseName = "HRESULT";
+        CreateM.Name =
+            (CI == 0) ? "CreateInstance"
+                      : ("CreateInstance" + std::to_string(CI + 1));
+        CreateM.Loc = Ctor.Loc;
+        for (const auto &P : Ctor.Params) {
+          ParamDecl ABIP = P;
+          if (!ABIP.Attrs.has("in") && !ABIP.Attrs.has("out"))
+            ABIP.Attrs.Items.push_back({"in", {}, P.Loc});
+          CreateM.Params.push_back(std::move(ABIP));
+        }
+        ParamDecl OutVal;
+        OutVal.Attrs.Items.push_back({"out", {}, Ctor.Loc});
+        OutVal.Attrs.Items.push_back({"retval", {}, Ctor.Loc});
+        OutVal.Type.BaseName = DefaultItfName;
+        OutVal.Type.WinMDOverrideBase = FullRCName;
+        OutVal.Type.PointerDepth = 1; // +1 from reference type => I<Class>**
+        OutVal.Name = "value";
+        CreateM.Params.push_back(std::move(OutVal));
+        FactItf.Methods.push_back(std::move(CreateM));
+      }
+
+      assignInterfaceUUIDv5(FactItf, Unit);
+      std::string FullFactory =
+          FactItf.Namespace.empty()
+              ? FactItf.Name
+              : (FactItf.Namespace + "." + FactItf.Name);
+      Unit.Interfaces.push_back(std::move(FactItf));
+      Unit.Order.push_back(
+          {TopLevelKind::Interface, Unit.Interfaces.size() - 1});
+      RC.Attrs.Items.push_back(
+          {"activatable_factory", {FullFactory, "1.0"}, RC.Loc});
     }
-    Guid SynthUuid = Guid::computeWinRTUUIDv5(Seed);
-    Synth.SeedComment = Seed;
-    Synth.Attrs.Items.push_back({"uuid", {SynthUuid.toString()}, RC.Loc});
-
-    Unit.Interfaces.push_back(std::move(Synth));
-    Unit.Order.push_back({TopLevelKind::Interface, Unit.Interfaces.size() - 1});
-
-    // Attach [default] interface I<ClassName> to runtimeclass.
-    CoClassInterfaceRef Ref;
-    Ref.Attrs.Items.push_back({"default", {}, RC.Loc});
-    Ref.InterfaceName = "I" + RC.Name;
-    RC.ImplementedInterfaces.insert(RC.ImplementedInterfaces.begin(),
-                                    std::move(Ref));
   }
 }

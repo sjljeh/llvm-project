@@ -1,0 +1,89 @@
+# RUN: rm -rf %t && split-file %s %t
+# RUN: llvm-midl /no_cpp /nologo /env x64 /out %t/out %t/com_local.idl
+# RUN: FileCheck %s --check-prefix=COMH --input-file=%t/out/com_local.h
+# RUN: FileCheck %s --check-prefix=COMP --input-file=%t/out/com_local_p.c
+
+# RUN: llvm-midl /no_cpp /nologo /env x64 /out %t/out %t/rpc_syntax.idl
+# RUN: FileCheck %s --check-prefix=RPCC --input-file=%t/out/rpc_syntax_c.c
+# RUN: FileCheck %s --check-prefix=RPCS --input-file=%t/out/rpc_syntax_s.c
+
+# Verify [call_as] is NOT in the C++/C vtable and [local] is excluded from extra proxy slots.
+# COMH: virtual HRESULT STDMETHODCALLTYPE LocalMethod(
+# COMH-NOT: RemoteLocalMethod
+# COMH: typedef struct ILocalCallAsVtbl
+# COMH-NOT: RemoteLocalMethod
+
+# COMP: CINTERFACE_PROXY_VTABLE(4) _ILocalCallAsProxyVtbl
+# COMP: static const MIDL_STUB_DESC Object_StubDesc =
+# COMP-NEXT: {
+# COMP-NEXT:     0,
+# COMP-NEXT:     NdrOleAllocate,
+# COMP-NEXT:     NdrOleFree,
+# COMP-NEXT:     0,
+# COMP-NEXT:     0,
+# COMP-NEXT:     0,
+# COMP-NEXT:     0,
+# COMP-NEXT:     0,
+# COMP-NEXT:     com_local__MIDL_TypeFormatString.Format,
+# COMP-NEXT:     1, /* -error bounds_check flag */
+# COMP-NEXT:     0x50002, /* Ndr library version */
+# COMP-NEXT:     0,
+# COMP-NEXT:     0x8010274, /* MIDL Version */
+# COMP-NEXT:     0,
+# COMP-NEXT:     0,
+# COMP-NEXT:     0, /* notify & notify_flag routine table */
+# COMP-NEXT:     0x1, /* MIDL flag */
+# COMP-NEXT:     0, /* cs routines */
+# COMP-NEXT:     0, /* proxy/server info */
+# COMP-NEXT:     0
+# COMP-NEXT: };
+
+# Verify exact 2 closing braces in RPC_SYNTAX_IDENTIFIER and exact 20 fields in MIDL_STUB_DESC.
+# RPCC: {{[{][{]0xb1b2c3d4,0x1111,0x2222,[{]0x33,0x33,0x44,0x44,0x55,0x55,0x66,0x01[}][}],[{]1,0[}][}],}}
+# RPCC: static const MIDL_STUB_DESC CalcRpc_StubDesc =
+# RPCC-NEXT: {
+# RPCC-NEXT:     (void *)& CalcRpc___RpcClientInterface,
+# RPCC-NEXT:     MIDL_user_allocate,
+# RPCC-NEXT:     MIDL_user_free,
+# RPCC-NEXT:     0,
+# RPCC-NEXT:     0,
+# RPCC-NEXT:     0,
+# RPCC-NEXT:     0,
+# RPCC-NEXT:     0,
+# RPCC-NEXT:     rpc_syntax__MIDL_TypeFormatString.Format,
+# RPCC-NEXT:     1,
+# RPCC-NEXT:     0x50002,
+# RPCC-NEXT:     0,
+# RPCC-NEXT:     0x8010274,
+# RPCC-NEXT:     0,
+# RPCC-NEXT:     0,
+# RPCC-NEXT:     0,
+# RPCC-NEXT:     0x1,
+# RPCC-NEXT:     0,
+# RPCC-NEXT:     0,
+# RPCC-NEXT:     0
+# RPCC-NEXT: };
+
+# RPCS: {{[{][{]0xb1b2c3d4,0x1111,0x2222,[{]0x33,0x33,0x44,0x44,0x55,0x55,0x66,0x01[}][}],[{]1,0[}][}],}}
+# RPCS: static const MIDL_STUB_DESC CalcRpc_StubDesc =
+
+#--- com_local.idl
+[
+    object,
+    uuid(11111111-1111-1111-1111-11111111110e)
+]
+interface ILocalCallAs : IUnknown
+{
+    [local] HRESULT LocalMethod([in] void *pv);
+    [call_as(LocalMethod)] HRESULT RemoteLocalMethod([in] long x);
+};
+
+#--- rpc_syntax.idl
+[
+    uuid(b1b2c3d4-1111-2222-3333-444455556601),
+    version(1.0)
+]
+interface CalcRpc
+{
+    long RpcAdd([in] handle_t h, [in] long a, [in] long b);
+};
