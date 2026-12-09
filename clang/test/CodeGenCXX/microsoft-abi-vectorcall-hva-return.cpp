@@ -42,16 +42,16 @@ SmallInt __vectorcall S::mem_int(int k) {
   return {base + k};
 }
 // X64: define dso_local x86_vectorcallcc void @"?mem_int@S@@{{[^"]*}}"(ptr {{[^,]*}} %this, ptr {{[^,]*}}sret(%struct.SmallInt) {{[^,]*}} %agg.result, i32 noundef %k)
-// X86: define dso_local x86_vectorcallcc void @"?mem_int@S@@{{[^"]*}}"(ptr inreg {{[^,]*}} %this, ptr inreg {{[^,]*}}sret(%struct.SmallInt) {{[^,]*}} %agg.result, i32 noundef %k)
+// X86: define dso_local x86_vectorcallcc void @"?mem_int@S@@{{[^"]*}}"(ptr inreg {{[^,]*}} %this, ptr {{[^,]*}}inreg {{[^,]*}}sret(%struct.SmallInt) {{[^,]*}} %agg.result, i32 noundef %k)
 
 HFA5 __vectorcall S::mem_hfa5() {
   return {1, 2, 3, 4, 5};
 }
 // X64: define dso_local x86_vectorcallcc void @"?mem_hfa5@S@@{{[^"]*}}"(ptr {{[^,]*}} %this, ptr {{[^,]*}}sret(%struct.HFA5) {{[^,]*}} %agg.result)
-// X86: define dso_local x86_vectorcallcc void @"?mem_hfa5@S@@{{[^"]*}}"(ptr inreg {{[^,]*}} %this, ptr inreg {{[^,]*}}sret(%struct.HFA5) {{[^,]*}} %agg.result)
+// X86: define dso_local x86_vectorcallcc void @"?mem_hfa5@S@@{{[^"]*}}"(ptr inreg {{[^,]*}} %this, ptr {{[^,]*}}inreg {{[^,]*}}sret(%struct.HFA5) {{[^,]*}} %agg.result)
 
 NonTrivialHFA __vectorcall S::mem_nt() {
   return {1, 2};
 }
 // X64: define dso_local x86_vectorcallcc void @"?mem_nt@S@@{{[^"]*}}"(ptr {{[^,]*}} %this, ptr {{[^,]*}}sret(%struct.NonTrivialHFA) {{[^,]*}} %agg.result)
-// X86: define dso_local x86_vectorcallcc void @"?mem_nt@S@@{{[^"]*}}"(ptr inreg {{[^,]*}} %this, ptr inreg {{[^,]*}}sret(%struct.NonTrivialHFA) {{[^,]*}} %agg.result)
+// X86: define dso_local x86_vectorcallcc void @"?mem_nt@S@@{{[^"]*}}"(ptr inreg {{[^,]*}} %this, ptr {{[^,]*}}inreg {{[^,]*}}sret(%struct.NonTrivialHFA) {{[^,]*}} %agg.result)
