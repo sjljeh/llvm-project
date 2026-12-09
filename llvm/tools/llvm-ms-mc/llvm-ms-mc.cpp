@@ -380,6 +380,47 @@ static StringRef stripInlineComment(StringRef Value) {
   return Value.trim();
 }
 
+struct DirectivePair {
+  StringRef Key;
+  StringRef Value;
+};
+
+/// Split a header/directive line (with inline ';' comments already stripped)
+/// into one or more Key=Value pairs, matching mc.exe's support for
+/// multi-attribute header lines such as:
+///   MessageId=0x0001 Facility=Serial Severity=Informational SymbolicName=FOO
+static SmallVector<DirectivePair, 4> tokenizeDirectiveLine(StringRef Line) {
+  SmallVector<DirectivePair, 4> Pairs;
+  SmallVector<std::pair<size_t, size_t>, 4> KeyRanges; // [KeyStart, EqPos]
+  size_t PrevEqEnd = 0;
+  for (size_t Pos = 0; Pos < Line.size(); ++Pos) {
+    if (Line[Pos] != '=')
+      continue;
+    size_t KeyEnd = Pos;
+    while (KeyEnd > PrevEqEnd && isSpace(Line[KeyEnd - 1]))
+      --KeyEnd;
+    size_t KeyStart = KeyEnd;
+    while (KeyStart > PrevEqEnd && !isSpace(Line[KeyStart - 1]))
+      --KeyStart;
+    if (KeyStart == KeyEnd)
+      continue;
+    KeyRanges.push_back({KeyStart, Pos});
+    PrevEqEnd = Pos + 1;
+  }
+  for (size_t I = 0; I < KeyRanges.size(); ++I) {
+    size_t KeyStart = (I == 0 && KeyRanges[I].first != 0) ? 0
+                                                          : KeyRanges[I].first;
+    size_t EqPos = KeyRanges[I].second;
+    StringRef Key = Line.slice(KeyStart, EqPos).trim();
+    size_t ValStart = EqPos + 1;
+    size_t ValEnd =
+        (I + 1 < KeyRanges.size()) ? KeyRanges[I + 1].first : Line.size();
+    StringRef Value = Line.slice(ValStart, ValEnd).trim();
+    Pairs.push_back({Key, Value});
+  }
+  return Pairs;
+}
+
 static bool tryParseMcNumber(StringRef Value, uint32_t &Out) {
   Value = Value.trim();
   if (Value.empty())
@@ -730,7 +771,10 @@ public:
         size_t Semicolon = Line.find(';');
         std::vector<std::string> &Comments =
             Current ? Current->HeaderComments : HeaderComments;
-        Comments.push_back(Line.drop_front(Semicolon + 1).str());
+        std::string Comment = Line.drop_front(Semicolon + 1).str();
+        if (Index + 1 < Lines.size())
+          Comment.push_back('\n');
+        Comments.push_back(std::move(Comment));
         continue;
       }
 
@@ -738,103 +782,116 @@ public:
       if (Eq == StringRef::npos)
         reportError("line " + Twine(Index + 1) +
                     ": expected '=' in directive '" + Trimmed + "'");
-      StringRef Key = Trimmed.take_front(Eq).trim();
-      StringRef RawValue = Trimmed.drop_front(Eq + 1).trim();
+      StringRef FirstKey = Trimmed.take_front(Eq).trim();
 
-      if (Key.equals_insensitive("SeverityNames")) {
+      if (FirstKey.equals_insensitive("SeverityNames")) {
         parseNamedValues(Lines, Index, Trimmed, Severities, SeverityDefinitions,
                          3, "severity");
         continue;
       }
-      if (Key.equals_insensitive("FacilityNames")) {
+      if (FirstKey.equals_insensitive("FacilityNames")) {
         parseNamedValues(Lines, Index, Trimmed, Facilities, FacilityDefinitions,
                          0xfff, "facility");
         continue;
       }
-      if (Key.equals_insensitive("LanguageNames")) {
+      if (FirstKey.equals_insensitive("LanguageNames")) {
         parseLanguages(Lines, Index, Trimmed);
         continue;
       }
 
-      StringRef Value = stripInlineComment(RawValue);
-      if (Key.equals_insensitive("MessageIdTypedef")) {
-        Typedef = Value.str();
-      } else if (Key.equals_insensitive("OutputBase")) {
-        uint32_t Base = parseNumber(Value, Index + 1);
-        if (Base != 10 && Base != 16)
-          reportError("line " + Twine(Index + 1) + ": invalid OutputBase '" +
-                      Value + "' (expected 10 or 16)");
-        OutputBase = Base;
-      } else if (Key.equals_insensitive("MessageId")) {
-        if (Current)
-          finalizeMessage(std::move(*Current));
-        Current.emplace();
-        Current->LineNumber = Index + 1;
-        Current->CodeSpec = parseMessageCode(Value, Index + 1);
-        Current->Severity = LastSeverity;
-        Current->Facility = LastFacility;
-        Current->OutputBase = OutputBase;
-        Current->Typedef = Typedef;
-      } else if (Key.equals_insensitive("Severity")) {
-        if (!Current)
-          reportError("line " + Twine(Index + 1) +
-                      ": severity outside a message");
-        uint32_t Sev = resolveValue(Value, Severities, Index + 1);
-        if (Sev > 3)
-          reportError("line " + Twine(Index + 1) + ": severity value " +
-                      Twine(Sev) + " out of range (0..3)");
-        Current->Severity = Sev;
-        LastSeverity = Sev;
-      } else if (Key.equals_insensitive("Facility")) {
-        if (!Current)
-          reportError("line " + Twine(Index + 1) +
-                      ": facility outside a message");
-        uint32_t Fac = resolveValue(Value, Facilities, Index + 1);
-        if (Fac > 0xfff)
-          reportError("line " + Twine(Index + 1) + ": facility value " +
-                      Twine(Fac) + " out of range (0..0xfff)");
-        Current->Facility = Fac;
-        LastFacility = Fac;
-      } else if (Key.equals_insensitive("SymbolicName")) {
-        if (!Current)
-          reportError("line " + Twine(Index + 1) +
-                      ": symbolic name outside a message");
-        Current->Symbol = Value.str();
-      } else if (Key.equals_insensitive("Language")) {
-        if (!Current)
-          reportError("line " + Twine(Index + 1) +
-                      ": language outside a message");
-        auto Language = Languages.find(Value.lower());
-        if (Language == Languages.end())
-          reportError("line " + Twine(Index + 1) + ": unknown language '" +
-                      Value + "'");
-        for (const MessageText &Existing : Current->Texts) {
-          if (Existing.Language.Id == Language->second.Id ||
-              StringRef(Existing.Language.Name)
-                  .equals_insensitive(Language->second.Name))
-            reportError("line " + Twine(Index + 1) + ": duplicate language '" +
-                        Value + "' in message");
-        }
-        size_t LangLine = Index + 1;
-        std::string Text;
-        bool Terminated = false;
-        bool HasLines = false;
-        while (++Index < Lines.size()) {
-          if (Lines[Index] == ".") {
-            Terminated = true;
-            break;
+      StringRef Clean = stripInlineComment(Trimmed);
+      SmallVector<DirectivePair, 4> Pairs = tokenizeDirectiveLine(Clean);
+      if (Pairs.empty())
+        reportError("line " + Twine(Index + 1) + ": unknown directive ''");
+
+      size_t DirectiveLine = Index + 1;
+      for (size_t PairIdx = 0; PairIdx < Pairs.size(); ++PairIdx) {
+        StringRef Key = Pairs[PairIdx].Key;
+        StringRef Value = Pairs[PairIdx].Value;
+        if (Key.equals_insensitive("MessageIdTypedef")) {
+          Typedef = Value.str();
+        } else if (Key.equals_insensitive("OutputBase")) {
+          uint32_t Base = parseNumber(Value, DirectiveLine);
+          if (Base != 10 && Base != 16)
+            reportError("line " + Twine(DirectiveLine) +
+                        ": invalid OutputBase '" + Value +
+                        "' (expected 10 or 16)");
+          OutputBase = Base;
+        } else if (Key.equals_insensitive("MessageId")) {
+          if (Current)
+            finalizeMessage(std::move(*Current));
+          Current.emplace();
+          Current->LineNumber = DirectiveLine;
+          Current->CodeSpec = parseMessageCode(Value, DirectiveLine);
+          Current->Severity = LastSeverity;
+          Current->Facility = LastFacility;
+          Current->OutputBase = OutputBase;
+          Current->Typedef = Typedef;
+        } else if (Key.equals_insensitive("Severity")) {
+          if (!Current)
+            reportError("line " + Twine(DirectiveLine) +
+                        ": severity outside a message");
+          uint32_t Sev = resolveValue(Value, Severities, DirectiveLine);
+          if (Sev > 3)
+            reportError("line " + Twine(DirectiveLine) + ": severity value " +
+                        Twine(Sev) + " out of range (0..3)");
+          Current->Severity = Sev;
+          LastSeverity = Sev;
+        } else if (Key.equals_insensitive("Facility")) {
+          if (!Current)
+            reportError("line " + Twine(DirectiveLine) +
+                        ": facility outside a message");
+          uint32_t Fac = resolveValue(Value, Facilities, DirectiveLine);
+          if (Fac > 0xfff)
+            reportError("line " + Twine(DirectiveLine) + ": facility value " +
+                        Twine(Fac) + " out of range (0..0xfff)");
+          Current->Facility = Fac;
+          LastFacility = Fac;
+        } else if (Key.equals_insensitive("SymbolicName")) {
+          if (!Current)
+            reportError("line " + Twine(DirectiveLine) +
+                        ": symbolic name outside a message");
+          Current->Symbol = Value.str();
+        } else if (Key.equals_insensitive("Language")) {
+          if (PairIdx + 1 < Pairs.size())
+            reportError("line " + Twine(DirectiveLine) +
+                        ": unexpected directive '" + Pairs[PairIdx + 1].Key +
+                        "' after Language");
+          if (!Current)
+            reportError("line " + Twine(DirectiveLine) +
+                        ": language outside a message");
+          auto Language = Languages.find(Value.lower());
+          if (Language == Languages.end())
+            reportError("line " + Twine(DirectiveLine) +
+                        ": unknown language '" + Value + "'");
+          for (const MessageText &Existing : Current->Texts) {
+            if (Existing.Language.Id == Language->second.Id ||
+                StringRef(Existing.Language.Name)
+                    .equals_insensitive(Language->second.Name))
+              reportError("line " + Twine(DirectiveLine) +
+                          ": duplicate language '" + Value + "' in message");
           }
-          HasLines = true;
-          Text += Lines[Index];
-          Text += "\r\n";
+          size_t LangLine = DirectiveLine;
+          std::string Text;
+          bool Terminated = false;
+          bool HasLines = false;
+          while (++Index < Lines.size()) {
+            if (Lines[Index] == ".") {
+              Terminated = true;
+              break;
+            }
+            HasLines = true;
+            Text += Lines[Index];
+            Text += "\r\n";
+          }
+          if (!Terminated)
+            reportError("unterminated message text");
+          Current->Texts.push_back(
+              {Language->second, std::move(Text), LangLine, !HasLines});
+        } else {
+          reportError("line " + Twine(DirectiveLine) + ": unknown directive '" +
+                      Key + "'");
         }
-        if (!Terminated)
-          reportError("unterminated message text");
-        Current->Texts.push_back(
-            {Language->second, std::move(Text), LangLine, !HasLines});
-      } else {
-        reportError("line " + Twine(Index + 1) + ": unknown directive '" + Key +
-                    "'");
       }
     }
     if (Current)
@@ -873,7 +930,7 @@ public:
   void writeHeader(StringRef Path, StringRef Encoding) const {
     std::string Header;
     raw_string_ostream OS(Header);
-    auto WriteComment = [&](StringRef Comment) { OS << Comment << '\n'; };
+    auto WriteComment = [&](StringRef Comment) { OS << Comment; };
     for (StringRef Comment : HeaderComments)
       WriteComment(Comment);
     if (Messages.empty()) {
