@@ -18430,6 +18430,15 @@ bool IntExprEvaluator::VisitBuiltinCallExpr(const CallExpr *E,
 
     // Check power-of-two.
     CharUnits Size = CharUnits::fromQuantity(SizeVal.getZExtValue());
+    if (BuiltinOp == Builtin::BI__c11_atomic_is_lock_free &&
+        Info.Ctx.getTargetInfo().getTriple().isWindowsMSVCEnvironment()) {
+      // On Windows MSVC, C11 _Atomic(T) is lock-free iff sizeof(T) is 1, 2,
+      // 4, or 8 bytes; all other sizes (including 16 bytes) use the embedded
+      // spinlock in VCRuntime and are never lock-free.
+      bool IsLockFree =
+          SizeVal.uge(1) && SizeVal.ule(8) && Size.isPowerOfTwo();
+      return Success(IsLockFree ? 1 : 0, E);
+    }
     if (Size.isPowerOfTwo()) {
       // Check against inlining width.
       unsigned InlineWidthBits =

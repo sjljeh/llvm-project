@@ -934,19 +934,22 @@ void AggExprEmitter::VisitCastExpr(CastExpr *E) {
       return Visit(op);
     }
 
+    const AtomicType *AT = atomicType->castAs<AtomicType>();
+    unsigned ValueIdx = CGF.CGM.getTypes().getAtomicValueFieldIndex(AT);
+
     // If we're converting an r-value of non-atomic type to an r-value
     // of atomic type, just emit directly into the relevant sub-object.
     if (isToAtomic) {
       AggValueSlot valueDest = Dest;
       if (!valueDest.isIgnored() && CGF.CGM.isPaddedAtomicType(atomicType)) {
         // Zero-initialize.  (Strictly speaking, we only need to initialize
-        // the padding at the end, but this is simpler.)
+        // the spinlock/padding, but this is simpler.)
         if (!Dest.isZeroed())
           CGF.EmitNullInitialization(Dest.getAddress(), atomicType);
 
         // Build a GEP to refer to the subobject.
         Address valueAddr =
-            CGF.Builder.CreateStructGEP(valueDest.getAddress(), 0);
+            CGF.Builder.CreateStructGEP(valueDest.getAddress(), ValueIdx);
         valueDest = AggValueSlot::forAddr(
             valueAddr, valueDest.getQualifiers(),
             valueDest.isExternallyDestructed(), valueDest.requiresGCollection(),
@@ -964,7 +967,7 @@ void AggExprEmitter::VisitCastExpr(CastExpr *E) {
         CGF.CreateAggTemp(atomicType, "atomic-to-nonatomic.temp");
     CGF.EmitAggExpr(E->getSubExpr(), atomicSlot);
 
-    Address valueAddr = Builder.CreateStructGEP(atomicSlot.getAddress(), 0);
+    Address valueAddr = Builder.CreateStructGEP(atomicSlot.getAddress(), ValueIdx);
     RValue rvalue = RValue::getAggregate(valueAddr, atomicSlot.isVolatile());
     return EmitFinalDestCopy(valueType, rvalue);
   }

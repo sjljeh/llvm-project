@@ -29,6 +29,7 @@ class StructType;
 
 namespace clang {
 class ASTContext;
+class AtomicType;
 template <typename> class CanQual;
 class CXXConstructorDecl;
 class CXXMethodDecl;
@@ -335,6 +336,19 @@ public:  // These are internal details of CGT that shouldn't be used externally.
   bool isLongDoubleReferenced() const { return LongDoubleReferenced; }
   bool isRecordLayoutComplete(const Type *Ty) const;
   unsigned getTargetAddressSpace(QualType T) const;
+
+  /// Return true if \p AT uses the Windows MSVC embedded-spinlock ABI
+  /// (i.e. Windows MSVC target with value size not in {1, 2, 4, 8} bytes).
+  bool isMSVCLockedAtomicType(const AtomicType *AT) const;
+
+  /// Return the byte offset of the payload value inside an MSVC locked
+  /// _Atomic(T) object: max(4, alignof(T)).
+  CharUnits getMSVCLockedAtomicPayloadOffset(const AtomicType *AT) const;
+
+  /// Return the LLVM struct field index of the value inside a padded
+  /// _Atomic(T) IR struct (0 for standard tail-padded atomics, 1 or 2 for
+  /// MSVC embedded-spinlock atomics depending on pre-padding).
+  unsigned getAtomicValueFieldIndex(const AtomicType *AT) const;
 };
 
 }  // end namespace CodeGen
