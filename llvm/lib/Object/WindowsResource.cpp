@@ -11,6 +11,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Object/WindowsResource.h"
+#include "llvm/ADT/StringMap.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/Object/COFF.h"
 #include "llvm/Object/WindowsMachineFlag.h"
 #include "llvm/Support/FormatVariadic.h"
@@ -600,7 +602,9 @@ void WindowsResourceParser::TreeNode::shiftDataIndexDown(uint32_t Index) {
 class WindowsResourceCOFFWriter {
 public:
   WindowsResourceCOFFWriter(COFF::MachineTypes MachineType,
-                            const WindowsResourceParser &Parser, Error &E);
+                            const WindowsResourceParser &Parser,
+                            const WindowsResourceCOFFOptions &Options,
+                            Error &E);
   std::unique_ptr<MemoryBuffer> write(uint32_t TimeDateStamp);
 
 private:
@@ -621,8 +625,14 @@ private:
   char *BufferStart;
   uint64_t CurrentOffset = 0;
   COFF::MachineTypes MachineType;
+  WindowsResourceCOFFOptions Options;
   const WindowsResourceParser::TreeNode &Resources;
   const ArrayRef<std::vector<uint8_t>> Data;
+  std::vector<uint32_t> UniqueDataIndices;
+  std::vector<uint32_t> DataToUniqueIndex;
+  std::vector<std::string> DefinedSymbols;
+  std::vector<uint32_t> COFFStringTableOffsets;
+  uint32_t COFFStringTableSize = 4;
   uint64_t FileSize;
   uint32_t SymbolTableOffset;
   uint32_t SectionOneSize;
@@ -638,9 +648,35 @@ private:
 
 WindowsResourceCOFFWriter::WindowsResourceCOFFWriter(
     COFF::MachineTypes MachineType, const WindowsResourceParser &Parser,
-    Error &E)
-    : MachineType(MachineType), Resources(Parser.getTree()),
+    const WindowsResourceCOFFOptions &Options, Error &E)
+    : MachineType(MachineType), Options(Options), Resources(Parser.getTree()),
       Data(Parser.getData()), StringTable(Parser.getStringTable()) {
+  DataToUniqueIndex.resize(Data.size());
+  if (Options.FoldDups) {
+    StringMap<uint32_t> SeenPayloads;
+    for (uint32_t I = 0; I < Data.size(); ++I) {
+      StringRef Key(reinterpret_cast<const char *>(Data[I].data()),
+                    Data[I].size());
+      auto [It, Inserted] = SeenPayloads.try_emplace(
+          Key, static_cast<uint32_t>(UniqueDataIndices.size()));
+      if (Inserted)
+        UniqueDataIndices.push_back(I);
+      DataToUniqueIndex[I] = It->second;
+    }
+  } else {
+    UniqueDataIndices.reserve(Data.size());
+    for (uint32_t I = 0; I < Data.size(); ++I) {
+      UniqueDataIndices.push_back(I);
+      DataToUniqueIndex[I] = I;
+    }
+  }
+
+  StringSet<> SeenDefined;
+  for (const std::string &Sym : Options.DefinedSymbols) {
+    if (!Sym.empty() && SeenDefined.insert(Sym).second)
+      DefinedSymbols.push_back(Sym);
+  }
+
   performFileLayout();
 
   OutputBuffer = WritableMemoryBuffer::getNewMemBuffer(
@@ -662,8 +698,22 @@ void WindowsResourceCOFFWriter::performFileLayout() {
 
   FileSize += COFF::Symbol16Size;     // size of the @feat.00 symbol.
   FileSize += 4 * COFF::Symbol16Size; // symbol + aux for each section.
-  FileSize += Data.size() * COFF::Symbol16Size; // 1 symbol per resource.
-  FileSize += 4; // four null bytes for the string table.
+  FileSize +=
+      UniqueDataIndices.size() * COFF::Symbol16Size; // 1 symbol per unique payload.
+  FileSize +=
+      DefinedSymbols.size() * COFF::Symbol16Size; // /DEFINE: symbols.
+
+  COFFStringTableSize = 4; // 4-byte length prefix for COFF string table.
+  COFFStringTableOffsets.reserve(DefinedSymbols.size());
+  for (const std::string &Sym : DefinedSymbols) {
+    if (Sym.size() > COFF::NameSize) {
+      COFFStringTableOffsets.push_back(COFFStringTableSize);
+      COFFStringTableSize += static_cast<uint32_t>(Sym.size() + 1);
+    } else {
+      COFFStringTableOffsets.push_back(0);
+    }
+  }
+  FileSize += COFFStringTableSize;
 }
 
 void WindowsResourceCOFFWriter::performSectionOneLayout() {
@@ -693,9 +743,9 @@ void WindowsResourceCOFFWriter::performSectionTwoLayout() {
   // alignment.
   SectionTwoOffset = FileSize;
   SectionTwoSize = 0;
-  for (auto const &Entry : Data) {
+  for (uint32_t DataIdx : UniqueDataIndices) {
     DataOffsets.push_back(SectionTwoSize);
-    SectionTwoSize += alignTo(Entry.size(), sizeof(uint64_t));
+    SectionTwoSize += alignTo(Data[DataIdx].size(), sizeof(uint64_t));
   }
   FileSize += SectionTwoSize;
   FileSize = alignTo(FileSize, SECTION_ALIGNMENT);
@@ -733,8 +783,10 @@ void WindowsResourceCOFFWriter::writeCOFFHeader(uint32_t TimeDateStamp) {
   Header->NumberOfSections = 2;
   Header->TimeDateStamp = TimeDateStamp;
   Header->PointerToSymbolTable = SymbolTableOffset;
-  // One symbol for every resource plus 2 for each section and 1 for @feat.00
-  Header->NumberOfSymbols = Data.size() + 5;
+  // One symbol for every unique resource payload, plus /DEFINE: symbols,
+  // plus 2 for each section and 1 for @feat.00.
+  Header->NumberOfSymbols =
+      UniqueDataIndices.size() + DefinedSymbols.size() + 5;
   Header->SizeOfOptionalHeader = 0;
   // cvtres.exe sets 32BIT_MACHINE even for 64-bit machine types. Match it.
   Header->Characteristics = COFF::IMAGE_FILE_32BIT_MACHINE;
@@ -754,8 +806,11 @@ void WindowsResourceCOFFWriter::writeFirstSectionHeader() {
   SectionOneHeader->PointerToLinenumbers = 0;
   SectionOneHeader->NumberOfRelocations = Data.size();
   SectionOneHeader->NumberOfLinenumbers = 0;
-  SectionOneHeader->Characteristics += COFF::IMAGE_SCN_CNT_INITIALIZED_DATA;
-  SectionOneHeader->Characteristics += COFF::IMAGE_SCN_MEM_READ;
+  uint32_t Characteristics =
+      COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ;
+  if (!Options.ReadOnly)
+    Characteristics |= COFF::IMAGE_SCN_MEM_WRITE;
+  SectionOneHeader->Characteristics = Characteristics;
 }
 
 void WindowsResourceCOFFWriter::writeSecondSectionHeader() {
@@ -772,8 +827,11 @@ void WindowsResourceCOFFWriter::writeSecondSectionHeader() {
   SectionTwoHeader->PointerToLinenumbers = 0;
   SectionTwoHeader->NumberOfRelocations = 0;
   SectionTwoHeader->NumberOfLinenumbers = 0;
-  SectionTwoHeader->Characteristics = COFF::IMAGE_SCN_CNT_INITIALIZED_DATA;
-  SectionTwoHeader->Characteristics += COFF::IMAGE_SCN_MEM_READ;
+  uint32_t Characteristics =
+      COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ;
+  if (!Options.ReadOnly)
+    Characteristics |= COFF::IMAGE_SCN_MEM_WRITE;
+  SectionTwoHeader->Characteristics = Characteristics;
 }
 
 void WindowsResourceCOFFWriter::writeFirstSection() {
@@ -789,7 +847,8 @@ void WindowsResourceCOFFWriter::writeFirstSection() {
 
 void WindowsResourceCOFFWriter::writeSecondSection() {
   // Now write the .rsrc$02 section.
-  for (auto const &RawDataEntry : Data) {
+  for (uint32_t DataIdx : UniqueDataIndices) {
+    const auto &RawDataEntry = Data[DataIdx];
     llvm::copy(RawDataEntry, BufferStart + CurrentOffset);
     CurrentOffset += alignTo(RawDataEntry.size(), sizeof(uint64_t));
   }
@@ -847,24 +906,57 @@ void WindowsResourceCOFFWriter::writeSymbolTable() {
   Aux->Selection = 0;
   CurrentOffset += sizeof(coff_aux_section_definition);
 
-  // Now write a symbol for each relocation.
-  for (unsigned i = 0; i < Data.size(); i++) {
-    auto RelocationName = formatv("$R{0:X-6}", i & 0xffffff).sstr<COFF::NameSize>();
+  // Now write a symbol for each unique resource payload.
+  for (unsigned I = 0; I < UniqueDataIndices.size(); ++I) {
+    auto RelocationName =
+        formatv("$R{0:X-6}", I & 0xffffff).sstr<COFF::NameSize>();
     Symbol = reinterpret_cast<coff_symbol16 *>(BufferStart + CurrentOffset);
     coffnamecpy(Symbol->Name.ShortName, RelocationName);
-    Symbol->Value = DataOffsets[i];
+    Symbol->Value = DataOffsets[I];
     Symbol->SectionNumber = 2;
     Symbol->Type = COFF::IMAGE_SYM_DTYPE_NULL;
     Symbol->StorageClass = COFF::IMAGE_SYM_CLASS_STATIC;
     Symbol->NumberOfAuxSymbols = 0;
     CurrentOffset += sizeof(coff_symbol16);
   }
+
+  // Write External Absolute symbols specified via /DEFINE:.
+  for (size_t I = 0; I < DefinedSymbols.size(); ++I) {
+    StringRef SymName = DefinedSymbols[I];
+    Symbol = reinterpret_cast<coff_symbol16 *>(BufferStart + CurrentOffset);
+    if (SymName.size() <= COFF::NameSize) {
+      coffnamecpy(Symbol->Name.ShortName, SymName);
+    } else {
+      Symbol->Name.Offset.Zeroes = 0;
+      Symbol->Name.Offset.Offset = COFFStringTableOffsets[I];
+    }
+    Symbol->Value = 0;
+    Symbol->SectionNumber = static_cast<uint16_t>(COFF::IMAGE_SYM_ABSOLUTE);
+    Symbol->Type = COFF::IMAGE_SYM_DTYPE_NULL;
+    Symbol->StorageClass = COFF::IMAGE_SYM_CLASS_EXTERNAL;
+    Symbol->NumberOfAuxSymbols = 0;
+    CurrentOffset += sizeof(coff_symbol16);
+  }
 }
 
 void WindowsResourceCOFFWriter::writeStringTable() {
-  // Just 4 null bytes for the string table.
-  auto COFFStringTable = reinterpret_cast<void *>(BufferStart + CurrentOffset);
-  memset(COFFStringTable, 0, 4);
+  if (COFFStringTableSize == 4) {
+    // Just 4 null bytes for an empty string table.
+    auto COFFStringTable =
+        reinterpret_cast<void *>(BufferStart + CurrentOffset);
+    memset(COFFStringTable, 0, 4);
+    return;
+  }
+
+  support::endian::write32le(BufferStart + CurrentOffset, COFFStringTableSize);
+  CurrentOffset += 4;
+  for (const std::string &Sym : DefinedSymbols) {
+    if (Sym.size() > COFF::NameSize) {
+      memcpy(BufferStart + CurrentOffset, Sym.data(), Sym.size());
+      CurrentOffset += Sym.size();
+      BufferStart[CurrentOffset++] = '\0';
+    }
+  }
 }
 
 void WindowsResourceCOFFWriter::writeDirectoryTree() {
@@ -973,12 +1065,12 @@ void WindowsResourceCOFFWriter::writeFirstSectionRelocations() {
   // Now write the relocations for .rsrc$01
   // Five symbols already in table before we start, @feat.00 and 2 for each
   // .rsrc section.
-  uint32_t NextSymbolIndex = 5;
-  for (unsigned i = 0; i < Data.size(); i++) {
+  const uint32_t FirstResourceSymbolIndex = 5;
+  for (unsigned I = 0; I < Data.size(); ++I) {
     auto *Reloc =
         reinterpret_cast<coff_relocation *>(BufferStart + CurrentOffset);
-    Reloc->VirtualAddress = RelocationAddresses[i];
-    Reloc->SymbolTableIndex = NextSymbolIndex++;
+    Reloc->VirtualAddress = RelocationAddresses[I];
+    Reloc->SymbolTableIndex = FirstResourceSymbolIndex + DataToUniqueIndex[I];
     switch (getMachineArchType(MachineType)) {
     case Triple::thumb:
       Reloc->Type = COFF::IMAGE_REL_ARM_ADDR32NB;
@@ -1015,9 +1107,10 @@ void WindowsResourceCOFFWriter::writeFirstSectionRelocations() {
 Expected<std::unique_ptr<MemoryBuffer>>
 writeWindowsResourceCOFF(COFF::MachineTypes MachineType,
                          const WindowsResourceParser &Parser,
-                         uint32_t TimeDateStamp) {
+                         uint32_t TimeDateStamp,
+                         const WindowsResourceCOFFOptions &Options) {
   Error E = Error::success();
-  WindowsResourceCOFFWriter Writer(MachineType, Parser, E);
+  WindowsResourceCOFFWriter Writer(MachineType, Parser, Options, E);
   if (E)
     return E;
   return Writer.write(TimeDateStamp);

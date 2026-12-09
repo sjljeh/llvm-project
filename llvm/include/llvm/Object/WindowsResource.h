@@ -259,10 +259,17 @@ private:
   bool MinGW;
 };
 
+struct WindowsResourceCOFFOptions {
+  bool ReadOnly = false;
+  bool FoldDups = false;
+  ArrayRef<std::string> DefinedSymbols;
+};
+
 LLVM_ABI Expected<std::unique_ptr<MemoryBuffer>>
 writeWindowsResourceCOFF(llvm::COFF::MachineTypes MachineType,
                          const WindowsResourceParser &Parser,
-                         uint32_t TimeDateStamp);
+                         uint32_t TimeDateStamp,
+                         const WindowsResourceCOFFOptions &Options = {});
 
 LLVM_ABI void printResourceTypeName(uint16_t TypeID, raw_ostream &OS);
 } // namespace object

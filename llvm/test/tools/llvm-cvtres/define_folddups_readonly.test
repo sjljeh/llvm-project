@@ -1,0 +1,74 @@
+# Test /DEFINE, /FOLDDUPS, and default writable vs /READONLY .rsrc sections.
+
+RUN: rm -rf %t && split-file %s %t
+RUN: llvm-rc /fo %t/dups.res %t/dups.rc
+
+# Default: .rsrc$01 and .rsrc$02 are writable (0xC0000040), payloads are not folded.
+RUN: llvm-cvtres /machine:X64 /out:%t/default.obj %t/dups.res
+RUN: llvm-readobj -S -r --symbols %t/default.obj | FileCheck %s --check-prefix=DEFAULT
+
+DEFAULT:      Name: .rsrc$01
+DEFAULT:      Characteristics [ (0xC0000040)
+DEFAULT-NEXT:   IMAGE_SCN_CNT_INITIALIZED_DATA (0x40)
+DEFAULT-NEXT:   IMAGE_SCN_MEM_READ (0x40000000)
+DEFAULT-NEXT:   IMAGE_SCN_MEM_WRITE (0x80000000)
+DEFAULT-NEXT: ]
+DEFAULT:      Name: .rsrc$02
+DEFAULT:      Characteristics [ (0xC0000040)
+DEFAULT-NEXT:   IMAGE_SCN_CNT_INITIALIZED_DATA (0x40)
+DEFAULT-NEXT:   IMAGE_SCN_MEM_READ (0x40000000)
+DEFAULT-NEXT:   IMAGE_SCN_MEM_WRITE (0x80000000)
+DEFAULT-NEXT: ]
+DEFAULT:      Relocations [
+DEFAULT-NEXT:   Section (1) .rsrc$01 {
+DEFAULT-NEXT:     0x{{[0-9A-F]+}} IMAGE_REL_AMD64_ADDR32NB $R000000
+DEFAULT-NEXT:     0x{{[0-9A-F]+}} IMAGE_REL_AMD64_ADDR32NB $R000001
+DEFAULT-NEXT:     0x{{[0-9A-F]+}} IMAGE_REL_AMD64_ADDR32NB $R000002
+DEFAULT-NEXT:   }
+DEFAULT-NEXT: ]
+DEFAULT:      Name: $R000000
+DEFAULT:      Name: $R000001
+DEFAULT:      Name: $R000002
+
+# /READONLY + /FOLDDUPS + /DEFINE (both short <=8 and long >8 symbol names).
+RUN: llvm-cvtres /machine:X64 /READONLY /FOLDDUPS /DEFINE:SHORTSYM /DEFINE:MY_LONG_RES_SYM /out:%t/folded.obj %t/dups.res
+RUN: llvm-readobj -S -r --symbols --coff-resources %t/folded.obj | FileCheck %s --check-prefix=FOLDED
+
+FOLDED:      Name: .rsrc$01
+FOLDED:      Characteristics [ (0x40000040)
+FOLDED-NEXT:   IMAGE_SCN_CNT_INITIALIZED_DATA (0x40)
+FOLDED-NEXT:   IMAGE_SCN_MEM_READ (0x40000000)
+FOLDED-NEXT: ]
+FOLDED:      Name: .rsrc$02
+FOLDED:      Characteristics [ (0x40000040)
+FOLDED-NEXT:   IMAGE_SCN_CNT_INITIALIZED_DATA (0x40)
+FOLDED-NEXT:   IMAGE_SCN_MEM_READ (0x40000000)
+FOLDED-NEXT: ]
+FOLDED:      Relocations [
+FOLDED-NEXT:   Section (1) .rsrc$01 {
+FOLDED-NEXT:     0x{{[0-9A-F]+}} IMAGE_REL_AMD64_ADDR32NB $R000000
+FOLDED-NEXT:     0x{{[0-9A-F]+}} IMAGE_REL_AMD64_ADDR32NB $R000000
+FOLDED-NEXT:     0x{{[0-9A-F]+}} IMAGE_REL_AMD64_ADDR32NB $R000001
+FOLDED-NEXT:   }
+FOLDED-NEXT: ]
+FOLDED:      Name: $R000000
+FOLDED:      Name: $R000001
+FOLDED-NOT:  Name: $R000002
+FOLDED:      Name: SHORTSYM
+FOLDED-NEXT: Value: 0
+FOLDED-NEXT: Section: IMAGE_SYM_ABSOLUTE (-1)
+FOLDED-NEXT: BaseType: Null (0x0)
+FOLDED-NEXT: ComplexType: Null (0x0)
+FOLDED-NEXT: StorageClass: External (0x2)
+FOLDED:      Name: MY_LONG_RES_SYM
+FOLDED-NEXT: Value: 0
+FOLDED-NEXT: Section: IMAGE_SYM_ABSOLUTE (-1)
+FOLDED-NEXT: BaseType: Null (0x0)
+FOLDED-NEXT: ComplexType: Null (0x0)
+FOLDED-NEXT: StorageClass: External (0x2)
+FOLDED:      Total Number of Resources: 3
+
+#--- dups.rc
+101 RCDATA { "IDENTICAL_PAYLOAD_DATA" }
+102 RCDATA { "IDENTICAL_PAYLOAD_DATA" }
+103 RCDATA { "UNIQUE_PAYLOAD" }
