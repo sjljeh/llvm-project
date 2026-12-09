@@ -1447,10 +1447,15 @@ bool SelectionDAGISel::PrepareEHLandingPad() {
                 TII->get(TargetOpcode::COPY), VReg)
             .addReg(EHPhysReg, RegState::Kill);
       }
-      if (isAsynchronousEHPersonality(Pers)) {
+      if (isAsynchronousEHPersonality(Pers) ||
+          (Pers == EHPersonality::MSVC_CXX &&
+           MF->getTarget().getTargetTriple().getArch() == Triple::x86)) {
         // SEH __except catchpads resume directly in the parent function after
-        // unwinding rather than running as outlined funclets; record any
-        // unwinder-clobbered registers in MRI.
+        // unwinding, and 32-bit x86 MSVC C++ catchpads return to the parent
+        // function via _JumpToContinuation without restoring callee-saved GPRs
+        // (even when no non-intrinsic invoke survived, e.g. under /EHa).
+        // Record any unwinder-clobbered registers in MRI so PEI saves/restores
+        // them.
         const TargetRegisterInfo &TRI = *MF->getSubtarget().getRegisterInfo();
         if (const uint32_t *RegMask = MBB->getBeginClobberMask(&TRI))
           MF->getRegInfo().addPhysRegsUsedFromRegMask(RegMask);
