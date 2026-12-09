@@ -22,6 +22,7 @@ add_llvm_unittest(ObjectTests
   SymbolSizeTest.cpp
   SymbolicFileTest.cpp
   WindowsMachineFlagTest.cpp
+  WinMDTest.cpp
   XCOFFObjectFileTest.cpp
   )
 
