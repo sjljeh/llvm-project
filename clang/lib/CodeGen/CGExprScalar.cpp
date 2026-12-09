@@ -48,6 +48,7 @@
 #include "llvm/IR/GEPNoWrapFlags.h"
 #include "llvm/IR/GetElementPtrTypeIterator.h"
 #include "llvm/IR/GlobalVariable.h"
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/IntrinsicsPowerPC.h"
 #include "llvm/IR/IntrinsicsWebAssembly.h"
@@ -4324,6 +4325,33 @@ void ScalarExprEmitter::EmitUndefinedBehaviorIntegerDivAndRemCheck(
     EmitBinOpCheck(Checks, Ops);
 }
 
+static llvm::Value *guardAsyncEHDivisor(CodeGenFunction &CGF, llvm::Value *RHS,
+                                        QualType Ty, bool IsUnsigned) {
+  if (!CGF.getLangOpts().EHAsynch || !RHS->getType()->isIntegerTy())
+    return RHS;
+  if (auto *CI = dyn_cast<llvm::ConstantInt>(RHS))
+    if (!CI->isZero() && (IsUnsigned || !CI->isMinusOne()))
+      return RHS;
+
+  // Under /EHa (-fasync-exceptions), prevent optimizers (IPSCCP, InstCombine)
+  // from folding provable divide-by-zero (or signed INT_MIN / -1) into poison
+  // so hardware exceptions still trigger and unwind properly.
+  llvm::Type *RTy = RHS->getType();
+  unsigned Bits = RTy->getIntegerBitWidth();
+  unsigned PtrBits = CGF.getTarget().getPointerWidth(LangAS::Default);
+  if (CGF.getTarget().getTriple().isX86() &&
+      (Bits == 32 || (PtrBits >= 64 && Bits == 64))) {
+    auto *FTy = llvm::FunctionType::get(RTy, {RTy}, false);
+    llvm::InlineAsm *IA =
+        llvm::InlineAsm::get(FTy, "", "=r,0", /*hasSideEffects=*/true);
+    return CGF.Builder.CreateCall(IA, {RHS});
+  }
+  Address Tmp = CGF.CreateTempAlloca(
+      RTy, CGF.getContext().getTypeAlignInChars(Ty), "eha.div.rhs");
+  CGF.Builder.CreateStore(RHS, Tmp, /*isVolatile=*/true);
+  return CGF.Builder.CreateLoad(Tmp, /*isVolatile=*/true);
+}
+
 Value *ScalarExprEmitter::EmitDiv(const BinOpInfo &Ops) {
   {
     SanitizerDebugLocation SanScope(&CGF,
@@ -4373,10 +4401,15 @@ Value *ScalarExprEmitter::EmitDiv(const BinOpInfo &Ops) {
   }
   else if (Ops.isFixedPointOp())
     return EmitFixedPointBinOp(Ops);
-  else if (Ops.Ty->hasUnsignedIntegerRepresentation())
-    return Builder.CreateUDiv(Ops.LHS, Ops.RHS, "div");
-  else
-    return Builder.CreateSDiv(Ops.LHS, Ops.RHS, "div");
+  else if (Ops.Ty->hasUnsignedIntegerRepresentation()) {
+    llvm::Value *RHS =
+        guardAsyncEHDivisor(CGF, Ops.RHS, Ops.Ty, /*IsUnsigned=*/true);
+    return Builder.CreateUDiv(Ops.LHS, RHS, "div");
+  } else {
+    llvm::Value *RHS =
+        guardAsyncEHDivisor(CGF, Ops.RHS, Ops.Ty, /*IsUnsigned=*/false);
+    return Builder.CreateSDiv(Ops.LHS, RHS, "div");
+  }
 }
 
 Value *ScalarExprEmitter::EmitRem(const BinOpInfo &Ops) {
@@ -4393,13 +4426,18 @@ Value *ScalarExprEmitter::EmitRem(const BinOpInfo &Ops) {
     EmitUndefinedBehaviorIntegerDivAndRemCheck(Ops, Zero, false);
   }
 
-  if (Ops.Ty->hasUnsignedIntegerRepresentation())
-    return Builder.CreateURem(Ops.LHS, Ops.RHS, "rem");
+  if (Ops.Ty->hasUnsignedIntegerRepresentation()) {
+    llvm::Value *RHS =
+        guardAsyncEHDivisor(CGF, Ops.RHS, Ops.Ty, /*IsUnsigned=*/true);
+    return Builder.CreateURem(Ops.LHS, RHS, "rem");
+  }
 
   if (CGF.getLangOpts().HLSL && Ops.Ty->hasFloatingRepresentation())
     return Builder.CreateFRem(Ops.LHS, Ops.RHS, "rem");
 
-  return Builder.CreateSRem(Ops.LHS, Ops.RHS, "rem");
+  llvm::Value *RHS =
+      guardAsyncEHDivisor(CGF, Ops.RHS, Ops.Ty, /*IsUnsigned=*/false);
+  return Builder.CreateSRem(Ops.LHS, RHS, "rem");
 }
 
 Value *ScalarExprEmitter::EmitOverflowCheckedBinOp(const BinOpInfo &Ops) {
