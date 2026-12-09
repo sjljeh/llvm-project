@@ -8993,6 +8993,12 @@ static EHFlags parseClangCLEHFlags(const Driver &D, const ArgList &Args,
       case 'c':
         EH.NoUnwindC = maybeConsumeDash(EHVal, I);
         continue;
+      case 'r':
+        // /EHr forces runtime termination checks for noexcept functions.
+        // Clang always emits noexcept termination checks when C++ exceptions
+        // are enabled.
+        maybeConsumeDash(EHVal, I);
+        continue;
       case 's':
         EH.Synch = maybeConsumeDash(EHVal, I);
         if (EH.Synch)
@@ -9100,10 +9106,22 @@ void Clang::AddClangCLArgs(const ArgList &Args, types::ID InputType,
   CmdArgs.push_back("-fno-dllexport-inlines");
  }
 
- if (Args.hasFlag(options::OPT__SLASH_Zc_wchar_t_,
-                  options::OPT__SLASH_Zc_wchar_t, false)) {
-   CmdArgs.push_back("-fno-wchar");
- }
+  if (Args.hasFlag(options::OPT__SLASH_Zc_wchar_t_,
+                   options::OPT__SLASH_Zc_wchar_t, false)) {
+    CmdArgs.push_back("-fno-wchar");
+  }
+
+  if (Args.hasFlag(options::OPT__SLASH_Zc_cmath,
+                   options::OPT__SLASH_Zc_cmath_, false)) {
+    CmdArgs.push_back("-D_MSVC_LIBC_MATH=1");
+  }
+
+  if (const Arg *A = Args.getLastArg(options::OPT__SLASH_abi)) {
+    StringRef Val = A->getValue();
+    if (!Val.equals_insensitive("latest") &&
+        !Val.equals_insensitive("default"))
+      D.Diag(diag::err_drv_invalid_value) << A->getSpelling() << Val;
+  }
 
  if (Args.hasArg(options::OPT__SLASH_kernel)) {
    llvm::Triple::ArchType Arch = getToolChain().getArch();
@@ -9126,41 +9144,54 @@ void Clang::AddClangCLArgs(const ArgList &Args, types::ID InputType,
                                                      << "/kernel";
  }
 
-  if (const Arg *A = Args.getLastArg(options::OPT__SLASH_vlen,
-                                     options::OPT__SLASH_vlen_EQ_256,
-                                     options::OPT__SLASH_vlen_EQ_512)) {
+  {
     llvm::Triple::ArchType AT = getToolChain().getArch();
-    StringRef Default = AT == llvm::Triple::x86 ? "IA32" : "SSE2";
-    StringRef Arch = Args.getLastArgValue(options::OPT__SLASH_arch, Default);
-    llvm::SmallSet<StringRef, 4> Arch512 = {"AVX512F", "AVX512", "AVX10.1",
-                                            "AVX10.2"};
+    if (AT == llvm::Triple::x86 || AT == llvm::Triple::x86_64) {
+      StringRef Default = AT == llvm::Triple::x86 ? "IA32" : "SSE2";
+      StringRef RawArch =
+          Args.getLastArgValue(options::OPT__SLASH_arch, Default);
+      StringRef Arch = RawArch;
+      if (AT == llvm::Triple::x86_64)
+        Arch.consume_back("+APX");
 
-    if (A->getOption().matches(options::OPT__SLASH_vlen_EQ_512)) {
-      if (Arch512.contains(Arch))
-        CmdArgs.push_back("-mprefer-vector-width=512");
-      else
-        D.Diag(diag::warn_drv_argument_not_allowed_with)
-            << "/vlen=512" << std::string("/arch:").append(Arch);
-    } else if (A->getOption().matches(options::OPT__SLASH_vlen_EQ_256)) {
-      if (Arch512.contains(Arch))
-        CmdArgs.push_back("-mprefer-vector-width=256");
-      else if (Arch != "AVX" && Arch != "AVX2")
-        D.Diag(diag::warn_drv_argument_not_allowed_with)
-            << "/vlen=256" << std::string("/arch:").append(Arch);
-    } else {
-      if (Arch == "AVX10.1" || Arch == "AVX10.2")
-        CmdArgs.push_back("-mprefer-vector-width=256");
-    }
-  } else {
-    StringRef Arch = Args.getLastArgValue(options::OPT__SLASH_arch);
-    if (Arch == "AVX10.1" || Arch == "AVX10.2") {
-      CmdArgs.push_back("-mprefer-vector-width=256");
-      CmdArgs.push_back("-target-feature");
-      CmdArgs.push_back("-amx-tile");
-    }
-    if (Arch == "AVX10.2") {
-      CmdArgs.push_back("-target-feature");
-      CmdArgs.push_back("+avx10.2");
+      if (const Arg *A = Args.getLastArg(options::OPT__SLASH_vlen,
+                                         options::OPT__SLASH_vlen_EQ_256,
+                                         options::OPT__SLASH_vlen_EQ_512)) {
+        llvm::SmallSet<StringRef, 4> Arch512 = {"AVX512F", "AVX512", "AVX10.1",
+                                                "AVX10.2"};
+
+        if (A->getOption().matches(options::OPT__SLASH_vlen_EQ_512)) {
+          if (Arch512.contains(Arch))
+            CmdArgs.push_back("-mprefer-vector-width=512");
+          else
+            D.Diag(diag::warn_drv_argument_not_allowed_with)
+                << "/vlen=512" << std::string("/arch:").append(RawArch);
+        } else if (A->getOption().matches(options::OPT__SLASH_vlen_EQ_256)) {
+          if (Arch512.contains(Arch))
+            CmdArgs.push_back("-mprefer-vector-width=256");
+          else if (Arch != "AVX" && Arch != "AVX2")
+            D.Diag(diag::warn_drv_argument_not_allowed_with)
+                << "/vlen=256" << std::string("/arch:").append(RawArch);
+        } else {
+          if (Arch == "AVX10.1" || Arch == "AVX10.2")
+            CmdArgs.push_back("-mprefer-vector-width=256");
+        }
+      } else {
+        if (Arch == "AVX10.1" || Arch == "AVX10.2")
+          CmdArgs.push_back("-mprefer-vector-width=256");
+      }
+
+      if (Arch == "AVX10.1" || Arch == "AVX10.2") {
+        CmdArgs.push_back("-target-feature");
+        CmdArgs.push_back("-amx-tile");
+      }
+      if (Arch == "AVX10.1") {
+        CmdArgs.push_back("-target-feature");
+        CmdArgs.push_back("+avx10.1");
+      } else if (Arch == "AVX10.2") {
+        CmdArgs.push_back("-target-feature");
+        CmdArgs.push_back("+avx10.2");
+      }
     }
   }
 
@@ -9253,10 +9284,11 @@ void Clang::AddClangCLArgs(const ArgList &Args, types::ID InputType,
   // args since there are /d2 args that can modify the behavior of /guard:cf.
   bool HasCFGuard = false;
   bool HasCFGuardNoChecks = false;
+  bool HasSignRet = false;
   for (const Arg *A : Args.filtered(options::OPT__SLASH_guard)) {
     StringRef GuardArgs = A->getValue();
-    // The only valid options are "cf", "cf,nochecks", "cf-", "ehcont" and
-    // "ehcont-".
+    // Valid options are "cf", "cf,nochecks", "cf-", "ehcont", "ehcont-",
+    // "signret", and "signret-".
     if (GuardArgs.equals_insensitive("cf")) {
       // Emit CFG instrumentation and the table of address-taken functions.
       HasCFGuard = true;
@@ -9268,6 +9300,10 @@ void Clang::AddClangCLArgs(const ArgList &Args, types::ID InputType,
     } else if (GuardArgs.equals_insensitive("ehcont")) {
       // Emit EH continuation table.
       CmdArgs.push_back("-ehcontguard");
+    } else if (GuardArgs.equals_insensitive("signret")) {
+      HasSignRet = true;
+    } else if (GuardArgs.equals_insensitive("signret-")) {
+      HasSignRet = false;
     } else if (GuardArgs.equals_insensitive("cf-") ||
                GuardArgs.equals_insensitive("ehcont-")) {
       // Do nothing, but we might want to emit a security warning in future.
@@ -9275,6 +9311,19 @@ void Clang::AddClangCLArgs(const ArgList &Args, types::ID InputType,
       D.Diag(diag::err_drv_invalid_value) << A->getSpelling() << GuardArgs;
     }
     A->claim();
+  }
+
+  if (HasSignRet) {
+    if (getToolChain().getTriple().isAArch64()) {
+      if (!Args.hasArgNoClaim(options::OPT_mbranch_protection_EQ,
+                              options::OPT_msign_return_address_EQ)) {
+        CmdArgs.push_back("-msign-return-address=non-leaf");
+        CmdArgs.push_back("-msign-return-address-key=b_key");
+      }
+    } else {
+      D.Diag(diag::err_drv_unsupported_opt_for_target)
+          << "/guard:signret" << getToolChain().getTriple().str();
+    }
   }
 
   // /d2guardnochecks downgrades /guard:cf to /guard:cf,nochecks (table only).

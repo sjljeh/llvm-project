@@ -37,7 +37,7 @@ std::string x86::getX86TargetCPU(const Driver &D, const ArgList &Args,
 
   if (const Arg *A = Args.getLastArg(options::OPT__SLASH_arch)) {
     // Mapping built by looking at lib/Basic's X86TargetInfo::initFeatureMap().
-    // The keys are case-sensitive; this matches link.exe.
+    // The keys are case-sensitive; this matches cl.exe/link.exe.
     // 32-bit and 64-bit /arch: flags.
     llvm::StringMap<StringRef> ArchMap({
         {"AVX", "sandybridge"},
@@ -54,14 +54,24 @@ std::string x86::getX86TargetCPU(const Driver &D, const ArgList &Args,
           {"SSE", "pentium3"},
           {"SSE2", "pentium4"},
       });
+    } else if (Triple.getArch() == llvm::Triple::x86_64) {
+      // 64-bit /arch: flags.
+      ArchMap.insert({
+          {"SSE2", "x86-64"},
+          {"SSE4.2", "x86-64-v2"},
+      });
     }
-    StringRef CPU = ArchMap.lookup(A->getValue());
+    StringRef ArchVal = A->getValue();
+    StringRef LookupKey = ArchVal;
+    if (Triple.getArch() == llvm::Triple::x86_64)
+      LookupKey.consume_back("+APX");
+    StringRef CPU = ArchMap.lookup(LookupKey);
     if (CPU.empty()) {
       std::vector<StringRef> ValidArchs{ArchMap.keys().begin(),
                                         ArchMap.keys().end()};
       sort(ValidArchs);
       D.Diag(diag::warn_drv_invalid_arch_name_with_suggestion)
-          << A->getValue() << (Triple.getArch() == llvm::Triple::x86)
+          << ArchVal << (Triple.getArch() == llvm::Triple::x86)
           << join(ValidArchs, ", ");
     }
     return std::string(CPU);
@@ -231,6 +241,49 @@ void x86::getX86TargetFeatures(const Driver &D, const llvm::Triple &Triple,
 
   enum class EGPRFeature { Unknown, Disabled, Enabled };
   EGPRFeature EGPROpt = EGPRFeature::Unknown;
+
+  auto EnableAPX = [&]() {
+    EGPROpt = EGPRFeature::Enabled;
+    for (const char *F : {"+egpr", "+push2pop2", "+ppx", "+ndd", "+ccmp",
+                          "+nf", "+cf", "+zu", "+jmpabs"})
+      Features.push_back(F);
+  };
+
+  // Handle MSVC /arch:<isa>+APX and /feature:APX on x64.
+  if (const Arg *A = Args.getLastArg(options::OPT__SLASH_arch)) {
+    StringRef ArchVal = A->getValue();
+    if (ArchType == llvm::Triple::x86_64 && ArchVal.ends_with("+APX")) {
+      StringRef Base = ArchVal.drop_back(4);
+      if (Base == "SSE2" || Base == "SSE4.2" || Base == "AVX" ||
+          Base == "AVX2" || Base == "AVX512F" || Base == "AVX512" ||
+          Base == "AVX10.1" || Base == "AVX10.2")
+        EnableAPX();
+    }
+  }
+
+  for (const Arg *A : Args.filtered(options::OPT__SLASH_feature)) {
+    A->claim();
+    SmallVector<StringRef, 4> FeatList;
+    StringRef(A->getValue()).split(FeatList, "+", -1, false);
+    if (FeatList.empty()) {
+      D.Diag(diag::err_drv_unsupported_option_argument)
+          << A->getSpelling() << A->getValue();
+      continue;
+    }
+    for (StringRef Feat : FeatList) {
+      if (Feat.equals_insensitive("APX")) {
+        if (ArchType != llvm::Triple::x86_64)
+          D.Diag(diag::err_drv_unsupported_opt_for_target)
+              << A->getAsString(Args) << Triple.getTriple();
+        else
+          EnableAPX();
+      } else {
+        D.Diag(diag::err_drv_unsupported_option_argument)
+            << A->getSpelling() << Feat;
+      }
+    }
+  }
+
   // Now add any that the user explicitly requested on the command line,
   // which may override the defaults.
   for (const Arg *A : Args.filtered(options::OPT_m_x86_Features_Group,

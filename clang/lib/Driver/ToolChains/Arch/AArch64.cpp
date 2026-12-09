@@ -233,6 +233,54 @@ getAArch64ArchFeaturesFromMarch(const Driver &D, StringRef March,
 }
 
 static bool
+getAArch64ArchFeaturesFromMSVCArch(const Driver &D, StringRef Arch,
+                                   const ArgList &Args,
+                                   llvm::AArch64::ExtensionSet &Extensions,
+                                   std::vector<StringRef> &ExtraFeatures,
+                                   std::optional<std::string> &InvalidArg) {
+  std::string ArchLower = Arch.lower();
+  auto [Base, Mods] = StringRef(ArchLower).split("+");
+
+  // Normalize MSVC /arch:armv8.x and /arch:armv9.x spellings to LLVM's
+  // armv8-a / armv8.x-a / armv9-a / armv9.x-a format.
+  std::string NormalizedBase = Base.str();
+  if (NormalizedBase == "armv8.0")
+    NormalizedBase = "armv8-a";
+  else if (NormalizedBase == "armv9.0")
+    NormalizedBase = "armv9-a";
+  else if ((StringRef(NormalizedBase).starts_with("armv8.") ||
+            StringRef(NormalizedBase).starts_with("armv9.")) &&
+           !StringRef(NormalizedBase).ends_with("-a") &&
+           !StringRef(NormalizedBase).ends_with("a"))
+    NormalizedBase += "-a";
+
+  const llvm::AArch64::ArchInfo *ArchInfo =
+      llvm::AArch64::parseArch(NormalizedBase);
+  if (!ArchInfo) {
+    InvalidArg.emplace(Base.str());
+    return false;
+  }
+
+  Extensions.addArchDefaults(*ArchInfo);
+
+  if (!Mods.empty()) {
+    SmallVector<StringRef, 8> Split;
+    Mods.split(Split, "+", -1, false);
+    for (StringRef Feature : Split) {
+      if (Feature == "rcpc2") {
+        Extensions.enable(llvm::AArch64::AEK_RCPC);
+        ExtraFeatures.push_back("+rcpc-immo");
+      } else if (!Extensions.parseModifier(Feature)) {
+        InvalidArg.emplace(("+" + Feature).str());
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+static bool
 getAArch64ArchFeaturesFromMcpu(const Driver &D, StringRef Mcpu,
                                const ArgList &Args,
                                llvm::AArch64::ExtensionSet &Extensions,
@@ -268,6 +316,7 @@ void aarch64::getAArch64TargetFeatures(const Driver &D,
   std::optional<std::string> InvalidArg;
   llvm::StringRef WaMArch;
   llvm::AArch64::ExtensionSet Extensions;
+  std::vector<StringRef> ExtraFeatures;
   if (ForAS)
     for (const auto *A :
          Args.filtered(options::OPT_Wa_COMMA, options::OPT_Xassembler))
@@ -283,6 +332,10 @@ void aarch64::getAArch64TargetFeatures(const Driver &D,
   else if ((A = Args.getLastArg(options::OPT_march_EQ)))
     success = getAArch64ArchFeaturesFromMarch(D, A->getValue(), Args,
                                               Extensions, InvalidArg);
+  else if ((A = Args.getLastArg(options::OPT__SLASH_arch)))
+    success = getAArch64ArchFeaturesFromMSVCArch(D, A->getValue(), Args,
+                                                 Extensions, ExtraFeatures,
+                                                 InvalidArg);
   else if ((A = Args.getLastArg(options::OPT_mcpu_EQ)))
     success = getAArch64ArchFeaturesFromMcpu(D, A->getValue(), Args, Extensions,
                                              InvalidArg);
@@ -333,9 +386,32 @@ void aarch64::getAArch64TargetFeatures(const Driver &D,
       Extensions.disable(llvm::AArch64::AEK_CRC);
   }
 
+  // Handle MSVC /feature:arg1[+arg2] on ARM64.
+  for (const Arg *FA : Args.filtered(options::OPT__SLASH_feature)) {
+    FA->claim();
+    SmallVector<StringRef, 4> FeatList;
+    StringRef(FA->getValue()).split(FeatList, "+", -1, false);
+    if (FeatList.empty()) {
+      D.Diag(diag::err_drv_unsupported_option_argument)
+          << FA->getSpelling() << FA->getValue();
+      continue;
+    }
+    for (StringRef Feat : FeatList) {
+      std::string LowerFeat = Feat.lower();
+      if (LowerFeat == "rcpc2") {
+        Extensions.enable(llvm::AArch64::AEK_RCPC);
+        ExtraFeatures.push_back("+rcpc-immo");
+      } else if (!Extensions.parseModifier(LowerFeat)) {
+        D.Diag(diag::err_drv_unsupported_option_argument)
+            << FA->getSpelling() << Feat;
+      }
+    }
+  }
+
   // At this point all hardware features are decided, so convert the extensions
   // set to a feature list.
   Extensions.toLLVMFeatureList(Features);
+  Features.insert(Features.end(), ExtraFeatures.begin(), ExtraFeatures.end());
 
   if (Arg *A = Args.getLastArg(options::OPT_mtp_mode_EQ)) {
     StringRef Mtp = A->getValue();

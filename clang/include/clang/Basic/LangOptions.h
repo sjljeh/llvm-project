@@ -185,6 +185,7 @@ public:
     MSVC2019_8 = 1928,
     MSVC2022_3 = 1933,
     MSVC2022_9 = 1939,
+    MSVC2026_2 = 1952,
   };
 
   enum SYCLMajorVersion {
