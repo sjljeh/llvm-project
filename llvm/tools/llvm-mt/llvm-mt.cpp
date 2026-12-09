@@ -167,32 +167,62 @@ extractManifestFromPE(const ResourceSpec &Spec, bool AllowMissing) {
                              toString(ObjOrErr.takeError()).c_str());
 
   object::COFFObjectFile *Obj = ObjOrErr->get();
+
+  auto NoResourceSection = [&]() -> Expected<std::optional<ExtractedManifest>> {
+    if (AllowMissing)
+      return std::optional<ExtractedManifest>(std::nullopt);
+    return createStringError(inconvertibleErrorCode(),
+                             "no resource section found in '%s'",
+                             Spec.File.c_str());
+  };
+
+  // For PE images, if the RESOURCE_TABLE data directory is absent or zero-sized
+  // (for example, an image with no .rsrc section or an empty .rsrc section),
+  // report a clear diagnostic instead of failing later on a short stream read.
+  const object::data_directory *DataDir =
+      Obj->getDataDirectory(COFF::RESOURCE_TABLE);
+  if (Obj->getDOSHeader() &&
+      (!DataDir || DataDir->RelativeVirtualAddress == 0 ||
+       DataDir->Size == 0))
+    return NoResourceSection();
+
+  std::optional<object::SectionRef> RsrcSection;
+  for (const object::SectionRef &S : Obj->sections()) {
+    Expected<StringRef> NameOrErr = S.getName();
+    if (!NameOrErr)
+      return NameOrErr.takeError();
+    if (*NameOrErr == ".rsrc" || *NameOrErr == ".rsrc$01") {
+      RsrcSection = S;
+      break;
+    }
+  }
+  if (!RsrcSection && DataDir && DataDir->RelativeVirtualAddress != 0) {
+    uint64_t RsrcVA = DataDir->RelativeVirtualAddress + Obj->getImageBase();
+    for (const object::SectionRef &S : Obj->sections()) {
+      if (RsrcVA >= S.getAddress() && RsrcVA < S.getAddress() + S.getSize()) {
+        RsrcSection = S;
+        break;
+      }
+    }
+  }
+  if (!RsrcSection)
+    return NoResourceSection();
+
+  Expected<StringRef> RsrcContentsOrErr = RsrcSection->getContents();
+  if (!RsrcContentsOrErr)
+    return RsrcContentsOrErr.takeError();
+  if (RsrcContentsOrErr->size() < sizeof(object::coff_resource_dir_table))
+    return NoResourceSection();
+
   object::ResourceSectionRef RSR;
-  Error LoadErr = RSR.load(Obj);
-  if (LoadErr) {
-    // Fallback: locate resource section via PE RESOURCE_TABLE data directory.
-    const object::data_directory *DataDir =
-        Obj->getDataDirectory(COFF::RESOURCE_TABLE);
-    if (DataDir && DataDir->RelativeVirtualAddress != 0) {
-      uint64_t RsrcVA = DataDir->RelativeVirtualAddress + Obj->getImageBase();
-      for (const object::SectionRef &S : Obj->sections()) {
-        if (RsrcVA >= S.getAddress() &&
-            RsrcVA < S.getAddress() + S.getSize()) {
-          consumeError(std::move(LoadErr));
-          LoadErr = RSR.load(Obj, S);
-          break;
-        }
-      }
+  if (Error LoadErr = RSR.load(Obj, *RsrcSection)) {
+    if (AllowMissing) {
+      consumeError(std::move(LoadErr));
+      return std::optional<ExtractedManifest>(std::nullopt);
     }
-    if (LoadErr) {
-      if (AllowMissing) {
-        consumeError(std::move(LoadErr));
-        return std::optional<ExtractedManifest>(std::nullopt);
-      }
-      return createStringError(inconvertibleErrorCode(), "%s: %s",
-                               Spec.File.c_str(),
-                               toString(std::move(LoadErr)).c_str());
-    }
+    return createStringError(inconvertibleErrorCode(), "%s: %s",
+                             Spec.File.c_str(),
+                             toString(std::move(LoadErr)).c_str());
   }
 
   auto NotFound = [&]() -> Expected<std::optional<ExtractedManifest>> {
