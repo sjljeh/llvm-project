@@ -1,0 +1,226 @@
+# Test modern LoadConfig dumping:
+# - Doc 1: 280-byte (0x118) MSVC 2019 LoadConfig is not truncated, prints
+#   EnclaveConfigurationPointer, VolatileMetadataPointer, GuardEHContinuation*,
+#   GuardEHContTable, VolatileMetadata, and modern GuardFlags.
+# - Doc 2: 328-byte (0x148) 64-bit LoadConfig prints XFG, CastGuard,
+#   GuardMemcpyFunctionPointer, and UmaFunctionPointers.
+# - Doc 3: 196-byte (0xC4) 32-bit LoadConfig prints all modern 32-bit fields.
+
+# RUN: yaml2obj --docnum=1 %s -o %t1.dll
+# RUN: llvm-readobj --coff-load-config %t1.dll | FileCheck %s --check-prefix=LC280
+
+# LC280:      LoadConfig [
+# LC280-NEXT:   Size: 0x118
+# LC280:        GuardFlags [ (0x3DE0000)
+# LC280-NEXT:     CASTGUARD_PRESENT (0x1000000)
+# LC280-NEXT:     EH_CONTINUATION_TABLE_PRESENT (0x400000)
+# LC280-NEXT:     MEMCPY_PRESENT (0x2000000)
+# LC280-NEXT:     RETPOLINE_PRESENT (0x100000)
+# LC280-NEXT:     RF_ENABLE (0x40000)
+# LC280-NEXT:     RF_INSTRUMENTED (0x20000)
+# LC280-NEXT:     RF_STRICT (0x80000)
+# LC280-NEXT:     XFG_ENABLED (0x800000)
+# LC280-NEXT:   ]
+# LC280:        EnclaveConfigurationPointer: 0x180001234
+# LC280-NEXT:   VolatileMetadataPointer: 0x180003000
+# LC280-NEXT:   GuardEHContinuationTable: 0x180003040
+# LC280-NEXT:   GuardEHContinuationCount: 2
+# LC280-NEXT: ]
+# LC280-NOT:    GuardXFGCheckFunctionPointer
+# LC280:      GuardEHContTable [
+# LC280-NEXT:   0x180001010
+# LC280-NEXT:   0x180001020
+# LC280-NEXT: ]
+# LC280-NEXT: VolatileMetadata [
+# LC280-NEXT:   Size: 0x18
+# LC280-NEXT:   MinVersion: 0x8003
+# LC280-NEXT:   MaxVersion: 0x8003
+# LC280-NEXT:   VolatileAccessTable: 0x3018
+# LC280-NEXT:   VolatileAccessTableSize: 0x8
+# LC280-NEXT:   VolatileInfoRangeTable: 0x3020
+# LC280-NEXT:   VolatileInfoRangeTableSize: 0x10
+# LC280-NEXT:   VolatileAccessTable [
+# LC280-NEXT:     0x180001004
+# LC280-NEXT:     0x180001008
+# LC280-NEXT:   ]
+# LC280-NEXT:   VolatileInfoRangeTable [
+# LC280-NEXT:     0x180001000 - 0x180001050
+# LC280-NEXT:     0x180001100 - 0x180001120
+# LC280-NEXT:   ]
+# LC280-NEXT: ]
+
+--- !COFF
+OptionalHeader:
+  ImageBase:        0x180000000
+  SectionAlignment: 4096
+  FileAlignment:    512
+  DLLCharacteristics: [ ]
+  LoadConfigTable:
+    RelativeVirtualAddress: 0x2000
+    Size:            0x118
+header:
+  Machine:         IMAGE_FILE_MACHINE_AMD64
+  Characteristics: [ IMAGE_FILE_EXECUTABLE_IMAGE, IMAGE_FILE_LARGE_ADDRESS_AWARE, IMAGE_FILE_DLL ]
+sections:
+  - Name:            .rdata
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ ]
+    VirtualAddress:  0x2000
+    VirtualSize:     0x118
+    StructuredData:
+      - LoadConfig:
+          Size: 0x118
+          GuardFlags: 0x03DE0000
+          EnclaveConfigurationPointer: 0x180001234
+          VolatileMetadataPointer: 0x180003000
+          GuardEHContinuationTable: 0x180003040
+          GuardEHContinuationCount: 2
+  - Name:            .data
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE ]
+    VirtualAddress:  0x3000
+    VirtualSize:     0x48
+    StructuredData:
+      - UInt32: 0x18        # VolatileMetadata.Size
+      - UInt32: 0x80038003  # MinVersion=0x8003, MaxVersion=0x8003
+      - UInt32: 0x3018      # VolatileAccessTable RVA
+      - UInt32: 0x8         # VolatileAccessTableSize (2 entries)
+      - UInt32: 0x3020      # VolatileInfoRangeTable RVA
+      - UInt32: 0x10        # VolatileInfoRangeTableSize (2 entries)
+      - UInt32: 0x1004      # VolatileAccessTable[0]
+      - UInt32: 0x1008      # VolatileAccessTable[1]
+      - UInt32: 0x1000      # VolatileInfoRangeTable[0].RVA
+      - UInt32: 0x50        # VolatileInfoRangeTable[0].Size
+      - UInt32: 0x1100      # VolatileInfoRangeTable[1].RVA
+      - UInt32: 0x20        # VolatileInfoRangeTable[1].Size
+      - UInt32: 0           # padding
+      - UInt32: 0
+      - UInt32: 0
+      - UInt32: 0
+      - UInt32: 0x1010      # GuardEHContTable[0]
+      - UInt32: 0x1020      # GuardEHContTable[1]
+symbols: []
+...
+
+# RUN: yaml2obj --docnum=2 %s -o %t2.dll
+# RUN: llvm-readobj --coff-load-config %t2.dll | FileCheck %s --check-prefix=LC64
+
+# LC64:      LoadConfig [
+# LC64-NEXT:   Size: 0x148
+# LC64:        EnclaveConfigurationPointer: 0x11
+# LC64-NEXT:   VolatileMetadataPointer: 0x0
+# LC64-NEXT:   GuardEHContinuationTable: 0x0
+# LC64-NEXT:   GuardEHContinuationCount: 0
+# LC64-NEXT:   GuardXFGCheckFunctionPointer: 0x180002001
+# LC64-NEXT:   GuardXFGDispatchFunctionPointer: 0x180002002
+# LC64-NEXT:   GuardXFGTableDispatchFunctionPointer: 0x180002003
+# LC64-NEXT:   CastGuardOsDeterminedFailureMode: 0x180002004
+# LC64-NEXT:   GuardMemcpyFunctionPointer: 0x180002005
+# LC64-NEXT:   UmaFunctionPointers: 0x180002006
+# LC64-NEXT: ]
+
+--- !COFF
+OptionalHeader:
+  ImageBase:        0x180000000
+  SectionAlignment: 4096
+  FileAlignment:    512
+  DLLCharacteristics: [ ]
+  LoadConfigTable:
+    RelativeVirtualAddress: 0x2000
+    Size:            0x148
+header:
+  Machine:         IMAGE_FILE_MACHINE_AMD64
+  Characteristics: [ IMAGE_FILE_EXECUTABLE_IMAGE, IMAGE_FILE_LARGE_ADDRESS_AWARE, IMAGE_FILE_DLL ]
+sections:
+  - Name:            .rdata
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ ]
+    VirtualAddress:  0x2000
+    VirtualSize:     0x148
+    StructuredData:
+      - UInt32: 0x148       # Size (328 bytes)
+      # 244 zero bytes (offsets 0x04..0xF7)
+      - Binary: 0000000000000000000000000000000000000000000000000000000000000000
+      - Binary: 0000000000000000000000000000000000000000000000000000000000000000
+      - Binary: 0000000000000000000000000000000000000000000000000000000000000000
+      - Binary: 0000000000000000000000000000000000000000000000000000000000000000
+      - Binary: 0000000000000000000000000000000000000000000000000000000000000000
+      - Binary: 0000000000000000000000000000000000000000000000000000000000000000
+      - Binary: 0000000000000000000000000000000000000000000000000000000000000000
+      - Binary: 0000000000000000000000000000000000000000
+      # 0xF8..0x147: 10 64-bit fields
+      - UInt32: 0x11
+      - UInt32: 0
+      - UInt32: 0
+      - UInt32: 0
+      - UInt32: 0
+      - UInt32: 0
+      - UInt32: 0
+      - UInt32: 0
+      - UInt32: 0x80002001  # GuardXFGCheckFunctionPointer
+      - UInt32: 1
+      - UInt32: 0x80002002  # GuardXFGDispatchFunctionPointer
+      - UInt32: 1
+      - UInt32: 0x80002003  # GuardXFGTableDispatchFunctionPointer
+      - UInt32: 1
+      - UInt32: 0x80002004  # CastGuardOsDeterminedFailureMode
+      - UInt32: 1
+      - UInt32: 0x80002005  # GuardMemcpyFunctionPointer
+      - UInt32: 1
+      - UInt32: 0x80002006  # UmaFunctionPointers
+      - UInt32: 1
+symbols: []
+...
+
+# RUN: yaml2obj --docnum=3 %s -o %t3.dll
+# RUN: llvm-readobj --coff-load-config %t3.dll | FileCheck %s --check-prefix=LC32
+
+# LC32:      LoadConfig [
+# LC32-NEXT:   Size: 0xC4
+# LC32:        EnclaveConfigurationPointer: 0x10002001
+# LC32-NEXT:   VolatileMetadataPointer: 0x0
+# LC32-NEXT:   GuardEHContinuationTable: 0x0
+# LC32-NEXT:   GuardEHContinuationCount: 0
+# LC32-NEXT:   GuardXFGCheckFunctionPointer: 0x10002002
+# LC32-NEXT:   GuardXFGDispatchFunctionPointer: 0x10002003
+# LC32-NEXT:   GuardXFGTableDispatchFunctionPointer: 0x10002004
+# LC32-NEXT:   CastGuardOsDeterminedFailureMode: 0x10002005
+# LC32-NEXT:   GuardMemcpyFunctionPointer: 0x10002006
+# LC32-NEXT:   UmaFunctionPointers: 0x10002007
+# LC32-NEXT: ]
+
+--- !COFF
+OptionalHeader:
+  ImageBase:        0x10000000
+  SectionAlignment: 4096
+  FileAlignment:    512
+  DLLCharacteristics: [ ]
+  LoadConfigTable:
+    RelativeVirtualAddress: 0x2000
+    Size:            0xC4
+header:
+  Machine:         IMAGE_FILE_MACHINE_I386
+  Characteristics: [ IMAGE_FILE_EXECUTABLE_IMAGE, IMAGE_FILE_32BIT_MACHINE, IMAGE_FILE_DLL ]
+sections:
+  - Name:            .rdata
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ ]
+    VirtualAddress:  0x2000
+    VirtualSize:     0xC4
+    StructuredData:
+      - UInt32: 0xC4        # Size (196 bytes)
+      # 152 zero bytes (offsets 0x04..0x9B)
+      - Binary: 0000000000000000000000000000000000000000000000000000000000000000
+      - Binary: 0000000000000000000000000000000000000000000000000000000000000000
+      - Binary: 0000000000000000000000000000000000000000000000000000000000000000
+      - Binary: 0000000000000000000000000000000000000000000000000000000000000000
+      - Binary: 000000000000000000000000000000000000000000000000
+      # 0x9C..0xC3: 10 32-bit fields
+      - UInt32: 0x10002001  # EnclaveConfigurationPointer
+      - UInt32: 0           # VolatileMetadataPointer
+      - UInt32: 0           # GuardEHContinuationTable
+      - UInt32: 0           # GuardEHContinuationCount
+      - UInt32: 0x10002002  # GuardXFGCheckFunctionPointer
+      - UInt32: 0x10002003  # GuardXFGDispatchFunctionPointer
+      - UInt32: 0x10002004  # GuardXFGTableDispatchFunctionPointer
+      - UInt32: 0x10002005  # CastGuardOsDeterminedFailureMode
+      - UInt32: 0x10002006  # GuardMemcpyFunctionPointer
+      - UInt32: 0x10002007  # UmaFunctionPointers
+symbols: []
+...

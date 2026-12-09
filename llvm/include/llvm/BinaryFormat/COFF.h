@@ -826,6 +826,7 @@ enum DebugType : unsigned {
   IMAGE_DEBUG_TYPE_ILTCG = 14,
   IMAGE_DEBUG_TYPE_MPX = 15,
   IMAGE_DEBUG_TYPE_REPRO = 16,
+  IMAGE_DEBUG_TYPE_SPGO = 18,
   IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS = 20,
 };
 
@@ -892,8 +893,22 @@ enum class GuardFlags : uint32_t {
   CF_ENABLE_EXPORT_SUPPRESSION = 0x8000,
   /// Module contains longjmp target information.
   CF_LONGJUMP_TABLE_PRESENT = 0x10000,
+  /// Module contains return flow instrumentation and metadata.
+  RF_INSTRUMENTED = 0x20000,
+  /// Module requests that the OS enable return flow protection.
+  RF_ENABLE = 0x40000,
+  /// Module requests that the OS enable return flow protection in strict mode.
+  RF_STRICT = 0x80000,
+  /// Module was built with retpoline support.
+  RETPOLINE_PRESENT = 0x100000,
   /// Module contains EH continuation target information.
   EH_CONTINUATION_TABLE_PRESENT = 0x400000,
+  /// Module was built with XFG (deprecated).
+  XFG_ENABLED = 0x800000,
+  /// Module has CastGuard instrumentation present.
+  CASTGUARD_PRESENT = 0x1000000,
+  /// Module has Guarded Memcpy instrumentation present.
+  MEMCPY_PRESENT = 0x2000000,
   /// Mask for the subfield that contains the stride of Control Flow Guard
   /// function table entries (that is, the additional count of bytes per table
   /// entry).

@@ -49,6 +49,7 @@
 #include "llvm/Support/BinaryStreamReader.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/ConvertUTF.h"
+#include "llvm/Support/Endian.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/LEB128.h"
 #include "llvm/Support/ScopedPrinter.h"
@@ -75,6 +76,7 @@ struct LoadConfigTables {
   uint64_t GuardLJmpTableCount = 0;
   uint64_t GuardEHContTableVA = 0;
   uint64_t GuardEHContTableCount = 0;
+  uint64_t VolatileMetadataVA = 0;
 };
 
 class COFFDumper : public ObjDumper {
@@ -569,6 +571,7 @@ constexpr EnumStringDef<COFF::DebugType> ImageDebugTypeDefs[] = {
     {{"ILTCG"}, COFF::IMAGE_DEBUG_TYPE_ILTCG},
     {{"MPX"}, COFF::IMAGE_DEBUG_TYPE_MPX},
     {{"Repro"}, COFF::IMAGE_DEBUG_TYPE_REPRO},
+    {{"SPGO"}, COFF::IMAGE_DEBUG_TYPE_SPGO},
     {{"ExtendedDLLCharacteristics"},
      COFF::IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS},
 };
@@ -631,8 +634,15 @@ constexpr EnumStringDef<uint32_t> PELoadConfigGuardFlagsDefs[] = {
                                 CF_EXPORT_SUPPRESSION_INFO_PRESENT),
     LLVM_READOBJ_ENUM_CLASS_ENT(COFF::GuardFlags, CF_ENABLE_EXPORT_SUPPRESSION),
     LLVM_READOBJ_ENUM_CLASS_ENT(COFF::GuardFlags, CF_LONGJUMP_TABLE_PRESENT),
+    LLVM_READOBJ_ENUM_CLASS_ENT(COFF::GuardFlags, RF_INSTRUMENTED),
+    LLVM_READOBJ_ENUM_CLASS_ENT(COFF::GuardFlags, RF_ENABLE),
+    LLVM_READOBJ_ENUM_CLASS_ENT(COFF::GuardFlags, RF_STRICT),
+    LLVM_READOBJ_ENUM_CLASS_ENT(COFF::GuardFlags, RETPOLINE_PRESENT),
     LLVM_READOBJ_ENUM_CLASS_ENT(COFF::GuardFlags,
                                 EH_CONTINUATION_TABLE_PRESENT),
+    LLVM_READOBJ_ENUM_CLASS_ENT(COFF::GuardFlags, XFG_ENABLED),
+    LLVM_READOBJ_ENUM_CLASS_ENT(COFF::GuardFlags, CASTGUARD_PRESENT),
+    LLVM_READOBJ_ENUM_CLASS_ENT(COFF::GuardFlags, MEMCPY_PRESENT),
     LLVM_READOBJ_ENUM_CLASS_ENT(COFF::GuardFlags,
                                 CF_FUNCTION_TABLE_SIZE_5BYTES),
     LLVM_READOBJ_ENUM_CLASS_ENT(COFF::GuardFlags,
@@ -858,10 +868,9 @@ void COFFDumper::printCOFFDebugDirectory() {
       if (Error E = Obj->getRvaAndSizeAsBytes(D.AddressOfRawData, D.SizeOfData,
                                               RawData))
         reportError(std::move(E), Obj->getFileName());
-      if (D.Type == COFF::IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS) {
-        // FIXME right now the only possible value would fit in 8 bits,
-        // but that might change in the future
-        uint16_t Characteristics = RawData[0];
+      if (D.Type == COFF::IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS &&
+          RawData.size() >= sizeof(uint32_t)) {
+        uint32_t Characteristics = support::endian::read32le(RawData.data());
         W.printFlags("ExtendedCharacteristics", Characteristics,
                      EnumStrings(PEExtendedDLLCharacteristics));
       }
@@ -1065,6 +1074,75 @@ void COFFDumper::printCOFFLoadConfig() {
       }
     }
   }
+
+  if (Tables.VolatileMetadataVA) {
+    uintptr_t VMPtr = 0, VMEndPtr = 0;
+    Error E1 = Obj->getVaPtr(Tables.VolatileMetadataVA, VMPtr);
+    if (E1) {
+      consumeError(std::move(E1));
+    } else if (Error E2 = Obj->getVaPtr(Tables.VolatileMetadataVA +
+                                            sizeof(coff_volatile_metadata) - 1,
+                                        VMEndPtr)) {
+      consumeError(std::move(E2));
+    } else {
+      auto *VM = reinterpret_cast<const coff_volatile_metadata *>(VMPtr);
+      if (VM->Size >= sizeof(coff_volatile_metadata)) {
+        ListScope LS(W, "VolatileMetadata");
+        W.printHex("Size", VM->Size);
+        W.printHex("MinVersion", VM->MinVersion);
+        W.printHex("MaxVersion", VM->MaxVersion);
+        W.printHex("VolatileAccessTable", VM->VolatileAccessTable);
+        W.printHex("VolatileAccessTableSize", VM->VolatileAccessTableSize);
+        W.printHex("VolatileInfoRangeTable", VM->VolatileInfoRangeTable);
+        W.printHex("VolatileInfoRangeTableSize",
+                   VM->VolatileInfoRangeTableSize);
+
+        if (VM->VolatileAccessTable &&
+            VM->VolatileAccessTableSize >= sizeof(ulittle32_t)) {
+          uint32_t AccessCount =
+              VM->VolatileAccessTableSize /
+              static_cast<uint32_t>(sizeof(ulittle32_t));
+          uint32_t AccessBytes =
+              AccessCount * static_cast<uint32_t>(sizeof(ulittle32_t));
+          uintptr_t AccessStart = 0, AccessEnd = 0;
+          if (Error E = Obj->getRvaPtr(VM->VolatileAccessTable, AccessStart))
+            reportError(std::move(E), Obj->getFileName());
+          if (Error E = Obj->getRvaPtr(
+                  VM->VolatileAccessTable + AccessBytes - 1, AccessEnd))
+            reportError(std::move(E), Obj->getFileName());
+          ListScope ALS(W, "VolatileAccessTable");
+          auto *Entries = reinterpret_cast<const ulittle32_t *>(AccessStart);
+          for (uint32_t I = 0; I < AccessCount; ++I)
+            W.startLine() << W.hex(Obj->getImageBase() + Entries[I]) << '\n';
+        }
+
+        if (VM->VolatileInfoRangeTable &&
+            VM->VolatileInfoRangeTableSize >=
+                sizeof(coff_volatile_range_entry)) {
+          uint32_t RangeCount =
+              VM->VolatileInfoRangeTableSize /
+              static_cast<uint32_t>(sizeof(coff_volatile_range_entry));
+          uint32_t RangeBytes =
+              RangeCount *
+              static_cast<uint32_t>(sizeof(coff_volatile_range_entry));
+          uintptr_t RangeStart = 0, RangeEnd = 0;
+          if (Error E = Obj->getRvaPtr(VM->VolatileInfoRangeTable, RangeStart))
+            reportError(std::move(E), Obj->getFileName());
+          if (Error E = Obj->getRvaPtr(
+                  VM->VolatileInfoRangeTable + RangeBytes - 1, RangeEnd))
+            reportError(std::move(E), Obj->getFileName());
+          ListScope RLS(W, "VolatileInfoRangeTable");
+          auto *Ranges =
+              reinterpret_cast<const coff_volatile_range_entry *>(RangeStart);
+          for (uint32_t I = 0; I < RangeCount; ++I) {
+            uint64_t Start = Obj->getImageBase() + Ranges[I].RVA;
+            W.startLine() << W.hex(Start) << " - "
+                          << W.hex(Start + Ranges[I].Size) << '\n';
+          }
+        }
+      }
+    }
+  }
 }
 
 template <typename T>
@@ -1153,16 +1231,62 @@ void COFFDumper::printCOFFLoadConfig(const T *Conf, LoadConfigTables &Tables) {
   Tables.GuardLJmpTableVA = Conf->GuardLongJumpTargetTable;
   Tables.GuardLJmpTableCount = Conf->GuardLongJumpTargetCount;
 
-  // Print the rest. (2019)
-  if (Conf->Size < sizeof(T))
+  // Print fields added in MSVC 2019 and later conditionally by Conf->Size so
+  // older LoadConfig sizes (e.g., 280 bytes / 0x118) are not truncated.
+  auto HasField = [Conf](size_t Offset, size_t FieldSize) {
+    return Conf->Size >= Offset + FieldSize;
+  };
+#define HAS_LOAD_CONFIG_FIELD(Field)                                           \
+  HasField(offsetof(T, Field), sizeof(Conf->Field))
+
+  if (!HAS_LOAD_CONFIG_FIELD(EnclaveConfigurationPointer))
     return;
   W.printHex("EnclaveConfigurationPointer", Conf->EnclaveConfigurationPointer);
-  W.printHex("VolatileMetadataPointer", Conf->VolatileMetadataPointer);
-  W.printHex("GuardEHContinuationTable", Conf->GuardEHContinuationTable);
-  W.printNumber("GuardEHContinuationCount", Conf->GuardEHContinuationCount);
 
+  if (!HAS_LOAD_CONFIG_FIELD(VolatileMetadataPointer))
+    return;
+  W.printHex("VolatileMetadataPointer", Conf->VolatileMetadataPointer);
+  Tables.VolatileMetadataVA = Conf->VolatileMetadataPointer;
+
+  if (!HAS_LOAD_CONFIG_FIELD(GuardEHContinuationTable))
+    return;
+  W.printHex("GuardEHContinuationTable", Conf->GuardEHContinuationTable);
+
+  if (!HAS_LOAD_CONFIG_FIELD(GuardEHContinuationCount))
+    return;
+  W.printNumber("GuardEHContinuationCount", Conf->GuardEHContinuationCount);
   Tables.GuardEHContTableVA = Conf->GuardEHContinuationTable;
   Tables.GuardEHContTableCount = Conf->GuardEHContinuationCount;
+
+  if (!HAS_LOAD_CONFIG_FIELD(GuardXFGCheckFunctionPointer))
+    return;
+  W.printHex("GuardXFGCheckFunctionPointer",
+             Conf->GuardXFGCheckFunctionPointer);
+
+  if (!HAS_LOAD_CONFIG_FIELD(GuardXFGDispatchFunctionPointer))
+    return;
+  W.printHex("GuardXFGDispatchFunctionPointer",
+             Conf->GuardXFGDispatchFunctionPointer);
+
+  if (!HAS_LOAD_CONFIG_FIELD(GuardXFGTableDispatchFunctionPointer))
+    return;
+  W.printHex("GuardXFGTableDispatchFunctionPointer",
+             Conf->GuardXFGTableDispatchFunctionPointer);
+
+  if (!HAS_LOAD_CONFIG_FIELD(CastGuardOsDeterminedFailureMode))
+    return;
+  W.printHex("CastGuardOsDeterminedFailureMode",
+             Conf->CastGuardOsDeterminedFailureMode);
+
+  if (!HAS_LOAD_CONFIG_FIELD(GuardMemcpyFunctionPointer))
+    return;
+  W.printHex("GuardMemcpyFunctionPointer", Conf->GuardMemcpyFunctionPointer);
+
+  if (!HAS_LOAD_CONFIG_FIELD(UmaFunctionPointers))
+    return;
+  W.printHex("UmaFunctionPointers", Conf->UmaFunctionPointers);
+
+#undef HAS_LOAD_CONFIG_FIELD
 }
 
 void COFFDumper::printBaseOfDataField(const pe32_header *Hdr) {
