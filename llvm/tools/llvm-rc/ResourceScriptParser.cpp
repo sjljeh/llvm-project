@@ -65,6 +65,10 @@ RCParser::ParseType RCParser::parseSingleResource() {
 
   if (TypeToken->equalsLower("ACCELERATORS"))
     Result = parseAcceleratorsResource();
+  else if (TypeToken->equalsLower("ANICURSOR"))
+    Result = parseUserDefinedResource(RkAniCursor);
+  else if (TypeToken->equalsLower("ANIICON"))
+    Result = parseUserDefinedResource(RkAniIcon);
   else if (TypeToken->equalsLower("BITMAP"))
     Result = parseBitmapResource();
   else if (TypeToken->equalsLower("CURSOR"))
@@ -73,6 +77,12 @@ RCParser::ParseType RCParser::parseSingleResource() {
     Result = parseDialogResource(false);
   else if (TypeToken->equalsLower("DIALOGEX"))
     Result = parseDialogResource(true);
+  else if (TypeToken->equalsLower("DLGINIT"))
+    Result = parseUserDefinedResource(RkDlgInit);
+  else if (TypeToken->equalsLower("FONT"))
+    Result = parseFontResource();
+  else if (TypeToken->equalsLower("FONTDIR"))
+    Result = parseUserDefinedResource(RkFontDir);
   else if (TypeToken->equalsLower("HTML"))
     Result = parseHTMLResource();
   else if (TypeToken->equalsLower("ICON"))
@@ -83,10 +93,16 @@ RCParser::ParseType RCParser::parseSingleResource() {
     Result = parseMenuExResource();
   else if (TypeToken->equalsLower("MESSAGETABLE"))
     Result = parseUserDefinedResource(RkMessageTable);
+  else if (TypeToken->equalsLower("PLUGPLAY"))
+    Result = parseUserDefinedResource(RkPlugPlay);
   else if (TypeToken->equalsLower("RCDATA"))
     Result = parseUserDefinedResource(RkRcData);
+  else if (TypeToken->equalsLower("TOOLBAR"))
+    Result = parseToolbarResource();
   else if (TypeToken->equalsLower("VERSIONINFO"))
     Result = parseVersionInfoResource();
+  else if (TypeToken->equalsLower("VXD"))
+    Result = parseUserDefinedResource(RkVxd);
   else
     Result = parseUserDefinedResource(*TypeToken);
 
@@ -98,6 +114,22 @@ RCParser::ParseType RCParser::parseSingleResource() {
 
 bool RCParser::isNextTokenKind(Kind TokenKind) const {
   return !isEof() && look().kind() == TokenKind;
+}
+
+bool RCParser::canStartIntExpr() const {
+  if (isEof())
+    return false;
+  switch (look().kind()) {
+  case Kind::Int:
+  case Kind::Minus:
+  case Kind::Tilde:
+  case Kind::LeftParen:
+    return true;
+  case Kind::Identifier:
+    return look().value().equals_insensitive("not");
+  default:
+    return false;
+  }
 }
 
 const RCToken &RCParser::look() const {
@@ -293,15 +325,19 @@ Expected<StringRef> RCParser::readIdentifier() {
 }
 
 Expected<IntOrString> RCParser::readIntOrString() {
-  if (!isNextTokenKind(Kind::Int) && !isNextTokenKind(Kind::String))
-    return getExpectedError("int or string");
-  return IntOrString(read());
+  if (isNextTokenKind(Kind::String))
+    return IntOrString(read());
+  if (canStartIntExpr()) {
+    ASSIGN_OR_RETURN(Val, readInt());
+    return IntOrString(*Val);
+  }
+  return getExpectedError("int or string");
 }
 
 Expected<IntOrString> RCParser::readTypeOrName() {
-  // We suggest that the correct resource name or type should be either an
-  // identifier or an integer. The original RC tool is much more liberal.
-  if (!isNextTokenKind(Kind::Identifier) && !isNextTokenKind(Kind::Int))
+  // Resource names and types can be identifiers, integers, or quoted strings.
+  if (!isNextTokenKind(Kind::Identifier) && !isNextTokenKind(Kind::Int) &&
+      !isNextTokenKind(Kind::String))
     return getExpectedError("int or identifier");
   return IntOrString(read());
 }
@@ -473,17 +509,22 @@ RCParser::ParseType RCParser::parseCodePageResource() {
   return parseCodePageStmt();
 }
 
-RCParser::ParseOptionType RCParser::parseCodePageStmt() {
+Expected<std::optional<unsigned>> RCParser::parseCodePageValue() {
   const RCToken &Tok = read();
   StringRef Val = Tok.value();
   if (!Val.consume_front("#pragma code_page(") || !Val.consume_back(")"))
     return getExpectedError("valid #pragma code_page directive", true);
   if (Val == "default")
-    return std::make_unique<CodePageResource>(std::nullopt);
+    return std::optional<unsigned>(std::nullopt);
   unsigned CodePage = 0;
   if (Val.getAsInteger(10, CodePage) || CodePage > 0xffff)
     return getExpectedError("valid code page", true);
-  return std::make_unique<CodePageResource>(CodePage);
+  return std::optional<unsigned>(CodePage);
+}
+
+RCParser::ParseOptionType RCParser::parseCodePageStmt() {
+  ASSIGN_OR_RETURN(CP, parseCodePageValue());
+  return std::make_unique<CodePageResource>(*CP);
 }
 
 RCParser::ParseType RCParser::parseLanguageResource() {
@@ -502,6 +543,11 @@ RCParser::ParseType RCParser::parseAcceleratorsResource() {
       std::move(*OptStatements), MemoryFlags);
 
   while (!consumeOptionalType(Kind::BlockEnd)) {
+    if (isNextTokenKind(Kind::PragmaCodePage)) {
+      ASSIGN_OR_RETURN(CP, parseCodePageValue());
+      Accels->CodePageChanges.emplace_back(Accels->Accelerators.size(), *CP);
+      continue;
+    }
     ASSIGN_OR_RETURN(EventResult, readIntOrString());
     RETURN_IF_ERROR(consumeType(Kind::Comma));
     ASSIGN_OR_RETURN(IDResult, readInt());
@@ -550,6 +596,11 @@ RCParser::ParseType RCParser::parseDialogResource(bool IsExtended) {
       HelpID, std::move(*OptStatements), IsExtended, MemoryFlags);
 
   while (!consumeOptionalType(Kind::BlockEnd)) {
+    if (isNextTokenKind(Kind::PragmaCodePage)) {
+      ASSIGN_OR_RETURN(CP, parseCodePageValue());
+      Dialog->CodePageChanges.emplace_back(Dialog->Controls.size(), *CP);
+      continue;
+    }
     ASSIGN_OR_RETURN(ControlDefResult, parseControl(IsExtended));
     Dialog->addControl(std::move(*ControlDefResult));
   }
@@ -574,16 +625,24 @@ RCParser::ParseType RCParser::parseUserDefinedResource(IntOrString Type) {
     break;
   }
 
-  ASSIGN_OR_RETURN(Data, parseDataBlock());
-  return std::make_unique<UserDefinedResource>(Type, std::move(*Data),
-                                               MemoryFlags);
+  CodePageChangeList CPChanges;
+  ASSIGN_OR_RETURN(Data, parseDataBlock(&CPChanges));
+  return std::make_unique<UserDefinedResource>(
+      Type, std::move(*Data), MemoryFlags, std::move(CPChanges));
 }
 
-Expected<std::vector<IntOrString>> RCParser::parseDataBlock() {
+Expected<std::vector<IntOrString>>
+RCParser::parseDataBlock(CodePageChangeList *CodePageChanges) {
   RETURN_IF_ERROR(consumeType(Kind::BlockBegin));
   std::vector<IntOrString> Data;
 
   while (!consumeOptionalType(Kind::BlockEnd)) {
+    if (isNextTokenKind(Kind::PragmaCodePage)) {
+      ASSIGN_OR_RETURN(CP, parseCodePageValue());
+      if (CodePageChanges)
+        CodePageChanges->emplace_back(Data.size(), *CP);
+      continue;
+    }
     ASSIGN_OR_RETURN(Item, readIntOrString());
     Data.push_back(*Item);
 
@@ -599,10 +658,12 @@ Expected<std::vector<IntOrString>> RCParser::parseDataBlock() {
 RCParser::ParseType RCParser::parseVersionInfoResource() {
   uint16_t MemoryFlags =
       parseMemoryFlags(VersionInfoResource::getDefaultMemoryFlags());
-  ASSIGN_OR_RETURN(FixedResult, parseVersionInfoFixed());
+  CodePageChangeList HeaderCPChanges;
+  ASSIGN_OR_RETURN(FixedResult, parseVersionInfoFixed(HeaderCPChanges));
   ASSIGN_OR_RETURN(BlockResult, parseVersionInfoBlockContents(StringRef()));
   return std::make_unique<VersionInfoResource>(
-      std::move(**BlockResult), std::move(*FixedResult), MemoryFlags);
+      std::move(**BlockResult), std::move(*FixedResult), MemoryFlags,
+      std::move(HeaderCPChanges));
 }
 
 Expected<Control> RCParser::parseControl(bool IsExtended) {
@@ -634,9 +695,20 @@ Expected<Control> RCParser::parseControl(bool IsExtended) {
   if (ClassUpper == "CONTROL") {
     // CONTROL text, id, class, style, x, y, width, height [, exstyle] [,
     // helpID]
-    ASSIGN_OR_RETURN(ClassStr, readString());
+    // class can be a quoted string ("Button", "SysListView32"), an unquoted
+    // predefined class identifier (BUTTON, EDIT, STATIC, LISTBOX, SCROLLBAR,
+    // COMBOBOX), or a numeric ordinal (0x80..0x85).
+    if (isNextTokenKind(Kind::String)) {
+      Class = read().value();
+    } else if (canStartIntExpr()) {
+      ASSIGN_OR_RETURN(ClassInt, readInt());
+      Class = *ClassInt;
+    } else if (isNextTokenKind(Kind::Identifier)) {
+      Class = read().value();
+    } else {
+      return getExpectedError("string");
+    }
     RETURN_IF_ERROR(consumeType(Kind::Comma));
-    Class = *ClassStr;
     ASSIGN_OR_RETURN(StyleVal, parseIntExpr1());
     RETURN_IF_ERROR(consumeType(Kind::Comma));
     Style = *StyleVal;
@@ -649,15 +721,19 @@ Expected<Control> RCParser::parseControl(bool IsExtended) {
 
   if (ClassUpper != "CONTROL") {
     if (consumeOptionalType(Kind::Comma)) {
-      ASSIGN_OR_RETURN(Val, parseIntExpr1());
-      Style = *Val;
+      if (!isNextTokenKind(Kind::Comma)) {
+        ASSIGN_OR_RETURN(Val, parseIntExpr1());
+        Style = *Val;
+      }
     }
   }
 
   std::optional<uint32_t> ExStyle;
   if (consumeOptionalType(Kind::Comma)) {
-    ASSIGN_OR_RETURN(Val, readInt());
-    ExStyle = *Val;
+    if (!isNextTokenKind(Kind::Comma)) {
+      ASSIGN_OR_RETURN(Val, readInt());
+      ExStyle = *Val;
+    }
   }
   std::optional<uint32_t> HelpID;
   if (consumeOptionalType(Kind::Comma)) {
@@ -666,16 +742,17 @@ Expected<Control> RCParser::parseControl(bool IsExtended) {
   }
 
   std::vector<IntOrString> CreationData;
+  CodePageChangeList CreationDataCPChanges;
   if (isNextTokenKind(Kind::BlockBegin)) {
     if (!IsExtended)
       return getExpectedError("control type, END or '}'");
-    ASSIGN_OR_RETURN(Data, parseDataBlock());
+    ASSIGN_OR_RETURN(Data, parseDataBlock(&CreationDataCPChanges));
     CreationData = std::move(*Data);
   }
 
   return Control(*ClassResult, Caption, *ID, (*Args)[0], (*Args)[1], (*Args)[2],
                  (*Args)[3], Style, ExStyle, HelpID, Class,
-                 std::move(CreationData));
+                 std::move(CreationData), std::move(CreationDataCPChanges));
 }
 
 RCParser::ParseType RCParser::parseBitmapResource() {
@@ -699,6 +776,43 @@ RCParser::ParseType RCParser::parseHTMLResource() {
   return std::make_unique<HTMLResource>(*Arg, MemoryFlags);
 }
 
+RCParser::ParseType RCParser::parseFontResource() {
+  uint16_t MemoryFlags =
+      parseMemoryFlags(FontResource::getDefaultMemoryFlags());
+  ASSIGN_OR_RETURN(Arg, readFilename());
+  return std::make_unique<FontResource>(*Arg, MemoryFlags);
+}
+
+RCParser::ParseType RCParser::parseToolbarResource() {
+  uint16_t MemoryFlags =
+      parseMemoryFlags(ToolbarResource::getDefaultMemoryFlags());
+  ASSIGN_OR_RETURN(Dims, readIntsWithCommas(2, 2));
+  ASSIGN_OR_RETURN(OptStatements, parseOptionalStatements());
+  RETURN_IF_ERROR(consumeType(Kind::BlockBegin));
+
+  auto Toolbar = std::make_unique<ToolbarResource>(
+      (*Dims)[0], (*Dims)[1], std::move(*OptStatements), MemoryFlags);
+
+  while (!consumeOptionalType(Kind::BlockEnd)) {
+    if (isNextTokenKind(Kind::PragmaCodePage)) {
+      ASSIGN_OR_RETURN(CP, parseCodePageValue());
+      Toolbar->CodePageChanges.emplace_back(Toolbar->Items.size(), *CP);
+      continue;
+    }
+    ASSIGN_OR_RETURN(ItemType, readIdentifier());
+    if (ItemType->equals_insensitive("BUTTON")) {
+      ASSIGN_OR_RETURN(IdResult, readInt());
+      Toolbar->addItem(*IdResult);
+    } else if (ItemType->equals_insensitive("SEPARATOR")) {
+      Toolbar->addItem(0);
+    } else {
+      return getExpectedError("BUTTON, SEPARATOR, END or '}'", true);
+    }
+  }
+
+  return std::move(Toolbar);
+}
+
 RCParser::ParseType RCParser::parseMenuResource() {
   uint16_t MemoryFlags =
       parseMemoryFlags(MenuResource::getDefaultMemoryFlags());
@@ -711,8 +825,10 @@ RCParser::ParseType RCParser::parseMenuResource() {
 RCParser::ParseType RCParser::parseMenuExResource() {
   uint16_t MemoryFlags =
       parseMemoryFlags(MenuExResource::getDefaultMemoryFlags());
+  ASSIGN_OR_RETURN(OptStatements, parseOptionalStatements());
   ASSIGN_OR_RETURN(Items, parseMenuExItemsList());
-  return std::make_unique<MenuExResource>(std::move(*Items), MemoryFlags);
+  return std::make_unique<MenuExResource>(std::move(*OptStatements),
+                                          std::move(*Items), MemoryFlags);
 }
 
 Expected<MenuDefinitionList> RCParser::parseMenuItemsList() {
@@ -725,6 +841,11 @@ Expected<MenuDefinitionList> RCParser::parseMenuItemsList() {
   //   MENUITEM caption:String, result:Int [, menu flags]...
   //   POPUP caption:String [, menu flags]... { items... }
   while (!consumeOptionalType(Kind::BlockEnd)) {
+    if (isNextTokenKind(Kind::PragmaCodePage)) {
+      ASSIGN_OR_RETURN(CP, parseCodePageValue());
+      List.CodePageChanges.emplace_back(List.Definitions.size(), *CP);
+      continue;
+    }
     ASSIGN_OR_RETURN(ItemTypeResult, readIdentifier());
 
     bool IsMenuItem = ItemTypeResult->equals_insensitive("MENUITEM");
@@ -783,6 +904,11 @@ Expected<MenuDefinitionList> RCParser::parseMenuExItemsList() {
   //   MENUITEM caption:String [,[id][, [type][, state]]]]
   //   POPUP caption:String [,[id][, [type][, [state][, helpID]]]] { popupBody }
   while (!consumeOptionalType(Kind::BlockEnd)) {
+    if (isNextTokenKind(Kind::PragmaCodePage)) {
+      ASSIGN_OR_RETURN(CP, parseCodePageValue());
+      List.CodePageChanges.emplace_back(List.Definitions.size(), *CP);
+      continue;
+    }
     ASSIGN_OR_RETURN(ItemTypeResult, readIdentifier());
 
     bool IsMenuItem = ItemTypeResult->equals_insensitive("MENUITEM");
@@ -800,18 +926,18 @@ Expected<MenuDefinitionList> RCParser::parseMenuExItemsList() {
       uint32_t MenuState = 0;
 
       if (consumeOptionalType(Kind::Comma)) {
-        auto IntId = readInt();
-        if (IntId) {
+        if (canStartIntExpr()) {
+          ASSIGN_OR_RETURN(IntId, readInt());
           MenuId = *IntId;
         }
         if (consumeOptionalType(Kind::Comma)) {
-          auto IntType = readInt();
-          if (IntType) {
+          if (canStartIntExpr()) {
+            ASSIGN_OR_RETURN(IntType, readInt());
             MenuType = *IntType;
           }
           if (consumeOptionalType(Kind::Comma)) {
-            auto IntState = readInt();
-            if (IntState) {
+            if (canStartIntExpr()) {
+              ASSIGN_OR_RETURN(IntState, readInt());
               MenuState = *IntState;
             }
           }
@@ -830,23 +956,23 @@ Expected<MenuDefinitionList> RCParser::parseMenuExItemsList() {
     uint32_t PopupHelpID = 0;
 
     if (consumeOptionalType(Kind::Comma)) {
-      auto IntId = readInt();
-      if (IntId) {
+      if (canStartIntExpr()) {
+        ASSIGN_OR_RETURN(IntId, readInt());
         PopupId = *IntId;
       }
       if (consumeOptionalType(Kind::Comma)) {
-        auto IntType = readInt();
-        if (IntType) {
+        if (canStartIntExpr()) {
+          ASSIGN_OR_RETURN(IntType, readInt());
           PopupType = *IntType;
         }
         if (consumeOptionalType(Kind::Comma)) {
-          auto IntState = readInt();
-          if (IntState) {
+          if (canStartIntExpr()) {
+            ASSIGN_OR_RETURN(IntState, readInt());
             PopupState = *IntState;
           }
           if (consumeOptionalType(Kind::Comma)) {
-            auto IntHelpID = readInt();
-            if (IntHelpID) {
+            if (canStartIntExpr()) {
+              ASSIGN_OR_RETURN(IntHelpID, readInt());
               PopupHelpID = *IntHelpID;
             }
           }
@@ -874,6 +1000,11 @@ RCParser::ParseType RCParser::parseStringTableResource() {
 
   // Read strings until we reach the end of the block.
   while (!consumeOptionalType(Kind::BlockEnd)) {
+    if (isNextTokenKind(Kind::PragmaCodePage)) {
+      ASSIGN_OR_RETURN(CP, parseCodePageValue());
+      Table->CodePageChanges.emplace_back(Table->Table.size(), *CP);
+      continue;
+    }
     // Each definition consists of string's ID (an integer) and a string.
     // Some examples in documentation suggest that there might be a comma in
     // between, however we strictly adhere to the single statement definition.
@@ -899,6 +1030,11 @@ RCParser::parseVersionInfoBlockContents(StringRef BlockName) {
   auto Contents = std::make_unique<VersionInfoBlock>(BlockName);
 
   while (!isNextTokenKind(Kind::BlockEnd)) {
+    if (isNextTokenKind(Kind::PragmaCodePage)) {
+      ASSIGN_OR_RETURN(CP, parseCodePageValue());
+      Contents->CodePageChanges.emplace_back(Contents->Stmts.size(), *CP);
+      continue;
+    }
     ASSIGN_OR_RETURN(Stmt, parseVersionInfoStmt());
     Contents->addStmt(std::move(*Stmt));
   }
@@ -926,7 +1062,8 @@ Expected<std::unique_ptr<VersionInfoStmt>> RCParser::parseVersionInfoStmt() {
     BitVector PrecedingCommas;
     RETURN_IF_ERROR(consumeType(Kind::Comma));
     while (!isNextTokenKind(Kind::Identifier) &&
-           !isNextTokenKind(Kind::BlockEnd)) {
+           !isNextTokenKind(Kind::BlockEnd) &&
+           !isNextTokenKind(Kind::PragmaCodePage)) {
       // Try to eat a comma if it's not the first statement.
       bool HadComma = Values.size() > 0 && consumeOptionalType(Kind::Comma);
       ASSIGN_OR_RETURN(ValueResult, readIntOrString());
@@ -941,12 +1078,17 @@ Expected<std::unique_ptr<VersionInfoStmt>> RCParser::parseVersionInfoStmt() {
 }
 
 Expected<VersionInfoResource::VersionInfoFixed>
-RCParser::parseVersionInfoFixed() {
+RCParser::parseVersionInfoFixed(CodePageChangeList &CodePageChanges) {
   using RetType = VersionInfoResource::VersionInfoFixed;
   RetType Result;
 
   // Read until the beginning of the block.
   while (!isNextTokenKind(Kind::BlockBegin)) {
+    if (isNextTokenKind(Kind::PragmaCodePage)) {
+      ASSIGN_OR_RETURN(CP, parseCodePageValue());
+      CodePageChanges.emplace_back(0, *CP);
+      continue;
+    }
     ASSIGN_OR_RETURN(TypeResult, readIdentifier());
     auto FixedType = RetType::getFixedType(*TypeResult);
 
@@ -1030,6 +1172,8 @@ RCParser::ParseOptionType RCParser::parseExStyleStmt() {
 }
 
 RCParser::ParseOptionType RCParser::parseMenuStmt() {
+  if (isNextTokenKind(Kind::Identifier) && !canStartIntExpr())
+    return std::make_unique<MenuStmt>(IntOrString(read()));
   ASSIGN_OR_RETURN(Arg, readIntOrString());
   return std::make_unique<MenuStmt>(*Arg);
 }

@@ -78,6 +78,23 @@ raw_ostream &HTMLResource::log(raw_ostream &OS) const {
   return OS << "HTML (" << ResName << "): " << HTMLLoc << "\n";
 }
 
+raw_ostream &FontResource::log(raw_ostream &OS) const {
+  return OS << "Font (" << ResName << "): " << FontLoc << "\n";
+}
+
+raw_ostream &ToolbarResource::log(raw_ostream &OS) const {
+  OS << "Toolbar (" << ResName << "): size: [" << Width << ", " << Height
+     << "]\n";
+  OptStatements->log(OS);
+  for (uint32_t Item : Items) {
+    if (Item == 0)
+      OS << "  Separator\n";
+    else
+      OS << "  Button: " << Item << "\n";
+  }
+  return OS;
+}
+
 StringRef MenuDefinition::OptionsStr[MenuDefinition::NumFlags] = {
     "CHECKED", "GRAYED", "HELP", "INACTIVE", "MENUBARBREAK", "MENUBREAK"};
 
@@ -167,6 +184,7 @@ const StringMap<Control::CtlInfo> Control::SupportedCtls = {
     {"RADIOBUTTON", CtlInfo{0x50000004, ClsButton, true}},
     {"STATE3", CtlInfo{0x50010005, ClsButton, true}},
     {"PUSHBOX", CtlInfo{0x5001000A, ClsButton, true}},
+    {"USERBUTTON", CtlInfo{0x50010008, ClsButton, true}},
     {"EDITTEXT", CtlInfo{0x50810000, ClsEdit, false}},
     {"COMBOBOX", CtlInfo{0x50000000, ClsComboBox, false}},
     {"LISTBOX", CtlInfo{0x50800001, ClsListBox, false}},

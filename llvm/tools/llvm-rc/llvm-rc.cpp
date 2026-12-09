@@ -17,12 +17,14 @@
 #include "ResourceScriptStmt.h"
 #include "ResourceScriptToken.h"
 
+#include "llvm/ADT/StringSwitch.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/Object/WindowsResource.h"
 #include "llvm/Option/Arg.h"
 #include "llvm/Option/ArgList.h"
 #include "llvm/Option/OptTable.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/ConvertUTF.h"
 #include "llvm/Support/Driver.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/FileSystem.h"
@@ -37,6 +39,21 @@
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/TargetParser/Host.h"
 #include "llvm/TargetParser/Triple.h"
+
+#ifdef _WIN32
+#include "llvm/Support/Windows/WindowsSupport.h"
+// Avoid winnt.h macros colliding with llvm::COFF::IMAGE_FILE_MACHINE_* enums.
+#undef IMAGE_FILE_MACHINE_I386
+#undef IMAGE_FILE_MACHINE_AMD64
+#undef IMAGE_FILE_MACHINE_ARMNT
+#undef IMAGE_FILE_MACHINE_ARM64
+#undef IMAGE_FILE_MACHINE_ARM64EC
+#undef IMAGE_FILE_MACHINE_R4000
+#undef IMAGE_FILE_MACHINE_RISCV32
+#undef IMAGE_FILE_MACHINE_RISCV64
+#undef IMAGE_FILE_MACHINE_POWERPC
+#undef IMAGE_FILE_MACHINE_ALPHA
+#endif
 
 #include <algorithm>
 #include <system_error>
@@ -85,8 +102,76 @@ public:
 };
 
 static ExitOnError ExitOnErr;
+static FileRemover TempUtf8File;
 static FileRemover TempPreprocFile;
 static FileRemover TempResFile;
+
+static std::optional<unsigned> parseLanguageName(StringRef Name) {
+#ifdef _WIN32
+  SmallVector<wchar_t, 32> WideName;
+  if (!sys::windows::UTF8ToUTF16(Name, WideName)) {
+    WideName.push_back(L'\0');
+    LCID Id = ::LocaleNameToLCID(WideName.data(), LOCALE_ALLOW_NEUTRAL_NAMES);
+    if (Id != 0 && Id != LOCALE_CUSTOM_UNSPECIFIED &&
+        Id != LOCALE_CUSTOM_DEFAULT && Id != LOCALE_CUSTOM_UI_DEFAULT)
+      return static_cast<unsigned>(Id & 0xFFFF);
+  }
+#endif
+  return StringSwitch<std::optional<unsigned>>(Name.lower())
+      .Case("ar-sa", 0x0401)
+      .Case("bg-bg", 0x0402)
+      .Case("cs-cz", 0x0405)
+      .Case("da-dk", 0x0406)
+      .Case("de", 0x0007)
+      .Case("de-at", 0x0C07)
+      .Case("de-ch", 0x0807)
+      .Case("de-de", 0x0407)
+      .Case("el-gr", 0x0408)
+      .Case("en", 0x0009)
+      .Case("en-au", 0x0C09)
+      .Case("en-ca", 0x1009)
+      .Case("en-gb", 0x0809)
+      .Case("en-us", 0x0409)
+      .Case("es", 0x000A)
+      .Case("es-es", 0x0C0A)
+      .Case("es-mx", 0x080A)
+      .Case("fi-fi", 0x040B)
+      .Case("fr", 0x000C)
+      .Case("fr-be", 0x080C)
+      .Case("fr-ca", 0x0C0C)
+      .Case("fr-ch", 0x100C)
+      .Case("fr-fr", 0x040C)
+      .Case("he-il", 0x040D)
+      .Case("hr-hr", 0x041A)
+      .Case("hu-hu", 0x040E)
+      .Case("id-id", 0x0421)
+      .Case("it-it", 0x0410)
+      .Case("ja", 0x0011)
+      .Case("ja-jp", 0x0411)
+      .Case("ko-kr", 0x0412)
+      .Case("nb-no", 0x0414)
+      .Case("nl-be", 0x0813)
+      .Case("nl-nl", 0x0413)
+      .Case("pl-pl", 0x0415)
+      .Case("pt-br", 0x0416)
+      .Case("pt-pt", 0x0816)
+      .Case("ro-ro", 0x0418)
+      .Case("ru", 0x0019)
+      .Case("ru-ru", 0x0419)
+      .Case("sk-sk", 0x041B)
+      .Case("sl-si", 0x0424)
+      .Case("sv-se", 0x041D)
+      .Case("th-th", 0x041E)
+      .Case("tr-tr", 0x041F)
+      .Case("uk-ua", 0x0422)
+      .Case("vi-vn", 0x042A)
+      .Case("zh", 0x0004)
+      .Case("zh-cn", 0x0804)
+      .Case("zh-hk", 0x0C04)
+      .Case("zh-sg", 0x1004)
+      .Case("zh-tw", 0x0404)
+      .Default(std::nullopt);
+}
 
 [[noreturn]] static void fatalError(const Twine &Message) {
   errs() << Message << "\n";
@@ -226,6 +311,8 @@ void preprocess(StringRef Src, StringRef Dst, const RcOptions &Opts,
   SmallVector<StringRef, 8> Args = {
       Clang, "--driver-mode=gcc", "-target", Opts.Triple, "-E",
       "-xc", "-DRC_INVOKED"};
+  if (!Opts.IsWindres)
+    Args.push_back("-U_MSC_VER");
   std::string PreprocessorExecutable;
   if (Opts.Preprocessor) {
     Args.clear();
@@ -542,12 +629,16 @@ RcOptions parseRcOptions(ArrayRef<const char *> ArgsArr,
     ::unsetenv("INCLUDE");
 #endif
   }
-  if (InputArgs.hasArg(OPT_codepage)) {
-    if (InputArgs.getLastArgValue(OPT_codepage)
-            .getAsInteger(10, Opts.Params.CodePage))
-      fatalError("Invalid code page: " +
-                 InputArgs.getLastArgValue(OPT_codepage));
-    Opts.Params.EscapeCodePage = Opts.Params.CodePage;
+  if (const opt::Arg *CpArg =
+          InputArgs.getLastArg(OPT_codepage, OPT_utf8_only)) {
+    if (CpArg->getOption().getID() == OPT_utf8_only) {
+      Opts.Params.CodePage = CpUtf8;
+      Opts.Params.EscapeCodePage = CpUtf8;
+    } else {
+      if (StringRef(CpArg->getValue()).getAsInteger(10, Opts.Params.CodePage))
+        fatalError("Invalid code page: " + Twine(CpArg->getValue()));
+      Opts.Params.EscapeCodePage = Opts.Params.CodePage;
+    }
   }
   Opts.IsDryRun = InputArgs.hasArg(OPT_dry_run);
   auto OutArgsInfo = InputArgs.getAllArgValues(OPT_fileout);
@@ -558,18 +649,23 @@ RcOptions parseRcOptions(ArrayRef<const char *> ArgsArr,
     OutArgsInfo.push_back(std::string(OutputFile));
   }
   if (!Opts.IsDryRun) {
-    if (OutArgsInfo.size() != 1)
-      fatalError(
-          "No more than one output file should be provided (using /FO flag).");
-    Opts.OutputFile = OutArgsInfo[0];
+    // When multiple /FO options are passed, the last one wins (matching rc.exe).
+    Opts.OutputFile = OutArgsInfo.back();
   }
   Opts.AppendNull = InputArgs.hasArg(OPT_add_null);
-  if (InputArgs.hasArg(OPT_lang_id)) {
-    StringRef Val = InputArgs.getLastArgValue(OPT_lang_id);
-    Val.consume_front_insensitive("0x");
-    if (Val.getAsInteger(16, Opts.LangId))
-      fatalError("Invalid language id: " +
-                 InputArgs.getLastArgValue(OPT_lang_id));
+  if (const opt::Arg *LangArg =
+          InputArgs.getLastArg(OPT_lang_id, OPT_lang_name)) {
+    if (LangArg->getOption().getID() == OPT_lang_id) {
+      StringRef Val = LangArg->getValue();
+      Val.consume_front_insensitive("0x");
+      if (Val.getAsInteger(16, Opts.LangId))
+        fatalError("Invalid language id: " + Twine(LangArg->getValue()));
+    } else {
+      std::optional<unsigned> Parsed = parseLanguageName(LangArg->getValue());
+      if (!Parsed)
+        fatalError("Invalid language name: " + Twine(LangArg->getValue()));
+      Opts.LangId = *Parsed;
+    }
   }
   return Opts;
 }
@@ -587,24 +683,70 @@ RcOptions getOptions(const char *Argv0, ArrayRef<const char *> ArgsArr,
 
 void doRc(std::string Src, std::string Dest, RcOptions &Opts,
           const char *Argv0) {
+  std::string ConvertedUTF8;
+  bool UsedUTF16Input = false;
+  if (!Opts.PrintCmdAndExit) {
+    if (ErrorOr<std::unique_ptr<MemoryBuffer>> RawFile =
+            MemoryBuffer::getFile(Src, /*IsText=*/false)) {
+      StringRef RawBuf = (*RawFile)->getBuffer();
+      if (hasUTF16ByteOrderMark(ArrayRef<char>(RawBuf.data(), RawBuf.size()))) {
+        if (!convertUTF16ToUTF8String(
+                ArrayRef<char>(RawBuf.data(), RawBuf.size()), ConvertedUTF8))
+          fatalError("Error converting UTF-16 input file '" + Twine(Src) +
+                     "' to UTF-8.");
+        UsedUTF16Input = true;
+        Opts.Params.CodePage = CpUtf8;
+      }
+    }
+  }
+
   std::string PreprocessedFile = Src;
   if (Opts.Preprocess) {
     std::string OutFile = createTempFile("preproc", "rc");
     TempPreprocFile.setFile(OutFile);
-    preprocess(Src, OutFile, Opts, Argv0);
+    if (UsedUTF16Input) {
+      std::string Utf8File = createTempFile("utf8rc", "rc");
+      TempUtf8File.setFile(Utf8File);
+      std::error_code EC;
+      raw_fd_ostream OS(Utf8File, EC, sys::fs::OF_None);
+      if (EC)
+        fatalError("Error writing temporary UTF-8 file '" + Utf8File +
+                   "': " + EC.message());
+      OS << ConvertedUTF8;
+      OS.close();
+
+      RcOptions PreprocOpts = Opts;
+      SmallString<128> AbsSrc(Src);
+      llvm::sys::fs::make_absolute(AbsSrc);
+      StringRef SrcDir = llvm::sys::path::parent_path(AbsSrc);
+      if (!SrcDir.empty()) {
+        PreprocOpts.PreprocessArgs.insert(PreprocOpts.PreprocessArgs.begin(),
+                                          SrcDir.str());
+        PreprocOpts.PreprocessArgs.insert(PreprocOpts.PreprocessArgs.begin(),
+                                          "-iquote");
+      }
+      preprocess(Utf8File, OutFile, PreprocOpts, Argv0);
+    } else {
+      preprocess(Src, OutFile, Opts, Argv0);
+    }
     PreprocessedFile = OutFile;
   }
 
   // Read and tokenize the input file.
-  ErrorOr<std::unique_ptr<MemoryBuffer>> File =
-      MemoryBuffer::getFile(PreprocessedFile, /*IsText=*/true);
-  if (!File) {
-    fatalError("Error opening file '" + Twine(PreprocessedFile) +
-               "': " + File.getError().message());
+  std::unique_ptr<MemoryBuffer> FileContents;
+  StringRef Contents;
+  if (!Opts.Preprocess && UsedUTF16Input) {
+    Contents = ConvertedUTF8;
+  } else {
+    ErrorOr<std::unique_ptr<MemoryBuffer>> File =
+        MemoryBuffer::getFile(PreprocessedFile, /*IsText=*/true);
+    if (!File) {
+      fatalError("Error opening file '" + Twine(PreprocessedFile) +
+                 "': " + File.getError().message());
+    }
+    FileContents = std::move(*File);
+    Contents = FileContents->getBuffer();
   }
-
-  std::unique_ptr<MemoryBuffer> FileContents = std::move(*File);
-  StringRef Contents = FileContents->getBuffer();
 
   std::string FilteredContents = ExitOnErr(filterCppOutput(Contents));
   std::vector<RCToken> Tokens =
@@ -669,9 +811,11 @@ void doRc(std::string Src, std::string Dest, RcOptions &Opts,
       ExitOnErr(Resource->visit(Visitor.get()));
   }
 
-  // STRINGTABLE resources come at the very end.
-  if (!Opts.IsDryRun)
+  // Synthesized FONTDIR and STRINGTABLE resources come at the end.
+  if (!Opts.IsDryRun) {
+    ExitOnErr(Visitor->dumpFontDir());
     ExitOnErr(Visitor->dumpAllStringTables());
+  }
 }
 
 void doCvtres(std::string Src, std::string Dest, std::string TargetTriple) {
@@ -746,12 +890,21 @@ void doCvtres(std::string Src, std::string Dest, std::string TargetTriple) {
 int llvm_rc_main(int Argc, char **Argv, const llvm::ToolContext &) {
   ExitOnErr.setBanner("llvm-rc: ");
 
-  char **DashDash = std::find_if(Argv + 1, Argv + Argc,
-                                 [](StringRef Str) { return Str == "--"; });
-  ArrayRef<const char *> ArgsArr = ArrayRef(Argv + 1, DashDash);
+  BumpPtrAllocator Alloc;
+  StringSaver Saver(Alloc);
+  SmallVector<const char *, 16> ExpandedArgs(Argv, Argv + Argc);
+  bool IsWindres = isWindres(Argv[0]).first;
+  cl::ExpandResponseFiles(Saver,
+                          IsWindres ? cl::TokenizeGNUCommandLine
+                                    : cl::TokenizeWindowsCommandLine,
+                          ExpandedArgs);
+
+  auto *DashDash = std::find_if(ExpandedArgs.begin() + 1, ExpandedArgs.end(),
+                                [](StringRef Str) { return Str == "--"; });
+  ArrayRef<const char *> ArgsArr(ExpandedArgs.begin() + 1, DashDash);
   ArrayRef<const char *> FileArgsArr;
-  if (DashDash != Argv + Argc)
-    FileArgsArr = ArrayRef(DashDash + 1, Argv + Argc);
+  if (DashDash != ExpandedArgs.end())
+    FileArgsArr = ArrayRef<const char *>(DashDash + 1, ExpandedArgs.end());
 
   RcOptions Opts = getOptions(Argv[0], ArgsArr, FileArgsArr);
 

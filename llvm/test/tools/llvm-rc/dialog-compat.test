@@ -1,0 +1,105 @@
+; Verify case-insensitive DIALOG/DIALOGEX control keywords, CONTROL with
+; unquoted predefined classes or integer ordinals, MENU <identifier>,
+; omitted control style before exstyle, and USERBUTTON.
+
+; RUN: rm -rf %t && split-file %s %t
+
+; RUN: llvm-rc -no-preprocess /FO %t/lowercase.res -- %t/lowercase.rc
+; RUN: llvm-readobj %t/lowercase.res | FileCheck %s --check-prefix=LOWER
+
+; Verify dwStyle values: ltext=0x50020000, PushButton=0x50010000,
+; edittext=0x50810000, control=0x50010000 (WS_CHILD|WS_VISIBLE|0x10000).
+; LOWER:      Resource type (int): DIALOG (ID 5)
+; LOWER-NEXT: Resource name (int): 100
+; LOWER:      0010: 32000000 00000000 00000250 00000000
+; LOWER:      0030: 65006C00 6C006F00 00000000 00000150
+; LOWER-NEXT: 0040: 00000000 01000F00 32000E00 0200FFFF
+; LOWER-NEXT: 0050: 80004F00 4B000000 00000000 00008150
+; LOWER-NEXT: 0060: 00000000 01001E00 32000E00 0300FFFF
+; LOWER-NEXT: 0070: 81000000 00000000 00000150 00000000
+; LOWER-NEXT: 0080: 01002D00 32000E00 0400FFFF 80004200
+
+; RUN: llvm-rc -no-preprocess /FO %t/classes.res -- %t/classes.rc
+; RUN: llvm-readobj %t/classes.res | FileCheck %s --check-prefix=CLASSES
+
+; Verify unquoted predefined classes and numeric ordinal encode as 0xFFFF + 0x0080..0x0085.
+; CLASSES:      Resource type (int): DIALOG (ID 5)
+; CLASSES-NEXT: Resource name (int): 100
+; CLASSES:      FFFF8000
+; CLASSES:      FFFF8100
+; CLASSES:      FFFF8200
+; CLASSES:      FFFF8300
+; CLASSES:      FFFF8400
+; CLASSES:      FFFF8500
+; CLASSES:      FFFF8000
+
+; RUN: llvm-rc -no-preprocess /FO %t/misc.res -- %t/misc.rc
+; RUN: llvm-readobj %t/misc.res | FileCheck %s --check-prefix=MISC
+
+; Resource 100: MENU IDR_MAINMENU -> UTF-16 "IDR_MAINMENU\0"
+; MISC:      Resource type (int): DIALOG (ID 5)
+; MISC-NEXT: Resource name (int): 100
+; MISC:      Data size: 48
+; MISC-NEXT: Data: (
+; MISC-NEXT:   0000: 00008880 00000000 00000000 00006400
+; MISC-NEXT:   0010: 32004900 44005200 5F004D00 41004900
+; MISC-NEXT:   0020: 4E004D00 45004E00 55000000 00000000
+; MISC-NEXT: )
+
+; Resource 101: LTEXT with omitted style before exstyle (style=0x50020000, exstyle=0x200)
+; MISC:      Resource type (int): DIALOG (ID 5)
+; MISC-NEXT: Resource name (int): 101
+; MISC:      Data size: 52
+; MISC-NEXT: Data: (
+; MISC-NEXT:   0000: 00008880 00000000 01000000 00006400
+; MISC-NEXT:   0010: 32000000 00000000 00000250 00020000
+; MISC-NEXT:   0020: 01000100 32000A00 0100FFFF 82004100
+; MISC-NEXT:   0030: 00000000
+; MISC-NEXT: )
+
+; Resource 102: USERBUTTON (style=0x50010008, class=0x80)
+; MISC:      Resource type (int): DIALOG (ID 5)
+; MISC-NEXT: Resource name (int): 102
+; MISC:      Data size: 52
+; MISC-NEXT: Data: (
+; MISC-NEXT:   0000: 00008880 00000000 01000000 00006400
+; MISC-NEXT:   0010: 32000000 00000000 08000150 00000000
+; MISC-NEXT:   0020: 01000100 32000E00 0100FFFF 80005500
+; MISC-NEXT:   0030: 00000000
+; MISC-NEXT: )
+
+;--- lowercase.rc
+100 DIALOG 0, 0, 100, 50
+BEGIN
+  ltext "Hello", 1, 1, 1, 50, 10
+  PushButton "OK", 2, 1, 15, 50, 14
+  edittext 3, 1, 30, 50, 14
+  control "Btn", 4, "button", 0x00010000, 1, 45, 50, 14
+END
+
+;--- classes.rc
+100 DIALOGEX 0, 0, 100, 100
+BEGIN
+  CONTROL "a", 1, BUTTON, 0, 0, 0, 10, 10
+  CONTROL "b", 2, EDIT, 0, 0, 0, 10, 10
+  CONTROL "c", 3, STATIC, 0, 0, 0, 10, 10
+  CONTROL "d", 4, LISTBOX, 0, 0, 0, 10, 10
+  CONTROL "e", 5, SCROLLBAR, 0, 0, 0, 10, 10
+  CONTROL "f", 6, COMBOBOX, 0, 0, 0, 10, 10
+  CONTROL "g", 7, 0x80, 0, 0, 0, 10, 10
+END
+
+;--- misc.rc
+100 DIALOG 0, 0, 100, 50
+MENU IDR_MAINMENU
+BEGIN END
+
+101 DIALOG 0, 0, 100, 50
+BEGIN
+  LTEXT "A", 1, 1, 1, 50, 10, , 0x200
+END
+
+102 DIALOG 0, 0, 100, 50
+BEGIN
+  USERBUTTON "U", 1, 1, 1, 50, 14
+END

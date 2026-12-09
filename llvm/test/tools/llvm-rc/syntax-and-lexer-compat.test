@@ -1,0 +1,110 @@
+; Verify integer suffixes (U/UL/LU/LL/ULL/LLU), quoted resource types/names,
+; digit-prefixed unquoted filenames, and #pragma code_page(...) inside included
+; .h files and inside resource blocks.
+
+; RUN: rm -rf %t && split-file %s %t
+; RUN: %python -c "import pathlib; pathlib.Path(r'%t/16x16.bin').write_bytes(b'\xDE\xAD\xBE\xEF')"
+; RUN: %python -c "import pathlib; pathlib.Path(r'%t/16.bin').write_bytes(b'\xCA\xFE')"
+; RUN: llvm-rc -no-preprocess /FO %t/test.res -- %t/test.rc
+; RUN: llvm-readobj %t/test.res | FileCheck %s
+
+; Suffixes: 10U=0A00, 20UL=14000000, 30lu=1E000000, 40LL=28000000, 50ULL=32000000, 60LLU=3C000000
+; CHECK:      Resource type (int): RCDATA (ID 10)
+; CHECK-NEXT: Resource name (int): 100
+; CHECK:      Data size: 22
+; CHECK-NEXT: Data: (
+; CHECK-NEXT:   0000: 0A001400 00001E00 00002800 00003200
+; CHECK-NEXT:   0010: 00003C00 0000
+; CHECK-NEXT: )
+
+; Quoted resource type and name preserve quotes and uppercase ASCII.
+; CHECK:      Resource type (string): "PNG"
+; CHECK-NEXT: Resource name (int): 101
+; CHECK:      Data size: 4
+; CHECK-NEXT: Data:: (01 00 02 00)
+; CHECK:      Resource type (string): "MYMIXEDTYPE"
+; CHECK-NEXT: Resource name (string): "MYMIXEDNAME"
+; CHECK:      Data size: 2
+; CHECK-NEXT: Data:: (03 00)
+
+; Digit-prefixed unquoted filenames
+; CHECK:      Resource type (int): RCDATA (ID 10)
+; CHECK-NEXT: Resource name (int): 102
+; CHECK:      Data size: 4
+; CHECK-NEXT: Data:: (DE AD BE EF)
+; CHECK:      Resource type (int): RCDATA (ID 10)
+; CHECK-NEXT: Resource name (int): 103
+; CHECK:      Data size: 2
+; CHECK-NEXT: Data:: (CA FE)
+
+; #pragma code_page(65001) inside DIALOG block -> "café" = 6300 6100 6600 E900
+; CHECK:      Resource type (int): DIALOG (ID 5)
+; CHECK-NEXT: Resource name (int): 104
+; CHECK:      0020: {{.*}} 82006300
+; CHECK-NEXT: 0030: 61006600 E9000000 0000
+
+; #pragma code_page(65001) inside MENU block -> "café"
+; CHECK:      Resource type (int): MENU (ID 4)
+; CHECK-NEXT: Resource name (int): 105
+; CHECK:      0000: 00000000 80000100 63006100 6600E900
+; CHECK-NEXT: 0010: 0000
+
+; #pragma code_page(65001) inside VERSIONINFO block -> "café"
+; CHECK:      Resource type (int): VERSIONINFO (ID 16)
+; CHECK-NEXT: Resource name (int): 106
+; CHECK:      00A0: 00000000 63006100 6600E900 0000
+
+; #pragma code_page(65001) inside included .h header (line marker) + inside STRINGTABLE
+; CHECK:      Resource type (int): STRINGTABLE (ID 6)
+; CHECK-NEXT: Resource name (int): 1
+; CHECK:      0000: 00000400 63006100 6600E900 04006300
+; CHECK-NEXT: 0010: 61006600 E9000000
+
+;--- test.rc
+100 RCDATA BEGIN 10U, 20UL, 30lu, 40LL, 50ULL, 60LLU END
+101 "PNG" BEGIN 1, 2 END
+"MyMixedName" "MyMixedType" BEGIN 3 END
+102 RCDATA 16x16.bin
+103 RCDATA 16.bin
+
+104 DIALOG 0, 0, 100, 50
+BEGIN
+#pragma code_page(65001)
+  LTEXT "café", 1, 1, 1, 50, 10
+END
+#pragma code_page(default)
+
+105 MENU
+BEGIN
+#pragma code_page(65001)
+  MENUITEM "café", 1
+END
+#pragma code_page(default)
+
+106 VERSIONINFO
+BEGIN
+#pragma code_page(65001)
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "A", "café"
+    END
+  END
+END
+#pragma code_page(default)
+
+STRINGTABLE
+BEGIN
+#pragma code_page(65001)
+  1 "café"
+END
+#pragma code_page(default)
+
+# 1 "cp.h" 1
+#pragma code_page(65001)
+# 2 "test.rc" 2
+STRINGTABLE
+BEGIN
+  2 "café"
+END

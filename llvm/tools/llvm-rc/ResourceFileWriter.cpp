@@ -11,6 +11,7 @@
 //===---------------------------------------------------------------------===//
 
 #include "ResourceFileWriter.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Object/WindowsResource.h"
 #include "llvm/Support/ConvertUTF.h"
@@ -21,6 +22,11 @@
 #include "llvm/Support/Process.h"
 #include "llvm/Support/raw_ostream.h"
 
+#ifdef _WIN32
+#include "llvm/Support/Windows/WindowsSupport.h"
+#endif
+
+#include <algorithm>
 #include <limits>
 
 using namespace llvm::support;
@@ -66,12 +72,6 @@ static Error checkNumberFits(uint32_t Number, const Twine &FieldName) {
   return checkNumberFits(Number, sizeof(FitType) * 8, FieldName);
 }
 
-static Error checkRCInt(RCInt Number, const Twine &FieldName) {
-  if (Number.isLong())
-    return Error::success();
-  return checkNumberFits<uint16_t>(Number, FieldName);
-}
-
 static Error checkIntOrString(IntOrString Value, const Twine &FieldName) {
   if (!Value.isInt())
     return Error::success();
@@ -105,6 +105,124 @@ static UTF16 cp1252ToUnicode(unsigned char C) {
   return C;
 }
 
+static std::optional<uint8_t> unicodeToCp1252(UTF16 Ch) {
+  if (Ch < 0x80 || (Ch >= 0xA0 && Ch <= 0xFF))
+    return static_cast<uint8_t>(Ch);
+  for (unsigned C = 0x80; C <= 0x9F; ++C) {
+    if (cp1252ToUnicode(static_cast<unsigned char>(C)) == Ch)
+      return static_cast<uint8_t>(C);
+  }
+  return std::nullopt;
+}
+
+static Error decodeCodePageToUTF16(StringRef Str, int CodePage,
+                                   SmallVectorImpl<UTF16> &Chars) {
+  if (CodePage == CpUtf8) {
+    convertUTF8ToUTF16String(Str, Chars);
+    return Error::success();
+  }
+  if (CodePage == CpWin1252) {
+    for (char C : Str)
+      Chars.push_back(cp1252ToUnicode(static_cast<unsigned char>(C)));
+    return Error::success();
+  }
+  bool AllAscii = all_of(
+      Str, [](char C) { return static_cast<unsigned char>(C) <= 0x7F; });
+  if (AllAscii) {
+    for (char C : Str)
+      Chars.push_back(static_cast<unsigned char>(C));
+    return Error::success();
+  }
+#ifdef _WIN32
+  if (CodePage != CpAcp) {
+    int WideLen = ::MultiByteToWideChar(static_cast<UINT>(CodePage), 0,
+                                        Str.data(), static_cast<int>(Str.size()),
+                                        nullptr, 0);
+    if (WideLen > 0) {
+      SmallVector<wchar_t, 128> Wide(WideLen);
+      int Written = ::MultiByteToWideChar(
+          static_cast<UINT>(CodePage), 0, Str.data(),
+          static_cast<int>(Str.size()), Wide.data(), WideLen);
+      if (Written == WideLen) {
+        static_assert(sizeof(wchar_t) == sizeof(UTF16),
+                      "Expected 16-bit wchar_t on Windows");
+        for (wchar_t WC : Wide)
+          Chars.push_back(static_cast<UTF16>(WC));
+        return Error::success();
+      }
+    }
+  }
+#endif
+  for (char C : Str) {
+    if (static_cast<unsigned char>(C) > 0x7F)
+      return createError("Non-ASCII 8-bit codepoint (" + Twine(C) +
+                         ") can't be interpreted in the current codepage");
+    Chars.push_back(static_cast<unsigned char>(C));
+  }
+  return Error::success();
+}
+
+static Error encodeUTF16ToCodePage(ArrayRef<UTF16> Wide, int CodePage,
+                                   StringRef Context,
+                                   SmallVectorImpl<uint8_t> &Out) {
+  if (Wide.empty())
+    return Error::success();
+  if (CodePage == CpUtf8) {
+    Out.resize(Wide.size() * UNI_MAX_UTF8_BYTES_PER_CODE_POINT);
+    const UTF16 *Src = Wide.data();
+    const UTF16 *SrcEnd = Wide.data() + Wide.size();
+    UTF8 *Dst = Out.data();
+    UTF8 *DstEnd = Out.data() + Out.size();
+    ConversionResult CR =
+        ConvertUTF16toUTF8(&Src, SrcEnd, &Dst, DstEnd, lenientConversion);
+    if (CR != conversionOK)
+      return createError("Failed to encode UTF-8 narrow string in " + Context);
+    Out.resize(static_cast<size_t>(Dst - Out.data()));
+    return Error::success();
+  }
+  if (CodePage == CpWin1252 || CodePage == CpAcp) {
+    Out.reserve(Wide.size());
+    for (UTF16 Ch : Wide) {
+      std::optional<uint8_t> Byte = unicodeToCp1252(Ch);
+      if (!Byte)
+        return createError("Character in narrow string in " + Context + " (" +
+                               Twine(Ch) + ") does not fit in 8 bits.",
+                           std::errc::value_too_large);
+      Out.push_back(*Byte);
+    }
+    return Error::success();
+  }
+  if (all_of(Wide, [](UTF16 Ch) { return Ch <= 0x7F; })) {
+    Out.reserve(Wide.size());
+    for (UTF16 Ch : Wide)
+      Out.push_back(static_cast<uint8_t>(Ch));
+    return Error::success();
+  }
+#ifdef _WIN32
+  int ByteLen = ::WideCharToMultiByte(
+      static_cast<UINT>(CodePage), 0,
+      reinterpret_cast<const wchar_t *>(Wide.data()),
+      static_cast<int>(Wide.size()), nullptr, 0, nullptr, nullptr);
+  if (ByteLen > 0) {
+    Out.resize(ByteLen);
+    int Written = ::WideCharToMultiByte(
+        static_cast<UINT>(CodePage), 0,
+        reinterpret_cast<const wchar_t *>(Wide.data()),
+        static_cast<int>(Wide.size()), reinterpret_cast<char *>(Out.data()),
+        ByteLen, nullptr, nullptr);
+    if (Written == ByteLen)
+      return Error::success();
+    Out.clear();
+  }
+#endif
+  for (UTF16 Ch : Wide) {
+    RETURN_IF_ERROR(checkNumberFits<uint8_t>(
+        Ch, Twine("Character in narrow string in ") + Context));
+    Out.push_back(static_cast<uint8_t>(Ch));
+  }
+  return Error::success();
+}
+
 // Describes a way to handle '\0' characters when processing the string.
 // rc.exe tool sometimes behaves in a weird way in postprocessing.
 // If the string to be output is equivalent to a C-string (e.g. in MENU
@@ -134,20 +252,7 @@ static Error processString(StringRef Str, NullHandlingMethod NullHandler,
   SmallVector<UTF16, 128> Chars;
 
   // Convert the input bytes according to the chosen codepage.
-  if (CodePage == CpUtf8) {
-    convertUTF8ToUTF16String(Str, Chars);
-  } else if (CodePage == CpWin1252) {
-    for (char C : Str)
-      Chars.push_back(cp1252ToUnicode((unsigned char)C));
-  } else {
-    // For other, unknown codepages, only allow plain ASCII input.
-    for (char C : Str) {
-      if ((unsigned char)C > 0x7F)
-        return createError("Non-ASCII 8-bit codepoint (" + Twine(C) +
-                           ") can't be interpreted in the current codepage");
-      Chars.push_back((unsigned char)C);
-    }
-  }
+  RETURN_IF_ERROR(decodeCodePageToUTF16(Str, CodePage, Chars));
 
   if (!IsString) {
     // It's an identifier if it's not a string. Make all characters uppercase.
@@ -161,17 +266,7 @@ static Error processString(StringRef Str, NullHandlingMethod NullHandler,
   Result.reserve(Chars.size());
   size_t Pos = 0;
 
-  auto AddRes = [&Result, NullHandler, IsLongString](UTF16 Char) -> Error {
-    if (!IsLongString) {
-      if (NullHandler == NullHandlingMethod::UserResource) {
-        // Narrow strings in user-defined resources are *not* output in
-        // UTF-16 format.
-        if (Char > 0xFF)
-          return createError("Non-8-bit codepoint (" + Twine(Char) +
-                             ") can't occur in a user-defined narrow string");
-      }
-    }
-
+  auto AddRes = [&Result](UTF16 Char) -> Error {
     Result.push_back(Char);
     return Error::success();
   };
@@ -187,13 +282,21 @@ static Error processString(StringRef Str, NullHandlingMethod NullHandler,
       if (EscapeCodePage == CpUtf8 && Char > 0x7F) {
         Char = UNI_REPLACEMENT_CHAR;
       } else if (EscapeCodePage == CpWin1252) {
-        Char = cp1252ToUnicode(Char);
-      } else if (EscapeCodePage != CpUtf8) {
-        // Unknown/unsupported codepage, only allow ASCII input.
-        if (Char > 0x7F)
-          return createError("Non-ASCII 8-bit codepoint (" + Twine(Char) +
-                             ") can't "
-                             "occur in a non-Unicode string");
+        Char = cp1252ToUnicode(static_cast<unsigned char>(Char));
+      } else if (EscapeCodePage != CpUtf8 && Char > 0x7F) {
+#ifdef _WIN32
+        if (EscapeCodePage != CpAcp) {
+          char Byte = static_cast<char>(Char);
+          wchar_t WCh = 0;
+          if (::MultiByteToWideChar(static_cast<UINT>(EscapeCodePage), 0, &Byte,
+                                    1, &WCh, 1) == 1) {
+            return AddRes(static_cast<UTF16>(WCh));
+          }
+        }
+#endif
+        return createError("Non-ASCII 8-bit codepoint (" + Twine(Char) +
+                           ") can't "
+                           "occur in a non-Unicode string");
       }
     }
 
@@ -214,6 +317,13 @@ static Error processString(StringRef Str, NullHandlingMethod NullHandler,
     }
 
     if (CurChar == '\\') {
+      if (Pos == Chars.size()) {
+        // A trailing backslash emits a literal '\' in narrow strings and is
+        // consumed in wide strings, matching rc.exe.
+        if (!IsLongString)
+          RETURN_IF_ERROR(AddRes('\\'));
+        break;
+      }
       UTF16 TypeChar = Chars[Pos];
       ++Pos;
 
@@ -364,7 +474,21 @@ Error ResourceFileWriter::writeCString(StringRef Str, bool WriteTerminator) {
 }
 
 Error ResourceFileWriter::writeIdentifier(const IntOrString &Ident) {
-  return writeIntOrString(Ident);
+  if (Ident.isInt())
+    return writeIntOrString(Ident);
+  // Resource names and types are written as uppercased UTF-16 strings with
+  // any surrounding quotes preserved, matching rc.exe.
+  SmallVector<UTF16, 128> Chars;
+  RETURN_IF_ERROR(
+      decodeCodePageToUTF16(Ident.getString(), ActiveCodePage, Chars));
+  for (UTF16 &Ch : Chars) {
+    if (Ch <= 0x7F)
+      Ch = toupper(Ch);
+  }
+  for (UTF16 Ch : Chars)
+    writeInt<uint16_t>(Ch);
+  writeInt<uint16_t>(0);
+  return Error::success();
 }
 
 Error ResourceFileWriter::writeIntOrString(const IntOrString &Value) {
@@ -383,11 +507,27 @@ void ResourceFileWriter::writeRCInt(RCInt Value) {
     writeInt<uint16_t>(Value);
 }
 
-Error ResourceFileWriter::writeDataElements(ArrayRef<IntOrString> Data,
-                                            StringRef Context) {
-  for (const auto &Elem : Data) {
+Error ResourceFileWriter::applyCodePageChanges(
+    const CodePageChangeList &Changes, size_t &NextIdx, size_t TargetItem) {
+  while (NextIdx < Changes.size() && Changes[NextIdx].first <= TargetItem) {
+    CodePageResource CP(Changes[NextIdx++].second);
+    RETURN_IF_ERROR(visitCodePageStmt(&CP));
+  }
+  return Error::success();
+}
+
+Error ResourceFileWriter::writeDataElements(
+    ArrayRef<IntOrString> Data, StringRef Context,
+    const CodePageChangeList *CodePageChanges) {
+  size_t CpIdx = 0;
+  for (size_t I = 0; I < Data.size(); ++I) {
+    if (CodePageChanges)
+      RETURN_IF_ERROR(applyCodePageChanges(*CodePageChanges, CpIdx, I));
+
+    const auto &Elem = Data[I];
     if (Elem.isInt()) {
-      RETURN_IF_ERROR(checkRCInt(Elem.getInt(), Twine("Number in ") + Context));
+      // rc.exe truncates non-long integer literals in RCDATA/user data to 16
+      // bits.
       writeRCInt(Elem.getInt());
       continue;
     }
@@ -398,17 +538,21 @@ Error ResourceFileWriter::writeDataElements(ArrayRef<IntOrString> Data,
         Elem.getString(), NullHandlingMethod::UserResource, IsLongString,
         ProcessedString, ActiveCodePage, Params.EscapeCodePage));
 
-    for (auto Ch : ProcessedString) {
-      if (IsLongString) {
+    if (IsLongString) {
+      for (auto Ch : ProcessedString)
         writeInt(Ch);
-        continue;
-      }
-
-      RETURN_IF_ERROR(checkNumberFits<uint8_t>(
-          Ch, Twine("Character in narrow string in ") + Context));
-      writeInt<uint8_t>(Ch);
+      continue;
     }
+
+    SmallVector<uint8_t, 128> Encoded;
+    int OutputCodePage =
+        (ActiveCodePage == CpAcp) ? Params.EscapeCodePage : ActiveCodePage;
+    RETURN_IF_ERROR(
+        encodeUTF16ToCodePage(ProcessedString, OutputCodePage, Context, Encoded));
+    writeObject(ArrayRef<uint8_t>(Encoded));
   }
+  if (CodePageChanges)
+    RETURN_IF_ERROR(applyCodePageChanges(*CodePageChanges, CpIdx, Data.size()));
 
   return Error::success();
 }
@@ -481,6 +625,14 @@ Error ResourceFileWriter::visitHTMLResource(const RCResource *Res) {
   return writeResource(Res, &ResourceFileWriter::writeHTMLBody);
 }
 
+Error ResourceFileWriter::visitFontResource(const RCResource *Res) {
+  return writeResource(Res, &ResourceFileWriter::writeFontBody);
+}
+
+Error ResourceFileWriter::visitToolbarResource(const RCResource *Res) {
+  return writeResource(Res, &ResourceFileWriter::writeToolbarBody);
+}
+
 Error ResourceFileWriter::visitMenuResource(const RCResource *Res) {
   return writeResource(Res, &ResourceFileWriter::writeMenuBody);
 }
@@ -495,7 +647,10 @@ Error ResourceFileWriter::visitStringTableResource(const RCResource *Base) {
   ContextKeeper RAII(this);
   RETURN_IF_ERROR(Res->applyStmts(this));
 
-  for (auto &String : Res->Table) {
+  size_t CpIdx = 0;
+  for (size_t I = 0; I < Res->Table.size(); ++I) {
+    RETURN_IF_ERROR(applyCodePageChanges(Res->CodePageChanges, CpIdx, I));
+    const auto &String = Res->Table[I];
     RETURN_IF_ERROR(checkNumberFits<uint16_t>(String.first, "String ID"));
     uint16_t BundleID = String.first >> 4;
     StringTableInfo::BundleKey Key(BundleID, ObjectData.LanguageInfo);
@@ -514,6 +669,8 @@ Error ResourceFileWriter::visitStringTableResource(const RCResource *Base) {
     RETURN_IF_ERROR(
         insertStringIntoBundle(Iter->second, String.first, String.second));
   }
+  RETURN_IF_ERROR(
+      applyCodePageChanges(Res->CodePageChanges, CpIdx, Res->Table.size()));
 
   return Error::success();
 }
@@ -723,12 +880,14 @@ Error ResourceFileWriter::writeSingleAccelerator(
 
 Error ResourceFileWriter::writeAcceleratorsBody(const RCResource *Base) {
   auto *Res = cast<AcceleratorsResource>(Base);
-  size_t AcceleratorId = 0;
-  for (auto &Acc : Res->Accelerators) {
-    ++AcceleratorId;
-    RETURN_IF_ERROR(
-        writeSingleAccelerator(Acc, AcceleratorId == Res->Accelerators.size()));
+  size_t CpIdx = 0;
+  for (size_t I = 0; I < Res->Accelerators.size(); ++I) {
+    RETURN_IF_ERROR(applyCodePageChanges(Res->CodePageChanges, CpIdx, I));
+    RETURN_IF_ERROR(writeSingleAccelerator(
+        Res->Accelerators[I], I + 1 == Res->Accelerators.size()));
   }
+  RETURN_IF_ERROR(applyCodePageChanges(Res->CodePageChanges, CpIdx,
+                                       Res->Accelerators.size()));
   return Error::success();
 }
 
@@ -1038,7 +1197,7 @@ Error ResourceFileWriter::writeSingleDialogControl(const Control &Ctl,
   // Each control should be aligned to DWORD.
   padStream(sizeof(uint32_t));
 
-  auto TypeInfo = Control::SupportedCtls.lookup(Ctl.Type);
+  auto TypeInfo = Control::SupportedCtls.lookup(Ctl.Type.upper());
   IntWithNotMask CtlStyle(TypeInfo.Style);
   CtlStyle |= Ctl.Style.value_or(RCInt(0));
   uint32_t CtlExtStyle = Ctl.ExtStyle.value_or(0);
@@ -1090,6 +1249,7 @@ Error ResourceFileWriter::writeSingleDialogControl(const Control &Ctl,
             getPredefinedControlClassOrdinal(Class.getString()))
       Class = IntOrString(*ClassOrdinal);
   }
+  RETURN_IF_ERROR(checkIntOrString(Class, "Control class ID"));
   RETURN_IF_ERROR(writeIntOrString(Class));
 
   // Element caption/reference ID. ID is preceded by 0xFFFF.
@@ -1099,11 +1259,11 @@ Error ResourceFileWriter::writeSingleDialogControl(const Control &Ctl,
   // The creation data is prefixed by its size in bytes.
   uint64_t DataSizeLoc = writeInt<uint16_t>(0);
   uint64_t DataLoc = tell();
-  if (!Ctl.CreationData.empty()) {
+  if (!Ctl.CreationData.empty() || !Ctl.CreationDataCodePageChanges.empty()) {
     if (!IsExtended)
       return createError("Control creation data is only supported in DIALOGEX");
-    RETURN_IF_ERROR(
-        writeDataElements(Ctl.CreationData, "control creation data"));
+    RETURN_IF_ERROR(writeDataElements(Ctl.CreationData, "control creation data",
+                                      &Ctl.CreationDataCodePageChanges));
   }
   uint64_t DataSize = tell() - DataLoc;
   if (DataSize > std::numeric_limits<uint16_t>::max())
@@ -1215,9 +1375,15 @@ Error ResourceFileWriter::writeDialogBody(const RCResource *Base) {
                       std::move(Err));
   };
 
-  for (auto &Ctl : Res->Controls)
+  size_t CpIdx = 0;
+  for (size_t I = 0; I < Res->Controls.size(); ++I) {
+    RETURN_IF_ERROR(applyCodePageChanges(Res->CodePageChanges, CpIdx, I));
+    const auto &Ctl = Res->Controls[I];
     RETURN_IF_ERROR(
         handleCtlError(writeSingleDialogControl(Ctl, Res->IsExtended), Ctl));
+  }
+  RETURN_IF_ERROR(
+      applyCodePageChanges(Res->CodePageChanges, CpIdx, Res->Controls.size()));
 
   return Error::success();
 }
@@ -1226,6 +1392,115 @@ Error ResourceFileWriter::writeDialogBody(const RCResource *Base) {
 
 Error ResourceFileWriter::writeHTMLBody(const RCResource *Base) {
   return appendFile(cast<HTMLResource>(Base)->HTMLLoc);
+}
+
+// --- FontResource & FONTDIR helpers. --- //
+
+class FontDirResource : public RCResource {
+public:
+  FontDirResource() : RCResource(MfPreload | MfMoveable) {
+    setName(StringRef("FONTDIR"));
+  }
+  IntOrString getResourceType() const override { return RkFontDir; }
+  Twine getResourceTypeName() const override { return "FONTDIR"; }
+};
+
+Error ResourceFileWriter::writeFontBody(const RCResource *Base) {
+  auto *Res = cast<FontResource>(Base);
+  StringRef Filename = Res->FontLoc;
+  bool IsLong;
+  stripQuotes(Filename, IsLong);
+
+  auto File = loadFile(Filename);
+  if (!File)
+    return File.takeError();
+
+  StringRef Buffer = (*File)->getBuffer();
+  *FS << Buffer;
+
+  uint16_t Ordinal =
+      Res->ResName.isInt() ? static_cast<uint16_t>(Res->ResName.getInt()) : 0;
+  FontDirEntry Entry;
+  Entry.Ordinal = Ordinal;
+  Entry.Data.assign(Buffer.bytes_begin(), Buffer.bytes_end());
+  Entry.DeclTimeInfo = ObjectData;
+  FontDirEntries.push_back(std::move(Entry));
+  return Error::success();
+}
+
+Error ResourceFileWriter::writeFontDirBody(const RCResource *) {
+  RETURN_IF_ERROR(
+      checkNumberFits<uint16_t>(FontDirEntries.size(), "FONTDIR font count"));
+  writeInt<uint16_t>(static_cast<uint16_t>(FontDirEntries.size()));
+
+  // Win3.0 FNT header size in FONTDIRENTRY (148 bytes), followed by
+  // NUL-terminated szDeviceName and szFaceName strings.
+  constexpr size_t FntHeaderSize = 148;
+  constexpr size_t DfDeviceOffset = 101;
+  constexpr size_t DfFaceOffset = 105;
+
+  auto WriteFntStringAt = [&](ArrayRef<uint8_t> Data, size_t OffsetFieldPos) {
+    if (Data.size() >= OffsetFieldPos + 4) {
+      uint32_t StrOffset = endian::read32le(Data.data() + OffsetFieldPos);
+      if (StrOffset > 0 && StrOffset < Data.size()) {
+        size_t Pos = StrOffset;
+        while (Pos < Data.size() && Data[Pos] != 0)
+          writeInt<uint8_t>(Data[Pos++]);
+        writeInt<uint8_t>(0);
+        return;
+      }
+    }
+    writeInt<uint8_t>(0);
+  };
+
+  for (const auto &Entry : FontDirEntries) {
+    writeInt<uint16_t>(Entry.Ordinal);
+    size_t CopyLen = std::min(FntHeaderSize, Entry.Data.size());
+    if (CopyLen > 0)
+      writeObject(ArrayRef<uint8_t>(Entry.Data.data(), CopyLen));
+    for (size_t I = CopyLen; I < FntHeaderSize; ++I)
+      writeInt<uint8_t>(0);
+    WriteFntStringAt(Entry.Data, DfDeviceOffset);
+    WriteFntStringAt(Entry.Data, DfFaceOffset);
+  }
+  return Error::success();
+}
+
+Error ResourceFileWriter::dumpFontDir() {
+  if (FontDirEntries.empty())
+    return Error::success();
+  ContextKeeper RAII(this);
+  ObjectData = FontDirEntries.front().DeclTimeInfo;
+  FontDirResource Res;
+  return writeResource(&Res, &ResourceFileWriter::writeFontDirBody);
+}
+
+// --- ToolbarResource helpers. --- //
+
+Error ResourceFileWriter::writeToolbarBody(const RCResource *Base) {
+  auto *Res = cast<ToolbarResource>(Base);
+  RETURN_IF_ERROR(
+      checkNumberFits<uint16_t>(Res->Width, "TOOLBAR button width"));
+  RETURN_IF_ERROR(
+      checkNumberFits<uint16_t>(Res->Height, "TOOLBAR button height"));
+  RETURN_IF_ERROR(
+      checkNumberFits<uint16_t>(Res->Items.size(), "TOOLBAR item count"));
+
+  writeInt<uint16_t>(1); // wVersion
+  writeInt<uint16_t>(static_cast<uint16_t>(Res->Width));
+  writeInt<uint16_t>(static_cast<uint16_t>(Res->Height));
+  writeInt<uint16_t>(static_cast<uint16_t>(Res->Items.size()));
+
+  size_t CpIdx = 0;
+  for (size_t I = 0; I < Res->Items.size(); ++I) {
+    RETURN_IF_ERROR(applyCodePageChanges(Res->CodePageChanges, CpIdx, I));
+    RETURN_IF_ERROR(
+        checkNumberFits<uint16_t>(Res->Items[I], "TOOLBAR button ID"));
+    writeInt<uint16_t>(static_cast<uint16_t>(Res->Items[I]));
+  }
+  RETURN_IF_ERROR(
+      applyCodePageChanges(Res->CodePageChanges, CpIdx, Res->Items.size()));
+  return Error::success();
 }
 
 // --- MenuResource helpers. --- //
@@ -1273,6 +1548,7 @@ Error ResourceFileWriter::writeMenuExDefinition(
     writeInt<uint16_t>(Flags);
     padStream(sizeof(uint16_t));
     RETURN_IF_ERROR(writeCString(MenuItemPtr->Name));
+    padStream(sizeof(uint32_t));
     return Error::success();
   }
 
@@ -1283,35 +1559,46 @@ Error ResourceFileWriter::writeMenuExDefinition(
   writeInt<uint16_t>(Flags);
   padStream(sizeof(uint16_t));
   RETURN_IF_ERROR(writeCString(PopupPtr->Name));
+  padStream(sizeof(uint32_t));
   writeInt<uint32_t>(PopupPtr->HelpId);
   return writeMenuExDefinitionList(PopupPtr->SubItems);
 }
 
 Error ResourceFileWriter::writeMenuDefinitionList(
     const MenuDefinitionList &List) {
-  for (auto &Def : List.Definitions) {
+  size_t CpIdx = 0;
+  for (size_t I = 0; I < List.Definitions.size(); ++I) {
+    RETURN_IF_ERROR(applyCodePageChanges(List.CodePageChanges, CpIdx, I));
+    const auto &Def = List.Definitions[I];
     uint16_t Flags = Def->getResFlags();
     // Last element receives an additional 0x80 flag.
     const uint16_t LastElementFlag = 0x0080;
-    if (&Def == &List.Definitions.back())
+    if (I + 1 == List.Definitions.size())
       Flags |= LastElementFlag;
 
     RETURN_IF_ERROR(writeMenuDefinition(Def, Flags));
   }
+  RETURN_IF_ERROR(applyCodePageChanges(List.CodePageChanges, CpIdx,
+                                       List.Definitions.size()));
   return Error::success();
 }
 
 Error ResourceFileWriter::writeMenuExDefinitionList(
     const MenuDefinitionList &List) {
-  for (auto &Def : List.Definitions) {
+  size_t CpIdx = 0;
+  for (size_t I = 0; I < List.Definitions.size(); ++I) {
+    RETURN_IF_ERROR(applyCodePageChanges(List.CodePageChanges, CpIdx, I));
+    const auto &Def = List.Definitions[I];
     uint16_t Flags = Def->getResFlags();
     // Last element receives an additional 0x80 flag.
     const uint16_t LastElementFlag = 0x0080;
-    if (&Def == &List.Definitions.back())
+    if (I + 1 == List.Definitions.size())
       Flags |= LastElementFlag;
 
     RETURN_IF_ERROR(writeMenuExDefinition(Def, Flags));
   }
+  RETURN_IF_ERROR(applyCodePageChanges(List.CodePageChanges, CpIdx,
+                                       List.Definitions.size()));
   return Error::success();
 }
 
@@ -1378,10 +1665,20 @@ Error ResourceFileWriter::writeStringTableBundleBody(const RCResource *Base) {
     if (Res->Bundle.Data[ID]) {
       bool IsLongString;
       for (StringRef S : Res->Bundle.Data[ID]->Strings)
-        RETURN_IF_ERROR(processString(S, NullHandlingMethod::CutAtDoubleNull,
+        RETURN_IF_ERROR(processString(S, NullHandlingMethod::UserResource,
                                       IsLongString, Data,
                                       Res->Bundle.Data[ID]->CodePage,
                                       Params.EscapeCodePage));
+      // Apply CutAtDoubleNull after concatenating adjacent string literals,
+      // matching rc.exe.
+      for (size_t Pos = 0; Pos + 1 < Data.size(); ++Pos) {
+        if (Data[Pos] == '\0' && Data[Pos + 1] == '\0') {
+          Data.resize(Pos);
+          break;
+        }
+      }
+      if (!Data.empty() && Data.back() == '\0')
+        Data.pop_back();
       if (AppendNull)
         Data.push_back('\0');
     }
@@ -1419,7 +1716,8 @@ Error ResourceFileWriter::writeUserDefinedBody(const RCResource *Base) {
   if (Res->IsFileResource)
     return appendFile(Res->FileLoc);
 
-  return writeDataElements(Res->Contents, "user-defined resource");
+  return writeDataElements(Res->Contents, "user-defined resource",
+                           &Res->CodePageChanges);
 }
 
 // --- VersionInfoResourceResource helpers. --- //
@@ -1438,8 +1736,10 @@ Error ResourceFileWriter::writeVersionInfoBlock(const VersionInfoBlock &Blk) {
     padStream(sizeof(uint32_t));
   }
 
-  for (const std::unique_ptr<VersionInfoStmt> &Item : Blk.Stmts) {
-    VersionInfoStmt *ItemPtr = Item.get();
+  size_t CpIdx = 0;
+  for (size_t I = 0; I < Blk.Stmts.size(); ++I) {
+    RETURN_IF_ERROR(applyCodePageChanges(Blk.CodePageChanges, CpIdx, I));
+    VersionInfoStmt *ItemPtr = Blk.Stmts[I].get();
 
     if (auto *BlockPtr = dyn_cast<VersionInfoBlock>(ItemPtr)) {
       RETURN_IF_ERROR(writeVersionInfoBlock(*BlockPtr));
@@ -1449,6 +1749,8 @@ Error ResourceFileWriter::writeVersionInfoBlock(const VersionInfoBlock &Blk) {
     auto *ValuePtr = cast<VersionInfoValue>(ItemPtr);
     RETURN_IF_ERROR(writeVersionInfoValue(*ValuePtr));
   }
+  RETURN_IF_ERROR(
+      applyCodePageChanges(Blk.CodePageChanges, CpIdx, Blk.Stmts.size()));
 
   if (OutputHeader) {
     uint64_t CurLoc = tell();
@@ -1469,10 +1771,10 @@ Error ResourceFileWriter::writeVersionInfoValue(const VersionInfoValue &Val) {
   // number of bytes taken by these integers.
   //
   // If strings are to be written: characters are always WORDs.
-  // Moreover, '\0' character is written after the last string, and between
-  // every two strings separated by comma (if strings are not comma-separated,
-  // they're simply concatenated). ValueLength is equal to the number of WORDs
-  // written (that is, half of the bytes written).
+  // Adjacent strings without a separating comma are concatenated; comma-
+  // separated string groups are each NUL-terminated. Empty string groups
+  // ("" or "\0") are omitted completely (wValueLength = 0), matching rc.exe.
+  // ValueLength is equal to the number of WORDs written (half of the bytes).
   //
   // Ref: msdn.microsoft.com/en-us/library/windows/desktop/ms646994.aspx
   bool HasStrings = false, HasInts = false;
@@ -1492,18 +1794,32 @@ Error ResourceFileWriter::writeVersionInfoValue(const VersionInfoValue &Val) {
   padStream(sizeof(uint32_t));
 
   auto DataLoc = tell();
-  for (size_t Id = 0; Id < Val.Values.size(); ++Id) {
-    auto &Item = Val.Values[Id];
-    if (Item.isInt()) {
-      auto Value = Item.getInt();
-      RETURN_IF_ERROR(checkRCInt(Value, "VERSIONINFO integer value"));
-      writeRCInt(Value);
-      continue;
+  if (HasInts) {
+    for (const auto &Item : Val.Values) {
+      // rc.exe truncates non-long integer values in VERSIONINFO to 16 bits.
+      writeRCInt(Item.getInt());
     }
-
-    bool WriteTerminator =
-        Id == Val.Values.size() - 1 || Val.HasPrecedingComma[Id + 1];
-    RETURN_IF_ERROR(writeCString(Item.getString(), WriteTerminator));
+  } else {
+    SmallVector<UTF16, 128> Group;
+    auto FlushGroup = [&]() {
+      if (Group.empty())
+        return;
+      for (UTF16 Ch : Group)
+        writeInt<uint16_t>(Ch);
+      writeInt<uint16_t>(0);
+      Group.clear();
+    };
+    for (size_t Id = 0; Id < Val.Values.size(); ++Id) {
+      if (Id > 0 && Val.HasPrecedingComma[Id])
+        FlushGroup();
+      SmallVector<UTF16, 128> Processed;
+      bool IsLongString;
+      RETURN_IF_ERROR(processString(
+          Val.Values[Id].getString(), NullHandlingMethod::CutAtNull,
+          IsLongString, Processed, ActiveCodePage, Params.EscapeCodePage));
+      Group.append(Processed.begin(), Processed.end());
+    }
+    FlushGroup();
   }
 
   auto CurLoc = tell();
@@ -1519,6 +1835,10 @@ Error ResourceFileWriter::writeVersionInfoValue(const VersionInfoValue &Val) {
 
 Error ResourceFileWriter::writeVersionInfoBody(const RCResource *Base) {
   auto *Res = cast<VersionInfoResource>(Base);
+
+  size_t HeaderCpIdx = 0;
+  RETURN_IF_ERROR(
+      applyCodePageChanges(Res->HeaderCodePageChanges, HeaderCpIdx, 0));
 
   const auto &FixedData = Res->FixedData;
 

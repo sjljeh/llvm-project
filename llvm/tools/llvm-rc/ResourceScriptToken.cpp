@@ -12,6 +12,7 @@
 //===---------------------------------------------------------------------===//
 
 #include "ResourceScriptToken.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -24,21 +25,77 @@ using namespace llvm;
 
 using Kind = RCToken::Kind;
 
+// Strip standard C/RC integer suffixes (U, L, UL, LU, LL, ULL, LLU,
+// case-insensitive) and report whether the literal is marked long.
+static StringRef stripIntSuffix(StringRef Representation, bool &IsLong) {
+  IsLong = false;
+  if (Representation.size() >= 3) {
+    StringRef Tail3 = Representation.take_back(3);
+    if (Tail3.equals_insensitive("ull") || Tail3.equals_insensitive("llu")) {
+      IsLong = true;
+      return Representation.drop_back(3);
+    }
+  }
+  if (Representation.size() >= 2) {
+    StringRef Tail2 = Representation.take_back(2);
+    if (Tail2.equals_insensitive("ul") || Tail2.equals_insensitive("lu") ||
+        Tail2.equals_insensitive("ll")) {
+      IsLong = true;
+      return Representation.drop_back(2);
+    }
+  }
+  if (!Representation.empty()) {
+    char Last = static_cast<char>(
+        std::toupper(static_cast<unsigned char>(Representation.back())));
+    if (Last == 'L') {
+      IsLong = true;
+      return Representation.drop_back(1);
+    }
+    if (Last == 'U')
+      return Representation.drop_back(1);
+  }
+  return Representation;
+}
+
 // Checks if Representation is a correct description of an RC integer.
 // It should be a 32-bit unsigned integer, either decimal or hexadecimal
 // (0x[0-9a-f]+). For Windres mode, it can also be octal (0[0-7]+).
-// It might be followed by a single 'L' character (that is the difference
-// between our representation and StringRef's one). If Representation is
-// correct, 'true' is returned and the return value is put back in Num.
+// It might be followed by standard C/RC integer suffixes (U, L, UL, LU, LL,
+// ULL, LLU). If Representation is correct, 'true' is returned and the return
+// value is put back in Num.
 static bool rcGetAsInteger(StringRef Representation, uint32_t &Num) {
-  size_t Length = Representation.size();
-  if (Length == 0)
+  if (Representation.empty())
     return false;
-  // Strip the last 'L' if unnecessary.
-  if (std::toupper(Representation.back()) == 'L')
-    Representation = Representation.drop_back(1);
+  bool IsLong = false;
+  Representation = stripIntSuffix(Representation, IsLong);
+  if (Representation.empty())
+    return false;
 
   return !Representation.getAsInteger<uint32_t>(0, Num);
+}
+
+// Returns true if Str looks strictly like a numeric literal (decimal/octal
+// digits or 0x/0o prefixed digits with optional integer suffix) that failed
+// integer parsing (e.g. out-of-range octal '08' or 32-bit overflow), as
+// opposed to a digit-prefixed filename/identifier like '16x16'.
+static bool looksLikeInvalidNumericLiteral(StringRef Str) {
+  bool IsLong = false;
+  Str = stripIntSuffix(Str, IsLong);
+  if (Str.empty())
+    return true;
+  if (Str.consume_front_insensitive("0x"))
+    return !Str.empty() &&
+           all_of(Str, [](char C) {
+             return std::isxdigit(static_cast<unsigned char>(C));
+           });
+  if (Str.consume_front_insensitive("0o"))
+    return !Str.empty() &&
+           all_of(Str, [](char C) {
+             return std::isdigit(static_cast<unsigned char>(C));
+           });
+  return all_of(Str, [](char C) {
+    return std::isdigit(static_cast<unsigned char>(C));
+  });
 }
 
 RCToken::RCToken(RCToken::Kind RCTokenKind, StringRef Value)
@@ -56,7 +113,11 @@ uint32_t RCToken::intValue() const {
 }
 
 bool RCToken::isLongInt() const {
-  return TokenKind == Kind::Int && std::toupper(TokenValue.back()) == 'L';
+  if (TokenKind != Kind::Int)
+    return false;
+  bool IsLong = false;
+  stripIntSuffix(TokenValue, IsLong);
+  return IsLong;
 }
 
 StringRef RCToken::value() const { return TokenValue; }
@@ -191,20 +252,42 @@ Expected<std::vector<RCToken>> Tokenizer::run() {
 
     StringRef Contents = Data.take_front(Pos).drop_front(TokenStart);
 
-    if (TokenKind == Kind::Int)
-      trimIntString(Contents);
+    // Handle digit-prefixed unquoted filenames/identifiers such as "16x16.bin",
+    // "16.bin", "01_icon.ico", or "2024\data.bin". Do not treat arithmetic
+    // operators ('+', '-', '/') following a valid integer as part of an
+    // identifier.
+    if (TokenKind == Kind::Int) {
+      if (!streamEof() &&
+          (Data[Pos] == '.' || Data[Pos] == '_' || Data[Pos] == '\\')) {
+        while (!streamEof() && canContinueIdentifier())
+          advance();
+        TokenKind = Kind::Identifier;
+        Contents = Data.take_front(Pos).drop_front(TokenStart);
+      } else {
+        StringRef Trimmed = Contents;
+        trimIntString(Trimmed);
+        uint32_t TokenInt;
+        if (!rcGetAsInteger(Trimmed, TokenInt)) {
+          if (!looksLikeInvalidNumericLiteral(Trimmed)) {
+            while (!streamEof() && canContinueIdentifier())
+              advance();
+            TokenKind = Kind::Identifier;
+            Contents = Data.take_front(Pos).drop_front(TokenStart);
+          } else {
+            // The integer has incorrect format or cannot be represented in
+            // a 32-bit integer.
+            return getStringError("Integer invalid or too large: " +
+                                  Trimmed.str());
+          }
+        } else {
+          Contents = Trimmed;
+        }
+      }
+    }
 
     RCToken Token(TokenKind, Contents);
     if (TokenKind == Kind::Identifier) {
       processIdentifier(Token);
-    } else if (TokenKind == Kind::Int) {
-      uint32_t TokenInt;
-      if (!rcGetAsInteger(Token.value(), TokenInt)) {
-        // The integer has incorrect format or cannot be represented in
-        // a 32-bit integer.
-        return getStringError("Integer invalid or too large: " +
-                              Token.value().str());
-      }
     }
 
     Result.push_back(Token);

@@ -1,0 +1,60 @@
+; Verify trailing backslash handling (no OOB read), RCDATA narrow UTF-8 and
+; raw byte escapes, and STRINGTABLE \0\0 truncation across adjacent literals.
+
+; RUN: rm -rf %t && split-file %s %t
+
+; RUN: llvm-rc -no-preprocess /FO %t/backslash.res -- %t/backslash.rc
+; RUN: llvm-readobj %t/backslash.res | FileCheck %s --check-prefix=BACKSLASH
+
+; Slot 1: narrow "abc\" -> len 4, "abc\"
+; Slot 2: wide L"abc\" -> len 3, "abc"
+; Slot 3: "ab\0" "\0cd" -> len 2, "ab"
+; BACKSLASH:      Resource type (int): STRINGTABLE (ID 6)
+; BACKSLASH-NEXT: Resource name (int): 1
+; BACKSLASH:      Data size: 50
+; BACKSLASH-NEXT: Data: (
+; BACKSLASH-NEXT:   0000: 00000400 61006200 63005C00 03006100
+; BACKSLASH-NEXT:   0010: 62006300 02006100 62000000 00000000
+; BACKSLASH-NEXT:   0020: 00000000 00000000 00000000 00000000
+; BACKSLASH-NEXT:   0030: 0000
+; BACKSLASH-NEXT: )
+
+; RUN: llvm-rc -no-preprocess /C 65001 /FO %t/rcdata_utf8.res -- %t/rcdata_utf8.rc
+; RUN: llvm-readobj %t/rcdata_utf8.res | FileCheck %s --check-prefix=RCDATA_UTF8
+
+; RCDATA_UTF8:      Resource type (int): RCDATA (ID 10)
+; RCDATA_UTF8-NEXT: Resource name (int): 100
+; RCDATA_UTF8:      Data size: 5
+; RCDATA_UTF8-NEXT: Data:: (63 61 66 C3 A9)
+; RCDATA_UTF8:      Resource type (int): RCDATA (ID 10)
+; RCDATA_UTF8-NEXT: Resource name (int): 101
+; RCDATA_UTF8:      Data size: 9
+; RCDATA_UTF8-NEXT: Data:: (E6 97 A5 E6 9C AC E8 AA 9E)
+; RCDATA_UTF8:      Resource type (int): RCDATA (ID 10)
+; RCDATA_UTF8-NEXT: Resource name (int): 102
+; RCDATA_UTF8:      Data size: 6
+; RCDATA_UTF8-NEXT: Data:: (EF BF BD EF BF BD)
+
+; RUN: llvm-rc -no-preprocess /FO %t/rcdata_cp1252.res -- %t/rcdata_cp1252.rc
+; RUN: llvm-readobj %t/rcdata_cp1252.res | FileCheck %s --check-prefix=RCDATA_CP1252
+
+; RCDATA_CP1252:      Resource type (int): RCDATA (ID 10)
+; RCDATA_CP1252-NEXT: Resource name (int): 100
+; RCDATA_CP1252:      Data size: 2
+; RCDATA_CP1252-NEXT: Data:: (80 E9)
+
+;--- backslash.rc
+STRINGTABLE
+BEGIN
+  1 "abc\"
+  2 L"abc\"
+  3 "ab\0" "\0cd"
+END
+
+;--- rcdata_utf8.rc
+100 RCDATA BEGIN "café" END
+101 RCDATA BEGIN "日本語" END
+102 RCDATA BEGIN "\x80\xe9" END
+
+;--- rcdata_cp1252.rc
+100 RCDATA BEGIN "\x80\xe9" END
