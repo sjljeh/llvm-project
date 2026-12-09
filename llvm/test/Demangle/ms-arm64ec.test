@@ -1,0 +1,21 @@
+; RUN: llvm-undname < %s | FileCheck %s
+
+; CHECK-NOT: Invalid mangled name
+
+?ec_func@@$$hYAHH@Z
+; CHECK: int __cdecl ec_func(int)
+
+?m@EcCls@@$$hQEAAHH@Z
+; CHECK: public: int __cdecl EcCls::m(int)
+
+?ec_c@@$$J0$$hYAHH@Z
+; CHECK: extern "C" int __cdecl ec_c(int)
+
+?ec_c@@$$h$$J0YAHH@Z
+; CHECK: extern "C" int __cdecl ec_c(int)
+
+??0EcCls@@$$hQEAA@XZ
+; CHECK: public: __cdecl EcCls::EcCls(void)
+
+??$ec_tmpl@H@@$$hYAHH@Z
+; CHECK: int __cdecl ec_tmpl<int>(int)

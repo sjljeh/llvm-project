@@ -1,0 +1,97 @@
+; RUN: llvm-undname < %s | FileCheck %s
+
+; CHECK-NOT: Invalid mangled name
+
+; Floating-point NTTPs ($A = float, $B = double)
+??$nttp_float@$ADPMAAAAA@@@YAMXZ
+; CHECK: float __cdecl nttp_float<1.500000>(void)
+
+??$nttp_float@$AA@@@YAMXZ
+; CHECK: float __cdecl nttp_float<0.000000>(void)
+
+??$nttp_float@$ALPMAAAAA@@@YAMXZ
+; CHECK: float __cdecl nttp_float<-1.500000>(void)
+
+??$nttp_double@$BEAAJBOLIFBOLIFBP@@@YANXZ
+; CHECK: double __cdecl nttp_double<3.140000>(void)
+
+??$nttp_double@$BA@@@YANXZ
+; CHECK: double __cdecl nttp_double<0.000000>(void)
+
+; Auto NTTPs ($M) with float, double, reference, lambda, and union
+??$nttp_auto_f@$MMADPMAAAAA@@@YAMXZ
+; CHECK: float __cdecl nttp_auto_f<1.500000>(void)
+
+??$nttp_auto_d@$MNBEAAJBOLIFBOLIFBP@@@YANXZ
+; CHECK: double __cdecl nttp_auto_d<3.140000>(void)
+
+??$nttp_auto_ref@$MAEAHE?g@@3HA@@YAHXZ
+; CHECK: int __cdecl nttp_auto_ref<int g>(void)
+
+??$default_lambda_nttp@$MV<lambda_1_>@@2V1@@@@YAHXZ
+; CHECK: int __cdecl default_lambda_nttp<class <lambda_1_>{}>(void)
+
+??$nttp_auto_union@$MTU@@7T1@i@06@@@YAHXZ
+; CHECK: int __cdecl nttp_auto_union<union U{i:7}>(void)
+
+; Class/struct NTTPs ($2)
+??$nttp_struct@$2UPoint@@H00NBEAAEAAAAAAAAAAAA@@@@YAHXZ
+; CHECK: int __cdecl nttp_struct<struct Point{int:1, double:2.500000}>(void)
+
+??$f@$2US@@2UInner@@H00@@@@YAHXZ
+; CHECK: int __cdecl f<struct S{struct Inner{int:1}}>(void)
+
+??$f@$2US@@H002UInner@@H01@@@@YAHXZ
+; CHECK: int __cdecl f<struct S{int:1, struct Inner{int:2}}>(void)
+
+??$f@$2US@@7TU@@i@06@@@@YAHXZ
+; CHECK: int __cdecl f<struct S{union U{i:7}}>(void)
+
+??$f@$2US@@$$CBH00@@@YAHXZ
+; CHECK: int __cdecl f<struct S{int const:1}>(void)
+
+??$f@$2US@@PEAH1?g@@3HA@@@YAHXZ
+; CHECK: int __cdecl f<struct S{int *:&int g}>(void)
+
+??$f@$2US@@PEAH61?g_obj@@3UObj@@Am@@@@@YAHXZ
+; CHECK: int __cdecl f<struct S{int *:&struct Obj g_obj.m}>(void)
+
+; Array NTTPs inside struct ($3)
+??$nttp_str@$2U?$Str@$05@@3D0GI@@0GF@@0GM@@0GM@@0GP@@0A@@@@@@YAHXZ
+; CHECK: int __cdecl nttp_str<struct Str<6>{char{104, 101, 108, 108, 111, 0}}>(void)
+
+??$f@$2US@@3UInner@@2UInner@@H00@@2UInner@@H01@@@@@@YAHXZ
+; CHECK: int __cdecl f<struct S{struct Inner{struct Inner{int:1}, struct Inner{int:2}}}>(void)
+
+; Union NTTPs ($7)
+??$nttp_union@$7TU@@i@06@@@YAHXZ
+; CHECK: int __cdecl nttp_union<union U{i:7}>(void)
+
+??$nttp_union_empty@$7TU@@@@@YAHXZ
+; CHECK: int __cdecl nttp_union_empty<union U{}>(void)
+
+??$nttp_union_nested@$7TU@@s@2UPoint@@H00@@@@YAHXZ
+; CHECK: int __cdecl nttp_union_nested<union U{s:struct Point{int:1}}>(void)
+
+; Subobject pointer/reference NTTPs ($6 member, $C array element)
+??$nttp_ptr@$61?g_obj@@3UObj@@Am@@@@YAHXZ
+; CHECK: int __cdecl nttp_ptr<&struct Obj g_obj.m>(void)
+
+??$nttp_ptr_nested@$661?g_obj@@3UObj@@Aa@@b@@@@YAHXZ
+; CHECK: int __cdecl nttp_ptr_nested<&struct Obj g_obj.a.b>(void)
+
+??$nttp_ref_subobj@$6E?g_obj@@3UObj@@Am@@@@YAHXZ
+; CHECK: int __cdecl nttp_ref_subobj<struct Obj g_obj.m>(void)
+
+??$nttp_arr_elem@$C1?g_arr@@3PAHA00@@@YAHXZ
+; CHECK: int __cdecl nttp_arr_elem<&int *g_arr[1]>(void)
+
+; Template parameter object symbols (??__N2...)
+??__N2UPoint@@H00NBEAAEAAAAAAAAAAAA@@@
+; CHECK: struct Point{int:1, double:2.500000}
+
+??__N2V<lambda_1_>@@@@
+; CHECK: class <lambda_1_>{}
+
+??__N2U?$Str@$05@@3D0GI@@0GF@@0GM@@0GM@@0GP@@0A@@@@@
+; CHECK: struct Str<6>{char{104, 101, 108, 108, 111, 0}}

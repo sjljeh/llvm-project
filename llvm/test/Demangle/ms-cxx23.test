@@ -1,0 +1,18 @@
+; RUN: llvm-undname < %s | FileCheck %s
+
+; CHECK-NOT: Invalid mangled name
+
+?ded_this@Modern@@SAH_VAEBU1@H@Z
+; CHECK: public: static int __cdecl Modern::ded_this(this struct Modern const &, int)
+
+??$ded_this_tmpl@AEAUModern@@@Modern@@SAH_VAEAU0@H@Z
+; CHECK: public: static int __cdecl Modern::ded_this_tmpl<struct Modern &>(this struct Modern &, int)
+
+?ded_this_val@Modern@@SAH_VU1@H@Z
+; CHECK: public: static int __cdecl Modern::ded_this_val(this struct Modern, int)
+
+?ded_this_rref@Modern@@SAH_V$$QEAU1@H@Z
+; CHECK: public: static int __cdecl Modern::ded_this_rref(this struct Modern &&, int)
+
+?ded_this_backref@Modern@@SAH_VAEBU1@0@Z
+; CHECK: public: static int __cdecl Modern::ded_this_backref(this struct Modern const &, this struct Modern const &)

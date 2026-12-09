@@ -1,0 +1,61 @@
+; Verify malformed ARM64EC, deducing-this, and C++20 NTTP manglings fail cleanly.
+; RUN: not llvm-undname < %s 2>&1 | FileCheck %s
+
+??B@$$h
+; CHECK: ??B@$$h
+; CHECK-NEXT: error: Invalid mangled name
+
+?ded_this@Modern@@SAH_V@Z
+; CHECK-EMPTY:
+; CHECK-NEXT: ?ded_this@Modern@@SAH_V@Z
+; CHECK-NEXT: error: Invalid mangled name
+
+??$f@$A?DPMAAAAA@@@YAMXZ
+; CHECK-EMPTY:
+; CHECK-NEXT: ??$f@$A?DPMAAAAA@@@YAMXZ
+; CHECK-NEXT: error: Invalid mangled name
+
+??$f@$ABAAAAAAAAA@@@YAMXZ
+; CHECK-EMPTY:
+; CHECK-NEXT: ??$f@$ABAAAAAAAAA@@@YAMXZ
+; CHECK-NEXT: error: Invalid mangled name
+
+??$f@$B?EAAJBOLIFBOLIFBP@@@YANXZ
+; CHECK-EMPTY:
+; CHECK-NEXT: ??$f@$B?EAAJBOLIFBOLIFBP@@@YANXZ
+; CHECK-NEXT: error: Invalid mangled name
+
+??$f@$2UPoint@@H
+; CHECK-EMPTY:
+; CHECK-NEXT: ??$f@$2UPoint@@H
+; CHECK-NEXT: error: Invalid mangled name
+
+??$f@$3H00
+; CHECK-EMPTY:
+; CHECK-NEXT: ??$f@$3H00
+; CHECK-NEXT: error: Invalid mangled name
+
+??$f@$61?g_obj@@3UObj@@Am@@@YAHXZ
+; CHECK-EMPTY:
+; CHECK-NEXT: ??$f@$61?g_obj@@3UObj@@Am@@@YAHXZ
+; CHECK-NEXT: error: Invalid mangled name
+
+??$f@$7TU@@i@
+; CHECK-EMPTY:
+; CHECK-NEXT: ??$f@$7TU@@i@
+; CHECK-NEXT: error: Invalid mangled name
+
+??__N
+; CHECK-EMPTY:
+; CHECK-NEXT: ??__N
+; CHECK-NEXT: error: Invalid mangled name
+
+??__N@
+; CHECK-EMPTY:
+; CHECK-NEXT: ??__N@
+; CHECK-NEXT: error: Invalid mangled name
+
+??__N2UPoint@@H
+; CHECK-EMPTY:
+; CHECK-NEXT: ??__N2UPoint@@H
+; CHECK-NEXT: error: Invalid mangled name
