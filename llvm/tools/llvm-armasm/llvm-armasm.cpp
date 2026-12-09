@@ -21,6 +21,7 @@
 #include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCCodeEmitter.h"
 #include "llvm/MC/MCContext.h"
+#include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCInstrInfo.h"
 #include "llvm/MC/MCObjectFileInfo.h"
 #include "llvm/MC/MCObjectWriter.h"
@@ -319,7 +320,10 @@ int assembleInput(StringRef ProgName, StringRef InputFilename,
   // architecture flags.
   StringRef Features =
       Is64Bit ? "+lse,+crc,+aes,+sha2,+sha3,+sm4,+pauth,+rcpc,+fullfp16,"
-                "+fp16fml,+dotprod,+i8mm,+sve2,+sb,+ssbs,+flagm"
+                "+fp16fml,+dotprod,+i8mm,+sve2,+sb,+ssbs,+flagm,"
+                "+rand,+cssc,+rcpc-immo,+jsconv,+complxnum,+fptoint,+f32mm,"
+                "+f64mm,+sve2-aes,+sve2-sha3,+sve2-sm4,+sve2-bitperm,+predres,"
+                "+altnzcv,+tracev8.4,+ras,+xs,+bf16"
               : "+vfp4,+neon,+d32,+hwdiv,+fp16";
   std::unique_ptr<MCSubtargetInfo> STI(
       TheTarget->createMCSubtargetInfo(TheTriple, /*CPU=*/"", Features));
@@ -399,9 +403,35 @@ int assembleInput(StringRef ProgName, StringRef InputFilename,
   Parser->setTargetParser(*TargetParser);
 
   ActiveParser = Parser.get();
-  bool Failed = Parser->Run(/*NoInitialTextSection=*/true);
+  bool Failed = Parser->Run(/*NoInitialTextSection=*/true, /*NoFinalize=*/true);
   ActiveParser = nullptr;
   if (Failed)
+    return 1;
+
+  if (MCTargetStreamer *TS = Streamer->getTargetStreamer())
+    TS->emitConstantPools();
+
+  std::vector<std::string> FuncOverrides =
+      Args.getAllArgValues(OPT_function_override);
+  if (!FuncOverrides.empty()) {
+    Streamer->switchSection(Ctx.getObjectFileInfo()->getDrectveSection());
+    for (StringRef Func : FuncOverrides) {
+      MCSymbol *DefaultSym =
+          Ctx.getOrCreateSymbol((Func + "_$fo_default$").str());
+      Streamer->emitSymbolAttribute(DefaultSym, MCSA_Global);
+      Streamer->emitAssignment(DefaultSym, MCConstantExpr::create(0, Ctx));
+
+      MCSymbol *OverrideSym = Ctx.getOrCreateSymbol((Func + "_$fo$").str());
+      Streamer->emitSymbolAttribute(OverrideSym, MCSA_Global);
+
+      Streamer->emitBytes(
+          (" /ALTERNATENAME:" + Func + "_$fo$=" + Func + "_$fo_default$")
+              .str());
+    }
+  }
+
+  Streamer->finish();
+  if (Ctx.hadError())
     return 1;
 
   Out->keep();
@@ -476,11 +506,12 @@ int llvm_armasm_main(int Argc, char **Argv, const ToolContext &) {
     return 0;
   }
 
-  if (Arg *A = Args.getLastArg(OPT_function_override)) {
-    WithColor::error(*DiagOS, ProgName)
-        << "'" << A->getSpelling()
-        << "' (function overriding) is not supported\n";
-    return 1;
+  for (Arg *A : Args.filtered(OPT_function_override)) {
+    if (StringRef(A->getValue()).empty()) {
+      WithColor::error(*DiagOS, ProgName)
+          << "missing function name for '" << A->getSpelling() << "'\n";
+      return 1;
+    }
   }
 
   if (Is64Bit) {

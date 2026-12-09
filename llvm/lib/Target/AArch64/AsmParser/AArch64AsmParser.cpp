@@ -898,6 +898,10 @@ public:
       return Addend == 0;
     }
 
+    if (Ctx.getTargetOptions().isARMASMCompatible() &&
+        ELFSpec == AArch64::S_INVALID && DarwinSpec == AArch64::S_None)
+      return true;
+
     return false;
   }
 
@@ -1007,6 +1011,9 @@ public:
       return DarwinSpec == AArch64::S_MACHO_PAGEOFF ||
              DarwinSpec == AArch64::S_MACHO_TLVPPAGEOFF ||
              (DarwinSpec == AArch64::S_MACHO_GOTPAGEOFF && Addend == 0) ||
+             (Ctx.getTargetOptions().isARMASMCompatible() &&
+              ELFSpec == AArch64::S_INVALID && DarwinSpec == AArch64::S_None &&
+              (!isShiftedImm() || ShiftedImm.ShiftAmount == 0)) ||
              llvm::is_contained(
                  {AArch64::S_LO12, AArch64::S_GOT_AUTH_LO12,
                   AArch64::S_DTPREL_HI12, AArch64::S_DTPREL_LO12,
@@ -1959,6 +1966,19 @@ public:
     Inst.addOperand(MCOperand::createImm(Imm + Adj));
   }
 
+  const MCExpr *wrapARMASMLo12(const MCExpr *Expr) const {
+    if (!Ctx.getTargetOptions().isARMASMCompatible())
+      return Expr;
+    AArch64::Specifier ELFSpec;
+    AArch64::Specifier DarwinSpec;
+    int64_t Addend;
+    if (AArch64AsmParser::classifySymbolRef(Expr, ELFSpec, DarwinSpec,
+                                            Addend) &&
+        ELFSpec == AArch64::S_INVALID && DarwinSpec == AArch64::S_None)
+      return MCSpecifierExpr::create(Expr, AArch64::S_LO12, Ctx, getStartLoc());
+    return Expr;
+  }
+
   template <int Shift>
   void addImmWithOptionalShiftOperands(MCInst &Inst, unsigned N) const {
     assert(N == 2 && "Invalid number of operands!");
@@ -1966,10 +1986,16 @@ public:
       Inst.addOperand(MCOperand::createImm(ShiftedVal->first));
       Inst.addOperand(MCOperand::createImm(ShiftedVal->second));
     } else if (isShiftedImm()) {
-      addExpr(Inst, getShiftedImmVal());
+      const MCExpr *Expr = getShiftedImmVal();
+      if (Shift == 12 && getShiftedImmShift() == 0)
+        Expr = wrapARMASMLo12(Expr);
+      addExpr(Inst, Expr);
       Inst.addOperand(MCOperand::createImm(getShiftedImmShift()));
     } else {
-      addExpr(Inst, getImm());
+      const MCExpr *Expr = getImm();
+      if (Shift == 12)
+        Expr = wrapARMASMLo12(Expr);
+      addExpr(Inst, Expr);
       Inst.addOperand(MCOperand::createImm(0));
     }
   }
@@ -2008,7 +2034,7 @@ public:
     const MCConstantExpr *MCE = dyn_cast<MCConstantExpr>(getImm());
 
     if (!MCE) {
-      Inst.addOperand(MCOperand::createExpr(getImm()));
+      Inst.addOperand(MCOperand::createExpr(wrapARMASMLo12(getImm())));
       return;
     }
     Inst.addOperand(MCOperand::createImm(MCE->getValue() / Scale));
