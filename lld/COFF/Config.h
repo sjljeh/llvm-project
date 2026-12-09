@@ -212,6 +212,8 @@ struct Configuration {
   bool noimplib = false;
   llvm::StringSet<> delayLoads;
   std::vector<StringRef> delayLoadList;
+  bool delayUnload = false;
+  bool delayNoBind = false;
   std::map<std::string, int> dllOrder;
   Symbol *arm64ECIcallHelper = nullptr;
 
@@ -283,6 +285,8 @@ struct Configuration {
 
   // Used for /section=.name,{DEKPRSW} to set section attributes.
   std::map<StringRef, SectionAttributes> section;
+  // Used for SECTIONS directives in .def files (overridden by /section:).
+  std::map<StringRef, SectionAttributes> defSection;
   // Used for /sectionlayout: to layout sections in specified order.
   std::map<std::string, int> sectionOrder;
 

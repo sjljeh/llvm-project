@@ -13,6 +13,7 @@
 #include "SymbolTable.h"
 #include "lld/Common/LLVM.h"
 #include "lld/Common/Reproduce.h"
+#include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Object/Archive.h"
@@ -186,6 +187,12 @@ private:
   std::set<llvm::sys::fs::UniqueID> visitedFiles;
 
   std::set<std::string> visitedLibs;
+
+  bool wholeArchiveAll = false;
+  llvm::SmallSet<llvm::sys::fs::UniqueID, 0> wholeArchiveIDs;
+  llvm::StringSet<> wholeArchiveNames;
+  llvm::StringSet<> matchedWholeArchiveNames;
+  bool isWholeArchivePath(StringRef path);
 
   void addBuffer(std::unique_ptr<MemoryBuffer> mb, bool wholeArchive,
                  bool lazy, bool isDefaultLib = false);

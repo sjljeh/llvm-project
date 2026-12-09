@@ -162,6 +162,11 @@ public:
   ArrayRef<SectionChunk *> getGuardIATChunks() { return guardIATChunks; }
   ArrayRef<SectionChunk *> getGuardLJmpChunks() { return guardLJmpChunks; }
   ArrayRef<SectionChunk *> getGuardEHContChunks() { return guardEHContChunks; }
+  struct VolTblEntry {
+    SectionChunk *parent;
+    SectionChunk *voltbl;
+  };
+  ArrayRef<VolTblEntry> getVolTblEntries() const { return voltblEntries; }
   ArrayRef<Symbol *> getSymbols() { return symbols; }
 
   MutableArrayRef<Symbol *> getMutableSymbols() { return symbols; }
@@ -210,6 +215,10 @@ public:
 
   // True if this file was compiled with /guard:ehcont.
   bool hasGuardEHCont() { return feat00Flags & 0x4000; }
+
+  // Volatile metadata version from @vol.md absolute symbol, if present.
+  std::optional<uint16_t> volMdVersion;
+  bool hasVolatileMetadata() const { return volMdVersion.has_value(); }
 
   // Pointer to the PDB module descriptor builder. Various debug info records
   // will reference object files by "module index", which is here. Things like
@@ -323,6 +332,7 @@ private:
   std::vector<SectionChunk *> guardIATChunks;
   std::vector<SectionChunk *> guardLJmpChunks;
   std::vector<SectionChunk *> guardEHContChunks;
+  std::vector<VolTblEntry> voltblEntries;
 
   std::vector<SectionChunk *> hybmpChunks;
 

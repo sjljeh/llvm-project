@@ -1,0 +1,56 @@
+# RUN: lld-link /out:%t-unload.exe /entry:main /subsystem:console \
+# RUN:   %p/Inputs/hello64.obj %p/Inputs/std64.lib /delayload:STD64.DLL \
+# RUN:   /delay:unload /alternatename:__delayLoadHelper2=main
+# RUN: llvm-readobj --coff-imports --coff-basereloc %t-unload.exe | FileCheck %s --check-prefix=UNLOAD
+
+# RUN: lld-link /out:%t-nobind.exe /entry:main /subsystem:console \
+# RUN:   %p/Inputs/hello64.obj %p/Inputs/std64.lib /delayload:STD64.DLL \
+# RUN:   /delay:nobind /alternatename:__delayLoadHelper2=main
+# RUN: llvm-readobj --coff-imports %t-nobind.exe | FileCheck %s --check-prefix=NOBIND
+
+# RUN: lld-link /out:%t-both.exe /entry:main /subsystem:console \
+# RUN:   %p/Inputs/hello64.obj %p/Inputs/std64.lib /delayload:STD64.DLL \
+# RUN:   /delay:unload /delay:nobind /alternatename:__delayLoadHelper2=main
+# RUN: llvm-readobj --coff-imports %t-both.exe | FileCheck %s --check-prefix=BOTH
+
+# UNLOAD:      DelayImport {
+# UNLOAD-NEXT:   Name: std64.dll
+# UNLOAD-NEXT:   Attributes: 0x1
+# UNLOAD-NEXT:   ModuleHandle: 0x3038
+# UNLOAD-NEXT:   ImportAddressTable: 0x3018
+# UNLOAD-NEXT:   ImportNameTable: 0x2060
+# UNLOAD-NEXT:   BoundDelayImportTable: 0x20A0
+# UNLOAD-NEXT:   UnloadDelayImportTable: 0x20C0
+# UNLOAD:      BaseReloc [
+# UNLOAD-NEXT:   Entry {
+# UNLOAD-NEXT:     Type: DIR64
+# UNLOAD-NEXT:     Address: 0x20C0
+# UNLOAD-NEXT:   }
+# UNLOAD-NEXT:   Entry {
+# UNLOAD-NEXT:     Type: DIR64
+# UNLOAD-NEXT:     Address: 0x20C8
+# UNLOAD-NEXT:   }
+# UNLOAD-NEXT:   Entry {
+# UNLOAD-NEXT:     Type: DIR64
+# UNLOAD-NEXT:     Address: 0x20D0
+# UNLOAD-NEXT:   }
+# UNLOAD:        Type: DIR64
+# UNLOAD-NEXT:   Address: 0x3018
+
+# NOBIND:      DelayImport {
+# NOBIND-NEXT:   Name: std64.dll
+# NOBIND-NEXT:   Attributes: 0x1
+# NOBIND-NEXT:   ModuleHandle: 0x3038
+# NOBIND-NEXT:   ImportAddressTable: 0x3018
+# NOBIND-NEXT:   ImportNameTable: 0x2060
+# NOBIND-NEXT:   BoundDelayImportTable: 0x0
+# NOBIND-NEXT:   UnloadDelayImportTable: 0x0
+
+# BOTH:        DelayImport {
+# BOTH-NEXT:     Name: std64.dll
+# BOTH-NEXT:     Attributes: 0x1
+# BOTH-NEXT:     ModuleHandle: 0x3038
+# BOTH-NEXT:     ImportAddressTable: 0x3018
+# BOTH-NEXT:     ImportNameTable: 0x2060
+# BOTH-NEXT:     BoundDelayImportTable: 0x0
+# BOTH-NEXT:     UnloadDelayImportTable: 0x20A0

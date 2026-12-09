@@ -43,17 +43,17 @@
 # RUN: llvm-objdump -p %t.dll | FileCheck --check-prefix=CHECK3 %s
 #
 # RUN: lld-link /out:%t.dll /dll %t.obj /DEF:%t.def /EXPORT:?foo@@YAXXZ,@10000 2>&1 | FileCheck --check-prefix=DUPLICATED %s
-# DUPLICATED: lld-link: warning: duplicate export: ?foo@@YAXXZ first seen in /export, now in /def
+# DUPLICATED: lld-link: warning: duplicate export: ?foo@@YAXXZ first seen in /def, now in /export
 #
 # RUN: llvm-objdump -p %t.dll | FileCheck --check-prefix=CHECK4 %s
 #
 # CHECK4:      Export Table:
 # CHECK4:      DLL name: ordinals-override.test.tmp.dll
-# CHECK4:      Ordinal base: 122
+# CHECK4:      Ordinal base: 55
 # CHECK4:      Ordinal      RVA  Name
+# CHECK4-NEXT:      55   0x1000  ?foo@@YAXXZ
+# CHECK4-NEXT:      56   0x1020  baz
 # CHECK4-NEXT:     122   0x1010  ?bar@@YAXXZ
-# CHECK4-NEXT:     123   0x1020  baz
-# CHECK4-NEXT:   10000   0x1000  ?foo@@YAXXZ
 
 # The .drectve section below contains the following:
 #

@@ -98,6 +98,7 @@ private:
   std::vector<Chunk *> names;
   std::vector<Chunk *> hintNames;
   std::vector<Chunk *> boundTabs;
+  std::vector<Chunk *> unloadTabs;
   std::vector<Chunk *> thunks;
   std::vector<Chunk *> pdata;
   std::vector<Chunk *> unwindinfo;

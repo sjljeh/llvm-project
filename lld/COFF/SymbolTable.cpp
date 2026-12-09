@@ -1368,7 +1368,7 @@ void SymbolTable::fixupExports() {
       continue;
     }
     Export *existing = pair.first->second.first;
-    if (e == *existing || e.name != existing->name)
+    if (e == *existing)
       continue;
     // If the existing export comes from .OBJ directives, we are allowed to
     // overwrite it with /DEF: or /EXPORT without any warning, as MSVC link.exe
@@ -1389,14 +1389,20 @@ void SymbolTable::fixupExports() {
       // without warning.
       continue;
     }
+    // If two exports refer to the same underlying symbol via different names
+    // (e.g. mangled vs unmangled) with matching attributes, ignore silently.
+    if (e.name != existing->name && e.sym && e.sym == existing->sym &&
+        e.ordinal == existing->ordinal && e.noname == existing->noname &&
+        e.data == existing->data && e.isPrivate == existing->isPrivate)
+      continue;
 
     if (existing->source == e.source) {
-      Warn(ctx) << "duplicate " << exportSourceName(existing->source)
-                << " option: " << e.name;
+      Warn(ctx, 4197) << "duplicate " << exportSourceName(existing->source)
+                      << " option: " << e.name;
     } else {
-      Warn(ctx) << "duplicate export: " << e.name << " first seen in "
-                << exportSourceName(existing->source) << ", now in "
-                << exportSourceName(e.source);
+      Warn(ctx, 4197) << "duplicate export: " << e.name << " first seen in "
+                      << exportSourceName(existing->source) << ", now in "
+                      << exportSourceName(e.source);
     }
   }
   exports = std::move(v);
@@ -1469,6 +1475,16 @@ void SymbolTable::parseModuleDefs(StringRef path, bool isImportLibOnly) {
   // Include in /reproduce: output if applicable.
   ctx.driver.takeBuffer(std::move(mb));
 
+  for (const std::string &w : m.Warnings)
+    Warn(ctx, 4017) << w;
+
+  for (const COFFSectionAttribute &sec : m.Sections) {
+    auto &attr = ctx.config.defSection[saver().save(sec.Name)];
+    attr.set = (attr.set & ~sec.Clear) | sec.Set;
+    attr.clear = (attr.clear & ~sec.Set) | sec.Clear;
+    attr.hasAttrs = true;
+  }
+
   if (ctx.config.outputFile.empty())
     ctx.config.outputFile = std::string(saver().save(m.OutputFile));
   else if (!isImportLibOnly && ctx.config.linkExeLayout() &&
@@ -1532,10 +1548,10 @@ void SymbolTable::parseAlternateName(StringRef s) {
   auto [from, to] = s.split('=');
   if (from.empty() || to.empty())
     Fatal(ctx) << "/alternatename: invalid argument: " << s;
-  auto it = alternateNames.find(from);
-  if (it != alternateNames.end() && it->second != to)
-    Fatal(ctx) << "/alternatename: conflicts: " << s;
-  alternateNames.insert(it, std::make_pair(from, to));
+  auto [it, inserted] = alternateNames.try_emplace(from, to);
+  if (!inserted && it->second != to)
+    Warn(ctx) << "/alternatename: ignoring conflicting '" << s << "'; keeping '"
+              << from << "=" << it->second << "'";
 }
 
 void SymbolTable::resolveAlternateNames() {
