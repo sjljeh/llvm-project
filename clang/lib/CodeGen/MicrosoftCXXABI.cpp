@@ -31,6 +31,7 @@
 #include "clang/CodeGen/ConstantInitBuilder.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSet.h"
+#include "llvm/IR/CallingConv.h"
 #include "llvm/IR/Intrinsics.h"
 
 using namespace clang;
@@ -1218,8 +1219,17 @@ bool MicrosoftCXXABI::classifyReturnType(CGFunctionInfo &FI) const {
   bool isTrivialForABI = RD->canPassInRegisters() &&
                          isTrivialForMSVC(RD, FI.getReturnType(), CGM);
 
-  // MSVC always returns structs indirectly from C++ instance methods.
-  bool isIndirectReturn = !isTrivialForABI || FI.isInstanceMethod();
+  // MSVC always returns structs indirectly from C++ instance methods, except
+  // for x86/x64 __vectorcall returning a trivial HFA/HVA directly in XMM0..3.
+  const Type *Base = nullptr;
+  uint64_t NumElts = 0;
+  bool isVectorCallHVA =
+      FI.getCallingConvention() == llvm::CallingConv::X86_VectorCall &&
+      CGM.getTarget().getTriple().isX86() &&
+      CGM.getABIInfo().isHomogeneousAggregate(FI.getReturnType(), Base,
+                                              NumElts);
+  bool isIndirectReturn =
+      !isTrivialForABI || (FI.isInstanceMethod() && !isVectorCallHVA);
 
   if (isIndirectReturn) {
     CharUnits Align = CGM.getContext().getTypeAlignInChars(FI.getReturnType());
