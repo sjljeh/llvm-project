@@ -18,7 +18,8 @@
 # RUN: not llvm-armasm -32 %t/thumb.asm %t/arm.obj 2>&1 | FileCheck %s --check-prefix=ARM-MODE
 # RUN: not llvm-armasm64 -32 %t/aarch64.asm %t/arm64-32.obj 2>&1 | FileCheck %s --check-prefix=ARM32-ONLY
 # RUN: not llvm-armasm64 -oldit %t/aarch64.asm %t/arm64-oldit.obj 2>&1 | FileCheck %s --check-prefix=ARM32-ONLY
-# RUN: not llvm-armasm64 -funcOverride:foo %t/aarch64.asm %t/arm64-fo.obj 2>&1 | FileCheck %s --check-prefix=FUNCOVERRIDE
+# RUN: llvm-armasm64 -funcOverride:foo %t/aarch64.asm %t/arm64-fo.obj
+# RUN: llvm-readobj --symbols --coff-directives %t/arm64-fo.obj | FileCheck %s --check-prefix=FUNCOVERRIDE
 # RUN: not llvm-armasm %t/code32.asm %t/code32.obj 2>&1 | FileCheck %s --check-prefix=CODE32
 # RUN: not llvm-armasm -machine X86 %t/thumb.asm %t/x86.obj 2>&1 | FileCheck %s --check-prefix=MACHINE
 # RUN: llvm-armasm %t/rn64.asm %t/rn32.obj
@@ -37,7 +38,9 @@
 # ARMCE: Machine: IMAGE_FILE_MACHINE_ARM (0x1C0)
 # ARM-MODE: error: -32 (ARM instruction set) is not supported
 # ARM32-ONLY: is only supported for 32-bit ARM assembly
-# FUNCOVERRIDE: (function overriding) is not supported
+# FUNCOVERRIDE: Name: foo_$fo_default$
+# FUNCOVERRIDE: Name: foo_$fo$
+# FUNCOVERRIDE: Directive(s):  /ALTERNATENAME:foo_$fo$=foo_$fo_default$
 # CODE32: code32.asm(2) : error: ARM instructions are not supported; only Thumb-2 code can be assembled for Windows on ARM
 # MACHINE: error: invalid machine type 'X86'
 # RN64: rn64.asm(1) : error A2034: unknown opcode: RN

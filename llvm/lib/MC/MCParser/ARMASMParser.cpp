@@ -5590,6 +5590,12 @@ bool ARMASMParser::handleImport(const SourceLine &Line, StringRef First,
   if (!Weak.equals_insensitive("WEAK"))
     return fatal(Line, "A2135: attribute does not pertain to a relocatable "
                        "module; ignored, weak expected");
+  // "IMPORT sym, WEAK" (without a fallback symbol) declares an external symbol.
+  if (Fallback.empty() && WeakOperand.empty() && Operands.size() == 2) {
+    if (!Conditional)
+      Out.emitSymbolAttribute(getSymbol(Name), MCSA_Global);
+    return false;
+  }
   if (Fallback.empty() || !WeakOperand.empty())
     return fatal(Line, "A2003: improper line syntax");
   if (Fallback == Name || hasInternalSymbol(Fallback) ||

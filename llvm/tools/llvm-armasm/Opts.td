@@ -38,7 +38,7 @@ def sha256 : ARMASMFlag<"gh:SHA_256">,
              HelpText<"Use SHA-256 source checksums in debug information">;
 def function_override : ARMASMJoined<"funcOverride:">,
                         MetaVarName<"<function>">,
-                        HelpText<"Emit function overriding support (not supported)">;
+                        HelpText<"Emit function overriding support">;
 def error_report : ARMASMJoined<"errorReport:">,
                    MetaVarName<"<mode>">, Flags<[HelpHidden]>;
 def guard_ehcont : ARMASMFlag<"guard:ehcont">,
