@@ -60,7 +60,17 @@ static constexpr std::pair<StringLiteral, StringLiteral> MtNsHrefsPrefixes[] = {
     {"urn:schemas-microsoft-com:asm.v3", "ms_asmv3"},
     {"http://schemas.microsoft.com/SMI/2005/WindowsSettings",
      "ms_windowsSettings"},
-    {"urn:schemas-microsoft-com:compatibility.v1", "ms_compatibilityv1"}};
+    {"urn:schemas-microsoft-com:compatibility.v1", "ms_compatibilityv1"},
+    {"http://schemas.microsoft.com/SMI/2011/WindowsSettings",
+     "ms_windowsSettings2011"},
+    {"http://schemas.microsoft.com/SMI/2016/WindowsSettings",
+     "ms_windowsSettings2016"},
+    {"http://schemas.microsoft.com/SMI/2017/WindowsSettings",
+     "ms_windowsSettings2017"},
+    {"http://schemas.microsoft.com/SMI/2019/WindowsSettings",
+     "ms_windowsSettings2019"},
+    {"http://schemas.microsoft.com/SMI/2020/WindowsSettings",
+     "ms_windowsSettings2020"}};
 
 static bool xmlStringsEqual(const unsigned char *A, const unsigned char *B) {
   // Handle null pointers.  Comparison of 2 null pointers returns true because
@@ -71,9 +81,10 @@ static bool xmlStringsEqual(const unsigned char *A, const unsigned char *B) {
 }
 
 static bool isMergeableElement(const unsigned char *ElementName) {
-  for (StringRef S : {"application", "assembly", "assemblyIdentity",
-                      "compatibility", "noInherit", "requestedExecutionLevel",
-                      "requestedPrivileges", "security", "trustInfo"}) {
+  for (StringRef S :
+       {"application", "assembly", "assemblyIdentity", "compatibility",
+        "noInherit", "requestedExecutionLevel", "requestedPrivileges",
+        "security", "trustInfo", "windowsSettings"}) {
     if (S == FROM_XML_CHAR(ElementName)) {
       return true;
     }
@@ -261,11 +272,13 @@ static Error mergeAttributes(xmlNodePtr OriginalNode,
     // namespace that doesn't use the attribute.
     xmlAttrPtr NewProp =
         xmlNewProp(OriginalNode, Attribute->name, Attribute->children->content);
-    Expected<xmlNsPtr> ExplicitOrError =
-        searchOrDefine(Attribute->ns->href, OriginalNode);
-    if (!ExplicitOrError)
-      return ExplicitOrError.takeError();
-    NewProp->ns = std::move(ExplicitOrError.get());
+    if (Attribute->ns) {
+      Expected<xmlNsPtr> ExplicitOrError =
+          searchOrDefine(Attribute->ns->href, OriginalNode);
+      if (!ExplicitOrError)
+        return ExplicitOrError.takeError();
+      NewProp->ns = std::move(ExplicitOrError.get());
+    }
   }
   return Error::success();
 }
@@ -394,14 +407,15 @@ static Error mergeNamespaces(xmlNodePtr OriginalNode,
       // implicitly inherited.
     } else if (getNamespaceWithPrefix(nullptr, NonDominantNode)) {
       if (DominantNode->parent) {
-        xmlNsPtr ClosestDefault = getClosestDefault(DominantNode->parent);
-        Expected<xmlNsPtr> EC =
-            searchOrDefine(ClosestDefault->href, DominantNode);
-        if (!EC) {
-          return EC.takeError();
+        if (xmlNsPtr ClosestDefault = getClosestDefault(DominantNode->parent)) {
+          Expected<xmlNsPtr> EC =
+              searchOrDefine(ClosestDefault->href, DominantNode);
+          if (!EC) {
+            return EC.takeError();
+          }
+          xmlNsPtr ExplicitDefault = std::move(EC.get());
+          explicateNamespace(ExplicitDefault, DominantNode);
         }
-        xmlNsPtr ExplicitDefault = std::move(EC.get());
-        explicateNamespace(ExplicitDefault, DominantNode);
       }
     }
   } else {
@@ -446,14 +460,15 @@ static Error mergeNamespaces(xmlNodePtr OriginalNode,
         // default definition still applies to all children, so they must be
         // updated to explicitly refer to the namespace they had previously
         // been inheriting implicitly.
-        xmlNsPtr ClosestDefault = getClosestDefault(NonDominantNode);
-        Expected<xmlNsPtr> EC =
-            searchOrDefine(ClosestDefault->href, NonDominantNode);
-        if (!EC) {
-          return EC.takeError();
+        if (xmlNsPtr ClosestDefault = getClosestDefault(NonDominantNode)) {
+          Expected<xmlNsPtr> EC =
+              searchOrDefine(ClosestDefault->href, NonDominantNode);
+          if (!EC) {
+            return EC.takeError();
+          }
+          xmlNsPtr ExplicitDefault = std::move(EC.get());
+          explicateNamespace(ExplicitDefault, NonDominantNode);
         }
-        xmlNsPtr ExplicitDefault = std::move(EC.get());
-        explicateNamespace(ExplicitDefault, NonDominantNode);
       }
     }
   }
@@ -476,7 +491,7 @@ static bool isRecognizedNamespace(const unsigned char *NsHref) {
 }
 
 static bool hasRecognizedNamespace(xmlNodePtr Node) {
-  return isRecognizedNamespace(Node->ns->href);
+  return Node->ns && isRecognizedNamespace(Node->ns->href);
 }
 
 // Ensure a node's inherited namespace is actually defined in the tree it

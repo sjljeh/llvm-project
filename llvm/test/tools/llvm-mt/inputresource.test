@@ -1,0 +1,49 @@
+REQUIRES: libxml2
+
+RUN: rm -rf %t && split-file %s %t
+RUN: llvm-rc /fo %t/manifest.res %t/manifest.rc
+RUN: llvm-cvtres /machine:X64 /out:%t/manifest.obj %t/manifest.res
+
+# Extract RT_MANIFEST #1 explicitly via -inputresource:file;#1.
+RUN: llvm-mt -nologo "-inputresource:%t/manifest.obj;#1" -out:%t/extracted.manifest
+RUN: FileCheck %s --check-prefix=EXTRACTED --input-file=%t/extracted.manifest
+
+EXTRACTED:      <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+EXTRACTED:        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+EXTRACTED:      </assembly>
+
+# Default resource ID is #1 when ;#id is omitted, and can be merged with -manifest.
+RUN: llvm-mt -nologo -inputresource:%t/manifest.obj -manifest %t/extra.manifest -out:%t/merged.manifest
+RUN: FileCheck %s --check-prefix=MERGED --input-file=%t/merged.manifest
+
+MERGED: <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+MERGED: <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+
+# Missing resource ID produces a clean error.
+RUN: not llvm-mt -nologo "-inputresource:%t/manifest.obj;#2" -out:%t/none.manifest 2>&1 | FileCheck %s --check-prefix=NOTFOUND
+NOTFOUND: llvm-mt: error: {{.*}}manifest resource not found
+
+#--- manifest.rc
+1 24 "base.manifest"
+
+#--- base.manifest
+<?xml version="1.0" encoding="UTF-8"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo>
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+</assembly>
+
+#--- extra.manifest
+<?xml version="1.0" encoding="UTF-8"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+</assembly>
