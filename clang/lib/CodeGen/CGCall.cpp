@@ -2462,7 +2462,7 @@ static void getTrivialDefaultFunctionAttributes(
                                  CodeGenOpts.getFramePointer()));
     }
 
-    if (CodeGenOpts.NullPointerIsValid)
+    if (CodeGenOpts.NullPointerIsValid || LangOpts.EHAsynch)
       FuncAttrs.addAttribute(llvm::Attribute::NullPointerIsValid);
 
     if (LangOpts.getDefaultExceptionMode() == LangOptions::FPE_Ignore)
