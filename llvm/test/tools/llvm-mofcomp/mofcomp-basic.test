@@ -1,0 +1,292 @@
+# RUN: rm -rf %t && split-file %s %t
+# RUN: llvm-mofcomp -check -I:%t/inc %t/sample.mof
+# RUN: llvm-mofcomp /check /WMI /I:%t/inc %t/sample.mof
+# RUN: llvm-mofcomp -WMI -I:%t/inc -B:%t/sample.bmf %t/sample.mof
+# RUN: %python %t/verify_bmf.py %t/sample.bmf | FileCheck %s --check-prefix=BMF
+#
+# Test response file (@rsp) and case-insensitive /b: flag
+# RUN: %python %t/mk_inputs.py %t
+# RUN: llvm-mofcomp @%t/args.rsp
+# RUN: %python %t/verify_bmf.py %t/from_rsp.bmf | FileCheck %s --check-prefix=BMF
+#
+# Test UTF-16LE input with BOM
+# RUN: llvm-mofcomp -WMI '-N:root\wmi' -B:%t/utf16.bmf %t/utf16.mof
+# RUN: %python %t/verify_bmf.py %t/utf16.bmf | FileCheck %s --check-prefix=UTF16
+
+# BMF: OUTER: sig=FOMB comp_type=1 ds_magic=44530001 size_ok=True
+# BMF: INNER: sig=FOMB ver=1 flags=1 nobj=5
+# BMF: OBJ[0] class=IncludedBase super=None ns=\\.\root\WMI nprops=3 nmeths=0
+# BMF: OBJ[1] class=Package super=None ns=\\.\root\WMI nprops=3 nmeths=0
+# BMF:   PROP Bytes vt=0x2011 quals=[('WmiDataId', 1), ('read', True), ('MAX', 16), ('CIMTYPE', 'uint8')]
+# BMF: OBJ[2] class=SampleEvent super=WMIEvent ns=\\.\root\WMI nprops=4 nmeths=0
+# BMF: OBJ[3] class=SampleDevice super=None ns=\\.\root\WMI nprops=9 nmeths=4
+# BMF:   PROP ConnectorType vt=0x13 quals=[('WmiDataId', 1), ('read', True), ('WmiEnum', ['0=I80421=Serial', '2=USB']), ('CIMTYPE', 'uint32')]
+# BMF:   PROP Data vt=0xd quals=[('WmiDataId', 2), ('read', True), ('CIMTYPE', 'object:Package')]
+# BMF:   PROP Items vt=0x200d quals=[('WmiDataId', 4), ('WmiSizeIs', 'ItemCount'), ('CIMTYPE', 'object:Package')]
+# BMF:   PROP Stamp vt=0x65 quals=[('WmiDataId', 5), ('CIMTYPE', 'datetime')]
+# BMF:   METHOD Dummy vt=0x0 param_objs=0
+# BMF:   METHOD SetOnly vt=0x200d param_objs=1
+# BMF:     SUB[0] props=[('Val', '0x13', [('in', True), ('ID', 0), ('CIMTYPE', 'uint32')]), ('__CLASS', '0x8', [])]
+# BMF:   METHOD Control vt=0x200d param_objs=2
+# BMF:     SUB[0] props=[('InData', '0x13', [('in', True), ('ID', 0), ('CIMTYPE', 'uint32')]), ('__CLASS', '0x8', [])]
+# BMF:     SUB[1] props=[('OutData', '0x13', [('out', True), ('ID', 1), ('CIMTYPE', 'uint32')]), ('__CLASS', '0x8', [])]
+# BMF:   METHOD Compute vt=0x200d param_objs=2
+# BMF:     SUB[0] props=[('X', '0x13', [('in', True), ('ID', 0), ('CIMTYPE', 'uint32')]), ('__CLASS', '0x8', [])]
+# BMF:     SUB[1] props=[('ReturnValue', '0x13', [('out', True), ('CIMTYPE', 'uint32')]), ('__CLASS', '0x8', [])]
+# BMF: OBJ[4] inst=SampleDevice super=None ns=\\.\root\WMI nprops=3 nmeths=0
+# BMF: FOOTER: magic=BMOFQUALFLAVOR11 has_cimtype=True has_id=True has_amended=True
+
+# UTF16: OUTER: sig=FOMB comp_type=1 ds_magic=44530001 size_ok=True
+# UTF16: INNER: sig=FOMB ver=1 flags=1 nobj=1
+# UTF16: OBJ[0] class=Utf16Class super=None ns=root\wmi nprops=3 nmeths=0
+
+#--- inc/inc.mof
+qualifier CustomTag : boolean = false, Scope(class, property), Flavor(ToSubclass);
+
+[WMI, guid("{11111111-2222-3333-4444-555555555550}")]
+class IncludedBase
+{
+    [WmiDataId(1), read]
+    uint32 BaseField;
+};
+
+#--- sample.mof
+#PRAGMA AUTORECOVER
+#pragma namespace("\\\\.\\root\\WMI")
+#pragma classflags("forceupdate")
+#pragma include("inc.mof")
+
+/* Embedded structure class */
+[WMI,
+ Locale("MS\\0x409"),
+ Description("Embedded package") : amended,
+ guid("{11111111-2222-3333-4444-555555555551}")]
+class Package
+{
+    [WmiDataId(1), read]
+    uint8 Bytes[16];
+};
+
+[WMI, Dynamic, Provider("WMIProv"),
+ guid("{11111111-2222-3333-4444-555555555552}")]
+class SampleEvent : WMIEvent
+{
+    [WmiDataId(1), read]
+    string Message;
+};
+
+[WMI, Dynamic, Provider("WMIProv"),
+ CustomTag,
+ Description("Main sample device") : amended,
+ guid("{11111111-2222-3333-4444-555555555553}")]
+class SampleDevice
+{
+    [key, read]
+    string InstanceName;
+
+    [read]
+    boolean Active;
+
+    [WmiDataId(1), read,
+     WmiEnum{"0=I8042"
+             "1=Serial",
+             "2=USB"}]
+    uint32 ConnectorType;
+
+    [WmiDataId(2), read]
+    Package Data;
+
+    [WmiDataId(3), read]
+    uint32 ItemCount = 0;
+
+    [WmiDataId(4), WmiSizeIs("ItemCount")]
+    Package Items[];
+
+    [WmiDataId(5)]
+    datetime Stamp;
+
+    [Implemented, WmiMethodId(1)]
+    void Dummy();
+
+    [Implemented, WmiMethodId(2)]
+    void SetOnly([in] uint32 Val);
+
+    [Implemented, WmiMethodId(3)]
+    void Control([in] uint32 InData, [out] uint32 OutData);
+
+    [Implemented, WmiMethodId(4)]
+    uint32 Compute([in] uint32 X);
+};
+
+instance of SampleDevice as $Inst1
+{
+    InstanceName = "Default";
+};
+
+#--- utf16_src.mof
+[WMI, guid("{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}")]
+class Utf16Class
+{
+    [WmiDataId(1), read]
+    uint64 Counter;
+};
+
+#--- mk_inputs.py
+import pathlib, sys
+
+d = pathlib.Path(sys.argv[1])
+rsp_lines = [
+    "/WMI",
+    f'"-I:{d / "inc"}"',
+    f'"/b:{d / "from_rsp.bmf"}"',
+    f'"{d / "sample.mof"}"',
+]
+(d / "args.rsp").write_text("\n".join(rsp_lines) + "\n", encoding="utf-8")
+
+txt = (d / "utf16_src.mof").read_text(encoding="utf-8")
+(d / "utf16.mof").write_bytes(b"\xff\xfe" + txt.encode("utf-16-le"))
+
+#--- verify_bmf.py
+import struct, sys
+
+def mrcf_decompress(comp_data, expected_size):
+    assert comp_data[:4] == b"DS\x00\x01"
+    src = comp_data[4:]
+    bit_pos = 0
+    total_bits = len(src) * 8
+    def get_bits(n):
+        nonlocal bit_pos
+        v = 0
+        for i in range(n):
+            if bit_pos >= total_bits:
+                return None
+            if (src[bit_pos >> 3] >> (bit_pos & 7)) & 1:
+                v |= (1 << i)
+            bit_pos += 1
+        return v
+    out = bytearray()
+    while bit_pos < total_bits and len(out) < expected_size:
+        b0, b1 = get_bits(1), get_bits(1)
+        if b0 is None or b1 is None:
+            break
+        if b0 == 0 and b1 == 1:
+            out.append(get_bits(7))
+        elif b0 == 1 and b1 == 0:
+            out.append(get_bits(7) | 0x80)
+        else:
+            if b0 == 0 and b1 == 0:
+                offset = get_bits(6)
+                if not offset:
+                    break
+            else:
+                b2 = get_bits(1)
+                if b2 == 0:
+                    offset = get_bits(8) + 64
+                else:
+                    v = get_bits(12)
+                    if v == 0xFFF:
+                        continue
+                    offset = v + 320
+            k = 0
+            while get_bits(1) == 0:
+                k += 1
+            length = 2 if k == 0 else ((1 << k) + get_bits(k) + 1)
+            for _ in range(length):
+                out.append(out[-offset])
+    return bytes(out)
+
+def read_wstr(b, off):
+    e = off
+    while e + 1 < len(b) and (b[e] or b[e + 1]):
+        e += 2
+    return b[off:e].decode("utf-16le")
+
+def parse_val(b, off, vt):
+    if vt == 0x0B:
+        return bool(struct.unpack_from("<h", b, off)[0])
+    if vt == 0x03:
+        return struct.unpack_from("<i", b, off)[0]
+    if vt == 0x08:
+        return read_wstr(b, off)
+    if vt == 0x2008:
+        arr_sz, nd, cnt, rsz = struct.unpack_from("<IIII", b, off)
+        p = off + 16
+        res = []
+        for _ in range(cnt):
+            s = read_wstr(b, p)
+            res.append(s)
+            p += (len(s) + 1) * 2
+        return res
+    return f"vt=0x{vt:x}"
+
+def parse_quals(b, off):
+    qsz, qcnt = struct.unpack_from("<II", b, off)
+    p = off + 8
+    out = []
+    for _ in range(qcnt):
+        sz, vt, no, vo = struct.unpack_from("<IIII", b, p)
+        n = read_wstr(b, p + 16 + no)
+        v = parse_val(b, p + 16 + vo, vt) if vo != 0xFFFFFFFF else None
+        out.append((n, v))
+        p += sz
+    return out
+
+def parse_props_list(b, off):
+    psz, pcnt = struct.unpack_from("<II", b, off)
+    p = off + 8
+    out = []
+    for _ in range(pcnt):
+        sz, vt, no, vo, qo = struct.unpack_from("<IIIII", b, p)
+        n = read_wstr(b, p + 20 + no)
+        val = parse_val(b, p + 20 + vo, vt) if (vo != 0xFFFFFFFF and vt in (0x08, 0x03, 0x0B)) else None
+        qs = parse_quals(b, p + 20 + qo) if qo != 0xFFFFFFFF else []
+        out.append((n, vt, val, qs, vo, p + 20))
+        p += sz
+    return psz, out
+
+raw = open(sys.argv[1], "rb").read()
+sig, ct, cl, ul = struct.unpack_from("<4sIII", raw, 0)
+dec = mrcf_decompress(raw[16:], ul)
+print(f"OUTER: sig={sig.decode('ascii')} comp_type={ct} ds_magic={raw[16:20].hex()} size_ok={cl == len(raw) - 16 and len(dec) == ul}")
+
+isig, main_len, ver, flags, nobj = struct.unpack_from("<4sIIII", dec, 0)
+print(f"INNER: sig={isig.decode('ascii')} ver={ver} flags={flags} nobj={nobj}")
+
+p = 20
+for idx in range(nobj):
+    osz, oflags, qlen, moff, otype = struct.unpack_from("<IIIII", dec, p)
+    prop_start = p + 20 + qlen
+    psz, props = parse_props_list(dec, prop_start)
+    meth_start = p + 20 + moff
+    assert meth_start == prop_start + psz
+    msz, meths = parse_props_list(dec, meth_start)
+    cls = next((pr[2] for pr in props if pr[0] == "__CLASS"), None)
+    sup = next((pr[2] for pr in props if pr[0] == "__SUPERCLASS"), None)
+    ns = next((pr[2] for pr in props if pr[0] == "__NAMESPACE"), None)
+    kind = "inst" if otype == 1 else "class"
+    print(f"OBJ[{idx}] {kind}={cls} super={sup} ns={ns} nprops={len(props)} nmeths={len(meths)}")
+    for pn, pvt, pval, pqs, _, _ in props:
+        if pn in ("Bytes", "ConnectorType", "Data", "Items", "Stamp"):
+            print(f"  PROP {pn} vt=0x{pvt:x} quals={pqs}")
+    for mn, mvt, _, mqs, mvo, mbase in meths:
+        if mvt == 0x200D and mvo != 0xFFFFFFFF:
+            ao = mbase + mvo
+            asz, nd, cnt, rsz = struct.unpack_from("<IIII", dec, ao)
+            print(f"  METHOD {mn} vt=0x{mvt:x} param_objs={cnt}")
+            ep = ao + 16
+            for j in range(cnt):
+                e_sz, e_fl, e_ql, e_mo, e_ot = struct.unpack_from("<IIIII", dec, ep)
+                assert e_fl == 0xFFFFFFFF and e_ql == 0 and e_ot == 1
+                _, eprops = parse_props_list(dec, ep + 20)
+                summary = [(epn, hex(epvt), epqs) for epn, epvt, _, epqs, _, _ in eprops]
+                print(f"    SUB[{j}] props={summary}")
+                ep += e_sz
+        else:
+            print(f"  METHOD {mn} vt=0x{mvt:x} param_objs=0")
+    p += osz
+
+fmagic = dec[main_len:main_len + 16].decode("ascii")
+fcnt = struct.unpack_from("<I", dec, main_len + 16)[0]
+flavs = [struct.unpack_from("<II", dec, main_len + 20 + 8 * i) for i in range(fcnt)]
+fset = {fl for _, fl in flavs}
+print(f"FOOTER: magic={fmagic} has_cimtype={0x03 in fset} has_id={0x11 in fset} has_amended={0x80 in fset}")

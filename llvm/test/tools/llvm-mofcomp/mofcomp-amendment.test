@@ -1,0 +1,80 @@
+# RUN: rm -rf %t && split-file %s %t
+# RUN: llvm-mofcomp -Amendment:ms_409 -MOF:%t/neutral.mof -MFL:%t/local.mfl %t/input.mof
+# RUN: FileCheck %s --check-prefix=MOF --input-file=%t/neutral.mof
+# RUN: FileCheck %s --check-prefix=MFL --input-file=%t/local.mfl
+#
+# Verify both generated files are valid MOF and compile cleanly to .bmf.
+# RUN: llvm-mofcomp -check %t/neutral.mof
+# RUN: llvm-mofcomp -check %t/local.mfl
+# RUN: llvm-mofcomp -B:%t/neutral.bmf %t/neutral.mof
+#
+# Verify a MOF with no amended qualifiers produces a minimal MFL.
+# RUN: llvm-mofcomp -Amendment:ms_409 -MOF:%t/plain_out.mof -MFL:%t/plain_out.mfl %t/plain.mof
+# RUN: FileCheck %s --check-prefix=PLAIN-MFL --input-file=%t/plain_out.mfl
+
+# MOF: #pragma autorecover
+# MOF: #pragma namespace("\\\\.\\Root\\WMI")
+# MOF: [WMI, Dynamic, Provider("WMIProv"), guid("{12345678-1234-1234-1234-123456789ABC}")]
+# MOF-NOT: Amended
+# MOF: class MyDriverInfo
+# MOF: [WmiDataId(1), read, MAX(8)] uint8 RawBytes[];
+# MOF: [WmiDataId(2), read] uint32 Count;
+# MOF: [Implemented, WmiMethodId(1)] void DoAction([in] uint32 Code);
+# MOF: class PlainClass
+
+# MFL: #pragma autorecover
+# MFL: #pragma namespace("\\\\.\\Root\\WMI")
+# MFL: instance of __namespace{ name="ms_409";};
+# MFL: #pragma namespace("\\\\.\\Root\\WMI\\ms_409")
+# MFL: [AMENDMENT, LOCALE(0x409), Description("Localized driver info") : Amended]
+# MFL: class MyDriverInfo
+# MFL: [DisplayName("Raw Buffer") : Amended, Description("Eight raw bytes") : Amended] uint8 RawBytes[];
+# MFL-NOT: Count
+# MFL: [Description("Perform action") : Amended] void DoAction([Description("Action code") : Amended] uint32 Code);
+# MFL-NOT: PlainClass
+
+# PLAIN-MFL: #pragma autorecover
+# PLAIN-MFL-NOT: AMENDMENT
+
+#--- input.mof
+#pragma autorecover
+#pragma namespace("\\\\.\\Root\\WMI")
+
+[WMI,
+ Dynamic,
+ Provider("WMIProv"),
+ Description("Localized driver info") : amended,
+ guid("{12345678-1234-1234-1234-123456789ABC}")]
+class MyDriverInfo
+{
+    [WmiDataId(1),
+     read,
+     DisplayName("Raw Buffer") : amended,
+     Description("Eight raw bytes") : amended]
+    uint8 RawBytes[8];
+
+    [WmiDataId(2), read]
+    uint32 Count;
+
+    [Implemented,
+     WmiMethodId(1),
+     Description("Perform action") : amended]
+    void DoAction([in, Description("Action code") : amended] uint32 Code);
+};
+
+[WMI, guid("{12345678-1234-1234-1234-123456789ABD}")]
+class PlainClass
+{
+    [WmiDataId(1), read]
+    uint32 Value;
+};
+
+#--- plain.mof
+#pragma autorecover
+
+[WMI, guid("{12345678-1234-1234-1234-123456789ABE}")]
+class OnlyNeutral
+{
+    [WmiDataId(1), read]
+    uint32 Value;
+};
