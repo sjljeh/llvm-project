@@ -61,7 +61,8 @@
 ; CODEVIEW-NEXT:     Compile3Sym {
 ; CODEVIEW-NEXT:       Kind: S_COMPILE3 (0x113C)
 ; CODEVIEW-NEXT:       Language: Cpp (0x1)
-; CODEVIEW-NEXT:       Flags [ (0x0)
+; CODEVIEW-NEXT:       Flags [ (0x4000)
+; CODEVIEW-NEXT:         HotPatch (0x4000)
 ; CODEVIEW-NEXT:       ]
 ; CODEVIEW-NEXT:       Machine: X64 (0xD0)
 ; CODEVIEW-NEXT:       FrontendVersion: 17.0.0.0
