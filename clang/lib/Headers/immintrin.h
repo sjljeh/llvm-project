@@ -663,6 +663,31 @@ _interlockedbittestandreset16_HLERelease(short *_BitBase, short _BitPos) {
   return _Res;
 }
 #endif
+#if defined(__x86_64__) && !defined(__arm64ec__)
+/*----------------------------------------------------------------------------*\
+|* 128-bit by 64-bit integer division
+\*----------------------------------------------------------------------------*/
+static __inline__ unsigned __int64 __DEFAULT_FN_ATTRS
+_udiv128(unsigned __int64 _HighDividend, unsigned __int64 _LowDividend,
+         unsigned __int64 _Divisor, unsigned __int64 *_Remainder) {
+  __asm__ __volatile__("{divq %2|div %2}"
+                       : "+a"(_LowDividend), "+d"(_HighDividend)
+                       : "r"(_Divisor)
+                       : "cc");
+  *_Remainder = _HighDividend;
+  return _LowDividend;
+}
+static __inline__ __int64 __DEFAULT_FN_ATTRS
+_div128(__int64 _HighDividend, __int64 _LowDividend, __int64 _Divisor,
+        __int64 *_Remainder) {
+  __asm__ __volatile__("{idivq %2|idiv %2}"
+                       : "+a"(_LowDividend), "+d"(_HighDividend)
+                       : "r"(_Divisor)
+                       : "cc");
+  *_Remainder = _HighDividend;
+  return _LowDividend;
+}
+#endif
 #ifdef __cplusplus
 }
 #endif
