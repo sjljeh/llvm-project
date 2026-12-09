@@ -1971,12 +1971,12 @@ void createEdataChunks(SymbolTable &symtab, std::vector<Chunk *> &chunks) {
   assert(baseOrdinal >= 1);
 
   // link.exe names the module as the .def file's LIBRARY statement does, if
-  // there is one.
+  // there is one (appending .dll/.exe when no extension is given).
   Configuration &config = symtab.ctx.config;
   bool linkExe = config.linkExeLayout();
   auto *dllName = make<StringChunk>(
       linkExe && !config.importName.empty()
-          ? StringRef(config.importName)
+          ? saver().save(symtab.ctx.driver.getImportName(/*asLib=*/false))
           : sys::path::filename(config.outputFile));
   auto *addressTab = make<AddressTableChunk>(symtab, baseOrdinal, maxOrdinal);
   std::vector<Chunk *> names;

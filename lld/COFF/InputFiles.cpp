@@ -1121,45 +1121,73 @@ ArrayRef<uint8_t> ObjFile::getDebugSection(StringRef secName) {
 // PCHSignature member. S_COMPILE3 stores compile-time cmd-line flags. This is
 // currently used to initialize the hotPatchable member.
 void ObjFile::initializeFlags() {
+  bool isMasm = false;
   ArrayRef<uint8_t> data = getDebugSection(".debug$S");
-  if (data.empty())
-    return;
+  if (!data.empty()) {
+    DebugSubsectionArray subsections;
 
-  DebugSubsectionArray subsections;
+    BinaryStreamReader reader(data, llvm::endianness::little);
+    ExitOnError exitOnErr;
+    exitOnErr(reader.readArray(subsections, data.size()));
 
-  BinaryStreamReader reader(data, llvm::endianness::little);
-  ExitOnError exitOnErr;
-  exitOnErr(reader.readArray(subsections, data.size()));
+    for (const DebugSubsectionRecord &ss : subsections) {
+      if (ss.kind() != DebugSubsectionKind::Symbols)
+        continue;
 
-  for (const DebugSubsectionRecord &ss : subsections) {
-    if (ss.kind() != DebugSubsectionKind::Symbols)
-      continue;
+      unsigned offset = 0;
 
-    unsigned offset = 0;
-
-    // Only parse the first two records. We are only looking for S_OBJNAME
-    // and S_COMPILE3, and they usually appear at the beginning of the
-    // stream.
-    for (unsigned i = 0; i < 2; ++i) {
-      Expected<CVSymbol> sym = readSymbolFromStream(ss.getRecordData(), offset);
-      if (!sym) {
-        consumeError(sym.takeError());
-        return;
+      // Only parse the first two records. We are only looking for S_OBJNAME
+      // and S_COMPILE3, and they usually appear at the beginning of the
+      // stream.
+      for (unsigned i = 0; i < 2; ++i) {
+        Expected<CVSymbol> sym =
+            readSymbolFromStream(ss.getRecordData(), offset);
+        if (!sym) {
+          consumeError(sym.takeError());
+          break;
+        }
+        if (sym->kind() == SymbolKind::S_COMPILE3) {
+          auto cs = cantFail(
+              SymbolDeserializer::deserializeAs<Compile3Sym>(sym.get()));
+          hotPatchable =
+              (cs.Flags & CompileSym3Flags::HotPatch) != CompileSym3Flags::None;
+          if (cs.getLanguage() == SourceLanguage::Masm)
+            isMasm = true;
+        }
+        if (sym->kind() == SymbolKind::S_OBJNAME) {
+          auto objName = cantFail(
+              SymbolDeserializer::deserializeAs<ObjNameSym>(sym.get()));
+          if (objName.Signature)
+            pchSignature = objName.Signature;
+        }
+        offset += sym->length();
       }
-      if (sym->kind() == SymbolKind::S_COMPILE3) {
-        auto cs =
-            cantFail(SymbolDeserializer::deserializeAs<Compile3Sym>(sym.get()));
-        hotPatchable =
-            (cs.Flags & CompileSym3Flags::HotPatch) != CompileSym3Flags::None;
-      }
-      if (sym->kind() == SymbolKind::S_OBJNAME) {
-        auto objName = cantFail(SymbolDeserializer::deserializeAs<ObjNameSym>(
-            sym.get()));
-        if (objName.Signature)
-          pchSignature = objName.Signature;
-      }
-      offset += sym->length();
     }
+  }
+
+  if (symtab.ctx.config.kernel && !isMasm &&
+      !(feat00Flags & COFF::Feat00Flags::Kernel)) {
+    bool isCompiledObj = feat00Flags != 0;
+    if (!isCompiledObj) {
+      for (Chunk *c : chunks) {
+        if (auto *sc = dyn_cast<SectionChunk>(c)) {
+          if (sc->getSize() == 0)
+            continue;
+          StringRef secName = sc->getSectionName();
+          if (secName == ".idata" || secName.starts_with(".idata$") ||
+              secName == ".edata" || secName.starts_with(".edata$") ||
+              secName == ".rsrc" || secName.starts_with(".rsrc$"))
+            continue;
+        }
+        isCompiledObj = true;
+        break;
+      }
+    }
+    if (isCompiledObj)
+      Warn(symtab.ctx, 4257)
+          << this
+          << ": object file was not compiled for kernel mode; the image might "
+             "not run [LNK4257]";
   }
 }
 
