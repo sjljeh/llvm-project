@@ -502,6 +502,15 @@ void CodeGenFunction::EmitEndEHSpec(const Decl *D) {
   }
 }
 
+namespace {
+struct EmitSEHTryScopeEnd final : EHScopeStack::Cleanup {
+  void Emit(CodeGenFunction &CGF, Flags F) override {
+    if (CGF.HaveInsertPoint() && CGF.getInvokeDest())
+      CGF.EmitSehTryScopeEnd();
+  }
+};
+} // end anonymous namespace
+
 void CodeGenFunction::EmitCXXTryStmt(const CXXTryStmt &S) {
   const llvm::Triple &T = Target.getTriple();
   // If we encounter a try statement on in an OpenMP target region offloaded to
@@ -534,6 +543,7 @@ void CodeGenFunction::EnterCXXTryStmt(const CXXTryStmt &S, bool IsFnTryBlock) {
   unsigned NumHandlers = S.getNumHandlers();
   EHCatchScope *CatchScope = EHStack.pushCatch(NumHandlers);
 
+  bool HasCatchAll = false;
   for (unsigned I = 0; I != NumHandlers; ++I) {
     const CXXCatchStmt *C = S.getHandler(I);
 
@@ -559,11 +569,17 @@ void CodeGenFunction::EnterCXXTryStmt(const CXXTryStmt &S, bool IsFnTryBlock) {
     } else {
       // No exception decl indicates '...', a catch-all.
       CatchScope->setHandler(I, CGM.getCXXABI().getCatchAllTypeInfo(), Handler);
-      // Under async exceptions, catch(...) need to catch HW exception too
-      // Mark scope with SehTryBegin as a SEH __try scope
-      if (getLangOpts().EHAsynch)
-        EmitSehTryScopeBegin();
+      HasCatchAll = true;
     }
+  }
+  // Under async exceptions, catch(...) needs to catch HW exceptions too.
+  // Mark the scope with seh.try.begin and push a normal-only cleanup so every
+  // normal exit edge leaving the try (fallthrough, goto, break, continue,
+  // return) emits llvm.seh.try.end() before popping the catch scope.
+  if (HasCatchAll && getLangOpts().EHAsynch) {
+    if (HaveInsertPoint())
+      EmitSehTryScopeBegin();
+    EHStack.pushCleanup<EmitSEHTryScopeEnd>(NormalCleanup);
   }
 }
 
@@ -1119,6 +1135,16 @@ void CodeGenFunction::WasmEmitFallthroughRethrow(
 
 void CodeGenFunction::ExitCXXTryStmt(const CXXTryStmt &S, bool IsFnTryBlock) {
   unsigned NumHandlers = S.getNumHandlers();
+  if (getLangOpts().EHAsynch) {
+    for (unsigned I = 0; I != NumHandlers; ++I) {
+      if (!S.getHandler(I)->getExceptionDecl()) {
+        // Emit llvm.seh.try.end() on every normal exit edge leaving the try
+        // body before popping the catch scope.
+        PopCleanupBlock();
+        break;
+      }
+    }
+  }
   EHCatchScope &CatchScope = cast<EHCatchScope>(*EHStack.begin());
   assert(CatchScope.getNumHandlers() == NumHandlers);
   llvm::BasicBlock *DispatchBlock = CatchScope.getCachedEHDispatchBlock();
@@ -1720,13 +1746,6 @@ emitSEHFinallyBailoutDispatch(CodeGenFunction &CGF,
     CGF.EmitBlock(Continue);
   return DispatchBlock;
 }
-
-struct EmitSEHTryScopeEnd final : EHScopeStack::Cleanup {
-  void Emit(CodeGenFunction &CGF, Flags F) override {
-    if (CGF.HaveInsertPoint() && CGF.getInvokeDest())
-      CGF.EmitSehTryScopeEnd();
-  }
-};
 
 struct PerformSEHFinally final : EHScopeStack::Cleanup {
   llvm::Function *OutlinedFinally;
