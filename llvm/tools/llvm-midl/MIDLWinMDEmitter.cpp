@@ -488,6 +488,44 @@ private:
     return encodeCodedIndex(CodedIndexKind::TypeDefOrRef, TableId::TypeRef, TR);
   }
 
+  static midl::TypeRef parseTypeRefFromString(StringRef S) {
+    S = S.trim();
+    midl::TypeRef TR;
+    // WinRT MIDL 2.0 generic interface arguments write reference types with a
+    // trailing '*' (e.g. `IInspectable*`, `IKeyValuePair<HSTRING, HSTRING>*`),
+    // which are encoded as ELEMENT_TYPE_OBJECT / ELEMENT_TYPE_CLASS in WinMD
+    // TypeSpec signatures rather than ELEMENT_TYPE_BYREF.
+    while (S.ends_with("*"))
+      S = S.drop_back().rtrim();
+    size_t Lt = S.find('<');
+    if (Lt == StringRef::npos) {
+      TR.BaseName = S.str();
+      return TR;
+    }
+    TR.BaseName = S.slice(0, Lt).rtrim().str();
+    size_t Gt = S.rfind('>');
+    if (Gt == StringRef::npos || Gt <= Lt)
+      return TR;
+    StringRef ArgsStr = S.slice(Lt + 1, Gt);
+    int Depth = 0;
+    size_t Start = 0;
+    for (size_t I = 0; I <= ArgsStr.size(); ++I) {
+      if (I < ArgsStr.size()) {
+        if (ArgsStr[I] == '<')
+          ++Depth;
+        else if (ArgsStr[I] == '>')
+          --Depth;
+      }
+      if (I == ArgsStr.size() || (ArgsStr[I] == ',' && Depth == 0)) {
+        StringRef Arg = ArgsStr.slice(Start, I).trim();
+        if (!Arg.empty())
+          TR.GenericArgs.push_back(parseTypeRefFromString(Arg));
+        Start = I + 1;
+      }
+    }
+    return TR;
+  }
+
   uint32_t encodeTypeAsTypeDefOrRef(const midl::TypeRef &T, StringRef CurNS) {
     if (!T.GenericArgs.empty()) {
       SmallVector<uint8_t, 32> Sig;
@@ -616,7 +654,8 @@ private:
   SmallVector<uint8_t, 32>
   buildWinRTMethodSig(const MethodDecl &M, StringRef CurNS,
                       std::vector<const ParamDecl *> &VisibleParams,
-                      bool IsStatic = false) {
+                      bool IsStatic = false,
+                      const ParamDecl **OutRetvalParam = nullptr) {
     const ParamDecl *RetvalParam = nullptr;
     VisibleParams.clear();
     for (const auto &P : M.Params) {
@@ -626,6 +665,8 @@ private:
         VisibleParams.push_back(&P);
       }
     }
+    if (OutRetvalParam)
+      *OutRetvalParam = RetvalParam;
 
     SmallVector<uint8_t, 32> Sig;
     Sig.push_back(IsStatic ? IMAGE_CEE_CS_CALLCONV_DEFAULT
@@ -642,6 +683,29 @@ private:
     for (const ParamDecl *P : VisibleParams)
       encodeTypeSig(P->Type, CurNS, Sig, /*UnwrapOnePtr=*/false);
     return Sig;
+  }
+
+  /// Emit Param rows for a WinRT method: optional Sequence 0 return-value
+  /// entry (preserving the IDL `[retval]` parameter name, matching midl.exe),
+  /// followed by Sequence 1..N for visible parameters.
+  void emitMethodParams(const MethodDecl &M, const ParamDecl *RetvalParam,
+                        ArrayRef<const ParamDecl *> VisibleParams) {
+    if (RetvalParam) {
+      StringRef RetName = RetvalParam->Name.empty()
+                              ? StringRef("value")
+                              : StringRef(RetvalParam->Name);
+      Builder.addParam(/*Flags=*/0, /*Sequence=*/0, RetName);
+    } else if (!M.ReturnType.BaseName.empty() &&
+               M.ReturnType.BaseName != "void" &&
+               M.ReturnType.BaseName != "HRESULT") {
+      Builder.addParam(/*Flags=*/0, /*Sequence=*/0, "result");
+    }
+
+    for (size_t I = 0; I < VisibleParams.size(); ++I) {
+      const ParamDecl *P = VisibleParams[I];
+      uint16_t PFlags = (P->Attrs.has("out") ? pdOut : pdIn);
+      Builder.addParam(PFlags, static_cast<uint16_t>(I + 1), P->Name);
+    }
   }
 
   static std::string winMDMethodName(const MethodDecl &M) {
@@ -800,16 +864,14 @@ private:
                         mdHideBySig | (IsSpecial ? mdSpecialName : 0);
 
       std::vector<const ParamDecl *> VisibleParams;
-      auto Sig = buildWinRTMethodSig(M, Itf.Namespace, VisibleParams);
+      const ParamDecl *RetvalParam = nullptr;
+      auto Sig = buildWinRTMethodSig(M, Itf.Namespace, VisibleParams,
+                                     /*IsStatic=*/false, &RetvalParam);
       uint32_t MD = Builder.addMethodDef(0, miIL, MFlags, MDName, Sig);
       InterfaceMethods[{Itf.Name, EffKey}] = MD;
       emitMethodOverloadAttrs(MD, M);
 
-      for (size_t I = 0; I < VisibleParams.size(); ++I) {
-        const ParamDecl *P = VisibleParams[I];
-        uint16_t PFlags = (P->Attrs.has("out") ? pdOut : pdIn);
-        Builder.addParam(PFlags, static_cast<uint16_t>(I + 1), P->Name);
-      }
+      emitMethodParams(M, RetvalParam, VisibleParams);
 
       if (M.Attrs.has("propget")) {
         Getters[M.Name] = MD;
@@ -874,12 +936,13 @@ private:
     InvokeM.Name = "Invoke";
     InvokeM.Params = Del.Params;
     std::vector<const ParamDecl *> Vis;
-    auto InvSig = buildWinRTMethodSig(InvokeM, Del.Namespace, Vis);
+    const ParamDecl *RetvalParam = nullptr;
+    auto InvSig = buildWinRTMethodSig(InvokeM, Del.Namespace, Vis,
+                                      /*IsStatic=*/false, &RetvalParam);
     Builder.addMethodDef(0, miRuntime,
                          mdPublic | mdVirtual | mdNewSlot | mdHideBySig,
                          "Invoke", InvSig);
-    for (size_t I = 0; I < Vis.size(); ++I)
-      Builder.addParam(pdIn, static_cast<uint16_t>(I + 1), Vis[I]->Name);
+    emitMethodParams(InvokeM, RetvalParam, Vis);
 
     if (auto G = Del.Attrs.getUuid())
       emitGuidAttr(TableId::TypeDef, TD, *G);
@@ -924,7 +987,11 @@ private:
     std::map<std::string, uint32_t> EventAdders, EventRemovers, EventTypes;
 
     for (const auto &Ref : RC.ImplementedInterfaces) {
-      uint32_t ItfTDR = resolveTypeDefOrRef(Ref.InterfaceName, RC.Namespace);
+      uint32_t ItfTDR =
+          StringRef(Ref.InterfaceName).contains('<')
+              ? encodeTypeAsTypeDefOrRef(
+                    parseTypeRefFromString(Ref.InterfaceName), RC.Namespace)
+              : resolveTypeDefOrRef(Ref.InterfaceName, RC.Namespace);
       uint32_t ImplRow = Builder.addInterfaceImpl(TD, ItfTDR);
       if (Ref.Attrs.has("default"))
         emitEmptyAttr(TableId::InterfaceImpl, ImplRow, DefaultAttrCtor);
@@ -945,16 +1012,13 @@ private:
                             mdHideBySig | (IsSpecial ? mdSpecialName : 0);
 
           std::vector<const ParamDecl *> VisibleParams;
-          auto Sig = buildWinRTMethodSig(M, RC.Namespace, VisibleParams);
+          const ParamDecl *RetvalParam = nullptr;
+          auto Sig = buildWinRTMethodSig(M, RC.Namespace, VisibleParams,
+                                         /*IsStatic=*/false, &RetvalParam);
           uint32_t ClsMD =
               Builder.addMethodDef(0, miRuntime, MFlags, MDName, Sig);
           emitMethodOverloadAttrs(ClsMD, M);
-          for (size_t I = 0; I < VisibleParams.size(); ++I) {
-            uint16_t PFlags =
-                (VisibleParams[I]->Attrs.has("out") ? pdOut : pdIn);
-            Builder.addParam(PFlags, static_cast<uint16_t>(I + 1),
-                             VisibleParams[I]->Name);
-          }
+          emitMethodParams(M, RetvalParam, VisibleParams);
 
           if (auto ItfMDIt = InterfaceMethods.find({Itf->Name, EffKey});
               ItfMDIt != InterfaceMethods.end()) {
@@ -1011,17 +1075,13 @@ private:
           uint16_t MFlags =
               mdPublic | mdStatic | mdHideBySig | (IsSpecial ? mdSpecialName : 0);
           std::vector<const ParamDecl *> VisibleParams;
-          auto Sig =
-              buildWinRTMethodSig(M, RC.Namespace, VisibleParams, /*IsStatic=*/true);
+          const ParamDecl *RetvalParam = nullptr;
+          auto Sig = buildWinRTMethodSig(M, RC.Namespace, VisibleParams,
+                                         /*IsStatic=*/true, &RetvalParam);
           uint32_t ClsMD =
               Builder.addMethodDef(0, miRuntime, MFlags, MDName, Sig);
           emitMethodOverloadAttrs(ClsMD, M);
-          for (size_t I = 0; I < VisibleParams.size(); ++I) {
-            uint16_t PFlags =
-                (VisibleParams[I]->Attrs.has("out") ? pdOut : pdIn);
-            Builder.addParam(PFlags, static_cast<uint16_t>(I + 1),
-                             VisibleParams[I]->Name);
-          }
+          emitMethodParams(M, RetvalParam, VisibleParams);
           if (M.Attrs.has("propget")) {
             Getters[M.Name] = ClsMD;
             SmallVector<uint8_t, 16> PSig;

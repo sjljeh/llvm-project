@@ -1028,6 +1028,58 @@ private:
     }
   }
 
+  Error skipGenericParamList() {
+    if (!match(TokKind::Less))
+      return Error::success();
+    int Depth = 1;
+    while (!at(TokKind::Eof) && Depth > 0) {
+      if (at(TokKind::Less)) {
+        ++Depth;
+        consume();
+      } else if (at(TokKind::Greater)) {
+        --Depth;
+        consume();
+      } else if (at(TokKind::ShiftRight)) {
+        if (Depth >= 2) {
+          Depth -= 2;
+          consume();
+        } else {
+          Depth = 0;
+          curMut().Kind = TokKind::Greater;
+          curMut().Text = ">";
+        }
+      } else {
+        consume();
+      }
+    }
+    if (Depth > 0)
+      return errorHere("expected '>' closing generic parameter list");
+    return Error::success();
+  }
+
+  static bool isSignedUnsignedBaseType(StringRef S) {
+    return S == "char" || S == "short" || S == "int" || S == "long" ||
+           S == "__int8" || S == "__int16" || S == "__int32" ||
+           S == "__int64" || S == "__int3264" || S == "hyper" ||
+           S == "small" || S == "wchar_t" || S == "__wchar_t";
+  }
+
+  static std::string formatTypeRefForInterfaceRef(const TypeRef &TR) {
+    std::string Out = TR.BaseName;
+    if (!TR.GenericArgs.empty()) {
+      Out += "<";
+      for (size_t I = 0; I < TR.GenericArgs.size(); ++I) {
+        if (I > 0)
+          Out += ", ";
+        Out += formatTypeRefForInterfaceRef(TR.GenericArgs[I]);
+      }
+      Out += ">";
+    }
+    for (int I = 0; I < TR.PointerDepth; ++I)
+      Out += "*";
+    return Out;
+  }
+
   static bool isPointerOrTypeQual(StringRef S) {
     return S == "const" || S == "volatile" || S == "far" || S == "near" ||
            S == "FAR" || S == "NEAR" || S == "__RPC_FAR" || S == "MIDL_PASS" ||
@@ -1052,6 +1104,8 @@ private:
     AttributeList List;
     while (match(TokKind::LBracket)) {
       while (!at(TokKind::RBracket) && !at(TokKind::Eof)) {
+        if (match(TokKind::Comma))
+          continue;
         if (!at(TokKind::Ident))
           return errorHere("expected attribute name");
         Attribute Attr;
@@ -1133,7 +1187,10 @@ private:
       }
     }
 
-    if (at(TokKind::Ident)) {
+    if ((TR.IsUnsigned || TR.IsSigned) &&
+        (!at(TokKind::Ident) || !isSignedUnsignedBaseType(cur().Text))) {
+      TR.BaseName = "int";
+    } else if (at(TokKind::Ident)) {
       auto QName = parseQualifiedName();
       if (!QName)
         return QName.takeError();
@@ -1163,8 +1220,6 @@ private:
           TR.BaseName += consume().Text;
         }
       }
-    } else if (TR.IsUnsigned || TR.IsSigned) {
-      TR.BaseName = "int";
     } else {
       return errorHere("expected type name");
     }
@@ -1773,9 +1828,16 @@ private:
       if (Error E = parseDeclaratorPointers(CurType))
         return E;
 
+      std::string PreCallConv;
+      while (at(TokKind::Ident) && isCallingConv(cur().Text)) {
+        PreCallConv = cur().Text;
+        consume();
+      }
+
       // Function pointer typedef: `typedef Ret (__stdcall *PFN)(Params);`
+      // or `typedef Ret __stdcall (*PFN)(Params);`
       if (match(TokKind::LParen)) {
-        std::string CallConv;
+        std::string CallConv = std::move(PreCallConv);
         while (at(TokKind::Ident) &&
                (isCallingConv(cur().Text) || isPointerOrTypeQual(cur().Text))) {
           if (isCallingConv(cur().Text))
@@ -1784,8 +1846,12 @@ private:
         }
         while (match(TokKind::Star))
           ;
-        while (at(TokKind::Ident) && isPointerOrTypeQual(cur().Text))
+        while (at(TokKind::Ident) &&
+               (isCallingConv(cur().Text) || isPointerOrTypeQual(cur().Text))) {
+          if (isCallingConv(cur().Text))
+            CallConv = cur().Text;
           consume();
+        }
         if (!at(TokKind::Ident))
           return errorHere("expected function pointer typedef name");
         std::string Alias = consume().Text;
@@ -1809,8 +1875,6 @@ private:
         continue;
       }
 
-      while (at(TokKind::Ident) && isCallingConv(cur().Text))
-        consume();
       if (!at(TokKind::Ident))
         return errorHere("expected typedef alias name");
       std::string Alias = consume().Text;
@@ -2306,6 +2370,16 @@ private:
       P.Attrs = std::move(*PAttrs);
       P.Type = std::move(*PType);
       P.Loc = cur().Loc;
+      {
+        size_t Look = 0;
+        while (peek(Look).Kind == TokKind::Ident &&
+               isCallingConv(peek(Look).Text))
+          ++Look;
+        if (Look > 0 && peek(Look).Kind == TokKind::LParen) {
+          for (size_t I = 0; I < Look; ++I)
+            consume();
+        }
+      }
       if (at(TokKind::LParen)) {
         // Function pointer parameter, e.g. `BOOL (*pfnContinue)(ULONG_PTR)`.
         consume(); // '('
@@ -2402,6 +2476,12 @@ private:
     if (!at(TokKind::Ident))
       return errorHere("expected interface name");
     ID.Name = consume().Text;
+
+    // Optional generic type parameters: `interface IReference<T>`
+    if (at(TokKind::Less)) {
+      if (Error E = skipGenericParamList())
+        return E;
+    }
 
     // Optional base interface(s): ": IUnknown"
     if (match(TokKind::Colon)) {
@@ -2690,29 +2770,27 @@ private:
         auto BaseAttrs = parseAttributes();
         if (!BaseAttrs)
           return BaseAttrs.takeError();
-        auto Ref = parseQualifiedName();
-        if (!Ref)
-          return Ref.takeError();
-        // Skip optional generic args on implemented interface in `:` list.
-        if (at(TokKind::Less))
-          skipBalanced(TokKind::Less, TokKind::Greater);
+        auto RefType = parseTypeRef();
+        if (!RefType)
+          return RefType.takeError();
+        std::string Ref = formatTypeRefForInterfaceRef(*RefType);
 
-        StringRef Short = *Ref;
+        StringRef Short = RefType->BaseName;
         size_t Dot = Short.rfind('.');
         if (Dot != StringRef::npos)
           Short = Short.slice(Dot + 1, Short.size());
         bool LooksLikeInterface =
-            !BaseAttrs->Items.empty() ||
+            !BaseAttrs->Items.empty() || !RefType->GenericArgs.empty() ||
             (Short.size() >= 2 && Short[0] == 'I' &&
              std::isupper(static_cast<unsigned char>(Short[1]))) ||
-            unit().findInterface(*Ref) != nullptr ||
+            unit().findInterface(RefType->BaseName) != nullptr ||
             unit().findInterface(Short) != nullptr;
 
         if (IsFirst && !LooksLikeInterface) {
-          RC.BaseName = std::move(*Ref);
+          RC.BaseName = std::move(Ref);
         } else {
           RC.ImplementedInterfaces.push_back(
-              {std::move(*BaseAttrs), std::move(*Ref), false});
+              {std::move(*BaseAttrs), std::move(Ref), false});
         }
         IsFirst = false;
       } while (match(TokKind::Comma));
@@ -2736,16 +2814,17 @@ private:
       if (!MAttrs)
         return MAttrs.takeError();
 
-      // MIDL 2.0 style: "[default] interface ISampleWidget;"
+      // MIDL 2.0 style: "[default] interface ISampleWidget;" or parameterized
+      // "[default] interface Windows.Foundation.Collections.IMap<HSTRING, HSTRING>;"
       if (matchIdent("interface")) {
-        auto IName = parseQualifiedName();
-        if (!IName)
-          return IName.takeError();
+        auto IType = parseTypeRef();
+        if (!IType)
+          return IType.takeError();
         if (Error E =
                 expect(TokKind::Semi, "';' after interface in runtimeclass"))
           return E;
         RC.ImplementedInterfaces.push_back(
-            {std::move(*MAttrs), std::move(*IName), false});
+            {std::move(*MAttrs), formatTypeRefForInterfaceRef(*IType), false});
         continue;
       }
 
@@ -2885,11 +2964,22 @@ private:
     auto RetType = parseTypeRef();
     if (!RetType)
       return RetType.takeError();
+    // Forward delegate declaration:
+    //   `delegate AsyncActionCompletedHandler;`
+    //   `delegate TypedEventHandler<TSender, TArgs>;`
+    if (match(TokKind::Semi))
+      return Error::success();
     while (at(TokKind::Ident) && isCallingConv(cur().Text))
       consume();
     if (!at(TokKind::Ident))
       return errorHere("expected delegate name");
     std::string Name = consume().Text;
+    // Optional generic type parameters on delegate definition:
+    //   `delegate HRESULT TypedEventHandler<TSender, TArgs>(...);`
+    if (at(TokKind::Less)) {
+      if (Error E = skipGenericParamList())
+        return E;
+    }
     auto Params = parseParamList();
     if (!Params)
       return Params.takeError();
@@ -2914,6 +3004,9 @@ private:
     if (!at(TokKind::Ident))
       return errorHere("expected apicontract name");
     std::string Name = consume().Text;
+    // Forward apicontract declaration (e.g. `apicontract UniversalApiContract;`).
+    if (Attrs.Items.empty() && match(TokKind::Semi))
+      return Error::success();
     if (at(TokKind::LBrace))
       skipBalanced(TokKind::LBrace, TokKind::RBrace);
     match(TokKind::Semi);
