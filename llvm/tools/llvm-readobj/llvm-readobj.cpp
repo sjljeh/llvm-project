@@ -151,6 +151,8 @@ static bool COFFImports;
 static bool COFFLoadConfig;
 static bool COFFResources;
 static bool COFFTLSDirectory;
+static bool COFFCLRHeader;
+static bool COFFWinMD;
 
 // XCOFF specific options.
 static bool XCOFFAuxiliaryHeader;
@@ -307,6 +309,8 @@ static void parseOptions(const opt::InputArgList &Args) {
   opts::COFFLoadConfig = Args.hasArg(OPT_coff_load_config);
   opts::COFFResources = Args.hasArg(OPT_coff_resources);
   opts::COFFTLSDirectory = Args.hasArg(OPT_coff_tls_directory);
+  opts::COFFCLRHeader = Args.hasArg(OPT_coff_clr_header);
+  opts::COFFWinMD = Args.hasArg(OPT_coff_winmd);
 
   // XCOFF specific options.
   opts::XCOFFAuxiliaryHeader = Args.hasArg(OPT_auxiliary_header);
@@ -502,6 +506,10 @@ static void dumpObject(ObjectFile &Obj, ScopedPrinter &Writer,
       Dumper->printCOFFResources();
     if (opts::COFFLoadConfig)
       Dumper->printCOFFLoadConfig();
+    if (opts::COFFCLRHeader)
+      Dumper->printCOFFCLRHeader();
+    if (opts::COFFWinMD)
+      Dumper->printCOFFWinMD();
     if (opts::CGProfile)
       Dumper->printCGProfile();
     if (opts::Addrsig)

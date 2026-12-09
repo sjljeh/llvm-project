@@ -45,6 +45,7 @@
 #include "llvm/DebugInfo/CodeView/TypeTableCollection.h"
 #include "llvm/Object/COFF.h"
 #include "llvm/Object/ObjectFile.h"
+#include "llvm/Object/WinMD.h"
 #include "llvm/Object/WindowsResource.h"
 #include "llvm/Support/BinaryStreamReader.h"
 #include "llvm/Support/Compiler.h"
@@ -52,6 +53,7 @@
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/LEB128.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/ScopedPrinter.h"
 #include "llvm/Support/raw_ostream.h"
 #include <ctime>
@@ -103,6 +105,8 @@ public:
   void printCOFFTLSDirectory() override;
   void printCOFFResources() override;
   void printCOFFLoadConfig() override;
+  void printCOFFCLRHeader() override;
+  void printCOFFWinMD() override;
   void printCodeViewDebugInfo() override;
   void mergeCodeViewTypes(llvm::codeview::MergingTypeTableBuilder &CVIDs,
                           llvm::codeview::MergingTypeTableBuilder &CVTypes,
@@ -2831,4 +2835,327 @@ void COFFDumper::printCOFFTLSDirectory(
   W.printFlags("Characteristics", TlsTable->Characteristics,
                EnumStrings(ImageSectionCharacteristics),
                COFF::SectionCharacteristics(COFF::IMAGE_SCN_ALIGN_MASK));
+}
+
+namespace {
+
+struct Cor20Header {
+  support::ulittle32_t cb;
+  support::ulittle16_t MajorRuntimeVersion;
+  support::ulittle16_t MinorRuntimeVersion;
+  data_directory MetaData;
+  support::ulittle32_t Flags;
+  support::ulittle32_t EntryPointTokenOrRVA;
+  data_directory Resources;
+  data_directory StrongNameSignature;
+  data_directory CodeManagerTable;
+  data_directory VTableFixups;
+  data_directory ExportAddressTableJumps;
+  data_directory ManagedNativeHeader;
+};
+static_assert(sizeof(Cor20Header) == 72, "IMAGE_COR20_HEADER must be 72 bytes");
+
+constexpr EnumStringDef<uint32_t> Cor20FlagDefs[] = {
+    {{"ILONLY"}, 0x00000001},
+    {{"32BITREQUIRED"}, 0x00000002},
+    {{"IL_LIBRARY"}, 0x00000004},
+    {{"STRONGNAMESIGNED"}, 0x00000008},
+    {{"NATIVE_ENTRYPOINT"}, 0x00000010},
+    {{"TRACKDEBUGDATA"}, 0x00010000},
+    {{"32BITPREFERRED"}, 0x00020000},
+};
+constexpr auto Cor20Flags = BUILD_ENUM_STRINGS(Cor20FlagDefs);
+
+} // namespace
+
+void COFFDumper::printCOFFCLRHeader() {
+  const data_directory *Dir = Obj->getDataDirectory(COFF::CLR_RUNTIME_HEADER);
+  if (!Dir || Dir->RelativeVirtualAddress == 0 || Dir->Size == 0)
+    return;
+
+  ArrayRef<uint8_t> RawData;
+  if (Error E = Obj->getRvaAndSizeAsBytes(Dir->RelativeVirtualAddress,
+                                          Dir->Size, RawData))
+    reportError(std::move(E), Obj->getFileName());
+
+  if (RawData.size() < sizeof(Cor20Header)) {
+    reportUniqueWarning(
+        createStringError("CLR runtime header is truncated (%zu bytes)",
+                          RawData.size()));
+    return;
+  }
+
+  const auto *Hdr = reinterpret_cast<const Cor20Header *>(RawData.data());
+  DictScope D(W, "CLRHeader");
+  W.printHex("cb", Hdr->cb);
+  W.printNumber("MajorRuntimeVersion", Hdr->MajorRuntimeVersion);
+  W.printNumber("MinorRuntimeVersion", Hdr->MinorRuntimeVersion);
+
+  auto printCorDataDir = [&](StringRef Name, const data_directory &DD) {
+    DictScope DS(W, Name);
+    W.printHex("RVA", DD.RelativeVirtualAddress);
+    W.printHex("Size", DD.Size);
+  };
+
+  printCorDataDir("MetaData", Hdr->MetaData);
+  W.printFlags("Flags", static_cast<uint32_t>(Hdr->Flags),
+               EnumStrings(Cor20Flags));
+  W.printHex((Hdr->Flags & 0x00000010u) ? "EntryPointRVA" : "EntryPointToken",
+             Hdr->EntryPointTokenOrRVA);
+  printCorDataDir("Resources", Hdr->Resources);
+  printCorDataDir("StrongNameSignature", Hdr->StrongNameSignature);
+  printCorDataDir("CodeManagerTable", Hdr->CodeManagerTable);
+  printCorDataDir("VTableFixups", Hdr->VTableFixups);
+  printCorDataDir("ExportAddressTableJumps", Hdr->ExportAddressTableJumps);
+  printCorDataDir("ManagedNativeHeader", Hdr->ManagedNativeHeader);
+}
+
+void COFFDumper::printCOFFWinMD() {
+  ArrayRef<uint8_t> MetaDataBytes;
+  if (const data_directory *Dir =
+          Obj->getDataDirectory(COFF::CLR_RUNTIME_HEADER);
+      Dir && Dir->RelativeVirtualAddress != 0 &&
+      Dir->Size >= sizeof(Cor20Header)) {
+    ArrayRef<uint8_t> CorBytes;
+    if (Error E = Obj->getRvaAndSizeAsBytes(Dir->RelativeVirtualAddress,
+                                            Dir->Size, CorBytes))
+      reportError(std::move(E), Obj->getFileName());
+    if (CorBytes.size() >= sizeof(Cor20Header)) {
+      const auto *Hdr = reinterpret_cast<const Cor20Header *>(CorBytes.data());
+      if (Hdr->MetaData.RelativeVirtualAddress != 0 &&
+          Hdr->MetaData.Size != 0) {
+        if (Error E = Obj->getRvaAndSizeAsBytes(
+                Hdr->MetaData.RelativeVirtualAddress, Hdr->MetaData.Size,
+                MetaDataBytes))
+          reportError(std::move(E), Obj->getFileName());
+      }
+    }
+  }
+
+  if (MetaDataBytes.empty()) {
+    for (const SectionRef &Sec : Obj->sections()) {
+      StringRef Name = unwrapOrError(Obj->getFileName(), Sec.getName());
+      if (Name == ".cormeta") {
+        const coff_section *COFFSec = Obj->getCOFFSection(Sec);
+        if (Error E = Obj->getSectionContents(COFFSec, MetaDataBytes))
+          reportError(std::move(E), Obj->getFileName());
+        break;
+      }
+    }
+  }
+
+  if (MetaDataBytes.empty())
+    return;
+
+  Expected<winmd::WinMDFile> MDOrErr = winmd::parseMetadata(MetaDataBytes);
+  if (!MDOrErr)
+    reportError(MDOrErr.takeError(), Obj->getFileName());
+  const winmd::WinMDFile &MD = *MDOrErr;
+
+  DictScope D(W, "WinMD");
+  W.printNumber("MajorVersion", MD.MajorVersion);
+  W.printNumber("MinorVersion", MD.MinorVersion);
+  W.printString("Version", MD.VersionString);
+  W.printString("TableStream", MD.IsCompressed ? "#~" : "#-");
+  W.printHex("HeapSizes", MD.HeapSizes);
+  W.printHex("ValidMask", MD.ValidMask);
+  W.printHex("SortedMask", MD.SortedMask);
+
+  // Parse BSJB stream directory for display.
+  if (MetaDataBytes.size() >= 16 &&
+      support::endian::read32le(MetaDataBytes.data()) == 0x424A5342u) {
+    uint32_t VerLen = support::endian::read32le(MetaDataBytes.data() + 12);
+    if (VerLen <= MetaDataBytes.size() - 16 &&
+        MetaDataBytes.size() - (16 + static_cast<size_t>(VerLen)) >= 4) {
+      size_t Pos = 16 + static_cast<size_t>(VerLen);
+      uint16_t NumStreams =
+          support::endian::read16le(MetaDataBytes.data() + Pos + 2);
+      Pos += 4;
+      ListScope SS(W, "Streams");
+      for (uint16_t I = 0; I < NumStreams && Pos + 8 <= MetaDataBytes.size();
+           ++I) {
+        uint32_t SOff = support::endian::read32le(MetaDataBytes.data() + Pos);
+        uint32_t SSize =
+            support::endian::read32le(MetaDataBytes.data() + Pos + 4);
+        Pos += 8;
+        size_t NameStart = Pos;
+        while (Pos < MetaDataBytes.size() && MetaDataBytes[Pos] != 0)
+          ++Pos;
+        StringRef SName(
+            reinterpret_cast<const char *>(MetaDataBytes.data() + NameStart),
+            Pos - NameStart);
+        if (Pos < MetaDataBytes.size())
+          ++Pos;
+        Pos = static_cast<size_t>(alignTo(Pos, 4));
+        DictScope SE(W, "Stream");
+        W.printString("Name", SName);
+        W.printHex("Offset", SOff);
+        W.printHex("Size", SSize);
+      }
+    }
+  }
+
+  auto formatFullName = [](StringRef NS, StringRef Name) -> std::string {
+    if (NS.empty())
+      return Name.str();
+    return (NS + "." + Name).str();
+  };
+
+  auto formatTypeDefOrRef = [&](uint32_t Coded) -> std::string {
+    auto [Tbl, Row] =
+        winmd::decodeCodedIndex(winmd::CodedIndexKind::TypeDefOrRef, Coded);
+    if (Row == 0)
+      return "";
+    if (Tbl == winmd::TableId::TypeDef && Row <= MD.Tables.TypeDefs.size()) {
+      const auto &TD = MD.Tables.TypeDefs[Row - 1];
+      return formatFullName(MD.getString(TD.TypeNamespace),
+                            MD.getString(TD.TypeName));
+    }
+    if (Tbl == winmd::TableId::TypeRef && Row <= MD.Tables.TypeRefs.size()) {
+      const auto &TR = MD.Tables.TypeRefs[Row - 1];
+      return formatFullName(MD.getString(TR.TypeNamespace),
+                            MD.getString(TR.TypeName));
+    }
+    if (Tbl == winmd::TableId::TypeSpec)
+      return formatv("TypeSpec[{0}]", Row).str();
+    return formatv("0x{0:X}", Coded).str();
+  };
+
+  auto formatResolutionScope = [&](uint32_t Coded) -> std::string {
+    auto [Tbl, Row] =
+        winmd::decodeCodedIndex(winmd::CodedIndexKind::ResolutionScope, Coded);
+    if (Row == 0)
+      return "";
+    if (Tbl == winmd::TableId::Module && Row <= MD.Tables.Modules.size())
+      return MD.getString(MD.Tables.Modules[Row - 1].Name).str();
+    if (Tbl == winmd::TableId::ModuleRef && Row <= MD.Tables.ModuleRefs.size())
+      return MD.getString(MD.Tables.ModuleRefs[Row - 1].Name).str();
+    if (Tbl == winmd::TableId::AssemblyRef &&
+        Row <= MD.Tables.AssemblyRefs.size())
+      return MD.getString(MD.Tables.AssemblyRefs[Row - 1].Name).str();
+    if (Tbl == winmd::TableId::TypeRef && Row <= MD.Tables.TypeRefs.size()) {
+      const auto &TR = MD.Tables.TypeRefs[Row - 1];
+      return formatFullName(MD.getString(TR.TypeNamespace),
+                            MD.getString(TR.TypeName));
+    }
+    return formatv("0x{0:X}", Coded).str();
+  };
+
+  if (!MD.Tables.Modules.empty()) {
+    ListScope LS(W, "Modules");
+    for (const winmd::ModuleRow &Row : MD.Tables.Modules) {
+      DictScope E(W, "Module");
+      W.printNumber("Generation", Row.Generation);
+      W.printString("Name", MD.getString(Row.Name));
+      ArrayRef<uint8_t> Mvid = MD.getGuid(Row.Mvid);
+      if (Mvid.size() == 16)
+        W.printString("Mvid", formatv("{0}", fmt_guid(Mvid)).str());
+    }
+  }
+
+  if (!MD.Tables.Assemblies.empty()) {
+    ListScope LS(W, "Assemblies");
+    for (const winmd::AssemblyRow &Row : MD.Tables.Assemblies) {
+      DictScope E(W, "Assembly");
+      W.printString("Name", MD.getString(Row.Name));
+      W.printString("Version",
+                    formatv("{0}.{1}.{2}.{3}", Row.MajorVersion,
+                            Row.MinorVersion, Row.BuildNumber,
+                            Row.RevisionNumber)
+                        .str());
+      W.printHex("HashAlgId", Row.HashAlgId);
+      W.printHex("Flags", Row.Flags);
+      StringRef Culture = MD.getString(Row.Culture);
+      if (!Culture.empty())
+        W.printString("Culture", Culture);
+    }
+  }
+
+  if (!MD.Tables.AssemblyRefs.empty()) {
+    ListScope LS(W, "AssemblyRefs");
+    for (const winmd::AssemblyRefRow &Row : MD.Tables.AssemblyRefs) {
+      DictScope E(W, "AssemblyRef");
+      W.printString("Name", MD.getString(Row.Name));
+      W.printString("Version",
+                    formatv("{0}.{1}.{2}.{3}", Row.MajorVersion,
+                            Row.MinorVersion, Row.BuildNumber,
+                            Row.RevisionNumber)
+                        .str());
+      W.printHex("Flags", Row.Flags);
+      StringRef Culture = MD.getString(Row.Culture);
+      if (!Culture.empty())
+        W.printString("Culture", Culture);
+    }
+  }
+
+  if (!MD.Tables.TypeDefs.empty()) {
+    ListScope LS(W, "TypeDefs");
+    for (size_t I = 0; I < MD.Tables.TypeDefs.size(); ++I) {
+      const winmd::TypeDefRow &Row = MD.Tables.TypeDefs[I];
+      DictScope E(W, "TypeDef");
+      W.printNumber("Index", static_cast<uint64_t>(I + 1));
+      W.printString("Namespace", MD.getString(Row.TypeNamespace));
+      W.printString("Name", MD.getString(Row.TypeName));
+      W.printHex("Flags", Row.Flags);
+      std::string Extends = formatTypeDefOrRef(Row.Extends);
+      if (!Extends.empty())
+        W.printString("Extends", Extends);
+      W.printNumber("FieldList", Row.FieldList);
+      W.printNumber("MethodList", Row.MethodList);
+    }
+  }
+
+  if (!MD.Tables.TypeRefs.empty()) {
+    ListScope LS(W, "TypeRefs");
+    for (size_t I = 0; I < MD.Tables.TypeRefs.size(); ++I) {
+      const winmd::TypeRefRow &Row = MD.Tables.TypeRefs[I];
+      DictScope E(W, "TypeRef");
+      W.printNumber("Index", static_cast<uint64_t>(I + 1));
+      W.printString("Namespace", MD.getString(Row.TypeNamespace));
+      W.printString("Name", MD.getString(Row.TypeName));
+      std::string Scope = formatResolutionScope(Row.ResolutionScope);
+      if (!Scope.empty())
+        W.printString("ResolutionScope", Scope);
+    }
+  }
+
+  if (!MD.Tables.Fields.empty()) {
+    ListScope LS(W, "Fields");
+    for (size_t I = 0; I < MD.Tables.Fields.size(); ++I) {
+      const winmd::FieldRow &Row = MD.Tables.Fields[I];
+      DictScope E(W, "Field");
+      W.printNumber("Index", static_cast<uint64_t>(I + 1));
+      W.printString("Name", MD.getString(Row.Name));
+      W.printHex("Flags", Row.Flags);
+    }
+  }
+
+  if (!MD.Tables.MethodDefs.empty()) {
+    ListScope LS(W, "MethodDefs");
+    for (size_t I = 0; I < MD.Tables.MethodDefs.size(); ++I) {
+      const winmd::MethodDefRow &Row = MD.Tables.MethodDefs[I];
+      DictScope E(W, "MethodDef");
+      W.printNumber("Index", static_cast<uint64_t>(I + 1));
+      W.printString("Name", MD.getString(Row.Name));
+      W.printHex("RVA", Row.RVA);
+      W.printHex("Flags", Row.Flags);
+      W.printHex("ImplFlags", Row.ImplFlags);
+      W.printNumber("ParamList", Row.ParamList);
+    }
+  }
+
+  if (!MD.Tables.InterfaceImpls.empty()) {
+    ListScope LS(W, "InterfaceImpls");
+    for (const winmd::InterfaceImplRow &Row : MD.Tables.InterfaceImpls) {
+      DictScope E(W, "InterfaceImpl");
+      if (Row.Class >= 1 && Row.Class <= MD.Tables.TypeDefs.size()) {
+        const auto &TD = MD.Tables.TypeDefs[Row.Class - 1];
+        W.printString("Class", formatFullName(MD.getString(TD.TypeNamespace),
+                                              MD.getString(TD.TypeName)));
+      } else {
+        W.printNumber("Class", Row.Class);
+      }
+      W.printString("Interface", formatTypeDefOrRef(Row.Interface));
+    }
+  }
 }
