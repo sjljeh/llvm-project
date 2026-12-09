@@ -285,6 +285,7 @@ tools.extend(
         "llvm-link",
         "llvm-lto",
         "llvm-lto2",
+        "llvm-editbin",
         "llvm-mc",
         "llvm-mca",
         "llvm-midl",

@@ -1,0 +1,140 @@
+## Test /REBASE on PE32+ (DIR64 relocs) and PE32 (HIGHLOW relocs),
+## verifying ImageBase, patched data pointers, TimeDateStamp update, and CheckSum.
+
+# RUN: yaml2obj %s --docnum=1 -o %t64.exe
+# RUN: yaml2obj %s --docnum=2 -o %t32.exe
+
+## Rebase PE32+ image from 0x140000000 -> 0x150000000.
+# RUN: llvm-editbin /NOLOGO /REBASE:BASE=0x150000000 %t64.exe
+# RUN: llvm-readobj --file-headers --sections --section-data %t64.exe | FileCheck %s --check-prefix=REBASE64
+# RUN: %python -c "import pathlib, struct; d=bytearray(pathlib.Path(r'%t64.exe').read_bytes()); p=struct.unpack_from('<I',d,0x3c)[0]; o=p+4+20+64; st=struct.unpack_from('<I',d,o)[0]; struct.pack_into('<I',d,o,0); s=sum(struct.unpack_from('<'+'H'*(len(d)//2),d))+(d[-1] if len(d)&1 else 0); s=(s&0xffff)+(s>>16); s=(s&0xffff)+(s>>16); exp=(s+len(d))&0xffffffff; assert st!=0 and st==exp; print('CHECKSUM_OK')" | FileCheck %s --check-prefix=CSUM
+
+# REBASE64:     ImageFileHeader {
+# REBASE64-NOT:   TimeDateStamp: {{.*}} (0x12345678)
+# REBASE64:     ImageOptionalHeader {
+# REBASE64-NEXT:  Magic: 0x20B
+# REBASE64:       ImageBase: 0x150000000
+# REBASE64:       CheckSum: 0x{{[1-9A-F][0-9A-F]*}}
+# REBASE64:     Name: .data
+# REBASE64:     SectionData (
+# REBASE64-NEXT:  0000: 00400050 01000000
+# REBASE64:     )
+
+## Rebase PE32+ image downwards with DOWN.
+# RUN: llvm-editbin /NOLOGO /REBASE:BASE=0x180000000,DOWN %t64.exe
+# RUN: llvm-readobj --file-headers --sections --section-data %t64.exe | FileCheck %s --check-prefix=DOWN64
+
+# DOWN64:       ImageBase: 0x17FFF0000
+# DOWN64:       Name: .data
+# DOWN64:       SectionData (
+# DOWN64-NEXT:    0000: 0040FF7F 01000000
+# DOWN64:       )
+
+## Rebase PE32 image from 0x400000 -> 0x10000000 (HIGHLOW fixup: 0x00402010 -> 0x10002010).
+# RUN: llvm-editbin /NOLOGO /REBASE:BASE=0x10000000 %t32.exe
+# RUN: llvm-readobj --file-headers --sections --section-data %t32.exe | FileCheck %s --check-prefix=REBASE32
+# RUN: %python -c "import pathlib, struct; d=bytearray(pathlib.Path(r'%t32.exe').read_bytes()); p=struct.unpack_from('<I',d,0x3c)[0]; o=p+4+20+64; st=struct.unpack_from('<I',d,o)[0]; struct.pack_into('<I',d,o,0); s=sum(struct.unpack_from('<'+'H'*(len(d)//2),d))+(d[-1] if len(d)&1 else 0); s=(s&0xffff)+(s>>16); s=(s&0xffff)+(s>>16); exp=(s+len(d))&0xffffffff; assert st!=0 and st==exp; print('CHECKSUM_OK')" | FileCheck %s --check-prefix=CSUM
+
+# REBASE32:     ImageFileHeader {
+# REBASE32-NOT:   TimeDateStamp: {{.*}} (0x0)
+# REBASE32:     ImageOptionalHeader {
+# REBASE32-NEXT:  Magic: 0x10B
+# REBASE32:       ImageBase: 0x10000000
+# REBASE32:       CheckSum: 0x{{[1-9A-F][0-9A-F]*}}
+# REBASE32:     Name: .data
+# REBASE32:     SectionData (
+# REBASE32-NEXT:  0000: 10200010
+# REBASE32:     )
+
+# CSUM: CHECKSUM_OK
+
+--- !COFF
+OptionalHeader:
+  AddressOfEntryPoint: 4096
+  ImageBase:       5368709120
+  SectionAlignment: 4096
+  FileAlignment:   512
+  MajorOperatingSystemVersion: 6
+  MinorOperatingSystemVersion: 0
+  MajorImageVersion: 0
+  MinorImageVersion: 0
+  MajorSubsystemVersion: 6
+  MinorSubsystemVersion: 0
+  Subsystem:       IMAGE_SUBSYSTEM_WINDOWS_CUI
+  DLLCharacteristics: [ IMAGE_DLL_CHARACTERISTICS_DYNAMIC_BASE ]
+  SizeOfStackReserve: 1048576
+  SizeOfStackCommit: 4096
+  SizeOfHeapReserve: 1048576
+  SizeOfHeapCommit: 4096
+  BaseRelocationTable:
+    RelativeVirtualAddress: 12288
+    Size:            12
+header:
+  Machine:         IMAGE_FILE_MACHINE_AMD64
+  TimeDateStamp:   0x12345678
+  Characteristics: [ IMAGE_FILE_EXECUTABLE_IMAGE, IMAGE_FILE_LARGE_ADDRESS_AWARE ]
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    VirtualAddress:  4096
+    VirtualSize:     4
+    SectionData:     C3909090
+  - Name:            .data
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE ]
+    VirtualAddress:  8192
+    VirtualSize:     8
+    ## 64-bit pointer = 0x0000000140004000
+    SectionData:     0040004001000000
+  - Name:            .reloc
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_DISCARDABLE ]
+    VirtualAddress:  12288
+    VirtualSize:     12
+    ## PageRVA=0x2000, BlockSize=12, DIR64(10) at offset 0x0, ABSOLUTE(0) padding
+    SectionData:     002000000C00000000A00000
+symbols:         []
+...
+--- !COFF
+OptionalHeader:
+  AddressOfEntryPoint: 4096
+  ImageBase:       4194304
+  SectionAlignment: 4096
+  FileAlignment:   512
+  MajorOperatingSystemVersion: 6
+  MinorOperatingSystemVersion: 0
+  MajorImageVersion: 0
+  MinorImageVersion: 0
+  MajorSubsystemVersion: 6
+  MinorSubsystemVersion: 0
+  Subsystem:       IMAGE_SUBSYSTEM_WINDOWS_CUI
+  DLLCharacteristics: [ IMAGE_DLL_CHARACTERISTICS_DYNAMIC_BASE ]
+  SizeOfStackReserve: 1048576
+  SizeOfStackCommit: 4096
+  SizeOfHeapReserve: 1048576
+  SizeOfHeapCommit: 4096
+  BaseRelocationTable:
+    RelativeVirtualAddress: 12288
+    Size:            12
+header:
+  Machine:         IMAGE_FILE_MACHINE_I386
+  TimeDateStamp:   0
+  Characteristics: [ IMAGE_FILE_EXECUTABLE_IMAGE, IMAGE_FILE_32BIT_MACHINE ]
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    VirtualAddress:  4096
+    VirtualSize:     4
+    SectionData:     C3909090
+  - Name:            .data
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE ]
+    VirtualAddress:  8192
+    VirtualSize:     4
+    ## 32-bit pointer = 0x00402010
+    SectionData:     10204000
+  - Name:            .reloc
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_DISCARDABLE ]
+    VirtualAddress:  12288
+    VirtualSize:     12
+    ## PageRVA=0x2000, BlockSize=12, HIGHLOW(3) at offset 0x0, ABSOLUTE(0) padding
+    SectionData:     002000000C00000000300000
+symbols:         []
+...

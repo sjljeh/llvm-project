@@ -1,0 +1,127 @@
+## Test editing PE32 headers, flags, stack/heap, subsystem, versions, and checksum.
+
+# RUN: yaml2obj %s -o %t.exe
+
+## Help flag works and exits 0.
+# RUN: llvm-editbin /HELP | FileCheck %s --check-prefix=HELP
+# RUN: llvm-editbin -? | FileCheck %s --check-prefix=HELP
+# HELP: USAGE: llvm-editbin
+
+## Apply COFF FileHeader, DllCharacteristics, Stack, Heap, Subsystem, Version, OSVersion edits.
+# RUN: llvm-editbin /NOLOGO \
+# RUN:   /LARGEADDRESSAWARE \
+# RUN:   /SWAPRUN:CD /SWAPRUN:NET \
+# RUN:   /DYNAMICBASE:NO /NXCOMPAT:NO /INTEGRITYCHECK \
+# RUN:   /ALLOWISOLATION:NO /ALLOWBIND:NO /APPCONTAINER \
+# RUN:   /TSAWARE:NO /GUARD:CF \
+# RUN:   /STACK:0x200000,0x4000 \
+# RUN:   /HEAP:0x300000,0x8000 \
+# RUN:   /SUBSYSTEM:WINDOWS,5.02 \
+# RUN:   /VERSION:3.14 \
+# RUN:   %t.exe
+# RUN: llvm-readobj --file-headers %t.exe | FileCheck %s --check-prefix=EDIT1
+
+## Independently verify CheckSum matches Windows CheckSumMappedFile algorithm.
+# RUN: %python -c "import pathlib, struct; d=bytearray(pathlib.Path(r'%t.exe').read_bytes()); p=struct.unpack_from('<I',d,0x3c)[0]; o=p+4+20+64; st=struct.unpack_from('<I',d,o)[0]; struct.pack_into('<I',d,o,0); s=sum(struct.unpack_from('<'+'H'*(len(d)//2),d))+(d[-1] if len(d)&1 else 0); s=(s&0xffff)+(s>>16); s=(s&0xffff)+(s>>16); exp=(s+len(d))&0xffffffff; assert st!=0 and st==exp, f'{st:#x}!={exp:#x}'; print('CHECKSUM_OK')" | FileCheck %s --check-prefix=CSUM
+# CSUM: CHECKSUM_OK
+
+## Note: /SUBSYSTEM:WINDOWS,5.02 must NOT modify OperatingSystemVersion (stays 6.0),
+## and TimeDateStamp (0x5F3759DF) must be preserved.
+# EDIT1:      ImageFileHeader {
+# EDIT1:        TimeDateStamp: {{.*}} (0x5F3759DF)
+# EDIT1:        Characteristics [ (0xD22)
+# EDIT1-NEXT:     IMAGE_FILE_32BIT_MACHINE (0x100)
+# EDIT1-NEXT:     IMAGE_FILE_EXECUTABLE_IMAGE (0x2)
+# EDIT1-NEXT:     IMAGE_FILE_LARGE_ADDRESS_AWARE (0x20)
+# EDIT1-NEXT:     IMAGE_FILE_NET_RUN_FROM_SWAP (0x800)
+# EDIT1-NEXT:     IMAGE_FILE_REMOVABLE_RUN_FROM_SWAP (0x400)
+# EDIT1-NEXT:   ]
+# EDIT1:      ImageOptionalHeader {
+# EDIT1-NEXT:   Magic: 0x10B
+# EDIT1:        MajorOperatingSystemVersion: 6
+# EDIT1-NEXT:   MinorOperatingSystemVersion: 0
+# EDIT1-NEXT:   MajorImageVersion: 3
+# EDIT1-NEXT:   MinorImageVersion: 14
+# EDIT1-NEXT:   MajorSubsystemVersion: 5
+# EDIT1-NEXT:   MinorSubsystemVersion: 2
+# EDIT1:        CheckSum: 0x{{[1-9A-F][0-9A-F]*}}
+# EDIT1-NEXT:   Subsystem: IMAGE_SUBSYSTEM_WINDOWS_GUI (0x2)
+# EDIT1-NEXT:   Characteristics [ (0x5A80)
+# EDIT1-NEXT:     IMAGE_DLL_CHARACTERISTICS_APPCONTAINER (0x1000)
+# EDIT1-NEXT:     IMAGE_DLL_CHARACTERISTICS_FORCE_INTEGRITY (0x80)
+# EDIT1-NEXT:     IMAGE_DLL_CHARACTERISTICS_GUARD_CF (0x4000)
+# EDIT1-NEXT:     IMAGE_DLL_CHARACTERISTICS_NO_BIND (0x800)
+# EDIT1-NEXT:     IMAGE_DLL_CHARACTERISTICS_NO_ISOLATION (0x200)
+# EDIT1-NEXT:   ]
+# EDIT1-NEXT:   SizeOfStackReserve: 2097152
+# EDIT1-NEXT:   SizeOfStackCommit: 16384
+# EDIT1-NEXT:   SizeOfHeapReserve: 3145728
+# EDIT1-NEXT:   SizeOfHeapCommit: 32768
+
+## Toggle flags back and update /OSVERSION + other subsystems.
+# RUN: llvm-editbin -nologo \
+# RUN:   -largeaddressaware:no \
+# RUN:   -swaprun:!cd,!net \
+# RUN:   -dynamicbase -nxcompat -integritycheck:no \
+# RUN:   -allowisolation -allowbind -appcontainer:no \
+# RUN:   -tsaware -guard:no \
+# RUN:   -osversion:10.0 \
+# RUN:   -subsystem:efi_application \
+# RUN:   %t.exe
+# RUN: llvm-readobj --file-headers %t.exe | FileCheck %s --check-prefix=EDIT2
+
+# EDIT2:      ImageFileHeader {
+# EDIT2:        TimeDateStamp: {{.*}} (0x5F3759DF)
+# EDIT2:        Characteristics [ (0x102)
+# EDIT2-NEXT:     IMAGE_FILE_32BIT_MACHINE (0x100)
+# EDIT2-NEXT:     IMAGE_FILE_EXECUTABLE_IMAGE (0x2)
+# EDIT2-NEXT:   ]
+# EDIT2:      ImageOptionalHeader {
+# EDIT2:        MajorOperatingSystemVersion: 10
+# EDIT2-NEXT:   MinorOperatingSystemVersion: 0
+# EDIT2-NEXT:   MajorImageVersion: 3
+# EDIT2-NEXT:   MinorImageVersion: 14
+# EDIT2-NEXT:   MajorSubsystemVersion: 5
+# EDIT2-NEXT:   MinorSubsystemVersion: 2
+# EDIT2:        Subsystem: IMAGE_SUBSYSTEM_EFI_APPLICATION (0xA)
+# EDIT2-NEXT:   Characteristics [ (0x8140)
+# EDIT2-NEXT:     IMAGE_DLL_CHARACTERISTICS_DYNAMIC_BASE (0x40)
+# EDIT2-NEXT:     IMAGE_DLL_CHARACTERISTICS_NX_COMPAT (0x100)
+# EDIT2-NEXT:     IMAGE_DLL_CHARACTERISTICS_TERMINAL_SERVER_AWARE (0x8000)
+# EDIT2-NEXT:   ]
+
+## Test BOOT_APPLICATION subsystem (0x10).
+# RUN: llvm-editbin /NOLOGO /SUBSYSTEM:BOOT_APPLICATION %t.exe
+# RUN: llvm-readobj --file-headers %t.exe | FileCheck %s --check-prefix=BOOTAPP
+# BOOTAPP: Subsystem: 0x10
+
+--- !COFF
+OptionalHeader:
+  AddressOfEntryPoint: 4096
+  ImageBase:       4194304
+  SectionAlignment: 4096
+  FileAlignment:   512
+  MajorOperatingSystemVersion: 6
+  MinorOperatingSystemVersion: 0
+  MajorImageVersion: 0
+  MinorImageVersion: 0
+  MajorSubsystemVersion: 6
+  MinorSubsystemVersion: 0
+  Subsystem:       IMAGE_SUBSYSTEM_WINDOWS_CUI
+  DLLCharacteristics: [ IMAGE_DLL_CHARACTERISTICS_DYNAMIC_BASE, IMAGE_DLL_CHARACTERISTICS_NX_COMPAT, IMAGE_DLL_CHARACTERISTICS_TERMINAL_SERVER_AWARE ]
+  SizeOfStackReserve: 1048576
+  SizeOfStackCommit: 4096
+  SizeOfHeapReserve: 1048576
+  SizeOfHeapCommit: 4096
+header:
+  Machine:         IMAGE_FILE_MACHINE_I386
+  TimeDateStamp:   0x5F3759DF
+  Characteristics: [ IMAGE_FILE_EXECUTABLE_IMAGE, IMAGE_FILE_32BIT_MACHINE ]
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    VirtualAddress:  4096
+    VirtualSize:     4
+    SectionData:     C3909090
+symbols:         []
+...

@@ -111,6 +111,7 @@ set(LLVM_TEST_DEPENDS
   llvm-dwarfdump
   llvm-dwarfutil
   llvm-dwp
+  llvm-editbin
   llvm-exegesis
   llvm-extract
   llvm-extract-bundle-entry
