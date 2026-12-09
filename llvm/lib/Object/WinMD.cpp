@@ -19,6 +19,7 @@
 #include <cstring>
 #include <iterator>
 #include <map>
+#include <set>
 #include <tuple>
 
 using namespace llvm;
@@ -2105,7 +2106,8 @@ namespace {
 struct InputRemap {
   std::vector<uint32_t> AssemblyRef; // 1-based -> new 1-based AssemblyRef
   std::vector<uint32_t> ModuleRef;   // 1-based -> new 1-based ModuleRef
-  std::vector<uint32_t> TypeDef;     // 1-based -> new 1-based TypeDef
+  std::vector<uint32_t> TypeDef;     // 1-based -> new 1-based TypeDef (0 if external/stripped)
+  std::vector<uint32_t> TypeDefAsTDR; // 1-based -> TypeDefOrRef coded index (TypeDef or external TypeRef)
   std::vector<bool> IsCanonicalTD;   // 1-based -> true if this input owns TD
   // TypeRef may resolve either to a merged TypeRef OR to a merged TypeDef
   // (when another input defines the referenced type). Store as TypeDefOrRef
@@ -2128,9 +2130,14 @@ struct InputRemap {
     if (OldCoded == 0)
       return 0;
     auto [Tbl, Row] = decodeCodedIndex(CodedIndexKind::TypeDefOrRef, OldCoded);
-    if (Tbl == TableId::TypeDef && Row < TypeDef.size() && TypeDef[Row])
-      return encodeCodedIndex(CodedIndexKind::TypeDefOrRef, TableId::TypeDef,
-                              TypeDef[Row]);
+    if (Tbl == TableId::TypeDef) {
+      if (Row < TypeDefAsTDR.size() && TypeDefAsTDR[Row])
+        return TypeDefAsTDR[Row];
+      if (Row < TypeDef.size() && TypeDef[Row])
+        return encodeCodedIndex(CodedIndexKind::TypeDefOrRef, TableId::TypeDef,
+                                TypeDef[Row]);
+      return 0;
+    }
     if (Tbl == TableId::TypeRef && Row < TypeRefAsTDR.size())
       return TypeRefAsTDR[Row];
     if (Tbl == TableId::TypeSpec && Row < TypeSpec.size() && TypeSpec[Row])
@@ -2144,9 +2151,17 @@ struct InputRemap {
       return 0;
     auto [Tbl, Row] =
         decodeCodedIndex(CodedIndexKind::MemberRefParent, OldCoded);
-    if (Tbl == TableId::TypeDef && Row < TypeDef.size() && TypeDef[Row])
-      return encodeCodedIndex(CodedIndexKind::MemberRefParent, TableId::TypeDef,
-                              TypeDef[Row]);
+    if (Tbl == TableId::TypeDef) {
+      if (Row < TypeDefAsTDR.size() && TypeDefAsTDR[Row]) {
+        auto [NewTbl, NewRow] =
+            decodeCodedIndex(CodedIndexKind::TypeDefOrRef, TypeDefAsTDR[Row]);
+        return encodeCodedIndex(CodedIndexKind::MemberRefParent, NewTbl, NewRow);
+      }
+      if (Row < TypeDef.size() && TypeDef[Row])
+        return encodeCodedIndex(CodedIndexKind::MemberRefParent, TableId::TypeDef,
+                                TypeDef[Row]);
+      return 0;
+    }
     if (Tbl == TableId::TypeRef && Row < TypeRefAsTDR.size() &&
         TypeRefAsTDR[Row]) {
       auto [NewTbl, NewRow] =
@@ -2490,6 +2505,61 @@ static std::vector<uint8_t> remapSignatureBlob(ArrayRef<uint8_t> In,
   return std::vector<uint8_t>(Out.begin(), Out.end());
 }
 
+static bool matchesNamespaceFilter(StringRef NS, StringRef Filter) {
+  if (Filter.empty())
+    return true;
+  if (NS == Filter)
+    return true;
+  return NS.starts_with(Filter) && NS.size() > Filter.size() &&
+         NS[Filter.size()] == '.';
+}
+
+static StringRef getCustomAttributeName(const WinMDFile &In,
+                                        const CustomAttributeRow &CA) {
+  auto [CTbl, CRow] =
+      decodeCodedIndex(CodedIndexKind::CustomAttributeType, CA.Type);
+  if (CTbl == TableId::MemberRef && CRow >= 1 &&
+      CRow <= In.Tables.MemberRefs.size()) {
+    const auto &MR = In.Tables.MemberRefs[CRow - 1];
+    auto [PTbl, PRow] =
+        decodeCodedIndex(CodedIndexKind::MemberRefParent, MR.Class);
+    if (PTbl == TableId::TypeRef && PRow >= 1 &&
+        PRow <= In.Tables.TypeRefs.size())
+      return In.getString(In.Tables.TypeRefs[PRow - 1].TypeName);
+    if (PTbl == TableId::TypeDef && PRow >= 1 &&
+        PRow <= In.Tables.TypeDefs.size())
+      return In.getString(In.Tables.TypeDefs[PRow - 1].TypeName);
+  }
+  return "";
+}
+
+static std::string readFirstSerStringFromCABlob(ArrayRef<uint8_t> Blob) {
+  if (Blob.size() < 3 || Blob[0] != 0x01 || Blob[1] != 0x00)
+    return "";
+  size_t Pos = 2;
+  uint32_t Len = 0;
+  if (!decodeCompressedUInt(Blob, Pos, Len) || Pos + Len > Blob.size())
+    return "";
+  return std::string(reinterpret_cast<const char *>(Blob.data() + Pos), Len);
+}
+
+static std::string lookupExternalPartition(
+    StringRef NS, const StringMap<std::string> &ExternalPartitions) {
+  if (auto It = ExternalPartitions.find(NS); It != ExternalPartitions.end())
+    return It->second;
+  // Try progressively shorter dot-prefixes.
+  StringRef Cur = NS;
+  while (true) {
+    size_t Dot = Cur.rfind('.');
+    if (Dot == StringRef::npos)
+      break;
+    Cur = Cur.slice(0, Dot);
+    if (auto It = ExternalPartitions.find(Cur); It != ExternalPartitions.end())
+      return It->second;
+  }
+  return "";
+}
+
 } // namespace
 
 Expected<std::vector<uint8_t>>
@@ -2519,12 +2589,57 @@ llvm::object::winmd::mergeWinMD(ArrayRef<ArrayRef<uint8_t>> MetadataBlobs,
                       Opts.BuildNumber, Opts.RevisionNumber, Opts.AssemblyFlags,
                       Opts.PublicKey);
 
+  // Identify internal types (and their exclusiveto interfaces) if RemoveInternal
+  // is enabled.
+  std::set<std::pair<std::string, std::string>> StrippedTypes;
+  if (Opts.RemoveInternal) {
+    std::set<std::string> StrippedFullNames;
+    for (const auto &In : Inputs) {
+      for (const auto &CA : In.Tables.CustomAttributes) {
+        auto [PTbl, PRow] =
+            decodeCodedIndex(CodedIndexKind::HasCustomAttribute, CA.Parent);
+        if (PTbl != TableId::TypeDef || PRow < 1 ||
+            PRow > In.Tables.TypeDefs.size())
+          continue;
+        if (getCustomAttributeName(In, CA) == "InternalAttribute") {
+          const auto &TDR = In.Tables.TypeDefs[PRow - 1];
+          StringRef NS = In.getString(TDR.TypeNamespace);
+          StringRef Name = In.getString(TDR.TypeName);
+          StrippedTypes.insert({NS.str(), Name.str()});
+          StrippedFullNames.insert(
+              NS.empty() ? Name.str() : (NS + "." + Name).str());
+        }
+      }
+    }
+    // Also strip exclusiveto interfaces belonging to any stripped runtimeclass.
+    if (!StrippedFullNames.empty()) {
+      for (const auto &In : Inputs) {
+        for (const auto &CA : In.Tables.CustomAttributes) {
+          auto [PTbl, PRow] =
+              decodeCodedIndex(CodedIndexKind::HasCustomAttribute, CA.Parent);
+          if (PTbl != TableId::TypeDef || PRow < 1 ||
+              PRow > In.Tables.TypeDefs.size())
+            continue;
+          if (getCustomAttributeName(In, CA) == "ExclusiveToAttribute") {
+            std::string Target = readFirstSerStringFromCABlob(In.getBlob(CA.Value));
+            if (StrippedFullNames.count(Target)) {
+              const auto &TDR = In.Tables.TypeDefs[PRow - 1];
+              StrippedTypes.insert({In.getString(TDR.TypeNamespace).str(),
+                                    In.getString(TDR.TypeName).str()});
+            }
+          }
+        }
+      }
+    }
+  }
+
   std::vector<InputRemap> Maps(Inputs.size());
   for (size_t I = 0; I < Inputs.size(); ++I) {
     const auto &T = Inputs[I].Tables;
     Maps[I].AssemblyRef.assign(T.AssemblyRefs.size() + 1, 0);
     Maps[I].ModuleRef.assign(T.ModuleRefs.size() + 1, 0);
     Maps[I].TypeDef.assign(T.TypeDefs.size() + 1, 0);
+    Maps[I].TypeDefAsTDR.assign(T.TypeDefs.size() + 1, 0);
     Maps[I].IsCanonicalTD.assign(T.TypeDefs.size() + 1, false);
     Maps[I].TypeRefAsTDR.assign(T.TypeRefs.size() + 1, 0);
     Maps[I].TypeSpec.assign(T.TypeSpecs.size() + 1, 0);
@@ -2563,6 +2678,7 @@ llvm::object::winmd::mergeWinMD(ArrayRef<ArrayRef<uint8_t>> MetadataBlobs,
   // references in TypeRef, TypeSpec, Extends, and Signatures know exact IDs.
   // Output TypeDef row 1 is always "<Module>".
   std::map<std::pair<std::string, std::string>, uint32_t> DefinedTypes;
+  std::set<std::pair<std::string, std::string>> AllSeenTypes;
   struct PendingTypeDef {
     size_t InputIdx;
     uint32_t OldTD; // 1-based
@@ -2578,18 +2694,57 @@ llvm::object::winmd::mergeWinMD(ArrayRef<ArrayRef<uint8_t>> MetadataBlobs,
       StringRef Name = In.getString(Row.TypeName);
       if (NS.empty() && Name == "<Module>") {
         Maps[I].TypeDef[TD] = 1;
+        Maps[I].TypeDefAsTDR[TD] = encodeCodedIndex(
+            CodedIndexKind::TypeDefOrRef, TableId::TypeDef, 1);
         Maps[I].IsCanonicalTD[TD] = (I == 0);
         continue;
       }
+
       auto Key = std::make_pair(NS.str(), Name.str());
+      if (Opts.RejectDuplicateTypes && !AllSeenTypes.insert(Key).second) {
+        return makeWinMDError("duplicate type definition '" +
+                              (NS.empty() ? Name.str() : (NS + "." + Name).str()) +
+                              "'");
+      }
+
+      if (StrippedTypes.count(Key)) {
+        Maps[I].TypeDef[TD] = 0;
+        Maps[I].TypeDefAsTDR[TD] = 0;
+        Maps[I].IsCanonicalTD[TD] = false;
+        continue;
+      }
+
+      if (!matchesNamespaceFilter(NS, Opts.NamespaceFilter)) {
+        // Type belongs to another output partition: map references to an
+        // external TypeRef targeting that partition's AssemblyRef.
+        std::string TargetPart =
+            lookupExternalPartition(NS, Opts.ExternalPartitions);
+        if (TargetPart.empty())
+          TargetPart = NS.str();
+        uint32_t PartAR = Builder.addAssemblyRef(
+            TargetPart, 255, 255, 255, 255, afContentType_WindowsRuntime);
+        uint32_t Scope = encodeCodedIndex(CodedIndexKind::ResolutionScope,
+                                          TableId::AssemblyRef, PartAR);
+        uint32_t ExtTR = Builder.addTypeRef(Scope, NS, Name);
+        Maps[I].TypeDef[TD] = 0;
+        Maps[I].TypeDefAsTDR[TD] = encodeCodedIndex(
+            CodedIndexKind::TypeDefOrRef, TableId::TypeRef, ExtTR);
+        Maps[I].IsCanonicalTD[TD] = false;
+        continue;
+      }
+
       auto It = DefinedTypes.find(Key);
       if (It != DefinedTypes.end()) {
         Maps[I].TypeDef[TD] = It->second;
+        Maps[I].TypeDefAsTDR[TD] = encodeCodedIndex(
+            CodedIndexKind::TypeDefOrRef, TableId::TypeDef, It->second);
         Maps[I].IsCanonicalTD[TD] = false;
       } else {
         uint32_t Assigned = NextTD++;
         DefinedTypes[Key] = Assigned;
         Maps[I].TypeDef[TD] = Assigned;
+        Maps[I].TypeDefAsTDR[TD] = encodeCodedIndex(
+            CodedIndexKind::TypeDefOrRef, TableId::TypeDef, Assigned);
         Maps[I].IsCanonicalTD[TD] = true;
         CanonicalTypeDefs.push_back({I, TD});
       }
@@ -2613,18 +2768,17 @@ llvm::object::winmd::mergeWinMD(ArrayRef<ArrayRef<uint8_t>> MetadataBlobs,
         StringRef NS = In.getString(Row.TypeNamespace);
         StringRef Name = In.getString(Row.TypeName);
 
-        // If this TypeRef targets a type defined in one of the merged inputs
-        // (and its scope is Module, or an AssemblyRef with the same name as the
-        // target assembly), resolve it directly to the merged TypeDef!
-        bool CheckLocal = (ScopeTbl == TableId::Module);
+        // If this non-mscorlib TypeRef targets a type defined in the merged
+        // output assembly, resolve it directly to the local TypeDef!
+        bool IsMscorlib = false;
         if (ScopeTbl == TableId::AssemblyRef && ScopeRow >= 1 &&
             ScopeRow <= In.Tables.AssemblyRefs.size()) {
           StringRef RefAsm =
               In.getString(In.Tables.AssemblyRefs[ScopeRow - 1].Name);
-          if (RefAsm.equals_insensitive(AsmName))
-            CheckLocal = true;
+          if (RefAsm.equals_insensitive("mscorlib"))
+            IsMscorlib = true;
         }
-        if (CheckLocal) {
+        if (!IsMscorlib) {
           auto It = DefinedTypes.find({NS.str(), Name.str()});
           if (It != DefinedTypes.end()) {
             Maps[I].TypeRefAsTDR[TR] = encodeCodedIndex(
@@ -2633,8 +2787,18 @@ llvm::object::winmd::mergeWinMD(ArrayRef<ArrayRef<uint8_t>> MetadataBlobs,
           }
         }
 
+        // If this TypeRef targets another partition in a multi-partition merge,
+        // redirect its ResolutionScope to that partition's AssemblyRef.
         uint32_t NewScope = 0;
-        if (ScopeTbl == TableId::Module) {
+        std::string ExtPart =
+            !IsMscorlib ? lookupExternalPartition(NS, Opts.ExternalPartitions)
+                        : "";
+        if (!ExtPart.empty() && !StringRef(ExtPart).equals_insensitive(AsmName)) {
+          uint32_t PartAR = Builder.addAssemblyRef(
+              ExtPart, 255, 255, 255, 255, afContentType_WindowsRuntime);
+          NewScope = encodeCodedIndex(CodedIndexKind::ResolutionScope,
+                                      TableId::AssemblyRef, PartAR);
+        } else if (ScopeTbl == TableId::Module) {
           NewScope = encodeCodedIndex(CodedIndexKind::ResolutionScope,
                                       TableId::Module, 1);
         } else if (ScopeTbl == TableId::ModuleRef &&
@@ -2877,6 +3041,11 @@ llvm::object::winmd::mergeWinMD(ArrayRef<ArrayRef<uint8_t>> MetadataBlobs,
     }
 
     for (const auto &Row : In.Tables.CustomAttributes) {
+      auto [PTbl, PRow] =
+          decodeCodedIndex(CodedIndexKind::HasCustomAttribute, Row.Parent);
+      if (PTbl == TableId::TypeDef &&
+          (PRow >= Map.IsCanonicalTD.size() || !Map.IsCanonicalTD[PRow]))
+        continue;
       uint32_t NewParent = Map.remapHasCustomAttribute(Row.Parent);
       uint32_t NewType = Map.remapCustomAttributeType(Row.Type);
       if (NewParent && NewType)
@@ -2885,4 +3054,105 @@ llvm::object::winmd::mergeWinMD(ArrayRef<ArrayRef<uint8_t>> MetadataBlobs,
   }
 
   return Builder.serializePE(Opts.WriteOpts);
+}
+
+std::vector<ValidationError> llvm::object::winmd::validateWinMDReferences(
+    const WinMDFile &File, ArrayRef<const WinMDFile *> ExternalRefs,
+    bool Partial) {
+  std::set<std::pair<std::string, std::string>> KnownTypes;
+  std::set<std::string> KnownNamespaces;
+
+  auto indexFile = [&](const WinMDFile &F) {
+    for (const auto &TD : F.Tables.TypeDefs) {
+      StringRef NS = F.getString(TD.TypeNamespace);
+      StringRef Name = F.getString(TD.TypeName);
+      if (Name == "<Module>")
+        continue;
+      KnownTypes.insert({NS.str(), Name.str()});
+      if (!NS.empty())
+        KnownNamespaces.insert(NS.str());
+    }
+  };
+
+  indexFile(File);
+  for (const WinMDFile *Ext : ExternalRefs)
+    if (Ext)
+      indexFile(*Ext);
+
+  auto isBuiltinSystemType = [](StringRef NS, StringRef Name) -> bool {
+    if (NS != "System")
+      return false;
+    return Name == "Object" || Name == "ValueType" || Name == "Enum" ||
+           Name == "MulticastDelegate" || Name == "Delegate" ||
+           Name == "Type" || Name == "Guid" || Name == "Attribute" ||
+           Name == "FlagsAttribute" || Name == "IntPtr" || Name == "UIntPtr" ||
+           Name == "Void" || Name == "String" || Name == "Boolean" ||
+           Name == "Byte" || Name == "SByte" || Name == "Int16" ||
+           Name == "UInt16" || Name == "Int32" || Name == "UInt32" ||
+           Name == "Int64" || Name == "UInt64" || Name == "Single" ||
+           Name == "Double" || Name == "Char";
+  };
+
+  auto isBuiltinWinRTMetadataAttr = [](StringRef NS, StringRef Name) -> bool {
+    return NS == "Windows.Foundation.Metadata" &&
+           (Name == "VersionAttribute" || Name == "GuidAttribute" ||
+            Name == "ExclusiveToAttribute" || Name == "DefaultAttribute" ||
+            Name == "ActivatableAttribute" || Name == "StaticAttribute" ||
+            Name == "ThreadingAttribute" || Name == "ThreadingModel" ||
+            Name == "MarshalingBehaviorAttribute" ||
+            Name == "MarshalingType" || Name == "OverloadAttribute" ||
+            Name == "DefaultOverloadAttribute" ||
+            Name == "ApiContractAttribute" ||
+            Name == "ContractVersionAttribute" ||
+            Name == "InternalAttribute" || Name == "ComposableAttribute" ||
+            Name == "ProtectedAttribute" || Name == "OverridableAttribute" ||
+            Name == "WebHostHiddenAttribute" ||
+            Name == "MuseAttribute" || Name == "DualApiPartitionAttribute" ||
+            Name == "DeprecatedAttribute" || Name == "LengthIsAttribute" ||
+            Name == "HasVariantAttribute" || Name == "RangeAttribute");
+  };
+
+  std::vector<ValidationError> Errors;
+  for (const auto &TR : File.Tables.TypeRefs) {
+    StringRef NS = File.getString(TR.TypeNamespace);
+    StringRef Name = File.getString(TR.TypeName);
+    if (Name.empty())
+      continue;
+
+    std::string ScopeName;
+    auto [ScopeTbl, ScopeRow] =
+        decodeCodedIndex(CodedIndexKind::ResolutionScope, TR.ResolutionScope);
+    if (ScopeTbl == TableId::AssemblyRef && ScopeRow >= 1 &&
+        ScopeRow <= File.Tables.AssemblyRefs.size())
+      ScopeName = File.getString(File.Tables.AssemblyRefs[ScopeRow - 1].Name).str();
+
+    if (isBuiltinSystemType(NS, Name))
+      continue;
+    if (KnownTypes.count({NS.str(), Name.str()}))
+      continue;
+    // Allow well-known Windows.Foundation.Metadata attributes when no
+    // Windows.winmd was loaded into ExternalRefs (e.g., standalone builds).
+    if (KnownNamespaces.count("Windows.Foundation.Metadata") == 0 &&
+        isBuiltinWinRTMetadataAttr(NS, Name))
+      continue;
+    // Also allow Windows.Foundation.EventRegistrationToken if Windows.Foundation
+    // was not loaded into ExternalRefs and Partial is enabled.
+    if (Partial && !KnownNamespaces.count(NS.str())) {
+      // Check if any loaded namespace shares a root with NS.
+      bool HasLoadedPrefix = false;
+      for (const auto &KNS : KnownNamespaces) {
+        if (KNS == NS ||
+            (NS.starts_with(KNS) && NS.size() > KNS.size() &&
+             NS[KNS.size()] == '.')) {
+          HasLoadedPrefix = true;
+          break;
+        }
+      }
+      if (!HasLoadedPrefix)
+        continue;
+    }
+
+    Errors.push_back({NS.str(), Name.str(), ScopeName});
+  }
+  return Errors;
 }

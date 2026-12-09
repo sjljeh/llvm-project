@@ -243,4 +243,122 @@ TEST(WinMDTest, MergeTwoUncompressedCormetaBlobs) {
   EXPECT_EQ(M.getString(M.Tables.Params[0].Name), "x");
 }
 
+TEST(WinMDTest, MergeRejectDuplicateRemoveInternalAndValidate) {
+  auto makeWinMD = [](StringRef NS, StringRef TypeName, bool IsInternal,
+                      StringRef RefNS = "", StringRef RefType = "") {
+    WinMDBuilder B;
+    B.setModule((NS + ".winmd").str());
+    B.setAssembly(NS, 255, 255, 255, 255, afContentType_WindowsRuntime);
+    uint32_t MscorlibAR = B.addAssemblyRef("mscorlib", 255, 255, 255, 255, 0);
+    uint32_t WfAR = B.addAssemblyRef("Windows.Foundation", 255, 255, 255, 255,
+                                     afContentType_WindowsRuntime);
+    uint32_t MscorlibScope = encodeCodedIndex(CodedIndexKind::ResolutionScope,
+                                              TableId::AssemblyRef, MscorlibAR);
+    uint32_t WfScope = encodeCodedIndex(CodedIndexKind::ResolutionScope,
+                                        TableId::AssemblyRef, WfAR);
+    uint32_t SysObjTR = B.addTypeRef(MscorlibScope, "System", "Object");
+
+    B.addTypeDef(0, "", "<Module>", 0);
+    uint32_t TD = B.addTypeDef(
+        tdPublic | tdSealed | tdWindowsRuntime, NS, TypeName,
+        encodeCodedIndex(CodedIndexKind::TypeDefOrRef, TableId::TypeRef,
+                         SysObjTR));
+
+    if (!RefType.empty()) {
+      uint32_t RefAR = B.addAssemblyRef(RefNS, 255, 255, 255, 255,
+                                        afContentType_WindowsRuntime);
+      uint32_t RefScope = encodeCodedIndex(CodedIndexKind::ResolutionScope,
+                                           TableId::AssemblyRef, RefAR);
+      uint32_t RefTR = B.addTypeRef(RefScope, RefNS, RefType);
+      SmallVector<uint8_t, 16> Sig;
+      Sig.push_back(IMAGE_CEE_CS_CALLCONV_HASTHIS);
+      Sig.push_back(0);
+      Sig.push_back(ELEMENT_TYPE_CLASS);
+      encodeCompressedUInt(encodeCodedIndex(CodedIndexKind::TypeDefOrRef,
+                                            TableId::TypeRef, RefTR),
+                           Sig);
+      B.addMethodDef(0, miRuntime, mdPublic | mdHideBySig, "GetRef", Sig);
+    }
+
+    if (IsInternal) {
+      uint32_t IntAttrTR = B.addTypeRef(
+          WfScope, "Windows.Foundation.Metadata", "InternalAttribute");
+      uint8_t CtorSig[] = {IMAGE_CEE_CS_CALLCONV_HASTHIS, 0, ELEMENT_TYPE_VOID};
+      uint32_t CtorMR = B.addMemberRef(
+          encodeCodedIndex(CodedIndexKind::MemberRefParent, TableId::TypeRef,
+                           IntAttrTR),
+          ".ctor", CtorSig);
+      uint8_t EmptyBlob[] = {0x01, 0x00, 0x00, 0x00};
+      B.addCustomAttribute(
+          encodeCodedIndex(CodedIndexKind::HasCustomAttribute, TableId::TypeDef,
+                           TD),
+          encodeCodedIndex(CodedIndexKind::CustomAttributeType,
+                           TableId::MemberRef, CtorMR),
+          EmptyBlob);
+    }
+    return B.serializePE();
+  };
+
+  std::vector<uint8_t> CorePublic = makeWinMD("Contoso.Core", "Token", false);
+  std::vector<uint8_t> CoreInternal =
+      makeWinMD("Contoso.Core", "SecretHelper", true);
+  std::vector<uint8_t> CoreDup = makeWinMD("Contoso.Core", "Token", false);
+  std::vector<uint8_t> UIRef =
+      makeWinMD("Contoso.UI", "Badge", false, "Contoso.Core", "Token");
+  std::vector<uint8_t> UIBadRef =
+      makeWinMD("Contoso.UI", "Broken", false, "Contoso.Core", "MissingType");
+
+  // 1. RejectDuplicateTypes detects duplicate Contoso.Core.Token.
+  {
+    MergeOptions Opts;
+    Opts.AssemblyName = "Contoso";
+    Opts.RejectDuplicateTypes = true;
+    std::vector<ArrayRef<uint8_t>> Blobs = {CorePublic, CoreDup};
+    auto Res = mergeWinMD(Blobs, Opts);
+    EXPECT_THAT_EXPECTED(Res, Failed());
+  }
+
+  // 2. RemoveInternal strips SecretHelper while resolving Badge -> Token locally.
+  {
+    MergeOptions Opts;
+    Opts.AssemblyName = "Contoso";
+    Opts.RemoveInternal = true;
+    std::vector<ArrayRef<uint8_t>> Blobs = {CorePublic, CoreInternal, UIRef};
+    auto Res = mergeWinMD(Blobs, Opts);
+    ASSERT_THAT_EXPECTED(Res, Succeeded());
+    auto Parsed = parseWinMD(*Res);
+    ASSERT_THAT_EXPECTED(Parsed, Succeeded());
+    // <Module> + Token + Badge (SecretHelper stripped!)
+    ASSERT_EQ(Parsed->Tables.TypeDefs.size(), 3u);
+    EXPECT_EQ(Parsed->getString(Parsed->Tables.TypeDefs[1].TypeName), "Token");
+    EXPECT_EQ(Parsed->getString(Parsed->Tables.TypeDefs[2].TypeName), "Badge");
+    // Reference validation passes with zero unresolved references.
+    auto Errs = validateWinMDReferences(*Parsed, {}, /*Partial=*/false);
+    EXPECT_TRUE(Errs.empty());
+  }
+
+  // 3. Namespace partitioning splits Contoso.UI and redirects TypeRef to
+  //    Contoso.Core; validation detects MissingType.
+  {
+    MergeOptions Opts;
+    Opts.AssemblyName = "Contoso.UI";
+    Opts.NamespaceFilter = "Contoso.UI";
+    Opts.ExternalPartitions["Contoso.Core"] = "Contoso.Core";
+    Opts.ExternalPartitions["Contoso.UI"] = "Contoso.UI";
+    std::vector<ArrayRef<uint8_t>> Blobs = {CorePublic, UIBadRef};
+    auto Res = mergeWinMD(Blobs, Opts);
+    ASSERT_THAT_EXPECTED(Res, Succeeded());
+    auto ParsedUI = parseWinMD(*Res);
+    ASSERT_THAT_EXPECTED(ParsedUI, Succeeded());
+    auto ParsedCore = parseWinMD(CorePublic);
+    ASSERT_THAT_EXPECTED(ParsedCore, Succeeded());
+
+    SmallVector<const WinMDFile *, 2> Refs = {&*ParsedCore};
+    auto Errs = validateWinMDReferences(*ParsedUI, Refs, /*Partial=*/true);
+    ASSERT_EQ(Errs.size(), 1u);
+    EXPECT_EQ(Errs[0].Namespace, "Contoso.Core");
+    EXPECT_EQ(Errs[0].Name, "MissingType");
+  }
+}
+
 } // namespace
