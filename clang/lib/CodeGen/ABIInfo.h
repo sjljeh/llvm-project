@@ -116,7 +116,8 @@ public:
   /// aggregate.  Base is set to the base element type, and Members is set
   /// to the number of base elements.
   bool isHomogeneousAggregate(QualType Ty, const Type *&Base,
-                              uint64_t &Members) const;
+                              uint64_t &Members,
+                              bool CheckSmallEnough = true) const;
 
   // Implement the Type::IsPromotableIntegerType for ABI specific needs. The
   // only difference is that this considers bit-precise integer types as well.

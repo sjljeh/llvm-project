@@ -152,7 +152,7 @@ class X86_32ABIInfo : public ABIInfo {
                                 bool &NeedsPadding) const;
   bool shouldPrimitiveUseInReg(QualType Ty, CCState &State) const;
 
-  bool canExpandIndirectArgument(QualType Ty) const;
+  bool canExpandIndirectArgument(QualType Ty, bool AllowFP = true) const;
 
   /// Rewrite the function info so that all memory arguments use
   /// inalloca.
@@ -378,7 +378,8 @@ bool X86_32ABIInfo::shouldReturnTypeInRegister(QualType Ty,
   return true;
 }
 
-static bool is32Or64BitBasicType(QualType Ty, ASTContext &Context) {
+static bool is32Or64BitBasicType(QualType Ty, ASTContext &Context,
+                                 bool AllowFP) {
   // Treat complex types as the element type.
   if (const ComplexType *CTy = Ty->getAs<ComplexType>())
     Ty = CTy->getElementType();
@@ -390,17 +391,20 @@ static bool is32Or64BitBasicType(QualType Ty, ASTContext &Context) {
       !Ty->isEnumeralType() && !Ty->isBlockPointerType())
     return false;
 
+  if (!AllowFP && Ty->isFloatingType())
+    return false;
+
   uint64_t Size = Context.getTypeSize(Ty);
   return Size == 32 || Size == 64;
 }
 
 static bool addFieldSizes(ASTContext &Context, const RecordDecl *RD,
-                          uint64_t &Size) {
+                          uint64_t &Size, bool AllowFP) {
   for (const auto *FD : RD->fields()) {
     // Scalar arguments on the stack get 4 byte alignment on x86. If the
     // argument is smaller than 32-bits, expanding the struct will create
     // alignment padding.
-    if (!is32Or64BitBasicType(FD->getType(), Context))
+    if (!is32Or64BitBasicType(FD->getType(), Context, AllowFP))
       return false;
 
     // FIXME: Reject bit-fields wholesale; there are two problems, we don't know
@@ -415,14 +419,14 @@ static bool addFieldSizes(ASTContext &Context, const RecordDecl *RD,
 }
 
 static bool addBaseAndFieldSizes(ASTContext &Context, const CXXRecordDecl *RD,
-                                 uint64_t &Size) {
+                                 uint64_t &Size, bool AllowFP) {
   // Don't do this if there are any non-empty bases.
   for (const CXXBaseSpecifier &Base : RD->bases()) {
     if (!addBaseAndFieldSizes(Context, Base.getType()->getAsCXXRecordDecl(),
-                              Size))
+                              Size, AllowFP))
       return false;
   }
-  if (!addFieldSizes(Context, RD, Size))
+  if (!addFieldSizes(Context, RD, Size, AllowFP))
     return false;
   return true;
 }
@@ -431,7 +435,7 @@ static bool addBaseAndFieldSizes(ASTContext &Context, const CXXRecordDecl *RD,
 /// stack) would have the equivalent layout if it was expanded into separate
 /// arguments. If so, we prefer to do the latter to avoid inhibiting
 /// optimizations.
-bool X86_32ABIInfo::canExpandIndirectArgument(QualType Ty) const {
+bool X86_32ABIInfo::canExpandIndirectArgument(QualType Ty, bool AllowFP) const {
   // We can only expand structure types.
   const RecordDecl *RD = Ty->getAsRecordDecl();
   if (!RD)
@@ -448,10 +452,10 @@ bool X86_32ABIInfo::canExpandIndirectArgument(QualType Ty) const {
       if (CXXRD->isDynamicClass())
         return false;
     }
-    if (!addBaseAndFieldSizes(getContext(), CXXRD, Size))
+    if (!addBaseAndFieldSizes(getContext(), CXXRD, Size, AllowFP))
       return false;
   } else {
-    if (!addFieldSizes(getContext(), RD, Size))
+    if (!addFieldSizes(getContext(), RD, Size, AllowFP))
       return false;
   }
 
@@ -884,13 +888,17 @@ ABIArgInfo X86_32ABIInfo::classifyArgumentType(QualType Ty, CCState &State,
     }
   }
 
-  // Regcall uses the concept of a homogenous vector aggregate, similar
-  // to other targets.
+  // Regcall and Vectorcall use the concept of a homogeneous vector aggregate,
+  // similar to other targets. On x86-32 vectorcall, oversized homogeneous
+  // aggregates (>4 elements) are passed indirectly by address (in ECX/EDX if
+  // available), matching MSVC.
   const Type *Base = nullptr;
   uint64_t NumElts = 0;
   if ((IsRegCall || IsVectorCall) &&
-      isHomogeneousAggregate(Ty, Base, NumElts)) {
-    if (State.FreeSSERegs >= NumElts) {
+      isHomogeneousAggregate(Ty, Base, NumElts,
+                             /*CheckSmallEnough=*/!IsVectorCall)) {
+    if (isHomogeneousAggregateSmallEnough(Base, NumElts) &&
+        State.FreeSSERegs >= NumElts) {
       State.FreeSSERegs -= NumElts;
 
       // Vectorcall passes HVAs directly and does not flatten them, but regcall
@@ -960,8 +968,10 @@ ABIArgInfo X86_32ABIInfo::classifyArgumentType(QualType Ty, CCState &State,
     // optimizations.
     // Don't do this for the MCU if there are still free integer registers
     // (see X86_64 ABI for full explanation).
+    // Under vectorcall, do not expand aggregates containing FP fields since
+    // top-level FP arguments are assigned to XMM registers instead of stack.
     if (TI.Width <= 4 * 32 && (!IsMCUABI || State.FreeRegs == 0) &&
-        canExpandIndirectArgument(Ty))
+        canExpandIndirectArgument(Ty, /*AllowFP=*/!IsVectorCall))
       return ABIArgInfo::getExpandWithPadding(
           IsFastCall || IsVectorCall || IsRegCall, PaddingType);
 
