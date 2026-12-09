@@ -1,0 +1,21 @@
+// RUN: %clang_cc1 -fsyntax-only -triple x86_64-pc-windows-msvc -fms-compatibility -verify=ms %s
+// RUN: %clang_cc1 -fsyntax-only -triple x86_64-unknown-linux-gnu -verify=std %s
+
+// Pattern from WDK wdfdevice.h + wdfrequest.h: forward-declared unscoped enum
+// with fixed underlying type 'int', followed by definition omitting ': int'.
+enum _WDF_REQUEST_TYPE : int; // std-note {{previous declaration is here}}
+typedef enum _WDF_REQUEST_TYPE WDF_REQUEST_TYPE;
+typedef enum _WDF_REQUEST_TYPE { // std-error {{enumeration previously declared with fixed underlying type}}
+  WdfRequestTypeCreate = 0x0,
+  WdfRequestTypeRead = 0x3,
+} WDF_REQUEST_TYPE;
+
+static_assert(sizeof(WDF_REQUEST_TYPE) == sizeof(int), "");
+
+// Non-int fixed underlying types are still diagnosed even in MS compat mode.
+enum NonIntFixed : short; // ms-note {{previous declaration is here}} std-note {{previous declaration is here}}
+enum NonIntFixed { NIF_A = 1 }; // ms-error {{enumeration previously declared with fixed underlying type}} std-error {{enumeration previously declared with fixed underlying type}}
+
+// Scoped enums still require matching fixed underlying types.
+enum class ScopedEnum : int; // ms-note {{previous declaration is here}} std-note {{previous declaration is here}}
+enum class ScopedEnum : short { SE_A = 1 }; // ms-error {{enumeration redeclared with different underlying type 'short' (was 'int')}} std-error {{enumeration redeclared with different underlying type 'short' (was 'int')}}

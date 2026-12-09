@@ -39,7 +39,11 @@ void fn_bad_seg(void){} // expected-error {{'fn_bad_seg' causes a section type c
 #pragma section(".my_seg",  // expected-warning {{expected action or ')' in '#pragma section' - ignored}}
 #pragma section(".my_seg", read) // expected-error {{this causes a section type conflict with a prior #pragma section}}
 #pragma section(".my_seg", bogus) // expected-warning {{unknown action 'bogus' for '#pragma section' - ignored}}
-#pragma section(".my_seg", nopage) // expected-warning {{known but unsupported action 'nopage' for '#pragma section' - ignored}}
+#pragma section(".my_nopage", read, write, nopage)
+#pragma section(".my_nocache", read, write, nocache)
+#pragma section(".my_discard", read, execute, discard)
+#pragma section(".my_shared", read, write, shared)
+#pragma section(".my_remove", read, remove)
 #pragma section(".my_seg", read, write) // expected-error {{this causes a section type conflict with a prior #pragma section}}
 #pragma section(".my_seg", read, write, 1) //  expected-warning {{expected action or ')' in '#pragma section' - ignored}}
 

@@ -1811,6 +1811,22 @@ MCSection *TargetLoweringObjectFileCOFF::getExplicitSectionGlobal(
     Kind = SectionKind::getMetadata();
   int Selection = 0;
   unsigned Characteristics = getCOFFSectionFlags(Kind, TM);
+  StringRef ExtraFlagsStr;
+  if (const auto *GV = dyn_cast<GlobalVariable>(GO)) {
+    if (GV->hasAttribute("coff-section-flags"))
+      ExtraFlagsStr = GV->getAttribute("coff-section-flags").getValueAsString();
+  } else if (const auto *F = dyn_cast<Function>(GO)) {
+    if (F->hasFnAttribute("coff-section-flags"))
+      ExtraFlagsStr = F->getFnAttribute("coff-section-flags").getValueAsString();
+  }
+  if (!ExtraFlagsStr.empty()) {
+    unsigned ExtraFlags = 0;
+    if (!ExtraFlagsStr.getAsInteger(0, ExtraFlags)) {
+      if (ExtraFlags & COFF::IMAGE_SCN_CNT_UNINITIALIZED_DATA)
+        Characteristics &= ~COFF::IMAGE_SCN_CNT_INITIALIZED_DATA;
+      Characteristics |= ExtraFlags;
+    }
+  }
   StringRef COMDATSymName = "";
   if (GO->hasComdat()) {
     Selection = getSelectionForCOFF(GO);
