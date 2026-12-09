@@ -243,6 +243,12 @@ unsigned CodeViewDebug::maybeRecordFile(const DIFile *F) {
       case DIFile::CSK_SHA256:
         CSKind = FileChecksumKind::SHA256;
         break;
+      case DIFile::CSK_SHA384:
+        CSKind = FileChecksumKind::SHA384;
+        break;
+      case DIFile::CSK_SHA512:
+        CSKind = FileChecksumKind::SHA512;
+        break;
       }
     }
     bool Success = OS.emitCVFileDirective(NextId, FullPath, ChecksumAsBytes,

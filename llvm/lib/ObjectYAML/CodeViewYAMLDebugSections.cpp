@@ -244,6 +244,8 @@ void ScalarEnumerationTraits<FileChecksumKind>::enumeration(
   io.enumCase(Kind, "MD5", FileChecksumKind::MD5);
   io.enumCase(Kind, "SHA1", FileChecksumKind::SHA1);
   io.enumCase(Kind, "SHA256", FileChecksumKind::SHA256);
+  io.enumCase(Kind, "SHA384", FileChecksumKind::SHA384);
+  io.enumCase(Kind, "SHA512", FileChecksumKind::SHA512);
 }
 
 void ScalarTraits<HexFormattedString>::output(const HexFormattedString &Value,
