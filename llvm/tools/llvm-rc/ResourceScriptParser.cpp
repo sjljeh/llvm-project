@@ -302,8 +302,20 @@ Expected<StringRef> RCParser::readFilename() {
   StringRef Str = Token.value();
   if (Token.kind() != Kind::String)
     return Str;
+  const char *PrevEnd = Token.value().end();
   while (isNextTokenKind(Kind::String)) {
-    const RCToken &NextToken = read();
+    const RCToken &NextToken = look();
+    // Do not concatenate string literals across line boundaries when reading a
+    // file-backed resource filename: a quoted string on a new line may be the
+    // resource name of the following resource statement (e.g.,
+    // `1 24 "app.manifest"\n"INDEX.HTML" HTML "page.html"`).
+    if (PrevEnd <= NextToken.value().begin()) {
+      StringRef Gap(PrevEnd, NextToken.value().begin() - PrevEnd);
+      if (Gap.contains('\n') || Gap.contains('\r'))
+        break;
+    }
+    consume();
+    PrevEnd = NextToken.value().end();
     StringRef Next = NextToken.value();
     bool IsWide = Str.consume_front_insensitive("L");
     Next.consume_front_insensitive("L");

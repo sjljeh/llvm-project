@@ -1,0 +1,21 @@
+; RUN: rm -rf %t && split-file %s %t
+; RUN: cd %t && llvm-rc /no-preprocess /FO %t/out.res -- %t/test.rc
+; RUN: llvm-readobj %t/out.res | FileCheck %s
+
+; CHECK: Resource type (int): MANIFEST (ID 24)
+; CHECK: Resource name (int): 1
+; CHECK: Resource type (int): HTML (ID 23)
+; CHECK: Resource name (string): "INDEX.HTML"
+; CHECK: Resource type (string): "MYTYPE"
+; CHECK: Resource name (string): "SPLIT.BIN"
+
+;--- app.manifest
+<assembly/>
+;--- page.html
+<html><body>ok</body></html>
+;--- sub/data.bin
+DATA
+;--- test.rc
+1 24 "app.manifest"
+"INDEX.HTML" HTML "page.html"
+"SPLIT.BIN" "MYTYPE" "sub/" "data.bin"
