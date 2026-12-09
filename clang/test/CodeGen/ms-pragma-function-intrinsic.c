@@ -19,7 +19,7 @@ void test_fn_mode(void *dst, const void *src) {
 // memcmp(a, b, 8) into load/bswap/ucmp.
 // CHECK-LABEL: define dso_local i32 @test_memcmp_fn(
 // CHECK-NOT: llvm.bswap
-// CHECK: call i32 @memcmp(ptr {{.*}}, ptr {{.*}}, i64 noundef 8) #[[NB]]
+// CHECK: call i32 @memcmp(ptr {{.*}}, ptr {{.*}}, i64 noundef 8) #[[NB2:[0-9]+]]
 int test_memcmp_fn(const void *a, const void *b) {
   return memcmp(a, b, 8);
 }
@@ -37,3 +37,4 @@ void test_intrin_mode(void *dst, const void *src) {
 }
 
 // CHECK: attributes #[[NB]] = { {{.*}}nobuiltin{{.*}} }
+// CHECK: attributes #[[NB2]] = { {{.*}}nobuiltin{{.*}} }
