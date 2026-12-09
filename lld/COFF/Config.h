@@ -10,6 +10,7 @@
 #define LLD_COFF_CONFIG_H
 
 #include "lld/Common/ErrorHandler.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVector.h"
@@ -116,6 +117,13 @@ enum class BuildIDHash {
   Binary,
 };
 
+enum class WinMDMode {
+  Default,
+  Yes,
+  No,
+  Only,
+};
+
 // Global configuration.
 struct Configuration {
   enum ManifestKind { Default, SideBySide, Embed, No };
@@ -145,6 +153,11 @@ struct Configuration {
   bool machineInferred = false;
   size_t wordsize;
   bool verbose = false;
+  bool verboseUnusedLibs = false;
+  bool verboseUnusedDelayLoad = false;
+  bool verboseICF = false;
+  bool verboseREF = false;
+  bool warnUnusedLibs = false;
   WindowsSubsystem subsystem = llvm::COFF::IMAGE_SUBSYSTEM_UNKNOWN;
   bool noEntry = false;
   std::string outputFile;
@@ -172,9 +185,13 @@ struct Configuration {
   llvm::cl::LibraryOptionsContext libraryOptions;
   std::vector<std::string> natvisFiles;
   llvm::StringMap<std::string> namedStreams;
+  std::string sourceLinkFile;
   llvm::SmallString<128> pdbAltPath;
   int pdbPageSize = 4096;
+  bool pdb4GBStreams = false;
+  bool pdbInjectMapFile = false;
   llvm::SmallString<128> pdbPath;
+  llvm::SmallString<128> pdbStrippedPath;
   llvm::SmallString<128> pdbSourcePath;
   std::vector<llvm::StringRef> argv;
 
@@ -194,6 +211,7 @@ struct Configuration {
   StringRef implib;
   bool noimplib = false;
   llvm::StringSet<> delayLoads;
+  std::vector<StringRef> delayLoadList;
   std::map<std::string, int> dllOrder;
   Symbol *arm64ECIcallHelper = nullptr;
 
@@ -255,8 +273,12 @@ struct Configuration {
   struct SectionAttributes {
     uint32_t set = 0;
     uint32_t clear = 0;
+    bool hasAttrs = false;
+    uint64_t align = 0;
 
-    uint32_t apply(uint32_t value) const { return (value & ~clear) | set; }
+    uint32_t apply(uint32_t value) const {
+      return hasAttrs ? ((value & ~clear) | set) : value;
+    }
   };
 
   // Used for /section=.name,{DEKPRSW} to set section attributes.
@@ -269,10 +291,25 @@ struct Configuration {
   int manifestID = 1;
   llvm::SetVector<StringRef> manifestDependencies;
   bool manifestUAC = true;
+  // Used for /manifestinput
   std::vector<std::string> manifestInput;
   StringRef manifestLevel = "'asInvoker'";
   StringRef manifestUIAccess = "'false'";
   StringRef manifestFile;
+
+  // Used for /winmd*
+  WinMDMode winmdMode = WinMDMode::Default;
+  std::string winmdFile;
+  bool winmdDelaySign = false;
+  std::string winmdKeyFile;
+  std::string winmdKeyContainer;
+
+  // Used for /midl, /ignoreidl, /idlout, /tlbout, /tlbid
+  bool ignoreIDL = false;
+  std::string idlOut;
+  std::string tlbOut;
+  uint16_t tlbID = 1;
+  std::vector<std::string> midlArgs;
 
   // used for /arm64xsameaddress
   std::vector<std::pair<Symbol *, Symbol *>> sameAddresses;
@@ -293,7 +330,8 @@ struct Configuration {
   std::string mapFile;
 
   // Used for /mapinfo.
-  bool mapInfo = false;
+  bool mapInfoExports = false;
+  bool mapInfoPdata = false;
 
   // Used for /thinlto-index-only:
   llvm::StringRef thinLTOIndexOnlyArg;
@@ -363,6 +401,7 @@ struct Configuration {
   bool osVersionSet = false;
   uint32_t timestamp = 0;
   uint32_t functionPadMin = 0;
+  uint32_t exportPadMin = 0;
   uint32_t timeTraceGranularity = 0;
   uint16_t dependentLoadFlags = 0;
   bool dynamicBase = true;
@@ -387,6 +426,8 @@ struct Configuration {
   bool warnLongSectionNames = true;
   bool warnStdcallFixup = true;
   bool warnImportedDllMain = true;
+  llvm::DenseSet<uint32_t> ignoredWarnings;
+  llvm::DenseSet<uint32_t> fatalWarningCodes;
   bool incremental = true;
   bool integrityCheck = false;
   bool killAt = false;
@@ -443,6 +484,10 @@ COFFSyncStream Msg(COFFLinkerContext &ctx);
 
 // Report a warning. Upgraded to an error if /WX is specified.
 COFFSyncStream Warn(COFFLinkerContext &ctx);
+
+// Report a numbered LNK warning. Suppressed by /IGNORE:<code>, or upgraded to
+// an error if /WX or /WX:<code> is specified.
+COFFSyncStream Warn(COFFLinkerContext &ctx, uint32_t code);
 
 // Report an error that will suppress the output file generation.
 COFFSyncStream Err(COFFLinkerContext &ctx);

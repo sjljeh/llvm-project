@@ -133,9 +133,12 @@
 # REPRO:     MajorVersion: 0x0
 # REPRO:     MinorVersion: 0x0
 # REPRO:     Type: Repro (0x10)
-# REPRO:     SizeOfData: 0x0
-# REPRO:     AddressOfRawData: 0x0
-# REPRO:     PointerToRawData: 0x0
+# REPRO:     SizeOfData: 0x24
+# REPRO:     AddressOfRawData: 0x{{[^0]}}
+# REPRO:     PointerToRawData: 0x{{[^0]}}
+# REPRO:     RawData (
+# REPRO:       0000: 20000000
+# REPRO:     )
 # REPRO:   }
 # REPRO: ]
 
@@ -163,9 +166,12 @@
 # REPRODEBUG:     MajorVersion: 0x0
 # REPRODEBUG:     MinorVersion: 0x0
 # REPRODEBUG:     Type: Repro (0x10)
-# REPRODEBUG:     SizeOfData: 0x0
-# REPRODEBUG:     AddressOfRawData: 0x0
-# REPRODEBUG:     PointerToRawData: 0x0
+# REPRODEBUG:     SizeOfData: 0x24
+# REPRODEBUG:     AddressOfRawData: 0x{{[^0]}}
+# REPRODEBUG:     PointerToRawData: 0x{{[^0]}}
+# REPRODEBUG:     RawData (
+# REPRODEBUG:       0000: 20000000
+# REPRODEBUG:     )
 # REPRODEBUG:   }
 # REPRODEBUG: ]
 

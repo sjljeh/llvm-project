@@ -385,9 +385,9 @@ void SymbolTable::reportProblemSymbols(
       errorOrWarn(ctx) << "<root>: undefined symbol: " << printSymbol(b);
     if (localImports)
       if (Symbol *imp = localImports->lookup(b))
-        Warn(ctx) << "<root>: locally defined symbol imported: "
-                  << printSymbol(imp) << " (defined in "
-                  << toString(imp->getFile()) << ") [LNK4217]";
+        Warn(ctx, 4217) << "<root>: locally defined symbol imported: "
+                        << printSymbol(imp) << " (defined in "
+                        << toString(imp->getFile()) << ") [LNK4217]";
   }
 
   std::vector<UndefinedDiag> undefDiags;
@@ -408,9 +408,9 @@ void SymbolTable::reportProblemSymbols(
       }
       if (localImports)
         if (Symbol *imp = localImports->lookup(sym))
-          Warn(ctx) << file
-                    << ": locally defined symbol imported: " << printSymbol(imp)
-                    << " (defined in " << imp->getFile() << ") [LNK4217]";
+          Warn(ctx, 4217) << file << ": locally defined symbol imported: "
+                          << printSymbol(imp) << " (defined in "
+                          << imp->getFile() << ") [LNK4217]";
     }
   };
 
@@ -564,8 +564,8 @@ void SymbolTable::initializeLoadConfig() {
       Warn(ctx)
           << "Control Flow Guard is enabled but '_load_config_used' is missing";
     if (ctx.config.dependentLoadFlags)
-      Warn(ctx) << "_load_config_used not found, /dependentloadflag will have "
-                   "no effect";
+      Warn(ctx, 4266) << "_load_config_used not found, /dependentloadflag will "
+                         "have no effect";
     return;
   }
 
@@ -688,6 +688,7 @@ Symbol *SymbolTable::addUndefined(StringRef name, InputFile *f,
                                   bool overrideLazy) {
   auto [s, wasInserted] = insert(name, f);
   if (wasInserted || (s->isLazy() && overrideLazy)) {
+    ctx.hadUnresolvedSymbol = true;
     noteUndefined(s);
     replaceSymbol<Undefined>(s, name);
     if (!ctx.config.mingw && name.ends_with("_$fo$"))
@@ -697,6 +698,7 @@ Symbol *SymbolTable::addUndefined(StringRef name, InputFile *f,
   if (isa<Undefined>(s) || s->isLazy())
     noteUndefined(s);
   if (s->isLazy()) {
+    ctx.hadUnresolvedSymbol = true;
     // link.exe doesn't search libraries for the "<function>_$fo$" symbols of
     // MSVC's function overrides unless asked to (/funcoverride, which isn't
     // supported); the reference resolves to "<function>_$fo_default$".

@@ -128,6 +128,9 @@ public:
   // which ensures that we don't load the same member more than once.
   void addMember(const Archive::Symbol &sym);
 
+  bool isUsed() const { return !seen.empty(); }
+  bool isDefaultLib = false;
+
 private:
   std::unique_ptr<Archive> file;
   llvm::DenseSet<uint64_t> seen;
@@ -262,12 +265,14 @@ private:
 
   void readAssociativeDefinition(
       COFFSymbolRef coffSym,
-      const llvm::object::coff_aux_section_definition *def);
+      const llvm::object::coff_aux_section_definition *def,
+      llvm::SmallDenseSet<uint32_t, 4> *badAssocSections = nullptr);
 
   void readAssociativeDefinition(
       COFFSymbolRef coffSym,
       const llvm::object::coff_aux_section_definition *def,
-      uint32_t parentSection);
+      uint32_t parentSection,
+      llvm::SmallDenseSet<uint32_t, 4> *badAssocSections = nullptr);
 
   void recordPrevailingSymbolForMingw(
       COFFSymbolRef coffSym,

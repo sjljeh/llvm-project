@@ -59,6 +59,9 @@ def export  : P<"export", "Export a function">;
 def failifmismatch : P<"failifmismatch", "">;
 def filealign : P<"filealign", "Section alignment in the output file">;
 def gpsize : P<"gpsize", "Maximum Alpha common symbol size for .sdata">;
+def exportpadmin : F<"exportpadmin">;
+def exportpadmin_opt : P<"exportpadmin",
+    "Prepares exported functions in an image for hotpatching">;
 def functionpadmin : F<"functionpadmin">;
 def functionpadmin_opt : P<"functionpadmin",
     "Prepares an image for hotpatching">;
@@ -68,6 +71,9 @@ def dependentloadflag_opt : P<"dependentloadflag",
 def guard   : P<"guard", "Control flow guard">;
 def heap    : P<"heap", "Size of the heap">;
 def ignore : P<"ignore", "Specify warning codes to ignore">;
+def ignoreidl : F<"ignoreidl">,
+    HelpText<"Do not process attribute-generated IDL">;
+def idlout : P<"idlout", "Specify .idl output file name">;
 def implib  : P<"implib", "Import library name">;
 def noimplib : F<"noimplib">,
     HelpText<"Don't output an import lib">;
@@ -95,6 +101,7 @@ def lldsavetemps_colon : Joined<["/", "-", "/?", "-?"], "lldsavetemps:">,
 def lto_sample_profile: P<"lto-sample-profile", "Sample profile file path">;
 def machine : P<"machine", "Specify target platform">;
 def merge   : P<"merge", "Combine sections">;
+def midl    : P<"midl", "Specify MIDL command line options file">;
 def mllvm   : P<"mllvm", "Options to pass to LLVM">;
 def nodefaultlib : P<"nodefaultlib", "Remove a default library">;
 def nodbgdirmerge : F<"nodbgdirmerge">,
@@ -104,24 +111,45 @@ def order   : P<"order", "Put functions in order">;
 def out     : P<"out", "Path to file to write output">;
 def natvis : P<"natvis", "Path to natvis file to embed in the PDB">;
 def pdb : P<"pdb", "PDB file path">;
+def pdb4gbstreams : F<"pdb4gbstreams">,
+    HelpText<"Allow PDB streams up to 4GB">;
 def pdbaltpath : P<"pdbaltpath", "PDB file path to embed in the image">;
+def pdbinject : P<"pdbinject", "Inject additional data into the PDB">;
 def pdbpagesize : P<"pdbpagesize", "PDB page size">;
+def pdbstripped_flag : F<"pdbstripped">,
+    HelpText<"Create a stripped PDB file">;
 def pdbstripped : P<"pdbstripped", "Stripped PDB file path">;
 def pdbstream : Joined<["/", "-", "/?", "-?"], "pdbstream:">,
     MetaVarName<"<name>=<file>">,
     HelpText<"Embed the contents of <file> in the PDB as named stream <name>">;
+def sourcelink : P<"sourcelink", "Embed a Source Link JSON file in the PDB">;
 def section : P<"section", "Specify section attributes">;
 def sectionlayout : P<"sectionlayout", "Specifies the layout strategy for output sections">;
 def stack   : P<"stack", "Size of the stack">;
 def stub    : P<"stub", "Specify DOS stub file">;
 def subsystem : P<"subsystem", "Specify subsystem">;
 def timestamp : P<"timestamp", "Specify the PE header timestamp">;
+def tlbid : P<"tlbid", "Specify resource ID for linker-generated type library">;
+def tlbout : P<"tlbout", "Specify .tlb output file name">;
 def vctoolsdir : P<"vctoolsdir", "Set the location of the VC tools">;
 def vctoolsversion : P<"vctoolsversion",
     "Specify which VC tools version to use">;
 def version : P<"version", "Specify a version number in the PE header">;
 def wholearchive_file : P<"wholearchive",
     "Include all object files from this library">;
+def winmd : F<"winmd">,
+    HelpText<"Generate Windows Metadata (.winmd) file">;
+def winmd_opt : P<"winmd",
+    "Control Windows Metadata generation (NO or ONLY)">;
+def winmdfile : P<"winmdfile",
+    "Output path for Windows Metadata (.winmd) file">;
+defm winmddelaysign : B<"winmddelaysign",
+    "Partially sign the Windows Metadata file",
+    "Do not delay-sign the Windows Metadata file (default)">;
+def winmdkeyfile : P<"winmdkeyfile",
+    "Key file for strong-name signing the Windows Metadata file">;
+def winmdkeycontainer : P<"winmdkeycontainer",
+    "Key container for strong-name signing the Windows Metadata file">;
 def winsdkdir : P<"winsdkdir", "Set the location of the Windows SDK">;
 def winsdkversion : P<"winsdkversion", "Specify which SDK version to use">;
 def winsysroot : P<"winsysroot",
@@ -184,6 +212,8 @@ def swaprun_cd : F<"swaprun:cd">, Alias<swaprun>, AliasArgs<["cd"]>,
 def swaprun_net : F<"swaprun:net">, Alias<swaprun>, AliasArgs<["net"]>,
   HelpText<"Make loader run output binary from swap instead of from network">;
 def verbose : F<"verbose">;
+def warnunusedlibs : F<"warnunusedlibs">,
+    HelpText<"Warn about unused input libraries">;
 def wholearchive_flag : F<"wholearchive">,
     HelpText<"Include all object files from all libraries">;
 def release : F<"release">,
@@ -199,14 +229,17 @@ def force_multipleres : F<"force:multipleres">,
     HelpText<"Allow multiply defined resources when creating executables">;
 defm WX : B<"WX", "Treat warnings as errors",
                   "Don't treat warnings as errors (default)">;
+def WX_opt : P<"WX", "Treat specific warning codes as errors">;
 
 defm allowbind : B<"allowbind", "Enable DLL binding (default)",
                    "Disable DLL binding">;
 defm allowisolation : B<"allowisolation", "Enable DLL isolation (default)",
                         "Disable DLL isolation">;
-defm volatilemetadata : B<"volatilemetadata",
+defm emitvolatilemetadata : B<"emitvolatilemetadata",
     "Emit volatile metadata on x86 and x64 (default)",
     "Do not emit volatile metadata">;
+def : F<"volatilemetadata">, Alias<emitvolatilemetadata>;
+def : F<"volatilemetadata:no">, Alias<emitvolatilemetadata_no>;
 defm appcontainer : B<"appcontainer",
                       "Image can only be run in an app container",
                       "Image can run outside an app container (default)">;
@@ -391,13 +424,12 @@ def summary : F<"summary">;
 //==============================================================================
 
 def d2_fh4 : F<"d2:-FH4-">;
-def ignoreidl : F<"ignoreidl">;
 def ltcg : F<"ltcg">;
 def assemblydebug : F<"assemblydebug">;
 def nologo : F<"nologo">;
 def throwingnew : F<"throwingnew">;
 def editandcontinue : F<"editandcontinue">;
-def fastfail : F<"fastfail">;
+defm fastfail : B_priv<"fastfail">;
 def kernel : F<"kernel">;
 def pdbcompress : F<"pdbcompress">;
 def emitpogophaseinfo : F<"emitpogophaseinfo">;
@@ -411,13 +443,39 @@ def novcfeature: F<"novcfeature">;
 
 def delay : P_priv<"delay">;
 def errorreport : P_priv<"errorreport">;
-def idlout : P_priv<"idlout">;
 def ilk : P_priv<"ilk">;
 def ltcg_opt : P_priv<"ltcg">;
 def assemblydebug_opt : P_priv<"assemblydebug">;
 def ltcgout : P_priv<"ltcgout">;
 def maxilksize : P_priv<"maxilksize">;
-def tlbid : P_priv<"tlbid">;
-def tlbout : P_priv<"tlbout">;
 def verbose_all : P_priv<"verbose">;
 def guardsym : P_priv<"guardsym">;
+def linkreprotarget : P_priv<"linkreprotarget">;
+def dynamicdeopt : F<"dynamicdeopt">;
+def dynamicdeopt_opt : P_priv<"dynamicdeopt">;
+def dynamicdeopt_allowicf : F<"dynamicdeopt-allowicf">;
+def spd : P_priv<"spd">;
+def spdembed : F<"spdembed">;
+def spdin : P_priv<"spdin">;
+def spgo : F<"spgo">;
+def spgo_opt : P_priv<"spgo">;
+def genprofile : F<"genprofile">;
+def genprofile_opt : P_priv<"genprofile">;
+def fastgenprofile : F<"fastgenprofile">;
+def fastgenprofile_opt : P_priv<"fastgenprofile">;
+def useprofile : F<"useprofile">;
+def useprofile_opt : P_priv<"useprofile">;
+def noassembly : F<"noassembly">;
+defm delaysign : B_priv<"delaysign">;
+def keyfile : P_priv<"keyfile">;
+def keycontainer : P_priv<"keycontainer">;
+def clrimagetype : P_priv<"clrimagetype">;
+def clrloaderoptimization : P_priv<"clrloaderoptimization">;
+def clrsupportlasterror : F<"clrsupportlasterror">;
+def clrsupportlasterror_opt : P_priv<"clrsupportlasterror">;
+def clrthreadattribute : P_priv<"clrthreadattribute">;
+def clrunmanagedcodecheck : F<"clrunmanagedcodecheck">;
+def clrunmanagedcodecheck_opt : P_priv<"clrunmanagedcodecheck">;
+def assemblylinkresource : P_priv<"assemblylinkresource">;
+def assemblymodule : P_priv<"assemblymodule">;
+def assemblyresource : P_priv<"assemblyresource">;

@@ -68,6 +68,12 @@ public:
   std::vector<ObjFile *> objFileInstances;
   std::map<std::string, PDBInputFile *> pdbInputFileInstances;
   std::vector<ImportFile *> importFileInstances;
+  std::vector<ArchiveFile *> archiveFileInstances;
+  bool hadUnresolvedSymbol = false;
+  // Raw .cormeta metadata payloads collected for /WINMD merging.
+  std::vector<llvm::ArrayRef<uint8_t>> cormetaBlobs;
+  // Raw .idlsym embedded IDL payloads collected for /MIDL processing.
+  std::vector<llvm::ArrayRef<uint8_t>> idlsymBlobs;
   // The order in which archives were added, for ordering import descriptors
   // like link.exe.
   llvm::StringMap<size_t> archiveOrder;

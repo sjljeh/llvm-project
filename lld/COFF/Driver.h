@@ -173,6 +173,12 @@ private:
   // trees into one resource tree.
   void convertResources();
 
+  // Merge collected .cormeta/.winmdobj metadata into a .winmd file (/WINMD).
+  void emitWinMD(const llvm::opt::InputArgList &args);
+
+  // Extract embedded IDL (.idlsym), invoke MIDL, and embed TYPELIB resource.
+  void processEmbeddedIDL(StringRef argv0);
+
   void maybeExportMinGWSymbols(const llvm::opt::InputArgList &args);
 
   // We don't want to add the same file more than once.
@@ -182,7 +188,7 @@ private:
   std::set<std::string> visitedLibs;
 
   void addBuffer(std::unique_ptr<MemoryBuffer> mb, bool wholeArchive,
-                 bool lazy);
+                 bool lazy, bool isDefaultLib = false);
   void addArchiveBuffer(MemoryBufferRef mbref, StringRef symName,
                         StringRef parentName, uint64_t offsetInArchive,
                         bool lazy);
@@ -219,6 +225,9 @@ private:
 
   void printHelp(const char *argv0);
 
+  // Parses a string in the form of "<integer>[,<integer>]" or "@<file>,<key>".
+  void parseBase(StringRef arg);
+
   // Parses a string in the form of "<integer>[,<integer>]".
   void parseNumbers(StringRef arg, uint64_t *addr, uint64_t *size = nullptr);
 
@@ -244,6 +253,7 @@ private:
 
   // Parses a string in the form of "[:<integer>]"
   void parseFunctionPadMin(llvm::opt::Arg *a);
+  void parseExportPadMin(llvm::opt::Arg *a);
 
   // Parses a string in the form of "[:<integer>]"
   void parseDependentLoadFlags(llvm::opt::Arg *a);
