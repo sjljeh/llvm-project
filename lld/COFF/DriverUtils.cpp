@@ -135,11 +135,15 @@ void LinkerDriver::parseNumbers(StringRef arg, uint64_t *addr, uint64_t *size) {
 void LinkerDriver::parseVersion(StringRef arg, uint32_t *major,
                                 uint32_t *minor) {
   auto [s1, s2] = arg.split('.');
-  if (s1.getAsInteger(10, *major))
-    Fatal(ctx) << "invalid number: " << s1;
+  if (s1.getAsInteger(10, *major) || *major > 0xFFFF) {
+    Err(ctx) << "invalid number: " << s1;
+    return;
+  }
   *minor = 0;
-  if (!s2.empty() && s2.getAsInteger(10, *minor))
-    Fatal(ctx) << "invalid number: " << s2;
+  if (!s2.empty() && (s2.getAsInteger(10, *minor) || *minor > 0xFFFF)) {
+    Err(ctx) << "invalid number: " << s2;
+    return;
+  }
 }
 
 void LinkerDriver::parseGuard(StringRef fullArg) {

@@ -951,7 +951,9 @@ using SymbolRVASet = llvm::DenseSet<ChunkAndOffset>;
 // Table which contains symbol RVAs. Used for /safeseh and /guard:cf.
 class RVATableChunk : public NonSectionChunk {
 public:
-  explicit RVATableChunk(SymbolRVASet s) : syms(std::move(s)) {}
+  explicit RVATableChunk(SymbolRVASet s) : syms(std::move(s)) {
+    setAlignment(4);
+  }
   size_t getSize() const override { return syms.size() * 4; }
   void writeTo(uint8_t *buf) const override;
   void getFixups(const COFFLinkerContext &ctx,
@@ -964,7 +966,9 @@ private:
 // Table which contains symbol RVAs with flags. Used for /guard:ehcont.
 class RVAFlagTableChunk : public NonSectionChunk {
 public:
-  explicit RVAFlagTableChunk(SymbolRVASet s) : syms(std::move(s)) {}
+  explicit RVAFlagTableChunk(SymbolRVASet s) : syms(std::move(s)) {
+    setAlignment(4);
+  }
   size_t getSize() const override { return syms.size() * 5; }
   void writeTo(uint8_t *buf) const override;
 

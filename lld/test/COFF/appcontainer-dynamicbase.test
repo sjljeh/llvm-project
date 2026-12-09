@@ -1,0 +1,15 @@
+# RUN: yaml2obj %p/Inputs/ret42.yaml -o %t.obj
+
+# /APPCONTAINER is incompatible with /DYNAMICBASE:NO and /FIXED.
+# RUN: not lld-link /entry:main /out:%t.exe /appcontainer /dynamicbase:no %t.obj 2>&1 | FileCheck --check-prefix=ERR %s
+# RUN: not lld-link /entry:main /out:%t.exe /appcontainer /fixed %t.obj 2>&1 | FileCheck --check-prefix=ERR %s
+# ERR: error: '/DYNAMICBASE:NO' not compatible with '/APPCONTAINER'
+
+# /APPCONTAINER with default /DYNAMICBASE and /APPCONTAINER:NO with /DYNAMICBASE:NO both succeed.
+# RUN: lld-link /entry:main /out:%t1.exe /appcontainer %t.obj
+# RUN: lld-link /entry:main /out:%t2.exe /appcontainer:no /dynamicbase:no %t.obj
+
+# Verify /driver:wdm and /driver:uponly help texts are not swapped.
+# RUN: lld-link /help | FileCheck --check-prefix=HELP %s
+# HELP-DAG: /driver:wdm{{.*}}IMAGE_DLL_CHARACTERISTICS_WDM_DRIVER
+# HELP-DAG: /driver:uponly{{.*}}IMAGE_FILE_UP_SYSTEM_ONLY

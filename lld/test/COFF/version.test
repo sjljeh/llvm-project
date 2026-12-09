@@ -23,3 +23,16 @@ CHECK2: MinorImageVersion: 22
 
 CHECK3: MajorImageVersion: 8
 CHECK3: MinorImageVersion: 9
+
+# RUN: lld-link /out:%t.exe /entry:main %t.obj /version:65535.65535
+# RUN: llvm-readobj --file-headers %t.exe | FileCheck -check-prefix=MAX %s
+
+MAX: MajorImageVersion: 65535
+MAX: MinorImageVersion: 65535
+
+# RUN: not lld-link /out:%t.exe /entry:main %t.obj /version:65536.0 2>&1 | FileCheck -check-prefix=OVERFLOW %s
+# RUN: not lld-link /out:%t.exe /entry:main %t.obj /version:1.65536 2>&1 | FileCheck -check-prefix=OVERFLOW %s
+# RUN: not lld-link /out:%t.exe /entry:main %t.obj /osversion:65536.0 2>&1 | FileCheck -check-prefix=OVERFLOW %s
+# RUN: not lld-link /out:%t.exe /entry:main %t.obj /subsystem:console,65536.0 2>&1 | FileCheck -check-prefix=OVERFLOW %s
+
+OVERFLOW: error: invalid number: 65536

@@ -2213,6 +2213,9 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   config->driver =
       config->driverUponly || config->driverWdm || args.hasArg(OPT_driver);
 
+  // Handle /kernel
+  config->kernel = args.hasArg(OPT_kernel);
+
   // Handle /debugtype
   config->debugTypes = parseDebugTypes(ctx, args);
 
@@ -2255,7 +2258,6 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   if (auto *arg = args.getLastArg(OPT_pdbstripped, OPT_pdbstripped_flag)) {
     if (arg->getOption().getID() == OPT_pdbstripped)
       config->pdbStrippedPath = arg->getValue();
-    Warn(ctx) << "ignoring /pdbstripped flag, it is not yet supported";
   }
 
   // Handle /noentry
@@ -2297,6 +2299,8 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // Handle /appcontainer
   config->appContainer =
       args.hasFlag(OPT_appcontainer, OPT_appcontainer_no, false);
+  if (config->appContainer && !config->dynamicBase)
+    Err(ctx) << "'/DYNAMICBASE:NO' not compatible with '/APPCONTAINER'";
 
   // Handle /emitvolatilemetadata (and /volatilemetadata alias)
   config->volatileMetadata =
