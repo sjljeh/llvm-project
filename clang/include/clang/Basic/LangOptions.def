@@ -282,6 +282,9 @@ LANGOPT(HIPStdParInterposeAlloc, 1, 0, NotCompatible, "Replace allocations / dea
 LANGOPT(OpenACC           , 1, 0, NotCompatible, "OpenACC Enabled")
 
 LANGOPT(MSVCEnableStdcMacro , 1, 0, NotCompatible, "Define __STDC__ with '-fms-compatibility'")
+LANGOPT(ARM64AliasedNeonTypes, 1, 1, NotCompatible, "Use aliased __n64/__n128 mangling for ARM64 NEON vectors under MS ABI")
+LANGOPT(MSVCEnumEncoding, 1, 0, NotCompatible, "Use MSVC /Zc:enumEncoding ($D) mangling for enum NTTPs")
+LANGOPT(MSVCConformingPreprocessor, 1, 0, NotCompatible, "Define _MSVC_TRADITIONAL=0 in MSVC compatibility mode")
 LANGOPT(SizedDeallocation , 1, 0, NotCompatible, "sized deallocation")
 LANGOPT(AlignedAllocation , 1, 0, NotCompatible, "aligned allocation")
 LANGOPT(AlignedAllocationUnavailable, 1, 0, NotCompatible, "aligned allocation functions are unavailable")
