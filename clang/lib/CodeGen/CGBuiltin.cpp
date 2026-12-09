@@ -1519,7 +1519,7 @@ struct BitTest {
 
   ActionKind Action;
   InterlockingKind Interlocking;
-  bool Is64Bit;
+  uint8_t BitWidth;
 
   static BitTest decodeBitTestBuiltin(unsigned BuiltinID);
 };
@@ -1528,59 +1528,85 @@ struct BitTest {
 
 BitTest BitTest::decodeBitTestBuiltin(unsigned BuiltinID) {
   switch (BuiltinID) {
-    // Main portable variants.
+    // 16-bit variants.
+  case Builtin::BI_bittest16:
+    return {TestOnly, Unlocked, 16};
+  case Builtin::BI_bittestandcomplement16:
+    return {Complement, Unlocked, 16};
+  case Builtin::BI_bittestandreset16:
+    return {Reset, Unlocked, 16};
+  case Builtin::BI_bittestandset16:
+    return {Set, Unlocked, 16};
+  case Builtin::BI_interlockedbittestandreset16:
+    return {Reset, Sequential, 16};
+  case Builtin::BI_interlockedbittestandset16:
+    return {Set, Sequential, 16};
+
+    // Main portable 32-bit variants.
   case Builtin::BI_bittest:
-    return {TestOnly, Unlocked, false};
+    return {TestOnly, Unlocked, 32};
   case Builtin::BI_bittestandcomplement:
-    return {Complement, Unlocked, false};
+    return {Complement, Unlocked, 32};
   case Builtin::BI_bittestandreset:
-    return {Reset, Unlocked, false};
+    return {Reset, Unlocked, 32};
   case Builtin::BI_bittestandset:
-    return {Set, Unlocked, false};
+    return {Set, Unlocked, 32};
   case Builtin::BI_interlockedbittestandreset:
-    return {Reset, Sequential, false};
+    return {Reset, Sequential, 32};
   case Builtin::BI_interlockedbittestandset:
-    return {Set, Sequential, false};
+    return {Set, Sequential, 32};
 
     // 64-bit variants.
   case Builtin::BI_bittest64:
-    return {TestOnly, Unlocked, true};
+    return {TestOnly, Unlocked, 64};
   case Builtin::BI_bittestandcomplement64:
-    return {Complement, Unlocked, true};
+    return {Complement, Unlocked, 64};
   case Builtin::BI_bittestandreset64:
-    return {Reset, Unlocked, true};
+    return {Reset, Unlocked, 64};
   case Builtin::BI_bittestandset64:
-    return {Set, Unlocked, true};
+    return {Set, Unlocked, 64};
   case Builtin::BI_interlockedbittestandreset64:
-    return {Reset, Sequential, true};
+    return {Reset, Sequential, 64};
   case Builtin::BI_interlockedbittestandset64:
-    return {Set, Sequential, true};
+    return {Set, Sequential, 64};
 
     // ARM/AArch64-specific ordering variants.
+  case Builtin::BI_interlockedbittestandset16_acq:
+    return {Set, Acquire, 16};
+  case Builtin::BI_interlockedbittestandset16_rel:
+    return {Set, Release, 16};
+  case Builtin::BI_interlockedbittestandset16_nf:
+    return {Set, NoFence, 16};
+  case Builtin::BI_interlockedbittestandreset16_acq:
+    return {Reset, Acquire, 16};
+  case Builtin::BI_interlockedbittestandreset16_rel:
+    return {Reset, Release, 16};
+  case Builtin::BI_interlockedbittestandreset16_nf:
+    return {Reset, NoFence, 16};
   case Builtin::BI_interlockedbittestandset_acq:
-    return {Set, Acquire, false};
+    return {Set, Acquire, 32};
   case Builtin::BI_interlockedbittestandset_rel:
-    return {Set, Release, false};
+    return {Set, Release, 32};
   case Builtin::BI_interlockedbittestandset_nf:
-    return {Set, NoFence, false};
+    return {Set, NoFence, 32};
   case Builtin::BI_interlockedbittestandreset_acq:
-    return {Reset, Acquire, false};
+    return {Reset, Acquire, 32};
   case Builtin::BI_interlockedbittestandreset_rel:
-    return {Reset, Release, false};
+    return {Reset, Release, 32};
   case Builtin::BI_interlockedbittestandreset_nf:
-    return {Reset, NoFence, false};
+    return {Reset, NoFence, 32};
   case Builtin::BI_interlockedbittestandreset64_acq:
-    return {Reset, Acquire, false};
+    return {Reset, Acquire, 64};
   case Builtin::BI_interlockedbittestandreset64_rel:
-    return {Reset, Release, false};
+    return {Reset, Release, 64};
   case Builtin::BI_interlockedbittestandreset64_nf:
-    return {Reset, NoFence, false};
+    return {Reset, NoFence, 64};
   case Builtin::BI_interlockedbittestandset64_acq:
-    return {Set, Acquire, false};
+    return {Set, Acquire, 64};
   case Builtin::BI_interlockedbittestandset64_rel:
-    return {Set, Release, false};
+    return {Set, Release, 64};
   case Builtin::BI_interlockedbittestandset64_nf:
-    return {Set, NoFence, false};
+    return {Set, NoFence, 64};
   }
   llvm_unreachable("expected only bittest intrinsics");
 }
@@ -1600,7 +1626,7 @@ static llvm::Value *EmitX86BitTestIntrinsic(CodeGenFunction &CGF,
                                             const CallExpr *E, Value *BitBase,
                                             Value *BitPos) {
   char Action = bitActionToX86BTCode(BT.Action);
-  char SizeSuffix = BT.Is64Bit ? 'q' : 'l';
+  char SizeSuffix = BT.BitWidth == 64 ? 'q' : (BT.BitWidth == 16 ? 'w' : 'l');
 
   // Build the assembly.
   SmallString<64> Asm;
@@ -6519,19 +6545,31 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
   case Builtin::BI_InterlockedXor:
     return RValue::get(EmitMSVCBuiltinExpr(MSVCIntrin::_InterlockedXor, E));
 
+  case Builtin::BI_bittest16:
   case Builtin::BI_bittest64:
   case Builtin::BI_bittest:
+  case Builtin::BI_bittestandcomplement16:
   case Builtin::BI_bittestandcomplement64:
   case Builtin::BI_bittestandcomplement:
+  case Builtin::BI_bittestandreset16:
   case Builtin::BI_bittestandreset64:
   case Builtin::BI_bittestandreset:
+  case Builtin::BI_bittestandset16:
   case Builtin::BI_bittestandset64:
   case Builtin::BI_bittestandset:
+  case Builtin::BI_interlockedbittestandreset16:
+  case Builtin::BI_interlockedbittestandreset16_acq:
+  case Builtin::BI_interlockedbittestandreset16_rel:
+  case Builtin::BI_interlockedbittestandreset16_nf:
   case Builtin::BI_interlockedbittestandreset:
   case Builtin::BI_interlockedbittestandreset64:
   case Builtin::BI_interlockedbittestandreset64_acq:
   case Builtin::BI_interlockedbittestandreset64_rel:
   case Builtin::BI_interlockedbittestandreset64_nf:
+  case Builtin::BI_interlockedbittestandset16:
+  case Builtin::BI_interlockedbittestandset16_acq:
+  case Builtin::BI_interlockedbittestandset16_rel:
+  case Builtin::BI_interlockedbittestandset16_nf:
   case Builtin::BI_interlockedbittestandset64:
   case Builtin::BI_interlockedbittestandset64_acq:
   case Builtin::BI_interlockedbittestandset64_rel:
@@ -7364,6 +7402,30 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
     // MS builtins via ALL_MS_LANGUAGES and are filtered earlier.
     if (IntrinsicID == Intrinsic::not_intrinsic)
       IntrinsicID = Intrinsic::getIntrinsicForMSBuiltin(Prefix.data(), Name);
+  }
+
+  // MSVC AArch64 FEAT_XS nXS barriers (__dsb(_ARM64_BARRIER_*NXS), 0x10..0x13)
+  // are intercepted before the generic llvm.aarch64.dsb intrinsic dispatch,
+  // which only accepts 4-bit barrier immediates [0, 15].
+  if (Prefix == "aarch64" && Name == "__dsb") {
+    Expr::EvalResult Result;
+    if (E->getArg(0)->EvaluateAsInt(Result, CGM.getContext())) {
+      uint64_t Val = Result.Val.getInt().getZExtValue();
+      if (Val >= 0x10 && Val <= 0x13) {
+        static constexpr const char *const NXSInsts[4] = {
+            ".inst 0xd503323f",
+            ".inst 0xd503363f",
+            ".inst 0xd5033a3f",
+            ".inst 0xd5033e3f",
+        };
+        llvm::FunctionType *FTy = llvm::FunctionType::get(VoidTy, false);
+        llvm::InlineAsm *IA =
+            llvm::InlineAsm::get(FTy, NXSInsts[Val - 0x10], "~{memory}",
+                                 /*hasSideEffects=*/true);
+        Builder.CreateCall(IA);
+        return RValue::get(nullptr);
+      }
+    }
   }
 
   if (IntrinsicID != Intrinsic::not_intrinsic) {

@@ -1402,11 +1402,16 @@ bool SemaARM::CheckAArch64BuiltinFunctionCall(const TargetInfo &TI,
   case AArch64::BI__builtin_arm_dmb:
   case AArch64::BI__dmb:
   case AArch64::BI__builtin_arm_dsb:
-  case AArch64::BI__dsb:
   case AArch64::BI__builtin_arm_isb:
   case AArch64::BI__isb:
     l = 0;
     u = 15;
+    break;
+  case AArch64::BI__dsb:
+    // Accept both standard 4-bit barriers (0x0-0xF) and MSVC FEAT_XS nXS
+    // barriers (_ARM64_BARRIER_{OSH,NSH,ISH,SY}NXS = 0x10-0x13).
+    l = 0;
+    u = 19;
     break;
   }
 

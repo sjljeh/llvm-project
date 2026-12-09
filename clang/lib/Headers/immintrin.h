@@ -622,6 +622,47 @@ _InterlockedCompareExchange64_HLERelease(__int64 volatile *_Destination,
   return _Comparand;
 }
 #endif
+#if defined(__i386__) || defined(__x86_64__)
+/*----------------------------------------------------------------------------*\
+|* Interlocked Bit Test and Set/Reset 16-bit HLE
+\*----------------------------------------------------------------------------*/
+static __inline__ unsigned char __DEFAULT_FN_ATTRS
+_interlockedbittestandset16_HLEAcquire(short *_BitBase, short _BitPos) {
+  unsigned char _Res;
+  __asm__ __volatile__(".byte 0xf2 ; lock ; {btsw %2, (%1)|bts word ptr [%1], %2}"
+                       : "=@ccc" (_Res)
+                       : "r" (_BitBase), "r" (_BitPos)
+                       : "cc", "memory");
+  return _Res;
+}
+static __inline__ unsigned char __DEFAULT_FN_ATTRS
+_interlockedbittestandset16_HLERelease(short *_BitBase, short _BitPos) {
+  unsigned char _Res;
+  __asm__ __volatile__(".byte 0xf3 ; lock ; {btsw %2, (%1)|bts word ptr [%1], %2}"
+                       : "=@ccc" (_Res)
+                       : "r" (_BitBase), "r" (_BitPos)
+                       : "cc", "memory");
+  return _Res;
+}
+static __inline__ unsigned char __DEFAULT_FN_ATTRS
+_interlockedbittestandreset16_HLEAcquire(short *_BitBase, short _BitPos) {
+  unsigned char _Res;
+  __asm__ __volatile__(".byte 0xf2 ; lock ; {btrw %2, (%1)|btr word ptr [%1], %2}"
+                       : "=@ccc" (_Res)
+                       : "r" (_BitBase), "r" (_BitPos)
+                       : "cc", "memory");
+  return _Res;
+}
+static __inline__ unsigned char __DEFAULT_FN_ATTRS
+_interlockedbittestandreset16_HLERelease(short *_BitBase, short _BitPos) {
+  unsigned char _Res;
+  __asm__ __volatile__(".byte 0xf3 ; lock ; {btrw %2, (%1)|btr word ptr [%1], %2}"
+                       : "=@ccc" (_Res)
+                       : "r" (_BitBase), "r" (_BitPos)
+                       : "cc", "memory");
+  return _Res;
+}
+#endif
 #ifdef __cplusplus
 }
 #endif

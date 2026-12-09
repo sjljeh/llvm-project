@@ -3412,7 +3412,26 @@ Sema::CheckBuiltinFunctionCall(FunctionDecl *FDecl, unsigned BuiltinID,
       return ExprError();
     break;
 
-  // The 64-bit acquire, release, and no fence variants are AArch64 only.
+  // The 16-bit bittest variants are x64 and AArch64 only.
+  case Builtin::BI_bittest16:
+  case Builtin::BI_bittestandcomplement16:
+  case Builtin::BI_bittestandreset16:
+  case Builtin::BI_bittestandset16:
+  case Builtin::BI_interlockedbittestandreset16:
+  case Builtin::BI_interlockedbittestandset16:
+    if (CheckBuiltinTargetInSupported(
+            *this, TheCall, {llvm::Triple::x86_64, llvm::Triple::aarch64}))
+      return ExprError();
+    break;
+
+  // The 16-bit and 64-bit acquire, release, and no fence variants are AArch64
+  // only.
+  case Builtin::BI_interlockedbittestandreset16_acq:
+  case Builtin::BI_interlockedbittestandreset16_rel:
+  case Builtin::BI_interlockedbittestandreset16_nf:
+  case Builtin::BI_interlockedbittestandset16_acq:
+  case Builtin::BI_interlockedbittestandset16_rel:
+  case Builtin::BI_interlockedbittestandset16_nf:
   case Builtin::BI_interlockedbittestandreset64_acq:
   case Builtin::BI_interlockedbittestandreset64_rel:
   case Builtin::BI_interlockedbittestandreset64_nf:
