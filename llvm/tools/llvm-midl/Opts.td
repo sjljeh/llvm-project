@@ -13,6 +13,11 @@ def help_long : F<"help", "Display available options">, Alias<help>;
 def help_dash : Flag<["--"], "help">, Alias<help>;
 def nologo : F<"nologo", "Suppress startup banner">;
 def nologo_upper : F<"NOLOGO", "Suppress startup banner">, Alias<nologo>;
+def no_stamp : F<"no_stamp", "Do not emit compiler version or timestamp comments">;
+def no_settings_comment : F<"no_settings_comment", "Suppress compiler settings comment in generated files">;
+def sal : F<"sal", "Emit SAL annotations in generated header files">;
+def no_sal : F<"no_sal", "Do not emit SAL annotations in generated header files">;
+def sal_local : F<"sal_local", "Emit SAL annotations on [local] methods">;
 def warn_error : F<"WX", "Treat warnings as errors">;
 def no_warn : F<"no_warn", "Suppress compiler warnings">;
 def warn_level : JS<"W", "Set warning level (0-4)">;
@@ -72,6 +77,14 @@ def zs : F<"Zs", "Check syntax only without writing outputs">, Alias<syntax_chec
 def ms_ext : F<"ms_ext", "Allow Microsoft IDL extensions (default)">;
 def c_ext : F<"c_ext", "Allow C extensions (default)">;
 def osf : F<"osf", "Strict OSF DCE compatibility mode">;
+def ms_union : F<"ms_union", "Use NDR non-encapsulated union compatibility mode">;
+def oldnames : F<"oldnames", "Allow legacy MIDL 1.0 naming conventions">;
+def no_default_epv : F<"no_default_epv", "Do not generate a default entry-point vector">;
+def use_epv : F<"use_epv", "Generate server-side entry-point vector">;
+def no_format_opt : F<"no_format_opt", "Disable type format string optimization">;
+def prefix : MultiArg<["/", "-"], "prefix", 2>,
+             HelpText<"Specify prefix for client/server/switch/all routine names">;
+def lcid : S<"lcid", "Specify locale ID for type library generation">;
 def app_config : F<"app_config", "Allow ACF attributes inside IDL">;
 def acf : S<"acf", "Specify Application Configuration File (.acf)">;
 def mktyplib203 : F<"mktyplib203", "MkTypLib 2.03 compatibility mode">;

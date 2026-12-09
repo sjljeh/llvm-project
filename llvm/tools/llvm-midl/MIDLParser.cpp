@@ -1032,13 +1032,20 @@ private:
     return S == "const" || S == "volatile" || S == "far" || S == "near" ||
            S == "FAR" || S == "NEAR" || S == "__RPC_FAR" || S == "MIDL_PASS" ||
            S == "__RPC_UNIQUE_POINTER" || S == "__RPC_REF_POINTER" ||
-           S == "__unaligned";
+           S == "__unaligned" || S == "__ptr32" || S == "__ptr64" ||
+           S == "__sptr" || S == "__uptr" || S == "__w64" || S == "_W64" ||
+           S == "__restrict" || S == "restrict" || S == "POINTER_64" ||
+           S == "POINTER_32" || S == "__MIDL_CONST";
   }
 
   static bool isCallingConv(StringRef S) {
-    return S == "__stdcall" || S == "__cdecl" || S == "__fastcall" ||
-           S == "STDMETHODCALLTYPE" || S == "CALLBACK" || S == "WINAPI" ||
-           S == "APIENTRY" || S == "__RPC_API" || S == "RPC_ENTRY";
+    return S == "__stdcall" || S == "_stdcall" || S == "__cdecl" ||
+           S == "_cdecl" || S == "__fastcall" || S == "_fastcall" ||
+           S == "__thiscall" || S == "_thiscall" || S == "__vectorcall" ||
+           S == "STDMETHODCALLTYPE" || S == "STDAPICALLTYPE" ||
+           S == "CALLBACK" || S == "WINAPI" || S == "APIENTRY" ||
+           S == "NTAPI" || S == "__RPC_API" || S == "RPC_ENTRY" ||
+           S == "PASCAL" || S == "CDECL";
   }
 
   Expected<AttributeList> parseAttributes() {
@@ -1142,14 +1149,16 @@ private:
         if (Error E = expect(TokKind::RParen, "')' after SAFEARRAY element type"))
           return std::move(E);
       } else {
-        // Multi-word C integer types: "long long", "short int", "long int",
-        // "hyper int", etc.
-        if (TR.BaseName == "long" && (atIdent("long") || atIdent("int"))) {
+        // Multi-word C integer/floating types: "long long", "short int",
+        // "long int", "long double", "hyper int", etc.
+        if (TR.BaseName == "long" &&
+            (atIdent("long") || atIdent("int") || atIdent("double"))) {
           TR.BaseName += " ";
           TR.BaseName += consume().Text;
           if (TR.BaseName == "long long" && atIdent("int"))
             consume();
-        } else if (TR.BaseName == "short" && atIdent("int")) {
+        } else if ((TR.BaseName == "short" || TR.BaseName == "hyper") &&
+                   atIdent("int")) {
           TR.BaseName += " ";
           TR.BaseName += consume().Text;
         }
@@ -1392,6 +1401,11 @@ private:
     if (at(TokKind::Number)) {
       std::string NumText = consume().Text;
       StringRef S = NumText;
+      if (S.consume_back_insensitive("i64") ||
+          S.consume_back_insensitive("i32") ||
+          S.consume_back_insensitive("i16") ||
+          S.consume_back_insensitive("i8"))
+        S.consume_back_insensitive("u");
       while (!S.empty() &&
              (S.back() == 'u' || S.back() == 'U' || S.back() == 'l' ||
               S.back() == 'L'))
@@ -1431,6 +1445,48 @@ private:
       skipBalanced(TokKind::LParen, TokKind::RParen);
     match(TokKind::Semi);
     return Error::success();
+  }
+
+  /// Distinguish `const Type Name = Expr;` from a method/function whose return
+  /// type begins with `const`, e.g. `const WAVEFORMATEX *GetAudioFormat();`.
+  bool isConstDecl() const {
+    if (!atIdent("const"))
+      return false;
+    for (size_t P = Idx + 1; P < Toks.size(); ++P) {
+      TokKind K = Toks[P].Kind;
+      if (K == TokKind::Equal)
+        return true;
+      if (K == TokKind::LParen || K == TokKind::Semi || K == TokKind::LBrace ||
+          K == TokKind::RBrace)
+        return false;
+    }
+    return false;
+  }
+
+  /// Parse `extern "C" { ... }` or `extern [const] Type Name;` declarations
+  /// (e.g. `extern const FMTID FMTID_SummaryInformation;` in SDK objidl.idl or
+  /// `extern handle_t binding;` in RPC interfaces).
+  Error parseExternDecl(LibraryDecl *InLib) {
+    consume(); // 'extern'
+    if (at(TokKind::String) && peek(1).Kind == TokKind::LBrace) {
+      consume(); // linkage string e.g. "C"
+      consume(); // '{'
+      while (!at(TokKind::RBrace) && !at(TokKind::Eof)) {
+        if (Error E = parseTopLevelItem(InLib))
+          return E;
+      }
+      if (Error E = expect(TokKind::RBrace, "'}' closing extern block"))
+        return E;
+      match(TokKind::Semi);
+      return Error::success();
+    }
+    while (!at(TokKind::Semi) && !at(TokKind::Eof)) {
+      if (at(TokKind::LBrace))
+        skipBalanced(TokKind::LBrace, TokKind::RBrace);
+      else
+        consume();
+    }
+    return expect(TokKind::Semi, "';' after extern declaration");
   }
 
   Error handleImportFile(StringRef ImportName) {
@@ -1638,6 +1694,8 @@ private:
       return errorHere("expected 'runtimeclass' after 'unsealed'");
     }
 
+    if (atIdent("extern"))
+      return parseExternDecl(InLib);
     if (atIdent("typedef"))
       return parseTypedef(std::move(Attrs), InLib);
     if (atIdent("enum"))
@@ -1751,9 +1809,13 @@ private:
         continue;
       }
 
+      while (at(TokKind::Ident) && isCallingConv(cur().Text))
+        consume();
       if (!at(TokKind::Ident))
         return errorHere("expected typedef alias name");
       std::string Alias = consume().Text;
+      if (at(TokKind::LParen))
+        skipBalanced(TokKind::LParen, TokKind::RParen);
       if (Error E = parseArrayDims(CurType))
         return E;
 
@@ -1797,6 +1859,11 @@ private:
 
     int64_t NextVal = 0;
     while (!at(TokKind::RBrace) && !at(TokKind::Eof)) {
+      if (atIdent("midl_pragma")) {
+        if (Error E = parseMidlPragma())
+          return E;
+        continue;
+      }
       auto EnumAttrs = parseAttributes();
       if (!EnumAttrs)
         return EnumAttrs.takeError();
@@ -1896,6 +1963,11 @@ private:
     while (!at(TokKind::RBrace) && !at(TokKind::Eof)) {
       if (match(TokKind::Semi))
         continue;
+      if (atIdent("midl_pragma")) {
+        if (Error E = parseMidlPragma())
+          return E;
+        continue;
+      }
 
       auto FAttrs = parseAttributes();
       if (!FAttrs)
@@ -2014,18 +2086,19 @@ private:
           continue;
         }
 
-        if (!at(TokKind::Ident))
-          return errorHere("expected field name in struct");
         FieldDecl FD;
         FD.Attrs = *FAttrs;
         FD.Type = std::move(FieldType);
         FD.Loc = cur().Loc;
-        FD.Name = consume().Text;
+        if (at(TokKind::Ident)) {
+          FD.Name = consume().Text;
+          if (Error E = parseArrayDims(FD.Type))
+            return E;
+        } else if (!at(TokKind::Colon)) {
+          return errorHere("expected field name in struct");
+        }
 
-        if (Error E = parseArrayDims(FD.Type))
-          return E;
-
-        // Optional bitfield width: `unsigned long flag : 1;`
+        // Optional bitfield width: `unsigned long flag : 1;` or `: 3;`
         if (match(TokKind::Colon)) {
           auto WidthOrErr = parseConstExpr();
           if (!WidthOrErr)
@@ -2233,7 +2306,23 @@ private:
       P.Attrs = std::move(*PAttrs);
       P.Type = std::move(*PType);
       P.Loc = cur().Loc;
-      if (at(TokKind::Ident)) {
+      if (at(TokKind::LParen)) {
+        // Function pointer parameter, e.g. `BOOL (*pfnContinue)(ULONG_PTR)`.
+        consume(); // '('
+        while (at(TokKind::Ident) && isCallingConv(cur().Text))
+          consume();
+        while (match(TokKind::Star))
+          P.Type.PointerDepth++;
+        if (at(TokKind::Ident))
+          P.Name = consume().Text;
+        else
+          P.Name = "p" + std::to_string(Params.size());
+        while (!at(TokKind::RParen) && !at(TokKind::Eof))
+          consume();
+        match(TokKind::RParen);
+        if (at(TokKind::LParen))
+          skipBalanced(TokKind::LParen, TokKind::RParen);
+      } else if (at(TokKind::Ident)) {
         P.Name = consume().Text;
       } else {
         P.Name = "p" + std::to_string(Params.size());
@@ -2385,8 +2474,13 @@ private:
         match(TokKind::Semi);
         continue;
       }
-      if (atIdent("cpp_quote")) {
+      if (atIdent("cpp_quote") || atIdent("import")) {
         if (Error E = parseTopLevelItem(InLib))
+          return E;
+        continue;
+      }
+      if (atIdent("extern")) {
+        if (Error E = parseExternDecl(InLib))
           return E;
         continue;
       }
@@ -2395,12 +2489,17 @@ private:
       if (!MAttrs)
         return MAttrs.takeError();
 
+      if (atIdent("extern")) {
+        if (Error E = parseExternDecl(InLib))
+          return E;
+        continue;
+      }
       if (atIdent("typedef")) {
         if (Error E = parseTypedef(std::move(*MAttrs), InLib))
           return E;
         continue;
       }
-      if (atIdent("const")) {
+      if (isConstDecl()) {
         if (Error E = parseConst(std::move(*MAttrs), InLib))
           return E;
         continue;
@@ -2786,6 +2885,8 @@ private:
     auto RetType = parseTypeRef();
     if (!RetType)
       return RetType.takeError();
+    while (at(TokKind::Ident) && isCallingConv(cur().Text))
+      consume();
     if (!at(TokKind::Ident))
       return errorHere("expected delegate name");
     std::string Name = consume().Text;
@@ -2840,7 +2941,8 @@ private:
       auto MAttrs = parseAttributes();
       if (!MAttrs)
         return MAttrs.takeError();
-      if (matchIdent("const")) {
+      if (isConstDecl()) {
+        consume(); // 'const'
         auto T = parseTypeRef();
         if (!T)
           return T.takeError();

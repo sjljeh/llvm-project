@@ -343,6 +343,9 @@ int llvm_midl_main(int Argc, char **Argv, const ToolContext &TC) {
 
   MidlOptions Opts;
   Opts.NoLogo = Args.hasArg(OPT_nologo);
+  Opts.NoStamp = Args.hasArg(OPT_no_stamp);
+  Opts.Sal = Args.hasFlag(OPT_sal, OPT_no_sal, false);
+  Opts.SalLocal = Args.hasArg(OPT_sal_local);
   Opts.WarnAsError = Args.hasArg(OPT_warn_error);
   Opts.NoWarn = Args.hasArg(OPT_no_warn);
   if (Arg *A = Args.getLastArg(OPT_warn_level)) {
@@ -448,6 +451,14 @@ int llvm_midl_main(int Argc, char **Argv, const ToolContext &TC) {
   Opts.NoMD = Args.hasArg(OPT_nomd);
   Opts.MetadataDirs = Args.getAllArgValues(OPT_metadata_dir);
   Opts.References = Args.getAllArgValues(OPT_reference);
+
+  // Claim accepted WDK/SDK compatibility options that do not alter output
+  // paths or require additional driver-level handling.
+  Args.claimAllArgs(OPT_no_settings_comment, OPT_oicf, OPT_oi, OPT_oic, OPT_os,
+                    OPT_ms_ext, OPT_c_ext, OPT_osf, OPT_ms_union, OPT_oldnames,
+                    OPT_no_default_epv, OPT_use_epv, OPT_no_format_opt,
+                    OPT_app_config, OPT_mktyplib203, OPT_error_check,
+                    OPT_prefix, OPT_lcid, OPT_oldtlb, OPT_newtlb);
 
   std::vector<std::string> Inputs = Args.getAllArgValues(OPT_INPUT);
   if (Inputs.empty())
