@@ -59,3 +59,18 @@
 ; CHECK-EMPTY:
 ; CHECK-NEXT: ??__N2UPoint@@H
 ; CHECK-NEXT: error: Invalid mangled name
+
+??$f@$DH0@@YAHXZ
+; CHECK-EMPTY:
+; CHECK-NEXT: ??$f@$DH0@@YAHXZ
+; CHECK-NEXT: error: Invalid mangled name
+
+??$f@$DW4Small@@@@YAHXZ
+; CHECK-EMPTY:
+; CHECK-NEXT: ??$f@$DW4Small@@@@YAHXZ
+; CHECK-NEXT: error: Invalid mangled name
+
+??$f@$DW3Small@@0@@YAHXZ
+; CHECK-EMPTY:
+; CHECK-NEXT: ??$f@$DW3Small@@0@@YAHXZ
+; CHECK-NEXT: error: Invalid mangled name
