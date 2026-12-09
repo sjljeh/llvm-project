@@ -3000,8 +3000,11 @@ static bool mergeDeclAttribute(Sema &S, NamedDecl *D,
     NewAttr = S.mergeModularFormatAttr(
         D, *MFA, MFA->getModularImplFn(), MFA->getImplName(),
         MutableArrayRef<StringRef>{MFA->aspects_begin(), MFA->aspects_size()});
-  else if (const auto *SA = dyn_cast<SectionAttr>(Attr))
+  else if (const auto *SA = dyn_cast<SectionAttr>(Attr)) {
     NewAttr = S.mergeSectionAttr(D, *SA, SA->getName());
+    if (NewAttr && SA->isImplicit())
+      NewAttr->setImplicit(true);
+  }
   else if (const auto *CSA = dyn_cast<CodeSegAttr>(Attr))
     NewAttr = S.mergeCodeSegAttr(D, *CSA, CSA->getName());
   else if (const auto *IA = dyn_cast<MSInheritanceAttr>(Attr))
@@ -15548,6 +15551,21 @@ void Sema::CheckCompleteVariableDeclaration(VarDecl *var) {
       SectionFlags |= ASTContext::PSF_Write;
       Stack = var->hasInit() && HasConstInit ? &DataSegStack : &BSSSegStack;
     }
+    // If a C tentative definition received an implicit #pragma bss_seg section
+    // and a subsequent redeclaration provides an initializer placing it in
+    // data_seg / .data instead, drop the tentative bss_seg section so the
+    // active data_seg (or default .data) applies without a self-conflict.
+    if (const SectionAttr *SA = var->getAttr<SectionAttr>();
+        SA && SA->isImplicit() && Stack == &DataSegStack && var->hasInit() &&
+        var->getPreviousDecl()) {
+      var->dropAttr<SectionAttr>();
+      for (VarDecl *Prev = var->getPreviousDecl(); Prev;
+           Prev = Prev->getPreviousDecl()) {
+        if (const SectionAttr *PrevSA = Prev->getAttr<SectionAttr>();
+            PrevSA && PrevSA->isImplicit())
+          Prev->dropAttr<SectionAttr>();
+      }
+    }
     if (const SectionAttr *SA = var->getAttr<SectionAttr>()) {
       if (SA->getSyntax() == AttributeCommonInfo::AS_Declspec)
         SectionFlags |= ASTContext::PSF_Implicit;
@@ -18110,11 +18128,23 @@ bool Sema::CheckEnumRedeclaration(SourceLocation EnumLoc, bool IsScoped,
   } else if (IsFixed != Prev->isFixed()) {
     // Under MSVC compatibility, accept an unscoped enum redeclaration/definition
     // that omits the fixed underlying type when the prior declaration specified
-    // 'int' (used by Windows WDK headers such as wdfrequest.h).
-    if (getLangOpts().MSVCCompat && !IsScoped && !IsFixed && Prev->isFixed() &&
-        !Prev->getIntegerType()->isDependentType() &&
-        Context.hasSameUnqualifiedType(Prev->getIntegerType(), Context.IntTy))
-      return false;
+    // 'int' (used by Windows WDK headers such as wdfrequest.h), as well as the
+    // reverse redeclaration (`enum E { A = 1 }; enum E : int;`) when the
+    // underlying type matches 'int'.
+    if (getLangOpts().MSVCCompat && !IsScoped) {
+      if (!IsFixed && Prev->isFixed() &&
+          !Prev->getIntegerType()->isDependentType() &&
+          Context.hasSameUnqualifiedType(Prev->getIntegerType(), Context.IntTy))
+        return false;
+      if (IsFixed && !Prev->isFixed() && !EnumUnderlyingTy.isNull() &&
+          !EnumUnderlyingTy->isDependentType() &&
+          Context.hasSameUnqualifiedType(EnumUnderlyingTy, Context.IntTy) &&
+          (Prev->getIntegerType().isNull() ||
+           (!Prev->getIntegerType()->isDependentType() &&
+            Context.hasSameUnqualifiedType(Prev->getIntegerType(),
+                                           Context.IntTy))))
+        return false;
+    }
     Diag(EnumLoc, diag::err_enum_redeclare_fixed_mismatch)
       << Prev->isFixed();
     Diag(Prev->getLocation(), diag::note_previous_declaration);

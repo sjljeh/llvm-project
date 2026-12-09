@@ -19,3 +19,21 @@ enum NonIntFixed { NIF_A = 1 }; // ms-error {{enumeration previously declared wi
 // Scoped enums still require matching fixed underlying types.
 enum class ScopedEnum : int; // ms-note {{previous declaration is here}} std-note {{previous declaration is here}}
 enum class ScopedEnum : short { SE_A = 1 }; // ms-error {{enumeration redeclared with different underlying type 'short' (was 'int')}} std-error {{enumeration redeclared with different underlying type 'short' (was 'int')}}
+
+// Reverse fixed-enum redeclaration: unscoped enum defined without ': int',
+// followed by opaque redeclaration specifying ': int'. Accepted under MSVC
+// compatibility when underlying type is 'int', rejected in standard mode.
+enum ReverseInt { RI_A = 1 }; // std-note {{previous declaration is here}}
+enum ReverseInt : int; // std-error {{enumeration previously declared with nonfixed underlying type}}
+static_assert(sizeof(ReverseInt) == sizeof(int), "");
+
+// Reverse fixed-enum redeclaration with non-int fixed underlying types is
+// still rejected in both MSVC compatibility and standard modes.
+enum ReverseUInt { RU_A = 1 }; // ms-note {{previous declaration is here}} std-note {{previous declaration is here}}
+enum ReverseUInt : unsigned int; // ms-error {{enumeration previously declared with nonfixed underlying type}} std-error {{enumeration previously declared with nonfixed underlying type}}
+
+enum ReverseShort { RS_A = 1 }; // ms-note {{previous declaration is here}} std-note {{previous declaration is here}}
+enum ReverseShort : short; // ms-error {{enumeration previously declared with nonfixed underlying type}} std-error {{enumeration previously declared with nonfixed underlying type}}
+
+enum ReverseLong { RL_A = 1 }; // ms-note {{previous declaration is here}} std-note {{previous declaration is here}}
+enum ReverseLong : long; // ms-error {{enumeration previously declared with nonfixed underlying type}} std-error {{enumeration previously declared with nonfixed underlying type}}
