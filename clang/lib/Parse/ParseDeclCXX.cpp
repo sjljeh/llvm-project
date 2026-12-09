@@ -4590,6 +4590,38 @@ bool Parser::ParseCXX11AttributeArgs(
     return true;
   }
 
+  // [[msvc::enable(feature:APX)]] and [[msvc::disable(feature:APX)]] use
+  // colon-separated identifier pairs (kind:name) inside the argument list.
+  if (ScopeName && ScopeName->isStr("msvc") &&
+      (AttrName->isStr("enable") || AttrName->isStr("disable"))) {
+    BalancedDelimiterTracker T(*this, tok::l_paren);
+    T.consumeOpen();
+    if (Tok.is(tok::identifier)) {
+      IdentifierInfo *KindII = Tok.getIdentifierInfo();
+      SourceLocation KindLoc = ConsumeToken();
+      if (TryConsumeToken(tok::colon) && Tok.is(tok::identifier)) {
+        IdentifierInfo *FeatII = Tok.getIdentifierInfo();
+        SourceLocation FeatLoc = ConsumeToken();
+        if (!T.consumeClose()) {
+          if (EndLoc)
+            *EndLoc = T.getCloseLocation();
+          ArgsUnion ArgExprs[] = {
+              new (Actions.Context) IdentifierLoc(KindLoc, KindII),
+              new (Actions.Context) IdentifierLoc(FeatLoc, FeatII),
+          };
+          Attrs.addNew(AttrName, SourceRange(AttrNameLoc, T.getCloseLocation()),
+                       AttributeScopeInfo(ScopeName, ScopeLoc), ArgExprs,
+                       std::size(ArgExprs), Form);
+        }
+        return true;
+      }
+    }
+    T.skipToEnd();
+    if (EndLoc)
+      *EndLoc = T.getCloseLocation();
+    return true;
+  }
+
   unsigned NumArgs;
   // Some Clang-scoped attributes have some special parsing behavior.
   if (ScopeName && (ScopeName->isStr("clang") || ScopeName->isStr("_Clang")))

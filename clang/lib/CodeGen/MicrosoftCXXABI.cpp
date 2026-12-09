@@ -444,6 +444,8 @@ public:
       ArrayRef<const VarDecl *> CXXThreadLocalInitVars) override;
 
   bool usesThreadWrapperFunction(const VarDecl *VD) const override {
+    if (VD->hasAttr<NoTlsGuardAttr>())
+      return false;
     return getContext().getLangOpts().isCompatibleWithMSVC(
                LangOptions::MSVC2019_5) &&
            CGM.getCodeGenOpts().TlsGuards &&

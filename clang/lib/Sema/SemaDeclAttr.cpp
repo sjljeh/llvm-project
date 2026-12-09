@@ -3820,6 +3820,53 @@ static void handleTargetAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
   D->addAttr(NewAttr);
 }
 
+static void handleMSVCEnableDisableAttr(Sema &S, Decl *D,
+                                        const ParsedAttr &AL) {
+  if (!AL.isArgIdent(0) || !AL.isArgIdent(1))
+    return;
+
+  IdentifierInfo *KindII = AL.getArgAsIdent(0)->getIdentifierInfo();
+  IdentifierInfo *FeatII = AL.getArgAsIdent(1)->getIdentifierInfo();
+  auto *NewAttr =
+      ::new (S.Context) MSVCEnableDisableAttr(S.Context, AL, KindII, FeatII);
+  D->addAttr(NewAttr);
+
+  if (!KindII->getName().equals_insensitive("feature"))
+    return;
+
+  auto *FD = dyn_cast<FunctionDecl>(D);
+  if (!FD || FD->hasAttr<TargetVersionAttr>())
+    return;
+
+  StringRef FeatName = FeatII->getName();
+  bool Enable = NewAttr->isEnable();
+  std::string TargetFeat;
+  const llvm::Triple &TT = S.Context.getTargetInfo().getTriple();
+  if (TT.getArch() == llvm::Triple::x86_64) {
+    if (FeatName.equals_insensitive("APX"))
+      TargetFeat = Enable ? "apxf" : "no-apxf";
+  } else if (TT.isAArch64()) {
+    std::string Lower = FeatName.lower();
+    if (Lower == "sme" || Lower == "cssc" || Lower == "faminmax" ||
+        Lower == "lse" || Lower == "rcpc") {
+      TargetFeat = Enable ? Lower : ("no-" + Lower);
+    } else if (Lower == "rcpc2") {
+      TargetFeat = Enable ? "rcpc" : "no-rcpc";
+    }
+  }
+
+  if (!TargetFeat.empty()) {
+    if (const auto *Existing = FD->getAttr<TargetAttr>()) {
+      std::string Combined =
+          (Existing->getFeaturesStr() + "," + TargetFeat).str();
+      FD->dropAttr<TargetAttr>();
+      FD->addAttr(TargetAttr::CreateImplicit(S.Context, Combined));
+    } else {
+      FD->addAttr(TargetAttr::CreateImplicit(S.Context, TargetFeat));
+    }
+  }
+}
+
 static void handleTargetClonesAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
   // Ensure we don't combine these with themselves, since that causes some
   // confusing behavior.
@@ -8152,6 +8199,9 @@ ProcessDeclAttribute(Sema &S, Decl *D, const ParsedAttr &AL,
     break;
   case ParsedAttr::AT_Target:
     handleTargetAttr(S, D, AL);
+    break;
+  case ParsedAttr::AT_MSVCEnableDisable:
+    handleMSVCEnableDisableAttr(S, D, AL);
     break;
   case ParsedAttr::AT_TargetVersion:
     handleTargetVersionAttr(S, D, AL);
