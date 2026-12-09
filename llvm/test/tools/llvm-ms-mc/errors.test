@@ -1,11 +1,8 @@
 # RUN: rm -rf %t && split-file %s %t
 
-# Unsupported CLI flags must error rather than being silently ignored.
-# RUN: not llvm-ms-mc -o -h %t -r %t %t/valid.mc 2>&1 | FileCheck %s --check-prefix=ERR_O
-# ERR_O: -o (OLE2 HRESULT output) is not yet supported
-
-# RUN: not llvm-ms-mc -x %t -h %t -r %t %t/valid.mc 2>&1 | FileCheck %s --check-prefix=ERR_X
-# ERR_X: -x (debug header output) is not yet supported
+# Case-sensitive -u/-U: lowercase -u8 must be rejected.
+# RUN: not llvm-ms-mc -u8 -h %t -r %t %t/valid.mc 2>&1 | FileCheck %s --check-prefix=ERR_U8
+# ERR_U8: unknown argument '-u8'
 
 # Bit-field range checks (no silent masking/wraparound).
 # RUN: not llvm-ms-mc -h %t -r %t %t/bad-code.mc 2>&1 | FileCheck %s --check-prefix=ERR_CODE

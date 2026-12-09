@@ -1,0 +1,161 @@
+# RUN: rm -rf %t && split-file %s %t && mkdir -p %t/empty_msg %t/empty_msg_n %t/redef %t/empty_mc %t/maxlen %t/misslang
+
+# Empty message text ('.' immediately after Language=) synthesizes fallback text.
+# RUN: llvm-ms-mc -h %t/empty_msg -r %t/empty_msg %t/empty_msg.mc
+# RUN: FileCheck %s --check-prefix=EMPTY_H --input-file=%t/empty_msg/empty_msg.h
+# RUN: %python -c "import pathlib; print(pathlib.Path(r'%t/empty_msg/MSG00001.bin').read_bytes().hex())" | FileCheck %s --check-prefix=EMPTY_BIN
+
+# EMPTY_H:      // MessageId: 0x00000001L (No symbolic name defined)
+# EMPTY_H:      // MessageText:
+# EMPTY_H-NEXT: //
+# EMPTY_H-NEXT: //  No symbolic name defined for0x00000001L
+# EMPTY_H:      // MessageId: HAS_SYM
+# EMPTY_H:      // MessageText:
+# EMPTY_H-NEXT: //
+# EMPTY_H-NEXT: //  HAS_SYM
+# EMPTY_H:      #define HAS_SYM                          0x00000002L
+
+# EMPTY_BIN: 01000000010000000200000010000000580001004e006f002000730079006d0062006f006c006900630020006e0061006d006500200064006500660069006e0065006400200066006f00720030007800300030003000300030003000300031004c000d000a000000180001004800410053005f00530059004d000d000a000000
+
+# With -n, trailing CRLF is stripped from synthesized empty message text.
+# RUN: llvm-ms-mc -n -A -h %t/empty_msg_n -r %t/empty_msg_n %t/empty_msg_sym.mc
+# RUN: %python -c "import pathlib; print(pathlib.Path(r'%t/empty_msg_n/MSG00001.bin').read_bytes().hex())" | FileCheck %s --check-prefix=EMPTY_N_BIN
+# EMPTY_N_BIN: 010000000100000001000000100000000c0000004841535f53594d00
+
+# Redefined FacilityNames/SeverityNames warn and emit only the latest #define.
+# RUN: llvm-ms-mc -h %t/redef -r %t/redef %t/redef.mc 2>&1 | FileCheck %s --check-prefix=REDEF_WARN
+# RUN: FileCheck %s --check-prefix=REDEF_H --input-file=%t/redef/redef.h
+
+# REDEF_WARN: warning: line {{[0-9]+}}: redefining value of 'MyFac'
+# REDEF_WARN: warning: line {{[0-9]+}}: redefining value of 'MySev'
+# REDEF_H-NOT: #define FAC_1
+# REDEF_H:     #define FAC_2                            0x2
+# REDEF_H-NOT: #define SEV_1
+# REDEF_H:     #define SEV_2                            0x3
+# REDEF_H:     #define M1                               0xC0020001L
+
+# Empty .mc file (no messages) succeeds, writing comments-only .h and 0-byte .rc.
+# RUN: llvm-ms-mc -h %t/empty_mc -r %t/empty_mc %t/empty_file.mc
+# RUN: %python -c "import pathlib; d=pathlib.Path(r'%t/empty_mc'); assert (d/'empty_file.h').read_bytes() == b' only comments' + bytes([13, 10]); assert (d/'empty_file.rc').read_bytes() == b''; assert not list(d.glob('*.bin'))"
+
+# -m <length> emits a warning (not a hard error) using mc.exe's exact UTF-16
+# length metric: sum(utf16_code_units(line) + 1), independent of -n/-A/-U/-U8.
+# 1-line "12345" -> length 6 (-m 5 warns, -m 6 is clean).
+# RUN: llvm-ms-mc -m 5 -h %t/maxlen -r %t/maxlen %t/line1.mc 2>&1 | FileCheck %s --check-prefix=M5
+# RUN: llvm-ms-mc -n -m 5 -h %t/maxlen -r %t/maxlen %t/line1.mc 2>&1 | FileCheck %s --check-prefix=M5
+# RUN: llvm-ms-mc -A -m 5 -h %t/maxlen -r %t/maxlen %t/line1.mc 2>&1 | FileCheck %s --check-prefix=M5
+# RUN: llvm-ms-mc -U8 -m 5 -h %t/maxlen -r %t/maxlen %t/line1.mc 2>&1 | FileCheck %s --check-prefix=M5
+# RUN: llvm-ms-mc -m 6 -h %t/maxlen -r %t/maxlen %t/line1.mc 2>&1 | FileCheck %s --check-prefix=NO_WARN --allow-empty
+# RUN: llvm-ms-mc -n -m 6 -h %t/maxlen -r %t/maxlen %t/line1.mc 2>&1 | FileCheck %s --check-prefix=NO_WARN --allow-empty
+# RUN: llvm-ms-mc -A -m 6 -h %t/maxlen -r %t/maxlen %t/line1.mc 2>&1 | FileCheck %s --check-prefix=NO_WARN --allow-empty
+# RUN: llvm-ms-mc -U8 -m 6 -h %t/maxlen -r %t/maxlen %t/line1.mc 2>&1 | FileCheck %s --check-prefix=NO_WARN --allow-empty
+# M5: warning: line {{[0-9]+}}: message text length (6) exceeds maximum length (5)
+# NO_WARN-NOT: warning:
+
+# 2-line "12345\n67890" -> length 12 (-m 11 warns, -m 12 is clean).
+# RUN: llvm-ms-mc -m 11 -h %t/maxlen -r %t/maxlen %t/line2.mc 2>&1 | FileCheck %s --check-prefix=M11
+# RUN: llvm-ms-mc -n -m 11 -h %t/maxlen -r %t/maxlen %t/line2.mc 2>&1 | FileCheck %s --check-prefix=M11
+# RUN: llvm-ms-mc -m 12 -h %t/maxlen -r %t/maxlen %t/line2.mc 2>&1 | FileCheck %s --check-prefix=NO_WARN --allow-empty
+# RUN: llvm-ms-mc -n -m 12 -h %t/maxlen -r %t/maxlen %t/line2.mc 2>&1 | FileCheck %s --check-prefix=NO_WARN --allow-empty
+# M11: warning: line {{[0-9]+}}: message text length (12) exceeds maximum length (11)
+
+# Japanese "テスト" (3 UTF-16 units) -> length 4 regardless of -U/-U8/-A.
+# RUN: %python -c "import pathlib; p=pathlib.Path(r'%t/jp.mc'); p.write_bytes(bytes([0xef, 0xbb, 0xbf]) + p.read_bytes())"
+# RUN: llvm-ms-mc -A -m 3 -h %t/maxlen -r %t/maxlen %t/jp.mc 2>&1 | FileCheck %s --check-prefix=M3
+# RUN: llvm-ms-mc -U -m 3 -h %t/maxlen -r %t/maxlen %t/jp.mc 2>&1 | FileCheck %s --check-prefix=M3
+# RUN: llvm-ms-mc -U8 -m 3 -h %t/maxlen -r %t/maxlen %t/jp.mc 2>&1 | FileCheck %s --check-prefix=M3
+# RUN: llvm-ms-mc -A -m 4 -h %t/maxlen -r %t/maxlen %t/jp.mc 2>&1 | FileCheck %s --check-prefix=NO_WARN --allow-empty
+# RUN: llvm-ms-mc -U -m 4 -h %t/maxlen -r %t/maxlen %t/jp.mc 2>&1 | FileCheck %s --check-prefix=NO_WARN --allow-empty
+# RUN: llvm-ms-mc -U8 -m 4 -h %t/maxlen -r %t/maxlen %t/jp.mc 2>&1 | FileCheck %s --check-prefix=NO_WARN --allow-empty
+# M3: warning: line {{[0-9]+}}: message text length (4) exceeds maximum length (3)
+
+# Surrogate pair emoji U+1F600 (2 UTF-16 units) -> length 3.
+# RUN: %python -c "import pathlib; p=pathlib.Path(r'%t/emoji.mc'); p.write_bytes(bytes([0xef, 0xbb, 0xbf]) + p.read_bytes())"
+# RUN: llvm-ms-mc -n -m 2 -h %t/maxlen -r %t/maxlen %t/emoji.mc 2>&1 | FileCheck %s --check-prefix=M2
+# RUN: llvm-ms-mc -n -m 3 -h %t/maxlen -r %t/maxlen %t/emoji.mc 2>&1 | FileCheck %s --check-prefix=NO_WARN --allow-empty
+# M2: warning: line {{[0-9]+}}: message text length (3) exceeds maximum length (2)
+
+# Missing language translation emits a warning rather than hard-failing.
+# RUN: llvm-ms-mc -h %t/misslang -r %t/misslang %t/missing_lang.mc 2>&1 | FileCheck %s --check-prefix=MISS_LANG
+# MISS_LANG: warning: line {{[0-9]+}}: message "M2" (0x0002) has no translation for language French (0x040c)
+
+#--- empty_msg.mc
+MessageId=1
+Language=English
+.
+MessageId=2
+SymbolicName=HAS_SYM
+Language=English
+.
+
+#--- empty_msg_sym.mc
+MessageId=1
+SymbolicName=HAS_SYM
+Language=English
+.
+
+#--- redef.mc
+FacilityNames=(
+    MyFac=0x1:FAC_1
+    MyFac=0x2:FAC_2
+)
+SeverityNames=(
+    MySev=0x1:SEV_1
+    MySev=0x3:SEV_2
+)
+MessageId=1
+Facility=MyFac
+Severity=MySev
+SymbolicName=M1
+Language=English
+Hi
+.
+
+#--- empty_file.mc
+; only comments
+FacilityNames=(F1=0x1:FAC_1)
+
+#--- line1.mc
+MessageId=1
+SymbolicName=M1
+Language=English
+12345
+.
+
+#--- line2.mc
+MessageId=1
+SymbolicName=M1
+Language=English
+12345
+67890
+.
+
+#--- missing_lang.mc
+LanguageNames=(French=0x40C:MSG0040C)
+MessageId=1
+SymbolicName=M1
+Language=English
+One
+.
+Language=French
+Un
+.
+MessageId=2
+SymbolicName=M2
+Language=English
+Two
+.
+
+#--- jp.mc
+MessageId=1
+SymbolicName=M1
+Language=English
+テスト
+.
+
+#--- emoji.mc
+MessageId=1
+SymbolicName=M1
+Language=English
+😀
+.

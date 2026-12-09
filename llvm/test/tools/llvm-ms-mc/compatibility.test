@@ -4,27 +4,29 @@
 # double-NUL), indented "  ." preservation, case-insensitive directives/names,
 # inline ';' comments, OutputBase, per-message MessageIdTypedef, whitespace in
 # definition lists, optional :codepage, preserved predefined English,
-# deduplicated LanguageNames, -e .hpp, -z, -A -U (last flag wins), and -m.
+# deduplicated LanguageNames, -e .hpp, -z (implying -b), -A -U (last flag wins),
+# and -m (warning using UTF-16 line length).
 # RUN: llvm-ms-mc -n -A -U -e .hpp -z custom -m 10 -h %t/u -r %t/u %t/compat.mc 2>&1 | FileCheck %s --check-prefix=WARN
 # RUN: FileCheck %s --check-prefix=HEADER --input-file=%t/u/custom.hpp
 # RUN: FileCheck %s --check-prefix=RC --input-file=%t/u/custom.rc
-# RUN: %python -c "import pathlib; print(pathlib.Path(r'%t/u/MSG00001.bin').read_bytes().hex())" | FileCheck %s --check-prefix=N_UTF16
+# RUN: %python -c "import pathlib; print(pathlib.Path(r'%t/u/custom_MSG00001.bin').read_bytes().hex())" | FileCheck %s --check-prefix=N_UTF16
 
 # Test -U -A (last flag wins -> ANSI) and -n in ANSI mode.
 # RUN: llvm-ms-mc -n -U -A -h %t/a -r %t/a %t/compat.mc
 # RUN: %python -c "import pathlib; print(pathlib.Path(r'%t/a/MSG00001.bin').read_bytes().hex())" | FileCheck %s --check-prefix=N_ANSI
 
-# Test -c (customer bit), -d (decimal facility/severity defines), -cp utf-8,
-# and trailing backslash escaping in // MessageText comments.
+# Test -c (customer bit), -d (decimal facility/severity/message IDs), -cp utf-8
+# (.h UTF-8 BOM, .rc UTF-16LE BOM), and trailing backslash escaping in comments.
 # RUN: llvm-ms-mc -c -d -cp utf-8 -h %t/cd -r %t/cd %t/flags.mc
 # RUN: FileCheck %s --check-prefix=FLAGS_H --input-file=%t/cd/flags.h
 # RUN: %python -c "import pathlib; data = pathlib.Path(r'%t/cd/flags.h').read_bytes(); assert data.startswith(bytes([0xef, 0xbb, 0xbf])); assert b'// trailing backslash' + bytes([92, 32, 13, 10]) in data"
+# RUN: %python -c "import pathlib; rc = pathlib.Path(r'%t/cd/flags.rc').read_bytes(); assert rc.startswith(bytes([0xff, 0xfe]))"
 
 # Test -cp utf-16 header output starts with UTF-16LE BOM.
 # RUN: llvm-ms-mc -cp utf-16 -h %t/u16 -r %t/u16 %t/flags.mc
 # RUN: %python -c "import pathlib; data = pathlib.Path(r'%t/u16/flags.h').read_bytes(); assert data.startswith(bytes([0xff, 0xfe]))"
 
-# WARN: warning: line {{[0-9]+}}: message text length (15) exceeds maximum length (10)
+# WARN: warning: line {{[0-9]+}}: message text length (14) exceeds maximum length (10)
 
 # HEADER: #define FAC_RUNTIME                      0x2
 # HEADER: #define SEV_ERROR                        0x3
@@ -36,20 +38,20 @@
 # HEADER: // Still
 # HEADER: #define ERR_2                            ((DWORD)0xC0020002L)
 # HEADER: // MessageId: ERR_DEC
-# HEADER: #define ERR_DEC                          ((NTSTATUS)3221356547L)
+# HEADER: #define ERR_DEC                          ((NTSTATUS)-1073610749L)
 
 # RC:      LANGUAGE 0x9,0x1
-# RC-NEXT: 1 11 "MSG00001.bin"
+# RC-NEXT: 1 11 "custom_MSG00001.bin"
 # RC-NEXT: LANGUAGE 0x11,0x1
-# RC-NEXT: 1 11 "MSG00411.bin"
+# RC-NEXT: 1 11 "custom_MSG00411.bin"
 # RC-NOT:  LANGUAGE
 
-# N_UTF16: 01000000010002c0020002c010000000100001004f006e00650025003000000024000100540077006f000d000a00200020002e000d000a005300740069006c006c000000
-# N_ANSI:  01000000010002c0020002c0100000000c0000004f6e6525300000001400000054776f0d0a20202e0d0a5374696c6c00
+# N_UTF16: 01000000010002c0030002c010000000100001004f006e00650025003000000024000100540077006f000d000a00200020002e000d000a005300740069006c006c0000000c0001004400650063000000
+# N_ANSI:  01000000010002c0030002c0100000000c0000004f6e6525300000001400000054776f0d0a20202e0d0a5374696c6c000800000044656300
 
 # FLAGS_H: #define FAC_APP                          10
 # FLAGS_H: #define SEV_WARN                         2
-# FLAGS_H: #define MSG_CUST                         0xA00A0001L
+# FLAGS_H: #define MSG_CUST                         -1609957375L
 
 #--- compat.mc
 MessageIdTypedef=DWORD ; initial typedef
@@ -74,6 +76,9 @@ SymbolicName=ERR_1 ; inline comment
 LANGUAGE=ENGLISH ; predefined English preserved
 One%0
 .
+Language=Japanese
+jp1
+.
 
 MessageID=+1 ; inherits Severity=Error and Facility=Runtime
 SymbolicName=ERR_2
@@ -82,13 +87,19 @@ Two
   .
 Still
 .
+Language=Japanese
+jp2
+.
 
 OutputBase=10 ; decimal message IDs from here on
 MessageIdTypedef=NTSTATUS ; per-message typedef (must not affect ERR_1/ERR_2)
 MessageId= ; auto-increment to 3, still inherits Severity=Error, Facility=Runtime
 SymbolicName=ERR_DEC
+Language=English
+Dec
+.
 Language=Japanese
-jp
+jp3
 .
 
 #--- flags.mc

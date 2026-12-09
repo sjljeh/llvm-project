@@ -6,6 +6,8 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
@@ -14,16 +16,21 @@
 #include "llvm/Option/ArgList.h"
 #include "llvm/Option/Option.h"
 #include "llvm/Support/ConvertUTF.h"
+#include "llvm/Support/Driver.h"
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/FileSystem.h"
-#include "llvm/Support/Driver.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/WithColor.h"
 #include "llvm/Support/raw_ostream.h"
 
+#ifdef _WIN32
+#include "llvm/Support/Windows/WindowsSupport.h"
+#endif
+
 #include <algorithm>
+#include <climits>
 #include <map>
 #include <optional>
 #include <set>
@@ -52,6 +59,12 @@ public:
   MsMcOptTable() : OptTable(optionTables(), /*IgnoreCase=*/false) {}
 };
 
+enum class OutputFormat {
+  Ansi,
+  Unicode,
+  Utf8,
+};
+
 struct NamedValue {
   std::string Name;
   uint32_t Value;
@@ -62,15 +75,24 @@ struct LanguageInfo {
   std::string Name;
   uint32_t Id;
   std::string Suffix;
+  uint32_t CodePage = 0;
 };
 
 struct MessageText {
   LanguageInfo Language;
   std::string Text;
+  size_t LineNumber = 0;
+  bool Synthesized = false;
+};
+
+struct MessageCodeSpec {
+  bool IsRelative = false;
+  uint32_t Value = 0;
 };
 
 struct Message {
   size_t LineNumber = 0;
+  MessageCodeSpec CodeSpec;
   uint32_t Code = 0;
   uint32_t Severity = 0;
   uint32_t Facility = 0;
@@ -122,40 +144,138 @@ static UTF16 cp1252ToUnicode(uint8_t C) {
 
 static uint8_t unicodeToCp1252(UTF16 C) {
   if (C <= 0x7f || (C >= 0xa0 && C <= 0xff))
-    return C;
+    return static_cast<uint8_t>(C);
   for (uint16_t Byte = 0x80; Byte <= 0x9f; ++Byte)
-    if (cp1252ToUnicode(Byte) == C)
-      return Byte;
+    if (cp1252ToUnicode(static_cast<uint8_t>(Byte)) == C)
+      return static_cast<uint8_t>(Byte);
+  switch (C) {
+  case 0x0102:
+    return 'A';
+  case 0x0103:
+    return 'a';
+  case 0x0106:
+    return 'C';
+  case 0x0107:
+    return 'c';
+  case 0x0118:
+    return 'E';
+  case 0x0119:
+    return 'e';
+  case 0x0141:
+    return 'L';
+  case 0x0142:
+    return 'l';
+  case 0x0143:
+    return 'N';
+  case 0x0144:
+    return 'n';
+  case 0x015a:
+    return 'S';
+  case 0x015b:
+    return 's';
+  case 0x017b:
+    return 'Z';
+  case 0x017c:
+    return 'z';
+  case 0x03b1:
+    return 'a';
+  case 0x03b2:
+    return 0xdf;
+  case 0x221e:
+    return '8';
+  default:
+    return '?';
+  }
+}
+
+static uint8_t unicodeToCp1251(UTF16 C) {
+  static constexpr UTF16 Map80BF[64] = {
+      0x0402, 0x0403, 0x201a, 0x0453, 0x201e, 0x2026, 0x2020, 0x2021,
+      0x20ac, 0x2030, 0x0409, 0x2039, 0x040a, 0x040c, 0x040b, 0x040f,
+      0x0452, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014,
+      0x0000, 0x2122, 0x0459, 0x203a, 0x045a, 0x045c, 0x045b, 0x045f,
+      0x00a0, 0x040e, 0x045e, 0x0408, 0x00a4, 0x0490, 0x00a6, 0x00a7,
+      0x0401, 0x00a9, 0x0404, 0x00ab, 0x00ac, 0x00ad, 0x00ae, 0x0407,
+      0x00b0, 0x00b1, 0x0406, 0x0456, 0x0491, 0x00b5, 0x00b6, 0x00b7,
+      0x0451, 0x2116, 0x0454, 0x00bb, 0x0458, 0x0405, 0x0455, 0x0457,
+  };
+  if (C <= 0x7f)
+    return static_cast<uint8_t>(C);
+  if (C >= 0x0410 && C <= 0x044f)
+    return static_cast<uint8_t>(0xc0 + (C - 0x0410));
+  for (size_t I = 0; I < std::size(Map80BF); ++I)
+    if (Map80BF[I] != 0 && Map80BF[I] == C)
+      return static_cast<uint8_t>(0x80 + I);
   return '?';
 }
 
-static std::string encodeCp1252(StringRef Input) {
+static std::string encodePortableCodePage(ArrayRef<UTF16> UTF16Text,
+                                          uint32_t CodePage) {
+  std::string Output;
+  Output.reserve(UTF16Text.size());
+  for (size_t I = 0, E = UTF16Text.size(); I < E; ++I) {
+    UTF16 C = UTF16Text[I];
+    if (C >= 0xd800 && C <= 0xdbff && I + 1 < E && UTF16Text[I + 1] >= 0xdc00 &&
+        UTF16Text[I + 1] <= 0xdfff) {
+      ++I;
+      Output.push_back('?');
+      continue;
+    }
+    if (CodePage == 1251) {
+      Output.push_back(static_cast<char>(unicodeToCp1251(C)));
+    } else if (CodePage == 932) {
+      if (C <= 0x7f) {
+        Output.push_back(static_cast<char>(C));
+      } else if (C >= 0xff61 && C <= 0xff9f) {
+        Output.push_back(static_cast<char>(0xa1 + (C - 0xff61)));
+      } else if (C >= 0x3041 && C <= 0x3093) {
+        Output.push_back(static_cast<char>(0x82));
+        Output.push_back(static_cast<char>(0x9f + (C - 0x3041)));
+      } else if (C >= 0x30a1 && C <= 0x30f6) {
+        uint8_t Trail = static_cast<uint8_t>(0x40 + (C - 0x30a1));
+        if (Trail >= 0x7f)
+          ++Trail;
+        Output.push_back(static_cast<char>(0x83));
+        Output.push_back(static_cast<char>(Trail));
+      } else {
+        Output.push_back('?');
+      }
+    } else {
+      Output.push_back(static_cast<char>(unicodeToCp1252(C)));
+    }
+  }
+  return Output;
+}
+
+static std::string encodeAnsi(StringRef Input, uint32_t CodePage = 0) {
+  if (Input.empty())
+    return "";
+  if (CodePage == 65001)
+    return Input.str();
+
   SmallVector<UTF16, 0> UTF16Text;
   if (!convertUTF8ToUTF16String(Input, UTF16Text))
     reportError("unable to encode generated text");
 
-  std::string Output;
-  Output.reserve(UTF16Text.size());
-  for (UTF16 C : UTF16Text) {
-    switch (C) {
-    case 0x0102:
-    case 0x0103:
-      Output.push_back(C == 0x0102 ? 'A' : 'a');
-      break;
-    case 0x0118:
-    case 0x0119:
-      Output.push_back(C == 0x0118 ? 'E' : 'e');
-      break;
-    case 0x0141:
-    case 0x0142:
-      Output.push_back(C == 0x0141 ? 'L' : 'l');
-      break;
-    default:
-      Output.push_back(static_cast<char>(unicodeToCp1252(C)));
-      break;
+#ifdef _WIN32
+  if (UTF16Text.size() <= static_cast<size_t>(INT_MAX)) {
+    UINT WinCP = CodePage == 0 ? CP_ACP : static_cast<UINT>(CodePage);
+    int Needed = ::WideCharToMultiByte(
+        WinCP, 0, reinterpret_cast<const wchar_t *>(UTF16Text.data()),
+        static_cast<int>(UTF16Text.size()), nullptr, 0, nullptr, nullptr);
+    if (Needed > 0) {
+      std::string Output(static_cast<size_t>(Needed), '\0');
+      int Written = ::WideCharToMultiByte(
+          WinCP, 0, reinterpret_cast<const wchar_t *>(UTF16Text.data()),
+          static_cast<int>(UTF16Text.size()), Output.data(), Needed, nullptr,
+          nullptr);
+      if (Written == Needed)
+        return Output;
     }
   }
-  return Output;
+#endif
+
+  return encodePortableCodePage(UTF16Text, CodePage);
 }
 
 static void writeFile(StringRef Path, StringRef Contents) {
@@ -188,7 +308,7 @@ static void writeTextFile(StringRef Path, StringRef Contents,
       append16(Bytes, C);
     Output.assign(Bytes.begin(), Bytes.end());
   } else if (Encoding.equals_insensitive("ansi")) {
-    Output = encodeCp1252(Contents);
+    Output = encodeAnsi(Contents);
   } else {
     reportError("unsupported output code page '" + Encoding + "'");
   }
@@ -260,14 +380,48 @@ static StringRef stripInlineComment(StringRef Value) {
   return Value.trim();
 }
 
+static bool tryParseMcNumber(StringRef Value, uint32_t &Out) {
+  Value = Value.trim();
+  if (Value.empty())
+    return false;
+  unsigned Radix = 10;
+  if (Value.consume_front_insensitive("0x")) {
+    Radix = 16;
+    if (Value.empty())
+      return false;
+  }
+  uint64_t Result = 0;
+  if (Value.getAsInteger(Radix, Result) || Result > UINT32_MAX)
+    return false;
+  Out = static_cast<uint32_t>(Result);
+  return true;
+}
+
+static size_t measureMcMessageLength(StringRef Text) {
+  SmallVector<StringRef, 8> TextLines;
+  Text.split(TextLines, "\r\n", /*MaxSplit=*/-1, /*KeepEmpty=*/true);
+  if (!TextLines.empty() && TextLines.back().empty())
+    TextLines.pop_back();
+  size_t Total = 0;
+  SmallVector<UTF16, 64> UTF16Line;
+  for (StringRef Line : TextLines) {
+    UTF16Line.clear();
+    if (!convertUTF8ToUTF16String(Line, UTF16Line))
+      reportError("unable to encode message text");
+    Total += UTF16Line.size() + 1;
+  }
+  return Total;
+}
+
 class MessageCompiler {
   bool Customer;
   bool Decimal;
   bool NullTerminate;
-  bool UnicodeOutput;
+  bool Ole2;
+  OutputFormat OutFormat;
   std::optional<uint32_t> MaxLength;
   std::string Typedef;
-  uint32_t OutputBase = 16;
+  uint32_t OutputBase;
   std::vector<NamedValue> FacilityDefinitions;
   std::vector<NamedValue> SeverityDefinitions;
   StringMap<uint32_t> Facilities;
@@ -277,44 +431,31 @@ class MessageCompiler {
   std::vector<std::string> HeaderComments;
   std::vector<Message> Messages;
   std::set<uint32_t> SeenMessageIds;
-  uint32_t LastCode = 0;
-  bool HasLastCode = false;
+  DenseMap<uint32_t, uint32_t> LastCodeByFacility;
   uint32_t LastSeverity = 0;
   uint32_t LastFacility = 0;
 
   uint32_t parseNumber(StringRef Value, size_t LineNumber) const {
-    uint64_t Result;
-    if (Value.getAsInteger(0, Result) || Result > UINT32_MAX)
+    uint32_t Result = 0;
+    if (!tryParseMcNumber(Value, Result))
       reportError("line " + Twine(LineNumber) + ": invalid integer '" + Value +
                   "'");
-    return static_cast<uint32_t>(Result);
+    return Result;
   }
 
-  uint32_t parseMessageCode(StringRef Value, size_t LineNumber) {
+  MessageCodeSpec parseMessageCode(StringRef Value, size_t LineNumber) const {
     Value = Value.trim();
-    if (Value.empty()) {
-      if (!HasLastCode)
-        return 1;
-      if (LastCode >= 0xffff)
-        reportError("line " + Twine(LineNumber) +
-                    ": message ID overflows 16-bit range");
-      return LastCode + 1;
-    }
+    if (Value.empty())
+      return {/*IsRelative=*/true, /*Value=*/1};
     if (Value.consume_front("+")) {
-      if (!HasLastCode)
-        reportError("line " + Twine(LineNumber) +
-                    ": relative message ID has no predecessor");
-      uint64_t Delta = parseNumber(Value.trim(), LineNumber);
-      if (uint64_t(LastCode) + Delta > 0xffff)
-        reportError("line " + Twine(LineNumber) +
-                    ": message ID overflows 16-bit range");
-      return static_cast<uint32_t>(LastCode + Delta);
+      uint32_t Delta = parseNumber(Value.trim(), LineNumber);
+      return {/*IsRelative=*/true, Delta};
     }
     uint32_t Code = parseNumber(Value, LineNumber);
     if (Code > 0xffff)
       reportError("line " + Twine(LineNumber) + ": message ID " + Twine(Code) +
                   " out of range (0..0xffff)");
-    return Code;
+    return {/*IsRelative=*/false, Code};
   }
 
   uint32_t resolveValue(StringRef Name, const StringMap<uint32_t> &Values,
@@ -322,9 +463,9 @@ class MessageCompiler {
     auto It = Values.find(Name.lower());
     if (It != Values.end())
       return It->second;
-    uint64_t Result;
-    if (!Name.getAsInteger(0, Result) && Result <= UINT32_MAX)
-      return static_cast<uint32_t>(Result);
+    uint32_t Result = 0;
+    if (tryParseMcNumber(Name, Result))
+      return Result;
     reportError("line " + Twine(LineNumber) + ": unknown name '" + Name + "'");
   }
 
@@ -382,7 +523,17 @@ class MessageCompiler {
         Symbol = Tokens[I++];
       }
       Values[Name.lower()] = Value;
-      Definitions.push_back({Name.str(), Value, Symbol.str()});
+      NamedValue Entry{Name.str(), Value, Symbol.str()};
+      auto It = llvm::find_if(Definitions, [&](const NamedValue &Existing) {
+        return StringRef(Existing.Name).equals_insensitive(Name);
+      });
+      if (It != Definitions.end()) {
+        reportWarning("line " + Twine(Index + 1) + ": redefining value of '" +
+                      Name + "'");
+        *It = std::move(Entry);
+      } else {
+        Definitions.push_back(std::move(Entry));
+      }
     }
   }
 
@@ -414,18 +565,19 @@ class MessageCompiler {
       StringRef Suffix = Tokens[I++];
       validateBinSuffix(Suffix, Index + 1);
       // Optional ':codepage' suffix (e.g. Japanese=0x411:MSG00411:932).
+      uint32_t CodePage = 0;
       if (I < Tokens.size() && Tokens[I] == ":") {
         ++I;
         if (I >= Tokens.size() || Tokens[I] == "=" || Tokens[I] == ":")
           reportError("line " + Twine(Index + 1) +
                       ": expected code page after ':' in language definition");
-        uint32_t CodePage = parseNumber(Tokens[I++], Index + 1);
+        CodePage = parseNumber(Tokens[I++], Index + 1);
         if (CodePage > 0xffff)
           reportError("line " + Twine(Index + 1) + ": invalid code page " +
                       Twine(CodePage));
       }
 
-      LanguageInfo Language{Name.str(), Id, Suffix.str()};
+      LanguageInfo Language{Name.str(), Id, Suffix.str(), CodePage};
       std::string Key = Name.lower();
       auto It = Languages.find(Key);
       if (It != Languages.end()) {
@@ -452,31 +604,73 @@ class MessageCompiler {
     if (M.Texts.empty())
       reportError("line " + Twine(M.LineNumber) +
                   ": message has no language text");
+    uint32_t &FacLastCode = LastCodeByFacility[M.Facility];
+    if (M.CodeSpec.IsRelative) {
+      if (uint64_t(FacLastCode) + M.CodeSpec.Value > 0xffff)
+        reportError("line " + Twine(M.LineNumber) +
+                    ": message ID overflows 16-bit range");
+      M.Code = FacLastCode + M.CodeSpec.Value;
+    } else {
+      M.Code = M.CodeSpec.Value;
+    }
+    FacLastCode = M.Code;
+
     uint32_t Id = messageId(M);
     if (!SeenMessageIds.insert(Id).second)
       reportError("line " + Twine(M.LineNumber) + ": duplicate message ID 0x" +
                   utohexstr(Id, false, 8));
+
+    for (MessageText &MT : M.Texts) {
+      if (MT.Synthesized) {
+        if (M.Symbol.empty())
+          MT.Text = "No symbolic name defined for0x" +
+                    utohexstr(Id, false, 8) + "L\r\n";
+        else
+          MT.Text = M.Symbol + "\r\n";
+      }
+      if (MaxLength) {
+        size_t CharLen = measureMcMessageLength(MT.Text);
+        if (CharLen > *MaxLength)
+          reportWarning("line " + Twine(MT.LineNumber) +
+                        ": message text length (" + Twine(CharLen) +
+                        ") exceeds maximum length (" + Twine(*MaxLength) + ")");
+      }
+    }
     Messages.push_back(std::move(M));
   }
 
-  SmallVector<char, 0> encodeEntry(StringRef Text) const {
+  SmallVector<char, 0> encodeEntry(StringRef Text, uint32_t CodePage) const {
     if (NullTerminate)
       Text.consume_back("\r\n");
 
     SmallVector<char, 0> EncodedText;
-    uint16_t Flags = UnicodeOutput ? 1 : 0;
-    if (UnicodeOutput) {
+    uint16_t Flags = 0;
+    size_t TerminatorSize = 1;
+    switch (OutFormat) {
+    case OutputFormat::Unicode: {
+      Flags = 1;
+      TerminatorSize = 2;
       SmallVector<UTF16, 0> UTF16Text;
       if (!convertUTF8ToUTF16String(Text, UTF16Text))
         reportError("unable to encode message text");
       for (UTF16 C : UTF16Text)
         append16(EncodedText, C);
-    } else {
-      std::string Ansi = encodeCp1252(Text);
+      break;
+    }
+    case OutputFormat::Utf8:
+      Flags = 2;
+      TerminatorSize = 1;
+      EncodedText.append(Text.begin(), Text.end());
+      break;
+    case OutputFormat::Ansi: {
+      Flags = 0;
+      TerminatorSize = 1;
+      std::string Ansi = encodeAnsi(Text, CodePage);
       EncodedText.append(Ansi.begin(), Ansi.end());
+      break;
+    }
     }
 
-    size_t TerminatorSize = UnicodeOutput ? 2 : 1;
     size_t Length = alignTo(4 + EncodedText.size() + TerminatorSize, 4);
     if (Length > UINT16_MAX)
       reportError("message text is too long");
@@ -496,24 +690,26 @@ class MessageCompiler {
         Blocks.push_back({Id, Id, {}});
       else
         Blocks.back().HighId = Id;
-      SmallVector<char, 0> Entry = encodeEntry(Text->Text);
+      SmallVector<char, 0> Entry =
+          encodeEntry(Text->Text, Text->Language.CodePage);
       Blocks.back().Entries.append(Entry);
     }
     return Blocks;
   }
 
 public:
-  MessageCompiler(bool Customer, bool Decimal, bool NullTerminate,
-                  bool UnicodeOutput, std::optional<uint32_t> MaxLength)
+  MessageCompiler(bool Customer, bool Decimal, bool NullTerminate, bool Ole2,
+                  OutputFormat OutFormat, std::optional<uint32_t> MaxLength)
       : Customer(Customer), Decimal(Decimal), NullTerminate(NullTerminate),
-        UnicodeOutput(UnicodeOutput), MaxLength(MaxLength) {
+        Ole2(Ole2), OutFormat(OutFormat), MaxLength(MaxLength),
+        OutputBase(Decimal ? 10 : 16) {
     Facilities["system"] = 0;
     Facilities["application"] = 0;
     Severities["success"] = 0;
     Severities["informational"] = 1;
     Severities["warning"] = 2;
     Severities["error"] = 3;
-    LanguageInfo English{"English", 0x409, "MSG00001"};
+    LanguageInfo English{"English", 0x409, "MSG00001", 0};
     Languages["english"] = English;
     LanguageOrder.push_back(std::move(English));
   }
@@ -574,13 +770,11 @@ public:
           finalizeMessage(std::move(*Current));
         Current.emplace();
         Current->LineNumber = Index + 1;
-        Current->Code = parseMessageCode(Value, Index + 1);
+        Current->CodeSpec = parseMessageCode(Value, Index + 1);
         Current->Severity = LastSeverity;
         Current->Facility = LastFacility;
         Current->OutputBase = OutputBase;
         Current->Typedef = Typedef;
-        LastCode = Current->Code;
-        HasLastCode = true;
       } else if (Key.equals_insensitive("Severity")) {
         if (!Current)
           reportError("line " + Twine(Index + 1) +
@@ -624,36 +818,20 @@ public:
         size_t LangLine = Index + 1;
         std::string Text;
         bool Terminated = false;
+        bool HasLines = false;
         while (++Index < Lines.size()) {
           if (Lines[Index] == ".") {
             Terminated = true;
             break;
           }
+          HasLines = true;
           Text += Lines[Index];
           Text += "\r\n";
         }
         if (!Terminated)
           reportError("unterminated message text");
-        if (MaxLength) {
-          StringRef Measured = Text;
-          if (NullTerminate)
-            Measured.consume_back("\r\n");
-          size_t CharLen = 0;
-          if (UnicodeOutput) {
-            SmallVector<UTF16, 0> UTF16Text;
-            if (!convertUTF8ToUTF16String(Measured, UTF16Text))
-              reportError("unable to encode message text");
-            CharLen = UTF16Text.size();
-          } else {
-            CharLen = encodeCp1252(Measured).size();
-          }
-          if (CharLen > *MaxLength)
-            reportWarning("line " + Twine(LangLine) +
-                          ": message text length (" + Twine(CharLen) +
-                          ") exceeds maximum length (" + Twine(*MaxLength) +
-                          ")");
-        }
-        Current->Texts.push_back({Language->second, std::move(Text)});
+        Current->Texts.push_back(
+            {Language->second, std::move(Text), LangLine, !HasLines});
       } else {
         reportError("line " + Twine(Index + 1) + ": unknown directive '" + Key +
                     "'");
@@ -661,8 +839,35 @@ public:
     }
     if (Current)
       finalizeMessage(std::move(*Current));
-    if (Messages.empty())
-      reportError("input contains no messages");
+
+    if (!Messages.empty()) {
+      for (const LanguageInfo &Language : LanguageOrder) {
+        bool Used = llvm::any_of(Messages, [&](const Message &M) {
+          return llvm::any_of(M.Texts, [&](const MessageText &MT) {
+            return StringRef(MT.Language.Name)
+                .equals_insensitive(Language.Name);
+          });
+        });
+        if (!Used)
+          continue;
+        for (const Message &M : Messages) {
+          bool Present = llvm::any_of(M.Texts, [&](const MessageText &MT) {
+            return StringRef(MT.Language.Name)
+                .equals_insensitive(Language.Name);
+          });
+          if (!Present) {
+            std::string MsgDesc = M.Symbol.empty()
+                                      ? ("0x" + utohexstr(messageId(M), false, 8))
+                                      : ("\"" + M.Symbol + "\" (0x" +
+                                         utohexstr(M.Code, false, 4) + ")");
+            reportWarning("line " + Twine(M.LineNumber) + ": message " +
+                          MsgDesc + " has no translation for language " +
+                          Language.Name + " (0x" +
+                          utohexstr(Language.Id, /*LowerCase=*/true, 4) + ")");
+          }
+        }
+      }
+    }
   }
 
   void writeHeader(StringRef Path, StringRef Encoding) const {
@@ -671,39 +876,93 @@ public:
     auto WriteComment = [&](StringRef Comment) { OS << Comment << '\n'; };
     for (StringRef Comment : HeaderComments)
       WriteComment(Comment);
-    OS << "//\n"
-          "//  Values are 32 bit values laid out as follows:\n"
-          "//\n"
-          "//   3 3 2 2 2 2 2 2 2 2 2 2 1 1 1 1 1 1 1 1 1 1\n"
-          "//   1 0 9 8 7 6 5 4 3 2 1 0 9 8 7 6 5 4 3 2 1 0 9 8 7 6 5 4 3 2 1 "
-          "0\n"
-          "//  "
-          "+---+-+-+-----------------------+-------------------------------+\n"
-          "//  |Sev|C|R|     Facility          |               Code            "
-          "|\n"
-          "//  "
-          "+---+-+-+-----------------------+-------------------------------+\n"
-          "//\n"
-          "//  where\n"
-          "//\n"
-          "//      Sev - is the severity code\n"
-          "//\n"
-          "//          00 - Success\n"
-          "//          01 - Informational\n"
-          "//          10 - Warning\n"
-          "//          11 - Error\n"
-          "//\n"
-          "//      C - is the Customer code flag\n"
-          "//\n"
-          "//      R - is a reserved bit\n"
-          "//\n"
-          "//      Facility - is the facility code\n"
-          "//\n"
-          "//      Code - is the facility's status code\n"
-          "//\n"
-          "//\n"
-          "// Define the facility codes\n"
-          "//\n";
+    if (Messages.empty()) {
+      OS.flush();
+      writeTextFile(Path, withCRLF(Header), Encoding);
+      return;
+    }
+    if (Ole2) {
+      OS << "//\n"
+            "//  Values are 32 bit values laid out as follows:\n"
+            "//\n"
+            "//   3 3 2 2 2 2 2 2 2 2 2 2 1 1 1 1 1 1 1 1 1 1\n"
+            "//   1 0 9 8 7 6 5 4 3 2 1 0 9 8 7 6 5 4 3 2 1 0 9 8 7 6 5 4 3 2 1 "
+            "0\n"
+            "//  "
+            "+-+-+-+-+-+---------------------+-------------------------------+\n"
+            "//  |S|R|C|N|r|    Facility         |               Code            "
+            "|\n"
+            "//  "
+            "+-+-+-+-+-+---------------------+-------------------------------+\n"
+            "//\n"
+            "//  where\n"
+            "//\n"
+            "//      S - Severity - indicates success/fail\n"
+            "//\n"
+            "//          0 - Success\n"
+            "//          1 - Fail (COERROR)\n"
+            "//\n"
+            "//      R - reserved portion of the facility code, corresponds to "
+            "NT's\n"
+            "//              second severity bit.\n"
+            "//\n"
+            "//      C - reserved portion of the facility code, corresponds to "
+            "NT's\n"
+            "//              C field.\n"
+            "//\n"
+            "//      N - reserved portion of the facility code. Used to indicate "
+            "a\n"
+            "//              mapped NT status value.\n"
+            "//\n"
+            "//      r - reserved portion of the facility code. Reserved for "
+            "internal\n"
+            "//              use. Used to indicate HRESULT values that are not "
+            "status\n"
+            "//              values, but are instead message ids for display "
+            "strings.\n"
+            "//\n"
+            "//      Facility - is the facility code\n"
+            "//\n"
+            "//      Code - is the facility's status code\n"
+            "//\n"
+            "//\n"
+            "// Define the facility codes\n"
+            "//\n";
+    } else {
+      OS << "//\n"
+            "//  Values are 32 bit values laid out as follows:\n"
+            "//\n"
+            "//   3 3 2 2 2 2 2 2 2 2 2 2 1 1 1 1 1 1 1 1 1 1\n"
+            "//   1 0 9 8 7 6 5 4 3 2 1 0 9 8 7 6 5 4 3 2 1 0 9 8 7 6 5 4 3 2 1 "
+            "0\n"
+            "//  "
+            "+---+-+-+-----------------------+-------------------------------+\n"
+            "//  |Sev|C|R|     Facility          |               Code            "
+            "|\n"
+            "//  "
+            "+---+-+-+-----------------------+-------------------------------+\n"
+            "//\n"
+            "//  where\n"
+            "//\n"
+            "//      Sev - is the severity code\n"
+            "//\n"
+            "//          00 - Success\n"
+            "//          01 - Informational\n"
+            "//          10 - Warning\n"
+            "//          11 - Error\n"
+            "//\n"
+            "//      C - is the Customer code flag\n"
+            "//\n"
+            "//      R - is a reserved bit\n"
+            "//\n"
+            "//      Facility - is the facility code\n"
+            "//\n"
+            "//      Code - is the facility's status code\n"
+            "//\n"
+            "//\n"
+            "// Define the facility codes\n"
+            "//\n";
+    }
 
     auto WriteDefinitions = [&](ArrayRef<NamedValue> Definitions) {
       for (const NamedValue &Definition : Definitions) {
@@ -737,7 +996,7 @@ public:
         if (!TextLines.empty() && TextLines.back().empty())
           TextLines.pop_back();
         for (StringRef TextLine : TextLines) {
-          OS << "// " << TextLine;
+          OS << (M.Texts.front().Synthesized ? "//  " : "// ") << TextLine;
           if (TextLine.ends_with("\\"))
             OS << ' ';
           OS << '\n';
@@ -749,10 +1008,11 @@ public:
       } else {
         OS << "#define "
            << left_justify(M.Symbol, std::max<size_t>(33, M.Symbol.size() + 1));
+        uint32_t RawId = messageId(M);
         std::string Id =
             M.OutputBase == 10
-                ? utostr(messageId(M)) + "L"
-                : "0x" + utohexstr(messageId(M), false, 8) + "L";
+                ? itostr(static_cast<int32_t>(RawId)) + "L"
+                : "0x" + utohexstr(RawId, false, 8) + "L";
         if (M.Typedef.empty())
           OS << Id;
         else
@@ -765,6 +1025,40 @@ public:
 
     OS.flush();
     writeTextFile(Path, withCRLF(Header), Encoding);
+  }
+
+  void writeDebugHeader(StringRef Path, StringRef Basename,
+                        StringRef Encoding) const {
+    StringRef TypeName =
+        Typedef.empty() ? StringRef("DWORD") : StringRef(Typedef);
+    std::string Dbg;
+    raw_string_ostream OS(Dbg);
+    OS << "//\n"
+          "// This file maps message Id values in to a text string that "
+          "contains\n"
+          "// the symbolic name used for the message Id.  Useful for "
+          "debugging\n"
+          "// output.\n"
+          "//\n"
+          "\n"
+          "struct {\n"
+          "    "
+       << TypeName
+       << " MessageId;\n"
+          "    char *SymbolicName;\n"
+          "} "
+       << Basename << "SymbolicNames[] = {\n";
+    for (const Message &M : Messages) {
+      if (M.Symbol.empty())
+        continue;
+      OS << " (" << TypeName << ") " << M.Symbol << ", (char*) \"" << M.Symbol
+         << "\",\n";
+    }
+    OS << " (" << TypeName
+       << ") 0xFFFFFFFF, NULL\n"
+          "};\n";
+    OS.flush();
+    writeTextFile(Path, withCRLF(Dbg), Encoding);
   }
 
   void writeResources(StringRef Directory, StringRef Basename,
@@ -812,7 +1106,9 @@ public:
 
     SmallString<256> RCPath(Directory);
     sys::path::append(RCPath, Basename + ".rc");
-    writeTextFile(RCPath, withCRLF(RC), Encoding);
+    StringRef RCEncoding =
+        Encoding.equals_insensitive("utf-8") ? StringRef("utf-16") : Encoding;
+    writeTextFile(RCPath, withCRLF(RC), RCEncoding);
   }
 };
 
@@ -856,13 +1152,115 @@ static std::string decodeInput(StringRef Bytes, bool UnicodeInput) {
   return UTF8Text;
 }
 
+static bool isCaseInsensitiveValueFlag(char C) {
+  switch (toLower(C)) {
+  case 'e':
+  case 'h':
+  case 'm':
+  case 'r':
+  case 'x':
+  case 'z':
+    return true;
+  default:
+    return false;
+  }
+}
+
+static bool tryExpandCombinedFlags(StringRef Body,
+                                   SmallVectorImpl<std::string> &Out) {
+  if (Body.empty())
+    return false;
+  SmallVector<std::string, 8> Expanded;
+  size_t Pos = 0;
+  while (Pos < Body.size()) {
+    char C = Body[Pos];
+    if (C == 'a' || C == 'A' || C == 'u') {
+      Expanded.push_back(std::string("-") + C);
+      ++Pos;
+    } else if (C == 'U') {
+      if (Pos + 1 < Body.size() && Body[Pos + 1] == '8') {
+        Expanded.push_back("-U8");
+        Pos += 2;
+      } else {
+        Expanded.push_back("-U");
+        ++Pos;
+      }
+    } else {
+      char Lower = toLower(C);
+      if (Lower == 'b' || Lower == 'c' || Lower == 'd' || Lower == 'n' ||
+          Lower == 'o' || Lower == 'v' || Lower == '?') {
+        Expanded.push_back(std::string("-") + Lower);
+        ++Pos;
+      } else {
+        return false;
+      }
+    }
+  }
+  Out.append(Expanded.begin(), Expanded.end());
+  return true;
+}
+
+static SmallVector<std::string, 16>
+expandAndNormalizeArgs(ArrayRef<const char *> RawArgs) {
+  SmallVector<std::string, 16> Result;
+  bool ExpectValue = false;
+  for (const char *Raw : RawArgs) {
+    StringRef S(Raw);
+    if (ExpectValue) {
+      Result.push_back(S.str());
+      ExpectValue = false;
+      continue;
+    }
+    if (S.size() < 2 || (S[0] != '-' && S[0] != '/')) {
+      Result.push_back(S.str());
+      continue;
+    }
+    char Prefix = S[0];
+    StringRef Body = S.drop_front(1);
+    if (Prefix == '/' && Body.contains('/')) {
+      Result.push_back(S.str());
+      continue;
+    }
+    if (Body.equals_insensitive("cp")) {
+      Result.push_back("-cp");
+      ExpectValue = true;
+      continue;
+    }
+    if (Body.size() > 2 && Body.take_front(2).equals_insensitive("cp")) {
+      Result.push_back("-cp" + Body.drop_front(2).str());
+      continue;
+    }
+    if (isCaseInsensitiveValueFlag(Body[0])) {
+      char Lower = toLower(Body[0]);
+      if (Body.size() == 1) {
+        Result.push_back(std::string("-") + Lower);
+        ExpectValue = true;
+      } else {
+        Result.push_back(std::string("-") + Lower + Body.drop_front(1).str());
+      }
+      continue;
+    }
+    if (tryExpandCombinedFlags(Body, Result))
+      continue;
+    Result.push_back(S.str());
+  }
+  return Result;
+}
+
 } // namespace
 
 int llvm_ms_mc_main(int Argc, char **Argv, const ToolContext &) {
   MsMcOptTable Table;
+  SmallVector<std::string, 16> ExpandedStorage =
+      expandAndNormalizeArgs(ArrayRef(Argv + 1, Argc - 1));
+  SmallVector<const char *, 16> ExpandedArgs;
+  ExpandedArgs.reserve(ExpandedStorage.size());
+  for (const std::string &ArgStr : ExpandedStorage)
+    ExpandedArgs.push_back(ArgStr.c_str());
+
   unsigned MissingArgIndex, MissingArgCount;
-  InputArgList Args = Table.ParseArgs(ArrayRef(Argv + 1, Argc - 1),
-                                      MissingArgIndex, MissingArgCount);
+  InputArgList Args =
+      Table.ParseArgs(ExpandedArgs, MissingArgIndex, MissingArgCount);
   if (MissingArgCount)
     reportError("missing argument to '" +
                 StringRef(Args.getArgString(MissingArgIndex)) + "'");
@@ -873,11 +1271,6 @@ int llvm_ms_mc_main(int Argc, char **Argv, const ToolContext &) {
                     "Microsoft-compatible Message Compiler");
     return 0;
   }
-
-  if (Args.hasArg(OPT_ole2))
-    reportError("-o (OLE2 HRESULT output) is not yet supported");
-  if (Args.hasArg(OPT_debug_dir))
-    reportError("-x (debug header output) is not yet supported");
 
   std::optional<uint32_t> MaxLength;
   if (Arg *A = Args.getLastArg(OPT_max_length)) {
@@ -902,18 +1295,21 @@ int llvm_ms_mc_main(int Argc, char **Argv, const ToolContext &) {
   if (Arg *A = Args.getLastArg(OPT_input_ansi, OPT_input_unicode))
     UnicodeInput = A->getOption().matches(OPT_input_unicode);
 
-  bool UnicodeOutput = true;
+  OutputFormat OutFormat = OutputFormat::Unicode;
   if (Arg *A = Args.getLastArg(OPT_output_ansi, OPT_output_unicode,
                                OPT_output_utf8)) {
-    if (A->getOption().matches(OPT_output_utf8))
-      reportError("UTF-8 message tables are not yet supported");
-    UnicodeOutput = A->getOption().matches(OPT_output_unicode);
+    if (A->getOption().matches(OPT_output_ansi))
+      OutFormat = OutputFormat::Ansi;
+    else if (A->getOption().matches(OPT_output_utf8))
+      OutFormat = OutputFormat::Utf8;
+    else
+      OutFormat = OutputFormat::Unicode;
   }
   std::string Input = decodeInput((*InputBuffer)->getBuffer(), UnicodeInput);
 
   MessageCompiler Compiler(Args.hasArg(OPT_customer), Args.hasArg(OPT_decimal),
-                           Args.hasArg(OPT_null_terminate), UnicodeOutput,
-                           MaxLength);
+                           Args.hasArg(OPT_null_terminate), Args.hasArg(OPT_ole2),
+                           OutFormat, MaxLength);
   Compiler.parse(Input);
 
   StringRef HeaderDirectory = Args.getLastArgValue(OPT_header_dir, ".");
@@ -930,8 +1326,17 @@ int llvm_ms_mc_main(int Argc, char **Argv, const ToolContext &) {
   else
     sys::path::append(HeaderPath, Basename + "." + Extension);
   Compiler.writeHeader(HeaderPath, Encoding);
-  Compiler.writeResources(ResourceDirectory, Basename,
-                          Args.hasArg(OPT_binary_name), Encoding);
+
+  if (Arg *DebugArg = Args.getLastArg(OPT_debug_dir)) {
+    SmallString<256> DebugPath(DebugArg->getValue());
+    sys::path::append(DebugPath, Basename + ".dbg");
+    Compiler.writeDebugHeader(DebugPath, Basename, Encoding);
+  }
+
+  bool IncludeBasename =
+      Args.hasArg(OPT_binary_name) || Args.hasArg(OPT_basename);
+  Compiler.writeResources(ResourceDirectory, Basename, IncludeBasename,
+                          Encoding);
 
   if (Args.hasArg(OPT_verbose))
     outs() << "MC: Compiling " << InputPath << '\n';

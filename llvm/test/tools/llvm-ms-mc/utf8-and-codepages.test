@@ -1,0 +1,95 @@
+# RUN: rm -rf %t && split-file %s %t && mkdir -p %t/u8 %t/u8n %t/u8i18n %t/cp %t/bf %t/rc8
+
+# Test -U8 (MESSAGE_RESOURCE_UTF8, Flags = 2) with and without -n, verifying
+# exact 4-byte alignment across payload sizes.
+# RUN: llvm-ms-mc -U8 -h %t/u8 -r %t/u8 %t/u8.mc
+# RUN: %python -c "import pathlib; print(pathlib.Path(r'%t/u8/MSG00001.bin').read_bytes().hex())" | FileCheck %s --check-prefix=U8_BIN
+
+# RUN: llvm-ms-mc -U8 -n -h %t/u8n -r %t/u8n %t/u8.mc
+# RUN: %python -c "import pathlib; print(pathlib.Path(r'%t/u8n/MSG00001.bin').read_bytes().hex())" | FileCheck %s --check-prefix=U8N_BIN
+
+# U8_BIN:  0100000001000000040000001000000008000200410d0a000c00020041420d0a000000000c0002004142430d0a0000000c000200414243440d0a0000
+# U8N_BIN: 010000000100000004000000100000000800020041000000080002004142000008000200414243000c0002004142434400000000
+
+# Test -U8 -n with multi-byte UTF-8 (Latin, Japanese, Emoji).
+# RUN: %python -c "import pathlib; p=pathlib.Path(r'%t/u8i18n.mc'); p.write_bytes(bytes([0xef, 0xbb, 0xbf]) + p.read_bytes())"
+# RUN: llvm-ms-mc -U8 -n -h %t/u8i18n -r %t/u8i18n %t/u8i18n.mc
+# RUN: %python -c "import pathlib; print(pathlib.Path(r'%t/u8i18n/MSG00001.bin').read_bytes().hex())" | FileCheck %s --check-prefix=U8_I18N
+
+# U8_I18N: 010000000100000001000000100000001c000200436166c3a920e38386e382b9e3838820f09f988000000000
+
+# Test LanguageNames :codepage under -A (CP1252, CP932 Shift-JIS, CP1251).
+# RUN: %python -c "import pathlib; p=pathlib.Path(r'%t/langcp.mc'); p.write_bytes(bytes([0xef, 0xbb, 0xbf]) + p.read_bytes())"
+# RUN: llvm-ms-mc -A -h %t/cp -r %t/cp %t/langcp.mc
+# RUN: %python -c "import pathlib; print(pathlib.Path(r'%t/cp/MSG00409.bin').read_bytes().hex())" | FileCheck %s --check-prefix=CP1252
+# RUN: %python -c "import pathlib; print(pathlib.Path(r'%t/cp/MSG00411.bin').read_bytes().hex())" | FileCheck %s --check-prefix=CP932
+# RUN: %python -c "import pathlib; print(pathlib.Path(r'%t/cp/MSG00419.bin').read_bytes().hex())" | FileCheck %s --check-prefix=CP1251
+
+# CP1252: 0100000001000000010000001000000010000000436166e920800d0a00000000
+# CP932:  01000000010000000100000010000000100000008365835883670d0a00000000
+# CP1251: 0100000001000000010000001000000010000000cff0e8e2e5f20d0a00000000
+
+# Test ANSI best-fit mapping under -A and -cp ansi.
+# RUN: %python -c "import pathlib; p=pathlib.Path(r'%t/bestfit.mc'); p.write_bytes(bytes([0xef, 0xbb, 0xbf]) + p.read_bytes())"
+# RUN: llvm-ms-mc -A -h %t/bf -r %t/bf %t/bestfit.mc
+# RUN: %python -c "import pathlib; print(pathlib.Path(r'%t/bf/MSG00001.bin').read_bytes().hex())" | FileCheck %s --check-prefix=BESTFIT
+
+# BESTFIT: 01000000010000000100000010000000200000004161204565204c6c204363204e6e205373205a7a2061df20380d0a00
+
+# Test -cp utf-8 writes .h and .dbg as UTF-8 with BOM, and .rc as UTF-16LE with BOM.
+# RUN: llvm-ms-mc -cp utf-8 -x %t/rc8 -h %t/rc8 -r %t/rc8 %t/u8i18n.mc
+# RUN: %python -c "import pathlib; bom8=bytes([0xef,0xbb,0xbf]); bom16=bytes([0xff,0xfe]); h=pathlib.Path(r'%t/rc8/u8i18n.h').read_bytes(); d=pathlib.Path(r'%t/rc8/u8i18n.dbg').read_bytes(); r=pathlib.Path(r'%t/rc8/u8i18n.rc').read_bytes(); assert h.startswith(bom8) and d.startswith(bom8) and r.startswith(bom16); rc_txt=r[2:].decode('utf-16le'); crlf=chr(13)+chr(10); q=chr(34); assert rc_txt == 'LANGUAGE 0x9,0x1'+crlf+'1 11 '+q+'MSG00001.bin'+q+crlf"
+
+#--- u8.mc
+MessageId=1
+SymbolicName=M1
+Language=English
+A
+.
+MessageId=2
+SymbolicName=M2
+Language=English
+AB
+.
+MessageId=3
+SymbolicName=M3
+Language=English
+ABC
+.
+MessageId=4
+SymbolicName=M4
+Language=English
+ABCD
+.
+
+#--- u8i18n.mc
+MessageId=1
+SymbolicName=M1
+Language=English
+Café テスト 😀
+.
+
+#--- langcp.mc
+LanguageNames=(
+    English=0x409:MSG00409:1252
+    Japanese=0x411:MSG00411:932
+    Russian=0x419:MSG00419:1251
+)
+MessageId=1
+SymbolicName=M_I18N
+Language=English
+Café €
+.
+Language=Japanese
+テスト
+.
+Language=Russian
+Привет
+.
+
+#--- bestfit.mc
+MessageId=1
+SymbolicName=M1
+Language=English
+Ăă Ęę Łł Ćć Ńń Śś Żż αβ ∞
+.
