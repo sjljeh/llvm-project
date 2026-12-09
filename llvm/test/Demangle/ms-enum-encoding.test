@@ -1,0 +1,42 @@
+; RUN: llvm-undname < %s | FileCheck %s
+
+; MSVC 14.50+ /Zc:enumEncoding enum NTTP mangling ($D<enum-type><number>)
+
+??$foo@$DW4Small@@0@@YAHXZ
+; CHECK: int __cdecl foo<enum Small{1}>(void)
+; NOTAG: int __cdecl foo<Small{1}>(void)
+
+??$foo@$DW4Small@@A@@@YAHXZ
+; CHECK: int __cdecl foo<enum Small{0}>(void)
+; NOTAG: int __cdecl foo<Small{0}>(void)
+
+??$foo@$DW4Small@@?0@@YAHXZ
+; CHECK: int __cdecl foo<enum Small{-1}>(void)
+; NOTAG: int __cdecl foo<Small{-1}>(void)
+
+??$foo@$DW4Small@@CK@@@YAHXZ
+; CHECK: int __cdecl foo<enum Small{42}>(void)
+; NOTAG: int __cdecl foo<Small{42}>(void)
+
+??$foo@$DW4Small@@?BA@@@YAHXZ
+; CHECK: int __cdecl foo<enum Small{-16}>(void)
+; NOTAG: int __cdecl foo<Small{-16}>(void)
+
+; Scoped / namespaced enum and backreference in multiple template arguments
+??$bar@$DW4Color@NS@@1$DW412@A@@@YAHXZ
+; CHECK: int __cdecl bar<enum NS::Color{2}, enum NS::Color{0}>(void)
+; NOTAG: int __cdecl bar<NS::Color{2}, NS::Color{0}>(void)
+
+; Enum NTTP inside auto NTTP ($M) and struct NTTP ($2)
+??$auto_enum@$MW4Small@@DW41@0@@YAHXZ
+; CHECK: int __cdecl auto_enum<enum Small{1}>(void)
+; NOTAG: int __cdecl auto_enum<Small{1}>(void)
+
+??$struct_enum@$2US@@W4Small@@DW42@1@@@YAHXZ
+; CHECK: int __cdecl struct_enum<struct S{enum Small:enum Small{2}}>(void)
+; NOTAG: int __cdecl struct_enum<S{Small:Small{2}}>(void)
+
+; Unsigned 64-bit enum value exceeding INT64_MAX
+??$u64_enum@$DW4Big@@PPPPPPPPPPPPPPPP@@@YAHXZ
+; CHECK: int __cdecl u64_enum<enum Big{18446744073709551615}>(void)
+; NOTAG: int __cdecl u64_enum<Big{18446744073709551615}>(void)

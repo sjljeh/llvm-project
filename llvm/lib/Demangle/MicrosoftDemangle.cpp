@@ -155,6 +155,21 @@ struct TemplateParamObjectIdentifierNode : public NamedIdentifierNode {
   Node *Value = nullptr;
 };
 
+struct EnumNTTPNode : public Node {
+  EnumNTTPNode(TypeNode *Type, Node *Value)
+      : Node(NodeKind::Unknown), Type(Type), Value(Value) {}
+
+  void output(OutputBuffer &OB, OutputFlags Flags) const override {
+    Type->output(OB, Flags);
+    OB << "{";
+    Value->output(OB, Flags);
+    OB << "}";
+  }
+
+  TypeNode *Type = nullptr;
+  Node *Value = nullptr;
+};
+
 } // namespace
 
 static bool startsWithDigit(std::string_view S) {
@@ -2651,6 +2666,27 @@ Demangler::demangleTemplateParameterList(std::string_view &MangledName) {
         return nullptr;
       }
       return Arena.alloc<ArraySubobjectNTTPNode>(Base, Index);
+    }
+
+    if (consumeFront(MangledName, "$D", "D", HasDollar)) {
+      // MSVC 14.50+ /Zc:enumEncoding enum non-type template parameter:
+      //   D <enum-type> <number>
+      if (MangledName.empty() || MangledName.front() != 'W') {
+        Error = true;
+        return nullptr;
+      }
+      TypeNode *EnumTy = demangleClassType(MangledName);
+      if (Error || !EnumTy) {
+        Error = true;
+        return nullptr;
+      }
+      bool IsNegative = false;
+      uint64_t Value = 0;
+      std::tie(Value, IsNegative) = demangleNumber(MangledName);
+      if (Error)
+        return nullptr;
+      return Arena.alloc<EnumNTTPNode>(
+          EnumTy, Arena.alloc<IntegerLiteralNode>(Value, IsNegative));
     }
 
     if (consumeFront(MangledName, "$2", "2", HasDollar)) {
