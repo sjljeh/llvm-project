@@ -790,8 +790,31 @@ llvm::Type *CodeGenTypes::ConvertType(QualType T) {
   }
 
   case Type::Atomic: {
-    QualType valueType = cast<AtomicType>(Ty)->getValueType();
+    const auto *AT = cast<AtomicType>(Ty);
+    QualType valueType = AT->getValueType();
     ResultType = ConvertTypeForMem(valueType);
+
+    if (isMSVCLockedAtomicType(AT)) {
+      // MSVC embedded-spinlock ABI requires an explicit packed struct so that
+      // over-aligned payloads are placed at exact byte offset PayloadOffset.
+      // Layout: <{ i32, [PrePad x i8]?, ValueTy, [TailPad x i8]? }>
+      uint64_t ValueSize = Context.getTypeSizeInChars(valueType).getQuantity();
+      uint64_t AtomicSize = Context.getTypeSizeInChars(Ty).getQuantity();
+      uint64_t PayloadOffset =
+          getMSVCLockedAtomicPayloadOffset(AT).getQuantity();
+      assert(PayloadOffset >= 4 && PayloadOffset + ValueSize <= AtomicSize);
+      SmallVector<llvm::Type *, 4> Elts;
+      Elts.push_back(CGM.Int32Ty);
+      if (PayloadOffset > 4)
+        Elts.push_back(llvm::ArrayType::get(CGM.Int8Ty, PayloadOffset - 4));
+      Elts.push_back(ResultType);
+      uint64_t TailPad = AtomicSize - (PayloadOffset + ValueSize);
+      if (TailPad > 0)
+        Elts.push_back(llvm::ArrayType::get(CGM.Int8Ty, TailPad));
+      ResultType =
+          llvm::StructType::get(getLLVMContext(), Elts, /*isPacked=*/true);
+      break;
+    }
 
     // Pad out to the inflated size if necessary.
     uint64_t valueSize = Context.getTypeSize(valueType);
@@ -840,6 +863,31 @@ bool CodeGenModule::isPaddedAtomicType(QualType type) {
 
 bool CodeGenModule::isPaddedAtomicType(const AtomicType *type) {
   return Context.getTypeSize(type) != Context.getTypeSize(type->getValueType());
+}
+
+bool CodeGenTypes::isMSVCLockedAtomicType(const AtomicType *AT) const {
+  if (!Context.getTargetInfo().getTriple().isWindowsMSVCEnvironment())
+    return false;
+  uint64_t ValueWidth = Context.getTypeSize(AT->getValueType());
+  if (!ValueWidth)
+    return false;
+  // Lock-free iff size is 1, 2, 4, or 8 bytes (8, 16, 32, or 64 bits).
+  return !(ValueWidth >= 8 && ValueWidth <= 64 &&
+           llvm::isPowerOf2_64(ValueWidth));
+}
+
+CharUnits
+CodeGenTypes::getMSVCLockedAtomicPayloadOffset(const AtomicType *AT) const {
+  assert(isMSVCLockedAtomicType(AT));
+  CharUnits ValueAlign = Context.getTypeAlignInChars(AT->getValueType());
+  return std::max(CharUnits::fromQuantity(4), ValueAlign);
+}
+
+unsigned CodeGenTypes::getAtomicValueFieldIndex(const AtomicType *AT) const {
+  if (!isMSVCLockedAtomicType(AT))
+    return 0;
+  return getMSVCLockedAtomicPayloadOffset(AT) > CharUnits::fromQuantity(4) ? 2
+                                                                           : 1;
 }
 
 /// ConvertRecordDeclType - Lay out a tagged decl type like struct or union.

@@ -2659,6 +2659,27 @@ TypeInfo ASTContext::getTypeInfoImpl(const Type *T) const {
       // atomic operation.
       Width = Target->getCharWidth();
       assert(Align);
+    } else if (Target->getTriple().isWindowsMSVCEnvironment()) {
+      // MSVC C11/C23 _Atomic(T) ABI:
+      // Sizes 1, 2, 4, and 8 bytes (8, 16, 32, and 64 bits) are lock-free.
+      // Raise alignment to at least Width (matching MSVC C++23 std::atomic<T>
+      // and ensuring inline atomic operations stay naturally aligned).
+      // All other sizes embed a 4-byte spinlock at offset 0 followed by the
+      // payload at byte offset max(4, alignof(T)), padded to a multiple of
+      // max(4, alignof(T)).
+      if (Width >= 8 && Width <= 64 && llvm::isPowerOf2_64(Width)) {
+        if (Align < Width)
+          Align = static_cast<unsigned>(Width);
+        else
+          AlignRequirement = Info.AlignRequirement;
+      } else {
+        constexpr unsigned SpinlockBits = 32;
+        Align = std::max(SpinlockBits, Info.Align);
+        uint64_t PayloadOffset = Align;
+        Width = llvm::alignTo(PayloadOffset + Info.Width, Align);
+        if (Info.Align >= SpinlockBits)
+          AlignRequirement = Info.AlignRequirement;
+      }
     } else if (Width <= Target->getMaxAtomicPromoteWidth()) {
       // If the size of the type doesn't exceed the platform's max
       // atomic promotion width, make the size and alignment more

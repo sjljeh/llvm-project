@@ -2032,10 +2032,32 @@ ConstantEmitter::tryEmitConstantSignedPointer(llvm::Constant *UnsignedPointer,
 llvm::Constant *ConstantEmitter::emitForMemory(CodeGenModule &CGM,
                                                llvm::Constant *C,
                                                QualType destType) {
-  // For an _Atomic-qualified constant, we may need to add tail padding.
+  // For an _Atomic-qualified constant, we may need to add spinlock/padding.
   if (auto AT = destType->getAs<AtomicType>()) {
     QualType destValueType = AT->getValueType();
     C = emitForMemory(CGM, C, destValueType);
+
+    if (CGM.getTypes().isMSVCLockedAtomicType(AT)) {
+      uint64_t InnerSize =
+          CGM.getContext().getTypeSizeInChars(destValueType).getQuantity();
+      uint64_t OuterSize =
+          CGM.getContext().getTypeSizeInChars(destType).getQuantity();
+      uint64_t PayloadOffset =
+          CGM.getTypes().getMSVCLockedAtomicPayloadOffset(AT).getQuantity();
+      assert(PayloadOffset >= 4 && PayloadOffset + InnerSize <= OuterSize &&
+             "emitted over-large constant for MSVC locked atomic");
+      SmallVector<llvm::Constant *, 4> Elts;
+      Elts.push_back(llvm::ConstantInt::get(CGM.Int32Ty, 0));
+      if (PayloadOffset > 4)
+        Elts.push_back(llvm::ConstantAggregateZero::get(
+            llvm::ArrayType::get(CGM.Int8Ty, PayloadOffset - 4)));
+      Elts.push_back(C);
+      uint64_t TailPad = OuterSize - (PayloadOffset + InnerSize);
+      if (TailPad > 0)
+        Elts.push_back(llvm::ConstantAggregateZero::get(
+            llvm::ArrayType::get(CGM.Int8Ty, TailPad)));
+      return llvm::ConstantStruct::getAnon(Elts, /*Packed=*/true);
+    }
 
     uint64_t innerSize = CGM.getContext().getTypeSize(destValueType);
     uint64_t outerSize = CGM.getContext().getTypeSize(destType);

@@ -87,7 +87,11 @@ void atomic_signal_fence(memory_order);
 
 /* 7.17.5 Lock-free property */
 
+#ifdef _MSC_VER
+#define atomic_is_lock_free(obj) __c11_atomic_is_lock_free(sizeof(__typeof_unqual__(*(obj))))
+#else
 #define atomic_is_lock_free(obj) __c11_atomic_is_lock_free(sizeof(*(obj)))
+#endif
 
 /* 7.17.6 Atomic integer types */
 

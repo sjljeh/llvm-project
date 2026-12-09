@@ -5971,6 +5971,23 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
     return RValue::get(EmitNontemporalStore(*this, E));
   case Builtin::BI__c11_atomic_is_lock_free:
   case Builtin::BI__atomic_is_lock_free: {
+    if (BuiltinID == Builtin::BI__c11_atomic_is_lock_free &&
+        getTarget().getTriple().isWindowsMSVCEnvironment()) {
+      // On Windows MSVC, C11 _Atomic(T) is lock-free iff size is 1, 2, 4, or 8.
+      // Emit the check inline to avoid an unresolved __atomic_is_lock_free
+      // reference (matching VCRuntime's _Atomic_is_lock_free).
+      llvm::Value *Size = EmitScalarExpr(E->getArg(0));
+      llvm::Type *SzTy = Size->getType();
+      llvm::Value *Zero = llvm::ConstantInt::get(SzTy, 0);
+      llvm::Value *One = llvm::ConstantInt::get(SzTy, 1);
+      llvm::Value *Eight = llvm::ConstantInt::get(SzTy, 8);
+      llvm::Value *GeOne = Builder.CreateICmpUGE(Size, One);
+      llvm::Value *LeEight = Builder.CreateICmpULE(Size, Eight);
+      llvm::Value *Pow2 = Builder.CreateICmpEQ(
+          Builder.CreateAnd(Size, Builder.CreateSub(Size, One)), Zero);
+      return RValue::get(
+          Builder.CreateAnd(Builder.CreateAnd(GeOne, LeEight), Pow2));
+    }
     // Call "bool __atomic_is_lock_free(size_t size, void *ptr)". For the
     // __c11 builtin, ptr is 0 (indicating a properly-aligned object), since
     // _Atomic(T) is always properly-aligned.

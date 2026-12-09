@@ -127,8 +127,33 @@ namespace {
         AtomicAlign = ValueAlign = lvalue.getAlignment();
         LVal = lvalue;
       }
-      UseLibcall = !C.getTargetInfo().hasBuiltinAtomic(
-          AtomicSizeInBits, C.toBits(lvalue.getAlignment()));
+      UseLibcall = isMSVCLockedAtomic() ||
+                   !C.getTargetInfo().hasBuiltinAtomic(
+                       AtomicSizeInBits, C.toBits(lvalue.getAlignment()));
+    }
+
+    bool isMSVCLockedAtomic() const {
+      if (!LVal.isSimple())
+        return false;
+      if (const auto *AT = AtomicTy->getAs<AtomicType>())
+        return CGF.CGM.getTypes().isMSVCLockedAtomicType(AT);
+      return false;
+    }
+
+    unsigned getValueFieldIndex() const {
+      if (const auto *AT = AtomicTy->getAs<AtomicType>())
+        return CGF.CGM.getTypes().getAtomicValueFieldIndex(AT);
+      return 0;
+    }
+
+    CharUnits getMSVCLockedPayloadOffset() const {
+      return CGF.CGM.getTypes().getMSVCLockedAtomicPayloadOffset(
+          AtomicTy->castAs<AtomicType>());
+    }
+
+    llvm::Value *getValueSizeValue() const {
+      CharUnits size = CGF.getContext().toCharUnitsFromBits(ValueSizeInBits);
+      return CGF.CGM.getSize(size);
     }
 
     QualType getAtomicType() const { return AtomicTy; }
@@ -213,7 +238,7 @@ namespace {
       assert(LVal.isSimple());
       Address addr = getAtomicAddress();
       if (hasPadding())
-        addr = CGF.Builder.CreateStructGEP(addr, 0);
+        addr = CGF.Builder.CreateStructGEP(addr, getValueFieldIndex());
 
       return LValue::MakeAddr(addr, getValueType(), CGF.getContext(),
                               LVal.getBaseInfo(), LVal.getTBAAInfo());
@@ -949,8 +974,10 @@ RValue CodeGenFunction::EmitAtomicExpr(AtomicExpr *E) {
 
   QualType AtomicTy = E->getPtr()->getType()->getPointeeType();
   QualType MemTy = AtomicTy;
-  if (const AtomicType *AT = AtomicTy->getAs<AtomicType>())
+  const AtomicType *AT = AtomicTy->getAs<AtomicType>();
+  if (AT)
     MemTy = AT->getValueType();
+  bool IsMSVCLocked = AT && CGM.getTypes().isMSVCLockedAtomicType(AT);
   llvm::Value *IsWeak = nullptr, *OrderFail = nullptr;
 
   Address Val1 = Address::invalid();
@@ -971,17 +998,20 @@ RValue CodeGenFunction::EmitAtomicExpr(AtomicExpr *E) {
 
   CharUnits MaxInlineWidth =
       getContext().toCharUnitsFromBits(MaxInlineWidthInBits);
-  DiagnosticsEngine &Diags = CGM.getDiags();
-  bool Misaligned = !Ptr.getAlignment().isMultipleOf(TInfo.Width);
-  bool Oversized = getContext().toBits(TInfo.Width) > MaxInlineWidthInBits;
-  if (Misaligned) {
-    Diags.Report(E->getBeginLoc(), diag::warn_atomic_op_misaligned)
-        << (int)TInfo.Width.getQuantity()
-        << (int)Ptr.getAlignment().getQuantity();
-  }
-  if (Oversized) {
-    Diags.Report(E->getBeginLoc(), diag::warn_atomic_op_oversized)
-        << (int)TInfo.Width.getQuantity() << (int)MaxInlineWidth.getQuantity();
+  if (!IsMSVCLocked) {
+    DiagnosticsEngine &Diags = CGM.getDiags();
+    bool Misaligned = !Ptr.getAlignment().isMultipleOf(TInfo.Width);
+    bool Oversized = getContext().toBits(TInfo.Width) > MaxInlineWidthInBits;
+    if (Misaligned) {
+      Diags.Report(E->getBeginLoc(), diag::warn_atomic_op_misaligned)
+          << (int)TInfo.Width.getQuantity()
+          << (int)Ptr.getAlignment().getQuantity();
+    }
+    if (Oversized) {
+      Diags.Report(E->getBeginLoc(), diag::warn_atomic_op_oversized)
+          << (int)TInfo.Width.getQuantity()
+          << (int)MaxInlineWidth.getQuantity();
+    }
   }
 
   llvm::Value *Order = EmitScalarExpr(E->getOrder());
@@ -1142,6 +1172,7 @@ RValue CodeGenFunction::EmitAtomicExpr(AtomicExpr *E) {
 
   QualType RValTy = E->getType().getUnqualifiedType();
   bool ShouldCastToIntPtrTy =
+      !IsMSVCLocked &&
       shouldCastToInt(ConvertTypeForMem(MemTy), E->isCmpXChg());
 
   // The inlined atomics only function on iN types, where N is a power of 2. We
@@ -1164,9 +1195,218 @@ RValue CodeGenFunction::EmitAtomicExpr(AtomicExpr *E) {
   } else if (E->isCmpXChg())
     Dest = CreateMemTempWithoutCast(RValTy, "cmpxchg.bool");
   else if (!RValTy->isVoidType()) {
-    Dest = Atomics.CreateTempAlloca();
-    if (ShouldCastToIntPtrTy)
-      Dest = Atomics.castToAtomicIntPointer(Dest);
+    if (IsMSVCLocked) {
+      Dest = CreateMemTempWithoutCast(RValTy, "atomic-temp");
+    } else {
+      Dest = Atomics.CreateTempAlloca();
+      if (ShouldCastToIntPtrTy)
+        Dest = Atomics.castToAtomicIntPointer(Dest);
+    }
+  }
+
+  // On Windows MSVC, non-lock-free C11/C23 _Atomic(T) objects embed a 4-byte
+  // spinlock at offset 0 and lower directly to VCRuntime's _Atomic_lock_and_*
+  // helpers (passing payload offset and value size).
+  if (IsMSVCLocked) {
+    CharUnits PayloadOffset = CGM.getTypes().getMSVCLockedAtomicPayloadOffset(AT);
+    CharUnits ValueSize = getContext().getTypeSizeInChars(MemTy);
+    llvm::Value *OffsetVal =
+        llvm::ConstantInt::get(IntTy, PayloadOffset.getQuantity());
+    llvm::Value *ValSizeVal = CGM.getSize(ValueSize);
+
+    CallArgList Args;
+    Args.add(RValue::get(Ptr.emitRawPointer(*this)), getContext().VoidPtrTy);
+
+    StringRef LibCallName;
+    QualType RetTy = getContext().VoidTy;
+    switch (E->getOp()) {
+    case AtomicExpr::AO__c11_atomic_load:
+    case AtomicExpr::AO__atomic_load:
+    case AtomicExpr::AO__atomic_load_n:
+    case AtomicExpr::AO__scoped_atomic_load:
+    case AtomicExpr::AO__scoped_atomic_load_n:
+      // void _Atomic_lock_and_load(volatile void *_Obj, void *_Dest,
+      //                            int _Offset, size_t _Size);
+      LibCallName = "_Atomic_lock_and_load";
+      Args.add(RValue::get(Dest.emitRawPointer(*this)),
+               getContext().VoidPtrTy);
+      break;
+
+    case AtomicExpr::AO__c11_atomic_store:
+    case AtomicExpr::AO__atomic_store:
+    case AtomicExpr::AO__atomic_store_n:
+    case AtomicExpr::AO__scoped_atomic_store:
+    case AtomicExpr::AO__scoped_atomic_store_n:
+      // void _Atomic_lock_and_store(volatile void *_Obj, const void *_Desired,
+      //                             int _Offset, size_t _Size);
+      LibCallName = "_Atomic_lock_and_store";
+      Args.add(RValue::get(Val1.emitRawPointer(*this)),
+               getContext().VoidPtrTy);
+      break;
+
+    case AtomicExpr::AO__c11_atomic_exchange:
+    case AtomicExpr::AO__atomic_exchange:
+    case AtomicExpr::AO__atomic_exchange_n:
+    case AtomicExpr::AO__scoped_atomic_exchange:
+    case AtomicExpr::AO__scoped_atomic_exchange_n:
+      // void _Atomic_lock_and_exchange(volatile void *_Obj,
+      //                                const void *_Desired, void *_Dest,
+      //                                int _Offset, size_t _Size);
+      LibCallName = "_Atomic_lock_and_exchange";
+      Args.add(RValue::get(Val1.emitRawPointer(*this)),
+               getContext().VoidPtrTy);
+      Args.add(RValue::get(Dest.emitRawPointer(*this)),
+               getContext().VoidPtrTy);
+      break;
+
+    case AtomicExpr::AO__c11_atomic_compare_exchange_weak:
+    case AtomicExpr::AO__c11_atomic_compare_exchange_strong:
+    case AtomicExpr::AO__atomic_compare_exchange:
+    case AtomicExpr::AO__atomic_compare_exchange_n:
+    case AtomicExpr::AO__scoped_atomic_compare_exchange:
+    case AtomicExpr::AO__scoped_atomic_compare_exchange_n:
+      // _Bool _Atomic_lock_and_compare_exchange_strong(
+      //     volatile void *_Obj, void *_Expected, const void *_Desired,
+      //     int _Offset, size_t _Size);
+      LibCallName = "_Atomic_lock_and_compare_exchange_strong";
+      RetTy = getContext().BoolTy;
+      Args.add(RValue::get(Val1.emitRawPointer(*this)),
+               getContext().VoidPtrTy);
+      Args.add(RValue::get(Val2.emitRawPointer(*this)),
+               getContext().VoidPtrTy);
+      break;
+
+    default: {
+      // Scalar RMW operations on locked MSVC atomics (e.g. _Atomic(__int128)
+      // or _Atomic(_BitInt(24))): acquire the embedded spinlock, perform the
+      // operation on the payload field, and release the spinlock.
+      CallArgList LockArgs;
+      LockArgs.add(RValue::get(Ptr.emitRawPointer(*this)),
+                   getContext().VoidPtrTy);
+      emitAtomicLibcall(*this, "_Atomic_lock_acquire", getContext().VoidTy,
+                        LockArgs);
+
+      Address ValAddr = Builder.CreateStructGEP(
+          Ptr, CGM.getTypes().getAtomicValueFieldIndex(AT));
+      LValue ValLV = MakeAddrLValue(ValAddr, MemTy);
+      llvm::Value *OldVal = EmitLoadOfScalar(ValLV, E->getExprLoc());
+      llvm::Value *OpVal =
+          EmitLoadOfScalar(MakeAddrLValue(Val1, MemTy), E->getExprLoc());
+      llvm::Value *NewVal = nullptr;
+      bool ReturnNew = false;
+      switch (E->getOp()) {
+      case AtomicExpr::AO__atomic_add_fetch:
+      case AtomicExpr::AO__scoped_atomic_add_fetch:
+        ReturnNew = true;
+        [[fallthrough]];
+      case AtomicExpr::AO__c11_atomic_fetch_add:
+      case AtomicExpr::AO__atomic_fetch_add:
+      case AtomicExpr::AO__scoped_atomic_fetch_add:
+        NewVal = MemTy->isFloatingType() ? Builder.CreateFAdd(OldVal, OpVal)
+                                         : Builder.CreateAdd(OldVal, OpVal);
+        break;
+      case AtomicExpr::AO__atomic_sub_fetch:
+      case AtomicExpr::AO__scoped_atomic_sub_fetch:
+        ReturnNew = true;
+        [[fallthrough]];
+      case AtomicExpr::AO__c11_atomic_fetch_sub:
+      case AtomicExpr::AO__atomic_fetch_sub:
+      case AtomicExpr::AO__scoped_atomic_fetch_sub:
+        NewVal = MemTy->isFloatingType() ? Builder.CreateFSub(OldVal, OpVal)
+                                         : Builder.CreateSub(OldVal, OpVal);
+        break;
+      case AtomicExpr::AO__atomic_and_fetch:
+      case AtomicExpr::AO__scoped_atomic_and_fetch:
+        ReturnNew = true;
+        [[fallthrough]];
+      case AtomicExpr::AO__c11_atomic_fetch_and:
+      case AtomicExpr::AO__atomic_fetch_and:
+      case AtomicExpr::AO__scoped_atomic_fetch_and:
+        NewVal = Builder.CreateAnd(OldVal, OpVal);
+        break;
+      case AtomicExpr::AO__atomic_or_fetch:
+      case AtomicExpr::AO__scoped_atomic_or_fetch:
+        ReturnNew = true;
+        [[fallthrough]];
+      case AtomicExpr::AO__c11_atomic_fetch_or:
+      case AtomicExpr::AO__atomic_fetch_or:
+      case AtomicExpr::AO__scoped_atomic_fetch_or:
+        NewVal = Builder.CreateOr(OldVal, OpVal);
+        break;
+      case AtomicExpr::AO__atomic_xor_fetch:
+      case AtomicExpr::AO__scoped_atomic_xor_fetch:
+        ReturnNew = true;
+        [[fallthrough]];
+      case AtomicExpr::AO__c11_atomic_fetch_xor:
+      case AtomicExpr::AO__atomic_fetch_xor:
+      case AtomicExpr::AO__scoped_atomic_fetch_xor:
+        NewVal = Builder.CreateXor(OldVal, OpVal);
+        break;
+      case AtomicExpr::AO__atomic_nand_fetch:
+      case AtomicExpr::AO__scoped_atomic_nand_fetch:
+        ReturnNew = true;
+        [[fallthrough]];
+      case AtomicExpr::AO__c11_atomic_fetch_nand:
+      case AtomicExpr::AO__atomic_fetch_nand:
+      case AtomicExpr::AO__scoped_atomic_fetch_nand:
+        NewVal = Builder.CreateNot(Builder.CreateAnd(OldVal, OpVal));
+        break;
+      case AtomicExpr::AO__atomic_min_fetch:
+      case AtomicExpr::AO__scoped_atomic_min_fetch:
+        ReturnNew = true;
+        [[fallthrough]];
+      case AtomicExpr::AO__c11_atomic_fetch_min:
+      case AtomicExpr::AO__atomic_fetch_min:
+      case AtomicExpr::AO__scoped_atomic_fetch_min: {
+        llvm::Value *Cmp =
+            MemTy->isFloatingType()
+                ? Builder.CreateFCmpOLT(OldVal, OpVal)
+                : (MemTy->isSignedIntegerType()
+                       ? Builder.CreateICmpSLT(OldVal, OpVal)
+                       : Builder.CreateICmpULT(OldVal, OpVal));
+        NewVal = Builder.CreateSelect(Cmp, OldVal, OpVal);
+        break;
+      }
+      case AtomicExpr::AO__atomic_max_fetch:
+      case AtomicExpr::AO__scoped_atomic_max_fetch:
+        ReturnNew = true;
+        [[fallthrough]];
+      case AtomicExpr::AO__c11_atomic_fetch_max:
+      case AtomicExpr::AO__atomic_fetch_max:
+      case AtomicExpr::AO__scoped_atomic_fetch_max: {
+        llvm::Value *Cmp =
+            MemTy->isFloatingType()
+                ? Builder.CreateFCmpOGT(OldVal, OpVal)
+                : (MemTy->isSignedIntegerType()
+                       ? Builder.CreateICmpSGT(OldVal, OpVal)
+                       : Builder.CreateICmpUGT(OldVal, OpVal));
+        NewVal = Builder.CreateSelect(Cmp, OldVal, OpVal);
+        break;
+      }
+      default:
+        llvm_unreachable("Unsupported atomic op on MSVC locked atomic type");
+      }
+
+      EmitStoreOfScalar(NewVal, ValLV);
+      CallArgList UnlockArgs;
+      UnlockArgs.add(RValue::get(Ptr.emitRawPointer(*this)),
+                     getContext().VoidPtrTy);
+      emitAtomicLibcall(*this, "_Atomic_lock_release", getContext().VoidTy,
+                        UnlockArgs);
+      return RValue::get(ReturnNew ? NewVal : OldVal);
+    }
+    }
+
+    Args.add(RValue::get(OffsetVal), getContext().IntTy);
+    Args.add(RValue::get(ValSizeVal), getContext().getSizeType());
+
+    RValue Res = emitAtomicLibcall(*this, LibCallName, RetTy, Args);
+    if (E->isCmpXChg())
+      return Res;
+    if (RValTy->isVoidType())
+      return RValue::get(nullptr);
+    return convertTempToRValue(Dest.withElementType(ConvertTypeForMem(RValTy)),
+                               RValTy, E->getExprLoc());
   }
 
   bool PowerOf2Size = (Size & (Size - 1)) == 0;
@@ -1546,7 +1786,7 @@ RValue AtomicInfo::convertAtomicTempToRValue(Address addr,
 
     // Drill into the padding structure if we have one.
     if (hasPadding())
-      addr = CGF.Builder.CreateStructGEP(addr, 0);
+      addr = CGF.Builder.CreateStructGEP(addr, getValueFieldIndex());
 
     // Otherwise, just convert the temporary to an r-value using the
     // normal conversion routine.
@@ -1616,6 +1856,21 @@ RValue AtomicInfo::ConvertToValueOrAtomic(llvm::Value *Val,
 
 void AtomicInfo::EmitAtomicLoadLibcall(llvm::Value *AddForLoaded,
                                        llvm::AtomicOrdering AO, bool) {
+  if (isMSVCLockedAtomic()) {
+    // void _Atomic_lock_and_load(volatile void *_Obj, void *_Dest,
+    //                            int _Offset, size_t _Size);
+    CallArgList Args;
+    Args.add(RValue::get(getAtomicPointer()), CGF.getContext().VoidPtrTy);
+    Args.add(RValue::get(AddForLoaded), CGF.getContext().VoidPtrTy);
+    Args.add(RValue::get(llvm::ConstantInt::get(
+                 CGF.IntTy, getMSVCLockedPayloadOffset().getQuantity())),
+             CGF.getContext().IntTy);
+    Args.add(RValue::get(getValueSizeValue()), CGF.getContext().getSizeType());
+    emitAtomicLibcall(CGF, "_Atomic_lock_and_load", CGF.getContext().VoidTy,
+                      Args);
+    return;
+  }
+
   // void __atomic_load(size_t size, void *mem, void *return, int order);
   CallArgList Args;
   Args.add(RValue::get(getAtomicSizeValue()), CGF.getContext().getSizeType());
@@ -1679,13 +1934,21 @@ RValue AtomicInfo::EmitAtomicLoad(AggValueSlot ResultSlot, SourceLocation Loc,
   // Check whether we should use a library call.
   if (shouldUseLibcall()) {
     Address TempAddr = Address::invalid();
+    llvm::Value *LoadDestPtr = nullptr;
     if (LVal.isSimple() && !ResultSlot.isIgnored()) {
       assert(getEvaluationKind() == TEK_Aggregate);
       TempAddr = ResultSlot.getAddress();
-    } else
+      LoadDestPtr = TempAddr.emitRawPointer(CGF);
+    } else {
       TempAddr = CreateTempAlloca();
+      LoadDestPtr =
+          isMSVCLockedAtomic()
+              ? CGF.Builder.CreateStructGEP(TempAddr, getValueFieldIndex())
+                    .emitRawPointer(CGF)
+              : TempAddr.emitRawPointer(CGF);
+    }
 
-    EmitAtomicLoadLibcall(TempAddr.emitRawPointer(CGF), AO, IsVolatile);
+    EmitAtomicLoadLibcall(LoadDestPtr, AO, IsVolatile);
 
     // Okay, turn that back into the original value or whole atomic (for
     // non-simple lvalues) type.
@@ -1817,6 +2080,24 @@ AtomicInfo::EmitAtomicCompareExchangeLibcall(llvm::Value *ExpectedAddr,
                                              llvm::Value *DesiredAddr,
                                              llvm::AtomicOrdering Success,
                                              llvm::AtomicOrdering Failure) {
+  if (isMSVCLockedAtomic()) {
+    // _Bool _Atomic_lock_and_compare_exchange_strong(
+    //     volatile void *_Obj, void *_Expected, const void *_Desired,
+    //     int _Offset, size_t _Size);
+    CallArgList Args;
+    Args.add(RValue::get(getAtomicPointer()), CGF.getContext().VoidPtrTy);
+    Args.add(RValue::get(ExpectedAddr), CGF.getContext().VoidPtrTy);
+    Args.add(RValue::get(DesiredAddr), CGF.getContext().VoidPtrTy);
+    Args.add(RValue::get(llvm::ConstantInt::get(
+                 CGF.IntTy, getMSVCLockedPayloadOffset().getQuantity())),
+             CGF.getContext().IntTy);
+    Args.add(RValue::get(getValueSizeValue()), CGF.getContext().getSizeType());
+    auto SuccessFailureRVal =
+        emitAtomicLibcall(CGF, "_Atomic_lock_and_compare_exchange_strong",
+                          CGF.getContext().BoolTy, Args);
+    return SuccessFailureRVal.getScalarVal();
+  }
+
   // bool __atomic_compare_exchange(size_t size, void *obj, void *expected,
   // void *desired, int success, int failure);
   CallArgList Args;
@@ -1843,8 +2124,17 @@ std::pair<RValue, llvm::Value *> AtomicInfo::EmitAtomicCompareExchange(
   if (shouldUseLibcall()) {
     // Produce a source address.
     Address ExpectedAddr = materializeRValue(Expected);
-    llvm::Value *ExpectedPtr = ExpectedAddr.emitRawPointer(CGF);
-    llvm::Value *DesiredPtr = materializeRValue(Desired).emitRawPointer(CGF);
+    Address DesiredAddr = materializeRValue(Desired);
+    llvm::Value *ExpectedPtr =
+        isMSVCLockedAtomic()
+            ? CGF.Builder.CreateStructGEP(ExpectedAddr, getValueFieldIndex())
+                  .emitRawPointer(CGF)
+            : ExpectedAddr.emitRawPointer(CGF);
+    llvm::Value *DesiredPtr =
+        isMSVCLockedAtomic()
+            ? CGF.Builder.CreateStructGEP(DesiredAddr, getValueFieldIndex())
+                  .emitRawPointer(CGF)
+            : DesiredAddr.emitRawPointer(CGF);
     auto *Res = EmitAtomicCompareExchangeLibcall(ExpectedPtr, DesiredPtr,
                                                  Success, Failure);
     return std::make_pair(
@@ -1928,7 +2218,12 @@ void AtomicInfo::EmitAtomicUpdateLibcall(
 
   Address ExpectedAddr = CreateTempAlloca();
 
-  EmitAtomicLoadLibcall(ExpectedAddr.emitRawPointer(CGF), AO, IsVolatile);
+  llvm::Value *ExpectedLoadPtr =
+      isMSVCLockedAtomic()
+          ? CGF.Builder.CreateStructGEP(ExpectedAddr, getValueFieldIndex())
+                .emitRawPointer(CGF)
+          : ExpectedAddr.emitRawPointer(CGF);
+  EmitAtomicLoadLibcall(ExpectedLoadPtr, AO, IsVolatile);
   auto *ContBB = CGF.createBasicBlock("atomic_cont");
   auto *ExitBB = CGF.createBasicBlock("atomic_exit");
   CGF.EmitBlock(ContBB);
@@ -1942,8 +2237,16 @@ void AtomicInfo::EmitAtomicUpdateLibcall(
                                            AggValueSlot::ignored(),
                                            SourceLocation(), /*AsValue=*/false);
   EmitAtomicUpdateValue(CGF, *this, OldRVal, UpdateOp, DesiredAddr);
-  llvm::Value *ExpectedPtr = ExpectedAddr.emitRawPointer(CGF);
-  llvm::Value *DesiredPtr = DesiredAddr.emitRawPointer(CGF);
+  llvm::Value *ExpectedPtr =
+      isMSVCLockedAtomic()
+          ? CGF.Builder.CreateStructGEP(ExpectedAddr, getValueFieldIndex())
+                .emitRawPointer(CGF)
+          : ExpectedAddr.emitRawPointer(CGF);
+  llvm::Value *DesiredPtr =
+      isMSVCLockedAtomic()
+          ? CGF.Builder.CreateStructGEP(DesiredAddr, getValueFieldIndex())
+                .emitRawPointer(CGF)
+          : DesiredAddr.emitRawPointer(CGF);
   auto *Res =
       EmitAtomicCompareExchangeLibcall(ExpectedPtr, DesiredPtr, AO, Failure);
   CGF.Builder.CreateCondBr(Res, ExitBB, ContBB);
@@ -2127,6 +2430,27 @@ void CodeGenFunction::EmitAtomicStore(RValue rvalue, LValue dest,
     if (atomics.shouldUseLibcall()) {
       // Produce a source address.
       Address srcAddr = atomics.materializeRValue(rvalue);
+
+      if (atomics.isMSVCLockedAtomic()) {
+        // void _Atomic_lock_and_store(volatile void *_Obj,
+        //                             const void *_Desired, int _Offset,
+        //                             size_t _Size);
+        Address valAddr =
+            Builder.CreateStructGEP(srcAddr, atomics.getValueFieldIndex());
+        CallArgList args;
+        args.add(RValue::get(atomics.getAtomicPointer()),
+                 getContext().VoidPtrTy);
+        args.add(RValue::get(valAddr.emitRawPointer(*this)),
+                 getContext().VoidPtrTy);
+        args.add(RValue::get(llvm::ConstantInt::get(
+                     IntTy, atomics.getMSVCLockedPayloadOffset().getQuantity())),
+                 getContext().IntTy);
+        args.add(RValue::get(atomics.getValueSizeValue()),
+                 getContext().getSizeType());
+        emitAtomicLibcall(*this, "_Atomic_lock_and_store",
+                          getContext().VoidTy, args);
+        return;
+      }
 
       // void __atomic_store(size_t size, void *mem, void *val, int order)
       CallArgList args;
