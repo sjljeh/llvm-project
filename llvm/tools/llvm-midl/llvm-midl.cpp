@@ -1,0 +1,581 @@
+//===- llvm-midl.cpp - Microsoft-compatible MIDL Compiler -------*- C++ -*-===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+#include "MIDLAST.h"
+
+#include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/Object/WinMD.h"
+#include "llvm/Option/Arg.h"
+#include "llvm/Option/ArgList.h"
+#include "llvm/Option/OptTable.h"
+#include "llvm/Option/Option.h"
+#include "llvm/Support/Allocator.h"
+#include "llvm/Support/CommandLine.h"
+#include "llvm/Support/Driver.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Path.h"
+#include "llvm/Support/Process.h"
+#include "llvm/Support/Program.h"
+#include "llvm/Support/StringSaver.h"
+#include "llvm/Support/WithColor.h"
+#include "llvm/Support/raw_ostream.h"
+
+#include <cstdlib>
+#include <optional>
+#include <string>
+#include <vector>
+
+using namespace llvm;
+using namespace llvm::opt;
+using namespace llvm::midl;
+
+namespace {
+
+enum ID {
+  OPT_INVALID = 0,
+#define OPTION(...) LLVM_MAKE_OPT_ID(__VA_ARGS__),
+#include "Opts.inc"
+#undef OPTION
+};
+
+#define OPTTABLE_CODE
+#include "Opts.inc"
+
+class MidlOptTable : public opt::OptTable {
+public:
+  MidlOptTable() : OptTable(optionTables(), /*IgnoreCase=*/false) {}
+};
+
+[[noreturn]] static void reportError(const Twine &Msg) {
+  WithColor::error(errs(), "llvm-midl") << Msg << '\n';
+  exit(1);
+}
+
+static void reportWarning(const MidlOptions &Opts, const Twine &Msg) {
+  if (Opts.NoWarn || Opts.WarnLevel == 0)
+    return;
+  if (Opts.WarnAsError)
+    reportError(Msg);
+  WithColor::warning(errs(), "llvm-midl") << Msg << '\n';
+}
+
+static bool isNullDevice(StringRef Path) {
+  StringRef Trim = Path.trim();
+  return Trim.equals_insensitive("NUL") || Trim.equals_insensitive("NUL:") ||
+         Trim == "/dev/null";
+}
+
+static std::string resolveOutputPath(StringRef OutDir, StringRef ExplicitPath,
+                                     StringRef DefaultName) {
+  if (!ExplicitPath.empty()) {
+    if (isNullDevice(ExplicitPath))
+      return "";
+    if (OutDir.empty() || sys::path::is_absolute(ExplicitPath) ||
+        ExplicitPath.contains('/') || ExplicitPath.contains('\\'))
+      return ExplicitPath.str();
+    SmallString<256> P(OutDir);
+    sys::path::append(P, ExplicitPath);
+    return std::string(P.str());
+  }
+  if (OutDir.empty())
+    return DefaultName.str();
+  SmallString<256> P(OutDir);
+  sys::path::append(P, DefaultName);
+  return std::string(P.str());
+}
+
+static void writeOutputBytes(StringRef Path, ArrayRef<uint8_t> Bytes) {
+  if (Path.empty())
+    return;
+  StringRef Parent = sys::path::parent_path(Path);
+  if (!Parent.empty()) {
+    if (std::error_code EC = sys::fs::create_directories(Parent))
+      reportError("cannot create directory '" + Parent + "': " + EC.message());
+  }
+  std::error_code EC;
+  raw_fd_ostream OS(Path, EC, sys::fs::OF_None);
+  if (EC)
+    reportError(Path + ": " + EC.message());
+  OS.write(reinterpret_cast<const char *>(Bytes.data()), Bytes.size());
+  OS.flush();
+  if (OS.has_error()) {
+    std::error_code WEC = OS.error();
+    OS.clear_error();
+    reportError(Path + ": " + WEC.message());
+  }
+}
+
+static void writeOutputText(StringRef Path, StringRef Text) {
+  writeOutputBytes(Path, arrayRefFromStringRef(Text));
+}
+
+static Expected<std::string> preprocessInput(const MidlOptions &Opts,
+                                             const ToolContext &TC) {
+  auto readRawFile = [&]() -> Expected<std::string> {
+    auto Buf = MemoryBuffer::getFile(Opts.InputFile);
+    if (!Buf)
+      return createStringError(Buf.getError(),
+                               "cannot open input file '" + Opts.InputFile +
+                                   "'");
+    return (*Buf)->getBuffer().str();
+  };
+
+  if (Opts.NoCpp)
+    return readRawFile();
+
+  // Locate C preprocessor executable.
+  std::string PreprocExe;
+  bool IsClStyle = false;
+  if (!Opts.CppCmd.empty()) {
+    if (sys::fs::exists(Opts.CppCmd)) {
+      PreprocExe = Opts.CppCmd;
+    } else if (auto Found = sys::findProgramByName(Opts.CppCmd)) {
+      PreprocExe = *Found;
+    } else {
+      return createStringError(inconvertibleErrorCode(),
+                               "preprocessor '" + Opts.CppCmd + "' not found");
+    }
+    StringRef Base = sys::path::stem(PreprocExe);
+    IsClStyle = Base.equals_insensitive("cl") ||
+                Base.equals_insensitive("clang-cl");
+  } else {
+    // Search sibling bin directory first, then PATH.
+    SmallVector<std::string, 2> SearchPaths;
+    if (TC.Path && *TC.Path) {
+      StringRef Dir = sys::path::parent_path(TC.Path);
+      if (!Dir.empty())
+        SearchPaths.push_back(Dir.str());
+    }
+    SmallVector<StringRef, 2> SearchRefs(SearchPaths.begin(),
+                                         SearchPaths.end());
+
+    const char *Candidates[] = {"clang-cl", "clang", "cl"};
+    for (const char *Cand : Candidates) {
+      if (!SearchRefs.empty()) {
+        if (auto Found = sys::findProgramByName(Cand, SearchRefs)) {
+          PreprocExe = *Found;
+          IsClStyle = StringRef(Cand) != "clang";
+          break;
+        }
+      }
+      if (auto Found = sys::findProgramByName(Cand)) {
+        PreprocExe = *Found;
+        IsClStyle = StringRef(Cand) != "clang";
+        break;
+      }
+    }
+  }
+
+  if (PreprocExe.empty()) {
+    // No external C preprocessor found; read raw IDL directly.
+    return readRawFile();
+  }
+
+  SmallString<256> TempPPPath;
+  int TempFD = -1;
+  if (std::error_code EC =
+          sys::fs::createTemporaryFile("llvm-midl-pp", "idl", TempFD, TempPPPath))
+    return createStringError(EC, "failed to create temporary preprocessor file");
+  sys::Process::SafelyCloseFileDescriptor(TempFD);
+
+  std::vector<std::string> ArgStorage;
+  ArgStorage.push_back(PreprocExe);
+  if (IsClStyle) {
+    ArgStorage.push_back("/E");
+    ArgStorage.push_back("/nologo");
+    ArgStorage.push_back("/D__midl=801");
+    ArgStorage.push_back("/DMIDL_PASS");
+    if (Opts.WinRT)
+      ArgStorage.push_back("/D__midlrt");
+    for (const auto &Dir : Opts.IncludeDirs)
+      ArgStorage.push_back("/I" + Dir);
+    for (const auto &Def : Opts.Defines)
+      ArgStorage.push_back("/D" + Def);
+    for (const auto &Undef : Opts.Undefs)
+      ArgStorage.push_back("/U" + Undef);
+  } else {
+    ArgStorage.push_back("-E");
+    ArgStorage.push_back("-x");
+    ArgStorage.push_back("c");
+    ArgStorage.push_back("-D__midl=801");
+    ArgStorage.push_back("-DMIDL_PASS");
+    if (Opts.WinRT)
+      ArgStorage.push_back("-D__midlrt");
+    for (const auto &Dir : Opts.IncludeDirs)
+      ArgStorage.push_back("-I" + Dir);
+    for (const auto &Def : Opts.Defines)
+      ArgStorage.push_back("-D" + Def);
+    for (const auto &Undef : Opts.Undefs)
+      ArgStorage.push_back("-U" + Undef);
+  }
+
+  if (!Opts.CppOpt.empty()) {
+    SmallVector<StringRef, 8> Extra;
+    StringRef(Opts.CppOpt).split(Extra, ' ', -1, false);
+    for (StringRef Tok : Extra)
+      ArgStorage.push_back(Tok.str());
+  }
+  ArgStorage.push_back(Opts.InputFile);
+
+  SmallVector<StringRef, 32> ExecArgs;
+  for (const auto &A : ArgStorage)
+    ExecArgs.push_back(A);
+
+  std::optional<StringRef> Redirects[] = {std::nullopt, StringRef(TempPPPath),
+                                          std::nullopt};
+  std::string ErrMsg;
+  int Ret = sys::ExecuteAndWait(PreprocExe, ExecArgs, std::nullopt, Redirects,
+                                0, 0, &ErrMsg);
+
+  auto PPBuf = MemoryBuffer::getFile(TempPPPath);
+  if (!Opts.SavePP)
+    sys::fs::remove(TempPPPath);
+
+  if (Ret != 0)
+    return createStringError(
+        inconvertibleErrorCode(),
+        "C preprocessor failed (exit " + std::to_string(Ret) + ")" +
+            (ErrMsg.empty() ? "" : ": " + ErrMsg));
+  if (!PPBuf)
+    return createStringError(PPBuf.getError(),
+                             "failed to read preprocessed output");
+
+  return (*PPBuf)->getBuffer().str();
+}
+
+static void loadWinMDReferences(const MidlOptions &Opts, MIDLUnit &Unit) {
+  for (const auto &RefPath : Opts.References) {
+    std::string Resolved = RefPath;
+    if (!sys::fs::exists(Resolved)) {
+      for (const auto &Dir : Opts.MetadataDirs) {
+        SmallString<256> Cand(Dir);
+        sys::path::append(Cand, RefPath);
+        if (sys::fs::exists(Cand)) {
+          Resolved = std::string(Cand.str());
+          break;
+        }
+      }
+    }
+    auto Buf = MemoryBuffer::getFile(Resolved);
+    if (!Buf)
+      reportError("cannot open reference WinMD '" + RefPath + "': " +
+                  Buf.getError().message());
+    auto Bytes = arrayRefFromStringRef((*Buf)->getBuffer());
+    auto ParsedOrErr = object::winmd::parseWinMD(Bytes);
+    if (!ParsedOrErr)
+      reportError("invalid reference WinMD '" + RefPath +
+                  "': " + toString(ParsedOrErr.takeError()));
+    for (const auto &TD : ParsedOrErr->Tables.TypeDefs) {
+      StringRef NS = ParsedOrErr->getString(TD.TypeNamespace);
+      StringRef Name = ParsedOrErr->getString(TD.TypeName);
+      if (Name == "<Module>")
+        continue;
+      Unit.ReferencedWinMDTypes.push_back(
+          NS.empty() ? Name.str() : (NS + "." + Name).str());
+    }
+  }
+}
+
+static std::string determineWinMDAssemblyName(const MIDLUnit &Unit,
+                                              StringRef DefaultStem,
+                                              StringRef ExplicitWinMD) {
+  if (!ExplicitWinMD.empty() && !isNullDevice(ExplicitWinMD))
+    return sys::path::stem(ExplicitWinMD).str();
+
+  // Derive from the first namespace declared in the IDL (matches midlrt.exe).
+  for (const auto &RC : Unit.RuntimeClasses)
+    if (!RC.Namespace.empty())
+      return RC.Namespace;
+  for (const auto &I : Unit.Interfaces)
+    if (!I.Namespace.empty())
+      return I.Namespace;
+  for (const auto &S : Unit.Structs)
+    if (!S.Namespace.empty())
+      return S.Namespace;
+  for (const auto &E : Unit.Enums)
+    if (!E.Namespace.empty())
+      return E.Namespace;
+  return DefaultStem.str();
+}
+
+} // namespace
+
+int llvm_midl_main(int Argc, char **Argv, const ToolContext &TC) {
+  // Expand @response files (Windows quoting rules).
+  BumpPtrAllocator Alloc;
+  StringSaver Saver(Alloc);
+  SmallVector<const char *, 64> ExpandedArgs;
+  for (int I = 1; I < Argc; ++I)
+    ExpandedArgs.push_back(Argv[I]);
+  if (!cl::ExpandResponseFiles(Saver, cl::TokenizeWindowsCommandLine,
+                               ExpandedArgs))
+    reportError("failed to expand response file");
+
+  MidlOptTable Table;
+  unsigned MissingArgIndex = 0, MissingArgCount = 0;
+  InputArgList Args =
+      Table.ParseArgs(ExpandedArgs, MissingArgIndex, MissingArgCount);
+
+  if (MissingArgCount)
+    reportError("missing argument to '" +
+                StringRef(Args.getArgString(MissingArgIndex)) + "'");
+
+  if (Args.hasArg(OPT_help)) {
+    Table.printHelp(outs(), "llvm-midl [options] <input.idl>",
+                    "Microsoft-compatible MIDL Compiler");
+    return 0;
+  }
+
+  if (Arg *A = Args.getLastArg(OPT_UNKNOWN))
+    reportError("unknown argument '" + A->getAsString(Args) + "'");
+
+  MidlOptions Opts;
+  Opts.NoLogo = Args.hasArg(OPT_nologo);
+  Opts.WarnAsError = Args.hasArg(OPT_warn_error);
+  Opts.NoWarn = Args.hasArg(OPT_no_warn);
+  if (Arg *A = Args.getLastArg(OPT_warn_level)) {
+    int Level = 1;
+    if (StringRef(A->getValue()).getAsInteger(10, Level) || Level < 0 ||
+        Level > 4)
+      reportError("invalid warning level '" + StringRef(A->getValue()) + "'");
+    Opts.WarnLevel = Level;
+  }
+
+  Opts.OutDir = Args.getLastArgValue(OPT_out_dir).str();
+  Opts.HeaderFile = Args.getLastArgValue(OPT_header).str();
+  Opts.IidFile = Args.getLastArgValue(OPT_iid).str();
+  Opts.ProxyFile = Args.getLastArgValue(OPT_proxy).str();
+  Opts.DllDataFile = Args.getLastArgValue(OPT_dlldata).str();
+  Opts.TlbFile = Args.getLastArgValue(OPT_tlb).str();
+  Opts.CStubFile = Args.getLastArgValue(OPT_cstub).str();
+  Opts.SStubFile = Args.getLastArgValue(OPT_sstub).str();
+  Opts.CStructOutFile = Args.getLastArgValue(OPT_cstruct_out).str();
+  Opts.WinMDFile = Args.getLastArgValue(OPT_winmd).str();
+  Opts.AcfFile = Args.getLastArgValue(OPT_acf).str();
+  Opts.DiagOutFile = Args.getLastArgValue(OPT_diag_out).str();
+
+  // Target environment
+  if (Args.hasArg(OPT_win32))
+    Opts.Env = TargetEnv::Win32;
+  if (Args.hasArg(OPT_x64))
+    Opts.Env = TargetEnv::X64;
+  if (Args.hasArg(OPT_arm32))
+    Opts.Env = TargetEnv::Arm32;
+  if (Args.hasArg(OPT_arm64))
+    Opts.Env = TargetEnv::Arm64;
+  if (Arg *A = Args.getLastArg(OPT_env)) {
+    StringRef E = A->getValue();
+    if (E.equals_insensitive("win32"))
+      Opts.Env = TargetEnv::Win32;
+    else if (E.equals_insensitive("x64") || E.equals_insensitive("amd64"))
+      Opts.Env = TargetEnv::X64;
+    else if (E.equals_insensitive("arm32") || E.equals_insensitive("arm"))
+      Opts.Env = TargetEnv::Arm32;
+    else if (E.equals_insensitive("arm64"))
+      Opts.Env = TargetEnv::Arm64;
+    else if (E.equals_insensitive("ia64"))
+      Opts.Env = TargetEnv::IA64;
+    else
+      reportError("unsupported /env value '" + E + "'");
+  }
+
+  if (Arg *A = Args.getLastArg(OPT_char_mode))
+    Opts.CharMode = A->getValue();
+  if (Arg *A = Args.getLastArg(OPT_protocol))
+    Opts.Protocol = A->getValue();
+  if (Arg *A = Args.getLastArg(OPT_target))
+    Opts.TargetSystem = A->getValue();
+  if (Arg *A = Args.getLastArg(OPT_pack_zp, OPT_align)) {
+    uint32_t Pack = 8;
+    if (StringRef(A->getValue()).getAsInteger(10, Pack))
+      reportError("invalid alignment/pack value '" + StringRef(A->getValue()) +
+                  "'");
+    Opts.PackAlign = Pack;
+  }
+
+  Opts.NoCpp = Args.hasArg(OPT_no_cpp);
+  Opts.NoDefInclude = Args.hasArg(OPT_no_def_idir);
+  Opts.SavePP = Args.hasArg(OPT_save_pp);
+  Opts.CppCmd = Args.getLastArgValue(OPT_cpp_cmd).str();
+  Opts.CppOpt = Args.getLastArgValue(OPT_cpp_opt).str();
+  Opts.IncludeDirs = Args.getAllArgValues(OPT_include_dir);
+  Opts.Defines = Args.getAllArgValues(OPT_define);
+  Opts.Undefs = Args.getAllArgValues(OPT_undef);
+
+  Opts.NoTlb = Args.hasArg(OPT_notlb);
+  Opts.DefineGuids = Args.hasArg(OPT_define_guids);
+  Opts.SyntaxCheckOnly = Args.hasArg(OPT_syntax_check);
+  if (Args.hasArg(OPT_no_robust))
+    Opts.Robust = false;
+  if (Args.hasArg(OPT_robust))
+    Opts.Robust = true;
+
+  if (Arg *A = Args.getLastArg(OPT_client)) {
+    StringRef V = A->getValue();
+    if (V.equals_insensitive("none"))
+      Opts.EmitClientStub = false;
+    else if (V.equals_insensitive("stub"))
+      Opts.EmitClientStub = true;
+    else
+      reportError("invalid /client value '" + V + "' (expected stub or none)");
+  }
+  if (Arg *A = Args.getLastArg(OPT_server)) {
+    StringRef V = A->getValue();
+    if (V.equals_insensitive("none"))
+      Opts.EmitServerStub = false;
+    else if (V.equals_insensitive("stub"))
+      Opts.EmitServerStub = true;
+    else
+      reportError("invalid /server value '" + V + "' (expected stub or none)");
+  }
+
+  Opts.WinRT = Args.hasArg(OPT_winrt);
+  Opts.NsPrefix = Args.hasArg(OPT_ns_prefix);
+  Opts.EnumClass = Args.hasArg(OPT_enum_class);
+  Opts.NoMidl = Args.hasArg(OPT_nomidl);
+  Opts.NoMD = Args.hasArg(OPT_nomd);
+  Opts.MetadataDirs = Args.getAllArgValues(OPT_metadata_dir);
+  Opts.References = Args.getAllArgValues(OPT_reference);
+
+  std::vector<std::string> Inputs = Args.getAllArgValues(OPT_INPUT);
+  if (Inputs.empty())
+    reportError("no input IDL file specified");
+  if (Inputs.size() > 1)
+    reportError("more than one input IDL file specified");
+  Opts.InputFile = Inputs[0];
+
+  // Step 1: Preprocess (or read directly if /no_cpp).
+  auto SourceOrErr = preprocessInput(Opts, TC);
+  if (!SourceOrErr)
+    reportError(toString(SourceOrErr.takeError()));
+
+  // Step 2: Parse IDL (+ WinRT MIDL 3.0 lowering if /winrt).
+  auto UnitOrErr = parseIDL(*SourceOrErr, Opts.InputFile, Opts);
+  if (!UnitOrErr)
+    reportError(toString(UnitOrErr.takeError()));
+  MIDLUnit Unit = std::move(*UnitOrErr);
+
+  // Step 3: Load referenced .winmd metadata if /reference was provided.
+  if (!Opts.References.empty())
+    loadWinMDReferences(Opts, Unit);
+
+  if (Opts.SyntaxCheckOnly)
+    return 0;
+
+  std::string Stem = sys::path::stem(Opts.InputFile).str();
+
+  // Step 4: Emit header (.h) and optional /cstruct_out.
+  std::string HeaderOut =
+      resolveOutputPath(Opts.OutDir, Opts.HeaderFile, Stem + ".h");
+  std::string HeaderBasename =
+      HeaderOut.empty() ? (Stem + ".h") : sys::path::filename(HeaderOut).str();
+  if (!HeaderOut.empty())
+    writeOutputText(HeaderOut, emitHeader(Unit, Opts, HeaderBasename));
+
+  if (!Opts.CStructOutFile.empty() && !isNullDevice(Opts.CStructOutFile)) {
+    std::string CStructOut =
+        resolveOutputPath(Opts.OutDir, Opts.CStructOutFile, "");
+    if (!CStructOut.empty())
+      writeOutputText(
+          CStructOut,
+          emitHeader(Unit, Opts, sys::path::filename(CStructOut).str()));
+  }
+
+  // Step 5: WinRT mode outputs (.winmd + optional classic stubs unless /nomidl).
+  if (Opts.WinRT) {
+    if (!Opts.NoMD) {
+      std::string AsmName =
+          determineWinMDAssemblyName(Unit, Stem, Opts.WinMDFile);
+      std::string WinMDOut =
+          resolveOutputPath(Opts.OutDir, Opts.WinMDFile, AsmName + ".winmd");
+      if (!WinMDOut.empty()) {
+        auto WinMDBytesOrErr = emitWinMD(Unit, Opts, AsmName);
+        if (!WinMDBytesOrErr)
+          reportError(toString(WinMDBytesOrErr.takeError()));
+        writeOutputBytes(WinMDOut, *WinMDBytesOrErr);
+      }
+    }
+
+    if (!Opts.NoMidl && Unit.hasObjectInterfaces()) {
+      std::string IidOut =
+          resolveOutputPath(Opts.OutDir, Opts.IidFile, Stem + "_i.c");
+      if (!IidOut.empty())
+        writeOutputText(IidOut, emitIIDFile(Unit, Opts));
+
+      std::string ProxyOut =
+          resolveOutputPath(Opts.OutDir, Opts.ProxyFile, Stem + "_p.c");
+      if (!ProxyOut.empty())
+        writeOutputText(ProxyOut,
+                        emitProxyFile(Unit, Opts, HeaderBasename, Stem));
+
+      std::string DllDataOut =
+          resolveOutputPath(Opts.OutDir, Opts.DllDataFile, "dlldata.c");
+      if (!DllDataOut.empty())
+        writeOutputText(DllDataOut, emitDllDataFile(Unit, Stem));
+    }
+    return 0;
+  }
+
+  // Step 6: Classic COM / RPC outputs.
+  bool HasCOM = Unit.hasObjectInterfaces() || !Unit.Libraries.empty();
+  bool HasRPC = Unit.hasRpcInterfaces();
+
+  if (HasCOM) {
+    std::string IidOut =
+        resolveOutputPath(Opts.OutDir, Opts.IidFile, Stem + "_i.c");
+    if (!IidOut.empty())
+      writeOutputText(IidOut, emitIIDFile(Unit, Opts));
+
+    std::string ProxyOut =
+        resolveOutputPath(Opts.OutDir, Opts.ProxyFile, Stem + "_p.c");
+    if (!ProxyOut.empty())
+      writeOutputText(ProxyOut,
+                      emitProxyFile(Unit, Opts, HeaderBasename, Stem));
+
+    std::string DllDataOut =
+        resolveOutputPath(Opts.OutDir, Opts.DllDataFile, "dlldata.c");
+    if (!DllDataOut.empty())
+      writeOutputText(DllDataOut, emitDllDataFile(Unit, Stem));
+
+    if (!Unit.Libraries.empty() && !Opts.NoTlb) {
+      std::string TlbOut =
+          resolveOutputPath(Opts.OutDir, Opts.TlbFile, Stem + ".tlb");
+      if (!TlbOut.empty()) {
+        auto TlbOrErr = emitTypeLib(Unit, Opts);
+        if (!TlbOrErr)
+          reportError(toString(TlbOrErr.takeError()));
+        writeOutputBytes(TlbOut, *TlbOrErr);
+      }
+    }
+  }
+
+  if (HasRPC) {
+    if (Opts.EmitClientStub) {
+      std::string CStubOut =
+          resolveOutputPath(Opts.OutDir, Opts.CStubFile, Stem + "_c.c");
+      if (!CStubOut.empty())
+        writeOutputText(CStubOut,
+                        emitRpcClientStub(Unit, Opts, HeaderBasename, Stem));
+    }
+    if (Opts.EmitServerStub) {
+      std::string SStubOut =
+          resolveOutputPath(Opts.OutDir, Opts.SStubFile, Stem + "_s.c");
+      if (!SStubOut.empty())
+        writeOutputText(SStubOut,
+                        emitRpcServerStub(Unit, Opts, HeaderBasename, Stem));
+    }
+  }
+
+  if (!HasCOM && !HasRPC)
+    reportWarning(Opts, "no interfaces or libraries found in input IDL");
+
+  return 0;
+}

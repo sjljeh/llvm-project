@@ -1,0 +1,47 @@
+# RUN: rm -rf %t && split-file %s %t
+
+# Test NUL suppression of individual outputs + @rsp response file.
+# RUN: llvm-midl @%t/flags.rsp /out %t/nul_test %t/simple.idl
+# RUN: %python -c "import os; print(os.path.exists(r'%t/nul_test/simple.h'), os.path.exists(r'%t/nul_test/simple_i.c'), os.path.exists(r'%t/nul_test/simple_p.c'), os.path.exists(r'%t/nul_test/dlldata.c'))" | FileCheck %s --check-prefix=NULCHK
+# NULCHK: True False False False
+
+# Test /syntax_check (/Zs) writes no output files.
+# RUN: llvm-midl /no_cpp /Zs /out %t/zs_test %t/simple.idl
+# RUN: %python -c "import os; print(os.path.exists(r'%t/zs_test/simple.h'))" | FileCheck %s --check-prefix=ZSCHK
+# ZSCHK: False
+
+# Test syntax error diagnostic.
+# RUN: not llvm-midl /no_cpp %t/broken.idl 2>&1 | FileCheck %s --check-prefix=ERR
+# ERR: error:
+
+# Test missing input error.
+# RUN: not llvm-midl /no_cpp 2>&1 | FileCheck %s --check-prefix=NOIN
+# NOIN: no input IDL file specified
+
+#--- flags.rsp
+/no_cpp
+/nologo
+/iid NUL
+/proxy NUL
+/dlldata NUL
+/notlb
+
+#--- simple.idl
+[
+    object,
+    uuid(aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee)
+]
+interface ISimple : IUnknown
+{
+    HRESULT DoWork([in] long x);
+};
+
+#--- broken.idl
+[
+    object,
+    uuid(aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee)
+]
+interface IBroken : IUnknown
+{
+    HRESULT Bad(
+};

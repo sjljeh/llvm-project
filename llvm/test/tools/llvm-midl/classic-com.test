@@ -1,0 +1,136 @@
+# RUN: rm -rf %t && split-file %s %t
+# RUN: llvm-midl /no_cpp /nologo /env x64 /out %t/x64 %t/com_full.idl
+# RUN: FileCheck %s --check-prefix=HDR --input-file=%t/x64/com_full.h
+# RUN: FileCheck %s --check-prefix=IID --input-file=%t/x64/com_full_i.c
+# RUN: FileCheck %s --check-prefix=PROXY --input-file=%t/x64/com_full_p.c
+# RUN: FileCheck %s --check-prefix=DLLDATA --input-file=%t/x64/dlldata.c
+# RUN: %python -c "import pathlib, struct; d=pathlib.Path(r'%t/x64/com_full.tlb').read_bytes(); m,v,g,lcid,l2,vf,tv,fl,nti=struct.unpack_from('<9I',d,0); print(hex(m),hex(v),vf&0xF,nti,b'MyTestLib' in d,b'IMyDual' in d)" | FileCheck %s --check-prefix=TLB64
+
+# RUN: llvm-midl /no_cpp /nologo /env win32 /define_guids /out %t/x86 %t/com_full.idl
+# RUN: FileCheck %s --check-prefix=DEFGUID --input-file=%t/x86/com_full.h
+# RUN: FileCheck %s --check-prefix=PROXY32 --input-file=%t/x86/com_full_p.c
+# RUN: %python -c "import pathlib, struct; d=pathlib.Path(r'%t/x86/com_full.tlb').read_bytes(); m,v,g,lcid,l2,vf,tv,fl,nti=struct.unpack_from('<9I',d,0); print(hex(m),vf&0xF)" | FileCheck %s --check-prefix=TLB32
+
+# HDR: #include "oaidl.h"
+# HDR: // Custom cpp_quote line
+# HDR: typedef enum MyColor
+# HDR: typedef struct MyPoint
+# HDR: typedef unsigned long MyHandle;
+# HDR: EXTERN_C const IID IID_IMyBasic;
+# HDR: MIDL_INTERFACE("11111111-2222-3333-4444-555555555555")
+# HDR: IMyBasic : public IUnknown
+# HDR: virtual HRESULT STDMETHODCALLTYPE Ping(
+# HDR: typedef struct IMyBasicVtbl
+# HDR: #define IMyBasic_Ping(This,val,result)
+# HDR: EXTERN_C const IID IID_IMyDual;
+# HDR: MIDL_INTERFACE("22222222-3333-4444-5555-666666666666")
+# HDR: IMyDual : public IDispatch
+# HDR: virtual HRESULT STDMETHODCALLTYPE get_Value(
+# HDR: virtual HRESULT STDMETHODCALLTYPE put_Value(
+# HDR: EXTERN_C const IID LIBID_MyTestLib;
+# HDR: EXTERN_C const IID DIID__IMyEvents;
+# HDR: EXTERN_C const CLSID CLSID_MyObj;
+# HDR: class DECLSPEC_UUID("55555555-6666-7777-8888-999999999999")
+# HDR: BSTR_UserSize
+
+# DEFGUID: EXTERN_C __declspec(selectany) const IID IID_IMyBasic = {0x11111111,0x2222,0x3333,{0x44,0x44,0x55,0x55,0x55,0x55,0x55,0x55}};
+
+# IID: MIDL_DEFINE_GUID(IID, IID_IMyBasic,0x11111111,0x2222,0x3333,0x44,0x44,0x55,0x55,0x55,0x55,0x55,0x55);
+# IID: MIDL_DEFINE_GUID(IID, IID_IMyDual,0x22222222,0x3333,0x4444,0x55,0x55,0x66,0x66,0x66,0x66,0x66,0x66);
+# IID: MIDL_DEFINE_GUID(IID, LIBID_MyTestLib,0x33333333,0x4444,0x5555,0x66,0x66,0x77,0x77,0x77,0x77,0x77,0x77);
+# IID: MIDL_DEFINE_GUID(IID, DIID__IMyEvents,0x44444444,0x5555,0x6666,0x77,0x77,0x88,0x88,0x88,0x88,0x88,0x88);
+# IID: MIDL_DEFINE_GUID(CLSID, CLSID_MyObj,0x55555555,0x6666,0x7777,0x88,0x88,0x99,0x99,0x99,0x99,0x99,0x99);
+
+# PROXY: #if defined(_M_AMD64)
+# PROXY: #define USE_STUBLESS_PROXY
+# PROXY: CINTERFACE_PROXY_VTABLE(7) _IMyBasicProxyVtbl
+# PROXY: CInterfaceStubVtbl _IMyBasicStubVtbl
+# PROXY: CINTERFACE_PROXY_VTABLE(11) _IMyDualProxyVtbl
+# PROXY: const ExtendedProxyFileInfo com_full_ProxyFileInfo
+
+# PROXY32: #if defined(_M_IX86)
+
+# DLLDATA: #define PROXY_DELEGATION
+# DLLDATA: EXTERN_PROXY_FILE( com_full )
+# DLLDATA: PROXYFILE_LIST_START
+# DLLDATA: REFERENCE_PROXY_FILE( com_full ),
+# DLLDATA: PROXYFILE_LIST_END
+# DLLDATA: DLLDATA_ROUTINES( aProxyFileList, GET_DLL_CLSID )
+
+# TLB64: 0x5446534d 0x10002 3 7 True True
+# TLB32: 0x5446534d 1
+
+#--- com_full.idl
+import "oaidl.idl";
+cpp_quote("// Custom cpp_quote line")
+
+typedef enum MyColor {
+    Color_Red = 0,
+    Color_Green = 1,
+    Color_Blue = 2
+} MyColor;
+
+typedef struct MyPoint {
+    long x;
+    long y;
+} MyPoint;
+
+typedef unsigned long MyHandle;
+
+[
+    object,
+    uuid(11111111-2222-3333-4444-555555555555),
+    pointer_default(unique)
+]
+interface IMyBasic : IUnknown
+{
+    HRESULT Ping([in] long val, [out, retval] long *result);
+    HRESULT GetName([out, string] LPWSTR *name);
+    HRESULT SetPoints([in] unsigned long count, [in, size_is(count)] const MyPoint *pts);
+    HRESULT GetColor([out] MyColor *color);
+};
+
+[
+    object,
+    uuid(22222222-3333-4444-5555-666666666666),
+    dual,
+    oleautomation,
+    pointer_default(unique)
+]
+interface IMyDual : IDispatch
+{
+    [id(1), propget] HRESULT Value([out, retval] long *pVal);
+    [id(1), propput] HRESULT Value([in] long newVal);
+    [id(2)] HRESULT Add([in] long a, [in] long b, [out, retval] long *sum);
+    [id(3)] HRESULT Greet([in] BSTR who, [out, retval] BSTR *greeting);
+};
+
+[
+    uuid(33333333-4444-5555-6666-777777777777),
+    version(1.0),
+    helpstring("MyTestLib 1.0 Type Library")
+]
+library MyTestLib
+{
+    importlib("stdole2.tlb");
+
+    [
+        uuid(44444444-5555-6666-7777-888888888888)
+    ]
+    dispinterface _IMyEvents
+    {
+        properties:
+        methods:
+            [id(1)] void OnChanged([in] long newVal);
+    };
+
+    [
+        uuid(55555555-6666-7777-8888-999999999999)
+    ]
+    coclass MyObj
+    {
+        [default] interface IMyDual;
+        interface IMyBasic;
+        [default, source] dispinterface _IMyEvents;
+    };
+};
