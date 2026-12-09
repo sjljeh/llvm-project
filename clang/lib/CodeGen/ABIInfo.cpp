@@ -64,12 +64,14 @@ bool ABIInfo::isZeroLengthBitfieldPermittedInHomogeneousAggregate() const {
 }
 
 bool ABIInfo::isHomogeneousAggregate(QualType Ty, const Type *&Base,
-                                     uint64_t &Members) const {
+                                     uint64_t &Members,
+                                     bool CheckSmallEnough) const {
   if (const ConstantArrayType *AT = getContext().getAsConstantArrayType(Ty)) {
     uint64_t NElements = AT->getZExtSize();
     if (NElements == 0)
       return false;
-    if (!isHomogeneousAggregate(AT->getElementType(), Base, Members))
+    if (!isHomogeneousAggregate(AT->getElementType(), Base, Members,
+                                CheckSmallEnough))
       return false;
     Members *= NElements;
   } else if (Ty->isConstantMatrixType() &&
@@ -79,7 +81,8 @@ bool ABIInfo::isHomogeneousAggregate(QualType Ty, const Type *&Base,
     uint64_t NElements = MT->getNumElementsFlattened();
     if (NElements == 0)
       return false;
-    if (!isHomogeneousAggregate(MT->getElementType(), Base, Members))
+    if (!isHomogeneousAggregate(MT->getElementType(), Base, Members,
+                                CheckSmallEnough))
       return false;
     Members *= NElements;
   } else if (const auto *RD = Ty->getAsRecordDecl()) {
@@ -100,7 +103,8 @@ bool ABIInfo::isHomogeneousAggregate(QualType Ty, const Type *&Base,
           continue;
 
         uint64_t FldMembers;
-        if (!isHomogeneousAggregate(I.getType(), Base, FldMembers))
+        if (!isHomogeneousAggregate(I.getType(), Base, FldMembers,
+                                    CheckSmallEnough))
           return false;
 
         Members += FldMembers;
@@ -124,7 +128,8 @@ bool ABIInfo::isHomogeneousAggregate(QualType Ty, const Type *&Base,
         continue;
 
       uint64_t FldMembers;
-      if (!isHomogeneousAggregate(FD->getType(), Base, FldMembers))
+      if (!isHomogeneousAggregate(FD->getType(), Base, FldMembers,
+                                  CheckSmallEnough))
         return false;
 
       Members = (RD->isUnion() ?
@@ -171,7 +176,8 @@ bool ABIInfo::isHomogeneousAggregate(QualType Ty, const Type *&Base,
         getContext().getTypeSize(Base) != getContext().getTypeSize(TyPtr))
       return false;
   }
-  return Members > 0 && isHomogeneousAggregateSmallEnough(Base, Members);
+  return Members > 0 &&
+         (!CheckSmallEnough || isHomogeneousAggregateSmallEnough(Base, Members));
 }
 
 bool ABIInfo::isPromotableIntegerTypeForABI(QualType Ty) const {
