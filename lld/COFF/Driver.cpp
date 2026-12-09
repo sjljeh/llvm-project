@@ -644,6 +644,8 @@ bool LinkerDriver::isDecorated(StringRef sym) {
 // specified by /defaultlib.
 void LinkerDriver::parseDirectives(InputFile *file) {
   StringRef s = file->getDirectives();
+  // MSVC lib.exe .exp files emit a UTF-8 BOM at the start of .drectve.
+  s.consume_front("\xEF\xBB\xBF");
   if (s.empty())
     return;
 
@@ -711,6 +713,15 @@ void LinkerDriver::parseDirectives(InputFile *file) {
         enqueuePath(*path, false,
                     isWholeArchivePath(*path) ? InputOpt::WholeArchive
                                               : InputOpt::DefaultLib);
+      break;
+    case OPT_dll:
+      ctx.config.dll = true;
+      ctx.config.manifestID = 2;
+      ctx.config.terminalServerAware = false;
+      break;
+    case OPT_out:
+      if (ctx.config.outputFile.empty())
+        ctx.config.outputFile = arg->getValue();
       break;
     case OPT_entry:
       if (!arg->getValue()[0])
@@ -2242,14 +2253,6 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
       config->pdbStrippedPath = arg->getValue();
   }
 
-  // Handle /noentry
-  if (args.hasArg(OPT_noentry)) {
-    if (args.hasArg(OPT_dll))
-      config->noEntry = true;
-    else
-      Err(ctx) << "/noentry must be specified with /dll";
-  }
-
   // Handle /dll
   if (args.hasArg(OPT_dll)) {
     config->dll = true;
@@ -3140,6 +3143,17 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
       !args.hasArg(OPT_fixed, OPT_fixed_no))
     config->relocatable = false;
 
+  // Handle /noentry (checked after reading input .drectve sections so /DLL
+  // from an .exp file satisfies the requirement).
+  if (args.hasArg(OPT_noentry)) {
+    if (config->dll)
+      config->noEntry = true;
+    else
+      Err(ctx) << "/noentry must be specified with /dll";
+  }
+  if (errorCount())
+    return;
+
   // Handle /entry and /dll
   ctx.forEachActiveSymtab([&](SymbolTable &symtab) {
     llvm::TimeTraceScope timeScope("Entry point");
@@ -3149,7 +3163,7 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
       StringRef entryName = symtab.mangle(arg->getValue());
       symtab.entry = addEntryRoot(symtab, entryName);
     } else if (!symtab.entry && !config->noEntry) {
-      if (args.hasArg(OPT_dll)) {
+      if (config->dll) {
         StringRef s = DllDefaultEntryPoint(config->machine, config->mingw);
         symtab.entry = addEntryRoot(symtab, s);
       } else if (config->driverWdm) {
@@ -3629,11 +3643,26 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // Windows specific -- when we are creating a .dll file, we also
   // need to create a .lib file. In MinGW mode, we only do that when the
   // -implib option is given explicitly, for compatibility with GNU ld.
-  if (config->dll || !ctx.symtab.exports.empty() ||
-      (ctx.config.machine == ARM64X && !ctx.hybridSymtab->exports.empty())) {
+  // When an input .exp object provides a literal .edata section without
+  // additional exports or an explicit /implib, do not overwrite the
+  // pre-existing import library with an empty one.
+  auto hasLiteralEdata = [&]() {
+    for (ObjFile *file : ctx.objFileInstances)
+      for (Chunk *c : file->getChunks())
+        if (auto *sc = dyn_cast<SectionChunk>(c))
+          if (sc->getSectionName() == ".edata" ||
+              sc->getSectionName().starts_with(".edata$"))
+            return true;
+    return false;
+  };
+  bool hasExports =
+      !ctx.symtab.exports.empty() ||
+      (ctx.config.machine == ARM64X && !ctx.hybridSymtab->exports.empty());
+  if (config->dll || hasExports) {
     llvm::TimeTraceScope timeScope("Create .lib exports");
     ctx.forEachActiveSymtab([](SymbolTable &symtab) { symtab.fixupExports(); });
-    if (!config->noimplib && (!config->mingw || !config->implib.empty()))
+    if (!config->noimplib && (!config->mingw || !config->implib.empty()) &&
+        (hasExports || !config->implib.empty() || !hasLiteralEdata()))
       createImportLibrary(/*asLib=*/false);
     ctx.forEachActiveSymtab(
         [](SymbolTable &symtab) { symtab.assignExportOrdinals(); });

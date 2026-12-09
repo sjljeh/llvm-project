@@ -1,0 +1,213 @@
+# Test companion .exp COFF export object generation and sequential short-import
+# Hint indices in llvm-lib /DEF:.
+
+# RUN: rm -rf %t.dir && split-file %s %t.dir && cd %t.dir
+
+# 1. X64 sample.def: LIBRARY + ordinals + NONAME + PRIVATE + DATA + CONSTANT +
+#    renaming + forwarder.
+# RUN: llvm-lib /machine:x64 /def:sample.def /out:sample.lib
+# RUN: test -e sample.exp
+# RUN: llvm-readobj --file-headers --sections --relocations --coff-directives sample.exp | FileCheck %s --check-prefix=X64-EXP
+# RUN: %python verify_lib_exp.py sample.lib sample.exp
+
+# X64-EXP:      Machine: IMAGE_FILE_MACHINE_AMD64 (0x8664)
+# X64-EXP-NEXT: SectionCount: 2
+# X64-EXP:      Name: .edata
+# X64-EXP:      RawDataSize: 0xEB
+# X64-EXP:      RelocationCount: 21
+# X64-EXP:      Characteristics [ (0x40000040)
+# X64-EXP-NEXT:   IMAGE_SCN_CNT_INITIALIZED_DATA (0x40)
+# X64-EXP-NEXT:   IMAGE_SCN_MEM_READ (0x40000000)
+# X64-EXP-NEXT: ]
+# X64-EXP:      Name: .drectve
+# X64-EXP:      Characteristics [ (0x200)
+# X64-EXP-NEXT:   IMAGE_SCN_LNK_INFO (0x200)
+# X64-EXP-NEXT: ]
+# X64-EXP:      Relocations [
+# X64-EXP-NEXT:   Section (1) .edata {
+# X64-EXP-NEXT:     0xC IMAGE_REL_AMD64_ADDR32NB szName
+# X64-EXP-NEXT:     0x1C IMAGE_REL_AMD64_ADDR32NB rgpv
+# X64-EXP-NEXT:     0x20 IMAGE_REL_AMD64_ADDR32NB rgszName
+# X64-EXP-NEXT:     0x24 IMAGE_REL_AMD64_ADDR32NB rgwOrd
+# X64-EXP-NEXT:     0x28 IMAGE_REL_AMD64_ADDR32NB OrdNamed
+# X64-EXP-NEXT:     0x2C IMAGE_REL_AMD64_ADDR32NB AlphaFunc
+# X64-EXP-NEXT:     0x30 IMAGE_REL_AMD64_ADDR32NB OrdOnly
+# X64-EXP-NEXT:     0x34 IMAGE_REL_AMD64_ADDR32NB ConstSym
+# X64-EXP-NEXT:     0x38 IMAGE_REL_AMD64_ADDR32NB FwdFunc
+# X64-EXP-NEXT:     0x3C IMAGE_REL_AMD64_ADDR32NB MiddleData
+# X64-EXP-NEXT:     0x40 IMAGE_REL_AMD64_ADDR32NB PrivateFunc
+# X64-EXP-NEXT:     0x44 IMAGE_REL_AMD64_ADDR32NB InternalTarget
+# X64-EXP-NEXT:     0x48 IMAGE_REL_AMD64_ADDR32NB ZebraFunc
+# X64-EXP-NEXT:     0x4C IMAGE_REL_AMD64_ADDR32NB $N00011
+# X64-EXP-NEXT:     0x50 IMAGE_REL_AMD64_ADDR32NB $N00013
+# X64-EXP-NEXT:     0x54 IMAGE_REL_AMD64_ADDR32NB $N00014
+# X64-EXP-NEXT:     0x58 IMAGE_REL_AMD64_ADDR32NB $N00015
+# X64-EXP-NEXT:     0x5C IMAGE_REL_AMD64_ADDR32NB $N00010
+# X64-EXP-NEXT:     0x60 IMAGE_REL_AMD64_ADDR32NB $N00016
+# X64-EXP-NEXT:     0x64 IMAGE_REL_AMD64_ADDR32NB $N00017
+# X64-EXP-NEXT:     0x68 IMAGE_REL_AMD64_ADDR32NB $N00018
+# X64-EXP-NEXT:   }
+# X64-EXP-NEXT: ]
+# X64-EXP:      Directive(s): /DLL /OUT:"SampleDll.dll"
+
+# 2. NAME "MyApp.exe" emits /OUT:"MyApp.exe" without /DLL in .drectve.
+# RUN: llvm-lib /machine:x64 /def:app.def /out:app.lib
+# RUN: llvm-readobj --file-headers --coff-directives app.exp | FileCheck %s --check-prefix=APP-EXP
+# APP-EXP:      SectionCount: 2
+# APP-EXP-NOT:  /DLL
+# APP-EXP:      Directive(s): /OUT:"MyApp.exe"
+
+# 3. No LIBRARY/NAME (even with /NAME:) emits no .drectve section.
+# RUN: llvm-lib /machine:x64 /def:nolib.def /name:CustomName.dll /out:nolib.lib
+# RUN: llvm-readobj --file-headers --sections nolib.exp | FileCheck %s --check-prefix=NOLIB-EXP
+# NOLIB-EXP:      SectionCount: 1
+# NOLIB-EXP:      Name: .edata
+# NOLIB-EXP-NOT:  Name: .drectve
+
+# 4. X86 .exp uses IMAGE_FILE_MACHINE_I386, IMAGE_FILE_32BIT_MACHINE,
+#    IMAGE_REL_I386_DIR32NB, and leading-underscore internal target symbols.
+# RUN: llvm-lib /machine:x86 /def:sample.def /out:sample_x86.lib
+# RUN: llvm-readobj --file-headers --relocations sample_x86.exp | FileCheck %s --check-prefix=X86-EXP
+# X86-EXP:      Machine: IMAGE_FILE_MACHINE_I386 (0x14C)
+# X86-EXP:      Characteristics [ (0x100)
+# X86-EXP-NEXT:   IMAGE_FILE_32BIT_MACHINE (0x100)
+# X86-EXP-NEXT: ]
+# X86-EXP:      0x44 IMAGE_REL_I386_DIR32NB _InternalTarget
+
+# 5. ARM64 .exp uses IMAGE_FILE_MACHINE_ARM64 and IMAGE_REL_ARM64_ADDR32NB.
+# RUN: llvm-lib /machine:arm64 /def:sample.def /out:sample_arm64.lib
+# RUN: llvm-readobj --file-headers --relocations sample_arm64.exp | FileCheck %s --check-prefix=ARM64-EXP
+# ARM64-EXP:      Machine: IMAGE_FILE_MACHINE_ARM64 (0xAA64)
+# ARM64-EXP:      0xC IMAGE_REL_ARM64_ADDR32NB szName
+
+# 6. ARM64EC with /defArm64Native: emits both <stem>.exp (ARM64EC) and
+#    <stem>.a64n.exp (native ARM64).
+# RUN: llvm-lib /machine:arm64ec /def:ec.def /defArm64Native:native.def /out:hybrid.lib
+# RUN: llvm-readobj --file-headers hybrid.exp | FileCheck %s --check-prefix=EC-EXP
+# RUN: llvm-readobj --file-headers hybrid.a64n.exp | FileCheck %s --check-prefix=NATIVE-EXP
+# EC-EXP:     Machine: IMAGE_FILE_MACHINE_ARM64EC (0xA641)
+# NATIVE-EXP: Machine: IMAGE_FILE_MACHINE_ARM64 (0xAA64)
+
+#--- sample.def
+LIBRARY "SampleDll.dll"
+EXPORTS
+    ZebraFunc
+    AlphaFunc
+    MiddleData DATA
+    OrdNamed @10
+    OrdOnly @12 NONAME
+    PrivateFunc PRIVATE
+    FwdFunc=other.TargetFunc
+    RenamedPub=InternalTarget
+    ConstSym CONSTANT
+
+#--- app.def
+NAME "MyApp.exe"
+EXPORTS
+    AppEntry
+
+#--- nolib.def
+EXPORTS
+    ExportOnly
+
+#--- ec.def
+LIBRARY "Hybrid.dll"
+EXPORTS
+    EcFunc
+
+#--- native.def
+EXPORTS
+    NativeFunc
+
+#--- verify_lib_exp.py
+import struct
+import sys
+
+lib_path, exp_path = sys.argv[1], sys.argv[2]
+
+# Parse AR archive short import members from sample.lib.
+with open(lib_path, "rb") as f:
+    data = f.read()
+
+assert data[:8] == b"!<arch>\n"
+pos = 8
+imports = {}
+while pos < len(data):
+    if pos % 2:
+        pos += 1
+    if pos + 60 > len(data):
+        break
+    hdr = data[pos : pos + 60]
+    size = int(hdr[48:58].decode("ascii").strip())
+    body = data[pos + 60 : pos + 60 + size]
+    pos += 60 + size
+    if len(body) >= 20:
+        sig1, sig2, ver, mach, ts, sz, ord_hint, type_info = struct.unpack(
+            "<HHHHIIHH", body[:20]
+        )
+        if sig1 == 0 and sig2 == 0xFFFF:
+            sym = body[20:].split(b"\x00", 1)[0].decode("ascii")
+            name_type = (type_info >> 2) & 0x7
+            imp_type = type_info & 0x3
+            imports[sym] = (ord_hint, name_type, imp_type)
+
+assert "PrivateFunc" not in imports, f"PrivateFunc leaked into .lib: {imports}"
+expected = {
+    "AlphaFunc": (0, 1, 0),
+    "ConstSym": (1, 1, 2),
+    "FwdFunc": (2, 1, 0),
+    "MiddleData": (3, 1, 1),
+    "OrdNamed": (10, 1, 0),
+    "OrdOnly": (12, 0, 0),
+    "RenamedPub": (6, 1, 0),
+    "ZebraFunc": (7, 1, 0),
+}
+for name, exp_val in expected.items():
+    assert imports.get(name) == exp_val, f"{name}: got {imports.get(name)}, expected {exp_val}"
+
+# Verify .edata binary layout in sample.exp.
+with open(exp_path, "rb") as f:
+    exp = f.read()
+
+mach, nsec, ts, sym_off, nsym, opt_sz, chars = struct.unpack("<HHIIIHH", exp[:20])
+assert mach == 0x8664 and nsec == 2
+sec_name = exp[20:28].rstrip(b"\x00")
+assert sec_name == b".edata"
+raw_sz, raw_off = struct.unpack("<II", exp[36:44])
+edata = exp[raw_off : raw_off + raw_sz]
+assert len(edata) == 235
+
+(
+    flags,
+    ets,
+    maj,
+    minv,
+    name_rva,
+    ord_base,
+    nfuncs,
+    nnames,
+    eat_rva,
+    npt_rva,
+    ot_rva,
+) = struct.unpack("<IIHHIIIIIII", edata[:40])
+assert ord_base == 10
+assert nfuncs == 9
+assert nnames == 8
+
+rgw_ord_off = 40 + 4 * nfuncs + 4 * nnames
+ords = list(struct.unpack(f"<{nnames}H", edata[rgw_ord_off : rgw_ord_off + 2 * nnames]))
+assert ords == [1, 3, 4, 5, 0, 6, 7, 8], f"Unexpected rgwOrd: {ords}"
+
+strings = edata[rgw_ord_off + 2 * nnames :].rstrip(b"\x00").split(b"\x00")
+assert strings == [
+    b"SampleDll.dll",
+    b"AlphaFunc",
+    b"ConstSym",
+    b"FwdFunc",
+    b"other.TargetFunc",
+    b"MiddleData",
+    b"OrdNamed",
+    b"PrivateFunc",
+    b"RenamedPub",
+    b"ZebraFunc",
+], f"Unexpected strings: {strings}"

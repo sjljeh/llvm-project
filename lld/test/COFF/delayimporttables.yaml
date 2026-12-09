@@ -19,7 +19,7 @@
 # CHECK-NEXT:   BoundDelayImportTable: 0x20D0
 # CHECK-NEXT:   UnloadDelayImportTable: 0x0
 # CHECK-NEXT:   Import {
-# CHECK-NEXT:     Symbol: two (0)
+# CHECK-NEXT:     Symbol: two (1)
 # CHECK-NEXT:     Address: 0x1400010C4
 # CHECK-NEXT:   }
 # CHECK-NEXT:   Import {
@@ -36,7 +36,7 @@
 # CHECK-NEXT:   BoundDelayImportTable: 0x20E8
 # CHECK-NEXT:   UnloadDelayImportTable: 0x0
 # CHECK-NEXT:   Import {
-# CHECK-NEXT:     Symbol: right (0)
+# CHECK-NEXT:     Symbol: right (1)
 # CHECK-NEXT:     Address: 0x140001153
 # CHECK-NEXT:   }
 # CHECK-NEXT:   Import {

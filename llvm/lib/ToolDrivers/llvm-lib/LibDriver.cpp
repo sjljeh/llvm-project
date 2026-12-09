@@ -34,6 +34,7 @@
 #include "llvm/Option/OptTable.h"
 #include "llvm/Option/Option.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/ConvertUTF.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/Process.h"
@@ -666,6 +667,51 @@ parseExportOption(StringRef Spec, COFF::MachineTypes Machine) {
   return E;
 }
 
+enum class DefModuleKind { None, Library, Name };
+
+static DefModuleKind detectDefModuleKind(StringRef Buf) {
+  std::string Decoded;
+  if (Buf.starts_with("\xEF\xBB\xBF")) {
+    Buf = Buf.drop_front(3);
+  } else if (hasUTF16ByteOrderMark(ArrayRef<char>(Buf.data(), Buf.size()))) {
+    if (!convertUTF16ToUTF8String(ArrayRef<char>(Buf.data(), Buf.size()),
+                                  Decoded))
+      return DefModuleKind::None;
+    Buf = Decoded;
+    Buf.consume_front("\xEF\xBB\xBF");
+  }
+  while (!Buf.empty()) {
+    Buf = Buf.ltrim(" \t\r\n\v");
+    if (Buf.empty())
+      break;
+    if (Buf[0] == ';') {
+      size_t NL = Buf.find('\n');
+      Buf = (NL == StringRef::npos) ? "" : Buf.drop_front(NL + 1);
+      continue;
+    }
+    if (Buf[0] == '"' || Buf[0] == '\'') {
+      char Q = Buf[0];
+      size_t End = Buf.find(Q, 1);
+      Buf = (End == StringRef::npos) ? "" : Buf.drop_front(End + 1);
+      continue;
+    }
+    size_t End = Buf.find_first_of("=,;\r\n \t\v");
+    StringRef Word = Buf.substr(0, End);
+    Buf = (End == StringRef::npos) ? "" : Buf.drop_front(End);
+    if (Word == "LIBRARY")
+      return DefModuleKind::Library;
+    if (Word == "NAME")
+      return DefModuleKind::Name;
+    if (Word == "EXPORTS")
+      return DefModuleKind::None;
+    if (End == StringRef::npos)
+      break;
+    if (!Buf.empty() && (Buf[0] == '=' || Buf[0] == ','))
+      Buf = Buf.drop_front();
+  }
+  return DefModuleKind::None;
+}
+
 static Expected<std::unique_ptr<MemoryBuffer>>
 convertResToCOFF(MemoryBufferRef MB, COFF::MachineTypes Machine) {
   Expected<std::unique_ptr<WindowsResource>> WR =
@@ -829,6 +875,7 @@ int llvm::libDriverMain(ArrayRef<const char *> ArgsArr) {
     }
 
     COFFModuleDefinition Def;
+    DefModuleKind ModuleKind = DefModuleKind::None;
     if (auto *DefArg = Args.getLastArg(OPT_deffile)) {
       std::unique_ptr<MemoryBuffer> MB = openFile(DefArg->getValue());
       if (!MB)
@@ -838,6 +885,8 @@ int llvm::libDriverMain(ArrayRef<const char *> ArgsArr) {
         llvm::errs() << "definition file empty\n";
         return 1;
       }
+
+      ModuleKind = detectDefModuleKind(MB->getBuffer());
 
       Expected<COFFModuleDefinition> ParsedDef =
           parseCOFFModuleDefinition(*MB, LibMachine, /*MingwDef=*/false);
@@ -912,6 +961,40 @@ int llvm::libDriverMain(ArrayRef<const char *> ArgsArr) {
         llvm::errs() << OutputPath << ": " << EI.message() << "\n";
       });
       return 1;
+    }
+
+    // Emit companion COFF export object (.exp) alongside the import library,
+    // matching lib.exe. Emit .drectve only when the .def file specified a
+    // named LIBRARY or NAME directive.
+    std::string ExpDirectives;
+    if (!Def.ImportName.empty()) {
+      if (ModuleKind == DefModuleKind::Library)
+        ExpDirectives = " /DLL /OUT:\"" + OutputFile + "\"";
+      else if (ModuleKind == DefModuleKind::Name)
+        ExpDirectives = " /OUT:\"" + OutputFile + "\"";
+    }
+
+    SmallString<128> ExpPath(OutputPath);
+    sys::path::replace_extension(ExpPath, ".exp");
+    if (Error E = writeExportFile(OutputFile, ExpPath, Def.Exports, LibMachine,
+                                  /*MinGW=*/false, ExpDirectives)) {
+      handleAllErrors(std::move(E), [&](const ErrorInfoBase &EI) {
+        llvm::errs() << ExpPath << ": " << EI.message() << "\n";
+      });
+      return 1;
+    }
+
+    if (COFF::isArm64EC(LibMachine) && !NativeExports.empty()) {
+      SmallString<128> NativeExpPath(OutputPath);
+      sys::path::replace_extension(NativeExpPath, ".a64n.exp");
+      if (Error E = writeExportFile(OutputFile, NativeExpPath, NativeExports,
+                                    COFF::IMAGE_FILE_MACHINE_ARM64,
+                                    /*MinGW=*/false, ExpDirectives)) {
+        handleAllErrors(std::move(E), [&](const ErrorInfoBase &EI) {
+          llvm::errs() << NativeExpPath << ": " << EI.message() << "\n";
+        });
+        return 1;
+      }
     }
     return 0;
   }
