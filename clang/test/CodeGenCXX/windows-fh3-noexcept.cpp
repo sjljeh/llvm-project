@@ -1,0 +1,91 @@
+// REQUIRES: x86-registered-target
+// RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -fms-extensions \
+// RUN:   -fms-compatibility-version=19.33 -fcxx-exceptions -fexceptions \
+// RUN:   -fno-ms-cxx-eh4 -emit-llvm -o - %s \
+// RUN:   | FileCheck %s --check-prefix=FH3-IR
+// RUN: %clang_cc1 -triple aarch64-pc-windows-msvc -fms-extensions \
+// RUN:   -fms-compatibility-version=19.33 -fcxx-exceptions -fexceptions \
+// RUN:   -emit-llvm -o - %s \
+// RUN:   | FileCheck %s --check-prefix=FH3-IR
+// RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -fms-extensions \
+// RUN:   -fms-compatibility-version=19.33 -fcxx-exceptions -fexceptions \
+// RUN:   -fno-ms-cxx-eh4 -O2 -S -o - %s \
+// RUN:   | FileCheck %s --check-prefix=FH3-ASM
+// RUN: %clang_cc1 -triple i686-pc-windows-msvc -fms-extensions \
+// RUN:   -fms-compatibility-version=19.33 -fcxx-exceptions -fexceptions \
+// RUN:   -emit-llvm -o - %s \
+// RUN:   | FileCheck %s --check-prefix=LEGACY
+// RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -fms-extensions \
+// RUN:   -fms-compatibility-version=19.00 -fcxx-exceptions -fexceptions \
+// RUN:   -fno-ms-cxx-eh4 -emit-llvm -o - %s \
+// RUN:   | FileCheck %s --check-prefix=LEGACY
+
+extern void may_throw();
+
+struct Guard {
+  Guard() noexcept;
+  ~Guard();
+};
+
+void pure_noexcept() noexcept { may_throw(); }
+void empty_noexcept() noexcept {}
+__declspec(nothrow) void declspec_nothrow() { may_throw(); }
+
+void noexcept_try_raii() noexcept {
+  Guard outer;
+  try {
+    Guard inner;
+    may_throw();
+  } catch (...) {
+  }
+}
+
+// Win64 (x86_64 and aarch64) FH3 uses FuncInfo3::EHFlags |= 4 (NoExcept)
+// metadata via "msvc-cxx-eh4-noexcept" instead of a terminate cleanuppad.
+// FH3-IR-LABEL: define dso_local void @"?pure_noexcept@@YAXXZ"()
+// FH3-IR-SAME: #[[NOEXCEPT:[0-9]+]] personality ptr @__CxxFrameHandler3
+// FH3-IR-NOT: invoke
+// FH3-IR-NOT: cleanuppad
+// FH3-IR: notail call void @"?may_throw@@YAXXZ"()
+// FH3-IR-NOT: __std_terminate
+// FH3-IR: ret void
+
+// FH3-IR-LABEL: define dso_local void @"?empty_noexcept@@YAXXZ"()
+// FH3-IR-NOT: personality
+// FH3-IR-NEXT: entry:
+// FH3-IR-NEXT: ret void
+
+// __declspec(nothrow) retains an explicit terminate cleanuppad.
+// FH3-IR-LABEL: define dso_local void @"?declspec_nothrow@@YAXXZ"()
+// FH3-IR-SAME: personality ptr @__CxxFrameHandler3
+// FH3-IR: invoke void @"?may_throw@@YAXXZ"()
+// FH3-IR: cleanuppad within none []
+// FH3-IR: call void @__std_terminate()
+
+// Inside try within a noexcept function, inner Guard unwinds while outer does not.
+// FH3-IR-LABEL: define dso_local void @"?noexcept_try_raii@@YAXXZ"()
+// FH3-IR-SAME: personality ptr @__CxxFrameHandler3
+// FH3-IR: invoke void @"?may_throw@@YAXXZ"()
+// FH3-IR: cleanuppad within none []
+// FH3-IR: call void @"??1Guard@@QEAA@XZ"(ptr {{.*}}%inner)
+// FH3-IR: catchswitch within none
+// FH3-IR-NOT: cleanuppad
+// FH3-IR: call void @"??1Guard@@QEAA@XZ"(ptr {{.*}}%outer)
+// FH3-IR: ret void
+
+// FH3-IR: attributes #[[NOEXCEPT]] = { {{.*}}nounwind{{.*}}"msvc-cxx-eh4-noexcept"
+
+// Verify x86_64 FH3 assembly emits EHFlags = 5 (EHs | NoExcept) and no dtor$ funclet.
+// FH3-ASM-LABEL: "?pure_noexcept@@YAXXZ":
+// FH3-ASM: .seh_handler __CxxFrameHandler3, @unwind, @except
+// FH3-ASM-NOT: ?dtor$
+// FH3-ASM: "$cppxdata$?pure_noexcept@@YAXXZ":
+// FH3-ASM: .long{{[ \t]+}}5{{[ \t]+}}# EHFlags
+
+// 32-bit x86 and MSVC 2015 (19.00) keep legacy terminate cleanuppads.
+// LEGACY-LABEL: define dso_local void @"?pure_noexcept@@YAXXZ"()
+// LEGACY-SAME: personality ptr @__CxxFrameHandler3
+// LEGACY: invoke void @"?may_throw@@YAXXZ"()
+// LEGACY: cleanuppad within none []
+// LEGACY: call void @__std_terminate()
+// LEGACY-NOT: "msvc-cxx-eh4-noexcept"

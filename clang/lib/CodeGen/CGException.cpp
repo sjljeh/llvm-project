@@ -123,8 +123,22 @@ static llvm::Constant *getOpaquePersonalityFn(CodeGenModule &CGM,
 }
 
 static bool useMSVCXXEH4NoexceptMetadata(CodeGenFunction &CGF) {
-  return !CGF.getLangOpts().EHAsynch &&
-         &getEHPersonality(CGF) == &EHPersonality::MSVC_CxxFrameHandler4;
+  if (CGF.getLangOpts().EHAsynch)
+    return false;
+  const EHPersonality &Personality = getEHPersonality(CGF);
+  if (&Personality == &EHPersonality::MSVC_CxxFrameHandler4)
+    return true;
+  if (&Personality == &EHPersonality::MSVC_CxxFrameHandler3) {
+    const llvm::Triple &TT = CGF.getTarget().getTriple();
+    if (!TT.isX86_64() && !TT.isAArch64())
+      return false;
+    // FH3 FuncInfo3::EHFlags bit 2 (FI_EHNOEXCEPT_FLAG = 0x4) is supported by
+    // Win64 vcruntime140 (MSVC 2017 / 19.10+); preserve legacy terminate
+    // cleanuppads when explicitly targeting MSVC 2013/2015 (18.00 / 19.00).
+    return !CGF.getLangOpts().isCompatibleWithMSVC() ||
+           CGF.getLangOpts().isCompatibleWithMSVC(LangOptions::MSVC2017);
+  }
+  return false;
 }
 
 static void beginNoexceptScope(CodeGenFunction &CGF,
