@@ -2651,6 +2651,9 @@ public:
   CharUnits VBPtrOffset;
   /// Minimum record size possible.
   CharUnits MinEmptyStructSize;
+  /// Offset of the first non-bitfield field (nonzero when a record starts with
+  /// bitfields, which MSVC does not overlap with [[msvc::no_unique_address]]).
+  CharUnits FirstNonBitfieldOffset;
   /// The size and alignment info of a pointer.
   ElementInfo PointerInfo;
   /// The primary base class (if one exists).
@@ -2669,6 +2672,11 @@ public:
   /// True if the last field laid out was a bitfield and was not 0
   /// width.
   bool LastFieldIsNonZeroWidthBitfield : 1;
+  /// True once any non-bitfield field (or base) has been laid out.
+  bool HasNonBitfieldField : 1;
+  /// True if the immediately preceding field was an overlapping empty
+  /// [[msvc::no_unique_address]] field.
+  bool LastFieldWasOverlappingEmpty : 1;
   /// True if the class has its own vftable pointer.
   bool HasOwnVFPtr : 1;
   /// True if the class has a vbtable pointer.
@@ -3045,6 +3053,9 @@ void MicrosoftRecordLayoutBuilder::layoutNonVirtualBase(
 
 void MicrosoftRecordLayoutBuilder::layoutFields(const RecordDecl *RD) {
   LastFieldIsNonZeroWidthBitfield = false;
+  FirstNonBitfieldOffset = CharUnits::Zero();
+  HasNonBitfieldField = (Size != CharUnits::Zero());
+  LastFieldWasOverlappingEmpty = false;
   for (const FieldDecl *Field : RD->fields())
     layoutField(Field);
 }
@@ -3074,6 +3085,7 @@ void MicrosoftRecordLayoutBuilder::layoutField(const FieldDecl *FD) {
     return;
   }
   LastFieldIsNonZeroWidthBitfield = false;
+  HasNonBitfieldField = true;
   ElementInfo Info = getAdjustedElementInfo(FD);
   Alignment = std::max(Alignment, Info.NonRequiredAlignment);
 
@@ -3081,6 +3093,7 @@ void MicrosoftRecordLayoutBuilder::layoutField(const FieldDecl *FD) {
   bool IsOverlappingEmptyField = FD->isPotentiallyOverlapping() &&
                                  isMSOverlappingEmptyRecord(Context, FieldClass);
   CharUnits FieldOffset = CharUnits::Zero();
+  bool JumpedToDataSize = false;
 
   if (UseExternalLayout) {
     FieldOffset =
@@ -3088,18 +3101,24 @@ void MicrosoftRecordLayoutBuilder::layoutField(const FieldDecl *FD) {
   } else if (IsUnion) {
     FieldOffset = CharUnits::Zero();
   } else if (EmptySubobjects) {
+    CharUnits EmptyStartOffset = FirstNonBitfieldOffset.alignTo(Info.Alignment);
     if (!IsOverlappingEmptyField)
       FieldOffset = DataSize.alignTo(Info.Alignment);
+    else
+      FieldOffset = EmptyStartOffset;
 
     while (!EmptySubobjects->CanPlaceFieldAtOffset(FD, FieldOffset)) {
       const CXXRecordDecl *ParentClass = cast<CXXRecordDecl>(FD->getParent());
       bool HasBases = ParentClass && (!ParentClass->bases().empty() ||
                                       !ParentClass->vbases().empty());
-      if (FieldOffset == CharUnits::Zero() && DataSize != CharUnits::Zero() &&
-          HasBases) {
-        // MSVC appears to only do this when there are base classes;
-        // otherwise it overlaps no_unique_address fields in non-zero offsets.
+      if (FieldOffset == EmptyStartOffset && DataSize > FieldOffset &&
+          (HasBases || LastFieldWasOverlappingEmpty)) {
+        // When a class has base classes or consecutive empty
+        // [[msvc::no_unique_address]] fields of the same type collide at the
+        // initial offset, MSVC jumps to DataSize rather than stepping by
+        // alignment into prior fields.
         FieldOffset = DataSize.alignTo(Info.Alignment);
+        JumpedToDataSize = true;
       } else {
         FieldOffset += Info.Alignment;
       }
@@ -3118,10 +3137,12 @@ void MicrosoftRecordLayoutBuilder::layoutField(const FieldDecl *FD) {
 
   placeFieldAtOffset(FieldOffset);
 
-  if (!IsOverlappingEmptyField)
+  if (!IsOverlappingEmptyField ||
+      (JumpedToDataSize && FirstNonBitfieldOffset != CharUnits::Zero()))
     DataSize = std::max(DataSize, FieldOffset + Info.Size);
 
   Size = std::max(Size, FieldOffset + Info.Size);
+  LastFieldWasOverlappingEmpty = IsOverlappingEmptyField;
 }
 
 void MicrosoftRecordLayoutBuilder::layoutBitField(const FieldDecl *FD) {
@@ -3171,10 +3192,14 @@ void MicrosoftRecordLayoutBuilder::layoutBitField(const FieldDecl *FD) {
                         UnpaddedFieldOffsetInBits, FD);
   }
   DataSize = Size;
+  if (!HasNonBitfieldField)
+    FirstNonBitfieldOffset = Size;
+  LastFieldWasOverlappingEmpty = false;
 }
 
 void
 MicrosoftRecordLayoutBuilder::layoutZeroWidthBitField(const FieldDecl *FD) {
+  LastFieldWasOverlappingEmpty = false;
   // Zero-width bitfields are ignored unless they follow a non-zero-width
   // bitfield.
   if (!LastFieldIsNonZeroWidthBitfield) {
@@ -3202,6 +3227,8 @@ MicrosoftRecordLayoutBuilder::layoutZeroWidthBitField(const FieldDecl *FD) {
                         UnpaddedFieldOffsetInBits, FD);
   }
   DataSize = Size;
+  if (!HasNonBitfieldField)
+    FirstNonBitfieldOffset = Size;
 }
 
 void MicrosoftRecordLayoutBuilder::injectVBPtr(const CXXRecordDecl *RD) {
