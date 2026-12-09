@@ -1,0 +1,37 @@
+# Test /LIST, /EXTRACT, /REMOVE, and /WX:nnnn handling.
+
+RUN: rm -rf %t && mkdir -p %t
+RUN: llvm-mc -triple=x86_64-pc-windows-msvc -filetype=obj -o %t/a.obj %S/Inputs/a.s
+RUN: llvm-mc -triple=x86_64-pc-windows-msvc -filetype=obj -o %t/b.obj %S/Inputs/b.s
+RUN: llvm-lib /out:%t/foo.lib %t/a.obj %t/b.obj
+
+# /LIST:filename writes member list to the specified file.
+RUN: llvm-lib /list:%t/members.txt %t/foo.lib
+RUN: FileCheck %s --check-prefix=CHECK-LIST --input-file=%t/members.txt
+CHECK-LIST: a.obj
+CHECK-LIST: b.obj
+
+# /EXTRACT:member /OUT:dest extracts exact member bytes.
+RUN: llvm-lib /extract:a.obj /out:%t/extracted_a.obj %t/foo.lib
+RUN: cmp %t/a.obj %t/extracted_a.obj
+
+# /REMOVE:member /OUT:new.lib removes matching member.
+RUN: llvm-lib /remove:a.obj /out:%t/trimmed.lib %t/foo.lib
+RUN: llvm-lib /list %t/trimmed.lib | FileCheck %s --check-prefix=TRIMMED
+TRIMMED-NOT: a.obj
+TRIMMED: b.obj
+
+# /REMOVE: of a non-existent member emits LNK4014 warning; /WX:4014 makes it an error;
+# /IGNORE:4014 suppresses it.
+RUN: llvm-lib /remove:missing.obj /out:%t/warn.lib %t/foo.lib 2>&1 | FileCheck %s --check-prefix=WARN4014
+WARN4014: warning LNK4014: cannot find member object missing.obj
+
+RUN: not llvm-lib /remove:missing.obj /wx:4014 /out:%t/err.lib %t/foo.lib 2>&1 | FileCheck %s --check-prefix=ERR4014
+ERR4014: warning LNK4014: cannot find member object missing.obj
+ERR4014: treating warning as error due to /WX
+
+RUN: llvm-lib /remove:missing.obj /wx:4014 /ignore:4014 /out:%t/ok.lib %t/foo.lib 2>&1 | FileCheck %s --check-prefix=NO4014 --allow-empty
+NO4014-NOT: LNK4014
+
+# /WX:4006 /WX:NO clears /WX cleanly.
+RUN: llvm-lib /remove:missing.obj /wx:4014 /wx:no /out:%t/cleared.lib %t/foo.lib 2>&1 | FileCheck %s --check-prefix=WARN4014

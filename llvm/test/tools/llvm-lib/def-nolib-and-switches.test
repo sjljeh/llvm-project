@@ -1,0 +1,82 @@
+# Test /DEF without LIBRARY, /DEF without /OUT:, /DEFARM64NATIVE: preserving
+# primary LIBRARY, bare /DEF, /NAME:, /EXPORT:, /INCLUDE:, /WX:codes, and
+# machine inference from .obj with /DEF:.
+
+RUN: rm -rf %t && split-file %s %t
+
+# 1. /DEF: without LIBRARY and without /OUT: derives <def-stem>.lib and <def-stem>.dll.
+RUN: llvm-lib /machine:x64 /def:%t/nolib.def
+RUN: test -e %t/nolib.lib
+RUN: llvm-readobj %t/nolib.lib | FileCheck %s --check-prefix=NOLIB
+NOLIB:      File: nolib.dll
+NOLIB-NEXT: Format: COFF-import-file-x86-64
+NOLIB-NEXT: Type: code
+NOLIB-NEXT: Name type: name
+NOLIB-NEXT: Export name: foo
+NOLIB-NEXT: Symbol: __imp_foo
+NOLIB-NEXT: Symbol: foo
+
+# 2. /DEF: without LIBRARY + /NAME:override.dll uses override.dll.
+RUN: llvm-lib /machine:x64 /def:%t/nolib.def /name:override.dll /out:%t/override.lib
+RUN: llvm-readobj %t/override.lib | FileCheck %s --check-prefix=OVERRIDE
+OVERRIDE:      File: override.dll
+OVERRIDE-NEXT: Format: COFF-import-file-x86-64
+OVERRIDE-NEXT: Type: code
+OVERRIDE-NEXT: Name type: name
+OVERRIDE-NEXT: Export name: foo
+
+# 3. /MACHINE:ARM64EC /DEF:primary.def /DEFARM64NATIVE:native_nolib.def preserves primary.dll.
+RUN: llvm-lib /machine:arm64ec /def:%t/primary.def /defArm64Native:%t/native_nolib.def /out:%t/ec.lib
+RUN: llvm-nm --print-armap %t/ec.lib | FileCheck %s --check-prefix=EC
+EC:      Archive map
+EC-NEXT: __IMPORT_DESCRIPTOR_primary in primary.dll
+EC-NEXT: __NULL_IMPORT_DESCRIPTOR in primary.dll
+EC-NEXT: __imp_nativefn in primary.dll
+EC-NEXT: nativefn in primary.dll
+EC-NEXT: primary_NULL_THUNK_DATA in primary.dll
+EC-EMPTY:
+EC-NEXT: Archive EC map
+EC:      ecfn in primary.dll
+
+# 4. Bare /DEF + /EXPORT: + /NAME: + /INCLUDE: + /WX:4006.
+RUN: llvm-lib /machine:x64 /def /export:alpha /export:beta=internal_beta,@5,NONAME /export:gvar,DATA /name:dyn.dll /include:alpha /wx:4006 /out:%t/dyn.lib
+RUN: llvm-readobj %t/dyn.lib | FileCheck %s --check-prefix=DYN
+DYN:      File: dyn.dll
+DYN-NEXT: Format: COFF-import-file-x86-64
+DYN-NEXT: Type: code
+DYN-NEXT: Name type: name
+DYN-NEXT: Export name: alpha
+DYN-NEXT: Symbol: __imp_alpha
+DYN-NEXT: Symbol: alpha
+DYN-EMPTY:
+DYN-NEXT: File: dyn.dll
+DYN-NEXT: Format: COFF-import-file-x86-64
+DYN-NEXT: Type: code
+DYN-NEXT: Name type: ordinal
+DYN-NEXT: Symbol: __imp_beta
+DYN-NEXT: Symbol: beta
+DYN-EMPTY:
+DYN-NEXT: File: dyn.dll
+DYN-NEXT: Format: COFF-import-file-x86-64
+DYN-NEXT: Type: data
+DYN-NEXT: Name type: name
+DYN-NEXT: Export name: gvar
+DYN-NEXT: Symbol: __imp_gvar
+
+# 5. /DEF: + .obj without /MACHINE: infers machine from .obj.
+RUN: llvm-mc -triple=x86_64-pc-windows-msvc -filetype=obj -o %t/a.obj %S/Inputs/a.s
+RUN: llvm-lib /def:%t/nolib.def /out:%t/inferred.lib %t/a.obj
+RUN: llvm-readobj %t/inferred.lib | FileCheck %s --check-prefix=NOLIB
+
+#--- nolib.def
+EXPORTS
+  foo
+
+#--- primary.def
+LIBRARY primary.dll
+EXPORTS
+  ecfn
+
+#--- native_nolib.def
+EXPORTS
+  nativefn
