@@ -31,6 +31,7 @@
 #include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Target/TargetLoweringObjectFile.h"
 #include "llvm/Target/TargetMachine.h"
 using namespace llvm;
@@ -173,14 +174,26 @@ void WinException::endModule() {
   }
 }
 
+/// Compute the effective stack realignment used by X86FrameLowering for a
+/// Win64 x86-64 function (matching X86FrameLowering::calculateMaxStackAlign).
+static Align getWin64X86StackAlignment(const MachineFunction &MF) {
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  const TargetFrameLowering &TFI = *MF.getSubtarget().getFrameLowering();
+  Align MaxAlign = MFI.getMaxAlign();
+  if (MF.getFunction().hasFnAttribute("stackrealign")) {
+    if (MFI.hasCalls())
+      MaxAlign = std::max(MaxAlign, TFI.getStackAlign());
+    else if (MaxAlign < Align(8))
+      MaxAlign = Align(8);
+  }
+  return MaxAlign;
+}
+
 /// The /GS cookie slot of a Win64 / NTUW function, as an offset from its
-/// establisher frame, when its language handler can check the cookie: the
-/// slot must lie at a fixed offset from the establisher frame, so realigned
-/// frames keep only the epilogue check.
-///
-/// Note: ARM64 is intentionally excluded until AArch64 stack-guard lowering
-/// matches MSVC's `(CookieAddr - 8) - Cookie` encoding expected by ARM64's
-/// `__GSHandlerCheckCommon` (currently AArch64 mixes with FP).
+/// establisher frame (or from the realigned stack base on Win64 x86-64 when
+/// GS_HAS_ALIGN is set), when its language handler can check the cookie.
+/// Realigned frames on ARM64 / NTUW and SVE frames on ARM64 keep only the
+/// epilogue check.
 std::optional<int>
 WinException::getNTUWGSCookieOffset(const MachineFunction &MF) {
   const MachineFrameInfo &MFI = MF.getFrameInfo();
@@ -188,10 +201,12 @@ WinException::getNTUWGSCookieOffset(const MachineFunction &MF) {
   const bool IsNTUW = usesNTUW(*Asm);
   const bool IsWin64X86 =
       !IsNTUW && TT.isX86_64() && TT.isOSMSVCRT() && MF.usesWindowsUnwindInfo();
-  if ((!IsNTUW && !IsWin64X86) || !MF.needsWinCFI() ||
+  const bool IsWin64AArch64 =
+      !IsNTUW && TT.isAArch64() && TT.isOSMSVCRT() && MF.usesWindowsUnwindInfo();
+  if ((!IsNTUW && !IsWin64X86 && !IsWin64AArch64) || !MF.needsWinCFI() ||
       !MFI.hasStackProtectorIndex())
     return std::nullopt;
-  if (IsWin64X86 && !MF.hasWinCFI())
+  if ((IsWin64X86 || IsWin64AArch64) && !MF.hasWinCFI())
     return std::nullopt;
   const Function &F = MF.getFunction();
   if (F.hasPersonalityFn()) {
@@ -202,20 +217,48 @@ WinException::getNTUWGSCookieOffset(const MachineFunction &MF) {
           !(Per == EHPersonality::MSVC_CXX &&
             !isMSVCXXFrameHandler4(F.getPersonalityFn())))
         return std::nullopt;
+    } else if (IsWin64AArch64) {
+      // Native ARM64 MSVC CRT provides __GSHandlerCheck_EH (FH3) and
+      // __GSHandlerCheck_SEH, not __GSHandlerCheck_EH4. ARM64EC additionally
+      // provides #__GSHandlerCheck_EH4.
+      if (Per != EHPersonality::MSVC_TableSEH &&
+          !(Per == EHPersonality::MSVC_CXX &&
+            (!isMSVCXXFrameHandler4(F.getPersonalityFn()) ||
+             TT.isWindowsArm64EC())))
+        return std::nullopt;
     } else if (Per != EHPersonality::MSVC_TableSEH &&
                Per != EHPersonality::MSVC_CXX) {
       return std::nullopt;
     }
   }
-  if (MF.getSubtarget().getRegisterInfo()->hasStackRealignment(MF))
+  const bool HasRealign =
+      MF.getSubtarget().getRegisterInfo()->hasStackRealignment(MF);
+  if (HasRealign && !IsWin64X86)
     return std::nullopt;
   const TargetFrameLowering &TFI = *MF.getSubtarget().getFrameLowering();
   int FI = MFI.getStackProtectorIndex();
   if (IsWin64X86) {
+    if (HasRealign) {
+      uint64_t Alignment = getWin64X86StackAlignment(MF).value();
+      // __GSHandlerCheckCommon negates Alignment as a 32-bit int and
+      // sign-extends it to a 64-bit mask, requiring a power of 2 <= 2^30.
+      if (Alignment == 0 || Alignment > 0x40000000ULL)
+        return std::nullopt;
+    }
     Register UnusedReg;
     StackOffset Off = TFI.getFrameIndexReferencePreferSP(
         MF, FI, UnusedReg, /*IgnoreSPUpdates=*/true);
-    if (Off.getScalable() || Off.getFixed() < 0 || (Off.getFixed() & 7) != 0)
+    if (Off.getScalable() || Off.getFixed() < 0 || !isInt<32>(Off.getFixed()) ||
+        (Off.getFixed() & 7) != 0)
+      return std::nullopt;
+    return static_cast<int>(Off.getFixed());
+  }
+  if (IsWin64AArch64) {
+    // Reject SVE frames whose scalable allocations shift fixed offsets from
+    // CFA.
+    StackOffset Off = TFI.getFrameIndexReferenceFromSP(MF, FI);
+    if (Off.getScalable() || !isInt<32>(Off.getFixed()) ||
+        (Off.getFixed() & 7) != 0)
       return std::nullopt;
     return static_cast<int>(Off.getFixed());
   }
@@ -244,16 +287,23 @@ const MCSymbol *WinException::getNTUWGSHandler(const Function &F) {
     else
       Name = "__GSHandlerCheck_EH";
   }
+  if (Asm->TM.getTargetTriple().isWindowsArm64EC()) {
+    SmallString<32> ECName("#");
+    ECName += Name;
+    return Asm->OutContext.getOrCreateSymbol(ECName);
+  }
   return Asm->OutContext.getOrCreateSymbol(Name);
 }
 
 /// GS handler data, after the handler's own data.
 /// - For NTUW (Alpha/MIPS/PowerPC): 4-byte cookie offset from establisher
 ///   frame, followed by 4-byte flags (0).
-/// - For Win64 x86-64: single 4-byte GSUnwindInfo = CookieOffset | Flags,
+/// - For Win64 x86-64 / ARM64: 4-byte GSUnwindInfo = CookieOffset | Flags,
 ///   where bits 0..1 carry UNW_FLAG_EHANDLER (0x1) / UNW_FLAG_UHANDLER (0x2)
-///   for the wrapped handler (__C_specific_handler / __CxxFrameHandler3 / 4),
-///   and bit 2 (GS_HAS_ALIGN) is 0 for non-realigned frames.
+///   for the wrapped handler (__C_specific_handler / __CxxFrameHandler3 / 4).
+///   On Win64 x86-64 realigned frames, bit 2 (GS_HAS_ALIGN = 0x4) is set and
+///   followed by int32_t AlignedBaseOffset (0, since LLVM aligns RSP directly
+///   from EstablisherFrame) and uint32_t Alignment.
 void WinException::emitNTUWGSHandlerData() {
   auto &OS = *Asm->OutStreamer;
   if (usesNTUW(*Asm)) {
@@ -266,17 +316,17 @@ void WinException::emitNTUWGSHandlerData() {
     return;
   }
 
+  const MachineFunction &MF = *Asm->MF;
   uint32_t GSFlags = 0;
   bool HasActivePersonality =
       CurrentFuncletUsesPersonality ||
       (CurrentFuncletEntry == nullptr && shouldEmitPersonality);
   if (HasActivePersonality) {
-    const Function &F = Asm->MF->getFunction();
+    const Function &F = MF.getFunction();
     EHPersonality Per =
         classifyEHPersonality(F.getPersonalityFn()->stripPointerCasts());
-    if (Per == EHPersonality::MSVC_CXX &&
-        isMSVCXXFrameHandler4(F.getPersonalityFn())) {
-      const WinEHFuncInfo &FuncInfo = *Asm->MF->getWinEHFuncInfo();
+    if (Per == EHPersonality::MSVC_CXX) {
+      const WinEHFuncInfo &FuncInfo = *MF.getWinEHFuncInfo();
       bool IsExceptionHandler =
           F.hasFnAttribute(MSVCXXEH4NoexceptAttr) ||
           llvm::any_of(FuncInfo.TryBlockMap,
@@ -284,13 +334,33 @@ void WinException::emitNTUWGSHandlerData() {
                          return Entry.Owner == nullptr;
                        });
       GSFlags = (IsExceptionHandler ? 0x1u : 0u) | 0x2u;
+    } else if (Per == EHPersonality::MSVC_TableSEH) {
+      if (const WinEHFuncInfo *FuncInfo = MF.getWinEHFuncInfo()) {
+        for (const SEHUnwindMapEntry &UME : FuncInfo->SEHUnwindMap)
+          GSFlags |= UME.IsFinally ? 0x2u : 0x1u;
+      }
     } else {
       GSFlags = 0x3u;
     }
   }
+
+  const bool HasWin64X86Align =
+      Asm->TM.getTargetTriple().isX86_64() &&
+      MF.getSubtarget().getRegisterInfo()->hasStackRealignment(MF);
+  if (HasWin64X86Align)
+    GSFlags |= 0x4u; // GS_HAS_ALIGN
+
   if (OS.isVerboseAsm())
     OS.AddComment("GS handler data (cookie offset | flags)");
   OS.emitInt32(static_cast<uint32_t>(*GSCookieOffset) | GSFlags);
+  if (HasWin64X86Align) {
+    if (OS.isVerboseAsm())
+      OS.AddComment("GS aligned base offset");
+    OS.emitInt32(0);
+    if (OS.isVerboseAsm())
+      OS.AddComment("GS stack alignment");
+    OS.emitInt32(static_cast<uint32_t>(getWin64X86StackAlignment(MF).value()));
+  }
 }
 
 void WinException::beginFunction(const MachineFunction *MF) {
@@ -594,8 +664,11 @@ void WinException::beginFunclet(const MachineBasicBlock &MBB, MCSymbol *Sym) {
   } else if (GSCookieOffset && !MBB.isEHFuncletEntry()) {
     // A function with no active EH handler (including one whose EH pads were
     // optimized away) checks its cookie with __GSHandlerCheck while unwound.
+    StringRef Name = Asm->TM.getTargetTriple().isWindowsArm64EC()
+                         ? "#__GSHandlerCheck"
+                         : "__GSHandlerCheck";
     Asm->OutStreamer->emitWinEHHandler(
-        Asm->OutContext.getOrCreateSymbol("__GSHandlerCheck"), true, true);
+        Asm->OutContext.getOrCreateSymbol(Name), true, true);
   }
 }
 

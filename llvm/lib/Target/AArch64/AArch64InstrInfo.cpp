@@ -12,6 +12,7 @@
 
 #include "AArch64InstrInfo.h"
 #include "AArch64ExpandImm.h"
+#include "AArch64FrameLowering.h"
 #include "AArch64MachineFunctionInfo.h"
 #include "AArch64PointerAuth.h"
 #include "AArch64Subtarget.h"
@@ -2627,14 +2628,42 @@ bool AArch64InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
   DebugLoc DL = MI.getDebugLoc();
 
   if (MI.getOpcode() == AArch64::STACK_GUARD_UNMIX) {
-    // Expand STACK_GUARD_UNMIX to: sub Rd, fp, Rs
-    // This computes FP - stored_mixed_value to unmix the cookie
+    // Expand STACK_GUARD_UNMIX to compute (CookieAddr - 8) - SrcReg, matching
+    // MSVC ARM64's /GS cookie encoding expected by __GSHandlerCheckCommon:
+    //   CookieAddr = FrameReg + FI_Offset
+    //   Result     = (FrameReg + (FI_Offset - 8)) - SrcReg
+    //              = (FrameReg - SrcReg) + (FI_Offset - 8)  (mod 2^64).
     Register DstReg = MI.getOperand(0).getReg();
     Register SrcReg = MI.getOperand(1).getReg();
+    bool SrcIsKill = MI.getOperand(1).isKill();
+    if (DstReg == AArch64::XZR) {
+      MBB.erase(MI);
+      return true;
+    }
 
-    BuildMI(MBB, MI, DL, get(AArch64::SUBXrr), DstReg)
-        .addReg(AArch64::FP)
-        .addReg(SrcReg);
+    const MachineFunction &MF = *MBB.getParent();
+    const MachineFrameInfo &MFI = MF.getFrameInfo();
+    assert(MFI.hasStackProtectorIndex() &&
+           "STACK_GUARD_UNMIX without stack protector slot");
+    const AArch64FrameLowering *TFI = Subtarget.getFrameLowering();
+    int FI = MFI.getStackProtectorIndex();
+    Register FrameReg;
+    StackOffset Offset = TFI->resolveFrameIndexReference(
+        MF, FI, FrameReg, /*PreferFP=*/false, /*ForSimm=*/true);
+    Offset -= StackOffset::getFixed(8);
+
+    if (FrameReg == AArch64::SP) {
+      BuildMI(MBB, MI, DL, get(AArch64::SUBXrx64), DstReg)
+          .addReg(FrameReg)
+          .addReg(SrcReg, getKillRegState(SrcIsKill))
+          .addImm(AArch64_AM::getArithExtendImm(AArch64_AM::UXTX, 0));
+    } else {
+      BuildMI(MBB, MI, DL, get(AArch64::SUBXrr), DstReg)
+          .addReg(FrameReg)
+          .addReg(SrcReg, getKillRegState(SrcIsKill));
+    }
+    if (Offset)
+      emitFrameOffset(MBB, MI, DL, DstReg, DstReg, Offset, this);
 
     MBB.erase(MI);
     return true;
@@ -2779,15 +2808,6 @@ bool AArch64InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
           .addMemOperand(*MI.memoperands_begin());
     }
   }
-  // To match MSVC. Unlike x86_64 which uses xor instruction to mix the cookie,
-  // we use sub instruction to mix the cookie on aarch64.
-  // The mixing happens here in expandPostRAPseudo (after RA) to ensure we use
-  // the final frame pointer value.
-  if (Subtarget.getTargetTriple().isOSMSVCRT())
-    BuildMI(MBB, MI, DL, get(AArch64::SUBXrr), Reg)
-        .addReg(AArch64::FP)
-        .addReg(Reg, RegState::Kill);
-
   MBB.erase(MI);
 
   return true;

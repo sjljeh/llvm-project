@@ -33959,15 +33959,16 @@ bool AArch64TargetLowering::useStackGuardMixFP() const {
   return Subtarget->getTargetTriple().isOSMSVCRT();
 }
 
-SDValue AArch64TargetLowering::emitStackGuardMixFP(SelectionDAG &DAG,
-                                                   SDValue Val,
-                                                   const SDLoc &DL) const {
-  // Mix the cookie value with FP to create a position-dependent guard.
-  // Both prologue (stores FP - Cookie) and epilogue (compares FP - Cookie)
-  // use the same mixing operation: FP - Val.
-  return DAG.getNode(
-      ISD::SUB, DL, Val.getValueType(),
-      DAG.getCopyFromReg(DAG.getEntryNode(), DL, AArch64::FP, MVT::i64), Val);
+SDValue AArch64TargetLowering::emitStackGuardMix(SelectionDAG &DAG, SDValue Val,
+                                                 SDValue SlotPtr,
+                                                 const SDLoc &DL) const {
+  // Emit STACK_GUARD_UNMIX, expanded post-RA once PEI has finalized the stack
+  // protector slot, to compute (CookieAddr - 8) - Val matching MSVC ARM64's
+  // __GSHandlerCheckCommon.
+  (void)SlotPtr;
+  MachineSDNode *Node = DAG.getMachineNode(AArch64::STACK_GUARD_UNMIX, DL,
+                                           Val.getValueType(), Val);
+  return SDValue(Node, 0);
 }
 
 unsigned AArch64TargetLowering::combineRepeatedFPDivisors() const {
