@@ -4344,7 +4344,9 @@ static llvm::Value *guardAsyncEHDivisor(CodeGenFunction &CGF, llvm::Value *RHS,
     auto *FTy = llvm::FunctionType::get(RTy, {RTy}, false);
     llvm::InlineAsm *IA =
         llvm::InlineAsm::get(FTy, "", "=r,0", /*hasSideEffects=*/true);
-    return CGF.Builder.CreateCall(IA, {RHS});
+    llvm::CallInst *CI = CGF.Builder.CreateCall(IA, {RHS});
+    CI->setDoesNotThrow();
+    return CI;
   }
   Address Tmp = CGF.CreateTempAlloca(
       RTy, CGF.getContext().getTypeAlignInChars(Ty), "eha.div.rhs");

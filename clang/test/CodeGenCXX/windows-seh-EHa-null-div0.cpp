@@ -42,7 +42,7 @@ void test_div_zero() {
 }
 
 // Non-zero constant divisions do not need an inline asm barrier.
-// CHECK-LABEL: define dso_local noundef i32 @"?test_const_div@@YAHH@Z"(
+// CHECK-LABEL: define dso_local noundef {{.*}}i32 @"?test_const_div@@YAHH@Z"(
 // CHECK-NOT: asm
 // CHECK: ret i32
 int test_const_div(int x) {
