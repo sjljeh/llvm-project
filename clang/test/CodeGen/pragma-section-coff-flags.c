@@ -38,6 +38,30 @@ int *use_bss_static(void) { return &bss_static; }
 // CHECK-DAG: @bss_tentative = dso_local global i32 0, section "MYBSS", align 4 #[[BSS:[0-9]+]]
 // CHECK-DAG: @bss_static = internal global i32 0, section "MYBSS", align 4 #[[BSS]]
 
+// A C tentative definition under #pragma bss_seg followed by an initialized
+// redeclaration must not self-conflict; it moves to the active data_seg (or
+// default .data).
+#pragma bss_seg(push, "MYBSS")
+int bss_tent_then_init;
+int bss_tent_then_dataseg;
+int bss_tent_then_zero;
+#pragma bss_seg(pop)
+int bss_tent_then_init = 42;
+#pragma data_seg(push, "MYDATA")
+int bss_tent_then_dataseg = 7;
+#pragma data_seg(pop)
+int bss_tent_then_zero = 0;
+// CHECK-DAG: @bss_tent_then_init = dso_local global i32 42, align 4{{$}}
+// CHECK-DAG: @bss_tent_then_dataseg = dso_local global i32 7, section "MYDATA", align 4
+// CHECK-DAG: @bss_tent_then_zero = dso_local global i32 0, align 4{{$}}
+
+// Explicit __declspec(allocate(...)) on a tentative definition is preserved
+// when a subsequent redeclaration initializes it.
+#pragma section("MYALLOC", read, write)
+__declspec(allocate("MYALLOC")) int explicit_alloc_then_init;
+int explicit_alloc_then_init = 99;
+// CHECK-DAG: @explicit_alloc_then_init = dso_local global i32 99, section "MYALLOC", align 4
+
 // #pragma alloc_text must not be silently overridden by a later #pragma code_seg.
 int init_fn(int x);
 #pragma alloc_text("INIT", init_fn) // expected-note {{#pragma entered here}}
