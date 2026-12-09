@@ -255,6 +255,8 @@ EnumStrings<uint32_t> getFileChecksumNames() {
       CV_ENUM_CLASS_ENT(FileChecksumKind, MD5),
       CV_ENUM_CLASS_ENT(FileChecksumKind, SHA1),
       CV_ENUM_CLASS_ENT(FileChecksumKind, SHA256),
+      CV_ENUM_CLASS_ENT(FileChecksumKind, SHA384),
+      CV_ENUM_CLASS_ENT(FileChecksumKind, SHA512),
   };
   static constexpr auto FileChecksumNames =
       BUILD_ENUM_STRINGS(FileChecksumNameDefs);

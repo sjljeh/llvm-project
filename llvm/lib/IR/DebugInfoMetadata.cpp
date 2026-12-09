@@ -1280,6 +1280,8 @@ static const char *ChecksumKindName[DIFile::CSK_Last] = {
     "CSK_MD5",
     "CSK_SHA1",
     "CSK_SHA256",
+    "CSK_SHA384",
+    "CSK_SHA512",
 };
 
 StringRef DIFile::getChecksumKindAsString(ChecksumKind CSKind) {
@@ -1296,6 +1298,8 @@ DIFile::getChecksumKind(StringRef CSKindStr) {
       .Case("CSK_MD5", DIFile::CSK_MD5)
       .Case("CSK_SHA1", DIFile::CSK_SHA1)
       .Case("CSK_SHA256", DIFile::CSK_SHA256)
+      .Case("CSK_SHA384", DIFile::CSK_SHA384)
+      .Case("CSK_SHA512", DIFile::CSK_SHA512)
       .Default(std::nullopt);
 }
 

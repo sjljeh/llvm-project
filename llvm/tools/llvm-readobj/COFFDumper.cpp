@@ -613,6 +613,8 @@ constexpr EnumStringDef<uint8_t> FileChecksumKindNamesDefs[] = {
     LLVM_READOBJ_ENUM_CLASS_ENT(FileChecksumKind, MD5),
     LLVM_READOBJ_ENUM_CLASS_ENT(FileChecksumKind, SHA1),
     LLVM_READOBJ_ENUM_CLASS_ENT(FileChecksumKind, SHA256),
+    LLVM_READOBJ_ENUM_CLASS_ENT(FileChecksumKind, SHA384),
+    LLVM_READOBJ_ENUM_CLASS_ENT(FileChecksumKind, SHA512),
 };
 constexpr auto FileChecksumKindNames =
     BUILD_ENUM_STRINGS(FileChecksumKindNamesDefs);

@@ -551,7 +551,14 @@ enum class ThunkOrdinal : uint8_t {
 enum class TrampolineType : uint16_t { TrampIncremental, BranchIsland };
 
 // These values correspond to the CV_SourceChksum_t enumeration.
-enum class FileChecksumKind : uint8_t { None, MD5, SHA1, SHA256 };
+enum class FileChecksumKind : uint8_t {
+  None,
+  MD5,
+  SHA1,
+  SHA256,
+  SHA384,
+  SHA512
+};
 
 enum LineFlags : uint16_t {
   LF_None = 0,
