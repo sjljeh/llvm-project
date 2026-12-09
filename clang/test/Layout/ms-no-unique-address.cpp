@@ -438,3 +438,58 @@ namespace ZeroSize {
   // CHECK:           |  nvsize=1, nvalign=1] 
 
 }
+
+namespace ConsecutiveEmpty {
+  struct EmptyTag {};
+
+  struct SimpleTwoEmpty {
+    int x;
+    [[msvc::no_unique_address]] EmptyTag e1;
+    [[msvc::no_unique_address]] EmptyTag e2;
+    int y;
+  };
+  static_assert(sizeof(SimpleTwoEmpty) == 8);
+  static_assert(__builtin_offsetof(SimpleTwoEmpty, x) == 0);
+  static_assert(__builtin_offsetof(SimpleTwoEmpty, e1) == 0);
+  static_assert(__builtin_offsetof(SimpleTwoEmpty, e2) == 4);
+  static_assert(__builtin_offsetof(SimpleTwoEmpty, y) == 4);
+
+  // CHECK:*** Dumping AST Record Layout
+  // CHECK:         0 | struct ConsecutiveEmpty::SimpleTwoEmpty
+  // CHECK-NEXT:    0 |   int x
+  // CHECK-NEXT:    0 |   struct ConsecutiveEmpty::EmptyTag e1 (empty)
+  // CHECK-NEXT:    4 |   struct ConsecutiveEmpty::EmptyTag e2 (empty)
+  // CHECK-NEXT:    4 |   int y
+  // CHECK-NEXT:      | [sizeof=8, align=4,
+  // CHECK-NEXT:      |  nvsize=8, nvalign=4]
+
+  struct RichStruct {
+    unsigned int a : 5;
+    unsigned int b : 11;
+    unsigned int : 0;
+    unsigned int c : 7;
+    union {
+      int i;
+      float f;
+      struct { unsigned short lo, hi; };
+    };
+    struct Nested { int x; double y; } nested;
+    [[msvc::no_unique_address]] EmptyTag tag1;
+    [[msvc::no_unique_address]] EmptyTag tag2;
+    int tail;
+  };
+  static_assert(sizeof(RichStruct) == 40);
+  static_assert(__builtin_offsetof(RichStruct, nested) == 16);
+  static_assert(__builtin_offsetof(RichStruct, tag1) == 8);
+  static_assert(__builtin_offsetof(RichStruct, tag2) == 32);
+  static_assert(__builtin_offsetof(RichStruct, tail) == 36);
+
+  // CHECK:*** Dumping AST Record Layout
+  // CHECK:         0 | struct ConsecutiveEmpty::RichStruct
+  // CHECK:        16 |   struct ConsecutiveEmpty::RichStruct::Nested nested
+  // CHECK:         8 |   struct ConsecutiveEmpty::EmptyTag tag1 (empty)
+  // CHECK-NEXT:   32 |   struct ConsecutiveEmpty::EmptyTag tag2 (empty)
+  // CHECK-NEXT:   36 |   int tail
+  // CHECK-NEXT:      | [sizeof=40, align=8,
+  // CHECK-NEXT:      |  nvsize=40, nvalign=8]
+}
