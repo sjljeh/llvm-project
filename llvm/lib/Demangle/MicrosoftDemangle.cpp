@@ -21,14 +21,141 @@
 #include "llvm/Demangle/StringViewExtras.h"
 #include "llvm/Demangle/Utility.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstring>
 #include <optional>
 #include <string_view>
 #include <tuple>
 
 using namespace llvm;
 using namespace ms_demangle;
+
+namespace {
+
+struct ThisParamTypeNode : public TypeNode {
+  explicit ThisParamTypeNode(TypeNode *Inner)
+      : TypeNode(NodeKind::IntrinsicType), Inner(Inner) {}
+
+  void outputPre(OutputBuffer &OB, OutputFlags Flags) const override {
+    OB << "this ";
+    Inner->outputPre(OB, Flags);
+  }
+
+  void outputPost(OutputBuffer &OB, OutputFlags Flags) const override {
+    Inner->outputPost(OB, Flags);
+  }
+
+  TypeNode *Inner = nullptr;
+};
+
+struct FloatLiteralNode : public Node {
+  explicit FloatLiteralNode(double Value)
+      : Node(NodeKind::Unknown), Value(Value) {}
+
+  void output(OutputBuffer &OB, OutputFlags) const override {
+    char Buf[512];
+    int Len = std::snprintf(Buf, sizeof(Buf), "%f", Value);
+    if (Len > 0) {
+      size_t CopyLen = std::min(static_cast<size_t>(Len), sizeof(Buf) - 1);
+      OB << std::string_view(Buf, CopyLen);
+    }
+  }
+
+  double Value = 0.0;
+};
+
+struct TypedFieldNTTPNode : public Node {
+  TypedFieldNTTPNode(TypeNode *Type, Node *Value)
+      : Node(NodeKind::Unknown), Type(Type), Value(Value) {}
+
+  void output(OutputBuffer &OB, OutputFlags Flags) const override {
+    Type->output(OB, Flags);
+    OB << ":";
+    Value->output(OB, Flags);
+  }
+
+  TypeNode *Type = nullptr;
+  Node *Value = nullptr;
+};
+
+struct AggregateNTTPNode : public Node {
+  AggregateNTTPNode(TypeNode *Type, NodeArrayNode *Elements)
+      : Node(NodeKind::Unknown), Type(Type), Elements(Elements) {}
+
+  void output(OutputBuffer &OB, OutputFlags Flags) const override {
+    Type->output(OB, Flags);
+    OB << "{";
+    if (Elements) {
+      std::string_view Sep = (Flags & OF_CompactTemplateLists) ? "," : ", ";
+      Elements->output(OB, Flags, Sep);
+    }
+    OB << "}";
+  }
+
+  TypeNode *Type = nullptr;
+  NodeArrayNode *Elements = nullptr;
+};
+
+struct UnionNTTPNode : public Node {
+  UnionNTTPNode(TypeNode *Type, std::string_view Member, Node *Value)
+      : Node(NodeKind::Unknown), Type(Type), Member(Member), Value(Value) {}
+
+  void output(OutputBuffer &OB, OutputFlags Flags) const override {
+    Type->output(OB, Flags);
+    OB << "{";
+    if (Value) {
+      OB << Member << ":";
+      Value->output(OB, Flags);
+    }
+    OB << "}";
+  }
+
+  TypeNode *Type = nullptr;
+  std::string_view Member;
+  Node *Value = nullptr;
+};
+
+struct MemberSubobjectNTTPNode : public Node {
+  MemberSubobjectNTTPNode(Node *Base, std::string_view Member)
+      : Node(NodeKind::Unknown), Base(Base), Member(Member) {}
+
+  void output(OutputBuffer &OB, OutputFlags Flags) const override {
+    Base->output(OB, Flags);
+    OB << "." << Member;
+  }
+
+  Node *Base = nullptr;
+  std::string_view Member;
+};
+
+struct ArraySubobjectNTTPNode : public Node {
+  ArraySubobjectNTTPNode(Node *Base, Node *Index)
+      : Node(NodeKind::Unknown), Base(Base), Index(Index) {}
+
+  void output(OutputBuffer &OB, OutputFlags Flags) const override {
+    Base->output(OB, Flags);
+    OB << "[";
+    Index->output(OB, Flags);
+    OB << "]";
+  }
+
+  Node *Base = nullptr;
+  Node *Index = nullptr;
+};
+
+struct TemplateParamObjectIdentifierNode : public NamedIdentifierNode {
+  explicit TemplateParamObjectIdentifierNode(Node *Value) : Value(Value) {}
+
+  void output(OutputBuffer &OB, OutputFlags Flags) const override {
+    Value->output(OB, Flags);
+  }
+
+  Node *Value = nullptr;
+};
+
+} // namespace
 
 static bool startsWithDigit(std::string_view S) {
   return !S.empty() && std::isdigit(S.front());
@@ -501,6 +628,32 @@ Demangler::demangleInitFiniStub(std::string_view &MangledName,
 }
 
 SymbolNode *Demangler::demangleSpecialIntrinsic(std::string_view &MangledName) {
+  if (consumeFront(MangledName, "?__N")) {
+    // C++20 template parameter object: ??__N<unprefixed-nttp>@
+    if (MangledName.empty() ||
+        (MangledName.front() != '2' && MangledName.front() != '3' &&
+         MangledName.front() != '7')) {
+      Error = true;
+      return nullptr;
+    }
+    char *Buf = Arena.allocUnalignedBuffer(MangledName.size() + 1);
+    Buf[0] = '$';
+    std::memcpy(Buf + 1, MangledName.data(), MangledName.size());
+    std::string_view SV(Buf, MangledName.size() + 1);
+    NodeArrayNode *Arr = demangleTemplateParameterList(SV);
+    if (Error || !Arr || Arr->Count != 1) {
+      Error = true;
+      return nullptr;
+    }
+    size_t Consumed = static_cast<size_t>(SV.data() - (Buf + 1));
+    MangledName.remove_prefix(Consumed);
+
+    auto *Id = Arena.alloc<TemplateParamObjectIdentifierNode>(Arr->Nodes[0]);
+    VariableSymbolNode *VSN = Arena.alloc<VariableSymbolNode>();
+    VSN->Name = synthesizeQualifiedName(Arena, Id);
+    return VSN;
+  }
+
   SpecialIntrinsicKind SIK = consumeSpecialIntrinsicKind(MangledName);
 
   switch (SIK) {
@@ -1942,8 +2095,14 @@ Demangler::demangleFunctionType(std::string_view &MangledName,
 FunctionSymbolNode *
 Demangler::demangleFunctionEncoding(std::string_view &MangledName) {
   FuncClass ExtraFlags = FC_None;
-  if (consumeFront(MangledName, "$$J0"))
-    ExtraFlags = FC_ExternC;
+  while (true) {
+    if (consumeFront(MangledName, "$$J0"))
+      ExtraFlags = FuncClass(ExtraFlags | FC_ExternC);
+    else if (consumeFront(MangledName, "$$h"))
+      continue; // ARM64EC hybrid function marker.
+    else
+      break;
+  }
 
   if (MangledName.empty()) {
     Error = true;
@@ -2287,11 +2446,15 @@ Demangler::demangleFunctionParameterList(std::string_view &MangledName,
     }
 
     size_t OldSize = MangledName.size();
+    bool IsExplicitThis = consumeFront(MangledName, "_V");
 
     *Current = Arena.alloc<NodeList>();
     TypeNode *TN = demangleType(MangledName, QualifierMangleMode::Drop);
     if (!TN || Error)
       return nullptr;
+
+    if (IsExplicitThis)
+      TN = Arena.alloc<ThisParamTypeNode>(TN);
 
     (*Current)->N = TN;
 
@@ -2326,55 +2489,22 @@ Demangler::demangleFunctionParameterList(std::string_view &MangledName,
 
 NodeArrayNode *
 Demangler::demangleTemplateParameterList(std::string_view &MangledName) {
-  NodeList *Head = nullptr;
-  NodeList **Current = &Head;
-  size_t Count = 0;
-
-  while (!llvm::itanium_demangle::starts_with(MangledName, '@')) {
-    if (consumeFront(MangledName, "$S") || consumeFront(MangledName, "$$V") ||
-        consumeFront(MangledName, "$$$V") || consumeFront(MangledName, "$$Z")) {
-      // parameter pack separator
-      continue;
+  constexpr unsigned MaxNTTPDepth = 256;
+  auto ParseNTTP = [&](auto &Self, bool HasDollar, unsigned Depth) -> Node * {
+    if (Depth >= MaxNTTPDepth || MangledName.empty()) {
+      Error = true;
+      return nullptr;
     }
 
-    ++Count;
-
-    // Template parameter lists don't participate in back-referencing.
-    *Current = Arena.alloc<NodeList>();
-
-    NodeList &TP = **Current;
-
-    // <auto-nttp> ::= $ M <type> <nttp>
-    const bool IsAutoNTTP = consumeFront(MangledName, "$M");
-    if (IsAutoNTTP) {
-      // The deduced type of the auto NTTP parameter isn't printed so
-      // we want to ignore the AST created from demangling the type.
-      //
-      // TODO: Avoid the extra allocations to the bump allocator in this case.
-      (void)demangleType(MangledName, QualifierMangleMode::Drop);
-      if (Error)
-        return nullptr;
-    }
-
-    TemplateParameterReferenceNode *TPRN = nullptr;
-    if (consumeFront(MangledName, "$$Y")) {
-      // Template alias
-      TP.N = demangleFullyQualifiedTypeName(MangledName);
-    } else if (consumeFront(MangledName, "$$B")) {
-      // Array
-      TP.N = demangleType(MangledName, QualifierMangleMode::Drop);
-    } else if (consumeFront(MangledName, "$$C")) {
-      // Type has qualifiers.
-      TP.N = demangleType(MangledName, QualifierMangleMode::Mangle);
-    } else if (startsWith(MangledName, "$1", "1", !IsAutoNTTP) ||
-               startsWith(MangledName, "$H", "H", !IsAutoNTTP) ||
-               startsWith(MangledName, "$I", "I", !IsAutoNTTP) ||
-               startsWith(MangledName, "$J", "J", !IsAutoNTTP)) {
-      // Pointer to member
-      TP.N = TPRN = Arena.alloc<TemplateParameterReferenceNode>();
+    if (startsWith(MangledName, "$1", "1", HasDollar) ||
+        startsWith(MangledName, "$H", "H", HasDollar) ||
+        startsWith(MangledName, "$I", "I", HasDollar) ||
+        startsWith(MangledName, "$J", "J", HasDollar)) {
+      // Pointer to member or symbol
+      auto *TPRN = Arena.alloc<TemplateParameterReferenceNode>();
       TPRN->IsMemberPointer = true;
 
-      if (!IsAutoNTTP)
+      if (HasDollar)
         MangledName.remove_prefix(1); // Remove leading '$'
 
       // 1 - single inheritance       <name>
@@ -2411,20 +2541,30 @@ Demangler::demangleTemplateParameterList(std::string_view &MangledName) {
       default:
         DEMANGLE_UNREACHABLE;
       }
+      if (Error)
+        return nullptr;
       TPRN->Affinity = PointerAffinity::Pointer;
       TPRN->Symbol = S;
-    } else if (llvm::itanium_demangle::starts_with(MangledName, "$E?")) {
-      consumeFront(MangledName, "$E");
+      return TPRN;
+    }
+
+    if (startsWith(MangledName, "$E?", "E?", HasDollar)) {
+      consumeFront(MangledName, "$E", "E", HasDollar);
       // Reference to symbol
-      TP.N = TPRN = Arena.alloc<TemplateParameterReferenceNode>();
+      auto *TPRN = Arena.alloc<TemplateParameterReferenceNode>();
       TPRN->Symbol = parse(MangledName);
+      if (Error)
+        return nullptr;
       TPRN->Affinity = PointerAffinity::Reference;
-    } else if (startsWith(MangledName, "$F", "F", !IsAutoNTTP) ||
-               startsWith(MangledName, "$G", "G", !IsAutoNTTP)) {
-      TP.N = TPRN = Arena.alloc<TemplateParameterReferenceNode>();
+      return TPRN;
+    }
+
+    if (startsWith(MangledName, "$F", "F", HasDollar) ||
+        startsWith(MangledName, "$G", "G", HasDollar)) {
+      auto *TPRN = Arena.alloc<TemplateParameterReferenceNode>();
 
       // Data member pointer.
-      if (!IsAutoNTTP)
+      if (HasDollar)
         MangledName.remove_prefix(1); // Remove leading '$'
       char InheritanceSpecifier = MangledName.front();
       MangledName.remove_prefix(1);
@@ -2443,16 +2583,241 @@ Demangler::demangleTemplateParameterList(std::string_view &MangledName) {
       default:
         DEMANGLE_UNREACHABLE;
       }
+      if (Error)
+        return nullptr;
       TPRN->IsMemberPointer = true;
+      return TPRN;
+    }
 
-    } else if (consumeFront(MangledName, "$0", "0", !IsAutoNTTP)) {
+    if (consumeFront(MangledName, "$0", "0", HasDollar)) {
       // Integral non-type template parameter
       bool IsNegative = false;
       uint64_t Value = 0;
       std::tie(Value, IsNegative) = demangleNumber(MangledName);
+      if (Error)
+        return nullptr;
+      return Arena.alloc<IntegerLiteralNode>(Value, IsNegative);
+    }
 
-      TP.N = Arena.alloc<IntegerLiteralNode>(Value, IsNegative);
-    } else {
+    if (consumeFront(MangledName, "$A", "A", HasDollar)) {
+      // C++20 float non-type template parameter (32-bit IEEE-754 bits)
+      uint64_t Bits = demangleUnsigned(MangledName);
+      if (Error || Bits > UINT32_MAX) {
+        Error = true;
+        return nullptr;
+      }
+      uint32_t Bits32 = static_cast<uint32_t>(Bits);
+      float Val = 0.0f;
+      std::memcpy(&Val, &Bits32, sizeof(Val));
+      return Arena.alloc<FloatLiteralNode>(static_cast<double>(Val));
+    }
+
+    if (consumeFront(MangledName, "$B", "B", HasDollar)) {
+      // C++20 double non-type template parameter (64-bit IEEE-754 bits)
+      uint64_t Bits = demangleUnsigned(MangledName);
+      if (Error)
+        return nullptr;
+      double Val = 0.0;
+      std::memcpy(&Val, &Bits, sizeof(Val));
+      return Arena.alloc<FloatLiteralNode>(Val);
+    }
+
+    if (consumeFront(MangledName, "$6", "6", HasDollar)) {
+      // C++20 member subobject pointer/reference: 6 <base> <member>@ @
+      Node *Base = Self(Self, /*HasDollar=*/false, Depth + 1);
+      if (Error || !Base) {
+        Error = true;
+        return nullptr;
+      }
+      std::string_view Member =
+          demangleSimpleString(MangledName, /*Memorize=*/false);
+      if (Error || !consumeFront(MangledName, '@')) {
+        Error = true;
+        return nullptr;
+      }
+      return Arena.alloc<MemberSubobjectNTTPNode>(Base, Member);
+    }
+
+    if (consumeFront(MangledName, "$C", "C", HasDollar)) {
+      // C++20 array element subobject pointer/reference: C <base> <index> @
+      Node *Base = Self(Self, /*HasDollar=*/false, Depth + 1);
+      if (Error || !Base) {
+        Error = true;
+        return nullptr;
+      }
+      Node *Index = Self(Self, /*HasDollar=*/false, Depth + 1);
+      if (Error || !Index || !consumeFront(MangledName, '@')) {
+        Error = true;
+        return nullptr;
+      }
+      return Arena.alloc<ArraySubobjectNTTPNode>(Base, Index);
+    }
+
+    if (consumeFront(MangledName, "$2", "2", HasDollar)) {
+      // C++20 class/struct non-type template parameter:
+      //   2 <class-type> (<nested-aggregate> | <field-type> <nttp>)* @
+      TypeNode *ClassTy = demangleType(MangledName, QualifierMangleMode::Drop);
+      if (Error || !ClassTy) {
+        Error = true;
+        return nullptr;
+      }
+      NodeList *FieldHead = nullptr;
+      NodeList **FieldCur = &FieldHead;
+      size_t FieldCount = 0;
+      while (!consumeFront(MangledName, '@')) {
+        if (MangledName.empty()) {
+          Error = true;
+          return nullptr;
+        }
+        Node *FieldNode = nullptr;
+        char Next = MangledName.front();
+        if (Next == '2' || Next == '3' || Next == '7') {
+          FieldNode = Self(Self, /*HasDollar=*/false, Depth + 1);
+        } else {
+          TypeNode *FieldTy =
+              consumeFront(MangledName, "$$C")
+                  ? demangleType(MangledName, QualifierMangleMode::Mangle)
+                  : demangleType(MangledName, QualifierMangleMode::Drop);
+          if (Error || !FieldTy) {
+            Error = true;
+            return nullptr;
+          }
+          Node *FieldVal = Self(Self, /*HasDollar=*/false, Depth + 1);
+          if (Error || !FieldVal) {
+            Error = true;
+            return nullptr;
+          }
+          FieldNode = Arena.alloc<TypedFieldNTTPNode>(FieldTy, FieldVal);
+        }
+        if (Error || !FieldNode) {
+          Error = true;
+          return nullptr;
+        }
+        *FieldCur = Arena.alloc<NodeList>();
+        (*FieldCur)->N = FieldNode;
+        FieldCur = &(*FieldCur)->Next;
+        ++FieldCount;
+      }
+      NodeArrayNode *Fields =
+          FieldCount > 0 ? nodeListToNodeArray(Arena, FieldHead, FieldCount)
+                         : nullptr;
+      return Arena.alloc<AggregateNTTPNode>(ClassTy, Fields);
+    }
+
+    if (consumeFront(MangledName, "$3", "3", HasDollar)) {
+      // C++20 array non-type template parameter:
+      //   3 <elem-type> (<nttp> @)* @
+      TypeNode *ElemTy =
+          consumeFront(MangledName, "$$C")
+              ? demangleType(MangledName, QualifierMangleMode::Mangle)
+              : demangleType(MangledName, QualifierMangleMode::Drop);
+      if (Error || !ElemTy) {
+        Error = true;
+        return nullptr;
+      }
+      NodeList *ElemHead = nullptr;
+      NodeList **ElemCur = &ElemHead;
+      size_t ElemCount = 0;
+      while (!consumeFront(MangledName, '@')) {
+        if (MangledName.empty()) {
+          Error = true;
+          return nullptr;
+        }
+        Node *ElemVal = Self(Self, /*HasDollar=*/false, Depth + 1);
+        if (Error || !ElemVal || !consumeFront(MangledName, '@')) {
+          Error = true;
+          return nullptr;
+        }
+        *ElemCur = Arena.alloc<NodeList>();
+        (*ElemCur)->N = ElemVal;
+        ElemCur = &(*ElemCur)->Next;
+        ++ElemCount;
+      }
+      NodeArrayNode *Elems =
+          ElemCount > 0 ? nodeListToNodeArray(Arena, ElemHead, ElemCount)
+                        : nullptr;
+      return Arena.alloc<AggregateNTTPNode>(ElemTy, Elems);
+    }
+
+    if (consumeFront(MangledName, "$7", "7", HasDollar)) {
+      // C++20 union non-type template parameter:
+      //   7 <union-type> (@ | <member-name>@ <nttp> @)
+      TypeNode *UnionTy = demangleType(MangledName, QualifierMangleMode::Drop);
+      if (Error || !UnionTy) {
+        Error = true;
+        return nullptr;
+      }
+      if (consumeFront(MangledName, '@'))
+        return Arena.alloc<UnionNTTPNode>(UnionTy, std::string_view{}, nullptr);
+      std::string_view Member =
+          demangleSimpleString(MangledName, /*Memorize=*/false);
+      if (Error)
+        return nullptr;
+      Node *Val = Self(Self, /*HasDollar=*/false, Depth + 1);
+      if (Error || !Val || !consumeFront(MangledName, '@')) {
+        Error = true;
+        return nullptr;
+      }
+      return Arena.alloc<UnionNTTPNode>(UnionTy, Member, Val);
+    }
+
+    return nullptr;
+  };
+
+  NodeList *Head = nullptr;
+  NodeList **Current = &Head;
+  size_t Count = 0;
+
+  while (!llvm::itanium_demangle::starts_with(MangledName, '@')) {
+    if (MangledName.empty()) {
+      Error = true;
+      return nullptr;
+    }
+    if (consumeFront(MangledName, "$S") || consumeFront(MangledName, "$$V") ||
+        consumeFront(MangledName, "$$$V") || consumeFront(MangledName, "$$Z")) {
+      // parameter pack separator
+      continue;
+    }
+
+    ++Count;
+
+    // Template parameter lists don't participate in back-referencing.
+    *Current = Arena.alloc<NodeList>();
+
+    NodeList &TP = **Current;
+
+    // <auto-nttp> ::= $ M <type> <nttp>
+    const bool IsAutoNTTP = consumeFront(MangledName, "$M");
+    if (IsAutoNTTP) {
+      // The deduced type of the auto NTTP parameter isn't printed so
+      // we want to ignore the AST created from demangling the type.
+      //
+      // TODO: Avoid the extra allocations to the bump allocator in this case.
+      if (consumeFront(MangledName, "$$C"))
+        (void)demangleType(MangledName, QualifierMangleMode::Mangle);
+      else
+        (void)demangleType(MangledName, QualifierMangleMode::Drop);
+      if (Error)
+        return nullptr;
+    }
+
+    if (IsAutoNTTP) {
+      TP.N = ParseNTTP(ParseNTTP, /*HasDollar=*/false, /*Depth=*/0);
+      if (!TP.N)
+        Error = true;
+    } else if (consumeFront(MangledName, "$$Y")) {
+      // Template alias
+      TP.N = demangleFullyQualifiedTypeName(MangledName);
+    } else if (consumeFront(MangledName, "$$B")) {
+      // Array
+      TP.N = demangleType(MangledName, QualifierMangleMode::Drop);
+    } else if (consumeFront(MangledName, "$$C")) {
+      // Type has qualifiers.
+      TP.N = demangleType(MangledName, QualifierMangleMode::Mangle);
+    } else if (Node *NTTP =
+                   ParseNTTP(ParseNTTP, /*HasDollar=*/true, /*Depth=*/0)) {
+      TP.N = NTTP;
+    } else if (!Error) {
       TP.N = demangleType(MangledName, QualifierMangleMode::Drop);
     }
     if (Error)
