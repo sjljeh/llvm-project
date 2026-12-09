@@ -16,7 +16,8 @@
 ; CHECK-NEXT:     Compile3Sym {
 ; CHECK-NEXT:       Kind: S_COMPILE3 (0x113C)
 ; CHECK-NEXT:       Language: C (0x0)
-; CHECK-NEXT:       Flags [ (0x0)
+; CHECK-NEXT:       Flags [ (0x4000)
+; CHECK-NEXT:         HotPatch (0x4000)
 ; CHECK-NEXT:       ]
 ; CHECK-NEXT:       Machine: X64 (0xD0)
 ; CHECK-NEXT:       FrontendVersion:

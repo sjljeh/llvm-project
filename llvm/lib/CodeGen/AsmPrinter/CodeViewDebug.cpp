@@ -71,6 +71,7 @@
 #include <cctype>
 #include <cstddef>
 #include <limits>
+#include <mutex>
 
 using namespace llvm;
 using namespace llvm::codeview;
@@ -82,6 +83,93 @@ static cl::opt<bool> UseTagRecord2(
     cl::init(false));
 
 namespace {
+struct FuncDbgBounds {
+  const MachineInstr *PrologEndMI = nullptr;
+  const MachineInstr *EpilogBeginMI = nullptr;
+  MCSymbol *DbgStart = nullptr;
+  MCSymbol *DbgEnd = nullptr;
+};
+
+struct FuncDbgBoundsRegistry {
+  std::mutex Mtx;
+  DenseMap<const void *, FuncDbgBounds> Map;
+};
+
+FuncDbgBoundsRegistry &getFuncDbgBoundsRegistry() {
+  static FuncDbgBoundsRegistry Registry;
+  return Registry;
+}
+
+std::pair<const MachineInstr *, const MachineInstr *>
+findPrologEndAndEpilogBegin(const MachineFunction &MF) {
+  if (MF.empty())
+    return {nullptr, nullptr};
+
+  const MachineInstr *PrologEndMI = nullptr;
+  const MachineInstr *EpilogBeginMI = nullptr;
+
+  // Find the last FrameSetup instruction in the entry block (including
+  // SEH_EndPrologue), then take the first non-meta instruction after it.
+  const MachineBasicBlock &EntryMBB = MF.front();
+  const MachineInstr *LastFrameSetup = nullptr;
+  bool HasNonMetaBeforeFrameSetup = false;
+  bool SawNonMeta = false;
+  for (const MachineInstr &MI : EntryMBB) {
+    if (!MI.isMetaInstruction())
+      SawNonMeta = true;
+    if (MI.getFlag(MachineInstr::FrameSetup)) {
+      LastFrameSetup = &MI;
+      if (SawNonMeta)
+        HasNonMetaBeforeFrameSetup = true;
+    }
+  }
+  if (LastFrameSetup && HasNonMetaBeforeFrameSetup) {
+    for (MachineBasicBlock::const_iterator
+             It = std::next(LastFrameSetup->getIterator()),
+             End = EntryMBB.end();
+         It != End; ++It) {
+      if (!It->isMetaInstruction()) {
+        PrologEndMI = &*It;
+        break;
+      }
+    }
+    if (!PrologEndMI) {
+      auto NextMBB = std::next(EntryMBB.getIterator());
+      if (NextMBB != MF.end() && !NextMBB->isBeginSection() &&
+          !NextMBB->isEHFuncletEntry()) {
+        for (const MachineInstr &MI : *NextMBB) {
+          if (!MI.isMetaInstruction()) {
+            PrologEndMI = &MI;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  // Find the epilogue start in the last return block belonging to the main
+  // function section (before any basic block section split or EH funclet).
+  for (const MachineBasicBlock &MBB : MF) {
+    if (&MBB != &EntryMBB && (MBB.isBeginSection() || MBB.isEHFuncletEntry()))
+      break;
+    if (!MBB.isReturnBlock())
+      continue;
+    const MachineInstr *BlockEpilogBegin = nullptr;
+    for (const MachineInstr &MI : MBB) {
+      if (MI.isMetaInstruction())
+        continue;
+      if (MI.getFlag(MachineInstr::FrameDestroy) || MI.isReturn()) {
+        BlockEpilogBegin = &MI;
+        break;
+      }
+    }
+    if (BlockEpilogBegin)
+      EpilogBeginMI = BlockEpilogBegin;
+  }
+
+  return {PrologEndMI, EpilogBeginMI};
+}
+
 class CVMCAdapter : public CodeViewRecordStreamer {
 public:
   CVMCAdapter(MCStreamer &OS, TypeCollection &TypeTable)
@@ -936,13 +1024,18 @@ void CodeViewDebug::emitCompilerInformation() {
   }
   using ArchType = llvm::Triple::ArchType;
   const Module *M = MMI->getModule();
+  if (llvm::any_of(*M, [](const Function &F) {
+        return !F.isDeclaration() && F.hasStackProtectorFnAttr();
+      })) {
+    Flags |= static_cast<uint32_t>(CompileSym3Flags::SecurityChecks);
+  }
   ArchType Arch = M->getTargetTriple().getArch();
   // The module flag survives LTO, and is reset to 0 if any merged module lacks
-  // it.
+  // it. On x86_64, ARM64, and Thumb, MSVC always emits HotPatch.
   auto *HotpatchFlag =
       mdconst::extract_or_null<ConstantInt>(M->getModuleFlag("ms-hotpatch"));
   if ((HotpatchFlag && HotpatchFlag->isOne()) || Arch == ArchType::thumb ||
-      Arch == ArchType::aarch64) {
+      Arch == ArchType::aarch64 || Arch == ArchType::x86_64) {
     Flags |= static_cast<uint32_t>(CompileSym3Flags::HotPatch);
   }
 
@@ -1318,10 +1411,27 @@ void CodeViewDebug::emitDebugInfoForFunction(const Function *GV,
     // code is located and what's its size:
     OS.AddComment("Code size");
     OS.emitAbsoluteSymbolDiff(FI.End, Fn, 4);
+    MCSymbol *DbgStart = nullptr;
+    MCSymbol *DbgEnd = nullptr;
+    {
+      auto &Reg = getFuncDbgBoundsRegistry();
+      std::lock_guard<std::mutex> Lock(Reg.Mtx);
+      if (auto It = Reg.Map.find(&FI); It != Reg.Map.end()) {
+        DbgStart = It->second.DbgStart;
+        DbgEnd = It->second.DbgEnd;
+        Reg.Map.erase(It);
+      }
+    }
     OS.AddComment("Offset after prologue");
-    OS.emitInt32(0);
+    if (DbgStart)
+      OS.emitAbsoluteSymbolDiff(DbgStart, Fn, 4);
+    else
+      OS.emitInt32(0);
     OS.AddComment("Offset before epilogue");
-    OS.emitInt32(0);
+    if (DbgEnd)
+      OS.emitAbsoluteSymbolDiff(DbgEnd, Fn, 4);
+    else
+      OS.emitInt32(0);
     OS.AddComment("Function type index");
     OS.emitInt32(getFuncIdForSubprogram(GV->getSubprogram()).getIndex());
     OS.AddComment("Function section relative address");
@@ -1757,6 +1867,13 @@ void CodeViewDebug::beginFunctionImpl(const MachineFunction *MF) {
   bool isThumb = MMI->getModule()->getTargetTriple().getArch() ==
                  llvm::Triple::ArchType::thumb;
   discoverJumpTableBranches(MF, isThumb);
+
+  auto [PrologEndMI, EpilogBeginMI] = findPrologEndAndEpilogBegin(*MF);
+  if (PrologEndMI || EpilogBeginMI) {
+    auto &Reg = getFuncDbgBoundsRegistry();
+    std::lock_guard<std::mutex> Lock(Reg.Mtx);
+    Reg.Map[CurFn] = {PrologEndMI, EpilogBeginMI, nullptr, nullptr};
+  }
 }
 
 static bool shouldEmitUdt(const DIType *T) {
@@ -2489,6 +2606,12 @@ struct llvm::ClassInfo {
 
 void CodeViewDebug::clear() {
   assert(CurFn == nullptr);
+  if (!FnDebugInfo.empty()) {
+    auto &Reg = getFuncDbgBoundsRegistry();
+    std::lock_guard<std::mutex> Lock(Reg.Mtx);
+    for (const auto &P : FnDebugInfo)
+      Reg.Map.erase(P.second.get());
+  }
   FileIdMap.clear();
   FnDebugInfo.clear();
   FileToFilepathMap.clear();
@@ -3256,6 +3379,11 @@ void CodeViewDebug::endFunctionImpl(const MachineFunction *MF) {
   // Don't emit anything if we don't have any line tables.
   // Thunks are compiler-generated and probably won't have source correlation.
   if (!CurFn->HaveLineInfo && !GV.getSubprogram()->isThunk()) {
+    {
+      auto &Reg = getFuncDbgBoundsRegistry();
+      std::lock_guard<std::mutex> Lock(Reg.Mtx);
+      Reg.Map.erase(CurFn);
+    }
     FnDebugInfo.erase(&GV);
     CurFn = nullptr;
     return;
@@ -3304,6 +3432,28 @@ static bool isUsableDebugLoc(DebugLoc DL) {
 
 void CodeViewDebug::beginInstruction(const MachineInstr *MI) {
   DebugHandlerBase::beginInstruction(MI);
+
+  // Record prologue-end / epilogue-begin labels before emitting .cv_loc so
+  // assembly keeps .cv_loc immediately before its instruction.
+  if (Asm && CurFn && !MI->isMetaInstruction()) {
+    auto &Reg = getFuncDbgBoundsRegistry();
+    std::lock_guard<std::mutex> Lock(Reg.Mtx);
+    if (auto It = Reg.Map.find(CurFn); It != Reg.Map.end()) {
+      FuncDbgBounds &Bounds = It->second;
+      if (MI == Bounds.PrologEndMI && !Bounds.DbgStart) {
+        Bounds.DbgStart = MMI->getContext().createTempSymbol("cv_dbg_start");
+        OS.emitLabel(Bounds.DbgStart);
+      }
+      if (MI == Bounds.EpilogBeginMI && !Bounds.DbgEnd) {
+        if (Bounds.PrologEndMI == Bounds.EpilogBeginMI && Bounds.DbgStart) {
+          Bounds.DbgEnd = Bounds.DbgStart;
+        } else {
+          Bounds.DbgEnd = MMI->getContext().createTempSymbol("cv_dbg_end");
+          OS.emitLabel(Bounds.DbgEnd);
+        }
+      }
+    }
+  }
 
   // Ignore DBG_VALUE and DBG_LABEL locations and function prologue.
   if (!Asm || !CurFn || MI->isDebugInstr() ||

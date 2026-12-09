@@ -17,7 +17,7 @@
 ; CHECK-NEXT: .short	.Ltmp5-.Ltmp4                   # Record length
 ; CHECK-NEXT: .Ltmp4:
 ; CHECK-NEXT: .short	4412                            # Record kind: S_COMPILE3
-; CHECK-NEXT: .long	3                               # Flags and language
+; CHECK-NEXT: .long	16387                           # Flags and language
 ; CHECK-NEXT: .short	208                             # CPUType
 ; CHECK-NEXT: .short	0                               # Frontend version
 ; CHECK-NEXT: .short	0

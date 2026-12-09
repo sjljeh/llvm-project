@@ -1,22 +1,25 @@
 ; RUN: split-file %s %t
-; RUN: llc -mtriple=x86_64-pc-windows-msvc -filetype=obj %t/hotpatch.ll -o - \
+; RUN: llc -mtriple=i686-pc-windows-msvc -filetype=obj %t/hotpatch.ll -o - \
 ; RUN:   | llvm-readobj --codeview - | FileCheck %s --check-prefix=HOTPATCH
 
-;; The S_COMPILE3 HotPatch flag comes from the "ms-hotpatch" module flag.
-;; Merging hotpatchable modules preserves it, but merging with a module
-;; compiled without /hotpatch resets the flag to 0.
+;; On 32-bit x86, the S_COMPILE3 HotPatch flag comes from the "ms-hotpatch"
+;; module flag. Merging hotpatchable modules preserves it, but merging with a
+;; module compiled without /hotpatch resets the flag to 0. On x86_64, HotPatch
+;; is always set (matching MSVC cl.exe).
 ; RUN: llvm-link %t/hotpatch.ll %t/hotpatch2.ll -o %t/hotpatch.bc
 ; RUN: llvm-dis %t/hotpatch.bc -o - | FileCheck %s --check-prefix=MERGED-HOTPATCH
-; RUN: llc -mtriple=x86_64-pc-windows-msvc -filetype=obj %t/hotpatch.bc -o - \
+; RUN: llc -mtriple=i686-pc-windows-msvc -filetype=obj %t/hotpatch.bc -o - \
 ; RUN:   | llvm-readobj --codeview - | FileCheck %s --check-prefix=HOTPATCH
-; RUN: llc -mtriple=x86_64-pc-windows-msvc -filetype=obj %t/no-hotpatch.ll -o - \
+; RUN: llc -mtriple=i686-pc-windows-msvc -filetype=obj %t/no-hotpatch.ll -o - \
 ; RUN:   | llvm-readobj --codeview - | FileCheck %s --check-prefix=NO-HOTPATCH
 ; RUN: llvm-link %t/hotpatch.ll %t/no-hotpatch.ll -o %t/merged.bc
 ; RUN: llvm-dis %t/merged.bc -o - | FileCheck %s --check-prefix=MERGED
-; RUN: llc -mtriple=x86_64-pc-windows-msvc -filetype=obj %t/merged.bc -o - \
+; RUN: llc -mtriple=i686-pc-windows-msvc -filetype=obj %t/merged.bc -o - \
 ; RUN:   | llvm-readobj --codeview - | FileCheck %s --check-prefix=NO-HOTPATCH
 ; RUN: llvm-link %t/no-hotpatch.ll %t/hotpatch.ll -o %t/merged-reverse.bc
 ; RUN: llvm-dis %t/merged-reverse.bc -o - | FileCheck %s --check-prefix=MERGED
+; RUN: llc -mtriple=x86_64-pc-windows-msvc -filetype=obj %t/no-hotpatch.ll -o - \
+; RUN:   | llvm-readobj --codeview - | FileCheck %s --check-prefix=HOTPATCH
 
 ; HOTPATCH:         Compile3Sym {
 ; HOTPATCH:           Flags [ (0x4000)

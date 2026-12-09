@@ -1,7 +1,8 @@
 ; RUN: llc < %s -filetype=obj | llvm-readobj --codeview - | FileCheck %s
 
 ; CHECK: Compile3Sym {
-; CHECK:   Flags [ (0x40000)
+; CHECK:   Flags [ (0x44000)
+; CHECK:     HotPatch (0x4000)
 ; CHECK:     PGO (0x40000)
 
 ; CHECK: DisplayName: foo
