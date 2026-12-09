@@ -2803,8 +2803,13 @@ MicrosoftRecordLayoutBuilder::getAdjustedElementInfo(
 }
 
 void MicrosoftRecordLayoutBuilder::layout(const RecordDecl *RD) {
-  // For C record layout, zero-sized records always have size 4.
-  MinEmptyStructSize = CharUnits::fromQuantity(4);
+  // Prior to VS 2026 (14.52 / _MSC_VER 1952), C zero-sized / flexible-array-
+  // only records had minimum size 4. Starting in 19.52, their size matches
+  // their alignment (at least 1 byte), matching C++.
+  MinEmptyStructSize =
+      Context.getLangOpts().isCompatibleWithMSVC(LangOptions::MSVC2026_2)
+          ? CharUnits::One()
+          : CharUnits::fromQuantity(4);
   initializeLayout(RD);
   layoutFields(RD);
   DataSize = Size = Size.alignTo(Alignment);
@@ -3330,8 +3335,11 @@ void MicrosoftRecordLayoutBuilder::finalizeLayout(const RecordDecl *RD) {
       LeadsWithZeroSizedBase = true;
     }
     // Zero-sized structures have size equal to their alignment if a
-    // __declspec(align) came into play.
-    if (RequiredAlignment >= MinEmptyStructSize)
+    // __declspec(align) came into play, or in C mode starting with MSVC 19.52
+    // where flexible-array-only structs have size equal to their alignment.
+    if (RequiredAlignment >= MinEmptyStructSize ||
+        (!isa<CXXRecordDecl>(RD) &&
+         Context.getLangOpts().isCompatibleWithMSVC(LangOptions::MSVC2026_2)))
       Size = Alignment;
     else
       Size = MinEmptyStructSize;
