@@ -3690,6 +3690,24 @@ defm ms_volatile : BoolFOption<"ms-volatile",
   PosFlag<SetTrue, [], [ClangOption, CC1Option],
           "Volatile loads and stores have acquire and release semantics">,
   NegFlag<SetFalse>>;
+defm arm64_aliased_neon_types : BoolFOption<"arm64-aliased-neon-types",
+  LangOpts<"ARM64AliasedNeonTypes">, DefaultTrue,
+  PosFlag<SetTrue, [], [ClangOption, CC1Option],
+          "Use aliased __n64/__n128 mangling for ARM64 NEON vectors under MS ABI">,
+  NegFlag<SetFalse, [], [ClangOption, CC1Option],
+          "Use distinct mangling for ARM64 NEON vectors under MS ABI">>;
+defm ms_enum_encoding : BoolFOption<"ms-enum-encoding",
+  LangOpts<"MSVCEnumEncoding">, DefaultFalse,
+  PosFlag<SetTrue, [], [ClangOption, CC1Option],
+          "Use MSVC 14.50 /Zc:enumEncoding ($D) mangling for enum NTTPs">,
+  NegFlag<SetFalse, [], [ClangOption, CC1Option],
+          "Disable MSVC 14.50 /Zc:enumEncoding mangling">>;
+defm ms_conforming_preprocessor : BoolFOption<"ms-conforming-preprocessor",
+  LangOpts<"MSVCConformingPreprocessor">, DefaultFalse,
+  PosFlag<SetTrue, [], [ClangOption, CC1Option],
+          "Define _MSVC_TRADITIONAL=0 in MSVC compatibility mode">,
+  NegFlag<SetFalse, [], [ClangOption, CC1Option],
+          "Define _MSVC_TRADITIONAL=1 in MSVC compatibility mode">>;
 def fmsc_version : Joined<["-"], "fmsc-version=">, Group<f_Group>,
   Visibility<[ClangOption, CLOption]>,
   HelpText<"Microsoft compiler version number to report in _MSC_VER (0 = don't define it (default))">;
@@ -9818,6 +9836,33 @@ def _SLASH_Zc_wchar_t : CLFlag<"Zc:wchar_t">,
   HelpText<"Enable C++ builtin type wchar_t (default)">;
 def _SLASH_Zc_wchar_t_ : CLFlag<"Zc:wchar_t-">,
   HelpText<"Disable C++ builtin type wchar_t">;
+def _SLASH_Zc_arm64_aliased_neon_types : CLFlag<"Zc:arm64-aliased-neon-types">,
+  HelpText<"Use aliased __n64/__n128 mangling for ARM64 NEON types (default)">,
+  Alias<farm64_aliased_neon_types>;
+def _SLASH_Zc_arm64_aliased_neon_types_ : CLFlag<"Zc:arm64-aliased-neon-types-">,
+  HelpText<"Use distinct mangling for ARM64 NEON types">,
+  Alias<fno_arm64_aliased_neon_types>;
+def _SLASH_Zc_enumEncoding : CLFlag<"Zc:enumEncoding">,
+  HelpText<"Enable MSVC 14.50 enum non-type template parameter mangling ($D)">,
+  Alias<fms_enum_encoding>;
+def _SLASH_Zc_enumEncoding_ : CLFlag<"Zc:enumEncoding-">,
+  HelpText<"Disable MSVC 14.50 enum non-type template parameter mangling (default)">,
+  Alias<fno_ms_enum_encoding>;
+def _SLASH_Zc_preprocessor : CLFlag<"Zc:preprocessor">,
+  HelpText<"Enable standards-conforming preprocessor (_MSVC_TRADITIONAL=0)">,
+  Alias<fms_conforming_preprocessor>;
+def _SLASH_Zc_preprocessor_ : CLFlag<"Zc:preprocessor-">,
+  HelpText<"Use traditional MSVC preprocessor macro value (_MSVC_TRADITIONAL=1)">,
+  Alias<fno_ms_conforming_preprocessor>;
+def _SLASH_constexpr_depth : CLJoined<"constexpr:depth">,
+  HelpText<"Set maximum recursion depth for constexpr evaluation">,
+  Alias<fconstexpr_depth_EQ>;
+def _SLASH_constexpr_steps : CLJoined<"constexpr:steps">,
+  HelpText<"Set maximum number of steps in constexpr evaluation">,
+  Alias<fconstexpr_steps_EQ>;
+def _SLASH_constexpr_backtrace : CLJoined<"constexpr:backtrace">,
+  HelpText<"Set maximum number of entries in constexpr backtrace">,
+  Alias<fconstexpr_backtrace_limit_EQ>;
 def _SLASH_Z7 : CLFlag<"Z7">, Alias<g_Flag>,
   HelpText<"Enable CodeView debug information in object files">;
 def _SLASH_ZH_MD5 : CLFlag<"ZH:MD5">,
@@ -10085,26 +10130,40 @@ def : Separate<["-"], "Xmicrosoft-windows-sys-root">,
 
 def _SLASH_analyze_ : CLIgnoredFlag<"analyze-">;
 def _SLASH_bigobj : CLIgnoredFlag<"bigobj">;
+def _SLASH_cbstring : CLIgnoredFlag<"cbstring">;
 def _SLASH_cgthreads : CLIgnoredJoined<"cgthreads">;
+def _SLASH_d1import_no_registry : CLIgnoredFlag<"d1import_no_registry">;
+def _SLASH_d2AllowCompatibleILVersions : CLIgnoredFlag<"d2AllowCompatibleILVersions">;
 def _SLASH_d2FastFail : CLIgnoredFlag<"d2FastFail">;
 def _SLASH_d2Zi_PLUS : CLIgnoredFlag<"d2Zi+">;
 def _SLASH_errorReport : CLIgnoredJoined<"errorReport">;
+def _SLASH_experimental_c11atomics : CLIgnoredFlag<"experimental:c11atomics">;
 def _SLASH_fastfail : CLIgnoredFlag<"fastfail">;
 def _SLASH_fastfail_ : CLIgnoredFlag<"fastfail-">;
+def _SLASH_favor : CLIgnoredJoined<"favor">;
 def _SLASH_FC : CLIgnoredFlag<"FC">;
 def _SLASH_Fd : CLIgnoredJoined<"Fd">;
 def _SLASH_FS : CLIgnoredFlag<"FS">;
 def _SLASH_Gu_ : CLIgnoredFlag<"Gu-">;
+def _SLASH_homeparams : CLIgnoredFlag<"homeparams">;
 def _SLASH_jumptablerdata : CLIgnoredFlag<"jumptablerdata">;
 def _SLASH_kernel_ : CLIgnoredFlag<"kernel-">;
 def _SLASH_nologo : CLIgnoredFlag<"nologo">;
+def _SLASH_PD : CLIgnoredFlag<"PD">;
+def _SLASH_PH : CLIgnoredFlag<"PH">;
+def _SLASH_Qspectre : CLIgnoredFlag<"Qspectre">;
+def _SLASH_Qspectre_ : CLIgnoredFlag<"Qspectre-">;
 def _SLASH_Qspectre_jmp : CLIgnoredFlag<"Qspectre-jmp">;
 def _SLASH_Qspectre_jmp_ : CLIgnoredFlag<"Qspectre-jmp-">;
+def _SLASH_Qspectre_load : CLIgnoredFlag<"Qspectre-load">;
+def _SLASH_Qspectre_load_cf : CLIgnoredFlag<"Qspectre-load-cf">;
 def _SLASH_RTC : CLIgnoredJoined<"RTC">;
 def _SLASH_sdl : CLIgnoredFlag<"sdl">;
 def _SLASH_sdl_ : CLIgnoredFlag<"sdl-">;
 def _SLASH_utf8 : CLIgnoredFlag<"utf-8">,
   HelpText<"Set source and runtime encoding to UTF-8 (default)">;
+def _SLASH_volatileMetadata : CLIgnoredFlag<"volatileMetadata">;
+def _SLASH_volatileMetadata_ : CLIgnoredFlag<"volatileMetadata-">;
 def _SLASH_w : CLIgnoredJoined<"w">;
 def _SLASH_Wv_ : CLIgnoredJoined<"Wv">;
 def _SLASH_Zc___cplusplus : CLIgnoredFlag<"Zc:__cplusplus">;
@@ -10113,14 +10172,27 @@ def _SLASH_Zc___if_exists_ : CLIgnoredFlag<"Zc:__if_exists-">;
 def _SLASH_Zc___super : CLIgnoredFlag<"Zc:__super">;
 def _SLASH_Zc___super_ : CLIgnoredFlag<"Zc:__super-">;
 def _SLASH_Zc_auto : CLIgnoredFlag<"Zc:auto">;
+def _SLASH_Zc_checkGwOdr : CLIgnoredFlag<"Zc:checkGwOdr">;
+def _SLASH_Zc_enumTypes : CLIgnoredFlag<"Zc:enumTypes">;
+def _SLASH_Zc_enumTypes_ : CLIgnoredFlag<"Zc:enumTypes-">;
+def _SLASH_Zc_externConstexpr : CLIgnoredFlag<"Zc:externConstexpr">;
 def _SLASH_Zc_forScope : CLIgnoredFlag<"Zc:forScope">;
 def _SLASH_Zc_functionToObjectPtr : CLIgnoredFlag<"Zc:functionToObjectPtr">;
 def _SLASH_Zc_functionToObjectPtr_ : CLIgnoredFlag<"Zc:functionToObjectPtr-">;
+def _SLASH_Zc_gotoScope : CLIgnoredFlag<"Zc:gotoScope">;
+def _SLASH_Zc_hiddenFriend : CLIgnoredFlag<"Zc:hiddenFriend">;
 def _SLASH_Zc_immediateEscalation : CLIgnoredFlag<"Zc:immediateEscalation">;
 def _SLASH_Zc_immediateEscalation_ : CLIgnoredFlag<"Zc:immediateEscalation-">;
 def _SLASH_Zc_inline : CLIgnoredFlag<"Zc:inline">;
+def _SLASH_Zc_lambda : CLIgnoredFlag<"Zc:lambda">;
+def _SLASH_Zc_noexceptTypes : CLIgnoredFlag<"Zc:noexceptTypes">;
+def _SLASH_Zc_nrvo : CLIgnoredFlag<"Zc:nrvo">;
+def _SLASH_Zc_referenceBinding : CLIgnoredFlag<"Zc:referenceBinding">;
 def _SLASH_Zc_rvalueCast : CLIgnoredFlag<"Zc:rvalueCast">;
+def _SLASH_Zc_templateScope : CLIgnoredFlag<"Zc:templateScope">;
 def _SLASH_Zc_ternary : CLIgnoredFlag<"Zc:ternary">;
+def _SLASH_Zc_throwingNew : CLIgnoredFlag<"Zc:throwingNew">;
+def _SLASH_Zc_u8EscapeEncoding : CLIgnoredFlag<"Zc:u8EscapeEncoding">;
 def _SLASH_Zm : CLIgnoredJoined<"Zm">;
 def _SLASH_Zo : CLIgnoredFlag<"Zo">;
 def _SLASH_Zo_ : CLIgnoredFlag<"Zo-">;
@@ -10143,7 +10215,6 @@ def _SLASH_dynamicdeopt : CLJoined<"dynamicdeopt">;
 def _SLASH_experimental : CLJoined<"experimental:">;
 def _SLASH_exportHeader : CLFlag<"exportHeader">;
 def _SLASH_external : CLJoined<"external:">;
-def _SLASH_favor : CLJoined<"favor">;
 def _SLASH_fsanitize_address_use_after_return : CLJoined<"fsanitize-address-use-after-return">;
 def _SLASH_fno_sanitize_address_vcasan_lib : CLJoined<"fno-sanitize-address-vcasan-lib">;
 def _SLASH_F : CLJoinedOrSeparate<"F">;
@@ -10168,7 +10239,6 @@ def _SLASH_headername : CLJoined<"headerName:">;
 def _SLASH_headerUnit : CLJoinedOrSeparate<"headerUnit">;
 def _SLASH_headerUnitAngle : CLJoinedOrSeparate<"headerUnit:angle">;
 def _SLASH_headerUnitQuote : CLJoinedOrSeparate<"headerUnit:quote">;
-def _SLASH_homeparams : CLFlag<"homeparams">;
 def _SLASH_kernel : CLFlag<"kernel">;
 def _SLASH_LN : CLFlag<"LN">;
 def _SLASH_MP : CLJoined<"MP">;
@@ -10178,9 +10248,6 @@ def _SLASH_Qimprecise_fwaits : CLFlag<"Qimprecise_fwaits">;
 def _SLASH_Qpar : CLFlag<"Qpar">;
 def _SLASH_Qpar_report : CLJoined<"Qpar-report">;
 def _SLASH_Qsafe_fp_loads : CLFlag<"Qsafe_fp_loads">;
-def _SLASH_Qspectre : CLFlag<"Qspectre">;
-def _SLASH_Qspectre_load : CLFlag<"Qspectre-load">;
-def _SLASH_Qspectre_load_cf : CLFlag<"Qspectre-load-cf">;
 def _SLASH_Qvec_report : CLJoined<"Qvec-report">;
 def _SLASH_reference : CLJoinedOrSeparate<"reference">;
 def _SLASH_sourceDependencies : CLJoinedOrSeparate<"sourceDependencies">;

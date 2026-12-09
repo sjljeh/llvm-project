@@ -7933,12 +7933,34 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
     CmdArgs.push_back("-fno-declspec"); // Explicitly disabling __declspec.
 
   // -fthreadsafe-static is default, except for MSVC compatibility versions less
-  // than 19.
+  // than 19 or under /kernel.
   if (!Args.hasFlag(options::OPT_fthreadsafe_statics,
                     options::OPT_fno_threadsafe_statics,
                     !types::isOpenCL(InputType) &&
+                        !Args.hasArg(options::OPT__SLASH_kernel) &&
                         (!IsWindowsMSVC || IsMSVC2015Compatible)))
     CmdArgs.push_back("-fno-threadsafe-statics");
+
+  if (!Args.hasFlag(options::OPT_farm64_aliased_neon_types,
+                    options::OPT_fno_arm64_aliased_neon_types, true))
+    CmdArgs.push_back("-fno-arm64-aliased-neon-types");
+
+  if (Args.hasFlag(options::OPT_fms_enum_encoding,
+                   options::OPT_fno_ms_enum_encoding, false))
+    CmdArgs.push_back("-fms-enum-encoding");
+
+  bool DefaultConformingPP = false;
+  if (ImplyVCPPCVer) {
+    if (const Arg *StdArg = Args.getLastArg(options::OPT__SLASH_std)) {
+      StringRef StdVal = StdArg->getValue();
+      if (StdVal == "c11" || StdVal == "c17" || StdVal == "clatest")
+        DefaultConformingPP = true;
+    }
+  }
+  if (Args.hasFlag(options::OPT_fms_conforming_preprocessor,
+                   options::OPT_fno_ms_conforming_preprocessor,
+                   DefaultConformingPP))
+    CmdArgs.push_back("-fms-conforming-preprocessor");
 
   if (!Args.hasFlag(options::OPT_fms_tls_guards, options::OPT_fno_ms_tls_guards,
                     true))
