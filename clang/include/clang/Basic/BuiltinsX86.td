@@ -4305,7 +4305,7 @@ let Header = "intrin.h", Languages = "ALL_MS_LANGUAGES", Attributes = [NoThrow, 
   def __ull_rshift : X86LibBuiltin<"unsigned long long int(unsigned long long int, int)">;
 }
 
-let Header = "intrin.h", Languages = "ALL_MS_LANGUAGES", Attributes = [NoThrow, RequireDeclaration] in {
+let Header = "intrin.h", Languages = "ALL_MS_LANGUAGES", Attributes = [RequireDeclaration] in {
   def __invlpg : X86LibBuiltin<"void(void *)">;
   def __lidt : X86LibBuiltin<"void(void *)">;
   def __readcr0 : X86LibBuiltin<"lptrint_t()">;
