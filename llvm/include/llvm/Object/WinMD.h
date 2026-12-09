@@ -706,6 +706,19 @@ struct MergeOptions {
   uint32_t AssemblyFlags = afContentType_WindowsRuntime;
   std::vector<uint8_t> PublicKey;
   WriteOptions WriteOpts;
+
+  /// If true, fail when two input files define the same (Namespace, Name) type.
+  bool RejectDuplicateTypes = false;
+  /// If true, strip types annotated with InternalAttribute (and their
+  /// exclusiveto interfaces).
+  bool RemoveInternal = false;
+  /// If non-empty, only emit TypeDefs whose namespace equals NamespaceFilter or
+  /// starts with "<NamespaceFilter>.". TypeDefs in other namespaces are emitted
+  /// as external TypeRefs targeting ExternalPartitions.
+  std::string NamespaceFilter;
+  /// Map from namespace -> target partition AssemblyRef name when partitioning
+  /// merged metadata across multiple output .winmd files (-n <depth>).
+  StringMap<std::string> ExternalPartitions;
 };
 
 /// Merge one or more .cormeta (uncompressed #- or compressed #~) or .winmd
@@ -713,6 +726,23 @@ struct MergeOptions {
 LLVM_ABI Expected<std::vector<uint8_t>>
 mergeWinMD(ArrayRef<ArrayRef<uint8_t>> MetadataBlobs,
            const MergeOptions &Opts);
+
+/// Unresolved external TypeRef reported by validateWinMDReferences.
+struct ValidationError {
+  std::string Namespace;
+  std::string Name;
+  std::string Scope;
+};
+
+/// Validate that external TypeRefs in `File` resolve against `File`'s own
+/// TypeDefs or against `ExternalRefs` (loaded from -metadata_dir / peer
+/// outputs). When `Partial` is true, TypeRefs whose target namespace is not
+/// covered by any loaded metadata assembly are permitted, while TypeRefs
+/// targeting a loaded namespace must resolve.
+LLVM_ABI std::vector<ValidationError>
+validateWinMDReferences(const WinMDFile &File,
+                        ArrayRef<const WinMDFile *> ExternalRefs,
+                        bool Partial = false);
 
 } // namespace winmd
 } // namespace object

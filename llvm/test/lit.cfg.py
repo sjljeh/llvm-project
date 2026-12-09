@@ -288,6 +288,7 @@ tools.extend(
         "llvm-editbin",
         "llvm-mc",
         "llvm-mca",
+        "llvm-mdmerge",
         "llvm-midl",
         "llvm-modextract",
         "llvm-ms-mc",

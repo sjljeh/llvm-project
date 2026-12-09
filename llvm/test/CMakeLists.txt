@@ -129,6 +129,7 @@ set(LLVM_TEST_DEPENDS
   llvm-lto2
   llvm-mc
   llvm-mca
+  llvm-mdmerge
   llvm-midl
   llvm-ml
   llvm-ml64
