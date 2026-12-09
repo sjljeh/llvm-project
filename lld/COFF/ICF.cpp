@@ -401,19 +401,36 @@ void ICF::run() {
   });
 
   // Log classes in input order, independent of the hash.
-  if (ctx.config.verbose) {
+  if (ctx.config.verbose || ctx.config.verboseICF) {
     DenseMap<SectionChunk *, SmallVector<SectionChunk *, 0>> folded;
     for (SectionChunk *sc : inputOrder)
       if (sc->repl != sc)
         folded[sc->repl].push_back(sc);
+    uint64_t totalSavings = 0;
     for (SectionChunk *sc : inputOrder) {
       auto it = folded.find(sc);
       if (it == folded.end())
         continue;
-      Log(ctx) << "Selected " << sc->getDebugName();
-      for (SectionChunk *removed : it->second)
-        Log(ctx) << "  Removed " << removed->getDebugName();
+      if (ctx.config.verbose) {
+        Log(ctx) << "Selected " << sc->getDebugName();
+        for (SectionChunk *removed : it->second)
+          Log(ctx) << "  Removed " << removed->getDebugName();
+      }
+      if (ctx.config.verboseICF) {
+        SmallString<256> buf;
+        raw_svector_ostream os(buf);
+        os << "    Selected symbol:\n        " << sc->getDebugName() << " from "
+           << toString(sc->file) << "\n    Replaced symbol(s):\n";
+        for (SectionChunk *removed : it->second) {
+          os << "        " << removed->getDebugName() << " from "
+             << toString(removed->file) << "\n";
+          totalSavings += removed->getSize();
+        }
+        Msg(ctx) << buf;
+      }
     }
+    if (ctx.config.verboseICF && totalSavings > 0)
+      Msg(ctx) << "    ICF total savings: " << totalSavings << " bytes";
   }
 }
 

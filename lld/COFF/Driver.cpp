@@ -27,12 +27,14 @@
 #include "llvm/ADT/IntrusiveRefCntPtr.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/BinaryFormat/Magic.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/LTO/LTO.h"
 #include "llvm/Object/COFFImportFile.h"
 #include "llvm/Object/IRObjectFile.h"
+#include "llvm/Object/WinMD.h"
 #include "llvm/Option/Arg.h"
 #include "llvm/Option/ArgList.h"
 #include "llvm/Option/Option.h"
@@ -75,6 +77,13 @@ COFFSyncStream coff::Msg(COFFLinkerContext &ctx) {
   return {ctx, DiagLevel::Msg};
 }
 COFFSyncStream coff::Warn(COFFLinkerContext &ctx) {
+  return {ctx, DiagLevel::Warn};
+}
+COFFSyncStream coff::Warn(COFFLinkerContext &ctx, uint32_t code) {
+  if (ctx.config.ignoredWarnings.contains(code))
+    return {ctx, DiagLevel::None};
+  if (ctx.config.fatalWarningCodes.contains(code))
+    return {ctx, DiagLevel::Err};
   return {ctx, DiagLevel::Warn};
 }
 COFFSyncStream coff::Err(COFFLinkerContext &ctx) {
@@ -354,7 +363,7 @@ InputFile *LinkerDriver::addObjectFile(COFFLinkerContext &ctx,
 }
 
 void LinkerDriver::addBuffer(std::unique_ptr<MemoryBuffer> mb,
-                             bool wholeArchive, bool lazy) {
+                             bool wholeArchive, bool lazy, bool isDefaultLib) {
   StringRef filename = mb->getBufferIdentifier();
 
   MemoryBufferRef mbref = takeBuffer(std::move(mb));
@@ -391,7 +400,10 @@ void LinkerDriver::addBuffer(std::unique_ptr<MemoryBuffer> mb,
     }
     ctx.archiveOrder.try_emplace(mbref.getBufferIdentifier(),
                                  ctx.archiveOrder.size());
-    addFile(make<ArchiveFile>(ctx, mbref, file));
+    auto *archiveFile = make<ArchiveFile>(ctx, mbref, file);
+    archiveFile->isDefaultLib = isDefaultLib;
+    ctx.archiveFileInstances.push_back(archiveFile);
+    addFile(archiveFile);
     break;
   }
   case file_magic::bitcode:
@@ -428,6 +440,14 @@ void LinkerDriver::addBuffer(std::unique_ptr<MemoryBuffer> mb,
       }
       auto machine = static_cast<MachineTypes>(obj->getMachine());
       addFile(make<DLLFile>(ctx.getSymtab(machine), obj));
+      break;
+    }
+    if (!ctx.config.mingw &&
+        (filename.ends_with_insensitive(".winmdobj") ||
+         filename.ends_with_insensitive(".winmd"))) {
+      ctx.cormetaBlobs.emplace_back(
+          reinterpret_cast<const uint8_t *>(mbref.getBufferStart()),
+          mbref.getBufferSize());
       break;
     }
     if (filename.ends_with_insensitive(".dll")) {
@@ -521,7 +541,7 @@ void LinkerDriver::enqueuePath(StringRef path, bool lazy, InputOpt inputOpt) {
     } else {
       handleReproFile(pathStr, inputOpt);
       ctx.driver.addBuffer(std::move(mb), inputOpt == InputOpt::WholeArchive,
-                           lazy);
+                           lazy, inputOpt == InputOpt::DefaultLib);
     }
   });
 }
@@ -1074,8 +1094,30 @@ static std::string createResponseFile(const opt::InputArgList &args,
     case OPT_deffile:
     case OPT_manifestinput:
     case OPT_natvis:
+    case OPT_sourcelink:
+    case OPT_winmdkeyfile:
       os << arg->getSpelling() << quote(rewritePath(arg->getValue())) << '\n';
       break;
+    case OPT_midl: {
+      StringRef val = arg->getValue();
+      if (val.starts_with("@"))
+        os << arg->getSpelling() << '@' << quote(rewritePath(val.drop_front()))
+           << '\n';
+      else
+        os << toString(*arg) << '\n';
+      break;
+    }
+    case OPT_base: {
+      StringRef val = arg->getValue();
+      if (val.starts_with("@")) {
+        auto [file, key] = val.drop_front().split(',');
+        os << arg->getSpelling() << '@' << quote(rewritePath(file)) << ','
+           << key << '\n';
+      } else {
+        os << toString(*arg) << '\n';
+      }
+      break;
+    }
     case OPT_order: {
       StringRef orderFile = arg->getValue();
       orderFile.consume_front("@");
@@ -1089,11 +1131,14 @@ static std::string createResponseFile(const opt::InputArgList &args,
          << quote(rewritePath(nameFile.second)) << '\n';
       break;
     }
+    case OPT_idlout:
     case OPT_implib:
     case OPT_manifestfile:
     case OPT_pdb:
     case OPT_pdbstripped:
     case OPT_out:
+    case OPT_tlbout:
+    case OPT_winmdfile:
       os << arg->getSpelling() << sys::path::filename(arg->getValue()) << "\n";
       break;
     default:
@@ -1331,8 +1376,8 @@ void LinkerDriver::parseOrderFile(StringRef arg) {
 
     if (!set.contains(s)) {
       if (ctx.config.warnMissingOrderSymbol)
-        Warn(ctx) << "/order:" << arg << ": missing symbol: " << s
-                  << " [LNK4037]";
+        Warn(ctx, 4037) << "/order:" << arg << ": missing symbol: " << s
+                        << " [LNK4037]";
     } else
       ctx.config.order[s] = INT_MIN + ctx.config.order.size();
   }
@@ -1551,6 +1596,77 @@ void LinkerDriver::convertResources() {
       ObjFile::create(ctx, convertResToCOFF(resources, resourceObjFiles));
   addFile(f);
   f->includeResourceChunks();
+}
+
+void LinkerDriver::emitWinMD(const opt::InputArgList &args) {
+  Configuration *config = &ctx.config;
+  if (config->winmdMode != WinMDMode::Yes &&
+      config->winmdMode != WinMDMode::Only)
+    return;
+
+  std::vector<uint8_t> keyBytes;
+  if (!config->winmdKeyFile.empty()) {
+    ErrorOr<std::unique_ptr<MemoryBuffer>> keyOrErr =
+        MemoryBuffer::getFile(config->winmdKeyFile);
+    if (!keyOrErr) {
+      Err(ctx) << "cannot open key file '" << config->winmdKeyFile
+               << "': " << keyOrErr.getError().message() << " [LNK1256]";
+      return;
+    }
+    MemoryBufferRef keyRef = takeBuffer(std::move(*keyOrErr));
+    keyBytes.assign(
+        reinterpret_cast<const uint8_t *>(keyRef.getBufferStart()),
+        reinterpret_cast<const uint8_t *>(keyRef.getBufferEnd()));
+  }
+
+  if (ctx.cormetaBlobs.empty())
+    return;
+
+  SmallString<128> outPath;
+  if (!config->winmdFile.empty()) {
+    outPath = config->winmdFile;
+  } else if (!config->outputFile.empty()) {
+    outPath = config->outputFile;
+    sys::path::replace_extension(outPath, ".winmd");
+  } else if (auto range = args.filtered(OPT_INPUT, OPT_wholearchive_file);
+             range.begin() != range.end()) {
+    outPath = sys::path::stem((*range.begin())->getValue());
+    outPath += ".winmd";
+  } else {
+    outPath = "a.winmd";
+  }
+
+  llvm::object::winmd::MergeOptions opts;
+  opts.AssemblyName = std::string(sys::path::stem(outPath));
+  opts.WriteOpts.DelaySign = config->winmdDelaySign;
+  opts.WriteOpts.Timestamp = config->repro ? 0 : config->timestamp;
+  if (!keyBytes.empty()) {
+    opts.PublicKey = std::move(keyBytes);
+    opts.AssemblyFlags |= llvm::object::winmd::afPublicKey;
+    opts.WriteOpts.StrongNameSigSize = 128;
+  }
+
+  Expected<std::vector<uint8_t>> mergedOrErr =
+      llvm::object::winmd::mergeWinMD(ctx.cormetaBlobs, opts);
+  if (!mergedOrErr) {
+    Err(ctx) << "failed to merge Windows Metadata: "
+             << toString(mergedOrErr.takeError());
+    return;
+  }
+
+  std::error_code ec;
+  raw_fd_ostream os(outPath, ec, sys::fs::OF_None);
+  if (ec) {
+    Err(ctx) << "cannot open " << outPath << ": " << ec.message();
+    return;
+  }
+  os.write(reinterpret_cast<const char *>(mergedOrErr->data()),
+           mergedOrErr->size());
+  os.close();
+  if (os.has_error()) {
+    Err(ctx) << "failed to write " << outPath << ": " << os.error().message();
+    os.clear_error();
+  }
 }
 
 void LinkerDriver::maybeCreateECExportThunk(StringRef name, Symbol *&sym) {
@@ -1908,7 +2024,9 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
         config->warnLongSectionNames = false;
       else if (s == "importeddllmain")
         config->warnImportedDllMain = false;
-      // Other warning numbers are ignored.
+      uint32_t code = 0;
+      if (!s.empty() && llvm::all_of(s, isDigit) && !s.getAsInteger(10, code))
+        config->ignoredWarnings.insert(code);
     }
   }
 
@@ -1916,10 +2034,28 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   if (auto *arg = args.getLastArg(OPT_out))
     config->outputFile = arg->getValue();
 
-  // Handle /verbose
+  // Handle /verbose and /verbose:<suboption>
   if (args.hasArg(OPT_verbose))
     config->verbose = true;
+  for (auto *arg : args.filtered(OPT_verbose_all)) {
+    SmallVector<StringRef, 4> vec;
+    StringRef(arg->getValue()).split(vec, ',');
+    for (StringRef s : vec) {
+      std::string low = s.lower();
+      if (low == "unusedlibs")
+        config->verboseUnusedLibs = true;
+      else if (low == "unuseddelayload")
+        config->verboseUnusedDelayLoad = true;
+      else if (low == "icf")
+        config->verboseICF = true;
+      else if (low == "ref")
+        config->verboseREF = true;
+    }
+  }
   ctx.e.verbose = config->verbose;
+
+  // Handle /warnunusedlibs
+  config->warnUnusedLibs = args.hasArg(OPT_warnunusedlibs);
 
   // Handle /force or /force:unresolved
   if (args.hasArg(OPT_force, OPT_force_unresolved))
@@ -2028,11 +2164,26 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
 
     if (auto *arg = args.getLastArg(OPT_pdb_source_path))
       config->pdbSourcePath = arg->getValue();
+    config->pdb4GBStreams = args.hasArg(OPT_pdb4gbstreams);
+    if (auto *arg = args.getLastArg(OPT_sourcelink))
+      config->sourceLinkFile = arg->getValue();
   }
 
-  // Handle /pdbstripped
-  if (args.hasArg(OPT_pdbstripped))
+  // Handle /pdbinject
+  for (auto *arg : args.filtered(OPT_pdbinject)) {
+    StringRef s = arg->getValue();
+    if (s.equals_insensitive("mapfile"))
+      config->pdbInjectMapFile = true;
+    else
+      Err(ctx) << "/pdbinject: unknown option: " << s;
+  }
+
+  // Handle /pdbstripped and /pdbstripped:<filename>
+  if (auto *arg = args.getLastArg(OPT_pdbstripped, OPT_pdbstripped_flag)) {
+    if (arg->getOption().getID() == OPT_pdbstripped)
+      config->pdbStrippedPath = arg->getValue();
     Warn(ctx) << "ignoring /pdbstripped flag, it is not yet supported";
+  }
 
   // Handle /noentry
   if (args.hasArg(OPT_noentry)) {
@@ -2074,9 +2225,54 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   config->appContainer =
       args.hasFlag(OPT_appcontainer, OPT_appcontainer_no, false);
 
-  // Handle /volatilemetadata
+  // Handle /emitvolatilemetadata (and /volatilemetadata alias)
   config->volatileMetadata =
-      args.hasFlag(OPT_volatilemetadata, OPT_volatilemetadata_no, true);
+      args.hasFlag(OPT_emitvolatilemetadata, OPT_emitvolatilemetadata_no, true);
+
+  // Handle /winmd, /winmd:no, /winmd:only, /winmdfile, /winmddelaysign,
+  // /winmdkeyfile, /winmdkeycontainer.
+  for (auto *arg : args.filtered(OPT_winmd, OPT_winmd_opt)) {
+    if (arg->getOption().getID() == OPT_winmd) {
+      config->winmdMode = WinMDMode::Yes;
+    } else {
+      StringRef s = arg->getValue();
+      if (s.equals_insensitive("no"))
+        config->winmdMode = WinMDMode::No;
+      else if (s.equals_insensitive("only"))
+        config->winmdMode = WinMDMode::Only;
+      else
+        Err(ctx) << "/winmd: invalid argument: " << s;
+    }
+  }
+  if (auto *arg = args.getLastArg(OPT_winmdfile))
+    config->winmdFile = arg->getValue();
+  config->winmdDelaySign =
+      args.hasFlag(OPT_winmddelaysign, OPT_winmddelaysign_no, false);
+  if (auto *arg = args.getLastArg(OPT_winmdkeyfile))
+    config->winmdKeyFile = arg->getValue();
+  if (auto *arg = args.getLastArg(OPT_winmdkeycontainer))
+    config->winmdKeyContainer = arg->getValue();
+
+  // Handle /ignoreidl, /idlout, /tlbout, /tlbid, /midl.
+  config->ignoreIDL = args.hasArg(OPT_ignoreidl);
+  if (auto *arg = args.getLastArg(OPT_idlout))
+    config->idlOut = arg->getValue();
+  if (auto *arg = args.getLastArg(OPT_tlbout))
+    config->tlbOut = arg->getValue();
+  if (auto *arg = args.getLastArg(OPT_tlbid)) {
+    StringRef s = arg->getValue();
+    uint32_t id = 0;
+    if (s.getAsInteger(0, id) || id > 65535) {
+      Err(ctx) << "/tlbid: invalid argument: " << s;
+    } else if (id == 0) {
+      Warn(ctx, 4220) << "LNK4220: /TLBID:0 is invalid; assuming 1";
+      config->tlbID = 1;
+    } else {
+      config->tlbID = static_cast<uint16_t>(id);
+    }
+  }
+  for (auto *arg : args.filtered(OPT_midl))
+    config->midlArgs.push_back(arg->getValue());
 
   // Handle /machine
   {
@@ -2102,7 +2298,7 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
 
   // Handle /base
   if (auto *arg = args.getLastArg(OPT_base))
-    parseNumbers(arg->getValue(), &config->imageBase);
+    parseBase(arg->getValue());
 
   // Handle /filealign
   if (auto *arg = args.getLastArg(OPT_filealign)) {
@@ -2194,11 +2390,15 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     }
   }
 
-  // Handle /implib
-  if (auto *arg = args.getLastArg(OPT_implib))
-    config->implib = arg->getValue();
-
-  config->noimplib = args.hasArg(OPT_noimplib);
+  // Handle /implib and /noimplib (last flag wins, matching link.exe)
+  if (auto *arg = args.getLastArg(OPT_implib, OPT_noimplib)) {
+    if (arg->getOption().getID() == OPT_noimplib) {
+      config->noimplib = true;
+    } else {
+      config->noimplib = false;
+      config->implib = arg->getValue();
+    }
+  }
 
   if (args.hasArg(OPT_profile))
     doGC = true;
@@ -2347,7 +2547,7 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     if (!isPowerOf2_64(config->align))
       Err(ctx) << "/align: not a power of two: " << StringRef(arg->getValue());
     if (!args.hasArg(OPT_driver))
-      Warn(ctx) << "/align specified without /driver; image may not run";
+      Warn(ctx, 4108) << "/align specified without /driver; image may not run";
   }
 
   // Handle /aligncomm
@@ -2568,6 +2768,12 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   if (errorCount())
     return;
 
+  // Under /WINMD:ONLY, skip native PE/DLL linking and emit only the .winmd.
+  if (config->winmdMode == WinMDMode::Only) {
+    emitWinMD(args);
+    return;
+  }
+
   // We should have inferred a machine type by now from the input files, but if
   // not we assume x64.
   if (config->machine == IMAGE_FILE_MACHINE_UNKNOWN) {
@@ -2616,6 +2822,10 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // Handle /functionpadmin
   for (auto *arg : args.filtered(OPT_functionpadmin, OPT_functionpadmin_opt))
     parseFunctionPadMin(arg);
+
+  // Handle /exportpadmin
+  for (auto *arg : args.filtered(OPT_exportpadmin, OPT_exportpadmin_opt))
+    parseExportPadMin(arg);
 
   // MS link.exe compatibility, at least 6 bytes of function padding is
   // required if hotpatchable
@@ -2777,18 +2987,14 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     }
   });
 
-  // Handle /delayload
+  // Handle /delayload (defer rooting __delayLoadHelper2 until an import from a
+  // delay-loaded DLL is actually referenced, matching link.exe).
   {
     llvm::TimeTraceScope timeScope("Delay load");
     for (auto *arg : args.filtered(OPT_delayload)) {
-      config->delayLoads.insert(StringRef(arg->getValue()).lower());
-      ctx.forEachActiveSymtab([&](SymbolTable &symtab) {
-        if (symtab.machine == I386) {
-          symtab.delayLoadHelper = symtab.addGCRoot("___delayLoadHelper2@8");
-        } else {
-          symtab.delayLoadHelper = symtab.addGCRoot("__delayLoadHelper2", true);
-        }
-      });
+      StringRef name = arg->getValue();
+      if (config->delayLoads.insert(name.lower()).second)
+        config->delayLoadList.push_back(name);
     }
   }
 
@@ -2809,13 +3015,20 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   config->lldmapFile = getMapFile(args, OPT_lldmap, OPT_lldmap_file);
   config->mapFile = getMapFile(args, OPT_map, OPT_map_file);
 
-  if (config->mapFile != "" && args.hasArg(OPT_map_info)) {
+  if ((!config->mapFile.empty() || config->pdbInjectMapFile) &&
+      args.hasArg(OPT_map_info)) {
     for (auto *arg : args.filtered(OPT_map_info)) {
-      std::string s = StringRef(arg->getValue()).lower();
-      if (s == "exports")
-        config->mapInfo = true;
-      else
-        Err(ctx) << "unknown option: /mapinfo:" << s;
+      SmallVector<StringRef, 4> vec;
+      StringRef(arg->getValue()).split(vec, ',');
+      for (StringRef tok : vec) {
+        std::string s = tok.lower();
+        if (s == "exports")
+          config->mapInfoExports = true;
+        else if (s == "pdata")
+          config->mapInfoPdata = true;
+        else
+          Err(ctx) << "unknown option: /mapinfo:" << s;
+      }
     }
   }
 
@@ -2852,6 +3065,19 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
       parsePDBAltPath();
     }
     config->buildIDHash = BuildIDHash::PDB;
+  }
+
+  // Derive default stripped PDB path for bare /pdbstripped if not given.
+  if (auto *arg = args.getLastArg(OPT_pdbstripped, OPT_pdbstripped_flag)) {
+    if (arg->getOption().getID() == OPT_pdbstripped_flag) {
+      SmallString<128> path =
+          !config->pdbPath.empty() ? config->pdbPath
+                                   : SmallString<128>(config->outputFile);
+      if (!path.empty()) {
+        sys::path::replace_extension(path, ".stripped.pdb");
+        config->pdbStrippedPath = path;
+      }
+    }
   }
 
   // Set default image base if /base is not given.
@@ -2901,6 +3127,13 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     // Needed for MSVC 2019 16.8 CRT.
     symtab.addAbsolute(symtab.mangle("__guard_eh_cont_count"), 0);
     symtab.addAbsolute(symtab.mangle("__guard_eh_cont_table"), 0);
+    // Volatile metadata directory pointer referenced by CRT load config.
+    bool voltmdReferenced =
+        symtab.findUnderscore("__volatile_metadata") != nullptr;
+    Symbol *voltmdSym =
+        symtab.addAbsolute(symtab.mangle("__volatile_metadata"), 0);
+    if (!voltmdReferenced)
+      voltmdSym->isUsedInRegularObj = false;
 
     if (symtab.isEC()) {
       symtab.addAbsolute("__arm64x_extra_rfe_table", 0);
@@ -2937,12 +3170,32 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
         symtab.addUndefined(symtab.mangle("__buildid"));
   });
 
+  // Root __delayLoadHelper2 only if at least one import from a /delayload DLL
+  // has been loaded.
+  auto ensureDelayLoadHelper = [&]() -> bool {
+    if (config->delayLoads.empty() || ctx.symtab.delayLoadHelper)
+      return false;
+    bool hasDelayImport = llvm::any_of(ctx.importFileInstances, [&](ImportFile *f) {
+      return config->delayLoads.contains(StringRef(f->dllName).lower());
+    });
+    if (!hasDelayImport)
+      return false;
+    ctx.forEachActiveSymtab([&](SymbolTable &symtab) {
+      if (symtab.machine == I386)
+        symtab.delayLoadHelper = symtab.addGCRoot("___delayLoadHelper2@8");
+      else
+        symtab.delayLoadHelper = symtab.addGCRoot("__delayLoadHelper2", true);
+    });
+    return true;
+  };
+
   // This code may add new undefined symbols to the link, which may enqueue more
   // symbol resolution tasks, so we need to continue executing tasks until we
   // converge.
   {
     llvm::TimeTraceScope timeScope("Add unresolved symbols");
     do {
+      ensureDelayLoadHelper();
       ctx.forEachSymtab([&](SymbolTable &symtab) {
         // Windows specific -- if entry point is not found,
         // search for its mangled names.
@@ -3086,6 +3339,12 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // If we generated native object files from bitcode files, this resolves
   // references to the symbols we use from them.
   run();
+  if (ensureDelayLoadHelper()) {
+    ctx.forEachActiveSymtab(
+        [](SymbolTable &symtab) { symtab.resolveAlternateNames(); });
+    while (run())
+      ;
+  }
 
   // Apply symbol renames for -wrap.
   ctx.forEachSymtab([](SymbolTable &symtab) {
@@ -3246,6 +3505,9 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   if (auto *arg = args.getLastArg(OPT_print_symbol_order))
     config->printSymbolOrder = arg->getValue();
 
+  // Process attribute-generated embedded IDL (.idlsym) unless /ignoreidl.
+  processEmbeddedIDL(argsArr[0]);
+
   // Needs to happen after the last call to addFile().
   convertResources();
 
@@ -3253,6 +3515,62 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   if (config->doICF != ICFLevel::None) {
     findKeepUniqueSections(ctx);
     doICF(ctx);
+  }
+
+  // Validate per-section alignment specified via /section:name,[attrs],ALIGN=#
+  // (from command line or .drectve sections).
+  for (const auto &kv : config->section) {
+    uint64_t secAlign = kv.second.align;
+    if (!secAlign)
+      continue;
+    if (secAlign < config->align) {
+      Err(ctx) << "/section:" << kv.first << ": alignment (" << secAlign
+               << ") must be greater than or equal to section alignment ("
+               << config->align << ")";
+    } else {
+      if (!config->driver)
+        Warn(ctx, 4108) << "/section:" << kv.first << ",ALIGN=" << secAlign
+                        << " specified without /driver; image may not run "
+                           "[LNK4108]";
+      if (secAlign > 4096)
+        Warn(ctx, 4226) << "/section:" << kv.first << ",ALIGN=" << secAlign
+                        << " exceeds 4096 [LNK4226]";
+    }
+  }
+
+  // Report unused input libraries for /WARNUNUSEDLIBS and /VERBOSE:UNUSEDLIBS.
+  if (config->warnUnusedLibs || config->verboseUnusedLibs) {
+    std::vector<std::string> unusedLibs;
+    for (ArchiveFile *archive : ctx.archiveFileInstances) {
+      if (archive->isUsed())
+        continue;
+      if (archive->isDefaultLib && !ctx.hadUnresolvedSymbol)
+        continue;
+      SmallString<128> absPath = archive->getName();
+      if (!sys::fs::make_absolute(absPath))
+        sys::path::remove_dots(absPath, true);
+      std::string pathStr = std::string(absPath);
+      unusedLibs.push_back(pathStr);
+      if (config->warnUnusedLibs)
+        Warn(ctx, 4324) << "LNK4324: unused library '" << pathStr << "'";
+    }
+    if (config->verboseUnusedLibs && !unusedLibs.empty()) {
+      SmallString<256> buf;
+      raw_svector_ostream os(buf);
+      os << "\nUnused libraries:\n";
+      for (const std::string &path : unusedLibs)
+        os << "  " << path << "\n";
+      Msg(ctx) << buf;
+    }
+  }
+
+  if (errorCount())
+    return;
+
+  if (config->winmdMode == WinMDMode::Yes) {
+    emitWinMD(args);
+    if (errorCount())
+      return;
   }
 
   // Write the result.

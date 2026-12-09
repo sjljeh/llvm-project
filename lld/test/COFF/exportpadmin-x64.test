@@ -1,0 +1,19 @@
+// Verify /exportpadmin on x64 pads only exported hotpatchable functions with 0xCC.
+// RUN: lld-link %S/Inputs/precomp-a.obj %S/Inputs/precomp-b.obj %S/Inputs/precomp.obj \
+// RUN:   /out:%t.exe /nodefaultlib /force /export:main /exportpadmin:17
+// RUN: llvm-objdump -s -j .text %t.exe | FileCheck %s
+
+// RUN: not lld-link %S/Inputs/precomp-a.obj /out:%t.err.exe /nodefaultlib /force \
+// RUN:   /exportpadmin:zz 2>&1 | FileCheck --check-prefix=FAIL %s
+
+// main is exported so it gets 32 bytes (alignTo(17, 16)) of 0xCC padding before 0x140001020.
+// The second function (non-exported) starts at 0x140001040 (normal 16-byte alignment,
+// not 0x140001050 as with /functionpadmin:17).
+// CHECK: Contents of section .text:
+// CHECK-NEXT:  140001000 cccccccc cccccccc cccccccc cccccccc
+// CHECK-NEXT:  140001010 cccccccc cccccccc cccccccc cccccccc
+// CHECK-NEXT:  140001020 4883ec28 b161e815 00000033 c04883c4
+// CHECK-NEXT:  140001030 28c3cccc cccccccc cccccccc cccccccc
+// CHECK-NEXT:  140001040 884c2408 0fbe4424 08c3
+
+// FAIL: lld-link: error: /exportpadmin: invalid argument: zz

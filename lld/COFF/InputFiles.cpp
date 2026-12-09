@@ -443,6 +443,22 @@ SectionChunk *ObjFile::readSection(uint32_t sectionNumber,
     return nullptr;
   }
 
+  if (name == ".cormeta") {
+    ArrayRef<uint8_t> data;
+    cantFail(coffObj->getSectionContents(sec, data));
+    if (!data.empty())
+      symtab.ctx.cormetaBlobs.push_back(data);
+    return nullptr;
+  }
+
+  if (name == ".idlsym") {
+    ArrayRef<uint8_t> data;
+    cantFail(coffObj->getSectionContents(sec, data));
+    if (!data.empty())
+      symtab.ctx.idlsymBlobs.push_back(data);
+    return nullptr;
+  }
+
   if (symtab.ctx.config.discardSection.contains(name))
     return nullptr;
 
@@ -505,13 +521,15 @@ void ObjFile::includeResourceChunks() {
 }
 
 void ObjFile::readAssociativeDefinition(
-    COFFSymbolRef sym, const coff_aux_section_definition *def) {
-  readAssociativeDefinition(sym, def, def->getNumber(sym.isBigObj()));
+    COFFSymbolRef sym, const coff_aux_section_definition *def,
+    SmallDenseSet<uint32_t, 4> *badAssocSections) {
+  readAssociativeDefinition(sym, def, def->getNumber(sym.isBigObj()),
+                            badAssocSections);
 }
 
-void ObjFile::readAssociativeDefinition(COFFSymbolRef sym,
-                                        const coff_aux_section_definition *def,
-                                        uint32_t parentIndex) {
+void ObjFile::readAssociativeDefinition(
+    COFFSymbolRef sym, const coff_aux_section_definition *def,
+    uint32_t parentIndex, SmallDenseSet<uint32_t, 4> *badAssocSections) {
   SectionChunk *parent = sparseChunks[parentIndex];
   int32_t sectionNumber = sym.getSectionNumber();
 
@@ -533,6 +551,10 @@ void ObjFile::readAssociativeDefinition(COFFSymbolRef sym,
     // comdat that appears after it (invalid per COFF spec) or to a section
     // without any symbols.
     diag();
+    if (badAssocSections) {
+      badAssocSections->insert(sectionNumber);
+      badAssocSections->insert(parentIndex);
+    }
     return;
   }
 
@@ -685,11 +707,12 @@ void ObjFile::initializeSymbols() {
     i += coffSym.getNumberOfAuxSymbols();
   }
 
+  SmallDenseSet<uint32_t, 4> badAssocSections;
   for (uint32_t i : pendingIndexes) {
     COFFSymbolRef sym = check(coffObj->getSymbol(i));
     if (const coff_aux_section_definition *def = sym.getSectionDefinition()) {
       if (def->Selection == IMAGE_COMDAT_SELECT_ASSOCIATIVE)
-        readAssociativeDefinition(sym, def);
+        readAssociativeDefinition(sym, def, &badAssocSections);
       else if (ctx.config.mingw)
         maybeAssociateSEHForMingw(sym, def, prevailingSectionMap);
     }
@@ -700,6 +723,17 @@ void ObjFile::initializeSymbols() {
       continue;
     }
     symbols[i] = createRegular(sym);
+  }
+
+  // Reject COMDAT sections with no leader symbol (matching link.exe LNK1143).
+  if (!ctx.config.mingw) {
+    for (uint32_t i = 1; i < sparseChunks.size(); ++i) {
+      if (sparseChunks[i] == pendingComdat && !badAssocSections.contains(i)) {
+        Err(ctx) << this
+                 << ": invalid or corrupt file: no symbol for COMDAT section 0x"
+                 << Twine::utohexstr(i) << " [LNK1143]";
+      }
+    }
   }
 
   for (auto &kv : weakAliases) {

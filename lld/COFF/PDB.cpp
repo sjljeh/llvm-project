@@ -12,6 +12,7 @@
 #include "Config.h"
 #include "DebugTypes.h"
 #include "Driver.h"
+#include "MapFile.h"
 #include "SymbolTable.h"
 #include "Symbols.h"
 #include "TypeMerger.h"
@@ -1008,7 +1009,7 @@ static void warnUnusable(InputFile *f, Error e, bool shouldWarn) {
     consumeError(std::move(e));
     return;
   }
-  auto diag = Warn(f->symtab.ctx);
+  auto diag = Warn(f->symtab.ctx, 4099);
   diag << "Cannot use debug info for '" << f << "' [LNK4099]";
   if (e)
     diag << "\n>>> failed to load reference " << std::move(e);
@@ -1343,6 +1344,28 @@ void PDBLinker::addNamedStreams() {
     std::unique_ptr<MemoryBuffer> data = std::move(*dataOrErr);
     exitOnErr(builder.addNamedStream(stream, data->getBuffer()));
     ctx.driver.takeBuffer(std::move(data));
+  }
+
+  if (!ctx.config.sourceLinkFile.empty()) {
+    ErrorOr<std::unique_ptr<MemoryBuffer>> dataOrErr =
+        MemoryBuffer::getFile(ctx.config.sourceLinkFile);
+    if (!dataOrErr) {
+      Err(ctx) << "/sourcelink: could not open '" << ctx.config.sourceLinkFile
+               << "': " << dataOrErr.getError().message();
+    } else {
+      std::unique_ptr<MemoryBuffer> data = std::move(*dataOrErr);
+      if (!ctx.config.namedStreams.count("sourcelink$1"))
+        exitOnErr(builder.addNamedStream("sourcelink$1", data->getBuffer()));
+      if (!ctx.config.namedStreams.count("sourcelink$2"))
+        exitOnErr(builder.addNamedStream("sourcelink$2", ""));
+      ctx.driver.takeBuffer(std::move(data));
+    }
+  }
+
+  if (ctx.config.pdbInjectMapFile &&
+      !ctx.config.namedStreams.count("/CompressedMapFile")) {
+    std::string mapContent = formatMapFile(ctx);
+    exitOnErr(builder.addNamedStream("/CompressedMapFile", mapContent));
   }
 }
 

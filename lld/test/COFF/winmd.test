@@ -1,0 +1,165 @@
+# RUN: split-file %s %t.dir && cd %t.dir
+# RUN: yaml2obj a.yaml -o a.obj
+# RUN: yaml2obj b.yaml -o b.obj
+# RUN: yaml2obj undef.yaml -o undef.obj
+# RUN: yaml2obj plain.yaml -o plain.obj
+# RUN: echo "dummy-public-key-bytes-for-test" > dummy.snk
+
+# 1. Default (no /WINMD): does NOT emit a .winmd even with .cormeta and /WINMDFILE.
+# RUN: rm -f default.dll default.winmd noemit.winmd
+# RUN: lld-link /dll /noentry /nodefaultlib /out:default.dll /winmdfile:noemit.winmd a.obj b.obj
+# RUN: test -f default.dll
+# RUN: not test -f default.winmd
+# RUN: not test -f noemit.winmd
+
+# 2. /WINMD:NO suppresses .winmd output (and overrides earlier /WINMD).
+# RUN: rm -f nowinmd.dll nowinmd.winmd
+# RUN: lld-link /dll /noentry /nodefaultlib /out:nowinmd.dll /winmd /winmd:no a.obj b.obj
+# RUN: test -f nowinmd.dll
+# RUN: not test -f nowinmd.winmd
+
+# 3. /WINMD links native DLL AND merges both #- (v4.0.30319) and #~ (WindowsRuntime 1.4)
+#    .cormeta sections into canonical compressed #~ WindowsRuntime 1.4 PE32 <out_stem>.winmd.
+# RUN: rm -f merged.dll merged.winmd
+# RUN: lld-link /dll /noentry /nodefaultlib /out:merged.dll /winmd a.obj b.obj
+# RUN: test -f merged.dll
+# RUN: test -f merged.winmd
+# RUN: llvm-readobj --file-headers --sections merged.winmd | FileCheck --check-prefix=WINMD-HDR %s
+# RUN: %python -c "import pathlib; d=pathlib.Path('merged.winmd').read_bytes(); print(b'BSJB' in d, b'WindowsRuntime 1.4' in d, b'#~\x00\x00' in d, b'Greeter' in d, b'Multiplier' in d, b'merged' in d)" | FileCheck --check-prefix=WINMD-BODY %s
+
+# WINMD-HDR: Format: COFF-i386
+# WINMD-HDR: Machine: IMAGE_FILE_MACHINE_I386
+# WINMD-HDR: CLRRuntimeHeaderRVA: 0x1000
+# WINMD-HDR: CLRRuntimeHeaderSize: 0x48
+# WINMD-HDR: Name: .text
+
+# WINMD-BODY: True True True True True True
+
+# 4. /WINMD:ONLY skips native PE/DLL linking (ignores unresolved native symbols & missing entry)
+#    and writes only the merged .winmd to /WINMDFILE.
+# RUN: rm -f notcreated.dll only.winmd
+# RUN: lld-link /out:notcreated.dll /winmd:only /winmdfile:only.winmd undef.obj b.obj
+# RUN: not test -f notcreated.dll
+# RUN: test -f only.winmd
+# RUN: llvm-readobj --file-headers only.winmd | FileCheck --check-prefix=WINMD-ONLY %s
+# WINMD-ONLY: Machine: IMAGE_FILE_MACHINE_I386
+# WINMD-ONLY: CLRRuntimeHeaderRVA: 0x1000
+
+# 5. /WINMD with /WINMDDELAYSIGN and /WINMDKEYFILE succeeds.
+# RUN: rm -f signed.dll signed.winmd
+# RUN: lld-link /dll /noentry /nodefaultlib /out:signed.dll /winmd /winmdfile:signed.winmd \
+# RUN:   /winmddelaysign /winmdkeyfile:dummy.snk a.obj
+# RUN: test -f signed.winmd
+
+# 6. Plain native object without .cormeta + /WINMD succeeds without creating a .winmd.
+# RUN: rm -f plain.dll plain.winmd
+# RUN: lld-link /dll /noentry /nodefaultlib /out:plain.dll /winmd plain.obj
+# RUN: test -f plain.dll
+# RUN: not test -f plain.winmd
+
+# 7. Missing /WINMDKEYFILE errors with LNK1256; invalid /WINMD:<arg> errors cleanly.
+# RUN: not lld-link /dll /noentry /nodefaultlib /out:err1.dll /winmd /winmdkeyfile:missing.snk a.obj 2>&1 | \
+# RUN:   FileCheck --check-prefix=NOKEY %s
+# NOKEY: error: cannot open key file 'missing.snk'{{.*}}[LNK1256]
+
+# RUN: not lld-link /dll /noentry /nodefaultlib /out:err2.dll /winmd:bogus a.obj 2>&1 | \
+# RUN:   FileCheck --check-prefix=BADARG %s
+# BADARG: error: /winmd: invalid argument: bogus
+
+#--- a.yaml
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_AMD64
+  Characteristics: []
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     C3
+  - Name:            .cormeta
+    Characteristics: [ IMAGE_SCN_LNK_INFO ]
+    Alignment:       1
+    SectionData:     42534A4201000100000000000C00000076342E302E33303331390000000005006C00000060000000232D0000CC0000002400000023537472696E677300000000F00000000400000023555300F4000000100000002347554944000000040100000400000023426C6F62000000000000000200000105000000010000000000000000000000010000000200000001000000000001000100000000000000000009000000000001000100014100001A00120000000100010004800000FF00FF00FF00FF000002000000000700000000612E6F626A0041003C4D6F64756C653E00436F6E746F736F0047726565746572000000000000000102030405060708090A0B0C0D0E0F1000000000
+symbols:
+  - Name:            fn_a
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...
+
+#--- b.yaml
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_AMD64
+  Characteristics: []
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     C3
+  - Name:            .cormeta
+    Characteristics: [ IMAGE_SCN_LNK_INFO ]
+    Alignment:       1
+    SectionData:     42534A4201000100000000001400000057696E646F777352756E74696D6520312E340000000005007400000060000000237E0000D40000002800000023537472696E677300000000FC000000040000002355530000010000100000002347554944000000100100000400000023426C6F62000000000000000200000105000000010000000500000001000000010000000200000001000000000001000100000000000000000009000000000001000100014100001A00120000000100010004800000FF00FF00FF00FF000002000000000700000000622E6F626A0042003C4D6F64756C653E00436F6E746F736F004D756C7469706C69657200000000000000000102030405060708090A0B0C0D0E0F1000000000
+symbols:
+  - Name:            fn_b
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...
+
+#--- undef.yaml
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_AMD64
+  Characteristics: []
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     E800000000C3
+    Relocations:
+      - VirtualAddress:  1
+        SymbolName:      undef_native_fn
+        Type:            IMAGE_REL_AMD64_REL32
+  - Name:            .cormeta
+    Characteristics: [ IMAGE_SCN_LNK_INFO ]
+    Alignment:       1
+    SectionData:     42534A4201000100000000000C00000076342E302E33303331390000000005006C00000060000000232D0000CC0000002400000023537472696E677300000000F00000000400000023555300F4000000100000002347554944000000040100000400000023426C6F62000000000000000200000105000000010000000000000000000000010000000200000001000000000001000100000000000000000009000000000001000100014100001A00120000000100010004800000FF00FF00FF00FF000002000000000700000000612E6F626A0041003C4D6F64756C653E00436F6E746F736F0047726565746572000000000000000102030405060708090A0B0C0D0E0F1000000000
+symbols:
+  - Name:            fn_u
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            undef_native_fn
+    Value:           0
+    SectionNumber:   0
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...
+
+#--- plain.yaml
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_AMD64
+  Characteristics: []
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     C3
+symbols:
+  - Name:            fn_plain
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...

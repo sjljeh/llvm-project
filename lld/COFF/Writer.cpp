@@ -36,6 +36,7 @@
 #include "llvm/Support/Parallel.h"
 #include "llvm/Support/RISCVWinEH.h"
 #include "llvm/Support/RandomNumberGenerator.h"
+#include "llvm/Support/SHA256.h"
 #include "llvm/Support/TimeProfiler.h"
 #include "llvm/Support/xxhash.h"
 #include <algorithm>
@@ -102,32 +103,22 @@ namespace {
 class DebugDirectoryChunk : public NonSectionChunk {
 public:
   DebugDirectoryChunk(const COFFLinkerContext &c,
-                      const std::vector<std::pair<COFF::DebugType, Chunk *>> &r,
-                      bool writeRepro)
-      : records(r), writeRepro(writeRepro), ctx(c) {}
+                      const std::vector<std::pair<COFF::DebugType, Chunk *>> &r)
+      : records(r), ctx(c) {}
 
   size_t getSize() const override {
-    return (records.size() + int(writeRepro)) * sizeof(debug_directory);
+    return records.size() * sizeof(debug_directory);
   }
 
   void writeTo(uint8_t *b) const override {
     auto *d = reinterpret_cast<debug_directory *>(b);
 
-    for (const std::pair<COFF::DebugType, Chunk *>& record : records) {
+    for (const std::pair<COFF::DebugType, Chunk *> &record : records) {
       Chunk *c = record.second;
       const OutputSection *os = ctx.getOutputSection(c);
       uint64_t offs = os->getFileOff() + (c->getRVA() - os->getRVA());
       fillEntry(d, record.first, c->getSize(), c->getRVA(), offs);
       ++d;
-    }
-
-    if (writeRepro) {
-      // FIXME: The COFF spec allows either a 0-sized entry to just say
-      // "the timestamp field is really a hash", or a 4-byte size field
-      // followed by that many bytes containing a longer hash (with the
-      // lowest 4 bytes usually being the timestamp in little-endian order).
-      // Consider storing the full 8 bytes computed by xxh3_64bits here.
-      fillEntry(d, COFF::IMAGE_DEBUG_TYPE_REPRO, 0, 0, 0);
     }
   }
 
@@ -169,8 +160,23 @@ private:
 
   mutable std::vector<support::ulittle32_t *> timeDateStamps;
   const std::vector<std::pair<COFF::DebugType, Chunk *>> &records;
-  bool writeRepro;
   const COFFLinkerContext &ctx;
+};
+
+class ReproDebugRecordChunk : public NonSectionChunk {
+public:
+  ReproDebugRecordChunk() { setAlignment(4); }
+
+  size_t getSize() const override { return 36; }
+
+  void writeTo(uint8_t *b) const override {
+    // Zero-initialized prior to hashing; backfilled in Writer::writeBuildId.
+    data = b;
+    memset(b, 0, 36);
+    write32le(b, 32);
+  }
+
+  mutable uint8_t *data = nullptr;
 };
 
 class CVDebugRecordChunk : public NonSectionChunk {
@@ -493,6 +499,8 @@ private:
   void prepareLoadConfig(SymbolTable &symtab, T *loadConfig);
 
   void printSummary();
+  uint32_t getChunkFunctionPadding(const OutputSection *sec,
+                                   const Chunk *c) const;
 
   std::unique_ptr<FileOutputBuffer> &buffer;
   std::map<PartialSectionKey, PartialSection *> partialSections;
@@ -511,6 +519,8 @@ private:
   DebugDirectoryChunk *debugDirectory = nullptr;
   std::vector<std::pair<COFF::DebugType, Chunk *>> debugRecords;
   CVDebugRecordChunk *buildId = nullptr;
+  ReproDebugRecordChunk *reproRecord = nullptr;
+  llvm::DenseSet<const Chunk *> exportedCodeChunks;
   ArrayRef<uint8_t> sectionTable;
 
   // List of Arm64EC export thunks.
@@ -1147,6 +1157,22 @@ void Writer::run() {
     // added.
     createMiscChunks();
     createExportTable();
+    if (ctx.config.exportPadMin) {
+      ctx.forEachActiveSymtab([&](SymbolTable &symtab) {
+        for (const Export &e : symtab.exports) {
+          if (e.data || !e.sym)
+            continue;
+          if (Defined *def = e.sym->getDefined()) {
+            if (Chunk *c = def->getChunk()) {
+              exportedCodeChunks.insert(c);
+              if (auto *thunk = dyn_cast<ECExportThunkChunk>(c))
+                if (thunk->target && thunk->target->getChunk())
+                  exportedCodeChunks.insert(thunk->target->getChunk());
+            }
+          }
+        }
+      });
+    }
     mergeSections();
     sortSectionsLikeLinkExe();
     sortECChunks();
@@ -1644,6 +1670,9 @@ void Writer::createSections() {
     if (sc && !sc->live) {
       if (ctx.config.verbose)
         sc->printDiscardedMessage();
+      if (ctx.config.verboseREF && sc->sym && sc == sc->repl)
+        Msg(ctx) << "    Discarded " << sc->sym->getName() << " from "
+                 << toString(sc->file);
       // link.exe lays out groups before discarding unreferenced COMDATs, so
       // their alignment still applies to the group (even an empty one).
       if (ctx.config.linkExeLayout() && sc->isCOMDAT() && !sc->isDWARF()) {
@@ -1712,6 +1741,11 @@ void Writer::createSections() {
     PartialSection *pSec = createPartialSection(".rdata$voltmd", data | r);
     voltmdChunk = make<VolatileMetadataChunk>();
     pSec->chunks.push_back(voltmdChunk);
+    ctx.forEachSymtab([&](SymbolTable &symtab) {
+      Symbol *s = symtab.findUnderscore("__volatile_metadata");
+      if (s && s->isUsedInRegularObj && isa<DefinedAbsolute>(s))
+        replaceSymbol<DefinedSynthetic>(s, s->getName(), voltmdChunk);
+    });
   }
 
   fixPartialSectionChars(".rsrc", data | r);
@@ -1817,10 +1851,11 @@ void Writer::createSections() {
       auto [it, inserted] = seen.try_emplace(sec->name, sec);
       if (!inserted && it->second->header.Characteristics !=
                            sec->header.Characteristics)
-        Warn(ctx) << "multiple '" << sec->name
-                  << "' sections found with different attributes (0x"
-                  << llvm::utohexstr(sec->header.Characteristics, /*LowerCase=*/false)
-                  << ")";
+        Warn(ctx, 4078) << "multiple '" << sec->name
+                        << "' sections found with different attributes (0x"
+                        << llvm::utohexstr(sec->header.Characteristics,
+                                           /*LowerCase=*/false)
+                        << ")";
     }
   }
 
@@ -1996,8 +2031,7 @@ void Writer::createMiscChunks() {
       config->repro || config->cetCompat || config->cetCompatStrict ||
       config->cetCompatIpValidationRelaxed ||
       config->cetCompatDynamicApisInProcOnly || config->hotpatchCompat) {
-    debugDirectory =
-        make<DebugDirectoryChunk>(ctx, debugRecords, config->repro);
+    debugDirectory = make<DebugDirectoryChunk>(ctx, debugRecords);
     debugDirectory->setAlignment(4);
     if (linkExeDebugGroups)
       addRdataGroupChunks(".rdata", debugDirectory);
@@ -2041,6 +2075,11 @@ void Writer::createMiscChunks() {
         make<ExtendedDllCharacteristicsChunk>(ex_characteristics_flags));
   }
 
+  if (config->repro) {
+    reproRecord = make<ReproDebugRecordChunk>();
+    debugRecords.emplace_back(COFF::IMAGE_DEBUG_TYPE_REPRO, reproRecord);
+  }
+
   // Align and add each chunk referenced by the debug data directory.
   for (std::pair<COFF::DebugType, Chunk *> r : debugRecords) {
     r.second->setAlignment(4);
@@ -2077,6 +2116,7 @@ void Writer::createMiscChunks() {
 // so we just let it create chunks and add them to the section.
 void Writer::createImportTables() {
   llvm::TimeTraceScope timeScope("Import tables");
+  llvm::StringSet<> usedDelayLoads;
   // Initialize DLLOrder so that import entries are ordered in
   // the same order as in the command line. (That affects DLL
   // initialization order, and this ordering is MSVC-compatible.)
@@ -2095,14 +2135,34 @@ void Writer::createImportTables() {
     if (file->impSym && !isa<DefinedImportData>(file->impSym))
       Fatal(ctx) << file->symtab.printSymbol(file->impSym) << " was replaced";
     DefinedImportData *impSym = cast_or_null<DefinedImportData>(file->impSym);
-    if (ctx.config.delayLoads.contains(StringRef(file->dllName).lower())) {
+    if (ctx.config.delayLoads.contains(dll)) {
       if (!file->thunkSym)
         Fatal(ctx) << "cannot delay-load " << toString(file)
                    << " due to import of data: "
                    << file->symtab.printSymbol(impSym);
+      usedDelayLoads.insert(dll);
       delayIdata.add(impSym);
     } else {
       idata.add(impSym);
+    }
+  }
+
+  if (!ctx.config.delayLoadList.empty()) {
+    SmallVector<StringRef, 4> unusedDelayLoads;
+    for (StringRef dllName : ctx.config.delayLoadList) {
+      if (!usedDelayLoads.contains(dllName.lower())) {
+        Warn(ctx, 4199) << "LNK4199: /DELAYLOAD:" << dllName
+                        << " ignored; no imports found from " << dllName;
+        unusedDelayLoads.push_back(dllName);
+      }
+    }
+    if (ctx.config.verboseUnusedDelayLoad && !unusedDelayLoads.empty()) {
+      SmallString<256> buf;
+      raw_svector_ostream os(buf);
+      os << "\nUnused delay load specifications:\n";
+      for (StringRef dllName : unusedDelayLoads)
+        os << "  " << dllName << "\n";
+      Msg(ctx) << buf;
     }
   }
 }
@@ -2739,6 +2799,23 @@ void Writer::sortECChunks() {
   }
 }
 
+uint32_t Writer::getChunkFunctionPadding(const OutputSection *sec,
+                                         const Chunk *c) const {
+  if (!sec->isCodeSection() || c->getSize() == 0)
+    return 0;
+  uint32_t pad = ctx.config.functionPadMin;
+  if (ctx.config.exportPadMin && exportedCodeChunks.contains(c))
+    pad = std::max(pad, ctx.config.exportPadMin);
+  if (!pad)
+    return 0;
+  // On x86/x64, link.exe only pads chunks compiled with /hotpatch (or import
+  // thunks). On ARM64, cl.exe does not set CompileSym3Flags::HotPatch, so pad
+  // all code SectionChunks and ImportThunkChunks when requested.
+  if (isAnyArm64(c->getMachine()))
+    return (isa<SectionChunk>(c) || isa<ImportThunkChunk>(c)) ? pad : 0;
+  return c->isHotPatchable() ? pad : 0;
+}
+
 // Visits all sections to assign incremental, non-overlapping RVAs and
 // file offsets.
 void Writer::assignAddresses() {
@@ -2762,6 +2839,9 @@ void Writer::assignAddresses() {
 
   for (OutputSection *sec : ctx.outputSections) {
     llvm::TimeTraceScope timeScope("Section: ", sec->name);
+    if (auto it = config->section.find(sec->name);
+        it != config->section.end() && it->second.align)
+      rva = alignTo(rva, it->second.align);
     if (sec == relocSec) {
       sec->chunks.clear();
       addBaserels();
@@ -2773,9 +2853,6 @@ void Writer::assignAddresses() {
     uint64_t rawSize = 0, virtualSize = 0;
     sec->header.VirtualAddress = rva;
 
-    // If /FUNCTIONPADMIN is used, functions are padded in order to create a
-    // hotpatchable image.
-    uint32_t padding = sec->isCodeSection() ? config->functionPadMin : 0;
     std::optional<chpe_range_type> prevECRange;
 
     for (Chunk *c : sec->chunks) {
@@ -2787,7 +2864,7 @@ void Writer::assignAddresses() {
           prevECRange = rangeType;
         }
       }
-      if (padding && c->isHotPatchable())
+      if (uint32_t padding = getChunkFunctionPadding(sec, c))
         virtualSize += padding;
       // If chunk has EC entry thunk, reserve a space for an offset to the
       // thunk.
@@ -3726,9 +3803,8 @@ void Writer::writeSections() {
           break;
         // Only padding between two contributions is filled; padding before
         // empty groups at the end of the section stays zero.
-        // /functionpadmin's padding before a function is always int3.
-        bool hotPatchPad = ctx.config.functionPadMin &&
-                           sec->isCodeSection() && c->isHotPatchable();
+        // /functionpadmin and /exportpadmin padding before a function is int3.
+        bool hotPatchPad = getChunkFunctionPadding(sec, c) != 0;
         if (off > prevEnd && c->getSize() &&
             (hotPatchPad ||
              (prev && (prev->getOutputCharacteristics() &
@@ -3813,15 +3889,45 @@ void Writer::writeBuildId() {
       buffer->getBufferSize());
 
   uint32_t timestamp = config->timestamp;
-  uint64_t hash = 0;
 
-  if (config->repro || generateSyntheticBuildId)
-    hash = xxh3_64bits(outputFileData);
+  if (config->repro) {
+    // Mask PDBAge from the PE reproducibility hash so that incrementing PDBAge
+    // does not alter PE TimeDateStamp or the Repro debug directory payload.
+    uint32_t savedAge = 0;
+    bool maskAge =
+        buildId && buildId->buildId &&
+        buildId->buildId->Signature.CVSignature == OMF::Signature::PDB70;
+    if (maskAge) {
+      savedAge = buildId->buildId->PDB70.Age;
+      buildId->buildId->PDB70.Age = 0;
+    }
 
-  if (config->repro)
-    timestamp = static_cast<uint32_t>(hash);
+    std::array<uint8_t, 32> reproHash = SHA256::hash(ArrayRef<uint8_t>(
+        buffer->getBufferStart(), buffer->getBufferSize()));
 
-  if (generateSyntheticBuildId) {
+    if (maskAge)
+      buildId->buildId->PDB70.Age = savedAge;
+
+    if (generateSyntheticBuildId) {
+      buildId->buildId->PDB70.CVSignature = OMF::Signature::PDB70;
+      buildId->buildId->PDB70.Age = 1;
+      memcpy(buildId->buildId->PDB70.Signature, reproHash.data(), 16);
+    } else if (buildId && buildId->buildId &&
+               buildId->buildId->Signature.CVSignature ==
+                   OMF::Signature::PDB70) {
+      // Match link.exe: bytes [0..15] of the 32-byte Repro hash equal PDBGUID.
+      memcpy(reproHash.data(), buildId->buildId->PDB70.Signature, 16);
+    }
+
+    // Match link.exe: bytes [28..31] equal PE TimeDateStamp (little-endian).
+    timestamp = read32le(&reproHash[28]);
+
+    if (reproRecord && reproRecord->data) {
+      write32le(reproRecord->data, 32);
+      memcpy(reproRecord->data + 4, reproHash.data(), 32);
+    }
+  } else if (generateSyntheticBuildId) {
+    uint64_t hash = xxh3_64bits(outputFileData);
     buildId->buildId->PDB70.CVSignature = OMF::Signature::PDB70;
     buildId->buildId->PDB70.Age = 1;
     memcpy(buildId->buildId->PDB70.Signature, &hash, 8);
