@@ -173,61 +173,124 @@ void WinException::endModule() {
   }
 }
 
-/// The /GS cookie slot of an NTUW function, as an offset from its
+/// The /GS cookie slot of a Win64 / NTUW function, as an offset from its
 /// establisher frame, when its language handler can check the cookie: the
 /// slot must lie at a fixed offset from the establisher frame, so realigned
 /// frames keep only the epilogue check.
+///
+/// Note: ARM64 is intentionally excluded until AArch64 stack-guard lowering
+/// matches MSVC's `(CookieAddr - 8) - Cookie` encoding expected by ARM64's
+/// `__GSHandlerCheckCommon` (currently AArch64 mixes with FP).
 std::optional<int>
 WinException::getNTUWGSCookieOffset(const MachineFunction &MF) {
   const MachineFrameInfo &MFI = MF.getFrameInfo();
-  if (!usesNTUW(*Asm) || !MF.needsWinCFI() || !MFI.hasStackProtectorIndex())
+  const Triple &TT = Asm->TM.getTargetTriple();
+  const bool IsNTUW = usesNTUW(*Asm);
+  const bool IsWin64X86 =
+      !IsNTUW && TT.isX86_64() && TT.isOSMSVCRT() && MF.usesWindowsUnwindInfo();
+  if ((!IsNTUW && !IsWin64X86) || !MF.needsWinCFI() ||
+      !MFI.hasStackProtectorIndex())
+    return std::nullopt;
+  if (IsWin64X86 && !MF.hasWinCFI())
     return std::nullopt;
   const Function &F = MF.getFunction();
   if (F.hasPersonalityFn()) {
     EHPersonality Per =
         classifyEHPersonality(F.getPersonalityFn()->stripPointerCasts());
-    if (Per != EHPersonality::MSVC_TableSEH &&
-        !(Per == EHPersonality::MSVC_CXX &&
-          !isMSVCXXFrameHandler4(F.getPersonalityFn())))
+    if (IsNTUW) {
+      if (Per != EHPersonality::MSVC_TableSEH &&
+          !(Per == EHPersonality::MSVC_CXX &&
+            !isMSVCXXFrameHandler4(F.getPersonalityFn())))
+        return std::nullopt;
+    } else if (Per != EHPersonality::MSVC_TableSEH &&
+               Per != EHPersonality::MSVC_CXX) {
       return std::nullopt;
+    }
   }
   if (MF.getSubtarget().getRegisterInfo()->hasStackRealignment(MF))
     return std::nullopt;
   const TargetFrameLowering &TFI = *MF.getSubtarget().getFrameLowering();
   int FI = MFI.getStackProtectorIndex();
+  if (IsWin64X86) {
+    Register UnusedReg;
+    StackOffset Off = TFI.getFrameIndexReferencePreferSP(
+        MF, FI, UnusedReg, /*IgnoreSPUpdates=*/true);
+    if (Off.getScalable() || Off.getFixed() < 0 || (Off.getFixed() & 7) != 0)
+      return std::nullopt;
+    return static_cast<int>(Off.getFixed());
+  }
   // See getFrameIndexOffset: MIPS's establisher frame lies below the CFA by
   // the first allocation step; Alpha's and PowerPC's is the CFA.
-  if (Asm->TM.getTargetTriple().isMIPS())
+  if (TT.isMIPS())
     return TFI.getFrameIndexReferenceFromSP(MF, FI).getFixed() +
            TFI.getWinEHParentFrameOffset(MF);
   return MFI.getObjectOffset(FI);
 }
 
 /// The /GS-checking variant of the function's language handler:
-/// __GSHandlerCheck, __GSHandlerCheck_SEH (__C_specific_handler) or
-/// __GSHandlerCheck_EH (__CxxFrameHandler3).
+/// __GSHandlerCheck, __GSHandlerCheck_SEH (__C_specific_handler),
+/// __GSHandlerCheck_EH (__CxxFrameHandler3), or
+/// __GSHandlerCheck_EH4 (__CxxFrameHandler4).
 const MCSymbol *WinException::getNTUWGSHandler(const Function &F) {
   StringRef Name = "__GSHandlerCheck";
   if (F.hasPersonalityFn()) {
     EHPersonality Per =
         classifyEHPersonality(F.getPersonalityFn()->stripPointerCasts());
-    Name = Per == EHPersonality::MSVC_TableSEH ? "__GSHandlerCheck_SEH"
-                                               : "__GSHandlerCheck_EH";
+    if (Per == EHPersonality::MSVC_TableSEH)
+      Name = "__GSHandlerCheck_SEH";
+    else if (Per == EHPersonality::MSVC_CXX &&
+             isMSVCXXFrameHandler4(F.getPersonalityFn()))
+      Name = "__GSHandlerCheck_EH4";
+    else
+      Name = "__GSHandlerCheck_EH";
   }
   return Asm->OutContext.getOrCreateSymbol(Name);
 }
 
-/// GS handler data, after the handler's own data: the cookie slot's offset
-/// from the establisher frame, and flags (zero: the slot holds the value of
-/// __security_cookie itself).
+/// GS handler data, after the handler's own data.
+/// - For NTUW (Alpha/MIPS/PowerPC): 4-byte cookie offset from establisher
+///   frame, followed by 4-byte flags (0).
+/// - For Win64 x86-64: single 4-byte GSUnwindInfo = CookieOffset | Flags,
+///   where bits 0..1 carry UNW_FLAG_EHANDLER (0x1) / UNW_FLAG_UHANDLER (0x2)
+///   for the wrapped handler (__C_specific_handler / __CxxFrameHandler3 / 4),
+///   and bit 2 (GS_HAS_ALIGN) is 0 for non-realigned frames.
 void WinException::emitNTUWGSHandlerData() {
   auto &OS = *Asm->OutStreamer;
+  if (usesNTUW(*Asm)) {
+    if (OS.isVerboseAsm())
+      OS.AddComment("GS cookie offset");
+    OS.emitValue(MCConstantExpr::create(*GSCookieOffset, Asm->OutContext), 4);
+    if (OS.isVerboseAsm())
+      OS.AddComment("GS flags");
+    OS.emitInt32(0);
+    return;
+  }
+
+  uint32_t GSFlags = 0;
+  bool HasActivePersonality =
+      CurrentFuncletUsesPersonality ||
+      (CurrentFuncletEntry == nullptr && shouldEmitPersonality);
+  if (HasActivePersonality) {
+    const Function &F = Asm->MF->getFunction();
+    EHPersonality Per =
+        classifyEHPersonality(F.getPersonalityFn()->stripPointerCasts());
+    if (Per == EHPersonality::MSVC_CXX &&
+        isMSVCXXFrameHandler4(F.getPersonalityFn())) {
+      const WinEHFuncInfo &FuncInfo = *Asm->MF->getWinEHFuncInfo();
+      bool IsExceptionHandler =
+          F.hasFnAttribute(MSVCXXEH4NoexceptAttr) ||
+          llvm::any_of(FuncInfo.TryBlockMap,
+                       [](const WinEHTryBlockMapEntry &Entry) {
+                         return Entry.Owner == nullptr;
+                       });
+      GSFlags = (IsExceptionHandler ? 0x1u : 0u) | 0x2u;
+    } else {
+      GSFlags = 0x3u;
+    }
+  }
   if (OS.isVerboseAsm())
-    OS.AddComment("GS cookie offset");
-  OS.emitValue(MCConstantExpr::create(*GSCookieOffset, Asm->OutContext), 4);
-  if (OS.isVerboseAsm())
-    OS.AddComment("GS flags");
-  OS.emitInt32(0);
+    OS.AddComment("GS handler data (cookie offset | flags)");
+  OS.emitInt32(static_cast<uint32_t>(*GSCookieOffset) | GSFlags);
 }
 
 void WinException::beginFunction(const MachineFunction *MF) {
@@ -254,13 +317,13 @@ void WinException::beginFunction(const MachineFunction *MF) {
     Per = classifyEHPersonality(PerFn);
   }
 
-  // An FH4 noexcept function needs its personality whenever a potentially
+  // An FH3/FH4 noexcept function needs its personality whenever a potentially
   // throwing call survives, even without uwtable (-fno-unwind-tables).
   // Call sites inside a noexcept (nounwind) function may carry a call-site
   // nounwind attribute even when the callee can throw, so inspect the callee.
-  bool IsFH4Noexcept =
+  bool IsCXXNoexcept =
       F.hasPersonalityFn() && F.hasFnAttribute(MSVCXXEH4NoexceptAttr) &&
-      isMSVCXXFrameHandler4(F.getPersonalityFn()) &&
+      Per == EHPersonality::MSVC_CXX && !isLegacyMSVCCXXPersonality(F) &&
       llvm::any_of(F, [](const BasicBlock &BB) {
         return llvm::any_of(BB, [](const Instruction &I) {
           const auto *CB = dyn_cast<CallBase>(&I);
@@ -276,7 +339,7 @@ void WinException::beginFunction(const MachineFunction *MF) {
       });
   bool forceEmitPersonality =
       F.hasPersonalityFn() &&
-      (IsFH4Noexcept ||
+      (IsCXXNoexcept ||
        (F.needsUnwindTableEntry() && !isNoOpWithoutInvoke(Per)));
 
   // A personality that is not a function, such as a null pointer, leaves PerFn
@@ -523,9 +586,11 @@ void WinException::beginFunclet(const MachineBasicBlock &MBB, MCSymbol *Sym) {
     // Clang doesn't produce EH constructs inside cleanup funclets and LLVM's
     // inliner doesn't allow inlining them, this isn't a major problem in
     // practice.
+    bool HandlerExcept =
+        IsExceptionHandler ||
+        (GSCookieOffset && !MBB.isEHFuncletEntry() && !usesNTUW(*Asm));
     if (!CurrentFuncletEntry->isCleanupFuncletEntry())
-      Asm->OutStreamer->emitWinEHHandler(PersHandlerSym, true,
-                                         IsExceptionHandler);
+      Asm->OutStreamer->emitWinEHHandler(PersHandlerSym, true, HandlerExcept);
   } else if (GSCookieOffset && !MBB.isEHFuncletEntry()) {
     // A function with no active EH handler (including one whose EH pads were
     // optimized away) checks its cookie with __GSHandlerCheck while unwound.
@@ -1745,7 +1810,8 @@ void WinException::emitCXXFrameHandler3Table(
   OS.emitValue(create32bitRef(IPToStateXData), 4);
 
   if (!IsLegacyRISCEH &&
-      FuncInfo.UnwindHelpFrameIdx != std::numeric_limits<int>::max() &&
+      (FuncInfo.UnwindHelpFrameIdx != std::numeric_limits<int>::max() ||
+       F.hasFnAttribute(MSVCXXEH4NoexceptAttr)) &&
       MF->usesWindowsUnwindInfo()) {
     AddComment("UnwindHelp");
     OS.emitInt32(UnwindHelpOffset);
@@ -1763,11 +1829,10 @@ void WinException::emitCXXFrameHandler3Table(
     OS.emitInt32(0);
 
     AddComment("EHFlags");
-    if (MMI->getModule()->getModuleFlag("eh-asynch")) {
-      OS.emitInt32(0);
-    } else {
-      OS.emitInt32(1);
-    }
+    int EHFlags = MMI->getModule()->getModuleFlag("eh-asynch") ? 0 : 1;
+    if (F.hasFnAttribute(MSVCXXEH4NoexceptAttr))
+      EHFlags |= 4;
+    OS.emitInt32(EHFlags);
   }
 
   // UnwindMapEntry {
