@@ -1282,6 +1282,9 @@ def err_pragma_alloc_text_c_linkage: Error<
   "'#pragma alloc_text' is applicable only to functions with C linkage">;
 def err_pragma_alloc_text_not_function: Error<
   "'#pragma alloc_text' is applicable only to functions">;
+def warn_pragma_alloc_text_code_seg_conflict : Warning<
+  "'#pragma code_seg' section '%2' ignored for %0; already placed in section '%1' by '#pragma alloc_text'">,
+  InGroup<IgnoredPragmas>;
 def err_pragma_init_seg_bad_func_type: Error<
   "'#pragma init_seg' function %0 must have type 'int (*)(void (__cdecl *)(void))'">;
 

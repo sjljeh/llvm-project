@@ -296,6 +296,10 @@ struct PragmaMSRuntimeChecksHandler : public EmptyPragmaHandler {
   PragmaMSRuntimeChecksHandler() : EmptyPragmaHandler("runtime_checks") {}
 };
 
+struct PragmaMSPrefastHandler : public EmptyPragmaHandler {
+  PragmaMSPrefastHandler() : EmptyPragmaHandler("prefast") {}
+};
+
 // "\#pragma fenv_access (on)".
 struct PragmaMSFenvAccessHandler : public PragmaHandler {
   PragmaMSFenvAccessHandler() : PragmaHandler("fenv_access") {}
@@ -570,6 +574,8 @@ void Parser::initializePragmaHandlers() {
     PP.AddPragmaHandler(MSOptimize.get());
     MSRuntimeChecks = std::make_unique<PragmaMSRuntimeChecksHandler>();
     PP.AddPragmaHandler(MSRuntimeChecks.get());
+    MSPrefast = std::make_unique<PragmaMSPrefastHandler>();
+    PP.AddPragmaHandler(MSPrefast.get());
     MSIntrinsic = std::make_unique<PragmaMSPragma>("intrinsic");
     PP.AddPragmaHandler(MSIntrinsic.get());
     MSFenvAccess = std::make_unique<PragmaMSFenvAccessHandler>();
@@ -701,6 +707,8 @@ void Parser::resetPragmaHandlers() {
     MSAllocText.reset();
     PP.RemovePragmaHandler(MSRuntimeChecks.get());
     MSRuntimeChecks.reset();
+    PP.RemovePragmaHandler(MSPrefast.get());
+    MSPrefast.reset();
     PP.RemovePragmaHandler(MSIntrinsic.get());
     MSIntrinsic.reset();
     PP.RemovePragmaHandler(MSOptimize.get());
@@ -1175,11 +1183,11 @@ bool Parser::HandlePragmaMSSection(StringRef PragmaName,
       .Case("read", ASTContext::PSF_Read)
       .Case("write", ASTContext::PSF_Write)
       .Case("execute", ASTContext::PSF_Execute)
-      .Case("shared", ASTContext::PSF_Invalid)
-      .Case("nopage", ASTContext::PSF_Invalid)
-      .Case("nocache", ASTContext::PSF_Invalid)
-      .Case("discard", ASTContext::PSF_Invalid)
-      .Case("remove", ASTContext::PSF_Invalid)
+      .Case("shared", ASTContext::PSF_Shared)
+      .Case("nopage", ASTContext::PSF_NoPage)
+      .Case("nocache", ASTContext::PSF_NoCache)
+      .Case("discard", ASTContext::PSF_Discard)
+      .Case("remove", ASTContext::PSF_Remove)
       .Default(ASTContext::PSF_None);
     if (Flag == ASTContext::PSF_None || Flag == ASTContext::PSF_Invalid) {
       PP.Diag(PragmaLocation, Flag == ASTContext::PSF_None
@@ -1189,13 +1197,19 @@ bool Parser::HandlePragmaMSSection(StringRef PragmaName,
       return false;
     }
     SectionFlags |= Flag;
-    SectionFlagsAreDefault = false;
+    if (Flag == ASTContext::PSF_Read || Flag == ASTContext::PSF_Write ||
+        Flag == ASTContext::PSF_Execute)
+      SectionFlagsAreDefault = false;
     PP.Lex(Tok); // Identifier
   }
   // If no section attributes are specified, the section will be marked as
   // read/write.
   if (SectionFlagsAreDefault)
     SectionFlags |= ASTContext::PSF_Write;
+  // Match MSVC: when 'execute' is specified, 'write' is ignored.
+  if ((SectionFlags & ASTContext::PSF_Execute) &&
+      (SectionFlags & ASTContext::PSF_Write))
+    SectionFlags &= ~ASTContext::PSF_Write;
   if (Tok.isNot(tok::r_paren)) {
     PP.Diag(PragmaLocation, diag::warn_pragma_expected_rparen) << PragmaName;
     return false;

@@ -14986,8 +14986,36 @@ void Sema::ActOnUninitializedDecl(Decl *RealDecl) {
       }
 
       // Record the tentative definition; we're done.
-      if (!Var->isInvalidDecl())
+      if (!Var->isInvalidDecl()) {
+        // Apply active #pragma bss_seg / const_seg immediately before later
+        // pragmas pop the stack prior to end-of-TU finalization.
+        if (!Var->hasAttr<SectionAttr>()) {
+          if (Var->getType().isConstQualified()) {
+            if (ConstSegStack.CurrentValue) {
+              auto SectionName = ConstSegStack.CurrentValue->getString();
+              Var->addAttr(SectionAttr::CreateImplicit(
+                  Context, SectionName, ConstSegStack.CurrentPragmaLocation,
+                  SectionAttr::Declspec_allocate));
+              if (UnifySection(SectionName,
+                               ASTContext::PSF_Read | ASTContext::PSF_Implicit,
+                               Var))
+                Var->dropAttr<SectionAttr>();
+            }
+          } else if (BSSSegStack.CurrentValue) {
+            auto SectionName = BSSSegStack.CurrentValue->getString();
+            Var->addAttr(SectionAttr::CreateImplicit(
+                Context, SectionName, BSSSegStack.CurrentPragmaLocation,
+                SectionAttr::Declspec_allocate));
+            if (UnifySection(SectionName,
+                             ASTContext::PSF_Read | ASTContext::PSF_Write |
+                                 ASTContext::PSF_Implicit |
+                                 ASTContext::PSF_ZeroInit,
+                             Var))
+              Var->dropAttr<SectionAttr>();
+          }
+        }
         TentativeDefinitions.push_back(Var);
+      }
       return;
     }
 
@@ -15523,6 +15551,8 @@ void Sema::CheckCompleteVariableDeclaration(VarDecl *var) {
     if (const SectionAttr *SA = var->getAttr<SectionAttr>()) {
       if (SA->getSyntax() == AttributeCommonInfo::AS_Declspec)
         SectionFlags |= ASTContext::PSF_Implicit;
+      if (SA->isImplicit() && Stack == &BSSSegStack)
+        SectionFlags |= ASTContext::PSF_ZeroInit;
       UnifySection(SA->getName(), SectionFlags, var);
     } else if (Stack->CurrentValue) {
       if (Stack != &ConstSegStack && MSVCEnv &&
@@ -15537,6 +15567,8 @@ void Sema::CheckCompleteVariableDeclaration(VarDecl *var) {
             : *Reason);
       }
       SectionFlags |= ASTContext::PSF_Implicit;
+      if (Stack == &BSSSegStack)
+        SectionFlags |= ASTContext::PSF_ZeroInit;
       auto SectionName = Stack->CurrentValue->getString();
       var->addAttr(SectionAttr::CreateImplicit(Context, SectionName,
                                                Stack->CurrentPragmaLocation,
@@ -18076,6 +18108,13 @@ bool Sema::CheckEnumRedeclaration(SourceLocation EnumLoc, bool IsScoped,
       return true;
     }
   } else if (IsFixed != Prev->isFixed()) {
+    // Under MSVC compatibility, accept an unscoped enum redeclaration/definition
+    // that omits the fixed underlying type when the prior declaration specified
+    // 'int' (used by Windows WDK headers such as wdfrequest.h).
+    if (getLangOpts().MSVCCompat && !IsScoped && !IsFixed && Prev->isFixed() &&
+        !Prev->getIntegerType()->isDependentType() &&
+        Context.hasSameUnqualifiedType(Prev->getIntegerType(), Context.IntTy))
+      return false;
     Diag(EnumLoc, diag::err_enum_redeclare_fixed_mismatch)
       << Prev->isFixed();
     Diag(Prev->getLocation(), diag::note_previous_declaration);
@@ -18909,6 +18948,14 @@ Sema::ActOnTag(Scope *S, unsigned TagSpec, TagUseKind TUK, SourceLocation KWLoc,
                                      ScopedEnum, EnumUnderlyingTy,
                                      IsFixed, PrevEnum))
             return TUK == TagUseKind::Declaration ? PrevTagDecl : nullptr;
+          if (getLangOpts().MSVCCompat && !ScopedEnum && !IsFixed &&
+              PrevEnum->isFixed() &&
+              !PrevEnum->getIntegerType()->isDependentType() &&
+              Context.hasSameUnqualifiedType(PrevEnum->getIntegerType(),
+                                             Context.IntTy)) {
+            IsFixed = true;
+            EnumUnderlying = Context.IntTy.getTypePtr();
+          }
         }
 
         // C++11 [class.mem]p1:

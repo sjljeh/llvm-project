@@ -60,6 +60,7 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/BinaryFormat/COFF.h"
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/IR/AttributeMask.h"
 #include "llvm/IR/CallingConv.h"
@@ -3795,6 +3796,40 @@ bool CodeGenModule::GetCPUAndFeaturesAttributes(GlobalDecl GD,
   return AddedAttr;
 }
 
+static void setCOFFSectionFlagsAttribute(const ASTContext &Context,
+                                         llvm::GlobalObject *GO,
+                                         StringRef SectionName) {
+  auto It = Context.SectionInfos.find(SectionName);
+  if (It == Context.SectionInfos.end())
+    return;
+  unsigned SectionFlags = It->second.SectionFlags;
+  unsigned COFFFlags = 0;
+  if (SectionFlags & ASTContext::PSF_Execute)
+    COFFFlags |= llvm::COFF::IMAGE_SCN_MEM_EXECUTE;
+  if (SectionFlags & ASTContext::PSF_Shared)
+    COFFFlags |= llvm::COFF::IMAGE_SCN_MEM_SHARED;
+  if (SectionFlags & ASTContext::PSF_Discard)
+    COFFFlags |= llvm::COFF::IMAGE_SCN_MEM_DISCARDABLE;
+  if (SectionFlags & ASTContext::PSF_NoPage)
+    COFFFlags |= llvm::COFF::IMAGE_SCN_MEM_NOT_PAGED;
+  if (SectionFlags & ASTContext::PSF_NoCache)
+    COFFFlags |= llvm::COFF::IMAGE_SCN_MEM_NOT_CACHED;
+  if (SectionFlags & ASTContext::PSF_Remove)
+    COFFFlags |= llvm::COFF::IMAGE_SCN_LNK_REMOVE;
+  if (auto *GV = dyn_cast<llvm::GlobalVariable>(GO)) {
+    if ((SectionFlags & ASTContext::PSF_ZeroInit) && !GV->isConstant() &&
+        GV->hasInitializer() && GV->getInitializer()->isNullValue())
+      COFFFlags |= llvm::COFF::IMAGE_SCN_CNT_UNINITIALIZED_DATA;
+    if (COFFFlags)
+      GV->addAttribute("coff-section-flags", llvm::utostr(COFFFlags));
+  } else if (auto *F = dyn_cast<llvm::Function>(GO)) {
+    // Functions already receive IMAGE_SCN_MEM_EXECUTE from SectionKind::Text.
+    COFFFlags &= ~llvm::COFF::IMAGE_SCN_MEM_EXECUTE;
+    if (COFFFlags)
+      F->addFnAttr("coff-section-flags", llvm::utostr(COFFFlags));
+  }
+}
+
 void CodeGenModule::setNonAliasAttributes(GlobalDecl GD,
                                           llvm::GlobalObject *GO) {
   const Decl *D = GD.getDecl();
@@ -3875,10 +3910,15 @@ void CodeGenModule::setSectionAndTargetAttributes(GlobalDecl GD,
       }
     }
 
-    if (const auto *CSA = D->getAttr<CodeSegAttr>())
+    if (const auto *CSA = D->getAttr<CodeSegAttr>()) {
       GO->setSection(CSA->getName());
-    else if (const auto *SA = D->getAttr<SectionAttr>())
+      if (getTriple().isOSBinFormatCOFF() && isa<llvm::Function>(GO))
+        setCOFFSectionFlagsAttribute(Context, GO, CSA->getName());
+    } else if (const auto *SA = D->getAttr<SectionAttr>()) {
       GO->setSection(SA->getName());
+      if (getTriple().isOSBinFormatCOFF() && isa<llvm::Function>(GO))
+        setCOFFSectionFlagsAttribute(Context, GO, SA->getName());
+    }
   }
 
   getTargetCodeGenInfo().setTargetAttributes(D, GO, *this);
@@ -4076,10 +4116,15 @@ void CodeGenModule::SetFunctionAttributes(GlobalDecl GD, llvm::Function *F,
   if (!IsIncompleteFunction && F->isDeclaration())
     getTargetCodeGenInfo().setTargetAttributes(FD, F, *this);
 
-  if (const auto *CSA = FD->getAttr<CodeSegAttr>())
+  if (const auto *CSA = FD->getAttr<CodeSegAttr>()) {
     F->setSection(CSA->getName());
-  else if (const auto *SA = FD->getAttr<SectionAttr>())
-     F->setSection(SA->getName());
+    if (getTriple().isOSBinFormatCOFF())
+      setCOFFSectionFlagsAttribute(Context, F, CSA->getName());
+  } else if (const auto *SA = FD->getAttr<SectionAttr>()) {
+    F->setSection(SA->getName());
+    if (getTriple().isOSBinFormatCOFF())
+      setCOFFSectionFlagsAttribute(Context, F, SA->getName());
+  }
 
   if (const auto *EA = FD->getAttr<ErrorAttr>()) {
     if (EA->isError())
@@ -7001,11 +7046,21 @@ void CodeGenModule::EmitGlobalVarDefinition(const VarDecl *D,
                   (!NeedsGlobalCtor && !NeedsGlobalDtor &&
                    D->getType().isConstantStorage(getContext(), true, true)));
 
-  // If it is in a read-only section, mark it 'constant'.
+  // Respect explicit #pragma section read/write attributes and forward COFF
+  // section flags to the backend.
   if (const SectionAttr *SA = D->getAttr<SectionAttr>()) {
-    const ASTContext::SectionInfo &SI = Context.SectionInfos[SA->getName()];
-    if ((SI.SectionFlags & ASTContext::PSF_Write) == 0)
+    auto It = Context.SectionInfos.find(SA->getName());
+    if (It != Context.SectionInfos.end()) {
+      unsigned SectionFlags = It->second.SectionFlags;
+      if ((SectionFlags & ASTContext::PSF_Write) == 0)
+        GV->setConstant(true);
+      else if (!(SectionFlags & ASTContext::PSF_Implicit))
+        GV->setConstant(false);
+    } else {
       GV->setConstant(true);
+    }
+    if (getTriple().isOSBinFormatCOFF())
+      setCOFFSectionFlagsAttribute(Context, GV, SA->getName());
   }
 
   CharUnits AlignVal = getContext().getDeclAlign(D);

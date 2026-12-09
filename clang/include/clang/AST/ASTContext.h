@@ -3993,6 +3993,11 @@ public:
     PSF_Execute = 0x4,
     PSF_Implicit = 0x8,
     PSF_ZeroInit = 0x10,
+    PSF_Shared = 0x20,
+    PSF_Discard = 0x40,
+    PSF_NoPage = 0x80,
+    PSF_NoCache = 0x100,
+    PSF_Remove = 0x200,
     PSF_Invalid = 0x80000000U,
   };
 
