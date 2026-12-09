@@ -21,12 +21,23 @@
 #include "llvm/BinaryFormat/COFF.h"
 #include "llvm/Object/COFFImportFile.h"
 #include "llvm/Support/Compiler.h"
+#include <cstdint>
+#include <string>
+#include <vector>
 
 namespace llvm {
 namespace object {
 
+struct COFFSectionAttribute {
+  std::string Name;
+  uint32_t Set = 0;
+  uint32_t Clear = 0;
+};
+
 struct COFFModuleDefinition {
   std::vector<COFFShortExport> Exports;
+  std::vector<COFFSectionAttribute> Sections;
+  std::vector<std::string> Warnings;
   std::string OutputFile;
   std::string ImportName;
   uint64_t ImageBase = 0;
