@@ -1,0 +1,39 @@
+REQUIRES: libxml2
+
+RUN: rm -rf %t && split-file %s %t
+RUN: llvm-mt -nologo -manifest %t/ws1.manifest %t/ws2.manifest -out:%t/merged.manifest
+RUN: FileCheck %s --input-file=%t/merged.manifest
+
+# Verify that windowsSettings children are merged into a single windowsSettings element.
+CHECK:      <{{.*}}application
+CHECK:        <{{.*}}windowsSettings
+CHECK:          <{{.*}}dpiAware{{.*}}>true/pm</{{.*}}dpiAware>
+CHECK:          <{{.*}}dpiAwareness{{.*}}>PerMonitorV2</{{.*}}dpiAwareness>
+CHECK:          <{{.*}}longPathAware{{.*}}>true</{{.*}}longPathAware>
+CHECK:          <{{.*}}activeCodePage{{.*}}>UTF-8</{{.*}}activeCodePage>
+CHECK:          <{{.*}}heapType{{.*}}>SegmentHeap</{{.*}}heapType>
+CHECK-NEXT:   </{{.*}}windowsSettings>
+CHECK-NOT:    windowsSettings
+
+#--- ws1.manifest
+<?xml version="1.0" encoding="UTF-8"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
+  <asmv3:application>
+    <asmv3:windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+    </asmv3:windowsSettings>
+  </asmv3:application>
+</assembly>
+
+#--- ws2.manifest
+<?xml version="1.0" encoding="UTF-8"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
+  <asmv3:application>
+    <asmv3:windowsSettings>
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+      <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
+      <heapType xmlns="http://schemas.microsoft.com/SMI/2020/WindowsSettings">SegmentHeap</heapType>
+    </asmv3:windowsSettings>
+  </asmv3:application>
+</assembly>

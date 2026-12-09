@@ -1,0 +1,67 @@
+REQUIRES: libxml2
+
+RUN: rm -rf %t && split-file %s %t
+
+# Multi-file syntax under a single -manifest flag.
+RUN: llvm-mt -nologo -manifest %t/m1.manifest %t/m2.manifest -out:%t/merged.manifest
+RUN: FileCheck %s --check-prefix=MERGED --input-file=%t/merged.manifest
+
+# Response file (@rsp) expansion with multi-file -manifest.
+RUN: echo "-nologo -manifest %t/m1.manifest %t/m2.manifest -out:%t/rsp_merged.manifest" > %t/mt.rsp
+RUN: llvm-mt @%t/mt.rsp
+RUN: FileCheck %s --check-prefix=MERGED --input-file=%t/rsp_merged.manifest
+
+MERGED:      <?xml version="1.0" encoding="UTF-8"?>
+MERGED-NEXT: <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+MERGED-NEXT:   <trustInfo>
+MERGED-NEXT:     <security>
+MERGED-NEXT:       <requestedPrivileges>
+MERGED-NEXT:         <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+MERGED-NEXT:       </requestedPrivileges>
+MERGED-NEXT:     </security>
+MERGED-NEXT:   </trustInfo>
+MERGED-NEXT:   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+MERGED-NEXT:     <application>
+MERGED-NEXT:       <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+MERGED-NEXT:     </application>
+MERGED-NEXT:   </compatibility>
+MERGED-NEXT: </assembly>
+
+# Unknown -flag must be diagnosed as an error instead of silently dropped.
+RUN: not llvm-mt -bogusflag -manifest %t/m1.manifest -out:%t/unused.manifest 2>&1 | FileCheck %s --check-prefix=UNKNOWN
+UNKNOWN: llvm-mt: error: invalid option '-bogusflag'
+
+# Flags without bogus trailing colons plus -winmd: are accepted as unsupported.
+RUN: llvm-mt -canonicalize -check_for_duplicates -makecdfs -winmd:%t/test.winmd -manifest %t/m1.manifest -out:%t/flags.manifest | FileCheck %s --check-prefix=UNSUP
+UNSUP-DAG: llvm-mt: ignoring unsupported 'canonicalize' option
+UNSUP-DAG: llvm-mt: ignoring unsupported 'check_for_duplicates' option
+UNSUP-DAG: llvm-mt: ignoring unsupported 'makecdfs' option
+UNSUP-DAG: llvm-mt: ignoring unsupported 'winmd:' option
+
+# -outputresource: on a missing PE fails and must NOT overwrite the input manifest.
+RUN: cp %t/m1.manifest %t/m1_orig.manifest
+RUN: not llvm-mt -nologo -manifest %t/m1.manifest "-outputresource:%t/missing.exe;#1" 2>&1 | FileCheck %s --check-prefix=MISSING
+MISSING: llvm-mt: error: {{.*}}missing.exe
+RUN: cmp %t/m1.manifest %t/m1_orig.manifest
+
+#--- m1.manifest
+<?xml version="1.0" encoding="UTF-8"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo>
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+</assembly>
+
+#--- m2.manifest
+<?xml version="1.0" encoding="UTF-8"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+</assembly>
