@@ -313,6 +313,7 @@ tools.extend(
         "llvm-readtapi",
         "llvm-undname",
         "llvm-windres",
+        "llvm-winmdidl",
         "llvm-c-test",
         "llvm-cxxfilt",
         "llvm-xray",

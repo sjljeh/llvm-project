@@ -164,6 +164,7 @@ set(LLVM_TEST_DEPENDS
   llvm-tli-checker
   llvm-undname
   llvm-windres
+  llvm-winmdidl
   llvm-xray
   obj2yaml
   opt
