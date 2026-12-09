@@ -948,13 +948,16 @@ def AlwaysInline : DeclOrStmtAttr {
   let Spellings = [GCC<"always_inline">, CXX11<"clang", "always_inline">,
                    C23<"clang", "always_inline">, CustomKeyword<"__forceinline">,
                    CXX11<"msvc", "forceinline">, C23<"msvc", "forceinline">,
-                   CXX11<"msvc", "forceinline_calls">, C23<"msvc", "forceinline_calls">];
+                   CXX11<"msvc", "forceinline_calls">, C23<"msvc", "forceinline_calls">,
+                   CXX11<"msvc", "intrinsic">, C23<"msvc", "intrinsic">];
   let Accessors = [Accessor<"isClangAlwaysInline", [CXX11<"clang", "always_inline">,
                                                     C23<"clang", "always_inline">]>,
                    Accessor<"isMSVCForceInline", [CXX11<"msvc", "forceinline">,
                                                   C23<"msvc", "forceinline">]>,
                    Accessor<"isMSVCForceInlineCalls", [CXX11<"msvc", "forceinline_calls">,
-                                                       C23<"msvc", "forceinline_calls">]>];
+                                                       C23<"msvc", "forceinline_calls">]>,
+                   Accessor<"isMSVCIntrinsic", [CXX11<"msvc", "intrinsic">,
+                                                C23<"msvc", "intrinsic">]>];
   let Subjects = SubjectList<[Function, Stmt], WarnDiag,
                              "functions and statements">;
   let Documentation = [AlwaysInlineDocs];
@@ -1992,7 +1995,8 @@ def NoMerge : DeclOrStmtAttr {
 }
 
 def MustTail : StmtAttr, TargetSpecificAttr<TargetMustTailAvailable> {
-  let Spellings = [Clang<"musttail">];
+  let Spellings = [Clang<"musttail">, CXX11<"msvc", "musttail">,
+                   C23<"msvc", "musttail">];
   let Documentation = [MustTailDocs];
   let Subjects = SubjectList<[ReturnStmt], ErrorDiag, "return statements">;
 }
@@ -2040,7 +2044,8 @@ def EnumExtensibility : InheritableAttr {
 }
 
 def Flatten : InheritableAttr {
-  let Spellings = [GCC<"flatten">];
+  let Spellings = [GCC<"flatten">, CXX11<"msvc", "flatten">,
+                   C23<"msvc", "flatten">];
   let Subjects = SubjectList<[Function], ErrorDiag>;
   let Documentation = [FlattenDocs];
   let SimpleHandler = 1;
@@ -2158,10 +2163,30 @@ def ExplicitInit : InheritableAttr {
 }
 
 def LifetimeBound : DeclOrTypeAttr {
-  let Spellings = [Clang<"lifetimebound", 1>];
+  let Spellings = [Clang<"lifetimebound", 1>, CXX11<"msvc", "lifetimebound">,
+                   C23<"msvc", "lifetimebound">];
   let Subjects = SubjectList<[ParmVar, ImplicitObjectParameter], ErrorDiag>;
   let Documentation = [LifetimeBoundDocs];
   let SimpleHandler = 1;
+}
+
+def NoTlsGuard : InheritableAttr {
+  let Spellings = [CXX11<"msvc", "no_tls_guard">, C23<"msvc", "no_tls_guard">];
+  let Subjects = SubjectList<[Var]>;
+  let Documentation = [Undocumented];
+  let SimpleHandler = 1;
+}
+
+def MSVCEnableDisable : InheritableAttr {
+  let Spellings = [CXX11<"msvc", "enable">, C23<"msvc", "enable">,
+                   CXX11<"msvc", "disable">, C23<"msvc", "disable">];
+  let Args = [IdentifierArgument<"Kind">, IdentifierArgument<"Feature">];
+  let Subjects = SubjectList<[Function]>;
+  let Accessors = [Accessor<"isEnable", [CXX11<"msvc", "enable">,
+                                         C23<"msvc", "enable">]>,
+                   Accessor<"isDisable", [CXX11<"msvc", "disable">,
+                                          C23<"msvc", "disable">]>];
+  let Documentation = [Undocumented];
 }
 
 def LifetimeCaptureBy : DeclOrTypeAttr {
