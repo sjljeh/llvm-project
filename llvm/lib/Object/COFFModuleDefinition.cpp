@@ -15,10 +15,12 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Object/COFFModuleDefinition.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Object/COFFImportFile.h"
 #include "llvm/Object/Error.h"
+#include "llvm/Support/ConvertUTF.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/Path.h"
 
@@ -38,6 +40,7 @@ enum Kind {
   KwBase,
   KwConstant,
   KwData,
+  KwDescription,
   KwExports,
   KwExportAs,
   KwHeapsize,
@@ -45,6 +48,7 @@ enum Kind {
   KwName,
   KwNoname,
   KwPrivate,
+  KwSections,
   KwStacksize,
   KwVersion,
 };
@@ -109,6 +113,11 @@ public:
       std::tie(S, Buf) = Buf.substr(1).split('"');
       return Token(Identifier, S);
     }
+    case '\'': {
+      StringRef S;
+      std::tie(S, Buf) = Buf.substr(1).split('\'');
+      return Token(Identifier, S);
+    }
     default: {
       size_t End = Buf.find_first_of("=,;\r\n \t\v");
       StringRef Word = Buf.substr(0, End);
@@ -116,6 +125,7 @@ public:
                    .Case("BASE", KwBase)
                    .Case("CONSTANT", KwConstant)
                    .Case("DATA", KwData)
+                   .Case("DESCRIPTION", KwDescription)
                    .Case("EXPORTS", KwExports)
                    .Case("EXPORTAS", KwExportAs)
                    .Case("HEAPSIZE", KwHeapsize)
@@ -123,6 +133,8 @@ public:
                    .Case("NAME", KwName)
                    .Case("NONAME", KwNoname)
                    .Case("PRIVATE", KwPrivate)
+                   .Case("SECTIONS", KwSections)
+                   .Case("SEGMENTS", KwSections)
                    .Case("STACKSIZE", KwStacksize)
                    .Case("VERSION", KwVersion)
                    .Default(Identifier);
@@ -216,11 +228,89 @@ private:
 
       return Error::success();
     }
+    case KwDescription: {
+      read();
+      if (Tok.K != Identifier)
+        unget();
+      Info.Warnings.push_back(
+          "DESCRIPTION statement not supported for the target platform; "
+          "ignored [LNK4017]");
+      return Error::success();
+    }
+    case KwSections:
+      for (;;) {
+        read();
+        if (Tok.K != Identifier) {
+          unget();
+          return Error::success();
+        }
+        if (Error Err = parseSection())
+          return Err;
+      }
     case KwVersion:
       return parseVersion(&Info.MajorImageVersion, &Info.MinorImageVersion);
     default:
       return createError("unknown directive: " + Tok.Value);
     }
+  }
+
+  Error parseSection() {
+    COFFSectionAttribute Sec;
+    Sec.Name = std::string(Tok.Value);
+    const uint32_t RWX =
+        IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_EXECUTE;
+    bool HasRWX = false;
+    for (;;) {
+      read();
+      if (Tok.K != Identifier) {
+        unget();
+        break;
+      }
+      uint32_t SetMask = 0;
+      uint32_t ClearMask = 0;
+      if (Tok.Value.equals_insensitive("READ")) {
+        SetMask = IMAGE_SCN_MEM_READ;
+        HasRWX = true;
+      } else if (Tok.Value.equals_insensitive("WRITE")) {
+        SetMask = IMAGE_SCN_MEM_WRITE;
+        HasRWX = true;
+      } else if (Tok.Value.equals_insensitive("EXECUTE")) {
+        SetMask = IMAGE_SCN_MEM_EXECUTE;
+        HasRWX = true;
+      } else if (Tok.Value.equals_insensitive("SHARED")) {
+        SetMask = IMAGE_SCN_MEM_SHARED;
+      } else if (Tok.Value.equals_insensitive("NONSHARED")) {
+        ClearMask = IMAGE_SCN_MEM_SHARED;
+      } else if (Tok.Value.equals_insensitive("DISCARDABLE")) {
+        SetMask = IMAGE_SCN_MEM_DISCARDABLE;
+      } else if (Tok.Value.equals_insensitive("NOT_PAGED") ||
+                 Tok.Value.equals_insensitive("NOPAGE")) {
+        SetMask = IMAGE_SCN_MEM_NOT_PAGED;
+      } else if (Tok.Value.equals_insensitive("PAGED") ||
+                 Tok.Value.equals_insensitive("PAGE")) {
+        ClearMask = IMAGE_SCN_MEM_NOT_PAGED;
+      } else if (Tok.Value.equals_insensitive("NOCACHE") ||
+                 Tok.Value.equals_insensitive("NOT_CACHED")) {
+        SetMask = IMAGE_SCN_MEM_NOT_CACHED;
+      } else if (Tok.Value.equals_insensitive("CACHE")) {
+        ClearMask = IMAGE_SCN_MEM_NOT_CACHED;
+      } else {
+        unget();
+        break;
+      }
+      if (SetMask) {
+        Sec.Set |= SetMask;
+        Sec.Clear &= ~SetMask;
+      }
+      if (ClearMask) {
+        Sec.Clear |= ClearMask;
+        Sec.Set &= ~ClearMask;
+      }
+    }
+    if (HasRWX)
+      Sec.Clear |= RWX & ~Sec.Set;
+    Info.Sections.push_back(std::move(Sec));
+    return Error::success();
   }
 
   Error parseExport() {
@@ -369,7 +459,18 @@ Expected<COFFModuleDefinition> parseCOFFModuleDefinition(MemoryBufferRef MB,
                                                          MachineTypes Machine,
                                                          bool MingwDef,
                                                          bool AddUnderscores) {
-  return Parser(MB.getBuffer(), Machine, MingwDef, AddUnderscores).parse();
+  StringRef Buf = MB.getBuffer();
+  std::string Decoded;
+  if (Buf.starts_with("\xEF\xBB\xBF")) {
+    Buf = Buf.drop_front(3);
+  } else if (hasUTF16ByteOrderMark(ArrayRef<char>(Buf.data(), Buf.size()))) {
+    if (!convertUTF16ToUTF8String(ArrayRef<char>(Buf.data(), Buf.size()),
+                                  Decoded))
+      return createError("invalid UTF-16 module-definition file");
+    Buf = Decoded;
+    Buf.consume_front("\xEF\xBB\xBF");
+  }
+  return Parser(Buf, Machine, MingwDef, AddUnderscores).parse();
 }
 
 } // namespace object
