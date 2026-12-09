@@ -144,6 +144,13 @@ LLVM_ABI Error writeImportLibrary(StringRef ImportName, StringRef Path,
                                   COFF::MachineTypes Machine, bool MinGW,
                                   ArrayRef<COFFShortExport> NativeExports = {});
 
+/// Writes a COFF export object file (.exp) containing an .edata section (and
+/// optional .drectve section) describing the Exports array.
+LLVM_ABI Error writeExportFile(StringRef ImportName, StringRef Path,
+                               ArrayRef<COFFShortExport> Exports,
+                               COFF::MachineTypes Machine, bool MinGW = false,
+                               StringRef Directives = "");
+
 } // namespace object
 } // namespace llvm
 

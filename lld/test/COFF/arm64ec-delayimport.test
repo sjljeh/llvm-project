@@ -93,7 +93,7 @@ IMPORTS-NEXT:     Symbol: func (0)
 IMPORTS-NEXT:     Address: 0x18000208D
 IMPORTS-NEXT:   }
 IMPORTS-NEXT:   Import {
-IMPORTS-NEXT:     Symbol: func2 (0)
+IMPORTS-NEXT:     Symbol: func2 (1)
 IMPORTS-NEXT:     Address: 0x180002099
 IMPORTS-NEXT:   }
 IMPORTS-NEXT: }

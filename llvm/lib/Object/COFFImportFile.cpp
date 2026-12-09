@@ -12,6 +12,8 @@
 
 #include "llvm/Object/COFFImportFile.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/Twine.h"
@@ -22,9 +24,14 @@
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/raw_ostream.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -179,9 +186,10 @@ static void writeStringTable(std::vector<uint8_t> &B,
   size_t Pos = B.size();
   size_t Offset = B.size();
 
-  // Skip over the length field, we will fill it in later as we will have
-  // computed the length while emitting the string content itself.
+  // Reserve space for the 4-byte length field; even an empty COFF string table
+  // must emit its 4-byte length field (value 4).
   Pos += sizeof(uint32_t);
+  B.resize(Pos);
 
   for (const auto &S : Strings) {
     B.resize(Pos + S.length() + 1);
@@ -683,6 +691,36 @@ NewArchiveMember ObjectFactory::createWeakExternal(StringRef Sym,
   return {MemoryBufferRef(StringRef(Buf, Buffer.size()), ImportName)};
 }
 
+static std::string getExportedDllName(const COFFShortExport &E,
+                                      MachineTypes Machine, bool MinGW) {
+  if (!E.ExportAs.empty())
+    return E.ExportAs;
+
+  StringRef Ext = E.ExtName.empty() ? StringRef(E.Name) : StringRef(E.ExtName);
+  // On x86, COFFModuleDefinition adds a leading '_' to undecorated names.
+  // Strip it for the exported DLL name unless it is an MSVC-decorated stdcall
+  // export (e.g. "_Func@4").
+  if (Machine == IMAGE_FILE_MACHINE_I386 && Ext.starts_with("_")) {
+    if (MinGW || !Ext.contains('@'))
+      return std::string(Ext.drop_front());
+  }
+
+  // On ARM64EC, code exports with mangled EC names (e.g. "#func" or
+  // "?foo@@$$h...") are exported under their demangled name unless EXPORTAS
+  // overrides it.
+  if (!E.Data && isArm64EC(Machine)) {
+    if (std::optional<std::string> Demangled =
+            getArm64ECDemangledFunctionName(Ext))
+      return *Demangled;
+  }
+
+  return std::string(Ext);
+}
+
+static bool isForwarderExport(const COFFShortExport &E) {
+  return !E.ExtName.empty() && StringRef(E.Name).contains('.');
+}
+
 Error writeImportLibrary(StringRef ImportName, StringRef Path,
                          ArrayRef<COFFShortExport> Exports,
                          MachineTypes Machine, bool MinGW,
@@ -708,6 +746,28 @@ Error writeImportLibrary(StringRef ImportName, StringRef Path,
 
   auto addExports = [&](ArrayRef<COFFShortExport> Exp,
                         MachineTypes M) -> Error {
+    // Compute 0-based sequential Hints from the ASCII-sorted export name
+    // table (matching link.exe / lib.exe: includes PRIVATE and named
+    // @ordinal exports, excludes NONAME).
+    std::vector<std::string> SortedExportNames;
+    if (!MinGW) {
+      SortedExportNames.reserve(Exp.size());
+      for (const COFFShortExport &E : Exp) {
+        if (!E.Noname)
+          SortedExportNames.push_back(getExportedDllName(E, M, MinGW));
+      }
+      llvm::sort(SortedExportNames);
+    }
+
+    auto lookupHint = [&](StringRef ExportName) -> uint16_t {
+      if (SortedExportNames.empty())
+        return 0;
+      auto It = llvm::lower_bound(SortedExportNames, ExportName);
+      if (It != SortedExportNames.end() && *It == ExportName)
+        return static_cast<uint16_t>(It - SortedExportNames.begin());
+      return 0;
+    };
+
     StringMap<std::string> RegularImports;
     struct Deferred {
       std::string Name;
@@ -797,9 +857,17 @@ Error writeImportLibrary(StringRef ImportName, StringRef Path,
         }
       }
 
+      uint16_t OrdinalHint = E.Ordinal;
+      if (OrdinalHint == 0 && !MinGW && NameType != IMPORT_ORDINAL) {
+        if (E.ImportName.empty())
+          OrdinalHint = lookupHint(getExportedDllName(E, M, MinGW));
+        else
+          OrdinalHint = lookupHint(E.ImportName);
+      }
+
       RegularImports[applyNameType(NameType, Name,
                                    M == IMAGE_FILE_MACHINE_I386)] = Name;
-      Members.push_back(OF.createShortImport(Name, E.Ordinal, ImportType,
+      Members.push_back(OF.createShortImport(Name, OrdinalHint, ImportType,
                                              NameType, ExportName, M));
     }
     for (const auto &D : Renames) {
@@ -816,7 +884,10 @@ Error writeImportLibrary(StringRef ImportName, StringRef Path,
         }
         Members.push_back(OF.createWeakExternal(Symbol, D.Name, "__imp_", M));
       } else {
-        Members.push_back(OF.createShortImport(D.Name, D.Export->Ordinal,
+        uint16_t OrdinalHint = D.Export->Ordinal;
+        if (OrdinalHint == 0 && !MinGW)
+          OrdinalHint = lookupHint(D.Export->ImportName);
+        Members.push_back(OF.createShortImport(D.Name, OrdinalHint,
                                                D.ImpType, IMPORT_NAME_EXPORTAS,
                                                D.Export->ImportName, M));
       }
@@ -833,6 +904,367 @@ Error writeImportLibrary(StringRef ImportName, StringRef Path,
                       object::Archive::K_COFF,
                       /*Deterministic*/ true, /*Thin*/ false,
                       /*OldArchiveBuf*/ nullptr, isArm64EC(Machine));
+}
+
+Error writeExportFile(StringRef ImportName, StringRef Path,
+                      ArrayRef<COFFShortExport> Exports, MachineTypes Machine,
+                      bool MinGW, StringRef Directives) {
+  using u16 = support::ulittle16_t;
+  using u32 = support::ulittle32_t;
+
+  MachineTypes ObjMachine =
+      (Machine == IMAGE_FILE_MACHINE_ARM64X) ? IMAGE_FILE_MACHINE_ARM64EC : Machine;
+  const uint16_t ImgRel = getImgRelRelocation(ObjMachine);
+  StringRef DllName = llvm::sys::path::filename(ImportName);
+
+  struct ExpEntry {
+    std::string ExportName;
+    std::string TargetSym;
+    std::string ForwarderTarget;
+    uint16_t ExplicitOrdinal = 0;
+    uint32_t AssignedOrdinal = 0;
+    bool Noname = false;
+    bool IsForwarder = false;
+    uint32_t NameSymIndex = 0;
+    uint32_t FwdSymIndex = 0;
+  };
+
+  std::vector<ExpEntry> Entries;
+  Entries.reserve(Exports.size());
+  for (const COFFShortExport &E : Exports) {
+    ExpEntry Entry;
+    Entry.ExplicitOrdinal = E.Ordinal;
+    Entry.Noname = E.Noname;
+    Entry.IsForwarder = isForwarderExport(E);
+    Entry.ExportName = getExportedDllName(E, ObjMachine, MinGW);
+    if (Entry.IsForwarder)
+      Entry.ForwarderTarget = E.Name;
+    else
+      Entry.TargetSym = E.SymbolName.empty() ? E.Name : E.SymbolName;
+    Entries.push_back(std::move(Entry));
+  }
+
+  // Ordinal base is the minimum explicit ordinal across all exports, or 1 if
+  // no explicit ordinals are specified.
+  uint32_t OrdinalBase = 1;
+  uint32_t MinExplicit = 0;
+  for (const ExpEntry &E : Entries) {
+    if (E.ExplicitOrdinal > 0 &&
+        (MinExplicit == 0 || E.ExplicitOrdinal < MinExplicit))
+      MinExplicit = E.ExplicitOrdinal;
+  }
+  if (MinExplicit > 0)
+    OrdinalBase = MinExplicit;
+
+  DenseMap<uint32_t, size_t> SlotMap;
+  for (size_t I = 0; I < Entries.size(); ++I) {
+    if (Entries[I].ExplicitOrdinal > 0) {
+      uint32_t Ord = Entries[I].ExplicitOrdinal;
+      while (SlotMap.count(Ord))
+        ++Ord;
+      Entries[I].AssignedOrdinal = Ord;
+      SlotMap[Ord] = I;
+    }
+  }
+
+  // Assign remaining exports in lexicographical export-name order into the
+  // first unoccupied ordinal slots starting from OrdinalBase.
+  std::vector<size_t> Unassigned;
+  for (size_t I = 0; I < Entries.size(); ++I)
+    if (Entries[I].ExplicitOrdinal == 0)
+      Unassigned.push_back(I);
+  llvm::stable_sort(Unassigned, [&](size_t A, size_t B) {
+    return Entries[A].ExportName < Entries[B].ExportName;
+  });
+
+  uint32_t NextOrd = OrdinalBase;
+  for (size_t Idx : Unassigned) {
+    while (SlotMap.count(NextOrd))
+      ++NextOrd;
+    Entries[Idx].AssignedOrdinal = NextOrd;
+    SlotMap[NextOrd] = Idx;
+    ++NextOrd;
+  }
+
+  uint32_t NumberOfFunctions = 0;
+  if (!Entries.empty()) {
+    uint32_t MaxOrdinal = OrdinalBase;
+    for (const ExpEntry &E : Entries)
+      MaxOrdinal = std::max(MaxOrdinal, E.AssignedOrdinal);
+    NumberOfFunctions = (MaxOrdinal - OrdinalBase) + 1;
+    if (NumberOfFunctions > 0x10000)
+      return make_error<StringError>("export ordinal out of range",
+                                     object_error::parse_failed);
+  }
+
+  // Build ASCII-sorted list of named exports (includes PRIVATE and named
+  // @ordinal exports, excludes NONAME).
+  std::vector<size_t> NamedIndices;
+  NamedIndices.reserve(Entries.size());
+  for (size_t I = 0; I < Entries.size(); ++I)
+    if (!Entries[I].Noname)
+      NamedIndices.push_back(I);
+  llvm::stable_sort(NamedIndices, [&](size_t A, size_t B) {
+    return Entries[A].ExportName < Entries[B].ExportName;
+  });
+  const uint32_t NumberOfNames = static_cast<uint32_t>(NamedIndices.size());
+
+  // Symbol table & string table builder.
+  std::vector<coff_symbol16> Symbols;
+  std::vector<std::string> StringTableEntries;
+  uint32_t NextStringOffset = sizeof(uint32_t);
+
+  auto addSymbol = [&](StringRef Name, uint32_t Value, int16_t SectionNumber,
+                       uint8_t StorageClass) -> uint32_t {
+    uint32_t Idx = static_cast<uint32_t>(Symbols.size());
+    coff_symbol16 Sym = {};
+    if (Name.size() <= COFF::NameSize) {
+      memcpy(Sym.Name.ShortName, Name.data(), Name.size());
+    } else {
+      Sym.Name.Offset.Zeroes = 0;
+      Sym.Name.Offset.Offset = NextStringOffset;
+      StringTableEntries.push_back(std::string(Name));
+      NextStringOffset += static_cast<uint32_t>(Name.size()) + 1;
+    }
+    Sym.Value = Value;
+    Sym.SectionNumber = static_cast<uint16_t>(SectionNumber);
+    Sym.Type = 0;
+    Sym.StorageClass = StorageClass;
+    Sym.NumberOfAuxSymbols = 0;
+    Symbols.push_back(Sym);
+    return Idx;
+  };
+
+  // Build .edata section contents.
+  std::vector<uint8_t> Edata;
+  export_directory_table_entry Dir = {};
+  Dir.OrdinalBase = u32(OrdinalBase);
+  Dir.AddressTableEntries = u32(NumberOfFunctions);
+  Dir.NumberOfNamePointers = u32(NumberOfNames);
+  append(Edata, Dir);
+
+  const uint32_t RgpvOffset = static_cast<uint32_t>(Edata.size());
+  Edata.resize(Edata.size() + NumberOfFunctions * sizeof(uint32_t), 0);
+
+  const uint32_t RgszNameOffset = static_cast<uint32_t>(Edata.size());
+  Edata.resize(Edata.size() + NumberOfNames * sizeof(uint32_t), 0);
+
+  const uint32_t RgwOrdOffset = static_cast<uint32_t>(Edata.size());
+  for (size_t Idx : NamedIndices)
+    append(Edata,
+           u16(static_cast<uint16_t>(Entries[Idx].AssignedOrdinal - OrdinalBase)));
+
+  const uint32_t SzNameOffset = static_cast<uint32_t>(Edata.size());
+  Edata.insert(Edata.end(), DllName.begin(), DllName.end());
+  Edata.push_back(0);
+
+  const uint32_t SzNameSymIdx =
+      addSymbol("szName", SzNameOffset, 1, IMAGE_SYM_CLASS_STATIC);
+  uint32_t RgpvSymIdx = 0;
+  if (NumberOfFunctions > 0)
+    RgpvSymIdx = addSymbol("rgpv", RgpvOffset, 1, IMAGE_SYM_CLASS_STATIC);
+  uint32_t RgszNameSymIdx = 0;
+  uint32_t RgwOrdSymIdx = 0;
+  if (NumberOfNames > 0) {
+    RgszNameSymIdx =
+        addSymbol("rgszName", RgszNameOffset, 1, IMAGE_SYM_CLASS_STATIC);
+    RgwOrdSymIdx =
+        addSymbol("rgwOrd", RgwOrdOffset, 1, IMAGE_SYM_CLASS_STATIC);
+  }
+
+  // Emit export name strings ($N%05u) and forwarder target strings.
+  for (size_t Idx : NamedIndices) {
+    ExpEntry &E = Entries[Idx];
+    const uint32_t NameOff = static_cast<uint32_t>(Edata.size());
+    Edata.insert(Edata.end(), E.ExportName.begin(), E.ExportName.end());
+    Edata.push_back(0);
+
+    char NameSymBuf[16];
+    std::snprintf(NameSymBuf, sizeof(NameSymBuf), "$N%05u", E.AssignedOrdinal);
+    E.NameSymIndex =
+        addSymbol(NameSymBuf, NameOff, 1, IMAGE_SYM_CLASS_STATIC);
+
+    if (E.IsForwarder) {
+      const uint32_t FwdOff = static_cast<uint32_t>(Edata.size());
+      Edata.insert(Edata.end(), E.ForwarderTarget.begin(),
+                   E.ForwarderTarget.end());
+      Edata.push_back(0);
+      E.FwdSymIndex =
+          addSymbol(E.ExportName, FwdOff, 1, IMAGE_SYM_CLASS_STATIC);
+    }
+  }
+
+  // Emit forwarder target strings for any NONAME forwarders.
+  for (ExpEntry &E : Entries) {
+    if (E.IsForwarder && E.Noname) {
+      const uint32_t FwdOff = static_cast<uint32_t>(Edata.size());
+      Edata.insert(Edata.end(), E.ForwarderTarget.begin(),
+                   E.ForwarderTarget.end());
+      Edata.push_back(0);
+      char FwdSymBuf[16];
+      std::snprintf(FwdSymBuf, sizeof(FwdSymBuf), "$F%05u", E.AssignedOrdinal);
+      E.FwdSymIndex = addSymbol(FwdSymBuf, FwdOff, 1, IMAGE_SYM_CLASS_STATIC);
+    }
+  }
+
+  // Emit external undefined symbols for non-forwarder exports.
+  StringMap<uint32_t> ExtSymMap;
+  for (uint32_t I = 0; I < NumberOfFunctions; ++I) {
+    auto It = SlotMap.find(OrdinalBase + I);
+    if (It == SlotMap.end())
+      continue;
+    const ExpEntry &E = Entries[It->second];
+    if (E.IsForwarder)
+      continue;
+    if (!ExtSymMap.count(E.TargetSym))
+      ExtSymMap[E.TargetSym] =
+          addSymbol(E.TargetSym, 0, 0, IMAGE_SYM_CLASS_EXTERNAL);
+  }
+
+  // Build .edata relocations.
+  std::vector<coff_relocation> Relocs;
+  Relocs.push_back(
+      {u32(static_cast<uint32_t>(
+           offsetof(export_directory_table_entry, NameRVA))),
+       u32(SzNameSymIdx), u16(ImgRel)});
+  if (NumberOfFunctions > 0) {
+    Relocs.push_back(
+        {u32(static_cast<uint32_t>(
+             offsetof(export_directory_table_entry, ExportAddressTableRVA))),
+         u32(RgpvSymIdx), u16(ImgRel)});
+  }
+  if (NumberOfNames > 0) {
+    Relocs.push_back(
+        {u32(static_cast<uint32_t>(
+             offsetof(export_directory_table_entry, NamePointerRVA))),
+         u32(RgszNameSymIdx), u16(ImgRel)});
+    Relocs.push_back(
+        {u32(static_cast<uint32_t>(
+             offsetof(export_directory_table_entry, OrdinalTableRVA))),
+         u32(RgwOrdSymIdx), u16(ImgRel)});
+  }
+
+  for (uint32_t I = 0; I < NumberOfFunctions; ++I) {
+    auto It = SlotMap.find(OrdinalBase + I);
+    if (It == SlotMap.end())
+      continue;
+    const ExpEntry &E = Entries[It->second];
+    uint32_t SymIdx =
+        E.IsForwarder ? E.FwdSymIndex : ExtSymMap.lookup(E.TargetSym);
+    Relocs.push_back(
+        {u32(static_cast<uint32_t>(RgpvOffset + I * sizeof(uint32_t))),
+         u32(SymIdx), u16(ImgRel)});
+  }
+
+  for (uint32_t K = 0; K < NumberOfNames; ++K) {
+    const ExpEntry &E = Entries[NamedIndices[K]];
+    Relocs.push_back(
+        {u32(static_cast<uint32_t>(RgszNameOffset + K * sizeof(uint32_t))),
+         u32(E.NameSymIndex), u16(ImgRel)});
+  }
+
+  // Handle COFF extended relocations if >= 65535 relocations.
+  const bool OverflowRelocs = Relocs.size() >= 0xFFFF;
+  if (OverflowRelocs) {
+    coff_relocation CountReloc{
+        u32(static_cast<uint32_t>(Relocs.size() + 1)), u32(0), u16(0)};
+    Relocs.insert(Relocs.begin(), CountReloc);
+  }
+
+  const bool HasDrectve = !Directives.empty();
+  const uint16_t NumSections = HasDrectve ? 2 : 1;
+  const uint32_t HeadersSize = static_cast<uint32_t>(
+      sizeof(coff_file_header) + NumSections * sizeof(coff_section));
+  const uint32_t EdataRawOff = HeadersSize;
+  const uint32_t EdataRelocOff =
+      Relocs.empty() ? 0 : EdataRawOff + static_cast<uint32_t>(Edata.size());
+  const uint32_t AfterEdata =
+      EdataRawOff + static_cast<uint32_t>(Edata.size()) +
+      static_cast<uint32_t>(Relocs.size() * sizeof(coff_relocation));
+  const uint32_t DrectveRawOff = HasDrectve ? AfterEdata : 0;
+  const uint32_t SymTabOff =
+      AfterEdata + (HasDrectve ? static_cast<uint32_t>(Directives.size()) : 0);
+
+  std::vector<uint8_t> Buffer;
+  Buffer.reserve(SymTabOff + Symbols.size() * sizeof(coff_symbol16) +
+                 NextStringOffset);
+
+  // COFF File Header
+  coff_file_header FileHeader{
+      u16(ObjMachine),
+      u16(NumSections),
+      u32(0),
+      u32(SymTabOff),
+      u32(static_cast<uint32_t>(Symbols.size())),
+      u16(0),
+      u16(COFF::is64Bit(ObjMachine) ? 0 : IMAGE_FILE_32BIT_MACHINE),
+  };
+  append(Buffer, FileHeader);
+
+  // Section 1: .edata
+  coff_section EdataSec{
+      {'.', 'e', 'd', 'a', 't', 'a', 0, 0},
+      u32(0),
+      u32(0),
+      u32(static_cast<uint32_t>(Edata.size())),
+      u32(EdataRawOff),
+      u32(EdataRelocOff),
+      u32(0),
+      u16(OverflowRelocs ? uint16_t(0xFFFF)
+                         : static_cast<uint16_t>(Relocs.size())),
+      u16(0),
+      u32(IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ |
+          (OverflowRelocs ? IMAGE_SCN_LNK_NRELOC_OVFL : 0)),
+  };
+  append(Buffer, EdataSec);
+
+  // Section 2 (optional): .drectve
+  if (HasDrectve) {
+    coff_section DrectveSec{
+        {'.', 'd', 'r', 'e', 'c', 't', 'v', 'e'},
+        u32(0),
+        u32(0),
+        u32(static_cast<uint32_t>(Directives.size())),
+        u32(DrectveRawOff),
+        u32(0),
+        u32(0),
+        u16(0),
+        u16(0),
+        u32(IMAGE_SCN_LNK_INFO),
+    };
+    append(Buffer, DrectveSec);
+  }
+
+  // Raw data and relocations
+  Buffer.insert(Buffer.end(), Edata.begin(), Edata.end());
+  for (const coff_relocation &R : Relocs)
+    append(Buffer, R);
+  if (HasDrectve)
+    Buffer.insert(Buffer.end(), Directives.begin(), Directives.end());
+
+  // Symbol Table
+  for (const coff_symbol16 &Sym : Symbols)
+    append(Buffer, Sym);
+
+  // String Table
+  std::vector<std::string_view> StrViews;
+  StrViews.reserve(StringTableEntries.size());
+  for (const std::string &S : StringTableEntries)
+    StrViews.emplace_back(S);
+  writeStringTable(Buffer, StrViews);
+
+  std::error_code EC;
+  raw_fd_ostream OS(Path, EC, sys::fs::OF_None);
+  if (EC)
+    return errorCodeToError(EC);
+  OS.write(reinterpret_cast<const char *>(Buffer.data()), Buffer.size());
+  OS.close();
+  if (OS.has_error()) {
+    std::error_code WriteEC = OS.error();
+    OS.clear_error();
+    return errorCodeToError(WriteEC);
+  }
+  return Error::success();
 }
 
 } // namespace object

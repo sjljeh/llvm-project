@@ -61,16 +61,16 @@ IMPORTS-12:      Import {
 IMPORTS-12-NEXT:   Name: test.dll
 IMPORTS-12-NEXT:   ImportLookupTableRVA: 0x5348
 IMPORTS-12-NEXT:   ImportAddressTableRVA: 0x4000
-IMPORTS-12-NEXT:   Symbol: func1 (0)
-IMPORTS-12-NEXT:   Symbol: func2 (0)
+IMPORTS-12-NEXT:   Symbol: func1 (1)
+IMPORTS-12-NEXT:   Symbol: func2 (2)
 IMPORTS-12-NEXT: }
 IMPORTS-12-NEXT: HybridObject {
 IMPORTS-12-EC:     Import {
 IMPORTS-12-EC-NEXT:  Name: test.dll
 IMPORTS-12-EC-NEXT:  ImportLookupTableRVA: 0x5348
 IMPORTS-12-EC-NEXT:  ImportAddressTableRVA: 0x4000
-IMPORTS-12-EC-NEXT:  Symbol: func1 (0)
-IMPORTS-12-EC-NEXT:  Symbol: func2 (0)
+IMPORTS-12-EC-NEXT:  Symbol: func1 (1)
+IMPORTS-12-EC-NEXT:  Symbol: func2 (2)
 IMPORTS-12-EC-NEXT:}
 IMPORTS-12-NEXT: }
 
@@ -158,17 +158,17 @@ IMPORTS-123-12:      Import {
 IMPORTS-123-12-NEXT:   Name: test.dll
 IMPORTS-123-12-NEXT:   ImportLookupTableRVA: 0x3338
 IMPORTS-123-12-NEXT:   ImportAddressTableRVA: 0x2000
-IMPORTS-123-12-NEXT:   Symbol: func3 (0)
-IMPORTS-123-12-NEXT:   Symbol: func1 (0)
-IMPORTS-123-12-NEXT:   Symbol: func2 (0)
+IMPORTS-123-12-NEXT:   Symbol: func3 (3)
+IMPORTS-123-12-NEXT:   Symbol: func1 (1)
+IMPORTS-123-12-NEXT:   Symbol: func2 (2)
 IMPORTS-123-12-NEXT: }
 IMPORTS-123-12-NEXT: HybridObject {
 IMPORTS-123-12-EC:     Import {
 IMPORTS-123-12-EC-NEXT:  Name: test.dll
 IMPORTS-123-12-EC-NEXT:  ImportLookupTableRVA: 0x3340
 IMPORTS-123-12-EC-NEXT:  ImportAddressTableRVA: 0x2008
-IMPORTS-123-12-EC-NEXT:  Symbol: func1 (0)
-IMPORTS-123-12-EC-NEXT:  Symbol: func2 (0)
+IMPORTS-123-12-EC-NEXT:  Symbol: func1 (1)
+IMPORTS-123-12-EC-NEXT:  Symbol: func2 (2)
 IMPORTS-123-12-EC-NEXT:}
 IMPORTS-123-12-NEXT: }
 
@@ -200,17 +200,17 @@ IMPORTS-12-123:      Import {
 IMPORTS-12-123-NEXT:   Name: test.dll
 IMPORTS-12-123-NEXT:   ImportLookupTableRVA: 0x3338
 IMPORTS-12-123-NEXT:   ImportAddressTableRVA: 0x2000
-IMPORTS-12-123-NEXT:   Symbol: func1 (0)
-IMPORTS-12-123-NEXT:   Symbol: func2 (0)
+IMPORTS-12-123-NEXT:   Symbol: func1 (1)
+IMPORTS-12-123-NEXT:   Symbol: func2 (2)
 IMPORTS-12-123-NEXT: }
 IMPORTS-12-123-NEXT: HybridObject {
 IMPORTS-12-123-EC:     Import {
 IMPORTS-12-123-EC-NEXT:  Name: test.dll
 IMPORTS-12-123-EC-NEXT:  ImportLookupTableRVA: 0x3338
 IMPORTS-12-123-EC-NEXT:  ImportAddressTableRVA: 0x2000
-IMPORTS-12-123-EC-NEXT:  Symbol: func1 (0)
-IMPORTS-12-123-EC-NEXT:  Symbol: func2 (0)
-IMPORTS-12-123-EC-NEXT:  Symbol: func3 (0)
+IMPORTS-12-123-EC-NEXT:  Symbol: func1 (1)
+IMPORTS-12-123-EC-NEXT:  Symbol: func2 (2)
+IMPORTS-12-123-EC-NEXT:  Symbol: func3 (3)
 IMPORTS-12-123-EC-NEXT:}
 IMPORTS-12-123-NEXT: }
 
@@ -243,18 +243,18 @@ IMPORTS-234-123:      Import {
 IMPORTS-234-123-NEXT:   Name: test.dll
 IMPORTS-234-123-NEXT:   ImportLookupTableRVA: 0x3338
 IMPORTS-234-123-NEXT:   ImportAddressTableRVA: 0x2000
-IMPORTS-234-123-NEXT:   Symbol: func4 (0)
-IMPORTS-234-123-NEXT:   Symbol: func2 (0)
-IMPORTS-234-123-NEXT:   Symbol: func3 (0)
+IMPORTS-234-123-NEXT:   Symbol: func4 (4)
+IMPORTS-234-123-NEXT:   Symbol: func2 (2)
+IMPORTS-234-123-NEXT:   Symbol: func3 (3)
 IMPORTS-234-123-NEXT: }
 IMPORTS-234-123-NEXT: HybridObject {
 IMPORTS-234-123-EC:     Import {
 IMPORTS-234-123-EC-NEXT:  Name: test.dll
 IMPORTS-234-123-EC-NEXT:  ImportLookupTableRVA: 0x3340
 IMPORTS-234-123-EC-NEXT:  ImportAddressTableRVA: 0x2008
-IMPORTS-234-123-EC-NEXT:  Symbol: func2 (0)
-IMPORTS-234-123-EC-NEXT:  Symbol: func3 (0)
-IMPORTS-234-123-EC-NEXT:  Symbol: func1 (0)
+IMPORTS-234-123-EC-NEXT:  Symbol: func2 (2)
+IMPORTS-234-123-EC-NEXT:  Symbol: func3 (3)
+IMPORTS-234-123-EC-NEXT:  Symbol: func1 (1)
 IMPORTS-234-123-EC-NEXT:}
 IMPORTS-234-123-NEXT: }
 
@@ -282,8 +282,8 @@ IMPORTS-34-12:      Import {
 IMPORTS-34-12-NEXT:   Name: test.dll
 IMPORTS-34-12-NEXT:   ImportLookupTableRVA: 0x3350
 IMPORTS-34-12-NEXT:   ImportAddressTableRVA: 0x2000
-IMPORTS-34-12-NEXT:   Symbol: func3 (0)
-IMPORTS-34-12-NEXT:   Symbol: func4 (0)
+IMPORTS-34-12-NEXT:   Symbol: func3 (3)
+IMPORTS-34-12-NEXT:   Symbol: func4 (4)
 IMPORTS-34-12-NEXT: }
 IMPORTS-34-12-NEXT: Import {
 IMPORTS-34-12-NEXT:   Name: test2.dll
@@ -296,8 +296,8 @@ IMPORTS-34-12-EC:     Import {
 IMPORTS-34-12-EC-NEXT:  Name: test.dll
 IMPORTS-34-12-EC-NEXT:  ImportLookupTableRVA: 0x3360
 IMPORTS-34-12-EC-NEXT:  ImportAddressTableRVA: 0x2010
-IMPORTS-34-12-EC-NEXT:  Symbol: func1 (0)
-IMPORTS-34-12-EC-NEXT:  Symbol: func2 (0)
+IMPORTS-34-12-EC-NEXT:  Symbol: func1 (1)
+IMPORTS-34-12-EC-NEXT:  Symbol: func2 (2)
 IMPORTS-34-12-EC-NEXT:}
 IMPORTS-34-12-EC-NEXT:Import {
 IMPORTS-34-12-EC-NEXT:  Name: test2.dll
@@ -351,8 +351,8 @@ IMPORTS-EC12-NEXT:   Import {
 IMPORTS-EC12-NEXT:     Name: test.dll
 IMPORTS-EC12-NEXT:     ImportLookupTableRVA: 0x3350
 IMPORTS-EC12-NEXT:     ImportAddressTableRVA: 0x2000
-IMPORTS-EC12-NEXT:     Symbol: func1 (0)
-IMPORTS-EC12-NEXT:     Symbol: func2 (0)
+IMPORTS-EC12-NEXT:     Symbol: func1 (1)
+IMPORTS-EC12-NEXT:     Symbol: func2 (2)
 IMPORTS-EC12-NEXT:   }
 IMPORTS-EC12-NEXT:   Import {
 IMPORTS-EC12-NEXT:     Name: test2.dll
@@ -375,8 +375,8 @@ IMPORTS-N12-NEXT: Import {
 IMPORTS-N12-NEXT:   Name: test.dll
 IMPORTS-N12-NEXT:   ImportLookupTableRVA: 0x2330
 IMPORTS-N12-NEXT:   ImportAddressTableRVA: 0x1000
-IMPORTS-N12-NEXT:   Symbol: func1 (0)
-IMPORTS-N12-NEXT:   Symbol: func2 (0)
+IMPORTS-N12-NEXT:   Symbol: func1 (1)
+IMPORTS-N12-NEXT:   Symbol: func2 (2)
 IMPORTS-N12-NEXT: }
 IMPORTS-N12-NEXT: HybridObject {
 IMPORTS-N12-EC:      Format: COFF-ARM64EC
