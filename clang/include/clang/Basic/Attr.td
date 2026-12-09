@@ -4177,7 +4177,8 @@ def NoSanitize : InheritableAttr {
 // to this list; the no_sanitize attribute should be extended instead.
 def NoSanitizeAddress : InheritableAttr {
   let Spellings = [GCC<"no_address_safety_analysis">,
-                   GCC<"no_sanitize_address">];
+                   GCC<"no_sanitize_address">,
+                   Declspec<"no_sanitize_address">];
   let Subjects = SubjectList<[Function, GlobalVar], ErrorDiag>;
   let Documentation = [NoSanitizeAddressDocs];
   let ASTNode = 0;
