@@ -1849,6 +1849,15 @@ MachineBasicBlock::getBeginClobberMask(const TargetRegisterInfo *TRI) const {
       // callee-saved GPRs on unwind; only frame/stack pointers are restored
       // explicitly at handler entry.
       return TRI->getNoPreservedMask();
+    case EHPersonality::MSVC_CXX:
+      // 32-bit x86 MSVC C++ EH (__CxxFrameHandler3) does not restore
+      // callee-saved GPRs when _JumpToContinuation resumes at a catch
+      // continuation in the parent function; even before isEHFuncletEntry() is
+      // marked during SelectionDAG lowering, treat EH pads on 32-bit x86 as
+      // clobbering all registers.
+      if (MF.getTarget().getTargetTriple().getArch() == Triple::x86)
+        return TRI->getNoPreservedMask();
+      break;
     default:
       break;
     }
