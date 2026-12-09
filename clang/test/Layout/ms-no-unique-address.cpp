@@ -39,12 +39,70 @@ namespace Empty {
     [[msvc::no_unique_address]] A3 a;
     int i;
   };
-  static_assert(sizeof(D) == 8);
+  static_assert(sizeof(D) == 4);
+  static_assert(__builtin_offsetof(D, i) == 0);
 
   // CHECK:*** Dumping AST Record Layout
   // CHECK:          0 | struct Empty::D
   // CHECK-NEXT:     0 |   struct Empty::A3 a (empty)
   // CHECK-NEXT:     0 |     struct Empty::A a (empty)
+  // CHECK-NEXT:     0 |   int i
+  // CHECK-NEXT:       | [sizeof=4, align=4,
+  // CHECK-NEXT:       |  nvsize=4, nvalign=4]
+
+  struct PlainField { A a; };
+  struct TwoNUA {
+    [[msvc::no_unique_address]] A a1;
+    [[msvc::no_unique_address]] A2 a2;
+  };
+  struct TwoSameNUA {
+    [[msvc::no_unique_address]] A a1;
+    [[msvc::no_unique_address]] A a2;
+  };
+
+  struct WrapPlain {
+    [[msvc::no_unique_address]] PlainField f;
+    int i;
+  };
+  static_assert(sizeof(WrapPlain) == 8);
+  static_assert(__builtin_offsetof(WrapPlain, i) == 4);
+
+  // CHECK:*** Dumping AST Record Layout
+  // CHECK:          0 | struct Empty::WrapPlain
+  // CHECK-NEXT:     0 |   struct Empty::PlainField f
+  // CHECK-NEXT:     0 |     struct Empty::A a (empty)
+  // CHECK-NEXT:     4 |   int i
+  // CHECK-NEXT:       | [sizeof=8, align=4,
+  // CHECK-NEXT:       |  nvsize=8, nvalign=4]
+
+  struct WrapTwoNUA {
+    [[msvc::no_unique_address]] TwoNUA f;
+    int i;
+  };
+  static_assert(sizeof(WrapTwoNUA) == 4);
+  static_assert(__builtin_offsetof(WrapTwoNUA, i) == 0);
+
+  // CHECK:*** Dumping AST Record Layout
+  // CHECK:          0 | struct Empty::WrapTwoNUA
+  // CHECK-NEXT:     0 |   struct Empty::TwoNUA f (empty)
+  // CHECK-NEXT:     0 |     struct Empty::A a1 (empty)
+  // CHECK-NEXT:     0 |     struct Empty::A2 a2 (empty)
+  // CHECK-NEXT:     0 |   int i
+  // CHECK-NEXT:       | [sizeof=4, align=4,
+  // CHECK-NEXT:       |  nvsize=4, nvalign=4]
+
+  struct WrapTwoSameNUA {
+    [[msvc::no_unique_address]] TwoSameNUA f;
+    int i;
+  };
+  static_assert(sizeof(WrapTwoSameNUA) == 8);
+  static_assert(__builtin_offsetof(WrapTwoSameNUA, i) == 4);
+
+  // CHECK:*** Dumping AST Record Layout
+  // CHECK:          0 | struct Empty::WrapTwoSameNUA
+  // CHECK-NEXT:     0 |   struct Empty::TwoSameNUA f (empty)
+  // CHECK-NEXT:     0 |     struct Empty::A a1 (empty)
+  // CHECK-NEXT:     1 |     struct Empty::A a2 (empty)
   // CHECK-NEXT:     4 |   int i
   // CHECK-NEXT:       | [sizeof=8, align=4,
   // CHECK-NEXT:       |  nvsize=8, nvalign=4]

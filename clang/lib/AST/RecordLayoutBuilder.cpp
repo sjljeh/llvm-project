@@ -3049,6 +3049,25 @@ void MicrosoftRecordLayoutBuilder::layoutFields(const RecordDecl *RD) {
     layoutField(Field);
 }
 
+static bool isMSOverlappingEmptyRecord(const ASTContext &Context,
+                                       const CXXRecordDecl *RD) {
+  if (!RD || !RD->isEmpty())
+    return false;
+  if (RD->fields().empty())
+    return true;
+  const ASTRecordLayout &Layout = Context.getASTRecordLayout(RD);
+  unsigned FieldIdx = 0;
+  for (const FieldDecl *FD : RD->fields()) {
+    if (!FD->isPotentiallyOverlapping() ||
+        Layout.getFieldOffset(FieldIdx) != 0 ||
+        !isMSOverlappingEmptyRecord(Context,
+                                     FD->getType()->getAsCXXRecordDecl()))
+      return false;
+    ++FieldIdx;
+  }
+  return true;
+}
+
 void MicrosoftRecordLayoutBuilder::layoutField(const FieldDecl *FD) {
   if (FD->isBitField()) {
     layoutBitField(FD);
@@ -3060,8 +3079,7 @@ void MicrosoftRecordLayoutBuilder::layoutField(const FieldDecl *FD) {
 
   const CXXRecordDecl *FieldClass = FD->getType()->getAsCXXRecordDecl();
   bool IsOverlappingEmptyField = FD->isPotentiallyOverlapping() &&
-                                 FieldClass->isEmpty() &&
-                                 FieldClass->fields().empty();
+                                 isMSOverlappingEmptyRecord(Context, FieldClass);
   CharUnits FieldOffset = CharUnits::Zero();
 
   if (UseExternalLayout) {
