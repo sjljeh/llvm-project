@@ -53,6 +53,7 @@
 #include "llvm/Support/Path.h"
 #include "llvm/Support/SHA1.h"
 #include "llvm/Support/SHA256.h"
+#include "llvm/Support/SHA512.h"
 #include "llvm/Support/TimeProfiler.h"
 #include <cstdint>
 #include <optional>
@@ -560,7 +561,7 @@ StringRef CGDebugInfo::getClassName(const RecordDecl *RD,
 }
 
 std::optional<llvm::DIFile::ChecksumKind>
-CGDebugInfo::computeChecksum(FileID FID, SmallString<64> &Checksum) const {
+CGDebugInfo::computeChecksum(FileID FID, SmallVectorImpl<char> &Checksum) const {
   Checksum.clear();
 
   if (!CGM.getCodeGenOpts().EmitCodeView &&
@@ -583,6 +584,12 @@ CGDebugInfo::computeChecksum(FileID FID, SmallString<64> &Checksum) const {
   case clang::CodeGenOptions::DSH_SHA256:
     llvm::toHex(llvm::SHA256::hash(Data), /*LowerCase=*/true, Checksum);
     return llvm::DIFile::CSK_SHA256;
+  case clang::CodeGenOptions::DSH_SHA384:
+    llvm::toHex(llvm::SHA384::hash(Data), /*LowerCase=*/true, Checksum);
+    return llvm::DIFile::CSK_SHA384;
+  case clang::CodeGenOptions::DSH_SHA512:
+    llvm::toHex(llvm::SHA512::hash(Data), /*LowerCase=*/true, Checksum);
+    return llvm::DIFile::CSK_SHA512;
   case clang::CodeGenOptions::DSH_NONE:
     return std::nullopt;
   }
@@ -640,7 +647,7 @@ llvm::DIFile *CGDebugInfo::getOrCreateFile(SourceLocation Loc) {
   }
 
   // Put Checksum at a scope where it will persist past the createFile call.
-  SmallString<64> Checksum;
+  SmallString<128> Checksum;
   // Reuse the checksum CreateCompileUnit already computed for the main file.
   if (!CSInfo && FID == SM.getMainFileID() && TheCU)
     CSInfo = TheCU->getFile()->getChecksum();
