@@ -63,6 +63,8 @@ private:
 
   // Checks if the current parser state points to the token of type TokenKind.
   bool isNextTokenKind(Kind TokenKind) const;
+  // Checks if the current token can start an integer expression.
+  bool canStartIntExpr() const;
 
   // These methods assume that the parser is not in EOF state.
 
@@ -105,7 +107,8 @@ private:
                                                      size_t MaxCount);
 
   // Read a block of integer and string data elements.
-  Expected<std::vector<IntOrString>> parseDataBlock();
+  Expected<std::vector<IntOrString>>
+  parseDataBlock(CodePageChangeList *CodePageChanges = nullptr);
 
   // Read an unknown number of flags preceded by commas. Each correct flag
   // has an entry in FlagDesc array of length NumFlags. In case i-th
@@ -145,11 +148,13 @@ private:
   ParseType parseBitmapResource();
   ParseType parseCursorResource();
   ParseType parseDialogResource(bool IsExtended);
+  ParseType parseFontResource();
   ParseType parseIconResource();
   ParseType parseHTMLResource();
   ParseType parseMenuResource();
   ParseType parseMenuExResource();
   ParseType parseStringTableResource();
+  ParseType parseToolbarResource();
   ParseType parseUserDefinedResource(IntOrString Type);
   ParseType parseVersionInfoResource();
 
@@ -169,7 +174,12 @@ private:
   // Helper VERSIONINFO parser - read either VALUE or BLOCK statement.
   Expected<std::unique_ptr<VersionInfoStmt>> parseVersionInfoStmt();
   // Helper VERSIONINFO parser - read fixed VERSIONINFO statements.
-  Expected<VersionInfoResource::VersionInfoFixed> parseVersionInfoFixed();
+  Expected<VersionInfoResource::VersionInfoFixed>
+  parseVersionInfoFixed(CodePageChangeList &CodePageChanges);
+
+  // Parse a normalized #pragma code_page(...) token into a code page value
+  // (std::nullopt represents 'default').
+  Expected<std::optional<unsigned>> parseCodePageValue();
 
   // Optional statement parsers.
   ParseOptionType parseCodePageStmt();

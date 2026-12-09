@@ -72,10 +72,10 @@ Error Filter::parseLine(StringRef RawLine, std::string &Output) {
   }
 
   // Found a preprocessing directive line. Preserve #pragma code_page(...) as a
-  // normalized directive for the parser, and filter out all other directives.
+  // normalized directive for the parser (even inside included .h/.c files,
+  // matching rc.exe), and filter out all other directives.
   StringRef Directive = Line.ltrim(" \t");
-  if (Outputting && Directive.consume_front_insensitive("pragma") &&
-      !Directive.empty() &&
+  if (Directive.consume_front_insensitive("pragma") && !Directive.empty() &&
       (Directive.front() == ' ' || Directive.front() == '\t')) {
     Directive = Directive.ltrim(" \t");
     if (Directive.consume_front_insensitive("code_page") &&
@@ -96,7 +96,8 @@ Error Filter::parseLine(StringRef RawLine, std::string &Output) {
                                          inconvertibleErrorCode());
       } else {
         uint64_t Value = 0;
-        if (Directive.consumeInteger(10, Value))
+        unsigned Radix = Directive.starts_with_insensitive("0x") ? 0 : 10;
+        if (Directive.consumeInteger(Radix, Value))
           return make_error<StringError>(
               "Invalid #pragma code_page directive: expected code page or "
               "'default'",

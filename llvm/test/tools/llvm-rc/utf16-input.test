@@ -1,0 +1,15 @@
+; Verify UTF-16 LE BOM .rc input file support.
+
+; RUN: rm -rf %t && mkdir -p %t
+; RUN: %python -c "import pathlib; pathlib.Path(r'%t/utf16le.rc').write_bytes('\ufeffSTRINGTABLE BEGIN 1 \"caf\u00e9\" END\n'.encode('utf-16-le'))"
+; RUN: llvm-rc -no-preprocess /FO %t/utf16le.res -- %t/utf16le.rc
+; RUN: llvm-readobj %t/utf16le.res | FileCheck %s
+
+; CHECK:      Resource type (int): STRINGTABLE (ID 6)
+; CHECK-NEXT: Resource name (int): 1
+; CHECK:      Data size: 40
+; CHECK-NEXT: Data: (
+; CHECK-NEXT:   0000: 00000400 63006100 6600E900 00000000
+; CHECK-NEXT:   0010: 00000000 00000000 00000000 00000000
+; CHECK-NEXT:   0020: 00000000 00000000
+; CHECK-NEXT: )

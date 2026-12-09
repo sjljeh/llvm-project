@@ -1,0 +1,69 @@
+; Verify VERSIONINFO empty string VALUEs (wValLen=0, no spurious NUL),
+; expressions in RCDATA/VERSIONINFO/ACCELERATORS, and 32-bit ints without L.
+
+; RUN: rm -rf %t && split-file %s %t
+; RUN: llvm-rc -no-preprocess /FO %t/test.res -- %t/test.rc
+; RUN: llvm-readobj %t/test.res | FileCheck %s
+
+; RCDATA with expressions: 3, 7, 3, 1, 9, 0xFFFF, 0xFFFF
+; CHECK:      Resource type (int): RCDATA (ID 10)
+; CHECK-NEXT: Resource name (int): 100
+; CHECK:      Data size: 14
+; CHECK-NEXT: Data:: (03 00 07 00 03 00 01 00 09 00 FF FF FF FF)
+
+; RCDATA with 32-bit int without L (truncated to 16 bits) vs with L (32 bits)
+; CHECK:      Resource type (int): RCDATA (ID 10)
+; CHECK-NEXT: Resource name (int): 101
+; CHECK:      Data size: 6
+; CHECK-NEXT: Data:: (78 56 78 56 34 12)
+
+; ACCELERATORS with expression event: 0x70 + 1 = 0x71
+; CHECK:      Resource type (int): ACCELERATOR (ID 9)
+; CHECK-NEXT: Resource name (int): 102
+; CHECK:      Data size: 8
+; CHECK-NEXT: Data:: (81 00 71 00 65 00 00 00)
+
+; VERSIONINFO with empty strings (wValLen=0), mixed empty/non-empty strings,
+; and expressions in VarFileInfo VALUE.
+; CHECK:      Resource type (int): VERSIONINFO (ID 16)
+; CHECK-NEXT: Resource name (int): 1
+; Check key "A" (empty): wLen=12 (0C00), wValLen=0 (0000), wType=1 (0100)
+; Check key "B" ("\0"): wLen=12 (0C00), wValLen=0 (0000), wType=1 (0100)
+; Check key "C" ("", "foo"): wLen=20 (1400), wValLen=4 (0400), "foo\0"
+; Check key "D" ("foo", ""): wLen=20 (1400), wValLen=4 (0400), "foo\0"
+; Check key "E" ("", ""): wLen=12 (0C00), wValLen=0 (0000), wType=1 (0100)
+; Check Translation: (0x409), 1000 + 200 -> 0904 B004
+; CHECK:      0090: {{.*}} 0C000000 01004100
+; CHECK-NEXT: 00A0: 00000000 0C000000 01004200 00000000
+; CHECK-NEXT: 00B0: 14000400 01004300 00000000 66006F00
+; CHECK-NEXT: 00C0: 6F000000 14000400 01004400 00000000
+; CHECK-NEXT: 00D0: 66006F00 6F000000 0C000000 01004500
+; CHECK-NEXT: 00E0: 00000000
+; CHECK:      0904B004
+
+;--- test.rc
+100 RCDATA BEGIN 1 + 2, 10 - 3, 1 | 2, 3 & 1, (4 + 5), -1, ~0 END
+101 RCDATA BEGIN 0x12345678, 0x12345678L END
+102 ACCELERATORS
+BEGIN
+  0x70 + 1, 101, VIRTKEY
+END
+
+1 VERSIONINFO
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "A", ""
+      VALUE "B", "\0"
+      VALUE "C", "", "foo"
+      VALUE "D", "foo", ""
+      VALUE "E", "", ""
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", (0x409), 1000 + 200
+  END
+END

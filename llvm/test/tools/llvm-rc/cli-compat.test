@@ -1,0 +1,46 @@
+; Verify CLI compatibility: /ln, /sl, /g, /gn, /g2, /8, /z, @response.rsp,
+; multiple /fo (last wins), and -U_MSC_VER during preprocessing.
+
+; RUN: rm -rf %t && split-file %s %t
+
+; /ln de-DE sets default language ID to 0x0407 (1031); also check /sl, /g, /gn, /g2, /z.
+; RUN: llvm-rc -no-preprocess /ln de-DE /sl 50 /g 0x0409 /gn en-US /g2 1.2.3.4 /z "MS Sans Serif/Arial" /FO %t/ln.res -- %t/basic.rc
+; RUN: llvm-readobj %t/ln.res | FileCheck %s --check-prefix=LN
+
+; LN:      Resource type (int): RCDATA (ID 10)
+; LN-NEXT: Resource name (int): 1
+; LN-NEXT: Data version: 0
+; LN-NEXT: Memory flags: 0x30
+; LN-NEXT: Language ID: 1031
+
+; /8 enables UTF-8 codepage mode.
+; RUN: llvm-rc -no-preprocess /8 /FO %t/utf8.res -- %t/utf8.rc
+; RUN: llvm-readobj %t/utf8.res | FileCheck %s --check-prefix=UTF8
+
+; UTF8:      Resource type (int): STRINGTABLE (ID 6)
+; UTF8:      0000: 00000400 63006100 6600E900 00000000
+
+; Multiple /fo flags: last wins.
+; RUN: llvm-rc -no-preprocess /FO %t/first.res /FO %t/second.res -- %t/basic.rc
+; RUN: llvm-readobj %t/second.res | FileCheck %s --check-prefix=LASTFO
+; RUN: not test -e %t/first.res
+
+; LASTFO:      Resource type (int): RCDATA (ID 10)
+; LASTFO-NEXT: Resource name (int): 1
+
+; @response.rsp file expansion.
+; RUN: %python -c "import pathlib; pathlib.Path(r'%t/args.rsp').write_text('-no-preprocess /ln fr-FR /FO \"' + r'%t/rsp.res' + '\" -- \"' + r'%t/basic.rc' + '\"\n')"
+; RUN: llvm-rc @%t/args.rsp
+; RUN: llvm-readobj %t/rsp.res | FileCheck %s --check-prefix=RSP
+
+; RSP:      Resource type (int): RCDATA (ID 10)
+; RSP-NEXT: Resource name (int): 1
+; RSP-NEXT: Data version: 0
+; RSP-NEXT: Memory flags: 0x30
+; RSP-NEXT: Language ID: 1036
+
+;--- basic.rc
+1 RCDATA BEGIN 1, 2 END
+
+;--- utf8.rc
+STRINGTABLE BEGIN 1 "café" END

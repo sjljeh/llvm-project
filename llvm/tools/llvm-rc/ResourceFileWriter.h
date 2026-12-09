@@ -58,12 +58,14 @@ public:
   Error visitAcceleratorsResource(const RCResource *) override;
   Error visitCursorResource(const RCResource *) override;
   Error visitDialogResource(const RCResource *) override;
+  Error visitFontResource(const RCResource *) override;
   Error visitHTMLResource(const RCResource *) override;
   Error visitIconResource(const RCResource *) override;
   Error visitMenuResource(const RCResource *) override;
   Error visitMenuExResource(const RCResource *) override;
   Error visitVersionInfoResource(const RCResource *) override;
   Error visitStringTableResource(const RCResource *) override;
+  Error visitToolbarResource(const RCResource *) override;
   Error visitUserDefinedResource(const RCResource *) override;
 
   Error visitCaptionStmt(const CaptionStmt *) override;
@@ -76,6 +78,9 @@ public:
   Error visitStyleStmt(const StyleStmt *) override;
   Error visitVersionStmt(const VersionStmt *) override;
   Error visitMenuStmt(const MenuStmt *) override;
+
+  // Synthesized FONTDIR resource is emitted if any FONT resources were written.
+  Error dumpFontDir();
 
   // Stringtables are output at the end of .res file. We need a separate
   // function to do it.
@@ -161,6 +166,19 @@ private:
   // HTMLResource
   Error writeHTMLBody(const RCResource *);
 
+  // FontResource & synthesized FONTDIR
+  struct FontDirEntry {
+    uint16_t Ordinal;
+    std::vector<uint8_t> Data;
+    ObjectInfo DeclTimeInfo;
+  };
+  std::vector<FontDirEntry> FontDirEntries;
+  Error writeFontBody(const RCResource *);
+  Error writeFontDirBody(const RCResource *);
+
+  // ToolbarResource
+  Error writeToolbarBody(const RCResource *);
+
   // MenuResource
   Error writeMenuDefinition(const std::unique_ptr<MenuDefinition> &,
                             uint16_t Flags);
@@ -218,7 +236,10 @@ private:
   Error writeIntOrString(const IntOrString &Data);
 
   void writeRCInt(RCInt);
-  Error writeDataElements(ArrayRef<IntOrString> Data, StringRef Context);
+  Error writeDataElements(ArrayRef<IntOrString> Data, StringRef Context,
+                          const CodePageChangeList *CodePageChanges = nullptr);
+  Error applyCodePageChanges(const CodePageChangeList &Changes, size_t &NextIdx,
+                             size_t TargetItem);
 
   Error appendFile(StringRef Filename);
 

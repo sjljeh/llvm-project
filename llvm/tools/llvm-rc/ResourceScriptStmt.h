@@ -19,8 +19,17 @@
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/StringMap.h"
 
+#include <optional>
+#include <utility>
+#include <vector>
+
 namespace llvm {
 namespace rc {
+
+// Records #pragma code_page(...) directives occurring inside a resource block
+// as (itemIndex, codePage) pairs, where std::nullopt means "default".
+using CodePageChangeList =
+    std::vector<std::pair<size_t, std::optional<unsigned>>>;
 
 // Integer wrapper that also holds information whether the user declared
 // the integer to be long (by appending L to the end of the integer) or not.
@@ -203,13 +212,21 @@ enum ResourceKind {
   RkMenu = 4,
   RkDialog = 5,
   RkStringTableBundle = 6,
+  RkFontDir = 7,
+  RkFont = 8,
   RkAccelerators = 9,
   RkRcData = 10,
   RkMessageTable = 11,
   RkCursorGroup = 12,
   RkIconGroup = 14,
   RkVersionInfo = 16,
+  RkPlugPlay = 19,
+  RkVxd = 20,
+  RkAniCursor = 21,
+  RkAniIcon = 22,
   RkHTML = 23,
+  RkDlgInit = 240,
+  RkToolbar = 241,
 
   // These kinds don't have assigned type IDs (they might be the resources
   // of invalid kind, expand to many resource structures in .res files,
@@ -388,6 +405,7 @@ public:
       : OptStatementsRCResource(std::move(List), Flags) {}
 
   std::vector<Accelerator> Accelerators;
+  CodePageChangeList CodePageChanges;
 
   void addAccelerator(IntOrString Event, uint32_t Id, uint16_t Flags) {
     Accelerators.push_back(Accelerator{Event, Id, Flags});
@@ -498,6 +516,55 @@ public:
   }
 };
 
+// FONT resource. Represents a font (".fnt") file; also causes an RT_FONTDIR
+// directory resource to be synthesized.
+class FontResource : public RCResource {
+public:
+  StringRef FontLoc;
+
+  FontResource(StringRef Location, uint16_t Flags)
+      : RCResource(Flags), FontLoc(Location) {}
+  raw_ostream &log(raw_ostream &) const override;
+
+  Error visit(Visitor *V) const override { return V->visitFontResource(this); }
+  static uint16_t getDefaultMemoryFlags() {
+    return RCResource::getDefaultMemoryFlags();
+  }
+  IntOrString getResourceType() const override { return RkFont; }
+  Twine getResourceTypeName() const override { return "FONT"; }
+  ResourceKind getKind() const override { return RkFont; }
+  static bool classof(const RCResource *Res) {
+    return Res->getKind() == RkFont;
+  }
+};
+
+// TOOLBAR resource (RT_TOOLBAR = 241). Defines button width, height, and
+// button/separator item IDs.
+class ToolbarResource : public OptStatementsRCResource {
+public:
+  uint32_t Width, Height;
+  std::vector<uint32_t> Items;
+  CodePageChangeList CodePageChanges;
+
+  ToolbarResource(uint32_t ButtonWidth, uint32_t ButtonHeight,
+                  OptionalStmtList &&List, uint16_t Flags)
+      : OptStatementsRCResource(std::move(List), Flags), Width(ButtonWidth),
+        Height(ButtonHeight) {}
+  void addItem(uint32_t ItemId) { Items.push_back(ItemId); }
+  raw_ostream &log(raw_ostream &) const override;
+
+  IntOrString getResourceType() const override { return RkToolbar; }
+  static uint16_t getDefaultMemoryFlags() { return MfPure | MfMoveable; }
+  Twine getResourceTypeName() const override { return "TOOLBAR"; }
+  Error visit(Visitor *V) const override {
+    return V->visitToolbarResource(this);
+  }
+  ResourceKind getKind() const override { return RkToolbar; }
+  static bool classof(const RCResource *Res) {
+    return Res->getKind() == RkToolbar;
+  }
+};
+
 // -- MENU resource and its helper classes --
 // This resource describes the contents of an application menu
 // (usually located in the upper part of the dialog.)
@@ -535,6 +602,7 @@ public:
 class MenuDefinitionList : public MenuDefinition {
 public:
   std::vector<std::unique_ptr<MenuDefinition>> Definitions;
+  CodePageChangeList CodePageChanges;
 
   void addDefinition(std::unique_ptr<MenuDefinition> Def) {
     Definitions.push_back(std::move(Def));
@@ -660,8 +728,10 @@ class MenuExResource : public OptStatementsRCResource {
 public:
   MenuDefinitionList Elements;
 
-  MenuExResource(MenuDefinitionList &&Items, uint16_t Flags)
-      : OptStatementsRCResource({}, Flags), Elements(std::move(Items)) {}
+  MenuExResource(OptionalStmtList &&OptStmts, MenuDefinitionList &&Items,
+                 uint16_t Flags)
+      : OptStatementsRCResource(std::move(OptStmts), Flags),
+        Elements(std::move(Items)) {}
   raw_ostream &log(raw_ostream &) const override;
 
   IntOrString getResourceType() const override { return RkMenu; }
@@ -681,6 +751,7 @@ public:
 class StringTableResource : public OptStatementsRCResource {
 public:
   std::vector<std::pair<uint32_t, std::vector<StringRef>>> Table;
+  CodePageChangeList CodePageChanges;
 
   StringTableResource(OptionalStmtList &&List, uint16_t Flags)
       : OptStatementsRCResource(std::move(List), Flags) {}
@@ -711,6 +782,7 @@ public:
   std::optional<uint32_t> ExtStyle, HelpID;
   IntOrString Class;
   std::vector<IntOrString> CreationData;
+  CodePageChangeList CreationDataCodePageChanges;
 
   // Control classes as described in DLGITEMTEMPLATEEX documentation.
   //
@@ -736,11 +808,13 @@ public:
           std::optional<IntWithNotMask> ItemStyle,
           std::optional<uint32_t> ExtItemStyle,
           std::optional<uint32_t> CtlHelpID, IntOrString CtlClass,
-          std::vector<IntOrString> &&CtlCreationData)
+          std::vector<IntOrString> &&CtlCreationData,
+          CodePageChangeList &&CtlCreationDataCPChanges = {})
       : Type(CtlType), Title(CtlTitle), ID(CtlID), X(PosX), Y(PosY),
         Width(ItemWidth), Height(ItemHeight), Style(ItemStyle),
         ExtStyle(ExtItemStyle), HelpID(CtlHelpID), Class(CtlClass),
-        CreationData(std::move(CtlCreationData)) {}
+        CreationData(std::move(CtlCreationData)),
+        CreationDataCodePageChanges(std::move(CtlCreationDataCPChanges)) {}
 
   static const StringMap<CtlInfo> SupportedCtls;
 
@@ -754,6 +828,7 @@ class DialogResource : public OptStatementsRCResource {
 public:
   uint32_t X, Y, Width, Height, HelpID;
   std::vector<Control> Controls;
+  CodePageChangeList CodePageChanges;
   bool IsExtended;
 
   DialogResource(uint32_t PosX, uint32_t PosY, uint32_t DlgWidth,
@@ -791,6 +866,7 @@ public:
   IntOrString Type;
   StringRef FileLoc;
   std::vector<IntOrString> Contents;
+  CodePageChangeList CodePageChanges;
   bool IsFileResource;
 
   UserDefinedResource(IntOrString ResourceType, StringRef FileLocation,
@@ -798,9 +874,9 @@ public:
       : RCResource(Flags), Type(ResourceType), FileLoc(FileLocation),
         IsFileResource(true) {}
   UserDefinedResource(IntOrString ResourceType, std::vector<IntOrString> &&Data,
-                      uint16_t Flags)
+                      uint16_t Flags, CodePageChangeList &&CPChanges = {})
       : RCResource(Flags), Type(ResourceType), Contents(std::move(Data)),
-        IsFileResource(false) {}
+        CodePageChanges(std::move(CPChanges)), IsFileResource(false) {}
 
   raw_ostream &log(raw_ostream &) const override;
   IntOrString getResourceType() const override { return Type; }
@@ -851,6 +927,7 @@ public:
 class VersionInfoBlock : public VersionInfoStmt {
 public:
   std::vector<std::unique_ptr<VersionInfoStmt>> Stmts;
+  CodePageChangeList CodePageChanges;
   StringRef Name;
 
   VersionInfoBlock(StringRef BlockName) : Name(BlockName) {}
@@ -926,11 +1003,14 @@ public:
 
   VersionInfoBlock MainBlock;
   VersionInfoFixed FixedData;
+  CodePageChangeList HeaderCodePageChanges;
 
   VersionInfoResource(VersionInfoBlock &&TopLevelBlock,
-                      VersionInfoFixed &&FixedInfo, uint16_t Flags)
+                      VersionInfoFixed &&FixedInfo, uint16_t Flags,
+                      CodePageChangeList &&HeaderCPChanges = {})
       : RCResource(Flags), MainBlock(std::move(TopLevelBlock)),
-        FixedData(std::move(FixedInfo)) {}
+        FixedData(std::move(FixedInfo)),
+        HeaderCodePageChanges(std::move(HeaderCPChanges)) {}
 
   raw_ostream &log(raw_ostream &) const override;
   IntOrString getResourceType() const override { return RkVersionInfo; }

@@ -11,8 +11,8 @@
 ; ASCII:      Data: (
 ; ASCII-NEXT:   0000: 00000500 61007300 63006900 69000000  |....a.s.c.i.i...|
 
-; Non-ASCII text cannot be converted from an unimplemented code page.
-; RUN: not llvm-rc -no-preprocess /C 932 /FO %t.cp1252.res -- %p/Inputs/cp1252.rc 2>&1 | FileCheck %s --check-prefix=NONASCII
+; Non-ASCII text cannot be converted from an unimplemented/unknown code page.
+; RUN: not llvm-rc -no-preprocess /C 9999 /FO %t.cp1252.res -- %p/Inputs/cp1252.rc 2>&1 | FileCheck %s --check-prefix=NONASCII
 ; NONASCII: can't be interpreted in the current codepage
 
 ; Values that are not code page numbers are still rejected.
