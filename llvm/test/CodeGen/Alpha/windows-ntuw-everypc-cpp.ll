@@ -15,7 +15,8 @@
 ; BIGFRAME-LABEL: "?big_frame@@YAHXZ":
 ; BIGFRAME:       lda $22,-2($31)
 ; BIGFRAME-NEXT:  ldah $28,
-; BIGFRAME-NEXT:  stq $22,{{[-0-9]+}}($28)
+; BIGFRAME:       stq $22,{{[-0-9]+}}($28)
+; BIGFRAME-NEXT:  bsr $26,$"?use@@YAXPEAX@Z"..ng
 
 target datalayout = "e-p:64:64-f64:64-n32:64"
 target triple = "alpha-pc-windows-msvc19.33.0"

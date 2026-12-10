@@ -426,6 +426,44 @@ bool AlphaTargetLowering::isZExtFree(SDValue Val, EVT VT2) const {
     if (Subtarget.hasBWX() && (MemVT == MVT::i8 || MemVT == MVT::i16))
       return true;
   }
+  switch (Val.getOpcode()) {
+  case ISD::SETCC:
+  case ISD::CTLZ:
+  case ISD::CTLZ_ZERO_POISON:
+  case ISD::CTTZ:
+  case ISD::CTTZ_ZERO_POISON:
+  case ISD::CTPOP:
+    return !Val.getValueType().isVector();
+  default:
+    return false;
+  }
+}
+
+bool AlphaTargetLowering::shouldConvertConstantLoadToIntImm(
+    const APInt &Imm, Type *Ty) const {
+  if (!Ty->isIntegerTy() || Imm.getBitWidth() > 64)
+    return false;
+  int64_t Val = Imm.getSExtValue();
+  if (isInt<32>(Val))
+    return true;
+  uint64_t UVal = static_cast<uint64_t>(Val);
+  if ((UVal >> 32) == 0 || isMask_64(UVal))
+    return true;
+  // Byte-masks synthesize as `lda -1` + `zapnot` (2 instructions).
+  bool IsByteMask = true;
+  for (unsigned I = 0; I < 8; ++I) {
+    unsigned Byte = (UVal >> (8 * I)) & 0xFF;
+    if (Byte != 0 && Byte != 0xFF) {
+      IsByteMask = false;
+      break;
+    }
+  }
+  if (IsByteMask)
+    return true;
+  // Shifted signed/unsigned 16-bit immediate synthesizes as `lda` + `sll`.
+  unsigned TZ = llvm::countr_zero(UVal);
+  if (TZ > 0 && TZ < 64 && (isInt<16>(Val >> TZ) || (UVal >> TZ) <= 32767))
+    return true;
   return false;
 }
 
