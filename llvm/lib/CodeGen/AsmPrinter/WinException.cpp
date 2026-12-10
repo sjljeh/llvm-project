@@ -45,20 +45,17 @@ static bool isLegacyMSVCCXXPersonality(const Function &F) {
 }
 
 static bool usesMIPSWindowsEH(const AsmPrinter &Asm) {
-  return Asm.TM.getTargetTriple().isMIPS() &&
-         Asm.MAI.getWinEHEncodingType() == WinEH::EncodingType::MIPS;
+  return Asm.MAI.getWinEHEncodingType() == WinEH::EncodingType::MIPS;
 }
 
 static bool usesPPCWindowsEH(const AsmPrinter &Asm) {
-  return Asm.TM.getTargetTriple().isPPC32() &&
-         Asm.MAI.getWinEHEncodingType() == WinEH::EncodingType::PPC;
+  return Asm.MAI.getWinEHEncodingType() == WinEH::EncodingType::PPC;
 }
 
 static bool usesAlphaWindowsEH(const AsmPrinter &Asm) {
   WinEH::EncodingType Encoding = Asm.MAI.getWinEHEncodingType();
-  return Asm.TM.getTargetTriple().isAlpha() &&
-         (Encoding == WinEH::EncodingType::Alpha ||
-          Encoding == WinEH::EncodingType::Alpha64);
+  return Encoding == WinEH::EncodingType::Alpha ||
+         Encoding == WinEH::EncodingType::Alpha64;
 }
 
 static bool usesLegacyRISCWindowsEH(const AsmPrinter &Asm) {

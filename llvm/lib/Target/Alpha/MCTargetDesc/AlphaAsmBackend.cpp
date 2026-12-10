@@ -237,7 +237,3 @@ MCAsmBackend *llvm::createAlphaAsmBackend(const Target &T,
       Options.getABIName() == "taso" || STI.hasFeature(Alpha::FeatureTASO);
   return new AlphaAsmBackend(STI.getTargetTriple(), IsTASO);
 }
-
-bool llvm::isAlphaAsmBackendTASO(const MCAsmBackend &AB) {
-  return static_cast<const AlphaAsmBackend &>(AB).isTASO();
-}

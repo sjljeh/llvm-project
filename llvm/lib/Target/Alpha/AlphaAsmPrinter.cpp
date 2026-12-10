@@ -17,6 +17,7 @@
 #include "AlphaInstrInfo.h"
 #include "AlphaTargetMachine.h"
 #include "MCTargetDesc/AlphaInstPrinter.h"
+#include "MCTargetDesc/AlphaTargetStreamer.h"
 #include "TargetInfo/AlphaTargetInfo.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/BinaryFormat/ELF.h"
@@ -264,9 +265,8 @@ void AlphaAsmPrinter::emitFunctionBodyStart() {
   GPDispSeq = 2;
   if (TM.getTargetTriple().isOSBinFormatELF()) {
     MCSymbol *Sym = getSymbol(&MF->getFunction());
-    cast<MCSymbolELF>(Sym)->setOther(ELF::STO_ALPHA_STD_GPLOAD);
-    if (OutStreamer->hasRawTextSupport())
-      OutStreamer->emitRawText("\t.usepv " + Sym->getName() + ",std");
+    static_cast<AlphaTargetStreamer *>(OutStreamer->getTargetStreamer())
+        ->emitDirectiveUsePV(Sym, "std");
   }
   for (MachineBasicBlock &MBB : *MF)
     if (!MBB.isEntryBlock())

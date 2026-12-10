@@ -1872,7 +1872,6 @@ static MofType inferTypeFromValue(const MofValue &V) {
   case MofValue::Kind::Null:
   case MofValue::Kind::String:
   case MofValue::Kind::Alias:
-  default:
     T.BaseName = "string";
     break;
   }
@@ -1897,9 +1896,9 @@ static uint32_t qualifierValueVT(const MofValue &V) {
       return VT_ARRAY_FLAG | VT_BSTR_CODE;
     return VT_ARRAY_FLAG | (qualifierValueVT(V.ArrayElems.front()) & 0x1FFFu);
   case MofValue::Kind::Null:
-  default:
     return VT_BSTR_CODE;
   }
+  llvm_unreachable("unhandled MofValue::Kind");
 }
 
 class BMOFEmitter {

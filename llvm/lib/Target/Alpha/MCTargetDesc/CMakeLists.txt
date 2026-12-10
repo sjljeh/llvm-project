@@ -6,6 +6,7 @@ add_llvm_component_library(LLVMAlphaDesc
   AlphaMCCodeEmitter.cpp
   AlphaMCTargetDesc.cpp
   AlphaMCAsmInfo.cpp
+  AlphaTargetStreamer.cpp
   AlphaWinCOFFObjectWriter.cpp
   AlphaWinCOFFStreamer.cpp
 

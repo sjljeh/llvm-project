@@ -14,6 +14,7 @@
 #include "AlphaMCTargetDesc.h"
 #include "AlphaInstPrinter.h"
 #include "AlphaMCAsmInfo.h"
+#include "AlphaTargetStreamer.h"
 #include "TargetInfo/AlphaTargetInfo.h"
 #include "llvm/DebugInfo/CodeView/CodeView.h"
 #include "llvm/MC/MCDwarf.h"
@@ -132,8 +133,21 @@ static MCAsmInfo *createAlphaMCAsmInfo(const MCRegisterInfo &MRI,
   return MAI;
 }
 
+static MCTargetStreamer *createAlphaTargetAsmStreamer(MCStreamer &S,
+                                                      formatted_raw_ostream &OS,
+                                                      MCInstPrinter *) {
+  return new AlphaTargetAsmStreamer(S, OS);
+}
+
+static MCTargetStreamer *
+createAlphaObjectTargetStreamer(MCStreamer &S, const MCSubtargetInfo &STI) {
+  if (STI.getTargetTriple().isOSBinFormatELF())
+    return new AlphaTargetELFStreamer(S);
+  return new AlphaTargetStreamer(S);
+}
+
 static MCTargetStreamer *createAlphaNullTargetStreamer(MCStreamer &S) {
-  return new MCTargetStreamer(S);
+  return new AlphaTargetStreamer(S);
 }
 
 // Force static initialization.
@@ -172,8 +186,11 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeAlphaTargetMC() 
   TargetRegistry::RegisterCOFFStreamer(getTheAlphaTarget(),
                                        createAlphaWinCOFFStreamer);
 
-  // Register the null target streamer used by -filetype=null and by module
-  // inline asm symbol collection.
+  // Register the target streamers.
+  TargetRegistry::RegisterAsmTargetStreamer(getTheAlphaTarget(),
+                                            createAlphaTargetAsmStreamer);
+  TargetRegistry::RegisterObjectTargetStreamer(getTheAlphaTarget(),
+                                               createAlphaObjectTargetStreamer);
   TargetRegistry::RegisterNullTargetStreamer(getTheAlphaTarget(),
                                              createAlphaNullTargetStreamer);
 

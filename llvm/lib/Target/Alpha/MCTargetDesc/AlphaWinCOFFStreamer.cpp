@@ -13,34 +13,42 @@
 #include "llvm/MC/MCCodeEmitter.h"
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCObjectWriter.h"
+#include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/MC/MCWin64EH.h"
 #include "llvm/MC/MCWinCOFFStreamer.h"
 
 using namespace llvm;
 
 namespace {
+
+std::unique_ptr<WinEH::UnwindEmitter>
+createAlphaWinUnwindEmitter(const MCContext &C, bool &UsesNTUW) {
+  WinEH::EncodingType Enc = C.getAsmInfo().getWinEHEncodingType();
+  UsesNTUW = (Enc == WinEH::EncodingType::NTUW);
+  if (UsesNTUW)
+    return std::make_unique<Win64EH::NTUWUnwindEmitter>();
+  const MCSubtargetInfo *STI = C.getSubtargetInfo();
+  bool IsTASO = (Enc == WinEH::EncodingType::Alpha) ||
+                (STI && STI->hasFeature(Alpha::FeatureTASO));
+  return std::make_unique<Win64EH::RISCUnwindEmitter>(/*Is64Bit=*/!IsTASO);
+}
+
 class AlphaWinCOFFStreamer : public MCWinCOFFStreamer {
-  Win64EH::RISCUnwindEmitter EHStreamer;
-  Win64EH::NTUWUnwindEmitter NTUWStreamer;
-  bool UsesNTUW;
+  bool UsesNTUW = false;
+  std::unique_ptr<WinEH::UnwindEmitter> EHStreamer;
 
 public:
   AlphaWinCOFFStreamer(MCContext &C, std::unique_ptr<MCAsmBackend> AB,
                        std::unique_ptr<MCCodeEmitter> CE,
                        std::unique_ptr<MCObjectWriter> OW)
       : MCWinCOFFStreamer(C, std::move(AB), std::move(CE), std::move(OW)),
-        EHStreamer(!isAlphaAsmBackendTASO(getAssembler().getBackend())),
-        UsesNTUW(C.getAsmInfo().getWinEHEncodingType() ==
-                 WinEH::EncodingType::NTUW) {}
+        EHStreamer(createAlphaWinUnwindEmitter(C, UsesNTUW)) {}
 
   void emitWinEHHandlerData(SMLoc Loc) override {
     MCStreamer::emitWinEHHandlerData(Loc);
     if (WinEH::FrameInfo *Frame = getCurrentWinFrameInfo()) {
       Frame = Frame->ChainedParent ? Frame->ChainedParent : Frame;
-      if (UsesNTUW)
-        return NTUWStreamer.EmitUnwindInfo(*this, Frame,
-                                           /*HandlerData=*/true);
-      EHStreamer.EmitUnwindInfo(*this, Frame, /*HandlerData=*/true);
+      EHStreamer->EmitUnwindInfo(*this, Frame, /*HandlerData=*/true);
     }
   }
 
@@ -49,10 +57,7 @@ public:
   void emitWindowsUnwindTables() override {
     if (!getNumWinFrameInfos())
       return;
-    if (UsesNTUW)
-      NTUWStreamer.Emit(*this);
-    else
-      EHStreamer.Emit(*this);
+    EHStreamer->Emit(*this);
   }
 
   void finishImpl() override {
@@ -63,6 +68,7 @@ public:
     MCWinCOFFStreamer::finishImpl();
   }
 };
+
 } // namespace
 
 MCStreamer *llvm::createAlphaWinCOFFStreamer(
