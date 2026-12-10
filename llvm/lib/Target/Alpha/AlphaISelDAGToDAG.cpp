@@ -151,7 +151,23 @@ namespace {
 
     bool runOnMachineFunction(MachineFunction &MF) override {
       Subtarget = &MF.getSubtarget<AlphaSubtarget>();
-      return SelectionDAGISel::runOnMachineFunction(MF);
+      bool Result = SelectionDAGISel::runOnMachineFunction(MF);
+      // Alpha ARM section 4.7.7.3: on pre-EV6 implementations with imprecise
+      // arithmetic traps (or strictfp), a trapping instruction must never
+      // overwrite one of its own source registers (Fc != Fa && Fc != Fb) so
+      // the OS software completion handler can read intact input operands.
+      if (!Subtarget->hasPreciseTrap() ||
+          MF.getFunction().hasFnAttribute(Attribute::StrictFP)) {
+        for (MachineBasicBlock &MBB : MF) {
+          for (MachineInstr &MI : MBB) {
+            if (isAlphaTrappingArithOpcode(MI.getOpcode()) &&
+                MI.getNumOperands() > 0 && MI.getOperand(0).isReg() &&
+                MI.getOperand(0).isDef())
+              MI.getOperand(0).setIsEarlyClobber(true);
+          }
+        }
+      }
+      return Result;
     }
 
     /// getI64Imm - Return a target constant with the specified value, of type
