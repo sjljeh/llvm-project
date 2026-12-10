@@ -10208,6 +10208,18 @@ def : Separate<["-"], "Xmicrosoft-windows-sdk-version">,
 def : Separate<["-"], "Xmicrosoft-windows-sys-root">,
     Alias<_SLASH_winsysroot>;
 
+// Windows IA-64 (Itanium) compatibility flags handled by the IA-64 toolchain.
+def _SLASH_G1 : CLCompileFlag<"G1">,
+  HelpText<"Optimize for Intel Itanium 1 (Merced) processor">;
+def _SLASH_G2 : CLCompileFlag<"G2">,
+  HelpText<"Optimize for Intel Itanium 2 processor">;
+def _SLASH_QIPF_fr32 : CLCompileFlag<"QIPF_fr32">,
+  HelpText<"Do not use upper 96 floating-point registers (f32-f127) on IA-64">;
+def _SLASH_QIPF_noPIC : CLCompileFlag<"QIPF_noPIC">,
+  HelpText<"Disable position-independent code generation on IA-64">;
+def _SLASH_QIPF_restrict_plabels : CLCompileFlag<"QIPF_restrict_plabels">,
+  HelpText<"Assume no functions are created at run time on IA-64">;
+
 // Ignored:
 
 def _SLASH_analyze_ : CLIgnoredFlag<"analyze-">;
@@ -10233,6 +10245,8 @@ def _SLASH_kernel_ : CLIgnoredFlag<"kernel-">;
 def _SLASH_nologo : CLIgnoredFlag<"nologo">;
 def _SLASH_PD : CLIgnoredFlag<"PD">;
 def _SLASH_PH : CLIgnoredFlag<"PH">;
+def _SLASH_QIPF_B : CLIgnoredFlag<"QIPF_B">;
+def _SLASH_QIPF_C : CLIgnoredFlag<"QIPF_C">;
 def _SLASH_Qspectre : CLIgnoredFlag<"Qspectre">;
 def _SLASH_Qspectre_ : CLIgnoredFlag<"Qspectre-">;
 def _SLASH_Qspectre_jmp : CLIgnoredFlag<"Qspectre-jmp">;
@@ -10242,6 +10256,7 @@ def _SLASH_Qspectre_load_cf : CLIgnoredFlag<"Qspectre-load-cf">;
 def _SLASH_RTC : CLIgnoredJoined<"RTC">;
 def _SLASH_sdl : CLIgnoredFlag<"sdl">;
 def _SLASH_sdl_ : CLIgnoredFlag<"sdl-">;
+def _SLASH_typedil_ : CLIgnoredFlag<"typedil-">;
 def _SLASH_utf8 : CLIgnoredFlag<"utf-8">,
   HelpText<"Set source and runtime encoding to UTF-8 (default)">;
 def _SLASH_volatileMetadata : CLIgnoredFlag<"volatileMetadata">;
@@ -10278,6 +10293,7 @@ def _SLASH_Zc_u8EscapeEncoding : CLIgnoredFlag<"Zc:u8EscapeEncoding">;
 def _SLASH_Zm : CLIgnoredJoined<"Zm">;
 def _SLASH_Zo : CLIgnoredFlag<"Zo">;
 def _SLASH_Zo_ : CLIgnoredFlag<"Zo-">;
+def _SLASH_Zx : CLIgnoredFlag<"Zx">;
 
 
 // Unsupported:
@@ -10305,8 +10321,6 @@ def _SLASH_Fr : CLJoined<"Fr">;
 def _SLASH_FR : CLJoined<"FR">;
 def _SLASH_FU : CLJoinedOrSeparate<"FU">;
 def _SLASH_Fx : CLFlag<"Fx">;
-def _SLASH_G1 : CLFlag<"G1">;
-def _SLASH_G2 : CLFlag<"G2">;
 def _SLASH_Ge : CLFlag<"Ge">;
 def _SLASH_Gh : CLFlag<"Gh">;
 def _SLASH_GH : CLFlag<"GH">;
@@ -10325,9 +10339,6 @@ def _SLASH_kernel : CLFlag<"kernel">;
 def _SLASH_LN : CLFlag<"LN">;
 def _SLASH_MP : CLJoined<"MP">;
 def _SLASH_Qfast_transcendentals : CLFlag<"Qfast_transcendentals">;
-def _SLASH_QIPF_fr32 : CLFlag<"QIPF_fr32">;
-def _SLASH_QIPF_noPIC : CLFlag<"QIPF_noPIC">;
-def _SLASH_QIPF_restrict_plabels : CLFlag<"QIPF_restrict_plabels">;
 def _SLASH_QIfist : CLFlag<"QIfist">;
 def _SLASH_Qimprecise_fwaits : CLFlag<"Qimprecise_fwaits">;
 def _SLASH_Qpar : CLFlag<"Qpar">;

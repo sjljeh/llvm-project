@@ -41,10 +41,33 @@ unsigned long long test_builtins(volatile __INT64_TYPE__ *p) {
 #ifdef _WIN64
 // WIN-LABEL: define dso_local {{.*}}i64 @test_ms_builtins()
 // WIN: call i64 @llvm.ia64.getreg(i32 3129)
-// WIN: call void @llvm.ia64.break(i32 524310)
+// WIN: call void @llvm.ia64.break(i32 524291)
 unsigned long long test_ms_builtins(void) {
   unsigned long long r = __getReg(3129);
   __fastfail(7);
   return r;
+}
+
+__INT64_TYPE__ _InterlockedCompare64Exchange128_acq(
+    volatile __INT64_TYPE__ *, __INT64_TYPE__, __INT64_TYPE__, __INT64_TYPE__);
+unsigned __INT64_TYPE__ _umul128(unsigned __INT64_TYPE__,
+                                 unsigned __INT64_TYPE__,
+                                 unsigned __INT64_TYPE__ *);
+
+// WIN-LABEL: define dso_local {{.*}}i64 @test_kernel_builtins(
+// WIN: call void @llvm.ia64.fci(ptr %p)
+// WIN: call i64 @llvm.ia64.cmp8xchg16.acq(ptr %dst, i64 %hi, i64 %lo, i64 %cmp)
+// WIN: call i64 @llvm.ia64.thash(i64 %cmp)
+// WIN: call void @llvm.ia64.loadrs()
+unsigned long long test_kernel_builtins(void *p, volatile __INT64_TYPE__ *dst,
+                                        __INT64_TYPE__ hi, __INT64_TYPE__ lo,
+                                        __INT64_TYPE__ cmp,
+                                        unsigned __INT64_TYPE__ *prod_hi) {
+  __fci((__INT64_TYPE__)p);
+  __INT64_TYPE__ old = _InterlockedCompare64Exchange128_acq(dst, hi, lo, cmp);
+  unsigned __INT64_TYPE__ h = __thash(cmp);
+  __loadrs();
+  unsigned __INT64_TYPE__ prod_lo = _umul128((unsigned __INT64_TYPE__)old, h, prod_hi);
+  return prod_lo;
 }
 #endif

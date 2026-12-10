@@ -14,6 +14,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
@@ -82,6 +83,7 @@ struct IASOptions {
   bool SuppressW32 = false;
 
   // Compilation / ABI model options.
+  std::string TargetArch;
   bool IsILP32 = false;
   bool IsBigEndian = false;
   bool ReducedFP = false;
@@ -154,6 +156,8 @@ static void printHelp(raw_ostream &OS, StringRef ProgName) {
      << "  -W <0|1|2|3|4|x>        Warning level (0=off, 1..4=verbosity, x=warnings as errors)\n"
      << "  -N w32                  Suppress -M ilp32 overflow warnings\n\n"
      << "Compilation / ABI model:\n"
+     << "  -A <arch>               Target processor: itanium, itanium1, merced, itanium2,\n"
+     << "                          mckinley, madison, montecito, montvale, tukwila, poulson, kittson\n"
      << "  -M <model>              Data/ABI model (repeatable): ilp32, ilp64, lp64, p64,\n"
      << "                          le, be, rfp, const_gp, no_plabel\n"
      << "  -p 32                   Backward compatibility option\n"
@@ -207,16 +211,142 @@ static void handleDiagnostic(const SMDiagnostic &Diag, void *Context) {
   Diag.print(nullptr, *State.OS, State.ShowColors);
 }
 
+static bool isValueTakingFlag(char Flag) {
+  switch (Flag) {
+  case 'F':
+  case 'o':
+  case 'I':
+  case 'e':
+  case 'E':
+  case 'W':
+  case 'M':
+  case 'A':
+  case 'p':
+  case 'd':
+  case 'N':
+  case 'Q':
+  case 'a':
+  case 'f':
+  case 'X':
+  case 'S':
+    return true;
+  default:
+    return false;
+  }
+}
+
+static bool isSlashOption(StringRef Arg) {
+  if (!Arg.starts_with("/") || Arg.size() < 2)
+    return false;
+  char Flag = Arg[1];
+  // Separate single-letter slash flags (e.g. `/N so`, `/I dir`, `/A itanium2`,
+  // `/d debug`, `/o out.obj`, `/F COFF32_PLUS`, `/V`, `/h`, `/?`).
+  if (Arg.size() == 2) {
+    return isValueTakingFlag(Flag) || Flag == '?' || Flag == 'h' ||
+           Flag == 'H' || Flag == 'v' || Flag == 'V';
+  }
+  // Joined slash flags: validate enumerated flag values explicitly so POSIX
+  // paths such as `/foo.s`, `/asm.s`, `/p.s`, or `/dev/stdin` are never
+  // misclassified as options.
+  StringRef Rest = Arg.drop_front(2);
+  switch (Flag) {
+  case 'F':
+    return Rest.equals_insensitive("elf32") ||
+           Rest.equals_insensitive("elf64") ||
+           Rest.equals_insensitive("coff32") ||
+           Rest.equals_insensitive("coff32_plus");
+  case 'E':
+    return !Rest.empty() &&
+           llvm::all_of(Rest, [](char C) { return C >= '0' && C <= '9'; });
+  case 'W':
+    return Rest.size() == 1 && ((Rest[0] >= '0' && Rest[0] <= '4') ||
+                                Rest[0] == 'x' || Rest[0] == 'X');
+  case 'M':
+    return Rest.equals_insensitive("ilp32") ||
+           Rest.equals_insensitive("ilp64") ||
+           Rest.equals_insensitive("lp64") || Rest.equals_insensitive("p64") ||
+           Rest.equals_insensitive("le") || Rest.equals_insensitive("be") ||
+           Rest.equals_insensitive("rfp") ||
+           Rest.equals_insensitive("const_gp") ||
+           Rest.equals_insensitive("no_plabel");
+  case 'A':
+    return Rest.equals_insensitive("itanium") ||
+           Rest.equals_insensitive("itanium1") ||
+           Rest.equals_insensitive("merced") ||
+           Rest.equals_insensitive("itanium2") ||
+           Rest.equals_insensitive("mckinley") ||
+           Rest.equals_insensitive("madison") ||
+           Rest.equals_insensitive("montecito") ||
+           Rest.equals_insensitive("montvale") ||
+           Rest.equals_insensitive("itanium2-p9000") ||
+           Rest.equals_insensitive("tukwila") ||
+           Rest.equals_insensitive("poulson") ||
+           Rest.equals_insensitive("kittson") ||
+           Rest.equals_insensitive("generic");
+  case 'p':
+    return Rest == "32";
+  case 'd':
+    return Rest.equals_insensitive("debug") ||
+           Rest.equals_insensitive("line") || Rest.equals_insensitive("all");
+  case 'N':
+    return Rest.equals_insensitive("so") || Rest.equals_insensitive("pi") ||
+           Rest.equals_insensitive("us") ||
+           Rest.equals_insensitive("close_fcalls") ||
+           Rest.equals_insensitive("keep_temp") ||
+           Rest.equals_insensitive("rc") || Rest.equals_insensitive("w32");
+  case 'Q':
+    return Rest.equals_insensitive("y") || Rest.equals_insensitive("n");
+  case 'a':
+    return Rest.equals_insensitive("indirect=exit") ||
+           Rest.equals_insensitive("indirect=labels");
+  case 'f':
+    return Rest.equals_insensitive("rfi") ||
+           Rest.equals_insensitive("ldf_check");
+  case 'X':
+    return Rest.equals_insensitive("explicit") ||
+           Rest.equals_insensitive("vral") || Rest.equals_insensitive("unwind");
+  case 'S':
+    return Rest.equals_insensitive("nops");
+  case 'I':
+  case 'o':
+  case 'e':
+#ifdef _WIN32
+    return true;
+#else
+    if (sys::fs::exists(Arg) || Arg.ends_with_insensitive(".s") ||
+        Arg.ends_with_insensitive(".asm"))
+      return false;
+    return true;
+#endif
+  default:
+    return false;
+  }
+}
+
 static std::string preScanErrorFile(ArrayRef<const char *> Args) {
   std::string ErrFile;
   for (size_t I = 0; I < Args.size(); ++I) {
     StringRef Arg = Args[I];
     if (Arg == "--")
       break;
-    if (Arg == "-e" && I + 1 < Args.size())
+    if ((Arg == "-e" || Arg == "/e") && I + 1 < Args.size()) {
       ErrFile = Args[++I];
-    else if (Arg.starts_with("-e") && Arg.size() > 2)
+      continue;
+    }
+    if (Arg.starts_with("-e") && Arg.size() > 2) {
       ErrFile = Arg.drop_front(2).str();
+      continue;
+    }
+    if (isSlashOption(Arg) && Arg[1] == 'e' && Arg.size() > 2) {
+      ErrFile = Arg.drop_front(2).str();
+      continue;
+    }
+    // Skip separate values of other value-taking flags so `-o -e` or
+    // `-o /efoo.obj` is never misinterpreted as an error file path.
+    if (Arg.size() == 2 && (Arg[0] == '-' || Arg[0] == '/') &&
+        isValueTakingFlag(Arg[1]) && I + 1 < Args.size()) {
+      ++I;
+    }
   }
   return ErrFile;
 }
@@ -243,7 +373,9 @@ static bool parseCommandLine(ArrayRef<const char *> Args, StringRef ProgName,
   bool PositionalOnly = false;
   for (size_t I = 0; I < Args.size(); ++I) {
     StringRef Arg = Args[I];
-    if (PositionalOnly || !Arg.starts_with("-") || Arg == "-") {
+    bool IsOpt = !PositionalOnly &&
+                 ((Arg.starts_with("-") && Arg != "-") || isSlashOption(Arg));
+    if (!IsOpt) {
       if (!Opts.InputFilename.empty()) {
         WithColor::error(ErrOS, ProgName)
             << "multiple input files are not supported ('" << Arg << "')\n";
@@ -257,15 +389,16 @@ static bool parseCommandLine(ArrayRef<const char *> Args, StringRef ProgName,
       PositionalOnly = true;
       continue;
     }
-    if (Arg == "-h" || Arg == "-H" || Arg == "--help" || Arg == "-?") {
+    if (Arg == "-h" || Arg == "-H" || Arg == "--help" || Arg == "-?" ||
+        Arg == "/h" || Arg == "/H" || Arg == "/?") {
       Opts.ShowHelp = true;
       continue;
     }
-    if (Arg == "-v" || Arg == "--version") {
+    if (Arg == "-v" || Arg == "--version" || Arg == "/v") {
       Opts.ShowVersion = true;
       continue;
     }
-    if (Arg == "-V") {
+    if (Arg == "-V" || Arg == "/V") {
       Opts.ShowSignon = true;
       continue;
     }
@@ -331,6 +464,23 @@ static bool parseCommandLine(ArrayRef<const char *> Args, StringRef ProgName,
         WithColor::error(ErrOS, ProgName)
             << "invalid warning level '" << Val
             << "' (expected 0, 1, 2, 3, 4, or x)\n";
+        return false;
+      }
+      break;
+    }
+    case 'A': {
+      if (!extractOptValue(Args, I, Arg, 2, Val, ErrOS, ProgName))
+        return false;
+      std::string Arch = Val.lower();
+      if (Arch == "itanium" || Arch == "itanium1" || Arch == "merced" ||
+          Arch == "itanium2" || Arch == "mckinley" || Arch == "madison" ||
+          Arch == "montecito" || Arch == "montvale" ||
+          Arch == "itanium2-p9000" || Arch == "tukwila" || Arch == "poulson" ||
+          Arch == "kittson" || Arch == "generic") {
+        Opts.TargetArch = Arch;
+      } else {
+        WithColor::error(ErrOS, ProgName)
+            << "unknown target architecture '-A " << Val << "'\n";
         return false;
       }
       break;
@@ -674,8 +824,8 @@ int llvm_ias_main(int Argc, char **Argv, const ToolContext &) {
   std::unique_ptr<MCRegisterInfo> MRI(TheTarget->createMCRegInfo(TheTriple));
   std::unique_ptr<MCAsmInfo> MAI(
       TheTarget->createMCAsmInfo(*MRI, TheTriple, MCOptions));
-  std::unique_ptr<MCSubtargetInfo> STI(
-      TheTarget->createMCSubtargetInfo(TheTriple, /*CPU=*/"", /*Features=*/""));
+  std::unique_ptr<MCSubtargetInfo> STI(TheTarget->createMCSubtargetInfo(
+      TheTriple, Opts.TargetArch, /*Features=*/""));
   std::unique_ptr<MCInstrInfo> MCII(TheTarget->createMCInstrInfo());
   if (!MRI || !MAI || !STI || !MCII) {
     WithColor::error(*DiagOS, ProgName)

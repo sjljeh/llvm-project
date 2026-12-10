@@ -341,11 +341,39 @@ bool IA64DAGToDAGISel::selectIntrinsicWChain(SDNode *N) {
     CurDAG->RemoveDeadNode(N);
     return true;
   }
+  case Intrinsic::ia64_ntcurrentteb: {
+    // CodeView CV_IA64_IntR13 = 1037 (r13 / tp / Windows TEB).
+    // Selecting via chained PSEUDO_GETREG preserves ordering across calls in
+    // both SelectionDAG and MachineIR passes before expanding to `adds 0, r13`.
+    SDValue Ops[] = {getI64Imm(1037, DL), Chain};
+    SDNode *Res = CurDAG->getMachineNode(
+        IA64::PSEUDO_GETREG, DL, CurDAG->getVTList(MVT::i64, MVT::Other), Ops);
+    ReplaceUses(SDValue(N, 0), SDValue(Res, 0));
+    ReplaceUses(SDValue(N, 1), SDValue(Res, 1));
+    CurDAG->RemoveDeadNode(N);
+    return true;
+  }
   case Intrinsic::ia64_bsp: {
     // CodeView CV_IA64_ApBSP = 3089 (ar.bsp = AR17).
     SDValue Ops[] = {getI64Imm(3089, DL), Chain};
     SDNode *Res = CurDAG->getMachineNode(
         IA64::PSEUDO_GETREG, DL, CurDAG->getVTList(MVT::i64, MVT::Other), Ops);
+    ReplaceUses(SDValue(N, 0), SDValue(Res, 0));
+    ReplaceUses(SDValue(N, 1), SDValue(Res, 1));
+    CurDAG->RemoveDeadNode(N);
+    return true;
+  }
+  case Intrinsic::ia64_cmp8xchg16_acq:
+  case Intrinsic::ia64_cmp8xchg16_rel: {
+    unsigned Opc = (IntNo == Intrinsic::ia64_cmp8xchg16_acq)
+                       ? IA64::PSEUDO_CMP8XCHG16_ACQ
+                       : IA64::PSEUDO_CMP8XCHG16_REL;
+    SDValue Ops[] = {N->getOperand(2), N->getOperand(3), N->getOperand(4),
+                     N->getOperand(5), Chain};
+    SDNode *Res = CurDAG->getMachineNode(
+        Opc, DL, CurDAG->getVTList(MVT::i64, MVT::Other), Ops);
+    if (auto *MN = dyn_cast<MemSDNode>(N))
+      CurDAG->setNodeMemRefs(cast<MachineSDNode>(Res), {MN->getMemOperand()});
     ReplaceUses(SDValue(N, 0), SDValue(Res, 0));
     ReplaceUses(SDValue(N, 1), SDValue(Res, 1));
     CurDAG->RemoveDeadNode(N);
@@ -639,10 +667,14 @@ void IA64DAGToDAGISel::Select(SDNode *N) {
                          getP0(), N->getOperand(0));
     return;
 
-  case ISD::DEBUGTRAP:
-    CurDAG->SelectNodeTo(N, IA64::BREAK_M, MVT::Other, getI64Imm(0x80000, DL),
+  case ISD::DEBUGTRAP: {
+    // Windows IA-64 uses break 0x80016 (DEBUG_STOP_BREAKPOINT); ELF uses
+    // 0x80000 (software breakpoint immediate).
+    int64_t BreakImm = Subtarget->isTargetWindows() ? 0x80016 : 0x80000;
+    CurDAG->SelectNodeTo(N, IA64::BREAK_M, MVT::Other, getI64Imm(BreakImm, DL),
                          getP0(), N->getOperand(0));
     return;
+  }
 
   case ISD::LOCAL_RECOVER: {
     // FrameAllocSym is an absolute signed frame offset emitted by LOCAL_ESCAPE;

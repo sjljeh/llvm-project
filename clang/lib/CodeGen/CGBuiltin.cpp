@@ -2207,9 +2207,12 @@ Value *CodeGenFunction::EmitMSVCBuiltinExpr(MSVCIntrin BuiltinID,
     llvm::Triple::ArchType ISA = getTarget().getTriple().getArch();
     if (ISA == llvm::Triple::ia64) {
       (void)EmitScalarExpr(E->getArg(0));
+      // Emit a distinct software break in the Windows IA-64 trap range
+      // (0x80003), separate from __debugbreak()'s DEBUG_STOP_BREAKPOINT
+      // immediate (0x80016).
       llvm::CallInst *CI = Builder.CreateCall(
           CGM.getIntrinsic(Intrinsic::ia64_break),
-          {llvm::ConstantInt::get(Int32Ty, 0x80016)});
+          {llvm::ConstantInt::get(Int32Ty, 0x80003)});
       CI->addFnAttr(llvm::Attribute::NoReturn);
       return CI;
     }

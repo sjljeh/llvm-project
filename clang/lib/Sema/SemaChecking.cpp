@@ -3444,6 +3444,19 @@ Sema::CheckBuiltinFunctionCall(FunctionDecl *FDecl, unsigned BuiltinID,
       if (BuiltinVAStartARMMicrosoft(TheCall))
         return ExprError();
       break;
+    case llvm::Triple::ia64:
+      if (TheCall->isTypeDependent() || TheCall->isValueDependent() ||
+          llvm::any_of(TheCall->arguments(), [](const Expr *Arg) {
+            return Arg->isTypeDependent() || Arg->isValueDependent();
+          }))
+        break;
+      if (TheCall->getNumArgs() >= 3) {
+        if (BuiltinVAStartARMMicrosoft(TheCall))
+          return ExprError();
+      } else if (BuiltinVAStart(BuiltinID, TheCall)) {
+        return ExprError();
+      }
+      break;
     default:
       if (BuiltinVAStart(BuiltinID, TheCall))
         return ExprError();

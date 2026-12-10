@@ -3761,9 +3761,10 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
         Warn(ctx, 4108) << "/section:" << kv.first << ",ALIGN=" << secAlign
                         << " specified without /driver; image may not run "
                            "[LNK4108]";
-      if (secAlign > 4096)
+      const uint32_t pageSize = (config->machine == IA64) ? 8192 : 4096;
+      if (secAlign > pageSize)
         Warn(ctx, 4226) << "/section:" << kv.first << ",ALIGN=" << secAlign
-                        << " exceeds 4096 [LNK4226]";
+                        << " exceeds " << pageSize << " [LNK4226]";
     }
   }
 

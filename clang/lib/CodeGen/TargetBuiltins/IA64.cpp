@@ -157,6 +157,38 @@ Value *CodeGenFunction::EmitIA64BuiltinExpr(unsigned BuiltinID,
       Arg = Builder.CreateZExtOrTrunc(Arg, Int64Ty);
     return Builder.CreateIntToPtr(Arg, Int8PtrTy);
   };
+  auto EmitI64Arg = [&](unsigned ArgIdx) -> Value * {
+    Value *Arg = EmitScalarExpr(E->getArg(ArgIdx));
+    if (Arg->getType()->isPointerTy())
+      return Builder.CreatePtrToInt(Arg, Int64Ty);
+    if (Arg->getType() != Int64Ty)
+      return Builder.CreateZExtOrTrunc(Arg, Int64Ty);
+    return Arg;
+  };
+  auto EmitIntrinsic1I64Ret = [&](Intrinsic::ID ID) -> Value * {
+    if (E->getNumArgs() < 1)
+      return nullptr;
+    Value *Res = Builder.CreateCall(CGM.getIntrinsic(ID), {EmitI64Arg(0)});
+    llvm::Type *RetTy = ConvertType(E->getType());
+    if (RetTy->isVoidTy())
+      return Res;
+    if (RetTy->isPointerTy())
+      return Builder.CreateIntToPtr(Res, RetTy);
+    if (Res->getType() != RetTy)
+      return Builder.CreateZExtOrTrunc(Res, RetTy);
+    return Res;
+  };
+  auto EmitIntrinsic1I64Void = [&](Intrinsic::ID ID) -> Value * {
+    if (E->getNumArgs() < 1)
+      return nullptr;
+    return Builder.CreateCall(CGM.getIntrinsic(ID), {EmitI64Arg(0)});
+  };
+  auto EmitIntrinsic2I64Void = [&](Intrinsic::ID ID) -> Value * {
+    if (E->getNumArgs() < 2)
+      return nullptr;
+    return Builder.CreateCall(CGM.getIntrinsic(ID),
+                              {EmitI64Arg(0), EmitI64Arg(1)});
+  };
   auto EmitIntrinsic2I64 = [&](Intrinsic::ID ID) -> Value * {
     Value *X = EmitScalarExpr(E->getArg(0));
     Value *Y = EmitScalarExpr(E->getArg(1));
@@ -231,16 +263,108 @@ Value *CodeGenFunction::EmitIA64BuiltinExpr(unsigned BuiltinID,
   case IA64::BI__flushrs:
   case IA64::BI__builtin_ia64_flushrs:
     return EmitIntrinsic0(Intrinsic::ia64_flushrs);
+  case IA64::BI__loadrs:
+    return EmitIntrinsic0(Intrinsic::ia64_loadrs);
+  case IA64::BI__copy_br:
+    return Builder.CreateFence(llvm::AtomicOrdering::SequentiallyConsistent,
+                               llvm::SyncScope::SingleThread);
   case IA64::BI__yield:
     return EmitIntrinsic0(Intrinsic::ia64_yield);
 
   case IA64::BI__fc:
-  case IA64::BI__fci:
   case IA64::BI__builtin_ia64_fc:
     if (E->getNumArgs() < 1)
       return nullptr;
     return Builder.CreateCall(CGM.getIntrinsic(Intrinsic::ia64_fc),
                               {EmitPtrArg(0)});
+  case IA64::BI__fci:
+    if (E->getNumArgs() < 1)
+      return nullptr;
+    return Builder.CreateCall(CGM.getIntrinsic(Intrinsic::ia64_fci),
+                              {EmitPtrArg(0)});
+
+  case IA64::BI_ReleaseSpinLock: {
+    if (E->getNumArgs() < 1)
+      return nullptr;
+    Value *Ptr = EmitPtrArg(0);
+    llvm::StoreInst *SI = Builder.CreateAlignedStore(
+        llvm::ConstantInt::get(Int64Ty, 0), Ptr, CharUnits::fromQuantity(8));
+    SI->setAtomic(llvm::AtomicOrdering::Release);
+    return SI;
+  }
+
+  case IA64::BI__thash:
+    return EmitIntrinsic1I64Ret(Intrinsic::ia64_thash);
+  case IA64::BI__ttag:
+    return EmitIntrinsic1I64Ret(Intrinsic::ia64_ttag);
+  case IA64::BI__tpa:
+    return EmitIntrinsic1I64Ret(Intrinsic::ia64_tpa);
+  case IA64::BI__tak:
+    return EmitIntrinsic1I64Ret(Intrinsic::ia64_tak);
+  case IA64::BI__ptce:
+    return EmitIntrinsic1I64Void(Intrinsic::ia64_ptce);
+  case IA64::BI__ptcl:
+    return EmitIntrinsic2I64Void(Intrinsic::ia64_ptcl);
+  case IA64::BI__ptcg:
+    return EmitIntrinsic2I64Void(Intrinsic::ia64_ptcg);
+  case IA64::BI__ptcga:
+    return EmitIntrinsic2I64Void(Intrinsic::ia64_ptcga);
+  case IA64::BI__ptri:
+    return EmitIntrinsic2I64Void(Intrinsic::ia64_ptri);
+  case IA64::BI__ptrd:
+    return EmitIntrinsic2I64Void(Intrinsic::ia64_ptrd);
+  case IA64::BI__itcd:
+    return EmitIntrinsic1I64Void(Intrinsic::ia64_itcd);
+  case IA64::BI__itci:
+    return EmitIntrinsic1I64Void(Intrinsic::ia64_itci);
+  case IA64::BI__itrd:
+    return EmitIntrinsic2I64Void(Intrinsic::ia64_itrd);
+  case IA64::BI__itri:
+    return EmitIntrinsic2I64Void(Intrinsic::ia64_itri);
+
+  case IA64::BI_mul128:
+  case IA64::BI_umul128: {
+    bool IsSigned = (BuiltinID == IA64::BI_mul128);
+    llvm::Type *ResType = ConvertType(E->getType());
+    llvm::Type *Int128Ty = llvm::IntegerType::get(getLLVMContext(), 128);
+    Value *LHS = Builder.CreateIntCast(EmitScalarExpr(E->getArg(0)), Int128Ty,
+                                       IsSigned);
+    Value *RHS = Builder.CreateIntCast(EmitScalarExpr(E->getArg(1)), Int128Ty,
+                                       IsSigned);
+    Value *MulResult = IsSigned ? Builder.CreateNSWMul(LHS, RHS)
+                                : Builder.CreateNUWMul(LHS, RHS);
+    Value *HigherBits = IsSigned ? Builder.CreateAShr(MulResult, 64)
+                                 : Builder.CreateLShr(MulResult, 64);
+    HigherBits = Builder.CreateIntCast(HigherBits, ResType, IsSigned);
+    Address HighBitsAddress = EmitPointerWithAlignment(E->getArg(2));
+    Builder.CreateStore(HigherBits, HighBitsAddress);
+    return Builder.CreateIntCast(MulResult, ResType, IsSigned);
+  }
+
+  case IA64::BI_InterlockedCompare64Exchange128:
+  case IA64::BI_InterlockedCompare64Exchange128_acq:
+  case IA64::BI_InterlockedCompare64Exchange128_rel: {
+    Value *Dest = EmitPtrArg(0);
+    Value *ExchHi = EmitI64Arg(1);
+    Value *ExchLo = EmitI64Arg(2);
+    Value *Cmp = EmitI64Arg(3);
+    bool FullBarrier =
+        (BuiltinID == IA64::BI_InterlockedCompare64Exchange128);
+    Intrinsic::ID ID =
+        (BuiltinID == IA64::BI_InterlockedCompare64Exchange128_rel)
+            ? Intrinsic::ia64_cmp8xchg16_rel
+            : Intrinsic::ia64_cmp8xchg16_acq;
+    if (FullBarrier)
+      EmitIntrinsic0(Intrinsic::ia64_mf);
+    Value *Res =
+        Builder.CreateCall(CGM.getIntrinsic(ID), {Dest, ExchHi, ExchLo, Cmp});
+    if (FullBarrier)
+      EmitIntrinsic0(Intrinsic::ia64_mf);
+    llvm::Type *RetTy = ConvertType(E->getType());
+    if (Res->getType() != RetTy)
+      Res = Builder.CreateZExtOrTrunc(Res, RetTy);
+    return Res;
+  }
 
   case IA64::BI__lfetch:
   case IA64::BI__lfetchfault:
