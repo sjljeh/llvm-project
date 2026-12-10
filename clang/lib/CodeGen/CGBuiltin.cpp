@@ -77,30 +77,21 @@ static bool shouldEmitBuiltinAsIR(unsigned BuiltinID,
 
 static Value *EmitAlphaBuiltinExpr(CodeGenFunction &CGF, unsigned BuiltinID,
                                    const CallExpr *E) {
-  auto EmitVoidSideEffectAsm = [&](StringRef Asm, StringRef Constraints) {
-    llvm::FunctionType *FTy = llvm::FunctionType::get(CGF.VoidTy, false);
-    llvm::InlineAsm *IA =
-        llvm::InlineAsm::get(FTy, Asm, Constraints, /*hasSideEffects=*/true);
-    return CGF.Builder.CreateCall(IA);
+  auto EmitIntrinsic0 = [&](Intrinsic::ID ID) -> Value * {
+    return CGF.Builder.CreateCall(CGF.CGM.getIntrinsic(ID));
   };
-
-  auto EmitUnaryI64Asm = [&](StringRef Asm) -> Value * {
+  auto EmitIntrinsic1 = [&](Intrinsic::ID ID) -> Value * {
     Value *X = CGF.EmitScalarExpr(E->getArg(0));
-    llvm::FunctionType *FTy =
-        llvm::FunctionType::get(CGF.Int64Ty, {CGF.Int64Ty}, false);
-    llvm::InlineAsm *IA =
-        llvm::InlineAsm::get(FTy, Asm, "=r,r", /*hasSideEffects=*/false);
-    return CGF.Builder.CreateCall(IA, {X});
+    return CGF.Builder.CreateCall(CGF.CGM.getIntrinsic(ID), {X});
   };
-
-  auto EmitBinaryI64Asm = [&](StringRef Asm) -> Value * {
+  auto EmitIntrinsic2 = [&](Intrinsic::ID ID) -> Value * {
     Value *X = CGF.EmitScalarExpr(E->getArg(0));
     Value *Y = CGF.EmitScalarExpr(E->getArg(1));
-    llvm::FunctionType *FTy = llvm::FunctionType::get(
-        CGF.Int64Ty, {CGF.Int64Ty, CGF.Int64Ty}, false);
-    llvm::InlineAsm *IA =
-        llvm::InlineAsm::get(FTy, Asm, "=r,r,r", /*hasSideEffects=*/false);
-    return CGF.Builder.CreateCall(IA, {X, Y});
+    return CGF.Builder.CreateCall(CGF.CGM.getIntrinsic(ID), {X, Y});
+  };
+  auto EmitCallPalImm = [&](uint64_t Func) -> Value * {
+    Function *F = CGF.CGM.getIntrinsic(Intrinsic::alpha_callpal);
+    return CGF.Builder.CreateCall(F, {llvm::ConstantInt::get(CGF.Int64Ty, Func)});
   };
 
   using MSVCIntrin = CodeGenFunction::MSVCIntrin;
@@ -110,109 +101,96 @@ static Value *EmitAlphaBuiltinExpr(CodeGenFunction &CGF, unsigned BuiltinID,
 
   case Alpha::BI_rdteb:
   case Alpha::BI__pal_rdteb: {
+    Value *Raw = EmitIntrinsic0(Intrinsic::alpha_rdteb);
     llvm::Type *RetTy = CGF.ConvertType(E->getType());
-    llvm::FunctionType *FTy = llvm::FunctionType::get(RetTy, false);
-    llvm::InlineAsm *IA = llvm::InlineAsm::get(FTy, "call_pal 0xab", "={$0}",
-                                               /*hasSideEffects=*/true);
-    return CGF.Builder.CreateCall(IA);
+    if (RetTy->isPointerTy()) {
+      llvm::Type *IntPtrTy = CGF.CGM.getDataLayout().getIntPtrType(RetTy);
+      if (Raw->getType() != IntPtrTy)
+        Raw = CGF.Builder.CreateTrunc(Raw, IntPtrTy);
+      return CGF.Builder.CreateIntToPtr(Raw, RetTy);
+    }
+    return CGF.Builder.CreateZExtOrTrunc(Raw, RetTy);
   }
   case Alpha::BI__MB:
   case Alpha::BI__builtin_alpha_mb:
-    return EmitVoidSideEffectAsm("mb", "~{memory}");
+    return EmitIntrinsic0(Intrinsic::alpha_mb);
   case Alpha::BI__WMB:
   case Alpha::BI__builtin_alpha_wmb:
-    return EmitVoidSideEffectAsm("wmb", "~{memory}");
+    return EmitIntrinsic0(Intrinsic::alpha_wmb);
   case Alpha::BI__TRAPB:
   case Alpha::BI__builtin_alpha_trapb:
-    return EmitVoidSideEffectAsm("trapb", "~{memory}");
+    return EmitIntrinsic0(Intrinsic::alpha_trapb);
   case Alpha::BI__EXCB:
   case Alpha::BI__builtin_alpha_excb:
-    return EmitVoidSideEffectAsm("excb", "~{memory}");
+    return EmitIntrinsic0(Intrinsic::alpha_excb);
   case Alpha::BI__RPCC:
-  case Alpha::BI__builtin_alpha_rpcc: {
-    llvm::FunctionType *FTy = llvm::FunctionType::get(CGF.Int64Ty, false);
-    llvm::InlineAsm *IA =
-        llvm::InlineAsm::get(FTy, "rpcc $0", "=r", /*hasSideEffects=*/true);
-    return CGF.Builder.CreateCall(IA);
-  }
+  case Alpha::BI__builtin_alpha_rpcc:
+    return EmitIntrinsic0(Intrinsic::alpha_rpcc);
   case Alpha::BI__PAL_IMB:
   case Alpha::BI__pal_imb:
   case Alpha::BI__builtin_alpha_imb:
-    return EmitVoidSideEffectAsm("call_pal 0x86", "~{memory}");
+    return EmitCallPalImm(0x86);
   case Alpha::BI__PAL_BPT:
   case Alpha::BI__pal_bpt:
   case Alpha::BI__builtin_alpha_bpt:
-    return EmitVoidSideEffectAsm("call_pal 0x80", "~{memory}");
+    return EmitCallPalImm(0x80);
   case Alpha::BI__PAL_BUGCHK:
   case Alpha::BI__pal_bugchk:
   case Alpha::BI__builtin_alpha_bugchk:
-    return EmitVoidSideEffectAsm("call_pal 0x81", "~{memory}");
+    return EmitCallPalImm(0x81);
   case Alpha::BI__PAL_GENTRAP:
   case Alpha::BI__pal_gentrap:
   case Alpha::BI__builtin_alpha_gentrap: {
     Value *Code = CGF.EmitScalarExpr(E->getArg(0));
     if (Code->getType() != CGF.Int64Ty)
       Code = CGF.Builder.CreateSExt(Code, CGF.Int64Ty);
-    llvm::FunctionType *FTy =
-        llvm::FunctionType::get(CGF.VoidTy, {CGF.Int64Ty}, false);
-    llvm::InlineAsm *IA = llvm::InlineAsm::get(
-        FTy, "call_pal 0xaa", "{$16},~{memory}", /*hasSideEffects=*/true);
-    return CGF.Builder.CreateCall(IA, {Code});
+    Function *F = CGF.CGM.getIntrinsic(Intrinsic::alpha_gentrap);
+    return CGF.Builder.CreateCall(F, {Code});
   }
   case Alpha::BI__builtin_alpha_call_pal: {
     llvm::APSInt Val = E->getArg(0)->EvaluateKnownConstInt(CGF.getContext());
-    std::string Asm =
-        "call_pal 0x" + llvm::utohexstr(Val.getZExtValue(), /*LowerCase=*/true);
-    return EmitVoidSideEffectAsm(Asm, "~{memory}");
+    return EmitCallPalImm(Val.getZExtValue());
   }
   case Alpha::BI__builtin_alpha_umulh:
   case Alpha::BI__umulh:
-  case Alpha::BI__UMULH: {
-    Value *X = CGF.EmitScalarExpr(E->getArg(0));
-    Value *Y = CGF.EmitScalarExpr(E->getArg(1));
-    Function *F = CGF.CGM.getIntrinsic(Intrinsic::alpha_umulh);
-    return CGF.Builder.CreateCall(F, {X, Y});
-  }
+  case Alpha::BI__UMULH:
+    return EmitIntrinsic2(Intrinsic::alpha_umulh);
   case Alpha::BI__builtin_alpha_amask:
-    return EmitUnaryI64Asm("amask $1, $0");
-  case Alpha::BI__builtin_alpha_implver: {
-    llvm::FunctionType *FTy = llvm::FunctionType::get(CGF.Int64Ty, false);
-    llvm::InlineAsm *IA =
-        llvm::InlineAsm::get(FTy, "implver $0", "=r", /*hasSideEffects=*/false);
-    return CGF.Builder.CreateCall(IA);
-  }
+    return EmitIntrinsic1(Intrinsic::alpha_amask);
+  case Alpha::BI__builtin_alpha_implver:
+    return EmitIntrinsic0(Intrinsic::alpha_implver);
   case Alpha::BI__builtin_alpha_cmpbge:
-    return EmitBinaryI64Asm("cmpbge $1, $2, $0");
+    return EmitIntrinsic2(Intrinsic::alpha_cmpbge);
   case Alpha::BI__builtin_alpha_zap:
-    return EmitBinaryI64Asm("zap $1, $2, $0");
+    return EmitIntrinsic2(Intrinsic::alpha_zap);
   case Alpha::BI__builtin_alpha_zapnot:
-    return EmitBinaryI64Asm("zapnot $1, $2, $0");
+    return EmitIntrinsic2(Intrinsic::alpha_zapnot);
   case Alpha::BI__builtin_alpha_minub8:
-    return EmitBinaryI64Asm("minub8 $1, $2, $0");
+    return EmitIntrinsic2(Intrinsic::alpha_minub8);
   case Alpha::BI__builtin_alpha_minsb8:
-    return EmitBinaryI64Asm("minsb8 $1, $2, $0");
+    return EmitIntrinsic2(Intrinsic::alpha_minsb8);
   case Alpha::BI__builtin_alpha_minuw4:
-    return EmitBinaryI64Asm("minuw4 $1, $2, $0");
+    return EmitIntrinsic2(Intrinsic::alpha_minuw4);
   case Alpha::BI__builtin_alpha_minsw4:
-    return EmitBinaryI64Asm("minsw4 $1, $2, $0");
+    return EmitIntrinsic2(Intrinsic::alpha_minsw4);
   case Alpha::BI__builtin_alpha_maxub8:
-    return EmitBinaryI64Asm("maxub8 $1, $2, $0");
+    return EmitIntrinsic2(Intrinsic::alpha_maxub8);
   case Alpha::BI__builtin_alpha_maxsb8:
-    return EmitBinaryI64Asm("maxsb8 $1, $2, $0");
+    return EmitIntrinsic2(Intrinsic::alpha_maxsb8);
   case Alpha::BI__builtin_alpha_maxuw4:
-    return EmitBinaryI64Asm("maxuw4 $1, $2, $0");
+    return EmitIntrinsic2(Intrinsic::alpha_maxuw4);
   case Alpha::BI__builtin_alpha_maxsw4:
-    return EmitBinaryI64Asm("maxsw4 $1, $2, $0");
+    return EmitIntrinsic2(Intrinsic::alpha_maxsw4);
   case Alpha::BI__builtin_alpha_perr:
-    return EmitBinaryI64Asm("perr $1, $2, $0");
+    return EmitIntrinsic2(Intrinsic::alpha_perr);
   case Alpha::BI__builtin_alpha_pklb:
-    return EmitUnaryI64Asm("pklb $1, $0");
+    return EmitIntrinsic1(Intrinsic::alpha_pklb);
   case Alpha::BI__builtin_alpha_pkwb:
-    return EmitUnaryI64Asm("pkwb $1, $0");
+    return EmitIntrinsic1(Intrinsic::alpha_pkwb);
   case Alpha::BI__builtin_alpha_unpkbl:
-    return EmitUnaryI64Asm("unpkbl $1, $0");
+    return EmitIntrinsic1(Intrinsic::alpha_unpkbl);
   case Alpha::BI__builtin_alpha_unpkbw:
-    return EmitUnaryI64Asm("unpkbw $1, $0");
+    return EmitIntrinsic1(Intrinsic::alpha_unpkbw);
   case Alpha::BI_InterlockedAdd:
   case Alpha::BI_InterlockedAdd64:
     return CGF.EmitMSVCBuiltinExpr(MSVCIntrin::_InterlockedAdd, E);

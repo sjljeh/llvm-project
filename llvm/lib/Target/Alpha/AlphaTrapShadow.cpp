@@ -117,7 +117,7 @@ bool AlphaTrapShadow::runOnMachineFunction(MachineFunction &MF) {
                          MI.getFlag(MachineInstr::FrameDestroy) ||
                          Opc == Alpha::MB || Opc == Alpha::WMB ||
                          Opc == Alpha::CALL_PAL || Opc == Alpha::RDUNIQUE ||
-                         Opc == Alpha::RDTEB;
+                         Opc == Alpha::RDTEB || Opc == Alpha::GENTRAP;
 
         if (!MustClose) {
           for (const MachineOperand &MO : MI.operands()) {

@@ -879,11 +879,13 @@ def LDQ_L : MForm<0x2B, 1, "ldq_l $RA,$DISP($RB)", [], s_ild>;
 def LDL_L : MForm<0x2A, 1, "ldl_l $RA,$DISP($RB)", [], s_ild>;
 }
 
+let hasSideEffects = 1 in
 def RPCC : MfcForm<0x18, 0xC000, "rpcc $RA", s_rpcc>; //Read process cycle counter
-def AMASK : OForm2<0x11, 0x61, "amask $RB,$RC", [], s_imisc>;
+def AMASK : OForm2<0x11, 0x61, "amask $RB,$RC", [(set GPRC:$RC, (int_alpha_amask GPRC:$RB))], s_imisc>;
 def IMPLVER : InstAlpha<0x11, "implver $RC", s_imisc> {
   let OutOperandList = (outs GPRC:$RC);
   let InOperandList = (ins);
+  let Pattern = [(set GPRC:$RC, (int_alpha_implver))];
   bits<5> Rc;
   let Inst{25-21} = 31;
   let Inst{20-13} = 1;
@@ -891,8 +893,9 @@ def IMPLVER : InstAlpha<0x11, "implver $RC", s_imisc> {
   let Inst{11-5} = 0x6C;
   let Inst{4-0} = Rc;
 }
+let hasSideEffects = 1 in
 def CALL_PAL : PALForm<0x00, (ins u64imm:$FUNCTION), "call_pal $FUNCTION", s_imisc>;
-let isCodeGenOnly = 1, OutOperandList = (outs R0RC:$RA), InOperandList = (ins) in {
+let isCodeGenOnly = 1, hasSideEffects = 1, OutOperandList = (outs R0RC:$RA), InOperandList = (ins) in {
   def RDUNIQUE : InstAlpha<0x00, "call_pal 0x9e", s_imisc> {
     let Pattern = [(set R0RC:$RA, (Alpha_rdunique))];
     let Inst{25-0} = 0x9e;
@@ -902,12 +905,33 @@ let isCodeGenOnly = 1, OutOperandList = (outs R0RC:$RA), InOperandList = (ins) i
     let Inst{25-0} = 0xab;
   }
 }
+let isCodeGenOnly = 1, hasSideEffects = 1, OutOperandList = (outs), InOperandList = (ins R16RC:$CODE) in {
+  def GENTRAP : InstAlpha<0x00, "call_pal 0xaa", s_imisc> {
+    let Pattern = [(int_alpha_gentrap R16RC:$CODE)];
+    let Inst{25-0} = 0xaa;
+  }
+}
 let hasSideEffects = 1 in {
 def TRAPB : MfcPForm<0x18, 0x0000, "trapb", s_nop>;     //Trap barrier
 def EXCB  : MfcPForm<0x18, 0x0400, "excb",  s_nop>;     //Exception barrier
 def MB    : MfcPForm<0x18, 0x4000, "mb",    s_barrier>; //Memory barrier
 def WMB   : MfcPForm<0x18, 0x4400, "wmb",   s_barrier>; //Write memory barrier
 }
+
+// First-class LLVM intrinsic selection patterns for Alpha system/ALU builtins.
+def : Pat<(int_alpha_rdteb), (RDTEB)>;
+def : Pat<(int_alpha_mb), (MB)>;
+def : Pat<(int_alpha_wmb), (WMB)>;
+def : Pat<(int_alpha_trapb), (TRAPB)>;
+def : Pat<(int_alpha_excb), (EXCB)>;
+def : Pat<(int_alpha_rpcc), (RPCC)>;
+def : Pat<(int_alpha_callpal timm:$FUNC), (CALL_PAL timm:$FUNC)>;
+def : Pat<(int_alpha_cmpbge GPRC:$RA, GPRC:$RB), (CMPBGE GPRC:$RA, GPRC:$RB)>;
+def : Pat<(int_alpha_cmpbge GPRC:$RA, immUExt8:$L), (CMPBGEi GPRC:$RA, immUExt8:$L)>;
+def : Pat<(int_alpha_zap GPRC:$RA, GPRC:$RB), (ZAPr GPRC:$RA, GPRC:$RB)>;
+def : Pat<(int_alpha_zap GPRC:$RA, immUExt8:$L), (ZAPi GPRC:$RA, immUExt8:$L)>;
+def : Pat<(int_alpha_zapnot GPRC:$RA, GPRC:$RB), (ZAPNOTr GPRC:$RA, GPRC:$RB)>;
+def : Pat<(int_alpha_zapnot GPRC:$RA, immUExt8:$L), (ZAPNOTi GPRC:$RA, immUExt8:$L)>;
 
 // Hardware cache prefetch & write-hint instructions (Alpha ARM 4.2 / 4.11).
 let OutOperandList = (outs), InOperandList = (ins s64imm:$DISP, GPRC:$RB),
@@ -1506,6 +1530,29 @@ let Predicates = [HasMAX] in {
   def : Pat<(v4i16 (umax V64RC:$RA, V64RC:$RB)),
             (COPY_TO_REGCLASS (MAXUW4 (COPY_TO_REGCLASS V64RC:$RA, GPRC),
                                       (COPY_TO_REGCLASS V64RC:$RB, GPRC)), V64RC)>;
+
+  // First-class MVI intrinsic selection patterns (reg-reg and reg-imm8).
+  def : Pat<(int_alpha_perr   GPRC:$RA, GPRC:$RB), (PERR   GPRC:$RA, GPRC:$RB)>;
+  def : Pat<(int_alpha_unpkbw GPRC:$RB),           (UNPKBW GPRC:$RB)>;
+  def : Pat<(int_alpha_unpkbl GPRC:$RB),           (UNPKBL GPRC:$RB)>;
+  def : Pat<(int_alpha_pkwb   GPRC:$RB),           (PKWB   GPRC:$RB)>;
+  def : Pat<(int_alpha_pklb   GPRC:$RB),           (PKLB   GPRC:$RB)>;
+  def : Pat<(int_alpha_minsb8 GPRC:$RA, GPRC:$RB), (MINSB8 GPRC:$RA, GPRC:$RB)>;
+  def : Pat<(int_alpha_minsb8 GPRC:$RA, immUExt8:$L), (MINSB8i GPRC:$RA, immUExt8:$L)>;
+  def : Pat<(int_alpha_minsw4 GPRC:$RA, GPRC:$RB), (MINSW4 GPRC:$RA, GPRC:$RB)>;
+  def : Pat<(int_alpha_minsw4 GPRC:$RA, immUExt8:$L), (MINSW4i GPRC:$RA, immUExt8:$L)>;
+  def : Pat<(int_alpha_minub8 GPRC:$RA, GPRC:$RB), (MINUB8 GPRC:$RA, GPRC:$RB)>;
+  def : Pat<(int_alpha_minub8 GPRC:$RA, immUExt8:$L), (MINUB8i GPRC:$RA, immUExt8:$L)>;
+  def : Pat<(int_alpha_minuw4 GPRC:$RA, GPRC:$RB), (MINUW4 GPRC:$RA, GPRC:$RB)>;
+  def : Pat<(int_alpha_minuw4 GPRC:$RA, immUExt8:$L), (MINUW4i GPRC:$RA, immUExt8:$L)>;
+  def : Pat<(int_alpha_maxub8 GPRC:$RA, GPRC:$RB), (MAXUB8 GPRC:$RA, GPRC:$RB)>;
+  def : Pat<(int_alpha_maxub8 GPRC:$RA, immUExt8:$L), (MAXUB8i GPRC:$RA, immUExt8:$L)>;
+  def : Pat<(int_alpha_maxuw4 GPRC:$RA, GPRC:$RB), (MAXUW4 GPRC:$RA, GPRC:$RB)>;
+  def : Pat<(int_alpha_maxuw4 GPRC:$RA, immUExt8:$L), (MAXUW4i GPRC:$RA, immUExt8:$L)>;
+  def : Pat<(int_alpha_maxsb8 GPRC:$RA, GPRC:$RB), (MAXSB8 GPRC:$RA, GPRC:$RB)>;
+  def : Pat<(int_alpha_maxsb8 GPRC:$RA, immUExt8:$L), (MAXSB8i GPRC:$RA, immUExt8:$L)>;
+  def : Pat<(int_alpha_maxsw4 GPRC:$RA, GPRC:$RB), (MAXSW4 GPRC:$RA, GPRC:$RB)>;
+  def : Pat<(int_alpha_maxsw4 GPRC:$RA, immUExt8:$L), (MAXSW4i GPRC:$RA, immUExt8:$L)>;
 }
 
 // 64-bit packed integer vector bitcasts & memory access via V64RC <-> GPRC.

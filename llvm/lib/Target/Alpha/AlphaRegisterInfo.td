@@ -110,7 +110,8 @@ def F31 : FPR<31, "$f31">, DwarfRegNum<[63]>;
   // $28 is undefined after any and all calls
 
 /// Register classes
-def R0RC : RegisterClass<"Alpha", [i64], 64, (add R0)>;
+def R0RC  : RegisterClass<"Alpha", [i64], 64, (add R0)>;
+def R16RC : RegisterClass<"Alpha", [i64], 64, (add R16)>;
 
 def GPRC : RegisterClass<"Alpha", [i64], 64, (add
      // Volatile
