@@ -1,6 +1,9 @@
 ; RUN: llc -mtriple=alpha-unknown-linux-gnu -mcpu=ev4 -O2 -verify-machineinstrs < %s | FileCheck %s --check-prefix=EV4
+; RUN: llc -enable-new-pm -mtriple=alpha-unknown-linux-gnu -mcpu=ev4 -O2 -verify-machineinstrs < %s | FileCheck %s --check-prefix=EV4
 ; RUN: llc -mtriple=alpha-unknown-linux-gnu -mcpu=ev5 -O2 -verify-machineinstrs < %s | FileCheck %s --check-prefix=EV4
+; RUN: llc -enable-new-pm -mtriple=alpha-unknown-linux-gnu -mcpu=ev5 -O2 -verify-machineinstrs < %s | FileCheck %s --check-prefix=EV4
 ; RUN: llc -mtriple=alpha-unknown-linux-gnu -mcpu=ev6 -O2 -verify-machineinstrs < %s | FileCheck %s --check-prefix=EV6
+; RUN: llc -enable-new-pm -mtriple=alpha-unknown-linux-gnu -mcpu=ev6 -O2 -verify-machineinstrs < %s | FileCheck %s --check-prefix=EV6
 
 ; Two independent trapping IEEE FP operations writing distinct registers
 ; coalesce under a single trapb on pre-EV6 CPUs (Alpha ARM 4.7.7.3).

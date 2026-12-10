@@ -25,12 +25,13 @@
 //
 //===----------------------------------------------------------------------===//
 
-#define DEBUG_TYPE "alpha-nops"
+#define DEBUG_TYPE "alpha-llrp"
 #include "Alpha.h"
 #include "AlphaSubtarget.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/CodeGen/MachinePassManager.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Target/TargetMachine.h"
@@ -106,13 +107,7 @@ static bool storeCoversLoad(ByteRange St, ByteRange Ld) {
   return St.Start <= Ld.Start && Ld.End <= St.End;
 }
 
-struct AlphaLLRPPass : public MachineFunctionPass {
-  static char ID;
-  AlphaLLRPPass() : MachineFunctionPass(ID) {}
-
-  StringRef getPassName() const override { return "Alpha NOP inserter"; }
-
-  bool runOnMachineFunction(MachineFunction &F) override {
+static bool runAlphaLLRP(MachineFunction &F) {
     const AlphaSubtarget &STI = F.getSubtarget<AlphaSubtarget>();
     bool IsEV6Replay = STI.hasEV6ReplayTrap();
     bool IsEV5LAS = STI.hasEV5LASTrap();
@@ -334,10 +329,38 @@ struct AlphaLLRPPass : public MachineFunctionPass {
         }
       }
     }
-    return Changed;
+  return Changed;
+}
+
+class AlphaLLRPLegacy : public MachineFunctionPass {
+public:
+  static char ID;
+  AlphaLLRPLegacy() : MachineFunctionPass(ID) {
+    initializeAlphaLLRPLegacyPass(*PassRegistry::getPassRegistry());
+  }
+
+  StringRef getPassName() const override { return "Alpha NOP inserter"; }
+
+  void getAnalysisUsage(AnalysisUsage &AU) const override {
+    AU.setPreservesCFG();
+    MachineFunctionPass::getAnalysisUsage(AU);
+  }
+
+  bool runOnMachineFunction(MachineFunction &MF) override {
+    return runAlphaLLRP(MF);
   }
 };
-char AlphaLLRPPass::ID = 0;
 } // end of anonymous namespace
 
-FunctionPass *llvm::createAlphaLLRPPass() { return new AlphaLLRPPass(); }
+char AlphaLLRPLegacy::ID = 0;
+
+INITIALIZE_PASS(AlphaLLRPLegacy, DEBUG_TYPE, "Alpha NOP inserter", false, false)
+
+FunctionPass *llvm::createAlphaLLRPPass() { return new AlphaLLRPLegacy(); }
+
+PreservedAnalyses AlphaLLRPPass::run(MachineFunction &MF,
+                                     MachineFunctionAnalysisManager &MFAM) {
+  if (!runAlphaLLRP(MF))
+    return PreservedAnalyses::all();
+  return getMachineFunctionPassPreservedAnalyses().preserveSet<CFGAnalyses>();
+}
