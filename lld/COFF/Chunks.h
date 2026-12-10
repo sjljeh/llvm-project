@@ -272,6 +272,7 @@ public:
   size_t getSize() const { return header->SizeOfRawData; }
   ArrayRef<uint8_t> getContents() const;
   int64_t getAlphaBranchAddend(const coff_relocation &rel) const;
+  int64_t getMipsJmpAddrAddend(const coff_relocation &rel) const;
   int64_t getPPCBranchAddend(const coff_relocation &rel) const;
   void writeTo(uint8_t *buf) const;
   MachineTypes getMachine() const;
@@ -876,6 +877,29 @@ private:
   int64_t addend;
 };
 
+// A 32-bit MIPS range-extension thunk for JMPADDR relocations that cross a
+// 256 MB segment boundary. Loads the full 32-bit target VA into $at ($1) and
+// jumps through it.
+class RangeExtensionThunkMIPS : public NonSectionCodeChunk {
+public:
+  RangeExtensionThunkMIPS(COFFLinkerContext &ctx, Defined *target,
+                          int64_t addend)
+      : ctx(ctx), target(target), addend(addend) {
+    setAlignment(4);
+  }
+  size_t getSize() const override;
+  void getBaserels(std::vector<Baserel> *res) override;
+  void writeTo(uint8_t *buf) const override;
+  MachineTypes getMachine() const override {
+    return llvm::COFF::IMAGE_FILE_MACHINE_R4000;
+  }
+
+private:
+  COFFLinkerContext &ctx;
+  Defined *target;
+  int64_t addend;
+};
+
 // A position-independent PowerPC range extension thunk. It preserves the
 // caller's link register and TOC pointer and tail-branches through CTR.
 class RangeExtensionThunkPPC : public NonSectionCodeChunk {
@@ -991,8 +1015,8 @@ private:
 
 class Baserel {
 public:
-  Baserel(uint32_t v, uint8_t ty, uint16_t extra = 0)
-      : rva(v), type(ty), extra(extra) {}
+  Baserel(uint32_t v, uint8_t ty, uint16_t extra = 0, uint16_t extra2 = 0)
+      : rva(v), type(ty), extra(extra), extra2(extra2) {}
   explicit Baserel(uint32_t v, llvm::COFF::MachineTypes machine)
       : Baserel(v, getDefaultType(machine)) {}
   static uint8_t getDefaultType(llvm::COFF::MachineTypes machine);
@@ -1000,6 +1024,7 @@ public:
   uint32_t rva;
   uint8_t type;
   uint16_t extra;
+  uint16_t extra2;
 };
 
 // This is a placeholder Chunk, to allow attaching a DefinedSynthetic to a

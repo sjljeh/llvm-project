@@ -1102,6 +1102,538 @@ public:
   Chunk *unwind;
 };
 
+// Windows NT Alpha (32-bit TASO and 64-bit) delay-load thunk.
+// Loads the address of the IAT slot into $28 (at) and branches to the shared
+// tail-merge stub.
+class ThunkChunkAlpha : public NonSectionCodeChunk {
+public:
+  ThunkChunkAlpha(COFFLinkerContext &ctx, Defined *i, Chunk *tm,
+                  MachineTypes machine)
+      : imp(i), tailMerge(tm), ctx(ctx), machine(machine) {
+    setAlignment(machine == IMAGE_FILE_MACHINE_ALPHA64 ? 8 : 4);
+  }
+  size_t getSize() const override {
+    return machine == IMAGE_FILE_MACHINE_ALPHA64 ? 24 : 16;
+  }
+  MachineTypes getMachine() const override { return machine; }
+
+  void writeTo(uint8_t *buf) const override {
+    uint64_t va = imp->getRVA() + ctx.config.imageBase;
+    int64_t disp =
+        (int64_t(tailMerge->getRVA()) - int64_t(rva + 8) - 4) >> 2;
+    if (!isInt<21>(disp))
+      error("Alpha delay-load tail merge is out of branch range");
+    uint32_t brInst = 0xc3e00000 | (uint32_t(disp) & 0x1fffff); // br $31, tm
+    if (machine == IMAGE_FILE_MACHINE_ALPHA64) {
+      write32le(buf + 0, 0xc3800000);  // br   $28, .+4
+      write32le(buf + 4, 0xa79c000c);  // ldq  $28, 12($28)
+      write32le(buf + 8, brInst);      // br   $31, tailMerge
+      write32le(buf + 12, 0x2ffe0000); // unop
+      write64le(buf + 16, va);
+      return;
+    }
+    uint32_t va32 = static_cast<uint32_t>(va);
+    write32le(buf + 0,
+              0x279f0000 | (((va32 + 0x8000) >> 16) & 0xffff)); // ldah $28,hi($31)
+    write32le(buf + 4, 0x239c0000 | (va32 & 0xffff));           // lda  $28,lo($28)
+    write32le(buf + 8, brInst);                                 // br   $31,tm
+    write32le(buf + 12, 0x2ffe0000);                            // unop
+  }
+
+  void getBaserels(std::vector<Baserel> *res) override {
+    uint64_t va = imp->getRVA() + ctx.config.imageBase;
+    if (machine == IMAGE_FILE_MACHINE_ALPHA64) {
+      res->emplace_back(rva + 16, IMAGE_REL_BASED_DIR64);
+      return;
+    }
+    uint32_t va32 = static_cast<uint32_t>(va);
+    res->emplace_back(rva + 0, IMAGE_REL_BASED_HIGHADJ, va32 & 0xffff);
+    res->emplace_back(rva + 4, IMAGE_REL_BASED_LOW);
+  }
+
+  Defined *imp = nullptr;
+  Chunk *tailMerge = nullptr;
+  COFFLinkerContext &ctx;
+  MachineTypes machine;
+};
+
+// Calls __delayLoadHelper2(descriptor = $16, IAT slot = $17), preserving the
+// argument registers $16-$21 and $f16-$f21 and return address $26, then
+// tail-jumps through $27 to the resolved target returned in $0.
+class TailMergeChunkAlpha : public NonSectionCodeChunk {
+public:
+  static constexpr uint32_t frameSize = 112; // 16-byte aligned
+  static constexpr uint32_t gprSave = 8;
+  static constexpr uint32_t fprSave = 56;
+  static constexpr uint32_t prologSize = 8;
+  static constexpr uint32_t descOffset = 15 * 4;
+  static constexpr uint32_t helperOffset = 17 * 4;
+  static constexpr uint32_t epilogStart = 33 * 4;
+  static constexpr uint32_t codeSize = 36 * 4;
+  static constexpr uint32_t totalSize64 = codeSize + 16;
+
+  TailMergeChunkAlpha(COFFLinkerContext &ctx, Chunk *d, Defined *h,
+                      MachineTypes machine)
+      : desc(d), helper(h), ctx(ctx), machine(machine) {
+    setAlignment(machine == IMAGE_FILE_MACHINE_ALPHA64 ? 8 : 4);
+  }
+  MachineTypes getMachine() const override { return machine; }
+  size_t getSize() const override {
+    return machine == IMAGE_FILE_MACHINE_ALPHA64 ? totalSize64 : codeSize;
+  }
+
+  void writeTo(uint8_t *buf) const override {
+    std::vector<uint32_t> code;
+    code.reserve(36);
+    // Prologue: allocate frame and save $26 (ra) at 0($30) = CFA - 112.
+    code.push_back((0x08u << 26) | (30u << 21) | (30u << 16) |
+                   (static_cast<uint32_t>(-int32_t(frameSize)) & 0xffff)); // lda $30,-112($30)
+    code.push_back((0x2du << 26) | (26u << 21) | (30u << 16));             // stq $26,0($30)
+    for (uint32_t r = 16; r <= 21; ++r)
+      code.push_back((0x2du << 26) | (r << 21) | (30u << 16) |
+                     (gprSave + (r - 16) * 8));                            // stq $r,off($30)
+    for (uint32_t f = 16; f <= 21; ++f)
+      code.push_back((0x27u << 26) | (f << 21) | (30u << 16) |
+                     (fprSave + (f - 16) * 8));                            // stt $f,off($30)
+    code.push_back(0x47fc0411);                                            // bis $31,$28,$17
+    uint64_t descVA = desc->getRVA() + ctx.config.imageBase;
+    uint64_t helperVA = helper ? helper->getRVA() + ctx.config.imageBase : 0;
+    if (machine == IMAGE_FILE_MACHINE_ALPHA64) {
+      // [15] br $27, .+4 sets $27 = PC + 4 (offset 16*4 = 64).
+      // Literal slots lie at codeSize (144) and codeSize + 8 (152).
+      uint32_t descDisp = codeSize - 16 * 4;
+      uint32_t helperDisp = codeSize + 8 - 16 * 4;
+      code.push_back(0xc3600000);                                          // br  $27,.+4
+      code.push_back((0x29u << 26) | (16u << 21) | (27u << 16) | descDisp); // ldq $16,80($27)
+      code.push_back((0x29u << 26) | (27u << 21) | (27u << 16) | helperDisp); // ldq $27,88($27)
+      code.push_back(0x6b5b4000);                                          // jsr $26,($27),0
+      code.push_back(0x2ffe0000);                                          // unop
+    } else {
+      uint32_t d32 = static_cast<uint32_t>(descVA);
+      uint32_t h32 = static_cast<uint32_t>(helperVA);
+      code.push_back(0x261f0000 | (((d32 + 0x8000) >> 16) & 0xffff));      // ldah $16,hi($31)
+      code.push_back(0x22100000 | (d32 & 0xffff));                         // lda  $16,lo($16)
+      code.push_back(0x277f0000 | (((h32 + 0x8000) >> 16) & 0xffff));      // ldah $27,hi($31)
+      code.push_back(0x237b0000 | (h32 & 0xffff));                         // lda  $27,lo($27)
+      code.push_back(0x6b5b4000);                                          // jsr  $26,($27),0
+    }
+    code.push_back(0x47e0041b);                                            // bis $31,$0,$27
+    for (uint32_t r = 16; r <= 21; ++r)
+      code.push_back((0x29u << 26) | (r << 21) | (30u << 16) |
+                     (gprSave + (r - 16) * 8));                            // ldq $r,off($30)
+    for (uint32_t f = 16; f <= 21; ++f)
+      code.push_back((0x23u << 26) | (f << 21) | (30u << 16) |
+                     (fprSave + (f - 16) * 8));                            // ldt $f,off($30)
+    // Epilogue (starts at epilogStart = 33 * 4):
+    code.push_back((0x29u << 26) | (26u << 21) | (30u << 16));             // ldq $26,0($30)
+    code.push_back((0x08u << 26) | (30u << 21) | (30u << 16) | frameSize); // lda $30,112($30)
+    code.push_back(0x6bfb0000);                                            // jmp $31,($27),0
+    assert(code.size() * 4 == codeSize);
+    for (size_t i = 0; i != code.size(); ++i)
+      write32le(buf + i * 4, code[i]);
+    if (machine == IMAGE_FILE_MACHINE_ALPHA64) {
+      write64le(buf + codeSize, descVA);
+      write64le(buf + codeSize + 8, helperVA);
+    }
+  }
+
+  void getBaserels(std::vector<Baserel> *res) override {
+    if (machine == IMAGE_FILE_MACHINE_ALPHA64) {
+      res->emplace_back(rva + codeSize, IMAGE_REL_BASED_DIR64);
+      if (helper)
+        res->emplace_back(rva + codeSize + 8, IMAGE_REL_BASED_DIR64);
+      return;
+    }
+    uint32_t d32 = static_cast<uint32_t>(desc->getRVA() + ctx.config.imageBase);
+    res->emplace_back(rva + descOffset, IMAGE_REL_BASED_HIGHADJ, d32 & 0xffff);
+    res->emplace_back(rva + descOffset + 4, IMAGE_REL_BASED_LOW);
+    if (helper) {
+      uint32_t h32 =
+          static_cast<uint32_t>(helper->getRVA() + ctx.config.imageBase);
+      res->emplace_back(rva + helperOffset, IMAGE_REL_BASED_HIGHADJ,
+                        h32 & 0xffff);
+      res->emplace_back(rva + helperOffset + 4, IMAGE_REL_BASED_LOW);
+    }
+  }
+
+  Chunk *desc = nullptr;
+  Defined *helper = nullptr;
+  COFFLinkerContext &ctx;
+  MachineTypes machine;
+};
+
+// Legacy NT 4.0 Alpha32 (20-byte) and Alpha64 (40-byte) RUNTIME_FUNCTION entry
+// for TailMergeChunkAlpha.
+class TailMergePDataChunkAlpha : public NonSectionChunk {
+public:
+  TailMergePDataChunkAlpha(COFFLinkerContext &ctx, Chunk *tm,
+                           MachineTypes machine)
+      : ctx(ctx), tm(tm), machine(machine) {
+    setAlignment(machine == IMAGE_FILE_MACHINE_ALPHA64 ? 8 : 4);
+  }
+  size_t getSize() const override {
+    return machine == IMAGE_FILE_MACHINE_ALPHA64 ? 40 : 20;
+  }
+  MachineTypes getMachine() const override { return machine; }
+
+  std::optional<uint64_t>
+  getAbsolutePdataBegin(uint64_t imageBase) const override {
+    return tm->getRVA() + imageBase;
+  }
+
+  void writeTo(uint8_t *buf) const override {
+    uint64_t begin = tm->getRVA() + ctx.config.imageBase;
+    if (machine == IMAGE_FILE_MACHINE_ALPHA64) {
+      write64le(buf + 0, begin);
+      write64le(buf + 8, begin + TailMergeChunkAlpha::codeSize);
+      write64le(buf + 16, 0);
+      write64le(buf + 24, 0);
+      write64le(buf + 32, begin + TailMergeChunkAlpha::prologSize);
+      return;
+    }
+    uint32_t begin32 = static_cast<uint32_t>(begin);
+    write32le(buf + 0, begin32);
+    write32le(buf + 4, begin32 + TailMergeChunkAlpha::codeSize);
+    write32le(buf + 8, 0);
+    write32le(buf + 12, 0);
+    write32le(buf + 16, begin32 + TailMergeChunkAlpha::prologSize);
+  }
+
+  void getBaserels(std::vector<Baserel> *res) override {
+    if (machine == IMAGE_FILE_MACHINE_ALPHA64) {
+      res->emplace_back(rva + 0, IMAGE_REL_BASED_DIR64);
+      res->emplace_back(rva + 8, IMAGE_REL_BASED_DIR64);
+      res->emplace_back(rva + 32, IMAGE_REL_BASED_DIR64);
+      return;
+    }
+    res->emplace_back(rva + 0, IMAGE_REL_BASED_HIGHLOW);
+    res->emplace_back(rva + 4, IMAGE_REL_BASED_HIGHLOW);
+    res->emplace_back(rva + 16, IMAGE_REL_BASED_HIGHLOW);
+  }
+
+  COFFLinkerContext &ctx;
+  Chunk *tm;
+  MachineTypes machine;
+};
+
+// NTUW .xdata record describing TailMergeChunkAlpha.
+class TailMergeUnwindInfoAlphaNTUW : public NonSectionChunk {
+public:
+  explicit TailMergeUnwindInfoAlphaNTUW(MachineTypes machine)
+      : machine(machine) {
+    setAlignment(4);
+  }
+  static constexpr uint32_t prologSlots = 2;
+  static constexpr uint32_t epilogSlots = 2;
+  static constexpr uint32_t recordSize =
+      NTRISCWinEH::UnwindHeaderSize +
+      prologSlots * NTRISCWinEH::UnwindCodeSize +
+      NTRISCWinEH::EpilogScopeSize +
+      epilogSlots * NTRISCWinEH::UnwindCodeSize;
+
+  size_t getSize() const override { return recordSize; }
+  MachineTypes getMachine() const override { return machine; }
+
+  void writeTo(uint8_t *buf) const override {
+    using namespace NTRISCWinEH;
+    auto encodeSmall = [](unsigned op, unsigned reg, int32_t imm) -> uint32_t {
+      return (op & OpcodeMask) | ((reg & RegisterMask) << RegisterShift) |
+             ((uint32_t(imm) & OperandMask) << OperandShift);
+    };
+    memset(buf, 0, recordSize);
+    write32le(buf + 0, UnwindMagic);
+    write16le(buf + 4, UnwindHeaderSize);
+    write32le(buf + 8, recordSize);
+    write32le(buf + 12, 0);
+    write32le(buf + 16, TailMergeChunkAlpha::prologSize);
+    write32le(buf + 20, 0);
+    write16le(buf + 24, prologSlots);
+    write16le(buf + 26, 1); // EpilogScopeCount
+    write16le(buf + 28, epilogSlots);
+    write16le(buf + 30, STATE_Integer);
+    write32le(buf + 32, TailMergeChunkAlpha::codeSize);
+
+    uint8_t *p = buf + UnwindHeaderSize;
+    // Prologue: lda $30, -112($30) (off 4); stq $26, 0($30) == CFA - 112 (off 8)
+    write32le(p + 0, 4);
+    write32le(p + 4,
+              encodeSmall(UOP_SetCFA, 30, TailMergeChunkAlpha::frameSize));
+    write32le(p + 8, 8);
+    write32le(p + 12, encodeSmall(UOP_SaveGPR, 26,
+                                  -int32_t(TailMergeChunkAlpha::frameSize)));
+    p += prologSlots * UnwindCodeSize;
+
+    // Epilog scope: [epilogStart, codeSize), firstSlot=0, slots=2
+    write32le(p + 0, TailMergeChunkAlpha::epilogStart);
+    write32le(p + 4, TailMergeChunkAlpha::codeSize);
+    write16le(p + 8, 0);
+    write16le(p + 10, epilogSlots);
+    write32le(p + 12, 0);
+    p += EpilogScopeSize;
+
+    // Epilogue: ldq $26, 0($30) (rel off 4); lda $30, 112($30) (rel off 8); jmp
+    write32le(p + 0, 4);
+    write32le(p + 4, encodeSmall(UOP_SameGPR, 26, 0));
+    write32le(p + 8, 8);
+    write32le(p + 12, encodeSmall(UOP_SetCFA, 30, 0));
+  }
+
+  MachineTypes machine;
+};
+
+class TailMergePDataChunkAlphaNTUW : public NonSectionChunk {
+public:
+  TailMergePDataChunkAlphaNTUW(Chunk *tm, Chunk *unwind, MachineTypes machine)
+      : tm(tm), unwind(unwind), machine(machine) {
+    setAlignment(4);
+  }
+  size_t getSize() const override { return 2 * sizeof(uint32_t); }
+  MachineTypes getMachine() const override { return machine; }
+  void writeTo(uint8_t *buf) const override {
+    write32le(buf + 0, tm->getRVA());
+    write32le(buf + 4, unwind->getRVA());
+  }
+
+  Chunk *tm;
+  Chunk *unwind;
+  MachineTypes machine;
+};
+
+// Windows NT MIPS delay-load thunk.
+// Loads the address of the IAT slot into $t0 ($8) and jumps to the shared
+// tail-merge stub.
+class ThunkChunkMIPS : public NonSectionCodeChunk {
+public:
+  ThunkChunkMIPS(COFFLinkerContext &ctx, Defined *i, Chunk *tm)
+      : imp(i), tailMerge(tm), ctx(ctx) {
+    setAlignment(4);
+  }
+  size_t getSize() const override { return 16; }
+  MachineTypes getMachine() const override { return IMAGE_FILE_MACHINE_R4000; }
+
+  void writeTo(uint8_t *buf) const override {
+    uint32_t base = static_cast<uint32_t>(ctx.config.imageBase);
+    uint32_t impVA = imp->getRVA() + base;
+    uint32_t tmVA = tailMerge->getRVA() + base;
+    uint32_t pcPlus4 = rva + 12 + base;
+    if ((pcPlus4 & 0xf0000000u) != (tmVA & 0xf0000000u))
+      error("MIPS delay-load tail merge crosses 256 MB segment boundary");
+    write32le(buf + 0,
+              0x3c080000 | (((impVA + 0x8000) >> 16) & 0xffff)); // lui $t0, hi
+    write32le(buf + 4, 0x25080000 | (impVA & 0xffff));           // addiu $t0,$t0,lo
+    write32le(buf + 8, 0x08000000 | ((tmVA >> 2) & 0x03ffffff)); // j tailMerge
+    write32le(buf + 12, 0x00000000);                             // nop
+  }
+
+  void getBaserels(std::vector<Baserel> *res) override {
+    uint32_t impVA =
+        static_cast<uint32_t>(imp->getRVA() + ctx.config.imageBase);
+    res->emplace_back(rva + 0, IMAGE_REL_BASED_HIGHADJ, impVA & 0xffff);
+    res->emplace_back(rva + 4, IMAGE_REL_BASED_LOW);
+    res->emplace_back(rva + 8, IMAGE_REL_BASED_MIPS_JMPADDR);
+  }
+
+  Defined *imp = nullptr;
+  Chunk *tailMerge = nullptr;
+  COFFLinkerContext &ctx;
+};
+
+// Calls __delayLoadHelper2(descriptor = $a0, IAT slot = $a1) preserving the
+// O32 argument registers $a0-$a3 and $f12/$f14 plus $ra, then tail-jumps to
+// the target returned in $v0.
+class TailMergeChunkMIPS : public NonSectionCodeChunk {
+public:
+  static constexpr uint32_t frameSize = 56; // 8-byte aligned
+  static constexpr uint32_t raSave = 48;    // CFA - 8
+  static constexpr uint32_t prologSize = 8;
+  static constexpr uint32_t descOffset = 9 * 4;
+  static constexpr uint32_t helperOffset = 11 * 4;
+  static constexpr uint32_t epilogStart = 22 * 4;
+  static constexpr uint32_t totalSize = 26 * 4;
+
+  TailMergeChunkMIPS(COFFLinkerContext &ctx, Chunk *d, Defined *h)
+      : desc(d), helper(h), ctx(ctx) {
+    setAlignment(4);
+  }
+  MachineTypes getMachine() const override { return IMAGE_FILE_MACHINE_R4000; }
+  size_t getSize() const override { return totalSize; }
+
+  void writeTo(uint8_t *buf) const override {
+    uint32_t base = static_cast<uint32_t>(ctx.config.imageBase);
+    uint32_t descVA = desc->getRVA() + base;
+    uint32_t helperVA = helper ? helper->getRVA() + base : 0;
+    std::vector<uint32_t> code;
+    code.reserve(26);
+    // Prologue: allocate O32 frame and save $ra at 48($sp) = CFA - 8.
+    code.push_back(0x27bd0000 |
+                   (static_cast<uint32_t>(-int32_t(frameSize)) & 0xffff)); // addiu $sp,$sp,-56
+    code.push_back(0xafbf0000 | raSave);                                   // sw $ra, 48($sp)
+    // Save integer and floating-point argument registers.
+    code.push_back(0xafa40010);                                            // sw $a0, 16($sp)
+    code.push_back(0xafa50014);                                            // sw $a1, 20($sp)
+    code.push_back(0xafa60018);                                            // sw $a2, 24($sp)
+    code.push_back(0xafa7001c);                                            // sw $a3, 28($sp)
+    code.push_back(0xf7ac0020);                                            // sdc1 $f12, 32($sp)
+    code.push_back(0xf7ae0028);                                            // sdc1 $f14, 40($sp)
+    // Call __delayLoadHelper2(desc, &__imp_x).
+    code.push_back(0x01002825);                                            // move $a1, $t0
+    code.push_back(0x3c040000 | (((descVA + 0x8000) >> 16) & 0xffff));     // lui $a0, hi(desc)
+    code.push_back(0x24840000 | (descVA & 0xffff));                        // addiu $a0,$a0,lo
+    code.push_back(0x3c090000 | (((helperVA + 0x8000) >> 16) & 0xffff));   // lui $t1, hi(helper)
+    code.push_back(0x25290000 | (helperVA & 0xffff));                      // addiu $t1,$t1,lo
+    code.push_back(0x0120f809);                                            // jalr $ra, $t1
+    code.push_back(0x00000000);                                            // nop
+    code.push_back(0x00404025);                                            // move $t0, $v0
+    // Restore argument registers.
+    code.push_back(0x8fa40010);                                            // lw $a0, 16($sp)
+    code.push_back(0x8fa50014);                                            // lw $a1, 20($sp)
+    code.push_back(0x8fa60018);                                            // lw $a2, 24($sp)
+    code.push_back(0x8fa7001c);                                            // lw $a3, 28($sp)
+    code.push_back(0xd7ac0020);                                            // ldc1 $f12, 32($sp)
+    code.push_back(0xd7ae0028);                                            // ldc1 $f14, 40($sp)
+    // Epilogue (starts at epilogStart = 22 * 4):
+    code.push_back(0x8fbf0000 | raSave);                                   // lw $ra, 48($sp)
+    code.push_back(0x27bd0000 | frameSize);                                // addiu $sp,$sp,56
+    code.push_back(0x01000008);                                            // jr $t0
+    code.push_back(0x00000000);                                            // nop
+    assert(code.size() * 4 == totalSize);
+    for (size_t i = 0; i != code.size(); ++i)
+      write32le(buf + i * 4, code[i]);
+  }
+
+  void getBaserels(std::vector<Baserel> *res) override {
+    uint32_t base = static_cast<uint32_t>(ctx.config.imageBase);
+    uint32_t descVA = desc->getRVA() + base;
+    res->emplace_back(rva + descOffset, IMAGE_REL_BASED_HIGHADJ,
+                      descVA & 0xffff);
+    res->emplace_back(rva + descOffset + 4, IMAGE_REL_BASED_LOW);
+    if (helper) {
+      uint32_t helperVA = helper->getRVA() + base;
+      res->emplace_back(rva + helperOffset, IMAGE_REL_BASED_HIGHADJ,
+                        helperVA & 0xffff);
+      res->emplace_back(rva + helperOffset + 4, IMAGE_REL_BASED_LOW);
+    }
+  }
+
+  Chunk *desc = nullptr;
+  Defined *helper = nullptr;
+  COFFLinkerContext &ctx;
+};
+
+// Legacy NT 4.0 MIPS 20-byte RUNTIME_FUNCTION entry for TailMergeChunkMIPS.
+class TailMergePDataChunkMIPS : public NonSectionChunk {
+public:
+  TailMergePDataChunkMIPS(COFFLinkerContext &ctx, Chunk *tm)
+      : ctx(ctx), tm(tm) {
+    setAlignment(4);
+  }
+  size_t getSize() const override { return 20; }
+  MachineTypes getMachine() const override { return IMAGE_FILE_MACHINE_R4000; }
+
+  std::optional<uint64_t>
+  getAbsolutePdataBegin(uint64_t imageBase) const override {
+    return tm->getRVA() + imageBase;
+  }
+
+  void writeTo(uint8_t *buf) const override {
+    uint32_t base = static_cast<uint32_t>(ctx.config.imageBase);
+    uint32_t begin = tm->getRVA() + base;
+    write32le(buf + 0, begin);
+    write32le(buf + 4, begin + static_cast<uint32_t>(tm->getSize()));
+    write32le(buf + 8, 0);
+    write32le(buf + 12, 0);
+    write32le(buf + 16, begin + TailMergeChunkMIPS::prologSize);
+  }
+
+  void getBaserels(std::vector<Baserel> *res) override {
+    res->emplace_back(rva + 0, IMAGE_REL_BASED_HIGHLOW);
+    res->emplace_back(rva + 4, IMAGE_REL_BASED_HIGHLOW);
+    res->emplace_back(rva + 16, IMAGE_REL_BASED_HIGHLOW);
+  }
+
+  COFFLinkerContext &ctx;
+  Chunk *tm;
+};
+
+// NTUW .xdata record describing TailMergeChunkMIPS.
+class TailMergeUnwindInfoMIPSNTUW : public NonSectionChunk {
+public:
+  TailMergeUnwindInfoMIPSNTUW() { setAlignment(4); }
+  static constexpr uint32_t prologSlots = 2;
+  static constexpr uint32_t epilogSlots = 2;
+  static constexpr uint32_t recordSize =
+      NTRISCWinEH::UnwindHeaderSize +
+      prologSlots * NTRISCWinEH::UnwindCodeSize +
+      NTRISCWinEH::EpilogScopeSize +
+      epilogSlots * NTRISCWinEH::UnwindCodeSize;
+
+  size_t getSize() const override { return recordSize; }
+  MachineTypes getMachine() const override { return IMAGE_FILE_MACHINE_R4000; }
+
+  void writeTo(uint8_t *buf) const override {
+    using namespace NTRISCWinEH;
+    auto encodeSmall = [](unsigned op, unsigned reg, int32_t imm) -> uint32_t {
+      return (op & OpcodeMask) | ((reg & RegisterMask) << RegisterShift) |
+             ((uint32_t(imm) & OperandMask) << OperandShift);
+    };
+    memset(buf, 0, recordSize);
+    write32le(buf + 0, UnwindMagic);
+    write16le(buf + 4, UnwindHeaderSize);
+    write32le(buf + 8, recordSize);
+    write32le(buf + 12, 0);
+    write32le(buf + 16, TailMergeChunkMIPS::prologSize);
+    write32le(buf + 20, 0);
+    write16le(buf + 24, prologSlots);
+    write16le(buf + 26, 1); // EpilogScopeCount
+    write16le(buf + 28, epilogSlots);
+    write16le(buf + 30, STATE_Integer);
+    write32le(buf + 32, TailMergeChunkMIPS::totalSize);
+
+    uint8_t *p = buf + UnwindHeaderSize;
+    // Prologue: addiu $sp, $sp, -56 (off 4); sw $ra, 48($sp) == CFA - 8 (off 8)
+    write32le(p + 0, 4);
+    write32le(p + 4,
+              encodeSmall(UOP_SetCFA, 29, TailMergeChunkMIPS::frameSize));
+    write32le(p + 8, 8);
+    write32le(p + 12,
+              encodeSmall(UOP_SaveGPR, 31,
+                          int32_t(TailMergeChunkMIPS::raSave) -
+                              int32_t(TailMergeChunkMIPS::frameSize)));
+    p += prologSlots * UnwindCodeSize;
+
+    // Epilog scope: [epilogStart, totalSize), firstSlot=0, slots=2
+    write32le(p + 0, TailMergeChunkMIPS::epilogStart);
+    write32le(p + 4, TailMergeChunkMIPS::totalSize);
+    write16le(p + 8, 0);
+    write16le(p + 10, epilogSlots);
+    write32le(p + 12, 0);
+    p += EpilogScopeSize;
+
+    // Epilogue: lw $ra, 48($sp) (rel off 4); addiu $sp, $sp, 56 (rel off 8); jr $t0; nop
+    write32le(p + 0, 4);
+    write32le(p + 4, encodeSmall(UOP_SameGPR, 31, 0));
+    write32le(p + 8, 8);
+    write32le(p + 12, encodeSmall(UOP_SetCFA, 29, 0));
+  }
+};
+
+class TailMergePDataChunkMIPSNTUW : public NonSectionChunk {
+public:
+  TailMergePDataChunkMIPSNTUW(Chunk *tm, Chunk *unwind)
+      : tm(tm), unwind(unwind) {
+    setAlignment(4);
+  }
+  size_t getSize() const override { return 2 * sizeof(uint32_t); }
+  MachineTypes getMachine() const override { return IMAGE_FILE_MACHINE_R4000; }
+  void writeTo(uint8_t *buf) const override {
+    write32le(buf + 0, tm->getRVA());
+    write32le(buf + 4, unwind->getRVA());
+  }
+
+  Chunk *tm;
+  Chunk *unwind;
+};
+
 class TailMergeChunkRISCV64 : public NonSectionCodeChunk {
 public:
   TailMergeChunkRISCV64(Chunk *d, Defined *h) : desc(d), helper(h) {
@@ -1890,6 +2422,11 @@ Chunk *DelayLoadContents::newTailMergeChunk(SymbolTable &symtab, Chunk *dir) {
     return make<TailMergeChunkRISCV64>(dir, helper);
   case IMAGE_FILE_MACHINE_POWERPC:
     return make<TailMergeChunkPPC>(ctx, dir, helper);
+  case IMAGE_FILE_MACHINE_ALPHA:
+  case IMAGE_FILE_MACHINE_ALPHA64:
+    return make<TailMergeChunkAlpha>(ctx, dir, helper, symtab.machine);
+  case IMAGE_FILE_MACHINE_R4000:
+    return make<TailMergeChunkMIPS>(ctx, dir, helper);
   default:
     fatal("delay loading is not supported for this machine type");
   }
@@ -1934,6 +2471,24 @@ Chunk *DelayLoadContents::newTailMergePDataChunk(SymbolTable &symtab,
                                               symtab.tailMergeUnwindInfoChunk);
     }
     return make<TailMergePDataChunkPPC>(ctx, tm);
+  case IMAGE_FILE_MACHINE_ALPHA:
+  case IMAGE_FILE_MACHINE_ALPHA64:
+    if (ctx.ntuwImage) {
+      if (!symtab.tailMergeUnwindInfoChunk)
+        symtab.tailMergeUnwindInfoChunk =
+            make<TailMergeUnwindInfoAlphaNTUW>(symtab.machine);
+      return make<TailMergePDataChunkAlphaNTUW>(
+          tm, symtab.tailMergeUnwindInfoChunk, symtab.machine);
+    }
+    return make<TailMergePDataChunkAlpha>(ctx, tm, symtab.machine);
+  case IMAGE_FILE_MACHINE_R4000:
+    if (ctx.ntuwImage) {
+      if (!symtab.tailMergeUnwindInfoChunk)
+        symtab.tailMergeUnwindInfoChunk = make<TailMergeUnwindInfoMIPSNTUW>();
+      return make<TailMergePDataChunkMIPSNTUW>(tm,
+                                               symtab.tailMergeUnwindInfoChunk);
+    }
+    return make<TailMergePDataChunkMIPS>(ctx, tm);
   default:
     return nullptr; // Just don't generate unwind info.
   }
@@ -1955,6 +2510,11 @@ Chunk *DelayLoadContents::newThunkChunk(DefinedImportData *s,
     return make<ThunkChunkRISCV64>(s, tailMerge);
   case IMAGE_FILE_MACHINE_POWERPC:
     return make<ThunkChunkPPC>(ctx, s, tailMerge);
+  case IMAGE_FILE_MACHINE_ALPHA:
+  case IMAGE_FILE_MACHINE_ALPHA64:
+    return make<ThunkChunkAlpha>(ctx, s, tailMerge, s->file->getMachineType());
+  case IMAGE_FILE_MACHINE_R4000:
+    return make<ThunkChunkMIPS>(ctx, s, tailMerge);
   default:
     fatal("delay loading is not supported for this machine type");
   }

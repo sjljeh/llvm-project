@@ -1,0 +1,68 @@
+# RUN: split-file %s %t.dir
+# RUN: llvm-lib /machine:mips /def:%t.dir/lib.def /out:%t.dir/lib.lib
+# RUN: yaml2obj %t.dir/main.yaml -o %t.dir/main.obj
+# RUN: lld-link /machine:mips /entry:main /subsystem:console /nodefaultlib \
+# RUN:   /delayload:lib.dll /out:%t.dir/out.exe %t.dir/main.obj %t.dir/lib.lib
+# RUN: llvm-readobj --coff-imports --sections --unwind --coff-basereloc \
+# RUN:   %t.dir/out.exe | FileCheck %s
+
+# CHECK:      Name: .pdata
+# CHECK-NEXT: VirtualSize: 0x14
+# CHECK:      RuntimeFunction {
+# CHECK:        BeginAddress: 0x401038
+# CHECK-NEXT:   EndAddress: 0x4010A0
+# CHECK-NEXT:   ExceptionHandler: 0x0
+# CHECK-NEXT:   HandlerData: 0x0
+# CHECK-NEXT:   PrologEndAddress: 0x401040
+# CHECK-NEXT: }
+# CHECK:      DelayImport {
+# CHECK-NEXT:   Name: lib.dll
+# CHECK:        Import {
+# CHECK-NEXT:     Symbol: foo
+# CHECK:      BaseReloc [
+# CHECK:        Type: MIPS_JMPADDR
+# CHECK:        Type: HIGHADJ
+# CHECK:        Type: LOW
+# CHECK:        Type: HIGHLOW
+
+#--- lib.def
+LIBRARY lib.dll
+EXPORTS
+  foo
+
+#--- main.yaml
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_R4000
+  Characteristics: []
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    # main: jal foo; nop; jr $ra; nop
+    # __delayLoadHelper2: jr $ra; nop
+    SectionData:     0000000c000000000800e003000000000800e00300000000
+    Relocations:
+      - VirtualAddress:  0
+        SymbolName:      foo
+        Type:            IMAGE_REL_MIPS_JMPADDR
+symbols:
+  - Name:            main
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            __delayLoadHelper2
+    Value:           16
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            foo
+    Value:           0
+    SectionNumber:   0
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...

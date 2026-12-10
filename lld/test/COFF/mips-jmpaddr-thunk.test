@@ -1,0 +1,72 @@
+# RUN: yaml2obj %s -o %t.obj
+# RUN: lld-link /machine:mips /entry:entry /subsystem:native /nodefaultlib \
+# RUN:   /base:0x0ffe0000 /align:65536 /verbose /out:%t.exe %t.obj 2>&1 | \
+# RUN:   FileCheck %s --check-prefix=VERBOSE
+# RUN: llvm-readobj --sections --hex-dump=.text --coff-basereloc %t.exe | \
+# RUN:   FileCheck %s --check-prefix=LINKED
+
+# With /base:0x0ffe0000 /align:65536, .text is placed at 0x0fff0000 and .far
+# is placed at 0x10000000, crossing the 256 MB MIPS j/jal segment boundary.
+# LLD synthesizes a 16-byte range-extension thunk at 0x0fff0010:
+#   lui   $at, 0x1000
+#   addiu $at, $at, 0x0000
+#   jr    $at
+#   nop
+# and redirects the jal at 0x0fff0000 to 0x0fff0010 within the 0x0... segment.
+
+# VERBOSE: Added 1 thunks with margin {{[0-9]+}} in 1 passes
+
+# LINKED:      Name: .text
+# LINKED-NEXT: VirtualSize: 0x20
+# LINKED:      Name: .far
+# LINKED-NEXT: VirtualSize: 0x8
+# LINKED:      Hex dump of section '.text':
+# LINKED-NEXT: 0x0fff0000 04c0ff0f 00000000 0800e003 00000000
+# LINKED-NEXT: 0x0fff0010 0010013c 00002124 08002000 00000000
+# LINKED:      BaseReloc [
+# LINKED-NEXT:   Entry {
+# LINKED-NEXT:     Type: MIPS_JMPADDR
+# LINKED-NEXT:     Address: 0x10000
+# LINKED-NEXT:   }
+# LINKED-NEXT:   Entry {
+# LINKED-NEXT:     Type: HIGHADJ
+# LINKED-NEXT:     Address: 0x10010
+# LINKED-NEXT:   }
+# LINKED-NEXT:   Entry {
+# LINKED-NEXT:     Type: LOW
+# LINKED-NEXT:     Address: 0x10014
+# LINKED-NEXT:   }
+
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_R4000
+  Characteristics: []
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    # jal 0; nop; jr $ra; nop
+    SectionData:     0000000c000000000800e00300000000
+    Relocations:
+      - VirtualAddress:  0
+        SymbolName:      far_fn
+        Type:            IMAGE_REL_MIPS_JMPADDR
+  - Name:            .far
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    # jr $ra; nop
+    SectionData:     0800e00300000000
+symbols:
+  - Name:            entry
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            far_fn
+    Value:           0
+    SectionNumber:   2
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...

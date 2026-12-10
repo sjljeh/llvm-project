@@ -9,6 +9,7 @@
 #ifndef LLD_COFF_TARGET_H
 #define LLD_COFF_TARGET_H
 
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/Object/COFF.h"
 #include <cstdint>
@@ -22,10 +23,16 @@ class Defined;
 class OutputSection;
 class SectionChunk;
 
+// PE/COFF base relocation type 11 (IMAGE_REL_BASED_HIGH3ADJ), used for
+// 48-bit Alpha64 REFQ3 relocations (3 16-bit entries: type|offset, lo16,
+// adjusted mid16).
+constexpr uint8_t kImageRelBasedHigh3Adj = 11;
+
 struct BaserelInfo {
   uint32_t offset;
   uint8_t type;
   uint16_t extra = 0;
+  uint16_t extra2 = 0;
 };
 
 class TargetInfo {
@@ -58,6 +65,16 @@ public:
   getBaserel(const SectionChunk &section,
              const llvm::object::coff_relocation &rel, uint64_t targetRVA,
              std::optional<uint16_t> relocationValue) const = 0;
+
+  virtual void appendBaserels(const SectionChunk &section,
+                              const llvm::object::coff_relocation &rel,
+                              uint64_t targetRVA,
+                              std::optional<uint16_t> relocationValue,
+                              llvm::SmallVectorImpl<BaserelInfo> &out) const {
+    if (std::optional<BaserelInfo> br =
+            getBaserel(section, rel, targetRVA, relocationValue))
+      out.push_back(*br);
+  }
 
 protected:
   COFFLinkerContext &ctx;

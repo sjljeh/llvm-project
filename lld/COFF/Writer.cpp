@@ -359,9 +359,9 @@ public:
       write16le(p + 4, NTRISCWinEH::UnwindHeaderSize);
       write32le(p + 8, recordSize);
       write32le(p + 12, NTRISCWinEH::UNW_Legacy);
-      write32le(p + 16, words[4] - words[0]);
+      write32le(p + 16, words[4] >= words[0] ? words[4] - words[0] : 0);
       write16le(p + 30, NTRISCWinEH::STATE_Integer);
-      write32le(p + 32, words[1] - words[0]);
+      write32le(p + 32, words[1] >= words[0] ? words[1] - words[0] : 0);
       for (unsigned f = 0; f != 5; ++f)
         write32le(p + NTRISCWinEH::UnwindHeaderSize + 4 * f, words[f]);
     }
@@ -729,6 +729,21 @@ bool Writer::isInRange(uint16_t relType, uint64_t s, uint64_t p, int margin,
     default:
       return true;
     }
+  } else if (machine == IMAGE_FILE_MACHINE_R4000) {
+    if (relType != IMAGE_REL_MIPS_JMPADDR)
+      return true;
+    uint64_t base = ctx.config.imageBase;
+    uint64_t pVA = base + p + 4;
+    uint64_t sVA = base + s;
+    if ((pVA & 0xf0000000ULL) != (sVA & 0xf0000000ULL))
+      return false;
+    if (margin > 0) {
+      uint64_t pEnd = pVA + margin;
+      uint64_t sEnd = sVA + margin;
+      if ((pEnd & 0xf0000000ULL) != (sEnd & 0xf0000000ULL))
+        return false;
+    }
+    return true;
   } else if (machine == IMAGE_FILE_MACHINE_POWERPC) {
     if ((relType & IMAGE_REL_PPC_TYPEMASK) != IMAGE_REL_PPC_REL24)
       return true;
@@ -751,6 +766,7 @@ Writer::getThunk(DenseMap<std::pair<uint64_t, int64_t>, Defined *> &lastThunks,
     uint64_t lastThunkRVA = lastThunk->getRVA();
     if (machine == IMAGE_FILE_MACHINE_ALPHA ||
         machine == IMAGE_FILE_MACHINE_ALPHA64 ||
+        machine == IMAGE_FILE_MACHINE_R4000 ||
         machine == IMAGE_FILE_MACHINE_POWERPC || machine == ARMNT)
       lastThunkRVA = static_cast<uint32_t>(lastThunkRVA + addend);
     if (isInRange(type, lastThunkRVA, p, margin, machine))
@@ -761,6 +777,8 @@ Writer::getThunk(DenseMap<std::pair<uint64_t, int64_t>, Defined *> &lastThunks,
     c = make<RangeExtensionThunkAlpha>(ctx, target, addend);
   } else if (machine == IMAGE_FILE_MACHINE_ALPHA64) {
     c = make<RangeExtensionThunkAlpha64>(ctx, target, addend);
+  } else if (machine == IMAGE_FILE_MACHINE_R4000) {
+    c = make<RangeExtensionThunkMIPS>(ctx, target, addend);
   } else if (machine == IMAGE_FILE_MACHINE_POWERPC) {
     c = make<RangeExtensionThunkPPC>(target, addend);
   } else {
@@ -775,12 +793,13 @@ Writer::getThunk(DenseMap<std::pair<uint64_t, int64_t>, Defined *> &lastThunks,
       llvm_unreachable("Unexpected architecture");
     }
   }
-  // Alpha, PPC and ARM input branches carry their source addend in the
+  // Alpha, MIPS, PPC and ARM input branches carry their source addend in the
   // instruction. Bias the synthetic symbol by -A so relocating the branch
   // reaches the thunk itself; the thunk then jumps to the original S + A
   // destination.
   bool hasEncodedAddend = machine == IMAGE_FILE_MACHINE_ALPHA ||
                           machine == IMAGE_FILE_MACHINE_ALPHA64 ||
+                          machine == IMAGE_FILE_MACHINE_R4000 ||
                           machine == IMAGE_FILE_MACHINE_POWERPC ||
                           machine == ARMNT;
   uint32_t symbolOffset = hasEncodedAddend ? uint32_t(-addend) : 0;
@@ -812,6 +831,7 @@ bool Writer::createThunks(OutputSection *os, int margin, bool exact) {
   newChunks.reserve(os->chunks.size());
   for (size_t i = 0, e = os->chunks.size(); i != e; ++i) {
     Chunk *c = os->chunks[i];
+    size_t scStartPos = newChunks.size();
     newChunks.push_back(c);
     SectionChunk *sc = dyn_cast<SectionChunk>(c);
     if (!sc) {
@@ -823,6 +843,8 @@ bool Writer::createThunks(OutputSection *os, int margin, bool exact) {
       continue;
     }
     MachineTypes machine = sc->getMachine();
+    SmallVector<Chunk *, 4> preThunks;
+    DenseMap<std::pair<uint64_t, int64_t>, Defined *> preLastThunks;
 
     // link.exe shares a thunk only among the branches of the section it
     // follows. Those include the thunks this section got in earlier passes,
@@ -852,6 +874,9 @@ bool Writer::createThunks(OutputSection *os, int margin, bool exact) {
            machine == IMAGE_FILE_MACHINE_ALPHA64) &&
           rel.Type != IMAGE_REL_ALPHA_BRADDR)
         continue;
+      if (machine == IMAGE_FILE_MACHINE_R4000 &&
+          rel.Type != IMAGE_REL_MIPS_JMPADDR)
+        continue;
       if (machine == IMAGE_FILE_MACHINE_POWERPC) {
         uint16_t type = rel.Type & IMAGE_REL_PPC_TYPEMASK;
         if (type == IMAGE_REL_PPC_PAIR || type == IMAGE_REL_PPC_IMGLUE)
@@ -877,6 +902,9 @@ bool Writer::createThunks(OutputSection *os, int margin, bool exact) {
            machine == IMAGE_FILE_MACHINE_ALPHA64) &&
           rel.Type == IMAGE_REL_ALPHA_BRADDR)
         addend = sc->getAlphaBranchAddend(rel);
+      else if (machine == IMAGE_FILE_MACHINE_R4000 &&
+               rel.Type == IMAGE_REL_MIPS_JMPADDR)
+        addend = sc->getMipsJmpAddrAddend(rel);
       else if (machine == IMAGE_FILE_MACHINE_POWERPC &&
                (rel.Type & IMAGE_REL_PPC_TYPEMASK) == IMAGE_REL_PPC_REL24)
         addend = sc->getPPCBranchAddend(rel);
@@ -897,16 +925,40 @@ bool Writer::createThunks(OutputSection *os, int margin, bool exact) {
       if (isInRange(rel.Type, s, p, margin, machine))
         continue;
 
+      // For MIPS, a chunk may itself straddle a 256 MB segment boundary so
+      // that a thunk placed after sc lies in the next segment while a thunk
+      // placed before sc stays in the caller's segment.
+      bool placeBefore = false;
+      if (machine == IMAGE_FILE_MACHINE_R4000) {
+        uint64_t base = ctx.config.imageBase;
+        uint64_t callerSeg = (base + p + 4) & 0xf0000000ULL;
+        uint64_t afterSeg = (base + thunkInsertionRVA) & 0xf0000000ULL;
+        if (callerSeg != afterSeg) {
+          uint64_t beforeRVA = sc->getRVA() + thunksSize;
+          uint64_t beforeSeg = (base + beforeRVA) & 0xf0000000ULL;
+          if (callerSeg == beforeSeg)
+            placeBefore = true;
+          else
+            continue;
+        }
+      }
+
       // If the target isn't in range, hook it up to an existing or new thunk.
+      auto &thunkMap = placeBefore ? preLastThunks : lastThunks;
       auto [thunk, wasNew] =
-          getThunk(lastThunks, sym, addend, p, rel.Type, margin, machine);
+          getThunk(thunkMap, sym, addend, p, rel.Type, margin, machine);
       if (wasNew) {
         Chunk *thunkChunk = thunk->getChunk();
         if (exact)
           rangeThunks[thunkChunk] = {thunk, sym, addend};
-        thunkChunk->setRVA(
-            thunkInsertionRVA); // Estimate of where it will be located.
-        newChunks.push_back(thunkChunk);
+        if (placeBefore) {
+          thunkChunk->setRVA(sc->getRVA() + thunksSize);
+          preThunks.push_back(thunkChunk);
+        } else {
+          thunkChunk->setRVA(
+              thunkInsertionRVA); // Estimate of where it will be located.
+          newChunks.push_back(thunkChunk);
+        }
         thunksSize += thunkChunk->getSize();
         thunkInsertionRVA += thunkChunk->getSize();
         addressesChanged = true;
@@ -921,6 +973,10 @@ bool Writer::createThunks(OutputSection *os, int margin, bool exact) {
         thunkSymbolIndex = file->addRangeThunkSymbol(thunk);
       relocReplacements.emplace_back(j, thunkSymbolIndex);
     }
+
+    if (!preThunks.empty())
+      newChunks.insert(newChunks.begin() + scStartPos, preThunks.begin(),
+                       preThunks.end());
 
     // Get a writable copy of this section's relocations so they can be
     // modified. If the relocations point into the object file, allocate new
@@ -1014,6 +1070,9 @@ bool Writer::verifyRanges(const std::vector<Chunk *> chunks) {
            machine == IMAGE_FILE_MACHINE_ALPHA64) &&
           rel.Type != IMAGE_REL_ALPHA_BRADDR)
         continue;
+      if (machine == IMAGE_FILE_MACHINE_R4000 &&
+          rel.Type != IMAGE_REL_MIPS_JMPADDR)
+        continue;
       if (machine == IMAGE_FILE_MACHINE_POWERPC) {
         uint16_t type = rel.Type & IMAGE_REL_PPC_TYPEMASK;
         if (type == IMAGE_REL_PPC_PAIR || type == IMAGE_REL_PPC_IMGLUE)
@@ -1033,6 +1092,9 @@ bool Writer::verifyRanges(const std::vector<Chunk *> chunks) {
            machine == IMAGE_FILE_MACHINE_ALPHA64) &&
           rel.Type == IMAGE_REL_ALPHA_BRADDR)
         addend = sc->getAlphaBranchAddend(rel);
+      else if (machine == IMAGE_FILE_MACHINE_R4000 &&
+               rel.Type == IMAGE_REL_MIPS_JMPADDR)
+        addend = sc->getMipsJmpAddrAddend(rel);
       else if (machine == IMAGE_FILE_MACHINE_POWERPC &&
                (rel.Type & IMAGE_REL_PPC_TYPEMASK) == IMAGE_REL_PPC_REL24)
         addend = sc->getPPCBranchAddend(rel);
@@ -1054,6 +1116,7 @@ void Writer::finalizeAddresses() {
   assignAddresses();
   if (ctx.config.machine != IMAGE_FILE_MACHINE_ALPHA &&
       ctx.config.machine != IMAGE_FILE_MACHINE_ALPHA64 &&
+      ctx.config.machine != IMAGE_FILE_MACHINE_R4000 &&
       ctx.config.machine != ARMNT && !isAnyArm64(ctx.config.machine) &&
       ctx.config.machine != IMAGE_FILE_MACHINE_POWERPC)
     return;
@@ -1129,9 +1192,13 @@ void Writer::finalizeAddresses() {
         addressesChanged |= createThunks(sec, margin, exact);
     }
     // If the verification above thought we needed thunks, we should have
-    // added some.
-    assert(addressesChanged);
-    (void)addressesChanged;
+    // added some. On MIPS, a single monolithic chunk spanning > 256 MB may
+    // have no reachable thunk boundary; return so relocation application
+    // diagnoses the 256 MB boundary crossing cleanly.
+    if (!addressesChanged) {
+      assert(ctx.config.machine == IMAGE_FILE_MACHINE_R4000);
+      return;
+    }
 
     // Recalculate the layout for the whole image (and verify the ranges at
     // the start of the next round).
@@ -1259,6 +1326,11 @@ void Writer::run() {
               ctx.alphaSmallDataEndRVA) /
              2) &
             ~uint64_t(7);
+    } else if (ctx.config.machine == IMAGE_FILE_MACHINE_R4000) {
+      if (auto *gp = dyn_cast_or_null<Defined>(ctx.symtab.find("_gp"))) {
+        if (gp->getChunk() || isa<DefinedAbsolute>(gp))
+          ctx.mipsGlobalPointerRVA = gp->getRVA();
+      }
     }
     removeEmptySections();
     assignOutputSectionIndices();
@@ -2042,16 +2114,107 @@ void Writer::createMiscChunks() {
             }
           }
         }
-        bool rdataHasData = llvm::any_of(rdataSec->chunks, [](Chunk *c) {
+        OutputSection *tocdSec = nullptr;
+        for (OutputSection *sec : ctx.outputSections) {
+          if (sec->name != ".tocd")
+            continue;
+          if (!tocdSec) {
+            tocdSec = sec;
+          } else {
+            tocdSec->merge(sec);
+            tocdSec->header.Characteristics |= sec->header.Characteristics;
+          }
+        }
+        bool hasTocd = tocdSec && llvm::any_of(tocdSec->chunks, [](Chunk *c) {
+                         return c->getSize() != 0;
+                       });
+        OutputSection *tocTargetSec = hasTocd ? tocdSec : rdataSec;
+        bool targetHasData = llvm::any_of(tocTargetSec->chunks, [](Chunk *c) {
           return c->getSize() != 0;
         });
-        if (tocReferenced && tocChunk->entries.empty() && !rdataHasData)
+        if (tocReferenced && tocChunk->entries.empty() && !targetHasData)
           tocChunk->keepNonEmpty = true;
         ctx.ppcTocChunk = tocChunk;
-        rdataSec->insertChunkAtStart(tocChunk);
+        // Co-locate synthesized TOC slots with .tocd chunks when present so
+        // both [toc] and [tocv] relocations stay within the signed 16-bit
+        // TOC window regardless of .rdata size.
+        tocTargetSec->insertChunkAtStart(tocChunk);
         // The NT PowerPC ABI uses r2 as a biased TOC anchor, allowing signed
         // 16-bit offsets to address data before and after the anchor.
         replaceSymbol<DefinedSynthetic>(toc, toc->getName(), tocChunk, 0x8000);
+      }
+    }
+
+    if (symtab.machine == IMAGE_FILE_MACHINE_R4000) {
+      if (auto *gp = dyn_cast_or_null<DefinedSynthetic>(symtab.find("_gp"))) {
+        bool gpUsed = false;
+        for (ObjFile *file : ctx.objFileInstances) {
+          for (Chunk *c : file->getChunks()) {
+            auto *sc = dyn_cast<SectionChunk>(c);
+            if (!sc || !sc->live)
+              continue;
+            for (const coff_relocation &rel : sc->getRelocs()) {
+              if (ctx.target->isMetadataRelocation(rel))
+                continue;
+              if (rel.Type == IMAGE_REL_MIPS_GPREL ||
+                  rel.Type == IMAGE_REL_MIPS_LITERAL ||
+                  file->getSymbol(rel.SymbolTableIndex) == gp) {
+                gpUsed = true;
+                break;
+              }
+            }
+            if (gpUsed)
+              break;
+          }
+          if (gpUsed)
+            break;
+        }
+
+        OutputSection *sdataSec = nullptr;
+        OutputSection *sbssSec = nullptr;
+        OutputSection *gprelSec = nullptr;
+        auto hasData = [](OutputSection *sec) {
+          return sec && llvm::any_of(sec->chunks, [](Chunk *c) {
+                   return c->getSize() != 0;
+                 });
+        };
+        for (OutputSection *sec : ctx.outputSections) {
+          if (!hasData(sec))
+            continue;
+          if (sec->name == ".sdata") {
+            if (!sdataSec)
+              sdataSec = sec;
+            else {
+              sdataSec->merge(sec);
+              sdataSec->header.Characteristics |= sec->header.Characteristics;
+            }
+          } else if (sec->name == ".sbss") {
+            if (!sbssSec)
+              sbssSec = sec;
+            else {
+              sbssSec->merge(sec);
+              sbssSec->header.Characteristics |= sec->header.Characteristics;
+            }
+          } else if ((sec->header.Characteristics & IMAGE_SCN_GPREL) &&
+                     !gprelSec) {
+            gprelSec = sec;
+          }
+        }
+        // Keep .sdata and .sbss contiguous so both stay within the signed
+        // 16-bit GP-relative window around _gp (.sdata + 0x8000).
+        if (sdataSec && sbssSec) {
+          sdataSec->merge(sbssSec);
+          sbssSec = nullptr;
+        }
+        OutputSection *gpSec =
+            sdataSec ? sdataSec : (sbssSec ? sbssSec : gprelSec);
+        if (!gpSec && gpUsed)
+          gpSec = hasData(dataSec) ? dataSec : rdataSec;
+        if (gpSec) {
+          auto *gpAnchor = make<EmptyChunk>();
+          gpSec->insertChunkAtStart(gpAnchor);
+          replaceSymbol<DefinedSynthetic>(gp, gp->getName(), gpAnchor, 0x8000);
+        }
       }
     }
 
@@ -3194,6 +3357,8 @@ template <typename PEHeaderTy> void Writer::writeHeader() {
   }
   if (ctx.alphaGlobalPointerRVA)
     dir[GLOBAL_PTR].RelativeVirtualAddress = *ctx.alphaGlobalPointerRVA;
+  else if (ctx.mipsGlobalPointerRVA)
+    dir[GLOBAL_PTR].RelativeVirtualAddress = *ctx.mipsGlobalPointerRVA;
   if (Symbol *sym = symtab.findUnderscore("_tls_used")) {
     if (Defined *b = dyn_cast<Defined>(sym)) {
       dir[TLS_TABLE].RelativeVirtualAddress = b->getRVA();
@@ -3351,7 +3516,8 @@ void Writer::markSymbolsWithRelocations(ObjFile *file,
       continue;
 
     for (const coff_relocation &reloc : sc->getRelocs()) {
-      if (ctx.target->isMetadataRelocation(reloc))
+      if (ctx.target->isMetadataRelocation(reloc) ||
+          ctx.target->isAddendRelocation(reloc))
         continue;
       if (ctx.config.machine == I386 &&
           reloc.Type == COFF::IMAGE_REL_I386_REL32)

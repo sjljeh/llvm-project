@@ -1,0 +1,89 @@
+# RUN: yaml2obj %s -o %t.obj
+# RUN: lld-link /machine:mips /entry:entry /subsystem:windowsce /nodefaultlib \
+# RUN:   /base:0x00400000 /out:%t.exe %t.obj
+# RUN: llvm-readobj --file-headers --sections --hex-dump=.text \
+# RUN:   --coff-basereloc %t.exe | FileCheck %s
+
+# _gp is defined at .sdata base (0x2000) + 0x8000 = 0xa000, with .sbss merged
+# contiguously after .sdata.
+# - sdata_var at 0x2004 -> delta = 0x2004 - 0xa000 = -0x7ffc = 0x8004
+# - sbss_var  at 0x2008 -> delta = 0x2008 - 0xa000 = -0x7ff8 = 0x8008
+# - _gp VA = 0x0040a000 -> REFHI = 0x0041 (carry from 0xa000), REFLO = 0xa000
+# GPREL and LITERAL are image-base-invariant and emit no base relocations.
+
+# CHECK:      Subsystem: IMAGE_SUBSYSTEM_WINDOWS_CE_GUI (0x9)
+# CHECK:      GlobalPtrRVA: 0xA000
+# CHECK-NEXT: GlobalPtrSize: 0x0
+# CHECK:      Hex dump of section '.text':
+# CHECK-NEXT: 0x00401000 0480888f 0880898f 41001c3c 00a09c27
+# CHECK:      BaseReloc [
+# CHECK-NEXT:   Entry {
+# CHECK-NEXT:     Type: HIGHADJ
+# CHECK-NEXT:     Address: 0x1008
+# CHECK-NEXT:   }
+# CHECK-NEXT:   Entry {
+# CHECK-NEXT:     Type: LOW
+# CHECK-NEXT:     Address: 0x100C
+# CHECK-NEXT:   }
+
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_R4000
+  Characteristics: []
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    # lw $t0, 0($gp); lw $t1, 0($gp); lui $gp, 0; addiu $gp, $gp, 0
+    SectionData:     0000888f0000898f00001c3c00009c27
+    Relocations:
+      - VirtualAddress:  0
+        SymbolName:      sdata_var
+        Type:            IMAGE_REL_MIPS_GPREL
+      - VirtualAddress:  4
+        SymbolName:      sbss_var
+        Type:            IMAGE_REL_MIPS_LITERAL
+      - VirtualAddress:  8
+        SymbolName:      _gp
+        Type:            IMAGE_REL_MIPS_REFHI
+      - VirtualAddress:  8
+        SymbolTableIndex: 0
+        Type:            IMAGE_REL_MIPS_PAIR
+      - VirtualAddress:  12
+        SymbolName:      _gp
+        Type:            IMAGE_REL_MIPS_REFLO
+  - Name:            .sdata
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE, IMAGE_SCN_GPREL ]
+    Alignment:       4
+    SectionData:     0000000078563412
+  - Name:            .sbss
+    Characteristics: [ IMAGE_SCN_CNT_UNINITIALIZED_DATA, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE, IMAGE_SCN_GPREL ]
+    Alignment:       4
+    SectionData:     ''
+    SizeOfRawData:   4
+symbols:
+  - Name:            entry
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            sdata_var
+    Value:           4
+    SectionNumber:   2
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            sbss_var
+    Value:           0
+    SectionNumber:   3
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            _gp
+    Value:           0
+    SectionNumber:   0
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...

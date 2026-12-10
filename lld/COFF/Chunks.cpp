@@ -65,7 +65,8 @@ SectionChunk::SectionChunk(ObjFile *f, const coff_section *h, Kind k)
 }
 
 Symbol *SectionChunk::symbol_iterator::operator*() const {
-  if (file->symtab.ctx.target->isMetadataRelocation(*I))
+  if (file->symtab.ctx.target->isMetadataRelocation(*I) ||
+      file->symtab.ctx.target->isAddendRelocation(*I))
     return nullptr;
   return file->getSymbol(I->SymbolTableIndex);
 }
@@ -95,6 +96,16 @@ int64_t SectionChunk::getAlphaBranchAddend(
          rel.VirtualAddress <= contents.size() - sizeof(uint32_t));
   uint32_t inst = read32le(contents.data() + rel.VirtualAddress);
   return SignExtend64<21>(inst & 0x1fffff) * 4;
+}
+
+int64_t SectionChunk::getMipsJmpAddrAddend(const coff_relocation &rel) const {
+  assert(getMachine() == IMAGE_FILE_MACHINE_R4000);
+  assert(rel.Type == IMAGE_REL_MIPS_JMPADDR);
+  ArrayRef<uint8_t> contents = getContents();
+  assert(contents.size() >= sizeof(uint32_t) &&
+         rel.VirtualAddress <= contents.size() - sizeof(uint32_t));
+  uint32_t inst = read32le(contents.data() + rel.VirtualAddress);
+  return int64_t(inst & 0x03ffffff) * 4;
 }
 
 static uint32_t readPPC32(const uint8_t *off, bool isLE) {
@@ -182,6 +193,11 @@ void SectionChunk::applyRelocation(uint8_t *off,
   COFFLinkerContext &ctx = file->symtab.ctx;
   if (ctx.target->isMetadataRelocation(rel))
     return;
+  if (ctx.target->isAddendRelocation(rel)) {
+    uint64_t p = rva + rel.VirtualAddress;
+    ctx.target->applyRelocation(*this, off, rel, nullptr, 0, p);
+    return;
+  }
 
   auto *sym = dyn_cast_or_null<Defined>(file->getSymbol(rel.SymbolTableIndex));
 
@@ -326,7 +342,8 @@ void SectionChunk::addAssociative(SectionChunk *child) {
 void SectionChunk::getBaserels(std::vector<Baserel> *res) {
   COFFLinkerContext &ctx = file->symtab.ctx;
   for (const coff_relocation &rel : getRelocs()) {
-    if (ctx.target->isMetadataRelocation(rel))
+    if (ctx.target->isMetadataRelocation(rel) ||
+        ctx.target->isAddendRelocation(rel))
       continue;
 
     auto *target =
@@ -339,9 +356,12 @@ void SectionChunk::getBaserels(std::vector<Baserel> *res) {
     if (rel.VirtualAddress + sizeof(uint16_t) <= data.size())
       relocationValue = read16le(data.data() + rel.VirtualAddress);
 
-    if (std::optional<BaserelInfo> baserel = ctx.target->getBaserel(
-            *this, rel, target->getRVA(), relocationValue))
-      res->emplace_back(rva + baserel->offset, baserel->type, baserel->extra);
+    SmallVector<BaserelInfo, 2> baserels;
+    ctx.target->appendBaserels(*this, rel, target->getRVA(), relocationValue,
+                               baserels);
+    for (const BaserelInfo &baserel : baserels)
+      res->emplace_back(rva + baserel.offset, baserel.type, baserel.extra,
+                        baserel.extra2);
   }
 
   // Insert a 64-bit relocation for CHPEMetadataPointer in the native load
@@ -910,6 +930,35 @@ void RangeExtensionThunkAlpha64::writeTo(uint8_t *buf) const {
   write64le(buf + 16, destination);
 }
 
+size_t RangeExtensionThunkMIPS::getSize() const { return 16; }
+
+static uint32_t getMipsThunkDestination(const COFFLinkerContext &ctx,
+                                        Defined *target, int64_t addend) {
+  uint32_t destinationRVA = static_cast<uint32_t>(target->getRVA() + addend);
+  uint64_t destination = ctx.config.imageBase + destinationRVA;
+  if (!isUInt<32>(destination)) {
+    error("MIPS range-extension thunk target does not fit in 32 bits");
+    return 0;
+  }
+  if (destination & 3)
+    error("MIPS range-extension thunk target is not four-byte aligned");
+  return static_cast<uint32_t>(destination);
+}
+
+void RangeExtensionThunkMIPS::getBaserels(std::vector<Baserel> *res) {
+  uint32_t destination = getMipsThunkDestination(ctx, target, addend);
+  res->emplace_back(rva + 0, IMAGE_REL_BASED_HIGHADJ, destination & 0xffff);
+  res->emplace_back(rva + 4, IMAGE_REL_BASED_LOW);
+}
+
+void RangeExtensionThunkMIPS::writeTo(uint8_t *buf) const {
+  uint32_t destination = getMipsThunkDestination(ctx, target, addend);
+  write32le(buf + 0, 0x3c010000 | (((destination + 0x8000) >> 16) & 0xffff));
+  write32le(buf + 4, 0x24210000 | (destination & 0xffff));
+  write32le(buf + 8, 0x00200008);
+  write32le(buf + 12, 0x00000000);
+}
+
 size_t RangeExtensionThunkPPC::getSize() const { return 32; }
 
 void RangeExtensionThunkPPC::writeTo(uint8_t *buf) const {
@@ -1127,9 +1176,12 @@ BaserelChunk::BaserelChunk(uint32_t page, Baserel *begin, Baserel *end) {
   // Block header consists of 4 byte page RVA and 4 byte block size.
   // Each entry is 2 byte. Last entry may be padding.
   size_t numEntries = end - begin;
-  for (Baserel *i = begin; i != end; ++i)
+  for (Baserel *i = begin; i != end; ++i) {
     if (i->type == IMAGE_REL_BASED_HIGHADJ)
       ++numEntries;
+    else if (i->type == kImageRelBasedHigh3Adj)
+      numEntries += 2;
+  }
   data.resize(alignTo(numEntries * 2 + 8, 4));
   uint8_t *p = data.data();
   write32le(p, page);
@@ -1141,6 +1193,10 @@ BaserelChunk::BaserelChunk(uint32_t page, Baserel *begin, Baserel *end) {
     if (i->type == IMAGE_REL_BASED_HIGHADJ) {
       write16le(p, i->extra);
       p += 2;
+    } else if (i->type == kImageRelBasedHigh3Adj) {
+      write16le(p, i->extra);
+      write16le(p + 2, i->extra2);
+      p += 4;
     }
   }
 }

@@ -156,6 +156,11 @@ public:
   uint32_t alphaSmallDataStartRVA = 0;
   uint32_t alphaSmallDataEndRVA = 0;
 
+  // MIPS global pointer RVA (defined at small-data base + 0x8000, or by an
+  // explicit _gp symbol). Used by IMAGE_REL_MIPS_GPREL / LITERAL and PE's
+  // GLOBAL_PTR directory.
+  std::optional<uint32_t> mipsGlobalPointerRVA;
+
   // PowerPC synthesized TOC slots for non-TOCDEFN TOCREL16/TOCREL14 relocs
   // and pre-indexed IMGLUE restore instructions for live sections.
   Chunk *ppcTocChunk = nullptr;
