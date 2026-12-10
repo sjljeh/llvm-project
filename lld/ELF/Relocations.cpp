@@ -148,7 +148,8 @@ static bool isRelExpr(RelExpr expr) {
   return oneof<R_PC, R_GOTREL, R_GOTPLTREL, RE_ARM_PCA, RE_MIPS_GOTREL,
                RE_PPC64_CALL, RE_AARCH64_PAGE_PC, R_RELAX_GOT_PC,
                RE_RISCV_PC_INDIRECT, RE_LOONGARCH_PAGE_PC,
-               RE_LOONGARCH_PC_INDIRECT>(expr);
+               RE_LOONGARCH_PC_INDIRECT, RE_IA64_GPREL, RE_IA64_SEGREL,
+               RE_IA64_SECREL>(expr);
 }
 
 // True if a reference to a non-absolute symbol is independent of the load base
@@ -768,6 +769,13 @@ static void addPltEntry(Ctx &ctx, PltSection &plt, GotPltSection &gotPlt,
         {type, &plt, sym.getPltOffset(ctx), isPreemptible, sym, 0, expr});
     return;
   }
+  if (ctx.arg.emachine == EM_IA_64) {
+    ctx.in.gotPlt->hasGotPltOffRel = true;
+    uint64_t off = ctx.in.ia64PltOff->addPltEntry(sym);
+    rel.addReloc(
+        {type, ctx.in.ia64PltOff.get(), off, isPreemptible, sym, 0, expr});
+    return;
+  }
   gotPlt.addEntry(sym);
   if (sym.isPreemptible && ctx.arg.zMarkPlt && type == ctx.target->pltRel)
     expr = R_PLT;
@@ -865,7 +873,10 @@ bool RelocScan::isStaticLinkTimeConstant(RelExpr e, RelType type,
             R_PLT_GOTPLT, R_GOTPLT_GOTREL, R_GOTPLT_PC, RE_PPC32_PLTREL,
             RE_PPC64_CALL_PLT, RE_RISCV_ADD, RE_AARCH64_GOT_PAGE,
             RE_LOONGARCH_PLT_PAGE_PC, RE_LOONGARCH_GOT,
-            RE_LOONGARCH_GOT_PAGE_PC>(e))
+            RE_LOONGARCH_GOT_PAGE_PC, RE_IA64_LTOFF, RE_IA64_LTOFF_FPTR,
+            RE_IA64_LTOFF_TPREL, RE_IA64_LTOFF_DTPMOD, RE_IA64_LTOFF_DTPREL,
+            RE_IA64_PLTOFF, RE_IA64_SEGREL, RE_IA64_SECREL,
+            RE_IA64_LDXMOV>(e))
     return true;
 
   // These never do, except if the entire file is position dependent or if

@@ -212,6 +212,7 @@ void setAMDGPUTargetInfo(Ctx &);
 void setARMTargetInfo(Ctx &);
 void setAVRTargetInfo(Ctx &);
 void setHexagonTargetInfo(Ctx &);
+void setIA64TargetInfo(Ctx &);
 void setLoongArchTargetInfo(Ctx &);
 void setMSP430TargetInfo(Ctx &);
 void setMipsTargetInfo(Ctx &);
@@ -267,6 +268,10 @@ void writePrefixedInst(Ctx &, uint8_t *loc, uint64_t insn);
 
 void addPPC64SaveRestore(Ctx &);
 uint64_t getPPC64TocBase(Ctx &ctx);
+uint64_t getIA64Gp(Ctx &ctx);
+bool updateIA64Gp(Ctx &ctx);
+void sortIA64UnwindTable(uint8_t *buf, size_t size);
+void writeIA64LongBranchThunk(Ctx &ctx, uint8_t *buf, uint64_t p, uint64_t s);
 uint64_t getAArch64Page(uint64_t expr);
 bool isAArch64BTILandingPad(Ctx &, Symbol &s, int64_t a);
 template <typename ELFT> void writeARMCmseImportLib(Ctx &);

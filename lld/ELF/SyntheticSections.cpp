@@ -1043,6 +1043,8 @@ GotPltSection::GotPltSection(Ctx &ctx)
   } else if (ctx.arg.emachine == EM_PPC64) {
     type = SHT_NOBITS;
     name = ".plt";
+  } else if (ctx.arg.emachine == EM_IA_64) {
+    flags |= SHF_IA_64_SHORT;
   }
 }
 
@@ -1308,6 +1310,9 @@ DynamicSection<ELFT>::computeContents() {
     case EM_SPARCV9:
       addInSec(DT_PLTGOT, *ctx.in.plt);
       break;
+    case EM_IA_64:
+      addInSec(DT_IA_64_PLT_RESERVE, *ctx.in.gotPlt);
+      break;
     case EM_AARCH64:
       if (llvm::find_if(ctx.in.relaPlt->relocs, [&ctx = ctx](
                                                     const DynamicReloc &r) {
@@ -1441,6 +1446,10 @@ DynamicSection<ELFT>::computeContents() {
   if (ctx.arg.emachine == EM_PPC64)
     addInt(DT_PPC64_OPT, ctx.target->ppc64DynamicSectionOpt);
 
+  // Per the Intel IA-64 ELF psABI, DT_PLTGOT holds the module's __gp value.
+  if (ctx.arg.emachine == EM_IA_64)
+    addInt(DT_PLTGOT, getIA64Gp(ctx));
+
   addInt(DT_NULL, 0);
   return entries;
 }
@@ -1544,10 +1553,13 @@ void RelocationBaseSection::finalizeContents() {
     getParent()->link = 0;
 
   if (ctx.in.relaPlt.get() == this) {
-    InputSection *sec = ctx.target->usesGotPlt
-                            ? static_cast<InputSection *>(ctx.in.gotPlt.get())
-                            : static_cast<InputSection *>(ctx.in.plt.get());
-    if (sec->getParent()) {
+    InputSection *sec =
+        ctx.arg.emachine == EM_IA_64
+            ? static_cast<InputSection *>(ctx.in.ia64PltOff.get())
+            : (ctx.target->usesGotPlt
+                   ? static_cast<InputSection *>(ctx.in.gotPlt.get())
+                   : static_cast<InputSection *>(ctx.in.plt.get()));
+    if (sec && sec->getParent()) {
       getParent()->flags |= ELF::SHF_INFO_LINK;
       getParent()->info = sec->getParent()->sectionIndex;
     }
@@ -4177,9 +4189,10 @@ bool ARMExidxSyntheticSection::isNeeded() const {
 }
 
 ThunkSection::ThunkSection(Ctx &ctx, OutputSection *os, uint64_t off)
-    : SyntheticSection(ctx, ".text.thunk", SHT_PROGBITS,
-                       SHF_ALLOC | SHF_EXECINSTR,
-                       ctx.arg.emachine == EM_PPC64 ? 16 : 4) {
+    : SyntheticSection(
+          ctx, ".text.thunk", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR,
+          (ctx.arg.emachine == EM_PPC64 || ctx.arg.emachine == EM_IA_64) ? 16
+                                                                         : 4) {
   this->parent = os;
   this->outSecOff = off;
 }
@@ -4687,6 +4700,9 @@ template <class ELFT> void elf::createSyntheticSections(Ctx &ctx) {
   if (ctx.arg.emachine == EM_MIPS) {
     ctx.in.mipsGot = std::make_unique<MipsGotSection>(ctx);
     add(*ctx.in.mipsGot);
+  } else if (ctx.arg.emachine == EM_IA_64) {
+    ctx.in.ia64Got = std::make_unique<IA64GotSection>(ctx);
+    add(*ctx.in.ia64Got);
   } else {
     ctx.in.got = std::make_unique<GotSection>(ctx);
     add(*ctx.in.got);
@@ -4708,7 +4724,9 @@ template <class ELFT> void elf::createSyntheticSections(Ctx &ctx) {
   // _GLOBAL_OFFSET_TABLE_ is defined relative to either .got.plt or .got. Treat
   // it as a relocation and ensure the referenced section is created.
   if (ctx.sym.globalOffsetTable && ctx.arg.emachine != EM_MIPS) {
-    if (ctx.target->gotBaseSymInGotPlt)
+    if (ctx.arg.emachine == EM_IA_64)
+      ctx.in.ia64Got->hasGotOffRel = true;
+    else if (ctx.target->gotBaseSymInGotPlt)
       ctx.in.gotPlt->hasGotPltOffRel = true;
     else
       ctx.in.got->hasGotOffRel = true;

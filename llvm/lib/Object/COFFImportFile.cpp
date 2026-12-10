@@ -129,7 +129,12 @@ Error COFFImportFile::printSymbolName(raw_ostream &OS, DataRefImpl Symb) const {
     OS << "__imp_";
     break;
   case ECAuxSymbol:
-    OS << (getMachine() == IMAGE_FILE_MACHINE_POWERPC ? ".." : "__imp_aux_");
+    if (getMachine() == IMAGE_FILE_MACHINE_POWERPC)
+      OS << "..";
+    else if (getMachine() == IMAGE_FILE_MACHINE_IA64)
+      OS << ".";
+    else
+      OS << "__imp_aux_";
     break;
   }
   const char *Name = Data.getBufferStart() + sizeof(coff_import_header);
@@ -882,9 +887,11 @@ Error writeImportLibrary(StringRef ImportName, StringRef Path,
         StringRef Symbol = It->second;
         if (D.ImpType == IMPORT_CODE) {
           Members.push_back(OF.createWeakExternal(Symbol, D.Name, "", M));
-          // PowerPC calls bind to the "..name" code entry of the import glue.
+          // PowerPC ("..name") and IA-64 (".name") calls bind to the code entry.
           if (M == IMAGE_FILE_MACHINE_POWERPC)
             Members.push_back(OF.createWeakExternal(Symbol, D.Name, "..", M));
+          else if (M == IMAGE_FILE_MACHINE_IA64)
+            Members.push_back(OF.createWeakExternal(Symbol, D.Name, ".", M));
         }
         Members.push_back(OF.createWeakExternal(Symbol, D.Name, "__imp_", M));
       } else {

@@ -487,6 +487,7 @@ static std::pair<ELFKind, uint16_t> parseBfdName(StringRef s) {
       .Case("elf32-loongarch", {ELF32LEKind, EM_LOONGARCH})
       .Case("elf64-loongarch", {ELF64LEKind, EM_LOONGARCH})
       .Case("elf64-s390", {ELF64BEKind, EM_S390})
+      .Cases({"elf64-ia64-little", "elf64-ia64"}, {ELF64LEKind, EM_IA_64})
       .Cases({"elf32-hexagon", "elf32-littlehexagon"},
              {ELF32LEKind, EM_HEXAGON})
       .Default({ELFNoneKind, EM_NONE});
@@ -1445,6 +1446,7 @@ static std::optional<uint64_t> parseFlag(StringRef tok) {
       .Case(CASE_ENT(SHF_EXCLUDE))
       .Case(CASE_ENT(SHF_ARM_PURECODE))
       .Case(CASE_ENT(SHF_AARCH64_PURECODE))
+      .Case(CASE_ENT(SHF_IA_64_SHORT))
       .Default(std::nullopt);
 #undef CASE_ENT
 }
@@ -1745,6 +1747,7 @@ unsigned ScriptParser::readPhdrType() {
                      .Case("PT_GNU_EH_FRAME", PT_GNU_EH_FRAME)
                      .Case("PT_GNU_STACK", PT_GNU_STACK)
                      .Case("PT_GNU_RELRO", PT_GNU_RELRO)
+                     .Case("PT_IA_64_UNWIND", PT_IA_64_UNWIND)
                      .Case("PT_OPENBSD_MUTABLE", PT_OPENBSD_MUTABLE)
                      .Case("PT_OPENBSD_RANDOMIZE", PT_OPENBSD_RANDOMIZE)
                      .Case("PT_OPENBSD_SYSCALLS", PT_OPENBSD_SYSCALLS)

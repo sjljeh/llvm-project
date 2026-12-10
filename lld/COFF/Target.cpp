@@ -1895,6 +1895,307 @@ getBaserelPPC(COFFLinkerContext &ctx, const TargetInfo &target,
   }
 }
 
+static void applyRelIA64(COFFLinkerContext &ctx, const SectionChunk &sec,
+                         uint8_t *off, const coff_relocation &rel,
+                         OutputSection *os, uint64_t s, uint64_t p,
+                         uint64_t imageBase) {
+  if (rel.Type == IMAGE_REL_IA64_ABSOLUTE || rel.Type == IMAGE_REL_IA64_ADDEND)
+    return;
+
+  int64_t addend = getIA64TrailingAddend(sec, rel);
+
+  // Data and metadata relocations (non-bundled byte offsets).
+  switch (rel.Type) {
+  case IMAGE_REL_IA64_DIR32:
+    add32(off, static_cast<int32_t>(s + imageBase + addend));
+    return;
+  case IMAGE_REL_IA64_DIR64:
+    add64(off, static_cast<int64_t>(s + imageBase) + addend);
+    return;
+  case IMAGE_REL_IA64_DIR32NB:
+    add32(off, static_cast<int32_t>(s + addend));
+    return;
+  case IMAGE_REL_IA64_SECTION:
+    applySecIdx(off, os, ctx.outputSections.size());
+    return;
+  case IMAGE_REL_IA64_SECREL32:
+    if (checkSecRel(&sec, os)) {
+      uint64_t secRel = (s - os->getRVA()) +
+                        static_cast<uint64_t>(read32le(off)) +
+                        static_cast<uint64_t>(addend);
+      if (secRel > UINT32_MAX) {
+        error("overflow in IA-64 SECREL32 relocation in section: " +
+              sec.getSectionName());
+        return;
+      }
+      write32le(off, static_cast<uint32_t>(secRel));
+    }
+    return;
+  case IMAGE_REL_IA64_SREL32:
+    if (checkSecRel(&sec, os)) {
+      int64_t v = int64_t(s) - int64_t(os->getRVA()) +
+                  SignExtend64<32>(read32le(off)) + addend;
+      if (!isInt<32>(v)) {
+        error("overflow in IA-64 SREL32 relocation in section: " +
+              sec.getSectionName());
+        return;
+      }
+      write32le(off, static_cast<uint32_t>(v));
+    }
+    return;
+  case IMAGE_REL_IA64_UREL32:
+    if (checkSecRel(&sec, os)) {
+      uint64_t v = (s - os->getRVA()) + static_cast<uint64_t>(read32le(off)) +
+                   static_cast<uint64_t>(addend);
+      if (v > UINT32_MAX) {
+        error("overflow in IA-64 UREL32 relocation in section: " +
+              sec.getSectionName());
+        return;
+      }
+      write32le(off, static_cast<uint32_t>(v));
+    }
+    return;
+  case IMAGE_REL_IA64_GPREL32: {
+    if (!ctx.ia64GlobalPointerRVA) {
+      error("IA-64 GPREL32 relocation without global pointer in " +
+            toString(sec.file));
+      return;
+    }
+    int64_t delta = int64_t(s) - int64_t(*ctx.ia64GlobalPointerRVA) +
+                    SignExtend64<32>(read32le(off)) + addend;
+    if (!isInt<32>(delta)) {
+      error("overflow in IA-64 GPREL32 relocation in " + toString(sec.file));
+      return;
+    }
+    write32le(off, static_cast<uint32_t>(delta));
+    return;
+  }
+  case IMAGE_REL_IA64_TOKEN:
+    add32(off, static_cast<int32_t>(s + imageBase + addend));
+    return;
+  default:
+    break;
+  }
+
+  // Instruction relocations inside a 16-byte Itanium bundle: the low 4 bits
+  // must encode slot 0, 1, or 2 within a 16-byte-aligned bundle.
+  uint32_t slot = rel.VirtualAddress & 0xFU;
+  uint32_t bundleOff = rel.VirtualAddress & ~0xFU;
+  if (slot > 2U || uint64_t(bundleOff) + 16 > sec.getSize()) {
+    error("invalid IA-64 instruction relocation offset in " +
+          toString(sec.file));
+    return;
+  }
+  uint8_t *bundlePtr = off - slot;
+  uint64_t bundleP = p - slot;
+
+  uint8_t tmpl = 0;
+  uint64_t slots[3] = {0, 0, 0};
+  unpackIA64Bundle(bundlePtr, tmpl, slots[0], slots[1], slots[2]);
+
+  auto checkRelocatableImm = [&](const char *name) -> bool {
+    if (!ctx.config.relocatable)
+      return true;
+    auto *sym =
+        dyn_cast_or_null<Defined>(sec.file->getSymbol(rel.SymbolTableIndex));
+    if (sym && !isa<DefinedAbsolute>(sym)) {
+      error(Twine("IA-64 ") + name +
+            " relocation is not supported in relocatable images; link with "
+            "/fixed in " +
+            toString(sec.file));
+      return false;
+    }
+    return true;
+  };
+
+  switch (rel.Type) {
+  case IMAGE_REL_IA64_IMM14: {
+    if (!checkRelocatableImm("IMM14"))
+      return;
+    int64_t v =
+        static_cast<int64_t>(s + imageBase) + readIA64Imm14(slots[slot]) +
+        addend;
+    if (!isInt<14>(v)) {
+      error("IA-64 IMM14 relocation out of range in " + toString(sec.file));
+      return;
+    }
+    slots[slot] = patchIA64Imm14(slots[slot], static_cast<uint64_t>(v));
+    break;
+  }
+  case IMAGE_REL_IA64_IMM22: {
+    if (!checkRelocatableImm("IMM22"))
+      return;
+    int64_t v =
+        static_cast<int64_t>(s + imageBase) + readIA64Imm22(slots[slot]) +
+        addend;
+    if (!isInt<22>(v)) {
+      error("IA-64 IMM22 relocation out of range in " + toString(sec.file));
+      return;
+    }
+    slots[slot] = patchIA64Imm22(slots[slot], static_cast<uint64_t>(v));
+    break;
+  }
+  case IMAGE_REL_IA64_IMM64: {
+    uint64_t v = s + imageBase + readIA64Imm64(slots[1], slots[2]) +
+                 static_cast<uint64_t>(addend);
+    patchIA64Imm64(slots[1], slots[2], v);
+    break;
+  }
+  case IMAGE_REL_IA64_PCREL21B:
+  case IMAGE_REL_IA64_PCREL21M:
+  case IMAGE_REL_IA64_PCREL21F: {
+    int64_t inlineDisp = rel.Type == IMAGE_REL_IA64_PCREL21M
+                             ? readIA64PCRel21M(slots[slot])
+                             : (rel.Type == IMAGE_REL_IA64_PCREL21F
+                                    ? readIA64PCRel21F(slots[slot])
+                                    : readIA64PCRel21B(slots[slot]));
+    uint64_t targetRVA = static_cast<uint32_t>(s + inlineDisp + addend);
+    int64_t disp =
+        static_cast<int64_t>(targetRVA) - static_cast<int64_t>(bundleP);
+    if (disp & 0xF) {
+      error("IA-64 PCREL21 relocation target is not 16-byte aligned in " +
+            toString(sec.file));
+      return;
+    }
+    if (!isInt<25>(disp)) {
+      error("IA-64 PCREL21 relocation out of range in " + toString(sec.file));
+      return;
+    }
+    uint64_t d21 = static_cast<uint64_t>(disp >> 4) & 0x1FFFFFULL;
+    if (rel.Type == IMAGE_REL_IA64_PCREL21M)
+      slots[slot] = patchIA64PCRel21M(slots[slot], d21);
+    else if (rel.Type == IMAGE_REL_IA64_PCREL21F)
+      slots[slot] = patchIA64PCRel21F(slots[slot], d21);
+    else
+      slots[slot] = patchIA64PCRel21B(slots[slot], d21);
+    break;
+  }
+  case IMAGE_REL_IA64_PCREL60X:
+  case IMAGE_REL_IA64_PCREL60B:
+  case IMAGE_REL_IA64_PCREL60F:
+  case IMAGE_REL_IA64_PCREL60I:
+  case IMAGE_REL_IA64_PCREL60M: {
+    int64_t disp = static_cast<int64_t>(s) + readIA64PCRel60(slots[1], slots[2]) +
+                   addend - static_cast<int64_t>(bundleP);
+    if (disp & 0xF) {
+      error("IA-64 PCREL60 relocation target is not 16-byte aligned in " +
+            toString(sec.file));
+      return;
+    }
+    uint64_t d60 = static_cast<uint64_t>(disp >> 4) & ((1ULL << 60) - 1);
+    patchIA64PCRel60(slots[1], slots[2], d60);
+    break;
+  }
+  case IMAGE_REL_IA64_GPREL22: {
+    if (!ctx.ia64GlobalPointerRVA) {
+      error("IA-64 GPREL22 relocation without global pointer in " +
+            toString(sec.file));
+      return;
+    }
+    int64_t delta = static_cast<int64_t>(s) -
+                    static_cast<int64_t>(*ctx.ia64GlobalPointerRVA) +
+                    readIA64Imm22(slots[slot]) + addend;
+    if (!isInt<22>(delta)) {
+      error("IA-64 GPREL22 relocation out of range in " + toString(sec.file));
+      return;
+    }
+    slots[slot] = patchIA64Imm22(slots[slot], static_cast<uint64_t>(delta));
+    break;
+  }
+  case IMAGE_REL_IA64_LTOFF22: {
+    if (!ctx.ia64GlobalPointerRVA) {
+      error("IA-64 LTOFF22 relocation without global pointer in " +
+            toString(sec.file));
+      return;
+    }
+    auto *sym =
+        dyn_cast_or_null<Defined>(sec.file->getSymbol(rel.SymbolTableIndex));
+    int64_t totalAddend = readIA64Imm22(slots[slot]) + addend;
+    Chunk *slotChunk =
+        sym ? ctx.ia64LtoffSlots.lookup({sym, totalAddend}) : nullptr;
+    if (!slotChunk) {
+      error("missing IA-64 LTOFF22 slot in " + toString(sec.file));
+      return;
+    }
+    int64_t delta = static_cast<int64_t>(slotChunk->getRVA()) -
+                    static_cast<int64_t>(*ctx.ia64GlobalPointerRVA);
+    if (!isInt<22>(delta)) {
+      error("IA-64 LTOFF22 relocation out of range in " + toString(sec.file));
+      return;
+    }
+    slots[slot] = patchIA64Imm22(slots[slot], static_cast<uint64_t>(delta));
+    break;
+  }
+  case IMAGE_REL_IA64_IMMGPREL64: {
+    if (!ctx.ia64GlobalPointerRVA) {
+      error("IA-64 IMMGPREL64 relocation without global pointer in " +
+            toString(sec.file));
+      return;
+    }
+    uint64_t delta = static_cast<uint64_t>(
+                         static_cast<int64_t>(s) -
+                         static_cast<int64_t>(*ctx.ia64GlobalPointerRVA)) +
+                     readIA64Imm64(slots[1], slots[2]) +
+                     static_cast<uint64_t>(addend);
+    patchIA64Imm64(slots[1], slots[2], delta);
+    break;
+  }
+  case IMAGE_REL_IA64_SECREL22:
+  case IMAGE_REL_IA64_SREL22: {
+    if (!checkSecRel(&sec, os))
+      return;
+    int64_t v = static_cast<int64_t>(s) - static_cast<int64_t>(os->getRVA()) +
+                readIA64Imm22(slots[slot]) + addend;
+    if (!isInt<22>(v)) {
+      error("IA-64 SECREL22/SREL22 relocation out of range in " +
+            toString(sec.file));
+      return;
+    }
+    slots[slot] = patchIA64Imm22(slots[slot], static_cast<uint64_t>(v));
+    break;
+  }
+  case IMAGE_REL_IA64_SREL14: {
+    if (!checkSecRel(&sec, os))
+      return;
+    int64_t v = static_cast<int64_t>(s) - static_cast<int64_t>(os->getRVA()) +
+                readIA64Imm14(slots[slot]) + addend;
+    if (!isInt<14>(v)) {
+      error("IA-64 SREL14 relocation out of range in " + toString(sec.file));
+      return;
+    }
+    slots[slot] = patchIA64Imm14(slots[slot], static_cast<uint64_t>(v));
+    break;
+  }
+  case IMAGE_REL_IA64_SECREL64I: {
+    if (!checkSecRel(&sec, os))
+      return;
+    uint64_t v = (s - os->getRVA()) + readIA64Imm64(slots[1], slots[2]) +
+                 static_cast<uint64_t>(addend);
+    patchIA64Imm64(slots[1], slots[2], v);
+    break;
+  }
+  default:
+    error("unsupported IA-64 relocation type 0x" + Twine::utohexstr(rel.Type) +
+          " in " + toString(sec.file));
+    return;
+  }
+
+  packIA64Bundle(bundlePtr, tmpl, slots[0], slots[1], slots[2]);
+}
+
+static std::optional<BaserelInfo> getBaserelIA64(const coff_relocation &rel) {
+  switch (rel.Type) {
+  case IMAGE_REL_IA64_DIR64:
+    return makeBaserel(rel, IMAGE_REL_BASED_DIR64);
+  case IMAGE_REL_IA64_IMM64:
+    return makeBaserel(rel, IMAGE_REL_BASED_IA64_IMM64);
+  case IMAGE_REL_IA64_DIR32:
+    return makeBaserel(rel, IMAGE_REL_BASED_HIGHLOW);
+  default:
+    return std::nullopt;
+  }
+}
+
 class AMD64TargetInfo final : public TargetInfo {
 public:
   using TargetInfo::TargetInfo;
@@ -2161,6 +2462,36 @@ public:
   }
 };
 
+class IA64TargetInfo final : public TargetInfo {
+public:
+  using TargetInfo::TargetInfo;
+
+  bool isMetadataRelocation(const coff_relocation &rel) const override {
+    return rel.Type == IMAGE_REL_IA64_ADDEND;
+  }
+
+  bool isAddendRelocation(const coff_relocation &rel) const override {
+    return rel.Type == IMAGE_REL_IA64_ADDEND;
+  }
+
+  int64_t getPairAddend(const SectionChunk &sec,
+                        const coff_relocation &rel) const override {
+    return getIA64TrailingAddend(sec, rel);
+  }
+
+  void applyRelocation(const SectionChunk &sec, uint8_t *off,
+                       const coff_relocation &rel, OutputSection *os,
+                       uint64_t s, uint64_t p) const override {
+    applyRelIA64(ctx, sec, off, rel, os, s, p, ctx.config.imageBase);
+  }
+
+  std::optional<BaserelInfo>
+  getBaserel(const SectionChunk &, const coff_relocation &rel, uint64_t,
+             std::optional<uint16_t>) const override {
+    return getBaserelIA64(rel);
+  }
+};
+
 } // namespace
 
 void TargetInfo::applyRelocation(const SectionChunk &sec, uint8_t *,
@@ -2198,6 +2529,8 @@ std::unique_ptr<TargetInfo> createTargetInfo(COFFLinkerContext &ctx,
   case IMAGE_FILE_MACHINE_RISCV32:
   case IMAGE_FILE_MACHINE_RISCV64:
     return std::make_unique<RISCVTargetInfo>(ctx);
+  case IMAGE_FILE_MACHINE_IA64:
+    return std::make_unique<IA64TargetInfo>(ctx);
   default:
     llvm_unreachable("unknown machine type");
   }
@@ -2303,6 +2636,155 @@ void applyArm64Branch26(uint8_t *off, int64_t v) {
   if (!isInt<28>(v))
     error("relocation out of range");
   or32(off, (v & 0x0FFFFFFC) >> 2);
+}
+
+void packIA64Bundle(uint8_t *buf, uint8_t tmpl, uint64_t s0, uint64_t s1,
+                    uint64_t s2) {
+  s0 &= IA64SlotMask;
+  s1 &= IA64SlotMask;
+  s2 &= IA64SlotMask;
+  uint64_t lo64 = (static_cast<uint64_t>(tmpl) & 0x1FULL) | (s0 << 5) |
+                  ((s1 & 0x3FFFFULL) << 46);
+  uint64_t hi64 = ((s1 >> 18) & 0x7FFFFFULL) | (s2 << 23);
+  write64le(buf, lo64);
+  write64le(buf + 8, hi64);
+}
+
+void unpackIA64Bundle(const uint8_t *buf, uint8_t &tmpl, uint64_t &s0,
+                      uint64_t &s1, uint64_t &s2) {
+  uint64_t lo64 = read64le(buf);
+  uint64_t hi64 = read64le(buf + 8);
+  tmpl = static_cast<uint8_t>(lo64 & 0x1FULL);
+  s0 = (lo64 >> 5) & IA64SlotMask;
+  s1 = ((lo64 >> 46) | ((hi64 & 0x7FFFFFULL) << 18)) & IA64SlotMask;
+  s2 = (hi64 >> 23) & IA64SlotMask;
+}
+
+uint64_t patchIA64Imm14(uint64_t slot, uint64_t v) {
+  constexpr uint64_t mask =
+      (1ULL << 36) | (0x3FULL << 27) | (0x7FULL << 13);
+  slot &= ~mask;
+  slot |= ((v >> 13) & 0x1ULL) << 36;
+  slot |= ((v >> 7) & 0x3FULL) << 27;
+  slot |= (v & 0x7FULL) << 13;
+  return slot & IA64SlotMask;
+}
+
+uint64_t patchIA64Imm22(uint64_t slot, uint64_t v) {
+  constexpr uint64_t mask =
+      (1ULL << 36) | (0x1FFULL << 27) | (0x1FULL << 22) | (0x7FULL << 13);
+  slot &= ~mask;
+  slot |= ((v >> 21) & 0x1ULL) << 36;
+  slot |= ((v >> 7) & 0x1FFULL) << 27;
+  slot |= ((v >> 16) & 0x1FULL) << 22;
+  slot |= (v & 0x7FULL) << 13;
+  return slot & IA64SlotMask;
+}
+
+void patchIA64Imm64(uint64_t &s1, uint64_t &s2, uint64_t v) {
+  s1 = (v >> 22) & IA64SlotMask;
+  constexpr uint64_t mask = (1ULL << 36) | (0x1FFULL << 27) |
+                            (0x1FULL << 22) | (1ULL << 21) | (0x7FULL << 13);
+  s2 &= ~mask;
+  s2 |= ((v >> 63) & 0x1ULL) << 36;
+  s2 |= ((v >> 7) & 0x1FFULL) << 27;
+  s2 |= ((v >> 16) & 0x1FULL) << 22;
+  s2 |= ((v >> 21) & 0x1ULL) << 21;
+  s2 |= (v & 0x7FULL) << 13;
+  s2 &= IA64SlotMask;
+}
+
+uint64_t patchIA64PCRel21B(uint64_t slot, uint64_t d21) {
+  constexpr uint64_t mask = (1ULL << 36) | (0xFFFFFULL << 13);
+  slot &= ~mask;
+  slot |= ((d21 >> 20) & 0x1ULL) << 36;
+  slot |= (d21 & 0xFFFFFULL) << 13;
+  return slot & IA64SlotMask;
+}
+
+uint64_t patchIA64PCRel21M(uint64_t slot, uint64_t d21) {
+  constexpr uint64_t mask =
+      (1ULL << 36) | (0x1FFFULL << 20) | (0x7FULL << 6);
+  slot &= ~mask;
+  slot |= ((d21 >> 20) & 0x1ULL) << 36;
+  slot |= ((d21 >> 7) & 0x1FFFULL) << 20;
+  slot |= (d21 & 0x7FULL) << 6;
+  return slot & IA64SlotMask;
+}
+
+uint64_t patchIA64PCRel21F(uint64_t slot, uint64_t d21) {
+  constexpr uint64_t mask = (1ULL << 36) | (0xFFFFFULL << 6);
+  slot &= ~mask;
+  slot |= ((d21 >> 20) & 0x1ULL) << 36;
+  slot |= (d21 & 0xFFFFFULL) << 6;
+  return slot & IA64SlotMask;
+}
+
+void patchIA64PCRel60(uint64_t &s1, uint64_t &s2, uint64_t d60) {
+  s1 = ((d60 >> 20) & 0x7FFFFFFFFFULL) << 2;
+  constexpr uint64_t mask = (1ULL << 36) | (0xFFFFFULL << 13);
+  s2 &= ~mask;
+  s2 |= ((d60 >> 59) & 0x1ULL) << 36;
+  s2 |= (d60 & 0xFFFFFULL) << 13;
+  s2 &= IA64SlotMask;
+}
+
+int64_t readIA64Imm14(uint64_t slot) {
+  uint64_t v = (((slot >> 36) & 0x1ULL) << 13) |
+               (((slot >> 27) & 0x3FULL) << 7) | ((slot >> 13) & 0x7FULL);
+  return SignExtend64<14>(v);
+}
+
+int64_t readIA64Imm22(uint64_t slot) {
+  uint64_t v = (((slot >> 36) & 0x1ULL) << 21) |
+               (((slot >> 22) & 0x1FULL) << 16) |
+               (((slot >> 27) & 0x1FFULL) << 7) | ((slot >> 13) & 0x7FULL);
+  return SignExtend64<22>(v);
+}
+
+uint64_t readIA64Imm64(uint64_t s1, uint64_t s2) {
+  return (((s2 >> 36) & 0x1ULL) << 63) | ((s1 & IA64SlotMask) << 22) |
+         (((s2 >> 21) & 0x1ULL) << 21) | (((s2 >> 22) & 0x1FULL) << 16) |
+         (((s2 >> 27) & 0x1FFULL) << 7) | ((s2 >> 13) & 0x7FULL);
+}
+
+int64_t readIA64PCRel21B(uint64_t slot) {
+  uint64_t d21 =
+      (((slot >> 36) & 0x1ULL) << 20) | ((slot >> 13) & 0xFFFFFULL);
+  return SignExtend64<25>(d21 << 4);
+}
+
+int64_t readIA64PCRel21M(uint64_t slot) {
+  uint64_t d21 = (((slot >> 36) & 0x1ULL) << 20) |
+                 (((slot >> 20) & 0x1FFFULL) << 7) | ((slot >> 6) & 0x7FULL);
+  return SignExtend64<25>(d21 << 4);
+}
+
+int64_t readIA64PCRel21F(uint64_t slot) {
+  uint64_t d21 =
+      (((slot >> 36) & 0x1ULL) << 20) | ((slot >> 6) & 0xFFFFFULL);
+  return SignExtend64<25>(d21 << 4);
+}
+
+int64_t readIA64PCRel60(uint64_t s1, uint64_t s2) {
+  uint64_t d60 = (((s2 >> 36) & 0x1ULL) << 59) |
+                 (((s1 >> 2) & 0x7FFFFFFFFFULL) << 20) |
+                 ((s2 >> 13) & 0xFFFFFULL);
+  return static_cast<int64_t>(d60 << 4);
+}
+
+int64_t getIA64TrailingAddend(ArrayRef<coff_relocation> relocs,
+                              const coff_relocation &rel) {
+  const coff_relocation *next = &rel + 1;
+  if (&rel >= relocs.data() && next < relocs.end() &&
+      next->Type == IMAGE_REL_IA64_ADDEND)
+    return SignExtend64<32>(next->VirtualAddress);
+  return 0;
+}
+
+int64_t getIA64TrailingAddend(const SectionChunk &sec,
+                              const coff_relocation &rel) {
+  return getIA64TrailingAddend(sec.getRelocs(), rel);
 }
 
 } // namespace lld::coff

@@ -144,6 +144,19 @@ void elf::addReservedSymbols(Ctx &ctx) {
   if (ctx.arg.emachine == EM_ALPHA || ctx.arg.emachine == EM_ALPHA_STD) {
     ctx.sym.alphaGp = addOptionalRegular(ctx, "_gp", ctx.out.elfHeader.get(),
                                          0x8000, STV_HIDDEN);
+  } else if (ctx.arg.emachine == EM_IA_64) {
+    // Define __gp for IA-64 if not already defined by an input object or
+    // linker script. Its section and centered offset over SHF_IA_64_SHORT
+    // sections are assigned once output sections are laid out.
+    Symbol *s = ctx.symtab->find("__gp");
+    if (!s || (!s->isDefined() && !s->isCommon())) {
+      s = ctx.symtab->addSymbol(Defined{ctx.internalFile, "__gp", STB_GLOBAL,
+                                        STV_HIDDEN, STT_OBJECT, 0, 0,
+                                        ctx.out.elfHeader.get()});
+      s->isUsedInRegularObj = true;
+      ctx.synthesizedSymbols.push_back(s);
+      ctx.sym.ia64Gp = cast<Defined>(s);
+    }
   } else if (ctx.arg.emachine == EM_MIPS) {
     auto addAbsolute = [&](StringRef name) {
       Symbol *sym =
@@ -619,6 +632,20 @@ static bool isRelroSection(Ctx &ctx, const OutputSection *sec) {
       ctx.in.got && sec == ctx.in.got->getParent())
     return false;
 
+  // IA-64 addresses .got, .got.plt, .IA_64.pltoff, .sdata, and .sbss via a
+  // single signed 22-bit displacement from __gp. Keep short data sections out
+  // of RELRO so they remain contiguous regardless of .data size. In contrast,
+  // .opd is only written during startup relocations in PIC/PIE and benefits
+  // from RELRO protection.
+  if (ctx.arg.emachine == EM_IA_64) {
+    if (ctx.in.ia64Opd && sec == ctx.in.ia64Opd->getParent())
+      return true;
+    if ((flags & SHF_IA_64_SHORT) || sec->name == ".got" ||
+        sec->name == ".got.plt" || sec->name == ".IA_64.pltoff" ||
+        sec->name == ".sdata" || sec->name == ".sbss")
+      return false;
+  }
+
   // Once initialized, TLS data segments are used as data templates
   // for a thread-local storage. For each new thread, runtime
   // allocates memory for a TLS and copy templates there. No thread
@@ -832,6 +859,26 @@ unsigned elf::getSectionRank(Ctx &ctx, OutputSection &osec) {
     }
   }
 
+  if (ctx.arg.emachine == EM_IA_64 && isWrite && !isExec && !osec.relro) {
+    // Keep all GP-addressable short sections contiguous between .data and .bss:
+    //   .data -> .got -> .got.plt -> .IA_64.pltoff -> .sdata -> .sbss -> .bss
+    StringRef name = osec.name;
+    bool isShort = (osec.flags & SHF_IA_64_SHORT) || name == ".sdata" ||
+                   name == ".sbss";
+    if (osec.type == SHT_NOBITS) {
+      if (!isShort)
+        rank |= 1;
+    } else if (name == ".got") {
+      rank |= 1;
+    } else if (name == ".got.plt") {
+      rank |= 2;
+    } else if (name == ".IA_64.pltoff") {
+      rank |= 3;
+    } else if (isShort) {
+      rank |= 4;
+    }
+  }
+
   if (ctx.arg.emachine == EM_RISCV) {
     // .sdata and .sbss are placed closer to make GP relaxation more profitable
     // and match GNU ld.
@@ -912,9 +959,14 @@ template <class ELFT> void Writer<ELFT>::setReservedSymbolSections() {
     // The _GLOBAL_OFFSET_TABLE_ symbol is defined by target convention usually
     // to the start of the .got or .got.plt section.
     InputSection *sec = ctx.in.gotPlt.get();
-    if (!ctx.target->gotBaseSymInGotPlt)
-      sec = ctx.in.mipsGot ? cast<InputSection>(ctx.in.mipsGot.get())
-                           : cast<InputSection>(ctx.in.got.get());
+    if (!ctx.target->gotBaseSymInGotPlt) {
+      if (ctx.in.mipsGot)
+        sec = ctx.in.mipsGot.get();
+      else if (ctx.in.ia64Got)
+        sec = ctx.in.ia64Got.get();
+      else
+        sec = ctx.in.got.get();
+    }
     ctx.sym.globalOffsetTable->section = sec;
   }
 
@@ -976,6 +1028,31 @@ template <class ELFT> void Writer<ELFT>::setReservedSymbolSections() {
   if (ctx.sym.alphaGp) {
     ctx.sym.alphaGp->section = ctx.in.got.get();
     ctx.sym.alphaGp->value = 0x8000;
+  }
+
+  if (ctx.sym.ia64Gp) {
+    // Anchor __gp to the first short-data section (or first writable section
+    // if none exist). The exact centered offset within [-2 MiB, +2 MiB) is
+    // finalized once section addresses are assigned.
+    OutputSection *shortSec = nullptr;
+    OutputSection *rwSec = nullptr;
+    for (OutputSection *os : ctx.outputSections) {
+      if (!(os->flags & SHF_ALLOC))
+        continue;
+      if (!shortSec && ((os->flags & SHF_IA_64_SHORT) || os->name == ".got" ||
+                        os->name == ".got.plt" || os->name == ".IA_64.pltoff" ||
+                        os->name == ".sdata" || os->name == ".sbss"))
+        shortSec = os;
+      if (!rwSec && (os->flags & SHF_WRITE) && !(os->flags & SHF_TLS))
+        rwSec = os;
+    }
+    if (shortSec) {
+      ctx.sym.ia64Gp->section = shortSec;
+      ctx.sym.ia64Gp->value = 0;
+    } else if (rwSec) {
+      ctx.sym.ia64Gp->section = rwSec;
+      ctx.sym.ia64Gp->value = 0;
+    }
   }
 
   // Setup MIPS _gp_disp/__gnu_local_gp symbols which should
@@ -1643,6 +1720,8 @@ template <class ELFT> void Writer<ELFT>::finalizeAddressDependentContent() {
     finalizeSynthetic(ctx, ctx.in.got.get());
     if (ctx.in.mipsGot)
       ctx.in.mipsGot->updateAllocSize(ctx);
+    if (ctx.arg.emachine == EM_IA_64)
+      changed |= updateIA64Gp(ctx);
 
     // The R_AARCH64_AUTH_RELATIVE has a smaller addend field as bits [63:32]
     // encode the signing schema. We've put relocations in .relr.auth.dyn
@@ -2177,6 +2256,17 @@ template <class ELFT> void Writer<ELFT>::finalizeSections() {
     }
     if (ctx.arg.emachine == EM_RISCV)
       addPhdrForSection(SHT_RISCV_ATTRIBUTES, PT_RISCV_ATTRIBUTES, PF_R);
+    if (ctx.arg.emachine == EM_IA_64) {
+      size_t prevPhdrs = ctx.phdrs.size();
+      addPhdrForSection(SHT_IA_64_UNWIND, PT_IA_64_UNWIND, PF_R);
+      if (ctx.phdrs.size() == prevPhdrs && !ctx.script->hasPhdrsCommands())
+        if (OutputSection *sec = findSection(ctx, ".IA_64.unwind");
+            sec && (sec->flags & SHF_ALLOC)) {
+          auto entry = std::make_unique<PhdrEntry>(ctx, PT_IA_64_UNWIND, PF_R);
+          entry->add(sec);
+          ctx.phdrs.push_back(std::move(entry));
+        }
+    }
     ctx.out.programHeaders->size = sizeof(Elf_Phdr) * ctx.phdrs.size();
 
     // Find the TLS segment. This happens before the section layout loop so that
@@ -2208,6 +2298,9 @@ template <class ELFT> void Writer<ELFT>::finalizeSections() {
     finalizeSynthetic(ctx, ctx.in.shStrTab.get());
     finalizeSynthetic(ctx, ctx.in.strTab.get());
     finalizeSynthetic(ctx, ctx.in.got.get());
+    finalizeSynthetic(ctx, ctx.in.ia64Got.get());
+    finalizeSynthetic(ctx, ctx.in.ia64Opd.get());
+    finalizeSynthetic(ctx, ctx.in.ia64PltOff.get());
     finalizeSynthetic(ctx, ctx.in.mipsGot.get());
     finalizeSynthetic(ctx, ctx.in.igotPlt.get());
     finalizeSynthetic(ctx, ctx.in.gotPlt.get());
@@ -3030,10 +3123,18 @@ template <class ELFT> void Writer<ELFT>::openFile() {
 }
 
 template <class ELFT> void Writer<ELFT>::writeSectionsBinary() {
-  parallel::TaskGroup tg;
-  for (OutputSection *sec : ctx.outputSections)
-    if (sec->flags & SHF_ALLOC)
-      sec->writeTo<ELFT>(ctx, ctx.bufferStart + sec->offset, tg);
+  {
+    parallel::TaskGroup tg;
+    for (OutputSection *sec : ctx.outputSections)
+      if (sec->flags & SHF_ALLOC)
+        sec->writeTo<ELFT>(ctx, ctx.bufferStart + sec->offset, tg);
+  }
+  if (!ctx.arg.relocatable && ctx.arg.emachine == EM_IA_64) {
+    for (OutputSection *sec : ctx.outputSections)
+      if (sec->type != SHT_NOBITS && (sec->flags & SHF_ALLOC) &&
+          (sec->type == SHT_IA_64_UNWIND || sec->name == ".IA_64.unwind"))
+        sortIA64UnwindTable(ctx.bufferStart + sec->offset, sec->size);
+  }
 }
 
 static void fillTrap(std::array<uint8_t, 4> trapInstr, uint8_t *i,
@@ -3103,6 +3204,15 @@ template <class ELFT> void Writer<ELFT>::writeSections() {
     for (OutputSection *sec : ctx.outputSections)
       if (!isStaticRelSecType(sec->type))
         sec->writeTo<ELFT>(ctx, ctx.bufferStart + sec->offset, tg);
+  }
+
+  // Sort the relocated 24-byte {Start, End, Info} entries in .IA_64.unwind
+  // by ascending Start offset as required by the Itanium runtime unwinder.
+  if (!ctx.arg.relocatable && ctx.arg.emachine == EM_IA_64) {
+    for (OutputSection *sec : ctx.outputSections)
+      if (sec->type != SHT_NOBITS && (sec->flags & SHF_ALLOC) &&
+          (sec->type == SHT_IA_64_UNWIND || sec->name == ".IA_64.unwind"))
+        sortIA64UnwindTable(ctx.bufferStart + sec->offset, sec->size);
   }
 
   // Finally, check that all dynamic relocation addends were written correctly.
