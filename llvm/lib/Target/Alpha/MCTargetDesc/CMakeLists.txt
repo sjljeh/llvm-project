@@ -1,6 +1,5 @@
 add_llvm_component_library(LLVMAlphaDesc
   AlphaAsmBackend.cpp
-  AlphaAsmParser.cpp
   AlphaELFObjectWriter.cpp
   AlphaInstPrinter.cpp
   AlphaMCCodeEmitter.cpp
@@ -13,7 +12,6 @@ add_llvm_component_library(LLVMAlphaDesc
   LINK_COMPONENTS
   AlphaInfo
   MC
-  MCParser
   Support
   TargetParser
 

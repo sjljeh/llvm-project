@@ -52,8 +52,6 @@ MCStreamer *createAlphaWinCOFFStreamer(MCContext &C,
 
 void initLLVMToCVRegMapping(MCRegisterInfo *MRI);
 
-void registerAlphaAsmParser();
-
 namespace Alpha {
 enum Specifier : uint16_t {
   S_None = 0,

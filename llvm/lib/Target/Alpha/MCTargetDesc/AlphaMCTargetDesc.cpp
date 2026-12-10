@@ -143,6 +143,8 @@ static MCTargetStreamer *
 createAlphaObjectTargetStreamer(MCStreamer &S, const MCSubtargetInfo &STI) {
   if (STI.getTargetTriple().isOSBinFormatELF())
     return new AlphaTargetELFStreamer(S);
+  if (STI.getTargetTriple().isOSBinFormatCOFF())
+    return new AlphaTargetCOFFStreamer(S);
   return new AlphaTargetStreamer(S);
 }
 
@@ -193,6 +195,4 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeAlphaTargetMC() 
                                                createAlphaObjectTargetStreamer);
   TargetRegistry::RegisterNullTargetStreamer(getTheAlphaTarget(),
                                              createAlphaNullTargetStreamer);
-
-  registerAlphaAsmParser();
 }

@@ -9,6 +9,7 @@
 #ifndef LLVM_LIB_TARGET_ALPHA_MCTARGETDESC_ALPHA_INSTPRINTER_H
 #define LLVM_LIB_TARGET_ALPHA_MCTARGETDESC_ALPHA_INSTPRINTER_H
 
+#include "AlphaMCTargetDesc.h"
 #include "llvm/MC/MCInstPrinter.h"
 
 namespace llvm {
@@ -22,7 +23,8 @@ public:
   std::pair<const char *, uint64_t>
   getMnemonic(const MCInst &MI) const override;
   void printInstruction(const MCInst *MI, uint64_t Address, raw_ostream &OS);
-  static const char *getRegisterName(MCRegister Reg);
+  static const char *getRegisterName(MCRegister Reg,
+                                     unsigned AltIdx = Alpha::NoRegAltName);
 
   void printRegName(raw_ostream &OS, MCRegister Reg) override;
   void printInst(const MCInst *MI, uint64_t Address, StringRef Annot,

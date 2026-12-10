@@ -3,6 +3,7 @@ if(NOT "Alpha" IN_LIST LLVM_TARGETS_TO_BUILD)
 endif()
 
 set(LLVM_LINK_COMPONENTS
+  AlphaAsmParser
   AlphaDesc
   AlphaInfo
   MC

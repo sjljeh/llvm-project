@@ -374,6 +374,7 @@ int llvm_asaxp_main(int Argc, char **Argv, const ToolContext &) {
 
   LLVMInitializeAlphaTargetInfo();
   LLVMInitializeAlphaTargetMC();
+  LLVMInitializeAlphaAsmParser();
   return assembleInput(ProgName, Argv[0], Inputs.front(), OutputPath, TheTriple,
                        CPU, TASO, Args, errs());
 }

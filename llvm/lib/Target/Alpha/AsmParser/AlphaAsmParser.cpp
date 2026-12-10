@@ -6,34 +6,38 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "AlphaMCTargetDesc.h"
+#include "MCTargetDesc/AlphaMCTargetDesc.h"
+#include "MCTargetDesc/AlphaTargetStreamer.h"
 #include "TargetInfo/AlphaTargetInfo.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/BinaryFormat/COFF.h"
-#include "llvm/BinaryFormat/ELF.h"
 #include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCInst.h"
 #include "llvm/MC/MCInstrInfo.h"
-#include "llvm/MC/MCObjectFileInfo.h"
 #include "llvm/MC/MCParser/AsmLexer.h"
 #include "llvm/MC/MCParser/MCAsmParser.h"
 #include "llvm/MC/MCParser/MCParsedAsmOperand.h"
 #include "llvm/MC/MCParser/MCTargetAsmParser.h"
 #include "llvm/MC/MCRegister.h"
+#include "llvm/MC/MCRegisterInfo.h"
 #include "llvm/MC/MCSectionCOFF.h"
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/MC/MCSubtargetInfo.h"
-#include "llvm/MC/MCSymbolELF.h"
+#include "llvm/MC/MCSymbol.h"
 #include "llvm/MC/TargetRegistry.h"
+#include "llvm/Support/Compiler.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
 #include <optional>
 #include <string>
 
 using namespace llvm;
+
+#define GET_REGISTER_MATCHER
+#include "AlphaGenAsmMatcher.inc"
 
 namespace {
 
@@ -116,45 +120,6 @@ public:
   }
 };
 
-static unsigned getAlphaRegNumber(MCRegister Reg) {
-  switch (Reg.id()) {
-  case Alpha::R0:  case Alpha::F0:  return 0;
-  case Alpha::R1:  case Alpha::F1:  return 1;
-  case Alpha::R2:  case Alpha::F2:  return 2;
-  case Alpha::R3:  case Alpha::F3:  return 3;
-  case Alpha::R4:  case Alpha::F4:  return 4;
-  case Alpha::R5:  case Alpha::F5:  return 5;
-  case Alpha::R6:  case Alpha::F6:  return 6;
-  case Alpha::R7:  case Alpha::F7:  return 7;
-  case Alpha::R8:  case Alpha::F8:  return 8;
-  case Alpha::R9:  case Alpha::F9:  return 9;
-  case Alpha::R10: case Alpha::F10: return 10;
-  case Alpha::R11: case Alpha::F11: return 11;
-  case Alpha::R12: case Alpha::F12: return 12;
-  case Alpha::R13: case Alpha::F13: return 13;
-  case Alpha::R14: case Alpha::F14: return 14;
-  case Alpha::R15: case Alpha::F15: return 15;
-  case Alpha::R16: case Alpha::F16: return 16;
-  case Alpha::R17: case Alpha::F17: return 17;
-  case Alpha::R18: case Alpha::F18: return 18;
-  case Alpha::R19: case Alpha::F19: return 19;
-  case Alpha::R20: case Alpha::F20: return 20;
-  case Alpha::R21: case Alpha::F21: return 21;
-  case Alpha::R22: case Alpha::F22: return 22;
-  case Alpha::R23: case Alpha::F23: return 23;
-  case Alpha::R24: case Alpha::F24: return 24;
-  case Alpha::R25: case Alpha::F25: return 25;
-  case Alpha::R26: case Alpha::F26: return 26;
-  case Alpha::R27: case Alpha::F27: return 27;
-  case Alpha::R28: case Alpha::F28: return 28;
-  case Alpha::R29: case Alpha::F29: return 29;
-  case Alpha::R30: case Alpha::F30: return 30;
-  case Alpha::R31: case Alpha::F31: return 31;
-  default:
-    return 0;
-  }
-}
-
 class AlphaAsmParser : public MCTargetAsmParser {
   // Instruction classification used between parseInstruction and
   // matchAndEmitInstruction.
@@ -163,14 +128,12 @@ class AlphaAsmParser : public MCTargetAsmParser {
     MCInstStandard,
     Operate,
     UnaryOperate,
+    Amask,
     Memory,
     StoreCond,
-    DirectMem,       // stq_u
-    DirectOperate,   // extql/ext*h, ins*, msk*, zap, addl/v, etc.
-    DirectZeroOp,    // trapb, excb
-    DirectPrefetch,  // fetch, fetch_m, ecb, wh64
-    FP3Op,           // adds, subs, muls, divs, addt, subt, mult, divt, cmpt*, cpys*
-    FP2Op,           // sqrts, sqrtt, cvtqs, cvtqt, cvttq, cvtst, cvtts, cvtlq, cvtql
+    Prefetch,        // fetch, fetch_m, ecb, wh64, wh64en
+    FP3Op,           // adds..divt (all qualifiers), cmpt*, cpys*
+    FP2Op,           // sqrts/sqrtt, cvt* (all qualifiers)
     FPCmov,          // fcmov*
     IntToFP,         // itofs, itoft
     FPToInt,         // ftois, ftoit
@@ -180,6 +143,7 @@ class AlphaAsmParser : public MCTargetAsmParser {
     Jump,            // jmp, jsr, ret, jsr_coroutine
     PAL,             // call_pal
     RPCC,            // rpcc
+    SingleReg,       // implver
     MacroNop,        // nop
     MacroFNop,       // fnop
     MacroClr,        // clr
@@ -228,14 +192,13 @@ class AlphaAsmParser : public MCTargetAsmParser {
   ParsedKind CurKind = ParsedKind::None;
   std::string CurMnemonic;
   std::string CurQualifier;
-  unsigned CurRawOpcode = 0;
-  unsigned CurRawFunc = 0;
   unsigned CurJumpType = 0; // 0=jmp, 1=jsr, 2=ret, 3=jsr_coroutine
   MCRegister CurJumpRa = Alpha::R31;
   MCRegister CurJumpRb = Alpha::R26;
   int64_t CurJumpHint = 0;
   MCRegister CurBranchLinkReg = Alpha::R31;
   bool CurLDAImplicitBase = false;
+  bool CurIsOverflowOp = false;
 
   // Active and pending procedure metadata for COFF .pdata / symbol emission.
   ProcInfo CurProc;
@@ -304,20 +267,17 @@ public:
         return false;
       }
       StringRef Kind = getParser().getTok().getString();
-      unsigned Other;
-      if (Kind.equals_insensitive("no"))
-        Other = ELF::STO_ALPHA_NOPV;
-      else if (Kind.equals_insensitive("std"))
-        Other = ELF::STO_ALPHA_STD_GPLOAD;
-      else {
+      if (!Kind.equals_insensitive("no") && !Kind.equals_insensitive("std")) {
         Error(getParser().getTok().getLoc(),
               "expected 'no' or 'std' after .usepv symbol");
         getParser().eatToEndOfStatement();
         return false;
       }
+      std::string LowerKind = Kind.lower();
       getParser().Lex();
-      auto *ELFSym = cast<MCSymbolELF>(Symbol);
-      ELFSym->setOther((ELFSym->getOther() & 0x3) | Other);
+      if (auto *TS = static_cast<AlphaTargetStreamer *>(
+              getStreamer().getTargetStreamer()))
+        TS->emitDirectiveUsePV(Symbol, LowerKind);
       if (parseEndOfStatement())
         getParser().eatToEndOfStatement();
       return false;
@@ -393,14 +353,13 @@ public:
     CurKind = ParsedKind::None;
     CurMnemonic = Name.lower();
     CurQualifier.clear();
-    CurRawOpcode = 0;
-    CurRawFunc = 0;
     CurJumpType = 0;
     CurJumpRa = Alpha::R31;
     CurJumpRb = Alpha::R26;
     CurJumpHint = 0;
     CurBranchLinkReg = Alpha::R31;
     CurLDAImplicitBase = false;
+    CurIsOverflowOp = false;
 
     Operands.push_back(AlphaOperand::createToken(Name, NameLoc));
 
@@ -417,21 +376,17 @@ public:
     StringRef Mnemonic = CurMnemonic;
 
     // Zero-operand architectural instructions.
-    if (Mnemonic == "unop" || Mnemonic == "mb" || Mnemonic == "wmb") {
+    if (unsigned ZeroOpc = StringSwitch<unsigned>(Mnemonic)
+                               .Case("unop", Alpha::UNOP)
+                               .Case("trapb", Alpha::TRAPB)
+                               .Case("excb", Alpha::EXCB)
+                               .Case("mb", Alpha::MB)
+                               .Case("wmb", Alpha::WMB)
+                               .Default(0)) {
       if (!CurQualifier.empty())
         return Error(NameLoc, "unexpected qualifier on instruction");
       CurKind = ParsedKind::MCInstStandard;
-      CurrentOpcode = Mnemonic == "unop" ? Alpha::UNOP
-                                         : (Mnemonic == "mb" ? Alpha::MB
-                                                             : Alpha::WMB);
-      return parseEndOfInstruction();
-    }
-    if (Mnemonic == "trapb" || Mnemonic == "excb") {
-      if (!CurQualifier.empty())
-        return Error(NameLoc, "unexpected qualifier on instruction");
-      CurKind = ParsedKind::DirectZeroOp;
-      CurRawOpcode = 0x18;
-      CurRawFunc = Mnemonic == "trapb" ? 0x0000 : 0x0400;
+      CurrentOpcode = ZeroOpc;
       return parseEndOfInstruction();
     }
 
@@ -443,19 +398,18 @@ public:
       return parseEndOfInstruction();
     }
 
-    // Prefetch / cache-hint Mfc instructions: fetch, fetch_m, ecb, wh64.
-    if (Mnemonic == "fetch" || Mnemonic == "fetch_m" || Mnemonic == "ecb" ||
-        Mnemonic == "wh64") {
+    // Prefetch / cache-hint Mfc instructions: fetch, fetch_m, ecb, wh64, wh64en.
+    if (unsigned PrefOpc = StringSwitch<unsigned>(Mnemonic)
+                               .Case("fetch", Alpha::FETCH)
+                               .Case("fetch_m", Alpha::FETCH_M)
+                               .Case("ecb", Alpha::ECB)
+                               .Case("wh64", Alpha::WH64)
+                               .Case("wh64en", Alpha::WH64EN)
+                               .Default(0)) {
       if (!CurQualifier.empty())
         return Error(NameLoc, "unexpected qualifier on instruction");
-      CurKind = ParsedKind::DirectPrefetch;
-      CurRawOpcode = 0x18;
-      CurRawFunc = StringSwitch<unsigned>(Mnemonic)
-                       .Case("fetch", 0x8000)
-                       .Case("fetch_m", 0xA000)
-                       .Case("ecb", 0xE800)
-                       .Case("wh64", 0xF800)
-                       .Default(0);
+      CurKind = ParsedKind::Prefetch;
+      CurrentOpcode = PrefOpc;
       return parsePrefetchInstruction(Operands);
     }
 
@@ -468,11 +422,19 @@ public:
       return parseRPCCInstruction(Operands);
     }
 
+    // Architecture mask: amask $Rb|lit, $Rc.
+    if (Mnemonic == "amask") {
+      if (!CurQualifier.empty())
+        return Error(NameLoc, "unexpected qualifier on instruction");
+      CurKind = ParsedKind::Amask;
+      return parseAmaskInstruction(Operands);
+    }
+
     // Architecture implementation version: implver $Rc.
     if (Mnemonic == "implver") {
       if (!CurQualifier.empty())
         return Error(NameLoc, "unexpected qualifier on instruction");
-      CurKind = ParsedKind::RPCC;
+      CurKind = ParsedKind::SingleReg;
       CurrentOpcode = Alpha::IMPLVER;
       return parseSingleRegInstruction(Operands);
     }
@@ -580,7 +542,7 @@ public:
       return parseLoadImmMacro(Operands);
     }
 
-    // Unary integer operate instructions (2-operand GPR): sextb, sextw, ct*.
+    // Unary integer operate instructions (2-operand GPR): sextb, sextw, ct*, MVI.
     if (unsigned UnaryOpc = lookupUnaryOperateOpcode(Mnemonic)) {
       if (!CurQualifier.empty())
         return Error(NameLoc, "unexpected qualifier on instruction");
@@ -616,8 +578,7 @@ public:
       if (!CurQualifier.empty())
         return Error(NameLoc, "unexpected qualifier on instruction");
       CurKind = ParsedKind::FPCR;
-      CurRawOpcode = 0x17;
-      CurRawFunc = Mnemonic == "mf_fpcr" ? 0x025 : 0x024;
+      CurrentOpcode = Mnemonic == "mf_fpcr" ? Alpha::MF_FPCR : Alpha::MT_FPCR;
       return parseFPCRInstruction(Operands);
     }
 
@@ -632,34 +593,30 @@ public:
 
     // Floating-point 3-operand instructions (IEEE ALU/compare + cpys*).
     if (isFP3OpMnemonic(Mnemonic)) {
-      unsigned RawOpc = 0, RawFunc = 0, StdOpc = 0;
-      if (!resolveFP3Op(Mnemonic, CurQualifier, RawOpc, RawFunc, StdOpc))
+      unsigned ResolvedOpc = resolveFP3Op(Mnemonic, CurQualifier);
+      if (!ResolvedOpc)
         return Error(NameLoc, "unsupported floating-point qualifier");
       CurKind = ParsedKind::FP3Op;
-      CurRawOpcode = RawOpc;
-      CurRawFunc = RawFunc;
-      CurrentOpcode = StdOpc;
+      CurrentOpcode = ResolvedOpc;
       return parseThreeFPRInstruction(Operands);
     }
 
     // Floating-point 2-operand instructions (sqrt, cvt*).
     if (isFP2OpMnemonic(Mnemonic)) {
-      unsigned RawOpc = 0, RawFunc = 0, StdOpc = 0;
-      if (!resolveFP2Op(Mnemonic, CurQualifier, RawOpc, RawFunc, StdOpc))
+      unsigned ResolvedOpc = resolveFP2Op(Mnemonic, CurQualifier);
+      if (!ResolvedOpc)
         return Error(NameLoc, "unsupported floating-point qualifier");
       CurKind = ParsedKind::FP2Op;
-      CurRawOpcode = RawOpc;
-      CurRawFunc = RawFunc;
-      CurrentOpcode = StdOpc;
+      CurrentOpcode = ResolvedOpc;
       return parseTwoFPRInstruction(Operands);
     }
 
     // Integer 3-operand operate instructions (including /v overflow variants).
     if (lookupOperateOpcode(Mnemonic)) {
       if (!CurQualifier.empty()) {
-        if (CurQualifier == "v" &&
-            resolveIntOverflowOperate(Mnemonic, CurRawOpcode, CurRawFunc)) {
-          CurKind = ParsedKind::DirectOperate;
+        if (CurQualifier == "v" && hasIntOverflowVariant(Mnemonic)) {
+          CurIsOverflowOp = true;
+          CurKind = ParsedKind::Operate;
           return parseOperateInstruction(Operands);
         }
         return Error(NameLoc, "unsupported qualifier on integer operate");
@@ -669,25 +626,7 @@ public:
       return parseOperateInstruction(Operands);
     }
 
-    // Direct-encoded byte/mask/insert/extract/zap 3-operand instructions.
-    if (resolveDirectOperate(Mnemonic, CurRawOpcode, CurRawFunc)) {
-      if (!CurQualifier.empty())
-        return Error(NameLoc, "unexpected qualifier on instruction");
-      CurKind = ParsedKind::DirectOperate;
-      return parseOperateInstruction(Operands);
-    }
-
-    // Unaligned quadword store: stq_u.
-    if (Mnemonic == "stq_u") {
-      if (!CurQualifier.empty())
-        return Error(NameLoc, "unexpected qualifier on instruction");
-      CurKind = ParsedKind::DirectMem;
-      CurRawOpcode = 0x0F;
-      return parseMemoryInstruction(Operands, /*IsFP=*/false,
-                                    /*AllowImplicitBase=*/false);
-    }
-
-    // Standard memory instructions (integer, FP, LL/SC).
+    // Standard memory instructions (integer, FP, unaligned, LL/SC).
     if (unsigned MemOpc = lookupMemoryOpcode(Mnemonic)) {
       if (!CurQualifier.empty())
         return Error(NameLoc, "unexpected qualifier on instruction");
@@ -707,65 +646,35 @@ public:
                                OperandVector &Operands, MCStreamer &Out,
                                uint64_t &ErrorInfo,
                                bool MatchingInlineAsm) override {
-    auto EmitWord = [&](uint32_t Word) { Out.emitInt32(Word); };
-
     switch (CurKind) {
     case ParsedKind::None:
       return Error(IDLoc, "Alpha instruction parsing is not implemented");
 
-    case ParsedKind::DirectZeroOp:
-      EmitWord((CurRawOpcode << 26) | (CurRawFunc & 0xFFFF));
-      return false;
-
-    case ParsedKind::DirectPrefetch: {
-      unsigned Rb =
-          getAlphaRegNumber(static_cast<AlphaOperand &>(*Operands[1]).getReg());
-      EmitWord((CurRawOpcode << 26) | (31U << 21) | (Rb << 16) |
-               (CurRawFunc & 0xFFFF));
+    case ParsedKind::Prefetch: {
+      MCRegister Rb = static_cast<AlphaOperand &>(*Operands[1]).getReg();
+      MCInst Inst;
+      Inst.setLoc(IDLoc);
+      Inst.setOpcode(CurrentOpcode);
+      Inst.addOperand(MCOperand::createReg(Rb));
+      Out.emitInstruction(Inst, getSTI());
       return false;
     }
 
-    case ParsedKind::DirectMem: {
-      unsigned Ra =
-          getAlphaRegNumber(static_cast<AlphaOperand &>(*Operands[1]).getReg());
-      auto &DispOp = static_cast<AlphaOperand &>(*Operands[2]);
-      unsigned Rb =
-          getAlphaRegNumber(static_cast<AlphaOperand &>(*Operands[3]).getReg());
-      int64_t Disp = 0;
-      if (DispOp.isImm()) {
-        Disp = DispOp.getImm();
-      } else if (DispOp.isExpr() && DispOp.getExpr()->evaluateAsAbsolute(Disp)) {
-        // Folded absolute expression.
+    case ParsedKind::Amask: {
+      auto &Src = static_cast<AlphaOperand &>(*Operands[1]);
+      MCRegister Dst = static_cast<AlphaOperand &>(*Operands[2]).getReg();
+      MCInst Inst;
+      Inst.setLoc(IDLoc);
+      if (Src.isReg()) {
+        Inst.setOpcode(Alpha::AMASK);
+        Inst.addOperand(MCOperand::createReg(Dst));
+        Inst.addOperand(MCOperand::createReg(Src.getReg()));
       } else {
-        return Error(DispOp.getStartLoc(),
-                     "symbolic displacement unsupported for stq_u");
+        Inst.setOpcode(Alpha::AMASKi);
+        Inst.addOperand(MCOperand::createReg(Dst));
+        Inst.addOperand(MCOperand::createImm(Src.getImm()));
       }
-      if (!isInt<16>(Disp))
-        return Error(DispOp.getStartLoc(),
-                     "Alpha memory displacement out of range");
-      EmitWord((CurRawOpcode << 26) | (Ra << 21) | (Rb << 16) |
-               (static_cast<uint32_t>(Disp) & 0xFFFF));
-      return false;
-    }
-
-    case ParsedKind::DirectOperate: {
-      unsigned Ra =
-          getAlphaRegNumber(static_cast<AlphaOperand &>(*Operands[1]).getReg());
-      auto &Src2 = static_cast<AlphaOperand &>(*Operands[2]);
-      unsigned Rc =
-          getAlphaRegNumber(static_cast<AlphaOperand &>(*Operands[3]).getReg());
-      uint32_t Word =
-          (CurRawOpcode << 26) | (Ra << 21) | ((CurRawFunc & 0x7F) << 5) | Rc;
-      if (Src2.isReg()) {
-        Word |= getAlphaRegNumber(Src2.getReg()) << 16;
-      } else {
-        int64_t Lit = Src2.getImm();
-        if (Lit < 0 || Lit > 255)
-          return Error(Src2.getStartLoc(),
-                       "Alpha literal operand out of range");
-        Word |= (static_cast<uint32_t>(Lit & 0xFF) << 13) | (1U << 12);
-      }
-      EmitWord(Word);
+      Out.emitInstruction(Inst, getSTI());
       return false;
     }
 
@@ -773,42 +682,30 @@ public:
       MCRegister Fa = static_cast<AlphaOperand &>(*Operands[1]).getReg();
       MCRegister Fb = static_cast<AlphaOperand &>(*Operands[2]).getReg();
       MCRegister Fc = static_cast<AlphaOperand &>(*Operands[3]).getReg();
-      if (CurrentOpcode) {
-        MCInst Inst;
-        Inst.setLoc(IDLoc);
-        Inst.setOpcode(CurrentOpcode);
-        Inst.addOperand(MCOperand::createReg(Fc));
-        Inst.addOperand(MCOperand::createReg(Fa));
-        Inst.addOperand(MCOperand::createReg(Fb));
-        Out.emitInstruction(Inst, getSTI());
-      } else {
-        EmitWord((CurRawOpcode << 26) | (getAlphaRegNumber(Fa) << 21) |
-                 (getAlphaRegNumber(Fb) << 16) |
-                 ((CurRawFunc & 0x7FF) << 5) | getAlphaRegNumber(Fc));
-      }
+      MCInst Inst;
+      Inst.setLoc(IDLoc);
+      Inst.setOpcode(CurrentOpcode);
+      Inst.addOperand(MCOperand::createReg(Fc));
+      Inst.addOperand(MCOperand::createReg(Fa));
+      Inst.addOperand(MCOperand::createReg(Fb));
+      Out.emitInstruction(Inst, getSTI());
       return false;
     }
 
     case ParsedKind::FP2Op: {
       MCRegister Fb = static_cast<AlphaOperand &>(*Operands[1]).getReg();
       MCRegister Fc = static_cast<AlphaOperand &>(*Operands[2]).getReg();
-      if (CurrentOpcode) {
-        MCInst Inst;
-        Inst.setLoc(IDLoc);
-        Inst.setOpcode(CurrentOpcode);
-        Inst.addOperand(MCOperand::createReg(Fc));
-        Inst.addOperand(MCOperand::createReg(Fb));
-        Out.emitInstruction(Inst, getSTI());
-      } else {
-        EmitWord((CurRawOpcode << 26) | (31U << 21) |
-                 (getAlphaRegNumber(Fb) << 16) |
-                 ((CurRawFunc & 0x7FF) << 5) | getAlphaRegNumber(Fc));
-      }
+      MCInst Inst;
+      Inst.setLoc(IDLoc);
+      Inst.setOpcode(CurrentOpcode);
+      Inst.addOperand(MCOperand::createReg(Fc));
+      Inst.addOperand(MCOperand::createReg(Fb));
+      Out.emitInstruction(Inst, getSTI());
       return false;
     }
 
     case ParsedKind::FPCmov: {
-      // AlphaMCCodeEmitter encodes FCMOV* as:
+      // FPForm4 encodes FCMOV* as:
       // Op0 = Fc ($RDEST), Op1 = Fc (tied $RFALSE), Op2 = Fb ($RTRUE),
       // Op3 = Fa ($RCOND).
       MCRegister Fa = static_cast<AlphaOperand &>(*Operands[1]).getReg();
@@ -839,83 +736,95 @@ public:
     }
 
     case ParsedKind::FPCR: {
-      unsigned Fa =
-          getAlphaRegNumber(static_cast<AlphaOperand &>(*Operands[1]).getReg());
-      unsigned Fb =
+      MCRegister Fa = static_cast<AlphaOperand &>(*Operands[1]).getReg();
+      MCRegister Fb =
           Operands.size() > 2
-              ? getAlphaRegNumber(
-                    static_cast<AlphaOperand &>(*Operands[2]).getReg())
+              ? static_cast<AlphaOperand &>(*Operands[2]).getReg()
               : Fa;
-      unsigned Fc =
+      MCRegister Fc =
           Operands.size() > 3
-              ? getAlphaRegNumber(
-                    static_cast<AlphaOperand &>(*Operands[3]).getReg())
+              ? static_cast<AlphaOperand &>(*Operands[3]).getReg()
               : Fa;
-      EmitWord((CurRawOpcode << 26) | (Fa << 21) | (Fb << 16) |
-               ((CurRawFunc & 0x7FF) << 5) | Fc);
+      MCInst Inst;
+      Inst.setLoc(IDLoc);
+      if (Fa == Fb && Fa == Fc) {
+        Inst.setOpcode(CurrentOpcode);
+        Inst.addOperand(MCOperand::createReg(Fa));
+      } else if (CurrentOpcode == Alpha::MF_FPCR) {
+        Inst.setOpcode(Alpha::MF_FPCR3);
+        Inst.addOperand(MCOperand::createReg(Fc));
+        Inst.addOperand(MCOperand::createReg(Fa));
+        Inst.addOperand(MCOperand::createReg(Fb));
+      } else {
+        Inst.setOpcode(Alpha::MT_FPCR3);
+        Inst.addOperand(MCOperand::createReg(Fa));
+        Inst.addOperand(MCOperand::createReg(Fb));
+        Inst.addOperand(MCOperand::createReg(Fc));
+      }
+      Out.emitInstruction(Inst, getSTI());
       return false;
     }
 
     case ParsedKind::RPCC: {
       MCRegister Ra = static_cast<AlphaOperand &>(*Operands[1]).getReg();
-      if (Operands.size() == 2) {
-        MCInst Inst;
-        Inst.setLoc(IDLoc);
-        Inst.setOpcode(CurrentOpcode);
+      MCInst Inst;
+      Inst.setLoc(IDLoc);
+      if (Operands.size() == 2 ||
+          static_cast<AlphaOperand &>(*Operands[2]).getReg() == Alpha::R31) {
+        Inst.setOpcode(Alpha::RPCC);
         Inst.addOperand(MCOperand::createReg(Ra));
-        Out.emitInstruction(Inst, getSTI());
       } else {
         MCRegister Rb = static_cast<AlphaOperand &>(*Operands[2]).getReg();
-        EmitWord((0x18U << 26) | (getAlphaRegNumber(Ra) << 21) |
-                 (getAlphaRegNumber(Rb) << 16) | 0xC000U);
+        Inst.setOpcode(Alpha::RPCC_R);
+        Inst.addOperand(MCOperand::createReg(Ra));
+        Inst.addOperand(MCOperand::createReg(Rb));
       }
+      Out.emitInstruction(Inst, getSTI());
+      return false;
+    }
+
+    case ParsedKind::SingleReg: {
+      MCRegister Reg = static_cast<AlphaOperand &>(*Operands[1]).getReg();
+      MCInst Inst;
+      Inst.setLoc(IDLoc);
+      Inst.setOpcode(CurrentOpcode);
+      Inst.addOperand(MCOperand::createReg(Reg));
+      Out.emitInstruction(Inst, getSTI());
       return false;
     }
 
     case ParsedKind::Jump: {
+      MCInst Inst;
+      Inst.setLoc(IDLoc);
       if (CurJumpType == 3) {
-        MCInst Inst;
-        Inst.setLoc(IDLoc);
         Inst.setOpcode(Alpha::JSR_COROUTINE);
         Inst.addOperand(MCOperand::createReg(CurJumpRa));
         Inst.addOperand(MCOperand::createReg(CurJumpRb));
         Inst.addOperand(MCOperand::createImm(CurJumpHint));
-        appendTrailingSpecifier(Inst);
-        Out.emitInstruction(Inst, getSTI());
-        return false;
-      }
-      if (CurJumpType == 2 && CurJumpRa == Alpha::R31 &&
-          CurJumpRb == Alpha::R26 && CurJumpHint == 1) {
-        MCInst Inst;
-        Inst.setLoc(IDLoc);
+      } else if (CurJumpType == 2 && CurJumpRa == Alpha::R31 &&
+                 CurJumpRb == Alpha::R26 && CurJumpHint == 1) {
         Inst.setOpcode(Alpha::RETDAG);
-        appendTrailingSpecifier(Inst);
-        Out.emitInstruction(Inst, getSTI());
-        return false;
-      }
-      if (CurJumpType == 1 && CurJumpRb == Alpha::R27 && CurJumpHint == 0 &&
-          (CurJumpRa == Alpha::R26 || CurJumpRa == Alpha::R23)) {
-        MCInst Inst;
-        Inst.setLoc(IDLoc);
+      } else if (CurJumpType == 1 && CurJumpRb == Alpha::R27 &&
+                 CurJumpHint == 0 &&
+                 (CurJumpRa == Alpha::R26 || CurJumpRa == Alpha::R23)) {
         Inst.setOpcode(CurJumpRa == Alpha::R26 ? Alpha::JSR : Alpha::JSRs);
-        appendTrailingSpecifier(Inst);
-        Out.emitInstruction(Inst, getSTI());
-        return false;
-      }
-      if (CurJumpType == 0 && CurJumpRa == Alpha::R31 && CurJumpHint == 0) {
-        MCInst Inst;
-        Inst.setLoc(IDLoc);
+      } else if (CurJumpType == 0 && CurJumpRa == Alpha::R31 &&
+                 CurJumpHint == 0) {
         Inst.setOpcode(Alpha::JMP);
         Inst.addOperand(MCOperand::createReg(CurJumpRb));
-        appendTrailingSpecifier(Inst);
-        Out.emitInstruction(Inst, getSTI());
-        return false;
+      } else {
+        if (!isInt<14>(CurJumpHint))
+          return Error(IDLoc, "Alpha jump hint displacement out of range");
+        unsigned GenOpc = CurJumpType == 0
+                              ? Alpha::JMP_R
+                              : (CurJumpType == 1 ? Alpha::JSR_R : Alpha::RET_R);
+        Inst.setOpcode(GenOpc);
+        Inst.addOperand(MCOperand::createReg(CurJumpRa));
+        Inst.addOperand(MCOperand::createReg(CurJumpRb));
+        Inst.addOperand(MCOperand::createImm(CurJumpHint));
       }
-      if (!isInt<14>(CurJumpHint))
-        return Error(IDLoc, "Alpha jump hint displacement out of range");
-      EmitWord((0x1AU << 26) | (getAlphaRegNumber(CurJumpRa) << 21) |
-               (getAlphaRegNumber(CurJumpRb) << 16) | (CurJumpType << 14) |
-               (static_cast<uint32_t>(CurJumpHint) & 0x3FFF));
+      appendTrailingSpecifier(Inst);
+      Out.emitInstruction(Inst, getSTI());
       return false;
     }
 
@@ -923,24 +832,25 @@ public:
       MCRegister Expected =
           CurrentOpcode == Alpha::BR ? Alpha::R31 : Alpha::R26;
       if (CurBranchLinkReg != Expected) {
+        MCInst Inst;
+        Inst.setLoc(IDLoc);
+        Inst.setOpcode(CurrentOpcode == Alpha::BR ? Alpha::BR_R : Alpha::BSR_R);
+        Inst.addOperand(MCOperand::createReg(CurBranchLinkReg));
         auto &TargetOp = static_cast<AlphaOperand &>(*Operands[1]);
-        int64_t Disp = 0;
-        if (TargetOp.isImm()) {
-          Disp = TargetOp.getImm();
-        } else if (TargetOp.isExpr() &&
-                   TargetOp.getExpr()->evaluateAsAbsolute(Disp)) {
-          // Constant displacement.
-        } else {
-          return Error(TargetOp.getStartLoc(),
-                       "symbolic branch target with non-default link register "
-                       "is unsupported");
+        if (RelocSpecifier != Alpha::S_None &&
+            (TargetOp.isImm() || TargetOp.isExpr())) {
+          const MCExpr *SubExpr =
+              TargetOp.isExpr()
+                  ? TargetOp.getExpr()
+                  : MCConstantExpr::create(TargetOp.getImm(), getContext());
+          Inst.addOperand(MCOperand::createExpr(
+              MCSpecifierExpr::create(SubExpr, RelocSpecifier, getContext())));
+        } else if (TargetOp.isImm()) {
+          Inst.addOperand(MCOperand::createImm(TargetOp.getImm()));
+        } else if (TargetOp.isExpr()) {
+          Inst.addOperand(MCOperand::createExpr(TargetOp.getExpr()));
         }
-        if (!isInt<21>(Disp))
-          return Error(TargetOp.getStartLoc(),
-                       "Alpha branch displacement out of range");
-        unsigned RawOpc = CurrentOpcode == Alpha::BR ? 0x30U : 0x34U;
-        EmitWord((RawOpc << 26) | (getAlphaRegNumber(CurBranchLinkReg) << 21) |
-                 (static_cast<uint32_t>(Disp) & 0x1FFFFF));
+        Out.emitInstruction(Inst, getSTI());
         return false;
       }
       return emitStandardMCInst(IDLoc, CurrentOpcode, Operands, Out);
@@ -1112,7 +1022,10 @@ public:
 
     case ParsedKind::Operate: {
       auto &Src2 = static_cast<AlphaOperand &>(*Operands[2]);
-      unsigned InstOpcode = selectOperateOpcode(CurMnemonic, Src2.isReg());
+      unsigned InstOpcode =
+          CurIsOverflowOp
+              ? selectIntOverflowOpcode(CurMnemonic, Src2.isReg())
+              : selectOperateOpcode(CurMnemonic, Src2.isReg());
       return emitStandardMCInst(IDLoc, InstOpcode, Operands, Out);
     }
 
@@ -1380,10 +1293,6 @@ private:
       return false;
 
     if (getContext().getTargetTriple().isOSBinFormatCOFF()) {
-      // Emit the end-of-procedure marker label and a PE/COFF .pdata runtime
-      // function record:
-      // - Alpha32: 20-byte IMAGE_ALPHA_RUNTIME_FUNCTION_ENTRY (5 x REFLONG)
-      // - Alpha64: 40-byte IMAGE_ALPHA64_RUNTIME_FUNCTION_ENTRY (5 x REFQUAD)
       MCSymbol *EndSym = getContext().createTempSymbol(
           Twine(CurProc.FuncSym->getName()) + "$end");
       getStreamer().emitLabel(EndSym);
@@ -1392,34 +1301,12 @@ private:
                                ? CurProc.FuncSym
                                : CurProc.BeginFallbackSym;
       if (BeginSym) {
-        MCSymbol *PrologEndSym =
-            CurProc.PrologEndSym ? CurProc.PrologEndSym : BeginSym;
-        MCSection *TextSec = getStreamer().getCurrentSectionOnly();
-        if (!TextSec)
-          TextSec = getContext().getObjectFileInfo()->getTextSection();
-        MCSection *PDataSec = getStreamer().getAssociatedPDataSection(TextSec);
-        if (PDataSec) {
-          unsigned PtrSize = isAlpha32() ? 4 : 8;
-          const MCExpr *Zero = MCConstantExpr::create(0, getContext());
-          const MCExpr *BeginExpr =
-              MCSymbolRefExpr::create(BeginSym, getContext());
-          const MCExpr *EndExpr = MCSymbolRefExpr::create(EndSym, getContext());
-          const MCExpr *HandlerExpr =
-              CurProc.ExceptionHandler ? CurProc.ExceptionHandler : Zero;
-          const MCExpr *HandlerDataExpr =
-              CurProc.HandlerData ? CurProc.HandlerData : Zero;
-          const MCExpr *PrologEndExpr =
-              MCSymbolRefExpr::create(PrologEndSym, getContext());
-
-          getStreamer().pushSection();
-          getStreamer().switchSection(PDataSec);
-          getStreamer().emitValueToAlignment(Align(PtrSize));
-          getStreamer().emitValue(BeginExpr, PtrSize);
-          getStreamer().emitValue(EndExpr, PtrSize);
-          getStreamer().emitValue(HandlerExpr, PtrSize);
-          getStreamer().emitValue(HandlerDataExpr, PtrSize);
-          getStreamer().emitValue(PrologEndExpr, PtrSize);
-          getStreamer().popSection();
+        if (auto *TS = static_cast<AlphaTargetStreamer *>(
+                getStreamer().getTargetStreamer())) {
+          TS->emitCOFFRuntimeFunction(BeginSym, EndSym,
+                                      CurProc.ExceptionHandler,
+                                      CurProc.HandlerData,
+                                      CurProc.PrologEndSym, isAlpha32());
         }
       }
     } else if (getContext().getTargetTriple().isOSBinFormatELF()) {
@@ -1440,7 +1327,7 @@ private:
   }
 
   //===--------------------------------------------------------------------===//
-  // Opcode Lookup & Encoding Tables
+  // Opcode Lookup Tables (100% MCInst-backed)
   //===--------------------------------------------------------------------===//
 
   static unsigned lookupUnaryOperateOpcode(StringRef Name) {
@@ -1450,7 +1337,6 @@ private:
         .Case("ctpop", Alpha::CTPOP)
         .Case("ctlz", Alpha::CTLZ)
         .Case("cttz", Alpha::CTTZ)
-        .Case("amask", Alpha::AMASK)
         .Case("unpkbw", Alpha::UNPKBW)
         .Case("unpkbl", Alpha::UNPKBL)
         .Case("pkwb", Alpha::PKWB)
@@ -1484,7 +1370,8 @@ private:
         .Case("sll", Alpha::SLr)
         .Case("sra", Alpha::SRAr)
         .Case("srl", Alpha::SRLr)
-        .Case("zapnot", Alpha::ZAPNOTi)
+        .Case("zap", Alpha::ZAPr)
+        .Case("zapnot", Alpha::ZAPNOTr)
         .Case("cmpbge", Alpha::CMPBGE)
         .Case("cmpeq", Alpha::CMPEQ)
         .Case("cmple", Alpha::CMPLE)
@@ -1502,6 +1389,24 @@ private:
         .Case("extbl", Alpha::EXTBL)
         .Case("extwl", Alpha::EXTWL)
         .Case("extll", Alpha::EXTLL)
+        .Case("extql", Alpha::EXTQL)
+        .Case("extwh", Alpha::EXTWH)
+        .Case("extlh", Alpha::EXTLH)
+        .Case("extqh", Alpha::EXTQH)
+        .Case("insbl", Alpha::INSBL)
+        .Case("inswl", Alpha::INSWL)
+        .Case("insll", Alpha::INSLL)
+        .Case("insql", Alpha::INSQL)
+        .Case("inswh", Alpha::INSWH)
+        .Case("inslh", Alpha::INSLH)
+        .Case("insqh", Alpha::INSQH)
+        .Case("mskbl", Alpha::MSKBL)
+        .Case("mskwl", Alpha::MSKWL)
+        .Case("mskll", Alpha::MSKLL)
+        .Case("mskql", Alpha::MSKQL)
+        .Case("mskwh", Alpha::MSKWH)
+        .Case("msklh", Alpha::MSKLH)
+        .Case("mskqh", Alpha::MSKQH)
         .Case("perr", Alpha::PERR)
         .Case("minsb8", Alpha::MINSB8)
         .Case("minsw4", Alpha::MINSW4)
@@ -1512,6 +1417,21 @@ private:
         .Case("maxsb8", Alpha::MAXSB8)
         .Case("maxsw4", Alpha::MAXSW4)
         .Default(0);
+  }
+
+  static bool hasIntOverflowVariant(StringRef Name) {
+    return Name == "addl" || Name == "addq" || Name == "subl" ||
+           Name == "subq" || Name == "mull" || Name == "mulq";
+  }
+
+  static unsigned selectIntOverflowOpcode(StringRef Name, bool IsReg) {
+    if (Name == "addl") return IsReg ? Alpha::ADDLVr : Alpha::ADDLVi;
+    if (Name == "addq") return IsReg ? Alpha::ADDQVr : Alpha::ADDQVi;
+    if (Name == "subl") return IsReg ? Alpha::SUBLVr : Alpha::SUBLVi;
+    if (Name == "subq") return IsReg ? Alpha::SUBQVr : Alpha::SUBQVi;
+    if (Name == "mull") return IsReg ? Alpha::MULLVr : Alpha::MULLVi;
+    if (Name == "mulq") return IsReg ? Alpha::MULQVr : Alpha::MULQVi;
+    return 0;
   }
 
   static unsigned selectOperateOpcode(StringRef Name, bool IsReg) {
@@ -1542,7 +1462,8 @@ private:
     if (Name == "sll")     return IsReg ? Alpha::SLr : Alpha::SLi;
     if (Name == "sra")     return IsReg ? Alpha::SRAr : Alpha::SRAi;
     if (Name == "srl")     return IsReg ? Alpha::SRLr : Alpha::SRLi;
-    if (Name == "zapnot")  return Alpha::ZAPNOTi;
+    if (Name == "zap")     return IsReg ? Alpha::ZAPr : Alpha::ZAPi;
+    if (Name == "zapnot")  return IsReg ? Alpha::ZAPNOTr : Alpha::ZAPNOTi;
     if (Name == "cmpbge")  return IsReg ? Alpha::CMPBGE : Alpha::CMPBGEi;
     if (Name == "cmpeq")   return IsReg ? Alpha::CMPEQ : Alpha::CMPEQi;
     if (Name == "cmple")   return IsReg ? Alpha::CMPLE : Alpha::CMPLEi;
@@ -1560,6 +1481,24 @@ private:
     if (Name == "extbl")   return IsReg ? Alpha::EXTBL : Alpha::EXTBLi;
     if (Name == "extwl")   return IsReg ? Alpha::EXTWL : Alpha::EXTWLi;
     if (Name == "extll")   return IsReg ? Alpha::EXTLL : Alpha::EXTLLi;
+    if (Name == "extql")   return IsReg ? Alpha::EXTQL : Alpha::EXTQLi;
+    if (Name == "extwh")   return IsReg ? Alpha::EXTWH : Alpha::EXTWHi;
+    if (Name == "extlh")   return IsReg ? Alpha::EXTLH : Alpha::EXTLHi;
+    if (Name == "extqh")   return IsReg ? Alpha::EXTQH : Alpha::EXTQHi;
+    if (Name == "insbl")   return IsReg ? Alpha::INSBL : Alpha::INSBLi;
+    if (Name == "inswl")   return IsReg ? Alpha::INSWL : Alpha::INSWLi;
+    if (Name == "insll")   return IsReg ? Alpha::INSLL : Alpha::INSLLi;
+    if (Name == "insql")   return IsReg ? Alpha::INSQL : Alpha::INSQLi;
+    if (Name == "inswh")   return IsReg ? Alpha::INSWH : Alpha::INSWHi;
+    if (Name == "inslh")   return IsReg ? Alpha::INSLH : Alpha::INSLHi;
+    if (Name == "insqh")   return IsReg ? Alpha::INSQH : Alpha::INSQHi;
+    if (Name == "mskbl")   return IsReg ? Alpha::MSKBL : Alpha::MSKBLi;
+    if (Name == "mskwl")   return IsReg ? Alpha::MSKWL : Alpha::MSKWLi;
+    if (Name == "mskll")   return IsReg ? Alpha::MSKLL : Alpha::MSKLLi;
+    if (Name == "mskql")   return IsReg ? Alpha::MSKQL : Alpha::MSKQLi;
+    if (Name == "mskwh")   return IsReg ? Alpha::MSKWH : Alpha::MSKWHi;
+    if (Name == "msklh")   return IsReg ? Alpha::MSKLH : Alpha::MSKLHi;
+    if (Name == "mskqh")   return IsReg ? Alpha::MSKQH : Alpha::MSKQHi;
     if (Name == "perr")    return IsReg ? Alpha::PERR : 0;
     if (Name == "minsb8")  return IsReg ? Alpha::MINSB8 : Alpha::MINSB8i;
     if (Name == "minsw4")  return IsReg ? Alpha::MINSW4 : Alpha::MINSW4i;
@@ -1572,46 +1511,20 @@ private:
     return 0;
   }
 
-  static bool resolveIntOverflowOperate(StringRef Name, unsigned &Opc,
-                                        unsigned &Func) {
-    if (Name == "addl") { Opc = 0x10; Func = 0x40; return true; }
-    if (Name == "addq") { Opc = 0x10; Func = 0x60; return true; }
-    if (Name == "subl") { Opc = 0x10; Func = 0x49; return true; }
-    if (Name == "subq") { Opc = 0x10; Func = 0x69; return true; }
-    if (Name == "mull") { Opc = 0x13; Func = 0x40; return true; }
-    if (Name == "mulq") { Opc = 0x13; Func = 0x60; return true; }
-    return false;
-  }
-
-  static bool resolveDirectOperate(StringRef Name, unsigned &Opc,
-                                   unsigned &Func) {
-    // Byte-manipulation & zap instructions (Alpha ARM opcode 0x12).
-    int F = StringSwitch<int>(Name)
-                .Case("extql", 0x36)
-                .Case("extwh", 0x5A)
-                .Case("extlh", 0x6A)
-                .Case("extqh", 0x7A)
-                .Case("insbl", 0x0B)
-                .Case("inswl", 0x1B)
-                .Case("insll", 0x2B)
-                .Case("insql", 0x3B)
-                .Case("inswh", 0x57)
-                .Case("inslh", 0x67)
-                .Case("insqh", 0x77)
-                .Case("mskbl", 0x02)
-                .Case("mskwl", 0x12)
-                .Case("mskll", 0x22)
-                .Case("mskql", 0x32)
-                .Case("mskwh", 0x52)
-                .Case("msklh", 0x62)
-                .Case("mskqh", 0x72)
-                .Case("zap", 0x30)
-                .Default(-1);
-    if (F < 0)
+  static bool isIntCmovOpcode(unsigned Opc) {
+    switch (Opc) {
+    case Alpha::CMOVEQr:  case Alpha::CMOVEQi:
+    case Alpha::CMOVNEr:  case Alpha::CMOVNEi:
+    case Alpha::CMOVLTr:  case Alpha::CMOVLTi:
+    case Alpha::CMOVLEr:  case Alpha::CMOVLEi:
+    case Alpha::CMOVGTr:  case Alpha::CMOVGTi:
+    case Alpha::CMOVGEr:  case Alpha::CMOVGEi:
+    case Alpha::CMOVLBCr: case Alpha::CMOVLBCi:
+    case Alpha::CMOVLBSr: case Alpha::CMOVLBSi:
+      return true;
+    default:
       return false;
-    Opc = 0x12;
-    Func = static_cast<unsigned>(F);
-    return true;
+    }
   }
 
   static unsigned lookupMemoryOpcode(StringRef Name) {
@@ -1633,6 +1546,7 @@ private:
         .Case("stl_c", Alpha::STL_C)
         .Case("stq", Alpha::STQ)
         .Case("stq_c", Alpha::STQ_C)
+        .Case("stq_u", Alpha::STQ_U)
         .Case("sts", Alpha::STS)
         .Case("stt", Alpha::STT)
         .Default(0);
@@ -1704,9 +1618,12 @@ private:
         .Default(false);
   }
 
-  static bool parseFPQualifiers(StringRef Qual, bool AllowRounding,
-                                bool UseVTrap, unsigned &TrapBits,
-                                unsigned &RndBits) {
+  // Maps Alpha IEEE FP qualifier string to a 4-bit index:
+  //   bits 3..2: trap mode (0=none, 1=/u or /v, 2=/su or /sv, 3=/sui or /svi)
+  //   bits 1..0: rounding  (0=normal, 1=/c, 2=/m, 3=/d)
+  static std::optional<unsigned> parseIEEEQualIndex(StringRef Qual,
+                                                    bool AllowRounding,
+                                                    bool UseVTrap) {
     bool HasS = false, HasU = false, HasV = false, HasI = false;
     bool HasC = false, HasM = false, HasD = false;
     for (char Ch : Qual) {
@@ -1719,181 +1636,147 @@ private:
       case 'm': HasM = true; break;
       case 'd': HasD = true; break;
       default:
-        return false;
+        return std::nullopt;
       }
     }
     unsigned RndCount = (HasC ? 1 : 0) + (HasM ? 1 : 0) + (HasD ? 1 : 0);
     if (RndCount > 1 || (!AllowRounding && RndCount > 0))
-      return false;
+      return std::nullopt;
 
-    if (HasC)      RndBits = 0x00;
-    else if (HasM) RndBits = 0x40;
-    else if (HasD) RndBits = 0xC0;
-    else           RndBits = 0x80; // Normal (round to nearest)
+    unsigned RndIdx = 0;
+    if (HasC)      RndIdx = 1;
+    else if (HasM) RndIdx = 2;
+    else if (HasD) RndIdx = 3;
 
+    unsigned TrapIdx = 0;
     if (UseVTrap) {
       if (HasU)
-        return false;
-      if (!HasS && !HasV && !HasI)      TrapBits = 0x000;
-      else if (!HasS && HasV && !HasI)  TrapBits = 0x100;
-      else if (HasS && HasV && !HasI)   TrapBits = 0x500;
-      else if (HasS && HasV && HasI)    TrapBits = 0x700;
-      else                              return false;
+        return std::nullopt;
+      if (!HasS && !HasV && !HasI)      TrapIdx = 0;
+      else if (!HasS && HasV && !HasI)  TrapIdx = 1;
+      else if (HasS && HasV && !HasI)   TrapIdx = 2;
+      else if (HasS && HasV && HasI)    TrapIdx = 3;
+      else                              return std::nullopt;
     } else {
       if (HasV)
-        return false;
-      if (!HasS && !HasU && !HasI)      TrapBits = 0x000;
-      else if (!HasS && HasU && !HasI)  TrapBits = 0x100;
-      else if (HasS && !HasU && !HasI)  TrapBits = 0x400;
-      else if (HasS && HasU && !HasI)   TrapBits = 0x500;
-      else if (HasS && HasU && HasI)    TrapBits = 0x700;
-      else                              return false;
+        return std::nullopt;
+      if (!HasS && !HasU && !HasI)      TrapIdx = 0;
+      else if (!HasS && HasU && !HasI)  TrapIdx = 1;
+      else if (HasS && HasU && !HasI)   TrapIdx = 2;
+      else if (HasS && HasU && HasI)    TrapIdx = 3;
+      else                              return std::nullopt;
     }
-    return true;
+    return (TrapIdx << 2) | RndIdx;
   }
 
-  static bool resolveFP3Op(StringRef Name, StringRef Qual, unsigned &Opc,
-                           unsigned &Func, unsigned &StdMCInstOpc) {
-    StdMCInstOpc = 0;
+  static unsigned resolveFP3Op(StringRef Name, StringRef Qual) {
     if (Name == "cpys" || Name == "cpysn" || Name == "cpyse") {
       if (!Qual.empty())
-        return false;
-      Opc = 0x17;
-      if (Name == "cpys")       { Func = 0x020; StdMCInstOpc = Alpha::CPYST; }
-      else if (Name == "cpysn") { Func = 0x021; StdMCInstOpc = Alpha::CPYSNT; }
-      else                      { Func = 0x022; StdMCInstOpc = Alpha::CPYSET; }
-      return true;
+        return 0;
+      if (Name == "cpys")  return Alpha::CPYST;
+      if (Name == "cpysn") return Alpha::CPYSNT;
+      return Alpha::CPYSET;
     }
 
     if (Name == "cmptun" || Name == "cmpteq" || Name == "cmptlt" ||
         Name == "cmptle") {
-      unsigned TrapBits = 0, RndBits = 0;
-      if (!parseFPQualifiers(Qual, /*AllowRounding=*/false, /*UseVTrap=*/false,
-                             TrapBits, RndBits))
-        return false;
-      if (TrapBits != 0x000 && TrapBits != 0x500)
-        return false;
-      unsigned Base = Name == "cmptun" ? 0x24
-                                       : (Name == "cmpteq"
-                                              ? 0x25
-                                              : (Name == "cmptlt" ? 0x26 : 0x27));
-      Opc = 0x16;
-      Func = TrapBits | 0x080 | Base;
-      if (TrapBits == 0x500) {
-        StdMCInstOpc = Name == "cmptun"
-                           ? Alpha::CMPTUN
-                           : (Name == "cmpteq"
-                                  ? Alpha::CMPTEQ
-                                  : (Name == "cmptlt" ? Alpha::CMPTLT
-                                                      : Alpha::CMPTLE));
-      }
-      return true;
+      auto Idx = parseIEEEQualIndex(Qual, /*AllowRounding=*/false,
+                                    /*UseVTrap=*/false);
+      if (!Idx || (*Idx != 0 && *Idx != 8))
+        return 0;
+      bool IsSU = (*Idx == 8);
+      if (Name == "cmptun") return IsSU ? Alpha::CMPTUN : Alpha::CMPTUN_NONE;
+      if (Name == "cmpteq") return IsSU ? Alpha::CMPTEQ : Alpha::CMPTEQ_NONE;
+      if (Name == "cmptlt") return IsSU ? Alpha::CMPTLT : Alpha::CMPTLT_NONE;
+      return IsSU ? Alpha::CMPTLE : Alpha::CMPTLE_NONE;
     }
 
-    unsigned TrapBits = 0, RndBits = 0;
-    if (!parseFPQualifiers(Qual, /*AllowRounding=*/true, /*UseVTrap=*/false,
-                           TrapBits, RndBits))
-      return false;
-    if (TrapBits == 0x400)
-      return false; // IEEE arithmetic requires /u, /su, or /sui.
+    auto Idx = parseIEEEQualIndex(Qual, /*AllowRounding=*/true,
+                                  /*UseVTrap=*/false);
+    if (!Idx)
+      return 0;
 
-    int Base = StringSwitch<int>(Name)
-                   .Case("adds", 0x00)
-                   .Case("subs", 0x01)
-                   .Case("muls", 0x02)
-                   .Case("divs", 0x03)
-                   .Case("addt", 0x20)
-                   .Case("subt", 0x21)
-                   .Case("mult", 0x22)
-                   .Case("divt", 0x23)
-                   .Default(-1);
-    if (Base < 0)
-      return false;
+#define ALPHA_FP_SU_TABLE(P)                                                   \
+  {Alpha::P##_NONE, Alpha::P##_C,    Alpha::P##_M,    Alpha::P##_D,            \
+   Alpha::P##_U,    Alpha::P##_UC,   Alpha::P##_UM,   Alpha::P##_UD,           \
+   Alpha::P,        Alpha::P##_SUC,  Alpha::P##_SUM,  Alpha::P##_SUD,          \
+   Alpha::P##_SUI,  Alpha::P##_SUIC, Alpha::P##_SUIM, Alpha::P##_SUID}
 
-    Opc = 0x16;
-    Func = TrapBits | RndBits | static_cast<unsigned>(Base);
-    if (Func == 0x580)      StdMCInstOpc = Alpha::ADDS;
-    else if (Func == 0x581) StdMCInstOpc = Alpha::SUBS;
-    else if (Func == 0x582) StdMCInstOpc = Alpha::MULS;
-    else if (Func == 0x583) StdMCInstOpc = Alpha::DIVS;
-    else if (Func == 0x5A0) StdMCInstOpc = Alpha::ADDT;
-    else if (Func == 0x5A1) StdMCInstOpc = Alpha::SUBT;
-    else if (Func == 0x5A2) StdMCInstOpc = Alpha::MULT;
-    else if (Func == 0x5A3) StdMCInstOpc = Alpha::DIVT;
-    return true;
+    static constexpr unsigned AddsTable[16] = ALPHA_FP_SU_TABLE(ADDS);
+    static constexpr unsigned SubsTable[16] = ALPHA_FP_SU_TABLE(SUBS);
+    static constexpr unsigned MulsTable[16] = ALPHA_FP_SU_TABLE(MULS);
+    static constexpr unsigned DivsTable[16] = ALPHA_FP_SU_TABLE(DIVS);
+    static constexpr unsigned AddtTable[16] = ALPHA_FP_SU_TABLE(ADDT);
+    static constexpr unsigned SubtTable[16] = ALPHA_FP_SU_TABLE(SUBT);
+    static constexpr unsigned MultTable[16] = ALPHA_FP_SU_TABLE(MULT);
+    static constexpr unsigned DivtTable[16] = ALPHA_FP_SU_TABLE(DIVT);
+
+    if (Name == "adds") return AddsTable[*Idx];
+    if (Name == "subs") return SubsTable[*Idx];
+    if (Name == "muls") return MulsTable[*Idx];
+    if (Name == "divs") return DivsTable[*Idx];
+    if (Name == "addt") return AddtTable[*Idx];
+    if (Name == "subt") return SubtTable[*Idx];
+    if (Name == "mult") return MultTable[*Idx];
+    if (Name == "divt") return DivtTable[*Idx];
+    return 0;
   }
 
-  static bool resolveFP2Op(StringRef Name, StringRef Qual, unsigned &Opc,
-                           unsigned &Func, unsigned &StdMCInstOpc) {
-    StdMCInstOpc = 0;
-    if (Name == "cvtlq") {
-      if (!Qual.empty())
-        return false;
-      Opc = 0x17;
-      Func = 0x010;
-      return true;
-    }
+  static unsigned resolveFP2Op(StringRef Name, StringRef Qual) {
+    if (Name == "cvtlq")
+      return Qual.empty() ? Alpha::CVTLQ : 0;
     if (Name == "cvtql") {
-      Opc = 0x17;
-      if (Qual.empty())       Func = 0x030;
-      else if (Qual == "v")   Func = 0x130;
-      else if (Qual == "sv")  Func = 0x530;
-      else                    return false;
-      return true;
+      if (Qual.empty())  return Alpha::CVTQL;
+      if (Qual == "v")   return Alpha::CVTQL_V;
+      if (Qual == "sv")  return Alpha::CVTQL_SV;
+      return 0;
     }
     if (Name == "cvtst") {
-      Opc = 0x16;
-      if (Qual.empty()) {
-        Func = 0x2AC;
-      } else if (Qual == "s") {
-        Func = 0x6AC;
-        StdMCInstOpc = Alpha::CVTST;
-      } else {
-        return false;
-      }
-      return true;
+      if (Qual.empty())  return Alpha::CVTST_NONE;
+      if (Qual == "s")   return Alpha::CVTST;
+      return 0;
     }
     if (Name == "cvttq") {
-      unsigned TrapBits = 0, RndBits = 0;
-      if (!parseFPQualifiers(Qual, /*AllowRounding=*/true, /*UseVTrap=*/true,
-                             TrapBits, RndBits))
-        return false;
-      Opc = 0x16;
-      Func = TrapBits | RndBits | 0x2F;
-      if (Func == 0x52F)
-        StdMCInstOpc = Alpha::CVTTQ;
-      return true;
+      auto Idx = parseIEEEQualIndex(Qual, /*AllowRounding=*/true,
+                                    /*UseVTrap=*/true);
+      if (!Idx)
+        return 0;
+      static constexpr unsigned CvttqTable[16] = {
+          Alpha::CVTTQ_NONE, Alpha::CVTTQ_C,    Alpha::CVTTQ_M,
+          Alpha::CVTTQ_D,    Alpha::CVTTQ_V,    Alpha::CVTTQ_VC,
+          Alpha::CVTTQ_VM,   Alpha::CVTTQ_VD,   Alpha::CVTTQ_SV,
+          Alpha::CVTTQ,      Alpha::CVTTQ_SVM,  Alpha::CVTTQ_SVD,
+          Alpha::CVTTQ_SVI,  Alpha::CVTTQ_SVIC, Alpha::CVTTQ_SVIM,
+          Alpha::CVTTQ_SVID};
+      return CvttqTable[*Idx];
     }
-    if (Name == "cvtqs" || Name == "cvtqt" || Name == "cvtts") {
-      unsigned TrapBits = 0, RndBits = 0;
-      if (!parseFPQualifiers(Qual, /*AllowRounding=*/true, /*UseVTrap=*/false,
-                             TrapBits, RndBits))
-        return false;
-      if (TrapBits == 0x400)
-        return false;
-      unsigned Base =
-          Name == "cvtqs" ? 0x3C : (Name == "cvtqt" ? 0x3E : 0x2C);
-      Opc = 0x16;
-      Func = TrapBits | RndBits | Base;
-      if (Func == 0x7BC)      StdMCInstOpc = Alpha::CVTQS;
-      else if (Func == 0x7BE) StdMCInstOpc = Alpha::CVTQT;
-      else if (Func == 0x7AC) StdMCInstOpc = Alpha::CVTTS;
-      return true;
-    }
-    if (Name == "sqrts" || Name == "sqrtt") {
-      unsigned TrapBits = 0, RndBits = 0;
-      if (!parseFPQualifiers(Qual, /*AllowRounding=*/true, /*UseVTrap=*/false,
-                             TrapBits, RndBits))
-        return false;
-      if (TrapBits == 0x400)
-        return false;
-      Opc = 0x14;
-      Func = TrapBits | RndBits | (Name == "sqrts" ? 0x0B : 0x2B);
-      if (Func == 0x58B)      StdMCInstOpc = Alpha::SQRTS;
-      else if (Func == 0x5AB) StdMCInstOpc = Alpha::SQRTT;
-      return true;
-    }
-    return false;
+
+    auto Idx = parseIEEEQualIndex(Qual, /*AllowRounding=*/true,
+                                  /*UseVTrap=*/false);
+    if (!Idx)
+      return 0;
+
+#define ALPHA_FP_BASE_TABLE(P)                                                 \
+  {Alpha::P,        Alpha::P##_C,    Alpha::P##_M,    Alpha::P##_D,            \
+   Alpha::P##_U,    Alpha::P##_UC,   Alpha::P##_UM,   Alpha::P##_UD,           \
+   Alpha::P##_SU,   Alpha::P##_SUC,  Alpha::P##_SUM,  Alpha::P##_SUD,          \
+   Alpha::P##_SUI,  Alpha::P##_SUIC, Alpha::P##_SUIM, Alpha::P##_SUID}
+
+    static constexpr unsigned CvtqsTable[16] = ALPHA_FP_BASE_TABLE(CVTQS);
+    static constexpr unsigned CvtqtTable[16] = ALPHA_FP_BASE_TABLE(CVTQT);
+    static constexpr unsigned CvttsTable[16] = ALPHA_FP_SU_TABLE(CVTTS);
+    static constexpr unsigned SqrtsTable[16] = ALPHA_FP_SU_TABLE(SQRTS);
+    static constexpr unsigned SqrttTable[16] = ALPHA_FP_SU_TABLE(SQRTT);
+
+#undef ALPHA_FP_BASE_TABLE
+#undef ALPHA_FP_SU_TABLE
+
+    if (Name == "cvtqs") return CvtqsTable[*Idx];
+    if (Name == "cvtqt") return CvtqtTable[*Idx];
+    if (Name == "cvtts") return CvttsTable[*Idx];
+    if (Name == "sqrts") return SqrtsTable[*Idx];
+    if (Name == "sqrtt") return SqrttTable[*Idx];
+    return 0;
   }
 
   static std::optional<int64_t> lookupPALCode(StringRef Name, bool IsCOFF) {
@@ -2113,6 +1996,8 @@ private:
       AddOperand(3);
       AddOperand(1);
       AddOperand(2);
+      if (isIntCmovOpcode(InstOpcode))
+        AddOperand(3); // Tied $RFALSE = $RDEST operand.
     } else if (CurKind == ParsedKind::UnaryOperate) {
       AddOperand(2);
       AddOperand(1);
@@ -2134,68 +2019,39 @@ private:
   }
 
   //===--------------------------------------------------------------------===//
-  // Register & Operand Parsing
+  // Register & Operand Parsing (backed by TableGen MatchRegisterName/AltName)
   //===--------------------------------------------------------------------===//
 
-  static std::optional<std::pair<bool, int64_t>>
-  classifyNamedReg(StringRef RawName) {
-    std::string Lower = RawName.lower();
-    StringRef Name = Lower;
-    int64_t RegNo = -1;
-    if (Name == "fzero")
-      return std::make_pair(true, int64_t(31));
-    if (StringRef Rest = Name;
-        Rest.consume_front("f") && !Rest.empty() && !Rest.getAsInteger(10, RegNo))
-      return std::make_pair(true, RegNo);
-    if (StringRef Rest = Name;
-        Rest.consume_front("r") && !Rest.empty() && !Rest.getAsInteger(10, RegNo))
-      return std::make_pair(false, RegNo);
+  bool isFPR(MCRegister Reg) {
+    const MCRegisterInfo *MRI = getContext().getRegisterInfo();
+    return MRI->getRegClass(Alpha::F8RCRegClassID).contains(Reg);
+  }
 
-    RegNo = StringSwitch<int64_t>(Name)
-                .Case("v0", 0)
-                .Case("t0", 1)
-                .Case("t1", 2)
-                .Case("t2", 3)
-                .Case("t3", 4)
-                .Case("t4", 5)
-                .Case("t5", 6)
-                .Case("t6", 7)
-                .Case("t7", 8)
-                .Case("s0", 9)
-                .Case("s1", 10)
-                .Case("s2", 11)
-                .Case("s3", 12)
-                .Case("s4", 13)
-                .Case("s5", 14)
-                .Cases({"s6", "fp"}, 15)
-                .Case("a0", 16)
-                .Case("a1", 17)
-                .Case("a2", 18)
-                .Case("a3", 19)
-                .Case("a4", 20)
-                .Case("a5", 21)
-                .Case("t8", 22)
-                .Case("t9", 23)
-                .Case("t10", 24)
-                .Case("t11", 25)
-                .Case("ra", 26)
-                .Cases({"t12", "pv"}, 27)
-                .Case("at", 28)
-                .Case("gp", 29)
-                .Case("sp", 30)
-                .Case("zero", 31)
-                .Default(-1);
-    if (RegNo >= 0)
-      return std::make_pair(false, RegNo);
-    return std::nullopt;
+  static MCRegister matchNamedReg(StringRef RawName) {
+    std::string DollarName = ("$" + RawName.lower());
+    if (MCRegister Reg = MatchRegisterName(DollarName))
+      return Reg;
+    if (MCRegister Reg = MatchRegisterAltName(DollarName))
+      return Reg;
+    // Secondary ABI / ASAXP aliases ($s6 = $15, $t12 = $27, r0..r31).
+    StringRef Lower = StringRef(DollarName).drop_front(1);
+    if (Lower == "s6")
+      return Alpha::R15;
+    if (Lower == "t12")
+      return Alpha::R27;
+    if (Lower.starts_with("r") && Lower.size() > 1) {
+      std::string NumName = ("$" + Lower.drop_front(1)).str();
+      return MatchRegisterName(NumName);
+    }
+    return Alpha::NoRegister;
   }
 
   bool isNextTokenGPR() {
     if (getLexer().is(AsmToken::Dollar))
       return true;
     if (getLexer().is(AsmToken::Identifier)) {
-      if (auto Info = classifyNamedReg(getLexer().getTok().getString()))
-        return !Info->first && Info->second >= 0 && Info->second <= 31;
+      if (MCRegister Reg = matchNamedReg(getLexer().getTok().getString()))
+        return !isFPR(Reg);
     }
     return false;
   }
@@ -2207,47 +2063,40 @@ private:
     if (getLexer().is(AsmToken::Dollar))
       getParser().Lex();
 
-    bool IsFPR = false;
-    int64_t RegNo = -1;
+    MCRegister Matched = Alpha::NoRegister;
     if (getLexer().is(AsmToken::Integer)) {
-      RegNo = getParser().getTok().getIntVal();
+      int64_t RegNo = getParser().getTok().getIntVal();
+      if (RegNo < 0 || RegNo > 31)
+        return Error(StartLoc, "invalid Alpha register");
+      Matched = MatchRegisterName("$" + std::to_string(RegNo));
     } else if (getLexer().is(AsmToken::Identifier)) {
-      auto Info = classifyNamedReg(getParser().getTok().getString());
-      if (!Info)
+      StringRef Ident = getParser().getTok().getString();
+      Matched = matchNamedReg(Ident);
+      if (!Matched) {
+        // Distinguish out-of-range f32/r32 from non-register tokens.
+        std::string Lower = Ident.lower();
+        int64_t Num = -1;
+        if ((StringRef(Lower).starts_with("f") ||
+             StringRef(Lower).starts_with("r")) &&
+            Lower.size() > 1 &&
+            !StringRef(Lower).drop_front(1).getAsInteger(10, Num))
+          return Error(StartLoc, "invalid Alpha register");
         return Error(StartLoc, "expected Alpha register");
-      IsFPR = Info->first;
-      RegNo = Info->second;
+      }
     } else {
       return Error(StartLoc, "expected Alpha register");
     }
 
-    if (RegNo < 0 || RegNo > 31)
+    if (!Matched)
       return Error(StartLoc, "invalid Alpha register");
-    if (ExpectedKind == RegKind::GPR && IsFPR)
+
+    bool RegIsFPR = isFPR(Matched);
+    if (ExpectedKind == RegKind::GPR && RegIsFPR)
       return Error(StartLoc, "expected Alpha integer register");
-    if (ExpectedKind == RegKind::FPR && !IsFPR)
+    if (ExpectedKind == RegKind::FPR && !RegIsFPR)
       return Error(StartLoc, "expected Alpha floating-point register");
 
-    static const MCRegister GPRs[] = {
-        Alpha::R0,  Alpha::R1,  Alpha::R2,  Alpha::R3,
-        Alpha::R4,  Alpha::R5,  Alpha::R6,  Alpha::R7,
-        Alpha::R8,  Alpha::R9,  Alpha::R10, Alpha::R11,
-        Alpha::R12, Alpha::R13, Alpha::R14, Alpha::R15,
-        Alpha::R16, Alpha::R17, Alpha::R18, Alpha::R19,
-        Alpha::R20, Alpha::R21, Alpha::R22, Alpha::R23,
-        Alpha::R24, Alpha::R25, Alpha::R26, Alpha::R27,
-        Alpha::R28, Alpha::R29, Alpha::R30, Alpha::R31};
-    static const MCRegister FPRs[] = {
-        Alpha::F0,  Alpha::F1,  Alpha::F2,  Alpha::F3,
-        Alpha::F4,  Alpha::F5,  Alpha::F6,  Alpha::F7,
-        Alpha::F8,  Alpha::F9,  Alpha::F10, Alpha::F11,
-        Alpha::F12, Alpha::F13, Alpha::F14, Alpha::F15,
-        Alpha::F16, Alpha::F17, Alpha::F18, Alpha::F19,
-        Alpha::F20, Alpha::F21, Alpha::F22, Alpha::F23,
-        Alpha::F24, Alpha::F25, Alpha::F26, Alpha::F27,
-        Alpha::F28, Alpha::F29, Alpha::F30, Alpha::F31};
-
-    Reg = IsFPR ? FPRs[RegNo] : GPRs[RegNo];
+    Reg = Matched;
     EndLoc = getParser().getTok().getEndLoc();
     getParser().Lex();
     return false;
@@ -2659,6 +2508,23 @@ private:
     return parseEndOfInstruction();
   }
 
+  bool parseAmaskInstruction(OperandVector &Operands) {
+    if (getLexer().is(AsmToken::Hash)) {
+      getParser().Lex();
+      if (parseImmediateOperand(Operands))
+        return true;
+    } else if (isNextTokenGPR()) {
+      if (parseRegisterOperand(Operands, RegKind::GPR))
+        return true;
+    } else {
+      if (parseImmediateOperand(Operands))
+        return true;
+    }
+    if (parseComma() || parseRegisterOperand(Operands, RegKind::GPR))
+      return true;
+    return parseEndOfInstruction();
+  }
+
   bool parseRPCCInstruction(OperandVector &Operands) {
     if (parseRegisterOperand(Operands, RegKind::GPR))
       return true;
@@ -2907,6 +2773,7 @@ private:
 
 } // end anonymous namespace
 
-void llvm::registerAlphaAsmParser() {
+extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void
+LLVMInitializeAlphaAsmParser() {
   RegisterMCAsmParser<AlphaAsmParser> X(getTheAlphaTarget());
 }

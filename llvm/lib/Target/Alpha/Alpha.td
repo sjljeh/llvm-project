@@ -145,7 +145,18 @@ def : ProcessorModel<CPUName, Alpha21464Model,
 //===----------------------------------------------------------------------===//
 
 
+def AlphaAsmParser : AsmParser {
+  let ShouldEmitMatchRegisterAltName = 1;
+}
+
+def AlphaAsmParserVariant : AsmParserVariant {
+  int Variant = 0;
+  string TokenizingCharacters = "[]*!()";
+}
+
 def Alpha : Target {
   // Pull in Instruction Info:
   let InstructionSet = AlphaInstrInfo;
+  let AssemblyParsers = [AlphaAsmParser];
+  let AssemblyParserVariants = [AlphaAsmParserVariant];
 }
