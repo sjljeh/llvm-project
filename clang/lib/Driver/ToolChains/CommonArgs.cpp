@@ -10,6 +10,7 @@
 #include "Arch/AArch64.h"
 #include "Arch/ARM.h"
 #include "Arch/CSKY.h"
+#include "Arch/IA64.h"
 #include "Arch/LoongArch.h"
 #include "Arch/M68k.h"
 #include "Arch/Mips.h"
@@ -586,6 +587,8 @@ const char *tools::getLDMOption(const llvm::Triple &T, const ArgList &Args) {
     if (T.isOSOpenBSD())
       return "elf64alpha_obsd";
     return "elf64alpha";
+  case llvm::Triple::ia64:
+    return "elf64_ia64";
   case llvm::Triple::x86:
     if (T.isOSIAMCU())
       return "elf_iamcu";
@@ -889,6 +892,9 @@ std::string tools::getCPUName(const Driver &D, const ArgList &Args,
   case llvm::Triple::alpha:
     return getAlphaTargetCPU(D, Args);
 
+  case llvm::Triple::ia64:
+    return ia64::getIA64TargetCPU(D, Args, T);
+
   case llvm::Triple::aarch64:
   case llvm::Triple::aarch64_32:
   case llvm::Triple::aarch64_be:
@@ -1060,6 +1066,9 @@ void tools::getTargetFeatures(const Driver &D, const llvm::Triple &Triple,
     break;
   case llvm::Triple::hexagon:
     hexagon::getHexagonTargetFeatures(D, Triple, Args, Features);
+    break;
+  case llvm::Triple::ia64:
+    ia64::getIA64TargetFeatures(D, Triple, Args, Features);
     break;
   case llvm::Triple::wasm32:
   case llvm::Triple::wasm64:
@@ -2291,6 +2300,9 @@ tools::ParsePICArgs(const ToolChain &ToolChain, const ArgList &Args) {
   bool PIC = PIE || ToolChain.isPICDefault();
   // The Darwin/MachO default to use PIC does not apply when using -static.
   if (Triple.isOSBinFormatMachO() && Args.hasArg(options::OPT_static))
+    PIE = PIC = false;
+  // MSVC /QIPF_noPIC disables GP-relative PIC codegen on Windows IA-64.
+  if (Triple.isIA64() && Args.hasArg(options::OPT__SLASH_QIPF_noPIC))
     PIE = PIC = false;
   bool IsPICLevelTwo = PIC;
 

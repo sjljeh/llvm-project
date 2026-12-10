@@ -83,6 +83,8 @@ void visualstudio::Linker::ConstructJob(Compilation &C, const JobAction &JA,
         Args.hasFlag(options::OPT_mtaso, options::OPT_mno_taso, false)
             ? "-machine:alpha"
             : "-machine:alpha64");
+  else if (TC.getTriple().isIA64())
+    CmdArgs.push_back("-machine:ia64");
 
   if (const Arg *A = Args.getLastArg(options::OPT_fveclib)) {
     StringRef V = A->getValue();
@@ -596,8 +598,9 @@ MSVCToolChain::getDefaultUnwindTableLevel(const ArgList &Args) const {
   // the ones that are actually implemented.
   if (getArch() == llvm::Triple::x86_64 || getArch() == llvm::Triple::arm ||
       getArch() == llvm::Triple::thumb || getArch() == llvm::Triple::aarch64 ||
-      getArch() == llvm::Triple::alpha || getArch() == llvm::Triple::mipsel ||
-      getArch() == llvm::Triple::riscv64 || getArch() == llvm::Triple::ppcle)
+      getArch() == llvm::Triple::alpha || getArch() == llvm::Triple::ia64 ||
+      getArch() == llvm::Triple::mipsel || getArch() == llvm::Triple::riscv64 ||
+      getArch() == llvm::Triple::ppcle)
     return UnwindTableLevel::Asynchronous;
 
   return UnwindTableLevel::None;
@@ -605,7 +608,8 @@ MSVCToolChain::getDefaultUnwindTableLevel(const ArgList &Args) const {
 
 bool MSVCToolChain::isPICDefault() const {
   return getArch() == llvm::Triple::x86_64 ||
-         getArch() == llvm::Triple::aarch64;
+         getArch() == llvm::Triple::aarch64 ||
+         getArch() == llvm::Triple::ia64;
 }
 
 bool MSVCToolChain::isPIEDefault(const llvm::opt::ArgList &Args) const {

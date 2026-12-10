@@ -62,6 +62,10 @@ public:
   bool hasReservedCallFrame(const MachineFunction &MF) const override;
   StackOffset getFrameIndexReference(const MachineFunction &MF, int FI,
                                      Register &FrameReg) const override;
+
+  unsigned getWinEHParentFrameOffset(const MachineFunction &MF) const override {
+    return 0;
+  }
 };
 
 } // end namespace llvm

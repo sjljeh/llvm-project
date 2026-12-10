@@ -92,6 +92,9 @@ std::string Linux::getMultiarchTriple(const Driver &D,
   case llvm::Triple::aarch64_be:
     return "aarch64_be-linux-gnu";
 
+  case llvm::Triple::ia64:
+    return "ia64-linux-gnu";
+
   case llvm::Triple::loongarch64: {
     const char *Libc;
     const char *FPFlavor;
@@ -775,6 +778,10 @@ std::string Linux::getDynamicLinker(const ArgList &Args) const {
   case llvm::Triple::alpha:
     LibDir = "lib";
     Loader = "ld-linux.so.2";
+    break;
+  case llvm::Triple::ia64:
+    LibDir = "lib";
+    Loader = "ld-linux-ia64.so.2";
     break;
   }
 

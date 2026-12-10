@@ -70,6 +70,10 @@ static bool usesNTUW(const AsmPrinter &Asm) {
   return Asm.MAI.getWinEHEncodingType() == WinEH::EncodingType::NTUW;
 }
 
+static bool usesIA64WindowsEH(const AsmPrinter &Asm) {
+  return Asm.MAI.getWinEHEncodingType() == WinEH::EncodingType::IA64;
+}
+
 WinException::WinException(AsmPrinter *A) : EHStreamer(A) {
   // MSVC's EH tables are always composed of 32-bit words. All known
   // modern architectures use an imagerel32 relocation to refer to symbols.
@@ -129,7 +133,7 @@ void WinException::endModule() {
     // nested table-SEH __IsLocalUnwind scope-table barriers.
     const Triple &TT = Asm->TM.getTargetTriple();
     OS.switchSection(Asm->OutContext.getObjectFileInfo()->getTextSection());
-    OS.emitValueToAlignment(Align(4));
+    OS.emitValueToAlignment(TT.isIA64() ? Align(16) : Align(4));
     OS.emitLabel(LocalUnwindFilterSym);
     switch (TT.getArch()) {
     case Triple::x86_64:
@@ -163,6 +167,11 @@ void WinException::endModule() {
     case Triple::mips:
       OS.emitInt32(0x03e00008); // jr $ra
       OS.emitInt32(0x00001021); // addu $v0, $zero, $zero
+      break;
+    case Triple::ia64:
+      // { .mib ; nop.m 0 ; adds r8 = 0, r0 ; br.ret.sptk.many b0;; }
+      OS.emitInt64(0x0080000100000011ULL);
+      OS.emitInt64(0x0084000880420000ULL);
       break;
     default:
       llvm_unreachable("unsupported architecture for table-SEH local unwind");
@@ -199,8 +208,10 @@ WinException::getNTUWGSCookieOffset(const MachineFunction &MF) {
       !IsNTUW && TT.isX86_64() && TT.isOSMSVCRT() && MF.usesWindowsUnwindInfo();
   const bool IsWin64AArch64 =
       !IsNTUW && TT.isAArch64() && TT.isOSMSVCRT() && MF.usesWindowsUnwindInfo();
-  if ((!IsNTUW && !IsWin64X86 && !IsWin64AArch64) || !MF.needsWinCFI() ||
-      !MFI.hasStackProtectorIndex())
+  const bool IsWin64IA64 = !IsNTUW && usesIA64WindowsEH(*Asm) &&
+                           TT.isOSMSVCRT() && MF.usesWindowsUnwindInfo();
+  if ((!IsNTUW && !IsWin64X86 && !IsWin64AArch64 && !IsWin64IA64) ||
+      (!IsWin64IA64 && !MF.needsWinCFI()) || !MFI.hasStackProtectorIndex())
     return std::nullopt;
   if ((IsWin64X86 || IsWin64AArch64) && !MF.hasWinCFI())
     return std::nullopt;
@@ -255,6 +266,14 @@ WinException::getNTUWGSCookieOffset(const MachineFunction &MF) {
         (Off.getFixed() & 7) != 0)
       return std::nullopt;
     return static_cast<int>(Off.getFixed());
+  }
+  if (IsWin64IA64) {
+    // Windows IA-64 establishes frames at psp (incoming SP), so the /GS cookie
+    // offset is the signed psp-relative object offset (8-byte aligned).
+    int64_t Off = MFI.getObjectOffset(FI);
+    if (!isInt<32>(Off) || (Off & 7) != 0)
+      return std::nullopt;
+    return static_cast<int>(Off);
   }
   if (HasRealign) {
     uint64_t Alignment = MFI.getMaxAlign().value();
@@ -404,7 +423,10 @@ void WinException::beginFunction(const MachineFunction *MF) {
 
   const Function &F = MF->getFunction();
 
-  shouldEmitMoves = MF->hasWinCFI() && MF->needsWinCFI();
+  if (usesIA64WindowsEH(*Asm))
+    shouldEmitMoves = MF->usesWindowsUnwindInfo();
+  else
+    shouldEmitMoves = MF->hasWinCFI() && MF->needsWinCFI();
 
   const TargetLoweringObjectFile &TLOF = Asm->getObjFileLowering();
   unsigned PerEncoding = TLOF.getPersonalityEncoding();
@@ -471,7 +493,10 @@ void WinException::beginFunction(const MachineFunction *MF) {
   }
 
   GSCookieOffset = getNTUWGSCookieOffset(*MF);
-  beginFunclet(MF->front(), Asm->CurrentFnSym);
+  MCSymbol *EntrySym =
+      usesIA64WindowsEH(*Asm) ? Asm->getFunctionSymbolForDebug(&F)
+                              : Asm->CurrentFnSym;
+  beginFunclet(MF->front(), EntrySym);
 }
 
 void WinException::markFunctionEnd() {
@@ -500,7 +525,10 @@ void WinException::endFunction(const MachineFunction *MF) {
   }
 
   // endFunclet will emit the necessary .xdata tables for table-based SEH.
-  if (Per == EHPersonality::MSVC_TableSEH && MF->hasEHFunclets())
+  // On Windows IA-64, endFunclet emits only the 4-byte DIR32NB pointer to the
+  // ScopeTable, so endFunction still emits the out-of-line ScopeTable.
+  if (Per == EHPersonality::MSVC_TableSEH && MF->hasEHFunclets() &&
+      !usesIA64WindowsEH(*Asm))
     return;
   if (Per == EHPersonality::MSVC_CXX && isLegacyMSVCCXXPersonality(F) &&
       usesLegacyRISCWindowsEH(*Asm))
@@ -517,8 +545,16 @@ void WinException::endFunction(const MachineFunction *MF) {
     // Emit the tables appropriate to the personality function in use. If we
     // don't recognize the personality, assume it uses an Itanium-style LSDA.
     if (Per == EHPersonality::MSVC_TableSEH) {
+      if (usesIA64WindowsEH(*Asm)) {
+        StringRef FuncLinkageName =
+            GlobalValue::dropLLVMManglingEscape(F.getName());
+        MCSymbol *ScopeTableSym = Asm->OutContext.getOrCreateSymbol(
+            Twine("$seh_scope_table$", FuncLinkageName));
+        Asm->OutStreamer->emitValueToAlignment(Align(4));
+        Asm->OutStreamer->emitLabel(ScopeTableSym);
+      }
       emitCSpecificHandlerTable(MF);
-      if (GSCookieOffset)
+      if (GSCookieOffset && !usesIA64WindowsEH(*Asm))
         emitNTUWGSHandlerData();
     } else if (Per == EHPersonality::MSVC_X86SEH)
       emitExceptHandlerTable(MF);
@@ -685,11 +721,29 @@ void WinException::beginFunclet(const MachineBasicBlock &MBB, MCSymbol *Sym) {
     // Clang doesn't produce EH constructs inside cleanup funclets and LLVM's
     // inliner doesn't allow inlining them, this isn't a major problem in
     // practice.
+    bool HandlerUnwind = true;
     bool HandlerExcept =
         IsExceptionHandler ||
         (GSCookieOffset && !MBB.isEHFuncletEntry() && !usesNTUW(*Asm));
+    if (usesIA64WindowsEH(*Asm) && PerFn &&
+        classifyEHPersonality(PerFn) == EHPersonality::MSVC_TableSEH &&
+        !(GSCookieOffset && !MBB.isEHFuncletEntry())) {
+      HandlerUnwind = false;
+      HandlerExcept = false;
+      if (const WinEHFuncInfo *FuncInfo = Asm->MF->getWinEHFuncInfo()) {
+        for (const SEHUnwindMapEntry &UME : FuncInfo->SEHUnwindMap) {
+          if (UME.IsFinally)
+            HandlerUnwind = true;
+          else
+            HandlerExcept = true;
+        }
+      }
+      if (!HandlerUnwind && !HandlerExcept)
+        HandlerUnwind = HandlerExcept = true;
+    }
     if (!CurrentFuncletEntry->isCleanupFuncletEntry())
-      Asm->OutStreamer->emitWinEHHandler(PersHandlerSym, true, HandlerExcept);
+      Asm->OutStreamer->emitWinEHHandler(PersHandlerSym, HandlerUnwind,
+                                         HandlerExcept);
   } else if (GSCookieOffset && !MBB.isEHFuncletEntry()) {
     // A function with no active EH handler (including one whose EH pads were
     // optimized away) checks its cookie with __GSHandlerCheck while unwound.
@@ -721,6 +775,12 @@ void WinException::endFuncletImpl() {
     EHPersonality Per = EHPersonality::Unknown;
     if (F.hasPersonalityFn())
       Per = classifyEHPersonality(F.getPersonalityFn()->stripPointerCasts());
+
+    // Ensure the active streamer section is the funclet's .text section before
+    // emitWinEHHandlerData() closes the code range (e.g. if emitJumpTableInfo
+    // switched to .rdata between emitFunctionBodyEnd and endFunction).
+    if (usesIA64WindowsEH(*Asm))
+      Asm->OutStreamer->switchSection(CurrentFuncletTextSection);
 
     if (Per == EHPersonality::MSVC_CXX && isLegacyMSVCCXXPersonality(F) &&
         usesLegacyRISCWindowsEH(*Asm)) {
@@ -759,14 +819,26 @@ void WinException::endFuncletImpl() {
       Asm->OutStreamer->emitValue(create32bitRef(FuncInfoXData), 4);
       if (GSCookieOffset && !CurrentFuncletEntry->isEHFuncletEntry())
         emitNTUWGSHandlerData();
-    } else if (Per == EHPersonality::MSVC_TableSEH && MF->hasEHFunclets() &&
+    } else if (Per == EHPersonality::MSVC_TableSEH &&
+               CurrentFuncletUsesPersonality &&
+               (MF->hasEHFunclets() || usesIA64WindowsEH(*Asm)) &&
                !CurrentFuncletEntry->isEHFuncletEntry()) {
       // Emit an UNWIND_INFO struct describing the prologue.
       Asm->OutStreamer->emitWinEHHandlerData();
 
-      // If this is the parent function in Win64 SEH, emit the LSDA immediately
-      // following .seh_handlerdata.
-      emitCSpecificHandlerTable(MF);
+      if (usesIA64WindowsEH(*Asm)) {
+        // Windows IA-64 .xdata stores a 4-byte DIR32NB RVA pointer to the
+        // out-of-line ScopeTable immediately after the personality RVA.
+        StringRef FuncLinkageName =
+            GlobalValue::dropLLVMManglingEscape(F.getName());
+        MCSymbol *ScopeTableSym = Asm->OutContext.getOrCreateSymbol(
+            Twine("$seh_scope_table$", FuncLinkageName));
+        Asm->OutStreamer->emitValue(create32bitRef(ScopeTableSym), 4);
+      } else {
+        // If this is the parent function in Win64 SEH, emit the LSDA
+        // immediately following .seh_handlerdata.
+        emitCSpecificHandlerTable(MF);
+      }
       if (GSCookieOffset)
         emitNTUWGSHandlerData();
     } else if (GSCookieOffset && !CurrentFuncletUsesPersonality &&
@@ -847,6 +919,11 @@ int WinException::getFrameIndexOffset(int FrameIndex,
     // NT PowerPC and Alpha record catch-object displacements from the
     // incoming SP, which is the establisher frame returned by
     // RtlVirtualUnwind (on Alpha, the virtual frame pointer).
+    return Asm->MF->getFrameInfo().getObjectOffset(FrameIndex);
+
+  if (usesIA64WindowsEH(*Asm))
+    // Windows IA-64 establishes frames at psp (incoming SP), so CatchObjOffset
+    // and UnwindHelp displacements are signed offsets from psp.
     return Asm->MF->getFrameInfo().getObjectOffset(FrameIndex);
 
   Register UnusedReg;
@@ -1170,14 +1247,21 @@ void WinException::emitSEHActionsForRange(const WinEHFuncInfo &FuncInfo,
               Ctx.createTempSymbol("seh_continue_search_filter");
         Filter = LocalUnwindFilterSym;
       } else if (UME.Filter) {
-        Filter = Asm->getSymbol(UME.Filter);
-        if (Asm->TM.getTargetTriple().isPPC32() &&
-            Asm->TM.getTargetTriple().isOSWindows()) {
-          // The Windows PowerPC C runtimes jump directly to filter code, unlike
-          // ordinary calls through the two-word function descriptor.
-          SmallString<128> EntryName("..");
-          EntryName += Filter->getName();
-          Filter = Ctx.getOrCreateSymbol(EntryName);
+        if (usesIA64WindowsEH(*Asm)) {
+          // Windows IA-64 __C_specific_handler invokes SEH filter functions
+          // directly via their .text code entry RVA (`.filter`), not their
+          // .rdata Plabel.
+          Filter = Asm->getFunctionSymbolForDebug(UME.Filter);
+        } else {
+          Filter = Asm->getSymbol(UME.Filter);
+          if (Asm->TM.getTargetTriple().isPPC32() &&
+              Asm->TM.getTargetTriple().isOSWindows()) {
+            // The Windows PowerPC C runtimes jump directly to filter code,
+            // unlike ordinary calls through the two-word function descriptor.
+            SmallString<128> EntryName("..");
+            EntryName += Filter->getName();
+            Filter = Ctx.getOrCreateSymbol(EntryName);
+          }
         }
       } else if (usesAlphaWindowsEH(*Asm) || usesPPCWindowsEH(*Asm)) {
         if (!LegacyCatchAllFilterSym)
@@ -1745,7 +1829,8 @@ void WinException::emitCXXFrameHandler3Table(
                std::numeric_limits<int>::max())
         ParentFrameOffset = static_cast<unsigned>(
             MF->getFrameInfo().getObjectOffset(FuncInfo.FuncletParentFrameIdx));
-    } else if (shouldEmitPersonality && !IsLegacyRISCEH) {
+    } else if (shouldEmitPersonality && !IsLegacyRISCEH &&
+               !usesIA64WindowsEH(*Asm)) {
       const TargetFrameLowering *TFI = MF->getSubtarget().getFrameLowering();
       ParentFrameOffset = TFI->getWinEHParentFrameOffset(*MF);
     }
@@ -1796,7 +1881,8 @@ void WinException::emitCXXFrameHandler3Table(
         AddComment("Handler");
         OS.emitValue(create32bitRef(HandlerSym), 4);
 
-        if (!IsLegacyRISCEH && shouldEmitPersonality) {
+        if (!IsLegacyRISCEH && !usesIA64WindowsEH(*Asm) &&
+            shouldEmitPersonality) {
           AddComment("ParentFrameOffset");
           OS.emitInt32(ParentFrameOffset);
         }

@@ -1815,7 +1815,6 @@ bool IA64AsmParser::emitBundle(uint8_t Template, ArrayRef<MCInst> Slots,
   }
 
   Out.emitInstruction(Bundle, getSTI());
-  getTargetStreamer().noteBundleEmitted();
   return false;
 }
 
@@ -3575,9 +3574,29 @@ bool IA64AsmParser::parseDirectivePersonality() {
   SMLoc EndLoc;
   if (parseSymbolNameWithHash(Name, EndLoc))
     return true;
+  uint16_t Flags = 0;
+  while (getLexer().is(AsmToken::Comma)) {
+    Lex();
+    if (getLexer().is(AsmToken::At))
+      Lex();
+    if (getLexer().isNot(AsmToken::Identifier))
+      return Error(getLoc(),
+                   "expected '@except' or '@unwind' in '.personality'");
+    StringRef Qual = getTok().getIdentifier();
+    if (Qual == "except")
+      Flags |= IA64Unwind::UNW_FLAG_EHANDLER;
+    else if (Qual == "unwind")
+      Flags |= IA64Unwind::UNW_FLAG_UHANDLER;
+    else
+      return Error(getLoc(),
+                   "unknown '.personality' qualifier '" + Qual + "'");
+    Lex();
+  }
   if (parseDirectiveEOL())
     return true;
   MCSymbol *Sym = getContext().getOrCreateSymbol(Name);
+  if (Flags != 0)
+    getTargetStreamer().setUnwindFlags(Flags);
   getTargetStreamer().emitUnwindPersonality(Sym);
   return false;
 }

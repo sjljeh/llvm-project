@@ -31,7 +31,8 @@
 using namespace llvm;
 
 IA64InstrInfo::IA64InstrInfo(const IA64Subtarget &STI)
-    : IA64GenInstrInfo(STI, RI, IA64::ADJCALLSTACKDOWN, IA64::ADJCALLSTACKUP),
+    : IA64GenInstrInfo(STI, RI, IA64::ADJCALLSTACKDOWN, IA64::ADJCALLSTACKUP,
+                       IA64::CATCHRET),
       RI(), Subtarget(STI) {}
 
 Register IA64InstrInfo::isLoadFromStackSlot(const MachineInstr &MI,
@@ -223,6 +224,70 @@ void IA64InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
     BuildMI(MBB, MI, DL, get(IA64::MOV_TO_AR_I))
         .addReg(DestReg, RegState::Define | DestState)
         .addReg(SrcReg, SrcState)
+        .addReg(IA64::P0);
+    return;
+  }
+
+  // GR <-> CR (Control Registers) and special system registers.
+  if (IA64::GRRegClass.contains(DestReg) &&
+      IA64::CRRegClass.contains(SrcReg)) {
+    BuildMI(MBB, MI, DL, get(IA64::MOV_FROM_CR))
+        .addReg(DestReg, RegState::Define | DestState)
+        .addReg(SrcReg, SrcState)
+        .addReg(IA64::P0);
+    return;
+  }
+  if (IA64::CRRegClass.contains(DestReg) &&
+      IA64::GRRegClass.contains(SrcReg)) {
+    BuildMI(MBB, MI, DL, get(IA64::MOV_TO_CR))
+        .addReg(DestReg, RegState::Define | DestState)
+        .addReg(SrcReg, SrcState)
+        .addReg(IA64::P0);
+    return;
+  }
+  if (IA64::GRRegClass.contains(DestReg) && SrcReg == IA64::IP) {
+    BuildMI(MBB, MI, DL, get(IA64::MOV_FROM_IP))
+        .addReg(DestReg, RegState::Define | DestState)
+        .addReg(IA64::P0);
+    return;
+  }
+  if (IA64::GRRegClass.contains(DestReg) && SrcReg == IA64::PSR) {
+    BuildMI(MBB, MI, DL, get(IA64::MOV_FROM_PSR))
+        .addReg(DestReg, RegState::Define | DestState)
+        .addReg(IA64::P0);
+    return;
+  }
+  if (IA64::GRRegClass.contains(DestReg) &&
+      (SrcReg == IA64::PSR_UM || SrcReg == IA64::UM)) {
+    BuildMI(MBB, MI, DL, get(IA64::MOV_FROM_PSR_UM))
+        .addReg(DestReg, RegState::Define | DestState)
+        .addReg(IA64::P0);
+    return;
+  }
+  if (IA64::GRRegClass.contains(DestReg) && SrcReg == IA64::PR_REG) {
+    BuildMI(MBB, MI, DL, get(IA64::MOV_FROM_PR))
+        .addReg(DestReg, RegState::Define | DestState)
+        .addReg(IA64::P0);
+    return;
+  }
+  if ((DestReg == IA64::PSR || DestReg == IA64::PSR_L) &&
+      IA64::GRRegClass.contains(SrcReg)) {
+    BuildMI(MBB, MI, DL, get(IA64::MOV_TO_PSR_L))
+        .addReg(SrcReg, SrcState)
+        .addReg(IA64::P0);
+    return;
+  }
+  if ((DestReg == IA64::PSR_UM || DestReg == IA64::UM) &&
+      IA64::GRRegClass.contains(SrcReg)) {
+    BuildMI(MBB, MI, DL, get(IA64::MOV_TO_PSR_UM))
+        .addReg(SrcReg, SrcState)
+        .addReg(IA64::P0);
+    return;
+  }
+  if (DestReg == IA64::PR_REG && IA64::GRRegClass.contains(SrcReg)) {
+    BuildMI(MBB, MI, DL, get(IA64::MOV_TO_PR))
+        .addReg(SrcReg, SrcState)
+        .addImm(-1)
         .addReg(IA64::P0);
     return;
   }
@@ -647,6 +712,10 @@ unsigned IA64InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
     case IA64::ADJCALLSTACKUP:
     case IA64::PSEUDO_PFS_SAVE:
       return 0;
+    case IA64::CLEANUPRET:
+      return 16;
+    case IA64::CATCHRET:
+      return 32;
     case IA64::PSEUDO_CALL_INDIRECT:
       return 64;
     case IA64::PSEUDO_MUL64:

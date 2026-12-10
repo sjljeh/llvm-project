@@ -1707,6 +1707,7 @@ public:
            (getTriple().isX86() ||
             getTriple().getArch() == llvm::Triple::aarch64 ||
             getTriple().isThumb() || getTriple().isRISCV64() ||
+            getTriple().isIA64() ||
             (getTriple().isWindowsMSVCEnvironment() &&
              (getTriple().isPPC32() || getTriple().isAlpha() ||
               getTriple().getArch() == llvm::Triple::mipsel)));

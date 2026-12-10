@@ -793,11 +793,21 @@ void IA64TargetObjectStreamer::emitUnwindCopyState(uint32_t Label) {
   R.Body.emitCopyState(Label);
 }
 
+void IA64TargetObjectStreamer::setUnwindFlags(uint16_t Flags) {
+  if (!CurProc.Active)
+    return;
+  CurProc.HasUnwindInfo = true;
+  CurProc.UnwindFlags = Flags;
+}
+
 void IA64TargetObjectStreamer::emitUnwindPersonality(MCSymbol *Personality) {
   if (!CurProc.Active)
     return;
   CurProc.HasUnwindInfo = true;
   CurProc.PersonalitySym = Personality;
+  if (CurProc.UnwindFlags == 0)
+    CurProc.UnwindFlags =
+        IA64Unwind::UNW_FLAG_EHANDLER | IA64Unwind::UNW_FLAG_UHANDLER;
 }
 
 void IA64TargetObjectStreamer::emitUnwindHandlerData() {
@@ -807,9 +817,12 @@ void IA64TargetObjectStreamer::emitUnwindHandlerData() {
   CurProc.HasUnwindInfo = true;
   CurProc.HandlerDataEmitted = true;
 
-  // Close the procedure's code range before switching to the unwind info
-  // section so subsequent inline data directives land right after the header
-  // and personality pointer.
+  // Close the procedure's code range in its code section before switching to
+  // the unwind info section so subsequent inline data directives land right
+  // after the header and personality pointer.
+  if (CurProc.CodeSection &&
+      Streamer.getCurrentSectionOnly() != CurProc.CodeSection)
+    Streamer.switchSection(CurProc.CodeSection, CurProc.CodeSubSection);
   Streamer.emitLabel(CurProc.EndSym);
   closeCurrentRegion();
 
@@ -817,8 +830,11 @@ void IA64TargetObjectStreamer::emitUnwindHandlerData() {
   serializeRegions(DescBytes);
   uint32_t LengthQwords = static_cast<uint32_t>(DescBytes.size() / 8);
   uint16_t Flags = CurProc.PersonalitySym
-                       ? (IA64Unwind::UNW_FLAG_EHANDLER |
-                          IA64Unwind::UNW_FLAG_UHANDLER)
+                       ? (CurProc.UnwindFlags
+                              ? CurProc.UnwindFlags
+                              : static_cast<uint16_t>(
+                                    IA64Unwind::UNW_FLAG_EHANDLER |
+                                    IA64Unwind::UNW_FLAG_UHANDLER))
                        : 0;
   emitUnwindInfoSection(DescBytes, LengthQwords, Flags, CurProc.PersonalitySym,
                         /*KeepInUnwindInfoSection=*/true);
@@ -848,6 +864,9 @@ void IA64TargetObjectStreamer::emitEndp(ArrayRef<MCSymbol *> Syms) {
     return;
 
   if (!CurProc.HandlerDataEmitted) {
+    if (CurProc.CodeSection &&
+        Streamer.getCurrentSectionOnly() != CurProc.CodeSection)
+      Streamer.switchSection(CurProc.CodeSection, CurProc.CodeSubSection);
     Streamer.emitLabel(CurProc.EndSym);
     closeCurrentRegion();
     if (CurProc.HasUnwindInfo) {
@@ -855,8 +874,11 @@ void IA64TargetObjectStreamer::emitEndp(ArrayRef<MCSymbol *> Syms) {
       serializeRegions(DescBytes);
       uint32_t LengthQwords = static_cast<uint32_t>(DescBytes.size() / 8);
       uint16_t Flags = CurProc.PersonalitySym
-                           ? (IA64Unwind::UNW_FLAG_EHANDLER |
-                              IA64Unwind::UNW_FLAG_UHANDLER)
+                           ? (CurProc.UnwindFlags
+                                  ? CurProc.UnwindFlags
+                                  : static_cast<uint16_t>(
+                                        IA64Unwind::UNW_FLAG_EHANDLER |
+                                        IA64Unwind::UNW_FLAG_UHANDLER))
                            : 0;
       emitUnwindInfoSection(DescBytes, LengthQwords, Flags,
                             CurProc.PersonalitySym,

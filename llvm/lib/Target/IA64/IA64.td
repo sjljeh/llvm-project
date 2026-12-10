@@ -35,6 +35,25 @@ def FeaturePoulson
     : SubtargetFeature<"poulson", "HasPoulson", "true",
                        "Enable Itanium 9500 (Poulson) extensions">;
 
+def FeatureConstantGP
+    : SubtargetFeature<"constant-gp", "HasConstantGP", "true",
+                       "Assume GP (r1) is constant throughout the module "
+                       "(-mconstant-gp)">;
+
+def FeatureAutoPIC
+    : SubtargetFeature<"auto-pic", "HasAutoPIC", "true",
+                       "Generate self-relocatable code (-mauto-pic)">;
+
+def FeatureVolatileAsmStop
+    : SubtargetFeature<"volatile-asm-stop", "HasVolatileAsmStop", "true",
+                       "Emit stop bits before and after volatile inline asm "
+                       "(-mvolatile-asm-stop)">;
+
+def FeatureReserveF32F127
+    : SubtargetFeature<"reserve-f32-f127", "ReserveF32F127", "true",
+                       "Reserve high floating-point registers f32-f127 "
+                       "(-mfixed-range=f32-f127)">;
+
 //===----------------------------------------------------------------------===//
 // Register File & Instruction Descriptions
 //===----------------------------------------------------------------------===//
@@ -55,12 +74,13 @@ def IA64InstrInfo : InstrInfo;
 class Proc<string Name, list<SubtargetFeature> Features>
     : Processor<Name, NoItineraries, Features>;
 
-def : Proc<"generic",   [FeatureBrLong]>;
-def : Proc<"itanium1",  []>;
-def : Proc<"itanium2",  [FeatureBrLong]>;
-def : Proc<"montecito", [FeatureBrLong, FeatureCmp8Xchg16, FeatureHintPause]>;
+def : Proc<"generic",   [FeatureBrLong, FeatureVolatileAsmStop]>;
+def : Proc<"itanium1",  [FeatureVolatileAsmStop]>;
+def : Proc<"itanium2",  [FeatureBrLong, FeatureVolatileAsmStop]>;
+def : Proc<"montecito", [FeatureBrLong, FeatureCmp8Xchg16, FeatureHintPause,
+                         FeatureVolatileAsmStop]>;
 def : Proc<"poulson",   [FeatureBrLong, FeatureCmp8Xchg16, FeatureHintPause,
-                         FeaturePoulson]>;
+                         FeaturePoulson, FeatureVolatileAsmStop]>;
 
 //===----------------------------------------------------------------------===//
 // Target Declaration

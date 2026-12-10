@@ -285,6 +285,8 @@ const char *llvm::archToWindowsSDKArch(Triple::ArchType Arch) {
     return "arm";
   case Triple::ArchType::aarch64:
     return "arm64";
+  case Triple::ArchType::ia64:
+    return "ia64";
   case Triple::ArchType::riscv64:
     return "riscv64";
   case Triple::ArchType::ppcle:
@@ -307,6 +309,8 @@ const char *llvm::archToLegacyVCArch(Triple::ArchType Arch) {
     return "arm";
   case Triple::ArchType::aarch64:
     return "arm64";
+  case Triple::ArchType::ia64:
+    return "ia64";
   case Triple::ArchType::riscv64:
     return "riscv64";
   case Triple::ArchType::ppcle:
@@ -327,6 +331,8 @@ const char *llvm::archToDevDivInternalArch(Triple::ArchType Arch) {
     return "arm";
   case Triple::ArchType::aarch64:
     return "arm64";
+  case Triple::ArchType::ia64:
+    return "ia64";
   case Triple::ArchType::riscv64:
     return "riscv64";
   case Triple::ArchType::ppcle:
@@ -348,6 +354,9 @@ bool llvm::appendArchToWindowsSDKLibPath(int SDKMajor, SmallString<128> LibPath,
       break;
     case Triple::x86_64:
       sys::path::append(LibPath, "x64");
+      break;
+    case Triple::ia64:
+      sys::path::append(LibPath, "IA64");
       break;
     case Triple::arm:
     case Triple::thumb:

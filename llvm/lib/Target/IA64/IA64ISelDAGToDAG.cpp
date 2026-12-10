@@ -20,6 +20,7 @@
 #include "llvm/CodeGen/SelectionDAG.h"
 #include "llvm/CodeGen/SelectionDAGISel.h"
 #include "llvm/CodeGen/SelectionDAGNodes.h"
+#include "llvm/IR/IntrinsicsIA64.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MathExtras.h"
@@ -80,6 +81,8 @@ private:
   void selectCMP(SDNode *N);
   void selectFCMP(SDNode *N);
   void selectCALL(SDNode *N, unsigned Opcode);
+  bool selectIntrinsicWChain(SDNode *N);
+  bool selectIntrinsicVoid(SDNode *N);
 };
 
 class IA64DAGToDAGISelLegacy : public SelectionDAGISelLegacy {
@@ -304,6 +307,142 @@ void IA64DAGToDAGISel::selectCALL(SDNode *N, unsigned Opcode) {
                        Ops);
 }
 
+static bool isValidIA64Inc3(int64_t Inc) {
+  switch (Inc) {
+  case -16:
+  case -8:
+  case -4:
+  case -1:
+  case 1:
+  case 4:
+  case 8:
+  case 16:
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool IA64DAGToDAGISel::selectIntrinsicWChain(SDNode *N) {
+  SDLoc DL(N);
+  SDValue Chain = N->getOperand(0);
+  unsigned IntNo = N->getConstantOperandVal(1);
+
+  switch (IntNo) {
+  case Intrinsic::ia64_getreg: {
+    uint64_t CVReg = cast<ConstantSDNode>(N->getOperand(2))->getZExtValue();
+    SDValue Ops[] = {getI64Imm(static_cast<int64_t>(CVReg), DL), Chain};
+    SDNode *Res = CurDAG->getMachineNode(
+        IA64::PSEUDO_GETREG, DL, CurDAG->getVTList(MVT::i64, MVT::Other), Ops);
+    ReplaceUses(SDValue(N, 0), SDValue(Res, 0));
+    ReplaceUses(SDValue(N, 1), SDValue(Res, 1));
+    CurDAG->RemoveDeadNode(N);
+    return true;
+  }
+  case Intrinsic::ia64_bsp: {
+    // CodeView CV_IA64_ApBSP = 3089 (ar.bsp = AR17).
+    SDValue Ops[] = {getI64Imm(3089, DL), Chain};
+    SDNode *Res = CurDAG->getMachineNode(
+        IA64::PSEUDO_GETREG, DL, CurDAG->getVTList(MVT::i64, MVT::Other), Ops);
+    ReplaceUses(SDValue(N, 0), SDValue(Res, 0));
+    ReplaceUses(SDValue(N, 1), SDValue(Res, 1));
+    CurDAG->RemoveDeadNode(N);
+    return true;
+  }
+  case Intrinsic::ia64_fetchadd8_acq:
+  case Intrinsic::ia64_fetchadd8_rel: {
+    SDValue Ptr = N->getOperand(2);
+    int64_t Inc = cast<ConstantSDNode>(N->getOperand(3))->getSExtValue();
+    if (!isValidIA64Inc3(Inc))
+      report_fatal_error(
+          "IA-64 fetchadd8 immediate must be one of {-16,-8,-4,-1,1,4,8,16}");
+    unsigned Opc = (IntNo == Intrinsic::ia64_fetchadd8_acq)
+                       ? IA64::FETCHADD8_ACQ
+                       : IA64::FETCHADD8_REL;
+    SDValue Ops[] = {Ptr, getI64Imm(Inc, DL), getP0(), Chain};
+    SDNode *Res = CurDAG->getMachineNode(
+        Opc, DL, CurDAG->getVTList(MVT::i64, MVT::Other), Ops);
+    if (auto *MN = dyn_cast<MemSDNode>(N))
+      CurDAG->setNodeMemRefs(cast<MachineSDNode>(Res), {MN->getMemOperand()});
+    ReplaceUses(SDValue(N, 0), SDValue(Res, 0));
+    ReplaceUses(SDValue(N, 1), SDValue(Res, 1));
+    CurDAG->RemoveDeadNode(N);
+    return true;
+  }
+  default:
+    return false;
+  }
+}
+
+bool IA64DAGToDAGISel::selectIntrinsicVoid(SDNode *N) {
+  SDLoc DL(N);
+  SDValue Chain = N->getOperand(0);
+  unsigned IntNo = N->getConstantOperandVal(1);
+
+  switch (IntNo) {
+  case Intrinsic::ia64_setreg: {
+    uint64_t CVReg = cast<ConstantSDNode>(N->getOperand(2))->getZExtValue();
+    SDValue Val = N->getOperand(3);
+    SDValue Ops[] = {getI64Imm(static_cast<int64_t>(CVReg), DL), Val, Chain};
+    SDNode *Res =
+        CurDAG->getMachineNode(IA64::PSEUDO_SETREG, DL, MVT::Other, Ops);
+    ReplaceUses(SDValue(N, 0), SDValue(Res, 0));
+    CurDAG->RemoveDeadNode(N);
+    return true;
+  }
+  case Intrinsic::ia64_break: {
+    uint64_t Imm =
+        cast<ConstantSDNode>(N->getOperand(2))->getZExtValue() & 0x1FFFFFULL;
+    SDValue Ops[] = {getI64Imm(static_cast<int64_t>(Imm), DL), getP0(), Chain};
+    SDNode *Res = CurDAG->getMachineNode(IA64::BREAK_M, DL, MVT::Other, Ops);
+    ReplaceUses(SDValue(N, 0), SDValue(Res, 0));
+    CurDAG->RemoveDeadNode(N);
+    return true;
+  }
+  case Intrinsic::ia64_rsm:
+  case Intrinsic::ia64_ssm:
+  case Intrinsic::ia64_rum:
+  case Intrinsic::ia64_sum: {
+    uint64_t Imm =
+        cast<ConstantSDNode>(N->getOperand(2))->getZExtValue() & 0xFFFFFFULL;
+    unsigned Opc = IA64::RSM;
+    if (IntNo == Intrinsic::ia64_ssm)
+      Opc = IA64::SSM;
+    else if (IntNo == Intrinsic::ia64_rum)
+      Opc = IA64::RUM;
+    else if (IntNo == Intrinsic::ia64_sum)
+      Opc = IA64::SUM;
+    SDValue Ops[] = {getI64Imm(static_cast<int64_t>(Imm), DL), getP0(), Chain};
+    SDNode *Res = CurDAG->getMachineNode(Opc, DL, MVT::Other, Ops);
+    ReplaceUses(SDValue(N, 0), SDValue(Res, 0));
+    CurDAG->RemoveDeadNode(N);
+    return true;
+  }
+  case Intrinsic::ia64_lfetch: {
+    SDValue Ptr = N->getOperand(2);
+    uint64_t Hint = cast<ConstantSDNode>(N->getOperand(3))->getZExtValue();
+    static constexpr unsigned LFetchOpc[16] = {
+        IA64::LFETCH,               IA64::LFETCH_NT1,
+        IA64::LFETCH_NT2,           IA64::LFETCH_NTA,
+        IA64::LFETCH_EXCL,          IA64::LFETCH_EXCL_NT1,
+        IA64::LFETCH_EXCL_NT2,      IA64::LFETCH_EXCL_NTA,
+        IA64::LFETCH_FAULT,         IA64::LFETCH_FAULT_NT1,
+        IA64::LFETCH_FAULT_NT2,     IA64::LFETCH_FAULT_NTA,
+        IA64::LFETCH_FAULT_EXCL,    IA64::LFETCH_FAULT_EXCL_NT1,
+        IA64::LFETCH_FAULT_EXCL_NT2, IA64::LFETCH_FAULT_EXCL_NTA,
+    };
+    unsigned Opc = LFetchOpc[Hint & 0xFU];
+    SDValue Ops[] = {Ptr, getP0(), Chain};
+    SDNode *Res = CurDAG->getMachineNode(Opc, DL, MVT::Other, Ops);
+    ReplaceUses(SDValue(N, 0), SDValue(Res, 0));
+    CurDAG->RemoveDeadNode(N);
+    return true;
+  }
+  default:
+    return false;
+  }
+}
+
 void IA64DAGToDAGISel::Select(SDNode *N) {
   if (N->isMachineOpcode()) {
     N->setNodeId(-1);
@@ -503,9 +642,115 @@ void IA64DAGToDAGISel::Select(SDNode *N) {
                          getP0(), N->getOperand(0));
     return;
 
-  case ISD::ATOMIC_FENCE:
+  case ISD::LOCAL_RECOVER: {
+    // FrameAllocSym is an absolute signed frame offset emitted by LOCAL_ESCAPE;
+    // movl resolves all 64-bit signed offsets without a linker relocation.
+    CurDAG->SelectNodeTo(N, IA64::MOVL, MVT::i64, N->getOperand(0), getP0());
+    return;
+  }
+
+  case ISD::ATOMIC_FENCE: {
+    auto SSID = static_cast<SyncScope::ID>(N->getConstantOperandVal(2));
+    if (SSID == SyncScope::SingleThread) {
+      ReplaceUses(SDValue(N, 0), N->getOperand(0));
+      CurDAG->RemoveDeadNode(N);
+      return;
+    }
     CurDAG->SelectNodeTo(N, IA64::MF, MVT::Other, getP0(), N->getOperand(0));
     return;
+  }
+
+  case ISD::ATOMIC_LOAD: {
+    auto *AN = cast<AtomicSDNode>(N);
+    EVT MemVT = AN->getMemoryVT();
+    ISD::LoadExtType ExtType = AN->getExtensionType();
+    AtomicOrdering Ord = AN->getSuccessOrdering();
+    bool NeedAcq = isAcquireOrStronger(Ord);
+    bool NeedLeadMF = (Ord == AtomicOrdering::SequentiallyConsistent);
+
+    unsigned LoadOpc = 0;
+    unsigned SExtOpc = 0;
+    bool IsI1 = (MemVT == MVT::i1);
+    if (IsI1 || MemVT == MVT::i8) {
+      LoadOpc = NeedAcq ? IA64::LD1_ACQ : IA64::LD1;
+      SExtOpc = IsI1 ? 0 : IA64::SXT1;
+    } else if (MemVT == MVT::i16) {
+      LoadOpc = NeedAcq ? IA64::LD2_ACQ : IA64::LD2;
+      SExtOpc = IA64::SXT2;
+    } else if (MemVT == MVT::i32) {
+      LoadOpc = NeedAcq ? IA64::LD4_ACQ : IA64::LD4;
+      SExtOpc = IA64::SXT4;
+    } else if (MemVT == MVT::i64) {
+      LoadOpc = NeedAcq ? IA64::LD8_ACQ : IA64::LD8;
+    } else {
+      llvm_unreachable("Unsupported ATOMIC_LOAD memory type on IA-64");
+    }
+
+    SDValue Chain = AN->getChain();
+    if (NeedLeadMF)
+      Chain = SDValue(
+          CurDAG->getMachineNode(IA64::MF, DL, MVT::Other, getP0(), Chain), 0);
+
+    SDValue Ops[] = {AN->getBasePtr(), getP0(), Chain};
+    SDNode *LoadNode = CurDAG->getMachineNode(
+        LoadOpc, DL, CurDAG->getVTList(MVT::i64, MVT::Other), Ops);
+    CurDAG->setNodeMemRefs(cast<MachineSDNode>(LoadNode),
+                           {AN->getMemOperand()});
+    SDValue Val(LoadNode, 0);
+    if (IsI1) {
+      if (ExtType == ISD::ZEXTLOAD)
+        Val = SDValue(CurDAG->getMachineNode(IA64::AND_IMM, DL, MVT::i64,
+                                             getI64Imm(1, DL), Val, getP0()),
+                      0);
+      else if (ExtType == ISD::SEXTLOAD)
+        Val = SDValue(
+            CurDAG->getMachineNode(IA64::EXTR, DL, MVT::i64,
+                                   {Val, getI64Imm(0, DL), getI64Imm(1, DL),
+                                    getP0()}),
+            0);
+    } else if (ExtType == ISD::SEXTLOAD && SExtOpc != 0) {
+      Val = SDValue(
+          CurDAG->getMachineNode(SExtOpc, DL, MVT::i64, Val, getP0()), 0);
+    }
+    ReplaceUses(SDValue(N, 0), Val);
+    ReplaceUses(SDValue(N, 1), SDValue(LoadNode, 1));
+    CurDAG->RemoveDeadNode(N);
+    return;
+  }
+
+  case ISD::ATOMIC_STORE: {
+    auto *AN = cast<AtomicSDNode>(N);
+    EVT MemVT = AN->getMemoryVT();
+    AtomicOrdering Ord = AN->getSuccessOrdering();
+    bool NeedRel = isReleaseOrStronger(Ord);
+    bool NeedTrailMF = (Ord == AtomicOrdering::SequentiallyConsistent);
+
+    unsigned StoreOpc = 0;
+    if (MemVT == MVT::i1 || MemVT == MVT::i8)
+      StoreOpc = NeedRel ? IA64::ST1_REL : IA64::ST1;
+    else if (MemVT == MVT::i16)
+      StoreOpc = NeedRel ? IA64::ST2_REL : IA64::ST2;
+    else if (MemVT == MVT::i32)
+      StoreOpc = NeedRel ? IA64::ST4_REL : IA64::ST4;
+    else if (MemVT == MVT::i64)
+      StoreOpc = NeedRel ? IA64::ST8_REL : IA64::ST8;
+    else
+      llvm_unreachable("Unsupported ATOMIC_STORE memory type on IA-64");
+
+    SDValue Ops[] = {AN->getBasePtr(), AN->getVal(), getP0(), AN->getChain()};
+    SDNode *StoreNode =
+        CurDAG->getMachineNode(StoreOpc, DL, MVT::Other, Ops);
+    CurDAG->setNodeMemRefs(cast<MachineSDNode>(StoreNode),
+                           {AN->getMemOperand()});
+    SDValue OutChain(StoreNode, 0);
+    if (NeedTrailMF)
+      OutChain = SDValue(
+          CurDAG->getMachineNode(IA64::MF, DL, MVT::Other, getP0(), OutChain),
+          0);
+    ReplaceUses(SDValue(N, 0), OutChain);
+    CurDAG->RemoveDeadNode(N);
+    return;
+  }
 
   case ISD::ATOMIC_SWAP: {
     auto *AN = cast<AtomicSDNode>(N);
@@ -550,6 +795,38 @@ void IA64DAGToDAGISel::Select(SDNode *N) {
     return;
   }
 
+  case ISD::INTRINSIC_W_CHAIN:
+    if (selectIntrinsicWChain(N))
+      return;
+    break;
+
+  case ISD::INTRINSIC_VOID:
+    if (selectIntrinsicVoid(N))
+      return;
+    break;
+
+  case IA64ISD::FETCHADD4_ACQ:
+  case IA64ISD::FETCHADD4_REL: {
+    SDValue Chain = N->getOperand(0);
+    SDValue Ptr = N->getOperand(1);
+    int64_t Inc = cast<ConstantSDNode>(N->getOperand(2))->getSExtValue();
+    if (!isValidIA64Inc3(Inc))
+      report_fatal_error(
+          "IA-64 fetchadd4 immediate must be one of {-16,-8,-4,-1,1,4,8,16}");
+    unsigned Opc = (N->getOpcode() == IA64ISD::FETCHADD4_ACQ)
+                       ? IA64::FETCHADD4_ACQ
+                       : IA64::FETCHADD4_REL;
+    SDValue Ops[] = {Ptr, getI64Imm(Inc, DL), getP0(), Chain};
+    SDNode *Res = CurDAG->getMachineNode(
+        Opc, DL, CurDAG->getVTList(MVT::i64, MVT::Other), Ops);
+    if (auto *MN = dyn_cast<MemSDNode>(N))
+      CurDAG->setNodeMemRefs(cast<MachineSDNode>(Res), {MN->getMemOperand()});
+    ReplaceUses(SDValue(N, 0), SDValue(Res, 0));
+    ReplaceUses(SDValue(N, 1), SDValue(Res, 1));
+    CurDAG->RemoveDeadNode(N);
+    return;
+  }
+
   case ISD::ATOMIC_CMP_SWAP: {
     auto *AN = cast<AtomicSDNode>(N);
     SDValue Chain = AN->getChain();
@@ -557,43 +834,52 @@ void IA64DAGToDAGISel::Select(SDNode *N) {
     SDValue CmpVal = AN->getOperand(2);
     SDValue SwapVal = AN->getOperand(3);
     AtomicOrdering Ord = AN->getSuccessOrdering();
+    AtomicOrdering FailOrd = AN->getFailureOrdering();
 
-    unsigned Opc = IA64::CMPXCHG8_ACQ;
+    bool IsPureRelease =
+        (Ord == AtomicOrdering::Release && !isAcquireOrStronger(FailOrd));
+    bool NeedLeadMF =
+        (Ord == AtomicOrdering::SequentiallyConsistent ||
+         Ord == AtomicOrdering::AcquireRelease ||
+         (Ord == AtomicOrdering::Release && isAcquireOrStronger(FailOrd)));
+
+    unsigned Opc = IA64::PSEUDO_CMPXCHG8_ACQ;
     unsigned ZxtOpc = 0;
-    bool IsRelease = (Ord == AtomicOrdering::Release);
     switch (AN->getMemoryVT().getSimpleVT().SimpleTy) {
     case MVT::i8:
-      Opc = IsRelease ? IA64::CMPXCHG1_REL : IA64::CMPXCHG1_ACQ;
+      Opc = IsPureRelease ? IA64::PSEUDO_CMPXCHG1_REL
+                          : IA64::PSEUDO_CMPXCHG1_ACQ;
       ZxtOpc = IA64::ZXT1;
       break;
     case MVT::i16:
-      Opc = IsRelease ? IA64::CMPXCHG2_REL : IA64::CMPXCHG2_ACQ;
+      Opc = IsPureRelease ? IA64::PSEUDO_CMPXCHG2_REL
+                          : IA64::PSEUDO_CMPXCHG2_ACQ;
       ZxtOpc = IA64::ZXT2;
       break;
     case MVT::i32:
-      Opc = IsRelease ? IA64::CMPXCHG4_REL : IA64::CMPXCHG4_ACQ;
+      Opc = IsPureRelease ? IA64::PSEUDO_CMPXCHG4_REL
+                          : IA64::PSEUDO_CMPXCHG4_ACQ;
       ZxtOpc = IA64::ZXT4;
       break;
     case MVT::i64:
-      Opc = IsRelease ? IA64::CMPXCHG8_REL : IA64::CMPXCHG8_ACQ;
+      Opc = IsPureRelease ? IA64::PSEUDO_CMPXCHG8_REL
+                          : IA64::PSEUDO_CMPXCHG8_ACQ;
       break;
     default:
       llvm_unreachable("Unsupported ATOMIC_CMP_SWAP memory type on IA-64");
     }
 
-    // cmpxchg{1,2,4} compares zero-extended value in ar.ccv against memory.
+    // cmpxchg{1,2,4} compares the full 64-bit ar.ccv against the zero-extended
+    // memory value, so zero-extend CmpVal before PSEUDO_CMPXCHG*.
     if (ZxtOpc != 0)
       CmpVal = SDValue(
           CurDAG->getMachineNode(ZxtOpc, DL, MVT::i64, CmpVal, getP0()), 0);
 
-    if (Ord == AtomicOrdering::SequentiallyConsistent ||
-        Ord == AtomicOrdering::AcquireRelease)
+    if (NeedLeadMF)
       Chain = SDValue(
           CurDAG->getMachineNode(IA64::MF, DL, MVT::Other, getP0(), Chain), 0);
 
-    Chain = CurDAG->getCopyToReg(Chain, DL, IA64::AR32, CmpVal, SDValue());
-    SDValue Glue = Chain.getValue(1);
-    SDValue Ops[] = {Ptr, SwapVal, getP0(), Chain, Glue};
+    SDValue Ops[] = {Ptr, CmpVal, SwapVal, Chain};
     SDNode *Res = CurDAG->getMachineNode(
         Opc, DL, CurDAG->getVTList(MVT::i64, MVT::Other), Ops);
     CurDAG->setNodeMemRefs(cast<MachineSDNode>(Res), {AN->getMemOperand()});

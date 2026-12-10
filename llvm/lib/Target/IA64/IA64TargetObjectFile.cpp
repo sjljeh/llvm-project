@@ -12,11 +12,15 @@
 //===----------------------------------------------------------------------===//
 
 #include "IA64TargetObjectFile.h"
+#include "IA64MCInstLower.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/BinaryFormat/COFF.h"
 #include "llvm/BinaryFormat/ELF.h"
+#include "llvm/IR/Comdat.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
+#include "llvm/IR/Function.h"
+#include "llvm/IR/GlobalAlias.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/Module.h"
 #include "llvm/MC/MCContext.h"
@@ -184,6 +188,56 @@ bool IA64WinCOFFTargetObjectFile::isGlobalInSmallSection(
                                 /*AllowExplicitShortSections=*/true);
 }
 
+static MCSection *rekeyIA64FunctionCOMDAT(MCContext &Ctx, MCSection *Sec,
+                                          const GlobalObject *GO,
+                                          const TargetMachine &TM) {
+  auto *COFFSec = static_cast<MCSectionCOFF *>(Sec);
+  if (!COFFSec || !COFFSec->getCOMDATSymbol())
+    return Sec;
+
+  bool IsFuncCOMDAT = false;
+  if (GO->hasComdat()) {
+    // When GO belongs to an explicit COMDAT group, determine whether the group
+    // is a function COMDAT strictly from its leader symbol (never prepend `.`
+    // to a GlobalVariable COMDAT leader even if GO is a Function in that group).
+    const Comdat *C = GO->getComdat();
+    if (const GlobalValue *Leader =
+            GO->getParent()->getNamedValue(C->getName())) {
+      if (const auto *GA = dyn_cast<GlobalAlias>(Leader))
+        Leader = GA->getAliaseeObject();
+      IsFuncCOMDAT = isa_and_nonnull<Function>(Leader);
+    }
+  } else {
+    IsFuncCOMDAT = isa<Function>(GO);
+  }
+  if (!IsFuncCOMDAT)
+    return Sec;
+
+  // Windows IA-64 PE/COFF dual-symbol convention: function code sections define
+  // `.foo` (code entry) while `foo` is the separate 16-byte .rdata Plabel
+  // COMDAT. Key function `.text` COMDATs (and sections associated with them) on
+  // `.foo` so the COMDAT leader symbol lives in `.text` and never collides with
+  // the `.rdata` Plabel COMDAT `foo`.
+  StringRef BaseName = COFFSec->getCOMDATSymbol()->getName();
+  if (isa<Function>(GO) && GO->hasPrivateLinkage())
+    BaseName = TM.getSymbol(GO)->getName();
+  if (IA64MCInstLower::isCodeOnlyDotSymbol(BaseName))
+    return Sec;
+
+  SmallString<256> CodeKey(".");
+  CodeKey += BaseName;
+  return Ctx.getCOFFSection(COFFSec->getName(), COFFSec->getCharacteristics(),
+                            CodeKey, COFFSec->getSelection(),
+                            COFFSec->getUniqueID());
+}
+
+MCSection *IA64WinCOFFTargetObjectFile::getExplicitSectionGlobal(
+    const GlobalObject *GO, SectionKind Kind, const TargetMachine &TM) const {
+  MCSection *Sec =
+      TargetLoweringObjectFileCOFF::getExplicitSectionGlobal(GO, Kind, TM);
+  return rekeyIA64FunctionCOMDAT(getContext(), Sec, GO, TM);
+}
+
 MCSection *IA64WinCOFFTargetObjectFile::SelectSectionForGlobal(
     const GlobalObject *GO, SectionKind Kind, const TargetMachine &TM) const {
   if (!Kind.isThreadLocal() && !Kind.isMetadata() &&
@@ -196,7 +250,16 @@ MCSection *IA64WinCOFFTargetObjectFile::SelectSectionForGlobal(
       return SmallRODataSection;
   }
 
-  return TargetLoweringObjectFileCOFF::SelectSectionForGlobal(GO, Kind, TM);
+  MCSection *Sec =
+      TargetLoweringObjectFileCOFF::SelectSectionForGlobal(GO, Kind, TM);
+  return rekeyIA64FunctionCOMDAT(getContext(), Sec, GO, TM);
+}
+
+MCSection *IA64WinCOFFTargetObjectFile::getSectionForJumpTable(
+    const Function &F, const TargetMachine &TM) const {
+  MCSection *Sec =
+      TargetLoweringObjectFileCOFF::getSectionForJumpTable(F, TM);
+  return rekeyIA64FunctionCOMDAT(getContext(), Sec, &F, TM);
 }
 
 MCSection *IA64WinCOFFTargetObjectFile::getSectionForConstant(

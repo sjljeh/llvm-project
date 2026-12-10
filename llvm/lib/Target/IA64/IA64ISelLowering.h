@@ -94,6 +94,10 @@ enum NodeType : unsigned {
   FCVT_FXU_TRUNC,
   FNORM_S,
   FNORM_D,
+
+  /// 32-bit atomic fetchadd (promoted from illegal i32 intrinsic result).
+  FETCHADD4_ACQ,
+  FETCHADD4_REL,
 };
 
 } // end namespace IA64ISD
@@ -152,12 +156,31 @@ public:
   AtomicExpansionKind
   shouldExpandAtomicRMWInIR(const AtomicRMWInst *RMW) const override;
 
+  ISD::NodeType getExtendForAtomicOps() const override {
+    return ISD::ZERO_EXTEND;
+  }
+
+  ISD::NodeType getExtendForAtomicCmpSwapArg() const override {
+    return ISD::ZERO_EXTEND;
+  }
+
+  bool needsFixedCatchObjects() const override { return false; }
+
+  Register
+  getExceptionPointerRegister(ExceptionHandling EH,
+                              const Constant *PersonalityFn) const override;
+  Register
+  getExceptionSelectorRegister(ExceptionHandling EH,
+                               const Constant *PersonalityFn) const override;
+
   bool CanLowerReturn(CallingConv::ID CallConv, MachineFunction &MF,
                       bool IsVarArg,
                       const SmallVectorImpl<ISD::OutputArg> &Outs,
                       LLVMContext &Context, const Type *RetTy) const override;
 
   SDValue LowerOperation(SDValue Op, SelectionDAG &DAG) const override;
+  void ReplaceNodeResults(SDNode *N, SmallVectorImpl<SDValue> &Results,
+                          SelectionDAG &DAG) const override;
   SDValue PerformDAGCombine(SDNode *N, DAGCombinerInfo &DCI) const override;
 
   ConstraintType getConstraintType(StringRef Constraint) const override;
