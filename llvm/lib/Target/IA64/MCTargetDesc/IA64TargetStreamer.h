@@ -61,7 +61,7 @@ public:
                                 uint64_t SlotOffset = 0) {}
   virtual void emitUnwindSavePsp(StringRef RegName, int64_t Offset,
                                  uint64_t SlotOffset = 0) {}
-  virtual void emitUnwindSaveG(unsigned Mask) {}
+  virtual void emitUnwindSaveG(unsigned Mask, unsigned GrSave = 0) {}
   virtual void emitUnwindSaveF(unsigned Mask) {}
   virtual void emitUnwindSaveB(unsigned Mask, unsigned GrSave) {}
   virtual void emitUnwindSaveGF(unsigned GMask, unsigned FMask) {}
@@ -120,7 +120,7 @@ public:
                         uint64_t SlotOffset = 0) override;
   void emitUnwindSavePsp(StringRef RegName, int64_t Offset,
                          uint64_t SlotOffset = 0) override;
-  void emitUnwindSaveG(unsigned Mask) override;
+  void emitUnwindSaveG(unsigned Mask, unsigned GrSave = 0) override;
   void emitUnwindSaveF(unsigned Mask) override;
   void emitUnwindSaveB(unsigned Mask, unsigned GrSave) override;
   void emitUnwindSaveGF(unsigned GMask, unsigned FMask) override;
@@ -242,7 +242,7 @@ public:
                         uint64_t SlotOffset = 0) override;
   void emitUnwindSavePsp(StringRef RegName, int64_t Offset,
                          uint64_t SlotOffset = 0) override;
-  void emitUnwindSaveG(unsigned Mask) override;
+  void emitUnwindSaveG(unsigned Mask, unsigned GrSave = 0) override;
   void emitUnwindSaveF(unsigned Mask) override;
   void emitUnwindSaveB(unsigned Mask, unsigned GrSave) override;
   void emitUnwindSaveGF(unsigned GMask, unsigned FMask) override;

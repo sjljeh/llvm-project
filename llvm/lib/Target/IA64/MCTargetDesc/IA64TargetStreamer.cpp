@@ -98,8 +98,11 @@ void IA64TargetAsmStreamer::prettyPrintAsm(MCInstPrinter &InstPrinter,
 
 void IA64TargetAsmStreamer::emitProc(ArrayRef<MCSymbol *> Syms) {
   flushDeferredSlotDirectives();
-  OS << "\t.proc ";
-  printSymbolList(OS, Syms);
+  OS << "\t.proc";
+  if (!Syms.empty()) {
+    OS << ' ';
+    printSymbolList(OS, Syms);
+  }
   OS << '\n';
 }
 
@@ -155,8 +158,11 @@ void IA64TargetAsmStreamer::emitUnwindSavePsp(StringRef RegName, int64_t Offset,
                     SlotOffset);
 }
 
-void IA64TargetAsmStreamer::emitUnwindSaveG(unsigned Mask) {
-  OS << "\t.save.g " << formatv("0x{0:x}", Mask) << '\n';
+void IA64TargetAsmStreamer::emitUnwindSaveG(unsigned Mask, unsigned GrSave) {
+  OS << "\t.save.g " << formatv("0x{0:x}", Mask);
+  if (GrSave != 0)
+    OS << ", r" << rawGRNum(GrSave);
+  OS << '\n';
 }
 
 void IA64TargetAsmStreamer::emitUnwindSaveF(unsigned Mask) {
@@ -728,11 +734,14 @@ void IA64TargetObjectStreamer::emitUnwindSavePsp(StringRef RegName,
   emitValidatedX1(R, /*IsSprel=*/false, RegName, T, PspOff);
 }
 
-void IA64TargetObjectStreamer::emitUnwindSaveG(unsigned Mask) {
+void IA64TargetObjectStreamer::emitUnwindSaveG(unsigned Mask, unsigned GrSave) {
   if (!CurProc.Active)
     return;
   UnwindRegion &R = ensureActiveRegion(/*DefaultPrologue=*/true);
-  R.Body.emitGrMem(static_cast<uint8_t>(Mask & 0x0FU));
+  if (GrSave == 0)
+    R.Body.emitGrMem(static_cast<uint8_t>(Mask & 0x0FU));
+  else
+    R.Body.emitGrGR(static_cast<uint8_t>(Mask & 0x0FU), normalizeGR(GrSave));
 }
 
 void IA64TargetObjectStreamer::emitUnwindSaveF(unsigned Mask) {

@@ -72,12 +72,18 @@ def UImm9AsmOperand      : IA64ImmAsmOperand<"UImm9", [UImm21AsmOperand]>;
 def UImm8AsmOperand      : IA64ImmAsmOperand<"UImm8", [UImm9AsmOperand]>;
 def UImm7AsmOperand      : IA64ImmAsmOperand<"UImm7", [UImm8AsmOperand]>;
 def UImm6AsmOperand      : IA64ImmAsmOperand<"UImm6", [UImm7AsmOperand]>;
-def UImm4AsmOperand      : IA64ImmAsmOperand<"UImm4", [UImm6AsmOperand]>;
+def UImm5AsmOperand      : IA64ImmAsmOperand<"UImm5", [UImm6AsmOperand]>;
+def UImm4AsmOperand      : IA64ImmAsmOperand<"UImm4", [UImm5AsmOperand]>;
 def UImm2AsmOperand      : IA64ImmAsmOperand<"UImm2", [UImm4AsmOperand]>;
 
 def Len6AsmOperand       : IA64ImmAsmOperand<"Len6", [UImm7AsmOperand]>;
 def Len4AsmOperand       : IA64ImmAsmOperand<"Len4", [Len6AsmOperand]>;
 def Count2AsmOperand     : IA64ImmAsmOperand<"Count2", [Len4AsmOperand]>;
+def Count2_3AsmOperand   : IA64ImmAsmOperand<"Count2_3", [Count2AsmOperand]>;
+def CCount5AsmOperand    : IA64ImmAsmOperand<"CCount5", [UImm5AsmOperand]>;
+def PmpyShrCountAsmOperand : IA64ImmAsmOperand<"PmpyShrCount", [UImm6AsmOperand]>;
+def TFImm5AsmOperand     : IA64ImmAsmOperand<"TFImm5", [UImm6AsmOperand]>;
+def LfetchStrideAsmOperand : IA64ImmAsmOperand<"LfetchStride", [SImm14AsmOperand]>;
 def Inc3AsmOperand       : IA64ImmAsmOperand<"Inc3", [SImm8AsmOperand]>;
 def Mask17AsmOperand     : IA64ImmAsmOperand<"Mask17", [Imm64AsmOperand]>;
 def Imm44AsmOperand      : IA64ImmAsmOperand<"Imm44", [Imm64AsmOperand]>;
@@ -126,6 +132,7 @@ def imm62 : Operand<i64> {
 
 def uimm2 : Operand<i64> { let ParserMatchClass = UImm2AsmOperand; }
 def uimm4 : Operand<i64> { let ParserMatchClass = UImm4AsmOperand; }
+def uimm5 : Operand<i64> { let ParserMatchClass = UImm5AsmOperand; }
 def uimm6 : Operand<i64> { let ParserMatchClass = UImm6AsmOperand; }
 def uimm7 : Operand<i64> { let ParserMatchClass = UImm7AsmOperand; }
 def uimm8 : Operand<i64> { let ParserMatchClass = UImm8AsmOperand; }
@@ -137,6 +144,36 @@ def count2 : Operand<i64> {
   let ParserMatchClass = Count2AsmOperand;
   let EncoderMethod = "getCount2OpValue";
   let DecoderMethod = "decodeCount2";
+}
+
+def count2_3 : Operand<i64> {
+  let ParserMatchClass = Count2_3AsmOperand;
+  let EncoderMethod = "getCount2_3OpValue";
+  let DecoderMethod = "decodeCount2_3";
+}
+
+def ccount5 : Operand<i64> {
+  let ParserMatchClass = CCount5AsmOperand;
+  let EncoderMethod = "getCCount5OpValue";
+  let DecoderMethod = "decodeCCount5";
+}
+
+def pmpyshr_count2 : Operand<i64> {
+  let ParserMatchClass = PmpyShrCountAsmOperand;
+  let EncoderMethod = "getPmpyShrCountOpValue";
+  let DecoderMethod = "decodePmpyShrCount";
+}
+
+def tf_imm5 : Operand<i64> {
+  let ParserMatchClass = TFImm5AsmOperand;
+  let EncoderMethod = "getTFImm5OpValue";
+  let DecoderMethod = "decodeTFImm5";
+}
+
+def lfetch_stride : Operand<i64> {
+  let ParserMatchClass = LfetchStrideAsmOperand;
+  let EncoderMethod = "getLfetchStrideOpValue";
+  let DecoderMethod = "decodeLfetchStride";
 }
 
 def len4 : Operand<i64> {
@@ -469,6 +506,28 @@ class FmtA9<bit za, bit zb, bits<4> x4, bits<2> x2b, string asmstr>
   let SchedRW = [WriteMMALU];
 }
 
+// Format A10: Parallel Multimedia Shift and Add (pshladd2/pshradd2, op=8,
+// za=0, x2a=1, zb=1, ct2d=count-1 where count in 1..3).
+class FmtA10<bits<4> x4, string asmstr>
+    : IA64PredInst<(outs GR:$r1), (ins GR:$r2, count2_3:$ct2, GR:$r3), asmstr,
+                   UnitA, "A"> {
+  bits<7> r1;
+  bits<7> r2;
+  bits<2> ct2;
+  bits<7> r3;
+
+  let Inst{40-37} = 0b1000;
+  let Inst{36}    = 0b0;
+  let Inst{35-34} = 0b01;
+  let Inst{33}    = 0b1;
+  let Inst{32-29} = x4;
+  let Inst{28-27} = ct2;
+  let Inst{26-20} = r3;
+  let Inst{19-13} = r2;
+  let Inst{12-6}  = r1;
+  let SchedRW = [WriteMMALU];
+}
+
 //===----------------------------------------------------------------------===//
 // M-Unit Instruction Formats (DecoderNamespace = "M")
 //===----------------------------------------------------------------------===//
@@ -711,8 +770,8 @@ class FmtM12<bits<6> x6, bits<2> hint, string asmstr>
   let SchedRW = [WriteFPLoad, WriteFPLoad2, WriteAdr];
 }
 
-// Format M13/M14/M15: Line Prefetch (lfetch).
-class FmtM13<bits<6> x6, bits<2> hint, string asmstr>
+// Format M13/M14/M15: Line Prefetch (lfetch) and counted lfetch.count.
+class FmtM13<bits<6> x6, bits<2> hint, string asmstr, bit d_hi = 0>
     : IA64PredInst<(outs), (ins GR:$r3), asmstr, UnitM, "M"> {
   bits<7> r3;
 
@@ -723,12 +782,36 @@ class FmtM13<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{27}    = 0b0;
   let Inst{26-20} = r3;
   let Inst{19-13} = 0b0000000;
-  let Inst{12-6}  = 0b0000000;
+  let Inst{12}    = d_hi;
+  let Inst{11-6}  = 0b000000;
   let hasSideEffects = 1;
   let SchedRW = [WriteSys];
 }
 
-class FmtM14<bits<6> x6, bits<2> hint, string asmstr>
+// Format M13 (counted prefetch): lfetch.count [r3], count, stride.
+class FmtM13_Count<bits<2> hint, bit d_hi, string asmstr>
+    : IA64PredInst<(outs), (ins GR:$r3, len6:$count6, lfetch_stride:$stride5),
+                   asmstr, UnitM, "M"> {
+  bits<7> r3;
+  bits<6> count6;
+  bits<5> stride5;
+
+  let Inst{40-37} = 0b0110;
+  let Inst{36}    = 0b0;
+  let Inst{35-30} = 0b101100;
+  let Inst{29-28} = hint;
+  let Inst{27}    = 0b0;
+  let Inst{26-20} = r3;
+  let Inst{19}    = 0b1;
+  let Inst{18}    = 0b0;
+  let Inst{17-13} = stride5;
+  let Inst{12}    = d_hi;
+  let Inst{11-6}  = count6;
+  let hasSideEffects = 1;
+  let SchedRW = [WriteSys];
+}
+
+class FmtM14<bits<6> x6, bits<2> hint, string asmstr, bit d_hi = 0>
     : IA64PredInst<(outs GR:$r3_wb), (ins GR:$r3, GR:$r2), asmstr, UnitM, "M"> {
   bits<7> r2;
   bits<7> r3;
@@ -741,11 +824,12 @@ class FmtM14<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{27}    = 0b0;
   let Inst{26-20} = r3;
   let Inst{19-13} = r2;
-  let Inst{12-6}  = 0b0000000;
+  let Inst{12}    = d_hi;
+  let Inst{11-6}  = 0b000000;
   let SchedRW = [WriteSys];
 }
 
-class FmtM15<bits<6> x6, bits<2> hint, string asmstr>
+class FmtM15<bits<6> x6, bits<2> hint, string asmstr, bit d_hi = 0>
     : IA64PredInst<(outs GR:$r3_wb), (ins GR:$r3, simm9:$imm9), asmstr, UnitM,
                    "M"> {
   bits<7> r3;
@@ -759,7 +843,8 @@ class FmtM15<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{27}    = imm9{7};
   let Inst{26-20} = r3;
   let Inst{19-13} = imm9{6-0};
-  let Inst{12-6}  = 0b0000000;
+  let Inst{12}    = d_hi;
+  let Inst{11-6}  = 0b000000;
   let SchedRW = [WriteSys];
 }
 
@@ -914,13 +999,13 @@ class FmtM26<bits<4> x4, RegisterClass RC, string asmstr>
   let SchedRW = [WriteSys];
 }
 
-// Format M28: Flush Cache (fc / ptc.e, op=1, x3=0).
-class FmtM28<bits<6> x6, string asmstr>
+// Format M28: Flush Cache / Purge TC Entry (fc / fc.i / ptc.e, op=1, x3=0).
+class FmtM28<bits<6> x6, string asmstr, bit x = 0>
     : IA64PredInst<(outs), (ins GR:$r3), asmstr, UnitM, "M"> {
   bits<7> r3;
 
   let Inst{40-37} = 0b0001;
-  let Inst{36}    = 0b0;
+  let Inst{36}    = x;
   let Inst{35-33} = 0b000;
   let Inst{32-27} = x6;
   let Inst{26-20} = r3;
@@ -1120,6 +1205,41 @@ class FmtM41<bits<6> x6, string asmstr>
   let SchedRW = [WriteSys];
 }
 
+// Format M42: Move to Indirect Register / Translation Register Insert
+// (mov reg[r3] = r2, itr.d dtr[r3] = r2, itr.i itr[r3] = r2; op=1, x3=0).
+class FmtM42<bits<6> x6, string asmstr>
+    : IA64PredInst<(outs), (ins GR:$r3, GR:$r2), asmstr, UnitM, "M"> {
+  bits<7> r2;
+  bits<7> r3;
+
+  let Inst{40-37} = 0b0001;
+  let Inst{36}    = 0b0;
+  let Inst{35-33} = 0b000;
+  let Inst{32-27} = x6;
+  let Inst{26-20} = r3;
+  let Inst{19-13} = r2;
+  let Inst{12-6}  = 0b0000000;
+  let hasSideEffects = 1;
+  let SchedRW = [WriteSys];
+}
+
+// Format M43: Move from Indirect Register (mov r1 = reg[r3]; op=1, x3=0).
+class FmtM43<bits<6> x6, string asmstr>
+    : IA64PredInst<(outs GR:$r1), (ins GR:$r3), asmstr, UnitM, "M"> {
+  bits<7> r1;
+  bits<7> r3;
+
+  let Inst{40-37} = 0b0001;
+  let Inst{36}    = 0b0;
+  let Inst{35-33} = 0b000;
+  let Inst{32-27} = x6;
+  let Inst{26-20} = r3;
+  let Inst{19-13} = 0b0000000;
+  let Inst{12-6}  = r1;
+  let hasSideEffects = 1;
+  let SchedRW = [WriteSys];
+}
+
 // Format M44: Set/Reset System/User Mask (sum/rum/ssm/rsm, op=0, x3=0).
 class FmtM44<bits<4> x4, string asmstr>
     : IA64PredInst<(outs), (ins uimm24:$imm24), asmstr, UnitM, "M"> {
@@ -1152,6 +1272,23 @@ class FmtM45<bits<6> x6, string asmstr>
   let SchedRW = [WriteSys];
 }
 
+// Format M46: Translation Access (thash, ttag, tpa, tak; op=1, x3=0).
+class FmtM46<bits<6> x6, string asmstr>
+    : IA64PredInst<(outs GR:$r1), (ins GR:$r3), asmstr, UnitM, "M"> {
+  bits<7> r1;
+  bits<7> r3;
+
+  let Inst{40-37} = 0b0001;
+  let Inst{36}    = 0b0;
+  let Inst{35-33} = 0b000;
+  let Inst{32-27} = x6;
+  let Inst{26-20} = r3;
+  let Inst{19-13} = 0b0000000;
+  let Inst{12-6}  = r1;
+  let hasSideEffects = 1;
+  let SchedRW = [WriteSys];
+}
+
 //===----------------------------------------------------------------------===//
 // I-Unit Instruction Formats (DecoderNamespace = "I")
 //===----------------------------------------------------------------------===//
@@ -1180,9 +1317,10 @@ class FmtI_Op7_RR<bit za, bits<2> x2a, bit zb, bits<2> x2c, bits<2> x2b,
 }
 
 // Format I1: pmpyshr2 / pmpyshr2.u (op=7, za=0, x2a=0, zb=1, ct2d[31:30], x2b[29:28]).
+// Per Intel SDM Vol. 3 Table 4-74, count2 in {0, 7, 15, 16} maps to ct2d in {0, 1, 2, 3}.
 class FmtI1<bits<2> x2b, string asmstr>
-    : IA64PredInst<(outs GR:$r1), (ins GR:$r2, GR:$r3, uimm2:$ct2), asmstr,
-                   UnitI, "I"> {
+    : IA64PredInst<(outs GR:$r1), (ins GR:$r2, GR:$r3, pmpyshr_count2:$ct2),
+                   asmstr, UnitI, "I"> {
   bits<7> r1;
   bits<7> r2;
   bits<7> r3;
@@ -1245,8 +1383,57 @@ class FmtI4<string asmstr>
   let SchedRW = [WriteShiftVar];
 }
 
-// Format I9: popcnt (op=7, za=0, x2a=1, zb=1, ve=0, x2b=2, x2c=1).
-class FmtI9<string asmstr>
+// Format I6: Multimedia Shift Right Fixed (pshr2/pshr4{.u} imm5, op=7,
+// x2a=1, ve=0, x2c=0, x2b=1(.u)/3(signed), count5b[18:14]).
+class FmtI6<bit za, bit zb, bits<2> x2b, string asmstr>
+    : IA64PredInst<(outs GR:$r1), (ins GR:$r3, uimm5:$count5), asmstr, UnitI,
+                   "I"> {
+  bits<7> r1;
+  bits<7> r3;
+  bits<5> count5;
+
+  let Inst{40-37} = 0b0111;
+  let Inst{36}    = za;
+  let Inst{35-34} = 0b01;
+  let Inst{33}    = zb;
+  let Inst{32}    = 0b0;
+  let Inst{31-30} = 0b00;
+  let Inst{29-28} = x2b;
+  let Inst{27}    = 0b0;
+  let Inst{26-20} = r3;
+  let Inst{19}    = 0b0;
+  let Inst{18-14} = count5;
+  let Inst{13}    = 0b0;
+  let Inst{12-6}  = r1;
+  let SchedRW = [WriteShiftVar];
+}
+
+// Format I8: Multimedia Shift Left Fixed (pshl2/pshl4 imm5, op=7, x2a=3,
+// ve=0, x2c=1, x2b=1, ccount5c[24:20] = 31 - count5).
+class FmtI8<bit za, bit zb, string asmstr>
+    : IA64PredInst<(outs GR:$r1), (ins GR:$r2, ccount5:$count5), asmstr, UnitI,
+                   "I"> {
+  bits<7> r1;
+  bits<7> r2;
+  bits<5> count5;
+
+  let Inst{40-37} = 0b0111;
+  let Inst{36}    = za;
+  let Inst{35-34} = 0b11;
+  let Inst{33}    = zb;
+  let Inst{32}    = 0b0;
+  let Inst{31-30} = 0b01;
+  let Inst{29-28} = 0b01;
+  let Inst{27-25} = 0b000;
+  let Inst{24-20} = count5;
+  let Inst{19-13} = r2;
+  let Inst{12-6}  = r1;
+  let SchedRW = [WriteShiftVar];
+}
+
+// Format I9: Bit Strings (popcnt: x2c=2, clz: x2c=3; op=7, za=0, x2a=1, zb=1,
+// ve=0, x2b=1).
+class FmtI9<string asmstr, bits<2> x2c = 0b10>
     : IA64PredInst<(outs GR:$r1), (ins GR:$r3), asmstr, UnitI, "I"> {
   bits<7> r1;
   bits<7> r3;
@@ -1256,7 +1443,7 @@ class FmtI9<string asmstr>
   let Inst{35-34} = 0b01;
   let Inst{33}    = 0b1;
   let Inst{32}    = 0b0;
-  let Inst{31-30} = 0b10;
+  let Inst{31-30} = x2c;
   let Inst{29-28} = 0b01;
   let Inst{27}    = 0b0;
   let Inst{26-20} = r3;
@@ -1435,10 +1622,11 @@ class FmtI17<bit tb, bit ta, bit c, string asmstr>
   let SchedRW = [WriteCmpI, WriteCmp2];
 }
 
-// Format I30 (Rev. 2.3/Poulson): Test Feature (tf, op=5, x2=0, y=1, x[19]=1,
-// imm5b[18:14] encoding imm5 - 32).
+// Format I30 (Rev. 2.3): Test Feature (tf, op=5, x2=0, y=1, x[19]=1,
+// imm5b[18:14] encoding imm5 - 32 where imm5 in 32..63).
 class FmtI30<bit tb, bit ta, bit c, string asmstr>
-    : IA64PredInst<(outs PR:$p1, PR:$p2), (ins uimm6:$imm5), asmstr, UnitI, "I"> {
+    : IA64PredInst<(outs PR:$p1, PR:$p2), (ins tf_imm5:$imm5), asmstr, UnitI,
+                   "I"> {
   bits<6> p1;
   bits<6> p2;
   bits<5> imm5;
@@ -1730,8 +1918,8 @@ class FmtF5<bit ta, string asmstr>
   let SchedRW = [WriteFPCmp, WriteFPCmp2];
 }
 
-// Format F6: Floating-Point Reciprocal Approximation (frcpa, op=0, q=0, x=1).
-class FmtF6<bits<2> sf, string asmstr>
+// Format F6: FP Reciprocal Approximation (frcpa op=0, fprcpa op=1; q=0, x=1).
+class FmtF6<bits<2> sf, string asmstr, bits<4> op = 0b0000>
     : IA64PredInst<(outs FR:$f1, PR:$p2), (ins FR:$f2, FR:$f3), asmstr, UnitF,
                    "F"> {
   bits<7> f1;
@@ -1739,7 +1927,7 @@ class FmtF6<bits<2> sf, string asmstr>
   bits<7> f2;
   bits<7> f3;
 
-  let Inst{40-37} = 0b0000;
+  let Inst{40-37} = op;
   let Inst{36}    = 0b0;
   let Inst{35-34} = sf;
   let Inst{33}    = 0b1;
@@ -1752,14 +1940,14 @@ class FmtF6<bits<2> sf, string asmstr>
   let SchedRW = [WriteFPRec, WriteFPCmp2];
 }
 
-// Format F7: Floating-Point Reciprocal Sqrt Approx (frsqrta, op=0, q=1, x=1).
-class FmtF7<bits<2> sf, string asmstr>
+// Format F7: FP Reciprocal Sqrt Approx (frsqrta op=0, fprsqrta op=1; q=1, x=1).
+class FmtF7<bits<2> sf, string asmstr, bits<4> op = 0b0000>
     : IA64PredInst<(outs FR:$f1, PR:$p2), (ins FR:$f3), asmstr, UnitF, "F"> {
   bits<7> f1;
   bits<6> p2;
   bits<7> f3;
 
-  let Inst{40-37} = 0b0000;
+  let Inst{40-37} = op;
   let Inst{36}    = 0b1;
   let Inst{35-34} = sf;
   let Inst{33}    = 0b1;
@@ -1772,14 +1960,14 @@ class FmtF7<bits<2> sf, string asmstr>
   let SchedRW = [WriteFPRec, WriteFPCmp2];
 }
 
-// Format F8: FP Min/Max (op=0, x=0, sf[35:34]).
-class FmtF8<bits<2> sf, bits<6> x6, string asmstr>
+// Format F8: FP Min/Max & Parallel FP Min/Max/Compare (op=0/1, x=0, sf[35:34]).
+class FmtF8<bits<2> sf, bits<6> x6, string asmstr, bits<4> op = 0b0000>
     : IA64PredInst<(outs FR:$f1), (ins FR:$f2, FR:$f3), asmstr, UnitF, "F"> {
   bits<7> f1;
   bits<7> f2;
   bits<7> f3;
 
-  let Inst{40-37} = 0b0000;
+  let Inst{40-37} = op;
   let Inst{36}    = 0b0;
   let Inst{35-34} = sf;
   let Inst{33}    = 0b0;
@@ -1791,14 +1979,14 @@ class FmtF8<bits<2> sf, bits<6> x6, string asmstr>
   let SchedRW = [WriteFPMisc];
 }
 
-// Format F9: FP Merge / Logical / Mix / Pack / Swap / Sxt (op=0, x=0, sf=0).
-class FmtF9<bits<6> x6, string asmstr>
+// Format F9: FP Merge / Logical / Mix / Pack / Swap / Sxt (op=0/1, x=0, sf=0).
+class FmtF9<bits<6> x6, string asmstr, bits<4> op = 0b0000>
     : IA64PredInst<(outs FR:$f1), (ins FR:$f2, FR:$f3), asmstr, UnitF, "F"> {
   bits<7> f1;
   bits<7> f2;
   bits<7> f3;
 
-  let Inst{40-37} = 0b0000;
+  let Inst{40-37} = op;
   let Inst{36}    = 0b0;
   let Inst{35-34} = 0b00;
   let Inst{33}    = 0b0;
@@ -1810,13 +1998,13 @@ class FmtF9<bits<6> x6, string asmstr>
   let SchedRW = [WriteFPMisc];
 }
 
-// Format F10/F11: FP <-> Fixed-Point Convert (op=0, x=0).
-class FmtF10<bits<2> sf, bits<6> x6, string asmstr>
+// Format F10/F11: FP <-> Fixed-Point Convert (scalar op=0, parallel op=1; x=0).
+class FmtF10<bits<2> sf, bits<6> x6, string asmstr, bits<4> op = 0b0000>
     : IA64PredInst<(outs FR:$f1), (ins FR:$f2), asmstr, UnitF, "F"> {
   bits<7> f1;
   bits<7> f2;
 
-  let Inst{40-37} = 0b0000;
+  let Inst{40-37} = op;
   let Inst{36}    = 0b0;
   let Inst{35-34} = sf;
   let Inst{33}    = 0b0;

@@ -56,6 +56,38 @@ def SHR_IMM  : IA64AsmShiftPseudo<(ins GR:$r3, uimm6:$count6),
 def SHRU_IMM : IA64AsmShiftPseudo<(ins GR:$r3, uimm6:$count6),
                                   "shr.u $r1 = $r3, $count6">;
 
+// Assembler-only pseudo instructions for immediate compare relations (.le, .gt,
+// .leu, .gtu) whose encoded imm8 field is (imm - 1) per Intel SDM Vol. 3
+// Table 2-16, expanded by IA64AsmParser into cmp/cmp4 .lt/.ltu.
+class IA64AsmCmpImmPseudo<string asmstr>
+    : IA64BaseInst<(outs PR:$p1, PR:$p2),
+                   (ins simm9:$imm, GR:$r3, qp_op:$qp), asmstr, UnitA, ""> {
+  let isPseudo = 1;
+  let isCodeGenOnly = 0;
+  let isAsmParserOnly = 1;
+  let isCompare = 1;
+  let IsPredicated = 1;
+  let Size = 0;
+}
+
+def CMP_LE_IMM_PSEUDO       : IA64AsmCmpImmPseudo<"cmp.le $p1, $p2 = $imm, $r3">;
+def CMP_LE_UNC_IMM_PSEUDO   : IA64AsmCmpImmPseudo<"cmp.le.unc $p1, $p2 = $imm, $r3">;
+def CMP_GT_IMM_PSEUDO       : IA64AsmCmpImmPseudo<"cmp.gt $p1, $p2 = $imm, $r3">;
+def CMP_GT_UNC_IMM_PSEUDO   : IA64AsmCmpImmPseudo<"cmp.gt.unc $p1, $p2 = $imm, $r3">;
+def CMP_LEU_IMM_PSEUDO      : IA64AsmCmpImmPseudo<"cmp.leu $p1, $p2 = $imm, $r3">;
+def CMP_LEU_UNC_IMM_PSEUDO  : IA64AsmCmpImmPseudo<"cmp.leu.unc $p1, $p2 = $imm, $r3">;
+def CMP_GTU_IMM_PSEUDO      : IA64AsmCmpImmPseudo<"cmp.gtu $p1, $p2 = $imm, $r3">;
+def CMP_GTU_UNC_IMM_PSEUDO  : IA64AsmCmpImmPseudo<"cmp.gtu.unc $p1, $p2 = $imm, $r3">;
+
+def CMP4_LE_IMM_PSEUDO      : IA64AsmCmpImmPseudo<"cmp4.le $p1, $p2 = $imm, $r3">;
+def CMP4_LE_UNC_IMM_PSEUDO  : IA64AsmCmpImmPseudo<"cmp4.le.unc $p1, $p2 = $imm, $r3">;
+def CMP4_GT_IMM_PSEUDO      : IA64AsmCmpImmPseudo<"cmp4.gt $p1, $p2 = $imm, $r3">;
+def CMP4_GT_UNC_IMM_PSEUDO  : IA64AsmCmpImmPseudo<"cmp4.gt.unc $p1, $p2 = $imm, $r3">;
+def CMP4_LEU_IMM_PSEUDO     : IA64AsmCmpImmPseudo<"cmp4.leu $p1, $p2 = $imm, $r3">;
+def CMP4_LEU_UNC_IMM_PSEUDO : IA64AsmCmpImmPseudo<"cmp4.leu.unc $p1, $p2 = $imm, $r3">;
+def CMP4_GTU_IMM_PSEUDO     : IA64AsmCmpImmPseudo<"cmp4.gtu $p1, $p2 = $imm, $r3">;
+def CMP4_GTU_UNC_IMM_PSEUDO : IA64AsmCmpImmPseudo<"cmp4.gtu.unc $p1, $p2 = $imm, $r3">;
+
 //===----------------------------------------------------------------------===//
 // A-Unit Instructions (DecoderNamespace = "A", executes in M or I slot)
 //===----------------------------------------------------------------------===//
@@ -189,6 +221,10 @@ def PADD4     : FmtA9<1, 0, 0x0, 0b00, "padd4 $r1 = $r2, $r3">;
 def PSUB4     : FmtA9<1, 0, 0x1, 0b00, "psub4 $r1 = $r2, $r3">;
 def PCMP4_EQ  : FmtA9<1, 0, 0x9, 0b00, "pcmp4.eq $r1 = $r2, $r3">;
 def PCMP4_GT  : FmtA9<1, 0, 0x9, 0b01, "pcmp4.gt $r1 = $r2, $r3">;
+
+// Format A10: Parallel Multimedia Shift and Add (op=8, za=0, x2a=1, zb=1).
+def PSHLADD2  : FmtA10<0x4, "pshladd2 $r1 = $r2, $ct2, $r3">;
+def PSHRADD2  : FmtA10<0x6, "pshradd2 $r1 = $r2, $ct2, $r3">;
 
 //===----------------------------------------------------------------------===//
 // M-Unit Instructions (DecoderNamespace = "M")
@@ -382,28 +418,73 @@ defm STFS      : IA64FPStoreHint<0x32, "stfs">;
 defm STFD      : IA64FPStoreHint<0x33, "stfd">;
 defm STF_SPILL : IA64FPStoreHint<0x3B, "stf.spill">;
 
-// Line Prefetch (Formats M13, M14, M15).
+// Line Prefetch (Formats M13, M14, M15) including Rev. 2.3 data hints .d4..d7
+// and counted prefetch lfetch.count.
 multiclass IA64LFetchHint<bits<6> x6, string mnem> {
-  def ""       : FmtM13<x6, 0b00, mnem # " [$r3]">;
-  def _NT1     : FmtM13<x6, 0b01, mnem # ".nt1 [$r3]">;
-  def _NT2     : FmtM13<x6, 0b10, mnem # ".nt2 [$r3]">;
-  def _NTA     : FmtM13<x6, 0b11, mnem # ".nta [$r3]">;
+  def ""       : FmtM13<x6, 0b00, mnem # " [$r3]", 0>;
+  def _NT1     : FmtM13<x6, 0b01, mnem # ".nt1 [$r3]", 0>;
+  def _NT2     : FmtM13<x6, 0b10, mnem # ".nt2 [$r3]", 0>;
+  def _NTA     : FmtM13<x6, 0b11, mnem # ".nta [$r3]", 0>;
+  def _D4      : FmtM13<x6, 0b00, mnem # ".d4 [$r3]", 1>;
+  def _D5      : FmtM13<x6, 0b01, mnem # ".d5 [$r3]", 1>;
+  def _D6      : FmtM13<x6, 0b10, mnem # ".d6 [$r3]", 1>;
+  def _D7      : FmtM13<x6, 0b11, mnem # ".d7 [$r3]", 1>;
 
-  def _REG     : FmtM14<x6, 0b00, mnem # " [$r3_wb], $r2">;
-  def _NT1_REG : FmtM14<x6, 0b01, mnem # ".nt1 [$r3_wb], $r2">;
-  def _NT2_REG : FmtM14<x6, 0b10, mnem # ".nt2 [$r3_wb], $r2">;
-  def _NTA_REG : FmtM14<x6, 0b11, mnem # ".nta [$r3_wb], $r2">;
+  def _REG     : FmtM14<x6, 0b00, mnem # " [$r3_wb], $r2", 0>;
+  def _NT1_REG : FmtM14<x6, 0b01, mnem # ".nt1 [$r3_wb], $r2", 0>;
+  def _NT2_REG : FmtM14<x6, 0b10, mnem # ".nt2 [$r3_wb], $r2", 0>;
+  def _NTA_REG : FmtM14<x6, 0b11, mnem # ".nta [$r3_wb], $r2", 0>;
+  def _D4_REG  : FmtM14<x6, 0b00, mnem # ".d4 [$r3_wb], $r2", 1>;
+  def _D5_REG  : FmtM14<x6, 0b01, mnem # ".d5 [$r3_wb], $r2", 1>;
+  def _D6_REG  : FmtM14<x6, 0b10, mnem # ".d6 [$r3_wb], $r2", 1>;
+  def _D7_REG  : FmtM14<x6, 0b11, mnem # ".d7 [$r3_wb], $r2", 1>;
 
-  def _IMM     : FmtM15<x6, 0b00, mnem # " [$r3_wb], $imm9">;
-  def _NT1_IMM : FmtM15<x6, 0b01, mnem # ".nt1 [$r3_wb], $imm9">;
-  def _NT2_IMM : FmtM15<x6, 0b10, mnem # ".nt2 [$r3_wb], $imm9">;
-  def _NTA_IMM : FmtM15<x6, 0b11, mnem # ".nta [$r3_wb], $imm9">;
+  def _IMM     : FmtM15<x6, 0b00, mnem # " [$r3_wb], $imm9", 0>;
+  def _NT1_IMM : FmtM15<x6, 0b01, mnem # ".nt1 [$r3_wb], $imm9", 0>;
+  def _NT2_IMM : FmtM15<x6, 0b10, mnem # ".nt2 [$r3_wb], $imm9", 0>;
+  def _NTA_IMM : FmtM15<x6, 0b11, mnem # ".nta [$r3_wb], $imm9", 0>;
+  def _D4_IMM  : FmtM15<x6, 0b00, mnem # ".d4 [$r3_wb], $imm9", 1>;
+  def _D5_IMM  : FmtM15<x6, 0b01, mnem # ".d5 [$r3_wb], $imm9", 1>;
+  def _D6_IMM  : FmtM15<x6, 0b10, mnem # ".d6 [$r3_wb], $imm9", 1>;
+  def _D7_IMM  : FmtM15<x6, 0b11, mnem # ".d7 [$r3_wb], $imm9", 1>;
+
+  // .d0..d3 data-hint aliases for none/.nt1/.nt2/.nta.
+  def : InstAlias<mnem # ".d0 [$r3]", (!cast<Instruction>(NAME) GR:$r3, (qp_op P0)), 0>;
+  def : InstAlias<mnem # ".d1 [$r3]", (!cast<Instruction>(NAME # "_NT1") GR:$r3, (qp_op P0)), 0>;
+  def : InstAlias<mnem # ".d2 [$r3]", (!cast<Instruction>(NAME # "_NT2") GR:$r3, (qp_op P0)), 0>;
+  def : InstAlias<mnem # ".d3 [$r3]", (!cast<Instruction>(NAME # "_NTA") GR:$r3, (qp_op P0)), 0>;
+  def : InstAlias<mnem # ".d0 [$r3], $r2", (!cast<Instruction>(NAME # "_REG") GR:$r3, GR:$r2, (qp_op P0)), 0>;
+  def : InstAlias<mnem # ".d1 [$r3], $r2", (!cast<Instruction>(NAME # "_NT1_REG") GR:$r3, GR:$r2, (qp_op P0)), 0>;
+  def : InstAlias<mnem # ".d2 [$r3], $r2", (!cast<Instruction>(NAME # "_NT2_REG") GR:$r3, GR:$r2, (qp_op P0)), 0>;
+  def : InstAlias<mnem # ".d3 [$r3], $r2", (!cast<Instruction>(NAME # "_NTA_REG") GR:$r3, GR:$r2, (qp_op P0)), 0>;
+  def : InstAlias<mnem # ".d0 [$r3], $imm9", (!cast<Instruction>(NAME # "_IMM") GR:$r3, simm9:$imm9, (qp_op P0)), 0>;
+  def : InstAlias<mnem # ".d1 [$r3], $imm9", (!cast<Instruction>(NAME # "_NT1_IMM") GR:$r3, simm9:$imm9, (qp_op P0)), 0>;
+  def : InstAlias<mnem # ".d2 [$r3], $imm9", (!cast<Instruction>(NAME # "_NT2_IMM") GR:$r3, simm9:$imm9, (qp_op P0)), 0>;
+  def : InstAlias<mnem # ".d3 [$r3], $imm9", (!cast<Instruction>(NAME # "_NTA_IMM") GR:$r3, simm9:$imm9, (qp_op P0)), 0>;
 }
 
 defm LFETCH            : IA64LFetchHint<0x2C, "lfetch">;
 defm LFETCH_EXCL       : IA64LFetchHint<0x2D, "lfetch.excl">;
 defm LFETCH_FAULT      : IA64LFetchHint<0x2E, "lfetch.fault">;
 defm LFETCH_FAULT_EXCL : IA64LFetchHint<0x2F, "lfetch.fault.excl">;
+
+def LFETCH_COUNT     : FmtM13_Count<0b00, 0, "lfetch.count [$r3], $count6, $stride5">;
+def LFETCH_COUNT_NT1 : FmtM13_Count<0b01, 0, "lfetch.count.nt1 [$r3], $count6, $stride5">;
+def LFETCH_COUNT_NT2 : FmtM13_Count<0b10, 0, "lfetch.count.nt2 [$r3], $count6, $stride5">;
+def LFETCH_COUNT_NTA : FmtM13_Count<0b11, 0, "lfetch.count.nta [$r3], $count6, $stride5">;
+def LFETCH_COUNT_D4  : FmtM13_Count<0b00, 1, "lfetch.count.d4 [$r3], $count6, $stride5">;
+def LFETCH_COUNT_D5  : FmtM13_Count<0b01, 1, "lfetch.count.d5 [$r3], $count6, $stride5">;
+def LFETCH_COUNT_D6  : FmtM13_Count<0b10, 1, "lfetch.count.d6 [$r3], $count6, $stride5">;
+def LFETCH_COUNT_D7  : FmtM13_Count<0b11, 1, "lfetch.count.d7 [$r3], $count6, $stride5">;
+
+def : InstAlias<"lfetch.count.d0 [$r3], $count6, $stride5",
+                (LFETCH_COUNT GR:$r3, len6:$count6, lfetch_stride:$stride5, (qp_op P0)), 0>;
+def : InstAlias<"lfetch.count.d1 [$r3], $count6, $stride5",
+                (LFETCH_COUNT_NT1 GR:$r3, len6:$count6, lfetch_stride:$stride5, (qp_op P0)), 0>;
+def : InstAlias<"lfetch.count.d2 [$r3], $count6, $stride5",
+                (LFETCH_COUNT_NT2 GR:$r3, len6:$count6, lfetch_stride:$stride5, (qp_op P0)), 0>;
+def : InstAlias<"lfetch.count.d3 [$r3], $count6, $stride5",
+                (LFETCH_COUNT_NTA GR:$r3, len6:$count6, lfetch_stride:$stride5, (qp_op P0)), 0>;
 
 // Semaphores & Atomic Operations (Formats M16, M17).
 multiclass IA64CmpXchgHint<bits<6> x6, string mnem> {
@@ -412,6 +493,12 @@ multiclass IA64CmpXchgHint<bits<6> x6, string mnem> {
     def _NT1 : FmtM16<x6, 0b01, mnem # ".nt1 $r1 = [$r3], $r2, ar.ccv">;
     def _NTA : FmtM16<x6, 0b11, mnem # ".nta $r1 = [$r3], $r2, ar.ccv">;
   }
+  def : InstAlias<mnem # " $r1 = [$r3], $r2",
+                  (!cast<Instruction>(NAME) GR:$r1, GR:$r3, GR:$r2, (qp_op P0)), 0>;
+  def : InstAlias<mnem # ".nt1 $r1 = [$r3], $r2",
+                  (!cast<Instruction>(NAME # "_NT1") GR:$r1, GR:$r3, GR:$r2, (qp_op P0)), 0>;
+  def : InstAlias<mnem # ".nta $r1 = [$r3], $r2",
+                  (!cast<Instruction>(NAME # "_NTA") GR:$r1, GR:$r3, GR:$r2, (qp_op P0)), 0>;
 }
 
 defm CMPXCHG1_ACQ : IA64CmpXchgHint<0x00, "cmpxchg1.acq">;
@@ -445,71 +532,90 @@ defm FETCHADD8_ACQ : IA64FetchAddHint<0x13, "fetchadd8.acq">;
 defm FETCHADD4_REL : IA64FetchAddHint<0x16, "fetchadd4.rel">;
 defm FETCHADD8_REL : IA64FetchAddHint<0x17, "fetchadd8.rel">;
 
-// 16-Byte Atomic Memory Operations (Montecito+ / Rev. 2.1).
-let Predicates = [HasCmp8Xchg16] in {
+// 16-Byte Atomic Memory Operations (Rev. 2.1+).
+multiclass IA64Cmp8Xchg16Hint<bits<6> x6, string mnem> {
   let Uses = [AR25, AR32] in {
-    def CMP8XCHG16_ACQ : FmtM16<0x20, 0b00,
-                                "cmp8xchg16.acq $r1 = [$r3], $r2, ar.csd, ar.ccv">;
-    def CMP8XCHG16_REL : FmtM16<0x24, 0b00,
-                                "cmp8xchg16.rel $r1 = [$r3], $r2, ar.csd, ar.ccv">;
+    def ""   : FmtM16<x6, 0b00, mnem # " $r1 = [$r3], $r2, ar.csd, ar.ccv">;
+    def _NT1 : FmtM16<x6, 0b01, mnem # ".nt1 $r1 = [$r3], $r2, ar.csd, ar.ccv">;
+    def _NTA : FmtM16<x6, 0b11, mnem # ".nta $r1 = [$r3], $r2, ar.csd, ar.ccv">;
   }
-  let Defs = [AR25], mayLoad = 1, SchedRW = [WriteAtomic] in {
-    def LD16 : IA64PredInst<(outs GR:$r1), (ins GR:$r3),
-                            "ld16 $r1, ar.csd = [$r3]", UnitM, "M"> {
-      bits<7> r1;
-      bits<7> r3;
-      let Inst{40-37} = 0b0100;
-      let Inst{36}    = 0b0;
-      let Inst{35-30} = 0x28;
-      let Inst{29-28} = 0b00;
-      let Inst{27}    = 0b1;
-      let Inst{26-20} = r3;
-      let Inst{19-13} = 0b0000000;
-      let Inst{12-6}  = r1;
-    }
-    def LD16_ACQ : IA64PredInst<(outs GR:$r1), (ins GR:$r3),
-                                "ld16.acq $r1, ar.csd = [$r3]", UnitM, "M"> {
-      bits<7> r1;
-      bits<7> r3;
-      let Inst{40-37} = 0b0100;
-      let Inst{36}    = 0b0;
-      let Inst{35-30} = 0x2C;
-      let Inst{29-28} = 0b00;
-      let Inst{27}    = 0b1;
-      let Inst{26-20} = r3;
-      let Inst{19-13} = 0b0000000;
-      let Inst{12-6}  = r1;
-    }
-  }
-  let Uses = [AR25], mayStore = 1, SchedRW = [WriteStore] in {
-    def ST16 : IA64PredInst<(outs), (ins GR:$r3, GR:$r2),
-                            "st16 [$r3] = $r2, ar.csd", UnitM, "M"> {
-      bits<7> r2;
-      bits<7> r3;
-      let Inst{40-37} = 0b0100;
-      let Inst{36}    = 0b0;
-      let Inst{35-30} = 0x30;
-      let Inst{29-28} = 0b00;
-      let Inst{27}    = 0b1;
-      let Inst{26-20} = r3;
-      let Inst{19-13} = r2;
-      let Inst{12-6}  = 0b0000000;
-    }
-    def ST16_REL : IA64PredInst<(outs), (ins GR:$r3, GR:$r2),
-                                "st16.rel [$r3] = $r2, ar.csd", UnitM, "M"> {
-      bits<7> r2;
-      bits<7> r3;
-      let Inst{40-37} = 0b0100;
-      let Inst{36}    = 0b0;
-      let Inst{35-30} = 0x34;
-      let Inst{29-28} = 0b00;
-      let Inst{27}    = 0b1;
-      let Inst{26-20} = r3;
-      let Inst{19-13} = r2;
-      let Inst{12-6}  = 0b0000000;
-    }
-  }
+  def : InstAlias<mnem # " $r1 = [$r3], $r2",
+                  (!cast<Instruction>(NAME) GR:$r1, GR:$r3, GR:$r2, (qp_op P0)), 0>;
+  def : InstAlias<mnem # ".nt1 $r1 = [$r3], $r2",
+                  (!cast<Instruction>(NAME # "_NT1") GR:$r1, GR:$r3, GR:$r2, (qp_op P0)), 0>;
+  def : InstAlias<mnem # ".nta $r1 = [$r3], $r2",
+                  (!cast<Instruction>(NAME # "_NTA") GR:$r1, GR:$r3, GR:$r2, (qp_op P0)), 0>;
+  def : InstAlias<mnem # " $r1 = [$r3], $r2, ar.ccv",
+                  (!cast<Instruction>(NAME) GR:$r1, GR:$r3, GR:$r2, (qp_op P0)), 0>;
+  def : InstAlias<mnem # ".nt1 $r1 = [$r3], $r2, ar.ccv",
+                  (!cast<Instruction>(NAME # "_NT1") GR:$r1, GR:$r3, GR:$r2, (qp_op P0)), 0>;
+  def : InstAlias<mnem # ".nta $r1 = [$r3], $r2, ar.ccv",
+                  (!cast<Instruction>(NAME # "_NTA") GR:$r1, GR:$r3, GR:$r2, (qp_op P0)), 0>;
 }
+
+defm CMP8XCHG16_ACQ : IA64Cmp8Xchg16Hint<0x20, "cmp8xchg16.acq">;
+defm CMP8XCHG16_REL : IA64Cmp8Xchg16Hint<0x24, "cmp8xchg16.rel">;
+
+class FmtM1_16<bits<6> x6, bits<2> hint, string asmstr>
+    : IA64PredInst<(outs GR:$r1), (ins GR:$r3), asmstr, UnitM, "M"> {
+  bits<7> r1;
+  bits<7> r3;
+  let Inst{40-37} = 0b0100;
+  let Inst{36}    = 0b0;
+  let Inst{35-30} = x6;
+  let Inst{29-28} = hint;
+  let Inst{27}    = 0b1;
+  let Inst{26-20} = r3;
+  let Inst{19-13} = 0b0000000;
+  let Inst{12-6}  = r1;
+  let Defs = [AR25];
+  let mayLoad = 1;
+  let SchedRW = [WriteAtomic];
+}
+
+multiclass IA64Ld16Hint<bits<6> x6, string mnem> {
+  def ""   : FmtM1_16<x6, 0b00, mnem # " $r1, ar.csd = [$r3]">;
+  def _NT1 : FmtM1_16<x6, 0b01, mnem # ".nt1 $r1, ar.csd = [$r3]">;
+  def _NTA : FmtM1_16<x6, 0b11, mnem # ".nta $r1, ar.csd = [$r3]">;
+  def : InstAlias<mnem # " $r1 = [$r3]",
+                  (!cast<Instruction>(NAME) GR:$r1, GR:$r3, (qp_op P0)), 0>;
+  def : InstAlias<mnem # ".nt1 $r1 = [$r3]",
+                  (!cast<Instruction>(NAME # "_NT1") GR:$r1, GR:$r3, (qp_op P0)), 0>;
+  def : InstAlias<mnem # ".nta $r1 = [$r3]",
+                  (!cast<Instruction>(NAME # "_NTA") GR:$r1, GR:$r3, (qp_op P0)), 0>;
+}
+
+defm LD16     : IA64Ld16Hint<0x28, "ld16">;
+defm LD16_ACQ : IA64Ld16Hint<0x2C, "ld16.acq">;
+
+class FmtM4_16<bits<6> x6, bits<2> hint, string asmstr>
+    : IA64PredInst<(outs), (ins GR:$r3, GR:$r2), asmstr, UnitM, "M"> {
+  bits<7> r2;
+  bits<7> r3;
+  let Inst{40-37} = 0b0100;
+  let Inst{36}    = 0b0;
+  let Inst{35-30} = x6;
+  let Inst{29-28} = hint;
+  let Inst{27}    = 0b1;
+  let Inst{26-20} = r3;
+  let Inst{19-13} = r2;
+  let Inst{12-6}  = 0b0000000;
+  let Uses = [AR25];
+  let mayStore = 1;
+  let SchedRW = [WriteStore];
+}
+
+multiclass IA64St16Hint<bits<6> x6, string mnem> {
+  def ""   : FmtM4_16<x6, 0b00, mnem # " [$r3] = $r2, ar.csd">;
+  def _NTA : FmtM4_16<x6, 0b11, mnem # ".nta [$r3] = $r2, ar.csd">;
+  def : InstAlias<mnem # " [$r3] = $r2",
+                  (!cast<Instruction>(NAME) GR:$r3, GR:$r2, (qp_op P0)), 0>;
+  def : InstAlias<mnem # ".nta [$r3] = $r2",
+                  (!cast<Instruction>(NAME # "_NTA") GR:$r3, GR:$r2, (qp_op P0)), 0>;
+}
+
+defm ST16     : IA64St16Hint<0x30, "st16">;
+defm ST16_REL : IA64St16Hint<0x34, "st16.rel">;
 
 // GR <-> FR Transfers (Formats M18, M19).
 def SETF_SIG : FmtM18<0x1C, "setf.sig $f1 = $r2">;
@@ -546,8 +652,9 @@ let mayLoad = 1, mayStore = 1 in {
   def INVALA_E_R : FmtM26<0x2, GR, "invala.e $r1">;
   def INVALA_E_F : FmtM26<0x3, FR, "invala.e $r1">;
 
-  def FC         : FmtM28<0x30, "fc $r3">;
-  def PTC_E      : FmtM28<0x34, "ptc.e $r3">;
+  def FC         : FmtM28<0x30, "fc $r3", 0>;
+  def FC_I       : FmtM28<0x30, "fc.i $r3", 1>;
+  def PTC_E      : FmtM28<0x34, "ptc.e $r3", 0>;
 }
 
 // M-Unit Application, Control & PSR Register Moves (Formats M29..M36).
@@ -591,6 +698,37 @@ let PlaceLast = 1 in {
 def PTR_D  : FmtM45<0x0C, "ptr.d $r3, $r2">;
 def PTR_I  : FmtM45<0x0D, "ptr.i $r3, $r2">;
 
+// Move to Indirect Register & Translation Register Insert (Format M42).
+// Intel SDM Vol. 3 Table 4-45: op=1, x3=0, x6 in 0x00..0x06, 0x0E..0x0F.
+def MOV_TO_RR  : FmtM42<0x00, "mov rr[$r3] = $r2">;
+def MOV_TO_DBR : FmtM42<0x01, "mov dbr[$r3] = $r2">;
+def MOV_TO_IBR : FmtM42<0x02, "mov ibr[$r3] = $r2">;
+def MOV_TO_PKR : FmtM42<0x03, "mov pkr[$r3] = $r2">;
+def MOV_TO_PMC : FmtM42<0x04, "mov pmc[$r3] = $r2">;
+def MOV_TO_PMD : FmtM42<0x05, "mov pmd[$r3] = $r2">;
+def MOV_TO_MSR : FmtM42<0x06, "mov msr[$r3] = $r2">;
+def ITR_D      : FmtM42<0x0E, "itr.d dtr[$r3] = $r2">;
+def ITR_I      : FmtM42<0x0F, "itr.i itr[$r3] = $r2">;
+
+// Move from Indirect Register (Format M43).
+// Intel SDM Vol. 3 Table 4-45: op=1, x3=0, x6 in 0x10..0x17 (and 0x20 dahr).
+def MOV_FROM_RR    : FmtM43<0x10, "mov $r1 = rr[$r3]">;
+def MOV_FROM_DBR   : FmtM43<0x11, "mov $r1 = dbr[$r3]">;
+def MOV_FROM_IBR   : FmtM43<0x12, "mov $r1 = ibr[$r3]">;
+def MOV_FROM_PKR   : FmtM43<0x13, "mov $r1 = pkr[$r3]">;
+def MOV_FROM_PMC   : FmtM43<0x14, "mov $r1 = pmc[$r3]">;
+def MOV_FROM_PMD   : FmtM43<0x15, "mov $r1 = pmd[$r3]">;
+def MOV_FROM_MSR   : FmtM43<0x16, "mov $r1 = msr[$r3]">;
+def MOV_FROM_CPUID : FmtM43<0x17, "mov $r1 = cpuid[$r3]">;
+def MOV_FROM_DAHR  : FmtM43<0x20, "mov $r1 = dahr[$r3]">;
+
+// Translation Access (Format M46).
+// Intel SDM Vol. 3 Table 4-45: op=1, x3=0, x6 in {0x1A, 0x1B, 0x1E, 0x1F}.
+def THASH : FmtM46<0x1A, "thash $r1 = $r3">;
+def TTAG  : FmtM46<0x1B, "ttag $r1 = $r3">;
+def TPA   : FmtM46<0x1E, "tpa $r1 = $r3">;
+def TAK   : FmtM46<0x1F, "tak $r1 = $r3">;
+
 // M-Unit Break, NOP, Hint (Formats M37, M48).
 let isTrap = 1, hasSideEffects = 1, SchedRW = [WriteSys] in
 def BREAK_M : FmtM37<0x0, 0, "break.m $imm21">;
@@ -615,13 +753,27 @@ def PSHR4_U   : FmtI_Op7_RR<1, 0b00, 0, 0b00, 0b00, "pshr4.u $r1 = $r3, $r2">;
 def PSHR4     : FmtI_Op7_RR<1, 0b00, 0, 0b00, 0b10, "pshr4 $r1 = $r3, $r2">;
 def PSHL4     : FmtI_Op7_RR<1, 0b00, 0, 0b01, 0b00, "pshl4 $r1 = $r2, $r3">;
 
+// Fixed-count Parallel Multimedia Shifts (Formats I6, I8).
+def PSHR2_U_IMM : FmtI6<0, 1, 0b01, "pshr2.u $r1 = $r3, $count5">;
+def PSHR2_IMM   : FmtI6<0, 1, 0b11, "pshr2 $r1 = $r3, $count5">;
+def PSHR4_U_IMM : FmtI6<1, 0, 0b01, "pshr4.u $r1 = $r3, $count5">;
+def PSHR4_IMM   : FmtI6<1, 0, 0b11, "pshr4 $r1 = $r3, $count5">;
+def PSHL2_IMM   : FmtI8<0, 1, "pshl2 $r1 = $r2, $count5">;
+def PSHL4_IMM   : FmtI8<1, 0, "pshl4 $r1 = $r2, $count5">;
+
 def PMIN1_U   : FmtI_Op7_RR<0, 0b10, 0, 0b00, 0b01, "pmin1.u $r1 = $r2, $r3">;
 def PMAX1_U   : FmtI_Op7_RR<0, 0b10, 0, 0b01, 0b01, "pmax1.u $r1 = $r2, $r3">;
 def PSAD1     : FmtI_Op7_RR<0, 0b10, 0, 0b10, 0b11, "psad1 $r1 = $r2, $r3">;
 def PMIN2     : FmtI_Op7_RR<0, 0b10, 1, 0b00, 0b11, "pmin2 $r1 = $r2, $r3">;
 def PMAX2     : FmtI_Op7_RR<0, 0b10, 1, 0b01, 0b11, "pmax2 $r1 = $r2, $r3">;
 
-def POPCNT    : FmtI9<"popcnt $r1 = $r3">;
+def POPCNT    : FmtI9<"popcnt $r1 = $r3", 0b10>;
+def CLZ       : FmtI9<"clz $r1 = $r3",    0b11>;
+
+let SchedRW = [WriteMul] in {
+  def MPY4    : FmtI_Op7_RR<1, 0b00, 0, 0b10, 0b01, "mpy4 $r1 = $r2, $r3">;
+  def MPYSHL4 : FmtI_Op7_RR<1, 0b00, 0, 0b10, 0b11, "mpyshl4 $r1 = $r2, $r3">;
+}
 
 def PACK2_USS : FmtI_Op7_RR<0, 0b10, 1, 0b00, 0b00, "pack2.uss $r1 = $r2, $r3">;
 def PACK2_SSS : FmtI_Op7_RR<0, 0b10, 1, 0b00, 0b10, "pack2.sss $r1 = $r2, $r3">;
@@ -682,17 +834,15 @@ def TNAT_NZ_OR      : FmtI17<0, 1, 1, "tnat.nz.or $p1, $p2 = $r3">;
 def TNAT_Z_OR_ANDCM : FmtI17<1, 1, 0, "tnat.z.or.andcm $p1, $p2 = $r3">;
 def TNAT_NZ_OR_ANDCM: FmtI17<1, 1, 1, "tnat.nz.or.andcm $p1, $p2 = $r3">;
 
-let Predicates = [HasPoulson] in {
-  def TF_Z          : FmtI30<0, 0, 0, "tf.z $p1, $p2 = $imm5">;
-  let IsUncondPredWriter = 1 in
-  def TF_Z_UNC      : FmtI30<0, 0, 1, "tf.z.unc $p1, $p2 = $imm5">;
-  def TF_Z_AND      : FmtI30<1, 0, 0, "tf.z.and $p1, $p2 = $imm5">;
-  def TF_NZ_AND     : FmtI30<1, 0, 1, "tf.nz.and $p1, $p2 = $imm5">;
-  def TF_Z_OR       : FmtI30<0, 1, 0, "tf.z.or $p1, $p2 = $imm5">;
-  def TF_NZ_OR      : FmtI30<0, 1, 1, "tf.nz.or $p1, $p2 = $imm5">;
-  def TF_Z_OR_ANDCM : FmtI30<1, 1, 0, "tf.z.or.andcm $p1, $p2 = $imm5">;
-  def TF_NZ_OR_ANDCM: FmtI30<1, 1, 1, "tf.nz.or.andcm $p1, $p2 = $imm5">;
-}
+def TF_Z          : FmtI30<0, 0, 0, "tf.z $p1, $p2 = $imm5">;
+let IsUncondPredWriter = 1 in
+def TF_Z_UNC      : FmtI30<0, 0, 1, "tf.z.unc $p1, $p2 = $imm5">;
+def TF_Z_AND      : FmtI30<1, 0, 0, "tf.z.and $p1, $p2 = $imm5">;
+def TF_NZ_AND     : FmtI30<1, 0, 1, "tf.nz.and $p1, $p2 = $imm5">;
+def TF_Z_OR       : FmtI30<0, 1, 0, "tf.z.or $p1, $p2 = $imm5">;
+def TF_NZ_OR      : FmtI30<0, 1, 1, "tf.nz.or $p1, $p2 = $imm5">;
+def TF_Z_OR_ANDCM : FmtI30<1, 1, 0, "tf.z.or.andcm $p1, $p2 = $imm5">;
+def TF_NZ_OR_ANDCM: FmtI30<1, 1, 1, "tf.nz.or.andcm $p1, $p2 = $imm5">;
 
 // I-Unit Speculation Check, Register Moves, Sign/Zero Extend & CZX (op=0).
 def CHK_S_I : FmtI20<"chk.s.i $r2, $target25">;
@@ -794,67 +944,91 @@ defm FCMP_UNORD_UNC : IA64FCmpSF<1, 1, 1, "fcmp.unord.unc">;
 def FCLASS_M     : FmtF5<0, "fclass.m $p1, $p2 = $f2, $fclass9">;
 def FCLASS_M_UNC : FmtF5<1, "fclass.m.unc $p1, $p2 = $f2, $fclass9">;
 
-// Format F6/F7: Reciprocal & Reciprocal Square Root Approximations.
-multiclass IA64FrcpaSF {
-  def _S0 : FmtF6<0b00, "frcpa.s0 $f1, $p2 = $f2, $f3">;
-  def _S1 : FmtF6<0b01, "frcpa.s1 $f1, $p2 = $f2, $f3">;
-  def _S2 : FmtF6<0b10, "frcpa.s2 $f1, $p2 = $f2, $f3">;
-  def _S3 : FmtF6<0b11, "frcpa.s3 $f1, $p2 = $f2, $f3">;
+// Format F6/F7: Scalar & Parallel Reciprocal / Reciprocal Sqrt Approximations.
+multiclass IA64FrcpaSF<bits<4> op, string mnem> {
+  def _S0 : FmtF6<0b00, mnem # ".s0 $f1, $p2 = $f2, $f3", op>;
+  def _S1 : FmtF6<0b01, mnem # ".s1 $f1, $p2 = $f2, $f3", op>;
+  def _S2 : FmtF6<0b10, mnem # ".s2 $f1, $p2 = $f2, $f3", op>;
+  def _S3 : FmtF6<0b11, mnem # ".s3 $f1, $p2 = $f2, $f3", op>;
 }
-defm FRCPA : IA64FrcpaSF;
+defm FRCPA  : IA64FrcpaSF<0b0000, "frcpa">;
+defm FPRCPA : IA64FrcpaSF<0b0001, "fprcpa">;
 
-multiclass IA64FrsqrtaSF {
-  def _S0 : FmtF7<0b00, "frsqrta.s0 $f1, $p2 = $f3">;
-  def _S1 : FmtF7<0b01, "frsqrta.s1 $f1, $p2 = $f3">;
-  def _S2 : FmtF7<0b10, "frsqrta.s2 $f1, $p2 = $f3">;
-  def _S3 : FmtF7<0b11, "frsqrta.s3 $f1, $p2 = $f3">;
+multiclass IA64FrsqrtaSF<bits<4> op, string mnem> {
+  def _S0 : FmtF7<0b00, mnem # ".s0 $f1, $p2 = $f3", op>;
+  def _S1 : FmtF7<0b01, mnem # ".s1 $f1, $p2 = $f3", op>;
+  def _S2 : FmtF7<0b10, mnem # ".s2 $f1, $p2 = $f3", op>;
+  def _S3 : FmtF7<0b11, mnem # ".s3 $f1, $p2 = $f3", op>;
 }
-defm FRSQRTA : IA64FrsqrtaSF;
+defm FRSQRTA  : IA64FrsqrtaSF<0b0000, "frsqrta">;
+defm FPRSQRTA : IA64FrsqrtaSF<0b0001, "fprsqrta">;
 
-// Format F8: FP Min/Max.
-multiclass IA64FMinMaxSF<bits<6> x6, string mnem> {
-  def _S0 : FmtF8<0b00, x6, mnem # ".s0 $f1 = $f2, $f3">;
-  def _S1 : FmtF8<0b01, x6, mnem # ".s1 $f1 = $f2, $f3">;
-  def _S2 : FmtF8<0b10, x6, mnem # ".s2 $f1 = $f2, $f3">;
-  def _S3 : FmtF8<0b11, x6, mnem # ".s3 $f1 = $f2, $f3">;
-}
-
-defm FMIN  : IA64FMinMaxSF<0x14, "fmin">;
-defm FMAX  : IA64FMinMaxSF<0x15, "fmax">;
-defm FAMIN : IA64FMinMaxSF<0x16, "famin">;
-defm FAMAX : IA64FMinMaxSF<0x17, "famax">;
-
-// Format F9: FP Merge, Pack, Logical, Swap, Mix, Sign-Extend.
-def FMERGE_S  : FmtF9<0x10, "fmerge.s $f1 = $f2, $f3">;
-def FMERGE_NS : FmtF9<0x11, "fmerge.ns $f1 = $f2, $f3">;
-def FMERGE_SE : FmtF9<0x12, "fmerge.se $f1 = $f2, $f3">;
-def FPACK     : FmtF9<0x28, "fpack $f1 = $f2, $f3">;
-def FAND      : FmtF9<0x2C, "fand $f1 = $f2, $f3">;
-def FANDCM    : FmtF9<0x2D, "fandcm $f1 = $f2, $f3">;
-def FOR       : FmtF9<0x2E, "for $f1 = $f2, $f3">;
-def FXOR      : FmtF9<0x2F, "fxor $f1 = $f2, $f3">;
-def FSWAP     : FmtF9<0x34, "fswap $f1 = $f2, $f3">;
-def FSWAP_NL  : FmtF9<0x35, "fswap.nl $f1 = $f2, $f3">;
-def FSWAP_NR  : FmtF9<0x36, "fswap.nr $f1 = $f2, $f3">;
-def FMIX_LR   : FmtF9<0x39, "fmix.lr $f1 = $f2, $f3">;
-def FMIX_R    : FmtF9<0x3A, "fmix.r $f1 = $f2, $f3">;
-def FMIX_L    : FmtF9<0x3B, "fmix.l $f1 = $f2, $f3">;
-def FSXT_R    : FmtF9<0x3C, "fsxt.r $f1 = $f2, $f3">;
-def FSXT_L    : FmtF9<0x3D, "fsxt.l $f1 = $f2, $f3">;
-
-// Format F10/F11: FP <-> Fixed-Point Conversions.
-multiclass IA64FCvtSF<bits<6> x6, string mnem> {
-  def _S0 : FmtF10<0b00, x6, mnem # ".s0 $f1 = $f2">;
-  def _S1 : FmtF10<0b01, x6, mnem # ".s1 $f1 = $f2">;
-  def _S2 : FmtF10<0b10, x6, mnem # ".s2 $f1 = $f2">;
-  def _S3 : FmtF10<0b11, x6, mnem # ".s3 $f1 = $f2">;
+// Format F8: Scalar & Parallel FP Min/Max and Parallel FP Compare.
+multiclass IA64FMinMaxSF<bits<6> x6, string mnem, bits<4> op = 0b0000> {
+  def _S0 : FmtF8<0b00, x6, mnem # ".s0 $f1 = $f2, $f3", op>;
+  def _S1 : FmtF8<0b01, x6, mnem # ".s1 $f1 = $f2, $f3", op>;
+  def _S2 : FmtF8<0b10, x6, mnem # ".s2 $f1 = $f2, $f3", op>;
+  def _S3 : FmtF8<0b11, x6, mnem # ".s3 $f1 = $f2, $f3", op>;
 }
 
-defm FCVT_FX        : IA64FCvtSF<0x18, "fcvt.fx">;
-defm FCVT_FXU       : IA64FCvtSF<0x19, "fcvt.fxu">;
-defm FCVT_FX_TRUNC  : IA64FCvtSF<0x1A, "fcvt.fx.trunc">;
-defm FCVT_FXU_TRUNC : IA64FCvtSF<0x1B, "fcvt.fxu.trunc">;
-def  FCVT_XF        : FmtF10<0b00, 0x1C, "fcvt.xf $f1 = $f2">;
+defm FMIN   : IA64FMinMaxSF<0x14, "fmin",   0b0000>;
+defm FMAX   : IA64FMinMaxSF<0x15, "fmax",   0b0000>;
+defm FAMIN  : IA64FMinMaxSF<0x16, "famin",  0b0000>;
+defm FAMAX  : IA64FMinMaxSF<0x17, "famax",  0b0000>;
+
+defm FPMIN  : IA64FMinMaxSF<0x14, "fpmin",  0b0001>;
+defm FPMAX  : IA64FMinMaxSF<0x15, "fpmax",  0b0001>;
+defm FPAMIN : IA64FMinMaxSF<0x16, "fpamin", 0b0001>;
+defm FPAMAX : IA64FMinMaxSF<0x17, "fpamax", 0b0001>;
+
+defm FPCMP_EQ    : IA64FMinMaxSF<0x30, "fpcmp.eq",    0b0001>;
+defm FPCMP_LT    : IA64FMinMaxSF<0x31, "fpcmp.lt",    0b0001>;
+defm FPCMP_LE    : IA64FMinMaxSF<0x32, "fpcmp.le",    0b0001>;
+defm FPCMP_UNORD : IA64FMinMaxSF<0x33, "fpcmp.unord", 0b0001>;
+defm FPCMP_NEQ   : IA64FMinMaxSF<0x34, "fpcmp.neq",   0b0001>;
+defm FPCMP_NLT   : IA64FMinMaxSF<0x35, "fpcmp.nlt",   0b0001>;
+defm FPCMP_NLE   : IA64FMinMaxSF<0x36, "fpcmp.nle",   0b0001>;
+defm FPCMP_ORD   : IA64FMinMaxSF<0x37, "fpcmp.ord",   0b0001>;
+
+// Format F9: FP Merge (scalar & parallel), Pack, Logical, Swap, Mix, Sign-Extend.
+def FMERGE_S   : FmtF9<0x10, "fmerge.s $f1 = $f2, $f3",   0b0000>;
+def FMERGE_NS  : FmtF9<0x11, "fmerge.ns $f1 = $f2, $f3",  0b0000>;
+def FMERGE_SE  : FmtF9<0x12, "fmerge.se $f1 = $f2, $f3",  0b0000>;
+def FPMERGE_S  : FmtF9<0x10, "fpmerge.s $f1 = $f2, $f3",  0b0001>;
+def FPMERGE_NS : FmtF9<0x11, "fpmerge.ns $f1 = $f2, $f3", 0b0001>;
+def FPMERGE_SE : FmtF9<0x12, "fpmerge.se $f1 = $f2, $f3", 0b0001>;
+def FPACK      : FmtF9<0x28, "fpack $f1 = $f2, $f3">;
+def FAND       : FmtF9<0x2C, "fand $f1 = $f2, $f3">;
+def FANDCM     : FmtF9<0x2D, "fandcm $f1 = $f2, $f3">;
+def FOR        : FmtF9<0x2E, "for $f1 = $f2, $f3">;
+def FXOR       : FmtF9<0x2F, "fxor $f1 = $f2, $f3">;
+def FSWAP      : FmtF9<0x34, "fswap $f1 = $f2, $f3">;
+def FSWAP_NL   : FmtF9<0x35, "fswap.nl $f1 = $f2, $f3">;
+def FSWAP_NR   : FmtF9<0x36, "fswap.nr $f1 = $f2, $f3">;
+def FMIX_LR    : FmtF9<0x39, "fmix.lr $f1 = $f2, $f3">;
+def FMIX_R     : FmtF9<0x3A, "fmix.r $f1 = $f2, $f3">;
+def FMIX_L     : FmtF9<0x3B, "fmix.l $f1 = $f2, $f3">;
+def FSXT_R     : FmtF9<0x3C, "fsxt.r $f1 = $f2, $f3">;
+def FSXT_L     : FmtF9<0x3D, "fsxt.l $f1 = $f2, $f3">;
+
+// Format F10/F11: Scalar & Parallel FP <-> Fixed-Point Conversions.
+multiclass IA64FCvtSF<bits<6> x6, string mnem, bits<4> op = 0b0000> {
+  def _S0 : FmtF10<0b00, x6, mnem # ".s0 $f1 = $f2", op>;
+  def _S1 : FmtF10<0b01, x6, mnem # ".s1 $f1 = $f2", op>;
+  def _S2 : FmtF10<0b10, x6, mnem # ".s2 $f1 = $f2", op>;
+  def _S3 : FmtF10<0b11, x6, mnem # ".s3 $f1 = $f2", op>;
+}
+
+defm FCVT_FX         : IA64FCvtSF<0x18, "fcvt.fx",         0b0000>;
+defm FCVT_FXU        : IA64FCvtSF<0x19, "fcvt.fxu",        0b0000>;
+defm FCVT_FX_TRUNC   : IA64FCvtSF<0x1A, "fcvt.fx.trunc",   0b0000>;
+defm FCVT_FXU_TRUNC  : IA64FCvtSF<0x1B, "fcvt.fxu.trunc",  0b0000>;
+def  FCVT_XF         : FmtF10<0b00, 0x1C, "fcvt.xf $f1 = $f2">;
+
+defm FPCVT_FX        : IA64FCvtSF<0x18, "fpcvt.fx",        0b0001>;
+defm FPCVT_FXU       : IA64FCvtSF<0x19, "fpcvt.fxu",       0b0001>;
+defm FPCVT_FX_TRUNC  : IA64FCvtSF<0x1A, "fpcvt.fx.trunc",  0b0001>;
+defm FPCVT_FXU_TRUNC : IA64FCvtSF<0x1B, "fpcvt.fxu.trunc", 0b0001>;
 
 // Format F12/F13/F14: FP Status Controls, Flag Clear & Flag Check.
 def FSETC_S0 : FmtF12<0b00, "fsetc.s0 $amask7, $omask7">;
@@ -1051,6 +1225,8 @@ let PlaceLast = 1 in {
   def BSW_1     : FmtB8<0x0D, "bsw.1">;
 }
 def EPC         : FmtB8<0x10, "epc">;
+def VMSW_0      : FmtB8<0x18, "vmsw.0">;
+def VMSW_1      : FmtB8<0x19, "vmsw.1">;
 
 // B-Unit Break, NOP, Hint (Format B9).
 let isTrap = 1, hasSideEffects = 1, SchedRW = [WriteSysB] in
@@ -1124,13 +1300,17 @@ def : InstAlias<"mov $r1 = $imm22", (ADDL GR:$r1, simm22:$imm22, R0, (qp_op P0))
 def : InstAlias<"add $r1 = $imm14, $r3", (ADDS GR:$r1, simm14:$imm14, GR:$r3, (qp_op P0)), 0>;
 def : InstAlias<"add $r1 = $imm22, $r3", (ADDL GR:$r1, simm22:$imm22, GR0_3:$r3, (qp_op P0)), 0>;
 
-// Unit-polymorphic mov AR aliases (resolved by disjoint AR_M vs AR_I classes).
-def : InstAlias<"mov $r1 = $ar3", (MOV_FROM_AR_M GR:$r1, AR_M:$ar3, (qp_op P0)), 0>;
-def : InstAlias<"mov $r1 = $ar3", (MOV_FROM_AR_I GR:$r1, AR_I:$ar3, (qp_op P0)), 0>;
-def : InstAlias<"mov $ar3 = $r2", (MOV_TO_AR_M AR_M:$ar3, GR:$r2, (qp_op P0)), 0>;
-def : InstAlias<"mov $ar3 = $r2", (MOV_TO_AR_I AR_I:$ar3, GR:$r2, (qp_op P0)), 0>;
-def : InstAlias<"mov $ar3 = $imm8", (MOV_IMM_TO_AR_M AR_M:$ar3, simm8:$imm8, (qp_op P0)), 0>;
-def : InstAlias<"mov $ar3 = $imm8", (MOV_IMM_TO_AR_I AR_I:$ar3, simm8:$imm8, (qp_op P0)), 0>;
+// Unit-polymorphic mov AR aliases (resolved by disjoint AR_M_ONLY, AR_I_ONLY,
+// and AR_BOTH partitions; IA64AsmParser adapts AR_BOTH to either M or I slot).
+def : InstAlias<"mov $r1 = $ar3", (MOV_FROM_AR_M GR:$r1, AR_M_ONLY:$ar3, (qp_op P0)), 0>;
+def : InstAlias<"mov $r1 = $ar3", (MOV_FROM_AR_I GR:$r1, AR_I_ONLY:$ar3, (qp_op P0)), 0>;
+def : InstAlias<"mov $r1 = $ar3", (MOV_FROM_AR_M GR:$r1, AR_BOTH:$ar3, (qp_op P0)), 0>;
+def : InstAlias<"mov $ar3 = $r2", (MOV_TO_AR_M AR_M_ONLY:$ar3, GR:$r2, (qp_op P0)), 0>;
+def : InstAlias<"mov $ar3 = $r2", (MOV_TO_AR_I AR_I_ONLY:$ar3, GR:$r2, (qp_op P0)), 0>;
+def : InstAlias<"mov $ar3 = $r2", (MOV_TO_AR_M AR_BOTH:$ar3, GR:$r2, (qp_op P0)), 0>;
+def : InstAlias<"mov $ar3 = $imm8", (MOV_IMM_TO_AR_M AR_M_ONLY:$ar3, simm8:$imm8, (qp_op P0)), 0>;
+def : InstAlias<"mov $ar3 = $imm8", (MOV_IMM_TO_AR_I AR_I_ONLY:$ar3, simm8:$imm8, (qp_op P0)), 0>;
+def : InstAlias<"mov $ar3 = $imm8", (MOV_IMM_TO_AR_M AR_BOTH:$ar3, simm8:$imm8, (qp_op P0)), 0>;
 
 // Move to BR without explicit tag13 (defaults to tag13 = 0).
 def : InstAlias<"mov $b1 = $r2",          (MOV_TO_BR BR:$b1, GR:$r2, 0, (qp_op P0))>;
@@ -1221,31 +1401,162 @@ multiclass IA64CmpAliases<string pfx, string rec> {
                   (!cast<Instruction>(rec # "_NE_OR_ANDCM_IMM") PR:$p2, PR:$p1, simm8:$imm8, GR:$r3, (qp_op P0)), 0>;
   def : InstAlias<pfx # ".ne.and.orcm $p1, $p2 = $imm8, $r3",
                   (!cast<Instruction>(rec # "_EQ_OR_ANDCM_IMM") PR:$p2, PR:$p1, simm8:$imm8, GR:$r3, (qp_op P0)), 0>;
+
+  // Parallel inequality compares against r0: .andcm/.orcm/.and.orcm (r0, r3)
+  // and reversed operand order (r3, r0) per Intel SDM Vol. 3 Table 2-17.
+  def : InstAlias<pfx # ".gt.andcm $p1, $p2 = r0, $r3",
+                  (!cast<Instruction>(rec # "_LE_AND_Z") PR:$p1, PR:$p2, GR:$r3, (qp_op P0)), 0>;
+  def : InstAlias<pfx # ".le.andcm $p1, $p2 = r0, $r3",
+                  (!cast<Instruction>(rec # "_GT_AND_Z") PR:$p1, PR:$p2, GR:$r3, (qp_op P0)), 0>;
+  def : InstAlias<pfx # ".ge.andcm $p1, $p2 = r0, $r3",
+                  (!cast<Instruction>(rec # "_LT_AND_Z") PR:$p1, PR:$p2, GR:$r3, (qp_op P0)), 0>;
+  def : InstAlias<pfx # ".lt.andcm $p1, $p2 = r0, $r3",
+                  (!cast<Instruction>(rec # "_GE_AND_Z") PR:$p1, PR:$p2, GR:$r3, (qp_op P0)), 0>;
+
+  def : InstAlias<pfx # ".gt.orcm $p1, $p2 = r0, $r3",
+                  (!cast<Instruction>(rec # "_LE_OR_Z") PR:$p1, PR:$p2, GR:$r3, (qp_op P0)), 0>;
+  def : InstAlias<pfx # ".le.orcm $p1, $p2 = r0, $r3",
+                  (!cast<Instruction>(rec # "_GT_OR_Z") PR:$p1, PR:$p2, GR:$r3, (qp_op P0)), 0>;
+  def : InstAlias<pfx # ".ge.orcm $p1, $p2 = r0, $r3",
+                  (!cast<Instruction>(rec # "_LT_OR_Z") PR:$p1, PR:$p2, GR:$r3, (qp_op P0)), 0>;
+  def : InstAlias<pfx # ".lt.orcm $p1, $p2 = r0, $r3",
+                  (!cast<Instruction>(rec # "_GE_OR_Z") PR:$p1, PR:$p2, GR:$r3, (qp_op P0)), 0>;
+
+  def : InstAlias<pfx # ".gt.and.orcm $p1, $p2 = r0, $r3",
+                  (!cast<Instruction>(rec # "_LE_OR_ANDCM_Z") PR:$p2, PR:$p1, GR:$r3, (qp_op P0)), 0>;
+  def : InstAlias<pfx # ".le.and.orcm $p1, $p2 = r0, $r3",
+                  (!cast<Instruction>(rec # "_GT_OR_ANDCM_Z") PR:$p2, PR:$p1, GR:$r3, (qp_op P0)), 0>;
+  def : InstAlias<pfx # ".ge.and.orcm $p1, $p2 = r0, $r3",
+                  (!cast<Instruction>(rec # "_LT_OR_ANDCM_Z") PR:$p2, PR:$p1, GR:$r3, (qp_op P0)), 0>;
+  def : InstAlias<pfx # ".lt.and.orcm $p1, $p2 = r0, $r3",
+                  (!cast<Instruction>(rec # "_GE_OR_ANDCM_Z") PR:$p2, PR:$p1, GR:$r3, (qp_op P0)), 0>;
+
+  def : InstAlias<pfx # ".lt.and $p1, $p2 = $r3, r0",
+                  (!cast<Instruction>(rec # "_GT_AND_Z") PR:$p1, PR:$p2, GR:$r3, (qp_op P0)), 0>;
+  def : InstAlias<pfx # ".ge.and $p1, $p2 = $r3, r0",
+                  (!cast<Instruction>(rec # "_LE_AND_Z") PR:$p1, PR:$p2, GR:$r3, (qp_op P0)), 0>;
+  def : InstAlias<pfx # ".le.and $p1, $p2 = $r3, r0",
+                  (!cast<Instruction>(rec # "_GE_AND_Z") PR:$p1, PR:$p2, GR:$r3, (qp_op P0)), 0>;
+  def : InstAlias<pfx # ".gt.and $p1, $p2 = $r3, r0",
+                  (!cast<Instruction>(rec # "_LT_AND_Z") PR:$p1, PR:$p2, GR:$r3, (qp_op P0)), 0>;
+
+  def : InstAlias<pfx # ".lt.andcm $p1, $p2 = $r3, r0",
+                  (!cast<Instruction>(rec # "_LE_AND_Z") PR:$p1, PR:$p2, GR:$r3, (qp_op P0)), 0>;
+  def : InstAlias<pfx # ".ge.andcm $p1, $p2 = $r3, r0",
+                  (!cast<Instruction>(rec # "_GT_AND_Z") PR:$p1, PR:$p2, GR:$r3, (qp_op P0)), 0>;
+  def : InstAlias<pfx # ".le.andcm $p1, $p2 = $r3, r0",
+                  (!cast<Instruction>(rec # "_LT_AND_Z") PR:$p1, PR:$p2, GR:$r3, (qp_op P0)), 0>;
+  def : InstAlias<pfx # ".gt.andcm $p1, $p2 = $r3, r0",
+                  (!cast<Instruction>(rec # "_GE_AND_Z") PR:$p1, PR:$p2, GR:$r3, (qp_op P0)), 0>;
+
+  def : InstAlias<pfx # ".lt.or $p1, $p2 = $r3, r0",
+                  (!cast<Instruction>(rec # "_GT_OR_Z") PR:$p1, PR:$p2, GR:$r3, (qp_op P0)), 0>;
+  def : InstAlias<pfx # ".ge.or $p1, $p2 = $r3, r0",
+                  (!cast<Instruction>(rec # "_LE_OR_Z") PR:$p1, PR:$p2, GR:$r3, (qp_op P0)), 0>;
+  def : InstAlias<pfx # ".le.or $p1, $p2 = $r3, r0",
+                  (!cast<Instruction>(rec # "_GE_OR_Z") PR:$p1, PR:$p2, GR:$r3, (qp_op P0)), 0>;
+  def : InstAlias<pfx # ".gt.or $p1, $p2 = $r3, r0",
+                  (!cast<Instruction>(rec # "_LT_OR_Z") PR:$p1, PR:$p2, GR:$r3, (qp_op P0)), 0>;
+
+  def : InstAlias<pfx # ".lt.orcm $p1, $p2 = $r3, r0",
+                  (!cast<Instruction>(rec # "_LE_OR_Z") PR:$p1, PR:$p2, GR:$r3, (qp_op P0)), 0>;
+  def : InstAlias<pfx # ".ge.orcm $p1, $p2 = $r3, r0",
+                  (!cast<Instruction>(rec # "_GT_OR_Z") PR:$p1, PR:$p2, GR:$r3, (qp_op P0)), 0>;
+  def : InstAlias<pfx # ".le.orcm $p1, $p2 = $r3, r0",
+                  (!cast<Instruction>(rec # "_LT_OR_Z") PR:$p1, PR:$p2, GR:$r3, (qp_op P0)), 0>;
+  def : InstAlias<pfx # ".gt.orcm $p1, $p2 = $r3, r0",
+                  (!cast<Instruction>(rec # "_GE_OR_Z") PR:$p1, PR:$p2, GR:$r3, (qp_op P0)), 0>;
+
+  def : InstAlias<pfx # ".lt.or.andcm $p1, $p2 = $r3, r0",
+                  (!cast<Instruction>(rec # "_GT_OR_ANDCM_Z") PR:$p1, PR:$p2, GR:$r3, (qp_op P0)), 0>;
+  def : InstAlias<pfx # ".ge.or.andcm $p1, $p2 = $r3, r0",
+                  (!cast<Instruction>(rec # "_LE_OR_ANDCM_Z") PR:$p1, PR:$p2, GR:$r3, (qp_op P0)), 0>;
+  def : InstAlias<pfx # ".le.or.andcm $p1, $p2 = $r3, r0",
+                  (!cast<Instruction>(rec # "_GE_OR_ANDCM_Z") PR:$p1, PR:$p2, GR:$r3, (qp_op P0)), 0>;
+  def : InstAlias<pfx # ".gt.or.andcm $p1, $p2 = $r3, r0",
+                  (!cast<Instruction>(rec # "_LT_OR_ANDCM_Z") PR:$p1, PR:$p2, GR:$r3, (qp_op P0)), 0>;
+
+  def : InstAlias<pfx # ".lt.and.orcm $p1, $p2 = $r3, r0",
+                  (!cast<Instruction>(rec # "_LE_OR_ANDCM_Z") PR:$p2, PR:$p1, GR:$r3, (qp_op P0)), 0>;
+  def : InstAlias<pfx # ".ge.and.orcm $p1, $p2 = $r3, r0",
+                  (!cast<Instruction>(rec # "_GT_OR_ANDCM_Z") PR:$p2, PR:$p1, GR:$r3, (qp_op P0)), 0>;
+  def : InstAlias<pfx # ".le.and.orcm $p1, $p2 = $r3, r0",
+                  (!cast<Instruction>(rec # "_LT_OR_ANDCM_Z") PR:$p2, PR:$p1, GR:$r3, (qp_op P0)), 0>;
+  def : InstAlias<pfx # ".gt.and.orcm $p1, $p2 = $r3, r0",
+                  (!cast<Instruction>(rec # "_GE_OR_ANDCM_Z") PR:$p2, PR:$p1, GR:$r3, (qp_op P0)), 0>;
 }
 
 defm : IA64CmpAliases<"cmp",  "CMP">;
 defm : IA64CmpAliases<"cmp4", "CMP4">;
 
-// tbit / tnat inverted-predicate aliases.
+// tbit / tnat / tf inverted-predicate & parallel-compare aliases.
 def : InstAlias<"tbit.nz $p1, $p2 = $r3, $pos6",
                 (TBIT_Z PR:$p2, PR:$p1, GR:$r3, uimm6:$pos6, (qp_op P0)), 0>;
 def : InstAlias<"tbit.nz.unc $p1, $p2 = $r3, $pos6",
                 (TBIT_Z_UNC PR:$p2, PR:$p1, GR:$r3, uimm6:$pos6, (qp_op P0)), 0>;
+def : InstAlias<"tbit.z.andcm $p1, $p2 = $r3, $pos6",
+                (TBIT_NZ_AND PR:$p1, PR:$p2, GR:$r3, uimm6:$pos6, (qp_op P0)), 0>;
+def : InstAlias<"tbit.nz.andcm $p1, $p2 = $r3, $pos6",
+                (TBIT_Z_AND PR:$p1, PR:$p2, GR:$r3, uimm6:$pos6, (qp_op P0)), 0>;
+def : InstAlias<"tbit.z.orcm $p1, $p2 = $r3, $pos6",
+                (TBIT_NZ_OR PR:$p1, PR:$p2, GR:$r3, uimm6:$pos6, (qp_op P0)), 0>;
+def : InstAlias<"tbit.nz.orcm $p1, $p2 = $r3, $pos6",
+                (TBIT_Z_OR PR:$p1, PR:$p2, GR:$r3, uimm6:$pos6, (qp_op P0)), 0>;
+def : InstAlias<"tbit.z.and.orcm $p1, $p2 = $r3, $pos6",
+                (TBIT_NZ_OR_ANDCM PR:$p2, PR:$p1, GR:$r3, uimm6:$pos6, (qp_op P0)), 0>;
+def : InstAlias<"tbit.nz.and.orcm $p1, $p2 = $r3, $pos6",
+                (TBIT_Z_OR_ANDCM PR:$p2, PR:$p1, GR:$r3, uimm6:$pos6, (qp_op P0)), 0>;
+
 def : InstAlias<"tnat.nz $p1, $p2 = $r3",
                 (TNAT_Z PR:$p2, PR:$p1, GR:$r3, (qp_op P0)), 0>;
 def : InstAlias<"tnat.nz.unc $p1, $p2 = $r3",
                 (TNAT_Z_UNC PR:$p2, PR:$p1, GR:$r3, (qp_op P0)), 0>;
+def : InstAlias<"tnat.z.andcm $p1, $p2 = $r3",
+                (TNAT_NZ_AND PR:$p1, PR:$p2, GR:$r3, (qp_op P0)), 0>;
+def : InstAlias<"tnat.nz.andcm $p1, $p2 = $r3",
+                (TNAT_Z_AND PR:$p1, PR:$p2, GR:$r3, (qp_op P0)), 0>;
+def : InstAlias<"tnat.z.orcm $p1, $p2 = $r3",
+                (TNAT_NZ_OR PR:$p1, PR:$p2, GR:$r3, (qp_op P0)), 0>;
+def : InstAlias<"tnat.nz.orcm $p1, $p2 = $r3",
+                (TNAT_Z_OR PR:$p1, PR:$p2, GR:$r3, (qp_op P0)), 0>;
+def : InstAlias<"tnat.z.and.orcm $p1, $p2 = $r3",
+                (TNAT_NZ_OR_ANDCM PR:$p2, PR:$p1, GR:$r3, (qp_op P0)), 0>;
+def : InstAlias<"tnat.nz.and.orcm $p1, $p2 = $r3",
+                (TNAT_Z_OR_ANDCM PR:$p2, PR:$p1, GR:$r3, (qp_op P0)), 0>;
 
-// Floating-point move, abs, neg, fadd, fsub, fmpy, fnorm, fcvt.xuf, xmpy aliases.
-def : InstAlias<"mov $f1 = $f3",     (FMERGE_S  FR:$f1, FR:$f3, FR:$f3, (qp_op P0)), 0>;
-def : InstAlias<"fmov $f1 = $f3",    (FMERGE_S  FR:$f1, FR:$f3, FR:$f3, (qp_op P0)), 0>;
-def : InstAlias<"fabs $f1 = $f3",    (FMERGE_S  FR:$f1, F0,     FR:$f3, (qp_op P0))>;
-def : InstAlias<"fneg $f1 = $f3",    (FMERGE_NS FR:$f1, FR:$f3, FR:$f3, (qp_op P0)), 0>;
-def : InstAlias<"fnegabs $f1 = $f3", (FMERGE_NS FR:$f1, F0,     FR:$f3, (qp_op P0))>;
+def : InstAlias<"tf.nz $p1, $p2 = $imm5",
+                (TF_Z PR:$p2, PR:$p1, tf_imm5:$imm5, (qp_op P0)), 0>;
+def : InstAlias<"tf.nz.unc $p1, $p2 = $imm5",
+                (TF_Z_UNC PR:$p2, PR:$p1, tf_imm5:$imm5, (qp_op P0)), 0>;
+def : InstAlias<"tf.z.andcm $p1, $p2 = $imm5",
+                (TF_NZ_AND PR:$p1, PR:$p2, tf_imm5:$imm5, (qp_op P0)), 0>;
+def : InstAlias<"tf.nz.andcm $p1, $p2 = $imm5",
+                (TF_Z_AND PR:$p1, PR:$p2, tf_imm5:$imm5, (qp_op P0)), 0>;
+def : InstAlias<"tf.z.orcm $p1, $p2 = $imm5",
+                (TF_NZ_OR PR:$p1, PR:$p2, tf_imm5:$imm5, (qp_op P0)), 0>;
+def : InstAlias<"tf.nz.orcm $p1, $p2 = $imm5",
+                (TF_Z_OR PR:$p1, PR:$p2, tf_imm5:$imm5, (qp_op P0)), 0>;
+def : InstAlias<"tf.z.and.orcm $p1, $p2 = $imm5",
+                (TF_NZ_OR_ANDCM PR:$p2, PR:$p1, tf_imm5:$imm5, (qp_op P0)), 0>;
+def : InstAlias<"tf.nz.and.orcm $p1, $p2 = $imm5",
+                (TF_Z_OR_ANDCM PR:$p2, PR:$p1, tf_imm5:$imm5, (qp_op P0)), 0>;
 
-def : InstAlias<"xmpy.l $f1 = $f3, $f4",  (XMA_L  FR:$f1, FR:$f3, FR:$f4, F0, (qp_op P0))>;
-def : InstAlias<"xmpy.h $f1 = $f3, $f4",  (XMA_H  FR:$f1, FR:$f3, FR:$f4, F0, (qp_op P0))>;
-def : InstAlias<"xmpy.hu $f1 = $f3, $f4", (XMA_HU FR:$f1, FR:$f3, FR:$f4, F0, (qp_op P0))>;
+// Floating-point move, abs, neg, fadd, fsub, fmpy, fnorm, fcvt.xuf, xmpy,
+// and parallel FP aliases.
+def : InstAlias<"mov $f1 = $f3",      (FMERGE_S   FR:$f1, FR:$f3, FR:$f3, (qp_op P0)), 0>;
+def : InstAlias<"fmov $f1 = $f3",     (FMERGE_S   FR:$f1, FR:$f3, FR:$f3, (qp_op P0)), 0>;
+def : InstAlias<"fabs $f1 = $f3",     (FMERGE_S   FR:$f1, F0,     FR:$f3, (qp_op P0))>;
+def : InstAlias<"fneg $f1 = $f3",     (FMERGE_NS  FR:$f1, FR:$f3, FR:$f3, (qp_op P0)), 0>;
+def : InstAlias<"fnegabs $f1 = $f3",  (FMERGE_NS  FR:$f1, F0,     FR:$f3, (qp_op P0))>;
+def : InstAlias<"fpabs $f1 = $f3",    (FPMERGE_S  FR:$f1, F0,     FR:$f3, (qp_op P0)), 0>;
+def : InstAlias<"fpneg $f1 = $f3",    (FPMERGE_NS FR:$f1, FR:$f3, FR:$f3, (qp_op P0)), 0>;
+def : InstAlias<"fpnegabs $f1 = $f3", (FPMERGE_NS FR:$f1, F0,     FR:$f3, (qp_op P0)), 0>;
+
+def : InstAlias<"xma.lu $f1 = $f3, $f4, $f2", (XMA_L  FR:$f1, FR:$f3, FR:$f4, FR:$f2, (qp_op P0)), 0>;
+def : InstAlias<"xmpy.l $f1 = $f3, $f4",      (XMA_L  FR:$f1, FR:$f3, FR:$f4, F0, (qp_op P0))>;
+def : InstAlias<"xmpy.lu $f1 = $f3, $f4",     (XMA_L  FR:$f1, FR:$f3, FR:$f4, F0, (qp_op P0)), 0>;
+def : InstAlias<"xmpy.h $f1 = $f3, $f4",      (XMA_H  FR:$f1, FR:$f3, FR:$f4, F0, (qp_op P0))>;
+def : InstAlias<"xmpy.hu $f1 = $f3, $f4",     (XMA_HU FR:$f1, FR:$f3, FR:$f4, F0, (qp_op P0))>;
 
 multiclass IA64FPArithAliasesOne<string pc, string rec, string sfAsm,
                                  string sfRec> {
@@ -1283,17 +1594,70 @@ defm : IA64FPArithAliases<"",   "">;
 defm : IA64FPArithAliases<".s", "_S">;
 defm : IA64FPArithAliases<".d", "_D">;
 
-// Default .s0 omitted aliases for FP misc ops.
-def : InstAlias<"frcpa $f1, $p2 = $f2, $f3",   (FRCPA_S0 FR:$f1, PR:$p2, FR:$f2, FR:$f3, (qp_op P0)), 0>;
-def : InstAlias<"frsqrta $f1, $p2 = $f3",      (FRSQRTA_S0 FR:$f1, PR:$p2, FR:$f3, (qp_op P0)), 0>;
-def : InstAlias<"fmin $f1 = $f2, $f3",         (FMIN_S0 FR:$f1, FR:$f2, FR:$f3, (qp_op P0)), 0>;
-def : InstAlias<"fmax $f1 = $f2, $f3",         (FMAX_S0 FR:$f1, FR:$f2, FR:$f3, (qp_op P0)), 0>;
-def : InstAlias<"famin $f1 = $f2, $f3",        (FAMIN_S0 FR:$f1, FR:$f2, FR:$f3, (qp_op P0)), 0>;
-def : InstAlias<"famax $f1 = $f2, $f3",        (FAMAX_S0 FR:$f1, FR:$f2, FR:$f3, (qp_op P0)), 0>;
-def : InstAlias<"fcvt.fx $f1 = $f2",           (FCVT_FX_S0 FR:$f1, FR:$f2, (qp_op P0)), 0>;
-def : InstAlias<"fcvt.fxu $f1 = $f2",          (FCVT_FXU_S0 FR:$f1, FR:$f2, (qp_op P0)), 0>;
-def : InstAlias<"fcvt.fx.trunc $f1 = $f2",     (FCVT_FX_TRUNC_S0 FR:$f1, FR:$f2, (qp_op P0)), 0>;
-def : InstAlias<"fcvt.fxu.trunc $f1 = $f2",    (FCVT_FXU_TRUNC_S0 FR:$f1, FR:$f2, (qp_op P0)), 0>;
+// Parallel FP default .s0 and multiply aliases (fpma/fpms/fpnma/fpmpy/fpnmpy).
+def : InstAlias<"fpma $f1 = $f3, $f4, $f2",  (FPMA_S0  FR:$f1, FR:$f3, FR:$f4, FR:$f2, (qp_op P0)), 0>;
+def : InstAlias<"fpms $f1 = $f3, $f4, $f2",  (FPMS_S0  FR:$f1, FR:$f3, FR:$f4, FR:$f2, (qp_op P0)), 0>;
+def : InstAlias<"fpnma $f1 = $f3, $f4, $f2", (FPNMA_S0 FR:$f1, FR:$f3, FR:$f4, FR:$f2, (qp_op P0)), 0>;
+
+multiclass IA64FPMpyAliasesOne<string sfAsm, string sfRec> {
+  def : InstAlias<"fpmpy"  # sfAsm # " $f1 = $f3, $f4",
+                  (!cast<Instruction>("FPMA"  # sfRec) FR:$f1, FR:$f3, FR:$f4, F0, (qp_op P0)), 0>;
+  def : InstAlias<"fpnmpy" # sfAsm # " $f1 = $f3, $f4",
+                  (!cast<Instruction>("FPNMA" # sfRec) FR:$f1, FR:$f3, FR:$f4, F0, (qp_op P0)), 0>;
+}
+defm : IA64FPMpyAliasesOne<"",    "_S0">;
+defm : IA64FPMpyAliasesOne<".s0", "_S0">;
+defm : IA64FPMpyAliasesOne<".s1", "_S1">;
+defm : IA64FPMpyAliasesOne<".s2", "_S2">;
+defm : IA64FPMpyAliasesOne<".s3", "_S3">;
+
+// Default .s0 omitted aliases for scalar & parallel FP misc ops.
+def : InstAlias<"frcpa $f1, $p2 = $f2, $f3",    (FRCPA_S0 FR:$f1, PR:$p2, FR:$f2, FR:$f3, (qp_op P0)), 0>;
+def : InstAlias<"frsqrta $f1, $p2 = $f3",       (FRSQRTA_S0 FR:$f1, PR:$p2, FR:$f3, (qp_op P0)), 0>;
+def : InstAlias<"fprcpa $f1, $p2 = $f2, $f3",   (FPRCPA_S0 FR:$f1, PR:$p2, FR:$f2, FR:$f3, (qp_op P0)), 0>;
+def : InstAlias<"fprsqrta $f1, $p2 = $f3",      (FPRSQRTA_S0 FR:$f1, PR:$p2, FR:$f3, (qp_op P0)), 0>;
+def : InstAlias<"fmin $f1 = $f2, $f3",          (FMIN_S0 FR:$f1, FR:$f2, FR:$f3, (qp_op P0)), 0>;
+def : InstAlias<"fmax $f1 = $f2, $f3",          (FMAX_S0 FR:$f1, FR:$f2, FR:$f3, (qp_op P0)), 0>;
+def : InstAlias<"famin $f1 = $f2, $f3",         (FAMIN_S0 FR:$f1, FR:$f2, FR:$f3, (qp_op P0)), 0>;
+def : InstAlias<"famax $f1 = $f2, $f3",         (FAMAX_S0 FR:$f1, FR:$f2, FR:$f3, (qp_op P0)), 0>;
+def : InstAlias<"fpmin $f1 = $f2, $f3",         (FPMIN_S0 FR:$f1, FR:$f2, FR:$f3, (qp_op P0)), 0>;
+def : InstAlias<"fpmax $f1 = $f2, $f3",         (FPMAX_S0 FR:$f1, FR:$f2, FR:$f3, (qp_op P0)), 0>;
+def : InstAlias<"fpamin $f1 = $f2, $f3",        (FPAMIN_S0 FR:$f1, FR:$f2, FR:$f3, (qp_op P0)), 0>;
+def : InstAlias<"fpamax $f1 = $f2, $f3",        (FPAMAX_S0 FR:$f1, FR:$f2, FR:$f3, (qp_op P0)), 0>;
+def : InstAlias<"fcvt.fx $f1 = $f2",            (FCVT_FX_S0 FR:$f1, FR:$f2, (qp_op P0)), 0>;
+def : InstAlias<"fcvt.fxu $f1 = $f2",           (FCVT_FXU_S0 FR:$f1, FR:$f2, (qp_op P0)), 0>;
+def : InstAlias<"fcvt.fx.trunc $f1 = $f2",      (FCVT_FX_TRUNC_S0 FR:$f1, FR:$f2, (qp_op P0)), 0>;
+def : InstAlias<"fcvt.fxu.trunc $f1 = $f2",     (FCVT_FXU_TRUNC_S0 FR:$f1, FR:$f2, (qp_op P0)), 0>;
+def : InstAlias<"fpcvt.fx $f1 = $f2",           (FPCVT_FX_S0 FR:$f1, FR:$f2, (qp_op P0)), 0>;
+def : InstAlias<"fpcvt.fxu $f1 = $f2",          (FPCVT_FXU_S0 FR:$f1, FR:$f2, (qp_op P0)), 0>;
+def : InstAlias<"fpcvt.fx.trunc $f1 = $f2",     (FPCVT_FX_TRUNC_S0 FR:$f1, FR:$f2, (qp_op P0)), 0>;
+def : InstAlias<"fpcvt.fxu.trunc $f1 = $f2",    (FPCVT_FXU_TRUNC_S0 FR:$f1, FR:$f2, (qp_op P0)), 0>;
+
+// Parallel FP compare default .s0 and swapped-operand aliases.
+def : InstAlias<"fpcmp.eq $f1 = $f2, $f3",    (FPCMP_EQ_S0    FR:$f1, FR:$f2, FR:$f3, (qp_op P0)), 0>;
+def : InstAlias<"fpcmp.lt $f1 = $f2, $f3",    (FPCMP_LT_S0    FR:$f1, FR:$f2, FR:$f3, (qp_op P0)), 0>;
+def : InstAlias<"fpcmp.le $f1 = $f2, $f3",    (FPCMP_LE_S0    FR:$f1, FR:$f2, FR:$f3, (qp_op P0)), 0>;
+def : InstAlias<"fpcmp.unord $f1 = $f2, $f3", (FPCMP_UNORD_S0 FR:$f1, FR:$f2, FR:$f3, (qp_op P0)), 0>;
+def : InstAlias<"fpcmp.neq $f1 = $f2, $f3",   (FPCMP_NEQ_S0   FR:$f1, FR:$f2, FR:$f3, (qp_op P0)), 0>;
+def : InstAlias<"fpcmp.nlt $f1 = $f2, $f3",   (FPCMP_NLT_S0   FR:$f1, FR:$f2, FR:$f3, (qp_op P0)), 0>;
+def : InstAlias<"fpcmp.nle $f1 = $f2, $f3",   (FPCMP_NLE_S0   FR:$f1, FR:$f2, FR:$f3, (qp_op P0)), 0>;
+def : InstAlias<"fpcmp.ord $f1 = $f2, $f3",   (FPCMP_ORD_S0   FR:$f1, FR:$f2, FR:$f3, (qp_op P0)), 0>;
+
+multiclass IA64FPCmpSwapAliasesOne<string sfAsm, string sfRec> {
+  def : InstAlias<"fpcmp.gt"  # sfAsm # " $f1 = $f2, $f3",
+                  (!cast<Instruction>("FPCMP_LT"  # sfRec) FR:$f1, FR:$f3, FR:$f2, (qp_op P0)), 0>;
+  def : InstAlias<"fpcmp.ge"  # sfAsm # " $f1 = $f2, $f3",
+                  (!cast<Instruction>("FPCMP_LE"  # sfRec) FR:$f1, FR:$f3, FR:$f2, (qp_op P0)), 0>;
+  def : InstAlias<"fpcmp.ngt" # sfAsm # " $f1 = $f2, $f3",
+                  (!cast<Instruction>("FPCMP_NLT" # sfRec) FR:$f1, FR:$f3, FR:$f2, (qp_op P0)), 0>;
+  def : InstAlias<"fpcmp.nge" # sfAsm # " $f1 = $f2, $f3",
+                  (!cast<Instruction>("FPCMP_NLE" # sfRec) FR:$f1, FR:$f3, FR:$f2, (qp_op P0)), 0>;
+}
+defm : IA64FPCmpSwapAliasesOne<"",    "_S0">;
+defm : IA64FPCmpSwapAliasesOne<".s0", "_S0">;
+defm : IA64FPCmpSwapAliasesOne<".s1", "_S1">;
+defm : IA64FPCmpSwapAliasesOne<".s2", "_S2">;
+defm : IA64FPCmpSwapAliasesOne<".s3", "_S3">;
 def : InstAlias<"fsetc $amask7, $omask7",      (FSETC_S0 uimm7:$amask7, uimm7:$omask7, (qp_op P0)), 0>;
 def : InstAlias<"fclrf",                       (FCLRF_S0 (qp_op P0)), 0>;
 def : InstAlias<"fchkf $target25",             (FCHKF_S0 chktarget25f:$target25, (qp_op P0)), 0>;
@@ -1343,57 +1707,106 @@ multiclass IA64FCmpAliases<string unc, string urec> {
 defm : IA64FCmpAliases<"",     "">;
 defm : IA64FCmpAliases<".unc", "_UNC">;
 
-// Branch shorthand aliases (omitted `.few`, omitted `.cond`, default `.sptk.few`).
+// Branch shorthand aliases (omitted `.few`, omitted `.cond`, `.clr`, `br.ia`,
+// and default `.sptk.few`).
 multiclass IA64BrShorthandAliases<string bwhAsm, string bwhRec> {
   // IP-rel br.cond / br
   def : InstAlias<"br.cond" # bwhAsm # " $target25",
                   (!cast<Instruction>("BR_COND" # bwhRec # "_FEW") brtarget25:$target25, (qp_op P0)), 0>;
+  def : InstAlias<"br.cond" # bwhAsm # ".clr $target25",
+                  (!cast<Instruction>("BR_COND" # bwhRec # "_FEW_CLR") brtarget25:$target25, (qp_op P0)), 0>;
   def : InstAlias<"br" # bwhAsm # " $target25",
                   (!cast<Instruction>("BR_COND" # bwhRec # "_FEW") brtarget25:$target25, (qp_op P0)), 0>;
+  def : InstAlias<"br" # bwhAsm # ".clr $target25",
+                  (!cast<Instruction>("BR_COND" # bwhRec # "_FEW_CLR") brtarget25:$target25, (qp_op P0)), 0>;
   def : InstAlias<"br" # bwhAsm # ".few $target25",
                   (!cast<Instruction>("BR_COND" # bwhRec # "_FEW") brtarget25:$target25, (qp_op P0)), 0>;
+  def : InstAlias<"br" # bwhAsm # ".few.clr $target25",
+                  (!cast<Instruction>("BR_COND" # bwhRec # "_FEW_CLR") brtarget25:$target25, (qp_op P0)), 0>;
   def : InstAlias<"br" # bwhAsm # ".many $target25",
                   (!cast<Instruction>("BR_COND" # bwhRec # "_MANY") brtarget25:$target25, (qp_op P0)), 0>;
+  def : InstAlias<"br" # bwhAsm # ".many.clr $target25",
+                  (!cast<Instruction>("BR_COND" # bwhRec # "_MANY_CLR") brtarget25:$target25, (qp_op P0)), 0>;
 
   // Indirect br.cond / br
   def : InstAlias<"br.cond" # bwhAsm # " $b2",
                   (!cast<Instruction>("BR_COND_IND" # bwhRec # "_FEW") BR:$b2, (qp_op P0)), 0>;
+  def : InstAlias<"br.cond" # bwhAsm # ".clr $b2",
+                  (!cast<Instruction>("BR_COND_IND" # bwhRec # "_FEW_CLR") BR:$b2, (qp_op P0)), 0>;
   def : InstAlias<"br" # bwhAsm # " $b2",
                   (!cast<Instruction>("BR_COND_IND" # bwhRec # "_FEW") BR:$b2, (qp_op P0)), 0>;
+  def : InstAlias<"br" # bwhAsm # ".clr $b2",
+                  (!cast<Instruction>("BR_COND_IND" # bwhRec # "_FEW_CLR") BR:$b2, (qp_op P0)), 0>;
   def : InstAlias<"br" # bwhAsm # ".few $b2",
                   (!cast<Instruction>("BR_COND_IND" # bwhRec # "_FEW") BR:$b2, (qp_op P0)), 0>;
+  def : InstAlias<"br" # bwhAsm # ".few.clr $b2",
+                  (!cast<Instruction>("BR_COND_IND" # bwhRec # "_FEW_CLR") BR:$b2, (qp_op P0)), 0>;
   def : InstAlias<"br" # bwhAsm # ".many $b2",
                   (!cast<Instruction>("BR_COND_IND" # bwhRec # "_MANY") BR:$b2, (qp_op P0)), 0>;
+  def : InstAlias<"br" # bwhAsm # ".many.clr $b2",
+                  (!cast<Instruction>("BR_COND_IND" # bwhRec # "_MANY_CLR") BR:$b2, (qp_op P0)), 0>;
 
-  // br.ret / br.call / br.cloop / br.ctop / br.cexit / br.wtop / br.wexit
+  // br.ret / br.ia / br.call / br.cloop / br.ctop / br.cexit / br.wtop / br.wexit
   def : InstAlias<"br.ret" # bwhAsm # " $b2",
                   (!cast<Instruction>("BR_RET" # bwhRec # "_FEW") BR:$b2, (qp_op P0)), 0>;
+  def : InstAlias<"br.ret" # bwhAsm # ".clr $b2",
+                  (!cast<Instruction>("BR_RET" # bwhRec # "_FEW_CLR") BR:$b2, (qp_op P0)), 0>;
+  def : InstAlias<"br.ia" # bwhAsm # " $b2",
+                  (!cast<Instruction>("BR_IA" # bwhRec # "_FEW") BR:$b2), 0>;
+  def : InstAlias<"br.ia" # bwhAsm # ".clr $b2",
+                  (!cast<Instruction>("BR_IA" # bwhRec # "_FEW_CLR") BR:$b2), 0>;
   def : InstAlias<"br.call" # bwhAsm # " $b1 = $target25",
                   (!cast<Instruction>("BR_CALL" # bwhRec # "_FEW") BR:$b1, brtarget25:$target25, (qp_op P0)), 0>;
+  def : InstAlias<"br.call" # bwhAsm # ".clr $b1 = $target25",
+                  (!cast<Instruction>("BR_CALL" # bwhRec # "_FEW_CLR") BR:$b1, brtarget25:$target25, (qp_op P0)), 0>;
   def : InstAlias<"br.call" # bwhAsm # " $b1 = $b2",
                   (!cast<Instruction>("BR_CALL_IND" # bwhRec # "_FEW") BR:$b1, BR:$b2, (qp_op P0)), 0>;
+  def : InstAlias<"br.call" # bwhAsm # ".clr $b1 = $b2",
+                  (!cast<Instruction>("BR_CALL_IND" # bwhRec # "_FEW_CLR") BR:$b1, BR:$b2, (qp_op P0)), 0>;
   def : InstAlias<"br.cloop" # bwhAsm # " $target25",
                   (!cast<Instruction>("BR_CLOOP" # bwhRec # "_FEW") brtarget25:$target25), 0>;
+  def : InstAlias<"br.cloop" # bwhAsm # ".clr $target25",
+                  (!cast<Instruction>("BR_CLOOP" # bwhRec # "_FEW_CLR") brtarget25:$target25), 0>;
   def : InstAlias<"br.ctop" # bwhAsm # " $target25",
                   (!cast<Instruction>("BR_CTOP" # bwhRec # "_FEW") brtarget25:$target25), 0>;
+  def : InstAlias<"br.ctop" # bwhAsm # ".clr $target25",
+                  (!cast<Instruction>("BR_CTOP" # bwhRec # "_FEW_CLR") brtarget25:$target25), 0>;
   def : InstAlias<"br.cexit" # bwhAsm # " $target25",
                   (!cast<Instruction>("BR_CEXIT" # bwhRec # "_FEW") brtarget25:$target25), 0>;
+  def : InstAlias<"br.cexit" # bwhAsm # ".clr $target25",
+                  (!cast<Instruction>("BR_CEXIT" # bwhRec # "_FEW_CLR") brtarget25:$target25), 0>;
   def : InstAlias<"br.wtop" # bwhAsm # " $target25",
                   (!cast<Instruction>("BR_WTOP" # bwhRec # "_FEW") brtarget25:$target25, (qp_op P0)), 0>;
+  def : InstAlias<"br.wtop" # bwhAsm # ".clr $target25",
+                  (!cast<Instruction>("BR_WTOP" # bwhRec # "_FEW_CLR") brtarget25:$target25, (qp_op P0)), 0>;
   def : InstAlias<"br.wexit" # bwhAsm # " $target25",
                   (!cast<Instruction>("BR_WEXIT" # bwhRec # "_FEW") brtarget25:$target25, (qp_op P0)), 0>;
+  def : InstAlias<"br.wexit" # bwhAsm # ".clr $target25",
+                  (!cast<Instruction>("BR_WEXIT" # bwhRec # "_FEW_CLR") brtarget25:$target25, (qp_op P0)), 0>;
 
-  // brl.cond / brl / brl.call
-  def : InstAlias<"brl.cond" # bwhAsm # " $target64",
-                  (!cast<Instruction>("BRL_COND" # bwhRec # "_FEW") brtarget64:$target64, (qp_op P0)), 0>;
-  def : InstAlias<"brl" # bwhAsm # " $target64",
-                  (!cast<Instruction>("BRL_COND" # bwhRec # "_FEW") brtarget64:$target64, (qp_op P0)), 0>;
-  def : InstAlias<"brl" # bwhAsm # ".few $target64",
-                  (!cast<Instruction>("BRL_COND" # bwhRec # "_FEW") brtarget64:$target64, (qp_op P0)), 0>;
-  def : InstAlias<"brl" # bwhAsm # ".many $target64",
-                  (!cast<Instruction>("BRL_COND" # bwhRec # "_MANY") brtarget64:$target64, (qp_op P0)), 0>;
-  def : InstAlias<"brl.call" # bwhAsm # " $b1 = $target64",
-                  (!cast<Instruction>("BRL_CALL" # bwhRec # "_FEW") BR:$b1, brtarget64:$target64, (qp_op P0)), 0>;
+  // brl.cond / brl / brl.call (gated on HasBrLong matching BRL_COND/BRL_CALL)
+  let Predicates = [HasBrLong] in {
+    def : InstAlias<"brl.cond" # bwhAsm # " $target64",
+                    (!cast<Instruction>("BRL_COND" # bwhRec # "_FEW") brtarget64:$target64, (qp_op P0)), 0>;
+    def : InstAlias<"brl.cond" # bwhAsm # ".clr $target64",
+                    (!cast<Instruction>("BRL_COND" # bwhRec # "_FEW_CLR") brtarget64:$target64, (qp_op P0)), 0>;
+    def : InstAlias<"brl" # bwhAsm # " $target64",
+                    (!cast<Instruction>("BRL_COND" # bwhRec # "_FEW") brtarget64:$target64, (qp_op P0)), 0>;
+    def : InstAlias<"brl" # bwhAsm # ".clr $target64",
+                    (!cast<Instruction>("BRL_COND" # bwhRec # "_FEW_CLR") brtarget64:$target64, (qp_op P0)), 0>;
+    def : InstAlias<"brl" # bwhAsm # ".few $target64",
+                    (!cast<Instruction>("BRL_COND" # bwhRec # "_FEW") brtarget64:$target64, (qp_op P0)), 0>;
+    def : InstAlias<"brl" # bwhAsm # ".few.clr $target64",
+                    (!cast<Instruction>("BRL_COND" # bwhRec # "_FEW_CLR") brtarget64:$target64, (qp_op P0)), 0>;
+    def : InstAlias<"brl" # bwhAsm # ".many $target64",
+                    (!cast<Instruction>("BRL_COND" # bwhRec # "_MANY") brtarget64:$target64, (qp_op P0)), 0>;
+    def : InstAlias<"brl" # bwhAsm # ".many.clr $target64",
+                    (!cast<Instruction>("BRL_COND" # bwhRec # "_MANY_CLR") brtarget64:$target64, (qp_op P0)), 0>;
+    def : InstAlias<"brl.call" # bwhAsm # " $b1 = $target64",
+                    (!cast<Instruction>("BRL_CALL" # bwhRec # "_FEW") BR:$b1, brtarget64:$target64, (qp_op P0)), 0>;
+    def : InstAlias<"brl.call" # bwhAsm # ".clr $b1 = $target64",
+                    (!cast<Instruction>("BRL_CALL" # bwhRec # "_FEW_CLR") BR:$b1, brtarget64:$target64, (qp_op P0)), 0>;
+  }
 }
 
 defm : IA64BrShorthandAliases<".sptk", "_SPTK">;
@@ -1401,17 +1814,50 @@ defm : IA64BrShorthandAliases<".spnt", "_SPNT">;
 defm : IA64BrShorthandAliases<".dptk", "_DPTK">;
 defm : IA64BrShorthandAliases<".dpnt", "_DPNT">;
 
-// Bare branch mnemonics without hint completers (default .sptk.few).
-def : InstAlias<"br $target25",            (BR_COND_SPTK_FEW brtarget25:$target25, (qp_op P0)), 0>;
-def : InstAlias<"br.cond $target25",       (BR_COND_SPTK_FEW brtarget25:$target25, (qp_op P0)), 0>;
-def : InstAlias<"br $b2",                  (BR_COND_IND_SPTK_FEW BR:$b2, (qp_op P0)), 0>;
-def : InstAlias<"br.cond $b2",             (BR_COND_IND_SPTK_FEW BR:$b2, (qp_op P0)), 0>;
-def : InstAlias<"br.ret $b2",              (BR_RET_SPTK_FEW BR:$b2, (qp_op P0)), 0>;
-def : InstAlias<"br.call $b1 = $target25", (BR_CALL_SPTK_FEW BR:$b1, brtarget25:$target25, (qp_op P0)), 0>;
-def : InstAlias<"br.call $b1 = $b2",       (BR_CALL_IND_SPTK_FEW BR:$b1, BR:$b2, (qp_op P0)), 0>;
-def : InstAlias<"brl $target64",           (BRL_COND_SPTK_FEW brtarget64:$target64, (qp_op P0)), 0>;
-def : InstAlias<"brl.cond $target64",      (BRL_COND_SPTK_FEW brtarget64:$target64, (qp_op P0)), 0>;
-def : InstAlias<"brl.call $b1 = $target64",(BRL_CALL_SPTK_FEW BR:$b1, brtarget64:$target64, (qp_op P0)), 0>;
+// Branch mnemonics with omitted bwh (default .sptk) and optional .few/.many/.clr.
+multiclass IA64BrNoBwhAliases<string phdhAsm, string phdhRec> {
+  def : InstAlias<"br" # phdhAsm # " $target25",
+                  (!cast<Instruction>("BR_COND_SPTK" # phdhRec) brtarget25:$target25, (qp_op P0)), 0>;
+  def : InstAlias<"br.cond" # phdhAsm # " $target25",
+                  (!cast<Instruction>("BR_COND_SPTK" # phdhRec) brtarget25:$target25, (qp_op P0)), 0>;
+  def : InstAlias<"br" # phdhAsm # " $b2",
+                  (!cast<Instruction>("BR_COND_IND_SPTK" # phdhRec) BR:$b2, (qp_op P0)), 0>;
+  def : InstAlias<"br.cond" # phdhAsm # " $b2",
+                  (!cast<Instruction>("BR_COND_IND_SPTK" # phdhRec) BR:$b2, (qp_op P0)), 0>;
+  def : InstAlias<"br.ret" # phdhAsm # " $b2",
+                  (!cast<Instruction>("BR_RET_SPTK" # phdhRec) BR:$b2, (qp_op P0)), 0>;
+  def : InstAlias<"br.ia" # phdhAsm # " $b2",
+                  (!cast<Instruction>("BR_IA_SPTK" # phdhRec) BR:$b2), 0>;
+  def : InstAlias<"br.call" # phdhAsm # " $b1 = $target25",
+                  (!cast<Instruction>("BR_CALL_SPTK" # phdhRec) BR:$b1, brtarget25:$target25, (qp_op P0)), 0>;
+  def : InstAlias<"br.call" # phdhAsm # " $b1 = $b2",
+                  (!cast<Instruction>("BR_CALL_IND_SPTK" # phdhRec) BR:$b1, BR:$b2, (qp_op P0)), 0>;
+  def : InstAlias<"br.cloop" # phdhAsm # " $target25",
+                  (!cast<Instruction>("BR_CLOOP_SPTK" # phdhRec) brtarget25:$target25), 0>;
+  def : InstAlias<"br.ctop" # phdhAsm # " $target25",
+                  (!cast<Instruction>("BR_CTOP_SPTK" # phdhRec) brtarget25:$target25), 0>;
+  def : InstAlias<"br.cexit" # phdhAsm # " $target25",
+                  (!cast<Instruction>("BR_CEXIT_SPTK" # phdhRec) brtarget25:$target25), 0>;
+  def : InstAlias<"br.wtop" # phdhAsm # " $target25",
+                  (!cast<Instruction>("BR_WTOP_SPTK" # phdhRec) brtarget25:$target25, (qp_op P0)), 0>;
+  def : InstAlias<"br.wexit" # phdhAsm # " $target25",
+                  (!cast<Instruction>("BR_WEXIT_SPTK" # phdhRec) brtarget25:$target25, (qp_op P0)), 0>;
+  let Predicates = [HasBrLong] in {
+    def : InstAlias<"brl" # phdhAsm # " $target64",
+                    (!cast<Instruction>("BRL_COND_SPTK" # phdhRec) brtarget64:$target64, (qp_op P0)), 0>;
+    def : InstAlias<"brl.cond" # phdhAsm # " $target64",
+                    (!cast<Instruction>("BRL_COND_SPTK" # phdhRec) brtarget64:$target64, (qp_op P0)), 0>;
+    def : InstAlias<"brl.call" # phdhAsm # " $b1 = $target64",
+                    (!cast<Instruction>("BRL_CALL_SPTK" # phdhRec) BR:$b1, brtarget64:$target64, (qp_op P0)), 0>;
+  }
+}
+
+defm : IA64BrNoBwhAliases<"",          "_FEW">;
+defm : IA64BrNoBwhAliases<".few",      "_FEW">;
+defm : IA64BrNoBwhAliases<".many",     "_MANY">;
+defm : IA64BrNoBwhAliases<".clr",      "_FEW_CLR">;
+defm : IA64BrNoBwhAliases<".few.clr",  "_FEW_CLR">;
+defm : IA64BrNoBwhAliases<".many.clr", "_MANY_CLR">;
 
 //===----------------------------------------------------------------------===//
 // SelectionDAG Node Definitions & Immediate Predicates

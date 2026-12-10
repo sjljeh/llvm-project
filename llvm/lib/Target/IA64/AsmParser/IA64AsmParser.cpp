@@ -19,6 +19,7 @@
 #include "MCTargetDesc/IA64MCTargetDesc.h"
 #include "MCTargetDesc/IA64TargetStreamer.h"
 #include "TargetInfo/IA64TargetInfo.h"
+#include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
@@ -51,6 +52,7 @@
 #include "llvm/Support/Alignment.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/Compiler.h"
+#include "llvm/Support/Error.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/SMLoc.h"
@@ -61,6 +63,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 
 using namespace llvm;
@@ -241,6 +244,16 @@ public:
     return Fits ? DiagnosticPredicate::Match : DiagnosticPredicate::NearMatch;
   }
 
+  DiagnosticPredicate isUImm5() const {
+    if (!isImm())
+      return DiagnosticPredicate::NoMatch;
+    int64_t Val;
+    if (!Imm->evaluateAsAbsolute(Val))
+      return DiagnosticPredicate::NearMatch;
+    bool Fits = isUInt<5>(Val) || (UnionSignedUnsigned && isInt<5>(Val));
+    return Fits ? DiagnosticPredicate::Match : DiagnosticPredicate::NearMatch;
+  }
+
   DiagnosticPredicate isUImm6() const {
     if (!isImm())
       return DiagnosticPredicate::NoMatch;
@@ -309,6 +322,57 @@ public:
       return DiagnosticPredicate::NearMatch;
     return (Val >= 1 && Val <= 4) ? DiagnosticPredicate::Match
                                   : DiagnosticPredicate::NearMatch;
+  }
+
+  DiagnosticPredicate isCount2_3() const {
+    if (!isImm())
+      return DiagnosticPredicate::NoMatch;
+    int64_t Val;
+    if (!Imm->evaluateAsAbsolute(Val))
+      return DiagnosticPredicate::NearMatch;
+    return (Val >= 1 && Val <= 3) ? DiagnosticPredicate::Match
+                                  : DiagnosticPredicate::NearMatch;
+  }
+
+  DiagnosticPredicate isCCount5() const {
+    if (!isImm())
+      return DiagnosticPredicate::NoMatch;
+    int64_t Val;
+    if (!Imm->evaluateAsAbsolute(Val))
+      return DiagnosticPredicate::NearMatch;
+    return (Val >= 0 && Val <= 31) ? DiagnosticPredicate::Match
+                                   : DiagnosticPredicate::NearMatch;
+  }
+
+  DiagnosticPredicate isPmpyShrCount() const {
+    if (!isImm())
+      return DiagnosticPredicate::NoMatch;
+    int64_t Val;
+    if (!Imm->evaluateAsAbsolute(Val))
+      return DiagnosticPredicate::NearMatch;
+    return (Val == 0 || Val == 7 || Val == 15 || Val == 16)
+               ? DiagnosticPredicate::Match
+               : DiagnosticPredicate::NearMatch;
+  }
+
+  DiagnosticPredicate isTFImm5() const {
+    if (!isImm())
+      return DiagnosticPredicate::NoMatch;
+    int64_t Val;
+    if (!Imm->evaluateAsAbsolute(Val))
+      return DiagnosticPredicate::NearMatch;
+    return (Val >= 32 && Val <= 63) ? DiagnosticPredicate::Match
+                                    : DiagnosticPredicate::NearMatch;
+  }
+
+  DiagnosticPredicate isLfetchStride() const {
+    if (!isImm())
+      return DiagnosticPredicate::NoMatch;
+    int64_t Val;
+    if (!Imm->evaluateAsAbsolute(Val))
+      return DiagnosticPredicate::NearMatch;
+    return (Val >= -1024 && Val <= 1023) ? DiagnosticPredicate::Match
+                                         : DiagnosticPredicate::NearMatch;
   }
 
   DiagnosticPredicate isLen4() const {
@@ -467,6 +531,12 @@ class IA64AsmParser : public MCTargetAsmParser {
   SMLoc ParsedQPLoc;
   bool ParsedHasTrailingStop = false;
   bool ParsedIsGenericUnit = false;
+  bool ParsedWasUnqualifiedMov = false;
+
+  // `.radix` state stack (each entry is {Radix, LexMasmIntegers}).
+  unsigned CurRadix = 10;
+  bool CurLexMasm = false;
+  SmallVector<std::pair<unsigned, bool>, 4> RadixStack;
 
   // `.regstk i, l, o, r` register stack mapping.
   unsigned RegStkIn = 0;
@@ -565,6 +635,8 @@ class IA64AsmParser : public MCTargetAsmParser {
   bool parseOperandList(OperandVector &Operands);
   bool parseAllocOperands(OperandVector &Operands, SMLoc NameLoc);
   bool parseDataValues(StringRef DirName, OperandVector &Operands);
+  bool parseRealValueBytes(unsigned ElemSize, std::string &OutBytes);
+  bool parseRealValues(unsigned ElemSize, OperandVector &Operands);
 
   // Stop-bit (`;;`) & statement-end lexing helpers.
   bool isAtDoubleSemicolon();
@@ -592,6 +664,8 @@ class IA64AsmParser : public MCTargetAsmParser {
   bool tryPackN(unsigned N, MCStreamer &Out, bool ForceEndStop);
   bool emitPendingData(StringRef DirName, OperandVector &Operands,
                        MCStreamer &Out);
+  bool emitPendingReal(StringRef DirName, OperandVector &Operands,
+                       MCStreamer &Out);
 
   // Directive handlers.
   bool parseDirectiveMode(BundleMode NewMode);
@@ -604,9 +678,12 @@ class IA64AsmParser : public MCTargetAsmParser {
   bool parseDirectiveEndp();
   bool parseDirectiveSymAttr(MCSymbolAttr Attr);
   bool parseDirectiveData(unsigned ElemSize, bool Unaligned);
+  bool parseDirectiveReal(unsigned ElemSize, bool Unaligned);
   bool parseDirectiveXData(unsigned ElemSize, bool Unaligned, bool IsString,
                            bool NullTerm);
+  bool parseDirectiveXReal(unsigned ElemSize, bool Unaligned);
   bool parseDirectiveString(bool NullTerm);
+  bool parseDirectiveShortSection(StringRef Dir);
   bool parseDirectiveSectionIAS();
   bool parseDirectiveTypeIAS();
   bool parseDirectiveCommon(bool IsLocal);
@@ -694,9 +771,14 @@ static std::optional<int64_t> lookupAtConstant(StringRef LowerName) {
                     .Case("linux", 0)
                     .Case("hpux", 1)
                     .Case("nt", 2)
+                    .Case("vms", 3)
                     .Case("freebsd", 9)
                     .Case("openvms", 13)
                     .Case("nsk", 14)
+                    // test feature (tf) bit numbers (Intel SDM Vol. 3 Rev. 2.3)
+                    .Case("clz", 32)
+                    .Case("mpy", 33)
+                    .Case("datahints", 34)
                     .Default(-1);
   if (Val >= 0)
     return Val;
@@ -790,6 +872,48 @@ static bool isDotlessDataMnemonic(StringRef LowerName, unsigned &ElemSize,
     return true;
   }
   return false;
+}
+
+static bool isDotlessRealMnemonic(StringRef LowerName, unsigned &ElemSize,
+                                  bool &Unaligned) {
+  Unaligned = false;
+  StringRef Base = LowerName;
+  if (Base.ends_with(".ua")) {
+    Unaligned = true;
+    Base = Base.drop_back(3);
+  }
+  if (Base == "real4") {
+    ElemSize = 4;
+    return true;
+  }
+  if (Base == "real8") {
+    ElemSize = 8;
+    return true;
+  }
+  if (Base == "real10") {
+    ElemSize = 10;
+    return true;
+  }
+  if (Base == "real16") {
+    ElemSize = 16;
+    return true;
+  }
+  return false;
+}
+
+static bool isIndirectRegBank(StringRef LowerName) {
+  return StringSwitch<bool>(LowerName)
+      .Cases({"rr", "dbr", "ibr", "pkr", "pmc", "pmd", "msr", "cpuid", "dtr",
+              "itr", "dahr"},
+             true)
+      .Default(false);
+}
+
+static bool isCompareMnemonicWithTwoPreds(StringRef Mnemonic) {
+  return Mnemonic.starts_with("cmp.") || Mnemonic.starts_with("cmp4.") ||
+         Mnemonic.starts_with("fcmp.") || Mnemonic.starts_with("fclass.") ||
+         Mnemonic.starts_with("tbit.") || Mnemonic.starts_with("tnat.") ||
+         Mnemonic.starts_with("tf.");
 }
 
 //===----------------------------------------------------------------------===//
@@ -988,13 +1112,26 @@ ParseStatus IA64AsmParser::tryParseRotatingReg(MCRegister &Reg, SMLoc &StartLoc,
   if (!Range)
     return ParseStatus::NoMatch;
 
-  // Must be followed by `[index]` (not `#` symbol disambiguation).
-  if (!getLexer().peekTok().is(AsmToken::LBrac))
+  // Must be followed by `[index]` or `#[index]`.
+  bool HasHash = false;
+  if (getLexer().peekTok().is(AsmToken::LBrac)) {
+    HasHash = false;
+  } else if (getLexer().peekTok().is(AsmToken::Hash)) {
+    AsmToken Peek[2];
+    if (getLexer().peekTokens(Peek, /*ShouldSkipSpace=*/true) >= 2 &&
+        Peek[1].is(AsmToken::LBrac))
+      HasHash = true;
+    else
+      return ParseStatus::NoMatch;
+  } else {
     return ParseStatus::NoMatch;
+  }
 
   StartLoc = getLoc();
   getParser().Lex(); // Eat name.
-  getParser().Lex(); // Eat '['.
+  if (HasHash)
+    getParser().Lex(); // Eat '#'.
+  getParser().Lex();   // Eat '['.
 
   int64_t Index = 0;
   SMLoc IdxLoc = getLoc();
@@ -1020,15 +1157,15 @@ ParseStatus IA64AsmParser::tryParseRegister(MCRegister &Reg, SMLoc &StartLoc,
   if (!getLexer().is(AsmToken::Identifier))
     return ParseStatus::NoMatch;
 
+  // Try rotating register array syntax `name[idx]` / `name#[idx]` first.
+  ParseStatus RotRes = tryParseRotatingReg(Reg, StartLoc, EndLoc);
+  if (!RotRes.isNoMatch())
+    return RotRes;
+
   // Trailing `#` forces symbol interpretation (IAS/GAS symbol disambiguation,
   // e.g. `r1#` is symbol `r1`, never register `r1`).
   if (getLexer().peekTok().is(AsmToken::Hash))
     return ParseStatus::NoMatch;
-
-  // Try rotating register array syntax `name[idx]` first.
-  ParseStatus RotRes = tryParseRotatingReg(Reg, StartLoc, EndLoc);
-  if (!RotRes.isNoMatch())
-    return RotRes;
 
   StartLoc = getLoc();
   MCRegister Matched = matchNamedRegister(getTok().getString());
@@ -1063,8 +1200,38 @@ bool IA64AsmParser::parseSpecOrAtPrimary(const MCExpr *&Res, SMLoc &EndLoc) {
   SMLoc OpEnd = getTok().getEndLoc();
   getParser().Lex(); // Eat operator/constant name.
 
-  // Parenthesized `@reloc(expr)` operator.
+  // Parenthesized `@slotcount(sym1, sym2)` / `@slotcount(expr)` or `@reloc(expr)`.
   if (getLexer().is(AsmToken::LParen)) {
+    if (Lower == "slotcount") {
+      getParser().Lex(); // Eat '('.
+      const MCExpr *First = nullptr;
+      if (getParser().parseExpression(First))
+        return true;
+      const MCExpr *Diff = First;
+      if (getLexer().is(AsmToken::Comma)) {
+        getParser().Lex(); // Eat ','.
+        const MCExpr *Second = nullptr;
+        if (getParser().parseExpression(Second))
+          return true;
+        Diff = MCBinaryExpr::createSub(Second, First, getContext());
+      }
+      if (!getLexer().is(AsmToken::RParen))
+        return Error(getLoc(), "expected ')' after '@slotcount' expression");
+      EndLoc = getTok().getEndLoc();
+      getParser().Lex(); // Eat ')'.
+
+      int64_t DiffVal = 0;
+      if (Diff->evaluateAsAbsolute(DiffVal)) {
+        Res = MCConstantExpr::create((DiffVal / 16) * 3, getContext());
+        return false;
+      }
+      const MCExpr *BundleCnt = MCBinaryExpr::createDiv(
+          Diff, MCConstantExpr::create(16, getContext()), getContext());
+      Res = MCBinaryExpr::createMul(
+          BundleCnt, MCConstantExpr::create(3, getContext()), getContext());
+      return false;
+    }
+
     IA64::Specifier Spec = lookupRelocSpecifier(Lower);
     if (Spec == IA64::S_None)
       return Error(AtLoc, "unknown relocation operator '@" + OpName + "'");
@@ -1275,7 +1442,8 @@ bool IA64AsmParser::parseSymbolNameWithHash(StringRef &SymName, SMLoc &EndLoc) {
 
 bool IA64AsmParser::isLabel(AsmToken &Token) {
   if (Token.is(AsmToken::LCurly) || Token.is(AsmToken::RCurly) ||
-      Token.is(AsmToken::LParen) || Token.is(AsmToken::Dollar))
+      Token.is(AsmToken::LParen) || Token.is(AsmToken::Dollar) ||
+      Token.is(AsmToken::LBrac))
     return false;
   if (IASMode && isCOFF() && Token.is(AsmToken::Identifier) &&
       ActiveIASProcNames.contains(Token.getString().lower()))
@@ -1285,7 +1453,8 @@ bool IA64AsmParser::isLabel(AsmToken &Token) {
 
 bool IA64AsmParser::tokenIsStartOfStatement(AsmToken::TokenKind Token) {
   return Token == AsmToken::LCurly || Token == AsmToken::RCurly ||
-         Token == AsmToken::LParen || Token == AsmToken::Dollar;
+         Token == AsmToken::LParen || Token == AsmToken::Dollar ||
+         Token == AsmToken::LBrac;
 }
 
 bool IA64AsmParser::isAtDoubleSemicolon() {
@@ -1323,6 +1492,9 @@ bool IA64AsmParser::consumeTrailingStopAndEOL(bool &SawStop,
   SawStop = false;
 
   if (StopBeforeRCurly && getLexer().is(AsmToken::RCurly))
+    return false;
+
+  if (!StopBeforeRCurly && getLexer().is(AsmToken::LCurly))
     return false;
 
   if (getLexer().is(AsmToken::Eof))
@@ -1394,10 +1566,22 @@ void IA64AsmParser::doBeforeLabelEmit(MCSymbol *Symbol, SMLoc IDLoc) {
 }
 
 void IA64AsmParser::onLabelParsed(MCSymbol *Symbol) {
+  if (getLexer().is(AsmToken::Colon)) {
+    getParser().Lex(); // Eat second ':' of `label::` global label.
+    getParser().getStreamer().emitSymbolAttribute(Symbol, MCSA_Global);
+  }
   bool SawStop = false;
   consumeFollowingStandaloneStops(SawStop);
-  if (SawStop)
+  if (SawStop) {
+    if (InExplicitBundle && !ExplicitSlots.empty()) {
+      ExplicitSlots.back().StopAfter = true;
+    } else if (!InExplicitBundle && !PendingQueue.empty()) {
+      PendingQueue.back().StopAfter = true;
+    } else if (!InExplicitBundle && Checker.hasInstructionsInGroup()) {
+      emitStopNopBundle(getLoc(), getParser().getStreamer());
+    }
     Checker.resetGroup();
+  }
 }
 
 void IA64AsmParser::flushPendingInstructions(MCStreamer &Out) {
@@ -1599,6 +1783,30 @@ bool IA64AsmParser::adaptGenericInstToUnit(MCInst &Inst,
       return true;
     }
     return false;
+  case IA64::MOV_FROM_AR_M:
+    if (SlotUnit == IA64::UnitM)
+      return true;
+    if (SlotUnit == IA64::UnitI) {
+      Inst.setOpcode(IA64::MOV_FROM_AR_I);
+      return true;
+    }
+    return false;
+  case IA64::MOV_TO_AR_M:
+    if (SlotUnit == IA64::UnitM)
+      return true;
+    if (SlotUnit == IA64::UnitI) {
+      Inst.setOpcode(IA64::MOV_TO_AR_I);
+      return true;
+    }
+    return false;
+  case IA64::MOV_IMM_TO_AR_M:
+    if (SlotUnit == IA64::UnitM)
+      return true;
+    if (SlotUnit == IA64::UnitI) {
+      Inst.setOpcode(IA64::MOV_IMM_TO_AR_I);
+      return true;
+    }
+    return false;
   default:
     return false;
   }
@@ -1755,7 +1963,7 @@ bool IA64AsmParser::parseOperandList(OperandVector &Operands) {
     if (ExpectSep)
       return Error(Loc, "expected ',' between operands");
 
-    // Try register first (tryParseRegister rejects `ident#`).
+    // Try register first (tryParseRegister handles rotating regs and rejects `ident#`).
     MCRegister Reg;
     SMLoc RegS, RegE;
     ParseStatus RegRes = tryParseRegister(Reg, RegS, RegE);
@@ -1765,6 +1973,19 @@ bool IA64AsmParser::parseOperandList(OperandVector &Operands) {
       Operands.push_back(IA64Operand::createReg(Reg, RegS, RegE));
       ExpectSep = true;
       continue;
+    }
+
+    // Indirect register bank indexing (`cpuid[r3]`, `rr[r3]`, `dbr[r3]`,
+    // `ibr[r3]`, `pkr[r3]`, `pmc[r3]`, `pmd[r3]`, `msr[r3]`, `dtr[r3]`,
+    // `itr[r3]`, `dahr[r3]`).
+    if (K == AsmToken::Identifier && getLexer().peekTok().is(AsmToken::LBrac)) {
+      std::string LowerBank = getTok().getString().lower();
+      if (isIndirectRegBank(LowerBank)) {
+        Operands.push_back(IA64Operand::createToken(LowerBank, Loc));
+        getParser().Lex(); // Eat bank name; next iteration consumes '['.
+        ExpectSep = false;
+        continue;
+      }
     }
 
     // Otherwise parse an expression (handles @reloc(...), @const, sym#, imm).
@@ -1808,12 +2029,119 @@ bool IA64AsmParser::parseDataValues(StringRef DirName,
   return false;
 }
 
+bool IA64AsmParser::parseRealValueBytes(unsigned ElemSize,
+                                        std::string &OutBytes) {
+  const fltSemantics &Sem =
+      (ElemSize == 4)
+          ? APFloat::IEEEsingle()
+          : ((ElemSize == 8) ? APFloat::IEEEdouble()
+                             : APFloat::x87DoubleExtended());
+  APFloat Val(Sem);
+
+  // Peek ahead before consuming leading '+'/'-' so compound integer
+  // expressions such as `real4 -1 - 2` or `real4 -1 + 2` are delegated intact
+  // to parseAbsoluteExpression without inverting operator precedence.
+  auto isSpecialFPIdent = [](const AsmToken &T) {
+    return T.is(AsmToken::Identifier) &&
+           (T.getString().equals_insensitive("inf") ||
+            T.getString().equals_insensitive("infinity") ||
+            T.getString().equals_insensitive("nan") ||
+            T.getString().equals_insensitive("qnan") ||
+            T.getString().equals_insensitive("snan"));
+  };
+
+  bool Neg = false;
+  bool DirectFP = false;
+  bool DirectNegZero = false;
+  SMLoc ValLoc = getLoc();
+
+  if (getLexer().is(AsmToken::Minus) || getLexer().is(AsmToken::Plus)) {
+    AsmToken Peek[2];
+    size_t Cnt = getLexer().peekTokens(Peek, /*ShouldSkipSpace=*/true);
+    if (Cnt >= 1 && (Peek[0].is(AsmToken::Real) || isSpecialFPIdent(Peek[0]))) {
+      Neg = getLexer().is(AsmToken::Minus);
+      getParser().Lex();
+      DirectFP = true;
+    } else if (Cnt >= 1 && Peek[0].is(AsmToken::Integer) &&
+               Peek[0].getIntVal() == 0 &&
+               (Cnt < 2 || Peek[1].is(AsmToken::Comma) ||
+                Peek[1].is(AsmToken::EndOfStatement) ||
+                Peek[1].is(AsmToken::Eof) || Peek[1].is(AsmToken::RCurly))) {
+      Neg = getLexer().is(AsmToken::Minus);
+      getParser().Lex(); // Eat sign.
+      getParser().Lex(); // Eat '0'.
+      DirectNegZero = true;
+    }
+  } else if (getLexer().is(AsmToken::Real) || isSpecialFPIdent(getTok())) {
+    DirectFP = true;
+  }
+
+  if (DirectNegZero) {
+    Val = APFloat::getZero(Sem, Neg);
+  } else if (DirectFP && getLexer().is(AsmToken::Real)) {
+    std::string Str = (Neg ? "-" : "") + getTok().getString().str();
+    getParser().Lex();
+    Expected<APFloat::opStatus> StatusOrErr =
+        Val.convertFromString(Str, APFloat::rmNearestTiesToEven);
+    if (!StatusOrErr) {
+      consumeError(StatusOrErr.takeError());
+      return Error(ValLoc, "invalid floating-point literal '" + Str + "'");
+    }
+  } else if (DirectFP && isSpecialFPIdent(getTok())) {
+    std::string Lower = getTok().getString().lower();
+    getParser().Lex();
+    if (Lower == "inf" || Lower == "infinity")
+      Val = APFloat::getInf(Sem, Neg);
+    else if (Lower == "snan")
+      Val = APFloat::getSNaN(Sem, Neg);
+    else
+      Val = APFloat::getQNaN(Sem, Neg);
+  } else {
+    int64_t IntVal = 0;
+    if (getParser().parseAbsoluteExpression(IntVal))
+      return true;
+    Val.convertFromAPInt(APInt(64, static_cast<uint64_t>(IntVal), true),
+                         /*IsSigned=*/true, APFloat::rmNearestTiesToEven);
+  }
+
+  APInt Bits = Val.bitcastToAPInt();
+  unsigned RawBytes = (ElemSize == 16) ? 10U : ElemSize;
+  OutBytes.clear();
+  OutBytes.reserve(ElemSize);
+  for (unsigned b = 0; b < RawBytes; ++b) {
+    unsigned BitOff = IsBigEndianData ? ((RawBytes - 1 - b) * 8) : (b * 8);
+    OutBytes.push_back(
+        static_cast<char>(Bits.extractBitsAsZExtValue(8, BitOff)));
+  }
+  // Intel IAS real16 stores an 80-bit extended FP value followed by 6 zero
+  // padding bytes.
+  for (unsigned p = RawBytes; p < ElemSize; ++p)
+    OutBytes.push_back('\0');
+  return false;
+}
+
+bool IA64AsmParser::parseRealValues(unsigned ElemSize,
+                                    OperandVector &Operands) {
+  while (true) {
+    SMLoc Loc = getLoc();
+    std::string Bytes;
+    if (parseRealValueBytes(ElemSize, Bytes))
+      return true;
+    Operands.push_back(IA64Operand::createToken(Bytes, Loc));
+    if (!getLexer().is(AsmToken::Comma))
+      break;
+    getParser().Lex();
+  }
+  return false;
+}
+
 bool IA64AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
                                      SMLoc NameLoc, OperandVector &Operands) {
   ParsedQP = IA64::NoRegister;
   ParsedQPLoc = SMLoc();
   ParsedHasTrailingStop = false;
   ParsedIsGenericUnit = false;
+  ParsedWasUnqualifiedMov = false;
 
   // 1. Explicit bundle opening `{ [ .tpl ]`.
   if (Name == "{") {
@@ -1857,6 +2185,40 @@ bool IA64AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
                                      /*StopBeforeRCurly=*/false);
   }
 
+  // 2t. Instruction tag label `[tag:]` (IAS/GAS syntax).
+  if (Name == "[") {
+    StringRef TagName;
+    SMLoc TagEnd;
+    if (parseSymbolNameWithHash(TagName, TagEnd))
+      return true;
+    if (!getLexer().is(AsmToken::Colon))
+      return Error(getLoc(), "expected ':' in instruction tag '[tag:]'");
+    getParser().Lex(); // Eat ':'.
+    if (!getLexer().is(AsmToken::RBrac))
+      return Error(getLoc(), "expected ']' after instruction tag");
+    getParser().Lex(); // Eat ']'.
+
+    MCSymbol *TagSym = getContext().getOrCreateSymbol(TagName);
+    if (!InExplicitBundle)
+      packFrontOfQueue(getParser().getStreamer(), /*ForceDrainAll=*/true,
+                       /*TerminateGroupAtEnd=*/false);
+    getParser().getStreamer().emitLabel(TagSym, NameLoc);
+    bool AtEOL = getLexer().is(AsmToken::EndOfStatement) ||
+                 getLexer().is(AsmToken::Eof) ||
+                 getLexer().is(AsmToken::RCurly);
+    onLabelParsed(TagSym);
+
+    if (AtEOL || getLexer().is(AsmToken::EndOfStatement) ||
+        getLexer().is(AsmToken::Eof) || getLexer().is(AsmToken::RCurly)) {
+      Operands.push_back(IA64Operand::createToken("__ia64_noop", NameLoc));
+      return false;
+    }
+    SMLoc NextLoc = getLoc();
+    StringRef NextName = getTok().getString();
+    getParser().Lex();
+    return parseInstruction(Info, NextName, NextLoc, Operands);
+  }
+
   // 2$. `$`-prefixed label (`$T80374: data4 ...`, `$LN21@test_seh:`) or
   //     assignment (`$var = expr`).
   if (Name == "$" && (getLexer().is(AsmToken::Identifier) ||
@@ -1883,6 +2245,11 @@ bool IA64AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
     if (!getLexer().is(AsmToken::Colon))
       return Error(NameLoc, "unexpected '$' symbol at start of statement");
     getParser().Lex(); // Eat ':'.
+    bool IsGlobalLabel = false;
+    if (getLexer().is(AsmToken::Colon)) {
+      getParser().Lex(); // Eat second ':' of `$foo::`.
+      IsGlobalLabel = true;
+    }
 
     auto AliasIt = SymbolAliases.find(FullName);
     StringRef FinalLabel =
@@ -1891,6 +2258,8 @@ bool IA64AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
     MCSymbol *Sym = getContext().getOrCreateSymbol(FinalLabel);
     doBeforeLabelEmit(Sym, NameLoc);
     getParser().getStreamer().emitLabel(Sym, NameLoc);
+    if (IsGlobalLabel)
+      getParser().getStreamer().emitSymbolAttribute(Sym, MCSA_Global);
     bool AtEOL = getLexer().is(AsmToken::EndOfStatement) ||
                  getLexer().is(AsmToken::Eof) ||
                  getLexer().is(AsmToken::RCurly);
@@ -1915,6 +2284,11 @@ bool IA64AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
     auto ProcIt = ActiveIASProcNames.find(Name);
     if (ProcIt != ActiveIASProcNames.end()) {
       getParser().Lex(); // Eat ':'.
+      bool IsGlobalLabel = false;
+      if (getLexer().is(AsmToken::Colon)) {
+        getParser().Lex(); // Eat second ':' of `foo::`.
+        IsGlobalLabel = true;
+      }
       StringRef OrigName = ProcIt->second;
       auto AliasIt = SymbolAliases.find(OrigName);
       StringRef FinalLabel =
@@ -1922,6 +2296,8 @@ bool IA64AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
       MCSymbol *Sym = getContext().getOrCreateSymbol(("." + FinalLabel).str());
       doBeforeLabelEmit(Sym, NameLoc);
       getParser().getStreamer().emitLabel(Sym, NameLoc);
+      if (IsGlobalLabel)
+        getParser().getStreamer().emitSymbolAttribute(Sym, MCSA_Global);
       bool AtEOL = getLexer().is(AsmToken::EndOfStatement) ||
                    getLexer().is(AsmToken::Eof) ||
                    getLexer().is(AsmToken::RCurly);
@@ -1940,16 +2316,43 @@ bool IA64AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
     }
   }
 
-  // 2b. `#`-disambiguated label (`r1#:`, `foo#:`): AsmParser does not treat
-  // `ident # :` as a label, so intercept it here.
+  // 2b. `#`-disambiguated label (`r1#:`, `foo#::`) or assignment (`foo# = expr`):
+  // AsmParser does not treat `ident # :` or `ident # =` as label/assignment.
+  if (Name != "(" && getLexer().is(AsmToken::Hash) &&
+      getLexer().peekTok().is(AsmToken::Equal)) {
+    getParser().Lex(); // Eat '#'.
+    getParser().Lex(); // Eat '='.
+    const MCExpr *Val = nullptr;
+    if (getParser().parseExpression(Val))
+      return true;
+    bool SawStop = false;
+    if (consumeTrailingStopAndEOL(SawStop, /*StopBeforeRCurly=*/true))
+      return true;
+    if (SawStop)
+      Checker.resetGroup();
+    StringRef OrigName(NameLoc.getPointer(), Name.size());
+    auto AliasIt = SymbolAliases.find(OrigName);
+    StringRef FinalName =
+        (AliasIt != SymbolAliases.end()) ? StringRef(AliasIt->second) : OrigName;
+    MCSymbol *Sym = getContext().getOrCreateSymbol(FinalName);
+    getParser().getStreamer().emitAssignment(Sym, Val);
+    Operands.push_back(IA64Operand::createToken("__ia64_noop", NameLoc));
+    return false;
+  }
   if (Name != "(" && getLexer().is(AsmToken::Hash) &&
       getLexer().peekTok().is(AsmToken::Colon)) {
     getParser().Lex(); // Eat '#'.
     getParser().Lex(); // Eat ':'.
+    bool IsGlobalLabel = false;
+    if (getLexer().is(AsmToken::Colon)) {
+      getParser().Lex(); // Eat second ':' of `foo#::`.
+      IsGlobalLabel = true;
+    }
     auto ProcIt = (IASMode && isCOFF()) ? ActiveIASProcNames.find(Name)
                                         : ActiveIASProcNames.end();
-    StringRef OrigName =
-        (ProcIt != ActiveIASProcNames.end()) ? StringRef(ProcIt->second) : Name;
+    StringRef OrigName = (ProcIt != ActiveIASProcNames.end())
+                             ? StringRef(ProcIt->second)
+                             : StringRef(NameLoc.getPointer(), Name.size());
     auto AliasIt = SymbolAliases.find(OrigName);
     StringRef FinalLabel =
         (AliasIt != SymbolAliases.end()) ? StringRef(AliasIt->second) : OrigName;
@@ -1959,6 +2362,8 @@ bool IA64AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
             : getContext().getOrCreateSymbol(FinalLabel);
     doBeforeLabelEmit(Sym, NameLoc);
     getParser().getStreamer().emitLabel(Sym, NameLoc);
+    if (IsGlobalLabel)
+      getParser().getStreamer().emitSymbolAttribute(Sym, MCSA_Global);
     bool AtEOL = getLexer().is(AsmToken::EndOfStatement) ||
                  getLexer().is(AsmToken::Eof) ||
                  getLexer().is(AsmToken::RCurly);
@@ -2002,8 +2407,8 @@ bool IA64AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
     getParser().Lex(); // Eat mnemonic.
   }
 
-  // 4. Dotless IAS data pseudo-ops (`data1`, `data2`, `data4`, `data8`,
-  //    `data16`, `data*.ua`, `string`, `stringz`).
+  // 4. Dotless IAS data & floating-point pseudo-ops (`data1..data16`,
+  //    `data*.ua`, `string`, `stringz`, `real4..real16`, `real*.ua`).
   unsigned ElemSize = 0;
   bool Unaligned = false, IsStr = false, NullTerm = false;
   if (ParsedQP == IA64::NoRegister &&
@@ -2015,11 +2420,22 @@ bool IA64AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
     bool DummyStop = false;
     return consumeTrailingStopAndEOL(DummyStop, /*StopBeforeRCurly=*/false);
   }
+  if (ParsedQP == IA64::NoRegister &&
+      isDotlessRealMnemonic(Mnemonic, ElemSize, Unaligned)) {
+    Operands.push_back(IA64Operand::createToken("__ia64_real", MnemonicLoc));
+    Operands.push_back(IA64Operand::createToken(Mnemonic, MnemonicLoc));
+    if (parseRealValues(ElemSize, Operands))
+      return true;
+    bool DummyStop = false;
+    return consumeTrailingStopAndEOL(DummyStop, /*StopBeforeRCurly=*/false);
+  }
 
   // Track bare unit-less generic mnemonics so they can adapt to any slot unit.
   if (Mnemonic == "nop" || Mnemonic == "break" || Mnemonic == "hint" ||
       Mnemonic == "chk.s")
     ParsedIsGenericUnit = true;
+  if (Mnemonic == "mov")
+    ParsedWasUnqualifiedMov = true;
 
   Operands.push_back(IA64Operand::createToken(Mnemonic, MnemonicLoc));
 
@@ -2030,6 +2446,18 @@ bool IA64AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
   } else {
     if (parseOperandList(Operands))
       return true;
+    // Support single-predicate compare/test/fclass shorthand (`cmp.eq p1 = ...`
+    // defaults omitted p2 to p0).
+    if (isCompareMnemonicWithTwoPreds(Mnemonic) && Operands.size() >= 4) {
+      const auto &Op1 = static_cast<const IA64Operand &>(*Operands[1]);
+      const auto &Op2 = static_cast<const IA64Operand &>(*Operands[2]);
+      if (Op1.isReg() && Op1.getReg() >= IA64::P0 && Op1.getReg() <= IA64::P63 &&
+          Op2.isToken() && Op2.getToken() == "=") {
+        Operands.insert(
+            Operands.begin() + 2,
+            IA64Operand::createReg(IA64::P0, Op1.getEndLoc(), Op1.getEndLoc()));
+      }
+    }
   }
 
   return consumeTrailingStopAndEOL(ParsedHasTrailingStop,
@@ -2098,9 +2526,73 @@ bool IA64AsmParser::expandAndFixupInst(MCInst &Inst, SMLoc IDLoc) {
     Inst.addOperand(QP);
   }
 
+  // 2b. Expand assembler-only immediate compare pseudos (.le, .gt, .leu, .gtu)
+  //     per Intel SDM Vol. 3 Table 2-16: encode (imm - 1) into .lt/.ltu and
+  //     swap p1/p2 for .gt/.gtu.
+  {
+    unsigned TargetCmpOpc = 0;
+    bool SwapPreds = false;
+    bool IsUnsigned = false;
+    switch (Opc) {
+    case IA64::CMP_LE_IMM_PSEUDO:       TargetCmpOpc = IA64::CMP_LT_IMM; break;
+    case IA64::CMP_LE_UNC_IMM_PSEUDO:   TargetCmpOpc = IA64::CMP_LT_UNC_IMM; break;
+    case IA64::CMP_GT_IMM_PSEUDO:       TargetCmpOpc = IA64::CMP_LT_IMM; SwapPreds = true; break;
+    case IA64::CMP_GT_UNC_IMM_PSEUDO:   TargetCmpOpc = IA64::CMP_LT_UNC_IMM; SwapPreds = true; break;
+    case IA64::CMP_LEU_IMM_PSEUDO:      TargetCmpOpc = IA64::CMP_LTU_IMM; IsUnsigned = true; break;
+    case IA64::CMP_LEU_UNC_IMM_PSEUDO:  TargetCmpOpc = IA64::CMP_LTU_UNC_IMM; IsUnsigned = true; break;
+    case IA64::CMP_GTU_IMM_PSEUDO:      TargetCmpOpc = IA64::CMP_LTU_IMM; SwapPreds = true; IsUnsigned = true; break;
+    case IA64::CMP_GTU_UNC_IMM_PSEUDO:  TargetCmpOpc = IA64::CMP_LTU_UNC_IMM; SwapPreds = true; IsUnsigned = true; break;
+    case IA64::CMP4_LE_IMM_PSEUDO:      TargetCmpOpc = IA64::CMP4_LT_IMM; break;
+    case IA64::CMP4_LE_UNC_IMM_PSEUDO:  TargetCmpOpc = IA64::CMP4_LT_UNC_IMM; break;
+    case IA64::CMP4_GT_IMM_PSEUDO:      TargetCmpOpc = IA64::CMP4_LT_IMM; SwapPreds = true; break;
+    case IA64::CMP4_GT_UNC_IMM_PSEUDO:  TargetCmpOpc = IA64::CMP4_LT_UNC_IMM; SwapPreds = true; break;
+    case IA64::CMP4_LEU_IMM_PSEUDO:     TargetCmpOpc = IA64::CMP4_LTU_IMM; IsUnsigned = true; break;
+    case IA64::CMP4_LEU_UNC_IMM_PSEUDO: TargetCmpOpc = IA64::CMP4_LTU_UNC_IMM; IsUnsigned = true; break;
+    case IA64::CMP4_GTU_IMM_PSEUDO:     TargetCmpOpc = IA64::CMP4_LTU_IMM; SwapPreds = true; IsUnsigned = true; break;
+    case IA64::CMP4_GTU_UNC_IMM_PSEUDO: TargetCmpOpc = IA64::CMP4_LTU_UNC_IMM; SwapPreds = true; IsUnsigned = true; break;
+    default:
+      break;
+    }
+    if (TargetCmpOpc != 0) {
+      int64_t Val = Inst.getOperand(2).getImm();
+      if (Val < -127 || Val > 128 || (IsUnsigned && Val == 0))
+        return Error(IDLoc, IsUnsigned
+                                ? "unsigned compare immediate out of range "
+                                  "(-127..-1 or 1..128)"
+                                : "compare immediate out of range (-127..128)");
+      MCOperand P1 = Inst.getOperand(0);
+      MCOperand P2 = Inst.getOperand(1);
+      MCOperand R3 = Inst.getOperand(3);
+      MCOperand QP = Inst.getOperand(4);
+      Inst.clear();
+      Inst.setOpcode(TargetCmpOpc);
+      Inst.addOperand(SwapPreds ? P2 : P1);
+      Inst.addOperand(SwapPreds ? P1 : P2);
+      Inst.addOperand(MCOperand::createImm(Val - 1));
+      Inst.addOperand(R3);
+      Inst.addOperand(QP);
+      Opc = TargetCmpOpc;
+    }
+  }
+
   // `chk.s fN, target` matched CHK_S_FP (not generic GR chk.s).
   if (Inst.getOpcode() == IA64::CHK_S_FP)
     ParsedIsGenericUnit = false;
+
+  // Unqualified `mov` targeting or reading ignored AR48..AR63 / AR112..AR127
+  // can legally execute in either an M-unit or I-unit slot.
+  if (ParsedWasUnqualifiedMov &&
+      (Inst.getOpcode() == IA64::MOV_FROM_AR_M ||
+       Inst.getOpcode() == IA64::MOV_TO_AR_M ||
+       Inst.getOpcode() == IA64::MOV_IMM_TO_AR_M)) {
+    unsigned AROpIdx = (Inst.getOpcode() == IA64::MOV_FROM_AR_M) ? 1 : 0;
+    if (Inst.getNumOperands() > AROpIdx && Inst.getOperand(AROpIdx).isReg()) {
+      MCRegister AR = Inst.getOperand(AROpIdx).getReg();
+      if ((AR >= IA64::AR48 && AR <= IA64::AR63) ||
+          (AR >= IA64::AR112 && AR <= IA64::AR127))
+        ParsedIsGenericUnit = true;
+    }
+  }
 
   // 3. In IAS Windows COFF mode, direct branches, calls, and check-branch
   //    instructions targeting a function symbol declared via `.type sym,
@@ -2209,9 +2701,8 @@ bool IA64AsmParser::finishExplicitBundle(SMLoc Loc, bool TrailingStop,
     Slots.back().StopAfter = true;
 
   // If no explicit template directive was given inside `{ ... }`, select one
-  // (also respecting PlaceSlot2 for 1- or 2-instruction explicit bundles like
-  // `{ br.ctop L1 }`).
-  bool AutoPadToSlot2 = false;
+  // (supporting 1-, 2-, and 3-instruction bundles with automatic NOP padding
+  // into legal slots).
   if (Tpl < 0) {
     bool HasMLX = false;
     for (const auto &PI : Slots)
@@ -2223,57 +2714,73 @@ bool IA64AsmParser::finishExplicitBundle(SMLoc Loc, bool TrailingStop,
       if (Slots.size() > 3)
         return Error(Loc, "explicit bundle cannot contain more than 3 "
                           "instructions");
-      bool LastIsSlot2 =
-          IA64::isPlaceSlot2(MII.get(Slots.back().Inst.getOpcode()).TSFlags);
       static constexpr uint8_t CandTemplates[] = {
           0x08, 0x00, 0x0A, 0x02, 0x0C, 0x0E, 0x10, 0x18, 0x1C, 0x12, 0x16};
+      struct CandSlotMap {
+        unsigned Pos[3];
+      };
+      static constexpr CandSlotMap Maps1[] = {{{0, 0, 0}}, {{1, 0, 0}}, {{2, 0, 0}}};
+      static constexpr CandSlotMap Maps2[] = {{{0, 1, 0}}, {{0, 2, 0}}, {{1, 2, 0}}};
+      static constexpr CandSlotMap Maps3[] = {{{0, 1, 2}}};
+      ArrayRef<CandSlotMap> Maps =
+          (Slots.size() == 1)
+              ? ArrayRef<CandSlotMap>(Maps1)
+              : ((Slots.size() == 2) ? ArrayRef<CandSlotMap>(Maps2)
+                                     : ArrayRef<CandSlotMap>(Maps3));
       for (uint8_t C : CandTemplates) {
         const IA64::TemplateInfo &TI = IA64::getTemplateInfo(C);
-        bool Ok = true;
-        if (LastIsSlot2 && Slots.size() < 3) {
-          // Place Last in slot 2, and Slots[0] (if 2 insns) in slot 0.
-          if (Slots.size() == 2 &&
-              (!instFitsSlot(Slots[0], TI.SlotUnits[0], /*AllowBHint=*/true) ||
-               IA64::isPlaceSlot2(MII.get(Slots[0].Inst.getOpcode()).TSFlags)))
-            Ok = false;
-          if (Ok && Slots.size() == 2 && Slots[0].StopAfter &&
-              TI.MidStopSlot < 0)
-            Ok = false;
-          if (Ok &&
-              !instFitsSlot(Slots.back(), TI.SlotUnits[2], /*AllowBHint=*/true))
-            Ok = false;
+        bool Matched = false;
+        for (const CandSlotMap &M : Maps) {
+          bool Ok = true;
+          for (unsigned k = 0; k < Slots.size(); ++k) {
+            unsigned s = M.Pos[k];
+            uint64_t TS = MII.get(Slots[k].Inst.getOpcode()).TSFlags;
+            if (!instFitsSlot(Slots[k], TI.SlotUnits[s], /*AllowBHint=*/true)) {
+              Ok = false;
+              break;
+            }
+            if (IA64::isPlaceSlot2(TS) && s != 2) {
+              Ok = false;
+              break;
+            }
+            if (IA64::isPlaceFirst(TS)) {
+              if (k == 0 && s != 0 &&
+                  static_cast<int8_t>(s) != TI.MidStopSlot + 1) {
+                Ok = false;
+                break;
+              }
+              if (k > 0 && static_cast<int8_t>(s) != TI.MidStopSlot + 1) {
+                Ok = false;
+                break;
+              }
+            }
+            if (k + 1 < Slots.size() && Slots[k].StopAfter) {
+              if (TI.MidStopSlot < static_cast<int8_t>(s) ||
+                  TI.MidStopSlot >= static_cast<int8_t>(M.Pos[k + 1])) {
+                Ok = false;
+                break;
+              }
+            }
+            if (IA64::isPlaceLast(TS)) {
+              if (k + 1 < Slots.size()) {
+                if (TI.MidStopSlot != static_cast<int8_t>(s)) {
+                  Ok = false;
+                  break;
+                }
+              } else if (s < 2 && TI.MidStopSlot != static_cast<int8_t>(s)) {
+                Ok = false;
+                break;
+              }
+            }
+          }
           if (Ok) {
-            Tpl = C;
-            AutoPadToSlot2 = true;
+            Matched = true;
             break;
           }
-        } else {
-          for (unsigned i = 0; i < Slots.size(); ++i) {
-            if (!instFitsSlot(Slots[i], TI.SlotUnits[i], /*AllowBHint=*/true)) {
-              Ok = false;
-              break;
-            }
-            if (IA64::isPlaceSlot2(MII.get(Slots[i].Inst.getOpcode()).TSFlags) &&
-                i != 2) {
-              Ok = false;
-              break;
-            }
-            if (i + 1 < Slots.size() && Slots[i].StopAfter &&
-                TI.MidStopSlot != static_cast<int8_t>(i)) {
-              Ok = false;
-              break;
-            }
-            if (i < 2 &&
-                IA64::isPlaceLast(MII.get(Slots[i].Inst.getOpcode()).TSFlags) &&
-                TI.MidStopSlot != static_cast<int8_t>(i)) {
-              Ok = false;
-              break;
-            }
-          }
-          if (Ok) {
-            Tpl = C;
-            break;
-          }
+        }
+        if (Matched) {
+          Tpl = C;
+          break;
         }
       }
       if (Tpl < 0)
@@ -2282,18 +2789,20 @@ bool IA64AsmParser::finishExplicitBundle(SMLoc Loc, bool TrailingStop,
     }
   }
 
-  // Auto-promote `.mmi` -> `.m;mi` or `.mii` -> `.mi;i` when a mid-bundle `;;`
-  // or PlaceLast instruction appears at the valid internal stop position.
-  if (Tpl == 0x08 && !AutoPadToSlot2 && !Slots.empty() &&
-      ((Slots.size() >= 2 && Slots[0].StopAfter) ||
-       IA64::isPlaceLast(MII.get(Slots[0].Inst.getOpcode()).TSFlags)))
-    Tpl = 0x0A;
-  if (Tpl == 0x00 && !AutoPadToSlot2 && Slots.size() >= 2 &&
-      ((Slots.size() >= 3 && Slots[1].StopAfter) ||
-       IA64::isPlaceLast(MII.get(Slots[1].Inst.getOpcode()).TSFlags)))
-    Tpl = 0x02;
+  // Auto-promote `.mmi` -> `.m;mi` or `.mii` -> `.mi;i` for 3-instruction
+  // bundles when a mid-bundle `;;` or PlaceLast instruction appears at the
+  // valid internal stop position.
+  if (Slots.size() == 3) {
+    if (Tpl == 0x08 &&
+        (Slots[0].StopAfter ||
+         IA64::isPlaceLast(MII.get(Slots[0].Inst.getOpcode()).TSFlags)))
+      Tpl = 0x0A;
+    if (Tpl == 0x00 &&
+        (Slots[1].StopAfter ||
+         IA64::isPlaceLast(MII.get(Slots[1].Inst.getOpcode()).TSFlags)))
+      Tpl = 0x02;
+  }
 
-  const IA64::TemplateInfo &TI = IA64::getTemplateInfo(Tpl);
   bool IsMLXTpl = (Tpl == 0x04);
 
   SmallVector<MCInst, 3> FinalSlots;
@@ -2360,62 +2869,145 @@ bool IA64AsmParser::finishExplicitBundle(SMLoc Loc, bool TrailingStop,
     if (Slots.size() > 3)
       return Error(Loc, "explicit bundle cannot contain more than 3 "
                         "instructions");
-    if (AutoPadToSlot2) {
-      // Slot 2 gets Slots.back(); if 2 insns, Slot 0 gets Slots[0].
-      for (unsigned s = 0; s < 3; ++s) {
-        FinalSlots.push_back(makeCanonicalNop(TI.SlotUnits[s]));
-        FinalLocs.push_back(Loc);
-      }
-      if (Slots.size() == 2) {
-        MCInst Inst0 = Slots[0].Inst;
-        if (Slots[0].IsGenericUnit)
-          adaptGenericInstToUnit(Inst0, TI.SlotUnits[0], /*AllowBHint=*/true);
-        FinalSlots[0] = Inst0;
-        FinalLocs[0] = Slots[0].Loc;
-      }
-      MCInst Inst2 = Slots.back().Inst;
-      if (Slots.back().IsGenericUnit)
-        adaptGenericInstToUnit(Inst2, TI.SlotUnits[2], /*AllowBHint=*/true);
-      FinalSlots[2] = Inst2;
-      FinalLocs[2] = Slots.back().Loc;
-    } else {
-      for (unsigned i = 0; i < 3; ++i) {
-        if (i < Slots.size()) {
-          if (!instFitsSlot(Slots[i], TI.SlotUnits[i], /*AllowBHint=*/true))
-            return Error(Slots[i].Loc,
-                         Twine("instruction does not fit slot ") + Twine(i) +
-                             " of '" + TI.Name + "' bundle");
-          MCInst Inst = Slots[i].Inst;
-          if (Slots[i].IsGenericUnit)
-            adaptGenericInstToUnit(Inst, TI.SlotUnits[i], /*AllowBHint=*/true);
-          if (i + 1 < Slots.size() && Slots[i].StopAfter &&
-              TI.MidStopSlot != static_cast<int8_t>(i))
-            return Error(Slots[i].Loc,
-                         Twine("internal stop ';;' after slot ") + Twine(i) +
-                             " is not valid in '" + TI.Name + "' template");
-          if (i < 2 && IA64::isPlaceLast(MII.get(Inst.getOpcode()).TSFlags) &&
-              TI.MidStopSlot != static_cast<int8_t>(i))
-            return Error(Slots[i].Loc,
-                         "instruction must be last in its instruction group "
-                         "(use a template with internal stop or place in slot "
-                         "2)");
-          SmallVector<std::string, 2> SlotDiags;
-          if (IA64MCChecker::checkSlotPlacement(Inst, MII, i, SlotDiags)) {
-            for (const std::string &Msg : SlotDiags)
-              Error(Slots[i].Loc, Msg);
-            return true;
+    if (Slots.size() < 3) {
+      // Generalized slot placement for explicit bundles with 1 or 2
+      // instructions: assign instructions in order to legal slots and pad
+      // unoccupied slots with canonical NOPs.
+      struct CandSlotMap {
+        unsigned Pos[2];
+      };
+      static constexpr CandSlotMap Maps1[] = {{{0, 0}}, {{1, 0}}, {{2, 0}}};
+      static constexpr CandSlotMap Maps2[] = {{{0, 1}}, {{0, 2}}, {{1, 2}}};
+      ArrayRef<CandSlotMap> Cands =
+          (Slots.size() == 1) ? ArrayRef<CandSlotMap>(Maps1)
+                              : ArrayRef<CandSlotMap>(Maps2);
+
+      bool Placed = false;
+      for (const CandSlotMap &M : Cands) {
+        int TryTpl = Tpl;
+        if (Slots.size() == 2) {
+          bool S0Last =
+              IA64::isPlaceLast(MII.get(Slots[0].Inst.getOpcode()).TSFlags);
+          if (Slots[0].StopAfter || S0Last) {
+            if (TryTpl == 0x08 && M.Pos[0] == 0)
+              TryTpl = 0x0A;
+            else if (TryTpl == 0x00 &&
+                     (S0Last ? (M.Pos[0] == 1) : (M.Pos[1] == 2)))
+              TryTpl = 0x02;
           }
-          FinalSlots.push_back(Inst);
-          FinalLocs.push_back(Slots[i].Loc);
-        } else {
-          FinalSlots.push_back(makeCanonicalNop(TI.SlotUnits[i]));
-          FinalLocs.push_back(Loc);
+        } else if (Slots.size() == 1 &&
+                   IA64::isPlaceLast(
+                       MII.get(Slots[0].Inst.getOpcode()).TSFlags)) {
+          if (TryTpl == 0x08 && M.Pos[0] == 0)
+            TryTpl = 0x0A;
+          else if (TryTpl == 0x00 && M.Pos[0] == 1)
+            TryTpl = 0x02;
         }
+        const IA64::TemplateInfo &TryTI = IA64::getTemplateInfo(TryTpl);
+        bool Ok = true;
+        for (unsigned k = 0; k < Slots.size(); ++k) {
+          unsigned s = M.Pos[k];
+          uint64_t TS = MII.get(Slots[k].Inst.getOpcode()).TSFlags;
+          if (!instFitsSlot(Slots[k], TryTI.SlotUnits[s], /*AllowBHint=*/true)) {
+            Ok = false;
+            break;
+          }
+          if (IA64::isPlaceSlot2(TS) && s != 2) {
+            Ok = false;
+            break;
+          }
+          if (IA64::isPlaceFirst(TS)) {
+            if (k == 0 && s != 0 &&
+                static_cast<int8_t>(s) != TryTI.MidStopSlot + 1) {
+              Ok = false;
+              break;
+            }
+            if (k > 0 && static_cast<int8_t>(s) != TryTI.MidStopSlot + 1) {
+              Ok = false;
+              break;
+            }
+          }
+          if (k + 1 < Slots.size() && Slots[k].StopAfter) {
+            if (TryTI.MidStopSlot < static_cast<int8_t>(s) ||
+                TryTI.MidStopSlot >= static_cast<int8_t>(M.Pos[k + 1])) {
+              Ok = false;
+              break;
+            }
+          }
+          if (IA64::isPlaceLast(TS)) {
+            if (k + 1 < Slots.size()) {
+              if (TryTI.MidStopSlot != static_cast<int8_t>(s)) {
+                Ok = false;
+                break;
+              }
+            } else if (s < 2 && TryTI.MidStopSlot != static_cast<int8_t>(s)) {
+              Ok = false;
+              break;
+            }
+          }
+        }
+        if (Ok) {
+          Tpl = TryTpl;
+          const IA64::TemplateInfo &PlacedTI = IA64::getTemplateInfo(Tpl);
+          for (unsigned s = 0; s < 3; ++s) {
+            FinalSlots.push_back(makeCanonicalNop(PlacedTI.SlotUnits[s]));
+            FinalLocs.push_back(Loc);
+          }
+          for (unsigned k = 0; k < Slots.size(); ++k) {
+            unsigned s = M.Pos[k];
+            MCInst Inst = Slots[k].Inst;
+            if (Slots[k].IsGenericUnit)
+              adaptGenericInstToUnit(Inst, PlacedTI.SlotUnits[s],
+                                     /*AllowBHint=*/true);
+            FinalSlots[s] = Inst;
+            FinalLocs[s] = Slots[k].Loc;
+          }
+          Placed = true;
+          break;
+        }
+      }
+      if (!Placed) {
+        const IA64::TemplateInfo &ErrTI = IA64::getTemplateInfo(Tpl);
+        return Error(Slots[0].Loc,
+                     Twine("instructions do not fit '") + ErrTI.Name +
+                         "' bundle");
+      }
+    } else {
+      const IA64::TemplateInfo &TI3 = IA64::getTemplateInfo(Tpl);
+      for (unsigned i = 0; i < 3; ++i) {
+        if (!instFitsSlot(Slots[i], TI3.SlotUnits[i], /*AllowBHint=*/true))
+          return Error(Slots[i].Loc,
+                       Twine("instruction does not fit slot ") + Twine(i) +
+                           " of '" + TI3.Name + "' bundle");
+        MCInst Inst = Slots[i].Inst;
+        if (Slots[i].IsGenericUnit)
+          adaptGenericInstToUnit(Inst, TI3.SlotUnits[i], /*AllowBHint=*/true);
+        if (i + 1 < 3 && Slots[i].StopAfter &&
+            TI3.MidStopSlot != static_cast<int8_t>(i))
+          return Error(Slots[i].Loc,
+                       Twine("internal stop ';;' after slot ") + Twine(i) +
+                           " is not valid in '" + TI3.Name + "' template");
+        if (i < 2 && IA64::isPlaceLast(MII.get(Inst.getOpcode()).TSFlags) &&
+            TI3.MidStopSlot != static_cast<int8_t>(i))
+          return Error(Slots[i].Loc,
+                       "instruction must be last in its instruction group "
+                       "(use a template with internal stop or place in slot "
+                       "2)");
+        SmallVector<std::string, 2> SlotDiags;
+        if (IA64MCChecker::checkSlotPlacement(Inst, MII, i, SlotDiags)) {
+          for (const std::string &Msg : SlotDiags)
+            Error(Slots[i].Loc, Msg);
+          return true;
+        }
+        FinalSlots.push_back(Inst);
+        FinalLocs.push_back(Slots[i].Loc);
       }
     }
     if (IA64::isPlaceLast(MII.get(FinalSlots.back().getOpcode()).TSFlags))
       EndStop = true;
   }
+
+  const IA64::TemplateInfo &TI = IA64::getTemplateInfo(Tpl);
 
   // Run IAS policy checks and IA64MCChecker over every slot in program order.
   for (unsigned i = 0; i < FinalSlots.size(); ++i) {
@@ -2877,6 +3469,26 @@ bool IA64AsmParser::emitPendingData(StringRef DirName, OperandVector &Operands,
   return false;
 }
 
+bool IA64AsmParser::emitPendingReal(StringRef DirName, OperandVector &Operands,
+                                    MCStreamer &Out) {
+  flushPendingInstructions(Out);
+
+  unsigned ElemSize = 0;
+  bool Unaligned = false;
+  bool Ok = isDotlessRealMnemonic(DirName, ElemSize, Unaligned);
+  (void)Ok;
+  assert(Ok && "Unexpected real pseudo-op");
+
+  if (!Unaligned) {
+    Align RealAlign =
+        (ElemSize == 4) ? Align(4) : ((ElemSize == 8) ? Align(8) : Align(16));
+    Out.emitValueToAlignment(RealAlign);
+  }
+  for (unsigned i = 2; i < Operands.size(); ++i)
+    Out.emitBytes(static_cast<IA64Operand &>(*Operands[i]).getToken());
+  return false;
+}
+
 bool IA64AsmParser::matchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
                                             OperandVector &Operands,
                                             MCStreamer &Out,
@@ -2916,6 +3528,10 @@ bool IA64AsmParser::matchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
   if (First.isToken() && First.getToken() == "__ia64_data") {
     StringRef DirName = static_cast<IA64Operand &>(*Operands[1]).getToken();
     return emitPendingData(DirName, Operands, Out);
+  }
+  if (First.isToken() && First.getToken() == "__ia64_real") {
+    StringRef DirName = static_cast<IA64Operand &>(*Operands[1]).getToken();
+    return emitPendingReal(DirName, Operands, Out);
   }
 
   // 4. Match IA-64 instruction via TableGen matcher.
@@ -2989,6 +3605,8 @@ bool IA64AsmParser::matchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
       return Error(ErrorLoc, "expected 2-bit unsigned immediate (0..3)");
     case Match_InvalidUImm4:
       return Error(ErrorLoc, "expected 4-bit unsigned immediate (0..15)");
+    case Match_InvalidUImm5:
+      return Error(ErrorLoc, "expected 5-bit unsigned immediate (0..31)");
     case Match_InvalidUImm6:
       return Error(ErrorLoc, "expected 6-bit unsigned immediate (0..63)");
     case Match_InvalidUImm7:
@@ -3003,6 +3621,18 @@ bool IA64AsmParser::matchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
       return Error(ErrorLoc, "expected 24-bit unsigned immediate");
     case Match_InvalidCount2:
       return Error(ErrorLoc, "expected shift count in range 1..4");
+    case Match_InvalidCount2_3:
+      return Error(ErrorLoc, "expected parallel shift-add count in range 1..3");
+    case Match_InvalidCCount5:
+      return Error(ErrorLoc, "expected parallel shift count in range 0..31");
+    case Match_InvalidPmpyShrCount:
+      return Error(ErrorLoc,
+                   "expected pmpyshr2 shift count (0, 7, 15, or 16)");
+    case Match_InvalidTFImm5:
+      return Error(ErrorLoc, "expected test-feature immediate in range 32..63");
+    case Match_InvalidLfetchStride:
+      return Error(ErrorLoc,
+                   "expected lfetch.count stride in range -1024..1023");
     case Match_InvalidLen4:
       return Error(ErrorLoc, "expected field length in range 1..16");
     case Match_InvalidLen6:
@@ -3184,6 +3814,8 @@ bool IA64AsmParser::parseDirectiveRot(char Bank) {
     StringRef Name;
     if (getParser().parseIdentifier(Name))
       return true;
+    if (getLexer().is(AsmToken::Hash))
+      getParser().Lex(); // Optional '#' suffix (e.g. `.rotp p#[2]`).
     if (!getLexer().is(AsmToken::LBrac))
       return Error(getLoc(), "expected '[' after rotating register array name");
     getParser().Lex();
@@ -3305,7 +3937,8 @@ bool IA64AsmParser::parseDirectiveProc() {
 
   MCStreamer &Out = getParser().getStreamer();
   SmallVector<MCSymbol *, 4> Syms;
-  while (true) {
+  while (!getLexer().is(AsmToken::EndOfStatement) &&
+         !getLexer().is(AsmToken::Eof)) {
     StringRef Name;
     SMLoc EndLoc;
     if (parseSymbolNameWithHash(Name, EndLoc))
@@ -3446,6 +4079,110 @@ bool IA64AsmParser::parseDirectiveData(unsigned ElemSize, bool Unaligned) {
   return parseDirectiveEOL();
 }
 
+bool IA64AsmParser::parseDirectiveReal(unsigned ElemSize, bool Unaligned) {
+  MCStreamer &Out = getParser().getStreamer();
+  if (!Unaligned) {
+    Align RealAlign =
+        (ElemSize == 4) ? Align(4) : ((ElemSize == 8) ? Align(8) : Align(16));
+    Out.emitValueToAlignment(RealAlign);
+  }
+  while (true) {
+    std::string Bytes;
+    if (parseRealValueBytes(ElemSize, Bytes))
+      return true;
+    Out.emitBytes(Bytes);
+    if (!getLexer().is(AsmToken::Comma))
+      break;
+    getParser().Lex();
+  }
+  return parseDirectiveEOL();
+}
+
+bool IA64AsmParser::parseDirectiveXReal(unsigned ElemSize, bool Unaligned) {
+  StringRef SecName;
+  if (getLexer().is(AsmToken::String)) {
+    std::string Unquoted;
+    if (getParser().parseEscapedString(Unquoted))
+      return true;
+    SecName = getContext().allocateString(Unquoted);
+  } else if (getParser().parseIdentifier(SecName)) {
+    return true;
+  }
+  if (getLexer().is(AsmToken::Hash))
+    getParser().Lex();
+  if (!getLexer().is(AsmToken::Comma))
+    return Error(getLoc(), "expected ',' after section name in '.xreal'");
+  getParser().Lex();
+
+  auto AliasIt = SectionAliases.find(SecName);
+  if (AliasIt != SectionAliases.end())
+    SecName = AliasIt->second;
+
+  MCStreamer &Out = getParser().getStreamer();
+  MCSection *Sec = nullptr;
+  if (isCOFF()) {
+    Sec = getContext().getCOFFSection(SecName,
+                                      COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
+                                          COFF::IMAGE_SCN_MEM_READ);
+  } else {
+    Sec = getContext().getELFSection(SecName, ELF::SHT_PROGBITS,
+                                     ELF::SHF_ALLOC);
+  }
+  Out.pushSection();
+  Out.switchSection(Sec);
+  bool Err = parseDirectiveReal(ElemSize, Unaligned);
+  Out.popSection();
+  return Err;
+}
+
+bool IA64AsmParser::parseDirectiveShortSection(StringRef Dir) {
+  if (parseDirectiveEOL())
+    return true;
+  MCStreamer &Out = getParser().getStreamer();
+  flushPendingInstructions(Out);
+  MCSection *Sec = nullptr;
+  if (isCOFF()) {
+    if (Dir == ".sdata") {
+      Sec = getContext().getCOFFSection(
+          ".sdata", COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
+                        COFF::IMAGE_SCN_MEM_READ | COFF::IMAGE_SCN_MEM_WRITE |
+                        COFF::IMAGE_SCN_GPREL);
+    } else if (Dir == ".sbss") {
+      Sec = getContext().getCOFFSection(
+          ".sbss", COFF::IMAGE_SCN_CNT_UNINITIALIZED_DATA |
+                       COFF::IMAGE_SCN_MEM_READ | COFF::IMAGE_SCN_MEM_WRITE |
+                       COFF::IMAGE_SCN_GPREL);
+    } else if (Dir == ".srdata" || Dir == ".srodata") {
+      Sec = getContext().getCOFFSection(
+          ".srdata", COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
+                         COFF::IMAGE_SCN_MEM_READ | COFF::IMAGE_SCN_GPREL);
+    } else {
+      Sec = getContext().getCOFFSection(
+          ".rdata", COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
+                        COFF::IMAGE_SCN_MEM_READ);
+    }
+  } else {
+    if (Dir == ".sdata") {
+      Sec = getContext().getELFSection(
+          ".sdata", ELF::SHT_PROGBITS,
+          ELF::SHF_ALLOC | ELF::SHF_WRITE | ELF::SHF_IA_64_SHORT);
+    } else if (Dir == ".sbss") {
+      Sec = getContext().getELFSection(
+          ".sbss", ELF::SHT_NOBITS,
+          ELF::SHF_ALLOC | ELF::SHF_WRITE | ELF::SHF_IA_64_SHORT);
+    } else if (Dir == ".srdata" || Dir == ".srodata") {
+      Sec = getContext().getELFSection(
+          Dir, ELF::SHT_PROGBITS, ELF::SHF_ALLOC | ELF::SHF_IA_64_SHORT);
+    } else {
+      Sec = getContext().getELFSection(".rodata", ELF::SHT_PROGBITS,
+                                       ELF::SHF_ALLOC);
+    }
+  }
+  Out.switchSection(Sec);
+  Checker.resetAll();
+  return false;
+}
+
 bool IA64AsmParser::parseDirectiveXData(unsigned ElemSize, bool Unaligned,
                                         bool IsString, bool NullTerm) {
   StringRef SecName;
@@ -3457,9 +4194,15 @@ bool IA64AsmParser::parseDirectiveXData(unsigned ElemSize, bool Unaligned,
   } else if (getParser().parseIdentifier(SecName)) {
     return true;
   }
+  if (getLexer().is(AsmToken::Hash))
+    getParser().Lex();
   if (!getLexer().is(AsmToken::Comma))
     return Error(getLoc(), "expected ',' after section name in '.xdata'");
   getParser().Lex();
+
+  auto AliasIt = SectionAliases.find(SecName);
+  if (AliasIt != SectionAliases.end())
+    SecName = AliasIt->second;
 
   MCStreamer &Out = getParser().getStreamer();
   MCSection *Sec = nullptr;
@@ -3514,12 +4257,16 @@ bool IA64AsmParser::parseDirectiveSectionIAS() {
     SecName = getContext().allocateString(Unquoted);
   } else {
     // Support dotted/hyphenated/??. section names (e.g. `.text-foo`,
-    // `.rodata.str1.1`, `??.pdata`, `??.test_seh`).
+    // `.rodata.str1.1`, `??.pdata`, `??.test_seh`, `.extra#`).
     std::string NameBuf;
     while (!getLexer().is(AsmToken::Comma) &&
            !getLexer().is(AsmToken::Equal) &&
            !getLexer().is(AsmToken::EndOfStatement) &&
            !getLexer().is(AsmToken::Eof)) {
+      if (getLexer().is(AsmToken::Hash)) {
+        getParser().Lex();
+        break;
+      }
       NameBuf += getTok().getString();
       getParser().Lex();
     }
@@ -3798,22 +4545,44 @@ bool IA64AsmParser::parseDirectiveAlias() {
 }
 
 bool IA64AsmParser::parseDirectiveRadix() {
-  // IAS `.radix D|H|O|B` (or numeric 10|16|8|2).
+  // IAS `.radix C|D|H|O|B` (or numeric 10|16|8|2), or bare `.radix` to pop
+  // the previous radix from the stack.
+  if (getLexer().is(AsmToken::EndOfStatement) || getLexer().is(AsmToken::Eof)) {
+    if (parseDirectiveEOL())
+      return true;
+    if (!RadixStack.empty()) {
+      std::tie(CurRadix, CurLexMasm) = RadixStack.pop_back_val();
+    } else {
+      CurRadix = 10;
+      CurLexMasm = false;
+    }
+    getLexer().setLexMasmIntegers(CurLexMasm);
+    getLexer().setMasmDefaultRadix(CurRadix);
+    getLexer().useMasmDefaultRadix(CurLexMasm && CurRadix != 10);
+    return false;
+  }
+
   unsigned Radix = 10;
+  bool UseMasm = true;
   SMLoc ArgLoc = getLoc();
   if (getLexer().is(AsmToken::Identifier)) {
     std::string Kind = getTok().getString().lower();
     getParser().Lex();
-    if (Kind == "d" || Kind == "dec" || Kind == "decimal")
+    if (Kind == "c") {
       Radix = 10;
-    else if (Kind == "h" || Kind == "hex" || Kind == "hexadecimal")
+      UseMasm = false;
+    } else if (Kind == "d" || Kind == "dec" || Kind == "decimal") {
+      Radix = 10;
+    } else if (Kind == "h" || Kind == "hex" || Kind == "hexadecimal") {
       Radix = 16;
-    else if (Kind == "o" || Kind == "q" || Kind == "oct" || Kind == "octal")
+    } else if (Kind == "o" || Kind == "q" || Kind == "oct" || Kind == "octal") {
       Radix = 8;
-    else if (Kind == "b" || Kind == "bin" || Kind == "binary")
+    } else if (Kind == "b" || Kind == "bin" || Kind == "binary") {
       Radix = 2;
-    else
-      return Error(ArgLoc, "expected radix 'D', 'H', 'O', or 'B' in '.radix'");
+    } else {
+      return Error(ArgLoc,
+                   "expected radix 'C', 'D', 'H', 'O', or 'B' in '.radix'");
+    }
   } else {
     int64_t Val = 0;
     if (getParser().parseAbsoluteExpression(Val))
@@ -3825,11 +4594,14 @@ bool IA64AsmParser::parseDirectiveRadix() {
   if (parseDirectiveEOL())
     return true;
 
-  getLexer().setLexMasmIntegers(true);
-  getLexer().setMasmDefaultRadix(Radix);
-  // Keep `0x...` hex prefixes working under decimal radix; enable MASM default
-  // radix only for non-decimal default radices (H/O/B).
-  getLexer().useMasmDefaultRadix(Radix != 10);
+  RadixStack.emplace_back(CurRadix, CurLexMasm);
+  CurRadix = Radix;
+  CurLexMasm = UseMasm;
+  getLexer().setLexMasmIntegers(CurLexMasm);
+  getLexer().setMasmDefaultRadix(CurRadix);
+  // Keep `0x...` hex prefixes working under C/decimal radix; enable MASM
+  // default radix only for non-decimal default radices (H/O/B).
+  getLexer().useMasmDefaultRadix(CurLexMasm && CurRadix != 10);
   return false;
 }
 
@@ -3843,6 +4615,10 @@ bool IA64AsmParser::parseDirectiveSecAlias() {
     while (!getLexer().is(AsmToken::Comma) &&
            !getLexer().is(AsmToken::EndOfStatement) &&
            !getLexer().is(AsmToken::Eof)) {
+      if (getLexer().is(AsmToken::Hash)) {
+        getParser().Lex();
+        break;
+      }
       AliasName += getTok().getString();
       getParser().Lex();
     }
@@ -3934,6 +4710,13 @@ bool IA64AsmParser::parseDirectiveSave() {
   SMLoc RegS, RegE;
   uint64_t SlotOffset = InExplicitBundle ? ExplicitSlots.size() : 0;
   if (tryParseRegister(TargetReg, RegS, RegE).isSuccess()) {
+    if (getLexer().is(AsmToken::Comma)) {
+      getParser().Lex();
+      StringRef TagName;
+      SMLoc TagEnd;
+      if (parseSymbolNameWithHash(TagName, TagEnd))
+        return true;
+    }
     if (parseDirectiveEOL())
       return true;
     if (TargetReg >= IA64::R0 && TargetReg <= IA64::R127) {
@@ -3953,6 +4736,13 @@ bool IA64AsmParser::parseDirectiveSave() {
   std::string TargetName;
   if (parseUnwindRegName(TargetName))
     return true;
+  if (getLexer().is(AsmToken::Comma)) {
+    getParser().Lex();
+    StringRef TagName;
+    SMLoc TagEnd;
+    if (parseSymbolNameWithHash(TagName, TagEnd))
+      return true;
+  }
   if (parseDirectiveEOL())
     return true;
   getTargetStreamer().emitUnwindSaveReg(RegName, TargetName, SlotOffset);
@@ -3968,6 +4758,13 @@ bool IA64AsmParser::parseDirectiveSaveReg() {
   getParser().Lex();
   if (parseUnwindRegName(TargetName))
     return true;
+  if (getLexer().is(AsmToken::Comma)) {
+    getParser().Lex();
+    StringRef TagName;
+    SMLoc TagEnd;
+    if (parseSymbolNameWithHash(TagName, TagEnd))
+      return true;
+  }
   if (parseDirectiveEOL())
     return true;
   uint64_t SlotOffset = InExplicitBundle ? ExplicitSlots.size() : 0;
@@ -3985,6 +4782,13 @@ bool IA64AsmParser::parseDirectiveSaveMem(bool IsPspRel) {
   int64_t Offset = 0;
   if (getParser().parseAbsoluteExpression(Offset))
     return true;
+  if (getLexer().is(AsmToken::Comma)) {
+    getParser().Lex();
+    StringRef TagName;
+    SMLoc TagEnd;
+    if (parseSymbolNameWithHash(TagName, TagEnd))
+      return true;
+  }
   if (parseDirectiveEOL())
     return true;
   uint64_t SlotOffset = InExplicitBundle ? ExplicitSlots.size() : 0;
@@ -4011,7 +4815,7 @@ bool IA64AsmParser::parseDirectiveSaveMask(char Kind) {
     return true;
 
   if (Kind == 'g')
-    getTargetStreamer().emitUnwindSaveG(static_cast<unsigned>(Mask));
+    getTargetStreamer().emitUnwindSaveG(static_cast<unsigned>(Mask), GrSave);
   else if (Kind == 'f')
     getTargetStreamer().emitUnwindSaveF(static_cast<unsigned>(Mask));
   else
@@ -4325,9 +5129,12 @@ ParseStatus IA64AsmParser::parseDirective(AsmToken DirectiveID) {
     Checker.noteInstrSerialized();
     return parseDirectiveEOL();
   }
-  if (Dir == ".mem.offset" || Dir == ".reg.val" || Dir == ".entry") {
-    getParser().eatToEndOfStatement();
-    return ParseStatus::Success;
+  if (Dir == ".mem.offset" || Dir == ".reg.val" || Dir == ".pred.vector" ||
+      Dir == ".entry") {
+    while (!getLexer().is(AsmToken::EndOfStatement) &&
+           !getLexer().is(AsmToken::Eof))
+      getParser().Lex();
+    return parseDirectiveEOL();
   }
   if (Dir == ".vreg.family" || Dir == ".vreg.safe_across_calls" ||
       Dir == ".vreg.var" || Dir == ".vreg.undef") {
@@ -4485,6 +5292,46 @@ ParseStatus IA64AsmParser::parseDirective(AsmToken DirectiveID) {
   if (Dir == ".stringz")
     return parseDirectiveString(/*NullTerm=*/true);
 
+  // IAS floating-point data directives (.real4..16, .real*.ua, .xreal*).
+  if (Dir == ".real4")
+    return parseDirectiveReal(4, /*Unaligned=*/false);
+  if (Dir == ".real8")
+    return parseDirectiveReal(8, /*Unaligned=*/false);
+  if (Dir == ".real10")
+    return parseDirectiveReal(10, /*Unaligned=*/false);
+  if (Dir == ".real16")
+    return parseDirectiveReal(16, /*Unaligned=*/false);
+  if (Dir == ".real4.ua")
+    return parseDirectiveReal(4, /*Unaligned=*/true);
+  if (Dir == ".real8.ua")
+    return parseDirectiveReal(8, /*Unaligned=*/true);
+  if (Dir == ".real10.ua")
+    return parseDirectiveReal(10, /*Unaligned=*/true);
+  if (Dir == ".real16.ua")
+    return parseDirectiveReal(16, /*Unaligned=*/true);
+  if (Dir == ".xreal4")
+    return parseDirectiveXReal(4, /*Unaligned=*/false);
+  if (Dir == ".xreal8")
+    return parseDirectiveXReal(8, /*Unaligned=*/false);
+  if (Dir == ".xreal10")
+    return parseDirectiveXReal(10, /*Unaligned=*/false);
+  if (Dir == ".xreal16")
+    return parseDirectiveXReal(16, /*Unaligned=*/false);
+  if (Dir == ".xreal4.ua")
+    return parseDirectiveXReal(4, /*Unaligned=*/true);
+  if (Dir == ".xreal8.ua")
+    return parseDirectiveXReal(8, /*Unaligned=*/true);
+  if (Dir == ".xreal10.ua")
+    return parseDirectiveXReal(10, /*Unaligned=*/true);
+  if (Dir == ".xreal16.ua")
+    return parseDirectiveXReal(16, /*Unaligned=*/true);
+
+  // IAS / GAS shorthand section directives (.sdata, .sbss, .srdata, and COFF .rodata).
+  // On ELF, leave `.rodata` to the generic parser so `.rodata <subsection>` works.
+  if (Dir == ".sdata" || Dir == ".sbss" || Dir == ".srdata" ||
+      Dir == ".srodata" || (Dir == ".rodata" && isCOFF()))
+    return parseDirectiveShortSection(Dir);
+
   // IAS `.global` / `.globl` / `.weak` / `.local` with optional `#` suffix.
   if (Dir == ".global" || Dir == ".globl")
     return parseDirectiveSymAttr(MCSA_Global);
@@ -4523,14 +5370,21 @@ ParseStatus IA64AsmParser::parseDirective(AsmToken DirectiveID) {
     bool IsIAS3Arg = false;
     bool HasShortFlag = false;
     bool IsIASEqualComdat = false;
-    for (size_t i = 0; i + 1 < Cnt; ++i) {
+    bool HasHashSuffix = false;
+    for (size_t i = 0; i < Cnt; ++i) {
       if (Peek[i].is(AsmToken::EndOfStatement))
         break;
-      if (Peek[i].is(AsmToken::Equal) && Peek[i + 1].is(AsmToken::String)) {
+      if (Peek[i].is(AsmToken::Hash)) {
+        HasHashSuffix = true;
+        break;
+      }
+      if (i + 1 < Cnt && Peek[i].is(AsmToken::Equal) &&
+          Peek[i + 1].is(AsmToken::String)) {
         IsIASEqualComdat = true;
         break;
       }
-      if (Peek[i].is(AsmToken::Comma) && Peek[i + 1].is(AsmToken::String)) {
+      if (i + 1 < Cnt && Peek[i].is(AsmToken::Comma) &&
+          Peek[i + 1].is(AsmToken::String)) {
         StringRef FlagsTok = Peek[i + 1].getString();
         // On COFF outside IAS mode, do not hijack 2-arg GNU COFF `.section
         // .shared, "drws"` where `'s'` means IMAGE_SCN_MEM_SHARED.
@@ -4542,7 +5396,7 @@ ParseStatus IA64AsmParser::parseDirective(AsmToken DirectiveID) {
         break;
       }
     }
-    if (IsIAS3Arg || HasShortFlag || IsIASEqualComdat)
+    if (IsIAS3Arg || HasShortFlag || IsIASEqualComdat || HasHashSuffix)
       return parseDirectiveSectionIAS();
     return ParseStatus::NoMatch;
   }

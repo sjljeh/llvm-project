@@ -287,14 +287,32 @@ def PR_WHOLE : RegisterClass<"IA64", [i64], 64, (add PR_REG, PR_ROT)> {
 def BR : RegisterClass<"IA64", [i64], 64,
                        (add B6, B7, B0, B1, B2, B3, B4, B5)>;
 
-// M-unit Application Registers (AR0..AR47 plus ignored AR48..AR63).
-def AR_M : RegisterClass<"IA64", [i64], 64, (sequence "AR%u", 0, 63)> {
+// M-unit Application Registers (AR0..AR47 plus ignored AR48..AR63, AR112..AR127).
+def AR_M : RegisterClass<"IA64", [i64], 64,
+                         (add (sequence "AR%u", 0, 63),
+                              (sequence "AR%u", 112, 127))> {
   let isAllocatable = 0;
 }
 
-// I-unit Application Registers (AR64..AR66 plus ignored AR112..AR127).
-def AR_I : RegisterClass<"IA64", [i64], 64,
-                         (add AR64, AR65, AR66, (sequence "AR%u", 112, 127))> {
+// I-unit Application Registers (AR64..AR111 plus ignored AR48..AR63, AR112..AR127).
+def AR_I : RegisterClass<"IA64", [i64], 64, (sequence "AR%u", 48, 127)> {
+  let isAllocatable = 0;
+}
+
+// Disjoint Application Register partitions for unqualified `mov` assembly
+// routing: AR0..AR47 (M-only), AR64..AR111 (I-only), and ignored AR48..AR63 /
+// AR112..AR127 (executable on either M or I unit per Intel SDM Vol. 3).
+def AR_M_ONLY : RegisterClass<"IA64", [i64], 64, (sequence "AR%u", 0, 47)> {
+  let isAllocatable = 0;
+}
+
+def AR_I_ONLY : RegisterClass<"IA64", [i64], 64, (sequence "AR%u", 64, 111)> {
+  let isAllocatable = 0;
+}
+
+def AR_BOTH : RegisterClass<"IA64", [i64], 64,
+                            (add (sequence "AR%u", 48, 63),
+                                 (sequence "AR%u", 112, 127))> {
   let isAllocatable = 0;
 }
 
