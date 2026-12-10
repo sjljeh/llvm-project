@@ -83,9 +83,12 @@ void PPCSubtarget::initSubtargetFeatures(StringRef CPU, StringRef TuneCPU,
                                          StringRef FS) {
   // Determine default and user specified characteristics
   std::string CPUName = std::string(CPU);
-  if (CPUName.empty() || CPU == "generic") {
+  if (CPUName.empty() || CPU == "generic" ||
+      (isWin32ABI() && (CPU == "ppc" || CPU == "ppc32"))) {
     if (getTargetTriple().getSubArch() == Triple::PPCSubArch_spe)
       CPUName = "e500";
+    else if (isWin32ABI())
+      CPUName = "601";
     else
       CPUName = std::string(PPC::getNormalizedPPCTargetCPU(getTargetTriple()));
   }

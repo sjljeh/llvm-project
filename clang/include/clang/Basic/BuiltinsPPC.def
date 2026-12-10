@@ -95,9 +95,13 @@
 #undef __builtin_vsx_xvmaddasp
 #endif
 
-// Microsoft PowerPC compatibility built-ins used by the NT headers.
+// Microsoft PowerPC compatibility built-ins.
 LIBBUILTIN(__emit, "vIUi", "n", NO_HEADER, ALL_MS_LANGUAGES)
 LIBBUILTIN(__builtin_get_gpr13, "v*", "nTh", NO_HEADER, ALL_MS_LANGUAGES)
+LIBBUILTIN(__gregister_get, "UiIUi", "n", NO_HEADER, ALL_MS_LANGUAGES)
+LIBBUILTIN(__gregister_set, "vIUiUi", "n", NO_HEADER, ALL_MS_LANGUAGES)
+LIBBUILTIN(__sregister_get, "UiIUi", "n", NO_HEADER, ALL_MS_LANGUAGES)
+LIBBUILTIN(__sregister_set, "vIUiUi", "n", NO_HEADER, ALL_MS_LANGUAGES)
 
 // XL Compatibility built-ins
 BUILTIN(__builtin_ppc_popcntb, "ULiULi", "")

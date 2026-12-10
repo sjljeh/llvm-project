@@ -8,9 +8,14 @@
 
 #include "PPCTargetObjectFile.h"
 #include "MCTargetDesc/PPCMCAsmInfo.h"
+#include "llvm/ADT/SmallString.h"
+#include "llvm/BinaryFormat/COFF.h"
+#include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCExpr.h"
+#include "llvm/MC/MCSectionCOFF.h"
+#include "llvm/MC/MCSymbol.h"
 
 using namespace llvm;
 
@@ -54,5 +59,39 @@ getDebugThreadLocalSymbol(const MCSymbol *Sym) const {
   return MCBinaryExpr::createAdd(Expr,
                                  MCConstantExpr::create(0x8000, getContext()),
                                  getContext());
+}
+
+MCSection *PPCWinCOFFTargetObjectFile::rekeyFunctionComdatSection(
+    MCSection *Sec, const GlobalObject *GO, SectionKind Kind) const {
+  if (!Kind.isText() || !isa<Function>(GO))
+    return Sec;
+
+  const auto *COFFSec = static_cast<const MCSectionCOFF *>(Sec);
+  const MCSymbol *ComdatSym = COFFSec->getCOMDATSymbol();
+  if (!ComdatSym ||
+      COFFSec->getSelection() == COFF::IMAGE_COMDAT_SELECT_ASSOCIATIVE)
+    return Sec;
+
+  // On Windows PowerPC COFF, executable .text defines the "..func" code entry
+  // point while the descriptor "func" is emitted in a matching .rdata COMDAT.
+  SmallString<128> EntryName("..");
+  EntryName += ComdatSym->getName();
+  return getContext().getCOFFSection(
+      COFFSec->getName(), COFFSec->getCharacteristics(), EntryName,
+      COFFSec->getSelection(), COFFSec->getUniqueID());
+}
+
+MCSection *PPCWinCOFFTargetObjectFile::SelectSectionForGlobal(
+    const GlobalObject *GO, SectionKind Kind, const TargetMachine &TM) const {
+  return rekeyFunctionComdatSection(
+      TargetLoweringObjectFileCOFF::SelectSectionForGlobal(GO, Kind, TM), GO,
+      Kind);
+}
+
+MCSection *PPCWinCOFFTargetObjectFile::getExplicitSectionGlobal(
+    const GlobalObject *GO, SectionKind Kind, const TargetMachine &TM) const {
+  return rekeyFunctionComdatSection(
+      TargetLoweringObjectFileCOFF::getExplicitSectionGlobal(GO, Kind, TM), GO,
+      Kind);
 }
 

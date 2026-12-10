@@ -127,7 +127,7 @@ static std::unique_ptr<TargetLoweringObjectFile> createTLOF(const Triple &TT) {
   if (TT.isOSAIX())
     return std::make_unique<TargetLoweringObjectFileXCOFF>();
   if (TT.isOSBinFormatCOFF())
-    return std::make_unique<TargetLoweringObjectFileCOFF>();
+    return std::make_unique<PPCWinCOFFTargetObjectFile>();
 
   return std::make_unique<PPC64LinuxTargetObjectFile>();
 }

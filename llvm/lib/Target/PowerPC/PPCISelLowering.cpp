@@ -3228,8 +3228,11 @@ SDValue PPCTargetLowering::LowerGlobalTLSAddressWindows(SDValue Op, SelectionDAG
 
   SDValue OffsetHi = DAG.getTargetGlobalAddress(GV, DL, PtrVT, GA->getOffset(), PPCII::MO_SECREL_HA);
   SDValue OffsetLo = DAG.getTargetGlobalAddress(GV, DL, PtrVT, GA->getOffset(), PPCII::MO_SECREL_LO);
-  SDValue Offset = LowerLabelRef(OffsetHi, OffsetLo, false, DAG);
-  return DAG.getNode(ISD::ADD, DL, PtrVT, TLSBlock, Offset);
+  SDValue Zero = DAG.getConstant(0, DL, PtrVT);
+  SDValue Hi = DAG.getNode(PPCISD::Hi, DL, PtrVT, OffsetHi, Zero);
+  SDValue Lo = DAG.getNode(PPCISD::Lo, DL, PtrVT, OffsetLo, Zero);
+  SDValue BaseHi = DAG.getNode(ISD::ADD, DL, PtrVT, TLSBlock, Hi);
+  return DAG.getNode(ISD::ADD, DL, PtrVT, BaseHi, Lo);
 }
 
 /// updateForAIXShLibTLSModelOpt - Helper to initialize TLS model opt settings,
@@ -4484,6 +4487,23 @@ SDValue PPCTargetLowering::LowerFormalArguments_32SVR4(
       SDValue PtrOff = DAG.getConstant(MVT(MVT::f64).getSizeInBits()/8, dl,
                                          PtrVT);
       FIN = DAG.getNode(ISD::ADD, dl, PtrOff.getValueType(), FIN, PtrOff);
+    }
+  }
+
+  if (IsWin && MF.getFunction().hasStructRetAttr()) {
+    // Windows PowerPC ABI requires functions taking an sret parameter to
+    // return the sret pointer in r3.
+    for (unsigned i = 0, e = Ins.size(); i != e; ++i) {
+      if (Ins[i].Flags.isSRet()) {
+        assert(!FuncInfo->getSRetReturnReg() &&
+               "Duplicate sret argument in function");
+        Register Reg =
+            MF.getRegInfo().createVirtualRegister(&PPC::GPRCRegClass);
+        FuncInfo->setSRetReturnReg(Reg);
+        MemOps.push_back(
+            DAG.getCopyToReg(DAG.getEntryNode(), dl, Reg, InVals[i]));
+        break;
+      }
     }
   }
 
@@ -8204,6 +8224,19 @@ PPCTargetLowering::LowerReturn(SDValue Chain, CallingConv::ID CallConv,
       Chain = DAG.getCopyToReg(Chain, dl, VA.getLocReg(), Arg, Glue);
     Glue = Chain.getValue(1);
     RetOps.push_back(DAG.getRegister(VA.getLocReg(), VA.getLocVT()));
+  }
+
+  if (Subtarget.usesWindowsCallingConvention() && RVLocs.empty()) {
+    const PPCFunctionInfo *FuncInfo =
+        DAG.getMachineFunction().getInfo<PPCFunctionInfo>();
+    if (Register SRetReg = FuncInfo->getSRetReturnReg()) {
+      SDValue Val = DAG.getCopyFromReg(Chain, dl, SRetReg,
+                                       getPointerTy(DAG.getDataLayout()));
+      Chain = DAG.getCopyToReg(Chain, dl, PPC::R3, Val, Glue);
+      Glue = Chain.getValue(1);
+      RetOps.push_back(
+          DAG.getRegister(PPC::R3, getPointerTy(DAG.getDataLayout())));
+    }
   }
 
   RetOps[0] = Chain;  // Update chain.
@@ -13611,6 +13644,10 @@ Instruction *PPCTargetLowering::emitTrailingFence(IRBuilderBase &Builder,
     if (isa<LoadInst>(Inst))
       return Builder.CreateIntrinsicWithoutFolding(Intrinsic::ppc_cfence,
                                                    {Inst->getType()}, {Inst});
+    // On pre-ISA-2.00 CPUs without lwsync (601/603/604/750), use isync after
+    // the conditional branch of an LL/SC loop to establish acquire ordering.
+    if (!Subtarget.hasLWSync() && !Subtarget.hasOnlyMSYNC())
+      return callIntrinsic(Builder, Intrinsic::ppc_isync);
     // FIXME: Can use isync for rmw operation.
     return callIntrinsic(Builder, Intrinsic::ppc_lwsync);
   }
@@ -14981,9 +15018,17 @@ PPCTargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
     Register LoReg = MI.getOperand(0).getReg();
     Register HiReg = MI.getOperand(1).getReg();
 
-    BuildMI(BB, dl, TII->get(PPC::MFSPR), HiReg).addImm(269);
-    BuildMI(BB, dl, TII->get(PPC::MFSPR), LoReg).addImm(268);
-    BuildMI(BB, dl, TII->get(PPC::MFSPR), ReadAgainReg).addImm(269);
+    // PowerPC 601 implements a Real-Time Clock (RTCU=4, RTCL=5) rather than
+    // the PowerPC Time Base (TBU=269, TBL=268). Pre-ISA-2.03 CPUs without
+    // FeatureMFTB read TB via the mftb opcode rather than mfspr 268/269.
+    bool Is601 = Subtarget.getCPUDirective() == PPC::DIR_601;
+    unsigned ReadOpc =
+        (Is601 || Subtarget.isFeatureMFTB()) ? PPC::MFSPR : PPC::MFTB;
+    unsigned UpperSPR = Is601 ? 4 : 269;
+    unsigned LowerSPR = Is601 ? 5 : 268;
+    BuildMI(BB, dl, TII->get(ReadOpc), HiReg).addImm(UpperSPR);
+    BuildMI(BB, dl, TII->get(ReadOpc), LoReg).addImm(LowerSPR);
+    BuildMI(BB, dl, TII->get(ReadOpc), ReadAgainReg).addImm(UpperSPR);
 
     Register CmpReg = RegInfo.createVirtualRegister(&PPC::CRRCRegClass);
 
@@ -15111,6 +15156,25 @@ PPCTargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
       BB = emitAtomicCmpSwapHardware(MI, BB, TII, Subtarget);
     else
       BB = emitAtomicCmpSwapSoftware(MI, BB, TII, Subtarget);
+    break;
+  }
+  case PPC::DIVW_WIN:
+  case PPC::DIVWU_WIN: {
+    unsigned DivOpc =
+        MI.getOpcode() == PPC::DIVW_WIN ? PPC::DIVW : PPC::DIVWU;
+    Register Dest = MI.getOperand(0).getReg();
+    Register LHS = MI.getOperand(1).getReg();
+    Register RHS = MI.getOperand(2).getReg();
+    DebugLoc DL = MI.getDebugLoc();
+    BuildMI(*BB, MI, DL, TII->get(DivOpc), Dest).addReg(LHS).addReg(RHS);
+    // PowerPC divw/divwu does not raise a hardware exception on divide-by-zero.
+    // On Windows PowerPC, emit twi 6, $divisor, 0 (TO=6: EQ|LLT) immediately
+    // after the division so the OS trap handler raises
+    // STATUS_INTEGER_DIVIDE_BY_ZERO.
+    BuildMI(*BB, MI, DL, TII->get(PPC::TWI))
+        .addImm(6)
+        .addReg(RHS)
+        .addImm(0);
     break;
   }
   case PPC::FADDrtz: {
@@ -19881,6 +19945,16 @@ void PPCTargetLowering::getTgtMemIntrinsic(
 EVT PPCTargetLowering::getOptimalMemOpType(
     LLVMContext &Context, const MemOp &Op,
     const AttributeList &FuncAttributes) const {
+  // 32-bit little-endian PowerPC implementations use address munging and raise
+  // alignment exceptions on unaligned multi-byte accesses.
+  if (!Subtarget.isPPC64() && Subtarget.isLittleEndian()) {
+    if (Op.isAligned(Align(4)))
+      return MVT::i32;
+    if (Op.isAligned(Align(2)))
+      return MVT::i16;
+    return MVT::i8;
+  }
+
   if (getTargetMachine().getOptLevel() != CodeGenOptLevel::None) {
     // We should use Altivec/VSX loads and stores when available. For unaligned
     // addresses, unaligned VSX loads are only fast starting with the P8.
@@ -19974,6 +20048,12 @@ bool PPCTargetLowering::allowsMisalignedMemoryAccesses(EVT VT, unsigned, Align,
                                                        MachineMemOperand::Flags,
                                                        unsigned *Fast) const {
   if (!Subtarget.getCLOpts().unaligned)
+    return false;
+
+  // 32-bit PowerPC processors (601/603/604/750) implement little-endian mode
+  // via address munging; any unaligned multi-byte access raises a hardware
+  // Alignment exception (0x00600).
+  if (!Subtarget.isPPC64() && Subtarget.isLittleEndian())
     return false;
 
   // PowerPC supports unaligned memory access for simple non-vector types.
@@ -21441,6 +21521,15 @@ PPCTargetLowering::shouldExpandAtomicCmpXchgInIR(
   unsigned Size = AI->getNewValOperand()->getType()->getPrimitiveSizeInBits();
   if (shouldInlineQuadwordAtomics() && Size == 128)
     return AtomicExpansionKind::MaskedIntrinsic;
+  // On pre-ISA-2.00 CPUs where a fence between lwarx and stwcx. clears the
+  // reservation (e.g., 601/603/604/750), lower strong cmpxchg via SelectionDAG
+  // ATOMIC_CMP_SWAP so AtomicExpandPass places release/acquire barriers
+  // outside the LL/SC reservation window.
+  if (!Subtarget.fenceKeepsReservation() && !Subtarget.hasLWSync() &&
+      !AI->isWeak() &&
+      (Size == 8 || Size == 16 || Size == 32 ||
+       (Size == 64 && Subtarget.isPPC64())))
+    return AtomicExpansionKind::None;
   return AtomicExpansionKind::LLSC;
 }
 

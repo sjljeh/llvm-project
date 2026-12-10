@@ -2541,8 +2541,10 @@ def PseudoEIEIO : PPCEmitTimePseudo<(outs), (ins), "#PPCEIEIO",
 
 def : Pat<(int_ppc_sync),   (SYNC 0)>, Requires<[HasSYNC]>;
 def : Pat<(int_ppc_iospace_sync),   (SYNC 0)>, Requires<[HasSYNC]>;
-def : Pat<(int_ppc_lwsync), (SYNC 1)>, Requires<[HasSYNC]>;
-def : Pat<(int_ppc_iospace_lwsync), (SYNC 1)>, Requires<[HasSYNC]>;
+def : Pat<(int_ppc_lwsync), (SYNC 1)>, Requires<[HasSYNC, HasLWSync]>;
+def : Pat<(int_ppc_iospace_lwsync), (SYNC 1)>, Requires<[HasSYNC, HasLWSync]>;
+def : Pat<(int_ppc_lwsync), (SYNC 0)>, Requires<[HasSYNC, NoLWSync]>;
+def : Pat<(int_ppc_iospace_lwsync), (SYNC 0)>, Requires<[HasSYNC, NoLWSync]>;
 def : Pat<(int_ppc_sync),   (MSYNC)>, Requires<[HasOnlyMSYNC]>;
 def : Pat<(int_ppc_iospace_sync),   (MSYNC)>, Requires<[HasOnlyMSYNC]>;
 def : Pat<(int_ppc_lwsync), (MSYNC)>, Requires<[HasOnlyMSYNC]>;
@@ -2957,6 +2959,7 @@ def MFSPR : XFXForm_1<31, 339, (outs gprc:$RST), (ins i32imm:$SPR),
 def MTSPR : XFXForm_1<31, 467, (outs), (ins i32imm:$SPR, gprc:$RST),
                       "mtspr $SPR, $RST", IIC_SprMTSPR>;
 
+let hasSideEffects = 1 in
 def MFTB : XFXForm_1<31, 371, (outs gprc:$RST), (ins i32imm:$SPR),
                      "mftb $RST, $SPR", IIC_SprMFTB>;
 
@@ -3186,11 +3189,30 @@ defm ADDC  : XOForm_1rc<31, 10, 0, (outs gprc:$RT), (ins gprc:$RA, gprc:$RB),
                         PPC970_DGroup_Cracked, Requires<[IsPPC32]>;
 
 defm DIVW  : XOForm_1rcr<31, 491, 0, (outs gprc:$RT), (ins gprc:$RA, gprc:$RB),
-                          "divw", "$RT, $RA, $RB", IIC_IntDivW,
-                          [(set i32:$RT, (sdiv i32:$RA, i32:$RB))]>;
+                          "divw", "$RT, $RA, $RB", IIC_IntDivW, []>;
 defm DIVWU : XOForm_1rcr<31, 459, 0, (outs gprc:$RT), (ins gprc:$RA, gprc:$RB),
-                          "divwu", "$RT, $RA, $RB", IIC_IntDivW,
-                          [(set i32:$RT, (udiv i32:$RA, i32:$RB))]>;
+                          "divwu", "$RT, $RA, $RB", IIC_IntDivW, []>;
+} // End PPC970_Unit = 1
+
+def : Pat<(sdiv i32:$RA, i32:$RB), (DIVW $RA, $RB)>, Requires<[IsNotWin32ABI]>;
+def : Pat<(udiv i32:$RA, i32:$RB), (DIVWU $RA, $RB)>, Requires<[IsNotWin32ABI]>;
+
+// On Windows NT PowerPC, integer division emits divw/divwu followed by
+// twi 6, r_divisor, 0 (TO=6) so divide-by-zero traps cleanly for SEH.
+let hasSideEffects = 1 in {
+def DIVW_WIN : PPCCustomInserterPseudo<(outs gprc:$RT),
+                                       (ins gprc:$RA, gprc:$RB),
+                                       "#DIVW_WIN",
+                                       [(set i32:$RT, (sdiv i32:$RA, i32:$RB))]>,
+               Requires<[IsWin32ABI]>;
+def DIVWU_WIN : PPCCustomInserterPseudo<(outs gprc:$RT),
+                                        (ins gprc:$RA, gprc:$RB),
+                                        "#DIVWU_WIN",
+                                        [(set i32:$RT, (udiv i32:$RA, i32:$RB))]>,
+                Requires<[IsWin32ABI]>;
+}
+
+let PPC970_Unit = 1, hasSideEffects = 0 in {  // FXU Operations (continued).
 defm DIVWE : XOForm_1rcr<31, 427, 0, (outs gprc:$RT), (ins gprc:$RA, gprc:$RB),
                          "divwe", "$RT, $RA, $RB", IIC_IntDivW,
                          [(set i32:$RT, (int_ppc_divwe gprc:$RA, gprc:$RB))]>,
@@ -3716,7 +3738,8 @@ def : Pat<(f64 (any_fpextend f32:$src)),
 // versions of Power.
 def : Pat<(atomic_fence (i64 7), (timm)), (SYNC 0)>, Requires<[HasSYNC]>;
 def : Pat<(atomic_fence (i32 7), (timm)), (SYNC 0)>, Requires<[HasSYNC]>;
-def : Pat<(atomic_fence (timm), (timm)), (SYNC 1)>, Requires<[HasSYNC]>;
+def : Pat<(atomic_fence (timm), (timm)), (SYNC 1)>, Requires<[HasSYNC, HasLWSync]>;
+def : Pat<(atomic_fence (timm), (timm)), (SYNC 0)>, Requires<[HasSYNC, NoLWSync]>;
 def : Pat<(atomic_fence (timm), (timm)), (MSYNC)>, Requires<[HasOnlyMSYNC]>;
 
 let Predicates = [HasFPU] in {

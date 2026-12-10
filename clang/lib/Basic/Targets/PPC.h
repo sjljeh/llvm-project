@@ -543,7 +543,7 @@ public:
     WindowsTargetInfo<PPC32TargetInfo>::getTargetDefines(Opts, Builder);
     StringRef PPCArch = llvm::StringSwitch<StringRef>(getCPU())
                             .Cases({"603", "603e", "603ev"}, "603")
-                            .Cases({"604", "604e"}, "604")
+                            .Cases({"604", "604e", "750", "g3"}, "604")
                             .Case("620", "620")
                             .Default("601");
     Builder.defineMacro("_M_PPC", PPCArch);
