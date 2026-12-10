@@ -83,6 +83,12 @@ static bool functionHasRealCalls(const MachineFunction &MF) {
   return false;
 }
 
+static bool hasGRCalleeSavedSpill(const MachineFrameInfo &MFI) {
+  return llvm::any_of(MFI.getCalleeSavedInfo(), [](const CalleeSavedInfo &CS) {
+    return !CS.isSpilledToReg() && IA64::GRRegClass.contains(CS.getReg());
+  });
+}
+
 static void emitSPAdjust(MachineBasicBlock &MBB,
                          MachineBasicBlock::iterator MBBI, const DebugLoc &DL,
                          const TargetInstrInfo &TII, int64_t Delta,
@@ -385,26 +391,55 @@ void IA64FrameLowering::processFunctionBeforeFrameFinalized(
   // Reserve an emergency spill slot for RegScavenger only when PEI may
   // eliminate frame indices or dynamic call-frame pseudos (creating virtual
   // registers that require post-RA scavenging). Pure leaf functions with no
-  // stack objects, no CSR spills, no dynamic allocas, no calls, no EH funclets,
-  // and no frame-index operands keep StackSize == 0 (eliding the unused
+  // local stack objects, no CSR spills, no dynamic allocas, no calls, no EH
+  // funclets, and only read-only incoming fixed stack arg FIs whose sp offset
+  // fits in signed 14-bit `adds` keep StackSize == 0 (eliding the unused
   // 16-byte stack frame and matching the IA-64 ABI where callers already
   // supply the 16-byte scratch area above sp).
   if (RS) {
     bool HasStackCSR = llvm::any_of(
         MFI.getCalleeSavedInfo(),
         [](const CalleeSavedInfo &CS) { return !CS.isSpilledToReg(); });
-    bool NeedsScavSlot = MFI.hasStackObjects() || MFI.hasVarSizedObjects() ||
+    bool HasNonFixedObjects = MFI.getObjectIndexEnd() > 0;
+    bool HasNegFixedObject = false;
+    for (int FI = MFI.getObjectIndexBegin(); FI < 0; ++FI) {
+      if (MFI.getObjectOffset(FI) < 0) {
+        HasNegFixedObject = true;
+        break;
+      }
+    }
+    bool NeedsScavSlot = HasNonFixedObjects || HasNegFixedObject ||
+                         MFI.getStackSize() > 0 || MFI.hasVarSizedObjects() ||
                          MFI.adjustsStack() || MFI.getMaxCallFrameSize() > 0 ||
                          HasStackCSR || hasFP(MF) || HasCalls ||
                          MF.hasEHFunclets();
     if (!NeedsScavSlot) {
       for (const MachineBasicBlock &MBB : MF) {
         for (const MachineInstr &MI : MBB) {
-          for (const MachineOperand &MO : MI.operands()) {
-            if (MO.isFI()) {
-              NeedsScavSlot = true;
-              break;
+          if (MI.isDebugValue() || MI.getOpcode() == TargetOpcode::LOCAL_ESCAPE)
+            continue;
+          for (unsigned OpIdx = 0, NumOps = MI.getNumOperands();
+               OpIdx < NumOps; ++OpIdx) {
+            const MachineOperand &MO = MI.getOperand(OpIdx);
+            if (!MO.isFI())
+              continue;
+            int FI = MO.getIndex();
+            if (MI.getOpcode() == IA64::PSEUDO_FI_ADDR &&
+                MFI.isFixedObjectIndex(FI) &&
+                MFI.isImmutableObjectIndex(FI)) {
+              int64_t Off = MFI.getObjectOffset(FI);
+              bool Overflow = false;
+              if (OpIdx + 1 < NumOps && MI.getOperand(OpIdx + 1).isImm()) {
+                int64_t Sum = 0;
+                Overflow =
+                    llvm::AddOverflow(Off, MI.getOperand(OpIdx + 1).getImm(), Sum);
+                Off = Sum;
+              }
+              if (!Overflow && isInt<14>(Off))
+                continue;
             }
+            NeedsScavSlot = true;
+            break;
           }
           if (NeedsScavSlot)
             break;
@@ -485,6 +520,13 @@ void IA64FrameLowering::emitPrologue(MachineFunction &MF,
   // when dynamic stack allocations require a variable-size frame (.vframe).
   if (UseVFrame) {
     BuildMI(MBB, MBBI, DL, TII.get(IA64::PSEUDO_SP_SAVE))
+        .setMIFlag(MachineInstr::FrameSetup);
+  }
+
+  // Save caller's ar.unat when body instructions (e.g. NaT-safe varargs
+  // st8.spill homing) modify ar.unat without any GR callee-saved spills.
+  if (!IsFunclet && IA64MFI->getNeedsUnatSave() && !hasGRCalleeSavedSpill(MFI)) {
+    BuildMI(MBB, MBBI, DL, TII.get(IA64::PSEUDO_UNAT_SAVE))
         .setMIFlag(MachineInstr::FrameSetup);
   }
 
@@ -595,6 +637,13 @@ void IA64FrameLowering::emitEpilogue(MachineFunction &MF,
     // r26 is a volatile scratch register never live-out at function return.
     emitSPAdjust(MBB, TermIt, DL, TII, static_cast<int64_t>(StackSize),
                  MachineInstr::FrameDestroy, IA64::R26);
+  }
+
+  // Restore caller's ar.unat if it was saved in emitPrologue (no GR CSR fill).
+  if (!IsFuncletReturn && IA64MFI->getNeedsUnatSave() &&
+      !hasGRCalleeSavedSpill(MFI)) {
+    BuildMI(MBB, TermIt, DL, TII.get(IA64::PSEUDO_UNAT_RESTORE))
+        .setMIFlag(MachineInstr::FrameDestroy);
   }
 
   // Restore return pointer b0 and ar.pfs before br.ret / CATCHRET / CLEANUPRET.
@@ -982,7 +1031,8 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
     ParentSavedLocals.push_back(SaveSpReg);
   if (SaveUnatReg) {
     ParentSavedLocals.push_back(SaveUnatReg);
-    FuncletSavedLocals.push_back(SaveUnatReg);
+    if (hasGRCalleeSavedSpill(MF.getFrameInfo()))
+      FuncletSavedLocals.push_back(SaveUnatReg);
   }
   if (SavePrReg) {
     ParentSavedLocals.push_back(SavePrReg);

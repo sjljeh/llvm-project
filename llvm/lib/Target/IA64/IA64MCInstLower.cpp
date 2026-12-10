@@ -113,6 +113,15 @@ MCOperand IA64MCInstLower::lowerSymbolOperand(const MachineInstr *MI,
   case IA64II::MO_LTOFF_TPREL:
     Spec = IA64::S_LTOFF_TPREL;
     break;
+  case IA64II::MO_LTOFF_DTPMOD:
+    Spec = IA64::S_LTOFF_DTPMOD;
+    break;
+  case IA64II::MO_LTOFF_DTPREL:
+    Spec = IA64::S_LTOFF_DTPREL;
+    break;
+  case IA64II::MO_DTPREL:
+    Spec = IA64::S_DTPREL;
+    break;
   default:
     llvm_unreachable("Unknown IA-64 target operand flag");
   }

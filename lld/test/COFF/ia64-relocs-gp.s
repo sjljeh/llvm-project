@@ -60,5 +60,5 @@ dvar:
 
 // DISASM: mov r8 = 0x2a
 // DISASM: br.ret.sptk.many b0 ;;
-// DISASM: alloc r35 = ar.pfs, 0x4, 0x4, 0x0
+// DISASM: alloc r35 = ar.pfs, 0x0, 0x4, 0x0, 0x0
 // DISASM: br.call.sptk.many b0 =

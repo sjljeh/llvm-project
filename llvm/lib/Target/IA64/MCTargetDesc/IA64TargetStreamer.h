@@ -21,6 +21,8 @@
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/Support/IA64Unwind.h"
 #include <cstdint>
+#include <string>
+#include <utility>
 
 namespace llvm {
 
@@ -51,24 +53,28 @@ public:
   // SCRA unwind region & descriptor directives.
   virtual void emitUnwindPrologue(uint32_t Mask, int32_t GrSave) {}
   virtual void emitUnwindBody() {}
-  virtual void emitUnwindSave(StringRef RegName, unsigned SaveReg) {}
-  virtual void emitUnwindSaveReg(StringRef RegName, StringRef TargetReg) {}
-  virtual void emitUnwindSaveSp(StringRef RegName, int64_t Offset) {}
-  virtual void emitUnwindSavePsp(StringRef RegName, int64_t Offset) {}
+  virtual void emitUnwindSave(StringRef RegName, unsigned SaveReg,
+                              uint64_t SlotOffset = 0) {}
+  virtual void emitUnwindSaveReg(StringRef RegName, StringRef TargetReg,
+                                 uint64_t SlotOffset = 0) {}
+  virtual void emitUnwindSaveSp(StringRef RegName, int64_t Offset,
+                                uint64_t SlotOffset = 0) {}
+  virtual void emitUnwindSavePsp(StringRef RegName, int64_t Offset,
+                                 uint64_t SlotOffset = 0) {}
   virtual void emitUnwindSaveG(unsigned Mask) {}
   virtual void emitUnwindSaveF(unsigned Mask) {}
   virtual void emitUnwindSaveB(unsigned Mask, unsigned GrSave) {}
   virtual void emitUnwindSaveGF(unsigned GMask, unsigned FMask) {}
-  virtual void emitUnwindFframe(int64_t FrameSize) {}
-  virtual void emitUnwindVframe(unsigned FrameReg) {}
-  virtual void emitUnwindVframePsp(int64_t Offset) {}
+  virtual void emitUnwindFframe(int64_t FrameSize, uint64_t SlotOffset = 0) {}
+  virtual void emitUnwindVframe(unsigned FrameReg, uint64_t SlotOffset = 0) {}
+  virtual void emitUnwindVframePsp(int64_t Offset, uint64_t SlotOffset = 0) {}
   virtual void emitUnwindSpill(int64_t Offset) {}
   virtual void emitUnwindSpillReg(StringRef RegName, StringRef TargetReg) {}
   virtual void emitUnwindSpillSp(StringRef RegName, int64_t Offset) {}
   virtual void emitUnwindSpillPsp(StringRef RegName, int64_t Offset) {}
   virtual void emitUnwindSpillMem(StringRef RegName, int64_t Offset,
                                   bool IsPspRel) {}
-  virtual void emitUnwindRestoreSp() {}
+  virtual void emitUnwindRestoreSp(uint64_t SlotOffset = 0) {}
   virtual void emitUnwindLabelState(uint32_t Label) {}
   virtual void emitUnwindCopyState(uint32_t Label) {}
   virtual void emitUnwindPersonality(MCSymbol *Personality) {}
@@ -90,6 +96,10 @@ public:
 /// Assembly text streamer for IA-64 directives and bundle pretty-printing.
 class IA64TargetAsmStreamer final : public IA64TargetStreamer {
   formatted_raw_ostream &OS;
+  SmallVector<std::pair<unsigned, std::string>, 4> DeferredSlotDirectives;
+
+  void emitSlotDirective(std::string Dir, uint64_t SlotOffset);
+  void flushDeferredSlotDirectives();
 
 public:
   IA64TargetAsmStreamer(MCStreamer &S, formatted_raw_ostream &OS);
@@ -102,24 +112,28 @@ public:
   void emitEndp(ArrayRef<MCSymbol *> Syms) override;
   void emitUnwindPrologue(uint32_t Mask, int32_t GrSave) override;
   void emitUnwindBody() override;
-  void emitUnwindSave(StringRef RegName, unsigned SaveReg) override;
-  void emitUnwindSaveReg(StringRef RegName, StringRef TargetReg) override;
-  void emitUnwindSaveSp(StringRef RegName, int64_t Offset) override;
-  void emitUnwindSavePsp(StringRef RegName, int64_t Offset) override;
+  void emitUnwindSave(StringRef RegName, unsigned SaveReg,
+                      uint64_t SlotOffset = 0) override;
+  void emitUnwindSaveReg(StringRef RegName, StringRef TargetReg,
+                         uint64_t SlotOffset = 0) override;
+  void emitUnwindSaveSp(StringRef RegName, int64_t Offset,
+                        uint64_t SlotOffset = 0) override;
+  void emitUnwindSavePsp(StringRef RegName, int64_t Offset,
+                         uint64_t SlotOffset = 0) override;
   void emitUnwindSaveG(unsigned Mask) override;
   void emitUnwindSaveF(unsigned Mask) override;
   void emitUnwindSaveB(unsigned Mask, unsigned GrSave) override;
   void emitUnwindSaveGF(unsigned GMask, unsigned FMask) override;
-  void emitUnwindFframe(int64_t FrameSize) override;
-  void emitUnwindVframe(unsigned FrameReg) override;
-  void emitUnwindVframePsp(int64_t Offset) override;
+  void emitUnwindFframe(int64_t FrameSize, uint64_t SlotOffset = 0) override;
+  void emitUnwindVframe(unsigned FrameReg, uint64_t SlotOffset = 0) override;
+  void emitUnwindVframePsp(int64_t Offset, uint64_t SlotOffset = 0) override;
   void emitUnwindSpill(int64_t Offset) override;
   void emitUnwindSpillReg(StringRef RegName, StringRef TargetReg) override;
   void emitUnwindSpillSp(StringRef RegName, int64_t Offset) override;
   void emitUnwindSpillPsp(StringRef RegName, int64_t Offset) override;
   void emitUnwindSpillMem(StringRef RegName, int64_t Offset,
                           bool IsPspRel) override;
-  void emitUnwindRestoreSp() override;
+  void emitUnwindRestoreSp(uint64_t SlotOffset = 0) override;
   void emitUnwindLabelState(uint32_t Label) override;
   void emitUnwindCopyState(uint32_t Label) override;
   void emitUnwindPersonality(MCSymbol *Personality) override;
@@ -220,24 +234,28 @@ public:
   void setUnwindFlags(uint16_t Flags) override;
   void emitUnwindPrologue(uint32_t Mask, int32_t GrSave) override;
   void emitUnwindBody() override;
-  void emitUnwindSave(StringRef RegName, unsigned SaveReg) override;
-  void emitUnwindSaveReg(StringRef RegName, StringRef TargetReg) override;
-  void emitUnwindSaveSp(StringRef RegName, int64_t Offset) override;
-  void emitUnwindSavePsp(StringRef RegName, int64_t Offset) override;
+  void emitUnwindSave(StringRef RegName, unsigned SaveReg,
+                      uint64_t SlotOffset = 0) override;
+  void emitUnwindSaveReg(StringRef RegName, StringRef TargetReg,
+                         uint64_t SlotOffset = 0) override;
+  void emitUnwindSaveSp(StringRef RegName, int64_t Offset,
+                        uint64_t SlotOffset = 0) override;
+  void emitUnwindSavePsp(StringRef RegName, int64_t Offset,
+                         uint64_t SlotOffset = 0) override;
   void emitUnwindSaveG(unsigned Mask) override;
   void emitUnwindSaveF(unsigned Mask) override;
   void emitUnwindSaveB(unsigned Mask, unsigned GrSave) override;
   void emitUnwindSaveGF(unsigned GMask, unsigned FMask) override;
-  void emitUnwindFframe(int64_t FrameSize) override;
-  void emitUnwindVframe(unsigned FrameReg) override;
-  void emitUnwindVframePsp(int64_t Offset) override;
+  void emitUnwindFframe(int64_t FrameSize, uint64_t SlotOffset = 0) override;
+  void emitUnwindVframe(unsigned FrameReg, uint64_t SlotOffset = 0) override;
+  void emitUnwindVframePsp(int64_t Offset, uint64_t SlotOffset = 0) override;
   void emitUnwindSpill(int64_t Offset) override;
   void emitUnwindSpillReg(StringRef RegName, StringRef TargetReg) override;
   void emitUnwindSpillSp(StringRef RegName, int64_t Offset) override;
   void emitUnwindSpillPsp(StringRef RegName, int64_t Offset) override;
   void emitUnwindSpillMem(StringRef RegName, int64_t Offset,
                           bool IsPspRel) override;
-  void emitUnwindRestoreSp() override;
+  void emitUnwindRestoreSp(uint64_t SlotOffset = 0) override;
   void emitUnwindLabelState(uint32_t Label) override;
   void emitUnwindCopyState(uint32_t Label) override;
   void emitUnwindPersonality(MCSymbol *Personality) override;

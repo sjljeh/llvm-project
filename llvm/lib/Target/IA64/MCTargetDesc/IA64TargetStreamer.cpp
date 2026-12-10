@@ -12,8 +12,10 @@
 //===----------------------------------------------------------------------===//
 
 #include "IA64TargetStreamer.h"
+#include "IA64InstPrinter.h"
 #include "IA64MCTargetDesc.h"
 #include "llvm/ADT/StringSwitch.h"
+#include "llvm/ADT/Twine.h"
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCInst.h"
 #include "llvm/MC/MCInstPrinter.h"
@@ -60,20 +62,49 @@ static unsigned rawBRNum(unsigned Reg) {
   return Reg & 0x7U;
 }
 
+void IA64TargetAsmStreamer::emitSlotDirective(std::string Dir,
+                                              uint64_t SlotOffset) {
+  if (SlotOffset > 0) {
+    DeferredSlotDirectives.emplace_back(static_cast<unsigned>(SlotOffset),
+                                        std::move(Dir));
+    return;
+  }
+  OS << '\t' << Dir << '\n';
+}
+
+void IA64TargetAsmStreamer::flushDeferredSlotDirectives() {
+  for (const auto &[Slot, Dir] : DeferredSlotDirectives) {
+    (void)Slot;
+    OS << '\t' << Dir << '\n';
+  }
+  DeferredSlotDirectives.clear();
+}
+
 void IA64TargetAsmStreamer::prettyPrintAsm(MCInstPrinter &InstPrinter,
                                            uint64_t Address, const MCInst &Inst,
                                            const MCSubtargetInfo &STI,
                                            raw_ostream &Out) {
+  if (!DeferredSlotDirectives.empty()) {
+    if (Inst.getOpcode() == IA64::BUNDLE) {
+      static_cast<IA64InstPrinter &>(InstPrinter)
+          .printBundle(&Inst, Address, STI, Out, DeferredSlotDirectives);
+      DeferredSlotDirectives.clear();
+      return;
+    }
+    flushDeferredSlotDirectives();
+  }
   InstPrinter.printInst(&Inst, Address, "", STI, Out);
 }
 
 void IA64TargetAsmStreamer::emitProc(ArrayRef<MCSymbol *> Syms) {
+  flushDeferredSlotDirectives();
   OS << "\t.proc ";
   printSymbolList(OS, Syms);
   OS << '\n';
 }
 
 void IA64TargetAsmStreamer::emitEndp(ArrayRef<MCSymbol *> Syms) {
+  flushDeferredSlotDirectives();
   OS << "\t.endp";
   if (!Syms.empty()) {
     OS << ' ';
@@ -83,6 +114,7 @@ void IA64TargetAsmStreamer::emitEndp(ArrayRef<MCSymbol *> Syms) {
 }
 
 void IA64TargetAsmStreamer::emitUnwindPrologue(uint32_t Mask, int32_t GrSave) {
+  flushDeferredSlotDirectives();
   OS << "\t.prologue";
   if (Mask != 0 || GrSave >= 0) {
     OS << ' ' << formatv("0x{0:x}", Mask);
@@ -92,26 +124,35 @@ void IA64TargetAsmStreamer::emitUnwindPrologue(uint32_t Mask, int32_t GrSave) {
   OS << '\n';
 }
 
-void IA64TargetAsmStreamer::emitUnwindBody() { OS << "\t.body\n"; }
+void IA64TargetAsmStreamer::emitUnwindBody() {
+  flushDeferredSlotDirectives();
+  OS << "\t.body\n";
+}
 
-void IA64TargetAsmStreamer::emitUnwindSave(StringRef RegName,
-                                           unsigned SaveReg) {
-  OS << "\t.save " << RegName << ", r" << rawGRNum(SaveReg) << '\n';
+void IA64TargetAsmStreamer::emitUnwindSave(StringRef RegName, unsigned SaveReg,
+                                           uint64_t SlotOffset) {
+  emitSlotDirective(
+      (".save " + RegName + ", r" + Twine(rawGRNum(SaveReg))).str(),
+      SlotOffset);
 }
 
 void IA64TargetAsmStreamer::emitUnwindSaveReg(StringRef RegName,
-                                              StringRef TargetReg) {
-  OS << "\t.savereg " << RegName << ", " << TargetReg << '\n';
+                                              StringRef TargetReg,
+                                              uint64_t SlotOffset) {
+  emitSlotDirective((".savereg " + RegName + ", " + TargetReg).str(),
+                    SlotOffset);
 }
 
-void IA64TargetAsmStreamer::emitUnwindSaveSp(StringRef RegName,
-                                             int64_t Offset) {
-  OS << "\t.savesp " << RegName << ", " << Offset << '\n';
+void IA64TargetAsmStreamer::emitUnwindSaveSp(StringRef RegName, int64_t Offset,
+                                             uint64_t SlotOffset) {
+  emitSlotDirective((".savesp " + RegName + ", " + Twine(Offset)).str(),
+                    SlotOffset);
 }
 
-void IA64TargetAsmStreamer::emitUnwindSavePsp(StringRef RegName,
-                                              int64_t Offset) {
-  OS << "\t.savepsp " << RegName << ", " << Offset << '\n';
+void IA64TargetAsmStreamer::emitUnwindSavePsp(StringRef RegName, int64_t Offset,
+                                              uint64_t SlotOffset) {
+  emitSlotDirective((".savepsp " + RegName + ", " + Twine(Offset)).str(),
+                    SlotOffset);
 }
 
 void IA64TargetAsmStreamer::emitUnwindSaveG(unsigned Mask) {
@@ -134,16 +175,20 @@ void IA64TargetAsmStreamer::emitUnwindSaveGF(unsigned GMask, unsigned FMask) {
      << formatv("0x{0:x}", FMask) << '\n';
 }
 
-void IA64TargetAsmStreamer::emitUnwindFframe(int64_t FrameSize) {
-  OS << "\t.fframe " << FrameSize << '\n';
+void IA64TargetAsmStreamer::emitUnwindFframe(int64_t FrameSize,
+                                             uint64_t SlotOffset) {
+  emitSlotDirective((".fframe " + Twine(FrameSize)).str(), SlotOffset);
 }
 
-void IA64TargetAsmStreamer::emitUnwindVframe(unsigned FrameReg) {
-  OS << "\t.vframe r" << rawGRNum(FrameReg) << '\n';
+void IA64TargetAsmStreamer::emitUnwindVframe(unsigned FrameReg,
+                                             uint64_t SlotOffset) {
+  emitSlotDirective((".vframe r" + Twine(rawGRNum(FrameReg))).str(),
+                    SlotOffset);
 }
 
-void IA64TargetAsmStreamer::emitUnwindVframePsp(int64_t Offset) {
-  OS << "\t.vframepsp " << Offset << '\n';
+void IA64TargetAsmStreamer::emitUnwindVframePsp(int64_t Offset,
+                                                uint64_t SlotOffset) {
+  emitSlotDirective((".vframepsp " + Twine(Offset)).str(), SlotOffset);
 }
 
 void IA64TargetAsmStreamer::emitUnwindSpill(int64_t Offset) {
@@ -171,21 +216,27 @@ void IA64TargetAsmStreamer::emitUnwindSpillMem(StringRef RegName,
      << '\n';
 }
 
-void IA64TargetAsmStreamer::emitUnwindRestoreSp() { OS << "\t.restore sp\n"; }
+void IA64TargetAsmStreamer::emitUnwindRestoreSp(uint64_t SlotOffset) {
+  emitSlotDirective(".restore sp", SlotOffset);
+}
 
 void IA64TargetAsmStreamer::emitUnwindLabelState(uint32_t Label) {
+  flushDeferredSlotDirectives();
   OS << "\t.label_state " << Label << '\n';
 }
 
 void IA64TargetAsmStreamer::emitUnwindCopyState(uint32_t Label) {
+  flushDeferredSlotDirectives();
   OS << "\t.copy_state " << Label << '\n';
 }
 
 void IA64TargetAsmStreamer::emitUnwindPersonality(MCSymbol *Personality) {
+  flushDeferredSlotDirectives();
   OS << "\t.personality " << Personality->getName() << '\n';
 }
 
 void IA64TargetAsmStreamer::emitUnwindHandlerData() {
+  flushDeferredSlotDirectives();
   OS << "\t.handlerdata\n";
 }
 
@@ -451,11 +502,12 @@ void IA64TargetObjectStreamer::emitUnwindBody() {
 }
 
 void IA64TargetObjectStreamer::emitUnwindSave(StringRef RegName,
-                                              unsigned SaveReg) {
+                                              unsigned SaveReg,
+                                              uint64_t SlotOffset) {
   if (!CurProc.Active)
     return;
   UnwindRegion &R = ensureActiveRegion(/*DefaultPrologue=*/true);
-  uint64_t T = currentRegionSlotOffset();
+  uint64_t T = currentRegionSlotOffset() + SlotOffset;
   uint8_t GR = normalizeGR(SaveReg);
 
   if (R.IsPrologue) {
@@ -520,27 +572,29 @@ void IA64TargetObjectStreamer::emitUnwindSave(StringRef RegName,
 }
 
 void IA64TargetObjectStreamer::emitUnwindSaveReg(StringRef RegName,
-                                                 StringRef TargetReg) {
+                                                 StringRef TargetReg,
+                                                 uint64_t SlotOffset) {
   if (!CurProc.Active)
     return;
   UnwindRegion &R = ensureActiveRegion(/*DefaultPrologue=*/true);
-  uint64_t T = currentRegionSlotOffset();
+  uint64_t T = currentRegionSlotOffset() + SlotOffset;
   uint8_t DstAB = 0, DstReg = 0;
   if (!parseRegSpec(TargetReg, DstAB, DstReg))
     return;
   if (DstAB == 0 && R.IsPrologue) {
-    emitUnwindSave(RegName, DstReg);
+    emitUnwindSave(RegName, DstReg, SlotOffset);
     return;
   }
   emitValidatedX2(R, RegName, DstAB, DstReg, T);
 }
 
 void IA64TargetObjectStreamer::emitUnwindSaveSp(StringRef RegName,
-                                                int64_t Offset) {
+                                                int64_t Offset,
+                                                uint64_t SlotOffset) {
   if (!CurProc.Active)
     return;
   UnwindRegion &R = ensureActiveRegion(/*DefaultPrologue=*/true);
-  uint64_t T = currentRegionSlotOffset();
+  uint64_t T = currentRegionSlotOffset() + SlotOffset;
   uint64_t SpOff = encodeSpoff(Offset);
   StringRef Key = RegName.starts_with("@") ? RegName.drop_front(1) : RegName;
 
@@ -605,11 +659,12 @@ void IA64TargetObjectStreamer::emitUnwindSaveSp(StringRef RegName,
 }
 
 void IA64TargetObjectStreamer::emitUnwindSavePsp(StringRef RegName,
-                                                 int64_t Offset) {
+                                                 int64_t Offset,
+                                                 uint64_t SlotOffset) {
   if (!CurProc.Active)
     return;
   UnwindRegion &R = ensureActiveRegion(/*DefaultPrologue=*/true);
-  uint64_t T = currentRegionSlotOffset();
+  uint64_t T = currentRegionSlotOffset() + SlotOffset;
   uint64_t PspOff = encodePspoff(Offset);
   StringRef Key = RegName.starts_with("@") ? RegName.drop_front(1) : RegName;
 
@@ -708,11 +763,12 @@ void IA64TargetObjectStreamer::emitUnwindSaveGF(unsigned GMask,
   R.Body.emitFrgrMem(static_cast<uint8_t>(GMask & 0x0FU), FMask & 0xFFFFFU);
 }
 
-void IA64TargetObjectStreamer::emitUnwindFframe(int64_t FrameSize) {
+void IA64TargetObjectStreamer::emitUnwindFframe(int64_t FrameSize,
+                                                uint64_t SlotOffset) {
   if (!CurProc.Active)
     return;
   UnwindRegion &R = ensureActiveRegion(/*DefaultPrologue=*/true);
-  uint64_t T = currentRegionSlotOffset();
+  uint64_t T = currentRegionSlotOffset() + SlotOffset;
   CurProc.HasFixedFrame = true;
   CurProc.FixedFrameSize = FrameSize;
   uint64_t SizeIn16B = FrameSize > 0 ? static_cast<uint64_t>(FrameSize) / 16ULL
@@ -720,20 +776,22 @@ void IA64TargetObjectStreamer::emitUnwindFframe(int64_t FrameSize) {
   R.Body.emitMemStackF(T, SizeIn16B);
 }
 
-void IA64TargetObjectStreamer::emitUnwindVframe(unsigned FrameReg) {
+void IA64TargetObjectStreamer::emitUnwindVframe(unsigned FrameReg,
+                                                uint64_t SlotOffset) {
   if (!CurProc.Active)
     return;
   UnwindRegion &R = ensureActiveRegion(/*DefaultPrologue=*/true);
-  uint64_t T = currentRegionSlotOffset();
+  uint64_t T = currentRegionSlotOffset() + SlotOffset;
   R.Body.emitMemStackV(T);
   R.Body.emitPspGR(normalizeGR(FrameReg));
 }
 
-void IA64TargetObjectStreamer::emitUnwindVframePsp(int64_t Offset) {
+void IA64TargetObjectStreamer::emitUnwindVframePsp(int64_t Offset,
+                                                   uint64_t SlotOffset) {
   if (!CurProc.Active)
     return;
   UnwindRegion &R = ensureActiveRegion(/*DefaultPrologue=*/true);
-  uint64_t T = currentRegionSlotOffset();
+  uint64_t T = currentRegionSlotOffset() + SlotOffset;
   R.Body.emitMemStackV(T);
   R.Body.emitPspPsprel(encodePspoff(Offset));
 }
@@ -787,11 +845,11 @@ void IA64TargetObjectStreamer::emitUnwindSpillMem(StringRef RegName,
     emitUnwindSpillSp(RegName, Offset);
 }
 
-void IA64TargetObjectStreamer::emitUnwindRestoreSp() {
+void IA64TargetObjectStreamer::emitUnwindRestoreSp(uint64_t SlotOffset) {
   if (!CurProc.Active)
     return;
   UnwindRegion &R = ensureActiveRegion(/*DefaultPrologue=*/false);
-  R.RestoreSpSlots.push_back(CurProc.CurrentSlot);
+  R.RestoreSpSlots.push_back(CurProc.CurrentSlot + SlotOffset);
 }
 
 void IA64TargetObjectStreamer::emitUnwindLabelState(uint32_t Label) {

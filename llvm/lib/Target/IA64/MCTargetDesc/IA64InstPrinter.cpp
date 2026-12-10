@@ -64,9 +64,39 @@ void IA64InstPrinter::printRegName(raw_ostream &OS, MCRegister Reg) {
   markup(OS, Markup::Register) << getRegisterName(Reg);
 }
 
+void IA64InstPrinter::printAllocInst(const MCInst *MI, raw_ostream &OS) {
+  int64_t Sof = MI->getOperand(1).getImm();
+  int64_t Sol = MI->getOperand(2).getImm();
+  int64_t Sor = MI->getOperand(3).getImm();
+  int64_t Out = Sof - Sol;
+  int64_t Rot = Sor * 8;
+  OS << "\talloc ";
+  printRegName(OS, MI->getOperand(0).getReg());
+  OS << " = ar.pfs, ";
+  markup(OS, Markup::Immediate) << formatImm(0);
+  OS << ", ";
+  markup(OS, Markup::Immediate) << formatImm(Sol);
+  OS << ", ";
+  markup(OS, Markup::Immediate) << formatImm(Out);
+  OS << ", ";
+  markup(OS, Markup::Immediate) << formatImm(Rot);
+}
+
 void IA64InstPrinter::printSingleInst(const MCInst *MI, uint64_t Address,
                                       const MCSubtargetInfo &STI,
                                       raw_ostream &OS) {
+  // Emit canonical 4-immediate IAS/GAS syntax (`alloc r1 = ar.pfs, i, l, o, r`)
+  // from the 3-field hardware encoding `(sof, sol, sor)` with i=0, l=sol,
+  // o=sof-sol, r=sor*8.
+  if (MI->getOpcode() == IA64::ALLOC && MI->getNumOperands() >= 4 &&
+      MI->getOperand(0).isReg() && MI->getOperand(1).isImm() &&
+      MI->getOperand(2).isImm() && MI->getOperand(3).isImm() &&
+      MI->getOperand(2).getImm() >= 0 && MI->getOperand(3).getImm() >= 0 &&
+      MI->getOperand(1).getImm() >= MI->getOperand(2).getImm()) {
+    printAllocInst(MI, OS);
+    return;
+  }
+
   const MCInstrDesc &Desc = MII.get(MI->getOpcode());
   MCRegister PredReg;
   if (IA64::isPredicated(Desc.TSFlags) && MI->getNumOperands() > 0) {
@@ -89,8 +119,10 @@ void IA64InstPrinter::printSingleInst(const MCInst *MI, uint64_t Address,
     printInstruction(MI, Address, OS);
 }
 
-void IA64InstPrinter::printBundle(const MCInst *MI, uint64_t Address,
-                                  const MCSubtargetInfo &STI, raw_ostream &OS) {
+void IA64InstPrinter::printBundle(
+    const MCInst *MI, uint64_t Address, const MCSubtargetInfo &STI,
+    raw_ostream &OS,
+    ArrayRef<std::pair<unsigned, std::string>> SlotDirectives) {
   assert(MI->getOpcode() == IA64::BUNDLE && "expected IA64::BUNDLE");
   uint8_t Template = 0x09;
   if (MI->getNumOperands() > 0 && MI->getOperand(0).isImm())
@@ -105,6 +137,11 @@ void IA64InstPrinter::printBundle(const MCInst *MI, uint64_t Address,
     if (!Op.isInst() || !Op.getInst())
       continue;
 
+    for (const auto &[Slot, Dir] : SlotDirectives) {
+      if (Slot == Idx)
+        OS << "\t  " << Dir << '\n';
+    }
+
     SmallString<128> SubBuf;
     raw_svector_ostream SubOS(SubBuf);
     printSingleInst(Op.getInst(), Address, STI, SubOS);
@@ -114,6 +151,11 @@ void IA64InstPrinter::printBundle(const MCInst *MI, uint64_t Address,
     if (TI.MidStopSlot == static_cast<int8_t>(Idx) || (IsLast && TI.EndStop))
       OS << " ;;";
     OS << '\n';
+  }
+
+  for (const auto &[Slot, Dir] : SlotDirectives) {
+    if (Slot >= NumSubs)
+      OS << "\t  " << Dir << '\n';
   }
 
   OS << "\t}";

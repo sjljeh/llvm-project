@@ -124,7 +124,7 @@ class IA64AsmPrinter : public AsmPrinter {
     return {};
   }
 
-  void emitCSRSpillUnwind(PendingCSRSpill &Entry) {
+  void emitCSRSpillUnwind(PendingCSRSpill &Entry, uint64_t SlotOffset = 0) {
     if (Entry.Emitted)
       return;
     Entry.Emitted = true;
@@ -132,7 +132,8 @@ class IA64AsmPrinter : public AsmPrinter {
       return;
     std::string RegName = formatCSRUnwindRegName(Entry.Reg);
     if (!RegName.empty())
-      getTargetStreamer().emitUnwindSavePsp(RegName, Entry.PspOffset);
+      getTargetStreamer().emitUnwindSavePsp(RegName, Entry.PspOffset,
+                                            SlotOffset);
   }
 
   IA64TargetStreamer &getTargetStreamer() const {
@@ -183,44 +184,46 @@ class IA64AsmPrinter : public AsmPrinter {
   }
 
   void inspectPrologueSubInst(const MachineInstr &Sub,
-                              const IA64MachineFunctionInfo &IA64MFI) {
+                              const IA64MachineFunctionInfo &IA64MFI,
+                              unsigned SubIdx) {
     IA64TargetStreamer &TS = getTargetStreamer();
     unsigned Opc = Sub.getOpcode();
 
     if (PendingPfsSave && Opc == IA64::ALLOC) {
-      TS.emitUnwindSave("ar.pfs", IA64MFI.getSavePfsReg());
+      TS.emitUnwindSave("ar.pfs", IA64MFI.getSavePfsReg(), SubIdx);
       PendingPfsSave = false;
     } else if (PendingRpSave && Opc == IA64::MOV_FROM_BR &&
                Sub.getNumOperands() >= 2 && Sub.getOperand(0).isReg() &&
                Sub.getOperand(0).getReg() == IA64MFI.getSaveRpReg()) {
-      TS.emitUnwindSave("rp", IA64MFI.getSaveRpReg());
+      TS.emitUnwindSave("rp", IA64MFI.getSaveRpReg(), SubIdx);
       PendingRpSave = false;
     } else if (PendingUnatSave && Opc == IA64::MOV_FROM_AR_M &&
                Sub.getNumOperands() >= 2 && Sub.getOperand(0).isReg() &&
                Sub.getOperand(0).getReg() == IA64MFI.getSaveUnatReg()) {
-      TS.emitUnwindSave("ar.unat", IA64MFI.getSaveUnatReg());
+      TS.emitUnwindSave("ar.unat", IA64MFI.getSaveUnatReg(), SubIdx);
       PendingUnatSave = false;
     } else if (PendingPrSave && Opc == IA64::MOV_FROM_PR &&
                Sub.getNumOperands() >= 1 && Sub.getOperand(0).isReg() &&
                Sub.getOperand(0).getReg() == IA64MFI.getSavePrReg()) {
-      TS.emitUnwindSave("pr", IA64MFI.getSavePrReg());
+      TS.emitUnwindSave("pr", IA64MFI.getSavePrReg(), SubIdx);
       PendingPrSave = false;
     } else if (PendingVframe && Opc == IA64::ADDS &&
                Sub.getNumOperands() >= 3 && Sub.getOperand(0).isReg() &&
                Sub.getOperand(0).getReg() == IA64MFI.getSaveSpReg()) {
-      TS.emitUnwindVframe(IA64MFI.getSaveSpReg());
+      TS.emitUnwindVframe(IA64MFI.getSaveSpReg(), SubIdx);
       PendingVframe = false;
     } else if (PendingFframe && (Opc == IA64::ADDS || Opc == IA64::ADD) &&
                Sub.getNumOperands() >= 1 && Sub.getOperand(0).isReg() &&
                Sub.getOperand(0).getReg() == IA64::R12) {
-      TS.emitUnwindFframe(static_cast<int64_t>(IA64MFI.getFixedFrameSize()));
+      TS.emitUnwindFframe(static_cast<int64_t>(IA64MFI.getFixedFrameSize()),
+                          SubIdx);
       PendingFframe = false;
     } else if ((Opc == IA64::ST8_SPILL || Opc == IA64::STF_SPILL) &&
                Sub.getNumOperands() >= 2 && Sub.getOperand(1).isReg()) {
       MCRegister SpilledReg = Sub.getOperand(1).getReg().asMCReg();
       for (PendingCSRSpill &Entry : PendingCSRSpills) {
         if (!Entry.Emitted && Entry.Reg == SpilledReg) {
-          emitCSRSpillUnwind(Entry);
+          emitCSRSpillUnwind(Entry, SubIdx);
           break;
         }
       }
@@ -263,16 +266,23 @@ class IA64AsmPrinter : public AsmPrinter {
     RemainingFrameSetupBundles = 0;
     RemainingEpilogueRestores = 0;
 
+    const MachineFrameInfo &MFI = MF->getFrameInfo();
+    bool HasGRSpill = llvm::any_of(
+        MFI.getCalleeSavedInfo(), [](const CalleeSavedInfo &CS) {
+          return !CS.isSpilledToReg() &&
+                 IA64::GRRegClass.contains(CS.getReg());
+        });
+
     PendingPfsSave =
         IA64MFI.getUsesAlloc() && IA64MFI.getSavePfsReg().isValid();
     PendingRpSave = IA64MFI.getSaveRpReg().isValid();
-    PendingUnatSave = IA64MFI.getSaveUnatReg().isValid();
+    PendingUnatSave =
+        IA64MFI.getSaveUnatReg().isValid() && (!IsFunclet || HasGRSpill);
     PendingPrSave = IA64MFI.getSavePrReg().isValid();
     PendingVframe = !IsFunclet && HasFP && IA64MFI.getSaveSpReg().isValid();
     PendingFframe = !PendingVframe && IA64MFI.getFixedFrameSize() > 0;
 
     PendingCSRSpills.clear();
-    const MachineFrameInfo &MFI = MF->getFrameInfo();
     for (const CalleeSavedInfo &CS : MFI.getCalleeSavedInfo()) {
       if (CS.isSpilledToReg())
         continue;
@@ -436,12 +446,11 @@ public:
       if (CurrentCodeSym != CurrentFnSym)
         emitLinkage(&MF->getFunction(), CurrentCodeSym);
 
-      // When Windows WinEH is active on COFF object output,
-      // WinException::beginFunction() opens the procedure via
-      // emitWinCFIStartProc(CurrentCodeSym) -> TS.emitProc(). On assembly text
-      // output (-S), MCAsmStreamer does not forward emitWinCFIStartProc to
-      // IA64TargetStreamer, so emit .proc directly there as well.
-      if (!MF->usesWindowsUnwindInfo() || OutStreamer->hasRawTextSupport())
+      // When Windows WinEH is active, WinException::beginFunction() opens the
+      // procedure via emitWinCFIStartProc(CurrentCodeSym), which emits `.proc`
+      // on both COFF object output (IA64WinCOFFStreamer) and textual assembly
+      // output (MCAsmStreamer). Only emit `.proc` directly when WinEH is off.
+      if (!MF->usesWindowsUnwindInfo())
         TS.emitProc({CurrentCodeSym});
       CurrentCodeSym->redefineIfPossible();
       OutStreamer->emitLabel(CurrentCodeSym);
@@ -491,11 +500,11 @@ public:
     if (!EmittedUnwindBody)
       closePrologueAndOpenBody(IA64MFI);
 
-    // When Windows WinEH is active on COFF object output,
-    // WinException::endFunction() closes the procedure via emitWinCFIEndProc()
-    // -> TS.emitEndp(). Emit .endp directly when WinEH is disabled or emitting
-    // textual assembly (-S).
-    if (!MF->usesWindowsUnwindInfo() || OutStreamer->hasRawTextSupport())
+    // When Windows WinEH is active, WinException::endFunction() emits any
+    // `.handlerdata` and closes the procedure via emitWinCFIEndProc() on both
+    // COFF object output and textual assembly (-S). Only emit `.endp` directly
+    // when WinEH is inactive (ELF or -exception-model=none).
+    if (!MF->usesWindowsUnwindInfo())
       TS.emitEndp({CurrentCodeSym ? CurrentCodeSym : CurrentFnSym});
     CurrentCodeSym = nullptr;
     InFunclet = false;
@@ -517,13 +526,18 @@ public:
         closePrologueAndOpenBody(IA64MFI);
       } else if (MI->isBundle()) {
         const MachineBasicBlock *MBB = MI->getParent();
+        unsigned SubIdx = 0;
         for (auto MII = std::next(MI->getIterator()), MIE = MBB->instr_end();
              MII != MIE && MII->isInsideBundle(); ++MII) {
+          if (MII->isDebugInstr() || MII->isMetaInstruction() ||
+              MII->getOpcode() == IA64::STOP)
+            continue;
           if (MII->getFlag(MachineInstr::FrameSetup))
-            inspectPrologueSubInst(*MII, IA64MFI);
+            inspectPrologueSubInst(*MII, IA64MFI, SubIdx);
+          ++SubIdx;
         }
       } else {
-        inspectPrologueSubInst(*MI, IA64MFI);
+        inspectPrologueSubInst(*MI, IA64MFI, /*SubIdx=*/0);
       }
     }
 
@@ -531,21 +545,28 @@ public:
     // `.restore sp` so SCRA B2/B3 epilogue descriptors record exact unwind time.
     if (EmittedUnwindBody && MI->getFlag(MachineInstr::FrameDestroy)) {
       bool EmittedRestore = false;
+      unsigned RestoreSlotIdx = 0;
       if (MI->isBundle()) {
         const MachineBasicBlock *MBB = MI->getParent();
+        unsigned SubIdx = 0;
         for (auto MII = std::next(MI->getIterator()), MIE = MBB->instr_end();
              MII != MIE && MII->isInsideBundle(); ++MII) {
+          if (MII->isDebugInstr() || MII->isMetaInstruction() ||
+              MII->getOpcode() == IA64::STOP)
+            continue;
           if (isEpilogueSpRestoreSubInst(*MII, IA64MFI, HasFP, InFunclet)) {
             EmittedRestore = true;
+            RestoreSlotIdx = SubIdx;
             break;
           }
+          ++SubIdx;
         }
       } else {
         EmittedRestore =
             isEpilogueSpRestoreSubInst(*MI, IA64MFI, HasFP, InFunclet);
       }
       if (EmittedRestore) {
-        TS.emitUnwindRestoreSp();
+        TS.emitUnwindRestoreSp(RestoreSlotIdx);
         if (RemainingEpilogueRestores > 0)
           --RemainingEpilogueRestores;
         if (MultiEpilogue)

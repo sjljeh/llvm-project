@@ -98,14 +98,18 @@ static bool runIA64StopBitPass(MachineFunction &MF) {
       IA64MCInstLower::lowerToTempMCInst(MI, TmpMC);
 
       const uint64_t TS = MI.getDesc().TSFlags;
+      const bool IsMemFence =
+          (MI.getOpcode() == IA64::MF || MI.getOpcode() == IA64::MF_A);
       SmallVector<std::string, 2> Diags;
       bool UsedMutex = false;
       bool NeedsStopBefore =
           Checker.checkInstruction(TmpMC, *TII, Diags, &UsedMutex);
 
+      // Isolate mf / mf.a in their own instruction group so no preceding or
+      // following memory operation co-issues with the memory fence.
       if (Checker.hasInstructionsInGroup() &&
           (IA64::isPlaceFirst(TS) ||
-           (TS & IA64::TSFlagsPlaceStopBefore) != 0 ||
+           (TS & IA64::TSFlagsPlaceStopBefore) != 0 || IsMemFence ||
            Checker.requiresStopAfterPrev())) {
         NeedsStopBefore = true;
       }
@@ -128,7 +132,7 @@ static bool runIA64StopBitPass(MachineFunction &MF) {
 
       const bool NeedsStopAfter =
           IA64::isPlaceLast(TS) || (TS & IA64::TSFlagsPlaceStopAfter) != 0 ||
-          MI.isBranch() || MI.isCall() || MI.isReturn();
+          IsMemFence || MI.isBranch() || MI.isCall() || MI.isReturn();
 
       if (MI.isTerminator()) {
         SawTerminator = true;

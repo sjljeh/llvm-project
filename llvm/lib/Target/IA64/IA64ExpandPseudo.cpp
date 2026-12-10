@@ -28,6 +28,7 @@
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MathExtras.h"
+#include "llvm/Target/TargetMachine.h"
 #include <array>
 #include <cassert>
 
@@ -174,10 +175,17 @@ static void expandLoadSymbolAddr(MachineBasicBlock &MBB, MachineInstr &MI,
     Addl.addReg(IA64::R1).addReg(IA64::P0).setMIFlags(MIFlags);
     return;
   }
-  if (Flags == IA64II::MO_SECREL || Flags == IA64II::MO_TPREL) {
-    auto Addl = BuildMI(MBB, MI, DL, TII.get(IA64::ADDL), DstReg);
-    addSymOperandWithFlags(Addl, SymOp, Flags);
-    Addl.addReg(IA64::R0).addReg(IA64::P0).setMIFlags(MIFlags);
+  if (Flags == IA64II::MO_SECREL || Flags == IA64II::MO_TPREL ||
+      Flags == IA64II::MO_DTPREL) {
+    if (MBB.getParent()->getTarget().getCodeModel() == CodeModel::Large) {
+      auto Movl = BuildMI(MBB, MI, DL, TII.get(IA64::MOVL), DstReg);
+      addSymOperandWithFlags(Movl, SymOp, Flags);
+      Movl.addReg(IA64::P0).setMIFlags(MIFlags);
+    } else {
+      auto Addl = BuildMI(MBB, MI, DL, TII.get(IA64::ADDL), DstReg);
+      addSymOperandWithFlags(Addl, SymOp, Flags);
+      Addl.addReg(IA64::R0).addReg(IA64::P0).setMIFlags(MIFlags);
+    }
     return;
   }
 
@@ -195,7 +203,8 @@ static void expandLoadSymbolAddr(MachineBasicBlock &MBB, MachineInstr &MI,
     return;
   }
 
-  // Windows COFF @ltoff(sym) / __imp_sym or ELF @ltoff(@tprel(sym)) + ld8.
+  // Windows COFF @ltoff(sym) / __imp_sym or ELF @ltoff(@tprel(sym)) /
+  // @ltoff(@dtpmod(sym)) / @ltoff(@dtprel(sym)) + ld8.
   unsigned char AddlFlags = (Flags == IA64II::MO_NO_FLAG)
                                 ? static_cast<unsigned char>(IA64II::MO_LTOFF)
                                 : Flags;
