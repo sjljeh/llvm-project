@@ -600,6 +600,9 @@ void MipsSEFrameLowering::emitPrologue(MachineFunction &MF,
     }
   }
   MipsFI->setWinPrologueSaveAreaSize(WinSaveArea);
+  if (WinSaveArea && MipsFI->getWinEHFrameAddrFI() != INT_MAX)
+    MFI.setObjectOffset(MipsFI->getWinEHFrameAddrFI(),
+                        -static_cast<int64_t>(WinSaveArea));
   if (IsSEHParent)
     MF.getWinEHFuncInfo()->SEHSetFrameOffset = static_cast<int>(WinSaveArea);
 
@@ -1181,7 +1184,10 @@ void MipsSEFrameLowering::emitEpilogue(MachineFunction &MF,
     std::advance(I, -int(getNumCSRInstrs(STI, MFI.getCalleeSavedInfo())));
 
     // Insert instruction "move $sp, $fp" at this location.
-    BuildMI(MBB, I, DL, TII.get(MOVE), SP).addReg(FP).addReg(ZERO);
+    BuildMI(MBB, I, DL, TII.get(MOVE), SP)
+        .addReg(FP)
+        .addReg(ZERO)
+        .setMIFlag(MachineInstr::FrameDestroy);
   }
 
   if (MipsFI->callsEhReturn()) {
@@ -1244,10 +1250,12 @@ void MipsSEFrameLowering::emitEpilogue(MachineFunction &MF,
       }
       BuildMI(MBB, MBBI, DL, TII.get(Mips::LW), FP)
           .addReg(FPBase, RegState::Kill)
-          .addImm(FPOff);
+          .addImm(FPOff)
+          .setMIFlag(MachineInstr::FrameDestroy);
       BuildMI(MBB, MBBI, DL, TII.get(Mips::ADDu), SP)
           .addReg(SP)
-          .addReg(Size, RegState::Kill);
+          .addReg(Size, RegState::Kill)
+          .setMIFlag(MachineInstr::FrameDestroy);
       return;
     }
   }
@@ -1259,7 +1267,15 @@ void MipsSEFrameLowering::emitEpilogue(MachineFunction &MF,
     return;
 
   // Adjust stack.
+  MachineBasicBlock::iterator BeforeAdj =
+      (MBBI == MBB.begin()) ? MBB.end() : std::prev(MBBI);
   TII.adjustStackPtr(SP, StackSize, MBB, MBBI);
+  if (STI.getTargetTriple().isOSWindows()) {
+    MachineBasicBlock::iterator AdjIt =
+        (BeforeAdj == MBB.end()) ? MBB.begin() : std::next(BeforeAdj);
+    for (; AdjIt != MBBI; ++AdjIt)
+      AdjIt->setFlag(MachineInstr::FrameDestroy);
+  }
 }
 
 void MipsSEFrameLowering::emitInterruptEpilogueStub(
