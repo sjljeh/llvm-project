@@ -55,7 +55,8 @@ MipsSubtarget::MipsSubtarget(const Triple &TT, StringRef CPU, StringRef FS,
       IsSingleFloat(false), IsFPXX(false), NoABICalls(false), Abs2008(false),
       IsFP64bit(false), UseOddSPReg(true), IsNaN2008bit(false),
       IsGP64bit(false), HasVFPU(false), HasCnMips(false), HasCnMipsP(false),
-      IsR5900(false), FixR5900(false), HasMips3_32(false), HasMips3_32r2(false),
+      IsR5900(false), FixR5900(false), FixR10000(false), HasMips3_32(false),
+      HasMips3_32r2(false),
       HasMips4_32(false), HasMips4_32r2(false), HasMips5_32r2(false),
       InMips16Mode(false), InMips16HardFloat(CLOpts.mips16_hard_float),
       InMicroMipsMode(false), HasDSP(false), HasDSPR2(false), HasDSPR3(false),
@@ -147,7 +148,9 @@ MipsSubtarget::MipsSubtarget(const Triple &TT, StringRef CPU, StringRef FS,
 
   // Set UseSmallSection.
   UseSmallSection = CLOpts.mgpopt;
-  if (!NoABICalls && CLOpts.mgpopt) {
+  if (isTargetCOFF() && CLOpts.mgpopt) {
+    UseSmallSection = false;
+  } else if (!NoABICalls && CLOpts.mgpopt) {
     errs() << "warning: cannot use small-data accesses for '-mabicalls'"
            << "\n";
     UseSmallSection = false;
@@ -247,6 +250,33 @@ MipsSubtarget::initializeSubtargetDependencies(StringRef CPU, StringRef FS,
   // Parse features string.
   ParseSubtargetFeatures(CPUName, /*TuneCPU*/ CPUName, FS);
   MIPS_MC::setDefaultFP64(*this, FS);
+
+  // Check whether fp64 was explicitly requested or disabled in FS.
+  bool ExplicitFP64 = false;
+  bool ExplicitNoFP64 = false;
+  for (StringRef Feature : llvm::split(FS, ',')) {
+    if (Feature == "+fp64") {
+      ExplicitFP64 = true;
+      ExplicitNoFP64 = false;
+    } else if (Feature == "-fp64") {
+      ExplicitFP64 = false;
+      ExplicitNoFP64 = true;
+    }
+  }
+
+  // N32 and N64 ABIs on MIPS III+ require 64-bit FPRs even when the triple
+  // arch is 32-bit (e.g. mipsel with -target-abi=n64).
+  if ((isABI_N32() || isABI_N64()) && hasMips3() && !ExplicitNoFP64 &&
+      !hasFeature(Mips::FeatureFP64Bit))
+    ToggleFeature(Mips::FeatureFP64Bit);
+
+  // Before MIPS32r2, O32 has no mthc1/mfhc1 to reach the upper half of a
+  // 64-bit FPR, so default to 32-bit FPRs unless +fp64 was requested. Keep
+  // MCSubtargetInfo FeatureBits in sync with IsFP64bit.
+  if (isABI_O32() && hasFeature(Mips::FeatureFP64Bit) && !hasMips32r2() &&
+      !ExplicitFP64)
+    ToggleFeature(Mips::FeatureFP64Bit);
+
   IsFP64bit = hasFeature(Mips::FeatureFP64Bit);
   if (hasMips32r6() && !IsFP64bit)
     report_fatal_error(StringRef(hasMips64r6() ? "MIPS64r6" : "MIPS32r6") +
@@ -256,23 +286,6 @@ MipsSubtarget::initializeSubtargetDependencies(StringRef CPU, StringRef FS,
   // O32 uses 32-bit GPRs even when the selected CPU supports a 64-bit ISA.
   if (isABI_O32())
     IsGP64bit = false;
-
-  // MIPS III and later imply 64-bit FPRs, which N32 and N64 require. Before
-  // MIPS32r2, O32 has no mthc1/mfhc1 to reach the upper half of a 64-bit FPR,
-  // so default to 32-bit FPRs there as GCC does, unless 64-bit FPRs were
-  // requested explicitly.
-  if (isABI_O32() && IsFP64bit && !hasMips32r2()) {
-    SubtargetFeatures Features(FS);
-    bool ExplicitFP64 = false;
-    for (const std::string &Feature : Features.getFeatures()) {
-      if (Feature == "+fp64")
-        ExplicitFP64 = true;
-      else if (Feature == "-fp64")
-        ExplicitFP64 = false;
-    }
-    if (!ExplicitFP64)
-      IsFP64bit = false;
-  }
 
   // Before MIPS32, single-precision arithmetic can only use the even FPRs
   // when the FPRs are 32 bits wide. The odd FPRs only hold the upper half of

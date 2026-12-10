@@ -77,7 +77,18 @@ class MipsSubtarget : public MipsGenSubtargetInfo {
     Mips64r6
   };
 
-  enum class CPU { Others, P5600, I6400, I6500 };
+  enum class CPU {
+    Others,
+    R3000,
+    R4000,
+    R4200,
+    R4400,
+    R4600,
+    R10000,
+    P5600,
+    I6400,
+    I6500
+  };
 
   // Used to avoid printing dsp warnings multiple times.
   static bool DspWarningPrinted;
@@ -153,6 +164,9 @@ class MipsSubtarget : public MipsGenSubtargetInfo {
 
   // FixR5900 - Enable R5900 short loop erratum fix.
   bool FixR5900;
+
+  // FixR10000 - Enable R10000 LL/SC speculative retry erratum fix.
+  bool FixR10000;
 
   // UseSmallSection - Small section is used.
   bool UseSmallSection;
@@ -322,6 +336,7 @@ public:
   bool hasCnMipsP() const { return HasCnMipsP; }
   bool isR5900() const { return IsR5900; }
   bool fixR5900() const { return FixR5900; }
+  bool fixR10000() const { return FixR10000; }
 
   bool isLittle() const { return IsLittle; }
   bool isABICalls() const { return !NoABICalls; }

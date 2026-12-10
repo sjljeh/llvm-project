@@ -283,8 +283,10 @@ void mips::getMIPSTargetFeatures(const Driver &D, const llvm::Triple &Triple,
 
   Arg *ABICallsArg =
       Args.getLastArg(options::OPT_mabicalls, options::OPT_mno_abicalls);
-  UseAbiCalls =
-      !ABICallsArg || ABICallsArg->getOption().matches(options::OPT_mabicalls);
+  if (ABICallsArg)
+    UseAbiCalls = ABICallsArg->getOption().matches(options::OPT_mabicalls);
+  else
+    UseAbiCalls = !Triple.isOSWindows() && !Triple.isOSBinFormatCOFF();
 
   if (IsN64 && NonPIC && (!ABICallsArg || UseAbiCalls)) {
     D.Diag(diag::warn_drv_unsupported_pic_with_mabicalls)
@@ -517,6 +519,10 @@ bool mips::isNaN2008(const Driver &D, const ArgList &Args,
 bool mips::isFPXXDefault(const llvm::Triple &Triple, StringRef CPUName,
                          StringRef ABIName, mips::FloatABI FloatABI) {
   if (ABIName != "32")
+    return false;
+
+  // Windows MIPS targets use the FR=0 FP32 ABI rather than ELF FPXX.
+  if (Triple.isOSWindows() || Triple.isOSBinFormatCOFF())
     return false;
 
   // FPXX shouldn't be used if either -msoft-float or -mfloat-abi=soft is

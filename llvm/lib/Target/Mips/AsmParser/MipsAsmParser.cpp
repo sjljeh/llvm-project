@@ -21,6 +21,7 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/ADT/Twine.h"
+#include "llvm/BinaryFormat/COFF.h"
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/MC/MCAssembler.h"
 #include "llvm/MC/MCContext.h"
@@ -36,6 +37,7 @@
 #include "llvm/MC/MCParser/MCParsedAsmOperand.h"
 #include "llvm/MC/MCParser/MCTargetAsmParser.h"
 #include "llvm/MC/MCRegisterInfo.h"
+#include "llvm/MC/MCSectionCOFF.h"
 #include "llvm/MC/MCSectionELF.h"
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/MC/MCSubtargetInfo.h"
@@ -365,6 +367,9 @@ class MipsAsmParser : public MCTargetAsmParser, public MipsInstEmitter {
   bool expandLoadStoreDM1Macro(MCInst &Inst, SMLoc IDLoc, MCStreamer &Out,
                                const MCSubtargetInfo *STI, bool IsLoad);
 
+  bool expandMfc1Mtc1Double(MCInst &Inst, SMLoc IDLoc, MCStreamer &Out,
+                            const MCSubtargetInfo *STI, bool IsMfc1);
+
   bool expandSeq(MCInst &Inst, SMLoc IDLoc, MCStreamer &Out,
                  const MCSubtargetInfo *STI);
 
@@ -402,6 +407,14 @@ class MipsAsmParser : public MCTargetAsmParser, public MipsInstEmitter {
   bool parseInsnDirective();
   bool parseRSectionDirective(StringRef Section);
   bool parseSSectionDirective(StringRef Section, unsigned Type);
+  bool parseCOFFNamedSectionDirective(bool IsText);
+  bool parseDirectivePrologue();
+  bool parseDirectiveEdata();
+  bool parseDirectiveAent();
+  bool isCOFF() {
+    return getContext().getObjectFileType() == MCContext::IsCOFF;
+  }
+  MCSection *getReadOnlyDataSection();
 
   bool parseSetAtDirective();
   bool parseSetNoAtDirective();
@@ -502,8 +515,9 @@ class MipsAsmParser : public MCTargetAsmParser, public MipsInstEmitter {
     STI.setFeatureBits(FeatureBits);
     FeatureBits = STI.ToggleFeature(ArchFeature);
     // Like GNU as, select 64-bit FPRs for MIPS III and later, and MIPS32r6.
-    if ((FeatureBits[Mips::FeatureMips3] ||
-         FeatureBits[Mips::FeatureMips32r6]) &&
+    // On COFF O32 (Windows NT MIPS), keep FR=0 FP32 unless +fp64 is explicit.
+    if ((FeatureBits[Mips::FeatureMips32r6] ||
+         (FeatureBits[Mips::FeatureMips3] && !(isCOFF() && isABI_O32()))) &&
         !FeatureBits[Mips::FeatureFP64Bit])
       FeatureBits = STI.ToggleFeature(Mips::FeatureFP64Bit);
     setAvailableFeatures(ComputeAvailableFeatures(FeatureBits));
@@ -3034,6 +3048,12 @@ MipsAsmParser::tryExpandInstruction(MCInst &Inst, SMLoc IDLoc, MCStreamer &Out,
                                    Inst.getOpcode() == Mips::LDC1_M1)
                ? MER_Fail
                : MER_Success;
+  case Mips::PseudoMFC1_D32:
+  case Mips::PseudoMTC1_D32:
+    return expandMfc1Mtc1Double(Inst, IDLoc, Out, STI,
+                                Inst.getOpcode() == Mips::PseudoMFC1_D32)
+               ? MER_Fail
+               : MER_Success;
   case Mips::SEQMacro:
     return expandSeq(Inst, IDLoc, Out, STI) ? MER_Fail : MER_Success;
   case Mips::SEQIMacro:
@@ -3939,8 +3959,7 @@ bool MipsAsmParser::expandLoadSingleImmToFPR(MCInst &Inst, SMLoc IDLoc,
   MCSection *CS = getStreamer().getCurrentSectionOnly();
   // FIXME: Enhance this expansion to use the .lit4 & .lit8 sections
   // where appropriate.
-  MCSection *ReadOnlySection =
-      getContext().getELFSection(".rodata", ELF::SHT_PROGBITS, ELF::SHF_ALLOC);
+  MCSection *ReadOnlySection = getReadOnlyDataSection();
 
   MCSymbol *Sym = getContext().createTempSymbol();
   const MCExpr *LoSym = MCSymbolRefExpr::create(Sym, getContext());
@@ -3989,8 +4008,7 @@ bool MipsAsmParser::expandLoadDoubleImmToGPR(MCInst &Inst, SMLoc IDLoc,
   }
 
   MCSection *CS = getStreamer().getCurrentSectionOnly();
-  MCSection *ReadOnlySection =
-      getContext().getELFSection(".rodata", ELF::SHT_PROGBITS, ELF::SHF_ALLOC);
+  MCSection *ReadOnlySection = getReadOnlyDataSection();
 
   MCSymbol *Sym = getContext().createTempSymbol();
   const MCExpr *LoSym = MCSymbolRefExpr::create(Sym, getContext());
@@ -4069,8 +4087,7 @@ bool MipsAsmParser::expandLoadDoubleImmToFPR(MCInst &Inst, bool Is64FPU,
   MCSection *CS = getStreamer().getCurrentSectionOnly();
   // FIXME: Enhance this expansion to use the .lit4 & .lit8 sections
   // where appropriate.
-  MCSection *ReadOnlySection =
-      getContext().getELFSection(".rodata", ELF::SHT_PROGBITS, ELF::SHF_ALLOC);
+  MCSection *ReadOnlySection = getReadOnlyDataSection();
 
   MCSymbol *Sym = getContext().createTempSymbol();
   const MCExpr *LoSym = MCSymbolRefExpr::create(Sym, getContext());
@@ -5897,6 +5914,32 @@ bool MipsAsmParser::expandLoadStoreDM1Macro(MCInst &Inst, SMLoc IDLoc,
   return false;
 }
 
+bool MipsAsmParser::expandMfc1Mtc1Double(MCInst &Inst, SMLoc IDLoc,
+                                         MCStreamer &Out,
+                                         const MCSubtargetInfo *STI,
+                                         bool IsMfc1) {
+  warnIfNoMacro(IDLoc);
+
+  MipsTargetStreamer &TOut = getTargetStreamer();
+  const MCRegisterInfo *MRI = getContext().getRegisterInfo();
+  MCRegister GprFirst = Inst.getOperand(IsMfc1 ? 0 : 1).getReg();
+  MCRegister GprSecond = nextReg(GprFirst);
+  MCRegister FprPair = Inst.getOperand(IsMfc1 ? 1 : 0).getReg();
+  MCRegister FprLo = MRI->getSubReg(FprPair, Mips::sub_lo);
+  MCRegister FprHi = MRI->getSubReg(FprPair, Mips::sub_hi);
+  if (!IsLittleEndian)
+    std::swap(FprLo, FprHi);
+
+  if (IsMfc1) {
+    TOut.emitRR(Mips::MFC1, GprFirst, FprLo, IDLoc, STI);
+    TOut.emitRR(Mips::MFC1, GprSecond, FprHi, IDLoc, STI);
+  } else {
+    TOut.emitRR(Mips::MTC1, FprLo, GprFirst, IDLoc, STI);
+    TOut.emitRR(Mips::MTC1, FprHi, GprSecond, IDLoc, STI);
+  }
+  return false;
+}
+
 bool MipsAsmParser::expandSeq(MCInst &Inst, SMLoc IDLoc, MCStreamer &Out,
                               const MCSubtargetInfo *STI) {
   MipsTargetStreamer &TOut = getTargetStreamer();
@@ -6845,10 +6888,13 @@ const MCExpr *MipsAsmParser::parseRelocExpr() {
         .Case("hi", Mips::S_HI)
         .Case("higher", Mips::S_HIGHER)
         .Case("highest", Mips::S_HIGHEST)
+        .Case("literal", Mips::S_LITERAL)
         .Case("lo", Mips::S_LO)
         .Case("neg", Mips::S_NEG)
         .Case("pcrel_hi", Mips::S_PCREL_HI16)
         .Case("pcrel_lo", Mips::S_PCREL_LO16)
+        .Case("secrel_hi", Mips::S_SECREL_HI)
+        .Case("secrel_lo", Mips::S_SECREL_LO)
         .Case("tlsgd", Mips::S_TLSGD)
         .Case("tlsldm", Mips::S_TLSLDM)
         .Case("tprel_hi", Mips::S_TPREL_HI)
@@ -8038,7 +8084,9 @@ bool MipsAsmParser::parseSetArchDirective() {
           .Case("mips64r6", "mips64r6")
           .Case("octeon", "cnmips")
           .Case("octeon+", "cnmipsp")
-          .Case("r4000", "mips3") // This is an implementation of Mips3.
+          .Case("r3000", "mips1")
+          .Cases({"r4000", "r4200", "r4400", "r4600"}, "mips3")
+          .Case("r10000", "mips4")
           .Default("");
 
   if (ArchFeatureName.empty())
@@ -8431,6 +8479,12 @@ bool MipsAsmParser::parseDirectiveSet() {
     getParser().Lex();
     return false;
   }
+  if (IdVal == "volatile" || IdVal == "novolatile") {
+    getParser().Lex();
+    if (getLexer().isNot(AsmToken::EndOfStatement))
+      return reportParseError("unexpected token, expected end of statement");
+    return false;
+  }
   if (IdVal == "fp")
     return parseSetFpDirective();
   if (IdVal == "oddspreg")
@@ -8668,6 +8722,15 @@ bool MipsAsmParser::parseInsnDirective() {
   return false;
 }
 
+MCSection *MipsAsmParser::getReadOnlyDataSection() {
+  if (isCOFF())
+    return getContext().getCOFFSection(
+        ".rdata",
+        COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ);
+  return getContext().getELFSection(".rodata", ELF::SHT_PROGBITS,
+                                    ELF::SHF_ALLOC);
+}
+
 /// parseRSectionDirective
 ///  ::= .rdata
 bool MipsAsmParser::parseRSectionDirective(StringRef Section) {
@@ -8677,9 +8740,11 @@ bool MipsAsmParser::parseRSectionDirective(StringRef Section) {
     return false;
   }
 
-  MCSection *ELFSection = getContext().getELFSection(
-      Section, ELF::SHT_PROGBITS, ELF::SHF_ALLOC);
-  getParser().getStreamer().switchSection(ELFSection);
+  MCSection *Sec =
+      isCOFF() ? getReadOnlyDataSection()
+               : getContext().getELFSection(Section, ELF::SHT_PROGBITS,
+                                            ELF::SHF_ALLOC);
+  getParser().getStreamer().switchSection(Sec);
 
   getParser().Lex(); // Eat EndOfStatement token.
   return false;
@@ -8695,11 +8760,159 @@ bool MipsAsmParser::parseSSectionDirective(StringRef Section, unsigned Type) {
     return false;
   }
 
-  MCSection *ELFSection = getContext().getELFSection(
-      Section, Type, ELF::SHF_WRITE | ELF::SHF_ALLOC | ELF::SHF_MIPS_GPREL);
-  getParser().getStreamer().switchSection(ELFSection);
+  MCSection *Sec = nullptr;
+  if (isCOFF()) {
+    unsigned Characteristics = COFF::IMAGE_SCN_MEM_READ |
+                               COFF::IMAGE_SCN_MEM_WRITE |
+                               COFF::IMAGE_SCN_GPREL;
+    Characteristics |= (Type == ELF::SHT_NOBITS)
+                           ? COFF::IMAGE_SCN_CNT_UNINITIALIZED_DATA
+                           : COFF::IMAGE_SCN_CNT_INITIALIZED_DATA;
+    Sec = getContext().getCOFFSection(Section, Characteristics);
+  } else {
+    Sec = getContext().getELFSection(
+        Section, Type, ELF::SHF_WRITE | ELF::SHF_ALLOC | ELF::SHF_MIPS_GPREL);
+  }
+  getParser().getStreamer().switchSection(Sec);
 
   getParser().Lex(); // Eat EndOfStatement token.
+  return false;
+}
+
+bool MipsAsmParser::parseCOFFNamedSectionDirective(bool IsText) {
+  MCAsmParser &Parser = getParser();
+  StringRef SecName;
+  if (Parser.parseIdentifier(SecName)) {
+    reportParseError("expected section name");
+    return false;
+  }
+  if (getLexer().isNot(AsmToken::EndOfStatement)) {
+    reportParseError("unexpected token, expected end of statement");
+    return false;
+  }
+
+  unsigned Characteristics = 0;
+  if (IsText) {
+    Characteristics = COFF::IMAGE_SCN_CNT_CODE | COFF::IMAGE_SCN_MEM_EXECUTE |
+                      COFF::IMAGE_SCN_MEM_READ;
+  } else if (SecName == ".drectve") {
+    Characteristics = COFF::IMAGE_SCN_LNK_INFO | COFF::IMAGE_SCN_LNK_REMOVE;
+  } else {
+    Characteristics = COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
+                      COFF::IMAGE_SCN_MEM_READ | COFF::IMAGE_SCN_MEM_WRITE;
+  }
+
+  MCSection *Sec = getContext().getCOFFSection(SecName, Characteristics);
+  Parser.getStreamer().switchSection(Sec);
+  Parser.Lex();
+  return false;
+}
+
+bool MipsAsmParser::parseDirectivePrologue() {
+  MCAsmParser &Parser = getParser();
+  const MCExpr *FlagExpr;
+  int64_t FlagVal;
+  if (Parser.parseExpression(FlagExpr)) {
+    reportParseError("expected prologue flag value");
+    return false;
+  }
+  if (!FlagExpr->evaluateAsAbsolute(FlagVal) || FlagVal < 0) {
+    reportParseError("prologue flag must be a non-negative absolute integer");
+    return false;
+  }
+  if (getLexer().isNot(AsmToken::EndOfStatement)) {
+    reportParseError("unexpected token, expected end of statement");
+    return false;
+  }
+  getTargetStreamer().emitDirectivePrologue(static_cast<unsigned>(FlagVal));
+  Parser.Lex();
+  return false;
+}
+
+bool MipsAsmParser::parseDirectiveEdata() {
+  MCAsmParser &Parser = getParser();
+  const MCExpr *KindExpr;
+  int64_t KindVal;
+  if (Parser.parseExpression(KindExpr)) {
+    reportParseError("expected exception data kind");
+    return false;
+  }
+  if (!KindExpr->evaluateAsAbsolute(KindVal) || KindVal < 0) {
+    reportParseError("exception data kind must be a non-negative integer");
+    return false;
+  }
+
+  auto ParseOptionalSymOrZero = [&](const MCSymbol *&OutSym) -> bool {
+    OutSym = nullptr;
+    if (getLexer().is(AsmToken::Integer) && Parser.getTok().getIntVal() == 0) {
+      Parser.Lex();
+      return false;
+    }
+    StringRef Name;
+    if (Parser.parseIdentifier(Name)) {
+      reportParseError("expected symbol name or 0 in .edata directive");
+      return true;
+    }
+    OutSym = getContext().getOrCreateSymbol(Name);
+    return false;
+  };
+
+  const MCSymbol *Handler = nullptr;
+  const MCSymbol *HandlerData = nullptr;
+  if (getLexer().is(AsmToken::Comma)) {
+    Parser.Lex();
+    if (ParseOptionalSymOrZero(Handler))
+      return false;
+    if (getLexer().is(AsmToken::Comma)) {
+      Parser.Lex();
+      if (ParseOptionalSymOrZero(HandlerData))
+        return false;
+    }
+  }
+
+  if (getLexer().isNot(AsmToken::EndOfStatement)) {
+    reportParseError("unexpected token, expected end of statement");
+    return false;
+  }
+
+  getTargetStreamer().emitDirectiveEdata(static_cast<unsigned>(KindVal),
+                                         Handler, HandlerData);
+  Parser.Lex();
+  return false;
+}
+
+bool MipsAsmParser::parseDirectiveAent() {
+  MCAsmParser &Parser = getParser();
+  StringRef SymbolName;
+  if (Parser.parseIdentifier(SymbolName)) {
+    reportParseError("expected identifier after .aent");
+    return false;
+  }
+
+  if (getLexer().isNot(AsmToken::EndOfStatement)) {
+    if (getLexer().is(AsmToken::Comma)) {
+      Parser.Lex();
+    } else if (!isCOFF() || getLexer().isNot(AsmToken::Integer)) {
+      reportParseError("unexpected token, expected end of statement");
+      return false;
+    }
+    const MCExpr *DummyNumber;
+    int64_t DummyNumberVal;
+    if (Parser.parseExpression(DummyNumber) ||
+        !DummyNumber->evaluateAsAbsolute(DummyNumberVal)) {
+      reportParseError("expected an absolute expression in .aent directive");
+      return false;
+    }
+  }
+
+  if (getLexer().isNot(AsmToken::EndOfStatement)) {
+    reportParseError("unexpected token, expected end of statement");
+    return false;
+  }
+
+  MCSymbol *Sym = getContext().getOrCreateSymbol(SymbolName);
+  getTargetStreamer().emitDirectiveAent(*Sym);
+  Parser.Lex();
   return false;
 }
 
@@ -9095,9 +9308,13 @@ bool MipsAsmParser::ParseDirective(AsmToken DirectiveID) {
 
     // There's an undocumented extension that allows an integer to
     // follow the name of the procedure which AFAICS is ignored by GAS.
-    // Example: .ent foo,2
+    // Example: .ent foo,2 (or space-separated ".ent foo 2" on COFF).
     if (getLexer().isNot(AsmToken::EndOfStatement)) {
-      if (getLexer().isNot(AsmToken::Comma)) {
+      bool HadComma = false;
+      if (getLexer().is(AsmToken::Comma)) {
+        HadComma = true;
+        Parser.Lex(); // Eat the comma.
+      } else if (!isCOFF() || getLexer().isNot(AsmToken::Integer)) {
         // Even though we accept this undocumented extension for compatibility
         // reasons, the additional integer argument does not actually change
         // the behaviour of the '.ent' directive, so we would like to discourage
@@ -9106,17 +9323,18 @@ bool MipsAsmParser::ParseDirective(AsmToken DirectiveID) {
         reportParseError("unexpected token, expected end of statement");
         return false;
       }
-      Parser.Lex(); // Eat the comma.
       const MCExpr *DummyNumber;
       int64_t DummyNumberVal;
       // If the user was explicitly trying to use the extended version,
       // we still give helpful extension-related error messages.
       if (Parser.parseExpression(DummyNumber)) {
-        reportParseError("expected number after comma");
+        reportParseError(HadComma ? "expected number after comma"
+                                  : "expected number after symbol");
         return false;
       }
       if (!DummyNumber->evaluateAsAbsolute(DummyNumberVal)) {
-        reportParseError("expected an absolute expression after comma");
+        reportParseError(HadComma ? "expected an absolute expression after comma"
+                                  : "expected an absolute expression");
         return false;
       }
     }
@@ -9138,29 +9356,58 @@ bool MipsAsmParser::ParseDirective(AsmToken DirectiveID) {
   if (IDVal == ".end") {
     StringRef SymbolName;
 
-    if (Parser.parseIdentifier(SymbolName)) {
-      reportParseError("expected identifier after .end");
-      return false;
-    }
+    if (getLexer().is(AsmToken::EndOfStatement)) {
+      if (isCOFF() && CurrentFn != nullptr) {
+        SymbolName = CurrentFn->getName();
+      } else {
+        reportParseError("expected identifier after .end");
+        return false;
+      }
+    } else {
+      if (Parser.parseIdentifier(SymbolName)) {
+        reportParseError("expected identifier after .end");
+        return false;
+      }
 
-    if (getLexer().isNot(AsmToken::EndOfStatement)) {
-      reportParseError("unexpected token, expected end of statement");
-      return false;
-    }
+      if (getLexer().isNot(AsmToken::EndOfStatement)) {
+        reportParseError("unexpected token, expected end of statement");
+        return false;
+      }
 
-    if (CurrentFn == nullptr) {
-      reportParseError(".end used without .ent");
-      return false;
-    }
+      if (CurrentFn == nullptr) {
+        reportParseError(".end used without .ent");
+        return false;
+      }
 
-    if ((SymbolName != CurrentFn->getName())) {
-      reportParseError(".end symbol does not match .ent symbol");
-      return false;
+      if ((SymbolName != CurrentFn->getName())) {
+        reportParseError(".end symbol does not match .ent symbol");
+        return false;
+      }
     }
 
     getTargetStreamer().emitDirectiveEnd(SymbolName);
     CurrentFn = nullptr;
     IsCpRestoreSet = false;
+    return false;
+  }
+
+  if (IDVal == ".aent")
+    return parseDirectiveAent();
+
+  if (IDVal == ".prologue")
+    return parseDirectivePrologue();
+
+  if (IDVal == ".edata")
+    return parseDirectiveEdata();
+
+  if (isCOFF() && (IDVal == ".text" || IDVal == ".data") &&
+      getLexer().isNot(AsmToken::EndOfStatement) &&
+      getLexer().isNot(AsmToken::Integer))
+    return parseCOFFNamedSectionDirective(IDVal == ".text");
+
+  if (isCOFF() && (IDVal == ".verstamp" || IDVal == ".bgnb" ||
+                   IDVal == ".endb" || IDVal == ".livereg")) {
+    Parser.eatToEndOfStatement();
     return false;
   }
 

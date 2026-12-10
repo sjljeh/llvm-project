@@ -750,6 +750,15 @@ getExprOpValue(const MCExpr *Expr, SmallVectorImpl<MCFixup> &Fixups,
     case Mips::S_GPREL:
       FixupKind = Mips::fixup_Mips_GPREL16;
       break;
+    case Mips::S_LITERAL:
+      FixupKind = Mips::fixup_Mips_LITERAL;
+      break;
+    case Mips::S_SECREL_HI:
+      FixupKind = Mips::fixup_Mips_HI16;
+      break;
+    case Mips::S_SECREL_LO:
+      FixupKind = Mips::fixup_Mips_LO16;
+      break;
     case Mips::S_LO:
       // Check for %lo(%neg(%gp_rel(X)))
       if (Mips::isGpOff(*MipsExpr))

@@ -675,6 +675,8 @@ bool MipsAsmBackend::fixupNeedsRelaxationAdvanced(const MCFragment &,
                                                   const MCFixup &,
                                                   const MCValue &Target,
                                                   uint64_t, bool) const {
+  if (!TheTriple.isOSBinFormatELF())
+    return false;
   const auto *Sym = static_cast<const MCSymbolELF *>(Target.getAddSym());
   return Sym && Sym->isInSection() && Sym->getBinding() == ELF::STB_LOCAL;
 }

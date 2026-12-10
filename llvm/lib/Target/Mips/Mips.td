@@ -195,6 +195,9 @@ def FeatureCnMipsP : SubtargetFeature<"cnmipsp", "HasCnMipsP",
 def FeatureFixR5900 : SubtargetFeature<"fix-r5900", "FixR5900", "true",
                                        "Enable R5900 short loop erratum fix">;
 
+def FeatureFixR10000 : SubtargetFeature<"fix-r10000", "FixR10000", "true",
+                                        "Enable R10000 LL/SC erratum fix">;
+
 def FeatureR5900 : SubtargetFeature<"r5900", "IsR5900", "true",
                                     "R5900 (PS2 Emotion Engine) Support",
                                     [FeatureMips3, FeatureSingleFloat,
@@ -267,6 +270,8 @@ foreach i = {1-31} in
 // Avoid forward declaration issues.
 include "MipsScheduleI6400.td"
 include "MipsScheduleP5600.td"
+include "MipsScheduleR4000.td"
+include "MipsScheduleR10000.td"
 include "MipsScheduleGeneric.td"
 
 defm : RemapAllTargetPseudoPointerOperands<mips_ptr_rc>;
@@ -277,6 +282,31 @@ def MipsInstrInfo : InstrInfo {
 //===----------------------------------------------------------------------===//
 // Mips processors supported.
 //===----------------------------------------------------------------------===//
+
+def ImplR3000 : SubtargetFeature<"r3000", "ProcImpl",
+                                 "MipsSubtarget::CPU::R3000",
+                                 "MIPS R3000 Processor", [FeatureMips1]>;
+
+def ImplR4000 : SubtargetFeature<"r4000", "ProcImpl",
+                                 "MipsSubtarget::CPU::R4000",
+                                 "MIPS R4000 Processor", [FeatureMips3]>;
+
+def ImplR4200 : SubtargetFeature<"r4200", "ProcImpl",
+                                 "MipsSubtarget::CPU::R4200",
+                                 "MIPS R4200 Processor", [FeatureMips3]>;
+
+def ImplR4400 : SubtargetFeature<"r4400", "ProcImpl",
+                                 "MipsSubtarget::CPU::R4400",
+                                 "MIPS R4400 Processor", [FeatureMips3]>;
+
+def ImplR4600 : SubtargetFeature<"r4600", "ProcImpl",
+                                 "MipsSubtarget::CPU::R4600",
+                                 "MIPS R4600 Processor", [FeatureMips3]>;
+
+def ImplR10000 : SubtargetFeature<"r10000", "ProcImpl",
+                                  "MipsSubtarget::CPU::R10000",
+                                  "MIPS R10000 Processor",
+                                  [FeatureMips4, FeatureFixR10000]>;
 
 def ImplP5600 : SubtargetFeature<"p5600", "ProcImpl",
                                  "MipsSubtarget::CPU::P5600",
@@ -298,12 +328,12 @@ class Proc<string Name, list<SubtargetFeature> Features>
 def : Proc<"generic", [FeatureMips32]>;
 def : Proc<"mips1", [FeatureMips1]>;
 def : Proc<"mips2", [FeatureMips2]>;
-def : Proc<"r3000", [FeatureMips1]>;
-def : Proc<"r4000", [FeatureMips3]>;
-def : Proc<"r4200", [FeatureMips3]>;
-def : Proc<"r4400", [FeatureMips3]>;
-def : Proc<"r4600", [FeatureMips3]>;
-def : Proc<"r10000", [FeatureMips4]>;
+def : Proc<"r3000", [ImplR3000]>;
+def : ProcessorModel<"r4000", MipsR4000Model, [ImplR4000]>;
+def : ProcessorModel<"r4200", MipsR4000Model, [ImplR4200]>;
+def : ProcessorModel<"r4400", MipsR4000Model, [ImplR4400]>;
+def : ProcessorModel<"r4600", MipsR4000Model, [ImplR4600]>;
+def : ProcessorModel<"r10000", MipsR10000Model, [ImplR10000]>;
 def : Proc<"mips32", [FeatureMips32]>;
 def : Proc<"mips32r2", [FeatureMips32r2]>;
 def : Proc<"mips32r3", [FeatureMips32r3]>;

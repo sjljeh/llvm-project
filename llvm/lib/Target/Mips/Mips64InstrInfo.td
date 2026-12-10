@@ -270,6 +270,8 @@ def JALR64 : JumpLinkReg<"jalr", GPR64Opnd>, JALR_FM, PTR_64;
 let isCodeGenOnly = 1 in {
   def BEQ64  : CBranch<"beq", brtarget, seteq, GPR64Opnd>, BEQ_FM<4>,
                GPR_64;
+  def BEQL64 : CBranchLikely<"beql", brtarget, GPR64Opnd>, BEQ_FM<20>,
+               GPR_64, ISA_MIPS2_NOT_32R6_64R6;
   def BNE64  : CBranch<"bne", brtarget, setne, GPR64Opnd>, BEQ_FM<5>,
                GPR_64;
   def BGEZ64 : CBranchZero<"bgez", brtarget, setge, GPR64Opnd>, BGEZ_FM<1, 1>,

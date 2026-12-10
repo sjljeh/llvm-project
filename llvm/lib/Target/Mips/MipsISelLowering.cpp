@@ -54,6 +54,7 @@
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalValue.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Type.h"
 #include "llvm/IR/Value.h"
@@ -2416,13 +2417,15 @@ SDValue MipsTargetLowering::lowerGlobalAddress(SDValue Op,
   }
 
   if (!isPositionIndependent()) {
-    const MipsTargetObjectFile *TLOF =
-        static_cast<const MipsTargetObjectFile *>(
-            getTargetMachine().getObjFileLowering());
-    const GlobalObject *GO = GV->getAliaseeObject();
-    if (Subtarget.useSmallSection() && GO && TLOF->IsGlobalInSmallSection(GO))
-      // %gp_rel relocation
-      return getAddrGPRel(N, SDLoc(N), Ty, DAG, ABI.IsN64());
+    if (Subtarget.useSmallSection() && Subtarget.isTargetELF()) {
+      const MipsTargetObjectFile *TLOF =
+          static_cast<const MipsTargetObjectFile *>(
+              getTargetMachine().getObjFileLowering());
+      const GlobalObject *GO = GV->getAliaseeObject();
+      if (GO && TLOF->IsGlobalInSmallSection(GO))
+        // %gp_rel relocation
+        return getAddrGPRel(N, SDLoc(N), Ty, DAG, ABI.IsN64());
+    }
 
                                 // %hi/%lo relocation
     return Subtarget.hasSym32() ? getAddrNonPIC(N, SDLoc(N), Ty, DAG)
@@ -2567,14 +2570,17 @@ lowerConstantPool(SDValue Op, SelectionDAG &DAG) const
   EVT Ty = Op.getValueType();
 
   if (!isPositionIndependent()) {
-    const MipsTargetObjectFile *TLOF =
-        static_cast<const MipsTargetObjectFile *>(
-            getTargetMachine().getObjFileLowering());
+    if (Subtarget.isTargetELF()) {
+      const MipsTargetObjectFile *TLOF =
+          static_cast<const MipsTargetObjectFile *>(
+              getTargetMachine().getObjFileLowering());
 
-    if (TLOF->IsConstantInSmallSection(DAG.getDataLayout(), N->getConstVal(),
-                                       &DAG.getMachineFunction().getFunction()))
-      // %gp_rel relocation
-      return getAddrGPRel(N, SDLoc(N), Ty, DAG, ABI.IsN64());
+      if (TLOF->IsConstantInSmallSection(
+              DAG.getDataLayout(), N->getConstVal(),
+              &DAG.getMachineFunction().getFunction()))
+        // %gp_rel relocation
+        return getAddrGPRel(N, SDLoc(N), Ty, DAG, ABI.IsN64());
+    }
 
     return Subtarget.hasSym32() ? getAddrNonPIC(N, SDLoc(N), Ty, DAG)
                                 : getAddrNonPICSym64(N, SDLoc(N), Ty, DAG);
@@ -4287,6 +4293,48 @@ static SDValue UnpackFromArgumentSlot(SDValue Val, const CCValAssign &VA,
 //===----------------------------------------------------------------------===//
 //             Formal Arguments Calling Convention Implementation
 //===----------------------------------------------------------------------===//
+static const AllocaInst *
+findWinVarArgParamHomeAlloca(const Function &Func, const Argument *Arg) {
+  const BasicBlock &Entry = Func.getEntryBlock();
+  for (const Instruction &I : Entry) {
+    const auto *SI = dyn_cast<StoreInst>(&I);
+    if (!SI || SI->isVolatile() || SI->isAtomic())
+      continue;
+    if (SI->getValueOperand() != Arg)
+      continue;
+    const auto *AI = dyn_cast<AllocaInst>(SI->getPointerOperand());
+    if (!AI || !AI->isStaticAlloca() || AI->getParent() != &Entry)
+      continue;
+    bool UsedBeforeStore = false;
+    for (auto It = AI->getIterator(); &*It != SI; ++It) {
+      if (&*It == AI)
+        continue;
+      if (llvm::is_contained(It->operands(), AI)) {
+        UsedBeforeStore = true;
+        break;
+      }
+    }
+    if (!UsedBeforeStore)
+      return AI;
+  }
+  return nullptr;
+}
+
+static int getO32ArgHomeOffset(Register ArgReg) {
+  switch (ArgReg.id()) {
+  case Mips::R4:
+    return 0;
+  case Mips::R5:
+    return 4;
+  case Mips::R6:
+    return 8;
+  case Mips::R7:
+    return 12;
+  default:
+    return -1;
+  }
+}
+
 /// LowerFormalArguments - transform physical registers into virtual registers
 /// and generate load operations for arguments places on the stack.
 SDValue MipsTargetLowering::LowerFormalArguments(
@@ -4389,8 +4437,10 @@ SDValue MipsTargetLowering::LowerFormalArguments(
       assert(VA.isMemLoc());
 
       // The stack pointer offset is relative to the caller stack frame.
-      int FI = MFI.CreateFixedObject(LocVT.getSizeInBits() / 8,
-                                     VA.getLocMemOffset(), true);
+      int FI = MFI.CreateFixedObject(
+          LocVT.getSizeInBits() / 8, VA.getLocMemOffset(),
+          /*IsImmutable=*/!(Subtarget.isTargetWindows() && IsVarArg),
+          /*isAliased=*/Subtarget.isTargetWindows() && IsVarArg);
 
       // Create load nodes to retrieve arguments from the stack
       SDValue FIN = DAG.getFrameIndex(FI, getPointerTy(DAG.getDataLayout()));
@@ -4403,6 +4453,50 @@ SDValue MipsTargetLowering::LowerFormalArguments(
           UnpackFromArgumentSlot(ArgValue, VA, Ins[InsIdx].ArgVT, DL, DAG);
 
       InVals.push_back(ArgValue);
+    }
+
+    // On Windows MIPS O32, standard <stdarg.h> implementations compute
+    // va_start(ap, v) from &v + sizeof(v). Map entry-block parameter home
+    // allocas of variadic functions directly onto the caller's contiguous
+    // argument home area (incoming $sp + 0..12 and incoming stack slots).
+    if (Subtarget.isTargetWindows() && ABI.IsO32() && IsVarArg &&
+        Ins[InsIdx].isOrigArg() && Ins[InsIdx].PartOffset == 0 &&
+        !Flags.isSRet()) {
+      int HomeOffset =
+          IsRegLoc ? getO32ArgHomeOffset(VA.getLocReg()) : VA.getLocMemOffset();
+      if (HomeOffset >= 0) {
+        if (const AllocaInst *AI =
+                findWinVarArgParamHomeAlloca(Func, &*FuncArg)) {
+          const DataLayout &DL = DAG.getDataLayout();
+          TypeSize AllocSize =
+              AI->getAllocationSize(DL).value_or(TypeSize::getZero());
+          uint64_t ArgSlotSize =
+              alignTo(DL.getTypeAllocSize(FuncArg->getType()), 4);
+          if (!AllocSize.isScalable() && AllocSize.getKnownMinValue() > 0 &&
+              AllocSize.getKnownMinValue() <= ArgSlotSize &&
+              AI->getAlign().value() <= 8 &&
+              (HomeOffset % AI->getAlign().value()) == 0) {
+            int LocalFI = -1;
+            for (int ObjFI = 0, EndFI = MFI.getObjectIndexEnd(); ObjFI < EndFI;
+                 ++ObjFI) {
+              if (MFI.getObjectAllocation(ObjFI) == AI) {
+                LocalFI = ObjFI;
+                break;
+              }
+            }
+            if (LocalFI >= 0 && LocalFI != MFI.getStackProtectorIndex() &&
+                llvm::none_of(MipsFI->getWinVarArgParamHomes(),
+                              [LocalFI](const std::pair<int, int> &P) {
+                                return P.first == LocalFI;
+                              })) {
+              int FixedFI = MFI.CreateFixedObject(
+                  ArgSlotSize, HomeOffset, /*IsImmutable=*/false,
+                  /*isAliased=*/true);
+              MipsFI->addWinVarArgParamHome(LocalFI, FixedFI);
+            }
+          }
+        }
+      }
     }
   }
 
@@ -5227,7 +5321,10 @@ void MipsTargetLowering::writeVarArgRegs(std::vector<SDValue> &OutChains,
 
   // Record the frame index of the first variable argument
   // which is a value necessary to VASTART.
-  int FI = MFI.CreateFixedObject(RegSizeInBytes, VaArgOffset, true);
+  bool IsWindows = Subtarget.isTargetWindows();
+  int FI = MFI.CreateFixedObject(RegSizeInBytes, VaArgOffset,
+                                 /*IsImmutable=*/!IsWindows,
+                                 /*isAliased=*/IsWindows);
   MipsFI->setVarArgsFrameIndex(FI);
 
   // Copy the integer registers that have not been used for argument passing
@@ -5238,7 +5335,9 @@ void MipsTargetLowering::writeVarArgRegs(std::vector<SDValue> &OutChains,
        ++I, VaArgOffset += RegSizeInBytes) {
     unsigned Reg = addLiveIn(MF, ArgRegs[I], RC);
     SDValue ArgValue = DAG.getCopyFromReg(Chain, DL, Reg, RegTy);
-    FI = MFI.CreateFixedObject(RegSizeInBytes, VaArgOffset, true);
+    FI = MFI.CreateFixedObject(RegSizeInBytes, VaArgOffset,
+                               /*IsImmutable=*/!IsWindows,
+                               /*isAliased=*/IsWindows);
     SDValue PtrOff = DAG.getFrameIndex(FI, getPointerTy(DAG.getDataLayout()));
     SDValue Store =
         DAG.getStore(Chain, DL, ArgValue, PtrOff, MachinePointerInfo());

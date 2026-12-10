@@ -17,6 +17,8 @@
 #include "MipsSEInstrInfo.h"
 #include "MipsSubtarget.h"
 #include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/ADT/iterator_range.h"
@@ -1440,6 +1442,55 @@ void MipsSEFrameLowering::processFunctionBeforeFrameFinalized(
   MipsABIInfo ABI = STI.getABI();
 
   if (STI.getTargetTriple().isOSWindows()) {
+    // Remap entry-block parameter home allocas of variadic functions onto the
+    // caller's contiguous argument home slots so &param + sizeof(param) reaches
+    // the homed variadic arguments.
+    if (!MipsFI->getWinVarArgParamHomes().empty()) {
+      MachineFrameInfo &MFI = MF.getFrameInfo();
+      SmallSet<int, 4> ExcludedFIs;
+      if (MFI.hasStackProtectorIndex())
+        ExcludedFIs.insert(MFI.getStackProtectorIndex());
+      if (const WinEHFuncInfo *EHInfo = MF.getWinEHFuncInfo()) {
+        for (const WinEHTryBlockMapEntry &TBME : EHInfo->TryBlockMap)
+          for (const WinEHHandlerType &H : TBME.HandlerArray)
+            if (H.CatchObj.FrameIndex != INT_MAX)
+              ExcludedFIs.insert(H.CatchObj.FrameIndex);
+        for (const CxxUnwindMapEntry &UME : EHInfo->CxxUnwindMap)
+          if (UME.Type == CxxUnwindMapEntry::ActionType::DtorWithObj ||
+              UME.Type == CxxUnwindMapEntry::ActionType::DtorWithPtrToObj)
+            if (UME.Object.FrameIndex != INT_MAX)
+              ExcludedFIs.insert(UME.Object.FrameIndex);
+      }
+      for (const MachineBasicBlock &MBB : MF)
+        for (const MachineInstr &MI : MBB.instrs())
+          if (MI.getOpcode() == TargetOpcode::LOCAL_ESCAPE)
+            for (const MachineOperand &MO : MI.operands())
+              if (MO.isFI())
+                ExcludedFIs.insert(MO.getIndex());
+
+      SmallDenseMap<int, int, 4> Remap;
+      for (auto [LocalFI, FixedFI] : MipsFI->getWinVarArgParamHomes()) {
+        if (!ExcludedFIs.count(LocalFI))
+          Remap[LocalFI] = FixedFI;
+      }
+
+      if (!Remap.empty()) {
+        for (MachineBasicBlock &MBB : MF)
+          for (MachineInstr &MI : MBB.instrs())
+            for (MachineOperand &MO : MI.operands())
+              if (MO.isFI())
+                if (auto It = Remap.find(MO.getIndex()); It != Remap.end())
+                  MO.setIndex(It->second);
+
+        for (auto &VI : MF.getInStackSlotVariableDbgInfo())
+          if (auto It = Remap.find(VI.getStackSlot()); It != Remap.end())
+            VI.updateStackSlot(It->second);
+
+        for (auto [LocalFI, FixedFI] : Remap)
+          MFI.RemoveStackObject(LocalFI);
+      }
+    }
+
     // SEH unwind opcodes are only emitted under the WinEH exception model.
     if (MF.needsWinCFI())
       MF.setHasWinCFI(true);

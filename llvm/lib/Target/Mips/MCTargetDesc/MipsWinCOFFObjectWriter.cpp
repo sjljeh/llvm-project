@@ -41,6 +41,9 @@ unsigned MipsWinCOFFObjectWriter::getRelocType(MCContext &Ctx,
   unsigned FixupKind = Fixup.getKind();
 
   switch (FixupKind) {
+  case FK_Data_2:
+  case Mips::fixup_Mips_16:
+    return COFF::IMAGE_REL_MIPS_REFHALF;
   case FK_Data_4:
     switch (Target.getSpecifier()) {
     default:
@@ -59,9 +62,18 @@ unsigned MipsWinCOFFObjectWriter::getRelocType(MCContext &Ctx,
   case Mips::fixup_Mips_26:
     return COFF::IMAGE_REL_MIPS_JMPADDR;
   case Mips::fixup_Mips_HI16:
+    if (Target.getSpecifier() == Mips::S_SECREL_HI)
+      return COFF::IMAGE_REL_MIPS_SECRELHI;
     return COFF::IMAGE_REL_MIPS_REFHI;
   case Mips::fixup_Mips_LO16:
+    if (Target.getSpecifier() == Mips::S_SECREL_LO)
+      return COFF::IMAGE_REL_MIPS_SECRELLO;
     return COFF::IMAGE_REL_MIPS_REFLO;
+  case Mips::fixup_Mips_GPREL16:
+  case Mips::fixup_Mips_GPREL32:
+    return COFF::IMAGE_REL_MIPS_GPREL;
+  case Mips::fixup_Mips_LITERAL:
+    return COFF::IMAGE_REL_MIPS_LITERAL;
   default:
     Ctx.reportError(Fixup.getLoc(), "unsupported relocation type");
     return COFF::IMAGE_REL_MIPS_REFWORD;

@@ -81,6 +81,10 @@ public:
   virtual void emitDirectiveEnd(StringRef Name);
 
   virtual void emitDirectiveEnt(const MCSymbol &Symbol);
+  virtual void emitDirectiveAent(const MCSymbol &Symbol);
+  virtual void emitDirectivePrologue(unsigned Flag);
+  virtual void emitDirectiveEdata(unsigned Kind, const MCSymbol *Handler,
+                                  const MCSymbol *HandlerData);
   virtual void emitDirectiveAbiCalls();
   virtual void emitDirectiveNaN2008();
   virtual void emitDirectiveNaNLegacy();
@@ -276,6 +280,10 @@ public:
   void emitDirectiveEnd(StringRef Name) override;
 
   void emitDirectiveEnt(const MCSymbol &Symbol) override;
+  void emitDirectiveAent(const MCSymbol &Symbol) override;
+  void emitDirectivePrologue(unsigned Flag) override;
+  void emitDirectiveEdata(unsigned Kind, const MCSymbol *Handler,
+                          const MCSymbol *HandlerData) override;
   void emitDirectiveAbiCalls() override;
   void emitDirectiveNaN2008() override;
   void emitDirectiveNaNLegacy() override;
@@ -394,6 +402,10 @@ public:
   void emitDirectiveEnd(StringRef Name) override;
 
   void emitDirectiveEnt(const MCSymbol &Symbol) override;
+  void emitDirectiveAent(const MCSymbol &Symbol) override {}
+  void emitDirectivePrologue(unsigned Flag) override {}
+  void emitDirectiveEdata(unsigned Kind, const MCSymbol *Handler,
+                          const MCSymbol *HandlerData) override {}
   void emitDirectiveAbiCalls() override;
   void emitDirectiveNaN2008() override;
   void emitDirectiveNaNLegacy() override;
@@ -417,6 +429,34 @@ public:
                              bool SaveLocationIsRegister) override;
 
   void emitMipsAbiFlags();
+};
+
+// This part is for Windows COFF object output.
+class MipsWinCOFFTargetStreamer : public MipsTargetStreamer {
+  const MCSymbol *CurFuncSym = nullptr;
+  MCSymbol *CurFuncBeginSym = nullptr;
+  MCSymbol *CurPrologEndSym = nullptr;
+  MCSection *CurTextSection = nullptr;
+  const MCSymbol *CurHandler = nullptr;
+  const MCSymbol *CurHandlerData = nullptr;
+  bool HasPrologue = false;
+  bool HasEdata = false;
+  bool HasFrame = false;
+
+  void resetFuncState();
+
+public:
+  explicit MipsWinCOFFTargetStreamer(MCStreamer &S);
+
+  void emitGPRel32Value(const MCExpr *Value) override;
+  void emitDirectiveEnt(const MCSymbol &Symbol) override;
+  void emitDirectiveAent(const MCSymbol &Symbol) override;
+  void emitDirectiveEnd(StringRef Name) override;
+  void emitFrame(MCRegister StackReg, unsigned StackSize,
+                 MCRegister ReturnReg) override;
+  void emitDirectivePrologue(unsigned Flag) override;
+  void emitDirectiveEdata(unsigned Kind, const MCSymbol *Handler,
+                          const MCSymbol *HandlerData) override;
 };
 }
 #endif

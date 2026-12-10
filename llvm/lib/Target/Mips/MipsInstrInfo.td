@@ -2681,6 +2681,7 @@ class CacheOp<string instr_asm, Operand MemOpnd> :
 let AdditionalPredicates = [NotInMicroMips] in {
   def CACHE : MMRel, CacheOp<"cache", mem_simmptr>, CACHEOP_FM<0b101111>,
               INSN_MIPS3_32_NOT_32R6_64R6;
+  let mayLoad = 1, mayStore = 1 in
   def PREF :  MMRel, CacheOp<"pref", mem_simmptr>, CACHEOP_FM<0b110011>,
               INSN_MIPS3_32_NOT_32R6_64R6;
 }
@@ -3431,6 +3432,23 @@ let AdditionalPredicates = [NotInMicroMips] in {
   // peepholes
   def : MipsPat<(store (i32 0), (addr MemBase:$dst_base, iPTR:$dst_offset)),
                 (SW R0, $dst_base, $dst_offset)>, ISA_MIPS1;
+
+  // Data prefetch lowering for MIPS IV / MIPS32 (pre-R6).
+  def : MipsPat<(prefetch (addr MemBase:$base, iPTR:$offset), (i32 0), (i32 0),
+                          (i32 timm)),
+                (PREF $base, $offset, 4)>, INSN_MIPS4_32_NOT_32R6_64R6;
+  def : MipsPat<(prefetch (addr MemBase:$base, iPTR:$offset), (i32 1), (i32 0),
+                          (i32 timm)),
+                (PREF $base, $offset, 5)>, INSN_MIPS4_32_NOT_32R6_64R6;
+  def : MipsPat<(prefetch (addr MemBase:$base, iPTR:$offset), (i32 0), (i32 timm),
+                          (i32 timm)),
+                (PREF $base, $offset, 0)>, INSN_MIPS4_32_NOT_32R6_64R6;
+  def : MipsPat<(prefetch (addr MemBase:$base, iPTR:$offset), (i32 1), (i32 timm),
+                          (i32 timm)),
+                (PREF $base, $offset, 1)>, INSN_MIPS4_32_NOT_32R6_64R6;
+  def : MipsPat<(prefetch (addr MemBase:$base, iPTR:$offset), (i32 timm),
+                          (i32 timm), (i32 timm)),
+                (PREF $base, $offset, 0)>, INSN_MIPS4_32_NOT_32R6_64R6;
 }
 
 // brcond patterns

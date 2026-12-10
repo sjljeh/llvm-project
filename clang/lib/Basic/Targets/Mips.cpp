@@ -334,8 +334,10 @@ bool MipsTargetInfo::validateTarget(DiagnosticsEngine &Diags) const {
     Diags.Report(diag::err_opt_not_valid_with_opt) << "-mfp32" << CPU;
     return false;
   }
-  // Option -mfp64 permitted on Mips32 iff revision 2 or higher is present
-  if (FPMode == FP64 && ISARev < 2 && ABI == "o32") {
+  // Option -mfp64 is permitted on O32 for MIPS III/IV/V, MIPS64, and
+  // MIPS32 revision 2 or higher.
+  if (FPMode == FP64 && (ISALevel < 3 || (ISALevel == 32 && ISARev < 2)) &&
+      ABI == "o32") {
     Diags.Report(diag::err_mips_fp64_req) << "-mfp64";
     return false;
   }

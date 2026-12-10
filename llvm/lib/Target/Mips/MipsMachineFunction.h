@@ -14,6 +14,8 @@
 #define LLVM_LIB_TARGET_MIPS_MIPSMACHINEFUNCTION_H
 
 #include "Mips16HardFloatInfo.h"
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineMemOperand.h"
 #include "llvm/IR/Function.h"
@@ -49,6 +51,13 @@ public:
 
   int getVarArgsFrameIndex() const { return VarArgsFrameIndex; }
   void setVarArgsFrameIndex(int Index) { VarArgsFrameIndex = Index; }
+
+  void addWinVarArgParamHome(int LocalFI, int FixedFI) {
+    WinVarArgParamHomes.emplace_back(LocalFI, FixedFI);
+  }
+  ArrayRef<std::pair<int, int>> getWinVarArgParamHomes() const {
+    return WinVarArgParamHomes;
+  }
 
   bool hasByvalArg() const { return HasByvalArg; }
   void setFormalArgInfo(unsigned Size, bool HasByval) {
@@ -116,6 +125,10 @@ private:
 
   /// VarArgsFrameIndex - FrameIndex for start of varargs area.
   int VarArgsFrameIndex = 0;
+
+  /// Pairs of (LocalAllocaFI, CallerHomeFixedFI) for named parameters in
+  /// Windows MIPS variadic functions so &param is contiguous with varargs.
+  SmallVector<std::pair<int, int>, 4> WinVarArgParamHomes;
 
   /// True if function has a byval argument.
   bool HasByvalArg;

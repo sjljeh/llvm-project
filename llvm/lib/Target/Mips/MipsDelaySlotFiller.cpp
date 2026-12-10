@@ -1069,11 +1069,33 @@ runOnMachineBasicBlock(MachineBasicBlock &MBB,
       }
     }
 
-    // Delay slot filling is disabled at -O0, in microMIPS32R6, or for R5900
-    // short loop branches.
+    // Branch-likely instructions nullify their delay slot when not taken, so
+    // never move an instruction from before or after the branch into the slot.
+    bool IsBranchLikely = false;
+    switch (I->getOpcode()) {
+    case Mips::BEQL:
+    case Mips::BEQL64:
+    case Mips::BNEL:
+    case Mips::BGEZL:
+    case Mips::BGTZL:
+    case Mips::BLEZL:
+    case Mips::BLTZL:
+    case Mips::BGEZALL:
+    case Mips::BLTZALL:
+    case Mips::BC1FL:
+    case Mips::BC1TL:
+      IsBranchLikely = true;
+      break;
+    default:
+      break;
+    }
+
+    // Delay slot filling is disabled at -O0, in microMIPS32R6, for branch-likely
+    // instructions, or for R5900 short loop branches.
     if (!CLOpts.disable_mips_delay_filler &&
         (TM.getOptLevel() != CodeGenOptLevel::None) &&
-        !(InMicroMipsMode && STI.hasMips32r6()) && !SkipForFixR5900) {
+        !(InMicroMipsMode && STI.hasMips32r6()) && !SkipForFixR5900 &&
+        !IsBranchLikely) {
 
       bool Filled = false;
       const auto BranchInfo =

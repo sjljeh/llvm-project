@@ -273,6 +273,10 @@ bool MipsInstPrinter::printAlias(const MCInst &MI, uint64_t Address,
     // beq $r0, $zero, $L2 => beqz $r0, $L2
     return isReg<Mips::R0_64>(MI, 1) &&
            printAlias("beqz", MI, Address, 0, 2, STI, OS, true);
+  case Mips::BEQL64:
+    // beql $r0, $zero, $L2 => beqzl $r0, $L2
+    return isReg<Mips::R0_64>(MI, 1) &&
+           printAlias("beqzl", MI, Address, 0, 2, STI, OS, true);
   case Mips::BNE:
   case Mips::BNE_MM:
     // bne $r0, $zero, $L2 => bnez $r0, $L2
