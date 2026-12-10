@@ -88,6 +88,7 @@ public:
   }
   void getCriticalPathRCs(RegClassVector &CriticalPathRCs) const override;
   bool enableMachinePipeliner() const override;
+  void overridePipelinerPolicy(MachinePipelinerPolicy &Policy) const override;
   bool useDFAforSMS() const override { return false; }
   bool useAA() const override { return true; }
 

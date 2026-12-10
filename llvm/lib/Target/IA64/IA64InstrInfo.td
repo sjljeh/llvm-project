@@ -1211,9 +1211,12 @@ defm BR_COND     : IA64BrB1All<0b000, "br.cond",  0>;
 defm BR_WEXIT    : IA64BrB1All<0b010, "br.wexit", 1>;
 defm BR_WTOP     : IA64BrB1All<0b011, "br.wtop",  1>;
 
+let Uses = [AR65], Defs = [AR65] in
 defm BR_CLOOP    : IA64BrB2All<0b101, "br.cloop">;
-defm BR_CEXIT    : IA64BrB2All<0b110, "br.cexit">;
-defm BR_CTOP     : IA64BrB2All<0b111, "br.ctop">;
+let Uses = [AR65, AR66], Defs = [AR65, AR66] in {
+  defm BR_CEXIT    : IA64BrB2All<0b110, "br.cexit">;
+  defm BR_CTOP     : IA64BrB2All<0b111, "br.ctop">;
+}
 
 let Defs = [AR64] in
 defm BR_CALL     : IA64BrB3All<"br.call">;
@@ -1899,6 +1902,7 @@ def SDT_IA64CallSeqStart : SDCallSeqStart<[SDTCisVT<0, i64>, SDTCisVT<1, i64>]>;
 def SDT_IA64CallSeqEnd   : SDCallSeqEnd<[SDTCisVT<0, i64>, SDTCisVT<1, i64>]>;
 def SDT_IA64LoadSym      : SDTypeProfile<1, 1, [SDTCisVT<0, i64>, SDTCisVT<1, i64>]>;
 def SDT_IA64BrCond       : SDTypeProfile<0, 2, [SDTCisVT<0, i1>, SDTCisVT<1, OtherVT>]>;
+def SDT_IA64BrCloop      : SDTypeProfile<0, 1, [SDTCisVT<0, OtherVT>]>;
 def SDT_IA64Shrp         : SDTypeProfile<1, 3, [SDTCisVT<0, i64>, SDTCisVT<1, i64>,
                                                 SDTCisVT<2, i64>, SDTCisVT<3, i64>]>;
 
@@ -1912,6 +1916,8 @@ def IA64retflag          : SDNode<"IA64ISD::RET_FLAG", SDTNone,
 def IA64load_global_addr : SDNode<"IA64ISD::LOAD_GLOBAL_ADDR", SDT_IA64LoadSym>;
 def IA64load_fptr        : SDNode<"IA64ISD::LOAD_FPTR", SDT_IA64LoadSym>;
 def IA64br_cond          : SDNode<"IA64ISD::BR_COND", SDT_IA64BrCond,
+                                  [SDNPHasChain]>;
+def IA64br_cloop         : SDNode<"IA64ISD::BR_CLOOP", SDT_IA64BrCloop,
                                   [SDNPHasChain]>;
 def IA64shrp             : SDNode<"IA64ISD::SHRP", SDT_IA64Shrp>;
 def IA64fmin             : SDNode<"IA64ISD::FMIN", SDTFPBinOp>;
@@ -1975,6 +1981,21 @@ let isCodeGenOnly = 1, isBranch = 1, isTerminator = 1, isBarrier = 1,
   }
 
   def BR_UNCOND_SPTK_MANY
+      : IA64NoPredInst<(outs), (ins brtarget25:$target25),
+                       "br.cond.sptk.many $target25", UnitB, ""> {
+    bits<21> target25;
+    let Inst{40-37} = 0b0100;
+    let Inst{36}    = target25{20};
+    let Inst{35}    = 0b0;
+    let Inst{34-33} = 0b00;
+    let Inst{32-13} = target25{19-0};
+    let Inst{12}    = 0b1;
+    let Inst{11-9}  = 0b000;
+    let Inst{8-6}   = 0b000;
+  }
+
+  let isBranch = 0, isCall = 1, isReturn = 1, isBarrier = 1, isTerminator = 1 in
+  def BR_TAIL_SPTK_MANY
       : IA64NoPredInst<(outs), (ins brtarget25:$target25),
                        "br.cond.sptk.many $target25", UnitB, ""> {
     bits<21> target25;
@@ -2148,7 +2169,23 @@ let isBranch = 1, isTerminator = 1 in {
   let isBarrier = 1, isIndirectBranch = 1, Defs = [B6], SchedRW = [WriteBr] in
   def PSEUDO_BR_IND  : IA64Pseudo<(outs), (ins GR:$target),
                                   "", [(brind GR:$target)]>;
+  let isNotDuplicable = 1, Uses = [AR65], Defs = [AR65], SchedRW = [WriteBr] in
+  def PSEUDO_BR_CLOOP : IA64Pseudo<(outs), (ins brtarget25:$target),
+                                   "", [(IA64br_cloop bb:$target)]>;
 }
+
+// Hardware counted-loop setup and standalone decrement pseudos.
+// PSEUDO_LOOP_SETUP_{REG,IMM} take the trip count N (>= 1), allocate a scratch
+// GR `$tmp` for `N - 1` (and `ar.ec = 1` on Itanium 1), and keep the original
+// trip count visible to pre-RA MachinePipeliner before expanding pre-sched.
+let hasSideEffects = 1, isNotDuplicable = 1, Defs = [AR65, AR66],
+    SchedRW = [WriteSysI] in {
+  def PSEUDO_LOOP_SETUP_REG : IA64Pseudo<(outs GR:$tmp), (ins GR:$count)>;
+  def PSEUDO_LOOP_SETUP_IMM : IA64Pseudo<(outs GR:$tmp), (ins i64imm:$count)>;
+}
+let hasSideEffects = 1, isNotDuplicable = 1, Uses = [AR65], Defs = [AR65],
+    SchedRW = [WriteSysI, WriteALU] in
+def PSEUDO_LOOP_DEC : IA64Pseudo<(outs PR_NO0:$dst, GR:$tmp), (ins)>;
 
 // Predicated select pseudos (expanded to mutex co-issue or serial select).
 let isSelect = 1, Constraints = "@earlyclobber $dst" in {
@@ -2206,6 +2243,11 @@ let hasSideEffects = 1 in {
     def PSEUDO_PR_SAVE      : IA64Pseudo<(outs), (ins)>;
     def PSEUDO_PR_RESTORE   : IA64Pseudo<(outs), (ins)>;
   }
+
+  let Uses = [AR65], SchedRW = [WriteSysI] in
+  def PSEUDO_LC_SAVE        : IA64Pseudo<(outs), (ins)>;
+  let Defs = [AR65], SchedRW = [WriteSysI] in
+  def PSEUDO_LC_RESTORE     : IA64Pseudo<(outs), (ins)>;
 }
 
 // Frame-index address materialization & register spill/reload pseudos

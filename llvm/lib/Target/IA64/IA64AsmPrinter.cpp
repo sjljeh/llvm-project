@@ -92,6 +92,7 @@ class IA64AsmPrinter : public AsmPrinter {
   bool PendingUnatSave = false;
   bool PendingPriUnatSave = false;
   bool PendingPrSave = false;
+  bool PendingLcSave = false;
   bool PendingVframe = false;
   bool PendingFframe = false;
 
@@ -189,6 +190,10 @@ class IA64AsmPrinter : public AsmPrinter {
       TS.emitUnwindSave("pr", IA64MFI.getSavePrReg());
       PendingPrSave = false;
     }
+    if (PendingLcSave) {
+      TS.emitUnwindSave("ar.lc", IA64MFI.getSaveLcReg());
+      PendingLcSave = false;
+    }
     if (PendingVframe) {
       TS.emitUnwindVframe(IA64MFI.getSaveSpReg());
       PendingVframe = false;
@@ -230,6 +235,11 @@ class IA64AsmPrinter : public AsmPrinter {
                Sub.getOperand(0).getReg() == IA64MFI.getSavePrReg()) {
       TS.emitUnwindSave("pr", IA64MFI.getSavePrReg(), SubIdx);
       PendingPrSave = false;
+    } else if (PendingLcSave && Opc == IA64::MOV_FROM_AR_I &&
+               Sub.getNumOperands() >= 2 && Sub.getOperand(0).isReg() &&
+               Sub.getOperand(0).getReg() == IA64MFI.getSaveLcReg()) {
+      TS.emitUnwindSave("ar.lc", IA64MFI.getSaveLcReg(), SubIdx);
+      PendingLcSave = false;
     } else if (PendingVframe && Opc == IA64::ADDS &&
                Sub.getNumOperands() >= 3 && Sub.getOperand(0).isReg() &&
                Sub.getOperand(0).getReg() == IA64MFI.getSaveSpReg()) {
@@ -336,6 +346,7 @@ class IA64AsmPrinter : public AsmPrinter {
         IA64MFI.getSaveUnatReg().isValid() && (!IsFunclet || HasGRSpill);
     PendingPriUnatSave = !IsFunclet && IA64MFI.getSavePriUnatReg().isValid();
     PendingPrSave = IA64MFI.getSavePrReg().isValid();
+    PendingLcSave = !IsFunclet && IA64MFI.getSaveLcReg().isValid();
     PendingVframe = !IsFunclet && HasFP && IA64MFI.getSaveSpReg().isValid();
     PendingFframe = !PendingVframe && IA64MFI.getFixedFrameSize() > 0;
 

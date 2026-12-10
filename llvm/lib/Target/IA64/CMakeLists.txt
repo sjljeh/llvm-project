@@ -22,6 +22,7 @@ add_llvm_target(IA64CodeGen
   IA64ISelDAGToDAG.cpp
   IA64ISelLowering.cpp
   IA64InstrInfo.cpp
+  IA64LoadPairOpt.cpp
   IA64MCInstLower.cpp
   IA64ParallelCompares.cpp
   IA64PrepareIfCvt.cpp

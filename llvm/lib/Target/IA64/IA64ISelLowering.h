@@ -75,6 +75,9 @@ enum NodeType : unsigned {
   /// Predicated conditional branch: (chain, pred_reg, dest_bb) -> chain.
   BR_COND,
 
+  /// Hardware counted-loop branch (`br.cloop`): (chain, dest_bb) -> chain.
+  BR_CLOOP,
+
   /// Indirect branch via branch register: (chain, target_gr) -> chain.
   BR_IND,
 

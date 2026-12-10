@@ -35,7 +35,7 @@ static cl::opt<bool> EnableIA64IfCvt(
     cl::desc("Enable IA-64 post-RA if-conversion (EPIC predication)"));
 
 static cl::opt<bool> EnableIA64Pipeliner(
-    "ia64-enable-pipeliner", cl::init(false), cl::Hidden,
+    "ia64-enable-pipeliner", cl::init(true), cl::Hidden,
     cl::desc("Enable IA-64 MachinePipeliner (Swing Modulo Scheduling)"));
 
 bool llvm::isIA64IfCvtEnabled() { return EnableIA64IfCvt; }
@@ -51,6 +51,7 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeIA64Target() {
   initializeIA64ExpandPreSchedPseudoLegacyPass(PR);
   initializeIA64PrepareIfCvtLegacyPass(PR);
   initializeIA64CleanupIfCvtPredsLegacyPass(PR);
+  initializeIA64LoadPairOptLegacyPass(PR);
   initializeIA64RSEFrameFinalizerLegacyPass(PR);
   initializeIA64ExpandPseudoLegacyPass(PR);
   initializeIA64StopBitLegacyPass(PR);
@@ -138,6 +139,12 @@ public:
     TargetPassConfig::addIRPasses();
   }
 
+  bool addPreISel() override {
+    if (getOptLevel() != CodeGenOptLevel::None)
+      addPass(createHardwareLoopsLegacyPass());
+    return false;
+  }
+
   bool addInstSelector() override {
     addPass(createIA64ISelDag(getIA64TargetMachine(), getOptLevel()));
     return false;
@@ -158,11 +165,14 @@ public:
       addPass(&IfConverterID);
       addPass(createIA64CleanupIfCvtPredsPass());
     }
+    if (getOptLevel() != CodeGenOptLevel::None)
+      addPass(createIA64LoadPairOptPass());
   }
 
   void addPreEmitPass() override {
     addPass(createIA64RSEFrameFinalizerPass());
     addPass(createIA64ExpandPseudoPass());
+    addPass(&BranchRelaxationPassID);
   }
 
   void addPreEmitPass2() override {
@@ -198,7 +208,8 @@ static bool isUnsafeForIA64AntiDepBreak(const MachineFunction &MF) {
   bool HasExistingAllocNeed =
       IA64MFI->getHasCalls() || IA64MFI->getForceAlloc() ||
       IA64MFI->getNeedsUnatSave() || IA64MFI->getNeedsPriUnatSave() ||
-      IA64MFI->getNeedsPrSave() || IA64MFI->getNumOuts() > 0;
+      IA64MFI->getNeedsPrSave() || IA64MFI->getNeedsLcSave() ||
+      IA64MFI->getNumOuts() > 0;
   for (const MachineBasicBlock &MBB : MF) {
     for (const MachineInstr &MI : MBB) {
       unsigned Opc = MI.getOpcode();
@@ -218,7 +229,7 @@ static bool isUnsafeForIA64AntiDepBreak(const MachineFunction &MF) {
           if (!MO.isReg() || !MO.getReg().isPhysical())
             continue;
           MCRegister Reg = MO.getReg().asMCReg();
-          if ((Reg >= IA64::R32 + NumIns && Reg <= IA64::R112) ||
+          if ((Reg >= IA64::R32 + NumIns && Reg <= IA64::R111) ||
               (Reg >= IA64::OUT0 && Reg <= IA64::OUT7)) {
             HasExistingAllocNeed = true;
             break;

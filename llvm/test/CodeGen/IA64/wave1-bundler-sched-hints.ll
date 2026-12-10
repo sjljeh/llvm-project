@@ -147,27 +147,31 @@ f:
 }
 
 ; 6. 32-byte loop and function alignment (`.p2align 5`) for optimal fetch-line
-;    alignment on Itanium 2 / Montecito / Tukwila / Poulson.
+;    alignment on Itanium 2 / Montecito / Tukwila / Poulson, and CPU-specific
+;    loop-backedge branch hints (`br.cond.sptk` on It2 vs `br.cond.dptk` on
+;    Poulson for a data-dependent non-counted loop).
 ; CHECK: {{(\.p2align|\.prefalign)[ \t]+5}}
 ; CHECK-LABEL: aligned_loop:
 ; CHECK: .p2align{{[ \t]+}}5
 ; IT2: br.cond.sptk.
 ; POULSON: br.cond.dptk.
-define i64 @aligned_loop(ptr %arr, i64 %n) {
+define i64 @aligned_loop(ptr %arr, ptr %out) {
 entry:
-  %cmp0 = icmp sgt i64 %n, 0
+  %v0 = load i64, ptr %arr, align 8
+  %cmp0 = icmp ne i64 %v0, 0
   br i1 %cmp0, label %loop, label %done
 loop:
-  %i = phi i64 [ 0, %entry ], [ %inc, %loop ]
+  %p = phi ptr [ %arr, %entry ], [ %nextp, %loop ]
   %acc = phi i64 [ 0, %entry ], [ %next, %loop ]
-  %gep = getelementptr inbounds i64, ptr %arr, i64 %i
-  %v = load i64, ptr %gep, align 8
+  %v = load i64, ptr %p, align 8
   %next = add i64 %acc, %v
-  %inc = add nuw nsw i64 %i, 1
-  %cond = icmp slt i64 %inc, %n
+  %nextp = getelementptr inbounds i64, ptr %p, i64 1
+  %cond = icmp ne i64 %v, 0
   br i1 %cond, label %loop, label %done, !prof !22
 done:
   %res = phi i64 [ 0, %entry ], [ %next, %loop ]
+  store i64 %res, ptr %out, align 8
+  call void @hot_sink()
   ret i64 %res
 }
 

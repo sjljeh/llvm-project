@@ -75,7 +75,7 @@ enum TOF : unsigned char {
 bool isIA64IfCvtEnabled();
 
 /// Returns true when IA-64 Swing Modulo Scheduling (MachinePipeliner) is
-/// enabled (-ia64-enable-pipeliner, default false).
+/// enabled (-ia64-enable-pipeliner, default true at -O2/-O3).
 bool isIA64PipelinerEnabled();
 
 //===----------------------------------------------------------------------===//
@@ -123,6 +123,17 @@ public:
 
 class IA64CleanupIfCvtPredsPass
     : public OptionalPassInfoMixin<IA64CleanupIfCvtPredsPass> {
+public:
+  PreservedAnalyses run(MachineFunction &MF,
+                        MachineFunctionAnalysisManager &MFAM);
+
+  MachineFunctionProperties getRequiredProperties() const {
+    return MachineFunctionProperties().setNoVRegs();
+  }
+};
+
+class IA64LoadPairOptPass
+    : public OptionalPassInfoMixin<IA64LoadPairOptPass> {
 public:
   PreservedAnalyses run(MachineFunction &MF,
                         MachineFunctionAnalysisManager &MFAM);
@@ -185,6 +196,7 @@ FunctionPass *createIA64ParallelComparesPass();
 FunctionPass *createIA64ExpandPreSchedPseudoPass();
 FunctionPass *createIA64PrepareIfCvtPass();
 FunctionPass *createIA64CleanupIfCvtPredsPass();
+FunctionPass *createIA64LoadPairOptPass();
 FunctionPass *createIA64RSEFrameFinalizerPass();
 FunctionPass *createIA64ExpandPseudoPass();
 FunctionPass *createIA64StopBitPass();
@@ -196,6 +208,7 @@ void initializeIA64ParallelComparesLegacyPass(PassRegistry &);
 void initializeIA64ExpandPreSchedPseudoLegacyPass(PassRegistry &);
 void initializeIA64PrepareIfCvtLegacyPass(PassRegistry &);
 void initializeIA64CleanupIfCvtPredsLegacyPass(PassRegistry &);
+void initializeIA64LoadPairOptLegacyPass(PassRegistry &);
 void initializeIA64RSEFrameFinalizerLegacyPass(PassRegistry &);
 void initializeIA64ExpandPseudoLegacyPass(PassRegistry &);
 void initializeIA64StopBitLegacyPass(PassRegistry &);

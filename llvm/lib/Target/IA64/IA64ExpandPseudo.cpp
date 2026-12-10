@@ -1367,6 +1367,89 @@ static void expandCopyBR(MachineBasicBlock &MBB, MachineInstr &MI,
 
 /// Pre-sched pseudo expansion running at the start of addPreSched2() (before
 /// IA64PrepareIfCvt, IfConverter, and PostMachineScheduler). Expands non-RSE
+static void expandLoopSetup(MachineBasicBlock &MBB, MachineInstr &MI,
+                            const IA64Subtarget &STI,
+                            const IA64InstrInfo &TII) {
+  DebugLoc DL = MI.getDebugLoc();
+  uint32_t MIFlags = MI.getFlags();
+  Register TmpReg = MI.getOperand(0).getReg();
+
+  if (MI.getOpcode() == IA64::PSEUDO_LOOP_SETUP_IMM) {
+    int64_t LCVal = MI.getOperand(1).getImm() - 1;
+    if (LCVal == 0) {
+      BuildMI(MBB, MI, DL, TII.get(IA64::MOV_TO_AR_I), IA64::AR65)
+          .addReg(IA64::R0)
+          .addReg(IA64::P0)
+          .setMIFlags(MIFlags);
+    } else {
+      emitMovImm64(MBB, MI, DL, TII, TmpReg, LCVal, MIFlags, /*IsDead=*/false);
+      BuildMI(MBB, MI, DL, TII.get(IA64::MOV_TO_AR_I), IA64::AR65)
+          .addReg(TmpReg, RegState::Kill)
+          .addReg(IA64::P0)
+          .setMIFlags(MIFlags);
+    }
+  } else {
+    assert(MI.getOpcode() == IA64::PSEUDO_LOOP_SETUP_REG);
+    const MachineOperand &CntOp = MI.getOperand(1);
+    RegState CntState = getKillRegState(CntOp.isKill()) |
+                        getUndefRegState(CntOp.isUndef()) |
+                        getRenamableRegState(CntOp.isRenamable());
+    BuildMI(MBB, MI, DL, TII.get(IA64::ADDS), TmpReg)
+        .addImm(-1)
+        .addReg(CntOp.getReg(), CntState)
+        .addReg(IA64::P0)
+        .setMIFlags(MIFlags);
+    BuildMI(MBB, MI, DL, TII.get(IA64::MOV_TO_AR_I), IA64::AR65)
+        .addReg(TmpReg, RegState::Kill)
+        .addReg(IA64::P0)
+        .setMIFlags(MIFlags);
+  }
+
+  // On Itanium 1 (Merced), also initialize ar.ec = 1 for counted loops.
+  if (STI.isItanium1()) {
+    BuildMI(MBB, MI, DL, TII.get(IA64::ADDS), TmpReg)
+        .addImm(1)
+        .addReg(IA64::R0)
+        .addReg(IA64::P0)
+        .setMIFlags(MIFlags);
+    BuildMI(MBB, MI, DL, TII.get(IA64::MOV_TO_AR_I), IA64::AR66)
+        .addReg(TmpReg, RegState::Kill)
+        .addReg(IA64::P0)
+        .setMIFlags(MIFlags);
+  }
+}
+
+static void expandLoopDec(MachineBasicBlock &MBB, MachineInstr &MI,
+                          const IA64InstrInfo &TII) {
+  DebugLoc DL = MI.getDebugLoc();
+  uint32_t MIFlags = MI.getFlags();
+  Register DstPred = MI.getOperand(0).getReg();
+  Register TmpReg = MI.getOperand(1).getReg();
+
+  BuildMI(MBB, MI, DL, TII.get(IA64::MOV_FROM_AR_I), TmpReg)
+      .addReg(IA64::AR65)
+      .addReg(IA64::P0)
+      .setMIFlags(MIFlags);
+  // cmp.eq p0, DstPred = TmpReg, r0  =>  DstPred = (ar.lc != 0).
+  BuildMI(MBB, MI, DL, TII.get(IA64::CMP_EQ))
+      .addReg(IA64::P0, RegState::Define | RegState::Dead)
+      .addReg(DstPred, RegState::Define)
+      .addReg(TmpReg)
+      .addReg(IA64::R0)
+      .addReg(IA64::P0)
+      .setMIFlags(MIFlags);
+  BuildMI(MBB, MI, DL, TII.get(IA64::ADDS), TmpReg)
+      .addImm(-1)
+      .addReg(TmpReg)
+      .addReg(DstPred)
+      .addReg(TmpReg, RegState::Implicit)
+      .setMIFlags(MIFlags);
+  BuildMI(MBB, MI, DL, TII.get(IA64::MOV_TO_AR_I), IA64::AR65)
+      .addReg(TmpReg, RegState::Kill)
+      .addReg(DstPred)
+      .setMIFlags(MIFlags);
+}
+
 /// pseudos so IfConverter can predicate them and PostMachineScheduler can
 /// schedule their multi-instruction latencies (e.g., setf.sig -> xma -> getf,
 /// addl -> ld8, mutex co-issue selects).
@@ -1441,6 +1524,19 @@ static bool runIA64ExpandPreSchedPseudo(MachineFunction &MF) {
 
       case IA64::PSEUDO_SELECT_FR:
         expandSelectFR(MBB, MI, TII, TRI);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+
+      case IA64::PSEUDO_LOOP_SETUP_REG:
+      case IA64::PSEUDO_LOOP_SETUP_IMM:
+        expandLoopSetup(MBB, MI, STI, TII);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+
+      case IA64::PSEUDO_LOOP_DEC:
+        expandLoopDec(MBB, MI, TII);
         MI.eraseFromParent();
         Changed = true;
         break;
@@ -1656,9 +1752,8 @@ static bool runIA64ExpandPseudo(MachineFunction &MF,
       }
 
       case IA64::PSEUDO_TAIL_CALL: {
-        auto BrMI = BuildMI(MBB, MI, DL, TII.get(IA64::BR_COND_SPTK_MANY))
+        auto BrMI = BuildMI(MBB, MI, DL, TII.get(IA64::BR_TAIL_SPTK_MANY))
                         .add(MI.getOperand(0))
-                        .addReg(IA64::P0)
                         .addReg(IA64::R1, RegState::Implicit)
                         .addReg(IA64::R12, RegState::Implicit)
                         .addReg(IA64::B0, RegState::Implicit)
@@ -1736,6 +1831,32 @@ static bool runIA64ExpandPseudo(MachineFunction &MF,
         Changed = true;
         break;
       }
+
+      case IA64::PSEUDO_BR_CLOOP: {
+        const MachineOperand &TgtOp = MI.getOperand(0);
+        const MachineBasicBlock *TargetMBB =
+            TgtOp.isMBB() ? TgtOp.getMBB() : nullptr;
+        unsigned BrOpc = TII.selectCloopBranchOpcode(TargetMBB);
+        BuildMI(MBB, MI, DL, TII.get(BrOpc))
+            .add(TgtOp)
+            .setMIFlags(MIFlags);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+      }
+
+      case IA64::PSEUDO_LOOP_SETUP_REG:
+      case IA64::PSEUDO_LOOP_SETUP_IMM:
+        expandLoopSetup(MBB, MI, STI, TII);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+
+      case IA64::PSEUDO_LOOP_DEC:
+        expandLoopDec(MBB, MI, TII);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
 
       case IA64::PSEUDO_BR_IND: {
         const MachineOperand &TgtOp = MI.getOperand(0);

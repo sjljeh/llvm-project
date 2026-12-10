@@ -770,19 +770,32 @@ bool isPureNonOrderedLoad(const MachineInstr &MI, uint64_t TS) {
   return true;
 }
 
+bool isNonOrderedMemOp(const MachineInstr &MI, uint64_t TS) {
+  if (!MI.mayLoadOrStore())
+    return false;
+  if (MI.hasOrderedMemoryRef() || MI.hasUnmodeledSideEffects() ||
+      IA64::isCheckLoad(TS))
+    return false;
+  for (const MachineMemOperand *MMO : MI.memoperands()) {
+    if (MMO->isVolatile() || MMO->isAtomic())
+      return false;
+  }
+  return true;
+}
+
 /// Return true if \p X (currently earlier) and \p Y (currently later) within
 /// the same stop group can legally swap without violating architectural DVs,
 /// memory ordering, unwind boundaries, or MachineVerifier invariants.
 bool canSwapInGroup(const PendingInst &X, const PendingInst &Y,
-                    const TargetRegisterInfo *TRI) {
+                    const IA64InstrInfo *TII, const TargetRegisterInfo *TRI) {
   const MachineInstr &MX = *X.MI;
   const MachineInstr &MY = *Y.MI;
 
   // Never reorder instructions with group/slot placement constraints, epilogue
-  // SP restore (`.restore sp` slot-0 anchor), control flow, traps, or
-  // unmodeled side effects. Independent FrameSetup / FrameDestroy instructions
-  // with no register/memory dependency may reorder safely because
-  // IA64AsmPrinter records exact sub-instruction slot timestamps.
+  // SP restore (`.restore sp` anchor), control flow, traps, or unmodeled side
+  // effects. Independent FrameSetup / FrameDestroy instructions with no
+  // register/memory dependency may reorder safely because IA64AsmPrinter
+  // records exact sub-instruction slot timestamps.
   auto isPinned = [](const PendingInst &P, const MachineInstr &MI) {
     return P.MustBeFirst || P.MustBeLast || P.MustBeSlot2 ||
            isEpilogueSpRestore(MI) || MI.isCall() || MI.isBranch() ||
@@ -793,10 +806,17 @@ bool canSwapInGroup(const PendingInst &X, const PendingInst &Y,
     return false;
 
   // Independent pure non-volatile, non-atomic, non-check loads may freely swap
-  // within an instruction group; preserve order if either is a store/ordered.
+  // within an instruction group; stores/loads proven trivially disjoint may
+  // also swap so consecutive independent stores pack cleanly into `.mmi`.
   if (MX.mayLoadOrStore() && MY.mayLoadOrStore()) {
-    if (!isPureNonOrderedLoad(MX, X.TSFlags) ||
-        !isPureNonOrderedLoad(MY, Y.TSFlags))
+    bool BothPureLoads =
+        isPureNonOrderedLoad(MX, X.TSFlags) &&
+        isPureNonOrderedLoad(MY, Y.TSFlags);
+    bool DisjointMem =
+        !BothPureLoads && isNonOrderedMemOp(MX, X.TSFlags) &&
+        isNonOrderedMemOp(MY, Y.TSFlags) &&
+        TII->areMemAccessesTriviallyDisjoint(MX, MY);
+    if (!BothPureLoads && !DisjointMem)
       return false;
   }
 
@@ -1061,6 +1081,7 @@ bool fitsInCycle(const DispersalState &S, const DispersalLimits &Limits,
 void packStopGroupWindow(MachineBasicBlock &MBB,
                          SmallVectorImpl<PendingInst> &Pending,
                          unsigned WStart, unsigned K, bool WindowStartsGroup,
+                         const IA64InstrInfo *TII,
                          const TargetRegisterInfo *TRI,
                          const DispersalLimits &Limits) {
   assert(K >= 2 && K <= 12);
@@ -1070,7 +1091,7 @@ void packStopGroupWindow(MachineBasicBlock &MBB,
   uint16_t DepMask[12] = {};
   for (unsigned I = 0; I < K; ++I) {
     for (unsigned J = I + 1; J < K; ++J) {
-      if (!canSwapInGroup(Pending[WStart + I], Pending[WStart + J], TRI)) {
+      if (!canSwapInGroup(Pending[WStart + I], Pending[WStart + J], TII, TRI)) {
         DepMask[J] |= static_cast<uint16_t>(1U << I);
       }
     }
@@ -1397,6 +1418,7 @@ void packStopGroupWindow(MachineBasicBlock &MBB,
 
 void optimizeStopGroups(MachineBasicBlock &MBB,
                         SmallVectorImpl<PendingInst> &Pending,
+                        const IA64InstrInfo *TII,
                         const TargetRegisterInfo *TRI,
                         const DispersalLimits &Limits) {
   const unsigned N = static_cast<unsigned>(Pending.size());
@@ -1417,8 +1439,8 @@ void optimizeStopGroups(MachineBasicBlock &MBB,
       for (unsigned WStart = GStart; WStart < GEnd; WStart += 12) {
         unsigned K = std::min<unsigned>(12U, GEnd - WStart);
         if (K >= 2)
-          packStopGroupWindow(MBB, Pending, WStart, K, WStart == GStart, TRI,
-                              Limits);
+          packStopGroupWindow(MBB, Pending, WStart, K, WStart == GStart, TII,
+                              TRI, Limits);
       }
 
       Pending[GEnd - 1].StopAfter = GroupHadStop;
@@ -1602,13 +1624,16 @@ int scoreCandidate(const BundleMatch &M, ArrayRef<PendingInst> Slice,
         Score += 20;
     } else {
       // Itanium 2 / Montecito / Tukwila (Doc 323602-001 Table 4-119):
-      // mid-bundle stop in bundle 0 incurs a 6-syllable dispersal hit, and
-      // 3-syllable hit in bundle 1 vs 0-syllable hit for end-of-bundle stop.
+      // A mid-bundle stop only harms dispersal when the post-stop group
+      // continues past this bundle (!M.EndsGroup) and needs a full 6-wide
+      // window. When the post-stop group finishes inside this bundle
+      // (M.EndsGroup), `.m;mi`/`.mi;i` costs zero extra cycles while saving
+      // an entire 16-byte 2-NOP bundle.
       if (!Limits.OptSize) {
-        if (CurCycle.BundlesInCycle == 0)
-          Score -= 850;
+        if (M.EndsGroup)
+          Score -= (CurCycle.BundlesInCycle == 0) ? 120 : 50;
         else
-          Score -= 500;
+          Score -= (CurCycle.BundlesInCycle == 0) ? 650 : 200;
       } else {
         Score += 20;
       }
@@ -1637,10 +1662,25 @@ int scoreCandidate(const BundleMatch &M, ArrayRef<PendingInst> Slice,
 
   addSlotsToDispersal(NextCycle, M.Template, Slice, M, 0, PreStopEnd, Limits);
   bool IsFourth = (CurCycle.BundlesInCycle == 3);
-  if (fitsInCycle(NextCycle, Limits, IsFourth, HasNonBranchInPreStop))
-    Score += 1000;
-  else if (CurCycle.BundlesInCycle > 0)
-    Score -= 1000;
+  bool FitsInCurCycle =
+      fitsInCycle(NextCycle, Limits, IsFourth, HasNonBranchInPreStop);
+  if (M.EndsGroup) {
+    // Finishing the stop group inside the current cycle saves a full cycle.
+    if (FitsInCurCycle)
+      Score += 600;
+    else if (CurCycle.BundlesInCycle > 0)
+      Score -= 300;
+  } else {
+    // When the instruction group continues into another bundle anyway, never
+    // drop real instructions from a non-stop bundle (creating a 1-instruction
+    // 2-NOP bundle) just to avoid hardware split-issue before a full bundle.
+    if (FitsInCurCycle)
+      Score += 250;
+    else if (CurCycle.BundlesInCycle > 0)
+      Score -= 100;
+    if (!IsMLX && M.Count == 1 && Slice.size() > 1)
+      Score -= 300;
+  }
 
   // On Merced, `.mmf` always forces split-issue after itself; penalize mid-group.
   if (Limits.MMFAlwaysSplits && BaseT == 0x0E && !M.EndsGroup)
@@ -1962,7 +2002,7 @@ void emitPackedRun(MachineFunction &MF, MachineBasicBlock &MBB,
   }
 
   // Template-aware intra-group packing before bundle template selection.
-  optimizeStopGroups(MBB, Pending, TRI, Limits);
+  optimizeStopGroups(MBB, Pending, TII, TRI, Limits);
 
   SmallVector<EmittedBundleInfo, 8> EmittedBundles;
   unsigned Pos = 0;
@@ -2262,15 +2302,6 @@ static bool runIA64BundlerPass(MachineFunction &MF) {
       }
       PrevWasFrameSetup = CurIsFrameSetup;
 
-      // Align epilogue SP-restore (`adds sp = N, sp`) to Slot 0 of its bundle
-      // so IA64AsmPrinter's `.restore sp` directive records the exact slot.
-      if (!Pending.empty() && isEpilogueSpRestore(MI)) {
-        emitPackedRun(MF, MBB, TII, TRI, Limits, Pending, PendingMetas,
-                      AtGroupStart, Cycle, BundleAddrParity, LastBundleHeader,
-                      /*ForceEndStop=*/false);
-        Changed = true;
-      }
-
       // Verify architectural DV legality via IA64MCChecker (critical for
       // consecutive terminators where IA64StopBitPass cannot insert a
       // non-terminator IA64::STOP between two terminators).
@@ -2361,13 +2392,13 @@ static bool runIA64BundlerPass(MachineFunction &MF) {
   // emitted bundle contains a call instruction.
   auto bundleContainsCall = [](const MachineBasicBlock &MBB,
                                const MachineInstr &MI) -> bool {
-    if (MI.isCall())
+    if (MI.isCall() && !MI.isReturn())
       return true;
     if (!MI.isBundle())
       return false;
     for (auto MII = std::next(MI.getIterator()), MIE = MBB.instr_end();
          MII != MIE && MII->isInsideBundle(); ++MII) {
-      if (MII->isCall())
+      if (MII->isCall() && !MII->isReturn())
         return true;
     }
     return false;

@@ -28,6 +28,8 @@
 namespace llvm {
 
 class APInt;
+class AssumptionCache;
+struct HardwareLoopInfo;
 class Instruction;
 class Loop;
 class OptimizationRemarkEmitter;
@@ -75,6 +77,11 @@ public:
   void getUnrollingPreferences(Loop *L, ScalarEvolution &SE,
                                TTI::UnrollingPreferences &UP,
                                OptimizationRemarkEmitter *ORE) const override;
+
+  bool isHardwareLoopProfitable(Loop *L, ScalarEvolution &SE,
+                                AssumptionCache &AC,
+                                TargetLibraryInfo *LibInfo,
+                                HardwareLoopInfo &HWLoopInfo) const override;
 
   InstructionCost getBranchMispredictPenalty() const override {
     return ST->getSchedModel().MispredictPenalty;

@@ -61,6 +61,10 @@ class IA64MachineFunctionInfo : public MachineFunctionInfo {
   /// Stacked local GR assigned to bulk-save caller's preserved predicates (pr).
   MCRegister SavePrReg;
 
+  /// Stacked local GR assigned to save caller's callee-saved loop count
+  /// register ar.lc (AR65) when hardware counted loops are used.
+  MCRegister SaveLcReg;
+
   /// Frame index of the start of the variadic argument homing area.
   int VarArgsFrameIndex = 0;
 
@@ -92,6 +96,14 @@ class IA64MachineFunctionInfo : public MachineFunctionInfo {
 
   /// True if callee-saved predicates (p1..p5, p16..p63) require saving pr.
   bool NeedsPrSave = false;
+
+  /// True if this function writes callee-saved ar.lc (AR65) and must save/
+  /// restore it in a stacked local GR.
+  bool NeedsLcSave = false;
+
+  /// True if any outgoing call passes arguments on the stack beyond the
+  /// mandatory 16-byte caller scratch area.
+  bool HasStackCallArgs = false;
 
   /// True once IA64ExpandPseudoPass has expanded all CodeGen pseudos.
   bool ExpandedPseudos = false;
@@ -147,6 +159,9 @@ public:
   MCRegister getSavePrReg() const { return SavePrReg; }
   void setSavePrReg(MCRegister Reg) { SavePrReg = Reg; }
 
+  MCRegister getSaveLcReg() const { return SaveLcReg; }
+  void setSaveLcReg(MCRegister Reg) { SaveLcReg = Reg; }
+
   int getVarArgsFrameIndex() const { return VarArgsFrameIndex; }
   void setVarArgsFrameIndex(int FI) { VarArgsFrameIndex = FI; }
 
@@ -176,6 +191,12 @@ public:
 
   bool getNeedsPrSave() const { return NeedsPrSave; }
   void setNeedsPrSave(bool V) { NeedsPrSave = V; }
+
+  bool getNeedsLcSave() const { return NeedsLcSave; }
+  void setNeedsLcSave(bool V) { NeedsLcSave = V; }
+
+  bool getHasStackCallArgs() const { return HasStackCallArgs; }
+  void setHasStackCallArgs(bool V) { HasStackCallArgs = V; }
 
   bool getExpandedPseudos() const { return ExpandedPseudos; }
   void setExpandedPseudos(bool V) { ExpandedPseudos = V; }

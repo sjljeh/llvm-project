@@ -17,6 +17,7 @@
 #include "llvm/CodeGen/LibcallLoweringInfo.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineMemOperand.h"
+#include "llvm/CodeGen/MachinePipeliner.h"
 #include "llvm/CodeGen/MachineScheduler.h"
 #include "llvm/CodeGen/MacroFusion.h"
 #include "llvm/CodeGen/PseudoSourceValue.h"
@@ -55,6 +56,13 @@ IA64Subtarget::initializeSubtargetDependencies(StringRef CPU, StringRef TuneCPU,
 
 bool IA64Subtarget::enableMachinePipeliner() const {
   return isIA64PipelinerEnabled();
+}
+
+void IA64Subtarget::overridePipelinerPolicy(
+    MachinePipelinerPolicy &Policy) const {
+  // Limit pipelined kernel register pressure so SWP schedules do not spill
+  // inside the kernel or inflate stacked RSE frame size.
+  Policy.ShouldLimitRegPressure = true;
 }
 
 void IA64Subtarget::overrideSchedPolicy(MachineSchedPolicy &Policy,

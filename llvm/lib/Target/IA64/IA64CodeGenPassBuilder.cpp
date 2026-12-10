@@ -15,6 +15,8 @@
 #include "IA64AsmPrinter.h"
 #include "IA64TargetMachine.h"
 #include "llvm/CodeGen/AtomicExpand.h"
+#include "llvm/CodeGen/BranchRelaxation.h"
+#include "llvm/CodeGen/HardwareLoops.h"
 #include "llvm/CodeGen/IfConversion.h"
 #include "llvm/CodeGen/MachineCombiner.h"
 #include "llvm/IR/PassInstrumentation.h"
@@ -45,6 +47,7 @@ protected:
            isIA64PipelinerEnabled();
   }
   void addIRPasses(PassManagerWrapper &PMW) override;
+  void addPreISel(PassManagerWrapper &PMW) override;
   Error addInstSelector(PassManagerWrapper &PMW) override;
   void addILPOpts(PassManagerWrapper &PMW) override;
   void addPreSched2(PassManagerWrapper &PMW) override;
@@ -60,6 +63,11 @@ protected:
 void IA64CodeGenPassBuilder::addIRPasses(PassManagerWrapper &PMW) {
   addFunctionPass(AtomicExpandPass(getTM()), PMW);
   Base::addIRPasses(PMW);
+}
+
+void IA64CodeGenPassBuilder::addPreISel(PassManagerWrapper &PMW) {
+  if (getOptLevel() != CodeGenOptLevel::None)
+    addFunctionPass(HardwareLoopsPass(), PMW);
 }
 
 Error IA64CodeGenPassBuilder::addInstSelector(PassManagerWrapper &PMW) {
@@ -81,11 +89,14 @@ void IA64CodeGenPassBuilder::addPreSched2(PassManagerWrapper &PMW) {
     addMachineFunctionPass(IfConverterPass(), PMW);
     addMachineFunctionPass(IA64CleanupIfCvtPredsPass(), PMW);
   }
+  if (getOptLevel() != CodeGenOptLevel::None)
+    addMachineFunctionPass(IA64LoadPairOptPass(), PMW);
 }
 
 void IA64CodeGenPassBuilder::addPreEmitPass(PassManagerWrapper &PMW) {
   addMachineFunctionPass(IA64RSEFrameFinalizerPass(), PMW);
   addMachineFunctionPass(IA64ExpandPseudoPass(), PMW);
+  addMachineFunctionPass(BranchRelaxationPass(), PMW);
 }
 
 void IA64CodeGenPassBuilder::addPreEmitPass2(PassManagerWrapper &PMW) {

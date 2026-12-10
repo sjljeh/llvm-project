@@ -12,7 +12,10 @@
 //===----------------------------------------------------------------------===//
 
 #include "IA64TargetTransformInfo.h"
+#include "IA64.h"
 #include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/ScalarEvolution.h"
+#include "llvm/Analysis/ScalarEvolutionExpressions.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/InstrTypes.h"
 #include "llvm/IR/Instructions.h"
@@ -91,10 +94,163 @@ void IA64TTIImpl::getUnrollingPreferences(
   UP.Runtime = true;
   UP.DefaultUnrollRuntimeCount = 4;
   UP.PartialThreshold = ST->isPoulson() ? 160 : 120;
-  if (L->isInnermost() && L->getNumBlocks() == 1 && InstCount <= 20)
+  // Coordinate unrolling with Swing Modulo Scheduling (MachinePipeliner):
+  // avoid over-unrolling compact single-BB counted loops so SWP can form
+  // tight multi-stage kernels without blowing register pressure.
+  bool SwpCandidate =
+      isIA64PipelinerEnabled() && OptLevel >= CodeGenOptLevel::Default &&
+      L->isInnermost() && L->getNumBlocks() == 1 && InstCount <= 20 &&
+      SE.hasLoopInvariantBackedgeTakenCount(L);
+  if (SwpCandidate) {
+    UP.DefaultUnrollRuntimeCount = HasFP ? 2 : 4;
+    UP.MaxCount = HasFP ? 2 : 4;
+  } else if (L->isInnermost() && L->getNumBlocks() == 1 && InstCount <= 20) {
     UP.MaxCount = HasFP ? 4 : 8;
-  else
+  } else {
     UP.MaxCount = 4;
+  }
+}
+
+static bool isInlineIA64Intrinsic(const IntrinsicInst &II) {
+  switch (II.getIntrinsicID()) {
+  case Intrinsic::lifetime_start:
+  case Intrinsic::lifetime_end:
+  case Intrinsic::dbg_declare:
+  case Intrinsic::dbg_value:
+  case Intrinsic::dbg_label:
+  case Intrinsic::assume:
+  case Intrinsic::expect:
+  case Intrinsic::expect_with_probability:
+  case Intrinsic::prefetch:
+  case Intrinsic::bswap:
+  case Intrinsic::ctpop:
+  case Intrinsic::ctlz:
+  case Intrinsic::cttz:
+  case Intrinsic::fshl:
+  case Intrinsic::fshr:
+  case Intrinsic::abs:
+  case Intrinsic::smin:
+  case Intrinsic::smax:
+  case Intrinsic::umin:
+  case Intrinsic::umax:
+  case Intrinsic::fma:
+  case Intrinsic::fmuladd:
+  case Intrinsic::fabs:
+  case Intrinsic::copysign:
+  case Intrinsic::minnum:
+  case Intrinsic::maxnum:
+  case Intrinsic::minimum:
+  case Intrinsic::maximum:
+    return true;
+  case Intrinsic::sqrt:
+    return II.getType()->isFloatTy() || II.getType()->isDoubleTy();
+  default:
+    return false;
+  }
+}
+
+bool IA64TTIImpl::isHardwareLoopProfitable(
+    Loop *L, ScalarEvolution &SE, AssumptionCache &AC,
+    TargetLibraryInfo *LibInfo, HardwareLoopInfo &HWLoopInfo) const {
+  if (OptLevel == CodeGenOptLevel::None)
+    return false;
+
+  // IA-64 has a single hardware loop count register (ar.lc); only convert
+  // innermost loops without nesting.
+  if (!L->isInnermost())
+    return false;
+
+  if (!SE.hasLoopInvariantBackedgeTakenCount(L))
+    return false;
+
+  const SCEV *BackedgeTakenCount = SE.getBackedgeTakenCount(L);
+  if (isa<SCEVCouldNotCompute>(BackedgeTakenCount))
+    return false;
+
+  // Trip count = BackedgeTakenCount + 1 must fit in 64 bits without wrapping
+  // constant UINT64_MAX -> 0 (HardwareLoopsPass checks runtime entry guards).
+  unsigned BETCBits = SE.getTypeSizeInBits(BackedgeTakenCount->getType());
+  if (BETCBits > 64)
+    return false;
+  if (const auto *C = dyn_cast<SCEVConstant>(BackedgeTakenCount)) {
+    if (BETCBits == 64 && C->getAPInt().isAllOnes())
+      return false;
+  }
+
+  // Skip degenerate 1-iteration loops where ar.lc callee-save overhead outweighs
+  // br.cloop savings.
+  unsigned ConstTC = SE.getSmallConstantTripCount(L);
+  if (ConstTC == 1)
+    return false;
+
+  unsigned InstCount = 0;
+  for (const BasicBlock *BB : L->getBlocks()) {
+    for (const Instruction &I : *BB) {
+      if (I.isLifetimeStartOrEnd())
+        continue;
+      if (++InstCount > 2048)
+        return false;
+
+      if (isa<InvokeInst>(&I) || isa<CatchSwitchInst>(&I) ||
+          isa<CatchPadInst>(&I) || isa<CleanupPadInst>(&I) ||
+          isa<ResumeInst>(&I) || isa<LandingPadInst>(&I) ||
+          isa<IndirectBrInst>(&I) || isa<CallBrInst>(&I))
+        return false;
+
+      if (const auto *AI = dyn_cast<AllocaInst>(&I)) {
+        if (!AI->isStaticAlloca())
+          return false;
+        continue;
+      }
+
+      if (const auto *CB = dyn_cast<CallBase>(&I)) {
+        if (CB->isInlineAsm())
+          return false;
+        const auto *II = dyn_cast<IntrinsicInst>(CB);
+        if (!II)
+          return false;
+        switch (II->getIntrinsicID()) {
+        case Intrinsic::set_loop_iterations:
+        case Intrinsic::test_set_loop_iterations:
+        case Intrinsic::start_loop_iterations:
+        case Intrinsic::test_start_loop_iterations:
+        case Intrinsic::loop_decrement:
+        case Intrinsic::loop_decrement_reg:
+          return false;
+        default:
+          if (!isInlineIA64Intrinsic(*II))
+            return false;
+          break;
+        }
+        continue;
+      }
+
+      // Reject operations lowered to runtime libcalls (frem, f80 fdiv,
+      // >64-bit integer div/rem). Note i64 sdiv/udiv and f32/f64 fdiv are
+      // inlined via frcpa Newton-Raphson on IA-64, but avoid converting
+      // division-heavy loops where ar.lc offers negligible benefit over NR.
+      unsigned Opc = I.getOpcode();
+      if (Opc == Instruction::FRem)
+        return false;
+      if (Opc == Instruction::FDiv &&
+          (!I.getType()->isFloatTy() && !I.getType()->isDoubleTy()))
+        return false;
+      if ((Opc == Instruction::SDiv || Opc == Instruction::UDiv ||
+           Opc == Instruction::SRem || Opc == Instruction::URem) &&
+          I.getType()->getScalarSizeInBits() > 64)
+        return false;
+    }
+  }
+
+  LLVMContext &C = L->getHeader()->getContext();
+  HWLoopInfo.CounterInReg = false;
+  HWLoopInfo.IsNestingLegal = false;
+  // Keep entry guards outside the preheader so `mov ar.lc = N - 1` executes
+  // only when the loop actually runs (>= 1 iteration) and never underflows.
+  HWLoopInfo.PerformEntryTest = false;
+  HWLoopInfo.CountType = Type::getInt64Ty(C);
+  HWLoopInfo.LoopDecrement = ConstantInt::get(HWLoopInfo.CountType, 1);
+  return true;
 }
 
 InstructionCost IA64TTIImpl::getIntImmCost(const APInt &Imm, Type *Ty,

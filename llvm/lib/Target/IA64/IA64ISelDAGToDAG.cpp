@@ -88,6 +88,9 @@ private:
   void selectCALL(SDNode *N, unsigned Opcode);
   bool selectPostIncLoad(LoadSDNode *LD);
   bool selectPostIncStore(StoreSDNode *ST);
+  bool selectNonTemporalLoad(LoadSDNode *LD);
+  bool selectNonTemporalStore(StoreSDNode *ST);
+  bool trySelectShrpPair(SDNode *N, SDValue Op0, SDValue Op1);
   bool selectBitfieldAnd(SDNode *N);
   bool selectBitfieldOr(SDNode *N);
   bool selectBitfieldShift(SDNode *N);
@@ -273,6 +276,9 @@ void IA64DAGToDAGISel::selectCMP(SDNode *N) {
     return;
 
   // Detect 32-bit comparisons and strip redundant sxt4 / zxt4 via cmp4.*.
+  // Also emit cmp4.* whenever both operands are known 32-bit signed/unsigned
+  // values (e.g. zextload/sextload i32/i16/i8, AssertSext/AssertZext, or
+  // masked 32-bit arithmetic) and at least one is non-constant.
   bool UseCmp4 = false;
   auto fitsSimm8For32 = [](SDValue V) {
     auto *CN = dyn_cast<ConstantSDNode>(V);
@@ -282,16 +288,21 @@ void IA64DAGToDAGISel::selectCMP(SDNode *N) {
     int64_t Val32 = static_cast<int32_t>(CN->getZExtValue());
     return !isInt<8>(Val64) && isInt<8>(Val32);
   };
+  auto hasNonConstOperand = [](SDValue A, SDValue B) {
+    return !isa<ConstantSDNode>(A) || !isa<ConstantSDNode>(B);
+  };
   if (CC == ISD::SETEQ || CC == ISD::SETNE) {
     SDValue SL, SR;
     bool DidL = false, DidR = false;
     if (stripSExt32(LHS, SL, DidL) && stripSExt32(RHS, SR, DidR) &&
-        (DidL || DidR || fitsSimm8For32(LHS) || fitsSimm8For32(RHS))) {
+        (DidL || DidR || fitsSimm8For32(LHS) || fitsSimm8For32(RHS) ||
+         hasNonConstOperand(SL, SR))) {
       LHS = SL;
       RHS = SR;
       UseCmp4 = true;
     } else if (stripZExt32(LHS, SL, DidL) && stripZExt32(RHS, SR, DidR) &&
-               (DidL || DidR || fitsSimm8For32(LHS) || fitsSimm8For32(RHS))) {
+               (DidL || DidR || fitsSimm8For32(LHS) || fitsSimm8For32(RHS) ||
+                hasNonConstOperand(SL, SR))) {
       LHS = SL;
       RHS = SR;
       UseCmp4 = true;
@@ -301,7 +312,7 @@ void IA64DAGToDAGISel::selectCMP(SDNode *N) {
     SDValue SL, SR;
     bool DidL = false, DidR = false;
     if (stripSExt32(LHS, SL, DidL) && stripSExt32(RHS, SR, DidR) &&
-        (DidL || DidR)) {
+        (DidL || DidR || hasNonConstOperand(SL, SR))) {
       LHS = SL;
       RHS = SR;
       UseCmp4 = true;
@@ -311,7 +322,8 @@ void IA64DAGToDAGISel::selectCMP(SDNode *N) {
     SDValue SL, SR;
     bool DidL = false, DidR = false;
     if (stripZExt32(LHS, SL, DidL) && stripZExt32(RHS, SR, DidR) &&
-        (DidL || DidR || fitsSimm8For32(LHS) || fitsSimm8For32(RHS))) {
+        (DidL || DidR || fitsSimm8For32(LHS) || fitsSimm8For32(RHS) ||
+         hasNonConstOperand(SL, SR))) {
       LHS = SL;
       RHS = SR;
       UseCmp4 = true;
@@ -539,28 +551,36 @@ bool IA64DAGToDAGISel::selectPostIncLoad(LoadSDNode *LD) {
     }
   }
 
+  const bool IsNTA = LD->isNonTemporal();
   unsigned LoadOpc = 0;
   unsigned SExtOpc = 0;
   if (ValVT == MVT::i64) {
     if (MemVT == MVT::i8) {
-      LoadOpc = IsImm9 ? IA64::LD1_IMM : IA64::LD1_REG;
+      LoadOpc = IsImm9 ? (IsNTA ? IA64::LD1_NTA_IMM : IA64::LD1_IMM)
+                       : (IsNTA ? IA64::LD1_NTA_REG : IA64::LD1_REG);
       SExtOpc = IA64::SXT1;
     } else if (MemVT == MVT::i16) {
-      LoadOpc = IsImm9 ? IA64::LD2_IMM : IA64::LD2_REG;
+      LoadOpc = IsImm9 ? (IsNTA ? IA64::LD2_NTA_IMM : IA64::LD2_IMM)
+                       : (IsNTA ? IA64::LD2_NTA_REG : IA64::LD2_REG);
       SExtOpc = IA64::SXT2;
     } else if (MemVT == MVT::i32) {
-      LoadOpc = IsImm9 ? IA64::LD4_IMM : IA64::LD4_REG;
+      LoadOpc = IsImm9 ? (IsNTA ? IA64::LD4_NTA_IMM : IA64::LD4_IMM)
+                       : (IsNTA ? IA64::LD4_NTA_REG : IA64::LD4_REG);
       SExtOpc = IA64::SXT4;
     } else if (MemVT == MVT::i64) {
-      LoadOpc = IsImm9 ? IA64::LD8_IMM : IA64::LD8_REG;
+      LoadOpc = IsImm9 ? (IsNTA ? IA64::LD8_NTA_IMM : IA64::LD8_IMM)
+                       : (IsNTA ? IA64::LD8_NTA_REG : IA64::LD8_REG);
     }
   } else if (ValVT.isFloatingPoint()) {
     if (MemVT == MVT::f32)
-      LoadOpc = IsImm9 ? IA64::LDFS_IMM : IA64::LDFS_REG;
+      LoadOpc = IsImm9 ? (IsNTA ? IA64::LDFS_NTA_IMM : IA64::LDFS_IMM)
+                       : (IsNTA ? IA64::LDFS_NTA_REG : IA64::LDFS_REG);
     else if (MemVT == MVT::f64)
-      LoadOpc = IsImm9 ? IA64::LDFD_IMM : IA64::LDFD_REG;
+      LoadOpc = IsImm9 ? (IsNTA ? IA64::LDFD_NTA_IMM : IA64::LDFD_IMM)
+                       : (IsNTA ? IA64::LDFD_NTA_REG : IA64::LDFD_REG);
     else if (MemVT == MVT::f80)
-      LoadOpc = IsImm9 ? IA64::LDFE_IMM : IA64::LDFE_REG;
+      LoadOpc = IsImm9 ? (IsNTA ? IA64::LDFE_NTA_IMM : IA64::LDFE_IMM)
+                       : (IsNTA ? IA64::LDFE_NTA_REG : IA64::LDFE_REG);
   }
   if (LoadOpc == 0)
     return false;
@@ -596,23 +616,24 @@ bool IA64DAGToDAGISel::selectPostIncStore(StoreSDNode *ST) {
     return false;
   int64_t Imm9 = CN->getSExtValue();
 
+  const bool IsNTA = ST->isNonTemporal();
   unsigned StoreOpc = 0;
   if (ValVT == MVT::i64) {
     if (MemVT == MVT::i8)
-      StoreOpc = IA64::ST1_IMM;
+      StoreOpc = IsNTA ? IA64::ST1_NTA_IMM : IA64::ST1_IMM;
     else if (MemVT == MVT::i16)
-      StoreOpc = IA64::ST2_IMM;
+      StoreOpc = IsNTA ? IA64::ST2_NTA_IMM : IA64::ST2_IMM;
     else if (MemVT == MVT::i32)
-      StoreOpc = IA64::ST4_IMM;
+      StoreOpc = IsNTA ? IA64::ST4_NTA_IMM : IA64::ST4_IMM;
     else if (MemVT == MVT::i64)
-      StoreOpc = IA64::ST8_IMM;
+      StoreOpc = IsNTA ? IA64::ST8_NTA_IMM : IA64::ST8_IMM;
   } else if (!ST->isTruncatingStore() && ValVT.isFloatingPoint()) {
     if (MemVT == MVT::f32)
-      StoreOpc = IA64::STFS_IMM;
+      StoreOpc = IsNTA ? IA64::STFS_NTA_IMM : IA64::STFS_IMM;
     else if (MemVT == MVT::f64)
-      StoreOpc = IA64::STFD_IMM;
+      StoreOpc = IsNTA ? IA64::STFD_NTA_IMM : IA64::STFD_IMM;
     else if (MemVT == MVT::f80)
-      StoreOpc = IA64::STFE_IMM;
+      StoreOpc = IsNTA ? IA64::STFE_NTA_IMM : IA64::STFE_IMM;
   }
   if (StoreOpc == 0)
     return false;
@@ -627,6 +648,116 @@ bool IA64DAGToDAGISel::selectPostIncStore(StoreSDNode *ST) {
   ReplaceUses(SDValue(ST, 1), SDValue(StoreNode, 1));
   CurDAG->RemoveDeadNode(ST);
   return true;
+}
+
+bool IA64DAGToDAGISel::selectNonTemporalLoad(LoadSDNode *LD) {
+  if (!LD->isNonTemporal() || LD->isIndexed() || LD->isVolatile() ||
+      isAcquireOrStronger(LD->getSuccessOrdering()))
+    return false;
+
+  SDLoc DL(LD);
+  EVT ValVT = LD->getValueType(0);
+  EVT MemVT = LD->getMemoryVT();
+  unsigned LoadOpc = 0;
+  unsigned SExtOpc = 0;
+  if (ValVT == MVT::i64) {
+    if (MemVT == MVT::i1 && LD->getExtensionType() == ISD::EXTLOAD) {
+      LoadOpc = IA64::LD1_NTA;
+    } else if (MemVT == MVT::i8) {
+      LoadOpc = IA64::LD1_NTA;
+      SExtOpc = IA64::SXT1;
+    } else if (MemVT == MVT::i16) {
+      LoadOpc = IA64::LD2_NTA;
+      SExtOpc = IA64::SXT2;
+    } else if (MemVT == MVT::i32) {
+      LoadOpc = IA64::LD4_NTA;
+      SExtOpc = IA64::SXT4;
+    } else if (MemVT == MVT::i64) {
+      LoadOpc = IA64::LD8_NTA;
+    }
+  } else if (ValVT.isFloatingPoint()) {
+    if (MemVT == MVT::f32)
+      LoadOpc = IA64::LDFS_NTA;
+    else if (MemVT == MVT::f64)
+      LoadOpc = IA64::LDFD_NTA;
+    else if (MemVT == MVT::f80)
+      LoadOpc = IA64::LDFE_NTA;
+  }
+  if (LoadOpc == 0)
+    return false;
+
+  SDValue Ops[] = {LD->getBasePtr(), getP0(), LD->getChain()};
+  SDNode *LoadNode = CurDAG->getMachineNode(
+      LoadOpc, DL, CurDAG->getVTList(ValVT, MVT::Other), Ops);
+  CurDAG->setNodeMemRefs(cast<MachineSDNode>(LoadNode), {LD->getMemOperand()});
+  SDValue Val(LoadNode, 0);
+  if (ValVT == MVT::i64 && LD->getExtensionType() == ISD::SEXTLOAD &&
+      SExtOpc != 0)
+    Val = SDValue(CurDAG->getMachineNode(SExtOpc, DL, MVT::i64, Val, getP0()),
+                  0);
+  ReplaceUses(SDValue(LD, 0), Val);
+  ReplaceUses(SDValue(LD, 1), SDValue(LoadNode, 1));
+  CurDAG->RemoveDeadNode(LD);
+  return true;
+}
+
+bool IA64DAGToDAGISel::selectNonTemporalStore(StoreSDNode *ST) {
+  if (!ST->isNonTemporal() || ST->isIndexed() || ST->isVolatile() ||
+      isReleaseOrStronger(ST->getSuccessOrdering()))
+    return false;
+
+  SDLoc DL(ST);
+  EVT ValVT = ST->getValue().getValueType();
+  EVT MemVT = ST->getMemoryVT();
+  unsigned StoreOpc = 0;
+  if (ValVT == MVT::i64) {
+    if (MemVT == MVT::i8)
+      StoreOpc = IA64::ST1_NTA;
+    else if (MemVT == MVT::i16)
+      StoreOpc = IA64::ST2_NTA;
+    else if (MemVT == MVT::i32)
+      StoreOpc = IA64::ST4_NTA;
+    else if (MemVT == MVT::i64)
+      StoreOpc = IA64::ST8_NTA;
+  } else if (!ST->isTruncatingStore() && ValVT.isFloatingPoint()) {
+    if (MemVT == MVT::f32)
+      StoreOpc = IA64::STFS_NTA;
+    else if (MemVT == MVT::f64)
+      StoreOpc = IA64::STFD_NTA;
+    else if (MemVT == MVT::f80)
+      StoreOpc = IA64::STFE_NTA;
+  }
+  if (StoreOpc == 0)
+    return false;
+
+  SDValue Ops[] = {ST->getBasePtr(), ST->getValue(), getP0(), ST->getChain()};
+  SDNode *StoreNode = CurDAG->getMachineNode(StoreOpc, DL, MVT::Other, Ops);
+  CurDAG->setNodeMemRefs(cast<MachineSDNode>(StoreNode), {ST->getMemOperand()});
+  ReplaceUses(SDValue(ST, 0), SDValue(StoreNode, 0));
+  CurDAG->RemoveDeadNode(ST);
+  return true;
+}
+
+bool IA64DAGToDAGISel::trySelectShrpPair(SDNode *N, SDValue Op0, SDValue Op1) {
+  SDLoc DL(N);
+  auto matchPair = [&](SDValue A, SDValue B) -> bool {
+    if (A.getOpcode() != ISD::SRL || B.getOpcode() != ISD::SHL)
+      return false;
+    auto *K1 = dyn_cast<ConstantSDNode>(A.getOperand(1));
+    auto *K2 = dyn_cast<ConstantSDNode>(B.getOperand(1));
+    if (!K1 || !K2)
+      return false;
+    uint64_t ShR = K1->getZExtValue();
+    uint64_t ShL = K2->getZExtValue();
+    if (ShR >= 1 && ShR <= 63 && ShR + ShL == 64) {
+      CurDAG->SelectNodeTo(N, IA64::SHRP, MVT::i64,
+                           {B.getOperand(0), A.getOperand(0),
+                            getI64Imm(ShR, DL), getP0()});
+      return true;
+    }
+    return false;
+  };
+  return matchPair(Op0, Op1) || matchPair(Op1, Op0);
 }
 
 bool IA64DAGToDAGISel::selectBitfieldAnd(SDNode *N) {
@@ -702,24 +833,7 @@ bool IA64DAGToDAGISel::selectBitfieldOr(SDNode *N) {
   SDValue Op1 = N->getOperand(1);
 
   // Funnel shift / rotate: (or (srl Lo, k), (shl Hi, 64 - k)) -> shrp Hi, Lo, k.
-  auto tryMatchShrp = [&](SDValue A, SDValue B) -> bool {
-    if (A.getOpcode() != ISD::SRL || B.getOpcode() != ISD::SHL)
-      return false;
-    auto *K1 = dyn_cast<ConstantSDNode>(A.getOperand(1));
-    auto *K2 = dyn_cast<ConstantSDNode>(B.getOperand(1));
-    if (!K1 || !K2)
-      return false;
-    uint64_t ShR = K1->getZExtValue();
-    uint64_t ShL = K2->getZExtValue();
-    if (ShR >= 1 && ShR <= 63 && ShR + ShL == 64) {
-      CurDAG->SelectNodeTo(N, IA64::SHRP, MVT::i64,
-                           {B.getOperand(0), A.getOperand(0),
-                            getI64Imm(ShR, DL), getP0()});
-      return true;
-    }
-    return false;
-  };
-  if (tryMatchShrp(Op0, Op1) || tryMatchShrp(Op1, Op0))
+  if (trySelectShrpPair(N, Op0, Op1))
     return true;
 
   // Bitfield insert (dep r1 = r2, r3, pos6, len4; len in 1..16):
@@ -1010,6 +1124,58 @@ bool IA64DAGToDAGISel::selectIntrinsicWChain(SDNode *N) {
     CurDAG->RemoveDeadNode(N);
     return true;
   }
+  case Intrinsic::test_set_loop_iterations: {
+    SDValue Count = N->getOperand(2);
+    SDNode *Setup = nullptr;
+    if (auto *CN = dyn_cast<ConstantSDNode>(Count);
+        CN && CN->getZExtValue() >= 1) {
+      SDValue Ops[] = {getI64Imm(CN->getSExtValue(), DL), Chain};
+      Setup = CurDAG->getMachineNode(IA64::PSEUDO_LOOP_SETUP_IMM, DL,
+                                     CurDAG->getVTList(MVT::i64, MVT::Other),
+                                     Ops);
+    } else {
+      SDValue Ops[] = {Count, Chain};
+      Setup = CurDAG->getMachineNode(IA64::PSEUDO_LOOP_SETUP_REG, DL,
+                                     CurDAG->getVTList(MVT::i64, MVT::Other),
+                                     Ops);
+    }
+    SDNode *Cmp = CurDAG->getMachineNode(IA64::CMP_EQ, DL, MVT::i1, MVT::i1,
+                                         Count, getR0(), getP0());
+    // Cmp result 1 (p2) is true iff Count != 0.
+    ReplaceUses(SDValue(N, 0), SDValue(Cmp, 1));
+    ReplaceUses(SDValue(N, 1), SDValue(Setup, 1));
+    CurDAG->RemoveDeadNode(N);
+    return true;
+  }
+  case Intrinsic::loop_decrement: {
+    // Standalone fallback when loop_decrement was not fused into BRCOND ->
+    // PSEUDO_BR_CLOOP.
+    SDNode *Dec = CurDAG->getMachineNode(
+        IA64::PSEUDO_LOOP_DEC, DL,
+        CurDAG->getVTList(MVT::i1, MVT::i64, MVT::Other), Chain);
+    ReplaceUses(SDValue(N, 0), SDValue(Dec, 0));
+    ReplaceUses(SDValue(N, 1), SDValue(Dec, 2));
+    CurDAG->RemoveDeadNode(N);
+    return true;
+  }
+  case Intrinsic::loop_decrement_reg: {
+    SDValue Rem = N->getOperand(2);
+    SDValue Dec = N->getOperand(3);
+    SDNode *Sub = nullptr;
+    if (auto *CN = dyn_cast<ConstantSDNode>(Dec);
+        CN && !CN->getAPIntValue().isMinSignedValue() &&
+        isInt<14>(-CN->getSExtValue())) {
+      Sub = CurDAG->getMachineNode(IA64::ADDS, DL, MVT::i64,
+                                   getI64Imm(-CN->getSExtValue(), DL), Rem,
+                                   getP0());
+    } else {
+      Sub = CurDAG->getMachineNode(IA64::SUB, DL, MVT::i64, Rem, Dec, getP0());
+    }
+    ReplaceUses(SDValue(N, 0), SDValue(Sub, 0));
+    ReplaceUses(SDValue(N, 1), Chain);
+    CurDAG->RemoveDeadNode(N);
+    return true;
+  }
   default:
     return false;
   }
@@ -1079,6 +1245,25 @@ bool IA64DAGToDAGISel::selectIntrinsicVoid(SDNode *N) {
     CurDAG->RemoveDeadNode(N);
     return true;
   }
+  case Intrinsic::set_loop_iterations: {
+    SDValue Count = N->getOperand(2);
+    SDNode *Setup = nullptr;
+    if (auto *CN = dyn_cast<ConstantSDNode>(Count);
+        CN && CN->getZExtValue() >= 1) {
+      SDValue Ops[] = {getI64Imm(CN->getSExtValue(), DL), Chain};
+      Setup = CurDAG->getMachineNode(IA64::PSEUDO_LOOP_SETUP_IMM, DL,
+                                     CurDAG->getVTList(MVT::i64, MVT::Other),
+                                     Ops);
+    } else {
+      SDValue Ops[] = {Count, Chain};
+      Setup = CurDAG->getMachineNode(IA64::PSEUDO_LOOP_SETUP_REG, DL,
+                                     CurDAG->getVTList(MVT::i64, MVT::Other),
+                                     Ops);
+    }
+    ReplaceUses(SDValue(N, 0), SDValue(Setup, 1));
+    CurDAG->RemoveDeadNode(N);
+    return true;
+  }
   default:
     return false;
   }
@@ -1114,6 +1299,9 @@ void IA64DAGToDAGISel::Select(SDNode *N) {
         return;
       }
     }
+    if (N->getValueType(0) == MVT::i64 &&
+        trySelectShrpPair(N, N->getOperand(0), N->getOperand(1)))
+      return;
     break;
   }
 
@@ -1227,6 +1415,9 @@ void IA64DAGToDAGISel::Select(SDNode *N) {
       CurDAG->RemoveDeadNode(N);
       return;
     }
+    if (N->getValueType(0) == MVT::i64 &&
+        trySelectShrpPair(N, N->getOperand(0), N->getOperand(1)))
+      return;
     break;
   }
 
@@ -1382,6 +1573,31 @@ void IA64DAGToDAGISel::Select(SDNode *N) {
     int64_t BreakImm = Subtarget->isTargetWindows() ? 0x80016 : 0x80000;
     CurDAG->SelectNodeTo(N, IA64::BREAK_M, MVT::Other, getI64Imm(BreakImm, DL),
                          getP0(), N->getOperand(0));
+    return;
+  }
+
+  case ISD::PREFETCH: {
+    SDValue Chain = N->getOperand(0);
+    SDValue Addr = N->getOperand(1);
+    bool IsWrite = cast<ConstantSDNode>(N->getOperand(2))->getZExtValue() != 0;
+    uint64_t Locality = cast<ConstantSDNode>(N->getOperand(3))->getZExtValue();
+    bool IsData = cast<ConstantSDNode>(N->getOperand(4))->getZExtValue() != 0;
+    if (!IsData) {
+      // IA-64 lfetch is data-cache only; elide instruction-cache prefetches.
+      ReplaceUses(SDValue(N, 0), Chain);
+      CurDAG->RemoveDeadNode(N);
+      return;
+    }
+    unsigned Opc = IA64::LFETCH;
+    if (Locality == 0)
+      Opc = IsWrite ? IA64::LFETCH_EXCL_NTA : IA64::LFETCH_NTA;
+    else if (Locality == 1)
+      Opc = IsWrite ? IA64::LFETCH_EXCL_NT2 : IA64::LFETCH_NT2;
+    else if (Locality == 2)
+      Opc = IsWrite ? IA64::LFETCH_EXCL_NT1 : IA64::LFETCH_NT1;
+    else
+      Opc = IsWrite ? IA64::LFETCH_EXCL : IA64::LFETCH;
+    CurDAG->SelectNodeTo(N, Opc, MVT::Other, Addr, getP0(), Chain);
     return;
   }
 
@@ -1700,6 +1916,8 @@ void IA64DAGToDAGISel::Select(SDNode *N) {
     auto *LD = cast<LoadSDNode>(N);
     if (LD->isIndexed() && selectPostIncLoad(LD))
       return;
+    if (selectNonTemporalLoad(LD))
+      return;
     if (LD->isVolatile() || isAcquireOrStronger(LD->getSuccessOrdering())) {
       EVT ValVT = LD->getValueType(0);
       EVT MemVT = LD->getMemoryVT();
@@ -1789,6 +2007,8 @@ void IA64DAGToDAGISel::Select(SDNode *N) {
   case ISD::STORE: {
     auto *ST = cast<StoreSDNode>(N);
     if (ST->isIndexed() && selectPostIncStore(ST))
+      return;
+    if (selectNonTemporalStore(ST))
       return;
     if (ST->isVolatile() || isReleaseOrStronger(ST->getSuccessOrdering())) {
       EVT ValVT = ST->getValue().getValueType();

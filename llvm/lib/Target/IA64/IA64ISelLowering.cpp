@@ -633,6 +633,7 @@ IA64TargetLowering::IA64TargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::RETURNADDR, MVT::i64, Custom);
   setOperationAction(ISD::TRAP, MVT::Other, Legal);
   setOperationAction(ISD::DEBUGTRAP, MVT::Other, Legal);
+  setOperationAction(ISD::PREFETCH, MVT::Other, Legal);
 
   // Post-increment loads (M2 reg stride, M3 simm9; M7/M8 FP) and stores
   // (M5/M10 simm9 stride).
@@ -722,6 +723,8 @@ const char *IA64TargetLowering::getTargetNodeName(unsigned Opcode) const {
     return "IA64ISD::FCMP";
   case IA64ISD::BR_COND:
     return "IA64ISD::BR_COND";
+  case IA64ISD::BR_CLOOP:
+    return "IA64ISD::BR_CLOOP";
   case IA64ISD::BR_IND:
     return "IA64ISD::BR_IND";
   case IA64ISD::SELECT_GR:
@@ -1580,6 +1583,8 @@ SDValue IA64TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
   if (!IsTailCall) {
     IA64MFI->setHasCalls(true);
     IA64MFI->setNumOuts(std::max(IA64MFI->getNumOuts(), NumOutSlots));
+    if (CCInfo.getStackSize() > 0)
+      IA64MFI->setHasStackCallArgs(true);
 
     // Every IA-64 call requires at least the 16-byte caller scratch area
     // [sp+0..sp+15] plus any overflow stack arguments starting at [sp+16].
@@ -2560,6 +2565,48 @@ SDValue IA64TargetLowering::LowerOperation(SDValue Op,
     SDValue Chain = Op.getOperand(0);
     SDValue Cond = Op.getOperand(1);
     SDValue Dest = Op.getOperand(2);
+    // Fuse `br i1 (call @llvm.loop.decrement.i64(1)), label %loop, label %exit`
+    // directly into IA-64 hardware counted-loop branch `br.cloop`.
+    // SelectionDAGBuilder commonly chains CopyToReg/TokenFactor live-out
+    // exports between loop_decrement's chain output and BRCOND's chain input;
+    // walk those non-ar.lc chain ops so we fuse reliably.
+    if (Cond.getOpcode() == ISD::INTRINSIC_W_CHAIN && Cond.getResNo() == 0 &&
+        Cond.getConstantOperandVal(1) == Intrinsic::loop_decrement &&
+        Cond.getNode()->hasNUsesOfValue(1, 0)) {
+      if (auto *DecCN = dyn_cast<ConstantSDNode>(Cond.getOperand(2));
+          DecCN && DecCN->getZExtValue() == 1) {
+        SDValue DecChain = Cond.getValue(1);
+        SmallVector<SDValue, 8> Worklist = {Chain};
+        bool ReachesDecChain = false;
+        bool SafeChain = true;
+        unsigned Steps = 0;
+        while (!Worklist.empty() && SafeChain && ++Steps <= 64) {
+          SDValue Cur = Worklist.pop_back_val();
+          if (Cur == DecChain) {
+            ReachesDecChain = true;
+            continue;
+          }
+          unsigned Opc = Cur.getOpcode();
+          if (Opc == ISD::CopyToReg) {
+            Worklist.push_back(Cur.getOperand(0));
+          } else if (Opc == ISD::TokenFactor) {
+            for (const SDValue &Opnd : Cur->op_values())
+              Worklist.push_back(Opnd);
+          } else if (Opc == ISD::EntryToken || Opc == ISD::LOAD ||
+                     Opc == ISD::STORE || Opc == ISD::CopyFromReg) {
+            // Unrelated chain branch inside a TokenFactor.
+          } else {
+            SafeChain = false;
+          }
+        }
+        if (ReachesDecChain && SafeChain) {
+          SDValue InChain = Cond.getOperand(0);
+          SDValue NewChain = (Chain == DecChain) ? InChain : Chain;
+          DAG.ReplaceAllUsesOfValueWith(DecChain, InChain);
+          return DAG.getNode(IA64ISD::BR_CLOOP, DL, MVT::Other, NewChain, Dest);
+        }
+      }
+    }
     if (Cond.getValueType() != MVT::i1)
       Cond = DAG.getNode(ISD::TRUNCATE, DL, MVT::i1, Cond);
     return DAG.getNode(IA64ISD::BR_COND, DL, MVT::Other, Chain, Cond, Dest);

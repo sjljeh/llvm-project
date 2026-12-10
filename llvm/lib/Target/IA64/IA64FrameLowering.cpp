@@ -84,6 +84,23 @@ static bool functionHasRealCalls(const MachineFunction &MF) {
   return false;
 }
 
+static bool functionWritesArLc(const MachineFunction &MF) {
+  for (const MachineBasicBlock &MBB : MF) {
+    for (const MachineInstr &MI : MBB) {
+      unsigned Opc = MI.getOpcode();
+      if (Opc == IA64::PSEUDO_LOOP_SETUP_REG ||
+          Opc == IA64::PSEUDO_LOOP_SETUP_IMM ||
+          Opc == IA64::PSEUDO_BR_CLOOP || Opc == IA64::PSEUDO_LOOP_DEC)
+        return true;
+      for (const MachineOperand &MO : MI.operands()) {
+        if (MO.isReg() && MO.isDef() && MO.getReg() == IA64::AR65)
+          return true;
+      }
+    }
+  }
+  return false;
+}
+
 static bool hasGRCalleeSavedSpill(const MachineFrameInfo &MFI) {
   return llvm::any_of(MFI.getCalleeSavedInfo(), [](const CalleeSavedInfo &CS) {
     return !CS.isSpilledToReg() && IA64::GRRegClass.contains(CS.getReg());
@@ -125,7 +142,7 @@ static bool blockUsesStackedOrCallBeforeAlloc(const MachineBasicBlock &MBB,
                                               unsigned NumIns,
                                               bool RejectFrameFlags) {
   auto isDisallowedReg = [&](MCRegister Reg) {
-    return (Reg >= IA64::R32 + NumIns && Reg <= IA64::R112) ||
+    return (Reg >= IA64::R32 + NumIns && Reg <= IA64::R111) ||
            (Reg >= IA64::OUT0 && Reg <= IA64::OUT7);
   };
   for (const auto &LI : MBB.liveins())
@@ -140,7 +157,10 @@ static bool blockUsesStackedOrCallBeforeAlloc(const MachineBasicBlock &MBB,
     unsigned Opc = MI.getOpcode();
     if (isRealCallInstr(MI) || MI.isInlineAsm() || Opc == IA64::PSEUDO_GETREG ||
         Opc == IA64::PSEUDO_SETREG || Opc == IA64::PSEUDO_CHKSTK ||
-        Opc == IA64::PSEUDO_CHKSTK_REG || Opc == IA64::ALLOC)
+        Opc == IA64::PSEUDO_CHKSTK_REG || Opc == IA64::ALLOC ||
+        Opc == IA64::PSEUDO_LOOP_SETUP_REG ||
+        Opc == IA64::PSEUDO_LOOP_SETUP_IMM ||
+        Opc == IA64::PSEUDO_BR_CLOOP || Opc == IA64::PSEUDO_LOOP_DEC)
       return true;
     for (const MachineOperand &MO : MI.operands()) {
       if (!MO.isReg() || !MO.getReg().isPhysical())
@@ -150,7 +170,7 @@ static bool blockUsesStackedOrCallBeforeAlloc(const MachineBasicBlock &MBB,
         return true;
       if (MO.isDef() && (Reg == IA64::B0 || Reg == IA64::AR64 ||
                          Reg == IA64::R12 || Reg == IA64::R1 ||
-                         Reg == IA64::AR36))
+                         Reg == IA64::AR36 || Reg == IA64::AR65))
         return true;
     }
   }
@@ -564,87 +584,91 @@ void IA64FrameLowering::processFunctionBeforeFrameFinalized(
   bool HasCalls = IA64MFI->getHasCalls() || functionHasRealCalls(MF);
   IA64MFI->setHasCalls(HasCalls);
 
-  // Every IA-64 caller (and EH funclet) must allocate at least the mandatory
-  // 16-byte scratch area [sp+0 .. sp+15] before invoking any callee.
-  if ((HasCalls || MF.hasEHFunclets()) && hasReservedCallFrame(MF) &&
-      MFI.getMaxCallFrameSize() < 16)
+  bool HasStackCSR = llvm::any_of(
+      MFI.getCalleeSavedInfo(),
+      [](const CalleeSavedInfo &CS) { return !CS.isSpilledToReg(); });
+  bool HasNonFixedObjects = MFI.getObjectIndexEnd() > 0;
+  bool HasNegFixedObject = false;
+  for (int FI = MFI.getObjectIndexBegin(); FI < 0; ++FI) {
+    if (MFI.getObjectOffset(FI) < 0) {
+      HasNegFixedObject = true;
+      break;
+    }
+  }
+
+  bool NeedsFIScav = false;
+  bool NeedsTwoScavSlots =
+      STI.isTargetWindows() && !hasReservedCallFrame(MF);
+  for (const MachineBasicBlock &MBB : MF) {
+    for (const MachineInstr &MI : MBB) {
+      unsigned Opc = MI.getOpcode();
+      if (Opc == IA64::PSEUDO_STBR_FI || Opc == IA64::PSEUDO_STPR_FI ||
+          Opc == IA64::PSEUDO_COPY_BR) {
+        NeedsTwoScavSlots = true;
+        NeedsFIScav = true;
+      }
+      if (NeedsFIScav || MI.isDebugValue() || Opc == TargetOpcode::LOCAL_ESCAPE)
+        continue;
+      for (unsigned OpIdx = 0, NumOps = MI.getNumOperands(); OpIdx < NumOps;
+           ++OpIdx) {
+        const MachineOperand &MO = MI.getOperand(OpIdx);
+        if (!MO.isFI())
+          continue;
+        int FI = MO.getIndex();
+        if (Opc == IA64::PSEUDO_FI_ADDR && MFI.isFixedObjectIndex(FI) &&
+            MFI.isImmutableObjectIndex(FI)) {
+          int64_t Off = MFI.getObjectOffset(FI);
+          bool Overflow = false;
+          if (OpIdx + 1 < NumOps && MI.getOperand(OpIdx + 1).isImm()) {
+            int64_t Sum = 0;
+            Overflow =
+                llvm::AddOverflow(Off, MI.getOperand(OpIdx + 1).getImm(), Sum);
+            Off = Sum;
+          }
+          if (!Overflow && isInt<14>(Off))
+            continue;
+        }
+        NeedsFIScav = true;
+        break;
+      }
+    }
+  }
+
+  // Per Intel SCRA §8.5.1, the caller's 16-byte scratch area [sp+0..sp+15]
+  // belongs to the callee. A non-leaf function with zero local stack objects,
+  // zero stack CSR spills, zero varargs/funclets/FP/realignment, zero FIs
+  // needing scavenging, and zero outgoing stack overflow args can reuse
+  // [sp+0..sp+15] for its own callees with 0-byte sp adjustment (eliding
+  // `adds r12 = -32, r12` / `.fframe` / `adds r12 = 32, r12` / `.restore sp`).
+  bool CanElideCallFrame =
+      HasCalls && hasReservedCallFrame(MF) &&
+      !IA64MFI->getHasStackCallArgs() && MFI.getMaxCallFrameSize() <= 16 &&
+      !HasStackCSR && !HasNonFixedObjects && !HasNegFixedObject &&
+      MFI.getStackSize() == 0 && !MFI.hasVarSizedObjects() && !hasFP(MF) &&
+      !MF.hasEHFunclets() && !MF.getFunction().isVarArg() &&
+      !IA64MFI->getHasVarArgsSpill() && !NeedsFIScav && !NeedsTwoScavSlots &&
+      !MFI.hasPatchPoint() && !MFI.hasStackMap();
+
+  if (CanElideCallFrame) {
+    MFI.setMaxCallFrameSize(0);
+  } else if ((HasCalls || MF.hasEHFunclets()) && hasReservedCallFrame(MF) &&
+             MFI.getMaxCallFrameSize() < 16) {
+    // Every IA-64 caller (and EH funclet) with a non-empty stack frame must
+    // preserve the mandatory 16-byte scratch area [sp+0 .. sp+15] below its
+    // locals/spills before invoking any callee.
     MFI.setMaxCallFrameSize(16);
+  }
 
   // Reserve an emergency spill slot for RegScavenger only when PEI may
   // eliminate frame indices or dynamic call-frame pseudos (creating virtual
-  // registers that require post-RA scavenging). Pure leaf functions with no
-  // local stack objects, no CSR spills, no dynamic allocas, no calls, no EH
-  // funclets, and only read-only incoming fixed stack arg FIs whose sp offset
-  // fits in signed 14-bit `adds` keep StackSize == 0 (eliding the unused
-  // 16-byte stack frame and matching the IA-64 ABI where callers already
-  // supply the 16-byte scratch area above sp).
+  // registers that require post-RA scavenging).
   if (RS) {
-    bool HasStackCSR = llvm::any_of(
-        MFI.getCalleeSavedInfo(),
-        [](const CalleeSavedInfo &CS) { return !CS.isSpilledToReg(); });
-    bool HasNonFixedObjects = MFI.getObjectIndexEnd() > 0;
-    bool HasNegFixedObject = false;
-    for (int FI = MFI.getObjectIndexBegin(); FI < 0; ++FI) {
-      if (MFI.getObjectOffset(FI) < 0) {
-        HasNegFixedObject = true;
-        break;
-      }
-    }
-    bool NeedsScavSlot = HasNonFixedObjects || HasNegFixedObject ||
-                         MFI.getStackSize() > 0 || MFI.hasVarSizedObjects() ||
-                         MFI.adjustsStack() || MFI.getMaxCallFrameSize() > 0 ||
-                         HasStackCSR || hasFP(MF) || HasCalls ||
-                         MF.hasEHFunclets();
-    if (!NeedsScavSlot) {
-      for (const MachineBasicBlock &MBB : MF) {
-        for (const MachineInstr &MI : MBB) {
-          if (MI.isDebugValue() || MI.getOpcode() == TargetOpcode::LOCAL_ESCAPE)
-            continue;
-          for (unsigned OpIdx = 0, NumOps = MI.getNumOperands();
-               OpIdx < NumOps; ++OpIdx) {
-            const MachineOperand &MO = MI.getOperand(OpIdx);
-            if (!MO.isFI())
-              continue;
-            int FI = MO.getIndex();
-            if (MI.getOpcode() == IA64::PSEUDO_FI_ADDR &&
-                MFI.isFixedObjectIndex(FI) &&
-                MFI.isImmutableObjectIndex(FI)) {
-              int64_t Off = MFI.getObjectOffset(FI);
-              bool Overflow = false;
-              if (OpIdx + 1 < NumOps && MI.getOperand(OpIdx + 1).isImm()) {
-                int64_t Sum = 0;
-                Overflow =
-                    llvm::AddOverflow(Off, MI.getOperand(OpIdx + 1).getImm(), Sum);
-                Off = Sum;
-              }
-              if (!Overflow && isInt<14>(Off))
-                continue;
-            }
-            NeedsScavSlot = true;
-            break;
-          }
-          if (NeedsScavSlot)
-            break;
-        }
-        if (NeedsScavSlot)
-          break;
-      }
-    }
-    bool NeedsTwoScavSlots =
-        STI.isTargetWindows() && !hasReservedCallFrame(MF);
-    for (const MachineBasicBlock &MBB : MF) {
-      for (const MachineInstr &MI : MBB) {
-        unsigned Opc = MI.getOpcode();
-        if (Opc == IA64::PSEUDO_STBR_FI || Opc == IA64::PSEUDO_STPR_FI ||
-            Opc == IA64::PSEUDO_COPY_BR) {
-          NeedsTwoScavSlots = true;
-          NeedsScavSlot = true;
-          break;
-        }
-      }
-      if (NeedsTwoScavSlots)
-        break;
-    }
+    bool NeedsScavSlot =
+        !CanElideCallFrame &&
+        (HasNonFixedObjects || HasNegFixedObject || MFI.getStackSize() > 0 ||
+         MFI.hasVarSizedObjects() || MFI.getMaxCallFrameSize() > 0 ||
+         HasStackCSR || hasFP(MF) || HasCalls || MF.hasEHFunclets() ||
+         NeedsFIScav || NeedsTwoScavSlots);
     if (NeedsScavSlot) {
       RS->addScavengingFrameIndex(MFI.CreateSpillStackObject(8, Align(8)));
       // BR/PR spill pseudos (PSEUDO_STBR_FI / PSEUDO_STPR_FI) and Windows
@@ -941,6 +965,14 @@ void IA64FrameLowering::emitPrologue(MachineFunction &MF,
         .setMIFlag(MachineInstr::FrameSetup);
   }
 
+  // Save caller's callee-saved ar.lc (AR65) into a stacked local GR whenever
+  // the function executes hardware counted loops (br.cloop / mov ar.lc = ...).
+  if (!IsFunclet && (IA64MFI->getNeedsLcSave() || functionWritesArLc(MF))) {
+    IA64MFI->setNeedsLcSave(true);
+    BuildMI(MBB, MBBI, DL, TII.get(IA64::PSEUDO_LC_SAVE))
+        .setMIFlag(MachineInstr::FrameSetup);
+  }
+
   // Save caller's ar.unat when body instructions (e.g. NaT-safe varargs
   // st8.spill homing) modify ar.unat without any GR callee-saved spills.
   if (!IsFunclet && IA64MFI->getNeedsUnatSave() && !hasGRCalleeSavedSpill(MFI)) {
@@ -1064,6 +1096,12 @@ void IA64FrameLowering::emitEpilogue(MachineFunction &MF,
         .setMIFlag(MachineInstr::FrameDestroy);
   }
 
+  // Restore caller's callee-saved ar.lc (AR65) if saved in prologue.
+  if (!IsFuncletReturn && IA64MFI->getNeedsLcSave()) {
+    BuildMI(MBB, TermIt, DL, TII.get(IA64::PSEUDO_LC_RESTORE))
+        .setMIFlag(MachineInstr::FrameDestroy);
+  }
+
   // Restore return pointer b0 and ar.pfs before br.ret / CATCHRET / CLEANUPRET.
   const bool NeedsChkStk =
       needsStaticWinChkStk(MF, STI, IA64MFI, StackSize);
@@ -1119,6 +1157,7 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
   bool NeedUnatSave = IA64MFI->getNeedsUnatSave();
   bool NeedPriUnatSave = IA64MFI->getNeedsPriUnatSave();
   bool NeedPrSave = IA64MFI->getNeedsPrSave();
+  bool NeedLcSave = IA64MFI->getNeedsLcSave();
   bool HasInlineAsm = false;
   bool HasGetOrSetReg = false;
 
@@ -1127,7 +1166,7 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
   bool EntryHasFrameSetup = false;
 
   auto recordReg = [&](MCRegister Reg) {
-    if (Reg >= IA64::R32 + NumIns && Reg <= IA64::R112)
+    if (Reg >= IA64::R32 + NumIns && Reg <= IA64::R111)
       UsedExtraLocals.insert(Reg);
     else if (Reg >= IA64::OUT0 && Reg <= IA64::OUT7)
       NumOuts = std::max(NumOuts, static_cast<unsigned>(Reg - IA64::OUT0) + 1);
@@ -1173,6 +1212,10 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
       case IA64::PSEUDO_PR_RESTORE:
         NeedPrSave = true;
         break;
+      case IA64::PSEUDO_LC_SAVE:
+      case IA64::PSEUDO_LC_RESTORE:
+        NeedLcSave = true;
+        break;
       case IA64::PSEUDO_GETREG:
       case IA64::PSEUDO_SETREG: {
         HasGetOrSetReg = true;
@@ -1183,11 +1226,11 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
           // RSE `alloc` covers at least up to this stacked register index
           // without shifting its physical register number.
           unsigned MinSlots = static_cast<unsigned>(CVReg - 1056) + 1;
-          if (MinSlots > 81)
+          if (MinSlots > 80)
             report_fatal_error(
                 "IA-64 getreg/setreg stacked register r" +
                 Twine(32 + MinSlots - 1) +
-                " lies in reserved RSE save/output range (r113..r127)");
+                " lies in reserved RSE save/output range (r112..r127)");
           for (unsigned K = NumIns; K < MinSlots; ++K)
             UsedExtraLocals.insert(IA64::R32 + K);
           NeedPfsSave = true;
@@ -1222,7 +1265,7 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
   bool NeedAlloc = HasCalls || HasFunclets || IA64MFI->getForceAlloc() ||
                    !UsedExtraLocals.empty() || NumOuts > 0 || NeedPfsSave ||
                    NeedRpSave || NeedGpSave || NeedSpSave || NeedUnatSave ||
-                   NeedPriUnatSave || NeedPrSave;
+                   NeedPriUnatSave || NeedPrSave || NeedLcSave;
 
   // Scratch-only leaf functions need no `alloc` instruction at all, but `b0`
   // remains live from entry to every return block.
@@ -1319,6 +1362,8 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
                                   : MCRegister();
   MCRegister SavePrReg = NeedPrSave ? MCRegister(IA64::R32 + NextSlot++)
                                     : MCRegister();
+  MCRegister SaveLcReg = NeedLcSave ? MCRegister(IA64::R32 + NextSlot++)
+                                    : MCRegister();
 
   unsigned Sol = NextSlot;
   unsigned Sof = Sol + NumOuts;
@@ -1344,6 +1389,7 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
   IA64MFI->setSaveUnatReg(SaveUnatReg);
   IA64MFI->setSavePriUnatReg(SavePriUnatReg);
   IA64MFI->setSavePrReg(SavePrReg);
+  IA64MFI->setSaveLcReg(SaveLcReg);
 
   // Step 3: Atomically rewrite all remapped physical register operands and MBB
   // live-in sets across the entire MachineFunction.
@@ -1505,6 +1551,20 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
         MI.eraseFromParent();
         break;
       }
+      case IA64::PSEUDO_LC_SAVE:
+        BuildMI(MBB, MI, DL, TII.get(IA64::MOV_FROM_AR_I), SaveLcReg)
+            .addReg(IA64::AR65)
+            .addReg(IA64::P0)
+            .setMIFlags(MIFlags);
+        MI.eraseFromParent();
+        break;
+      case IA64::PSEUDO_LC_RESTORE:
+        BuildMI(MBB, MI, DL, TII.get(IA64::MOV_TO_AR_I), IA64::AR65)
+            .addReg(SaveLcReg)
+            .addReg(IA64::P0)
+            .setMIFlags(MIFlags);
+        MI.eraseFromParent();
+        break;
       case IA64::CLEANUPRET:
       case IA64::CATCHRET:
         // Record the implicit B0 use post-PEI (once PSEUDO_RP_RESTORE has
@@ -1606,6 +1666,8 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
     ParentSavedLocals.push_back(SavePrReg);
     FuncletSavedLocals.push_back(SavePrReg);
   }
+  if (SaveLcReg)
+    ParentSavedLocals.push_back(SaveLcReg);
 
   // IA64RSEFrameFinalizer runs before FuncletLayout, so parent and funclet
   // MBBs may still be interleaved; use getEHScopeMembership(MF) to classify

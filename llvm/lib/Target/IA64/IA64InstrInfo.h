@@ -84,6 +84,17 @@ public:
   unsigned selectCondBranchOpcode(
       const MachineBasicBlock &SrcMBB, const MachineBasicBlock *TargetMBB,
       const MachineBranchProbabilityInfo *MBPI = nullptr) const;
+  unsigned selectCloopBranchOpcode(const MachineBasicBlock *TargetMBB) const;
+
+  // Long branch relaxation (`br` -> `brl`) hooks for BranchRelaxationPass.
+  MachineBasicBlock *getBranchDestBlock(const MachineInstr &MI) const override;
+  bool isBranchOffsetInRange(unsigned BranchOpc,
+                             int64_t BrOffset) const override;
+  void insertIndirectBranch(MachineBasicBlock &MBB,
+                            MachineBasicBlock &NewDestBB,
+                            MachineBasicBlock &RestoreBB, const DebugLoc &DL,
+                            int64_t BrOffset = 0,
+                            RegScavenger *RS = nullptr) const override;
 
   // EPIC predication hooks.
   static bool isDualComplementCompare(const MachineInstr &MI);

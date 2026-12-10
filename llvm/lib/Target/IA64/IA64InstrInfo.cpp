@@ -15,17 +15,20 @@
 #include "IA64MachineFunctionInfo.h"
 #include "IA64Subtarget.h"
 #include "MCTargetDesc/IA64BaseInfo.h"
+#include "llvm/CodeGen/LiveIntervals.h"
 #include "llvm/CodeGen/MachineBranchProbabilityInfo.h"
 #include "llvm/CodeGen/MachineCombinerPattern.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineMemOperand.h"
+#include "llvm/CodeGen/MachinePipeliner.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/PseudoSourceValue.h"
 #include "llvm/IR/Function.h"
 #include "llvm/MC/MCInst.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/MathExtras.h"
 #include <cstdlib>
 #include <utility>
 
@@ -680,6 +683,54 @@ static bool isDirectUncondBrOpcode(unsigned Opc) {
   return Opc == IA64::BR_UNCOND_SPTK_FEW || Opc == IA64::BR_UNCOND_SPTK_MANY;
 }
 
+static bool isDirectCloopBrOpcode(unsigned Opc) {
+  switch (Opc) {
+  case IA64::BR_CLOOP_SPTK_FEW:
+  case IA64::BR_CLOOP_SPTK_FEW_CLR:
+  case IA64::BR_CLOOP_SPTK_MANY:
+  case IA64::BR_CLOOP_SPTK_MANY_CLR:
+  case IA64::BR_CLOOP_SPNT_FEW:
+  case IA64::BR_CLOOP_SPNT_FEW_CLR:
+  case IA64::BR_CLOOP_SPNT_MANY:
+  case IA64::BR_CLOOP_SPNT_MANY_CLR:
+  case IA64::BR_CLOOP_DPTK_FEW:
+  case IA64::BR_CLOOP_DPTK_FEW_CLR:
+  case IA64::BR_CLOOP_DPTK_MANY:
+  case IA64::BR_CLOOP_DPTK_MANY_CLR:
+  case IA64::BR_CLOOP_DPNT_FEW:
+  case IA64::BR_CLOOP_DPNT_FEW_CLR:
+  case IA64::BR_CLOOP_DPNT_MANY:
+  case IA64::BR_CLOOP_DPNT_MANY_CLR:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static bool isDirectBrlCondOpcode(unsigned Opc) {
+  switch (Opc) {
+  case IA64::BRL_COND_SPTK_FEW:
+  case IA64::BRL_COND_SPTK_FEW_CLR:
+  case IA64::BRL_COND_SPTK_MANY:
+  case IA64::BRL_COND_SPTK_MANY_CLR:
+  case IA64::BRL_COND_SPNT_FEW:
+  case IA64::BRL_COND_SPNT_FEW_CLR:
+  case IA64::BRL_COND_SPNT_MANY:
+  case IA64::BRL_COND_SPNT_MANY_CLR:
+  case IA64::BRL_COND_DPTK_FEW:
+  case IA64::BRL_COND_DPTK_FEW_CLR:
+  case IA64::BRL_COND_DPTK_MANY:
+  case IA64::BRL_COND_DPTK_MANY_CLR:
+  case IA64::BRL_COND_DPNT_FEW:
+  case IA64::BRL_COND_DPNT_FEW_CLR:
+  case IA64::BRL_COND_DPNT_MANY:
+  case IA64::BRL_COND_DPNT_MANY_CLR:
+    return true;
+  default:
+    return false;
+  }
+}
+
 static bool isManyTargetBlock(const MachineBasicBlock *TargetMBB) {
   if (!TargetMBB)
     return false;
@@ -700,7 +751,9 @@ static bool isManyTargetBlock(const MachineBasicBlock *TargetMBB) {
 
 static bool parseAnalyzableBranch(const MachineInstr &MI,
                                   MachineBasicBlock *&Target,
-                                  Register &PredReg) {
+                                  Register &PredReg, bool &IsCloop,
+                                  bool AllowCloop) {
+  IsCloop = false;
   unsigned Opc = MI.getOpcode();
   if (Opc == IA64::PSEUDO_BR) {
     if (!MI.getOperand(0).isMBB())
@@ -716,6 +769,15 @@ static bool parseAnalyzableBranch(const MachineInstr &MI,
     Target = MI.getOperand(1).getMBB();
     return true;
   }
+  if (AllowCloop &&
+      (Opc == IA64::PSEUDO_BR_CLOOP || isDirectCloopBrOpcode(Opc))) {
+    if (!MI.getOperand(0).isMBB())
+      return false;
+    Target = MI.getOperand(0).getMBB();
+    PredReg = Register();
+    IsCloop = true;
+    return true;
+  }
   if (isDirectUncondBrOpcode(Opc)) {
     if (!MI.getOperand(0).isMBB())
       return false;
@@ -723,7 +785,7 @@ static bool parseAnalyzableBranch(const MachineInstr &MI,
     PredReg = IA64::P0;
     return true;
   }
-  if (isDirectBrCondOpcode(Opc)) {
+  if (isDirectBrCondOpcode(Opc) || isDirectBrlCondOpcode(Opc)) {
     if (!MI.getOperand(0).isMBB() || !MI.getOperand(1).isReg())
       return false;
     Target = MI.getOperand(0).getMBB();
@@ -774,14 +836,26 @@ bool IA64InstrInfo::analyzeBranch(MachineBasicBlock &MBB,
   MachineInstr *UncondBr = nullptr;
   MachineInstr *CondBr = nullptr;
 
+  // Expose counted-loop branches (`PSEUDO_BR_CLOOP` / `BR_CLOOP_*`) to pre-RA
+  // MachinePipeliner (ModuloScheduleExpander) and post-expand BranchRelaxation,
+  // while keeping them unanalyzable during post-RA IfConversion so IfConverter
+  // never attempts to predicate instructions using a br.cloop condition.
+  const MachineFunction *MF = MBB.getParent();
+  const IA64MachineFunctionInfo *IA64MFI =
+      MF->getInfo<IA64MachineFunctionInfo>();
+  const bool AllowCloop =
+      !MF->getProperties().hasNoVRegs() ||
+      (IA64MFI && IA64MFI->getExpandedPseudos());
+
   for (unsigned Idx = 0, E = Terms.size(); Idx < E; ++Idx) {
     MachineInstr *MI = Terms[Idx];
     MachineBasicBlock *Target = nullptr;
     Register PredReg;
-    if (!parseAnalyzableBranch(*MI, Target, PredReg))
+    bool IsCloop = false;
+    if (!parseAnalyzableBranch(*MI, Target, PredReg, IsCloop, AllowCloop))
       return true;
 
-    bool IsUncond = (PredReg == IA64::P0);
+    bool IsUncond = (!IsCloop && PredReg == IA64::P0);
     if (IsUncond) {
       if (AllowModify && Idx + 1 < E) {
         // Delete dead instructions following an unconditional branch.
@@ -806,11 +880,19 @@ bool IA64InstrInfo::analyzeBranch(MachineBasicBlock &MBB,
       break;
     }
 
-    // Conditional branch.
+    // Conditional or counted-loop branch.
     if (CondBr)
       return true; // Multiple conditional branches.
     CondBr = MI;
     TBB = Target;
+
+    if (IsCloop) {
+      // Encode hardware counted-loop branches as a single immediate opcode
+      // operand so MachinePipeliner / ModuloScheduleExpander / BranchRelaxation
+      // can analyze and re-emit br.cloop while IfConverter safely ignores it.
+      Cond.push_back(MachineOperand::CreateImm(MI->getOpcode()));
+      continue;
+    }
 
     // Post-RA, discover a live, unmodified complementary predicate pF from the
     // defining unconditional dual-predicate compare in MBB so
@@ -922,6 +1004,48 @@ unsigned IA64InstrInfo::selectUncondBranchOpcode(
                                       : IA64::BR_UNCOND_SPTK_FEW;
 }
 
+unsigned IA64InstrInfo::selectCloopBranchOpcode(
+    const MachineBasicBlock *TargetMBB) const {
+  return isManyTargetBlock(TargetMBB) ? IA64::BR_CLOOP_SPTK_MANY
+                                      : IA64::BR_CLOOP_SPTK_FEW;
+}
+
+MachineBasicBlock *
+IA64InstrInfo::getBranchDestBlock(const MachineInstr &MI) const {
+  unsigned Opc = MI.getOpcode();
+  if (Opc == IA64::PSEUDO_BR_COND)
+    return MI.getOperand(1).isMBB() ? MI.getOperand(1).getMBB() : nullptr;
+  if (Opc == IA64::PSEUDO_BR || Opc == IA64::PSEUDO_BR_CLOOP ||
+      isDirectUncondBrOpcode(Opc) || isDirectBrCondOpcode(Opc) ||
+      isDirectCloopBrOpcode(Opc) || isDirectBrlCondOpcode(Opc) ||
+      isModSchedBranchOpcode(Opc))
+    return MI.getOperand(0).isMBB() ? MI.getOperand(0).getMBB() : nullptr;
+  return nullptr;
+}
+
+bool IA64InstrInfo::isBranchOffsetInRange(unsigned BranchOpc,
+                                          int64_t BrOffset) const {
+  if (isDirectBrlCondOpcode(BranchOpc))
+    return true; // X3 brl.cond encodes a 64-bit signed IP-relative target.
+  // B1/B2 IP-relative branches encode a 21-bit signed bundle offset
+  // (25-bit signed byte offset: [-16777216, +16777215]).
+  return isInt<25>(BrOffset);
+}
+
+void IA64InstrInfo::insertIndirectBranch(MachineBasicBlock &MBB,
+                                         MachineBasicBlock &NewDestBB,
+                                         MachineBasicBlock & /*RestoreBB*/,
+                                         const DebugLoc &DL,
+                                         int64_t /*BrOffset*/,
+                                         RegScavenger * /*RS*/) const {
+  if (!Subtarget.hasBrLong())
+    report_fatal_error(
+        "Branch displacement exceeds 25-bit range on Itanium 1 (brl unavailable)");
+  unsigned Opc = isManyTargetBlock(&NewDestBB) ? IA64::BRL_COND_SPTK_MANY
+                                               : IA64::BRL_COND_SPTK_FEW;
+  BuildMI(&MBB, DL, get(Opc)).addMBB(&NewDestBB).addReg(IA64::P0);
+}
+
 unsigned IA64InstrInfo::selectCondBranchOpcode(
     const MachineBasicBlock &SrcMBB, const MachineBasicBlock *TargetMBB,
     const MachineBranchProbabilityInfo *MBPI) const {
@@ -1021,6 +1145,20 @@ unsigned IA64InstrInfo::insertBranch(MachineBasicBlock &MBB,
     else
       BuildMI(&MBB, DL, get(IA64::PSEUDO_BR)).addMBB(TBB);
     Count = 1;
+  } else if (Cond.size() == 1 && Cond[0].isImm()) {
+    // Hardware counted-loop branch (`br.cloop`).
+    if (PostExpand)
+      BuildMI(&MBB, DL, get(selectCloopBranchOpcode(TBB))).addMBB(TBB);
+    else
+      BuildMI(&MBB, DL, get(IA64::PSEUDO_BR_CLOOP)).addMBB(TBB);
+    Count = 1;
+    if (FBB) {
+      if (PostExpand)
+        BuildMI(&MBB, DL, get(selectUncondBranchOpcode(FBB))).addMBB(FBB);
+      else
+        BuildMI(&MBB, DL, get(IA64::PSEUDO_BR)).addMBB(FBB);
+      Count = 2;
+    }
   } else {
     if (PostExpand)
       BuildMI(&MBB, DL, get(selectCondBranchOpcode(MBB, TBB)))
@@ -1050,13 +1188,21 @@ unsigned IA64InstrInfo::removeBranch(MachineBasicBlock &MBB,
   MachineBasicBlock::iterator I = MBB.end();
   unsigned Count = 0;
 
+  const MachineFunction *MF = MBB.getParent();
+  const IA64MachineFunctionInfo *IA64MFI =
+      MF->getInfo<IA64MachineFunctionInfo>();
+  const bool AllowCloop =
+      !MF->getProperties().hasNoVRegs() ||
+      (IA64MFI && IA64MFI->getExpandedPseudos());
+
   while (I != MBB.begin()) {
     --I;
     if (I->isDebugInstr())
       continue;
     MachineBasicBlock *Target = nullptr;
     Register PredReg;
-    if (!parseAnalyzableBranch(*I, Target, PredReg))
+    bool IsCloop = false;
+    if (!parseAnalyzableBranch(*I, Target, PredReg, IsCloop, AllowCloop))
       break;
     I->eraseFromParent();
     I = MBB.end();
@@ -2029,13 +2175,237 @@ bool IA64InstrInfo::shouldClusterMemOps(
   return std::abs(Offset2 - Offset1) < 64;
 }
 
+namespace {
+
+class IA64PipelinerLoopInfo final : public TargetInstrInfo::PipelinerLoopInfo {
+  MachineInstr *LoopSetup;
+  MachineInstr *EndLoop;
+  MachineInstr *ExitBr;
+  MachineFunction *MF;
+  const IA64InstrInfo *TII;
+  int64_t TripCount = -1;
+  Register LoopCount;
+  DebugLoc DL;
+
+public:
+  IA64PipelinerLoopInfo(MachineInstr *LoopSetup, MachineInstr *EndLoop,
+                        MachineInstr *ExitBr)
+      : LoopSetup(LoopSetup), EndLoop(EndLoop), ExitBr(ExitBr),
+        MF(LoopSetup->getParent()->getParent()),
+        TII(MF->getSubtarget<IA64Subtarget>().getInstrInfo()),
+        DL(LoopSetup->getDebugLoc()) {
+    if (LoopSetup->getOpcode() == IA64::PSEUDO_LOOP_SETUP_IMM) {
+      TripCount = LoopSetup->getOperand(1).getImm();
+    } else {
+      assert(LoopSetup->getOpcode() == IA64::PSEUDO_LOOP_SETUP_REG);
+      LoopCount = LoopSetup->getOperand(1).getReg();
+      MF->getRegInfo().clearKillFlags(LoopCount);
+    }
+  }
+
+  bool shouldIgnoreForPipelining(const MachineInstr *MI) const override {
+    return MI == EndLoop || (ExitBr && MI == ExitBr);
+  }
+
+  bool shouldUseSchedule(SwingSchedulerDAG & /*SSD*/,
+                         SMSchedule &SMS) override {
+    unsigned MaxStage = SMS.getMaxStageCount();
+    // Require real multi-stage overlap (at least 2 stages) and cap stage depth
+    // at 4 (5 stages) so prolog/epilog expansion stays compact and within
+    // IA-64's RSE/FR pressure budget.
+    if (MaxStage < 1 || MaxStage > 4)
+      return false;
+    if (TripCount != -1 && TripCount <= static_cast<int64_t>(MaxStage) + 1)
+      return false;
+    return true;
+  }
+
+  std::optional<bool> createTripCountGreaterCondition(
+      int TC, MachineBasicBlock &MBB,
+      SmallVectorImpl<MachineOperand> &Cond) override {
+    if (TripCount != -1)
+      return TripCount > TC;
+
+    // ModuloScheduleExpander branches to the epilog when Cond is TRUE, i.e.,
+    // when TripCount <=u TC (equivalently !(TC <u LoopCount)).
+    MachineRegisterInfo &MRI = MF->getRegInfo();
+    Register GtPred = MRI.createVirtualRegister(&IA64::PR_NO0RegClass);
+    Register LePred = MRI.createVirtualRegister(&IA64::PR_NO0RegClass);
+    if (isInt<8>(TC)) {
+      BuildMI(&MBB, DL, TII->get(IA64::CMP_LTU_IMM))
+          .addReg(GtPred, RegState::Define | RegState::Dead)
+          .addReg(LePred, RegState::Define)
+          .addImm(TC)
+          .addReg(LoopCount)
+          .addReg(IA64::P0);
+    } else {
+      Register TCReg = MRI.createVirtualRegister(&IA64::GRRegClass);
+      BuildMI(&MBB, DL, TII->get(IA64::ADDS), TCReg)
+          .addImm(TC)
+          .addReg(IA64::R0)
+          .addReg(IA64::P0);
+      BuildMI(&MBB, DL, TII->get(IA64::CMP_LTU))
+          .addReg(GtPred, RegState::Define | RegState::Dead)
+          .addReg(LePred, RegState::Define)
+          .addReg(TCReg)
+          .addReg(LoopCount)
+          .addReg(IA64::P0);
+    }
+    Cond.push_back(MachineOperand::CreateReg(LePred, /*isDef=*/false));
+    return std::nullopt;
+  }
+
+  void setPreheader(MachineBasicBlock *NewPreheader) override {
+    NewPreheader->splice(NewPreheader->getFirstTerminator(),
+                         LoopSetup->getParent(), LoopSetup);
+  }
+
+  void adjustTripCount(int TripCountAdjust) override {
+    if (LoopSetup->getOpcode() == IA64::PSEUDO_LOOP_SETUP_IMM) {
+      int64_t NewTC = LoopSetup->getOperand(1).getImm() + TripCountAdjust;
+      assert(NewTC > 0 && "Adjusted pipelined loop trip count must be > 0");
+      LoopSetup->getOperand(1).setImm(NewTC);
+      return;
+    }
+
+    assert(isInt<14>(TripCountAdjust) &&
+           "Expected small stage adjustment for pipelined trip count");
+    MachineRegisterInfo &MRI = MF->getRegInfo();
+    Register CurCount = LoopSetup->getOperand(1).getReg();
+    Register NewCount = MRI.createVirtualRegister(&IA64::GRRegClass);
+    BuildMI(*LoopSetup->getParent(), LoopSetup, DL, TII->get(IA64::ADDS),
+            NewCount)
+        .addImm(TripCountAdjust)
+        .addReg(CurCount)
+        .addReg(IA64::P0);
+    LoopSetup->getOperand(1).setReg(NewCount);
+    LoopSetup->getOperand(1).setIsKill(false);
+  }
+
+  void disposed(LiveIntervals *LIS) override {
+    if (LIS)
+      LIS->RemoveMachineInstrFromMaps(*LoopSetup);
+    LoopSetup->eraseFromParent();
+  }
+};
+
+} // end anonymous namespace
+
 std::unique_ptr<TargetInstrInfo::PipelinerLoopInfo>
-IA64InstrInfo::analyzeLoopForPipelining(MachineBasicBlock * /*LoopBB*/) const {
-  // Swing Modulo Scheduling requires a counted-loop (br.cloop / ar.lc or
-  // induction-bound) PipelinerLoopInfo that synthesizes trip-count guards and
-  // adjusts the kernel trip count. Return nullptr until counted-loop
-  // lowering is wired so -ia64-enable-pipeliner never miscompiles general loops.
-  return nullptr;
+IA64InstrInfo::analyzeLoopForPipelining(MachineBasicBlock *LoopBB) const {
+  if (!LoopBB || !LoopBB->isSuccessor(LoopBB))
+    return nullptr;
+
+  // Require a single-BB counted loop with a unique preheader and single exit.
+  if (LoopBB->pred_size() != 2 || LoopBB->succ_size() != 2)
+    return nullptr;
+
+  MachineBasicBlock *Preheader = nullptr;
+  for (MachineBasicBlock *Pred : LoopBB->predecessors()) {
+    if (Pred != LoopBB) {
+      Preheader = Pred;
+      break;
+    }
+  }
+  if (!Preheader || Preheader->succ_size() != 1)
+    return nullptr;
+
+  // Locate the PSEUDO_BR_CLOOP backedge terminator and optional trailing
+  // unconditional exit branch.
+  MachineInstr *EndLoop = nullptr;
+  MachineInstr *ExitBr = nullptr;
+  for (MachineBasicBlock::iterator I = LoopBB->getFirstTerminator(),
+                                   E = LoopBB->end();
+       I != E; ++I) {
+    if (I->isDebugInstr())
+      continue;
+    if (I->getOpcode() == IA64::PSEUDO_BR_CLOOP) {
+      if (EndLoop || !I->getOperand(0).isMBB() ||
+          I->getOperand(0).getMBB() != LoopBB)
+        return nullptr;
+      EndLoop = &*I;
+    } else if (I->getOpcode() == IA64::PSEUDO_BR) {
+      if (!EndLoop || ExitBr || !I->getOperand(0).isMBB() ||
+          I->getOperand(0).getMBB() == LoopBB)
+        return nullptr;
+      ExitBr = &*I;
+    } else {
+      return nullptr;
+    }
+  }
+  if (!EndLoop)
+    return nullptr;
+
+  // Validate loop body safety: no calls, inline asm, volatile/atomic ops,
+  // unmodeled side effects, fixed physical register defs, or oversized body.
+  const MachineRegisterInfo &MRI = LoopBB->getParent()->getRegInfo();
+  unsigned BodyInsts = 0;
+  for (const MachineInstr &MI : *LoopBB) {
+    if (MI.isDebugInstr() || MI.isMetaInstruction() || &MI == EndLoop ||
+        &MI == ExitBr)
+      continue;
+    if (MI.isPHI()) {
+      Register Dst = MI.getOperand(0).getReg();
+      if (!Dst.isVirtual())
+        return nullptr;
+      const TargetRegisterClass *RC = MRI.getRegClass(Dst);
+      if (RC != &IA64::GRRegClass && RC != &IA64::FRRegClass)
+        return nullptr;
+      continue;
+    }
+    if (MI.isCall() || MI.isInlineAsm() || MI.isPosition() ||
+        MI.hasOrderedMemoryRef() || MI.hasUnmodeledSideEffects() ||
+        MI.getDesc().isTrap())
+      return nullptr;
+    unsigned Opc = MI.getOpcode();
+    if (Opc == IA64::PSEUDO_LOOP_SETUP_REG ||
+        Opc == IA64::PSEUDO_LOOP_SETUP_IMM || Opc == IA64::PSEUDO_LOOP_DEC ||
+        Opc == IA64::PSEUDO_GETREG || Opc == IA64::PSEUDO_SETREG)
+      return nullptr;
+    for (const MachineOperand &MO : MI.operands()) {
+      if (!MO.isReg() || !MO.getReg().isPhysical())
+        continue;
+      MCRegister Reg = MO.getReg().asMCReg();
+      if (MO.isDef()) {
+        if (Reg != IA64::P0)
+          return nullptr;
+      } else {
+        if (Reg != IA64::R0 && Reg != IA64::R1 && Reg != IA64::R12 &&
+            Reg != IA64::R13 && Reg != IA64::F0 && Reg != IA64::F1 &&
+            Reg != IA64::P0)
+          return nullptr;
+      }
+    }
+    if (++BodyInsts > 40)
+      return nullptr;
+  }
+  if (BodyInsts < 3)
+    return nullptr;
+
+  // Find the matching PSEUDO_LOOP_SETUP_{REG,IMM} in Preheader with no
+  // intervening AR65 clobber or call.
+  MachineInstr *LoopSetup = nullptr;
+  for (MachineInstr &MI : llvm::reverse(*Preheader)) {
+    unsigned Opc = MI.getOpcode();
+    if (Opc == IA64::PSEUDO_LOOP_SETUP_IMM) {
+      if (MI.getOperand(1).getImm() < 2)
+        return nullptr;
+      LoopSetup = &MI;
+      break;
+    }
+    if (Opc == IA64::PSEUDO_LOOP_SETUP_REG) {
+      if (!MI.getOperand(1).isReg() || !MI.getOperand(1).getReg().isVirtual())
+        return nullptr;
+      LoopSetup = &MI;
+      break;
+    }
+    if (MI.isCall() || MI.modifiesRegister(IA64::AR65, &RI))
+      return nullptr;
+  }
+  if (!LoopSetup)
+    return nullptr;
+
+  return std::make_unique<IA64PipelinerLoopInfo>(LoopSetup, EndLoop, ExitBr);
 }
 
 //===----------------------------------------------------------------------===//
