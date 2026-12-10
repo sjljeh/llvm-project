@@ -533,6 +533,9 @@ defm FETCHADD4_REL : IA64FetchAddHint<0x16, "fetchadd4.rel">;
 defm FETCHADD8_REL : IA64FetchAddHint<0x17, "fetchadd8.rel">;
 
 // 16-Byte Atomic Memory Operations (Rev. 2.1+).
+// Intentionally unpredicated on HasCmp8Xchg16 so Windows IA-64 code compiling
+// with the default Itanium 2 target can emit cmp8xchg16 after runtime CPUID4
+// feature checks.
 multiclass IA64Cmp8Xchg16Hint<bits<6> x6, string mnem> {
   let Uses = [AR25, AR32] in {
     def ""   : FmtM16<x6, 0b00, mnem # " $r1 = [$r3], $r2, ar.csd, ar.ccv">;
@@ -654,6 +657,7 @@ let mayLoad = 1, mayStore = 1 in {
 
   def FC         : FmtM28<0x30, "fc $r3", 0>;
   def FC_I       : FmtM28<0x30, "fc.i $r3", 1>;
+  let PlaceLast = 1 in
   def PTC_E      : FmtM28<0x34, "ptc.e $r3", 0>;
 }
 
@@ -688,27 +692,35 @@ def PROBE_RW_FAULT : FmtM40<0x31, "probe.rw.fault $r3, $imm2">;
 def PROBE_R_FAULT  : FmtM40<0x32, "probe.r.fault $r3, $imm2">;
 def PROBE_W_FAULT  : FmtM40<0x33, "probe.w.fault $r3, $imm2">;
 
-def ITC_D  : FmtM41<0x2E, "itc.d $r2">;
-def ITC_I  : FmtM41<0x2F, "itc.i $r2">;
-def PTC_L  : FmtM45<0x09, "ptc.l $r3, $r2">;
-let PlaceLast = 1 in {
-  def PTC_G  : FmtM45<0x0A, "ptc.g $r3, $r2">;
-  def PTC_GA : FmtM45<0x0B, "ptc.ga $r3, $r2">;
+let mayLoad = 1, mayStore = 1, hasSideEffects = 1 in {
+  def ITC_D  : FmtM41<0x2E, "itc.d $r2">;
+  def ITC_I  : FmtM41<0x2F, "itc.i $r2">;
+  let PlaceLast = 1 in {
+    def PTC_L  : FmtM45<0x09, "ptc.l $r3, $r2">;
+    def PTC_G  : FmtM45<0x0A, "ptc.g $r3, $r2">;
+    def PTC_GA : FmtM45<0x0B, "ptc.ga $r3, $r2">;
+    def PTR_D  : FmtM45<0x0C, "ptr.d $r3, $r2">;
+    def PTR_I  : FmtM45<0x0D, "ptr.i $r3, $r2">;
+  }
 }
-def PTR_D  : FmtM45<0x0C, "ptr.d $r3, $r2">;
-def PTR_I  : FmtM45<0x0D, "ptr.i $r3, $r2">;
 
 // Move to Indirect Register & Translation Register Insert (Format M42).
 // Intel SDM Vol. 3 Table 4-45: op=1, x3=0, x6 in 0x00..0x06, 0x0E..0x0F.
-def MOV_TO_RR  : FmtM42<0x00, "mov rr[$r3] = $r2">;
-def MOV_TO_DBR : FmtM42<0x01, "mov dbr[$r3] = $r2">;
-def MOV_TO_IBR : FmtM42<0x02, "mov ibr[$r3] = $r2">;
-def MOV_TO_PKR : FmtM42<0x03, "mov pkr[$r3] = $r2">;
+// Writes to rr/dbr/ibr/pkr require a stop bit before srlz.{d,i}; itr.{d,i}
+// must be the last instruction in an instruction group.
+let PlaceStopAfter = 1 in {
+  def MOV_TO_RR  : FmtM42<0x00, "mov rr[$r3] = $r2">;
+  def MOV_TO_DBR : FmtM42<0x01, "mov dbr[$r3] = $r2">;
+  def MOV_TO_IBR : FmtM42<0x02, "mov ibr[$r3] = $r2">;
+  def MOV_TO_PKR : FmtM42<0x03, "mov pkr[$r3] = $r2">;
+}
 def MOV_TO_PMC : FmtM42<0x04, "mov pmc[$r3] = $r2">;
 def MOV_TO_PMD : FmtM42<0x05, "mov pmd[$r3] = $r2">;
 def MOV_TO_MSR : FmtM42<0x06, "mov msr[$r3] = $r2">;
-def ITR_D      : FmtM42<0x0E, "itr.d dtr[$r3] = $r2">;
-def ITR_I      : FmtM42<0x0F, "itr.i itr[$r3] = $r2">;
+let PlaceLast = 1, mayLoad = 1, mayStore = 1, hasSideEffects = 1 in {
+  def ITR_D      : FmtM42<0x0E, "itr.d dtr[$r3] = $r2">;
+  def ITR_I      : FmtM42<0x0F, "itr.i itr[$r3] = $r2">;
+}
 
 // Move from Indirect Register (Format M43).
 // Intel SDM Vol. 3 Table 4-45: op=1, x3=0, x6 in 0x10..0x17 (and 0x20 dahr).
@@ -724,10 +736,12 @@ def MOV_FROM_DAHR  : FmtM43<0x20, "mov $r1 = dahr[$r3]">;
 
 // Translation Access (Format M46).
 // Intel SDM Vol. 3 Table 4-45: op=1, x3=0, x6 in {0x1A, 0x1B, 0x1E, 0x1F}.
-def THASH : FmtM46<0x1A, "thash $r1 = $r3">;
-def TTAG  : FmtM46<0x1B, "ttag $r1 = $r3">;
-def TPA   : FmtM46<0x1E, "tpa $r1 = $r3">;
-def TAK   : FmtM46<0x1F, "tak $r1 = $r3">;
+let mayLoad = 1, mayStore = 1, hasSideEffects = 1 in {
+  def THASH : FmtM46<0x1A, "thash $r1 = $r3">;
+  def TTAG  : FmtM46<0x1B, "ttag $r1 = $r3">;
+  def TPA   : FmtM46<0x1E, "tpa $r1 = $r3">;
+  def TAK   : FmtM46<0x1F, "tak $r1 = $r3">;
+}
 
 // M-Unit Break, NOP, Hint (Formats M37, M48).
 let isTrap = 1, hasSideEffects = 1, SchedRW = [WriteSys] in
@@ -2091,15 +2105,18 @@ def PSEUDO_FI_ADDR : IA64Pseudo<(outs GR:$dst), (ins i64imm:$fi, i64imm:$off)>;
 
 // Architectural register read/write pseudos for llvm.ia64.getreg / setreg / bsp
 // (indexed by Microsoft CodeView CV_IA64_* register ID), expanded post-RA in
-// IA64ExpandPseudoPass so non-allocatable AR/CR/IP/PSR/PR registers stay out of
-// register allocation while preserving full side-effect ordering.
+// IA64ExpandPseudoPass so non-allocatable AR/CR/IP/PSR/PR and indirect registers
+// stay out of register allocation while preserving full side-effect ordering.
+// PSEUDO_SETREG clobbers R14/R15 so indirect-register index materialization can
+// always pick a scratch register disjoint from $val.
 let hasSideEffects = 1 in {
   def PSEUDO_GETREG : IA64Pseudo<(outs GR:$dst), (ins i64imm:$cvreg)>;
+  let Defs = [R14, R15] in
   def PSEUDO_SETREG : IA64Pseudo<(outs), (ins i64imm:$cvreg, GR:$val)>;
 }
 
-// Atomic compare-and-exchange pseudos keeping `mov.m ar.ccv = cmp` and
-// `cmpxchg{1,2,4,8}.{acq,rel}` indivisible across register allocation.
+// Atomic compare-and-exchange pseudos keeping `mov.m ar.ccv = cmp` (and
+// `mov.m ar.csd = exch_hi` for 16-byte cmp8xchg16) indivisible across RA.
 let mayLoad = 1, mayStore = 1, hasSideEffects = 1, Defs = [AR32] in {
   def PSEUDO_CMPXCHG1_ACQ : IA64Pseudo<(outs GR:$dst), (ins GR:$ptr, GR:$cmp, GR:$swap)>;
   def PSEUDO_CMPXCHG2_ACQ : IA64Pseudo<(outs GR:$dst), (ins GR:$ptr, GR:$cmp, GR:$swap)>;
@@ -2109,6 +2126,13 @@ let mayLoad = 1, mayStore = 1, hasSideEffects = 1, Defs = [AR32] in {
   def PSEUDO_CMPXCHG2_REL : IA64Pseudo<(outs GR:$dst), (ins GR:$ptr, GR:$cmp, GR:$swap)>;
   def PSEUDO_CMPXCHG4_REL : IA64Pseudo<(outs GR:$dst), (ins GR:$ptr, GR:$cmp, GR:$swap)>;
   def PSEUDO_CMPXCHG8_REL : IA64Pseudo<(outs GR:$dst), (ins GR:$ptr, GR:$cmp, GR:$swap)>;
+}
+
+let mayLoad = 1, mayStore = 1, hasSideEffects = 1, Defs = [AR25, AR32] in {
+  def PSEUDO_CMP8XCHG16_ACQ
+      : IA64Pseudo<(outs GR:$dst), (ins GR:$ptr, GR:$exch_hi, GR:$exch_lo, GR:$cmp)>;
+  def PSEUDO_CMP8XCHG16_REL
+      : IA64Pseudo<(outs GR:$dst), (ins GR:$ptr, GR:$exch_hi, GR:$exch_lo, GR:$cmp)>;
 }
 
 let mayStore = 1 in {
@@ -2313,7 +2337,8 @@ def : Pat<(f64 (bitconvert GR:$src)),        (SETF_D GR:$src)>;
 def : Pat<(i64 (bitconvert (f64 FR:$src))),  (GETF_D FR:$src)>;
 
 // Target-specific IA-64 intrinsics (IntrinsicsIA64.td).
-def : Pat<(int_ia64_ntcurrentteb),           (ADDS 0, R13)>;
+// Note: int_ia64_ntcurrentteb is selected in IA64ISelDAGToDAG as a chained
+// PSEUDO_GETREG(1037) so r13 reads are never hoisted across context switches.
 def : Pat<(int_ia64_popcnt GR:$r3),          (POPCNT GR:$r3)>;
 def : Pat<(int_ia64_umulh GR:$lhs, GR:$rhs), (PSEUDO_MULHU64 GR:$lhs, GR:$rhs)>;
 def : Pat<(int_ia64_mulh GR:$lhs, GR:$rhs),  (PSEUDO_MULH64 GR:$lhs, GR:$rhs)>;
@@ -2325,5 +2350,21 @@ def : Pat<(int_ia64_dsrlz),                  (SRLZ_D)>;
 def : Pat<(int_ia64_invala),                 (INVALA)>;
 def : Pat<(int_ia64_fwb),                    (FWB)>;
 def : Pat<(int_ia64_flushrs),                (FLUSHRS)>;
+def : Pat<(int_ia64_loadrs),                 (LOADRS)>;
 def : Pat<(int_ia64_fc GR:$r3),              (FC GR:$r3)>;
+def : Pat<(int_ia64_fci GR:$r3),             (FC_I GR:$r3)>;
 def : Pat<(int_ia64_yield),                  (HINT_M 0)>;
+def : Pat<(int_ia64_thash GR:$r3),           (THASH GR:$r3)>;
+def : Pat<(int_ia64_ttag GR:$r3),            (TTAG GR:$r3)>;
+def : Pat<(int_ia64_tpa GR:$r3),             (TPA GR:$r3)>;
+def : Pat<(int_ia64_tak GR:$r3),             (TAK GR:$r3)>;
+def : Pat<(int_ia64_ptce GR:$r3),            (PTC_E GR:$r3)>;
+def : Pat<(int_ia64_ptcl GR:$r3, GR:$r2),    (PTC_L GR:$r3, GR:$r2)>;
+def : Pat<(int_ia64_ptcg GR:$r3, GR:$r2),    (PTC_G GR:$r3, GR:$r2)>;
+def : Pat<(int_ia64_ptcga GR:$r3, GR:$r2),   (PTC_GA GR:$r3, GR:$r2)>;
+def : Pat<(int_ia64_ptri GR:$r3, GR:$r2),    (PTR_I GR:$r3, GR:$r2)>;
+def : Pat<(int_ia64_ptrd GR:$r3, GR:$r2),    (PTR_D GR:$r3, GR:$r2)>;
+def : Pat<(int_ia64_itcd GR:$r2),            (ITC_D GR:$r2)>;
+def : Pat<(int_ia64_itci GR:$r2),            (ITC_I GR:$r2)>;
+def : Pat<(int_ia64_itrd GR:$r3, GR:$r2),    (ITR_D GR:$r3, GR:$r2)>;
+def : Pat<(int_ia64_itri GR:$r3, GR:$r2),    (ITR_I GR:$r3, GR:$r2)>;

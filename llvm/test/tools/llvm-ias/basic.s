@@ -1,6 +1,8 @@
 // REQUIRES: ia64-registered-target
 // RUN: llvm-ias -N so -F COFF32_PLUS -S nops -Q y -o %t.obj %s 2>&1 | FileCheck --check-prefix=STATS %s
 // RUN: llvm-readobj --sections --symbols --unwind %t.obj | FileCheck --check-prefix=COFF %s
+// RUN: llvm-ias -X explicit -A itanium2 /N so /F COFF32_PLUS /Q y /o %t.slash.obj %s
+// RUN: llvm-readobj --sections --symbols --unwind %t.slash.obj | FileCheck --check-prefix=COFF %s
 // RUN: llvm-ias -N so -F ELF64 -M rfp -M const_gp -S nops -o %t.o %s
 // RUN: llvm-readobj -h --symbols %t.o | FileCheck --check-prefix=ELF %s
 // RUN: not llvm-ias -N so -X unwind -W x -o %t.err.obj %s 2>&1 | FileCheck --check-prefix=UNWINDWARN %s

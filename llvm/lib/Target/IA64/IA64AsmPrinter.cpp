@@ -29,6 +29,7 @@
 #include "MCTargetDesc/IA64InstPrinter.h"
 #include "MCTargetDesc/IA64TargetStreamer.h"
 #include "TargetInfo/IA64TargetInfo.h"
+#include "llvm/ADT/APInt.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/BinaryFormat/COFF.h"
@@ -43,10 +44,12 @@
 #include "llvm/CodeGen/MachinePassManager.h"
 #include "llvm/CodeGen/PseudoSourceValue.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalAlias.h"
 #include "llvm/IR/GlobalIFunc.h"
 #include "llvm/IR/InlineAsm.h"
+#include "llvm/IR/Module.h"
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCInst.h"
@@ -432,6 +435,95 @@ public:
       : AsmPrinter(TM, std::move(Streamer), ID) {}
 
   StringRef getPassName() const override { return "IA-64 Assembly Printer"; }
+
+  void emitStartOfAsmFile(Module &M) override {
+    if (M.getTargetTriple().isOSBinFormatCOFF()) {
+      emitCOFFFeatureSymbol(M);
+      emitCOFFReplaceableFunctionData(M);
+    }
+  }
+
+  void emitGlobalAlias(const Module &M, const GlobalAlias &GA) override {
+    const GlobalObject *BaseObject = GA.getAliaseeObject();
+    bool IsFunction = GA.getValueType()->isFunctionTy() ||
+                      isa_and_nonnull<Function>(BaseObject);
+    if (!M.getTargetTriple().isOSBinFormatCOFF() || !IsFunction) {
+      AsmPrinter::emitGlobalAlias(M, GA);
+      return;
+    }
+
+    // Windows IA-64 PE/COFF dual-symbol convention for function aliases:
+    //  - Bare `alias` aliases the `.rdata` Plabel (IMAGE_SYM_DTYPE_NULL,
+    //    matching IA64TargetWinCOFFStreamer::emitPlabel).
+    //  - Dot-prefixed `.alias` aliases the `.text` code entry
+    //    (IMAGE_SYM_DTYPE_FUNCTION) so direct calls (`br.call .alias`) resolve.
+    auto emitCOFFAliasLinkage = [&](MCSymbol *Sym, uint16_t SymType) {
+      if (GA.hasExternalLinkage())
+        OutStreamer->emitSymbolAttribute(Sym, MCSA_Global);
+      else if (GA.hasWeakLinkage() || GA.hasLinkOnceLinkage())
+        OutStreamer->emitSymbolAttribute(
+            Sym, MAI.getWeakRefDirective() ? MCSA_WeakReference : MCSA_Global);
+      OutStreamer->beginCOFFSymbolDef(Sym);
+      OutStreamer->emitCOFFSymbolStorageClass(
+          GA.hasLocalLinkage() ? COFF::IMAGE_SYM_CLASS_STATIC
+                               : COFF::IMAGE_SYM_CLASS_EXTERNAL);
+      OutStreamer->emitCOFFSymbolType(SymType);
+      OutStreamer->endCOFFSymbolDef();
+    };
+
+    MCSymbol *AliasSym = getSymbol(&GA);
+    StringRef AliasName = AliasSym->getName();
+    bool IsCodeOnlyDot = IA64MCInstLower::isCodeOnlyDotSymbol(AliasName);
+    emitCOFFAliasLinkage(
+        AliasSym, IsCodeOnlyDot
+                      ? (COFF::IMAGE_SYM_DTYPE_FUNCTION
+                         << COFF::SCT_COMPLEX_TYPE_SHIFT)
+                      : COFF::IMAGE_SYM_DTYPE_NULL);
+    emitVisibility(AliasSym, GA.getVisibility());
+
+    const MCExpr *PlabelExpr = lowerConstant(GA.getAliasee());
+    OutStreamer->emitAssignment(AliasSym, PlabelExpr);
+    MCSymbol *LocalAlias = getSymbolPreferLocal(GA);
+    if (LocalAlias != AliasSym)
+      OutStreamer->emitAssignment(LocalAlias, PlabelExpr);
+
+    if (IsCodeOnlyDot)
+      return;
+
+    // Resolve the immediate aliasee symbol (preserving intermediate weak or
+    // interposable aliases) along with any constant byte offset.
+    APInt Offset(M.getDataLayout().getIndexSizeInBits(0), 0);
+    const Value *Stripped = GA.getAliasee()->stripAndAccumulateConstantOffsets(
+        M.getDataLayout(), Offset, /*AllowNonInbounds=*/true);
+    const auto *TargetGV = dyn_cast<GlobalValue>(Stripped);
+    if (!TargetGV)
+      TargetGV = BaseObject;
+    if (!TargetGV)
+      return;
+
+    MCSymbol *TargetSym = getSymbol(TargetGV);
+    StringRef TargetName = TargetSym->getName();
+    MCSymbol *DotTargetSym =
+        IA64MCInstLower::isCodeOnlyDotSymbol(TargetName)
+            ? TargetSym
+            : OutContext.getOrCreateSymbol(Twine(".") + TargetName);
+    MCSymbol *DotAliasSym =
+        OutContext.getOrCreateSymbol(Twine(".") + AliasName);
+
+    emitCOFFAliasLinkage(DotAliasSym, COFF::IMAGE_SYM_DTYPE_FUNCTION
+                                          << COFF::SCT_COMPLEX_TYPE_SHIFT);
+    emitVisibility(DotAliasSym, GA.getVisibility());
+
+    const MCExpr *DotTargetExpr =
+        MCSymbolRefExpr::create(DotTargetSym, OutContext);
+    if (!Offset.isZero()) {
+      DotTargetExpr = MCBinaryExpr::createAdd(
+          DotTargetExpr,
+          MCConstantExpr::create(Offset.getSExtValue(), OutContext),
+          OutContext);
+    }
+    OutStreamer->emitAssignment(DotAliasSym, DotTargetExpr);
+  }
 
   MCSymbol *getFunctionSymbolForDebug(const GlobalValue *GV) const override {
     MCSymbol *Sym = getSymbol(GV);

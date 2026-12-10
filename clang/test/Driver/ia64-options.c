@@ -4,10 +4,12 @@
 // LINUX: "-target-feature" "+volatile-asm-stop"
 // LINUX: "-target-feature" "+reserve-f32-f127"
 
-// RUN: %clang_cl -### --target=ia64-pc-windows-msvc /G1 /QIPF_fr32 /QIPF_noPIC /QIPF_restrict_plabels /c -- %s 2>&1 | FileCheck --check-prefix=MSVC %s
+// RUN: %clang_cl -### --target=ia64-pc-windows-msvc /G1 /QIPF_fr32 /QIPF_noPIC /QIPF_restrict_plabels /typedil- /Zx /QIPF_B /QIPF_C /c -- %s 2>&1 | FileCheck --check-prefix=MSVC %s
 // MSVC: "-target-cpu" "itanium1"
 // MSVC: "-target-feature" "+reserve-f32-f127"
 // MSVC: "-mstack-probe-size=8192"
+// MSVC-NOT: argument unused during compilation
+// MSVC-NOT: ignoring unknown option
 
 // RUN: %clang --target=ia64-pc-windows-msvc -dM -E %s | FileCheck --check-prefix=WINMACROS %s
 // WINMACROS: #define _M_IA64 64200

@@ -63,14 +63,34 @@ let Attributes = [NoThrow, IgnoreSignature] in {
   def NtCurrentTeb : IA64MSBuiltin<"void *()">;
   def _rdteb : IA64MSBuiltin<"void *()">;
   def _rdtebex : IA64MSBuiltin<"void *()">;
-  // VS 2010 <intrin.h> declares void __fc(__int64), while code may also pass
-  // pointers; IgnoreSignature permits both forms cleanly.
+  // VS 2010 <intrin.h> declares void __fc(__int64) and void __fci(__int64),
+  // while code may also pass pointers; IgnoreSignature permits both forms cleanly.
   def __fc : IA64MSBuiltin<"void(long long int)">;
+  def __fci : IA64MSBuiltin<"void(long long int)">;
   // VS 2010 <intrin.h> declares void __lfetch*(int, volatile void const *).
   def __lfetch : IA64MSBuiltin<"void(int, void const volatile *)">;
   def __lfetchfault : IA64MSBuiltin<"void(int, void const volatile *)">;
   def __lfetch_excl : IA64MSBuiltin<"void(int, void const volatile *)">;
   def __lfetchfault_excl : IA64MSBuiltin<"void(int, void const volatile *)">;
+  // Spinlock release (st8.rel [ptr] = r0).
+  def _ReleaseSpinLock : IA64MSBuiltin<"void(unsigned long long int *)">;
+  // Kernel TLB/VHPT translation and RSE management intrinsics (Intel SDM Vol. 3).
+  def __thash : IA64MSBuiltin<"long long int(long long int)">;
+  def __ttag : IA64MSBuiltin<"long long int(long long int)">;
+  def __tpa : IA64MSBuiltin<"long long int(long long int)">;
+  def __tak : IA64MSBuiltin<"long long int(long long int)">;
+  def __ptce : IA64MSBuiltin<"void(long long int)">;
+  def __ptcl : IA64MSBuiltin<"void(long long int, long long int)">;
+  def __ptcg : IA64MSBuiltin<"void(long long int, long long int)">;
+  def __ptcga : IA64MSBuiltin<"void(long long int, long long int)">;
+  def __ptri : IA64MSBuiltin<"void(long long int, long long int)">;
+  def __ptrd : IA64MSBuiltin<"void(long long int, long long int)">;
+  def __itcd : IA64MSBuiltin<"void(long long int)">;
+  def __itci : IA64MSBuiltin<"void(long long int)">;
+  def __itrd : IA64MSBuiltin<"void(long long int, long long int)">;
+  def __itri : IA64MSBuiltin<"void(long long int, long long int)">;
+  def __loadrs : IA64MSBuiltin<"void()">;
+  def __copy_br : IA64MSBuiltin<"void()">;
 }
 
 // __m64_popcnt takes and returns __m64 in VS 2010 <intrin.h>, or uint64_t in
@@ -90,7 +110,6 @@ let Attributes = [NoThrow] in {
   def __invalat : IA64MSBuiltin<"void()">;
   def __fwb : IA64MSBuiltin<"void()">;
   def __flushrs : IA64MSBuiltin<"void()">;
-  def __fci : IA64MSBuiltin<"void(void *)">;
   def __yield : IA64MSBuiltin<"void()">;
   def __break : IA64MSBuiltin<"void(int)">;
   def __rsm : IA64MSBuiltin<"void(int)">;
@@ -122,6 +141,15 @@ let Attributes = [NoThrow, RequireDeclaration] in {
   def _BitScanReverse : IA64MSBuiltin<"unsigned char(msuint32_t *, msuint32_t)">;
   def _BitScanForward64 : IA64MSBuiltin<"unsigned char(msuint32_t *, unsigned long long int)">;
   def _BitScanReverse64 : IA64MSBuiltin<"unsigned char(msuint32_t *, unsigned long long int)">;
+
+  // 64x64 -> 128-bit integer multiply intrinsics.
+  def _mul128 : IA64MSBuiltin<"long long int(long long int, long long int, long long int *)">;
+  def _umul128 : IA64MSBuiltin<"unsigned long long int(unsigned long long int, unsigned long long int, unsigned long long int *)">;
+
+  // 16-byte atomic compare-8-exchange-16 intrinsics (cmp8xchg16).
+  def _InterlockedCompare64Exchange128 : IA64MSBuiltin<"long long int(long long int volatile *, long long int, long long int, long long int)">;
+  def _InterlockedCompare64Exchange128_acq : IA64MSBuiltin<"long long int(long long int volatile *, long long int, long long int, long long int)">;
+  def _InterlockedCompare64Exchange128_rel : IA64MSBuiltin<"long long int(long long int volatile *, long long int, long long int, long long int)">;
 
   // Full-barrier 32-bit _InterlockedAdd and 64-bit _Interlocked* not in Builtins.td.
   def _InterlockedAdd : IA64MSBuiltin<"msint32_t(msint32_t volatile *, msint32_t)">;

@@ -960,11 +960,21 @@ void collectInstAccesses(const MCInst &MI, const MCInstrInfo &MCII,
     A.ConsumesDataSrlz = true;
 
   if (Opc == IA64::ITC_D || Opc == IA64::ITC_I || Opc == IA64::ITR_D ||
-      Opc == IA64::ITR_I) {
+      Opc == IA64::ITR_I || Opc == IA64::PTC_E || Opc == IA64::PTC_L ||
+      Opc == IA64::PTC_G || Opc == IA64::PTC_GA || Opc == IA64::PTR_D ||
+      Opc == IA64::PTR_I) {
     A.TriggersDataSrlz = true;
-    if (Opc == IA64::ITC_I || Opc == IA64::ITR_I)
+    if (Opc == IA64::ITC_I || Opc == IA64::ITR_I || Opc == IA64::PTC_E ||
+        Opc == IA64::PTC_L || Opc == IA64::PTC_G || Opc == IA64::PTC_GA ||
+        Opc == IA64::PTR_I)
       A.TriggersInstrSrlz = true;
   }
+  if (Opc == IA64::MOV_TO_RR || Opc == IA64::MOV_TO_PKR ||
+      Opc == IA64::MOV_TO_DBR)
+    A.TriggersDataSrlz = true;
+  if (Opc == IA64::MOV_TO_RR || Opc == IA64::MOV_TO_PKR ||
+      Opc == IA64::MOV_TO_IBR)
+    A.TriggersInstrSrlz = true;
   if (Opc == IA64::PTC_G || Opc == IA64::PTC_GA)
     A.IsGlobalPTC = true;
   if (Opc == IA64::EPC)

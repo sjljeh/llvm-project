@@ -1067,9 +1067,49 @@ static bool runIA64ExpandPseudo(MachineFunction &MF) {
               .addReg(IA64::P0)
               .setMIFlags(MIFlags);
         } else {
-          report_fatal_error("Unsupported CV_IA64 register ID in "
-                             "llvm.ia64.getreg: " +
-                             Twine(CVReg));
+          // Indirect register files (Format M43: mov r1 = regfile[r3]).
+          // Reuse Dst as index temporary (or r0 when Idx == 0); IA-64 M43 reads
+          // r3 before writing r1 so r1 == r3 is architecturally legal.
+          unsigned IndOpc = 0;
+          uint64_t Idx = 0;
+          if (CVReg >= 3328 && CVReg <= 3335) {
+            IndOpc = IA64::MOV_FROM_CPUID;
+            Idx = CVReg - 3328;
+          } else if (CVReg >= 5120 && CVReg <= 5135) {
+            IndOpc = IA64::MOV_FROM_PKR;
+            Idx = CVReg - 5120;
+          } else if (CVReg >= 6144 && CVReg <= 6151) {
+            // Intel SDM Vol. 3: mov r1 = rr[r3] selects the region register
+            // using the Virtual Region Number in GR[r3]{63:61}.
+            IndOpc = IA64::MOV_FROM_RR;
+            Idx = (CVReg - 6144) << 61;
+          } else if (CVReg >= 7168 && CVReg <= 7185) {
+            IndOpc = IA64::MOV_FROM_PMD;
+            Idx = CVReg - 7168;
+          } else if (CVReg >= 7424 && CVReg <= 7439) {
+            IndOpc = IA64::MOV_FROM_PMC;
+            Idx = CVReg - 7424;
+          } else if (CVReg >= 8448 && CVReg <= 8455) {
+            IndOpc = IA64::MOV_FROM_IBR;
+            Idx = CVReg - 8448;
+          } else if (CVReg >= 8576 && CVReg <= 8583) {
+            IndOpc = IA64::MOV_FROM_DBR;
+            Idx = CVReg - 8576;
+          } else {
+            report_fatal_error("Unsupported CV_IA64 register ID in "
+                               "llvm.ia64.getreg: " +
+                               Twine(CVReg));
+          }
+          Register IdxReg = IA64::R0;
+          if (Idx != 0) {
+            emitMovImm64(MBB, MI, DL, TII, Dst, static_cast<int64_t>(Idx),
+                         MIFlags);
+            IdxReg = Dst;
+          }
+          BuildMI(MBB, MI, DL, TII.get(IndOpc), Dst)
+              .addReg(IdxReg)
+              .addReg(IA64::P0)
+              .setMIFlags(MIFlags);
         }
         MI.eraseFromParent();
         Changed = true;
@@ -1147,9 +1187,54 @@ static bool runIA64ExpandPseudo(MachineFunction &MF) {
               .addReg(IA64::P0)
               .setMIFlags(MIFlags);
         } else {
-          report_fatal_error("Unsupported CV_IA64 register ID in "
-                             "llvm.ia64.setreg: " +
-                             Twine(CVReg));
+          // Indirect register files & translation register inserts (Format M42:
+          // mov regfile[r3] = r2 / itr.{i,d} {itr,dtr}[r3] = r2).
+          // PSEUDO_SETREG lists Defs = [R14, R15], so picking R14 (or R15 when
+          // Val == R14) guarantees an RA-safe scratch index register.
+          unsigned IndOpc = 0;
+          uint64_t Idx = 0;
+          if (CVReg >= 5120 && CVReg <= 5135) {
+            IndOpc = IA64::MOV_TO_PKR;
+            Idx = CVReg - 5120;
+          } else if (CVReg >= 6144 && CVReg <= 6151) {
+            // Intel SDM Vol. 3: mov rr[r3] = r2 selects the region register
+            // using the Virtual Region Number in GR[r3]{63:61}.
+            IndOpc = IA64::MOV_TO_RR;
+            Idx = (CVReg - 6144) << 61;
+          } else if (CVReg >= 7168 && CVReg <= 7185) {
+            IndOpc = IA64::MOV_TO_PMD;
+            Idx = CVReg - 7168;
+          } else if (CVReg >= 7424 && CVReg <= 7439) {
+            IndOpc = IA64::MOV_TO_PMC;
+            Idx = CVReg - 7424;
+          } else if (CVReg >= 8192 && CVReg <= 8199) {
+            IndOpc = IA64::ITR_I;
+            Idx = CVReg - 8192;
+          } else if (CVReg >= 8320 && CVReg <= 8327) {
+            IndOpc = IA64::ITR_D;
+            Idx = CVReg - 8320;
+          } else if (CVReg >= 8448 && CVReg <= 8455) {
+            IndOpc = IA64::MOV_TO_IBR;
+            Idx = CVReg - 8448;
+          } else if (CVReg >= 8576 && CVReg <= 8583) {
+            IndOpc = IA64::MOV_TO_DBR;
+            Idx = CVReg - 8576;
+          } else {
+            report_fatal_error("Unsupported CV_IA64 register ID in "
+                               "llvm.ia64.setreg: " +
+                               Twine(CVReg));
+          }
+          MCRegister IdxReg = IA64::R0;
+          if (Idx != 0) {
+            IdxReg = (Val == IA64::R14) ? IA64::R15 : IA64::R14;
+            emitMovImm64(MBB, MI, DL, TII, IdxReg, static_cast<int64_t>(Idx),
+                         MIFlags);
+          }
+          BuildMI(MBB, MI, DL, TII.get(IndOpc))
+              .addReg(IdxReg, Idx != 0 ? RegState::Kill : RegState::NoFlags)
+              .addReg(Val, ValFlags)
+              .addReg(IA64::P0)
+              .setMIFlags(MIFlags);
         }
         MI.eraseFromParent();
         Changed = true;
@@ -1219,6 +1304,61 @@ static bool runIA64ExpandPseudo(MachineFunction &MF) {
         auto CmpXchgMI = BuildMI(MBB, MI, DL, TII.get(CmpXchgOpc), DstReg)
                              .addReg(PtrReg, PtrState)
                              .addReg(SwapReg, SwapState)
+                             .addReg(IA64::P0)
+                             .setMIFlags(MIFlags);
+        CmpXchgMI.cloneMemRefs(MI);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+      }
+
+      case IA64::PSEUDO_CMP8XCHG16_ACQ:
+      case IA64::PSEUDO_CMP8XCHG16_REL: {
+        unsigned CmpOpc = (MI.getOpcode() == IA64::PSEUDO_CMP8XCHG16_ACQ)
+                              ? IA64::CMP8XCHG16_ACQ
+                              : IA64::CMP8XCHG16_REL;
+        Register DstReg = MI.getOperand(0).getReg();
+        const MachineOperand &PtrOp = MI.getOperand(1);
+        const MachineOperand &ExchHiOp = MI.getOperand(2);
+        const MachineOperand &ExchLoOp = MI.getOperand(3);
+        const MachineOperand &CmpOp = MI.getOperand(4);
+
+        // Track uses in emission order: Cmp (ar.ccv), ExchHi (ar.csd),
+        // Ptr ([r3]), ExchLo (r2). Mark RegState::Kill only on the final use
+        // of any aliased physical register.
+        const MachineOperand *Ops[4] = {&CmpOp, &ExchHiOp, &PtrOp, &ExchLoOp};
+        RegState States[4];
+        for (unsigned Idx = 0; Idx < 4; ++Idx) {
+          Register R = Ops[Idx]->getReg();
+          bool UsedLater = false;
+          for (unsigned J = Idx + 1; J < 4; ++J) {
+            if (Ops[J]->getReg() == R) {
+              UsedLater = true;
+              break;
+            }
+          }
+          bool AnyKill = false;
+          for (unsigned K = 0; K < 4; ++K) {
+            if (Ops[K]->getReg() == R && Ops[K]->isKill()) {
+              AnyKill = true;
+              break;
+            }
+          }
+          States[Idx] = getUndefRegState(Ops[Idx]->isUndef()) |
+                        getKillRegState(AnyKill && !UsedLater);
+        }
+
+        BuildMI(MBB, MI, DL, TII.get(IA64::MOV_TO_AR_M), IA64::AR32)
+            .addReg(CmpOp.getReg(), States[0])
+            .addReg(IA64::P0)
+            .setMIFlags(MIFlags);
+        BuildMI(MBB, MI, DL, TII.get(IA64::MOV_TO_AR_M), IA64::AR25)
+            .addReg(ExchHiOp.getReg(), States[1])
+            .addReg(IA64::P0)
+            .setMIFlags(MIFlags);
+        auto CmpXchgMI = BuildMI(MBB, MI, DL, TII.get(CmpOpc), DstReg)
+                             .addReg(PtrOp.getReg(), States[2])
+                             .addReg(ExchLoOp.getReg(), States[3])
                              .addReg(IA64::P0)
                              .setMIFlags(MIFlags);
         CmpXchgMI.cloneMemRefs(MI);

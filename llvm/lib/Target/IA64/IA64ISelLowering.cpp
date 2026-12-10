@@ -1219,7 +1219,7 @@ SDValue IA64TargetLowering::LowerFormalArguments(
       }
     } else {
       int VarArgsFI = MFI.CreateFixedObject(
-          8, 16 + static_cast<int64_t>(CCInfo.getStackSize()),
+          8, 16 + static_cast<int64_t>(alignTo(CCInfo.getStackSize(), 8)),
           /*IsImmutable=*/false);
       IA64MFI->setVarArgsFrameIndex(VarArgsFI);
     }
