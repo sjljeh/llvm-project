@@ -228,6 +228,14 @@ bool isFrcpaOrFrsqrtaOpc(unsigned Opc) {
   case IA64::FRSQRTA_S1:
   case IA64::FRSQRTA_S2:
   case IA64::FRSQRTA_S3:
+  case IA64::FPRCPA_S0:
+  case IA64::FPRCPA_S1:
+  case IA64::FPRCPA_S2:
+  case IA64::FPRCPA_S3:
+  case IA64::FPRSQRTA_S0:
+  case IA64::FPRSQRTA_S1:
+  case IA64::FPRSQRTA_S2:
+  case IA64::FPRSQRTA_S3:
     return true;
   default:
     return false;
@@ -527,6 +535,9 @@ bool isFPArithFlagWriterOpc(unsigned Opc, const MCInstrDesc &Desc) {
   case IA64::FMERGE_S:
   case IA64::FMERGE_NS:
   case IA64::FMERGE_SE:
+  case IA64::FPMERGE_S:
+  case IA64::FPMERGE_NS:
+  case IA64::FPMERGE_SE:
   case IA64::FAND:
   case IA64::FANDCM:
   case IA64::FOR:
@@ -948,9 +959,10 @@ void collectInstAccesses(const MCInst &MI, const MCInstrInfo &MCII,
   if (Opc == IA64::MOV_FROM_CR)
     A.ConsumesDataSrlz = true;
 
-  if (Opc == IA64::ITC_D || Opc == IA64::ITC_I) {
+  if (Opc == IA64::ITC_D || Opc == IA64::ITC_I || Opc == IA64::ITR_D ||
+      Opc == IA64::ITR_I) {
     A.TriggersDataSrlz = true;
-    if (Opc == IA64::ITC_I)
+    if (Opc == IA64::ITC_I || Opc == IA64::ITR_I)
       A.TriggersInstrSrlz = true;
   }
   if (Opc == IA64::PTC_G || Opc == IA64::PTC_GA)
@@ -1234,12 +1246,29 @@ bool IA64MCChecker::isPrivilegedInstruction(const MCInst &MI,
   case IA64::RFI:
   case IA64::BSW_0:
   case IA64::BSW_1:
+  case IA64::VMSW_0:
+  case IA64::VMSW_1:
   case IA64::SSM:
   case IA64::RSM:
   case IA64::MOV_TO_CR:
   case IA64::MOV_FROM_CR:
   case IA64::MOV_TO_PSR_L:
   case IA64::MOV_FROM_PSR:
+  case IA64::MOV_TO_RR:
+  case IA64::MOV_TO_DBR:
+  case IA64::MOV_TO_IBR:
+  case IA64::MOV_TO_PKR:
+  case IA64::MOV_TO_PMC:
+  case IA64::MOV_TO_PMD:
+  case IA64::MOV_TO_MSR:
+  case IA64::MOV_FROM_RR:
+  case IA64::MOV_FROM_DBR:
+  case IA64::MOV_FROM_IBR:
+  case IA64::MOV_FROM_PKR:
+  case IA64::MOV_FROM_PMC:
+  case IA64::MOV_FROM_MSR:
+  case IA64::ITR_D:
+  case IA64::ITR_I:
   case IA64::ITC_D:
   case IA64::ITC_I:
   case IA64::PTC_E:
@@ -1248,6 +1277,8 @@ bool IA64MCChecker::isPrivilegedInstruction(const MCInst &MI,
   case IA64::PTC_GA:
   case IA64::PTR_D:
   case IA64::PTR_I:
+  case IA64::TPA:
+  case IA64::TAK:
     return true;
   case IA64::MOV_TO_AR_M:
   case IA64::MOV_IMM_TO_AR_M:

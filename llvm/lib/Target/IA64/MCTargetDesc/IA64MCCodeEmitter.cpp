@@ -84,6 +84,21 @@ public:
   uint64_t getCount2OpValue(const MCInst &MI, unsigned OpNo,
                             SmallVectorImpl<MCFixup> &Fixups,
                             const MCSubtargetInfo &STI) const;
+  uint64_t getCount2_3OpValue(const MCInst &MI, unsigned OpNo,
+                              SmallVectorImpl<MCFixup> &Fixups,
+                              const MCSubtargetInfo &STI) const;
+  uint64_t getCCount5OpValue(const MCInst &MI, unsigned OpNo,
+                             SmallVectorImpl<MCFixup> &Fixups,
+                             const MCSubtargetInfo &STI) const;
+  uint64_t getPmpyShrCountOpValue(const MCInst &MI, unsigned OpNo,
+                                  SmallVectorImpl<MCFixup> &Fixups,
+                                  const MCSubtargetInfo &STI) const;
+  uint64_t getTFImm5OpValue(const MCInst &MI, unsigned OpNo,
+                            SmallVectorImpl<MCFixup> &Fixups,
+                            const MCSubtargetInfo &STI) const;
+  uint64_t getLfetchStrideOpValue(const MCInst &MI, unsigned OpNo,
+                                  SmallVectorImpl<MCFixup> &Fixups,
+                                  const MCSubtargetInfo &STI) const;
   uint64_t getLen4OpValue(const MCInst &MI, unsigned OpNo,
                           SmallVectorImpl<MCFixup> &Fixups,
                           const MCSubtargetInfo &STI) const;
@@ -359,6 +374,63 @@ uint64_t IA64MCCodeEmitter::getCount2OpValue(
   if (Val < 1 || Val > 4)
     Ctx.reportError(MI.getLoc(), "shladd shift count must be in range 1..4");
   return static_cast<uint64_t>(Val - 1) & 0x3ULL;
+}
+
+uint64_t IA64MCCodeEmitter::getCount2_3OpValue(
+    const MCInst &MI, unsigned OpNo, SmallVectorImpl<MCFixup> &Fixups,
+    const MCSubtargetInfo &STI) const {
+  int64_t Val = MI.getOperand(OpNo).getImm();
+  if (Val < 1 || Val > 3)
+    Ctx.reportError(MI.getLoc(),
+                    "parallel shift-add count must be in range 1..3");
+  return static_cast<uint64_t>(Val - 1) & 0x3ULL;
+}
+
+uint64_t IA64MCCodeEmitter::getCCount5OpValue(
+    const MCInst &MI, unsigned OpNo, SmallVectorImpl<MCFixup> &Fixups,
+    const MCSubtargetInfo &STI) const {
+  int64_t Val = MI.getOperand(OpNo).getImm();
+  if (Val < 0 || Val > 31)
+    Ctx.reportError(MI.getLoc(), "parallel shift count must be in range 0..31");
+  return static_cast<uint64_t>(31 - Val) & 0x1FULL;
+}
+
+uint64_t IA64MCCodeEmitter::getPmpyShrCountOpValue(
+    const MCInst &MI, unsigned OpNo, SmallVectorImpl<MCFixup> &Fixups,
+    const MCSubtargetInfo &STI) const {
+  switch (MI.getOperand(OpNo).getImm()) {
+  case 0:
+    return 0;
+  case 7:
+    return 1;
+  case 15:
+    return 2;
+  case 16:
+    return 3;
+  default:
+    Ctx.reportError(MI.getLoc(),
+                    "pmpyshr2 shift count must be one of 0, 7, 15, or 16");
+    return 0;
+  }
+}
+
+uint64_t IA64MCCodeEmitter::getTFImm5OpValue(
+    const MCInst &MI, unsigned OpNo, SmallVectorImpl<MCFixup> &Fixups,
+    const MCSubtargetInfo &STI) const {
+  int64_t Val = MI.getOperand(OpNo).getImm();
+  if (Val < 32 || Val > 63)
+    Ctx.reportError(MI.getLoc(), "tf immediate must be in range 32..63");
+  return static_cast<uint64_t>(Val - 32) & 0x1FULL;
+}
+
+uint64_t IA64MCCodeEmitter::getLfetchStrideOpValue(
+    const MCInst &MI, unsigned OpNo, SmallVectorImpl<MCFixup> &Fixups,
+    const MCSubtargetInfo &STI) const {
+  int64_t Val = MI.getOperand(OpNo).getImm();
+  if (Val < -1024 || Val > 1023)
+    Ctx.reportError(MI.getLoc(),
+                    "lfetch.count stride must be in range -1024..1023");
+  return static_cast<uint64_t>(Val >> 6) & 0x1FULL;
 }
 
 uint64_t IA64MCCodeEmitter::getLen4OpValue(

@@ -213,6 +213,45 @@ static DecodeStatus decodeCount2(MCInst &Inst, uint64_t Imm, uint64_t Address,
   return MCDisassembler::Success;
 }
 
+static DecodeStatus decodeCount2_3(MCInst &Inst, uint64_t Imm, uint64_t Address,
+                                   const MCDisassembler *Decoder) {
+  uint64_t Enc = Imm & 0x3ULL;
+  if (Enc == 3)
+    return MCDisassembler::Fail;
+  Inst.addOperand(MCOperand::createImm(static_cast<int64_t>(Enc + 1)));
+  return MCDisassembler::Success;
+}
+
+static DecodeStatus decodeCCount5(MCInst &Inst, uint64_t Imm, uint64_t Address,
+                                  const MCDisassembler *Decoder) {
+  Inst.addOperand(
+      MCOperand::createImm(static_cast<int64_t>(31 - (Imm & 0x1FULL))));
+  return MCDisassembler::Success;
+}
+
+static DecodeStatus decodePmpyShrCount(MCInst &Inst, uint64_t Imm,
+                                       uint64_t Address,
+                                       const MCDisassembler *Decoder) {
+  static constexpr int64_t CountTable[4] = {0, 7, 15, 16};
+  Inst.addOperand(MCOperand::createImm(CountTable[Imm & 0x3ULL]));
+  return MCDisassembler::Success;
+}
+
+static DecodeStatus decodeTFImm5(MCInst &Inst, uint64_t Imm, uint64_t Address,
+                                 const MCDisassembler *Decoder) {
+  Inst.addOperand(
+      MCOperand::createImm(static_cast<int64_t>((Imm & 0x1FULL) + 32)));
+  return MCDisassembler::Success;
+}
+
+static DecodeStatus decodeLfetchStride(MCInst &Inst, uint64_t Imm,
+                                       uint64_t Address,
+                                       const MCDisassembler *Decoder) {
+  Inst.addOperand(
+      MCOperand::createImm(SignExtend64<5>(Imm & 0x1FULL) * 64));
+  return MCDisassembler::Success;
+}
+
 static DecodeStatus decodeLen4(MCInst &Inst, uint64_t Imm, uint64_t Address,
                                const MCDisassembler *Decoder) {
   Inst.addOperand(MCOperand::createImm(static_cast<int64_t>((Imm & 0xFULL) + 1)));
