@@ -17,6 +17,8 @@
 #include "AlphaSubtarget.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
+#include "llvm/MC/MCAsmInfo.h"
+#include "llvm/Target/TargetMachine.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -38,7 +40,8 @@ AlphaInstrInfo::isLoadFromStackSlot(const MachineInstr &MI,
   case Alpha::LDQ:
   case Alpha::LDS:
   case Alpha::LDT:
-    if (MI.getOperand(1).isFI()) {
+    if (MI.getOperand(1).isFI() && MI.getOperand(2).isReg() &&
+        MI.getOperand(2).getReg() == Alpha::R31) {
       FrameIndex = MI.getOperand(1).getIndex();
       return MI.getOperand(0).getReg();
     }
@@ -54,13 +57,88 @@ AlphaInstrInfo::isStoreToStackSlot(const MachineInstr &MI,
   case Alpha::STQ:
   case Alpha::STS:
   case Alpha::STT:
-    if (MI.getOperand(1).isFI()) {
+    if (MI.getOperand(1).isFI() && MI.getOperand(2).isReg() &&
+        MI.getOperand(2).getReg() == Alpha::R31) {
       FrameIndex = MI.getOperand(1).getIndex();
       return MI.getOperand(0).getReg();
     }
     break;
   }
   return 0;
+}
+
+unsigned AlphaInstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
+  if (MI.isMetaInstruction() || MI.isDebugInstr())
+    return 0;
+  switch (MI.getOpcode()) {
+  case TargetOpcode::INLINEASM:
+  case TargetOpcode::INLINEASM_BR: {
+    const MachineFunction *MF = MI.getParent()->getParent();
+    const MCAsmInfo &MAI = MF->getTarget().getMCAsmInfo();
+    return getInlineAsmLength(MI.getOperand(0).getSymbolName(), MAI);
+  }
+  case Alpha::SEH_PrologEnd:
+    return 0;
+  case Alpha::SEH_LocalRecover:
+    return 8;
+  case Alpha::CALL_ELF_LIT:
+    return 16;
+  case Alpha::CATCHRET:
+  case Alpha::CLEANUPRET:
+  case Alpha::TCRETURNdi:
+    return 4;
+  default:
+    return MI.getDesc().getSize();
+  }
+}
+
+bool AlphaInstrInfo::isAsCheapAsAMove(const MachineInstr &MI) const {
+  switch (MI.getOpcode()) {
+  case Alpha::LDA:
+  case Alpha::ADDQi:
+  case Alpha::SUBQi:
+  case Alpha::ADDLi:
+  case Alpha::SUBLi:
+  case Alpha::BISi:
+  case Alpha::ANDi:
+  case Alpha::XORi:
+  case Alpha::ZAPNOTi:
+  case Alpha::SEXTB:
+  case Alpha::SEXTW:
+    return true;
+  default:
+    return MI.isAsCheapAsAMove();
+  }
+}
+
+std::optional<DestSourcePair>
+AlphaInstrInfo::isCopyInstrImpl(const MachineInstr &MI) const {
+  switch (MI.getOpcode()) {
+  case Alpha::BISr: {
+    const MachineOperand &Dst = MI.getOperand(0);
+    const MachineOperand &Op1 = MI.getOperand(1);
+    const MachineOperand &Op2 = MI.getOperand(2);
+    if (Op1.isReg() && Op2.isReg()) {
+      if (Op1.getReg() == Op2.getReg() || Op2.getReg() == Alpha::R31)
+        return DestSourcePair{Dst, Op1};
+      if (Op1.getReg() == Alpha::R31)
+        return DestSourcePair{Dst, Op2};
+    }
+    break;
+  }
+  case Alpha::CPYSS:
+  case Alpha::CPYST: {
+    const MachineOperand &Dst = MI.getOperand(0);
+    const MachineOperand &Op1 = MI.getOperand(1);
+    const MachineOperand &Op2 = MI.getOperand(2);
+    if (Op1.isReg() && Op2.isReg() && Op1.getReg() == Op2.getReg())
+      return DestSourcePair{Dst, Op1};
+    break;
+  }
+  default:
+    break;
+  }
+  return std::nullopt;
 }
 
 static bool isAlphaIntCondCode(unsigned Opcode) {
@@ -200,7 +278,7 @@ AlphaInstrInfo::storeRegToStackSlot(MachineBasicBlock &MBB,
       .addReg(SrcReg, getKillRegState(isKill))
       .addFrameIndex(FrameIdx).addReg(Alpha::R31)
       .setMIFlag(Flags);
-  else if (Alpha::GPRCRegClass.hasSubClassEq(RC))
+  else if (RC == &Alpha::V64RCRegClass || Alpha::GPRCRegClass.hasSubClassEq(RC))
     BuildMI(MBB, MI, DL, get(Alpha::STQ))
       .addReg(SrcReg, getKillRegState(isKill))
       .addFrameIndex(FrameIdx).addReg(Alpha::R31)
@@ -230,7 +308,7 @@ AlphaInstrInfo::loadRegFromStackSlot(MachineBasicBlock &MBB,
     BuildMI(MBB, MI, DL, get(Alpha::LDT), DestReg)
       .addFrameIndex(FrameIdx).addReg(Alpha::R31)
       .setMIFlag(Flags);
-  else if (Alpha::GPRCRegClass.hasSubClassEq(RC))
+  else if (RC == &Alpha::V64RCRegClass || Alpha::GPRCRegClass.hasSubClassEq(RC))
     BuildMI(MBB, MI, DL, get(Alpha::LDQ), DestReg)
       .addFrameIndex(FrameIdx).addReg(Alpha::R31)
       .setMIFlag(Flags);
@@ -382,6 +460,17 @@ reverseBranchCondition(SmallVectorImpl<MachineOperand> &Cond) const {
   assert(Cond.size() == 2 && "Invalid Alpha branch opcode!");
   Cond[0].setImm(AlphaRevCondCode(Cond[0].getImm()));
   return false;
+}
+
+bool AlphaInstrInfo::isSchedulingBoundary(const MachineInstr &MI,
+                                          const MachineBasicBlock *MBB,
+                                          const MachineFunction &MF) const {
+  if (MI.getOpcode() == Alpha::SEH_PrologEnd ||
+      MI.getOpcode() == Alpha::LDAHg || MI.getOpcode() == Alpha::LDAg ||
+      MI.getFlag(MachineInstr::FrameSetup) ||
+      MI.getFlag(MachineInstr::FrameDestroy))
+    return true;
+  return TargetInstrInfo::isSchedulingBoundary(MI, MBB, MF);
 }
 
 /// getGlobalBaseReg - Return a virtual register initialized with the

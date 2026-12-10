@@ -13,6 +13,7 @@ add_public_tablegen_target(AlphaCommonTableGen)
 set(LLVM_OPTIONAL_SOURCES
   AlphaAsmPrinter.cpp
   AlphaBranchSelector.cpp
+  AlphaExpandPseudo.cpp
   AlphaFrameLowering.cpp
   AlphaInstrInfo.cpp
   AlphaISelDAGToDAG.cpp
@@ -22,12 +23,14 @@ set(LLVM_OPTIONAL_SOURCES
   AlphaRegisterInfo.cpp
   AlphaSelectionDAGInfo.cpp
   AlphaSubtarget.cpp
+  AlphaTrapShadow.cpp
   AlphaWinEHState.cpp
   )
 
 add_llvm_target(AlphaCodeGen
   AlphaAsmPrinter.cpp
   AlphaBranchSelector.cpp
+  AlphaExpandPseudo.cpp
   AlphaFrameLowering.cpp
   AlphaInstrInfo.cpp
   AlphaISelDAGToDAG.cpp
@@ -38,11 +41,13 @@ add_llvm_target(AlphaCodeGen
   AlphaSelectionDAGInfo.cpp
   AlphaSubtarget.cpp
   AlphaTargetMachine.cpp
+  AlphaTrapShadow.cpp
   AlphaWinEHState.cpp
 
   LINK_COMPONENTS
   AlphaDesc
   AlphaInfo
+  Analysis
   AsmPrinter
   CodeGen
   Core

@@ -29,6 +29,7 @@ public:
                        std::unique_ptr<MCCodeEmitter> CE,
                        std::unique_ptr<MCObjectWriter> OW)
       : MCWinCOFFStreamer(C, std::move(AB), std::move(CE), std::move(OW)),
+        EHStreamer(!isAlphaAsmBackendTASO(getAssembler().getBackend())),
         UsesNTUW(C.getAsmInfo().getWinEHEncodingType() ==
                  WinEH::EncodingType::NTUW) {}
 

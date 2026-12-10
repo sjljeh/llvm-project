@@ -14,6 +14,7 @@
 //===----------------------------------------------------------------------===//
 def RetCC_Alpha : CallingConv<[
   CCIfType<[i32], CCPromoteToType<i64>>,
+  CCIfType<[v8i8, v4i16], CCBitConvertToType<i64>>,
 
   // i64 is returned in register R0
   // R1 is an llvm extension, I don't know what gcc does
@@ -30,6 +31,7 @@ def CC_Alpha : CallingConv<[
   CCIfByVal<CCPassByVal<8, 8>>,
 
   CCIfType<[i32], CCPromoteToType<i64>>,
+  CCIfType<[v8i8, v4i16], CCBitConvertToType<i64>>,
 
   // The first 6 arguments are passed in registers, whether integer or
   // floating-point

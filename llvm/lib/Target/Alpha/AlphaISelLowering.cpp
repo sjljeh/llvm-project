@@ -13,6 +13,7 @@
 
 #include "AlphaISelLowering.h"
 #include "AlphaMachineFunctionInfo.h"
+#include "AlphaSubtarget.h"
 #include "AlphaTargetMachine.h"
 #include "llvm/CodeGen/CallingConvLower.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
@@ -32,6 +33,7 @@
 #include "llvm/IR/Type.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
 #include <iterator>
 using namespace llvm;
@@ -84,17 +86,94 @@ static SDValue storePointer(SelectionDAG &DAG, const SDLoc &DL, SDValue Chain,
   return DAG.getStore(Chain, DL, Value, Ptr, PtrInfo);
 }
 
+static SDValue lowerCOFFAddress(SDValue Sym, const SDLoc &DL,
+                                SelectionDAG &DAG,
+                                const AlphaSubtarget &STI) {
+  if (!STI.isTASO()) {
+    // Alpha64 COFF 48-bit address materialization:
+    //   lda  $r, sym($31) !refq3
+    //   sll  $r, 32, $r
+    //   ldah $r, sym($r)  !refq2
+    //   lda  $r, sym($r)  !refq1
+    SDValue Zero = DAG.getRegister(Alpha::R31, MVT::i64);
+    SDValue Q3 = DAG.getNode(AlphaISD::RefQ3, DL, MVT::i64, Sym, Zero);
+    SDValue Sh = DAG.getNode(ISD::SHL, DL, MVT::i64, Q3,
+                             DAG.getConstant(32, DL, MVT::i64));
+    SDValue Q2 = DAG.getNode(AlphaISD::RefQ2, DL, MVT::i64, Sym, Sh);
+    return DAG.getNode(AlphaISD::RefQ1, DL, MVT::i64, Sym, Q2);
+  }
+  SDValue Hi = DAG.getNode(AlphaISD::GPRelHi, DL, MVT::i64, Sym,
+                           DAG.getGLOBAL_OFFSET_TABLE(MVT::i64));
+  return DAG.getNode(AlphaISD::GPRelLo, DL, MVT::i64, Sym, Hi);
+}
+
 AlphaTargetLowering::AlphaTargetLowering(const TargetMachine &TM,
                                          const AlphaSubtarget &STI)
-  : TargetLowering(TM, STI) {
+    : TargetLowering(TM, STI), Subtarget(STI) {
   // Set up the TargetLowering object.
-  //I am having problems with shr n i8 1
   setBooleanContents(ZeroOrOneBooleanContent);
-  setBooleanVectorContents(ZeroOrOneBooleanContent); // FIXME: Is this correct?
+  setBooleanVectorContents(ZeroOrOneBooleanContent);
 
   addRegisterClass(MVT::i64, &Alpha::GPRCRegClass);
   addRegisterClass(MVT::f64, &Alpha::F8RCRegClass);
   addRegisterClass(MVT::f32, &Alpha::F4RCRegClass);
+  // 64-bit packed integer SIMD types (prevents RetCC_Alpha overflow on vector
+  // returns and enables hardware MVI instructions under +max).
+  addRegisterClass(MVT::v8i8, &Alpha::V64RCRegClass);
+  addRegisterClass(MVT::v4i16, &Alpha::V64RCRegClass);
+
+  for (MVT VecVT : {MVT::v8i8, MVT::v4i16}) {
+    setOperationAction(ISD::ADD, VecVT, Expand);
+    setOperationAction(ISD::SUB, VecVT, Expand);
+    setOperationAction(ISD::MUL, VecVT, Expand);
+    setOperationAction(ISD::SDIV, VecVT, Expand);
+    setOperationAction(ISD::UDIV, VecVT, Expand);
+    setOperationAction(ISD::SREM, VecVT, Expand);
+    setOperationAction(ISD::UREM, VecVT, Expand);
+    setOperationAction(ISD::SHL, VecVT, Expand);
+    setOperationAction(ISD::SRL, VecVT, Expand);
+    setOperationAction(ISD::SRA, VecVT, Expand);
+    setOperationAction(ISD::ROTL, VecVT, Expand);
+    setOperationAction(ISD::ROTR, VecVT, Expand);
+    setOperationAction(ISD::AND, VecVT, Promote);
+    AddPromotedToType(ISD::AND, VecVT, MVT::i64);
+    setOperationAction(ISD::OR, VecVT, Promote);
+    AddPromotedToType(ISD::OR, VecVT, MVT::i64);
+    setOperationAction(ISD::XOR, VecVT, Promote);
+    AddPromotedToType(ISD::XOR, VecVT, MVT::i64);
+    setOperationAction(ISD::SETCC, VecVT, Expand);
+    setOperationAction(ISD::SELECT, VecVT, Expand);
+    setOperationAction(ISD::SELECT_CC, VecVT, Expand);
+    setOperationAction(ISD::VSELECT, VecVT, Expand);
+    setOperationAction(ISD::BUILD_VECTOR, VecVT, Expand);
+    setOperationAction(ISD::VECTOR_SHUFFLE, VecVT, Expand);
+    setOperationAction(ISD::EXTRACT_VECTOR_ELT, VecVT, Expand);
+    setOperationAction(ISD::INSERT_VECTOR_ELT, VecVT, Expand);
+    setOperationAction(ISD::SCALAR_TO_VECTOR, VecVT, Expand);
+    setOperationAction(ISD::CONCAT_VECTORS, VecVT, Expand);
+    setOperationAction(ISD::SIGN_EXTEND, VecVT, Expand);
+    setOperationAction(ISD::ZERO_EXTEND, VecVT, Expand);
+    setOperationAction(ISD::ANY_EXTEND, VecVT, Expand);
+    setOperationAction(ISD::TRUNCATE, VecVT, Expand);
+    setOperationAction(ISD::SINT_TO_FP, VecVT, Expand);
+    setOperationAction(ISD::UINT_TO_FP, VecVT, Expand);
+    setOperationAction(ISD::FP_TO_SINT, VecVT, Expand);
+    setOperationAction(ISD::FP_TO_UINT, VecVT, Expand);
+    setOperationAction(ISD::CTPOP, VecVT, Expand);
+    setOperationAction(ISD::CTLZ, VecVT, Expand);
+    setOperationAction(ISD::CTTZ, VecVT, Expand);
+    setOperationAction(ISD::BSWAP, VecVT, Expand);
+    setOperationAction(ISD::BITREVERSE, VecVT, Expand);
+    setOperationAction(ISD::ABS, VecVT, Expand);
+    setOperationAction(ISD::SMIN, VecVT, STI.hasMAX() ? Legal : Expand);
+    setOperationAction(ISD::SMAX, VecVT, STI.hasMAX() ? Legal : Expand);
+    setOperationAction(ISD::UMIN, VecVT, STI.hasMAX() ? Legal : Expand);
+    setOperationAction(ISD::UMAX, VecVT, STI.hasMAX() ? Legal : Expand);
+    setOperationAction(ISD::BITCAST, VecVT, Legal);
+    setOperationAction(ISD::LOAD, VecVT, Legal);
+    setOperationAction(ISD::STORE, VecVT, Legal);
+    setTruncStoreAction(VecVT, VecVT, Legal);
+  }
 
   // We want to custom lower some of our intrinsics.
   setOperationAction(ISD::INTRINSIC_WO_CHAIN, MVT::Other, Custom);
@@ -112,8 +191,21 @@ AlphaTargetLowering::AlphaTargetLowering(const TargetMachine &TM,
   setLoadExtAction(ISD::ZEXTLOAD, MVT::i64, MVT::i32, Expand);
 
   setLoadExtAction(ISD::SEXTLOAD, MVT::i64, MVT::i1, Promote);
-  setLoadExtAction(ISD::SEXTLOAD, MVT::i64, MVT::i8, Expand);
-  setLoadExtAction(ISD::SEXTLOAD, MVT::i64, MVT::i16, Expand);
+  if (STI.hasBWX()) {
+    setLoadExtAction(ISD::SEXTLOAD, MVT::i64, MVT::i8, Expand);
+    setLoadExtAction(ISD::SEXTLOAD, MVT::i64, MVT::i16, Expand);
+  } else {
+    // Non-BWX CPUs (21064/21164) must emulate byte/word accesses with
+    // ldq_u / ext* / ins* / msk* / stq_u.
+    setLoadExtAction(ISD::EXTLOAD,  MVT::i64, MVT::i8,  Custom);
+    setLoadExtAction(ISD::ZEXTLOAD, MVT::i64, MVT::i8,  Custom);
+    setLoadExtAction(ISD::SEXTLOAD, MVT::i64, MVT::i8,  Custom);
+    setLoadExtAction(ISD::EXTLOAD,  MVT::i64, MVT::i16, Custom);
+    setLoadExtAction(ISD::ZEXTLOAD, MVT::i64, MVT::i16, Custom);
+    setLoadExtAction(ISD::SEXTLOAD, MVT::i64, MVT::i16, Custom);
+    setTruncStoreAction(MVT::i64, MVT::i8,  Custom);
+    setTruncStoreAction(MVT::i64, MVT::i16, Custom);
+  }
 
   setTruncStoreAction(MVT::f64, MVT::f32, Expand);
 
@@ -146,10 +238,14 @@ AlphaTargetLowering::AlphaTargetLowering(const TargetMachine &TM,
     setOperationAction(ISD::CTPOP, MVT::i64, Legal);
     setOperationAction(ISD::CTTZ, MVT::i64, Legal);
     setOperationAction(ISD::CTLZ, MVT::i64, Legal);
+    setOperationAction(ISD::CTTZ_ZERO_POISON, MVT::i64, Legal);
+    setOperationAction(ISD::CTLZ_ZERO_POISON, MVT::i64, Legal);
   } else {
     setOperationAction(ISD::CTPOP, MVT::i64, Expand);
     setOperationAction(ISD::CTTZ, MVT::i64, Expand);
     setOperationAction(ISD::CTLZ, MVT::i64, Expand);
+    setOperationAction(ISD::CTTZ_ZERO_POISON, MVT::i64, Expand);
+    setOperationAction(ISD::CTLZ_ZERO_POISON, MVT::i64, Expand);
   }
   setOperationAction(ISD::BSWAP    , MVT::i64, Expand);
   setOperationAction(ISD::ROTL     , MVT::i64, Expand);
@@ -167,10 +263,14 @@ AlphaTargetLowering::AlphaTargetLowering(const TargetMachine &TM,
 
   setOperationAction(ISD::UMUL_LOHI, MVT::i64, Expand);
   setOperationAction(ISD::SMUL_LOHI, MVT::i64, Expand);
+  setOperationAction(ISD::MULHS    , MVT::i64, Custom);
 
   setOperationAction(ISD::SRL_PARTS, MVT::i64, Expand);
   setOperationAction(ISD::SRA_PARTS, MVT::i64, Expand);
   setOperationAction(ISD::SHL_PARTS, MVT::i64, Expand);
+
+  // Base Alpha ISA has rpcc for cycle counter reads.
+  setOperationAction(ISD::READCYCLECOUNTER, MVT::i64, Legal);
 
   // We don't support sin/cos/pow; hardware sqrt requires FIX (EV6+).
   setOperationAction(ISD::FSIN , MVT::f64, Expand);
@@ -187,16 +287,48 @@ AlphaTargetLowering::AlphaTargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::FMA, MVT::f64, Expand);
   setOperationAction(ISD::FMA, MVT::f32, Expand);
 
-  setOperationAction(ISD::SETCC, MVT::f32, Promote);
+  // f32 registers hold canonical T_floating values, so SETCC on f32 is legal
+  // directly via cmpt*/su without cvtst/s promotion.
+  setOperationAction(ISD::SETCC, MVT::f32, Legal);
 
-  setOperationAction(ISD::BITCAST, MVT::f32, Expand);
-  if (!STI.hasFIX()) {
+  // Base Alpha ISA has fcmov* for FP selects on all CPUs (EV4+); keep
+  // ISD::SELECT Legal for f32/f64 to avoid SELECT <-> SELECT_CC ping-pong
+  // when !hasFIX() (integer-conditioned FP selects use SELECT_I_F4/F8).
+  if (STI.hasFIX()) {
+    setOperationAction(ISD::BITCAST, MVT::f32, Custom);
+    setOperationAction(ISD::BITCAST, MVT::i32, Custom);
+    setTargetDAGCombine(ISD::BITCAST);
+  } else {
+    setOperationAction(ISD::BITCAST, MVT::f32, Expand);
     setOperationAction(ISD::BITCAST, MVT::f64, Expand);
     setOperationAction(ISD::BITCAST, MVT::i64, Expand);
-    setOperationAction(ISD::SELECT, MVT::f32, Expand);
-    setOperationAction(ISD::SELECT, MVT::f64, Expand);
   }
 
+  setOperationAction(ISD::ADDRSPACECAST, MVT::i64, Custom);
+  setOperationAction(ISD::ADDRSPACECAST, MVT::i32, Custom);
+
+  if (STI.isTASO()) {
+    setTargetDAGCombine(ISD::LOAD);
+    setTargetDAGCombine(ISD::STORE);
+    setTargetDAGCombine(ISD::ATOMIC_LOAD);
+    setTargetDAGCombine(ISD::ATOMIC_STORE);
+    setTargetDAGCombine(ISD::ATOMIC_CMP_SWAP);
+    setTargetDAGCombine(ISD::ATOMIC_CMP_SWAP_WITH_SUCCESS);
+    setTargetDAGCombine(ISD::ATOMIC_SWAP);
+    setTargetDAGCombine(ISD::ATOMIC_LOAD_ADD);
+    setTargetDAGCombine(ISD::ATOMIC_LOAD_SUB);
+    setTargetDAGCombine(ISD::ATOMIC_LOAD_AND);
+    setTargetDAGCombine(ISD::ATOMIC_LOAD_OR);
+    setTargetDAGCombine(ISD::ATOMIC_LOAD_XOR);
+    setTargetDAGCombine(ISD::ATOMIC_LOAD_NAND);
+    setTargetDAGCombine(ISD::ATOMIC_LOAD_MIN);
+    setTargetDAGCombine(ISD::ATOMIC_LOAD_MAX);
+    setTargetDAGCombine(ISD::ATOMIC_LOAD_UMIN);
+    setTargetDAGCombine(ISD::ATOMIC_LOAD_UMAX);
+    setTargetDAGCombine(ISD::PREFETCH);
+  }
+
+  setOperationAction(ISD::PREFETCH, MVT::Other, Legal);
   setOperationAction(ISD::EH_LABEL, MVT::Other, Expand);
 
   // Not implemented yet.
@@ -242,7 +374,69 @@ AlphaTargetLowering::AlphaTargetLowering(const TargetMachine &TM,
 EVT AlphaTargetLowering::getSetCCResultType(const DataLayout &DL,
                                             LLVMContext &Context,
                                             EVT VT) const {
-  return MVT::i64;
+  if (!VT.isVector())
+    return MVT::i64;
+  return VT.changeVectorElementTypeToInteger();
+}
+
+bool AlphaTargetLowering::isCheapToSpeculateCttz(Type *Ty) const {
+  return Subtarget.hasCT();
+}
+
+bool AlphaTargetLowering::isCheapToSpeculateCtlz(Type *Ty) const {
+  return Subtarget.hasCT();
+}
+
+bool AlphaTargetLowering::isLegalAddressingMode(const DataLayout &DL,
+                                                const AddrMode &AM, Type *Ty,
+                                                unsigned AddrSpace,
+                                                Instruction *I) const {
+  // Alpha memory instructions support BaseReg + signed 16-bit displacement only.
+  if (AM.BaseGV || AM.Scale != 0)
+    return false;
+  return isInt<16>(AM.BaseOffs);
+}
+
+bool AlphaTargetLowering::isLegalICmpImmediate(int64_t Imm) const {
+  return Imm >= 0 && Imm <= 255;
+}
+
+bool AlphaTargetLowering::isLegalAddImmediate(int64_t Imm) const {
+  if (isInt<16>(Imm))
+    return true;
+  return (Imm & 0xFFFF) == 0 && isInt<16>(Imm >> 16);
+}
+
+bool AlphaTargetLowering::isTruncateFree(Type *FromTy, Type *ToTy) const {
+  if (!FromTy->isIntegerTy() || !ToTy->isIntegerTy())
+    return false;
+  return FromTy->getPrimitiveSizeInBits() > ToTy->getPrimitiveSizeInBits();
+}
+
+bool AlphaTargetLowering::isTruncateFree(EVT FromVT, EVT ToVT) const {
+  if (FromVT.isVector() || ToVT.isVector() || !FromVT.isInteger() ||
+      !ToVT.isInteger())
+    return false;
+  return FromVT.getSizeInBits() > ToVT.getSizeInBits();
+}
+
+bool AlphaTargetLowering::isZExtFree(SDValue Val, EVT VT2) const {
+  if (auto *LD = dyn_cast<LoadSDNode>(Val)) {
+    EVT MemVT = LD->getMemoryVT();
+    if (Subtarget.hasBWX() && (MemVT == MVT::i8 || MemVT == MVT::i16))
+      return true;
+  }
+  return false;
+}
+
+bool AlphaTargetLowering::hasAndNot(SDValue X) const {
+  return !X.getValueType().isVector();
+}
+
+bool AlphaTargetLowering::shouldReduceLoadWidth(
+    SDNode *Load, ISD::LoadExtType ExtTy, EVT NewVT,
+    std::optional<unsigned> ByteOffset) const {
+  return Subtarget.hasBWX() || NewVT.getSizeInBits() >= 32;
 }
 
 const char *AlphaTargetLowering::getTargetNodeName(unsigned Opcode) const {
@@ -251,8 +445,15 @@ const char *AlphaTargetLowering::getTargetNodeName(unsigned Opcode) const {
   case AlphaISD::CVTQT_: return "Alpha::CVTQT_";
   case AlphaISD::CVTQS_: return "Alpha::CVTQS_";
   case AlphaISD::CVTTQ_: return "Alpha::CVTTQ_";
+  case AlphaISD::FTOIS: return "Alpha::FTOIS";
+  case AlphaISD::ITOFS: return "Alpha::ITOFS";
   case AlphaISD::GPRelHi: return "Alpha::GPRelHi";
   case AlphaISD::GPRelLo: return "Alpha::GPRelLo";
+  case AlphaISD::RefQ3: return "Alpha::RefQ3";
+  case AlphaISD::RefQ2: return "Alpha::RefQ2";
+  case AlphaISD::RefQ1: return "Alpha::RefQ1";
+  case AlphaISD::SecRelHi: return "Alpha::SecRelHi";
+  case AlphaISD::SecRelLo: return "Alpha::SecRelLo";
   case AlphaISD::RelLit: return "Alpha::RelLit";
   case AlphaISD::TPRelHi:
     return "Alpha::TPRelHi";
@@ -262,6 +463,19 @@ const char *AlphaTargetLowering::getTargetNodeName(unsigned Opcode) const {
     return "Alpha::GOTTPRel";
   case AlphaISD::RDUNIQUE:
     return "Alpha::RDUNIQUE";
+  case AlphaISD::RDTEB:
+    return "Alpha::RDTEB";
+  case AlphaISD::LDQ_U: return "Alpha::LDQ_U";
+  case AlphaISD::STQ_U: return "Alpha::STQ_U";
+  case AlphaISD::EXTBL: return "Alpha::EXTBL";
+  case AlphaISD::EXTWL: return "Alpha::EXTWL";
+  case AlphaISD::EXTWH: return "Alpha::EXTWH";
+  case AlphaISD::INSBL: return "Alpha::INSBL";
+  case AlphaISD::INSWL: return "Alpha::INSWL";
+  case AlphaISD::INSWH: return "Alpha::INSWH";
+  case AlphaISD::MSKBL: return "Alpha::MSKBL";
+  case AlphaISD::MSKWL: return "Alpha::MSKWL";
+  case AlphaISD::MSKWH: return "Alpha::MSKWH";
   case AlphaISD::GlobalRetAddr: return "Alpha::GlobalRetAddr";
   case AlphaISD::CALL:   return "Alpha::CALL";
   case AlphaISD::TC_RETURN: return "Alpha::TC_RETURN";
@@ -274,12 +488,15 @@ const char *AlphaTargetLowering::getTargetNodeName(unsigned Opcode) const {
   }
 }
 
-static SDValue LowerJumpTable(SDValue Op, SelectionDAG &DAG) {
+static SDValue LowerJumpTable(SDValue Op, SelectionDAG &DAG,
+                              const AlphaSubtarget &STI) {
   EVT PtrVT = Op.getValueType();
   JumpTableSDNode *JT = cast<JumpTableSDNode>(Op);
   SDValue JTI = DAG.getTargetJumpTable(JT->getIndex(), PtrVT);
-  // FIXME there isn't really any debug info here
   SDLoc dl(Op);
+
+  if (DAG.getMachineFunction().getTarget().getTargetTriple().isOSBinFormatCOFF())
+    return lowerCOFFAddress(JTI, dl, DAG, STI);
 
   SDValue Hi = DAG.getNode(AlphaISD::GPRelHi,  dl, MVT::i64, JTI,
                              DAG.getGLOBAL_OFFSET_TABLE(MVT::i64));
@@ -421,6 +638,18 @@ SDValue AlphaTargetLowering::LowerCall(
       case CCValAssign::AExt:
         Arg = DAG.getNode(ISD::ANY_EXTEND, dl, VA.getLocVT(), Arg);
         break;
+      case CCValAssign::BCvt:
+        Arg = DAG.getNode(ISD::BITCAST, dl, VA.getLocVT(), Arg);
+        break;
+      }
+      // On Alpha32 TASO, canonicalize 32-bit pointer arguments via sign-extension.
+      if (Subtarget.isTASO() && VA.getLocVT() == MVT::i64 &&
+          Outs[i].OrigArgIndex < CLI.Args.size()) {
+        Type *ArgTy = CLI.Args[Outs[i].OrigArgIndex].Ty;
+        if (ArgTy && ArgTy->isPointerTy() &&
+            DAG.getDataLayout().getPointerSizeInBits(
+                ArgTy->getPointerAddressSpace()) == 32)
+          Arg = signExtendI32(DAG, dl, Arg);
       }
     }
 
@@ -552,7 +781,9 @@ AlphaTargetLowering::LowerCallResult(SDValue Chain, SDValue InFlag,
       RetValue = DAG.getNode(ISD::AssertSext, dl, VA.getLocVT(), RetValue,
                              DAG.getValueType(MVT::i32));
 
-    if (VA.getLocInfo() != CCValAssign::Full)
+    if (VA.getLocInfo() == CCValAssign::BCvt)
+      RetValue = DAG.getNode(ISD::BITCAST, dl, VA.getValVT(), RetValue);
+    else if (VA.getLocInfo() != CCValAssign::Full)
       RetValue = DAG.getNode(ISD::TRUNCATE, dl, VA.getValVT(), RetValue);
 
     InVals.push_back(RetValue);
@@ -601,14 +832,29 @@ AlphaTargetLowering::LowerFormalArguments(SDValue Chain,
       }
       unsigned VReg = AddLiveIn(MF, VA.getLocReg(), RC);
       ArgVal = DAG.getCopyFromReg(Chain, dl, VReg, RegVT);
-      if (Flags.isSExt() && RegVT == MVT::i64 && Ins[i].ArgVT.isInteger() &&
-          Ins[i].ArgVT.getSizeInBits() < 64)
+      if (Flags.isSRet() && !FuncInfo->getSRetReturnReg())
+        FuncInfo->setSRetReturnReg(VReg);
+      if (VA.getLocInfo() == CCValAssign::BCvt) {
+        ArgVal = DAG.getNode(ISD::BITCAST, dl, VA.getValVT(), ArgVal);
+      } else if (Flags.isSExt() && RegVT == MVT::i64 &&
+                 Ins[i].ArgVT.isInteger() && Ins[i].ArgVT.getSizeInBits() < 64) {
         ArgVal = DAG.getNode(ISD::AssertSext, dl, MVT::i64, ArgVal,
                              DAG.getValueType(Ins[i].ArgVT));
-      else if (Flags.isZExt() && RegVT == MVT::i64 &&
-               Ins[i].ArgVT.isInteger() && Ins[i].ArgVT.getSizeInBits() < 64)
+      } else if (Flags.isZExt() && RegVT == MVT::i64 &&
+                 Ins[i].ArgVT.isInteger() && Ins[i].ArgVT.getSizeInBits() < 64) {
         ArgVal = DAG.getNode(ISD::AssertZext, dl, MVT::i64, ArgVal,
                              DAG.getValueType(Ins[i].ArgVT));
+      } else if (Subtarget.isTASO() && RegVT == MVT::i64 &&
+                 Ins[i].isOrigArg() &&
+                 Ins[i].getOrigArgIndex() < MF.getFunction().arg_size()) {
+        const Argument *Arg =
+            MF.getFunction().getArg(Ins[i].getOrigArgIndex());
+        if (Arg->getType()->isPointerTy() &&
+            DAG.getDataLayout().getPointerSizeInBits(
+                Arg->getType()->getPointerAddressSpace()) == 32)
+          ArgVal = DAG.getNode(ISD::AssertSext, dl, MVT::i64, ArgVal,
+                               DAG.getValueType(MVT::i32));
+      }
     } else {
       assert(VA.isMemLoc());
       if (Flags.isByVal()) {
@@ -682,21 +928,29 @@ AlphaTargetLowering::LowerReturn(SDValue Chain,
                                  const SDLoc &dl, SelectionDAG &DAG) const {
   // Both Windows and ELF save $26 as a callee-saved register in the prologue,
   // so it is restored in the epilogue without copying through GlobalRetAddr.
+  MachineFunction &MF = DAG.getMachineFunction();
+  AlphaMachineFunctionInfo *FuncInfo = MF.getInfo<AlphaMachineFunctionInfo>();
   SmallVector<CCValAssign, 16> RVLocs;
-  CCState CCInfo(CallConv, isVarArg, DAG.getMachineFunction(), RVLocs,
-                 *DAG.getContext());
+  CCState CCInfo(CallConv, isVarArg, MF, RVLocs, *DAG.getContext());
   CCInfo.AnalyzeReturn(Outs, RetCC_Alpha);
 
   SDValue Glue;
   SmallVector<SDValue, 4> RetOps(1, Chain);
+  Type *RetTy = MF.getFunction().getReturnType();
+  bool IsTASO32PtrRet =
+      Subtarget.isTASO() && RetTy->isPointerTy() &&
+      DAG.getDataLayout().getPointerSizeInBits(
+          RetTy->getPointerAddressSpace()) == 32;
+
   for (unsigned i = 0, e = RVLocs.size(); i != e; ++i) {
     CCValAssign &VA = RVLocs[i];
     assert(VA.isRegLoc() && "Can only return in registers!");
     SDValue Val = OutVals[i];
 
     // Both Alpha OSF/ELF and Windows NT ABIs require 32-bit integer return
-    // values to be canonically sign-extended to 64 bits.
-    if (shouldSignExtendI32(Outs[i].ArgVT, VA.getLocVT())) {
+    // values (and Alpha32 TASO pointers) to be canonically sign-extended to 64 bits.
+    if (shouldSignExtendI32(Outs[i].ArgVT, VA.getLocVT()) ||
+        (IsTASO32PtrRet && VA.getLocVT() == MVT::i64)) {
       Val = signExtendI32(DAG, dl, Val);
     } else {
       switch (VA.getLocInfo()) {
@@ -713,12 +967,27 @@ AlphaTargetLowering::LowerReturn(SDValue Chain,
       case CCValAssign::AExt:
         Val = DAG.getNode(ISD::ANY_EXTEND, dl, VA.getLocVT(), Val);
         break;
+      case CCValAssign::BCvt:
+        Val = DAG.getNode(ISD::BITCAST, dl, VA.getLocVT(), Val);
+        break;
       }
     }
 
     Chain = DAG.getCopyToReg(Chain, dl, VA.getLocReg(), Val, Glue);
     Glue = Chain.getValue(1);
     RetOps.push_back(DAG.getRegister(VA.getLocReg(), VA.getLocVT()));
+  }
+
+  // Alpha C ABI (Tru64/OSF & Windows NT): functions with hidden sret return
+  // the sret pointer in $0.
+  if (Register SRetReg = FuncInfo->getSRetReturnReg();
+      SRetReg && Outs.empty()) {
+    SDValue Val = DAG.getCopyFromReg(Chain, dl, SRetReg, MVT::i64);
+    if (has32BitPointers(DAG))
+      Val = signExtendI32(DAG, dl, Val);
+    Chain = DAG.getCopyToReg(Chain, dl, Alpha::R0, Val, Glue);
+    Glue = Chain.getValue(1);
+    RetOps.push_back(DAG.getRegister(Alpha::R0, MVT::i64));
   }
 
   RetOps[0] = Chain;
@@ -919,9 +1188,169 @@ SDValue AlphaTargetLowering::LowerOperation(SDValue Op,
   SDLoc dl(Op);
   switch (Op.getOpcode()) {
   default: llvm_unreachable("Wasn't expecting to be able to lower this!");
-  case ISD::JumpTable: return LowerJumpTable(Op, DAG);
+  case ISD::JumpTable: return LowerJumpTable(Op, DAG, Subtarget);
   case ISD::DYNAMIC_STACKALLOC:
     return lowerDYNAMIC_STACKALLOC(Op, DAG);
+
+  case ISD::LOAD: {
+    LoadSDNode *LD = cast<LoadSDNode>(Op);
+    if (Subtarget.hasBWX())
+      return SDValue();
+    EVT MemVT = LD->getMemoryVT();
+    if (MemVT != MVT::i8 && MemVT != MVT::i16)
+      return SDValue();
+    SDValue Chain = LD->getChain();
+    SDValue Ptr = LD->getBasePtr();
+    ISD::LoadExtType ExtType = LD->getExtensionType();
+    SDValue Val, NewChain;
+    if (MemVT == MVT::i8) {
+      SDValue Q = DAG.getNode(AlphaISD::LDQ_U, dl,
+                              DAG.getVTList(MVT::i64, MVT::Other), Chain, Ptr);
+      NewChain = Q.getValue(1);
+      Val = DAG.getNode(AlphaISD::EXTBL, dl, MVT::i64, Q, Ptr);
+      if (ExtType == ISD::SEXTLOAD) {
+        Val = DAG.getNode(ISD::SHL, dl, MVT::i64, Val,
+                          DAG.getConstant(56, dl, MVT::i64));
+        Val = DAG.getNode(ISD::SRA, dl, MVT::i64, Val,
+                          DAG.getConstant(56, dl, MVT::i64));
+      }
+    } else {
+      if (LD->getAlign() >= Align(2)) {
+        SDValue Q = DAG.getNode(AlphaISD::LDQ_U, dl,
+                                DAG.getVTList(MVT::i64, MVT::Other), Chain,
+                                Ptr);
+        NewChain = Q.getValue(1);
+        Val = DAG.getNode(AlphaISD::EXTWL, dl, MVT::i64, Q, Ptr);
+      } else {
+        SDValue Ptr1 = DAG.getNode(ISD::ADD, dl, MVT::i64, Ptr,
+                                   DAG.getConstant(1, dl, MVT::i64));
+        SDValue QLo = DAG.getNode(AlphaISD::LDQ_U, dl,
+                                  DAG.getVTList(MVT::i64, MVT::Other), Chain,
+                                  Ptr);
+        SDValue QHi = DAG.getNode(AlphaISD::LDQ_U, dl,
+                                  DAG.getVTList(MVT::i64, MVT::Other), Chain,
+                                  Ptr1);
+        NewChain = DAG.getNode(ISD::TokenFactor, dl, MVT::Other,
+                               QLo.getValue(1), QHi.getValue(1));
+        SDValue Lo = DAG.getNode(AlphaISD::EXTWL, dl, MVT::i64, QLo, Ptr);
+        SDValue Hi = DAG.getNode(AlphaISD::EXTWH, dl, MVT::i64, QHi, Ptr);
+        Val = DAG.getNode(ISD::OR, dl, MVT::i64, Lo, Hi);
+      }
+      if (ExtType == ISD::SEXTLOAD) {
+        Val = DAG.getNode(ISD::SHL, dl, MVT::i64, Val,
+                          DAG.getConstant(48, dl, MVT::i64));
+        Val = DAG.getNode(ISD::SRA, dl, MVT::i64, Val,
+                          DAG.getConstant(48, dl, MVT::i64));
+      }
+    }
+    return DAG.getMergeValues({Val, NewChain}, dl);
+  }
+  case ISD::STORE: {
+    StoreSDNode *ST = cast<StoreSDNode>(Op);
+    if (Subtarget.hasBWX() || !ST->isTruncatingStore())
+      return SDValue();
+    EVT MemVT = ST->getMemoryVT();
+    if (MemVT != MVT::i8 && MemVT != MVT::i16)
+      return SDValue();
+    SDValue Chain = ST->getChain();
+    SDValue Val = ST->getValue();
+    SDValue Ptr = ST->getBasePtr();
+    if (MemVT == MVT::i8) {
+      SDValue OldQ = DAG.getNode(AlphaISD::LDQ_U, dl,
+                                 DAG.getVTList(MVT::i64, MVT::Other), Chain,
+                                 Ptr);
+      SDValue Ins = DAG.getNode(AlphaISD::INSBL, dl, MVT::i64, Val, Ptr);
+      SDValue Msk = DAG.getNode(AlphaISD::MSKBL, dl, MVT::i64, OldQ, Ptr);
+      SDValue NewQ = DAG.getNode(ISD::OR, dl, MVT::i64, Msk, Ins);
+      return DAG.getNode(AlphaISD::STQ_U, dl, MVT::Other, OldQ.getValue(1),
+                         NewQ, Ptr);
+    }
+    if (ST->getAlign() >= Align(2)) {
+      SDValue OldQ = DAG.getNode(AlphaISD::LDQ_U, dl,
+                                 DAG.getVTList(MVT::i64, MVT::Other), Chain,
+                                 Ptr);
+      SDValue Ins = DAG.getNode(AlphaISD::INSWL, dl, MVT::i64, Val, Ptr);
+      SDValue Msk = DAG.getNode(AlphaISD::MSKWL, dl, MVT::i64, OldQ, Ptr);
+      SDValue NewQ = DAG.getNode(ISD::OR, dl, MVT::i64, Msk, Ins);
+      return DAG.getNode(AlphaISD::STQ_U, dl, MVT::Other, OldQ.getValue(1),
+                         NewQ, Ptr);
+    }
+    // Unaligned i16 store: write high quadword BEFORE low quadword so when
+    // Ptr and Ptr+1 lie in the same quadword, the low store wins (Alpha ARM 4.5).
+    SDValue Ptr1 = DAG.getNode(ISD::ADD, dl, MVT::i64, Ptr,
+                               DAG.getConstant(1, dl, MVT::i64));
+    SDValue OldLo = DAG.getNode(AlphaISD::LDQ_U, dl,
+                                DAG.getVTList(MVT::i64, MVT::Other), Chain,
+                                Ptr);
+    SDValue OldHi = DAG.getNode(AlphaISD::LDQ_U, dl,
+                                DAG.getVTList(MVT::i64, MVT::Other), Chain,
+                                Ptr1);
+    SDValue ChLd = DAG.getNode(ISD::TokenFactor, dl, MVT::Other,
+                               OldLo.getValue(1), OldHi.getValue(1));
+    SDValue NewHi = DAG.getNode(
+        ISD::OR, dl, MVT::i64,
+        DAG.getNode(AlphaISD::MSKWH, dl, MVT::i64, OldHi, Ptr),
+        DAG.getNode(AlphaISD::INSWH, dl, MVT::i64, Val, Ptr));
+    SDValue NewLo = DAG.getNode(
+        ISD::OR, dl, MVT::i64,
+        DAG.getNode(AlphaISD::MSKWL, dl, MVT::i64, OldLo, Ptr),
+        DAG.getNode(AlphaISD::INSWL, dl, MVT::i64, Val, Ptr));
+    SDValue ChHi = DAG.getNode(AlphaISD::STQ_U, dl, MVT::Other, ChLd, NewHi,
+                               Ptr1);
+    return DAG.getNode(AlphaISD::STQ_U, dl, MVT::Other, ChHi, NewLo, Ptr);
+  }
+  case ISD::MULHS: {
+    // Lower mulhs explicitly using umulh + conditional adjustments so DAGCombine
+    // folds away the adjustment whenever either operand has a known sign bit.
+    SDValue A = Op.getOperand(0);
+    SDValue B = Op.getOperand(1);
+    SDValue Hi = DAG.getNode(ISD::MULHU, dl, MVT::i64, A, B);
+    SDValue Zero = DAG.getConstant(0, dl, MVT::i64);
+    SDValue NegA = DAG.getSetCC(dl, MVT::i64, A, Zero, ISD::SETLT);
+    SDValue NegB = DAG.getSetCC(dl, MVT::i64, B, Zero, ISD::SETLT);
+    SDValue CorrA = DAG.getNode(ISD::SELECT, dl, MVT::i64, NegA, B, Zero);
+    SDValue CorrB = DAG.getNode(ISD::SELECT, dl, MVT::i64, NegB, A, Zero);
+    SDValue Corr = DAG.getNode(ISD::ADD, dl, MVT::i64, CorrA, CorrB);
+    return DAG.getNode(ISD::SUB, dl, MVT::i64, Hi, Corr);
+  }
+  case ISD::BITCAST: {
+    if (Subtarget.hasFIX() && Op.getValueType() == MVT::f32 &&
+        Op.getOperand(0).getValueType() == MVT::i32) {
+      SDValue Ext =
+          DAG.getNode(ISD::ANY_EXTEND, dl, MVT::i64, Op.getOperand(0));
+      return DAG.getNode(AlphaISD::ITOFS, dl, MVT::f32, Ext);
+    }
+    return SDValue();
+  }
+  case ISD::ADDRSPACECAST: {
+    auto *ASC = cast<AddrSpaceCastSDNode>(Op);
+    unsigned SrcAS = ASC->getSrcAddressSpace();
+    unsigned DstAS = ASC->getDestAddressSpace();
+    SDValue Src = Op.getOperand(0);
+    EVT DstVT = Op.getValueType();
+    // Address space 270 is signed 32-bit pointer (__ptr32 __sptr),
+    // 271 is unsigned 32-bit pointer (__ptr32 __uptr), 272 is __ptr64.
+    const DataLayout &DL = DAG.getDataLayout();
+    unsigned SrcBits = DL.getPointerSizeInBits(SrcAS);
+    unsigned DstBits = DL.getPointerSizeInBits(DstAS);
+    if (Src.getValueType() == MVT::i32)
+      Src = (SrcAS == 271) ? DAG.getNode(ISD::ZERO_EXTEND, dl, MVT::i64, Src)
+                           : DAG.getNode(ISD::SIGN_EXTEND, dl, MVT::i64, Src);
+    if (SrcBits == 32 && DstBits == 64) {
+      if (SrcAS == 271)
+        Src = DAG.getZeroExtendInReg(Src, dl, MVT::i32);
+      else
+        Src = signExtendI32(DAG, dl, Src);
+    } else if (SrcBits == 64 && DstBits == 32) {
+      if (DstAS == 271)
+        Src = DAG.getZeroExtendInReg(Src, dl, MVT::i32);
+      else
+        Src = signExtendI32(DAG, dl, Src);
+    }
+    if (DstVT == MVT::i32)
+      return DAG.getNode(ISD::TRUNCATE, dl, MVT::i32, Src);
+    return Src;
+  }
 
   case ISD::INTRINSIC_WO_CHAIN:
     if (SDValue V = lowerWinEHIntrinsic(Op.getNode(), DAG))
@@ -953,7 +1382,8 @@ SDValue AlphaTargetLowering::LowerOperation(SDValue Op,
     ConstantPoolSDNode *CP = cast<ConstantPoolSDNode>(Op);
     const Constant *C = CP->getConstVal();
     SDValue CPI = DAG.getTargetConstantPool(C, MVT::i64, CP->getAlign());
-    // FIXME there isn't really any debug info here
+    if (DAG.getMachineFunction().getTarget().getTargetTriple().isOSBinFormatCOFF())
+      return lowerCOFFAddress(CPI, dl, DAG, Subtarget);
 
     SDValue Hi = DAG.getNode(AlphaISD::GPRelHi,  dl, MVT::i64, CPI,
                                DAG.getGLOBAL_OFFSET_TABLE(MVT::i64));
@@ -964,9 +1394,43 @@ SDValue AlphaTargetLowering::LowerOperation(SDValue Op,
     GlobalAddressSDNode *GSDN = cast<GlobalAddressSDNode>(Op);
     const GlobalValue *GV = GSDN->getGlobal();
     MachineFunction &MF = DAG.getMachineFunction();
-    if (!MF.getTarget().getTargetTriple().isOSBinFormatELF()) {
+    const Triple &TT = MF.getTarget().getTargetTriple();
+    if (TT.isOSBinFormatCOFF()) {
+      // Windows NT Alpha COFF implicit TLS:
+      //   1. call_pal 0xab (rdteb) -> $0 = TEB
+      //   2. ThreadLocalStoragePointer = *(TEB + 0x2C [Alpha32] / 0x58 [Alpha64])
+      //   3. TlsIndex = (int32_t)_tls_index
+      //   4. TlsBase = ThreadLocalStoragePointer[TlsIndex]
+      //   5. Addr = TlsBase + SECRELHI/SECRELLO(GV)
+      SDValue TEB = DAG.getNode(AlphaISD::RDTEB, dl, MVT::i64);
+      uint64_t TlsArrayOff = Subtarget.isTASO() ? 0x2C : 0x58;
+      SDValue TlsArraySlot =
+          DAG.getNode(ISD::ADD, dl, MVT::i64, TEB,
+                      DAG.getConstant(TlsArrayOff, dl, MVT::i64));
+      SDValue TlsArray =
+          loadPointer(DAG, dl, DAG.getEntryNode(), TlsArraySlot,
+                      MachinePointerInfo());
+
+      SDValue TlsIdxSym = DAG.getTargetExternalSymbol("_tls_index", MVT::i64);
+      SDValue TlsIdxAddr = lowerCOFFAddress(TlsIdxSym, dl, DAG, Subtarget);
+      SDValue TlsIdx = DAG.getExtLoad(ISD::SEXTLOAD, dl, MVT::i64,
+                                      DAG.getEntryNode(), TlsIdxAddr,
+                                      MachinePointerInfo(), MVT::i32);
+      unsigned Shift = Subtarget.isTASO() ? 2 : 3;
+      SDValue ScaledIdx = DAG.getNode(ISD::SHL, dl, MVT::i64, TlsIdx,
+                                      DAG.getConstant(Shift, dl, MVT::i64));
+      SDValue TlsSlotPtr =
+          DAG.getNode(ISD::ADD, dl, MVT::i64, TlsArray, ScaledIdx);
+      SDValue TlsBase = loadPointer(DAG, dl, TlsArray.getValue(1), TlsSlotPtr,
+                                    MachinePointerInfo());
+      SDValue GA =
+          DAG.getTargetGlobalAddress(GV, dl, MVT::i64, GSDN->getOffset());
+      SDValue Hi = DAG.getNode(AlphaISD::SecRelHi, dl, MVT::i64, GA, TlsBase);
+      return DAG.getNode(AlphaISD::SecRelLo, dl, MVT::i64, GA, Hi);
+    }
+    if (!TT.isOSBinFormatELF()) {
       DAG.getContext()->diagnose(DiagnosticInfoUnsupported(
-          MF.getFunction(), "Alpha TLS is supported only for ELF",
+          MF.getFunction(), "Alpha TLS is unsupported for this object format",
           dl.getDebugLoc()));
       return DAG.getPOISON(MVT::i64);
     }
@@ -999,9 +1463,7 @@ SDValue AlphaTargetLowering::LowerOperation(SDValue Op,
     if (IsCOFF && GV->hasDLLImportStorageClass()) {
       SDValue ImpGA = DAG.getTargetGlobalAddress(GV, dl, MVT::i64, 0,
                                                  AlphaII::MO_DLLIMPORT);
-      SDValue Hi = DAG.getNode(AlphaISD::GPRelHi, dl, MVT::i64, ImpGA,
-                               DAG.getGLOBAL_OFFSET_TABLE(MVT::i64));
-      SDValue ImpAddr = DAG.getNode(AlphaISD::GPRelLo, dl, MVT::i64, ImpGA, Hi);
+      SDValue ImpAddr = lowerCOFFAddress(ImpGA, dl, DAG, Subtarget);
       SDValue Ptr = loadPointer(DAG, dl, DAG.getEntryNode(), ImpAddr,
                                 MachinePointerInfo::getGOT(
                                     DAG.getMachineFunction()));
@@ -1012,7 +1474,9 @@ SDValue AlphaTargetLowering::LowerOperation(SDValue Op,
     }
     SDValue GA = DAG.getTargetGlobalAddress(GV, dl, MVT::i64,
                                             GSDN->getOffset());
-    if (IsCOFF || GV->hasLocalLinkage()) {
+    if (IsCOFF)
+      return lowerCOFFAddress(GA, dl, DAG, Subtarget);
+    if (GV->hasLocalLinkage()) {
       SDValue Hi = DAG.getNode(AlphaISD::GPRelHi,  dl, MVT::i64, GA,
                                  DAG.getGLOBAL_OFFSET_TABLE(MVT::i64));
       SDValue Lo = DAG.getNode(AlphaISD::GPRelLo, dl, MVT::i64, GA, Hi);
@@ -1025,11 +1489,8 @@ SDValue AlphaTargetLowering::LowerOperation(SDValue Op,
     SDValue ES = DAG.getTargetExternalSymbol(
         cast<ExternalSymbolSDNode>(Op)->getSymbol(), MVT::i64);
     if (DAG.getMachineFunction().getTarget().getTargetTriple()
-            .isOSBinFormatCOFF()) {
-      SDValue Hi = DAG.getNode(AlphaISD::GPRelHi, dl, MVT::i64, ES,
-                               DAG.getGLOBAL_OFFSET_TABLE(MVT::i64));
-      return DAG.getNode(AlphaISD::GPRelLo, dl, MVT::i64, ES, Hi);
-    }
+            .isOSBinFormatCOFF())
+      return lowerCOFFAddress(ES, dl, DAG, Subtarget);
     return DAG.getNode(AlphaISD::RelLit, dl, MVT::i64, ES,
                        DAG.getGLOBAL_OFFSET_TABLE(MVT::i64));
   }
@@ -1228,6 +1689,20 @@ void AlphaTargetLowering::ReplaceNodeResults(SDNode *N,
       Results.push_back(V);
     return;
   }
+  if (N->getOpcode() == ISD::BITCAST && Subtarget.hasFIX() &&
+      N->getValueType(0) == MVT::i32 &&
+      N->getOperand(0).getValueType() == MVT::f32) {
+    SDValue Move = DAG.getNode(AlphaISD::FTOIS, dl, MVT::i64, N->getOperand(0));
+    Move = DAG.getNode(ISD::AssertSext, dl, MVT::i64, Move,
+                       DAG.getValueType(MVT::i32));
+    Results.push_back(DAG.getNode(ISD::TRUNCATE, dl, MVT::i32, Move));
+    return;
+  }
+  if (N->getOpcode() == ISD::ADDRSPACECAST) {
+    if (SDValue V = LowerOperation(SDValue(N, 0), DAG))
+      Results.push_back(V);
+    return;
+  }
   assert(N->getValueType(0) == MVT::i32 &&
          N->getOpcode() == ISD::VAARG &&
          "Unknown node to custom promote!");
@@ -1238,6 +1713,106 @@ void AlphaTargetLowering::ReplaceNodeResults(SDNode *N,
                             MachinePointerInfo());
   Results.push_back(Res);
   Results.push_back(SDValue(Res.getNode(), 1));
+}
+
+// On Alpha32 (-mtaso), 32-bit virtual addresses with bit 31 set
+// (0x80000000..0xFFFFFFFF) must be canonically sign-extended in 64-bit
+// registers (Alpha ARM 3.3). Convert zero-extending inttoptr / 32-bit pointer
+// constants / 32-bit masks on 32-bit-address-space memory ops into canonical
+// sign-extended forms.
+static SDValue canonicalizeTASOPtr(SDValue Ptr, SelectionDAG &DAG) {
+  SDLoc DL(Ptr);
+  if (Ptr.getValueType() != MVT::i64)
+    return Ptr;
+
+  switch (Ptr.getOpcode()) {
+  case ISD::ZERO_EXTEND: {
+    SDValue Src = Ptr.getOperand(0);
+    if (Src.getValueType() == MVT::i32)
+      return DAG.getNode(ISD::SIGN_EXTEND, DL, MVT::i64, Src);
+    return Ptr;
+  }
+  case ISD::Constant: {
+    uint64_t Val = cast<ConstantSDNode>(Ptr)->getZExtValue();
+    if ((Val >> 32) == 0 && (Val & 0x80000000ULL))
+      return DAG.getConstant(SignExtend64<32>(Val), DL, MVT::i64);
+    return Ptr;
+  }
+  case ISD::AND: {
+    auto *MaskC = dyn_cast<ConstantSDNode>(Ptr.getOperand(1));
+    if (!MaskC)
+      return Ptr;
+    uint64_t Mask = MaskC->getZExtValue();
+    if (Mask == 0xFFFFFFFFULL)
+      return signExtendI32(DAG, DL, Ptr.getOperand(0));
+    if ((Mask >> 32) == 0 && (Mask & 0x80000000ULL)) {
+      SDValue LHS = signExtendI32(DAG, DL, Ptr.getOperand(0));
+      SDValue SExtMask = DAG.getConstant(SignExtend64<32>(Mask), DL, MVT::i64);
+      return DAG.getNode(ISD::AND, DL, MVT::i64, LHS, SExtMask);
+    }
+    return Ptr;
+  }
+  case ISD::ADD: {
+    SDValue Base = Ptr.getOperand(0);
+    SDValue NewBase = canonicalizeTASOPtr(Base, DAG);
+    if (NewBase != Base)
+      return DAG.getNode(ISD::ADD, DL, MVT::i64, NewBase, Ptr.getOperand(1));
+    return Ptr;
+  }
+  default:
+    return Ptr;
+  }
+}
+
+SDValue AlphaTargetLowering::PerformDAGCombine(SDNode *N,
+                                               DAGCombinerInfo &DCI) const {
+  SelectionDAG &DAG = DCI.DAG;
+  SDLoc DL(N);
+
+  if (N->getOpcode() == ISD::BITCAST && Subtarget.hasFIX()) {
+    EVT DstVT = N->getValueType(0);
+    SDValue Src = N->getOperand(0);
+    EVT SrcVT = Src.getValueType();
+    if (DstVT == MVT::i32 && SrcVT == MVT::f32) {
+      SDValue Move = DAG.getNode(AlphaISD::FTOIS, DL, MVT::i64, Src);
+      Move = DAG.getNode(ISD::AssertSext, DL, MVT::i64, Move,
+                         DAG.getValueType(MVT::i32));
+      return DAG.getNode(ISD::TRUNCATE, DL, MVT::i32, Move);
+    }
+    if (DstVT == MVT::f32 && SrcVT == MVT::i32) {
+      SDValue Ext = DAG.getNode(ISD::ANY_EXTEND, DL, MVT::i64, Src);
+      return DAG.getNode(AlphaISD::ITOFS, DL, MVT::f32, Ext);
+    }
+    return SDValue();
+  }
+
+  if (Subtarget.isTASO()) {
+    if (auto *Mem = dyn_cast<MemSDNode>(N)) {
+      if (DAG.getDataLayout().getPointerSizeInBits(Mem->getAddressSpace()) ==
+          32) {
+        unsigned PtrIdx = isa<StoreSDNode>(N) ? 2 : 1;
+        if (PtrIdx < N->getNumOperands() &&
+            N->getOperand(PtrIdx) == Mem->getBasePtr()) {
+          SDValue Ptr = N->getOperand(PtrIdx);
+          SDValue NewPtr = canonicalizeTASOPtr(Ptr, DAG);
+          if (NewPtr != Ptr) {
+            SmallVector<SDValue, 6> Ops(N->op_begin(), N->op_end());
+            Ops[PtrIdx] = NewPtr;
+            SDNode *Updated = DAG.UpdateNodeOperands(N, Ops);
+            if (Updated != N) {
+              SmallVector<SDValue, 4> Results;
+              for (unsigned I = 0, E = Updated->getNumValues(); I != E; ++I)
+                Results.push_back(SDValue(Updated, I));
+              DCI.CombineTo(N, Results);
+            }
+            return SDValue(N, 0);
+          }
+        }
+      }
+    }
+  }
+
+  return SDValue();
 }
 
 
@@ -1294,9 +1869,79 @@ getRegForInlineAsmConstraint(const TargetRegisterInfo *TRI,
     case 'r':
       return std::make_pair(0U, &Alpha::GPRCRegClass);
     case 'f':
-      return VT == MVT::f64 ? std::make_pair(0U, &Alpha::F8RCRegClass) :
-	std::make_pair(0U, &Alpha::F4RCRegClass);
+      return VT == MVT::f32 ? std::make_pair(0U, &Alpha::F4RCRegClass)
+                            : std::make_pair(0U, &Alpha::F8RCRegClass);
     }
+  }
+  if (Constraint.size() >= 3 && Constraint.front() == '{' &&
+      Constraint.back() == '}') {
+    StringRef Name = Constraint.slice(1, Constraint.size() - 1);
+    if (Name.starts_with("$"))
+      Name = Name.drop_front();
+
+    static constexpr MCPhysReg GPRs[32] = {
+        Alpha::R0,  Alpha::R1,  Alpha::R2,  Alpha::R3,  Alpha::R4,  Alpha::R5,
+        Alpha::R6,  Alpha::R7,  Alpha::R8,  Alpha::R9,  Alpha::R10, Alpha::R11,
+        Alpha::R12, Alpha::R13, Alpha::R14, Alpha::R15, Alpha::R16, Alpha::R17,
+        Alpha::R18, Alpha::R19, Alpha::R20, Alpha::R21, Alpha::R22, Alpha::R23,
+        Alpha::R24, Alpha::R25, Alpha::R26, Alpha::R27, Alpha::R28, Alpha::R29,
+        Alpha::R30, Alpha::R31};
+    static constexpr MCPhysReg FPRs[32] = {
+        Alpha::F0,  Alpha::F1,  Alpha::F2,  Alpha::F3,  Alpha::F4,  Alpha::F5,
+        Alpha::F6,  Alpha::F7,  Alpha::F8,  Alpha::F9,  Alpha::F10, Alpha::F11,
+        Alpha::F12, Alpha::F13, Alpha::F14, Alpha::F15, Alpha::F16, Alpha::F17,
+        Alpha::F18, Alpha::F19, Alpha::F20, Alpha::F21, Alpha::F22, Alpha::F23,
+        Alpha::F24, Alpha::F25, Alpha::F26, Alpha::F27, Alpha::F28, Alpha::F29,
+        Alpha::F30, Alpha::F31};
+
+    unsigned RegNo = 0;
+    if (!Name.getAsInteger(10, RegNo) && RegNo < 32)
+      return std::make_pair(GPRs[RegNo], &Alpha::GPRCRegClass);
+    if ((Name.starts_with("r") || Name.starts_with("R")) &&
+        !Name.drop_front().getAsInteger(10, RegNo) && RegNo < 32)
+      return std::make_pair(GPRs[RegNo], &Alpha::GPRCRegClass);
+    if ((Name.starts_with("f") || Name.starts_with("F")) &&
+        !Name.drop_front().getAsInteger(10, RegNo) && RegNo < 32)
+      return std::make_pair(FPRs[RegNo], VT == MVT::f32
+                                             ? &Alpha::F4RCRegClass
+                                             : &Alpha::F8RCRegClass);
+
+    unsigned ABIReg = StringSwitch<unsigned>(Name.lower())
+                          .Case("v0", Alpha::R0)
+                          .Case("t0", Alpha::R1)
+                          .Case("t1", Alpha::R2)
+                          .Case("t2", Alpha::R3)
+                          .Case("t3", Alpha::R4)
+                          .Case("t4", Alpha::R5)
+                          .Case("t5", Alpha::R6)
+                          .Case("t6", Alpha::R7)
+                          .Case("t7", Alpha::R8)
+                          .Case("s0", Alpha::R9)
+                          .Case("s1", Alpha::R10)
+                          .Case("s2", Alpha::R11)
+                          .Case("s3", Alpha::R12)
+                          .Case("s4", Alpha::R13)
+                          .Case("s5", Alpha::R14)
+                          .Cases({"s6", "fp"}, Alpha::R15)
+                          .Case("a0", Alpha::R16)
+                          .Case("a1", Alpha::R17)
+                          .Case("a2", Alpha::R18)
+                          .Case("a3", Alpha::R19)
+                          .Case("a4", Alpha::R20)
+                          .Case("a5", Alpha::R21)
+                          .Case("t8", Alpha::R22)
+                          .Case("t9", Alpha::R23)
+                          .Case("t10", Alpha::R24)
+                          .Case("t11", Alpha::R25)
+                          .Case("ra", Alpha::R26)
+                          .Cases({"t12", "pv"}, Alpha::R27)
+                          .Case("at", Alpha::R28)
+                          .Case("gp", Alpha::R29)
+                          .Case("sp", Alpha::R30)
+                          .Case("zero", Alpha::R31)
+                          .Default(0);
+    if (ABIReg)
+      return std::make_pair(ABIReg, &Alpha::GPRCRegClass);
   }
   return TargetLowering::getRegForInlineAsmConstraint(TRI, Constraint, VT);
 }
@@ -1310,126 +1955,76 @@ AlphaTargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
                                                  MachineBasicBlock *BB) const {
   if (MI.getOpcode() == Alpha::PROBED_ALLOCA_NT)
     return emitProbedAlloca(MI, BB);
-  const TargetInstrInfo *TII = BB->getParent()->getSubtarget().getInstrInfo();
-  assert((MI.getOpcode() == Alpha::CAS32 ||
-          MI.getOpcode() == Alpha::CAS64 ||
-          MI.getOpcode() == Alpha::LAS32 ||
-          MI.getOpcode() == Alpha::LAS64 ||
-          MI.getOpcode() == Alpha::SWAP32 ||
-          MI.getOpcode() == Alpha::SWAP64) &&
+
+  // Integer-conditioned FP select on pre-EV6 CPUs without FIX (itoft):
+  //   bne $cond, SinkMBB
+  // FalseMBB:
+  //   (falls through to SinkMBB)
+  // SinkMBB:
+  //   $dst = PHI [$T, ThisMBB], [$F, FalseMBB]
+  assert((MI.getOpcode() == Alpha::SELECT_I_F4 ||
+          MI.getOpcode() == Alpha::SELECT_I_F8) &&
          "Unexpected instr type to insert");
 
-  bool is32 = MI.getOpcode() == Alpha::CAS32 ||
-              MI.getOpcode() == Alpha::LAS32 ||
-              MI.getOpcode() == Alpha::SWAP32;
-  bool isCAS =
-      MI.getOpcode() == Alpha::CAS32 || MI.getOpcode() == Alpha::CAS64;
-
+  const TargetInstrInfo *TII = BB->getParent()->getSubtarget().getInstrInfo();
   const BasicBlock *LLVM_BB = BB->getBasicBlock();
-  DebugLoc dl = MI.getDebugLoc();
-  MachineFunction::iterator It = std::next(BB->getIterator());
+  DebugLoc DL = MI.getDebugLoc();
+  MachineFunction *MF = BB->getParent();
+  MachineFunction::iterator InsertPt = std::next(BB->getIterator());
 
-  MachineBasicBlock *thisMBB = BB;
-  MachineFunction *F = BB->getParent();
-  MachineRegisterInfo &MRI = F->getRegInfo();
-  const TargetRegisterClass *RC = &Alpha::GPRCRegClass;
+  MachineBasicBlock *FalseMBB = MF->CreateMachineBasicBlock(LLVM_BB);
+  MachineBasicBlock *SinkMBB = MF->CreateMachineBasicBlock(LLVM_BB);
+  MF->insert(InsertPt, FalseMBB);
+  MF->insert(InsertPt, SinkMBB);
 
-  MachineBasicBlock *llscMBB = F->CreateMachineBasicBlock(LLVM_BB);
-  MachineBasicBlock *scMBB =
-      isCAS ? F->CreateMachineBasicBlock(LLVM_BB) : nullptr;
-  MachineBasicBlock *sinkMBB = F->CreateMachineBasicBlock(LLVM_BB);
+  SinkMBB->splice(SinkMBB->begin(), BB, std::next(MI.getIterator()), BB->end());
+  SinkMBB->transferSuccessorsAndUpdatePHIs(BB);
 
-  F->insert(It, llscMBB);
-  if (scMBB)
-    F->insert(It, scMBB);
-  F->insert(It, sinkMBB);
+  Register Dst = MI.getOperand(0).getReg();
+  Register Cond = MI.getOperand(1).getReg();
+  Register TrueVal = MI.getOperand(2).getReg();
+  Register FalseVal = MI.getOperand(3).getReg();
 
-  sinkMBB->splice(sinkMBB->begin(), thisMBB, std::next(MI.getIterator()),
-                  thisMBB->end());
-  sinkMBB->transferSuccessorsAndUpdatePHIs(thisMBB);
+  BuildMI(BB, DL, TII->get(Alpha::COND_BRANCH_I))
+      .addImm(Alpha::BNE)
+      .addReg(Cond)
+      .addMBB(SinkMBB);
+  BB->addSuccessor(FalseMBB);
+  BB->addSuccessor(SinkMBB);
+  FalseMBB->addSuccessor(SinkMBB);
 
-  Register reg_res = MI.getOperand(0).getReg();
-  Register reg_ptr = MI.getOperand(1).getReg();
-  Register reg_v2 = MI.getOperand(2).getReg();
-
-  Register reg_cmp_val = reg_v2;
-  if (isCAS && is32) {
-    // LDL_L sign-extends the 32-bit loaded value to 64 bits; sign-extend the
-    // expected value so CMPEQ compares canonical 64-bit representations.
-    reg_cmp_val = MRI.createVirtualRegister(RC);
-    BuildMI(*thisMBB, MI, dl, TII->get(Alpha::ADDLi), reg_cmp_val)
-        .addReg(reg_v2)
-        .addImm(0);
-  }
-  thisMBB->addSuccessor(llscMBB);
-
-  BuildMI(llscMBB, dl, TII->get(is32 ? Alpha::LDL_L : Alpha::LDQ_L), reg_res)
-      .addImm(0)
-      .addReg(reg_ptr);
-
-  MachineBasicBlock *storeMBB = llscMBB;
-  Register reg_store_in = MRI.createVirtualRegister(RC);
-  switch (MI.getOpcode()) {
-  case Alpha::CAS32:
-  case Alpha::CAS64: {
-    Register reg_cmp = MRI.createVirtualRegister(RC);
-    BuildMI(llscMBB, dl, TII->get(Alpha::CMPEQ), reg_cmp)
-        .addReg(reg_cmp_val)
-        .addReg(reg_res);
-    BuildMI(llscMBB, dl, TII->get(Alpha::COND_BRANCH_I))
-        .addImm(Alpha::BEQ)
-        .addReg(reg_cmp)
-        .addMBB(sinkMBB);
-    llscMBB->addSuccessor(scMBB);
-    llscMBB->addSuccessor(sinkMBB);
-
-    storeMBB = scMBB;
-    BuildMI(scMBB, dl, TII->get(Alpha::BISr), reg_store_in)
-        .addReg(Alpha::R31)
-        .addReg(MI.getOperand(3).getReg());
-    break;
-  }
-  case Alpha::LAS32:
-  case Alpha::LAS64: {
-    BuildMI(llscMBB, dl, TII->get(is32 ? Alpha::ADDLr : Alpha::ADDQr),
-            reg_store_in)
-        .addReg(reg_res)
-        .addReg(reg_v2);
-    break;
-  }
-  case Alpha::SWAP32:
-  case Alpha::SWAP64: {
-    BuildMI(llscMBB, dl, TII->get(Alpha::BISr), reg_store_in)
-        .addReg(reg_v2)
-        .addReg(reg_v2);
-    break;
-  }
-  }
-
-  Register reg_ok = MRI.createVirtualRegister(RC);
-  BuildMI(storeMBB, dl, TII->get(is32 ? Alpha::STL_C : Alpha::STQ_C), reg_ok)
-      .addReg(reg_store_in)
-      .addImm(0)
-      .addReg(reg_ptr);
-  BuildMI(storeMBB, dl, TII->get(Alpha::COND_BRANCH_I))
-      .addImm(Alpha::BEQ)
-      .addReg(reg_ok)
-      .addMBB(llscMBB);
-  storeMBB->addSuccessor(llscMBB);
-  storeMBB->addSuccessor(sinkMBB);
+  BuildMI(*SinkMBB, SinkMBB->begin(), DL, TII->get(TargetOpcode::PHI), Dst)
+      .addReg(TrueVal)
+      .addMBB(BB)
+      .addReg(FalseVal)
+      .addMBB(FalseMBB);
 
   MI.eraseFromParent();
-  return sinkMBB;
+  return SinkMBB;
 }
 
 TargetLowering::AtomicExpansionKind
 AlphaTargetLowering::shouldExpandAtomicRMWInIR(
     const AtomicRMWInst *AI) const {
   unsigned Size = AI->getType()->getPrimitiveSizeInBits();
-  if ((Size == 32 || Size == 64) &&
-      (AI->getOperation() == AtomicRMWInst::Add ||
-       AI->getOperation() == AtomicRMWInst::Xchg))
-    return AtomicExpansionKind::None;
+  if (Size == 32 || Size == 64) {
+    switch (AI->getOperation()) {
+    case AtomicRMWInst::Add:
+    case AtomicRMWInst::Sub:
+    case AtomicRMWInst::And:
+    case AtomicRMWInst::Or:
+    case AtomicRMWInst::Xor:
+    case AtomicRMWInst::Nand:
+    case AtomicRMWInst::Xchg:
+    case AtomicRMWInst::Min:
+    case AtomicRMWInst::Max:
+    case AtomicRMWInst::UMin:
+    case AtomicRMWInst::UMax:
+      return AtomicExpansionKind::None;
+    default:
+      break;
+    }
+  }
   return AtomicExpansionKind::CmpXChg;
 }
 

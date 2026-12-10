@@ -22,20 +22,22 @@
 using namespace llvm;
 
 AlphaSubtarget::AlphaSubtarget(const Triple &TT, StringRef CPU,
-                               StringRef FS, const AlphaTargetMachine &TM)
-    : AlphaGenSubtargetInfo(TT, CPU, /*TuneCPU=*/CPU, FS), HasBWX(false),
-      HasMAX(false), HasFIX(false), HasCT(false),
+                               StringRef TuneCPU, StringRef FS,
+                               const AlphaTargetMachine &TM)
+    : AlphaGenSubtargetInfo(TT, CPU, TuneCPU.empty() ? CPU : TuneCPU, FS),
       IsTASO(TM.Options.MCOptions.getABIName() == "taso"),
-      InstrInfo(initializeSubtargetDependencies(CPU, FS)),
+      InstrInfo(initializeSubtargetDependencies(CPU, TuneCPU, FS)),
       FrameLowering(*this), TLInfo(TM, *this), TSInfo() {}
 
 AlphaSubtarget &
-AlphaSubtarget::initializeSubtargetDependencies(StringRef CPU, StringRef FS) {
-  std::string CPUName = std::string(CPU);
-  if (CPUName.empty())
-    CPUName = "generic";
+AlphaSubtarget::initializeSubtargetDependencies(StringRef CPU,
+                                                StringRef TuneCPU,
+                                                StringRef FS) {
+  std::string CPUName = CPU.empty() ? std::string("generic") : std::string(CPU);
+  std::string TuneName =
+      TuneCPU.empty() ? CPUName : std::string(TuneCPU);
 
-  ParseSubtargetFeatures(CPUName, CPUName, FS);
+  ParseSubtargetFeatures(CPUName, TuneName, FS);
   return *this;
 }
 

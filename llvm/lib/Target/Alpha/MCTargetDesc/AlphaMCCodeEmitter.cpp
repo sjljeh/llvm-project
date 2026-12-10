@@ -370,6 +370,20 @@ uint32_t AlphaMCCodeEmitter::getBinaryCodeForInstr(
     return 0x2ffe0000;
   case Alpha::RDUNIQUE:
     return 0x0000009e;
+  case Alpha::RDTEB:
+    return 0x000000ab;
+  case Alpha::LDAq3:
+    return EncodeMemFixup(0x08, Alpha::fixup_Alpha_REFQ3);
+  case Alpha::LDAHq2:
+    return EncodeMemFixup(0x09, Alpha::fixup_Alpha_REFQ2);
+  case Alpha::LDAq1:
+    return EncodeMemFixup(0x08, Alpha::fixup_Alpha_REFQ1);
+  case Alpha::LDQq1:
+    return EncodeMemFixup(0x29, Alpha::fixup_Alpha_REFQ1);
+  case Alpha::LDAHsr:
+    return EncodeMemFixup(0x09, Alpha::fixup_Alpha_SECRELHI);
+  case Alpha::LDAsr:
+    return EncodeMemFixup(0x08, Alpha::fixup_Alpha_SECRELLO);
   case Alpha::LDAHt:
     return EncodeMemFixup(0x09, Alpha::fixup_Alpha_TPRELHI);
   case Alpha::LDAt:
@@ -383,11 +397,50 @@ uint32_t AlphaMCCodeEmitter::getBinaryCodeForInstr(
     return static_cast<uint32_t>(Val) & 0x03ffffff;
   }
   case Alpha::RPCC:
-    return (0x18 << 26) | (getRegisterNumber(MI.getOperand(0)) << 21) | 0xc000;
+    // Encode Rb = $31 (Alpha ARM 4.11.9) to avoid false serialization on $0.
+    return (0x18u << 26) | (getRegisterNumber(MI.getOperand(0)) << 21) |
+           (31u << 16) | 0xc000u;
+  case Alpha::TRAPB:
+    return (0x18u << 26) | 0x0000u;
+  case Alpha::EXCB:
+    return (0x18u << 26) | 0x0400u;
   case Alpha::MB:
-    return (0x18 << 26) | 0x4000;
+    return (0x18u << 26) | 0x4000u;
   case Alpha::WMB:
-    return (0x18 << 26) | 0x4400;
+    return (0x18u << 26) | 0x4400u;
+  case Alpha::FETCH:
+    return (0x18u << 26) | (31u << 21) |
+           (getRegisterNumber(MI.getOperand(0)) << 16) | 0x8000u;
+  case Alpha::FETCH_M:
+    return (0x18u << 26) | (31u << 21) |
+           (getRegisterNumber(MI.getOperand(0)) << 16) | 0xa000u;
+  case Alpha::ECB:
+    return (0x18u << 26) | (31u << 21) |
+           (getRegisterNumber(MI.getOperand(0)) << 16) | 0xe800u;
+  case Alpha::WH64:
+    return (0x18u << 26) | (31u << 21) |
+           (getRegisterNumber(MI.getOperand(0)) << 16) | 0xf800u;
+  case Alpha::WH64EN:
+    return (0x18u << 26) | (31u << 21) |
+           (getRegisterNumber(MI.getOperand(0)) << 16) | 0xfc00u;
+  case Alpha::PREFETCH:
+  case Alpha::PREFETCH_EN:
+  case Alpha::PREFETCH_M:
+  case Alpha::PREFETCH_MEN: {
+    unsigned Opcode = 0x28;
+    if (MI.getOpcode() == Alpha::PREFETCH_EN)
+      Opcode = 0x29;
+    else if (MI.getOpcode() == Alpha::PREFETCH_M)
+      Opcode = 0x22;
+    else if (MI.getOpcode() == Alpha::PREFETCH_MEN)
+      Opcode = 0x23;
+    unsigned Rb = getRegisterNumber(MI.getOperand(1));
+    int64_t Disp = getImmediate(MI, 0);
+    if (!isInt<16>(Disp))
+      Ctx.reportError(MI.getLoc(), "Alpha prefetch displacement out of range");
+    return (Opcode << 26) | (31u << 21) | (Rb << 16) |
+           (static_cast<uint32_t>(Disp) & 0xffffu);
+  }
   case Alpha::ADDLr:
   case Alpha::ADDLi:
     return EncodeOperate(0x10, 0x00);
@@ -442,6 +495,60 @@ uint32_t AlphaMCCodeEmitter::getBinaryCodeForInstr(
   case Alpha::EXTLL:
   case Alpha::EXTLLi:
     return EncodeOperate(0x12, 0x26);
+  case Alpha::EXTQL:
+  case Alpha::EXTQLi:
+    return EncodeOperate(0x12, 0x36);
+  case Alpha::EXTWH:
+  case Alpha::EXTWHi:
+    return EncodeOperate(0x12, 0x5a);
+  case Alpha::EXTLH:
+  case Alpha::EXTLHi:
+    return EncodeOperate(0x12, 0x6a);
+  case Alpha::EXTQH:
+  case Alpha::EXTQHi:
+    return EncodeOperate(0x12, 0x7a);
+  case Alpha::INSBL:
+  case Alpha::INSBLi:
+    return EncodeOperate(0x12, 0x0b);
+  case Alpha::INSWL:
+  case Alpha::INSWLi:
+    return EncodeOperate(0x12, 0x1b);
+  case Alpha::INSLL:
+  case Alpha::INSLLi:
+    return EncodeOperate(0x12, 0x2b);
+  case Alpha::INSQL:
+  case Alpha::INSQLi:
+    return EncodeOperate(0x12, 0x3b);
+  case Alpha::INSWH:
+  case Alpha::INSWHi:
+    return EncodeOperate(0x12, 0x57);
+  case Alpha::INSLH:
+  case Alpha::INSLHi:
+    return EncodeOperate(0x12, 0x67);
+  case Alpha::INSQH:
+  case Alpha::INSQHi:
+    return EncodeOperate(0x12, 0x77);
+  case Alpha::MSKBL:
+  case Alpha::MSKBLi:
+    return EncodeOperate(0x12, 0x02);
+  case Alpha::MSKWL:
+  case Alpha::MSKWLi:
+    return EncodeOperate(0x12, 0x12);
+  case Alpha::MSKLL:
+  case Alpha::MSKLLi:
+    return EncodeOperate(0x12, 0x22);
+  case Alpha::MSKQL:
+  case Alpha::MSKQLi:
+    return EncodeOperate(0x12, 0x32);
+  case Alpha::MSKWH:
+  case Alpha::MSKWHi:
+    return EncodeOperate(0x12, 0x52);
+  case Alpha::MSKLH:
+  case Alpha::MSKLHi:
+    return EncodeOperate(0x12, 0x62);
+  case Alpha::MSKQH:
+  case Alpha::MSKQHi:
+    return EncodeOperate(0x12, 0x72);
   case Alpha::S4ADDLr:
   case Alpha::S4ADDLi:
     return EncodeOperate(0x10, 0x02);
@@ -475,13 +582,52 @@ uint32_t AlphaMCCodeEmitter::getBinaryCodeForInstr(
     return EncodeOperate2(0x1c, 0x01);
   case Alpha::CTPOP:
     return EncodeOperate2(0x1c, 0x30);
+  case Alpha::PERR:
+    return EncodeOperate(0x1c, 0x31);
   case Alpha::CTLZ:
     return EncodeOperate2(0x1c, 0x32);
   case Alpha::CTTZ:
     return EncodeOperate2(0x1c, 0x33);
+  case Alpha::UNPKBW:
+    return EncodeOperate2(0x1c, 0x34);
+  case Alpha::UNPKBL:
+    return EncodeOperate2(0x1c, 0x35);
+  case Alpha::PKWB:
+    return EncodeOperate2(0x1c, 0x36);
+  case Alpha::PKLB:
+    return EncodeOperate2(0x1c, 0x37);
+  case Alpha::MINSB8:
+  case Alpha::MINSB8i:
+    return EncodeOperate(0x1c, 0x38);
+  case Alpha::MINSW4:
+  case Alpha::MINSW4i:
+    return EncodeOperate(0x1c, 0x39);
+  case Alpha::MINUB8:
+  case Alpha::MINUB8i:
+    return EncodeOperate(0x1c, 0x3a);
+  case Alpha::MINUW4:
+  case Alpha::MINUW4i:
+    return EncodeOperate(0x1c, 0x3b);
+  case Alpha::MAXUB8:
+  case Alpha::MAXUB8i:
+    return EncodeOperate(0x1c, 0x3c);
+  case Alpha::MAXUW4:
+  case Alpha::MAXUW4i:
+    return EncodeOperate(0x1c, 0x3d);
+  case Alpha::MAXSB8:
+  case Alpha::MAXSB8i:
+    return EncodeOperate(0x1c, 0x3e);
+  case Alpha::MAXSW4:
+  case Alpha::MAXSW4i:
+    return EncodeOperate(0x1c, 0x3f);
   case Alpha::ANDr:
   case Alpha::ANDi:
     return EncodeOperate(0x11, 0x00);
+  case Alpha::AMASK:
+    return EncodeOperate2(0x11, 0x61);
+  case Alpha::IMPLVER:
+    return (0x11u << 26) | (31u << 21) | (1u << 13) | (1u << 12) |
+           (0x6cu << 5) | getRegisterNumber(MI.getOperand(0));
   case Alpha::BICr:
   case Alpha::BICi:
     return EncodeOperate(0x11, 0x08);
@@ -529,6 +675,10 @@ uint32_t AlphaMCCodeEmitter::getBinaryCodeForInstr(
   case Alpha::EQVr:
   case Alpha::EQVi:
     return EncodeOperate(0x11, 0x48);
+  case Alpha::ZAPr:
+  case Alpha::ZAPi:
+    return EncodeOperate(0x12, 0x30);
+  case Alpha::ZAPNOTr:
   case Alpha::ZAPNOTi:
     return EncodeOperate(0x12, 0x31);
   case Alpha::BEQ:
@@ -641,6 +791,8 @@ uint32_t AlphaMCCodeEmitter::getBinaryCodeForInstr(
     return EncodeStoreCond(0x2e);
   case Alpha::STQ:
     return EncodeMem(0x2d);
+  case Alpha::STQ_U:
+    return EncodeMem(0x0f);
   case Alpha::STQr:
     return EncodeMemFixup(0x2d, Alpha::fixup_Alpha_REFLO);
   case Alpha::STQ_C:
@@ -674,33 +826,37 @@ uint32_t AlphaMCCodeEmitter::getBinaryCodeForInstr(
     return EncodeFP(0x1c, 0x070, getRegisterNumber(MI.getOperand(1)), 31,
                     getRegisterNumber(MI.getOperand(0)));
   case Alpha::CVTQS:
-    return EncodeFP(0x16, 0x7bc, 31, getRegisterNumber(MI.getOperand(1)),
+    return EncodeFP(0x16, 0x0bc, 31, getRegisterNumber(MI.getOperand(1)),
                     getRegisterNumber(MI.getOperand(0)));
   case Alpha::CVTQT:
-    return EncodeFP(0x16, 0x7be, 31, getRegisterNumber(MI.getOperand(1)),
+    return EncodeFP(0x16, 0x0be, 31, getRegisterNumber(MI.getOperand(1)),
                     getRegisterNumber(MI.getOperand(0)));
   case Alpha::CVTST:
     return EncodeFP(0x16, 0x6ac, 31, getRegisterNumber(MI.getOperand(1)),
                     getRegisterNumber(MI.getOperand(0)));
   case Alpha::CVTTS:
-    return EncodeFP(0x16, 0x7ac, 31, getRegisterNumber(MI.getOperand(1)),
+    return EncodeFP(0x16, 0x5ac, 31, getRegisterNumber(MI.getOperand(1)),
                     getRegisterNumber(MI.getOperand(0)));
   case Alpha::CVTTQ:
     return EncodeFP(0x16, 0x52f, 31, getRegisterNumber(MI.getOperand(1)),
                     getRegisterNumber(MI.getOperand(0)));
   case Alpha::CMPTEQ:
+  case Alpha::CMPTEQs:
     return EncodeFP(0x16, 0x5a5, getRegisterNumber(MI.getOperand(1)),
                     getRegisterNumber(MI.getOperand(2)),
                     getRegisterNumber(MI.getOperand(0)));
   case Alpha::CMPTLE:
+  case Alpha::CMPTLEs:
     return EncodeFP(0x16, 0x5a7, getRegisterNumber(MI.getOperand(1)),
                     getRegisterNumber(MI.getOperand(2)),
                     getRegisterNumber(MI.getOperand(0)));
   case Alpha::CMPTLT:
+  case Alpha::CMPTLTs:
     return EncodeFP(0x16, 0x5a6, getRegisterNumber(MI.getOperand(1)),
                     getRegisterNumber(MI.getOperand(2)),
                     getRegisterNumber(MI.getOperand(0)));
   case Alpha::CMPTUN:
+  case Alpha::CMPTUNs:
     return EncodeFP(0x16, 0x5a4, getRegisterNumber(MI.getOperand(1)),
                     getRegisterNumber(MI.getOperand(2)),
                     getRegisterNumber(MI.getOperand(0)));

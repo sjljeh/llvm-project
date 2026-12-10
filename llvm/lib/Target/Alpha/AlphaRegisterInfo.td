@@ -125,6 +125,10 @@ def GPRC : RegisterClass<"Alpha", [i64], 64, (add
 // Don't allocate 15, 30, 31
      R15, R30, R31)>; //zero
 
+// 64-bit packed integer SIMD view of GPRs (MVI / MAX: <8 x i8>, <4 x i16>).
+// Kept distinct from GPRC so scalar i64 patterns have unambiguous types.
+def V64RC : RegisterClass<"Alpha", [v8i8, v4i16], 64, (add GPRC)>;
+
 def F4RC : RegisterClass<"Alpha", [f32], 64, (add F0, F1,
         F10, F11, F12, F13, F14, F15, F16, F17, F18, F19,
         F20, F21, F22, F23, F24, F25, F26, F27, F28, F29, F30,

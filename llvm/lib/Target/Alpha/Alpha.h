@@ -50,6 +50,8 @@ std::unique_ptr<AsmPrinterHandler> createAlphaNTUWRuleTracker(AsmPrinter &AP);
   class formatted_raw_ostream;
 
   FunctionPass *createAlphaISelDag(AlphaTargetMachine &TM);
+  FunctionPass *createAlphaExpandPseudoPass();
+  FunctionPass *createAlphaTrapShadowPass();
   FunctionPass *createAlphaLLRPPass();
   FunctionPass *createAlphaBranchSelectionPass();
   FunctionPass *createAlphaWinEHStatePass();

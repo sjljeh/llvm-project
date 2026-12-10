@@ -44,6 +44,9 @@ class AlphaMachineFunctionInfo : public MachineFunctionInfo {
   int WinEHFrameAddrFI = INT_MAX;
   int64_t WinSaveAreaSize = 0;
 
+  /// Virtual register holding the hidden sret pointer (returned in $0).
+  Register SRetReturnReg;
+
 public:
   AlphaMachineFunctionInfo() : GlobalBaseReg(0), GlobalRetAddr(0),
                                VarArgsOffset(0), VarArgsBase(0) {}
@@ -77,6 +80,9 @@ public:
 
   int getWinEHFrameAddrFI() const { return WinEHFrameAddrFI; }
   void setWinEHFrameAddrFI(int FI) { WinEHFrameAddrFI = FI; }
+
+  Register getSRetReturnReg() const { return SRetReturnReg; }
+  void setSRetReturnReg(Register Reg) { SRetReturnReg = Reg; }
 };
 
 } // End llvm namespace

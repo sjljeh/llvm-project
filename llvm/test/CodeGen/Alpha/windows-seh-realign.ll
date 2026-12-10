@@ -21,11 +21,11 @@ define i32 @realigned_except(i32 %n) personality ptr @__C_specific_handler {
 ; CHECK:       .Lrealigned_except$parent_frame_offset = 0
 ; CHECK-LABEL: "?filt$0@0@realigned_except@@":
 ; CHECK:       ldah $0,.Lrealigned_except$parent_frame_mask($31)
-; CHECK-NEXT:  lda $0,.Lrealigned_except$parent_frame_mask($0)
-; CHECK-NEXT:  and $18,$0,$0
-; CHECK-NEXT:  ldah $1,.Lrealigned_except$frame_escape_0($31)
-; CHECK-NEXT:  lda $1,.Lrealigned_except$frame_escape_0($1)
-; CHECK-NEXT:  addq $0,$1,$17
+; CHECK-DAG:   lda $0,.Lrealigned_except$parent_frame_mask($0)
+; CHECK-DAG:   and $18,$0,$0
+; CHECK-DAG:   ldah $1,.Lrealigned_except$frame_escape_0($31)
+; CHECK-DAG:   lda $1,.Lrealigned_except$frame_escape_0($1)
+; CHECK:       addq $0,$1,$17
 entry:
   %buf = alloca [16 x i32], align 64
   call void (...) @llvm.localescape(ptr %buf)
@@ -138,8 +138,8 @@ done:
 define internal i32 @"?filt$0@0@plain_except@@"(ptr %eptrs, ptr %faddr, ptr %frame) {
 ; CHECK-LABEL: "?filt$0@0@plain_except@@":
 ; CHECK:       ldah $0,.Lplain_except$parent_frame_mask($31)
-; CHECK-NEXT:  lda $0,.Lplain_except$parent_frame_mask($0)
-; CHECK-NEXT:  and $18,$0,$0
+; CHECK-DAG:   lda $0,.Lplain_except$parent_frame_mask($0)
+; CHECK:       and $18,$0,$0
 entry:
   %fp = call ptr @llvm.eh.recoverfp(ptr @plain_except, ptr %frame)
   %x = call ptr @llvm.localrecover(ptr @plain_except, ptr %fp, i32 0)

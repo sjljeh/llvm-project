@@ -75,8 +75,10 @@ const uint32_t *AlphaRegisterInfo::getNoPreservedMask() const {
 BitVector AlphaRegisterInfo::getReservedRegs(const MachineFunction &MF) const {
   BitVector Reserved(getNumRegs());
   Reserved.set(Alpha::R15);
-  Reserved.set(Alpha::R28); // AT: frame index elimination scratch
-  Reserved.set(Alpha::R29);
+  Reserved.set(Alpha::R28); // AT: frame index elimination & atomic scratch
+  // $29 ($gp) is reserved on ELF; on Windows COFF it is a volatile scratch GPR.
+  if (!MF.getSubtarget().getTargetTriple().isOSBinFormatCOFF())
+    Reserved.set(Alpha::R29);
   Reserved.set(Alpha::R30);
   Reserved.set(Alpha::R31);
   Reserved.set(Alpha::F31); // Hardwired +0.0 FP zero register

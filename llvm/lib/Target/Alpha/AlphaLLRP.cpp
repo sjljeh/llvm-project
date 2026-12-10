@@ -1,186 +1,210 @@
-//===-- AlphaLLRP.cpp - Alpha Load Load Replay Trap elimination pass. -- --===//
+//===-- AlphaLLRP.cpp - Alpha Load/Store Replay Trap Avoidance Pass -------===//
 //
-//                     The LLVM Compiler Infrastructure
-//
-// This file is distributed under the University of Illinois Open Source
-// License. See LICENSE.TXT for details.
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //
 //===----------------------------------------------------------------------===//
 //
-// Here we check for potential replay traps introduced by the spiller
-// We also align some branch targets if we can do so for free.
+// Avoids EV6 (21264) / EV7 (21364) Mbox store-load replay traps (21264 CWG
+// 2.11.1 & 3.7) by inserting UNOP padding when a load overlaps the same
+// quadword as a recent store off the same base register within the fetch/issue
+// window. Never inserts NOPs inside Windows prologues/epilogues or LL/SC
+// regions.
 //
 //===----------------------------------------------------------------------===//
 
 #define DEBUG_TYPE "alpha-nops"
 #include "Alpha.h"
+#include "AlphaSubtarget.h"
+#include "llvm/ADT/Statistic.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
-#include "llvm/Target/TargetMachine.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
-#include "llvm/ADT/SetOperations.h"
-#include "llvm/ADT/Statistic.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Target/TargetMachine.h"
+
 using namespace llvm;
 
 STATISTIC(nopintro, "Number of nops inserted");
 STATISTIC(nopalign, "Number of nops inserted for alignment");
 
 namespace {
-  cl::opt<bool>
-  AlignAll("alpha-align-all", cl::Hidden,
-                   cl::desc("Align all blocks"));
+cl::opt<bool> AlignAll("alpha-align-all", cl::Hidden,
+                       cl::desc("Align all blocks"));
 
-  struct AlphaLLRPPass : public MachineFunctionPass {
-    static char ID;
-    AlphaLLRPPass() : MachineFunctionPass(ID) {}
+struct AlphaLLRPPass : public MachineFunctionPass {
+  static char ID;
+  AlphaLLRPPass() : MachineFunctionPass(ID) {}
 
-    StringRef getPassName() const override {
-      return "Alpha NOP inserter";
-    }
+  StringRef getPassName() const override { return "Alpha NOP inserter"; }
 
-    bool runOnMachineFunction(MachineFunction &F) override {
-      // EV6 (21264) store-load replay trap avoidance only applies to EV6-family
-      // pipelines.
-      StringRef CPU = F.getSubtarget().getCPU();
-      bool IsEV6 = CPU.empty() || CPU == "generic" || CPU == "ev6" ||
-                   CPU == "ev67";
-      const TargetInstrInfo *TII = F.getSubtarget().getInstrInfo();
-      bool IsWindows = F.getSubtarget().getTargetTriple().isOSWindows();
-      bool Changed = false;
-      MachineInstr *prev[3] = {nullptr, nullptr, nullptr};
-      DebugLoc dl;
-      unsigned count = 0;
+  bool runOnMachineFunction(MachineFunction &F) override {
+    const AlphaSubtarget &STI = F.getSubtarget<AlphaSubtarget>();
+    bool IsEV6Replay = STI.hasEV6ReplayTrap();
+    const TargetInstrInfo *TII = STI.getInstrInfo();
+    const TargetRegisterInfo *TRI = STI.getRegisterInfo();
+    bool IsWindows = STI.getTargetTriple().isOSWindows();
+    bool Changed = false;
+    MachineInstr *prev[3] = {nullptr, nullptr, nullptr};
+    DebugLoc dl;
+    unsigned count = 0;
 
-      auto isStackLoad = [](unsigned Opc) {
-        switch (Opc) {
-        case Alpha::LDQ:
-        case Alpha::LDL:
-        case Alpha::LDWU:
-        case Alpha::LDBU:
-        case Alpha::LDT:
-        case Alpha::LDS:
-          return true;
-        default:
-          return false;
-        }
-      };
-      auto isStackStore = [](unsigned Opc) {
-        switch (Opc) {
-        case Alpha::STQ:
-        case Alpha::STL:
-        case Alpha::STW:
-        case Alpha::STB:
-        case Alpha::STT:
-        case Alpha::STS:
-          return true;
-        default:
-          return false;
-        }
-      };
-      auto isStackBase = [](const MachineInstr *MI) {
-        if (MI->getNumOperands() < 3 || !MI->getOperand(1).isImm() ||
-            !MI->getOperand(2).isReg())
-          return false;
-        Register Base = MI->getOperand(2).getReg();
-        return Base == Alpha::R30 || Base == Alpha::R15;
-      };
+    auto isMemLoad = [](unsigned Opc) {
+      switch (Opc) {
+      case Alpha::LDQ:
+      case Alpha::LDQ_U:
+      case Alpha::LDL:
+      case Alpha::LDWU:
+      case Alpha::LDBU:
+      case Alpha::LDT:
+      case Alpha::LDS:
+        return true;
+      default:
+        return false;
+      }
+    };
+    auto isMemStore = [](unsigned Opc) {
+      switch (Opc) {
+      case Alpha::STQ:
+      case Alpha::STQ_U:
+      case Alpha::STL:
+      case Alpha::STW:
+      case Alpha::STB:
+      case Alpha::STT:
+      case Alpha::STS:
+        return true;
+      default:
+        return false;
+      }
+    };
+    auto hasRegImmBase = [](const MachineInstr *MI) {
+      return MI->getNumOperands() >= 3 && MI->getOperand(1).isImm() &&
+             MI->getOperand(2).isReg() &&
+             MI->getOperand(2).getReg() != Alpha::R31;
+    };
 
-      for (MachineBasicBlock &MBB : F) {
-        bool InsidePrologEpilog = false;
-        for (MachineBasicBlock::iterator I = MBB.begin(); I != MBB.end();) {
-          MachineInstr *MI = &*I++;
-          if (MI->isPosition() || MI->isImplicitDef() || MI->isKill() ||
-              MI->isDebugInstr() || MI->isMetaInstruction() ||
-              MI->getOpcode() == Alpha::SEH_PrologEnd)
-            continue;
-          if (MI->isInlineAsm() || MI->getOpcode() == Alpha::SEH_LocalRecover ||
-              MI->getOpcode() == Alpha::CALL_ELF_LIT) {
-            prev[0] = prev[1] = prev[2] = nullptr;
-            count = 0;
-            continue;
-          }
-          InsidePrologEpilog =
-              IsWindows && (MI->getFlag(MachineInstr::FrameSetup) ||
-                            MI->getFlag(MachineInstr::FrameDestroy));
-          if (count % 4 == 0)
-            prev[0] = prev[1] = prev[2] = nullptr; // Cleared at fetch boundary
+    for (MachineBasicBlock &MBB : F) {
+      if (MBB.getAlignment() >= Align(16)) {
+        count = 0;
+        prev[0] = prev[1] = prev[2] = nullptr;
+      }
+      bool InLLSC = false;
+      for (MachineBasicBlock::iterator I = MBB.begin(); I != MBB.end();) {
+        MachineInstr *MI = &*I++;
+        if (MI->isPosition() || MI->isImplicitDef() || MI->isKill() ||
+            MI->isDebugInstr() || MI->isMetaInstruction() ||
+            MI->getOpcode() == Alpha::SEH_PrologEnd)
+          continue;
+
+        unsigned Opc = MI->getOpcode();
+        if (Opc == Alpha::LDL_L || Opc == Alpha::LDQ_L) {
+          InLLSC = true;
+          prev[0] = prev[1] = prev[2] = nullptr;
           ++count;
-          if (MI->getOpcode() == Alpha::BR && MBB.getNextNode() &&
-              MI->getOperand(0).isMBB() &&
-              MI->getOperand(0).getMBB() == MBB.getNextNode()) {
-            MI->eraseFromParent();
-            Changed = true;
-            --count;
-            prev[0] = prev[1] = prev[2] = nullptr;
-            continue;
-          }
-          if (MI->isCall() || MI->isBranch()) {
-            prev[0] = prev[1] = prev[2] = nullptr;
-            continue;
-          }
-          if (IsEV6 && !InsidePrologEpilog && isStackLoad(MI->getOpcode()) &&
-              isStackBase(MI)) {
-            Register Base = MI->getOperand(2).getReg();
-            int64_t Disp = MI->getOperand(1).getImm();
-            auto matchesPrev = [&](const MachineInstr *P) {
-              return P && P->getOperand(2).getReg() == Base &&
-                     P->getOperand(1).getImm() == Disp;
-            };
-            if (matchesPrev(prev[0])) {
-              prev[0] = prev[1];
-              prev[1] = prev[2];
-              prev[2] = nullptr;
-              BuildMI(MBB, MI, dl, TII->get(Alpha::UNOP));
-              Changed = true;
-              nopintro += 1;
-              count += 1;
-            } else if (matchesPrev(prev[1])) {
-              prev[0] = prev[2];
-              prev[1] = prev[2] = nullptr;
-              BuildMI(MBB, MI, dl, TII->get(Alpha::UNOP));
-              BuildMI(MBB, MI, dl, TII->get(Alpha::UNOP));
-              Changed = true;
-              nopintro += 2;
-              count += 2;
-            } else if (matchesPrev(prev[2])) {
-              prev[0] = prev[1] = prev[2] = nullptr;
-              BuildMI(MBB, MI, dl, TII->get(Alpha::UNOP));
-              BuildMI(MBB, MI, dl, TII->get(Alpha::UNOP));
-              BuildMI(MBB, MI, dl, TII->get(Alpha::UNOP));
-              Changed = true;
-              nopintro += 3;
-              count += 3;
-            }
-            prev[0] = prev[1];
-            prev[1] = prev[2];
-            prev[2] = nullptr;
-          } else if (IsEV6 && isStackStore(MI->getOpcode()) &&
-                     isStackBase(MI)) {
-            prev[0] = prev[1];
-            prev[1] = prev[2];
-            prev[2] = MI;
-          } else {
-            prev[0] = prev[1];
-            prev[1] = prev[2];
-            prev[2] = nullptr;
-          }
+          continue;
         }
-        if (AlignAll) {
-          if (MachineBasicBlock *NextMBB = MBB.getNextNode()) {
-            if (!IsWindows) {
-              NextMBB->setAlignment(Align(16));
-              Changed = true;
-            }
+        if (Opc == Alpha::STL_C || Opc == Alpha::STQ_C) {
+          InLLSC = false;
+          prev[0] = prev[1] = prev[2] = nullptr;
+          ++count;
+          continue;
+        }
+
+        if (MI->isInlineAsm() || Opc == Alpha::SEH_LocalRecover ||
+            Opc == Alpha::CALL_ELF_LIT) {
+          prev[0] = prev[1] = prev[2] = nullptr;
+          count = 0;
+          continue;
+        }
+
+        bool InsidePrologEpilog =
+            IsWindows && (MI->getFlag(MachineInstr::FrameSetup) ||
+                          MI->getFlag(MachineInstr::FrameDestroy));
+        if (count % 4 == 0)
+          prev[0] = prev[1] = prev[2] = nullptr; // Cleared at fetch boundary
+        ++count;
+
+        if (Opc == Alpha::BR && MBB.getNextNode() &&
+            MI->getOperand(0).isMBB() &&
+            MI->getOperand(0).getMBB() == MBB.getNextNode()) {
+          MI->eraseFromParent();
+          Changed = true;
+          --count;
+          prev[0] = prev[1] = prev[2] = nullptr;
+          continue;
+        }
+        if (MI->isCall() || MI->isBranch()) {
+          prev[0] = prev[1] = prev[2] = nullptr;
+          continue;
+        }
+
+        // Invalidate any tracked store whose base register is modified.
+        for (MachineInstr *&P : prev) {
+          if (P && MI->modifiesRegister(P->getOperand(2).getReg(), TRI))
+            P = nullptr;
+        }
+
+        if (IsEV6Replay && !InLLSC && !InsidePrologEpilog && isMemLoad(Opc) &&
+            hasRegImmBase(MI)) {
+          Register Base = MI->getOperand(2).getReg();
+          int64_t QuadOff = MI->getOperand(1).getImm() & ~7LL;
+          auto overlapsPrev = [&](const MachineInstr *P) {
+            return P && P->getOperand(2).getReg() == Base &&
+                   (P->getOperand(1).getImm() & ~7LL) == QuadOff;
+          };
+          if (overlapsPrev(prev[0])) {
+            prev[0] = prev[1];
+            prev[1] = prev[2];
+            prev[2] = nullptr;
+            BuildMI(MBB, MI, dl, TII->get(Alpha::UNOP));
+            Changed = true;
+            nopintro += 1;
+            count += 1;
+          } else if (overlapsPrev(prev[1])) {
+            prev[0] = prev[2];
+            prev[1] = prev[2] = nullptr;
+            BuildMI(MBB, MI, dl, TII->get(Alpha::UNOP));
+            BuildMI(MBB, MI, dl, TII->get(Alpha::UNOP));
+            Changed = true;
+            nopintro += 2;
+            count += 2;
+          } else if (overlapsPrev(prev[2])) {
+            prev[0] = prev[1] = prev[2] = nullptr;
+            BuildMI(MBB, MI, dl, TII->get(Alpha::UNOP));
+            BuildMI(MBB, MI, dl, TII->get(Alpha::UNOP));
+            BuildMI(MBB, MI, dl, TII->get(Alpha::UNOP));
+            Changed = true;
+            nopintro += 3;
+            count += 3;
+          }
+          prev[0] = prev[1];
+          prev[1] = prev[2];
+          prev[2] = nullptr;
+        } else if (IsEV6Replay && !InLLSC && isMemStore(Opc) &&
+                   hasRegImmBase(MI)) {
+          prev[0] = prev[1];
+          prev[1] = prev[2];
+          prev[2] = MI;
+        } else {
+          prev[0] = prev[1];
+          prev[1] = prev[2];
+          prev[2] = nullptr;
+        }
+      }
+      if (AlignAll) {
+        if (MachineBasicBlock *NextMBB = MBB.getNextNode()) {
+          if (!IsWindows) {
+            NextMBB->setAlignment(Align(16));
+            Changed = true;
           }
         }
       }
-      return Changed;
     }
-  };
-  char AlphaLLRPPass::ID = 0;
+    return Changed;
+  }
+};
+char AlphaLLRPPass::ID = 0;
 } // end of anonymous namespace
 
-FunctionPass *llvm::createAlphaLLRPPass() {
-  return new AlphaLLRPPass();
-}
+FunctionPass *llvm::createAlphaLLRPPass() { return new AlphaLLRPPass(); }

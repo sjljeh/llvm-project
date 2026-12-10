@@ -21,7 +21,7 @@ miss:
 }
 
 ; CHECK-LABEL: name: two_step
-; CHECK: $r0 = CMPEQi killed $r0, 107
-; CHECK-NEXT: BEQ {{(killed )?}}$r0, %bb.3
-; CHECK: $r0 = CMPEQi killed $r0, 99
-; CHECK-NEXT: BEQ {{(killed )?}}$r0, %bb.3
+; CHECK: [[R1:\$r[0-9]+]] = CMPEQi killed ${{r[0-9]+}}, 107
+; CHECK-NEXT: BEQ {{(killed )?}}[[R1]], %bb.3
+; CHECK: [[R2:\$r[0-9]+]] = CMPEQi killed ${{r[0-9]+}}, 99
+; CHECK-NEXT: BEQ {{(killed )?}}[[R2]], %bb.3

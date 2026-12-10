@@ -18,7 +18,10 @@ include "AlphaInstrFormats.td"
 
 def HasBWX : Predicate<"Subtarget->hasBWX()">;
 def HasFIX : Predicate<"Subtarget->hasFIX()">;
+def NoFIX  : Predicate<"!Subtarget->hasFIX()">;
 def HasCT  : Predicate<"Subtarget->hasCT()">;
+def HasMAX : Predicate<"Subtarget->hasMAX()">;
+def HasEV7PrefetchEN : Predicate<"Subtarget->hasEV7PrefetchEN()">;
 
 //********************
 //Custom DAG Nodes
@@ -27,11 +30,30 @@ def HasCT  : Predicate<"Subtarget->hasCT()">;
 def SDTFPUnaryOpUnC  : SDTypeProfile<1, 1, [
   SDTCisFP<1>, SDTCisFP<0>
 ]>;
+def SDT_AlphaFToIS : SDTypeProfile<1, 1, [
+  SDTCisVT<0, i64>, SDTCisVT<1, f32>
+]>;
+def SDT_AlphaIToFS : SDTypeProfile<1, 1, [
+  SDTCisVT<0, f32>, SDTCisVT<1, i64>
+]>;
+def SDT_AlphaLdQU : SDTypeProfile<1, 1, [
+  SDTCisVT<0, i64>, SDTCisVT<1, i64>
+]>;
+def SDT_AlphaStQU : SDTypeProfile<0, 2, [
+  SDTCisVT<0, i64>, SDTCisVT<1, i64>
+]>;
 def Alpha_cvtqt   : SDNode<"AlphaISD::CVTQT_",    SDTFPUnaryOpUnC, []>;
 def Alpha_cvtqs   : SDNode<"AlphaISD::CVTQS_",    SDTFPUnaryOpUnC, []>;
 def Alpha_cvttq   : SDNode<"AlphaISD::CVTTQ_"  ,  SDTFPUnaryOp, []>;
+def Alpha_ftois   : SDNode<"AlphaISD::FTOIS",     SDT_AlphaFToIS, []>;
+def Alpha_itofs   : SDNode<"AlphaISD::ITOFS",     SDT_AlphaIToFS, []>;
 def Alpha_gprello : SDNode<"AlphaISD::GPRelLo",   SDTIntBinOp, []>;
 def Alpha_gprelhi : SDNode<"AlphaISD::GPRelHi",   SDTIntBinOp, []>;
+def Alpha_refq3   : SDNode<"AlphaISD::RefQ3",     SDTIntBinOp, []>;
+def Alpha_refq2   : SDNode<"AlphaISD::RefQ2",     SDTIntBinOp, []>;
+def Alpha_refq1   : SDNode<"AlphaISD::RefQ1",     SDTIntBinOp, []>;
+def Alpha_secrelhi : SDNode<"AlphaISD::SecRelHi", SDTIntBinOp, []>;
+def Alpha_secrello : SDNode<"AlphaISD::SecRelLo", SDTIntBinOp, []>;
 def Alpha_rellit  : SDNode<"AlphaISD::RelLit",    SDTIntBinOp, [SDNPMayLoad]>;
 def Alpha_tprello : SDNode<"AlphaISD::TPRelLo",   SDTIntBinOp, []>;
 def Alpha_tprelhi : SDNode<"AlphaISD::TPRelHi",   SDTIntBinOp, []>;
@@ -39,6 +61,20 @@ def Alpha_gottprel : SDNode<"AlphaISD::GOTTPRel", SDTIntBinOp,
                             [SDNPMayLoad]>;
 def SDT_AlphaReadUnique : SDTypeProfile<1, 0, [SDTCisVT<0, i64>]>;
 def Alpha_rdunique : SDNode<"AlphaISD::RDUNIQUE", SDT_AlphaReadUnique, []>;
+def Alpha_rdteb    : SDNode<"AlphaISD::RDTEB",    SDT_AlphaReadUnique, []>;
+def Alpha_ldq_u : SDNode<"AlphaISD::LDQ_U", SDT_AlphaLdQU,
+                         [SDNPHasChain, SDNPMayLoad]>;
+def Alpha_stq_u : SDNode<"AlphaISD::STQ_U", SDT_AlphaStQU,
+                         [SDNPHasChain, SDNPMayStore]>;
+def Alpha_extbl : SDNode<"AlphaISD::EXTBL", SDTIntBinOp, []>;
+def Alpha_extwl : SDNode<"AlphaISD::EXTWL", SDTIntBinOp, []>;
+def Alpha_extwh : SDNode<"AlphaISD::EXTWH", SDTIntBinOp, []>;
+def Alpha_insbl : SDNode<"AlphaISD::INSBL", SDTIntBinOp, []>;
+def Alpha_inswl : SDNode<"AlphaISD::INSWL", SDTIntBinOp, []>;
+def Alpha_inswh : SDNode<"AlphaISD::INSWH", SDTIntBinOp, []>;
+def Alpha_mskbl : SDNode<"AlphaISD::MSKBL", SDTIntBinOp, []>;
+def Alpha_mskwl : SDNode<"AlphaISD::MSKWL", SDTIntBinOp, []>;
+def Alpha_mskwh : SDNode<"AlphaISD::MSKWH", SDTIntBinOp, []>;
 
 def retflag       : SDNode<"AlphaISD::RET_FLAG", SDTNone,
                            [SDNPHasChain, SDNPOptInGlue, SDNPVariadic]>;
@@ -82,8 +118,9 @@ def nearP2X : SDNodeXForm<imm, [{
   return getI64Imm(Log2_64(getNearPower2((uint64_t)N->getZExtValue())));
 }]>;
 def nearP2RemX : SDNodeXForm<imm, [{
-  uint64_t x =
-    abs64(N->getZExtValue() - getNearPower2((uint64_t)N->getZExtValue()));
+  uint64_t u = (uint64_t)N->getZExtValue();
+  uint64_t p = getNearPower2(u);
+  uint64_t x = (p > u) ? (p - u) : (u - p);
   return getI64Imm(Log2_64(x));
 }]>;
 
@@ -130,12 +167,14 @@ def immRem4n:PatLeaf<(imm),[{return chkRemNearPower2(N->getZExtValue(),4,1);}]>;
 def immRem5n:PatLeaf<(imm),[{return chkRemNearPower2(N->getZExtValue(),5,1);}]>;
 
 def immRemP2n : PatLeaf<(imm), [{
-  return isPowerOf2_64(getNearPower2((uint64_t)N->getZExtValue()) -
-                         N->getZExtValue());
+  uint64_t u = (uint64_t)N->getZExtValue();
+  uint64_t p = getNearPower2(u);
+  return p > u && isPowerOf2_64(p - u);
 }]>;
 def immRemP2 : PatLeaf<(imm), [{
-  return isPowerOf2_64(N->getZExtValue() -
-                         getNearPower2((uint64_t)N->getZExtValue()));
+  uint64_t u = (uint64_t)N->getZExtValue();
+  uint64_t p = getNearPower2(u);
+  return u > p && isPowerOf2_64(u - p);
 }]>;
 def immUExt8ME : PatLeaf<(imm), [{ //use this imm for mulqi
   int64_t d =  abs64((int64_t)N->getZExtValue() -
@@ -162,7 +201,7 @@ class CmpOpFrag<dag res> : PatFrag<(ops node:$R), res>;
 //Pseudo ops for selection
 
 let hasSideEffects = 0, mayLoad = 0, mayStore = 0 in
-def UNOP : InstAlpha<0x0B, "unop", s_imisc> {
+def UNOP : InstAlpha<0x0B, "unop", s_nop> {
   let OutOperandList = (outs);
   let InOperandList = (ins);
   let Inst{25-21} = 31;
@@ -173,10 +212,10 @@ def UNOP : InstAlpha<0x0B, "unop", s_imisc> {
 let hasCtrlDep = 1, Defs = [R30], Uses = [R30] in {
 def ADJUSTSTACKUP : PseudoInstAlpha<(outs), (ins s64imm:$amt1, s64imm:$amt2),
                 "; ADJUP $amt1",
-                [(callseq_start timm:$amt1, timm:$amt2)], s_pseudo>;
+                [(callseq_start (i64 timm:$amt1), (i64 timm:$amt2))], s_pseudo>;
 def ADJUSTSTACKDOWN : PseudoInstAlpha<(outs), (ins s64imm:$amt1, s64imm:$amt2),
                 "; ADJDOWN $amt1",
-                [(callseq_end timm:$amt1, timm:$amt2)], s_pseudo>;
+                [(callseq_end (i64 timm:$amt1), (i64 timm:$amt2))], s_pseudo>;
 }
 
 let isCodeGenOnly = 1, hasSideEffects = 1, hasNoSchedulingInfo = 1 in
@@ -210,9 +249,24 @@ def SEH_LocalRecover : PseudoInstAlpha<(outs GPRC:$dst), (ins s64imm:$sym),
     "# SEH_LocalRecover $dst",
     [(set GPRC:$dst, (AlphaLocalRecover mcsym:$sym))], s_pseudo>;
 
-let usesCustomInserter = 1, mayLoad = 1, mayStore = 1 in {   // Expanded after instruction selection.
-def CAS32 : PseudoInstAlpha<(outs GPRC:$dst), (ins GPRC:$ptr, GPRC:$cmp, GPRC:$swp), "",
-      [(set GPRC:$dst, (atomic_cmp_swap_i32 GPRC:$ptr, GPRC:$cmp, GPRC:$swp))], s_pseudo>;
+// Integer-conditioned FP select pseudos for pre-EV6 CPUs lacking FIX (itoft).
+let usesCustomInserter = 1 in {
+  def SELECT_I_F4 : PseudoInstAlpha<
+      (outs F4RC:$dst), (ins GPRC:$cond, F4RC:$T, F4RC:$F), "",
+      [(set F4RC:$dst, (select GPRC:$cond, F4RC:$T, F4RC:$F))], s_pseudo>,
+      Requires<[NoFIX]>;
+  def SELECT_I_F8 : PseudoInstAlpha<
+      (outs F8RC:$dst), (ins GPRC:$cond, F8RC:$T, F8RC:$F), "",
+      [(set F8RC:$dst, (select GPRC:$cond, F8RC:$T, F8RC:$F))], s_pseudo>,
+      Requires<[NoFIX]>;
+}
+
+// Post-RA LL/SC atomic pseudos (expanded in AlphaExpandPseudoPass after RA so
+// no stack spills can ever occur inside the lock window, using a forward-branch
+// retry stub per Alpha ARM 5.5.2).
+let mayLoad = 1, mayStore = 1, hasSideEffects = 1, Defs = [R28],
+    Constraints = "@earlyclobber $dst" in {
+def CAS32 : PseudoInstAlpha<(outs GPRC:$dst), (ins GPRC:$ptr, GPRC:$cmp, GPRC:$swp), "", [], s_pseudo>;
 def CAS64 : PseudoInstAlpha<(outs GPRC:$dst), (ins GPRC:$ptr, GPRC:$cmp, GPRC:$swp), "",
       [(set GPRC:$dst, (atomic_cmp_swap_i64 GPRC:$ptr, GPRC:$cmp, GPRC:$swp))], s_pseudo>;
 
@@ -225,6 +279,44 @@ def SWAP32 : PseudoInstAlpha<(outs GPRC:$dst), (ins GPRC:$ptr, GPRC:$swp), "",
       [(set GPRC:$dst, (atomic_swap_i32 GPRC:$ptr, GPRC:$swp))], s_pseudo>;
 def SWAP64 : PseudoInstAlpha<(outs GPRC:$dst), (ins GPRC:$ptr, GPRC:$swp), "",
       [(set GPRC:$dst, (atomic_swap_i64 GPRC:$ptr, GPRC:$swp))], s_pseudo>;
+
+def ATOMIC_SUB32 : PseudoInstAlpha<(outs GPRC:$dst), (ins GPRC:$ptr, GPRC:$swp), "",
+      [(set GPRC:$dst, (atomic_load_sub_i32 GPRC:$ptr, GPRC:$swp))], s_pseudo>;
+def ATOMIC_SUB64 : PseudoInstAlpha<(outs GPRC:$dst), (ins GPRC:$ptr, GPRC:$swp), "",
+      [(set GPRC:$dst, (atomic_load_sub_i64 GPRC:$ptr, GPRC:$swp))], s_pseudo>;
+
+def ATOMIC_AND32 : PseudoInstAlpha<(outs GPRC:$dst), (ins GPRC:$ptr, GPRC:$swp), "",
+      [(set GPRC:$dst, (atomic_load_and_i32 GPRC:$ptr, GPRC:$swp))], s_pseudo>;
+def ATOMIC_AND64 : PseudoInstAlpha<(outs GPRC:$dst), (ins GPRC:$ptr, GPRC:$swp), "",
+      [(set GPRC:$dst, (atomic_load_and_i64 GPRC:$ptr, GPRC:$swp))], s_pseudo>;
+
+def ATOMIC_OR32 : PseudoInstAlpha<(outs GPRC:$dst), (ins GPRC:$ptr, GPRC:$swp), "",
+      [(set GPRC:$dst, (atomic_load_or_i32 GPRC:$ptr, GPRC:$swp))], s_pseudo>;
+def ATOMIC_OR64 : PseudoInstAlpha<(outs GPRC:$dst), (ins GPRC:$ptr, GPRC:$swp), "",
+      [(set GPRC:$dst, (atomic_load_or_i64 GPRC:$ptr, GPRC:$swp))], s_pseudo>;
+
+def ATOMIC_XOR32 : PseudoInstAlpha<(outs GPRC:$dst), (ins GPRC:$ptr, GPRC:$swp), "",
+      [(set GPRC:$dst, (atomic_load_xor_i32 GPRC:$ptr, GPRC:$swp))], s_pseudo>;
+def ATOMIC_XOR64 : PseudoInstAlpha<(outs GPRC:$dst), (ins GPRC:$ptr, GPRC:$swp), "",
+      [(set GPRC:$dst, (atomic_load_xor_i64 GPRC:$ptr, GPRC:$swp))], s_pseudo>;
+
+def ATOMIC_NAND32 : PseudoInstAlpha<(outs GPRC:$dst), (ins GPRC:$ptr, GPRC:$swp), "",
+      [(set GPRC:$dst, (atomic_load_nand_i32 GPRC:$ptr, GPRC:$swp))], s_pseudo>;
+def ATOMIC_NAND64 : PseudoInstAlpha<(outs GPRC:$dst), (ins GPRC:$ptr, GPRC:$swp), "",
+      [(set GPRC:$dst, (atomic_load_nand_i64 GPRC:$ptr, GPRC:$swp))], s_pseudo>;
+}
+
+// Atomic min/max pseudos use a second earlyclobber temporary for cmov.
+let mayLoad = 1, mayStore = 1, hasSideEffects = 1, Defs = [R28],
+    Constraints = "@earlyclobber $dst,@earlyclobber $tmp" in {
+def ATOMIC_MIN32  : PseudoInstAlpha<(outs GPRC:$dst, GPRC:$tmp), (ins GPRC:$ptr, GPRC:$swp), "", [], s_pseudo>;
+def ATOMIC_MIN64  : PseudoInstAlpha<(outs GPRC:$dst, GPRC:$tmp), (ins GPRC:$ptr, GPRC:$swp), "", [], s_pseudo>;
+def ATOMIC_MAX32  : PseudoInstAlpha<(outs GPRC:$dst, GPRC:$tmp), (ins GPRC:$ptr, GPRC:$swp), "", [], s_pseudo>;
+def ATOMIC_MAX64  : PseudoInstAlpha<(outs GPRC:$dst, GPRC:$tmp), (ins GPRC:$ptr, GPRC:$swp), "", [], s_pseudo>;
+def ATOMIC_UMIN32 : PseudoInstAlpha<(outs GPRC:$dst, GPRC:$tmp), (ins GPRC:$ptr, GPRC:$swp), "", [], s_pseudo>;
+def ATOMIC_UMIN64 : PseudoInstAlpha<(outs GPRC:$dst, GPRC:$tmp), (ins GPRC:$ptr, GPRC:$swp), "", [], s_pseudo>;
+def ATOMIC_UMAX32 : PseudoInstAlpha<(outs GPRC:$dst, GPRC:$tmp), (ins GPRC:$ptr, GPRC:$swp), "", [], s_pseudo>;
+def ATOMIC_UMAX64 : PseudoInstAlpha<(outs GPRC:$dst, GPRC:$tmp), (ins GPRC:$ptr, GPRC:$swp), "", [], s_pseudo>;
 }
 
 //***********************
@@ -242,14 +334,14 @@ def i : OForm4L<0x11, fun, !strconcat(asmstr, " $RCOND,$RTRUE,$RDEST"),
              [(set GPRC:$RDEST, (select (OpNode GPRC:$RCOND), immUExt8:$RTRUE, GPRC:$RFALSE))], s_cmov>;
 }
 
-defm CMOVEQ  : cmov_inst<0x24, "cmoveq",  CmpOpFrag<(seteq node:$R, 0)>>;
-defm CMOVNE  : cmov_inst<0x26, "cmovne",  CmpOpFrag<(setne node:$R, 0)>>;
-defm CMOVLT  : cmov_inst<0x44, "cmovlt",  CmpOpFrag<(setlt node:$R, 0)>>;
-defm CMOVLE  : cmov_inst<0x64, "cmovle",  CmpOpFrag<(setle node:$R, 0)>>;
-defm CMOVGT  : cmov_inst<0x66, "cmovgt",  CmpOpFrag<(setgt node:$R, 0)>>;
-defm CMOVGE  : cmov_inst<0x46, "cmovge",  CmpOpFrag<(setge node:$R, 0)>>;
-defm CMOVLBC : cmov_inst<0x16, "cmovlbc", CmpOpFrag<(xor   node:$R, 1)>>;
-defm CMOVLBS : cmov_inst<0x14, "cmovlbs", CmpOpFrag<(and   node:$R, 1)>>;
+defm CMOVEQ  : cmov_inst<0x24, "cmoveq",  CmpOpFrag<(i64 (seteq node:$R, (i64 0)))>>;
+defm CMOVNE  : cmov_inst<0x26, "cmovne",  CmpOpFrag<(i64 (setne node:$R, (i64 0)))>>;
+defm CMOVLT  : cmov_inst<0x44, "cmovlt",  CmpOpFrag<(i64 (setlt node:$R, (i64 0)))>>;
+defm CMOVLE  : cmov_inst<0x64, "cmovle",  CmpOpFrag<(i64 (setle node:$R, (i64 0)))>>;
+defm CMOVGT  : cmov_inst<0x66, "cmovgt",  CmpOpFrag<(i64 (setgt node:$R, (i64 0)))>>;
+defm CMOVGE  : cmov_inst<0x46, "cmovge",  CmpOpFrag<(i64 (setge node:$R, (i64 0)))>>;
+defm CMOVLBC : cmov_inst<0x16, "cmovlbc", CmpOpFrag<(i64 (xor   node:$R, (i64 1)))>>;
+defm CMOVLBS : cmov_inst<0x14, "cmovlbs", CmpOpFrag<(i64 (and   node:$R, (i64 1)))>>;
 
 //General pattern for cmov
 def : Pat<(select GPRC:$which, GPRC:$src1, GPRC:$src2),
@@ -258,19 +350,19 @@ def : Pat<(select GPRC:$which, GPRC:$src1, immUExt8:$src2),
       (CMOVEQi GPRC:$which, immUExt8:$src2, GPRC:$src1)>;
 
 //Invert sense when we can for constants:
-def : Pat<(select (setne GPRC:$RCOND, 0), GPRC:$RTRUE, immUExt8:$RFALSE),
+def : Pat<(select (i64 (setne GPRC:$RCOND, 0)), GPRC:$RTRUE, immUExt8:$RFALSE),
           (CMOVEQi GPRC:$RCOND, immUExt8:$RFALSE, GPRC:$RTRUE)>;
-def : Pat<(select (setgt GPRC:$RCOND, 0), GPRC:$RTRUE, immUExt8:$RFALSE),
+def : Pat<(select (i64 (setgt GPRC:$RCOND, 0)), GPRC:$RTRUE, immUExt8:$RFALSE),
           (CMOVLEi GPRC:$RCOND, immUExt8:$RFALSE, GPRC:$RTRUE)>;
-def : Pat<(select (setge GPRC:$RCOND, 0), GPRC:$RTRUE, immUExt8:$RFALSE),
+def : Pat<(select (i64 (setge GPRC:$RCOND, 0)), GPRC:$RTRUE, immUExt8:$RFALSE),
           (CMOVLTi GPRC:$RCOND, immUExt8:$RFALSE, GPRC:$RTRUE)>;
-def : Pat<(select (setlt GPRC:$RCOND, 0), GPRC:$RTRUE, immUExt8:$RFALSE),
+def : Pat<(select (i64 (setlt GPRC:$RCOND, 0)), GPRC:$RTRUE, immUExt8:$RFALSE),
           (CMOVGEi GPRC:$RCOND, immUExt8:$RFALSE, GPRC:$RTRUE)>;
-def : Pat<(select (setle GPRC:$RCOND, 0), GPRC:$RTRUE, immUExt8:$RFALSE),
+def : Pat<(select (i64 (setle GPRC:$RCOND, 0)), GPRC:$RTRUE, immUExt8:$RFALSE),
           (CMOVGTi GPRC:$RCOND, immUExt8:$RFALSE, GPRC:$RTRUE)>;
 
 multiclass all_inst<bits<6> opc, bits<7> funl, bits<7> funq, 
-                    string asmstr, PatFrag OpNode, InstrItinClass itin> {
+                    string asmstr, PatFrag OpNode, SchedWrite itin> {
   def Lr : OForm< opc, funl, !strconcat(asmstr, "l $RA,$RB,$RC"),
                [(set GPRC:$RC, (intop (OpNode GPRC:$RA, GPRC:$RB)))], itin>;
   def Li : OFormL<opc, funl, !strconcat(asmstr, "l $RA,$L,$RC"),
@@ -281,7 +373,14 @@ multiclass all_inst<bits<6> opc, bits<7> funl, bits<7> funq,
                [(set GPRC:$RC, (OpNode GPRC:$RA, immUExt8:$L))], itin>;
 }
 
-defm MUL   : all_inst<0x13, 0x00, 0x20, "mul",   BinOpFrag<(mul node:$LHS, node:$RHS)>, s_imul>;
+def MULLr : OForm< 0x13, 0x00, "mull $RA,$RB,$RC",
+                   [(set GPRC:$RC, (intop (mul GPRC:$RA, GPRC:$RB)))], s_imull>;
+def MULLi : OFormL<0x13, 0x00, "mull $RA,$L,$RC",
+                   [(set GPRC:$RC, (intop (mul GPRC:$RA, immUExt8:$L)))], s_imull>;
+def MULQr : OForm< 0x13, 0x20, "mulq $RA,$RB,$RC",
+                   [(set GPRC:$RC, (mul GPRC:$RA, GPRC:$RB))], s_imulq>;
+def MULQi : OFormL<0x13, 0x20, "mulq $RA,$L,$RC",
+                   [(set GPRC:$RC, (mul GPRC:$RA, immUExt8:$L))], s_imulq>;
 defm ADD   : all_inst<0x10, 0x00, 0x20, "add",   BinOpFrag<(add node:$LHS, node:$RHS)>, s_iadd>;
 defm S4ADD : all_inst<0x10, 0x02, 0x22, "s4add", add4, s_iadd>;
 defm S8ADD : all_inst<0x10, 0x12, 0x32, "s8add", add8, s_iadd>;
@@ -296,13 +395,13 @@ def : Pat<(add4 GPRC:$RA, immUExt8neg:$L), (S4SUBQi GPRC:$RA, immUExt8neg:$L)>;
 def : Pat<(intop (add8 GPRC:$RA, immUExt8neg:$L)), (S8SUBLi GPRC:$RA, immUExt8neg:$L)>;
 def : Pat<(add8 GPRC:$RA, immUExt8neg:$L), (S8SUBQi GPRC:$RA, immUExt8neg:$L)>;
 
-multiclass log_inst<bits<6> opc, bits<7> fun, string asmstr, SDNode OpNode, InstrItinClass itin> {
+multiclass log_inst<bits<6> opc, bits<7> fun, string asmstr, SDNode OpNode, SchedWrite itin> {
 def r : OForm<opc, fun, !strconcat(asmstr, " $RA,$RB,$RC"),
               [(set GPRC:$RC, (OpNode GPRC:$RA, GPRC:$RB))], itin>;
 def i : OFormL<opc, fun, !strconcat(asmstr, " $RA,$L,$RC"),
               [(set GPRC:$RC, (OpNode GPRC:$RA, immUExt8:$L))], itin>;
 }
-multiclass inv_inst<bits<6> opc, bits<7> fun, string asmstr, SDNode OpNode, InstrItinClass itin> {
+multiclass inv_inst<bits<6> opc, bits<7> fun, string asmstr, SDNode OpNode, SchedWrite itin> {
 def r : OForm<opc, fun, !strconcat(asmstr, " $RA,$RB,$RC"),
               [(set GPRC:$RC, (OpNode GPRC:$RA, (not GPRC:$RB)))], itin>;
 def i : OFormL<opc, fun, !strconcat(asmstr, " $RA,$L,$RC"),
@@ -319,77 +418,93 @@ defm EQV   : inv_inst<0x11, 0x48, "eqv",   xor,   s_ilog>;
 defm SL    : log_inst<0x12, 0x39, "sll",   shl,   s_ishf>;
 defm SRA   : log_inst<0x12, 0x3c, "sra",   sra,   s_ishf>;
 defm SRL   : log_inst<0x12, 0x34, "srl",   srl,   s_ishf>;
-defm UMULH : log_inst<0x13, 0x30, "umulh", mulhu, s_imul>;
+defm UMULH : log_inst<0x13, 0x30, "umulh", mulhu, s_imulh>;
 def : Pat<(int_alpha_umulh GPRC:$RA, GPRC:$RB), (UMULHr GPRC:$RA, GPRC:$RB)>;
 def : Pat<(int_alpha_umulh GPRC:$RA, immUExt8:$L), (UMULHi GPRC:$RA, immUExt8:$L)>;
 
-def CTLZ     : OForm2<0x1C, 0x32, "CTLZ $RB,$RC", 
+def CTLZ     : OForm2<0x1C, 0x32, "ctlz $RB,$RC",
                       [(set GPRC:$RC, (ctlz GPRC:$RB))], s_imisc>,
                Requires<[HasCT]>;
-def CTPOP    : OForm2<0x1C, 0x30, "CTPOP $RB,$RC", 
+def CTPOP    : OForm2<0x1C, 0x30, "ctpop $RB,$RC",
                       [(set GPRC:$RC, (ctpop GPRC:$RB))], s_imisc>,
                Requires<[HasCT]>;
-def CTTZ     : OForm2<0x1C, 0x33, "CTTZ $RB,$RC", 
+def CTTZ     : OForm2<0x1C, 0x33, "cttz $RB,$RC",
                       [(set GPRC:$RC, (cttz GPRC:$RB))], s_imisc>,
                Requires<[HasCT]>;
-def EXTBL    : OForm< 0x12, 0x06, "EXTBL $RA,$RB,$RC", 
-                      [(set GPRC:$RC, (and (srl GPRC:$RA, (shl GPRC:$RB, 3)), 255))], s_ishf>;
-def EXTWL    : OForm< 0x12, 0x16, "EXTWL $RA,$RB,$RC", 
-                      [(set GPRC:$RC, (and (srl GPRC:$RA, (shl GPRC:$RB, 3)), 65535))], s_ishf>;
-def EXTLL    : OForm< 0x12, 0x26, "EXTLL $RA,$RB,$RC", 
+def : Pat<(ctlz_zero_poison GPRC:$RB), (CTLZ GPRC:$RB)>, Requires<[HasCT]>;
+def : Pat<(cttz_zero_poison GPRC:$RB), (CTTZ GPRC:$RB)>, Requires<[HasCT]>;
+
+// Byte-manipulation instructions (base Alpha ISA: opcode 0x12).
+def EXTBL    : OForm< 0x12, 0x06, "extbl $RA,$RB,$RC",
+                      [(set GPRC:$RC, (Alpha_extbl GPRC:$RA, GPRC:$RB))], s_ishf>;
+def EXTWL    : OForm< 0x12, 0x16, "extwl $RA,$RB,$RC",
+                      [(set GPRC:$RC, (Alpha_extwl GPRC:$RA, GPRC:$RB))], s_ishf>;
+def EXTLL    : OForm< 0x12, 0x26, "extll $RA,$RB,$RC",
                       [(set GPRC:$RC, (and (srl GPRC:$RA, (shl GPRC:$RB, 3)), 4294967295))], s_ishf>;
-def EXTBLi   : OFormL<0x12, 0x06, "EXTBL $RA,$L,$RC", [], s_ishf>;
-def EXTWLi   : OFormL<0x12, 0x16, "EXTWL $RA,$L,$RC", [], s_ishf>;
-def EXTLLi   : OFormL<0x12, 0x26, "EXTLL $RA,$L,$RC", [], s_ishf>;
-def SEXTB    : OForm2<0x1C, 0x00, "sextb $RB,$RC", 
-                      [(set GPRC:$RC, (sext_inreg GPRC:$RB, i8))], s_ishf>,
+def EXTQL    : OForm< 0x12, 0x36, "extql $RA,$RB,$RC", [], s_ishf>;
+def EXTWH    : OForm< 0x12, 0x5A, "extwh $RA,$RB,$RC",
+                      [(set GPRC:$RC, (Alpha_extwh GPRC:$RA, GPRC:$RB))], s_ishf>;
+def EXTLH    : OForm< 0x12, 0x6A, "extlh $RA,$RB,$RC", [], s_ishf>;
+def EXTQH    : OForm< 0x12, 0x7A, "extqh $RA,$RB,$RC", [], s_ishf>;
+def EXTBLi   : OFormL<0x12, 0x06, "extbl $RA,$L,$RC", [], s_ishf>;
+def EXTWLi   : OFormL<0x12, 0x16, "extwl $RA,$L,$RC", [], s_ishf>;
+def EXTLLi   : OFormL<0x12, 0x26, "extll $RA,$L,$RC", [], s_ishf>;
+def EXTQLi   : OFormL<0x12, 0x36, "extql $RA,$L,$RC", [], s_ishf>;
+def EXTWHi   : OFormL<0x12, 0x5A, "extwh $RA,$L,$RC", [], s_ishf>;
+def EXTLHi   : OFormL<0x12, 0x6A, "extlh $RA,$L,$RC", [], s_ishf>;
+def EXTQHi   : OFormL<0x12, 0x7A, "extqh $RA,$L,$RC", [], s_ishf>;
+
+def : Pat<(and (srl GPRC:$RA, (shl GPRC:$RB, 3)), 255),
+          (EXTBL GPRC:$RA, GPRC:$RB)>;
+def : Pat<(and (srl GPRC:$RA, (shl GPRC:$RB, 3)), 65535),
+          (EXTWL GPRC:$RA, GPRC:$RB)>;
+
+def INSBL    : OForm< 0x12, 0x0B, "insbl $RA,$RB,$RC",
+                      [(set GPRC:$RC, (Alpha_insbl GPRC:$RA, GPRC:$RB))], s_ishf>;
+def INSWL    : OForm< 0x12, 0x1B, "inswl $RA,$RB,$RC",
+                      [(set GPRC:$RC, (Alpha_inswl GPRC:$RA, GPRC:$RB))], s_ishf>;
+def INSLL    : OForm< 0x12, 0x2B, "insll $RA,$RB,$RC", [], s_ishf>;
+def INSQL    : OForm< 0x12, 0x3B, "insql $RA,$RB,$RC", [], s_ishf>;
+def INSWH    : OForm< 0x12, 0x57, "inswh $RA,$RB,$RC",
+                      [(set GPRC:$RC, (Alpha_inswh GPRC:$RA, GPRC:$RB))], s_ishf>;
+def INSLH    : OForm< 0x12, 0x67, "inslh $RA,$RB,$RC", [], s_ishf>;
+def INSQH    : OForm< 0x12, 0x77, "insqh $RA,$RB,$RC", [], s_ishf>;
+def INSBLi   : OFormL<0x12, 0x0B, "insbl $RA,$L,$RC", [], s_ishf>;
+def INSWLi   : OFormL<0x12, 0x1B, "inswl $RA,$L,$RC", [], s_ishf>;
+def INSLLi   : OFormL<0x12, 0x2B, "insll $RA,$L,$RC", [], s_ishf>;
+def INSQLi   : OFormL<0x12, 0x3B, "insql $RA,$L,$RC", [], s_ishf>;
+def INSWHi   : OFormL<0x12, 0x57, "inswh $RA,$L,$RC", [], s_ishf>;
+def INSLHi   : OFormL<0x12, 0x67, "inslh $RA,$L,$RC", [], s_ishf>;
+def INSQHi   : OFormL<0x12, 0x77, "insqh $RA,$L,$RC", [], s_ishf>;
+
+def MSKBL    : OForm< 0x12, 0x02, "mskbl $RA,$RB,$RC",
+                      [(set GPRC:$RC, (Alpha_mskbl GPRC:$RA, GPRC:$RB))], s_ishf>;
+def MSKWL    : OForm< 0x12, 0x12, "mskwl $RA,$RB,$RC",
+                      [(set GPRC:$RC, (Alpha_mskwl GPRC:$RA, GPRC:$RB))], s_ishf>;
+def MSKLL    : OForm< 0x12, 0x22, "mskll $RA,$RB,$RC", [], s_ishf>;
+def MSKQL    : OForm< 0x12, 0x32, "mskql $RA,$RB,$RC", [], s_ishf>;
+def MSKWH    : OForm< 0x12, 0x52, "mskwh $RA,$RB,$RC",
+                      [(set GPRC:$RC, (Alpha_mskwh GPRC:$RA, GPRC:$RB))], s_ishf>;
+def MSKLH    : OForm< 0x12, 0x62, "msklh $RA,$RB,$RC", [], s_ishf>;
+def MSKQH    : OForm< 0x12, 0x72, "mskqh $RA,$RB,$RC", [], s_ishf>;
+def MSKBLi   : OFormL<0x12, 0x02, "mskbl $RA,$L,$RC", [], s_ishf>;
+def MSKWLi   : OFormL<0x12, 0x12, "mskwl $RA,$L,$RC", [], s_ishf>;
+def MSKLLi   : OFormL<0x12, 0x22, "mskll $RA,$L,$RC", [], s_ishf>;
+def MSKQLi   : OFormL<0x12, 0x32, "mskql $RA,$L,$RC", [], s_ishf>;
+def MSKWHi   : OFormL<0x12, 0x52, "mskwh $RA,$L,$RC", [], s_ishf>;
+def MSKLHi   : OFormL<0x12, 0x62, "msklh $RA,$L,$RC", [], s_ishf>;
+def MSKQHi   : OFormL<0x12, 0x72, "mskqh $RA,$L,$RC", [], s_ishf>;
+
+def SEXTB    : OForm2<0x1C, 0x00, "sextb $RB,$RC",
+                      [(set GPRC:$RC, (sext_inreg GPRC:$RB, i8))], s_isext>,
                Requires<[HasBWX]>;
-def SEXTW    : OForm2<0x1C, 0x01, "sextw $RB,$RC", 
-                      [(set GPRC:$RC, (sext_inreg GPRC:$RB, i16))], s_ishf>,
+def SEXTW    : OForm2<0x1C, 0x01, "sextw $RB,$RC",
+                      [(set GPRC:$RC, (sext_inreg GPRC:$RB, i16))], s_isext>,
                Requires<[HasBWX]>;
 
-//def EXTBLi   : OFormL<0x12, 0x06, "EXTBL $RA,$L,$RC", []>; //Extract byte low
-//def EXTLH    : OForm< 0x12, 0x6A, "EXTLH $RA,$RB,$RC", []>; //Extract longword high
-//def EXTLHi   : OFormL<0x12, 0x6A, "EXTLH $RA,$L,$RC", []>; //Extract longword high
-//def EXTLLi   : OFormL<0x12, 0x26, "EXTLL $RA,$L,$RC", []>; //Extract longword low
-//def EXTQH    : OForm< 0x12, 0x7A, "EXTQH $RA,$RB,$RC", []>; //Extract quadword high
-//def EXTQHi   : OFormL<0x12, 0x7A, "EXTQH $RA,$L,$RC", []>; //Extract quadword high
-//def EXTQ     : OForm< 0x12, 0x36, "EXTQ $RA,$RB,$RC", []>; //Extract quadword low
-//def EXTQi    : OFormL<0x12, 0x36, "EXTQ $RA,$L,$RC", []>; //Extract quadword low
-//def EXTWH    : OForm< 0x12, 0x5A, "EXTWH $RA,$RB,$RC", []>; //Extract word high
-//def EXTWHi   : OFormL<0x12, 0x5A, "EXTWH $RA,$L,$RC", []>; //Extract word high
-//def EXTWLi   : OFormL<0x12, 0x16, "EXTWL $RA,$L,$RC", []>; //Extract word low
-
-//def INSBL    : OForm< 0x12, 0x0B, "INSBL $RA,$RB,$RC", []>; //Insert byte low
-//def INSBLi   : OFormL<0x12, 0x0B, "INSBL $RA,$L,$RC", []>; //Insert byte low
-//def INSLH    : OForm< 0x12, 0x67, "INSLH $RA,$RB,$RC", []>; //Insert longword high
-//def INSLHi   : OFormL<0x12, 0x67, "INSLH $RA,$L,$RC", []>; //Insert longword high
-//def INSLL    : OForm< 0x12, 0x2B, "INSLL $RA,$RB,$RC", []>; //Insert longword low
-//def INSLLi   : OFormL<0x12, 0x2B, "INSLL $RA,$L,$RC", []>; //Insert longword low
-//def INSQH    : OForm< 0x12, 0x77, "INSQH $RA,$RB,$RC", []>; //Insert quadword high
-//def INSQHi   : OFormL<0x12, 0x77, "INSQH $RA,$L,$RC", []>; //Insert quadword high
-//def INSQL    : OForm< 0x12, 0x3B, "INSQL $RA,$RB,$RC", []>; //Insert quadword low
-//def INSQLi   : OFormL<0x12, 0x3B, "INSQL $RA,$L,$RC", []>; //Insert quadword low
-//def INSWH    : OForm< 0x12, 0x57, "INSWH $RA,$RB,$RC", []>; //Insert word high
-//def INSWHi   : OFormL<0x12, 0x57, "INSWH $RA,$L,$RC", []>; //Insert word high
-//def INSWL    : OForm< 0x12, 0x1B, "INSWL $RA,$RB,$RC", []>; //Insert word low
-//def INSWLi   : OFormL<0x12, 0x1B, "INSWL $RA,$L,$RC", []>; //Insert word low
-
-//def MSKBL    : OForm< 0x12, 0x02, "MSKBL $RA,$RB,$RC", []>; //Mask byte low
-//def MSKBLi   : OFormL<0x12, 0x02, "MSKBL $RA,$L,$RC", []>; //Mask byte low
-//def MSKLH    : OForm< 0x12, 0x62, "MSKLH $RA,$RB,$RC", []>; //Mask longword high
-//def MSKLHi   : OFormL<0x12, 0x62, "MSKLH $RA,$L,$RC", []>; //Mask longword high
-//def MSKLL    : OForm< 0x12, 0x22, "MSKLL $RA,$RB,$RC", []>; //Mask longword low
-//def MSKLLi   : OFormL<0x12, 0x22, "MSKLL $RA,$L,$RC", []>; //Mask longword low
-//def MSKQH    : OForm< 0x12, 0x72, "MSKQH $RA,$RB,$RC", []>; //Mask quadword high
-//def MSKQHi   : OFormL<0x12, 0x72, "MSKQH $RA,$L,$RC", []>; //Mask quadword high
-//def MSKQL    : OForm< 0x12, 0x32, "MSKQL $RA,$RB,$RC", []>; //Mask quadword low
-//def MSKQLi   : OFormL<0x12, 0x32, "MSKQL $RA,$L,$RC", []>; //Mask quadword low
-//def MSKWH    : OForm< 0x12, 0x52, "MSKWH $RA,$RB,$RC", []>; //Mask word high
-//def MSKWHi   : OFormL<0x12, 0x52, "MSKWH $RA,$L,$RC", []>; //Mask word high
-//def MSKWL    : OForm< 0x12, 0x12, "MSKWL $RA,$RB,$RC", []>; //Mask word low
-//def MSKWLi   : OFormL<0x12, 0x12, "MSKWL $RA,$L,$RC", []>; //Mask word low
-                      
+def ZAPr     : OForm< 0x12, 0x30, "zap $RA,$RB,$RC", [], s_ishf>;
+def ZAPi     : OFormL<0x12, 0x30, "zap $RA,$L,$RC", [], s_ishf>;
+def ZAPNOTr  : OForm< 0x12, 0x31, "zapnot $RA,$RB,$RC", [], s_ishf>;
 def ZAPNOTi  : OFormL<0x12, 0x31, "zapnot $RA,$L,$RC", [], s_ishf>;
 
 // Define the pattern that produces ZAPNOTi.
@@ -400,28 +515,28 @@ def : Pat<(zappat:$imm GPRC:$RA),
 //Comparison, int
 // cmpbge performs 8 parallel byte comparisons (writing bits 0..7), so it must
 // not be matched to a single-byte boolean setuge.
-def CMPBGE  : OForm< 0x10, 0x0F, "cmpbge $RA,$RB,$RC", [], s_ilog>;
-def CMPBGEi : OFormL<0x10, 0x0F, "cmpbge $RA,$L,$RC", [], s_ilog>;
-def CMPEQ   : OForm< 0x10, 0x2D, "cmpeq $RA,$RB,$RC", 
-                     [(set GPRC:$RC, (seteq GPRC:$RA, GPRC:$RB))], s_iadd>;
-def CMPEQi  : OFormL<0x10, 0x2D, "cmpeq $RA,$L,$RC", 
-                     [(set GPRC:$RC, (seteq GPRC:$RA, immUExt8:$L))], s_iadd>;
-def CMPLE   : OForm< 0x10, 0x6D, "cmple $RA,$RB,$RC", 
-                     [(set GPRC:$RC, (setle GPRC:$RA, GPRC:$RB))], s_iadd>;
+def CMPBGE  : OForm< 0x10, 0x0F, "cmpbge $RA,$RB,$RC", [], s_icomp>;
+def CMPBGEi : OFormL<0x10, 0x0F, "cmpbge $RA,$L,$RC", [], s_icomp>;
+def CMPEQ   : OForm< 0x10, 0x2D, "cmpeq $RA,$RB,$RC",
+                     [(set GPRC:$RC, (seteq GPRC:$RA, GPRC:$RB))], s_icomp>;
+def CMPEQi  : OFormL<0x10, 0x2D, "cmpeq $RA,$L,$RC",
+                     [(set GPRC:$RC, (seteq GPRC:$RA, immUExt8:$L))], s_icomp>;
+def CMPLE   : OForm< 0x10, 0x6D, "cmple $RA,$RB,$RC",
+                     [(set GPRC:$RC, (setle GPRC:$RA, GPRC:$RB))], s_icomp>;
 def CMPLEi  : OFormL<0x10, 0x6D, "cmple $RA,$L,$RC",
-                     [(set GPRC:$RC, (setle GPRC:$RA, immUExt8:$L))], s_iadd>;
+                     [(set GPRC:$RC, (setle GPRC:$RA, immUExt8:$L))], s_icomp>;
 def CMPLT   : OForm< 0x10, 0x4D, "cmplt $RA,$RB,$RC",
-                     [(set GPRC:$RC, (setlt GPRC:$RA, GPRC:$RB))], s_iadd>;
+                     [(set GPRC:$RC, (setlt GPRC:$RA, GPRC:$RB))], s_icomp>;
 def CMPLTi  : OFormL<0x10, 0x4D, "cmplt $RA,$L,$RC",
-                     [(set GPRC:$RC, (setlt GPRC:$RA, immUExt8:$L))], s_iadd>;
+                     [(set GPRC:$RC, (setlt GPRC:$RA, immUExt8:$L))], s_icomp>;
 def CMPULE  : OForm< 0x10, 0x3D, "cmpule $RA,$RB,$RC",
-                     [(set GPRC:$RC, (setule GPRC:$RA, GPRC:$RB))], s_iadd>;
+                     [(set GPRC:$RC, (setule GPRC:$RA, GPRC:$RB))], s_icomp>;
 def CMPULEi : OFormL<0x10, 0x3D, "cmpule $RA,$L,$RC",
-                     [(set GPRC:$RC, (setule GPRC:$RA, immUExt8:$L))], s_iadd>;
+                     [(set GPRC:$RC, (setule GPRC:$RA, immUExt8:$L))], s_icomp>;
 def CMPULT  : OForm< 0x10, 0x1D, "cmpult $RA,$RB,$RC",
-                     [(set GPRC:$RC, (setult GPRC:$RA, GPRC:$RB))], s_iadd>;
-def CMPULTi : OFormL<0x10, 0x1D, "cmpult $RA,$L,$RC", 
-                      [(set GPRC:$RC, (setult GPRC:$RA, immUExt8:$L))], s_iadd>;
+                     [(set GPRC:$RC, (setult GPRC:$RA, GPRC:$RB))], s_icomp>;
+def CMPULTi : OFormL<0x10, 0x1D, "cmpult $RA,$L,$RC",
+                     [(set GPRC:$RC, (setult GPRC:$RA, immUExt8:$L))], s_icomp>;
 
 //Patterns for unsupported int comparisons
 def : Pat<(setueq GPRC:$X, GPRC:$Y), (CMPEQ GPRC:$X, GPRC:$Y)>;
@@ -531,13 +646,18 @@ def JSR_COROUTINE : MbrForm< 0x1A, 0x03, (ins GPRC:$RD, GPRC:$RS, s14imm:$DISP),
 let OutOperandList = (outs GPRC:$RA), InOperandList = (ins s64imm:$DISP, GPRC:$RB) in {
 def LDQ   : MForm<0x29, 1, "ldq $RA,$DISP($RB)",
                  [(set GPRC:$RA, (load (add GPRC:$RB, immSExt16:$DISP)))], s_ild>;
-def LDQ_U : MForm<0x0B, 1, "ldq_u $RA,$DISP($RB)", [], s_ild>;
+let mayLoad = 1 in
+def LDQ_U : MForm<0x0B, 1, "ldq_u $RA,$DISP($RB)",
+                 [(set GPRC:$RA, (Alpha_ldq_u (add GPRC:$RB, immSExt16:$DISP)))], s_ild>;
 def LDQr  : MForm<0x29, 1, "ldq $RA,$DISP($RB)\t\t!gprellow",
                  [(set GPRC:$RA, (load (Alpha_gprello tglobaladdr:$DISP, GPRC:$RB)))], s_ild>;
+def LDQq1 : MForm<0x29, 1, "ldq $RA,$DISP($RB)\t\t!refq1",
+                 [(set GPRC:$RA, (load (Alpha_refq1 tglobaladdr:$DISP, GPRC:$RB)))], s_ild>;
 def LDL   : MForm<0x28, 1, "ldl $RA,$DISP($RB)",
                  [(set GPRC:$RA, (sextloadi32 (add GPRC:$RB, immSExt16:$DISP)))], s_ild>;
 def LDLr  : MForm<0x28, 1, "ldl $RA,$DISP($RB)\t\t!gprellow",
                  [(set GPRC:$RA, (sextloadi32 (Alpha_gprello tglobaladdr:$DISP, GPRC:$RB)))], s_ild>;
+let Predicates = [HasBWX] in {
 def LDBU  : MForm<0x0A, 1, "ldbu $RA,$DISP($RB)",
                  [(set GPRC:$RA, (zextloadi8 (add GPRC:$RB, immSExt16:$DISP)))], s_ild>;
 def LDBUr : MForm<0x0A, 1, "ldbu $RA,$DISP($RB)\t\t!gprellow",
@@ -547,9 +667,11 @@ def LDWU  : MForm<0x0C, 1, "ldwu $RA,$DISP($RB)",
 def LDWUr : MForm<0x0C, 1, "ldwu $RA,$DISP($RB)\t\t!gprellow",
                  [(set GPRC:$RA, (zextloadi16 (Alpha_gprello tglobaladdr:$DISP, GPRC:$RB)))], s_ild>;
 }
+}
 
 
 let OutOperandList = (outs), InOperandList = (ins GPRC:$RA, s64imm:$DISP, GPRC:$RB) in {
+let Predicates = [HasBWX] in {
 def STB   : MForm<0x0E, 0, "stb $RA,$DISP($RB)",
                  [(truncstorei8 GPRC:$RA, (add GPRC:$RB, immSExt16:$DISP))], s_ist>;
 def STBr  : MForm<0x0E, 0, "stb $RA,$DISP($RB)\t\t!gprellow",
@@ -558,6 +680,7 @@ def STW   : MForm<0x0D, 0, "stw $RA,$DISP($RB)",
                  [(truncstorei16 GPRC:$RA, (add GPRC:$RB, immSExt16:$DISP))], s_ist>;
 def STWr  : MForm<0x0D, 0, "stw $RA,$DISP($RB)\t\t!gprellow",
                  [(truncstorei16 GPRC:$RA, (Alpha_gprello tglobaladdr:$DISP, GPRC:$RB))], s_ist>;
+}
 def STL   : MForm<0x2C, 0, "stl $RA,$DISP($RB)",
                  [(truncstorei32 GPRC:$RA, (add GPRC:$RB, immSExt16:$DISP))], s_ist>;
 def STLr  : MForm<0x2C, 0, "stl $RA,$DISP($RB)\t\t!gprellow",
@@ -566,7 +689,14 @@ def STQ   : MForm<0x2D, 0, "stq $RA,$DISP($RB)",
                  [(store GPRC:$RA, (add GPRC:$RB, immSExt16:$DISP))], s_ist>;
 def STQr  : MForm<0x2D, 0, "stq $RA,$DISP($RB)\t\t!gprellow",
                  [(store GPRC:$RA, (Alpha_gprello tglobaladdr:$DISP, GPRC:$RB))], s_ist>;
+let mayStore = 1 in
+def STQ_U : MForm<0x0F, 0, "stq_u $RA,$DISP($RB)",
+                 [(Alpha_stq_u GPRC:$RA, (add GPRC:$RB, immSExt16:$DISP))], s_ist>;
 }
+
+// Non-BWX 0-displacement unaligned quadword load/store patterns.
+def : Pat<(Alpha_ldq_u GPRC:$RB), (LDQ_U 0, GPRC:$RB)>;
+def : Pat<(Alpha_stq_u GPRC:$RA, GPRC:$RB), (STQ_U GPRC:$RA, 0, GPRC:$RB)>;
 
 //Load address
 let OutOperandList = (outs GPRC:$RA), InOperandList = (ins s64imm:$DISP, GPRC:$RB) in {
@@ -578,6 +708,18 @@ def LDAH  : MForm<0x09, 0, "ldah $RA,$DISP($RB)",
                  [], s_lda>;  //Load address high
 def LDAHr : MForm<0x09, 0, "ldah $RA,$DISP($RB)\t\t!gprelhigh",
                  [(set GPRC:$RA, (Alpha_gprelhi tglobaladdr:$DISP, GPRC:$RB))], s_lda>;  //Load address high
+// Alpha64 COFF 48-bit address relocations (REFQ3 -> sll 32 -> REFQ2 -> REFQ1).
+def LDAq3  : MForm<0x08, 0, "lda $RA,$DISP($RB)\t\t!refq3",
+                  [(set GPRC:$RA, (Alpha_refq3 tglobaladdr:$DISP, GPRC:$RB))], s_lda>;
+def LDAHq2 : MForm<0x09, 0, "ldah $RA,$DISP($RB)\t\t!refq2",
+                  [(set GPRC:$RA, (Alpha_refq2 tglobaladdr:$DISP, GPRC:$RB))], s_lda>;
+def LDAq1  : MForm<0x08, 0, "lda $RA,$DISP($RB)\t\t!refq1",
+                  [(set GPRC:$RA, (Alpha_refq1 tglobaladdr:$DISP, GPRC:$RB))], s_lda>;
+// Windows COFF section-relative TLS relocations (SECRELHI / SECRELLO).
+def LDAHsr : MForm<0x09, 0, "ldah $RA,$DISP($RB)\t\t!secrelhi",
+                  [(set GPRC:$RA, (Alpha_secrelhi tglobaltlsaddr:$DISP, GPRC:$RB))], s_lda>;
+def LDAsr  : MForm<0x08, 0, "lda $RA,$DISP($RB)\t\t!secrello",
+                  [(set GPRC:$RA, (Alpha_secrello tglobaltlsaddr:$DISP, GPRC:$RB))], s_lda>;
 def LDAt  : MForm<0x08, 0, "lda $RA,$DISP($RB)\t\t!tprello",
                  [(set GPRC:$RA, (Alpha_tprello tglobaltlsaddr:$DISP,
                                   GPRC:$RB))], s_lda>;
@@ -618,9 +760,9 @@ def : Pat<(i64 (load (Alpha_gprello tconstpool:$DISP, GPRC:$RB))),
 def : Pat<(i64 (sextloadi32 (Alpha_gprello tconstpool:$DISP, GPRC:$RB))),
           (LDLr tconstpool:$DISP, GPRC:$RB)>;
 def : Pat<(i64 (zextloadi8 (Alpha_gprello tconstpool:$DISP, GPRC:$RB))),
-          (LDBUr tconstpool:$DISP, GPRC:$RB)>;
+          (LDBUr tconstpool:$DISP, GPRC:$RB)>, Requires<[HasBWX]>;
 def : Pat<(i64 (zextloadi16 (Alpha_gprello tconstpool:$DISP, GPRC:$RB))),
-          (LDWUr tconstpool:$DISP, GPRC:$RB)>;
+          (LDWUr tconstpool:$DISP, GPRC:$RB)>, Requires<[HasBWX]>;
 def : Pat<(i64 (Alpha_gprello tconstpool:$DISP, GPRC:$RB)),
           (LDAr tconstpool:$DISP, GPRC:$RB)>;
 def : Pat<(i64 (Alpha_gprelhi tconstpool:$DISP, GPRC:$RB)),
@@ -634,6 +776,28 @@ def : Pat<(f32 (load (Alpha_gprello tconstpool:$DISP, GPRC:$RB))),
 def : Pat<(f64 (load (Alpha_gprello tconstpool:$DISP, GPRC:$RB))),
           (LDTr tconstpool:$DISP, GPRC:$RB)>;
 
+// Alpha64 REFQ3/REFQ2/REFQ1 rels for constpool, externalsym, and jumptable.
+def : Pat<(i64 (Alpha_refq3 tconstpool:$DISP, GPRC:$RB)),
+          (LDAq3 tconstpool:$DISP, GPRC:$RB)>;
+def : Pat<(i64 (Alpha_refq2 tconstpool:$DISP, GPRC:$RB)),
+          (LDAHq2 tconstpool:$DISP, GPRC:$RB)>;
+def : Pat<(i64 (Alpha_refq1 tconstpool:$DISP, GPRC:$RB)),
+          (LDAq1 tconstpool:$DISP, GPRC:$RB)>;
+def : Pat<(i64 (load (Alpha_refq1 tconstpool:$DISP, GPRC:$RB))),
+          (LDQq1 tconstpool:$DISP, GPRC:$RB)>;
+def : Pat<(i64 (Alpha_refq3 texternalsym:$DISP, GPRC:$RB)),
+          (LDAq3 texternalsym:$DISP, GPRC:$RB)>;
+def : Pat<(i64 (Alpha_refq2 texternalsym:$DISP, GPRC:$RB)),
+          (LDAHq2 texternalsym:$DISP, GPRC:$RB)>;
+def : Pat<(i64 (Alpha_refq1 texternalsym:$DISP, GPRC:$RB)),
+          (LDAq1 texternalsym:$DISP, GPRC:$RB)>;
+def : Pat<(i64 (Alpha_refq3 tjumptable:$DISP, GPRC:$RB)),
+          (LDAq3 tjumptable:$DISP, GPRC:$RB)>;
+def : Pat<(i64 (Alpha_refq2 tjumptable:$DISP, GPRC:$RB)),
+          (LDAHq2 tjumptable:$DISP, GPRC:$RB)>;
+def : Pat<(i64 (Alpha_refq1 tjumptable:$DISP, GPRC:$RB)),
+          (LDAq1 tjumptable:$DISP, GPRC:$RB)>;
+
 //jumptable rels
 def : Pat<(i64 (Alpha_gprelhi tjumptable:$DISP, GPRC:$RB)),
           (LDAHr tjumptable:$DISP, GPRC:$RB)>;
@@ -643,9 +807,9 @@ def : Pat<(i64 (Alpha_gprello tjumptable:$DISP, GPRC:$RB)),
 
 //misc ext patterns
 def : Pat<(i64 (extloadi8 (add GPRC:$RB, immSExt16:$DISP))),
-          (LDBU   immSExt16:$DISP, GPRC:$RB)>;
+          (LDBU   immSExt16:$DISP, GPRC:$RB)>, Requires<[HasBWX]>;
 def : Pat<(i64 (extloadi16 (add GPRC:$RB, immSExt16:$DISP))),
-          (LDWU  immSExt16:$DISP, GPRC:$RB)>;
+          (LDWU  immSExt16:$DISP, GPRC:$RB)>, Requires<[HasBWX]>;
 def : Pat<(i64 (extloadi32 (add GPRC:$RB, immSExt16:$DISP))),
           (LDL   immSExt16:$DISP, GPRC:$RB)>;
 
@@ -659,13 +823,13 @@ def : Pat<(f32 (load GPRC:$addr)),
 def : Pat<(i64 (sextloadi32 GPRC:$addr)),
           (LDL  0, GPRC:$addr)>;
 def : Pat<(i64 (zextloadi16 GPRC:$addr)),
-          (LDWU 0, GPRC:$addr)>;
+          (LDWU 0, GPRC:$addr)>, Requires<[HasBWX]>;
 def : Pat<(i64 (zextloadi8 GPRC:$addr)),
-          (LDBU 0, GPRC:$addr)>;
+          (LDBU 0, GPRC:$addr)>, Requires<[HasBWX]>;
 def : Pat<(i64 (extloadi8 GPRC:$addr)),
-          (LDBU 0, GPRC:$addr)>;
+          (LDBU 0, GPRC:$addr)>, Requires<[HasBWX]>;
 def : Pat<(i64 (extloadi16 GPRC:$addr)),
-          (LDWU 0, GPRC:$addr)>;
+          (LDWU 0, GPRC:$addr)>, Requires<[HasBWX]>;
 def : Pat<(i64 (extloadi32 GPRC:$addr)),
           (LDL  0, GPRC:$addr)>;
 
@@ -678,9 +842,9 @@ def : Pat<(store F4RC:$DATA, GPRC:$addr),
 def : Pat<(truncstorei32 GPRC:$DATA, GPRC:$addr),
           (STL  GPRC:$DATA, 0, GPRC:$addr)>;
 def : Pat<(truncstorei16 GPRC:$DATA, GPRC:$addr),
-          (STW GPRC:$DATA, 0, GPRC:$addr)>;
+          (STW GPRC:$DATA, 0, GPRC:$addr)>, Requires<[HasBWX]>;
 def : Pat<(truncstorei8 GPRC:$DATA, GPRC:$addr),
-          (STB GPRC:$DATA, 0, GPRC:$addr)>;
+          (STB GPRC:$DATA, 0, GPRC:$addr)>, Requires<[HasBWX]>;
 
 
 //load address, rellocated gpdist form
@@ -716,13 +880,50 @@ def LDL_L : MForm<0x2A, 1, "ldl_l $RA,$DISP($RB)", [], s_ild>;
 }
 
 def RPCC : MfcForm<0x18, 0xC000, "rpcc $RA", s_rpcc>; //Read process cycle counter
+def AMASK : OForm2<0x11, 0x61, "amask $RB,$RC", [], s_imisc>;
+def IMPLVER : InstAlpha<0x11, "implver $RC", s_imisc> {
+  let OutOperandList = (outs GPRC:$RC);
+  let InOperandList = (ins);
+  bits<5> Rc;
+  let Inst{25-21} = 31;
+  let Inst{20-13} = 1;
+  let Inst{12} = 1;
+  let Inst{11-5} = 0x6C;
+  let Inst{4-0} = Rc;
+}
 def CALL_PAL : PALForm<0x00, (ins u64imm:$FUNCTION), "call_pal $FUNCTION", s_imisc>;
-let isCodeGenOnly = 1 in
-def RDUNIQUE : PseudoInstAlpha<(outs R0RC:$RA), (ins), "call_pal 0x9e",
-                               [(set R0RC:$RA, (Alpha_rdunique))], s_imisc>;
+let isCodeGenOnly = 1, OutOperandList = (outs R0RC:$RA), InOperandList = (ins) in {
+  def RDUNIQUE : InstAlpha<0x00, "call_pal 0x9e", s_imisc> {
+    let Pattern = [(set R0RC:$RA, (Alpha_rdunique))];
+    let Inst{25-0} = 0x9e;
+  }
+  def RDTEB : InstAlpha<0x00, "call_pal 0xab", s_imisc> {
+    let Pattern = [(set R0RC:$RA, (Alpha_rdteb))];
+    let Inst{25-0} = 0xab;
+  }
+}
 let hasSideEffects = 1 in {
-def MB  : MfcPForm<0x18, 0x4000, "mb",  s_imisc>; //memory barrier
-def WMB : MfcPForm<0x18, 0x4400, "wmb", s_imisc>; //write memory barrier
+def TRAPB : MfcPForm<0x18, 0x0000, "trapb", s_nop>;     //Trap barrier
+def EXCB  : MfcPForm<0x18, 0x0400, "excb",  s_nop>;     //Exception barrier
+def MB    : MfcPForm<0x18, 0x4000, "mb",    s_barrier>; //Memory barrier
+def WMB   : MfcPForm<0x18, 0x4400, "wmb",   s_barrier>; //Write memory barrier
+}
+
+// Hardware cache prefetch & write-hint instructions (Alpha ARM 4.2 / 4.11).
+let OutOperandList = (outs), InOperandList = (ins s64imm:$DISP, GPRC:$RB),
+    Ra = 31, mayLoad = 1 in {
+  def PREFETCH     : MForm<0x28, 0, "ldl $$31,$DISP($RB)",  [], s_ild>;
+  def PREFETCH_EN  : MForm<0x29, 0, "ldq $$31,$DISP($RB)",  [], s_ild>;
+  def PREFETCH_M   : MForm<0x22, 0, "lds $$f31,$DISP($RB)", [], s_fld>;
+  def PREFETCH_MEN : MForm<0x23, 0, "ldt $$f31,$DISP($RB)", [], s_fld>;
+}
+let OutOperandList = (outs), InOperandList = (ins GPRC:$RB),
+    Ra = 31, hasSideEffects = 1 in {
+  let disp = 0x8000 in def FETCH   : MForm<0x18, 0, "fetch 0($RB)",   [], s_ist>;
+  let disp = 0xA000 in def FETCH_M : MForm<0x18, 0, "fetch_m 0($RB)", [], s_ist>;
+  let disp = 0xE800 in def ECB     : MForm<0x18, 0, "ecb ($RB)",      [], s_ist>;
+  let disp = 0xF800 in def WH64    : MForm<0x18, 0, "wh64 ($RB)",     [], s_ist>;
+  let disp = 0xFC00 in def WH64EN  : MForm<0x18, 0, "wh64en ($RB)",   [], s_ist>;
 }
 
 def : Pat<(atomic_fence (timm), (timm)), (MB)>;
@@ -747,10 +948,10 @@ def MULS  : FPForm<0x16, 0x582, "muls/su $RA,$RB,$RC",
                    [(set F4RC:$RC, (fmul F4RC:$RA, F4RC:$RB))], s_fmul>;
 
 def CPYSS  : FPForm<0x17, 0x020, "cpys $RA,$RB,$RC",
-                   [(set F4RC:$RC, (fcopysign F4RC:$RB, F4RC:$RA))], s_fadd>;
-def CPYSES : FPForm<0x17, 0x022, "cpyse $RA,$RB,$RC",[], s_fadd>; //Copy sign and exponent
+                   [(set F4RC:$RC, (fcopysign F4RC:$RB, F4RC:$RA))], s_fcpys>;
+def CPYSES : FPForm<0x17, 0x022, "cpyse $RA,$RB,$RC",[], s_fcpys>; //Copy sign and exponent
 def CPYSNS : FPForm<0x17, 0x021, "cpysn $RA,$RB,$RC",
-                   [(set F4RC:$RC, (fneg (fcopysign F4RC:$RB, F4RC:$RA)))], s_fadd>;
+                   [(set F4RC:$RC, (fneg (fcopysign F4RC:$RB, F4RC:$RA)))], s_fcpys>;
 }
 
 //Doubles
@@ -771,34 +972,40 @@ def MULT  : FPForm<0x16, 0x5A2, "mult/su $RA,$RB,$RC",
                    [(set F8RC:$RC, (fmul F8RC:$RA, F8RC:$RB))], s_fmul>;
 
 def CPYST  : FPForm<0x17, 0x020, "cpys $RA,$RB,$RC",
-                   [(set F8RC:$RC, (fcopysign F8RC:$RB, F8RC:$RA))], s_fadd>;
-def CPYSET : FPForm<0x17, 0x022, "cpyse $RA,$RB,$RC",[], s_fadd>; //Copy sign and exponent
+                   [(set F8RC:$RC, (fcopysign F8RC:$RB, F8RC:$RA))], s_fcpys>;
+def CPYSET : FPForm<0x17, 0x022, "cpyse $RA,$RB,$RC",[], s_fcpys>; //Copy sign and exponent
 def CPYSNT : FPForm<0x17, 0x021, "cpysn $RA,$RB,$RC",
-                   [(set F8RC:$RC, (fneg (fcopysign F8RC:$RB, F8RC:$RA)))], s_fadd>;
+                   [(set F8RC:$RC, (fneg (fcopysign F8RC:$RB, F8RC:$RA)))], s_fcpys>;
 
 def CMPTEQ : FPForm<0x16, 0x5A5, "cmpteq/su $RA,$RB,$RC", [], s_fadd>;
-//                    [(set F8RC:$RC, (seteq F8RC:$RA, F8RC:$RB))]>;
 def CMPTLE : FPForm<0x16, 0x5A7, "cmptle/su $RA,$RB,$RC", [], s_fadd>;
-//                    [(set F8RC:$RC, (setle F8RC:$RA, F8RC:$RB))]>;
 def CMPTLT : FPForm<0x16, 0x5A6, "cmptlt/su $RA,$RB,$RC", [], s_fadd>;
-//                    [(set F8RC:$RC, (setlt F8RC:$RA, F8RC:$RB))]>;
 def CMPTUN : FPForm<0x16, 0x5A4, "cmptun/su $RA,$RB,$RC", [], s_fadd>;
-//                    [(set F8RC:$RC, (setuo F8RC:$RA, F8RC:$RB))]>;
+}
+
+// Single-precision (S_floating) registers hold canonical T_floating values on
+// Alpha (Alpha ARM 4.10), so cmpt*/su compares F4RC directly without cvtst/s.
+let OutOperandList = (outs F8RC:$RC), InOperandList = (ins F4RC:$RA, F4RC:$RB),
+    isCodeGenOnly = 1 in {
+def CMPTEQs : FPForm<0x16, 0x5A5, "cmpteq/su $RA,$RB,$RC", [], s_fadd>;
+def CMPTLEs : FPForm<0x16, 0x5A7, "cmptle/su $RA,$RB,$RC", [], s_fadd>;
+def CMPTLTs : FPForm<0x16, 0x5A6, "cmptlt/su $RA,$RB,$RC", [], s_fadd>;
+def CMPTUNs : FPForm<0x16, 0x5A4, "cmptun/su $RA,$RB,$RC", [], s_fadd>;
 }
 
 //More CPYS forms:
 let OutOperandList = (outs F8RC:$RC), InOperandList = (ins F4RC:$RA, F8RC:$RB) in {
 def CPYSTs  : FPForm<0x17, 0x020, "cpys $RA,$RB,$RC",
-                   [(set F8RC:$RC, (fcopysign F8RC:$RB, F4RC:$RA))], s_fadd>;
+                   [(set F8RC:$RC, (fcopysign F8RC:$RB, F4RC:$RA))], s_fcpys>;
 def CPYSNTs : FPForm<0x17, 0x021, "cpysn $RA,$RB,$RC",
-                   [(set F8RC:$RC, (fneg (fcopysign F8RC:$RB, F4RC:$RA)))], s_fadd>;
+                   [(set F8RC:$RC, (fneg (fcopysign F8RC:$RB, F4RC:$RA)))], s_fcpys>;
 }
 let OutOperandList = (outs F4RC:$RC), InOperandList = (ins F8RC:$RA, F4RC:$RB) in {
 def CPYSSt  : FPForm<0x17, 0x020, "cpys $RA,$RB,$RC",
-                   [(set F4RC:$RC, (fcopysign F4RC:$RB, F8RC:$RA))], s_fadd>;
-def CPYSESt : FPForm<0x17, 0x022, "cpyse $RA,$RB,$RC",[], s_fadd>; //Copy sign and exponent
+                   [(set F4RC:$RC, (fcopysign F4RC:$RB, F8RC:$RA))], s_fcpys>;
+def CPYSESt : FPForm<0x17, 0x022, "cpyse $RA,$RB,$RC",[], s_fcpys>; //Copy sign and exponent
 def CPYSNSt : FPForm<0x17, 0x021, "cpysn $RA,$RB,$RC",
-                   [(set F4RC:$RC, (fneg (fcopysign F4RC:$RB, F8RC:$RA)))], s_fadd>;
+                   [(set F4RC:$RC, (fneg (fcopysign F4RC:$RB, F8RC:$RA)))], s_fcpys>;
 }
 
 //conditional moves, floats
@@ -839,145 +1046,213 @@ def FCMOVNET : FPForm<0x17, 0x02B, "fcmovne $RCOND,$RTRUE,$RDEST", [], s_fcmov>;
 //misc FP selects (IEEE-754 NaN-safe)
 //Select double
 
-def : Pat<(select (seteq F8RC:$RA, F8RC:$RB), F8RC:$st, F8RC:$sf),
+def : Pat<(select (i64 (seteq F8RC:$RA, F8RC:$RB)), F8RC:$st, F8RC:$sf),
       (FCMOVNET F8RC:$sf, F8RC:$st, (CMPTEQ F8RC:$RA, F8RC:$RB))>;
-def : Pat<(select (setoeq F8RC:$RA, F8RC:$RB), F8RC:$st, F8RC:$sf),
+def : Pat<(select (i64 (setoeq F8RC:$RA, F8RC:$RB)), F8RC:$st, F8RC:$sf),
       (FCMOVNET F8RC:$sf, F8RC:$st, (CMPTEQ F8RC:$RA, F8RC:$RB))>;
-def : Pat<(select (setueq F8RC:$RA, F8RC:$RB), F8RC:$st, F8RC:$sf),
+def : Pat<(select (i64 (setueq F8RC:$RA, F8RC:$RB)), F8RC:$st, F8RC:$sf),
       (FCMOVNET F8RC:$sf, F8RC:$st, (ADDT (CMPTEQ F8RC:$RA, F8RC:$RB),
                                           (CMPTUN F8RC:$RA, F8RC:$RB)))>;
 
-def : Pat<(select (setne F8RC:$RA, F8RC:$RB), F8RC:$st, F8RC:$sf),
+def : Pat<(select (i64 (setne F8RC:$RA, F8RC:$RB)), F8RC:$st, F8RC:$sf),
       (FCMOVEQT F8RC:$sf, F8RC:$st, (CMPTEQ F8RC:$RA, F8RC:$RB))>;
-def : Pat<(select (setone F8RC:$RA, F8RC:$RB), F8RC:$st, F8RC:$sf),
+def : Pat<(select (i64 (setone F8RC:$RA, F8RC:$RB)), F8RC:$st, F8RC:$sf),
       (FCMOVNET F8RC:$sf, F8RC:$st, (ADDT (CMPTLT F8RC:$RA, F8RC:$RB),
                                           (CMPTLT F8RC:$RB, F8RC:$RA)))>;
-def : Pat<(select (setune F8RC:$RA, F8RC:$RB), F8RC:$st, F8RC:$sf),
+def : Pat<(select (i64 (setune F8RC:$RA, F8RC:$RB)), F8RC:$st, F8RC:$sf),
       (FCMOVEQT F8RC:$sf, F8RC:$st, (CMPTEQ F8RC:$RA, F8RC:$RB))>;
 
-def : Pat<(select (setgt F8RC:$RA, F8RC:$RB), F8RC:$st, F8RC:$sf),
+def : Pat<(select (i64 (setgt F8RC:$RA, F8RC:$RB)), F8RC:$st, F8RC:$sf),
       (FCMOVNET F8RC:$sf, F8RC:$st, (CMPTLT F8RC:$RB, F8RC:$RA))>;
-def : Pat<(select (setogt F8RC:$RA, F8RC:$RB), F8RC:$st, F8RC:$sf),
+def : Pat<(select (i64 (setogt F8RC:$RA, F8RC:$RB)), F8RC:$st, F8RC:$sf),
       (FCMOVNET F8RC:$sf, F8RC:$st, (CMPTLT F8RC:$RB, F8RC:$RA))>;
-def : Pat<(select (setugt F8RC:$RA, F8RC:$RB), F8RC:$st, F8RC:$sf),
+def : Pat<(select (i64 (setugt F8RC:$RA, F8RC:$RB)), F8RC:$st, F8RC:$sf),
       (FCMOVEQT F8RC:$sf, F8RC:$st, (CMPTLE F8RC:$RA, F8RC:$RB))>;
 
-def : Pat<(select (setge F8RC:$RA, F8RC:$RB), F8RC:$st, F8RC:$sf),
+def : Pat<(select (i64 (setge F8RC:$RA, F8RC:$RB)), F8RC:$st, F8RC:$sf),
       (FCMOVNET F8RC:$sf, F8RC:$st, (CMPTLE F8RC:$RB, F8RC:$RA))>;
-def : Pat<(select (setoge F8RC:$RA, F8RC:$RB), F8RC:$st, F8RC:$sf),
+def : Pat<(select (i64 (setoge F8RC:$RA, F8RC:$RB)), F8RC:$st, F8RC:$sf),
       (FCMOVNET F8RC:$sf, F8RC:$st, (CMPTLE F8RC:$RB, F8RC:$RA))>;
-def : Pat<(select (setuge F8RC:$RA, F8RC:$RB), F8RC:$st, F8RC:$sf),
+def : Pat<(select (i64 (setuge F8RC:$RA, F8RC:$RB)), F8RC:$st, F8RC:$sf),
       (FCMOVEQT F8RC:$sf, F8RC:$st, (CMPTLT F8RC:$RA, F8RC:$RB))>;
 
-def : Pat<(select (setlt F8RC:$RA, F8RC:$RB), F8RC:$st, F8RC:$sf),
+def : Pat<(select (i64 (setlt F8RC:$RA, F8RC:$RB)), F8RC:$st, F8RC:$sf),
       (FCMOVNET F8RC:$sf, F8RC:$st, (CMPTLT F8RC:$RA, F8RC:$RB))>;
-def : Pat<(select (setolt F8RC:$RA, F8RC:$RB), F8RC:$st, F8RC:$sf),
+def : Pat<(select (i64 (setolt F8RC:$RA, F8RC:$RB)), F8RC:$st, F8RC:$sf),
       (FCMOVNET F8RC:$sf, F8RC:$st, (CMPTLT F8RC:$RA, F8RC:$RB))>;
-def : Pat<(select (setult F8RC:$RA, F8RC:$RB), F8RC:$st, F8RC:$sf),
+def : Pat<(select (i64 (setult F8RC:$RA, F8RC:$RB)), F8RC:$st, F8RC:$sf),
       (FCMOVEQT F8RC:$sf, F8RC:$st, (CMPTLE F8RC:$RB, F8RC:$RA))>;
 
-def : Pat<(select (setle F8RC:$RA, F8RC:$RB), F8RC:$st, F8RC:$sf),
+def : Pat<(select (i64 (setle F8RC:$RA, F8RC:$RB)), F8RC:$st, F8RC:$sf),
       (FCMOVNET F8RC:$sf, F8RC:$st, (CMPTLE F8RC:$RA, F8RC:$RB))>;
-def : Pat<(select (setole F8RC:$RA, F8RC:$RB), F8RC:$st, F8RC:$sf),
+def : Pat<(select (i64 (setole F8RC:$RA, F8RC:$RB)), F8RC:$st, F8RC:$sf),
       (FCMOVNET F8RC:$sf, F8RC:$st, (CMPTLE F8RC:$RA, F8RC:$RB))>;
-def : Pat<(select (setule F8RC:$RA, F8RC:$RB), F8RC:$st, F8RC:$sf),
+def : Pat<(select (i64 (setule F8RC:$RA, F8RC:$RB)), F8RC:$st, F8RC:$sf),
       (FCMOVEQT F8RC:$sf, F8RC:$st, (CMPTLT F8RC:$RB, F8RC:$RA))>;
 
-def : Pat<(select (seto F8RC:$RA, F8RC:$RB), F8RC:$st, F8RC:$sf),
+def : Pat<(select (i64 (seto F8RC:$RA, F8RC:$RB)), F8RC:$st, F8RC:$sf),
       (FCMOVEQT F8RC:$sf, F8RC:$st, (CMPTUN F8RC:$RA, F8RC:$RB))>;
-def : Pat<(select (setuo F8RC:$RA, F8RC:$RB), F8RC:$st, F8RC:$sf),
+def : Pat<(select (i64 (setuo F8RC:$RA, F8RC:$RB)), F8RC:$st, F8RC:$sf),
       (FCMOVNET F8RC:$sf, F8RC:$st, (CMPTUN F8RC:$RA, F8RC:$RB))>;
 
 //Select single
-def : Pat<(select (seteq F8RC:$RA, F8RC:$RB), F4RC:$st, F4RC:$sf),
+def : Pat<(select (i64 (seteq F8RC:$RA, F8RC:$RB)), F4RC:$st, F4RC:$sf),
       (FCMOVNES F4RC:$sf, F4RC:$st, (CMPTEQ F8RC:$RA, F8RC:$RB))>;
-def : Pat<(select (setoeq F8RC:$RA, F8RC:$RB), F4RC:$st, F4RC:$sf),
+def : Pat<(select (i64 (setoeq F8RC:$RA, F8RC:$RB)), F4RC:$st, F4RC:$sf),
       (FCMOVNES F4RC:$sf, F4RC:$st, (CMPTEQ F8RC:$RA, F8RC:$RB))>;
-def : Pat<(select (setueq F8RC:$RA, F8RC:$RB), F4RC:$st, F4RC:$sf),
+def : Pat<(select (i64 (setueq F8RC:$RA, F8RC:$RB)), F4RC:$st, F4RC:$sf),
       (FCMOVNES F4RC:$sf, F4RC:$st, (ADDT (CMPTEQ F8RC:$RA, F8RC:$RB),
                                           (CMPTUN F8RC:$RA, F8RC:$RB)))>;
 
-def : Pat<(select (setne F8RC:$RA, F8RC:$RB), F4RC:$st, F4RC:$sf),
+def : Pat<(select (i64 (setne F8RC:$RA, F8RC:$RB)), F4RC:$st, F4RC:$sf),
       (FCMOVEQS F4RC:$sf, F4RC:$st, (CMPTEQ F8RC:$RA, F8RC:$RB))>;
-def : Pat<(select (setone F8RC:$RA, F8RC:$RB), F4RC:$st, F4RC:$sf),
+def : Pat<(select (i64 (setone F8RC:$RA, F8RC:$RB)), F4RC:$st, F4RC:$sf),
       (FCMOVNES F4RC:$sf, F4RC:$st, (ADDT (CMPTLT F8RC:$RA, F8RC:$RB),
                                           (CMPTLT F8RC:$RB, F8RC:$RA)))>;
-def : Pat<(select (setune F8RC:$RA, F8RC:$RB), F4RC:$st, F4RC:$sf),
+def : Pat<(select (i64 (setune F8RC:$RA, F8RC:$RB)), F4RC:$st, F4RC:$sf),
       (FCMOVEQS F4RC:$sf, F4RC:$st, (CMPTEQ F8RC:$RA, F8RC:$RB))>;
 
-def : Pat<(select (setgt F8RC:$RA, F8RC:$RB), F4RC:$st, F4RC:$sf),
+def : Pat<(select (i64 (setgt F8RC:$RA, F8RC:$RB)), F4RC:$st, F4RC:$sf),
       (FCMOVNES F4RC:$sf, F4RC:$st, (CMPTLT F8RC:$RB, F8RC:$RA))>;
-def : Pat<(select (setogt F8RC:$RA, F8RC:$RB), F4RC:$st, F4RC:$sf),
+def : Pat<(select (i64 (setogt F8RC:$RA, F8RC:$RB)), F4RC:$st, F4RC:$sf),
       (FCMOVNES F4RC:$sf, F4RC:$st, (CMPTLT F8RC:$RB, F8RC:$RA))>;
-def : Pat<(select (setugt F8RC:$RA, F8RC:$RB), F4RC:$st, F4RC:$sf),
+def : Pat<(select (i64 (setugt F8RC:$RA, F8RC:$RB)), F4RC:$st, F4RC:$sf),
       (FCMOVEQS F4RC:$sf, F4RC:$st, (CMPTLE F8RC:$RA, F8RC:$RB))>;
 
-def : Pat<(select (setge F8RC:$RA, F8RC:$RB), F4RC:$st, F4RC:$sf),
+def : Pat<(select (i64 (setge F8RC:$RA, F8RC:$RB)), F4RC:$st, F4RC:$sf),
       (FCMOVNES F4RC:$sf, F4RC:$st, (CMPTLE F8RC:$RB, F8RC:$RA))>;
-def : Pat<(select (setoge F8RC:$RA, F8RC:$RB), F4RC:$st, F4RC:$sf),
+def : Pat<(select (i64 (setoge F8RC:$RA, F8RC:$RB)), F4RC:$st, F4RC:$sf),
       (FCMOVNES F4RC:$sf, F4RC:$st, (CMPTLE F8RC:$RB, F8RC:$RA))>;
-def : Pat<(select (setuge F8RC:$RA, F8RC:$RB), F4RC:$st, F4RC:$sf),
+def : Pat<(select (i64 (setuge F8RC:$RA, F8RC:$RB)), F4RC:$st, F4RC:$sf),
       (FCMOVEQS F4RC:$sf, F4RC:$st, (CMPTLT F8RC:$RA, F8RC:$RB))>;
 
-def : Pat<(select (setlt F8RC:$RA, F8RC:$RB), F4RC:$st, F4RC:$sf),
+def : Pat<(select (i64 (setlt F8RC:$RA, F8RC:$RB)), F4RC:$st, F4RC:$sf),
       (FCMOVNES F4RC:$sf, F4RC:$st, (CMPTLT F8RC:$RA, F8RC:$RB))>;
-def : Pat<(select (setolt F8RC:$RA, F8RC:$RB), F4RC:$st, F4RC:$sf),
+def : Pat<(select (i64 (setolt F8RC:$RA, F8RC:$RB)), F4RC:$st, F4RC:$sf),
       (FCMOVNES F4RC:$sf, F4RC:$st, (CMPTLT F8RC:$RA, F8RC:$RB))>;
-def : Pat<(select (setult F8RC:$RA, F8RC:$RB), F4RC:$st, F4RC:$sf),
+def : Pat<(select (i64 (setult F8RC:$RA, F8RC:$RB)), F4RC:$st, F4RC:$sf),
       (FCMOVEQS F4RC:$sf, F4RC:$st, (CMPTLE F8RC:$RB, F8RC:$RA))>;
 
-def : Pat<(select (setle F8RC:$RA, F8RC:$RB), F4RC:$st, F4RC:$sf),
+def : Pat<(select (i64 (setle F8RC:$RA, F8RC:$RB)), F4RC:$st, F4RC:$sf),
       (FCMOVNES F4RC:$sf, F4RC:$st, (CMPTLE F8RC:$RA, F8RC:$RB))>;
-def : Pat<(select (setole F8RC:$RA, F8RC:$RB), F4RC:$st, F4RC:$sf),
+def : Pat<(select (i64 (setole F8RC:$RA, F8RC:$RB)), F4RC:$st, F4RC:$sf),
       (FCMOVNES F4RC:$sf, F4RC:$st, (CMPTLE F8RC:$RA, F8RC:$RB))>;
-def : Pat<(select (setule F8RC:$RA, F8RC:$RB), F4RC:$st, F4RC:$sf),
+def : Pat<(select (i64 (setule F8RC:$RA, F8RC:$RB)), F4RC:$st, F4RC:$sf),
       (FCMOVEQS F4RC:$sf, F4RC:$st, (CMPTLT F8RC:$RB, F8RC:$RA))>;
 
-def : Pat<(select (seto F8RC:$RA, F8RC:$RB), F4RC:$st, F4RC:$sf),
+def : Pat<(select (i64 (seto F8RC:$RA, F8RC:$RB)), F4RC:$st, F4RC:$sf),
       (FCMOVEQS F4RC:$sf, F4RC:$st, (CMPTUN F8RC:$RA, F8RC:$RB))>;
-def : Pat<(select (setuo F8RC:$RA, F8RC:$RB), F4RC:$st, F4RC:$sf),
+def : Pat<(select (i64 (setuo F8RC:$RA, F8RC:$RB)), F4RC:$st, F4RC:$sf),
       (FCMOVNES F4RC:$sf, F4RC:$st, (CMPTUN F8RC:$RA, F8RC:$RB))>;
 
 
 
-let OutOperandList = (outs GPRC:$RC), InOperandList = (ins F4RC:$RA), Fb = 31 in 
-def FTOIS : FPForm<0x1C, 0x078, "ftois $RA,$RC", [], s_ftoi>,
+// Direct f32-conditioned FP selects (no cvtst/s needed).
+multiclass f32_select_pats<RegisterClass ValRC, Instruction FCMOVNE, Instruction FCMOVEQ> {
+  def : Pat<(select (i64 (seteq F4RC:$RA, F4RC:$RB)), ValRC:$st, ValRC:$sf),
+        (FCMOVNE ValRC:$sf, ValRC:$st, (CMPTEQs F4RC:$RA, F4RC:$RB))>;
+  def : Pat<(select (i64 (setoeq F4RC:$RA, F4RC:$RB)), ValRC:$st, ValRC:$sf),
+        (FCMOVNE ValRC:$sf, ValRC:$st, (CMPTEQs F4RC:$RA, F4RC:$RB))>;
+  def : Pat<(select (i64 (setueq F4RC:$RA, F4RC:$RB)), ValRC:$st, ValRC:$sf),
+        (FCMOVNE ValRC:$sf, ValRC:$st, (ADDT (CMPTEQs F4RC:$RA, F4RC:$RB),
+                                             (CMPTUNs F4RC:$RA, F4RC:$RB)))>;
+  def : Pat<(select (i64 (setne F4RC:$RA, F4RC:$RB)), ValRC:$st, ValRC:$sf),
+        (FCMOVEQ ValRC:$sf, ValRC:$st, (CMPTEQs F4RC:$RA, F4RC:$RB))>;
+  def : Pat<(select (i64 (setone F4RC:$RA, F4RC:$RB)), ValRC:$st, ValRC:$sf),
+        (FCMOVNE ValRC:$sf, ValRC:$st, (ADDT (CMPTLTs F4RC:$RA, F4RC:$RB),
+                                             (CMPTLTs F4RC:$RB, F4RC:$RA)))>;
+  def : Pat<(select (i64 (setune F4RC:$RA, F4RC:$RB)), ValRC:$st, ValRC:$sf),
+        (FCMOVEQ ValRC:$sf, ValRC:$st, (CMPTEQs F4RC:$RA, F4RC:$RB))>;
+  def : Pat<(select (i64 (setgt F4RC:$RA, F4RC:$RB)), ValRC:$st, ValRC:$sf),
+        (FCMOVNE ValRC:$sf, ValRC:$st, (CMPTLTs F4RC:$RB, F4RC:$RA))>;
+  def : Pat<(select (i64 (setogt F4RC:$RA, F4RC:$RB)), ValRC:$st, ValRC:$sf),
+        (FCMOVNE ValRC:$sf, ValRC:$st, (CMPTLTs F4RC:$RB, F4RC:$RA))>;
+  def : Pat<(select (i64 (setugt F4RC:$RA, F4RC:$RB)), ValRC:$st, ValRC:$sf),
+        (FCMOVEQ ValRC:$sf, ValRC:$st, (CMPTLEs F4RC:$RA, F4RC:$RB))>;
+  def : Pat<(select (i64 (setge F4RC:$RA, F4RC:$RB)), ValRC:$st, ValRC:$sf),
+        (FCMOVNE ValRC:$sf, ValRC:$st, (CMPTLEs F4RC:$RB, F4RC:$RA))>;
+  def : Pat<(select (i64 (setoge F4RC:$RA, F4RC:$RB)), ValRC:$st, ValRC:$sf),
+        (FCMOVNE ValRC:$sf, ValRC:$st, (CMPTLEs F4RC:$RB, F4RC:$RA))>;
+  def : Pat<(select (i64 (setuge F4RC:$RA, F4RC:$RB)), ValRC:$st, ValRC:$sf),
+        (FCMOVEQ ValRC:$sf, ValRC:$st, (CMPTLTs F4RC:$RA, F4RC:$RB))>;
+  def : Pat<(select (i64 (setlt F4RC:$RA, F4RC:$RB)), ValRC:$st, ValRC:$sf),
+        (FCMOVNE ValRC:$sf, ValRC:$st, (CMPTLTs F4RC:$RA, F4RC:$RB))>;
+  def : Pat<(select (i64 (setolt F4RC:$RA, F4RC:$RB)), ValRC:$st, ValRC:$sf),
+        (FCMOVNE ValRC:$sf, ValRC:$st, (CMPTLTs F4RC:$RA, F4RC:$RB))>;
+  def : Pat<(select (i64 (setult F4RC:$RA, F4RC:$RB)), ValRC:$st, ValRC:$sf),
+        (FCMOVEQ ValRC:$sf, ValRC:$st, (CMPTLEs F4RC:$RB, F4RC:$RA))>;
+  def : Pat<(select (i64 (setle F4RC:$RA, F4RC:$RB)), ValRC:$st, ValRC:$sf),
+        (FCMOVNE ValRC:$sf, ValRC:$st, (CMPTLEs F4RC:$RA, F4RC:$RB))>;
+  def : Pat<(select (i64 (setole F4RC:$RA, F4RC:$RB)), ValRC:$st, ValRC:$sf),
+        (FCMOVNE ValRC:$sf, ValRC:$st, (CMPTLEs F4RC:$RA, F4RC:$RB))>;
+  def : Pat<(select (i64 (setule F4RC:$RA, F4RC:$RB)), ValRC:$st, ValRC:$sf),
+        (FCMOVEQ ValRC:$sf, ValRC:$st, (CMPTLTs F4RC:$RB, F4RC:$RA))>;
+  def : Pat<(select (i64 (seto F4RC:$RA, F4RC:$RB)), ValRC:$st, ValRC:$sf),
+        (FCMOVEQ ValRC:$sf, ValRC:$st, (CMPTUNs F4RC:$RA, F4RC:$RB))>;
+  def : Pat<(select (i64 (setuo F4RC:$RA, F4RC:$RB)), ValRC:$st, ValRC:$sf),
+        (FCMOVNE ValRC:$sf, ValRC:$st, (CMPTUNs F4RC:$RA, F4RC:$RB))>;
+}
+defm : f32_select_pats<F4RC, FCMOVNES, FCMOVEQS>;
+defm : f32_select_pats<F8RC, FCMOVNET, FCMOVEQT>;
+
+
+let OutOperandList = (outs GPRC:$RC), InOperandList = (ins F4RC:$RA), Fb = 31 in
+def FTOIS : FPForm<0x1C, 0x078, "ftois $RA,$RC",
+        [(set GPRC:$RC, (Alpha_ftois F4RC:$RA))], s_ftoi>,
             Requires<[HasFIX]>; //Floating to integer move, S_floating
-let OutOperandList = (outs GPRC:$RC), InOperandList = (ins F8RC:$RA), Fb = 31 in 
+let OutOperandList = (outs GPRC:$RC), InOperandList = (ins F8RC:$RA), Fb = 31 in
 def FTOIT : FPForm<0x1C, 0x070, "ftoit $RA,$RC",
         [(set GPRC:$RC, (bitconvert F8RC:$RA))], s_ftoi>,
             Requires<[HasFIX]>; //Floating to integer move
-let OutOperandList = (outs F4RC:$RC), InOperandList = (ins GPRC:$RA), Fb = 31 in 
-def ITOFS : FPForm<0x14, 0x004, "itofs $RA,$RC", [], s_itof>,
+let OutOperandList = (outs F4RC:$RC), InOperandList = (ins GPRC:$RA), Fb = 31 in
+def ITOFS : FPForm<0x14, 0x004, "itofs $RA,$RC",
+        [(set F4RC:$RC, (Alpha_itofs GPRC:$RA))], s_itof>,
             Requires<[HasFIX]>; //Integer to floating move, S_floating
-let OutOperandList = (outs F8RC:$RC), InOperandList = (ins GPRC:$RA), Fb = 31 in 
+let OutOperandList = (outs F8RC:$RC), InOperandList = (ins GPRC:$RA), Fb = 31 in
 def ITOFT : FPForm<0x14, 0x024, "itoft $RA,$RC",
         [(set F8RC:$RC, (bitconvert GPRC:$RA))], s_itof>,
             Requires<[HasFIX]>; //Integer to floating move
 
 
-let OutOperandList = (outs F4RC:$RC), InOperandList = (ins F8RC:$RB), Fa = 31 in 
-def CVTQS : FPForm<0x16, 0x7BC, "cvtqs/sui $RB,$RC",
+// Default IEEE conversions omit /i (inexact trap enable): cvtqs/cvtqt cannot
+// underflow or overflow (Alpha ARM 4.10.4), and cvtts uses /su.
+let OutOperandList = (outs F4RC:$RC), InOperandList = (ins F8RC:$RB), Fa = 31 in
+def CVTQS : FPForm<0x16, 0x0BC, "cvtqs $RB,$RC",
         [(set F4RC:$RC, (Alpha_cvtqs F8RC:$RB))], s_fadd>;
-let OutOperandList = (outs F8RC:$RC), InOperandList = (ins F8RC:$RB), Fa = 31 in 
-def CVTQT : FPForm<0x16, 0x7BE, "cvtqt/sui $RB,$RC",
+let OutOperandList = (outs F8RC:$RC), InOperandList = (ins F8RC:$RB), Fa = 31 in
+def CVTQT : FPForm<0x16, 0x0BE, "cvtqt $RB,$RC",
         [(set F8RC:$RC, (Alpha_cvtqt F8RC:$RB))], s_fadd>;
-let OutOperandList = (outs F8RC:$RC), InOperandList = (ins F8RC:$RB), Fa = 31 in 
+let OutOperandList = (outs F8RC:$RC), InOperandList = (ins F8RC:$RB), Fa = 31 in
 def CVTTQ : FPForm<0x16, 0x52F, "cvttq/svc $RB,$RC",
         [(set F8RC:$RC, (Alpha_cvttq F8RC:$RB))], s_fadd>;
-let OutOperandList = (outs F8RC:$RC), InOperandList = (ins F4RC:$RB), Fa = 31 in 
+let OutOperandList = (outs F8RC:$RC), InOperandList = (ins F4RC:$RB), Fa = 31 in
 def CVTST : FPForm<0x16, 0x6AC, "cvtst/s $RB,$RC",
                    [(set F8RC:$RC, (fpextend F4RC:$RB))], s_fadd>;
-let OutOperandList = (outs F4RC:$RC), InOperandList = (ins F8RC:$RB), Fa = 31 in 
-def CVTTS : FPForm<0x16, 0x7AC, "cvtts/sui $RB,$RC",
+let OutOperandList = (outs F4RC:$RC), InOperandList = (ins F8RC:$RB), Fa = 31 in
+def CVTTS : FPForm<0x16, 0x5AC, "cvtts/su $RB,$RC",
                    [(set F4RC:$RC, (fpround F8RC:$RB))], s_fadd>;
 
-def :  Pat<(select GPRC:$RC, F8RC:$st, F8RC:$sf),
-       (f64 (FCMOVEQT  F8RC:$st, F8RC:$sf, (ITOFT GPRC:$RC)))>,
-       Requires<[HasFIX]>;
-def :  Pat<(select GPRC:$RC, F4RC:$st, F4RC:$sf),
-       (f32 (FCMOVEQS  F4RC:$st, F4RC:$sf, (ITOFT GPRC:$RC)))>,
-       Requires<[HasFIX]>;
+// Integer-conditioned FP selects with FIX (+fix): normalize via cmpeq $RC, 0
+// so bit 63 (0x8000000000000000 -> -0.0) can never be mistaken for zero by
+// fcmoveq/fcmovne.
+def : Pat<(select (i64 (seteq GPRC:$RA, 0)), F8RC:$st, F8RC:$sf),
+      (f64 (FCMOVNET F8RC:$sf, F8RC:$st, (ITOFT (CMPEQi GPRC:$RA, 0))))>,
+      Requires<[HasFIX]>;
+def : Pat<(select (i64 (setne GPRC:$RA, 0)), F8RC:$st, F8RC:$sf),
+      (f64 (FCMOVNET F8RC:$st, F8RC:$sf, (ITOFT (CMPEQi GPRC:$RA, 0))))>,
+      Requires<[HasFIX]>;
+def : Pat<(select (i64 (seteq GPRC:$RA, 0)), F4RC:$st, F4RC:$sf),
+      (f32 (FCMOVNES F4RC:$sf, F4RC:$st, (ITOFT (CMPEQi GPRC:$RA, 0))))>,
+      Requires<[HasFIX]>;
+def : Pat<(select (i64 (setne GPRC:$RA, 0)), F4RC:$st, F4RC:$sf),
+      (f32 (FCMOVNES F4RC:$st, F4RC:$sf, (ITOFT (CMPEQi GPRC:$RA, 0))))>,
+      Requires<[HasFIX]>;
+def : Pat<(select GPRC:$RC, F8RC:$st, F8RC:$sf),
+      (f64 (FCMOVNET F8RC:$st, F8RC:$sf, (ITOFT (CMPEQi GPRC:$RC, 0))))>,
+      Requires<[HasFIX]>;
+def : Pat<(select GPRC:$RC, F4RC:$st, F4RC:$sf),
+      (f32 (FCMOVNES F4RC:$st, F4RC:$sf, (ITOFT (CMPEQi GPRC:$RC, 0))))>,
+      Requires<[HasFIX]>;
 
 /////////////////////////////////////////////////////////
 //Branching
@@ -1042,92 +1317,215 @@ def immBRCond : SDNodeXForm<imm, [{
 }]>;
 
 //Int cond patterns
-def : Pat<(brcond (seteq GPRC:$RA, 0), bb:$DISP), 
-      (COND_BRANCH_I (immBRCond 0),  GPRC:$RA, bb:$DISP)>;
-def : Pat<(brcond (setge GPRC:$RA, 0), bb:$DISP), 
-      (COND_BRANCH_I (immBRCond 2),  GPRC:$RA, bb:$DISP)>;
-def : Pat<(brcond (setgt GPRC:$RA, 0), bb:$DISP), 
-      (COND_BRANCH_I (immBRCond 3),  GPRC:$RA, bb:$DISP)>;
+def : Pat<(brcond (i64 (seteq GPRC:$RA, 0)), bb:$DISP), 
+      (COND_BRANCH_I (immBRCond (i64 0)),  GPRC:$RA, bb:$DISP)>;
+def : Pat<(brcond (i64 (setge GPRC:$RA, 0)), bb:$DISP), 
+      (COND_BRANCH_I (immBRCond (i64 2)),  GPRC:$RA, bb:$DISP)>;
+def : Pat<(brcond (i64 (setgt GPRC:$RA, 0)), bb:$DISP), 
+      (COND_BRANCH_I (immBRCond (i64 3)),  GPRC:$RA, bb:$DISP)>;
 def : Pat<(brcond (and GPRC:$RA, 1), bb:$DISP), 
-      (COND_BRANCH_I (immBRCond 6),  GPRC:$RA, bb:$DISP)>;
-def : Pat<(brcond (setle GPRC:$RA, 0), bb:$DISP), 
-      (COND_BRANCH_I (immBRCond 4),  GPRC:$RA, bb:$DISP)>;
-def : Pat<(brcond (setlt GPRC:$RA, 0), bb:$DISP), 
-      (COND_BRANCH_I (immBRCond 5),  GPRC:$RA, bb:$DISP)>;
-def : Pat<(brcond (setne GPRC:$RA, 0), bb:$DISP), 
-      (COND_BRANCH_I (immBRCond 1),  GPRC:$RA, bb:$DISP)>;
+      (COND_BRANCH_I (immBRCond (i64 6)),  GPRC:$RA, bb:$DISP)>;
+def : Pat<(brcond (i64 (setle GPRC:$RA, 0)), bb:$DISP), 
+      (COND_BRANCH_I (immBRCond (i64 4)),  GPRC:$RA, bb:$DISP)>;
+def : Pat<(brcond (i64 (setlt GPRC:$RA, 0)), bb:$DISP), 
+      (COND_BRANCH_I (immBRCond (i64 5)),  GPRC:$RA, bb:$DISP)>;
+def : Pat<(brcond (i64 (setne GPRC:$RA, 0)), bb:$DISP), 
+      (COND_BRANCH_I (immBRCond (i64 1)),  GPRC:$RA, bb:$DISP)>;
 
 def : Pat<(brcond GPRC:$RA, bb:$DISP), 
-      (COND_BRANCH_I (immBRCond 1), GPRC:$RA, bb:$DISP)>;
-def : Pat<(brcond (setne GPRC:$RA, GPRC:$RB), bb:$DISP), 
-      (COND_BRANCH_I (immBRCond 0), (CMPEQ GPRC:$RA, GPRC:$RB), bb:$DISP)>;
-def : Pat<(brcond (setne GPRC:$RA, immUExt8:$L), bb:$DISP), 
-      (COND_BRANCH_I (immBRCond 0), (CMPEQi GPRC:$RA, immUExt8:$L), bb:$DISP)>;
+      (COND_BRANCH_I (immBRCond (i64 1)), GPRC:$RA, bb:$DISP)>;
+def : Pat<(brcond (i64 (setne GPRC:$RA, GPRC:$RB)), bb:$DISP), 
+      (COND_BRANCH_I (immBRCond (i64 0)), (CMPEQ GPRC:$RA, GPRC:$RB), bb:$DISP)>;
+def : Pat<(brcond (i64 (setne GPRC:$RA, immUExt8:$L)), bb:$DISP), 
+      (COND_BRANCH_I (immBRCond (i64 0)), (CMPEQi GPRC:$RA, immUExt8:$L), bb:$DISP)>;
 
 //FP cond patterns (IEEE-754 NaN-safe)
 // Direct FBcc against 0.0 is NaN-safe ONLY for FBEQ (seteq/setoeq: bits<62:0> == 0
 // is false for NaN) and FBNE (setne/setune: bits<62:0> != 0 is true for NaN).
-def : Pat<(brcond (seteq F8RC:$RA, immFPZ), bb:$DISP),
-      (COND_BRANCH_F (immBRCond 20), F8RC:$RA, bb:$DISP)>;
-def : Pat<(brcond (setoeq F8RC:$RA, immFPZ), bb:$DISP),
-      (COND_BRANCH_F (immBRCond 20), F8RC:$RA, bb:$DISP)>;
-def : Pat<(brcond (setne F8RC:$RA, immFPZ), bb:$DISP),
-      (COND_BRANCH_F (immBRCond 21), F8RC:$RA, bb:$DISP)>;
-def : Pat<(brcond (setune F8RC:$RA, immFPZ), bb:$DISP),
-      (COND_BRANCH_F (immBRCond 21), F8RC:$RA, bb:$DISP)>;
+def : Pat<(brcond (i64 (seteq F8RC:$RA, immFPZ)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 20)), F8RC:$RA, bb:$DISP)>;
+def : Pat<(brcond (i64 (setoeq F8RC:$RA, immFPZ)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 20)), F8RC:$RA, bb:$DISP)>;
+def : Pat<(brcond (i64 (setne F8RC:$RA, immFPZ)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 21)), F8RC:$RA, bb:$DISP)>;
+def : Pat<(brcond (i64 (setune F8RC:$RA, immFPZ)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 21)), F8RC:$RA, bb:$DISP)>;
 
-def : Pat<(brcond (seteq F8RC:$RA, F8RC:$RB), bb:$DISP),
-      (COND_BRANCH_F (immBRCond 21), (CMPTEQ F8RC:$RA, F8RC:$RB), bb:$DISP)>;
-def : Pat<(brcond (setoeq F8RC:$RA, F8RC:$RB), bb:$DISP),
-      (COND_BRANCH_F (immBRCond 21), (CMPTEQ F8RC:$RA, F8RC:$RB), bb:$DISP)>;
-def : Pat<(brcond (setueq F8RC:$RA, F8RC:$RB), bb:$DISP),
-      (COND_BRANCH_F (immBRCond 21),
+def : Pat<(brcond (i64 (seteq F8RC:$RA, F8RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 21)), (CMPTEQ F8RC:$RA, F8RC:$RB), bb:$DISP)>;
+def : Pat<(brcond (i64 (setoeq F8RC:$RA, F8RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 21)), (CMPTEQ F8RC:$RA, F8RC:$RB), bb:$DISP)>;
+def : Pat<(brcond (i64 (setueq F8RC:$RA, F8RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 21)),
                      (ADDT (CMPTEQ F8RC:$RA, F8RC:$RB),
                            (CMPTUN F8RC:$RA, F8RC:$RB)), bb:$DISP)>;
 
-def : Pat<(brcond (setlt F8RC:$RA, F8RC:$RB), bb:$DISP),
-      (COND_BRANCH_F (immBRCond 21), (CMPTLT F8RC:$RA, F8RC:$RB), bb:$DISP)>;
-def : Pat<(brcond (setolt F8RC:$RA, F8RC:$RB), bb:$DISP),
-      (COND_BRANCH_F (immBRCond 21), (CMPTLT F8RC:$RA, F8RC:$RB), bb:$DISP)>;
-def : Pat<(brcond (setult F8RC:$RA, F8RC:$RB), bb:$DISP),
-      (COND_BRANCH_F (immBRCond 20), (CMPTLE F8RC:$RB, F8RC:$RA), bb:$DISP)>;
+def : Pat<(brcond (i64 (setlt F8RC:$RA, F8RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 21)), (CMPTLT F8RC:$RA, F8RC:$RB), bb:$DISP)>;
+def : Pat<(brcond (i64 (setolt F8RC:$RA, F8RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 21)), (CMPTLT F8RC:$RA, F8RC:$RB), bb:$DISP)>;
+def : Pat<(brcond (i64 (setult F8RC:$RA, F8RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 20)), (CMPTLE F8RC:$RB, F8RC:$RA), bb:$DISP)>;
 
-def : Pat<(brcond (setle F8RC:$RA, F8RC:$RB), bb:$DISP),
-      (COND_BRANCH_F (immBRCond 21), (CMPTLE F8RC:$RA, F8RC:$RB), bb:$DISP)>;
-def : Pat<(brcond (setole F8RC:$RA, F8RC:$RB), bb:$DISP),
-      (COND_BRANCH_F (immBRCond 21), (CMPTLE F8RC:$RA, F8RC:$RB), bb:$DISP)>;
-def : Pat<(brcond (setule F8RC:$RA, F8RC:$RB), bb:$DISP),
-      (COND_BRANCH_F (immBRCond 20), (CMPTLT F8RC:$RB, F8RC:$RA), bb:$DISP)>;
+def : Pat<(brcond (i64 (setle F8RC:$RA, F8RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 21)), (CMPTLE F8RC:$RA, F8RC:$RB), bb:$DISP)>;
+def : Pat<(brcond (i64 (setole F8RC:$RA, F8RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 21)), (CMPTLE F8RC:$RA, F8RC:$RB), bb:$DISP)>;
+def : Pat<(brcond (i64 (setule F8RC:$RA, F8RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 20)), (CMPTLT F8RC:$RB, F8RC:$RA), bb:$DISP)>;
 
-def : Pat<(brcond (setgt F8RC:$RA, F8RC:$RB), bb:$DISP),
-      (COND_BRANCH_F (immBRCond 21), (CMPTLT F8RC:$RB, F8RC:$RA), bb:$DISP)>;
-def : Pat<(brcond (setogt F8RC:$RA, F8RC:$RB), bb:$DISP),
-      (COND_BRANCH_F (immBRCond 21), (CMPTLT F8RC:$RB, F8RC:$RA), bb:$DISP)>;
-def : Pat<(brcond (setugt F8RC:$RA, F8RC:$RB), bb:$DISP),
-      (COND_BRANCH_F (immBRCond 20), (CMPTLE F8RC:$RA, F8RC:$RB), bb:$DISP)>;
+def : Pat<(brcond (i64 (setgt F8RC:$RA, F8RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 21)), (CMPTLT F8RC:$RB, F8RC:$RA), bb:$DISP)>;
+def : Pat<(brcond (i64 (setogt F8RC:$RA, F8RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 21)), (CMPTLT F8RC:$RB, F8RC:$RA), bb:$DISP)>;
+def : Pat<(brcond (i64 (setugt F8RC:$RA, F8RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 20)), (CMPTLE F8RC:$RA, F8RC:$RB), bb:$DISP)>;
 
-def : Pat<(brcond (setge F8RC:$RA, F8RC:$RB), bb:$DISP),
-      (COND_BRANCH_F (immBRCond 21), (CMPTLE F8RC:$RB, F8RC:$RA), bb:$DISP)>;
-def : Pat<(brcond (setoge F8RC:$RA, F8RC:$RB), bb:$DISP),
-      (COND_BRANCH_F (immBRCond 21), (CMPTLE F8RC:$RB, F8RC:$RA), bb:$DISP)>;
-def : Pat<(brcond (setuge F8RC:$RA, F8RC:$RB), bb:$DISP),
-      (COND_BRANCH_F (immBRCond 20), (CMPTLT F8RC:$RA, F8RC:$RB), bb:$DISP)>;
+def : Pat<(brcond (i64 (setge F8RC:$RA, F8RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 21)), (CMPTLE F8RC:$RB, F8RC:$RA), bb:$DISP)>;
+def : Pat<(brcond (i64 (setoge F8RC:$RA, F8RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 21)), (CMPTLE F8RC:$RB, F8RC:$RA), bb:$DISP)>;
+def : Pat<(brcond (i64 (setuge F8RC:$RA, F8RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 20)), (CMPTLT F8RC:$RA, F8RC:$RB), bb:$DISP)>;
 
-def : Pat<(brcond (setne F8RC:$RA, F8RC:$RB), bb:$DISP),
-      (COND_BRANCH_F (immBRCond 20), (CMPTEQ F8RC:$RA, F8RC:$RB), bb:$DISP)>;
-def : Pat<(brcond (setone F8RC:$RA, F8RC:$RB), bb:$DISP),
-      (COND_BRANCH_F (immBRCond 21),
+def : Pat<(brcond (i64 (setne F8RC:$RA, F8RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 20)), (CMPTEQ F8RC:$RA, F8RC:$RB), bb:$DISP)>;
+def : Pat<(brcond (i64 (setone F8RC:$RA, F8RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 21)),
                      (ADDT (CMPTLT F8RC:$RA, F8RC:$RB),
                            (CMPTLT F8RC:$RB, F8RC:$RA)), bb:$DISP)>;
-def : Pat<(brcond (setune F8RC:$RA, F8RC:$RB), bb:$DISP),
-      (COND_BRANCH_F (immBRCond 20), (CMPTEQ F8RC:$RA, F8RC:$RB), bb:$DISP)>;
+def : Pat<(brcond (i64 (setune F8RC:$RA, F8RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 20)), (CMPTEQ F8RC:$RA, F8RC:$RB), bb:$DISP)>;
 
-def : Pat<(brcond (seto F8RC:$RA, F8RC:$RB), bb:$DISP),
-      (COND_BRANCH_F (immBRCond 20), (CMPTUN F8RC:$RA, F8RC:$RB), bb:$DISP)>;
-def : Pat<(brcond (setuo F8RC:$RA, F8RC:$RB), bb:$DISP),
-      (COND_BRANCH_F (immBRCond 21), (CMPTUN F8RC:$RA, F8RC:$RB), bb:$DISP)>;
+def : Pat<(brcond (i64 (seto F8RC:$RA, F8RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 20)), (CMPTUN F8RC:$RA, F8RC:$RB), bb:$DISP)>;
+def : Pat<(brcond (i64 (setuo F8RC:$RA, F8RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 21)), (CMPTUN F8RC:$RA, F8RC:$RB), bb:$DISP)>;
+
+// Direct f32 FP branch patterns (no cvtst/s needed).
+def : Pat<(brcond (i64 (seteq F4RC:$RA, immFPZ)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 20)), (COPY_TO_REGCLASS F4RC:$RA, F8RC), bb:$DISP)>;
+def : Pat<(brcond (i64 (setoeq F4RC:$RA, immFPZ)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 20)), (COPY_TO_REGCLASS F4RC:$RA, F8RC), bb:$DISP)>;
+def : Pat<(brcond (i64 (setne F4RC:$RA, immFPZ)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 21)), (COPY_TO_REGCLASS F4RC:$RA, F8RC), bb:$DISP)>;
+def : Pat<(brcond (i64 (setune F4RC:$RA, immFPZ)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 21)), (COPY_TO_REGCLASS F4RC:$RA, F8RC), bb:$DISP)>;
+def : Pat<(brcond (i64 (seteq F4RC:$RA, F4RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 21)), (CMPTEQs F4RC:$RA, F4RC:$RB), bb:$DISP)>;
+def : Pat<(brcond (i64 (setoeq F4RC:$RA, F4RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 21)), (CMPTEQs F4RC:$RA, F4RC:$RB), bb:$DISP)>;
+def : Pat<(brcond (i64 (setueq F4RC:$RA, F4RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 21)),
+                     (ADDT (CMPTEQs F4RC:$RA, F4RC:$RB),
+                           (CMPTUNs F4RC:$RA, F4RC:$RB)), bb:$DISP)>;
+def : Pat<(brcond (i64 (setlt F4RC:$RA, F4RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 21)), (CMPTLTs F4RC:$RA, F4RC:$RB), bb:$DISP)>;
+def : Pat<(brcond (i64 (setolt F4RC:$RA, F4RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 21)), (CMPTLTs F4RC:$RA, F4RC:$RB), bb:$DISP)>;
+def : Pat<(brcond (i64 (setult F4RC:$RA, F4RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 20)), (CMPTLEs F4RC:$RB, F4RC:$RA), bb:$DISP)>;
+def : Pat<(brcond (i64 (setle F4RC:$RA, F4RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 21)), (CMPTLEs F4RC:$RA, F4RC:$RB), bb:$DISP)>;
+def : Pat<(brcond (i64 (setole F4RC:$RA, F4RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 21)), (CMPTLEs F4RC:$RA, F4RC:$RB), bb:$DISP)>;
+def : Pat<(brcond (i64 (setule F4RC:$RA, F4RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 20)), (CMPTLTs F4RC:$RB, F4RC:$RA), bb:$DISP)>;
+def : Pat<(brcond (i64 (setgt F4RC:$RA, F4RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 21)), (CMPTLTs F4RC:$RB, F4RC:$RA), bb:$DISP)>;
+def : Pat<(brcond (i64 (setogt F4RC:$RA, F4RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 21)), (CMPTLTs F4RC:$RB, F4RC:$RA), bb:$DISP)>;
+def : Pat<(brcond (i64 (setugt F4RC:$RA, F4RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 20)), (CMPTLEs F4RC:$RA, F4RC:$RB), bb:$DISP)>;
+def : Pat<(brcond (i64 (setge F4RC:$RA, F4RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 21)), (CMPTLEs F4RC:$RB, F4RC:$RA), bb:$DISP)>;
+def : Pat<(brcond (i64 (setoge F4RC:$RA, F4RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 21)), (CMPTLEs F4RC:$RB, F4RC:$RA), bb:$DISP)>;
+def : Pat<(brcond (i64 (setuge F4RC:$RA, F4RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 20)), (CMPTLTs F4RC:$RA, F4RC:$RB), bb:$DISP)>;
+def : Pat<(brcond (i64 (setne F4RC:$RA, F4RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 20)), (CMPTEQs F4RC:$RA, F4RC:$RB), bb:$DISP)>;
+def : Pat<(brcond (i64 (setone F4RC:$RA, F4RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 21)),
+                     (ADDT (CMPTLTs F4RC:$RA, F4RC:$RB),
+                           (CMPTLTs F4RC:$RB, F4RC:$RA)), bb:$DISP)>;
+def : Pat<(brcond (i64 (setune F4RC:$RA, F4RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 20)), (CMPTEQs F4RC:$RA, F4RC:$RB), bb:$DISP)>;
+def : Pat<(brcond (i64 (seto F4RC:$RA, F4RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 20)), (CMPTUNs F4RC:$RA, F4RC:$RB), bb:$DISP)>;
+def : Pat<(brcond (i64 (setuo F4RC:$RA, F4RC:$RB)), bb:$DISP),
+      (COND_BRANCH_F (immBRCond (i64 21)), (CMPTUNs F4RC:$RA, F4RC:$RB), bb:$DISP)>;
 
 //End Branches
+
+// Motion Video Instructions (MVI / MAX extension, Alpha ARM 4.13, opcode 0x1C).
+let Predicates = [HasMAX] in {
+  def PERR    : OForm< 0x1C, 0x31, "perr $RA,$RB,$RC",    [], s_imisc>;
+  def UNPKBW  : OForm2<0x1C, 0x34, "unpkbw $RB,$RC",      [], s_imisc>;
+  def UNPKBL  : OForm2<0x1C, 0x35, "unpkbl $RB,$RC",      [], s_imisc>;
+  def PKWB    : OForm2<0x1C, 0x36, "pkwb $RB,$RC",        [], s_imisc>;
+  def PKLB    : OForm2<0x1C, 0x37, "pklb $RB,$RC",        [], s_imisc>;
+  def MINSB8  : OForm< 0x1C, 0x38, "minsb8 $RA,$RB,$RC",  [], s_imisc>;
+  def MINSB8i : OFormL<0x1C, 0x38, "minsb8 $RA,$L,$RC",   [], s_imisc>;
+  def MINSW4  : OForm< 0x1C, 0x39, "minsw4 $RA,$RB,$RC",  [], s_imisc>;
+  def MINSW4i : OFormL<0x1C, 0x39, "minsw4 $RA,$L,$RC",   [], s_imisc>;
+  def MINUB8  : OForm< 0x1C, 0x3A, "minub8 $RA,$RB,$RC",  [], s_imisc>;
+  def MINUB8i : OFormL<0x1C, 0x3A, "minub8 $RA,$L,$RC",   [], s_imisc>;
+  def MINUW4  : OForm< 0x1C, 0x3B, "minuw4 $RA,$RB,$RC",  [], s_imisc>;
+  def MINUW4i : OFormL<0x1C, 0x3B, "minuw4 $RA,$L,$RC",   [], s_imisc>;
+  def MAXUB8  : OForm< 0x1C, 0x3C, "maxub8 $RA,$RB,$RC",  [], s_imisc>;
+  def MAXUB8i : OFormL<0x1C, 0x3C, "maxub8 $RA,$L,$RC",   [], s_imisc>;
+  def MAXUW4  : OForm< 0x1C, 0x3D, "maxuw4 $RA,$RB,$RC",  [], s_imisc>;
+  def MAXUW4i : OFormL<0x1C, 0x3D, "maxuw4 $RA,$L,$RC",   [], s_imisc>;
+  def MAXSB8  : OForm< 0x1C, 0x3E, "maxsb8 $RA,$RB,$RC",  [], s_imisc>;
+  def MAXSB8i : OFormL<0x1C, 0x3E, "maxsb8 $RA,$L,$RC",   [], s_imisc>;
+  def MAXSW4  : OForm< 0x1C, 0x3F, "maxsw4 $RA,$RB,$RC",  [], s_imisc>;
+  def MAXSW4i : OFormL<0x1C, 0x3F, "maxsw4 $RA,$L,$RC",   [], s_imisc>;
+
+  def : Pat<(v8i8  (smin V64RC:$RA, V64RC:$RB)),
+            (COPY_TO_REGCLASS (MINSB8 (COPY_TO_REGCLASS V64RC:$RA, GPRC),
+                                      (COPY_TO_REGCLASS V64RC:$RB, GPRC)), V64RC)>;
+  def : Pat<(v8i8  (smax V64RC:$RA, V64RC:$RB)),
+            (COPY_TO_REGCLASS (MAXSB8 (COPY_TO_REGCLASS V64RC:$RA, GPRC),
+                                      (COPY_TO_REGCLASS V64RC:$RB, GPRC)), V64RC)>;
+  def : Pat<(v8i8  (umin V64RC:$RA, V64RC:$RB)),
+            (COPY_TO_REGCLASS (MINUB8 (COPY_TO_REGCLASS V64RC:$RA, GPRC),
+                                      (COPY_TO_REGCLASS V64RC:$RB, GPRC)), V64RC)>;
+  def : Pat<(v8i8  (umax V64RC:$RA, V64RC:$RB)),
+            (COPY_TO_REGCLASS (MAXUB8 (COPY_TO_REGCLASS V64RC:$RA, GPRC),
+                                      (COPY_TO_REGCLASS V64RC:$RB, GPRC)), V64RC)>;
+  def : Pat<(v4i16 (smin V64RC:$RA, V64RC:$RB)),
+            (COPY_TO_REGCLASS (MINSW4 (COPY_TO_REGCLASS V64RC:$RA, GPRC),
+                                      (COPY_TO_REGCLASS V64RC:$RB, GPRC)), V64RC)>;
+  def : Pat<(v4i16 (smax V64RC:$RA, V64RC:$RB)),
+            (COPY_TO_REGCLASS (MAXSW4 (COPY_TO_REGCLASS V64RC:$RA, GPRC),
+                                      (COPY_TO_REGCLASS V64RC:$RB, GPRC)), V64RC)>;
+  def : Pat<(v4i16 (umin V64RC:$RA, V64RC:$RB)),
+            (COPY_TO_REGCLASS (MINUW4 (COPY_TO_REGCLASS V64RC:$RA, GPRC),
+                                      (COPY_TO_REGCLASS V64RC:$RB, GPRC)), V64RC)>;
+  def : Pat<(v4i16 (umax V64RC:$RA, V64RC:$RB)),
+            (COPY_TO_REGCLASS (MAXUW4 (COPY_TO_REGCLASS V64RC:$RA, GPRC),
+                                      (COPY_TO_REGCLASS V64RC:$RB, GPRC)), V64RC)>;
+}
+
+// 64-bit packed integer vector bitcasts & memory access via V64RC <-> GPRC.
+def : Pat<(v8i8  (bitconvert GPRC:$RA)),  (COPY_TO_REGCLASS GPRC:$RA, V64RC)>;
+def : Pat<(v4i16 (bitconvert GPRC:$RA)),  (COPY_TO_REGCLASS GPRC:$RA, V64RC)>;
+def : Pat<(i64   (bitconvert (v8i8 V64RC:$RA))),  (COPY_TO_REGCLASS V64RC:$RA, GPRC)>;
+def : Pat<(i64   (bitconvert (v4i16 V64RC:$RA))), (COPY_TO_REGCLASS V64RC:$RA, GPRC)>;
+def : Pat<(v8i8  (bitconvert (v4i16 V64RC:$RA))), (COPY_TO_REGCLASS V64RC:$RA, V64RC)>;
+def : Pat<(v4i16 (bitconvert (v8i8 V64RC:$RA))),  (COPY_TO_REGCLASS V64RC:$RA, V64RC)>;
+
+foreach VecVT = [v8i8, v4i16] in {
+  def : Pat<(VecVT (load (add GPRC:$RB, immSExt16:$DISP))),
+            (COPY_TO_REGCLASS (LDQ immSExt16:$DISP, GPRC:$RB), V64RC)>;
+  def : Pat<(VecVT (load GPRC:$addr)),
+            (COPY_TO_REGCLASS (LDQ 0, GPRC:$addr), V64RC)>;
+  def : Pat<(store (VecVT V64RC:$DATA), (add GPRC:$RB, immSExt16:$DISP)),
+            (STQ (COPY_TO_REGCLASS V64RC:$DATA, GPRC), immSExt16:$DISP, GPRC:$RB)>;
+  def : Pat<(store (VecVT V64RC:$DATA), GPRC:$addr),
+            (STQ (COPY_TO_REGCLASS V64RC:$DATA, GPRC), 0, GPRC:$addr)>;
+}
 
 //S_floating : IEEE Single
 //T_floating : IEEE Double
@@ -1229,23 +1627,32 @@ def : Pat<(fcopysign F4RC:$A, (fneg F8RC:$B)),
 def : Pat<(fcopysign F8RC:$A, (fneg F4RC:$B)),
           (CPYSNTs F4RC:$B, F8RC:$A)>;
 
-//Yes, signed multiply high is ugly
-def : Pat<(mulhs GPRC:$RA, GPRC:$RB),
-          (SUBQr (UMULHr GPRC:$RA, GPRC:$RB), (ADDQr (CMOVGEr GPRC:$RB, R31, GPRC:$RA), 
-                                                     (CMOVGEr GPRC:$RA, R31, GPRC:$RB)))>;
+// Branchless integer abs via cmov (2 instructions: subq + cmovge).
+// Sign-extend expected value for 32-bit CAS before entering LL/SC since ldl_l
+// sign-extends its 32-bit result to 64 bits.
+def : Pat<(atomic_cmp_swap_i32 GPRC:$ptr, GPRC:$cmp, GPRC:$swp),
+          (CAS32 GPRC:$ptr, (ADDLi GPRC:$cmp, 0), GPRC:$swp)>;
 
-//Stupid crazy arithmetic stuff:
-let AddedComplexity = 1 in {
+def : Pat<(abs GPRC:$RA),
+          (CMOVGEr GPRC:$RA, GPRC:$RA, (SUBQr R31, GPRC:$RA))>;
+
+// Scaled add/sub & multiply-by-constant strength reduction.
+let AddedComplexity = 2 in {
 def : Pat<(mul GPRC:$RA, 5), (S4ADDQr GPRC:$RA, GPRC:$RA)>;
 def : Pat<(mul GPRC:$RA, 9), (S8ADDQr GPRC:$RA, GPRC:$RA)>;
 def : Pat<(mul GPRC:$RA, 3), (S4SUBQr GPRC:$RA, GPRC:$RA)>;
 def : Pat<(mul GPRC:$RA, 7), (S8SUBQr GPRC:$RA, GPRC:$RA)>;
+def : Pat<(intop (mul GPRC:$RA, 5)), (S4ADDLr GPRC:$RA, GPRC:$RA)>;
+def : Pat<(intop (mul GPRC:$RA, 9)), (S8ADDLr GPRC:$RA, GPRC:$RA)>;
+def : Pat<(intop (mul GPRC:$RA, 3)), (S4SUBLr GPRC:$RA, GPRC:$RA)>;
+def : Pat<(intop (mul GPRC:$RA, 7)), (S8SUBLr GPRC:$RA, GPRC:$RA)>;
+}
 
-//slight tree expansion if we are multiplying near to a power of 2
-//n is above a power of 2
-def : Pat<(mul GPRC:$RA, immRem1:$imm), 
+let AddedComplexity = 1 in {
+// Near-power-of-2 multiply: n above a power of 2.
+def : Pat<(mul GPRC:$RA, immRem1:$imm),
           (ADDQr (SLi GPRC:$RA, (nearP2X immRem1:$imm)), GPRC:$RA)>;
-def : Pat<(mul GPRC:$RA, immRem2:$imm), 
+def : Pat<(mul GPRC:$RA, immRem2:$imm),
           (ADDQr (SLi GPRC:$RA, (nearP2X immRem2:$imm)), (ADDQr GPRC:$RA, GPRC:$RA))>;
 def : Pat<(mul GPRC:$RA, immRem3:$imm),
           (ADDQr (SLi GPRC:$RA, (nearP2X immRem3:$imm)), (S4SUBQr GPRC:$RA, GPRC:$RA))>;
@@ -1256,19 +1663,17 @@ def : Pat<(mul GPRC:$RA, immRem5:$imm),
 def : Pat<(mul GPRC:$RA, immRemP2:$imm),
           (ADDQr (SLi GPRC:$RA, (nearP2X immRemP2:$imm)), (SLi GPRC:$RA, (nearP2RemX immRemP2:$imm)))>;
 
-//n is below a power of 2
-//FIXME: figure out why something is truncating the imm to 32bits
-// this will fix 2007-11-27-mulneg3
-//def : Pat<(mul GPRC:$RA, immRem1n:$imm), 
-//          (SUBQr (SLr GPRC:$RA, (nearP2X immRem1n:$imm)), GPRC:$RA)>;
-//def : Pat<(mul GPRC:$RA, immRem2n:$imm), 
-//          (SUBQr (SLr GPRC:$RA, (nearP2X immRem2n:$imm)), (ADDQr GPRC:$RA, GPRC:$RA))>;
-//def : Pat<(mul GPRC:$RA, immRem3n:$imm),
-//          (SUBQr (SLr GPRC:$RA, (nearP2X immRem3n:$imm)), (S4SUBQr GPRC:$RA, GPRC:$RA))>;
-//def : Pat<(mul GPRC:$RA, immRem4n:$imm),
-//          (SUBQr (SLr GPRC:$RA, (nearP2X immRem4n:$imm)), (SLi GPRC:$RA, 2))>;
-//def : Pat<(mul GPRC:$RA, immRem5n:$imm),
-//          (SUBQr (SLr GPRC:$RA, (nearP2X immRem5n:$imm)), (S4ADDQr GPRC:$RA, GPRC:$RA))>;
-//def : Pat<(mul GPRC:$RA, immRemP2n:$imm),
-//          (SUBQr (SLr GPRC:$RA, (nearP2X immRemP2n:$imm)), (SLi GPRC:$RA, (nearP2RemX immRemP2n:$imm)))>;
+// Near-power-of-2 multiply: n below a power of 2 (using immediate shift SLi).
+def : Pat<(mul GPRC:$RA, immRem1n:$imm),
+          (SUBQr (SLi GPRC:$RA, (nearP2X immRem1n:$imm)), GPRC:$RA)>;
+def : Pat<(mul GPRC:$RA, immRem2n:$imm),
+          (SUBQr (SLi GPRC:$RA, (nearP2X immRem2n:$imm)), (ADDQr GPRC:$RA, GPRC:$RA))>;
+def : Pat<(mul GPRC:$RA, immRem3n:$imm),
+          (SUBQr (SLi GPRC:$RA, (nearP2X immRem3n:$imm)), (S4SUBQr GPRC:$RA, GPRC:$RA))>;
+def : Pat<(mul GPRC:$RA, immRem4n:$imm),
+          (SUBQr (SLi GPRC:$RA, (nearP2X immRem4n:$imm)), (SLi GPRC:$RA, 2))>;
+def : Pat<(mul GPRC:$RA, immRem5n:$imm),
+          (SUBQr (SLi GPRC:$RA, (nearP2X immRem5n:$imm)), (S4ADDQr GPRC:$RA, GPRC:$RA))>;
+def : Pat<(mul GPRC:$RA, immRemP2n:$imm),
+          (SUBQr (SLi GPRC:$RA, (nearP2X immRemP2n:$imm)), (SLi GPRC:$RA, (nearP2RemX immRemP2n:$imm)))>;
 } //Added complexity

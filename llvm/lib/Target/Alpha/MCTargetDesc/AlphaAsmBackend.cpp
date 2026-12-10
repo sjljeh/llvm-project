@@ -37,7 +37,10 @@ public:
     static const MCFixupKindInfo Infos[Alpha::NumTargetFixupKinds -
                                        FirstTargetFixupKind] = {
         {"fixup_Alpha_Branch", 0, 21, 0},   {"fixup_Alpha_REFHI", 0, 16, 0},
-        {"fixup_Alpha_REFLO", 0, 16, 0},    {"fixup_Alpha_LITERAL", 0, 16, 0},
+        {"fixup_Alpha_REFLO", 0, 16, 0},    {"fixup_Alpha_REFQ3", 0, 16, 0},
+        {"fixup_Alpha_REFQ2", 0, 16, 0},    {"fixup_Alpha_REFQ1", 0, 16, 0},
+        {"fixup_Alpha_SECRELHI", 0, 16, 0}, {"fixup_Alpha_SECRELLO", 0, 16, 0},
+        {"fixup_Alpha_LITERAL", 0, 16, 0},
         {"fixup_Alpha_LITUSE", 0, 0, 0},    {"fixup_Alpha_GPDISP", 0, 0, 0},
         {"fixup_Alpha_BRSGP", 0, 21, 0},    {"fixup_Alpha_HINT", 0, 14, 0},
         {"fixup_Alpha_GPREL16", 0, 16, 0},  {"fixup_Alpha_TLSGD", 0, 16, 0},
@@ -124,11 +127,11 @@ public:
                                      (static_cast<uint32_t>(Disp) & 0x1fffff));
       return;
     }
-    case Alpha::fixup_Alpha_REFHI: {
-      // Both resolved `ldah hi; lda lo` pairs and COFF IMAGE_REL_ALPHA_REFHI +
-      // IMAGE_REL_ALPHA_PAIR relocations pair the high half with a signed
-      // 16-bit low addend, so always round the high half with +0x8000.
-      // (Unresolved ELF fixups already returned early above.)
+    case Alpha::fixup_Alpha_REFHI:
+    case Alpha::fixup_Alpha_REFQ2:
+    case Alpha::fixup_Alpha_SECRELHI: {
+      // Paired with a signed 16-bit low addend, so round the high half with
+      // +0x8000. (Unresolved ELF fixups already returned early above.)
       Value += 0x8000;
       uint32_t Inst = support::endian::read32le(Data);
       support::endian::write32le(
@@ -136,7 +139,19 @@ public:
                     ((static_cast<uint32_t>(Value >> 16)) & 0xffff));
       return;
     }
-    case Alpha::fixup_Alpha_REFLO: {
+    case Alpha::fixup_Alpha_REFQ3: {
+      // Bits 47:32 of a 48-bit address, rounded for both signed 16-bit low
+      // halves (+0x80008000).
+      Value += 0x80008000ULL;
+      uint32_t Inst = support::endian::read32le(Data);
+      support::endian::write32le(
+          Data, (Inst & 0xffff0000) |
+                    ((static_cast<uint32_t>(Value >> 32)) & 0xffff));
+      return;
+    }
+    case Alpha::fixup_Alpha_REFLO:
+    case Alpha::fixup_Alpha_REFQ1:
+    case Alpha::fixup_Alpha_SECRELLO: {
       uint32_t Inst = support::endian::read32le(Data);
       support::endian::write32le(
           Data, (Inst & 0xffff0000) | (static_cast<uint32_t>(Value) & 0xffff));
@@ -186,6 +201,8 @@ public:
     }
   }
 
+  bool isTASO() const { return IsTASO; }
+
   std::unique_ptr<MCObjectTargetWriter>
   createObjectTargetWriter() const override {
     if (TT.isOSBinFormatCOFF()) {
@@ -219,4 +236,8 @@ MCAsmBackend *llvm::createAlphaAsmBackend(const Target &T,
   bool IsTASO =
       Options.getABIName() == "taso" || STI.hasFeature(Alpha::FeatureTASO);
   return new AlphaAsmBackend(STI.getTargetTriple(), IsTASO);
+}
+
+bool llvm::isAlphaAsmBackendTASO(const MCAsmBackend &AB) {
+  return static_cast<const AlphaAsmBackend &>(AB).isTASO();
 }
