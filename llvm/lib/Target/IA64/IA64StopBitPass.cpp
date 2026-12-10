@@ -47,20 +47,265 @@ static bool isNonRealSkipInstr(const MachineInstr &MI) {
          MI.isTransient() || MI.isBundle();
 }
 
+/// Return true if \p MI is a predicated direct Format B1 conditional branch
+/// (`(p) br.cond.* target25` with `p != p0`), which may legally co-issue with
+/// a following direct B1 branch in an `.mbb` multi-way branch bundle on
+/// Itanium 2 / Montecito / Tukwila / Poulson when no DV exists.
+static bool isPredicatedDirectCondB1Branch(const MachineInstr &MI) {
+  switch (MI.getOpcode()) {
+  case IA64::BR_COND_SPTK_FEW:
+  case IA64::BR_COND_SPTK_FEW_CLR:
+  case IA64::BR_COND_SPTK_MANY:
+  case IA64::BR_COND_SPTK_MANY_CLR:
+  case IA64::BR_COND_SPNT_FEW:
+  case IA64::BR_COND_SPNT_FEW_CLR:
+  case IA64::BR_COND_SPNT_MANY:
+  case IA64::BR_COND_SPNT_MANY_CLR:
+  case IA64::BR_COND_DPTK_FEW:
+  case IA64::BR_COND_DPTK_FEW_CLR:
+  case IA64::BR_COND_DPTK_MANY:
+  case IA64::BR_COND_DPTK_MANY_CLR:
+  case IA64::BR_COND_DPNT_FEW:
+  case IA64::BR_COND_DPNT_FEW_CLR:
+  case IA64::BR_COND_DPNT_MANY:
+  case IA64::BR_COND_DPNT_MANY_CLR:
+    return MI.getNumOperands() >= 2 && MI.getOperand(1).isReg() &&
+           MI.getOperand(1).getReg() != IA64::P0;
+  default:
+    return false;
+  }
+}
+
+static bool isChkAOpcode(unsigned Opc) {
+  switch (Opc) {
+  case IA64::CHK_A_NC_R:
+  case IA64::CHK_A_CLR_R:
+  case IA64::CHK_A_NC_F:
+  case IA64::CHK_A_CLR_F:
+    return true;
+  default:
+    return false;
+  }
+}
+
+/// Return true if \p MI is an advanced load (`ld*.a`, `ld*.sa`, `ldf*.a`,
+/// `ldf*.sa`, `ldfp*.a`, `ldfp*.sa`) that allocates an ALAT entry.
+static bool isAdvancedLoadInstr(const MachineInstr &MI) {
+  if (!MI.mayLoad() || MI.mayStore())
+    return false;
+  const uint64_t TS = MI.getDesc().TSFlags;
+  if (IA64::getUnitKind(TS) != IA64::UnitM || IA64::isCheckLoad(TS))
+    return false;
+  switch (MI.getOpcode()) {
+  case IA64::LD1_A:
+  case IA64::LD1_A_NT1:
+  case IA64::LD1_A_NTA:
+  case IA64::LD1_A_REG:
+  case IA64::LD1_A_NT1_REG:
+  case IA64::LD1_A_NTA_REG:
+  case IA64::LD1_A_IMM:
+  case IA64::LD1_A_NT1_IMM:
+  case IA64::LD1_A_NTA_IMM:
+  case IA64::LD2_A:
+  case IA64::LD2_A_NT1:
+  case IA64::LD2_A_NTA:
+  case IA64::LD2_A_REG:
+  case IA64::LD2_A_NT1_REG:
+  case IA64::LD2_A_NTA_REG:
+  case IA64::LD2_A_IMM:
+  case IA64::LD2_A_NT1_IMM:
+  case IA64::LD2_A_NTA_IMM:
+  case IA64::LD4_A:
+  case IA64::LD4_A_NT1:
+  case IA64::LD4_A_NTA:
+  case IA64::LD4_A_REG:
+  case IA64::LD4_A_NT1_REG:
+  case IA64::LD4_A_NTA_REG:
+  case IA64::LD4_A_IMM:
+  case IA64::LD4_A_NT1_IMM:
+  case IA64::LD4_A_NTA_IMM:
+  case IA64::LD8_A:
+  case IA64::LD8_A_NT1:
+  case IA64::LD8_A_NTA:
+  case IA64::LD8_A_REG:
+  case IA64::LD8_A_NT1_REG:
+  case IA64::LD8_A_NTA_REG:
+  case IA64::LD8_A_IMM:
+  case IA64::LD8_A_NT1_IMM:
+  case IA64::LD8_A_NTA_IMM:
+  case IA64::LD1_SA:
+  case IA64::LD1_SA_NT1:
+  case IA64::LD1_SA_NTA:
+  case IA64::LD1_SA_REG:
+  case IA64::LD1_SA_NT1_REG:
+  case IA64::LD1_SA_NTA_REG:
+  case IA64::LD1_SA_IMM:
+  case IA64::LD1_SA_NT1_IMM:
+  case IA64::LD1_SA_NTA_IMM:
+  case IA64::LD2_SA:
+  case IA64::LD2_SA_NT1:
+  case IA64::LD2_SA_NTA:
+  case IA64::LD2_SA_REG:
+  case IA64::LD2_SA_NT1_REG:
+  case IA64::LD2_SA_NTA_REG:
+  case IA64::LD2_SA_IMM:
+  case IA64::LD2_SA_NT1_IMM:
+  case IA64::LD2_SA_NTA_IMM:
+  case IA64::LD4_SA:
+  case IA64::LD4_SA_NT1:
+  case IA64::LD4_SA_NTA:
+  case IA64::LD4_SA_REG:
+  case IA64::LD4_SA_NT1_REG:
+  case IA64::LD4_SA_NTA_REG:
+  case IA64::LD4_SA_IMM:
+  case IA64::LD4_SA_NT1_IMM:
+  case IA64::LD4_SA_NTA_IMM:
+  case IA64::LD8_SA:
+  case IA64::LD8_SA_NT1:
+  case IA64::LD8_SA_NTA:
+  case IA64::LD8_SA_REG:
+  case IA64::LD8_SA_NT1_REG:
+  case IA64::LD8_SA_NTA_REG:
+  case IA64::LD8_SA_IMM:
+  case IA64::LD8_SA_NT1_IMM:
+  case IA64::LD8_SA_NTA_IMM:
+  case IA64::LDFE_A:
+  case IA64::LDFE_A_NT1:
+  case IA64::LDFE_A_NTA:
+  case IA64::LDFE_A_REG:
+  case IA64::LDFE_A_NT1_REG:
+  case IA64::LDFE_A_NTA_REG:
+  case IA64::LDFE_A_IMM:
+  case IA64::LDFE_A_NT1_IMM:
+  case IA64::LDFE_A_NTA_IMM:
+  case IA64::LDF8_A:
+  case IA64::LDF8_A_NT1:
+  case IA64::LDF8_A_NTA:
+  case IA64::LDF8_A_REG:
+  case IA64::LDF8_A_NT1_REG:
+  case IA64::LDF8_A_NTA_REG:
+  case IA64::LDF8_A_IMM:
+  case IA64::LDF8_A_NT1_IMM:
+  case IA64::LDF8_A_NTA_IMM:
+  case IA64::LDFS_A:
+  case IA64::LDFS_A_NT1:
+  case IA64::LDFS_A_NTA:
+  case IA64::LDFS_A_REG:
+  case IA64::LDFS_A_NT1_REG:
+  case IA64::LDFS_A_NTA_REG:
+  case IA64::LDFS_A_IMM:
+  case IA64::LDFS_A_NT1_IMM:
+  case IA64::LDFS_A_NTA_IMM:
+  case IA64::LDFD_A:
+  case IA64::LDFD_A_NT1:
+  case IA64::LDFD_A_NTA:
+  case IA64::LDFD_A_REG:
+  case IA64::LDFD_A_NT1_REG:
+  case IA64::LDFD_A_NTA_REG:
+  case IA64::LDFD_A_IMM:
+  case IA64::LDFD_A_NT1_IMM:
+  case IA64::LDFD_A_NTA_IMM:
+  case IA64::LDFE_SA:
+  case IA64::LDFE_SA_NT1:
+  case IA64::LDFE_SA_NTA:
+  case IA64::LDFE_SA_REG:
+  case IA64::LDFE_SA_NT1_REG:
+  case IA64::LDFE_SA_NTA_REG:
+  case IA64::LDFE_SA_IMM:
+  case IA64::LDFE_SA_NT1_IMM:
+  case IA64::LDFE_SA_NTA_IMM:
+  case IA64::LDF8_SA:
+  case IA64::LDF8_SA_NT1:
+  case IA64::LDF8_SA_NTA:
+  case IA64::LDF8_SA_REG:
+  case IA64::LDF8_SA_NT1_REG:
+  case IA64::LDF8_SA_NTA_REG:
+  case IA64::LDF8_SA_IMM:
+  case IA64::LDF8_SA_NT1_IMM:
+  case IA64::LDF8_SA_NTA_IMM:
+  case IA64::LDFS_SA:
+  case IA64::LDFS_SA_NT1:
+  case IA64::LDFS_SA_NTA:
+  case IA64::LDFS_SA_REG:
+  case IA64::LDFS_SA_NT1_REG:
+  case IA64::LDFS_SA_NTA_REG:
+  case IA64::LDFS_SA_IMM:
+  case IA64::LDFS_SA_NT1_IMM:
+  case IA64::LDFS_SA_NTA_IMM:
+  case IA64::LDFD_SA:
+  case IA64::LDFD_SA_NT1:
+  case IA64::LDFD_SA_NTA:
+  case IA64::LDFD_SA_REG:
+  case IA64::LDFD_SA_NT1_REG:
+  case IA64::LDFD_SA_NTA_REG:
+  case IA64::LDFD_SA_IMM:
+  case IA64::LDFD_SA_NT1_IMM:
+  case IA64::LDFD_SA_NTA_IMM:
+  case IA64::LDFP8_A:
+  case IA64::LDFP8_A_NT1:
+  case IA64::LDFP8_A_NTA:
+  case IA64::LDFP8_A_INC:
+  case IA64::LDFP8_A_NT1_INC:
+  case IA64::LDFP8_A_NTA_INC:
+  case IA64::LDFPS_A:
+  case IA64::LDFPS_A_NT1:
+  case IA64::LDFPS_A_NTA:
+  case IA64::LDFPS_A_INC:
+  case IA64::LDFPS_A_NT1_INC:
+  case IA64::LDFPS_A_NTA_INC:
+  case IA64::LDFPD_A:
+  case IA64::LDFPD_A_NT1:
+  case IA64::LDFPD_A_NTA:
+  case IA64::LDFPD_A_INC:
+  case IA64::LDFPD_A_NT1_INC:
+  case IA64::LDFPD_A_NTA_INC:
+  case IA64::LDFP8_SA:
+  case IA64::LDFP8_SA_NT1:
+  case IA64::LDFP8_SA_NTA:
+  case IA64::LDFP8_SA_INC:
+  case IA64::LDFP8_SA_NT1_INC:
+  case IA64::LDFP8_SA_NTA_INC:
+  case IA64::LDFPS_SA:
+  case IA64::LDFPS_SA_NT1:
+  case IA64::LDFPS_SA_NTA:
+  case IA64::LDFPS_SA_INC:
+  case IA64::LDFPS_SA_NT1_INC:
+  case IA64::LDFPS_SA_NTA_INC:
+  case IA64::LDFPD_SA:
+  case IA64::LDFPD_SA_NT1:
+  case IA64::LDFPD_SA_NTA:
+  case IA64::LDFPD_SA_INC:
+  case IA64::LDFPD_SA_NT1_INC:
+  case IA64::LDFPD_SA_NTA_INC:
+    return true;
+  default:
+    return false;
+  }
+}
+
 static bool runIA64StopBitPass(MachineFunction &MF) {
   const IA64Subtarget &STI = MF.getSubtarget<IA64Subtarget>();
   const IA64InstrInfo *TII = STI.getInstrInfo();
+  const bool IsItanium1 = STI.isItanium1();
   bool Changed = false;
 
   for (MachineBasicBlock &MBB : MF) {
     IA64MCChecker Checker;
     bool SawTerminator = false;
+    bool GroupHasStore = false;
+    bool GroupHasAdvLoad = false;
+
+    auto resetGroupState = [&]() {
+      Checker.resetGroup();
+      GroupHasStore = false;
+      GroupHasAdvLoad = false;
+    };
 
     for (auto It = MBB.begin(), End = MBB.end(); It != End;) {
       MachineInstr &MI = *It++;
 
       if (MI.getOpcode() == IA64::STOP) {
-        Checker.resetGroup();
+        resetGroupState();
         continue;
       }
 
@@ -85,6 +330,8 @@ static bool runIA64StopBitPass(MachineFunction &MF) {
           Changed = true;
         }
         Checker.resetAll();
+        GroupHasStore = false;
+        GroupHasAdvLoad = false;
         if (MI.isTerminator()) {
           SawTerminator = true;
         } else if (EmitVolatileStops && !SawTerminator) {
@@ -102,6 +349,8 @@ static bool runIA64StopBitPass(MachineFunction &MF) {
           (MI.getOpcode() == IA64::MF || MI.getOpcode() == IA64::MF_A);
       SmallVector<std::string, 2> Diags;
       bool UsedMutex = false;
+      // Always check real architectural DVs even after SawTerminator so
+      // consecutive terminators never co-issue illegally.
       bool NeedsStopBefore =
           Checker.checkInstruction(TmpMC, *TII, Diags, &UsedMutex);
 
@@ -114,36 +363,64 @@ static bool runIA64StopBitPass(MachineFunction &MF) {
         NeedsStopBefore = true;
       }
 
+      // Itanium 1 (Merced) ALAT same-cycle restriction (Doc 245473-003):
+      // never co-issue `st` + `chk.a` or `ld.a` + `ld.c`/`chk.a` in the same
+      // instruction group.
+      if (IsItanium1 && Checker.hasInstructionsInGroup()) {
+        const bool IsChkA = isChkAOpcode(MI.getOpcode());
+        if ((GroupHasStore && IsChkA) ||
+            (GroupHasAdvLoad && (IA64::isCheckLoad(TS) || IsChkA))) {
+          NeedsStopBefore = true;
+        }
+      }
+
       if (NeedsStopBefore) {
         // Never insert non-terminator IA64::STOP after the first terminator
         // (MachineVerifier rejects non-terminators after terminators);
-        // IA64BundlerPass closes terminator bundles with EndStop = true.
+        // IA64BundlerPass enforces DV-checked stops between terminators too.
         if (!SawTerminator) {
           BuildMI(MBB, MI, MI.getDebugLoc(), TII->get(IA64::STOP));
           ++NumStopBitsInserted;
           Changed = true;
         }
-        Checker.resetGroup();
+        resetGroupState();
       } else if (UsedMutex) {
         ++NumMutexCoIssues;
       }
 
       Checker.recordInstruction(TmpMC, *TII);
+      if (MI.mayStore())
+        GroupHasStore = true;
+      if (isAdvancedLoadInstr(MI))
+        GroupHasAdvLoad = true;
+
+      // On Itanium 2/9100/9300/Poulson, allow a predicated direct B1
+      // conditional branch to co-issue with a following direct B1 branch in
+      // an `.mbb` multi-way branch bundle (guarded by DV checks above and in
+      // IA64BundlerPass). Always force a stop after calls, returns, br.ia,
+      // counted/modulo branches (PlaceSlot2), brl (PlaceLast), indirect
+      // branches, unconditional branches, and any branch on Itanium 1.
+      const bool AllowMultiWayAfter =
+          !IsItanium1 && isPredicatedDirectCondB1Branch(MI) &&
+          !IA64::isPlaceLast(TS) && !IA64::isPlaceSlot2(TS) && !MI.isCall() &&
+          !MI.isReturn() && !MI.isIndirectBranch();
 
       const bool NeedsStopAfter =
-          IA64::isPlaceLast(TS) || (TS & IA64::TSFlagsPlaceStopAfter) != 0 ||
-          IsMemFence || MI.isBranch() || MI.isCall() || MI.isReturn();
+          IA64::isPlaceLast(TS) || IA64::isPlaceSlot2(TS) ||
+          (TS & IA64::TSFlagsPlaceStopAfter) != 0 || IsMemFence ||
+          MI.isCall() || MI.isReturn() || MI.isIndirectBranch() ||
+          (MI.isBranch() && !AllowMultiWayAfter);
 
       if (MI.isTerminator()) {
         SawTerminator = true;
         if (NeedsStopAfter)
-          Checker.resetGroup();
+          resetGroupState();
         if (MI.isCall())
           Checker.clearPredRelations();
       } else if (NeedsStopAfter) {
         BuildMI(MBB, It, MI.getDebugLoc(), TII->get(IA64::STOP));
         ++NumStopBitsInserted;
-        Checker.resetGroup();
+        resetGroupState();
         if (MI.isCall())
           Checker.clearPredRelations();
         Changed = true;

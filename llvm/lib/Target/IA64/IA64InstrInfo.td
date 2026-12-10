@@ -34,7 +34,8 @@ def HasPoulson    : Predicate<"Subtarget->hasPoulson()">,
 
 // Architectural stop-bit marker (`;;`) inserted between instruction groups
 // prior to 128-bit bundle packetization.
-let isMeta = 1, hasSideEffects = 0, mayLoad = 0, mayStore = 0 in
+let isMeta = 1, hasNoSchedulingInfo = 1, hasSideEffects = 0, mayLoad = 0,
+    mayStore = 0 in
 def STOP : IA64Pseudo<(outs), (ins), ";;">;
 
 // Assembler-only pseudo instructions for immediate shift aliases whose encoded
@@ -45,6 +46,7 @@ class IA64AsmShiftPseudo<dag iops, string asmstr>
   let isPseudo = 1;
   let isCodeGenOnly = 0;
   let isAsmParserOnly = 1;
+  let hasNoSchedulingInfo = 1;
   let IsPredicated = 1;
   let Size = 0;
 }
@@ -65,6 +67,7 @@ class IA64AsmCmpImmPseudo<string asmstr>
   let isPseudo = 1;
   let isCodeGenOnly = 0;
   let isAsmParserOnly = 1;
+  let hasNoSchedulingInfo = 1;
   let isCompare = 1;
   let IsPredicated = 1;
   let Size = 0;
@@ -234,13 +237,13 @@ def PSHRADD2  : FmtA10<0x6, "pshradd2 $r1 = $r2, $ct2, $r3">;
 multiclass IA64IntLoadHint<bits<6> x6, string mnem, bit isChk = 0,
                            SchedWrite loadWrite = WriteLoad> {
   let IsCheckLoad = isChk in {
-    let SchedRW = [loadWrite] in {
+    let SchedRW = [loadWrite, ReadMemAddr] in {
       def ""       : FmtM1<x6, 0b00, mnem # " $r1 = [$r3]">;
       def _NT1     : FmtM1<x6, 0b01, mnem # ".nt1 $r1 = [$r3]">;
       def _NTA     : FmtM1<x6, 0b11, mnem # ".nta $r1 = [$r3]">;
     }
 
-    let SchedRW = [loadWrite, WriteAdr] in {
+    let SchedRW = [loadWrite, WriteAdr, ReadMemAddr] in {
       def _REG     : FmtM2<x6, 0b00, mnem # " $r1 = [$r3_wb], $r2">;
       def _NT1_REG : FmtM2<x6, 0b01, mnem # ".nt1 $r1 = [$r3_wb], $r2">;
       def _NTA_REG : FmtM2<x6, 0b11, mnem # ".nta $r1 = [$r3_wb], $r2">;
@@ -293,7 +296,7 @@ defm LD8_C_CLR_ACQ : IA64IntLoadHint<0x2B, "ld8.c.clr.acq", 1>;
 
 // ELF linker-relaxable GOT load `ld8.mov r1 = [r3], sym` (encodes identically
 // to ld8 M1 plus an R_IA_64_LDXMOV fixup; skipped by disassembler).
-let isAsmParserOnly = 1, mayLoad = 1, SchedRW = [WriteLoad] in
+let isAsmParserOnly = 1, mayLoad = 1, SchedRW = [WriteLoad, ReadMemAddr] in
 def LD8_MOV : IA64PredInst<(outs GR:$r1), (ins GR:$r3, imm64:$sym),
                            "ld8.mov $r1 = [$r3], $sym", UnitM, "M"> {
   bits<7> r1;
@@ -329,19 +332,26 @@ let Uses = [AR36], Defs = [AR36] in
 defm ST8_SPILL : IA64IntStoreHint<0x3B, "st8.spill">;
 
 // Floating-Point Loads (Formats M6, M7, M8).
-multiclass IA64FPLoadHint<bits<6> x6, string mnem, bit isChk = 0> {
+// Advanced and check FP loads (.a/.sa/.c.*) issue only to M0/M1 on It2-9300
+// (WriteFPLoadPair), while non-advanced loads issue to M0-M3 (WriteFPLoad).
+multiclass IA64FPLoadHint<bits<6> x6, string mnem, bit isChk = 0,
+                          SchedWrite fpLoadWrite = WriteFPLoad> {
   let IsCheckLoad = isChk in {
-    def ""       : FmtM6<x6, 0b00, mnem # " $f1 = [$r3]">;
-    def _NT1     : FmtM6<x6, 0b01, mnem # ".nt1 $f1 = [$r3]">;
-    def _NTA     : FmtM6<x6, 0b11, mnem # ".nta $f1 = [$r3]">;
+    let SchedRW = [fpLoadWrite, ReadMemAddr] in {
+      def ""       : FmtM6<x6, 0b00, mnem # " $f1 = [$r3]">;
+      def _NT1     : FmtM6<x6, 0b01, mnem # ".nt1 $f1 = [$r3]">;
+      def _NTA     : FmtM6<x6, 0b11, mnem # ".nta $f1 = [$r3]">;
+    }
 
-    def _REG     : FmtM7<x6, 0b00, mnem # " $f1 = [$r3_wb], $r2">;
-    def _NT1_REG : FmtM7<x6, 0b01, mnem # ".nt1 $f1 = [$r3_wb], $r2">;
-    def _NTA_REG : FmtM7<x6, 0b11, mnem # ".nta $f1 = [$r3_wb], $r2">;
+    let SchedRW = [fpLoadWrite, WriteAdr, ReadMemAddr] in {
+      def _REG     : FmtM7<x6, 0b00, mnem # " $f1 = [$r3_wb], $r2">;
+      def _NT1_REG : FmtM7<x6, 0b01, mnem # ".nt1 $f1 = [$r3_wb], $r2">;
+      def _NTA_REG : FmtM7<x6, 0b11, mnem # ".nta $f1 = [$r3_wb], $r2">;
 
-    def _IMM     : FmtM8<x6, 0b00, mnem # " $f1 = [$r3_wb], $imm9">;
-    def _NT1_IMM : FmtM8<x6, 0b01, mnem # ".nt1 $f1 = [$r3_wb], $imm9">;
-    def _NTA_IMM : FmtM8<x6, 0b11, mnem # ".nta $f1 = [$r3_wb], $imm9">;
+      def _IMM     : FmtM8<x6, 0b00, mnem # " $f1 = [$r3_wb], $imm9">;
+      def _NT1_IMM : FmtM8<x6, 0b01, mnem # ".nt1 $f1 = [$r3_wb], $imm9">;
+      def _NTA_IMM : FmtM8<x6, 0b11, mnem # ".nta $f1 = [$r3_wb], $imm9">;
+    }
   }
 }
 
@@ -353,23 +363,23 @@ defm LDFE_S     : IA64FPLoadHint<0x04, "ldfe.s",     0>;
 defm LDF8_S     : IA64FPLoadHint<0x05, "ldf8.s",     0>;
 defm LDFS_S     : IA64FPLoadHint<0x06, "ldfs.s",     0>;
 defm LDFD_S     : IA64FPLoadHint<0x07, "ldfd.s",     0>;
-defm LDFE_A     : IA64FPLoadHint<0x08, "ldfe.a",     0>;
-defm LDF8_A     : IA64FPLoadHint<0x09, "ldf8.a",     0>;
-defm LDFS_A     : IA64FPLoadHint<0x0A, "ldfs.a",     0>;
-defm LDFD_A     : IA64FPLoadHint<0x0B, "ldfd.a",     0>;
-defm LDFE_SA    : IA64FPLoadHint<0x0C, "ldfe.sa",    0>;
-defm LDF8_SA    : IA64FPLoadHint<0x0D, "ldf8.sa",    0>;
-defm LDFS_SA    : IA64FPLoadHint<0x0E, "ldfs.sa",    0>;
-defm LDFD_SA    : IA64FPLoadHint<0x0F, "ldfd.sa",    0>;
+defm LDFE_A     : IA64FPLoadHint<0x08, "ldfe.a",     0, WriteFPLoadPair>;
+defm LDF8_A     : IA64FPLoadHint<0x09, "ldf8.a",     0, WriteFPLoadPair>;
+defm LDFS_A     : IA64FPLoadHint<0x0A, "ldfs.a",     0, WriteFPLoadPair>;
+defm LDFD_A     : IA64FPLoadHint<0x0B, "ldfd.a",     0, WriteFPLoadPair>;
+defm LDFE_SA    : IA64FPLoadHint<0x0C, "ldfe.sa",    0, WriteFPLoadPair>;
+defm LDF8_SA    : IA64FPLoadHint<0x0D, "ldf8.sa",    0, WriteFPLoadPair>;
+defm LDFS_SA    : IA64FPLoadHint<0x0E, "ldfs.sa",    0, WriteFPLoadPair>;
+defm LDFD_SA    : IA64FPLoadHint<0x0F, "ldfd.sa",    0, WriteFPLoadPair>;
 defm LDF_FILL   : IA64FPLoadHint<0x1B, "ldf.fill",   0>;
-defm LDFE_C_CLR : IA64FPLoadHint<0x20, "ldfe.c.clr", 1>;
-defm LDF8_C_CLR : IA64FPLoadHint<0x21, "ldf8.c.clr", 1>;
-defm LDFS_C_CLR : IA64FPLoadHint<0x22, "ldfs.c.clr", 1>;
-defm LDFD_C_CLR : IA64FPLoadHint<0x23, "ldfd.c.clr", 1>;
-defm LDFE_C_NC  : IA64FPLoadHint<0x24, "ldfe.c.nc",  1>;
-defm LDF8_C_NC  : IA64FPLoadHint<0x25, "ldf8.c.nc",  1>;
-defm LDFS_C_NC  : IA64FPLoadHint<0x26, "ldfs.c.nc",  1>;
-defm LDFD_C_NC  : IA64FPLoadHint<0x27, "ldfd.c.nc",  1>;
+defm LDFE_C_CLR : IA64FPLoadHint<0x20, "ldfe.c.clr", 1, WriteFPLoadPair>;
+defm LDF8_C_CLR : IA64FPLoadHint<0x21, "ldf8.c.clr", 1, WriteFPLoadPair>;
+defm LDFS_C_CLR : IA64FPLoadHint<0x22, "ldfs.c.clr", 1, WriteFPLoadPair>;
+defm LDFD_C_CLR : IA64FPLoadHint<0x23, "ldfd.c.clr", 1, WriteFPLoadPair>;
+defm LDFE_C_NC  : IA64FPLoadHint<0x24, "ldfe.c.nc",  1, WriteFPLoadPair>;
+defm LDF8_C_NC  : IA64FPLoadHint<0x25, "ldf8.c.nc",  1, WriteFPLoadPair>;
+defm LDFS_C_NC  : IA64FPLoadHint<0x26, "ldfs.c.nc",  1, WriteFPLoadPair>;
+defm LDFD_C_NC  : IA64FPLoadHint<0x27, "ldfd.c.nc",  1, WriteFPLoadPair>;
 
 // Floating-Point Load Pairs (Formats M11, M12).
 multiclass IA64FPLoadPairHint<bits<6> x6, string mnem, string incStr,
@@ -573,7 +583,7 @@ class FmtM1_16<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{12-6}  = r1;
   let Defs = [AR25];
   let mayLoad = 1;
-  let SchedRW = [WriteAtomic];
+  let SchedRW = [WriteAtomic, ReadMemAddr];
 }
 
 multiclass IA64Ld16Hint<bits<6> x6, string mnem> {
@@ -605,7 +615,7 @@ class FmtM4_16<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{12-6}  = 0b0000000;
   let Uses = [AR25];
   let mayStore = 1;
-  let SchedRW = [WriteStore];
+  let SchedRW = [WriteStore, ReadMemAddr];
 }
 
 multiclass IA64St16Hint<bits<6> x6, string mnem> {
@@ -641,6 +651,7 @@ def CHK_A_CLR_F  : FmtM22<0b111, FR, "chk.a.clr $r1, $target25">;
 
 // Serialization, Memory Ordering, ALAT & RSE Management (Formats M24..M28).
 let mayLoad = 1, mayStore = 1 in {
+  let SchedRW = [WriteSysMLd] in
   def INVALA     : FmtM24<0b01, 0x0, "invala">;
   def FWB        : FmtM24<0b10, 0x0, "fwb">;
   def MF         : FmtM24<0b10, 0x2, "mf">;
@@ -892,7 +903,7 @@ def ZXT4   : FmtI29<0x12, "zxt4 $r1 = $r3">;
 def SXT1   : FmtI29<0x14, "sxt1 $r1 = $r3">;
 def SXT2   : FmtI29<0x15, "sxt2 $r1 = $r3">;
 def SXT4   : FmtI29<0x16, "sxt4 $r1 = $r3">;
-let SchedRW = [WriteShiftVar] in {
+let SchedRW = [WriteBitCnt] in {
   def CZX1_L : FmtI29<0x18, "czx1.l $r1 = $r3">;
   def CZX2_L : FmtI29<0x19, "czx2.l $r1 = $r3">;
   def CZX1_R : FmtI29<0x1C, "czx1.r $r1 = $r3">;
@@ -1912,7 +1923,8 @@ def sub64_xform : SDNodeXForm<imm, [{
 // CodeGen-Only Pseudo Instructions (zero impact on AsmParser / Disassembler)
 //===----------------------------------------------------------------------===//
 
-let Defs = [R12], Uses = [R12], hasSideEffects = 1 in {
+let Defs = [R12], Uses = [R12], hasSideEffects = 1,
+    hasNoSchedulingInfo = 1 in {
   def ADJCALLSTACKDOWN : IA64Pseudo<(outs), (ins i64imm:$amt1, i64imm:$amt2),
                                     "", [(callseq_start timm:$amt1, timm:$amt2)]>;
   def ADJCALLSTACKUP   : IA64Pseudo<(outs), (ins i64imm:$amt1, i64imm:$amt2),
@@ -1920,16 +1932,17 @@ let Defs = [R12], Uses = [R12], hasSideEffects = 1 in {
 }
 
 // Direct, long, indirect (Plabel/.opd), and tail call pseudos.
-let isCall = 1, Defs = [B0, AR64], Uses = [R1, R12] in {
+let isCall = 1, Defs = [B0, AR64], Uses = [R1, R12], SchedRW = [WriteBr] in {
   def PSEUDO_CALL_DIRECT : IA64Pseudo<(outs), (ins brtarget25:$target)>;
   def PSEUDO_CALL_LONG   : IA64Pseudo<(outs), (ins brtarget64:$target)>;
 }
 
-let isCall = 1, Defs = [B0, B6, AR64, R1], Uses = [R1, R12] in
+let isCall = 1, Defs = [B0, B6, AR64, R1], Uses = [R1, R12],
+    SchedRW = [WriteBr] in
 def PSEUDO_CALL_INDIRECT : IA64Pseudo<(outs), (ins GR:$fptr)>;
 
 let isCall = 1, isTerminator = 1, isReturn = 1, isBarrier = 1,
-    Uses = [R1, R12] in
+    Uses = [R1, R12], SchedRW = [WriteBr] in
 def PSEUDO_TAIL_CALL : IA64Pseudo<(outs), (ins brtarget25:$target)>;
 
 // CodeGen-only unconditional branch barriers (identical B1/B4 hardware encoding
@@ -1950,7 +1963,21 @@ let isCodeGenOnly = 1, isBranch = 1, isTerminator = 1, isBarrier = 1,
     let Inst{8-6}   = 0b000;
   }
 
-  let isIndirectBranch = 1 in
+  def BR_UNCOND_SPTK_MANY
+      : IA64NoPredInst<(outs), (ins brtarget25:$target25),
+                       "br.cond.sptk.many $target25", UnitB, ""> {
+    bits<21> target25;
+    let Inst{40-37} = 0b0100;
+    let Inst{36}    = target25{20};
+    let Inst{35}    = 0b0;
+    let Inst{34-33} = 0b00;
+    let Inst{32-13} = target25{19-0};
+    let Inst{12}    = 0b1;
+    let Inst{11-9}  = 0b000;
+    let Inst{8-6}   = 0b000;
+  }
+
+  let isIndirectBranch = 1, SchedRW = [WriteBr, ReadBrReg] in
   def BR_UNCOND_IND_SPTK_FEW
       : IA64NoPredInst<(outs), (ins BR:$b2),
                        "br.cond.sptk.few $b2", UnitB, ""> {
@@ -1968,28 +1995,31 @@ let isCodeGenOnly = 1, isBranch = 1, isTerminator = 1, isBarrier = 1,
   }
 }
 
-let isReturn = 1, isTerminator = 1, isBarrier = 1, Uses = [AR64, R12] in
+let isReturn = 1, isTerminator = 1, isBarrier = 1, Uses = [AR64, R12],
+    SchedRW = [WriteBr] in
 def PSEUDO_RET : IA64Pseudo<(outs), (ins), "", [(IA64retflag)]>;
 
 // Windows IA-64 EH funclet return pseudos (lowered in IA64AsmPrinter so
 // WinException::computeCallSiteTable / getEHScopeMembership can inspect
 // isEHScopeReturn and TII::getCatchReturnOpcode).
 let isBarrier = 1, isReturn = 1, isTerminator = 1, isEHScopeReturn = 1,
-    hasSideEffects = 1, hasCtrlDep = 1, Uses = [AR64, R12] in
+    hasSideEffects = 1, hasCtrlDep = 1, Uses = [AR64, R12],
+    SchedRW = [WriteBr] in
 def CLEANUPRET : IA64Pseudo<(outs), (ins), "", [(cleanupret bb)]>;
 
 let isBarrier = 1, isReturn = 1, isTerminator = 1, isEHScopeReturn = 1,
     hasSideEffects = 1, hasCtrlDep = 1, Defs = [R8],
-    Uses = [R1, AR64, R12] in
+    Uses = [R1, AR64, R12], SchedRW = [WriteBr] in
 def CATCHRET : IA64Pseudo<(outs), (ins brtarget25:$dst, brtarget25:$from),
                           "", [(catchret bb:$dst, bb:$from)]>;
 
 // 64-bit constant & symbol address materialization pseudos.
-let isMoveImm = 1, isReMaterializable = 1, isAsCheapAsAMove = 1 in
+let isMoveImm = 1, isReMaterializable = 1, isAsCheapAsAMove = 1,
+    SchedRW = [WriteMovl] in
 def PSEUDO_MOV_IMM64 : IA64Pseudo<(outs GR:$dst), (ins i64imm:$imm), "",
                                   [(set GR:$dst, imm:$imm)]>;
 
-let isReMaterializable = 1, Uses = [R1] in {
+let isReMaterializable = 1, Uses = [R1], SchedRW = [WritePseudoAddr] in {
   def PSEUDO_LOAD_GLOBAL_ADDR
       : IA64Pseudo<(outs GR:$dst), (ins i64imm:$sym), "",
                    [(set GR:$dst, (IA64load_global_addr tglobaladdr:$sym))]>;
@@ -1999,7 +2029,7 @@ let isReMaterializable = 1, Uses = [R1] in {
 }
 
 // Integer multiply via FP unit (setf.sig + xma.{l,h,hu} + getf.sig).
-let Defs = [F6, F7] in {
+let Defs = [F6, F7], SchedRW = [WritePseudoMul] in {
   def PSEUDO_MUL64   : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs), "",
                                   [(set GR:$dst, (mul GR:$lhs, GR:$rhs))]>;
   def PSEUDO_MULH64  : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs), "",
@@ -2011,7 +2041,8 @@ let Defs = [F6, F7] in {
 // Inline integer division / remainder via frcpa.s1 Newton-Raphson +
 // Windows div-by-zero trap ((p15) break.m 1).
 let Constraints = "@earlyclobber $dst",
-    Defs = [F6, F7, F12, F13, F14, F15, P6, P15] in {
+    Defs = [F6, F7, F12, F13, F14, F15, P6, P15],
+    SchedRW = [WritePseudoDiv] in {
   def PSEUDO_SDIV64 : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs), "",
                                  [(set GR:$dst, (sdiv GR:$lhs, GR:$rhs))]>;
   def PSEUDO_UDIV64 : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs), "",
@@ -2024,40 +2055,46 @@ let Constraints = "@earlyclobber $dst",
 
 // Inline FP division & square root via frcpa / frsqrta Newton-Raphson.
 let Constraints = "@earlyclobber $dst",
-    Defs = [F6, F7, F12, F13, F14, F15, P6] in {
+    Defs = [F6, F7, F12, F13, F14, F15, P6],
+    SchedRW = [WritePseudoDiv] in {
   def PSEUDO_FDIV_S  : IA64Pseudo<(outs FR:$dst), (ins FR:$lhs, FR:$rhs)>;
   def PSEUDO_FDIV_D  : IA64Pseudo<(outs FR:$dst), (ins FR:$lhs, FR:$rhs)>;
 }
 let Constraints = "@earlyclobber $dst",
-    Defs = [R14, F6, F7, F12, F13, F14, F15, P6] in {
+    Defs = [R14, F6, F7, F12, F13, F14, F15, P6],
+    SchedRW = [WritePseudoDiv] in {
   def PSEUDO_FSQRT_S : IA64Pseudo<(outs FR:$dst), (ins FR:$src)>;
   def PSEUDO_FSQRT_D : IA64Pseudo<(outs FR:$dst), (ins FR:$src)>;
 }
 
 // Branch pseudos (lowered to BR_COND_* / MOV_TO_BR + BR_COND_IND_*).
 let isBranch = 1, isTerminator = 1 in {
+  let SchedRW = [WriteBr, ReadBrPred] in
   def PSEUDO_BR_COND : IA64Pseudo<(outs), (ins PR_NO0:$pred, brtarget25:$target),
                                   "", [(IA64br_cond PR_NO0:$pred, bb:$target)]>;
-  let isBarrier = 1 in
+  let isBarrier = 1, SchedRW = [WriteBr] in
   def PSEUDO_BR      : IA64Pseudo<(outs), (ins brtarget25:$target),
                                   "", [(br bb:$target)]>;
-  let isBarrier = 1, isIndirectBranch = 1, Defs = [B6] in
+  let isBarrier = 1, isIndirectBranch = 1, Defs = [B6], SchedRW = [WriteBr] in
   def PSEUDO_BR_IND  : IA64Pseudo<(outs), (ins GR:$target),
                                   "", [(brind GR:$target)]>;
 }
 
-// Predicated select pseudos (expanded to unconditional false + predicated true).
+// Predicated select pseudos (expanded to mutex co-issue or serial select).
 let isSelect = 1, Constraints = "@earlyclobber $dst" in {
+  let SchedRW = [WritePseudoSelect] in
   def PSEUDO_SELECT_GR : IA64Pseudo<(outs GR:$dst),
                                     (ins PR_NO0:$pred, GR:$tval, GR:$fval), "",
                                     [(set GR:$dst, (select PR_NO0:$pred, GR:$tval, GR:$fval))]>;
+  let SchedRW = [WritePseudoSelectFP] in
   def PSEUDO_SELECT_FR : IA64Pseudo<(outs FR:$dst),
                                     (ins PR_NO0:$pred, FR:$tval, FR:$fval)>;
 }
 
 // Windows IA-64 stack probe call (mov r26 = size ;; brl.call b7 = .__chkstk).
 let isCall = 1, hasSideEffects = 1, Uses = [R12],
-    Defs = [R26, R27, R28, R29, R30, P6, B7, AR64] in {
+    Defs = [R26, R27, R28, R29, R30, P6, B7, AR64],
+    SchedRW = [WriteBr] in {
   def PSEUDO_CHKSTK     : IA64Pseudo<(outs), (ins i64imm:$size)>;
   def PSEUDO_CHKSTK_REG : IA64Pseudo<(outs), (ins GR:$size)>;
 }
@@ -2065,46 +2102,50 @@ let isCall = 1, hasSideEffects = 1, Uses = [R12],
 // RSE stacked-local save/restore pseudos expanded by IA64RSEFrameFinalizer
 // once SaveGpReg / SavePfsReg / SaveRpReg / SaveSpReg / SaveUnatReg are assigned.
 let hasSideEffects = 1 in {
-  let Uses = [R1] in
+  let Uses = [R1], SchedRW = [WriteALU] in
   def PSEUDO_GP_SAVE      : IA64Pseudo<(outs), (ins)>;
-  let Defs = [R1] in
+  let Defs = [R1], SchedRW = [WriteALU] in
   def PSEUDO_GP_RESTORE   : IA64Pseudo<(outs), (ins)>;
 
-  let Uses = [AR64] in
+  let Uses = [AR64], SchedRW = [WriteNop] in
   def PSEUDO_PFS_SAVE     : IA64Pseudo<(outs), (ins)>;
-  let Defs = [AR64] in
+  let Defs = [AR64], SchedRW = [WriteSysI] in
   def PSEUDO_PFS_RESTORE  : IA64Pseudo<(outs), (ins)>;
 
-  let Uses = [B0] in
+  let Uses = [B0], SchedRW = [WriteMovFromBr] in
   def PSEUDO_RP_SAVE      : IA64Pseudo<(outs), (ins)>;
-  let Defs = [B0] in
+  let Defs = [B0], SchedRW = [WriteMovToBr] in
   def PSEUDO_RP_RESTORE   : IA64Pseudo<(outs), (ins)>;
 
-  let Uses = [R12] in
+  let Uses = [R12], SchedRW = [WriteALU] in
   def PSEUDO_SP_SAVE      : IA64Pseudo<(outs), (ins)>;
-  let Defs = [R12] in
+  let Defs = [R12], SchedRW = [WriteALU] in
   def PSEUDO_SP_RESTORE   : IA64Pseudo<(outs), (ins)>;
 
-  let Uses = [AR36] in
+  let Uses = [AR36], SchedRW = [WriteSysM2] in
   def PSEUDO_UNAT_SAVE       : IA64Pseudo<(outs), (ins)>;
-  let Defs = [AR36] in
+  let Defs = [AR36], SchedRW = [WriteSysM2] in
   def PSEUDO_UNAT_RESTORE    : IA64Pseudo<(outs), (ins)>;
 
-  let Uses = [AR36] in
+  let Uses = [AR36], SchedRW = [WriteSysM2] in
   def PSEUDO_PRIUNAT_SAVE    : IA64Pseudo<(outs), (ins)>;
-  let Defs = [AR36] in
+  let Defs = [AR36], SchedRW = [WriteSysM2] in
   def PSEUDO_PRIUNAT_RESTORE : IA64Pseudo<(outs), (ins)>;
 
-  def PSEUDO_PR_SAVE      : IA64Pseudo<(outs), (ins)>;
-  def PSEUDO_PR_RESTORE   : IA64Pseudo<(outs), (ins)>;
+  let SchedRW = [WriteSysI] in {
+    def PSEUDO_PR_SAVE      : IA64Pseudo<(outs), (ins)>;
+    def PSEUDO_PR_RESTORE   : IA64Pseudo<(outs), (ins)>;
+  }
 }
 
 // Frame-index address materialization & register spill/reload pseudos
 // eliminated by IA64RegisterInfo::eliminateFrameIndex.
+let SchedRW = [WriteALU] in
 def PSEUDO_FI_ADDR : IA64Pseudo<(outs GR:$dst), (ins i64imm:$fi, i64imm:$off)>;
 
 // Post-RA branch-to-branch copy pseudo (IA-64 has no architectural
 // `mov b1 = b2`; expanded via a scratch GR in IA64ExpandPseudoPass).
+let SchedRW = [WriteMovToBr] in
 def PSEUDO_COPY_BR : IA64Pseudo<(outs BR:$dst), (ins BR:$src)>;
 
 // Architectural register read/write pseudos for llvm.ia64.getreg / setreg / bsp
@@ -2113,7 +2154,7 @@ def PSEUDO_COPY_BR : IA64Pseudo<(outs BR:$dst), (ins BR:$src)>;
 // stay out of register allocation while preserving full side-effect ordering.
 // PSEUDO_SETREG clobbers R14/R15 so indirect-register index materialization can
 // always pick a scratch register disjoint from $val.
-let hasSideEffects = 1 in {
+let hasSideEffects = 1, SchedRW = [WriteSysM2] in {
   def PSEUDO_GETREG : IA64Pseudo<(outs GR:$dst), (ins i64imm:$cvreg)>;
   let Defs = [R14, R15] in
   def PSEUDO_SETREG : IA64Pseudo<(outs), (ins i64imm:$cvreg, GR:$val)>;
@@ -2121,7 +2162,8 @@ let hasSideEffects = 1 in {
 
 // Atomic compare-and-exchange pseudos keeping `mov.m ar.ccv = cmp` (and
 // `mov.m ar.csd = exch_hi` for 16-byte cmp8xchg16) indivisible across RA.
-let mayLoad = 1, mayStore = 1, hasSideEffects = 1, Defs = [AR32] in {
+let mayLoad = 1, mayStore = 1, hasSideEffects = 1, Defs = [AR32],
+    SchedRW = [WriteAtomic, ReadMemAddr] in {
   def PSEUDO_CMPXCHG1_ACQ : IA64Pseudo<(outs GR:$dst), (ins GR:$ptr, GR:$cmp, GR:$swap)>;
   def PSEUDO_CMPXCHG2_ACQ : IA64Pseudo<(outs GR:$dst), (ins GR:$ptr, GR:$cmp, GR:$swap)>;
   def PSEUDO_CMPXCHG4_ACQ : IA64Pseudo<(outs GR:$dst), (ins GR:$ptr, GR:$cmp, GR:$swap)>;
@@ -2132,7 +2174,8 @@ let mayLoad = 1, mayStore = 1, hasSideEffects = 1, Defs = [AR32] in {
   def PSEUDO_CMPXCHG8_REL : IA64Pseudo<(outs GR:$dst), (ins GR:$ptr, GR:$cmp, GR:$swap)>;
 }
 
-let mayLoad = 1, mayStore = 1, hasSideEffects = 1, Defs = [AR25, AR32] in {
+let mayLoad = 1, mayStore = 1, hasSideEffects = 1, Defs = [AR25, AR32],
+    SchedRW = [WriteAtomic, ReadMemAddr] in {
   def PSEUDO_CMP8XCHG16_ACQ
       : IA64Pseudo<(outs GR:$dst), (ins GR:$ptr, GR:$exch_hi, GR:$exch_lo, GR:$cmp)>;
   def PSEUDO_CMP8XCHG16_REL
@@ -2140,21 +2183,27 @@ let mayLoad = 1, mayStore = 1, hasSideEffects = 1, Defs = [AR25, AR32] in {
 }
 
 let mayStore = 1 in {
-  def PSEUDO_ST8_FI       : IA64Pseudo<(outs), (ins GR:$val, i64imm:$fi, i64imm:$off)>;
-  let Uses = [AR36], Defs = [AR36] in
-  def PSEUDO_ST8_SPILL_FI : IA64Pseudo<(outs), (ins GR:$val, i64imm:$fi, i64imm:$off)>;
+  let SchedRW = [WritePseudoSpill] in {
+    def PSEUDO_ST8_FI       : IA64Pseudo<(outs), (ins GR:$val, i64imm:$fi, i64imm:$off)>;
+    let Uses = [AR36], Defs = [AR36] in
+    def PSEUDO_ST8_SPILL_FI : IA64Pseudo<(outs), (ins GR:$val, i64imm:$fi, i64imm:$off)>;
+    def PSEUDO_STBR_FI      : IA64Pseudo<(outs), (ins BR:$val, i64imm:$fi, i64imm:$off)>;
+    def PSEUDO_STPR_FI      : IA64Pseudo<(outs), (ins PR:$val, i64imm:$fi, i64imm:$off)>;
+  }
+  let SchedRW = [WritePseudoFSpill] in
   def PSEUDO_STF_SPILL_FI : IA64Pseudo<(outs), (ins FR:$val, i64imm:$fi, i64imm:$off)>;
-  def PSEUDO_STBR_FI      : IA64Pseudo<(outs), (ins BR:$val, i64imm:$fi, i64imm:$off)>;
-  def PSEUDO_STPR_FI      : IA64Pseudo<(outs), (ins PR:$val, i64imm:$fi, i64imm:$off)>;
 }
 
 let mayLoad = 1 in {
-  def PSEUDO_LD8_FI       : IA64Pseudo<(outs GR:$val), (ins i64imm:$fi, i64imm:$off)>;
-  let Uses = [AR36] in
-  def PSEUDO_LD8_FILL_FI  : IA64Pseudo<(outs GR:$val), (ins i64imm:$fi, i64imm:$off)>;
+  let SchedRW = [WritePseudoFill] in {
+    def PSEUDO_LD8_FI       : IA64Pseudo<(outs GR:$val), (ins i64imm:$fi, i64imm:$off)>;
+    let Uses = [AR36] in
+    def PSEUDO_LD8_FILL_FI  : IA64Pseudo<(outs GR:$val), (ins i64imm:$fi, i64imm:$off)>;
+    def PSEUDO_LDBR_FI      : IA64Pseudo<(outs BR:$val), (ins i64imm:$fi, i64imm:$off)>;
+    def PSEUDO_LDPR_FI      : IA64Pseudo<(outs PR:$val), (ins i64imm:$fi, i64imm:$off)>;
+  }
+  let SchedRW = [WritePseudoFFill] in
   def PSEUDO_LDF_FILL_FI  : IA64Pseudo<(outs FR:$val), (ins i64imm:$fi, i64imm:$off)>;
-  def PSEUDO_LDBR_FI      : IA64Pseudo<(outs BR:$val), (ins i64imm:$fi, i64imm:$off)>;
-  def PSEUDO_LDPR_FI      : IA64Pseudo<(outs PR:$val), (ins i64imm:$fi, i64imm:$off)>;
 }
 
 //===----------------------------------------------------------------------===//

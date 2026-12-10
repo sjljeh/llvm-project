@@ -24,6 +24,7 @@
 namespace llvm {
 
 class IA64Subtarget;
+class MachineBranchProbabilityInfo;
 
 class IA64InstrInfo : public IA64GenInstrInfo {
   const IA64RegisterInfo RI;
@@ -75,6 +76,14 @@ public:
 
   bool
   reverseBranchCondition(SmallVectorImpl<MachineOperand> &Cond) const override;
+
+  /// Select microarchitecture- and probability-aware direct branch opcodes
+  /// (`.sptk`/`.spnt`/`.dptk`/`.dpnt` and `.few`/`.many`).
+  unsigned
+  selectUncondBranchOpcode(const MachineBasicBlock *TargetMBB) const;
+  unsigned selectCondBranchOpcode(
+      const MachineBasicBlock &SrcMBB, const MachineBasicBlock *TargetMBB,
+      const MachineBranchProbabilityInfo *MBPI = nullptr) const;
 
   // EPIC predication hooks.
   static bool isDualComplementCompare(const MachineInstr &MI);

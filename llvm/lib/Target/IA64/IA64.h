@@ -88,8 +88,30 @@ public:
                        CodeGenOptLevel OptLevel = CodeGenOptLevel::Default);
 };
 
+class IA64ExpandPreSchedPseudoPass
+    : public RequiredPassInfoMixin<IA64ExpandPreSchedPseudoPass> {
+public:
+  PreservedAnalyses run(MachineFunction &MF,
+                        MachineFunctionAnalysisManager &MFAM);
+
+  MachineFunctionProperties getRequiredProperties() const {
+    return MachineFunctionProperties().setNoVRegs();
+  }
+};
+
 class IA64PrepareIfCvtPass
     : public OptionalPassInfoMixin<IA64PrepareIfCvtPass> {
+public:
+  PreservedAnalyses run(MachineFunction &MF,
+                        MachineFunctionAnalysisManager &MFAM);
+
+  MachineFunctionProperties getRequiredProperties() const {
+    return MachineFunctionProperties().setNoVRegs();
+  }
+};
+
+class IA64CleanupIfCvtPredsPass
+    : public OptionalPassInfoMixin<IA64CleanupIfCvtPredsPass> {
 public:
   PreservedAnalyses run(MachineFunction &MF,
                         MachineFunctionAnalysisManager &MFAM);
@@ -148,7 +170,9 @@ public:
 FunctionPass *
 createIA64ISelDag(IA64TargetMachine &TM,
                   CodeGenOptLevel OptLevel = CodeGenOptLevel::Default);
+FunctionPass *createIA64ExpandPreSchedPseudoPass();
 FunctionPass *createIA64PrepareIfCvtPass();
+FunctionPass *createIA64CleanupIfCvtPredsPass();
 FunctionPass *createIA64RSEFrameFinalizerPass();
 FunctionPass *createIA64ExpandPseudoPass();
 FunctionPass *createIA64StopBitPass();
@@ -156,7 +180,9 @@ FunctionPass *createIA64BundlerPass();
 
 void initializeIA64AsmPrinterPass(PassRegistry &);
 void initializeIA64DAGToDAGISelLegacyPass(PassRegistry &);
+void initializeIA64ExpandPreSchedPseudoLegacyPass(PassRegistry &);
 void initializeIA64PrepareIfCvtLegacyPass(PassRegistry &);
+void initializeIA64CleanupIfCvtPredsLegacyPass(PassRegistry &);
 void initializeIA64RSEFrameFinalizerLegacyPass(PassRegistry &);
 void initializeIA64ExpandPseudoLegacyPass(PassRegistry &);
 void initializeIA64StopBitLegacyPass(PassRegistry &);

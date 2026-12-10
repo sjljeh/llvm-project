@@ -40,6 +40,9 @@ IA64Subtarget::initializeSubtargetDependencies(StringRef CPU, StringRef TuneCPU,
   std::string CPUName = CPU.empty() ? std::string("generic") : std::string(CPU);
   std::string TuneName = TuneCPU.empty() ? CPUName : std::string(TuneCPU);
   ParseSubtargetFeatures(CPUName, TuneName, FS);
+  IsMontecitoOrTukwila =
+      (TuneName == "montecito" || TuneName == "montvale" ||
+       TuneName == "itanium2-p9000" || TuneName == "tukwila");
   return *this;
 }
 

@@ -38,6 +38,7 @@ class IA64Subtarget : public IA64GenSubtargetInfo {
   bool HasAutoPIC = false;
   bool HasVolatileAsmStop = false;
   bool ReserveF32F127 = false;
+  bool IsMontecitoOrTukwila = false;
 
   IA64InstrInfo InstrInfo;
   IA64FrameLowering FrameLowering;
@@ -69,6 +70,10 @@ public:
   // Microarchitecture tuning helpers (respecting both -mcpu and -mtune).
   bool isItanium1() const { return getSchedModel().LoadLatency >= 2; }
   bool isPoulson() const { return getSchedModel().IssueWidth >= 12; }
+  bool isMontecitoOrTukwila() const { return IsMontecitoOrTukwila; }
+  bool isItanium2Strict() const {
+    return !isItanium1() && !isPoulson() && !IsMontecitoOrTukwila;
+  }
 
   // Triple / binary-format helpers.
   bool isTargetWindows() const { return getTargetTriple().isOSWindows(); }

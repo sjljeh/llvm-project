@@ -45,6 +45,8 @@ STATISTIC(NumDualPredsPreserved,
           "Number of dead complement predicates preserved for if-conversion");
 STATISTIC(NumDualPredsAllocated,
           "Number of scratch complement predicates allocated for if-conversion");
+STATISTIC(NumUnusedPredsCleaned,
+          "Number of unused compare complement predicates cleaned to p0");
 
 using namespace llvm;
 
@@ -101,7 +103,8 @@ static MCRegister getCondBranchPredReg(const MachineInstr &MI) {
 
 static bool isUncondBranchInstr(const MachineInstr &MI) {
   unsigned Opc = MI.getOpcode();
-  return (Opc == IA64::PSEUDO_BR || Opc == IA64::BR_UNCOND_SPTK_FEW) &&
+  return (Opc == IA64::PSEUDO_BR || Opc == IA64::BR_UNCOND_SPTK_FEW ||
+          Opc == IA64::BR_UNCOND_SPTK_MANY) &&
          MI.getNumOperands() >= 1 && MI.getOperand(0).isMBB();
 }
 
@@ -332,6 +335,132 @@ IA64PrepareIfCvtPass::run(MachineFunction &MF,
                           MachineFunctionAnalysisManager &MFAM) {
   MFPropsModifier _(*this, MF);
   if (!runIA64PrepareIfCvt(MF))
+    return PreservedAnalyses::all();
+  auto PA = getMachineFunctionPassPreservedAnalyses();
+  PA.preserveSet<CFGAnalyses>();
+  return PA;
+}
+
+//===----------------------------------------------------------------------===//
+// Post-IfConverter Unused Compare Complement-Predicate Cleanup Pass
+//===----------------------------------------------------------------------===//
+
+static bool runIA64CleanupIfCvtPreds(MachineFunction &MF) {
+  const MachineRegisterInfo &MRI = MF.getRegInfo();
+  if (!MF.getProperties().hasNoVRegs() || !MRI.tracksLiveness())
+    return false;
+
+  const IA64Subtarget &STI = MF.getSubtarget<IA64Subtarget>();
+  const IA64InstrInfo *TII = STI.getInstrInfo();
+  const TargetRegisterInfo *TRI = STI.getRegisterInfo();
+  bool Changed = false;
+
+  for (MachineBasicBlock &MBB : MF) {
+    LivePhysRegs LiveOut(*TRI);
+    LiveOut.addLiveOuts(MBB);
+
+    for (auto I = MBB.begin(), E = MBB.end(); I != E; ++I) {
+      MachineInstr &MI = *I;
+      if (!MI.isCompare() || MI.getNumOperands() < 2 ||
+          !MI.getOperand(0).isReg() || !MI.getOperand(0).isDef() ||
+          !MI.getOperand(1).isReg() || !MI.getOperand(1).isDef() ||
+          !IA64::PRRegClass.contains(MI.getOperand(0).getReg()) ||
+          !IA64::PRRegClass.contains(MI.getOperand(1).getReg()))
+        continue;
+
+      MachineOperand &P1 = MI.getOperand(0);
+      MachineOperand &P2 = MI.getOperand(1);
+      if (!P1.getReg().isPhysical() || !P2.getReg().isPhysical() ||
+          P1.getReg() == IA64::P0 || P2.getReg() == IA64::P0)
+        continue;
+
+      auto isPredUnusedAfter = [&](MCRegister PReg) -> bool {
+        for (auto Fwd = std::next(I); Fwd != E; ++Fwd) {
+          if (Fwd->isDebugInstr() || Fwd->isMetaInstruction())
+            continue;
+          unsigned FwdOpc = Fwd->getOpcode();
+          if (Fwd->isInlineAsm() || FwdOpc == IA64::MOV_FROM_PR ||
+              FwdOpc == IA64::PSEUDO_PR_SAVE || FwdOpc == IA64::PSEUDO_GETREG)
+            return false;
+          if (Fwd->readsRegister(PReg, TRI))
+            return false;
+          if (IA64InstrInfo::isDualComplementCompare(*Fwd) &&
+              (Fwd->getOperand(0).getReg() == PReg ||
+               Fwd->getOperand(1).getReg() == PReg))
+            return true;
+          if (!TII->isPredicated(*Fwd)) {
+            for (const MachineOperand &MO : Fwd->operands()) {
+              if (MO.isRegMask() && MO.clobbersPhysReg(PReg))
+                return true;
+            }
+          }
+        }
+        return !LiveOut.contains(PReg);
+      };
+
+      // Preserve IA-64's architectural invariant p1 != p2 by replacing at most
+      // one unused predicate target with p0.
+      if (P1.isDead() || isPredUnusedAfter(P1.getReg().asMCReg())) {
+        P1.setReg(IA64::P0);
+        P1.setIsDead(true);
+        P1.setIsRenamable(false);
+        ++NumUnusedPredsCleaned;
+        Changed = true;
+      } else if (P2.isDead() || isPredUnusedAfter(P2.getReg().asMCReg())) {
+        P2.setReg(IA64::P0);
+        P2.setIsDead(true);
+        P2.setIsRenamable(false);
+        ++NumUnusedPredsCleaned;
+        Changed = true;
+      }
+    }
+  }
+
+  return Changed;
+}
+
+namespace {
+
+class IA64CleanupIfCvtPredsLegacy : public MachineFunctionPass {
+public:
+  static char ID;
+
+  IA64CleanupIfCvtPredsLegacy() : MachineFunctionPass(ID) {
+    initializeIA64CleanupIfCvtPredsLegacyPass(
+        *PassRegistry::getPassRegistry());
+  }
+
+  StringRef getPassName() const override {
+    return "IA-64 Post-IfConverter Unused Predicate Cleanup";
+  }
+
+  MachineFunctionProperties getRequiredProperties() const override {
+    return MachineFunctionProperties().setNoVRegs();
+  }
+
+  bool runOnMachineFunction(MachineFunction &MF) override {
+    if (skipFunction(MF.getFunction()))
+      return false;
+    return runIA64CleanupIfCvtPreds(MF);
+  }
+};
+
+} // end anonymous namespace
+
+char IA64CleanupIfCvtPredsLegacy::ID = 0;
+
+INITIALIZE_PASS(IA64CleanupIfCvtPredsLegacy, "ia64-cleanup-ifcvt-preds",
+                "IA-64 Post-IfConverter Unused Predicate Cleanup", false, false)
+
+FunctionPass *llvm::createIA64CleanupIfCvtPredsPass() {
+  return new IA64CleanupIfCvtPredsLegacy();
+}
+
+PreservedAnalyses
+IA64CleanupIfCvtPredsPass::run(MachineFunction &MF,
+                               MachineFunctionAnalysisManager &MFAM) {
+  MFPropsModifier _(*this, MF);
+  if (!runIA64CleanupIfCvtPreds(MF))
     return PreservedAnalyses::all();
   auto PA = getMachineFunctionPassPreservedAnalyses();
   PA.preserveSet<CFGAnalyses>();

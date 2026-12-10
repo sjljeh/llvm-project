@@ -1,0 +1,196 @@
+; RUN: llc -mtriple=ia64-unknown-linux-gnu -mcpu=itanium2 -O2 -verify-machineinstrs < %s | FileCheck --check-prefixes=CHECK,IT2 %s
+; RUN: llc -mtriple=ia64-unknown-linux-gnu -mcpu=montecito -O2 -verify-machineinstrs < %s | FileCheck --check-prefixes=CHECK %s
+; RUN: llc -mtriple=ia64-unknown-linux-gnu -mcpu=tukwila -O2 -verify-machineinstrs < %s | FileCheck --check-prefixes=CHECK %s
+; RUN: llc -mtriple=ia64-unknown-linux-gnu -mcpu=poulson -O2 -verify-machineinstrs < %s | FileCheck --check-prefixes=CHECK,POULSON %s
+; RUN: llc -mtriple=ia64-unknown-linux-gnu -mcpu=itanium2 -O2 -enable-new-pm -verify-machineinstrs < %s | FileCheck --check-prefixes=CHECK,IT2 %s
+; RUN: llc -mtriple=ia64-unknown-linux-gnu -mcpu=montecito -O2 -enable-new-pm -verify-machineinstrs < %s | FileCheck --check-prefixes=CHECK %s
+; RUN: llc -mtriple=ia64-unknown-linux-gnu -mcpu=tukwila -O2 -enable-new-pm -verify-machineinstrs < %s | FileCheck --check-prefixes=CHECK %s
+; RUN: llc -mtriple=ia64-unknown-linux-gnu -mcpu=poulson -O2 -enable-new-pm -verify-machineinstrs < %s | FileCheck --check-prefixes=CHECK,POULSON %s
+; RUN: llc -mtriple=ia64-unknown-linux-gnu -mcpu=itanium2 -O2 -verify-machineinstrs < %s -o %t.it2.s
+; RUN: llvm-ias -N so -F ELF64 -X explicit -o %t.it2.o %t.it2.s
+; RUN: llc -mtriple=ia64-unknown-linux-gnu -mcpu=poulson -O2 -enable-new-pm -verify-machineinstrs < %s -o %t.poulson.s
+; RUN: llvm-ias -N so -F ELF64 -X explicit -o %t.poulson.o %t.poulson.s
+
+@g_val = external global i64, align 8
+
+declare void @hot_sink()
+declare void @cold_sink()
+
+; 1. Template-aware group packer: 2 loads (M), 2 FP muls (F), and 2 symmetric
+;    variable shifts (I) in the same instruction group pack into two `.mfi`
+;    bundles instead of splitting into 3 bundles under monotonic unit sorting.
+; CHECK: {{(\.p2align|\.prefalign)[ \t]+5}}
+; CHECK-LABEL: pack_two_mfi:
+; CHECK: { .mfi
+; CHECK: { .mfi
+; CHECK: br.ret.sptk.many b0
+define void @pack_two_mfi(ptr %p1, ptr %p2, double %fa, double %fb,
+                          double %fc, double %fd, i64 %x, i64 %y,
+                          i64 %s1, i64 %s2, ptr %out_i, ptr %out_f) {
+entry:
+  %l1 = load i64, ptr %p1, align 8
+  %l2 = load i64, ptr %p2, align 8
+  %m1 = fmul double %fa, %fb
+  %m2 = fmul double %fc, %fd
+  %sh1 = shl i64 %x, %s1
+  %sh2 = lshr i64 %y, %s2
+  %sum_i1 = add i64 %l1, %sh1
+  %sum_i2 = add i64 %l2, %sh2
+  %sum_i = add i64 %sum_i1, %sum_i2
+  %sum_f = fadd double %m1, %m2
+  store i64 %sum_i, ptr %out_i, align 8
+  store double %sum_f, ptr %out_f, align 8
+  ret void
+}
+
+; 2. `-g` / debug metadata bundle invariance: @dbg_ref and @dbg_with_meta
+;    perform the exact same computation, with !dbg and #dbg_value attached to
+;    @dbg_with_meta. Both must pack into the same `{ .mfi` bundle without debug
+;    instructions acting as bundle barriers.
+; CHECK-LABEL: dbg_ref:
+; CHECK: { .mfi
+; CHECK: br.ret.sptk.many b0
+define double @dbg_ref(ptr %p, double %a, double %b, i64 %x, i64 %s, ptr %out) {
+entry:
+  %v = load i64, ptr %p, align 8
+  %f = fmul double %a, %b
+  %sh = shl i64 %x, %s
+  %res = add i64 %v, %sh
+  store i64 %res, ptr %out, align 8
+  ret double %f
+}
+
+; CHECK-LABEL: dbg_with_meta:
+; CHECK: { .mfi
+; CHECK: br.ret.sptk.many b0
+define double @dbg_with_meta(ptr %p, double %a, double %b, i64 %x, i64 %s, ptr %out) !dbg !4 {
+entry:
+  %v = load i64, ptr %p, align 8, !dbg !10
+  #dbg_value(i64 %v, !6, !DIExpression(), !10)
+  %f = fmul double %a, %b, !dbg !11
+  #dbg_value(double %f, !7, !DIExpression(), !11)
+  %sh = shl i64 %x, %s, !dbg !12
+  #dbg_value(i64 %sh, !8, !DIExpression(), !12)
+  %res = add i64 %v, %sh, !dbg !13
+  store i64 %res, ptr %out, align 8, !dbg !14
+  ret double %f, !dbg !15
+}
+
+; 3. Pre-sched pseudo expansion: exposes movl (64-bit imm), global address load,
+;    and setf.sig/xma.l/getf.sig (64-bit mul) before IfConverter & PostMISched.
+; CHECK-LABEL: presched_ifcvt_imm_global_mul:
+; CHECK-DAG: movl r{{[0-9]+}} =
+; CHECK-DAG: setf.sig
+; CHECK: {{xma\.l|xmpy\.l}}
+; CHECK: getf.sig
+; CHECK: br.ret.sptk.many b0
+define i64 @presched_ifcvt_imm_global_mul(i64 %cond, i64 %a, i64 %b) {
+entry:
+  %c = icmp ne i64 %cond, 0
+  br i1 %c, label %then, label %else
+then:
+  %p = mul i64 %a, %b
+  %t = add i64 %p, 1311768467463790320
+  br label %exit
+else:
+  %g = load i64, ptr @g_val, align 8
+  br label %exit
+exit:
+  %r = phi i64 [ %t, %then ], [ %g, %else ]
+  ret i64 %r
+}
+
+; 4. Mutex co-issue select expansion: dual-complement compare feeds two
+;    mutually-exclusive predicated moves without an intervening stop bit.
+; CHECK-LABEL: mutex_select_coissue:
+; CHECK: cmp.lt {{p[0-9]+}}, {{p[0-9]+}} =
+; CHECK: ({{p[0-9]+}}) {{(adds r8 = 0,|mov r8 =)}} r{{[0-9]+}}
+; CHECK-NOT: ;;
+; CHECK: ({{p[0-9]+}}) {{(adds r8 = 0,|mov r8 =)}} r{{[0-9]+}}
+; CHECK: br.ret.sptk.many b0
+define i64 @mutex_select_coissue(i64 %a, i64 %b, i64 %x, i64 %y) {
+entry:
+  %c = icmp slt i64 %a, %b
+  %r = select i1 %c, i64 %x, i64 %y
+  ret i64 %r
+}
+
+; 5. MBPI-driven branch hints: non-extreme probability emits dynamic prediction
+;    (`.dptk` / `.dpnt`) while extreme 99:1 bias emits static prediction
+;    (`.sptk` / `.spnt`).
+; CHECK-LABEL: branch_hints_dynamic:
+; CHECK: br.cond.dp{{tk|nt}}.
+define void @branch_hints_dynamic(i64 %a, i64 %b) {
+entry:
+  %c = icmp slt i64 %a, %b
+  br i1 %c, label %t, label %f, !prof !21
+t:
+  call void @hot_sink()
+  ret void
+f:
+  call void @cold_sink()
+  ret void
+}
+
+; CHECK-LABEL: branch_hints_static:
+; CHECK: br.cond.sp{{tk|nt}}.
+define void @branch_hints_static(i64 %a, i64 %b) {
+entry:
+  %c = icmp slt i64 %a, %b
+  br i1 %c, label %t, label %f, !prof !20
+t:
+  call void @hot_sink()
+  ret void
+f:
+  call void @cold_sink()
+  ret void
+}
+
+; 6. 32-byte loop and function alignment (`.p2align 5`) for optimal fetch-line
+;    alignment on Itanium 2 / Montecito / Tukwila / Poulson.
+; CHECK: {{(\.p2align|\.prefalign)[ \t]+5}}
+; CHECK-LABEL: aligned_loop:
+; CHECK: .p2align{{[ \t]+}}5
+; IT2: br.cond.sptk.
+; POULSON: br.cond.dptk.
+define i64 @aligned_loop(ptr %arr, i64 %n) {
+entry:
+  %cmp0 = icmp sgt i64 %n, 0
+  br i1 %cmp0, label %loop, label %done
+loop:
+  %i = phi i64 [ 0, %entry ], [ %inc, %loop ]
+  %acc = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %gep = getelementptr inbounds i64, ptr %arr, i64 %i
+  %v = load i64, ptr %gep, align 8
+  %next = add i64 %acc, %v
+  %inc = add nuw nsw i64 %i, 1
+  %cond = icmp slt i64 %inc, %n
+  br i1 %cond, label %loop, label %done, !prof !22
+done:
+  %res = phi i64 [ 0, %entry ], [ %next, %loop ]
+  ret i64 %res
+}
+
+!llvm.dbg.cu = !{!0}
+!llvm.module.flags = !{!3}
+
+!0 = distinct !DICompileUnit(language: DW_LANG_C11, file: !1, producer: "clang", isOptimized: true, runtimeVersion: 0, emissionKind: FullDebug, globals: !2, splitDebugInlining: false, nameTableKind: None)
+!1 = !DIFile(filename: "wave1.c", directory: "/test")
+!2 = !{}
+!3 = !{i32 2, !"Debug Info Version", i32 3}
+!4 = distinct !DISubprogram(name: "dbg_with_meta", scope: !1, file: !1, line: 10, type: !5, scopeLine: 10, flags: DIFlagPrototyped | DIFlagAllCallsDescribed, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !0, retainedNodes: !2)
+!5 = !DISubroutineType(types: !2)
+!6 = !DILocalVariable(name: "v", scope: !4, file: !1, line: 11, type: !9)
+!7 = !DILocalVariable(name: "f", scope: !4, file: !1, line: 12, type: !16)
+!8 = !DILocalVariable(name: "sh", scope: !4, file: !1, line: 13, type: !9)
+!9 = !DIBasicType(name: "long", size: 64, encoding: DW_ATE_signed)
+!10 = !DILocation(line: 11, column: 3, scope: !4)
+!11 = !DILocation(line: 12, column: 3, scope: !4)
+!12 = !DILocation(line: 13, column: 3, scope: !4)
+!13 = !DILocation(line: 14, column: 3, scope: !4)
+!14 = !DILocation(line: 15, column: 3, scope: !4)
+!15 = !DILocation(line: 16, column: 3, scope: !4)
+!16 = !DIBasicType(name: "double", size: 64, encoding: DW_ATE_float)
+!20 = !{!"branch_weights", i32 99, i32 1}
+!21 = !{!"branch_weights", i32 60, i32 40}
+!22 = !{!"branch_weights", i32 90, i32 10}

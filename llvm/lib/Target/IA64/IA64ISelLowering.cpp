@@ -415,7 +415,8 @@ IA64TargetLowering::IA64TargetLowering(const TargetMachine &TM,
   setBooleanContents(ZeroOrOneBooleanContent);
   setBooleanVectorContents(ZeroOrOneBooleanContent);
   setMinFunctionAlignment(Align(16));
-  setPrefFunctionAlignment(Align(16));
+  setPrefFunctionAlignment(Align(32));
+  setPrefLoopAlignment(Align(32));
   setMinStackArgumentAlignment(Align(8));
   setStackPointerRegisterToSaveRestore(IA64::R12);
   setSchedulingPreference(Sched::ILP);

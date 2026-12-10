@@ -66,9 +66,11 @@ Error IA64CodeGenPassBuilder::addInstSelector(PassManagerWrapper &PMW) {
 }
 
 void IA64CodeGenPassBuilder::addPreSched2(PassManagerWrapper &PMW) {
+  addMachineFunctionPass(IA64ExpandPreSchedPseudoPass(), PMW);
   if (getOptLevel() != CodeGenOptLevel::None && isIA64IfCvtEnabled()) {
     addMachineFunctionPass(IA64PrepareIfCvtPass(), PMW);
     addMachineFunctionPass(IfConverterPass(), PMW);
+    addMachineFunctionPass(IA64CleanupIfCvtPredsPass(), PMW);
   }
 }
 

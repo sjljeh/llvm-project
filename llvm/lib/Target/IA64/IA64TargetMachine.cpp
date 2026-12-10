@@ -45,7 +45,9 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeIA64Target() {
   PassRegistry &PR = *PassRegistry::getPassRegistry();
   initializeIA64AsmPrinterPass(PR);
   initializeIA64DAGToDAGISelLegacyPass(PR);
+  initializeIA64ExpandPreSchedPseudoLegacyPass(PR);
   initializeIA64PrepareIfCvtLegacyPass(PR);
+  initializeIA64CleanupIfCvtPredsLegacyPass(PR);
   initializeIA64RSEFrameFinalizerLegacyPass(PR);
   initializeIA64ExpandPseudoLegacyPass(PR);
   initializeIA64StopBitLegacyPass(PR);
@@ -139,9 +141,11 @@ public:
   }
 
   void addPreSched2() override {
+    addPass(createIA64ExpandPreSchedPseudoPass());
     if (getOptLevel() != CodeGenOptLevel::None && isIA64IfCvtEnabled()) {
       addPass(createIA64PrepareIfCvtPass());
       addPass(&IfConverterID);
+      addPass(createIA64CleanupIfCvtPredsPass());
     }
   }
 

@@ -15,6 +15,7 @@
 #include "IA64MachineFunctionInfo.h"
 #include "IA64Subtarget.h"
 #include "MCTargetDesc/IA64BaseInfo.h"
+#include "llvm/CodeGen/MachineBranchProbabilityInfo.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
@@ -633,6 +634,28 @@ static bool isDirectBrCondOpcode(unsigned Opc) {
   }
 }
 
+static bool isDirectUncondBrOpcode(unsigned Opc) {
+  return Opc == IA64::BR_UNCOND_SPTK_FEW || Opc == IA64::BR_UNCOND_SPTK_MANY;
+}
+
+static bool isManyTargetBlock(const MachineBasicBlock *TargetMBB) {
+  if (!TargetMBB)
+    return false;
+  unsigned RealInsts = 0;
+  for (const MachineInstr &MI : *TargetMBB) {
+    if (MI.isDebugInstr() || MI.isMetaInstruction() || MI.isPosition() ||
+        MI.isCFIInstruction() || MI.isImplicitDef() || MI.isKill() ||
+        MI.getOpcode() == IA64::STOP)
+      continue;
+    RealInsts += MI.isBundle() ? 3U : 1U;
+    // Intel Itanium 2/9300/9500 SDM: `.many` prefetch hint for targets >= 8
+    // bundles (~24 instructions).
+    if (RealInsts >= 24)
+      return true;
+  }
+  return false;
+}
+
 static bool parseAnalyzableBranch(const MachineInstr &MI,
                                   MachineBasicBlock *&Target,
                                   Register &PredReg) {
@@ -651,7 +674,7 @@ static bool parseAnalyzableBranch(const MachineInstr &MI,
     Target = MI.getOperand(1).getMBB();
     return true;
   }
-  if (Opc == IA64::BR_UNCOND_SPTK_FEW) {
+  if (isDirectUncondBrOpcode(Opc)) {
     if (!MI.getOperand(0).isMBB())
       return false;
     Target = MI.getOperand(0).getMBB();
@@ -809,6 +832,90 @@ bool IA64InstrInfo::analyzeBranch(MachineBasicBlock &MBB,
   return false;
 }
 
+unsigned IA64InstrInfo::selectUncondBranchOpcode(
+    const MachineBasicBlock *TargetMBB) const {
+  return isManyTargetBlock(TargetMBB) ? IA64::BR_UNCOND_SPTK_MANY
+                                      : IA64::BR_UNCOND_SPTK_FEW;
+}
+
+unsigned IA64InstrInfo::selectCondBranchOpcode(
+    const MachineBasicBlock &SrcMBB, const MachineBasicBlock *TargetMBB,
+    const MachineBranchProbabilityInfo *MBPI) const {
+  const bool Many = isManyTargetBlock(TargetMBB);
+  const bool IsPoulson = Subtarget.isPoulson();
+  const bool IsItanium1 = Subtarget.isItanium1();
+
+  BranchProbability TakenProb = BranchProbability::getUnknown();
+  if (TargetMBB && SrcMBB.isSuccessor(TargetMBB)) {
+    if (MBPI) {
+      TakenProb = MBPI->getEdgeProbability(&SrcMBB, TargetMBB);
+    } else {
+      MachineBranchProbabilityInfo LocalMBPI;
+      TakenProb = LocalMBPI.getEdgeProbability(&SrcMBB, TargetMBB);
+    }
+  }
+
+  if (TakenProb.isUnknown()) {
+    if (IsItanium1)
+      return Many ? IA64::BR_COND_SPTK_MANY : IA64::BR_COND_SPTK_FEW;
+    return Many ? IA64::BR_COND_DPTK_MANY : IA64::BR_COND_DPTK_FEW;
+  }
+
+  const BranchProbability StaticTakenThresh(95, 100);
+  const BranchProbability StaticNotTakenThresh(5, 100);
+  const BranchProbability Half(1, 2);
+
+  // Detect backward edges (loop backedges) in layout order.
+  bool IsBackedge = false;
+  if (TargetMBB) {
+    if (TargetMBB == &SrcMBB) {
+      IsBackedge = true;
+    } else if (const MachineFunction *MF = SrcMBB.getParent()) {
+      for (auto It = MF->begin(), End = SrcMBB.getIterator(); It != End; ++It) {
+        if (&*It == TargetMBB) {
+          IsBackedge = true;
+          break;
+        }
+      }
+    }
+  }
+
+  if (IsPoulson) {
+    // Itanium 9500 (Poulson) SDM: prefer dynamic prediction (.dptk/.dpnt) on
+    // conditional branches; reserve static (.sptk/.spnt) for extreme static
+    // bias (>= 95% or <= 5%).
+    if (TakenProb >= StaticTakenThresh)
+      return Many ? IA64::BR_COND_SPTK_MANY : IA64::BR_COND_SPTK_FEW;
+    if (TakenProb <= StaticNotTakenThresh)
+      return Many ? IA64::BR_COND_SPNT_MANY : IA64::BR_COND_SPNT_FEW;
+    if (TakenProb >= Half)
+      return Many ? IA64::BR_COND_DPTK_MANY : IA64::BR_COND_DPTK_FEW;
+    return Many ? IA64::BR_COND_DPNT_MANY : IA64::BR_COND_DPNT_FEW;
+  }
+
+  if (IsItanium1) {
+    if (TakenProb >= BranchProbability(80, 100) ||
+        (IsBackedge && TakenProb >= Half))
+      return Many ? IA64::BR_COND_SPTK_MANY : IA64::BR_COND_SPTK_FEW;
+    if (TakenProb <= BranchProbability(20, 100))
+      return Many ? IA64::BR_COND_SPNT_MANY : IA64::BR_COND_SPNT_FEW;
+    if (TakenProb >= Half)
+      return Many ? IA64::BR_COND_DPTK_MANY : IA64::BR_COND_DPTK_FEW;
+    return Many ? IA64::BR_COND_DPNT_MANY : IA64::BR_COND_DPNT_FEW;
+  }
+
+  // Itanium 2 / Montecito / Tukwila: static hint for extreme bias (>= 95% or
+  // <= 5%) or taken loop backedges (>= 80%); dynamic (.dptk/.dpnt) otherwise.
+  if (TakenProb >= StaticTakenThresh ||
+      (IsBackedge && TakenProb >= BranchProbability(80, 100)))
+    return Many ? IA64::BR_COND_SPTK_MANY : IA64::BR_COND_SPTK_FEW;
+  if (TakenProb <= StaticNotTakenThresh)
+    return Many ? IA64::BR_COND_SPNT_MANY : IA64::BR_COND_SPNT_FEW;
+  if (TakenProb >= Half)
+    return Many ? IA64::BR_COND_DPTK_MANY : IA64::BR_COND_DPTK_FEW;
+  return Many ? IA64::BR_COND_DPNT_MANY : IA64::BR_COND_DPNT_FEW;
+}
+
 unsigned IA64InstrInfo::insertBranch(MachineBasicBlock &MBB,
                                      MachineBasicBlock *TBB,
                                      MachineBasicBlock *FBB,
@@ -826,13 +933,13 @@ unsigned IA64InstrInfo::insertBranch(MachineBasicBlock &MBB,
   if (Cond.empty()) {
     assert(!FBB && "Unconditional branch cannot have FBB");
     if (PostExpand)
-      BuildMI(&MBB, DL, get(IA64::BR_UNCOND_SPTK_FEW)).addMBB(TBB);
+      BuildMI(&MBB, DL, get(selectUncondBranchOpcode(TBB))).addMBB(TBB);
     else
       BuildMI(&MBB, DL, get(IA64::PSEUDO_BR)).addMBB(TBB);
     Count = 1;
   } else {
     if (PostExpand)
-      BuildMI(&MBB, DL, get(IA64::BR_COND_SPTK_FEW))
+      BuildMI(&MBB, DL, get(selectCondBranchOpcode(MBB, TBB)))
           .addMBB(TBB)
           .addReg(Cond[0].getReg());
     else
@@ -842,7 +949,7 @@ unsigned IA64InstrInfo::insertBranch(MachineBasicBlock &MBB,
     Count = 1;
     if (FBB) {
       if (PostExpand)
-        BuildMI(&MBB, DL, get(IA64::BR_UNCOND_SPTK_FEW)).addMBB(FBB);
+        BuildMI(&MBB, DL, get(selectUncondBranchOpcode(FBB))).addMBB(FBB);
       else
         BuildMI(&MBB, DL, get(IA64::PSEUDO_BR)).addMBB(FBB);
       Count = 2;
@@ -922,7 +1029,7 @@ bool IA64InstrInfo::isPredicable(const MachineInstr &MI) const {
   unsigned Opc = MI.getOpcode();
   // Direct unconditional MBB branches are predicable into conditional branches
   // (needed by IfConverter for triangles ending in an unconditional jump).
-  if (Opc == IA64::PSEUDO_BR || Opc == IA64::BR_UNCOND_SPTK_FEW)
+  if (Opc == IA64::PSEUDO_BR || isDirectUncondBrOpcode(Opc))
     return MI.getNumOperands() >= 1 && MI.getOperand(0).isMBB();
 
   if (MI.isPseudo() || MI.isBranch())
@@ -981,14 +1088,16 @@ bool IA64InstrInfo::PredicateInstruction(MachineInstr &MI,
       MI.addOperand(Imp);
     return true;
   }
-  if (MI.getOpcode() == IA64::BR_UNCOND_SPTK_FEW) {
+  if (isDirectUncondBrOpcode(MI.getOpcode())) {
     MachineOperand Target = MI.getOperand(0);
+    unsigned CondOpc =
+        selectCondBranchOpcode(*MI.getParent(), Target.getMBB());
     SmallVector<MachineOperand, 2> ImpOps;
     for (unsigned I = 1, E = MI.getNumOperands(); I < E; ++I)
       ImpOps.push_back(MI.getOperand(I));
     for (unsigned I = MI.getNumOperands(); I > 0; --I)
       MI.removeOperand(I - 1);
-    MI.setDesc(get(IA64::BR_COND_SPTK_FEW));
+    MI.setDesc(get(CondOpc));
     MI.addOperand(Target);
     MI.addOperand(MachineOperand::CreateReg(PredReg, /*isDef=*/false));
     for (const MachineOperand &Imp : ImpOps)
