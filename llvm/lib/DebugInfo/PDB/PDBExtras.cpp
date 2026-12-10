@@ -147,6 +147,21 @@ raw_ostream &llvm::pdb::operator<<(raw_ostream &OS,
     default:
       break;
     }
+  } else if (CpuReg.Cpu == llvm::codeview::CPUType::Ia64 ||
+             CpuReg.Cpu == llvm::codeview::CPUType::Ia64_2) {
+    switch (CpuReg.Reg) {
+#define CV_REGISTERS_IA64
+#define CV_REGISTER(name, val)                                                 \
+  case codeview::RegisterId::name:                                             \
+    OS << #name;                                                               \
+    return OS;
+#include "llvm/DebugInfo/CodeView/CodeViewRegisters.def"
+#undef CV_REGISTER
+#undef CV_REGISTERS_IA64
+
+    default:
+      break;
+    }
   } else {
     switch (CpuReg.Reg) {
 #define CV_REGISTERS_X86

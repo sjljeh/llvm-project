@@ -39,7 +39,7 @@ public:
     LongDoubleFormat = &llvm::APFloat::x87DoubleExtended();
     HasFloat128 = true;
     HasFloat16 = false;
-    Int128Align = SuitableAlign = 128;
+    Int128Align = SuitableAlign = NewAlign = 128;
     SizeType = UnsignedLong;
     PtrDiffType = IntPtrType = SignedLong;
     IntMaxType = Int64Type = SignedLong;
