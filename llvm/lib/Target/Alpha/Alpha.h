@@ -41,6 +41,10 @@ class formatted_raw_ostream;
 /// Synthesizes NTUW unwind rules from emitted instructions.
 std::unique_ptr<AsmPrinterHandler> createAlphaNTUWRuleTracker(AsmPrinter &AP);
 
+/// Returns true if \p Opc can trigger an imprecise arithmetic trap on pre-EV6
+/// Alpha implementations (requiring trap-shadow earlyclobber and TRAPB).
+bool isAlphaTrappingArithOpcode(unsigned Opc);
+
   namespace Alpha {
     // These describe LDAx
 

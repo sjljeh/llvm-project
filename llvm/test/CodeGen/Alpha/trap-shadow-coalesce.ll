@@ -79,3 +79,18 @@ define double @strictfp_ev6(double %a, double %b) strictfp {
   %r = fadd double %a, %b
   ret double %r
 }
+
+; On pre-EV6 CPUs (Alpha ARM 4.7.7.3), a trapping FP instruction must never
+; overwrite one of its own source registers (Fc != Fa && Fc != Fb).
+define double @no_self_overwrite_ev4(double %a, double %b) {
+; EV4-LABEL: no_self_overwrite_ev4:
+; EV4-NOT:   addt/su $f[[R1:[0-9]+]],$f{{[0-9]+}},$f[[R1]]
+; EV4-NOT:   addt/su $f{{[0-9]+}},$f[[R2:[0-9]+]],$f[[R2]]
+; EV4:       addt/su
+; EV4:       trapb
+; EV4:       ret
+  %s1 = fadd double %a, %b
+  %s2 = fadd double %s1, %a
+  %s3 = fadd double %s2, %b
+  ret double %s3
+}

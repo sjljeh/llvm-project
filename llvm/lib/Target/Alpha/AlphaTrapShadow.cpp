@@ -98,7 +98,7 @@ static bool isFPCROp(unsigned Opc) {
   case Alpha::OP##_SVIM:                                                       \
   case Alpha::OP##_SVID:
 
-static bool isTrappingOp(unsigned Opc) {
+bool llvm::isAlphaTrappingArithOpcode(unsigned Opc) {
   switch (Opc) {
   // IEEE S_floating & T_floating arithmetic with software/underflow traps.
   ALPHA_FP_SU_CASES(ADDS)
@@ -245,7 +245,7 @@ static bool runAlphaTrapShadow(MachineFunction &MF) {
           closeShadow(I, MI.getDebugLoc(), Alpha::TRAPB);
       }
 
-      if (isTrappingOp(Opc)) {
+      if (isAlphaTrappingArithOpcode(Opc)) {
         PendingTrap = true;
         if (NeedsTrapShadow) {
           for (const MachineOperand &MO : MI.operands()) {
