@@ -6,11 +6,22 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// Avoids EV6 (21264) / EV7 (21364) Mbox store-load replay traps (21264 CWG
-// 2.11.1 & 3.7) by inserting UNOP padding when a load overlaps the same
-// quadword as a recent store off the same base register within the fetch/issue
-// window. Never inserts NOPs inside Windows prologues/epilogues or LL/SC
-// regions.
+// Avoids microarchitectural load/store replay traps:
+//   - EV6 (21264) / EV7 (21364) (Compaq 21264 CWG Sections 2.11.1 & 3.7):
+//       * Distinguishes wrong-size / partial-overlap store->load replay traps
+//         (StoreWidth < LoadWidth overlapping the same quadword, >20-cycle
+//         replay) from clean SQ forwarding (StoreWidth >= LoadWidth covering
+//         the load, where UNOP padding is unnecessary).
+//       * Separates same-base quadword LDQ_U pairs within the same 4-wide
+//         fetch block to avoid load-miss/load-order replay traps.
+//   - EV5 (21164) / EV56 / PCA56 (DEC 21164 HRM):
+//       * Write-through L1 with no SQ forwarding: pads overlapping store->load
+//         sequences off the same base register within 2 instructions to avoid
+//         immediate Mbox Load-After-Store (LAS) write-buffer stalls.
+//
+// Never inserts NOPs inside Windows SEH prologues/epilogues (FrameSetup /
+// FrameDestroy), ELF !gpdisp pairs, or LL/SC (LD*_L .. ST*_C) lock windows.
+// Also removes redundant fallthrough unconditional branches.
 //
 //===----------------------------------------------------------------------===//
 
@@ -28,10 +39,72 @@ using namespace llvm;
 
 STATISTIC(nopintro, "Number of nops inserted");
 STATISTIC(nopalign, "Number of nops inserted for alignment");
+STATISTIC(ev6ReplayPadded,
+          "Number of EV6/EV7 wrong-size or LDQ_U replay hazards padded");
+STATISTIC(ev5LasPadded, "Number of EV5 load-after-store hazards padded");
 
 namespace {
 cl::opt<bool> AlignAll("alpha-align-all", cl::Hidden,
                        cl::desc("Align all blocks"));
+
+struct ByteRange {
+  int64_t Start;
+  int64_t End;
+};
+
+static unsigned getLoadWidth(unsigned Opc) {
+  switch (Opc) {
+  case Alpha::LDBU:
+    return 1;
+  case Alpha::LDWU:
+    return 2;
+  case Alpha::LDL:
+  case Alpha::LDS:
+    return 4;
+  case Alpha::LDQ:
+  case Alpha::LDQ_U:
+  case Alpha::LDT:
+    return 8;
+  default:
+    return 0;
+  }
+}
+
+static unsigned getStoreWidth(unsigned Opc) {
+  switch (Opc) {
+  case Alpha::STB:
+    return 1;
+  case Alpha::STW:
+    return 2;
+  case Alpha::STL:
+  case Alpha::STS:
+    return 4;
+  case Alpha::STQ:
+  case Alpha::STQ_U:
+  case Alpha::STT:
+    return 8;
+  default:
+    return 0;
+  }
+}
+
+static ByteRange getAccessRange(unsigned Opc, int64_t Off, unsigned Width) {
+  int64_t Start =
+      (Opc == Alpha::LDQ_U || Opc == Alpha::STQ_U) ? (Off & ~7LL) : Off;
+  return {Start, Start + static_cast<int64_t>(Width)};
+}
+
+static bool sameQuadword(int64_t A, int64_t B) {
+  return (A & ~7LL) == (B & ~7LL);
+}
+
+static bool bytesOverlap(ByteRange A, ByteRange B) {
+  return A.Start < B.End && B.Start < A.End;
+}
+
+static bool storeCoversLoad(ByteRange St, ByteRange Ld) {
+  return St.Start <= Ld.Start && Ld.End <= St.End;
+}
 
 struct AlphaLLRPPass : public MachineFunctionPass {
   static char ID;
@@ -42,6 +115,7 @@ struct AlphaLLRPPass : public MachineFunctionPass {
   bool runOnMachineFunction(MachineFunction &F) override {
     const AlphaSubtarget &STI = F.getSubtarget<AlphaSubtarget>();
     bool IsEV6Replay = STI.hasEV6ReplayTrap();
+    bool IsEV5LAS = STI.hasEV5LASTrap();
     const TargetInstrInfo *TII = STI.getInstrInfo();
     const TargetRegisterInfo *TRI = STI.getRegisterInfo();
     bool IsWindows = STI.getTargetTriple().isOSWindows();
@@ -50,44 +124,68 @@ struct AlphaLLRPPass : public MachineFunctionPass {
     DebugLoc dl;
     unsigned count = 0;
 
-    auto isMemLoad = [](unsigned Opc) {
-      switch (Opc) {
-      case Alpha::LDQ:
-      case Alpha::LDQ_U:
-      case Alpha::LDL:
-      case Alpha::LDWU:
-      case Alpha::LDBU:
-      case Alpha::LDT:
-      case Alpha::LDS:
-        return true;
-      default:
-        return false;
-      }
-    };
-    auto isMemStore = [](unsigned Opc) {
-      switch (Opc) {
-      case Alpha::STQ:
-      case Alpha::STQ_U:
-      case Alpha::STL:
-      case Alpha::STW:
-      case Alpha::STB:
-      case Alpha::STT:
-      case Alpha::STS:
-        return true;
-      default:
-        return false;
-      }
-    };
+    auto clearWindow = [&]() { prev[0] = prev[1] = prev[2] = nullptr; };
+
     auto hasRegImmBase = [](const MachineInstr *MI) {
       return MI->getNumOperands() >= 3 && MI->getOperand(1).isImm() &&
              MI->getOperand(2).isReg() &&
              MI->getOperand(2).getReg() != Alpha::R31;
     };
 
+    auto hasEV6Hazard = [&](const MachineInstr *P, const MachineInstr *LoadMI,
+                            unsigned LdW) -> bool {
+      if (!P)
+        return false;
+      if (P->getOperand(2).getReg() != LoadMI->getOperand(2).getReg())
+        return false;
+
+      unsigned POpc = P->getOpcode();
+      unsigned LdOpc = LoadMI->getOpcode();
+
+      if (unsigned StW = getStoreWidth(POpc)) {
+        ByteRange StR = getAccessRange(POpc, P->getOperand(1).getImm(), StW);
+        ByteRange LdR =
+            getAccessRange(LdOpc, LoadMI->getOperand(1).getImm(), LdW);
+        if (!sameQuadword(StR.Start, LdR.Start) || !bytesOverlap(StR, LdR))
+          return false;
+        // Clean EV6/EV7 SQ forwarding: store width >= load width covering all
+        // loaded bytes does not trigger a wrong-size replay trap.
+        if (StW >= LdW && storeCoversLoad(StR, LdR))
+          return false;
+        return true;
+      }
+
+      // EV6/EV7 LDQ_U same-base quadword pair awareness (load-miss/load-order
+      // replay trap on paired unaligned quadword loads in the same fetch group).
+      if (POpc == Alpha::LDQ_U && LdOpc == Alpha::LDQ_U) {
+        return sameQuadword(P->getOperand(1).getImm(),
+                            LoadMI->getOperand(1).getImm());
+      }
+
+      return false;
+    };
+
+    auto hasEV5LASHazard = [&](const MachineInstr *P,
+                               const MachineInstr *LoadMI,
+                               unsigned LdW) -> bool {
+      if (!P)
+        return false;
+      unsigned StW = getStoreWidth(P->getOpcode());
+      if (!StW)
+        return false;
+      if (P->getOperand(2).getReg() != LoadMI->getOperand(2).getReg())
+        return false;
+      ByteRange StR =
+          getAccessRange(P->getOpcode(), P->getOperand(1).getImm(), StW);
+      ByteRange LdR = getAccessRange(LoadMI->getOpcode(),
+                                     LoadMI->getOperand(1).getImm(), LdW);
+      return sameQuadword(StR.Start, LdR.Start) && bytesOverlap(StR, LdR);
+    };
+
     for (MachineBasicBlock &MBB : F) {
-      if (MBB.getAlignment() >= Align(16)) {
+      if (MBB.getAlignment() >= Align(16) || MBB.pred_size() > 1) {
         count = 0;
-        prev[0] = prev[1] = prev[2] = nullptr;
+        clearWindow();
       }
       bool InLLSC = false;
       for (MachineBasicBlock::iterator I = MBB.begin(); I != MBB.end();) {
@@ -100,20 +198,20 @@ struct AlphaLLRPPass : public MachineFunctionPass {
         unsigned Opc = MI->getOpcode();
         if (Opc == Alpha::LDL_L || Opc == Alpha::LDQ_L) {
           InLLSC = true;
-          prev[0] = prev[1] = prev[2] = nullptr;
+          clearWindow();
           ++count;
           continue;
         }
         if (Opc == Alpha::STL_C || Opc == Alpha::STQ_C) {
           InLLSC = false;
-          prev[0] = prev[1] = prev[2] = nullptr;
+          clearWindow();
           ++count;
           continue;
         }
 
         if (MI->isInlineAsm() || Opc == Alpha::SEH_LocalRecover ||
             Opc == Alpha::CALL_ELF_LIT) {
-          prev[0] = prev[1] = prev[2] = nullptr;
+          clearWindow();
           count = 0;
           continue;
         }
@@ -121,8 +219,8 @@ struct AlphaLLRPPass : public MachineFunctionPass {
         bool InsidePrologEpilog =
             IsWindows && (MI->getFlag(MachineInstr::FrameSetup) ||
                           MI->getFlag(MachineInstr::FrameDestroy));
-        if (count % 4 == 0)
-          prev[0] = prev[1] = prev[2] = nullptr; // Cleared at fetch boundary
+        if (IsEV6Replay && count % 4 == 0)
+          clearWindow(); // Cleared at EV6 4-instruction fetch boundary
         ++count;
 
         if (Opc == Alpha::BR && MBB.getNextNode() &&
@@ -131,65 +229,100 @@ struct AlphaLLRPPass : public MachineFunctionPass {
           MI->eraseFromParent();
           Changed = true;
           --count;
-          prev[0] = prev[1] = prev[2] = nullptr;
+          clearWindow();
           continue;
         }
-        if (MI->isCall() || MI->isBranch()) {
-          prev[0] = prev[1] = prev[2] = nullptr;
+        if (MI->isCall() || MI->isBranch() || Opc == Alpha::MB ||
+            Opc == Alpha::WMB || Opc == Alpha::TRAPB || Opc == Alpha::EXCB) {
+          clearWindow();
           continue;
         }
 
-        // Invalidate any tracked store whose base register is modified.
+        // Invalidate any tracked memory op whose base register is modified.
         for (MachineInstr *&P : prev) {
           if (P && MI->modifiesRegister(P->getOperand(2).getReg(), TRI))
             P = nullptr;
         }
 
-        if (IsEV6Replay && !InLLSC && !InsidePrologEpilog && isMemLoad(Opc) &&
-            hasRegImmBase(MI)) {
-          Register Base = MI->getOperand(2).getReg();
-          int64_t QuadOff = MI->getOperand(1).getImm() & ~7LL;
-          auto overlapsPrev = [&](const MachineInstr *P) {
-            return P && P->getOperand(2).getReg() == Base &&
-                   (P->getOperand(1).getImm() & ~7LL) == QuadOff;
-          };
-          if (overlapsPrev(prev[0])) {
+        unsigned LdW = getLoadWidth(Opc);
+        unsigned StW = getStoreWidth(Opc);
+
+        if (IsEV6Replay) {
+          if (!InLLSC && !InsidePrologEpilog && LdW > 0 && hasRegImmBase(MI)) {
+            if (hasEV6Hazard(prev[0], MI, LdW)) {
+              prev[0] = prev[1];
+              prev[1] = prev[2];
+              prev[2] = nullptr;
+              BuildMI(MBB, MI, dl, TII->get(Alpha::UNOP));
+              Changed = true;
+              nopintro += 1;
+              ev6ReplayPadded += 1;
+              count += 1;
+            } else if (hasEV6Hazard(prev[1], MI, LdW)) {
+              prev[0] = prev[2];
+              prev[1] = prev[2] = nullptr;
+              BuildMI(MBB, MI, dl, TII->get(Alpha::UNOP));
+              BuildMI(MBB, MI, dl, TII->get(Alpha::UNOP));
+              Changed = true;
+              nopintro += 2;
+              ev6ReplayPadded += 1;
+              count += 2;
+            } else if (hasEV6Hazard(prev[2], MI, LdW)) {
+              clearWindow();
+              BuildMI(MBB, MI, dl, TII->get(Alpha::UNOP));
+              BuildMI(MBB, MI, dl, TII->get(Alpha::UNOP));
+              BuildMI(MBB, MI, dl, TII->get(Alpha::UNOP));
+              Changed = true;
+              nopintro += 3;
+              ev6ReplayPadded += 1;
+              count += 3;
+            }
+            prev[0] = prev[1];
+            prev[1] = prev[2];
+            prev[2] = (Opc == Alpha::LDQ_U) ? MI : nullptr;
+          } else if (!InLLSC && (StW > 0 || Opc == Alpha::LDQ_U) &&
+                     hasRegImmBase(MI)) {
+            prev[0] = prev[1];
+            prev[1] = prev[2];
+            prev[2] = MI;
+          } else {
             prev[0] = prev[1];
             prev[1] = prev[2];
             prev[2] = nullptr;
-            BuildMI(MBB, MI, dl, TII->get(Alpha::UNOP));
-            Changed = true;
-            nopintro += 1;
-            count += 1;
-          } else if (overlapsPrev(prev[1])) {
-            prev[0] = prev[2];
-            prev[1] = prev[2] = nullptr;
-            BuildMI(MBB, MI, dl, TII->get(Alpha::UNOP));
-            BuildMI(MBB, MI, dl, TII->get(Alpha::UNOP));
-            Changed = true;
-            nopintro += 2;
-            count += 2;
-          } else if (overlapsPrev(prev[2])) {
-            prev[0] = prev[1] = prev[2] = nullptr;
-            BuildMI(MBB, MI, dl, TII->get(Alpha::UNOP));
-            BuildMI(MBB, MI, dl, TII->get(Alpha::UNOP));
-            BuildMI(MBB, MI, dl, TII->get(Alpha::UNOP));
-            Changed = true;
-            nopintro += 3;
-            count += 3;
           }
-          prev[0] = prev[1];
-          prev[1] = prev[2];
-          prev[2] = nullptr;
-        } else if (IsEV6Replay && !InLLSC && isMemStore(Opc) &&
-                   hasRegImmBase(MI)) {
-          prev[0] = prev[1];
-          prev[1] = prev[2];
-          prev[2] = MI;
-        } else {
-          prev[0] = prev[1];
-          prev[1] = prev[2];
-          prev[2] = nullptr;
+        } else if (IsEV5LAS) {
+          if (!InLLSC && !InsidePrologEpilog && LdW > 0 && hasRegImmBase(MI)) {
+            if (hasEV5LASHazard(prev[2], MI, LdW)) {
+              // Adjacent store -> overlapping load: pad 2 UNOPs to clear E0.
+              clearWindow();
+              BuildMI(MBB, MI, dl, TII->get(Alpha::UNOP));
+              BuildMI(MBB, MI, dl, TII->get(Alpha::UNOP));
+              Changed = true;
+              nopintro += 2;
+              ev5LasPadded += 1;
+              count += 2;
+            } else if (hasEV5LASHazard(prev[1], MI, LdW)) {
+              // 1 instruction between store and load: pad 1 UNOP.
+              prev[0] = prev[2];
+              prev[1] = prev[2] = nullptr;
+              BuildMI(MBB, MI, dl, TII->get(Alpha::UNOP));
+              Changed = true;
+              nopintro += 1;
+              ev5LasPadded += 1;
+              count += 1;
+            }
+            prev[0] = prev[1];
+            prev[1] = prev[2];
+            prev[2] = nullptr;
+          } else if (!InLLSC && StW > 0 && hasRegImmBase(MI)) {
+            prev[0] = prev[1];
+            prev[1] = prev[2];
+            prev[2] = MI;
+          } else {
+            prev[0] = prev[1];
+            prev[1] = prev[2];
+            prev[2] = nullptr;
+          }
         }
       }
       if (AlignAll) {

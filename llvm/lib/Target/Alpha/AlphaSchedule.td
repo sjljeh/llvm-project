@@ -7,11 +7,12 @@
 //===----------------------------------------------------------------------===//
 //
 // Modern MCSchedModel definitions for the Alpha processor family:
-//   - 21064 (EV4)  : 2-wide in-order (Alpha 21064 HRM Fig. 2-8 / Table 2-4)
-//   - 21064A (EV45): 2-wide in-order with faster FP divider (21064A HRM)
+//   - 21064 (EV4)  : 2-wide in-order, 8KB/8KB L1 (21064 HRM Fig. 2-8 / Table 2-4)
+//   - 21064A (EV45): 2-wide in-order, 16KB/16KB L1, faster FP divider (21064A HRM)
 //   - 21164 (EV5/EV56/PCA56): 4-wide in-order E0/E1/FA/FM (21164 HRM Tables 2-8/2-9)
 //   - 21264 (EV6/EV67/EV68) : 4-wide OoO L0/L1/U0/U1/FA/FM (21264 CWG Tables 2-2/2-4)
-//   - 21364 (EV7)  : EV68 OoO core + on-chip L2 & 15-entry MAF
+//   - 21364 (EV7)  : EV68 OoO core + 16-entry MAF, 32-entry victim buffer,
+//                    1.75 MB 7-way on-die L2 (12-cycle hit)
 //   - 21464 (EV8)  : 8-wide OoO superscalar (256-entry ROB, 8 int / 4 FP pipes)
 //
 //===----------------------------------------------------------------------===//
@@ -48,6 +49,16 @@ def AlphaWriteFToI    : SchedWrite;
 def AlphaWriteIToF    : SchedWrite;
 def AlphaWriteNop     : SchedWrite;
 def AlphaWriteBarrier : SchedWrite;
+def AlphaWriteTrapB   : SchedWrite;
+def AlphaWriteMemMisc : SchedWrite;
+def AlphaWriteFPCR    : SchedWrite;
+
+// Abstract SchedRead classes for per-microarchitecture ReadAdvance bypasses
+// and cross-domain stalls.
+def AlphaReadBaseAddr   : SchedRead;
+def AlphaReadIStoreData : SchedRead;
+def AlphaReadFStoreData : SchedRead;
+def AlphaReadIBrCond    : SchedRead;
 
 // SchedWrite aliases attached to Alpha instruction definitions.
 def s_ild     : WriteSequence<[AlphaWriteILoad]>;
@@ -83,14 +94,18 @@ def s_fsqrts  : WriteSequence<[AlphaWriteFSqrtS]>;
 def s_fsqrtt  : WriteSequence<[AlphaWriteFSqrtT]>;
 def s_ftoi    : WriteSequence<[AlphaWriteFToI]>;
 def s_itof    : WriteSequence<[AlphaWriteIToF]>;
-def s_nop     : WriteSequence<[AlphaWriteNop]>;
-def s_barrier : WriteSequence<[AlphaWriteBarrier]>;
-def s_pseudo  : SchedWrite;
+def s_nop      : WriteSequence<[AlphaWriteNop]>;
+def s_barrier  : WriteSequence<[AlphaWriteBarrier]>;
+def s_trapb    : WriteSequence<[AlphaWriteTrapB]>;
+def s_mem_misc : WriteSequence<[AlphaWriteMemMisc]>;
+def s_fpcr     : WriteSequence<[AlphaWriteFPCR]>;
+def s_pseudo   : SchedWrite;
 
 //===----------------------------------------------------------------------===//
 // 1. Alpha 21064 (EV4) and 21064A (EV45) — 2-wide in-order
 //===----------------------------------------------------------------------===//
 
+// 21064 (EV4): 8KB I-cache, 8KB D-cache.
 def Alpha21064Model : SchedMachineModel {
   let IssueWidth = 2;
   let MicroOpBufferSize = 0; // In-order
@@ -99,6 +114,7 @@ def Alpha21064Model : SchedMachineModel {
   let CompleteModel = 1;
 }
 
+// 21064A (EV45): 16KB I-cache, 16KB D-cache; faster FP divider, unchanged IMUL.
 def Alpha21064AModel : SchedMachineModel {
   let IssueWidth = 2;
   let MicroOpBufferSize = 0; // In-order
@@ -137,10 +153,11 @@ multiclass AlphaEV4WriteRes<SchedMachineModel Model,
       let ReleaseAtCycles = [1, 21];
     }
     def : WriteRes<AlphaWriteIMisc,  [IB0]>        { let Latency = 2; }
-    def : WriteRes<AlphaWriteIBr,    [IB1, Bbox]>  { let Latency = 1; }
-    def : WriteRes<AlphaWriteUBr,    [IB1, Bbox]>  { let Latency = 1; }
-    def : WriteRes<AlphaWriteJsr,    [IB1, Abox, Bbox]> { let Latency = 2; }
-    def : WriteRes<AlphaWriteRPCC,   [IB1, Abox]>  { let Latency = 3; }
+    def : WriteRes<AlphaWriteIBr,     [IB1, Bbox]>       { let Latency = 1; }
+    // DEC 21064 HRM Fig. 2-8: UBR/JSR link register latency is 3 cycles.
+    def : WriteRes<AlphaWriteUBr,     [IB1, Abox, Bbox]> { let Latency = 3; }
+    def : WriteRes<AlphaWriteJsr,     [IB1, Abox, Bbox]> { let Latency = 3; }
+    def : WriteRes<AlphaWriteRPCC,    [IB1, Abox]>       { let Latency = 3; }
     def : WriteRes<AlphaWriteFAdd,   [IB1]>        { let Latency = 6; }
     def : WriteRes<AlphaWriteFMul,   [IB1]>        { let Latency = 6; }
     def : WriteRes<AlphaWriteFCpys,  [IB1]>        { let Latency = 6; }
@@ -165,9 +182,26 @@ multiclass AlphaEV4WriteRes<SchedMachineModel Model,
     }
     def : WriteRes<AlphaWriteFToI,   [Abox]>       { let Latency = 6; }
     def : WriteRes<AlphaWriteIToF,   [Abox]>       { let Latency = 6; }
-    def : WriteRes<AlphaWriteNop,    []>           { let Latency = 0; let NumMicroOps = 0; }
+    def : WriteRes<AlphaWriteNop,     []>           { let Latency = 0; let NumMicroOps = 0; }
     def : InstRW<[AlphaWriteIAdd], (instrs COPY)>;
-    def : WriteRes<AlphaWriteBarrier,[IB1, Abox]>  { let Latency = 1; }
+    def : WriteRes<AlphaWriteBarrier, [IB1, Abox]>  { let Latency = 1; }
+    def : WriteRes<AlphaWriteTrapB,   [IB1, Abox]>  { let Latency = 1; }
+    def : WriteRes<AlphaWriteMemMisc, [IB1, Abox]>  { let Latency = 1; }
+    def : WriteRes<AlphaWriteFPCR,    [IB1]>        { let Latency = 6; }
+
+    // 2-cycle ALU -> LD/ST base address & JSR target (21064 HRM Table 2-4).
+    def : ReadAdvance<AlphaReadBaseAddr, -1, [AlphaWriteIAdd, AlphaWriteILog]>;
+    // 0-cycle dual-issue bypass for IADDLOG/ICMP -> IST; 20/22 for IMUL -> IST.
+    def : ReadAdvance<AlphaReadIStoreData, 1,
+                      [AlphaWriteIAdd, AlphaWriteILog, AlphaWriteIMulL,
+                       AlphaWriteIMulQ, AlphaWriteIMulH, AlphaWriteICmp],
+                      [0, 0, 0, 0, 0, 1]>;
+    // 4-cycle FPOP -> FST; 32/61 FDIV -> FST on 21064 (17/27 on 21064A).
+    def : ReadAdvance<AlphaReadFStoreData, 2,
+                      [AlphaWriteFAdd, AlphaWriteFMul, AlphaWriteFCpys,
+                       AlphaWriteFCMov, AlphaWriteFDivS, AlphaWriteFDivT]>;
+    // 1-cycle ICMP -> IBR bypass (21064 HRM Table 2-4).
+    def : ReadAdvance<AlphaReadIBrCond, 1, [AlphaWriteICmp]>;
   }
 }
 
@@ -249,27 +283,39 @@ let SchedModel = Alpha21164Model in {
   def : WriteRes<AlphaWriteFCpys,   [EV5FAny]> { let Latency = 4; }
   def : WriteRes<AlphaWriteFCMov,   [EV5FA]>   { let Latency = 4; }
   def : WriteRes<AlphaWriteFBr,     [EV5FA]>   { let Latency = 1; }
+  // 21164 HRM Table 2-9: FDIVS min 15, typical 19 (range 15-31);
+  // FDIVT min 22, typical 31 (range 22-60).
   def : WriteRes<AlphaWriteFDivS,   [EV5FA, EV5FDiv]> {
-    let Latency = 22;
-    let ReleaseAtCycles = [1, 22];
+    let Latency = 19;
+    let ReleaseAtCycles = [1, 15];
   }
   def : WriteRes<AlphaWriteFDivT,   [EV5FA, EV5FDiv]> {
-    let Latency = 40;
-    let ReleaseAtCycles = [1, 40];
-  }
-  def : WriteRes<AlphaWriteFSqrtS,  [EV5FA, EV5FDiv]> {
-    let Latency = 22;
+    let Latency = 31;
     let ReleaseAtCycles = [1, 22];
   }
+  def : WriteRes<AlphaWriteFSqrtS,  [EV5FA, EV5FDiv]> {
+    let Latency = 19;
+    let ReleaseAtCycles = [1, 15];
+  }
   def : WriteRes<AlphaWriteFSqrtT,  [EV5FA, EV5FDiv]> {
-    let Latency = 40;
-    let ReleaseAtCycles = [1, 40];
+    let Latency = 31;
+    let ReleaseAtCycles = [1, 22];
   }
   def : WriteRes<AlphaWriteFToI,    [EV5E0]>   { let Latency = 4; }
   def : WriteRes<AlphaWriteIToF,    [EV5E0]>   { let Latency = 4; }
   def : WriteRes<AlphaWriteNop,     []>        { let Latency = 0; let NumMicroOps = 0; }
   def : InstRW<[AlphaWriteIAdd], (instrs COPY)>;
-    def : WriteRes<AlphaWriteBarrier, [EV5E0]>   { let Latency = 1; }
+  def : WriteRes<AlphaWriteBarrier, [EV5E0]>   { let Latency = 1; }
+  def : WriteRes<AlphaWriteTrapB,   [EV5E0]>   { let Latency = 1; }
+  def : WriteRes<AlphaWriteMemMisc, [EV5E0]>   { let Latency = 1; }
+  def : WriteRes<AlphaWriteFPCR,    [EV5FM]>   { let Latency = 4; }
+
+  def : ReadAdvance<AlphaReadBaseAddr, 0>;
+  // 0-cycle bypass from E1 ALU to E0 store data (21164 HRM).
+  def : ReadAdvance<AlphaReadIStoreData, 1,
+                    [AlphaWriteIAdd, AlphaWriteILog, AlphaWriteICmp]>;
+  def : ReadAdvance<AlphaReadFStoreData, 0>;
+  def : ReadAdvance<AlphaReadIBrCond, 0>;
 }
 
 //===----------------------------------------------------------------------===//
@@ -284,10 +330,13 @@ def Alpha21264Model : SchedMachineModel {
   let CompleteModel = 1;
 }
 
+// 21364 (EV7): EV68 core with 16-entry MAF, 32-entry victim buffer, and
+// 1.75 MB 7-way on-die L2 cache (12-cycle hit latency).
 def Alpha21364Model : SchedMachineModel {
   let IssueWidth = 4;
   let MicroOpBufferSize = 80;
   let LoadLatency = 3;
+  let HighLatency = 12;
   let MispredictPenalty = 7;
   let CompleteModel = 1;
 }
@@ -322,7 +371,8 @@ multiclass AlphaEV6WriteRes<SchedMachineModel Model,
     // CIX and MVI execute exclusively on U0 with 3-cycle latency.
     def : WriteRes<AlphaWriteIMisc,   [U0]>          { let Latency = 3; }
     def : WriteRes<AlphaWriteIBr,     [Upper]>       { let Latency = 0; }
-    def : WriteRes<AlphaWriteUBr,     [Lower]>       { let Latency = 3; }
+    // Compaq 21264 CWG Table 2-2: br/bsr/jmp/jsr/ret all execute on L0.
+    def : WriteRes<AlphaWriteUBr,     [L0]>          { let Latency = 3; }
     def : WriteRes<AlphaWriteJsr,     [L0]>          { let Latency = 3; }
     def : WriteRes<AlphaWriteRPCC,    [L1]>          { let Latency = 1; }
     def : WriteRes<AlphaWriteFAdd,    [FA]>          { let Latency = 4; }
@@ -355,8 +405,20 @@ multiclass AlphaEV6WriteRes<SchedMachineModel Model,
     def : WriteRes<AlphaWriteIToF,    [Lower]>       { let Latency = 4; }
     // UNOP/TRAPB/EXCB are retired in the EV6 mapper with zero issue cost.
     def : WriteRes<AlphaWriteNop,     []>            { let Latency = 0; let NumMicroOps = 0; }
+    def : WriteRes<AlphaWriteTrapB,   []>            { let Latency = 0; let NumMicroOps = 0; }
     def : InstRW<[AlphaWriteIAdd], (instrs COPY)>;
     def : WriteRes<AlphaWriteBarrier, [Lower]>       { let Latency = 1; }
+    // Compaq 21264 CWG Table 2-2: wh64/wh64en/ecb/wmb/fetch execute on L1 only.
+    def : WriteRes<AlphaWriteMemMisc, [L1]>          { let Latency = 0; }
+    def : WriteRes<AlphaWriteFPCR,    [FM]>          { let Latency = 4; }
+
+    def : ReadAdvance<AlphaReadBaseAddr, 0>;
+    def : ReadAdvance<AlphaReadIStoreData, 0>;
+    // Compaq 21264 CWG Table 2-4: 6-cycle fadd/fmul/fcpys -> fst/ftoi (10 for fcmov).
+    def : ReadAdvance<AlphaReadFStoreData, -2,
+                      [AlphaWriteFAdd, AlphaWriteFMul, AlphaWriteFCpys,
+                       AlphaWriteFCMov]>;
+    def : ReadAdvance<AlphaReadIBrCond, 0>;
   }
 }
 
@@ -469,7 +531,17 @@ let SchedModel = Alpha21464Model in {
   def : WriteRes<AlphaWriteFToI,    [EV8Lower, EV8FST]> { let Latency = 3; }
   def : WriteRes<AlphaWriteIToF,    [EV8Lower]>  { let Latency = 4; }
   def : WriteRes<AlphaWriteNop,     []>          { let Latency = 0; let NumMicroOps = 0; }
+  def : WriteRes<AlphaWriteTrapB,   []>          { let Latency = 0; let NumMicroOps = 0; }
   def : InstRW<[AlphaWriteIAdd], (instrs COPY)>;
-    def : WriteRes<AlphaWriteBarrier, [EV8Lower]>  { let Latency = 1; }
+  def : WriteRes<AlphaWriteBarrier, [EV8Lower]>  { let Latency = 1; }
+  def : WriteRes<AlphaWriteMemMisc, [EV8Lower]>  { let Latency = 0; }
+  def : WriteRes<AlphaWriteFPCR,    [EV8FM]>     { let Latency = 4; }
+
+  def : ReadAdvance<AlphaReadBaseAddr, 0>;
+  def : ReadAdvance<AlphaReadIStoreData, 0>;
+  def : ReadAdvance<AlphaReadFStoreData, -2,
+                    [AlphaWriteFAdd, AlphaWriteFMul, AlphaWriteFCpys,
+                     AlphaWriteFCMov]>;
+  def : ReadAdvance<AlphaReadIBrCond, 0>;
 }
 
