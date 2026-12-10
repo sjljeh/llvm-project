@@ -223,12 +223,19 @@ static void applyRelAlpha(COFFLinkerContext &ctx, const TargetInfo &target,
     if (!matchDisp)
       break;
     uint8_t *loOff = off + *matchDisp;
-    int64_t v = int64_t(s + imageBase) +
-                (SignExtend64<16>(read16le(off)) << 16) +
+    int64_t v = int64_t(s + imageBase +
+                        (uint64_t(SignExtend64<16>(read16le(off))) << 16)) +
                 SignExtend64<16>(read16le(loOff));
     if (sec.getMachine() == IMAGE_FILE_MACHINE_ALPHA64 &&
         (!isInt<32>(v) || !isInt<32>(v + 0x8000))) {
       error("Alpha64 INLINE_REFLONG relocation out of range in " +
+            toString(sec.file));
+      break;
+    }
+    if (sec.getMachine() == IMAGE_FILE_MACHINE_ALPHA &&
+        uint32_t(v) >= 0x7fff8000u && uint32_t(v) <= 0x7fffffffu) {
+      error("Alpha32 INLINE_REFLONG relocation into non-canonical "
+            "0x7fff8000-0x7fffffff range in " +
             toString(sec.file));
       break;
     }
@@ -243,6 +250,13 @@ static void applyRelAlpha(COFFLinkerContext &ctx, const TargetInfo &target,
     if (sec.getMachine() == IMAGE_FILE_MACHINE_ALPHA64 &&
         (!isInt<32>(v) || !isInt<32>(v + 0x8000))) {
       error("Alpha64 REFHI relocation out of range in " + toString(sec.file));
+      break;
+    }
+    if (sec.getMachine() == IMAGE_FILE_MACHINE_ALPHA &&
+        uint32_t(v) >= 0x7fff8000u && uint32_t(v) <= 0x7fffffffu) {
+      error("Alpha32 REFHI relocation into non-canonical "
+            "0x7fff8000-0x7fffffff range in " +
+            toString(sec.file));
       break;
     }
     write16le(off, ((uint64_t(v) + 0x8000) >> 16) & 0xffff);

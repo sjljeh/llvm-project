@@ -1444,6 +1444,7 @@ ImportThunkChunk *ImportFile::makeImportThunk() {
   default:
     Fatal(symtab.ctx) << "unsupported machine type for import thunk: 0x"
                       << Twine::utohexstr(hdr->Machine);
+    llvm_unreachable("Fatal does not return");
   }
 }
 
