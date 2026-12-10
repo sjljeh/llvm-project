@@ -15,6 +15,7 @@
 #include "IA64.h"
 #include "IA64TargetMachine.h"
 #include "llvm/CodeGen/LibcallLoweringInfo.h"
+#include "llvm/CodeGen/MachineScheduler.h"
 
 #define DEBUG_TYPE "ia64-subtarget"
 
@@ -40,6 +41,27 @@ IA64Subtarget::initializeSubtargetDependencies(StringRef CPU, StringRef TuneCPU,
   std::string TuneName = TuneCPU.empty() ? CPUName : std::string(TuneCPU);
   ParseSubtargetFeatures(CPUName, TuneName, FS);
   return *this;
+}
+
+bool IA64Subtarget::enableMachinePipeliner() const {
+  return isIA64PipelinerEnabled();
+}
+
+void IA64Subtarget::overrideSchedPolicy(MachineSchedPolicy &Policy,
+                                        const SchedRegion & /*Region*/) const {
+  // Bidirectional latency-driven scheduling maximizes 6-wide / 12-wide EPIC
+  // instruction-group ILP across IA-64's large 128-GR / 128-FR register files.
+  Policy.OnlyTopDown = false;
+  Policy.OnlyBottomUp = false;
+  Policy.DisableLatencyHeuristic = false;
+}
+
+void IA64Subtarget::overridePostRASchedPolicy(
+    MachineSchedPolicy &Policy, const SchedRegion & /*Region*/) const {
+  // Top-down post-RA scheduling aligns directly with IA-64's strictly in-order
+  // front-end dispersal and downstream VLIW bundling pass.
+  Policy.OnlyTopDown = true;
+  Policy.OnlyBottomUp = false;
 }
 
 void IA64Subtarget::initLibcallLoweringInfo(LibcallLoweringInfo &Info) const {

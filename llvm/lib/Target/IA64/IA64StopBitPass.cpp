@@ -21,6 +21,7 @@
 #include "MCTargetDesc/IA64BaseInfo.h"
 #include "MCTargetDesc/IA64MCChecker.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/Statistic.h"
 #include "llvm/CodeGen/MFPropsModifier.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -33,6 +34,10 @@
 #include <string>
 
 #define DEBUG_TYPE "ia64-stop-bits"
+
+STATISTIC(NumStopBitsInserted, "Number of IA-64 stop bits inserted");
+STATISTIC(NumMutexCoIssues,
+          "Number of mutex-predicated WAW/RAW hazards co-issued without stop bits");
 
 using namespace llvm;
 
@@ -94,7 +99,9 @@ static bool runIA64StopBitPass(MachineFunction &MF) {
 
       const uint64_t TS = MI.getDesc().TSFlags;
       SmallVector<std::string, 2> Diags;
-      bool NeedsStopBefore = Checker.checkInstruction(TmpMC, *TII, Diags);
+      bool UsedMutex = false;
+      bool NeedsStopBefore =
+          Checker.checkInstruction(TmpMC, *TII, Diags, &UsedMutex);
 
       if (Checker.hasInstructionsInGroup() &&
           (IA64::isPlaceFirst(TS) ||
@@ -109,9 +116,12 @@ static bool runIA64StopBitPass(MachineFunction &MF) {
         // IA64BundlerPass closes terminator bundles with EndStop = true.
         if (!SawTerminator) {
           BuildMI(MBB, MI, MI.getDebugLoc(), TII->get(IA64::STOP));
+          ++NumStopBitsInserted;
           Changed = true;
         }
         Checker.resetGroup();
+      } else if (UsedMutex) {
+        ++NumMutexCoIssues;
       }
 
       Checker.recordInstruction(TmpMC, *TII);
@@ -128,6 +138,7 @@ static bool runIA64StopBitPass(MachineFunction &MF) {
           Checker.clearPredRelations();
       } else if (NeedsStopAfter) {
         BuildMI(MBB, It, MI.getDebugLoc(), TII->get(IA64::STOP));
+        ++NumStopBitsInserted;
         Checker.resetGroup();
         if (MI.isCall())
           Checker.clearPredRelations();
@@ -140,6 +151,7 @@ static bool runIA64StopBitPass(MachineFunction &MF) {
     // (MBBs ending in terminators are closed with EndStop by IA64BundlerPass.)
     if (Checker.hasInstructionsInGroup() && !SawTerminator) {
       BuildMI(MBB, MBB.end(), DebugLoc(), TII->get(IA64::STOP));
+      ++NumStopBitsInserted;
       Changed = true;
     }
   }

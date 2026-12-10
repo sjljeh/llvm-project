@@ -227,21 +227,21 @@ def PSR_UM : IA64SpecReg<"psr.um">;
 // General Registers:
 // Allocation order prioritizes:
 //   1. Volatile static scratch GRs: R14..R31, R2..R3, R8..R11
-//   2. Stacked locals (RSE-preserved across calls): R32..R114 (83 regs)
+//   2. Stacked locals (RSE-preserved across calls): R32..R113 (82 regs)
 //   3. Static callee-saved GRs (last resort): R4..R7
 // Reserved / non-allocatable registers stay at the end: R0 (zero), R1 (gp),
-// R12 (sp), R13 (tp/TEB), R115..R127 (13 stacked regs reserved for up to 5
-// special RSE save slots [ar.pfs, b0, gp, sp, ar.unat] + 8 call outputs so
-// sof <= 83 + 5 + 8 = 96 is architecturally guaranteed), and virtual
+// R12 (sp), R13 (tp/TEB), R114..R127 (14 stacked regs reserved for up to 6
+// special RSE save slots [ar.pfs, b0, gp, sp, ar.unat, pr] + 8 call outputs so
+// sof <= 82 + 6 + 8 = 96 is architecturally guaranteed), and virtual
 // OUT0..OUT7 (rewritten to physical r(32 + sol + k) by IA64RSEFrameFinalizer).
 def GR : RegisterClass<"IA64", [i64], 64,
                        (add (sequence "R%u", 14, 31),
                             R2, R3,
                             R8, R9, R10, R11,
-                            (sequence "R%u", 32, 114),
+                            (sequence "R%u", 32, 113),
                             R4, R5, R6, R7,
                             R0, R1, R12, R13,
-                            (sequence "R%u", 115, 127),
+                            (sequence "R%u", 114, 127),
                             (sequence "OUT%u", 0, 7))>;
 
 // 2-bit register class for addl's r3 field (r0..r3 only).
@@ -265,8 +265,8 @@ def FR : RegisterClass<"IA64", [f80, f64, f32], 128,
 }
 
 // Predicate Registers:
-// Prioritize volatile scratch predicates (P6..P15). P0 is hardwired 1;
-// callee-saved P1..P5 and rotating P16..P63 are reserved in Phase 3.
+// Prioritize volatile scratch predicates (P6..P15) ahead of callee-saved
+// predicates (P1..P5, P16..P63); P0 is hardwired 1 and always reserved.
 def PR : RegisterClass<"IA64", [i1], 8,
                        (add (sequence "P%u", 6, 15),
                             (sequence "P%u", 1, 5),

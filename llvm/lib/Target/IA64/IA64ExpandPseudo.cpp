@@ -18,6 +18,7 @@
 #include "IA64Subtarget.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Twine.h"
+#include "llvm/CodeGen/LivePhysRegs.h"
 #include "llvm/CodeGen/MFPropsModifier.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -1276,8 +1277,10 @@ static bool runIA64ExpandPseudo(MachineFunction &MF) {
       }
 
       default:
-        // Replace dead secondary compare predicate outputs with p0 while
-        // preserving IA-64's strict architectural invariant p1 != p2.
+        // Replace dead or unused secondary compare predicate outputs with p0
+        // while preserving IA-64's strict architectural invariant p1 != p2.
+        // This also cleans up complement predicates exposed by IA64PrepareIfCvt
+        // when IfConverter declined to if-convert the branch.
         if (MI.isCompare() && MI.getNumOperands() >= 2 &&
             MI.getOperand(0).isReg() && MI.getOperand(0).isDef() &&
             MI.getOperand(1).isReg() && MI.getOperand(1).isDef() &&
@@ -1285,16 +1288,52 @@ static bool runIA64ExpandPseudo(MachineFunction &MF) {
             IA64::PRRegClass.contains(MI.getOperand(1).getReg())) {
           MachineOperand &P1 = MI.getOperand(0);
           MachineOperand &P2 = MI.getOperand(1);
-          if (P1.isDead() && P1.getReg() != IA64::P0 &&
-              P2.getReg() != IA64::P0) {
-            P1.setReg(IA64::P0);
-            P1.setIsRenamable(false);
-            Changed = true;
-          } else if (P2.isDead() && P2.getReg() != IA64::P0 &&
-                     P1.getReg() != IA64::P0) {
-            P2.setReg(IA64::P0);
-            P2.setIsRenamable(false);
-            Changed = true;
+          const TargetRegisterInfo *TRI = STI.getRegisterInfo();
+          auto isPredUnusedAfter = [&](MCRegister PReg) -> bool {
+            if (!MF.getRegInfo().tracksLiveness())
+              return false;
+            for (auto Fwd = I; Fwd != E; ++Fwd) {
+              if (Fwd->isDebugInstr() || Fwd->isMetaInstruction())
+                continue;
+              unsigned FwdOpc = Fwd->getOpcode();
+              if (Fwd->isInlineAsm() || FwdOpc == IA64::MOV_FROM_PR ||
+                  FwdOpc == IA64::PSEUDO_PR_SAVE ||
+                  FwdOpc == IA64::PSEUDO_GETREG)
+                return false;
+              if (Fwd->readsRegister(PReg, TRI))
+                return false;
+              // Only stop early on a guaranteed unconditional full overwrite
+              // of PReg (never on predicated or parallel .and/.or compares).
+              if (IA64InstrInfo::isDualComplementCompare(*Fwd) &&
+                  (Fwd->getOperand(0).getReg() == PReg ||
+                   Fwd->getOperand(1).getReg() == PReg))
+                return true;
+              if (!STI.getInstrInfo()->isPredicated(*Fwd)) {
+                for (const MachineOperand &MO : Fwd->operands()) {
+                  if (MO.isRegMask() && MO.clobbersPhysReg(PReg))
+                    return true;
+                }
+              }
+            }
+            LivePhysRegs LiveOut(*TRI);
+            LiveOut.addLiveOuts(MBB);
+            return !LiveOut.contains(PReg);
+          };
+
+          if (P1.getReg().isPhysical() && P2.getReg().isPhysical() &&
+              P1.getReg() != IA64::P0 && P2.getReg() != IA64::P0) {
+            if (P1.isDead() || isPredUnusedAfter(P1.getReg().asMCReg())) {
+              P1.setReg(IA64::P0);
+              P1.setIsDead(true);
+              P1.setIsRenamable(false);
+              Changed = true;
+            } else if (P2.isDead() ||
+                       isPredUnusedAfter(P2.getReg().asMCReg())) {
+              P2.setReg(IA64::P0);
+              P2.setIsDead(true);
+              P2.setIsRenamable(false);
+              Changed = true;
+            }
           }
           assert(P1.getReg() != P2.getReg() &&
                  "IA-64 compare must have distinct predicate targets (p1 != p2)");

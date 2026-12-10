@@ -156,15 +156,17 @@ ArrayRef<TargetInfo::GCCRegAlias> IA64TargetInfo::getGCCRegAliases() const {
 }
 
 static constexpr llvm::StringLiteral ValidCPUNames[] = {
-    {"generic"},   {"itanium"},  {"itanium1"}, {"merced"},
-    {"itanium2"},  {"mckinley"}, {"madison"},  {"montecito"},
-    {"montvale"},  {"tukwila"},  {"poulson"},  {"kittson"}};
+    {"generic"},        {"itanium"},   {"itanium1"}, {"merced"},
+    {"itanium2"},       {"mckinley"},  {"madison"},  {"montecito"},
+    {"montvale"},       {"itanium2-p9000"}, {"tukwila"}, {"poulson"},
+    {"kittson"}};
 
 StringRef IA64TargetInfo::canonicalizeCPU(StringRef Name) {
   return llvm::StringSwitch<StringRef>(Name.lower())
       .Cases({"itanium", "itanium1", "merced"}, "itanium1")
       .Cases({"", "generic", "itanium2", "mckinley", "madison"}, "itanium2")
-      .Cases({"montecito", "montvale", "tukwila"}, "montecito")
+      .Cases({"montecito", "montvale", "itanium2-p9000"}, "montecito")
+      .Case("tukwila", "tukwila")
       .Cases({"poulson", "kittson"}, "poulson")
       .Default("");
 }
@@ -186,9 +188,11 @@ bool IA64TargetInfo::initFeatureMap(
     llvm::StringMap<bool> &Features, DiagnosticsEngine &Diags, StringRef CPU,
     const std::vector<std::string> &FeaturesVec) const {
   StringRef Canon = canonicalizeCPU(CPU);
-  if (Canon == "itanium2" || Canon == "montecito" || Canon == "poulson")
+  Features["volatile-asm-stop"] = true;
+  if (Canon == "itanium2" || Canon == "montecito" || Canon == "tukwila" ||
+      Canon == "poulson")
     Features["brlong"] = true;
-  if (Canon == "montecito" || Canon == "poulson") {
+  if (Canon == "montecito" || Canon == "tukwila" || Canon == "poulson") {
     Features["cmp8xchg16"] = true;
     Features["hint-pause"] = true;
   }
@@ -201,10 +205,12 @@ bool IA64TargetInfo::initFeatureMap(
 bool IA64TargetInfo::handleTargetFeatures(std::vector<std::string> &Features,
                                           DiagnosticsEngine &Diags) {
   StringRef Canon = canonicalizeCPU(CPU);
-  HasBrLong =
-      (Canon == "itanium2" || Canon == "montecito" || Canon == "poulson");
-  HasCmp8Xchg16 = (Canon == "montecito" || Canon == "poulson");
-  HasHintPause = (Canon == "montecito" || Canon == "poulson");
+  HasBrLong = (Canon == "itanium2" || Canon == "montecito" ||
+               Canon == "tukwila" || Canon == "poulson");
+  HasCmp8Xchg16 =
+      (Canon == "montecito" || Canon == "tukwila" || Canon == "poulson");
+  HasHintPause =
+      (Canon == "montecito" || Canon == "tukwila" || Canon == "poulson");
   HasPoulson = (Canon == "poulson");
   HasConstantGP = false;
   HasAutoPIC = false;

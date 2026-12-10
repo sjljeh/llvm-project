@@ -305,6 +305,7 @@ class FmtA1<bits<4> x4, bits<2> x2b, string asmstr, list<dag> pattern = []>
   let Inst{26-20} = r3;
   let Inst{19-13} = r2;
   let Inst{12-6}  = r1;
+  let SchedRW = [WriteALU];
 }
 
 // Format A2: Shift Left and Add (op=8, x2a=0, ve=0, x4=4/6).
@@ -325,6 +326,7 @@ class FmtA2<bits<4> x4, string asmstr, list<dag> pattern = []>
   let Inst{26-20} = r3;
   let Inst{19-13} = r2;
   let Inst{12-6}  = r1;
+  let SchedRW = [WriteShlAdd];
 }
 
 // Format A3: Integer ALU imm8-reg (op=8, x2a=0, ve=0, x4=9/11).
@@ -344,6 +346,7 @@ class FmtA3<bits<4> x4, bits<2> x2b, string asmstr, list<dag> pattern = []>
   let Inst{26-20} = r3;
   let Inst{19-13} = imm8{6-0};
   let Inst{12-6}  = r1;
+  let SchedRW = [WriteALU];
 }
 
 // Format A4: Add Imm14 (adds: x2a=2, addp4: x2a=3).
@@ -362,6 +365,7 @@ class FmtA4<bits<2> x2a, string asmstr, list<dag> pattern = []>
   let Inst{26-20} = r3;
   let Inst{19-13} = imm14{6-0};
   let Inst{12-6}  = r1;
+  let SchedRW = [WriteALU];
 }
 
 // Format A5: Add Imm22 (addl: op=9, r3 is 2-bit GR0_3).
@@ -379,6 +383,7 @@ class FmtA5<string asmstr, list<dag> pattern = []>
   let Inst{21-20} = r3;
   let Inst{19-13} = imm22{6-0};
   let Inst{12-6}  = r1;
+  let SchedRW = [WriteALU];
 }
 
 // Format A6: Integer Compare reg-reg (op=C/D/E, tb=0, x2=0/1).
@@ -400,6 +405,7 @@ class FmtA6<bits<4> op, bits<2> x2, bit ta, bit c, string asmstr>
   let Inst{12}    = c;
   let Inst{11-6}  = p1;
   let isCompare = 1;
+  let SchedRW = [WriteCmp, WriteCmp2];
 }
 
 // Format A7: Integer Parallel Compare against r0 (op=C/D/E, tb=1, x2=0/1).
@@ -419,6 +425,7 @@ class FmtA7<bits<4> op, bits<2> x2, bit ta, bit c, string asmstr>
   let Inst{12}    = c;
   let Inst{11-6}  = p1;
   let isCompare = 1;
+  let SchedRW = [WriteCmp, WriteCmp2];
 }
 
 // Format A8: Integer Compare imm8-reg (op=C/D/E, x2=2/3).
@@ -440,6 +447,7 @@ class FmtA8<bits<4> op, bits<2> x2, bit ta, bit c, string asmstr>
   let Inst{12}    = c;
   let Inst{11-6}  = p1;
   let isCompare = 1;
+  let SchedRW = [WriteCmp, WriteCmp2];
 }
 
 // Format A9: Parallel Multimedia Integer ALU (op=8, x2a=1).
@@ -458,6 +466,7 @@ class FmtA9<bit za, bit zb, bits<4> x4, bits<2> x2b, string asmstr>
   let Inst{26-20} = r3;
   let Inst{19-13} = r2;
   let Inst{12-6}  = r1;
+  let SchedRW = [WriteMMALU];
 }
 
 //===----------------------------------------------------------------------===//
@@ -479,6 +488,7 @@ class FmtM1<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{19-13} = 0b0000000;
   let Inst{12-6}  = r1;
   let mayLoad = 1;
+  let SchedRW = [WriteLoad];
 }
 
 // Format M2: Integer Load with Reg Post-Increment (op=4, m=1, x=0).
@@ -499,6 +509,7 @@ class FmtM2<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{19-13} = r2;
   let Inst{12-6}  = r1;
   let mayLoad = 1;
+  let SchedRW = [WriteLoad, WriteAdr];
 }
 
 // Format M3: Integer Load with Imm9 Post-Increment (op=5).
@@ -519,6 +530,7 @@ class FmtM3<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{19-13} = imm9{6-0};
   let Inst{12-6}  = r1;
   let mayLoad = 1;
+  let SchedRW = [WriteLoad, WriteAdr];
 }
 
 // Format M4: Integer Store (op=4, m=0, x=0).
@@ -536,6 +548,7 @@ class FmtM4<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{19-13} = r2;
   let Inst{12-6}  = 0b0000000;
   let mayStore = 1;
+  let SchedRW = [WriteStore];
 }
 
 // Format M5: Integer Store with Imm9 Post-Increment (op=5).
@@ -556,6 +569,7 @@ class FmtM5<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{19-13} = r2;
   let Inst{12-6}  = imm9{6-0};
   let mayStore = 1;
+  let SchedRW = [WriteStore];
 }
 
 // Format M6: Floating-Point Load (op=6, m=0, x=0).
@@ -573,6 +587,7 @@ class FmtM6<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{19-13} = 0b0000000;
   let Inst{12-6}  = f1;
   let mayLoad = 1;
+  let SchedRW = [WriteFPLoad];
 }
 
 // Format M7: Floating-Point Load with Reg Post-Increment (op=6, m=1, x=0).
@@ -593,6 +608,7 @@ class FmtM7<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{19-13} = r2;
   let Inst{12-6}  = f1;
   let mayLoad = 1;
+  let SchedRW = [WriteFPLoad, WriteAdr];
 }
 
 // Format M8: Floating-Point Load with Imm9 Post-Increment (op=7).
@@ -613,6 +629,7 @@ class FmtM8<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{19-13} = imm9{6-0};
   let Inst{12-6}  = f1;
   let mayLoad = 1;
+  let SchedRW = [WriteFPLoad, WriteAdr];
 }
 
 // Format M9: Floating-Point Store (op=6, m=0, x=0).
@@ -630,6 +647,7 @@ class FmtM9<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{19-13} = f2;
   let Inst{12-6}  = 0b0000000;
   let mayStore = 1;
+  let SchedRW = [WriteFPStore];
 }
 
 // Format M10: Floating-Point Store with Imm9 Post-Increment (op=7).
@@ -650,6 +668,7 @@ class FmtM10<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{19-13} = f2;
   let Inst{12-6}  = imm9{6-0};
   let mayStore = 1;
+  let SchedRW = [WriteFPStore];
 }
 
 // Format M11: Floating-Point Load Pair (op=6, m=0, x=1).
@@ -668,6 +687,7 @@ class FmtM11<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{19-13} = f2;
   let Inst{12-6}  = f1;
   let mayLoad = 1;
+  let SchedRW = [WriteFPLoad, WriteFPLoad2];
 }
 
 // Format M12: Floating-Point Load Pair with Implicit Post-Inc (op=6, m=1, x=1).
@@ -688,6 +708,7 @@ class FmtM12<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{19-13} = f2;
   let Inst{12-6}  = f1;
   let mayLoad = 1;
+  let SchedRW = [WriteFPLoad, WriteFPLoad2, WriteAdr];
 }
 
 // Format M13/M14/M15: Line Prefetch (lfetch).
@@ -704,6 +725,7 @@ class FmtM13<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{19-13} = 0b0000000;
   let Inst{12-6}  = 0b0000000;
   let hasSideEffects = 1;
+  let SchedRW = [WriteSys];
 }
 
 class FmtM14<bits<6> x6, bits<2> hint, string asmstr>
@@ -720,6 +742,7 @@ class FmtM14<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{26-20} = r3;
   let Inst{19-13} = r2;
   let Inst{12-6}  = 0b0000000;
+  let SchedRW = [WriteSys];
 }
 
 class FmtM15<bits<6> x6, bits<2> hint, string asmstr>
@@ -737,6 +760,7 @@ class FmtM15<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{26-20} = r3;
   let Inst{19-13} = imm9{6-0};
   let Inst{12-6}  = 0b0000000;
+  let SchedRW = [WriteSys];
 }
 
 // Format M16: Exchange / Compare-and-Exchange (op=4, m=0, x=1).
@@ -756,6 +780,7 @@ class FmtM16<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{12-6}  = r1;
   let mayLoad = 1;
   let mayStore = 1;
+  let SchedRW = [WriteAtomic];
 }
 
 // Format M17: Fetch and Add Immediate (op=4, m=0, x=1).
@@ -776,6 +801,7 @@ class FmtM17<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{12-6}  = r1;
   let mayLoad = 1;
   let mayStore = 1;
+  let SchedRW = [WriteAtomic];
 }
 
 // Format M18: Set FR from GR (op=6, m=0, x=1).
@@ -792,6 +818,7 @@ class FmtM18<bits<6> x6, string asmstr>
   let Inst{26-20} = 0b0000000;
   let Inst{19-13} = r2;
   let Inst{12-6}  = f1;
+  let SchedRW = [WriteSetf];
 }
 
 // Format M19: Get GR from FR (op=4, m=0, x=1).
@@ -808,6 +835,7 @@ class FmtM19<bits<6> x6, string asmstr>
   let Inst{26-20} = 0b0000000;
   let Inst{19-13} = f2;
   let Inst{12-6}  = r1;
+  let SchedRW = [WriteGetf];
 }
 
 // Format M20/M21: Speculation Check (chk.s.m / chk.s FP, op=1, x3=1/3).
@@ -824,6 +852,7 @@ class FmtM20<bits<3> x3, RegisterClass RC, string asmstr>
   let Inst{19-13} = r2;
   let Inst{12-6}  = target25{6-0};
   let hasSideEffects = 1;
+  let SchedRW = [WriteSys];
 }
 
 // Format M22/M23: Advanced Load Check (chk.a, op=0, x3=4..7).
@@ -839,6 +868,7 @@ class FmtM22<bits<3> x3, RegisterClass RC, string asmstr>
   let Inst{32-13} = target25{19-0};
   let Inst{12-6}  = r1;
   let hasSideEffects = 1;
+  let SchedRW = [WriteSys];
 }
 
 // Format M24: Memory / Serialization Management (op=0, x3=0).
@@ -851,6 +881,7 @@ class FmtM24<bits<2> x2, bits<4> x4, string asmstr>
   let Inst{30-27} = x4;
   let Inst{26-6}  = 0;
   let hasSideEffects = 1;
+  let SchedRW = [WriteSys];
 }
 
 // Format M25: RSE Flush / Load (flushrs / loadrs, op=0, x3=0, x2=0, unpred).
@@ -864,6 +895,7 @@ class FmtM25<bits<4> x4, string asmstr>
   let Inst{26-6}  = 0;
   let PlaceFirst = 1;
   let hasSideEffects = 1;
+  let SchedRW = [WriteSys];
 }
 
 // Format M26/M27: ALAT Entry Invalidate (invala.e r1 / f1, op=0, x3=0, x2=0).
@@ -879,6 +911,7 @@ class FmtM26<bits<4> x4, RegisterClass RC, string asmstr>
   let Inst{26-13} = 0;
   let Inst{12-6}  = r1;
   let hasSideEffects = 1;
+  let SchedRW = [WriteSys];
 }
 
 // Format M28: Flush Cache (fc / ptc.e, op=1, x3=0).
@@ -893,6 +926,7 @@ class FmtM28<bits<6> x6, string asmstr>
   let Inst{26-20} = r3;
   let Inst{19-6}  = 0;
   let hasSideEffects = 1;
+  let SchedRW = [WriteSys];
 }
 
 // Format M29/M32: Move GR to M-AR / CR (op=1, x3=0, x6=0x2A / 0x2C).
@@ -909,6 +943,7 @@ class FmtM29<bits<6> x6, RegisterClass DstRC, string asmstr>
   let Inst{19-13} = r2;
   let Inst{12-6}  = 0b0000000;
   let hasSideEffects = 1;
+  let SchedRW = [WriteSys];
 }
 
 // Format M30: Move Imm8 to M-AR (op=0, x3=0, x2=2, x4=8).
@@ -926,6 +961,7 @@ class FmtM30<string asmstr>
   let Inst{19-13} = imm8{6-0};
   let Inst{12-6}  = 0b0000000;
   let hasSideEffects = 1;
+  let SchedRW = [WriteSys];
 }
 
 // Format M31/M33: Move M-AR / CR to GR (op=1, x3=0, x6=0x22 / 0x24).
@@ -942,6 +978,7 @@ class FmtM31<bits<6> x6, RegisterClass SrcRC, string asmstr>
   let Inst{19-13} = 0b0000000;
   let Inst{12-6}  = r1;
   let hasSideEffects = 1;
+  let SchedRW = [WriteSys];
 }
 
 // Format M34: Allocate Stack Frame (alloc, op=1, x3=6, unpredicated, first).
@@ -963,6 +1000,7 @@ class FmtM34<string asmstr>
   let Inst{12-6}  = r1;
   let PlaceFirst = 1;
   let hasSideEffects = 1;
+  let SchedRW = [WriteAlloc];
 }
 
 // Format M35: Move to PSR.l / PSR.um (op=1, x3=0, x6=0x2D / 0x29).
@@ -978,6 +1016,7 @@ class FmtM35<bits<6> x6, string asmstr>
   let Inst{19-13} = r2;
   let Inst{12-6}  = 0b0000000;
   let hasSideEffects = 1;
+  let SchedRW = [WriteSys];
 }
 
 // Format M36: Move from PSR / PSR.um (op=1, x3=0, x6=0x25 / 0x21).
@@ -992,6 +1031,7 @@ class FmtM36<bits<6> x6, string asmstr>
   let Inst{26-13} = 0;
   let Inst{12-6}  = r1;
   let hasSideEffects = 1;
+  let SchedRW = [WriteSys];
 }
 
 // Format M37/M48: Break / NOP / Hint (M-unit, op=0, x3=0, x2=0, x4=0/1).
@@ -1006,6 +1046,7 @@ class FmtM37<bits<4> x4, bit y, string asmstr>
   let Inst{30-27} = x4;
   let Inst{26}    = y;
   let Inst{25-6}  = imm21{19-0};
+  let SchedRW = [WriteNop];
 }
 
 // Format M38/M39/M40: Probe Access (op=1, x3=0).
@@ -1023,6 +1064,7 @@ class FmtM38<bits<6> x6, string asmstr>
   let Inst{19-13} = r2;
   let Inst{12-6}  = r1;
   let hasSideEffects = 1;
+  let SchedRW = [WriteSys];
 }
 
 class FmtM39<bits<6> x6, string asmstr>
@@ -1041,6 +1083,7 @@ class FmtM39<bits<6> x6, string asmstr>
   let Inst{14-13} = imm2;
   let Inst{12-6}  = r1;
   let hasSideEffects = 1;
+  let SchedRW = [WriteSys];
 }
 
 class FmtM40<bits<6> x6, string asmstr>
@@ -1057,6 +1100,7 @@ class FmtM40<bits<6> x6, string asmstr>
   let Inst{14-13} = imm2;
   let Inst{12-6}  = 0b0000000;
   let hasSideEffects = 1;
+  let SchedRW = [WriteSys];
 }
 
 // Format M41: Translation Cache Insert (itc.d / itc.i, op=1, x3=0, PlaceLast).
@@ -1073,6 +1117,7 @@ class FmtM41<bits<6> x6, string asmstr>
   let Inst{12-6}  = 0b0000000;
   let PlaceLast = 1;
   let hasSideEffects = 1;
+  let SchedRW = [WriteSys];
 }
 
 // Format M44: Set/Reset System/User Mask (sum/rum/ssm/rsm, op=0, x3=0).
@@ -1087,6 +1132,7 @@ class FmtM44<bits<4> x4, string asmstr>
   let Inst{30-27} = x4;
   let Inst{26-6}  = imm24{20-0};
   let hasSideEffects = 1;
+  let SchedRW = [WriteSys];
 }
 
 // Format M45: Translation Cache/Register Purge (ptc.l/g/ga, ptr.d/i).
@@ -1103,6 +1149,7 @@ class FmtM45<bits<6> x6, string asmstr>
   let Inst{19-13} = r2;
   let Inst{12-6}  = 0b0000000;
   let hasSideEffects = 1;
+  let SchedRW = [WriteSys];
 }
 
 //===----------------------------------------------------------------------===//
@@ -1129,6 +1176,7 @@ class FmtI_Op7_RR<bit za, bits<2> x2a, bit zb, bits<2> x2c, bits<2> x2b,
   let Inst{26-20} = r3;
   let Inst{19-13} = r2;
   let Inst{12-6}  = r1;
+  let SchedRW = [WriteShiftVar];
 }
 
 // Format I1: pmpyshr2 / pmpyshr2.u (op=7, za=0, x2a=0, zb=1, ct2d[31:30], x2b[29:28]).
@@ -1151,6 +1199,7 @@ class FmtI1<bits<2> x2b, string asmstr>
   let Inst{26-20} = r3;
   let Inst{19-13} = r2;
   let Inst{12-6}  = r1;
+  let SchedRW = [WriteMul];
 }
 
 // Format I3: mux1 (op=7, za=0, x2a=3, zb=0, ve=0, x2c=2, x2b=2).
@@ -1172,6 +1221,7 @@ class FmtI3<string asmstr>
   let Inst{23-20} = mbt4;
   let Inst{19-13} = r2;
   let Inst{12-6}  = r1;
+  let SchedRW = [WriteShiftVar];
 }
 
 // Format I4: mux2 (op=7, za=0, x2a=3, zb=1, ve=0, x2c=2, x2b=2).
@@ -1192,6 +1242,7 @@ class FmtI4<string asmstr>
   let Inst{27-20} = mht8;
   let Inst{19-13} = r2;
   let Inst{12-6}  = r1;
+  let SchedRW = [WriteShiftVar];
 }
 
 // Format I9: popcnt (op=7, za=0, x2a=1, zb=1, ve=0, x2b=2, x2c=1).
@@ -1211,6 +1262,7 @@ class FmtI9<string asmstr>
   let Inst{26-20} = r3;
   let Inst{19-13} = 0b0000000;
   let Inst{12-6}  = r1;
+  let SchedRW = [WriteShiftVar];
 }
 
 // Format I10: Shift Right Pair (shrp, op=5, x2=3, x=0).
@@ -1230,6 +1282,7 @@ class FmtI10<string asmstr>
   let Inst{26-20} = r3;
   let Inst{19-13} = r2;
   let Inst{12-6}  = r1;
+  let SchedRW = [WriteShift];
 }
 
 // Format I11: Extract (extr.u: y=0, extr: y=1; op=5, x2=1, x=0).
@@ -1250,6 +1303,7 @@ class FmtI11<bit y, string asmstr>
   let Inst{19-14} = pos6;
   let Inst{13}    = y;
   let Inst{12-6}  = r1;
+  let SchedRW = [WriteShift];
 }
 
 // Format I12: Zero and Deposit Reg (dep.z reg, op=5, x2=1, x=1, y=0).
@@ -1270,6 +1324,7 @@ class FmtI12<string asmstr>
   let Inst{25-20} = pos6;
   let Inst{19-13} = r2;
   let Inst{12-6}  = r1;
+  let SchedRW = [WriteShift];
 }
 
 // Format I13: Zero and Deposit Imm8 (dep.z imm8, op=5, x2=1, x=1, y=1).
@@ -1290,6 +1345,7 @@ class FmtI13<string asmstr>
   let Inst{25-20} = pos6;
   let Inst{19-13} = imm8{6-0};
   let Inst{12-6}  = r1;
+  let SchedRW = [WriteShift];
 }
 
 // Format I14: Deposit Imm1 (dep imm1, op=5, x2=3, x=1).
@@ -1312,6 +1368,7 @@ class FmtI14<string asmstr>
   let Inst{19-14} = pos6;
   let Inst{13}    = 0b0;
   let Inst{12-6}  = r1;
+  let SchedRW = [WriteShift];
 }
 
 // Format I15: Deposit Reg-Reg (dep, op=4).
@@ -1331,6 +1388,7 @@ class FmtI15<string asmstr>
   let Inst{26-20} = r3;
   let Inst{19-13} = r2;
   let Inst{12-6}  = r1;
+  let SchedRW = [WriteShift];
 }
 
 // Format I16: Test Bit (tbit, op=5, x2=0, y=0).
@@ -1353,6 +1411,7 @@ class FmtI16<bit tb, bit ta, bit c, string asmstr>
   let Inst{12}    = c;
   let Inst{11-6}  = p1;
   let isCompare = 1;
+  let SchedRW = [WriteCmpI, WriteCmp2];
 }
 
 // Format I17: Test NaT (tnat, op=5, x2=0, y=1, pos6=0).
@@ -1373,6 +1432,7 @@ class FmtI17<bit tb, bit ta, bit c, string asmstr>
   let Inst{12}    = c;
   let Inst{11-6}  = p1;
   let isCompare = 1;
+  let SchedRW = [WriteCmpI, WriteCmp2];
 }
 
 // Format I30 (Rev. 2.3/Poulson): Test Feature (tf, op=5, x2=0, y=1, x[19]=1,
@@ -1395,6 +1455,7 @@ class FmtI30<bit tb, bit ta, bit c, string asmstr>
   let Inst{12}    = c;
   let Inst{11-6}  = p1;
   let isCompare = 1;
+  let SchedRW = [WriteCmpI, WriteCmp2];
 }
 
 // Format I18/I19: Break / NOP / Hint (I-unit, op=0, x3=0, x6=0/1).
@@ -1408,6 +1469,7 @@ class FmtI18<bits<6> x6, bit y, string asmstr>
   let Inst{32-27} = x6;
   let Inst{26}    = y;
   let Inst{25-6}  = imm21{19-0};
+  let SchedRW = [WriteNop];
 }
 
 // Format I20: Speculation Check (chk.s.i, op=0, x3=1).
@@ -1424,6 +1486,7 @@ class FmtI20<string asmstr>
   let Inst{19-13} = r2;
   let Inst{12-6}  = target25{6-0};
   let hasSideEffects = 1;
+  let SchedRW = [WriteSysI];
 }
 
 // Format I21: Move to BR (mov b1 = r2 / mov.ret b1 = r2, op=0, x3=7).
@@ -1444,6 +1507,7 @@ class FmtI21<bit ih, bit x, bits<2> wh, string asmstr>
   let Inst{19-13} = r2;
   let Inst{12-9}  = 0b0000;
   let Inst{8-6}   = b1;
+  let SchedRW = [WriteMovToBr];
 }
 
 // Format I22: Move from BR (mov r1 = b2, op=0, x3=0, x6=0x31).
@@ -1459,6 +1523,7 @@ class FmtI22<string asmstr>
   let Inst{26-16} = 0;
   let Inst{15-13} = b2;
   let Inst{12-6}  = r1;
+  let SchedRW = [WriteMovFromBr];
 }
 
 // Format I23: Move to PR (mov pr = r2, mask17, op=0, x3=3).
@@ -1476,6 +1541,7 @@ class FmtI23<string asmstr>
   let Inst{19-13} = r2;
   let Inst{12-6}  = mask17{6-0};
   let hasSideEffects = 1;
+  let SchedRW = [WriteSysI];
 }
 
 // Format I24: Move to PR.rot (mov pr.rot = imm44, op=0, x3=2).
@@ -1488,6 +1554,7 @@ class FmtI24<string asmstr>
   let Inst{35-33} = 0b010;
   let Inst{32-6}  = imm44{26-0};
   let hasSideEffects = 1;
+  let SchedRW = [WriteSysI];
 }
 
 // Format I25: Move from IP / PR (op=0, x3=0, x6=0x30 / 0x33).
@@ -1502,6 +1569,7 @@ class FmtI25<bits<6> x6, string asmstr>
   let Inst{26-13} = 0;
   let Inst{12-6}  = r1;
   let hasSideEffects = 1;
+  let SchedRW = [WriteSysI];
 }
 
 // Format I26: Move GR to I-AR (op=0, x3=0, x6=0x2A).
@@ -1518,6 +1586,7 @@ class FmtI26<string asmstr>
   let Inst{19-13} = r2;
   let Inst{12-6}  = 0b0000000;
   let hasSideEffects = 1;
+  let SchedRW = [WriteSysI];
 }
 
 // Format I27: Move Imm8 to I-AR (op=0, x3=0, x6=0x0A).
@@ -1534,6 +1603,7 @@ class FmtI27<string asmstr>
   let Inst{19-13} = imm8{6-0};
   let Inst{12-6}  = 0b0000000;
   let hasSideEffects = 1;
+  let SchedRW = [WriteSysI];
 }
 
 // Format I28: Move I-AR to GR (op=0, x3=0, x6=0x32).
@@ -1550,6 +1620,7 @@ class FmtI28<string asmstr>
   let Inst{19-13} = 0b0000000;
   let Inst{12-6}  = r1;
   let hasSideEffects = 1;
+  let SchedRW = [WriteSysI];
 }
 
 // Format I29: Sign/Zero Extend and Compute Zero Index (op=0, x3=0).
@@ -1565,6 +1636,7 @@ class FmtI29<bits<6> x6, string asmstr>
   let Inst{26-20} = r3;
   let Inst{19-13} = 0b0000000;
   let Inst{12-6}  = r1;
+  let SchedRW = [WriteShift];
 }
 
 //===----------------------------------------------------------------------===//
@@ -1588,6 +1660,7 @@ class FmtF1<bits<4> op, bit x, bits<2> sf, string asmstr>
   let Inst{19-13} = f2;
   let Inst{12-6}  = f1;
   let IsFP = 1;
+  let SchedRW = [WriteFMAC];
 }
 
 // Format F2/F3: Fixed-Point Multiply-Add (xma, op=E, x=1) & fselect (op=E, x=0).
@@ -1607,6 +1680,7 @@ class FmtF2<bit x, bits<2> x2, string asmstr>
   let Inst{19-13} = f2;
   let Inst{12-6}  = f1;
   let IsFP = 1;
+  let SchedRW = [WriteXMA];
 }
 
 // Format F4: Floating-Point Compare (fcmp, op=4).
@@ -1630,6 +1704,7 @@ class FmtF4<bit rb, bits<2> sf, bit ra, bit ta, string asmstr>
   let isCompare = 1;
   let IsFP = 1;
   let IsUncondPredWriter = ta;
+  let SchedRW = [WriteFPCmp, WriteFPCmp2];
 }
 
 // Format F5: Floating-Point Class (fclass.m / fclass.m.unc, op=5).
@@ -1652,6 +1727,7 @@ class FmtF5<bit ta, string asmstr>
   let isCompare = 1;
   let IsFP = 1;
   let IsUncondPredWriter = ta;
+  let SchedRW = [WriteFPCmp, WriteFPCmp2];
 }
 
 // Format F6: Floating-Point Reciprocal Approximation (frcpa, op=0, q=0, x=1).
@@ -1673,6 +1749,7 @@ class FmtF6<bits<2> sf, string asmstr>
   let Inst{12-6}  = f1;
   let IsFP = 1;
   let IsUncondPredWriter = 1;
+  let SchedRW = [WriteFPRec, WriteFPCmp2];
 }
 
 // Format F7: Floating-Point Reciprocal Sqrt Approx (frsqrta, op=0, q=1, x=1).
@@ -1692,6 +1769,7 @@ class FmtF7<bits<2> sf, string asmstr>
   let Inst{12-6}  = f1;
   let IsFP = 1;
   let IsUncondPredWriter = 1;
+  let SchedRW = [WriteFPRec, WriteFPCmp2];
 }
 
 // Format F8: FP Min/Max (op=0, x=0, sf[35:34]).
@@ -1710,6 +1788,7 @@ class FmtF8<bits<2> sf, bits<6> x6, string asmstr>
   let Inst{19-13} = f2;
   let Inst{12-6}  = f1;
   let IsFP = 1;
+  let SchedRW = [WriteFPMisc];
 }
 
 // Format F9: FP Merge / Logical / Mix / Pack / Swap / Sxt (op=0, x=0, sf=0).
@@ -1728,6 +1807,7 @@ class FmtF9<bits<6> x6, string asmstr>
   let Inst{19-13} = f2;
   let Inst{12-6}  = f1;
   let IsFP = 1;
+  let SchedRW = [WriteFPMisc];
 }
 
 // Format F10/F11: FP <-> Fixed-Point Convert (op=0, x=0).
@@ -1745,6 +1825,7 @@ class FmtF10<bits<2> sf, bits<6> x6, string asmstr>
   let Inst{19-13} = f2;
   let Inst{12-6}  = f1;
   let IsFP = 1;
+  let SchedRW = [WriteFMAC];
 }
 
 // Format F12: Set FP Controls (fsetc, op=0, x=0, x6=0x04).
@@ -1764,6 +1845,7 @@ class FmtF12<bits<2> sf, string asmstr>
   let Inst{12-6}  = 0b0000000;
   let hasSideEffects = 1;
   let IsFP = 1;
+  let SchedRW = [WriteSysF];
 }
 
 // Format F13: Clear FP Flags (fclrf, op=0, x=0, x6=0x05).
@@ -1777,6 +1859,7 @@ class FmtF13<bits<2> sf, string asmstr>
   let Inst{26-6}  = 0;
   let hasSideEffects = 1;
   let IsFP = 1;
+  let SchedRW = [WriteSysF];
 }
 
 // Format F14: Check FP Flags (fchkf, op=0, x=0, x6=0x08).
@@ -1793,6 +1876,7 @@ class FmtF14<bits<2> sf, string asmstr>
   let Inst{25-6}  = target25{19-0};
   let hasSideEffects = 1;
   let IsFP = 1;
+  let SchedRW = [WriteSysF];
 }
 
 // Format F15/F16: Break / NOP / Hint (F-unit, op=0, x=0, x6=0/1).
@@ -1807,6 +1891,7 @@ class FmtF15<bits<6> x6, bit y, string asmstr>
   let Inst{32-27} = x6;
   let Inst{26}    = y;
   let Inst{25-6}  = imm21{19-0};
+  let SchedRW = [WriteNop];
 }
 
 //===----------------------------------------------------------------------===//
@@ -1828,6 +1913,7 @@ class FmtB1<bits<3> btype, bits<2> wh, bit p, bit d, string asmstr>
   let Inst{8-6}   = btype;
   let isBranch = 1;
   let isTerminator = 1;
+  let SchedRW = [WriteBr];
 }
 
 // Format B2: IP-Relative Counted/Modulo Branch (unpred: cloop/cexit/ctop; op=4).
@@ -1846,6 +1932,7 @@ class FmtB2<bits<3> btype, bits<2> wh, bit p, bit d, string asmstr>
   let isBranch = 1;
   let isTerminator = 1;
   let PlaceSlot2 = 1;
+  let SchedRW = [WriteBr];
 }
 
 // Format B3: IP-Relative Call (br.call b1 = target25, op=5).
@@ -1864,6 +1951,7 @@ class FmtB3<bits<2> wh, bit p, bit d, string asmstr>
   let Inst{11-9}  = 0b000;
   let Inst{8-6}   = b1;
   let isCall = 1;
+  let SchedRW = [WriteBr];
 }
 
 // Format B4: Indirect Branch / Return (br.cond / br.ret, op=0, x6=0x20/0x21).
@@ -1884,6 +1972,7 @@ class FmtB4<bits<6> x6, bits<3> btype, bits<2> wh, bit p, bit d, string asmstr>
   let isBranch = 1;
   let isIndirectBranch = 1;
   let isTerminator = 1;
+  let SchedRW = [WriteBr];
 }
 
 // Format B4 (unpredicated): br.ia (op=0, x6=0x20, btype=1).
@@ -1905,6 +1994,7 @@ class FmtB4_IA<bits<2> wh, bit p, bit d, string asmstr>
   let isIndirectBranch = 1;
   let isTerminator = 1;
   let hasSideEffects = 1;
+  let SchedRW = [WriteBr];
 }
 
 // Format B5: Indirect Call (br.call b1 = b2, op=1, wh[34:32] has bit 32 = 1).
@@ -1924,6 +2014,7 @@ class FmtB5<bits<2> wh, bit p, bit d, string asmstr>
   let Inst{11-9}  = 0b000;
   let Inst{8-6}   = b1;
   let isCall = 1;
+  let SchedRW = [WriteBr];
 }
 
 // Format B6: IP-Relative Branch Predict (brp, op=7, unpredicated).
@@ -1944,6 +2035,7 @@ class FmtB6<bit ih, bits<2> wh, string asmstr>
   let Inst{2-0}   = 0b000;
   let IsPredicated = 0;
   let isUnpredicable = 1;
+  let SchedRW = [WriteNop];
 }
 
 // Format B7: Indirect Branch Predict (brp / brp.ret, op=2, x6=0x10/0x11, unpred).
@@ -1965,6 +2057,7 @@ class FmtB7<bits<6> x6, bit ih, bits<2> wh, string asmstr>
   let Inst{2-0}   = 0b000;
   let IsPredicated = 0;
   let isUnpredicable = 1;
+  let SchedRW = [WriteNop];
 }
 
 // Format B8: Misc B-Unit System Ops (cover, clrrrb, rfi, bsw, epc; op=0, unpred).
@@ -1975,6 +2068,7 @@ class FmtB8<bits<6> x6, string asmstr>
   let Inst{32-27} = x6;
   let Inst{26-6}  = 0;
   let hasSideEffects = 1;
+  let SchedRW = [WriteSysB];
 }
 
 // Format B9: Break / NOP / Hint (B-unit: break.b op=0 x6=0; nop.b op=2 x6=0;
@@ -1989,6 +2083,7 @@ class FmtB9<bits<4> op, bits<6> x6, string asmstr>
   let Inst{32-27} = x6;
   let Inst{26}    = 0b0;
   let Inst{25-6}  = imm21{19-0};
+  let SchedRW = [WriteNop];
 }
 
 //===----------------------------------------------------------------------===//
@@ -2008,6 +2103,7 @@ class FmtX1<bits<6> x6, bit y, string asmstr>
   let Inst{26}    = y;
   let Inst{25-6}  = imm62{19-0};
   let IsMLX = 1;
+  let SchedRW = [WriteNop];
 }
 
 // Format X2: Move Long Immediate (movl r1 = imm64, op=6, vc=0; L-slot holds
@@ -2027,6 +2123,7 @@ class FmtX2<string asmstr>
   let Inst{12-6}  = r1;
   let IsMLX = 1;
   let isMoveImm = 1;
+  let SchedRW = [WriteMovl];
 }
 
 // Format X3: Long IP-Relative Branch (brl.cond, op=C, PlaceLast=1; L-slot holds
@@ -2047,6 +2144,7 @@ class FmtX3<bits<2> wh, bit p, bit d, string asmstr>
   let PlaceLast = 1;
   let isBranch = 1;
   let isTerminator = 1;
+  let SchedRW = [WriteBr];
 }
 
 // Format X4: Long IP-Relative Call (brl.call b1 = target64, op=D, PlaceLast=1).
@@ -2067,4 +2165,5 @@ class FmtX4<bits<2> wh, bit p, bit d, string asmstr>
   let IsMLX = 1;
   let PlaceLast = 1;
   let isCall = 1;
+  let SchedRW = [WriteBr];
 }

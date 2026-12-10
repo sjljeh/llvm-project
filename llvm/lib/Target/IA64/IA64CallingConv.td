@@ -74,25 +74,27 @@ def RetCC_IA64 : CallingConv<[
 
 // Static callee-saved registers spilled/restored by PEI when modified.
 // Stacked registers R32..R119 are hardware-preserved by RSE (never spilled in
-// CSR_IA64), and R1 (gp) is explicitly saved/restored in a stacked local.
+// CSR_IA64), R1 (gp) is explicitly saved/restored in a stacked local, and
+// preserved predicates P1..P5, P16..P63 are bulk-saved in a stacked local via
+// `mov loc_pr = pr` / `mov pr = loc_pr, 0x1003e` (zero stack frame cost).
 def CSR_IA64 : CalleeSavedRegs<
     (add R4, R5, R6, R7,
          F2, F3, F4, F5,
          (sequence "F%u", 16, 31),
-         B1, B2, B3, B4, B5)>;
+         B1, B2, B3, B4, B5,
+         (sequence "P%u", 1, 5),
+         (sequence "P%u", 16, 63))>;
 
 // Call-preserved mask for normal IA-64 calls: includes static callee-saved
-// registers PLUS stacked locals R32..R119 (R32..R114 allocatable locals +
-// up to 5 Save*Reg slots, automatically preserved by hardware RSE across
-// br.call/brl.call) AND ABI-preserved system/application/predicate registers
-// (sp, tp, ar.unat, ar.fpsr, ar.lc, p1..p5, p16..p63).
+// registers (including preserved predicates p1..p5, p16..p63) PLUS stacked
+// locals R32..R119 (R32..R113 allocatable locals + up to 6 Save*Reg slots,
+// automatically preserved by hardware RSE across br.call/brl.call) AND
+// ABI-preserved system/application registers (sp, tp, ar.unat, ar.fpsr, ar.lc).
 def CSR_IA64_CallPreserved : CalleeSavedRegs<
     (add CSR_IA64,
          R12, R13,
          (sequence "R%u", 32, 119),
-         AR36, AR40, AR65,
-         (sequence "P%u", 1, 5),
-         (sequence "P%u", 16, 63))>;
+         AR36, AR40, AR65)>;
 
 // Empty preserved mask for noreturn / unwound frames.
 def CSR_IA64_NoRegs : CalleeSavedRegs<(add)>;

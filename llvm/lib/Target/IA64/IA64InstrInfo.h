@@ -77,6 +77,10 @@ public:
   reverseBranchCondition(SmallVectorImpl<MachineOperand> &Cond) const override;
 
   // EPIC predication hooks.
+  static bool isDualComplementCompare(const MachineInstr &MI);
+  static bool instrClobbersPredReg(const MachineInstr &MI, MCRegister PReg,
+                                   const TargetRegisterInfo *TRI);
+
   bool isPredicated(const MachineInstr &MI) const override;
   bool isPredicable(const MachineInstr &MI) const override;
   bool PredicateInstruction(MachineInstr &MI,
@@ -85,6 +89,7 @@ public:
                          ArrayRef<MachineOperand> Pred2) const override;
   bool ClobbersPredicate(MachineInstr &MI, std::vector<MachineOperand> &Pred,
                          bool SkipDead) const override;
+  unsigned getPredicationCost(const MachineInstr &MI) const override;
   bool isProfitableToIfCvt(MachineBasicBlock &MBB, unsigned NumCycles,
                            unsigned ExtraPredCycles,
                            BranchProbability Probability) const override;
@@ -92,6 +97,12 @@ public:
                            unsigned ExtraTCycles, MachineBasicBlock &FMBB,
                            unsigned NumFCycles, unsigned ExtraFCycles,
                            BranchProbability Probability) const override;
+  bool isProfitableToDupForIfCvt(MachineBasicBlock &MBB, unsigned NumCycles,
+                                 BranchProbability Probability) const override;
+
+  // Software pipelining (Swing Modulo Scheduling) hook.
+  std::unique_ptr<PipelinerLoopInfo>
+  analyzeLoopForPipelining(MachineBasicBlock *LoopBB) const override;
 
   void insertNoop(MachineBasicBlock &MBB,
                   MachineBasicBlock::iterator MI) const override;

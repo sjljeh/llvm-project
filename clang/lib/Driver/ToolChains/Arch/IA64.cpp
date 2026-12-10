@@ -22,7 +22,8 @@ static StringRef canonicalizeIA64CPU(StringRef Name) {
   return llvm::StringSwitch<StringRef>(Name.lower())
       .Cases({"itanium", "itanium1", "merced"}, "itanium1")
       .Cases({"generic", "itanium2", "mckinley", "madison"}, "itanium2")
-      .Cases({"montecito", "montvale", "tukwila"}, "montecito")
+      .Cases({"montecito", "montvale", "itanium2-p9000"}, "montecito")
+      .Case("tukwila", "tukwila")
       .Cases({"poulson", "kittson"}, "poulson")
       .Default("");
 }
@@ -98,9 +99,15 @@ void ia64::addIA64TargetArgs(const llvm::Triple & /*Triple*/,
                              const ArgList &Args, ArgStringList &CmdArgs) {
   if (const Arg *A = Args.getLastArg(options::OPT_mtune_EQ)) {
     StringRef Val = A->getValue();
-    StringRef Canon = canonicalizeIA64CPU(Val);
     CmdArgs.push_back("-tune-cpu");
-    CmdArgs.push_back(Args.MakeArgString(Canon.empty() ? Val : Canon));
+    if (Val == "native") {
+      std::string HostCPU = std::string(llvm::sys::getHostCPUName());
+      StringRef Canon = canonicalizeIA64CPU(HostCPU);
+      CmdArgs.push_back(Args.MakeArgString(Canon.empty() ? "itanium2" : Canon));
+    } else {
+      StringRef Canon = canonicalizeIA64CPU(Val);
+      CmdArgs.push_back(Args.MakeArgString(Canon.empty() ? Val : Canon));
+    }
   }
 
   // Forward arbitrary -mfixed-range=... specifications to the backend.

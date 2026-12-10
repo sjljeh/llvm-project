@@ -23,9 +23,21 @@
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/PassRegistry.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Compiler.h"
 
 using namespace llvm;
+
+static cl::opt<bool> EnableIA64IfCvt(
+    "ia64-enable-ifcvt", cl::init(true), cl::Hidden,
+    cl::desc("Enable IA-64 post-RA if-conversion (EPIC predication)"));
+
+static cl::opt<bool> EnableIA64Pipeliner(
+    "ia64-enable-pipeliner", cl::init(false), cl::Hidden,
+    cl::desc("Enable IA-64 MachinePipeliner (Swing Modulo Scheduling)"));
+
+bool llvm::isIA64IfCvtEnabled() { return EnableIA64IfCvt; }
+bool llvm::isIA64PipelinerEnabled() { return EnableIA64Pipeliner; }
 
 extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeIA64Target() {
   RegisterTargetMachine<IA64TargetMachine> X(getTheIA64Target());
@@ -33,6 +45,7 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeIA64Target() {
   PassRegistry &PR = *PassRegistry::getPassRegistry();
   initializeIA64AsmPrinterPass(PR);
   initializeIA64DAGToDAGISelLegacyPass(PR);
+  initializeIA64PrepareIfCvtLegacyPass(PR);
   initializeIA64RSEFrameFinalizerLegacyPass(PR);
   initializeIA64ExpandPseudoLegacyPass(PR);
   initializeIA64StopBitLegacyPass(PR);
@@ -101,10 +114,18 @@ namespace {
 class IA64PassConfig : public TargetPassConfig {
 public:
   IA64PassConfig(IA64TargetMachine &TM, PassManagerBase &PM)
-      : TargetPassConfig(TM, PM) {}
+      : TargetPassConfig(TM, PM) {
+    if (TM.getOptLevel() != CodeGenOptLevel::None)
+      substitutePass(&PostRASchedulerID, &PostMachineSchedulerID);
+  }
 
   IA64TargetMachine &getIA64TargetMachine() const {
     return getTM<IA64TargetMachine>();
+  }
+
+  bool isMachinePipelinerEnabled() const override {
+    return getOptLevel() >= CodeGenOptLevel::Default &&
+           isIA64PipelinerEnabled();
   }
 
   void addIRPasses() override {
@@ -115,6 +136,13 @@ public:
   bool addInstSelector() override {
     addPass(createIA64ISelDag(getIA64TargetMachine(), getOptLevel()));
     return false;
+  }
+
+  void addPreSched2() override {
+    if (getOptLevel() != CodeGenOptLevel::None && isIA64IfCvtEnabled()) {
+      addPass(createIA64PrepareIfCvtPass());
+      addPass(&IfConverterID);
+    }
   }
 
   void addPreEmitPass() override {
