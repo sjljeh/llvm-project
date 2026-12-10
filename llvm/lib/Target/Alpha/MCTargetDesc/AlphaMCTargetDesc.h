@@ -36,7 +36,6 @@ MCAsmBackend *createAlphaAsmBackend(const Target &T,
                                     const MCSubtargetInfo &STI,
                                     const MCRegisterInfo &MRI,
                                     const MCTargetOptions &Options);
-bool isAlphaAsmBackendTASO(const MCAsmBackend &AB);
 
 MCCodeEmitter *createAlphaMCCodeEmitter(const MCInstrInfo &MCII,
                                         MCContext &Ctx);

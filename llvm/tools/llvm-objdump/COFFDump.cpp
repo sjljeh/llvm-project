@@ -1502,12 +1502,14 @@ static void printNTRISCUnwindInfo(const COFFObjectFile *Obj,
   // An object marks NTUW with an absolute symbol; an image is classified by
   // its contents.
   bool ObjectIsNTUW = false;
-  if (Relocatable)
-    for (const SymbolRef &Sym : Obj->symbols())
+  if (Relocatable) {
+    for (const SymbolRef &Sym : Obj->symbols()) {
       if (Expected<StringRef> Name = Sym.getName())
         ObjectIsNTUW |= *Name == UnwindObjectMarker;
       else
         consumeError(Name.takeError());
+    }
+  }
 
   auto PrintTable = [&](ArrayRef<uint8_t> Contents, const coff_section *PData,
                         const std::vector<RelocationRef> &PDataRelocations) {
