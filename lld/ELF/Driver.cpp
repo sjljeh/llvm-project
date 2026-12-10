@@ -343,6 +343,10 @@ static void checkOptions(Ctx &ctx) {
       ErrAlways(ctx) << "--be8 is only supported on ARM targets";
   }
 
+  if (ctx.arg.alphaTaso &&
+      ctx.arg.emachine != EM_ALPHA && ctx.arg.emachine != EM_ALPHA_STD)
+    ErrAlways(ctx) << "--taso is only supported on Alpha targets";
+
   if (ctx.arg.emachine != EM_AARCH64) {
     if (ctx.arg.executeOnly)
       ErrAlways(ctx) << "--execute-only is only supported on AArch64 targets";
@@ -1410,6 +1414,7 @@ static void readConfigs(Ctx &ctx, opt::InputArgList &args) {
   ctx.arg.memtagMode = getMemtagMode(ctx, args);
   ctx.arg.auxiliaryList = args::getStrings(args, OPT_auxiliary);
   ctx.arg.armBe8 = args.hasArg(OPT_be8);
+  ctx.arg.alphaTaso = args.hasArg(OPT_taso);
   if (opt::Arg *arg = args.getLastArg(
           OPT_Bno_symbolic, OPT_Bsymbolic_non_weak_functions,
           OPT_Bsymbolic_functions, OPT_Bsymbolic_non_weak, OPT_Bsymbolic)) {

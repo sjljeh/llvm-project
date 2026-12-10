@@ -343,6 +343,42 @@ template <class ELFT> void Writer<ELFT>::run() {
   if (ctx.arg.checkSections)
     checkSections();
 
+  // When Alpha --taso is enabled, verify that all loadable segments and the
+  // GP anchor fit strictly within the 31-bit address space (< 0x80000000).
+  if (ctx.arg.alphaTaso && !ctx.arg.relocatable) {
+    constexpr uint64_t tasoLimit = 0x80000000ULL;
+    if (!ctx.phdrs.empty()) {
+      for (const std::unique_ptr<PhdrEntry> &p : ctx.phdrs) {
+        if (p->p_type != PT_LOAD)
+          continue;
+        if (p->p_vaddr >= tasoLimit || p->p_memsz > tasoLimit - p->p_vaddr)
+          Err(ctx) << "PT_LOAD segment at 0x" << utohexstr(p->p_vaddr, true)
+                   << " of size 0x" << utohexstr(p->p_memsz, true)
+                   << " exceeds 31-bit TASO address space (< 0x80000000)";
+      }
+    } else {
+      for (OutputSection *os : ctx.outputSections) {
+        if (os->size == 0 || !(os->flags & SHF_ALLOC) || (os->flags & SHF_TLS))
+          continue;
+        if (os->addr >= tasoLimit || os->size > tasoLimit - os->addr)
+          Err(ctx) << "section " << os->name << " at 0x"
+                   << utohexstr(os->addr, true) << " of size 0x"
+                   << utohexstr(os->size, true)
+                   << " exceeds 31-bit TASO address space (< 0x80000000)";
+      }
+    }
+    if (ctx.sym.alphaGp && ctx.sym.alphaGp->section &&
+        ctx.sym.alphaGp->section->getOutputSection() &&
+        ctx.sym.alphaGp->getVA(ctx) >= tasoLimit)
+      Err(ctx) << "_gp at 0x" << utohexstr(ctx.sym.alphaGp->getVA(ctx), true)
+               << " exceeds 31-bit TASO address space (< 0x80000000)";
+    else if (ctx.in.got && ctx.in.got->getParent() &&
+             ctx.in.got->getVA() + 0x8000 >= tasoLimit)
+      Err(ctx) << ".got GP anchor at 0x"
+               << utohexstr(ctx.in.got->getVA() + 0x8000, true)
+               << " exceeds 31-bit TASO address space (< 0x80000000)";
+  }
+
   // It does not make sense try to open the file if we have error already.
   if (errCount(ctx))
     return;
