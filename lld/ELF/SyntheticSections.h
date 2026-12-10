@@ -1255,6 +1255,86 @@ private:
   bool finalized = false;
 };
 
+// IA-64 Global Offset Table (.got, SHF_IA_64_SHORT) supporting keyed
+// (Kind, Symbol*, Addend) 8-byte slots for @ltoff, @ltoffx, @ltoff(@fptr),
+// @ltoff(@tprel), @ltoff(@dtpmod), and @ltoff(@dtprel).
+class IA64GotSection final : public SyntheticSection {
+public:
+  enum EntryKind : uint32_t {
+    Val = 0,
+    Fptr = 1,
+    TpRel = 2,
+    DtpMod = 3,
+    DtpRel = 4,
+  };
+
+  struct Entry {
+    EntryKind kind;
+    Symbol *sym;
+    int64_t addend;
+  };
+
+  IA64GotSection(Ctx &);
+  std::pair<uint64_t, bool> addEntry(EntryKind kind, Symbol *sym,
+                                     int64_t addend);
+  uint64_t getEntryVA(EntryKind kind, const Symbol *sym, int64_t addend) const;
+  size_t getSize() const override { return entries.size() * 8; }
+  void writeTo(uint8_t *buf) override;
+  bool isNeeded() const override { return !entries.empty() || hasGotOffRel; }
+
+  bool hasGotOffRel = false;
+
+private:
+  using Key = std::pair<std::pair<const Symbol *, int64_t>, uint32_t>;
+  SmallVector<Entry, 0> entries;
+  llvm::DenseMap<Key, uint32_t> entryMap;
+};
+
+// IA-64 Official Procedure Descriptor table (.opd) holding canonical 16-byte
+// {entry_addr, gp} function descriptors for @fptr / @ltoff(@fptr).
+class IA64OpdSection final : public SyntheticSection {
+public:
+  struct Entry {
+    Symbol *sym;
+    int64_t addend;
+  };
+
+  IA64OpdSection(Ctx &);
+  std::pair<uint64_t, bool> addEntry(Symbol &sym, int64_t addend);
+  uint64_t getEntryVA(const Symbol &sym, int64_t addend) const;
+  size_t getSize() const override { return entries.size() * 16; }
+  void writeTo(uint8_t *buf) override;
+  bool isNeeded() const override { return !entries.empty(); }
+
+private:
+  SmallVector<Entry, 0> entries;
+  llvm::DenseMap<std::pair<const Symbol *, int64_t>, uint32_t> entryMap;
+};
+
+// IA-64 private PLT function descriptor table (.IA_64.pltoff, SHF_IA_64_SHORT)
+// holding GP-relative 16-byte {entry_addr, gp} descriptors for PLT calls and
+// @pltoff relocations.
+class IA64PltOffSection final : public SyntheticSection {
+public:
+  struct Entry {
+    Symbol *sym;
+    int64_t addend;
+    bool isPlt;
+  };
+
+  IA64PltOffSection(Ctx &);
+  uint64_t addPltEntry(Symbol &sym);
+  std::pair<uint64_t, bool> addLocalEntry(Symbol &sym, int64_t addend);
+  uint64_t getEntryVA(const Symbol &sym, int64_t addend) const;
+  size_t getSize() const override { return entries.size() * 16; }
+  void writeTo(uint8_t *buf) override;
+  bool isNeeded() const override { return !entries.empty(); }
+
+private:
+  SmallVector<Entry, 0> entries;
+  llvm::DenseMap<std::pair<const Symbol *, int64_t>, uint32_t> entryMap;
+};
+
 // See the following link for the Android-specific loader code that operates on
 // this section:
 // https://cs.android.com/android/platform/superproject/+/master:bionic/libc/bionic/libc_init_static.cpp;drc=9425b16978f9c5aa8f2c50c873db470819480d1d;l=192

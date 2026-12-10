@@ -161,6 +161,14 @@ public:
   // GLOBAL_PTR directory.
   std::optional<uint32_t> mipsGlobalPointerRVA;
 
+  // IA-64 global pointer RVA (defined at StartOf(.srdata/.sdata) + 0x200000,
+  // or by an explicit _gp symbol), _gp symbol (synthetic or user-defined
+  // section symbol), and synthesized 8-byte .srdata pointer slots for
+  // IMAGE_REL_IA64_LTOFF22 relocations.
+  std::optional<uint32_t> ia64GlobalPointerRVA;
+  Defined *ia64GpSym = nullptr;
+  llvm::DenseMap<std::pair<Symbol *, int64_t>, Chunk *> ia64LtoffSlots;
+
   // PowerPC synthesized TOC slots for non-TOCDEFN TOCREL16/TOCREL14 relocs
   // and pre-indexed IMGLUE restore instructions for live sections.
   Chunk *ppcTocChunk = nullptr;

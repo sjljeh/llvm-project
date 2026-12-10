@@ -185,6 +185,7 @@ static std::tuple<ELFKind, uint16_t, uint8_t> parseEmulation(Ctx &ctx,
           .Case("elf64_amdgpu", {ELF64LEKind, EM_AMDGPU})
           .Case("elf64loongarch", {ELF64LEKind, EM_LOONGARCH})
           .Case("elf64_s390", {ELF64BEKind, EM_S390})
+          .Case("elf64_ia64", {ELF64LEKind, EM_IA_64})
           .Case("hexagonelf", {ELF32LEKind, EM_HEXAGON})
           .Default({ELFNoneKind, EM_NONE});
 
@@ -1347,8 +1348,8 @@ static SmallVector<StringRef, 0> getSymbolOrderingFile(Ctx &ctx,
 static bool getIsRela(Ctx &ctx, opt::InputArgList &args) {
   // The psABI specifies the default relocation entry format.
   bool rela = is_contained({EM_AARCH64, EM_ALPHA, EM_ALPHA_STD, EM_AMDGPU,
-                            EM_HEXAGON, EM_LOONGARCH, EM_PPC, EM_PPC64,
-                            EM_RISCV, EM_S390, EM_SPARCV9, EM_X86_64},
+                            EM_HEXAGON, EM_IA_64, EM_LOONGARCH, EM_PPC,
+                            EM_PPC64, EM_RISCV, EM_S390, EM_SPARCV9, EM_X86_64},
                            ctx.arg.emachine);
   // If -z rel or -z rela is specified, use the last option.
   for (auto *arg : args.filtered(OPT_z)) {
@@ -2100,6 +2101,12 @@ static void setConfigs(Ctx &ctx, opt::InputArgList &args) {
       args.hasFlag(OPT_toc_optimize, OPT_no_toc_optimize, m == EM_PPC64);
   ctx.arg.pcRelOptimize =
       args.hasFlag(OPT_pcrel_optimize, OPT_no_pcrel_optimize, m == EM_PPC64);
+  // IA-64 .IA_64.unwind entries encode {start, end, unwind_info} via SEGREL
+  // offsets against a single text segment base, so default to merging RO and
+  // RX into one PT_LOAD unless --rosegment is explicitly requested.
+  if (m == EM_IA_64 && !args.hasArg(OPT_rosegment) &&
+      !args.hasArg(OPT_no_rosegment))
+    ctx.arg.singleRoRx = true;
 
   if (!args.hasArg(OPT_hash_style)) {
     if (ctx.arg.emachine == EM_MIPS)

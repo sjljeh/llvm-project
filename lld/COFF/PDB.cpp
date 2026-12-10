@@ -15,6 +15,7 @@
 #include "MapFile.h"
 #include "SymbolTable.h"
 #include "Symbols.h"
+#include "Target.h"
 #include "TypeMerger.h"
 #include "Writer.h"
 #include "lld/Common/Timer.h"
@@ -847,6 +848,9 @@ void DebugSHandler::advanceRelocIndex(SectionChunk *sc,
   assert(vaBegin > 0);
   auto relocs = sc->getRelocs();
   for (; nextRelocIndex < relocs.size(); ++nextRelocIndex) {
+    if (sc->file->symtab.ctx.target->isMetadataRelocation(
+            relocs[nextRelocIndex]))
+      continue;
     if (relocs[nextRelocIndex].VirtualAddress >= (uint32_t)vaBegin)
       break;
   }
@@ -1415,6 +1419,8 @@ static codeview::CPUType toCodeViewMachine(COFF::MachineTypes machine) {
     return codeview::CPUType::ARMNT;
   case COFF::IMAGE_FILE_MACHINE_I386:
     return codeview::CPUType::Intel80386;
+  case COFF::IMAGE_FILE_MACHINE_IA64:
+    return codeview::CPUType::Ia64_2;
   case COFF::IMAGE_FILE_MACHINE_POWERPC:
     return codeview::CPUType::PPC601;
   case COFF::IMAGE_FILE_MACHINE_R4000:
@@ -1830,6 +1836,21 @@ static bool relocEmitsFixup(Triple::ArchType arch, uint16_t type) {
       return false;
     }
     break;
+  case Triple::ia64:
+    switch (type) {
+    case COFF::IMAGE_REL_IA64_SECTION:
+    case COFF::IMAGE_REL_IA64_SECREL22:
+    case COFF::IMAGE_REL_IA64_SECREL64I:
+    case COFF::IMAGE_REL_IA64_SECREL32:
+    case COFF::IMAGE_REL_IA64_SREL14:
+    case COFF::IMAGE_REL_IA64_SREL22:
+    case COFF::IMAGE_REL_IA64_SREL32:
+    case COFF::IMAGE_REL_IA64_UREL32:
+    case COFF::IMAGE_REL_IA64_TOKEN:
+    case COFF::IMAGE_REL_IA64_ADDEND:
+      return false;
+    }
+    break;
   default:
     llvm_unreachable("unsupported image architecture");
   }
@@ -2029,6 +2050,8 @@ static uint32_t getSecrelReloc(Triple::ArchType arch) {
   switch (arch) {
   case Triple::x86_64:
     return COFF::IMAGE_REL_AMD64_SECREL;
+  case Triple::ia64:
+    return COFF::IMAGE_REL_IA64_SECREL32;
   case Triple::x86:
     return COFF::IMAGE_REL_I386_SECREL;
   case Triple::alpha:

@@ -274,6 +274,11 @@ public:
   int64_t getAlphaBranchAddend(const coff_relocation &rel) const;
   int64_t getMipsJmpAddrAddend(const coff_relocation &rel) const;
   int64_t getPPCBranchAddend(const coff_relocation &rel) const;
+  int64_t getIA64BranchAddend(const coff_relocation &rel,
+                              ArrayRef<coff_relocation> relocs) const;
+  int64_t getIA64BranchAddend(const coff_relocation &rel) const {
+    return getIA64BranchAddend(rel, getRelocs());
+  }
   void writeTo(uint8_t *buf) const;
   MachineTypes getMachine() const;
 
@@ -534,6 +539,7 @@ public:
   uint32_t getOutputCharacteristics() const override;
   StringRef getSectionName() const override;
   bool isAlphaSmallData() const;
+  bool isIA64SmallData() const;
 
   bool live;
 
@@ -618,6 +624,7 @@ public:
   // We track the usage of the thunk symbol separately from the import file
   // to avoid generating unnecessary thunks.
   bool live;
+  virtual void markLive() { live = true; }
 
 protected:
   Defined *impSymbol;
@@ -747,6 +754,76 @@ public:
 
 private:
   MachineTypes machine;
+};
+
+// Windows IA-64 import thunk (3 bundles = 48 bytes). Loads the imported
+// function's 16-byte Plabel pointer from the GP-relative IAT slot in .sdata,
+// loads {EntryVA, TargetGP}, and tail-branches via b6.
+class ImportThunkChunkIA64 : public ImportThunkChunk {
+public:
+  explicit ImportThunkChunkIA64(COFFLinkerContext &ctx, Defined *s)
+      : ImportThunkChunk(ctx, s) {
+    setAlignment(16);
+  }
+  size_t getSize() const override { return 48; }
+  void writeTo(uint8_t *buf) const override;
+  MachineTypes getMachine() const override {
+    return llvm::COFF::IMAGE_FILE_MACHINE_IA64;
+  }
+};
+
+// Windows IA-64 16-byte function descriptor (Plabel) for an imported function:
+// { EntryVA = codeThunk, GpVA = _gp }. Placed in .rdata so taking the address
+// of or re-exporting an imported function yields a valid Plabel.
+class ImportPlabelChunkIA64 : public ImportThunkChunk {
+public:
+  ImportPlabelChunkIA64(COFFLinkerContext &ctx, Defined *s,
+                        ImportThunkChunk *codeThunk)
+      : ImportThunkChunk(ctx, s), codeThunk(codeThunk) {
+    setAlignment(16);
+  }
+  size_t getSize() const override { return 16; }
+  uint32_t getOutputCharacteristics() const override {
+    return llvm::COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
+           llvm::COFF::IMAGE_SCN_MEM_READ;
+  }
+  void markLive() override {
+    live = true;
+    if (codeThunk)
+      codeThunk->markLive();
+  }
+  void getBaserels(std::vector<Baserel> *res) override;
+  void writeTo(uint8_t *buf) const override;
+  MachineTypes getMachine() const override {
+    return llvm::COFF::IMAGE_FILE_MACHINE_IA64;
+  }
+
+private:
+  ImportThunkChunk *codeThunk;
+};
+
+// Linker-synthesized 8-byte .srdata pointer slot for IMAGE_REL_IA64_LTOFF22.
+class IA64LtoffChunk : public NonSectionChunk {
+public:
+  IA64LtoffChunk(COFFLinkerContext &ctx, Defined *sym, int64_t addend)
+      : ctx(ctx), sym(sym), addend(addend) {
+    setAlignment(8);
+  }
+  size_t getSize() const override { return 8; }
+  uint32_t getOutputCharacteristics() const override {
+    return llvm::COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
+           llvm::COFF::IMAGE_SCN_MEM_READ;
+  }
+  void getBaserels(std::vector<Baserel> *res) override;
+  void writeTo(uint8_t *buf) const override;
+  MachineTypes getMachine() const override {
+    return llvm::COFF::IMAGE_FILE_MACHINE_IA64;
+  }
+
+private:
+  COFFLinkerContext &ctx;
+  Defined *sym;
+  int64_t addend;
 };
 
 // Linker-synthesized PowerPC TOC slot table for non-TOCDEFN TOCREL16/TOCREL14
@@ -912,6 +989,24 @@ public:
   void writeTo(uint8_t *buf) const override;
   MachineTypes getMachine() const override {
     return llvm::COFF::IMAGE_FILE_MACHINE_POWERPC;
+  }
+
+  Defined *target;
+  int64_t addend;
+};
+
+// Position-independent IA-64 range extension thunk (1 MLX bundle = 16 bytes)
+// using brl.cond.sptk.many for out-of-range PCREL21B/M/F branches.
+class RangeExtensionThunkIA64 : public NonSectionCodeChunk {
+public:
+  RangeExtensionThunkIA64(Defined *target, int64_t addend)
+      : target(target), addend(addend) {
+    setAlignment(16);
+  }
+  size_t getSize() const override { return 16; }
+  void writeTo(uint8_t *buf) const override;
+  MachineTypes getMachine() const override {
+    return llvm::COFF::IMAGE_FILE_MACHINE_IA64;
   }
 
   Defined *target;

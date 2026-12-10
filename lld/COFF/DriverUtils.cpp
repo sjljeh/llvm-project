@@ -979,6 +979,10 @@ void LinkerDriver::processEmbeddedIDL(StringRef argv0) {
     cmdArgs.push_back("/env");
     cmdArgs.push_back("x64");
     break;
+  case IA64:
+    cmdArgs.push_back("/env");
+    cmdArgs.push_back("ia64");
+    break;
   case ARMNT:
     cmdArgs.push_back("/env");
     cmdArgs.push_back("arm32");

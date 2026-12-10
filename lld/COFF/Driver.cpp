@@ -257,6 +257,8 @@ perTargetRuntimeDirForMachineType(MachineTypes mt) {
             "thumbv7-pc-windows-msvc"};
   case AMD64:
     return {"x86_64-pc-windows-msvc"};
+  case IA64:
+    return {"ia64-pc-windows-msvc"};
   case I386:
     return {"i686-pc-windows-msvc", "i386-pc-windows-msvc"};
   case RISCV64:
@@ -923,7 +925,8 @@ void LinkerDriver::setMachine(MachineTypes machine) {
   ctx.target = createTargetInfo(ctx, machine);
 
   if ((machine == IMAGE_FILE_MACHINE_ALPHA ||
-       machine == IMAGE_FILE_MACHINE_ALPHA64) &&
+       machine == IMAGE_FILE_MACHINE_ALPHA64 ||
+       machine == IMAGE_FILE_MACHINE_IA64) &&
       !ctx.config.alignSet)
     ctx.config.align = 8192;
 
@@ -3318,7 +3321,8 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     symtab.addSynthetic(symtab.mangle("__ImageBase"), nullptr);
     if (symtab.machine == IMAGE_FILE_MACHINE_POWERPC)
       symtab.addSynthetic(".toc", nullptr);
-    if (symtab.machine == IMAGE_FILE_MACHINE_R4000)
+    if (symtab.machine == IMAGE_FILE_MACHINE_R4000 ||
+        symtab.machine == IMAGE_FILE_MACHINE_IA64)
       symtab.addSynthetic("_gp", nullptr);
     if (symtab.machine == I386) {
       symtab.addAbsolute("___safe_se_handler_table", 0);

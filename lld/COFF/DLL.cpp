@@ -1732,6 +1732,240 @@ public:
   Chunk *unwind;
 };
 
+// Windows IA-64 per-import delay-load thunk (1 bundle = 16 bytes):
+//   { .mib  nop.m 0; addl r2 = @gprel(DelayIATEntry), gp;
+//           br.cond.sptk.few TailMerge ;; }
+class ThunkChunkIA64 : public NonSectionCodeChunk {
+public:
+  ThunkChunkIA64(COFFLinkerContext &ctx, Defined *i, Chunk *tm)
+      : imp(i), tailMerge(tm), ctx(ctx) {
+    setAlignment(16);
+  }
+  size_t getSize() const override { return 16; }
+  MachineTypes getMachine() const override {
+    return IMAGE_FILE_MACHINE_IA64;
+  }
+
+  void writeTo(uint8_t *buf) const override {
+    if (!ctx.ia64GlobalPointerRVA) {
+      error("IA-64 delay-load thunk without global pointer");
+      return;
+    }
+    int64_t gpDelta = static_cast<int64_t>(imp->getRVA()) -
+                      static_cast<int64_t>(*ctx.ia64GlobalPointerRVA);
+    if (!isInt<22>(gpDelta)) {
+      error("IA-64 delay-load thunk GP-relative offset out of range");
+      return;
+    }
+    int64_t brDisp =
+        static_cast<int64_t>(tailMerge->getRVA()) - static_cast<int64_t>(rva);
+    if ((brDisp & 0xF) != 0 || !isInt<25>(brDisp)) {
+      error("IA-64 delay-load tail merge is out of branch range");
+      return;
+    }
+    uint64_t addlR2 =
+        patchIA64Imm22((9ULL << 37) | (1ULL << 20) | (2ULL << 6),
+                       static_cast<uint64_t>(gpDelta));
+    uint64_t brTm = patchIA64PCRel21B(
+        4ULL << 37, static_cast<uint64_t>(brDisp >> 4) & 0x1FFFFFULL);
+    packIA64Bundle(buf, 0x11, IA64NopM, addlR2, brTm);
+  }
+
+  Defined *imp = nullptr;
+  Chunk *tailMerge = nullptr;
+  COFFLinkerContext &ctx;
+};
+
+// Windows IA-64 16-byte Plabel for a delay-load thunk in .rdata:
+// { ThunkVA, GP_VA }. Delay-load IAT entries initially point to this Plabel.
+class DelayPlabelChunkIA64 : public NonSectionChunk {
+public:
+  DelayPlabelChunkIA64(COFFLinkerContext &ctx, Chunk *thunk)
+      : thunk(thunk), ctx(ctx) {
+    setAlignment(16);
+  }
+  size_t getSize() const override { return 16; }
+  MachineTypes getMachine() const override {
+    return IMAGE_FILE_MACHINE_IA64;
+  }
+
+  void writeTo(uint8_t *buf) const override {
+    write64le(buf + 0, thunk->getRVA() + ctx.config.imageBase);
+    uint64_t gpVA = 0;
+    if (ctx.ia64GlobalPointerRVA)
+      gpVA = *ctx.ia64GlobalPointerRVA + ctx.config.imageBase;
+    else if (ctx.ia64GpSym)
+      gpVA = ctx.ia64GpSym->getRVA() + ctx.config.imageBase;
+    write64le(buf + 8, gpVA);
+  }
+
+  void getBaserels(std::vector<Baserel> *res) override {
+    res->emplace_back(rva + 0, IMAGE_REL_BASED_DIR64);
+    if (ctx.ia64GpSym || ctx.ia64GlobalPointerRVA)
+      res->emplace_back(rva + 8, IMAGE_REL_BASED_DIR64);
+  }
+
+  Chunk *thunk;
+  const COFFLinkerContext &ctx;
+};
+
+// Windows IA-64 delay-load tail-merge helper (17 bundles = 272 bytes).
+// Preserves in0..in7 via RSE alloc, saves b0/gp, spills f8..f15 to a 128-byte
+// stack frame, invokes __delayLoadHelper2(pDelayDescr, pDelayIATEntry) through
+// its Plabel, restores f8..f15/sp/ar.pfs/b0/gp, and tail-branches through the
+// returned Plabel in r8.
+class TailMergeChunkIA64 : public NonSectionCodeChunk {
+public:
+  static constexpr uint32_t totalSize = 17 * 16;
+
+  TailMergeChunkIA64(COFFLinkerContext &ctx, Chunk *d, Defined *h)
+      : desc(d), helper(h), ctx(ctx) {
+    setAlignment(16);
+  }
+  size_t getSize() const override { return totalSize; }
+  MachineTypes getMachine() const override {
+    return IMAGE_FILE_MACHINE_IA64;
+  }
+
+  void writeTo(uint8_t *buf) const override {
+    auto encAdds = [](uint64_t r1, int64_t imm14, uint64_t r3) {
+      return patchIA64Imm14(
+          (8ULL << 37) | (2ULL << 34) | (r3 << 20) | (r1 << 6),
+          static_cast<uint64_t>(imm14));
+    };
+    auto encMovl = [](uint8_t *dst, uint64_t s0, uint64_t r1, uint64_t va) {
+      uint64_t s1 = 0;
+      uint64_t s2 = (6ULL << 37) | (r1 << 6);
+      patchIA64Imm64(s1, s2, va);
+      packIA64Bundle(dst, 0x05, s0, s1, s2);
+    };
+
+    // Bundle 0 (.mii ;;): alloc r40=ar.pfs,12,0,2,0; mov r41=b0; adds sp=-128,sp ;;
+    // Stacked locals: r32..r39 = in0..in7, r40 = ar.pfs, r41 = b0, r42 = gp,
+    //                 r43 = incoming r8 (hidden sret ptr); out0 = r44, out1 = r45.
+    packIA64Bundle(buf + 0x00, 0x01, 0x02c00c1ca00ULL, 0x00188000a40ULL,
+                   encAdds(12, -128, 12));
+    // Bundle 1 (.mlx ;;): mov r42=gp; movl r44=VA(desc) ;;
+    encMovl(buf + 0x10, encAdds(42, 0, 1), 44,
+            desc->getRVA() + ctx.config.imageBase);
+    // Bundle 2 (.mlx ;;): mov r45=r2; movl r14=VA(helper) ;;
+    uint64_t helperVA = 0;
+    if (helper) {
+      if (auto *abs = dyn_cast<DefinedAbsolute>(helper))
+        helperVA = abs->getVA();
+      else
+        helperVA = helper->getRVA() + ctx.config.imageBase;
+    }
+    encMovl(buf + 0x20, encAdds(45, 0, 2), 14, helperVA);
+    // Bundle 3 (.mfi ;;): adds r3=16,sp; nop.f 0; adds r31=32,sp ;;
+    packIA64Bundle(buf + 0x30, 0x0D, encAdds(3, 16, 12), IA64NopF,
+                   encAdds(31, 32, 12));
+    // Bundles 4..7 (.mmi ;;): spill f8..f15 via stf.spill [r3/r31], 32
+    // Bundle 4 also preserves incoming r8 (hidden sret pointer) in r43.
+    packIA64Bundle(buf + 0x40, 0x09, 0x0eec0310800ULL, 0x0eec1f12800ULL,
+                   encAdds(43, 0, 8));
+    packIA64Bundle(buf + 0x50, 0x09, 0x0eec0314800ULL, 0x0eec1f16800ULL,
+                   IA64NopI);
+    packIA64Bundle(buf + 0x60, 0x09, 0x0eec0318800ULL, 0x0eec1f1a800ULL,
+                   IA64NopI);
+    packIA64Bundle(buf + 0x70, 0x09, 0x0eec031c800ULL, 0x0eec1f1e800ULL,
+                   IA64NopI);
+    // Bundle 8 (.m;mi ;;): ld8 r15=[r14],8 ;; ld8 gp=[r14]; mov b6=r15 ;;
+    packIA64Bundle(buf + 0x80, 0x0B, 0x0a0c0e103c0ULL, 0x080c0e00040ULL,
+                   0x00e0011e180ULL);
+    // Bundle 9 (.mmb ;;): nop.m 0; nop.m 0; br.call.sptk.many b0=b6 ;;
+    packIA64Bundle(buf + 0x90, 0x19, IA64NopM, IA64NopM, 0x0210000d000ULL);
+    // Bundle 10 (.mmi ;;): mov gp=r42; adds r3=16,sp; adds r31=32,sp ;;
+    packIA64Bundle(buf + 0xA0, 0x09, encAdds(1, 0, 42), encAdds(3, 16, 12),
+                   encAdds(31, 32, 12));
+    // Bundles 11..13 (.mmi ;;): restore f8..f13 via ldf.fill
+    // Bundle 11 copies returned Plabel VA (r8) into r14; Bundle 12 restores r8.
+    packIA64Bundle(buf + 0xB0, 0x09, 0x0e6c0340200ULL, 0x0e6c1f40240ULL,
+                   encAdds(14, 0, 8));
+    packIA64Bundle(buf + 0xC0, 0x09, 0x0e6c0340280ULL, 0x0e6c1f402c0ULL,
+                   encAdds(8, 0, 43));
+    packIA64Bundle(buf + 0xD0, 0x09, 0x0e6c0340300ULL, 0x0e6c1f40340ULL,
+                   IA64NopI);
+    // Bundle 14 (.mmi ;;): restore f14..f15; adds sp=128,sp ;;
+    packIA64Bundle(buf + 0xE0, 0x09, 0x0e6c0340380ULL, 0x0e6c1f403c0ULL,
+                   encAdds(12, 128, 12));
+    // Bundle 15 (.mii ;;): ld8 r2=[r14],8; mov.i ar.pfs=r40; mov.ret b0=r41 ;;
+    packIA64Bundle(buf + 0xF0, 0x01, 0x0a0c0e10080ULL, 0x00154050000ULL,
+                   0x00e00552000ULL);
+    // Bundle 16 (.mib ;;): ld8 gp=[r14]; mov b6=r2; br.cond.sptk.many b6 ;;
+    packIA64Bundle(buf + 0x100, 0x11, 0x080c0e00040ULL, 0x00e00104180ULL,
+                   0x0010000d000ULL);
+  }
+
+  void getBaserels(std::vector<Baserel> *res) override {
+    res->emplace_back(rva + 0x10 + 1, IMAGE_REL_BASED_IA64_IMM64);
+    if (helper && !isa<DefinedAbsolute>(helper))
+      res->emplace_back(rva + 0x20 + 1, IMAGE_REL_BASED_IA64_IMM64);
+  }
+
+  Chunk *desc = nullptr;
+  Defined *helper = nullptr;
+  COFFLinkerContext &ctx;
+};
+
+// Windows IA-64 Version 3 .xdata unwind record describing TailMergeChunkIA64.
+class TailMergeUnwindInfoIA64 : public NonSectionChunk {
+public:
+  TailMergeUnwindInfoIA64() { setAlignment(8); }
+  size_t getSize() const override { return 24; }
+  MachineTypes getMachine() const override {
+    return IMAGE_FILE_MACHINE_IA64;
+  }
+
+  void writeTo(uint8_t *buf) const override {
+    memset(buf, 0, getSize());
+    // Windows IA-64 Version 3 .xdata header: { u16 Ver=3, u16 Flags=0, u32 Qwords=2 }
+    write16le(buf + 0, 3);
+    write16le(buf + 2, 0);
+    write32le(buf + 4, 2);
+    // SCRA descriptors:
+    //   R1: prologue len = 3 slots (Bundle 0)
+    //   P7: pfs_when 0;  P3: pfs_gr 40
+    //   P7: rp_when 1;   P3: rp_gr 41
+    //   P7: mem_stack_f when=2 size=8 (128 bytes)
+    //   R3: body len = 48 slots (Bundles 1..16)
+    //   B2: epilogue ecount=0 t=6
+    static const uint8_t descBytes[] = {
+        0x03,             // R1: prologue size 3
+        0xE6, 0x00,       // P7: pfs_when 0
+        0xB1, 0x28,       // P3: pfs_gr 40
+        0xE4, 0x01,       // P7: rp_when 1
+        0xB0, 0xA9,       // P3: rp_gr 41
+        0xE0, 0x02, 0x08, // P7: mem_stack_f t=2 size=8 (128B)
+        0x61, 0x30,       // R3: body size 48
+        0xC0, 0x06,       // B2: epilogue ecount=0 t=6
+    };
+    static_assert(sizeof(descBytes) == 16,
+                  "IA-64 tail-merge unwind descriptors must be 2 qwords");
+    memcpy(buf + 8, descBytes, sizeof(descBytes));
+  }
+};
+
+class TailMergePDataChunkIA64 : public NonSectionChunk {
+public:
+  TailMergePDataChunkIA64(Chunk *tm, Chunk *unwind) : tm(tm), unwind(unwind) {
+    setAlignment(4);
+  }
+  size_t getSize() const override { return 3 * sizeof(uint32_t); }
+  MachineTypes getMachine() const override {
+    return IMAGE_FILE_MACHINE_IA64;
+  }
+
+  void writeTo(uint8_t *buf) const override {
+    write32le(buf + 0, tm->getRVA());
+    write32le(buf + 4, tm->getRVA() + tm->getSize());
+    write32le(buf + 8, unwind->getRVA());
+  }
+
+  Chunk *tm;
+  Chunk *unwind;
+};
+
 // A chunk for the import descriptor table.
 class DelayAddressChunk : public NonSectionChunk {
 public:
@@ -2203,6 +2437,7 @@ std::vector<Chunk *> DelayLoadContents::getChunks() {
   v.insert(v.end(), hintNames.begin(), hintNames.end());
   v.insert(v.end(), boundTabs.begin(), boundTabs.end());
   v.insert(v.end(), unloadTabs.begin(), unloadTabs.end());
+  v.insert(v.end(), plabels.begin(), plabels.end());
   v.insert(v.end(), dllNames.begin(), dllNames.end());
   return v;
 }
@@ -2297,10 +2532,15 @@ void DelayLoadContents::create() {
         }
 
         Chunk *t = newThunkChunk(s, tm);
-        auto *a = make<DelayAddressChunk>(ctx, t);
+        Chunk *target = t;
+        if (ctx.config.machine == IMAGE_FILE_MACHINE_IA64) {
+          target = make<DelayPlabelChunkIA64>(ctx, t);
+          plabels.push_back(target);
+        }
+        auto *a = make<DelayAddressChunk>(ctx, target);
         addresses.push_back(a);
         if (ctx.config.delayUnload)
-          unloadTabs.push_back(make<DelayAddressChunk>(ctx, t));
+          unloadTabs.push_back(make<DelayAddressChunk>(ctx, target));
         s->setLocation(a);
         thunks.push_back(t);
         StringRef extName = s->getExternalName();
@@ -2427,6 +2667,8 @@ Chunk *DelayLoadContents::newTailMergeChunk(SymbolTable &symtab, Chunk *dir) {
     return make<TailMergeChunkAlpha>(ctx, dir, helper, symtab.machine);
   case IMAGE_FILE_MACHINE_R4000:
     return make<TailMergeChunkMIPS>(ctx, dir, helper);
+  case IMAGE_FILE_MACHINE_IA64:
+    return make<TailMergeChunkIA64>(ctx, dir, helper);
   default:
     fatal("delay loading is not supported for this machine type");
   }
@@ -2489,6 +2731,10 @@ Chunk *DelayLoadContents::newTailMergePDataChunk(SymbolTable &symtab,
                                                symtab.tailMergeUnwindInfoChunk);
     }
     return make<TailMergePDataChunkMIPS>(ctx, tm);
+  case IMAGE_FILE_MACHINE_IA64:
+    if (!symtab.tailMergeUnwindInfoChunk)
+      symtab.tailMergeUnwindInfoChunk = make<TailMergeUnwindInfoIA64>();
+    return make<TailMergePDataChunkIA64>(tm, symtab.tailMergeUnwindInfoChunk);
   default:
     return nullptr; // Just don't generate unwind info.
   }
@@ -2515,6 +2761,8 @@ Chunk *DelayLoadContents::newThunkChunk(DefinedImportData *s,
     return make<ThunkChunkAlpha>(ctx, s, tailMerge, s->file->getMachineType());
   case IMAGE_FILE_MACHINE_R4000:
     return make<ThunkChunkMIPS>(ctx, s, tailMerge);
+  case IMAGE_FILE_MACHINE_IA64:
+    return make<ThunkChunkIA64>(ctx, s, tailMerge);
   default:
     fatal("delay loading is not supported for this machine type");
   }

@@ -1428,6 +1428,8 @@ ImportThunkChunk *ImportFile::makeImportThunk() {
   case IMAGE_FILE_MACHINE_ALPHA:
   case IMAGE_FILE_MACHINE_ALPHA64:
     return make<ImportThunkChunkAlpha>(symtab.ctx, impSym, getMachineType());
+  case IMAGE_FILE_MACHINE_IA64:
+    return make<ImportThunkChunkIA64>(symtab.ctx, impSym);
   default:
     Fatal(symtab.ctx) << "unsupported machine type for import thunk: 0x"
                       << Twine::utohexstr(hdr->Machine);
@@ -1537,6 +1539,23 @@ void ImportFile::parse() {
       auxThunkSym = addThunk(name, [&]() {
         return make<ImportDescriptorChunkPPC>(symtab.ctx, impSym);
       });
+    } else if (hdr->Machine == IMAGE_FILE_MACHINE_IA64) {
+      // On Windows IA-64, direct calls reference the ".name" code entry,
+      // while "name" denotes the 16-byte {EntryVA, GP} function descriptor
+      // (Plabel). Create both without clashing with a regular definition.
+      auto addThunk = [&](StringRef symName, auto makeChunk) -> Defined * {
+        Symbol *existing = symtab.find(symName);
+        if (existing && isa<Defined>(existing) && !isa<DefinedImportThunk>(existing))
+          return nullptr;
+        return symtab.addImportThunk(symName, impSym, makeChunk());
+      };
+      ImportThunkChunk *codeThunk = makeImportThunk();
+      thunkSym = addThunk(saver().save("." + name), [&]() { return codeThunk; });
+      if (thunkSym) {
+        auxThunkSym = addThunk(name, [&]() {
+          return make<ImportPlabelChunkIA64>(symtab.ctx, impSym, codeThunk);
+        });
+      }
     } else if (!symtab.isEC()) {
       thunkSym = symtab.addImportThunk(name, impSym, makeImportThunk());
     } else {
@@ -1698,6 +1717,8 @@ MachineTypes BitcodeFile::getMachineType(const llvm::lto::InputFile *obj) {
     return IMAGE_FILE_MACHINE_RISCV32;
   case Triple::riscv64:
     return IMAGE_FILE_MACHINE_RISCV64;
+  case Triple::ia64:
+    return IMAGE_FILE_MACHINE_IA64;
   default:
     return IMAGE_FILE_MACHINE_UNKNOWN;
   }

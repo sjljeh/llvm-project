@@ -126,6 +126,31 @@ int64_t SectionChunk::getPPCBranchAddend(const coff_relocation &rel) const {
   return encoded + rel.VirtualAddress;
 }
 
+int64_t SectionChunk::getIA64BranchAddend(
+    const coff_relocation &rel, ArrayRef<coff_relocation> relocs) const {
+  assert(getMachine() == IMAGE_FILE_MACHINE_IA64);
+  assert(rel.Type == IMAGE_REL_IA64_PCREL21B ||
+         rel.Type == IMAGE_REL_IA64_PCREL21M ||
+         rel.Type == IMAGE_REL_IA64_PCREL21F);
+  uint32_t slot = rel.VirtualAddress & 0xFU;
+  uint32_t bundleOff = rel.VirtualAddress & ~0xFU;
+  int64_t inlineDisp = 0;
+  ArrayRef<uint8_t> contents = getContents();
+  if (slot <= 2U && uint64_t(bundleOff) + 16 <= contents.size()) {
+    uint8_t tmpl = 0;
+    uint64_t slots[3] = {0, 0, 0};
+    unpackIA64Bundle(contents.data() + bundleOff, tmpl, slots[0], slots[1],
+                     slots[2]);
+    if (rel.Type == IMAGE_REL_IA64_PCREL21M)
+      inlineDisp = readIA64PCRel21M(slots[slot]);
+    else if (rel.Type == IMAGE_REL_IA64_PCREL21F)
+      inlineDisp = readIA64PCRel21F(slots[slot]);
+    else
+      inlineDisp = readIA64PCRel21B(slots[slot]);
+  }
+  return inlineDisp + getIA64TrailingAddend(relocs, rel);
+}
+
 static void maybeReportRelocationToDiscarded(const SectionChunk *fromChunk,
                                              Defined *sym,
                                              const coff_relocation &rel,
@@ -247,6 +272,19 @@ void SectionChunk::applyRelocation(uint8_t *off,
       return;
     }
   }
+  if (rel.Type == IMAGE_REL_IA64_DIR32 && getMachine() == IA64 &&
+      !isa<DefinedAbsolute>(sym) && !ctx.config.mingw) {
+    bool laa = ctx.config.largeAddressAware && ctx.config.relocatable;
+    int64_t addend =
+        SignExtend64<32>(read32le(off)) + getIA64TrailingAddend(*this, rel);
+    if (laa || !isUInt<32>(s + ctx.config.imageBase + addend)) {
+      Err(ctx) << "IMAGE_REL_IA64_DIR32 relocation to '" << sym->getName()
+               << "' in " << file
+               << (laa ? " is invalid without /largeaddressaware:no"
+                       : " is out of range");
+      return;
+    }
+  }
 
   // Compute the RVA of the relocation for relative relocations.
   uint64_t p = rva + rel.VirtualAddress;
@@ -256,15 +294,19 @@ void SectionChunk::applyRelocation(uint8_t *off,
 // Defend against unsorted relocations. This may be overly conservative.
 void SectionChunk::sortRelocations() {
   bool isPPC = getMachine() == IMAGE_FILE_MACHINE_POWERPC;
+  bool isIA64 = getMachine() == IMAGE_FILE_MACHINE_IA64;
   auto isImglue = [&](const coff_relocation &r) {
     return isPPC && (r.Type & IMAGE_REL_PPC_TYPEMASK) == IMAGE_REL_PPC_IMGLUE;
   };
-  // PowerPC IMGLUE records encode a 32-bit instruction in VirtualAddress
-  // rather than a section offset; ignore them when checking offset order.
+  auto isIA64Addend = [&](const coff_relocation &r) {
+    return isIA64 && r.Type == IMAGE_REL_IA64_ADDEND;
+  };
+  // PowerPC IMGLUE and IA-64 ADDEND records do not store section offsets in
+  // VirtualAddress; ignore them when checking offset order.
   uint32_t prevVa = 0;
   bool hasPrev = false, unsorted = false;
   for (const coff_relocation &r : getRelocs()) {
-    if (isImglue(r))
+    if (isImglue(r) || isIA64Addend(r))
       continue;
     if (hasPrev && r.VirtualAddress < prevVa) {
       unsorted = true;
@@ -278,6 +320,30 @@ void SectionChunk::sortRelocations() {
   warn("some relocations in " + file->getName() + " are not sorted");
   MutableArrayRef<coff_relocation> newRelocs(
       bAlloc().Allocate<coff_relocation>(relocsSize), relocsSize);
+  if (isIA64) {
+    // Keep each trailing IMAGE_REL_IA64_ADDEND attached to the relocation it
+    // modifies.
+    SmallVector<std::pair<uint32_t, uint32_t>, 0> groups;
+    for (uint32_t i = 0; i < relocsSize;) {
+      uint32_t start = i++;
+      while (i < relocsSize && isIA64Addend(relocsData[i]))
+        ++i;
+      groups.emplace_back(start, i - start);
+    }
+    llvm::stable_sort(groups, [&](std::pair<uint32_t, uint32_t> l,
+                                  std::pair<uint32_t, uint32_t> r) {
+      return relocsData[l.first].VirtualAddress <
+             relocsData[r.first].VirtualAddress;
+    });
+    uint32_t out = 0;
+    for (auto [start, count] : groups) {
+      memcpy(newRelocs.data() + out, relocsData + start,
+             count * sizeof(coff_relocation));
+      out += count;
+    }
+    setRelocs(newRelocs);
+    return;
+  }
   memcpy(newRelocs.data(), relocsData, relocsSize * sizeof(coff_relocation));
   auto cmpByVa = [&](const coff_relocation &l, const coff_relocation &r) {
     bool li = isImglue(l), ri = isImglue(r);
@@ -306,6 +372,8 @@ void SectionChunk::writeAndRelocateSubsection(ArrayRef<uint8_t> sec,
   memcpy(buf, subsec.data(), subsec.size());
   for (; nextRelocIndex < relocsSize; ++nextRelocIndex) {
     const coff_relocation &rel = relocsData[nextRelocIndex];
+    if (file->symtab.ctx.target->isMetadataRelocation(rel))
+      continue;
     // Only apply relocations that apply to this subsection. These checks
     // assume that all subsections completely contain their relocations.
     // Relocations must not straddle the beginning or end of a subsection.
@@ -496,6 +564,17 @@ static int getRuntimePseudoRelocSize(uint16_t type, Triple::ArchType arch) {
     default:
       return 0;
     }
+  case Triple::ia64:
+    switch (type) {
+    case IMAGE_REL_IA64_DIR64:
+      return 64;
+    case IMAGE_REL_IA64_DIR32:
+    case IMAGE_REL_IA64_DIR32NB:
+    case IMAGE_REL_IA64_GPREL32:
+      return 32;
+    default:
+      return 0;
+    }
   default:
     llvm_unreachable("unknown machine type");
   }
@@ -509,6 +588,9 @@ static int getRuntimePseudoRelocSize(uint16_t type, Triple::ArchType arch) {
 void SectionChunk::getRuntimePseudoRelocs(
     std::vector<RuntimePseudoReloc> &res) {
   for (const coff_relocation &rel : getRelocs()) {
+    if (file->symtab.ctx.target->isMetadataRelocation(rel) ||
+        file->symtab.ctx.target->isAddendRelocation(rel))
+      continue;
     auto *target =
         dyn_cast_or_null<Defined>(file->getSymbol(rel.SymbolTableIndex));
     if (!target || !target->isRuntimePseudoReloc)
@@ -624,7 +706,7 @@ CommonChunk::CommonChunk(COFFLinkerContext &ctx, const COFFSymbolRef s)
 }
 
 uint32_t CommonChunk::getOutputCharacteristics() const {
-  if (isAlphaSmallData())
+  if (isAlphaSmallData() || isIA64SmallData())
     return IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ |
            IMAGE_SCN_MEM_WRITE;
   return IMAGE_SCN_CNT_UNINITIALIZED_DATA | IMAGE_SCN_MEM_READ |
@@ -632,13 +714,17 @@ uint32_t CommonChunk::getOutputCharacteristics() const {
 }
 
 StringRef CommonChunk::getSectionName() const {
-  return isAlphaSmallData() ? ".sdata" : ".bss";
+  return (isAlphaSmallData() || isIA64SmallData()) ? ".sdata" : ".bss";
 }
 
 bool CommonChunk::isAlphaSmallData() const {
   return (ctx.config.machine == IMAGE_FILE_MACHINE_ALPHA ||
           ctx.config.machine == IMAGE_FILE_MACHINE_ALPHA64) &&
          ctx.config.alphaGpSize != 0 && sym.getValue() <= ctx.config.alphaGpSize;
+}
+
+bool CommonChunk::isIA64SmallData() const {
+  return ctx.config.machine == IMAGE_FILE_MACHINE_IA64 && sym.getValue() <= 8;
 }
 
 void StringChunk::writeTo(uint8_t *buf) const {
@@ -797,6 +883,61 @@ void ImportThunkChunkAlpha::writeTo(uint8_t *buf) const {
   write32le(buf + 4, 0xa37b0000 | (va32 & 0xffff));                    // ldl  $27, lo($27)
   write32le(buf + 8, 0x6bfb0000);                                      // jmp  $31, ($27), 0
   write32le(buf + 12, 0x2ffe0000);                                     // unop
+}
+
+void ImportThunkChunkIA64::writeTo(uint8_t *buf) const {
+  if (!ctx.ia64GlobalPointerRVA) {
+    error("IA-64 import thunk without global pointer");
+    return;
+  }
+  int64_t delta = static_cast<int64_t>(impSymbol->getRVA()) -
+                  static_cast<int64_t>(*ctx.ia64GlobalPointerRVA);
+  if (!isInt<22>(delta)) {
+    error("IA-64 import thunk GP-relative offset out of range for " +
+          impSymbol->getName());
+    return;
+  }
+  // Matches VS 2010 link.exe IA-64 import thunk (3 bundles = 48 bytes):
+  //   { .m;mi  addl r2 = @gprel(__imp_sym), gp ;; ld8 r2 = [r2]; nop.i 0 ;; }
+  //   { .m;mi  ld8 r3 = [r2], 8 ;; ld8 gp = [r2]; mov b6 = r3 ;; }
+  //   { .mib   nop.m 0; nop.i 0; br.cond.sptk.few b6 ;; }
+  uint64_t addlR2 =
+      patchIA64Imm22((9ULL << 37) | (1ULL << 20) | (2ULL << 6),
+                     static_cast<uint64_t>(delta));
+  packIA64Bundle(buf + 0, 0x0B, addlR2, 0x080c0200080ULL, IA64NopI);
+  packIA64Bundle(buf + 16, 0x0B, 0x0a0c02100c0ULL, 0x080c0200040ULL,
+                 0x00e00106180ULL);
+  packIA64Bundle(buf + 32, 0x11, IA64NopM, IA64NopI, 0x0010000c000ULL);
+}
+
+void ImportPlabelChunkIA64::getBaserels(std::vector<Baserel> *res) {
+  res->emplace_back(rva, IMAGE_REL_BASED_DIR64);
+  if (ctx.ia64GpSym || ctx.ia64GlobalPointerRVA)
+    res->emplace_back(rva + 8, IMAGE_REL_BASED_DIR64);
+}
+
+void ImportPlabelChunkIA64::writeTo(uint8_t *buf) const {
+  write64le(buf + 0, codeThunk->getRVA() + ctx.config.imageBase);
+  uint64_t gpVA = 0;
+  if (ctx.ia64GlobalPointerRVA)
+    gpVA = *ctx.ia64GlobalPointerRVA + ctx.config.imageBase;
+  else if (ctx.ia64GpSym)
+    gpVA = ctx.ia64GpSym->getRVA() + ctx.config.imageBase;
+  write64le(buf + 8, gpVA);
+}
+
+void IA64LtoffChunk::getBaserels(std::vector<Baserel> *res) {
+  if (!isa<DefinedAbsolute>(sym))
+    res->emplace_back(rva, IMAGE_REL_BASED_DIR64);
+}
+
+void IA64LtoffChunk::writeTo(uint8_t *buf) const {
+  uint64_t val = 0;
+  if (auto *abs = dyn_cast<DefinedAbsolute>(sym))
+    val = abs->getVA() + static_cast<uint64_t>(addend);
+  else
+    val = sym->getRVA() + ctx.config.imageBase + static_cast<uint64_t>(addend);
+  write64le(buf, val);
 }
 
 void PPCTocChunk::getBaserels(std::vector<Baserel> *res) {
@@ -979,6 +1120,20 @@ void RangeExtensionThunkPPC::writeTo(uint8_t *buf) const {
   writePPC32(buf + 28, 0x4e800420, true);              // bctr
 }
 
+void RangeExtensionThunkIA64::writeTo(uint8_t *buf) const {
+  int64_t disp =
+      static_cast<int64_t>(target->getRVA()) + addend - static_cast<int64_t>(rva);
+  if (disp & 0xF) {
+    error("IA-64 range-extension thunk target is not 16-byte aligned");
+    return;
+  }
+  uint64_t s1 = 0;
+  uint64_t s2 = 0x18000001000ULL; // brl.cond.sptk.many
+  uint64_t d60 = static_cast<uint64_t>(disp >> 4) & ((1ULL << 60) - 1);
+  patchIA64PCRel60(s1, s2, d60);
+  packIA64Bundle(buf, 0x05, IA64NopM, s1, s2);
+}
+
 void SameAddressThunkARM64EC::setDynamicRelocs(COFFLinkerContext &ctx) const {
   // Add ARM64X relocations replacing adrp/add instructions with a version using
   // the hybrid target.
@@ -1039,6 +1194,8 @@ uint16_t getAddr32NBRelocType(MachineTypes machine) {
   case RISCV32:
   case RISCV64:
     return IMAGE_REL_RISCV_ADDR32NB;
+  case IMAGE_FILE_MACHINE_IA64:
+    return IMAGE_REL_IA64_DIR32NB;
   default:
     llvm_unreachable("unsupported image machine");
   }
