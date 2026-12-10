@@ -150,7 +150,7 @@ define float @f32_select_olt(float %a, float %b, float %x, float %y) {
 ; EV67-LABEL: f32_select_olt:
 ; EV67-NOT:   cvtst/s
 ; EV67:       cmptlt/su $f16,$f17,
-; EV67:       fcmovne
+; EV67:       {{fcmoveq|fcmovne}}
 ; EV67:       ret
   %c = fcmp olt float %a, %b
   %r = select i1 %c, float %x, float %y

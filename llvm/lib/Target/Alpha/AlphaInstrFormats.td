@@ -282,6 +282,9 @@ class OForm4<bits<6> opcode, bits<7> fun, string asmstr, list<dag> pattern,
   let OutOperandList = (outs GPRC:$RDEST);
   let InOperandList = (ins GPRC:$RCOND, GPRC:$RTRUE, GPRC:$RFALSE);
   let Constraints = "$RFALSE = $RDEST";
+  let isSelect = 1;
+  let isCommutable = 1;
+  let hasSideEffects = 0;
 
   bits<5> RDEST;
   bits<5> RCOND;
@@ -322,6 +325,8 @@ class OForm4L<bits<6> opcode, bits<7> fun, string asmstr, list<dag> pattern,
   let OutOperandList = (outs GPRC:$RDEST);
   let InOperandList = (ins GPRC:$RCOND, u8imm:$RTRUE, GPRC:$RFALSE);
   let Constraints = "$RFALSE = $RDEST";
+  let isSelect = 1;
+  let hasSideEffects = 0;
 
   bits<5> RDEST;
   bits<5> RCOND;
@@ -359,6 +364,9 @@ class FPForm4<bits<6> opcode, bits<11> fun, string asmstr, list<dag> pattern,
               SchedWrite itin>
     : InstAlpha<opcode, asmstr, itin> {
   let Pattern = pattern;
+  let isSelect = 1;
+  let isCommutable = 1;
+  let hasSideEffects = 0;
 
   bits<5> RCOND;
   bits<5> RTRUE;

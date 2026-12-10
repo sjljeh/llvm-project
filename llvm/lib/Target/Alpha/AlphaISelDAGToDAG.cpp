@@ -473,6 +473,19 @@ void AlphaDAGToDAGISel::Select(SDNode *N) {
                            getI64Imm(ZMask));
       return;
     }
+    // Leading-zero bitmasks (1ULL << N) - 1 (e.g. INT64_MAX = 0x7FFF...FFFF):
+    // synthesize as `lda -1($31)` + `srl (64 - N)` (2 insns, 0 memory loads).
+    if (isMask_64(uval)) {
+      unsigned Shift = llvm::countl_zero(uval);
+      if (Shift > 0 && Shift < 64) {
+        SDNode *AllOnes = CurDAG->getMachineNode(
+            Alpha::LDA, dl, MVT::i64, getI64Imm(-1),
+            CurDAG->getRegister(Alpha::R31, MVT::i64));
+        CurDAG->SelectNodeTo(N, Alpha::SRLi, MVT::i64, SDValue(AllOnes, 0),
+                             getI64Imm(Shift));
+        return;
+      }
+    }
     {
       unsigned TZ = llvm::countr_zero(uval);
       if (TZ > 0 && TZ < 64) {
@@ -745,6 +758,153 @@ void AlphaDAGToDAGISel::Select(SDNode *N) {
                                          getI64Imm(get_zapImm(mask))), 0);
         ReplaceNode(N, CurDAG->getMachineNode(Alpha::SRLi, dl, MVT::i64, Z,
                                               getI64Imm(sval)));
+        return;
+      }
+    }
+    // Counterpart for (and (shl X, C1), C2):
+    //   1. Byte-aligned shift of masked low byte/word/longword -> 1-instruction
+    //      `insbl`/`inswl`/`insll` (since DAGCombiner canonicalizes
+    //      `(shl (and X, M), C1)` into `(and (shl X, C1), M << C1)`).
+    //   2. Otherwise, if `(C2 >> C1)` is a zap mask (allowing don't-care bits
+    //      in the top C1 positions shifted out by sll), emit `zapnot` + `sll`.
+    if (N->getOperand(0).getOpcode() == ISD::SHL &&
+        (MC = dyn_cast<ConstantSDNode>(N->getOperand(1))) &&
+        (SC = dyn_cast<ConstantSDNode>(N->getOperand(0).getOperand(1)))) {
+      uint64_t sval = SC->getZExtValue();
+      uint64_t mval = MC->getZExtValue();
+      if (sval > 0 && sval < 64) {
+        if ((sval & 7) == 0) {
+          unsigned ByteOff = sval >> 3;
+          uint64_t UnshiftedMask = mval >> sval;
+          if (UnshiftedMask == 0xFFULL) {
+            ReplaceNode(N, CurDAG->getMachineNode(
+                               Alpha::INSBLi, dl, MVT::i64,
+                               N->getOperand(0).getOperand(0),
+                               getI64Imm(ByteOff)));
+            return;
+          }
+          if (UnshiftedMask == 0xFFFFULL) {
+            ReplaceNode(N, CurDAG->getMachineNode(
+                               Alpha::INSWLi, dl, MVT::i64,
+                               N->getOperand(0).getOperand(0),
+                               getI64Imm(ByteOff)));
+            return;
+          }
+          if (UnshiftedMask == 0xFFFFFFFFULL) {
+            ReplaceNode(N, CurDAG->getMachineNode(
+                               Alpha::INSLLi, dl, MVT::i64,
+                               N->getOperand(0).getOperand(0),
+                               getI64Imm(ByteOff)));
+            return;
+          }
+        }
+        if (!get_zapImm(N->getOperand(0), mval)) {
+          uint64_t dontcareHi = (~0ULL) << (64 - sval);
+          uint64_t mask = mval >> sval;
+          if (get_zapImm(mask | dontcareHi))
+            mask |= dontcareHi;
+          if (uint64_t ZM = get_zapImm(mask)) {
+            SDValue Z = SDValue(
+                CurDAG->getMachineNode(Alpha::ZAPNOTi, dl, MVT::i64,
+                                       N->getOperand(0).getOperand(0),
+                                       getI64Imm(ZM)),
+                0);
+            ReplaceNode(N, CurDAG->getMachineNode(Alpha::SLi, dl, MVT::i64, Z,
+                                                  getI64Imm(sval)));
+            return;
+          }
+        }
+      }
+    }
+    break;
+  }
+
+  case ISD::MUL: {
+    // 2-instruction factored s4/s8 strength reduction for constant multiplies
+    // that otherwise take 3 instructions or a 7-23 cycle hardware multiply.
+    if (N->getValueType(0) != MVT::i64)
+      break;
+    auto *CN = dyn_cast<ConstantSDNode>(N->getOperand(1));
+    if (!CN)
+      break;
+    uint64_t UVal = CN->getZExtValue();
+    int64_t SVal = CN->getSExtValue();
+    // Skip trivial, single-insn {3,5,7,9}, power-of-2, and 2^k +/- 1 cases
+    // already matched directly by TableGen patterns.
+    if (UVal <= 9 || isPowerOf2_64(UVal) || isPowerOf2_64(UVal + 1) ||
+        isPowerOf2_64(UVal - 1))
+      break;
+
+    SDValue X = N->getOperand(0);
+    auto getSmallFactorOpc = [](uint64_t M) -> unsigned {
+      switch (M) {
+      case 3: return Alpha::S4SUBQr;
+      case 5: return Alpha::S4ADDQr;
+      case 7: return Alpha::S8SUBQr;
+      case 9: return Alpha::S8ADDQr;
+      default: return 0;
+      }
+    };
+    auto emitSmallFactor = [&](SDValue V, uint64_t M) -> SDValue {
+      unsigned Opc = getSmallFactorOpc(M);
+      return SDValue(CurDAG->getMachineNode(Opc, dl, MVT::i64, V, V), 0);
+    };
+
+    // Case 1: UVal = (1 << TZ) * M where M in {3, 5, 7, 9}
+    // (e.g. *6, *10, *12, *14, *18, *20, *24, *28, *36, *40, *48, *56, *72, *80).
+    unsigned TZ = llvm::countr_zero(UVal);
+    if (TZ > 0 && TZ < 64) {
+      uint64_t Odd = UVal >> TZ;
+      if (getSmallFactorOpc(Odd)) {
+        SDValue T = emitSmallFactor(X, Odd);
+        SDNode *Res = nullptr;
+        if (TZ == 1)
+          Res = CurDAG->getMachineNode(Alpha::ADDQr, dl, MVT::i64, T, T);
+        else if (TZ == 2)
+          Res = CurDAG->getMachineNode(
+              Alpha::S4ADDQr, dl, MVT::i64, T,
+              CurDAG->getRegister(Alpha::R31, MVT::i64));
+        else if (TZ == 3)
+          Res = CurDAG->getMachineNode(
+              Alpha::S8ADDQr, dl, MVT::i64, T,
+              CurDAG->getRegister(Alpha::R31, MVT::i64));
+        else
+          Res = CurDAG->getMachineNode(Alpha::SLi, dl, MVT::i64, T,
+                                       getI64Imm(TZ));
+        ReplaceNode(N, Res);
+        return;
+      }
+    }
+
+    // Case 2: UVal = M1 * M2 where M1, M2 in {3, 5, 7, 9}
+    // (e.g. *21, *25, *27, *35, *45, *49, *81).
+    for (uint64_t M1 : {3ULL, 5ULL, 7ULL, 9ULL}) {
+      if (UVal % M1 == 0 && getSmallFactorOpc(UVal / M1)) {
+        SDValue T = emitSmallFactor(X, M1);
+        SDValue Res = emitSmallFactor(T, UVal / M1);
+        ReplaceNode(N, Res.getNode());
+        return;
+      }
+    }
+
+    // Case 3: UVal = (1 << K) + 8 (K >= 4) -> s8addq X, (sll X, K).
+    if (UVal > 8 && isPowerOf2_64(UVal - 8)) {
+      unsigned K = Log2_64(UVal - 8);
+      SDValue Sh = SDValue(
+          CurDAG->getMachineNode(Alpha::SLi, dl, MVT::i64, X, getI64Imm(K)), 0);
+      ReplaceNode(N, CurDAG->getMachineNode(Alpha::S8ADDQr, dl, MVT::i64, X,
+                                            Sh));
+      return;
+    }
+
+    // Case 4: Negated single-factor (-3, -5, -7, -9) -> subq $31, factor(X).
+    if (SVal < 0 && SVal >= -9) {
+      uint64_t Pos = static_cast<uint64_t>(-SVal);
+      if (getSmallFactorOpc(Pos)) {
+        SDValue T = emitSmallFactor(X, Pos);
+        ReplaceNode(N, CurDAG->getMachineNode(
+                           Alpha::SUBQr, dl, MVT::i64,
+                           CurDAG->getRegister(Alpha::R31, MVT::i64), T));
         return;
       }
     }

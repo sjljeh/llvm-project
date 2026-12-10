@@ -5,8 +5,8 @@
 define double @select_double_oeq(double %a, double %b, double %t, double %f) {
 ; CHECK-LABEL: select_double_oeq:
 ; CHECK-DAG:   cmpteq/su $f16,$f17,[[C:\$f[0-9]+]]
-; CHECK-DAG:   cpys $f19,$f19,$f0
-; CHECK:       fcmovne [[C]],$f18,$f0
+; CHECK-DAG:   cpys $f18,$f18,$f0
+; CHECK:       fcmoveq [[C]],$f19,$f0
 ; CHECK:       ret
   %cmp = fcmp oeq double %a, %b
   %res = select i1 %cmp, double %t, double %f
@@ -16,8 +16,8 @@ define double @select_double_oeq(double %a, double %b, double %t, double %f) {
 define float @select_float_olt(double %a, double %b, float %t, float %f) {
 ; CHECK-LABEL: select_float_olt:
 ; CHECK-DAG:   cmptlt/su $f16,$f17,[[C:\$f[0-9]+]]
-; CHECK-DAG:   cpys $f19,$f19,$f0
-; CHECK:       fcmovne [[C]],$f18,$f0
+; CHECK-DAG:   cpys $f18,$f18,$f0
+; CHECK:       fcmoveq [[C]],$f19,$f0
 ; CHECK:       ret
   %cmp = fcmp olt double %a, %b
   %res = select i1 %cmp, float %t, float %f
@@ -41,7 +41,7 @@ define i64 @fcmp_one(double %a, double %b) {
 define double @select_double_ult(double %a, double %b, double %t, double %f) {
 ; CHECK-LABEL: select_double_ult:
 ; CHECK:       cmptle/su $f17,$f16,[[C:\$f[0-9]+]]
-; CHECK:       fcmoveq [[C]],$f18,$f0
+; CHECK:       fcmovne [[C]],$f19,$f0
 ; CHECK:       ret
   %cmp = fcmp ult double %a, %b
   %res = select i1 %cmp, double %t, double %f

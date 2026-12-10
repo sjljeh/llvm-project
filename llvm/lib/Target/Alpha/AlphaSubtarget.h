@@ -75,14 +75,29 @@ public:
 
   bool enableMachineScheduler() const override { return true; }
   bool enablePostRAScheduler() const override { return true; }
+  bool enablePostRAMachineScheduler() const override { return true; }
+  bool enableEarlyIfConversion() const override { return true; }
   bool useAA() const override { return true; }
 
+  void overrideSchedPolicy(MachineSchedPolicy &Policy,
+                           const SchedRegion &Region) const override;
+  void overridePostRASchedPolicy(MachineSchedPolicy &Policy,
+                                 const SchedRegion &Region) const override;
+
   unsigned getCacheLineSize() const override { return HasCacheLine64 ? 64 : 32; }
+  std::optional<unsigned> getCacheSize(unsigned Level) const override;
+  std::optional<unsigned> getCacheAssociativity(unsigned Level) const override;
   unsigned getPrefetchDistance() const override {
     if (HasEV7PrefetchEN)
       return 512;
     return HasCacheLine64 ? 256 : 128;
   }
+  unsigned getMaxPrefetchIterationsAhead() const override {
+    if (HasEV7PrefetchEN)
+      return 10;
+    return HasCacheLine64 ? 4 : 2;
+  }
+  bool enableWritePrefetching() const override { return HasCacheLine64; }
 
   const AlphaInstrInfo *getInstrInfo() const override { return &InstrInfo; }
   const AlphaFrameLowering *getFrameLowering() const override {

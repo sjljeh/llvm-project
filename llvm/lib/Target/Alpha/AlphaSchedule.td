@@ -67,8 +67,6 @@ def s_ist     : WriteSequence<[AlphaWriteIStore]>;
 def s_fst     : WriteSequence<[AlphaWriteFStore]>;
 def s_lda     : WriteSequence<[AlphaWriteIAdd]>;
 def s_rpcc    : WriteSequence<[AlphaWriteRPCC]>;
-def s_rx      : WriteSequence<[AlphaWriteRPCC]>;
-def s_mxpr    : WriteSequence<[AlphaWriteRPCC]>;
 def s_icbr    : WriteSequence<[AlphaWriteIBr]>;
 def s_ubr     : WriteSequence<[AlphaWriteUBr]>;
 def s_jsr     : WriteSequence<[AlphaWriteJsr]>;
@@ -78,7 +76,6 @@ def s_icomp   : WriteSequence<[AlphaWriteICmp]>;
 def s_ishf    : WriteSequence<[AlphaWriteIShf]>;
 def s_isext   : WriteSequence<[AlphaWriteISext]>;
 def s_cmov    : WriteSequence<[AlphaWriteCMov]>;
-def s_imul    : WriteSequence<[AlphaWriteIMulQ]>;
 def s_imull   : WriteSequence<[AlphaWriteIMulL]>;
 def s_imulq   : WriteSequence<[AlphaWriteIMulQ]>;
 def s_imulh   : WriteSequence<[AlphaWriteIMulH]>;
@@ -111,6 +108,7 @@ def Alpha21064Model : SchedMachineModel {
   let MicroOpBufferSize = 0; // In-order
   let LoadLatency = 3;
   let MispredictPenalty = 4;
+  let PostRAScheduler = 1;
   let CompleteModel = 1;
 }
 
@@ -120,6 +118,7 @@ def Alpha21064AModel : SchedMachineModel {
   let MicroOpBufferSize = 0; // In-order
   let LoadLatency = 3;
   let MispredictPenalty = 4;
+  let PostRAScheduler = 1;
   let CompleteModel = 1;
 }
 
@@ -238,16 +237,17 @@ def Alpha21164Model : SchedMachineModel {
   let MicroOpBufferSize = 0; // In-order
   let LoadLatency = 2;
   let MispredictPenalty = 5;
+  let PostRAScheduler = 1;
   let CompleteModel = 1;
 }
 
 let SchedModel = Alpha21164Model in {
   def EV5E0   : ProcResource<1> { let BufferSize = 0; }
   def EV5E1   : ProcResource<1> { let BufferSize = 0; }
-  def EV5EAny : ProcResGroup<[EV5E0, EV5E1]>;
+  def EV5EAny : ProcResGroup<[EV5E0, EV5E1]> { let BufferSize = 0; }
   def EV5FA   : ProcResource<1> { let BufferSize = 0; }
   def EV5FM   : ProcResource<1> { let BufferSize = 0; }
-  def EV5FAny : ProcResGroup<[EV5FA, EV5FM]>;
+  def EV5FAny : ProcResGroup<[EV5FA, EV5FM]> { let BufferSize = 0; }
   def EV5Mul  : ProcResource<1> { let BufferSize = 0; }
   def EV5FDiv : ProcResource<1> { let BufferSize = 0; }
 
@@ -315,7 +315,8 @@ let SchedModel = Alpha21164Model in {
   def : ReadAdvance<AlphaReadIStoreData, 1,
                     [AlphaWriteIAdd, AlphaWriteILog, AlphaWriteICmp]>;
   def : ReadAdvance<AlphaReadFStoreData, 0>;
-  def : ReadAdvance<AlphaReadIBrCond, 0>;
+  // 0-cycle bypass from E0/E1 logical/compare to same-cycle E1 IBR (21164 HRM).
+  def : ReadAdvance<AlphaReadIBrCond, 1, [AlphaWriteILog, AlphaWriteICmp]>;
 }
 
 //===----------------------------------------------------------------------===//
@@ -325,8 +326,10 @@ let SchedModel = Alpha21164Model in {
 def Alpha21264Model : SchedMachineModel {
   let IssueWidth = 4;
   let MicroOpBufferSize = 80;
+  let LoopMicroOpBufferSize = 80;
   let LoadLatency = 3;
   let MispredictPenalty = 7;
+  let PostRAScheduler = 1;
   let CompleteModel = 1;
 }
 
@@ -335,9 +338,11 @@ def Alpha21264Model : SchedMachineModel {
 def Alpha21364Model : SchedMachineModel {
   let IssueWidth = 4;
   let MicroOpBufferSize = 80;
+  let LoopMicroOpBufferSize = 80;
   let LoadLatency = 3;
   let HighLatency = 12;
   let MispredictPenalty = 7;
+  let PostRAScheduler = 1;
   let CompleteModel = 1;
 }
 
@@ -465,8 +470,10 @@ defm EV7 : AlphaEV6WriteRes<Alpha21364Model,
 def Alpha21464Model : SchedMachineModel {
   let IssueWidth = 8;
   let MicroOpBufferSize = 256;
+  let LoopMicroOpBufferSize = 128;
   let LoadLatency = 3;
   let MispredictPenalty = 11;
+  let PostRAScheduler = 1;
   let CompleteModel = 1;
 }
 
@@ -474,8 +481,8 @@ let SchedModel = Alpha21464Model in {
   def EV8Lower  : ProcResource<4>;
   def EV8Upper  : ProcResource<4>;
   def EV8IntAny : ProcResGroup<[EV8Lower, EV8Upper]>;
-  def EV8Mul    : ProcResource<2>;
-  def EV8IMisc  : ProcResource<2>;
+  def EV8Mul    : ProcResource<2> { let Super = EV8Upper; }
+  def EV8IMisc  : ProcResource<2> { let Super = EV8Upper; }
   def EV8FST    : ProcResource<4>;
   def EV8FA     : ProcResource<2>;
   def EV8FM     : ProcResource<2>;

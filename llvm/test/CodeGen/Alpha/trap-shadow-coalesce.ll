@@ -52,13 +52,13 @@ define double @close_before_selfmod(double %a, double %b, double %x, double %y) 
 ; EV4-LABEL: close_before_selfmod:
 ; EV4:       cmptlt/su
 ; EV4:       trapb
-; EV4:       fcmovne
+; EV4:       {{fcmoveq|fcmovne}}
 ; EV4-NOT:   trapb
 ; EV4:       ret
 ; EV6-LABEL: close_before_selfmod:
 ; EV6-NOT:   trapb
 ; EV6:       cmptlt/su
-; EV6:       fcmovne
+; EV6:       {{fcmoveq|fcmovne}}
 ; EV6-NOT:   trapb
 ; EV6:       ret
   %c = fcmp olt double %a, %b

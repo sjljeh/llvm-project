@@ -17,13 +17,13 @@ entry:
 
 ; MIR-LABEL: name: select_reg
 ; MIR: $r0 = ZAPNOTi killed $r16, 15
-; MIR: $r18 = CMOVNEr killed $r0, killed $r17, killed $r18
-; MIR: $r0 = ADDLi killed $r18, 0
+; MIR: $r17 = CMOVEQr killed $r0, killed $r18, killed $r17
+; MIR: $r0 = ADDLi killed $r17, 0
 
 ; MIR-LABEL: name: select_imm_false
 ; MIR: $r0 = ZAPNOTi killed $r16, 15
 ; MIR: $r17 = CMOVEQi killed $r0, 7, killed $r17
 ; MIR: $r0 = ADDLi killed $r17, 0
 
-; OBJ: 20f6014a d2041144 00104042 0180fa6b
+; OBJ: 20f6014a 91041244 00102042 0180fa6b
 ; OBJ: 20f6014a 91f40044 00102042 0180fa6b

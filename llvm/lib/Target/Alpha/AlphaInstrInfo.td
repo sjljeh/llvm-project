@@ -124,8 +124,28 @@ def nearP2RemX : SDNodeXForm<imm, [{
   return getI64Imm(Log2_64(x));
 }]>;
 
+def ByteOffX : SDNodeXForm<imm, [{
+  return getI64Imm(N->getZExtValue() >> 3);
+}]>;
+def immByteShift : PatLeaf<(imm), [{
+  uint64_t v = N->getZExtValue();
+  return v > 0 && v < 64 && (v & 7) == 0;
+}]>;
+def immLDAH : PatLeaf<(imm), [{
+  int64_t val = (int64_t)N->getZExtValue();
+  return val != 0 && (val & 0xFFFF) == 0 && isInt<16>(val >> 16);
+}]>;
+def immConst2PartAdd : PatLeaf<(imm), [{
+  int64_t val = (int64_t)N->getZExtValue();
+  return !isInt<16>(val) && (val & 0xFFFF) != 0 &&
+         val <= IMM_FULLHIGH && val >= IMM_FULLLOW;
+}]>;
 def immUExt8  : PatLeaf<(imm), [{ //imm fits in 8 bit zero extended field
   return (uint64_t)N->getZExtValue() == (uint8_t)N->getZExtValue();
+}]>;
+def immUExt8NonZero : PatLeaf<(imm), [{
+  uint64_t v = N->getZExtValue();
+  return v != 0 && v <= 255;
 }]>;
 def immUExt8inv  : PatLeaf<(imm), [{ //inverted imm fits in 8 bit zero extended field
   return (uint64_t)~N->getZExtValue() == (uint8_t)~N->getZExtValue();
@@ -350,6 +370,8 @@ def : Pat<(select GPRC:$which, GPRC:$src1, immUExt8:$src2),
       (CMOVEQi GPRC:$which, immUExt8:$src2, GPRC:$src1)>;
 
 //Invert sense when we can for constants:
+def : Pat<(select (i64 (seteq GPRC:$RCOND, 0)), GPRC:$RTRUE, immUExt8:$RFALSE),
+          (CMOVNEi GPRC:$RCOND, immUExt8:$RFALSE, GPRC:$RTRUE)>;
 def : Pat<(select (i64 (setne GPRC:$RCOND, 0)), GPRC:$RTRUE, immUExt8:$RFALSE),
           (CMOVEQi GPRC:$RCOND, immUExt8:$RFALSE, GPRC:$RTRUE)>;
 def : Pat<(select (i64 (setgt GPRC:$RCOND, 0)), GPRC:$RTRUE, immUExt8:$RFALSE),
@@ -362,21 +384,26 @@ def : Pat<(select (i64 (setle GPRC:$RCOND, 0)), GPRC:$RTRUE, immUExt8:$RFALSE),
           (CMOVGTi GPRC:$RCOND, immUExt8:$RFALSE, GPRC:$RTRUE)>;
 
 multiclass all_inst<bits<6> opc, bits<7> funl, bits<7> funq, 
-                    string asmstr, PatFrag OpNode, SchedWrite itin> {
+                    string asmstr, PatFrag OpNode, SchedWrite itin,
+                    bit isComm = 0> {
+  let isCommutable = isComm in
   def Lr : OForm< opc, funl, !strconcat(asmstr, "l $RA,$RB,$RC"),
                [(set GPRC:$RC, (intop (OpNode GPRC:$RA, GPRC:$RB)))], itin>;
   def Li : OFormL<opc, funl, !strconcat(asmstr, "l $RA,$L,$RC"),
                [(set GPRC:$RC, (intop (OpNode GPRC:$RA, immUExt8:$L)))], itin>;
+  let isCommutable = isComm in
   def Qr : OForm< opc, funq, !strconcat(asmstr, "q $RA,$RB,$RC"),
                [(set GPRC:$RC, (OpNode GPRC:$RA, GPRC:$RB))], itin>;
   def Qi : OFormL<opc, funq, !strconcat(asmstr, "q $RA,$L,$RC"),
                [(set GPRC:$RC, (OpNode GPRC:$RA, immUExt8:$L))], itin>;
 }
 
+let isCommutable = 1 in
 def MULLr : OForm< 0x13, 0x00, "mull $RA,$RB,$RC",
                    [(set GPRC:$RC, (intop (mul GPRC:$RA, GPRC:$RB)))], s_imull>;
 def MULLi : OFormL<0x13, 0x00, "mull $RA,$L,$RC",
                    [(set GPRC:$RC, (intop (mul GPRC:$RA, immUExt8:$L)))], s_imull>;
+let isCommutable = 1 in
 def MULQr : OForm< 0x13, 0x20, "mulq $RA,$RB,$RC",
                    [(set GPRC:$RC, (mul GPRC:$RA, GPRC:$RB))], s_imulq>;
 def MULQi : OFormL<0x13, 0x20, "mulq $RA,$L,$RC",
@@ -394,7 +421,7 @@ def MULLVr : OForm< 0x13, 0x40, "mull/v $RA,$RB,$RC", [], s_imull>;
 def MULLVi : OFormL<0x13, 0x40, "mull/v $RA,$L,$RC",  [], s_imull>;
 def MULQVr : OForm< 0x13, 0x60, "mulq/v $RA,$RB,$RC", [], s_imulq>;
 def MULQVi : OFormL<0x13, 0x60, "mulq/v $RA,$L,$RC",  [], s_imulq>;
-defm ADD   : all_inst<0x10, 0x00, 0x20, "add",   BinOpFrag<(add node:$LHS, node:$RHS)>, s_iadd>;
+defm ADD   : all_inst<0x10, 0x00, 0x20, "add",   BinOpFrag<(add node:$LHS, node:$RHS)>, s_iadd, 1>;
 defm S4ADD : all_inst<0x10, 0x02, 0x22, "s4add", add4, s_iadd>;
 defm S8ADD : all_inst<0x10, 0x12, 0x32, "s8add", add8, s_iadd>;
 defm S4SUB : all_inst<0x10, 0x0B, 0x2B, "s4sub", sub4, s_iadd>;
@@ -408,30 +435,34 @@ def : Pat<(add4 GPRC:$RA, immUExt8neg:$L), (S4SUBQi GPRC:$RA, immUExt8neg:$L)>;
 def : Pat<(intop (add8 GPRC:$RA, immUExt8neg:$L)), (S8SUBLi GPRC:$RA, immUExt8neg:$L)>;
 def : Pat<(add8 GPRC:$RA, immUExt8neg:$L), (S8SUBQi GPRC:$RA, immUExt8neg:$L)>;
 
-multiclass log_inst<bits<6> opc, bits<7> fun, string asmstr, SDNode OpNode, SchedWrite itin> {
+multiclass log_inst<bits<6> opc, bits<7> fun, string asmstr, SDNode OpNode,
+                    SchedWrite itin, bit isComm = 0> {
+let isCommutable = isComm in
 def r : OForm<opc, fun, !strconcat(asmstr, " $RA,$RB,$RC"),
               [(set GPRC:$RC, (OpNode GPRC:$RA, GPRC:$RB))], itin>;
 def i : OFormL<opc, fun, !strconcat(asmstr, " $RA,$L,$RC"),
               [(set GPRC:$RC, (OpNode GPRC:$RA, immUExt8:$L))], itin>;
 }
-multiclass inv_inst<bits<6> opc, bits<7> fun, string asmstr, SDNode OpNode, SchedWrite itin> {
+multiclass inv_inst<bits<6> opc, bits<7> fun, string asmstr, SDNode OpNode,
+                    SchedWrite itin, bit isComm = 0> {
+let isCommutable = isComm in
 def r : OForm<opc, fun, !strconcat(asmstr, " $RA,$RB,$RC"),
               [(set GPRC:$RC, (OpNode GPRC:$RA, (not GPRC:$RB)))], itin>;
 def i : OFormL<opc, fun, !strconcat(asmstr, " $RA,$L,$RC"),
               [(set GPRC:$RC, (OpNode GPRC:$RA, immUExt8inv:$L))], itin>;
 }
 
-defm AND   : log_inst<0x11, 0x00, "and",   and,   s_ilog>;
+defm AND   : log_inst<0x11, 0x00, "and",   and,   s_ilog, 1>;
 defm BIC   : inv_inst<0x11, 0x08, "bic",   and,   s_ilog>;
-defm BIS   : log_inst<0x11, 0x20, "bis",   or,    s_ilog>;
+defm BIS   : log_inst<0x11, 0x20, "bis",   or,    s_ilog, 1>;
 defm ORNOT : inv_inst<0x11, 0x28, "ornot", or,    s_ilog>;
-defm XOR   : log_inst<0x11, 0x40, "xor",   xor,   s_ilog>;
-defm EQV   : inv_inst<0x11, 0x48, "eqv",   xor,   s_ilog>;
+defm XOR   : log_inst<0x11, 0x40, "xor",   xor,   s_ilog, 1>;
+defm EQV   : inv_inst<0x11, 0x48, "eqv",   xor,   s_ilog, 1>;
 
 defm SL    : log_inst<0x12, 0x39, "sll",   shl,   s_ishf>;
 defm SRA   : log_inst<0x12, 0x3c, "sra",   sra,   s_ishf>;
 defm SRL   : log_inst<0x12, 0x34, "srl",   srl,   s_ishf>;
-defm UMULH : log_inst<0x13, 0x30, "umulh", mulhu, s_imulh>;
+defm UMULH : log_inst<0x13, 0x30, "umulh", mulhu, s_imulh, 1>;
 def : Pat<(int_alpha_umulh GPRC:$RA, GPRC:$RB), (UMULHr GPRC:$RA, GPRC:$RB)>;
 def : Pat<(int_alpha_umulh GPRC:$RA, immUExt8:$L), (UMULHi GPRC:$RA, immUExt8:$L)>;
 
@@ -448,6 +479,7 @@ def : Pat<(ctlz_zero_poison GPRC:$RB), (CTLZ GPRC:$RB)>, Requires<[HasCT]>;
 def : Pat<(cttz_zero_poison GPRC:$RB), (CTTZ GPRC:$RB)>, Requires<[HasCT]>;
 
 // Byte-manipulation instructions (base Alpha ISA: opcode 0x12).
+let hasSideEffects = 0 in {
 def EXTBL    : OForm< 0x12, 0x06, "extbl $RA,$RB,$RC",
                       [(set GPRC:$RC, (Alpha_extbl GPRC:$RA, GPRC:$RB))], s_ishf>;
 def EXTWL    : OForm< 0x12, 0x16, "extwl $RA,$RB,$RC",
@@ -466,12 +498,14 @@ def EXTQLi   : OFormL<0x12, 0x36, "extql $RA,$L,$RC", [], s_ishf>;
 def EXTWHi   : OFormL<0x12, 0x5A, "extwh $RA,$L,$RC", [], s_ishf>;
 def EXTLHi   : OFormL<0x12, 0x6A, "extlh $RA,$L,$RC", [], s_ishf>;
 def EXTQHi   : OFormL<0x12, 0x7A, "extqh $RA,$L,$RC", [], s_ishf>;
+}
 
 def : Pat<(and (srl GPRC:$RA, (shl GPRC:$RB, 3)), 255),
           (EXTBL GPRC:$RA, GPRC:$RB)>;
 def : Pat<(and (srl GPRC:$RA, (shl GPRC:$RB, 3)), 65535),
           (EXTWL GPRC:$RA, GPRC:$RB)>;
 
+let hasSideEffects = 0 in {
 def INSBL    : OForm< 0x12, 0x0B, "insbl $RA,$RB,$RC",
                       [(set GPRC:$RC, (Alpha_insbl GPRC:$RA, GPRC:$RB))], s_ishf>;
 def INSWL    : OForm< 0x12, 0x1B, "inswl $RA,$RB,$RC",
@@ -489,7 +523,24 @@ def INSQLi   : OFormL<0x12, 0x3B, "insql $RA,$L,$RC", [], s_ishf>;
 def INSWHi   : OFormL<0x12, 0x57, "inswh $RA,$L,$RC", [], s_ishf>;
 def INSLHi   : OFormL<0x12, 0x67, "inslh $RA,$L,$RC", [], s_ishf>;
 def INSQHi   : OFormL<0x12, 0x77, "insqh $RA,$L,$RC", [], s_ishf>;
+}
 
+// 1-instruction byte/word/longword insert for byte-aligned left shifts of
+// masked low bytes/words/longwords (Alpha ARM 4.6.2).
+def : Pat<(shl (and GPRC:$RA, 255), immByteShift:$L),
+          (INSBLi GPRC:$RA, (ByteOffX immByteShift:$L))>;
+def : Pat<(shl (and GPRC:$RA, 65535), immByteShift:$L),
+          (INSWLi GPRC:$RA, (ByteOffX immByteShift:$L))>;
+def : Pat<(shl (and GPRC:$RA, 4294967295), immByteShift:$L),
+          (INSLLi GPRC:$RA, (ByteOffX immByteShift:$L))>;
+def : Pat<(shl (and GPRC:$RA, 255), (shl GPRC:$RB, 3)),
+          (INSBL GPRC:$RA, GPRC:$RB)>;
+def : Pat<(shl (and GPRC:$RA, 65535), (shl GPRC:$RB, 3)),
+          (INSWL GPRC:$RA, GPRC:$RB)>;
+def : Pat<(shl (and GPRC:$RA, 4294967295), (shl GPRC:$RB, 3)),
+          (INSLL GPRC:$RA, GPRC:$RB)>;
+
+let hasSideEffects = 0 in {
 def MSKBL    : OForm< 0x12, 0x02, "mskbl $RA,$RB,$RC",
                       [(set GPRC:$RC, (Alpha_mskbl GPRC:$RA, GPRC:$RB))], s_ishf>;
 def MSKWL    : OForm< 0x12, 0x12, "mskwl $RA,$RB,$RC",
@@ -519,6 +570,7 @@ def ZAPr     : OForm< 0x12, 0x30, "zap $RA,$RB,$RC", [], s_ishf>;
 def ZAPi     : OFormL<0x12, 0x30, "zap $RA,$L,$RC", [], s_ishf>;
 def ZAPNOTr  : OForm< 0x12, 0x31, "zapnot $RA,$RB,$RC", [], s_ishf>;
 def ZAPNOTi  : OFormL<0x12, 0x31, "zapnot $RA,$L,$RC", [], s_ishf>;
+}
 
 // Define the pattern that produces ZAPNOTi.
 def : Pat<(zappat:$imm GPRC:$RA),
@@ -528,8 +580,11 @@ def : Pat<(zappat:$imm GPRC:$RA),
 //Comparison, int
 // cmpbge performs 8 parallel byte comparisons (writing bits 0..7), so it must
 // not be matched to a single-byte boolean setuge.
+let hasSideEffects = 0 in {
 def CMPBGE  : OForm< 0x10, 0x0F, "cmpbge $RA,$RB,$RC", [], s_icomp>;
 def CMPBGEi : OFormL<0x10, 0x0F, "cmpbge $RA,$L,$RC", [], s_icomp>;
+}
+let isCommutable = 1 in
 def CMPEQ   : OForm< 0x10, 0x2D, "cmpeq $RA,$RB,$RC",
                      [(set GPRC:$RC, (seteq GPRC:$RA, GPRC:$RB))], s_icomp>;
 def CMPEQi  : OFormL<0x10, 0x2D, "cmpeq $RA,$L,$RC",
@@ -567,7 +622,26 @@ def : Pat<(setgt immUExt8:$X, GPRC:$Y), (CMPLTi GPRC:$Y, immUExt8:$X)>;
 def : Pat<(setge GPRC:$X, GPRC:$Y), (CMPLE GPRC:$Y, GPRC:$X)>;
 def : Pat<(setge immUExt8:$X, GPRC:$Y), (CMPLEi GPRC:$Y, immUExt8:$X)>;
 
+let AddedComplexity = 2 in {
+def : Pat<(setne GPRC:$X, 0), (CMPULT R31, GPRC:$X)>;
+def : Pat<(setune GPRC:$X, 0), (CMPULT R31, GPRC:$X)>;
+}
 def : Pat<(setne GPRC:$X, GPRC:$Y), (CMPEQi (CMPEQ GPRC:$X, GPRC:$Y), 0)>;
+
+// Fold (select (setne X, Y), T, F) into 2 instructions instead of 3.
+// Non-zero imm8 avoids shadowing 1-instruction CMOVNEr/CMOVEQi when Y == 0.
+def : Pat<(select (i64 (setne GPRC:$X, GPRC:$Y)), GPRC:$T, GPRC:$F),
+          (CMOVEQr (CMPEQ GPRC:$X, GPRC:$Y), GPRC:$T, GPRC:$F)>;
+def : Pat<(select (i64 (setne GPRC:$X, immUExt8NonZero:$Y)), GPRC:$T, GPRC:$F),
+          (CMOVEQr (CMPEQi GPRC:$X, immUExt8NonZero:$Y), GPRC:$T, GPRC:$F)>;
+def : Pat<(select (i64 (setne GPRC:$X, GPRC:$Y)), GPRC:$T, immUExt8:$F),
+          (CMOVNEi (CMPEQ GPRC:$X, GPRC:$Y), immUExt8:$F, GPRC:$T)>;
+def : Pat<(select (i64 (setne GPRC:$X, immUExt8NonZero:$Y)), GPRC:$T, immUExt8:$F),
+          (CMOVNEi (CMPEQi GPRC:$X, immUExt8NonZero:$Y), immUExt8:$F, GPRC:$T)>;
+def : Pat<(select (i64 (setne GPRC:$X, GPRC:$Y)), immUExt8:$T, GPRC:$F),
+          (CMOVEQi (CMPEQ GPRC:$X, GPRC:$Y), immUExt8:$T, GPRC:$F)>;
+def : Pat<(select (i64 (setne GPRC:$X, immUExt8NonZero:$Y)), immUExt8:$T, GPRC:$F),
+          (CMOVEQi (CMPEQi GPRC:$X, immUExt8NonZero:$Y), immUExt8:$T, GPRC:$F)>;
 def : Pat<(setne GPRC:$X, immUExt8:$Y), (CMPEQi (CMPEQi GPRC:$X, immUExt8:$Y), 0)>;
 
 def : Pat<(setune GPRC:$X, GPRC:$Y), (CMPEQi (CMPEQ GPRC:$X, GPRC:$Y), 0)>;
@@ -579,7 +653,8 @@ def : Pat<(setune GPRC:$X, immUExt8:$Y), (CMPEQi (CMPEQi GPRC:$X, immUExt8:$Y), 
 // MachineVerifier does not see an undefined $26 use after calls and
 // shrink-wrapping is not pinned to return blocks.
 let isCodeGenOnly = 1, isReturn = 1, isTerminator = 1, isBarrier = 1,
-    RA = 31, RB = 26, DISP = 1, SchedRW = [s_jsr, AlphaReadBaseAddr] in {
+    hasSideEffects = 0, RA = 31, RB = 26, DISP = 1,
+    SchedRW = [s_jsr, AlphaReadBaseAddr] in {
   let Uses = [R26] in
   def RETDAG : MbrForm< 0x1A, 0x02, (ins), "ret $$31,($$26),1", s_jsr>; //Return from subroutine
   def RETDAGp : MbrpForm< 0x1A, 0x02, (ins), "ret $$31,($$26),1", [(retflag)], s_jsr>; //Return from subroutine
@@ -674,7 +749,7 @@ let OutOperandList = (outs GPRC:$RA), InOperandList = (ins s64imm:$DISP, GPRC:$R
 def LDQ   : MForm<0x29, 1, "ldq $RA,$DISP($RB)",
                  [(set GPRC:$RA, (load (add GPRC:$RB, immSExt16:$DISP)))], s_ild>;
 let mayLoad = 1, DecoderMethod = "decodeLDQU" in
-def LDQ_U : MForm<0x0B, 1, "ldq_u $RA,$DISP($RB)",
+def LDQ_U : MForm<0x0B, 0, "ldq_u $RA,$DISP($RB)",
                  [(set GPRC:$RA, (Alpha_ldq_u (add GPRC:$RB, immSExt16:$DISP)))], s_ild>;
 let isCodeGenOnly = 1 in {
 def LDQr  : MForm<0x29, 1, "ldq $RA,$DISP($RB)\t\t!gprellow",
@@ -736,7 +811,8 @@ def : Pat<(Alpha_ldq_u GPRC:$RB), (LDQ_U 0, GPRC:$RB)>;
 def : Pat<(Alpha_stq_u GPRC:$RA, GPRC:$RB), (STQ_U GPRC:$RA, 0, GPRC:$RB)>;
 
 //Load address
-let OutOperandList = (outs GPRC:$RA), InOperandList = (ins s64imm:$DISP, GPRC:$RB) in {
+let OutOperandList = (outs GPRC:$RA), InOperandList = (ins s64imm:$DISP, GPRC:$RB),
+    hasSideEffects = 0, isReMaterializable = 1 in {
 def LDA   : MForm<0x08, 0, "lda $RA,$DISP($RB)",
                  [(set GPRC:$RA, (add GPRC:$RB, immSExt16:$DISP))], s_lda>;
 def LDAH  : MForm<0x09, 0, "ldah $RA,$DISP($RB)",
@@ -766,6 +842,13 @@ def LDAHt : MForm<0x09, 0, "ldah $RA,$DISP($RB)\t\t!tprelhi",
                                    GPRC:$RB))], s_lda>;
 }
 }
+
+// High-16 shifted add (`ldah`) and 2-part 32-bit immediate add (`ldah`+`lda`).
+def : Pat<(add GPRC:$RB, immLDAH:$imm),
+          (LDAH (LH16 immLDAH:$imm), GPRC:$RB)>;
+def : Pat<(add GPRC:$RB, immConst2PartAdd:$imm),
+          (LDA (LL16 immConst2PartAdd:$imm),
+               (LDAH (LH16 immConst2PartAdd:$imm), GPRC:$RB))>;
 
 let OutOperandList = (outs), InOperandList = (ins F4RC:$RA, s64imm:$DISP, GPRC:$RB),
     SchedRW = [s_fst, AlphaReadFStoreData, AlphaReadBaseAddr] in {
@@ -905,6 +988,7 @@ def LDAHg : MForm<0x09, 0, "ldah $RA,0($RB)\t\t!gpdisp!$NUM", [], s_lda>;  //Loa
 let isCodeGenOnly = 1, OutOperandList = (outs GPRC:$RA),
     InOperandList = (ins s64imm:$DISP, GPRC:$RB),
     SchedRW = [s_ild, AlphaReadBaseAddr] in {
+let isReMaterializable = 1 in
 def LDQl : MForm<0x29, 1, "ldq $RA,$DISP($RB)\t\t!literal",
                  [(set GPRC:$RA, (Alpha_rellit tglobaladdr:$DISP, GPRC:$RB))], s_ild>;
 def LDQt : MForm<0x29, 1, "ldq $RA,$DISP($RB)\t\t!gottprel",
@@ -925,8 +1009,8 @@ let OutOperandList = (outs GPRC:$RA),
     InOperandList = (ins s64imm:$DISP, GPRC:$RB),
     mayLoad = 1, hasSideEffects = 1,
     SchedRW = [s_ild, AlphaReadBaseAddr] in {
-def LDQ_L : MForm<0x2B, 1, "ldq_l $RA,$DISP($RB)", [], s_ild>;
-def LDL_L : MForm<0x2A, 1, "ldl_l $RA,$DISP($RB)", [], s_ild>;
+def LDQ_L : MForm<0x2B, 0, "ldq_l $RA,$DISP($RB)", [], s_ild>;
+def LDL_L : MForm<0x2A, 0, "ldl_l $RA,$DISP($RB)", [], s_ild>;
 }
 
 let isCodeGenOnly = 1, hasSideEffects = 1 in
@@ -1039,9 +1123,11 @@ def : Pat<(atomic_fence (timm), (timm)), (MB)>;
 //   bits  5-0: base operation code
 
 multiclass IEEEFP3Op<bits<6> base, string mnem, RegisterClass RC,
-                     SDNode OpNode, SchedWrite itin> {
-  let OutOperandList = (outs RC:$RC), InOperandList = (ins RC:$RA, RC:$RB) in {
+                     SDNode OpNode, SchedWrite itin, bit isComm = 0> {
+  let OutOperandList = (outs RC:$RC), InOperandList = (ins RC:$RA, RC:$RB),
+      hasSideEffects = 0 in {
     // Default CodeGen /su (normal rounding) keeps the canonical record name.
+    let isCommutable = isComm in
     def ""    : FPForm<0x16, {0b101, 0b10, base}, mnem # "/su $RA,$RB,$RC",
                        [(set RC:$RC, (OpNode RC:$RA, RC:$RB))], itin>;
     def _NONE : FPForm<0x16, {0b000, 0b10, base}, mnem # " $RA,$RB,$RC",    [], itin>;
@@ -1136,13 +1222,13 @@ multiclass IEEEFP2OpV<bits<6> base, string mnem, RegisterClass DstRC,
 let Predicates = [HasFIX] in
 defm SQRTS : IEEEFP2OpSU<0x14, 0x0B, "sqrts", F4RC, F4RC,
                          [(set F4RC:$RC, (fsqrt F4RC:$RB))], s_fsqrts>;
-defm ADDS  : IEEEFP3Op<0x00, "adds", F4RC, fadd, s_fadd>;
+defm ADDS  : IEEEFP3Op<0x00, "adds", F4RC, fadd, s_fadd, 1>;
 defm SUBS  : IEEEFP3Op<0x01, "subs", F4RC, fsub, s_fadd>;
-defm MULS  : IEEEFP3Op<0x02, "muls", F4RC, fmul, s_fmul>;
+defm MULS  : IEEEFP3Op<0x02, "muls", F4RC, fmul, s_fmul, 1>;
 defm DIVS  : IEEEFP3Op<0x03, "divs", F4RC, fdiv, s_fdivs>;
 
 let isCodeGenOnly = 1, OutOperandList = (outs F4RC:$RC),
-    InOperandList = (ins F4RC:$RA, F4RC:$RB) in {
+    InOperandList = (ins F4RC:$RA, F4RC:$RB), hasSideEffects = 0 in {
 def CPYSS  : FPForm<0x17, 0x020, "cpys $RA,$RB,$RC",
                    [(set F4RC:$RC, (fcopysign F4RC:$RB, F4RC:$RA))], s_fcpys>;
 def CPYSES : FPForm<0x17, 0x022, "cpyse $RA,$RB,$RC", [], s_fcpys>;
@@ -1154,24 +1240,27 @@ def CPYSNS : FPForm<0x17, 0x021, "cpysn $RA,$RB,$RC",
 let Predicates = [HasFIX] in
 defm SQRTT : IEEEFP2OpSU<0x14, 0x2B, "sqrtt", F8RC, F8RC,
                          [(set F8RC:$RC, (fsqrt F8RC:$RB))], s_fsqrtt>;
-defm ADDT  : IEEEFP3Op<0x20, "addt", F8RC, fadd, s_fadd>;
+defm ADDT  : IEEEFP3Op<0x20, "addt", F8RC, fadd, s_fadd, 1>;
 defm SUBT  : IEEEFP3Op<0x21, "subt", F8RC, fsub, s_fadd>;
-defm MULT  : IEEEFP3Op<0x22, "mult", F8RC, fmul, s_fmul>;
+defm MULT  : IEEEFP3Op<0x22, "mult", F8RC, fmul, s_fmul, 1>;
 defm DIVT  : IEEEFP3Op<0x23, "divt", F8RC, fdiv, s_fdivt>;
 
-let OutOperandList = (outs F8RC:$RC), InOperandList = (ins F8RC:$RA, F8RC:$RB) in {
+let OutOperandList = (outs F8RC:$RC), InOperandList = (ins F8RC:$RA, F8RC:$RB),
+    hasSideEffects = 0 in {
 def CPYST  : FPForm<0x17, 0x020, "cpys $RA,$RB,$RC",
                    [(set F8RC:$RC, (fcopysign F8RC:$RB, F8RC:$RA))], s_fcpys>;
 def CPYSET : FPForm<0x17, 0x022, "cpyse $RA,$RB,$RC", [], s_fcpys>;
 def CPYSNT : FPForm<0x17, 0x021, "cpysn $RA,$RB,$RC",
                    [(set F8RC:$RC, (fneg (fcopysign F8RC:$RB, F8RC:$RA)))], s_fcpys>;
 
+let isCommutable = 1 in
 def CMPTEQ      : FPForm<0x16, 0x5A5, "cmpteq/su $RA,$RB,$RC", [], s_fadd>;
 def CMPTEQ_NONE : FPForm<0x16, 0x0A5, "cmpteq $RA,$RB,$RC",    [], s_fadd>;
 def CMPTLE      : FPForm<0x16, 0x5A7, "cmptle/su $RA,$RB,$RC", [], s_fadd>;
 def CMPTLE_NONE : FPForm<0x16, 0x0A7, "cmptle $RA,$RB,$RC",    [], s_fadd>;
 def CMPTLT      : FPForm<0x16, 0x5A6, "cmptlt/su $RA,$RB,$RC", [], s_fadd>;
 def CMPTLT_NONE : FPForm<0x16, 0x0A6, "cmptlt $RA,$RB,$RC",    [], s_fadd>;
+let isCommutable = 1 in
 def CMPTUN      : FPForm<0x16, 0x5A4, "cmptun/su $RA,$RB,$RC", [], s_fadd>;
 def CMPTUN_NONE : FPForm<0x16, 0x0A4, "cmptun $RA,$RB,$RC",    [], s_fadd>;
 }
@@ -1211,23 +1300,25 @@ def MT_FPCR3 : FPForm<0x17, 0x024, "mt_fpcr $RA,$RB,$RC", [], s_fpcr> {
 // Single-precision (S_floating) registers hold canonical T_floating values on
 // Alpha (Alpha ARM 4.10), so cmpt*/su compares F4RC directly without cvtst/s.
 let OutOperandList = (outs F8RC:$RC), InOperandList = (ins F4RC:$RA, F4RC:$RB),
-    isCodeGenOnly = 1 in {
+    isCodeGenOnly = 1, hasSideEffects = 0 in {
+let isCommutable = 1 in
 def CMPTEQs : FPForm<0x16, 0x5A5, "cmpteq/su $RA,$RB,$RC", [], s_fadd>;
 def CMPTLEs : FPForm<0x16, 0x5A7, "cmptle/su $RA,$RB,$RC", [], s_fadd>;
 def CMPTLTs : FPForm<0x16, 0x5A6, "cmptlt/su $RA,$RB,$RC", [], s_fadd>;
+let isCommutable = 1 in
 def CMPTUNs : FPForm<0x16, 0x5A4, "cmptun/su $RA,$RB,$RC", [], s_fadd>;
 }
 
 //More CPYS forms (CodeGen mixed F4RC/F8RC views of the same encoding):
 let isCodeGenOnly = 1, OutOperandList = (outs F8RC:$RC),
-    InOperandList = (ins F4RC:$RA, F8RC:$RB) in {
+    InOperandList = (ins F4RC:$RA, F8RC:$RB), hasSideEffects = 0 in {
 def CPYSTs  : FPForm<0x17, 0x020, "cpys $RA,$RB,$RC",
                    [(set F8RC:$RC, (fcopysign F8RC:$RB, F4RC:$RA))], s_fcpys>;
 def CPYSNTs : FPForm<0x17, 0x021, "cpysn $RA,$RB,$RC",
                    [(set F8RC:$RC, (fneg (fcopysign F8RC:$RB, F4RC:$RA)))], s_fcpys>;
 }
 let isCodeGenOnly = 1, OutOperandList = (outs F4RC:$RC),
-    InOperandList = (ins F8RC:$RA, F4RC:$RB) in {
+    InOperandList = (ins F8RC:$RA, F4RC:$RB), hasSideEffects = 0 in {
 def CPYSSt  : FPForm<0x17, 0x020, "cpys $RA,$RB,$RC",
                    [(set F4RC:$RC, (fcopysign F4RC:$RB, F8RC:$RA))], s_fcpys>;
 def CPYSESt : FPForm<0x17, 0x022, "cpyse $RA,$RB,$RC", [], s_fcpys>;
@@ -1259,6 +1350,27 @@ def FCMOVNET : FPForm4<0x17, 0x02B, "fcmovne $RCOND,$RTRUE,$RDEST", [], s_fcmov>
 }
 
 //misc FP selects (IEEE-754 NaN-safe)
+// Direct FCMOVEQ/FCMOVNE against +/-0.0 (NaN-safe: bits<62:0> == 0 is false for
+// NaN, matching seteq/setoeq 0.0; bits<62:0> != 0 is true for NaN, matching
+// setne/setune 0.0).
+let AddedComplexity = 2 in {
+def : Pat<(select (i64 (seteq F8RC:$RA, immFPZ)), F8RC:$st, F8RC:$sf),
+      (FCMOVEQT F8RC:$sf, F8RC:$st, F8RC:$RA)>;
+def : Pat<(select (i64 (setoeq F8RC:$RA, immFPZ)), F8RC:$st, F8RC:$sf),
+      (FCMOVEQT F8RC:$sf, F8RC:$st, F8RC:$RA)>;
+def : Pat<(select (i64 (setne F8RC:$RA, immFPZ)), F8RC:$st, F8RC:$sf),
+      (FCMOVNET F8RC:$sf, F8RC:$st, F8RC:$RA)>;
+def : Pat<(select (i64 (setune F8RC:$RA, immFPZ)), F8RC:$st, F8RC:$sf),
+      (FCMOVNET F8RC:$sf, F8RC:$st, F8RC:$RA)>;
+def : Pat<(select (i64 (seteq F8RC:$RA, immFPZ)), F4RC:$st, F4RC:$sf),
+      (FCMOVEQS F4RC:$sf, F4RC:$st, F8RC:$RA)>;
+def : Pat<(select (i64 (setoeq F8RC:$RA, immFPZ)), F4RC:$st, F4RC:$sf),
+      (FCMOVEQS F4RC:$sf, F4RC:$st, F8RC:$RA)>;
+def : Pat<(select (i64 (setne F8RC:$RA, immFPZ)), F4RC:$st, F4RC:$sf),
+      (FCMOVNES F4RC:$sf, F4RC:$st, F8RC:$RA)>;
+def : Pat<(select (i64 (setune F8RC:$RA, immFPZ)), F4RC:$st, F4RC:$sf),
+      (FCMOVNES F4RC:$sf, F4RC:$st, F8RC:$RA)>;
+}
 //Select double
 
 def : Pat<(select (i64 (seteq F8RC:$RA, F8RC:$RB)), F8RC:$st, F8RC:$sf),
@@ -1448,8 +1560,10 @@ def CVTST      : FPForm<0x16, 0x6AC, "cvtst/s $RB,$RC",
 def CVTST_NONE : FPForm<0x16, 0x2AC, "cvtst $RB,$RC", [], s_fadd>;
 }
 let OutOperandList = (outs F8RC:$RC), InOperandList = (ins F8RC:$RB), RA = 31 in {
+let hasSideEffects = 0 in {
 def CVTLQ    : FPForm<0x17, 0x010, "cvtlq $RB,$RC",    [], s_fadd>;
 def CVTQL    : FPForm<0x17, 0x030, "cvtql $RB,$RC",    [], s_fadd>;
+}
 def CVTQL_V  : FPForm<0x17, 0x130, "cvtql/v $RB,$RC",  [], s_fadd>;
 def CVTQL_SV : FPForm<0x17, 0x530, "cvtql/sv $RB,$RC", [], s_fadd>;
 }
@@ -1485,22 +1599,25 @@ class br_icc<bits<6> opc, string asmstr>
   : BFormN<opc, (ins GPRC:$RA, target:$DISP),
     !strconcat(asmstr, " $RA,$DISP"),  s_icbr> {
   let SchedRW = [s_icbr, AlphaReadIBrCond];
+  let hasSideEffects = 0;
 }
 class br_fcc<bits<6> opc, string asmstr>
   : BFormN<opc, (ins F8RC:$RA, target:$DISP),
-    !strconcat(asmstr, " $RA,$DISP"),  s_fbr>;
+    !strconcat(asmstr, " $RA,$DISP"),  s_fbr> {
+  let hasSideEffects = 0;
+}
 
 let isBranch = 1, isTerminator = 1, hasCtrlDep = 1 in {
-let isCodeGenOnly = 1, RA = 31, isBarrier = 1 in
+let isCodeGenOnly = 1, RA = 31, isBarrier = 1, hasSideEffects = 0 in
 def BR : BFormD<0x30, "br $$31,$DISP", [(br bb:$DISP)], s_ubr>;
 
-let isBarrier = 1 in
+let isBarrier = 1, hasSideEffects = 0 in
 def BR_R : BFormN<0x30, (ins GPRC:$RA, target:$DISP), "br $RA,$DISP", s_ubr>;
 
 let isCall = 1, isBranch = 0, isTerminator = 0 in
 def BSR_R : BFormN<0x34, (ins GPRC:$RA, target:$DISP), "bsr $RA,$DISP", s_jsr>;
 
-let isCodeGenOnly = 1 in {
+let isCodeGenOnly = 1, hasSideEffects = 0 in {
 let SchedRW = [s_icbr, AlphaReadIBrCond] in
 def COND_BRANCH_I : BFormN<0, (ins u64imm:$opc, GPRC:$RA, target:$DISP),
                     "{:comment} COND_BRANCH imm:$opc, GPRC:$RA, bb:$DISP",
@@ -1558,6 +1675,12 @@ def : Pat<(brcond (i64 (setgt GPRC:$RA, 0)), bb:$DISP),
       (COND_BRANCH_I (immBRCond (i64 3)),  GPRC:$RA, bb:$DISP)>;
 def : Pat<(brcond (and GPRC:$RA, 1), bb:$DISP), 
       (COND_BRANCH_I (immBRCond (i64 6)),  GPRC:$RA, bb:$DISP)>;
+def : Pat<(brcond (i64 (setne (and GPRC:$RA, 1), 0)), bb:$DISP),
+      (COND_BRANCH_I (immBRCond (i64 6)),  GPRC:$RA, bb:$DISP)>;
+def : Pat<(brcond (i64 (seteq (and GPRC:$RA, 1), 0)), bb:$DISP),
+      (COND_BRANCH_I (immBRCond (i64 7)),  GPRC:$RA, bb:$DISP)>;
+def : Pat<(brcond (i64 (xor (and GPRC:$RA, 1), 1)), bb:$DISP),
+      (COND_BRANCH_I (immBRCond (i64 7)),  GPRC:$RA, bb:$DISP)>;
 def : Pat<(brcond (i64 (setle GPRC:$RA, 0)), bb:$DISP), 
       (COND_BRANCH_I (immBRCond (i64 4)),  GPRC:$RA, bb:$DISP)>;
 def : Pat<(brcond (i64 (setlt GPRC:$RA, 0)), bb:$DISP), 
@@ -1570,6 +1693,10 @@ def : Pat<(brcond GPRC:$RA, bb:$DISP),
 def : Pat<(brcond (i64 (setne GPRC:$RA, GPRC:$RB)), bb:$DISP), 
       (COND_BRANCH_I (immBRCond (i64 0)), (CMPEQ GPRC:$RA, GPRC:$RB), bb:$DISP)>;
 def : Pat<(brcond (i64 (setne GPRC:$RA, immUExt8:$L)), bb:$DISP), 
+      (COND_BRANCH_I (immBRCond (i64 0)), (CMPEQi GPRC:$RA, immUExt8:$L), bb:$DISP)>;
+def : Pat<(brcond (i64 (setune GPRC:$RA, GPRC:$RB)), bb:$DISP),
+      (COND_BRANCH_I (immBRCond (i64 0)), (CMPEQ GPRC:$RA, GPRC:$RB), bb:$DISP)>;
+def : Pat<(brcond (i64 (setune GPRC:$RA, immUExt8:$L)), bb:$DISP),
       (COND_BRANCH_I (immBRCond (i64 0)), (CMPEQi GPRC:$RA, immUExt8:$L), bb:$DISP)>;
 
 //FP cond patterns (IEEE-754 NaN-safe)
@@ -1693,27 +1820,38 @@ def : Pat<(brcond (i64 (setuo F4RC:$RA, F4RC:$RB)), bb:$DISP),
 
 // Motion Video Instructions (MVI / MAX extension, Alpha ARM 4.13, opcode 0x1C).
 let Predicates = [HasMAX] in {
+  let hasSideEffects = 0 in {
+  let isCommutable = 1 in
   def PERR    : OForm< 0x1C, 0x31, "perr $RA,$RB,$RC",    [], s_imisc>;
   def UNPKBW  : OForm2<0x1C, 0x34, "unpkbw $RB,$RC",      [], s_imisc>;
   def UNPKBL  : OForm2<0x1C, 0x35, "unpkbl $RB,$RC",      [], s_imisc>;
   def PKWB    : OForm2<0x1C, 0x36, "pkwb $RB,$RC",        [], s_imisc>;
   def PKLB    : OForm2<0x1C, 0x37, "pklb $RB,$RC",        [], s_imisc>;
+  let isCommutable = 1 in
   def MINSB8  : OForm< 0x1C, 0x38, "minsb8 $RA,$RB,$RC",  [], s_imisc>;
   def MINSB8i : OFormL<0x1C, 0x38, "minsb8 $RA,$L,$RC",   [], s_imisc>;
+  let isCommutable = 1 in
   def MINSW4  : OForm< 0x1C, 0x39, "minsw4 $RA,$RB,$RC",  [], s_imisc>;
   def MINSW4i : OFormL<0x1C, 0x39, "minsw4 $RA,$L,$RC",   [], s_imisc>;
+  let isCommutable = 1 in
   def MINUB8  : OForm< 0x1C, 0x3A, "minub8 $RA,$RB,$RC",  [], s_imisc>;
   def MINUB8i : OFormL<0x1C, 0x3A, "minub8 $RA,$L,$RC",   [], s_imisc>;
+  let isCommutable = 1 in
   def MINUW4  : OForm< 0x1C, 0x3B, "minuw4 $RA,$RB,$RC",  [], s_imisc>;
   def MINUW4i : OFormL<0x1C, 0x3B, "minuw4 $RA,$L,$RC",   [], s_imisc>;
+  let isCommutable = 1 in
   def MAXUB8  : OForm< 0x1C, 0x3C, "maxub8 $RA,$RB,$RC",  [], s_imisc>;
   def MAXUB8i : OFormL<0x1C, 0x3C, "maxub8 $RA,$L,$RC",   [], s_imisc>;
+  let isCommutable = 1 in
   def MAXUW4  : OForm< 0x1C, 0x3D, "maxuw4 $RA,$RB,$RC",  [], s_imisc>;
   def MAXUW4i : OFormL<0x1C, 0x3D, "maxuw4 $RA,$L,$RC",   [], s_imisc>;
+  let isCommutable = 1 in
   def MAXSB8  : OForm< 0x1C, 0x3E, "maxsb8 $RA,$RB,$RC",  [], s_imisc>;
   def MAXSB8i : OFormL<0x1C, 0x3E, "maxsb8 $RA,$L,$RC",   [], s_imisc>;
+  let isCommutable = 1 in
   def MAXSW4  : OForm< 0x1C, 0x3F, "maxsw4 $RA,$RB,$RC",  [], s_imisc>;
   def MAXSW4i : OFormL<0x1C, 0x3F, "maxsw4 $RA,$L,$RC",   [], s_imisc>;
+  }
 
   def : Pat<(v8i8  (smin V64RC:$RA, V64RC:$RB)),
             (COPY_TO_REGCLASS (MINSB8 (COPY_TO_REGCLASS V64RC:$RA, GPRC),
@@ -1818,6 +1956,14 @@ def : Pat<(i64 immConst2PartInt:$imm),
 
 def : Pat<(sext_inreg GPRC:$RB, i32),
           (ADDLi GPRC:$RB, 0)>;
+
+// 32-bit scaled shifts execute in 1 instruction on all integer pipes (instead
+// of upper-only sll + addl 0).
+let AddedComplexity = 2 in {
+def : Pat<(intop (shl GPRC:$RA, 1)), (ADDLr GPRC:$RA, GPRC:$RA)>;
+def : Pat<(intop (shl GPRC:$RA, 2)), (S4ADDLr GPRC:$RA, R31)>;
+def : Pat<(intop (shl GPRC:$RA, 3)), (S8ADDLr GPRC:$RA, R31)>;
+}
 
 def : Pat<(fabs F8RC:$RB),
           (CPYST F31, F8RC:$RB)>;

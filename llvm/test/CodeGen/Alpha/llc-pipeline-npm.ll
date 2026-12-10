@@ -67,6 +67,8 @@
 ; COMMON-NEXT:     stack-coloring
 ; COMMON-NEXT:     localstackalloc
 ; COMMON-NEXT:     dead-mi-elimination
+; COMMON-NEXT:     early-ifcvt
+; COMMON-NEXT:     machine-combiner
 ; COMMON-NEXT:     early-machinelicm
 ; COMMON-NEXT:     machine-cse
 ; COMMON-NEXT:     machine-sink
@@ -99,7 +101,7 @@
 ; COMMON-NEXT:     tailduplication
 ; COMMON-NEXT:     machine-cp
 ; COMMON-NEXT:     post-ra-pseudos
-; COMMON-NEXT:     post-RA-sched
+; COMMON-NEXT:     postmisched
 ; COMMON-NEXT:     block-placement<no-tail-merge>
 ; COMMON-NEXT:     fentry-insert
 ; COMMON-NEXT:     xray-instrumentation

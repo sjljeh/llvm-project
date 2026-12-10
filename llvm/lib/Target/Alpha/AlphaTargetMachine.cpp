@@ -13,6 +13,7 @@
 #include "TargetInfo/AlphaTargetInfo.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/CodeGen/MachineScheduler.h"
 #include "llvm/CodeGen/Passes.h"
 #include "llvm/CodeGen/TargetLoweringObjectFileImpl.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
@@ -89,8 +90,12 @@ AlphaTargetMachine::getSubtargetImpl(const Function &F) const {
   Attribute FSAttr = F.getFnAttribute("target-features");
   std::string CPU =
       CPUAttr.isValid() ? CPUAttr.getValueAsString().str() : TargetCPU;
+  if (CPU.empty())
+    CPU = "generic";
   std::string TuneCPU =
       TuneAttr.isValid() ? TuneAttr.getValueAsString().str() : CPU;
+  if (TuneCPU.empty())
+    TuneCPU = CPU;
   std::string FS =
       FSAttr.isValid() ? FSAttr.getValueAsString().str() : TargetFS;
 
@@ -116,6 +121,8 @@ public:
   AlphaPassConfig(AlphaTargetMachine &TM, PassManagerBase &PM)
       : TargetPassConfig(TM, PM) {
     setEnableTailMerge(false);
+    if (TM.getOptLevel() != CodeGenOptLevel::None)
+      substitutePass(&PostRASchedulerID, &PostMachineSchedulerID);
   }
 
   AlphaTargetMachine &getAlphaTargetMachine() const {
@@ -139,6 +146,12 @@ public:
     return false;
   }
 
+  bool addILPOpts() override {
+    addPass(&EarlyIfConverterLegacyID);
+    addPass(&MachineCombinerID);
+    return true;
+  }
+
   void addPreEmitPass() override {
     addPass(createAlphaExpandPseudoPass());
   }
@@ -157,6 +170,28 @@ public:
 
 TargetPassConfig *AlphaTargetMachine::createPassConfig(PassManagerBase &PM) {
   return new AlphaPassConfig(*this, PM);
+}
+
+ScheduleDAGInstrs *
+AlphaTargetMachine::createMachineScheduler(MachineSchedContext *C) const {
+  ScheduleDAGMILive *DAG = createSchedLive(C);
+  // Compaq 21264/21364 CWG Section 3.8: group loads with loads and stores
+  // with stores in ascending address order to merge cache-block accesses.
+  DAG->addMutation(createLoadClusterDAGMutation(
+      DAG->TII, /*ReorderWhileClustering=*/true));
+  DAG->addMutation(createStoreClusterDAGMutation(
+      DAG->TII, /*ReorderWhileClustering=*/true));
+  return DAG;
+}
+
+ScheduleDAGInstrs *
+AlphaTargetMachine::createPostMachineScheduler(MachineSchedContext *C) const {
+  ScheduleDAGMI *DAG = createSchedPostRA(C);
+  DAG->addMutation(createLoadClusterDAGMutation(
+      DAG->TII, /*ReorderWhileClustering=*/true));
+  DAG->addMutation(createStoreClusterDAGMutation(
+      DAG->TII, /*ReorderWhileClustering=*/true));
+  return DAG;
 }
 
 MachineFunctionInfo *AlphaTargetMachine::createMachineFunctionInfo(

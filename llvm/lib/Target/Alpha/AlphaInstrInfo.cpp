@@ -22,6 +22,8 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/ErrorHandling.h"
+#include <algorithm>
+#include <cstdlib>
 
 #define GET_INSTRINFO_CTOR_DTOR
 #include "AlphaGenInstrInfo.inc"
@@ -29,7 +31,7 @@ using namespace llvm;
 
 AlphaInstrInfo::AlphaInstrInfo(const AlphaSubtarget &STI)
   : AlphaGenInstrInfo(STI, RI, Alpha::ADJUSTSTACKUP, Alpha::ADJUSTSTACKDOWN),
-    RI(*this) {
+    STI(STI), RI(*this) {
 }
 
 
@@ -87,24 +89,87 @@ unsigned AlphaInstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
   case Alpha::CLEANUPRET:
   case Alpha::TCRETURNdi:
     return 4;
+  case Alpha::SELECT_I_F4:
+  case Alpha::SELECT_I_F8:
+    return 12;
+  case Alpha::CAS32:
+  case Alpha::CAS64:
+    return 28;
+  case Alpha::LAS32:
+  case Alpha::LAS64:
+  case Alpha::SWAP32:
+  case Alpha::SWAP64:
+  case Alpha::ATOMIC_SUB32:
+  case Alpha::ATOMIC_SUB64:
+  case Alpha::ATOMIC_AND32:
+  case Alpha::ATOMIC_AND64:
+  case Alpha::ATOMIC_OR32:
+  case Alpha::ATOMIC_OR64:
+  case Alpha::ATOMIC_XOR32:
+  case Alpha::ATOMIC_XOR64:
+    return 20;
+  case Alpha::ATOMIC_NAND32:
+  case Alpha::ATOMIC_NAND64:
+  case Alpha::ATOMIC_MIN32:
+  case Alpha::ATOMIC_MIN64:
+  case Alpha::ATOMIC_MAX32:
+  case Alpha::ATOMIC_MAX64:
+  case Alpha::ATOMIC_UMIN32:
+  case Alpha::ATOMIC_UMIN64:
+  case Alpha::ATOMIC_UMAX32:
+  case Alpha::ATOMIC_UMAX64:
+    return 24;
+  case Alpha::PROBED_ALLOCA_NT:
+  case Alpha::NT_PROBE_STACK:
+    return 32;
   default:
     return MI.getDesc().getSize();
   }
 }
 
+bool AlphaInstrInfo::isReMaterializableImpl(const MachineInstr &MI) const {
+  // GOT literal loads (ldq $ra, sym($gp) !literal) read immutable GOT entries.
+  if (MI.getOpcode() == Alpha::LDQl)
+    return true;
+  return TargetInstrInfo::isReMaterializableImpl(MI);
+}
+
 bool AlphaInstrInfo::isAsCheapAsAMove(const MachineInstr &MI) const {
   switch (MI.getOpcode()) {
   case Alpha::LDA:
+  case Alpha::LDAH:
   case Alpha::ADDQi:
   case Alpha::SUBQi:
   case Alpha::ADDLi:
   case Alpha::SUBLi:
+  case Alpha::S4ADDQi:
+  case Alpha::S8ADDQi:
+  case Alpha::S4SUBQi:
+  case Alpha::S8SUBQi:
+  case Alpha::S4ADDLi:
+  case Alpha::S8ADDLi:
+  case Alpha::S4SUBLi:
+  case Alpha::S8SUBLi:
   case Alpha::BISi:
   case Alpha::ANDi:
+  case Alpha::BICi:
+  case Alpha::ORNOTi:
   case Alpha::XORi:
+  case Alpha::EQVi:
+  case Alpha::SLi:
+  case Alpha::SRLi:
+  case Alpha::SRAi:
+  case Alpha::ZAPi:
   case Alpha::ZAPNOTi:
+  case Alpha::EXTBLi:
+  case Alpha::EXTWLi:
+  case Alpha::EXTLLi:
+  case Alpha::INSBLi:
+  case Alpha::INSWLi:
+  case Alpha::INSLLi:
   case Alpha::SEXTB:
   case Alpha::SEXTW:
+  case Alpha::CMPEQi:
     return true;
   default:
     return MI.isAsCheapAsAMove();
@@ -366,6 +431,10 @@ bool AlphaInstrInfo::analyzeBranch(MachineBasicBlock &MBB, MachineBasicBlock *&T
   if (!PrevNonDebug(I) || !isUnpredicatedTerminator(*I)) {
     if (LastInst->getOpcode() == Alpha::BR) {
       TBB = LastInst->getOperand(0).getMBB();
+      if (AllowModify && MBB.isLayoutSuccessor(TBB)) {
+        LastInst->eraseFromParent();
+        TBB = nullptr;
+      }
       return false;
     } else if (getCondBranchInfo(*LastInst, TBB, Cond)) {
       // Block ends with fall-through condbranch.
@@ -471,6 +540,323 @@ bool AlphaInstrInfo::isSchedulingBoundary(const MachineInstr &MI,
       MI.getFlag(MachineInstr::FrameDestroy))
     return true;
   return TargetInstrInfo::isSchedulingBoundary(MI, MBB, MF);
+}
+
+static unsigned getRevCMovOpcode(unsigned Opc) {
+  switch (Opc) {
+  case Alpha::CMOVEQr:  return Alpha::CMOVNEr;
+  case Alpha::CMOVNEr:  return Alpha::CMOVEQr;
+  case Alpha::CMOVLTr:  return Alpha::CMOVGEr;
+  case Alpha::CMOVGEr:  return Alpha::CMOVLTr;
+  case Alpha::CMOVLEr:  return Alpha::CMOVGTr;
+  case Alpha::CMOVGTr:  return Alpha::CMOVLEr;
+  case Alpha::CMOVLBCr: return Alpha::CMOVLBSr;
+  case Alpha::CMOVLBSr: return Alpha::CMOVLBCr;
+  case Alpha::FCMOVEQS: return Alpha::FCMOVNES;
+  case Alpha::FCMOVNES: return Alpha::FCMOVEQS;
+  case Alpha::FCMOVLTS: return Alpha::FCMOVGES;
+  case Alpha::FCMOVGES: return Alpha::FCMOVLTS;
+  case Alpha::FCMOVLES: return Alpha::FCMOVGTS;
+  case Alpha::FCMOVGTS: return Alpha::FCMOVLES;
+  case Alpha::FCMOVEQT: return Alpha::FCMOVNET;
+  case Alpha::FCMOVNET: return Alpha::FCMOVEQT;
+  case Alpha::FCMOVLTT: return Alpha::FCMOVGET;
+  case Alpha::FCMOVGET: return Alpha::FCMOVLTT;
+  case Alpha::FCMOVLET: return Alpha::FCMOVGTT;
+  case Alpha::FCMOVGTT: return Alpha::FCMOVLET;
+  default:
+    return 0;
+  }
+}
+
+static bool isAlphaIntCMovR(unsigned Opc) {
+  switch (Opc) {
+  case Alpha::CMOVEQr:
+  case Alpha::CMOVNEr:
+  case Alpha::CMOVLTr:
+  case Alpha::CMOVGEr:
+  case Alpha::CMOVLEr:
+  case Alpha::CMOVGTr:
+  case Alpha::CMOVLBCr:
+  case Alpha::CMOVLBSr:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static bool isAlphaFPCMov(unsigned Opc) {
+  switch (Opc) {
+  case Alpha::FCMOVEQS:
+  case Alpha::FCMOVNES:
+  case Alpha::FCMOVLTS:
+  case Alpha::FCMOVGES:
+  case Alpha::FCMOVLES:
+  case Alpha::FCMOVGTS:
+  case Alpha::FCMOVEQT:
+  case Alpha::FCMOVNET:
+  case Alpha::FCMOVLTT:
+  case Alpha::FCMOVGET:
+  case Alpha::FCMOVLET:
+  case Alpha::FCMOVGTT:
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool AlphaInstrInfo::findCommutedOpIndices(const MachineInstr &MI,
+                                           unsigned &SrcOpIdx1,
+                                           unsigned &SrcOpIdx2) const {
+  unsigned Opc = MI.getOpcode();
+  if (isAlphaIntCMovR(Opc))
+    return fixCommutedOpIndices(SrcOpIdx1, SrcOpIdx2, 2, 3);
+  if (isAlphaFPCMov(Opc))
+    return fixCommutedOpIndices(SrcOpIdx1, SrcOpIdx2, 1, 2);
+  return TargetInstrInfo::findCommutedOpIndices(MI, SrcOpIdx1, SrcOpIdx2);
+}
+
+MachineInstr *AlphaInstrInfo::commuteInstructionImpl(MachineInstr &MI,
+                                                     bool NewMI,
+                                                     unsigned OpIdx1,
+                                                     unsigned OpIdx2) const {
+  if (unsigned RevOpc = getRevCMovOpcode(MI.getOpcode())) {
+    MachineInstr *CommutedMI =
+        TargetInstrInfo::commuteInstructionImpl(MI, NewMI, OpIdx1, OpIdx2);
+    if (CommutedMI)
+      CommutedMI->setDesc(get(RevOpc));
+    return CommutedMI;
+  }
+  return TargetInstrInfo::commuteInstructionImpl(MI, NewMI, OpIdx1, OpIdx2);
+}
+
+static unsigned getCMovOpcodeForBranch(unsigned BrOpc, bool IsF4) {
+  switch (BrOpc) {
+  case Alpha::BEQ:  return Alpha::CMOVEQr;
+  case Alpha::BNE:  return Alpha::CMOVNEr;
+  case Alpha::BLT:  return Alpha::CMOVLTr;
+  case Alpha::BLE:  return Alpha::CMOVLEr;
+  case Alpha::BGT:  return Alpha::CMOVGTr;
+  case Alpha::BGE:  return Alpha::CMOVGEr;
+  case Alpha::BLBC: return Alpha::CMOVLBCr;
+  case Alpha::BLBS: return Alpha::CMOVLBSr;
+  case Alpha::FBEQ: return IsF4 ? Alpha::FCMOVEQS : Alpha::FCMOVEQT;
+  case Alpha::FBNE: return IsF4 ? Alpha::FCMOVNES : Alpha::FCMOVNET;
+  case Alpha::FBLT: return IsF4 ? Alpha::FCMOVLTS : Alpha::FCMOVLTT;
+  case Alpha::FBLE: return IsF4 ? Alpha::FCMOVLES : Alpha::FCMOVLET;
+  case Alpha::FBGT: return IsF4 ? Alpha::FCMOVGTS : Alpha::FCMOVGTT;
+  case Alpha::FBGE: return IsF4 ? Alpha::FCMOVGES : Alpha::FCMOVGET;
+  default:
+    return 0;
+  }
+}
+
+bool AlphaInstrInfo::canInsertSelect(const MachineBasicBlock &MBB,
+                                     ArrayRef<MachineOperand> Cond,
+                                     Register DstReg, Register TrueReg,
+                                     Register FalseReg,
+                                     SelectExpansion &Exp) const {
+  if (Cond.size() != 2 || !Cond[0].isImm() || !Cond[1].isReg())
+    return false;
+  if (!DstReg.isVirtual() || !TrueReg.isVirtual() || !FalseReg.isVirtual())
+    return false;
+
+  unsigned BrOpc = static_cast<unsigned>(Cond[0].getImm());
+  Register CondReg = Cond[1].getReg();
+  const MachineRegisterInfo &MRI = MBB.getParent()->getRegInfo();
+
+  if (isAlphaIntCondCode(BrOpc)) {
+    const TargetRegisterClass *RC = RI.getCommonSubClass(
+        MRI.getRegClass(TrueReg), MRI.getRegClass(FalseReg));
+    if (!RC || !Alpha::GPRCRegClass.hasSubClassEq(RC) ||
+        !Alpha::GPRCRegClass.hasSubClassEq(MRI.getRegClass(DstReg)))
+      return false;
+    if (CondReg.isVirtual() &&
+        !Alpha::GPRCRegClass.hasSubClassEq(MRI.getRegClass(CondReg)))
+      return false;
+    // Alpha cmov* latency is 2 cycles on EV4/EV5/EV6+ (cracked into 2 uops on
+    // EV6/EV7/EV8 per Compaq 21264 CWG Section 2.5.2).
+    Exp.CondCycles = 2;
+    Exp.TrueCycles = 2;
+    Exp.FalseCycles = 2;
+    Exp.NumInsts = STI.getSchedModel().isOutOfOrder() ? 2 : 1;
+    return true;
+  }
+
+  if (isAlphaFloatCondCode(BrOpc)) {
+    // F4RC and F8RC share the same physical register set, so compare exact RC
+    // pointers to avoid mixing S_floating and T_floating values.
+    const TargetRegisterClass *DstRC = MRI.getRegClass(DstReg);
+    const TargetRegisterClass *TrueRC = MRI.getRegClass(TrueReg);
+    const TargetRegisterClass *FalseRC = MRI.getRegClass(FalseReg);
+    if (DstRC != TrueRC || DstRC != FalseRC)
+      return false;
+    if (DstRC != &Alpha::F4RCRegClass && DstRC != &Alpha::F8RCRegClass)
+      return false;
+    if (CondReg.isVirtual() && MRI.getRegClass(CondReg) != &Alpha::F8RCRegClass)
+      return false;
+    // EV6/EV7/EV8 crack fcmov* into 2 uops with 8-cycle latency (4c on EV5,
+    // 6c on EV4).
+    int Lat = STI.getSchedModel().isOutOfOrder()
+                  ? 8
+                  : (STI.hasEV5LASTrap() ? 4 : 6);
+    Exp.CondCycles = Lat;
+    Exp.TrueCycles = Lat;
+    Exp.FalseCycles = Lat;
+    Exp.NumInsts = STI.getSchedModel().isOutOfOrder() ? 2 : 1;
+    return true;
+  }
+
+  return false;
+}
+
+void AlphaInstrInfo::insertSelect(MachineBasicBlock &MBB,
+                                  MachineBasicBlock::iterator I,
+                                  const DebugLoc &DL, Register DstReg,
+                                  ArrayRef<MachineOperand> Cond,
+                                  Register TrueReg, Register FalseReg) const {
+  assert(Cond.size() == 2 && "Invalid Alpha Cond array");
+  unsigned BrOpc = static_cast<unsigned>(Cond[0].getImm());
+  Register CondReg = Cond[1].getReg();
+  const MachineRegisterInfo &MRI = MBB.getParent()->getRegInfo();
+  bool IsF4 = MRI.getRegClass(DstReg) == &Alpha::F4RCRegClass;
+  unsigned CMovOpc = getCMovOpcodeForBranch(BrOpc, IsF4);
+  assert(CMovOpc && "Unsupported branch condition for Alpha select");
+
+  if (isAlphaIntCondCode(BrOpc)) {
+    // OForm4 operand order: ($RDEST, $RCOND, $RTRUE, $RFALSE), $RFALSE=$RDEST.
+    BuildMI(MBB, I, DL, get(CMovOpc), DstReg)
+        .addReg(CondReg)
+        .addReg(TrueReg)
+        .addReg(FalseReg);
+  } else {
+    // FPForm4 operand order: ($RDEST, $RFALSE, $RTRUE, $RCOND), $RFALSE=$RDEST.
+    BuildMI(MBB, I, DL, get(CMovOpc), DstReg)
+        .addReg(FalseReg)
+        .addReg(TrueReg)
+        .addReg(CondReg);
+  }
+}
+
+bool AlphaInstrInfo::isAssociativeAndCommutative(const MachineInstr &Inst,
+                                                 bool Invert) const {
+  if (Invert)
+    return false;
+  switch (Inst.getOpcode()) {
+  case Alpha::ADDQr:
+  case Alpha::ADDLr:
+  case Alpha::MULQr:
+  case Alpha::MULLr:
+  case Alpha::ANDr:
+  case Alpha::BISr:
+  case Alpha::XORr:
+    return true;
+  case Alpha::ADDS:
+  case Alpha::ADDT:
+  case Alpha::MULS:
+  case Alpha::MULT:
+    return Inst.getFlag(MachineInstr::FmReassoc) &&
+           Inst.getFlag(MachineInstr::FmNsz);
+  default:
+    return false;
+  }
+}
+
+bool AlphaInstrInfo::getMachineCombinerPatterns(
+    MachineInstr &Root, SmallVectorImpl<unsigned> &Patterns,
+    bool DoRegPressureReduce) const {
+  return TargetInstrInfo::getMachineCombinerPatterns(Root, Patterns,
+                                                     DoRegPressureReduce);
+}
+
+static unsigned getAlphaMemAccessSize(unsigned Opc) {
+  switch (Opc) {
+  case Alpha::LDBU:
+  case Alpha::STB:
+    return 1;
+  case Alpha::LDWU:
+  case Alpha::STW:
+    return 2;
+  case Alpha::LDL:
+  case Alpha::STL:
+  case Alpha::LDS:
+  case Alpha::STS:
+    return 4;
+  case Alpha::LDQ:
+  case Alpha::STQ:
+  case Alpha::LDT:
+  case Alpha::STT:
+    return 8;
+  default:
+    return 0;
+  }
+}
+
+bool AlphaInstrInfo::getMemOperandsWithOffsetWidth(
+    const MachineInstr &MI, SmallVectorImpl<const MachineOperand *> &BaseOps,
+    int64_t &Offset, bool &OffsetIsScalable, LocationSize &Width) const {
+  unsigned Size = getAlphaMemAccessSize(MI.getOpcode());
+  if (!Size || MI.getNumOperands() < 3)
+    return false;
+  const MachineOperand &DispOp = MI.getOperand(1);
+  const MachineOperand &BaseOp = MI.getOperand(2);
+  if (!DispOp.isImm() || !BaseOp.isReg())
+    return false;
+  BaseOps.push_back(&BaseOp);
+  Offset = DispOp.getImm();
+  OffsetIsScalable = false;
+  Width = LocationSize::precise(Size);
+  return true;
+}
+
+bool AlphaInstrInfo::shouldClusterMemOps(
+    ArrayRef<const MachineOperand *> BaseOps1, int64_t Offset1,
+    bool OffsetIsScalable1, ArrayRef<const MachineOperand *> BaseOps2,
+    int64_t Offset2, bool OffsetIsScalable2, unsigned ClusterSize,
+    unsigned NumBytes) const {
+  if (BaseOps1.size() != 1 || BaseOps2.size() != 1)
+    return false;
+  if (!BaseOps1.front()->isIdenticalTo(*BaseOps2.front()))
+    return false;
+
+  // Compaq 21264/21364 CWG Section 3.8: cluster loads with loads and stores
+  // with stores within the same cache block, capping ClusterSize at 4 to
+  // avoid excess register pressure and Dcache fill-burst stalls.
+  unsigned LineSize = STI.getCacheLineSize();
+  return ClusterSize <= 4 &&
+         static_cast<uint64_t>(std::abs(Offset1 - Offset2)) < LineSize;
+}
+
+bool AlphaInstrInfo::areMemAccessesTriviallyDisjoint(
+    const MachineInstr &MIa, const MachineInstr &MIb) const {
+  assert(MIa.mayLoadOrStore() && "MIa must be a load or store.");
+  assert(MIb.mayLoadOrStore() && "MIb must be a load or store.");
+
+  if (MIa.hasUnmodeledSideEffects() || MIb.hasUnmodeledSideEffects() ||
+      MIa.hasOrderedMemoryRef() || MIb.hasOrderedMemoryRef())
+    return false;
+
+  SmallVector<const MachineOperand *, 2> BaseOpsA, BaseOpsB;
+  int64_t OffsetA = 0, OffsetB = 0;
+  bool ScalableA = false, ScalableB = false;
+  LocationSize WidthA = LocationSize::precise(0);
+  LocationSize WidthB = LocationSize::precise(0);
+
+  if (getMemOperandsWithOffsetWidth(MIa, BaseOpsA, OffsetA, ScalableA,
+                                    WidthA) &&
+      getMemOperandsWithOffsetWidth(MIb, BaseOpsB, OffsetB, ScalableB,
+                                    WidthB) &&
+      BaseOpsA.size() == 1 && BaseOpsB.size() == 1 &&
+      BaseOpsA[0]->isIdenticalTo(*BaseOpsB[0])) {
+    int64_t LowOff = std::min(OffsetA, OffsetB);
+    int64_t HighOff = std::max(OffsetA, OffsetB);
+    LocationSize LowWidth = (LowOff == OffsetA) ? WidthA : WidthB;
+    if (LowWidth.hasValue() &&
+        LowOff + static_cast<int64_t>(LowWidth.getValue()) <= HighOff)
+      return true;
+  }
+
+  return false;
 }
 
 /// getGlobalBaseReg - Return a virtual register initialized with the
