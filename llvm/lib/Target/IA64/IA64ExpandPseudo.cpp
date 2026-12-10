@@ -1717,19 +1717,50 @@ static bool runIA64ExpandPseudo(MachineFunction &MF,
               .addReg(IA64::P0)
               .setMIFlags(MIFlags);
         } else {
-          BuildMI(MBB, MI, DL, TII.get(IA64::LD8), EntryReg)
-              .addReg(FptrReg, FptrUndef)
-              .addReg(IA64::P0)
-              .setMIFlags(MIFlags);
-          BuildMI(MBB, MI, DL, TII.get(IA64::ADDS), GpAddrReg)
-              .addImm(8)
-              .addReg(FptrReg, FptrUndef | getKillRegState(KillFptr))
-              .addReg(IA64::P0)
-              .setMIFlags(MIFlags);
-          BuildMI(MBB, MI, DL, TII.get(IA64::LD8), IA64::R1)
-              .addReg(GpAddrReg, RegState::Kill)
-              .addReg(IA64::P0)
-              .setMIFlags(MIFlags);
+          // When FptrReg is a volatile scratch GR clobbered by the call's
+          // RegMask and has no other use on MI, post-increment FptrReg by 8
+          // to load { EntryVA, CalleeGP } without an extra `adds` instruction.
+          bool CanPostIncFptr =
+              FptrReg.isPhysical() && FptrReg >= IA64::R14 &&
+              FptrReg <= IA64::R31 && !FptrOp.isUndef();
+          bool ClobberedByCallMask = false;
+          if (CanPostIncFptr) {
+            for (unsigned I = 1, E = MI.getNumOperands(); I < E; ++I) {
+              const MachineOperand &MO = MI.getOperand(I);
+              if (MO.isRegMask() && MO.clobbersPhysReg(FptrReg))
+                ClobberedByCallMask = true;
+              else if (MO.isReg() && MO.isUse() && MO.getReg() == FptrReg) {
+                CanPostIncFptr = false;
+                break;
+              }
+            }
+          }
+          if (CanPostIncFptr && ClobberedByCallMask) {
+            BuildMI(MBB, MI, DL, TII.get(IA64::LD8_IMM), EntryReg)
+                .addReg(FptrReg, RegState::Define | RegState::EarlyClobber)
+                .addReg(FptrReg)
+                .addImm(8)
+                .addReg(IA64::P0)
+                .setMIFlags(MIFlags);
+            BuildMI(MBB, MI, DL, TII.get(IA64::LD8), IA64::R1)
+                .addReg(FptrReg, RegState::Kill)
+                .addReg(IA64::P0)
+                .setMIFlags(MIFlags);
+          } else {
+            BuildMI(MBB, MI, DL, TII.get(IA64::LD8), EntryReg)
+                .addReg(FptrReg, FptrUndef)
+                .addReg(IA64::P0)
+                .setMIFlags(MIFlags);
+            BuildMI(MBB, MI, DL, TII.get(IA64::ADDS), GpAddrReg)
+                .addImm(8)
+                .addReg(FptrReg, FptrUndef | getKillRegState(KillFptr))
+                .addReg(IA64::P0)
+                .setMIFlags(MIFlags);
+            BuildMI(MBB, MI, DL, TII.get(IA64::LD8), IA64::R1)
+                .addReg(GpAddrReg, RegState::Kill)
+                .addReg(IA64::P0)
+                .setMIFlags(MIFlags);
+          }
         }
         BuildMI(MBB, MI, DL, TII.get(IA64::MOV_TO_BR), IA64::B6)
             .addReg(EntryReg, RegState::Kill)

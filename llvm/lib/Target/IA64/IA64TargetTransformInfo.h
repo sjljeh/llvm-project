@@ -29,6 +29,7 @@ namespace llvm {
 
 class APInt;
 class AssumptionCache;
+class CallBase;
 struct HardwareLoopInfo;
 class Instruction;
 class Loop;
@@ -88,6 +89,17 @@ public:
   }
 
   unsigned getCacheLineSize() const override { return 64; }
+
+  /// Cap single-call static inlining bonus to avoid fusing multi-hundred-inst
+  /// static functions past IA-64's 96-GR RSE backing-store spill cliff, while
+  /// still aggressively inlining small and medium helpers.
+  int getInliningLastCallToStaticBonus() const override { return 450; }
+
+  /// IA-64 exposes zero vector registers to IR vectorizers.
+  int getInlinerVectorBonusPercent() const override { return 0; }
+
+  unsigned getInlineCallPenalty(const Function *F, const CallBase &Call,
+                                unsigned DefaultCallPenalty) const override;
 
   unsigned getNumberOfRegisters(unsigned ClassID) const override {
     // Do not expose IA-64 multimedia instructions as general vector registers

@@ -260,8 +260,8 @@ constexpr uint8_t GroupPackTemplates[] = {
     0x0C, // .mfi
     0x0E, // .mmf
     0x04, // .mlx
-    0x10, // .mib
     0x18, // .mmb
+    0x10, // .mib
     0x1C, // .mfb
     0x12, // .mbb
     0x16, // .bbb
@@ -1301,6 +1301,10 @@ void packStopGroupWindow(MachineBasicBlock &MBB,
           // Penalize branch templates before the final bundle of the group.
           if (TemplateB > 0 && CurPlaced != FullMask)
             BundlePenalty += 500;
+          // Break equal-cost ties against stranded 1-instruction non-stop
+          // bundles in favor of balanced or front-loaded packing.
+          if (Match.Count == 1 && CurPlaced != FullMask)
+            BundlePenalty += 40;
         }
 
         // Advance cycle dispersal state accurately.
@@ -1785,7 +1789,10 @@ int scoreCandidate(const BundleMatch &M, ArrayRef<PendingInst> Slice,
     Score += Limits.MMFAlwaysSplits ? 30 : 54;
     break;
   case 0x18: // .mmb
-    Score += (Limits.DynamicAToM && CurCycle.TemplateI >= 1) ? 58 : 48;
+    // On Itanium 2/9100/9300/Poulson (4M/2I or dynamic A->M), prefer `.mmb`
+    // over `.mib` whenever slot 1 holds an A-unit op or NOP, preserving scarce
+    // I-ports (Poulson A9/A10 MM-ALU ops still prefer `.mib` via section 5).
+    Score += Limits.DynamicAToM ? 58 : 48;
     break;
   case 0x10: // .mib
     Score += 52;
@@ -2222,7 +2229,9 @@ static bool runIA64BundlerPass(MachineFunction &MF) {
     SmallVector<PendingMeta, 8> PendingMetas;
     IA64MCChecker GroupChecker;
     bool AtGroupStart = true;
-    bool PrevWasFrameSetup = false;
+    bool SeenFrameSetupInMBB = false;
+    bool PendingHasFrameSetup = false;
+    unsigned StopsSinceLastFrameSetup = 0;
     DispersalState Cycle;
     unsigned BundleAddrParity = 0;
     MachineInstr *LastBundleHeader = nullptr;
@@ -2231,10 +2240,13 @@ static bool runIA64BundlerPass(MachineFunction &MF) {
       MachineInstr &MI = *It++;
 
       if (MI.getOpcode() == IA64::STOP) {
-        if (!Pending.empty())
+        if (!Pending.empty()) {
+          if (!Pending.back().StopAfter && PendingHasFrameSetup)
+            ++StopsSinceLastFrameSetup;
           Pending.back().StopAfter = true;
-        else
+        } else {
           forceStopOnLastBundle(LastBundleHeader, AtGroupStart, Cycle, Changed);
+        }
         GroupChecker.resetGroup();
         MI.eraseFromParent();
         Changed = true;
@@ -2248,6 +2260,8 @@ static bool runIA64BundlerPass(MachineFunction &MF) {
           emitPackedRun(MF, MBB, TII, TRI, Limits, Pending, PendingMetas,
                         AtGroupStart, Cycle, BundleAddrParity, LastBundleHeader,
                         NeedStopBeforeBarrier);
+          PendingHasFrameSetup = false;
+          StopsSinceLastFrameSetup = 0;
           Changed = true;
         } else if (NeedStopBeforeBarrier) {
           forceStopOnLastBundle(LastBundleHeader, AtGroupStart, Cycle, Changed);
@@ -2279,6 +2293,8 @@ static bool runIA64BundlerPass(MachineFunction &MF) {
           emitPackedRun(MF, MBB, TII, TRI, Limits, Pending, PendingMetas,
                         AtGroupStart, Cycle, BundleAddrParity, LastBundleHeader,
                         /*ForceEndStop=*/true);
+          PendingHasFrameSetup = false;
+          StopsSinceLastFrameSetup = 0;
           Changed = true;
         } else {
           forceStopOnLastBundle(LastBundleHeader, AtGroupStart, Cycle, Changed);
@@ -2290,17 +2306,32 @@ static bool runIA64BundlerPass(MachineFunction &MF) {
         continue;
       }
 
-      // Never mix prologue FrameSetup instructions with body instructions in
-      // the same 128-bit bundle so SCRA `.prologue` / `.body` boundaries align
-      // exactly to bundle boundaries without needing extra stop bits.
+      // Keep the first FrameSetup instruction of a block on a clean bundle
+      // boundary (preserving shrink-wrapped `.prologue` entry) and never mix
+      // prologue FrameSetup with control flow or FrameDestroy in one bundle.
+      // Trailing or interleaved non-control-flow body instructions may pack
+      // into free slots of FrameSetup bundles because IA64AsmPrinter records
+      // exact sub-instruction slot timestamps. Once a stop separates FrameSetup
+      // from a branch/call (no branch template has a mid-bundle stop) or >= 2
+      // stops separate FrameSetup from FrameDestroy, they can never land in the
+      // same bundle, so avoid splitting the later instruction group.
       const bool CurIsFrameSetup = MI.getFlag(MachineInstr::FrameSetup);
-      if (!Pending.empty() && PrevWasFrameSetup != CurIsFrameSetup) {
+      const bool CurIsFrameDestroy = MI.getFlag(MachineInstr::FrameDestroy);
+      const bool CurIsCtrl =
+          MI.isCall() || MI.isBranch() || MI.isReturn() || MI.isTerminator();
+      const bool FlushForFrameSetup =
+          PendingHasFrameSetup &&
+          ((CurIsCtrl && StopsSinceLastFrameSetup == 0) ||
+           (CurIsFrameDestroy && StopsSinceLastFrameSetup < 2));
+      if (!Pending.empty() &&
+          ((CurIsFrameSetup && !SeenFrameSetupInMBB) || FlushForFrameSetup)) {
         emitPackedRun(MF, MBB, TII, TRI, Limits, Pending, PendingMetas,
                       AtGroupStart, Cycle, BundleAddrParity, LastBundleHeader,
                       /*ForceEndStop=*/false);
+        PendingHasFrameSetup = false;
+        StopsSinceLastFrameSetup = 0;
         Changed = true;
       }
-      PrevWasFrameSetup = CurIsFrameSetup;
 
       // Verify architectural DV legality via IA64MCChecker (critical for
       // consecutive terminators where IA64StopBitPass cannot insert a
@@ -2317,10 +2348,13 @@ static bool runIA64BundlerPass(MachineFunction &MF) {
 
       if (PI.MustBeFirst || (TS & IA64::TSFlagsPlaceStopBefore) != 0 ||
           NeedsDVStopBefore) {
-        if (!Pending.empty())
+        if (!Pending.empty()) {
+          if (!Pending.back().StopAfter && PendingHasFrameSetup)
+            ++StopsSinceLastFrameSetup;
           Pending.back().StopAfter = true;
-        else
+        } else {
           forceStopOnLastBundle(LastBundleHeader, AtGroupStart, Cycle, Changed);
+        }
         GroupChecker.resetGroup();
       }
 
@@ -2372,6 +2406,13 @@ static bool runIA64BundlerPass(MachineFunction &MF) {
           GroupChecker.clearPredRelations();
       }
 
+      if (CurIsFrameSetup) {
+        PendingHasFrameSetup = true;
+        SeenFrameSetupInMBB = true;
+        StopsSinceLastFrameSetup = 0;
+      } else if (PendingHasFrameSetup && StopAfterCur) {
+        ++StopsSinceLastFrameSetup;
+      }
       Pending.push_back(PI);
     }
 

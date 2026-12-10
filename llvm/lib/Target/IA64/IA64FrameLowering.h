@@ -67,6 +67,10 @@ public:
       MachineFunction &MF, RegScavenger *RS = nullptr) const override;
 
   bool enableShrinkWrapping(const MachineFunction &MF) const override;
+  bool
+  enableWindowsCFIShrinkWrapping(const MachineFunction &MF) const override {
+    return enableShrinkWrapping(MF);
+  }
   bool canUseAsPrologue(const MachineBasicBlock &MBB) const override;
   bool canUseAsEpilogue(const MachineBasicBlock &MBB) const override;
 

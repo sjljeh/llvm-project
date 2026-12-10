@@ -2376,10 +2376,10 @@ IA64InstrInfo::analyzeLoopForPipelining(MachineBasicBlock *LoopBB) const {
           return nullptr;
       }
     }
-    if (++BodyInsts > 40)
+    if (++BodyInsts > 64)
       return nullptr;
   }
-  if (BodyInsts < 3)
+  if (BodyInsts < 2)
     return nullptr;
 
   // Find the matching PSEUDO_LOOP_SETUP_{REG,IMM} in Preheader with no

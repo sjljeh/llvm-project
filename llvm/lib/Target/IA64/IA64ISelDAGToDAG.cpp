@@ -740,19 +740,106 @@ bool IA64DAGToDAGISel::selectNonTemporalStore(StoreSDNode *ST) {
 
 bool IA64DAGToDAGISel::trySelectShrpPair(SDNode *N, SDValue Op0, SDValue Op1) {
   SDLoc DL(N);
+  auto matchRight = [](SDValue V, SDValue &Src, uint64_t &ShR) -> bool {
+    if (V.getOpcode() == ISD::SRL) {
+      auto *K = dyn_cast<ConstantSDNode>(V.getOperand(1));
+      if (!K)
+        return false;
+      uint64_t Sh = K->getZExtValue();
+      if (Sh < 1 || Sh > 63)
+        return false;
+      SDValue Inner = V.getOperand(0);
+      if (Inner.getOpcode() == ISD::AND) {
+        SDValue A = Inner.getOperand(0);
+        SDValue B = Inner.getOperand(1);
+        if (isa<ConstantSDNode>(A) && !isa<ConstantSDNode>(B))
+          std::swap(A, B);
+        if (auto *M = dyn_cast<ConstantSDNode>(B);
+            M && M->getZExtValue() == (~0ULL << Sh))
+          Inner = A;
+      }
+      Src = Inner;
+      ShR = Sh;
+      return true;
+    }
+    if (V.getOpcode() == ISD::AND) {
+      SDValue A = V.getOperand(0);
+      SDValue B = V.getOperand(1);
+      if (isa<ConstantSDNode>(A) && !isa<ConstantSDNode>(B))
+        std::swap(A, B);
+      auto *MaskCN = dyn_cast<ConstantSDNode>(B);
+      if (!MaskCN || (A.getOpcode() != ISD::SRL && A.getOpcode() != ISD::SRA))
+        return false;
+      auto *K = dyn_cast<ConstantSDNode>(A.getOperand(1));
+      if (!K)
+        return false;
+      uint64_t Sh = K->getZExtValue();
+      if (Sh < 1 || Sh > 63)
+        return false;
+      uint64_t LowMask = (1ULL << (64 - Sh)) - 1;
+      if (MaskCN->getZExtValue() != LowMask)
+        return false;
+      Src = A.getOperand(0);
+      ShR = Sh;
+      return true;
+    }
+    return false;
+  };
+
+  auto matchLeft = [](SDValue V, SDValue &Src, uint64_t &ShL) -> bool {
+    if (V.getOpcode() == ISD::SHL) {
+      auto *K = dyn_cast<ConstantSDNode>(V.getOperand(1));
+      if (!K)
+        return false;
+      uint64_t Sh = K->getZExtValue();
+      if (Sh < 1 || Sh > 63)
+        return false;
+      SDValue Inner = V.getOperand(0);
+      if (Inner.getOpcode() == ISD::AND) {
+        SDValue A = Inner.getOperand(0);
+        SDValue B = Inner.getOperand(1);
+        if (isa<ConstantSDNode>(A) && !isa<ConstantSDNode>(B))
+          std::swap(A, B);
+        uint64_t LowMask = (1ULL << (64 - Sh)) - 1;
+        if (auto *M = dyn_cast<ConstantSDNode>(B);
+            M && M->getZExtValue() == LowMask)
+          Inner = A;
+      }
+      Src = Inner;
+      ShL = Sh;
+      return true;
+    }
+    if (V.getOpcode() == ISD::AND) {
+      SDValue A = V.getOperand(0);
+      SDValue B = V.getOperand(1);
+      if (isa<ConstantSDNode>(A) && !isa<ConstantSDNode>(B))
+        std::swap(A, B);
+      auto *MaskCN = dyn_cast<ConstantSDNode>(B);
+      if (!MaskCN || A.getOpcode() != ISD::SHL)
+        return false;
+      auto *K = dyn_cast<ConstantSDNode>(A.getOperand(1));
+      if (!K)
+        return false;
+      uint64_t Sh = K->getZExtValue();
+      if (Sh < 1 || Sh > 63)
+        return false;
+      if (MaskCN->getZExtValue() != (~0ULL << Sh))
+        return false;
+      Src = A.getOperand(0);
+      ShL = Sh;
+      return true;
+    }
+    return false;
+  };
+
   auto matchPair = [&](SDValue A, SDValue B) -> bool {
-    if (A.getOpcode() != ISD::SRL || B.getOpcode() != ISD::SHL)
+    SDValue LoSrc, HiSrc;
+    uint64_t ShR = 0, ShL = 0;
+    if (!matchRight(A, LoSrc, ShR) || !matchLeft(B, HiSrc, ShL))
       return false;
-    auto *K1 = dyn_cast<ConstantSDNode>(A.getOperand(1));
-    auto *K2 = dyn_cast<ConstantSDNode>(B.getOperand(1));
-    if (!K1 || !K2)
-      return false;
-    uint64_t ShR = K1->getZExtValue();
-    uint64_t ShL = K2->getZExtValue();
-    if (ShR >= 1 && ShR <= 63 && ShR + ShL == 64) {
+    if (ShR + ShL == 64) {
       CurDAG->SelectNodeTo(N, IA64::SHRP, MVT::i64,
-                           {B.getOperand(0), A.getOperand(0),
-                            getI64Imm(ShR, DL), getP0()});
+                           {HiSrc, LoSrc, getI64Imm(ShR, DL), getP0()});
       return true;
     }
     return false;

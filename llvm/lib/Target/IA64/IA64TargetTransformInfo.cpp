@@ -22,11 +22,45 @@
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/MathExtras.h"
+#include <algorithm>
 #include <tuple>
 
 #define DEBUG_TYPE "ia64tti"
 
 using namespace llvm;
+
+unsigned IA64TTIImpl::getInlineCallPenalty(const Function *F,
+                                           const CallBase &Call,
+                                           unsigned DefaultCallPenalty) const {
+  if (!F)
+    return DefaultCallPenalty;
+
+  unsigned CallerInsts = F->getInstructionCount();
+
+  // When pricing a nested call inside a callee being analyzed for inlining
+  // into Caller F (F != Call.getCaller()), raise the penalty if Caller F is
+  // already large so we avoid merging multiple call-heavy functions past
+  // Itanium's 96-GR hardware RSE window while keeping small leaf helpers cheap.
+  if (F != Call.getCaller()) {
+    if (CallerInsts > 350)
+      return DefaultCallPenalty + 75;
+    if (CallerInsts > 200)
+      return DefaultCallPenalty + 40;
+    return DefaultCallPenalty;
+  }
+
+  // When pricing the candidate callsite itself (F == Call.getCaller()), IA-64's
+  // hardware RSE makes direct calls cheap; reduce call-elimination savings on
+  // already-large callers calling non-trivial callees.
+  if (CallerInsts > 250) {
+    if (const Function *Callee = Call.getCalledFunction();
+        Callee && !Callee->isDeclaration() &&
+        !Callee->hasFnAttribute(Attribute::AlwaysInline) &&
+        Callee->getInstructionCount() > 50)
+      return std::min(DefaultCallPenalty, 5U);
+  }
+  return DefaultCallPenalty;
+}
 
 bool IA64TTIImpl::isLSRCostLess(const TTI::LSRCost &C1,
                                 const TTI::LSRCost &C2) const {

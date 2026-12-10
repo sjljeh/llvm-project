@@ -28,6 +28,9 @@
 #include "IA64.h"
 #include "IA64InstrInfo.h"
 #include "IA64Subtarget.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/CodeGen/LivePhysRegs.h"
 #include "llvm/CodeGen/MFPropsModifier.h"
@@ -40,6 +43,7 @@
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/PassRegistry.h"
+#include "llvm/Support/MathExtras.h"
 #include <cstdint>
 
 #define DEBUG_TYPE "ia64-load-pair-opt"
@@ -664,16 +668,893 @@ static bool optimizeMBBLoadPairs(MachineBasicBlock &MBB,
   return Changed;
 }
 
+//===----------------------------------------------------------------------===//
+// Post-RA Struct-Walking Post-Increment Load/Store Chaining
+//===----------------------------------------------------------------------===//
+
+struct PostIncMemInfo {
+  bool IsLoad = false;
+  bool IsIntLoad = false;
+  unsigned PostIncOpc = 0;
+  MCRegister DataReg; // DstReg for loads, ValReg for stores.
+  MCRegister BaseReg;
+  MCRegister QPReg;
+  unsigned BaseOpIdx = 0;
+};
+
+static bool classifyPostIncMemOp(const MachineInstr &MI, PostIncMemInfo &Info) {
+  Info = PostIncMemInfo{};
+  switch (MI.getOpcode()) {
+  // Integer loads (Format M1 -> Format M3).
+  case IA64::LD1:
+    Info.IsLoad = true;
+    Info.IsIntLoad = true;
+    Info.PostIncOpc = IA64::LD1_IMM;
+    break;
+  case IA64::LD1_NT1:
+    Info.IsLoad = true;
+    Info.IsIntLoad = true;
+    Info.PostIncOpc = IA64::LD1_NT1_IMM;
+    break;
+  case IA64::LD1_NTA:
+    Info.IsLoad = true;
+    Info.IsIntLoad = true;
+    Info.PostIncOpc = IA64::LD1_NTA_IMM;
+    break;
+  case IA64::LD2:
+    Info.IsLoad = true;
+    Info.IsIntLoad = true;
+    Info.PostIncOpc = IA64::LD2_IMM;
+    break;
+  case IA64::LD2_NT1:
+    Info.IsLoad = true;
+    Info.IsIntLoad = true;
+    Info.PostIncOpc = IA64::LD2_NT1_IMM;
+    break;
+  case IA64::LD2_NTA:
+    Info.IsLoad = true;
+    Info.IsIntLoad = true;
+    Info.PostIncOpc = IA64::LD2_NTA_IMM;
+    break;
+  case IA64::LD4:
+    Info.IsLoad = true;
+    Info.IsIntLoad = true;
+    Info.PostIncOpc = IA64::LD4_IMM;
+    break;
+  case IA64::LD4_NT1:
+    Info.IsLoad = true;
+    Info.IsIntLoad = true;
+    Info.PostIncOpc = IA64::LD4_NT1_IMM;
+    break;
+  case IA64::LD4_NTA:
+    Info.IsLoad = true;
+    Info.IsIntLoad = true;
+    Info.PostIncOpc = IA64::LD4_NTA_IMM;
+    break;
+  case IA64::LD8:
+    Info.IsLoad = true;
+    Info.IsIntLoad = true;
+    Info.PostIncOpc = IA64::LD8_IMM;
+    break;
+  case IA64::LD8_NT1:
+    Info.IsLoad = true;
+    Info.IsIntLoad = true;
+    Info.PostIncOpc = IA64::LD8_NT1_IMM;
+    break;
+  case IA64::LD8_NTA:
+    Info.IsLoad = true;
+    Info.IsIntLoad = true;
+    Info.PostIncOpc = IA64::LD8_NTA_IMM;
+    break;
+
+  // Floating-point loads (Format M6 -> Format M8).
+  case IA64::LDFS:
+    Info.IsLoad = true;
+    Info.PostIncOpc = IA64::LDFS_IMM;
+    break;
+  case IA64::LDFS_NT1:
+    Info.IsLoad = true;
+    Info.PostIncOpc = IA64::LDFS_NT1_IMM;
+    break;
+  case IA64::LDFS_NTA:
+    Info.IsLoad = true;
+    Info.PostIncOpc = IA64::LDFS_NTA_IMM;
+    break;
+  case IA64::LDFD:
+    Info.IsLoad = true;
+    Info.PostIncOpc = IA64::LDFD_IMM;
+    break;
+  case IA64::LDFD_NT1:
+    Info.IsLoad = true;
+    Info.PostIncOpc = IA64::LDFD_NT1_IMM;
+    break;
+  case IA64::LDFD_NTA:
+    Info.IsLoad = true;
+    Info.PostIncOpc = IA64::LDFD_NTA_IMM;
+    break;
+  case IA64::LDF8:
+    Info.IsLoad = true;
+    Info.PostIncOpc = IA64::LDF8_IMM;
+    break;
+  case IA64::LDF8_NT1:
+    Info.IsLoad = true;
+    Info.PostIncOpc = IA64::LDF8_NT1_IMM;
+    break;
+  case IA64::LDF8_NTA:
+    Info.IsLoad = true;
+    Info.PostIncOpc = IA64::LDF8_NTA_IMM;
+    break;
+  case IA64::LDFE:
+    Info.IsLoad = true;
+    Info.PostIncOpc = IA64::LDFE_IMM;
+    break;
+  case IA64::LDFE_NT1:
+    Info.IsLoad = true;
+    Info.PostIncOpc = IA64::LDFE_NT1_IMM;
+    break;
+  case IA64::LDFE_NTA:
+    Info.IsLoad = true;
+    Info.PostIncOpc = IA64::LDFE_NTA_IMM;
+    break;
+
+  // Integer stores (Format M4 -> Format M5).
+  case IA64::ST1:
+    Info.PostIncOpc = IA64::ST1_IMM;
+    break;
+  case IA64::ST1_NTA:
+    Info.PostIncOpc = IA64::ST1_NTA_IMM;
+    break;
+  case IA64::ST2:
+    Info.PostIncOpc = IA64::ST2_IMM;
+    break;
+  case IA64::ST2_NTA:
+    Info.PostIncOpc = IA64::ST2_NTA_IMM;
+    break;
+  case IA64::ST4:
+    Info.PostIncOpc = IA64::ST4_IMM;
+    break;
+  case IA64::ST4_NTA:
+    Info.PostIncOpc = IA64::ST4_NTA_IMM;
+    break;
+  case IA64::ST8:
+    Info.PostIncOpc = IA64::ST8_IMM;
+    break;
+  case IA64::ST8_NTA:
+    Info.PostIncOpc = IA64::ST8_NTA_IMM;
+    break;
+
+  // Floating-point stores (Format M9 -> Format M10).
+  case IA64::STFS:
+    Info.PostIncOpc = IA64::STFS_IMM;
+    break;
+  case IA64::STFS_NTA:
+    Info.PostIncOpc = IA64::STFS_NTA_IMM;
+    break;
+  case IA64::STFD:
+    Info.PostIncOpc = IA64::STFD_IMM;
+    break;
+  case IA64::STFD_NTA:
+    Info.PostIncOpc = IA64::STFD_NTA_IMM;
+    break;
+  case IA64::STF8:
+    Info.PostIncOpc = IA64::STF8_IMM;
+    break;
+  case IA64::STF8_NTA:
+    Info.PostIncOpc = IA64::STF8_NTA_IMM;
+    break;
+  case IA64::STFE:
+    Info.PostIncOpc = IA64::STFE_IMM;
+    break;
+  case IA64::STFE_NTA:
+    Info.PostIncOpc = IA64::STFE_NTA_IMM;
+    break;
+
+  default:
+    return false;
+  }
+
+  if (MI.hasOrderedMemoryRef() || MI.hasUnmodeledSideEffects() ||
+      MI.getFlag(MachineInstr::FrameSetup) ||
+      MI.getFlag(MachineInstr::FrameDestroy) ||
+      MI.getNumOperands() != MI.getDesc().getNumOperands() ||
+      MI.memoperands_empty())
+    return false;
+
+  for (const MachineMemOperand *MMO : MI.memoperands()) {
+    if (!MMO || MMO->isVolatile() || MMO->isAtomic())
+      return false;
+  }
+
+  if (MI.getNumOperands() < 3 || !MI.getOperand(0).isReg() ||
+      !MI.getOperand(1).isReg() || !MI.getOperand(2).isReg())
+    return false;
+  if (!MI.getOperand(0).getReg().isPhysical() ||
+      !MI.getOperand(1).getReg().isPhysical() ||
+      !MI.getOperand(2).getReg().isPhysical())
+    return false;
+
+  if (Info.IsLoad) {
+    Info.DataReg = MI.getOperand(0).getReg().asMCReg();
+    Info.BaseReg = MI.getOperand(1).getReg().asMCReg();
+    Info.BaseOpIdx = 1;
+  } else {
+    Info.BaseReg = MI.getOperand(0).getReg().asMCReg();
+    Info.DataReg = MI.getOperand(1).getReg().asMCReg();
+    Info.BaseOpIdx = 0;
+  }
+  Info.QPReg = MI.getOperand(2).getReg().asMCReg();
+
+  if (MI.getOperand(Info.BaseOpIdx).isUndef())
+    return false;
+
+  return Info.QPReg == IA64::P0 && Info.BaseReg >= IA64::R1 &&
+         Info.BaseReg <= IA64::R127;
+}
+
+static bool isWritableWalkBase(MCRegister Reg, const MachineRegisterInfo &MRI) {
+  return Reg >= IA64::R2 && Reg <= IA64::R127 && Reg != IA64::R12 &&
+         Reg != IA64::R13 && !MRI.isReserved(Reg);
+}
+
+static bool isPostIncBarrier(const MachineInstr &MI) {
+  return MI.isCall() || MI.isBranch() || MI.isReturn() || MI.isTerminator() ||
+         MI.isInlineAsm() || MI.hasUnmodeledSideEffects() ||
+         MI.getDesc().isTrap() || MI.isPosition() ||
+         MI.getFlag(MachineInstr::FrameSetup) ||
+         MI.getFlag(MachineInstr::FrameDestroy);
+}
+
+static void buildPostIncMemOp(MachineBasicBlock &MBB, MachineInstr &OldMI,
+                              const PostIncMemInfo &Info, MCRegister WalkReg,
+                              int64_t Delta, bool WbIsDead,
+                              const IA64InstrInfo &TII) {
+  DebugLoc DL = OldMI.getDebugLoc();
+  uint32_t MIFlags = OldMI.getFlags();
+  if (Info.IsLoad) {
+    const MachineOperand &DstOp = OldMI.getOperand(0);
+    RegState DstState = RegState::Define | getDeadRegState(DstOp.isDead()) |
+                        getRenamableRegState(DstOp.isRenamable());
+    RegState WbState =
+        RegState::Define |
+        (Info.IsIntLoad ? RegState::EarlyClobber : RegState::NoFlags) |
+        getDeadRegState(WbIsDead);
+    auto NewMI = BuildMI(MBB, OldMI, DL, TII.get(Info.PostIncOpc))
+                     .addReg(Info.DataReg, DstState)
+                     .addReg(WalkReg, WbState)
+                     .addReg(WalkReg)
+                     .addImm(Delta)
+                     .addReg(IA64::P0)
+                     .setMIFlags(MIFlags);
+    NewMI.cloneMemRefs(OldMI);
+  } else {
+    const MachineOperand &ValOp = OldMI.getOperand(1);
+    bool KeepKill = ValOp.isKill() && (!ValOp.getReg().isPhysical() ||
+                                       ValOp.getReg().asMCReg() != WalkReg);
+    RegState ValState = getKillRegState(KeepKill) |
+                        getUndefRegState(ValOp.isUndef()) |
+                        getRenamableRegState(ValOp.isRenamable());
+    auto NewMI = BuildMI(MBB, OldMI, DL, TII.get(Info.PostIncOpc))
+                     .addReg(WalkReg,
+                             RegState::Define | getDeadRegState(WbIsDead))
+                     .addReg(WalkReg)
+                     .addReg(Info.DataReg, ValState)
+                     .addImm(Delta)
+                     .addReg(IA64::P0)
+                     .setMIFlags(MIFlags);
+    NewMI.cloneMemRefs(OldMI);
+  }
+}
+
+static bool tryChainFieldWalk(MachineBasicBlock &MBB,
+                              MachineBasicBlock::iterator RootIt,
+                              const PostIncMemInfo &M0, MCRegister WalkReg,
+                              MCRegister RootBase, int64_t StartOff,
+                              const IA64InstrInfo &TII,
+                              const TargetRegisterInfo *TRI) {
+  constexpr unsigned MaxBackWindow = 16;
+  constexpr unsigned MaxFwdWindow = 24;
+
+  struct DerivedEntry {
+    MachineInstr *AddMI = nullptr;
+    MCRegister Reg;
+    int64_t Offset = 0;
+    bool UsedOutside = false;
+    SmallVector<unsigned, 2> ChainIndices;
+  };
+
+  struct ChainStep {
+    MachineInstr *MI = nullptr;
+    PostIncMemInfo Info;
+    int64_t Offset = 0;
+    int DerivedIdx = -1; // -1 for root step M0.
+  };
+
+  SmallVector<DerivedEntry, 8> Entries;
+  DenseMap<MCRegister, unsigned> ActiveEntry;
+
+  // Scan backward from RootIt to pick up `adds rTk = off_k, RootBase` hoisted
+  // ahead of M0 whose destination rTk is not read or clobbered before M0.
+  SmallDenseSet<MCRegister, 16> TouchedBeforeM0;
+  for (const MachineOperand &MO : RootIt->operands()) {
+    if (MO.isReg() && MO.getReg().isPhysical())
+      TouchedBeforeM0.insert(MO.getReg().asMCReg());
+  }
+
+  unsigned BackSteps = 0;
+  for (auto BIt = RootIt; BIt != MBB.begin() && BackSteps < MaxBackWindow;) {
+    --BIt;
+    if (BIt->isDebugInstr() || BIt->isMetaInstruction())
+      continue;
+    ++BackSteps;
+    if (isPostIncBarrier(*BIt) || BIt->modifiesRegister(RootBase, TRI))
+      break;
+
+    MCRegister AddDst, AddSrc, AddQP;
+    int64_t AddImm = 0;
+    if (isAddsOffset(*BIt, AddDst, AddSrc, AddImm, AddQP) &&
+        AddQP == IA64::P0 && AddSrc == RootBase && AddDst != WalkReg &&
+        AddDst != RootBase && !TouchedBeforeM0.count(AddDst) &&
+        !ActiveEntry.count(AddDst)) {
+      unsigned Idx = Entries.size();
+      Entries.push_back({&*BIt, AddDst, AddImm, false, {}});
+      ActiveEntry[AddDst] = Idx;
+    }
+
+    for (const MachineOperand &MO : BIt->operands()) {
+      if (MO.isReg() && MO.getReg().isPhysical())
+        TouchedBeforeM0.insert(MO.getReg().asMCReg());
+    }
+  }
+
+  SmallVector<ChainStep, 8> Chain;
+  Chain.push_back({&*RootIt, M0, StartOff, -1});
+
+  bool RootBaseModified = false;
+  unsigned FwdSteps = 0;
+  for (auto Jt = std::next(RootIt); Jt != MBB.end() && FwdSteps < MaxFwdWindow;
+       ++Jt) {
+    if (Jt->isDebugInstr() || Jt->isMetaInstruction())
+      continue;
+    ++FwdSteps;
+    if (isPostIncBarrier(*Jt))
+      break;
+
+    MCRegister AddDst, AddSrc, AddQP;
+    int64_t AddImm = 0;
+    if (!RootBaseModified &&
+        isAddsOffset(*Jt, AddDst, AddSrc, AddImm, AddQP) &&
+        AddQP == IA64::P0 && AddSrc == RootBase && AddDst != WalkReg &&
+        AddDst != RootBase) {
+      unsigned Idx = Entries.size();
+      Entries.push_back({&*Jt, AddDst, AddImm, false, {}});
+      ActiveEntry[AddDst] = Idx;
+      continue;
+    }
+
+    PostIncMemInfo Acc;
+    auto Found = ActiveEntry.end();
+    if (classifyPostIncMemOp(*Jt, Acc))
+      Found = ActiveEntry.find(Acc.BaseReg);
+
+    if (Found != ActiveEntry.end()) {
+      DerivedEntry &E = Entries[Found->second];
+      int64_t Delta = E.Offset - Chain.back().Offset;
+      bool ValUsesBase = !Acc.IsLoad && Acc.DataReg == Acc.BaseReg;
+      bool PrevClobberedWalk =
+          Chain.back().Info.IsIntLoad && Chain.back().Info.DataReg == WalkReg;
+      if (!E.UsedOutside && !ValUsesBase && !PrevClobberedWalk &&
+          !Jt->readsRegister(WalkReg, TRI) && isInt<9>(Delta)) {
+        unsigned StepIdx = Chain.size();
+        Chain.push_back({&*Jt, Acc, E.Offset, static_cast<int>(Found->second)});
+        E.ChainIndices.push_back(StepIdx);
+
+        // Track reads/clobbers of other active derived registers by this step
+        // (e.g. storing another derived pointer as the value operand).
+        SmallVector<MCRegister, 4> ToErase;
+        for (const auto &KV : ActiveEntry) {
+          if (KV.first != Acc.BaseReg && Jt->readsRegister(KV.first, TRI))
+            Entries[KV.second].UsedOutside = true;
+          if (Jt->modifiesRegister(KV.first, TRI))
+            ToErase.push_back(KV.first);
+        }
+        for (MCRegister R : ToErase)
+          ActiveEntry.erase(R);
+
+        if (Jt->modifiesRegister(RootBase, TRI))
+          RootBaseModified = true;
+        if (Jt->modifiesRegister(WalkReg, TRI))
+          break; // WalkReg overwritten: valid only as final step of chain.
+        continue;
+      }
+    }
+
+    if (Jt->readsRegister(WalkReg, TRI) || Jt->modifiesRegister(WalkReg, TRI))
+      break;
+    if (Jt->modifiesRegister(RootBase, TRI))
+      RootBaseModified = true;
+
+    SmallVector<MCRegister, 4> ToErase;
+    for (const auto &KV : ActiveEntry) {
+      if (Jt->readsRegister(KV.first, TRI))
+        Entries[KV.second].UsedOutside = true;
+      if (Jt->modifiesRegister(KV.first, TRI))
+        ToErase.push_back(KV.first);
+    }
+    for (MCRegister R : ToErase)
+      ActiveEntry.erase(R);
+  }
+
+  if (Chain.size() < 2)
+    return false;
+
+  // Validate longest valid prefix Chain[0..Len-1] (Len >= 2).
+  unsigned ValidLen = 0;
+  SmallPtrSet<MachineInstr *, 8> ValidAdds;
+  for (unsigned Len = Chain.size(); Len >= 2; --Len) {
+    SmallVector<unsigned, 8> UsedEntryIds;
+    SmallPtrSet<MachineInstr *, 8> CandidateAdds;
+    DenseMap<const MachineInstr *, unsigned> ChainStepByMI;
+    for (unsigned I = 0; I < Len; ++I) {
+      ChainStepByMI[Chain[I].MI] = I;
+      if (Chain[I].DerivedIdx >= 0) {
+        unsigned EIdx = static_cast<unsigned>(Chain[I].DerivedIdx);
+        if (CandidateAdds.insert(Entries[EIdx].AddMI).second)
+          UsedEntryIds.push_back(EIdx);
+      }
+    }
+    if (UsedEntryIds.empty())
+      continue;
+
+    bool OK = true;
+    // Check intermediate deltas and @earlyclobber legality.
+    for (unsigned I = 0; I + 1 < Len; ++I) {
+      int64_t Delta = Chain[I + 1].Offset - Chain[I].Offset;
+      if (!isInt<9>(Delta)) {
+        OK = false;
+        break;
+      }
+      if (Delta != 0 && Chain[I].Info.IsIntLoad &&
+          Chain[I].Info.DataReg == WalkReg) {
+        OK = false;
+        break;
+      }
+    }
+    if (!OK)
+      continue;
+
+    // Verify WalkReg is not read by any surviving instruction in
+    // (M0, Chain[Len-1]] and is not modified before Chain[Len-1].
+    MachineInstr *LastMI = Chain[Len - 1].MI;
+    for (auto It = std::next(RootIt); &*It != LastMI; ++It) {
+      if (It->isDebugInstr() || It->isMetaInstruction())
+        continue;
+      if (CandidateAdds.count(&*It))
+        continue;
+      if (It->readsRegister(WalkReg, TRI) ||
+          It->modifiesRegister(WalkReg, TRI)) {
+        OK = false;
+        break;
+      }
+    }
+    if (!OK)
+      continue;
+
+    // WalkReg must be dead after LastMI (unless LastMI is an integer load
+    // defining WalkReg, in which case LastMI consumes the walking address and
+    // writes the loaded result into WalkReg).
+    bool LastOverwritesWalk =
+        Chain[Len - 1].Info.IsIntLoad && Chain[Len - 1].Info.DataReg == WalkReg;
+    if (!LastOverwritesWalk && isRegLiveAfter(MBB, *LastMI, WalkReg, TRI))
+      continue;
+
+    // Verify every candidate AddMI's destination register is used ONLY by
+    // Chain[1..Len-1] (as base operand) and is dead after its last use.
+    for (unsigned EIdx : UsedEntryIds) {
+      const DerivedEntry &E = Entries[EIdx];
+      if (E.UsedOutside) {
+        OK = false;
+        break;
+      }
+      MachineInstr *LastUseMI = nullptr;
+      bool LastUseOverwrites = false;
+      for (unsigned StepIdx : E.ChainIndices) {
+        if (StepIdx < Len) {
+          LastUseMI = Chain[StepIdx].MI;
+          LastUseOverwrites =
+              Chain[StepIdx].Info.IsIntLoad &&
+              Chain[StepIdx].Info.DataReg == E.Reg;
+        }
+      }
+      if (!LastUseMI) {
+        OK = false;
+        break;
+      }
+      for (auto It = std::next(E.AddMI->getIterator()); &*It != LastUseMI;
+           ++It) {
+        if (It->isDebugInstr() || It->isMetaInstruction())
+          continue;
+        if (It->modifiesRegister(E.Reg, TRI)) {
+          OK = false;
+          break;
+        }
+        if (It->readsRegister(E.Reg, TRI)) {
+          auto SIt = ChainStepByMI.find(&*It);
+          if (SIt == ChainStepByMI.end() ||
+              Chain[SIt->second].DerivedIdx != static_cast<int>(EIdx)) {
+            OK = false;
+            break;
+          }
+        }
+      }
+      if (!OK)
+        break;
+      if (!LastUseOverwrites && isRegLiveAfter(MBB, *LastUseMI, E.Reg, TRI)) {
+        OK = false;
+        break;
+      }
+    }
+    if (!OK)
+      continue;
+
+    ValidLen = Len;
+    ValidAdds = std::move(CandidateAdds);
+    break;
+  }
+
+  if (ValidLen < 2)
+    return false;
+
+  // Preserve 2-wide M-port ILP on Itanium 2 / Poulson (2 load ports, 2 store
+  // ports):
+  //  - For ValidLen == 2, chaining two independent accesses onto one walking
+  //    register serializes them behind an artificial RAW stop bit. Only fold
+  //    ValidLen == 2 when Delta == 0 (no pointer mutation) or when a RAW
+  //    dependence on Chain[0]'s loaded value already separates Chain[0] and
+  //    Chain[1].
+  //  - For ValidLen >= 3, use Dual-Lane Stride-2 chaining:
+  //      Lane 0 (even indices 0, 2, 4, ...) walks WalkReg.
+  //      Lane 1 (odd  indices 1, 3, 5, ...) keeps Chain[1]'s `adds` alive as
+  //      WalkReg1 and walks WalkReg1 across 1 -> 3 -> 5 -> ...
+  //    This eliminates (ValidLen - 2) `adds` instructions while sustaining
+  //    2 parallel post-increment memory operations per cycle.
+  if (ValidLen == 2) {
+    int64_t Delta = Chain[1].Offset - Chain[0].Offset;
+    if (Delta != 0) {
+      bool AlreadySerialized = false;
+      if (Chain[0].Info.IsLoad) {
+        MCRegister LoadedReg = Chain[0].Info.DataReg;
+        for (auto It = std::next(Chain[0].MI->getIterator());; ++It) {
+          if (!It->isDebugInstr() && !It->isMetaInstruction()) {
+            if (It->readsRegister(LoadedReg, TRI)) {
+              AlreadySerialized = true;
+              break;
+            }
+            if (&*It != Chain[1].MI && It->modifiesRegister(LoadedReg, TRI))
+              break;
+          }
+          if (&*It == Chain[1].MI)
+            break;
+        }
+      }
+      if (!AlreadySerialized)
+        return false;
+    }
+
+    MachineInstr *Old0 = Chain[0].MI;
+    MachineInstr *Old1 = Chain[1].MI;
+    if (Delta != 0) {
+      buildPostIncMemOp(MBB, *Old0, Chain[0].Info, WalkReg, Delta,
+                        /*WbIsDead=*/false, TII);
+      Old0->eraseFromParent();
+    } else {
+      for (MachineOperand &MO : Old0->operands()) {
+        if (MO.isReg() && MO.isUse() && MO.isKill() &&
+            MO.getReg().isPhysical() &&
+            TRI->regsOverlap(MO.getReg().asMCReg(), WalkReg))
+          MO.setIsKill(false);
+      }
+    }
+    MachineOperand &BaseOp = Old1->getOperand(Chain[1].Info.BaseOpIdx);
+    BaseOp.setReg(WalkReg);
+    for (MachineOperand &MO : Old1->operands()) {
+      if (MO.isReg() && MO.isUse() && MO.isKill() &&
+          MO.getReg().isPhysical() &&
+          TRI->regsOverlap(MO.getReg().asMCReg(), WalkReg))
+        MO.setIsKill(false);
+    }
+    for (MachineInstr *AddMI : ValidAdds)
+      AddMI->eraseFromParent();
+    return true;
+  }
+
+  // Dual-Lane Stride-2 Chaining for ValidLen >= 3.
+  int OddEntryIdx = Chain[1].DerivedIdx;
+  if (OddEntryIdx < 0)
+    return false;
+  const DerivedEntry &OddEntry = Entries[static_cast<unsigned>(OddEntryIdx)];
+  MachineInstr *KeepAddMI = OddEntry.AddMI;
+  MCRegister WalkReg1 = OddEntry.Reg;
+
+  // Build even (Lane 0) and odd (Lane 1) step index lists.
+  SmallVector<unsigned, 8> Lane0, Lane1;
+  for (unsigned I = 0; I < ValidLen; ++I) {
+    if ((I & 1) == 0)
+      Lane0.push_back(I);
+    else
+      Lane1.push_back(I);
+  }
+
+  // Validate Lane 0 deltas and @earlyclobber legality.
+  for (unsigned K = 0; K + 1 < Lane0.size(); ++K) {
+    unsigned Cur = Lane0[K], Nxt = Lane0[K + 1];
+    int64_t Delta = Chain[Nxt].Offset - Chain[Cur].Offset;
+    if (!isInt<9>(Delta))
+      return false;
+    if (Delta != 0 && Chain[Cur].Info.IsIntLoad &&
+        Chain[Cur].Info.DataReg == WalkReg)
+      return false;
+  }
+  // If Chain[LastEven] overwrites WalkReg, that's valid; otherwise WalkReg is
+  // already known dead after Chain[ValidLen-1] and unread after Chain[0].
+
+  // If WalkReg == RootBase, KeepAddMI reads RootBase and must execute before
+  // Chain[0] mutates WalkReg. Check if KeepAddMI is already before Chain[0],
+  // or can be safely hoisted immediately before Chain[0].
+  bool NeedHoistKeepAdd = false;
+  if (WalkReg == RootBase) {
+    bool KeepBeforeM0 = false;
+    for (auto It = MBB.begin(); &*It != Chain[0].MI; ++It) {
+      if (&*It == KeepAddMI) {
+        KeepBeforeM0 = true;
+        break;
+      }
+    }
+    if (!KeepBeforeM0) {
+      // Check [Chain[0].MI, KeepAddMI): WalkReg1 must not be read/modified and
+      // RootBase must not be modified (except by Chain[0] itself, which hasn't
+      // been rewritten yet).
+      for (auto It = Chain[0].MI->getIterator(); &*It != KeepAddMI; ++It) {
+        if (It->isDebugInstr() || It->isMetaInstruction())
+          continue;
+        if (It->readsRegister(WalkReg1, TRI) ||
+            It->modifiesRegister(WalkReg1, TRI))
+          return false;
+        if (&*It != Chain[0].MI && It->modifiesRegister(RootBase, TRI))
+          return false;
+      }
+      NeedHoistKeepAdd = true;
+    }
+  }
+
+  // Check which derived adds will actually be erased (all ValidAdds except
+  // KeepAddMI). If no `adds` would be eliminated, skip.
+  SmallPtrSet<MachineInstr *, 8> AddsToErase;
+  for (MachineInstr *AddMI : ValidAdds) {
+    if (AddMI != KeepAddMI)
+      AddsToErase.insert(AddMI);
+  }
+  if (AddsToErase.empty())
+    return false;
+
+  // Validate Lane 1 if it has >= 2 steps (WalkReg1 becomes a walking pointer).
+  if (Lane1.size() >= 2) {
+    if (!isWritableWalkBase(WalkReg1, MBB.getParent()->getRegInfo()) ||
+        WalkReg1 == WalkReg)
+      return false;
+    for (unsigned K = 0; K + 1 < Lane1.size(); ++K) {
+      unsigned Cur = Lane1[K], Nxt = Lane1[K + 1];
+      int64_t Delta = Chain[Nxt].Offset - Chain[Cur].Offset;
+      if (!isInt<9>(Delta))
+        return false;
+      if (Delta != 0 && Chain[Cur].Info.IsIntLoad &&
+          Chain[Cur].Info.DataReg == WalkReg1)
+        return false;
+    }
+    MachineInstr *LastOddMI = Chain[Lane1.back()].MI;
+    SmallPtrSet<const MachineInstr *, 8> Lane1MIs;
+    for (unsigned Idx : Lane1)
+      Lane1MIs.insert(Chain[Idx].MI);
+    // Ensure WalkReg1 is not touched by any surviving instruction in
+    // (KeepAddMI, LastOddMI) outside Lane1 and AddsToErase.
+    auto StartIt = NeedHoistKeepAdd ? Chain[0].MI->getIterator()
+                                    : std::next(KeepAddMI->getIterator());
+    for (auto It = StartIt; &*It != LastOddMI; ++It) {
+      if (It->isDebugInstr() || It->isMetaInstruction())
+        continue;
+      if (&*It == KeepAddMI || AddsToErase.count(&*It) || Lane1MIs.count(&*It))
+        continue;
+      if (It->readsRegister(WalkReg1, TRI) ||
+          It->modifiesRegister(WalkReg1, TRI))
+        return false;
+    }
+    bool LastOddOverwrites =
+        Chain[Lane1.back()].Info.IsIntLoad &&
+        Chain[Lane1.back()].Info.DataReg == WalkReg1;
+    if (!LastOddOverwrites && isRegLiveAfter(MBB, *LastOddMI, WalkReg1, TRI))
+      return false;
+  }
+
+  // Ensure no Lane 0 step shares OddEntryIdx if Lane 1 mutates WalkReg1.
+  if (Lane1.size() >= 2) {
+    for (unsigned Idx : Lane0) {
+      if (Chain[Idx].DerivedIdx == OddEntryIdx)
+        return false;
+    }
+  }
+
+  // All checks passed: hoist KeepAddMI if needed, rewrite Lane 0 on WalkReg
+  // and Lane 1 on WalkReg1, and erase eliminated derived `adds`.
+  if (NeedHoistKeepAdd) {
+    for (MachineOperand &MO : KeepAddMI->operands()) {
+      if (MO.isReg() && MO.isUse() && MO.isKill() &&
+          MO.getReg().isPhysical() &&
+          TRI->regsOverlap(MO.getReg().asMCReg(), RootBase))
+        MO.setIsKill(false);
+    }
+    MBB.splice(Chain[0].MI->getIterator(), &MBB, KeepAddMI->getIterator());
+  }
+
+  auto RewriteLane = [&](ArrayRef<unsigned> Lane, MCRegister LaneWalkReg) {
+    for (unsigned K = 0; K < Lane.size(); ++K) {
+      unsigned Idx = Lane[K];
+      MachineInstr *OldMI = Chain[Idx].MI;
+      int64_t Delta =
+          (K + 1 < Lane.size())
+              ? (Chain[Lane[K + 1]].Offset - Chain[Idx].Offset)
+              : 0;
+      if (Delta != 0) {
+        buildPostIncMemOp(MBB, *OldMI, Chain[Idx].Info, LaneWalkReg, Delta,
+                          /*WbIsDead=*/false, TII);
+        OldMI->eraseFromParent();
+      } else {
+        MachineOperand &BaseOp = OldMI->getOperand(Chain[Idx].Info.BaseOpIdx);
+        BaseOp.setReg(LaneWalkReg);
+        for (MachineOperand &MO : OldMI->operands()) {
+          if (MO.isReg() && MO.isUse() && MO.isKill() &&
+              MO.getReg().isPhysical() &&
+              TRI->regsOverlap(MO.getReg().asMCReg(), LaneWalkReg))
+            MO.setIsKill(false);
+        }
+      }
+    }
+  };
+
+  RewriteLane(Lane0, WalkReg);
+  if (Lane1.size() >= 2)
+    RewriteLane(Lane1, WalkReg1);
+
+  for (MachineInstr *AddMI : AddsToErase)
+    AddMI->eraseFromParent();
+
+  return true;
+}
+
+static bool optimizeMBBPostInc(MachineBasicBlock &MBB,
+                               const IA64InstrInfo &TII,
+                               const TargetRegisterInfo *TRI,
+                               const MachineRegisterInfo &MRI) {
+  constexpr unsigned MaxPtrAdvWindow = 16;
+  bool Changed = false;
+  bool LocalChanged = true;
+
+  while (LocalChanged) {
+    LocalChanged = false;
+
+    for (auto It = MBB.begin(); It != MBB.end(); ++It) {
+      if (It->isDebugInstr() || It->isMetaInstruction())
+        continue;
+
+      PostIncMemInfo M0;
+      if (!classifyPostIncMemOp(*It, M0))
+        continue;
+
+      MCRegister WalkReg = M0.BaseReg;
+      if (!isWritableWalkBase(WalkReg, MRI))
+        continue;
+      if (M0.IsIntLoad && M0.DataReg == WalkReg)
+        continue;
+
+      // Pattern 1a: Dead-base struct walk starting at offset 0 on WalkReg.
+      if (tryChainFieldWalk(MBB, It, M0, WalkReg, WalkReg, /*StartOff=*/0, TII,
+                            TRI)) {
+        Changed = true;
+        LocalChanged = true;
+        break;
+      }
+
+      // Pattern 1b: Non-zero-offset struct walk where WalkReg was derived from
+      // `adds WalkReg = off0, RootBase` (allows chaining even when RootBase is
+      // r12 SP or a live parameter register without ever mutating RootBase).
+      {
+        SmallDenseSet<MCRegister, 16> ModBetween;
+        unsigned BackSteps = 0;
+        MCRegister RootBase;
+        int64_t StartOff = 0;
+        for (auto BIt = It; BIt != MBB.begin() && BackSteps < 16;) {
+          --BIt;
+          if (BIt->isDebugInstr() || BIt->isMetaInstruction())
+            continue;
+          ++BackSteps;
+          if (isPostIncBarrier(*BIt))
+            break;
+          MCRegister AddDst, AddSrc, AddQP;
+          int64_t AddImm = 0;
+          if (isAddsOffset(*BIt, AddDst, AddSrc, AddImm, AddQP) &&
+              AddDst == WalkReg) {
+            if (AddQP == IA64::P0 && AddSrc != IA64::R0 &&
+                AddSrc != WalkReg && !ModBetween.count(AddSrc)) {
+              RootBase = AddSrc;
+              StartOff = AddImm;
+            }
+            break;
+          }
+          if (BIt->modifiesRegister(WalkReg, TRI))
+            break;
+          for (const MachineOperand &MO : BIt->operands()) {
+            if (MO.isReg() && MO.isDef() && MO.getReg().isPhysical())
+              ModBetween.insert(MO.getReg().asMCReg());
+          }
+        }
+        if (RootBase.isValid() &&
+            tryChainFieldWalk(MBB, It, M0, WalkReg, RootBase, StartOff, TII,
+                              TRI)) {
+          Changed = true;
+          LocalChanged = true;
+          break;
+        }
+      }
+
+      // Pattern 2: Explicit pointer advance:
+      //   ld/st [rB] ; ... ; adds rB = simm9, rB -> ld/st [rB], simm9
+      unsigned Steps = 0;
+      for (auto Jt = std::next(It);
+           Jt != MBB.end() && Steps < MaxPtrAdvWindow; ++Jt) {
+        if (Jt->isDebugInstr() || Jt->isMetaInstruction())
+          continue;
+        ++Steps;
+        if (isPostIncBarrier(*Jt))
+          break;
+
+        MCRegister AddDst, AddSrc, AddQP;
+        int64_t AddImm = 0;
+        if (isAddsOffset(*Jt, AddDst, AddSrc, AddImm, AddQP) &&
+            AddQP == IA64::P0 && AddDst == WalkReg && AddSrc == WalkReg &&
+            AddImm != 0 && isInt<9>(AddImm)) {
+          bool WbIsDead = Jt->getOperand(0).isDead();
+          buildPostIncMemOp(MBB, *It, M0, WalkReg, AddImm, WbIsDead, TII);
+          Jt->eraseFromParent();
+          It->eraseFromParent();
+          Changed = true;
+          LocalChanged = true;
+          break;
+        }
+
+        if (Jt->readsRegister(WalkReg, TRI) ||
+            Jt->modifiesRegister(WalkReg, TRI))
+          break;
+      }
+
+      if (LocalChanged)
+        break;
+    }
+  }
+
+  return Changed;
+}
+
 static bool runIA64LoadPairOpt(MachineFunction &MF) {
   if (!MF.getRegInfo().tracksLiveness())
     return false;
   const IA64Subtarget &STI = MF.getSubtarget<IA64Subtarget>();
   const IA64InstrInfo &TII = *STI.getInstrInfo();
   const TargetRegisterInfo *TRI = STI.getRegisterInfo();
+  const MachineRegisterInfo &MRI = MF.getRegInfo();
 
   bool Changed = false;
-  for (MachineBasicBlock &MBB : MF)
+  for (MachineBasicBlock &MBB : MF) {
     Changed |= optimizeMBBLoadPairs(MBB, TII, TRI);
+    Changed |= optimizeMBBPostInc(MBB, TII, TRI, MRI);
+  }
   return Changed;
 }
 

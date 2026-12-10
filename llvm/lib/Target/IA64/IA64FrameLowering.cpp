@@ -258,12 +258,32 @@ bool IA64FrameLowering::enableShrinkWrapping(const MachineFunction &MF) const {
   const IA64MachineFunctionInfo *IA64MFI =
       MF.getInfo<IA64MachineFunctionInfo>();
   if (F.hasFnAttribute(Attribute::Naked) || F.isVarArg() ||
-      F.hasPersonalityFn() || MF.hasEHFunclets() || STI.isTargetWindows() ||
-      MF.usesWindowsUnwindInfo() || MFI.hasVarSizedObjects() ||
-      MFI.isFrameAddressTaken() || MFI.isReturnAddressTaken() ||
+      F.hasPersonalityFn() || MF.hasEHFunclets() ||
+      MFI.hasVarSizedObjects() || MFI.isFrameAddressTaken() ||
+      MFI.isReturnAddressTaken() || MFI.hasStackProtectorIndex() ||
       STI.getRegisterInfo()->hasStackRealignment(MF) ||
       IA64MFI->getForceAlloc() || IA64MFI->getHasVarArgsSpill())
     return false;
+
+  // On Windows IA-64, disallow shrink-wrapping whenever static stack probing
+  // (`__chkstk`, which clobbers r26..r30, p6, b7) could be emitted in the
+  // prologue. Include 1 KB headroom above the pre-PEI stack estimate to cover
+  // maximum CSR spills, scavenging slots, scratch area, and alignment padding.
+  if (STI.isTargetWindows() && !F.hasFnAttribute("no-stack-arg-probe")) {
+    unsigned ProbeSize = IA64MFI->getWinStackProbeSize();
+    if (F.hasFnAttribute("stack-probe-size")) {
+      unsigned AttrSize = 0;
+      if (!F.getFnAttribute("stack-probe-size")
+               .getValueAsString()
+               .getAsInteger(0, AttrSize))
+        ProbeSize = AttrSize;
+    }
+    if (ProbeSize > 0) {
+      uint64_t EstSize = MFI.estimateStackSize(MF) + 1024;
+      if (EstSize >= ProbeSize)
+        return false;
+    }
+  }
   return true;
 }
 
