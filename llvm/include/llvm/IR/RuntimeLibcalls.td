@@ -75,6 +75,7 @@ def IsLongDoubleX87 : LibcallPredicate<[{LongDoubleFormat == LongDoubleFormat::X
 def IsLongDoubleF128 : LibcallPredicate<[{LongDoubleFormat == LongDoubleFormat::IEEEquad}]>;
 def IsLongDoublePPCF128 : LibcallPredicate<[{LongDoubleFormat == LongDoubleFormat::PPCDoubleDouble}]>;
 
+def IsAlpha : LibcallPredicate<[{TT.isAlpha()}]>;
 def IsAMDGPU : LibcallPredicate<[{TT.isAMDGPU()}]>;
 def IsARM : LibcallPredicate<[{TT.isARM()}]>;
 def IsThumb : LibcallPredicate<[{TT.isThumb()}]>;
@@ -3927,6 +3928,43 @@ def WindowsARM64ECSystemLibrary
                             "libc", "unwind"]>;
 
 //===----------------------------------------------------------------------===//
+// Alpha Runtime Libcalls
+//===----------------------------------------------------------------------===//
+
+def isAlpha : RuntimeLibcallAvailability<(all_of IsAlpha)>;
+def isAlphaWindowsMSVC
+    : RuntimeLibcallAvailability<(all_of IsAlpha, IsWindowsMSVCEnv)>;
+
+// Windows Alpha CRT integer division/remainder helpers (standard C calling
+// convention: arguments in $16/$17, result in $0).
+defset list<RuntimeLibcallImpl> AlphaWindowsDivRemLibcalls = {
+  def _OtsDivide32 : RuntimeLibcallImpl<SDIV_I32>;
+  def _OtsDivide32Unsigned : RuntimeLibcallImpl<UDIV_I32>;
+  def _OtsDivide64 : RuntimeLibcallImpl<SDIV_I64>;
+  def _OtsDivide64Unsigned : RuntimeLibcallImpl<UDIV_I64>;
+  def _OtsRemainder32 : RuntimeLibcallImpl<SREM_I32>;
+  def _OtsRemainder32Unsigned : RuntimeLibcallImpl<UREM_I32>;
+  def _OtsRemainder64 : RuntimeLibcallImpl<SREM_I64>;
+  def _OtsRemainder64Unsigned : RuntimeLibcallImpl<UREM_I64>;
+}
+
+defvar AlphaWindowsDivRemOverrides = [
+  __divsi3, __udivsi3, __divdi3, __udivdi3,
+  __modsi3, __umodsi3, __moddi3, __umoddi3
+];
+
+def AlphaWindowsCompilerRt : LibcallLibrary<"compiler-rt",
+  (add AlphaWindowsDivRemLibcalls), isAlphaWindowsMSVC>;
+
+def AlphaSystemLibrary
+    : SystemRuntimeLibrary<isAlpha,
+                           ["compiler-rt", "libatomic", "llvm-client-runtime",
+                            "libm", "libc", "unwind"]>;
+
+def : LibraryExclusion<"compiler-rt", isAlphaWindowsMSVC,
+                       AlphaWindowsDivRemOverrides>;
+
+//===----------------------------------------------------------------------===//
 // AMDGPU Runtime Libcalls
 //===----------------------------------------------------------------------===//
 
@@ -4598,6 +4636,42 @@ def isMips16HardFloat
 
 def Mips16CompilerRt : LibcallLibrary<"compiler-rt",
   (add Mips16HardFloatLibcalls), isMips16HardFloat>;
+
+//===----------------------------------------------------------------------===//
+// MIPS Windows MSVC Runtime Libcalls
+//===----------------------------------------------------------------------===//
+
+def isMIPS32WindowsMSVC
+    : RuntimeLibcallAvailability<(all_of IsMIPS32, IsWindowsMSVCEnv)>;
+
+// Windows MSVC MIPS CRT 64-bit integer division/remainder and 64-bit integer
+// <-> IEEE floating-point conversion helpers.
+defset list<RuntimeLibcallImpl> MipsWindowsMSVC64Libcalls = {
+  def __ll_div : RuntimeLibcallImpl<SDIV_I64>;
+  def __ll_rem : RuntimeLibcallImpl<SREM_I64>;
+  def __ull_div : RuntimeLibcallImpl<UDIV_I64>;
+  def __ull_rem : RuntimeLibcallImpl<UREM_I64>;
+  def __ll_to_d : RuntimeLibcallImpl<SINTTOFP_I64_F64>;
+  def __ull_to_d : RuntimeLibcallImpl<UINTTOFP_I64_F64>;
+  def __ll_to_f : RuntimeLibcallImpl<SINTTOFP_I64_F32>;
+  def __ull_to_f : RuntimeLibcallImpl<UINTTOFP_I64_F32>;
+  def __d_to_ll : RuntimeLibcallImpl<FPTOSINT_F64_I64>;
+  def __d_to_ull : RuntimeLibcallImpl<FPTOUINT_F64_I64>;
+  def __f_to_ll : RuntimeLibcallImpl<FPTOSINT_F32_I64>;
+  def __f_to_ull : RuntimeLibcallImpl<FPTOUINT_F32_I64>;
+}
+
+defvar MipsWindowsMSVC64Overrides = [
+  __divdi3, __moddi3, __udivdi3, __umoddi3,
+  __floatdidf, __floatundidf, __floatdisf, __floatundisf,
+  __fixdfdi, __fixunsdfdi, __fixsfdi, __fixunssfdi
+];
+
+def MipsWindowsMSVCCompilerRt : LibcallLibrary<"compiler-rt",
+  (add MipsWindowsMSVC64Libcalls), isMIPS32WindowsMSVC>;
+
+def : LibraryExclusion<"compiler-rt", isMIPS32WindowsMSVC,
+                       MipsWindowsMSVC64Overrides>;
 
 //===----------------------------------------------------------------------===//
 // MSP430 Runtime Libcalls

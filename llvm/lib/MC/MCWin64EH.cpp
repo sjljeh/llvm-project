@@ -8,6 +8,7 @@
 
 #include "llvm/MC/MCWin64EH.h"
 #include "llvm/ADT/Twine.h"
+#include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCAssembler.h"
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCExpr.h"
@@ -1471,7 +1472,8 @@ static const MCExpr *createRISCAbsoluteRef(MCContext &Context,
 }
 
 static void emitRISCRuntimeFunction(MCStreamer &Streamer,
-                                    const WinEH::FrameInfo *Info) {
+                                    const WinEH::FrameInfo *Info,
+                                    bool Is64Bit) {
   if (!Info->Begin || !Info->End)
     return;
   MCContext &Context = Streamer.getContext();
@@ -1486,12 +1488,16 @@ static void emitRISCRuntimeFunction(MCStreamer &Streamer,
   if (HandlerData)
     HandlerDataRef = createRISCAbsoluteRef(Context, HandlerData);
 
-  Streamer.emitValueToAlignment(Align(4));
-  Streamer.emitValue(createRISCAbsoluteRef(Context, Info->Begin), 4);
-  Streamer.emitValue(createRISCAbsoluteRef(Context, Info->End), 4);
-  Streamer.emitValue(ExceptionHandler, 4);
-  Streamer.emitValue(HandlerDataRef, 4);
-  Streamer.emitValue(createRISCAbsoluteRef(Context, PrologEnd), 4);
+  unsigned PtrSize = Is64Bit ? 8 : 4;
+
+  // Alpha64 uses 40-byte IMAGE_ALPHA64_RUNTIME_FUNCTION_ENTRY records (5x
+  // 8-byte REFQUAD fields); Alpha32, MIPS, and PowerPC use 20-byte records.
+  Streamer.emitValueToAlignment(Align(PtrSize));
+  Streamer.emitValue(createRISCAbsoluteRef(Context, Info->Begin), PtrSize);
+  Streamer.emitValue(createRISCAbsoluteRef(Context, Info->End), PtrSize);
+  Streamer.emitValue(ExceptionHandler, PtrSize);
+  Streamer.emitValue(HandlerDataRef, PtrSize);
+  Streamer.emitValue(createRISCAbsoluteRef(Context, PrologEnd), PtrSize);
 }
 
 void llvm::Win64EH::RISCUnwindEmitter::Emit(MCStreamer &Streamer) const {
@@ -1500,7 +1506,7 @@ void llvm::Win64EH::RISCUnwindEmitter::Emit(MCStreamer &Streamer) const {
       continue;
     MCSection *PData = Streamer.getAssociatedPDataSection(CFI->TextSection);
     Streamer.switchSection(PData);
-    emitRISCRuntimeFunction(Streamer, CFI.get());
+    emitRISCRuntimeFunction(Streamer, CFI.get(), Is64Bit);
   }
 }
 

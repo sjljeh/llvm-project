@@ -166,16 +166,16 @@ static bool shouldExtI32(const Triple &T) {
          T.getArch() == Triple::systemz || T.getArch() == Triple::ve;
 }
 
-// LoongArch, Mips, and riscv64, on the other hand, need signext on i32
+// Alpha, LoongArch, Mips, and riscv64, on the other hand, need signext on i32
 // parameters corresponding to both signed and unsigned ints.
 static bool shouldSignExtI32Param(const Triple &T) {
-  return T.isLoongArch() || T.isMIPS() || T.isRISCV64();
+  return T.isAlpha() || T.isLoongArch() || T.isMIPS() || T.isRISCV64();
 }
 
-// LoongArch and riscv64 need signext on i32 returns corresponding to both
-// signed and unsigned ints.
+// Alpha, LoongArch, and riscv64 need signext on i32 returns corresponding to
+// both signed and unsigned ints.
 static bool shouldSignExtI32Return(const Triple &T) {
-  return T.isLoongArch() || T.isRISCV64();
+  return T.isAlpha() || T.isLoongArch() || T.isRISCV64();
 }
 
 void RuntimeLibcallsInfo::initExtensionsForTriple(bool &ShouldExtI32Param,

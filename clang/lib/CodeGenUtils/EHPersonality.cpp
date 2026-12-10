@@ -66,8 +66,10 @@ static const EHPersonality &getCPersonality(const TargetInfo &Target,
       return EHPersonality::MSVC_CxxFrameHandler;
     bool UseFH4 = CGOpts.MSVCCXXEH4Specified
                       ? CGOpts.MSVCCXXEH4
-                      : L.isCompatibleWithMSVC(LangOptions::MSVC2019_3);
-    if (T.getArch() == llvm::Triple::x86_64 && UseFH4)
+                      : (T.getArch() == llvm::Triple::x86_64 &&
+                         L.isCompatibleWithMSVC(LangOptions::MSVC2019_3));
+    if ((T.getArch() == llvm::Triple::x86_64 || T.usesNTRISCTableUnwind()) &&
+        UseFH4)
       return EHPersonality::MSVC_CxxFrameHandler4;
     return EHPersonality::MSVC_CxxFrameHandler3;
   }

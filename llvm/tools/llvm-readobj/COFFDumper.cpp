@@ -681,6 +681,14 @@ constexpr EnumStringDef<uint32_t> PELoadConfigGuardFlagsDefs[] = {
 constexpr auto PELoadConfigGuardFlags =
     BUILD_ENUM_STRINGS(PELoadConfigGuardFlagsDefs);
 
+constexpr EnumStringDef<COFF::RelocationTypesPPC> ImageRelPPCFlagsDefs[] = {
+    LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_REL_PPC_NEG),
+    LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_REL_PPC_BRTAKEN),
+    LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_REL_PPC_BRNTAKEN),
+    LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_REL_PPC_TOCDEFN),
+};
+constexpr auto ImageRelPPCFlags = BUILD_ENUM_STRINGS(ImageRelPPCFlagsDefs);
+
 template <typename T>
 static std::error_code getSymbolAuxData(const COFFObjectFile *Obj,
                                         COFFSymbolRef Symbol,
@@ -1806,9 +1814,13 @@ void COFFDumper::printRelocation(const SectionRef &Section,
                                  const RelocationRef &Reloc, uint64_t Bias) {
   uint64_t Offset = Reloc.getOffset() - Bias;
   uint64_t RelocType = Reloc.getType();
-  SmallString<32> RelocName;
+  SmallString<64> RelocName;
   StringRef SymbolName;
   Reloc.getTypeName(RelocName);
+  uint16_t PPCFlags = 0;
+  if (Obj->getMachine() == COFF::IMAGE_FILE_MACHINE_POWERPC ||
+      Obj->getMachine() == COFF::IMAGE_FILE_MACHINE_POWERPCFP)
+    PPCFlags = RelocType & ~COFF::IMAGE_REL_PPC_TYPEMASK;
   symbol_iterator Symbol = Reloc.getSymbol();
   int64_t SymbolIndex = -1;
   if (Symbol != Obj->symbol_end()) {
@@ -1826,7 +1838,19 @@ void COFFDumper::printRelocation(const SectionRef &Section,
     W.printNumber("Type", RelocName, RelocType);
     W.printString("Symbol", SymbolName.empty() ? "-" : SymbolName);
     W.printNumber("SymbolIndex", SymbolIndex);
+    if (PPCFlags)
+      W.printFlags("Flags", PPCFlags, EnumStrings(ImageRelPPCFlags));
   } else {
+    if (PPCFlags) {
+      if (PPCFlags & COFF::IMAGE_REL_PPC_NEG)
+        RelocName += "|NEG";
+      if (PPCFlags & COFF::IMAGE_REL_PPC_BRTAKEN)
+        RelocName += "|BRTAKEN";
+      if (PPCFlags & COFF::IMAGE_REL_PPC_BRNTAKEN)
+        RelocName += "|BRNTAKEN";
+      if (PPCFlags & COFF::IMAGE_REL_PPC_TOCDEFN)
+        RelocName += "|TOCDEFN";
+    }
     raw_ostream &OS = W.startLine();
     OS << W.hex(Offset) << " " << RelocName << " "
        << (SymbolName.empty() ? "-" : SymbolName) << " (" << SymbolIndex << ")"
