@@ -18,6 +18,7 @@ add_llvm_tool(llvm-readobj
   COFFDumper.cpp
   COFFImportDumper.cpp
   ELFDumper.cpp
+  IA64WinEHDumper.cpp
   llvm-readobj.cpp
   MachODumper.cpp
   NTRISCWinEHDumper.cpp

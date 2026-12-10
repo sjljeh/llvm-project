@@ -856,7 +856,9 @@ void WinCOFFWriter::assignFileOffsets() {
                Relocation.Data.Type == COFF::IMAGE_REL_PPC_PAIR) ||
               ((Header.Machine == COFF::IMAGE_FILE_MACHINE_ALPHA ||
                 Header.Machine == COFF::IMAGE_FILE_MACHINE_ALPHA64) &&
-               Relocation.Data.Type == COFF::IMAGE_REL_ALPHA_PAIR))) {
+               Relocation.Data.Type == COFF::IMAGE_REL_ALPHA_PAIR) ||
+              (Header.Machine == COFF::IMAGE_FILE_MACHINE_IA64 &&
+               Relocation.Data.Type == COFF::IMAGE_REL_IA64_ADDEND))) {
           Relocation.Data.SymbolTableIndex = Relocation.Symb->getIndex();
         }
       }
@@ -1186,7 +1188,20 @@ void WinCOFFWriter::recordRelocation(const MCFragment &F, const MCFixup &Fixup,
 
   if (OWriter.TargetObjectWriter->recordRelocation(Fixup)) {
     Sec->Relocations.push_back(Reloc);
-    if ((Header.Machine == COFF::IMAGE_FILE_MACHINE_R4000 &&
+    if (OWriter.TargetObjectWriter->needsTrailingAddend(Reloc.Data.Type,
+                                                        FixedValue)) {
+      if (!isInt<32>(static_cast<int64_t>(FixedValue))) {
+        getContext().reportError(Fixup.getLoc(),
+                                 "IA-64 COFF relocation addend out of range");
+        return;
+      }
+      auto RelocAddend = Reloc;
+      RelocAddend.Data.Type = COFF::IMAGE_REL_IA64_ADDEND;
+      RelocAddend.Data.VirtualAddress = static_cast<uint32_t>(FixedValue);
+      RelocAddend.Data.SymbolTableIndex = 0;
+      Sec->Relocations.push_back(RelocAddend);
+      FixedValue = 0;
+    } else if ((Header.Machine == COFF::IMAGE_FILE_MACHINE_R4000 &&
          (Reloc.Data.Type == COFF::IMAGE_REL_MIPS_REFHI ||
           Reloc.Data.Type == COFF::IMAGE_REL_MIPS_SECRELHI)) ||
         (Header.Machine == COFF::IMAGE_FILE_MACHINE_POWERPC &&

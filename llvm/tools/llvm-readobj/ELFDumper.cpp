@@ -52,6 +52,7 @@
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/FormattedStream.h"
 #include "llvm/Support/HexagonAttributeParser.h"
+#include "llvm/Support/IA64Unwind.h"
 #include "llvm/Support/LEB128.h"
 #include "llvm/Support/MSP430AttributeParser.h"
 #include "llvm/Support/MathExtras.h"
@@ -233,6 +234,7 @@ public:
   ELFDumper(const object::ELFObjectFile<ELFT> &ObjF, ScopedPrinter &Writer);
 
   void printUnwindInfo() override;
+  void printIA64UnwindInfo();
   void printNeededLibraries() override;
   void printHashTable() override;
   void printGnuHashTable() override;
@@ -2549,7 +2551,484 @@ StringRef ELFDumper<ELFT>::getDynamicString(uint64_t Value) const {
   return DynamicStringTable.data() + Value;
 }
 
+template <class ELFT> void ELFDumper<ELFT>::printIA64UnwindInfo() {
+  using namespace llvm::IA64Unwind;
+
+  const bool IsRelocatable = Obj.getHeader().e_type == ELF::ET_REL;
+  const bool IsBigEndian = ELFT::Endianness == llvm::endianness::big;
+  const size_t WordSize = ELFT::Is64Bits ? 8 : 4;
+  const size_t EntrySize = WordSize * 3;
+
+  auto ReadWord = [](const uint8_t *Ptr) -> uint64_t {
+    if constexpr (ELFT::Is64Bits)
+      return support::endian::read64<ELFT::Endianness>(Ptr);
+    else
+      return support::endian::read32<ELFT::Endianness>(Ptr);
+  };
+
+  struct ResolvedReloc {
+    std::string SymName;
+    const Elf_Shdr *TargetSec = nullptr;
+    uint64_t TargetOffset = 0;
+    int64_t Addend = 0;
+    bool IsRela = false;
+  };
+
+  auto BuildRelocMap =
+      [&](const Elf_Shdr *RelSec) -> DenseMap<uint64_t, ResolvedReloc> {
+    DenseMap<uint64_t, ResolvedReloc> Map;
+    if (!RelSec)
+      return Map;
+
+    Expected<const Elf_Shdr *> SymTabOrErr = Obj.getSection(RelSec->sh_link);
+    if (!SymTabOrErr) {
+      consumeError(SymTabOrErr.takeError());
+      return Map;
+    }
+    const Elf_Shdr *SymTab = *SymTabOrErr;
+    Expected<StringRef> StrTabOrErr = Obj.getStringTableForSymtab(*SymTab);
+    if (!StrTabOrErr) {
+      consumeError(StrTabOrErr.takeError());
+      return Map;
+    }
+    StringRef StrTab = *StrTabOrErr;
+    ArrayRef<Elf_Word> ShndxTable = getShndxTable(SymTab);
+
+    auto RecordRel = [&](uint64_t Offset, uint32_t SymIdx, int64_t Addend,
+                         bool IsRela) {
+      Expected<const Elf_Sym *> SymOrErr = Obj.getSymbol(SymTab, SymIdx);
+      if (!SymOrErr) {
+        consumeError(SymOrErr.takeError());
+        return;
+      }
+      const Elf_Sym *Sym = *SymOrErr;
+      ResolvedReloc Res;
+      Res.Addend = Addend;
+      Res.IsRela = IsRela;
+
+      Expected<const Elf_Shdr *> TargetSecOrErr =
+          Obj.getSection(*Sym, SymTab, ShndxTable);
+      if (TargetSecOrErr) {
+        Res.TargetSec = *TargetSecOrErr;
+      } else {
+        consumeError(TargetSecOrErr.takeError());
+      }
+
+      if (Sym->getType() == ELF::STT_SECTION && Res.TargetSec) {
+        if (Expected<StringRef> SecName = Obj.getSectionName(*Res.TargetSec))
+          Res.SymName = SecName->str();
+        else
+          consumeError(SecName.takeError());
+      } else if (Expected<StringRef> Name = Sym->getName(StrTab)) {
+        Res.SymName = Name->str();
+      } else {
+        consumeError(Name.takeError());
+      }
+
+      int64_t SymOff = static_cast<int64_t>(Sym->st_value) + Addend;
+      if (SymOff >= 0)
+        Res.TargetOffset = static_cast<uint64_t>(SymOff);
+      Map[Offset] = std::move(Res);
+    };
+
+    if (RelSec->sh_type == ELF::SHT_RELA) {
+      if (Expected<Elf_Rela_Range> Relas = Obj.relas(*RelSec)) {
+        for (const Elf_Rela &R : *Relas)
+          RecordRel(R.r_offset, R.getSymbol(Obj.isMips64EL()),
+                    static_cast<int64_t>(R.r_addend), /*IsRela=*/true);
+      } else {
+        consumeError(Relas.takeError());
+      }
+    } else if (RelSec->sh_type == ELF::SHT_REL) {
+      if (Expected<Elf_Rel_Range> Rels = Obj.rels(*RelSec)) {
+        for (const Elf_Rel &R : *Rels)
+          RecordRel(R.r_offset, R.getSymbol(Obj.isMips64EL()), 0,
+                    /*IsRela=*/false);
+      } else {
+        consumeError(Rels.takeError());
+      }
+    }
+    return Map;
+  };
+
+  auto FindSegmentBase = [&](uint64_t RefAddr) -> uint64_t {
+    Expected<ArrayRef<Elf_Phdr>> PhdrsOrErr = Obj.program_headers();
+    if (!PhdrsOrErr) {
+      consumeError(PhdrsOrErr.takeError());
+      return 0;
+    }
+    uint64_t FirstExecBase = 0;
+    bool HaveExecBase = false;
+    for (const Elf_Phdr &Phdr : *PhdrsOrErr) {
+      if (Phdr.p_type != ELF::PT_LOAD)
+        continue;
+      if (RefAddr >= Phdr.p_vaddr && RefAddr < Phdr.p_vaddr + Phdr.p_memsz)
+        return Phdr.p_vaddr;
+      if (!HaveExecBase && (Phdr.p_flags & ELF::PF_X)) {
+        FirstExecBase = Phdr.p_vaddr;
+        HaveExecBase = true;
+      }
+    }
+    return FirstExecBase;
+  };
+
+  auto FindDataAtVAddr = [&](uint64_t VAddr, ArrayRef<uint8_t> &Out) -> bool {
+    if (Expected<ArrayRef<Elf_Shdr>> SecsOrErr = Obj.sections()) {
+      for (const Elf_Shdr &Sec : *SecsOrErr) {
+        if (Sec.sh_type == ELF::SHT_NOBITS || !(Sec.sh_flags & ELF::SHF_ALLOC))
+          continue;
+        if (VAddr >= Sec.sh_addr && VAddr < Sec.sh_addr + Sec.sh_size) {
+          Expected<ArrayRef<uint8_t>> Contents = Obj.getSectionContents(Sec);
+          if (!Contents) {
+            consumeError(Contents.takeError());
+            return false;
+          }
+          uint64_t Off = VAddr - Sec.sh_addr;
+          if (Off > Contents->size())
+            return false;
+          Out = Contents->drop_front(static_cast<size_t>(Off));
+          return true;
+        }
+      }
+    } else {
+      consumeError(SecsOrErr.takeError());
+    }
+
+    if (Expected<ArrayRef<Elf_Phdr>> PhdrsOrErr = Obj.program_headers()) {
+      const uint64_t FileSize = Obj.getBufSize();
+      for (const Elf_Phdr &Phdr : *PhdrsOrErr) {
+        if (Phdr.p_type != ELF::PT_LOAD)
+          continue;
+        if (VAddr >= Phdr.p_vaddr && VAddr < Phdr.p_vaddr + Phdr.p_filesz) {
+          uint64_t Delta = VAddr - Phdr.p_vaddr;
+          uint64_t FileOff = Phdr.p_offset + Delta;
+          uint64_t Avail = Phdr.p_filesz - Delta;
+          if (FileOff > FileSize || Avail > FileSize - FileOff)
+            return false;
+          Out = ArrayRef<uint8_t>(Obj.base() + FileOff,
+                                  static_cast<size_t>(Avail));
+          return true;
+        }
+      }
+    } else {
+      consumeError(PhdrsOrErr.takeError());
+    }
+    return false;
+  };
+
+  auto FindFuncNameAtAddr = [&](uint64_t Addr) -> std::string {
+    if (!DotSymtabSec)
+      return {};
+    Expected<StringRef> StrTabOrErr =
+        Obj.getStringTableForSymtab(*DotSymtabSec);
+    if (!StrTabOrErr) {
+      consumeError(StrTabOrErr.takeError());
+      return {};
+    }
+    Expected<Elf_Sym_Range> SymsOrErr = Obj.symbols(DotSymtabSec);
+    if (!SymsOrErr) {
+      consumeError(SymsOrErr.takeError());
+      return {};
+    }
+    for (const Elf_Sym &Sym : *SymsOrErr) {
+      if (Sym.st_value != Addr || Sym.getType() != ELF::STT_FUNC)
+        continue;
+      if (Expected<StringRef> Name = Sym.getName(*StrTabOrErr)) {
+        if (!Name->empty())
+          return Name->str();
+      } else {
+        consumeError(Name.takeError());
+      }
+    }
+    return {};
+  };
+
+  auto PrintInfoBlock = [&](ArrayRef<uint8_t> InfoBytes, uint64_t InfoSecOffset,
+                            const DenseMap<uint64_t, ResolvedReloc>
+                                *InfoRelocs) {
+    DictScope UI(W, "UnwindInfo");
+    Expected<UnwindHeader> HdrOrErr =
+        parseELFUnwindHeader(InfoBytes, IsBigEndian);
+    if (!HdrOrErr) {
+      W.printString("ValidationError", toString(HdrOrErr.takeError()));
+      return;
+    }
+
+    const UnwindHeader &Hdr = *HdrOrErr;
+    W.printNumber("Version", Hdr.Version);
+    W.printHex("Flags", formatFlags(Hdr.Flags), Hdr.Flags);
+    W.printNumber("DataLength", Hdr.LengthQwords);
+    W.printNumber("DescriptorBytes", Hdr.descriptorByteSize());
+
+    uint64_t DescBytes = Hdr.descriptorByteSize();
+    if (UnwindHeaderSize + DescBytes > InfoBytes.size()) {
+      W.printString("ValidationError",
+                    "IA-64 unwind descriptor payload is truncated");
+      return;
+    }
+
+    ArrayRef<uint8_t> DescSlice =
+        InfoBytes.slice(UnwindHeaderSize, static_cast<size_t>(DescBytes));
+    uint32_t PaddingBytes = 0;
+    Expected<SmallVector<DecodedDescriptor, 16>> DescsOrErr =
+        parseSCRAUnwindDescriptors(DescSlice, &PaddingBytes);
+    if (!DescsOrErr) {
+      W.printString("ValidationError", toString(DescsOrErr.takeError()));
+    } else {
+      ListScope Descs(W, "UnwindDescriptors");
+      for (const DecodedDescriptor &D : *DescsOrErr)
+        W.printString(
+            formatv("{0:X2}: {1}", D.Offset, formatDescriptor(D)).str());
+      if (PaddingBytes)
+        W.printString(formatv("({0} zero padding bytes)", PaddingBytes).str());
+    }
+
+    if (Hdr.hasHandler()) {
+      uint64_t PersOff = UnwindHeaderSize + DescBytes;
+      if (PersOff + WordSize > InfoBytes.size()) {
+        W.printString("ValidationError",
+                      "IA-64 personality pointer is truncated");
+        return;
+      }
+      uint64_t PersVal = ReadWord(InfoBytes.data() + PersOff);
+      if (InfoRelocs) {
+        auto It = InfoRelocs->find(InfoSecOffset + PersOff);
+        if (It != InfoRelocs->end() && !It->second.SymName.empty()) {
+          int64_t Disp =
+              It->second.IsRela ? It->second.Addend : static_cast<int64_t>(PersVal);
+          if (Disp > 0)
+            W.printSymbolOffset("Personality", It->second.SymName,
+                                static_cast<uint64_t>(Disp));
+          else if (Disp < 0)
+            W.printString(
+                "Personality",
+                formatv("{0}-0x{1:X}", It->second.SymName,
+                        static_cast<uint64_t>(-Disp))
+                    .str());
+          else
+            W.printString("Personality", It->second.SymName);
+          return;
+        }
+      }
+      W.printHex("Personality", PersVal);
+    }
+  };
+
+  // Pre-index relocation maps for .IA_64.unwind_info* sections in ET_REL.
+  DenseMap<const Elf_Shdr *, DenseMap<uint64_t, ResolvedReloc>>
+      InfoSecRelocMaps;
+  if (IsRelocatable) {
+    auto IsInfoSec = [&](const Elf_Shdr &Sec) -> bool {
+      Expected<StringRef> NameOrErr = Obj.getSectionName(Sec);
+      if (!NameOrErr) {
+        consumeError(NameOrErr.takeError());
+        return false;
+      }
+      return *NameOrErr == ".IA_64.unwind_info" ||
+             NameOrErr->starts_with(".IA_64.unwind_info.");
+    };
+    if (Expected<MapVector<const Elf_Shdr *, const Elf_Shdr *>> InfoMap =
+            Obj.getSectionAndRelocations(IsInfoSec)) {
+      for (const auto &KV : *InfoMap)
+        if (KV.second)
+          InfoSecRelocMaps[KV.first] = BuildRelocMap(KV.second);
+    } else {
+      consumeError(InfoMap.takeError());
+    }
+  }
+
+  auto PrintTableEntries =
+      [&](ArrayRef<uint8_t> Contents, uint64_t SegBase,
+          const DenseMap<uint64_t, ResolvedReloc> *TableRelocs,
+          StringRef UnwindSecName) {
+        if (Contents.size() % EntrySize != 0) {
+          W.printString("ValidationError",
+                        formatv("IA-64 unwind table size ({0}) is not a "
+                                "multiple of {1}",
+                                Contents.size(), EntrySize)
+                            .str());
+          return;
+        }
+
+        ListScope Entries(W, "Entries");
+        for (size_t Off = 0; Off != Contents.size(); Off += EntrySize) {
+          DictScope Entry(W, "Entry");
+          uint64_t RawStart = ReadWord(Contents.data() + Off);
+          uint64_t RawEnd = ReadWord(Contents.data() + Off + WordSize);
+          uint64_t RawInfo = ReadWord(Contents.data() + Off + 2 * WordSize);
+
+          auto PrintField = [&](StringRef Label, size_t FieldOff,
+                                uint64_t RawVal) {
+            if (IsRelocatable && TableRelocs) {
+              auto It = TableRelocs->find(FieldOff);
+              if (It != TableRelocs->end() && !It->second.SymName.empty()) {
+                int64_t Disp = It->second.IsRela
+                                   ? It->second.Addend
+                                   : static_cast<int64_t>(RawVal);
+                if (Disp >= 0)
+                  W.printSymbolOffset(Label, It->second.SymName,
+                                      static_cast<uint64_t>(Disp));
+                else
+                  W.printString(Label,
+                                formatv("{0}-0x{1:X}", It->second.SymName,
+                                        static_cast<uint64_t>(-Disp))
+                                    .str());
+                return;
+              }
+            }
+            W.printHex(Label, SegBase + RawVal);
+          };
+
+          PrintField("StartAddress", Off, RawStart);
+          PrintField("EndAddress", Off + WordSize, RawEnd);
+          PrintField("UnwindInfoAddress", Off + 2 * WordSize, RawInfo);
+
+          if (!IsRelocatable) {
+            std::string FuncName = FindFuncNameAtAddr(SegBase + RawStart);
+            if (!FuncName.empty())
+              W.printString("FunctionName", FuncName);
+          }
+
+          if (IsRelocatable) {
+            const Elf_Shdr *InfoSec = nullptr;
+            uint64_t InfoOff = RawInfo;
+            if (TableRelocs) {
+              auto It = TableRelocs->find(Off + 2 * WordSize);
+              if (It != TableRelocs->end() && It->second.TargetSec) {
+                InfoSec = It->second.TargetSec;
+                InfoOff = It->second.IsRela ? It->second.TargetOffset
+                                            : (It->second.TargetOffset + RawInfo);
+              }
+            }
+            if (!InfoSec) {
+              // Fallback: match .IA_64.unwind_info<suffix> by name.
+              StringRef Suffix = UnwindSecName;
+              Suffix.consume_front(".IA_64.unwind");
+              std::string InfoName = (".IA_64.unwind_info" + Suffix).str();
+              InfoSec = findSectionByName(InfoName);
+              if (!InfoSec)
+                InfoSec = findSectionByName(".IA_64.unwind_info");
+            }
+            if (!InfoSec) {
+              W.printString("ValidationError",
+                            "unable to locate .IA_64.unwind_info section");
+              continue;
+            }
+            Expected<ArrayRef<uint8_t>> InfoContents =
+                Obj.getSectionContents(*InfoSec);
+            if (!InfoContents) {
+              W.printString("ValidationError",
+                            toString(InfoContents.takeError()));
+              continue;
+            }
+            if (InfoOff > InfoContents->size()) {
+              W.printString("ValidationError",
+                            "IA-64 unwind info offset exceeds section bounds");
+              continue;
+            }
+            const DenseMap<uint64_t, ResolvedReloc> *InfoRelocs = nullptr;
+            auto RIt = InfoSecRelocMaps.find(InfoSec);
+            if (RIt != InfoSecRelocMaps.end())
+              InfoRelocs = &RIt->second;
+            PrintInfoBlock(
+                InfoContents->drop_front(static_cast<size_t>(InfoOff)), InfoOff,
+                InfoRelocs);
+          } else {
+            ArrayRef<uint8_t> InfoBytes;
+            if (!FindDataAtVAddr(SegBase + RawInfo, InfoBytes)) {
+              W.printString("ValidationError",
+                            "unable to map IA-64 unwind info virtual address");
+              continue;
+            }
+            PrintInfoBlock(InfoBytes, 0, nullptr);
+          }
+        }
+      };
+
+  auto IsUnwindSec = [&](const Elf_Shdr &Sec) -> bool {
+    if (Sec.sh_type == ELF::SHT_IA_64_UNWIND)
+      return true;
+    Expected<StringRef> NameOrErr = Obj.getSectionName(Sec);
+    if (!NameOrErr) {
+      consumeError(NameOrErr.takeError());
+      return false;
+    }
+    return *NameOrErr == ".IA_64.unwind" ||
+           NameOrErr->starts_with(".IA_64.unwind.");
+  };
+
+  DictScope UI(W, "UnwindInformation");
+  bool FoundSection = false;
+  if (Expected<MapVector<const Elf_Shdr *, const Elf_Shdr *>> SecMapOrErr =
+          Obj.getSectionAndRelocations(IsUnwindSec)) {
+    for (const auto &KV : *SecMapOrErr) {
+      const Elf_Shdr *UnwindSec = KV.first;
+      const Elf_Shdr *UnwindRelSec = KV.second;
+      FoundSection = true;
+
+      DictScope Tbl(W, "UnwindTable");
+      StringRef SecName;
+      if (Expected<StringRef> NameOrErr = Obj.getSectionName(*UnwindSec)) {
+        SecName = *NameOrErr;
+        W.printString("SectionName", SecName);
+      } else {
+        consumeError(NameOrErr.takeError());
+      }
+      W.printHex("SectionOffset", UnwindSec->sh_offset);
+      W.printNumber("SectionSize", UnwindSec->sh_size);
+
+      Expected<ArrayRef<uint8_t>> ContentsOrErr =
+          Obj.getSectionContents(*UnwindSec);
+      if (!ContentsOrErr) {
+        W.printString("ValidationError", toString(ContentsOrErr.takeError()));
+        continue;
+      }
+
+      DenseMap<uint64_t, ResolvedReloc> TableRelocs;
+      if (IsRelocatable && UnwindRelSec)
+        TableRelocs = BuildRelocMap(UnwindRelSec);
+
+      uint64_t SegBase =
+          IsRelocatable ? 0 : FindSegmentBase(UnwindSec->sh_addr);
+      PrintTableEntries(*ContentsOrErr, SegBase,
+                        IsRelocatable ? &TableRelocs : nullptr, SecName);
+    }
+  } else {
+    reportUniqueWarning("unable to locate IA-64 unwind sections: " +
+                        toString(SecMapOrErr.takeError()));
+  }
+
+  // Linked/stripped ELF fallback: dump from PT_IA_64_UNWIND program header.
+  if (!FoundSection && !IsRelocatable) {
+    if (Expected<ArrayRef<Elf_Phdr>> PhdrsOrErr = Obj.program_headers()) {
+      const uint64_t FileSize = Obj.getBufSize();
+      for (const Elf_Phdr &Phdr : *PhdrsOrErr) {
+        if (Phdr.p_type != ELF::PT_IA_64_UNWIND)
+          continue;
+        DictScope Tbl(W, "UnwindTable");
+        W.printString("ProgramHeader", "PT_IA_64_UNWIND");
+        W.printHex("Offset", Phdr.p_offset);
+        W.printNumber("FileSize", Phdr.p_filesz);
+        if (Phdr.p_offset > FileSize ||
+            Phdr.p_filesz > FileSize - Phdr.p_offset) {
+          W.printString("ValidationError",
+                        "PT_IA_64_UNWIND extends past end of file");
+          continue;
+        }
+        ArrayRef<uint8_t> Contents(Obj.base() + Phdr.p_offset,
+                                   static_cast<size_t>(Phdr.p_filesz));
+        uint64_t SegBase = FindSegmentBase(Phdr.p_vaddr);
+        PrintTableEntries(Contents, SegBase, nullptr, StringRef());
+      }
+    } else {
+      consumeError(PhdrsOrErr.takeError());
+    }
+  }
+}
+
 template <class ELFT> void ELFDumper<ELFT>::printUnwindInfo() {
+  if (Obj.getHeader().e_machine == EM_IA_64)
+    printIA64UnwindInfo();
   DwarfCFIEH::PrinterContext<ELFT> Ctx(W, ObjF);
   Ctx.printUnwindInformation();
 }
@@ -2561,6 +3040,8 @@ template <> void ELFDumper<ELF32LE>::printUnwindInfo() {
     ARM::EHABI::PrinterContext<ELF32LE> Ctx(W, Obj, ObjF.getFileName(),
                                             DotSymtabSec);
     Ctx.PrintUnwindInformation();
+  } else if (Obj.getHeader().e_machine == EM_IA_64) {
+    printIA64UnwindInfo();
   }
   DwarfCFIEH::PrinterContext<ELF32LE> Ctx(W, ObjF);
   Ctx.printUnwindInformation();

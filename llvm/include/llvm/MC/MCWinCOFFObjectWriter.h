@@ -41,6 +41,12 @@ public:
                                 const MCFixup &Fixup, bool IsCrossSection,
                                 const MCAsmBackend &MAB) const = 0;
   virtual bool recordRelocation(const MCFixup &) const { return true; }
+  /// Return true if a relocation of \p Type with addend \p FixedValue should
+  /// emit a trailing IMAGE_REL_IA64_ADDEND relocation record instead of
+  /// folding \p FixedValue into the section contents.
+  virtual bool needsTrailingAddend(unsigned Type, uint64_t FixedValue) const {
+    return false;
+  }
 };
 
 class WinCOFFWriter;

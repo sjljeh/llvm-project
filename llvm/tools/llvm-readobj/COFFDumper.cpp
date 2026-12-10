@@ -12,6 +12,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "ARMWinEHPrinter.h"
+#include "IA64WinEHDumper.h"
 #include "NTRISCWinEHDumper.h"
 #include "ObjDumper.h"
 #include "RISCVWinEHDumper.h"
@@ -2084,6 +2085,18 @@ void COFFDumper::printUnwindInfo() {
       return COFF->resolveSymbol(Section, Offset, Symbol);
     };
     NTRISCWinEH::Dumper::Context Ctx(*Obj, Resolver, this);
+    Dumper.printData(Ctx);
+    break;
+  }
+  case COFF::IMAGE_FILE_MACHINE_IA64: {
+    IA64WinEH::Dumper Dumper(W);
+    IA64WinEH::Dumper::SymbolResolver Resolver =
+        [](const object::coff_section *Section, uint64_t Offset,
+           SymbolRef &Symbol, void *UserData) -> std::error_code {
+      auto *COFF = reinterpret_cast<COFFDumper *>(UserData);
+      return COFF->resolveSymbol(Section, Offset, Symbol);
+    };
+    IA64WinEH::Dumper::Context Ctx(*Obj, Resolver, this);
     Dumper.printData(Ctx);
     break;
   }
