@@ -691,6 +691,7 @@ bool AsmPrinter::doInitialization(Module &M) {
     case WinEH::EncodingType::MIPS:
     case WinEH::EncodingType::PPC:
     case WinEH::EncodingType::CE:
+    case WinEH::EncodingType::IA64:
     case WinEH::EncodingType::Itanium:
     case WinEH::EncodingType::NTUW:
     case WinEH::EncodingType::RISCV64:

@@ -53,8 +53,8 @@ file_magic llvm::identify_magic(StringRef Magic) {
     if (Magic.size() >= sizeof(COFF::WinResMagic) &&
         memcmp(Magic.data(), COFF::WinResMagic, sizeof(COFF::WinResMagic)) == 0)
       return file_magic::windows_resource;
-    // 0x0000 = COFF unknown machine type
-    if (Magic[1] == 0)
+    // 0x0000 = COFF unknown machine type, 0x0200 = IA-64 Windows COFF
+    if (Magic[1] == 0 || Magic[1] == 0x02)
       return file_magic::coff_object;
     if (startswith(Magic, "\0asm"))
       return file_magic::wasm_object;

@@ -67,6 +67,45 @@ static uint64_t resolveAlpha(uint64_t Type, uint64_t Offset, uint64_t S,
   }
 }
 
+static bool supportsIA64(uint64_t Type) {
+  switch (Type) {
+  case ELF::R_IA_64_NONE:
+  case ELF::R_IA_64_DIR32LSB:
+  case ELF::R_IA_64_DIR64LSB:
+  case ELF::R_IA_64_PCREL32LSB:
+  case ELF::R_IA_64_PCREL64LSB:
+  case ELF::R_IA_64_SECREL32LSB:
+  case ELF::R_IA_64_SECREL64LSB:
+  case ELF::R_IA_64_DTPREL32LSB:
+  case ELF::R_IA_64_DTPREL64LSB:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static uint64_t resolveIA64(uint64_t Type, uint64_t Offset, uint64_t S,
+                            uint64_t LocData, int64_t Addend) {
+  switch (Type) {
+  case ELF::R_IA_64_NONE:
+    return LocData;
+  case ELF::R_IA_64_DIR32LSB:
+  case ELF::R_IA_64_SECREL32LSB:
+  case ELF::R_IA_64_DTPREL32LSB:
+    return (S + Addend) & 0xffffffff;
+  case ELF::R_IA_64_DIR64LSB:
+  case ELF::R_IA_64_SECREL64LSB:
+  case ELF::R_IA_64_DTPREL64LSB:
+    return S + Addend;
+  case ELF::R_IA_64_PCREL32LSB:
+    return (S + Addend - Offset) & 0xffffffff;
+  case ELF::R_IA_64_PCREL64LSB:
+    return S + Addend - Offset;
+  default:
+    llvm_unreachable("Invalid relocation type");
+  }
+}
+
 static bool supportsX86_64(uint64_t Type) {
   switch (Type) {
   case ELF::R_X86_64_NONE:
@@ -769,6 +808,30 @@ static uint64_t resolveCOFFRISCV(uint64_t Type, uint64_t Offset, uint64_t S,
   }
 }
 
+static bool supportsCOFFIA64(uint64_t Type) {
+  switch (Type) {
+  case COFF::IMAGE_REL_IA64_SECREL32:
+  case COFF::IMAGE_REL_IA64_DIR32:
+  case COFF::IMAGE_REL_IA64_DIR64:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static uint64_t resolveCOFFIA64(uint64_t Type, uint64_t Offset, uint64_t S,
+                                uint64_t LocData, int64_t /*Addend*/) {
+  switch (Type) {
+  case COFF::IMAGE_REL_IA64_SECREL32:
+  case COFF::IMAGE_REL_IA64_DIR32:
+    return (S + LocData) & 0xFFFFFFFF;
+  case COFF::IMAGE_REL_IA64_DIR64:
+    return S + LocData;
+  default:
+    llvm_unreachable("Invalid relocation type");
+  }
+}
+
 static bool supportsCOFFMIPS(uint64_t Type) {
   switch (Type) {
   case COFF::IMAGE_REL_MIPS_SECREL:
@@ -914,6 +977,8 @@ getRelocationResolver(const ObjectFile &Obj) {
     switch (Obj.getArch()) {
     case Triple::alpha:
       return {supportsCOFFAlpha, resolveCOFFAlpha};
+    case Triple::ia64:
+      return {supportsCOFFIA64, resolveCOFFIA64};
     case Triple::x86_64:
       return {supportsCOFFX86_64, resolveCOFFX86_64};
     case Triple::x86:
@@ -938,6 +1003,8 @@ getRelocationResolver(const ObjectFile &Obj) {
       switch (Obj.getArch()) {
       case Triple::alpha:
         return {supportsAlpha, resolveAlpha};
+      case Triple::ia64:
+        return {supportsIA64, resolveIA64};
       case Triple::x86_64:
         return {supportsX86_64, resolveX86_64};
       case Triple::aarch64:

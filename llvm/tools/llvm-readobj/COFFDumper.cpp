@@ -2280,6 +2280,8 @@ static std::string getBaseRelocTypeName(uint8_t Type, uint16_t Machine) {
   case COFF::IMAGE_REL_BASED_MIPS_JMPADDR16:
     if (Machine == COFF::IMAGE_FILE_MACHINE_R4000)
       return "MIPS_JMPADDR16";
+    if (Machine == COFF::IMAGE_FILE_MACHINE_IA64)
+      return "IA64_IMM64";
     return "unknown (" + llvm::utostr(Type) + ")";
   case COFF::IMAGE_REL_BASED_DIR64:
     return "DIR64";

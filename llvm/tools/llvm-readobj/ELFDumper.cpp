@@ -1279,6 +1279,11 @@ constexpr EnumStringDef<unsigned, 2> ElfHexagonSectionFlagsDefs[] = {
 constexpr auto ElfHexagonSectionFlags =
     BUILD_ENUM_STRINGS(ElfHexagonSectionFlagsDefs);
 
+constexpr EnumStringDef<unsigned, 2> ElfIA64SectionFlagsDefs[] = {
+    ENUM_ENT(SHF_IA_64_SHORT, "s"), ENUM_ENT(SHF_IA_64_NORECOV, "")};
+constexpr auto ElfIA64SectionFlags =
+    BUILD_ENUM_STRINGS(ElfIA64SectionFlagsDefs);
+
 constexpr EnumStringDef<unsigned, 2> ElfMipsSectionFlagsDefs[] = {
     ENUM_ENT(SHF_MIPS_NODUPES, ""), ENUM_ENT(SHF_MIPS_NAMES, ""),
     ENUM_ENT(SHF_MIPS_LOCAL, ""),   ENUM_ENT(SHF_MIPS_NOSTRIP, ""),
@@ -1318,6 +1323,10 @@ getSectionFlagsForTarget(unsigned EOSAbi, unsigned EMachine) {
     break;
   case EM_HEXAGON:
     for (const auto &Entry : EnumStrings(ElfHexagonSectionFlags))
+      Ret.push_back(&Entry);
+    break;
+  case EM_IA_64:
+    for (const auto &Entry : EnumStrings(ElfIA64SectionFlags))
       Ret.push_back(&Entry);
     break;
   case EM_MIPS:
@@ -1407,6 +1416,13 @@ static StringRef segmentTypeToString(unsigned Arch, unsigned Type) {
     break;
   case ELF::EM_RISCV:
     switch (Type) { LLVM_READOBJ_ENUM_CASE(ELF, PT_RISCV_ATTRIBUTES); }
+    break;
+  case ELF::EM_IA_64:
+    switch (Type) {
+      LLVM_READOBJ_ENUM_CASE(ELF, PT_IA_64_ARCHEXT);
+      LLVM_READOBJ_ENUM_CASE(ELF, PT_IA_64_UNWIND);
+    }
+    break;
   }
 
   switch (Type) {
@@ -1466,6 +1482,15 @@ constexpr EnumStringDef<unsigned, 2> ElfSegmentFlagsDefs[] = {
     ENUM_ENT_1(PF_R),
 };
 constexpr auto ElfSegmentFlags = BUILD_ENUM_STRINGS(ElfSegmentFlagsDefs);
+
+constexpr EnumStringDef<unsigned, 2> ElfIA64SegmentFlagsDefs[] = {
+    ENUM_ENT_1(PF_X),
+    ENUM_ENT_1(PF_W),
+    ENUM_ENT_1(PF_R),
+    ENUM_ENT_1(PF_IA_64_NORECOV),
+};
+constexpr auto ElfIA64SegmentFlags =
+    BUILD_ENUM_STRINGS(ElfIA64SegmentFlagsDefs);
 
 constexpr EnumStringDef<unsigned, 2> ElfHeaderMipsFlagsDefs[] = {
     ENUM_ENT(EF_MIPS_NOREORDER, "noreorder"),
@@ -1673,6 +1698,17 @@ constexpr EnumStringDef<unsigned, 2> ElfHeaderXtensaFlagsDefs[] = {
 };
 constexpr auto ElfHeaderXtensaFlags =
     BUILD_ENUM_STRINGS(ElfHeaderXtensaFlagsDefs);
+
+constexpr EnumStringDef<unsigned, 2> ElfHeaderIA64FlagsDefs[] = {
+    ENUM_ENT(EF_IA_64_BE, "big-endian"),
+    ENUM_ENT(EF_IA_64_ABI64, "64-bit"),
+    ENUM_ENT(EF_IA_64_REDUCEDFP, "reducedfp"),
+    ENUM_ENT(EF_IA_64_CONS_GP, "constant-gp"),
+    ENUM_ENT(EF_IA_64_NOFUNCDESC_CONS_GP, "no-funcdesc-constant-gp"),
+    ENUM_ENT(EF_IA_64_ABSOLUTE, "absolute"),
+    ENUM_ENT(EF_IA_64_ARCHVER_1, "archver-1"),
+};
+constexpr auto ElfHeaderIA64Flags = BUILD_ENUM_STRINGS(ElfHeaderIA64FlagsDefs);
 
 constexpr EnumStringDef<unsigned, 2> ElfSymOtherFlagsDefs[] = {
     ENUM_ENT_1(STV_INTERNAL),
@@ -2325,6 +2361,14 @@ std::string ELFDumper<ELFT>::getDynamicEntry(uint64_t Type,
       return std::to_string(Value);
     case DT_HEXAGON_SYMSZ:
     case DT_HEXAGON_PLT:
+      return FormatHexValue(Value);
+    default:
+      break;
+    }
+    break;
+  case EM_IA_64:
+    switch (Type) {
+    case DT_IA_64_PLT_RESERVE:
       return FormatHexValue(Value);
     default:
       break;
@@ -3663,6 +3707,9 @@ template <class ELFT> void GNUELFDumper<ELFT>::printFileHeaders() {
   else if (e.e_machine == EM_XTENSA)
     ElfFlags = printFlags(e.e_flags, EnumStrings(ElfHeaderXtensaFlags),
                           unsigned(ELF::EF_XTENSA_MACH));
+  else if (e.e_machine == EM_IA_64)
+    ElfFlags = printFlags(e.e_flags, EnumStrings(ElfHeaderIA64Flags),
+                          unsigned(ELF::EF_IA_64_ARCH));
   else if (e.e_machine == EM_CUDA) {
     unsigned Mask = e.e_ident[ELF::EI_ABIVERSION] == ELF::ELFABIVERSION_CUDA_V1
                         ? ELF::EF_CUDA_SM
@@ -7627,6 +7674,9 @@ template <class ELFT> void LLVMELFDumper<ELFT>::printFileHeaders() {
     else if (E.e_machine == EM_XTENSA)
       W.printFlags("Flags", E.e_flags, EnumStrings(ElfHeaderXtensaFlags),
                    unsigned(ELF::EF_XTENSA_MACH));
+    else if (E.e_machine == EM_IA_64)
+      W.printFlags("Flags", E.e_flags, EnumStrings(ElfHeaderIA64Flags),
+                   unsigned(ELF::EF_IA_64_ARCH));
     else if (E.e_machine == EM_CUDA)
       W.printFlags("Flags", E.e_flags, EnumStrings(ElfHeaderNVPTXFlags),
                    unsigned(ELF::EF_CUDA_SM));
@@ -8063,7 +8113,10 @@ template <class ELFT> void LLVMELFDumper<ELFT>::printProgramHeaders() {
     W.printHex("PhysicalAddress", Phdr.p_paddr);
     W.printNumber("FileSize", Phdr.p_filesz);
     W.printNumber("MemSize", Phdr.p_memsz);
-    W.printFlags("Flags", Phdr.p_flags, EnumStrings(ElfSegmentFlags));
+    if (this->Obj.getHeader().e_machine == EM_IA_64)
+      W.printFlags("Flags", Phdr.p_flags, EnumStrings(ElfIA64SegmentFlags));
+    else
+      W.printFlags("Flags", Phdr.p_flags, EnumStrings(ElfSegmentFlags));
     W.printNumber("Alignment", Phdr.p_align);
   }
 }

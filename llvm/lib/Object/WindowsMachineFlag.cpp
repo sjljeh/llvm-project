@@ -26,6 +26,7 @@ COFF::MachineTypes llvm::getMachineType(StringRef S) {
       .Case("alpha64", COFF::IMAGE_FILE_MACHINE_ALPHA64)
       .Cases({"x64", "amd64"}, COFF::IMAGE_FILE_MACHINE_AMD64)
       .Cases({"x86", "i386"}, COFF::IMAGE_FILE_MACHINE_I386)
+      .Case("ia64", COFF::IMAGE_FILE_MACHINE_IA64)
       .Case("arm", COFF::IMAGE_FILE_MACHINE_ARMNT)
       .Case("arm64", COFF::IMAGE_FILE_MACHINE_ARM64)
       .Case("arm64ec", COFF::IMAGE_FILE_MACHINE_ARM64EC)
@@ -55,6 +56,8 @@ StringRef llvm::machineToStr(COFF::MachineTypes MT) {
     return "x64";
   case COFF::IMAGE_FILE_MACHINE_I386:
     return "x86";
+  case COFF::IMAGE_FILE_MACHINE_IA64:
+    return "ia64";
   case COFF::IMAGE_FILE_MACHINE_R4000:
     return "mips";
   case COFF::IMAGE_FILE_MACHINE_POWERPC:

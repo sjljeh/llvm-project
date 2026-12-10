@@ -1097,6 +1097,9 @@ void WindowsResourceCOFFWriter::writeFirstSectionRelocations() {
     case Triple::alpha:
       Reloc->Type = COFF::IMAGE_REL_ALPHA_REFLONGNB;
       break;
+    case Triple::ia64:
+      Reloc->Type = COFF::IMAGE_REL_IA64_DIR32NB;
+      break;
     default:
       llvm_unreachable("unknown machine type");
     }
