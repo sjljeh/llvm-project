@@ -128,6 +128,19 @@ public:
                                  unsigned SlotIdx,
                                  SmallVectorImpl<std::string> &Diags);
 
+  /// Return true if \p MI is an architecturally privileged IA-64 instruction
+  /// (Intel Itanium Architecture SDM, Vol. 2 / Vol. 3), used by `llvm-ias -N pi`.
+  static bool isPrivilegedInstruction(const MCInst &MI,
+                                      const MCInstrInfo &MCII);
+
+  /// Return true if control register index \p CRIdx (0..127) is architecturally
+  /// reserved (Intel Itanium Architecture SDM, Vol. 2, Table 3-2).
+  static bool isReservedControlRegister(unsigned CRIdx);
+
+  /// Return true if \p MI is a floating-point memory load (`ldf*` / `ldfp*`),
+  /// used by `llvm-ias -f ldf_check`.
+  static bool isFPLoadInstruction(const MCInst &MI, const MCInstrInfo &MCII);
+
 private:
   using WriteList = SmallVector<WriteRecord, 2>;
 

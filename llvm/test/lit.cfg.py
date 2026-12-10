@@ -286,6 +286,7 @@ tools.extend(
         "llvm-lto",
         "llvm-lto2",
         "llvm-editbin",
+        "llvm-ias",
         "llvm-mc",
         "llvm-mca",
         "llvm-mdmerge",

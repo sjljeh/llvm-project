@@ -1152,6 +1152,90 @@ bool IA64MCChecker::checkSlotPlacement(const MCInst &MI,
   return false;
 }
 
+bool IA64MCChecker::isPrivilegedInstruction(const MCInst &MI,
+                                            const MCInstrInfo & /*MCII*/) {
+  unsigned Opc = MI.getOpcode();
+  switch (Opc) {
+  case IA64::COVER:
+  case IA64::RFI:
+  case IA64::BSW_0:
+  case IA64::BSW_1:
+  case IA64::SSM:
+  case IA64::RSM:
+  case IA64::MOV_TO_CR:
+  case IA64::MOV_FROM_CR:
+  case IA64::MOV_TO_PSR_L:
+  case IA64::MOV_FROM_PSR:
+  case IA64::ITC_D:
+  case IA64::ITC_I:
+  case IA64::PTC_E:
+  case IA64::PTC_L:
+  case IA64::PTC_G:
+  case IA64::PTC_GA:
+  case IA64::PTR_D:
+  case IA64::PTR_I:
+    return true;
+  case IA64::MOV_TO_AR_M:
+  case IA64::MOV_IMM_TO_AR_M:
+    if (MI.getNumOperands() >= 1 && MI.getOperand(0).isReg()) {
+      int ARIdx = getARIndex(MI.getOperand(0).getReg());
+      // Writing kernel registers (ar.k0..ar.k7), interval time counter
+      // (ar.itc = ar44), or IA-32 privileged ARs (ar21/24/27/28/29/30) is
+      // privileged per Intel Itanium SDM Vol. 2, Table 3-1.
+      if ((ARIdx >= 0 && ARIdx <= 7) || ARIdx == 44 || ARIdx == 21 ||
+          ARIdx == 24 || (ARIdx >= 27 && ARIdx <= 30))
+        return true;
+    }
+    return false;
+  default:
+    return false;
+  }
+}
+
+bool IA64MCChecker::isReservedControlRegister(unsigned CRIdx) {
+  switch (CRIdx) {
+  case 0:  // cr.dcr
+  case 1:  // cr.itm
+  case 2:  // cr.iva
+  case 8:  // cr.pta
+  case 16: // cr.ipsr
+  case 17: // cr.isr
+  case 19: // cr.iip
+  case 20: // cr.ifa
+  case 21: // cr.itir
+  case 22: // cr.iipa
+  case 23: // cr.ifs
+  case 24: // cr.iim
+  case 25: // cr.iha
+  case 64: // cr.lid
+  case 65: // cr.ivr
+  case 66: // cr.tpr
+  case 67: // cr.eoi
+  case 68: // cr.irr0
+  case 69: // cr.irr1
+  case 70: // cr.irr2
+  case 71: // cr.irr3
+  case 72: // cr.itv
+  case 73: // cr.pmv
+  case 74: // cr.cmcv
+  case 80: // cr.lrr0
+  case 81: // cr.lrr1
+    return false;
+  default:
+    return true;
+  }
+}
+
+bool IA64MCChecker::isFPLoadInstruction(const MCInst &MI,
+                                        const MCInstrInfo &MCII) {
+  const MCInstrDesc &Desc = MCII.get(MI.getOpcode());
+  if (!Desc.mayLoad() || Desc.getNumDefs() == 0 || MI.getNumOperands() == 0)
+    return false;
+  if (!MI.getOperand(0).isReg())
+    return false;
+  return getFRIndex(MI.getOperand(0).getReg()) >= 0;
+}
+
 //===----------------------------------------------------------------------===//
 // Per-Group Dependency Violation Checking
 //===----------------------------------------------------------------------===//
