@@ -98,6 +98,10 @@ enum NodeType : unsigned {
   /// 32-bit atomic fetchadd (promoted from illegal i32 intrinsic result).
   FETCHADD4_ACQ,
   FETCHADD4_REL,
+
+  /// NaT-safe 8-byte spill store (`st8.spill [ptr] = val`):
+  /// (chain, ptr, val) -> chain.
+  ST8_SPILL,
 };
 
 } // end namespace IA64ISD

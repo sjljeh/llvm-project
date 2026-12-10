@@ -3932,18 +3932,20 @@ bool IA64AsmParser::parseDirectiveSave() {
   // a branch register (e.g. `.save rp, b0`).
   MCRegister TargetReg;
   SMLoc RegS, RegE;
+  uint64_t SlotOffset = InExplicitBundle ? ExplicitSlots.size() : 0;
   if (tryParseRegister(TargetReg, RegS, RegE).isSuccess()) {
     if (parseDirectiveEOL())
       return true;
     if (TargetReg >= IA64::R0 && TargetReg <= IA64::R127) {
       getTargetStreamer().emitUnwindSave(
-          RegName, static_cast<unsigned>(TargetReg - IA64::R0));
+          RegName, static_cast<unsigned>(TargetReg - IA64::R0), SlotOffset);
     } else if (TargetReg >= IA64::B0 && TargetReg <= IA64::B7) {
       getTargetStreamer().emitUnwindSaveReg(
-          RegName, "b" + std::to_string(TargetReg - IA64::B0));
+          RegName, "b" + std::to_string(TargetReg - IA64::B0), SlotOffset);
     } else {
       getTargetStreamer().emitUnwindSaveReg(
-          RegName, getContext().getRegisterInfo()->getName(TargetReg));
+          RegName, getContext().getRegisterInfo()->getName(TargetReg),
+          SlotOffset);
     }
     return false;
   }
@@ -3953,7 +3955,7 @@ bool IA64AsmParser::parseDirectiveSave() {
     return true;
   if (parseDirectiveEOL())
     return true;
-  getTargetStreamer().emitUnwindSaveReg(RegName, TargetName);
+  getTargetStreamer().emitUnwindSaveReg(RegName, TargetName, SlotOffset);
   return false;
 }
 
@@ -3968,7 +3970,8 @@ bool IA64AsmParser::parseDirectiveSaveReg() {
     return true;
   if (parseDirectiveEOL())
     return true;
-  getTargetStreamer().emitUnwindSaveReg(RegName, TargetName);
+  uint64_t SlotOffset = InExplicitBundle ? ExplicitSlots.size() : 0;
+  getTargetStreamer().emitUnwindSaveReg(RegName, TargetName, SlotOffset);
   return false;
 }
 
@@ -3984,10 +3987,11 @@ bool IA64AsmParser::parseDirectiveSaveMem(bool IsPspRel) {
     return true;
   if (parseDirectiveEOL())
     return true;
+  uint64_t SlotOffset = InExplicitBundle ? ExplicitSlots.size() : 0;
   if (IsPspRel)
-    getTargetStreamer().emitUnwindSavePsp(RegName, Offset);
+    getTargetStreamer().emitUnwindSavePsp(RegName, Offset, SlotOffset);
   else
-    getTargetStreamer().emitUnwindSaveSp(RegName, Offset);
+    getTargetStreamer().emitUnwindSaveSp(RegName, Offset, SlotOffset);
   return false;
 }
 
@@ -4037,7 +4041,8 @@ bool IA64AsmParser::parseDirectiveFframe() {
     return true;
   if (parseDirectiveEOL())
     return true;
-  getTargetStreamer().emitUnwindFframe(FrameSize);
+  uint64_t SlotOffset = InExplicitBundle ? ExplicitSlots.size() : 0;
+  getTargetStreamer().emitUnwindFframe(FrameSize, SlotOffset);
   return false;
 }
 
@@ -4048,7 +4053,8 @@ bool IA64AsmParser::parseDirectiveVframe() {
     return true;
   if (parseDirectiveEOL())
     return true;
-  getTargetStreamer().emitUnwindVframe(FrameReg);
+  uint64_t SlotOffset = InExplicitBundle ? ExplicitSlots.size() : 0;
+  getTargetStreamer().emitUnwindVframe(FrameReg, SlotOffset);
   return false;
 }
 
@@ -4058,10 +4064,11 @@ bool IA64AsmParser::parseDirectiveVframeMem(bool IsPspRel) {
     return true;
   if (parseDirectiveEOL())
     return true;
+  uint64_t SlotOffset = InExplicitBundle ? ExplicitSlots.size() : 0;
   if (IsPspRel)
-    getTargetStreamer().emitUnwindVframePsp(Offset);
+    getTargetStreamer().emitUnwindVframePsp(Offset, SlotOffset);
   else
-    getTargetStreamer().emitUnwindSaveSp("psp", Offset);
+    getTargetStreamer().emitUnwindSaveSp("psp", Offset, SlotOffset);
   return false;
 }
 
@@ -4143,7 +4150,8 @@ bool IA64AsmParser::parseDirectiveRestore() {
   }
   if (parseDirectiveEOL())
     return true;
-  getTargetStreamer().emitUnwindRestoreSp();
+  uint64_t SlotOffset = InExplicitBundle ? ExplicitSlots.size() : 0;
+  getTargetStreamer().emitUnwindRestoreSp(SlotOffset);
   return false;
 }
 

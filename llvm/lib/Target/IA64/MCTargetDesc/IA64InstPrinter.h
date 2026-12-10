@@ -15,7 +15,10 @@
 #define LLVM_LIB_TARGET_IA64_MCTARGETDESC_IA64INSTPRINTER_H
 
 #include "IA64MCTargetDesc.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/MC/MCInstPrinter.h"
+#include <string>
+#include <utility>
 
 namespace llvm {
 
@@ -39,12 +42,15 @@ public:
   void printInst(const MCInst *MI, uint64_t Address, StringRef Annot,
                  const MCSubtargetInfo &STI, raw_ostream &OS) override;
 
-  void printBundle(const MCInst *MI, uint64_t Address,
-                   const MCSubtargetInfo &STI, raw_ostream &OS);
+  void printBundle(
+      const MCInst *MI, uint64_t Address, const MCSubtargetInfo &STI,
+      raw_ostream &OS,
+      ArrayRef<std::pair<unsigned, std::string>> SlotDirectives = {});
 
 private:
   void printSingleInst(const MCInst *MI, uint64_t Address,
                        const MCSubtargetInfo &STI, raw_ostream &OS);
+  void printAllocInst(const MCInst *MI, raw_ostream &OS);
   void printOperand(const MCInst *MI, unsigned OpNo, raw_ostream &OS);
   void printPredicateOperand(const MCInst *MI, unsigned OpNo, raw_ostream &OS);
 };

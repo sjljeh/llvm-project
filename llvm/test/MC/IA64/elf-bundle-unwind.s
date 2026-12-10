@@ -47,7 +47,7 @@ elf_func:
 // OBJ: B2: epilogue(t=5, ecount=0)
 
 // DISASM: <elf_func>:
-// DISASM: alloc r35 = ar.pfs, 0x7, 0x5, 0x0
+// DISASM: alloc r35 = ar.pfs, 0x0, 0x5, 0x2, 0x0
 // DISASM: addl r14 = 0x0, r1 ;;
 // DISASM: ld8 r15 = [r14]
 // DISASM: R_IA_64_LTOFF22X	ext_var

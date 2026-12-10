@@ -1682,11 +1682,12 @@ let AddedComplexity = 5 in
 def : Pat<(i64 simm22_imm:$imm), (ADDL simm22_imm:$imm, R0)>;
 
 // Symbol address and function pointer materialization.
-def : Pat<(IA64load_global_addr texternalsym:$sym),  (PSEUDO_LOAD_GLOBAL_ADDR texternalsym:$sym)>;
-def : Pat<(IA64load_global_addr tconstpool:$sym),    (PSEUDO_LOAD_GLOBAL_ADDR tconstpool:$sym)>;
-def : Pat<(IA64load_global_addr tjumptable:$sym),    (PSEUDO_LOAD_GLOBAL_ADDR tjumptable:$sym)>;
-def : Pat<(IA64load_global_addr tblockaddress:$sym), (PSEUDO_LOAD_GLOBAL_ADDR tblockaddress:$sym)>;
-def : Pat<(IA64load_fptr texternalsym:$sym),         (PSEUDO_LOAD_FPTR texternalsym:$sym)>;
+def : Pat<(IA64load_global_addr tglobaltlsaddr:$sym), (PSEUDO_LOAD_GLOBAL_ADDR tglobaltlsaddr:$sym)>;
+def : Pat<(IA64load_global_addr texternalsym:$sym),   (PSEUDO_LOAD_GLOBAL_ADDR texternalsym:$sym)>;
+def : Pat<(IA64load_global_addr tconstpool:$sym),     (PSEUDO_LOAD_GLOBAL_ADDR tconstpool:$sym)>;
+def : Pat<(IA64load_global_addr tjumptable:$sym),     (PSEUDO_LOAD_GLOBAL_ADDR tjumptable:$sym)>;
+def : Pat<(IA64load_global_addr tblockaddress:$sym),  (PSEUDO_LOAD_GLOBAL_ADDR tblockaddress:$sym)>;
+def : Pat<(IA64load_fptr texternalsym:$sym),          (PSEUDO_LOAD_FPTR texternalsym:$sym)>;
 
 // Integer ALU.
 def : Pat<(add GR:$r2, GR:$r3),                  (ADD GR:$r2, GR:$r3)>;

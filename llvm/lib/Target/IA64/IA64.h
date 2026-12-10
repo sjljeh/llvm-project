@@ -56,6 +56,12 @@ enum TOF : unsigned char {
   MO_DLLIMPORT = 10,
   /// Direct call target (Windows emits .<fn> code entry; ELF emits <fn>).
   MO_CALL_TARGET = 11,
+  /// ELF GOT slot for dynamic TLS module ID (@ltoff(@dtpmod(sym))).
+  MO_LTOFF_DTPMOD = 12,
+  /// ELF GOT slot for dynamic TLS offset (@ltoff(@dtprel(sym))).
+  MO_LTOFF_DTPREL = 13,
+  /// ELF dynamic TLS offset (@dtprel(sym)).
+  MO_DTPREL = 14,
 };
 
 } // end namespace IA64II

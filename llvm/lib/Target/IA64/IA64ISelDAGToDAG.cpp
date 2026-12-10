@@ -827,6 +827,18 @@ void IA64DAGToDAGISel::Select(SDNode *N) {
     return;
   }
 
+  case IA64ISD::ST8_SPILL: {
+    auto *MN = cast<MemIntrinsicSDNode>(N);
+    SDValue Ops[] = {N->getOperand(1), N->getOperand(2), getP0(),
+                     N->getOperand(0)};
+    SDNode *Res =
+        CurDAG->getMachineNode(IA64::ST8_SPILL, DL, MVT::Other, Ops);
+    CurDAG->setNodeMemRefs(cast<MachineSDNode>(Res), {MN->getMemOperand()});
+    ReplaceUses(SDValue(N, 0), SDValue(Res, 0));
+    CurDAG->RemoveDeadNode(N);
+    return;
+  }
+
   case ISD::ATOMIC_CMP_SWAP: {
     auto *AN = cast<AtomicSDNode>(N);
     SDValue Chain = AN->getChain();

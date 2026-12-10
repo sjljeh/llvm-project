@@ -636,6 +636,8 @@ const char *IA64TargetLowering::getTargetNodeName(unsigned Opcode) const {
     return "IA64ISD::FETCHADD4_ACQ";
   case IA64ISD::FETCHADD4_REL:
     return "IA64ISD::FETCHADD4_REL";
+  case IA64ISD::ST8_SPILL:
+    return "IA64ISD::ST8_SPILL";
   }
   return nullptr;
 }
@@ -985,6 +987,9 @@ SDValue IA64TargetLowering::LowerFormalArguments(
       int VarArgsFI = MFI.CreateFixedObject(
           NumHomeRegs * 8U, HomeStartOffset, /*IsImmutable=*/false);
       IA64MFI->setVarArgsFrameIndex(VarArgsFI);
+      // Homing unused argument registers with NaT-safe st8.spill updates
+      // ar.unat, which is callee-saved on IA-64.
+      IA64MFI->setNeedsUnatSave(true);
 
       SDValue BasePtr = DAG.getFrameIndex(VarArgsFI, MVT::i64);
       for (unsigned Slot = FirstVarArgSlot; Slot < 8; ++Slot) {
@@ -997,9 +1002,12 @@ SDValue IA64TargetLowering::LowerFormalArguments(
                 ? BasePtr
                 : DAG.getNode(ISD::ADD, DL, MVT::i64, BasePtr,
                               DAG.getConstant(ByteOff, DL, MVT::i64));
-        OutChains.push_back(DAG.getStore(
-            Chain, DL, Val, StorePtr,
-            MachinePointerInfo::getFixedStack(MF, VarArgsFI, ByteOff)));
+        MachineMemOperand *MMO = MF.getMachineMemOperand(
+            MachinePointerInfo::getFixedStack(MF, VarArgsFI, ByteOff),
+            MachineMemOperand::MOStore, 8, Align(8));
+        OutChains.push_back(DAG.getMemIntrinsicNode(
+            IA64ISD::ST8_SPILL, DL, DAG.getVTList(MVT::Other),
+            {Chain, StorePtr, Val}, MVT::i64, MMO));
       }
     } else {
       int VarArgsFI = MFI.CreateFixedObject(
@@ -1496,19 +1504,21 @@ SDValue IA64TargetLowering::lowerGlobalTLSAddress(SDValue Op,
   auto *N = cast<GlobalAddressSDNode>(Op);
   const GlobalValue *GV = N->getGlobal();
   SDLoc DL(Op);
-  SDValue TP = DAG.getCopyFromReg(DAG.getEntryNode(), DL, IA64::R13, MVT::i64);
 
-  if (Subtarget.isTargetWindows()) {
-    // Windows IA-64 implicit TLS:
+  if (Subtarget.isTargetCOFF()) {
+    // Windows IA-64 implicit TLS (r13 = TEB, TEB->ThreadLocalStoragePointer at
+    // offset 0x58):
     //   base = *(uint64_t **)(*(uint64_t *)(r13 + 0x58) + 8 * _tls_index)
     //   addr = base + @secrel(tls_var)
+    SDValue TP =
+        DAG.getCopyFromReg(DAG.getEntryNode(), DL, IA64::R13, MVT::i64);
     SDValue TLSPtrField = DAG.getNode(ISD::ADD, DL, MVT::i64, TP,
                                       DAG.getConstant(0x58, DL, MVT::i64));
     SDValue TLSArray = DAG.getLoad(MVT::i64, DL, DAG.getEntryNode(),
                                    TLSPtrField, MachinePointerInfo());
 
     SDValue IdxSym = DAG.getTargetExternalSymbol("_tls_index", MVT::i64,
-                                                 IA64II::MO_GPREL);
+                                                 IA64II::MO_LTOFF);
     SDValue IdxAddr =
         DAG.getNode(IA64ISD::LOAD_GLOBAL_ADDR, DL, MVT::i64, IdxSym);
     SDValue TLSIdx =
@@ -1532,14 +1542,56 @@ SDValue IA64TargetLowering::lowerGlobalTLSAddress(SDValue Op,
     return Addr;
   }
 
-  // ELF Variant I TLS (r13 = tp): Local-Exec (@tprel) vs Initial-Exec
-  // (@ltoff(@tprel)).
+  // ELF64 IA-64 Variant I TLS (Thread Pointer in r13):
+  //   LocalExec:      addl r = @tprel(sym), r0 ;; add r = r, r13
+  //   InitialExec:    addl r = @ltoff(@tprel(sym)), gp ;; ld8 r = [r] ;;
+  //                   add r = r, r13
+  //   GeneralDynamic / LocalDynamic:
+  //                   out0 = *(gp + @ltoff(@dtpmod(sym)))
+  //                   out1 = *(gp + @ltoff(@dtprel(sym)))
+  //                   r8   = __tls_get_addr(out0, out1)
   TLSModel::Model Model = getTargetMachine().getTLSModel(GV);
-  unsigned Flags = (Model == TLSModel::LocalExec) ? IA64II::MO_TPREL
-                                                  : IA64II::MO_LTOFF_TPREL;
-  SDValue Sym = DAG.getTargetGlobalAddress(GV, DL, MVT::i64, 0, Flags);
-  SDValue Off = DAG.getNode(IA64ISD::LOAD_GLOBAL_ADDR, DL, MVT::i64, Sym);
-  SDValue Addr = DAG.getNode(ISD::ADD, DL, MVT::i64, TP, Off);
+  SDValue Addr;
+  switch (Model) {
+  case TLSModel::LocalExec:
+  case TLSModel::InitialExec: {
+    SDValue TP =
+        DAG.getCopyFromReg(DAG.getEntryNode(), DL, IA64::R13, MVT::i64);
+    unsigned Flags = (Model == TLSModel::LocalExec) ? IA64II::MO_TPREL
+                                                    : IA64II::MO_LTOFF_TPREL;
+    SDValue Sym = DAG.getTargetGlobalAddress(GV, DL, MVT::i64, 0, Flags);
+    SDValue Off = DAG.getNode(IA64ISD::LOAD_GLOBAL_ADDR, DL, MVT::i64, Sym);
+    Addr = DAG.getNode(ISD::ADD, DL, MVT::i64, TP, Off);
+    break;
+  }
+  case TLSModel::GeneralDynamic:
+  case TLSModel::LocalDynamic: {
+    SDValue ModSym = DAG.getTargetGlobalAddress(GV, DL, MVT::i64, 0,
+                                                IA64II::MO_LTOFF_DTPMOD);
+    SDValue ModId =
+        DAG.getNode(IA64ISD::LOAD_GLOBAL_ADDR, DL, MVT::i64, ModSym);
+
+    SDValue OffSym = DAG.getTargetGlobalAddress(GV, DL, MVT::i64, 0,
+                                                IA64II::MO_LTOFF_DTPREL);
+    SDValue DtpOff =
+        DAG.getNode(IA64ISD::LOAD_GLOBAL_ADDR, DL, MVT::i64, OffSym);
+
+    Type *Int64Ty = Type::getInt64Ty(*DAG.getContext());
+    ArgListTy Args;
+    Args.emplace_back(ModId, Int64Ty);
+    Args.emplace_back(DtpOff, Int64Ty);
+
+    TargetLowering::CallLoweringInfo CLI(DAG);
+    CLI.setDebugLoc(DL)
+        .setChain(DAG.getEntryNode())
+        .setLibCallee(CallingConv::C, Int64Ty,
+                      DAG.getExternalSymbol("__tls_get_addr", MVT::i64),
+                      std::move(Args));
+    Addr = LowerCallTo(CLI).first;
+    break;
+  }
+  }
+
   if (N->getOffset() != 0)
     Addr = DAG.getNode(ISD::ADD, DL, MVT::i64, Addr,
                        DAG.getConstant(N->getOffset(), DL, MVT::i64));
