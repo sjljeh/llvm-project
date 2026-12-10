@@ -473,9 +473,28 @@ void IA64FrameLowering::processFunctionBeforeFrameFinalized(
           break;
       }
     }
+    bool NeedsTwoScavSlots =
+        STI.isTargetWindows() && !hasReservedCallFrame(MF);
+    for (const MachineBasicBlock &MBB : MF) {
+      for (const MachineInstr &MI : MBB) {
+        unsigned Opc = MI.getOpcode();
+        if (Opc == IA64::PSEUDO_STBR_FI || Opc == IA64::PSEUDO_STPR_FI ||
+            Opc == IA64::PSEUDO_COPY_BR) {
+          NeedsTwoScavSlots = true;
+          NeedsScavSlot = true;
+          break;
+        }
+      }
+      if (NeedsTwoScavSlots)
+        break;
+    }
     if (NeedsScavSlot) {
-      int ScavFI = MFI.CreateSpillStackObject(8, Align(8));
-      RS->addScavengingFrameIndex(ScavFI);
+      RS->addScavengingFrameIndex(MFI.CreateSpillStackObject(8, Align(8)));
+      // BR/PR spill pseudos (PSEUDO_STBR_FI / PSEUDO_STPR_FI) and Windows
+      // dynamic call-frame probing can require two simultaneously live
+      // scavenged GRs when TotalOff != 0 (TmpGR + AddrReg).
+      if (NeedsTwoScavSlots)
+        RS->addScavengingFrameIndex(MFI.CreateSpillStackObject(8, Align(8)));
     }
   }
 }
@@ -519,6 +538,9 @@ void IA64FrameLowering::emitPrologue(MachineFunction &MF,
     if (!MBB.isLiveIn(IA64::R33))
       MBB.addLiveIn(IA64::R33);
   }
+
+  if (MFI.isReturnAddressTaken())
+    MF.getRegInfo().clearKillFlags(IA64::B0);
 
   // Save RSE / call-clobbered state into stacked locals (expanded once
   // IA64RSEFrameFinalizer assigns compact stacked local indices and emits
@@ -818,6 +840,7 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
     IA64MFI->setNumLocals(0);
     IA64MFI->setNumOuts(0);
     IA64MFI->setUsesAlloc(false);
+    MF.getRegInfo().clearKillFlags(IA64::B0);
     for (MachineBasicBlock &MBB : MF)
       if (!MBB.isLiveIn(IA64::B0))
         MBB.addLiveIn(IA64::B0);
@@ -1063,6 +1086,7 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
 
   emitEntryAlloc(MF.front());
   if (!NeedRpSave) {
+    MF.getRegInfo().clearKillFlags(IA64::B0);
     for (MachineBasicBlock &MBB : MF)
       if (!MBB.isLiveIn(IA64::B0))
         MBB.addLiveIn(IA64::B0);
