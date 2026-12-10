@@ -8,7 +8,11 @@
 
 #include "AlphaTargetStreamer.h"
 #include "llvm/BinaryFormat/ELF.h"
+#include "llvm/MC/MCContext.h"
+#include "llvm/MC/MCExpr.h"
+#include "llvm/MC/MCObjectFileInfo.h"
 #include "llvm/MC/MCSymbolELF.h"
+#include "llvm/Support/Alignment.h"
 #include "llvm/Support/FormattedStream.h"
 
 using namespace llvm;
@@ -16,6 +20,11 @@ using namespace llvm;
 AlphaTargetStreamer::AlphaTargetStreamer(MCStreamer &S) : MCTargetStreamer(S) {}
 
 void AlphaTargetStreamer::emitDirectiveUsePV(MCSymbol *Sym, StringRef Kind) {}
+
+void AlphaTargetStreamer::emitCOFFRuntimeFunction(
+    const MCSymbol *BeginSym, const MCSymbol *EndSym,
+    const MCExpr *ExceptionHandler, const MCExpr *HandlerData,
+    const MCSymbol *PrologEndSym, bool IsAlpha32) {}
 
 AlphaTargetAsmStreamer::AlphaTargetAsmStreamer(MCStreamer &S,
                                                formatted_raw_ostream &OS)
@@ -30,8 +39,51 @@ AlphaTargetELFStreamer::AlphaTargetELFStreamer(MCStreamer &S)
 
 void AlphaTargetELFStreamer::emitDirectiveUsePV(MCSymbol *Sym, StringRef Kind) {
   auto *ESym = cast<MCSymbolELF>(Sym);
-  if (Kind == "std")
-    ESym->setOther(ELF::STO_ALPHA_STD_GPLOAD);
-  else if (Kind == "no")
-    ESym->setOther(ELF::STO_ALPHA_NOPV);
+  unsigned Other = 0;
+  if (Kind.equals_insensitive("std"))
+    Other = ELF::STO_ALPHA_STD_GPLOAD;
+  else if (Kind.equals_insensitive("no"))
+    Other = ELF::STO_ALPHA_NOPV;
+  else
+    return;
+  // Preserve lower 2 visibility bits (STV_*) while setting STO_ALPHA_*.
+  ESym->setOther((ESym->getOther() & 0x3) | Other);
+}
+
+AlphaTargetCOFFStreamer::AlphaTargetCOFFStreamer(MCStreamer &S)
+    : AlphaTargetStreamer(S) {}
+
+void AlphaTargetCOFFStreamer::emitCOFFRuntimeFunction(
+    const MCSymbol *BeginSym, const MCSymbol *EndSym,
+    const MCExpr *ExceptionHandler, const MCExpr *HandlerData,
+    const MCSymbol *PrologEndSym, bool IsAlpha32) {
+  if (!BeginSym || !EndSym)
+    return;
+  MCStreamer &S = getStreamer();
+  MCContext &Ctx = S.getContext();
+  const MCSymbol *PrologEnd = PrologEndSym ? PrologEndSym : BeginSym;
+  MCSection *TextSec = S.getCurrentSectionOnly();
+  if (!TextSec)
+    TextSec = Ctx.getObjectFileInfo()->getTextSection();
+  MCSection *PDataSec = S.getAssociatedPDataSection(TextSec);
+  if (!PDataSec)
+    return;
+
+  unsigned PtrSize = IsAlpha32 ? 4 : 8;
+  const MCExpr *Zero = MCConstantExpr::create(0, Ctx);
+  const MCExpr *BeginExpr = MCSymbolRefExpr::create(BeginSym, Ctx);
+  const MCExpr *EndExpr = MCSymbolRefExpr::create(EndSym, Ctx);
+  const MCExpr *HandlerExpr = ExceptionHandler ? ExceptionHandler : Zero;
+  const MCExpr *HandlerDataExpr = HandlerData ? HandlerData : Zero;
+  const MCExpr *PrologEndExpr = MCSymbolRefExpr::create(PrologEnd, Ctx);
+
+  S.pushSection();
+  S.switchSection(PDataSec);
+  S.emitValueToAlignment(Align(PtrSize));
+  S.emitValue(BeginExpr, PtrSize);
+  S.emitValue(EndExpr, PtrSize);
+  S.emitValue(HandlerExpr, PtrSize);
+  S.emitValue(HandlerDataExpr, PtrSize);
+  S.emitValue(PrologEndExpr, PtrSize);
+  S.popSection();
 }

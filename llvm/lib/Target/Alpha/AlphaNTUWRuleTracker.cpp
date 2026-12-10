@@ -61,25 +61,15 @@ public:
     CurrentMI = nullptr;
   }
 
-  /// The Alpha register definitions carry no hardware encoding; the number
-  /// is in the name (R0-R31, F0-F31).
-  std::optional<unsigned> numberOf(unsigned R) const {
-    StringRef Name = MRI.getName(R);
-    unsigned Num;
-    if (Name.size() < 2 || Name.drop_front().getAsInteger(10, Num) || Num > 31)
-      return std::nullopt;
-    return Num;
-  }
-
   std::optional<Reg> mapRegister(unsigned R) const override {
-    std::optional<unsigned> Num = numberOf(R);
-    if (!Num)
+    uint16_t Num = MRI.getEncodingValue(R);
+    if (Num > 31)
       return std::nullopt;
     if (MRI.getRegClass(Alpha::GPRCRegClassID).contains(R))
-      return Reg{RegClass::GPR, uint8_t(*Num)};
+      return Reg{RegClass::GPR, uint8_t(Num)};
     if (MRI.getRegClass(Alpha::F8RCRegClassID).contains(R) ||
         MRI.getRegClass(Alpha::F4RCRegClassID).contains(R))
-      return Reg{RegClass::FPR, uint8_t(*Num)};
+      return Reg{RegClass::FPR, uint8_t(Num)};
     return std::nullopt;
   }
 

@@ -200,7 +200,7 @@ class CmpOpFrag<dag res> : PatFrag<(ops node:$R), res>;
 
 //Pseudo ops for selection
 
-let hasSideEffects = 0, mayLoad = 0, mayStore = 0 in
+let isCodeGenOnly = 1, hasSideEffects = 0, mayLoad = 0, mayStore = 0 in
 def UNOP : InstAlpha<0x0B, "unop", s_nop> {
   let OutOperandList = (outs);
   let InOperandList = (ins);
@@ -381,6 +381,19 @@ def MULQr : OForm< 0x13, 0x20, "mulq $RA,$RB,$RC",
                    [(set GPRC:$RC, (mul GPRC:$RA, GPRC:$RB))], s_imulq>;
 def MULQi : OFormL<0x13, 0x20, "mulq $RA,$L,$RC",
                    [(set GPRC:$RC, (mul GPRC:$RA, immUExt8:$L))], s_imulq>;
+// Integer arithmetic with overflow trap (/v, Alpha ARM Section 4.4).
+def ADDLVr : OForm< 0x10, 0x40, "addl/v $RA,$RB,$RC", [], s_iadd>;
+def ADDLVi : OFormL<0x10, 0x40, "addl/v $RA,$L,$RC",  [], s_iadd>;
+def ADDQVr : OForm< 0x10, 0x60, "addq/v $RA,$RB,$RC", [], s_iadd>;
+def ADDQVi : OFormL<0x10, 0x60, "addq/v $RA,$L,$RC",  [], s_iadd>;
+def SUBLVr : OForm< 0x10, 0x49, "subl/v $RA,$RB,$RC", [], s_iadd>;
+def SUBLVi : OFormL<0x10, 0x49, "subl/v $RA,$L,$RC",  [], s_iadd>;
+def SUBQVr : OForm< 0x10, 0x69, "subq/v $RA,$RB,$RC", [], s_iadd>;
+def SUBQVi : OFormL<0x10, 0x69, "subq/v $RA,$L,$RC",  [], s_iadd>;
+def MULLVr : OForm< 0x13, 0x40, "mull/v $RA,$RB,$RC", [], s_imull>;
+def MULLVi : OFormL<0x13, 0x40, "mull/v $RA,$L,$RC",  [], s_imull>;
+def MULQVr : OForm< 0x13, 0x60, "mulq/v $RA,$RB,$RC", [], s_imulq>;
+def MULQVi : OFormL<0x13, 0x60, "mulq/v $RA,$L,$RC",  [], s_imulq>;
 defm ADD   : all_inst<0x10, 0x00, 0x20, "add",   BinOpFrag<(add node:$LHS, node:$RHS)>, s_iadd>;
 defm S4ADD : all_inst<0x10, 0x02, 0x22, "s4add", add4, s_iadd>;
 defm S8ADD : all_inst<0x10, 0x12, 0x32, "s8add", add8, s_iadd>;
@@ -565,7 +578,8 @@ def : Pat<(setune GPRC:$X, immUExt8:$Y), (CMPEQi (CMPEQi GPRC:$X, immUExt8:$Y), 
 // restores (see AlphaFrameLowering::processFunctionBeforeFrameFinalized), so
 // MachineVerifier does not see an undefined $26 use after calls and
 // shrink-wrapping is not pinned to return blocks.
-let isReturn = 1, isTerminator = 1, isBarrier = 1, Ra = 31, Rb = 26, disp = 1 in {
+let isCodeGenOnly = 1, isReturn = 1, isTerminator = 1, isBarrier = 1,
+    RA = 31, RB = 26, DISP = 1 in {
   let Uses = [R26] in
   def RETDAG : MbrForm< 0x1A, 0x02, (ins), "ret $$31,($$26),1", s_jsr>; //Return from subroutine
   def RETDAGp : MbrpForm< 0x1A, 0x02, (ins), "ret $$31,($$26),1", [(retflag)], s_jsr>; //Return from subroutine
@@ -592,13 +606,14 @@ let isTerminator = 1, hasSideEffects = 1, isBarrier = 1, hasCtrlDep = 1,
       [(catchret bb:$dst, bb:$from)], s_jsr>;
 }
 
-let isBranch = 1, isTerminator = 1, isBarrier = 1, isIndirectBranch = 1, Ra = 31, disp = 0 in
-def JMP : MbrpForm< 0x1A, 0x00, (ins GPRC:$RS), "jmp $$31,($RS),0", 
-          [(brind GPRC:$RS)], s_jsr>; //Jump
+let isCodeGenOnly = 1, isBranch = 1, isTerminator = 1, isBarrier = 1,
+    isIndirectBranch = 1, RA = 31, DISP = 0 in
+def JMP : MbrpForm< 0x1A, 0x00, (ins GPRC:$RB), "jmp $$31,($RB),0",
+          [(brind GPRC:$RB)], s_jsr>; //Jump
 
 // BFormD is the branch format and marks its instructions as terminators, but
 // a call is not one: PEI must place callee-saved reloads after it.
-let isCall = 1, isBranch = 0, isTerminator = 0, Ra = 26,
+let isCodeGenOnly = 1, isCall = 1, isBranch = 0, isTerminator = 0, RA = 26,
     Defs = [R0, R1, R2, R3, R4, R5, R6, R7, R8, R16, R17, R18, R19,
             R20, R21, R22, R23, R24, R25, R26, R27, R28, R29,
             F0, F1,
@@ -606,7 +621,7 @@ let isCall = 1, isBranch = 0, isTerminator = 0, Ra = 26,
             F20, F21, F22, F23, F24, F25, F26, F27, F28, F29, F30] in {
     def BSR : BFormD<0x34, "bsr $$26,$$$DISP..ng", [], s_jsr>; //Branch to subroutine
 }
-let isCall = 1, Ra = 26, Rb = 27, disp = 0,
+let isCodeGenOnly = 1, isCall = 1, RA = 26, RB = 27, DISP = 0,
     Defs = [R0, R1, R2, R3, R4, R5, R6, R7, R8, R16, R17, R18, R19,
             R20, R21, R22, R23, R24, R25, R26, R27, R28, R29,
             F0, F1,
@@ -635,35 +650,47 @@ let isCall = 1, isCodeGenOnly = 1, hasNoSchedulingInfo = 1,
 
 // ELF OSF/ABI division/remainder helpers (__divq/__divqu/__remq/__remqu)
 // take inputs in $24/$25, return in $27, link in $23, and preserve $24/$25/$26/$29.
-let isCall = 1, Ra = 23, Rb = 27, disp = 0,
+let isCodeGenOnly = 1, isCall = 1, RA = 23, RB = 27, DISP = 0,
     Defs = [R23, R27, R28], Uses = [R24, R25, R27] in
   def JSRs : MbrForm< 0x1A, 0x01, (ins), "jsr $$23,($$27),0", s_jsr>; //Jump to div or rem
 
-
-def JSR_COROUTINE : MbrForm< 0x1A, 0x03, (ins GPRC:$RD, GPRC:$RS, s14imm:$DISP), "jsr_coroutine $RD,($RS),$DISP", s_jsr>; //Jump to subroutine return
+// Architectural 3-operand jump / call / return / coroutine forms (Alpha ARM 4.3).
+def JMP_R         : MbrForm<0x1A, 0x00, (ins GPRC:$RA, GPRC:$RB, s14imm:$DISP),
+                            "jmp $RA,($RB),$DISP", s_jsr>;
+def JSR_R         : MbrForm<0x1A, 0x01, (ins GPRC:$RA, GPRC:$RB, s14imm:$DISP),
+                            "jsr $RA,($RB),$DISP", s_jsr>;
+def RET_R         : MbrForm<0x1A, 0x02, (ins GPRC:$RA, GPRC:$RB, s14imm:$DISP),
+                            "ret $RA,($RB),$DISP", s_jsr>;
+def JSR_COROUTINE : MbrForm<0x1A, 0x03, (ins GPRC:$RA, GPRC:$RB, s14imm:$DISP),
+                            "jsr_coroutine $RA,($RB),$DISP", s_jsr>;
 
 
 let OutOperandList = (outs GPRC:$RA), InOperandList = (ins s64imm:$DISP, GPRC:$RB) in {
 def LDQ   : MForm<0x29, 1, "ldq $RA,$DISP($RB)",
                  [(set GPRC:$RA, (load (add GPRC:$RB, immSExt16:$DISP)))], s_ild>;
-let mayLoad = 1 in
+let mayLoad = 1, DecoderMethod = "decodeLDQU" in
 def LDQ_U : MForm<0x0B, 1, "ldq_u $RA,$DISP($RB)",
                  [(set GPRC:$RA, (Alpha_ldq_u (add GPRC:$RB, immSExt16:$DISP)))], s_ild>;
+let isCodeGenOnly = 1 in {
 def LDQr  : MForm<0x29, 1, "ldq $RA,$DISP($RB)\t\t!gprellow",
                  [(set GPRC:$RA, (load (Alpha_gprello tglobaladdr:$DISP, GPRC:$RB)))], s_ild>;
 def LDQq1 : MForm<0x29, 1, "ldq $RA,$DISP($RB)\t\t!refq1",
                  [(set GPRC:$RA, (load (Alpha_refq1 tglobaladdr:$DISP, GPRC:$RB)))], s_ild>;
+}
 def LDL   : MForm<0x28, 1, "ldl $RA,$DISP($RB)",
                  [(set GPRC:$RA, (sextloadi32 (add GPRC:$RB, immSExt16:$DISP)))], s_ild>;
+let isCodeGenOnly = 1 in
 def LDLr  : MForm<0x28, 1, "ldl $RA,$DISP($RB)\t\t!gprellow",
                  [(set GPRC:$RA, (sextloadi32 (Alpha_gprello tglobaladdr:$DISP, GPRC:$RB)))], s_ild>;
 let Predicates = [HasBWX] in {
 def LDBU  : MForm<0x0A, 1, "ldbu $RA,$DISP($RB)",
                  [(set GPRC:$RA, (zextloadi8 (add GPRC:$RB, immSExt16:$DISP)))], s_ild>;
+let isCodeGenOnly = 1 in
 def LDBUr : MForm<0x0A, 1, "ldbu $RA,$DISP($RB)\t\t!gprellow",
                  [(set GPRC:$RA, (zextloadi8 (Alpha_gprello tglobaladdr:$DISP, GPRC:$RB)))], s_ild>;
 def LDWU  : MForm<0x0C, 1, "ldwu $RA,$DISP($RB)",
                  [(set GPRC:$RA, (zextloadi16 (add GPRC:$RB, immSExt16:$DISP)))], s_ild>;
+let isCodeGenOnly = 1 in
 def LDWUr : MForm<0x0C, 1, "ldwu $RA,$DISP($RB)\t\t!gprellow",
                  [(set GPRC:$RA, (zextloadi16 (Alpha_gprello tglobaladdr:$DISP, GPRC:$RB)))], s_ild>;
 }
@@ -674,19 +701,23 @@ let OutOperandList = (outs), InOperandList = (ins GPRC:$RA, s64imm:$DISP, GPRC:$
 let Predicates = [HasBWX] in {
 def STB   : MForm<0x0E, 0, "stb $RA,$DISP($RB)",
                  [(truncstorei8 GPRC:$RA, (add GPRC:$RB, immSExt16:$DISP))], s_ist>;
+let isCodeGenOnly = 1 in
 def STBr  : MForm<0x0E, 0, "stb $RA,$DISP($RB)\t\t!gprellow",
                  [(truncstorei8 GPRC:$RA, (Alpha_gprello tglobaladdr:$DISP, GPRC:$RB))], s_ist>;
 def STW   : MForm<0x0D, 0, "stw $RA,$DISP($RB)",
                  [(truncstorei16 GPRC:$RA, (add GPRC:$RB, immSExt16:$DISP))], s_ist>;
+let isCodeGenOnly = 1 in
 def STWr  : MForm<0x0D, 0, "stw $RA,$DISP($RB)\t\t!gprellow",
                  [(truncstorei16 GPRC:$RA, (Alpha_gprello tglobaladdr:$DISP, GPRC:$RB))], s_ist>;
 }
 def STL   : MForm<0x2C, 0, "stl $RA,$DISP($RB)",
                  [(truncstorei32 GPRC:$RA, (add GPRC:$RB, immSExt16:$DISP))], s_ist>;
+let isCodeGenOnly = 1 in
 def STLr  : MForm<0x2C, 0, "stl $RA,$DISP($RB)\t\t!gprellow",
                  [(truncstorei32 GPRC:$RA, (Alpha_gprello tglobaladdr:$DISP, GPRC:$RB))], s_ist>;
 def STQ   : MForm<0x2D, 0, "stq $RA,$DISP($RB)",
                  [(store GPRC:$RA, (add GPRC:$RB, immSExt16:$DISP))], s_ist>;
+let isCodeGenOnly = 1 in
 def STQr  : MForm<0x2D, 0, "stq $RA,$DISP($RB)\t\t!gprellow",
                  [(store GPRC:$RA, (Alpha_gprello tglobaladdr:$DISP, GPRC:$RB))], s_ist>;
 let mayStore = 1 in
@@ -702,10 +733,11 @@ def : Pat<(Alpha_stq_u GPRC:$RA, GPRC:$RB), (STQ_U GPRC:$RA, 0, GPRC:$RB)>;
 let OutOperandList = (outs GPRC:$RA), InOperandList = (ins s64imm:$DISP, GPRC:$RB) in {
 def LDA   : MForm<0x08, 0, "lda $RA,$DISP($RB)",
                  [(set GPRC:$RA, (add GPRC:$RB, immSExt16:$DISP))], s_lda>;
-def LDAr  : MForm<0x08, 0, "lda $RA,$DISP($RB)\t\t!gprellow",
-                 [(set GPRC:$RA, (Alpha_gprello tglobaladdr:$DISP, GPRC:$RB))], s_lda>;  //Load address
 def LDAH  : MForm<0x09, 0, "ldah $RA,$DISP($RB)",
                  [], s_lda>;  //Load address high
+let isCodeGenOnly = 1 in {
+def LDAr  : MForm<0x08, 0, "lda $RA,$DISP($RB)\t\t!gprellow",
+                 [(set GPRC:$RA, (Alpha_gprello tglobaladdr:$DISP, GPRC:$RB))], s_lda>;  //Load address
 def LDAHr : MForm<0x09, 0, "ldah $RA,$DISP($RB)\t\t!gprelhigh",
                  [(set GPRC:$RA, (Alpha_gprelhi tglobaladdr:$DISP, GPRC:$RB))], s_lda>;  //Load address high
 // Alpha64 COFF 48-bit address relocations (REFQ3 -> sll 32 -> REFQ2 -> REFQ1).
@@ -727,28 +759,33 @@ def LDAHt : MForm<0x09, 0, "ldah $RA,$DISP($RB)\t\t!tprelhi",
                   [(set GPRC:$RA, (Alpha_tprelhi tglobaltlsaddr:$DISP,
                                    GPRC:$RB))], s_lda>;
 }
+}
 
 let OutOperandList = (outs), InOperandList = (ins F4RC:$RA, s64imm:$DISP, GPRC:$RB) in {
 def STS  : MForm<0x26, 0, "sts $RA,$DISP($RB)",
                 [(store F4RC:$RA, (add GPRC:$RB, immSExt16:$DISP))], s_fst>;
+let isCodeGenOnly = 1 in
 def STSr : MForm<0x26, 0, "sts $RA,$DISP($RB)\t\t!gprellow",
                 [(store F4RC:$RA, (Alpha_gprello tglobaladdr:$DISP, GPRC:$RB))], s_fst>;
 }
 let OutOperandList = (outs F4RC:$RA), InOperandList = (ins s64imm:$DISP, GPRC:$RB) in {
 def LDS  : MForm<0x22, 1, "lds $RA,$DISP($RB)",
                 [(set F4RC:$RA, (load (add GPRC:$RB, immSExt16:$DISP)))], s_fld>;
+let isCodeGenOnly = 1 in
 def LDSr : MForm<0x22, 1, "lds $RA,$DISP($RB)\t\t!gprellow",
                 [(set F4RC:$RA, (load (Alpha_gprello tglobaladdr:$DISP, GPRC:$RB)))], s_fld>;
 }
 let OutOperandList = (outs), InOperandList = (ins F8RC:$RA, s64imm:$DISP, GPRC:$RB) in {
 def STT  : MForm<0x27, 0, "stt $RA,$DISP($RB)",
                  [(store F8RC:$RA, (add GPRC:$RB, immSExt16:$DISP))], s_fst>;
+let isCodeGenOnly = 1 in
 def STTr : MForm<0x27, 0, "stt $RA,$DISP($RB)\t\t!gprellow",
                  [(store F8RC:$RA, (Alpha_gprello tglobaladdr:$DISP, GPRC:$RB))], s_fst>;
 }
 let OutOperandList = (outs F8RC:$RA), InOperandList = (ins s64imm:$DISP, GPRC:$RB) in {
 def LDT  : MForm<0x23, 1, "ldt $RA,$DISP($RB)",
                 [(set F8RC:$RA, (load (add GPRC:$RB, immSExt16:$DISP)))], s_fld>;
+let isCodeGenOnly = 1 in
 def LDTr : MForm<0x23, 1, "ldt $RA,$DISP($RB)\t\t!gprellow",
                 [(set F8RC:$RA, (load (Alpha_gprello tglobaladdr:$DISP, GPRC:$RB)))], s_fld>;
 }
@@ -847,22 +884,22 @@ def : Pat<(truncstorei8 GPRC:$DATA, GPRC:$addr),
           (STB GPRC:$DATA, 0, GPRC:$addr)>, Requires<[HasBWX]>;
 
 
-//load address, rellocated gpdist form
-let OutOperandList = (outs GPRC:$RA),
+//load address, relocated gpdisp form
+let isCodeGenOnly = 1, OutOperandList = (outs GPRC:$RA),
     InOperandList = (ins s16imm:$DISP, GPRC:$RB, s16imm:$NUM) in {
 def LDAg  : MForm<0x08, 0, "lda $RA,0($RB)\t\t!gpdisp!$NUM", [], s_lda>;  //Load address
 def LDAHg : MForm<0x09, 0, "ldah $RA,0($RB)\t\t!gpdisp!$NUM", [], s_lda>;  //Load address
 }
 
-//Load quad, rellocated literal form
-let OutOperandList = (outs GPRC:$RA), InOperandList = (ins s64imm:$DISP, GPRC:$RB) in 
+//Load quad, relocated literal / TLS GOT form
+let isCodeGenOnly = 1, OutOperandList = (outs GPRC:$RA),
+    InOperandList = (ins s64imm:$DISP, GPRC:$RB) in {
 def LDQl : MForm<0x29, 1, "ldq $RA,$DISP($RB)\t\t!literal",
                  [(set GPRC:$RA, (Alpha_rellit tglobaladdr:$DISP, GPRC:$RB))], s_ild>;
-let OutOperandList = (outs GPRC:$RA),
-    InOperandList = (ins s64imm:$DISP, GPRC:$RB) in
-  def LDQt : MForm<0x29, 1, "ldq $RA,$DISP($RB)\t\t!gottprel",
-                   [(set GPRC:$RA, (Alpha_gottprel tglobaltlsaddr:$DISP,
-                                    GPRC:$RB))], s_ild>;
+def LDQt : MForm<0x29, 1, "ldq $RA,$DISP($RB)\t\t!gottprel",
+                 [(set GPRC:$RA, (Alpha_gottprel tglobaltlsaddr:$DISP,
+                                  GPRC:$RB))], s_ild>;
+}
 def : Pat<(Alpha_rellit texternalsym:$ext, GPRC:$RB),
           (LDQl texternalsym:$ext, GPRC:$RB)>;
 
@@ -879,22 +916,43 @@ def LDQ_L : MForm<0x2B, 1, "ldq_l $RA,$DISP($RB)", [], s_ild>;
 def LDL_L : MForm<0x2A, 1, "ldl_l $RA,$DISP($RB)", [], s_ild>;
 }
 
-let hasSideEffects = 1 in
+let isCodeGenOnly = 1, hasSideEffects = 1 in
 def RPCC : MfcForm<0x18, 0xC000, "rpcc $RA", s_rpcc>; //Read process cycle counter
+let hasSideEffects = 1, DecoderMethod = "decodeRPCC" in
+def RPCC_R : InstAlpha<0x18, "rpcc $RA,($RB)", s_rpcc> {
+  let OutOperandList = (outs GPRC:$RA);
+  let InOperandList = (ins GPRC:$RB);
+  bits<5> RA;
+  bits<5> RB;
+  let Inst{25-21} = RA;
+  let Inst{20-16} = RB;
+  let Inst{15-0} = 0xC000;
+}
 def AMASK : OForm2<0x11, 0x61, "amask $RB,$RC", [(set GPRC:$RC, (int_alpha_amask GPRC:$RB))], s_imisc>;
+def AMASKi : InstAlpha<0x11, "amask $L,$RC", s_imisc> {
+  let OutOperandList = (outs GPRC:$RC);
+  let InOperandList = (ins u8imm:$L);
+  bits<5> RC;
+  bits<8> L;
+  let Inst{25-21} = 31;
+  let Inst{20-13} = L;
+  let Inst{12} = 1;
+  let Inst{11-5} = 0x61;
+  let Inst{4-0} = RC;
+}
 def IMPLVER : InstAlpha<0x11, "implver $RC", s_imisc> {
   let OutOperandList = (outs GPRC:$RC);
   let InOperandList = (ins);
   let Pattern = [(set GPRC:$RC, (int_alpha_implver))];
-  bits<5> Rc;
+  bits<5> RC;
   let Inst{25-21} = 31;
   let Inst{20-13} = 1;
   let Inst{12} = 1;
   let Inst{11-5} = 0x6C;
-  let Inst{4-0} = Rc;
+  let Inst{4-0} = RC;
 }
 let hasSideEffects = 1 in
-def CALL_PAL : PALForm<0x00, (ins u64imm:$FUNCTION), "call_pal $FUNCTION", s_imisc>;
+def CALL_PAL : PALForm<0x00, (ins callpalimm:$FUNCTION), "call_pal $FUNCTION", s_imisc>;
 let isCodeGenOnly = 1, hasSideEffects = 1, OutOperandList = (outs R0RC:$RA), InOperandList = (ins) in {
   def RDUNIQUE : InstAlpha<0x00, "call_pal 0x9e", s_imisc> {
     let Pattern = [(set R0RC:$RA, (Alpha_rdunique))];
@@ -934,77 +992,202 @@ def : Pat<(int_alpha_zapnot GPRC:$RA, GPRC:$RB), (ZAPNOTr GPRC:$RA, GPRC:$RB)>;
 def : Pat<(int_alpha_zapnot GPRC:$RA, immUExt8:$L), (ZAPNOTi GPRC:$RA, immUExt8:$L)>;
 
 // Hardware cache prefetch & write-hint instructions (Alpha ARM 4.2 / 4.11).
-let OutOperandList = (outs), InOperandList = (ins s64imm:$DISP, GPRC:$RB),
-    Ra = 31, mayLoad = 1 in {
+let isCodeGenOnly = 1, OutOperandList = (outs),
+    InOperandList = (ins s64imm:$DISP, GPRC:$RB), RA = 31, mayLoad = 1 in {
   def PREFETCH     : MForm<0x28, 0, "ldl $$31,$DISP($RB)",  [], s_ild>;
   def PREFETCH_EN  : MForm<0x29, 0, "ldq $$31,$DISP($RB)",  [], s_ild>;
   def PREFETCH_M   : MForm<0x22, 0, "lds $$f31,$DISP($RB)", [], s_fld>;
   def PREFETCH_MEN : MForm<0x23, 0, "ldt $$f31,$DISP($RB)", [], s_fld>;
 }
 let OutOperandList = (outs), InOperandList = (ins GPRC:$RB),
-    Ra = 31, hasSideEffects = 1 in {
-  let disp = 0x8000 in def FETCH   : MForm<0x18, 0, "fetch 0($RB)",   [], s_ist>;
-  let disp = 0xA000 in def FETCH_M : MForm<0x18, 0, "fetch_m 0($RB)", [], s_ist>;
-  let disp = 0xE800 in def ECB     : MForm<0x18, 0, "ecb ($RB)",      [], s_ist>;
-  let disp = 0xF800 in def WH64    : MForm<0x18, 0, "wh64 ($RB)",     [], s_ist>;
-  let disp = 0xFC00 in def WH64EN  : MForm<0x18, 0, "wh64en ($RB)",   [], s_ist>;
+    RA = 31, hasSideEffects = 1 in {
+  let DISP = 0x8000 in def FETCH   : MForm<0x18, 0, "fetch 0($RB)",   [], s_ist>;
+  let DISP = 0xA000 in def FETCH_M : MForm<0x18, 0, "fetch_m 0($RB)", [], s_ist>;
+  let DISP = 0xE800 in def ECB     : MForm<0x18, 0, "ecb ($RB)",      [], s_ist>;
+  let DISP = 0xF800 in def WH64    : MForm<0x18, 0, "wh64 ($RB)",     [], s_ist>;
+  let DISP = 0xFC00 in def WH64EN  : MForm<0x18, 0, "wh64en ($RB)",   [], s_ist>;
 }
 
 def : Pat<(atomic_fence (timm), (timm)), (MB)>;
 
-//Basic Floating point ops
+//===----------------------------------------------------------------------===//
+// IEEE Floating-Point Operations & Qualifier Multiclasses (Alpha ARM 4.10)
+//===----------------------------------------------------------------------===//
+//
+// Function code bit layout (bits 15-5, 11 bits):
+//   bits 10-8: trap enable (000=none, 001=/u or /v, 101=/su or /sv,
+//                           111=/sui or /svi)
+//   bits  7-6: rounding mode (00=/c, 01=/m, 10=normal, 11=/d)
+//   bits  5-0: base operation code
 
-//Floats
+multiclass IEEEFP3Op<bits<6> base, string mnem, RegisterClass RC,
+                     SDNode OpNode, SchedWrite itin> {
+  let OutOperandList = (outs RC:$RC), InOperandList = (ins RC:$RA, RC:$RB) in {
+    // Default CodeGen /su (normal rounding) keeps the canonical record name.
+    def ""    : FPForm<0x16, {0b101, 0b10, base}, mnem # "/su $RA,$RB,$RC",
+                       [(set RC:$RC, (OpNode RC:$RA, RC:$RB))], itin>;
+    def _NONE : FPForm<0x16, {0b000, 0b10, base}, mnem # " $RA,$RB,$RC",    [], itin>;
+    def _C    : FPForm<0x16, {0b000, 0b00, base}, mnem # "/c $RA,$RB,$RC",  [], itin>;
+    def _M    : FPForm<0x16, {0b000, 0b01, base}, mnem # "/m $RA,$RB,$RC",  [], itin>;
+    def _D    : FPForm<0x16, {0b000, 0b11, base}, mnem # "/d $RA,$RB,$RC",  [], itin>;
+    def _U    : FPForm<0x16, {0b001, 0b10, base}, mnem # "/u $RA,$RB,$RC",  [], itin>;
+    def _UC   : FPForm<0x16, {0b001, 0b00, base}, mnem # "/uc $RA,$RB,$RC", [], itin>;
+    def _UM   : FPForm<0x16, {0b001, 0b01, base}, mnem # "/um $RA,$RB,$RC", [], itin>;
+    def _UD   : FPForm<0x16, {0b001, 0b11, base}, mnem # "/ud $RA,$RB,$RC", [], itin>;
+    def _SUC  : FPForm<0x16, {0b101, 0b00, base}, mnem # "/suc $RA,$RB,$RC",[], itin>;
+    def _SUM  : FPForm<0x16, {0b101, 0b01, base}, mnem # "/sum $RA,$RB,$RC",[], itin>;
+    def _SUD  : FPForm<0x16, {0b101, 0b11, base}, mnem # "/sud $RA,$RB,$RC",[], itin>;
+    def _SUI  : FPForm<0x16, {0b111, 0b10, base}, mnem # "/sui $RA,$RB,$RC",[], itin>;
+    def _SUIC : FPForm<0x16, {0b111, 0b00, base}, mnem # "/suic $RA,$RB,$RC",[], itin>;
+    def _SUIM : FPForm<0x16, {0b111, 0b01, base}, mnem # "/suim $RA,$RB,$RC",[], itin>;
+    def _SUID : FPForm<0x16, {0b111, 0b11, base}, mnem # "/suid $RA,$RB,$RC",[], itin>;
+  }
+}
 
-let OutOperandList = (outs F4RC:$RC), InOperandList = (ins F4RC:$RB), Fa = 31 in 
-def SQRTS : FPForm<0x14, 0x58B, "sqrts/su $RB,$RC",
-                   [(set F4RC:$RC, (fsqrt F4RC:$RB))], s_fsqrts>,
-            Requires<[HasFIX]>;
+multiclass IEEEFP2OpSU<bits<6> opc, bits<6> base, string mnem,
+                       RegisterClass DstRC, RegisterClass SrcRC,
+                       list<dag> pat, SchedWrite itin> {
+  let OutOperandList = (outs DstRC:$RC), InOperandList = (ins SrcRC:$RB),
+      RA = 31 in {
+    def ""    : FPForm<opc, {0b101, 0b10, base}, mnem # "/su $RB,$RC",  pat, itin>;
+    def _NONE : FPForm<opc, {0b000, 0b10, base}, mnem # " $RB,$RC",     [],  itin>;
+    def _C    : FPForm<opc, {0b000, 0b00, base}, mnem # "/c $RB,$RC",   [],  itin>;
+    def _M    : FPForm<opc, {0b000, 0b01, base}, mnem # "/m $RB,$RC",   [],  itin>;
+    def _D    : FPForm<opc, {0b000, 0b11, base}, mnem # "/d $RB,$RC",   [],  itin>;
+    def _U    : FPForm<opc, {0b001, 0b10, base}, mnem # "/u $RB,$RC",   [],  itin>;
+    def _UC   : FPForm<opc, {0b001, 0b00, base}, mnem # "/uc $RB,$RC",  [],  itin>;
+    def _UM   : FPForm<opc, {0b001, 0b01, base}, mnem # "/um $RB,$RC",  [],  itin>;
+    def _UD   : FPForm<opc, {0b001, 0b11, base}, mnem # "/ud $RB,$RC",  [],  itin>;
+    def _SUC  : FPForm<opc, {0b101, 0b00, base}, mnem # "/suc $RB,$RC", [],  itin>;
+    def _SUM  : FPForm<opc, {0b101, 0b01, base}, mnem # "/sum $RB,$RC", [],  itin>;
+    def _SUD  : FPForm<opc, {0b101, 0b11, base}, mnem # "/sud $RB,$RC", [],  itin>;
+    def _SUI  : FPForm<opc, {0b111, 0b10, base}, mnem # "/sui $RB,$RC", [],  itin>;
+    def _SUIC : FPForm<opc, {0b111, 0b00, base}, mnem # "/suic $RB,$RC",[],  itin>;
+    def _SUIM : FPForm<opc, {0b111, 0b01, base}, mnem # "/suim $RB,$RC",[],  itin>;
+    def _SUID : FPForm<opc, {0b111, 0b11, base}, mnem # "/suid $RB,$RC",[],  itin>;
+  }
+}
 
-let OutOperandList = (outs F4RC:$RC), InOperandList = (ins F4RC:$RA, F4RC:$RB) in {
-def ADDS  : FPForm<0x16, 0x580, "adds/su $RA,$RB,$RC",
-                   [(set F4RC:$RC, (fadd F4RC:$RA, F4RC:$RB))], s_fadd>;
-def SUBS  : FPForm<0x16, 0x581, "subs/su $RA,$RB,$RC",
-                   [(set F4RC:$RC, (fsub F4RC:$RA, F4RC:$RB))], s_fadd>;
-def DIVS  : FPForm<0x16, 0x583, "divs/su $RA,$RB,$RC",
-                   [(set F4RC:$RC, (fdiv F4RC:$RA, F4RC:$RB))], s_fdivs>;
-def MULS  : FPForm<0x16, 0x582, "muls/su $RA,$RB,$RC",
-                   [(set F4RC:$RC, (fmul F4RC:$RA, F4RC:$RB))], s_fmul>;
+multiclass IEEEFP2OpBase<bits<6> base, string mnem, RegisterClass DstRC,
+                         RegisterClass SrcRC, list<dag> pat, SchedWrite itin> {
+  let OutOperandList = (outs DstRC:$RC), InOperandList = (ins SrcRC:$RB),
+      RA = 31 in {
+    def ""    : FPForm<0x16, {0b000, 0b10, base}, mnem # " $RB,$RC",     pat, itin>;
+    def _C    : FPForm<0x16, {0b000, 0b00, base}, mnem # "/c $RB,$RC",   [],  itin>;
+    def _M    : FPForm<0x16, {0b000, 0b01, base}, mnem # "/m $RB,$RC",   [],  itin>;
+    def _D    : FPForm<0x16, {0b000, 0b11, base}, mnem # "/d $RB,$RC",   [],  itin>;
+    def _U    : FPForm<0x16, {0b001, 0b10, base}, mnem # "/u $RB,$RC",   [],  itin>;
+    def _UC   : FPForm<0x16, {0b001, 0b00, base}, mnem # "/uc $RB,$RC",  [],  itin>;
+    def _UM   : FPForm<0x16, {0b001, 0b01, base}, mnem # "/um $RB,$RC",  [],  itin>;
+    def _UD   : FPForm<0x16, {0b001, 0b11, base}, mnem # "/ud $RB,$RC",  [],  itin>;
+    def _SU   : FPForm<0x16, {0b101, 0b10, base}, mnem # "/su $RB,$RC",  [],  itin>;
+    def _SUC  : FPForm<0x16, {0b101, 0b00, base}, mnem # "/suc $RB,$RC", [],  itin>;
+    def _SUM  : FPForm<0x16, {0b101, 0b01, base}, mnem # "/sum $RB,$RC", [],  itin>;
+    def _SUD  : FPForm<0x16, {0b101, 0b11, base}, mnem # "/sud $RB,$RC", [],  itin>;
+    def _SUI  : FPForm<0x16, {0b111, 0b10, base}, mnem # "/sui $RB,$RC", [],  itin>;
+    def _SUIC : FPForm<0x16, {0b111, 0b00, base}, mnem # "/suic $RB,$RC",[],  itin>;
+    def _SUIM : FPForm<0x16, {0b111, 0b01, base}, mnem # "/suim $RB,$RC",[],  itin>;
+    def _SUID : FPForm<0x16, {0b111, 0b11, base}, mnem # "/suid $RB,$RC",[],  itin>;
+  }
+}
 
+multiclass IEEEFP2OpV<bits<6> base, string mnem, RegisterClass DstRC,
+                      RegisterClass SrcRC, list<dag> pat, SchedWrite itin> {
+  let OutOperandList = (outs DstRC:$RC), InOperandList = (ins SrcRC:$RB),
+      RA = 31 in {
+    def ""    : FPForm<0x16, {0b101, 0b00, base}, mnem # "/svc $RB,$RC", pat, itin>;
+    def _NONE : FPForm<0x16, {0b000, 0b10, base}, mnem # " $RB,$RC",     [],  itin>;
+    def _C    : FPForm<0x16, {0b000, 0b00, base}, mnem # "/c $RB,$RC",   [],  itin>;
+    def _M    : FPForm<0x16, {0b000, 0b01, base}, mnem # "/m $RB,$RC",   [],  itin>;
+    def _D    : FPForm<0x16, {0b000, 0b11, base}, mnem # "/d $RB,$RC",   [],  itin>;
+    def _V    : FPForm<0x16, {0b001, 0b10, base}, mnem # "/v $RB,$RC",   [],  itin>;
+    def _VC   : FPForm<0x16, {0b001, 0b00, base}, mnem # "/vc $RB,$RC",  [],  itin>;
+    def _VM   : FPForm<0x16, {0b001, 0b01, base}, mnem # "/vm $RB,$RC",  [],  itin>;
+    def _VD   : FPForm<0x16, {0b001, 0b11, base}, mnem # "/vd $RB,$RC",  [],  itin>;
+    def _SV   : FPForm<0x16, {0b101, 0b10, base}, mnem # "/sv $RB,$RC",  [],  itin>;
+    def _SVM  : FPForm<0x16, {0b101, 0b01, base}, mnem # "/svm $RB,$RC", [],  itin>;
+    def _SVD  : FPForm<0x16, {0b101, 0b11, base}, mnem # "/svd $RB,$RC", [],  itin>;
+    def _SVI  : FPForm<0x16, {0b111, 0b10, base}, mnem # "/svi $RB,$RC", [],  itin>;
+    def _SVIC : FPForm<0x16, {0b111, 0b00, base}, mnem # "/svic $RB,$RC",[],  itin>;
+    def _SVIM : FPForm<0x16, {0b111, 0b01, base}, mnem # "/svim $RB,$RC",[],  itin>;
+    def _SVID : FPForm<0x16, {0b111, 0b11, base}, mnem # "/svid $RB,$RC",[],  itin>;
+  }
+}
+
+// Floats (S_floating)
+let Predicates = [HasFIX] in
+defm SQRTS : IEEEFP2OpSU<0x14, 0x0B, "sqrts", F4RC, F4RC,
+                         [(set F4RC:$RC, (fsqrt F4RC:$RB))], s_fsqrts>;
+defm ADDS  : IEEEFP3Op<0x00, "adds", F4RC, fadd, s_fadd>;
+defm SUBS  : IEEEFP3Op<0x01, "subs", F4RC, fsub, s_fadd>;
+defm MULS  : IEEEFP3Op<0x02, "muls", F4RC, fmul, s_fmul>;
+defm DIVS  : IEEEFP3Op<0x03, "divs", F4RC, fdiv, s_fdivs>;
+
+let isCodeGenOnly = 1, OutOperandList = (outs F4RC:$RC),
+    InOperandList = (ins F4RC:$RA, F4RC:$RB) in {
 def CPYSS  : FPForm<0x17, 0x020, "cpys $RA,$RB,$RC",
                    [(set F4RC:$RC, (fcopysign F4RC:$RB, F4RC:$RA))], s_fcpys>;
-def CPYSES : FPForm<0x17, 0x022, "cpyse $RA,$RB,$RC",[], s_fcpys>; //Copy sign and exponent
+def CPYSES : FPForm<0x17, 0x022, "cpyse $RA,$RB,$RC", [], s_fcpys>;
 def CPYSNS : FPForm<0x17, 0x021, "cpysn $RA,$RB,$RC",
                    [(set F4RC:$RC, (fneg (fcopysign F4RC:$RB, F4RC:$RA)))], s_fcpys>;
 }
 
-//Doubles
-
-let OutOperandList = (outs F8RC:$RC), InOperandList = (ins F8RC:$RB), Fa = 31 in 
-def SQRTT : FPForm<0x14, 0x5AB, "sqrtt/su $RB,$RC",
-                   [(set F8RC:$RC, (fsqrt F8RC:$RB))], s_fsqrtt>,
-            Requires<[HasFIX]>;
+// Doubles (T_floating)
+let Predicates = [HasFIX] in
+defm SQRTT : IEEEFP2OpSU<0x14, 0x2B, "sqrtt", F8RC, F8RC,
+                         [(set F8RC:$RC, (fsqrt F8RC:$RB))], s_fsqrtt>;
+defm ADDT  : IEEEFP3Op<0x20, "addt", F8RC, fadd, s_fadd>;
+defm SUBT  : IEEEFP3Op<0x21, "subt", F8RC, fsub, s_fadd>;
+defm MULT  : IEEEFP3Op<0x22, "mult", F8RC, fmul, s_fmul>;
+defm DIVT  : IEEEFP3Op<0x23, "divt", F8RC, fdiv, s_fdivt>;
 
 let OutOperandList = (outs F8RC:$RC), InOperandList = (ins F8RC:$RA, F8RC:$RB) in {
-def ADDT  : FPForm<0x16, 0x5A0, "addt/su $RA,$RB,$RC",
-                   [(set F8RC:$RC, (fadd F8RC:$RA, F8RC:$RB))], s_fadd>;
-def SUBT  : FPForm<0x16, 0x5A1, "subt/su $RA,$RB,$RC",
-                   [(set F8RC:$RC, (fsub F8RC:$RA, F8RC:$RB))], s_fadd>;
-def DIVT  : FPForm<0x16, 0x5A3, "divt/su $RA,$RB,$RC",
-                   [(set F8RC:$RC, (fdiv F8RC:$RA, F8RC:$RB))], s_fdivt>;
-def MULT  : FPForm<0x16, 0x5A2, "mult/su $RA,$RB,$RC",
-                   [(set F8RC:$RC, (fmul F8RC:$RA, F8RC:$RB))], s_fmul>;
-
 def CPYST  : FPForm<0x17, 0x020, "cpys $RA,$RB,$RC",
                    [(set F8RC:$RC, (fcopysign F8RC:$RB, F8RC:$RA))], s_fcpys>;
-def CPYSET : FPForm<0x17, 0x022, "cpyse $RA,$RB,$RC",[], s_fcpys>; //Copy sign and exponent
+def CPYSET : FPForm<0x17, 0x022, "cpyse $RA,$RB,$RC", [], s_fcpys>;
 def CPYSNT : FPForm<0x17, 0x021, "cpysn $RA,$RB,$RC",
                    [(set F8RC:$RC, (fneg (fcopysign F8RC:$RB, F8RC:$RA)))], s_fcpys>;
 
-def CMPTEQ : FPForm<0x16, 0x5A5, "cmpteq/su $RA,$RB,$RC", [], s_fadd>;
-def CMPTLE : FPForm<0x16, 0x5A7, "cmptle/su $RA,$RB,$RC", [], s_fadd>;
-def CMPTLT : FPForm<0x16, 0x5A6, "cmptlt/su $RA,$RB,$RC", [], s_fadd>;
-def CMPTUN : FPForm<0x16, 0x5A4, "cmptun/su $RA,$RB,$RC", [], s_fadd>;
+def CMPTEQ      : FPForm<0x16, 0x5A5, "cmpteq/su $RA,$RB,$RC", [], s_fadd>;
+def CMPTEQ_NONE : FPForm<0x16, 0x0A5, "cmpteq $RA,$RB,$RC",    [], s_fadd>;
+def CMPTLE      : FPForm<0x16, 0x5A7, "cmptle/su $RA,$RB,$RC", [], s_fadd>;
+def CMPTLE_NONE : FPForm<0x16, 0x0A7, "cmptle $RA,$RB,$RC",    [], s_fadd>;
+def CMPTLT      : FPForm<0x16, 0x5A6, "cmptlt/su $RA,$RB,$RC", [], s_fadd>;
+def CMPTLT_NONE : FPForm<0x16, 0x0A6, "cmptlt $RA,$RB,$RC",    [], s_fadd>;
+def CMPTUN      : FPForm<0x16, 0x5A4, "cmptun/su $RA,$RB,$RC", [], s_fadd>;
+def CMPTUN_NONE : FPForm<0x16, 0x0A4, "cmptun $RA,$RB,$RC",    [], s_fadd>;
+}
+
+// Floating-Point Control Register moves (Alpha ARM Section 4.10.6).
+let hasSideEffects = 1, DecoderMethod = "decodeFPCR" in {
+def MF_FPCR : InstAlpha<0x17, "mf_fpcr $FA", s_fcpys> {
+  let OutOperandList = (outs F8RC:$FA);
+  let InOperandList = (ins);
+  bits<5> FA;
+  let Inst{25-21} = FA;
+  let Inst{20-16} = FA;
+  let Inst{15-5}  = 0x025;
+  let Inst{4-0}   = FA;
+}
+def MT_FPCR : InstAlpha<0x17, "mt_fpcr $FA", s_fcpys> {
+  let OutOperandList = (outs);
+  let InOperandList = (ins F8RC:$FA);
+  bits<5> FA;
+  let Inst{25-21} = FA;
+  let Inst{20-16} = FA;
+  let Inst{15-5}  = 0x024;
+  let Inst{4-0}   = FA;
+}
+}
+let isCodeGenOnly = 1, hasSideEffects = 1 in {
+def MF_FPCR3 : FPForm<0x17, 0x025, "mf_fpcr $RA,$RB,$RC", [], s_fcpys> {
+  let OutOperandList = (outs F8RC:$RC);
+  let InOperandList = (ins F8RC:$RA, F8RC:$RB);
+}
+def MT_FPCR3 : FPForm<0x17, 0x024, "mt_fpcr $RA,$RB,$RC", [], s_fcpys> {
+  let OutOperandList = (outs);
+  let InOperandList = (ins F8RC:$RA, F8RC:$RB, F8RC:$RC);
+}
 }
 
 // Single-precision (S_floating) registers hold canonical T_floating values on
@@ -1017,54 +1200,44 @@ def CMPTLTs : FPForm<0x16, 0x5A6, "cmptlt/su $RA,$RB,$RC", [], s_fadd>;
 def CMPTUNs : FPForm<0x16, 0x5A4, "cmptun/su $RA,$RB,$RC", [], s_fadd>;
 }
 
-//More CPYS forms:
-let OutOperandList = (outs F8RC:$RC), InOperandList = (ins F4RC:$RA, F8RC:$RB) in {
+//More CPYS forms (CodeGen mixed F4RC/F8RC views of the same encoding):
+let isCodeGenOnly = 1, OutOperandList = (outs F8RC:$RC),
+    InOperandList = (ins F4RC:$RA, F8RC:$RB) in {
 def CPYSTs  : FPForm<0x17, 0x020, "cpys $RA,$RB,$RC",
                    [(set F8RC:$RC, (fcopysign F8RC:$RB, F4RC:$RA))], s_fcpys>;
 def CPYSNTs : FPForm<0x17, 0x021, "cpysn $RA,$RB,$RC",
                    [(set F8RC:$RC, (fneg (fcopysign F8RC:$RB, F4RC:$RA)))], s_fcpys>;
 }
-let OutOperandList = (outs F4RC:$RC), InOperandList = (ins F8RC:$RA, F4RC:$RB) in {
+let isCodeGenOnly = 1, OutOperandList = (outs F4RC:$RC),
+    InOperandList = (ins F8RC:$RA, F4RC:$RB) in {
 def CPYSSt  : FPForm<0x17, 0x020, "cpys $RA,$RB,$RC",
                    [(set F4RC:$RC, (fcopysign F4RC:$RB, F8RC:$RA))], s_fcpys>;
-def CPYSESt : FPForm<0x17, 0x022, "cpyse $RA,$RB,$RC",[], s_fcpys>; //Copy sign and exponent
+def CPYSESt : FPForm<0x17, 0x022, "cpyse $RA,$RB,$RC", [], s_fcpys>;
 def CPYSNSt : FPForm<0x17, 0x021, "cpysn $RA,$RB,$RC",
                    [(set F4RC:$RC, (fneg (fcopysign F4RC:$RB, F8RC:$RA)))], s_fcpys>;
 }
 
-//conditional moves, floats
-let OutOperandList = (outs F4RC:$RDEST),
+//conditional moves, floats (CodeGen F4RC view)
+let isCodeGenOnly = 1, OutOperandList = (outs F4RC:$RDEST),
     InOperandList = (ins F4RC:$RFALSE, F4RC:$RTRUE, F8RC:$RCOND),
     Constraints = "$RFALSE = $RDEST" in {
-def FCMOVEQS : FPForm<0x17, 0x02A, 
-                      "fcmoveq $RCOND,$RTRUE,$RDEST",
-                      [], s_fcmov>; //FCMOVE if = zero
-def FCMOVGES : FPForm<0x17, 0x02D, 
-                      "fcmovge $RCOND,$RTRUE,$RDEST",
-                      [], s_fcmov>; //FCMOVE if >= zero
-def FCMOVGTS : FPForm<0x17, 0x02F, 
-                      "fcmovgt $RCOND,$RTRUE,$RDEST",
-                      [], s_fcmov>; //FCMOVE if > zero
-def FCMOVLES : FPForm<0x17, 0x02E, 
-                      "fcmovle $RCOND,$RTRUE,$RDEST",
-                      [], s_fcmov>; //FCMOVE if <= zero
-def FCMOVLTS : FPForm<0x17, 0x02C,
-                      "fcmovlt $RCOND,$RTRUE,$RDEST",
-                      [], s_fcmov>; // FCMOVE if < zero
-def FCMOVNES : FPForm<0x17, 0x02B, 
-                      "fcmovne $RCOND,$RTRUE,$RDEST",
-                      [], s_fcmov>; //FCMOVE if != zero
+def FCMOVEQS : FPForm4<0x17, 0x02A, "fcmoveq $RCOND,$RTRUE,$RDEST", [], s_fcmov>;
+def FCMOVGES : FPForm4<0x17, 0x02D, "fcmovge $RCOND,$RTRUE,$RDEST", [], s_fcmov>;
+def FCMOVGTS : FPForm4<0x17, 0x02F, "fcmovgt $RCOND,$RTRUE,$RDEST", [], s_fcmov>;
+def FCMOVLES : FPForm4<0x17, 0x02E, "fcmovle $RCOND,$RTRUE,$RDEST", [], s_fcmov>;
+def FCMOVLTS : FPForm4<0x17, 0x02C, "fcmovlt $RCOND,$RTRUE,$RDEST", [], s_fcmov>;
+def FCMOVNES : FPForm4<0x17, 0x02B, "fcmovne $RCOND,$RTRUE,$RDEST", [], s_fcmov>;
 }
-//conditional moves, doubles
-let OutOperandList = (outs F8RC:$RDEST), 
+//conditional moves, doubles (canonical architectural encoding)
+let OutOperandList = (outs F8RC:$RDEST),
     InOperandList = (ins F8RC:$RFALSE, F8RC:$RTRUE, F8RC:$RCOND),
     Constraints = "$RFALSE = $RDEST" in {
-def FCMOVEQT : FPForm<0x17, 0x02A, "fcmoveq $RCOND,$RTRUE,$RDEST", [], s_fcmov>;
-def FCMOVGET : FPForm<0x17, 0x02D, "fcmovge $RCOND,$RTRUE,$RDEST", [], s_fcmov>;
-def FCMOVGTT : FPForm<0x17, 0x02F, "fcmovgt $RCOND,$RTRUE,$RDEST", [], s_fcmov>;
-def FCMOVLET : FPForm<0x17, 0x02E, "fcmovle $RCOND,$RTRUE,$RDEST", [], s_fcmov>;
-def FCMOVLTT : FPForm<0x17, 0x02C, "fcmovlt $RCOND,$RTRUE,$RDEST", [], s_fcmov>;
-def FCMOVNET : FPForm<0x17, 0x02B, "fcmovne $RCOND,$RTRUE,$RDEST", [], s_fcmov>;
+def FCMOVEQT : FPForm4<0x17, 0x02A, "fcmoveq $RCOND,$RTRUE,$RDEST", [], s_fcmov>;
+def FCMOVGET : FPForm4<0x17, 0x02D, "fcmovge $RCOND,$RTRUE,$RDEST", [], s_fcmov>;
+def FCMOVGTT : FPForm4<0x17, 0x02F, "fcmovgt $RCOND,$RTRUE,$RDEST", [], s_fcmov>;
+def FCMOVLET : FPForm4<0x17, 0x02E, "fcmovle $RCOND,$RTRUE,$RDEST", [], s_fcmov>;
+def FCMOVLTT : FPForm4<0x17, 0x02C, "fcmovlt $RCOND,$RTRUE,$RDEST", [], s_fcmov>;
+def FCMOVNET : FPForm4<0x17, 0x02B, "fcmovne $RCOND,$RTRUE,$RDEST", [], s_fcmov>;
 }
 
 //misc FP selects (IEEE-754 NaN-safe)
@@ -1220,19 +1393,19 @@ defm : f32_select_pats<F4RC, FCMOVNES, FCMOVEQS>;
 defm : f32_select_pats<F8RC, FCMOVNET, FCMOVEQT>;
 
 
-let OutOperandList = (outs GPRC:$RC), InOperandList = (ins F4RC:$RA), Fb = 31 in
+let OutOperandList = (outs GPRC:$RC), InOperandList = (ins F4RC:$RA), RB = 31 in
 def FTOIS : FPForm<0x1C, 0x078, "ftois $RA,$RC",
         [(set GPRC:$RC, (Alpha_ftois F4RC:$RA))], s_ftoi>,
             Requires<[HasFIX]>; //Floating to integer move, S_floating
-let OutOperandList = (outs GPRC:$RC), InOperandList = (ins F8RC:$RA), Fb = 31 in
+let OutOperandList = (outs GPRC:$RC), InOperandList = (ins F8RC:$RA), RB = 31 in
 def FTOIT : FPForm<0x1C, 0x070, "ftoit $RA,$RC",
         [(set GPRC:$RC, (bitconvert F8RC:$RA))], s_ftoi>,
             Requires<[HasFIX]>; //Floating to integer move
-let OutOperandList = (outs F4RC:$RC), InOperandList = (ins GPRC:$RA), Fb = 31 in
+let OutOperandList = (outs F4RC:$RC), InOperandList = (ins GPRC:$RA), RB = 31 in
 def ITOFS : FPForm<0x14, 0x004, "itofs $RA,$RC",
         [(set F4RC:$RC, (Alpha_itofs GPRC:$RA))], s_itof>,
             Requires<[HasFIX]>; //Integer to floating move, S_floating
-let OutOperandList = (outs F8RC:$RC), InOperandList = (ins GPRC:$RA), Fb = 31 in
+let OutOperandList = (outs F8RC:$RC), InOperandList = (ins GPRC:$RA), RB = 31 in
 def ITOFT : FPForm<0x14, 0x024, "itoft $RA,$RC",
         [(set F8RC:$RC, (bitconvert GPRC:$RA))], s_itof>,
             Requires<[HasFIX]>; //Integer to floating move
@@ -1240,21 +1413,26 @@ def ITOFT : FPForm<0x14, 0x024, "itoft $RA,$RC",
 
 // Default IEEE conversions omit /i (inexact trap enable): cvtqs/cvtqt cannot
 // underflow or overflow (Alpha ARM 4.10.4), and cvtts uses /su.
-let OutOperandList = (outs F4RC:$RC), InOperandList = (ins F8RC:$RB), Fa = 31 in
-def CVTQS : FPForm<0x16, 0x0BC, "cvtqs $RB,$RC",
-        [(set F4RC:$RC, (Alpha_cvtqs F8RC:$RB))], s_fadd>;
-let OutOperandList = (outs F8RC:$RC), InOperandList = (ins F8RC:$RB), Fa = 31 in
-def CVTQT : FPForm<0x16, 0x0BE, "cvtqt $RB,$RC",
-        [(set F8RC:$RC, (Alpha_cvtqt F8RC:$RB))], s_fadd>;
-let OutOperandList = (outs F8RC:$RC), InOperandList = (ins F8RC:$RB), Fa = 31 in
-def CVTTQ : FPForm<0x16, 0x52F, "cvttq/svc $RB,$RC",
-        [(set F8RC:$RC, (Alpha_cvttq F8RC:$RB))], s_fadd>;
-let OutOperandList = (outs F8RC:$RC), InOperandList = (ins F4RC:$RB), Fa = 31 in
-def CVTST : FPForm<0x16, 0x6AC, "cvtst/s $RB,$RC",
-                   [(set F8RC:$RC, (fpextend F4RC:$RB))], s_fadd>;
-let OutOperandList = (outs F4RC:$RC), InOperandList = (ins F8RC:$RB), Fa = 31 in
-def CVTTS : FPForm<0x16, 0x5AC, "cvtts/su $RB,$RC",
-                   [(set F4RC:$RC, (fpround F8RC:$RB))], s_fadd>;
+defm CVTQS : IEEEFP2OpBase<0x3C, "cvtqs", F4RC, F8RC,
+                           [(set F4RC:$RC, (Alpha_cvtqs F8RC:$RB))], s_fadd>;
+defm CVTQT : IEEEFP2OpBase<0x3E, "cvtqt", F8RC, F8RC,
+                           [(set F8RC:$RC, (Alpha_cvtqt F8RC:$RB))], s_fadd>;
+defm CVTTQ : IEEEFP2OpV<0x2F, "cvttq", F8RC, F8RC,
+                        [(set F8RC:$RC, (Alpha_cvttq F8RC:$RB))], s_fadd>;
+defm CVTTS : IEEEFP2OpSU<0x16, 0x2C, "cvtts", F4RC, F8RC,
+                         [(set F4RC:$RC, (fpround F8RC:$RB))], s_fadd>;
+
+let OutOperandList = (outs F8RC:$RC), InOperandList = (ins F4RC:$RB), RA = 31 in {
+def CVTST      : FPForm<0x16, 0x6AC, "cvtst/s $RB,$RC",
+                        [(set F8RC:$RC, (fpextend F4RC:$RB))], s_fadd>;
+def CVTST_NONE : FPForm<0x16, 0x2AC, "cvtst $RB,$RC", [], s_fadd>;
+}
+let OutOperandList = (outs F8RC:$RC), InOperandList = (ins F8RC:$RB), RA = 31 in {
+def CVTLQ    : FPForm<0x17, 0x010, "cvtlq $RB,$RC",    [], s_fadd>;
+def CVTQL    : FPForm<0x17, 0x030, "cvtql $RB,$RC",    [], s_fadd>;
+def CVTQL_V  : FPForm<0x17, 0x130, "cvtql/v $RB,$RC",  [], s_fadd>;
+def CVTQL_SV : FPForm<0x17, 0x530, "cvtql/sv $RB,$RC", [], s_fadd>;
+}
 
 // Integer-conditioned FP selects with FIX (+fix): normalize via cmpeq $RC, 0
 // so bit 63 (0x8000000000000000 -> -0.0) can never be mistaken for zero by
@@ -1284,22 +1462,30 @@ def : Pat<(select GPRC:$RC, F4RC:$st, F4RC:$sf),
 // AlphaBranchSelector turns COND_BRANCH_* into these by dropping the
 // pseudo's opcode operand, so they take only the register and the target.
 class br_icc<bits<6> opc, string asmstr>
-  : BFormN<opc, (ins GPRC:$R, target:$dst),
-    !strconcat(asmstr, " $R,$dst"),  s_icbr>;
+  : BFormN<opc, (ins GPRC:$RA, target:$DISP),
+    !strconcat(asmstr, " $RA,$DISP"),  s_icbr>;
 class br_fcc<bits<6> opc, string asmstr>
-  : BFormN<opc, (ins F8RC:$R, target:$dst),
-    !strconcat(asmstr, " $R,$dst"),  s_fbr>;
+  : BFormN<opc, (ins F8RC:$RA, target:$DISP),
+    !strconcat(asmstr, " $RA,$DISP"),  s_fbr>;
 
 let isBranch = 1, isTerminator = 1, hasCtrlDep = 1 in {
-let Ra = 31, isBarrier = 1 in
+let isCodeGenOnly = 1, RA = 31, isBarrier = 1 in
 def BR : BFormD<0x30, "br $$31,$DISP", [(br bb:$DISP)], s_ubr>;
 
-def COND_BRANCH_I : BFormN<0, (ins u64imm:$opc, GPRC:$R, target:$dst), 
-                    "{:comment} COND_BRANCH imm:$opc, GPRC:$R, bb:$dst", 
+let isBarrier = 1 in
+def BR_R : BFormN<0x30, (ins GPRC:$RA, target:$DISP), "br $RA,$DISP", s_ubr>;
+
+let isCall = 1, isBranch = 0, isTerminator = 0 in
+def BSR_R : BFormN<0x34, (ins GPRC:$RA, target:$DISP), "bsr $RA,$DISP", s_jsr>;
+
+let isCodeGenOnly = 1 in {
+def COND_BRANCH_I : BFormN<0, (ins u64imm:$opc, GPRC:$RA, target:$DISP),
+                    "{:comment} COND_BRANCH imm:$opc, GPRC:$RA, bb:$DISP",
                     s_icbr>;
-def COND_BRANCH_F : BFormN<0, (ins u64imm:$opc, F8RC:$R, target:$dst), 
-                    "{:comment} COND_BRANCH imm:$opc, F8RC:$R, bb:$dst",
+def COND_BRANCH_F : BFormN<0, (ins u64imm:$opc, F8RC:$RA, target:$DISP),
+                    "{:comment} COND_BRANCH imm:$opc, F8RC:$RA, bb:$DISP",
                     s_fbr>;
+}
 //Branches, int
 def BEQ  : br_icc<0x39, "beq">;
 def BGE  : br_icc<0x3E, "bge">;
@@ -1574,43 +1760,9 @@ foreach VecVT = [v8i8, v4i16] in {
             (STQ (COPY_TO_REGCLASS V64RC:$DATA, GPRC), 0, GPRC:$addr)>;
 }
 
-//S_floating : IEEE Single
-//T_floating : IEEE Double
-
-//Unused instructions
-//Mnemonic Format Opcode Description
-//CALL_PAL Pcd 00 Trap to PALcode
-//ECB Mfc 18.E800 Evict cache block
-//EXCB Mfc 18.0400 Exception barrier
-//FETCH Mfc 18.8000 Prefetch data
-//FETCH_M Mfc 18.A000 Prefetch data, modify intent
-//LDQ_U Mem 0B Load unaligned quadword
-//MB Mfc 18.4000 Memory barrier
-//STQ_U Mem 0F Store unaligned quadword
-//TRAPB Mfc 18.0000 Trap barrier
-//WH64 Mfc 18.F800 Write hint  64 bytes
-//WMB Mfc 18.4400 Write memory barrier
-//MF_FPCR F-P 17.025 Move from FPCR
-//MT_FPCR F-P 17.024 Move to FPCR
-//There are in the Multimedia extensions, so let's not use them yet
-//def MAXSB8  : OForm<0x1C, 0x3E, "MAXSB8 $RA,$RB,$RC">; //Vector signed byte maximum
-//def MAXSW4 : OForm< 0x1C, 0x3F, "MAXSW4 $RA,$RB,$RC">; //Vector signed word maximum
-//def MAXUB8  : OForm<0x1C, 0x3C, "MAXUB8 $RA,$RB,$RC">; //Vector unsigned byte maximum
-//def MAXUW4 : OForm< 0x1C, 0x3D, "MAXUW4 $RA,$RB,$RC">; //Vector unsigned word maximum
-//def MINSB8 : OForm< 0x1C, 0x38, "MINSB8 $RA,$RB,$RC">; //Vector signed byte minimum
-//def MINSW4 : OForm< 0x1C, 0x39, "MINSW4 $RA,$RB,$RC">; //Vector signed word minimum
-//def MINUB8 : OForm< 0x1C, 0x3A, "MINUB8 $RA,$RB,$RC">; //Vector unsigned byte minimum
-//def MINUW4 : OForm< 0x1C, 0x3B, "MINUW4 $RA,$RB,$RC">; //Vector unsigned word minimum
-//def PERR : OForm< 0x1C, 0x31, "PERR $RA,$RB,$RC">; //Pixel error
-//def PKLB : OForm< 0x1C, 0x37, "PKLB $RA,$RB,$RC">; //Pack longwords to bytes
-//def PKWB  : OForm<0x1C, 0x36, "PKWB $RA,$RB,$RC">; //Pack words to bytes
-//def UNPKBL : OForm< 0x1C, 0x35, "UNPKBL $RA,$RB,$RC">; //Unpack bytes to longwords
-//def UNPKBW : OForm< 0x1C, 0x34, "UNPKBW $RA,$RB,$RC">; //Unpack bytes to words
-//CVTLQ F-P 17.010 Convert longword to quadword
-//CVTQL F-P 17.030 Convert quadword to longword
-
-
-//Constant handling
+//===----------------------------------------------------------------------===//
+// Constant Materialization & Miscellaneous Selection Patterns
+//===----------------------------------------------------------------------===//
 
 def immConst2Part  : PatLeaf<(imm), [{
   //true if imm fits in a LDAH LDA pair
@@ -1639,19 +1791,7 @@ def : Pat<(i64 immConst2PartInt:$imm),
                         (LDAH (LH16 (i64 (SExt32 immConst2PartInt:$imm))), R31)), 15)>;
 
 
-//TODO: I want to just define these like this!
-//def : Pat<(i64 0),
-//          (R31)>;
-//def : Pat<(f64 0.0),
-//          (F31)>;
-//def : Pat<(f64 -0.0),
-//          (CPYSNT F31, F31)>;
-//def : Pat<(f32 0.0),
-//          (F31)>;
-//def : Pat<(f32 -0.0),
-//          (CPYSNS F31, F31)>;
-
-//Misc Patterns:
+// Misc Patterns:
 
 def : Pat<(sext_inreg GPRC:$RB, i32),
           (ADDLi GPRC:$RB, 0)>;
@@ -1724,3 +1864,27 @@ def : Pat<(mul GPRC:$RA, immRem5n:$imm),
 def : Pat<(mul GPRC:$RA, immRemP2n:$imm),
           (SUBQr (SLi GPRC:$RA, (nearP2X immRemP2n:$imm)), (SLi GPRC:$RA, (nearP2RemX immRemP2n:$imm)))>;
 } //Added complexity
+
+//===----------------------------------------------------------------------===//
+// Assembly Instruction Aliases (Alpha Assembly Language Programmer's Guide)
+//===----------------------------------------------------------------------===//
+
+def : InstAlias<"nop",             (BISr R31, R31, R31), 0>;
+def : InstAlias<"fnop",            (CPYST F31, F31, F31), 0>;
+def : InstAlias<"unop",            (LDQ_U R31, 0, R30), 0>;
+def : InstAlias<"clr $RC",         (BISr GPRC:$RC, R31, R31), 0>;
+def : InstAlias<"mov $RB, $RC",    (BISr GPRC:$RC, R31, GPRC:$RB), 0>;
+def : InstAlias<"mov $L, $RC",     (BISi GPRC:$RC, R31, u8imm:$L), 0>;
+def : InstAlias<"fmov $FA, $FC",   (CPYST F8RC:$FC, F8RC:$FA, F8RC:$FA), 0>;
+def : InstAlias<"fabs $FB, $FC",   (CPYST F8RC:$FC, F31, F8RC:$FB), 0>;
+def : InstAlias<"fneg $FA, $FC",   (CPYSNT F8RC:$FC, F8RC:$FA, F8RC:$FA), 0>;
+def : InstAlias<"not $RB, $RC",    (ORNOTr GPRC:$RC, R31, GPRC:$RB), 0>;
+def : InstAlias<"negl $RB, $RC",   (SUBLr GPRC:$RC, R31, GPRC:$RB), 0>;
+def : InstAlias<"negl $L, $RC",    (SUBLi GPRC:$RC, R31, u8imm:$L), 0>;
+def : InstAlias<"negq $RB, $RC",   (SUBQr GPRC:$RC, R31, GPRC:$RB), 0>;
+def : InstAlias<"negq $L, $RC",    (SUBQi GPRC:$RC, R31, u8imm:$L), 0>;
+def : InstAlias<"sextl $RA, $RC",  (ADDLr GPRC:$RC, GPRC:$RA, R31), 0>;
+def : InstAlias<"ret",             (RET_R R31, R26, 1), 0>;
+def : InstAlias<"rpcc $RA",        (RPCC_R GPRC:$RA, R31), 0>;
+def : InstAlias<"br $DISP",        (BR_R R31, target:$DISP), 0>;
+def : InstAlias<"bsr $DISP",       (BSR_R R26, target:$DISP), 0>;

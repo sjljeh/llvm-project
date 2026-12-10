@@ -26,10 +26,10 @@ struct Pair16 {
 
 // CHECK-LABEL: define {{.*}}double @read_varargs(i32 noundef signext %n, ...)
 // CHECK: call void @llvm.va_start.p0(ptr %ap)
-// CHECK: %va.base_addr = getelementptr {{.*}}%struct.__va_list_tag, ptr %ap, i32 0, i32 0
-// CHECK: %va.offset_addr = getelementptr {{.*}}%struct.__va_list_tag, ptr %ap, i32 0, i32 1
+// CHECK: %va.base_addr = getelementptr {{.*}}i8, ptr %ap, i{{(32|64)}} 0
+// CHECK: %va.offset_addr = getelementptr {{.*}}i8, ptr %ap, i{{(32|64)}} {{(4|8)}}
 // CHECK: add i32 %va.offset, 8
-// CHECK: %va.fp_ptr = getelementptr i8, ptr %va.int_ptr{{[0-9]*}}, i32 -48
+// CHECK: %va.fp_ptr = getelementptr i8, ptr %va.int_ptr{{[0-9]*}}, i{{(32|64)}} -48
 // CHECK: %va.in_fp_regs = icmp ult i32 %va.offset{{[0-9]*}}, 48
 // CHECK: %va.ptr = select i1 %va.in_fp_regs, ptr %va.fp_ptr, ptr %va.int_ptr{{[0-9]*}}
 // CHECK: add i32 %va.offset{{[0-9]*}}, 16

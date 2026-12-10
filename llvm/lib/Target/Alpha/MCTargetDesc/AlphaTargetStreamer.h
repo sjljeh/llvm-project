@@ -14,6 +14,7 @@
 namespace llvm {
 
 class formatted_raw_ostream;
+class MCExpr;
 class MCSymbol;
 
 class AlphaTargetStreamer : public MCTargetStreamer {
@@ -21,6 +22,15 @@ public:
   explicit AlphaTargetStreamer(MCStreamer &S);
 
   virtual void emitDirectiveUsePV(MCSymbol *Sym, StringRef Kind);
+
+  /// Emit a PE/COFF `.pdata` runtime function entry (20-byte Alpha32 or
+  /// 40-byte Alpha64 `IMAGE_ALPHA[64]_RUNTIME_FUNCTION_ENTRY`).
+  virtual void emitCOFFRuntimeFunction(const MCSymbol *BeginSym,
+                                       const MCSymbol *EndSym,
+                                       const MCExpr *ExceptionHandler,
+                                       const MCExpr *HandlerData,
+                                       const MCSymbol *PrologEndSym,
+                                       bool IsAlpha32);
 };
 
 class AlphaTargetAsmStreamer : public AlphaTargetStreamer {
@@ -37,6 +47,18 @@ public:
   explicit AlphaTargetELFStreamer(MCStreamer &S);
 
   void emitDirectiveUsePV(MCSymbol *Sym, StringRef Kind) override;
+};
+
+class AlphaTargetCOFFStreamer : public AlphaTargetStreamer {
+public:
+  explicit AlphaTargetCOFFStreamer(MCStreamer &S);
+
+  void emitCOFFRuntimeFunction(const MCSymbol *BeginSym,
+                               const MCSymbol *EndSym,
+                               const MCExpr *ExceptionHandler,
+                               const MCExpr *HandlerData,
+                               const MCSymbol *PrologEndSym,
+                               bool IsAlpha32) override;
 };
 
 } // end namespace llvm
