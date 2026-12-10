@@ -83,6 +83,10 @@ public:
   bool enableMachineScheduler() const override { return true; }
   bool enablePostRAScheduler() const override { return true; }
   bool enablePostRAMachineScheduler() const override { return true; }
+  AntiDepBreakMode getAntiDepBreakMode() const override {
+    return TargetSubtargetInfo::ANTIDEP_ALL;
+  }
+  void getCriticalPathRCs(RegClassVector &CriticalPathRCs) const override;
   bool enableMachinePipeliner() const override;
   bool useDFAforSMS() const override { return false; }
   bool useAA() const override { return true; }
@@ -91,6 +95,11 @@ public:
                            const SchedRegion &Region) const override;
   void overridePostRASchedPolicy(MachineSchedPolicy &Policy,
                                  const SchedRegion &Region) const override;
+
+  static std::unique_ptr<ScheduleDAGMutation>
+  createMacroFusionDAGMutation();
+  static std::unique_ptr<ScheduleDAGMutation>
+  createMemoryHazardDAGMutation();
 
   const IA64InstrInfo *getInstrInfo() const override { return &InstrInfo; }
   const IA64FrameLowering *getFrameLowering() const override {

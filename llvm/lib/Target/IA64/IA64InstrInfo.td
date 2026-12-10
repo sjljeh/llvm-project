@@ -2006,9 +2006,15 @@ let isCodeGenOnly = 1, isBranch = 1, isTerminator = 1, isBarrier = 1,
   }
 }
 
-let isReturn = 1, isTerminator = 1, isBarrier = 1, Uses = [AR64, R12],
+let isReturn = 1, isTerminator = 1, isBarrier = 1, Uses = [AR64],
     SchedRW = [WriteBr] in
 def PSEUDO_RET : IA64Pseudo<(outs), (ins), "", [(IA64retflag)]>;
+
+// Predicated leaf return pseudo produced by post-RA IfConverter when no
+// epilogue restore is needed (expanded to `($pred) br.ret.sptk.many b0`).
+let isReturn = 1, isTerminator = 1, Uses = [AR64],
+    SchedRW = [WriteBr, ReadBrPred] in
+def PSEUDO_RET_COND : IA64Pseudo<(outs), (ins PR_NO0:$pred)>;
 
 // Windows IA-64 EH funclet return pseudos (lowered in IA64AsmPrinter so
 // WinException::computeCallSiteTable / getEHScopeMembership can inspect
@@ -2079,6 +2085,27 @@ let Constraints = "@earlyclobber $dst,@earlyclobber $tmp",
                                    (ins PR_NO0:$lhs, PR_NO0:$rhs)>;
   def PSEUDO_PRED_XOR : IA64Pseudo<(outs PR_NO0:$dst, PR_NO0:$tmp),
                                    (ins PR_NO0:$lhs, PR_NO0:$rhs)>;
+}
+
+// SSA-valid tied-operand parallel compare pseudos emitted by
+// IA64ParallelCompares and expanded pre-sched into architectural cmp.*.and /
+// cmp.*.or / tbit.*.and / tbit.*.or instructions so RegisterCoalescer assigns
+// one physical predicate register and chains co-issue in O(1) depth.
+let isCompare = 1, Constraints = "$p_out = $p_in", SchedRW = [WriteCmp] in {
+  def PSEUDO_CMP_PAR_RR
+      : IA64Pseudo<(outs PR_NO0:$p_out),
+                   (ins PR_NO0:$p_in, GR:$r2, GR:$r3, i64imm:$opc)>;
+  def PSEUDO_CMP_PAR_IMM
+      : IA64Pseudo<(outs PR_NO0:$p_out),
+                   (ins PR_NO0:$p_in, simm8:$imm8, GR:$r3, i64imm:$opc)>;
+  def PSEUDO_CMP_PAR_Z
+      : IA64Pseudo<(outs PR_NO0:$p_out),
+                   (ins PR_NO0:$p_in, GR:$r3, i64imm:$opc)>;
+}
+let isCompare = 1, Constraints = "$p_out = $p_in", SchedRW = [WriteCmpI] in {
+  def PSEUDO_TBIT_PAR
+      : IA64Pseudo<(outs PR_NO0:$p_out),
+                   (ins PR_NO0:$p_in, GR:$r3, uimm6:$pos6, i64imm:$opc)>;
 }
 
 // Inline integer division / remainder via frcpa.s1 Newton-Raphson +

@@ -30,6 +30,7 @@
 #include "MCTargetDesc/IA64TargetStreamer.h"
 #include "TargetInfo/IA64TargetInfo.h"
 #include "llvm/ADT/APInt.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/BinaryFormat/COFF.h"
@@ -77,8 +78,12 @@ class IA64AsmPrinter : public AsmPrinter {
   bool EmittedUnwindBody = false;
   bool MultiEpilogue = false;
   bool NeedNewBodyAfterRet = false;
+  bool ShrinkWrapped = false;
+  bool PrologueEmitted = false;
+  unsigned CurrentUnwindState = 1;
   unsigned RemainingFrameSetupBundles = 0;
   unsigned RemainingEpilogueRestores = 0;
+  SmallPtrSet<const MachineBasicBlock *, 16> OutsideFrameMBBs;
 
   // Pending SCRA prologue unwind directives derived from
   // IA64MachineFunctionInfo.
@@ -155,10 +160,11 @@ class IA64AsmPrinter : public AsmPrinter {
     flushPendingPrologueUnwind(IA64MFI);
     IA64TargetStreamer &TS = getTargetStreamer();
     TS.emitUnwindBody();
-    if (MultiEpilogue)
+    if (MultiEpilogue || ShrinkWrapped)
       TS.emitUnwindLabelState(1);
     InPrologue = false;
     EmittedUnwindBody = true;
+    CurrentUnwindState = 1;
   }
 
   void flushPendingPrologueUnwind(const IA64MachineFunctionInfo &IA64MFI) {
@@ -235,9 +241,22 @@ class IA64AsmPrinter : public AsmPrinter {
       TS.emitUnwindFframe(static_cast<int64_t>(IA64MFI.getFixedFrameSize()),
                           SubIdx);
       PendingFframe = false;
-    } else if ((Opc == IA64::ST8_SPILL || Opc == IA64::STF_SPILL) &&
+    } else if ((Opc == IA64::ST8_SPILL || Opc == IA64::ST8_SPILL_NTA ||
+                Opc == IA64::STF_SPILL || Opc == IA64::STF_SPILL_NTA) &&
                Sub.getNumOperands() >= 2 && Sub.getOperand(1).isReg()) {
       MCRegister SpilledReg = Sub.getOperand(1).getReg().asMCReg();
+      for (PendingCSRSpill &Entry : PendingCSRSpills) {
+        if (!Entry.Emitted && Entry.Reg == SpilledReg) {
+          emitCSRSpillUnwind(Entry, SubIdx);
+          break;
+        }
+      }
+    } else if ((Opc == IA64::ST8_SPILL_IMM || Opc == IA64::ST8_SPILL_NTA_IMM ||
+                Opc == IA64::STF_SPILL_IMM || Opc == IA64::STF_SPILL_NTA_IMM) &&
+               Sub.getNumOperands() >= 3 && Sub.getOperand(2).isReg()) {
+      // Post-increment spill chains place the spilled CSR register at Op2
+      // (`st8.spill [rBase] = rCSR, imm9` -> Op0=rBase_wb, Op1=rBase, Op2=rCSR).
+      MCRegister SpilledReg = Sub.getOperand(2).getReg().asMCReg();
       for (PendingCSRSpill &Entry : PendingCSRSpills) {
         if (!Entry.Emitted && Entry.Reg == SpilledReg) {
           emitCSRSpillUnwind(Entry, SubIdx);
@@ -296,8 +315,12 @@ class IA64AsmPrinter : public AsmPrinter {
     InPrologue = true;
     EmittedUnwindBody = false;
     NeedNewBodyAfterRet = false;
+    ShrinkWrapped = false;
+    PrologueEmitted = false;
+    CurrentUnwindState = 1;
     RemainingFrameSetupBundles = 0;
     RemainingEpilogueRestores = 0;
+    OutsideFrameMBBs.clear();
 
     const MachineFrameInfo &MFI = MF->getFrameInfo();
     bool HasGRSpill = llvm::any_of(
@@ -328,6 +351,10 @@ class IA64AsmPrinter : public AsmPrinter {
       }
     }
 
+    const MachineInstr *FirstRealMI = nullptr;
+    const MachineBasicBlock *PrologueMBB = nullptr;
+    SmallVector<const MachineBasicBlock *, 4> RestoreMBBs;
+
     for (auto MBBI = StartMBB; MBBI != EndMBB; ++MBBI) {
       const MachineBasicBlock &MBB = *MBBI;
       for (const MachineInstr &MI : MBB) {
@@ -335,8 +362,14 @@ class IA64AsmPrinter : public AsmPrinter {
             MI.isDebugInstr() || MI.isInlineAsm())
           continue;
 
-        if (MI.getFlag(MachineInstr::FrameSetup))
+        if (!FirstRealMI)
+          FirstRealMI = &MI;
+
+        if (MI.getFlag(MachineInstr::FrameSetup)) {
           ++RemainingFrameSetupBundles;
+          if (!PrologueMBB)
+            PrologueMBB = &MBB;
+        }
 
         if (MI.getFlag(MachineInstr::FrameDestroy)) {
           bool HasSpRestore = false;
@@ -354,6 +387,7 @@ class IA64AsmPrinter : public AsmPrinter {
           }
           if (HasSpRestore)
             ++RemainingEpilogueRestores;
+          RestoreMBBs.push_back(&MBB);
         }
       }
     }
@@ -375,7 +409,53 @@ class IA64AsmPrinter : public AsmPrinter {
     }
     MultiEpilogue = (RemainingEpilogueRestores > 1) || HasMidFuncEpilogue;
 
+    if (!IsFunclet && RemainingFrameSetupBundles > 0 && FirstRealMI &&
+        !FirstRealMI->getFlag(MachineInstr::FrameSetup) && PrologueMBB &&
+        PrologueMBB != &*StartMBB) {
+      // Shrink-wrapped procedure: emit a 0-length leaf prologue + body labeled
+      // state 2 for pre-prologue / early-exit blocks, then open the real
+      // `.prologue` when PrologueMBB's FrameSetup bundles begin.
+      ShrinkWrapped = true;
+      SmallVector<const MachineBasicBlock *, 16> Worklist;
+      Worklist.push_back(&*StartMBB);
+      OutsideFrameMBBs.insert(&*StartMBB);
+      while (!Worklist.empty()) {
+        const MachineBasicBlock *Cur = Worklist.pop_back_val();
+        for (const MachineBasicBlock *Succ : Cur->successors()) {
+          if (Succ == PrologueMBB)
+            continue;
+          if (OutsideFrameMBBs.insert(Succ).second)
+            Worklist.push_back(Succ);
+        }
+      }
+      for (const MachineBasicBlock *RMBB : RestoreMBBs) {
+        for (const MachineBasicBlock *Succ : RMBB->successors()) {
+          if (Succ != PrologueMBB && OutsideFrameMBBs.insert(Succ).second)
+            Worklist.push_back(Succ);
+        }
+      }
+      while (!Worklist.empty()) {
+        const MachineBasicBlock *Cur = Worklist.pop_back_val();
+        for (const MachineBasicBlock *Succ : Cur->successors()) {
+          if (Succ != PrologueMBB && OutsideFrameMBBs.insert(Succ).second)
+            Worklist.push_back(Succ);
+        }
+      }
+
+      IA64TargetStreamer &TS = getTargetStreamer();
+      TS.emitUnwindPrologue(0, -1);
+      TS.emitUnwindBody();
+      TS.emitUnwindLabelState(2);
+      InPrologue = false;
+      EmittedUnwindBody = true;
+      PrologueEmitted = false;
+      CurrentUnwindState = 2;
+      return;
+    }
+
     getTargetStreamer().emitUnwindPrologue(0, -1);
+    PrologueEmitted = true;
+    CurrentUnwindState = 1;
 
     if (RemainingFrameSetupBundles == 0)
       closePrologueAndOpenBody(IA64MFI);
@@ -626,6 +706,22 @@ public:
       while (FuncletEnd != MF->end() && !FuncletEnd->isEHFuncletEntry())
         ++FuncletEnd;
       beginUnwindRegion(MBB.getIterator(), FuncletEnd, /*IsFunclet=*/true);
+      return;
+    }
+    if (!MBB.isEHFuncletEntry() && ShrinkWrapped && PrologueEmitted) {
+      if (InPrologue) {
+        const IA64MachineFunctionInfo &IA64MFI =
+            *MF->getInfo<IA64MachineFunctionInfo>();
+        closePrologueAndOpenBody(IA64MFI);
+      }
+      unsigned WantState = OutsideFrameMBBs.count(&MBB) ? 2 : 1;
+      if (WantState != CurrentUnwindState || NeedNewBodyAfterRet) {
+        IA64TargetStreamer &TS = getTargetStreamer();
+        TS.emitUnwindBody();
+        TS.emitUnwindCopyState(WantState);
+        CurrentUnwindState = WantState;
+        NeedNewBodyAfterRet = false;
+      }
     }
   }
 
@@ -645,6 +741,9 @@ public:
       TS.emitEndp({CurrentCodeSym ? CurrentCodeSym : CurrentFnSym});
     CurrentCodeSym = nullptr;
     InFunclet = false;
+    ShrinkWrapped = false;
+    PrologueEmitted = false;
+    OutsideFrameMBBs.clear();
   }
 
   void emitInstruction(const MachineInstr *MI) override {
@@ -657,6 +756,13 @@ public:
     const bool HasFP = MF->getSubtarget().getFrameLowering()->hasFP(*MF);
     IA64TargetStreamer &TS = getTargetStreamer();
     const bool IsFrameSetup = MI->getFlag(MachineInstr::FrameSetup);
+
+    if (ShrinkWrapped && !PrologueEmitted && IsFrameSetup) {
+      TS.emitUnwindPrologue(0, -1);
+      InPrologue = true;
+      EmittedUnwindBody = false;
+      PrologueEmitted = true;
+    }
 
     if (InPrologue) {
       if (!IsFrameSetup) {
@@ -706,7 +812,7 @@ public:
         TS.emitUnwindRestoreSp(RestoreSlotIdx);
         if (RemainingEpilogueRestores > 0)
           --RemainingEpilogueRestores;
-        if (MultiEpilogue)
+        if (MultiEpilogue || ShrinkWrapped)
           NeedNewBodyAfterRet = true;
       }
     }
@@ -827,7 +933,7 @@ public:
     // In functions with mid-function epilogues, split the body unwind region
     // right after a non-final return bundle and restore the saved prologue
     // state via `.copy_state 1` for subsequent basic blocks.
-    if (NeedNewBodyAfterRet && isBundleReturn(*MI)) {
+    if (!ShrinkWrapped && NeedNewBodyAfterRet && isBundleReturn(*MI)) {
       NeedNewBodyAfterRet = false;
       const MachineBasicBlock *CurMBB = MI->getParent();
       auto NextMBBI = std::next(CurMBB->getIterator());

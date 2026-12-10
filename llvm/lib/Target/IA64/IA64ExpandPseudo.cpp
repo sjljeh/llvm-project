@@ -536,6 +536,93 @@ static void expandPredLogic(MachineBasicBlock &MBB, MachineInstr &MI,
       .setMIFlags(MIFlags);
 }
 
+/// Expand SSA tied-operand parallel compare pseudos (PSEUDO_CMP_PAR_* and
+/// PSEUDO_TBIT_PAR) into architectural IA-64 parallel `cmp.*.and` / `cmp.*.or`
+/// / `tbit.*.and` / `tbit.*.or` instructions.
+static void expandParallelCmp(MachineBasicBlock &MBB, MachineInstr &MI,
+                              const TargetInstrInfo &TII) {
+  DebugLoc DL = MI.getDebugLoc();
+  uint32_t MIFlags = MI.getFlags();
+  unsigned Opc = MI.getOpcode();
+
+  const MachineOperand &POutOp = MI.getOperand(0);
+  const MachineOperand &PInOp = MI.getOperand(1);
+  Register POutReg = POutOp.getReg();
+  Register PInReg = PInOp.getReg();
+  assert(POutReg == PInReg && POutReg != IA64::P0 &&
+         "Parallel compare pseudo must have tied non-p0 predicate register");
+  RegState FinalDstState = RegState::Define | getDeadRegState(POutOp.isDead());
+  RegState PInState = RegState::Implicit | getUndefRegState(PInOp.isUndef());
+
+  if (Opc == IA64::PSEUDO_CMP_PAR_RR) {
+    const MachineOperand &R2Op = MI.getOperand(2);
+    const MachineOperand &R3Op = MI.getOperand(3);
+    unsigned TargetOpc = static_cast<unsigned>(MI.getOperand(4).getImm());
+    bool SameSrc = (R2Op.getReg() == R3Op.getReg());
+    RegState R2State = getUndefRegState(R2Op.isUndef()) |
+                       getKillRegState(R2Op.isKill() && !SameSrc);
+    RegState R3State = getUndefRegState(R3Op.isUndef()) |
+                       getKillRegState(R3Op.isKill() ||
+                                       (SameSrc && R2Op.isKill()));
+    BuildMI(MBB, MI, DL, TII.get(TargetOpc))
+        .addReg(POutReg, FinalDstState)
+        .addReg(IA64::P0, RegState::Define | RegState::Dead)
+        .addReg(R2Op.getReg(), R2State)
+        .addReg(R3Op.getReg(), R3State)
+        .addReg(IA64::P0)
+        .addReg(PInReg, PInState)
+        .setMIFlags(MIFlags);
+    return;
+  }
+
+  if (Opc == IA64::PSEUDO_CMP_PAR_IMM) {
+    int64_t Imm8 = MI.getOperand(2).getImm();
+    const MachineOperand &R3Op = MI.getOperand(3);
+    unsigned TargetOpc = static_cast<unsigned>(MI.getOperand(4).getImm());
+    RegState R3State =
+        getUndefRegState(R3Op.isUndef()) | getKillRegState(R3Op.isKill());
+    BuildMI(MBB, MI, DL, TII.get(TargetOpc))
+        .addReg(POutReg, FinalDstState)
+        .addReg(IA64::P0, RegState::Define | RegState::Dead)
+        .addImm(Imm8)
+        .addReg(R3Op.getReg(), R3State)
+        .addReg(IA64::P0)
+        .addReg(PInReg, PInState)
+        .setMIFlags(MIFlags);
+    return;
+  }
+
+  if (Opc == IA64::PSEUDO_CMP_PAR_Z) {
+    const MachineOperand &R3Op = MI.getOperand(2);
+    unsigned TargetOpc = static_cast<unsigned>(MI.getOperand(3).getImm());
+    RegState R3State =
+        getUndefRegState(R3Op.isUndef()) | getKillRegState(R3Op.isKill());
+    BuildMI(MBB, MI, DL, TII.get(TargetOpc))
+        .addReg(POutReg, FinalDstState)
+        .addReg(IA64::P0, RegState::Define | RegState::Dead)
+        .addReg(R3Op.getReg(), R3State)
+        .addReg(IA64::P0)
+        .addReg(PInReg, PInState)
+        .setMIFlags(MIFlags);
+    return;
+  }
+
+  assert(Opc == IA64::PSEUDO_TBIT_PAR && "Unexpected parallel compare pseudo");
+  const MachineOperand &R3Op = MI.getOperand(2);
+  int64_t Pos6 = MI.getOperand(3).getImm();
+  unsigned TargetOpc = static_cast<unsigned>(MI.getOperand(4).getImm());
+  RegState R3State =
+      getUndefRegState(R3Op.isUndef()) | getKillRegState(R3Op.isKill());
+  BuildMI(MBB, MI, DL, TII.get(TargetOpc))
+      .addReg(POutReg, FinalDstState)
+      .addReg(IA64::P0, RegState::Define | RegState::Dead)
+      .addReg(R3Op.getReg(), R3State)
+      .addImm(Pos6)
+      .addReg(IA64::P0)
+      .addReg(PInReg, PInState)
+      .setMIFlags(MIFlags);
+}
+
 /// Attempt to obtain (or allocate into a dead scratch predicate p6..p15) a
 /// provably mutually-exclusive complement predicate `pF` for `PredReg` from
 /// its defining unconditional dual-complement compare in \p MBB so
@@ -1337,6 +1424,15 @@ static bool runIA64ExpandPreSchedPseudo(MachineFunction &MF) {
         Changed = true;
         break;
 
+      case IA64::PSEUDO_CMP_PAR_RR:
+      case IA64::PSEUDO_CMP_PAR_IMM:
+      case IA64::PSEUDO_CMP_PAR_Z:
+      case IA64::PSEUDO_TBIT_PAR:
+        expandParallelCmp(MBB, MI, TII);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+
       case IA64::PSEUDO_SELECT_GR:
         expandSelectGR(MBB, MI, TII, TRI);
         MI.eraseFromParent();
@@ -1417,6 +1513,15 @@ static bool runIA64ExpandPseudo(MachineFunction &MF,
       case IA64::PSEUDO_PRED_AND:
       case IA64::PSEUDO_PRED_XOR:
         expandPredLogic(MBB, MI, TII);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+
+      case IA64::PSEUDO_CMP_PAR_RR:
+      case IA64::PSEUDO_CMP_PAR_IMM:
+      case IA64::PSEUDO_CMP_PAR_Z:
+      case IA64::PSEUDO_TBIT_PAR:
+        expandParallelCmp(MBB, MI, TII);
         MI.eraseFromParent();
         Changed = true;
         break;
@@ -1569,6 +1674,26 @@ static bool runIA64ExpandPseudo(MachineFunction &MF,
         auto RetMI = BuildMI(MBB, MI, DL, TII.get(IA64::BR_RET_SPTK_MANY))
                          .addReg(IA64::B0)
                          .addReg(IA64::P0)
+                         .setMIFlags(MIFlags);
+        for (unsigned OpIdx = MI.getDesc().getNumOperands(),
+                      OpEnd = MI.getNumOperands();
+             OpIdx < OpEnd; ++OpIdx) {
+          const MachineOperand &MO = MI.getOperand(OpIdx);
+          if (MO.isReg() &&
+              (MO.getReg() == IA64::B0 || MO.getReg() == IA64::AR64))
+            continue;
+          RetMI.add(MO);
+        }
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+      }
+
+      case IA64::PSEUDO_RET_COND: {
+        const MachineOperand &PredOp = MI.getOperand(0);
+        auto RetMI = BuildMI(MBB, MI, DL, TII.get(IA64::BR_RET_SPTK_MANY))
+                         .addReg(IA64::B0)
+                         .add(PredOp)
                          .setMIFlags(MIFlags);
         for (unsigned OpIdx = MI.getDesc().getNumOperands(),
                       OpEnd = MI.getNumOperands();

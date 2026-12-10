@@ -68,8 +68,10 @@ Error IA64CodeGenPassBuilder::addInstSelector(PassManagerWrapper &PMW) {
 }
 
 void IA64CodeGenPassBuilder::addILPOpts(PassManagerWrapper &PMW) {
-  if (getOptLevel() != CodeGenOptLevel::None)
+  if (getOptLevel() != CodeGenOptLevel::None) {
+    addMachineFunctionPass(IA64ParallelComparesPass(), PMW);
     addMachineFunctionPass(MachineCombinerPass(), PMW);
+  }
 }
 
 void IA64CodeGenPassBuilder::addPreSched2(PassManagerWrapper &PMW) {

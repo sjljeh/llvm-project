@@ -47,6 +47,7 @@
 #include "llvm/MC/MCInst.h"
 #include "llvm/PassRegistry.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/MathExtras.h"
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -2415,6 +2416,94 @@ static bool runIA64BundlerPass(MachineFunction &MF) {
     }
 
     RegionBegin = RegionEnd;
+  }
+
+  // Populate exact bundle-relative `tag13` hints on `mov.ret* b0 = rN, tag13`
+  // instructions whose matching `br.ret b0` lies within the same MBB and
+  // signed 13-bit byte displacement range (`timm9c << 4`, 16-byte aligned).
+  auto isMovRetToB0 = [](const MachineInstr &MI) -> bool {
+    switch (MI.getOpcode()) {
+    case IA64::MOV_RET_TO_BR:
+    case IA64::MOV_RET_TO_BR_SPTK:
+    case IA64::MOV_RET_TO_BR_DPTK:
+    case IA64::MOV_RET_TO_BR_IMP:
+    case IA64::MOV_RET_TO_BR_SPTK_IMP:
+    case IA64::MOV_RET_TO_BR_DPTK_IMP:
+      return MI.getNumOperands() >= 3 && MI.getOperand(0).isReg() &&
+             MI.getOperand(0).getReg() == IA64::B0 &&
+             MI.getOperand(2).isImm() && MI.getOperand(2).getImm() == 0;
+    default:
+      return false;
+    }
+  };
+  auto isBrRetB0 = [](const MachineInstr &MI) -> bool {
+    if (!MI.isReturn() || MI.getNumOperands() < 1 || !MI.getOperand(0).isReg())
+      return false;
+    return MI.getOperand(0).getReg() == IA64::B0;
+  };
+
+  for (MachineBasicBlock &MBB : MF) {
+    int64_t CurBundleIdx = 0;
+    MachineInstr *PendingMovRet = nullptr;
+    int64_t MovRetBundleIdx = 0;
+
+    for (MachineInstr &MI : MBB) {
+      if (isTransparentMeta(MI) || MI.isPosition())
+        continue;
+      if (MI.isInlineAsm()) {
+        PendingMovRet = nullptr;
+        continue;
+      }
+      if (MI.getOpcode() == IA64::CLEANUPRET) {
+        if (PendingMovRet) {
+          int64_t ByteDist = (CurBundleIdx - MovRetBundleIdx) * 16;
+          if (ByteDist > 0 && isInt<13>(ByteDist)) {
+            PendingMovRet->getOperand(2).setImm(ByteDist);
+            Changed = true;
+          }
+          PendingMovRet = nullptr;
+        }
+        CurBundleIdx += 1;
+        continue;
+      }
+      if (MI.getOpcode() == IA64::CATCHRET) {
+        if (PendingMovRet) {
+          int64_t ByteDist = (CurBundleIdx + 1 - MovRetBundleIdx) * 16;
+          if (ByteDist > 0 && isInt<13>(ByteDist)) {
+            PendingMovRet->getOperand(2).setImm(ByteDist);
+            Changed = true;
+          }
+          PendingMovRet = nullptr;
+        }
+        CurBundleIdx += 2;
+        continue;
+      }
+      if (MI.isBundle()) {
+        for (auto S = std::next(MI.getIterator()), E = MBB.instr_end();
+             S != E && S->isInsideBundle(); ++S) {
+          if (isTransparentMeta(*S) || S->isPosition())
+            continue;
+          if (isMovRetToB0(*S)) {
+            PendingMovRet = &*S;
+            MovRetBundleIdx = CurBundleIdx;
+          } else if (isBrRetB0(*S)) {
+            if (PendingMovRet) {
+              int64_t ByteDist = (CurBundleIdx - MovRetBundleIdx) * 16;
+              if (ByteDist > 0 && isInt<13>(ByteDist)) {
+                PendingMovRet->getOperand(2).setImm(ByteDist);
+                Changed = true;
+              }
+              PendingMovRet = nullptr;
+            }
+          } else if (S->modifiesRegister(IA64::B0, TRI)) {
+            PendingMovRet = nullptr;
+          }
+        }
+        CurBundleIdx += 1;
+      } else {
+        PendingMovRet = nullptr;
+      }
+    }
   }
 
   return Changed;

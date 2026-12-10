@@ -15,7 +15,14 @@
 #include "IA64.h"
 #include "IA64TargetMachine.h"
 #include "llvm/CodeGen/LibcallLoweringInfo.h"
+#include "llvm/CodeGen/MachineFrameInfo.h"
+#include "llvm/CodeGen/MachineMemOperand.h"
 #include "llvm/CodeGen/MachineScheduler.h"
+#include "llvm/CodeGen/MacroFusion.h"
+#include "llvm/CodeGen/PseudoSourceValue.h"
+#include "llvm/CodeGen/ScheduleDAGMutation.h"
+#include <algorithm>
+#include <optional>
 
 #define DEBUG_TYPE "ia64-subtarget"
 
@@ -65,6 +72,352 @@ void IA64Subtarget::overridePostRASchedPolicy(
   // front-end dispersal and downstream VLIW bundling pass.
   Policy.OnlyTopDown = true;
   Policy.OnlyBottomUp = false;
+}
+
+void IA64Subtarget::getCriticalPathRCs(RegClassVector &CriticalPathRCs) const {
+  CriticalPathRCs.clear();
+  // Focus GR and PR anti-dep breaking on the critical path so round-robin
+  // renaming does not needlessly inflate stacked GR count (`sof`) on cold
+  // side chains, while freely breaking FR anti-dependencies across 106 scratch
+  // floating-point registers.
+  CriticalPathRCs.push_back(&IA64::GRRegClass);
+  CriticalPathRCs.push_back(&IA64::PRRegClass);
+}
+
+namespace {
+
+bool isIA64IntCmpForFusion(unsigned Opc) {
+  switch (Opc) {
+  case IA64::CMP_EQ:
+  case IA64::CMP_EQ_UNC:
+  case IA64::CMP_EQ_AND:
+  case IA64::CMP_NE_AND:
+  case IA64::CMP_EQ_OR:
+  case IA64::CMP_NE_OR:
+  case IA64::CMP_EQ_OR_ANDCM:
+  case IA64::CMP_NE_OR_ANDCM:
+  case IA64::CMP_LT:
+  case IA64::CMP_LT_UNC:
+  case IA64::CMP_LTU:
+  case IA64::CMP_LTU_UNC:
+  case IA64::CMP_EQ_IMM:
+  case IA64::CMP_EQ_UNC_IMM:
+  case IA64::CMP_EQ_AND_IMM:
+  case IA64::CMP_NE_AND_IMM:
+  case IA64::CMP_EQ_OR_IMM:
+  case IA64::CMP_NE_OR_IMM:
+  case IA64::CMP_LT_IMM:
+  case IA64::CMP_LT_UNC_IMM:
+  case IA64::CMP_LTU_IMM:
+  case IA64::CMP_LTU_UNC_IMM:
+  case IA64::CMP_GT_AND_Z:
+  case IA64::CMP_LE_AND_Z:
+  case IA64::CMP_GE_AND_Z:
+  case IA64::CMP_LT_AND_Z:
+  case IA64::CMP_GT_OR_Z:
+  case IA64::CMP_LE_OR_Z:
+  case IA64::CMP_GE_OR_Z:
+  case IA64::CMP_LT_OR_Z:
+  case IA64::CMP4_EQ:
+  case IA64::CMP4_EQ_UNC:
+  case IA64::CMP4_EQ_AND:
+  case IA64::CMP4_NE_AND:
+  case IA64::CMP4_EQ_OR:
+  case IA64::CMP4_NE_OR:
+  case IA64::CMP4_LT:
+  case IA64::CMP4_LT_UNC:
+  case IA64::CMP4_LTU:
+  case IA64::CMP4_LTU_UNC:
+  case IA64::CMP4_EQ_IMM:
+  case IA64::CMP4_EQ_UNC_IMM:
+  case IA64::CMP4_EQ_AND_IMM:
+  case IA64::CMP4_NE_AND_IMM:
+  case IA64::CMP4_EQ_OR_IMM:
+  case IA64::CMP4_NE_OR_IMM:
+  case IA64::CMP4_LT_IMM:
+  case IA64::CMP4_LT_UNC_IMM:
+  case IA64::CMP4_LTU_IMM:
+  case IA64::CMP4_LTU_UNC_IMM:
+  case IA64::CMP4_GT_AND_Z:
+  case IA64::CMP4_LE_AND_Z:
+  case IA64::CMP4_GE_AND_Z:
+  case IA64::CMP4_LT_AND_Z:
+  case IA64::CMP4_GT_OR_Z:
+  case IA64::CMP4_LE_OR_Z:
+  case IA64::CMP4_GE_OR_Z:
+  case IA64::CMP4_LT_OR_Z:
+  case IA64::TBIT_Z:
+  case IA64::TBIT_Z_UNC:
+  case IA64::TBIT_Z_AND:
+  case IA64::TBIT_NZ_AND:
+  case IA64::TBIT_Z_OR:
+  case IA64::TBIT_NZ_OR:
+  case IA64::TNAT_Z:
+  case IA64::TNAT_Z_UNC:
+  case IA64::TF_Z:
+  case IA64::TF_Z_UNC:
+  case IA64::PSEUDO_CMP_PAR_RR:
+  case IA64::PSEUDO_CMP_PAR_IMM:
+  case IA64::PSEUDO_CMP_PAR_Z:
+  case IA64::PSEUDO_TBIT_PAR:
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool isIA64MovToBrForFusion(unsigned Opc) {
+  switch (Opc) {
+  case IA64::MOV_TO_BR:
+  case IA64::MOV_TO_BR_SPTK:
+  case IA64::MOV_TO_BR_DPTK:
+  case IA64::MOV_TO_BR_IMP:
+  case IA64::MOV_TO_BR_SPTK_IMP:
+  case IA64::MOV_TO_BR_DPTK_IMP:
+  case IA64::MOV_RET_TO_BR:
+  case IA64::MOV_RET_TO_BR_SPTK:
+  case IA64::MOV_RET_TO_BR_DPTK:
+  case IA64::MOV_RET_TO_BR_IMP:
+  case IA64::MOV_RET_TO_BR_SPTK_IMP:
+  case IA64::MOV_RET_TO_BR_DPTK_IMP:
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool isIA64CondBrForFusion(const MachineInstr &MI) {
+  unsigned Opc = MI.getOpcode();
+  if (Opc == IA64::PSEUDO_BR_COND || Opc == IA64::PSEUDO_RET_COND)
+    return true;
+  if (!MI.isBranch() || MI.isIndirectBranch() || MI.isBarrier())
+    return false;
+  int PIdx = MI.findFirstPredOperandIdx();
+  return PIdx != -1 && MI.getOperand(PIdx).isReg() &&
+         MI.getOperand(PIdx).getReg() != IA64::P0;
+}
+
+bool isIA64BrRegConsumerForFusion(const MachineInstr &MI) {
+  if (MI.isIndirectBranch() || MI.isReturn())
+    return true;
+  if (MI.isCall() && !MI.isPseudo()) {
+    for (const MachineOperand &MO : MI.uses())
+      if (MO.isReg() && IA64::BRRegClass.contains(MO.getReg()))
+        return true;
+  }
+  return false;
+}
+
+/// Macro-fusion predicate pairing IA-64 zero-cycle bypasses (`cmp -> br`,
+/// `mov b -> br`) and ELF linker-relaxable `addl @ltoffx + ld8.mov`.
+bool shouldScheduleIA64Adjacent(const TargetInstrInfo & /*TII*/,
+                                       const TargetSubtargetInfo & /*STI*/,
+                                       const MachineInstr *FirstMI,
+                                       const MachineInstr &SecondMI,
+                                       const SDep *Dep) {
+  if (FirstMI && isNonDataDep(Dep))
+    return false;
+
+  // 1. 0-cycle integer compare -> conditional branch bypass.
+  if (isIA64CondBrForFusion(SecondMI))
+    return !FirstMI || isIA64IntCmpForFusion(FirstMI->getOpcode());
+
+  // 2. 0-cycle `mov bN = rM` -> indirect branch / call / return bypass.
+  if (isIA64BrRegConsumerForFusion(SecondMI))
+    return !FirstMI || isIA64MovToBrForFusion(FirstMI->getOpcode());
+
+  // 3. ELF linker-relaxable GOT pair: `addl r = @ltoffx(sym), gp` + `ld8.mov`.
+  if (SecondMI.getOpcode() == IA64::LD8_MOV)
+    return !FirstMI || FirstMI->getOpcode() == IA64::ADDL;
+
+  return false;
+}
+
+bool isIA64IntLoadOpc(unsigned Opc) {
+  switch (Opc) {
+  case IA64::LD1:
+  case IA64::LD1_NT1:
+  case IA64::LD1_NTA:
+  case IA64::LD1_IMM:
+  case IA64::LD1_REG:
+  case IA64::LD2:
+  case IA64::LD2_NT1:
+  case IA64::LD2_NTA:
+  case IA64::LD2_IMM:
+  case IA64::LD2_REG:
+  case IA64::LD4:
+  case IA64::LD4_NT1:
+  case IA64::LD4_NTA:
+  case IA64::LD4_IMM:
+  case IA64::LD4_REG:
+  case IA64::LD8:
+  case IA64::LD8_NT1:
+  case IA64::LD8_NTA:
+  case IA64::LD8_IMM:
+  case IA64::LD8_REG:
+  case IA64::LD8_FILL:
+  case IA64::LD8_FILL_IMM:
+  case IA64::LD8_FILL_REG:
+  case IA64::LD8_MOV:
+    return true;
+  default:
+    return false;
+  }
+}
+
+/// Extract a comparable (BaseKind/ID, ByteOffset) pair for detecting Poulson
+/// FLD same-set store-vs-store replay hazards (`VA[7:5]` equal, `VA[11:8]`
+/// different).
+std::optional<std::pair<int64_t, int64_t>>
+getStoreBaseAndOffset(const MachineInstr &MI, const IA64InstrInfo &TII,
+                      const MachineFrameInfo &MFI) {
+  if (MI.hasOneMemOperand()) {
+    const MachineMemOperand *MMO = *MI.memoperands_begin();
+    if (const auto *PSV =
+            dyn_cast_or_null<FixedStackPseudoSourceValue>(
+                MMO->getPseudoValue())) {
+      int FI = PSV->getFrameIndex();
+      return std::make_pair(int64_t(-1),
+                            MFI.getObjectOffset(FI) + MMO->getOffset());
+    }
+  }
+  SmallVector<const MachineOperand *, 2> BaseOps;
+  int64_t Off = 0;
+  bool IsScal = false;
+  LocationSize Width = LocationSize::beforeOrAfterPointer();
+  if (TII.getMemOperandsWithOffsetWidth(MI, BaseOps, Off, IsScal, Width) &&
+      !IsScal && BaseOps.size() == 1 && BaseOps[0]->isReg() &&
+      BaseOps[0]->getReg().isPhysical()) {
+    return std::make_pair(static_cast<int64_t>(BaseOps[0]->getReg().id()), Off);
+  }
+  return std::nullopt;
+}
+
+/// Post-RA scheduling DAG mutation enforcing IA-64 memory microarchitectural
+/// spacing:
+///  1. Separate `ld -> MADDR` address-use dependencies by >= 2 cycles (3 on
+///     Itanium 1) to avoid Poulson 1-cycle MTOM stalls and Itanium 2+ address
+///     bypass penalties.
+///  2. Separate `st -> potentially-aliasing ld` ordering dependencies by >= 2
+///     cycles on Poulson (>= 4 on Itanium 2-9300, >= 3 on Itanium 1) to avoid
+///     store-buffer forwarding replays.
+///  3. On Poulson, separate two FLD stores whose known offsets share `VA[7:5]`
+///     with distinct `VA[11:8]` to avoid 5-cycle DET store-vs-store replays.
+class IA64MemoryHazardMutation : public ScheduleDAGMutation {
+public:
+  void apply(ScheduleDAGInstrs *DAG) override {
+    const auto &STI = DAG->MF.getSubtarget<IA64Subtarget>();
+    const auto &TII = *STI.getInstrInfo();
+    const MachineFrameInfo &MFI = DAG->MF.getFrameInfo();
+
+    const unsigned MinLdAddrLat = STI.isItanium1() ? 3U : 2U;
+    const unsigned MinStLdLat =
+        STI.isPoulson() ? 2U : (STI.isItanium1() ? 3U : 4U);
+    const bool IsPoulson = STI.isPoulson();
+
+    const unsigned NumSUs = DAG->SUnits.size();
+    for (unsigned I = 0; I < NumSUs; ++I) {
+      SUnit &S0 = DAG->SUnits[I];
+      const MachineInstr *MI0 = S0.getInstr();
+      if (!MI0 || MI0->isDebugInstr() || MI0->isMetaInstruction())
+        continue;
+
+      // 1. Enforce `ld -> MADDR` latency on Data dependencies into memory ops.
+      if (isIA64IntLoadOpc(MI0->getOpcode())) {
+        for (SDep &SuccDep : S0.Succs) {
+          if (SuccDep.getKind() != SDep::Data)
+            continue;
+          SUnit *SuccSU = SuccDep.getSUnit();
+          const MachineInstr *SuccMI = SuccSU ? SuccSU->getInstr() : nullptr;
+          if (!SuccMI || !SuccMI->mayLoadOrStore())
+            continue;
+          SmallVector<const MachineOperand *, 2> BaseOps;
+          int64_t Off = 0;
+          bool IsScal = false;
+          LocationSize Width = LocationSize::beforeOrAfterPointer();
+          if (!TII.getMemOperandsWithOffsetWidth(*SuccMI, BaseOps, Off, IsScal,
+                                                 Width) ||
+              BaseOps.size() != 1 || !BaseOps[0]->isReg() ||
+              BaseOps[0]->getReg() != SuccDep.getReg())
+            continue;
+          if (SuccDep.getLatency() < MinLdAddrLat) {
+            SuccDep.setLatency(MinLdAddrLat);
+            for (SDep &PredDep : SuccSU->Preds) {
+              if (PredDep.getSUnit() == &S0 &&
+                  PredDep.getKind() == SDep::Data &&
+                  PredDep.getReg() == SuccDep.getReg() &&
+                  PredDep.getLatency() < MinLdAddrLat)
+                PredDep.setLatency(MinLdAddrLat);
+            }
+          }
+        }
+      }
+
+      if (!MI0->mayStore())
+        continue;
+
+      // 2. Raise latency on existing `st -> potentially-aliasing ld` ordering
+      // edges.
+      for (SDep &SuccDep : S0.Succs) {
+        if (SuccDep.getKind() != SDep::Order)
+          continue;
+        SUnit *SuccSU = SuccDep.getSUnit();
+        const MachineInstr *SuccMI = SuccSU ? SuccSU->getInstr() : nullptr;
+        if (!SuccMI || !SuccMI->mayLoad() ||
+            TII.areMemAccessesTriviallyDisjoint(*MI0, *SuccMI))
+          continue;
+        if (SuccDep.getLatency() < MinStLdLat) {
+          SuccDep.setLatency(MinStLdLat);
+          for (SDep &PredDep : SuccSU->Preds) {
+            if (PredDep.getSUnit() == &S0 &&
+                PredDep.getKind() == SDep::Order &&
+                PredDep.getLatency() < MinStLdLat)
+              PredDep.setLatency(MinStLdLat);
+          }
+        }
+      }
+
+      // 3. On Poulson, avoid co-issuing two FLD stores with identical VA[7:5]
+      // and differing VA[11:8] (5-cycle DET STORE_VS_STORE replay).
+      if (IsPoulson) {
+        auto BaseOff0 = getStoreBaseAndOffset(*MI0, TII, MFI);
+        if (!BaseOff0)
+          continue;
+        unsigned WindowEnd = std::min(I + 16U, NumSUs);
+        for (unsigned J = I + 1; J < WindowEnd; ++J) {
+          SUnit &S1 = DAG->SUnits[J];
+          const MachineInstr *MI1 = S1.getInstr();
+          if (!MI1 || !MI1->mayStore())
+            continue;
+          auto BaseOff1 = getStoreBaseAndOffset(*MI1, TII, MFI);
+          if (!BaseOff1 || BaseOff0->first != BaseOff1->first)
+            continue;
+          uint64_t Off0 = static_cast<uint64_t>(BaseOff0->second);
+          uint64_t Off1 = static_cast<uint64_t>(BaseOff1->second);
+          if (((Off0 >> 5) & 0x7ULL) == ((Off1 >> 5) & 0x7ULL) &&
+              ((Off0 >> 8) & 0xFULL) != ((Off1 >> 8) & 0xFULL)) {
+            if (!DAG->IsReachable(&S0, &S1) && !DAG->IsReachable(&S1, &S0)) {
+              SDep Dep(&S0, SDep::Artificial);
+              Dep.setLatency(1);
+              DAG->addEdge(&S1, Dep);
+            }
+          }
+        }
+      }
+    }
+  }
+};
+
+} // end anonymous namespace
+
+std::unique_ptr<ScheduleDAGMutation>
+IA64Subtarget::createMacroFusionDAGMutation() {
+  return llvm::createMacroFusionDAGMutation(shouldScheduleIA64Adjacent);
+}
+
+std::unique_ptr<ScheduleDAGMutation>
+IA64Subtarget::createMemoryHazardDAGMutation() {
+  return std::make_unique<IA64MemoryHazardMutation>();
 }
 
 void IA64Subtarget::initLibcallLoweringInfo(LibcallLoweringInfo &Info) const {

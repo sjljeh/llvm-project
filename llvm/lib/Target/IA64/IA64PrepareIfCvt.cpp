@@ -198,14 +198,41 @@ static bool runIA64PrepareIfCvt(MachineFunction &MF) {
 
     // Scan backwards from CondBr for the defining instruction of PredReg.
     auto DefIt = CondBr->getIterator();
+    MachineBasicBlock *DefMBB = &MBB;
     MachineInstr *DefMI = nullptr;
+    bool FoundClobberInMBB = false;
     while (DefIt != MBB.begin()) {
       --DefIt;
       if (DefIt->isDebugInstr() || DefIt->isMetaInstruction())
         continue;
       if (IA64InstrInfo::instrClobbersPredReg(*DefIt, PredReg, TRI)) {
         DefMI = &*DefIt;
+        FoundClobberInMBB = true;
         break;
+      }
+    }
+
+    // Cross-MBB single-predecessor compare: if PredReg is live-in to MBB from
+    // a unique predecessor block whose defining dual-complement compare still
+    // has a dead/p0 complement output, expose a clean scratch complement and
+    // record it live-in to MBB so IfConverter can form dual-predicate diamonds.
+    bool IsCrossMBB = false;
+    if (!FoundClobberInMBB && MBB.pred_size() == 1 && MBB.isLiveIn(PredReg)) {
+      MachineBasicBlock *PredMBB = *MBB.pred_begin();
+      if (PredMBB && PredMBB != &MBB) {
+        auto PIt = PredMBB->end();
+        while (PIt != PredMBB->begin()) {
+          --PIt;
+          if (PIt->isDebugInstr() || PIt->isMetaInstruction())
+            continue;
+          if (IA64InstrInfo::instrClobbersPredReg(*PIt, PredReg, TRI)) {
+            DefIt = PIt.getInstrIterator();
+            DefMI = &*PIt;
+            DefMBB = PredMBB;
+            IsCrossMBB = true;
+            break;
+          }
+        }
       }
     }
     if (!DefMI || !IA64InstrInfo::isDualComplementCompare(*DefMI))
@@ -233,10 +260,32 @@ static bool runIA64PrepareIfCvt(MachineFunction &MF) {
 
     MCRegister OtherReg = OtherOp->getReg().asMCReg();
 
+    auto isPredCleanInMBB = [&](const MachineBasicBlock &Blk,
+                                MCRegister PReg) -> bool {
+      for (const MachineInstr &Cur : Blk) {
+        if (Cur.isDebugInstr() || Cur.isMetaInstruction())
+          continue;
+        if (Cur.readsRegister(PReg, TRI) || Cur.killsRegister(PReg, TRI) ||
+            IA64InstrInfo::instrClobbersPredReg(Cur, PReg, TRI))
+          return false;
+      }
+      return true;
+    };
+
     // If the complement output is already a live physical predicate register,
-    // leave it untouched.
-    if (OtherReg != IA64::P0 && OtherReg != PredReg && !OtherOp->isDead())
+    // leave it untouched (for cross-MBB, ensure it is live-in to MBB if clean).
+    if (OtherReg != IA64::P0 && OtherReg != PredReg && !OtherOp->isDead()) {
+      if (IsCrossMBB && !MBB.isLiveIn(OtherReg) &&
+          isPredCleanAfterDef(*DefMBB,
+                              MachineBasicBlock::const_iterator(*DefIt),
+                              OtherReg, TRI) &&
+          isPredCleanInMBB(MBB, OtherReg)) {
+        MBB.addLiveIn(OtherReg);
+        ++NumDualPredsPreserved;
+        Changed = true;
+      }
       continue;
+    }
 
     // Only modify dead or p0 complement outputs so live defs are never altered.
     if (OtherReg != IA64::P0 && !OtherOp->isDead())
@@ -244,14 +293,31 @@ static bool runIA64PrepareIfCvt(MachineFunction &MF) {
 
     LivePhysRegs LiveOut(*TRI);
     LiveOut.addLiveOuts(MBB);
+    LivePhysRegs PredLiveOut(*TRI);
+    if (IsCrossMBB)
+      PredLiveOut.addLiveOuts(*DefMBB);
+
+    auto isCandAvailable = [&](MCRegister Cand) -> bool {
+      if (!LiveOut.available(MRI, Cand))
+        return false;
+      if (IsCrossMBB && !PredLiveOut.available(MRI, Cand))
+        return false;
+      if (!isPredCleanAfterDef(*DefMBB,
+                               MachineBasicBlock::const_iterator(*DefIt), Cand,
+                               TRI))
+        return false;
+      if (IsCrossMBB && !isPredCleanInMBB(MBB, Cand))
+        return false;
+      return true;
+    };
 
     // Case 1: Reuse the existing physical register if it is dead-marked,
-    // non-reserved, not live-out, and untouched in (DefMI, MBB.end()).
+    // non-reserved, not live-out, and untouched across its live range.
     if (OtherReg != IA64::P0 && OtherReg != PredReg && OtherOp->isDead() &&
-        !MRI.isReserved(OtherReg) && !LiveOut.contains(OtherReg) &&
-        isPredCleanAfterDef(MBB, MachineBasicBlock::const_iterator(*DefIt),
-                            OtherReg, TRI)) {
+        !MRI.isReserved(OtherReg) && isCandAvailable(OtherReg)) {
       OtherOp->setIsDead(false);
+      if (IsCrossMBB && !MBB.isLiveIn(OtherReg))
+        MBB.addLiveIn(OtherReg);
       ++NumDualPredsPreserved;
       Changed = true;
       continue;
@@ -267,10 +333,7 @@ static bool runIA64PrepareIfCvt(MachineFunction &MF) {
       MCRegister Cand(P);
       if (Cand == PredReg)
         continue;
-      if (!LiveOut.available(MRI, Cand))
-        continue;
-      if (!isPredCleanAfterDef(MBB, MachineBasicBlock::const_iterator(*DefIt),
-                               Cand, TRI))
+      if (!isCandAvailable(Cand))
         continue;
       if (!SuccClobbered.contains(Cand)) {
         BestCand = Cand;
@@ -287,6 +350,8 @@ static bool runIA64PrepareIfCvt(MachineFunction &MF) {
     OtherOp->setReg(Chosen);
     OtherOp->setIsDead(false);
     OtherOp->setIsRenamable(false);
+    if (IsCrossMBB && !MBB.isLiveIn(Chosen))
+      MBB.addLiveIn(Chosen);
     ++NumDualPredsAllocated;
     Changed = true;
   }

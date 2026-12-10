@@ -16,6 +16,7 @@
 #include "IA64.h"
 #include "IA64FrameLowering.h"
 #include "IA64InstrInfo.h"
+#include "IA64MachineFunctionInfo.h"
 #include "IA64Subtarget.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/StringRef.h"
@@ -30,6 +31,7 @@
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MathExtras.h"
+#include <algorithm>
 #include <cctype>
 #include <string>
 
@@ -186,6 +188,56 @@ BitVector IA64RegisterInfo::getReservedRegs(const MachineFunction &MF) const {
         F.getFnAttribute("ia64-fixed-range").getValueAsString(), Reserved);
 
   return Reserved;
+}
+
+unsigned IA64RegisterInfo::getRegPressureLimit(const TargetRegisterClass *RC,
+                                               MachineFunction &MF) const {
+  const IA64Subtarget &STI = MF.getSubtarget<IA64Subtarget>();
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  const IA64MachineFunctionInfo *IA64MFI =
+      MF.getInfo<IA64MachineFunctionInfo>();
+  const bool HasCalls =
+      MFI.hasCalls() || (IA64MFI && IA64MFI->getHasCalls());
+
+  switch (RC->getID()) {
+  case IA64::GRRegClassID:
+    // IA-64 GR tiered pressure cliff:
+    //  - Leaf functions have no nested call frames, so allow up to 104 GRs
+    //    (24 static scratch + 80 stacked locals) to maximize 6/12-wide ILP.
+    //  - Non-leaf functions stay inside the RSE sweet spot (~32-40 stacked
+    //    locals + 24 static scratch) so call chains remain within the 96
+    //    (Itanium 1-9300) / 128 (Poulson) physical stacked register pool.
+    if (!HasCalls)
+      return 104;
+    return STI.isPoulson() ? 64 : 56;
+  case IA64::GR0_3RegClassID:
+    return 2;
+  case IA64::FRRegClassID:
+    // 106 volatile scratch FRs (f6..f15, f32..f127) before touching CSR FRs,
+    // or 26 total when +reserve-f32-f127 (/QIPF_fr32) reserves f32..f127.
+    return STI.reserveF32F127() ? 26 : 104;
+  case IA64::PRRegClassID:
+  case IA64::PR_NO0RegClassID:
+    // 10 volatile scratch predicates (p6..p15) before bulk-saving pr CSRs.
+    return 10;
+  case IA64::BRRegClassID:
+    return HasCalls ? 2 : 3;
+  default:
+    return IA64GenRegisterInfo::getRegPressureLimit(RC, MF);
+  }
+}
+
+unsigned IA64RegisterInfo::getRegPressureSetLimit(const MachineFunction &MF,
+                                                  unsigned Idx) const {
+  unsigned BaseLimit = IA64GenRegisterInfo::getRegPressureSetLimit(MF, Idx);
+  const TargetRegisterClass *RC = getLargestRegClassForRegPressureSet(Idx);
+  if (!RC)
+    return BaseLimit;
+  unsigned TargetLimit =
+      getRegPressureLimit(RC, const_cast<MachineFunction &>(MF));
+  if (TargetLimit == 0)
+    return BaseLimit;
+  return std::min(BaseLimit, TargetLimit);
 }
 
 bool IA64RegisterInfo::useFPForScavengingIndex(

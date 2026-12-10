@@ -88,6 +88,17 @@ public:
                        CodeGenOptLevel OptLevel = CodeGenOptLevel::Default);
 };
 
+class IA64ParallelComparesPass
+    : public OptionalPassInfoMixin<IA64ParallelComparesPass> {
+public:
+  PreservedAnalyses run(MachineFunction &MF,
+                        MachineFunctionAnalysisManager &MFAM);
+
+  MachineFunctionProperties getRequiredProperties() const {
+    return MachineFunctionProperties().setIsSSA();
+  }
+};
+
 class IA64ExpandPreSchedPseudoPass
     : public RequiredPassInfoMixin<IA64ExpandPreSchedPseudoPass> {
 public:
@@ -170,6 +181,7 @@ public:
 FunctionPass *
 createIA64ISelDag(IA64TargetMachine &TM,
                   CodeGenOptLevel OptLevel = CodeGenOptLevel::Default);
+FunctionPass *createIA64ParallelComparesPass();
 FunctionPass *createIA64ExpandPreSchedPseudoPass();
 FunctionPass *createIA64PrepareIfCvtPass();
 FunctionPass *createIA64CleanupIfCvtPredsPass();
@@ -180,6 +192,7 @@ FunctionPass *createIA64BundlerPass();
 
 void initializeIA64AsmPrinterPass(PassRegistry &);
 void initializeIA64DAGToDAGISelLegacyPass(PassRegistry &);
+void initializeIA64ParallelComparesLegacyPass(PassRegistry &);
 void initializeIA64ExpandPreSchedPseudoLegacyPass(PassRegistry &);
 void initializeIA64PrepareIfCvtLegacyPass(PassRegistry &);
 void initializeIA64CleanupIfCvtPredsLegacyPass(PassRegistry &);

@@ -87,6 +87,7 @@ public:
 
   // EPIC predication hooks.
   static bool isDualComplementCompare(const MachineInstr &MI);
+  static unsigned getUncCompareOpcode(unsigned Opc);
   static bool instrClobbersPredReg(const MachineInstr &MI, MCRegister PReg,
                                    const TargetRegisterInfo *TRI);
 
@@ -108,6 +109,21 @@ public:
                            BranchProbability Probability) const override;
   bool isProfitableToDupForIfCvt(MachineBasicBlock &MBB, unsigned NumCycles,
                                  BranchProbability Probability) const override;
+
+  // Memory addressing, disjointness & clustering hooks.
+  bool isPostIncrement(const MachineInstr &MI) const override;
+  bool getMemOperandsWithOffsetWidth(
+      const MachineInstr &MI, SmallVectorImpl<const MachineOperand *> &BaseOps,
+      int64_t &Offset, bool &OffsetIsScalable,
+      LocationSize &Width) const override;
+  bool areMemAccessesTriviallyDisjoint(const MachineInstr &MIa,
+                                       const MachineInstr &MIb) const override;
+  bool shouldClusterMemOps(ArrayRef<const MachineOperand *> BaseOps1,
+                           int64_t Offset1, bool OffsetIsScalable1,
+                           ArrayRef<const MachineOperand *> BaseOps2,
+                           int64_t Offset2, bool OffsetIsScalable2,
+                           unsigned ClusterSize,
+                           unsigned NumBytes) const override;
 
   // Software pipelining (Swing Modulo Scheduling) hook.
   std::unique_ptr<PipelinerLoopInfo>

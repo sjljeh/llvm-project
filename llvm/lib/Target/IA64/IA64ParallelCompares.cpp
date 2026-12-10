@@ -1,0 +1,1024 @@
+//===-- IA64ParallelCompares.cpp - IA-64 SSA Parallel Compare Formation ---===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// Converts short-circuit `&&` and `||` branch diamonds in SSA MIR into IA-64
+// O(1)-depth parallel compares (`cmp.*.unc` + `cmp.*.and` / `cmp.*.or` /
+// `tbit.*.and` / `tbit.*.or`) or predicated unconditional compares (`(p)
+// cmp.*.unc`) when the second compare has no native parallel opcode (such as
+// general 2-register inequalities or floating-point compares).
+//
+// Parallel compares are represented in SSA MIR via tied-operand pseudos
+// (`PSEUDO_CMP_PAR_{RR,IMM,Z}`, `PSEUDO_TBIT_PAR` with `$p_out = $p_in`) so
+// SSA invariants remain strictly valid through MachineCombiner and RA coalesces
+// chains onto a single physical predicate register that co-issues in one cycle.
+//
+// Runs in `addILPOpts()` before `MachineCombiner` in both Legacy PM and LLVM 24
+// New Pass Manager (NPM).
+//
+//===----------------------------------------------------------------------===//
+
+#include "IA64.h"
+#include "IA64InstrInfo.h"
+#include "IA64Subtarget.h"
+#include "llvm/ADT/DepthFirstIterator.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/Statistic.h"
+#include "llvm/CodeGen/MFPropsModifier.h"
+#include "llvm/CodeGen/MachineBasicBlock.h"
+#include "llvm/CodeGen/MachineBranchProbabilityInfo.h"
+#include "llvm/CodeGen/MachineDominators.h"
+#include "llvm/CodeGen/MachineFunction.h"
+#include "llvm/CodeGen/MachineFunctionPass.h"
+#include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/CodeGen/MachineLoopInfo.h"
+#include "llvm/CodeGen/MachinePassManager.h"
+#include "llvm/CodeGen/MachineRegisterInfo.h"
+#include "llvm/CodeGen/MachineTraceMetrics.h"
+#include "llvm/InitializePasses.h"
+#include "llvm/PassRegistry.h"
+#include "llvm/Support/CommandLine.h"
+#include "llvm/Support/Debug.h"
+#include <optional>
+
+#define DEBUG_TYPE "ia64-parallel-compares"
+
+STATISTIC(NumParCmpConsidered,
+          "Number of short-circuit compare diamonds considered");
+STATISTIC(NumParCmpParallel,
+          "Number of short-circuit diamonds lowered to parallel cmp.{and,or}");
+STATISTIC(NumParCmpUnc,
+          "Number of short-circuit diamonds lowered to predicated cmp.unc");
+
+using namespace llvm;
+
+static cl::opt<bool> EnableIA64ParallelCompares(
+    "ia64-enable-parallel-compares", cl::init(true), cl::Hidden,
+    cl::desc("Enable IA-64 SSA parallel compare (cmp.{and,or,unc}) formation"));
+
+namespace {
+
+bool isConstantOrFixedReg(MCRegister Reg) {
+  return Reg == IA64::R0 || Reg == IA64::R1 || Reg == IA64::R12 ||
+         Reg == IA64::R13 || Reg == IA64::F0 || Reg == IA64::F1 ||
+         Reg == IA64::P0;
+}
+
+unsigned getUncCompareOpc(unsigned Opc) {
+  switch (Opc) {
+  case IA64::CMP_EQ:          return IA64::CMP_EQ_UNC;
+  case IA64::CMP_EQ_IMM:      return IA64::CMP_EQ_UNC_IMM;
+  case IA64::CMP_LT:          return IA64::CMP_LT_UNC;
+  case IA64::CMP_LT_IMM:      return IA64::CMP_LT_UNC_IMM;
+  case IA64::CMP_LTU:         return IA64::CMP_LTU_UNC;
+  case IA64::CMP_LTU_IMM:     return IA64::CMP_LTU_UNC_IMM;
+  case IA64::CMP4_EQ:         return IA64::CMP4_EQ_UNC;
+  case IA64::CMP4_EQ_IMM:     return IA64::CMP4_EQ_UNC_IMM;
+  case IA64::CMP4_LT:         return IA64::CMP4_LT_UNC;
+  case IA64::CMP4_LT_IMM:     return IA64::CMP4_LT_UNC_IMM;
+  case IA64::CMP4_LTU:        return IA64::CMP4_LTU_UNC;
+  case IA64::CMP4_LTU_IMM:    return IA64::CMP4_LTU_UNC_IMM;
+  case IA64::FCMP_EQ_S0:      return IA64::FCMP_EQ_UNC_S0;
+  case IA64::FCMP_EQ_S1:      return IA64::FCMP_EQ_UNC_S1;
+  case IA64::FCMP_EQ_S2:      return IA64::FCMP_EQ_UNC_S2;
+  case IA64::FCMP_EQ_S3:      return IA64::FCMP_EQ_UNC_S3;
+  case IA64::FCMP_LT_S0:      return IA64::FCMP_LT_UNC_S0;
+  case IA64::FCMP_LT_S1:      return IA64::FCMP_LT_UNC_S1;
+  case IA64::FCMP_LT_S2:      return IA64::FCMP_LT_UNC_S2;
+  case IA64::FCMP_LT_S3:      return IA64::FCMP_LT_UNC_S3;
+  case IA64::FCMP_LE_S0:      return IA64::FCMP_LE_UNC_S0;
+  case IA64::FCMP_LE_S1:      return IA64::FCMP_LE_UNC_S1;
+  case IA64::FCMP_LE_S2:      return IA64::FCMP_LE_UNC_S2;
+  case IA64::FCMP_LE_S3:      return IA64::FCMP_LE_UNC_S3;
+  case IA64::FCMP_UNORD_S0:   return IA64::FCMP_UNORD_UNC_S0;
+  case IA64::FCMP_UNORD_S1:   return IA64::FCMP_UNORD_UNC_S1;
+  case IA64::FCMP_UNORD_S2:   return IA64::FCMP_UNORD_UNC_S2;
+  case IA64::FCMP_UNORD_S3:   return IA64::FCMP_UNORD_UNC_S3;
+  case IA64::FCLASS_M:        return IA64::FCLASS_M_UNC;
+  case IA64::TBIT_Z:          return IA64::TBIT_Z_UNC;
+  case IA64::TNAT_Z:          return IA64::TNAT_Z_UNC;
+  case IA64::TF_Z:            return IA64::TF_Z_UNC;
+  default:                    return 0;
+  }
+}
+
+bool isAlreadyUncCompareOpc(unsigned Opc) {
+  switch (Opc) {
+  case IA64::CMP_EQ_UNC:
+  case IA64::CMP_EQ_UNC_IMM:
+  case IA64::CMP_LT_UNC:
+  case IA64::CMP_LT_UNC_IMM:
+  case IA64::CMP_LTU_UNC:
+  case IA64::CMP_LTU_UNC_IMM:
+  case IA64::CMP4_EQ_UNC:
+  case IA64::CMP4_EQ_UNC_IMM:
+  case IA64::CMP4_LT_UNC:
+  case IA64::CMP4_LT_UNC_IMM:
+  case IA64::CMP4_LTU_UNC:
+  case IA64::CMP4_LTU_UNC_IMM:
+  case IA64::FCMP_EQ_UNC_S0:
+  case IA64::FCMP_EQ_UNC_S1:
+  case IA64::FCMP_EQ_UNC_S2:
+  case IA64::FCMP_EQ_UNC_S3:
+  case IA64::FCMP_LT_UNC_S0:
+  case IA64::FCMP_LT_UNC_S1:
+  case IA64::FCMP_LT_UNC_S2:
+  case IA64::FCMP_LT_UNC_S3:
+  case IA64::FCMP_LE_UNC_S0:
+  case IA64::FCMP_LE_UNC_S1:
+  case IA64::FCMP_LE_UNC_S2:
+  case IA64::FCMP_LE_UNC_S3:
+  case IA64::FCMP_UNORD_UNC_S0:
+  case IA64::FCMP_UNORD_UNC_S1:
+  case IA64::FCMP_UNORD_UNC_S2:
+  case IA64::FCMP_UNORD_UNC_S3:
+  case IA64::FCLASS_M_UNC:
+  case IA64::TBIT_Z_UNC:
+  case IA64::TNAT_Z_UNC:
+  case IA64::TF_Z_UNC:
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool isParallelOrTargetOpc(unsigned Opc) {
+  switch (Opc) {
+  case IA64::CMP_EQ_OR:
+  case IA64::CMP_NE_OR:
+  case IA64::CMP_EQ_OR_IMM:
+  case IA64::CMP_NE_OR_IMM:
+  case IA64::CMP_GT_OR_Z:
+  case IA64::CMP_LE_OR_Z:
+  case IA64::CMP_GE_OR_Z:
+  case IA64::CMP_LT_OR_Z:
+  case IA64::CMP4_EQ_OR:
+  case IA64::CMP4_NE_OR:
+  case IA64::CMP4_EQ_OR_IMM:
+  case IA64::CMP4_NE_OR_IMM:
+  case IA64::CMP4_GT_OR_Z:
+  case IA64::CMP4_LE_OR_Z:
+  case IA64::CMP4_GE_OR_Z:
+  case IA64::CMP4_LT_OR_Z:
+  case IA64::TBIT_Z_OR:
+  case IA64::TBIT_NZ_OR:
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool isParallelAndTargetOpc(unsigned Opc) {
+  switch (Opc) {
+  case IA64::CMP_EQ_AND:
+  case IA64::CMP_NE_AND:
+  case IA64::CMP_EQ_AND_IMM:
+  case IA64::CMP_NE_AND_IMM:
+  case IA64::CMP_GT_AND_Z:
+  case IA64::CMP_LE_AND_Z:
+  case IA64::CMP_GE_AND_Z:
+  case IA64::CMP_LT_AND_Z:
+  case IA64::CMP4_EQ_AND:
+  case IA64::CMP4_NE_AND:
+  case IA64::CMP4_EQ_AND_IMM:
+  case IA64::CMP4_NE_AND_IMM:
+  case IA64::CMP4_GT_AND_Z:
+  case IA64::CMP4_LE_AND_Z:
+  case IA64::CMP4_GE_AND_Z:
+  case IA64::CMP4_LT_AND_Z:
+  case IA64::TBIT_Z_AND:
+  case IA64::TBIT_NZ_AND:
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool isParallelPseudo(const MachineInstr &MI, bool &IsOrMode) {
+  unsigned Opc = MI.getOpcode();
+  unsigned TargetOpc = 0;
+  if (Opc == IA64::PSEUDO_CMP_PAR_RR || Opc == IA64::PSEUDO_CMP_PAR_IMM ||
+      Opc == IA64::PSEUDO_TBIT_PAR) {
+    TargetOpc = static_cast<unsigned>(MI.getOperand(4).getImm());
+  } else if (Opc == IA64::PSEUDO_CMP_PAR_Z) {
+    TargetOpc = static_cast<unsigned>(MI.getOperand(3).getImm());
+  } else {
+    return false;
+  }
+  if (isParallelOrTargetOpc(TargetOpc)) {
+    IsOrMode = true;
+    return true;
+  }
+  if (isParallelAndTargetOpc(TargetOpc)) {
+    IsOrMode = false;
+    return true;
+  }
+  return false;
+}
+
+struct ParallelMatch {
+  unsigned PseudoOpc = 0;
+  unsigned TargetOpc = 0;
+  Register SrcRegA;
+  Register SrcRegB;
+  int64_t Imm = 0;
+  bool IsOrMode = false;
+};
+
+/// Map a dual-complement compare `C1` (evaluating `WantOp0 ? op0 : op1` as the
+/// boolean predicate to combine via AND or OR) onto a native IA-64 parallel
+/// compare instruction (`cmp.*.and` / `cmp.*.or` / `tbit.*.and` / `tbit.*.or`).
+std::optional<ParallelMatch>
+tryMatchNativeParallel(const MachineInstr &C1, bool WantOp0, bool IsOrMode) {
+  unsigned Opc = C1.getOpcode();
+  ParallelMatch M;
+  M.IsOrMode = IsOrMode;
+
+  switch (Opc) {
+  case IA64::CMP_EQ:
+  case IA64::CMP_EQ_UNC:
+  case IA64::CMP4_EQ:
+  case IA64::CMP4_EQ_UNC: {
+    bool Is32 = (Opc == IA64::CMP4_EQ || Opc == IA64::CMP4_EQ_UNC);
+    M.PseudoOpc = IA64::PSEUDO_CMP_PAR_RR;
+    if (IsOrMode)
+      M.TargetOpc = WantOp0 ? (Is32 ? IA64::CMP4_EQ_OR : IA64::CMP_EQ_OR)
+                            : (Is32 ? IA64::CMP4_NE_OR : IA64::CMP_NE_OR);
+    else
+      M.TargetOpc = WantOp0 ? (Is32 ? IA64::CMP4_EQ_AND : IA64::CMP_EQ_AND)
+                            : (Is32 ? IA64::CMP4_NE_AND : IA64::CMP_NE_AND);
+    M.SrcRegA = C1.getOperand(2).getReg();
+    M.SrcRegB = C1.getOperand(3).getReg();
+    return M;
+  }
+
+  case IA64::CMP_EQ_IMM:
+  case IA64::CMP_EQ_UNC_IMM:
+  case IA64::CMP4_EQ_IMM:
+  case IA64::CMP4_EQ_UNC_IMM: {
+    bool Is32 = (Opc == IA64::CMP4_EQ_IMM || Opc == IA64::CMP4_EQ_UNC_IMM);
+    M.PseudoOpc = IA64::PSEUDO_CMP_PAR_IMM;
+    if (IsOrMode)
+      M.TargetOpc =
+          WantOp0 ? (Is32 ? IA64::CMP4_EQ_OR_IMM : IA64::CMP_EQ_OR_IMM)
+                  : (Is32 ? IA64::CMP4_NE_OR_IMM : IA64::CMP_NE_OR_IMM);
+    else
+      M.TargetOpc =
+          WantOp0 ? (Is32 ? IA64::CMP4_EQ_AND_IMM : IA64::CMP_EQ_AND_IMM)
+                  : (Is32 ? IA64::CMP4_NE_AND_IMM : IA64::CMP_NE_AND_IMM);
+    M.Imm = C1.getOperand(2).getImm();
+    M.SrcRegA = C1.getOperand(3).getReg();
+    return M;
+  }
+
+  case IA64::TBIT_Z:
+  case IA64::TBIT_Z_UNC: {
+    M.PseudoOpc = IA64::PSEUDO_TBIT_PAR;
+    if (IsOrMode)
+      M.TargetOpc = WantOp0 ? IA64::TBIT_Z_OR : IA64::TBIT_NZ_OR;
+    else
+      M.TargetOpc = WantOp0 ? IA64::TBIT_Z_AND : IA64::TBIT_NZ_AND;
+    M.SrcRegA = C1.getOperand(2).getReg();
+    M.Imm = C1.getOperand(3).getImm();
+    return M;
+  }
+
+  case IA64::CMP_LT:
+  case IA64::CMP_LT_UNC:
+  case IA64::CMP4_LT:
+  case IA64::CMP4_LT_UNC: {
+    // Format A7 supports parallel signed compares against r0 (`r0 <rel> r3`).
+    bool Is32 = (Opc == IA64::CMP4_LT || Opc == IA64::CMP4_LT_UNC);
+    Register R2 = C1.getOperand(2).getReg();
+    Register R3 = C1.getOperand(3).getReg();
+    if (R2 == IA64::R0) {
+      // op0 is (0 < r3), op1 is (0 >= r3).
+      M.PseudoOpc = IA64::PSEUDO_CMP_PAR_Z;
+      M.SrcRegA = R3;
+      if (IsOrMode)
+        M.TargetOpc = WantOp0 ? (Is32 ? IA64::CMP4_LT_OR_Z : IA64::CMP_LT_OR_Z)
+                              : (Is32 ? IA64::CMP4_GE_OR_Z : IA64::CMP_GE_OR_Z);
+      else
+        M.TargetOpc =
+            WantOp0 ? (Is32 ? IA64::CMP4_LT_AND_Z : IA64::CMP_LT_AND_Z)
+                    : (Is32 ? IA64::CMP4_GE_AND_Z : IA64::CMP_GE_AND_Z);
+      return M;
+    }
+    if (R3 == IA64::R0) {
+      // op0 is (r2 < 0) <=> (0 > r2); op1 is (r2 >= 0) <=> (0 <= r2).
+      M.PseudoOpc = IA64::PSEUDO_CMP_PAR_Z;
+      M.SrcRegA = R2;
+      if (IsOrMode)
+        M.TargetOpc = WantOp0 ? (Is32 ? IA64::CMP4_GT_OR_Z : IA64::CMP_GT_OR_Z)
+                              : (Is32 ? IA64::CMP4_LE_OR_Z : IA64::CMP_LE_OR_Z);
+      else
+        M.TargetOpc =
+            WantOp0 ? (Is32 ? IA64::CMP4_GT_AND_Z : IA64::CMP_GT_AND_Z)
+                    : (Is32 ? IA64::CMP4_LE_AND_Z : IA64::CMP_LE_AND_Z);
+      return M;
+    }
+    return std::nullopt;
+  }
+
+  case IA64::CMP_LT_IMM:
+  case IA64::CMP_LT_UNC_IMM:
+  case IA64::CMP4_LT_IMM:
+  case IA64::CMP4_LT_UNC_IMM: {
+    // `cmp.lt p1, p2 = 0, r3` is equivalent to Format A7 `0 < r3` / `0 >= r3`.
+    if (C1.getOperand(2).getImm() != 0)
+      return std::nullopt;
+    bool Is32 = (Opc == IA64::CMP4_LT_IMM || Opc == IA64::CMP4_LT_UNC_IMM);
+    M.PseudoOpc = IA64::PSEUDO_CMP_PAR_Z;
+    M.SrcRegA = C1.getOperand(3).getReg();
+    if (IsOrMode)
+      M.TargetOpc = WantOp0 ? (Is32 ? IA64::CMP4_LT_OR_Z : IA64::CMP_LT_OR_Z)
+                            : (Is32 ? IA64::CMP4_GE_OR_Z : IA64::CMP_GE_OR_Z);
+    else
+      M.TargetOpc = WantOp0 ? (Is32 ? IA64::CMP4_LT_AND_Z : IA64::CMP_LT_AND_Z)
+                            : (Is32 ? IA64::CMP4_GE_AND_Z : IA64::CMP_GE_AND_Z);
+    return M;
+  }
+
+  default:
+    return std::nullopt;
+  }
+}
+
+MachineBasicBlock *findFallthroughSucc(MachineBasicBlock *MBB,
+                                              MachineBasicBlock *TBB) {
+  for (MachineBasicBlock *Succ : MBB->successors()) {
+    if (Succ != TBB)
+      return Succ;
+  }
+  return nullptr;
+}
+
+class IA64ParallelComparesImpl {
+  const MachineBranchProbabilityInfo *MBPI;
+  MachineDominatorTree *DomTree;
+  MachineLoopInfo *Loops;
+  MachineTraceMetrics *Traces;
+
+  MachineFunction *MF = nullptr;
+  const IA64Subtarget *STI = nullptr;
+  const IA64InstrInfo *TII = nullptr;
+  MachineRegisterInfo *MRI = nullptr;
+  MachineTraceMetrics::Ensemble *MinInstr = nullptr;
+  bool MinSize = false;
+
+  struct Candidate {
+    MachineBasicBlock *Head = nullptr;
+    MachineBasicBlock *CmpBB = nullptr;
+    MachineBasicBlock *Tail = nullptr;
+    MachineBasicBlock *ExitBB = nullptr;
+
+    MachineInstr *Def0 = nullptr;
+    MachineInstr *Cmp1 = nullptr;
+    Register P0BrReg;
+    Register P1BrReg;
+    bool HeadGoesToCmpBBOnTrue = false;
+    bool CmpGoesToExitOnTrue = false;
+    bool Cmp1BranchUsesOp0 = false;
+    unsigned SpecInstrCount = 0;
+
+    // Chosen rewrite mode: native parallel (ParMatch set) or predicated .unc.
+    std::optional<ParallelMatch> ParMatch;
+    Register ParInReg;
+    bool ParBranchToTail = false;
+
+    // Predicated .unc fallback state (always branches to ExitBB on true).
+    Register UncGuardReg;
+    unsigned UncOpc = 0;
+  };
+
+  bool isSafeToSpeculate(const MachineInstr &MI) const {
+    if (MI.isDebugInstr())
+      return true;
+    if (MI.isPHI() || MI.isCall() || MI.isBranch() || MI.isReturn() ||
+        MI.isTerminator() || MI.isInlineAsm() || MI.isPosition() ||
+        MI.isLifetimeMarker() || MI.isPseudoProbe() || MI.isFakeUse() ||
+        MI.isJumpTableDebugInfo() || MI.getDesc().isTrap() || MI.mayLoad() ||
+        MI.mayStore() || MI.hasUnmodeledSideEffects() ||
+        MI.mayRaiseFPException() || MI.isConvergent() || MI.isNotDuplicable())
+      return false;
+    if (MI.isMetaInstruction() && !MI.isImplicitDef() && !MI.isKill())
+      return false;
+
+    for (const MachineOperand &MO : MI.operands()) {
+      if (!MO.isReg())
+        continue;
+      Register Reg = MO.getReg();
+      if (!Reg || Reg.isVirtual())
+        continue;
+      MCRegister Phys = Reg.asMCReg();
+      if (MO.isDef()) {
+        if (Phys != IA64::P0 || !MO.isDead())
+          return false;
+      } else {
+        if (!isConstantOrFixedReg(Phys))
+          return false;
+      }
+    }
+    return true;
+  }
+
+  bool trivialTailPHIs(const Candidate &C) const {
+    for (const MachineInstr &MI : *C.Tail) {
+      if (!MI.isPHI())
+        break;
+      Register HeadReg, CmpReg;
+      unsigned HeadSub = 0, CmpSub = 0;
+      bool FoundHead = false, FoundCmp = false;
+      for (unsigned I = 1, E = MI.getNumOperands(); I < E; I += 2) {
+        const MachineOperand &ValOp = MI.getOperand(I);
+        MachineBasicBlock *Pred = MI.getOperand(I + 1).getMBB();
+        if (Pred == C.Head) {
+          HeadReg = ValOp.getReg();
+          HeadSub = ValOp.getSubReg();
+          FoundHead = true;
+        } else if (Pred == C.CmpBB) {
+          CmpReg = ValOp.getReg();
+          CmpSub = ValOp.getSubReg();
+          FoundCmp = true;
+        }
+      }
+      if (!FoundHead || !FoundCmp || HeadReg != CmpReg || HeadSub != CmpSub)
+        return false;
+    }
+    return true;
+  }
+
+  /// Attempt to retrieve the virtual register holding `!P0BrReg` from `Def0`
+  /// when `Def0` is an unpredicated dual-complement compare.
+  Register getComplementVReg(MachineInstr *Def0, Register P0BrReg) const {
+    if (!Def0 || !IA64InstrInfo::isDualComplementCompare(*Def0))
+      return Register();
+    MachineOperand &Op0 = Def0->getOperand(0);
+    MachineOperand &Op1 = Def0->getOperand(1);
+    if (!Op0.isReg() || !Op1.isReg())
+      return Register();
+    Register Other;
+    if (Op0.getReg() == P0BrReg)
+      Other = Op1.getReg();
+    else if (Op1.getReg() == P0BrReg)
+      Other = Op0.getReg();
+    else
+      return Register();
+    if (!Other.isVirtual())
+      return Register();
+    return Other;
+  }
+
+  bool findCandidate(MachineBasicBlock *Head, Candidate &C) const {
+    if (Head->succ_size() != 2)
+      return false;
+
+    MachineBasicBlock *TBB_H = nullptr;
+    MachineBasicBlock *FBB_H = nullptr;
+    SmallVector<MachineOperand, 4> CondH;
+    if (TII->analyzeBranch(*Head, TBB_H, FBB_H, CondH, /*AllowModify=*/false))
+      return false;
+    if (CondH.empty() || !TBB_H || !CondH[0].isReg())
+      return false;
+    if (!FBB_H)
+      FBB_H = findFallthroughSucc(Head, TBB_H);
+    if (!FBB_H || TBB_H == FBB_H)
+      return false;
+
+    Register P0BrReg = CondH[0].getReg();
+    if (!P0BrReg.isVirtual())
+      return false;
+
+    // Try both successors as CmpBB (most commonly FBB_H is CmpBB, TBB_H is
+    // Tail, or vice versa).
+    for (bool TryTBBAsCmp : {false, true}) {
+      MachineBasicBlock *CmpBB = TryTBBAsCmp ? TBB_H : FBB_H;
+      MachineBasicBlock *Tail = TryTBBAsCmp ? FBB_H : TBB_H;
+      if (CmpBB == Head || Tail == Head || CmpBB == Tail)
+        continue;
+      if (CmpBB->pred_size() != 1 || *CmpBB->pred_begin() != Head)
+        continue;
+      if (CmpBB->hasAddressTaken() || CmpBB->isEHPad() ||
+          CmpBB->isEHFuncletEntry())
+        continue;
+      if (!CmpBB->empty() && CmpBB->front().isPHI())
+        continue;
+      if (CmpBB->succ_size() != 2)
+        continue;
+
+      MachineBasicBlock *TBB_C = nullptr;
+      MachineBasicBlock *FBB_C = nullptr;
+      SmallVector<MachineOperand, 4> CondC;
+      if (TII->analyzeBranch(*CmpBB, TBB_C, FBB_C, CondC,
+                             /*AllowModify=*/false))
+        continue;
+      if (CondC.empty() || !TBB_C || !CondC[0].isReg())
+        continue;
+      if (!FBB_C)
+        FBB_C = findFallthroughSucc(CmpBB, TBB_C);
+      if (!FBB_C || TBB_C == FBB_C)
+        continue;
+
+      bool CmpGoesToExitOnTrue = false;
+      MachineBasicBlock *ExitBB = nullptr;
+      if (TBB_C == Tail) {
+        ExitBB = FBB_C;
+        CmpGoesToExitOnTrue = false;
+      } else if (FBB_C == Tail) {
+        ExitBB = TBB_C;
+        CmpGoesToExitOnTrue = true;
+      } else {
+        continue;
+      }
+      if (ExitBB == Head || ExitBB == CmpBB || ExitBB == Tail ||
+          Head->isSuccessor(ExitBB))
+        continue;
+
+      Register P1BrReg = CondC[0].getReg();
+      if (!P1BrReg.isVirtual())
+        continue;
+
+      MachineInstr *Cmp1 = MRI->getUniqueVRegDef(P1BrReg);
+      if (!Cmp1 || Cmp1->getParent() != CmpBB)
+        continue;
+      if (!IA64InstrInfo::isDualComplementCompare(*Cmp1))
+        continue;
+
+      bool Cmp1UsesOp0 = false;
+      Register Cmp1OtherReg;
+      if (Cmp1->getOperand(0).getReg() == P1BrReg) {
+        Cmp1UsesOp0 = true;
+        Cmp1OtherReg = Cmp1->getOperand(1).getReg();
+      } else if (Cmp1->getOperand(1).getReg() == P1BrReg) {
+        Cmp1UsesOp0 = false;
+        Cmp1OtherReg = Cmp1->getOperand(0).getReg();
+      } else {
+        continue;
+      }
+
+      // Ensure Cmp1's outputs have no uses outside CmpBB's conditional branch
+      // so rewriting/erasing Cmp1 never corrupts live-out values or DBG_VALUEs.
+      if (!MRI->hasOneUse(P1BrReg))
+        continue;
+      if (Cmp1OtherReg.isVirtual() && !MRI->use_empty(Cmp1OtherReg))
+        continue;
+
+      // Verify all non-terminator instructions in CmpBB are cheap and safe to
+      // speculate into Head.
+      unsigned SpecCount = 0;
+      bool AllSafe = true;
+      for (const MachineInstr &MI : *CmpBB) {
+        if (MI.isTerminator())
+          break;
+        if (&MI == Cmp1)
+          continue;
+        if (!isSafeToSpeculate(MI)) {
+          AllSafe = false;
+          break;
+        }
+        if (!MI.isDebugInstr() && !MI.isMetaInstruction()) {
+          ++SpecCount;
+          if (SpecCount > 4) {
+            AllSafe = false;
+            break;
+          }
+        }
+      }
+      if (!AllSafe)
+        continue;
+
+      Candidate Cand;
+      Cand.Head = Head;
+      Cand.CmpBB = CmpBB;
+      Cand.Tail = Tail;
+      Cand.ExitBB = ExitBB;
+      Cand.Def0 = MRI->getUniqueVRegDef(P0BrReg);
+      Cand.Cmp1 = Cmp1;
+      Cand.P0BrReg = P0BrReg;
+      Cand.P1BrReg = P1BrReg;
+      Cand.HeadGoesToCmpBBOnTrue = TryTBBAsCmp;
+      Cand.CmpGoesToExitOnTrue = CmpGoesToExitOnTrue;
+      Cand.Cmp1BranchUsesOp0 = Cmp1UsesOp0;
+      Cand.SpecInstrCount = SpecCount;
+
+      if (!trivialTailPHIs(Cand))
+        continue;
+
+      ++NumParCmpConsidered;
+
+      // Determine whether Cmp1's op0 or op1 corresponds to `P1_to_Exit` and
+      // `!P1_to_Exit`.
+      bool WantOp0ForExit =
+          CmpGoesToExitOnTrue ? Cmp1UsesOp0 : !Cmp1UsesOp0;
+      bool WantOp0ForTail = !WantOp0ForExit;
+
+      // Mode 1: Prefer native IA-64 parallel compare (`cmp.*.and` / `cmp.*.or`
+      // / `tbit.*.and` / `tbit.*.or`).
+      //   - OR mode computes GoToTail = (!P0_to_CmpBB) || (!P1_to_Exit).
+      //     When !HeadGoesToCmpBBOnTrue, P0BrReg IS (!P0_to_CmpBB)!
+      //   - AND mode computes GoToExit = P0_to_CmpBB && P1_to_Exit.
+      //     When HeadGoesToCmpBBOnTrue, P0BrReg IS P0_to_CmpBB!
+      bool ExistingParIsOr = false;
+      bool Def0IsPar =
+          Cand.Def0 && isParallelPseudo(*Cand.Def0, ExistingParIsOr);
+
+      if (!Cand.HeadGoesToCmpBBOnTrue) {
+        // Direct OR mode on P0BrReg (zero complement needed; chains `||` and
+        // negated-early-exit `&&` onto one physical predicate register).
+        if (!Def0IsPar || ExistingParIsOr) {
+          if (auto PM = tryMatchNativeParallel(*Cmp1, WantOp0ForTail,
+                                               /*IsOrMode=*/true)) {
+            Cand.ParMatch = PM;
+            Cand.ParInReg = P0BrReg;
+            Cand.ParBranchToTail = true;
+            C = std::move(Cand);
+            return true;
+          }
+        }
+      } else {
+        // Direct AND mode on P0BrReg (chains `&&` onto one predicate reg).
+        if (!Def0IsPar || !ExistingParIsOr) {
+          if (auto PM = tryMatchNativeParallel(*Cmp1, WantOp0ForExit,
+                                               /*IsOrMode=*/false)) {
+            Cand.ParMatch = PM;
+            Cand.ParInReg = P0BrReg;
+            Cand.ParBranchToTail = false;
+            C = std::move(Cand);
+            return true;
+          }
+        }
+      }
+
+      // Mode 2: Predicated `.unc` compare fallback (handles general 2-reg
+      // cmp.lt / cmp.ltu / fcmp.* with 100% pure SSA and zero extra ops).
+      unsigned UncOpc = getUncCompareOpc(Cmp1->getOpcode());
+      if (UncOpc == 0 && isAlreadyUncCompareOpc(Cmp1->getOpcode()))
+        UncOpc = Cmp1->getOpcode();
+      if (UncOpc != 0) {
+        Register GuardReg = Cand.HeadGoesToCmpBBOnTrue
+                                ? P0BrReg
+                                : getComplementVReg(Cand.Def0, P0BrReg);
+        if (GuardReg.isVirtual()) {
+          // Ensure the final branch predicate operand on Cmp1 is a virtual reg.
+          Register FinalPred = WantOp0ForExit ? Cmp1->getOperand(0).getReg()
+                                              : Cmp1->getOperand(1).getReg();
+          if (FinalPred.isVirtual()) {
+            Cand.UncGuardReg = GuardReg;
+            Cand.UncOpc = UncOpc;
+            C = std::move(Cand);
+            return true;
+          }
+        }
+      }
+    }
+
+    return false;
+  }
+
+  bool shouldConvert(const Candidate &C) {
+    // Reject speculating extra instructions when Head almost always short-
+    // circuits straight to Tail (>= 98%).
+    if (C.SpecInstrCount > 0 && MBPI) {
+      BranchProbability TailProb = MBPI->getEdgeProbability(C.Head, C.Tail);
+      if (!TailProb.isUnknown() && TailProb >= BranchProbability(98, 100))
+        return false;
+    }
+
+    // Pure compare elimination (0 extra speculated instructions) always reduces
+    // both dynamic branches and bundle count.
+    if (C.SpecInstrCount == 0)
+      return true;
+
+    if (MinSize)
+      return C.SpecInstrCount <= 1;
+
+    if (!Traces)
+      return C.SpecInstrCount <= 2;
+
+    if (!MinInstr)
+      MinInstr = Traces->getEnsemble(MachineTraceStrategy::TS_MinInstrCount);
+
+    MachineTraceMetrics::Trace Trace = MinInstr->getTrace(C.CmpBB);
+    unsigned MispredictPenalty = STI->getSchedModel().MispredictPenalty;
+    unsigned DelayLimit = std::max(3U, (MispredictPenalty * 3U) / 4U);
+
+    MachineBasicBlock::iterator HeadTerm = C.Head->getFirstTerminator();
+    MachineBasicBlock::iterator CmpTerm = C.CmpBB->getFirstTerminator();
+    if (HeadTerm == C.Head->end() || CmpTerm == C.CmpBB->end())
+      return false;
+
+    unsigned HeadDepth = Trace.getInstrCycles(*HeadTerm).Depth;
+    unsigned CmpDepth = Trace.getInstrCycles(*CmpTerm).Depth;
+    if (CmpDepth > HeadDepth + DelayLimit)
+      return false;
+
+    return true;
+  }
+
+  void updateTailPHIs(const Candidate &C) {
+    for (MachineInstr &MI : *C.Tail) {
+      if (!MI.isPHI())
+        break;
+      for (unsigned I = MI.getNumOperands(); I > 1; I -= 2) {
+        if (MI.getOperand(I - 1).getMBB() == C.CmpBB) {
+          MI.removeOperand(I - 1);
+          MI.removeOperand(I - 2);
+          break;
+        }
+      }
+    }
+  }
+
+  void updateExitPHIs(const Candidate &C) {
+    for (MachineInstr &MI : *C.ExitBB) {
+      if (!MI.isPHI())
+        break;
+      for (unsigned I = 2, E = MI.getNumOperands(); I < E; I += 2) {
+        if (MI.getOperand(I).getMBB() == C.CmpBB)
+          MI.getOperand(I).setMBB(C.Head);
+      }
+    }
+  }
+
+  void convert(const Candidate &C) {
+    LLVM_DEBUG(dbgs() << "IA64ParallelCompares: merging "
+                      << printMBBReference(*C.CmpBB) << " into "
+                      << printMBBReference(*C.Head) << " (Tail="
+                      << printMBBReference(*C.Tail) << ", Exit="
+                      << printMBBReference(*C.ExitBB) << ")\n");
+
+    if (Traces) {
+      Traces->invalidate(C.Head);
+      Traces->invalidate(C.CmpBB);
+    }
+
+    // Compute combined branch probabilities before mutating CFG edges.
+    BranchProbability PH_Cmp = MBPI->getEdgeProbability(C.Head, C.CmpBB);
+    BranchProbability PH_Tail = MBPI->getEdgeProbability(C.Head, C.Tail);
+    BranchProbability PC_Exit = MBPI->getEdgeProbability(C.CmpBB, C.ExitBB);
+    BranchProbability NewExitProb = PH_Cmp * PC_Exit;
+    BranchProbability NewTailProb =
+        PH_Tail + PH_Cmp * MBPI->getEdgeProbability(C.CmpBB, C.Tail);
+
+    DebugLoc DL;
+    if (auto TermIt = C.Head->getFirstTerminator(); TermIt != C.Head->end())
+      DL = TermIt->getDebugLoc();
+
+    // Remove branches from both Head and CmpBB.
+    TII->removeBranch(*C.Head);
+    TII->removeBranch(*C.CmpBB);
+
+    // Upgrade C0 to its explicit `.unc` form when initializing a parallel
+    // compare chain in Head.
+    if (C.ParMatch && C.Def0 && C.Def0->getParent() == C.Head &&
+        IA64InstrInfo::isDualComplementCompare(*C.Def0)) {
+      if (unsigned Unc0 = getUncCompareOpc(C.Def0->getOpcode()))
+        C.Def0->setDesc(TII->get(Unc0));
+    }
+
+    // Splice all remaining (speculated) instructions from CmpBB to the end of
+    // Head.
+    C.Head->splice(C.Head->end(), C.CmpBB, C.CmpBB->begin(), C.CmpBB->end());
+
+    Register FinalBranchPred;
+    MachineBasicBlock *BranchTBB = nullptr;
+    MachineBasicBlock *BranchFBB = nullptr;
+
+    if (C.ParMatch) {
+      const ParallelMatch &PM = *C.ParMatch;
+      MRI->constrainRegClass(C.ParInReg, &IA64::PR_NO0RegClass);
+      MRI->clearKillFlags(C.ParInReg);
+      if (PM.SrcRegA.isVirtual())
+        MRI->clearKillFlags(PM.SrcRegA);
+      if (PM.SrcRegB && PM.SrcRegB.isVirtual())
+        MRI->clearKillFlags(PM.SrcRegB);
+
+      FinalBranchPred = MRI->createVirtualRegister(&IA64::PR_NO0RegClass);
+      DebugLoc CmpDL = C.Cmp1->getDebugLoc();
+
+      if (PM.PseudoOpc == IA64::PSEUDO_CMP_PAR_RR) {
+        BuildMI(*C.Head, C.Cmp1, CmpDL, TII->get(IA64::PSEUDO_CMP_PAR_RR),
+                FinalBranchPred)
+            .addReg(C.ParInReg)
+            .addReg(PM.SrcRegA)
+            .addReg(PM.SrcRegB)
+            .addImm(PM.TargetOpc);
+      } else if (PM.PseudoOpc == IA64::PSEUDO_CMP_PAR_IMM) {
+        BuildMI(*C.Head, C.Cmp1, CmpDL, TII->get(IA64::PSEUDO_CMP_PAR_IMM),
+                FinalBranchPred)
+            .addReg(C.ParInReg)
+            .addImm(PM.Imm)
+            .addReg(PM.SrcRegA)
+            .addImm(PM.TargetOpc);
+      } else if (PM.PseudoOpc == IA64::PSEUDO_CMP_PAR_Z) {
+        BuildMI(*C.Head, C.Cmp1, CmpDL, TII->get(IA64::PSEUDO_CMP_PAR_Z),
+                FinalBranchPred)
+            .addReg(C.ParInReg)
+            .addReg(PM.SrcRegA)
+            .addImm(PM.TargetOpc);
+      } else {
+        assert(PM.PseudoOpc == IA64::PSEUDO_TBIT_PAR &&
+               "Unexpected parallel compare pseudo");
+        BuildMI(*C.Head, C.Cmp1, CmpDL, TII->get(IA64::PSEUDO_TBIT_PAR),
+                FinalBranchPred)
+            .addReg(C.ParInReg)
+            .addReg(PM.SrcRegA)
+            .addImm(PM.Imm)
+            .addImm(PM.TargetOpc);
+      }
+
+      C.Cmp1->eraseFromParent();
+      if (C.ParBranchToTail) {
+        BranchTBB = C.Tail;
+        BranchFBB = C.ExitBB;
+      } else {
+        BranchTBB = C.ExitBB;
+        BranchFBB = C.Tail;
+      }
+      ++NumParCmpParallel;
+    } else {
+      // Predicated `.unc` compare: `(UncGuardReg) cmp.*.unc pT, pF = ...`.
+      MRI->clearKillFlags(C.UncGuardReg);
+      if (C.Def0) {
+        for (MachineOperand &MO : C.Def0->defs()) {
+          if (MO.isReg() && MO.getReg() == C.UncGuardReg)
+            MO.setIsDead(false);
+        }
+      }
+
+      C.Cmp1->setDesc(TII->get(C.UncOpc));
+      int PIdx = C.Cmp1->findFirstPredOperandIdx();
+      assert(PIdx != -1 && "Compare must have qualifying predicate operand");
+      MachineOperand &QPOp = C.Cmp1->getOperand(PIdx);
+      QPOp.setReg(C.UncGuardReg);
+      QPOp.setIsKill(false);
+      QPOp.setIsUndef(false);
+
+      bool WantOp0ForExit =
+          C.CmpGoesToExitOnTrue ? C.Cmp1BranchUsesOp0 : !C.Cmp1BranchUsesOp0;
+      MachineOperand &OutOp = C.Cmp1->getOperand(WantOp0ForExit ? 0 : 1);
+      OutOp.setIsDead(false);
+      FinalBranchPred = OutOp.getReg();
+      MRI->constrainRegClass(FinalBranchPred, &IA64::PR_NO0RegClass);
+      MRI->clearKillFlags(FinalBranchPred);
+
+      BranchTBB = C.ExitBB;
+      BranchFBB = C.Tail;
+      ++NumParCmpUnc;
+    }
+
+    // Update PHIs in Tail and ExitBB.
+    updateTailPHIs(C);
+    updateExitPHIs(C);
+
+    // Update CFG edges and probabilities.
+    C.CmpBB->removeSuccessor(C.Tail);
+    C.CmpBB->removeSuccessor(C.ExitBB);
+    C.Head->removeSuccessor(C.CmpBB);
+    auto TailIt = llvm::find(C.Head->successors(), C.Tail);
+    if (TailIt != C.Head->succ_end())
+      C.Head->setSuccProbability(TailIt, NewTailProb);
+    C.Head->addSuccessor(C.ExitBB, NewExitProb);
+    C.Head->normalizeSuccProbs();
+
+    // Update DomTree and LoopInfo before erasing CmpBB.
+    if (DomTree) {
+      MachineDomTreeNode *HeadNode = DomTree->getNode(C.Head);
+      MachineDomTreeNode *CmpNode = DomTree->getNode(C.CmpBB);
+      assert(CmpNode && HeadNode && CmpNode->getIDom() == HeadNode &&
+             "CmpBB must be immediately dominated by Head");
+      while (!CmpNode->isLeaf())
+        DomTree->changeImmediateDominator(*CmpNode->begin(), HeadNode);
+      DomTree->eraseNode(C.CmpBB);
+    }
+    if (Loops)
+      Loops->removeBlock(C.CmpBB);
+
+    C.CmpBB->eraseFromParent();
+
+    // Insert the combined conditional branch (omitting redundant fallthrough
+    // unconditional jump when BranchFBB is now Head's layout successor).
+    SmallVector<MachineOperand, 2> NewCond;
+    NewCond.push_back(
+        MachineOperand::CreateReg(FinalBranchPred, /*isDef=*/false));
+    NewCond.push_back(MachineOperand::CreateReg(IA64::P0, /*isDef=*/false));
+    if (C.Head->isLayoutSuccessor(BranchFBB))
+      BranchFBB = nullptr;
+    TII->insertBranch(*C.Head, BranchTBB, BranchFBB, NewCond, DL);
+  }
+
+public:
+  IA64ParallelComparesImpl(const MachineBranchProbabilityInfo *MBPI,
+                           MachineDominatorTree *DomTree,
+                           MachineLoopInfo *Loops, MachineTraceMetrics *Traces)
+      : MBPI(MBPI), DomTree(DomTree), Loops(Loops), Traces(Traces) {}
+
+  bool run(MachineFunction &MF) {
+    if (!EnableIA64ParallelCompares)
+      return false;
+    if (!MF.getProperties().hasIsSSA() || !MF.getRegInfo().isSSA())
+      return false;
+
+    this->MF = &MF;
+    STI = &MF.getSubtarget<IA64Subtarget>();
+    TII = STI->getInstrInfo();
+    MRI = &MF.getRegInfo();
+    MinInstr = nullptr;
+    MinSize = MF.getFunction().hasMinSize();
+
+    bool Changed = false;
+    // Visit dominator tree in pre-order so chained `a && b && c` / `a || b || c`
+    // diamonds collapse iteratively into Head.
+    for (MachineDomTreeNode *Node : depth_first(DomTree)) {
+      MachineBasicBlock *Head = Node->getBlock();
+      Candidate C;
+      while (findCandidate(Head, C) && shouldConvert(C)) {
+        convert(C);
+        Changed = true;
+      }
+    }
+    return Changed;
+  }
+};
+
+class IA64ParallelComparesLegacy : public MachineFunctionPass {
+public:
+  static char ID;
+
+  IA64ParallelComparesLegacy() : MachineFunctionPass(ID) {
+    initializeIA64ParallelComparesLegacyPass(*PassRegistry::getPassRegistry());
+  }
+
+  StringRef getPassName() const override {
+    return "IA-64 SSA Parallel Compare Formation";
+  }
+
+  MachineFunctionProperties getRequiredProperties() const override {
+    return MachineFunctionProperties().setIsSSA();
+  }
+
+  void getAnalysisUsage(AnalysisUsage &AU) const override {
+    AU.addRequired<MachineBranchProbabilityInfoWrapperPass>();
+    AU.addRequired<MachineDominatorTreeWrapperPass>();
+    AU.addPreserved<MachineDominatorTreeWrapperPass>();
+    AU.addRequired<MachineLoopInfoWrapperPass>();
+    AU.addPreserved<MachineLoopInfoWrapperPass>();
+    AU.addRequired<MachineTraceMetricsWrapperPass>();
+    AU.addPreserved<MachineTraceMetricsWrapperPass>();
+    MachineFunctionPass::getAnalysisUsage(AU);
+  }
+
+  bool runOnMachineFunction(MachineFunction &MF) override {
+    if (skipFunction(MF.getFunction()))
+      return false;
+    const auto *MBPI =
+        &getAnalysis<MachineBranchProbabilityInfoWrapperPass>().getMBPI();
+    auto *DomTree =
+        &getAnalysis<MachineDominatorTreeWrapperPass>().getDomTree();
+    auto *Loops = &getAnalysis<MachineLoopInfoWrapperPass>().getLI();
+    auto *Traces = &getAnalysis<MachineTraceMetricsWrapperPass>().getMTM();
+    IA64ParallelComparesImpl Impl(MBPI, DomTree, Loops, Traces);
+    return Impl.run(MF);
+  }
+};
+
+} // end anonymous namespace
+
+char IA64ParallelComparesLegacy::ID = 0;
+
+INITIALIZE_PASS_BEGIN(IA64ParallelComparesLegacy, "ia64-parallel-compares",
+                      "IA-64 SSA Parallel Compare Formation", false, false)
+INITIALIZE_PASS_DEPENDENCY(MachineBranchProbabilityInfoWrapperPass)
+INITIALIZE_PASS_DEPENDENCY(MachineDominatorTreeWrapperPass)
+INITIALIZE_PASS_DEPENDENCY(MachineLoopInfoWrapperPass)
+INITIALIZE_PASS_DEPENDENCY(MachineTraceMetricsWrapperPass)
+INITIALIZE_PASS_END(IA64ParallelComparesLegacy, "ia64-parallel-compares",
+                    "IA-64 SSA Parallel Compare Formation", false, false)
+
+FunctionPass *llvm::createIA64ParallelComparesPass() {
+  return new IA64ParallelComparesLegacy();
+}
+
+PreservedAnalyses
+IA64ParallelComparesPass::run(MachineFunction &MF,
+                              MachineFunctionAnalysisManager &MFAM) {
+  MFPropsModifier _(*this, MF);
+  const auto *MBPI = &MFAM.getResult<MachineBranchProbabilityAnalysis>(MF);
+  auto *DomTree = &MFAM.getResult<MachineDominatorTreeAnalysis>(MF);
+  auto *Loops = &MFAM.getResult<MachineLoopAnalysis>(MF);
+  auto *Traces = &MFAM.getResult<MachineTraceMetricsAnalysis>(MF);
+
+  IA64ParallelComparesImpl Impl(MBPI, DomTree, Loops, Traces);
+  if (!Impl.run(MF))
+    return PreservedAnalyses::all();
+
+  PreservedAnalyses PA = getMachineFunctionPassPreservedAnalyses();
+  PA.preserve<MachineDominatorTreeAnalysis>();
+  PA.preserve<MachineLoopAnalysis>();
+  PA.preserve<MachineTraceMetricsAnalysis>();
+  return PA;
+}

@@ -746,6 +746,7 @@ class FmtM11<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{19-13} = f2;
   let Inst{12-6}  = f1;
   let mayLoad = 1;
+  let hasExtraDefRegAllocReq = 1;
   let SchedRW = [WriteFPLoadPair, WriteFPLoad2, ReadMemAddr];
 }
 
@@ -767,6 +768,7 @@ class FmtM12<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{19-13} = f2;
   let Inst{12-6}  = f1;
   let mayLoad = 1;
+  let hasExtraDefRegAllocReq = 1;
   let SchedRW = [WriteFPLoadPair, WriteFPLoad2, WriteAdr, ReadMemAddr];
 }
 

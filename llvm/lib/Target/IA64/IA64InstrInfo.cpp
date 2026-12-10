@@ -22,8 +22,11 @@
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineMemOperand.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
+#include "llvm/CodeGen/PseudoSourceValue.h"
+#include "llvm/IR/Function.h"
 #include "llvm/MC/MCInst.h"
 #include "llvm/Support/ErrorHandling.h"
+#include <cstdlib>
 #include <utility>
 
 #define DEBUG_TYPE "ia64-instr-info"
@@ -572,6 +575,44 @@ bool IA64InstrInfo::isDualComplementCompare(const MachineInstr &MI) {
   return Op0.isReg() && Op0.isDef() && Op1.isReg() && Op1.isDef();
 }
 
+unsigned IA64InstrInfo::getUncCompareOpcode(unsigned Opc) {
+  switch (Opc) {
+  case IA64::CMP_EQ:          return IA64::CMP_EQ_UNC;
+  case IA64::CMP_EQ_IMM:      return IA64::CMP_EQ_UNC_IMM;
+  case IA64::CMP_LT:          return IA64::CMP_LT_UNC;
+  case IA64::CMP_LT_IMM:      return IA64::CMP_LT_UNC_IMM;
+  case IA64::CMP_LTU:         return IA64::CMP_LTU_UNC;
+  case IA64::CMP_LTU_IMM:     return IA64::CMP_LTU_UNC_IMM;
+  case IA64::CMP4_EQ:         return IA64::CMP4_EQ_UNC;
+  case IA64::CMP4_EQ_IMM:     return IA64::CMP4_EQ_UNC_IMM;
+  case IA64::CMP4_LT:         return IA64::CMP4_LT_UNC;
+  case IA64::CMP4_LT_IMM:     return IA64::CMP4_LT_UNC_IMM;
+  case IA64::CMP4_LTU:        return IA64::CMP4_LTU_UNC;
+  case IA64::CMP4_LTU_IMM:    return IA64::CMP4_LTU_UNC_IMM;
+  case IA64::FCMP_EQ_S0:      return IA64::FCMP_EQ_UNC_S0;
+  case IA64::FCMP_EQ_S1:      return IA64::FCMP_EQ_UNC_S1;
+  case IA64::FCMP_EQ_S2:      return IA64::FCMP_EQ_UNC_S2;
+  case IA64::FCMP_EQ_S3:      return IA64::FCMP_EQ_UNC_S3;
+  case IA64::FCMP_LT_S0:      return IA64::FCMP_LT_UNC_S0;
+  case IA64::FCMP_LT_S1:      return IA64::FCMP_LT_UNC_S1;
+  case IA64::FCMP_LT_S2:      return IA64::FCMP_LT_UNC_S2;
+  case IA64::FCMP_LT_S3:      return IA64::FCMP_LT_UNC_S3;
+  case IA64::FCMP_LE_S0:      return IA64::FCMP_LE_UNC_S0;
+  case IA64::FCMP_LE_S1:      return IA64::FCMP_LE_UNC_S1;
+  case IA64::FCMP_LE_S2:      return IA64::FCMP_LE_UNC_S2;
+  case IA64::FCMP_LE_S3:      return IA64::FCMP_LE_UNC_S3;
+  case IA64::FCMP_UNORD_S0:   return IA64::FCMP_UNORD_UNC_S0;
+  case IA64::FCMP_UNORD_S1:   return IA64::FCMP_UNORD_UNC_S1;
+  case IA64::FCMP_UNORD_S2:   return IA64::FCMP_UNORD_UNC_S2;
+  case IA64::FCMP_UNORD_S3:   return IA64::FCMP_UNORD_UNC_S3;
+  case IA64::FCLASS_M:        return IA64::FCLASS_M_UNC;
+  case IA64::TBIT_Z:          return IA64::TBIT_Z_UNC;
+  case IA64::TNAT_Z:          return IA64::TNAT_Z_UNC;
+  case IA64::TF_Z:            return IA64::TF_Z_UNC;
+  default:                    return 0;
+  }
+}
+
 bool IA64InstrInfo::instrClobbersPredReg(const MachineInstr &MI,
                                          MCRegister PReg,
                                          const TargetRegisterInfo *TRI) {
@@ -781,6 +822,20 @@ bool IA64InstrInfo::analyzeBranch(MachineBasicBlock &MBB,
     Register CompPredReg = IA64::P0;
     if (PredReg.isPhysical() && MBB.getParent()->getProperties().hasNoVRegs()) {
       MCRegister PReg = PredReg.asMCReg();
+      auto isRangeClean = [&](MachineBasicBlock::iterator Begin,
+                              MachineBasicBlock::iterator End,
+                              MCRegister Reg) -> bool {
+        for (auto Fwd = Begin; Fwd != End; ++Fwd) {
+          if (Fwd->isDebugInstr() || Fwd->isMetaInstruction())
+            continue;
+          if (instrClobbersPredReg(*Fwd, Reg, &RI) ||
+              instrKillsPhysReg(*Fwd, Reg))
+            return false;
+        }
+        return true;
+      };
+
+      bool FoundClobberInMBB = false;
       auto It = CondBr->getIterator();
       while (It != MBB.begin()) {
         --It;
@@ -788,6 +843,7 @@ bool IA64InstrInfo::analyzeBranch(MachineBasicBlock &MBB,
           continue;
         if (!instrClobbersPredReg(*It, PReg, &RI))
           continue;
+        FoundClobberInMBB = true;
         if (isDualComplementCompare(*It)) {
           const MachineOperand &Op0 = It->getOperand(0);
           const MachineOperand &Op1 = It->getOperand(1);
@@ -804,25 +860,52 @@ bool IA64InstrInfo::analyzeBranch(MachineBasicBlock &MBB,
               CompOp->getReg().isPhysical()) {
             MCRegister CompReg = CompOp->getReg().asMCReg();
             if (CompReg >= IA64::P1 && CompReg <= IA64::P63 &&
-                CompReg != PReg) {
-              bool CompClean = true;
-              for (auto Fwd = std::next(MachineBasicBlock::iterator(*It)),
-                        End = MBB.end();
-                   Fwd != End; ++Fwd) {
-                if (Fwd->isDebugInstr() || Fwd->isMetaInstruction())
-                  continue;
-                if (instrClobbersPredReg(*Fwd, CompReg, &RI) ||
-                    instrKillsPhysReg(*Fwd, CompReg)) {
-                  CompClean = false;
-                  break;
-                }
-              }
-              if (CompClean)
-                CompPredReg = CompReg;
-            }
+                CompReg != PReg &&
+                isRangeClean(std::next(MachineBasicBlock::iterator(*It)),
+                             MBB.end(), CompReg))
+              CompPredReg = CompReg;
           }
         }
         break;
+      }
+
+      // Cross-MBB single-predecessor discovery: if PReg is live-in to MBB from
+      // a unique predecessor whose defining dual-complement compare also
+      // supplies a live-in, unmodified complement predicate CompReg.
+      if (!FoundClobberInMBB && MBB.pred_size() == 1 && MBB.isLiveIn(PReg)) {
+        MachineBasicBlock *PredMBB = *MBB.pred_begin();
+        if (PredMBB && PredMBB != &MBB) {
+          for (auto PIt = PredMBB->end(); PIt != PredMBB->begin();) {
+            --PIt;
+            if (PIt->isDebugInstr() || PIt->isMetaInstruction())
+              continue;
+            if (!instrClobbersPredReg(*PIt, PReg, &RI))
+              continue;
+            if (isDualComplementCompare(*PIt)) {
+              const MachineOperand &Op0 = PIt->getOperand(0);
+              const MachineOperand &Op1 = PIt->getOperand(1);
+              const MachineOperand *MainOp = nullptr;
+              const MachineOperand *CompOp = nullptr;
+              if (Op0.getReg() == PReg) {
+                MainOp = &Op0;
+                CompOp = &Op1;
+              } else if (Op1.getReg() == PReg) {
+                MainOp = &Op1;
+                CompOp = &Op0;
+              }
+              if (MainOp && !MainOp->isDead() && CompOp && !CompOp->isDead() &&
+                  CompOp->getReg().isPhysical()) {
+                MCRegister CompReg = CompOp->getReg().asMCReg();
+                if (CompReg >= IA64::P1 && CompReg <= IA64::P63 &&
+                    CompReg != PReg && MBB.isLiveIn(CompReg) &&
+                    isRangeClean(std::next(PIt), PredMBB->end(), CompReg) &&
+                    isRangeClean(MBB.begin(), MBB.end(), CompReg))
+                  CompPredReg = CompReg;
+              }
+            }
+            break;
+          }
+        }
       }
     }
     Cond.push_back(MachineOperand::CreateReg(PredReg, /*isDef=*/false));
@@ -1001,7 +1084,8 @@ bool IA64InstrInfo::reverseBranchCondition(
 
 bool IA64InstrInfo::isPredicated(const MachineInstr &MI) const {
   if (MI.isPseudo()) {
-    if (MI.getOpcode() == IA64::PSEUDO_BR_COND)
+    unsigned Opc = MI.getOpcode();
+    if (Opc == IA64::PSEUDO_BR_COND || Opc == IA64::PSEUDO_RET_COND)
       return MI.getNumOperands() >= 1 && MI.getOperand(0).isReg() &&
              MI.getOperand(0).getReg() != IA64::P0;
     return false;
@@ -1018,6 +1102,37 @@ bool IA64InstrInfo::isPredicated(const MachineInstr &MI) const {
   return Op.isReg() && Op.getReg() != IA64::P0;
 }
 
+static bool isDirectBrRetOpcode(unsigned Opc) {
+  switch (Opc) {
+  case IA64::BR_RET_SPTK_FEW:
+  case IA64::BR_RET_SPTK_FEW_CLR:
+  case IA64::BR_RET_SPTK_MANY:
+  case IA64::BR_RET_SPTK_MANY_CLR:
+  case IA64::BR_RET_SPNT_FEW:
+  case IA64::BR_RET_SPNT_FEW_CLR:
+  case IA64::BR_RET_SPNT_MANY:
+  case IA64::BR_RET_SPNT_MANY_CLR:
+  case IA64::BR_RET_DPTK_FEW:
+  case IA64::BR_RET_DPTK_FEW_CLR:
+  case IA64::BR_RET_DPTK_MANY:
+  case IA64::BR_RET_DPTK_MANY_CLR:
+  case IA64::BR_RET_DPNT_FEW:
+  case IA64::BR_RET_DPNT_FEW_CLR:
+  case IA64::BR_RET_DPNT_MANY:
+  case IA64::BR_RET_DPNT_MANY_CLR:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static bool blockHasFrameDestroy(const MachineBasicBlock &MBB) {
+  for (const MachineInstr &MI : MBB)
+    if (MI.getFlag(MachineInstr::FrameDestroy))
+      return true;
+  return false;
+}
+
 bool IA64InstrInfo::isPredicable(const MachineInstr &MI) const {
   if (MI.isBundle() || MI.isInlineAsm() || MI.isMetaInstruction() ||
       MI.isDebugInstr())
@@ -1032,6 +1147,63 @@ bool IA64InstrInfo::isPredicable(const MachineInstr &MI) const {
   // (needed by IfConverter for triangles ending in an unconditional jump).
   if (Opc == IA64::PSEUDO_BR || isDirectUncondBrOpcode(Opc))
     return MI.getNumOperands() >= 1 && MI.getOperand(0).isMBB();
+
+  // Leaf returns without epilogue restores can be predicated cleanly into
+  // `(p) br.ret.sptk.many b0` (via PSEUDO_RET_COND pre-expansion).
+  if (Opc == IA64::PSEUDO_RET || isDirectBrRetOpcode(Opc)) {
+    const MachineBasicBlock *MBB = MI.getParent();
+    if (!MBB || !MBB->getParent() || MBB->getParent()->hasEHFunclets())
+      return false;
+    if (blockHasFrameDestroy(*MBB))
+      return false;
+    if (isDirectBrRetOpcode(Opc)) {
+      int PIdx = MI.findFirstPredOperandIdx();
+      return PIdx != -1 && MI.getOperand(PIdx).isReg() &&
+             MI.getOperand(PIdx).getReg() == IA64::P0;
+    }
+    return true;
+  }
+
+  // Allow predicating unpredicated normal dual-complement compares by
+  // converting them to their `.unc` form when both output predicates are
+  // strictly local to MI's block (never live-in to MI's block, its successors,
+  // or a sibling successor of its predecessor), preventing `.unc` from zeroing
+  // a live predicate on the false path.
+  if (getUncCompareOpcode(Opc) != 0) {
+    const MachineBasicBlock *MBB = MI.getParent();
+    if (!MBB || MBB->succ_empty())
+      return false;
+    int PIdx = MI.findFirstPredOperandIdx();
+    if (PIdx == -1 || !MI.getOperand(PIdx).isReg() ||
+        MI.getOperand(PIdx).getReg() != IA64::P0)
+      return false;
+    if (MI.getNumOperands() < 2 || !MI.getOperand(0).isReg() ||
+        !MI.getOperand(1).isReg() || !MI.getOperand(0).isDef() ||
+        !MI.getOperand(1).isDef())
+      return false;
+    Register P1 = MI.getOperand(0).getReg();
+    Register P2 = MI.getOperand(1).getReg();
+    if (!P1.isPhysical() || !P2.isPhysical())
+      return false;
+    auto isStrictlyLocalPred = [&](Register PReg) -> bool {
+      if (PReg == IA64::P0)
+        return true;
+      MCRegister Phys = PReg.asMCReg();
+      if (MBB->isLiveIn(Phys))
+        return false;
+      for (const MachineBasicBlock *Succ : MBB->successors())
+        if (Succ->isLiveIn(Phys))
+          return false;
+      if (MBB->pred_empty())
+        return false;
+      for (const MachineBasicBlock *Pred : MBB->predecessors())
+        for (const MachineBasicBlock *Sib : Pred->successors())
+          if (Sib != MBB && Sib->isLiveIn(Phys))
+            return false;
+      return true;
+    };
+    return isStrictlyLocalPred(P1) && isStrictlyLocalPred(P2);
+  }
 
   if (MI.isPseudo() || MI.isBranch())
     return false;
@@ -1089,6 +1261,18 @@ bool IA64InstrInfo::PredicateInstruction(MachineInstr &MI,
       MI.addOperand(Imp);
     return true;
   }
+  if (MI.getOpcode() == IA64::PSEUDO_RET) {
+    SmallVector<MachineOperand, 4> ImpOps;
+    for (unsigned I = 0, E = MI.getNumOperands(); I < E; ++I)
+      ImpOps.push_back(MI.getOperand(I));
+    for (unsigned I = MI.getNumOperands(); I > 0; --I)
+      MI.removeOperand(I - 1);
+    MI.setDesc(get(IA64::PSEUDO_RET_COND));
+    MI.addOperand(MachineOperand::CreateReg(PredReg, /*isDef=*/false));
+    for (const MachineOperand &Imp : ImpOps)
+      MI.addOperand(Imp);
+    return true;
+  }
   if (isDirectUncondBrOpcode(MI.getOpcode())) {
     MachineOperand Target = MI.getOperand(0);
     unsigned CondOpc =
@@ -1105,6 +1289,11 @@ bool IA64InstrInfo::PredicateInstruction(MachineInstr &MI,
       MI.addOperand(Imp);
     return true;
   }
+
+  // Upgrade normal dual-complement compares to their `.unc` opcode so both
+  // output predicates are cleared to 0 when PredReg is false.
+  if (unsigned UncOpc = getUncCompareOpcode(MI.getOpcode()))
+    MI.setDesc(get(UncOpc));
 
   int PIdx = MI.findFirstPredOperandIdx();
   if (PIdx == -1)
@@ -1182,7 +1371,46 @@ bool IA64InstrInfo::isProfitableToIfCvt(MachineBasicBlock &MBB,
                                         unsigned ExtraPredCycles,
                                         BranchProbability Probability) const {
   unsigned NumInsts = countNonDebugNonBranchInsts(MBB);
-  return NumInsts <= 12 && (NumCycles + ExtraPredCycles) <= 24;
+  unsigned TotalCycles = NumCycles + ExtraPredCycles;
+  if (MBB.getParent()->getFunction().hasOptSize())
+    return NumInsts <= 8 && TotalCycles <= 16;
+
+  const MCSchedModel &SM = Subtarget.getSchedModel();
+  const bool IsWide = SM.IssueWidth >= 12; // Poulson 12-wide vs 6-wide.
+  const unsigned MispredictPenalty = SM.MispredictPenalty;
+
+  if (!Probability.isUnknown()) {
+    const BranchProbability ColdThresh(3, 100);
+    const BranchProbability HotThresh(97, 100);
+    const BranchProbability UnpredLo(30, 100);
+    const BranchProbability UnpredHi(70, 100);
+
+    // Reject heavily biased cold blocks (> 4 insts taken < 3% of the time):
+    // branch prediction is nearly perfect, while speculating wastes issue width
+    // and bundle density on the hot path.
+    if (Probability < ColdThresh && NumInsts > 4)
+      return false;
+    if (Probability > HotThresh)
+      return NumInsts <= (IsWide ? 8U : 6U) &&
+             TotalCycles <= (MispredictPenalty + 4U);
+
+    // Aggressively predicate unpredictable 30%..70% blocks to eliminate 6-10
+    // cycle branch misprediction flushes.
+    if (Probability >= UnpredLo && Probability <= UnpredHi) {
+      unsigned MaxInsts = IsWide ? 18U : 14U;
+      unsigned MaxCycles = IsWide ? 32U : (MispredictPenalty >= 9 ? 28U : 24U);
+      return NumInsts <= MaxInsts && TotalCycles <= MaxCycles;
+    }
+
+    // Moderately biased paths (3%..30% or 70%..97%).
+    unsigned MaxInsts = IsWide ? 12U : 10U;
+    unsigned MaxCycles = IsWide ? 24U : 18U;
+    return NumInsts <= MaxInsts && TotalCycles <= MaxCycles;
+  }
+
+  unsigned MaxInsts = IsWide ? 16U : 12U;
+  unsigned MaxCycles = IsWide ? 28U : 24U;
+  return NumInsts <= MaxInsts && TotalCycles <= MaxCycles;
 }
 
 bool IA64InstrInfo::isProfitableToIfCvt(MachineBasicBlock &TMBB,
@@ -1192,16 +1420,613 @@ bool IA64InstrInfo::isProfitableToIfCvt(MachineBasicBlock &TMBB,
                                         unsigned NumFCycles,
                                         unsigned ExtraFCycles,
                                         BranchProbability Probability) const {
-  unsigned NumInsts =
-      countNonDebugNonBranchInsts(TMBB) + countNonDebugNonBranchInsts(FMBB);
-  return NumInsts <= 16 &&
-         (NumTCycles + NumFCycles + ExtraTCycles + ExtraFCycles) <= 32;
+  unsigned TInsts = countNonDebugNonBranchInsts(TMBB);
+  unsigned FInsts = countNonDebugNonBranchInsts(FMBB);
+  unsigned TotalInsts = TInsts + FInsts;
+  unsigned TotalCycles =
+      NumTCycles + NumFCycles + ExtraTCycles + ExtraFCycles;
+
+  if (TMBB.getParent()->getFunction().hasOptSize())
+    return TotalInsts <= 10 && TotalCycles <= 20;
+
+  const MCSchedModel &SM = Subtarget.getSchedModel();
+  const bool IsWide = SM.IssueWidth >= 12;
+  const unsigned MispredictPenalty = SM.MispredictPenalty;
+
+  if (!Probability.isUnknown()) {
+    const BranchProbability ColdThresh(3, 100);
+    const BranchProbability HotThresh(97, 100);
+    const BranchProbability UnpredLo(30, 100);
+    const BranchProbability UnpredHi(70, 100);
+
+    // Keep diamonds branched when one arm is a non-trivial cold path (< 3%).
+    if ((Probability < ColdThresh && TInsts > 4) ||
+        (Probability > HotThresh && FInsts > 4))
+      return false;
+
+    // Unpredictable 30%..70% diamonds benefit maximally from mutex co-issue.
+    if (Probability >= UnpredLo && Probability <= UnpredHi) {
+      unsigned MaxInsts = IsWide ? 24U : 18U;
+      unsigned MaxCycles = IsWide ? 40U : (MispredictPenalty >= 9 ? 36U : 32U);
+      return TotalInsts <= MaxInsts && TotalCycles <= MaxCycles;
+    }
+
+    unsigned MaxInsts = IsWide ? 16U : 12U;
+    unsigned MaxCycles = IsWide ? 28U : 22U;
+    return TotalInsts <= MaxInsts && TotalCycles <= MaxCycles;
+  }
+
+  unsigned MaxInsts = IsWide ? 20U : 16U;
+  unsigned MaxCycles = IsWide ? 36U : 32U;
+  return TotalInsts <= MaxInsts && TotalCycles <= MaxCycles;
 }
 
 bool IA64InstrInfo::isProfitableToDupForIfCvt(
     MachineBasicBlock &MBB, unsigned NumCycles,
     BranchProbability Probability) const {
-  return countNonDebugNonBranchInsts(MBB) <= 4 && NumCycles <= 8;
+  unsigned NumInsts = countNonDebugNonBranchInsts(MBB);
+  if (MBB.getParent()->getFunction().hasOptSize())
+    return NumInsts <= 2 && NumCycles <= 4;
+  if (!Probability.isUnknown() && Probability < BranchProbability(3, 100))
+    return false;
+  const unsigned MispredictPenalty =
+      Subtarget.getSchedModel().MispredictPenalty;
+  unsigned MaxInsts = (MispredictPenalty >= 9) ? 6U : 4U;
+  unsigned MaxCycles = (MispredictPenalty >= 9) ? 12U : 8U;
+  return NumInsts <= MaxInsts && NumCycles <= MaxCycles;
+}
+
+//===----------------------------------------------------------------------===//
+// Memory Addressing, Disjointness & Load Clustering
+//===----------------------------------------------------------------------===//
+
+namespace {
+
+struct IA64MemOpDesc {
+  unsigned BaseOpIdx = 0;
+  unsigned WidthBytes = 0;
+  bool IsPostInc = false;
+  bool IsFIPseudo = false;
+};
+
+static std::optional<IA64MemOpDesc> classifyIA64MemOp(unsigned Opc) {
+  switch (Opc) {
+  // Frame-index spill/reload pseudos.
+  case IA64::PSEUDO_ST8_FI:
+  case IA64::PSEUDO_ST8_SPILL_FI:
+  case IA64::PSEUDO_STBR_FI:
+    return IA64MemOpDesc{1, 8, false, true};
+  case IA64::PSEUDO_STF_SPILL_FI:
+    return IA64MemOpDesc{1, 16, false, true};
+  case IA64::PSEUDO_STPR_FI:
+    return IA64MemOpDesc{1, 1, false, true};
+  case IA64::PSEUDO_LD8_FI:
+  case IA64::PSEUDO_LD8_FILL_FI:
+  case IA64::PSEUDO_LDBR_FI:
+    return IA64MemOpDesc{1, 8, false, true};
+  case IA64::PSEUDO_LDF_FILL_FI:
+    return IA64MemOpDesc{1, 16, false, true};
+  case IA64::PSEUDO_LDPR_FI:
+    return IA64MemOpDesc{1, 1, false, true};
+
+  // M1 integer loads: $r1 = [$r3], $qp (base at op 1).
+  case IA64::LD1:
+  case IA64::LD1_NT1:
+  case IA64::LD1_NTA:
+  case IA64::LD1_S:
+  case IA64::LD1_S_NT1:
+  case IA64::LD1_S_NTA:
+  case IA64::LD1_A:
+  case IA64::LD1_A_NT1:
+  case IA64::LD1_A_NTA:
+  case IA64::LD1_ACQ:
+  case IA64::LD1_ACQ_NT1:
+  case IA64::LD1_ACQ_NTA:
+    return IA64MemOpDesc{1, 1, false, false};
+  case IA64::LD2:
+  case IA64::LD2_NT1:
+  case IA64::LD2_NTA:
+  case IA64::LD2_S:
+  case IA64::LD2_S_NT1:
+  case IA64::LD2_S_NTA:
+  case IA64::LD2_A:
+  case IA64::LD2_A_NT1:
+  case IA64::LD2_A_NTA:
+  case IA64::LD2_ACQ:
+  case IA64::LD2_ACQ_NT1:
+  case IA64::LD2_ACQ_NTA:
+    return IA64MemOpDesc{1, 2, false, false};
+  case IA64::LD4:
+  case IA64::LD4_NT1:
+  case IA64::LD4_NTA:
+  case IA64::LD4_S:
+  case IA64::LD4_S_NT1:
+  case IA64::LD4_S_NTA:
+  case IA64::LD4_A:
+  case IA64::LD4_A_NT1:
+  case IA64::LD4_A_NTA:
+  case IA64::LD4_ACQ:
+  case IA64::LD4_ACQ_NT1:
+  case IA64::LD4_ACQ_NTA:
+    return IA64MemOpDesc{1, 4, false, false};
+  case IA64::LD8:
+  case IA64::LD8_NT1:
+  case IA64::LD8_NTA:
+  case IA64::LD8_S:
+  case IA64::LD8_S_NT1:
+  case IA64::LD8_S_NTA:
+  case IA64::LD8_A:
+  case IA64::LD8_A_NT1:
+  case IA64::LD8_A_NTA:
+  case IA64::LD8_ACQ:
+  case IA64::LD8_ACQ_NT1:
+  case IA64::LD8_ACQ_NTA:
+  case IA64::LD8_FILL:
+  case IA64::LD8_FILL_NT1:
+  case IA64::LD8_FILL_NTA:
+  case IA64::LD8_MOV:
+    return IA64MemOpDesc{1, 8, false, false};
+  case IA64::LD16:
+  case IA64::LD16_NT1:
+  case IA64::LD16_NTA:
+  case IA64::LD16_ACQ:
+  case IA64::LD16_ACQ_NT1:
+  case IA64::LD16_ACQ_NTA:
+    return IA64MemOpDesc{1, 16, false, false};
+
+  // M2/M3 post-increment integer loads: $r1, $r3_wb = [$r3], $inc, $qp (base op 2).
+  case IA64::LD1_REG:
+  case IA64::LD1_NT1_REG:
+  case IA64::LD1_NTA_REG:
+  case IA64::LD1_IMM:
+  case IA64::LD1_NT1_IMM:
+  case IA64::LD1_NTA_IMM:
+    return IA64MemOpDesc{2, 1, true, false};
+  case IA64::LD2_REG:
+  case IA64::LD2_NT1_REG:
+  case IA64::LD2_NTA_REG:
+  case IA64::LD2_IMM:
+  case IA64::LD2_NT1_IMM:
+  case IA64::LD2_NTA_IMM:
+    return IA64MemOpDesc{2, 2, true, false};
+  case IA64::LD4_REG:
+  case IA64::LD4_NT1_REG:
+  case IA64::LD4_NTA_REG:
+  case IA64::LD4_IMM:
+  case IA64::LD4_NT1_IMM:
+  case IA64::LD4_NTA_IMM:
+    return IA64MemOpDesc{2, 4, true, false};
+  case IA64::LD8_REG:
+  case IA64::LD8_NT1_REG:
+  case IA64::LD8_NTA_REG:
+  case IA64::LD8_IMM:
+  case IA64::LD8_NT1_IMM:
+  case IA64::LD8_NTA_IMM:
+  case IA64::LD8_FILL_REG:
+  case IA64::LD8_FILL_NT1_REG:
+  case IA64::LD8_FILL_NTA_REG:
+  case IA64::LD8_FILL_IMM:
+  case IA64::LD8_FILL_NT1_IMM:
+  case IA64::LD8_FILL_NTA_IMM:
+    return IA64MemOpDesc{2, 8, true, false};
+
+  // M4 integer stores: [$r3] = $r2, $qp (base at op 0).
+  case IA64::ST1:
+  case IA64::ST1_NTA:
+  case IA64::ST1_REL:
+  case IA64::ST1_REL_NTA:
+    return IA64MemOpDesc{0, 1, false, false};
+  case IA64::ST2:
+  case IA64::ST2_NTA:
+  case IA64::ST2_REL:
+  case IA64::ST2_REL_NTA:
+    return IA64MemOpDesc{0, 2, false, false};
+  case IA64::ST4:
+  case IA64::ST4_NTA:
+  case IA64::ST4_REL:
+  case IA64::ST4_REL_NTA:
+    return IA64MemOpDesc{0, 4, false, false};
+  case IA64::ST8:
+  case IA64::ST8_NTA:
+  case IA64::ST8_REL:
+  case IA64::ST8_REL_NTA:
+  case IA64::ST8_SPILL:
+  case IA64::ST8_SPILL_NTA:
+    return IA64MemOpDesc{0, 8, false, false};
+  case IA64::ST16:
+  case IA64::ST16_NTA:
+  case IA64::ST16_REL:
+  case IA64::ST16_REL_NTA:
+    return IA64MemOpDesc{0, 16, false, false};
+
+  // M5 post-inc integer stores: $r3_wb = [$r3], $r2, $imm9, $qp (base at op 1).
+  case IA64::ST1_IMM:
+  case IA64::ST1_NTA_IMM:
+  case IA64::ST1_REL_IMM:
+  case IA64::ST1_REL_NTA_IMM:
+    return IA64MemOpDesc{1, 1, true, false};
+  case IA64::ST2_IMM:
+  case IA64::ST2_NTA_IMM:
+  case IA64::ST2_REL_IMM:
+  case IA64::ST2_REL_NTA_IMM:
+    return IA64MemOpDesc{1, 2, true, false};
+  case IA64::ST4_IMM:
+  case IA64::ST4_NTA_IMM:
+  case IA64::ST4_REL_IMM:
+  case IA64::ST4_REL_NTA_IMM:
+    return IA64MemOpDesc{1, 4, true, false};
+  case IA64::ST8_IMM:
+  case IA64::ST8_NTA_IMM:
+  case IA64::ST8_REL_IMM:
+  case IA64::ST8_REL_NTA_IMM:
+  case IA64::ST8_SPILL_IMM:
+  case IA64::ST8_SPILL_NTA_IMM:
+    return IA64MemOpDesc{1, 8, true, false};
+
+  // M6 FP loads: $f1 = [$r3], $qp (base at op 1).
+  case IA64::LDFS:
+  case IA64::LDFS_NT1:
+  case IA64::LDFS_NTA:
+    return IA64MemOpDesc{1, 4, false, false};
+  case IA64::LDFD:
+  case IA64::LDFD_NT1:
+  case IA64::LDFD_NTA:
+  case IA64::LDF8:
+  case IA64::LDF8_NT1:
+  case IA64::LDF8_NTA:
+    return IA64MemOpDesc{1, 8, false, false};
+  case IA64::LDFE:
+  case IA64::LDFE_NT1:
+  case IA64::LDFE_NTA:
+  case IA64::LDF_FILL:
+  case IA64::LDF_FILL_NT1:
+  case IA64::LDF_FILL_NTA:
+    return IA64MemOpDesc{1, 16, false, false};
+
+  // M7/M8 post-inc FP loads: $f1, $r3_wb = [$r3], $inc, $qp (base at op 2).
+  case IA64::LDFS_REG:
+  case IA64::LDFS_NT1_REG:
+  case IA64::LDFS_NTA_REG:
+  case IA64::LDFS_IMM:
+  case IA64::LDFS_NT1_IMM:
+  case IA64::LDFS_NTA_IMM:
+    return IA64MemOpDesc{2, 4, true, false};
+  case IA64::LDFD_REG:
+  case IA64::LDFD_NT1_REG:
+  case IA64::LDFD_NTA_REG:
+  case IA64::LDFD_IMM:
+  case IA64::LDFD_NT1_IMM:
+  case IA64::LDFD_NTA_IMM:
+  case IA64::LDF8_REG:
+  case IA64::LDF8_NT1_REG:
+  case IA64::LDF8_NTA_REG:
+  case IA64::LDF8_IMM:
+  case IA64::LDF8_NT1_IMM:
+  case IA64::LDF8_NTA_IMM:
+    return IA64MemOpDesc{2, 8, true, false};
+  case IA64::LDFE_REG:
+  case IA64::LDFE_NT1_REG:
+  case IA64::LDFE_NTA_REG:
+  case IA64::LDFE_IMM:
+  case IA64::LDFE_NT1_IMM:
+  case IA64::LDFE_NTA_IMM:
+  case IA64::LDF_FILL_REG:
+  case IA64::LDF_FILL_NT1_REG:
+  case IA64::LDF_FILL_NTA_REG:
+  case IA64::LDF_FILL_IMM:
+  case IA64::LDF_FILL_NT1_IMM:
+  case IA64::LDF_FILL_NTA_IMM:
+    return IA64MemOpDesc{2, 16, true, false};
+
+  // M9 FP stores: [$r3] = $f2, $qp (base at op 0).
+  case IA64::STFS:
+  case IA64::STFS_NTA:
+    return IA64MemOpDesc{0, 4, false, false};
+  case IA64::STFD:
+  case IA64::STFD_NTA:
+  case IA64::STF8:
+  case IA64::STF8_NTA:
+    return IA64MemOpDesc{0, 8, false, false};
+  case IA64::STFE:
+  case IA64::STFE_NTA:
+  case IA64::STF_SPILL:
+  case IA64::STF_SPILL_NTA:
+    return IA64MemOpDesc{0, 16, false, false};
+
+  // M10 post-inc FP stores: $r3_wb = [$r3], $f2, $imm9, $qp (base at op 1).
+  case IA64::STFS_IMM:
+  case IA64::STFS_NTA_IMM:
+    return IA64MemOpDesc{1, 4, true, false};
+  case IA64::STFD_IMM:
+  case IA64::STFD_NTA_IMM:
+  case IA64::STF8_IMM:
+  case IA64::STF8_NTA_IMM:
+    return IA64MemOpDesc{1, 8, true, false};
+  case IA64::STFE_IMM:
+  case IA64::STFE_NTA_IMM:
+  case IA64::STF_SPILL_IMM:
+  case IA64::STF_SPILL_NTA_IMM:
+    return IA64MemOpDesc{1, 16, true, false};
+
+  // M11/M12 FP load pairs.
+  case IA64::LDFPS:
+  case IA64::LDFPS_NT1:
+  case IA64::LDFPS_NTA:
+    return IA64MemOpDesc{2, 8, false, false};
+  case IA64::LDFPD:
+  case IA64::LDFPD_NT1:
+  case IA64::LDFPD_NTA:
+  case IA64::LDFP8:
+  case IA64::LDFP8_NT1:
+  case IA64::LDFP8_NTA:
+    return IA64MemOpDesc{2, 16, false, false};
+  case IA64::LDFPS_INC:
+  case IA64::LDFPS_NT1_INC:
+  case IA64::LDFPS_NTA_INC:
+    return IA64MemOpDesc{3, 8, true, false};
+  case IA64::LDFPD_INC:
+  case IA64::LDFPD_NT1_INC:
+  case IA64::LDFPD_NTA_INC:
+  case IA64::LDFP8_INC:
+  case IA64::LDFP8_NT1_INC:
+  case IA64::LDFP8_NTA_INC:
+    return IA64MemOpDesc{3, 16, true, false};
+
+  default:
+    return std::nullopt;
+  }
+}
+
+/// Trace a physical address register backward within a small window in `MBB`
+/// to see if it was computed by an unpredicated `ADDS $Reg = imm14, $Base`
+/// with no intervening redefinition of `$Base` between `DefMI` and `StopMI`.
+static bool tracePhysBaseOffsetInMBB(const MachineInstr &MI, Register AddrReg,
+                                     const TargetRegisterInfo &TRI,
+                                     Register &OutBase, int64_t &OutOff,
+                                     const MachineInstr *&OutDefMI) {
+  OutBase = AddrReg;
+  OutOff = 0;
+  OutDefMI = nullptr;
+  if (!AddrReg.isPhysical() || !MI.getParent())
+    return false;
+
+  const MachineBasicBlock &MBB = *MI.getParent();
+  auto It = MI.getIterator();
+  unsigned Steps = 0;
+  while (It != MBB.begin() && Steps < 16) {
+    --It;
+    if (It->isDebugInstr() || It->isMetaInstruction())
+      continue;
+    ++Steps;
+    if (It->modifiesRegister(AddrReg, &TRI)) {
+      if (It->getOpcode() == IA64::ADDS && It->getNumOperands() >= 4 &&
+          It->getOperand(0).isReg() && It->getOperand(0).getReg() == AddrReg &&
+          It->getOperand(1).isImm() && It->getOperand(2).isReg() &&
+          It->getOperand(3).isReg() && It->getOperand(3).getReg() == IA64::P0) {
+        Register Base = It->getOperand(2).getReg();
+        if (Base.isPhysical() && Base != IA64::R0) {
+          // Verify Base is not modified between It and MI.
+          bool Clean = true;
+          for (auto Fwd = std::next(It); Fwd != MI.getIterator(); ++Fwd) {
+            if (Fwd->modifiesRegister(Base, &TRI)) {
+              Clean = false;
+              break;
+            }
+          }
+          if (Clean) {
+            OutBase = Base;
+            OutOff = It->getOperand(1).getImm();
+            OutDefMI = &*It;
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+  }
+  return false;
+}
+
+} // end anonymous namespace
+
+bool IA64InstrInfo::isPostIncrement(const MachineInstr &MI) const {
+  auto Desc = classifyIA64MemOp(MI.getOpcode());
+  return Desc && Desc->IsPostInc;
+}
+
+bool IA64InstrInfo::getMemOperandsWithOffsetWidth(
+    const MachineInstr &MI, SmallVectorImpl<const MachineOperand *> &BaseOps,
+    int64_t &Offset, bool &OffsetIsScalable, LocationSize &Width) const {
+  if (!MI.mayLoadOrStore() || MI.hasUnmodeledSideEffects() ||
+      MI.hasOrderedMemoryRef())
+    return false;
+
+  auto Desc = classifyIA64MemOp(MI.getOpcode());
+  if (!Desc || Desc->BaseOpIdx >= MI.getNumOperands())
+    return false;
+
+  OffsetIsScalable = false;
+  Width = LocationSize::precise(Desc->WidthBytes);
+
+  if (Desc->IsFIPseudo) {
+    const MachineOperand &FIOp = MI.getOperand(Desc->BaseOpIdx);
+    if (!FIOp.isFI())
+      return false;
+    BaseOps.push_back(&FIOp);
+    Offset = (Desc->BaseOpIdx + 1 < MI.getNumOperands() &&
+              MI.getOperand(Desc->BaseOpIdx + 1).isImm())
+                 ? MI.getOperand(Desc->BaseOpIdx + 1).getImm()
+                 : 0;
+    return true;
+  }
+
+  const MachineOperand &BaseOp = MI.getOperand(Desc->BaseOpIdx);
+  if (!BaseOp.isReg())
+    return false;
+
+  // On IA-64, memory ops take only a single base register (displacement 0).
+  // In SSA (Pre-RA), look through a single unpredicated `ADDS` or
+  // `PSEUDO_FI_ADDR` defining a virtual base register so LoadClusterDAGMutation
+  // groups adjacent loads `[base]`, `[base+8]`, `[base+16]` together.
+  Register BaseReg = BaseOp.getReg();
+  Offset = 0;
+  if (BaseReg.isVirtual() && MI.getParent() && MI.getParent()->getParent()) {
+    const MachineRegisterInfo &MRI = MI.getParent()->getParent()->getRegInfo();
+    if (const MachineInstr *Def = MRI.getUniqueVRegDef(BaseReg)) {
+      if (Def->getOpcode() == IA64::ADDS && Def->getNumOperands() >= 4 &&
+          Def->getOperand(1).isImm() && Def->getOperand(2).isReg() &&
+          Def->getOperand(2).getReg() != IA64::R0 &&
+          Def->getOperand(3).isReg() &&
+          Def->getOperand(3).getReg() == IA64::P0) {
+        BaseOps.push_back(&Def->getOperand(2));
+        Offset = Def->getOperand(1).getImm();
+        return true;
+      }
+      if (Def->getOpcode() == IA64::PSEUDO_FI_ADDR &&
+          Def->getNumOperands() >= 3 && Def->getOperand(1).isFI() &&
+          Def->getOperand(2).isImm()) {
+        BaseOps.push_back(&Def->getOperand(1));
+        Offset = Def->getOperand(2).getImm();
+        return true;
+      }
+    }
+  }
+
+  BaseOps.push_back(&BaseOp);
+  return true;
+}
+
+bool IA64InstrInfo::areMemAccessesTriviallyDisjoint(
+    const MachineInstr &MIa, const MachineInstr &MIb) const {
+  assert(MIa.mayLoadOrStore() &&
+         "MIa must load from or modify a memory location");
+  assert(MIb.mayLoadOrStore() &&
+         "MIb must load from or modify a memory location");
+  if (MIa.hasUnmodeledSideEffects() || MIb.hasUnmodeledSideEffects() ||
+      MIa.hasOrderedMemoryRef() || MIb.hasOrderedMemoryRef())
+    return false;
+
+  // 1. Check base+offset+width directly (handles SSA ADDS / PSEUDO_FI_ADDR and
+  // frame-index spill/fill pseudos).
+  SmallVector<const MachineOperand *, 2> BaseOpsA, BaseOpsB;
+  int64_t OffA = 0, OffB = 0;
+  bool ScalA = false, ScalB = false;
+  LocationSize WidthA = LocationSize::beforeOrAfterPointer();
+  LocationSize WidthB = LocationSize::beforeOrAfterPointer();
+  if (getMemOperandsWithOffsetWidth(MIa, BaseOpsA, OffA, ScalA, WidthA) &&
+      getMemOperandsWithOffsetWidth(MIb, BaseOpsB, OffB, ScalB, WidthB) &&
+      !ScalA && !ScalB && WidthA.hasValue() && WidthB.hasValue() &&
+      BaseOpsA.size() == 1 && BaseOpsB.size() == 1) {
+    if (BaseOpsA[0]->isIdenticalTo(*BaseOpsB[0])) {
+      int64_t SizeA = static_cast<int64_t>(WidthA.getValue());
+      int64_t SizeB = static_cast<int64_t>(WidthB.getValue());
+      if (OffA + SizeA <= OffB || OffB + SizeB <= OffA)
+        return true;
+    } else if (BaseOpsA[0]->isFI() && BaseOpsB[0]->isFI() &&
+               BaseOpsA[0]->getIndex() != BaseOpsB[0]->getIndex()) {
+      return true;
+    }
+  }
+
+  // 2. Check MachineMemOperands pointing to distinct FixedStack slots.
+  if (MIa.hasOneMemOperand() && MIb.hasOneMemOperand()) {
+    const MachineMemOperand *MMOa = *MIa.memoperands_begin();
+    const MachineMemOperand *MMOb = *MIb.memoperands_begin();
+    const auto *PSVa =
+        dyn_cast_or_null<FixedStackPseudoSourceValue>(MMOa->getPseudoValue());
+    const auto *PSVb =
+        dyn_cast_or_null<FixedStackPseudoSourceValue>(MMOb->getPseudoValue());
+    if (PSVa && PSVb) {
+      if (PSVa->getFrameIndex() != PSVb->getFrameIndex())
+        return true;
+      if (MMOa->getSize().hasValue() && MMOb->getSize().hasValue()) {
+        int64_t A0 = MMOa->getOffset();
+        int64_t B0 = MMOb->getOffset();
+        int64_t A1 = A0 + static_cast<int64_t>(MMOa->getSize().getValue());
+        int64_t B1 = B0 + static_cast<int64_t>(MMOb->getSize().getValue());
+        if (A1 <= B0 || B1 <= A0)
+          return true;
+      }
+    }
+  }
+
+  // 3. Post-RA same-MBB physical base+ADDS offset comparison: if both address
+  // registers derive from the same unmodified physical base register with
+  // non-overlapping byte ranges, they are trivially disjoint.
+  if (MIa.getParent() && MIa.getParent() == MIb.getParent() &&
+      WidthA.hasValue() && WidthB.hasValue() && BaseOpsA.size() == 1 &&
+      BaseOpsB.size() == 1 && BaseOpsA[0]->isReg() && BaseOpsB[0]->isReg() &&
+      BaseOpsA[0]->getReg().isPhysical() &&
+      BaseOpsB[0]->getReg().isPhysical()) {
+    Register PhysA = BaseOpsA[0]->getReg();
+    Register PhysB = BaseOpsB[0]->getReg();
+    if (PhysA != PhysB) {
+      Register TracedBaseA, TracedBaseB;
+      int64_t TracedOffA = 0, TracedOffB = 0;
+      const MachineInstr *DefA = nullptr, *DefB = nullptr;
+      bool HasA = tracePhysBaseOffsetInMBB(MIa, PhysA, RI, TracedBaseA,
+                                           TracedOffA, DefA);
+      bool HasB = tracePhysBaseOffsetInMBB(MIb, PhysB, RI, TracedBaseB,
+                                           TracedOffB, DefB);
+      if ((HasA || HasB) && TracedBaseA == TracedBaseB) {
+        // Verify TracedBaseA is not modified anywhere between the two
+        // instructions (in either program order).
+        const MachineBasicBlock &MBB = *MIa.getParent();
+        const MachineInstr *First = nullptr;
+        const MachineInstr *Second = nullptr;
+        for (const MachineInstr &Cur : MBB) {
+          if (&Cur == &MIa) {
+            First = &MIa;
+            Second = &MIb;
+            break;
+          }
+          if (&Cur == &MIb) {
+            First = &MIb;
+            Second = &MIa;
+            break;
+          }
+        }
+        if (First && Second) {
+          bool BaseClean = true;
+          for (auto It = First->getIterator(), End = Second->getIterator();
+               It != End; ++It) {
+            if (It->modifiesRegister(TracedBaseA, &RI)) {
+              BaseClean = false;
+              break;
+            }
+          }
+          if (BaseClean) {
+            int64_t SizeA = static_cast<int64_t>(WidthA.getValue());
+            int64_t SizeB = static_cast<int64_t>(WidthB.getValue());
+            if (TracedOffA + SizeA <= TracedOffB ||
+                TracedOffB + SizeB <= TracedOffA)
+              return true;
+          }
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+bool IA64InstrInfo::shouldClusterMemOps(
+    ArrayRef<const MachineOperand *> BaseOps1, int64_t Offset1,
+    bool OffsetIsScalable1, ArrayRef<const MachineOperand *> BaseOps2,
+    int64_t Offset2, bool OffsetIsScalable2, unsigned ClusterSize,
+    unsigned NumBytes) const {
+  if (OffsetIsScalable1 || OffsetIsScalable2)
+    return false;
+  if (BaseOps1.size() != 1 || BaseOps2.size() != 1 ||
+      !BaseOps1[0]->isIdenticalTo(*BaseOps2[0]))
+    return false;
+  // Cluster up to 4 independent loads within a 64-byte cache line on Itanium
+  // 2/9100/9300 (2 load ports x 2 cycles) and up to 3 on Poulson (2 unified
+  // M ports, Doc 327132-001 §C.2).
+  unsigned MaxCluster = Subtarget.isPoulson() ? 3U : 4U;
+  if (ClusterSize > MaxCluster || NumBytes > 64)
+    return false;
+  return std::abs(Offset2 - Offset1) < 64;
 }
 
 std::unique_ptr<TargetInstrInfo::PipelinerLoopInfo>

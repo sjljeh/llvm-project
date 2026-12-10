@@ -18,6 +18,7 @@
 #include "IA64TargetObjectFile.h"
 #include "IA64TargetTransformInfo.h"
 #include "TargetInfo/IA64TargetInfo.h"
+#include "llvm/CodeGen/MachineScheduler.h"
 #include "llvm/CodeGen/Passes.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
 #include "llvm/IR/Function.h"
@@ -46,6 +47,7 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeIA64Target() {
   PassRegistry &PR = *PassRegistry::getPassRegistry();
   initializeIA64AsmPrinterPass(PR);
   initializeIA64DAGToDAGISelLegacyPass(PR);
+  initializeIA64ParallelComparesLegacyPass(PR);
   initializeIA64ExpandPreSchedPseudoLegacyPass(PR);
   initializeIA64PrepareIfCvtLegacyPass(PR);
   initializeIA64CleanupIfCvtPredsLegacyPass(PR);
@@ -142,8 +144,10 @@ public:
   }
 
   bool addILPOpts() override {
-    if (getOptLevel() != CodeGenOptLevel::None)
+    if (getOptLevel() != CodeGenOptLevel::None) {
+      addPass(createIA64ParallelComparesPass());
       addPass(&MachineCombinerID);
+    }
     return true;
   }
 
@@ -176,6 +180,86 @@ TargetPassConfig *IA64TargetMachine::createPassConfig(PassManagerBase &PM) {
 TargetTransformInfo
 IA64TargetMachine::getTargetTransformInfo(const Function &F) const {
   return TargetTransformInfo(std::make_unique<IA64TTIImpl>(this, F));
+}
+
+static bool isUnsafeForIA64AntiDepBreak(const MachineFunction &MF) {
+  if (MF.hasEHFunclets() || MF.empty() ||
+      MF.getFunction().hasFnAttribute(Attribute::Naked))
+    return true;
+  const IA64MachineFunctionInfo *IA64MFI =
+      MF.getInfo<IA64MachineFunctionInfo>();
+  unsigned NumIns = std::min(IA64MFI->getNumIns(), 8U);
+  for (const auto &LI : MF.front().liveins()) {
+    if (LI.PhysReg >= IA64::R32 && LI.PhysReg <= IA64::R39)
+      NumIns = std::max(NumIns, static_cast<unsigned>(LI.PhysReg - IA64::R32) + 1);
+  }
+  bool EntryHasFrameSetup = false;
+  bool NonEntryHasFrameSetup = false;
+  bool HasExistingAllocNeed =
+      IA64MFI->getHasCalls() || IA64MFI->getForceAlloc() ||
+      IA64MFI->getNeedsUnatSave() || IA64MFI->getNeedsPriUnatSave() ||
+      IA64MFI->getNeedsPrSave() || IA64MFI->getNumOuts() > 0;
+  for (const MachineBasicBlock &MBB : MF) {
+    for (const MachineInstr &MI : MBB) {
+      unsigned Opc = MI.getOpcode();
+      if (Opc == IA64::PSEUDO_GETREG || Opc == IA64::PSEUDO_SETREG)
+        return true;
+      if (MI.isCall() && Opc != IA64::PSEUDO_CHKSTK &&
+          Opc != IA64::PSEUDO_CHKSTK_REG && Opc != IA64::PSEUDO_TAIL_CALL)
+        HasExistingAllocNeed = true;
+      if (MI.getFlag(MachineInstr::FrameSetup)) {
+        if (&MBB == &MF.front())
+          EntryHasFrameSetup = true;
+        else
+          NonEntryHasFrameSetup = true;
+      }
+      if (!HasExistingAllocNeed) {
+        for (const MachineOperand &MO : MI.operands()) {
+          if (!MO.isReg() || !MO.getReg().isPhysical())
+            continue;
+          MCRegister Reg = MO.getReg().asMCReg();
+          if ((Reg >= IA64::R32 + NumIns && Reg <= IA64::R112) ||
+              (Reg >= IA64::OUT0 && Reg <= IA64::OUT7)) {
+            HasExistingAllocNeed = true;
+            break;
+          }
+        }
+      }
+    }
+  }
+  // Avoid breaking anti-deps in shrink-wrapped functions (where renaming a
+  // pre-prologue scratch GR into a stacked local would violate pre-alloc
+  // rules) and in zero-alloc scratch-only leaf functions (where
+  // AggressiveAntiDepBreaker's reverse GR walk would pick R112 first and
+  // force an unnecessary `alloc`).
+  if (!EntryHasFrameSetup && NonEntryHasFrameSetup)
+    return true;
+  return !HasExistingAllocNeed && !EntryHasFrameSetup;
+}
+
+ScheduleDAGInstrs *
+IA64TargetMachine::createMachineScheduler(MachineSchedContext *C) const {
+  ScheduleDAGMILive *DAG = createSchedLive(C);
+  DAG->addMutation(createLoadClusterDAGMutation(DAG->TII));
+  DAG->addMutation(IA64Subtarget::createMacroFusionDAGMutation());
+  return DAG;
+}
+
+ScheduleDAGInstrs *
+IA64TargetMachine::createPostMachineScheduler(MachineSchedContext *C) const {
+  const IA64Subtarget &ST = C->MF->getSubtarget<IA64Subtarget>();
+  TargetSubtargetInfo::AntiDepBreakMode AntiDepMode = getPostRABreakAntiDeps();
+  if (AntiDepMode == TargetSubtargetInfo::ANTIDEP_NONE &&
+      C->MF->getRegInfo().tracksLiveness() &&
+      !isUnsafeForIA64AntiDepBreak(*C->MF)) {
+    AntiDepMode = ST.getAntiDepBreakMode();
+  }
+  ScheduleDAGMI *DAG = new ScheduleDAGMI(
+      C, std::make_unique<PostGenericScheduler>(C), /*RemoveKillFlags=*/true,
+      AntiDepMode);
+  DAG->addMutation(IA64Subtarget::createMacroFusionDAGMutation());
+  DAG->addMutation(IA64Subtarget::createMemoryHazardDAGMutation());
+  return DAG;
 }
 
 MachineFunctionInfo *IA64TargetMachine::createMachineFunctionInfo(
