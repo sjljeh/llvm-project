@@ -79,8 +79,10 @@ void visualstudio::Linker::ConstructJob(Compilation &C, const JobAction &JA,
   else if (TC.getTriple().isWindowsArm64EC())
     CmdArgs.push_back("-machine:arm64ec");
   else if (TC.getTriple().isAlpha())
-    CmdArgs.push_back(Args.hasArg(options::OPT_mtaso) ? "-machine:alpha"
-                                                       : "-machine:alpha64");
+    CmdArgs.push_back(
+        Args.hasFlag(options::OPT_mtaso, options::OPT_mno_taso, false)
+            ? "-machine:alpha"
+            : "-machine:alpha64");
 
   if (const Arg *A = Args.getLastArg(options::OPT_fveclib)) {
     StringRef V = A->getValue();

@@ -5758,7 +5758,31 @@ def msim : Flag<["-"], "msim">, Group<m_Group>;
 def mfix_and_continue : Flag<["-"], "mfix-and-continue">, Group<clang_ignored_m_Group>;
 def mieee_fp : Flag<["-"], "mieee-fp">, Group<clang_ignored_m_Group>;
 def mtaso : Flag<["-"], "mtaso">, Group<m_Group>,
+  Visibility<[ClangOption, CLOption]>,
   HelpText<"Constrain Alpha code to the low address space">;
+def mno_taso : Flag<["-"], "mno-taso">, Group<m_Group>,
+  Visibility<[ClangOption, CLOption]>,
+  HelpText<"Disable 32-bit TASO address space on Alpha">;
+def mbwx : Flag<["-"], "mbwx">, Group<m_Group>,
+  HelpText<"Enable Alpha BWX (byte/word) extension">;
+def mno_bwx : Flag<["-"], "mno-bwx">, Group<m_Group>,
+  HelpText<"Disable Alpha BWX (byte/word) extension">;
+def mfix : Flag<["-"], "mfix">, Group<m_Group>,
+  HelpText<"Enable Alpha FIX (floating-point/square-root) extension">;
+def mno_fix : Flag<["-"], "mno-fix">, Group<m_Group>,
+  HelpText<"Disable Alpha FIX (floating-point/square-root) extension">;
+def mcix : Flag<["-"], "mcix">, Group<m_Group>,
+  HelpText<"Enable Alpha CIX (count) extension">;
+def mno_cix : Flag<["-"], "mno-cix">, Group<m_Group>,
+  HelpText<"Disable Alpha CIX (count) extension">;
+def mmax : Flag<["-"], "mmax">, Group<m_Group>,
+  HelpText<"Enable Alpha MAX/MVI (motion video) extension">;
+def mno_max : Flag<["-"], "mno-max">, Group<m_Group>,
+  HelpText<"Disable Alpha MAX/MVI (motion video) extension">;
+def mmvi : Flag<["-"], "mmvi">, Group<m_Group>, Alias<mmax>,
+  HelpText<"Enable Alpha MVI (motion video) extension">;
+def mno_mvi : Flag<["-"], "mno-mvi">, Group<m_Group>, Alias<mno_max>,
+  HelpText<"Disable Alpha MVI (motion video) extension">;
 def minline_all_stringops : Flag<["-"], "minline-all-stringops">, Group<clang_ignored_m_Group>;
 def mno_inline_all_stringops : Flag<["-"], "mno-inline-all-stringops">, Group<clang_ignored_m_Group>;
 } // let Flags = [TargetSpecific]
@@ -5766,6 +5790,16 @@ def malign_double : Flag<["-"], "malign-double">, Group<m_Group>,
   Visibility<[ClangOption, CC1Option]>,
   HelpText<"Align doubles to two words in structs (x86 only)">,
   MarshallingInfoFlag<LangOpts<"AlignDouble">>;
+def taso : Flag<["-"], "taso">, Group<Link_Group>,
+  HelpText<"Constrain Alpha ELF executable layout to 31-bit TASO address space">;
+def xtaso : Flag<["-"], "xtaso">,
+  Visibility<[ClangOption, CC1Option]>,
+  HelpText<"Enable #pragma pointer_size and TASO ELF linking on Alpha">,
+  MarshallingInfoFlag<LangOpts<"AlphaXTaso">>;
+def xtaso_short : Flag<["-"], "xtaso_short">,
+  Visibility<[ClangOption, CC1Option]>,
+  HelpText<"Enable 32-bit default pointers with #pragma pointer_size and TASO ELF linking on Alpha">,
+  MarshallingInfoFlag<LangOpts<"AlphaXTasoShort">>;
 let Flags = [TargetSpecific] in {
 def mfloat_abi_EQ : Joined<["-"], "mfloat-abi=">, Group<m_Group>, Values<"soft,softfp,hard">;
 def mfpmath_EQ : Joined<["-"], "mfpmath=">, Group<m_Group>;
@@ -9735,6 +9769,10 @@ def _SLASH_Qvec : CLFlag<"Qvec">,
   HelpText<"Enable the loop vectorization passes">, Alias<fvectorize>;
 def _SLASH_Qvec_ : CLFlag<"Qvec-">,
   HelpText<"Disable the loop vectorization passes">, Alias<fno_vectorize>;
+def _SLASH_Ap32 : CLFlag<"Ap32">, Alias<mtaso>,
+  HelpText<"Target 32-bit Alpha pointers (TASO)">;
+def _SLASH_Ap64 : CLFlag<"Ap64">, Alias<mno_taso>,
+  HelpText<"Target 64-bit Alpha pointers (default)">;
 def _SLASH_QA : CLCompileJoined<"QA">,
   HelpText<"Alpha-specific CPU options">;
 def _SLASH_QM : CLCompileJoined<"QM">,

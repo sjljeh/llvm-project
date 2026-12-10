@@ -343,6 +343,11 @@ void tools::gnutools::Linker::ConstructJob(Compilation &C, const JobAction &JA,
       CmdArgs.push_back("--no-relax");
   }
 
+  if (Triple.isAlpha() &&
+      Args.hasArg(options::OPT_taso, options::OPT_xtaso,
+                  options::OPT_xtaso_short))
+    CmdArgs.push_back("--taso");
+
   const bool IsShared = Args.hasArg(options::OPT_shared);
   if (IsShared)
     CmdArgs.push_back("-shared");

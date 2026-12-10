@@ -4941,6 +4941,28 @@ static TypeSourceInfo *GetFullTypeForDeclarator(TypeProcessingState &state,
       }
 
       T = S.BuildPointerType(T, DeclType.Loc, Name);
+      if (!T.isNull() && T->isPointerType() &&
+          S.getCurrentPointerSize() != Sema::PointerSizeKind::Default &&
+          !DeclType.getAttrs().hasAttribute(ParsedAttr::AT_Ptr32) &&
+          !DeclType.getAttrs().hasAttribute(ParsedAttr::AT_Ptr64)) {
+        QualType Pointee = T->getPointeeType();
+        if (!Pointee.hasAddressSpace()) {
+          uint64_t DefaultPtrWidth =
+              Context.getTargetInfo().getPointerWidth(LangAS::Default);
+          LangAS ASIdx = LangAS::Default;
+          if (S.getCurrentPointerSize() == Sema::PointerSizeKind::Ptr32 &&
+              DefaultPtrWidth == 64)
+            ASIdx = LangAS::ptr32_sptr;
+          else if (S.getCurrentPointerSize() == Sema::PointerSizeKind::Ptr64 &&
+                   DefaultPtrWidth == 32)
+            ASIdx = LangAS::ptr64;
+          if (ASIdx != LangAS::Default) {
+            Pointee = Context.getAddrSpaceQualType(Pointee, ASIdx);
+            T = Context.getQualifiedType(Context.getPointerType(Pointee),
+                                         T.getQualifiers());
+          }
+        }
+      }
       if (DeclType.Ptr.TypeQuals)
         T = S.BuildQualifiedType(T, DeclType.Loc, DeclType.Ptr.TypeQuals);
       if (DeclType.Ptr.OverflowBehaviorLoc.isValid()) {
@@ -7529,6 +7551,15 @@ static bool handleMSPointerTypeQualifierAttr(TypeProcessingState &State,
   if (ASIdx != LangAS::Default)
     Pointee = S.Context.getAddrSpaceQualType(
         S.Context.removeAddrSpaceQualType(Pointee), ASIdx);
+  else if ((PtrWidth == 64 && Attrs[attr::Ptr64]) ||
+           (PtrWidth == 32 && Attrs[attr::Ptr32])) {
+    // Explicit __ptr64 on a 64-bit target (or __ptr32 on a 32-bit target)
+    // overrides a pointer-size address space applied by #pragma pointer_size.
+    LangAS ExistingAS = Pointee.getAddressSpace();
+    if (ExistingAS == LangAS::ptr32_sptr || ExistingAS == LangAS::ptr32_uptr ||
+        ExistingAS == LangAS::ptr64)
+      Pointee = S.Context.removeAddrSpaceQualType(Pointee);
+  }
 
   QualType Equivalent = S.Context.getQualifiedType(
       S.Context.getPointerType(Pointee), Type.getQualifiers());

@@ -1881,6 +1881,21 @@ public:
 
   bool MSStructPragmaOn; // True when \#pragma ms_struct on
 
+  /// Active pointer size controlled by \#pragma pointer_size / -xtaso_short.
+  enum class PointerSizeKind { Default, Ptr32, Ptr64 };
+  enum class PointerSizeAction { Set32, Set64, Save, Restore };
+
+  std::optional<PointerSizeKind> CurrentPointerSize;
+  SmallVector<PointerSizeKind, 8> PointerSizeStack;
+
+  PointerSizeKind getCurrentPointerSize() const {
+    if (CurrentPointerSize)
+      return *CurrentPointerSize;
+    if (LangOpts.AlphaXTasoShort)
+      return PointerSizeKind::Ptr32;
+    return PointerSizeKind::Default;
+  }
+
   /// Source location for newly created implicit MSInheritanceAttrs
   SourceLocation ImplicitMSInheritanceAttrLoc;
 
@@ -2282,6 +2297,11 @@ public:
 
   /// ActOnPragmaMSStruct - Called on well formed \#pragma ms_struct [on|off].
   void ActOnPragmaMSStruct(PragmaMSStructKind Kind);
+
+  /// ActOnPragmaPointerSize - Called on well formed
+  /// \#pragma [required_]pointer_size [32|64|short|long|save|restore].
+  void ActOnPragmaPointerSize(SourceLocation Loc, StringRef PragmaName,
+                              PointerSizeAction Action);
 
   /// ActOnPragmaMSComment - Called on well formed
   /// \#pragma comment(kind, "arg").

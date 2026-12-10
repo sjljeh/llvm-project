@@ -3861,6 +3861,21 @@ bool Sema::MergeFunctionDecl(FunctionDecl *New, NamedDecl *&OldD, Scope *S,
   if (Old->isInvalidDecl())
     return true;
 
+  // Windows Alpha headers forward-declare __builtin_va_start with a custom
+  // prototype (e.g. `extern void *__builtin_va_start(va_list, ...)`). Preserve
+  // the compiler builtin signature so calls use builtin typechecking/lowering.
+  if (Old->getBuiltinID() == Builtin::BI__builtin_va_start &&
+      !New->isThisDeclarationADefinition() &&
+      Context.getTargetInfo().getTriple().isAlpha() &&
+      Context.getTargetInfo().getTriple().isWindowsMSVCEnvironment()) {
+    New->setType(Old->getType());
+    if (New->getNumParams() == Old->getNumParams()) {
+      for (unsigned I = 0, E = New->getNumParams(); I != E; ++I)
+        New->getParamDecl(I)->setType(Old->getParamDecl(I)->getType());
+    }
+    return MergeCompatibleFunctionDecls(New, Old, S, MergeTypeWithOld);
+  }
+
   // Disallow redeclaration of some builtins.
   if (!getASTContext().canBuiltinBeRedeclared(Old)) {
     Diag(New->getLocation(), diag::err_builtin_redeclare) << Old->getDeclName();

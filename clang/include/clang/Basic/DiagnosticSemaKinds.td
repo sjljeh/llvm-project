@@ -1249,6 +1249,9 @@ def warn_pragma_pack_pop_identifier_and_alignment : Warning<
   "specifying both a name and alignment to 'pop' is undefined">;
 def warn_pragma_pop_failed : Warning<"#pragma %0(pop, ...) failed: %1">,
   InGroup<IgnoredPragmas>;
+def warn_pragma_pointer_size_restore_empty : Warning<
+  "'#pragma %0 restore' failed: pointer_size stack is empty">,
+  InGroup<IgnoredPragmas>;
 def err_pragma_fc_pp_scope : Error<
   "'#pragma float_control push/pop' can only appear at file or namespace scope "
   "or within a language linkage specification">;

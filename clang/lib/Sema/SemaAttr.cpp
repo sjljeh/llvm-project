@@ -739,6 +739,28 @@ void Sema::ActOnPragmaMSStruct(PragmaMSStructKind Kind) {
   MSStructPragmaOn = (Kind == PMSST_ON);
 }
 
+void Sema::ActOnPragmaPointerSize(SourceLocation Loc, StringRef PragmaName,
+                                  PointerSizeAction Action) {
+  switch (Action) {
+  case PointerSizeAction::Set32:
+    CurrentPointerSize = PointerSizeKind::Ptr32;
+    break;
+  case PointerSizeAction::Set64:
+    CurrentPointerSize = PointerSizeKind::Ptr64;
+    break;
+  case PointerSizeAction::Save:
+    PointerSizeStack.push_back(getCurrentPointerSize());
+    break;
+  case PointerSizeAction::Restore:
+    if (PointerSizeStack.empty()) {
+      Diag(Loc, diag::warn_pragma_pointer_size_restore_empty) << PragmaName;
+      return;
+    }
+    CurrentPointerSize = PointerSizeStack.pop_back_val();
+    break;
+  }
+}
+
 void Sema::ActOnPragmaMSComment(SourceLocation CommentLoc,
                                 PragmaMSCommentKind Kind, StringRef Arg) {
   auto *PCD = PragmaCommentDecl::Create(

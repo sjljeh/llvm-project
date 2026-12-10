@@ -15,6 +15,16 @@
 namespace clang {
 namespace targets {
 
+namespace AlphaAddrSpace {
+enum : unsigned { ptr32_sptr = 270, ptr32_uptr = 271, ptr64 = 272 };
+}
+
+static constexpr LangASMap AlphaAddrSpaceMap = {
+    {LangAS::ptr32_sptr, static_cast<unsigned>(AlphaAddrSpace::ptr32_sptr)},
+    {LangAS::ptr32_uptr, static_cast<unsigned>(AlphaAddrSpace::ptr32_uptr)},
+    {LangAS::ptr64, static_cast<unsigned>(AlphaAddrSpace::ptr64)},
+};
+
 class LLVM_LIBRARY_VISIBILITY AlphaTargetInfo : public TargetInfo {
   static const char *const GCCRegNames[];
   static const TargetInfo::GCCRegAlias GCCRegAliases[];
@@ -36,7 +46,9 @@ public:
     SizeType = UnsignedLong;
     PtrDiffType = IntPtrType = SignedLong;
     IntMaxType = Int64Type = SignedLong;
-    resetDataLayout("e-m:e-p:64:64-i64:64-i128:128-f128:128:128-n64-S128");
+    AddrSpaceMap = &AlphaAddrSpaceMap;
+    MaxAtomicPromoteWidth = MaxAtomicInlineWidth = 64;
+    resetDataLayout();
   }
 
   void getTargetDefines(const LangOptions &Opts,
@@ -49,6 +61,14 @@ public:
   bool isValidCPUName(StringRef Name) const override;
 
   void fillValidCPUList(SmallVectorImpl<StringRef> &Values) const override;
+
+  bool isValidTuneCPUName(StringRef Name) const override {
+    return isValidCPUName(Name);
+  }
+
+  void fillValidTuneCPUList(SmallVectorImpl<StringRef> &Values) const override {
+    fillValidCPUList(Values);
+  }
 
   bool setCPU(StringRef Name) override {
     if (!isValidCPUName(Name))
@@ -68,11 +88,23 @@ public:
   bool hasFeature(StringRef Feature) const override;
 
   BuiltinVaListKind getBuiltinVaListKind() const override {
-    return TargetInfo::VoidPtrBuiltinVaList;
+    return TargetInfo::AlphaABIBuiltinVaList;
   }
 
-  llvm::SmallVector<Builtin::InfosShard> getTargetBuiltins() const override {
-    return {};
+  llvm::SmallVector<Builtin::InfosShard> getTargetBuiltins() const override;
+
+  uint64_t getPointerWidthV(LangAS AS) const override {
+    unsigned TargetAddrSpace = getTargetAddressSpace(AS);
+    if (TargetAddrSpace == AlphaAddrSpace::ptr32_sptr ||
+        TargetAddrSpace == AlphaAddrSpace::ptr32_uptr)
+      return 32;
+    if (TargetAddrSpace == AlphaAddrSpace::ptr64)
+      return 64;
+    return PointerWidth;
+  }
+
+  uint64_t getPointerAlignV(LangAS AddrSpace) const override {
+    return getPointerWidthV(AddrSpace);
   }
 
   bool validateAsmConstraint(const char *&Name,
@@ -93,7 +125,7 @@ public:
     LongDoubleWidth = LongDoubleAlign = 64;
     LongDoubleFormat = &llvm::APFloat::IEEEdouble();
     SuitableAlign = 64;
-    resetDataLayout("e-p:32:32-f64:64-n32:64");
+    resetDataLayout();
   }
 
   // The 32-bit address space (TASO) is a distinct data layout, so report it as
@@ -115,10 +147,6 @@ public:
   WindowsAlphaTargetInfo(const llvm::Triple &Triple, const TargetOptions &Opts)
       : WindowsTargetInfo<Alpha32TargetInfo>(Triple, Opts) {}
 
-  BuiltinVaListKind getBuiltinVaListKind() const override {
-    return TargetInfo::CharPtrBuiltinVaList;
-  }
-
   CallingConvCheckResult
   checkCallingConvention(CallingConv CC) const override {
     switch (CC) {
@@ -130,7 +158,6 @@ public:
       return Alpha32TargetInfo::checkCallingConvention(CC);
     }
   }
-
 };
 
 class LLVM_LIBRARY_VISIBILITY MicrosoftAlphaTargetInfo
@@ -150,7 +177,7 @@ public:
     Builder.defineMacro("__Alpha_AXP");
     Builder.defineMacro("_ALPHA32_");
     Builder.defineMacro("_M_ALPHA");
-    Builder.defineMacro("_M_ALPHA32"); // not defined until VC6?
+    Builder.defineMacro("_M_ALPHA32");
   }
 };
 
@@ -167,11 +194,7 @@ public:
     SizeType = UnsignedLongLong;
     PtrDiffType = IntPtrType = SignedLongLong;
     IntMaxType = Int64Type = SignedLongLong;
-    resetDataLayout("e-p:64:64-f64:64-n32:64");
-  }
-
-  BuiltinVaListKind getBuiltinVaListKind() const override {
-    return TargetInfo::CharPtrBuiltinVaList;
+    resetDataLayout();
   }
 
   CallingConvCheckResult
@@ -211,6 +234,7 @@ public:
 
     Builder.defineMacro("_M_ALPHA");
     Builder.defineMacro("_M_ALPHA64");
+    Builder.defineMacro("_M_AXP64");
   }
 };
 

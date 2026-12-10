@@ -72,6 +72,16 @@ struct PragmaMSStructHandler : public PragmaHandler {
                     Token &FirstToken) override;
 };
 
+struct PragmaPointerSizeHandler : public PragmaHandler {
+  explicit PragmaPointerSizeHandler(Sema &S, StringRef Name)
+      : PragmaHandler(Name), Actions(S) {}
+  void HandlePragma(Preprocessor &PP, PragmaIntroducer Introducer,
+                    Token &FirstToken) override;
+
+private:
+  Sema &Actions;
+};
+
 struct PragmaUnusedHandler : public PragmaHandler {
   PragmaUnusedHandler() : PragmaHandler("unused") {}
   void HandlePragma(Preprocessor &PP, PragmaIntroducer Introducer,
@@ -489,6 +499,20 @@ void Parser::initializePragmaHandlers() {
   MSStructHandler = std::make_unique<PragmaMSStructHandler>();
   PP.AddPragmaHandler(MSStructHandler.get());
 
+  {
+    const llvm::Triple &TT = getTargetInfo().getTriple();
+    if (getLangOpts().AlphaXTaso || getLangOpts().AlphaXTasoShort ||
+        (getLangOpts().MicrosoftExt &&
+         (TT.isAlpha() || TT.isX86() || TT.isAArch64()))) {
+      PointerSizeHandler =
+          std::make_unique<PragmaPointerSizeHandler>(Actions, "pointer_size");
+      PP.AddPragmaHandler(PointerSizeHandler.get());
+      RequiredPointerSizeHandler = std::make_unique<PragmaPointerSizeHandler>(
+          Actions, "required_pointer_size");
+      PP.AddPragmaHandler(RequiredPointerSizeHandler.get());
+    }
+  }
+
   UnusedHandler = std::make_unique<PragmaUnusedHandler>();
   PP.AddPragmaHandler(UnusedHandler.get());
 
@@ -781,6 +805,15 @@ void Parser::resetPragmaHandlers() {
   if (getTargetInfo().getTriple().isRISCV()) {
     PP.RemovePragmaHandler("clang", RISCVPragmaHandler.get());
     RISCVPragmaHandler.reset();
+  }
+
+  if (PointerSizeHandler) {
+    PP.RemovePragmaHandler(PointerSizeHandler.get());
+    PointerSizeHandler.reset();
+  }
+  if (RequiredPointerSizeHandler) {
+    PP.RemovePragmaHandler(RequiredPointerSizeHandler.get());
+    RequiredPointerSizeHandler.reset();
   }
 }
 
@@ -2462,6 +2495,53 @@ void PragmaMSStructHandler::HandlePragma(Preprocessor &PP,
       reinterpret_cast<void *>(static_cast<uintptr_t>(Kind)));
   PP.EnterTokenStream(Toks, /*DisableMacroExpansion=*/true,
                       /*IsReinject=*/false);
+}
+
+// #pragma pointer_size 32|64|short|long|save|restore
+// #pragma required_pointer_size 32|64|short|long|save|restore
+void PragmaPointerSizeHandler::HandlePragma(Preprocessor &PP,
+                                            PragmaIntroducer Introducer,
+                                            Token &FirstToken) {
+  Token Tok;
+  PP.Lex(Tok);
+
+  std::optional<Sema::PointerSizeAction> Action;
+  if (Tok.is(tok::numeric_constant)) {
+    SmallString<16> SpellingBuf;
+    StringRef Spelling = PP.getSpelling(Tok, SpellingBuf);
+    if (Spelling == "32")
+      Action = Sema::PointerSizeAction::Set32;
+    else if (Spelling == "64")
+      Action = Sema::PointerSizeAction::Set64;
+  } else if (Tok.is(tok::kw_short)) {
+    Action = Sema::PointerSizeAction::Set32;
+  } else if (Tok.is(tok::kw_long)) {
+    Action = Sema::PointerSizeAction::Set64;
+  } else if (Tok.is(tok::identifier)) {
+    StringRef Name = Tok.getIdentifierInfo()->getName();
+    if (Name == "__short")
+      Action = Sema::PointerSizeAction::Set32;
+    else if (Name == "__long")
+      Action = Sema::PointerSizeAction::Set64;
+    else if (Name == "save" || Name == "__save")
+      Action = Sema::PointerSizeAction::Save;
+    else if (Name == "restore" || Name == "__restore")
+      Action = Sema::PointerSizeAction::Restore;
+  }
+
+  if (!Action) {
+    PP.Diag(Tok.getLocation(), diag::warn_pragma_pointer_size) << getName();
+    return;
+  }
+
+  PP.Lex(Tok);
+  if (Tok.isNot(tok::eod)) {
+    PP.Diag(Tok.getLocation(), diag::warn_pragma_extra_tokens_at_eol)
+        << getName();
+    return;
+  }
+
+  Actions.ActOnPragmaPointerSize(FirstToken.getLocation(), getName(), *Action);
 }
 
 // #pragma clang section bss="abc" data="" rodata="def" text="" relro=""

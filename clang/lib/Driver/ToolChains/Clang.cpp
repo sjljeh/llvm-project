@@ -1626,9 +1626,37 @@ void Clang::RenderTargetOptions(const llvm::Triple &EffectiveTriple,
     break;
 
   case llvm::Triple::alpha:
-    if (EffectiveTriple.isOSWindows() && Args.hasArg(options::OPT_mtaso)) {
+    if (EffectiveTriple.isOSWindows() &&
+        Args.hasFlag(options::OPT_mtaso, options::OPT_mno_taso, false)) {
       CmdArgs.push_back("-target-abi");
       CmdArgs.push_back("taso");
+    }
+    if (const Arg *A =
+            Args.getLastArg(options::OPT_xtaso, options::OPT_xtaso_short)) {
+      CmdArgs.push_back(A->getOption().matches(options::OPT_xtaso_short)
+                            ? "-xtaso_short"
+                            : "-xtaso");
+    }
+    if (const Arg *A = Args.getLastArg(options::OPT_mtune_EQ)) {
+      StringRef Val = A->getValue();
+      StringRef Canon =
+          llvm::StringSwitch<StringRef>(Val.lower())
+              .Case("generic", "generic")
+              .Cases({"ev4", "21064", "21066", "21068"}, "ev4")
+              .Cases({"ev45", "21064a", "21066a", "21068a"}, "ev45")
+              .Cases({"ev5", "21164"}, "ev5")
+              .Cases({"ev56", "21164a"}, "ev56")
+              .Cases({"pca56", "21164pc", "pca57"}, "pca56")
+              .Cases({"ev6", "21264"}, "ev6")
+              .Cases({"ev67", "21264a"}, "ev67")
+              .Cases({"ev68", "21264b", "21264c", "21264d", "ev68a", "ev68al",
+                      "ev68cb", "ev68dc"},
+                     "ev68")
+              .Cases({"ev7", "21364", "ev79"}, "ev7")
+              .Cases({"ev8", "21464"}, "ev8")
+              .Default("");
+      CmdArgs.push_back("-tune-cpu");
+      CmdArgs.push_back(Args.MakeArgString(Canon.empty() ? Val : Canon));
     }
     break;
 
@@ -9095,9 +9123,13 @@ void Clang::AddClangCLArgs(const ArgList &Args, types::ID InputType,
     CmdArgs.push_back("-fno-rtti-data");
 
   // This controls whether or not we emit stack-protector instrumentation.
-  // In MSVC, Buffer Security Check (/GS) is on by default.
+  // In MSVC, Buffer Security Check (/GS) is on by default starting with
+  // MSVC 13.0 (VS .NET 2002); legacy VC4/VC5/VC6 CRTs (< 13.0) predate /GS
+  // and do not provide __security_cookie / __security_check_cookie.
+  VersionTuple MSVT = getToolChain().computeMSVCVersion(nullptr, Args);
+  bool DefaultGS = MSVT.empty() || MSVT.getMajor() >= 13;
   if (!isNVPTX && Args.hasFlag(options::OPT__SLASH_GS, options::OPT__SLASH_GS_,
-                               /*Default=*/true)) {
+                               /*Default=*/DefaultGS)) {
     CmdArgs.push_back("-stack-protector");
     CmdArgs.push_back(Args.MakeArgString(Twine(LangOptions::SSPStrong)));
   }
@@ -9720,7 +9752,7 @@ void ClangAs::ConstructJob(Compilation &C, const JobAction &JA,
 
   case llvm::Triple::alpha:
     if (getToolChain().getTriple().isOSWindows() &&
-        Args.hasArg(options::OPT_mtaso)) {
+        Args.hasFlag(options::OPT_mtaso, options::OPT_mno_taso, false)) {
       CmdArgs.push_back("-target-abi");
       CmdArgs.push_back("taso");
     }
