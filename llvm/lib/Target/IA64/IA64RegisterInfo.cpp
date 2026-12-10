@@ -144,10 +144,10 @@ BitVector IA64RegisterInfo::getReservedRegs(const MachineFunction &MF) const {
   if (TFI->hasFP(MF))
     Reserved.set(IA64::R7);
 
-  // Reserve r114..r127 (up to 6 special RSE save locals [ar.pfs, b0, gp, sp,
-  // ar.unat, pr] + 8 call output slots so sof <= 82 + 6 + 8 = 96 is
+  // Reserve r113..r127 (up to 7 special RSE save locals [ar.pfs, b0, gp, sp,
+  // ar.unat, priunat, pr] + 8 call output slots so sof <= 81 + 7 + 8 = 96 is
   // guaranteed) and virtual OUT0..OUT7.
-  for (unsigned Reg = IA64::R114; Reg <= IA64::R127; ++Reg)
+  for (unsigned Reg = IA64::R113; Reg <= IA64::R127; ++Reg)
     Reserved.set(Reg);
   for (unsigned Reg = IA64::OUT0; Reg <= IA64::OUT7; ++Reg)
     Reserved.set(Reg);

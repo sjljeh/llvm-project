@@ -102,6 +102,9 @@ enum NodeType : unsigned {
   /// NaT-safe 8-byte spill store (`st8.spill [ptr] = val`):
   /// (chain, ptr, val) -> chain.
   ST8_SPILL,
+
+  /// Single-cycle 128-bit shift-right-pair (`shrp dst = hi, lo, count6`).
+  SHRP,
 };
 
 } // end namespace IA64ISD
@@ -188,6 +191,14 @@ public:
   SDValue PerformDAGCombine(SDNode *N, DAGCombinerInfo &DCI) const override;
 
   ConstraintType getConstraintType(StringRef Constraint) const override;
+  InlineAsm::ConstraintCode
+  getInlineAsmMemConstraint(StringRef ConstraintCode) const override;
+  ConstraintWeight
+  getSingleConstraintMatchWeight(AsmOperandInfo &Info,
+                                 const char *Constraint) const override;
+  void LowerAsmOperandForConstraint(SDValue Op, StringRef Constraint,
+                                    std::vector<SDValue> &Ops,
+                                    SelectionDAG &DAG) const override;
   std::pair<unsigned, const TargetRegisterClass *>
   getRegForInlineAsmConstraint(const TargetRegisterInfo *TRI,
                                StringRef Constraint, MVT VT) const override;

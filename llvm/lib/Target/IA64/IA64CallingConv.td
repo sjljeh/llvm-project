@@ -87,7 +87,7 @@ def CSR_IA64 : CalleeSavedRegs<
 
 // Call-preserved mask for normal IA-64 calls: includes static callee-saved
 // registers (including preserved predicates p1..p5, p16..p63) PLUS stacked
-// locals R32..R119 (R32..R113 allocatable locals + up to 6 Save*Reg slots,
+// locals R32..R119 (R32..R112 allocatable locals + up to 7 Save*Reg slots,
 // automatically preserved by hardware RSE across br.call/brl.call) AND
 // ABI-preserved system/application registers (sp, tp, ar.unat, ar.fpsr, ar.lc).
 def CSR_IA64_CallPreserved : CalleeSavedRegs<

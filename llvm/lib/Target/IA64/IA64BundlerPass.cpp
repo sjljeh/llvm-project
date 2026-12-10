@@ -748,8 +748,12 @@ int scoreCandidate(const BundleMatch &M, ArrayRef<PendingInst> Slice,
     Score -= 600;
   if (TemplateBSlots > 0 && !M.EndsGroup)
     Score -= 500; // Implicit stop after B-bundle causes split-issue.
+  // Strongly penalize templates that inject a synthetic `nop.f 0` slot into
+  // bundles containing no real F-unit instructions so MMI/MII/MMB/MIB are
+  // strictly preferred over MMF/MFI/MFB for integer-only bundles (even under
+  // I-port saturation, avoiding Itanium 2's F-unit NOP dispersal/stall anomaly).
   if (TemplateFSlots > 0 && RealFCount == 0)
-    Score -= 150;
+    Score -= 2100;
 
   // 3. One-bundle lookahead within the same instruction group: preserve scarce
   // I-ports (on Itanium 2) or M-ports (on Itanium 1) for upcoming instructions.
@@ -1200,6 +1204,69 @@ static bool runIA64BundlerPass(MachineFunction &MF) {
     } else {
       forceStopOnLastBundle(LastBundleHeader, AtGroupStart, Cycle, Changed);
     }
+  }
+
+  // Per Intel SDM Vol. 3 (`br.call`/`brl.call` sets b0 = bundle_ip + 16) and
+  // SCRA §11.4 (unwind lookup requires Begin <= b0 < End), emit a trailing
+  // 16-byte sentinel bundle whenever a procedure or WinEH funclet's final
+  // emitted bundle contains a call instruction.
+  auto bundleContainsCall = [](const MachineBasicBlock &MBB,
+                               const MachineInstr &MI) -> bool {
+    if (MI.isCall())
+      return true;
+    if (!MI.isBundle())
+      return false;
+    for (auto MII = std::next(MI.getIterator()), MIE = MBB.instr_end();
+         MII != MIE && MII->isInsideBundle(); ++MII) {
+      if (MII->isCall())
+        return true;
+    }
+    return false;
+  };
+
+  for (auto RegionBegin = MF.begin(), MFEnd = MF.end(); RegionBegin != MFEnd;) {
+    auto RegionEnd = std::next(RegionBegin);
+    while (RegionEnd != MFEnd && !RegionEnd->isEHFuncletEntry())
+      ++RegionEnd;
+
+    bool LastIsCall = false;
+    bool FoundAny = false;
+    for (auto MBBI = RegionEnd; MBBI != RegionBegin && !FoundAny;) {
+      --MBBI;
+      for (auto MII = MBBI->rbegin(), MIE = MBBI->rend(); MII != MIE; ++MII) {
+        const MachineInstr &MI = *MII;
+        if (MI.isMetaInstruction() || MI.isDebugInstr() ||
+            MI.isCFIInstruction() || MI.isPosition() || MI.isImplicitDef() ||
+            MI.isKill() || MI.isTransient())
+          continue;
+        FoundAny = true;
+        LastIsCall = bundleContainsCall(*MBBI, MI);
+        break;
+      }
+    }
+
+    if (LastIsCall) {
+      MachineBasicBlock &TailMBB = *std::prev(RegionEnd);
+      auto B0 = BuildMI(TailMBB, TailMBB.end(), DebugLoc(),
+                        TII->get(IA64::BREAK_M))
+                    .addImm(0)
+                    .addReg(IA64::P0);
+      BuildMI(TailMBB, TailMBB.end(), DebugLoc(),
+                        TII->get(IA64::NOP_M))
+                    .addImm(0)
+                    .addReg(IA64::P0);
+      auto B2 = BuildMI(TailMBB, TailMBB.end(), DebugLoc(),
+                        TII->get(IA64::NOP_I))
+                    .addImm(0)
+                    .addReg(IA64::P0);
+      finalizeBundle(TailMBB, B0->getIterator(), std::next(B2->getIterator()));
+      MachineBasicBlock::instr_iterator HeaderIt = std::prev(B0->getIterator());
+      assert(HeaderIt->isBundle() && "Expected TargetOpcode::BUNDLE header");
+      HeaderIt->addOperand(MF, MachineOperand::CreateImm(0x09));
+      Changed = true;
+    }
+
+    RegionBegin = RegionEnd;
   }
 
   return Changed;

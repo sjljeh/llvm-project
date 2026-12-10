@@ -372,15 +372,15 @@ IA64TargetLowering::IA64TargetLowering(const TargetMachine &TM,
 
   setOperationAction(ISD::CTPOP, MVT::i64, Legal);
   setOperationAction(ISD::BSWAP, MVT::i64, Legal);
-  setOperationAction(ISD::CTLZ, MVT::i64, Expand);
-  setOperationAction(ISD::CTTZ, MVT::i64, Expand);
-  setOperationAction(ISD::CTLZ_ZERO_POISON, MVT::i64, Expand);
-  setOperationAction(ISD::CTTZ_ZERO_POISON, MVT::i64, Expand);
+  setOperationAction(ISD::CTLZ, MVT::i64, Custom);
+  setOperationAction(ISD::CTTZ, MVT::i64, Legal);
+  setOperationAction(ISD::CTLZ_ZERO_POISON, MVT::i64, Legal);
+  setOperationAction(ISD::CTTZ_ZERO_POISON, MVT::i64, Legal);
   setOperationAction(ISD::BITREVERSE, MVT::i64, Expand);
-  setOperationAction(ISD::ROTL, MVT::i64, Expand);
-  setOperationAction(ISD::ROTR, MVT::i64, Expand);
-  setOperationAction(ISD::FSHL, MVT::i64, Expand);
-  setOperationAction(ISD::FSHR, MVT::i64, Expand);
+  setOperationAction(ISD::ROTL, MVT::i64, Custom);
+  setOperationAction(ISD::ROTR, MVT::i64, Custom);
+  setOperationAction(ISD::FSHL, MVT::i64, Custom);
+  setOperationAction(ISD::FSHR, MVT::i64, Custom);
   setOperationAction(ISD::SHL_PARTS, MVT::i64, Expand);
   setOperationAction(ISD::SRL_PARTS, MVT::i64, Expand);
   setOperationAction(ISD::SRA_PARTS, MVT::i64, Expand);
@@ -445,6 +445,12 @@ IA64TargetLowering::IA64TargetLowering(const TargetMachine &TM,
   setLoadExtAction(ISD::ZEXTLOAD, MVT::i64, MVT::i1, Expand);
   setLoadExtAction(ISD::EXTLOAD, MVT::i64, MVT::i1, Legal);
   setTruncStoreAction(MVT::i64, MVT::i1, Custom);
+  // IA-64 stfs/stfd pack register-format FP values without IEEE rounding;
+  // expand FP truncating stores so LegalizeDAG inserts ISD::FP_ROUND
+  // (fma.s.s0 / fma.d.s0) before stfs/stfd.
+  setTruncStoreAction(MVT::f64, MVT::f32, Expand);
+  setTruncStoreAction(MVT::f80, MVT::f32, Expand);
+  setTruncStoreAction(MVT::f80, MVT::f64, Expand);
 
   // Floating-point operations.
   SmallVector<MVT, 3> FPVTs = {MVT::f32, MVT::f64};
@@ -638,6 +644,8 @@ const char *IA64TargetLowering::getTargetNodeName(unsigned Opcode) const {
     return "IA64ISD::FETCHADD4_REL";
   case IA64ISD::ST8_SPILL:
     return "IA64ISD::ST8_SPILL";
+  case IA64ISD::SHRP:
+    return "IA64ISD::SHRP";
   }
   return nullptr;
 }
@@ -792,16 +800,206 @@ IA64TargetLowering::getConstraintType(StringRef Constraint) const {
   if (Constraint.size() == 1) {
     switch (Constraint[0]) {
     case 'r':
+    case 'a':
     case 'f':
+    case 'x':
     case 'b':
     case 'c':
-    case 'p':
+    case 'd':
+    case 'e':
       return C_RegisterClass;
+    case 'I':
+    case 'J':
+    case 'K':
+    case 'L':
+    case 'M':
+    case 'N':
+    case 'O':
+    case 'P':
+    case 'R':
+      return C_Immediate;
+    case 'G':
+    case 'H':
+      // Floating-point immediate constants (+0.0 / +1.0) must use C_Other so
+      // SelectionDAGBuilder does not require an integer ConstantSDNode.
+      return C_Other;
+    case 'Q':
+    case 'S':
+      return C_Memory;
     default:
       break;
     }
   }
   return TargetLowering::getConstraintType(Constraint);
+}
+
+InlineAsm::ConstraintCode
+IA64TargetLowering::getInlineAsmMemConstraint(StringRef ConstraintCode) const {
+  if (ConstraintCode.size() == 1) {
+    switch (ConstraintCode[0]) {
+    case 'Q':
+      return InlineAsm::ConstraintCode::Q;
+    case 'S':
+      return InlineAsm::ConstraintCode::S;
+    default:
+      break;
+    }
+  }
+  return TargetLowering::getInlineAsmMemConstraint(ConstraintCode);
+}
+
+static bool matchesIA64IntConstraint(char C, int64_t Val) {
+  switch (C) {
+  case 'I':
+    return isInt<14>(Val);
+  case 'J':
+    return isInt<22>(Val);
+  case 'K':
+    return isInt<8>(Val);
+  case 'L':
+    return Val >= -127 && Val <= 128;
+  case 'M':
+    return Val >= 0 && Val <= 63;
+  case 'N':
+    return isInt<9>(Val);
+  case 'O':
+    return Val == 0;
+  case 'P':
+    return Val == 0 || Val == -1;
+  case 'R':
+    return Val >= 1 && Val <= 4;
+  default:
+    return false;
+  }
+}
+
+TargetLowering::ConstraintWeight
+IA64TargetLowering::getSingleConstraintMatchWeight(
+    AsmOperandInfo &Info, const char *Constraint) const {
+  Value *CallOperandVal = Info.CallOperandVal;
+  if (!CallOperandVal)
+    return CW_Default;
+
+  if (Constraint[0] != '\0' && Constraint[1] == '\0') {
+    Type *OpTy = CallOperandVal->getType();
+    switch (Constraint[0]) {
+    case 'r':
+      if (OpTy->isIntegerTy() || OpTy->isPointerTy())
+        return CW_Register;
+      return CW_Default;
+    case 'a':
+      // Prefer general 'r' over restricted r0..r3 ('a') when both are offered.
+      if (OpTy->isIntegerTy() || OpTy->isPointerTy())
+        return CW_SpecificReg;
+      return CW_Invalid;
+    case 'f':
+    case 'x':
+      if (OpTy->isFloatingPointTy())
+        return CW_Register;
+      return CW_Default;
+    case 'b':
+      if (OpTy->isIntegerTy() || OpTy->isPointerTy())
+        return CW_SpecificReg;
+      return CW_Invalid;
+    case 'c':
+      if (OpTy->isIntegerTy(1))
+        return CW_Register;
+      if (OpTy->isIntegerTy())
+        return CW_Default;
+      return CW_Invalid;
+    case 'd':
+    case 'e':
+      // Application registers are non-allocatable; prefer any other constraint
+      // (specific ARs must be bound via named constraints such as "{ar.lc}").
+      return CW_Invalid;
+    case 'Q':
+    case 'S':
+      return CW_Memory;
+    case 'I':
+    case 'J':
+    case 'K':
+    case 'L':
+    case 'M':
+    case 'N':
+    case 'O':
+    case 'P':
+    case 'R':
+      if (const auto *CI = dyn_cast<ConstantInt>(CallOperandVal)) {
+        if (CI->getValue().getSignificantBits() <= 64 &&
+            matchesIA64IntConstraint(Constraint[0], CI->getSExtValue()))
+          return CW_Constant;
+      }
+      return CW_Invalid;
+    case 'G':
+      if (const auto *CFP = dyn_cast<ConstantFP>(CallOperandVal)) {
+        if (CFP->getValueAPF().isPosZero())
+          return CW_Constant;
+      }
+      return CW_Invalid;
+    case 'H':
+      if (const auto *CFP = dyn_cast<ConstantFP>(CallOperandVal)) {
+        if (CFP->getValueAPF().isExactlyValue(1.0))
+          return CW_Constant;
+      }
+      return CW_Invalid;
+    default:
+      break;
+    }
+  }
+  return TargetLowering::getSingleConstraintMatchWeight(Info, Constraint);
+}
+
+void IA64TargetLowering::LowerAsmOperandForConstraint(
+    SDValue Op, StringRef Constraint, std::vector<SDValue> &Ops,
+    SelectionDAG &DAG) const {
+  if (Constraint.size() == 1) {
+    SDLoc DL(Op);
+    switch (Constraint[0]) {
+    case 'I':
+    case 'J':
+    case 'K':
+    case 'L':
+    case 'N':
+    case 'O':
+    case 'P':
+      if (const auto *C = dyn_cast<ConstantSDNode>(Op)) {
+        if (C->getAPIntValue().getSignificantBits() <= 64) {
+          int64_t Val = C->getSExtValue();
+          if (matchesIA64IntConstraint(Constraint[0], Val))
+            Ops.push_back(DAG.getSignedTargetConstant(Val, DL, MVT::i64));
+        }
+      }
+      return;
+    case 'M':
+    case 'R':
+      if (const auto *C = dyn_cast<ConstantSDNode>(Op)) {
+        if (C->getAPIntValue().getSignificantBits() <= 64) {
+          int64_t Val = C->getSExtValue();
+          if (matchesIA64IntConstraint(Constraint[0], Val))
+            Ops.push_back(DAG.getTargetConstant(static_cast<uint64_t>(Val), DL,
+                                                MVT::i64));
+        }
+      }
+      return;
+    case 'G':
+      if (const auto *FC = dyn_cast<ConstantFPSDNode>(Op)) {
+        if (FC->getValueAPF().isPosZero())
+          Ops.push_back(DAG.getTargetConstantFP(*FC->getConstantFPValue(), DL,
+                                                Op.getValueType()));
+      }
+      return;
+    case 'H':
+      if (const auto *FC = dyn_cast<ConstantFPSDNode>(Op)) {
+        if (FC->getValueAPF().isExactlyValue(1.0))
+          Ops.push_back(DAG.getTargetConstantFP(*FC->getConstantFPValue(), DL,
+                                                Op.getValueType()));
+      }
+      return;
+    default:
+      break;
+    }
+  }
+  TargetLowering::LowerAsmOperandForConstraint(Op, Constraint, Ops, DAG);
 }
 
 std::pair<unsigned, const TargetRegisterClass *>
@@ -812,13 +1010,22 @@ IA64TargetLowering::getRegForInlineAsmConstraint(const TargetRegisterInfo *TRI,
     switch (Constraint[0]) {
     case 'r':
       return {0U, &IA64::GRRegClass};
+    case 'a':
+      return {0U, &IA64::GR0_3RegClass};
     case 'f':
+    case 'x':
       return {0U, &IA64::FRRegClass};
     case 'b':
       return {0U, &IA64::BRRegClass};
     case 'c':
-    case 'p':
       return {0U, &IA64::PR_NO0RegClass};
+    case 'd':
+    case 'e':
+      // AR_M and AR_I are non-allocatable architectural register files; never
+      // return a non-allocatable class with Reg == 0 (which would assert in
+      // createVirtualRegister). Specific ARs are matched by named constraints
+      // such as "{ar.lc}" or "{ar.ccv}" in the base class.
+      return {0U, nullptr};
     default:
       break;
     }
@@ -990,6 +1197,7 @@ SDValue IA64TargetLowering::LowerFormalArguments(
       // Homing unused argument registers with NaT-safe st8.spill updates
       // ar.unat, which is callee-saved on IA-64.
       IA64MFI->setNeedsUnatSave(true);
+      IA64MFI->setHasVarArgsSpill(true);
 
       SDValue BasePtr = DAG.getFrameIndex(VarArgsFI, MVT::i64);
       for (unsigned Slot = FirstVarArgSlot; Slot < 8; ++Slot) {
@@ -1233,7 +1441,7 @@ SDValue IA64TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
   Ops.push_back(Callee);
 
   // Attach call-preserved register mask so RAGreedy preserves stacked locals
-  // R32..R114 across calls without spilling.
+  // R32..R112 across calls without spilling.
   const TargetRegisterInfo *TRI = Subtarget.getRegisterInfo();
   const uint32_t *Mask = TRI->getCallPreservedMask(MF, CallConv);
   assert(Mask && "Missing IA-64 call-preserved register mask");
@@ -1779,6 +1987,43 @@ SDValue IA64TargetLowering::LowerOperation(SDValue Op,
     if (SDValue Res = lowerMulConstant(Op, DAG))
       return Res;
     return Op;
+  }
+  case ISD::ROTL:
+  case ISD::ROTR: {
+    auto *CN = dyn_cast<ConstantSDNode>(Op.getOperand(1));
+    if (!CN)
+      return SDValue();
+    uint64_t Shift = CN->getZExtValue() & 63ULL;
+    SDValue Val = Op.getOperand(0);
+    if (Shift == 0)
+      return Val;
+    uint64_t Count = (Op.getOpcode() == ISD::ROTL) ? (64ULL - Shift) : Shift;
+    return DAG.getNode(IA64ISD::SHRP, DL, MVT::i64, Val, Val,
+                       DAG.getTargetConstant(Count, DL, MVT::i64));
+  }
+  case ISD::FSHL:
+  case ISD::FSHR: {
+    auto *CN = dyn_cast<ConstantSDNode>(Op.getOperand(2));
+    if (!CN)
+      return SDValue();
+    uint64_t Shift = CN->getZExtValue() & 63ULL;
+    SDValue Hi = Op.getOperand(0);
+    SDValue Lo = Op.getOperand(1);
+    if (Shift == 0)
+      return (Op.getOpcode() == ISD::FSHL) ? Hi : Lo;
+    uint64_t Count = (Op.getOpcode() == ISD::FSHL) ? (64ULL - Shift) : Shift;
+    return DAG.getNode(IA64ISD::SHRP, DL, MVT::i64, Hi, Lo,
+                       DAG.getTargetConstant(Count, DL, MVT::i64));
+  }
+  case ISD::CTLZ: {
+    SDValue X = Op.getOperand(0);
+    SDValue NonZeroClz = DAG.getNode(ISD::CTLZ_ZERO_POISON, DL, MVT::i64, X);
+    if (DAG.isKnownNeverZero(X))
+      return NonZeroClz;
+    SDValue IsZero = buildComparePred(
+        DAG, DL, X, DAG.getConstant(0, DL, MVT::i64), ISD::SETEQ);
+    return DAG.getNode(ISD::SELECT, DL, MVT::i64, IsZero,
+                       DAG.getConstant(64, DL, MVT::i64), NonZeroClz);
   }
   case ISD::GlobalAddress:
     return lowerGlobalAddress(Op, DAG);

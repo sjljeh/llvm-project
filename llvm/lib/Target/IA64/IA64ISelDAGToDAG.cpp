@@ -58,6 +58,8 @@ public:
     default:
       return true;
     case InlineAsm::ConstraintCode::m:
+    case InlineAsm::ConstraintCode::Q:
+    case InlineAsm::ConstraintCode::S:
       OutOps.push_back(Op);
       return false;
     }
@@ -908,42 +910,87 @@ void IA64DAGToDAGISel::Select(SDNode *N) {
 
   case ISD::LOAD: {
     auto *LD = cast<LoadSDNode>(N);
-    // Emit .acq loads for volatile or acquire/seq_cst integer loads.
-    if (LD->getValueType(0) == MVT::i64 &&
-        (LD->isVolatile() ||
-         isAcquireOrStronger(LD->getSuccessOrdering()))) {
+    if (LD->isVolatile() || isAcquireOrStronger(LD->getSuccessOrdering())) {
+      EVT ValVT = LD->getValueType(0);
       EVT MemVT = LD->getMemoryVT();
-      ISD::LoadExtType ExtType = LD->getExtensionType();
-      unsigned LoadOpc = 0;
-      unsigned SExtOpc = 0;
-      if (MemVT == MVT::i1 && ExtType == ISD::EXTLOAD) {
-        LoadOpc = IA64::LD1_ACQ;
-      } else if (MemVT == MVT::i8) {
-        LoadOpc = IA64::LD1_ACQ;
-        SExtOpc = IA64::SXT1;
-      } else if (MemVT == MVT::i16) {
-        LoadOpc = IA64::LD2_ACQ;
-        SExtOpc = IA64::SXT2;
-      } else if (MemVT == MVT::i32) {
-        LoadOpc = IA64::LD4_ACQ;
-        SExtOpc = IA64::SXT4;
-      } else if (MemVT == MVT::i64) {
-        LoadOpc = IA64::LD8_ACQ;
+      SDValue Chain = LD->getChain();
+      if (LD->getSuccessOrdering() == AtomicOrdering::SequentiallyConsistent)
+        Chain = SDValue(
+            CurDAG->getMachineNode(IA64::MF, DL, MVT::Other, getP0(), Chain),
+            0);
+
+      // Ordered volatile/acquire integer loads use ld{1,2,4,8}.acq.
+      if (ValVT == MVT::i64) {
+        ISD::LoadExtType ExtType = LD->getExtensionType();
+        unsigned LoadOpc = 0;
+        unsigned SExtOpc = 0;
+        if (MemVT == MVT::i1 && ExtType == ISD::EXTLOAD) {
+          LoadOpc = IA64::LD1_ACQ;
+        } else if (MemVT == MVT::i8) {
+          LoadOpc = IA64::LD1_ACQ;
+          SExtOpc = IA64::SXT1;
+        } else if (MemVT == MVT::i16) {
+          LoadOpc = IA64::LD2_ACQ;
+          SExtOpc = IA64::SXT2;
+        } else if (MemVT == MVT::i32) {
+          LoadOpc = IA64::LD4_ACQ;
+          SExtOpc = IA64::SXT4;
+        } else if (MemVT == MVT::i64) {
+          LoadOpc = IA64::LD8_ACQ;
+        }
+        if (LoadOpc != 0) {
+          SDValue Ops[] = {LD->getBasePtr(), getP0(), Chain};
+          SDNode *LoadNode = CurDAG->getMachineNode(
+              LoadOpc, DL, CurDAG->getVTList(MVT::i64, MVT::Other), Ops);
+          CurDAG->setNodeMemRefs(cast<MachineSDNode>(LoadNode),
+                                 {LD->getMemOperand()});
+          SDValue Val(LoadNode, 0);
+          if (ExtType == ISD::SEXTLOAD && SExtOpc != 0)
+            Val = SDValue(
+                CurDAG->getMachineNode(SExtOpc, DL, MVT::i64, Val, getP0()), 0);
+          ReplaceUses(SDValue(N, 0), Val);
+          ReplaceUses(SDValue(N, 1), SDValue(LoadNode, 1));
+          CurDAG->RemoveDeadNode(N);
+          return;
+        }
       }
-      if (LoadOpc != 0) {
-        SDValue Ops[] = {LD->getBasePtr(), getP0(), LD->getChain()};
-        SDNode *LoadNode = CurDAG->getMachineNode(
-            LoadOpc, DL, CurDAG->getVTList(MVT::i64, MVT::Other), Ops);
-        CurDAG->setNodeMemRefs(cast<MachineSDNode>(LoadNode),
-                               {LD->getMemOperand()});
-        SDValue Val(LoadNode, 0);
-        if (ExtType == ISD::SEXTLOAD && SExtOpc != 0)
-          Val = SDValue(
-              CurDAG->getMachineNode(SExtOpc, DL, MVT::i64, Val, getP0()), 0);
-        ReplaceUses(SDValue(N, 0), Val);
-        ReplaceUses(SDValue(N, 1), SDValue(LoadNode, 1));
-        CurDAG->RemoveDeadNode(N);
-        return;
+
+      // Ordered volatile/acquire FP loads:
+      //   f32 -> ld4.acq + setf.s
+      //   f64 -> ld8.acq + setf.d
+      //   f80 -> ldfe + trailing mf (IA-64 has no ldfe.acq)
+      if (ValVT == MVT::f32 || ValVT == MVT::f64 || ValVT == MVT::f80) {
+        if (MemVT == MVT::f32 || MemVT == MVT::f64) {
+          unsigned LoadOpc = (MemVT == MVT::f32) ? IA64::LD4_ACQ : IA64::LD8_ACQ;
+          unsigned SetfOpc = (MemVT == MVT::f32) ? IA64::SETF_S : IA64::SETF_D;
+          SDValue Ops[] = {LD->getBasePtr(), getP0(), Chain};
+          SDNode *LoadNode = CurDAG->getMachineNode(
+              LoadOpc, DL, CurDAG->getVTList(MVT::i64, MVT::Other), Ops);
+          CurDAG->setNodeMemRefs(cast<MachineSDNode>(LoadNode),
+                                 {LD->getMemOperand()});
+          SDValue FPVal(
+              CurDAG->getMachineNode(SetfOpc, DL, ValVT, SDValue(LoadNode, 0),
+                                     getP0()),
+              0);
+          ReplaceUses(SDValue(N, 0), FPVal);
+          ReplaceUses(SDValue(N, 1), SDValue(LoadNode, 1));
+          CurDAG->RemoveDeadNode(N);
+          return;
+        }
+        if (MemVT == MVT::f80) {
+          SDValue Ops[] = {LD->getBasePtr(), getP0(), Chain};
+          SDNode *LoadNode = CurDAG->getMachineNode(
+              IA64::LDFE, DL, CurDAG->getVTList(MVT::f80, MVT::Other), Ops);
+          CurDAG->setNodeMemRefs(cast<MachineSDNode>(LoadNode),
+                                 {LD->getMemOperand()});
+          SDValue OutChain(CurDAG->getMachineNode(IA64::MF, DL, MVT::Other,
+                                                  getP0(), SDValue(LoadNode, 1)),
+                           0);
+          ReplaceUses(SDValue(N, 0), SDValue(LoadNode, 0));
+          ReplaceUses(SDValue(N, 1), OutChain);
+          CurDAG->RemoveDeadNode(N);
+          return;
+        }
       }
     }
     break;
@@ -951,36 +998,86 @@ void IA64DAGToDAGISel::Select(SDNode *N) {
 
   case ISD::STORE: {
     auto *ST = cast<StoreSDNode>(N);
-    // Emit .rel stores for volatile or release/seq_cst integer stores, with a
-    // trailing mf on SeqCst to prevent StoreLoad reordering against ld.acq.
-    if (ST->getValue().getValueType() == MVT::i64 &&
-        (ST->isVolatile() ||
-         isReleaseOrStronger(ST->getSuccessOrdering()))) {
+    if (ST->isVolatile() || isReleaseOrStronger(ST->getSuccessOrdering())) {
+      EVT ValVT = ST->getValue().getValueType();
       EVT MemVT = ST->getMemoryVT();
-      unsigned StoreOpc = 0;
-      if (MemVT == MVT::i8)
-        StoreOpc = IA64::ST1_REL;
-      else if (MemVT == MVT::i16)
-        StoreOpc = IA64::ST2_REL;
-      else if (MemVT == MVT::i32)
-        StoreOpc = IA64::ST4_REL;
-      else if (MemVT == MVT::i64)
-        StoreOpc = IA64::ST8_REL;
-      if (StoreOpc != 0) {
-        SDValue Ops[] = {ST->getBasePtr(), ST->getValue(), getP0(),
-                         ST->getChain()};
-        SDNode *StoreNode =
-            CurDAG->getMachineNode(StoreOpc, DL, MVT::Other, Ops);
-        CurDAG->setNodeMemRefs(cast<MachineSDNode>(StoreNode),
-                               {ST->getMemOperand()});
-        SDValue OutChain(StoreNode, 0);
-        if (ST->getSuccessOrdering() == AtomicOrdering::SequentiallyConsistent)
-          OutChain = SDValue(CurDAG->getMachineNode(IA64::MF, DL, MVT::Other,
-                                                    getP0(), OutChain),
-                             0);
-        ReplaceUses(SDValue(N, 0), OutChain);
-        CurDAG->RemoveDeadNode(N);
-        return;
+
+      // Ordered volatile/release integer stores use st{1,2,4,8}.rel, with a
+      // trailing mf on SeqCst to prevent StoreLoad reordering against ld.acq.
+      if (ValVT == MVT::i64) {
+        unsigned StoreOpc = 0;
+        if (MemVT == MVT::i8)
+          StoreOpc = IA64::ST1_REL;
+        else if (MemVT == MVT::i16)
+          StoreOpc = IA64::ST2_REL;
+        else if (MemVT == MVT::i32)
+          StoreOpc = IA64::ST4_REL;
+        else if (MemVT == MVT::i64)
+          StoreOpc = IA64::ST8_REL;
+        if (StoreOpc != 0) {
+          SDValue Ops[] = {ST->getBasePtr(), ST->getValue(), getP0(),
+                           ST->getChain()};
+          SDNode *StoreNode =
+              CurDAG->getMachineNode(StoreOpc, DL, MVT::Other, Ops);
+          CurDAG->setNodeMemRefs(cast<MachineSDNode>(StoreNode),
+                                 {ST->getMemOperand()});
+          SDValue OutChain(StoreNode, 0);
+          if (ST->getSuccessOrdering() == AtomicOrdering::SequentiallyConsistent)
+            OutChain = SDValue(CurDAG->getMachineNode(IA64::MF, DL, MVT::Other,
+                                                      getP0(), OutChain),
+                               0);
+          ReplaceUses(SDValue(N, 0), OutChain);
+          CurDAG->RemoveDeadNode(N);
+          return;
+        }
+      }
+
+      // Ordered volatile/release FP stores:
+      //   f32 -> getf.s + st4.rel
+      //   f64 -> getf.d + st8.rel
+      //   f80 -> leading mf + stfe (IA-64 has no stfe.rel)
+      if (!ST->isTruncatingStore() &&
+          (ValVT == MVT::f32 || ValVT == MVT::f64 || ValVT == MVT::f80)) {
+        if (MemVT == MVT::f32 || MemVT == MVT::f64) {
+          unsigned GetfOpc = (MemVT == MVT::f32) ? IA64::GETF_S : IA64::GETF_D;
+          unsigned StoreOpc =
+              (MemVT == MVT::f32) ? IA64::ST4_REL : IA64::ST8_REL;
+          SDValue Bits(CurDAG->getMachineNode(GetfOpc, DL, MVT::i64,
+                                              ST->getValue(), getP0()),
+                       0);
+          SDValue Ops[] = {ST->getBasePtr(), Bits, getP0(), ST->getChain()};
+          SDNode *StoreNode =
+              CurDAG->getMachineNode(StoreOpc, DL, MVT::Other, Ops);
+          CurDAG->setNodeMemRefs(cast<MachineSDNode>(StoreNode),
+                                 {ST->getMemOperand()});
+          SDValue OutChain(StoreNode, 0);
+          if (ST->getSuccessOrdering() == AtomicOrdering::SequentiallyConsistent)
+            OutChain = SDValue(CurDAG->getMachineNode(IA64::MF, DL, MVT::Other,
+                                                      getP0(), OutChain),
+                               0);
+          ReplaceUses(SDValue(N, 0), OutChain);
+          CurDAG->RemoveDeadNode(N);
+          return;
+        }
+        if (MemVT == MVT::f80) {
+          SDValue LeadChain(CurDAG->getMachineNode(IA64::MF, DL, MVT::Other,
+                                                   getP0(), ST->getChain()),
+                            0);
+          SDValue Ops[] = {ST->getBasePtr(), ST->getValue(), getP0(),
+                           LeadChain};
+          SDNode *StoreNode =
+              CurDAG->getMachineNode(IA64::STFE, DL, MVT::Other, Ops);
+          CurDAG->setNodeMemRefs(cast<MachineSDNode>(StoreNode),
+                                 {ST->getMemOperand()});
+          SDValue OutChain(StoreNode, 0);
+          if (ST->getSuccessOrdering() == AtomicOrdering::SequentiallyConsistent)
+            OutChain = SDValue(CurDAG->getMachineNode(IA64::MF, DL, MVT::Other,
+                                                      getP0(), OutChain),
+                               0);
+          ReplaceUses(SDValue(N, 0), OutChain);
+          CurDAG->RemoveDeadNode(N);
+          return;
+        }
       }
     }
     break;

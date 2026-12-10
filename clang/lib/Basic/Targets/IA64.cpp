@@ -281,8 +281,9 @@ bool IA64TargetInfo::validateAsmConstraint(
     return false;
   case 'r': // General register
   case 'f': // Floating-point register
+  case 'x': // Floating-point register (xma)
   case 'b': // Branch register
-  case 'a': // ar.lc loop count register
+  case 'a': // General register r0..r3 (addl)
   case 'c': // Predicate register
   case 'd': // M-unit application register
   case 'e': // I-unit application register
@@ -303,14 +304,20 @@ bool IA64TargetInfo::validateAsmConstraint(
   case 'M': // Unsigned 6-bit integer constant [0, 63]
     Info.setRequiresImmediate(0, 63);
     return true;
-  case 'N': // Fetchadd immediate (-16, -8, -4, -1, 1, 4, 8, 16)
-  case 'P': // Post-increment immediate
-    Info.setRequiresImmediate();
+  case 'N': // Signed 9-bit integer constant [-256, 255]
+    Info.setRequiresImmediate(-256, 255);
+    return true;
+  case 'P': // Integer constant 0 or -1
+    Info.setRequiresImmediate(-1, 0);
+    return true;
+  case 'R': // Integer constant 1..4 (shladd count)
+    Info.setRequiresImmediate(1, 4);
     return true;
   case 'O': // Integer constant zero
     Info.setRequiresImmediate(0);
     return true;
-  case 'G': // Floating-point constant 0.0 or 1.0
+  case 'G': // Floating-point constant +0.0
+  case 'H': // Floating-point constant +1.0
     return true;
   case 'Q': // Non-volatile memory operand
   case 'S': // Non-post-increment memory operand

@@ -76,6 +76,7 @@ def IsLongDoubleF128 : LibcallPredicate<[{LongDoubleFormat == LongDoubleFormat::
 def IsLongDoublePPCF128 : LibcallPredicate<[{LongDoubleFormat == LongDoubleFormat::PPCDoubleDouble}]>;
 
 def IsAlpha : LibcallPredicate<[{TT.isAlpha()}]>;
+def IsIA64 : LibcallPredicate<[{TT.getArch() == Triple::ia64}]>;
 def IsAMDGPU : LibcallPredicate<[{TT.isAMDGPU()}]>;
 def IsARM : LibcallPredicate<[{TT.isARM()}]>;
 def IsThumb : LibcallPredicate<[{TT.isThumb()}]>;
@@ -3963,6 +3964,17 @@ def AlphaSystemLibrary
 
 def : LibraryExclusion<"compiler-rt", isAlphaWindowsMSVC,
                        AlphaWindowsDivRemOverrides>;
+
+//===----------------------------------------------------------------------===//
+// IA-64 (Itanium) Runtime Libcalls
+//===----------------------------------------------------------------------===//
+
+def isIA64 : RuntimeLibcallAvailability<(all_of IsIA64)>;
+
+def IA64SystemLibrary
+    : SystemRuntimeLibrary<isIA64,
+                           ["compiler-rt", "libatomic", "llvm-client-runtime",
+                            "libm", "libc", "unwind"]>;
 
 //===----------------------------------------------------------------------===//
 // AMDGPU Runtime Libcalls
