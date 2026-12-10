@@ -34,12 +34,16 @@ class raw_ostream;
 
 /// Base IA-64 target streamer defining the full directive and unwind contract.
 class IA64TargetStreamer : public MCTargetStreamer {
+  uint64_t GenuineSyllables = 0;
+  uint64_t AddedNops = 0;
+
 public:
   explicit IA64TargetStreamer(MCStreamer &S);
   ~IA64TargetStreamer() override;
 
   // Procedure boundaries.
   virtual void emitProc(ArrayRef<MCSymbol *> Syms) {}
+  virtual void promoteProcSymbol(MCSymbol *OldSym, MCSymbol *NewSym) {}
   virtual void emitEndp(ArrayRef<MCSymbol *> Syms) {}
   virtual bool isProcActive() const { return false; }
   virtual void setUnwindFlags(uint16_t Flags) {}
@@ -72,9 +76,15 @@ public:
   virtual void emitUnwindUnwabi(uint8_t Abi, uint8_t Context) {}
   virtual void emitUnwindAltrp(unsigned BReg) {}
 
-  // Function descriptor (Plabel) and bundle slot tracking.
+  // Function descriptor (Plabel), bundle slot tracking, and `-S nops` stats.
   virtual void emitPlabel(MCSymbol *FuncSym, MCSymbol *CodeSym) {}
   virtual void noteBundleEmitted() {}
+  virtual void noteBundleStats(uint64_t Genuine, uint64_t Added) {
+    GenuineSyllables += Genuine;
+    AddedNops += Added;
+  }
+  uint64_t getGenuineSyllables() const { return GenuineSyllables; }
+  uint64_t getAddedNops() const { return AddedNops; }
 };
 
 /// Assembly text streamer for IA-64 directives and bundle pretty-printing.
@@ -204,6 +214,7 @@ public:
   ~IA64TargetObjectStreamer() override;
 
   void emitProc(ArrayRef<MCSymbol *> Syms) override;
+  void promoteProcSymbol(MCSymbol *OldSym, MCSymbol *NewSym) override;
   void emitEndp(ArrayRef<MCSymbol *> Syms) override;
   bool isProcActive() const override { return CurProc.Active; }
   void setUnwindFlags(uint16_t Flags) override;

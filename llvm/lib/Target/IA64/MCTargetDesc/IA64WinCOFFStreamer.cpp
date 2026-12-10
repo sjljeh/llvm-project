@@ -97,6 +97,21 @@ public:
 
   void emitWindowsUnwindTables(WinEH::FrameInfo * /*Frame*/) override {}
   void emitWindowsUnwindTables() override {}
+
+  void emitIdent(StringRef IdentString) override {
+    MCContext &Ctx = getContext();
+    MCSectionCOFF *CommentSec = Ctx.getCOFFSection(
+        ".comment",
+        COFF::IMAGE_SCN_LNK_INFO | COFF::IMAGE_SCN_LNK_REMOVE);
+    bool HasSec = (getCurrentSectionOnly() != nullptr);
+    if (HasSec)
+      pushSection();
+    switchSection(CommentSec);
+    emitBytes(IdentString);
+    emitInt8(0);
+    if (HasSec)
+      popSection();
+  }
 };
 
 /// WinCOFF target streamer implementing Windows IA-64 .pdata, .xdata (Ver 3),
@@ -168,13 +183,15 @@ protected:
     // Windows IA-64 COFF dual-symbol convention: if `.proc .foo` is used,
     // automatically synthesize the 16-byte .rdata COMDAT Plabel `foo` pointing
     // to `{ DIR64 .foo, DIR64 _gp }` unless already explicitly emitted.
-    if (!CurProc.PlabelEmitted && !Syms.empty()) {
-      MCSymbol *CodeSym = Syms.front();
-      StringRef Name = CodeSym->getName();
-      if (Name.size() > 1 && Name.starts_with(".")) {
-        MCSymbol *FuncSym = getContext().getOrCreateSymbol(Name.drop_front(1));
-        if (!FuncSym->isDefined())
-          emitPlabel(FuncSym, CodeSym);
+    if (!CurProc.PlabelEmitted) {
+      for (MCSymbol *CodeSym : Syms) {
+        StringRef Name = CodeSym->getName();
+        if (Name.size() > 1 && Name.starts_with(".")) {
+          MCSymbol *FuncSym =
+              getContext().getOrCreateSymbol(Name.drop_front(1));
+          if (!FuncSym->isDefined())
+            emitPlabel(FuncSym, CodeSym);
+        }
       }
     }
   }
@@ -223,6 +240,11 @@ public:
     Streamer.emitValueToAlignment(Align(16));
     if (IsExternal)
       Streamer.emitSymbolAttribute(FuncSym, MCSA_Global);
+    // Ensure the Plabel data symbol has COFF data type (not DT_FCN), even if
+    // it was temporarily registered as a proc symbol before `.global` promotion.
+    Streamer.beginCOFFSymbolDef(FuncSym);
+    Streamer.emitCOFFSymbolType(COFF::IMAGE_SYM_DTYPE_NULL);
+    Streamer.endCOFFSymbolDef();
     Streamer.emitLabel(FuncSym);
 
     // 16-byte Plabel descriptor: { uint64 EntryVA; uint64 GP_VA; }.

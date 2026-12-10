@@ -193,6 +193,7 @@ IA64WinCOFFMCAsmInfo::IA64WinCOFFMCAsmInfo(const Triple & /*TT*/,
   CommentString = "//";
   InternalSymbolPrefix = ".L";
   SupportsDebugInformation = true;
+  AllowQuestionAtStartOfIdentifier = true;
   WinEHEncodingType = WinEH::EncodingType::IA64;
   initializeAtSpecifiers(COFFAtSpecifiers);
   SpecifierExprPrintFn = printIA64SpecifierExpr;

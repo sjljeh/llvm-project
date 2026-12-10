@@ -24,6 +24,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/BinaryFormat/COFF.h"
@@ -50,6 +51,7 @@
 #include "llvm/Support/Alignment.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/Compiler.h"
+#include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/SMLoc.h"
 #include "llvm/Support/raw_ostream.h"
@@ -80,6 +82,7 @@ class IA64Operand : public MCParsedAsmOperand {
   std::string Tok;
   MCRegister Reg;
   const MCExpr *Imm = nullptr;
+  bool UnionSignedUnsigned = false;
   SMLoc StartLoc;
   SMLoc EndLoc;
 
@@ -101,11 +104,12 @@ public:
     return Op;
   }
 
-  static std::unique_ptr<IA64Operand> createImm(const MCExpr *Val, SMLoc S,
-                                                SMLoc E) {
+  static std::unique_ptr<IA64Operand>
+  createImm(const MCExpr *Val, SMLoc S, SMLoc E, bool UnionSU = false) {
     auto Op =
         std::unique_ptr<IA64Operand>(new IA64Operand(KindTy::Immediate, S, E));
     Op->Imm = Val;
+    Op->UnionSignedUnsigned = UnionSU;
     return Op;
   }
 
@@ -146,8 +150,8 @@ public:
     int64_t Val;
     if (!Imm->evaluateAsAbsolute(Val))
       return DiagnosticPredicate::NearMatch;
-    return (Val == 0 || Val == -1) ? DiagnosticPredicate::Match
-                                   : DiagnosticPredicate::NearMatch;
+    bool Fits = (Val == 0 || Val == -1) || (UnionSignedUnsigned && Val == 1);
+    return Fits ? DiagnosticPredicate::Match : DiagnosticPredicate::NearMatch;
   }
 
   DiagnosticPredicate isSImm8() const {
@@ -156,8 +160,8 @@ public:
     int64_t Val;
     if (!Imm->evaluateAsAbsolute(Val))
       return DiagnosticPredicate::NearMatch;
-    return isInt<8>(Val) ? DiagnosticPredicate::Match
-                         : DiagnosticPredicate::NearMatch;
+    bool Fits = isInt<8>(Val) || (UnionSignedUnsigned && isUInt<8>(Val));
+    return Fits ? DiagnosticPredicate::Match : DiagnosticPredicate::NearMatch;
   }
 
   DiagnosticPredicate isSImm9() const {
@@ -166,17 +170,18 @@ public:
     int64_t Val;
     if (!Imm->evaluateAsAbsolute(Val))
       return DiagnosticPredicate::NearMatch;
-    return isInt<9>(Val) ? DiagnosticPredicate::Match
-                         : DiagnosticPredicate::NearMatch;
+    bool Fits = isInt<9>(Val) || (UnionSignedUnsigned && isUInt<9>(Val));
+    return Fits ? DiagnosticPredicate::Match : DiagnosticPredicate::NearMatch;
   }
 
   DiagnosticPredicate isSImm14() const {
     if (!isImm())
       return DiagnosticPredicate::NoMatch;
     int64_t Val;
-    if (Imm->evaluateAsAbsolute(Val))
-      return isInt<14>(Val) ? DiagnosticPredicate::Match
-                            : DiagnosticPredicate::NearMatch;
+    if (Imm->evaluateAsAbsolute(Val)) {
+      bool Fits = isInt<14>(Val) || (UnionSignedUnsigned && isUInt<14>(Val));
+      return Fits ? DiagnosticPredicate::Match : DiagnosticPredicate::NearMatch;
+    }
     // Allow 14-bit relocatable specifiers; reject 22/64-bit relocations so
     // generic `add r1 = @gprel(s), gp` selects ADDL rather than ADDS.
     switch (getExprSpecifier(Imm)) {
@@ -194,9 +199,10 @@ public:
     if (!isImm())
       return DiagnosticPredicate::NoMatch;
     int64_t Val;
-    if (Imm->evaluateAsAbsolute(Val))
-      return isInt<22>(Val) ? DiagnosticPredicate::Match
-                            : DiagnosticPredicate::NearMatch;
+    if (Imm->evaluateAsAbsolute(Val)) {
+      bool Fits = isInt<22>(Val) || (UnionSignedUnsigned && isUInt<22>(Val));
+      return Fits ? DiagnosticPredicate::Match : DiagnosticPredicate::NearMatch;
+    }
     return DiagnosticPredicate::Match;
   }
 
@@ -221,8 +227,8 @@ public:
     int64_t Val;
     if (!Imm->evaluateAsAbsolute(Val))
       return DiagnosticPredicate::NearMatch;
-    return isUInt<2>(Val) ? DiagnosticPredicate::Match
-                          : DiagnosticPredicate::NearMatch;
+    bool Fits = isUInt<2>(Val) || (UnionSignedUnsigned && isInt<2>(Val));
+    return Fits ? DiagnosticPredicate::Match : DiagnosticPredicate::NearMatch;
   }
 
   DiagnosticPredicate isUImm4() const {
@@ -231,8 +237,8 @@ public:
     int64_t Val;
     if (!Imm->evaluateAsAbsolute(Val))
       return DiagnosticPredicate::NearMatch;
-    return isUInt<4>(Val) ? DiagnosticPredicate::Match
-                          : DiagnosticPredicate::NearMatch;
+    bool Fits = isUInt<4>(Val) || (UnionSignedUnsigned && isInt<4>(Val));
+    return Fits ? DiagnosticPredicate::Match : DiagnosticPredicate::NearMatch;
   }
 
   DiagnosticPredicate isUImm6() const {
@@ -241,8 +247,8 @@ public:
     int64_t Val;
     if (!Imm->evaluateAsAbsolute(Val))
       return DiagnosticPredicate::NearMatch;
-    return isUInt<6>(Val) ? DiagnosticPredicate::Match
-                          : DiagnosticPredicate::NearMatch;
+    bool Fits = isUInt<6>(Val) || (UnionSignedUnsigned && isInt<6>(Val));
+    return Fits ? DiagnosticPredicate::Match : DiagnosticPredicate::NearMatch;
   }
 
   DiagnosticPredicate isUImm7() const {
@@ -251,8 +257,8 @@ public:
     int64_t Val;
     if (!Imm->evaluateAsAbsolute(Val))
       return DiagnosticPredicate::NearMatch;
-    return isUInt<7>(Val) ? DiagnosticPredicate::Match
-                          : DiagnosticPredicate::NearMatch;
+    bool Fits = isUInt<7>(Val) || (UnionSignedUnsigned && isInt<7>(Val));
+    return Fits ? DiagnosticPredicate::Match : DiagnosticPredicate::NearMatch;
   }
 
   DiagnosticPredicate isUImm8() const {
@@ -261,8 +267,8 @@ public:
     int64_t Val;
     if (!Imm->evaluateAsAbsolute(Val))
       return DiagnosticPredicate::NearMatch;
-    return isUInt<8>(Val) ? DiagnosticPredicate::Match
-                          : DiagnosticPredicate::NearMatch;
+    bool Fits = isUInt<8>(Val) || (UnionSignedUnsigned && isInt<8>(Val));
+    return Fits ? DiagnosticPredicate::Match : DiagnosticPredicate::NearMatch;
   }
 
   DiagnosticPredicate isUImm9() const {
@@ -271,8 +277,8 @@ public:
     int64_t Val;
     if (!Imm->evaluateAsAbsolute(Val))
       return DiagnosticPredicate::NearMatch;
-    return isUInt<9>(Val) ? DiagnosticPredicate::Match
-                          : DiagnosticPredicate::NearMatch;
+    bool Fits = isUInt<9>(Val) || (UnionSignedUnsigned && isInt<9>(Val));
+    return Fits ? DiagnosticPredicate::Match : DiagnosticPredicate::NearMatch;
   }
 
   DiagnosticPredicate isUImm21() const {
@@ -281,8 +287,8 @@ public:
     int64_t Val;
     if (!Imm->evaluateAsAbsolute(Val))
       return DiagnosticPredicate::NearMatch;
-    return isUInt<21>(Val) ? DiagnosticPredicate::Match
-                           : DiagnosticPredicate::NearMatch;
+    bool Fits = isUInt<21>(Val) || (UnionSignedUnsigned && isInt<21>(Val));
+    return Fits ? DiagnosticPredicate::Match : DiagnosticPredicate::NearMatch;
   }
 
   DiagnosticPredicate isUImm24() const {
@@ -291,8 +297,8 @@ public:
     int64_t Val;
     if (!Imm->evaluateAsAbsolute(Val))
       return DiagnosticPredicate::NearMatch;
-    return isUInt<24>(Val) ? DiagnosticPredicate::Match
-                           : DiagnosticPredicate::NearMatch;
+    bool Fits = isUInt<24>(Val) || (UnionSignedUnsigned && isInt<24>(Val));
+    return Fits ? DiagnosticPredicate::Match : DiagnosticPredicate::NearMatch;
   }
 
   DiagnosticPredicate isCount2() const {
@@ -476,6 +482,42 @@ class IA64AsmParser : public MCTargetAsmParser {
   // `.alias sym, "external_name"` symbol aliases.
   StringMap<std::string> SymbolAliases;
 
+  // `.secalias alias, "real_section_name"` section aliases.
+  StringMap<std::string> SectionAliases;
+
+  // `llvm-ias` CLI compatibility mode flags (configured via
+  // MCTargetOptions::AssemblyLanguage = "ias[:flag1,flag2,...]").
+  bool IASMode = false;
+  bool StrictExplicitDV = false;   // -X explicit (DV violations are errors)
+  bool AutoUnwindMode = false;     // -X unwind
+  bool VRALMode = false;           // -X vral
+  bool RejectPrivileged = false;   // -N pi
+  bool AllowUnionImm = false;      // -N us
+  bool SuppressReservedCR = false; // -N rc
+  bool CloseFCalls = false;        // -N close_fcalls
+  bool SuppressW32 = false;        // -N w32
+  bool IsILP32 = false;            // -M ilp32
+  bool ErrataRFI = false;          // -f rfi
+  bool ErrataLdfCheck = false;     // -f ldf_check
+  bool PrintNopStats = false;      // -S nops
+  bool PrintNopStatsToErrs = false;
+  std::string IndirectBranchMode;  // -a indirect=<exit|labels>
+  uint64_t GenuineSyllables = 0;
+  uint64_t AddedNops = 0;
+
+  // IAS Windows COFF dual-symbol tracking (`.proc foo` -> `.foo` code entry +
+  // `foo` Plabel for global/`@function` procs, `.type ext, @function` -> direct
+  // branch/call targets `.ext`).
+  StringSet<> COFFFuncSyms;
+  StringSet<> COFFGlobalSyms;
+  StringMap<std::string> ActiveIASProcNames; // lower(Name) -> OriginalCaseName
+  StringSet<> DeferredIASProcNames;
+
+  void initIASOptions(MCAsmParser &Parser);
+  bool checkIASInstructionPolicy(const MCInst &Inst, SMLoc Loc);
+  bool emitDVDiagnostic(SMLoc Loc, StringRef Msg);
+  bool isAutoUnwindIgnoredDirective(StringRef Dir) const;
+
   IA64TargetStreamer &getTargetStreamer() {
     MCTargetStreamer &TS = *getParser().getStreamer().getTargetStreamer();
     return static_cast<IA64TargetStreamer &>(TS);
@@ -541,13 +583,14 @@ class IA64AsmParser : public MCTargetAsmParser {
                     bool AllowBHint) const;
   bool expandAndFixupInst(MCInst &Inst, SMLoc IDLoc);
   bool emitBundle(uint8_t Template, ArrayRef<MCInst> Slots, SMLoc Loc,
-                  MCStreamer &Out);
+                  MCStreamer &Out, unsigned GenuineCount,
+                  unsigned AddedNopCount);
   bool finishExplicitBundle(SMLoc Loc, bool TrailingStop, MCStreamer &Out);
   bool pushStandaloneInsn(PendingInsn &&PI, MCStreamer &Out);
   bool packFrontOfQueue(MCStreamer &Out, bool ForceDrainAll,
                         bool TerminateGroupAtEnd);
   bool tryPackN(unsigned N, MCStreamer &Out, bool ForceEndStop);
-  void emitPendingData(StringRef DirName, OperandVector &Operands,
+  bool emitPendingData(StringRef DirName, OperandVector &Operands,
                        MCStreamer &Out);
 
   // Directive handlers.
@@ -568,6 +611,8 @@ class IA64AsmParser : public MCTargetAsmParser {
   bool parseDirectiveTypeIAS();
   bool parseDirectiveCommon(bool IsLocal);
   bool parseDirectiveAlias();
+  bool parseDirectiveRadix();
+  bool parseDirectiveSecAlias();
 
   // Unwind directive handlers.
   bool parseDirectivePrologue();
@@ -603,10 +648,11 @@ public:
 #undef GET_OPERAND_DIAGNOSTIC_TYPES
   };
 
-  IA64AsmParser(const MCSubtargetInfo &STI, MCAsmParser & /*Parser*/,
+  IA64AsmParser(const MCSubtargetInfo &STI, MCAsmParser &Parser,
                 const MCInstrInfo &MII)
       : MCTargetAsmParser(STI, MII) {
     setAvailableFeatures(ComputeAvailableFeatures(STI.getFeatureBits()));
+    initIASOptions(Parser);
   }
 };
 
@@ -744,6 +790,106 @@ static bool isDotlessDataMnemonic(StringRef LowerName, unsigned &ElemSize,
     return true;
   }
   return false;
+}
+
+//===----------------------------------------------------------------------===//
+// `llvm-ias` Compatibility Options & Policy Checks
+//===----------------------------------------------------------------------===//
+
+void IA64AsmParser::initIASOptions(MCAsmParser &Parser) {
+  // Allow '@' inside compiler-generated identifiers (e.g., `$LN21@test_seh`).
+  // Prefix `@gprel(...)`, `@imagerel(...)`, `@function` still lex as
+  // AsmToken::At because AllowAtAtStartOfIdentifier remains false.
+  Parser.getLexer().setAllowAtInIdentifier(true);
+
+  StringRef AsmLang =
+      Parser.getContext().getTargetOptions().getAssemblyLanguage();
+  if (AsmLang != "ias" && !AsmLang.starts_with("ias:"))
+    return;
+
+  IASMode = true;
+  if (!AsmLang.starts_with("ias:"))
+    return;
+
+  StringRef Flags = AsmLang.drop_front(4);
+  while (!Flags.empty()) {
+    auto [Tok, Rest] = Flags.split(',');
+    Flags = Rest;
+    if (Tok.empty())
+      continue;
+    if (Tok == "reject_priv")
+      RejectPrivileged = true;
+    else if (Tok == "strict_explicit") {
+      StrictExplicitDV = true;
+      Mode = BundleMode::Explicit;
+    } else if (Tok == "union_imm")
+      AllowUnionImm = true;
+    else if (Tok == "no_rc")
+      SuppressReservedCR = true;
+    else if (Tok == "close_fcalls")
+      CloseFCalls = true;
+    else if (Tok == "no_w32")
+      SuppressW32 = true;
+    else if (Tok == "ilp32")
+      IsILP32 = true;
+    else if (Tok == "auto_unwind")
+      AutoUnwindMode = true;
+    else if (Tok == "vral")
+      VRALMode = true;
+    else if (Tok == "errata_rfi")
+      ErrataRFI = true;
+    else if (Tok == "errata_ldf")
+      ErrataLdfCheck = true;
+    else if (Tok == "stats_nops")
+      PrintNopStats = true;
+    else if (Tok == "stats_nops_err") {
+      PrintNopStats = true;
+      PrintNopStatsToErrs = true;
+    } else if (Tok.starts_with("indirect="))
+      IndirectBranchMode = Tok.drop_front(9).str();
+  }
+}
+
+bool IA64AsmParser::checkIASInstructionPolicy(const MCInst &Inst, SMLoc Loc) {
+  if (RejectPrivileged && IA64MCChecker::isPrivilegedInstruction(Inst, MII))
+    return Error(Loc, "privileged instruction not allowed in '-N pi' mode");
+
+  if (IASMode && !SuppressReservedCR &&
+      (Inst.getOpcode() == IA64::MOV_TO_CR ||
+       Inst.getOpcode() == IA64::MOV_FROM_CR)) {
+    for (const MCOperand &MO : Inst) {
+      if (MO.isReg() && MO.getReg() >= IA64::CR0 &&
+          MO.getReg() <= IA64::CR127) {
+        unsigned CRIdx = static_cast<unsigned>(MO.getReg() - IA64::CR0);
+        if (IA64MCChecker::isReservedControlRegister(CRIdx))
+          if (Warning(Loc, "access to reserved control register cr" +
+                               std::to_string(CRIdx)))
+            return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool IA64AsmParser::emitDVDiagnostic(SMLoc Loc, StringRef Msg) {
+  if (StrictExplicitDV)
+    return Error(Loc, Msg);
+  return Warning(Loc, Msg);
+}
+
+bool IA64AsmParser::isAutoUnwindIgnoredDirective(StringRef Dir) const {
+  return StringSwitch<bool>(Dir)
+      .Cases({".prologue", ".body", ".save", ".savereg", ".savesp", ".savepsp",
+              ".save.g", ".save.f", ".save.b", ".save.gf"},
+             true)
+      .Cases({".fframe", ".vframe", ".vframepsp", ".vframesp", ".spill",
+              ".spillreg", ".spillreg.p", ".spillsp", ".spillsp.p",
+              ".spillpsp", ".spillpsp.p", ".spillmem", ".spillmem.p"},
+             true)
+      .Cases({".restore", ".restorereg", ".restorereg.p", ".label_state",
+              ".copy_state", ".unwabi", ".altrp"},
+             true)
+      .Default(false);
 }
 
 //===----------------------------------------------------------------------===//
@@ -1015,15 +1161,51 @@ bool IA64AsmParser::parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc) {
   if (getLexer().is(AsmToken::At))
     return parseSpecOrAtPrimary(Res, EndLoc);
 
+  // Handle `$`-prefixed MSVC/IAS symbols (`$T80372#`, `$LN21@test_seh#`)
+  // directly even when MCAsmInfo::AllowDollarAtStartOfIdentifier is false.
+  if (getLexer().is(AsmToken::Dollar)) {
+    AsmToken CurDollar = getTok();
+    AsmToken Next = getLexer().peekTok(/*ShouldSkipSpace=*/false);
+    if ((Next.is(AsmToken::Identifier) || Next.is(AsmToken::Integer)) &&
+        CurDollar.getEndLoc().getPointer() == Next.getLoc().getPointer()) {
+      SMLoc DollarLoc = CurDollar.getLoc();
+      getParser().Lex(); // Eat '$'.
+      std::string FullName = ("$" + getTok().getString()).str();
+      EndLoc = getTok().getEndLoc();
+      getParser().Lex(); // Eat identifier/number suffix.
+      if (getLexer().is(AsmToken::Hash)) {
+        EndLoc = getTok().getEndLoc();
+        getParser().Lex(); // Eat '#'.
+      }
+      auto AliasIt = SymbolAliases.find(FullName);
+      StringRef FinalName =
+          (AliasIt != SymbolAliases.end()) ? StringRef(AliasIt->second)
+                                           : StringRef(FullName);
+      MCSymbol *Sym = getContext().getOrCreateSymbol(FinalName);
+      Res = MCSymbolRefExpr::create(Sym, getContext(), DollarLoc);
+      return false;
+    }
+  }
+
   if (getLexer().is(AsmToken::Identifier)) {
     StringRef Ident = getTok().getString();
     SMLoc IdentLoc = getLoc();
 
-    // Trailing `#` symbol disambiguation (`sym#`, `r1#`).
-    if (getLexer().peekTok().is(AsmToken::Hash)) {
-      getParser().Lex(); // Eat identifier.
+    // Trailing `#` symbol disambiguation (`sym#`, `r1#`), or identifiers
+    // containing `@` (e.g., `foo@bar`) whose suffix is NOT a known MCAsmInfo
+    // specifier (preserving Windows COFF `sym@IMGREL`).
+    bool HasHash = getLexer().peekTok().is(AsmToken::Hash);
+    bool IsLiteralAtIdent =
+        Ident.contains('@') &&
+        !getContext().getAsmInfo().getSpecifierForName(
+            Ident.split('@').second);
+    if (HasHash || IsLiteralAtIdent) {
       EndLoc = getTok().getEndLoc();
-      getParser().Lex(); // Eat '#'.
+      getParser().Lex(); // Eat identifier.
+      if (getLexer().is(AsmToken::Hash)) {
+        EndLoc = getTok().getEndLoc();
+        getParser().Lex(); // Eat '#'.
+      }
       auto It = SymbolAliases.find(Ident);
       StringRef FinalName = (It != SymbolAliases.end()) ? StringRef(It->second)
                                                         : Ident;
@@ -1060,8 +1242,22 @@ bool IA64AsmParser::parseDataExpr(const MCExpr *&Res) {
 }
 
 bool IA64AsmParser::parseSymbolNameWithHash(StringRef &SymName, SMLoc &EndLoc) {
-  if (getParser().parseIdentifier(SymName))
+  if (getLexer().is(AsmToken::Dollar)) {
+    AsmToken CurDollar = getTok();
+    AsmToken Next = getLexer().peekTok(/*ShouldSkipSpace=*/false);
+    if ((Next.is(AsmToken::Identifier) || Next.is(AsmToken::Integer)) &&
+        CurDollar.getEndLoc().getPointer() == Next.getLoc().getPointer()) {
+      getParser().Lex(); // Eat '$'.
+      std::string Full = ("$" + getTok().getString()).str();
+      EndLoc = getTok().getEndLoc();
+      getParser().Lex();
+      SymName = getContext().allocateString(Full);
+    } else if (getParser().parseIdentifier(SymName)) {
+      return true;
+    }
+  } else if (getParser().parseIdentifier(SymName)) {
     return true;
+  }
   EndLoc = getLoc();
   if (getLexer().is(AsmToken::Hash)) {
     EndLoc = getTok().getEndLoc();
@@ -1079,14 +1275,17 @@ bool IA64AsmParser::parseSymbolNameWithHash(StringRef &SymName, SMLoc &EndLoc) {
 
 bool IA64AsmParser::isLabel(AsmToken &Token) {
   if (Token.is(AsmToken::LCurly) || Token.is(AsmToken::RCurly) ||
-      Token.is(AsmToken::LParen))
+      Token.is(AsmToken::LParen) || Token.is(AsmToken::Dollar))
+    return false;
+  if (IASMode && isCOFF() && Token.is(AsmToken::Identifier) &&
+      ActiveIASProcNames.contains(Token.getString().lower()))
     return false;
   return true;
 }
 
 bool IA64AsmParser::tokenIsStartOfStatement(AsmToken::TokenKind Token) {
   return Token == AsmToken::LCurly || Token == AsmToken::RCurly ||
-         Token == AsmToken::LParen;
+         Token == AsmToken::LParen || Token == AsmToken::Dollar;
 }
 
 bool IA64AsmParser::isAtDoubleSemicolon() {
@@ -1179,9 +1378,12 @@ bool IA64AsmParser::parseDirectiveEOL() {
 
 void IA64AsmParser::doBeforeLabelEmit(MCSymbol *Symbol, SMLoc IDLoc) {
   // Labels must appear at a 16-byte bundle boundary outside explicit bundles
-  // (or at slot 0 before any instructions inside `{ ... }`).
+  // (or at slot 0 before any instructions inside `{ ... }`). In IAS mode,
+  // compiler-emitted debug/EH labels inside `{ ... }` are tolerated and placed
+  // at the enclosing bundle boundary.
   if (InExplicitBundle && !ExplicitSlots.empty()) {
-    Error(IDLoc, "label cannot appear mid-bundle inside '{ ... }'");
+    if (!IASMode)
+      Error(IDLoc, "label cannot appear mid-bundle inside '{ ... }'");
     return;
   }
   if (!InExplicitBundle) {
@@ -1214,6 +1416,18 @@ void IA64AsmParser::onEndOfFile() {
   }
   packFrontOfQueue(getParser().getStreamer(), /*ForceDrainAll=*/true,
                    /*TerminateGroupAtEnd=*/true);
+  if (PrintNopStats && !getParser().hasPendingError() &&
+      !getContext().hadError()) {
+    raw_ostream &OS = PrintNopStatsToErrs ? errs() : outs();
+    uint64_t Total = GenuineSyllables + AddedNops;
+    double Pct = Total > 0 ? (100.0 * static_cast<double>(AddedNops) /
+                              static_cast<double>(Total))
+                           : 0.0;
+    OS << "llvm-ias added " << AddedNops << " nops to " << GenuineSyllables
+       << " genuine syllables\n";
+    OS << formatv("this constitutes {0:F2}% of total number of syllables\n",
+                  Pct);
+  }
 }
 
 //===----------------------------------------------------------------------===//
@@ -1309,7 +1523,8 @@ bool IA64AsmParser::emitStopNopBundle(SMLoc Loc, MCStreamer &Out) {
   MCInst Nops[3] = {makeCanonicalNop(IA64::UnitM),
                     makeCanonicalNop(IA64::UnitM),
                     makeCanonicalNop(IA64::UnitI)};
-  return emitBundle(0x09 /* .mmi + ;; */, Nops, Loc, Out);
+  return emitBundle(0x09 /* .mmi + ;; */, Nops, Loc, Out, /*GenuineCount=*/0,
+                    /*AddedNopCount=*/3);
 }
 
 bool IA64AsmParser::adaptGenericInstToUnit(MCInst &Inst,
@@ -1557,7 +1772,8 @@ bool IA64AsmParser::parseOperandList(OperandVector &Operands) {
     SMLoc ExprEnd;
     if (getParser().parseExpression(Expr, ExprEnd))
       return true;
-    Operands.push_back(IA64Operand::createImm(Expr, Loc, ExprEnd));
+    Operands.push_back(
+        IA64Operand::createImm(Expr, Loc, ExprEnd, AllowUnionImm));
     ExpectSep = true;
   }
 
@@ -1641,28 +1857,116 @@ bool IA64AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
                                      /*StopBeforeRCurly=*/false);
   }
 
+  // 2$. `$`-prefixed label (`$T80374: data4 ...`, `$LN21@test_seh:`) or
+  //     assignment (`$var = expr`).
+  if (Name == "$" && (getLexer().is(AsmToken::Identifier) ||
+                      getLexer().is(AsmToken::Integer))) {
+    std::string FullName = ("$" + getTok().getString()).str();
+    getParser().Lex(); // Eat suffix.
+    if (getLexer().is(AsmToken::Hash))
+      getParser().Lex(); // Eat optional '#'.
+    if (getLexer().is(AsmToken::Equal)) {
+      getParser().Lex(); // Eat '='.
+      const MCExpr *Val = nullptr;
+      if (getParser().parseExpression(Val))
+        return true;
+      bool SawStop = false;
+      if (consumeTrailingStopAndEOL(SawStop, /*StopBeforeRCurly=*/true))
+        return true;
+      if (SawStop)
+        Checker.resetGroup();
+      MCSymbol *Sym = getContext().getOrCreateSymbol(FullName);
+      getParser().getStreamer().emitAssignment(Sym, Val);
+      Operands.push_back(IA64Operand::createToken("__ia64_noop", NameLoc));
+      return false;
+    }
+    if (!getLexer().is(AsmToken::Colon))
+      return Error(NameLoc, "unexpected '$' symbol at start of statement");
+    getParser().Lex(); // Eat ':'.
+
+    auto AliasIt = SymbolAliases.find(FullName);
+    StringRef FinalLabel =
+        (AliasIt != SymbolAliases.end()) ? StringRef(AliasIt->second)
+                                         : StringRef(FullName);
+    MCSymbol *Sym = getContext().getOrCreateSymbol(FinalLabel);
+    doBeforeLabelEmit(Sym, NameLoc);
+    getParser().getStreamer().emitLabel(Sym, NameLoc);
+    bool AtEOL = getLexer().is(AsmToken::EndOfStatement) ||
+                 getLexer().is(AsmToken::Eof) ||
+                 getLexer().is(AsmToken::RCurly);
+    onLabelParsed(Sym);
+
+    if (AtEOL || getLexer().is(AsmToken::EndOfStatement) ||
+        getLexer().is(AsmToken::Eof) || getLexer().is(AsmToken::RCurly)) {
+      Operands.push_back(IA64Operand::createToken("__ia64_noop", NameLoc));
+      return false;
+    }
+
+    SMLoc NextLoc = getLoc();
+    StringRef NextName = getTok().getString();
+    getParser().Lex();
+    return parseInstruction(Info, NextName, NextLoc, Operands);
+  }
+
+  // 2a. IAS Windows COFF `.proc foo` entry label (`foo:` -> emits `.foo:`).
+  // Note: AsmParser lowercases `Name` before calling parseInstruction(), so
+  // look up by lowercased key and recover the original case-sensitive name.
+  if (IASMode && isCOFF() && Name != "(" && getLexer().is(AsmToken::Colon)) {
+    auto ProcIt = ActiveIASProcNames.find(Name);
+    if (ProcIt != ActiveIASProcNames.end()) {
+      getParser().Lex(); // Eat ':'.
+      StringRef OrigName = ProcIt->second;
+      auto AliasIt = SymbolAliases.find(OrigName);
+      StringRef FinalLabel =
+          (AliasIt != SymbolAliases.end()) ? StringRef(AliasIt->second) : OrigName;
+      MCSymbol *Sym = getContext().getOrCreateSymbol(("." + FinalLabel).str());
+      doBeforeLabelEmit(Sym, NameLoc);
+      getParser().getStreamer().emitLabel(Sym, NameLoc);
+      bool AtEOL = getLexer().is(AsmToken::EndOfStatement) ||
+                   getLexer().is(AsmToken::Eof) ||
+                   getLexer().is(AsmToken::RCurly);
+      onLabelParsed(Sym);
+
+      if (AtEOL || getLexer().is(AsmToken::EndOfStatement) ||
+          getLexer().is(AsmToken::Eof) || getLexer().is(AsmToken::RCurly)) {
+        Operands.push_back(IA64Operand::createToken("__ia64_noop", NameLoc));
+        return false;
+      }
+
+      SMLoc NextLoc = getLoc();
+      StringRef NextName = getTok().getString();
+      getParser().Lex();
+      return parseInstruction(Info, NextName, NextLoc, Operands);
+    }
+  }
+
   // 2b. `#`-disambiguated label (`r1#:`, `foo#:`): AsmParser does not treat
   // `ident # :` as a label, so intercept it here.
   if (Name != "(" && getLexer().is(AsmToken::Hash) &&
       getLexer().peekTok().is(AsmToken::Colon)) {
     getParser().Lex(); // Eat '#'.
     getParser().Lex(); // Eat ':'.
-    auto AliasIt = SymbolAliases.find(Name);
+    auto ProcIt = (IASMode && isCOFF()) ? ActiveIASProcNames.find(Name)
+                                        : ActiveIASProcNames.end();
+    StringRef OrigName =
+        (ProcIt != ActiveIASProcNames.end()) ? StringRef(ProcIt->second) : Name;
+    auto AliasIt = SymbolAliases.find(OrigName);
     StringRef FinalLabel =
-        (AliasIt != SymbolAliases.end()) ? StringRef(AliasIt->second) : Name;
-    MCSymbol *Sym = getContext().getOrCreateSymbol(FinalLabel);
+        (AliasIt != SymbolAliases.end()) ? StringRef(AliasIt->second) : OrigName;
+    MCSymbol *Sym =
+        (ProcIt != ActiveIASProcNames.end())
+            ? getContext().getOrCreateSymbol(("." + FinalLabel).str())
+            : getContext().getOrCreateSymbol(FinalLabel);
     doBeforeLabelEmit(Sym, NameLoc);
     getParser().getStreamer().emitLabel(Sym, NameLoc);
+    bool AtEOL = getLexer().is(AsmToken::EndOfStatement) ||
+                 getLexer().is(AsmToken::Eof) ||
+                 getLexer().is(AsmToken::RCurly);
     onLabelParsed(Sym);
 
     // If the label is alone on the line (or before `}`), emit a no-op marker.
-    if (getLexer().is(AsmToken::EndOfStatement) ||
+    if (AtEOL || getLexer().is(AsmToken::EndOfStatement) ||
         getLexer().is(AsmToken::Eof) || getLexer().is(AsmToken::RCurly)) {
-      bool SawStop = false;
-      if (consumeTrailingStopAndEOL(SawStop, /*StopBeforeRCurly=*/true))
-        return true;
-      if (SawStop)
-        Checker.resetGroup();
       Operands.push_back(IA64Operand::createToken("__ia64_noop", NameLoc));
       return false;
     }
@@ -1776,6 +2080,8 @@ bool IA64AsmParser::expandAndFixupInst(MCInst &Inst, SMLoc IDLoc) {
     MCOperand Dst = Inst.getOperand(0);
     MCOperand Src = Inst.getOperand(1);
     int64_t Count = Inst.getOperand(2).getImm();
+    if (Count < 0 || Count > 63)
+      return Error(IDLoc, "shift count out of range (0..63)");
     MCOperand QP = Inst.getOperand(3);
     int64_t Len6 = 64 - Count;
 
@@ -1796,25 +2102,74 @@ bool IA64AsmParser::expandAndFixupInst(MCInst &Inst, SMLoc IDLoc) {
   if (Inst.getOpcode() == IA64::CHK_S_FP)
     ParsedIsGenericUnit = false;
 
+  // 3. In IAS Windows COFF mode, direct branches, calls, and check-branch
+  //    instructions targeting a function symbol declared via `.type sym,
+  //    @function` or `.proc sym` resolve to the dot-prefixed code entry `.sym`
+  //    rather than the `.rdata` Plabel `sym`.
+  if (IASMode && isCOFF()) {
+    unsigned FinalOpc = Inst.getOpcode();
+    const MCInstrDesc &FinalDesc = MII.get(FinalOpc);
+    bool IsCodeTargetInst =
+        FinalDesc.isBranch() || FinalDesc.isCall() ||
+        MII.getName(FinalOpc).starts_with("BRP_") ||
+        FinalOpc == IA64::CHK_S_M || FinalOpc == IA64::CHK_S_I ||
+        FinalOpc == IA64::CHK_S_FP || FinalOpc == IA64::CHK_A_NC_R ||
+        FinalOpc == IA64::CHK_A_CLR_R || FinalOpc == IA64::CHK_A_NC_F ||
+        FinalOpc == IA64::CHK_A_CLR_F || FinalOpc == IA64::FCHKF_S0 ||
+        FinalOpc == IA64::FCHKF_S1 || FinalOpc == IA64::FCHKF_S2 ||
+        FinalOpc == IA64::FCHKF_S3;
+    if (IsCodeTargetInst) {
+      for (unsigned i = 0; i < Inst.getNumOperands(); ++i) {
+        MCOperand &MO = Inst.getOperand(i);
+        if (!MO.isExpr())
+          continue;
+        if (const auto *SRE = dyn_cast<MCSymbolRefExpr>(MO.getExpr())) {
+          if (SRE->getSpecifier() == 0) {
+            StringRef SymName = SRE->getSymbol().getName();
+            if (!SymName.starts_with(".") && COFFFuncSyms.contains(SymName)) {
+              MCSymbol *CodeSym =
+                  getContext().getOrCreateSymbol(("." + SymName).str());
+              MO = MCOperand::createExpr(
+                  MCSymbolRefExpr::create(CodeSym, getContext(), SRE->getLoc()));
+            }
+          }
+        }
+      }
+    }
+  }
+
   Inst.setLoc(IDLoc);
   return false;
 }
 
 bool IA64AsmParser::emitBundle(uint8_t Template, ArrayRef<MCInst> Slots,
-                               SMLoc Loc, MCStreamer &Out) {
+                               SMLoc Loc, MCStreamer &Out,
+                               unsigned GenuineCount, unsigned AddedNopCount) {
+  GenuineSyllables += GenuineCount;
+  AddedNops += AddedNopCount;
+  getTargetStreamer().noteBundleStats(GenuineCount, AddedNopCount);
+
   MCInst Bundle;
   Bundle.setOpcode(IA64::BUNDLE);
   Bundle.setLoc(Loc);
   Bundle.addOperand(MCOperand::createImm(Template & 0x1F));
 
   MCContext &Ctx = getContext();
+  bool ContainsRFI = false;
   for (const MCInst &S : Slots) {
+    if (S.getOpcode() == IA64::RFI)
+      ContainsRFI = true;
     MCInst *Sub = Ctx.createMCInst();
     *Sub = S;
     Bundle.addOperand(MCOperand::createInst(Sub));
   }
 
   Out.emitInstruction(Bundle, getSTI());
+
+  // `-f rfi` errata workaround: insert a canonical NOP bundle immediately
+  // following any bundle containing `rfi`.
+  if (ErrataRFI && ContainsRFI)
+    return emitStopNopBundle(Loc, Out);
   return false;
 }
 
@@ -1845,7 +2200,9 @@ bool IA64AsmParser::finishExplicitBundle(SMLoc Loc, bool TrailingStop,
     }
     if (TrailingStop)
       Checker.resetGroup();
-    return emitBundle(FinalTpl, Emitted, Loc, Out);
+    unsigned EmptyNops = (Tpl == 0x04) ? 2U : 3U;
+    return emitBundle(FinalTpl, Emitted, Loc, Out, /*GenuineCount=*/0,
+                      EmptyNops);
   }
 
   if (TrailingStop)
@@ -2060,9 +2417,11 @@ bool IA64AsmParser::finishExplicitBundle(SMLoc Loc, bool TrailingStop,
       EndStop = true;
   }
 
-  // Run IA64MCChecker over every slot in program order.
+  // Run IAS policy checks and IA64MCChecker over every slot in program order.
   for (unsigned i = 0; i < FinalSlots.size(); ++i) {
     SMLoc InstLoc = FinalLocs[i];
+    if (checkIASInstructionPolicy(FinalSlots[i], InstLoc))
+      return true;
     SmallVector<std::string, 4> SingleDiags;
     if (IA64MCChecker::checkSingleInstruction(FinalSlots[i], MII,
                                               SingleDiags)) {
@@ -2072,26 +2431,67 @@ bool IA64AsmParser::finishExplicitBundle(SMLoc Loc, bool TrailingStop,
     }
     SmallVector<std::string, 4> DVDiags;
     Checker.checkInstruction(FinalSlots[i], MII, DVDiags);
+    bool HadDVErr = false;
     for (const std::string &Msg : DVDiags)
-      Warning(InstLoc, Msg);
+      if (emitDVDiagnostic(InstLoc, Msg))
+        HadDVErr = true;
+    if (HadDVErr)
+      return true;
+    if (ErrataLdfCheck && IA64MCChecker::isFPLoadInstruction(FinalSlots[i], MII)) {
+      bool HasStopAfterSlot =
+          (!IsMLXTpl && TI.MidStopSlot == static_cast<int8_t>(i)) ||
+          (i + 1 == FinalSlots.size() && EndStop);
+      if (!HasStopAfterSlot) {
+        if (Warning(InstLoc, "floating-point load without trailing stop bit "
+                             "(-f ldf_check)"))
+          return true;
+      }
+    }
+    if (CloseFCalls && MII.get(FinalSlots[i].getOpcode()).isCall()) {
+      for (const MCOperand &MO : FinalSlots[i]) {
+        if (MO.isExpr()) {
+          if (const auto *SRE = dyn_cast<MCSymbolRefExpr>(MO.getExpr()))
+            SRE->getSymbol().setUsedInReloc();
+        }
+      }
+    }
     Checker.recordInstruction(FinalSlots[i], MII);
-    if (!IsMLXTpl && TI.MidStopSlot == static_cast<int8_t>(i))
+    if ((!IsMLXTpl && TI.MidStopSlot == static_cast<int8_t>(i)) ||
+        (IndirectBranchMode == "exit" &&
+         MII.get(FinalSlots[i].getOpcode()).isIndirectBranch()))
       Checker.resetGroup();
   }
   if (EndStop)
     Checker.resetGroup();
 
   uint8_t FinalTpl = static_cast<uint8_t>((Tpl & 0x1E) | (EndStop ? 1 : 0));
-  return emitBundle(FinalTpl, FinalSlots, Loc, Out);
+  unsigned GenuineCnt = static_cast<unsigned>(Slots.size());
+  unsigned TotalSlots = IsMLXTpl ? 2U : 3U;
+  unsigned AddedNopCnt = TotalSlots > GenuineCnt ? (TotalSlots - GenuineCnt) : 0U;
+  return emitBundle(FinalTpl, FinalSlots, Loc, Out, GenuineCnt, AddedNopCnt);
 }
 
 bool IA64AsmParser::pushStandaloneInsn(PendingInsn &&PI, MCStreamer &Out) {
+  if (checkIASInstructionPolicy(PI.Inst, PI.Loc))
+    return true;
+
   // Single-instruction architectural faults are always hard errors.
   SmallVector<std::string, 4> SingleDiags;
   if (IA64MCChecker::checkSingleInstruction(PI.Inst, MII, SingleDiags)) {
     for (const std::string &Msg : SingleDiags)
       Error(PI.Loc, Msg);
     return true;
+  }
+
+  // `-f ldf_check` errata workaround for floating-point loads.
+  if (ErrataLdfCheck && IA64MCChecker::isFPLoadInstruction(PI.Inst, MII)) {
+    if (Mode == BundleMode::Auto)
+      PI.StopAfter = true;
+    else if (!PI.StopAfter) {
+      if (Warning(PI.Loc, "floating-point load without trailing stop bit "
+                          "(-f ldf_check)"))
+        return true;
+    }
   }
 
   SmallVector<std::string, 4> DVDiags;
@@ -2113,19 +2513,37 @@ bool IA64AsmParser::pushStandaloneInsn(PendingInsn &&PI, MCStreamer &Out) {
       // Cross-group serialization warnings (srlz.d / srlz.i) cannot be fixed
       // by inserting a stop bit; surface them to the user.
       for (const std::string &Msg : DVDiags)
-        Warning(PI.Loc, Msg);
+        if (Warning(PI.Loc, Msg))
+          return true;
     }
   } else {
-    // Explicit mode: emit all DV and serialization warnings rather than
-    // silently inserting stop bits.
+    // Explicit mode: emit all DV and serialization diagnostics (errors under
+    // `-X explicit`, warnings otherwise) rather than silently inserting stops.
+    bool HadDVErr = false;
     for (const std::string &Msg : DVDiags)
-      Warning(PI.Loc, Msg);
+      if (emitDVDiagnostic(PI.Loc, Msg))
+        HadDVErr = true;
+    if (HadDVErr)
+      return true;
+  }
+
+  // `-N close_fcalls`: mark call target symbols as used in relocation so
+  // global function calls are preserved for linker resolution.
+  if (CloseFCalls && MII.get(PI.Inst.getOpcode()).isCall()) {
+    for (const MCOperand &MO : PI.Inst) {
+      if (MO.isExpr()) {
+        if (const auto *SRE = dyn_cast<MCSymbolRefExpr>(MO.getExpr()))
+          SRE->getSymbol().setUsedInReloc();
+      }
+    }
   }
 
   Checker.recordInstruction(PI.Inst, MII);
 
   bool EndGroupAfter =
-      PI.StopAfter || IA64::isPlaceLast(MII.get(PI.Inst.getOpcode()).TSFlags);
+      PI.StopAfter || IA64::isPlaceLast(MII.get(PI.Inst.getOpcode()).TSFlags) ||
+      (IndirectBranchMode == "exit" &&
+       MII.get(PI.Inst.getOpcode()).isIndirectBranch());
   if (EndGroupAfter) {
     PI.StopAfter = true;
     Checker.resetGroup();
@@ -2163,7 +2581,8 @@ bool IA64AsmParser::tryPackN(unsigned N, MCStreamer &Out, bool ForceEndStop) {
       PendingQueue.pop_front();
       PendingQueue.pop_front();
       return !emitBundle(static_cast<uint8_t>(0x04 | (EndStop ? 1 : 0)),
-                         {S0, SX}, Loc, Out);
+                         {S0, SX}, Loc, Out, /*GenuineCount=*/2,
+                         /*AddedNopCount=*/0);
     }
   }
 
@@ -2220,7 +2639,8 @@ bool IA64AsmParser::tryPackN(unsigned N, MCStreamer &Out, bool ForceEndStop) {
         PendingQueue.pop_front();
         PendingQueue.pop_front();
         return !emitBundle(static_cast<uint8_t>(Tpl | (EndStop ? 1 : 0)),
-                           {S0, S1, S2}, Loc, Out);
+                           {S0, S1, S2}, Loc, Out, /*GenuineCount=*/3,
+                           /*AddedNopCount=*/0);
       }
     }
     return false;
@@ -2302,7 +2722,8 @@ bool IA64AsmParser::tryPackN(unsigned N, MCStreamer &Out, bool ForceEndStop) {
         PendingQueue.pop_front();
         PendingQueue.pop_front();
         return !emitBundle(static_cast<uint8_t>(Tpl | (EndStop ? 1 : 0)),
-                           {Slots[0], Slots[1], Slots[2]}, Loc, Out);
+                           {Slots[0], Slots[1], Slots[2]}, Loc, Out,
+                           /*GenuineCount=*/2, /*AddedNopCount=*/1);
       }
     }
     return false;
@@ -2320,7 +2741,8 @@ bool IA64AsmParser::tryPackN(unsigned N, MCStreamer &Out, bool ForceEndStop) {
     MCInst SX = P0.Inst;
     PendingQueue.pop_front();
     return !emitBundle(static_cast<uint8_t>(0x04 | (EndStop ? 1 : 0)),
-                       {S0, SX}, Loc, Out);
+                       {S0, SX}, Loc, Out, /*GenuineCount=*/1,
+                       /*AddedNopCount=*/1);
   }
 
   // PlaceLast M-unit ops (itc.d, itc.i, ptc.g, ptc.ga) MUST use M;;MI so the
@@ -2331,7 +2753,8 @@ bool IA64AsmParser::tryPackN(unsigned N, MCStreamer &Out, bool ForceEndStop) {
     MCInst S2 = makeCanonicalNop(IA64::UnitI);
     PendingQueue.pop_front();
     return !emitBundle(static_cast<uint8_t>(0x0A | (EndStop ? 1 : 0)),
-                       {S0, S1, S2}, Loc, Out);
+                       {S0, S1, S2}, Loc, Out, /*GenuineCount=*/1,
+                       /*AddedNopCount=*/2);
   }
 
   // PlaceSlot2 (counted/modulo branches) MUST occupy slot 2.
@@ -2341,7 +2764,8 @@ bool IA64AsmParser::tryPackN(unsigned N, MCStreamer &Out, bool ForceEndStop) {
     MCInst S2 = P0.Inst;
     PendingQueue.pop_front();
     return !emitBundle(static_cast<uint8_t>(0x10 | (EndStop ? 1 : 0)),
-                       {S0, S1, S2}, Loc, Out);
+                       {S0, S1, S2}, Loc, Out, /*GenuineCount=*/1,
+                       /*AddedNopCount=*/2);
   }
 
   IA64::UnitKind U = IA64::getUnitKind(TS);
@@ -2370,7 +2794,8 @@ bool IA64AsmParser::tryPackN(unsigned N, MCStreamer &Out, bool ForceEndStop) {
     adaptGenericInstToUnit(Slots[SlotIdx], TI.SlotUnits[SlotIdx], true);
   PendingQueue.pop_front();
   return !emitBundle(static_cast<uint8_t>(Tpl | (EndStop ? 1 : 0)),
-                     {Slots[0], Slots[1], Slots[2]}, Loc, Out);
+                     {Slots[0], Slots[1], Slots[2]}, Loc, Out,
+                     /*GenuineCount=*/1, /*AddedNopCount=*/2);
 }
 
 bool IA64AsmParser::packFrontOfQueue(MCStreamer &Out, bool ForceDrainAll,
@@ -2399,7 +2824,7 @@ bool IA64AsmParser::packFrontOfQueue(MCStreamer &Out, bool ForceDrainAll,
   return false;
 }
 
-void IA64AsmParser::emitPendingData(StringRef DirName, OperandVector &Operands,
+bool IA64AsmParser::emitPendingData(StringRef DirName, OperandVector &Operands,
                                     MCStreamer &Out) {
   flushPendingInstructions(Out);
 
@@ -2416,7 +2841,7 @@ void IA64AsmParser::emitPendingData(StringRef DirName, OperandVector &Operands,
       if (NullTerm)
         Out.emitIntValue(0, 1);
     }
-    return;
+    return false;
   }
 
   // IAS dataN auto-aligns to natural alignment unless `.ua` is specified.
@@ -2428,6 +2853,13 @@ void IA64AsmParser::emitPendingData(StringRef DirName, OperandVector &Operands,
     const MCExpr *Expr = Op.getImm();
     if (ElemSize <= 8) {
       int64_t ConstVal = 0;
+      if (ElemSize == 4 && IsILP32 && !SuppressW32 &&
+          Expr->evaluateAsAbsolute(ConstVal) && !isInt<32>(ConstVal) &&
+          !isUInt<32>(ConstVal)) {
+        if (Warning(Op.getStartLoc(),
+                    "value exceeds 32-bit ILP32 range (-N w32 to suppress)"))
+          return true;
+      }
       if (IsBigEndianData && Expr->evaluateAsAbsolute(ConstVal)) {
         uint64_t UVal = static_cast<uint64_t>(ConstVal);
         uint8_t Buf[8];
@@ -2442,6 +2874,7 @@ void IA64AsmParser::emitPendingData(StringRef DirName, OperandVector &Operands,
       Out.emitIntValue(0, 8);
     }
   }
+  return false;
 }
 
 bool IA64AsmParser::matchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
@@ -2482,8 +2915,7 @@ bool IA64AsmParser::matchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
     return false;
   if (First.isToken() && First.getToken() == "__ia64_data") {
     StringRef DirName = static_cast<IA64Operand &>(*Operands[1]).getToken();
-    emitPendingData(DirName, Operands, Out);
-    return false;
+    return emitPendingData(DirName, Operands, Out);
   }
 
   // 4. Match IA-64 instruction via TableGen matcher.
@@ -2871,13 +3303,32 @@ bool IA64AsmParser::parseDirectiveProc() {
                    /*TerminateGroupAtEnd=*/true);
   Checker.resetAll();
 
+  MCStreamer &Out = getParser().getStreamer();
   SmallVector<MCSymbol *, 4> Syms;
   while (true) {
     StringRef Name;
     SMLoc EndLoc;
     if (parseSymbolNameWithHash(Name, EndLoc))
       return true;
-    Syms.push_back(getContext().getOrCreateSymbol(Name));
+    if (IASMode && isCOFF() && !Name.starts_with(".")) {
+      if (COFFGlobalSyms.contains(Name) || COFFFuncSyms.contains(Name)) {
+        // Global or `@function`-typed proc: split into `.Name` code entry and
+        // `.rdata` Plabel `Name` (Windows IA-64 COFF ABI).
+        COFFFuncSyms.insert(Name);
+        ActiveIASProcNames[Name.lower()] = Name.str();
+        MCSymbol *CodeSym = getContext().getOrCreateSymbol(("." + Name).str());
+        if (COFFGlobalSyms.contains(Name))
+          Out.emitSymbolAttribute(CodeSym, MCSA_Global);
+        Syms.push_back(CodeSym);
+      } else {
+        // Defer dual-symbol split until `.global Name` appears (or keep as a
+        // plain local code label for SEH funclets like `__filter$LN8.*`).
+        DeferredIASProcNames.insert(Name);
+        Syms.push_back(getContext().getOrCreateSymbol(Name));
+      }
+    } else {
+      Syms.push_back(getContext().getOrCreateSymbol(Name));
+    }
     if (!getLexer().is(AsmToken::Comma))
       break;
     getParser().Lex();
@@ -2901,10 +3352,22 @@ bool IA64AsmParser::parseDirectiveEndp() {
     SMLoc EndLoc;
     if (parseSymbolNameWithHash(Name, EndLoc))
       return true;
-    Syms.push_back(getContext().getOrCreateSymbol(Name));
+    if (IASMode && isCOFF() && !Name.starts_with(".") &&
+        ActiveIASProcNames.contains(Name.lower())) {
+      Syms.push_back(getContext().getOrCreateSymbol(("." + Name).str()));
+      ActiveIASProcNames.erase(Name.lower());
+    } else {
+      if (IASMode && isCOFF())
+        DeferredIASProcNames.erase(Name);
+      Syms.push_back(getContext().getOrCreateSymbol(Name));
+    }
     if (!getLexer().is(AsmToken::Comma))
       break;
     getParser().Lex();
+  }
+  if (Syms.empty() && IASMode && isCOFF()) {
+    ActiveIASProcNames.clear();
+    DeferredIASProcNames.clear();
   }
   if (parseDirectiveEOL())
     return true;
@@ -2922,6 +3385,21 @@ bool IA64AsmParser::parseDirectiveSymAttr(MCSymbolAttr Attr) {
       return true;
     MCSymbol *Sym = getContext().getOrCreateSymbol(Name);
     Out.emitSymbolAttribute(Sym, Attr);
+    if (IASMode && isCOFF() && Attr == MCSA_Global && !Name.starts_with(".")) {
+      COFFGlobalSyms.insert(Name);
+      if (DeferredIASProcNames.erase(Name)) {
+        // `.global foo` appeared right after `.proc foo` (before `foo:`):
+        // promote the active procedure to dual-symbol `.foo` + `foo` Plabel.
+        COFFFuncSyms.insert(Name);
+        ActiveIASProcNames[Name.lower()] = Name.str();
+        MCSymbol *CodeSym = getContext().getOrCreateSymbol(("." + Name).str());
+        Out.emitSymbolAttribute(CodeSym, MCSA_Global);
+        getTargetStreamer().promoteProcSymbol(Sym, CodeSym);
+      } else if (ActiveIASProcNames.contains(Name.lower())) {
+        MCSymbol *CodeSym = getContext().getOrCreateSymbol(("." + Name).str());
+        Out.emitSymbolAttribute(CodeSym, MCSA_Global);
+      }
+    }
     if (!getLexer().is(AsmToken::Comma))
       break;
     getParser().Lex();
@@ -2941,6 +3419,13 @@ bool IA64AsmParser::parseDirectiveData(unsigned ElemSize, bool Unaligned) {
       return true;
     if (ElemSize <= 8) {
       int64_t ConstVal = 0;
+      if (ElemSize == 4 && IsILP32 && !SuppressW32 &&
+          Expr->evaluateAsAbsolute(ConstVal) && !isInt<32>(ConstVal) &&
+          !isUInt<32>(ConstVal)) {
+        if (Warning(ExprLoc,
+                    "value exceeds 32-bit ILP32 range (-N w32 to suppress)"))
+          return true;
+      }
       if (IsBigEndianData && Expr->evaluateAsAbsolute(ConstVal)) {
         uint64_t UVal = static_cast<uint64_t>(ConstVal);
         uint8_t Buf[8];
@@ -3019,7 +3504,8 @@ bool IA64AsmParser::parseDirectiveString(bool NullTerm) {
 
 bool IA64AsmParser::parseDirectiveSectionIAS() {
   // Handle IAS-style `.section name, "flags", "progbits"|"nobits" [, entsize]`
-  // and short data `"s"` flag on both COFF and ELF.
+  // and IAS COFF COMDAT `.section name = "flags", "comdat" [, assoc_sec]`,
+  // plus short data `"s"` flag on both COFF and ELF.
   StringRef SecName;
   if (getLexer().is(AsmToken::String)) {
     std::string Unquoted;
@@ -3027,9 +3513,11 @@ bool IA64AsmParser::parseDirectiveSectionIAS() {
       return true;
     SecName = getContext().allocateString(Unquoted);
   } else {
-    // Support dotted/hyphenated section names (e.g. `.text-foo`, `.rodata.str1.1`).
+    // Support dotted/hyphenated/??. section names (e.g. `.text-foo`,
+    // `.rodata.str1.1`, `??.pdata`, `??.test_seh`).
     std::string NameBuf;
     while (!getLexer().is(AsmToken::Comma) &&
+           !getLexer().is(AsmToken::Equal) &&
            !getLexer().is(AsmToken::EndOfStatement) &&
            !getLexer().is(AsmToken::Eof)) {
       NameBuf += getTok().getString();
@@ -3042,8 +3530,10 @@ bool IA64AsmParser::parseDirectiveSectionIAS() {
 
   std::string FlagsStr;
   std::string TypeStr = "progbits";
+  std::string AssocSecName;
   unsigned EntrySize = 0;
-  if (getLexer().is(AsmToken::Comma)) {
+  bool IsEqualSyntax = getLexer().is(AsmToken::Equal);
+  if (IsEqualSyntax || getLexer().is(AsmToken::Comma)) {
     getParser().Lex();
     if (getLexer().is(AsmToken::String)) {
       if (getParser().parseEscapedString(FlagsStr))
@@ -3067,16 +3557,31 @@ bool IA64AsmParser::parseDirectiveSectionIAS() {
         TypeStr = getTok().getString().lower();
         getParser().Lex();
       }
-      // Optional 4th argument: entry size for ELF SHF_MERGE sections.
+      // Optional 4th argument: associative section name for IAS COFF COMDAT,
+      // or entry size for ELF SHF_MERGE sections.
       if (getLexer().is(AsmToken::Comma)) {
         getParser().Lex();
-        int64_t EntVal = 0;
-        SMLoc EntLoc = getLoc();
-        if (getParser().parseAbsoluteExpression(EntVal))
-          return true;
-        if (EntVal < 0)
-          return Error(EntLoc, "section entry size must be non-negative");
-        EntrySize = static_cast<unsigned>(EntVal);
+        if (StringRef(TypeStr).equals_insensitive("comdat")) {
+          if (getLexer().is(AsmToken::String)) {
+            if (getParser().parseEscapedString(AssocSecName))
+              return true;
+          } else {
+            while (!getLexer().is(AsmToken::Comma) &&
+                   !getLexer().is(AsmToken::EndOfStatement) &&
+                   !getLexer().is(AsmToken::Eof)) {
+              AssocSecName += getTok().getString();
+              getParser().Lex();
+            }
+          }
+        } else {
+          int64_t EntVal = 0;
+          SMLoc EntLoc = getLoc();
+          if (getParser().parseAbsoluteExpression(EntVal))
+            return true;
+          if (EntVal < 0)
+            return Error(EntLoc, "section entry size must be non-negative");
+          EntrySize = static_cast<unsigned>(EntVal);
+        }
       }
     }
   }
@@ -3085,6 +3590,11 @@ bool IA64AsmParser::parseDirectiveSectionIAS() {
 
   bool IsNoBits = StringRef(TypeStr).equals_insensitive("nobits");
   MCStreamer &Out = getParser().getStreamer();
+
+  // Resolve `.secalias` mappings if present.
+  auto AliasIt = SectionAliases.find(SecName);
+  if (AliasIt != SectionAliases.end())
+    SecName = AliasIt->second;
 
   if (isCOFF()) {
     unsigned Chars = COFF::IMAGE_SCN_MEM_READ;
@@ -3112,7 +3622,18 @@ bool IA64AsmParser::parseDirectiveSectionIAS() {
     if (IsShort)
       Chars |= COFF::IMAGE_SCN_GPREL;
 
-    MCSection *Sec = getContext().getCOFFSection(SecName, Chars);
+    // For IAS COFF COMDAT sections (`.section ??.pdata = "aA", "comdat",
+    // .pdata` or `.section ??.fn = "axD", "comdat"`), map synthetic `??.`
+    // section aliases to their base COFF section name.
+    StringRef FinalSecName = SecName;
+    if (IsEqualSyntax || StringRef(TypeStr).equals_insensitive("comdat")) {
+      if (!AssocSecName.empty())
+        FinalSecName = getContext().allocateString(AssocSecName);
+      else if (FinalSecName.starts_with("??."))
+        FinalSecName = IsCode ? ".text" : ".rdata";
+    }
+
+    MCSection *Sec = getContext().getCOFFSection(FinalSecName, Chars);
     Out.switchSection(Sec);
   } else {
     unsigned Flags = 0;
@@ -3199,9 +3720,22 @@ bool IA64AsmParser::parseDirectiveTypeIAS() {
     else if (TypeName == "gnu_unique_object")
       getParser().getStreamer().emitSymbolAttribute(
           Sym, MCSA_ELF_TypeGnuUniqueObject);
+  } else if (IASMode && isCOFF() && TypeName == "function" &&
+             !SymName.starts_with(".")) {
+    // In IAS Windows COFF mode, `.type sym, @function` marks `sym` as a
+    // function descriptor (Plabel) whose code entry point is `.sym`. Do NOT
+    // eagerly emit `MCSA_Global` on `.sym` for externals, so Plabel-only refs
+    // (such as `.personality ext_handler`) never create phantom `.ext_handler`
+    // undefined symbols.
+    COFFFuncSyms.insert(SymName);
+    if (DeferredIASProcNames.erase(SymName)) {
+      ActiveIASProcNames[SymName.lower()] = SymName.str();
+      MCSymbol *CodeSym = getContext().getOrCreateSymbol(("." + SymName).str());
+      if (COFFGlobalSyms.contains(SymName))
+        getParser().getStreamer().emitSymbolAttribute(CodeSym, MCSA_Global);
+      getTargetStreamer().promoteProcSymbol(Sym, CodeSym);
+    }
   }
-  // On Windows COFF, `.type ext_fn, @function` is an IAS metadata declaration
-  // that requires no extra COFF `.def` block (plabels handle function typing).
   return false;
 }
 
@@ -3260,6 +3794,82 @@ bool IA64AsmParser::parseDirectiveAlias() {
   if (parseDirectiveEOL())
     return true;
   SymbolAliases[AliasName] = std::move(ExtName);
+  return false;
+}
+
+bool IA64AsmParser::parseDirectiveRadix() {
+  // IAS `.radix D|H|O|B` (or numeric 10|16|8|2).
+  unsigned Radix = 10;
+  SMLoc ArgLoc = getLoc();
+  if (getLexer().is(AsmToken::Identifier)) {
+    std::string Kind = getTok().getString().lower();
+    getParser().Lex();
+    if (Kind == "d" || Kind == "dec" || Kind == "decimal")
+      Radix = 10;
+    else if (Kind == "h" || Kind == "hex" || Kind == "hexadecimal")
+      Radix = 16;
+    else if (Kind == "o" || Kind == "q" || Kind == "oct" || Kind == "octal")
+      Radix = 8;
+    else if (Kind == "b" || Kind == "bin" || Kind == "binary")
+      Radix = 2;
+    else
+      return Error(ArgLoc, "expected radix 'D', 'H', 'O', or 'B' in '.radix'");
+  } else {
+    int64_t Val = 0;
+    if (getParser().parseAbsoluteExpression(Val))
+      return true;
+    if (Val != 2 && Val != 8 && Val != 10 && Val != 16)
+      return Error(ArgLoc, "'.radix' value must be 2, 8, 10, or 16");
+    Radix = static_cast<unsigned>(Val);
+  }
+  if (parseDirectiveEOL())
+    return true;
+
+  getLexer().setLexMasmIntegers(true);
+  getLexer().setMasmDefaultRadix(Radix);
+  // Keep `0x...` hex prefixes working under decimal radix; enable MASM default
+  // radix only for non-decimal default radices (H/O/B).
+  getLexer().useMasmDefaultRadix(Radix != 10);
+  return false;
+}
+
+bool IA64AsmParser::parseDirectiveSecAlias() {
+  // IAS `.secalias alias_name, "real_section_name"`.
+  std::string AliasName;
+  if (getLexer().is(AsmToken::String)) {
+    if (getParser().parseEscapedString(AliasName))
+      return true;
+  } else {
+    while (!getLexer().is(AsmToken::Comma) &&
+           !getLexer().is(AsmToken::EndOfStatement) &&
+           !getLexer().is(AsmToken::Eof)) {
+      AliasName += getTok().getString();
+      getParser().Lex();
+    }
+  }
+  if (AliasName.empty())
+    return Error(getLoc(), "expected section alias name in '.secalias'");
+  if (!getLexer().is(AsmToken::Comma))
+    return Error(getLoc(), "expected ',' in '.secalias' directive");
+  getParser().Lex();
+
+  std::string RealName;
+  if (getLexer().is(AsmToken::String)) {
+    if (getParser().parseEscapedString(RealName))
+      return true;
+  } else {
+    while (!getLexer().is(AsmToken::EndOfStatement) &&
+           !getLexer().is(AsmToken::Eof)) {
+      RealName += getTok().getString();
+      getParser().Lex();
+    }
+  }
+  if (RealName.empty())
+    return Error(getLoc(), "expected target section name in '.secalias'");
+  if (parseDirectiveEOL())
+    return true;
+
+  SectionAliases[AliasName] = RealName;
   return false;
 }
 
@@ -3681,7 +4291,7 @@ ParseStatus IA64AsmParser::parseDirective(AsmToken DirectiveID) {
   // Register stack & rotating register directives.
   if (Dir == ".regstk")
     return parseDirectiveRegstk();
-  if (Dir == ".rotr")
+  if (Dir == ".rotr" || Dir == ".rotg")
     return parseDirectiveRot('r');
   if (Dir == ".rotf")
     return parseDirectiveRot('f');
@@ -3711,14 +4321,36 @@ ParseStatus IA64AsmParser::parseDirective(AsmToken DirectiveID) {
     getParser().eatToEndOfStatement();
     return ParseStatus::Success;
   }
+  if (Dir == ".vreg.family" || Dir == ".vreg.safe_across_calls" ||
+      Dir == ".vreg.var" || Dir == ".vreg.undef") {
+    if (!VRALMode && Warning(Loc, "virtual register directive '" + IDVal +
+                                      "' requires '-X vral'"))
+      return ParseStatus::Failure;
+    getParser().eatToEndOfStatement();
+    return ParseStatus::Success;
+  }
   if (Dir == ".alias")
     return parseDirectiveAlias();
+  if (Dir == ".radix")
+    return parseDirectiveRadix();
+  if (Dir == ".secalias")
+    return parseDirectiveSecAlias();
 
   // Procedure framing.
   if (Dir == ".proc")
     return parseDirectiveProc();
   if (Dir == ".endp")
     return parseDirectiveEndp();
+
+  // In `-X unwind` automatic unwind generation mode, warn and ignore manual
+  // unwind directives (matching Intel IAS empirically).
+  if (AutoUnwindMode && isAutoUnwindIgnoredDirective(Dir)) {
+    if (Warning(Loc, "Directive " + IDVal +
+                         " is ignored in the unwind generation mode"))
+      return ParseStatus::Failure;
+    getParser().eatToEndOfStatement();
+    return ParseStatus::Success;
+  }
 
   // Unwind directives.
   if (Dir == ".prologue")
@@ -3840,6 +4472,8 @@ ParseStatus IA64AsmParser::parseDirective(AsmToken DirectiveID) {
     return parseDirectiveXData(1, true, true, false);
   if (Dir == ".xstringz")
     return parseDirectiveXData(1, true, true, true);
+  if (Dir == ".string")
+    return parseDirectiveString(/*NullTerm=*/false);
   if (Dir == ".stringz")
     return parseDirectiveString(/*NullTerm=*/true);
 
@@ -3858,18 +4492,41 @@ ParseStatus IA64AsmParser::parseDirective(AsmToken DirectiveID) {
     return parseDirectiveCommon(/*IsLocal=*/true);
 
   // IAS `.section name, "flags", "progbits"` (quoted 3rd arg or `"s"` flag,
-  // supporting hyphenated section names like `.text-foo`).
+  // supporting hyphenated section names like `.text-foo`), IAS COFF COMDAT
+  // `.section name = "flags", "comdat" [, assoc_sec]`, and `.secalias` names.
   if (Dir == ".section") {
     AsmToken Peek[10];
     size_t Cnt = getLexer().peekTokens(Peek, /*ShouldSkipSpace=*/true);
+
+    // Check if the section name (including multi-token `??.foo`) matches a
+    // `.secalias` entry.
+    if (!SectionAliases.empty() && !getLexer().is(AsmToken::EndOfStatement) &&
+        !getLexer().is(AsmToken::Eof)) {
+      std::string Candidate = getTok().getString().str();
+      for (size_t i = 0; i < Cnt; ++i) {
+        if (Peek[i].is(AsmToken::Comma) || Peek[i].is(AsmToken::Equal) ||
+            Peek[i].is(AsmToken::EndOfStatement) || Peek[i].is(AsmToken::Eof))
+          break;
+        Candidate += Peek[i].getString();
+      }
+      if (SectionAliases.contains(Candidate))
+        return parseDirectiveSectionIAS();
+    }
     bool IsIAS3Arg = false;
     bool HasShortFlag = false;
+    bool IsIASEqualComdat = false;
     for (size_t i = 0; i + 1 < Cnt; ++i) {
       if (Peek[i].is(AsmToken::EndOfStatement))
         break;
+      if (Peek[i].is(AsmToken::Equal) && Peek[i + 1].is(AsmToken::String)) {
+        IsIASEqualComdat = true;
+        break;
+      }
       if (Peek[i].is(AsmToken::Comma) && Peek[i + 1].is(AsmToken::String)) {
         StringRef FlagsTok = Peek[i + 1].getString();
-        if (FlagsTok.contains('s'))
+        // On COFF outside IAS mode, do not hijack 2-arg GNU COFF `.section
+        // .shared, "drws"` where `'s'` means IMAGE_SCN_MEM_SHARED.
+        if (FlagsTok.contains('s') && (!isCOFF() || IASMode))
           HasShortFlag = true;
         if (i + 3 < Cnt && Peek[i + 2].is(AsmToken::Comma) &&
             Peek[i + 3].is(AsmToken::String))
@@ -3877,7 +4534,7 @@ ParseStatus IA64AsmParser::parseDirective(AsmToken DirectiveID) {
         break;
       }
     }
-    if (IsIAS3Arg || HasShortFlag)
+    if (IsIAS3Arg || HasShortFlag || IsIASEqualComdat)
       return parseDirectiveSectionIAS();
     return ParseStatus::NoMatch;
   }

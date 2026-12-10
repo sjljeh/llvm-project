@@ -404,6 +404,21 @@ void IA64TargetObjectStreamer::emitProc(ArrayRef<MCSymbol *> Syms) {
   onBeginProc(Syms);
 }
 
+void IA64TargetObjectStreamer::promoteProcSymbol(MCSymbol *OldSym,
+                                                 MCSymbol *NewSym) {
+  if (!CurProc.Active)
+    return;
+  bool Updated = false;
+  for (MCSymbol *&S : CurProc.ProcSyms) {
+    if (S == OldSym) {
+      S = NewSym;
+      Updated = true;
+    }
+  }
+  if (Updated)
+    onBeginProc({NewSym});
+}
+
 void IA64TargetObjectStreamer::emitUnwindPrologue(uint32_t Mask,
                                                   int32_t GrSave) {
   if (!CurProc.Active)
