@@ -1,0 +1,1110 @@
+//===-- IA64ExpandPseudo.cpp - Expand IA-64 CodeGen Pseudos ---------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// Expands post-RA / post-RSE-finalizer IA-64 CodeGen-only pseudo instructions
+// into architectural IA-64 instructions prior to stop-bit insertion and 128-bit
+// bundle packetization (both Legacy and LLVM 24 NPM passes).
+//
+//===----------------------------------------------------------------------===//
+
+#include "IA64.h"
+#include "IA64InstrInfo.h"
+#include "IA64MachineFunctionInfo.h"
+#include "IA64Subtarget.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/CodeGen/MFPropsModifier.h"
+#include "llvm/CodeGen/MachineBasicBlock.h"
+#include "llvm/CodeGen/MachineFunction.h"
+#include "llvm/CodeGen/MachineFunctionPass.h"
+#include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/CodeGen/MachinePassManager.h"
+#include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/MathExtras.h"
+#include <array>
+#include <cassert>
+
+#define DEBUG_TYPE "ia64-expand-pseudo"
+
+using namespace llvm;
+
+namespace {
+
+static constexpr std::array<MCRegister, 6> FPScratchPool = {
+    IA64::F6, IA64::F7, IA64::F32, IA64::F33, IA64::F34, IA64::F35};
+
+static SmallVector<MCRegister, 6>
+pickFPScratchRegs(ArrayRef<Register> Avoid, unsigned Count) {
+  SmallVector<MCRegister, 6> Res;
+  for (MCRegister R : FPScratchPool) {
+    bool Conflict = false;
+    for (Register A : Avoid) {
+      if (A == R) {
+        Conflict = true;
+        break;
+      }
+    }
+    if (!Conflict) {
+      Res.push_back(R);
+      if (Res.size() == Count)
+        break;
+    }
+  }
+  assert(Res.size() == Count && "Insufficient FP scratch registers");
+  return Res;
+}
+
+static void emitMovImm64(MachineBasicBlock &MBB,
+                         MachineBasicBlock::iterator MBBI, const DebugLoc &DL,
+                         const TargetInstrInfo &TII, Register DstReg,
+                         int64_t Imm, uint32_t MIFlags) {
+  if (isInt<14>(Imm)) {
+    BuildMI(MBB, MBBI, DL, TII.get(IA64::ADDS), DstReg)
+        .addImm(Imm)
+        .addReg(IA64::R0)
+        .addReg(IA64::P0)
+        .setMIFlags(MIFlags);
+    return;
+  }
+  if (isInt<22>(Imm)) {
+    BuildMI(MBB, MBBI, DL, TII.get(IA64::ADDL), DstReg)
+        .addImm(Imm)
+        .addReg(IA64::R0)
+        .addReg(IA64::P0)
+        .setMIFlags(MIFlags);
+    return;
+  }
+  BuildMI(MBB, MBBI, DL, TII.get(IA64::MOVL), DstReg)
+      .addImm(Imm)
+      .addReg(IA64::P0)
+      .setMIFlags(MIFlags);
+}
+
+static void addSymOperandWithFlags(MachineInstrBuilder &MIB,
+                                   const MachineOperand &OrigOp,
+                                   unsigned char NewFlags) {
+  MachineOperand Copy(OrigOp);
+  Copy.setTargetFlags(NewFlags);
+  MIB.add(Copy);
+}
+
+static void copyCallImplicitOperands(const MachineInstr &OrigMI,
+                                     MachineInstrBuilder &NewMI,
+                                     bool SkipB6Def = false) {
+  unsigned FirstImp = OrigMI.getDesc().getNumOperands();
+  for (unsigned I = FirstImp, E = OrigMI.getNumOperands(); I < E; ++I) {
+    const MachineOperand &MO = OrigMI.getOperand(I);
+    if (MO.isRegMask()) {
+      NewMI.add(MO);
+      continue;
+    }
+    if (MO.isReg()) {
+      Register Reg = MO.getReg();
+      // Skip implicit defs/uses already modeled on the target instruction.
+      if (MO.isDef() && (Reg == IA64::B0 || Reg == IA64::AR64))
+        continue;
+      if (SkipB6Def && MO.isDef() && Reg == IA64::B6)
+        continue;
+      if (!MO.isDef() && (Reg == IA64::R1 || Reg == IA64::R12))
+        continue;
+      NewMI.add(MO);
+    }
+  }
+}
+
+static void emitGPRestoreIfNeeded(MachineBasicBlock &MBB,
+                                  MachineBasicBlock::iterator MBBI,
+                                  const DebugLoc &DL,
+                                  const TargetInstrInfo &TII,
+                                  const IA64MachineFunctionInfo *IA64MFI,
+                                  uint32_t MIFlags) {
+  MCRegister SaveGp = IA64MFI->getSaveGpReg();
+  if (!SaveGp)
+    return;
+  BuildMI(MBB, MBBI, DL, TII.get(IA64::ADDS), IA64::R1)
+      .addImm(0)
+      .addReg(SaveGp)
+      .addReg(IA64::P0)
+      .setMIFlags(MIFlags);
+}
+
+/// Expand PSEUDO_LOAD_GLOBAL_ADDR and PSEUDO_LOAD_FPTR into COFF or ELF
+/// GP-relative / linkage-table sequences.
+static void expandLoadSymbolAddr(MachineBasicBlock &MBB, MachineInstr &MI,
+                                 const IA64Subtarget &STI,
+                                 const TargetInstrInfo &TII) {
+  DebugLoc DL = MI.getDebugLoc();
+  uint32_t MIFlags = MI.getFlags();
+  Register DstReg = MI.getOperand(0).getReg();
+  const MachineOperand &SymOp = MI.getOperand(1);
+  unsigned char Flags = SymOp.getTargetFlags();
+  bool IsFptr = (MI.getOpcode() == IA64::PSEUDO_LOAD_FPTR);
+
+  if (IsFptr) {
+    unsigned char AddlFlags = IA64II::MO_LTOFF;
+    if (Flags == IA64II::MO_DLLIMPORT)
+      AddlFlags = IA64II::MO_DLLIMPORT;
+    else if (STI.isTargetELF() || Flags == IA64II::MO_LTOFF_FPTR)
+      AddlFlags = IA64II::MO_LTOFF_FPTR;
+    else
+      AddlFlags = IA64II::MO_LTOFF;
+
+    auto Addl = BuildMI(MBB, MI, DL, TII.get(IA64::ADDL), DstReg);
+    addSymOperandWithFlags(Addl, SymOp, AddlFlags);
+    Addl.addReg(IA64::R1).addReg(IA64::P0).setMIFlags(MIFlags);
+
+    BuildMI(MBB, MI, DL, TII.get(IA64::LD8), DstReg)
+        .addReg(DstReg)
+        .addReg(IA64::P0)
+        .setMIFlags(MIFlags);
+    return;
+  }
+
+  // Direct single-instruction GP-relative / section-relative / TP-relative.
+  if (Flags == IA64II::MO_GPREL) {
+    auto Addl = BuildMI(MBB, MI, DL, TII.get(IA64::ADDL), DstReg);
+    addSymOperandWithFlags(Addl, SymOp, IA64II::MO_GPREL);
+    Addl.addReg(IA64::R1).addReg(IA64::P0).setMIFlags(MIFlags);
+    return;
+  }
+  if (Flags == IA64II::MO_SECREL || Flags == IA64II::MO_TPREL) {
+    auto Addl = BuildMI(MBB, MI, DL, TII.get(IA64::ADDL), DstReg);
+    addSymOperandWithFlags(Addl, SymOp, Flags);
+    Addl.addReg(IA64::R0).addReg(IA64::P0).setMIFlags(MIFlags);
+    return;
+  }
+
+  // ELF linker-relaxable GOT load: addl r = @ltoffx(sym), gp ;; ld8.mov r = [r], sym.
+  if (Flags == IA64II::MO_LTOFFX ||
+      (Flags == IA64II::MO_NO_FLAG && STI.isTargetELF())) {
+    auto Addl = BuildMI(MBB, MI, DL, TII.get(IA64::ADDL), DstReg);
+    addSymOperandWithFlags(Addl, SymOp, IA64II::MO_LTOFFX);
+    Addl.addReg(IA64::R1).addReg(IA64::P0).setMIFlags(MIFlags);
+
+    auto Ld = BuildMI(MBB, MI, DL, TII.get(IA64::LD8_MOV), DstReg)
+                  .addReg(DstReg);
+    addSymOperandWithFlags(Ld, SymOp, IA64II::MO_NO_FLAG);
+    Ld.addReg(IA64::P0).setMIFlags(MIFlags);
+    return;
+  }
+
+  // Windows COFF @ltoff(sym) / __imp_sym or ELF @ltoff(@tprel(sym)) + ld8.
+  unsigned char AddlFlags = (Flags == IA64II::MO_NO_FLAG)
+                                ? static_cast<unsigned char>(IA64II::MO_LTOFF)
+                                : Flags;
+  auto Addl = BuildMI(MBB, MI, DL, TII.get(IA64::ADDL), DstReg);
+  addSymOperandWithFlags(Addl, SymOp, AddlFlags);
+  Addl.addReg(IA64::R1).addReg(IA64::P0).setMIFlags(MIFlags);
+
+  BuildMI(MBB, MI, DL, TII.get(IA64::LD8), DstReg)
+      .addReg(DstReg)
+      .addReg(IA64::P0)
+      .setMIFlags(MIFlags);
+}
+
+/// Expand PSEUDO_MUL64 / PSEUDO_MULH64 / PSEUDO_MULHU64 via FP unit xma.
+static void expandMul64(MachineBasicBlock &MBB, MachineInstr &MI,
+                        const TargetInstrInfo &TII) {
+  DebugLoc DL = MI.getDebugLoc();
+  uint32_t MIFlags = MI.getFlags();
+  Register DstReg = MI.getOperand(0).getReg();
+  const MachineOperand &LHSOp = MI.getOperand(1);
+  const MachineOperand &RHSOp = MI.getOperand(2);
+  Register LHSReg = LHSOp.getReg();
+  Register RHSReg = RHSOp.getReg();
+  bool SameSrc = (LHSReg == RHSReg);
+
+  unsigned XmaOpc = IA64::XMA_L;
+  if (MI.getOpcode() == IA64::PSEUDO_MULH64)
+    XmaOpc = IA64::XMA_H;
+  else if (MI.getOpcode() == IA64::PSEUDO_MULHU64)
+    XmaOpc = IA64::XMA_HU;
+
+  RegState LHSState = getUndefRegState(LHSOp.isUndef()) |
+                      getKillRegState(LHSOp.isKill() && !SameSrc);
+  RegState RHSState = getUndefRegState(RHSOp.isUndef()) |
+                      getKillRegState(RHSOp.isKill() ||
+                                      (SameSrc && LHSOp.isKill()));
+
+  BuildMI(MBB, MI, DL, TII.get(IA64::SETF_SIG), IA64::F6)
+      .addReg(LHSReg, LHSState)
+      .addReg(IA64::P0)
+      .setMIFlags(MIFlags);
+  BuildMI(MBB, MI, DL, TII.get(IA64::SETF_SIG), IA64::F7)
+      .addReg(RHSReg, RHSState)
+      .addReg(IA64::P0)
+      .setMIFlags(MIFlags);
+  BuildMI(MBB, MI, DL, TII.get(XmaOpc), IA64::F6)
+      .addReg(IA64::F6)
+      .addReg(IA64::F7, RegState::Kill)
+      .addReg(IA64::F0)
+      .addReg(IA64::P0)
+      .setMIFlags(MIFlags);
+  BuildMI(MBB, MI, DL, TII.get(IA64::GETF_SIG), DstReg)
+      .addReg(IA64::F6, RegState::Kill)
+      .addReg(IA64::P0)
+      .setMIFlags(MIFlags);
+}
+
+/// Expand PSEUDO_FDIV_S / PSEUDO_FDIV_D using exact IEEE-754 frcpa.s0 +
+/// predicated (p6) Newton-Raphson in sf1 + final IEEE-rounded fma.{s,d}.s0.
+static void expandFDiv(MachineBasicBlock &MBB, MachineInstr &MI,
+                       const TargetInstrInfo &TII, bool IsDouble) {
+  DebugLoc DL = MI.getDebugLoc();
+  uint32_t MIFlags = MI.getFlags();
+  Register Dst = MI.getOperand(0).getReg();
+  const MachineOperand &AOp = MI.getOperand(1);
+  const MachineOperand &BOp = MI.getOperand(2);
+  Register A = AOp.getReg();
+  Register B = BOp.getReg();
+  RegState AUndef = getUndefRegState(AOp.isUndef());
+  RegState BUndef = getUndefRegState(BOp.isUndef());
+
+  auto Scratch = pickFPScratchRegs({Dst, A, B}, 4);
+  MCRegister E = Scratch[0];
+  MCRegister Q = Scratch[1];
+  MCRegister Y = Scratch[2];
+  MCRegister R = Scratch[3];
+
+  // frcpa.s0 computes either an 8.8-bit reciprocal y0 in Dst (p6=1) or the
+  // exact IEEE-754 special-case quotient (0, Inf, NaN, x/0) in Dst (p6=0).
+  BuildMI(MBB, MI, DL, TII.get(IA64::FRCPA_S0), Dst)
+      .addReg(IA64::P6, RegState::Define)
+      .addReg(A, AUndef)
+      .addReg(B, BUndef)
+      .addReg(IA64::P0)
+      .setMIFlags(MIFlags);
+
+  // (p6) e0 = 1 - b * y0   (|e0| < 2^-8.8)
+  BuildMI(MBB, MI, DL, TII.get(IA64::FNMA_S1), E)
+      .addReg(B, BUndef)
+      .addReg(Dst)
+      .addReg(IA64::F1)
+      .addReg(IA64::P6)
+      .setMIFlags(MIFlags);
+  // (p6) y1 = y0 + e0 * y0   (17.6 bits)
+  BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1), Y)
+      .addReg(E)
+      .addReg(Dst)
+      .addReg(Dst)
+      .addReg(IA64::P6)
+      .setMIFlags(MIFlags);
+  // (p6) e1 = e0 * e0        (< 2^-17.6)
+  BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1), E)
+      .addReg(E)
+      .addReg(E)
+      .addReg(IA64::F0)
+      .addReg(IA64::P6)
+      .setMIFlags(MIFlags);
+  // (p6) y2 = y1 + e1 * y1   (35.2 bits)
+  BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1), Y)
+      .addReg(E)
+      .addReg(Y)
+      .addReg(Y)
+      .addReg(IA64::P6)
+      .setMIFlags(MIFlags);
+
+  if (IsDouble) {
+    // (p6) e2 = e1 * e1        (< 2^-35.2)
+    BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1), E)
+        .addReg(E)
+        .addReg(E)
+        .addReg(IA64::F0)
+        .addReg(IA64::P6)
+        .setMIFlags(MIFlags);
+    // (p6) y3 = y2 + e2 * y2   (~63 bits)
+    BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1), Y)
+        .addReg(E)
+        .addReg(Y)
+        .addReg(Y)
+        .addReg(IA64::P6)
+        .setMIFlags(MIFlags);
+    // (p6) e3 = 1 - b * y3     (< 2^-63)
+    BuildMI(MBB, MI, DL, TII.get(IA64::FNMA_S1), R)
+        .addReg(B, BUndef)
+        .addReg(Y)
+        .addReg(IA64::F1)
+        .addReg(IA64::P6)
+        .setMIFlags(MIFlags);
+    // (p6) y4 = y3 + e3 * y3   (full 64-bit reciprocal)
+    BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1), Y)
+        .addReg(R)
+        .addReg(Y)
+        .addReg(Y)
+        .addReg(IA64::P6)
+        .setMIFlags(MIFlags);
+  }
+
+  // (p6) q = rn_{s,d}(a * y) in sf1 so exact quotients have r == 0 (no
+  // spurious FE_INEXACT in sf0 per Markstein's theorem).
+  BuildMI(MBB, MI, DL, TII.get(IsDouble ? IA64::FMA_D_S1 : IA64::FMA_S_S1), Q)
+      .addReg(A, AUndef)
+      .addReg(Y)
+      .addReg(IA64::F0)
+      .addReg(IA64::P6)
+      .setMIFlags(MIFlags);
+  // (p6) r = a - b * q       (exact residual)
+  BuildMI(MBB, MI, DL, TII.get(IA64::FNMA_S1), R)
+      .addReg(B, BUndef)
+      .addReg(Q)
+      .addReg(A, AUndef)
+      .addReg(IA64::P6)
+      .setMIFlags(MIFlags);
+  // (p6) dst = rn_{s,d}(q + r * y) in sf0 (exact IEEE-754 rounding & flags)
+  BuildMI(MBB, MI, DL, TII.get(IsDouble ? IA64::FMA_D_S0 : IA64::FMA_S_S0), Dst)
+      .addReg(R)
+      .addReg(Y)
+      .addReg(Q)
+      .addReg(IA64::P6)
+      .addReg(Dst, RegState::Implicit)
+      .setMIFlags(MIFlags);
+}
+
+/// Expand PSEUDO_FSQRT_S / PSEUDO_FSQRT_D using exact IEEE-754 frsqrta.s0 +
+/// predicated (p6) Goldschmidt/Markstein Newton-Raphson in sf1 + fma.{s,d}.s0.
+static void expandFSqrt(MachineBasicBlock &MBB, MachineInstr &MI,
+                        const TargetInstrInfo &TII, bool IsDouble) {
+  DebugLoc DL = MI.getDebugLoc();
+  uint32_t MIFlags = MI.getFlags();
+  Register Dst = MI.getOperand(0).getReg();
+  const MachineOperand &AOp = MI.getOperand(1);
+  Register A = AOp.getReg();
+  RegState AUndef = getUndefRegState(AOp.isUndef());
+
+  auto Scratch = pickFPScratchRegs({Dst, A}, 4);
+  MCRegister S = Scratch[0];
+  MCRegister H = Scratch[1];
+  MCRegister D = Scratch[2];
+  MCRegister Half = Scratch[3];
+
+  // frsqrta.s0 computes y0 ~= 1/sqrt(a) in Dst (p6=1) or the exact IEEE-754
+  // special-case result (+0, -0, +Inf, NaN, negative->NaN) in Dst (p6=0).
+  BuildMI(MBB, MI, DL, TII.get(IA64::FRSQRTA_S0), Dst)
+      .addReg(IA64::P6, RegState::Define)
+      .addReg(A, AUndef)
+      .addReg(IA64::P0)
+      .setMIFlags(MIFlags);
+
+  // Materialize exact +0.5 in Half using only F-unit instructions (f1 = 1.0):
+  //   S = 2.0; Half = frcpa.s1(1.0, 2.0) = (1 - 2^-8)/2; 4 Newton steps reach
+  //   error < 2^-128, rounding bit-for-bit to exact +0.5 in sf1.
+  BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1), S)
+      .addReg(IA64::F1)
+      .addReg(IA64::F1)
+      .addReg(IA64::F1)
+      .addReg(IA64::P6)
+      .setMIFlags(MIFlags);
+  BuildMI(MBB, MI, DL, TII.get(IA64::FRCPA_S1), Half)
+      .addReg(IA64::P0, RegState::Define | RegState::Dead)
+      .addReg(IA64::F1)
+      .addReg(S)
+      .addReg(IA64::P6)
+      .setMIFlags(MIFlags);
+  BuildMI(MBB, MI, DL, TII.get(IA64::FNMA_S1), D)
+      .addReg(S)
+      .addReg(Half)
+      .addReg(IA64::F1)
+      .addReg(IA64::P6)
+      .setMIFlags(MIFlags);
+  for (unsigned Step = 0; Step < 4; ++Step) {
+    BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1), Half)
+        .addReg(D)
+        .addReg(Half)
+        .addReg(Half)
+        .addReg(IA64::P6)
+        .setMIFlags(MIFlags);
+    if (Step < 3) {
+      BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1), D)
+          .addReg(D)
+          .addReg(D)
+          .addReg(IA64::F0)
+          .addReg(IA64::P6)
+          .setMIFlags(MIFlags);
+    }
+  }
+
+  // S0 = a * y0 (~sqrt(a)), H0 = 0.5 * y0 (~1 / (2 * sqrt(a)))
+  BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1), S)
+      .addReg(A, AUndef)
+      .addReg(Dst)
+      .addReg(IA64::F0)
+      .addReg(IA64::P6)
+      .setMIFlags(MIFlags);
+  BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1), H)
+      .addReg(Half)
+      .addReg(Dst)
+      .addReg(IA64::F0)
+      .addReg(IA64::P6)
+      .setMIFlags(MIFlags);
+
+  // Goldschmidt iterations: d = 0.5 - S*H; S += d*S; H += d*H.
+  // 2 iterations reach ~34 bits (sufficient for single); 3 reach ~64 bits.
+  unsigned NumIters = IsDouble ? 3 : 2;
+  for (unsigned Iter = 0; Iter < NumIters; ++Iter) {
+    BuildMI(MBB, MI, DL, TII.get(IA64::FNMA_S1), D)
+        .addReg(S)
+        .addReg(H)
+        .addReg(Half)
+        .addReg(IA64::P6)
+        .setMIFlags(MIFlags);
+    BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1), S)
+        .addReg(D)
+        .addReg(S)
+        .addReg(S)
+        .addReg(IA64::P6)
+        .setMIFlags(MIFlags);
+    BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1), H)
+        .addReg(D)
+        .addReg(H)
+        .addReg(H)
+        .addReg(IA64::P6)
+        .setMIFlags(MIFlags);
+  }
+
+  // Round S to target precision in sf1 so exact squares yield r == 0 (avoiding
+  // spurious FE_INEXACT), then finish with exact-rounding fma.{s,d}.s0.
+  BuildMI(MBB, MI, DL, TII.get(IsDouble ? IA64::FMA_D_S1 : IA64::FMA_S_S1), S)
+      .addReg(S)
+      .addReg(IA64::F1)
+      .addReg(IA64::F0)
+      .addReg(IA64::P6)
+      .setMIFlags(MIFlags);
+  BuildMI(MBB, MI, DL, TII.get(IA64::FNMA_S1), D)
+      .addReg(S)
+      .addReg(S)
+      .addReg(A, AUndef)
+      .addReg(IA64::P6)
+      .setMIFlags(MIFlags);
+  BuildMI(MBB, MI, DL, TII.get(IsDouble ? IA64::FMA_D_S0 : IA64::FMA_S_S0), Dst)
+      .addReg(D)
+      .addReg(H)
+      .addReg(S)
+      .addReg(IA64::P6)
+      .addReg(Dst, RegState::Implicit)
+      .setMIFlags(MIFlags);
+}
+
+/// Expand PSEUDO_{S,U}{DIV,REM}64 via exact 64-bit FP Newton-Raphson in sf1
+/// with zero-divisor trap ((p15) break.m 1).
+static void expandIntDivRem64(MachineBasicBlock &MBB, MachineInstr &MI,
+                              const TargetInstrInfo &TII, bool IsSigned,
+                              bool IsRem) {
+  DebugLoc DL = MI.getDebugLoc();
+  uint32_t MIFlags = MI.getFlags();
+  Register Dst = MI.getOperand(0).getReg();
+  const MachineOperand &LHSOp = MI.getOperand(1);
+  const MachineOperand &RHSOp = MI.getOperand(2);
+  Register LHS = LHSOp.getReg();
+  Register RHS = RHSOp.getReg();
+  RegState LHSUndef = getUndefRegState(LHSOp.isUndef());
+  RegState RHSUndef = getUndefRegState(RHSOp.isUndef());
+
+  assert(Dst != LHS && Dst != RHS && "Integer div/rem dst must be earlyclobber");
+
+  // Trap on zero divisor: (p15) break.m 1 (STATUS_INTEGER_DIVIDE_BY_ZERO / SIGFPE).
+  BuildMI(MBB, MI, DL, TII.get(IA64::CMP_EQ))
+      .addReg(IA64::P15, RegState::Define)
+      .addReg(IA64::P0, RegState::Define | RegState::Dead)
+      .addReg(IA64::R0)
+      .addReg(RHS, RHSUndef)
+      .addReg(IA64::P0)
+      .setMIFlags(MIFlags);
+  BuildMI(MBB, MI, DL, TII.get(IA64::BREAK_M))
+      .addImm(1)
+      .addReg(IA64::P15)
+      .setMIFlags(MIFlags);
+
+  // Scratch FR assignment (all 6 registers are in the pseudo's Defs list).
+  const MCRegister FA = IA64::F6;
+  const MCRegister FB = IA64::F7;
+  const MCRegister FY = IA64::F32;
+  const MCRegister FE = IA64::F33;
+  const MCRegister FQ = IA64::F34;
+  const MCRegister FR = IA64::F35;
+
+  // Convert 64-bit integer operands to exact 82-bit extended FP values.
+  BuildMI(MBB, MI, DL, TII.get(IA64::SETF_SIG), FA)
+      .addReg(LHS, LHSUndef)
+      .addReg(IA64::P0)
+      .setMIFlags(MIFlags);
+  BuildMI(MBB, MI, DL, TII.get(IA64::SETF_SIG), FB)
+      .addReg(RHS, RHSUndef)
+      .addReg(IA64::P0)
+      .setMIFlags(MIFlags);
+
+  if (IsSigned) {
+    BuildMI(MBB, MI, DL, TII.get(IA64::FCVT_XF), FA)
+        .addReg(FA)
+        .addReg(IA64::P0)
+        .setMIFlags(MIFlags);
+    BuildMI(MBB, MI, DL, TII.get(IA64::FCVT_XF), FB)
+        .addReg(FB)
+        .addReg(IA64::P0)
+        .setMIFlags(MIFlags);
+  } else {
+    // fcvt.xuf.s1 = fma.s1 f, f1, f0 (exact unsigned 64-bit -> 82-bit FP).
+    BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1), FA)
+        .addReg(FA)
+        .addReg(IA64::F1)
+        .addReg(IA64::F0)
+        .addReg(IA64::P0)
+        .setMIFlags(MIFlags);
+    BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1), FB)
+        .addReg(FB)
+        .addReg(IA64::F1)
+        .addReg(IA64::F0)
+        .addReg(IA64::P0)
+        .setMIFlags(MIFlags);
+  }
+
+  // frcpa.s1 puts 0.0 in FQ (p6=0) when LHS == 0, or y0 ~= 1/b in FQ (p6=1).
+  BuildMI(MBB, MI, DL, TII.get(IA64::FRCPA_S1), FQ)
+      .addReg(IA64::P6, RegState::Define)
+      .addReg(FA)
+      .addReg(FB)
+      .addReg(IA64::P0)
+      .setMIFlags(MIFlags);
+
+  // Refine reciprocal y0 -> y4 to full 64-bit significand precision in sf1.
+  BuildMI(MBB, MI, DL, TII.get(IA64::FNMA_S1), FE)
+      .addReg(FB)
+      .addReg(FQ)
+      .addReg(IA64::F1)
+      .addReg(IA64::P6)
+      .setMIFlags(MIFlags);
+  BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1), FY)
+      .addReg(FE)
+      .addReg(FQ)
+      .addReg(FQ)
+      .addReg(IA64::P6)
+      .setMIFlags(MIFlags);
+  BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1), FE)
+      .addReg(FE)
+      .addReg(FE)
+      .addReg(IA64::F0)
+      .addReg(IA64::P6)
+      .setMIFlags(MIFlags);
+  BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1), FY)
+      .addReg(FE)
+      .addReg(FY)
+      .addReg(FY)
+      .addReg(IA64::P6)
+      .setMIFlags(MIFlags);
+  BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1), FE)
+      .addReg(FE)
+      .addReg(FE)
+      .addReg(IA64::F0)
+      .addReg(IA64::P6)
+      .setMIFlags(MIFlags);
+  BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1), FY)
+      .addReg(FE)
+      .addReg(FY)
+      .addReg(FY)
+      .addReg(IA64::P6)
+      .setMIFlags(MIFlags);
+  BuildMI(MBB, MI, DL, TII.get(IA64::FNMA_S1), FR)
+      .addReg(FB)
+      .addReg(FY)
+      .addReg(IA64::F1)
+      .addReg(IA64::P6)
+      .setMIFlags(MIFlags);
+  BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1), FY)
+      .addReg(FR)
+      .addReg(FY)
+      .addReg(FY)
+      .addReg(IA64::P6)
+      .setMIFlags(MIFlags);
+
+  // q0 = a * y4; r0 = a - b * q0; q1 = rn_64(q0 + r0 * y4).
+  BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1), FQ)
+      .addReg(FA)
+      .addReg(FY)
+      .addReg(IA64::F0)
+      .addReg(IA64::P6)
+      .addReg(FQ, RegState::Implicit)
+      .setMIFlags(MIFlags);
+  BuildMI(MBB, MI, DL, TII.get(IA64::FNMA_S1), FR)
+      .addReg(FB)
+      .addReg(FQ)
+      .addReg(FA)
+      .addReg(IA64::P6)
+      .setMIFlags(MIFlags);
+  BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1), FQ)
+      .addReg(FR)
+      .addReg(FY)
+      .addReg(FQ)
+      .addReg(IA64::P6)
+      .addReg(FQ, RegState::Implicit)
+      .setMIFlags(MIFlags);
+
+  // Truncate toward zero into 64-bit integer significand.
+  BuildMI(MBB, MI, DL,
+          TII.get(IsSigned ? IA64::FCVT_FX_TRUNC_S1 : IA64::FCVT_FXU_TRUNC_S1),
+          FQ)
+      .addReg(FQ)
+      .addReg(IA64::P0)
+      .setMIFlags(MIFlags);
+
+  if (!IsRem) {
+    BuildMI(MBB, MI, DL, TII.get(IA64::GETF_SIG), Dst)
+        .addReg(FQ)
+        .addReg(IA64::P0)
+        .setMIFlags(MIFlags);
+    return;
+  }
+
+  // Exact remainder: rem = lhs - (q * rhs) using low 64-bit xma.l.
+  BuildMI(MBB, MI, DL, TII.get(IA64::SETF_SIG), FB)
+      .addReg(RHS, RHSUndef)
+      .addReg(IA64::P0)
+      .setMIFlags(MIFlags);
+  BuildMI(MBB, MI, DL, TII.get(IA64::XMA_L), FQ)
+      .addReg(FQ)
+      .addReg(FB)
+      .addReg(IA64::F0)
+      .addReg(IA64::P0)
+      .setMIFlags(MIFlags);
+  BuildMI(MBB, MI, DL, TII.get(IA64::GETF_SIG), Dst)
+      .addReg(FQ)
+      .addReg(IA64::P0)
+      .setMIFlags(MIFlags);
+  BuildMI(MBB, MI, DL, TII.get(IA64::SUB), Dst)
+      .addReg(LHS, LHSUndef)
+      .addReg(Dst)
+      .addReg(IA64::P0)
+      .setMIFlags(MIFlags);
+}
+
+static bool runIA64ExpandPseudo(MachineFunction &MF) {
+  const IA64Subtarget &STI = MF.getSubtarget<IA64Subtarget>();
+  const TargetInstrInfo &TII = *STI.getInstrInfo();
+  IA64MachineFunctionInfo *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>();
+
+  bool Changed = false;
+
+  for (MachineBasicBlock &MBB : MF) {
+    for (auto I = MBB.begin(), E = MBB.end(); I != E;) {
+      MachineInstr &MI = *I++;
+      DebugLoc DL = MI.getDebugLoc();
+      uint32_t MIFlags = MI.getFlags();
+
+      switch (MI.getOpcode()) {
+      case IA64::PSEUDO_MOV_IMM64: {
+        Register DstReg = MI.getOperand(0).getReg();
+        int64_t Imm = MI.getOperand(1).getImm();
+        emitMovImm64(MBB, MI, DL, TII, DstReg, Imm, MIFlags);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+      }
+
+      case IA64::PSEUDO_LOAD_GLOBAL_ADDR:
+      case IA64::PSEUDO_LOAD_FPTR:
+        expandLoadSymbolAddr(MBB, MI, STI, TII);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+
+      case IA64::PSEUDO_MUL64:
+      case IA64::PSEUDO_MULH64:
+      case IA64::PSEUDO_MULHU64:
+        expandMul64(MBB, MI, TII);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+
+      case IA64::PSEUDO_FDIV_S:
+        expandFDiv(MBB, MI, TII, /*IsDouble=*/false);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+
+      case IA64::PSEUDO_FDIV_D:
+        expandFDiv(MBB, MI, TII, /*IsDouble=*/true);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+
+      case IA64::PSEUDO_FSQRT_S:
+        expandFSqrt(MBB, MI, TII, /*IsDouble=*/false);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+
+      case IA64::PSEUDO_FSQRT_D:
+        expandFSqrt(MBB, MI, TII, /*IsDouble=*/true);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+
+      case IA64::PSEUDO_SDIV64:
+        expandIntDivRem64(MBB, MI, TII, /*IsSigned=*/true, /*IsRem=*/false);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+
+      case IA64::PSEUDO_UDIV64:
+        expandIntDivRem64(MBB, MI, TII, /*IsSigned=*/false, /*IsRem=*/false);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+
+      case IA64::PSEUDO_SREM64:
+        expandIntDivRem64(MBB, MI, TII, /*IsSigned=*/true, /*IsRem=*/true);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+
+      case IA64::PSEUDO_UREM64:
+        expandIntDivRem64(MBB, MI, TII, /*IsSigned=*/false, /*IsRem=*/true);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+
+      case IA64::PSEUDO_CALL_DIRECT:
+      case IA64::PSEUDO_CALL_LONG: {
+        unsigned CallOpc = (MI.getOpcode() == IA64::PSEUDO_CALL_LONG)
+                               ? IA64::BRL_CALL_SPTK_MANY
+                               : IA64::BR_CALL_SPTK_MANY;
+        auto CallMI = BuildMI(MBB, MI, DL, TII.get(CallOpc), IA64::B0)
+                          .add(MI.getOperand(0))
+                          .addReg(IA64::P0)
+                          .addReg(IA64::R1, RegState::Implicit)
+                          .addReg(IA64::R12, RegState::Implicit)
+                          .setMIFlags(MIFlags);
+        copyCallImplicitOperands(MI, CallMI);
+        emitGPRestoreIfNeeded(MBB, MI, DL, TII, IA64MFI, MIFlags);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+      }
+
+      case IA64::PSEUDO_CALL_INDIRECT: {
+        const MachineOperand &FptrOp = MI.getOperand(0);
+        Register FptrReg = FptrOp.getReg();
+        RegState FptrUndef = getUndefRegState(FptrOp.isUndef());
+        bool KillFptr = FptrOp.isKill();
+        // Pick two distinct volatile non-argument scratch GRs disjoint from
+        // FptrReg so FptrReg is never mutated (even if preserved across loops).
+        MCRegister EntryReg, GpAddrReg;
+        for (MCRegister Cand : {IA64::R14, IA64::R15, IA64::R16}) {
+          if (Register(Cand) == FptrReg)
+            continue;
+          if (!EntryReg)
+            EntryReg = Cand;
+          else if (!GpAddrReg) {
+            GpAddrReg = Cand;
+            break;
+          }
+        }
+        assert(EntryReg && GpAddrReg && "Failed to pick indirect call scratch");
+
+        // Load 16-byte function descriptor { EntryVA, CalleeGP }.
+        BuildMI(MBB, MI, DL, TII.get(IA64::LD8), EntryReg)
+            .addReg(FptrReg, FptrUndef)
+            .addReg(IA64::P0)
+            .setMIFlags(MIFlags);
+        BuildMI(MBB, MI, DL, TII.get(IA64::ADDS), GpAddrReg)
+            .addImm(8)
+            .addReg(FptrReg, FptrUndef | getKillRegState(KillFptr))
+            .addReg(IA64::P0)
+            .setMIFlags(MIFlags);
+        BuildMI(MBB, MI, DL, TII.get(IA64::LD8), IA64::R1)
+            .addReg(GpAddrReg, RegState::Kill)
+            .addReg(IA64::P0)
+            .setMIFlags(MIFlags);
+        BuildMI(MBB, MI, DL, TII.get(IA64::MOV_TO_BR), IA64::B6)
+            .addReg(EntryReg, RegState::Kill)
+            .addImm(0)
+            .addReg(IA64::P0)
+            .setMIFlags(MIFlags);
+
+        auto CallMI =
+            BuildMI(MBB, MI, DL, TII.get(IA64::BR_CALL_IND_SPTK_MANY), IA64::B0)
+                .addReg(IA64::B6, RegState::Kill)
+                .addReg(IA64::P0)
+                .addReg(IA64::R1, RegState::Implicit)
+                .addReg(IA64::R12, RegState::Implicit)
+                .setMIFlags(MIFlags);
+        copyCallImplicitOperands(MI, CallMI, /*SkipB6Def=*/true);
+        emitGPRestoreIfNeeded(MBB, MI, DL, TII, IA64MFI, MIFlags);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+      }
+
+      case IA64::PSEUDO_TAIL_CALL: {
+        auto BrMI = BuildMI(MBB, MI, DL, TII.get(IA64::BR_COND_SPTK_MANY))
+                        .add(MI.getOperand(0))
+                        .addReg(IA64::P0)
+                        .addReg(IA64::R1, RegState::Implicit)
+                        .addReg(IA64::R12, RegState::Implicit)
+                        .setMIFlags(MIFlags);
+        copyCallImplicitOperands(MI, BrMI);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+      }
+
+      case IA64::PSEUDO_RET: {
+        auto RetMI = BuildMI(MBB, MI, DL, TII.get(IA64::BR_RET_SPTK_MANY))
+                         .addReg(IA64::B0)
+                         .addReg(IA64::P0)
+                         .setMIFlags(MIFlags);
+        for (unsigned OpIdx = MI.getDesc().getNumOperands(),
+                      OpEnd = MI.getNumOperands();
+             OpIdx < OpEnd; ++OpIdx) {
+          const MachineOperand &MO = MI.getOperand(OpIdx);
+          if (MO.isReg() &&
+              (MO.getReg() == IA64::B0 || MO.getReg() == IA64::AR64))
+            continue;
+          RetMI.add(MO);
+        }
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+      }
+
+      case IA64::PSEUDO_BR:
+        BuildMI(MBB, MI, DL, TII.get(IA64::BR_UNCOND_SPTK_FEW))
+            .add(MI.getOperand(0))
+            .setMIFlags(MIFlags);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+
+      case IA64::PSEUDO_BR_COND:
+        BuildMI(MBB, MI, DL, TII.get(IA64::BR_COND_SPTK_FEW))
+            .add(MI.getOperand(1))
+            .add(MI.getOperand(0))
+            .setMIFlags(MIFlags);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+
+      case IA64::PSEUDO_BR_IND: {
+        const MachineOperand &TgtOp = MI.getOperand(0);
+        Register TargetReg = TgtOp.getReg();
+        BuildMI(MBB, MI, DL, TII.get(IA64::MOV_TO_BR), IA64::B6)
+            .addReg(TargetReg, getKillRegState(TgtOp.isKill()) |
+                                   getUndefRegState(TgtOp.isUndef()))
+            .addImm(0)
+            .addReg(IA64::P0)
+            .setMIFlags(MIFlags);
+        BuildMI(MBB, MI, DL, TII.get(IA64::BR_UNCOND_IND_SPTK_FEW))
+            .addReg(IA64::B6, RegState::Kill)
+            .setMIFlags(MIFlags);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+      }
+
+      case IA64::PSEUDO_SELECT_GR: {
+        Register DstReg = MI.getOperand(0).getReg();
+        const MachineOperand &PredOp = MI.getOperand(1);
+        const MachineOperand &TrueOp = MI.getOperand(2);
+        const MachineOperand &FalseOp = MI.getOperand(3);
+        Register PredReg = PredOp.getReg();
+        Register TrueReg = TrueOp.getReg();
+        Register FalseReg = FalseOp.getReg();
+
+        if (TrueReg == FalseReg) {
+          if (DstReg != FalseReg) {
+            BuildMI(MBB, MI, DL, TII.get(IA64::ADDS), DstReg)
+                .addImm(0)
+                .addReg(FalseReg,
+                        getKillRegState(FalseOp.isKill() || TrueOp.isKill()) |
+                            getUndefRegState(FalseOp.isUndef() &&
+                                             TrueOp.isUndef()))
+                .addReg(IA64::P0)
+                .setMIFlags(MIFlags);
+          }
+          MI.eraseFromParent();
+          Changed = true;
+          break;
+        }
+        assert(DstReg != TrueReg &&
+               "PSEUDO_SELECT_GR dst must not alias true value (earlyclobber)");
+        if (DstReg != FalseReg) {
+          BuildMI(MBB, MI, DL, TII.get(IA64::ADDS), DstReg)
+              .addImm(0)
+              .addReg(FalseReg, getKillRegState(FalseOp.isKill()) |
+                                    getUndefRegState(FalseOp.isUndef()))
+              .addReg(IA64::P0)
+              .setMIFlags(MIFlags);
+        }
+        BuildMI(MBB, MI, DL, TII.get(IA64::ADDS), DstReg)
+            .addImm(0)
+            .addReg(TrueReg, getKillRegState(TrueOp.isKill()) |
+                                 getUndefRegState(TrueOp.isUndef()))
+            .addReg(PredReg, getKillRegState(PredOp.isKill()) |
+                                 getUndefRegState(PredOp.isUndef()))
+            .addReg(DstReg, RegState::Implicit)
+            .setMIFlags(MIFlags);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+      }
+
+      case IA64::PSEUDO_SELECT_FR: {
+        Register DstReg = MI.getOperand(0).getReg();
+        const MachineOperand &PredOp = MI.getOperand(1);
+        const MachineOperand &TrueOp = MI.getOperand(2);
+        const MachineOperand &FalseOp = MI.getOperand(3);
+        Register PredReg = PredOp.getReg();
+        Register TrueReg = TrueOp.getReg();
+        Register FalseReg = FalseOp.getReg();
+
+        if (TrueReg == FalseReg) {
+          if (DstReg != FalseReg) {
+            RegState FUndef =
+                getUndefRegState(FalseOp.isUndef() && TrueOp.isUndef());
+            BuildMI(MBB, MI, DL, TII.get(IA64::FMERGE_S), DstReg)
+                .addReg(FalseReg, FUndef)
+                .addReg(FalseReg,
+                        FUndef | getKillRegState(FalseOp.isKill() ||
+                                                 TrueOp.isKill()))
+                .addReg(IA64::P0)
+                .setMIFlags(MIFlags);
+          }
+          MI.eraseFromParent();
+          Changed = true;
+          break;
+        }
+        assert(DstReg != TrueReg &&
+               "PSEUDO_SELECT_FR dst must not alias true value (earlyclobber)");
+        if (DstReg != FalseReg) {
+          RegState FUndef = getUndefRegState(FalseOp.isUndef());
+          BuildMI(MBB, MI, DL, TII.get(IA64::FMERGE_S), DstReg)
+              .addReg(FalseReg, FUndef)
+              .addReg(FalseReg, FUndef | getKillRegState(FalseOp.isKill()))
+              .addReg(IA64::P0)
+              .setMIFlags(MIFlags);
+        }
+        RegState TUndef = getUndefRegState(TrueOp.isUndef());
+        BuildMI(MBB, MI, DL, TII.get(IA64::FMERGE_S), DstReg)
+            .addReg(TrueReg, TUndef)
+            .addReg(TrueReg, TUndef | getKillRegState(TrueOp.isKill()))
+            .addReg(PredReg, getKillRegState(PredOp.isKill()) |
+                                 getUndefRegState(PredOp.isUndef()))
+            .addReg(DstReg, RegState::Implicit)
+            .setMIFlags(MIFlags);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+      }
+
+      case IA64::PSEUDO_CHKSTK:
+      case IA64::PSEUDO_CHKSTK_REG: {
+        if (MI.getOpcode() == IA64::PSEUDO_CHKSTK) {
+          int64_t Size = MI.getOperand(0).getImm();
+          emitMovImm64(MBB, MI, DL, TII, IA64::R26, Size, MIFlags);
+        } else {
+          const MachineOperand &SizeOp = MI.getOperand(0);
+          Register SizeReg = SizeOp.getReg();
+          if (SizeReg != IA64::R26) {
+            BuildMI(MBB, MI, DL, TII.get(IA64::ADDS), IA64::R26)
+                .addImm(0)
+                .addReg(SizeReg, getKillRegState(SizeOp.isKill()) |
+                                     getUndefRegState(SizeOp.isUndef()))
+                .addReg(IA64::P0)
+                .setMIFlags(MIFlags);
+          }
+        }
+        unsigned CallOpc = STI.hasBrLong() ? IA64::BRL_CALL_SPTK_FEW
+                                           : IA64::BR_CALL_SPTK_FEW;
+        BuildMI(MBB, MI, DL, TII.get(CallOpc), IA64::B7)
+            .addExternalSymbol("__chkstk", IA64II::MO_CALL_TARGET)
+            .addReg(IA64::P0)
+            .addReg(IA64::R12, RegState::Implicit)
+            .addReg(IA64::R26, RegState::Implicit)
+            .addReg(IA64::R27, RegState::ImplicitDefine | RegState::Dead)
+            .addReg(IA64::R28, RegState::ImplicitDefine | RegState::Dead)
+            .addReg(IA64::R29, RegState::ImplicitDefine | RegState::Dead)
+            .addReg(IA64::R30, RegState::ImplicitDefine | RegState::Dead)
+            .addReg(IA64::P6, RegState::ImplicitDefine | RegState::Dead)
+            .setMIFlags(MIFlags);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+      }
+
+      default:
+        // Replace dead secondary compare predicate outputs with p0 while
+        // preserving IA-64's strict architectural invariant p1 != p2.
+        if (MI.isCompare() && MI.getNumOperands() >= 2 &&
+            MI.getOperand(0).isReg() && MI.getOperand(0).isDef() &&
+            MI.getOperand(1).isReg() && MI.getOperand(1).isDef() &&
+            IA64::PRRegClass.contains(MI.getOperand(0).getReg()) &&
+            IA64::PRRegClass.contains(MI.getOperand(1).getReg())) {
+          MachineOperand &P1 = MI.getOperand(0);
+          MachineOperand &P2 = MI.getOperand(1);
+          if (P1.isDead() && P1.getReg() != IA64::P0 &&
+              P2.getReg() != IA64::P0) {
+            P1.setReg(IA64::P0);
+            P1.setIsRenamable(false);
+            Changed = true;
+          } else if (P2.isDead() && P2.getReg() != IA64::P0 &&
+                     P1.getReg() != IA64::P0) {
+            P2.setReg(IA64::P0);
+            P2.setIsRenamable(false);
+            Changed = true;
+          }
+          assert(P1.getReg() != P2.getReg() &&
+                 "IA-64 compare must have distinct predicate targets (p1 != p2)");
+        }
+        break;
+      }
+    }
+  }
+
+  IA64MFI->setExpandedPseudos(true);
+  return Changed;
+}
+
+class IA64ExpandPseudoLegacy : public MachineFunctionPass {
+public:
+  static char ID;
+
+  IA64ExpandPseudoLegacy() : MachineFunctionPass(ID) {
+    initializeIA64ExpandPseudoLegacyPass(*PassRegistry::getPassRegistry());
+  }
+
+  StringRef getPassName() const override {
+    return "IA-64 pseudo instruction expansion";
+  }
+
+  MachineFunctionProperties getRequiredProperties() const override {
+    return MachineFunctionProperties().setNoVRegs();
+  }
+
+  bool runOnMachineFunction(MachineFunction &MF) override {
+    return runIA64ExpandPseudo(MF);
+  }
+};
+
+} // end anonymous namespace
+
+char IA64ExpandPseudoLegacy::ID = 0;
+
+INITIALIZE_PASS(IA64ExpandPseudoLegacy, "ia64-expand-pseudo",
+                "IA-64 pseudo instruction expansion", false, false)
+
+FunctionPass *llvm::createIA64ExpandPseudoPass() {
+  return new IA64ExpandPseudoLegacy();
+}
+
+PreservedAnalyses
+IA64ExpandPseudoPass::run(MachineFunction &MF,
+                          MachineFunctionAnalysisManager &MFAM) {
+  MFPropsModifier _(*this, MF);
+  if (!runIA64ExpandPseudo(MF))
+    return PreservedAnalyses::all();
+  auto PA = getMachineFunctionPassPreservedAnalyses();
+  PA.preserveSet<CFGAnalyses>();
+  return PA;
+}

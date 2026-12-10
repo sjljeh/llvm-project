@@ -1,0 +1,202 @@
+//===-- IA64ISelLowering.h - IA-64 DAG Lowering Interface -------*- C++ -*-===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// Declares the IA64ISD SelectionDAG node types, custom calling-convention
+// slot assignment hooks referenced by IA64CallingConv.td, and the
+// IA64TargetLowering interface.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef LLVM_LIB_TARGET_IA64_IA64ISELLOWERING_H
+#define LLVM_LIB_TARGET_IA64_IA64ISELLOWERING_H
+
+#include "IA64.h"
+#include "llvm/CodeGen/CallingConvLower.h"
+#include "llvm/CodeGen/SelectionDAG.h"
+#include "llvm/CodeGen/TargetLowering.h"
+
+namespace llvm {
+
+class IA64Subtarget;
+
+namespace IA64ISD {
+
+enum NodeType : unsigned {
+  FIRST_NUMBER = ISD::BUILTIN_OP_END,
+
+  /// Return from function: (chain, glue, ...) -> chain.
+  RET_FLAG,
+
+  /// Direct call: (chain, callee, regmask, ...) -> (chain, glue).
+  CALL,
+
+  /// Indirect call via 16-byte function descriptor (Plabel / .opd):
+  /// (chain, plabel_ptr, regmask, ...) -> (chain, glue).
+  CALL_IND,
+
+  /// Tail call: (chain, callee, regmask, ...) -> chain.
+  TAIL_CALL,
+
+  /// Windows IA-64 stack probe call (mov r26=size ;; brl.call b7=.__chkstk).
+  CHKSTK,
+
+  /// Materialize address of a global, external, constpool, or jump table sym.
+  LOAD_GLOBAL_ADDR,
+
+  /// Materialize function pointer (Plabel / .opd descriptor address).
+  LOAD_FPTR,
+
+  /// Integer 64-bit multiply via FP unit (setf.sig + xma.{l,h,hu} + getf.sig).
+  MUL64,
+  MULH64,
+  MULHU64,
+
+  /// Inline integer divide/remainder via frcpa.s1 Newton-Raphson.
+  SDIV64,
+  UDIV64,
+  SREM64,
+  UREM64,
+
+  /// Inline FP divide and sqrt via frcpa / frsqrta Newton-Raphson.
+  FDIV_S,
+  FDIV_D,
+  FSQRT_S,
+  FSQRT_D,
+
+  /// Integer / FP compare producing a predicate register in PR_NO0 (never p0).
+  CMP,
+  FCMP,
+
+  /// Predicated conditional branch: (chain, pred_reg, dest_bb) -> chain.
+  BR_COND,
+
+  /// Indirect branch via branch register: (chain, target_gr) -> chain.
+  BR_IND,
+
+  /// Predicated select on GR or FR.
+  SELECT_GR,
+  SELECT_FR,
+
+  /// Explicit GR <-> FR bit transfers and FP conversions.
+  SETF_SIG,
+  GETF_SIG,
+  SETF_S,
+  SETF_D,
+  GETF_S,
+  GETF_D,
+  FCVT_XF,
+  FCVT_FX_TRUNC,
+  FCVT_FXU_TRUNC,
+  FNORM_S,
+  FNORM_D,
+};
+
+} // end namespace IA64ISD
+
+/// Custom calling-convention hooks invoked by IA64GenCallingConv.inc.
+bool CC_IA64_ByVal(unsigned ValNo, MVT ValVT, MVT LocVT,
+                   CCValAssign::LocInfo LocInfo, ISD::ArgFlagsTy ArgFlags,
+                   CCState &State);
+
+bool CC_IA64_AlignEvenSlot(unsigned ValNo, MVT ValVT, MVT LocVT,
+                           CCValAssign::LocInfo LocInfo,
+                           ISD::ArgFlagsTy ArgFlags, CCState &State);
+
+bool CC_IA64_AssignFP(unsigned ValNo, MVT ValVT, MVT LocVT,
+                      CCValAssign::LocInfo LocInfo, ISD::ArgFlagsTy ArgFlags,
+                      CCState &State);
+
+class IA64TargetLowering : public TargetLowering {
+  const IA64Subtarget &Subtarget;
+
+public:
+  explicit IA64TargetLowering(const TargetMachine &TM,
+                              const IA64Subtarget &STI);
+
+  const IA64Subtarget &getSubtarget() const { return Subtarget; }
+
+  const char *getTargetNodeName(unsigned Opcode) const override;
+
+  MVT getScalarShiftAmountTy(const DataLayout &DL, EVT LHSTy) const override {
+    return MVT::i64;
+  }
+
+  EVT getSetCCResultType(const DataLayout &DL, LLVMContext &Context,
+                         EVT VT) const override;
+
+  bool isLegalAddImmediate(int64_t Imm) const override;
+  bool isLegalICmpImmediate(int64_t Imm) const override;
+  bool isLegalAddressingMode(const DataLayout &DL, const AddrMode &AM, Type *Ty,
+                             unsigned AddrSpace,
+                             Instruction *I = nullptr) const override;
+  bool isOffsetFoldingLegal(const GlobalAddressSDNode *GA) const override;
+  using TargetLowering::isFMAFasterThanFMulAndFAdd;
+  bool isFMAFasterThanFMulAndFAdd(const MachineFunction &MF,
+                                  EVT VT) const override;
+  using TargetLowering::isTruncateFree;
+  bool isTruncateFree(Type *FromTy, Type *ToTy) const override;
+  bool isTruncateFree(EVT FromVT, EVT ToVT) const override;
+  using TargetLowering::isZExtFree;
+  bool isZExtFree(SDValue Val, EVT VT2) const override;
+  bool hasAndNot(SDValue X) const override;
+
+  using TargetLowering::getFPImmAction;
+  FPImmAction getFPImmAction(const APFloat &Imm, EVT VT,
+                             bool ForCodeSize) const override;
+
+  AtomicExpansionKind
+  shouldExpandAtomicRMWInIR(const AtomicRMWInst *RMW) const override;
+
+  bool CanLowerReturn(CallingConv::ID CallConv, MachineFunction &MF,
+                      bool IsVarArg,
+                      const SmallVectorImpl<ISD::OutputArg> &Outs,
+                      LLVMContext &Context, const Type *RetTy) const override;
+
+  SDValue LowerOperation(SDValue Op, SelectionDAG &DAG) const override;
+  SDValue PerformDAGCombine(SDNode *N, DAGCombinerInfo &DCI) const override;
+
+  ConstraintType getConstraintType(StringRef Constraint) const override;
+  std::pair<unsigned, const TargetRegisterClass *>
+  getRegForInlineAsmConstraint(const TargetRegisterInfo *TRI,
+                               StringRef Constraint, MVT VT) const override;
+
+  bool hasInlineStackProbe(const MachineFunction &MF) const override;
+  unsigned getStackProbeSize(const MachineFunction &MF) const;
+
+private:
+  SDValue LowerFormalArguments(SDValue Chain, CallingConv::ID CallConv,
+                               bool IsVarArg,
+                               const SmallVectorImpl<ISD::InputArg> &Ins,
+                               const SDLoc &DL, SelectionDAG &DAG,
+                               SmallVectorImpl<SDValue> &InVals) const override;
+
+  SDValue LowerCall(TargetLowering::CallLoweringInfo &CLI,
+                    SmallVectorImpl<SDValue> &InVals) const override;
+
+  SDValue LowerReturn(SDValue Chain, CallingConv::ID CallConv, bool IsVarArg,
+                      const SmallVectorImpl<ISD::OutputArg> &Outs,
+                      const SmallVectorImpl<SDValue> &OutVals, const SDLoc &DL,
+                      SelectionDAG &DAG) const override;
+
+  SDValue lowerGlobalAddress(SDValue Op, SelectionDAG &DAG) const;
+  SDValue lowerExternalSymbol(SDValue Op, SelectionDAG &DAG) const;
+  SDValue lowerConstantPool(SDValue Op, SelectionDAG &DAG) const;
+  SDValue lowerJumpTable(SDValue Op, SelectionDAG &DAG) const;
+  SDValue lowerBlockAddress(SDValue Op, SelectionDAG &DAG) const;
+  SDValue lowerBR_CC(SDValue Op, SelectionDAG &DAG) const;
+  SDValue lowerSELECT_CC(SDValue Op, SelectionDAG &DAG) const;
+  SDValue lowerSETCC(SDValue Op, SelectionDAG &DAG) const;
+  SDValue lowerVASTART(SDValue Op, SelectionDAG &DAG) const;
+  SDValue lowerVAARG(SDValue Op, SelectionDAG &DAG) const;
+  SDValue lowerDYNAMIC_STACKALLOC(SDValue Op, SelectionDAG &DAG) const;
+  SDValue lowerGlobalTLSAddress(SDValue Op, SelectionDAG &DAG) const;
+};
+
+} // end namespace llvm
+
+#endif // LLVM_LIB_TARGET_IA64_IA64ISELLOWERING_H

@@ -43,6 +43,7 @@ include "IA64RegisterInfo.td"
 
 defm : RemapAllTargetPseudoPointerOperands<GR>;
 
+include "IA64CallingConv.td"
 include "IA64InstrInfo.td"
 
 def IA64InstrInfo : InstrInfo;
