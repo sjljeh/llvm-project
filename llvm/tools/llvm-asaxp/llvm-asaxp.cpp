@@ -8,6 +8,7 @@
 
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringSwitch.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/MC/MCAsmBackend.h"
 #include "llvm/MC/MCAsmInfo.h"
@@ -25,9 +26,9 @@
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Option/ArgList.h"
 #include "llvm/Option/Option.h"
+#include "llvm/Support/Driver.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/FileSystem.h"
-#include "llvm/Support/Driver.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/Program.h"
@@ -36,6 +37,8 @@
 #include "llvm/Support/ToolOutputFile.h"
 #include "llvm/Support/VirtualFileSystem.h"
 #include "llvm/Support/WithColor.h"
+#include <optional>
+#include <string>
 
 using namespace llvm;
 using namespace llvm::opt;
@@ -70,6 +73,23 @@ static void handleDiagnostic(const SMDiagnostic &Diagnostic, void *Context) {
   Diagnostic.print(nullptr, OS);
 }
 
+static std::optional<StringRef> normalizeCPU(StringRef RawCPU) {
+  std::string Lower = RawCPU.lower();
+  StringRef Mapped = StringSwitch<StringRef>(Lower)
+                         .Cases({"generic", ""}, "generic")
+                         .Cases({"21064", "21064a", "21066", "ev4"}, "ev4")
+                         .Cases({"21164", "ev5"}, "ev5")
+                         .Cases({"21164a", "ev56"}, "ev56")
+                         .Cases({"21164pc", "pca56"}, "pca56")
+                         .Cases({"21264", "ev6"}, "ev6")
+                         .Cases({"21264a", "ev67", "ev68"}, "ev67")
+                         .Cases({"21364", "21464", "ev7", "ev8"}, "ev7")
+                         .Default("");
+  if (Mapped.empty())
+    return std::nullopt;
+  return Mapped;
+}
+
 static Expected<std::string> findClang(StringRef Argv0) {
   SmallString<256> Sibling(sys::path::parent_path(Argv0));
 #ifdef _WIN32
@@ -87,7 +107,8 @@ static Expected<std::string> findClang(StringRef Argv0) {
 
 static Expected<std::unique_ptr<MemoryBuffer>>
 readInput(StringRef ProgName, StringRef Argv0, StringRef InputFilename,
-          bool TASO, const InputArgList &Args, raw_ostream &DiagOS) {
+          const Triple &TheTriple, StringRef CPU, bool TASO,
+          const InputArgList &Args, raw_ostream &DiagOS) {
   bool AlreadyPreprocessed =
       sys::path::extension(InputFilename).equals_insensitive(".i");
   if (Args.hasArg(OPT_nopp) || AlreadyPreprocessed) {
@@ -111,9 +132,11 @@ readInput(StringRef ProgName, StringRef Argv0, StringRef InputFilename,
   SmallVector<std::string, 24> OwnedArgs;
   OwnedArgs.push_back(*Clang);
   OwnedArgs.emplace_back("-target");
-  OwnedArgs.emplace_back("alpha-pc-windows-msvc");
+  OwnedArgs.push_back(TheTriple.str());
   if (TASO)
     OwnedArgs.emplace_back("-mtaso");
+  if (!CPU.empty() && CPU != "generic")
+    OwnedArgs.push_back((Twine("-mcpu=") + CPU).str());
   OwnedArgs.emplace_back("-E");
   OwnedArgs.emplace_back("-x");
   OwnedArgs.emplace_back("assembler-with-cpp");
@@ -152,16 +175,15 @@ readInput(StringRef ProgName, StringRef Argv0, StringRef InputFilename,
 
 static int assembleInput(StringRef ProgName, StringRef Argv0,
                          StringRef InputFilename, StringRef OutputFilename,
-                         bool TASO, const InputArgList &Args,
-                         raw_ostream &DiagOS) {
-  Expected<std::unique_ptr<MemoryBuffer>> Input =
-      readInput(ProgName, Argv0, InputFilename, TASO, Args, DiagOS);
+                         const Triple &TheTriple, StringRef CPU, bool TASO,
+                         const InputArgList &Args, raw_ostream &DiagOS) {
+  Expected<std::unique_ptr<MemoryBuffer>> Input = readInput(
+      ProgName, Argv0, InputFilename, TheTriple, CPU, TASO, Args, DiagOS);
   if (!Input) {
     WithColor::error(DiagOS, ProgName) << toString(Input.takeError()) << '\n';
     return 1;
   }
 
-  Triple TheTriple("alpha-pc-windows-msvc");
   std::string Error;
   const Target *TheTarget = TargetRegistry::lookupTarget(TheTriple, Error);
   if (!TheTarget) {
@@ -172,6 +194,14 @@ static int assembleInput(StringRef ProgName, StringRef Argv0,
   MCTargetOptions MCOptions;
   MCOptions.AssemblyLanguage = "asaxp";
   MCOptions.ABIName = TASO ? "taso" : "";
+  MCOptions.MCFatalWarnings =
+      Args.hasFlag(OPT_warnings_as_errors, OPT_warnings_as_errors_off, false);
+  if (const Arg *WarnArg = Args.getLastArg(OPT_warn_level)) {
+    StringRef Level = WarnArg->getValue();
+    if (Level == "0" || Level.equals_insensitive("none"))
+      MCOptions.MCNoWarn = true;
+  }
+
   SourceMgr SrcMgr;
   SrcMgr.setDiagHandler(handleDiagnostic, &DiagOS);
   SrcMgr.AddNewSourceBuffer(std::move(*Input), SMLoc());
@@ -182,7 +212,7 @@ static int assembleInput(StringRef ProgName, StringRef Argv0,
   std::unique_ptr<MCAsmInfo> MAI(
       TheTarget->createMCAsmInfo(*MRI, TheTriple, MCOptions));
   std::unique_ptr<MCSubtargetInfo> STI(TheTarget->createMCSubtargetInfo(
-      TheTriple, /*CPU=*/"generic", TASO ? "+taso" : ""));
+      TheTriple, CPU, TASO ? "+taso" : ""));
   std::unique_ptr<MCInstrInfo> MCII(TheTarget->createMCInstrInfo());
   if (!MRI || !MAI || !STI || !MCII) {
     WithColor::error(DiagOS, ProgName)
@@ -274,17 +304,60 @@ int llvm_asaxp_main(int Argc, char **Argv, const ToolContext &) {
     return 1;
   }
 
-  StringRef Machine = Args.getLastArgValue(OPT_machine, "alpha64");
-  bool TASO;
-  if (Machine.equals_insensitive("alpha") ||
-      Machine.equals_insensitive("taso")) {
-    TASO = true;
-  } else if (Machine.equals_insensitive("alpha64")) {
-    TASO = false;
-  } else {
-    WithColor::error(errs(), ProgName)
-        << "invalid machine type '" << Machine << "'\n";
-    return 1;
+  std::string TripleStr = "alpha-pc-windows-msvc";
+  std::optional<bool> TargetImpliesTASO;
+  if (const Arg *TargetArg = Args.getLastArg(OPT_target)) {
+    StringRef RawTarget = TargetArg->getValue();
+    std::string LowerTarget = RawTarget.lower();
+    StringRef LowerRef = LowerTarget;
+    if (LowerRef == "alpha64") {
+      TripleStr = "alpha-pc-windows-msvc";
+      TargetImpliesTASO = false;
+    } else if (LowerRef.starts_with("alpha64-")) {
+      TripleStr = ("alpha-" + RawTarget.drop_front(8)).str();
+      TargetImpliesTASO = false;
+    } else if (LowerRef == "alpha32") {
+      TripleStr = "alpha-pc-windows-msvc";
+      TargetImpliesTASO = true;
+    } else if (LowerRef.starts_with("alpha32-")) {
+      TripleStr = ("alpha-" + RawTarget.drop_front(8)).str();
+      TargetImpliesTASO = true;
+    } else if (LowerRef == "alpha") {
+      TripleStr = "alpha-pc-windows-msvc";
+    } else if (LowerRef.starts_with("alpha-")) {
+      TripleStr = RawTarget.str();
+    } else {
+      WithColor::error(errs(), ProgName)
+          << "unsupported target triple '" << RawTarget << "'\n";
+      return 1;
+    }
+  }
+  Triple TheTriple(TripleStr);
+
+  bool TASO = TargetImpliesTASO.value_or(false);
+  if (const Arg *MachArg = Args.getLastArg(OPT_machine)) {
+    StringRef Machine = MachArg->getValue();
+    if (Machine.equals_insensitive("alpha") ||
+        Machine.equals_insensitive("taso")) {
+      TASO = true;
+    } else if (Machine.equals_insensitive("alpha64")) {
+      TASO = false;
+    } else {
+      WithColor::error(errs(), ProgName)
+          << "invalid machine type '" << Machine << "'\n";
+      return 1;
+    }
+  }
+
+  StringRef CPU = "generic";
+  if (const Arg *CPUArg = Args.getLastArg(OPT_mcpu)) {
+    auto Normalized = normalizeCPU(CPUArg->getValue());
+    if (!Normalized) {
+      WithColor::error(errs(), ProgName)
+          << "invalid Alpha CPU '" << CPUArg->getValue() << "'\n";
+      return 1;
+    }
+    CPU = *Normalized;
   }
 
   SmallString<256> DefaultOutput(sys::path::filename(Inputs.front()));
@@ -301,6 +374,6 @@ int llvm_asaxp_main(int Argc, char **Argv, const ToolContext &) {
 
   LLVMInitializeAlphaTargetInfo();
   LLVMInitializeAlphaTargetMC();
-  return assembleInput(ProgName, Argv[0], Inputs.front(), OutputPath, TASO,
-                       Args, errs());
+  return assembleInput(ProgName, Argv[0], Inputs.front(), OutputPath, TheTriple,
+                       CPU, TASO, Args, errs());
 }
