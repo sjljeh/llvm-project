@@ -1,0 +1,148 @@
+# RUN: split-file %s %t.dir
+# RUN: yaml2obj %t.dir/alpha32.yaml -o %t.dir/alpha32.obj
+# RUN: lld-link /machine:alpha /base:0x10000000 /entry:entry /subsystem:native \
+# RUN:   /nodefaultlib /out:%t.dir/alpha32.exe %t.dir/alpha32.obj
+# RUN: llvm-readobj --hex-dump=.text --coff-basereloc %t.dir/alpha32.exe | \
+# RUN:   FileCheck %s --check-prefix=ALPHA32
+# RUN: yaml2obj %t.dir/alpha64.yaml -o %t.dir/alpha64.obj
+# RUN: lld-link /machine:alpha64 /base:0x140000000 /entry:entry /subsystem:native \
+# RUN:   /nodefaultlib /out:%t.dir/alpha64.exe %t.dir/alpha64.obj
+# RUN: llvm-readobj --hex-dump=.text --hex-dump=.reloc %t.dir/alpha64.exe | \
+# RUN:   FileCheck %s --check-prefix=ALPHA64
+
+# Verify Alpha32 INLINE_REFLONG+MATCH, HINT, SECRELHI+PAIR, SECRELLO,
+# GPRELHI+PAIR, GPRELLO, and GPDISP relocations, plus HIGHADJ/LOW base
+# relocations for INLINE_REFLONG+MATCH.
+# ALPHA32:      Hex dump of section '.text':
+# ALPHA32-NEXT: 0x10002000 00100000 0000fe2f 08400000 fc7f5b6b
+# ALPHA32-NEXT: 0x10002010 01000000 08000000 ffff0000 00e00000
+# ALPHA32-NEXT: 0x10002020 00000000 e83f0000
+# ALPHA32:      BaseReloc [
+# ALPHA32-NEXT:   Entry {
+# ALPHA32-NEXT:     Type: HIGHADJ
+# ALPHA32-NEXT:     Address: 0x2000
+# ALPHA32-NEXT:   }
+# ALPHA32-NEXT:   Entry {
+# ALPHA32-NEXT:     Type: LOW
+# ALPHA32-NEXT:     Address: 0x2008
+# ALPHA32-NEXT:   }
+
+# Verify Alpha64 48-bit REFQ3/REFQ2/REFQ1 relocations at base 0x140000000 and
+# their .reloc entries:
+#   - REFQ3 at +0 -> IMAGE_REL_BASED_HIGH3ADJ (type 11 = 0xb000, lo=0x4008, mid=0x4000)
+#   - REFQ2 at +4 -> IMAGE_REL_BASED_HIGHADJ  (type 4  = 0x4004, lo=0x4008)
+#   - REFQ1 at +8 -> IMAGE_REL_BASED_LOW      (type 2  = 0x2008)
+# ALPHA64:      Hex dump of section '.text':
+# ALPHA64-NEXT: 0x140002000 01000000 00400000 08400000 00000000
+# ALPHA64:      Hex dump of section '.reloc':
+# ALPHA64-NEXT: 0x140006000 00200000 14000000 00b00840 00400440
+# ALPHA64-NEXT: 0x140006010 08400820
+
+#--- alpha32.yaml
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_ALPHA
+  Characteristics: []
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     000000000000fe2f0000000000405b6b000000000000000000000000000000000000000000000000
+    Relocations:
+      - VirtualAddress:  0
+        SymbolName:      data_sym
+        Type:            IMAGE_REL_ALPHA_INLINE_REFLONG
+      - VirtualAddress:  0
+        SymbolTableIndex: 8
+        Type:            IMAGE_REL_ALPHA_MATCH
+      - VirtualAddress:  12
+        SymbolName:      entry
+        Type:            IMAGE_REL_ALPHA_HINT
+      - VirtualAddress:  16
+        SymbolName:      data_sym
+        Type:            IMAGE_REL_ALPHA_SECRELHI
+      - VirtualAddress:  16
+        SymbolTableIndex: 32760
+        Type:            IMAGE_REL_ALPHA_PAIR
+      - VirtualAddress:  20
+        SymbolName:      data_sym
+        Type:            IMAGE_REL_ALPHA_SECRELLO
+      - VirtualAddress:  24
+        SymbolName:      data_sym
+        Type:            IMAGE_REL_ALPHA_GPRELHI
+      - VirtualAddress:  24
+        SymbolTableIndex: 36864
+        Type:            IMAGE_REL_ALPHA_PAIR
+      - VirtualAddress:  28
+        SymbolName:      data_sym
+        Type:            IMAGE_REL_ALPHA_GPRELLO
+      - VirtualAddress:  32
+        SymbolTableIndex: 4
+        Type:            IMAGE_REL_ALPHA_GPDISP
+  - Name:            .data
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE ]
+    Alignment:       4
+    SectionData:     00000000000000001122334400000000
+  - Name:            .sdata
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE ]
+    Alignment:       8
+    SectionData:     00000000000000000000000000000000
+symbols:
+  - Name:            entry
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            data_sym
+    Value:           8
+    SectionNumber:   2
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...
+
+#--- alpha64.yaml
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_ALPHA64
+  Characteristics: []
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     00000000000000000000000000000000
+    Relocations:
+      - VirtualAddress:  0
+        SymbolName:      target
+        Type:            IMAGE_REL_ALPHA_REFQ3
+      - VirtualAddress:  0
+        SymbolTableIndex: 0
+        Type:            IMAGE_REL_ALPHA_PAIR
+      - VirtualAddress:  4
+        SymbolName:      target
+        Type:            IMAGE_REL_ALPHA_REFQ2
+      - VirtualAddress:  4
+        SymbolTableIndex: 0
+        Type:            IMAGE_REL_ALPHA_PAIR
+      - VirtualAddress:  8
+        SymbolName:      target
+        Type:            IMAGE_REL_ALPHA_REFQ1
+  - Name:            .data
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE ]
+    Alignment:       8
+    SectionData:     00000000000000001122334455667788
+symbols:
+  - Name:            entry
+    Value:           12
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            target
+    Value:           8
+    SectionNumber:   2
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...

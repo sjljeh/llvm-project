@@ -8,17 +8,17 @@
 
 # ASSOC-COUNT-2: Selection: Associative (0x5)
 
-# A COMDAT function section is keyed by the descriptor symbol, so the
-# descriptor is emitted in that section rather than in .rdata.
+# A COMDAT function .text section is keyed by ..helper while its 8-byte
+# function descriptor lives in a matching .rdata COMDAT section keyed by helper.
 # RUN: llvm-readobj --symbols %t/helper.obj | FileCheck %s --check-prefix=DESC
 # DESC:      Section: .text (4)
 # DESC:        Selection: NoDuplicates (0x1)
-# DESC:      Name: helper
+# DESC:      Name: ..helper
 # DESC-NEXT:   Value: 0
 # DESC-NEXT:   Section: .text (4)
-# DESC:      Name: ..helper
-# DESC-NEXT:   Value: 8
-# DESC-NEXT:   Section: .text (4)
+# DESC:      Name: helper
+# DESC-NEXT:   Value: 0
+# DESC-NEXT:   Section: .rdata (5)
 
 # CHECK: ExceptionTableRVA: 0x3000
 # CHECK-NEXT: ExceptionTableSize: 0x28

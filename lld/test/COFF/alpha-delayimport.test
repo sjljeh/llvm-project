@@ -1,0 +1,108 @@
+# RUN: split-file %s %t.dir
+# RUN: llvm-lib /machine:alpha /def:%t.dir/lib.def /out:%t.dir/lib32.lib
+# RUN: yaml2obj %t.dir/main32.yaml -o %t.dir/main32.obj
+# RUN: lld-link /machine:alpha /entry:main /subsystem:console /nodefaultlib \
+# RUN:   /delayload:lib.dll /out:%t.dir/out32.exe %t.dir/main32.obj %t.dir/lib32.lib
+# RUN: llvm-readobj --coff-imports --sections --coff-basereloc %t.dir/out32.exe | \
+# RUN:   FileCheck %s --check-prefix=ALPHA32
+# RUN: llvm-lib /machine:alpha64 /def:%t.dir/lib.def /out:%t.dir/lib64.lib
+# RUN: yaml2obj %t.dir/main64.yaml -o %t.dir/main64.obj
+# RUN: lld-link /machine:alpha64 /entry:main /subsystem:console /nodefaultlib \
+# RUN:   /delayload:lib.dll /out:%t.dir/out64.exe %t.dir/main64.obj %t.dir/lib64.lib
+# RUN: llvm-readobj --coff-imports --sections --coff-basereloc %t.dir/out64.exe | \
+# RUN:   FileCheck %s --check-prefix=ALPHA64
+
+# ALPHA32:      Name: .pdata
+# ALPHA32-NEXT: VirtualSize: 0x14
+# ALPHA32:      DelayImport {
+# ALPHA32-NEXT:   Name: lib.dll
+# ALPHA32:        Import {
+# ALPHA32-NEXT:     Symbol: foo
+# ALPHA32:      BaseReloc [
+# ALPHA32:        Type: HIGHADJ
+# ALPHA32:        Type: LOW
+# ALPHA32:        Type: HIGHLOW
+
+# ALPHA64:      Name: .pdata
+# ALPHA64-NEXT: VirtualSize: 0x28
+# ALPHA64:      DelayImport {
+# ALPHA64-NEXT:   Name: lib.dll
+# ALPHA64:        Import {
+# ALPHA64-NEXT:     Symbol: foo
+# ALPHA64:      BaseReloc [
+# ALPHA64:        Type: DIR64
+
+#--- lib.def
+LIBRARY lib.dll
+EXPORTS
+  foo
+
+#--- main32.yaml
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_ALPHA
+  Characteristics: []
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     000040d30180fa6b0180fa6b0000fe2f
+    Relocations:
+      - VirtualAddress:  0
+        SymbolName:      foo
+        Type:            IMAGE_REL_ALPHA_BRADDR
+symbols:
+  - Name:            main
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            __delayLoadHelper2
+    Value:           8
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            foo
+    Value:           0
+    SectionNumber:   0
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...
+
+#--- main64.yaml
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_ALPHA64
+  Characteristics: []
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       8
+    SectionData:     000040d30180fa6b0180fa6b0000fe2f
+    Relocations:
+      - VirtualAddress:  0
+        SymbolName:      foo
+        Type:            IMAGE_REL_ALPHA_BRADDR
+symbols:
+  - Name:            main
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            __delayLoadHelper2
+    Value:           8
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            foo
+    Value:           0
+    SectionNumber:   0
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...
