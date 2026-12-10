@@ -2798,6 +2798,114 @@ MCRegister RAGreedy::selectOrSplitImpl(const LiveInterval &VirtReg,
         // Return now if we decide to use a CSR or create new vregs due to
         // pre-splitting.
         return CSRReg;
+    } else if (NewVRegs.empty() && Depth == 0 && VirtReg.isSpillable() &&
+               ExtraInfo->getStage(VirtReg) < RS_Done &&
+               !Matrix->isPhysRegUsed(PhysReg) &&
+               TRI->getDynamicFrameRegCost(*MF, PhysReg, 0) > 0) {
+      // Dynamic-frame call-preserved register (e.g. stacked RSE local):
+      // compare MBFI-weighted trivial rematerialization into an available
+      // zero-dynamic-cost register against the per-entry frame growth cost.
+      auto tryRematForDynamicFrameReg = [&]() -> bool {
+        if (VRM->getOriginal(VirtReg.reg()) != VirtReg.reg())
+          return false;
+        if (!VirtReg.containsOneValue())
+          return false;
+        const VNInfo *OnlyVNI = VirtReg.getValNumInfo(0);
+        if (OnlyVNI->isUnused() || OnlyVNI->isPHIDef())
+          return false;
+        MachineInstr *DefMI = LIS->getInstructionFromIndex(OnlyVNI->def);
+        if (!DefMI || DefMI->isBundled() || DefMI->isCopy() ||
+            !TII->isTriviallyReMaterializable(*DefMI) ||
+            !TII->isAsCheapAsAMove(*DefMI))
+          return false;
+        for (const MachineOperand &MO : DefMI->operands()) {
+          if (MO.isReg() && MO.isDef() && MO.getReg() != VirtReg.reg())
+            return false;
+        }
+
+        unsigned NumUsedInTier = 0;
+        for (MCRegister R : Order) {
+          if (Matrix->isPhysRegUsed(R) &&
+              TRI->getDynamicFrameRegCost(*MF, R, 0) > 0)
+            ++NumUsedInTier;
+        }
+        unsigned DFCost =
+            TRI->getDynamicFrameRegCost(*MF, PhysReg, NumUsedInTier);
+        uint64_t EntryFreq = MBFI->getEntryFreq().getFrequency();
+        if (DFCost == 0 || EntryFreq == 0)
+          return false;
+        BlockFrequency FrameCost =
+            (DFCost <= UINT64_MAX / EntryFreq)
+                ? BlockFrequency(EntryFreq * DFCost)
+                : BlockFrequency::max();
+
+        BlockFrequency RematCost(0);
+        bool HasUse = false;
+        for (MachineInstr &MI : MRI->reg_nodbg_bundles(VirtReg.reg())) {
+          if (&MI == DefMI)
+            continue;
+          if (MI.isBundled())
+            return false;
+          bool HasRead = false;
+          for (const MachineOperand &MO : MI.operands()) {
+            if (!MO.isReg() || MO.getReg() != VirtReg.reg())
+              continue;
+            if (MO.isDef() || MO.isTied() || MO.isUndef())
+              return false;
+            if (MO.readsReg())
+              HasRead = true;
+          }
+          if (!HasRead)
+            return false;
+          if (!canGuaranteeAssignmentAfterRemat(VirtReg.reg(), MI))
+            return false;
+
+          SlotIndex UseIdx = LIS->getInstructionIndex(MI).getRegSlot(true);
+          if (VirtReg.getVNInfoAt(UseIdx.getBaseIndex()) != OnlyVNI ||
+              VirtReg.getVNInfoAt(UseIdx) != OnlyVNI)
+            return false;
+          if (!VirtRegAuxInfo::allUsesAvailableAt(DefMI, UseIdx, *LIS, *MRI,
+                                                  *TII))
+            return false;
+
+          SlotIndex PrevIdx = UseIdx.getPrevSlot();
+          bool HasFreeZeroCostReg = false;
+          for (MCRegister RematPhysReg : Order) {
+            if (EvictAdvisor->getUnusedCalleeSavedReg(VirtReg, RematPhysReg) ||
+                TRI->getDynamicFrameRegCost(*MF, RematPhysReg, 0) > 0)
+              continue;
+            if (!Matrix->checkInterference(PrevIdx, UseIdx, RematPhysReg)) {
+              HasFreeZeroCostReg = true;
+              break;
+            }
+          }
+          if (!HasFreeZeroCostReg)
+            return false;
+
+          RematCost += MBFI->getBlockFreq(MI.getParent());
+          if (RematCost >= FrameCost)
+            return false;
+          HasUse = true;
+        }
+        if (!HasUse)
+          return false;
+
+        LiveRangeEdit LRE(&VirtReg, NewVRegs, *MF, *LIS, VRM, this,
+                          &DeadRemats);
+        spiller().spill(LRE, &Order);
+        ExtraInfo->setStage(NewVRegs.begin(), NewVRegs.end(), RS_Done);
+        for (Register r : spiller().getSpilledRegs())
+          DebugVars->splitRegister(r, LRE.regs(), *LIS);
+        for (Register r : spiller().getReplacedRegs())
+          DebugVars->splitRegister(r, LRE.regs(), *LIS);
+        if (VerifyEnabled)
+          MF->verify(LIS, Indexes, "After dynamic-frame rematerialization",
+                     &errs());
+        return true;
+      };
+      if (tryRematForDynamicFrameReg())
+        return MCRegister();
+      return PhysReg;
     } else
       return PhysReg;
   }

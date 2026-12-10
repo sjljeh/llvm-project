@@ -16,6 +16,7 @@
 #ifndef LLVM_LIB_TARGET_IA64_IA64MACHINEFUNCTIONINFO_H
 #define LLVM_LIB_TARGET_IA64_IA64MACHINEFUNCTIONINFO_H
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/Register.h"
 #include "llvm/MC/MCRegister.h"
@@ -119,6 +120,10 @@ class IA64MachineFunctionInfo : public MachineFunctionInfo {
   /// Stack probe interval in bytes (8192 bytes on Windows IA-64).
   unsigned WinStackProbeSize = 8192;
 
+  /// Pre-RA adjacent aligned FP load-pair mates (maps each virtual FR in a
+  /// pair to its partner so RA hints opposite register parity for `ldfp*`).
+  DenseMap<Register, Register> FPPairMate;
+
 public:
   IA64MachineFunctionInfo() = default;
 
@@ -214,6 +219,24 @@ public:
 
   unsigned getWinStackProbeSize() const { return WinStackProbeSize; }
   void setWinStackProbeSize(unsigned Size) { WinStackProbeSize = Size; }
+
+  void setFPPairMate(Register VReg, Register Mate) { FPPairMate[VReg] = Mate; }
+  Register getFPPairMate(Register VReg) const {
+    return FPPairMate.lookup(VReg);
+  }
+  void updateFPPairMate(Register OldReg, Register NewReg) {
+    auto It = FPPairMate.find(OldReg);
+    if (It == FPPairMate.end())
+      return;
+    Register Mate = It->second;
+    FPPairMate.erase(It);
+    if (Mate != NewReg) {
+      FPPairMate[NewReg] = Mate;
+      auto MIt = FPPairMate.find(Mate);
+      if (MIt != FPPairMate.end() && MIt->second == OldReg)
+        MIt->second = NewReg;
+    }
+  }
 };
 
 } // end namespace llvm

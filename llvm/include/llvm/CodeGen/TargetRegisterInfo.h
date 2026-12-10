@@ -899,6 +899,16 @@ public:
     return 30;
   }
 
+  /// Soft per-entry cost of allocating a previously-unused dynamic-frame
+  /// call-preserved register (e.g., RSE stacked local or occupancy-tiered reg).
+  /// Returns 0 by default (no behavior change on targets without dynamic
+  /// frames).
+  virtual unsigned getDynamicFrameRegCost(const MachineFunction &MF,
+                                          MCRegister PhysReg,
+                                          unsigned NumUsedInTier) const {
+    return 0;
+  }
+
   /// Returns true if the target requires (and can make use of) the register
   /// scavenger.
   virtual bool requiresRegisterScavenging(const MachineFunction &MF) const {

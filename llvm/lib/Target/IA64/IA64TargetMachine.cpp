@@ -48,6 +48,8 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeIA64Target() {
   initializeIA64AsmPrinterPass(PR);
   initializeIA64DAGToDAGISelLegacyPass(PR);
   initializeIA64ParallelComparesLegacyPass(PR);
+  initializeIA64SinkTrivialAddrLegacyPass(PR);
+  initializeIA64RegAllocHintsLegacyPass(PR);
   initializeIA64ExpandPreSchedPseudoLegacyPass(PR);
   initializeIA64PrepareIfCvtLegacyPass(PR);
   initializeIA64CleanupIfCvtPredsLegacyPass(PR);
@@ -154,6 +156,8 @@ public:
     if (getOptLevel() != CodeGenOptLevel::None) {
       addPass(createIA64ParallelComparesPass());
       addPass(&MachineCombinerID);
+      addPass(createIA64SinkTrivialAddrPass());
+      addPass(createIA64RegAllocHintsPass());
     }
     return true;
   }

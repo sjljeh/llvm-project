@@ -99,6 +99,28 @@ public:
   }
 };
 
+class IA64SinkTrivialAddrPass
+    : public OptionalPassInfoMixin<IA64SinkTrivialAddrPass> {
+public:
+  PreservedAnalyses run(MachineFunction &MF,
+                        MachineFunctionAnalysisManager &MFAM);
+
+  MachineFunctionProperties getRequiredProperties() const {
+    return MachineFunctionProperties().setIsSSA();
+  }
+};
+
+class IA64RegAllocHintsPass
+    : public OptionalPassInfoMixin<IA64RegAllocHintsPass> {
+public:
+  PreservedAnalyses run(MachineFunction &MF,
+                        MachineFunctionAnalysisManager &MFAM);
+
+  MachineFunctionProperties getRequiredProperties() const {
+    return MachineFunctionProperties().setIsSSA();
+  }
+};
+
 class IA64ExpandPreSchedPseudoPass
     : public RequiredPassInfoMixin<IA64ExpandPreSchedPseudoPass> {
 public:
@@ -193,6 +215,8 @@ FunctionPass *
 createIA64ISelDag(IA64TargetMachine &TM,
                   CodeGenOptLevel OptLevel = CodeGenOptLevel::Default);
 FunctionPass *createIA64ParallelComparesPass();
+FunctionPass *createIA64SinkTrivialAddrPass();
+FunctionPass *createIA64RegAllocHintsPass();
 FunctionPass *createIA64ExpandPreSchedPseudoPass();
 FunctionPass *createIA64PrepareIfCvtPass();
 FunctionPass *createIA64CleanupIfCvtPredsPass();
@@ -205,6 +229,8 @@ FunctionPass *createIA64BundlerPass();
 void initializeIA64AsmPrinterPass(PassRegistry &);
 void initializeIA64DAGToDAGISelLegacyPass(PassRegistry &);
 void initializeIA64ParallelComparesLegacyPass(PassRegistry &);
+void initializeIA64SinkTrivialAddrLegacyPass(PassRegistry &);
+void initializeIA64RegAllocHintsLegacyPass(PassRegistry &);
 void initializeIA64ExpandPreSchedPseudoLegacyPass(PassRegistry &);
 void initializeIA64PrepareIfCvtLegacyPass(PassRegistry &);
 void initializeIA64CleanupIfCvtPredsLegacyPass(PassRegistry &);

@@ -19,6 +19,7 @@
 #include "IA64MachineFunctionInfo.h"
 #include "IA64Subtarget.h"
 #include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -27,6 +28,7 @@
 #include "llvm/CodeGen/RegisterScavenging.h"
 #include "llvm/CodeGen/TargetFrameLowering.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
+#include "llvm/CodeGen/VirtRegMap.h"
 #include "llvm/IR/Function.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -238,6 +240,119 @@ unsigned IA64RegisterInfo::getRegPressureSetLimit(const MachineFunction &MF,
   if (TargetLimit == 0)
     return BaseLimit;
   return std::min(BaseLimit, TargetLimit);
+}
+
+static bool isVolatileScratchGR(MCPhysReg Reg) {
+  return (Reg >= IA64::R14 && Reg <= IA64::R31) || Reg == IA64::R2 ||
+         Reg == IA64::R3 || (Reg >= IA64::R8 && Reg <= IA64::R11);
+}
+
+unsigned
+IA64RegisterInfo::getDynamicFrameRegCost(const MachineFunction &MF,
+                                         MCRegister PhysReg,
+                                         unsigned NumUsedInTier) const {
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  const IA64MachineFunctionInfo *IA64MFI =
+      MF.getInfo<IA64MachineFunctionInfo>();
+  bool HasCalls = MFI.hasCalls() || (IA64MFI && IA64MFI->getHasCalls());
+  if (!HasCalls)
+    return 0;
+
+  // Only stacked local registers R32..R111 grow the RSE frame (alloc sof).
+  if (PhysReg < IA64::R32 || PhysReg > IA64::R111)
+    return 0;
+
+  // Incoming argument slots R32..R32+NumIns-1 are already accounted for in sof.
+  unsigned NumIns = IA64MFI ? std::min(IA64MFI->getNumIns(), 8U) : 0U;
+  if (!MF.empty()) {
+    for (const auto &LI : MF.front().liveins()) {
+      if (LI.PhysReg >= IA64::R32 && LI.PhysReg <= IA64::R39)
+        NumIns = std::max(NumIns,
+                          static_cast<unsigned>(LI.PhysReg - IA64::R32) + 1U);
+    }
+  }
+  if (PhysReg < IA64::R32 + NumIns)
+    return 0;
+
+  if (NumUsedInTier <= 10)
+    return 2;
+  if (NumUsedInTier <= 22)
+    return 5;
+  return 14;
+}
+
+bool IA64RegisterInfo::getRegAllocationHints(
+    Register VirtReg, ArrayRef<MCPhysReg> Order,
+    SmallSetVector<MCPhysReg, 16> &Hints, const MachineFunction &MF,
+    const VirtRegMap *VRM, const LiveRegMatrix *Matrix) const {
+  bool Hard = TargetRegisterInfo::getRegAllocationHints(VirtReg, Order, Hints,
+                                                        MF, VRM, Matrix);
+  if (Hard || !VRM || !VirtReg.isVirtual())
+    return Hard;
+
+  const IA64MachineFunctionInfo *IA64MFI =
+      MF.getInfo<IA64MachineFunctionInfo>();
+  if (!IA64MFI)
+    return false;
+
+  Register Mate = IA64MFI->getFPPairMate(VirtReg);
+  if (!Mate.isValid() || !Mate.isVirtual() || Mate == VirtReg)
+    return false;
+  if (Mate.virtRegIndex() >= MF.getRegInfo().getNumVirtRegs())
+    return false;
+  if (!VRM->hasPhys(Mate))
+    return false;
+
+  MCRegister MatePhys = VRM->getPhys(Mate);
+  if (MatePhys < IA64::F2 || MatePhys > IA64::F127)
+    return false;
+
+  unsigned MateParity = (MatePhys - IA64::F0) & 1U;
+  unsigned Added = 0;
+  for (MCPhysReg Cand : Order) {
+    // Only hint volatile scratch FRs so parity hinting never triggers CSR
+    // spills.
+    bool IsVolatileFR = (Cand >= IA64::F6 && Cand <= IA64::F15) ||
+                        (Cand >= IA64::F32 && Cand <= IA64::F127);
+    if (!IsVolatileFR)
+      continue;
+    if ((((Cand - IA64::F0) & 1U) ^ MateParity) == 1U) {
+      Hints.insert(Cand);
+      if (++Added >= 8)
+        break;
+    }
+  }
+  return false;
+}
+
+void IA64RegisterInfo::updateRegAllocHint(Register Reg, Register NewReg,
+                                          MachineFunction &MF) const {
+  if (!Reg.isVirtual() || !NewReg.isVirtual())
+    return;
+  if (auto *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>())
+    IA64MFI->updateFPPairMate(Reg, NewReg);
+}
+
+void IA64RegisterInfo::filterAndSortForAntiHintedRegs(
+    Register VirtReg, MutableArrayRef<MCPhysReg> CustomOrder,
+    const BitVector &AntiHintedRegUnits, const MachineFunction &MF,
+    const LiveRegMatrix *Matrix, const RegisterClassInfo *RegClassInfo) const {
+  const TargetRegisterClass *RC = MF.getRegInfo().getRegClass(VirtReg);
+  if (RC == &IA64::GRRegClass || RC == &IA64::GR0_3RegClass) {
+    // Partition strictly within the leading volatile scratch prefix
+    // (R14..R31, R2..R3, R8..R11) so soft anti-hints never push a scratch
+    // register behind RSE stacked locals (R32..R111) or static CSRs (R4..R7).
+    auto *VolatileEnd = std::find_if(
+        CustomOrder.begin(), CustomOrder.end(),
+        [](MCPhysReg Reg) { return !isVolatileScratchGR(Reg); });
+    std::stable_partition(
+        CustomOrder.begin(), VolatileEnd, [&](MCPhysReg Reg) {
+          return !isAntiHintedReg(Reg, AntiHintedRegUnits);
+        });
+    return;
+  }
+  TargetRegisterInfo::filterAndSortForAntiHintedRegs(
+      VirtReg, CustomOrder, AntiHintedRegUnits, MF, Matrix, RegClassInfo);
 }
 
 bool IA64RegisterInfo::useFPForScavengingIndex(

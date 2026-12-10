@@ -33,6 +33,8 @@ MACHINE_FUNCTION_PASS("ia64-isel", IA64DAGToDAGISelPass(*this))
 MACHINE_FUNCTION_PASS("ia64-load-pair-opt", IA64LoadPairOptPass())
 MACHINE_FUNCTION_PASS("ia64-parallel-compares", IA64ParallelComparesPass())
 MACHINE_FUNCTION_PASS("ia64-prepare-ifcvt", IA64PrepareIfCvtPass())
+MACHINE_FUNCTION_PASS("ia64-regalloc-hints", IA64RegAllocHintsPass())
 MACHINE_FUNCTION_PASS("ia64-rse-frame-finalizer", IA64RSEFrameFinalizerPass())
+MACHINE_FUNCTION_PASS("ia64-sink-trivial-addr", IA64SinkTrivialAddrPass())
 MACHINE_FUNCTION_PASS("ia64-stop-bits", IA64StopBitPass())
 #undef MACHINE_FUNCTION_PASS

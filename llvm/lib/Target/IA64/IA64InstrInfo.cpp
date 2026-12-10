@@ -84,6 +84,81 @@ Register IA64InstrInfo::isStoreToStackSlot(const MachineInstr &MI,
   return Register();
 }
 
+bool IA64InstrInfo::isIgnorableUse(const MachineInstr &MI,
+                                   unsigned OpIdx) const {
+  const MachineOperand &MO = MI.getOperand(OpIdx);
+  if (!MO.isReg() || !MO.getReg().isPhysical() || !MO.readsReg())
+    return false;
+  MCRegister Reg = MO.getReg().asMCReg();
+  if (Reg == IA64::R0 || Reg == IA64::P0 || Reg == IA64::F0 || Reg == IA64::F1)
+    return true;
+  const MachineFunction *MF = MI.getMF();
+  if (!MF)
+    return false;
+  const TargetFrameLowering *TFI = MF->getSubtarget().getFrameLowering();
+  if (Reg == IA64::R12 && !TFI->hasFP(*MF) && TFI->hasReservedCallFrame(*MF))
+    return true;
+  if (Reg == IA64::R7 && TFI->hasFP(*MF))
+    return true;
+  if (Reg == IA64::R1 && Subtarget.hasConstantGP())
+    return true;
+  return false;
+}
+
+bool IA64InstrInfo::isReMaterializableImpl(const MachineInstr &MI) const {
+  if (isPredicated(MI))
+    return false;
+
+  const MachineFunction &MF = *MI.getMF();
+  const MachineRegisterInfo &MRI = MF.getRegInfo();
+
+  switch (MI.getOpcode()) {
+  case IA64::PSEUDO_FI_ADDR:
+  case IA64::PSEUDO_MOV_IMM64:
+  case IA64::DEP_Z_IMM:
+  case IA64::MOVL:
+  case IA64::ADDS:
+  case IA64::ADDL:
+  case IA64::PSEUDO_LOAD_GLOBAL_ADDR:
+  case IA64::PSEUDO_LOAD_FPTR: {
+    if (MI.isNotDuplicable() || MI.mayStore() || MI.mayLoad() ||
+        MI.hasUnmodeledSideEffects())
+      return false;
+    if ((MI.getOpcode() == IA64::PSEUDO_LOAD_GLOBAL_ADDR ||
+         MI.getOpcode() == IA64::PSEUDO_LOAD_FPTR) &&
+        !Subtarget.hasConstantGP())
+      return false;
+    Register DefReg;
+    for (unsigned I = 0, E = MI.getNumOperands(); I != E; ++I) {
+      const MachineOperand &MO = MI.getOperand(I);
+      if (!MO.isReg())
+        continue;
+      Register Reg = MO.getReg();
+      if (!Reg)
+        continue;
+      if (MO.isDef()) {
+        if (!Reg.isVirtual())
+          return false;
+        if (DefReg && DefReg != Reg)
+          return false;
+        DefReg = Reg;
+      } else if (Reg.isPhysical()) {
+        MCRegister PReg = Reg.asMCReg();
+        if (PReg == IA64::R12 || PReg == IA64::R7 || PReg == IA64::R1) {
+          if (!isIgnorableUse(MI, I))
+            return false;
+        } else if (!MRI.isConstantPhysReg(PReg)) {
+          return false;
+        }
+      }
+    }
+    return DefReg.isValid();
+  }
+  default:
+    return TargetInstrInfo::isReMaterializableImpl(MI);
+  }
+}
+
 void IA64InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
                                 MachineBasicBlock::iterator MI,
                                 const DebugLoc &DL, Register DestReg,

@@ -45,6 +45,13 @@ public:
   Register isStoreToStackSlot(const MachineInstr &MI,
                               int &FrameIndex) const override;
 
+  bool isIgnorableUse(const MachineInstr &MI, unsigned OpIdx) const override;
+
+protected:
+  bool isReMaterializableImpl(const MachineInstr &MI) const override;
+
+public:
+
   void copyPhysReg(MachineBasicBlock &MBB, MachineBasicBlock::iterator MI,
                    const DebugLoc &DL, Register DestReg, Register SrcReg,
                    bool KillSrc, bool RenamableDest = false,

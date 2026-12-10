@@ -79,6 +79,8 @@ void IA64CodeGenPassBuilder::addILPOpts(PassManagerWrapper &PMW) {
   if (getOptLevel() != CodeGenOptLevel::None) {
     addMachineFunctionPass(IA64ParallelComparesPass(), PMW);
     addMachineFunctionPass(MachineCombinerPass(), PMW);
+    addMachineFunctionPass(IA64SinkTrivialAddrPass(), PMW);
+    addMachineFunctionPass(IA64RegAllocHintsPass(), PMW);
   }
 }
 

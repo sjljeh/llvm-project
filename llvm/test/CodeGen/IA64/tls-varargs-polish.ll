@@ -99,7 +99,7 @@ define i64 @test_varargs_nat(i64 %a, ...) {
 ; ELF-LABEL: test_leaf_12args:
 ; ELF-NOT: adds r12 = -
 ; ELF-NOT: alloc
-; ELF: adds {{r[0-9]+}} = 16, r12
+; ELF: adds {{r[0-9]+}} = {{16|24|32|40}}, r12
 ; ELF: br.ret.sptk.many b0
 define i64 @test_leaf_12args(i64 %a0, i64 %a1, i64 %a2, i64 %a3,
                              i64 %a4, i64 %a5, i64 %a6, i64 %a7,

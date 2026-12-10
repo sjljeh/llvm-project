@@ -36,6 +36,27 @@ public:
   unsigned getRegPressureSetLimit(const MachineFunction &MF,
                                   unsigned Idx) const override;
 
+  unsigned getDynamicFrameRegCost(const MachineFunction &MF, MCRegister PhysReg,
+                                  unsigned NumUsedInTier) const override;
+
+  bool getRegAllocationHints(Register VirtReg, ArrayRef<MCPhysReg> Order,
+                             SmallSetVector<MCPhysReg, 16> &Hints,
+                             const MachineFunction &MF,
+                             const VirtRegMap *VRM = nullptr,
+                             const LiveRegMatrix *Matrix = nullptr)
+      const override;
+  void updateRegAllocHint(Register Reg, Register NewReg,
+                          MachineFunction &MF) const override;
+
+protected:
+  void filterAndSortForAntiHintedRegs(
+      Register VirtReg, MutableArrayRef<MCPhysReg> CustomOrder,
+      const BitVector &AntiHintedRegUnits, const MachineFunction &MF,
+      const LiveRegMatrix *Matrix = nullptr,
+      const RegisterClassInfo *RegClassInfo = nullptr) const override;
+
+public:
+
   bool requiresRegisterScavenging(const MachineFunction &MF) const override {
     return true;
   }
