@@ -52,6 +52,8 @@ StringRef COFFImportFile::getFileFormatName() const {
     return "COFF-import-file-i386";
   case COFF::IMAGE_FILE_MACHINE_AMD64:
     return "COFF-import-file-x86-64";
+  case COFF::IMAGE_FILE_MACHINE_IA64:
+    return "COFF-import-file-IA64";
   case COFF::IMAGE_FILE_MACHINE_ARMNT:
     return "COFF-import-file-ARM";
   case COFF::IMAGE_FILE_MACHINE_ARM64:
@@ -159,6 +161,8 @@ static uint16_t getImgRelRelocation(MachineTypes Machine) {
     return IMAGE_REL_ARM64_ADDR32NB;
   case IMAGE_FILE_MACHINE_I386:
     return IMAGE_REL_I386_DIR32NB;
+  case IMAGE_FILE_MACHINE_IA64:
+    return IMAGE_REL_IA64_DIR32NB;
   case IMAGE_FILE_MACHINE_R4000:
     return IMAGE_REL_MIPS_REFWORDNB;
   case IMAGE_FILE_MACHINE_RISCV32:

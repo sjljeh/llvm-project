@@ -103,6 +103,16 @@ EnumStrings<uint16_t> getRegisterNames(CPUType Cpu) {
   static constexpr auto RegisterNames_PPC =
       BUILD_ENUM_STRINGS(RegisterNameDefs_PPC);
 
+  constexpr EnumStringDef<uint16_t> RegisterNameDefs_IA64[] = {
+#define CV_REGISTERS_IA64
+#define CV_REGISTER(name, val) CV_ENUM_CLASS_ENT(RegisterId, name),
+#include "llvm/DebugInfo/CodeView/CodeViewRegisters.def"
+#undef CV_REGISTER
+#undef CV_REGISTERS_IA64
+  };
+  static constexpr auto RegisterNames_IA64 =
+      BUILD_ENUM_STRINGS(RegisterNameDefs_IA64);
+
   if (Cpu == CPUType::ARMNT) {
     return RegisterNames_ARM;
   } else if (Cpu == CPUType::ARM64) {
@@ -117,6 +127,8 @@ EnumStrings<uint16_t> getRegisterNames(CPUType Cpu) {
     return RegisterNames_PPC;
   } else if (Cpu == CPUType::RISCV32 || Cpu == CPUType::RISCV64) {
     return RegisterNames_RISCV;
+  } else if (Cpu == CPUType::Ia64 || Cpu == CPUType::Ia64_2) {
+    return RegisterNames_IA64;
   }
   return RegisterNames_X86;
 }

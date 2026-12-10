@@ -49,6 +49,7 @@ enum class EncodingType {
   Alpha64, /// Windows AXP64
   ARM,     /// Windows NT (Windows on ARM)
   CE,      /// Windows CE ARM, PowerPC, SH3, SH4
+  IA64,    /// Windows Itanium (IA-64) SCRA unwind descriptors
   Itanium, /// Windows x64, Windows Itanium (IA-64)
   MIPS,    /// Windows NT MIPS
   NTUW,    /// Alpha, MIPS and PowerPC NTUW, for MSVC 13.0 and later
