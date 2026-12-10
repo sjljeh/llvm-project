@@ -6,7 +6,8 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// This file provides IA-64 (Intel Itanium) specific target descriptions.
+// This file provides IA-64 (Intel Itanium) specific target descriptions and
+// MC factory declarations.
 //
 //===----------------------------------------------------------------------===//
 
@@ -14,10 +15,49 @@
 #define LLVM_LIB_TARGET_IA64_MCTARGETDESC_IA64MCTARGETDESC_H
 
 #include <cstdint>
+#include <memory>
 
 namespace llvm {
 
+class MCAsmBackend;
+class MCCodeEmitter;
+class MCContext;
+class MCInstrInfo;
+class MCObjectTargetWriter;
+class MCObjectWriter;
+class MCRegisterInfo;
+class MCStreamer;
+class MCSubtargetInfo;
+class MCTargetOptions;
+class MCTargetStreamer;
 class Target;
+class Triple;
+
+MCCodeEmitter *createIA64MCCodeEmitter(const MCInstrInfo &MCII, MCContext &Ctx);
+
+MCAsmBackend *createIA64AsmBackend(const Target &T, const MCSubtargetInfo &STI,
+                                   const MCRegisterInfo &MRI,
+                                   const MCTargetOptions &Options);
+
+std::unique_ptr<MCObjectTargetWriter>
+createIA64ELFObjectWriter(const Triple &TT);
+
+std::unique_ptr<MCObjectTargetWriter> createIA64WinCOFFObjectWriter();
+
+MCStreamer *createIA64ELFStreamer(const Triple &T, MCContext &Context,
+                                  std::unique_ptr<MCAsmBackend> &&MAB,
+                                  std::unique_ptr<MCObjectWriter> &&OW,
+                                  std::unique_ptr<MCCodeEmitter> &&CE);
+
+MCStreamer *createIA64WinCOFFStreamer(MCContext &Context,
+                                      std::unique_ptr<MCAsmBackend> &&MAB,
+                                      std::unique_ptr<MCObjectWriter> &&OW,
+                                      std::unique_ptr<MCCodeEmitter> &&CE);
+
+MCTargetStreamer *createIA64ELFTargetStreamer(MCStreamer &S,
+                                              const MCSubtargetInfo &STI);
+
+MCTargetStreamer *createIA64WinCOFFTargetStreamer(MCStreamer &S);
 
 } // end namespace llvm
 

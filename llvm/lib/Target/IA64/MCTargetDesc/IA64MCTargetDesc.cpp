@@ -11,11 +11,15 @@
 //===----------------------------------------------------------------------===//
 
 #include "IA64MCTargetDesc.h"
+#include "IA64InstPrinter.h"
 #include "IA64MCAsmInfo.h"
+#include "IA64TargetStreamer.h"
 #include "TargetInfo/IA64TargetInfo.h"
 #include "llvm/MC/MCDwarf.h"
+#include "llvm/MC/MCInstrAnalysis.h"
 #include "llvm/MC/MCInstrInfo.h"
 #include "llvm/MC/MCRegisterInfo.h"
+#include "llvm/MC/MCStreamer.h"
 #include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Support/Compiler.h"
@@ -62,6 +66,37 @@ createIA64MCSubtargetInfo(const Triple &TT, StringRef CPU, StringRef FS) {
   return createIA64MCSubtargetInfoImpl(TT, CPU, /*TuneCPU=*/CPU, FS);
 }
 
+static MCInstPrinter *createIA64MCInstPrinter(const Triple & /*TT*/,
+                                              unsigned /*SyntaxVariant*/,
+                                              const MCAsmInfo &MAI,
+                                              const MCInstrInfo &MII,
+                                              const MCRegisterInfo &MRI) {
+  return new IA64InstPrinter(MAI, MII, MRI);
+}
+
+static MCInstrAnalysis *createIA64MCInstrAnalysis(const MCInstrInfo *Info) {
+  return new MCInstrAnalysis(Info);
+}
+
+static MCTargetStreamer *createIA64TargetAsmStreamer(MCStreamer &S,
+                                                     formatted_raw_ostream &OS,
+                                                     MCInstPrinter *) {
+  return new IA64TargetAsmStreamer(S, OS);
+}
+
+static MCTargetStreamer *
+createIA64ObjectTargetStreamer(MCStreamer &S, const MCSubtargetInfo &STI) {
+  if (STI.getTargetTriple().isOSBinFormatELF())
+    return createIA64ELFTargetStreamer(S, STI);
+  if (STI.getTargetTriple().isOSBinFormatCOFF())
+    return createIA64WinCOFFTargetStreamer(S);
+  return new IA64TargetStreamer(S);
+}
+
+static MCTargetStreamer *createIA64NullTargetStreamer(MCStreamer &S) {
+  return new IA64TargetStreamer(S);
+}
+
 extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeIA64TargetMC() {
   TargetRegistry::RegisterMCAsmInfo(getTheIA64Target(), createIA64MCAsmInfo);
   TargetRegistry::RegisterMCInstrInfo(getTheIA64Target(),
@@ -70,4 +105,22 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeIA64TargetMC() {
                                     createIA64MCRegisterInfo);
   TargetRegistry::RegisterMCSubtargetInfo(getTheIA64Target(),
                                           createIA64MCSubtargetInfo);
+  TargetRegistry::RegisterMCInstPrinter(getTheIA64Target(),
+                                        createIA64MCInstPrinter);
+  TargetRegistry::RegisterMCInstrAnalysis(getTheIA64Target(),
+                                          createIA64MCInstrAnalysis);
+  TargetRegistry::RegisterMCCodeEmitter(getTheIA64Target(),
+                                        createIA64MCCodeEmitter);
+  TargetRegistry::RegisterMCAsmBackend(getTheIA64Target(),
+                                       createIA64AsmBackend);
+  TargetRegistry::RegisterELFStreamer(getTheIA64Target(),
+                                      createIA64ELFStreamer);
+  TargetRegistry::RegisterCOFFStreamer(getTheIA64Target(),
+                                       createIA64WinCOFFStreamer);
+  TargetRegistry::RegisterAsmTargetStreamer(getTheIA64Target(),
+                                            createIA64TargetAsmStreamer);
+  TargetRegistry::RegisterObjectTargetStreamer(getTheIA64Target(),
+                                               createIA64ObjectTargetStreamer);
+  TargetRegistry::RegisterNullTargetStreamer(getTheIA64Target(),
+                                             createIA64NullTargetStreamer);
 }

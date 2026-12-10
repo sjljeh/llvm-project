@@ -1,0 +1,235 @@
+//===-- IA64TargetStreamer.h - IA-64 Target Streamer ------------*- C++ -*-===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// Shared target streamer interface for Intel Itanium (IA-64) procedures,
+// SCRA unwind directives, Plabels, and 128-bit bundle tracking across ASM,
+// ELF, and Windows PE/COFF backends.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef LLVM_LIB_TARGET_IA64_MCTARGETDESC_IA64TARGETSTREAMER_H
+#define LLVM_LIB_TARGET_IA64_MCTARGETDESC_IA64TARGETSTREAMER_H
+
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringRef.h"
+#include "llvm/MC/MCStreamer.h"
+#include "llvm/Support/IA64Unwind.h"
+#include <cstdint>
+
+namespace llvm {
+
+class formatted_raw_ostream;
+class MCInst;
+class MCInstPrinter;
+class MCSection;
+class MCSubtargetInfo;
+class MCSymbol;
+class raw_ostream;
+
+/// Base IA-64 target streamer defining the full directive and unwind contract.
+class IA64TargetStreamer : public MCTargetStreamer {
+public:
+  explicit IA64TargetStreamer(MCStreamer &S);
+  ~IA64TargetStreamer() override;
+
+  // Procedure boundaries.
+  virtual void emitProc(ArrayRef<MCSymbol *> Syms) {}
+  virtual void emitEndp(ArrayRef<MCSymbol *> Syms) {}
+
+  // SCRA unwind region & descriptor directives.
+  virtual void emitUnwindPrologue(uint32_t Mask, int32_t GrSave) {}
+  virtual void emitUnwindBody() {}
+  virtual void emitUnwindSave(StringRef RegName, unsigned SaveReg) {}
+  virtual void emitUnwindSaveReg(StringRef RegName, StringRef TargetReg) {}
+  virtual void emitUnwindSaveSp(StringRef RegName, int64_t Offset) {}
+  virtual void emitUnwindSavePsp(StringRef RegName, int64_t Offset) {}
+  virtual void emitUnwindSaveG(unsigned Mask) {}
+  virtual void emitUnwindSaveF(unsigned Mask) {}
+  virtual void emitUnwindSaveB(unsigned Mask, unsigned GrSave) {}
+  virtual void emitUnwindSaveGF(unsigned GMask, unsigned FMask) {}
+  virtual void emitUnwindFframe(int64_t FrameSize) {}
+  virtual void emitUnwindVframe(unsigned FrameReg) {}
+  virtual void emitUnwindVframePsp(int64_t Offset) {}
+  virtual void emitUnwindSpill(int64_t Offset) {}
+  virtual void emitUnwindSpillReg(StringRef RegName, StringRef TargetReg) {}
+  virtual void emitUnwindSpillSp(StringRef RegName, int64_t Offset) {}
+  virtual void emitUnwindSpillPsp(StringRef RegName, int64_t Offset) {}
+  virtual void emitUnwindSpillMem(StringRef RegName, int64_t Offset,
+                                  bool IsPspRel) {}
+  virtual void emitUnwindRestoreSp() {}
+  virtual void emitUnwindLabelState(uint32_t Label) {}
+  virtual void emitUnwindCopyState(uint32_t Label) {}
+  virtual void emitUnwindPersonality(MCSymbol *Personality) {}
+  virtual void emitUnwindHandlerData() {}
+  virtual void emitUnwindUnwabi(uint8_t Abi, uint8_t Context) {}
+  virtual void emitUnwindAltrp(unsigned BReg) {}
+
+  // Function descriptor (Plabel) and bundle slot tracking.
+  virtual void emitPlabel(MCSymbol *FuncSym, MCSymbol *CodeSym) {}
+  virtual void noteBundleEmitted() {}
+};
+
+/// Assembly text streamer for IA-64 directives and bundle pretty-printing.
+class IA64TargetAsmStreamer final : public IA64TargetStreamer {
+  formatted_raw_ostream &OS;
+
+public:
+  IA64TargetAsmStreamer(MCStreamer &S, formatted_raw_ostream &OS);
+
+  void prettyPrintAsm(MCInstPrinter &InstPrinter, uint64_t Address,
+                      const MCInst &Inst, const MCSubtargetInfo &STI,
+                      raw_ostream &OS) override;
+
+  void emitProc(ArrayRef<MCSymbol *> Syms) override;
+  void emitEndp(ArrayRef<MCSymbol *> Syms) override;
+  void emitUnwindPrologue(uint32_t Mask, int32_t GrSave) override;
+  void emitUnwindBody() override;
+  void emitUnwindSave(StringRef RegName, unsigned SaveReg) override;
+  void emitUnwindSaveReg(StringRef RegName, StringRef TargetReg) override;
+  void emitUnwindSaveSp(StringRef RegName, int64_t Offset) override;
+  void emitUnwindSavePsp(StringRef RegName, int64_t Offset) override;
+  void emitUnwindSaveG(unsigned Mask) override;
+  void emitUnwindSaveF(unsigned Mask) override;
+  void emitUnwindSaveB(unsigned Mask, unsigned GrSave) override;
+  void emitUnwindSaveGF(unsigned GMask, unsigned FMask) override;
+  void emitUnwindFframe(int64_t FrameSize) override;
+  void emitUnwindVframe(unsigned FrameReg) override;
+  void emitUnwindVframePsp(int64_t Offset) override;
+  void emitUnwindSpill(int64_t Offset) override;
+  void emitUnwindSpillReg(StringRef RegName, StringRef TargetReg) override;
+  void emitUnwindSpillSp(StringRef RegName, int64_t Offset) override;
+  void emitUnwindSpillPsp(StringRef RegName, int64_t Offset) override;
+  void emitUnwindSpillMem(StringRef RegName, int64_t Offset,
+                          bool IsPspRel) override;
+  void emitUnwindRestoreSp() override;
+  void emitUnwindLabelState(uint32_t Label) override;
+  void emitUnwindCopyState(uint32_t Label) override;
+  void emitUnwindPersonality(MCSymbol *Personality) override;
+  void emitUnwindHandlerData() override;
+  void emitUnwindUnwabi(uint8_t Abi, uint8_t Context) override;
+  void emitUnwindAltrp(unsigned BReg) override;
+  void emitPlabel(MCSymbol *FuncSym, MCSymbol *CodeSym) override;
+};
+
+/// Shared SCRA unwind state machine for IA-64 object target streamers (ELF and
+/// Windows PE/COFF). Subclasses emit format-specific unwind sections and
+/// Plabels.
+class IA64TargetObjectStreamer : public IA64TargetStreamer {
+protected:
+  struct UnwindRegion {
+    bool IsPrologue = false;
+    bool HasPrologueGR = false;
+    uint8_t PrologueMask = 0;
+    uint8_t PrologueGRSave = 0;
+    uint64_t StartSlot = 0;
+    uint64_t EndSlot = 0;
+    IA64Unwind::IA64UnwindBuilder Body;
+    SmallVector<uint64_t, 2> RestoreSpSlots;
+  };
+
+  struct ProcState {
+    bool Active = false;
+    bool HasUnwindInfo = false;
+    bool HasFixedFrame = false;
+    bool HandlerDataEmitted = false;
+    bool PlabelEmitted = false;
+    int64_t FixedFrameSize = 0;
+    uint64_t CurrentSlot = 0;
+    MCSection *CodeSection = nullptr;
+    uint32_t CodeSubSection = 0;
+    MCSymbol *BeginSym = nullptr;
+    MCSymbol *EndSym = nullptr;
+    MCSymbol *UnwindInfoSym = nullptr;
+    MCSymbol *PersonalitySym = nullptr;
+    SmallVector<MCSymbol *, 4> ProcSyms;
+    SmallVector<UnwindRegion, 4> Regions;
+
+    void reset() {
+      Active = false;
+      HasUnwindInfo = false;
+      HasFixedFrame = false;
+      HandlerDataEmitted = false;
+      PlabelEmitted = false;
+      FixedFrameSize = 0;
+      CurrentSlot = 0;
+      CodeSection = nullptr;
+      CodeSubSection = 0;
+      BeginSym = nullptr;
+      EndSym = nullptr;
+      UnwindInfoSym = nullptr;
+      PersonalitySym = nullptr;
+      ProcSyms.clear();
+      Regions.clear();
+    }
+  };
+
+  ProcState CurProc;
+
+  UnwindRegion &ensureActiveRegion(bool DefaultPrologue);
+  void closeCurrentRegion();
+  uint64_t currentRegionSlotOffset() const;
+  void serializeRegions(SmallVectorImpl<uint8_t> &OutBytes) const;
+
+  static uint8_t normalizeGR(unsigned Reg);
+  static uint8_t normalizeBR(unsigned Reg);
+  static bool parseRegSpec(StringRef Name, uint8_t &AB, uint8_t &Reg);
+  uint64_t encodeSpoff(int64_t ByteOff);
+  uint64_t encodePspoff(int64_t ByteOff);
+  void emitValidatedX1(UnwindRegion &R, bool IsSprel, StringRef RegName,
+                       uint64_t Time, uint64_t Offset);
+  void emitValidatedX2(UnwindRegion &R, StringRef RegName, uint8_t DstAB,
+                       uint8_t DstReg, uint64_t Time);
+
+  // Hooks implemented by ELF and WinCOFF subclasses.
+  virtual void onBeginProc(ArrayRef<MCSymbol *> Syms) = 0;
+  virtual void emitUnwindInfoSection(ArrayRef<uint8_t> DescBytes,
+                                     uint32_t LengthQwords, uint16_t Flags,
+                                     MCSymbol *Personality,
+                                     bool KeepInUnwindInfoSection) = 0;
+  virtual void emitUnwindTableEntry() = 0;
+  virtual void onEndProc(ArrayRef<MCSymbol *> Syms) = 0;
+
+public:
+  explicit IA64TargetObjectStreamer(MCStreamer &S);
+  ~IA64TargetObjectStreamer() override;
+
+  void emitProc(ArrayRef<MCSymbol *> Syms) override;
+  void emitEndp(ArrayRef<MCSymbol *> Syms) override;
+  void emitUnwindPrologue(uint32_t Mask, int32_t GrSave) override;
+  void emitUnwindBody() override;
+  void emitUnwindSave(StringRef RegName, unsigned SaveReg) override;
+  void emitUnwindSaveReg(StringRef RegName, StringRef TargetReg) override;
+  void emitUnwindSaveSp(StringRef RegName, int64_t Offset) override;
+  void emitUnwindSavePsp(StringRef RegName, int64_t Offset) override;
+  void emitUnwindSaveG(unsigned Mask) override;
+  void emitUnwindSaveF(unsigned Mask) override;
+  void emitUnwindSaveB(unsigned Mask, unsigned GrSave) override;
+  void emitUnwindSaveGF(unsigned GMask, unsigned FMask) override;
+  void emitUnwindFframe(int64_t FrameSize) override;
+  void emitUnwindVframe(unsigned FrameReg) override;
+  void emitUnwindVframePsp(int64_t Offset) override;
+  void emitUnwindSpill(int64_t Offset) override;
+  void emitUnwindSpillReg(StringRef RegName, StringRef TargetReg) override;
+  void emitUnwindSpillSp(StringRef RegName, int64_t Offset) override;
+  void emitUnwindSpillPsp(StringRef RegName, int64_t Offset) override;
+  void emitUnwindSpillMem(StringRef RegName, int64_t Offset,
+                          bool IsPspRel) override;
+  void emitUnwindRestoreSp() override;
+  void emitUnwindLabelState(uint32_t Label) override;
+  void emitUnwindCopyState(uint32_t Label) override;
+  void emitUnwindPersonality(MCSymbol *Personality) override;
+  void emitUnwindHandlerData() override;
+  void emitUnwindUnwabi(uint8_t Abi, uint8_t Context) override;
+  void emitUnwindAltrp(unsigned BReg) override;
+  void noteBundleEmitted() override;
+};
+
+} // end namespace llvm
+
+#endif // LLVM_LIB_TARGET_IA64_MCTARGETDESC_IA64TARGETSTREAMER_H
