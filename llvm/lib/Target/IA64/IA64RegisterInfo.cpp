@@ -1,0 +1,440 @@
+//===-- IA64RegisterInfo.cpp - IA-64 Register Information -----------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// Implements the IA-64 (Intel Itanium) TargetRegisterInfo hooks, including
+// RSE-aware register reservation, constant physical registers, and frame index
+// elimination (since IA-64 memory operations take a single base register).
+//
+//===----------------------------------------------------------------------===//
+
+#include "IA64RegisterInfo.h"
+#include "IA64.h"
+#include "IA64FrameLowering.h"
+#include "IA64InstrInfo.h"
+#include "IA64Subtarget.h"
+#include "llvm/ADT/BitVector.h"
+#include "llvm/CodeGen/MachineFrameInfo.h"
+#include "llvm/CodeGen/MachineFunction.h"
+#include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/CodeGen/MachineRegisterInfo.h"
+#include "llvm/CodeGen/RegisterScavenging.h"
+#include "llvm/CodeGen/TargetFrameLowering.h"
+#include "llvm/CodeGen/TargetInstrInfo.h"
+#include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/MathExtras.h"
+
+#define DEBUG_TYPE "ia64-reg-info"
+
+#define GET_REGINFO_TARGET_DESC
+#include "IA64GenRegisterInfo.inc"
+
+using namespace llvm;
+
+IA64RegisterInfo::IA64RegisterInfo() : IA64GenRegisterInfo(IA64::B0) {}
+
+const MCPhysReg *
+IA64RegisterInfo::getCalleeSavedRegs(const MachineFunction *MF) const {
+  return CSR_IA64_SaveList;
+}
+
+const uint32_t *
+IA64RegisterInfo::getCallPreservedMask(const MachineFunction &MF,
+                                       CallingConv::ID CC) const {
+  return CSR_IA64_CallPreserved_RegMask;
+}
+
+const uint32_t *IA64RegisterInfo::getNoPreservedMask() const {
+  return CSR_IA64_NoRegs_RegMask;
+}
+
+BitVector IA64RegisterInfo::getReservedRegs(const MachineFunction &MF) const {
+  BitVector Reserved(getNumRegs());
+  const TargetFrameLowering *TFI = MF.getSubtarget().getFrameLowering();
+
+  // Architectural constant registers.
+  Reserved.set(IA64::R0);
+  Reserved.set(IA64::F0);
+  Reserved.set(IA64::F1);
+  Reserved.set(IA64::P0);
+
+  // Fixed ABI general registers: r1 (gp), r12 (sp), r13 (tp / TEB).
+  Reserved.set(IA64::R1);
+  Reserved.set(IA64::R12);
+  Reserved.set(IA64::R13);
+
+  // Reserve static callee-saved r7 as frame pointer when needed.
+  if (TFI->hasFP(MF))
+    Reserved.set(IA64::R7);
+
+  // Reserve r115..r127 (up to 5 special RSE save locals + 8 call output slots
+  // so sof <= 83 + 5 + 8 = 96 is guaranteed) and virtual OUT0..OUT7.
+  for (unsigned Reg = IA64::R115; Reg <= IA64::R127; ++Reg)
+    Reserved.set(Reg);
+  for (unsigned Reg = IA64::OUT0; Reg <= IA64::OUT7; ++Reg)
+    Reserved.set(Reg);
+
+  // Reserve callee-saved predicates (p1..p5) and rotating predicates
+  // (p16..p63) in Phase 3; scratch predicates p6..p15 remain allocatable.
+  for (unsigned Reg = IA64::P1; Reg <= IA64::P5; ++Reg)
+    Reserved.set(Reg);
+  for (unsigned Reg = IA64::P16; Reg <= IA64::P63; ++Reg)
+    Reserved.set(Reg);
+
+  // Non-allocatable system, application, and control registers.
+  Reserved.set(IA64::PR_REG);
+  Reserved.set(IA64::PR_ROT);
+  Reserved.set(IA64::IP);
+  Reserved.set(IA64::UM);
+  Reserved.set(IA64::PSR);
+  Reserved.set(IA64::PSR_L);
+  Reserved.set(IA64::PSR_UM);
+  for (unsigned Reg = IA64::AR0; Reg <= IA64::AR127; ++Reg)
+    Reserved.set(Reg);
+  for (unsigned Reg = IA64::CR0; Reg <= IA64::CR127; ++Reg)
+    Reserved.set(Reg);
+
+  return Reserved;
+}
+
+bool IA64RegisterInfo::useFPForScavengingIndex(
+    const MachineFunction &MF) const {
+  return MF.getSubtarget().getFrameLowering()->hasFP(MF);
+}
+
+Register IA64RegisterInfo::getFrameRegister(const MachineFunction &MF) const {
+  const TargetFrameLowering *TFI = MF.getSubtarget().getFrameLowering();
+  return TFI->hasFP(MF) ? IA64::R7 : IA64::R12;
+}
+
+static void emitAddFrameOffset(MachineBasicBlock &MBB,
+                               MachineBasicBlock::iterator II,
+                               const DebugLoc &DL, const TargetInstrInfo &TII,
+                               MachineRegisterInfo &MRI, Register DstReg,
+                               Register BaseReg, int64_t Offset,
+                               uint32_t MIFlags) {
+  if (isInt<14>(Offset)) {
+    BuildMI(MBB, II, DL, TII.get(IA64::ADDS), DstReg)
+        .addImm(Offset)
+        .addReg(BaseReg)
+        .addReg(IA64::P0)
+        .setMIFlags(MIFlags);
+    return;
+  }
+
+  Register ImmReg = DstReg;
+  bool NeedScratch = (DstReg == BaseReg);
+  if (NeedScratch)
+    ImmReg = MRI.createVirtualRegister(&IA64::GRRegClass);
+
+  if (isInt<22>(Offset)) {
+    BuildMI(MBB, II, DL, TII.get(IA64::ADDL), ImmReg)
+        .addImm(Offset)
+        .addReg(IA64::R0)
+        .addReg(IA64::P0)
+        .setMIFlags(MIFlags);
+  } else {
+    BuildMI(MBB, II, DL, TII.get(IA64::MOVL), ImmReg)
+        .addImm(Offset)
+        .addReg(IA64::P0)
+        .setMIFlags(MIFlags);
+  }
+
+  BuildMI(MBB, II, DL, TII.get(IA64::ADD), DstReg)
+      .addReg(BaseReg)
+      .addReg(ImmReg, NeedScratch ? RegState::Kill : RegState::NoFlags)
+      .addReg(IA64::P0)
+      .setMIFlags(MIFlags);
+}
+
+bool IA64RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
+                                           int SPAdj, unsigned FIOperandNum,
+                                           RegScavenger *RS) const {
+  MachineInstr &MI = *II;
+  MachineBasicBlock &MBB = *MI.getParent();
+  MachineFunction &MF = *MBB.getParent();
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  MachineRegisterInfo &MRI = MF.getRegInfo();
+  const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
+  DebugLoc DL = MI.getDebugLoc();
+  uint32_t MIFlags = MI.getFlags();
+
+  int FrameIndex = MI.getOperand(FIOperandNum).getIndex();
+
+  if (MI.getOpcode() == TargetOpcode::LOCAL_ESCAPE) {
+    // Frame pointer r7 points to entry_sp - StackSize.
+    MI.getOperand(FIOperandNum)
+        .ChangeToImmediate(MFI.getObjectOffset(FrameIndex) +
+                           static_cast<int64_t>(MFI.getStackSize()));
+    return false;
+  }
+
+  // Prologue/epilogue callee-save spills and restores always address via sp
+  // (r12), which holds the fixed frame base before r7 is initialized in the
+  // prologue and after sp is restored from r7 in the epilogue.
+  bool IsPrologOrEpilog = MI.getFlag(MachineInstr::FrameSetup) ||
+                          MI.getFlag(MachineInstr::FrameDestroy);
+  Register BaseReg = IsPrologOrEpilog ? Register(IA64::R12)
+                                      : getFrameRegister(MF);
+
+  int64_t Offset = MFI.getObjectOffset(FrameIndex) +
+                   static_cast<int64_t>(MFI.getStackSize());
+  if (BaseReg == IA64::R12)
+    Offset += SPAdj;
+
+  // Handle DBG_VALUE / DBG_VALUE_LIST metadata instructions safely if reached.
+  if (MI.isDebugValue()) {
+    MI.getOperand(FIOperandNum).ChangeToRegister(BaseReg, /*isDef=*/false);
+    if (MI.isIndirectDebugValue() && FIOperandNum + 1 < MI.getNumOperands() &&
+        MI.getOperand(FIOperandNum + 1).isImm()) {
+      int64_t NewOff = MI.getOperand(FIOperandNum + 1).getImm() + Offset;
+      MI.getOperand(FIOperandNum + 1).ChangeToImmediate(NewOff);
+    }
+    return false;
+  }
+
+  unsigned Opc = MI.getOpcode();
+
+  // Add the pseudo's trailing immediate byte offset operand when present.
+  auto getTotalOffset = [&]() -> int64_t {
+    if (FIOperandNum + 1 < MI.getNumOperands() &&
+        MI.getOperand(FIOperandNum + 1).isImm())
+      return Offset + MI.getOperand(FIOperandNum + 1).getImm();
+    return Offset;
+  };
+
+  if (Opc == IA64::PSEUDO_FI_ADDR) {
+    Register DstReg = MI.getOperand(0).getReg();
+    emitAddFrameOffset(MBB, II, DL, TII, MRI, DstReg, BaseReg, getTotalOffset(),
+                       MIFlags);
+    MI.eraseFromParent();
+    return true;
+  }
+
+  int64_t TotalOff = getTotalOffset();
+  bool IsEmergencySlot = RS && RS->isScavengingFrameIndex(FrameIndex);
+
+  // For normal spills/reloads, compute the address into ReuseReg (when free)
+  // or a freshly created virtual register scavenged by PEI.
+  // For an emergency spill slot with non-zero offset, never move sp upward
+  // (Windows has no red zone) and never create a new VReg inside scavenging:
+  // allocate 16 bytes downward on sp, save a temp GR (r26 or r27) at [sp],
+  // compute the arbitrary 64-bit address into that temp GR, perform the
+  // memory op, then reload the temp GR and pop 16 bytes from sp.
+  Register EmergencySavedTmp;
+  auto emitMemAddr = [&](Register ReuseReg,
+                         Register ForbiddenReg) -> std::pair<Register, bool> {
+    if (TotalOff == 0)
+      return {BaseReg, false};
+    if (ReuseReg && ReuseReg != BaseReg) {
+      emitAddFrameOffset(MBB, II, DL, TII, MRI, ReuseReg, BaseReg, TotalOff,
+                         MIFlags);
+      return {ReuseReg, false};
+    }
+    if (IsEmergencySlot) {
+      EmergencySavedTmp =
+          (ForbiddenReg == IA64::R26) ? IA64::R27 : IA64::R26;
+      BuildMI(MBB, II, DL, TII.get(IA64::ADDS), IA64::R12)
+          .addImm(-16)
+          .addReg(IA64::R12)
+          .addReg(IA64::P0)
+          .setMIFlags(MIFlags);
+      BuildMI(MBB, II, DL, TII.get(IA64::ST8))
+          .addReg(IA64::R12)
+          .addReg(EmergencySavedTmp)
+          .addReg(IA64::P0)
+          .setMIFlags(MIFlags);
+      int64_t AdjOff = TotalOff + (BaseReg == IA64::R12 ? 16 : 0);
+      emitAddFrameOffset(MBB, II, DL, TII, MRI, EmergencySavedTmp, BaseReg,
+                         AdjOff, MIFlags);
+      return {EmergencySavedTmp, false};
+    }
+    Register AddrReg = MRI.createVirtualRegister(&IA64::GRRegClass);
+    emitAddFrameOffset(MBB, II, DL, TII, MRI, AddrReg, BaseReg, TotalOff,
+                       MIFlags);
+    return {AddrReg, true};
+  };
+
+  auto restoreEmergencyTmp = [&]() {
+    if (EmergencySavedTmp) {
+      BuildMI(MBB, II, DL, TII.get(IA64::LD8), EmergencySavedTmp)
+          .addReg(IA64::R12)
+          .addReg(IA64::P0)
+          .setMIFlags(MIFlags);
+      BuildMI(MBB, II, DL, TII.get(IA64::ADDS), IA64::R12)
+          .addImm(16)
+          .addReg(IA64::R12)
+          .addReg(IA64::P0)
+          .setMIFlags(MIFlags);
+      EmergencySavedTmp = Register();
+    }
+  };
+
+  switch (Opc) {
+  case IA64::PSEUDO_ST8_FI:
+  case IA64::PSEUDO_ST8_SPILL_FI:
+  case IA64::PSEUDO_STF_SPILL_FI: {
+    const MachineOperand &ValOp = MI.getOperand(0);
+    Register ValReg = ValOp.getReg();
+    RegState ValState = getKillRegState(ValOp.isKill()) |
+                        getUndefRegState(ValOp.isUndef()) |
+                        getRenamableRegState(ValOp.isRenamable());
+    unsigned StoreOpc = Opc == IA64::PSEUDO_ST8_FI
+                            ? IA64::ST8
+                            : (Opc == IA64::PSEUDO_ST8_SPILL_FI
+                                   ? IA64::ST8_SPILL
+                                   : IA64::STF_SPILL);
+    auto [AddrReg, KillAddr] = emitMemAddr(Register(), ValReg);
+    auto NewMI = BuildMI(MBB, II, DL, TII.get(StoreOpc))
+                     .addReg(AddrReg, getKillRegState(KillAddr))
+                     .addReg(ValReg, ValState)
+                     .addReg(IA64::P0)
+                     .setMIFlags(MIFlags);
+    NewMI.cloneMemRefs(MI);
+    restoreEmergencyTmp();
+    MI.eraseFromParent();
+    return true;
+  }
+
+  case IA64::PSEUDO_LD8_FI:
+  case IA64::PSEUDO_LD8_FILL_FI:
+  case IA64::PSEUDO_LDF_FILL_FI: {
+    const MachineOperand &DstOp = MI.getOperand(0);
+    Register DstReg = DstOp.getReg();
+    RegState DstState =
+        RegState::Define | getRenamableRegState(DstOp.isRenamable());
+    unsigned LoadOpc = Opc == IA64::PSEUDO_LD8_FI
+                           ? IA64::LD8
+                           : (Opc == IA64::PSEUDO_LD8_FILL_FI
+                                  ? IA64::LD8_FILL
+                                  : IA64::LDF_FILL);
+    // Integer loads can compute the effective address directly into DstReg
+    // (ld8 rX = [rX] is legal and requires zero scratch registers).
+    Register Reuse =
+        (Opc != IA64::PSEUDO_LDF_FILL_FI && DstReg != BaseReg) ? DstReg
+                                                               : Register();
+    auto [AddrReg, KillAddr] = emitMemAddr(Reuse, DstReg);
+    auto NewMI = BuildMI(MBB, II, DL, TII.get(LoadOpc))
+                     .addReg(DstReg, DstState)
+                     .addReg(AddrReg, getKillRegState(KillAddr))
+                     .addReg(IA64::P0)
+                     .setMIFlags(MIFlags);
+    NewMI.cloneMemRefs(MI);
+    restoreEmergencyTmp();
+    MI.eraseFromParent();
+    return true;
+  }
+
+  case IA64::PSEUDO_STBR_FI: {
+    const MachineOperand &BrOp = MI.getOperand(0);
+    Register BrReg = BrOp.getReg();
+    RegState BrState = getKillRegState(BrOp.isKill()) |
+                       getUndefRegState(BrOp.isUndef()) |
+                       getRenamableRegState(BrOp.isRenamable());
+    Register TmpGR = MRI.createVirtualRegister(&IA64::GRRegClass);
+    BuildMI(MBB, II, DL, TII.get(IA64::MOV_FROM_BR), TmpGR)
+        .addReg(BrReg, BrState)
+        .addReg(IA64::P0)
+        .setMIFlags(MIFlags);
+    auto [AddrReg, KillAddr] = emitMemAddr(Register(), TmpGR);
+    auto NewMI = BuildMI(MBB, II, DL, TII.get(IA64::ST8))
+                     .addReg(AddrReg, getKillRegState(KillAddr))
+                     .addReg(TmpGR, RegState::Kill)
+                     .addReg(IA64::P0)
+                     .setMIFlags(MIFlags);
+    NewMI.cloneMemRefs(MI);
+    restoreEmergencyTmp();
+    MI.eraseFromParent();
+    return true;
+  }
+
+  case IA64::PSEUDO_LDBR_FI: {
+    Register BrReg = MI.getOperand(0).getReg();
+    Register TmpGR = MRI.createVirtualRegister(&IA64::GRRegClass);
+    auto [AddrReg, KillAddr] = emitMemAddr(TmpGR, TmpGR);
+    auto NewMI = BuildMI(MBB, II, DL, TII.get(IA64::LD8), TmpGR)
+                     .addReg(AddrReg, getKillRegState(KillAddr))
+                     .addReg(IA64::P0)
+                     .setMIFlags(MIFlags);
+    NewMI.cloneMemRefs(MI);
+    BuildMI(MBB, II, DL, TII.get(IA64::MOV_TO_BR), BrReg)
+        .addReg(TmpGR, RegState::Kill)
+        .addImm(0)
+        .addReg(IA64::P0)
+        .setMIFlags(MIFlags);
+    MI.eraseFromParent();
+    return true;
+  }
+
+  case IA64::PSEUDO_STPR_FI: {
+    const MachineOperand &PrOp = MI.getOperand(0);
+    Register PrReg = PrOp.getReg();
+    RegState PrState = getKillRegState(PrOp.isKill()) |
+                       getUndefRegState(PrOp.isUndef()) |
+                       getRenamableRegState(PrOp.isRenamable());
+    Register TmpGR = MRI.createVirtualRegister(&IA64::GRRegClass);
+    BuildMI(MBB, II, DL, TII.get(IA64::ADDS), TmpGR)
+        .addImm(0)
+        .addReg(IA64::R0)
+        .addReg(IA64::P0)
+        .setMIFlags(MIFlags);
+    BuildMI(MBB, II, DL, TII.get(IA64::ADDS), TmpGR)
+        .addImm(1)
+        .addReg(IA64::R0)
+        .addReg(PrReg, PrState)
+        .addReg(TmpGR, RegState::Implicit)
+        .setMIFlags(MIFlags);
+    auto [AddrReg, KillAddr] = emitMemAddr(Register(), TmpGR);
+    auto NewMI = BuildMI(MBB, II, DL, TII.get(IA64::ST1))
+                     .addReg(AddrReg, getKillRegState(KillAddr))
+                     .addReg(TmpGR, RegState::Kill)
+                     .addReg(IA64::P0)
+                     .setMIFlags(MIFlags);
+    NewMI.cloneMemRefs(MI);
+    restoreEmergencyTmp();
+    MI.eraseFromParent();
+    return true;
+  }
+
+  case IA64::PSEUDO_LDPR_FI: {
+    Register PrReg = MI.getOperand(0).getReg();
+    assert(PrReg != IA64::P0 && "Cannot reload constant predicate p0");
+    Register TmpGR = MRI.createVirtualRegister(&IA64::GRRegClass);
+    auto [AddrReg, KillAddr] = emitMemAddr(TmpGR, TmpGR);
+    auto NewMI = BuildMI(MBB, II, DL, TII.get(IA64::LD1), TmpGR)
+                     .addReg(AddrReg, getKillRegState(KillAddr))
+                     .addReg(IA64::P0)
+                     .setMIFlags(MIFlags);
+    NewMI.cloneMemRefs(MI);
+    // tbit.z p0, PrReg = TmpGR, 0 sets PrReg = bit 0 of TmpGR (p0 != PrReg).
+    BuildMI(MBB, II, DL, TII.get(IA64::TBIT_Z))
+        .addReg(IA64::P0, RegState::Define | RegState::Dead)
+        .addReg(PrReg, RegState::Define)
+        .addReg(TmpGR, RegState::Kill)
+        .addImm(0)
+        .addReg(IA64::P0)
+        .setMIFlags(MIFlags);
+    MI.eraseFromParent();
+    return true;
+  }
+
+  default: {
+    // Generic fallback (e.g. inline asm memory operand or metadata).
+    if (Offset == 0) {
+      MI.getOperand(FIOperandNum).ChangeToRegister(BaseReg, /*isDef=*/false);
+    } else {
+      Register AddrReg = MRI.createVirtualRegister(&IA64::GRRegClass);
+      emitAddFrameOffset(MBB, II, DL, TII, MRI, AddrReg, BaseReg, Offset,
+                         MIFlags);
+      MI.getOperand(FIOperandNum)
+          .ChangeToRegister(AddrReg, /*isDef=*/false, /*isImp=*/false,
+                            /*isKill=*/true);
+    }
+    return false;
+  }
+  }
+}

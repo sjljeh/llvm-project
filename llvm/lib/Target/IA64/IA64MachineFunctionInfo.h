@@ -1,0 +1,145 @@
+//===-- IA64MachineFunctionInfo.h - IA-64 machine function info -*- C++ -*-===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// Per-MachineFunction target state for Intel Itanium (IA-64), tracking the
+// Register Stack Engine (RSE) frame partition (in / local / out), assigned
+// stacked save registers (ar.pfs, b0, gp, sp, ar.unat), varargs homing,
+// hidden sret pointer, and Windows IA-64 8 KB stack probing parameters.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef LLVM_LIB_TARGET_IA64_IA64MACHINEFUNCTIONINFO_H
+#define LLVM_LIB_TARGET_IA64_IA64MACHINEFUNCTIONINFO_H
+
+#include "llvm/CodeGen/MachineFunction.h"
+#include "llvm/CodeGen/Register.h"
+#include "llvm/MC/MCRegister.h"
+#include <cstdint>
+
+namespace llvm {
+
+class Function;
+class TargetSubtargetInfo;
+
+class IA64MachineFunctionInfo : public MachineFunctionInfo {
+  /// Number of incoming parameter registers in0..in{NumIns-1} (R32..R39).
+  unsigned NumIns = 0;
+
+  /// Number of local stacked registers (compacted user locals + saved state).
+  unsigned NumLocals = 0;
+
+  /// Number of outgoing call parameter registers out0..out{NumOuts-1}.
+  unsigned NumOuts = 0;
+
+  /// Stacked local GR assigned to save ar.pfs (written by entry `alloc`).
+  MCRegister SavePfsReg;
+
+  /// Stacked local GR assigned to save return pointer b0 (rp).
+  MCRegister SaveRpReg;
+
+  /// Stacked local GR assigned to save global pointer r1 (gp).
+  MCRegister SaveGpReg;
+
+  /// Stacked local GR assigned to save entry stack pointer r12 (psp) when
+  /// the function uses a dynamic frame / frame pointer.
+  MCRegister SaveSpReg;
+
+  /// Stacked local GR assigned to save caller's ar.unat before st8.spill.
+  MCRegister SaveUnatReg;
+
+  /// Frame index of the start of the variadic argument homing area.
+  int VarArgsFrameIndex = 0;
+
+  /// Virtual register holding the hidden input-only sret pointer from r8.
+  Register SRetReturnReg;
+
+  /// True if the function makes any normal call (clobbering b0 / ar.pfs / gp).
+  bool HasCalls = false;
+
+  /// True if IA64RSEFrameFinalizer emitted an entry `alloc` instruction.
+  bool UsesAlloc = false;
+
+  /// True if callee-saved GRs (r4..r7) or varargs require saving ar.unat.
+  bool NeedsUnatSave = false;
+
+  /// True once IA64ExpandPseudoPass has expanded all CodeGen pseudos.
+  bool ExpandedPseudos = false;
+
+  /// Finalized fixed stack frame size in bytes (16-byte aligned).
+  uint64_t FixedFrameSize = 0;
+
+  /// Stack probe interval in bytes (8192 bytes on Windows IA-64).
+  unsigned WinStackProbeSize = 8192;
+
+public:
+  IA64MachineFunctionInfo() = default;
+
+  IA64MachineFunctionInfo(const Function &F, const TargetSubtargetInfo *STI) {}
+
+  MachineFunctionInfo *
+  clone(BumpPtrAllocator &Allocator, MachineFunction &DestMF,
+        const DenseMap<MachineBasicBlock *, MachineBasicBlock *> &Src2DstMBB)
+      const override {
+    return DestMF.cloneInfo<IA64MachineFunctionInfo>(*this);
+  }
+
+  unsigned getNumIns() const { return NumIns; }
+  void setNumIns(unsigned N) { NumIns = N; }
+
+  unsigned getNumLocals() const { return NumLocals; }
+  void setNumLocals(unsigned N) { NumLocals = N; }
+
+  unsigned getNumOuts() const { return NumOuts; }
+  void setNumOuts(unsigned N) { NumOuts = N; }
+
+  unsigned getSol() const { return NumIns + NumLocals; }
+  unsigned getSof() const { return NumIns + NumLocals + NumOuts; }
+
+  MCRegister getSavePfsReg() const { return SavePfsReg; }
+  void setSavePfsReg(MCRegister Reg) { SavePfsReg = Reg; }
+
+  MCRegister getSaveRpReg() const { return SaveRpReg; }
+  void setSaveRpReg(MCRegister Reg) { SaveRpReg = Reg; }
+
+  MCRegister getSaveGpReg() const { return SaveGpReg; }
+  void setSaveGpReg(MCRegister Reg) { SaveGpReg = Reg; }
+
+  MCRegister getSaveSpReg() const { return SaveSpReg; }
+  void setSaveSpReg(MCRegister Reg) { SaveSpReg = Reg; }
+
+  MCRegister getSaveUnatReg() const { return SaveUnatReg; }
+  void setSaveUnatReg(MCRegister Reg) { SaveUnatReg = Reg; }
+
+  int getVarArgsFrameIndex() const { return VarArgsFrameIndex; }
+  void setVarArgsFrameIndex(int FI) { VarArgsFrameIndex = FI; }
+
+  Register getSRetReturnReg() const { return SRetReturnReg; }
+  void setSRetReturnReg(Register Reg) { SRetReturnReg = Reg; }
+
+  bool getHasCalls() const { return HasCalls; }
+  void setHasCalls(bool V) { HasCalls = V; }
+
+  bool getUsesAlloc() const { return UsesAlloc; }
+  void setUsesAlloc(bool V) { UsesAlloc = V; }
+
+  bool getNeedsUnatSave() const { return NeedsUnatSave; }
+  void setNeedsUnatSave(bool V) { NeedsUnatSave = V; }
+
+  bool getExpandedPseudos() const { return ExpandedPseudos; }
+  void setExpandedPseudos(bool V) { ExpandedPseudos = V; }
+
+  uint64_t getFixedFrameSize() const { return FixedFrameSize; }
+  void setFixedFrameSize(uint64_t Size) { FixedFrameSize = Size; }
+
+  unsigned getWinStackProbeSize() const { return WinStackProbeSize; }
+  void setWinStackProbeSize(unsigned Size) { WinStackProbeSize = Size; }
+};
+
+} // end namespace llvm
+
+#endif // LLVM_LIB_TARGET_IA64_IA64MACHINEFUNCTIONINFO_H

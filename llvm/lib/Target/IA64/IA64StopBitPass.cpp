@@ -1,0 +1,182 @@
+//===-- IA64StopBitPass.cpp - IA-64 EPIC Stop-Bit Insertion Pass ----------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// Post-RA pre-emit pass that enforces Intel Itanium (IA-64) instruction-group
+// architectural legality by inserting explicit IA64::STOP (`;;`) markers using
+// the shared clean-room IA64MCChecker dependency-violation engine.
+//
+// Supports both Legacy Pass Manager and LLVM 24 New Pass Manager (NPM).
+//
+//===----------------------------------------------------------------------===//
+
+#include "IA64.h"
+#include "IA64InstrInfo.h"
+#include "IA64MCInstLower.h"
+#include "IA64Subtarget.h"
+#include "MCTargetDesc/IA64BaseInfo.h"
+#include "MCTargetDesc/IA64MCChecker.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/CodeGen/MFPropsModifier.h"
+#include "llvm/CodeGen/MachineBasicBlock.h"
+#include "llvm/CodeGen/MachineFunction.h"
+#include "llvm/CodeGen/MachineFunctionPass.h"
+#include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/CodeGen/MachinePassManager.h"
+#include "llvm/MC/MCInst.h"
+#include "llvm/PassRegistry.h"
+#include <string>
+
+#define DEBUG_TYPE "ia64-stop-bits"
+
+using namespace llvm;
+
+static bool isNonRealSkipInstr(const MachineInstr &MI) {
+  return MI.isDebugInstr() || MI.isPosition() || MI.isImplicitDef() ||
+         MI.isKill() || MI.isCFIInstruction() || MI.isMetaInstruction() ||
+         MI.isTransient() || MI.isBundle();
+}
+
+static bool runIA64StopBitPass(MachineFunction &MF) {
+  const IA64Subtarget &STI = MF.getSubtarget<IA64Subtarget>();
+  const IA64InstrInfo *TII = STI.getInstrInfo();
+  bool Changed = false;
+
+  for (MachineBasicBlock &MBB : MF) {
+    IA64MCChecker Checker;
+    bool SawTerminator = false;
+
+    for (auto It = MBB.begin(), End = MBB.end(); It != End;) {
+      MachineInstr &MI = *It++;
+
+      if (MI.getOpcode() == IA64::STOP) {
+        Checker.resetGroup();
+        continue;
+      }
+
+      if (isNonRealSkipInstr(MI))
+        continue;
+
+      // Inline assembly may read/write arbitrary state and contain internal
+      // stop bits; bracket it with explicit group boundaries when legal.
+      if (MI.isInlineAsm()) {
+        if (Checker.hasInstructionsInGroup() && !SawTerminator) {
+          BuildMI(MBB, MI, MI.getDebugLoc(), TII->get(IA64::STOP));
+          Changed = true;
+        }
+        Checker.resetAll();
+        if (MI.isTerminator()) {
+          SawTerminator = true;
+        } else if (!SawTerminator) {
+          BuildMI(MBB, It, MI.getDebugLoc(), TII->get(IA64::STOP));
+          Changed = true;
+        }
+        continue;
+      }
+
+      MCInst TmpMC;
+      IA64MCInstLower::lowerToTempMCInst(MI, TmpMC);
+
+      const uint64_t TS = MI.getDesc().TSFlags;
+      SmallVector<std::string, 2> Diags;
+      bool NeedsStopBefore = Checker.checkInstruction(TmpMC, *TII, Diags);
+
+      if (Checker.hasInstructionsInGroup() &&
+          (IA64::isPlaceFirst(TS) ||
+           (TS & IA64::TSFlagsPlaceStopBefore) != 0 ||
+           Checker.requiresStopAfterPrev())) {
+        NeedsStopBefore = true;
+      }
+
+      if (NeedsStopBefore) {
+        // Never insert non-terminator IA64::STOP after the first terminator
+        // (MachineVerifier rejects non-terminators after terminators);
+        // IA64BundlerPass closes terminator bundles with EndStop = true.
+        if (!SawTerminator) {
+          BuildMI(MBB, MI, MI.getDebugLoc(), TII->get(IA64::STOP));
+          Changed = true;
+        }
+        Checker.resetGroup();
+      }
+
+      Checker.recordInstruction(TmpMC, *TII);
+
+      const bool NeedsStopAfter =
+          IA64::isPlaceLast(TS) || (TS & IA64::TSFlagsPlaceStopAfter) != 0 ||
+          MI.isBranch() || MI.isCall() || MI.isReturn();
+
+      if (MI.isTerminator()) {
+        SawTerminator = true;
+        if (NeedsStopAfter)
+          Checker.resetGroup();
+        if (MI.isCall())
+          Checker.clearPredRelations();
+      } else if (NeedsStopAfter) {
+        BuildMI(MBB, It, MI.getDebugLoc(), TII->get(IA64::STOP));
+        Checker.resetGroup();
+        if (MI.isCall())
+          Checker.clearPredRelations();
+        Changed = true;
+      }
+    }
+
+    // Ensure every fallthrough MBB ends with an explicit group boundary so
+    // cross-MBB fallthroughs and branch targets never suffer RAW/WAW hazards.
+    // (MBBs ending in terminators are closed with EndStop by IA64BundlerPass.)
+    if (Checker.hasInstructionsInGroup() && !SawTerminator) {
+      BuildMI(MBB, MBB.end(), DebugLoc(), TII->get(IA64::STOP));
+      Changed = true;
+    }
+  }
+
+  return Changed;
+}
+
+namespace {
+
+class IA64StopBitLegacy : public MachineFunctionPass {
+public:
+  static char ID;
+
+  IA64StopBitLegacy() : MachineFunctionPass(ID) {
+    initializeIA64StopBitLegacyPass(*PassRegistry::getPassRegistry());
+  }
+
+  StringRef getPassName() const override {
+    return "IA-64 EPIC stop-bit insertion pass";
+  }
+
+  MachineFunctionProperties getRequiredProperties() const override {
+    return MachineFunctionProperties().setNoVRegs();
+  }
+
+  bool runOnMachineFunction(MachineFunction &MF) override {
+    return runIA64StopBitPass(MF);
+  }
+};
+
+} // end anonymous namespace
+
+char IA64StopBitLegacy::ID = 0;
+
+INITIALIZE_PASS(IA64StopBitLegacy, "ia64-stop-bits",
+                "IA-64 EPIC stop-bit insertion pass", false, false)
+
+FunctionPass *llvm::createIA64StopBitPass() {
+  return new IA64StopBitLegacy();
+}
+
+PreservedAnalyses
+IA64StopBitPass::run(MachineFunction &MF,
+                     MachineFunctionAnalysisManager &MFAM) {
+  MFPropsModifier _(*this, MF);
+  if (!runIA64StopBitPass(MF))
+    return PreservedAnalyses::all();
+  auto PA = getMachineFunctionPassPreservedAnalyses();
+  PA.preserveSet<CFGAnalyses>();
+  return PA;
+}

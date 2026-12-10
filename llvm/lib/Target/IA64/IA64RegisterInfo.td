@@ -224,29 +224,68 @@ def PSR_UM : IA64SpecReg<"psr.um">;
 // Register Classes
 //===----------------------------------------------------------------------===//
 
-def GR : RegisterClass<"IA64", [i64], 64, (sequence "R%u", 0, 127)>;
+// General Registers:
+// Allocation order prioritizes:
+//   1. Volatile static scratch GRs: R14..R31, R2..R3, R8..R11
+//   2. Stacked locals (RSE-preserved across calls): R32..R114 (83 regs)
+//   3. Static callee-saved GRs (last resort): R4..R7
+// Reserved / non-allocatable registers stay at the end: R0 (zero), R1 (gp),
+// R12 (sp), R13 (tp/TEB), R115..R127 (13 stacked regs reserved for up to 5
+// special RSE save slots [ar.pfs, b0, gp, sp, ar.unat] + 8 call outputs so
+// sof <= 83 + 5 + 8 = 96 is architecturally guaranteed), and virtual
+// OUT0..OUT7 (rewritten to physical r(32 + sol + k) by IA64RSEFrameFinalizer).
+def GR : RegisterClass<"IA64", [i64], 64,
+                       (add (sequence "R%u", 14, 31),
+                            R2, R3,
+                            R8, R9, R10, R11,
+                            (sequence "R%u", 32, 114),
+                            R4, R5, R6, R7,
+                            R0, R1, R12, R13,
+                            (sequence "R%u", 115, 127),
+                            (sequence "OUT%u", 0, 7))>;
 
 // 2-bit register class for addl's r3 field (r0..r3 only).
-def GR0_3 : RegisterClass<"IA64", [i64], 64, (sequence "R%u", 0, 3)>;
+def GR0_3 : RegisterClass<"IA64", [i64], 64, (add R2, R3, R0, R1)>;
 
 // Virtual output register class for Phase 3 RSE call lowering.
 def OUTGR : RegisterClass<"IA64", [i64], 64, (sequence "OUT%u", 0, 7)> {
   let isAllocatable = 0;
 }
 
-def FR : RegisterClass<"IA64", [f80, f64, f32], 128, (sequence "F%u", 0, 127)> {
+// Floating-Point Registers:
+// Prioritize scratch FRs (F6..F15, F32..F127) ahead of callee-saved FRs
+// (F2..F5, F16..F31); F0 (+0.0) and F1 (+1.0) are constant/reserved.
+def FR : RegisterClass<"IA64", [f80, f64, f32], 128,
+                       (add (sequence "F%u", 6, 15),
+                            (sequence "F%u", 32, 127),
+                            F2, F3, F4, F5,
+                            (sequence "F%u", 16, 31),
+                            F0, F1)> {
   let Size = 128;
 }
 
-def PR : RegisterClass<"IA64", [i1], 8, (sequence "P%u", 0, 63)>;
+// Predicate Registers:
+// Prioritize volatile scratch predicates (P6..P15). P0 is hardwired 1;
+// callee-saved P1..P5 and rotating P16..P63 are reserved in Phase 3.
+def PR : RegisterClass<"IA64", [i1], 8,
+                       (add (sequence "P%u", 6, 15),
+                            (sequence "P%u", 1, 5),
+                            (sequence "P%u", 16, 63),
+                            P0)>;
 
-def PR_NO0 : RegisterClass<"IA64", [i1], 8, (sequence "P%u", 1, 63)>;
+def PR_NO0 : RegisterClass<"IA64", [i1], 8,
+                           (add (sequence "P%u", 6, 15),
+                                (sequence "P%u", 1, 5),
+                                (sequence "P%u", 16, 63))>;
 
 def PR_WHOLE : RegisterClass<"IA64", [i64], 64, (add PR_REG, PR_ROT)> {
   let isAllocatable = 0;
 }
 
-def BR : RegisterClass<"IA64", [i64], 64, (sequence "B%u", 0, 7)>;
+// Branch Registers:
+// Prioritize volatile scratch BRs (B6..B7, B0) before callee-saved B1..B5.
+def BR : RegisterClass<"IA64", [i64], 64,
+                       (add B6, B7, B0, B1, B2, B3, B4, B5)>;
 
 // M-unit Application Registers (AR0..AR47 plus ignored AR48..AR63).
 def AR_M : RegisterClass<"IA64", [i64], 64, (sequence "AR%u", 0, 63)> {

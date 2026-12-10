@@ -1,0 +1,791 @@
+//===-- IA64FrameLowering.cpp - IA-64 Frame Lowering & RSE Finalizer ------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// Implements IA64FrameLowering (prologue/epilogue, NaT-safe ar.unat spills,
+// Windows 8 KB __chkstk probing) and IA64RSEFrameFinalizer (post-PEI stacked
+// register compaction, OUT0..OUT7 -> r(32 + sol + k) rewrite, and entry `alloc`
+// insertion, supporting both Legacy and LLVM 24 NPM pipelines).
+//
+//===----------------------------------------------------------------------===//
+
+#include "IA64FrameLowering.h"
+#include "IA64.h"
+#include "IA64InstrInfo.h"
+#include "IA64MachineFunctionInfo.h"
+#include "IA64RegisterInfo.h"
+#include "IA64Subtarget.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/CodeGen/MFPropsModifier.h"
+#include "llvm/CodeGen/MachineBasicBlock.h"
+#include "llvm/CodeGen/MachineFrameInfo.h"
+#include "llvm/CodeGen/MachineFunction.h"
+#include "llvm/CodeGen/MachineFunctionPass.h"
+#include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/CodeGen/MachineMemOperand.h"
+#include "llvm/CodeGen/MachinePassManager.h"
+#include "llvm/CodeGen/MachineRegisterInfo.h"
+#include "llvm/CodeGen/RegisterScavenging.h"
+#include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/MathExtras.h"
+#include <algorithm>
+#include <set>
+
+#define DEBUG_TYPE "ia64-frame-lowering"
+
+using namespace llvm;
+
+static bool isRealCallInstr(const MachineInstr &MI) {
+  if (!MI.isCall())
+    return false;
+  unsigned Opc = MI.getOpcode();
+  // Windows __chkstk uses b7 as link register and preserves b0, ar.pfs, gp.
+  // Sibling tail calls branch without allocating a new RSE frame or clobbering
+  // b0 / ar.pfs.
+  return Opc != IA64::PSEUDO_CHKSTK && Opc != IA64::PSEUDO_CHKSTK_REG &&
+         Opc != IA64::PSEUDO_TAIL_CALL;
+}
+
+static bool functionHasRealCalls(const MachineFunction &MF) {
+  for (const MachineBasicBlock &MBB : MF)
+    for (const MachineInstr &MI : MBB)
+      if (isRealCallInstr(MI))
+        return true;
+  return false;
+}
+
+static void emitSPAdjust(MachineBasicBlock &MBB,
+                         MachineBasicBlock::iterator MBBI, const DebugLoc &DL,
+                         const TargetInstrInfo &TII, int64_t Delta,
+                         MachineInstr::MIFlag Flag, Register ScratchReg) {
+  if (Delta == 0)
+    return;
+
+  if (isInt<14>(Delta)) {
+    BuildMI(MBB, MBBI, DL, TII.get(IA64::ADDS), IA64::R12)
+        .addImm(Delta)
+        .addReg(IA64::R12)
+        .addReg(IA64::P0)
+        .setMIFlag(Flag);
+    return;
+  }
+
+  if (isInt<22>(Delta)) {
+    BuildMI(MBB, MBBI, DL, TII.get(IA64::ADDL), ScratchReg)
+        .addImm(Delta)
+        .addReg(IA64::R0)
+        .addReg(IA64::P0)
+        .setMIFlag(Flag);
+  } else {
+    BuildMI(MBB, MBBI, DL, TII.get(IA64::MOVL), ScratchReg)
+        .addImm(Delta)
+        .addReg(IA64::P0)
+        .setMIFlag(Flag);
+  }
+  BuildMI(MBB, MBBI, DL, TII.get(IA64::ADD), IA64::R12)
+      .addReg(IA64::R12)
+      .addReg(ScratchReg, RegState::Kill)
+      .addReg(IA64::P0)
+      .setMIFlag(Flag);
+}
+
+bool IA64FrameLowering::hasFPImpl(const MachineFunction &MF) const {
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  return MFI.hasVarSizedObjects() || MFI.isFrameAddressTaken() ||
+         MF.getSubtarget().getRegisterInfo()->hasStackRealignment(MF);
+}
+
+bool IA64FrameLowering::hasReservedCallFrame(const MachineFunction &MF) const {
+  return !MF.getFrameInfo().hasVarSizedObjects();
+}
+
+StackOffset
+IA64FrameLowering::getFrameIndexReference(const MachineFunction &MF, int FI,
+                                          Register &FrameReg) const {
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  FrameReg = STI.getRegisterInfo()->getFrameRegister(MF);
+  return StackOffset::getFixed(MFI.getObjectOffset(FI) +
+                               static_cast<int64_t>(MFI.getStackSize()));
+}
+
+MachineBasicBlock::iterator IA64FrameLowering::eliminateCallFramePseudoInstr(
+    MachineFunction &MF, MachineBasicBlock &MBB,
+    MachineBasicBlock::iterator MI) const {
+  if (!hasReservedCallFrame(MF)) {
+    int64_t Amount = MI->getOperand(0).getImm();
+    if (Amount != 0) {
+      Amount = static_cast<int64_t>(alignTo(Amount, getStackAlign()));
+      const TargetInstrInfo &TII = *STI.getInstrInfo();
+      const IA64MachineFunctionInfo *IA64MFI =
+          MF.getInfo<IA64MachineFunctionInfo>();
+      MachineRegisterInfo &MRI = MF.getRegInfo();
+      DebugLoc DL = MI->getDebugLoc();
+
+      if (MI->getOpcode() == IA64::ADJCALLSTACKDOWN) {
+        // Inline 8 KB page probes via scavenged virtual registers so no live
+        // physical register (e.g. r26..r30, p6, b7) is clobbered post-RA.
+        int64_t ProbeSize =
+            static_cast<int64_t>(IA64MFI->getWinStackProbeSize());
+        if (STI.isTargetWindows() && ProbeSize > 0 && Amount > ProbeSize) {
+          Register ProbePtr = MRI.createVirtualRegister(&IA64::GRRegClass);
+          BuildMI(MBB, MI, DL, TII.get(IA64::ADDS), ProbePtr)
+              .addImm(0)
+              .addReg(IA64::R12)
+              .addReg(IA64::P0);
+          int64_t Probed = 0;
+          while (Probed < Amount) {
+            int64_t Step = std::min<int64_t>(ProbeSize, Amount - Probed);
+            if (isInt<14>(-Step)) {
+              BuildMI(MBB, MI, DL, TII.get(IA64::ADDS), ProbePtr)
+                  .addImm(-Step)
+                  .addReg(ProbePtr)
+                  .addReg(IA64::P0);
+            } else {
+              Register StepReg = MRI.createVirtualRegister(&IA64::GRRegClass);
+              BuildMI(MBB, MI, DL, TII.get(IA64::ADDL), StepReg)
+                  .addImm(-Step)
+                  .addReg(IA64::R0)
+                  .addReg(IA64::P0);
+              BuildMI(MBB, MI, DL, TII.get(IA64::ADD), ProbePtr)
+                  .addReg(ProbePtr)
+                  .addReg(StepReg, RegState::Kill)
+                  .addReg(IA64::P0);
+            }
+            Register Dummy = MRI.createVirtualRegister(&IA64::GRRegClass);
+            BuildMI(MBB, MI, DL, TII.get(IA64::LD8_NTA))
+                .addReg(Dummy, RegState::Define | RegState::Dead)
+                .addReg(ProbePtr, getKillRegState(Probed + Step >= Amount))
+                .addReg(IA64::P0);
+            Probed += Step;
+          }
+        }
+        Register Scratch = isInt<14>(-Amount)
+                               ? Register()
+                               : MRI.createVirtualRegister(&IA64::GRRegClass);
+        emitSPAdjust(MBB, MI, DL, TII, -Amount, MachineInstr::NoFlags, Scratch);
+      } else {
+        assert(MI->getOpcode() == IA64::ADJCALLSTACKUP &&
+               "Unexpected call frame pseudo");
+        Register Scratch = isInt<14>(Amount)
+                               ? Register()
+                               : MRI.createVirtualRegister(&IA64::GRRegClass);
+        emitSPAdjust(MBB, MI, DL, TII, Amount, MachineInstr::NoFlags, Scratch);
+      }
+    }
+  }
+  return MBB.erase(MI);
+}
+
+void IA64FrameLowering::determineCalleeSaves(MachineFunction &MF,
+                                             BitVector &SavedRegs,
+                                             RegScavenger *RS) const {
+  TargetFrameLowering::determineCalleeSaves(MF, SavedRegs, RS);
+  // Reserve and spill static callee-saved r7 when used as frame pointer.
+  if (hasFP(MF))
+    SavedRegs.set(IA64::R7);
+}
+
+bool IA64FrameLowering::spillCalleeSavedRegisters(
+    MachineBasicBlock &MBB, MachineBasicBlock::iterator MI,
+    ArrayRef<CalleeSavedInfo> CSI, const TargetRegisterInfo *TRI) const {
+  if (CSI.empty())
+    return true;
+
+  MachineFunction &MF = *MBB.getParent();
+  MachineFrameInfo &MFI = MF.getFrameInfo();
+  IA64MachineFunctionInfo *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>();
+  const TargetInstrInfo &TII = *STI.getInstrInfo();
+  DebugLoc DL = (MI != MBB.end()) ? MI->getDebugLoc() : DebugLoc();
+
+  bool HasGRSpill = false;
+  for (const CalleeSavedInfo &CS : CSI) {
+    if (!CS.isSpilledToReg() && IA64::GRRegClass.contains(CS.getReg())) {
+      HasGRSpill = true;
+      break;
+    }
+  }
+
+  // Save caller's ar.unat before executing NaT-preserving st8.spill stores.
+  if (HasGRSpill) {
+    IA64MFI->setNeedsUnatSave(true);
+    BuildMI(MBB, MI, DL, TII.get(IA64::PSEUDO_UNAT_SAVE))
+        .setMIFlag(MachineInstr::FrameSetup);
+  }
+
+  for (const CalleeSavedInfo &CS : CSI) {
+    if (CS.isSpilledToReg())
+      continue;
+    MCRegister Reg = CS.getReg();
+    int FI = CS.getFrameIdx();
+
+    if (!MBB.isLiveIn(Reg))
+      MBB.addLiveIn(Reg);
+
+    MachineMemOperand *MMO = MF.getMachineMemOperand(
+        MachinePointerInfo::getFixedStack(MF, FI), MachineMemOperand::MOStore,
+        MFI.getObjectSize(FI), MFI.getObjectAlign(FI));
+
+    unsigned Opc = 0;
+    if (IA64::GRRegClass.contains(Reg))
+      Opc = IA64::PSEUDO_ST8_SPILL_FI;
+    else if (IA64::FRRegClass.contains(Reg))
+      Opc = IA64::PSEUDO_STF_SPILL_FI;
+    else if (IA64::BRRegClass.contains(Reg))
+      Opc = IA64::PSEUDO_STBR_FI;
+    else
+      llvm_unreachable("Unexpected callee-saved register class on IA-64");
+
+    BuildMI(MBB, MI, DL, TII.get(Opc))
+        .addReg(Reg, RegState::Kill)
+        .addFrameIndex(FI)
+        .addImm(0)
+        .addMemOperand(MMO)
+        .setMIFlag(MachineInstr::FrameSetup);
+  }
+
+  return true;
+}
+
+bool IA64FrameLowering::restoreCalleeSavedRegisters(
+    MachineBasicBlock &MBB, MachineBasicBlock::iterator MI,
+    MutableArrayRef<CalleeSavedInfo> CSI, const TargetRegisterInfo *TRI) const {
+  if (CSI.empty())
+    return true;
+
+  MachineFunction &MF = *MBB.getParent();
+  MachineFrameInfo &MFI = MF.getFrameInfo();
+  const TargetInstrInfo &TII = *STI.getInstrInfo();
+  DebugLoc DL = (MI != MBB.end()) ? MI->getDebugLoc() : DebugLoc();
+
+  bool HasGRFill = false;
+  for (const CalleeSavedInfo &CS : llvm::reverse(CSI)) {
+    if (CS.isSpilledToReg())
+      continue;
+    MCRegister Reg = CS.getReg();
+    int FI = CS.getFrameIdx();
+
+    MachineMemOperand *MMO = MF.getMachineMemOperand(
+        MachinePointerInfo::getFixedStack(MF, FI), MachineMemOperand::MOLoad,
+        MFI.getObjectSize(FI), MFI.getObjectAlign(FI));
+
+    unsigned Opc = 0;
+    if (IA64::GRRegClass.contains(Reg)) {
+      Opc = IA64::PSEUDO_LD8_FILL_FI;
+      HasGRFill = true;
+    } else if (IA64::FRRegClass.contains(Reg)) {
+      Opc = IA64::PSEUDO_LDF_FILL_FI;
+    } else if (IA64::BRRegClass.contains(Reg)) {
+      Opc = IA64::PSEUDO_LDBR_FI;
+    } else {
+      llvm_unreachable("Unexpected callee-saved register class on IA-64");
+    }
+
+    BuildMI(MBB, MI, DL, TII.get(Opc), Reg)
+        .addFrameIndex(FI)
+        .addImm(0)
+        .addMemOperand(MMO)
+        .setMIFlag(MachineInstr::FrameDestroy);
+  }
+
+  // Restore caller's ar.unat after all ld8.fill instructions have consumed
+  // this function's NaT collection bits.
+  if (HasGRFill) {
+    BuildMI(MBB, MI, DL, TII.get(IA64::PSEUDO_UNAT_RESTORE))
+        .setMIFlag(MachineInstr::FrameDestroy);
+  }
+
+  return true;
+}
+
+void IA64FrameLowering::processFunctionBeforeFrameFinalized(
+    MachineFunction &MF, RegScavenger *RS) const {
+  MachineFrameInfo &MFI = MF.getFrameInfo();
+  IA64MachineFunctionInfo *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>();
+
+  bool HasCalls = IA64MFI->getHasCalls() || functionHasRealCalls(MF);
+  IA64MFI->setHasCalls(HasCalls);
+
+  // Every IA-64 caller must allocate at least the mandatory 16-byte scratch
+  // area [sp+0 .. sp+15] before invoking any callee.
+  if (HasCalls && hasReservedCallFrame(MF) && MFI.getMaxCallFrameSize() < 16)
+    MFI.setMaxCallFrameSize(16);
+
+  // Reserve an emergency spill slot for RegScavenger frame-index elimination.
+  if (RS) {
+    int ScavFI = MFI.CreateSpillStackObject(8, Align(8));
+    RS->addScavengingFrameIndex(ScavFI);
+  }
+}
+
+void IA64FrameLowering::emitPrologue(MachineFunction &MF,
+                                     MachineBasicBlock &MBB) const {
+  MachineFrameInfo &MFI = MF.getFrameInfo();
+  IA64MachineFunctionInfo *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>();
+  const TargetInstrInfo &TII = *STI.getInstrInfo();
+
+  MachineBasicBlock::iterator MBBI = MBB.begin();
+  DebugLoc DL = (MBBI != MBB.end()) ? MBBI->getDebugLoc() : DebugLoc();
+
+  bool HasCalls = IA64MFI->getHasCalls() || functionHasRealCalls(MF);
+  IA64MFI->setHasCalls(HasCalls);
+  bool HasFP = hasFP(MF);
+
+  uint64_t StackSize = alignTo(MFI.getStackSize(), getStackAlign());
+  MFI.setStackSize(StackSize);
+  IA64MFI->setFixedFrameSize(StackSize);
+
+  // Save RSE / call-clobbered state into stacked locals (expanded once
+  // IA64RSEFrameFinalizer assigns compact stacked local indices and emits
+  // the entry `alloc` instruction).
+  if (HasCalls) {
+    if (!MBB.isLiveIn(IA64::B0))
+      MBB.addLiveIn(IA64::B0);
+    BuildMI(MBB, MBBI, DL, TII.get(IA64::PSEUDO_PFS_SAVE))
+        .setMIFlag(MachineInstr::FrameSetup);
+    BuildMI(MBB, MBBI, DL, TII.get(IA64::PSEUDO_RP_SAVE))
+        .setMIFlag(MachineInstr::FrameSetup);
+    BuildMI(MBB, MBBI, DL, TII.get(IA64::PSEUDO_GP_SAVE))
+        .setMIFlag(MachineInstr::FrameSetup);
+  }
+
+  // Capture entry sp (psp) in a stacked local before subtracting StackSize.
+  if (HasFP) {
+    BuildMI(MBB, MBBI, DL, TII.get(IA64::PSEUDO_SP_SAVE))
+        .setMIFlag(MachineInstr::FrameSetup);
+  }
+
+  if (StackSize > 0) {
+    // Windows IA-64 requires probing stacks larger than one 8 KB page via
+    // `.__chkstk` (size in r26, link register b7, sp unchanged).
+    if (STI.isTargetWindows() && StackSize > IA64MFI->getWinStackProbeSize()) {
+      BuildMI(MBB, MBBI, DL, TII.get(IA64::PSEUDO_CHKSTK))
+          .addImm(static_cast<int64_t>(StackSize))
+          .setMIFlag(MachineInstr::FrameSetup);
+    }
+    // r26 is a volatile scratch register never live-in at function entry.
+    emitSPAdjust(MBB, MBBI, DL, TII, -static_cast<int64_t>(StackSize),
+                 MachineInstr::FrameSetup, IA64::R26);
+  }
+
+  // Initialize frame pointer r7 = sp AFTER callee-save spills (so caller's r7
+  // has already been preserved via st8.spill).
+  if (HasFP) {
+    MachineBasicBlock::iterator AfterSpills = MBBI;
+    while (AfterSpills != MBB.end() &&
+           AfterSpills->getFlag(MachineInstr::FrameSetup))
+      ++AfterSpills;
+    BuildMI(MBB, AfterSpills, DL, TII.get(IA64::ADDS), IA64::R7)
+        .addImm(0)
+        .addReg(IA64::R12)
+        .addReg(IA64::P0)
+        .setMIFlag(MachineInstr::FrameSetup);
+  }
+}
+
+void IA64FrameLowering::emitEpilogue(MachineFunction &MF,
+                                     MachineBasicBlock &MBB) const {
+  MachineFrameInfo &MFI = MF.getFrameInfo();
+  IA64MachineFunctionInfo *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>();
+  const TargetInstrInfo &TII = *STI.getInstrInfo();
+
+  MachineBasicBlock::iterator TermIt = MBB.getFirstTerminator();
+  DebugLoc DL = (TermIt != MBB.end()) ? TermIt->getDebugLoc() : DebugLoc();
+
+  bool HasCalls = IA64MFI->getHasCalls() || functionHasRealCalls(MF);
+  bool HasFP = hasFP(MF);
+  uint64_t StackSize = MFI.getStackSize();
+
+  // Locate the start of PEI-inserted callee-save restores (FrameDestroy).
+  MachineBasicBlock::iterator FirstDestroy = TermIt;
+  while (FirstDestroy != MBB.begin()) {
+    auto Prev = std::prev(FirstDestroy);
+    if (!Prev->getFlag(MachineInstr::FrameDestroy))
+      break;
+    FirstDestroy = Prev;
+  }
+
+  // Restore sp from r7 BEFORE callee-save restores so dynamic allocas are
+  // unwound and callee-save reloads (including r7 itself) read from sp.
+  if (HasFP) {
+    BuildMI(MBB, FirstDestroy, DL, TII.get(IA64::ADDS), IA64::R12)
+        .addImm(0)
+        .addReg(IA64::R7)
+        .addReg(IA64::P0)
+        .setMIFlag(MachineInstr::FrameDestroy);
+  }
+
+  // Restore sp to entry sp (psp) AFTER callee-save restores.
+  if (HasFP) {
+    BuildMI(MBB, TermIt, DL, TII.get(IA64::PSEUDO_SP_RESTORE))
+        .setMIFlag(MachineInstr::FrameDestroy);
+  } else if (StackSize > 0) {
+    // r26 is a volatile scratch register never live-out at function return.
+    emitSPAdjust(MBB, TermIt, DL, TII, static_cast<int64_t>(StackSize),
+                 MachineInstr::FrameDestroy, IA64::R26);
+  }
+
+  // Restore return pointer b0 and ar.pfs before br.ret.
+  if (HasCalls) {
+    BuildMI(MBB, TermIt, DL, TII.get(IA64::PSEUDO_RP_RESTORE))
+        .setMIFlag(MachineInstr::FrameDestroy);
+    BuildMI(MBB, TermIt, DL, TII.get(IA64::PSEUDO_PFS_RESTORE))
+        .setMIFlag(MachineInstr::FrameDestroy);
+  }
+}
+
+//===----------------------------------------------------------------------===//
+// IA64RSEFrameFinalizer Pass (Post-PEI Stacked Register Compaction & `alloc`)
+//===----------------------------------------------------------------------===//
+
+static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
+  IA64MachineFunctionInfo *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>();
+  const IA64Subtarget &STI = MF.getSubtarget<IA64Subtarget>();
+  const TargetInstrInfo &TII = *STI.getInstrInfo();
+
+  if (MF.empty())
+    return false;
+
+  // Step 1: Discover incoming parameter count (pinned at R32..R{32+NumIns-1}),
+  // used extra stacked locals in R32..R119, outgoing virtual registers
+  // OUT0..OUT7, and required special stacked local save slots.
+  unsigned NumIns = std::min(IA64MFI->getNumIns(), 8U);
+  for (const auto &LI : MF.front().liveins()) {
+    if (LI.PhysReg >= IA64::R32 && LI.PhysReg <= IA64::R39) {
+      unsigned Slot = (LI.PhysReg - IA64::R32) + 1;
+      NumIns = std::max(NumIns, Slot);
+    }
+  }
+
+  unsigned NumOuts = std::min(IA64MFI->getNumOuts(), 8U);
+  std::set<MCRegister> UsedExtraLocals;
+  bool HasCalls = IA64MFI->getHasCalls();
+  bool NeedPfsSave = false;
+  bool NeedRpSave = false;
+  bool NeedGpSave = false;
+  bool NeedSpSave = false;
+  bool NeedUnatSave = IA64MFI->getNeedsUnatSave();
+
+  auto recordReg = [&](MCRegister Reg) {
+    if (Reg >= IA64::R32 + NumIns && Reg <= IA64::R114)
+      UsedExtraLocals.insert(Reg);
+    else if (Reg >= IA64::OUT0 && Reg <= IA64::OUT7)
+      NumOuts = std::max(NumOuts, static_cast<unsigned>(Reg - IA64::OUT0) + 1);
+  };
+
+  for (const MachineBasicBlock &MBB : MF) {
+    for (const auto &LI : MBB.liveins())
+      recordReg(LI.PhysReg);
+    for (const MachineInstr &MI : MBB) {
+      if (isRealCallInstr(MI))
+        HasCalls = true;
+      switch (MI.getOpcode()) {
+      case IA64::PSEUDO_PFS_SAVE:
+      case IA64::PSEUDO_PFS_RESTORE:
+        NeedPfsSave = true;
+        break;
+      case IA64::PSEUDO_RP_SAVE:
+      case IA64::PSEUDO_RP_RESTORE:
+        NeedRpSave = true;
+        break;
+      case IA64::PSEUDO_GP_SAVE:
+      case IA64::PSEUDO_GP_RESTORE:
+        NeedGpSave = true;
+        break;
+      case IA64::PSEUDO_SP_SAVE:
+      case IA64::PSEUDO_SP_RESTORE:
+        NeedSpSave = true;
+        break;
+      case IA64::PSEUDO_UNAT_SAVE:
+      case IA64::PSEUDO_UNAT_RESTORE:
+        NeedUnatSave = true;
+        break;
+      default:
+        break;
+      }
+      for (const MachineOperand &MO : MI.operands()) {
+        if (MO.isReg() && MO.getReg().isPhysical())
+          recordReg(MO.getReg().asMCReg());
+      }
+    }
+  }
+
+  if (HasCalls) {
+    NeedPfsSave = true;
+    NeedRpSave = true;
+    NeedGpSave = true;
+  }
+
+  bool NeedAlloc = HasCalls || !UsedExtraLocals.empty() || NumOuts > 0 ||
+                   NeedPfsSave || NeedRpSave || NeedGpSave || NeedSpSave ||
+                   NeedUnatSave;
+
+  // Scratch-only leaf functions need no `alloc` instruction at all, but `b0`
+  // remains live from entry to every return block.
+  if (!NeedAlloc) {
+    IA64MFI->setNumIns(NumIns);
+    IA64MFI->setNumLocals(0);
+    IA64MFI->setNumOuts(0);
+    IA64MFI->setUsesAlloc(false);
+    for (MachineBasicBlock &MBB : MF)
+      if (!MBB.isLiveIn(IA64::B0))
+        MBB.addLiveIn(IA64::B0);
+    return true;
+  }
+
+  // Step 2: Compact used stacked locals densely right after in0..in{NumIns-1},
+  // then assign dedicated stacked locals for ar.pfs, b0, gp, sp, ar.unat.
+  DenseMap<MCRegister, MCRegister> Remap;
+  unsigned NextSlot = NumIns;
+
+  for (MCRegister OldReg : UsedExtraLocals) {
+    MCRegister NewReg = IA64::R32 + NextSlot++;
+    Remap[OldReg] = NewReg;
+  }
+
+  MCRegister SavePfsReg = IA64::R32 + NextSlot++;
+  MCRegister SaveRpReg = NeedRpSave ? MCRegister(IA64::R32 + NextSlot++)
+                                    : MCRegister();
+  MCRegister SaveGpReg = NeedGpSave ? MCRegister(IA64::R32 + NextSlot++)
+                                    : MCRegister();
+  MCRegister SaveSpReg = NeedSpSave ? MCRegister(IA64::R32 + NextSlot++)
+                                    : MCRegister();
+  MCRegister SaveUnatReg = NeedUnatSave ? MCRegister(IA64::R32 + NextSlot++)
+                                        : MCRegister();
+
+  unsigned Sol = NextSlot;
+  unsigned Sof = Sol + NumOuts;
+  if (Sof > 96)
+    report_fatal_error("IA-64 RSE frame exceeds hardware maximum of 96 stacked "
+                       "registers (sof=" +
+                       Twine(Sof) + ")");
+
+  // Map virtual call output registers OUT0..OUT{NumOuts-1} to r{32+sol+k}.
+  for (unsigned K = 0; K < NumOuts; ++K)
+    Remap[IA64::OUT0 + K] = IA64::R32 + Sol + K;
+
+  // Record finalized RSE layout in IA64MachineFunctionInfo.
+  IA64MFI->setNumIns(NumIns);
+  IA64MFI->setNumLocals(Sol - NumIns);
+  IA64MFI->setNumOuts(NumOuts);
+  IA64MFI->setUsesAlloc(true);
+  IA64MFI->setHasCalls(HasCalls);
+  IA64MFI->setSavePfsReg(SavePfsReg);
+  IA64MFI->setSaveRpReg(SaveRpReg);
+  IA64MFI->setSaveGpReg(SaveGpReg);
+  IA64MFI->setSaveSpReg(SaveSpReg);
+  IA64MFI->setSaveUnatReg(SaveUnatReg);
+
+  // Step 3: Atomically rewrite all remapped physical register operands and MBB
+  // live-in sets across the entire MachineFunction.
+  for (MachineBasicBlock &MBB : MF) {
+    if (!Remap.empty()) {
+      SmallVector<MachineBasicBlock::RegisterMaskPair, 8> OrigLiveIns(
+          MBB.liveins().begin(), MBB.liveins().end());
+      SmallVector<MachineBasicBlock::RegisterMaskPair, 8> NewLiveIns;
+      bool ChangedLI = false;
+      for (const auto &LI : OrigLiveIns) {
+        auto It = Remap.find(LI.PhysReg);
+        if (It != Remap.end()) {
+          NewLiveIns.push_back({It->second, LI.LaneMask});
+          ChangedLI = true;
+        } else {
+          NewLiveIns.push_back(LI);
+        }
+      }
+      if (ChangedLI) {
+        for (const auto &LI : OrigLiveIns)
+          if (Remap.count(LI.PhysReg))
+            MBB.removeLiveIn(LI.PhysReg);
+        for (const auto &LI : NewLiveIns)
+          if (!MBB.isLiveIn(LI.PhysReg))
+            MBB.addLiveIn(LI);
+      }
+    }
+
+    for (MachineInstr &MI : MBB) {
+      for (MachineOperand &MO : MI.operands()) {
+        if (!MO.isReg() || !MO.getReg().isPhysical())
+          continue;
+        auto It = Remap.find(MO.getReg().asMCReg());
+        if (It != Remap.end())
+          MO.setReg(It->second);
+      }
+    }
+  }
+
+  // Step 4: Expand RSE save/restore pseudos using the assigned stacked locals.
+  for (MachineBasicBlock &MBB : MF) {
+    for (auto I = MBB.begin(), E = MBB.end(); I != E;) {
+      MachineInstr &MI = *I++;
+      DebugLoc DL = MI.getDebugLoc();
+      uint32_t MIFlags = MI.getFlags();
+
+      switch (MI.getOpcode()) {
+      case IA64::PSEUDO_PFS_SAVE:
+        // The entry `alloc SavePfsReg = ar.pfs, sof, sol, 0` saves ar.pfs.
+        MI.eraseFromParent();
+        break;
+      case IA64::PSEUDO_PFS_RESTORE:
+        BuildMI(MBB, MI, DL, TII.get(IA64::MOV_TO_AR_I), IA64::AR64)
+            .addReg(SavePfsReg)
+            .addReg(IA64::P0)
+            .setMIFlags(MIFlags);
+        MI.eraseFromParent();
+        break;
+      case IA64::PSEUDO_RP_SAVE:
+        BuildMI(MBB, MI, DL, TII.get(IA64::MOV_FROM_BR), SaveRpReg)
+            .addReg(IA64::B0)
+            .addReg(IA64::P0)
+            .setMIFlags(MIFlags);
+        MI.eraseFromParent();
+        break;
+      case IA64::PSEUDO_RP_RESTORE:
+        BuildMI(MBB, MI, DL, TII.get(IA64::MOV_RET_TO_BR_SPTK), IA64::B0)
+            .addReg(SaveRpReg)
+            .addImm(0)
+            .addReg(IA64::P0)
+            .setMIFlags(MIFlags);
+        MI.eraseFromParent();
+        break;
+      case IA64::PSEUDO_GP_SAVE:
+        BuildMI(MBB, MI, DL, TII.get(IA64::ADDS), SaveGpReg)
+            .addImm(0)
+            .addReg(IA64::R1)
+            .addReg(IA64::P0)
+            .setMIFlags(MIFlags);
+        MI.eraseFromParent();
+        break;
+      case IA64::PSEUDO_GP_RESTORE:
+        BuildMI(MBB, MI, DL, TII.get(IA64::ADDS), IA64::R1)
+            .addImm(0)
+            .addReg(SaveGpReg)
+            .addReg(IA64::P0)
+            .setMIFlags(MIFlags);
+        MI.eraseFromParent();
+        break;
+      case IA64::PSEUDO_SP_SAVE:
+        BuildMI(MBB, MI, DL, TII.get(IA64::ADDS), SaveSpReg)
+            .addImm(0)
+            .addReg(IA64::R12)
+            .addReg(IA64::P0)
+            .setMIFlags(MIFlags);
+        MI.eraseFromParent();
+        break;
+      case IA64::PSEUDO_SP_RESTORE:
+        BuildMI(MBB, MI, DL, TII.get(IA64::ADDS), IA64::R12)
+            .addImm(0)
+            .addReg(SaveSpReg)
+            .addReg(IA64::P0)
+            .setMIFlags(MIFlags);
+        MI.eraseFromParent();
+        break;
+      case IA64::PSEUDO_UNAT_SAVE:
+        BuildMI(MBB, MI, DL, TII.get(IA64::MOV_FROM_AR_M), SaveUnatReg)
+            .addReg(IA64::AR36)
+            .addReg(IA64::P0)
+            .setMIFlags(MIFlags);
+        MI.eraseFromParent();
+        break;
+      case IA64::PSEUDO_UNAT_RESTORE:
+        BuildMI(MBB, MI, DL, TII.get(IA64::MOV_TO_AR_M), IA64::AR36)
+            .addReg(SaveUnatReg)
+            .addReg(IA64::P0)
+            .setMIFlags(MIFlags);
+        MI.eraseFromParent();
+        break;
+      default:
+        break;
+      }
+    }
+  }
+
+  // Step 5: Emit `alloc SavePfsReg = ar.pfs, sof, sol, 0` as the very first
+  // instruction in the entry block (satisfying IA-64's PlaceFirst rule), and
+  // maintain accurate MBB live-ins for entry b0 and all stacked save locals
+  // across non-entry blocks so MachineVerifier and LivePhysRegs stay valid.
+  MachineBasicBlock &EntryMBB = MF.front();
+  if (!EntryMBB.isLiveIn(IA64::B0))
+    EntryMBB.addLiveIn(IA64::B0);
+  if (!NeedRpSave) {
+    for (MachineBasicBlock &MBB : MF)
+      if (!MBB.isLiveIn(IA64::B0))
+        MBB.addLiveIn(IA64::B0);
+  }
+
+  BuildMI(EntryMBB, EntryMBB.begin(), DebugLoc(), TII.get(IA64::ALLOC),
+          SavePfsReg)
+      .addImm(Sof)
+      .addImm(Sol)
+      .addImm(0)
+      .setMIFlag(MachineInstr::FrameSetup);
+
+  SmallVector<MCRegister, 5> SavedLocals;
+  SavedLocals.push_back(SavePfsReg);
+  if (SaveRpReg)
+    SavedLocals.push_back(SaveRpReg);
+  if (SaveGpReg)
+    SavedLocals.push_back(SaveGpReg);
+  if (SaveSpReg)
+    SavedLocals.push_back(SaveSpReg);
+  if (SaveUnatReg)
+    SavedLocals.push_back(SaveUnatReg);
+
+  for (auto It = std::next(MF.begin()), End = MF.end(); It != End; ++It) {
+    for (MCRegister Reg : SavedLocals) {
+      if (!It->isLiveIn(Reg))
+        It->addLiveIn(Reg);
+    }
+  }
+
+  return true;
+}
+
+namespace {
+
+class IA64RSEFrameFinalizerLegacy : public MachineFunctionPass {
+public:
+  static char ID;
+
+  IA64RSEFrameFinalizerLegacy() : MachineFunctionPass(ID) {
+    initializeIA64RSEFrameFinalizerLegacyPass(*PassRegistry::getPassRegistry());
+  }
+
+  StringRef getPassName() const override {
+    return "IA-64 RSE frame compaction and alloc finalizer";
+  }
+
+  MachineFunctionProperties getRequiredProperties() const override {
+    return MachineFunctionProperties().setNoVRegs();
+  }
+
+  bool runOnMachineFunction(MachineFunction &MF) override {
+    return runIA64RSEFrameFinalizer(MF);
+  }
+};
+
+} // end anonymous namespace
+
+char IA64RSEFrameFinalizerLegacy::ID = 0;
+
+INITIALIZE_PASS(IA64RSEFrameFinalizerLegacy, "ia64-rse-frame-finalizer",
+                "IA-64 RSE frame compaction and alloc finalizer", false, false)
+
+FunctionPass *llvm::createIA64RSEFrameFinalizerPass() {
+  return new IA64RSEFrameFinalizerLegacy();
+}
+
+PreservedAnalyses
+IA64RSEFrameFinalizerPass::run(MachineFunction &MF,
+                               MachineFunctionAnalysisManager &MFAM) {
+  MFPropsModifier _(*this, MF);
+  if (!runIA64RSEFrameFinalizer(MF))
+    return PreservedAnalyses::all();
+  auto PA = getMachineFunctionPassPreservedAnalyses();
+  PA.preserveSet<CFGAnalyses>();
+  return PA;
+}

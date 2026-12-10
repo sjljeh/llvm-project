@@ -235,6 +235,7 @@ defm LD1_ACQ       : IA64IntLoadHint<0x14, "ld1.acq",       0>;
 defm LD2_ACQ       : IA64IntLoadHint<0x15, "ld2.acq",       0>;
 defm LD4_ACQ       : IA64IntLoadHint<0x16, "ld4.acq",       0>;
 defm LD8_ACQ       : IA64IntLoadHint<0x17, "ld8.acq",       0>;
+let Uses = [AR36] in
 defm LD8_FILL      : IA64IntLoadHint<0x1B, "ld8.fill",      0>;
 defm LD1_C_CLR     : IA64IntLoadHint<0x20, "ld1.c.clr",     1>;
 defm LD2_C_CLR     : IA64IntLoadHint<0x21, "ld2.c.clr",     1>;
@@ -283,6 +284,7 @@ defm ST1_REL   : IA64IntStoreHint<0x34, "st1.rel">;
 defm ST2_REL   : IA64IntStoreHint<0x35, "st2.rel">;
 defm ST4_REL   : IA64IntStoreHint<0x36, "st4.rel">;
 defm ST8_REL   : IA64IntStoreHint<0x37, "st8.rel">;
+let Uses = [AR36], Defs = [AR36] in
 defm ST8_SPILL : IA64IntStoreHint<0x3B, "st8.spill">;
 
 // Floating-Point Loads (Formats M6, M7, M8).
@@ -994,12 +996,15 @@ defm BR_CLOOP    : IA64BrB2All<0b101, "br.cloop">;
 defm BR_CEXIT    : IA64BrB2All<0b110, "br.cexit">;
 defm BR_CTOP     : IA64BrB2All<0b111, "br.ctop">;
 
+let Defs = [AR64] in
 defm BR_CALL     : IA64BrB3All<"br.call">;
 
 defm BR_COND_IND : IA64BrB4All<0x20, 0b000, "br.cond", 0>;
+let Uses = [AR64] in
 defm BR_RET      : IA64BrB4All<0x21, 0b100, "br.ret",  1>;
 defm BR_IA       : IA64BrB4IAAll<"br.ia">;
 
+let Defs = [AR64] in
 defm BR_CALL_IND : IA64BrB5All<"br.call">;
 
 // Branch Predict (Formats B6, B7).
@@ -1092,6 +1097,7 @@ multiclass IA64BrlX4All<string mnem> {
 
 let Predicates = [HasBrLong] in {
   defm BRL_COND : IA64BrlX3All<"brl.cond">;
+  let Defs = [AR64] in
   defm BRL_CALL : IA64BrlX4All<"brl.call">;
 }
 
@@ -1393,3 +1399,395 @@ def : InstAlias<"br.call $b1 = $b2",       (BR_CALL_IND_SPTK_FEW BR:$b1, BR:$b2,
 def : InstAlias<"brl $target64",           (BRL_COND_SPTK_FEW brtarget64:$target64, (qp_op P0)), 0>;
 def : InstAlias<"brl.cond $target64",      (BRL_COND_SPTK_FEW brtarget64:$target64, (qp_op P0)), 0>;
 def : InstAlias<"brl.call $b1 = $target64",(BRL_CALL_SPTK_FEW BR:$b1, brtarget64:$target64, (qp_op P0)), 0>;
+
+//===----------------------------------------------------------------------===//
+// SelectionDAG Node Definitions & Immediate Predicates
+//===----------------------------------------------------------------------===//
+
+def SDT_IA64CallSeqStart : SDCallSeqStart<[SDTCisVT<0, i64>, SDTCisVT<1, i64>]>;
+def SDT_IA64CallSeqEnd   : SDCallSeqEnd<[SDTCisVT<0, i64>, SDTCisVT<1, i64>]>;
+def SDT_IA64LoadSym      : SDTypeProfile<1, 1, [SDTCisVT<0, i64>, SDTCisVT<1, i64>]>;
+def SDT_IA64BrCond       : SDTypeProfile<0, 2, [SDTCisVT<0, i1>, SDTCisVT<1, OtherVT>]>;
+
+def callseq_start : SDNode<"ISD::CALLSEQ_START", SDT_IA64CallSeqStart,
+                           [SDNPHasChain, SDNPOutGlue]>;
+def callseq_end   : SDNode<"ISD::CALLSEQ_END", SDT_IA64CallSeqEnd,
+                           [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue]>;
+
+def IA64retflag          : SDNode<"IA64ISD::RET_FLAG", SDTNone,
+                                  [SDNPHasChain, SDNPOptInGlue, SDNPVariadic]>;
+def IA64load_global_addr : SDNode<"IA64ISD::LOAD_GLOBAL_ADDR", SDT_IA64LoadSym>;
+def IA64load_fptr        : SDNode<"IA64ISD::LOAD_FPTR", SDT_IA64LoadSym>;
+def IA64br_cond          : SDNode<"IA64ISD::BR_COND", SDT_IA64BrCond,
+                                  [SDNPHasChain]>;
+
+def simm8_imm    : ImmLeaf<i64, [{ return isInt<8>(Imm); }]>;
+def simm14_imm   : ImmLeaf<i64, [{ return isInt<14>(Imm); }]>;
+def simm22_imm   : ImmLeaf<i64, [{ return isInt<22>(Imm); }]>;
+def shladd_count : ImmLeaf<i64, [{ return Imm >= 1 && Imm <= 4; }]>;
+def uimm6_nz     : ImmLeaf<i64, [{ return Imm >= 1 && Imm <= 63; }]>;
+
+def sub64_xform : SDNodeXForm<imm, [{
+  return CurDAG->getTargetConstant(64 - N->getZExtValue(), SDLoc(N), MVT::i64);
+}]>;
+
+//===----------------------------------------------------------------------===//
+// CodeGen-Only Pseudo Instructions (zero impact on AsmParser / Disassembler)
+//===----------------------------------------------------------------------===//
+
+let Defs = [R12], Uses = [R12], hasSideEffects = 1 in {
+  def ADJCALLSTACKDOWN : IA64Pseudo<(outs), (ins i64imm:$amt1, i64imm:$amt2),
+                                    "", [(callseq_start timm:$amt1, timm:$amt2)]>;
+  def ADJCALLSTACKUP   : IA64Pseudo<(outs), (ins i64imm:$amt1, i64imm:$amt2),
+                                    "", [(callseq_end timm:$amt1, timm:$amt2)]>;
+}
+
+// Direct, long, indirect (Plabel/.opd), and tail call pseudos.
+let isCall = 1, Defs = [B0, AR64], Uses = [R1, R12] in {
+  def PSEUDO_CALL_DIRECT : IA64Pseudo<(outs), (ins brtarget25:$target)>;
+  def PSEUDO_CALL_LONG   : IA64Pseudo<(outs), (ins brtarget64:$target)>;
+}
+
+let isCall = 1, Defs = [B0, B6, AR64, R1], Uses = [R1, R12] in
+def PSEUDO_CALL_INDIRECT : IA64Pseudo<(outs), (ins GR:$fptr)>;
+
+let isCall = 1, isTerminator = 1, isReturn = 1, isBarrier = 1,
+    Uses = [R1, R12] in
+def PSEUDO_TAIL_CALL : IA64Pseudo<(outs), (ins brtarget25:$target)>;
+
+// CodeGen-only unconditional branch barriers (identical B1/B4 hardware encoding
+// with qp = p0) so MachineVerifier recognizes them as block-ending barriers.
+let isCodeGenOnly = 1, isBranch = 1, isTerminator = 1, isBarrier = 1,
+    hasSideEffects = 0 in {
+  def BR_UNCOND_SPTK_FEW
+      : IA64NoPredInst<(outs), (ins brtarget25:$target25),
+                       "br.cond.sptk.few $target25", UnitB, ""> {
+    bits<21> target25;
+    let Inst{40-37} = 0b0100;
+    let Inst{36}    = target25{20};
+    let Inst{35}    = 0b0;
+    let Inst{34-33} = 0b00;
+    let Inst{32-13} = target25{19-0};
+    let Inst{12}    = 0b0;
+    let Inst{11-9}  = 0b000;
+    let Inst{8-6}   = 0b000;
+  }
+
+  let isIndirectBranch = 1 in
+  def BR_UNCOND_IND_SPTK_FEW
+      : IA64NoPredInst<(outs), (ins BR:$b2),
+                       "br.cond.sptk.few $b2", UnitB, ""> {
+    bits<3> b2;
+    let Inst{40-37} = 0b0000;
+    let Inst{36}    = 0b0;
+    let Inst{35}    = 0b0;
+    let Inst{34-33} = 0b00;
+    let Inst{32-27} = 0x20;
+    let Inst{26-16} = 0;
+    let Inst{15-13} = b2;
+    let Inst{12}    = 0b0;
+    let Inst{11-9}  = 0b000;
+    let Inst{8-6}   = 0b000;
+  }
+}
+
+let isReturn = 1, isTerminator = 1, isBarrier = 1, Uses = [AR64, R12] in
+def PSEUDO_RET : IA64Pseudo<(outs), (ins), "", [(IA64retflag)]>;
+
+// 64-bit constant & symbol address materialization pseudos.
+let isMoveImm = 1, isReMaterializable = 1, isAsCheapAsAMove = 1 in
+def PSEUDO_MOV_IMM64 : IA64Pseudo<(outs GR:$dst), (ins i64imm:$imm), "",
+                                  [(set GR:$dst, imm:$imm)]>;
+
+let isReMaterializable = 1, Uses = [R1] in {
+  def PSEUDO_LOAD_GLOBAL_ADDR
+      : IA64Pseudo<(outs GR:$dst), (ins i64imm:$sym), "",
+                   [(set GR:$dst, (IA64load_global_addr tglobaladdr:$sym))]>;
+  def PSEUDO_LOAD_FPTR
+      : IA64Pseudo<(outs GR:$dst), (ins i64imm:$sym), "",
+                   [(set GR:$dst, (IA64load_fptr tglobaladdr:$sym))]>;
+}
+
+// Integer multiply via FP unit (setf.sig + xma.{l,h,hu} + getf.sig).
+let Defs = [F6, F7] in {
+  def PSEUDO_MUL64   : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs), "",
+                                  [(set GR:$dst, (mul GR:$lhs, GR:$rhs))]>;
+  def PSEUDO_MULH64  : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs), "",
+                                  [(set GR:$dst, (mulhs GR:$lhs, GR:$rhs))]>;
+  def PSEUDO_MULHU64 : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs), "",
+                                  [(set GR:$dst, (mulhu GR:$lhs, GR:$rhs))]>;
+}
+
+// Inline integer division / remainder via frcpa.s1 Newton-Raphson +
+// Windows div-by-zero trap ((p15) break.m 1).
+let Constraints = "@earlyclobber $dst",
+    Defs = [F6, F7, F32, F33, F34, F35, P6, P15] in {
+  def PSEUDO_SDIV64 : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs), "",
+                                 [(set GR:$dst, (sdiv GR:$lhs, GR:$rhs))]>;
+  def PSEUDO_UDIV64 : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs), "",
+                                 [(set GR:$dst, (udiv GR:$lhs, GR:$rhs))]>;
+  def PSEUDO_SREM64 : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs), "",
+                                 [(set GR:$dst, (srem GR:$lhs, GR:$rhs))]>;
+  def PSEUDO_UREM64 : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs), "",
+                                 [(set GR:$dst, (urem GR:$lhs, GR:$rhs))]>;
+}
+
+// Inline FP division & square root via frcpa / frsqrta Newton-Raphson.
+let Constraints = "@earlyclobber $dst",
+    Defs = [F6, F7, F32, F33, F34, F35, P6] in {
+  def PSEUDO_FDIV_S  : IA64Pseudo<(outs FR:$dst), (ins FR:$lhs, FR:$rhs)>;
+  def PSEUDO_FDIV_D  : IA64Pseudo<(outs FR:$dst), (ins FR:$lhs, FR:$rhs)>;
+  def PSEUDO_FSQRT_S : IA64Pseudo<(outs FR:$dst), (ins FR:$src)>;
+  def PSEUDO_FSQRT_D : IA64Pseudo<(outs FR:$dst), (ins FR:$src)>;
+}
+
+// Branch pseudos (lowered to BR_COND_* / MOV_TO_BR + BR_COND_IND_*).
+let isBranch = 1, isTerminator = 1 in {
+  def PSEUDO_BR_COND : IA64Pseudo<(outs), (ins PR_NO0:$pred, brtarget25:$target),
+                                  "", [(IA64br_cond PR_NO0:$pred, bb:$target)]>;
+  let isBarrier = 1 in
+  def PSEUDO_BR      : IA64Pseudo<(outs), (ins brtarget25:$target),
+                                  "", [(br bb:$target)]>;
+  let isBarrier = 1, isIndirectBranch = 1, Defs = [B6] in
+  def PSEUDO_BR_IND  : IA64Pseudo<(outs), (ins GR:$target),
+                                  "", [(brind GR:$target)]>;
+}
+
+// Predicated select pseudos (expanded to unconditional false + predicated true).
+let isSelect = 1, Constraints = "@earlyclobber $dst" in {
+  def PSEUDO_SELECT_GR : IA64Pseudo<(outs GR:$dst),
+                                    (ins PR_NO0:$pred, GR:$tval, GR:$fval), "",
+                                    [(set GR:$dst, (select PR_NO0:$pred, GR:$tval, GR:$fval))]>;
+  def PSEUDO_SELECT_FR : IA64Pseudo<(outs FR:$dst),
+                                    (ins PR_NO0:$pred, FR:$tval, FR:$fval)>;
+}
+
+// Windows IA-64 stack probe call (mov r26 = size ;; brl.call b7 = .__chkstk).
+let isCall = 1, hasSideEffects = 1, Uses = [R12],
+    Defs = [R26, R27, R28, R29, R30, P6, B7, AR64] in {
+  def PSEUDO_CHKSTK     : IA64Pseudo<(outs), (ins i64imm:$size)>;
+  def PSEUDO_CHKSTK_REG : IA64Pseudo<(outs), (ins GR:$size)>;
+}
+
+// RSE stacked-local save/restore pseudos expanded by IA64RSEFrameFinalizer
+// once SaveGpReg / SavePfsReg / SaveRpReg / SaveSpReg / SaveUnatReg are assigned.
+let hasSideEffects = 1 in {
+  let Uses = [R1] in
+  def PSEUDO_GP_SAVE      : IA64Pseudo<(outs), (ins)>;
+  let Defs = [R1] in
+  def PSEUDO_GP_RESTORE   : IA64Pseudo<(outs), (ins)>;
+
+  let Uses = [AR64] in
+  def PSEUDO_PFS_SAVE     : IA64Pseudo<(outs), (ins)>;
+  let Defs = [AR64] in
+  def PSEUDO_PFS_RESTORE  : IA64Pseudo<(outs), (ins)>;
+
+  let Uses = [B0] in
+  def PSEUDO_RP_SAVE      : IA64Pseudo<(outs), (ins)>;
+  let Defs = [B0] in
+  def PSEUDO_RP_RESTORE   : IA64Pseudo<(outs), (ins)>;
+
+  let Uses = [R12] in
+  def PSEUDO_SP_SAVE      : IA64Pseudo<(outs), (ins)>;
+  let Defs = [R12] in
+  def PSEUDO_SP_RESTORE   : IA64Pseudo<(outs), (ins)>;
+
+  let Uses = [AR36] in
+  def PSEUDO_UNAT_SAVE    : IA64Pseudo<(outs), (ins)>;
+  let Defs = [AR36] in
+  def PSEUDO_UNAT_RESTORE : IA64Pseudo<(outs), (ins)>;
+}
+
+// Frame-index address materialization & register spill/reload pseudos
+// eliminated by IA64RegisterInfo::eliminateFrameIndex.
+def PSEUDO_FI_ADDR : IA64Pseudo<(outs GR:$dst), (ins i64imm:$fi, i64imm:$off)>;
+
+let mayStore = 1 in {
+  def PSEUDO_ST8_FI       : IA64Pseudo<(outs), (ins GR:$val, i64imm:$fi, i64imm:$off)>;
+  let Uses = [AR36], Defs = [AR36] in
+  def PSEUDO_ST8_SPILL_FI : IA64Pseudo<(outs), (ins GR:$val, i64imm:$fi, i64imm:$off)>;
+  def PSEUDO_STF_SPILL_FI : IA64Pseudo<(outs), (ins FR:$val, i64imm:$fi, i64imm:$off)>;
+  def PSEUDO_STBR_FI      : IA64Pseudo<(outs), (ins BR:$val, i64imm:$fi, i64imm:$off)>;
+  def PSEUDO_STPR_FI      : IA64Pseudo<(outs), (ins PR:$val, i64imm:$fi, i64imm:$off)>;
+}
+
+let mayLoad = 1 in {
+  def PSEUDO_LD8_FI       : IA64Pseudo<(outs GR:$val), (ins i64imm:$fi, i64imm:$off)>;
+  let Uses = [AR36] in
+  def PSEUDO_LD8_FILL_FI  : IA64Pseudo<(outs GR:$val), (ins i64imm:$fi, i64imm:$off)>;
+  def PSEUDO_LDF_FILL_FI  : IA64Pseudo<(outs FR:$val), (ins i64imm:$fi, i64imm:$off)>;
+  def PSEUDO_LDBR_FI      : IA64Pseudo<(outs BR:$val), (ins i64imm:$fi, i64imm:$off)>;
+  def PSEUDO_LDPR_FI      : IA64Pseudo<(outs PR:$val), (ins i64imm:$fi, i64imm:$off)>;
+}
+
+//===----------------------------------------------------------------------===//
+// SelectionDAG Patterns
+//===----------------------------------------------------------------------===//
+
+// Constants fitting in 14-bit or 22-bit signed immediates (1-slot A-unit).
+let AddedComplexity = 10 in
+def : Pat<(i64 simm14_imm:$imm), (ADDS simm14_imm:$imm, R0)>;
+let AddedComplexity = 5 in
+def : Pat<(i64 simm22_imm:$imm), (ADDL simm22_imm:$imm, R0)>;
+
+// Symbol address and function pointer materialization.
+def : Pat<(IA64load_global_addr texternalsym:$sym),  (PSEUDO_LOAD_GLOBAL_ADDR texternalsym:$sym)>;
+def : Pat<(IA64load_global_addr tconstpool:$sym),    (PSEUDO_LOAD_GLOBAL_ADDR tconstpool:$sym)>;
+def : Pat<(IA64load_global_addr tjumptable:$sym),    (PSEUDO_LOAD_GLOBAL_ADDR tjumptable:$sym)>;
+def : Pat<(IA64load_global_addr tblockaddress:$sym), (PSEUDO_LOAD_GLOBAL_ADDR tblockaddress:$sym)>;
+def : Pat<(IA64load_fptr texternalsym:$sym),         (PSEUDO_LOAD_FPTR texternalsym:$sym)>;
+
+// Integer ALU.
+def : Pat<(add GR:$r2, GR:$r3),                  (ADD GR:$r2, GR:$r3)>;
+def : Pat<(add GR:$r3, simm14_imm:$imm14),       (ADDS simm14_imm:$imm14, GR:$r3)>;
+def : Pat<(add (shl GR:$r2, shladd_count:$ct2), GR:$r3),
+          (SHLADD GR:$r2, shladd_count:$ct2, GR:$r3)>;
+def : Pat<(sub GR:$r2, GR:$r3),                  (SUB GR:$r2, GR:$r3)>;
+def : Pat<(sub simm8_imm:$imm8, GR:$r3),         (SUB_IMM simm8_imm:$imm8, GR:$r3)>;
+def : Pat<(and GR:$r2, GR:$r3),                  (AND GR:$r2, GR:$r3)>;
+def : Pat<(and GR:$r3, simm8_imm:$imm8),         (AND_IMM simm8_imm:$imm8, GR:$r3)>;
+def : Pat<(and GR:$r2, (not GR:$r3)),            (ANDCM GR:$r2, GR:$r3)>;
+def : Pat<(and (not GR:$r3), simm8_imm:$imm8),   (ANDCM_IMM simm8_imm:$imm8, GR:$r3)>;
+def : Pat<(or  GR:$r2, GR:$r3),                  (OR GR:$r2, GR:$r3)>;
+def : Pat<(or  GR:$r3, simm8_imm:$imm8),         (OR_IMM simm8_imm:$imm8, GR:$r3)>;
+def : Pat<(xor GR:$r2, GR:$r3),                  (XOR GR:$r2, GR:$r3)>;
+def : Pat<(xor GR:$r3, simm8_imm:$imm8),         (XOR_IMM simm8_imm:$imm8, GR:$r3)>;
+
+// Variable and constant 64-bit shifts (note SHR / SHR_U take $r2=amt, $r3=val).
+def : Pat<(shl GR:$val, GR:$amt), (SHL GR:$val, GR:$amt)>;
+def : Pat<(srl GR:$val, GR:$amt), (SHR_U GR:$amt, GR:$val)>;
+def : Pat<(sra GR:$val, GR:$amt), (SHR GR:$amt, GR:$val)>;
+def : Pat<(shl GR:$val, uimm6_nz:$c),
+          (DEP_Z GR:$val, uimm6_nz:$c, (sub64_xform uimm6_nz:$c))>;
+def : Pat<(srl GR:$val, uimm6_nz:$c),
+          (EXTR_U GR:$val, uimm6_nz:$c, (sub64_xform uimm6_nz:$c))>;
+def : Pat<(sra GR:$val, uimm6_nz:$c),
+          (EXTR GR:$val, uimm6_nz:$c, (sub64_xform uimm6_nz:$c))>;
+
+// Sign/zero extension and population count.
+def : Pat<(sext_inreg GR:$r3, i8),  (SXT1 GR:$r3)>;
+def : Pat<(sext_inreg GR:$r3, i16), (SXT2 GR:$r3)>;
+def : Pat<(sext_inreg GR:$r3, i32), (SXT4 GR:$r3)>;
+let AddedComplexity = 5 in {
+  def : Pat<(and GR:$r3, 255),        (ZXT1 GR:$r3)>;
+  def : Pat<(and GR:$r3, 65535),      (ZXT2 GR:$r3)>;
+  def : Pat<(and GR:$r3, 4294967295), (ZXT4 GR:$r3)>;
+}
+def : Pat<(ctpop GR:$r3), (POPCNT GR:$r3)>;
+
+// Integer loads (IA-64 ld1/ld2/ld4 zero-extend to 64 bits).
+def : Pat<(i64 (load GR:$ptr)),        (LD8 GR:$ptr)>;
+def : Pat<(i64 (extloadi1 GR:$ptr)),   (LD1 GR:$ptr)>;
+def : Pat<(i64 (zextloadi8 GR:$ptr)),  (LD1 GR:$ptr)>;
+def : Pat<(i64 (extloadi8 GR:$ptr)),   (LD1 GR:$ptr)>;
+def : Pat<(i64 (zextloadi16 GR:$ptr)), (LD2 GR:$ptr)>;
+def : Pat<(i64 (extloadi16 GR:$ptr)),  (LD2 GR:$ptr)>;
+def : Pat<(i64 (zextloadi32 GR:$ptr)), (LD4 GR:$ptr)>;
+def : Pat<(i64 (extloadi32 GR:$ptr)),  (LD4 GR:$ptr)>;
+def : Pat<(i64 (sextloadi8 GR:$ptr)),  (SXT1 (LD1 GR:$ptr))>;
+def : Pat<(i64 (sextloadi16 GR:$ptr)), (SXT2 (LD2 GR:$ptr))>;
+def : Pat<(i64 (sextloadi32 GR:$ptr)), (SXT4 (LD4 GR:$ptr))>;
+
+// Integer stores (FmtM4 takes [$r3] = $r2).
+def : Pat<(store GR:$val, GR:$ptr),         (ST8 GR:$ptr, GR:$val)>;
+def : Pat<(truncstorei8 GR:$val, GR:$ptr),  (ST1 GR:$ptr, GR:$val)>;
+def : Pat<(truncstorei16 GR:$val, GR:$ptr), (ST2 GR:$ptr, GR:$val)>;
+def : Pat<(truncstorei32 GR:$val, GR:$ptr), (ST4 GR:$ptr, GR:$val)>;
+
+// Floating-point loads and stores.
+def : Pat<(f32 (load GR:$ptr)),             (LDFS GR:$ptr)>;
+def : Pat<(f64 (load GR:$ptr)),             (LDFD GR:$ptr)>;
+def : Pat<(f80 (load GR:$ptr)),             (LDFE GR:$ptr)>;
+def : Pat<(f64 (extloadf32 GR:$ptr)),       (LDFS GR:$ptr)>;
+def : Pat<(f80 (extloadf32 GR:$ptr)),       (LDFS GR:$ptr)>;
+def : Pat<(f80 (extloadf64 GR:$ptr)),       (LDFD GR:$ptr)>;
+def : Pat<(store (f32 FR:$val), GR:$ptr),   (STFS GR:$ptr, FR:$val)>;
+def : Pat<(store (f64 FR:$val), GR:$ptr),   (STFD GR:$ptr, FR:$val)>;
+def : Pat<(store (f80 FR:$val), GR:$ptr),   (STFE GR:$ptr, FR:$val)>;
+def : Pat<(truncstoref32 (f64 FR:$val), GR:$ptr), (STFS GR:$ptr, FR:$val)>;
+def : Pat<(truncstoref32 (f80 FR:$val), GR:$ptr), (STFS GR:$ptr, FR:$val)>;
+def : Pat<(truncstoref64 (f80 FR:$val), GR:$ptr), (STFD GR:$ptr, FR:$val)>;
+
+// Floating-point arithmetic (fma/fms/fnma/fmerge).
+def : Pat<(f32 (fadd (f32 FR:$a), (f32 FR:$b))), (FMA_S_S0 FR:$a, (f32 F1), FR:$b)>;
+def : Pat<(f64 (fadd (f64 FR:$a), (f64 FR:$b))), (FMA_D_S0 FR:$a, (f64 F1), FR:$b)>;
+def : Pat<(f80 (fadd (f80 FR:$a), (f80 FR:$b))), (FMA_S0   FR:$a, (f80 F1), FR:$b)>;
+
+def : Pat<(f32 (fsub (f32 FR:$a), (f32 FR:$b))), (FMS_S_S0 FR:$a, (f32 F1), FR:$b)>;
+def : Pat<(f64 (fsub (f64 FR:$a), (f64 FR:$b))), (FMS_D_S0 FR:$a, (f64 F1), FR:$b)>;
+def : Pat<(f80 (fsub (f80 FR:$a), (f80 FR:$b))), (FMS_S0   FR:$a, (f80 F1), FR:$b)>;
+
+def : Pat<(f32 (fmul (f32 FR:$a), (f32 FR:$b))), (FMA_S_S0 FR:$a, FR:$b, (f32 F0))>;
+def : Pat<(f64 (fmul (f64 FR:$a), (f64 FR:$b))), (FMA_D_S0 FR:$a, FR:$b, (f64 F0))>;
+def : Pat<(f80 (fmul (f80 FR:$a), (f80 FR:$b))), (FMA_S0   FR:$a, FR:$b, (f80 F0))>;
+
+def : Pat<(f32 (fma (f32 FR:$a), (f32 FR:$b), (f32 FR:$c))), (FMA_S_S0 FR:$a, FR:$b, FR:$c)>;
+def : Pat<(f64 (fma (f64 FR:$a), (f64 FR:$b), (f64 FR:$c))), (FMA_D_S0 FR:$a, FR:$b, FR:$c)>;
+def : Pat<(f80 (fma (f80 FR:$a), (f80 FR:$b), (f80 FR:$c))), (FMA_S0   FR:$a, FR:$b, FR:$c)>;
+
+def : Pat<(f32 (fma (f32 FR:$a), (f32 FR:$b), (fneg (f32 FR:$c)))), (FMS_S_S0 FR:$a, FR:$b, FR:$c)>;
+def : Pat<(f64 (fma (f64 FR:$a), (f64 FR:$b), (fneg (f64 FR:$c)))), (FMS_D_S0 FR:$a, FR:$b, FR:$c)>;
+def : Pat<(f80 (fma (f80 FR:$a), (f80 FR:$b), (fneg (f80 FR:$c)))), (FMS_S0   FR:$a, FR:$b, FR:$c)>;
+
+def : Pat<(f32 (fma (fneg (f32 FR:$a)), (f32 FR:$b), (f32 FR:$c))), (FNMA_S_S0 FR:$a, FR:$b, FR:$c)>;
+def : Pat<(f64 (fma (fneg (f64 FR:$a)), (f64 FR:$b), (f64 FR:$c))), (FNMA_D_S0 FR:$a, FR:$b, FR:$c)>;
+def : Pat<(f80 (fma (fneg (f80 FR:$a)), (f80 FR:$b), (f80 FR:$c))), (FNMA_S0   FR:$a, FR:$b, FR:$c)>;
+def : Pat<(f32 (fma (f32 FR:$a), (fneg (f32 FR:$b)), (f32 FR:$c))), (FNMA_S_S0 FR:$a, FR:$b, FR:$c)>;
+def : Pat<(f64 (fma (f64 FR:$a), (fneg (f64 FR:$b)), (f64 FR:$c))), (FNMA_D_S0 FR:$a, FR:$b, FR:$c)>;
+def : Pat<(f80 (fma (f80 FR:$a), (fneg (f80 FR:$b)), (f80 FR:$c))), (FNMA_S0   FR:$a, FR:$b, FR:$c)>;
+
+def : Pat<(f32 (fneg (f32 FR:$a))), (FMERGE_NS FR:$a, FR:$a)>;
+def : Pat<(f64 (fneg (f64 FR:$a))), (FMERGE_NS FR:$a, FR:$a)>;
+def : Pat<(f80 (fneg (f80 FR:$a))), (FMERGE_NS FR:$a, FR:$a)>;
+
+def : Pat<(f32 (fabs (f32 FR:$a))), (FMERGE_S (f32 F0), FR:$a)>;
+def : Pat<(f64 (fabs (f64 FR:$a))), (FMERGE_S (f64 F0), FR:$a)>;
+def : Pat<(f80 (fabs (f80 FR:$a))), (FMERGE_S (f80 F0), FR:$a)>;
+
+def : Pat<(f32 (fcopysign (f32 FR:$mag), (f32 FR:$sign))), (FMERGE_S FR:$sign, FR:$mag)>;
+def : Pat<(f64 (fcopysign (f64 FR:$mag), (f64 FR:$sign))), (FMERGE_S FR:$sign, FR:$mag)>;
+def : Pat<(f80 (fcopysign (f80 FR:$mag), (f80 FR:$sign))), (FMERGE_S FR:$sign, FR:$mag)>;
+
+// FP division, square root, and predicated select.
+def : Pat<(f32 (fdiv (f32 FR:$a), (f32 FR:$b))), (PSEUDO_FDIV_S FR:$a, FR:$b)>;
+def : Pat<(f64 (fdiv (f64 FR:$a), (f64 FR:$b))), (PSEUDO_FDIV_D FR:$a, FR:$b)>;
+def : Pat<(f32 (fsqrt (f32 FR:$a))),             (PSEUDO_FSQRT_S FR:$a)>;
+def : Pat<(f64 (fsqrt (f64 FR:$a))),             (PSEUDO_FSQRT_D FR:$a)>;
+
+def : Pat<(f32 (select PR_NO0:$p, (f32 FR:$t), (f32 FR:$f))), (PSEUDO_SELECT_FR PR_NO0:$p, FR:$t, FR:$f)>;
+def : Pat<(f64 (select PR_NO0:$p, (f64 FR:$t), (f64 FR:$f))), (PSEUDO_SELECT_FR PR_NO0:$p, FR:$t, FR:$f)>;
+def : Pat<(f80 (select PR_NO0:$p, (f80 FR:$t), (f80 FR:$f))), (PSEUDO_SELECT_FR PR_NO0:$p, FR:$t, FR:$f)>;
+
+// FP precision conversions (extend / round via fnorm).
+def : Pat<(f64 (fpextend (f32 FR:$a))), (FMA_D_S0 FR:$a, (f64 F1), (f64 F0))>;
+def : Pat<(f80 (fpextend (f32 FR:$a))), (FMA_S0   FR:$a, (f80 F1), (f80 F0))>;
+def : Pat<(f80 (fpextend (f64 FR:$a))), (FMA_S0   FR:$a, (f80 F1), (f80 F0))>;
+def : Pat<(f32 (fpround  (f64 FR:$a))), (FMA_S_S0 FR:$a, (f32 F1), (f32 F0))>;
+def : Pat<(f32 (fpround  (f80 FR:$a))), (FMA_S_S0 FR:$a, (f32 F1), (f32 F0))>;
+def : Pat<(f64 (fpround  (f80 FR:$a))), (FMA_D_S0 FR:$a, (f64 F1), (f64 F0))>;
+
+// Integer <-> FP conversions and bitcasts.
+def : Pat<(f32 (sint_to_fp GR:$src)),
+          (FMA_S_S0 (f80 (FCVT_XF (f80 (SETF_SIG GR:$src)))), (f32 F1), (f32 F0))>;
+def : Pat<(f64 (sint_to_fp GR:$src)),
+          (FMA_D_S0 (f80 (FCVT_XF (f80 (SETF_SIG GR:$src)))), (f64 F1), (f64 F0))>;
+def : Pat<(f80 (sint_to_fp GR:$src)),
+          (FCVT_XF (f80 (SETF_SIG GR:$src)))>;
+
+def : Pat<(f32 (uint_to_fp GR:$src)),
+          (FMA_S_S0 (f80 (SETF_SIG GR:$src)), (f32 F1), (f32 F0))>;
+def : Pat<(f64 (uint_to_fp GR:$src)),
+          (FMA_D_S0 (f80 (SETF_SIG GR:$src)), (f64 F1), (f64 F0))>;
+def : Pat<(f80 (uint_to_fp GR:$src)),
+          (FMA_S0   (f80 (SETF_SIG GR:$src)), (f80 F1), (f80 F0))>;
+
+def : Pat<(i64 (fp_to_sint (f32 FR:$src))), (GETF_SIG (f80 (FCVT_FX_TRUNC_S0 FR:$src)))>;
+def : Pat<(i64 (fp_to_sint (f64 FR:$src))), (GETF_SIG (f80 (FCVT_FX_TRUNC_S0 FR:$src)))>;
+def : Pat<(i64 (fp_to_sint (f80 FR:$src))), (GETF_SIG (f80 (FCVT_FX_TRUNC_S0 FR:$src)))>;
+
+def : Pat<(i64 (fp_to_uint (f32 FR:$src))), (GETF_SIG (f80 (FCVT_FXU_TRUNC_S0 FR:$src)))>;
+def : Pat<(i64 (fp_to_uint (f64 FR:$src))), (GETF_SIG (f80 (FCVT_FXU_TRUNC_S0 FR:$src)))>;
+def : Pat<(i64 (fp_to_uint (f80 FR:$src))), (GETF_SIG (f80 (FCVT_FXU_TRUNC_S0 FR:$src)))>;
+
+def : Pat<(f64 (bitconvert GR:$src)),        (SETF_D GR:$src)>;
+def : Pat<(i64 (bitconvert (f64 FR:$src))),  (GETF_D FR:$src)>;
