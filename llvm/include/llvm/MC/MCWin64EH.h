@@ -67,7 +67,10 @@ public:
 /// Emit the five-field runtime-function records used by historical Windows
 /// MIPS, PowerPC, and Alpha targets. This is not the RISC-V unwind format.
 class LLVM_ABI RISCUnwindEmitter : public WinEH::UnwindEmitter {
+  bool Is64Bit = false;
+
 public:
+  explicit RISCUnwindEmitter(bool Is64Bit = false) : Is64Bit(Is64Bit) {}
   void Emit(MCStreamer &Streamer) const override;
   void EmitUnwindInfo(MCStreamer &Streamer, WinEH::FrameInfo *FI,
                       bool HandlerData) const override;

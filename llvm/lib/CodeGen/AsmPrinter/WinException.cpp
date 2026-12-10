@@ -190,10 +190,9 @@ static Align getWin64X86StackAlignment(const MachineFunction &MF) {
 }
 
 /// The /GS cookie slot of a Win64 / NTUW function, as an offset from its
-/// establisher frame (or from the realigned stack base on Win64 x86-64 when
-/// GS_HAS_ALIGN is set), when its language handler can check the cookie.
-/// Realigned frames on ARM64 / NTUW and SVE frames on ARM64 keep only the
-/// epilogue check.
+/// establisher frame (or from the realigned stack base on Win64 x86-64 / NTUW
+/// when GS_HAS_ALIGN is set), when its language handler can check the cookie.
+/// Realigned and SVE frames on ARM64 keep only the epilogue check.
 std::optional<int>
 WinException::getNTUWGSCookieOffset(const MachineFunction &MF) {
   const MachineFrameInfo &MFI = MF.getFrameInfo();
@@ -213,9 +212,7 @@ WinException::getNTUWGSCookieOffset(const MachineFunction &MF) {
     EHPersonality Per =
         classifyEHPersonality(F.getPersonalityFn()->stripPointerCasts());
     if (IsNTUW) {
-      if (Per != EHPersonality::MSVC_TableSEH &&
-          !(Per == EHPersonality::MSVC_CXX &&
-            !isMSVCXXFrameHandler4(F.getPersonalityFn())))
+      if (Per != EHPersonality::MSVC_TableSEH && Per != EHPersonality::MSVC_CXX)
         return std::nullopt;
     } else if (IsWin64AArch64) {
       // Native ARM64 MSVC CRT provides __GSHandlerCheck_EH (FH3) and
@@ -233,7 +230,7 @@ WinException::getNTUWGSCookieOffset(const MachineFunction &MF) {
   }
   const bool HasRealign =
       MF.getSubtarget().getRegisterInfo()->hasStackRealignment(MF);
-  if (HasRealign && !IsWin64X86)
+  if (HasRealign && !IsWin64X86 && !IsNTUW)
     return std::nullopt;
   const TargetFrameLowering &TFI = *MF.getSubtarget().getFrameLowering();
   int FI = MFI.getStackProtectorIndex();
@@ -262,12 +259,28 @@ WinException::getNTUWGSCookieOffset(const MachineFunction &MF) {
       return std::nullopt;
     return static_cast<int>(Off.getFixed());
   }
+  if (HasRealign) {
+    uint64_t Alignment = MFI.getMaxAlign().value();
+    if (Alignment == 0 || !isPowerOf2_64(Alignment) ||
+        Alignment > 0x40000000ULL)
+      return std::nullopt;
+  }
   // See getFrameIndexOffset: MIPS's establisher frame lies below the CFA by
-  // the first allocation step; Alpha's and PowerPC's is the CFA.
-  if (TT.isMIPS())
-    return TFI.getFrameIndexReferenceFromSP(MF, FI).getFixed() +
-           TFI.getWinEHParentFrameOffset(MF);
-  return MFI.getObjectOffset(FI);
+  // the first allocation step; Alpha's and PowerPC's is the CFA. For realigned
+  // frames, AlignedBaseOffset restores CFA before masking with -Alignment, so
+  // the cookie offset is measured directly from the aligned CFA.
+  if (TT.isMIPS()) {
+    int64_t Off = TFI.getFrameIndexReferenceFromSP(MF, FI).getFixed();
+    if (!HasRealign)
+      Off += TFI.getWinEHParentFrameOffset(MF);
+    if (!isInt<32>(Off))
+      return std::nullopt;
+    return static_cast<int>(Off);
+  }
+  int64_t Off = MFI.getObjectOffset(FI);
+  if (!isInt<32>(Off))
+    return std::nullopt;
+  return static_cast<int>(Off);
 }
 
 /// The /GS-checking variant of the function's language handler:
@@ -296,8 +309,10 @@ const MCSymbol *WinException::getNTUWGSHandler(const Function &F) {
 }
 
 /// GS handler data, after the handler's own data.
-/// - For NTUW (Alpha/MIPS/PowerPC): 4-byte cookie offset from establisher
-///   frame, followed by 4-byte flags (0).
+/// - For NTUW (Alpha/MIPS/PowerPC): 4-byte signed cookie offset from
+///   establisher frame (or from the aligned CFA when GS_HAS_ALIGN is set),
+///   followed by 4-byte flags (0, or GS_HAS_ALIGN = 0x4 on realigned frames,
+///   in which case int32_t AlignedBaseOffset and uint32_t Alignment follow).
 /// - For Win64 x86-64 / ARM64: 4-byte GSUnwindInfo = CookieOffset | Flags,
 ///   where bits 0..1 carry UNW_FLAG_EHANDLER (0x1) / UNW_FLAG_UHANDLER (0x2)
 ///   for the wrapped handler (__C_specific_handler / __CxxFrameHandler3 / 4).
@@ -307,12 +322,29 @@ const MCSymbol *WinException::getNTUWGSHandler(const Function &F) {
 void WinException::emitNTUWGSHandlerData() {
   auto &OS = *Asm->OutStreamer;
   if (usesNTUW(*Asm)) {
+    const MachineFunction &MF = *Asm->MF;
+    const bool HasRealign =
+        MF.getSubtarget().getRegisterInfo()->hasStackRealignment(MF);
     if (OS.isVerboseAsm())
       OS.AddComment("GS cookie offset");
     OS.emitValue(MCConstantExpr::create(*GSCookieOffset, Asm->OutContext), 4);
     if (OS.isVerboseAsm())
       OS.AddComment("GS flags");
-    OS.emitInt32(0);
+    OS.emitInt32(HasRealign ? 0x4u : 0u);
+    if (HasRealign) {
+      int32_t AlignedBaseOffset = 0;
+      if (Asm->TM.getTargetTriple().isMIPS())
+        AlignedBaseOffset = static_cast<int32_t>(
+            MF.getSubtarget().getFrameLowering()->getWinEHParentFrameOffset(
+                MF));
+      if (OS.isVerboseAsm())
+        OS.AddComment("GS aligned base offset");
+      OS.emitInt32(AlignedBaseOffset);
+      if (OS.isVerboseAsm())
+        OS.AddComment("GS stack alignment");
+      OS.emitInt32(
+          static_cast<uint32_t>(MF.getFrameInfo().getMaxAlign().value()));
+    }
     return;
   }
 
@@ -1181,8 +1213,9 @@ void WinException::emitSEHActionsForRange(const WinEHFuncInfo &FuncInfo,
 }
 
 void WinException::emitCXXFrameHandler4Table(const MachineFunction *MF) {
-  if (Asm->TM.getTargetTriple().getArch() != Triple::x86_64)
-    report_fatal_error("__CxxFrameHandler4 is only supported on x86_64");
+  if (Asm->TM.getTargetTriple().getArch() != Triple::x86_64 && !usesNTUW(*Asm))
+    report_fatal_error(
+        "__CxxFrameHandler4 is only supported on x86_64 and NTUW targets");
 
   const Function &F = MF->getFunction();
   MCStreamer &OS = *Asm->OutStreamer;
@@ -1312,8 +1345,21 @@ void WinException::emitCXXFrameHandler4Table(const MachineFunction *MF) {
     if (TryBlockMapXData)
       OS.emitValue(create32bitRef(TryBlockMapXData), 4);
     OS.emitValue(create32bitRef(IPToStateXData), 4);
-    if (FI.Owner)
-      OS.emitWinEH4IntValue(TFI->getWinEHParentFrameOffset(*MF));
+    if (FI.Owner) {
+      uint32_t ParentFrameOffset = 0;
+      if (usesNTUW(*Asm)) {
+        if (Asm->TM.getTargetTriple().isMIPS())
+          ParentFrameOffset = static_cast<uint32_t>(-4);
+        else if (FuncInfo.FuncletParentFrameIdx !=
+                 std::numeric_limits<int>::max())
+          ParentFrameOffset = static_cast<uint32_t>(
+              MF->getFrameInfo().getObjectOffset(
+                  FuncInfo.FuncletParentFrameIdx));
+      } else {
+        ParentFrameOffset = TFI->getWinEHParentFrameOffset(*MF);
+      }
+      OS.emitWinEH4IntValue(ParentFrameOffset);
+    }
 
     if (UnwindMapXData) {
       OS.emitLabel(UnwindMapXData);
@@ -1353,8 +1399,10 @@ void WinException::emitCXXFrameHandler4Table(const MachineFunction *MF) {
           EntryOffset += 4;
           int ObjectOffset =
               getFrameIndexOffset(UME.Object.FrameIndex, FuncInfo);
-          assert(ObjectOffset >= 0 && "negative FH4 destructor object offset");
-          EntryOffset += OS.emitWinEH4IntValue(ObjectOffset);
+          assert((usesNTUW(*Asm) || ObjectOffset >= 0) &&
+                 "negative FH4 destructor object offset");
+          EntryOffset +=
+              OS.emitWinEH4IntValue(static_cast<uint32_t>(ObjectOffset));
         }
       }
     }
@@ -1431,7 +1479,8 @@ void WinException::emitCXXFrameHandler4Table(const MachineFunction *MF) {
                 getFrameIndexOffset(HT.CatchObj.FrameIndex, FuncInfo);
             assert(CatchObjOffset != 0 && "illegal FH4 catch object offset");
           }
-          assert(CatchObjOffset >= 0 && "negative FH4 catch object offset");
+          assert((usesNTUW(*Asm) || CatchObjOffset >= 0) &&
+                 "negative FH4 catch object offset");
 
           uint8_t HandlerHeader = 0;
           if (HT.Adjectives)
@@ -1449,7 +1498,7 @@ void WinException::emitCXXFrameHandler4Table(const MachineFunction *MF) {
           if (HT.TypeDescriptor)
             OS.emitValue(create32bitRef(HT.TypeDescriptor), 4);
           if (CatchObjOffset)
-            OS.emitWinEH4IntValue(CatchObjOffset);
+            OS.emitWinEH4IntValue(static_cast<uint32_t>(CatchObjOffset));
 
           MCSymbol *HandlerSym = getMCSymbolForMBB(
               Asm, dyn_cast_if_present<MachineBasicBlock *>(HT.Handler));
