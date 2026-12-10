@@ -72,9 +72,16 @@ struct IA64ByValInfo {
   Align Alignment = Align(8);
 };
 
+struct IA64F80GRPairInfo {
+  unsigned ValNo = 0;
+  unsigned FirstRegSlot = 0;
+  MCRegister ShadowFReg;
+};
+
 /// Extended CCState tracking per-argument fixed/variadic status, HFA float
 /// slot packing (consecutive f32 elements of the same OrigArgIndex share an
-/// 8-byte parameter slot), and byval register/stack straddling metadata.
+/// 8-byte parameter slot), byval register/stack straddling metadata, GR-pair
+/// f80 metadata, and variadic/unprototyped shadow FP argument registers.
 class IA64CCState : public CCState {
   bool CurrentArgFixed = true;
   unsigned CurrentOrigArgIndex = ~0U;
@@ -82,6 +89,9 @@ class IA64CCState : public CCState {
   unsigned LastF32OrigArgIndex = ~0U;
   unsigned LastF32Slot = ~0U;
   SmallVector<IA64ByValInfo, 4> ByValInfos;
+  SmallVector<IA64F80GRPairInfo, 4> F80GRPairInfos;
+  SmallVector<std::pair<unsigned, MCRegister>, 8> VarArgFPShadows;
+  SmallVector<unsigned, 8> UpperHalfF32ValNos;
 
 public:
   IA64CCState(CallingConv::ID CC, bool IsVarArg, MachineFunction &MF,
@@ -100,8 +110,7 @@ public:
 
   bool sharesHalfSlotWithPrevF32() const {
     return CurrentOrigArgIndex != ~0U &&
-           CurrentOrigArgIndex == LastF32OrigArgIndex &&
-           (CurrentPartOffset & 7U) != 0;
+           CurrentOrigArgIndex == LastF32OrigArgIndex;
   }
 
   void recordF32Slot(unsigned Slot) {
@@ -123,6 +132,37 @@ public:
       if (Info.ValNo == ValNo)
         return &Info;
     return nullptr;
+  }
+
+  void addF80GRPairInfo(const IA64F80GRPairInfo &Info) {
+    F80GRPairInfos.push_back(Info);
+  }
+
+  const IA64F80GRPairInfo *findF80GRPairInfo(unsigned ValNo) const {
+    for (const IA64F80GRPairInfo &Info : F80GRPairInfos)
+      if (Info.ValNo == ValNo)
+        return &Info;
+    return nullptr;
+  }
+
+  void addVarArgFPShadow(unsigned ValNo, MCRegister FReg) {
+    VarArgFPShadows.push_back({ValNo, FReg});
+  }
+
+  MCRegister findVarArgFPShadow(unsigned ValNo) const {
+    for (const auto &[V, FReg] : VarArgFPShadows)
+      if (V == ValNo)
+        return FReg;
+    return MCRegister();
+  }
+
+  void addUpperHalfF32(unsigned ValNo) { UpperHalfF32ValNos.push_back(ValNo); }
+
+  bool isUpperHalfF32(unsigned ValNo) const {
+    for (unsigned V : UpperHalfF32ValNos)
+      if (V == ValNo)
+        return true;
+    return false;
   }
 };
 
@@ -215,11 +255,24 @@ bool llvm::CC_IA64_AssignFP(unsigned ValNo, MVT ValVT, MVT LocVT,
           return true;
         }
       }
-      while (NextSlot < 8)
-        State.AllocateReg(IA64IntArgRegs[NextSlot++]);
-    } else if (NextSlot < 8) {
-      State.AllocateReg(IA64IntArgRegs[NextSlot]);
+      // Per Intel SCRA §8.5.3 / §8.5.7, variadic or FP-exhausted f80 within
+      // slots 0..6 is passed as a 16-byte IEEE extended image in the even-
+      // aligned GR pair (R{32+2k}:R{32+2k+1} / OUT{2k}:OUT{2k+1}). For
+      // !IsFixed calls, also pass in the next available F8..F15 for
+      // unprototyped K&R callees.
+      MCRegister LoReg = State.AllocateReg(IA64IntArgRegs[NextSlot]);
+      MCRegister HiReg = State.AllocateReg(IA64IntArgRegs[NextSlot + 1]);
+      assert(LoReg && HiReg && "Expected even-aligned IA-64 GR pair for f80");
+      (void)HiReg;
+      MCRegister ShadowFReg =
+          IsFixed ? MCRegister() : State.AllocateReg(IA64FPArgRegs);
+      IA64State.addF80GRPairInfo({ValNo, NextSlot, ShadowFReg});
+      State.addLoc(CCValAssign::getCustomReg(ValNo, ValVT, LoReg, MVT::i64,
+                                             CCValAssign::Full));
+      return true;
     }
+    if (NextSlot < 8)
+      State.AllocateReg(IA64IntArgRegs[NextSlot]);
     return false;
   }
 
@@ -233,6 +286,14 @@ bool llvm::CC_IA64_AssignFP(unsigned ValNo, MVT ValVT, MVT LocVT,
         State.addLoc(CCValAssign::getReg(ValNo, ValVT, FReg, LocVT, LocInfo));
         return true;
       }
+      // F8..F15 exhausted while still sharing 8-byte parameter slot
+      // SharedSlot (< 8): pack this second f32 into the upper 32 bits
+      // (bits 63:32) of IA64IntArgRegs[SharedSlot] (Intel SCRA §8.5.3).
+      IA64State.addUpperHalfF32(ValNo);
+      State.addLoc(CCValAssign::getCustomReg(
+          ValNo, ValVT, IA64IntArgRegs[SharedSlot], MVT::i64,
+          CCValAssign::BCvt));
+      return true;
     } else {
       // Second float in an 8-byte stack slot for a stack-overflowing float HFA.
       unsigned Off = State.AllocateStack(4, Align(4));
@@ -248,10 +309,14 @@ bool llvm::CC_IA64_AssignFP(unsigned ValNo, MVT ValVT, MVT LocVT,
   // even if F8..F15 still have unallocated registers!
   if (NextSlot < 8) {
     if (!IsFixed) {
-      // Variadic FP arguments in slots 0..7 are passed in the integer slot
-      // R32..R39 (OUT0..OUT7) so callee varargs homing works uniformly.
+      // Per Intel SCRA §8.5.7, variadic/unprototyped FP arguments in slots
+      // 0..7 are passed in the integer slot R32..R39 (OUT0..OUT7) AND in the
+      // next available FP register F8..F15 so both prototyped variadic callees
+      // and unprototyped K&R callees receive the argument correctly.
       MCRegister IntReg = State.AllocateReg(IA64IntArgRegs[NextSlot]);
       assert(IntReg && "Expected unallocated IA-64 integer arg slot");
+      if (MCRegister ShadowFReg = State.AllocateReg(IA64FPArgRegs))
+        IA64State.addVarArgFPShadow(ValNo, ShadowFReg);
       State.addLoc(CCValAssign::getReg(ValNo, ValVT, IntReg, MVT::i64,
                                        CCValAssign::BCvt));
       return true;
@@ -267,17 +332,20 @@ bool llvm::CC_IA64_AssignFP(unsigned ValNo, MVT ValVT, MVT LocVT,
 
     // All 8 FP registers (F8..F15) exhausted while still within slots 0..7
     // (Intel SCRA §8.5.3): pass in the corresponding integer parameter slot.
+    // Record the slot for f32 so a subsequent HFA float packs into bits 63:32.
     MCRegister IntReg = State.AllocateReg(IA64IntArgRegs[NextSlot]);
     assert(IntReg && "Expected unallocated IA-64 integer arg slot");
+    if (ValVT == MVT::f32)
+      IA64State.recordF32Slot(NextSlot);
     State.addLoc(CCValAssign::getReg(ValNo, ValVT, IntReg, MVT::i64,
                                      CCValAssign::BCvt));
     return true;
   }
 
-  // Stack-overflowing float HFA elements (PartOffset > 0 or consecutive f32s)
-  // pack at 4-byte stride within 8-byte aligned slots.
-  if (ValVT == MVT::f32 && IsFixed &&
-      (IA64State.getCurrentPartOffset() > 0 || ArgFlags.isInConsecutiveRegs())) {
+  // Stack-overflowing float arguments begin on an 8-byte boundary; recording
+  // slot 8 allows a second consecutive f32 from the same HFA OrigArgIndex to
+  // pack into the upper 4 bytes via sharesHalfSlotWithPrevF32() above.
+  if (ValVT == MVT::f32 && IsFixed) {
     unsigned Off = State.AllocateStack(4, Align(8));
     IA64State.recordF32Slot(8);
     State.addLoc(CCValAssign::getMem(ValNo, ValVT, Off, LocVT, LocInfo));
@@ -407,6 +475,10 @@ IA64TargetLowering::IA64TargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i8, Legal);
   setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i16, Legal);
   setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i32, Legal);
+
+  // Custom-lower bitcast between f32 and promoted i32 via getf.s / setf.s so
+  // single-precision bitcasts never spill through stack memory.
+  setOperationAction(ISD::BITCAST, MVT::i32, Custom);
 
   // Predicate MVT::i1 operations: promote arithmetic/logical ops to i64.
   for (unsigned Opc : {ISD::ADD, ISD::SUB, ISD::MUL, ISD::SDIV, ISD::UDIV,
@@ -1129,10 +1201,40 @@ SDValue IA64TargetLowering::LowerFormalArguments(
       continue;
     }
 
+    if (const IA64F80GRPairInfo *F80Info =
+            CCInfo.findF80GRPairInfo(VA.getValNo())) {
+      // Reconstruct GR-pair passed f80 from R{32+2k}:R{32+2k+1} via a 16-byte
+      // aligned stack slot and ldfe (Intel SCRA §8.5.3).
+      int TmpFI = MFI.CreateStackObject(16, Align(16), false);
+      SDValue TmpPtr = DAG.getFrameIndex(TmpFI, MVT::i64);
+      SDValue TmpPtrHi = DAG.getNode(ISD::ADD, DL, MVT::i64, TmpPtr,
+                                     DAG.getConstant(8, DL, MVT::i64));
+      Register LoVReg = MF.addLiveIn(IA64IntArgRegs[F80Info->FirstRegSlot],
+                                     &IA64::GRRegClass);
+      Register HiVReg = MF.addLiveIn(IA64IntArgRegs[F80Info->FirstRegSlot + 1],
+                                     &IA64::GRRegClass);
+      SDValue LoVal = DAG.getCopyFromReg(Chain, DL, LoVReg, MVT::i64);
+      SDValue HiVal = DAG.getCopyFromReg(Chain, DL, HiVReg, MVT::i64);
+      SDValue StLo = DAG.getStore(
+          Chain, DL, LoVal, TmpPtr,
+          MachinePointerInfo::getFixedStack(MF, TmpFI, 0));
+      SDValue StHi = DAG.getStore(
+          Chain, DL, HiVal, TmpPtrHi,
+          MachinePointerInfo::getFixedStack(MF, TmpFI, 8));
+      SDValue StChain =
+          DAG.getNode(ISD::TokenFactor, DL, MVT::Other, StLo, StHi);
+      SDValue F80Val = DAG.getLoad(
+          MVT::f80, DL, StChain, TmpPtr,
+          MachinePointerInfo::getFixedStack(MF, TmpFI, 0));
+      OutChains.push_back(F80Val.getValue(1));
+      InVals.push_back(F80Val);
+      continue;
+    }
+
     if (VA.isRegLoc()) {
       EVT RegVT = VA.getLocVT();
       const TargetRegisterClass *RC = getRegClassFor(RegVT.getSimpleVT());
-      Register VReg = addLiveInReg(MF, VA.getLocReg(), RC);
+      Register VReg = MF.addLiveIn(VA.getLocReg(), RC);
       SDValue ArgVal = DAG.getCopyFromReg(Chain, DL, VReg, RegVT);
 
       if (Arg.Flags.isSRet())
@@ -1146,10 +1248,14 @@ SDValue IA64TargetLowering::LowerFormalArguments(
                              DAG.getValueType(VA.getValVT()));
 
       if (VA.getLocInfo() == CCValAssign::BCvt) {
-        if (VA.getValVT() == MVT::f32 && RegVT == MVT::i64)
+        if (VA.getValVT() == MVT::f32 && RegVT == MVT::i64) {
+          if (CCInfo.isUpperHalfF32(VA.getValNo()))
+            ArgVal = DAG.getNode(ISD::SRL, DL, MVT::i64, ArgVal,
+                                 DAG.getConstant(32, DL, MVT::i64));
           ArgVal = DAG.getNode(IA64ISD::SETF_S, DL, MVT::f32, ArgVal);
-        else
+        } else {
           ArgVal = DAG.getNode(ISD::BITCAST, DL, VA.getValVT(), ArgVal);
+        }
       } else if (EVT(VA.getValVT()) != RegVT) {
         ArgVal = DAG.getNode(ISD::TRUNCATE, DL, VA.getValVT(), ArgVal);
       }
@@ -1353,16 +1459,46 @@ SDValue IA64TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
             DAG.getConstant(16 + Info->StackOffset, DL, MVT::i64));
         Align DstAlign = (Info->NumRegSlots > 0) ? Align(8) : Info->Alignment;
         Align SrcTailAlign = commonAlignment(SrcBaseAlign, RegBytes);
+        // Always inline outgoing byval stack-tail copies inside CALLSEQ_START
+        // .. CALLSEQ_END so SelectionDAG never nests a memcpy libcall.
         MemOpChains.push_back(DAG.getMemcpy(
             Chain, DL, DstPtr, SrcPtr,
             DAG.getConstant(TailBytes, DL, MVT::i64), DstAlign, SrcTailAlign,
-            /*isVol=*/false, /*AlwaysInline=*/false,
+            /*isVol=*/false, /*AlwaysInline=*/true,
             /*CI=*/nullptr, std::nullopt,
             MachinePointerInfo::getStack(MF, 16 + Info->StackOffset),
             MachinePointerInfo()));
       }
       continue;
     }
+
+    if (const IA64F80GRPairInfo *F80Info =
+            CCInfo.findF80GRPairInfo(VA.getValNo())) {
+      // Pass f80 in even-aligned OUT{2k}:OUT{2k+1} via stfe + two ld8 loads
+      // (preserving exact 80-bit IEEE memory representation per SCRA §8.5.3).
+      int TmpFI = MF.getFrameInfo().CreateStackObject(16, Align(16), false);
+      SDValue TmpPtr = DAG.getFrameIndex(TmpFI, MVT::i64);
+      SDValue TmpPtrHi = DAG.getNode(ISD::ADD, DL, MVT::i64, TmpPtr,
+                                     DAG.getConstant(8, DL, MVT::i64));
+      SDValue StChain = DAG.getStore(
+          Chain, DL, Arg, TmpPtr,
+          MachinePointerInfo::getFixedStack(MF, TmpFI, 0));
+      SDValue Lo = DAG.getLoad(
+          MVT::i64, DL, StChain, TmpPtr,
+          MachinePointerInfo::getFixedStack(MF, TmpFI, 0));
+      SDValue Hi = DAG.getLoad(
+          MVT::i64, DL, StChain, TmpPtrHi,
+          MachinePointerInfo::getFixedStack(MF, TmpFI, 8));
+      MemOpChains.push_back(Lo.getValue(1));
+      MemOpChains.push_back(Hi.getValue(1));
+      RegsToPass.push_back({IA64::OUT0 + F80Info->FirstRegSlot, Lo});
+      RegsToPass.push_back({IA64::OUT0 + F80Info->FirstRegSlot + 1, Hi});
+      if (F80Info->ShadowFReg)
+        RegsToPass.push_back({F80Info->ShadowFReg, Arg});
+      continue;
+    }
+
+    SDValue OrigArg = Arg;
 
     // Apply calling-convention promotions / bitcasts.
     switch (VA.getLocInfo()) {
@@ -1391,7 +1527,24 @@ SDValue IA64TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
 
     if (VA.isRegLoc()) {
       MCRegister TargetReg = mapInRegToOutReg(VA.getLocReg());
-      RegsToPass.push_back({TargetReg, Arg});
+      if (CCInfo.isUpperHalfF32(VA.getValNo())) {
+        Arg = DAG.getNode(ISD::SHL, DL, MVT::i64, Arg,
+                          DAG.getConstant(32, DL, MVT::i64));
+        bool Merged = false;
+        for (auto &[Reg, Val] : RegsToPass) {
+          if (Reg == TargetReg) {
+            Val = DAG.getNode(ISD::OR, DL, MVT::i64, Val, Arg);
+            Merged = true;
+            break;
+          }
+        }
+        if (!Merged)
+          RegsToPass.push_back({TargetReg, Arg});
+      } else {
+        RegsToPass.push_back({TargetReg, Arg});
+      }
+      if (MCRegister ShadowFReg = CCInfo.findVarArgFPShadow(VA.getValNo()))
+        RegsToPass.push_back({ShadowFReg, OrigArg});
     } else {
       assert(VA.isMemLoc() && "Expected register or memory location");
       int64_t StackOff = 16 + static_cast<int64_t>(VA.getLocMemOffset());
@@ -2148,13 +2301,24 @@ SDValue IA64TargetLowering::LowerOperation(SDValue Op,
     MF.getFrameInfo().setFrameAddressIsTaken(true);
     return DAG.getCopyFromReg(DAG.getEntryNode(), DL, IA64::R7, MVT::i64);
   }
+  case ISD::BITCAST: {
+    SDValue Src = Op.getOperand(0);
+    if (Op.getValueType() == MVT::f32 && Src.getValueType() == MVT::i32) {
+      // setf.s reads bits 31:0 of its 64-bit GR operand and ignores bits 63:32.
+      SDValue Ext = DAG.getNode(ISD::ANY_EXTEND, DL, MVT::i64, Src);
+      return DAG.getNode(IA64ISD::SETF_S, DL, MVT::f32, Ext);
+    }
+    return SDValue();
+  }
   case ISD::RETURNADDR: {
     unsigned Depth = Op.getConstantOperandVal(0);
     if (Depth != 0)
       return DAG.getConstant(0, DL, MVT::i64);
     MachineFunction &MF = DAG.getMachineFunction();
     MF.getFrameInfo().setReturnAddressIsTaken(true);
-    Register B0VReg = MF.addLiveIn(IA64::B0, &IA64::BRRegClass);
+    // Copy live-in b0 directly into a GR virtual register so RA never allocates
+    // a BR virtual register across calls (avoiding BR -> BR copies).
+    Register B0VReg = MF.addLiveIn(IA64::B0, &IA64::GRRegClass);
     return DAG.getCopyFromReg(DAG.getEntryNode(), DL, B0VReg, MVT::i64);
   }
   default:
@@ -2170,6 +2334,21 @@ SDValue IA64TargetLowering::PerformDAGCombine(SDNode *N,
 void IA64TargetLowering::ReplaceNodeResults(SDNode *N,
                                             SmallVectorImpl<SDValue> &Results,
                                             SelectionDAG &DAG) const {
+  if (N->getOpcode() == ISD::BITCAST) {
+    if (N->getValueType(0) == MVT::i32 &&
+        N->getOperand(0).getValueType() == MVT::f32) {
+      SDLoc DL(N);
+      // getf.s architecturally zero-extends the 32-bit IEEE single bits into
+      // bits 31:0 of the 64-bit GR without spilling through stack memory.
+      SDValue Bits =
+          DAG.getNode(IA64ISD::GETF_S, DL, MVT::i64, N->getOperand(0));
+      SDValue AssertZext = DAG.getNode(ISD::AssertZext, DL, MVT::i64, Bits,
+                                       DAG.getValueType(MVT::i32));
+      Results.push_back(DAG.getNode(ISD::TRUNCATE, DL, MVT::i32, AssertZext));
+      return;
+    }
+    return;
+  }
   if (N->getOpcode() == ISD::INTRINSIC_W_CHAIN) {
     unsigned IntNo = N->getConstantOperandVal(1);
     if (IntNo == Intrinsic::ia64_fetchadd4_acq ||

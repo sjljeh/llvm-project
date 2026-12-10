@@ -123,6 +123,15 @@ void IA64InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
     return;
   }
 
+  // BR -> BR: IA-64 has no architectural `mov b1 = b2`; emit a pseudo that
+  // IA64ExpandPseudo expands via a dead volatile GR (or temporary stack save).
+  if (IA64::BRRegClass.contains(DestReg) && IA64::BRRegClass.contains(SrcReg)) {
+    BuildMI(MBB, MI, DL, get(IA64::PSEUDO_COPY_BR))
+        .addReg(DestReg, RegState::Define | DestState)
+        .addReg(SrcReg, SrcState);
+    return;
+  }
+
   // BR -> GR.
   if (IA64::GRRegClass.contains(DestReg) && IA64::BRRegClass.contains(SrcReg)) {
     BuildMI(MBB, MI, DL, get(IA64::MOV_FROM_BR))

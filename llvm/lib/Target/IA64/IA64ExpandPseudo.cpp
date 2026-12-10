@@ -668,6 +668,115 @@ static void expandIntDivRem64(MachineBasicBlock &MBB, MachineInstr &MI,
       .setMIFlags(MIFlags);
 }
 
+/// Expand PSEUDO_COPY_BR (BR -> BR copy) through a dead volatile static GR,
+/// falling back to a 16-byte downward stack save/restore when all volatile
+/// static GRs are live or reserved.
+static void expandCopyBR(MachineBasicBlock &MBB, MachineInstr &MI,
+                         const TargetInstrInfo &TII,
+                         const TargetRegisterInfo *TRI) {
+  DebugLoc DL = MI.getDebugLoc();
+  uint32_t MIFlags = MI.getFlags();
+  const MachineOperand &DstOp = MI.getOperand(0);
+  const MachineOperand &SrcOp = MI.getOperand(1);
+  Register DstReg = DstOp.getReg();
+  Register SrcReg = SrcOp.getReg();
+  if (DstReg == SrcReg)
+    return;
+
+  RegState DstState = RegState::Define |
+                      getRenamableRegState(DstOp.isRenamable()) |
+                      getDeadRegState(DstOp.isDead());
+  RegState SrcState = getKillRegState(SrcOp.isKill()) |
+                      getUndefRegState(SrcOp.isUndef()) |
+                      getRenamableRegState(SrcOp.isRenamable());
+
+  static constexpr MCRegister VolatileGRs[] = {
+      IA64::R14, IA64::R15, IA64::R16, IA64::R17, IA64::R18, IA64::R19,
+      IA64::R20, IA64::R21, IA64::R22, IA64::R23, IA64::R24, IA64::R25,
+      IA64::R26, IA64::R27, IA64::R28, IA64::R29, IA64::R30, IA64::R31,
+      IA64::R2,  IA64::R3,  IA64::R8,  IA64::R9,  IA64::R10, IA64::R11};
+
+  const MachineRegisterInfo &MRI = MBB.getParent()->getRegInfo();
+  MCRegister DeadTmp;
+  if (MRI.tracksLiveness()) {
+    LivePhysRegs LiveRegs(*TRI);
+    LiveRegs.addLiveOuts(MBB);
+    for (auto BackIt = MBB.rbegin(), BackEnd = MBB.rend(); BackIt != BackEnd;
+         ++BackIt) {
+      if (&*BackIt == &MI)
+        break;
+      LiveRegs.stepBackward(*BackIt);
+      // Account for unexpanded PSEUDO_GETREG reading a static GR by CV ID.
+      if (BackIt->getOpcode() == IA64::PSEUDO_GETREG &&
+          BackIt->getNumOperands() >= 2 && BackIt->getOperand(1).isImm()) {
+        uint64_t CVReg = static_cast<uint64_t>(BackIt->getOperand(1).getImm());
+        if (CVReg >= 1024 && CVReg <= 1151)
+          LiveRegs.addReg(IA64::R0 + static_cast<unsigned>(CVReg - 1024));
+      }
+    }
+    for (MCRegister Cand : VolatileGRs) {
+      if (LiveRegs.available(MRI, Cand)) {
+        DeadTmp = Cand;
+        break;
+      }
+    }
+  }
+
+  if (DeadTmp) {
+    BuildMI(MBB, MI, DL, TII.get(IA64::MOV_FROM_BR), DeadTmp)
+        .addReg(SrcReg, SrcState)
+        .addReg(IA64::P0)
+        .setMIFlags(MIFlags);
+    BuildMI(MBB, MI, DL, TII.get(IA64::MOV_TO_BR))
+        .addReg(DstReg, DstState)
+        .addReg(DeadTmp, RegState::Kill)
+        .addImm(0)
+        .addReg(IA64::P0)
+        .setMIFlags(MIFlags);
+    return;
+  }
+
+  // Fallback when all volatile static GRs are live or reserved (or liveness is
+  // not tracked): allocate 16 bytes below sp (r12), spill a temp GR, perform
+  // the BR -> GR -> BR transfer, reload the temp GR, and restore sp.
+  MCRegister SaveTmp = IA64::R14;
+  for (MCRegister Cand : VolatileGRs) {
+    if (!MRI.isReserved(Cand)) {
+      SaveTmp = Cand;
+      break;
+    }
+  }
+  BuildMI(MBB, MI, DL, TII.get(IA64::ADDS), IA64::R12)
+      .addImm(-16)
+      .addReg(IA64::R12)
+      .addReg(IA64::P0)
+      .setMIFlags(MIFlags);
+  BuildMI(MBB, MI, DL, TII.get(IA64::ST8))
+      .addReg(IA64::R12)
+      .addReg(SaveTmp)
+      .addReg(IA64::P0)
+      .setMIFlags(MIFlags);
+  BuildMI(MBB, MI, DL, TII.get(IA64::MOV_FROM_BR), SaveTmp)
+      .addReg(SrcReg, SrcState)
+      .addReg(IA64::P0)
+      .setMIFlags(MIFlags);
+  BuildMI(MBB, MI, DL, TII.get(IA64::MOV_TO_BR))
+      .addReg(DstReg, DstState)
+      .addReg(SaveTmp, getKillRegState(!MRI.isReserved(SaveTmp)))
+      .addImm(0)
+      .addReg(IA64::P0)
+      .setMIFlags(MIFlags);
+  BuildMI(MBB, MI, DL, TII.get(IA64::LD8), SaveTmp)
+      .addReg(IA64::R12)
+      .addReg(IA64::P0)
+      .setMIFlags(MIFlags);
+  BuildMI(MBB, MI, DL, TII.get(IA64::ADDS), IA64::R12)
+      .addImm(16)
+      .addReg(IA64::R12)
+      .addReg(IA64::P0)
+      .setMIFlags(MIFlags);
+}
+
 static bool runIA64ExpandPseudo(MachineFunction &MF) {
   const IA64Subtarget &STI = MF.getSubtarget<IA64Subtarget>();
   const TargetInstrInfo &TII = *STI.getInstrInfo();
@@ -690,6 +799,12 @@ static bool runIA64ExpandPseudo(MachineFunction &MF) {
         Changed = true;
         break;
       }
+
+      case IA64::PSEUDO_COPY_BR:
+        expandCopyBR(MBB, MI, TII, STI.getRegisterInfo());
+        MI.eraseFromParent();
+        Changed = true;
+        break;
 
       case IA64::PSEUDO_LOAD_GLOBAL_ADDR:
       case IA64::PSEUDO_LOAD_FPTR:

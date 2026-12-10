@@ -2103,6 +2103,10 @@ let hasSideEffects = 1 in {
 // eliminated by IA64RegisterInfo::eliminateFrameIndex.
 def PSEUDO_FI_ADDR : IA64Pseudo<(outs GR:$dst), (ins i64imm:$fi, i64imm:$off)>;
 
+// Post-RA branch-to-branch copy pseudo (IA-64 has no architectural
+// `mov b1 = b2`; expanded via a scratch GR in IA64ExpandPseudoPass).
+def PSEUDO_COPY_BR : IA64Pseudo<(outs BR:$dst), (ins BR:$src)>;
+
 // Architectural register read/write pseudos for llvm.ia64.getreg / setreg / bsp
 // (indexed by Microsoft CodeView CV_IA64_* register ID), expanded post-RA in
 // IA64ExpandPseudoPass so non-allocatable AR/CR/IP/PSR/PR and indirect registers
