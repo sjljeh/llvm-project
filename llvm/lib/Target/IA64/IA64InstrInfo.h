@@ -113,6 +113,31 @@ public:
   std::unique_ptr<PipelinerLoopInfo>
   analyzeLoopForPipelining(MachineBasicBlock *LoopBB) const override;
 
+  // Commutation & SSA MachineCombiner ILP hooks.
+  bool findCommutedOpIndices(const MachineInstr &MI, unsigned &SrcOpIdx1,
+                             unsigned &SrcOpIdx2) const override;
+  MachineInstr *commuteInstructionImpl(MachineInstr &MI, bool NewMI,
+                                       unsigned OpIdx1,
+                                       unsigned OpIdx2) const override;
+
+  bool useMachineCombiner() const override { return true; }
+  int getExtendResourceLenLimit() const override { return 1; }
+  bool isAssociativeAndCommutative(const MachineInstr &Inst,
+                                   bool Invert = false) const override;
+  std::optional<unsigned> getInverseOpcode(unsigned Opcode) const override;
+  CombinerObjective getCombinerObjective(unsigned Pattern) const override;
+  bool getMachineCombinerPatterns(MachineInstr &Root,
+                                  SmallVectorImpl<unsigned> &Patterns,
+                                  bool DoRegPressureReduce) const override;
+  void genAlternativeCodeSequence(
+      MachineInstr &Root, unsigned Pattern,
+      SmallVectorImpl<MachineInstr *> &InsInstrs,
+      SmallVectorImpl<MachineInstr *> &DelInstrs,
+      DenseMap<Register, unsigned> &InstIdxForVirtReg) const override;
+  void finalizeInsInstrs(
+      MachineInstr &Root, unsigned &Pattern,
+      SmallVectorImpl<MachineInstr *> &InsInstrs) const override;
+
   void insertNoop(MachineBasicBlock &MBB,
                   MachineBasicBlock::iterator MI) const override;
   MCInst getNop() const override;

@@ -394,6 +394,22 @@ static MCRegister mapInRegToOutReg(MCRegister Reg) {
   return Reg;
 }
 
+static bool isValidIA64Inc3(int64_t Inc) {
+  switch (Inc) {
+  case -16:
+  case -8:
+  case -4:
+  case -1:
+  case 1:
+  case 4:
+  case 8:
+  case 16:
+    return true;
+  default:
+    return false;
+  }
+}
+
 //===----------------------------------------------------------------------===//
 // IA64TargetLowering Constructor & Target Queries
 //===----------------------------------------------------------------------===//
@@ -429,19 +445,19 @@ IA64TargetLowering::IA64TargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::MUL, MVT::i64, Custom);
   setOperationAction(ISD::MULHS, MVT::i64, Legal);
   setOperationAction(ISD::MULHU, MVT::i64, Legal);
-  setOperationAction(ISD::SMUL_LOHI, MVT::i64, Expand);
-  setOperationAction(ISD::UMUL_LOHI, MVT::i64, Expand);
+  setOperationAction(ISD::SMUL_LOHI, MVT::i64, Legal);
+  setOperationAction(ISD::UMUL_LOHI, MVT::i64, Legal);
 
   setOperationAction(ISD::SDIV, MVT::i64, Legal);
   setOperationAction(ISD::UDIV, MVT::i64, Legal);
   setOperationAction(ISD::SREM, MVT::i64, Legal);
   setOperationAction(ISD::UREM, MVT::i64, Legal);
-  setOperationAction(ISD::SDIVREM, MVT::i64, Expand);
-  setOperationAction(ISD::UDIVREM, MVT::i64, Expand);
+  setOperationAction(ISD::SDIVREM, MVT::i64, Custom);
+  setOperationAction(ISD::UDIVREM, MVT::i64, Custom);
 
   setOperationAction(ISD::CTPOP, MVT::i64, Legal);
   setOperationAction(ISD::BSWAP, MVT::i64, Legal);
-  setOperationAction(ISD::CTLZ, MVT::i64, Custom);
+  setOperationAction(ISD::CTLZ, MVT::i64, STI.hasPoulson() ? Legal : Custom);
   setOperationAction(ISD::CTTZ, MVT::i64, Legal);
   setOperationAction(ISD::CTLZ_ZERO_POISON, MVT::i64, Legal);
   setOperationAction(ISD::CTTZ_ZERO_POISON, MVT::i64, Legal);
@@ -481,16 +497,21 @@ IA64TargetLowering::IA64TargetLowering(const TargetMachine &TM,
   // single-precision bitcasts never spill through stack memory.
   setOperationAction(ISD::BITCAST, MVT::i32, Custom);
 
-  // Predicate MVT::i1 operations: promote arithmetic/logical ops to i64.
+  // Predicate MVT::i1 operations: keep AND/OR/XOR legal in PR_NO0 so boolean
+  // logic executes in predicate registers without GR round-trips; promote
+  // other arithmetic ops to i64.
   for (unsigned Opc : {ISD::ADD, ISD::SUB, ISD::MUL, ISD::SDIV, ISD::UDIV,
-                       ISD::SREM, ISD::UREM, ISD::AND, ISD::OR, ISD::XOR,
-                       ISD::SHL, ISD::SRL, ISD::SRA, ISD::ROTL, ISD::ROTR,
-                       ISD::SELECT, ISD::CTPOP, ISD::CTLZ, ISD::CTTZ,
-                       ISD::CTLZ_ZERO_POISON, ISD::CTTZ_ZERO_POISON,
-                       ISD::ABS, ISD::SMIN, ISD::SMAX, ISD::UMIN, ISD::UMAX}) {
+                       ISD::SREM, ISD::UREM, ISD::SHL, ISD::SRL, ISD::SRA,
+                       ISD::ROTL, ISD::ROTR, ISD::SELECT, ISD::CTPOP,
+                       ISD::CTLZ, ISD::CTTZ, ISD::CTLZ_ZERO_POISON,
+                       ISD::CTTZ_ZERO_POISON, ISD::ABS, ISD::SMIN, ISD::SMAX,
+                       ISD::UMIN, ISD::UMAX}) {
     setOperationAction(Opc, MVT::i1, Promote);
     AddPromotedToType(Opc, MVT::i1, MVT::i64);
   }
+  setOperationAction(ISD::AND, MVT::i1, Legal);
+  setOperationAction(ISD::OR, MVT::i1, Legal);
+  setOperationAction(ISD::XOR, MVT::i1, Legal);
   for (unsigned Opc : {ISD::MULHS, ISD::MULHU, ISD::SMUL_LOHI, ISD::UMUL_LOHI,
                        ISD::SDIVREM, ISD::UDIVREM, ISD::FSHL, ISD::FSHR,
                        ISD::ADDC, ISD::ADDE, ISD::SUBC, ISD::SUBE,
@@ -554,10 +575,10 @@ IA64TargetLowering::IA64TargetLowering(const TargetMachine &TM,
     setOperationAction(ISD::FEXP2, FVT, Expand);
     setOperationAction(ISD::FEXP10, FVT, Expand);
     setOperationAction(ISD::FCBRT, FVT, Expand);
-    setOperationAction(ISD::FMINNUM, FVT, Expand);
-    setOperationAction(ISD::FMAXNUM, FVT, Expand);
-    setOperationAction(ISD::FMINIMUM, FVT, Expand);
-    setOperationAction(ISD::FMAXIMUM, FVT, Expand);
+    setOperationAction(ISD::FMINNUM, FVT, Custom);
+    setOperationAction(ISD::FMAXNUM, FVT, Custom);
+    setOperationAction(ISD::FMINIMUM, FVT, Custom);
+    setOperationAction(ISD::FMAXIMUM, FVT, Custom);
     setOperationAction(ISD::FTRUNC, FVT, Expand);
     setOperationAction(ISD::FCEIL, FVT, Expand);
     setOperationAction(ISD::FFLOOR, FVT, Expand);
@@ -613,19 +634,37 @@ IA64TargetLowering::IA64TargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::TRAP, MVT::Other, Legal);
   setOperationAction(ISD::DEBUGTRAP, MVT::Other, Legal);
 
-  // Atomic operations: mf, ld/st, xchg, cmpxchg are selected directly; all
-  // non-xchg atomicrmw ops expand to cmpxchg loops in AtomicExpandPass.
+  // Post-increment loads (M2 reg stride, M3 simm9; M7/M8 FP) and stores
+  // (M5/M10 simm9 stride).
+  for (MVT VT : {MVT::i8, MVT::i16, MVT::i32, MVT::i64, MVT::f32, MVT::f64}) {
+    setIndexedLoadAction(ISD::POST_INC, VT, Legal);
+    setIndexedStoreAction(ISD::POST_INC, VT, Legal);
+  }
+  if (STI.isTargetELF()) {
+    setIndexedLoadAction(ISD::POST_INC, MVT::f80, Legal);
+    setIndexedStoreAction(ISD::POST_INC, MVT::f80, Legal);
+  }
+
+  setTargetDAGCombine(ISD::SELECT);
+
+  // Atomic operations: mf, ld/st, xchg, cmpxchg, and inc3 fetchadd4/8 are
+  // selected directly; all other atomicrmw ops expand to cmpxchg loops in
+  // AtomicExpandPass.
   setOperationAction(ISD::ATOMIC_FENCE, MVT::Other, Legal);
   setOperationAction(ISD::ATOMIC_LOAD, MVT::i64, Legal);
   setOperationAction(ISD::ATOMIC_STORE, MVT::i64, Legal);
   setOperationAction(ISD::ATOMIC_SWAP, MVT::i64, Legal);
   setOperationAction(ISD::ATOMIC_CMP_SWAP, MVT::i64, Legal);
   setOperationAction(ISD::ATOMIC_CMP_SWAP_WITH_SUCCESS, MVT::i64, Expand);
+  setOperationAction(ISD::ATOMIC_LOAD_ADD, MVT::i64, Legal);
+  setOperationAction(ISD::ATOMIC_LOAD_SUB, MVT::i64, Legal);
   setOperationAction(ISD::INTRINSIC_WO_CHAIN, MVT::Other, Custom);
   setOperationAction(ISD::INTRINSIC_W_CHAIN, MVT::i32, Custom);
-  for (MVT VT : {MVT::i8, MVT::i16, MVT::i32, MVT::i64}) {
+  for (MVT VT : {MVT::i8, MVT::i16}) {
     setOperationAction(ISD::ATOMIC_LOAD_ADD, VT, Expand);
     setOperationAction(ISD::ATOMIC_LOAD_SUB, VT, Expand);
+  }
+  for (MVT VT : {MVT::i8, MVT::i16, MVT::i32, MVT::i64}) {
     setOperationAction(ISD::ATOMIC_LOAD_AND, VT, Expand);
     setOperationAction(ISD::ATOMIC_LOAD_OR, VT, Expand);
     setOperationAction(ISD::ATOMIC_LOAD_XOR, VT, Expand);
@@ -719,6 +758,14 @@ const char *IA64TargetLowering::getTargetNodeName(unsigned Opcode) const {
     return "IA64ISD::ST8_SPILL";
   case IA64ISD::SHRP:
     return "IA64ISD::SHRP";
+  case IA64ISD::FMIN:
+    return "IA64ISD::FMIN";
+  case IA64ISD::FMAX:
+    return "IA64ISD::FMAX";
+  case IA64ISD::FAMIN:
+    return "IA64ISD::FAMIN";
+  case IA64ISD::FAMAX:
+    return "IA64ISD::FAMAX";
   }
   return nullptr;
 }
@@ -749,6 +796,109 @@ bool IA64TargetLowering::isLegalAddressingMode(const DataLayout &DL,
   if (AM.Scale != 0 && !(AM.Scale == 1 && !AM.HasBaseReg))
     return false;
   return true;
+}
+
+bool IA64TargetLowering::getPostIndexedAddressParts(
+    SDNode *N, SDNode *Op, SDValue &Base, SDValue &Offset,
+    ISD::MemIndexedMode &AM, SelectionDAG &DAG) const {
+  bool IsLoad = false;
+  SDValue Ptr;
+  EVT MemVT;
+  if (auto *LD = dyn_cast<LoadSDNode>(N)) {
+    if (LD->isVolatile() || LD->isAtomic())
+      return false;
+    EVT ValVT = LD->getValueType(0);
+    MemVT = LD->getMemoryVT();
+    if (!isTypeLegal(ValVT))
+      return false;
+    if (ValVT == MVT::i64) {
+      if (MemVT != MVT::i8 && MemVT != MVT::i16 && MemVT != MVT::i32 &&
+          MemVT != MVT::i64)
+        return false;
+    } else if (ValVT.isFloatingPoint()) {
+      if (MemVT != MVT::f32 && MemVT != MVT::f64 &&
+          !(Subtarget.isTargetELF() && MemVT == MVT::f80))
+        return false;
+    } else {
+      return false;
+    }
+    IsLoad = true;
+    Ptr = LD->getBasePtr();
+  } else if (auto *ST = dyn_cast<StoreSDNode>(N)) {
+    if (ST->isVolatile() || ST->isAtomic())
+      return false;
+    EVT ValVT = ST->getValue().getValueType();
+    MemVT = ST->getMemoryVT();
+    if (!isTypeLegal(ValVT))
+      return false;
+    if (ValVT == MVT::i64) {
+      if (MemVT != MVT::i8 && MemVT != MVT::i16 && MemVT != MVT::i32 &&
+          MemVT != MVT::i64)
+        return false;
+    } else if (ValVT.isFloatingPoint()) {
+      if (ST->isTruncatingStore())
+        return false;
+      if (MemVT != MVT::f32 && MemVT != MVT::f64 &&
+          !(Subtarget.isTargetELF() && MemVT == MVT::f80))
+        return false;
+    } else {
+      return false;
+    }
+    Ptr = ST->getBasePtr();
+  } else {
+    return false;
+  }
+
+  unsigned Opc = Op->getOpcode();
+  if (Opc == ISD::ADD) {
+    SDValue Op0 = Op->getOperand(0);
+    SDValue Op1 = Op->getOperand(1);
+    SDValue Stride;
+    if (Op0 == Ptr)
+      Stride = Op1;
+    else if (Op1 == Ptr)
+      Stride = Op0;
+    else
+      return false;
+
+    if (auto *CN = dyn_cast<ConstantSDNode>(Stride)) {
+      int64_t Imm = CN->getSExtValue();
+      if (!isInt<9>(Imm) || Imm == 0)
+        return false;
+      Base = Ptr;
+      Offset = Stride;
+      AM = ISD::POST_INC;
+      return true;
+    }
+    // IA-64 loads support register post-increment (Formats M2 / M7); stores
+    // only support signed 9-bit immediate post-increment (Formats M5 / M10).
+    if (!IsLoad || Stride.getValueType() != MVT::i64)
+      return false;
+    Base = Ptr;
+    Offset = Stride;
+    AM = ISD::POST_INC;
+    return true;
+  }
+
+  if (Opc == ISD::SUB) {
+    if (Op->getOperand(0) != Ptr)
+      return false;
+    auto *CN = dyn_cast<ConstantSDNode>(Op->getOperand(1));
+    if (!CN)
+      return false;
+    int64_t Val = CN->getSExtValue();
+    if (Val == std::numeric_limits<int64_t>::min())
+      return false;
+    int64_t NegImm = -Val;
+    if (!isInt<9>(NegImm) || NegImm == 0)
+      return false;
+    Base = Ptr;
+    Offset = DAG.getConstant(static_cast<uint64_t>(NegImm), SDLoc(Op), MVT::i64);
+    AM = ISD::POST_INC;
+    return true;
+  }
+
+  return false;
 }
 
 bool IA64TargetLowering::isOffsetFoldingLegal(
@@ -808,10 +958,24 @@ IA64TargetLowering::getFPImmAction(const APFloat &Imm, EVT VT,
 
 TargetLowering::AtomicExpansionKind
 IA64TargetLowering::shouldExpandAtomicRMWInIR(const AtomicRMWInst *RMW) const {
-  if (RMW->getOperation() == AtomicRMWInst::Xchg) {
-    unsigned Bits = RMW->getType()->getPrimitiveSizeInBits();
+  auto Op = RMW->getOperation();
+  unsigned Bits = RMW->getType()->getPrimitiveSizeInBits();
+  if (Op == AtomicRMWInst::Xchg) {
     if (Bits == 8 || Bits == 16 || Bits == 32 || Bits == 64)
       return AtomicExpansionKind::None;
+  }
+  if ((Op == AtomicRMWInst::Add || Op == AtomicRMWInst::Sub) &&
+      (Bits == 32 || Bits == 64)) {
+    if (const auto *CI = dyn_cast<ConstantInt>(RMW->getValOperand())) {
+      if (CI->getValue().getSignificantBits() <= 64) {
+        int64_t Val = CI->getSExtValue();
+        if (Val != std::numeric_limits<int64_t>::min()) {
+          int64_t Inc = (Op == AtomicRMWInst::Sub) ? -Val : Val;
+          if (isValidIA64Inc3(Inc))
+            return AtomicExpansionKind::None;
+        }
+      }
+    }
   }
   return AtomicExpansionKind::CmpXChg;
 }
@@ -1352,13 +1516,36 @@ SDValue IA64TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
   CallingConv::ID CallConv = CLI.CallConv;
   bool IsVarArg = CLI.IsVarArg;
 
-  // Disable sibling tail-call optimization in Phase 3 so GP save/restore and
-  // RSE frame boundaries remain strictly verified.
-  CLI.IsTailCall = false;
-
   MachineFunction &MF = DAG.getMachineFunction();
   IA64MachineFunctionInfo *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>();
   const DataLayout &DLay = DAG.getDataLayout();
+
+  // Check conservative sibling tail-call eligibility: direct dso_local callee
+  // sharing GP, compatible C/Fast CC, no varargs/byval/sret/WinEH/vframe, and
+  // not -O0 or Large code model.
+  bool IsTailCall = CLI.IsTailCall;
+  if (IsTailCall) {
+    const Function &CallerF = MF.getFunction();
+    auto *G = dyn_cast<GlobalAddressSDNode>(Callee);
+    bool SafeCallee =
+        G && G->getOffset() == 0 && G->getGlobal()->isDSOLocal() &&
+        !(Subtarget.isTargetCOFF() &&
+          G->getGlobal()->hasDLLImportStorageClass());
+    bool CompatibleCC =
+        (CallConv == CallerF.getCallingConv()) &&
+        (CallConv == CallingConv::C || CallConv == CallingConv::Fast);
+    bool HasSpecialArg = llvm::any_of(Outs, [](const ISD::OutputArg &Out) {
+      return Out.Flags.isByVal() || Out.Flags.isSRet() ||
+             Out.Flags.isInAlloca();
+    });
+    if (getTargetMachine().getOptLevel() == CodeGenOptLevel::None ||
+        getTargetMachine().getCodeModel() == CodeModel::Large ||
+        !SafeCallee || !CompatibleCC || IsVarArg || CallerF.isVarArg() ||
+        HasSpecialArg || MF.hasEHFunclets() || CallerF.hasPersonalityFn() ||
+        MF.getFrameInfo().hasVarSizedObjects() ||
+        IA64MFI->getSRetReturnReg().isValid())
+      IsTailCall = false;
+  }
 
   SmallVector<CCValAssign, 16> ArgLocs;
   IA64CCState CCInfo(CallConv, IsVarArg, MF, ArgLocs, *DAG.getContext());
@@ -1371,17 +1558,34 @@ SDValue IA64TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
       report_fatal_error("Unhandled IA-64 call argument");
   }
 
-  // Record outgoing call presence and max OUT0..OUT7 slots for RSE alloc.
   unsigned NumOutSlots = CCInfo.getFirstUnallocated(IA64IntArgRegs);
-  IA64MFI->setHasCalls(true);
-  IA64MFI->setNumOuts(std::max(IA64MFI->getNumOuts(), NumOutSlots));
+  if (IsTailCall) {
+    // Require all tail-call arguments to fit in registers within the caller's
+    // incoming RSE parameter window so r32..r{32+k-1} are guaranteed allocated
+    // even in a leaf caller without `alloc` and never collide with RSE save
+    // locals.
+    bool HasF80GRPair = false;
+    for (const CCValAssign &VA : ArgLocs)
+      if (CCInfo.findF80GRPairInfo(VA.getValNo()))
+        HasF80GRPair = true;
+    if (CCInfo.getStackSize() != 0 || HasF80GRPair ||
+        NumOutSlots > IA64MFI->getNumIns())
+      IsTailCall = false;
+  }
+  CLI.IsTailCall = IsTailCall;
 
-  // Every IA-64 call requires at least the 16-byte caller scratch area
-  // [sp+0..sp+15] plus any overflow stack arguments starting at [sp+16].
-  unsigned NumBytes =
-      static_cast<unsigned>(alignTo(16 + CCInfo.getStackSize(), 16));
+  // Record outgoing call presence and max OUT0..OUT7 slots for RSE alloc
+  // (sibling tail calls branch directly without rotating RSE or clobbering b0).
+  unsigned NumBytes = 0;
+  if (!IsTailCall) {
+    IA64MFI->setHasCalls(true);
+    IA64MFI->setNumOuts(std::max(IA64MFI->getNumOuts(), NumOutSlots));
 
-  Chain = DAG.getCALLSEQ_START(Chain, NumBytes, 0, DL);
+    // Every IA-64 call requires at least the 16-byte caller scratch area
+    // [sp+0..sp+15] plus any overflow stack arguments starting at [sp+16].
+    NumBytes = static_cast<unsigned>(alignTo(16 + CCInfo.getStackSize(), 16));
+    Chain = DAG.getCALLSEQ_START(Chain, NumBytes, 0, DL);
+  }
 
   SmallVector<std::pair<MCRegister, SDValue>, 16> RegsToPass;
   SmallVector<SDValue, 8> MemOpChains;
@@ -1527,7 +1731,11 @@ SDValue IA64TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
     }
 
     if (VA.isRegLoc()) {
-      MCRegister TargetReg = mapInRegToOutReg(VA.getLocReg());
+      // Sibling tail calls branch without rotating the RSE frame, so integer
+      // arguments go directly into the incoming parameter window R32..R39.
+      MCRegister TargetReg =
+          IsTailCall ? MCRegister(VA.getLocReg())
+                     : mapInRegToOutReg(VA.getLocReg());
       if (CCInfo.isUpperHalfF32(VA.getValNo())) {
         Arg = DAG.getNode(ISD::SHL, DL, MVT::i64, Arg,
                           DAG.getConstant(32, DL, MVT::i64));
@@ -1593,6 +1801,16 @@ SDValue IA64TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
   SmallVector<SDValue, 16> Ops;
   Ops.push_back(Chain);
   Ops.push_back(Callee);
+
+  if (IsTailCall) {
+    MF.getFrameInfo().setHasTailCall();
+    for (const auto &[Reg, Val] : RegsToPass)
+      Ops.push_back(DAG.getRegister(Reg, Val.getValueType()));
+    if (InGlue)
+      Ops.push_back(InGlue);
+    (void)DLay;
+    return DAG.getNode(IA64ISD::TAIL_CALL, DL, MVT::Other, Ops);
+  }
 
   // Attach call-preserved register mask so RAGreedy preserves stacked locals
   // R32..R112 across calls without spilling.
@@ -1687,6 +1905,117 @@ SDValue IA64TargetLowering::LowerReturn(
 // Custom Operation Lowering
 //===----------------------------------------------------------------------===//
 
+static SDValue synthesizeOddMul(SDValue X, uint64_t Odd, unsigned Budget,
+                                const SDLoc &DL, SelectionDAG &DAG) {
+  auto shl = [&](SDValue V, unsigned Sh) {
+    return DAG.getNode(ISD::SHL, DL, MVT::i64, V,
+                       DAG.getConstant(Sh, DL, MVT::i64));
+  };
+  auto shladd = [&](SDValue V, unsigned Sh, SDValue Add) {
+    return DAG.getNode(ISD::ADD, DL, MVT::i64, shl(V, Sh), Add);
+  };
+
+  if (Odd == 1)
+    return X;
+  if (Budget == 0)
+    return SDValue();
+
+  // 1-op single shladd primitives: {3, 5, 9, 17}.
+  switch (Odd) {
+  case 3:
+    return shladd(X, 1, X);
+  case 5:
+    return shladd(X, 2, X);
+  case 9:
+    return shladd(X, 3, X);
+  case 17:
+    return shladd(X, 4, X);
+  default:
+    break;
+  }
+
+  if (Budget < 2)
+    return SDValue();
+
+  // 2-op 2^k + 1 or 2^k - 1 (covers 7, 15, 31, 33, 63, 65, 127, 255, ...).
+  if (isPowerOf2_64(Odd - 1)) {
+    unsigned K = llvm::Log2_64(Odd - 1);
+    return DAG.getNode(ISD::ADD, DL, MVT::i64, shl(X, K), X);
+  }
+  if (Odd < std::numeric_limits<uint64_t>::max() && isPowerOf2_64(Odd + 1)) {
+    unsigned K = llvm::Log2_64(Odd + 1);
+    return DAG.getNode(ISD::SUB, DL, MVT::i64, shl(X, K), X);
+  }
+
+  // Factor through 1-op shladd factors {3, 5, 9, 17}: e.g., 15=3*5, 25=5*5,
+  // 27=3*9, 45=5*9, 51=3*17, 75=3*5*5, 125=5*5*5, 21=3*7, 35=5*7, 63=9*7.
+  for (uint64_t F : {17ULL, 9ULL, 5ULL, 3ULL}) {
+    if (Odd % F == 0) {
+      if (SDValue Sub =
+              synthesizeOddMul(X, Odd / F, Budget - 1, DL, DAG)) {
+        unsigned Sh = llvm::Log2_64(F - 1);
+        return shladd(Sub, Sh, Sub);
+      }
+    }
+  }
+
+  // (Sub << k) + 1 for k in 1..4 via shladd(Sub, k, X): e.g., 11, 13, 19, 21,
+  // 37, 41, 49, 69, 73, ...
+  for (unsigned K = 4; K >= 1; --K) {
+    uint64_t Rem = Odd - 1;
+    if ((Rem & ((1ULL << K) - 1)) == 0) {
+      uint64_t Q = Rem >> K;
+      if ((Q & 1ULL) != 0) {
+        if (SDValue Sub = synthesizeOddMul(X, Q, Budget - 1, DL, DAG))
+          return shladd(Sub, K, X);
+      }
+    }
+  }
+
+  // (1 << k) + Sub for k in 1..4 via shladd(X, k, Sub).
+  for (unsigned K = 4; K >= 1; --K) {
+    uint64_t P = 1ULL << K;
+    if (Odd > P) {
+      uint64_t Rem = Odd - P;
+      if ((Rem & 1ULL) != 0) {
+        if (SDValue Sub = synthesizeOddMul(X, Rem, Budget - 1, DL, DAG))
+          return shladd(X, K, Sub);
+      }
+    }
+  }
+
+  // 3-op 2^k - F where F in {3, 5, 9, 17}: e.g., 29=32-3, 59=64-5, 119=128-9.
+  if (Budget >= 3) {
+    for (uint64_t F : {3ULL, 5ULL, 9ULL, 17ULL}) {
+      if (Odd <= std::numeric_limits<uint64_t>::max() - F &&
+          isPowerOf2_64(Odd + F)) {
+        unsigned K = llvm::Log2_64(Odd + F);
+        unsigned Sh = llvm::Log2_64(F - 1);
+        return DAG.getNode(ISD::SUB, DL, MVT::i64, shl(X, K),
+                           shladd(X, Sh, X));
+      }
+    }
+    // 3-op (2^k ± 2^m) ± 1 when Odd ± 1 has exactly 2 set bits.
+    for (int Sign : {1, -1}) {
+      uint64_t Adj = (Sign == 1) ? (Odd - 1) : (Odd + 1);
+      if (Sign == -1 && Odd == std::numeric_limits<uint64_t>::max())
+        continue;
+      if (llvm::popcount(Adj) == 2) {
+        unsigned Lo = llvm::countr_zero(Adj);
+        unsigned Hi = llvm::Log2_64(Adj);
+        SDValue Sum = (Hi - Lo <= 4)
+                          ? shl(shladd(X, Hi - Lo, X), Lo)
+                          : DAG.getNode(ISD::ADD, DL, MVT::i64, shl(X, Hi),
+                                        shl(X, Lo));
+        return DAG.getNode(Sign == 1 ? ISD::ADD : ISD::SUB, DL, MVT::i64, Sum,
+                           X);
+      }
+    }
+  }
+
+  return SDValue();
+}
+
 static SDValue lowerMulConstant(SDValue Op, SelectionDAG &DAG) {
   auto *CN = dyn_cast<ConstantSDNode>(Op.getOperand(1));
   if (!CN)
@@ -1708,67 +2037,18 @@ static SDValue lowerMulConstant(SDValue Op, SelectionDAG &DAG) {
   uint64_t AbsC = Neg ? (0ULL - static_cast<uint64_t>(C))
                       : static_cast<uint64_t>(C);
 
-  auto shladd = [&](SDValue V, unsigned Sh, SDValue Add) {
-    SDValue Shifted = DAG.getNode(ISD::SHL, DL, MVT::i64, V,
-                                  DAG.getConstant(Sh, DL, MVT::i64));
-    return DAG.getNode(ISD::ADD, DL, MVT::i64, Shifted, Add);
-  };
-  auto shl = [&](SDValue V, unsigned Sh) {
-    return DAG.getNode(ISD::SHL, DL, MVT::i64, V,
-                       DAG.getConstant(Sh, DL, MVT::i64));
-  };
+  unsigned Shift = llvm::countr_zero(AbsC);
+  uint64_t Odd = AbsC >> Shift;
 
-  // Strength-reduce small constants into 1-2 cycle shladd/add/sub sequences
-  // instead of a ~15-cycle setf.sig + xma.l + getf.sig round-trip.
-  SDValue Res;
-  switch (AbsC) {
-  case 3:
-    Res = shladd(X, 1, X);
-    break;
-  case 5:
-    Res = shladd(X, 2, X);
-    break;
-  case 6:
-    Res = shl(shladd(X, 1, X), 1);
-    break;
-  case 7:
-    Res = DAG.getNode(ISD::SUB, DL, MVT::i64, shl(X, 3), X);
-    break;
-  case 9:
-    Res = shladd(X, 3, X);
-    break;
-  case 10:
-    Res = shl(shladd(X, 2, X), 1);
-    break;
-  case 12:
-    Res = shl(shladd(X, 1, X), 2);
-    break;
-  case 15: {
-    SDValue T3 = shladd(X, 1, X);
-    Res = shladd(T3, 2, T3);
-    break;
-  }
-  case 17:
-    Res = shladd(X, 4, X);
-    break;
-  case 18:
-    Res = shl(shladd(X, 3, X), 1);
-    break;
-  case 20:
-    Res = shl(shladd(X, 2, X), 2);
-    break;
-  case 24:
-    Res = shl(shladd(X, 1, X), 3);
-    break;
-  case 25: {
-    SDValue T5 = shladd(X, 2, X);
-    Res = shladd(T5, 2, T5);
-    break;
-  }
-  default:
+  // Strength-reduce constants into 1-3 cycle shladd/add/sub/shl DAGs instead
+  // of a ~15-23 cycle setf.sig + xma.l + getf.sig FP round-trip.
+  SDValue Res = synthesizeOddMul(X, Odd, /*Budget=*/3, DL, DAG);
+  if (!Res)
     return SDValue();
-  }
 
+  if (Shift > 0)
+    Res = DAG.getNode(ISD::SHL, DL, MVT::i64, Res,
+                      DAG.getConstant(Shift, DL, MVT::i64));
   if (Neg)
     Res = DAG.getNode(ISD::SUB, DL, MVT::i64, DAG.getConstant(0, DL, MVT::i64),
                       Res);
@@ -1997,8 +2277,15 @@ static SDValue buildComparePred(SelectionDAG &DAG, const SDLoc &DL,
         DAG.getTargetConstant(static_cast<uint64_t>(CC), DL, MVT::i64));
   }
 
-  // Promote i1 comparison operands to i64 so IA64ISD::CMP always operates on GR.
+  // Keep i1 equality/inequality in predicate registers without GR round-trips.
   if (OpVT == MVT::i1) {
+    if (CC == ISD::SETNE)
+      return DAG.getNode(ISD::XOR, DL, MVT::i1, LHS, RHS);
+    if (CC == ISD::SETEQ) {
+      SDValue Diff = DAG.getNode(ISD::XOR, DL, MVT::i1, LHS, RHS);
+      return DAG.getNode(ISD::XOR, DL, MVT::i1, Diff,
+                         DAG.getConstant(1, DL, MVT::i1));
+    }
     unsigned ExtOpc = ISD::isSignedIntSetCC(CC) ? ISD::SIGN_EXTEND
                                                 : ISD::ZERO_EXTEND;
     LHS = DAG.getNode(ExtOpc, DL, MVT::i64, LHS);
@@ -2030,6 +2317,44 @@ SDValue IA64TargetLowering::lowerBR_CC(SDValue Op, SelectionDAG &DAG) const {
   return DAG.getNode(IA64ISD::BR_COND, DL, MVT::Other, Chain, Pred, Dest);
 }
 
+/// Match exact hardware IA-64 F8 fmin/fmax/famin/famax semantics from a
+/// floating-point compare-and-select. Per Intel SDM Vol. 3, `fmin f1 = f2, f3`
+/// returns `f2` iff `f2 < f3` (strictly ordered), and returns `f3` otherwise
+/// (including NaN or equal +-0.0), which is bit-for-bit identical to
+/// `f2 < f3 ? f2 : f3`.
+static SDValue matchFPMinMaxSelect(SelectionDAG &DAG, const SDLoc &DL, EVT VT,
+                                   SDValue LHS, SDValue RHS, ISD::CondCode CC,
+                                   SDValue TrueV, SDValue FalseV) {
+  if (!VT.isFloatingPoint() || LHS.getValueType() != VT ||
+      RHS.getValueType() != VT)
+    return SDValue();
+
+  auto isFabsOf = [](SDValue MaybeAbs, SDValue Inner) {
+    return MaybeAbs.getOpcode() == ISD::FABS && MaybeAbs.getOperand(0) == Inner;
+  };
+
+  if (CC == ISD::SETOLT || CC == ISD::SETLT) {
+    if (TrueV == LHS && FalseV == RHS)
+      return DAG.getNode(IA64ISD::FMIN, DL, VT, LHS, RHS);
+    if (TrueV == RHS && FalseV == LHS)
+      return DAG.getNode(IA64ISD::FMAX, DL, VT, RHS, LHS);
+    if (isFabsOf(LHS, TrueV) && isFabsOf(RHS, FalseV))
+      return DAG.getNode(IA64ISD::FAMIN, DL, VT, TrueV, FalseV);
+    if (isFabsOf(LHS, FalseV) && isFabsOf(RHS, TrueV))
+      return DAG.getNode(IA64ISD::FAMAX, DL, VT, TrueV, FalseV);
+  } else if (CC == ISD::SETOGT || CC == ISD::SETGT) {
+    if (TrueV == LHS && FalseV == RHS)
+      return DAG.getNode(IA64ISD::FMAX, DL, VT, LHS, RHS);
+    if (TrueV == RHS && FalseV == LHS)
+      return DAG.getNode(IA64ISD::FMIN, DL, VT, RHS, LHS);
+    if (isFabsOf(LHS, TrueV) && isFabsOf(RHS, FalseV))
+      return DAG.getNode(IA64ISD::FAMAX, DL, VT, TrueV, FalseV);
+    if (isFabsOf(LHS, FalseV) && isFabsOf(RHS, TrueV))
+      return DAG.getNode(IA64ISD::FAMIN, DL, VT, TrueV, FalseV);
+  }
+  return SDValue();
+}
+
 SDValue IA64TargetLowering::lowerSELECT_CC(SDValue Op,
                                            SelectionDAG &DAG) const {
   SDLoc DL(Op);
@@ -2038,6 +2363,10 @@ SDValue IA64TargetLowering::lowerSELECT_CC(SDValue Op,
   SDValue TrueV = Op.getOperand(2);
   SDValue FalseV = Op.getOperand(3);
   ISD::CondCode CC = cast<CondCodeSDNode>(Op.getOperand(4))->get();
+
+  if (SDValue MinMax = matchFPMinMaxSelect(DAG, DL, Op.getValueType(), LHS, RHS,
+                                           CC, TrueV, FalseV))
+    return MinMax;
 
   SDValue Pred = buildComparePred(DAG, DL, LHS, RHS, CC);
   return DAG.getNode(ISD::SELECT, DL, Op.getValueType(), Pred, TrueV, FalseV);
@@ -2141,6 +2470,38 @@ SDValue IA64TargetLowering::LowerOperation(SDValue Op,
     if (SDValue Res = lowerMulConstant(Op, DAG))
       return Res;
     return Op;
+  }
+  case ISD::SDIVREM:
+  case ISD::UDIVREM: {
+    bool IsSigned = (Op.getOpcode() == ISD::SDIVREM);
+    SDValue LHS = Op.getOperand(0);
+    SDValue RHS = Op.getOperand(1);
+    SDValue Quot = DAG.getNode(IsSigned ? ISD::SDIV : ISD::UDIV, DL, MVT::i64,
+                               LHS, RHS);
+    SDValue Prod = DAG.getNode(ISD::MUL, DL, MVT::i64, Quot, RHS);
+    SDValue Rem = DAG.getNode(ISD::SUB, DL, MVT::i64, LHS, Prod);
+    return DAG.getMergeValues({Quot, Rem}, DL);
+  }
+  case ISD::FMINNUM:
+  case ISD::FMAXNUM: {
+    // IA-64 fmin/fmax return f3 if either operand is NaN, so only lower
+    // FMINNUM/FMAXNUM directly when nnan is guaranteed; otherwise expand.
+    if (!Op->getFlags().hasNoNaNs())
+      return SDValue();
+    unsigned Opc =
+        (Op.getOpcode() == ISD::FMINNUM) ? IA64ISD::FMIN : IA64ISD::FMAX;
+    return DAG.getNode(Opc, DL, Op.getValueType(), Op.getOperand(0),
+                       Op.getOperand(1));
+  }
+  case ISD::FMINIMUM:
+  case ISD::FMAXIMUM: {
+    // FMINIMUM/FMAXIMUM also require signed-zero ordering unless nsz is set.
+    if (!Op->getFlags().hasNoNaNs() || !Op->getFlags().hasNoSignedZeros())
+      return SDValue();
+    unsigned Opc =
+        (Op.getOpcode() == ISD::FMINIMUM) ? IA64ISD::FMIN : IA64ISD::FMAX;
+    return DAG.getNode(Opc, DL, Op.getValueType(), Op.getOperand(0),
+                       Op.getOperand(1));
   }
   case ISD::ROTL:
   case ISD::ROTR: {
@@ -2329,6 +2690,18 @@ SDValue IA64TargetLowering::LowerOperation(SDValue Op,
 
 SDValue IA64TargetLowering::PerformDAGCombine(SDNode *N,
                                               DAGCombinerInfo &DCI) const {
+  SelectionDAG &DAG = DCI.DAG;
+  if (N->getOpcode() == ISD::SELECT) {
+    SDValue Cond = N->getOperand(0);
+    if (Cond.getOpcode() == IA64ISD::FCMP) {
+      auto CC = static_cast<ISD::CondCode>(
+          cast<ConstantSDNode>(Cond.getOperand(2))->getZExtValue());
+      if (SDValue MinMax = matchFPMinMaxSelect(
+              DAG, SDLoc(N), N->getValueType(0), Cond.getOperand(0),
+              Cond.getOperand(1), CC, N->getOperand(1), N->getOperand(2)))
+        return MinMax;
+    }
+  }
   return SDValue();
 }
 

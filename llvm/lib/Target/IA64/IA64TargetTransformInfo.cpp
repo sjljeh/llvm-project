@@ -1,0 +1,282 @@
+//===-- IA64TargetTransformInfo.cpp - IA-64 Specific TTI ------------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// Implements Intel Itanium (IA-64) TargetTransformInfo cost model and loop
+// optimization preferences.
+//
+//===----------------------------------------------------------------------===//
+
+#include "IA64TargetTransformInfo.h"
+#include "llvm/Analysis/LoopInfo.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/InstrTypes.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
+#include "llvm/Support/Casting.h"
+#include "llvm/Support/MathExtras.h"
+#include <tuple>
+
+#define DEBUG_TYPE "ia64tti"
+
+using namespace llvm;
+
+bool IA64TTIImpl::isLSRCostLess(const TTI::LSRCost &C1,
+                                const TTI::LSRCost &C2) const {
+  // IA-64 memory instructions only support register-indirect [r3] with free
+  // post-increment (no base+disp or base+scale*idx). Fold ScaleCost into
+  // effective per-iteration instruction count and prioritize Insns over
+  // NumRegs so each streaming access receives its own post-increment base
+  // register across IA-64's 128 GRs.
+  unsigned EffInsns1 = C1.Insns + C1.ScaleCost;
+  unsigned EffInsns2 = C2.Insns + C2.ScaleCost;
+
+  return std::tie(EffInsns1, C1.NumIVMuls, C1.AddRecCost, C1.NumBaseAdds,
+                  C1.ImmCost, C1.SetupCost, C1.NumRegs) <
+         std::tie(EffInsns2, C2.NumIVMuls, C2.AddRecCost, C2.NumBaseAdds,
+                  C2.ImmCost, C2.SetupCost, C2.NumRegs);
+}
+
+void IA64TTIImpl::getUnrollingPreferences(
+    Loop *L, ScalarEvolution &SE, TTI::UnrollingPreferences &UP,
+    OptimizationRemarkEmitter *ORE) const {
+  BaseT::getUnrollingPreferences(L, SE, UP, ORE);
+
+  if (OptLevel == CodeGenOptLevel::None)
+    return;
+
+  const Function *F = L->getHeader()->getParent();
+  if (F->hasOptSize() || F->hasMinSize())
+    return;
+
+  bool HasCall = false;
+  bool HasFP = false;
+  unsigned InstCount = 0;
+  for (const BasicBlock *BB : L->blocks()) {
+    for (const Instruction &I : *BB) {
+      if (I.isLifetimeStartOrEnd())
+        continue;
+      ++InstCount;
+      if (const auto *CB = dyn_cast<CallBase>(&I)) {
+        if (!isa<IntrinsicInst>(CB))
+          HasCall = true;
+      } else if (I.getType()->isFloatingPointTy()) {
+        HasFP = true;
+      }
+    }
+  }
+
+  // In-order 6/12-wide EPIC cores rely on unrolling + multi-accumulator
+  // reduction splitting to hide 4/6-cycle FMAC recurrences and fill 2-4
+  // bundles per cycle, while capping unroll counts conservatively so stacked
+  // GR usage stays within the RSE sweet spot.
+  UP.Partial = true;
+  UP.UnrollRemainder = true;
+  UP.UnrollAndJam = true;
+  UP.UnrollAndJamInnerLoopThreshold = 60;
+  UP.AddAdditionalAccumulators = true;
+  UP.BEInsns = 2;
+
+  if (HasCall) {
+    UP.Runtime = false;
+    UP.PartialThreshold = 60;
+    UP.MaxCount = 2;
+    return;
+  }
+
+  UP.Runtime = true;
+  UP.DefaultUnrollRuntimeCount = 4;
+  UP.PartialThreshold = ST->isPoulson() ? 160 : 120;
+  if (L->isInnermost() && L->getNumBlocks() == 1 && InstCount <= 20)
+    UP.MaxCount = HasFP ? 4 : 8;
+  else
+    UP.MaxCount = 4;
+}
+
+InstructionCost IA64TTIImpl::getIntImmCost(const APInt &Imm, Type *Ty,
+                                           TTI::TargetCostKind CostKind) const {
+  assert(Ty->isIntegerTy() && "Expected integer type in getIntImmCost");
+  if (Imm.isZero())
+    return TTI::TCC_Free; // Hardwired r0.
+  if (Imm.getBitWidth() <= 64) {
+    if (Imm.isSignedIntN(14))
+      return 1; // adds r = imm14, r0 (1 A-slot).
+    if (Imm.isSignedIntN(22))
+      return 1; // addl r = imm22, r0 (1 A-slot).
+    // Check if the constant fits in a single-slot dep.z imm8, pos6, len6.
+    uint64_t U = Imm.getZExtValue();
+    unsigned Pos = llvm::countr_zero(U);
+    uint64_t Shifted = U >> Pos;
+    if (Shifted <= 127 || isMask_64(Shifted) ||
+        isInt<8>(static_cast<int64_t>(SignExtend64(Shifted, 64 - Pos))))
+      return 1;
+    return 2; // movl occupies 2 slots (L+X) in an MLX bundle.
+  }
+  return BaseT::getIntImmCost(Imm, Ty, CostKind);
+}
+
+InstructionCost
+IA64TTIImpl::getIntImmCostInst(unsigned Opcode, unsigned Idx, const APInt &Imm,
+                               Type *Ty, TTI::TargetCostKind CostKind,
+                               Instruction *Inst) const {
+  if (!Ty->isIntegerTy() || Imm.getBitWidth() > 64)
+    return BaseT::getIntImmCostInst(Opcode, Idx, Imm, Ty, CostKind, Inst);
+
+  if (Imm.isZero())
+    return TTI::TCC_Free;
+
+  switch (Opcode) {
+  case Instruction::Add:
+    if (Imm.isSignedIntN(14))
+      return TTI::TCC_Free; // adds r = imm14, r3
+    break;
+  case Instruction::Sub:
+    if (Idx == 0 && Imm.isSignedIntN(8))
+      return TTI::TCC_Free; // sub r = imm8, r3
+    if (Idx == 1 && !Imm.isMinSignedValue() && (-Imm).isSignedIntN(14))
+      return TTI::TCC_Free; // adds r = -imm14, r3
+    break;
+  case Instruction::And:
+    if (Imm.isSignedIntN(8) || Imm.isMask())
+      return TTI::TCC_Free; // and imm8 / zxt / extr.u
+    break;
+  case Instruction::Or:
+  case Instruction::Xor:
+    if (Imm.isSignedIntN(8))
+      return TTI::TCC_Free; // or/xor imm8
+    break;
+  case Instruction::ICmp:
+    if (Imm.isSignedIntN(8))
+      return TTI::TCC_Free; // cmp/cmp4 imm8, r3
+    break;
+  case Instruction::Shl:
+  case Instruction::LShr:
+  case Instruction::AShr:
+    if (Idx == 1)
+      return TTI::TCC_Free; // dep.z / extr.u / extr
+    break;
+  case Instruction::GetElementPtr:
+    if (Imm.isSignedIntN(14))
+      return TTI::TCC_Free; // post-inc simm9 or adds imm14
+    break;
+  default:
+    break;
+  }
+
+  return getIntImmCost(Imm, Ty, CostKind);
+}
+
+InstructionCost IA64TTIImpl::getArithmeticInstrCost(
+    unsigned Opcode, Type *Ty, TTI::TargetCostKind CostKind,
+    TTI::OperandValueInfo Opd1Info, TTI::OperandValueInfo Opd2Info,
+    ArrayRef<const Value *> Args, const Instruction *CtxI,
+    const TargetLibraryInfo *TLibInfo, ArrayRef<const Value *> Scalars) const {
+  if (Ty->isVectorTy())
+    return BaseT::getArithmeticInstrCost(Opcode, Ty, CostKind, Opd1Info,
+                                         Opd2Info, Args, CtxI, TLibInfo,
+                                         Scalars);
+
+  const bool IsLatency = (CostKind == TTI::TCK_Latency);
+  const unsigned FmaLat = ST->isPoulson() ? 6 : 4;
+
+  switch (Opcode) {
+  case Instruction::FMul: {
+    // FMul feeding FAdd/FSub contracts into a single hardware fma/fms/fnma at
+    // zero extra cost when contraction is permitted.
+    if (CtxI && CtxI->getOpcode() == Instruction::FMul && CtxI->hasOneUse()) {
+      if (const auto *UserBO = dyn_cast<BinaryOperator>(CtxI->user_back())) {
+        unsigned UserOpc = UserBO->getOpcode();
+        if ((UserOpc == Instruction::FAdd || UserOpc == Instruction::FSub) &&
+            (CtxI->hasAllowContract() || UserBO->hasAllowContract()))
+          return TTI::TCC_Free;
+      }
+    }
+    return IsLatency ? FmaLat : 1;
+  }
+  case Instruction::FAdd:
+  case Instruction::FSub:
+    return IsLatency ? FmaLat : 1;
+  case Instruction::FDiv:
+    if (Ty->isFloatTy())
+      return 24;
+    if (Ty->isDoubleTy())
+      return 32;
+    break;
+  case Instruction::Shl:
+    // Shl by 1..4 feeding Add folds directly into 1-cycle shladd.
+    if (CtxI && CtxI->getOpcode() == Instruction::Shl && CtxI->hasOneUse()) {
+      if (const auto *CI = dyn_cast<ConstantInt>(CtxI->getOperand(1))) {
+        if (CI->getValue().uge(1) && CI->getValue().ule(4)) {
+          if (const auto *UserBO = dyn_cast<BinaryOperator>(CtxI->user_back());
+              UserBO && UserBO->getOpcode() == Instruction::Add)
+            return TTI::TCC_Free;
+        }
+      }
+    }
+    return 1;
+  case Instruction::Add:
+  case Instruction::Sub:
+  case Instruction::And:
+  case Instruction::Or:
+  case Instruction::Xor:
+  case Instruction::LShr:
+  case Instruction::AShr:
+    if (Ty->isIntegerTy() && Ty->getIntegerBitWidth() <= 64)
+      return 1;
+    break;
+  case Instruction::Mul:
+    if (Ty->isIntegerTy() && Ty->getIntegerBitWidth() <= 64) {
+      if (Opd2Info.isConstant())
+        return 2; // Constant multiplies typically synthesize to 1-3 shladd ops.
+      if (ST->hasPoulson() && Ty->getIntegerBitWidth() <= 32)
+        return IsLatency ? 4 : 2; // Poulson 4-cycle integer mpy4.
+      return IsLatency ? 15 : 6;  // setf.sig + xma.l + getf.sig round-trip.
+    }
+    break;
+  case Instruction::SDiv:
+  case Instruction::UDiv:
+    if (Ty->isIntegerTy() && Ty->getIntegerBitWidth() <= 64) {
+      if (Opcode == Instruction::UDiv && Opd2Info.isConstant() &&
+          Opd2Info.isPowerOf2())
+        return 1;
+      // High cost reflects inline frcpa.s1 Newton-Raphson sequence (~35 cyc)
+      // so middle-end aggressively strength-reduces divides.
+      return 35;
+    }
+    break;
+  case Instruction::SRem:
+  case Instruction::URem:
+    if (Ty->isIntegerTy() && Ty->getIntegerBitWidth() <= 64) {
+      if (Opcode == Instruction::URem && Opd2Info.isConstant() &&
+          Opd2Info.isPowerOf2())
+        return 1;
+      return 38;
+    }
+    break;
+  default:
+    break;
+  }
+
+  return BaseT::getArithmeticInstrCost(Opcode, Ty, CostKind, Opd1Info, Opd2Info,
+                                       Args, CtxI, TLibInfo, Scalars);
+}
+
+InstructionCost IA64TTIImpl::getCmpSelInstrCost(
+    unsigned Opcode, Type *ValTy, Type *CondTy, CmpInst::Predicate VecPred,
+    TTI::TargetCostKind CostKind, TTI::OperandValueInfo Op1Info,
+    TTI::OperandValueInfo Op2Info, const Instruction *I) const {
+  // Encourage SimplifyCFG speculation / if-conversion: IA-64 compares and
+  // mutex predicated selects execute in 1 cycle with zero branch penalty.
+  if (!ValTy->isVectorTy() && (!CondTy || !CondTy->isVectorTy())) {
+    if (Opcode == Instruction::ICmp || Opcode == Instruction::Select)
+      return 1;
+    if (Opcode == Instruction::FCmp)
+      return (CostKind == TTI::TCK_Latency) ? (ST->isPoulson() ? 3 : 2) : 1;
+  }
+  return BaseT::getCmpSelInstrCost(Opcode, ValTy, CondTy, VecPred, CostKind,
+                                   Op1Info, Op2Info, I);
+}

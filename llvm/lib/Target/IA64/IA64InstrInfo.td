@@ -145,9 +145,11 @@ multiclass IA64CmpFamily<string pfx, bits<2> x2_reg, bits<2> x2_imm> {
   def _EQ_OR       : FmtA6<0xD, x2_reg, 1, 0, pfx # ".eq.or $p1, $p2 = $r2, $r3">;
   def _NE_OR       : FmtA6<0xD, x2_reg, 1, 1, pfx # ".ne.or $p1, $p2 = $r2, $r3">;
 
-  def _EQ          : FmtA6<0xE, x2_reg, 0, 0, pfx # ".eq $p1, $p2 = $r2, $r3">;
-  let IsUncondPredWriter = 1 in
-  def _EQ_UNC      : FmtA6<0xE, x2_reg, 0, 1, pfx # ".eq.unc $p1, $p2 = $r2, $r3">;
+  let isCommutable = 1 in {
+    def _EQ          : FmtA6<0xE, x2_reg, 0, 0, pfx # ".eq $p1, $p2 = $r2, $r3">;
+    let IsUncondPredWriter = 1 in
+    def _EQ_UNC      : FmtA6<0xE, x2_reg, 0, 1, pfx # ".eq.unc $p1, $p2 = $r2, $r3">;
+  }
   def _EQ_OR_ANDCM : FmtA6<0xE, x2_reg, 1, 0, pfx # ".eq.or.andcm $p1, $p2 = $r2, $r3">;
   def _NE_OR_ANDCM : FmtA6<0xE, x2_reg, 1, 1, pfx # ".ne.or.andcm $p1, $p2 = $r2, $r3">;
 
@@ -796,6 +798,7 @@ def POPCNT    : FmtI9<"popcnt $r1 = $r3", 0b10>;
 def CLZ       : FmtI9<"clz $r1 = $r3",    0b11>;
 
 let SchedRW = [WriteMul] in {
+  let isCommutable = 1 in
   def MPY4    : FmtI_Op7_RR<1, 0b00, 0, 0b10, 0b01, "mpy4 $r1 = $r2, $r3">;
   def MPYSHL4 : FmtI_Op7_RR<1, 0b00, 0, 0b10, 0b11, "mpyshl4 $r1 = $r2, $r3">;
 }
@@ -922,10 +925,12 @@ def HINT_I  : FmtI18<0x01, 1, "hint.i $imm21">;
 
 // Format F1: Floating-Point Multiply-Add (fma, fms, fnma, parallel fp*).
 multiclass IA64FmaSF<bits<4> op, bit x, string mnem> {
-  def _S0 : FmtF1<op, x, 0b00, mnem # ".s0 $f1 = $f3, $f4, $f2">;
-  def _S1 : FmtF1<op, x, 0b01, mnem # ".s1 $f1 = $f3, $f4, $f2">;
-  def _S2 : FmtF1<op, x, 0b10, mnem # ".s2 $f1 = $f3, $f4, $f2">;
-  def _S3 : FmtF1<op, x, 0b11, mnem # ".s3 $f1 = $f3, $f4, $f2">;
+  let isCommutable = 1 in {
+    def _S0 : FmtF1<op, x, 0b00, mnem # ".s0 $f1 = $f3, $f4, $f2">;
+    def _S1 : FmtF1<op, x, 0b01, mnem # ".s1 $f1 = $f3, $f4, $f2">;
+    def _S2 : FmtF1<op, x, 0b10, mnem # ".s2 $f1 = $f3, $f4, $f2">;
+    def _S3 : FmtF1<op, x, 0b11, mnem # ".s3 $f1 = $f3, $f4, $f2">;
+  }
 }
 
 defm FMA    : IA64FmaSF<0x8, 0, "fma">;
@@ -949,21 +954,23 @@ def XMA_HU  : FmtF2<1, 0b10, "xma.hu $f1 = $f3, $f4, $f2">;
 def XMA_H   : FmtF2<1, 0b11, "xma.h $f1 = $f3, $f4, $f2">;
 
 // Format F4: Floating-Point Compare (fcmp).
-multiclass IA64FCmpSF<bit rb, bit ra, bit ta, string mnem> {
-  def _S0 : FmtF4<rb, 0b00, ra, ta, mnem # ".s0 $p1, $p2 = $f2, $f3">;
-  def _S1 : FmtF4<rb, 0b01, ra, ta, mnem # ".s1 $p1, $p2 = $f2, $f3">;
-  def _S2 : FmtF4<rb, 0b10, ra, ta, mnem # ".s2 $p1, $p2 = $f2, $f3">;
-  def _S3 : FmtF4<rb, 0b11, ra, ta, mnem # ".s3 $p1, $p2 = $f2, $f3">;
+multiclass IA64FCmpSF<bit rb, bit ra, bit ta, string mnem, bit isComm = 0> {
+  let isCommutable = isComm in {
+    def _S0 : FmtF4<rb, 0b00, ra, ta, mnem # ".s0 $p1, $p2 = $f2, $f3">;
+    def _S1 : FmtF4<rb, 0b01, ra, ta, mnem # ".s1 $p1, $p2 = $f2, $f3">;
+    def _S2 : FmtF4<rb, 0b10, ra, ta, mnem # ".s2 $p1, $p2 = $f2, $f3">;
+    def _S3 : FmtF4<rb, 0b11, ra, ta, mnem # ".s3 $p1, $p2 = $f2, $f3">;
+  }
 }
 
-defm FCMP_EQ        : IA64FCmpSF<0, 0, 0, "fcmp.eq">;
-defm FCMP_EQ_UNC    : IA64FCmpSF<0, 0, 1, "fcmp.eq.unc">;
-defm FCMP_LT        : IA64FCmpSF<1, 0, 0, "fcmp.lt">;
-defm FCMP_LT_UNC    : IA64FCmpSF<1, 0, 1, "fcmp.lt.unc">;
-defm FCMP_LE        : IA64FCmpSF<0, 1, 0, "fcmp.le">;
-defm FCMP_LE_UNC    : IA64FCmpSF<0, 1, 1, "fcmp.le.unc">;
-defm FCMP_UNORD     : IA64FCmpSF<1, 1, 0, "fcmp.unord">;
-defm FCMP_UNORD_UNC : IA64FCmpSF<1, 1, 1, "fcmp.unord.unc">;
+defm FCMP_EQ        : IA64FCmpSF<0, 0, 0, "fcmp.eq",        1>;
+defm FCMP_EQ_UNC    : IA64FCmpSF<0, 0, 1, "fcmp.eq.unc",    1>;
+defm FCMP_LT        : IA64FCmpSF<1, 0, 0, "fcmp.lt",        0>;
+defm FCMP_LT_UNC    : IA64FCmpSF<1, 0, 1, "fcmp.lt.unc",    0>;
+defm FCMP_LE        : IA64FCmpSF<0, 1, 0, "fcmp.le",        0>;
+defm FCMP_LE_UNC    : IA64FCmpSF<0, 1, 1, "fcmp.le.unc",    0>;
+defm FCMP_UNORD     : IA64FCmpSF<1, 1, 0, "fcmp.unord",     1>;
+defm FCMP_UNORD_UNC : IA64FCmpSF<1, 1, 1, "fcmp.unord.unc", 1>;
 
 // Format F5: Floating-Point Class (fclass).
 def FCLASS_M     : FmtF5<0, "fclass.m $p1, $p2 = $f2, $fclass9">;
@@ -1907,6 +1914,10 @@ def IA64load_fptr        : SDNode<"IA64ISD::LOAD_FPTR", SDT_IA64LoadSym>;
 def IA64br_cond          : SDNode<"IA64ISD::BR_COND", SDT_IA64BrCond,
                                   [SDNPHasChain]>;
 def IA64shrp             : SDNode<"IA64ISD::SHRP", SDT_IA64Shrp>;
+def IA64fmin             : SDNode<"IA64ISD::FMIN", SDTFPBinOp>;
+def IA64fmax             : SDNode<"IA64ISD::FMAX", SDTFPBinOp>;
+def IA64famin            : SDNode<"IA64ISD::FAMIN", SDTFPBinOp>;
+def IA64famax            : SDNode<"IA64ISD::FAMAX", SDTFPBinOp>;
 
 def simm8_imm    : ImmLeaf<i64, [{ return isInt<8>(Imm); }]>;
 def simm14_imm   : ImmLeaf<i64, [{ return isInt<14>(Imm); }]>;
@@ -1942,7 +1953,7 @@ let isCall = 1, Defs = [B0, B6, AR64, R1], Uses = [R1, R12],
 def PSEUDO_CALL_INDIRECT : IA64Pseudo<(outs), (ins GR:$fptr)>;
 
 let isCall = 1, isTerminator = 1, isReturn = 1, isBarrier = 1,
-    Uses = [R1, R12], SchedRW = [WriteBr] in
+    Uses = [R1, R12, AR64], SchedRW = [WriteBr] in
 def PSEUDO_TAIL_CALL : IA64Pseudo<(outs), (ins brtarget25:$target)>;
 
 // CodeGen-only unconditional branch barriers (identical B1/B4 hardware encoding
@@ -2036,6 +2047,38 @@ let Defs = [F6, F7], SchedRW = [WritePseudoMul] in {
                                   [(set GR:$dst, (mulhs GR:$lhs, GR:$rhs))]>;
   def PSEUDO_MULHU64 : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs), "",
                                   [(set GR:$dst, (mulhu GR:$lhs, GR:$rhs))]>;
+}
+
+// Combined 64x64 -> 128-bit multiply sharing a single pair of setf.sig and
+// co-issuing xma.l + xma.{h,hu} on IA-64's two FMAC pipes.
+def SDT_IA64MulLoHi : SDTypeProfile<2, 2, [
+  SDTCisSameAs<0, 1>, SDTCisSameAs<0, 2>, SDTCisSameAs<0, 3>, SDTCisInt<0>
+]>;
+def ia64_smul_lohi : SDNode<"ISD::SMUL_LOHI", SDT_IA64MulLoHi>;
+def ia64_umul_lohi : SDNode<"ISD::UMUL_LOHI", SDT_IA64MulLoHi>;
+
+let Defs = [F6, F7, F12], SchedRW = [WritePseudoMul, WritePseudoMul] in {
+  def PSEUDO_SMUL_LOHI64
+      : IA64Pseudo<(outs GR:$lo, GR:$hi), (ins GR:$lhs, GR:$rhs), "",
+                   [(set GR:$lo, GR:$hi, (ia64_smul_lohi GR:$lhs, GR:$rhs))]>;
+  def PSEUDO_UMUL_LOHI64
+      : IA64Pseudo<(outs GR:$lo, GR:$hi), (ins GR:$lhs, GR:$rhs), "",
+                   [(set GR:$lo, GR:$hi, (ia64_umul_lohi GR:$lhs, GR:$rhs))]>;
+}
+
+// Predicate-register logical operations keeping i1 boolean logic in PR
+// without round-tripping through GRs (expanded pre-sched into cmp.{unc,and,or}).
+let Constraints = "@earlyclobber $dst", SchedRW = [WriteCmp] in {
+  def PSEUDO_PRED_NOT : IA64Pseudo<(outs PR_NO0:$dst), (ins PR_NO0:$src)>;
+  def PSEUDO_PRED_OR  : IA64Pseudo<(outs PR_NO0:$dst),
+                                   (ins PR_NO0:$lhs, PR_NO0:$rhs)>;
+}
+let Constraints = "@earlyclobber $dst,@earlyclobber $tmp",
+    SchedRW = [WriteCmp, WriteCmp2] in {
+  def PSEUDO_PRED_AND : IA64Pseudo<(outs PR_NO0:$dst, PR_NO0:$tmp),
+                                   (ins PR_NO0:$lhs, PR_NO0:$rhs)>;
+  def PSEUDO_PRED_XOR : IA64Pseudo<(outs PR_NO0:$dst, PR_NO0:$tmp),
+                                   (ins PR_NO0:$lhs, PR_NO0:$rhs)>;
 }
 
 // Inline integer division / remainder via frcpa.s1 Newton-Raphson +
@@ -2227,6 +2270,11 @@ def : Pat<(IA64load_fptr texternalsym:$sym),          (PSEUDO_LOAD_FPTR texterna
 // Integer ALU.
 def : Pat<(add GR:$r2, GR:$r3),                  (ADD GR:$r2, GR:$r3)>;
 def : Pat<(add GR:$r3, simm14_imm:$imm14),       (ADDS simm14_imm:$imm14, GR:$r3)>;
+let AddedComplexity = 5 in {
+  def : Pat<(add (add GR:$r2, GR:$r3), (i64 1)),  (ADD_1 GR:$r2, GR:$r3)>;
+  def : Pat<(add (sub GR:$r2, GR:$r3), (i64 -1)), (SUB_1 GR:$r2, GR:$r3)>;
+  def : Pat<(sub (sub GR:$r2, GR:$r3), (i64 1)),  (SUB_1 GR:$r2, GR:$r3)>;
+}
 def : Pat<(add (shl GR:$r2, shladd_count:$ct2), GR:$r3),
           (SHLADD GR:$r2, shladd_count:$ct2, GR:$r3)>;
 def : Pat<(sub GR:$r2, GR:$r3),                  (SUB GR:$r2, GR:$r3)>;
@@ -2268,6 +2316,20 @@ def : Pat<(cttz GR:$r3),
           (POPCNT (ANDCM (ADDS -1, GR:$r3), GR:$r3))>;
 def : Pat<(cttz_zero_poison GR:$r3),
           (POPCNT (ANDCM (ADDS -1, GR:$r3), GR:$r3))>;
+// Poulson (Itanium 9500) integer clz, mpy4, and mpyshl4 patterns.
+let Predicates = [HasPoulson], AddedComplexity = 10 in {
+  def : Pat<(ctlz GR:$r3),             (CLZ GR:$r3)>;
+  def : Pat<(ctlz_zero_poison GR:$r3), (CLZ GR:$r3)>;
+  def : Pat<(shl (mul GR:$r2, GR:$r3), (i64 32)),
+            (MPYSHL4 GR:$r2, GR:$r3)>;
+  def : Pat<(sext_inreg (mul GR:$r2, GR:$r3), i32),
+            (SXT4 (MPY4 GR:$r2, GR:$r3))>;
+  def : Pat<(and (mul GR:$r2, GR:$r3), (i64 4294967295)),
+            (ZXT4 (MPY4 GR:$r2, GR:$r3))>;
+  def : Pat<(truncstorei32 (mul GR:$r2, GR:$r3), GR:$ptr),
+            (ST4 GR:$ptr, (MPY4 GR:$r2, GR:$r3))>;
+}
+
 // ctlz_zero_poison(x): normalize unsigned 64-bit x in sf1 (exact 64-bit
 // significand, no traps/flags), extract biased exponent (0x1003E - ctlz(x)),
 // and subtract from 0x1003E. Uses legal f64 VT over full 82-bit FR hardware.
@@ -2344,6 +2406,20 @@ def : Pat<(f80 (fabs (f80 FR:$a))), (FMERGE_S (f80 F0), FR:$a)>;
 def : Pat<(f32 (fcopysign (f32 FR:$mag), (f32 FR:$sign))), (FMERGE_S FR:$sign, FR:$mag)>;
 def : Pat<(f64 (fcopysign (f64 FR:$mag), (f64 FR:$sign))), (FMERGE_S FR:$sign, FR:$mag)>;
 def : Pat<(f80 (fcopysign (f80 FR:$mag), (f80 FR:$sign))), (FMERGE_S FR:$sign, FR:$mag)>;
+
+// Hardware FP min/max/amin/amax (exact IA-64 F8 semantics: returns f3 on NaN or +-0).
+def : Pat<(f32 (IA64fmin  (f32 FR:$a), (f32 FR:$b))), (FMIN_S0  FR:$a, FR:$b)>;
+def : Pat<(f64 (IA64fmin  (f64 FR:$a), (f64 FR:$b))), (FMIN_S0  FR:$a, FR:$b)>;
+def : Pat<(f80 (IA64fmin  (f80 FR:$a), (f80 FR:$b))), (FMIN_S0  FR:$a, FR:$b)>;
+def : Pat<(f32 (IA64fmax  (f32 FR:$a), (f32 FR:$b))), (FMAX_S0  FR:$a, FR:$b)>;
+def : Pat<(f64 (IA64fmax  (f64 FR:$a), (f64 FR:$b))), (FMAX_S0  FR:$a, FR:$b)>;
+def : Pat<(f80 (IA64fmax  (f80 FR:$a), (f80 FR:$b))), (FMAX_S0  FR:$a, FR:$b)>;
+def : Pat<(f32 (IA64famin (f32 FR:$a), (f32 FR:$b))), (FAMIN_S0 FR:$a, FR:$b)>;
+def : Pat<(f64 (IA64famin (f64 FR:$a), (f64 FR:$b))), (FAMIN_S0 FR:$a, FR:$b)>;
+def : Pat<(f80 (IA64famin (f80 FR:$a), (f80 FR:$b))), (FAMIN_S0 FR:$a, FR:$b)>;
+def : Pat<(f32 (IA64famax (f32 FR:$a), (f32 FR:$b))), (FAMAX_S0 FR:$a, FR:$b)>;
+def : Pat<(f64 (IA64famax (f64 FR:$a), (f64 FR:$b))), (FAMAX_S0 FR:$a, FR:$b)>;
+def : Pat<(f80 (IA64famax (f80 FR:$a), (f80 FR:$b))), (FAMAX_S0 FR:$a, FR:$b)>;
 
 // FP division, square root, and predicated select.
 def : Pat<(f32 (fdiv (f32 FR:$a), (f32 FR:$b))), (PSEUDO_FDIV_S FR:$a, FR:$b)>;

@@ -16,6 +16,7 @@
 #include "IA64TargetMachine.h"
 #include "llvm/CodeGen/AtomicExpand.h"
 #include "llvm/CodeGen/IfConversion.h"
+#include "llvm/CodeGen/MachineCombiner.h"
 #include "llvm/IR/PassInstrumentation.h"
 #include "llvm/Passes/CodeGenPassBuilder.h"
 #include "llvm/Passes/PassBuilder.h"
@@ -45,6 +46,7 @@ protected:
   }
   void addIRPasses(PassManagerWrapper &PMW) override;
   Error addInstSelector(PassManagerWrapper &PMW) override;
+  void addILPOpts(PassManagerWrapper &PMW) override;
   void addPreSched2(PassManagerWrapper &PMW) override;
   void addPreEmitPass(PassManagerWrapper &PMW) override;
   void addPreEmitPass2(PassManagerWrapper &PMW) override;
@@ -63,6 +65,11 @@ void IA64CodeGenPassBuilder::addIRPasses(PassManagerWrapper &PMW) {
 Error IA64CodeGenPassBuilder::addInstSelector(PassManagerWrapper &PMW) {
   addMachineFunctionPass(IA64DAGToDAGISelPass(getTM(), TM.getOptLevel()), PMW);
   return Error::success();
+}
+
+void IA64CodeGenPassBuilder::addILPOpts(PassManagerWrapper &PMW) {
+  if (getOptLevel() != CodeGenOptLevel::None)
+    addMachineFunctionPass(MachineCombinerPass(), PMW);
 }
 
 void IA64CodeGenPassBuilder::addPreSched2(PassManagerWrapper &PMW) {

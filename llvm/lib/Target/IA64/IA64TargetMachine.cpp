@@ -16,6 +16,7 @@
 #include "IA64.h"
 #include "IA64MachineFunctionInfo.h"
 #include "IA64TargetObjectFile.h"
+#include "IA64TargetTransformInfo.h"
 #include "TargetInfo/IA64TargetInfo.h"
 #include "llvm/CodeGen/Passes.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
@@ -140,6 +141,12 @@ public:
     return false;
   }
 
+  bool addILPOpts() override {
+    if (getOptLevel() != CodeGenOptLevel::None)
+      addPass(&MachineCombinerID);
+    return true;
+  }
+
   void addPreSched2() override {
     addPass(createIA64ExpandPreSchedPseudoPass());
     if (getOptLevel() != CodeGenOptLevel::None && isIA64IfCvtEnabled()) {
@@ -164,6 +171,11 @@ public:
 
 TargetPassConfig *IA64TargetMachine::createPassConfig(PassManagerBase &PM) {
   return new IA64PassConfig(*this, PM);
+}
+
+TargetTransformInfo
+IA64TargetMachine::getTargetTransformInfo(const Function &F) const {
+  return TargetTransformInfo(std::make_unique<IA64TTIImpl>(this, F));
 }
 
 MachineFunctionInfo *IA64TargetMachine::createMachineFunctionInfo(

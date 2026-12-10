@@ -105,6 +105,13 @@ enum NodeType : unsigned {
 
   /// Single-cycle 128-bit shift-right-pair (`shrp dst = hi, lo, count6`).
   SHRP,
+
+  /// Hardware floating-point min/max/amin/amax (Format F8: returns f3 on NaN
+  /// or +-0.0).
+  FMIN,
+  FMAX,
+  FAMIN,
+  FAMAX,
 };
 
 } // end namespace IA64ISD
@@ -145,6 +152,9 @@ public:
   bool isLegalAddressingMode(const DataLayout &DL, const AddrMode &AM, Type *Ty,
                              unsigned AddrSpace,
                              Instruction *I = nullptr) const override;
+  bool getPostIndexedAddressParts(SDNode *N, SDNode *Op, SDValue &Base,
+                                  SDValue &Offset, ISD::MemIndexedMode &AM,
+                                  SelectionDAG &DAG) const override;
   bool isOffsetFoldingLegal(const GlobalAddressSDNode *GA) const override;
   using TargetLowering::isFMAFasterThanFMulAndFAdd;
   bool isFMAFasterThanFMulAndFAdd(const MachineFunction &MF,

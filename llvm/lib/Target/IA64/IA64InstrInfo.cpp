@@ -16,6 +16,7 @@
 #include "IA64Subtarget.h"
 #include "MCTargetDesc/IA64BaseInfo.h"
 #include "llvm/CodeGen/MachineBranchProbabilityInfo.h"
+#include "llvm/CodeGen/MachineCombinerPattern.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
@@ -1212,6 +1213,603 @@ IA64InstrInfo::analyzeLoopForPipelining(MachineBasicBlock * /*LoopBB*/) const {
   return nullptr;
 }
 
+//===----------------------------------------------------------------------===//
+// Commutation & SSA MachineCombiner (Tree-Height Reduction, FMA Chains, Fusion)
+//===----------------------------------------------------------------------===//
+
+namespace {
+
+enum IA64MachineCombinerPattern : unsigned {
+  IA64_SHLADD = MachineCombinerPattern::TARGET_PATTERN_START,
+  IA64_FMUL_FADD_TO_FMA,
+  IA64_FMUL_FSUB_TO_FMS,
+  IA64_FADD_REASSOC_AX_BY,
+  IA64_FADD_REASSOC_XA_BY,
+  IA64_FADD_REASSOC_AX_YB,
+  IA64_FADD_REASSOC_XA_YB,
+  IA64_FMA_CHAIN,
+};
+
+static bool isIA64FmaS0Opcode(unsigned Opc) {
+  return Opc == IA64::FMA_S_S0 || Opc == IA64::FMA_D_S0 || Opc == IA64::FMA_S0;
+}
+
+static bool isIA64FmsS0Opcode(unsigned Opc) {
+  return Opc == IA64::FMS_S_S0 || Opc == IA64::FMS_D_S0 || Opc == IA64::FMS_S0;
+}
+
+static unsigned getMatchingFmaS0FromFms(unsigned FmsOpc) {
+  switch (FmsOpc) {
+  case IA64::FMS_S_S0:
+    return IA64::FMA_S_S0;
+  case IA64::FMS_D_S0:
+    return IA64::FMA_D_S0;
+  case IA64::FMS_S0:
+    return IA64::FMA_S0;
+  default:
+    return 0;
+  }
+}
+
+static unsigned getMatchingFnmaS0FromFms(unsigned FmsOpc) {
+  switch (FmsOpc) {
+  case IA64::FMS_S_S0:
+    return IA64::FNMA_S_S0;
+  case IA64::FMS_D_S0:
+    return IA64::FNMA_D_S0;
+  case IA64::FMS_S0:
+    return IA64::FNMA_S0;
+  default:
+    return 0;
+  }
+}
+
+static bool isUnpredicatedFPInst(const MachineInstr &MI) {
+  int PIdx = MI.findFirstPredOperandIdx();
+  return PIdx != -1 && MI.getOperand(PIdx).isReg() &&
+         MI.getOperand(PIdx).getReg() == IA64::P0;
+}
+
+static bool isIA64FAddS0(const MachineInstr &MI) {
+  return isIA64FmaS0Opcode(MI.getOpcode()) && isUnpredicatedFPInst(MI) &&
+         MI.getOperand(2).isReg() && MI.getOperand(2).getReg() == IA64::F1 &&
+         MI.getOperand(1).isReg() && MI.getOperand(3).isReg();
+}
+
+static bool isIA64FSubS0(const MachineInstr &MI) {
+  return isIA64FmsS0Opcode(MI.getOpcode()) && isUnpredicatedFPInst(MI) &&
+         MI.getOperand(2).isReg() && MI.getOperand(2).getReg() == IA64::F1 &&
+         MI.getOperand(1).isReg() && MI.getOperand(3).isReg();
+}
+
+static bool isIA64FMulS0(const MachineInstr &MI) {
+  return isIA64FmaS0Opcode(MI.getOpcode()) && isUnpredicatedFPInst(MI) &&
+         MI.getOperand(3).isReg() && MI.getOperand(3).getReg() == IA64::F0 &&
+         MI.getOperand(1).isReg() && MI.getOperand(2).isReg() &&
+         MI.getOperand(1).getReg() != IA64::F1 &&
+         MI.getOperand(2).getReg() != IA64::F1;
+}
+
+static bool isPlainVReg(const MachineOperand &MO) {
+  return MO.isReg() && MO.getReg().isVirtual() && !MO.getSubReg() &&
+         !MO.isUndef();
+}
+
+/// Match `DEP_Z $tmp = $val, $ct2, (64 - $ct2), P0` with ct2 in 1..4 (a pure
+/// left shift eligible to fold into `SHLADD`).
+static bool isShlAddDepZ(const MachineInstr &MI, unsigned &ShiftAmt) {
+  if (MI.getOpcode() != IA64::DEP_Z || !isUnpredicatedFPInst(MI))
+    return false;
+  if (!isPlainVReg(MI.getOperand(0)) || !isPlainVReg(MI.getOperand(1)) ||
+      !MI.getOperand(2).isImm() || !MI.getOperand(3).isImm())
+    return false;
+  int64_t Pos = MI.getOperand(2).getImm();
+  int64_t Len = MI.getOperand(3).getImm();
+  if (Pos >= 1 && Pos <= 4 && Len == 64 - Pos) {
+    ShiftAmt = static_cast<unsigned>(Pos);
+    return true;
+  }
+  return false;
+}
+
+/// Collect an IA-64 FP accumulation chain of >= 4 links ending at Root (leaf
+/// first, Root last) where every link is an unpredicated FMA_{S,D,}_S0 with
+/// FmReassoc && FmNsz and identical opcode.
+static SmallVector<MachineInstr *, 8>
+collectIA64FMAChain(MachineInstr &Root, const MachineRegisterInfo &MRI) {
+  unsigned Opc = Root.getOpcode();
+  if (!isIA64FmaS0Opcode(Opc) || !isUnpredicatedFPInst(Root) ||
+      !Root.getFlag(MachineInstr::FmReassoc) ||
+      !Root.getFlag(MachineInstr::FmNsz) || Root.mayRaiseFPException())
+    return {};
+  if (!isPlainVReg(Root.getOperand(0)) || Root.getOperand(0).isDead())
+    return {};
+  Register RootReg = Root.getOperand(0).getReg();
+  if (MRI.use_nodbg_empty(RootReg))
+    return {};
+
+  MachineBasicBlock *MBB = Root.getParent();
+
+  auto isChainLink = [&](const MachineInstr &MI) -> bool {
+    if (MI.getOpcode() != Opc || !isUnpredicatedFPInst(MI) || MI.isBundled() ||
+        !MI.getFlag(MachineInstr::FmReassoc) ||
+        !MI.getFlag(MachineInstr::FmNsz) || MI.mayRaiseFPException())
+      return false;
+    if (!isPlainVReg(MI.getOperand(0)))
+      return false;
+    // Reject pure fmul (acc == F0) as a chain link unless it is the leaf.
+    return true;
+  };
+
+  auto getLinkDef = [&](const MachineOperand &MO) -> MachineInstr * {
+    if (!isPlainVReg(MO) || !MRI.hasOneNonDBGUse(MO.getReg()))
+      return nullptr;
+    MachineInstr *Def = MRI.getUniqueVRegDef(MO.getReg());
+    if (!Def || Def->getParent() != MBB || !isChainLink(*Def))
+      return nullptr;
+    return Def;
+  };
+
+  auto getPrevLink = [&](const MachineInstr &MI) -> MachineInstr * {
+    if (isIA64FMulS0(MI))
+      return nullptr;
+    if (isIA64FAddS0(MI)) {
+      if (!isPlainVReg(MI.getOperand(1)) || !isPlainVReg(MI.getOperand(3)))
+        return nullptr;
+      if (MachineInstr *Def = getLinkDef(MI.getOperand(3)))
+        return Def;
+      return getLinkDef(MI.getOperand(1));
+    }
+    // Fused FMA: operand 3 is the accumulator ($f2), operands 1 and 2 are the
+    // multiplied sources ($f3, $f4).
+    if (!isPlainVReg(MI.getOperand(1)) || !isPlainVReg(MI.getOperand(2)))
+      return nullptr;
+    return getLinkDef(MI.getOperand(3));
+  };
+
+  // Only split at the end of a chain so we split the longest possible chain.
+  if (MachineOperand *Use = MRI.getOneNonDBGUse(RootReg)) {
+    MachineInstr &User = *Use->getParent();
+    if (User.getParent() == MBB && isChainLink(User) &&
+        getPrevLink(User) == &Root)
+      return {};
+  }
+
+  SmallVector<MachineInstr *, 8> Chain = {&Root};
+  for (MachineInstr *Link = getPrevLink(Root); Link; Link = getPrevLink(*Link))
+    Chain.push_back(Link);
+  std::reverse(Chain.begin(), Chain.end());
+
+  // Require at least 4 links (2 per parallel FMAC pipe) and at least one fused
+  // FMA link (pure fadd chains are handled by IA64_FADD_REASSOC_*).
+  if (Chain.size() < 4)
+    return {};
+  bool HasFusedLink = false;
+  for (unsigned I = 1, E = Chain.size(); I < E; ++I) {
+    if (!isIA64FAddS0(*Chain[I])) {
+      HasFusedLink = true;
+      break;
+    }
+  }
+  if (!HasFusedLink)
+    return {};
+  return Chain;
+}
+
+} // end anonymous namespace
+
+bool IA64InstrInfo::findCommutedOpIndices(const MachineInstr &MI,
+                                          unsigned &SrcOpIdx1,
+                                          unsigned &SrcOpIdx2) const {
+  const MCInstrDesc &MCID = MI.getDesc();
+  if (!MCID.isCommutable())
+    return false;
+
+  // For IA-64 fadd (`fma f1 = f3, f1_const, f2`), operands 1 ($f3) and 3 ($f2)
+  // are the commutable addends when operand 2 is hardwired F1.
+  if (isIA64FmaS0Opcode(MI.getOpcode()) && MI.getOperand(2).isReg() &&
+      MI.getOperand(2).getReg() == IA64::F1) {
+    unsigned Op1 = SrcOpIdx1;
+    unsigned Op2 = SrcOpIdx2;
+    if (fixCommutedOpIndices(Op1, Op2, 1, 3) && MI.getOperand(Op1).isReg() &&
+        MI.getOperand(Op2).isReg()) {
+      SrcOpIdx1 = Op1;
+      SrcOpIdx2 = Op2;
+      return true;
+    }
+  }
+
+  return TargetInstrInfo::findCommutedOpIndices(MI, SrcOpIdx1, SrcOpIdx2);
+}
+
+MachineInstr *IA64InstrInfo::commuteInstructionImpl(MachineInstr &MI,
+                                                    bool NewMI, unsigned OpIdx1,
+                                                    unsigned OpIdx2) const {
+  return TargetInstrInfo::commuteInstructionImpl(MI, NewMI, OpIdx1, OpIdx2);
+}
+
+bool IA64InstrInfo::isAssociativeAndCommutative(const MachineInstr &Inst,
+                                                bool Invert) const {
+  if (isPredicated(Inst))
+    return false;
+  unsigned Opc = Inst.getOpcode();
+  if (Invert)
+    return Opc == IA64::SUB;
+  switch (Opc) {
+  case IA64::ADD:
+  case IA64::AND:
+  case IA64::OR:
+  case IA64::XOR:
+    return true;
+  case IA64::FMA_S_S0:
+  case IA64::FMA_D_S0:
+  case IA64::FMA_S0:
+    // Pure FP multiply (`fma f1 = f3, f4, f0`) has its two multiplied operands
+    // at indices 1 and 2, matching generic REASSOC_* (preserving F0 and P0).
+    return isIA64FMulS0(Inst) && Inst.getFlag(MachineInstr::FmReassoc) &&
+           Inst.getFlag(MachineInstr::FmNsz) && !Inst.mayRaiseFPException();
+  default:
+    return false;
+  }
+}
+
+std::optional<unsigned>
+IA64InstrInfo::getInverseOpcode(unsigned Opcode) const {
+  switch (Opcode) {
+  case IA64::ADD:
+    return IA64::SUB;
+  case IA64::SUB:
+    return IA64::ADD;
+  default:
+    return std::nullopt;
+  }
+}
+
+CombinerObjective
+IA64InstrInfo::getCombinerObjective(unsigned Pattern) const {
+  switch (Pattern) {
+  case IA64_FMA_CHAIN:
+  case IA64_FADD_REASSOC_AX_BY:
+  case IA64_FADD_REASSOC_XA_BY:
+  case IA64_FADD_REASSOC_AX_YB:
+  case IA64_FADD_REASSOC_XA_YB:
+    return CombinerObjective::MustReduceDepth;
+  default:
+    return TargetInstrInfo::getCombinerObjective(Pattern);
+  }
+}
+
+bool IA64InstrInfo::getMachineCombinerPatterns(
+    MachineInstr &Root, SmallVectorImpl<unsigned> &Patterns,
+    bool DoRegPressureReduce) const {
+  MachineBasicBlock *MBB = Root.getParent();
+  const MachineFunction &MF = *MBB->getParent();
+  const MachineRegisterInfo &MRI = MF.getRegInfo();
+  unsigned Opc = Root.getOpcode();
+
+  // 1. shl (1..4 via dep.z) + add -> single-cycle shladd.
+  if (Opc == IA64::ADD && isUnpredicatedFPInst(Root) &&
+      isPlainVReg(Root.getOperand(1)) && isPlainVReg(Root.getOperand(2))) {
+    for (unsigned OpIdx : {1U, 2U}) {
+      Register Reg = Root.getOperand(OpIdx).getReg();
+      if (!MRI.hasOneNonDBGUse(Reg))
+        continue;
+      MachineInstr *Def = MRI.getUniqueVRegDef(Reg);
+      unsigned ShiftAmt = 0;
+      if (Def && Def->getParent() == MBB && isShlAddDepZ(*Def, ShiftAmt)) {
+        Patterns.push_back(IA64_SHLADD);
+        return true;
+      }
+    }
+  }
+
+  // 2. Contract fmul + fadd -> fma and fmul + fsub -> fms / fnma if not
+  // already fused during ISel.
+  if (isIA64FAddS0(Root) && Root.getFlag(MachineInstr::FmContract)) {
+    for (unsigned OpIdx : {1U, 3U}) {
+      if (!isPlainVReg(Root.getOperand(OpIdx)))
+        continue;
+      Register Reg = Root.getOperand(OpIdx).getReg();
+      if (!MRI.hasOneNonDBGUse(Reg))
+        continue;
+      MachineInstr *Def = MRI.getUniqueVRegDef(Reg);
+      if (Def && Def->getParent() == MBB && Def->getOpcode() == Opc &&
+          isIA64FMulS0(*Def) && Def->getFlag(MachineInstr::FmContract)) {
+        Patterns.push_back(IA64_FMUL_FADD_TO_FMA);
+        return true;
+      }
+    }
+  }
+  if (isIA64FSubS0(Root) && Root.getFlag(MachineInstr::FmContract)) {
+    unsigned MatchFmaOpc = getMatchingFmaS0FromFms(Opc);
+    for (unsigned OpIdx : {1U, 3U}) {
+      if (!isPlainVReg(Root.getOperand(OpIdx)))
+        continue;
+      Register Reg = Root.getOperand(OpIdx).getReg();
+      if (!MRI.hasOneNonDBGUse(Reg))
+        continue;
+      MachineInstr *Def = MRI.getUniqueVRegDef(Reg);
+      if (Def && Def->getParent() == MBB && Def->getOpcode() == MatchFmaOpc &&
+          isIA64FMulS0(*Def) && Def->getFlag(MachineInstr::FmContract)) {
+        Patterns.push_back(IA64_FMUL_FSUB_TO_FMS);
+        return true;
+      }
+    }
+  }
+
+  // 3. Split long FMA accumulation chains across IA-64's two FMAC pipes.
+  if (!DoRegPressureReduce && !MF.getFunction().hasOptSize() &&
+      isIA64FmaS0Opcode(Opc)) {
+    if (!collectIA64FMAChain(Root, MRI).empty()) {
+      Patterns.push_back(IA64_FMA_CHAIN);
+      return true;
+    }
+  }
+
+  // 4. Tree-height reassociation for IA-64 fadd (`fma f1 = f3, f1_const, f2`),
+  // whose addends sit at operands 1 and 3 rather than 1 and 2.
+  if (isIA64FAddS0(Root) && Root.getFlag(MachineInstr::FmReassoc) &&
+      Root.getFlag(MachineInstr::FmNsz) && !Root.mayRaiseFPException() &&
+      isPlainVReg(Root.getOperand(1)) && isPlainVReg(Root.getOperand(3))) {
+    MachineInstr *MI1 = MRI.getUniqueVRegDef(Root.getOperand(1).getReg());
+    MachineInstr *MI3 = MRI.getUniqueVRegDef(Root.getOperand(3).getReg());
+    if (MI1 && MI3 && (MI1->getParent() == MBB || MI3->getParent() == MBB)) {
+      auto isReassocFAdd = [&](const MachineInstr *Prev) -> bool {
+        if (!Prev || Prev->getParent() != MBB || Prev->getOpcode() != Opc ||
+            !isIA64FAddS0(*Prev) || !Prev->getFlag(MachineInstr::FmReassoc) ||
+            !Prev->getFlag(MachineInstr::FmNsz) ||
+            Prev->mayRaiseFPException() ||
+            !MRI.hasOneNonDBGUse(Prev->getOperand(0).getReg()) ||
+            !isPlainVReg(Prev->getOperand(1)) ||
+            !isPlainVReg(Prev->getOperand(3)))
+          return false;
+        MachineInstr *P1 = MRI.getUniqueVRegDef(Prev->getOperand(1).getReg());
+        MachineInstr *P3 = MRI.getUniqueVRegDef(Prev->getOperand(3).getReg());
+        return P1 && P3 && (P1->getParent() == MBB || P3->getParent() == MBB);
+      };
+      if (isReassocFAdd(MI1)) {
+        Patterns.push_back(IA64_FADD_REASSOC_AX_BY);
+        Patterns.push_back(IA64_FADD_REASSOC_XA_BY);
+        return true;
+      }
+      if (isReassocFAdd(MI3)) {
+        Patterns.push_back(IA64_FADD_REASSOC_AX_YB);
+        Patterns.push_back(IA64_FADD_REASSOC_XA_YB);
+        return true;
+      }
+    }
+  }
+
+  return TargetInstrInfo::getMachineCombinerPatterns(Root, Patterns,
+                                                     DoRegPressureReduce);
+}
+
+void IA64InstrInfo::genAlternativeCodeSequence(
+    MachineInstr &Root, unsigned Pattern,
+    SmallVectorImpl<MachineInstr *> &InsInstrs,
+    SmallVectorImpl<MachineInstr *> &DelInstrs,
+    DenseMap<Register, unsigned> &InstIdxForVirtReg) const {
+  MachineFunction *MF = Root.getMF();
+  MachineRegisterInfo &MRI = MF->getRegInfo();
+  MachineBasicBlock *MBB = Root.getParent();
+
+  switch (Pattern) {
+  case IA64_SHLADD: {
+    MachineInstr *ShiftMI = nullptr;
+    unsigned ShiftAmt = 0;
+    Register OtherReg;
+    for (unsigned OpIdx : {1U, 2U}) {
+      Register Reg = Root.getOperand(OpIdx).getReg();
+      if (!MRI.hasOneNonDBGUse(Reg))
+        continue;
+      MachineInstr *Def = MRI.getUniqueVRegDef(Reg);
+      if (Def && Def->getParent() == MBB && isShlAddDepZ(*Def, ShiftAmt)) {
+        ShiftMI = Def;
+        OtherReg = Root.getOperand(OpIdx == 1U ? 2U : 1U).getReg();
+        break;
+      }
+    }
+    if (!ShiftMI)
+      return;
+    MachineInstr *NewMI =
+        BuildMI(*MF, MIMetadata(Root), get(IA64::SHLADD),
+                Root.getOperand(0).getReg())
+            .addReg(ShiftMI->getOperand(1).getReg())
+            .addImm(ShiftAmt)
+            .addReg(OtherReg)
+            .addReg(IA64::P0);
+    InsInstrs.push_back(NewMI);
+    DelInstrs.push_back(ShiftMI);
+    DelInstrs.push_back(&Root);
+    return;
+  }
+
+  case IA64_FMUL_FADD_TO_FMA: {
+    unsigned Opc = Root.getOpcode();
+    MachineInstr *MulMI = nullptr;
+    Register OtherReg;
+    for (unsigned OpIdx : {1U, 3U}) {
+      if (!isPlainVReg(Root.getOperand(OpIdx)))
+        continue;
+      Register Reg = Root.getOperand(OpIdx).getReg();
+      if (!MRI.hasOneNonDBGUse(Reg))
+        continue;
+      MachineInstr *Def = MRI.getUniqueVRegDef(Reg);
+      if (Def && Def->getParent() == MBB && Def->getOpcode() == Opc &&
+          isIA64FMulS0(*Def) && Def->getFlag(MachineInstr::FmContract)) {
+        MulMI = Def;
+        OtherReg = Root.getOperand(OpIdx == 1U ? 3U : 1U).getReg();
+        break;
+      }
+    }
+    if (!MulMI)
+      return;
+    MachineInstr *NewMI =
+        BuildMI(*MF, MIMetadata(Root), get(Opc), Root.getOperand(0).getReg())
+            .addReg(MulMI->getOperand(1).getReg())
+            .addReg(MulMI->getOperand(2).getReg())
+            .addReg(OtherReg)
+            .addReg(IA64::P0);
+    NewMI->setFlags(Root.getFlags() & MulMI->getFlags());
+    InsInstrs.push_back(NewMI);
+    DelInstrs.push_back(MulMI);
+    DelInstrs.push_back(&Root);
+    return;
+  }
+
+  case IA64_FMUL_FSUB_TO_FMS: {
+    unsigned Opc = Root.getOpcode();
+    unsigned MatchFmaOpc = getMatchingFmaS0FromFms(Opc);
+    MachineInstr *MulMI = nullptr;
+    unsigned NewOpc = Opc;
+    Register OtherReg;
+    for (unsigned OpIdx : {1U, 3U}) {
+      if (!isPlainVReg(Root.getOperand(OpIdx)))
+        continue;
+      Register Reg = Root.getOperand(OpIdx).getReg();
+      if (!MRI.hasOneNonDBGUse(Reg))
+        continue;
+      MachineInstr *Def = MRI.getUniqueVRegDef(Reg);
+      if (Def && Def->getParent() == MBB && Def->getOpcode() == MatchFmaOpc &&
+          isIA64FMulS0(*Def) && Def->getFlag(MachineInstr::FmContract)) {
+        MulMI = Def;
+        // (a * b) - c -> fms a, b, c; c - (a * b) -> fnma a, b, c.
+        NewOpc = (OpIdx == 1U) ? Opc : getMatchingFnmaS0FromFms(Opc);
+        OtherReg = Root.getOperand(OpIdx == 1U ? 3U : 1U).getReg();
+        break;
+      }
+    }
+    if (!MulMI)
+      return;
+    MachineInstr *NewMI =
+        BuildMI(*MF, MIMetadata(Root), get(NewOpc), Root.getOperand(0).getReg())
+            .addReg(MulMI->getOperand(1).getReg())
+            .addReg(MulMI->getOperand(2).getReg())
+            .addReg(OtherReg)
+            .addReg(IA64::P0);
+    NewMI->setFlags(Root.getFlags() & MulMI->getFlags());
+    InsInstrs.push_back(NewMI);
+    DelInstrs.push_back(MulMI);
+    DelInstrs.push_back(&Root);
+    return;
+  }
+
+  case IA64_FADD_REASSOC_AX_BY:
+  case IA64_FADD_REASSOC_XA_BY:
+  case IA64_FADD_REASSOC_AX_YB:
+  case IA64_FADD_REASSOC_XA_YB: {
+    bool PrevOnRight = (Pattern == IA64_FADD_REASSOC_AX_YB ||
+                        Pattern == IA64_FADD_REASSOC_XA_YB);
+    bool KeepRightOfPrev = (Pattern == IA64_FADD_REASSOC_XA_BY ||
+                            Pattern == IA64_FADD_REASSOC_XA_YB);
+    Register PrevReg = Root.getOperand(PrevOnRight ? 3 : 1).getReg();
+    Register RegY = Root.getOperand(PrevOnRight ? 1 : 3).getReg();
+    MachineInstr *Prev = MRI.getUniqueVRegDef(PrevReg);
+    if (!Prev)
+      return;
+    Register RegA = Prev->getOperand(KeepRightOfPrev ? 3 : 1).getReg();
+    Register RegX = Prev->getOperand(KeepRightOfPrev ? 1 : 3).getReg();
+    unsigned Opc = Root.getOpcode();
+    uint32_t Flags = Root.getFlags() & Prev->getFlags();
+    Register NewVR = MRI.createVirtualRegister(&IA64::FRRegClass);
+    InstIdxForVirtReg.try_emplace(NewVR, 0);
+
+    MachineInstr *NewPrev =
+        BuildMI(*MF, MIMetadata(*Prev), get(Opc), NewVR)
+            .addReg(RegX)
+            .addReg(IA64::F1)
+            .addReg(RegY)
+            .addReg(IA64::P0);
+    NewPrev->setFlags(Flags);
+    MachineInstr *NewRoot =
+        BuildMI(*MF, MIMetadata(Root), get(Opc), Root.getOperand(0).getReg())
+            .addReg(RegA)
+            .addReg(IA64::F1)
+            .addReg(NewVR)
+            .addReg(IA64::P0);
+    NewRoot->setFlags(Flags);
+
+    InsInstrs.push_back(NewPrev);
+    InsInstrs.push_back(NewRoot);
+    DelInstrs.push_back(Prev);
+    DelInstrs.push_back(&Root);
+    return;
+  }
+
+  case IA64_FMA_CHAIN: {
+    SmallVector<MachineInstr *, 8> Chain = collectIA64FMAChain(Root, MRI);
+    if (Chain.size() < 4)
+      return;
+    unsigned SplitIdx = Chain.size() / 2;
+    uint32_t Flags = ~0U;
+    for (unsigned I = SplitIdx, E = Chain.size(); I < E; ++I)
+      Flags &= Chain[I]->getFlags();
+
+    DelInstrs.append(Chain.begin() + SplitIdx, Chain.end());
+
+    // Start the upper half in parallel with the lower half: an unfused fadd
+    // starts from its non-chain addend, while a fused FMA starts with F0 as
+    // its addend (turning `a * b + lower` into `a * b + f0`).
+    Register UpperAcc;
+    for (unsigned I = SplitIdx, E = Chain.size(); I < E; ++I) {
+      MachineInstr *Link = Chain[I];
+      Register PrevOut = Chain[I - 1]->getOperand(0).getReg();
+      int AccOpIdx =
+          (isIA64FAddS0(*Link) && Link->getOperand(1).getReg() == PrevOut) ? 1
+                                                                           : 3;
+      if (!UpperAcc && isIA64FAddS0(*Link)) {
+        UpperAcc = Link->getOperand(AccOpIdx == 1 ? 3 : 1).getReg();
+        continue;
+      }
+
+      Register NewDst = MRI.createVirtualRegister(&IA64::FRRegClass);
+      MachineInstr *NewLink = MF->CloneMachineInstr(Link);
+      NewLink->clearKillInfo();
+      NewLink->getOperand(0).setReg(NewDst);
+      NewLink->getOperand(AccOpIdx).setReg(UpperAcc ? UpperAcc
+                                                    : Register(IA64::F0));
+      NewLink->setFlags(Flags);
+      InstIdxForVirtReg.try_emplace(NewDst, InsInstrs.size());
+      InsInstrs.push_back(NewLink);
+      UpperAcc = NewDst;
+    }
+
+    Register LowerReg = Chain[SplitIdx - 1]->getOperand(0).getReg();
+    MachineInstr *JoinAdd =
+        BuildMI(*MF, MIMetadata(Root), get(Root.getOpcode()),
+                Root.getOperand(0).getReg())
+            .addReg(LowerReg)
+            .addReg(IA64::F1)
+            .addReg(UpperAcc)
+            .addReg(IA64::P0);
+    JoinAdd->setFlags(Flags);
+    if (unsigned OldRootNum = Root.peekDebugInstrNum())
+      JoinAdd->setDebugInstrNum(OldRootNum);
+    InsInstrs.push_back(JoinAdd);
+    return;
+  }
+
+  default:
+    TargetInstrInfo::genAlternativeCodeSequence(Root, Pattern, InsInstrs,
+                                                DelInstrs, InstIdxForVirtReg);
+    return;
+  }
+}
+
+void IA64InstrInfo::finalizeInsInstrs(
+    MachineInstr &Root, unsigned &Pattern,
+    SmallVectorImpl<MachineInstr *> &InsInstrs) const {
+  if (Pattern < MachineCombinerPattern::TARGET_PATTERN_START)
+    return;
+  MachineRegisterInfo &MRI = Root.getMF()->getRegInfo();
+  for (MachineInstr *MI : InsInstrs) {
+    for (const MachineOperand &MO : MI->uses()) {
+      if (MO.isReg() && MO.getReg().isVirtual())
+        MRI.clearKillFlags(MO.getReg());
+    }
+  }
+}
+
 void IA64InstrInfo::insertNoop(MachineBasicBlock &MBB,
                                MachineBasicBlock::iterator MI) const {
   DebugLoc DL;
@@ -1254,6 +1852,14 @@ unsigned IA64InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
     case IA64::PSEUDO_MULH64:
     case IA64::PSEUDO_MULHU64:
       return 64;
+    case IA64::PSEUDO_SMUL_LOHI64:
+    case IA64::PSEUDO_UMUL_LOHI64:
+      return 96;
+    case IA64::PSEUDO_PRED_NOT:
+    case IA64::PSEUDO_PRED_OR:
+    case IA64::PSEUDO_PRED_AND:
+    case IA64::PSEUDO_PRED_XOR:
+      return 48;
     case IA64::PSEUDO_SDIV64:
     case IA64::PSEUDO_UDIV64:
     case IA64::PSEUDO_SREM64:
