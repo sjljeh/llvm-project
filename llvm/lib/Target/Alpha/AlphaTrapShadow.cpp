@@ -6,15 +6,25 @@
 //
 //===----------------------------------------------------------------------===//
 //
-// Enforces Alpha Architecture Reference Manual (4th Ed., 4.7.7.3) trap-shadow
-// rules on pre-EV6 implementations (EV4/EV45/EV5/EV56/PCA56) that deliver
-// imprecise arithmetic traps, or when strictfp is requested:
-//   - Insert TRAPB before overwriting any source or destination register of
-//     an active trapping (/s) FP instruction.
-//   - Insert TRAPB before any branch, call, return, barrier, inline asm,
-//     epilogue sequence, or basic-block fallthrough exit.
-// On EV6+ CPUs with hardware precise traps (HasPreciseTrap), this pass is a
-// no-op unless strictfp is explicitly active.
+// Enforces Alpha Architecture Reference Manual (4th Ed., Section 4.7.7.3 &
+// Appendix B) trap-shadow rules on pre-EV6 implementations (EV4/EV45/EV5/
+// EV56/PCA56) that deliver imprecise arithmetic traps, or when strictfp is
+// requested:
+//   - Track two physical register bitsets per basic block:
+//       * TrapDests: destinations of active trapping arithmetic instructions.
+//       * ShadowReads: source operands of ALL instructions executed while a
+//         trap shadow is open.
+//   - Coalesce independent trapping arithmetic operations under a single TRAPB.
+//   - Emit EXCB before any FPCR access (MF_FPCR/MT_FPCR) when a trapping op
+//     is pending (Alpha ARM 4.7.7.6 / 4.10.6), even on precise-trap CPUs.
+//   - Close an open trap shadow with TRAPB before:
+//       * branches, calls, returns, terminators, inline asm, stores,
+//         FrameDestroy, memory barriers, PALcode/trap instructions, or block
+//         fallthrough exit;
+//       * any instruction writing a register in TrapDests (WAW) or ShadowReads
+//         (WAR);
+//       * any self-modifying instruction (defining a register it also reads)
+//         so OS trap-handler restart at trigger_PC + 4 remains idempotent.
 //
 //===----------------------------------------------------------------------===//
 
@@ -47,25 +57,92 @@ public:
   bool runOnMachineFunction(MachineFunction &MF) override;
 
 private:
-  static bool isTrappingFPOp(unsigned Opc);
+  static bool isTrappingOp(unsigned Opc);
+  static bool isFPCROp(unsigned Opc);
 };
 
 } // end anonymous namespace
 
 char AlphaTrapShadow::ID = 0;
 
-bool AlphaTrapShadow::isTrappingFPOp(unsigned Opc) {
+bool AlphaTrapShadow::isFPCROp(unsigned Opc) {
   switch (Opc) {
-  case Alpha::ADDS:
-  case Alpha::SUBS:
-  case Alpha::MULS:
-  case Alpha::DIVS:
-  case Alpha::SQRTS:
-  case Alpha::ADDT:
-  case Alpha::SUBT:
-  case Alpha::MULT:
-  case Alpha::DIVT:
-  case Alpha::SQRTT:
+  case Alpha::MF_FPCR:
+  case Alpha::MT_FPCR:
+  case Alpha::MF_FPCR3:
+  case Alpha::MT_FPCR3:
+    return true;
+  default:
+    return false;
+  }
+}
+
+#define ALPHA_FP_SU_CASES(OP)                                                  \
+  case Alpha::OP:                                                              \
+  case Alpha::OP##_U:                                                          \
+  case Alpha::OP##_UC:                                                         \
+  case Alpha::OP##_UM:                                                         \
+  case Alpha::OP##_UD:                                                         \
+  case Alpha::OP##_SUC:                                                        \
+  case Alpha::OP##_SUM:                                                        \
+  case Alpha::OP##_SUD:                                                        \
+  case Alpha::OP##_SUI:                                                        \
+  case Alpha::OP##_SUIC:                                                       \
+  case Alpha::OP##_SUIM:                                                       \
+  case Alpha::OP##_SUID:
+
+#define ALPHA_FP_BASE_TRAP_CASES(OP)                                           \
+  case Alpha::OP##_U:                                                          \
+  case Alpha::OP##_UC:                                                         \
+  case Alpha::OP##_UM:                                                         \
+  case Alpha::OP##_UD:                                                         \
+  case Alpha::OP##_SU:                                                         \
+  case Alpha::OP##_SUC:                                                        \
+  case Alpha::OP##_SUM:                                                        \
+  case Alpha::OP##_SUD:                                                        \
+  case Alpha::OP##_SUI:                                                        \
+  case Alpha::OP##_SUIC:                                                       \
+  case Alpha::OP##_SUIM:                                                       \
+  case Alpha::OP##_SUID:
+
+#define ALPHA_FP_V_CASES(OP)                                                   \
+  case Alpha::OP:                                                              \
+  case Alpha::OP##_V:                                                          \
+  case Alpha::OP##_VC:                                                         \
+  case Alpha::OP##_VM:                                                         \
+  case Alpha::OP##_VD:                                                         \
+  case Alpha::OP##_SV:                                                         \
+  case Alpha::OP##_SVM:                                                        \
+  case Alpha::OP##_SVD:                                                        \
+  case Alpha::OP##_SVI:                                                        \
+  case Alpha::OP##_SVIC:                                                       \
+  case Alpha::OP##_SVIM:                                                       \
+  case Alpha::OP##_SVID:
+
+bool AlphaTrapShadow::isTrappingOp(unsigned Opc) {
+  switch (Opc) {
+  // IEEE S_floating & T_floating arithmetic with software/underflow traps.
+  ALPHA_FP_SU_CASES(ADDS)
+  ALPHA_FP_SU_CASES(SUBS)
+  ALPHA_FP_SU_CASES(MULS)
+  ALPHA_FP_SU_CASES(DIVS)
+  ALPHA_FP_SU_CASES(SQRTS)
+  ALPHA_FP_SU_CASES(ADDT)
+  ALPHA_FP_SU_CASES(SUBT)
+  ALPHA_FP_SU_CASES(MULT)
+  ALPHA_FP_SU_CASES(DIVT)
+  ALPHA_FP_SU_CASES(SQRTT)
+  ALPHA_FP_SU_CASES(CVTTS)
+  // Integer-to-floating conversions trap only when /u, /su, or /sui is set
+  // (Alpha ARM Section 4.10.4).
+  ALPHA_FP_BASE_TRAP_CASES(CVTQS)
+  ALPHA_FP_BASE_TRAP_CASES(CVTQT)
+  // Floating-to-integer conversions with /v, /sv, /svi.
+  ALPHA_FP_V_CASES(CVTTQ)
+  // IEEE S->T conversion with /s, Q->L overflow conversions, and /su compares.
+  case Alpha::CVTST:
+  case Alpha::CVTQL_V:
+  case Alpha::CVTQL_SV:
   case Alpha::CMPTEQ:
   case Alpha::CMPTLT:
   case Alpha::CMPTLE:
@@ -74,29 +151,59 @@ bool AlphaTrapShadow::isTrappingFPOp(unsigned Opc) {
   case Alpha::CMPTLTs:
   case Alpha::CMPTLEs:
   case Alpha::CMPTUNs:
-  case Alpha::CVTTQ:
-  case Alpha::CVTST:
-  case Alpha::CVTTS:
+  // Integer arithmetic with overflow trap (/v, Alpha ARM Section 4.4).
+  case Alpha::ADDLVr:
+  case Alpha::ADDLVi:
+  case Alpha::ADDQVr:
+  case Alpha::ADDQVi:
+  case Alpha::SUBLVr:
+  case Alpha::SUBLVi:
+  case Alpha::SUBQVr:
+  case Alpha::SUBQVi:
+  case Alpha::MULLVr:
+  case Alpha::MULLVi:
+  case Alpha::MULQVr:
+  case Alpha::MULQVi:
     return true;
   default:
     return false;
   }
 }
 
+#undef ALPHA_FP_SU_CASES
+#undef ALPHA_FP_BASE_TRAP_CASES
+#undef ALPHA_FP_V_CASES
+
 bool AlphaTrapShadow::runOnMachineFunction(MachineFunction &MF) {
   const AlphaSubtarget &STI = MF.getSubtarget<AlphaSubtarget>();
   bool StrictFP = MF.getFunction().hasFnAttribute(Attribute::StrictFP);
-  if (STI.hasPreciseTrap() && !StrictFP)
-    return false;
+  bool NeedsTrapShadow = !STI.hasPreciseTrap() || StrictFP;
 
   const TargetInstrInfo &TII = *STI.getInstrInfo();
   const TargetRegisterInfo &TRI = *STI.getRegisterInfo();
   bool Changed = false;
-  SmallBitVector ShadowRegs(TRI.getNumRegs());
+  const unsigned NumRegs = TRI.getNumRegs();
+  SmallBitVector TrapDests(NumRegs);
+  SmallBitVector ShadowReads(NumRegs);
+
+  auto isTrackedReg = [NumRegs](Register R) {
+    return R.isPhysical() && R != Alpha::F31 && R != Alpha::R31 &&
+           R.id() < NumRegs;
+  };
 
   for (MachineBasicBlock &MBB : MF) {
     bool PendingTrap = false;
-    ShadowRegs.reset();
+    TrapDests.reset();
+    ShadowReads.reset();
+
+    auto closeShadow = [&](MachineBasicBlock::iterator Pos, DebugLoc DL,
+                           unsigned BarrierOpc) {
+      BuildMI(MBB, Pos, DL, TII.get(BarrierOpc));
+      Changed = true;
+      PendingTrap = false;
+      TrapDests.reset();
+      ShadowReads.reset();
+    };
 
     for (auto I = MBB.begin(), E = MBB.end(); I != E; ++I) {
       MachineInstr &MI = *I;
@@ -107,13 +214,23 @@ bool AlphaTrapShadow::runOnMachineFunction(MachineFunction &MF) {
       unsigned Opc = MI.getOpcode();
       if (Opc == Alpha::TRAPB || Opc == Alpha::EXCB) {
         PendingTrap = false;
-        ShadowRegs.reset();
+        TrapDests.reset();
+        ShadowReads.reset();
         continue;
       }
 
-      if (PendingTrap) {
+      // FPCR accesses always require EXCB if a trapping arithmetic instruction
+      // is pending (Alpha ARM Sections 4.7.7.6 & 4.10.6).
+      if (isFPCROp(Opc)) {
+        if (PendingTrap)
+          closeShadow(I, MI.getDebugLoc(), Alpha::EXCB);
+        continue;
+      }
+
+      if (PendingTrap && NeedsTrapShadow) {
         bool MustClose = MI.isBranch() || MI.isCall() || MI.isReturn() ||
                          MI.isTerminator() || MI.isInlineAsm() ||
+                         MI.mayStore() ||
                          MI.getFlag(MachineInstr::FrameDestroy) ||
                          Opc == Alpha::MB || Opc == Alpha::WMB ||
                          Opc == Alpha::CALL_PAL || Opc == Alpha::RDUNIQUE ||
@@ -124,39 +241,61 @@ bool AlphaTrapShadow::runOnMachineFunction(MachineFunction &MF) {
             if (!MO.isReg() || !MO.isDef())
               continue;
             Register R = MO.getReg();
-            if (R.isPhysical() && R.id() < ShadowRegs.size() &&
-                ShadowRegs.test(R.id())) {
+            if (!isTrackedReg(R))
+              continue;
+            // Close before WAW on an active trapping destination or WAR on any
+            // source register read inside the open shadow.
+            if (TrapDests.test(R.id()) || ShadowReads.test(R.id())) {
               MustClose = true;
               break;
             }
+            // Close before any self-modifying instruction inside an open
+            // shadow so OS restart at trigger_PC + 4 remains idempotent.
+            for (const MachineOperand &UseMO : MI.operands()) {
+              if (UseMO.isReg() && UseMO.readsReg() && UseMO.getReg() == R) {
+                MustClose = true;
+                break;
+              }
+            }
+            if (MustClose)
+              break;
           }
         }
 
-        if (MustClose) {
-          BuildMI(MBB, I, MI.getDebugLoc(), TII.get(Alpha::TRAPB));
-          Changed = true;
-          PendingTrap = false;
-          ShadowRegs.reset();
-        }
+        if (MustClose)
+          closeShadow(I, MI.getDebugLoc(), Alpha::TRAPB);
       }
 
-      if (isTrappingFPOp(Opc)) {
+      if (isTrappingOp(Opc)) {
         PendingTrap = true;
+        if (NeedsTrapShadow) {
+          for (const MachineOperand &MO : MI.operands()) {
+            if (!MO.isReg())
+              continue;
+            Register R = MO.getReg();
+            if (!isTrackedReg(R))
+              continue;
+            if (MO.isDef())
+              TrapDests.set(R.id());
+            if (MO.readsReg())
+              ShadowReads.set(R.id());
+          }
+        }
+      } else if (PendingTrap && NeedsTrapShadow) {
+        // Record reads of all non-trapping instructions inside the open shadow
+        // so later instructions cannot overwrite their inputs (WAR).
         for (const MachineOperand &MO : MI.operands()) {
-          if (!MO.isReg())
+          if (!MO.isReg() || !MO.readsReg())
             continue;
           Register R = MO.getReg();
-          if (R.isPhysical() && R != Alpha::F31 && R != Alpha::R31 &&
-              R.id() < ShadowRegs.size())
-            ShadowRegs.set(R.id());
+          if (isTrackedReg(R))
+            ShadowReads.set(R.id());
         }
       }
     }
 
-    if (PendingTrap) {
-      BuildMI(MBB, MBB.end(), DebugLoc(), TII.get(Alpha::TRAPB));
-      Changed = true;
-    }
+    if (PendingTrap && NeedsTrapShadow)
+      closeShadow(MBB.end(), DebugLoc(), Alpha::TRAPB);
   }
 
   return Changed;

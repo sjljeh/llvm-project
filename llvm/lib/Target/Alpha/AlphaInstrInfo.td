@@ -579,7 +579,7 @@ def : Pat<(setune GPRC:$X, immUExt8:$Y), (CMPEQi (CMPEQi GPRC:$X, immUExt8:$Y), 
 // MachineVerifier does not see an undefined $26 use after calls and
 // shrink-wrapping is not pinned to return blocks.
 let isCodeGenOnly = 1, isReturn = 1, isTerminator = 1, isBarrier = 1,
-    RA = 31, RB = 26, DISP = 1 in {
+    RA = 31, RB = 26, DISP = 1, SchedRW = [s_jsr, AlphaReadBaseAddr] in {
   let Uses = [R26] in
   def RETDAG : MbrForm< 0x1A, 0x02, (ins), "ret $$31,($$26),1", s_jsr>; //Return from subroutine
   def RETDAGp : MbrpForm< 0x1A, 0x02, (ins), "ret $$31,($$26),1", [(retflag)], s_jsr>; //Return from subroutine
@@ -607,7 +607,8 @@ let isTerminator = 1, hasSideEffects = 1, isBarrier = 1, hasCtrlDep = 1,
 }
 
 let isCodeGenOnly = 1, isBranch = 1, isTerminator = 1, isBarrier = 1,
-    isIndirectBranch = 1, RA = 31, DISP = 0 in
+    isIndirectBranch = 1, RA = 31, DISP = 0,
+    SchedRW = [s_jsr, AlphaReadBaseAddr] in
 def JMP : MbrpForm< 0x1A, 0x00, (ins GPRC:$RB), "jmp $$31,($RB),0",
           [(brind GPRC:$RB)], s_jsr>; //Jump
 
@@ -627,7 +628,7 @@ let isCodeGenOnly = 1, isCall = 1, RA = 26, RB = 27, DISP = 0,
             F0, F1,
             F10, F11, F12, F13, F14, F15, F16, F17, F18, F19,
             F20, F21, F22, F23, F24, F25, F26, F27, F28, F29, F30],
-    Uses = [R27] in {
+    Uses = [R27], SchedRW = [s_jsr, AlphaReadBaseAddr] in {
     def JSR : MbrForm< 0x1A, 0x01, (ins), "jsr $$26,($$27),0", s_jsr>; //Jump to subroutine
     let Uses = [R27, R29] in
     def JSRl : MbrForm<0x1A, 0x01, (ins),
@@ -651,10 +652,12 @@ let isCall = 1, isCodeGenOnly = 1, hasNoSchedulingInfo = 1,
 // ELF OSF/ABI division/remainder helpers (__divq/__divqu/__remq/__remqu)
 // take inputs in $24/$25, return in $27, link in $23, and preserve $24/$25/$26/$29.
 let isCodeGenOnly = 1, isCall = 1, RA = 23, RB = 27, DISP = 0,
-    Defs = [R23, R27, R28], Uses = [R24, R25, R27] in
+    Defs = [R23, R27, R28], Uses = [R24, R25, R27],
+    SchedRW = [s_jsr, ReadDefault, ReadDefault, AlphaReadBaseAddr] in
   def JSRs : MbrForm< 0x1A, 0x01, (ins), "jsr $$23,($$27),0", s_jsr>; //Jump to div or rem
 
 // Architectural 3-operand jump / call / return / coroutine forms (Alpha ARM 4.3).
+let SchedRW = [s_jsr, ReadDefault, AlphaReadBaseAddr] in {
 def JMP_R         : MbrForm<0x1A, 0x00, (ins GPRC:$RA, GPRC:$RB, s14imm:$DISP),
                             "jmp $RA,($RB),$DISP", s_jsr>;
 def JSR_R         : MbrForm<0x1A, 0x01, (ins GPRC:$RA, GPRC:$RB, s14imm:$DISP),
@@ -663,9 +666,11 @@ def RET_R         : MbrForm<0x1A, 0x02, (ins GPRC:$RA, GPRC:$RB, s14imm:$DISP),
                             "ret $RA,($RB),$DISP", s_jsr>;
 def JSR_COROUTINE : MbrForm<0x1A, 0x03, (ins GPRC:$RA, GPRC:$RB, s14imm:$DISP),
                             "jsr_coroutine $RA,($RB),$DISP", s_jsr>;
+}
 
 
-let OutOperandList = (outs GPRC:$RA), InOperandList = (ins s64imm:$DISP, GPRC:$RB) in {
+let OutOperandList = (outs GPRC:$RA), InOperandList = (ins s64imm:$DISP, GPRC:$RB),
+    SchedRW = [s_ild, AlphaReadBaseAddr] in {
 def LDQ   : MForm<0x29, 1, "ldq $RA,$DISP($RB)",
                  [(set GPRC:$RA, (load (add GPRC:$RB, immSExt16:$DISP)))], s_ild>;
 let mayLoad = 1, DecoderMethod = "decodeLDQU" in
@@ -697,7 +702,8 @@ def LDWUr : MForm<0x0C, 1, "ldwu $RA,$DISP($RB)\t\t!gprellow",
 }
 
 
-let OutOperandList = (outs), InOperandList = (ins GPRC:$RA, s64imm:$DISP, GPRC:$RB) in {
+let OutOperandList = (outs), InOperandList = (ins GPRC:$RA, s64imm:$DISP, GPRC:$RB),
+    SchedRW = [s_ist, AlphaReadIStoreData, AlphaReadBaseAddr] in {
 let Predicates = [HasBWX] in {
 def STB   : MForm<0x0E, 0, "stb $RA,$DISP($RB)",
                  [(truncstorei8 GPRC:$RA, (add GPRC:$RB, immSExt16:$DISP))], s_ist>;
@@ -761,28 +767,32 @@ def LDAHt : MForm<0x09, 0, "ldah $RA,$DISP($RB)\t\t!tprelhi",
 }
 }
 
-let OutOperandList = (outs), InOperandList = (ins F4RC:$RA, s64imm:$DISP, GPRC:$RB) in {
+let OutOperandList = (outs), InOperandList = (ins F4RC:$RA, s64imm:$DISP, GPRC:$RB),
+    SchedRW = [s_fst, AlphaReadFStoreData, AlphaReadBaseAddr] in {
 def STS  : MForm<0x26, 0, "sts $RA,$DISP($RB)",
                 [(store F4RC:$RA, (add GPRC:$RB, immSExt16:$DISP))], s_fst>;
 let isCodeGenOnly = 1 in
 def STSr : MForm<0x26, 0, "sts $RA,$DISP($RB)\t\t!gprellow",
                 [(store F4RC:$RA, (Alpha_gprello tglobaladdr:$DISP, GPRC:$RB))], s_fst>;
 }
-let OutOperandList = (outs F4RC:$RA), InOperandList = (ins s64imm:$DISP, GPRC:$RB) in {
+let OutOperandList = (outs F4RC:$RA), InOperandList = (ins s64imm:$DISP, GPRC:$RB),
+    SchedRW = [s_fld, AlphaReadBaseAddr] in {
 def LDS  : MForm<0x22, 1, "lds $RA,$DISP($RB)",
                 [(set F4RC:$RA, (load (add GPRC:$RB, immSExt16:$DISP)))], s_fld>;
 let isCodeGenOnly = 1 in
 def LDSr : MForm<0x22, 1, "lds $RA,$DISP($RB)\t\t!gprellow",
                 [(set F4RC:$RA, (load (Alpha_gprello tglobaladdr:$DISP, GPRC:$RB)))], s_fld>;
 }
-let OutOperandList = (outs), InOperandList = (ins F8RC:$RA, s64imm:$DISP, GPRC:$RB) in {
+let OutOperandList = (outs), InOperandList = (ins F8RC:$RA, s64imm:$DISP, GPRC:$RB),
+    SchedRW = [s_fst, AlphaReadFStoreData, AlphaReadBaseAddr] in {
 def STT  : MForm<0x27, 0, "stt $RA,$DISP($RB)",
                  [(store F8RC:$RA, (add GPRC:$RB, immSExt16:$DISP))], s_fst>;
 let isCodeGenOnly = 1 in
 def STTr : MForm<0x27, 0, "stt $RA,$DISP($RB)\t\t!gprellow",
                  [(store F8RC:$RA, (Alpha_gprello tglobaladdr:$DISP, GPRC:$RB))], s_fst>;
 }
-let OutOperandList = (outs F8RC:$RA), InOperandList = (ins s64imm:$DISP, GPRC:$RB) in {
+let OutOperandList = (outs F8RC:$RA), InOperandList = (ins s64imm:$DISP, GPRC:$RB),
+    SchedRW = [s_fld, AlphaReadBaseAddr] in {
 def LDT  : MForm<0x23, 1, "ldt $RA,$DISP($RB)",
                 [(set F8RC:$RA, (load (add GPRC:$RB, immSExt16:$DISP)))], s_fld>;
 let isCodeGenOnly = 1 in
@@ -893,7 +903,8 @@ def LDAHg : MForm<0x09, 0, "ldah $RA,0($RB)\t\t!gpdisp!$NUM", [], s_lda>;  //Loa
 
 //Load quad, relocated literal / TLS GOT form
 let isCodeGenOnly = 1, OutOperandList = (outs GPRC:$RA),
-    InOperandList = (ins s64imm:$DISP, GPRC:$RB) in {
+    InOperandList = (ins s64imm:$DISP, GPRC:$RB),
+    SchedRW = [s_ild, AlphaReadBaseAddr] in {
 def LDQl : MForm<0x29, 1, "ldq $RA,$DISP($RB)\t\t!literal",
                  [(set GPRC:$RA, (Alpha_rellit tglobaladdr:$DISP, GPRC:$RB))], s_ild>;
 def LDQt : MForm<0x29, 1, "ldq $RA,$DISP($RB)\t\t!gottprel",
@@ -905,13 +916,15 @@ def : Pat<(Alpha_rellit texternalsym:$ext, GPRC:$RB),
 
 let OutOperandList = (outs GPRC:$RR),
     InOperandList = (ins GPRC:$RA, s64imm:$DISP, GPRC:$RB),
-    Constraints = "$RA = $RR", mayStore = 1, hasSideEffects = 1 in {
+    Constraints = "$RA = $RR", mayStore = 1, hasSideEffects = 1,
+    SchedRW = [s_ist, AlphaReadIStoreData, AlphaReadBaseAddr] in {
 def STQ_C : MForm<0x2F, 0, "stq_c $RA,$DISP($RB)", [], s_ist>;
 def STL_C : MForm<0x2E, 0, "stl_c $RA,$DISP($RB)", [], s_ist>;
 }
 let OutOperandList = (outs GPRC:$RA),
     InOperandList = (ins s64imm:$DISP, GPRC:$RB),
-    mayLoad = 1, hasSideEffects = 1 in {
+    mayLoad = 1, hasSideEffects = 1,
+    SchedRW = [s_ild, AlphaReadBaseAddr] in {
 def LDQ_L : MForm<0x2B, 1, "ldq_l $RA,$DISP($RB)", [], s_ild>;
 def LDL_L : MForm<0x2A, 1, "ldl_l $RA,$DISP($RB)", [], s_ild>;
 }
@@ -970,10 +983,10 @@ let isCodeGenOnly = 1, hasSideEffects = 1, OutOperandList = (outs), InOperandLis
   }
 }
 let hasSideEffects = 1 in {
-def TRAPB : MfcPForm<0x18, 0x0000, "trapb", s_nop>;     //Trap barrier
-def EXCB  : MfcPForm<0x18, 0x0400, "excb",  s_nop>;     //Exception barrier
-def MB    : MfcPForm<0x18, 0x4000, "mb",    s_barrier>; //Memory barrier
-def WMB   : MfcPForm<0x18, 0x4400, "wmb",   s_barrier>; //Write memory barrier
+def TRAPB : MfcPForm<0x18, 0x0000, "trapb", s_trapb>;    //Trap barrier
+def EXCB  : MfcPForm<0x18, 0x0400, "excb",  s_trapb>;    //Exception barrier
+def MB    : MfcPForm<0x18, 0x4000, "mb",    s_barrier>;  //Memory barrier
+def WMB   : MfcPForm<0x18, 0x4400, "wmb",   s_mem_misc>; //Write memory barrier
 }
 
 // First-class LLVM intrinsic selection patterns for Alpha system/ALU builtins.
@@ -994,18 +1007,23 @@ def : Pat<(int_alpha_zapnot GPRC:$RA, immUExt8:$L), (ZAPNOTi GPRC:$RA, immUExt8:
 // Hardware cache prefetch & write-hint instructions (Alpha ARM 4.2 / 4.11).
 let isCodeGenOnly = 1, OutOperandList = (outs),
     InOperandList = (ins s64imm:$DISP, GPRC:$RB), RA = 31, mayLoad = 1 in {
-  def PREFETCH     : MForm<0x28, 0, "ldl $$31,$DISP($RB)",  [], s_ild>;
-  def PREFETCH_EN  : MForm<0x29, 0, "ldq $$31,$DISP($RB)",  [], s_ild>;
-  def PREFETCH_M   : MForm<0x22, 0, "lds $$f31,$DISP($RB)", [], s_fld>;
-  def PREFETCH_MEN : MForm<0x23, 0, "ldt $$f31,$DISP($RB)", [], s_fld>;
+  let SchedRW = [s_ild, AlphaReadBaseAddr] in {
+    def PREFETCH     : MForm<0x28, 0, "ldl $$31,$DISP($RB)",  [], s_ild>;
+    def PREFETCH_EN  : MForm<0x29, 0, "ldq $$31,$DISP($RB)",  [], s_ild>;
+  }
+  let SchedRW = [s_fld, AlphaReadBaseAddr] in {
+    def PREFETCH_M   : MForm<0x22, 0, "lds $$f31,$DISP($RB)", [], s_fld>;
+    def PREFETCH_MEN : MForm<0x23, 0, "ldt $$f31,$DISP($RB)", [], s_fld>;
+  }
 }
 let OutOperandList = (outs), InOperandList = (ins GPRC:$RB),
-    RA = 31, hasSideEffects = 1 in {
-  let DISP = 0x8000 in def FETCH   : MForm<0x18, 0, "fetch 0($RB)",   [], s_ist>;
-  let DISP = 0xA000 in def FETCH_M : MForm<0x18, 0, "fetch_m 0($RB)", [], s_ist>;
-  let DISP = 0xE800 in def ECB     : MForm<0x18, 0, "ecb ($RB)",      [], s_ist>;
-  let DISP = 0xF800 in def WH64    : MForm<0x18, 0, "wh64 ($RB)",     [], s_ist>;
-  let DISP = 0xFC00 in def WH64EN  : MForm<0x18, 0, "wh64en ($RB)",   [], s_ist>;
+    RA = 31, hasSideEffects = 1,
+    SchedRW = [s_mem_misc, AlphaReadBaseAddr] in {
+  let DISP = 0x8000 in def FETCH   : MForm<0x18, 0, "fetch 0($RB)",   [], s_mem_misc>;
+  let DISP = 0xA000 in def FETCH_M : MForm<0x18, 0, "fetch_m 0($RB)", [], s_mem_misc>;
+  let DISP = 0xE800 in def ECB     : MForm<0x18, 0, "ecb ($RB)",      [], s_mem_misc>;
+  let DISP = 0xF800 in def WH64    : MForm<0x18, 0, "wh64 ($RB)",     [], s_mem_misc>;
+  let DISP = 0xFC00 in def WH64EN  : MForm<0x18, 0, "wh64en ($RB)",   [], s_mem_misc>;
 }
 
 def : Pat<(atomic_fence (timm), (timm)), (MB)>;
@@ -1160,7 +1178,7 @@ def CMPTUN_NONE : FPForm<0x16, 0x0A4, "cmptun $RA,$RB,$RC",    [], s_fadd>;
 
 // Floating-Point Control Register moves (Alpha ARM Section 4.10.6).
 let hasSideEffects = 1, DecoderMethod = "decodeFPCR" in {
-def MF_FPCR : InstAlpha<0x17, "mf_fpcr $FA", s_fcpys> {
+def MF_FPCR : InstAlpha<0x17, "mf_fpcr $FA", s_fpcr> {
   let OutOperandList = (outs F8RC:$FA);
   let InOperandList = (ins);
   bits<5> FA;
@@ -1169,7 +1187,7 @@ def MF_FPCR : InstAlpha<0x17, "mf_fpcr $FA", s_fcpys> {
   let Inst{15-5}  = 0x025;
   let Inst{4-0}   = FA;
 }
-def MT_FPCR : InstAlpha<0x17, "mt_fpcr $FA", s_fcpys> {
+def MT_FPCR : InstAlpha<0x17, "mt_fpcr $FA", s_fpcr> {
   let OutOperandList = (outs);
   let InOperandList = (ins F8RC:$FA);
   bits<5> FA;
@@ -1180,11 +1198,11 @@ def MT_FPCR : InstAlpha<0x17, "mt_fpcr $FA", s_fcpys> {
 }
 }
 let isCodeGenOnly = 1, hasSideEffects = 1 in {
-def MF_FPCR3 : FPForm<0x17, 0x025, "mf_fpcr $RA,$RB,$RC", [], s_fcpys> {
+def MF_FPCR3 : FPForm<0x17, 0x025, "mf_fpcr $RA,$RB,$RC", [], s_fpcr> {
   let OutOperandList = (outs F8RC:$RC);
   let InOperandList = (ins F8RC:$RA, F8RC:$RB);
 }
-def MT_FPCR3 : FPForm<0x17, 0x024, "mt_fpcr $RA,$RB,$RC", [], s_fcpys> {
+def MT_FPCR3 : FPForm<0x17, 0x024, "mt_fpcr $RA,$RB,$RC", [], s_fpcr> {
   let OutOperandList = (outs);
   let InOperandList = (ins F8RC:$RA, F8RC:$RB, F8RC:$RC);
 }
@@ -1393,11 +1411,13 @@ defm : f32_select_pats<F4RC, FCMOVNES, FCMOVEQS>;
 defm : f32_select_pats<F8RC, FCMOVNET, FCMOVEQT>;
 
 
-let OutOperandList = (outs GPRC:$RC), InOperandList = (ins F4RC:$RA), RB = 31 in
+let OutOperandList = (outs GPRC:$RC), InOperandList = (ins F4RC:$RA), RB = 31,
+    SchedRW = [s_ftoi, AlphaReadFStoreData] in
 def FTOIS : FPForm<0x1C, 0x078, "ftois $RA,$RC",
         [(set GPRC:$RC, (Alpha_ftois F4RC:$RA))], s_ftoi>,
             Requires<[HasFIX]>; //Floating to integer move, S_floating
-let OutOperandList = (outs GPRC:$RC), InOperandList = (ins F8RC:$RA), RB = 31 in
+let OutOperandList = (outs GPRC:$RC), InOperandList = (ins F8RC:$RA), RB = 31,
+    SchedRW = [s_ftoi, AlphaReadFStoreData] in
 def FTOIT : FPForm<0x1C, 0x070, "ftoit $RA,$RC",
         [(set GPRC:$RC, (bitconvert F8RC:$RA))], s_ftoi>,
             Requires<[HasFIX]>; //Floating to integer move
@@ -1463,7 +1483,9 @@ def : Pat<(select GPRC:$RC, F4RC:$st, F4RC:$sf),
 // pseudo's opcode operand, so they take only the register and the target.
 class br_icc<bits<6> opc, string asmstr>
   : BFormN<opc, (ins GPRC:$RA, target:$DISP),
-    !strconcat(asmstr, " $RA,$DISP"),  s_icbr>;
+    !strconcat(asmstr, " $RA,$DISP"),  s_icbr> {
+  let SchedRW = [s_icbr, AlphaReadIBrCond];
+}
 class br_fcc<bits<6> opc, string asmstr>
   : BFormN<opc, (ins F8RC:$RA, target:$DISP),
     !strconcat(asmstr, " $RA,$DISP"),  s_fbr>;
@@ -1479,6 +1501,7 @@ let isCall = 1, isBranch = 0, isTerminator = 0 in
 def BSR_R : BFormN<0x34, (ins GPRC:$RA, target:$DISP), "bsr $RA,$DISP", s_jsr>;
 
 let isCodeGenOnly = 1 in {
+let SchedRW = [s_icbr, AlphaReadIBrCond] in
 def COND_BRANCH_I : BFormN<0, (ins u64imm:$opc, GPRC:$RA, target:$DISP),
                     "{:comment} COND_BRANCH imm:$opc, GPRC:$RA, bb:$DISP",
                     s_icbr>;

@@ -84,12 +84,13 @@ define void @store_i16_aligned(ptr %p, i16 %v) {
   ret void
 }
 
-; Pre-EV6 FP select must terminate cleanly using base EV4 fcmov* (no hang!).
+; Pre-EV6 FP select must terminate cleanly using base EV4 fcmov* (no hang!),
+; closing the trap shadow before self-modifying fcmovne per Alpha ARM 4.7.7.3.
 define double @fselect_fpcond(double %a, double %b, double %x, double %y) {
 ; NOBWX-LABEL: fselect_fpcond:
 ; NOBWX:       cmptlt/su
-; NOBWX:       fcmovne
 ; NOBWX:       trapb
+; NOBWX:       fcmovne
 ; NOBWX:       ret
 ; EV6-LABEL:   fselect_fpcond:
 ; EV6:         cmptlt/su
