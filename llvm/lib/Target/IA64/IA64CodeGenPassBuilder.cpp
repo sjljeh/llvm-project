@@ -87,7 +87,6 @@ void IA64CodeGenPassBuilder::addPreSched2(PassManagerWrapper &PMW) {
   if (getOptLevel() != CodeGenOptLevel::None && isIA64IfCvtEnabled()) {
     addMachineFunctionPass(IA64PrepareIfCvtPass(), PMW);
     addMachineFunctionPass(IfConverterPass(), PMW);
-    addMachineFunctionPass(IA64CleanupIfCvtPredsPass(), PMW);
   }
   if (getOptLevel() != CodeGenOptLevel::None)
     addMachineFunctionPass(IA64LoadPairOptPass(), PMW);

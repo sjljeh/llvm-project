@@ -452,8 +452,8 @@ IA64TargetLowering::IA64TargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::UDIV, MVT::i64, Legal);
   setOperationAction(ISD::SREM, MVT::i64, Legal);
   setOperationAction(ISD::UREM, MVT::i64, Legal);
-  setOperationAction(ISD::SDIVREM, MVT::i64, Custom);
-  setOperationAction(ISD::UDIVREM, MVT::i64, Custom);
+  setOperationAction(ISD::SDIVREM, MVT::i64, Legal);
+  setOperationAction(ISD::UDIVREM, MVT::i64, Legal);
 
   setOperationAction(ISD::CTPOP, MVT::i64, Legal);
   setOperationAction(ISD::BSWAP, MVT::i64, Legal);
@@ -2475,17 +2475,6 @@ SDValue IA64TargetLowering::LowerOperation(SDValue Op,
     if (SDValue Res = lowerMulConstant(Op, DAG))
       return Res;
     return Op;
-  }
-  case ISD::SDIVREM:
-  case ISD::UDIVREM: {
-    bool IsSigned = (Op.getOpcode() == ISD::SDIVREM);
-    SDValue LHS = Op.getOperand(0);
-    SDValue RHS = Op.getOperand(1);
-    SDValue Quot = DAG.getNode(IsSigned ? ISD::SDIV : ISD::UDIV, DL, MVT::i64,
-                               LHS, RHS);
-    SDValue Prod = DAG.getNode(ISD::MUL, DL, MVT::i64, Quot, RHS);
-    SDValue Rem = DAG.getNode(ISD::SUB, DL, MVT::i64, LHS, Prod);
-    return DAG.getMergeValues({Quot, Rem}, DL);
   }
   case ISD::FMINNUM:
   case ISD::FMAXNUM: {

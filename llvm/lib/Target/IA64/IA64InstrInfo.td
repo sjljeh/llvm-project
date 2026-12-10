@@ -2066,18 +2066,17 @@ let isReMaterializable = 1, Uses = [R1], SchedRW = [WritePseudoAddr] in {
                    [(set GR:$dst, (IA64load_fptr tglobaladdr:$sym))]>;
 }
 
-// Integer multiply via FP unit (setf.sig + xma.{l,h,hu} + getf.sig).
+// Legacy post-RA multiply pseudos (fallback only; normal SelectionDAG
+// lowering emits SSA setf.sig + xma.{l,h,hu} + getf.sig directly so
+// MachineLICM/MachineCSE hoist invariant multipliers).
 let Defs = [F6, F7], SchedRW = [WritePseudoMul] in {
-  def PSEUDO_MUL64   : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs), "",
-                                  [(set GR:$dst, (mul GR:$lhs, GR:$rhs))]>;
-  def PSEUDO_MULH64  : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs), "",
-                                  [(set GR:$dst, (mulhs GR:$lhs, GR:$rhs))]>;
-  def PSEUDO_MULHU64 : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs), "",
-                                  [(set GR:$dst, (mulhu GR:$lhs, GR:$rhs))]>;
+  def PSEUDO_MUL64   : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs)>;
+  def PSEUDO_MULH64  : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs)>;
+  def PSEUDO_MULHU64 : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs)>;
 }
 
-// Combined 64x64 -> 128-bit multiply sharing a single pair of setf.sig and
-// co-issuing xma.l + xma.{h,hu} on IA-64's two FMAC pipes.
+// Combined 64x64 -> 128-bit multiply pseudos (normal SelectionDAG selects
+// SMUL_LOHI/UMUL_LOHI directly into SSA setf.sig + xma.l + xma.{h,hu}).
 def SDT_IA64MulLoHi : SDTypeProfile<2, 2, [
   SDTCisSameAs<0, 1>, SDTCisSameAs<0, 2>, SDTCisSameAs<0, 3>, SDTCisInt<0>
 ]>;
@@ -2086,11 +2085,9 @@ def ia64_umul_lohi : SDNode<"ISD::UMUL_LOHI", SDT_IA64MulLoHi>;
 
 let Defs = [F6, F7, F12], SchedRW = [WritePseudoMul, WritePseudoMul] in {
   def PSEUDO_SMUL_LOHI64
-      : IA64Pseudo<(outs GR:$lo, GR:$hi), (ins GR:$lhs, GR:$rhs), "",
-                   [(set GR:$lo, GR:$hi, (ia64_smul_lohi GR:$lhs, GR:$rhs))]>;
+      : IA64Pseudo<(outs GR:$lo, GR:$hi), (ins GR:$lhs, GR:$rhs)>;
   def PSEUDO_UMUL_LOHI64
-      : IA64Pseudo<(outs GR:$lo, GR:$hi), (ins GR:$lhs, GR:$rhs), "",
-                   [(set GR:$lo, GR:$hi, (ia64_umul_lohi GR:$lhs, GR:$rhs))]>;
+      : IA64Pseudo<(outs GR:$lo, GR:$hi), (ins GR:$lhs, GR:$rhs)>;
 }
 
 // Predicate-register logical operations keeping i1 boolean logic in PR
@@ -2129,19 +2126,32 @@ let isCompare = 1, Constraints = "$p_out = $p_in", SchedRW = [WriteCmpI] in {
                    (ins PR_NO0:$p_in, GR:$r3, uimm6:$pos6, i64imm:$opc)>;
 }
 
-// Inline integer division / remainder via frcpa.s1 Newton-Raphson +
-// Windows div-by-zero trap ((p15) break.m 1).
+// Legacy whole-sequence integer division / remainder pseudos (kept for
+// fallback expansion; normal SelectionDAG selects SDIV/UDIV/SREM/UREM/
+// SDIVREM/UDIVREM into SSA setup + PSEUDO_DIV_CORE{32,64} + fused xma.l).
 let Constraints = "@earlyclobber $dst",
     Defs = [F6, F7, F12, F13, F14, F15, P6, P15],
     SchedRW = [WritePseudoDiv] in {
-  def PSEUDO_SDIV64 : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs), "",
-                                 [(set GR:$dst, (sdiv GR:$lhs, GR:$rhs))]>;
-  def PSEUDO_UDIV64 : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs), "",
-                                 [(set GR:$dst, (udiv GR:$lhs, GR:$rhs))]>;
-  def PSEUDO_SREM64 : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs), "",
-                                 [(set GR:$dst, (srem GR:$lhs, GR:$rhs))]>;
-  def PSEUDO_UREM64 : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs), "",
-                                 [(set GR:$dst, (urem GR:$lhs, GR:$rhs))]>;
+  def PSEUDO_SDIV64 : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs)>;
+  def PSEUDO_UDIV64 : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs)>;
+  def PSEUDO_SREM64 : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs)>;
+  def PSEUDO_UREM64 : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs)>;
+}
+
+// Predicated frcpa.s1 + Newton-Raphson quotient cores (32-bit Intel SDM
+// minimum-latency 5-fma/1-fnma and 64-bit Markstein parallel quotient+
+// reciprocal 9-fma/2-fnma) plus zero-divisor trap ((p15) break.m 1).
+// Expanded in IA64ExpandPreSchedPseudoPass (post-RA, pre-PostMachineScheduler)
+// so SSA operand setup (setf.sig/fcvt.xf/fma.s1/setf.exp/-b) is hoisted by
+// MachineLICM/CSE while PostMachineScheduler dual-issues FMAC pairs.
+let hasSideEffects = 1, isTrap = 1,
+    Constraints = "@earlyclobber $dst",
+    Defs = [F6, F7, F12, F13, F14, F15, P6, P15],
+    SchedRW = [WritePseudoDiv] in {
+  def PSEUDO_DIV_CORE32
+      : IA64Pseudo<(outs FR:$dst), (ins FR:$fa, FR:$fb, FR:$feps, GR:$rhs)>;
+  def PSEUDO_DIV_CORE64
+      : IA64Pseudo<(outs FR:$dst), (ins FR:$fa, FR:$fb, GR:$rhs)>;
 }
 
 // Inline FP division & square root via frcpa / frsqrta Newton-Raphson.
@@ -2385,6 +2395,19 @@ def : Pat<(cttz GR:$r3),
           (POPCNT (ANDCM (ADDS -1, GR:$r3), GR:$r3))>;
 def : Pat<(cttz_zero_poison GR:$r3),
           (POPCNT (ANDCM (ADDS -1, GR:$r3), GR:$r3))>;
+// SSA 64-bit integer multiply via FP unit (setf.sig + xma.{l,h,hu} + getf.sig)
+// using legal f64 virtual FRs so MachineLICM/MachineCSE hoist loop-invariant
+// multipliers (e.g., hash primes) and PostMachineScheduler overlaps M/I ops.
+def : Pat<(mul GR:$lhs, GR:$rhs),
+          (GETF_SIG (f64 (XMA_L (f64 (SETF_SIG GR:$lhs)),
+                                (f64 (SETF_SIG GR:$rhs)), (f64 F0))))>;
+def : Pat<(mulhs GR:$lhs, GR:$rhs),
+          (GETF_SIG (f64 (XMA_H (f64 (SETF_SIG GR:$lhs)),
+                                (f64 (SETF_SIG GR:$rhs)), (f64 F0))))>;
+def : Pat<(mulhu GR:$lhs, GR:$rhs),
+          (GETF_SIG (f64 (XMA_HU (f64 (SETF_SIG GR:$lhs)),
+                                 (f64 (SETF_SIG GR:$rhs)), (f64 F0))))>;
+
 // Poulson (Itanium 9500) integer clz, mpy4, and mpyshl4 patterns.
 let Predicates = [HasPoulson], AddedComplexity = 10 in {
   def : Pat<(ctlz GR:$r3),             (CLZ GR:$r3)>;
@@ -2538,8 +2561,12 @@ def : Pat<(i64 (bitconvert (f64 FR:$src))),  (GETF_D FR:$src)>;
 // Note: int_ia64_ntcurrentteb is selected in IA64ISelDAGToDAG as a chained
 // PSEUDO_GETREG(1037) so r13 reads are never hoisted across context switches.
 def : Pat<(int_ia64_popcnt GR:$r3),          (POPCNT GR:$r3)>;
-def : Pat<(int_ia64_umulh GR:$lhs, GR:$rhs), (PSEUDO_MULHU64 GR:$lhs, GR:$rhs)>;
-def : Pat<(int_ia64_mulh GR:$lhs, GR:$rhs),  (PSEUDO_MULH64 GR:$lhs, GR:$rhs)>;
+def : Pat<(int_ia64_umulh GR:$lhs, GR:$rhs),
+          (GETF_SIG (f64 (XMA_HU (f64 (SETF_SIG GR:$lhs)),
+                                 (f64 (SETF_SIG GR:$rhs)), (f64 F0))))>;
+def : Pat<(int_ia64_mulh GR:$lhs, GR:$rhs),
+          (GETF_SIG (f64 (XMA_H (f64 (SETF_SIG GR:$lhs)),
+                                (f64 (SETF_SIG GR:$rhs)), (f64 F0))))>;
 def : Pat<(int_ia64_mf),                     (MF)>;
 def : Pat<(int_ia64_mfa),                    (MF_A)>;
 def : Pat<(int_ia64_synci),                  (SYNC_I)>;

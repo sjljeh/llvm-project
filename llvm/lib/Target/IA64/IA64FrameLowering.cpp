@@ -1123,9 +1123,94 @@ void IA64FrameLowering::emitEpilogue(MachineFunction &MF,
   }
 
   // Restore return pointer b0 and ar.pfs before br.ret / CATCHRET / CLEANUPRET.
+  // On pre-call early-return paths (no call, inline asm, or B0/AR64 clobber
+  // on any CFG path from function entry to this return block), IA-64 `alloc`
+  // and `mov rSave = b0` leave hardware b0 and ar.pfs intact, so emitting
+  // PSEUDO_RP_RESTORE / PSEUDO_PFS_RESTORE here is redundant (and omitting
+  // them before BranchFolder prevents tail-merging clean early returns into
+  // post-call epilogues).
   const bool NeedsChkStk =
       needsStaticWinChkStk(MF, STI, IA64MFI, StackSize);
-  if (HasCalls || MF.hasEHFunclets() || IsFuncletReturn) {
+  bool NeedRpPfsRestore = HasCalls || MF.hasEHFunclets() || IsFuncletReturn;
+  if (NeedRpPfsRestore && !IsFuncletReturn && !MF.hasEHFunclets() &&
+      !NeedsChkStk && !MBB.isEHPad() &&
+      !MF.getFunction().hasFnAttribute(Attribute::Naked) &&
+      TermIt != MBB.end() && TermIt->isReturn()) {
+    auto instrClobbersRpOrPfs = [](const MachineInstr &MI) -> bool {
+      unsigned Opc = MI.getOpcode();
+      if (isRealCallInstr(MI) || MI.isInlineAsm() ||
+          Opc == IA64::PSEUDO_CHKSTK || Opc == IA64::PSEUDO_CHKSTK_REG)
+        return true;
+      if (Opc == IA64::PSEUDO_RP_RESTORE || Opc == IA64::PSEUDO_PFS_RESTORE)
+        return false;
+      for (const MachineOperand &MO : MI.operands()) {
+        if (MO.isReg() && MO.isDef() && MO.getReg().isPhysical() &&
+            (MO.getReg() == IA64::B0 || MO.getReg() == IA64::AR64))
+          return true;
+      }
+      return false;
+    };
+    bool Dirty = false;
+    for (auto It = MBB.begin(); It != TermIt; ++It) {
+      if (instrClobbersRpOrPfs(*It)) {
+        Dirty = true;
+        break;
+      }
+    }
+    SmallPtrSet<MachineBasicBlock *, 16> Ancestors;
+    if (!Dirty) {
+      SmallVector<MachineBasicBlock *, 16> WL;
+      for (MachineBasicBlock *Pred : MBB.predecessors()) {
+        if (Ancestors.insert(Pred).second)
+          WL.push_back(Pred);
+      }
+      while (!WL.empty() && !Dirty) {
+        MachineBasicBlock *Cur = WL.pop_back_val();
+        if (Cur->isEHPad() || Cur->isEHFuncletEntry()) {
+          Dirty = true;
+          break;
+        }
+        for (const MachineInstr &MI : *Cur) {
+          if (instrClobbersRpOrPfs(MI)) {
+            Dirty = true;
+            break;
+          }
+        }
+        if (Dirty)
+          break;
+        for (MachineBasicBlock *Pred : Cur->predecessors()) {
+          if (Ancestors.insert(Pred).second)
+            WL.push_back(Pred);
+        }
+      }
+    }
+    if (!Dirty) {
+      NeedRpPfsRestore = false;
+      // Propagate B0 live-in across clean ancestors -> MBB so MachineVerifier
+      // sees B0 live into PSEUDO_RET without PSEUDO_RP_RESTORE.
+      if (!MBB.isLiveIn(IA64::B0))
+        MBB.addLiveIn(IA64::B0);
+      for (MachineBasicBlock *Anc : Ancestors) {
+        if (!Anc->isLiveIn(IA64::B0))
+          Anc->addLiveIn(IA64::B0);
+        for (MachineInstr &MI : *Anc) {
+          for (MachineOperand &MO : MI.operands()) {
+            if (MO.isReg() && MO.isUse() && MO.isKill() &&
+                MO.getReg() == IA64::B0)
+              MO.setIsKill(false);
+          }
+        }
+      }
+      for (auto It = MBB.begin(); It != TermIt; ++It) {
+        for (MachineOperand &MO : It->operands()) {
+          if (MO.isReg() && MO.isUse() && MO.isKill() &&
+              MO.getReg() == IA64::B0)
+            MO.setIsKill(false);
+        }
+      }
+    }
+  }
+  if (NeedRpPfsRestore) {
     BuildMI(MBB, TermIt, DL, TII.get(IA64::PSEUDO_RP_RESTORE))
         .setMIFlag(MachineInstr::FrameDestroy);
     BuildMI(MBB, TermIt, DL, TII.get(IA64::PSEUDO_PFS_RESTORE))
@@ -1449,9 +1534,157 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
     }
   }
 
-  // Step 4: Expand RSE save/restore pseudos using the assigned stacked locals.
+  // Step 3.5: Forward CFG Clean/Dirty dataflow for pre-call early-return
+  // epilogue pruning. On IA-64, `alloc` and `mov rSave = b0` do not modify b0
+  // or ar.pfs, so return blocks never reached through any call or clobber of
+  // b0 / ar.pfs / preserved pr / gp can omit redundant epilogue restores while
+  // keeping stack-pointer restoration (`adds r12`) and SCRA unwind intact.
+  struct EarlyRetDirtyState {
+    bool B0Dirty = false;
+    bool AR64Dirty = false;
+    bool PRDirty = false;
+    bool GPDirty = false;
+
+    bool operator==(const EarlyRetDirtyState &O) const {
+      return B0Dirty == O.B0Dirty && AR64Dirty == O.AR64Dirty &&
+             PRDirty == O.PRDirty && GPDirty == O.GPDirty;
+    }
+    void merge(const EarlyRetDirtyState &O) {
+      B0Dirty |= O.B0Dirty;
+      AR64Dirty |= O.AR64Dirty;
+      PRDirty |= O.PRDirty;
+      GPDirty |= O.GPDirty;
+    }
+  };
+
+  auto isCalleeSavedPred = [](MCRegister Reg) -> bool {
+    return (Reg >= IA64::P1 && Reg <= IA64::P5) ||
+           (Reg >= IA64::P16 && Reg <= IA64::P63);
+  };
+
+  auto stepForwardDirty = [&](const MachineInstr &MI, EarlyRetDirtyState &S) {
+    if (MI.isDebugInstr() || MI.isMetaInstruction())
+      return;
+    unsigned Opc = MI.getOpcode();
+    switch (Opc) {
+    case IA64::ALLOC:
+    case IA64::PSEUDO_PFS_SAVE:
+    case IA64::PSEUDO_RP_SAVE:
+    case IA64::PSEUDO_GP_SAVE:
+    case IA64::PSEUDO_PR_SAVE:
+    case IA64::PSEUDO_SP_SAVE:
+    case IA64::PSEUDO_UNAT_SAVE:
+    case IA64::PSEUDO_PRIUNAT_SAVE:
+    case IA64::PSEUDO_LC_SAVE:
+    case IA64::PSEUDO_PFS_RESTORE:
+    case IA64::PSEUDO_RP_RESTORE:
+    case IA64::PSEUDO_GP_RESTORE:
+    case IA64::PSEUDO_PR_RESTORE:
+      return;
+    case IA64::PSEUDO_CHKSTK:
+    case IA64::PSEUDO_CHKSTK_REG:
+      // __chkstk overwrites ar.pfs and b7, preserving b0, gp, and callee PRs.
+      S.AR64Dirty = true;
+      return;
+    case IA64::PSEUDO_SETREG:
+      S.B0Dirty = S.AR64Dirty = S.PRDirty = S.GPDirty = true;
+      return;
+    case IA64::MOV_TO_PR:
+    case IA64::MOV_TO_PR_ROT:
+    case IA64::CLRRRB:
+    case IA64::CLRRRB_PR:
+      S.PRDirty = true;
+      break;
+    default:
+      break;
+    }
+    if (MI.isInlineAsm()) {
+      S.B0Dirty = S.AR64Dirty = S.PRDirty = S.GPDirty = true;
+      return;
+    }
+    if (MI.isCall()) {
+      S.B0Dirty = true;
+      S.AR64Dirty = true;
+      S.GPDirty = true;
+    }
+    for (const MachineOperand &MO : MI.operands()) {
+      if (MO.isRegMask()) {
+        if (MO.clobbersPhysReg(IA64::B0))
+          S.B0Dirty = true;
+        if (MO.clobbersPhysReg(IA64::AR64))
+          S.AR64Dirty = true;
+        if (MO.clobbersPhysReg(IA64::R1))
+          S.GPDirty = true;
+        if (!S.PRDirty) {
+          for (unsigned P = IA64::P1; P <= IA64::P63; ++P) {
+            if (isCalleeSavedPred(MCRegister(P)) &&
+                MO.clobbersPhysReg(MCRegister(P))) {
+              S.PRDirty = true;
+              break;
+            }
+          }
+        }
+        continue;
+      }
+      if (!MO.isReg() || !MO.isDef() || !MO.getReg().isPhysical())
+        continue;
+      MCRegister R = MO.getReg().asMCReg();
+      if (R == IA64::B0)
+        S.B0Dirty = true;
+      else if (R == IA64::AR64)
+        S.AR64Dirty = true;
+      else if (R == IA64::R1)
+        S.GPDirty = true;
+      else if (isCalleeSavedPred(R))
+        S.PRDirty = true;
+    }
+  };
+
+  const bool EnableEarlyRetPrune =
+      !HasFunclets && !MF.getFunction().hasFnAttribute(Attribute::Naked);
+  DenseMap<const MachineBasicBlock *, EarlyRetDirtyState> DirtyIn, DirtyOut;
+  if (EnableEarlyRetPrune) {
+    for (const MachineBasicBlock &MBB : MF) {
+      EarlyRetDirtyState Init;
+      if (&MBB != &MF.front() &&
+          (MBB.isEHPad() || MBB.isEHFuncletEntry() || MBB.pred_empty()))
+        Init = {true, true, true, true};
+      DirtyIn[&MBB] = Init;
+      EarlyRetDirtyState Out = Init;
+      for (const MachineInstr &MI : MBB)
+        stepForwardDirty(MI, Out);
+      DirtyOut[&MBB] = Out;
+    }
+    bool ChangedDF = true;
+    while (ChangedDF) {
+      ChangedDF = false;
+      for (const MachineBasicBlock &MBB : MF) {
+        if (&MBB == &MF.front() || MBB.isEHPad() || MBB.isEHFuncletEntry() ||
+            MBB.pred_empty())
+          continue;
+        EarlyRetDirtyState NewIn;
+        for (const MachineBasicBlock *Pred : MBB.predecessors())
+          NewIn.merge(DirtyOut[Pred]);
+        if (!(NewIn == DirtyIn[&MBB])) {
+          DirtyIn[&MBB] = NewIn;
+          EarlyRetDirtyState NewOut = NewIn;
+          for (const MachineInstr &MI : MBB)
+            stepForwardDirty(MI, NewOut);
+          DirtyOut[&MBB] = NewOut;
+          ChangedDF = true;
+        }
+      }
+    }
+  }
+
+  // Step 4: Expand RSE save/restore pseudos using the assigned stacked locals,
+  // pruning redundant pre-call restores on provably Clean early-return paths.
   SmallPtrSet<MachineBasicBlock *, 4> EpilogueRestoreMBBs;
+  bool PrunedAnyRpRestore = false;
   for (MachineBasicBlock &MBB : MF) {
+    EarlyRetDirtyState CurState = EnableEarlyRetPrune
+                                      ? DirtyIn[&MBB]
+                                      : EarlyRetDirtyState{true, true, true, true};
     for (auto I = MBB.begin(), E = MBB.end(); I != E;) {
       MachineInstr &MI = *I++;
       DebugLoc DL = MI.getDebugLoc();
@@ -1463,6 +1696,10 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
         MI.eraseFromParent();
         break;
       case IA64::PSEUDO_PFS_RESTORE:
+        if (EnableEarlyRetPrune && !CurState.AR64Dirty) {
+          MI.eraseFromParent();
+          break;
+        }
         BuildMI(MBB, MI, DL, TII.get(IA64::MOV_TO_AR_I), IA64::AR64)
             .addReg(SavePfsReg)
             .addReg(IA64::P0)
@@ -1477,6 +1714,11 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
         MI.eraseFromParent();
         break;
       case IA64::PSEUDO_RP_RESTORE:
+        if (EnableEarlyRetPrune && !CurState.B0Dirty) {
+          PrunedAnyRpRestore = true;
+          MI.eraseFromParent();
+          break;
+        }
         EpilogueRestoreMBBs.insert(&MBB);
         BuildMI(MBB, MI, DL, TII.get(IA64::MOV_RET_TO_BR_SPTK), IA64::B0)
             .addReg(SaveRpReg)
@@ -1495,6 +1737,10 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
         MI.eraseFromParent();
         break;
       case IA64::PSEUDO_GP_RESTORE:
+        if (EnableEarlyRetPrune && !CurState.GPDirty) {
+          MI.eraseFromParent();
+          break;
+        }
         if (SaveGpReg.isValid())
           BuildMI(MBB, MI, DL, TII.get(IA64::ADDS), IA64::R1)
               .addImm(0)
@@ -1558,6 +1804,10 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
         break;
       }
       case IA64::PSEUDO_PR_RESTORE: {
+        if (EnableEarlyRetPrune && !CurState.PRDirty) {
+          MI.eraseFromParent();
+          break;
+        }
         // Mask 0x1003e restores preserved predicates p1..p5 (bits 1..5) and
         // p16..p63 (bit 16) without modifying volatile scratch p6..p15.
         auto RestMI = BuildMI(MBB, MI, DL, TII.get(IA64::MOV_TO_PR))
@@ -1594,6 +1844,8 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
                                 IA64::B0, /*isDef=*/false, /*isImp=*/true));
         break;
       default:
+        if (EnableEarlyRetPrune)
+          stepForwardDirty(MI, CurState);
         break;
       }
     }
@@ -1648,11 +1900,12 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
     for (MachineBasicBlock &MBB : MF)
       if (!MBB.isLiveIn(IA64::B0))
         MBB.addLiveIn(IA64::B0);
-  } else if (IsShrinkWrapped || !PostEpilogueMBBs.empty()) {
+  } else if (IsShrinkWrapped || !PostEpilogueMBBs.empty() ||
+             PrunedAnyRpRestore) {
     MF.getRegInfo().clearKillFlags(IA64::B0);
     for (MachineBasicBlock &MBB : MF) {
       if (PrePrologue.count(&MBB) || PostEpilogueMBBs.count(&MBB) ||
-          &MBB == AllocMBB) {
+          &MBB == AllocMBB || (PrunedAnyRpRestore && !DirtyIn[&MBB].B0Dirty)) {
         if (!MBB.isLiveIn(IA64::B0))
           MBB.addLiveIn(IA64::B0);
       }

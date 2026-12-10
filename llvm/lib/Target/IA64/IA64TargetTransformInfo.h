@@ -90,10 +90,10 @@ public:
 
   unsigned getCacheLineSize() const override { return 64; }
 
-  /// Cap single-call static inlining bonus to avoid fusing multi-hundred-inst
-  /// static functions past IA-64's 96-GR RSE backing-store spill cliff, while
-  /// still aggressively inlining small and medium helpers.
-  int getInliningLastCallToStaticBonus() const override { return 450; }
+  /// Cap single-call static inlining bonus to avoid fusing large static
+  /// helpers past IA-64's RSE stacked-register window while still inlining
+  /// small helpers cheaply (IA-64 hardware RSE keeps direct calls inexpensive).
+  int getInliningLastCallToStaticBonus() const override { return 150; }
 
   /// IA-64 exposes zero vector registers to IR vectorizers.
   int getInlinerVectorBonusPercent() const override { return 0; }

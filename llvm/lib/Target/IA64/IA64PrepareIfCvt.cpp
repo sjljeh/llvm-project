@@ -25,6 +25,7 @@
 
 #include "IA64.h"
 #include "IA64InstrInfo.h"
+#include "IA64MachineFunctionInfo.h"
 #include "IA64Subtarget.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/SmallVector.h"
@@ -151,6 +152,12 @@ collectSuccClobberedScratchPreds(const MachineBasicBlock &MBB,
 }
 
 static bool runIA64PrepareIfCvt(MachineFunction &MF) {
+  // Gate off br.cloop analysis while IfConverter runs immediately after this
+  // pass; IA64LoadPairOpt clears the flag once IfConverter finishes so
+  // MachineBlockPlacement can analyze br.cloop and delete dead fallthroughs.
+  if (auto *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>())
+    IA64MFI->setInIfConverter(true);
+
   const MachineRegisterInfo &MRI = MF.getRegInfo();
   if (!MF.getProperties().hasNoVRegs() || !MRI.tracksLiveness())
     return false;

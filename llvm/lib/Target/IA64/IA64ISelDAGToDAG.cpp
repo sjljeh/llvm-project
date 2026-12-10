@@ -23,6 +23,7 @@
 #include "llvm/IR/IntrinsicsIA64.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/KnownBits.h"
 #include "llvm/Support/MathExtras.h"
 #include <cstdint>
 #include <memory>
@@ -94,6 +95,7 @@ private:
   bool selectBitfieldAnd(SDNode *N);
   bool selectBitfieldOr(SDNode *N);
   bool selectBitfieldShift(SDNode *N);
+  void selectIntDivRem(SDNode *N);
   bool selectIntrinsicWChain(SDNode *N);
   bool selectIntrinsicVoid(SDNode *N);
 };
@@ -1121,6 +1123,120 @@ bool IA64DAGToDAGISel::selectBitfieldShift(SDNode *N) {
   return false;
 }
 
+/// Select 64-bit and 32-bit-proven integer division / remainder / divrem into
+/// pure SSA FP setup (`setf.sig`, `fcvt.xf`/`fma.s1`, `setf.exp 0xffdd`, `-b`)
+/// + pre-sched `PSEUDO_DIV_CORE{32,64}` + `fcvt.fx{,u}.trunc.s1` + fused
+/// `xma.l` remainder. Keeping operand conversions and `xma.l` in SSA lets
+/// MachineLICM/MachineCSE hoist invariant divisor setup across loops and sites.
+void IA64DAGToDAGISel::selectIntDivRem(SDNode *N) {
+  SDLoc DL(N);
+  unsigned Opc = N->getOpcode();
+  bool IsSigned =
+      (Opc == ISD::SDIV || Opc == ISD::SREM || Opc == ISD::SDIVREM);
+  bool IsDivRem = (Opc == ISD::SDIVREM || Opc == ISD::UDIVREM);
+  bool NeedQuot = (Opc == ISD::SDIV || Opc == ISD::UDIV) ||
+                  (IsDivRem && N->hasAnyUseOfValue(0));
+  bool NeedRem = (Opc == ISD::SREM || Opc == ISD::UREM) ||
+                 (IsDivRem && N->hasAnyUseOfValue(1));
+
+  SDValue LHS = N->getOperand(0);
+  SDValue RHS = N->getOperand(1);
+
+  bool Is32Bit = false;
+  if (IsSigned) {
+    Is32Bit = CurDAG->ComputeNumSignBits(LHS) >= 33 &&
+              CurDAG->ComputeNumSignBits(RHS) >= 33;
+  } else {
+    Is32Bit = CurDAG->computeKnownBits(LHS).countMinLeadingZeros() >= 32 &&
+              CurDAG->computeKnownBits(RHS).countMinLeadingZeros() >= 32;
+  }
+
+  SDValue P0 = getP0();
+  SDValue R0 = getR0();
+  SDValue F0 = CurDAG->getRegister(IA64::F0, MVT::f64);
+  SDValue F1 = CurDAG->getRegister(IA64::F1, MVT::f64);
+
+  SDValue FAInt(CurDAG->getMachineNode(IA64::SETF_SIG, DL, MVT::f64, LHS, P0),
+                0);
+  SDValue FBInt =
+      (LHS == RHS)
+          ? FAInt
+          : SDValue(
+                CurDAG->getMachineNode(IA64::SETF_SIG, DL, MVT::f64, RHS, P0),
+                0);
+
+  SDValue FAFp, FBFp;
+  if (IsSigned) {
+    FAFp = SDValue(
+        CurDAG->getMachineNode(IA64::FCVT_XF, DL, MVT::f64, FAInt, P0), 0);
+    FBFp =
+        (LHS == RHS)
+            ? FAFp
+            : SDValue(
+                  CurDAG->getMachineNode(IA64::FCVT_XF, DL, MVT::f64, FBInt, P0),
+                  0);
+  } else {
+    // fcvt.xuf.s1 = fma.s1 f, f1, f0 (exact 64-bit unsigned -> 82-bit FP).
+    FAFp = SDValue(
+        CurDAG->getMachineNode(IA64::FMA_S1, DL, MVT::f64, {FAInt, F1, F0, P0}),
+        0);
+    FBFp = (LHS == RHS)
+               ? FAFp
+               : SDValue(CurDAG->getMachineNode(IA64::FMA_S1, DL, MVT::f64,
+                                                {FBInt, F1, F0, P0}),
+                         0);
+  }
+
+  SDValue FQFp;
+  if (Is32Bit) {
+    // 2^-34 in IA-64 register-format exponent (bias 0xFFFF: 0xFFFF - 34 = 0xFFDD).
+    SDValue EpsImm = getI64Imm(0xFFDD, DL);
+    SDValue REps(
+        CurDAG->getMachineNode(IA64::ADDL, DL, MVT::i64, {EpsImm, R0, P0}), 0);
+    SDValue FEps(
+        CurDAG->getMachineNode(IA64::SETF_EXP, DL, MVT::f64, REps, P0), 0);
+    FQFp = SDValue(CurDAG->getMachineNode(IA64::PSEUDO_DIV_CORE32, DL, MVT::f64,
+                                          {FAFp, FBFp, FEps, RHS}),
+                   0);
+  } else {
+    FQFp = SDValue(CurDAG->getMachineNode(IA64::PSEUDO_DIV_CORE64, DL, MVT::f64,
+                                          {FAFp, FBFp, RHS}),
+                   0);
+  }
+
+  unsigned CvtOpc =
+      IsSigned ? IA64::FCVT_FX_TRUNC_S1 : IA64::FCVT_FXU_TRUNC_S1;
+  SDValue FQInt(CurDAG->getMachineNode(CvtOpc, DL, MVT::f64, FQFp, P0), 0);
+
+  SDValue Quot, Rem;
+  if (NeedQuot)
+    Quot = SDValue(
+        CurDAG->getMachineNode(IA64::GETF_SIG, DL, MVT::i64, FQInt, P0), 0);
+
+  if (NeedRem) {
+    // Fused remainder: xma.l(q, -b, a) = q * (-b) + a = a - q * b (mod 2^64).
+    SDValue NegB(CurDAG->getMachineNode(IA64::SUB, DL, MVT::i64, {R0, RHS, P0}),
+                 0);
+    SDValue FNegB(
+        CurDAG->getMachineNode(IA64::SETF_SIG, DL, MVT::f64, NegB, P0), 0);
+    SDValue FRem(CurDAG->getMachineNode(IA64::XMA_L, DL, MVT::f64,
+                                        {FQInt, FNegB, FAInt, P0}),
+                 0);
+    Rem = SDValue(
+        CurDAG->getMachineNode(IA64::GETF_SIG, DL, MVT::i64, FRem, P0), 0);
+  }
+
+  if (IsDivRem) {
+    if (NeedQuot)
+      ReplaceUses(SDValue(N, 0), Quot);
+    if (NeedRem)
+      ReplaceUses(SDValue(N, 1), Rem);
+  } else {
+    ReplaceUses(SDValue(N, 0), NeedRem ? Rem : Quot);
+  }
+  CurDAG->RemoveDeadNode(N);
+}
+
 static bool isValidIA64Inc3(int64_t Inc) {
   switch (Inc) {
   case -16:
@@ -1525,6 +1641,53 @@ void IA64DAGToDAGISel::Select(SDNode *N) {
         CurDAG->SelectNodeTo(N, IA64::MPY4, MVT::i64, SL, SR, getP0());
         return;
       }
+    }
+    break;
+  }
+
+  case ISD::SMUL_LOHI:
+  case ISD::UMUL_LOHI: {
+    if (N->getValueType(0) == MVT::i64) {
+      SDValue LHS = N->getOperand(0);
+      SDValue RHS = N->getOperand(1);
+      SDValue P0 = getP0();
+      SDValue F0 = CurDAG->getRegister(IA64::F0, MVT::f64);
+      SDValue FL(CurDAG->getMachineNode(IA64::SETF_SIG, DL, MVT::f64, LHS, P0),
+                 0);
+      SDValue FR =
+          (LHS == RHS)
+              ? FL
+              : SDValue(CurDAG->getMachineNode(IA64::SETF_SIG, DL, MVT::f64,
+                                               RHS, P0),
+                        0);
+      unsigned HiOpc =
+          (N->getOpcode() == ISD::SMUL_LOHI) ? IA64::XMA_H : IA64::XMA_HU;
+      SDValue FLo(
+          CurDAG->getMachineNode(IA64::XMA_L, DL, MVT::f64, {FL, FR, F0, P0}),
+          0);
+      SDValue FHi(
+          CurDAG->getMachineNode(HiOpc, DL, MVT::f64, {FL, FR, F0, P0}), 0);
+      SDValue Lo(CurDAG->getMachineNode(IA64::GETF_SIG, DL, MVT::i64, FLo, P0),
+                 0);
+      SDValue Hi(CurDAG->getMachineNode(IA64::GETF_SIG, DL, MVT::i64, FHi, P0),
+                 0);
+      ReplaceUses(SDValue(N, 0), Lo);
+      ReplaceUses(SDValue(N, 1), Hi);
+      CurDAG->RemoveDeadNode(N);
+      return;
+    }
+    break;
+  }
+
+  case ISD::SDIV:
+  case ISD::UDIV:
+  case ISD::SREM:
+  case ISD::UREM:
+  case ISD::SDIVREM:
+  case ISD::UDIVREM: {
+    if (N->getValueType(0) == MVT::i64) {
+      selectIntDivRem(N);
+      return;
     }
     break;
   }

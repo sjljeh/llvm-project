@@ -16,6 +16,9 @@
 #include "IA64InstrInfo.h"
 #include "IA64MachineFunctionInfo.h"
 #include "IA64Subtarget.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/CodeGen/LivePhysRegs.h"
@@ -27,10 +30,13 @@
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachinePassManager.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
+#include "llvm/IR/Function.h"
+#include "llvm/IR/GlobalValue.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Target/TargetMachine.h"
+#include <algorithm>
 #include <array>
 #include <cassert>
 
@@ -1065,6 +1071,215 @@ static void expandFSqrt(MachineBasicBlock &MBB, MachineInstr &MI,
       .setMIFlags(MIFlags);
 }
 
+/// Expand PSEUDO_DIV_CORE32 into the Intel Itanium SDM Vol. 3 minimum-latency
+/// 32-bit integer division Newton-Raphson core (1 frcpa.s1, 1 fnma.s1,
+/// 4 fma.s1 with 2^-34 bias in FEps) plus zero-divisor trap ((p15) break.m 1).
+/// Runs pre-PostMachineScheduler so FMAC pairs dual-issue across F0/F1.
+static void expandDivCore32(MachineBasicBlock &MBB, MachineInstr &MI,
+                            const TargetInstrInfo &TII) {
+  DebugLoc DL = MI.getDebugLoc();
+  uint32_t MIFlags = MI.getFlags();
+  const MachineOperand &DstOp = MI.getOperand(0);
+  const MachineOperand &FAOp = MI.getOperand(1);
+  const MachineOperand &FBOp = MI.getOperand(2);
+  const MachineOperand &FEpsOp = MI.getOperand(3);
+  const MachineOperand &RHSOp = MI.getOperand(4);
+  Register Dst = DstOp.getReg();
+  Register FA = FAOp.getReg();
+  Register FB = FBOp.getReg();
+  Register FEps = FEpsOp.getReg();
+  Register RHS = RHSOp.getReg();
+  RegState FinalDstState = RegState::Define | getDeadRegState(DstOp.isDead());
+  RegState FAUndef = getUndefRegState(FAOp.isUndef());
+  RegState FBUndef = getUndefRegState(FBOp.isUndef());
+  RegState FEpsUndef = getUndefRegState(FEpsOp.isUndef());
+  RegState RHSUndef = getUndefRegState(RHSOp.isUndef());
+
+  assert(Dst != FA && Dst != FB && Dst != FEps &&
+         "PSEUDO_DIV_CORE32 dst must be earlyclobber");
+
+  auto Scratch = pickFPScratchRegs({Dst, FA, FB, FEps}, 2);
+  MCRegister FE = Scratch[0];
+  MCRegister FQ = Scratch[1];
+
+  // Zero-divisor trap: (p15) break.m 1.
+  BuildMI(MBB, MI, DL, TII.get(IA64::CMP_EQ))
+      .addReg(IA64::P15, RegState::Define)
+      .addReg(IA64::P0, RegState::Define | RegState::Dead)
+      .addReg(IA64::R0)
+      .addReg(RHS, RHSUndef)
+      .addReg(IA64::P0)
+      .setMIFlags(MIFlags);
+  BuildMI(MBB, MI, DL, TII.get(IA64::BREAK_M))
+      .addImm(1)
+      .addReg(IA64::P15, RegState::Kill)
+      .setMIFlags(MIFlags);
+
+  // frcpa.s1 sets Dst = 0.0 (p6=0) when a == 0, or y0 ~= 1/b (p6=1).
+  BuildMI(MBB, MI, DL, TII.get(IA64::FRCPA_S1), Dst)
+      .addReg(IA64::P6, RegState::Define)
+      .addReg(FA, FAUndef)
+      .addReg(FB, FBUndef)
+      .addReg(IA64::P0)
+      .setMIFlags(MIFlags);
+
+  // (p6) e0 = 1 - b * y0 ; (p6) q0 = a * y0  (dual-issued FMAC pair)
+  BuildMI(MBB, MI, DL, TII.get(IA64::FNMA_S1), FE)
+      .addReg(FB, FBUndef)
+      .addReg(Dst)
+      .addReg(IA64::F1)
+      .addReg(IA64::P6)
+      .setMIFlags(MIFlags);
+  BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1), FQ)
+      .addReg(FA, FAUndef)
+      .addReg(Dst)
+      .addReg(IA64::F0)
+      .addReg(IA64::P6)
+      .setMIFlags(MIFlags);
+
+  // (p6) q1 = q0 + e0 * q0 ; (p6) e1 = e0 * e0 + 2^-34  (dual-issued pair)
+  BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1), FQ)
+      .addReg(FE)
+      .addReg(FQ)
+      .addReg(FQ)
+      .addReg(IA64::P6)
+      .setMIFlags(MIFlags);
+  BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1), FE)
+      .addReg(FE)
+      .addReg(FE)
+      .addReg(FEps, FEpsUndef)
+      .addReg(IA64::P6)
+      .setMIFlags(MIFlags);
+
+  // (p6) q2 = q1 + e1 * q1  (implicit Dst preserves 0.0 when p6 == 0)
+  BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1))
+      .addReg(Dst, FinalDstState)
+      .addReg(FE, RegState::Kill)
+      .addReg(FQ)
+      .addReg(FQ, RegState::Kill)
+      .addReg(IA64::P6, RegState::Kill)
+      .addReg(Dst, RegState::Implicit)
+      .setMIFlags(MIFlags);
+}
+
+/// Expand PSEUDO_DIV_CORE64 into the Markstein / Intel SDM Vol. 3 parallel
+/// quotient+reciprocal 64-bit integer division Newton-Raphson core
+/// (1 frcpa.s1, 2 fnma.s1, 7 fma.s1 — 3 dual-issued FMAC pairs) plus
+/// zero-divisor trap ((p15) break.m 1).
+static void expandDivCore64(MachineBasicBlock &MBB, MachineInstr &MI,
+                            const TargetInstrInfo &TII) {
+  DebugLoc DL = MI.getDebugLoc();
+  uint32_t MIFlags = MI.getFlags();
+  const MachineOperand &DstOp = MI.getOperand(0);
+  const MachineOperand &FAOp = MI.getOperand(1);
+  const MachineOperand &FBOp = MI.getOperand(2);
+  const MachineOperand &RHSOp = MI.getOperand(3);
+  Register Dst = DstOp.getReg();
+  Register FA = FAOp.getReg();
+  Register FB = FBOp.getReg();
+  Register RHS = RHSOp.getReg();
+  RegState FinalDstState = RegState::Define | getDeadRegState(DstOp.isDead());
+  RegState FAUndef = getUndefRegState(FAOp.isUndef());
+  RegState FBUndef = getUndefRegState(FBOp.isUndef());
+  RegState RHSUndef = getUndefRegState(RHSOp.isUndef());
+
+  assert(Dst != FA && Dst != FB &&
+         "PSEUDO_DIV_CORE64 dst must be earlyclobber");
+
+  auto Scratch = pickFPScratchRegs({Dst, FA, FB}, 3);
+  MCRegister FE = Scratch[0];
+  MCRegister FQ = Scratch[1];
+  MCRegister FT = Scratch[2];
+
+  // Zero-divisor trap: (p15) break.m 1.
+  BuildMI(MBB, MI, DL, TII.get(IA64::CMP_EQ))
+      .addReg(IA64::P15, RegState::Define)
+      .addReg(IA64::P0, RegState::Define | RegState::Dead)
+      .addReg(IA64::R0)
+      .addReg(RHS, RHSUndef)
+      .addReg(IA64::P0)
+      .setMIFlags(MIFlags);
+  BuildMI(MBB, MI, DL, TII.get(IA64::BREAK_M))
+      .addImm(1)
+      .addReg(IA64::P15, RegState::Kill)
+      .setMIFlags(MIFlags);
+
+  // frcpa.s1 sets Dst = 0.0 (p6=0) when a == 0, or y0 ~= 1/b (p6=1).
+  BuildMI(MBB, MI, DL, TII.get(IA64::FRCPA_S1), Dst)
+      .addReg(IA64::P6, RegState::Define)
+      .addReg(FA, FAUndef)
+      .addReg(FB, FBUndef)
+      .addReg(IA64::P0)
+      .setMIFlags(MIFlags);
+
+  // (p6) e0 = 1 - b * y0 ; (p6) q0 = a * y0  (dual-issued pair 1)
+  BuildMI(MBB, MI, DL, TII.get(IA64::FNMA_S1), FE)
+      .addReg(FB, FBUndef)
+      .addReg(Dst)
+      .addReg(IA64::F1)
+      .addReg(IA64::P6)
+      .setMIFlags(MIFlags);
+  BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1), FQ)
+      .addReg(FA, FAUndef)
+      .addReg(Dst)
+      .addReg(IA64::F0)
+      .addReg(IA64::P6)
+      .setMIFlags(MIFlags);
+
+  // (p6) q1 = q0 + e0 * q0 ; (p6) e1 = e0 * e0  (dual-issued pair 2)
+  BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1), FQ)
+      .addReg(FE)
+      .addReg(FQ)
+      .addReg(FQ)
+      .addReg(IA64::P6)
+      .setMIFlags(MIFlags);
+  BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1), FT)
+      .addReg(FE)
+      .addReg(FE)
+      .addReg(IA64::F0)
+      .addReg(IA64::P6)
+      .setMIFlags(MIFlags);
+
+  // (p6) y1 = y0 + e0 * y0
+  BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1), Dst)
+      .addReg(FE, RegState::Kill)
+      .addReg(Dst)
+      .addReg(Dst)
+      .addReg(IA64::P6)
+      .setMIFlags(MIFlags);
+
+  // (p6) q2 = q1 + e1 * q1 ; (p6) y2 = y1 + e1 * y1  (dual-issued pair 3)
+  BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1), FQ)
+      .addReg(FT)
+      .addReg(FQ)
+      .addReg(FQ)
+      .addReg(IA64::P6)
+      .setMIFlags(MIFlags);
+  BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1), Dst)
+      .addReg(FT, RegState::Kill)
+      .addReg(Dst)
+      .addReg(Dst)
+      .addReg(IA64::P6)
+      .setMIFlags(MIFlags);
+
+  // (p6) r2 = a - b * q2
+  BuildMI(MBB, MI, DL, TII.get(IA64::FNMA_S1), FT)
+      .addReg(FB, FBUndef)
+      .addReg(FQ)
+      .addReg(FA, FAUndef)
+      .addReg(IA64::P6)
+      .setMIFlags(MIFlags);
+
+  // (p6) q3 = q2 + r2 * y2  (reads Dst explicitly, preserves 0.0 when p6 == 0)
+  BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1))
+      .addReg(Dst, FinalDstState)
+      .addReg(FT, RegState::Kill)
+      .addReg(Dst)
+      .addReg(FQ, RegState::Kill)
+      .addReg(IA64::P6, RegState::Kill)
+      .setMIFlags(MIFlags);
+}
+
 /// Expand PSEUDO_{S,U}{DIV,REM}64 via exact 64-bit FP Newton-Raphson in sf1
 /// with zero-divisor trap ((p15) break.m 1).
 static void expandIntDivRem64(MachineBasicBlock &MBB, MachineInstr &MI,
@@ -1528,6 +1743,18 @@ static bool runIA64ExpandPreSchedPseudo(MachineFunction &MF) {
         Changed = true;
         break;
 
+      case IA64::PSEUDO_DIV_CORE32:
+        expandDivCore32(MBB, MI, TII);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+
+      case IA64::PSEUDO_DIV_CORE64:
+        expandDivCore64(MBB, MI, TII);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+
       case IA64::PSEUDO_LOOP_SETUP_REG:
       case IA64::PSEUDO_LOOP_SETUP_IMM:
         expandLoopSetup(MBB, MI, STI, TII);
@@ -1550,6 +1777,512 @@ static bool runIA64ExpandPreSchedPseudo(MachineFunction &MF) {
   return Changed;
 }
 
+static unsigned flipDirectCondBranchHint(unsigned Opc) {
+  switch (Opc) {
+  case IA64::BR_COND_SPTK_FEW:      return IA64::BR_COND_SPNT_FEW;
+  case IA64::BR_COND_SPTK_FEW_CLR:  return IA64::BR_COND_SPNT_FEW_CLR;
+  case IA64::BR_COND_SPTK_MANY:     return IA64::BR_COND_SPNT_MANY;
+  case IA64::BR_COND_SPTK_MANY_CLR: return IA64::BR_COND_SPNT_MANY_CLR;
+  case IA64::BR_COND_SPNT_FEW:      return IA64::BR_COND_SPTK_FEW;
+  case IA64::BR_COND_SPNT_FEW_CLR:  return IA64::BR_COND_SPTK_FEW_CLR;
+  case IA64::BR_COND_SPNT_MANY:     return IA64::BR_COND_SPTK_MANY;
+  case IA64::BR_COND_SPNT_MANY_CLR: return IA64::BR_COND_SPTK_MANY_CLR;
+  case IA64::BR_COND_DPTK_FEW:      return IA64::BR_COND_DPNT_FEW;
+  case IA64::BR_COND_DPTK_FEW_CLR:  return IA64::BR_COND_DPNT_FEW_CLR;
+  case IA64::BR_COND_DPTK_MANY:     return IA64::BR_COND_DPNT_MANY;
+  case IA64::BR_COND_DPTK_MANY_CLR: return IA64::BR_COND_DPNT_MANY_CLR;
+  case IA64::BR_COND_DPNT_FEW:      return IA64::BR_COND_DPTK_FEW;
+  case IA64::BR_COND_DPNT_FEW_CLR:  return IA64::BR_COND_DPTK_FEW_CLR;
+  case IA64::BR_COND_DPNT_MANY:     return IA64::BR_COND_DPTK_MANY;
+  case IA64::BR_COND_DPNT_MANY_CLR: return IA64::BR_COND_DPTK_MANY_CLR;
+  default:                          return 0;
+  }
+}
+
+static unsigned mapOrCmpToOrAndcm(unsigned Opc) {
+  switch (Opc) {
+  case IA64::CMP_EQ_OR:         return IA64::CMP_EQ_OR_ANDCM;
+  case IA64::CMP_NE_OR:         return IA64::CMP_NE_OR_ANDCM;
+  case IA64::CMP_EQ_OR_IMM:     return IA64::CMP_EQ_OR_ANDCM_IMM;
+  case IA64::CMP_NE_OR_IMM:     return IA64::CMP_NE_OR_ANDCM_IMM;
+  case IA64::CMP_GT_OR_Z:       return IA64::CMP_GT_OR_ANDCM_Z;
+  case IA64::CMP_LE_OR_Z:       return IA64::CMP_LE_OR_ANDCM_Z;
+  case IA64::CMP_GE_OR_Z:       return IA64::CMP_GE_OR_ANDCM_Z;
+  case IA64::CMP_LT_OR_Z:       return IA64::CMP_LT_OR_ANDCM_Z;
+  case IA64::CMP4_EQ_OR:        return IA64::CMP4_EQ_OR_ANDCM;
+  case IA64::CMP4_NE_OR:        return IA64::CMP4_NE_OR_ANDCM;
+  case IA64::CMP4_EQ_OR_IMM:    return IA64::CMP4_EQ_OR_ANDCM_IMM;
+  case IA64::CMP4_NE_OR_IMM:    return IA64::CMP4_NE_OR_ANDCM_IMM;
+  case IA64::CMP4_GT_OR_Z:      return IA64::CMP4_GT_OR_ANDCM_Z;
+  case IA64::CMP4_LE_OR_Z:      return IA64::CMP4_LE_OR_ANDCM_Z;
+  case IA64::CMP4_GE_OR_Z:      return IA64::CMP4_GE_OR_ANDCM_Z;
+  case IA64::CMP4_LT_OR_Z:      return IA64::CMP4_LT_OR_ANDCM_Z;
+  case IA64::TBIT_Z_OR:         return IA64::TBIT_Z_OR_ANDCM;
+  case IA64::TBIT_NZ_OR:        return IA64::TBIT_NZ_OR_ANDCM;
+  default:                      return 0;
+  }
+}
+
+static unsigned mapAndCmpToInvOr(unsigned Opc) {
+  switch (Opc) {
+  case IA64::CMP_EQ_AND:        return IA64::CMP_NE_OR;
+  case IA64::CMP_NE_AND:        return IA64::CMP_EQ_OR;
+  case IA64::CMP_EQ_AND_IMM:    return IA64::CMP_NE_OR_IMM;
+  case IA64::CMP_NE_AND_IMM:    return IA64::CMP_EQ_OR_IMM;
+  case IA64::CMP_GT_AND_Z:      return IA64::CMP_LE_OR_Z;
+  case IA64::CMP_LE_AND_Z:      return IA64::CMP_GT_OR_Z;
+  case IA64::CMP_GE_AND_Z:      return IA64::CMP_LT_OR_Z;
+  case IA64::CMP_LT_AND_Z:      return IA64::CMP_GE_OR_Z;
+  case IA64::CMP4_EQ_AND:       return IA64::CMP4_NE_OR;
+  case IA64::CMP4_NE_AND:       return IA64::CMP4_EQ_OR;
+  case IA64::CMP4_EQ_AND_IMM:   return IA64::CMP4_NE_OR_IMM;
+  case IA64::CMP4_NE_AND_IMM:   return IA64::CMP4_EQ_OR_IMM;
+  case IA64::CMP4_GT_AND_Z:     return IA64::CMP4_LE_OR_Z;
+  case IA64::CMP4_LE_AND_Z:     return IA64::CMP4_GT_OR_Z;
+  case IA64::CMP4_GE_AND_Z:     return IA64::CMP4_LT_OR_Z;
+  case IA64::CMP4_LT_AND_Z:     return IA64::CMP4_GE_OR_Z;
+  case IA64::TBIT_Z_AND:        return IA64::TBIT_NZ_OR;
+  case IA64::TBIT_NZ_AND:       return IA64::TBIT_Z_OR;
+  default:                      return 0;
+  }
+}
+
+static void swapCompareDefTargets(MachineInstr &MI) {
+  MachineOperand &Op0 = MI.getOperand(0);
+  MachineOperand &Op1 = MI.getOperand(1);
+  Register R0 = Op0.getReg();
+  bool Dead0 = Op0.isDead();
+  bool Renam0 = Op0.isRenamable();
+  Op0.setReg(Op1.getReg());
+  Op0.setIsDead(Op1.isDead());
+  Op0.setIsRenamable(Op1.isRenamable());
+  Op1.setReg(R0);
+  Op1.setIsDead(Dead0);
+  Op1.setIsRenamable(Renam0);
+}
+
+/// Eliminate any remaining redundant fallthrough branches (`PSEUDO_BR LayoutSucc`
+/// after `br.cloop` or `(p) PSEUDO_BR_COND LayoutSucc; PSEUDO_BR FBB`) via
+/// live complement reuse or zero-extra-predicate compare-operand swapping.
+static bool invertFallthroughBranches(MachineFunction &MF,
+                                      const IA64InstrInfo &TII,
+                                      const TargetRegisterInfo *TRI) {
+  bool Changed = false;
+  const bool TracksLiveness = MF.getRegInfo().tracksLiveness();
+
+  auto isUncondBr = [](const MachineInstr &MI, MachineBasicBlock *&Tgt) -> bool {
+    unsigned Opc = MI.getOpcode();
+    if ((Opc == IA64::PSEUDO_BR || Opc == IA64::BR_UNCOND_SPTK_FEW ||
+         Opc == IA64::BR_UNCOND_SPTK_MANY) &&
+        MI.getNumOperands() >= 1 && MI.getOperand(0).isMBB()) {
+      Tgt = MI.getOperand(0).getMBB();
+      return true;
+    }
+    return false;
+  };
+
+  auto isCondBr = [](const MachineInstr &MI, MCRegister &PReg,
+                     MachineBasicBlock *&Tgt, bool &IsPseudo) -> bool {
+    unsigned Opc = MI.getOpcode();
+    if (Opc == IA64::PSEUDO_BR_COND && MI.getNumOperands() >= 2 &&
+        MI.getOperand(0).isReg() && MI.getOperand(1).isMBB()) {
+      Register R = MI.getOperand(0).getReg();
+      if (!R.isPhysical() || R < IA64::P1 || R > IA64::P63)
+        return false;
+      PReg = R.asMCReg();
+      Tgt = MI.getOperand(1).getMBB();
+      IsPseudo = true;
+      return true;
+    }
+    if (flipDirectCondBranchHint(Opc) != 0 && MI.getNumOperands() >= 2 &&
+        MI.getOperand(0).isMBB() && MI.getOperand(1).isReg()) {
+      Register R = MI.getOperand(1).getReg();
+      if (!R.isPhysical() || R < IA64::P1 || R > IA64::P63)
+        return false;
+      PReg = R.asMCReg();
+      Tgt = MI.getOperand(0).getMBB();
+      IsPseudo = false;
+      return true;
+    }
+    return false;
+  };
+
+  auto isCloopBr = [](const MachineInstr &MI) -> bool {
+    unsigned Opc = MI.getOpcode();
+    return Opc == IA64::PSEUDO_BR_CLOOP ||
+           Opc == IA64::BR_CLOOP_SPTK_FEW || Opc == IA64::BR_CLOOP_SPTK_MANY ||
+           Opc == IA64::BR_CLOOP_DPTK_FEW || Opc == IA64::BR_CLOOP_DPTK_MANY;
+  };
+
+  for (MachineBasicBlock &MBB : MF) {
+    if (MBB.empty())
+      continue;
+
+    SmallVector<MachineInstr *, 4> Terms;
+    auto I = MBB.getLastNonDebugInstr();
+    if (I == MBB.end() || !I->isTerminator())
+      continue;
+    while (true) {
+      if (I->isDebugInstr()) {
+        if (I == MBB.begin())
+          break;
+        --I;
+        continue;
+      }
+      if (!I->isTerminator())
+        break;
+      Terms.push_back(&*I);
+      if (I == MBB.begin())
+        break;
+      --I;
+    }
+    std::reverse(Terms.begin(), Terms.end());
+
+    // Prune any trailing fallthrough unconditional branch (standalone or after
+    // br.cloop).
+    if (Terms.size() == 1) {
+      MachineBasicBlock *UTgt = nullptr;
+      if (isUncondBr(*Terms[0], UTgt) && MBB.isLayoutSuccessor(UTgt)) {
+        Terms[0]->eraseFromParent();
+        Changed = true;
+      }
+      continue;
+    }
+    if (Terms.size() != 2)
+      continue;
+
+    MachineBasicBlock *FBB = nullptr;
+    if (!isUncondBr(*Terms[1], FBB))
+      continue;
+
+    if (MBB.isLayoutSuccessor(FBB)) {
+      Terms[1]->eraseFromParent();
+      Changed = true;
+      continue;
+    }
+
+    if (isCloopBr(*Terms[0]))
+      continue;
+
+    MCRegister PredReg;
+    MachineBasicBlock *TBB = nullptr;
+    bool IsPseudoCond = false;
+    if (!isCondBr(*Terms[0], PredReg, TBB, IsPseudoCond))
+      continue;
+
+    if (!MBB.isLayoutSuccessor(TBB))
+      continue;
+
+    MachineInstr *CondBr = Terms[0];
+    MachineInstr *UncondBr = Terms[1];
+
+    auto redirectCondToFBB = [&](MCRegister NewPred) {
+      if (IsPseudoCond) {
+        CondBr->getOperand(0).setReg(NewPred);
+        CondBr->getOperand(1).setMBB(FBB);
+      } else {
+        unsigned Flipped = flipDirectCondBranchHint(CondBr->getOpcode());
+        assert(Flipped != 0 && "Expected direct conditional branch");
+        CondBr->setDesc(TII.get(Flipped));
+        CondBr->getOperand(0).setMBB(FBB);
+        CondBr->getOperand(1).setReg(NewPred);
+      }
+      UncondBr->eraseFromParent();
+      Changed = true;
+    };
+
+    // Fast path: if analyzeBranch already knows a live complement predicate,
+    // use it directly.
+    MachineBasicBlock *ATBB = nullptr, *AFBB = nullptr;
+    SmallVector<MachineOperand, 2> ACond;
+    if (!TII.analyzeBranch(MBB, ATBB, AFBB, ACond, /*AllowModify=*/false) &&
+        ACond.size() == 2 && ACond[0].isReg() && ACond[1].isReg() &&
+        ACond[0].getReg() == PredReg && ACond[1].getReg() != IA64::P0 &&
+        ACond[1].getReg() != PredReg) {
+      redirectCondToFBB(ACond[1].getReg().asMCReg());
+      continue;
+    }
+
+    if (!TracksLiveness)
+      continue;
+
+    // Require PredReg to be dead after CondBr (not live-out of MBB).
+    LivePhysRegs LiveOut(*TRI);
+    LiveOut.addLiveOuts(MBB);
+    if (LiveOut.contains(PredReg))
+      continue;
+
+    // Scan backward from CondBr for the defining compare (Case A: single
+    // dual-complement compare; Case B: short-circuit .or / .and parallel chain).
+    SmallVector<MachineInstr *, 4> ParChain;
+    bool ChainIsOr = false;
+    bool ChainIsAnd = false;
+    MachineInstr *BaseDefMI = nullptr;
+    bool SafeToInvert = true;
+
+    for (auto It = CondBr->getIterator(); It != MBB.begin();) {
+      --It;
+      MachineInstr &Cur = *It;
+      if (Cur.isDebugInstr() || Cur.isMetaInstruction())
+        continue;
+      unsigned CurOpc = Cur.getOpcode();
+      if (Cur.isInlineAsm() || CurOpc == IA64::MOV_FROM_PR ||
+          CurOpc == IA64::PSEUDO_PR_SAVE || CurOpc == IA64::PSEUDO_GETREG) {
+        SafeToInvert = false;
+        break;
+      }
+
+      bool ClobbersP = IA64InstrInfo::instrClobbersPredReg(Cur, PredReg, TRI);
+      bool ReadsP = Cur.readsRegister(PredReg, TRI);
+
+      if (!ClobbersP) {
+        if (ReadsP) {
+          SafeToInvert = false;
+          break;
+        }
+        continue;
+      }
+
+      // Check for Case A / base of Case B: unconditional dual-complement cmp.
+      if (IA64InstrInfo::isDualComplementCompare(Cur)) {
+        BaseDefMI = &Cur;
+        break;
+      }
+
+      // Check for Case B: unconditional parallel .or or .and compare targeting
+      // (PredReg, P0) whose only read of PredReg is its implicit RMW use.
+      int PIdx = Cur.findFirstPredOperandIdx();
+      bool Uncond = (PIdx != -1 && Cur.getOperand(PIdx).isReg() &&
+                     Cur.getOperand(PIdx).getReg() == IA64::P0);
+      if (Uncond && Cur.isCompare() && Cur.getNumOperands() >= 2 &&
+          Cur.getOperand(0).isReg() && Cur.getOperand(0).isDef() &&
+          Cur.getOperand(0).getReg() == PredReg &&
+          Cur.getOperand(1).isReg() && Cur.getOperand(1).isDef() &&
+          Cur.getOperand(1).getReg() == IA64::P0) {
+        if (mapOrCmpToOrAndcm(CurOpc) != 0 && !ChainIsAnd) {
+          ChainIsOr = true;
+          ParChain.push_back(&Cur);
+          continue;
+        }
+        if (mapAndCmpToInvOr(CurOpc) != 0 && !ChainIsOr) {
+          ChainIsAnd = true;
+          ParChain.push_back(&Cur);
+          continue;
+        }
+      }
+
+      SafeToInvert = false;
+      break;
+    }
+
+    if (!SafeToInvert || !BaseDefMI)
+      continue;
+
+    MachineOperand &Op0 = BaseDefMI->getOperand(0);
+    MachineOperand &Op1 = BaseDefMI->getOperand(1);
+    if (!Op0.getReg().isPhysical() || !Op1.getReg().isPhysical())
+      continue;
+
+    MachineOperand *MainOp = nullptr;
+    MachineOperand *OtherOp = nullptr;
+    if (Op0.getReg() == PredReg) {
+      MainOp = &Op0;
+      OtherOp = &Op1;
+    } else if (Op1.getReg() == PredReg) {
+      MainOp = &Op1;
+      OtherOp = &Op0;
+    } else {
+      continue;
+    }
+    if (MainOp->isDead())
+      continue;
+
+    // Ensure the complement slot on BaseDefMI is p0 or completely unused.
+    MCRegister OtherReg = OtherOp->getReg().asMCReg();
+    if (OtherReg != IA64::P0) {
+      if (LiveOut.contains(OtherReg))
+        continue;
+      bool OtherUsed = false;
+      for (auto Fwd = std::next(BaseDefMI->getIterator()), End = MBB.instr_end();
+           Fwd != End; ++Fwd) {
+        if (Fwd->isDebugInstr() || Fwd->isMetaInstruction())
+          continue;
+        if (Fwd->readsRegister(OtherReg, TRI)) {
+          OtherUsed = true;
+          break;
+        }
+        if (IA64InstrInfo::isDualComplementCompare(*Fwd) &&
+            (Fwd->getOperand(0).getReg() == OtherReg ||
+             Fwd->getOperand(1).getReg() == OtherReg))
+          break;
+      }
+      if (OtherUsed)
+        continue;
+      OtherOp->setReg(IA64::P0);
+      OtherOp->setIsDead(true);
+      OtherOp->setIsRenamable(false);
+    }
+
+    // Apply Case A (single compare) or Case B (De Morgan parallel chain).
+    if (ParChain.empty()) {
+      swapCompareDefTargets(*BaseDefMI);
+      redirectCondToFBB(PredReg);
+    } else if (ChainIsOr) {
+      swapCompareDefTargets(*BaseDefMI);
+      for (MachineInstr *ParMI : ParChain) {
+        unsigned NewOpc = mapOrCmpToOrAndcm(ParMI->getOpcode());
+        assert(NewOpc != 0 && "Missing .or -> .or.andcm mapping");
+        ParMI->setDesc(TII.get(NewOpc));
+        swapCompareDefTargets(*ParMI);
+      }
+      redirectCondToFBB(PredReg);
+    } else if (ChainIsAnd) {
+      swapCompareDefTargets(*BaseDefMI);
+      for (MachineInstr *ParMI : ParChain) {
+        unsigned NewOpc = mapAndCmpToInvOr(ParMI->getOpcode());
+        assert(NewOpc != 0 && "Missing .and -> inverted .or mapping");
+        ParMI->setDesc(TII.get(NewOpc));
+      }
+      redirectCondToFBB(PredReg);
+    }
+  }
+
+  return Changed;
+}
+
+/// Return true if executing \p MI can clobber the caller's global pointer (r1).
+/// Same-image direct calls (local linkage or strong DSO-local definitions in
+/// this translation unit) share the caller's gp and return with gp intact per
+/// the SCRA psABI contract.
+static bool callClobbersGP(const MachineInstr &MI, const IA64Subtarget &STI) {
+  if (STI.hasConstantGP() || STI.hasAutoPIC())
+    return false;
+  unsigned Opc = MI.getOpcode();
+  if (Opc == IA64::PSEUDO_CALL_INDIRECT)
+    return true;
+  if (Opc != IA64::PSEUDO_CALL_DIRECT && Opc != IA64::PSEUDO_CALL_LONG)
+    return false;
+  if (MI.getNumOperands() < 1 || !MI.getOperand(0).isGlobal())
+    return true;
+  const GlobalValue *GV = MI.getOperand(0).getGlobal();
+  if (!GV)
+    return true;
+  if (const auto *CalleeFn = dyn_cast<Function>(GV);
+      CalleeFn && CalleeFn->hasFnAttribute(Attribute::Naked))
+    return true;
+  bool SameImage = GV->hasLocalLinkage() ||
+                   (GV->isDSOLocal() && !GV->isDeclarationForLinker() &&
+                    !GV->isInterposable());
+  return !SameImage;
+}
+
+/// Demand-driven backward liveness dataflow for global pointer `gp` (R1).
+/// Returns the exact set of GP-clobbering call instructions that must emit
+/// `mov r1 = rSaveGp` immediately after returning.
+/// Enforces SCRA psABI §8.5.3: if MF contains any GP-clobbering call, every
+/// return / tail-call marks R1 live so callers relying on same-TU direct-call
+/// gp preservation always observe their r1 intact on return.
+static SmallPtrSet<const MachineInstr *, 16>
+computeCallsNeedingGPRestore(const MachineFunction &MF,
+                             const IA64Subtarget &STI,
+                             const IA64InstrInfo &TII,
+                             const TargetRegisterInfo *TRI,
+                             const IA64MachineFunctionInfo *IA64MFI) {
+  SmallPtrSet<const MachineInstr *, 16> NeedRestore;
+  if (!IA64MFI->getSaveGpReg() || STI.hasConstantGP() || STI.hasAutoPIC())
+    return NeedRestore;
+
+  bool HasClobbersGP = false;
+  for (const MachineBasicBlock &MBB : MF) {
+    for (const MachineInstr &MI : MBB) {
+      if (callClobbersGP(MI, STI)) {
+        HasClobbersGP = true;
+        break;
+      }
+    }
+    if (HasClobbersGP)
+      break;
+  }
+  if (!HasClobbersGP)
+    return NeedRestore;
+
+  auto stepBackwardR1 = [&](const MachineInstr &MI, bool LiveR1) -> bool {
+    if (MI.isDebugInstr() || MI.isMetaInstruction())
+      return LiveR1;
+    unsigned Opc = MI.getOpcode();
+    switch (Opc) {
+    case IA64::PSEUDO_CALL_INDIRECT:
+      // Indirect call loads callee's gp from [fptr + 8] into r1 without
+      // reading caller's r1 (kills r1 backward).
+      return false;
+    case IA64::PSEUDO_CALL_DIRECT:
+    case IA64::PSEUDO_CALL_LONG:
+    case IA64::PSEUDO_TAIL_CALL:
+    case IA64::PSEUDO_RET:
+    case IA64::PSEUDO_RET_COND:
+    case IA64::CLEANUPRET:
+    case IA64::CATCHRET:
+    case IA64::PSEUDO_LOAD_GLOBAL_ADDR:
+    case IA64::PSEUDO_LOAD_FPTR:
+    case IA64::PSEUDO_GETREG:
+      return true;
+    case IA64::PSEUDO_CHKSTK:
+    case IA64::PSEUDO_CHKSTK_REG:
+      return LiveR1;
+    default:
+      break;
+    }
+    if (MI.isInlineAsm() || MI.isReturn())
+      return true;
+    if (MI.readsRegister(IA64::R1, TRI))
+      return true;
+    if (!TII.isPredicated(MI) && MI.definesRegister(IA64::R1, TRI))
+      return false;
+    if (MI.isCall())
+      return true;
+    return LiveR1;
+  };
+
+  DenseMap<const MachineBasicBlock *, bool> LiveInR1, LiveOutR1;
+  for (const MachineBasicBlock &MBB : MF) {
+    LiveInR1[&MBB] = false;
+    LiveOutR1[&MBB] = false;
+  }
+
+  bool ChangedDF = true;
+  while (ChangedDF) {
+    ChangedDF = false;
+    for (const MachineBasicBlock &MBB : llvm::reverse(MF)) {
+      bool Out = false;
+      for (const MachineBasicBlock *Succ : MBB.successors()) {
+        if (LiveInR1[Succ]) {
+          Out = true;
+          break;
+        }
+      }
+      bool Cur = Out;
+      for (auto It = MBB.rbegin(), End = MBB.rend(); It != End; ++It)
+        Cur = stepBackwardR1(*It, Cur);
+      if (Out != LiveOutR1[&MBB] || Cur != LiveInR1[&MBB]) {
+        LiveOutR1[&MBB] = Out;
+        LiveInR1[&MBB] = Cur;
+        ChangedDF = true;
+      }
+    }
+  }
+
+  for (const MachineBasicBlock &MBB : MF) {
+    bool LiveR1 = LiveOutR1[&MBB];
+    for (auto It = MBB.rbegin(), End = MBB.rend(); It != End; ++It) {
+      if (callClobbersGP(*It, STI) && LiveR1)
+        NeedRestore.insert(&*It);
+      LiveR1 = stepBackwardR1(*It, LiveR1);
+    }
+  }
+
+  return NeedRestore;
+}
+
 static bool runIA64ExpandPseudo(MachineFunction &MF,
                                 const MachineBranchProbabilityInfo *MBPI) {
   const IA64Subtarget &STI = MF.getSubtarget<IA64Subtarget>();
@@ -1557,7 +2290,9 @@ static bool runIA64ExpandPseudo(MachineFunction &MF,
   const TargetRegisterInfo *TRI = STI.getRegisterInfo();
   IA64MachineFunctionInfo *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>();
 
-  bool Changed = false;
+  bool Changed = invertFallthroughBranches(MF, TII, TRI);
+  SmallPtrSet<const MachineInstr *, 16> CallsNeedingGPRestore =
+      computeCallsNeedingGPRestore(MF, STI, TII, TRI, IA64MFI);
 
   for (MachineBasicBlock &MBB : MF) {
     for (auto I = MBB.begin(), E = MBB.end(); I != E;) {
@@ -1646,6 +2381,18 @@ static bool runIA64ExpandPseudo(MachineFunction &MF,
         Changed = true;
         break;
 
+      case IA64::PSEUDO_DIV_CORE32:
+        expandDivCore32(MBB, MI, TII);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+
+      case IA64::PSEUDO_DIV_CORE64:
+        expandDivCore64(MBB, MI, TII);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+
       case IA64::PSEUDO_SDIV64:
         expandIntDivRem64(MBB, MI, TII, /*IsSigned=*/true, /*IsRem=*/false);
         MI.eraseFromParent();
@@ -1682,7 +2429,8 @@ static bool runIA64ExpandPseudo(MachineFunction &MF,
                           .addReg(IA64::R12, RegState::Implicit)
                           .setMIFlags(MIFlags);
         copyCallImplicitOperands(MI, CallMI);
-        emitGPRestoreIfNeeded(MBB, MI, DL, TII, IA64MFI, MIFlags);
+        if (CallsNeedingGPRestore.contains(&MI))
+          emitGPRestoreIfNeeded(MBB, MI, DL, TII, IA64MFI, MIFlags);
         MI.eraseFromParent();
         Changed = true;
         break;
@@ -1776,7 +2524,8 @@ static bool runIA64ExpandPseudo(MachineFunction &MF,
                 .addReg(IA64::R12, RegState::Implicit)
                 .setMIFlags(MIFlags);
         copyCallImplicitOperands(MI, CallMI, /*SkipB6Def=*/true);
-        emitGPRestoreIfNeeded(MBB, MI, DL, TII, IA64MFI, MIFlags);
+        if (CallsNeedingGPRestore.contains(&MI))
+          emitGPRestoreIfNeeded(MBB, MI, DL, TII, IA64MFI, MIFlags);
         MI.eraseFromParent();
         Changed = true;
         break;

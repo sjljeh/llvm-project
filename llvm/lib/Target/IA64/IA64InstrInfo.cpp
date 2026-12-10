@@ -837,15 +837,16 @@ bool IA64InstrInfo::analyzeBranch(MachineBasicBlock &MBB,
   MachineInstr *CondBr = nullptr;
 
   // Expose counted-loop branches (`PSEUDO_BR_CLOOP` / `BR_CLOOP_*`) to pre-RA
-  // MachinePipeliner (ModuloScheduleExpander) and post-expand BranchRelaxation,
-  // while keeping them unanalyzable during post-RA IfConversion so IfConverter
-  // never attempts to predicate instructions using a br.cloop condition.
+  // MachinePipeliner, post-RA BranchFolder, MachineBlockPlacement, and
+  // BranchRelaxation, while keeping them unanalyzable only during post-RA
+  // IfConverter so IfConverter never predicates instructions on br.cloop.
   const MachineFunction *MF = MBB.getParent();
   const IA64MachineFunctionInfo *IA64MFI =
       MF->getInfo<IA64MachineFunctionInfo>();
   const bool AllowCloop =
       !MF->getProperties().hasNoVRegs() ||
-      (IA64MFI && IA64MFI->getExpandedPseudos());
+      (IA64MFI &&
+       (!IA64MFI->isInIfConverter() || IA64MFI->getExpandedPseudos()));
 
   for (unsigned Idx = 0, E = Terms.size(); Idx < E; ++Idx) {
     MachineInstr *MI = Terms[Idx];
@@ -1193,7 +1194,8 @@ unsigned IA64InstrInfo::removeBranch(MachineBasicBlock &MBB,
       MF->getInfo<IA64MachineFunctionInfo>();
   const bool AllowCloop =
       !MF->getProperties().hasNoVRegs() ||
-      (IA64MFI && IA64MFI->getExpandedPseudos());
+      (IA64MFI &&
+       (!IA64MFI->isInIfConverter() || IA64MFI->getExpandedPseudos()));
 
   while (I != MBB.begin()) {
     --I;
@@ -3055,6 +3057,10 @@ unsigned IA64InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
     case IA64::PSEUDO_PRED_AND:
     case IA64::PSEUDO_PRED_XOR:
       return 48;
+    case IA64::PSEUDO_DIV_CORE32:
+      return 112;
+    case IA64::PSEUDO_DIV_CORE64:
+      return 176;
     case IA64::PSEUDO_SDIV64:
     case IA64::PSEUDO_UDIV64:
     case IA64::PSEUDO_SREM64:

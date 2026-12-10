@@ -29,6 +29,22 @@
 
 using namespace llvm;
 
+static bool hasNonTrivialStaticAlloca(const Function &Fn,
+                                      const DataLayout &DL) {
+  if (Fn.isDeclaration())
+    return false;
+  for (const Instruction &I : Fn.getEntryBlock()) {
+    const auto *AI = dyn_cast<AllocaInst>(&I);
+    if (!AI || !AI->isStaticAlloca())
+      continue;
+    if (std::optional<TypeSize> Sz = AI->getAllocationSize(DL)) {
+      if (!Sz->isScalable() && Sz->getFixedValue() > 16)
+        return true;
+    }
+  }
+  return false;
+}
+
 unsigned IA64TTIImpl::getInlineCallPenalty(const Function *F,
                                            const CallBase &Call,
                                            unsigned DefaultCallPenalty) const {
@@ -39,24 +55,34 @@ unsigned IA64TTIImpl::getInlineCallPenalty(const Function *F,
 
   // When pricing a nested call inside a callee being analyzed for inlining
   // into Caller F (F != Call.getCaller()), raise the penalty if Caller F is
-  // already large so we avoid merging multiple call-heavy functions past
-  // Itanium's 96-GR hardware RSE window while keeping small leaf helpers cheap.
+  // already large (to avoid inflating IA-64's RSE stacked frame) or if the
+  // callee brings a non-trivial static stack alloca (> 16 bytes) into a
+  // zero-alloca caller (forcing a stack frame & stack-protector overhead).
   if (F != Call.getCaller()) {
+    unsigned Penalty = DefaultCallPenalty;
     if (CallerInsts > 350)
-      return DefaultCallPenalty + 75;
-    if (CallerInsts > 200)
-      return DefaultCallPenalty + 40;
-    return DefaultCallPenalty;
+      Penalty += 75;
+    else if (CallerInsts > 200)
+      Penalty += 40;
+    const Function *Callee = Call.getCaller();
+    if (Callee && !Callee->hasFnAttribute(Attribute::AlwaysInline) &&
+        hasNonTrivialStaticAlloca(*Callee, DL) &&
+        !hasNonTrivialStaticAlloca(*F, DL))
+      Penalty += 100;
+    return Penalty;
   }
 
   // When pricing the candidate callsite itself (F == Call.getCaller()), IA-64's
-  // hardware RSE makes direct calls cheap; reduce call-elimination savings on
-  // already-large callers calling non-trivial callees.
-  if (CallerInsts > 250) {
-    if (const Function *Callee = Call.getCalledFunction();
-        Callee && !Callee->isDeclaration() &&
-        !Callee->hasFnAttribute(Attribute::AlwaysInline) &&
-        Callee->getInstructionCount() > 50)
+  // hardware RSE makes direct calls cheap; eliminate call-elimination savings
+  // when inlining a callee with a >16-byte static stack alloca into a caller
+  // with none, and reduce savings on already-large callers.
+  if (const Function *Callee = Call.getCalledFunction();
+      Callee && !Callee->isDeclaration() &&
+      !Callee->hasFnAttribute(Attribute::AlwaysInline)) {
+    if (hasNonTrivialStaticAlloca(*Callee, DL) &&
+        !hasNonTrivialStaticAlloca(*F, DL))
+      return 0U;
+    if (CallerInsts > 250 && Callee->getInstructionCount() > 50)
       return std::min(DefaultCallPenalty, 5U);
   }
   return DefaultCallPenalty;
@@ -92,6 +118,7 @@ void IA64TTIImpl::getUnrollingPreferences(
 
   bool HasCall = false;
   bool HasFP = false;
+  bool HasIntDiv = false;
   unsigned InstCount = 0;
   for (const BasicBlock *BB : L->blocks()) {
     for (const Instruction &I : *BB) {
@@ -103,8 +130,28 @@ void IA64TTIImpl::getUnrollingPreferences(
           HasCall = true;
       } else if (I.getType()->isFloatingPointTy()) {
         HasFP = true;
+      } else {
+        unsigned Opc = I.getOpcode();
+        if ((Opc == Instruction::SDiv || Opc == Instruction::UDiv ||
+             Opc == Instruction::SRem || Opc == Instruction::URem) &&
+            !isa<ConstantInt>(I.getOperand(1)))
+          HasIntDiv = true;
       }
     }
+  }
+
+  // Cap full unrolling so byte/word fill loops stay compact br.cloop kernels
+  // instead of exploding stacked GR demand and I-cache footprint.
+  UP.Threshold = HasFP ? 150 : 48;
+  UP.FullUnrollMaxCount = HasFP ? 16 : 8;
+
+  // Never duplicate multi-bundle inline Newton-Raphson integer divisions via
+  // partial or runtime unrolling.
+  if (HasIntDiv) {
+    UP.Runtime = false;
+    UP.Partial = false;
+    UP.MaxCount = 1;
+    return;
   }
 
   // In-order 6/12-wide EPIC cores rely on unrolling + multi-accumulator
@@ -129,15 +176,16 @@ void IA64TTIImpl::getUnrollingPreferences(
   UP.DefaultUnrollRuntimeCount = 4;
   UP.PartialThreshold = ST->isPoulson() ? 160 : 120;
   // Coordinate unrolling with Swing Modulo Scheduling (MachinePipeliner):
-  // avoid over-unrolling compact single-BB counted loops so SWP can form
-  // tight multi-stage kernels without blowing register pressure.
+  // avoid runtime-unrolling compact single-BB counted loops so SWP and
+  // br.cloop form tight kernels without remainder bloat.
   bool SwpCandidate =
       isIA64PipelinerEnabled() && OptLevel >= CodeGenOptLevel::Default &&
       L->isInnermost() && L->getNumBlocks() == 1 && InstCount <= 20 &&
       SE.hasLoopInvariantBackedgeTakenCount(L);
   if (SwpCandidate) {
-    UP.DefaultUnrollRuntimeCount = HasFP ? 2 : 4;
-    UP.MaxCount = HasFP ? 2 : 4;
+    UP.Runtime = false;
+    UP.UnrollRemainder = false;
+    UP.MaxCount = 2;
   } else if (L->isInnermost() && L->getNumBlocks() == 1 && InstCount <= 20) {
     UP.MaxCount = HasFP ? 4 : 8;
   } else {
@@ -433,6 +481,12 @@ InstructionCost IA64TTIImpl::getArithmeticInstrCost(
       if (Opcode == Instruction::UDiv && Opd2Info.isConstant() &&
           Opd2Info.isPowerOf2())
         return 1;
+      bool IsConstRHS = Opd2Info.isConstant() ||
+                        (CtxI && CtxI->getNumOperands() >= 2 &&
+                         isa<ConstantInt>(CtxI->getOperand(1)));
+      if (!IsConstRHS && (CostKind == TTI::TCK_CodeSize ||
+                          CostKind == TTI::TCK_SizeAndLatency))
+        return Ty->getIntegerBitWidth() <= 32 ? 12 : 18;
       // High cost reflects inline frcpa.s1 Newton-Raphson sequence (~35 cyc)
       // so middle-end aggressively strength-reduces divides.
       return 35;
@@ -444,6 +498,12 @@ InstructionCost IA64TTIImpl::getArithmeticInstrCost(
       if (Opcode == Instruction::URem && Opd2Info.isConstant() &&
           Opd2Info.isPowerOf2())
         return 1;
+      bool IsConstRHS = Opd2Info.isConstant() ||
+                        (CtxI && CtxI->getNumOperands() >= 2 &&
+                         isa<ConstantInt>(CtxI->getOperand(1)));
+      if (!IsConstRHS && (CostKind == TTI::TCK_CodeSize ||
+                          CostKind == TTI::TCK_SizeAndLatency))
+        return Ty->getIntegerBitWidth() <= 32 ? 12 : 18;
       return 38;
     }
     break;

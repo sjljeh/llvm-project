@@ -27,6 +27,7 @@
 
 #include "IA64.h"
 #include "IA64InstrInfo.h"
+#include "IA64MachineFunctionInfo.h"
 #include "IA64Subtarget.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
@@ -44,6 +45,7 @@
 #include "llvm/InitializePasses.h"
 #include "llvm/PassRegistry.h"
 #include "llvm/Support/MathExtras.h"
+#include <algorithm>
 #include <cstdint>
 
 #define DEBUG_TYPE "ia64-load-pair-opt"
@@ -1542,7 +1544,615 @@ static bool optimizeMBBPostInc(MachineBasicBlock &MBB,
   return Changed;
 }
 
+/// Return the guaranteed zero-extended bit width (8, 16, or 32) of Op0 of an
+/// unconditional IA-64 instruction, or 64 if unknown.
+static uint8_t getZeroExtDefWidth(const MachineInstr &MI) {
+  switch (MI.getOpcode()) {
+  case IA64::LD1:
+  case IA64::LD1_NT1:
+  case IA64::LD1_NTA:
+  case IA64::LD1_REG:
+  case IA64::LD1_NT1_REG:
+  case IA64::LD1_NTA_REG:
+  case IA64::LD1_IMM:
+  case IA64::LD1_NT1_IMM:
+  case IA64::LD1_NTA_IMM:
+  case IA64::LD1_S:
+  case IA64::LD1_S_NT1:
+  case IA64::LD1_S_NTA:
+  case IA64::LD1_S_REG:
+  case IA64::LD1_S_NT1_REG:
+  case IA64::LD1_S_NTA_REG:
+  case IA64::LD1_S_IMM:
+  case IA64::LD1_S_NT1_IMM:
+  case IA64::LD1_S_NTA_IMM:
+  case IA64::LD1_A:
+  case IA64::LD1_A_NT1:
+  case IA64::LD1_A_NTA:
+  case IA64::LD1_A_REG:
+  case IA64::LD1_A_NT1_REG:
+  case IA64::LD1_A_NTA_REG:
+  case IA64::LD1_A_IMM:
+  case IA64::LD1_A_NT1_IMM:
+  case IA64::LD1_A_NTA_IMM:
+  case IA64::LD1_SA:
+  case IA64::LD1_SA_NT1:
+  case IA64::LD1_SA_NTA:
+  case IA64::LD1_SA_REG:
+  case IA64::LD1_SA_NT1_REG:
+  case IA64::LD1_SA_NTA_REG:
+  case IA64::LD1_SA_IMM:
+  case IA64::LD1_SA_NT1_IMM:
+  case IA64::LD1_SA_NTA_IMM:
+  case IA64::LD1_BIAS:
+  case IA64::LD1_BIAS_NT1:
+  case IA64::LD1_BIAS_NTA:
+  case IA64::LD1_BIAS_REG:
+  case IA64::LD1_BIAS_NT1_REG:
+  case IA64::LD1_BIAS_NTA_REG:
+  case IA64::LD1_BIAS_IMM:
+  case IA64::LD1_BIAS_NT1_IMM:
+  case IA64::LD1_BIAS_NTA_IMM:
+  case IA64::LD1_ACQ:
+  case IA64::LD1_ACQ_NT1:
+  case IA64::LD1_ACQ_NTA:
+  case IA64::LD1_ACQ_REG:
+  case IA64::LD1_ACQ_NT1_REG:
+  case IA64::LD1_ACQ_NTA_REG:
+  case IA64::LD1_ACQ_IMM:
+  case IA64::LD1_ACQ_NT1_IMM:
+  case IA64::LD1_ACQ_NTA_IMM:
+  case IA64::LD1_C_CLR:
+  case IA64::LD1_C_CLR_NT1:
+  case IA64::LD1_C_CLR_NTA:
+  case IA64::LD1_C_NC:
+  case IA64::LD1_C_NC_NT1:
+  case IA64::LD1_C_NC_NTA:
+  case IA64::LD1_C_CLR_ACQ:
+  case IA64::LD1_C_CLR_ACQ_NT1:
+  case IA64::LD1_C_CLR_ACQ_NTA:
+  case IA64::CMPXCHG1_ACQ:
+  case IA64::CMPXCHG1_ACQ_NT1:
+  case IA64::CMPXCHG1_ACQ_NTA:
+  case IA64::CMPXCHG1_REL:
+  case IA64::CMPXCHG1_REL_NT1:
+  case IA64::CMPXCHG1_REL_NTA:
+  case IA64::XCHG1:
+  case IA64::XCHG1_NT1:
+  case IA64::XCHG1_NTA:
+  case IA64::ZXT1:
+    return 8;
+
+  case IA64::LD2:
+  case IA64::LD2_NT1:
+  case IA64::LD2_NTA:
+  case IA64::LD2_REG:
+  case IA64::LD2_NT1_REG:
+  case IA64::LD2_NTA_REG:
+  case IA64::LD2_IMM:
+  case IA64::LD2_NT1_IMM:
+  case IA64::LD2_NTA_IMM:
+  case IA64::LD2_S:
+  case IA64::LD2_S_NT1:
+  case IA64::LD2_S_NTA:
+  case IA64::LD2_S_REG:
+  case IA64::LD2_S_NT1_REG:
+  case IA64::LD2_S_NTA_REG:
+  case IA64::LD2_S_IMM:
+  case IA64::LD2_S_NT1_IMM:
+  case IA64::LD2_S_NTA_IMM:
+  case IA64::LD2_A:
+  case IA64::LD2_A_NT1:
+  case IA64::LD2_A_NTA:
+  case IA64::LD2_A_REG:
+  case IA64::LD2_A_NT1_REG:
+  case IA64::LD2_A_NTA_REG:
+  case IA64::LD2_A_IMM:
+  case IA64::LD2_A_NT1_IMM:
+  case IA64::LD2_A_NTA_IMM:
+  case IA64::LD2_SA:
+  case IA64::LD2_SA_NT1:
+  case IA64::LD2_SA_NTA:
+  case IA64::LD2_SA_REG:
+  case IA64::LD2_SA_NT1_REG:
+  case IA64::LD2_SA_NTA_REG:
+  case IA64::LD2_SA_IMM:
+  case IA64::LD2_SA_NT1_IMM:
+  case IA64::LD2_SA_NTA_IMM:
+  case IA64::LD2_BIAS:
+  case IA64::LD2_BIAS_NT1:
+  case IA64::LD2_BIAS_NTA:
+  case IA64::LD2_BIAS_REG:
+  case IA64::LD2_BIAS_NT1_REG:
+  case IA64::LD2_BIAS_NTA_REG:
+  case IA64::LD2_BIAS_IMM:
+  case IA64::LD2_BIAS_NT1_IMM:
+  case IA64::LD2_BIAS_NTA_IMM:
+  case IA64::LD2_ACQ:
+  case IA64::LD2_ACQ_NT1:
+  case IA64::LD2_ACQ_NTA:
+  case IA64::LD2_ACQ_REG:
+  case IA64::LD2_ACQ_NT1_REG:
+  case IA64::LD2_ACQ_NTA_REG:
+  case IA64::LD2_ACQ_IMM:
+  case IA64::LD2_ACQ_NT1_IMM:
+  case IA64::LD2_ACQ_NTA_IMM:
+  case IA64::LD2_C_CLR:
+  case IA64::LD2_C_CLR_NT1:
+  case IA64::LD2_C_CLR_NTA:
+  case IA64::LD2_C_NC:
+  case IA64::LD2_C_NC_NT1:
+  case IA64::LD2_C_NC_NTA:
+  case IA64::LD2_C_CLR_ACQ:
+  case IA64::LD2_C_CLR_ACQ_NT1:
+  case IA64::LD2_C_CLR_ACQ_NTA:
+  case IA64::CMPXCHG2_ACQ:
+  case IA64::CMPXCHG2_ACQ_NT1:
+  case IA64::CMPXCHG2_ACQ_NTA:
+  case IA64::CMPXCHG2_REL:
+  case IA64::CMPXCHG2_REL_NT1:
+  case IA64::CMPXCHG2_REL_NTA:
+  case IA64::XCHG2:
+  case IA64::XCHG2_NT1:
+  case IA64::XCHG2_NTA:
+  case IA64::ZXT2:
+    return 16;
+
+  case IA64::LD4:
+  case IA64::LD4_NT1:
+  case IA64::LD4_NTA:
+  case IA64::LD4_REG:
+  case IA64::LD4_NT1_REG:
+  case IA64::LD4_NTA_REG:
+  case IA64::LD4_IMM:
+  case IA64::LD4_NT1_IMM:
+  case IA64::LD4_NTA_IMM:
+  case IA64::LD4_S:
+  case IA64::LD4_S_NT1:
+  case IA64::LD4_S_NTA:
+  case IA64::LD4_S_REG:
+  case IA64::LD4_S_NT1_REG:
+  case IA64::LD4_S_NTA_REG:
+  case IA64::LD4_S_IMM:
+  case IA64::LD4_S_NT1_IMM:
+  case IA64::LD4_S_NTA_IMM:
+  case IA64::LD4_A:
+  case IA64::LD4_A_NT1:
+  case IA64::LD4_A_NTA:
+  case IA64::LD4_A_REG:
+  case IA64::LD4_A_NT1_REG:
+  case IA64::LD4_A_NTA_REG:
+  case IA64::LD4_A_IMM:
+  case IA64::LD4_A_NT1_IMM:
+  case IA64::LD4_A_NTA_IMM:
+  case IA64::LD4_SA:
+  case IA64::LD4_SA_NT1:
+  case IA64::LD4_SA_NTA:
+  case IA64::LD4_SA_REG:
+  case IA64::LD4_SA_NT1_REG:
+  case IA64::LD4_SA_NTA_REG:
+  case IA64::LD4_SA_IMM:
+  case IA64::LD4_SA_NT1_IMM:
+  case IA64::LD4_SA_NTA_IMM:
+  case IA64::LD4_BIAS:
+  case IA64::LD4_BIAS_NT1:
+  case IA64::LD4_BIAS_NTA:
+  case IA64::LD4_BIAS_REG:
+  case IA64::LD4_BIAS_NT1_REG:
+  case IA64::LD4_BIAS_NTA_REG:
+  case IA64::LD4_BIAS_IMM:
+  case IA64::LD4_BIAS_NT1_IMM:
+  case IA64::LD4_BIAS_NTA_IMM:
+  case IA64::LD4_ACQ:
+  case IA64::LD4_ACQ_NT1:
+  case IA64::LD4_ACQ_NTA:
+  case IA64::LD4_ACQ_REG:
+  case IA64::LD4_ACQ_NT1_REG:
+  case IA64::LD4_ACQ_NTA_REG:
+  case IA64::LD4_ACQ_IMM:
+  case IA64::LD4_ACQ_NT1_IMM:
+  case IA64::LD4_ACQ_NTA_IMM:
+  case IA64::LD4_C_CLR:
+  case IA64::LD4_C_CLR_NT1:
+  case IA64::LD4_C_CLR_NTA:
+  case IA64::LD4_C_NC:
+  case IA64::LD4_C_NC_NT1:
+  case IA64::LD4_C_NC_NTA:
+  case IA64::LD4_C_CLR_ACQ:
+  case IA64::LD4_C_CLR_ACQ_NT1:
+  case IA64::LD4_C_CLR_ACQ_NTA:
+  case IA64::CMPXCHG4_ACQ:
+  case IA64::CMPXCHG4_ACQ_NT1:
+  case IA64::CMPXCHG4_ACQ_NTA:
+  case IA64::CMPXCHG4_REL:
+  case IA64::CMPXCHG4_REL_NT1:
+  case IA64::CMPXCHG4_REL_NTA:
+  case IA64::XCHG4:
+  case IA64::XCHG4_NT1:
+  case IA64::XCHG4_NTA:
+  case IA64::FETCHADD4_ACQ:
+  case IA64::FETCHADD4_ACQ_NT1:
+  case IA64::FETCHADD4_ACQ_NTA:
+  case IA64::FETCHADD4_REL:
+  case IA64::FETCHADD4_REL_NT1:
+  case IA64::FETCHADD4_REL_NTA:
+  case IA64::ZXT4:
+    return 32;
+
+  case IA64::AND_IMM:
+    if (MI.getOperand(1).isImm() && MI.getOperand(1).getImm() >= 0)
+      return 8;
+    return 64;
+
+  case IA64::EXTR_U:
+    if (MI.getOperand(3).isImm()) {
+      int64_t Len = MI.getOperand(3).getImm();
+      if (Len <= 8)
+        return 8;
+      if (Len <= 16)
+        return 16;
+      if (Len <= 32)
+        return 32;
+    }
+    return 64;
+
+  case IA64::ADDS:
+  case IA64::ADDL:
+    if (MI.getOperand(1).isImm() && MI.getOperand(2).isReg() &&
+        MI.getOperand(2).getReg() == IA64::R0) {
+      int64_t Imm = MI.getOperand(1).getImm();
+      if (Imm >= 0 && Imm <= 0xFF)
+        return 8;
+      if (Imm >= 0 && Imm <= 0xFFFF)
+        return 16;
+      if (Imm >= 0 && Imm <= 0xFFFFFFFFLL)
+        return 32;
+    }
+    return 64;
+
+  default:
+    return 64;
+  }
+}
+
+/// Return true if every read of \p Reg by \p MI strictly consumes only bits
+/// [31:0] (ignoring bits [63:32]) per Intel Itanium SDM Vol. 3.
+static bool is32BitOnlyConsumer(const MachineInstr &MI, MCRegister Reg,
+                                const TargetRegisterInfo *TRI) {
+  if (MI.isInlineAsm() || MI.isCall() || MI.isReturn() || MI.isBranch())
+    return false;
+
+  unsigned Opc = MI.getOpcode();
+  auto isAllowedUseOpIdx = [&](unsigned Idx) -> bool {
+    switch (Opc) {
+    case IA64::CMP4_EQ:
+    case IA64::CMP4_EQ_UNC:
+    case IA64::CMP4_EQ_AND:
+    case IA64::CMP4_EQ_OR:
+    case IA64::CMP4_EQ_OR_ANDCM:
+    case IA64::CMP4_NE_AND:
+    case IA64::CMP4_NE_OR:
+    case IA64::CMP4_NE_OR_ANDCM:
+    case IA64::CMP4_LT:
+    case IA64::CMP4_LT_UNC:
+    case IA64::CMP4_LTU:
+    case IA64::CMP4_LTU_UNC:
+      return Idx == 2 || Idx == 3;
+
+    case IA64::CMP4_EQ_IMM:
+    case IA64::CMP4_EQ_UNC_IMM:
+    case IA64::CMP4_EQ_AND_IMM:
+    case IA64::CMP4_EQ_OR_IMM:
+    case IA64::CMP4_EQ_OR_ANDCM_IMM:
+    case IA64::CMP4_NE_AND_IMM:
+    case IA64::CMP4_NE_OR_IMM:
+    case IA64::CMP4_NE_OR_ANDCM_IMM:
+    case IA64::CMP4_LT_IMM:
+    case IA64::CMP4_LT_UNC_IMM:
+    case IA64::CMP4_LTU_IMM:
+    case IA64::CMP4_LTU_UNC_IMM:
+      return Idx == 3;
+
+    case IA64::CMP4_GT_AND_Z:
+    case IA64::CMP4_LE_AND_Z:
+    case IA64::CMP4_GE_AND_Z:
+    case IA64::CMP4_LT_AND_Z:
+    case IA64::CMP4_GT_OR_Z:
+    case IA64::CMP4_LE_OR_Z:
+    case IA64::CMP4_GE_OR_Z:
+    case IA64::CMP4_LT_OR_Z:
+    case IA64::CMP4_GT_OR_ANDCM_Z:
+    case IA64::CMP4_LE_OR_ANDCM_Z:
+    case IA64::CMP4_GE_OR_ANDCM_Z:
+    case IA64::CMP4_LT_OR_ANDCM_Z:
+      return Idx == 2;
+
+    // FmtM4 stores: Op0 = [$r3] (addr), Op1 = $r2 (value).
+    case IA64::ST1:
+    case IA64::ST1_NTA:
+    case IA64::ST1_REL:
+    case IA64::ST1_REL_NTA:
+    case IA64::ST2:
+    case IA64::ST2_NTA:
+    case IA64::ST2_REL:
+    case IA64::ST2_REL_NTA:
+    case IA64::ST4:
+    case IA64::ST4_NTA:
+    case IA64::ST4_REL:
+    case IA64::ST4_REL_NTA:
+      return Idx == 1;
+
+    // FmtM5 post-inc stores: Op0 = $r3_wb, Op1 = [$r3] (addr), Op2 = $r2 (value).
+    case IA64::ST1_IMM:
+    case IA64::ST1_NTA_IMM:
+    case IA64::ST1_REL_IMM:
+    case IA64::ST1_REL_NTA_IMM:
+    case IA64::ST2_IMM:
+    case IA64::ST2_NTA_IMM:
+    case IA64::ST2_REL_IMM:
+    case IA64::ST2_REL_NTA_IMM:
+    case IA64::ST4_IMM:
+    case IA64::ST4_NTA_IMM:
+    case IA64::ST4_REL_IMM:
+    case IA64::ST4_REL_NTA_IMM:
+      return Idx == 2;
+
+    case IA64::SXT1:
+    case IA64::SXT2:
+    case IA64::SXT4:
+    case IA64::ZXT1:
+    case IA64::ZXT2:
+    case IA64::ZXT4:
+      return Idx == 1;
+
+    case IA64::TBIT_Z:
+    case IA64::TBIT_Z_UNC:
+    case IA64::TBIT_Z_AND:
+    case IA64::TBIT_NZ_AND:
+    case IA64::TBIT_Z_OR:
+    case IA64::TBIT_NZ_OR:
+    case IA64::TBIT_Z_OR_ANDCM:
+    case IA64::TBIT_NZ_OR_ANDCM:
+      return Idx == 2 && MI.getOperand(3).isImm() &&
+             MI.getOperand(3).getImm() < 32;
+
+    case IA64::MPY4:
+    case IA64::MPYSHL4:
+      return Idx == 1 || Idx == 2;
+
+    default:
+      return false;
+    }
+  };
+
+  bool SawUse = false;
+  for (unsigned Idx = 0, E = MI.getNumOperands(); Idx < E; ++Idx) {
+    const MachineOperand &MO = MI.getOperand(Idx);
+    if (!MO.isReg() || !MO.isUse() || !MO.getReg().isPhysical())
+      continue;
+    if (!TRI->regsOverlap(MO.getReg(), Reg))
+      continue;
+    if (MO.isImplicit() || !isAllowedUseOpIdx(Idx))
+      return false;
+    SawUse = true;
+  }
+  return SawUse;
+}
+
+/// Post-RA pre-PostMachineScheduler narrowing peephole:
+///  1. Erase redundant `zxt1`/`zxt2`/`zxt4` after zero-extending `ld1`/`ld2`/
+///     `ld4` (or earlier `zxt*`/`extr.u`/small constants).
+///  2. Erase dead local `zxt4` whose consumers only inspect bits [31:0]
+///     (`cmp4.*`, `st1`/`st2`/`st4` value, `sxt*`/`zxt*`, low `tbit`, `mpy4`).
+///  3. Narrow 2-slot `.mlx` `movl rD = C` -> 1-slot `adds rD = SignExt32(C), r0`
+///     when `isInt<14>(SignExt32(C))` and all local uses are 32-bit-only.
+static bool optimizeMBBNarrowingPeephole(MachineBasicBlock &MBB,
+                                         const IA64InstrInfo &TII,
+                                         const TargetRegisterInfo *TRI) {
+  if (MBB.empty())
+    return false;
+
+  LivePhysRegs LiveOut(*TRI);
+  LiveOut.addLiveOuts(MBB);
+
+  uint8_t KnownZExtWidth[128];
+  std::fill(std::begin(KnownZExtWidth), std::end(KnownZExtWidth), 64);
+  KnownZExtWidth[0] = 0; // r0 is hardwired zero.
+
+  auto isGR = [](Register R) -> bool {
+    return R.isPhysical() && R >= IA64::R0 && R <= IA64::R127;
+  };
+
+  // Scan forward from NextIt checking whether all local uses of Dst before
+  // unconditional redef/exit are 32-bit-only. If Src != Dst, also requires Src
+  // to stay unmodified through the last use.
+  auto collect32BitOnlyUses =
+      [&](MachineBasicBlock::iterator NextIt, MCRegister Dst, MCRegister Src,
+          SmallVectorImpl<MachineInstr *> &Uses) -> bool {
+    Uses.clear();
+    bool SrcModified = false;
+    bool RedefinedBeforeExit = false;
+
+    for (auto Fwd = NextIt, End = MBB.end(); Fwd != End; ++Fwd) {
+      if (Fwd->isDebugInstr() || Fwd->isMetaInstruction())
+        continue;
+
+      if (Fwd->readsRegister(Dst, TRI)) {
+        if (!is32BitOnlyConsumer(*Fwd, Dst, TRI))
+          return false;
+        if (Src != Dst && SrcModified)
+          return false;
+        Uses.push_back(&*Fwd);
+      }
+
+      bool ModifiesDst = Fwd->modifiesRegister(Dst, TRI);
+      if (ModifiesDst) {
+        if (TII.isPredicated(*Fwd))
+          return false;
+        RedefinedBeforeExit = true;
+        break;
+      }
+
+      if (Src != Dst && Fwd->modifiesRegister(Src, TRI))
+        SrcModified = true;
+    }
+
+    if (!RedefinedBeforeExit && LiveOut.contains(Dst))
+      return false;
+    return true;
+  };
+
+  bool Changed = false;
+  for (auto It = MBB.begin(), End = MBB.end(); It != End;) {
+    MachineInstr &MI = *It++;
+    if (MI.isDebugInstr() || MI.isMetaInstruction())
+      continue;
+
+    unsigned Opc = MI.getOpcode();
+    bool IsPred = TII.isPredicated(MI);
+
+    // 1. Redundant zxt1 / zxt2 / zxt4.
+    if (!IsPred &&
+        (Opc == IA64::ZXT1 || Opc == IA64::ZXT2 || Opc == IA64::ZXT4) &&
+        isGR(MI.getOperand(0).getReg()) && isGR(MI.getOperand(1).getReg()) &&
+        !MI.getOperand(1).isUndef()) {
+      MCRegister Dst = MI.getOperand(0).getReg().asMCReg();
+      MCRegister Src = MI.getOperand(1).getReg().asMCReg();
+      uint8_t ZxtWidth = (Opc == IA64::ZXT1) ? 8 : (Opc == IA64::ZXT2 ? 16 : 32);
+
+      // 1a. In-place `zxtN r = r` already known <= N bits: completely dead.
+      if (Dst == Src && KnownZExtWidth[Src - IA64::R0] <= ZxtWidth) {
+        MI.eraseFromParent();
+        Changed = true;
+        continue;
+      }
+
+      // 2. Dead `zxt4` whose local consumers only inspect bits [31:0].
+      if (Opc == IA64::ZXT4 && Dst != IA64::R0) {
+        SmallVector<MachineInstr *, 4> Uses;
+        if (collect32BitOnlyUses(It, Dst, Src, Uses)) {
+          if (Dst != Src && !Uses.empty()) {
+            // Clear stale kill flags on Src between MI and the last use.
+            MachineInstr *LastUse = Uses.back();
+            for (auto Fwd = It; Fwd != End; ++Fwd) {
+              for (MachineOperand &MO : Fwd->operands()) {
+                if (MO.isReg() && MO.isUse() && MO.getReg() == Src)
+                  MO.setIsKill(false);
+              }
+              if (&*Fwd == LastUse)
+                break;
+            }
+            for (MachineInstr *UseMI : Uses) {
+              for (MachineOperand &MO : UseMI->operands()) {
+                if (MO.isReg() && MO.isUse() && !MO.isImplicit() &&
+                    MO.getReg() == Dst) {
+                  MO.setReg(Src);
+                  MO.setIsKill(false);
+                }
+              }
+            }
+          }
+          MI.eraseFromParent();
+          Changed = true;
+          continue;
+        }
+      }
+
+      // 1b. Cross-register `zxtN rD = rS` when rS is already zero-extended to
+      //     <= N bits: lower I-unit zxtN to flexible A-unit `adds rD = 0, rS`.
+      if (Dst != Src && Dst != IA64::R0 &&
+          KnownZExtWidth[Src - IA64::R0] <= ZxtWidth) {
+        const MachineOperand &DstOp = MI.getOperand(0);
+        const MachineOperand &SrcOp = MI.getOperand(1);
+        BuildMI(MBB, MI, MI.getDebugLoc(), TII.get(IA64::ADDS))
+            .addReg(Dst, RegState::Define | getDeadRegState(DstOp.isDead()))
+            .addImm(0)
+            .addReg(Src, getKillRegState(SrcOp.isKill()) |
+                             getUndefRegState(SrcOp.isUndef()))
+            .addReg(IA64::P0)
+            .setMIFlags(MI.getFlags());
+        KnownZExtWidth[Dst - IA64::R0] = KnownZExtWidth[Src - IA64::R0];
+        MI.eraseFromParent();
+        Changed = true;
+        continue;
+      }
+    }
+
+    // 3. Narrow 2-slot `.mlx` `movl rD = C` -> 1-slot A-unit `adds rD = S32, r0`
+    //    when all local consumers only read bits [31:0].
+    if (!IsPred && Opc == IA64::MOVL && isGR(MI.getOperand(0).getReg()) &&
+        MI.getOperand(1).isImm()) {
+      MCRegister Dst = MI.getOperand(0).getReg().asMCReg();
+      int64_t C = MI.getOperand(1).getImm();
+      int64_t SExt32 = SignExtend64<32>(static_cast<uint64_t>(C));
+      if (Dst != IA64::R0 && SExt32 != C && isInt<14>(SExt32)) {
+        SmallVector<MachineInstr *, 4> Uses;
+        if (collect32BitOnlyUses(It, Dst, Dst, Uses) && !Uses.empty()) {
+          const MachineOperand &DstOp = MI.getOperand(0);
+          BuildMI(MBB, MI, MI.getDebugLoc(), TII.get(IA64::ADDS))
+              .addReg(Dst, RegState::Define | getDeadRegState(DstOp.isDead()))
+              .addImm(SExt32)
+              .addReg(IA64::R0)
+              .addReg(IA64::P0)
+              .setMIFlags(MI.getFlags());
+          KnownZExtWidth[Dst - IA64::R0] = 64;
+          MI.eraseFromParent();
+          Changed = true;
+          continue;
+        }
+      }
+    }
+
+    // Update KnownZExtWidth for MI's definitions and clobbers.
+    if (MI.isInlineAsm()) {
+      std::fill(std::begin(KnownZExtWidth) + 1, std::end(KnownZExtWidth), 64);
+      continue;
+    }
+
+    // Propagate width through unconditional `adds rD = 0, rS` (`mov rD = rS`).
+    uint8_t CopyWidth = 64;
+    if (!IsPred && Opc == IA64::ADDS && MI.getOperand(1).isImm() &&
+        MI.getOperand(1).getImm() == 0 && isGR(MI.getOperand(2).getReg())) {
+      CopyWidth = KnownZExtWidth[MI.getOperand(2).getReg().asMCReg() - IA64::R0];
+    }
+
+    for (const MachineOperand &MO : MI.operands()) {
+      if (MO.isRegMask()) {
+        for (unsigned R = 1; R < 128; ++R) {
+          if (MO.clobbersPhysReg(IA64::R0 + R))
+            KnownZExtWidth[R] = 64;
+        }
+        continue;
+      }
+      if (!MO.isReg() || !MO.isDef() || !isGR(MO.getReg()))
+        continue;
+      MCRegister DefR = MO.getReg().asMCReg();
+      if (DefR == IA64::R0)
+        continue;
+      KnownZExtWidth[DefR - IA64::R0] = 64;
+    }
+
+    if (!IsPred && MI.getNumOperands() >= 1 && MI.getOperand(0).isReg() &&
+        MI.getOperand(0).isDef() && isGR(MI.getOperand(0).getReg())) {
+      MCRegister Def0 = MI.getOperand(0).getReg().asMCReg();
+      if (Def0 != IA64::R0) {
+        uint8_t W = (CopyWidth < 64) ? CopyWidth : getZeroExtDefWidth(MI);
+        if (W < 64)
+          KnownZExtWidth[Def0 - IA64::R0] = W;
+      }
+    }
+    KnownZExtWidth[0] = 0;
+  }
+
+  return Changed;
+}
+
 static bool runIA64LoadPairOpt(MachineFunction &MF) {
+  // Always clear InIfConverter once post-RA IfConverter has finished so
+  // MachineBlockPlacement can analyze br.cloop and delete dead fallthroughs.
+  if (auto *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>())
+    IA64MFI->setInIfConverter(false);
+
   if (!MF.getRegInfo().tracksLiveness())
     return false;
   const IA64Subtarget &STI = MF.getSubtarget<IA64Subtarget>();
@@ -1554,6 +2164,7 @@ static bool runIA64LoadPairOpt(MachineFunction &MF) {
   for (MachineBasicBlock &MBB : MF) {
     Changed |= optimizeMBBLoadPairs(MBB, TII, TRI);
     Changed |= optimizeMBBPostInc(MBB, TII, TRI, MRI);
+    Changed |= optimizeMBBNarrowingPeephole(MBB, TII, TRI);
   }
   return Changed;
 }
@@ -1575,6 +2186,8 @@ public:
   }
 
   bool runOnMachineFunction(MachineFunction &MF) override {
+    if (auto *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>())
+      IA64MFI->setInIfConverter(false);
     if (skipFunction(MF.getFunction()))
       return false;
     return runIA64LoadPairOpt(MF);

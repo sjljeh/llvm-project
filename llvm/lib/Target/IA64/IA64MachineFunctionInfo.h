@@ -108,6 +108,11 @@ class IA64MachineFunctionInfo : public MachineFunctionInfo {
   /// True once IA64ExpandPseudoPass has expanded all CodeGen pseudos.
   bool ExpandedPseudos = false;
 
+  /// True while post-RA IfConverter is executing (gates off br.cloop analysis
+  /// during IfConverter while keeping it analyzable in BranchFolder and
+  /// MachineBlockPlacement).
+  bool InIfConverter = false;
+
   /// Finalized fixed stack frame size in bytes (16-byte aligned).
   uint64_t FixedFrameSize = 0;
 
@@ -200,6 +205,9 @@ public:
 
   bool getExpandedPseudos() const { return ExpandedPseudos; }
   void setExpandedPseudos(bool V) { ExpandedPseudos = V; }
+
+  bool isInIfConverter() const { return InIfConverter; }
+  void setInIfConverter(bool V) { InIfConverter = V; }
 
   uint64_t getFixedFrameSize() const { return FixedFrameSize; }
   void setFixedFrameSize(uint64_t Size) { FixedFrameSize = Size; }

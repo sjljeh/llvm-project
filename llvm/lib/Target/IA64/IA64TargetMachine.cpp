@@ -163,7 +163,6 @@ public:
     if (getOptLevel() != CodeGenOptLevel::None && isIA64IfCvtEnabled()) {
       addPass(createIA64PrepareIfCvtPass());
       addPass(&IfConverterID);
-      addPass(createIA64CleanupIfCvtPredsPass());
     }
     if (getOptLevel() != CodeGenOptLevel::None)
       addPass(createIA64LoadPairOptPass());

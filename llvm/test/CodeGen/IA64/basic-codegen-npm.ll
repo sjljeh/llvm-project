@@ -36,9 +36,9 @@ entry:
 }
 
 ; WIN-LABEL: .leaf_arith:
-; WIN: shladd
-; WIN: xmpy.l
-; WIN: break.m 1
+; WIN-DAG: shladd
+; WIN-DAG: xmpy.l
+; WIN-DAG: break.m 1
 ; WIN: frcpa.s1
 ; WIN: br.ret.sptk.many b0
 
