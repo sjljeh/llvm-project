@@ -3,7 +3,17 @@
 // RUN: %clang_cc1 -triple alpha-pc-windows-msvc -target-feature +taso -target-cpu ev67 -fms-extensions -O2 -S -o - %s | FileCheck %s --check-prefix=ASM
 // RUN: %clang_cc1 -triple alpha-pc-windows-msvc -target-cpu ev67 -fms-extensions -O2 -S -o - %s | FileCheck %s --check-prefix=ASM
 // ASM-LABEL: get_teb:
-// ASM:       call_pal 171
+// ASM:       call_pal 0xab
+// ASM-LABEL: barriers_and_pal:
+// ASM:       mb
+// ASM:       wmb
+// ASM:       trapb
+// ASM:       excb
+// ASM:       call_pal 134
+// ASM:       call_pal 128
+// ASM:       call_pal 129
+// ASM:       call_pal 0xaa
+// ASM:       call_pal 158
 // ASM-LABEL: arch_ops:
 // ASM:       rpcc $
 // ASM:       amask $
@@ -18,21 +28,21 @@ long long _InterlockedIncrement64(long long volatile *);
 long long _InterlockedExchangeAdd64(long long volatile *, long long);
 
 // CHECK-LABEL: define dso_local ptr @get_teb()
-// CHECK: call ptr asm sideeffect "call_pal 0xab", "={$0}"()
+// CHECK: call i64 @llvm.alpha.rdteb()
 struct _TEB *get_teb(void) {
   return (struct _TEB *)_rdteb();
 }
 
 // CHECK-LABEL: define dso_local void @barriers_and_pal()
-// CHECK: call void asm sideeffect "mb", "~{memory}"()
-// CHECK: call void asm sideeffect "wmb", "~{memory}"()
-// CHECK: call void asm sideeffect "trapb", "~{memory}"()
-// CHECK: call void asm sideeffect "excb", "~{memory}"()
-// CHECK: call void asm sideeffect "call_pal 0x86", "~{memory}"()
-// CHECK: call void asm sideeffect "call_pal 0x80", "~{memory}"()
-// CHECK: call void asm sideeffect "call_pal 0x81", "~{memory}"()
-// CHECK: call void asm sideeffect "call_pal 0xaa", "{$16},~{memory}"(i64 7)
-// CHECK: call void asm sideeffect "call_pal 0x9e", "~{memory}"()
+// CHECK: call void @llvm.alpha.mb()
+// CHECK: call void @llvm.alpha.wmb()
+// CHECK: call void @llvm.alpha.trapb()
+// CHECK: call void @llvm.alpha.excb()
+// CHECK: call void @llvm.alpha.callpal(i64 134)
+// CHECK: call void @llvm.alpha.callpal(i64 128)
+// CHECK: call void @llvm.alpha.callpal(i64 129)
+// CHECK: call void @llvm.alpha.gentrap(i64 7)
+// CHECK: call void @llvm.alpha.callpal(i64 158)
 void barriers_and_pal(void) {
   __MB();
   __WMB();
@@ -46,11 +56,11 @@ void barriers_and_pal(void) {
 }
 
 // CHECK-LABEL: define dso_local i64 @arch_ops(i64 noundef %a, i64 noundef %b)
-// CHECK: call i64 asm sideeffect "rpcc $0", "=r"()
+// CHECK: call i64 @llvm.alpha.rpcc()
 // CHECK: call i64 @llvm.alpha.umulh(i64 %{{.*}}, i64 %{{.*}})
-// CHECK: call i64 asm "amask $1, $0", "=r,r"(i64 %{{.*}})
-// CHECK: call i64 asm "implver $0", "=r"()
-// CHECK: call i64 asm "minub8 $1, $2, $0", "=r,r,r"(i64 %{{.*}}, i64 %{{.*}})
+// CHECK: call i64 @llvm.alpha.amask(i64 %{{.*}})
+// CHECK: call i64 @llvm.alpha.implver()
+// CHECK: call i64 @llvm.alpha.minub8(i64 %{{.*}}, i64 %{{.*}})
 unsigned long long arch_ops(unsigned long long a, unsigned long long b) {
   unsigned long long c = __RPCC();
   c += __umulh(a, b);

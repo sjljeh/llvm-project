@@ -372,6 +372,8 @@ uint32_t AlphaMCCodeEmitter::getBinaryCodeForInstr(
     return 0x0000009e;
   case Alpha::RDTEB:
     return 0x000000ab;
+  case Alpha::GENTRAP:
+    return 0x000000aa;
   case Alpha::LDAq3:
     return EncodeMemFixup(0x08, Alpha::fixup_Alpha_REFQ3);
   case Alpha::LDAHq2:
