@@ -1128,6 +1128,9 @@ def warn_pragma_expected_integer : Warning<
 def warn_pragma_ms_struct : Warning<
   "incorrect use of '#pragma ms_struct on|off' - ignored">,
   InGroup<IgnoredPragmas>;
+def warn_pragma_pointer_size : Warning<
+  "incorrect use of '#pragma %0 (32|64|short|long|save|restore)' - ignored">,
+  InGroup<IgnoredPragmas>;
 def warn_pragma_ms_fenv_access : Warning<
   "incorrect use of '#pragma fenv_access (on|off)' - ignored">,
   InGroup<IgnoredPragmas>;

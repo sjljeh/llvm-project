@@ -183,19 +183,60 @@ ABIArgInfo AlphaABIInfo::classifyArgumentType(QualType Ty) const {
 
 RValue AlphaABIInfo::EmitVAArg(CodeGenFunction &CGF, Address VAListAddr,
                                QualType Ty, AggValueSlot Slot) const {
-  if (isAggregateTypeForABI(Ty)) {
-    bool IsIndirect =
-        getRecordArgABI(Ty, getCXXABI()) != CGCXXABI::RAA_Default;
-    auto TypeInfo = getContext().getTypeInfoInChars(Ty);
-    return emitVoidPtrVAArg(CGF, VAListAddr, Ty, IsIndirect, TypeInfo,
-                            CharUnits::fromQuantity(8),
-                            /*AllowHigherAlign=*/false, Slot);
+  // Alpha va_list on both ELF and Windows NT is:
+  //   struct __va_list_tag {
+  //     char *__base;   // pointer to integer register save area ($16-$21)
+  //     int __offset;   // byte offset (multiple of 8); < 48 => in registers
+  //   };
+  // Floating-point registers ($f16-$f21) are saved 48 bytes below __base.
+  CGBuilderTy &Builder = CGF.Builder;
+
+  Address BaseAddr = Builder.CreateStructGEP(VAListAddr, 0, "va.base_addr");
+  Address OffsetAddr = Builder.CreateStructGEP(VAListAddr, 1, "va.offset_addr");
+
+  llvm::Value *BasePtr = Builder.CreateLoad(BaseAddr, "va.base");
+  llvm::Value *Offset = Builder.CreateLoad(OffsetAddr, "va.offset");
+
+  bool IsIndirect =
+      isAggregateTypeForABI(Ty) &&
+      getRecordArgABI(Ty, getCXXABI()) != CGCXXABI::RAA_Default;
+
+  auto TypeInfo = getContext().getTypeInfoInChars(Ty);
+  uint64_t SlotStep =
+      IsIndirect ? 8
+                 : std::max<uint64_t>(
+                       8, llvm::alignTo(TypeInfo.Width.getQuantity(), 8));
+
+  llvm::Value *NextOffset =
+      Builder.CreateAdd(Offset, Builder.getInt32(SlotStep), "va.next_offset");
+  Builder.CreateStore(NextOffset, OffsetAddr);
+
+  llvm::Value *IntPtr =
+      Builder.CreateGEP(CGF.Int8Ty, BasePtr, Offset, "va.int_ptr");
+  llvm::Value *DataPtr = IntPtr;
+
+  // Real floating-point scalars up to 64 bits (float, double) passed in the
+  // first 6 argument slots ($f16-$f21) reside 48 bytes below __base.
+  if (!IsIndirect && Ty->isRealFloatingType() &&
+      getContext().getTypeSize(Ty) <= 64) {
+    llvm::Value *FPPtr = Builder.CreateGEP(
+        CGF.Int8Ty, IntPtr, Builder.getInt32(-48), "va.fp_ptr");
+    llvm::Value *InFPRegs =
+        Builder.CreateICmpULT(Offset, Builder.getInt32(48), "va.in_fp_regs");
+    DataPtr = Builder.CreateSelect(InFPRegs, FPPtr, IntPtr, "va.ptr");
   }
 
-  return CGF.EmitLoadOfAnyValue(
-      CGF.MakeAddrLValue(
-          EmitVAArgInstr(CGF, VAListAddr, Ty, ABIArgInfo::getDirect()), Ty),
-      Slot);
+  CharUnits SlotAlign = CharUnits::fromQuantity(8);
+  if (IsIndirect) {
+    Address PtrSlot(DataPtr, CGF.Int8PtrTy, SlotAlign);
+    llvm::Value *ObjPtr = Builder.CreateLoad(PtrSlot, "va.indirect");
+    Address ValAddr(ObjPtr, CGF.ConvertTypeForMem(Ty), TypeInfo.Align);
+    return CGF.EmitLoadOfAnyValue(CGF.MakeAddrLValue(ValAddr, Ty), Slot);
+  }
+
+  Address ValAddr(DataPtr, CGF.ConvertTypeForMem(Ty),
+                  std::min(SlotAlign, TypeInfo.Align));
+  return CGF.EmitLoadOfAnyValue(CGF.MakeAddrLValue(ValAddr, Ty), Slot);
 }
 
 std::unique_ptr<TargetCodeGenInfo>

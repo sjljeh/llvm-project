@@ -21,7 +21,7 @@ long double global_long_double;
 __int128 global_int128;
 struct alpha_model global_model;
 
-// CHECK: target datalayout = "e-m:e-p:64:64-i64:64-i128:128-f128:128:128-n64-S128"
+// CHECK: target datalayout = "e-m:e-p:64:64-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f128:128:128-n64-S128"
 // CHECK: target triple = "alpha-unknown-linux-gnu"
 // CHECK: %struct.alpha_model = type { i8, fp128, i128 }
 // CHECK-DAG: @global_long = global i64 0, align 8

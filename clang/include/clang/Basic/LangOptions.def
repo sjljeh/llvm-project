@@ -537,6 +537,9 @@ LANGOPT(LifetimeSafetyMaxCFGBlocks, 32, 0, Benign, "Skip LifetimeSafety analysis
 
 LANGOPT(EnableLifetimeSafetyInference, 1, 0, Benign, "Lifetime safety inference analysis for C++")
 
+LANGOPT(AlphaXTaso, 1, 0, NotCompatible, "Enable Alpha -xtaso #pragma pointer_size support")
+LANGOPT(AlphaXTasoShort, 1, 0, NotCompatible, "Enable Alpha -xtaso_short 32-bit default pointer mode")
+
 // TODO: Remove flag and default to end-of-TU analysis for lifetime safety after performance validation.
 LANGOPT(EnableLifetimeSafetyTUAnalysis, 1, 0, Benign, "Lifetime safety at translation-unit end, analyzing functions in call graph post-order for C++")
 

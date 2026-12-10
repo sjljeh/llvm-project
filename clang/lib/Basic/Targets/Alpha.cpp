@@ -7,11 +7,27 @@
 //===----------------------------------------------------------------------===//
 
 #include "Alpha.h"
+#include "clang/Basic/LangOptions.h"
 #include "clang/Basic/MacroBuilder.h"
+#include "clang/Basic/TargetBuiltins.h"
 #include "llvm/ADT/StringSwitch.h"
 
 using namespace clang;
 using namespace clang::targets;
+
+static constexpr int NumBuiltins =
+    clang::Alpha::LastTSBuiltin - Builtin::FirstTSBuiltin;
+
+#define GET_BUILTIN_STR_TABLE
+#include "clang/Basic/BuiltinsAlpha.inc"
+#undef GET_BUILTIN_STR_TABLE
+
+static constexpr Builtin::Info BuiltinInfos[] = {
+#define GET_BUILTIN_INFOS
+#include "clang/Basic/BuiltinsAlpha.inc"
+#undef GET_BUILTIN_INFOS
+};
+static_assert(std::size(BuiltinInfos) == NumBuiltins);
 
 const char *const AlphaTargetInfo::GCCRegNames[] = {
     "$0",   "$1",   "$2",   "$3",   "$4",   "$5",   "$6",   "$7",
@@ -66,8 +82,31 @@ ArrayRef<TargetInfo::GCCRegAlias> AlphaTargetInfo::getGCCRegAliases() const {
 }
 
 static constexpr llvm::StringLiteral ValidCPUNames[] = {
-    {"generic"}, {"ev4"}, {"ev5"}, {"ev56"}, {"pca56"}, {"ev6"}, {"ev7"},
-    {"ev67"}};
+    {"generic"}, {"ev4"},     {"21064"},  {"21066"},  {"21068"},
+    {"ev45"},    {"21064a"},  {"21066a"}, {"21068a"}, {"ev5"},
+    {"21164"},   {"ev56"},    {"21164a"}, {"pca56"},  {"21164pc"},
+    {"pca57"},   {"ev6"},     {"21264"},  {"ev67"},   {"21264a"},
+    {"ev68"},    {"21264b"},  {"21264c"}, {"21264d"}, {"ev68a"},
+    {"ev68al"},  {"ev68cb"},  {"ev68dc"}, {"ev7"},    {"21364"},
+    {"ev79"},    {"ev8"},     {"21464"}};
+
+static StringRef canonicalizeAlphaCPU(StringRef Name) {
+  return llvm::StringSwitch<StringRef>(Name)
+      .Case("generic", "generic")
+      .Cases({"ev4", "21064", "21066", "21068"}, "ev4")
+      .Cases({"ev45", "21064a", "21066a", "21068a"}, "ev45")
+      .Cases({"ev5", "21164"}, "ev5")
+      .Cases({"ev56", "21164a"}, "ev56")
+      .Cases({"pca56", "21164pc", "pca57"}, "pca56")
+      .Cases({"ev6", "21264"}, "ev6")
+      .Cases({"ev67", "21264a"}, "ev67")
+      .Cases({"ev68", "21264b", "21264c", "21264d", "ev68a", "ev68al",
+              "ev68cb", "ev68dc"},
+             "ev68")
+      .Cases({"ev7", "21364", "ev79"}, "ev7")
+      .Cases({"ev8", "21464"}, "ev8")
+      .Default("");
+}
 
 bool AlphaTargetInfo::isValidCPUName(StringRef Name) const {
   return llvm::is_contained(ValidCPUNames, Name);
@@ -77,28 +116,41 @@ void AlphaTargetInfo::fillValidCPUList(SmallVectorImpl<StringRef> &Values) const
   Values.append(std::begin(ValidCPUNames), std::end(ValidCPUNames));
 }
 
+llvm::SmallVector<Builtin::InfosShard>
+AlphaTargetInfo::getTargetBuiltins() const {
+  return {{&BuiltinStrings, BuiltinInfos}};
+}
+
 bool AlphaTargetInfo::initFeatureMap(
     llvm::StringMap<bool> &Features, DiagnosticsEngine &Diags, StringRef CPU,
     const std::vector<std::string> &FeaturesVec) const {
-  if (CPU.empty() || CPU == "generic" || CPU == "ev56" || CPU == "pca56" ||
-      CPU == "ev6" || CPU == "ev67" || CPU == "ev7")
+  StringRef Canon = canonicalizeAlphaCPU(CPU);
+  if (Canon == "ev56" || Canon == "pca56" || Canon == "ev6" ||
+      Canon == "ev67" || Canon == "ev68" || Canon == "ev7" || Canon == "ev8")
     Features["bwx"] = true;
-  if (CPU.empty() || CPU == "generic" || CPU == "ev6" || CPU == "ev67" ||
-      CPU == "ev7")
+  if (Canon == "pca56" || Canon == "ev6" || Canon == "ev67" ||
+      Canon == "ev68" || Canon == "ev7" || Canon == "ev8")
+    Features["max"] = true;
+  if (Canon == "ev6" || Canon == "ev67" || Canon == "ev68" || Canon == "ev7" ||
+      Canon == "ev8")
     Features["fix"] = true;
-  if (CPU == "ev67" || CPU == "ev7")
+  if (Canon == "ev67" || Canon == "ev68" || Canon == "ev7" || Canon == "ev8")
     Features["cix"] = true;
   return TargetInfo::initFeatureMap(Features, Diags, CPU, FeaturesVec);
 }
 
 bool AlphaTargetInfo::handleTargetFeatures(std::vector<std::string> &Features,
                                            DiagnosticsEngine &Diags) {
-  HasBWX = (CPU.empty() || CPU == "generic" || CPU == "ev56" ||
-            CPU == "pca56" || CPU == "ev6" || CPU == "ev67" || CPU == "ev7");
-  HasMAX = (CPU == "pca56" || CPU == "ev6" || CPU == "ev67" || CPU == "ev7");
-  HasFIX = (CPU.empty() || CPU == "generic" || CPU == "ev6" || CPU == "ev67" ||
-            CPU == "ev7");
-  HasCIX = (CPU == "ev67" || CPU == "ev7");
+  StringRef Canon = canonicalizeAlphaCPU(CPU);
+  HasBWX = (Canon == "ev56" || Canon == "pca56" || Canon == "ev6" ||
+            Canon == "ev67" || Canon == "ev68" || Canon == "ev7" ||
+            Canon == "ev8");
+  HasMAX = (Canon == "pca56" || Canon == "ev6" || Canon == "ev67" ||
+            Canon == "ev68" || Canon == "ev7" || Canon == "ev8");
+  HasFIX = (Canon == "ev6" || Canon == "ev67" || Canon == "ev68" ||
+            Canon == "ev7" || Canon == "ev8");
+  HasCIX =
+      (Canon == "ev67" || Canon == "ev68" || Canon == "ev7" || Canon == "ev8");
   IsTASO = false;
 
   for (const auto &Feature : Features) {
@@ -114,9 +166,9 @@ bool AlphaTargetInfo::handleTargetFeatures(std::vector<std::string> &Features,
       HasFIX = true;
     else if (Feature == "-fix")
       HasFIX = false;
-    else if (Feature == "+max")
+    else if (Feature == "+max" || Feature == "+mvi")
       HasMAX = true;
-    else if (Feature == "-max")
+    else if (Feature == "-max" || Feature == "-mvi")
       HasMAX = false;
     else if (Feature == "+taso")
       IsTASO = true;
@@ -132,7 +184,7 @@ bool AlphaTargetInfo::hasFeature(StringRef Feature) const {
       .Case("bwx", HasBWX)
       .Case("cix", HasCIX)
       .Case("fix", HasFIX)
-      .Case("max", HasMAX)
+      .Cases({"max", "mvi"}, HasMAX)
       .Case("taso", IsTASO)
       .Default(false);
 }
@@ -170,6 +222,23 @@ void AlphaTargetInfo::getTargetDefines(const LangOptions &Opts,
                                        MacroBuilder &Builder) const {
   Builder.defineMacro("__alpha");
   Builder.defineMacro("__alpha__");
+
+  StringRef Canon = canonicalizeAlphaCPU(CPU);
+  if (Canon == "ev4" || Canon == "ev45") {
+    Builder.defineMacro("__alpha_ev4__");
+  } else if (Canon == "ev5" || Canon == "ev56" || Canon == "pca56") {
+    Builder.defineMacro("__alpha_ev5__");
+  } else if (Canon == "ev6" || Canon == "ev67" || Canon == "ev68") {
+    Builder.defineMacro("__alpha_ev6__");
+  } else if (Canon == "ev7") {
+    Builder.defineMacro("__alpha_ev6__");
+    Builder.defineMacro("__alpha_ev7__");
+  } else if (Canon == "ev8") {
+    Builder.defineMacro("__alpha_ev6__");
+    Builder.defineMacro("__alpha_ev7__");
+    Builder.defineMacro("__alpha_ev8__");
+  }
+
   if (HasBWX)
     Builder.defineMacro("__alpha_bwx__");
   if (HasCIX)
@@ -178,4 +247,9 @@ void AlphaTargetInfo::getTargetDefines(const LangOptions &Opts,
     Builder.defineMacro("__alpha_fix__");
   if (HasMAX)
     Builder.defineMacro("__alpha_max__");
+
+  if (Opts.AlphaXTasoShort)
+    Builder.defineMacro("__INITIAL_POINTER_SIZE", "32");
+  else if (Opts.AlphaXTaso)
+    Builder.defineMacro("__INITIAL_POINTER_SIZE", "64");
 }
