@@ -18,41 +18,19 @@
 #include "AlphaInstrInfo.h"
 #include "AlphaSubtarget.h"
 #include "llvm/CodeGen/LivePhysRegs.h"
+#include "llvm/CodeGen/MFPropsModifier.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/CodeGen/MachinePassManager.h"
 #include "llvm/Support/BranchProbability.h"
 
 using namespace llvm;
 
 #define DEBUG_TYPE "alpha-expand-pseudo"
 
-namespace {
-
-class AlphaExpandPseudo : public MachineFunctionPass {
-public:
-  static char ID;
-  AlphaExpandPseudo() : MachineFunctionPass(ID) {}
-
-  StringRef getPassName() const override {
-    return "Alpha post-RA pseudo instruction expansion pass";
-  }
-
-  bool runOnMachineFunction(MachineFunction &MF) override;
-
-private:
-  bool isAtomicPseudo(unsigned Opc) const;
-  MachineBasicBlock *expandAtomicPseudo(MachineBasicBlock &MBB,
-                                        MachineBasicBlock::iterator MI,
-                                        const AlphaInstrInfo &TII) const;
-};
-
-} // end anonymous namespace
-
-char AlphaExpandPseudo::ID = 0;
-
-bool AlphaExpandPseudo::isAtomicPseudo(unsigned Opc) const {
+static bool isAtomicPseudo(unsigned Opc) {
   switch (Opc) {
   case Alpha::CAS32:
   case Alpha::CAS64:
@@ -84,10 +62,9 @@ bool AlphaExpandPseudo::isAtomicPseudo(unsigned Opc) const {
   }
 }
 
-MachineBasicBlock *
-AlphaExpandPseudo::expandAtomicPseudo(MachineBasicBlock &MBB,
-                                      MachineBasicBlock::iterator MBBI,
-                                      const AlphaInstrInfo &TII) const {
+static MachineBasicBlock *
+expandAtomicPseudo(MachineBasicBlock &MBB, MachineBasicBlock::iterator MBBI,
+                   const AlphaInstrInfo &TII) {
   MachineInstr &MI = *MBBI;
   MachineFunction &MF = *MBB.getParent();
   const BasicBlock *LLVMBB = MBB.getBasicBlock();
@@ -301,7 +278,7 @@ AlphaExpandPseudo::expandAtomicPseudo(MachineBasicBlock &MBB,
   return SinkMBB;
 }
 
-bool AlphaExpandPseudo::runOnMachineFunction(MachineFunction &MF) {
+static bool runAlphaExpandPseudo(MachineFunction &MF) {
   const AlphaInstrInfo &TII =
       *static_cast<const AlphaInstrInfo *>(MF.getSubtarget().getInstrInfo());
   bool Modified = false;
@@ -323,6 +300,45 @@ bool AlphaExpandPseudo::runOnMachineFunction(MachineFunction &MF) {
   return Modified;
 }
 
+namespace {
+
+class AlphaExpandPseudoLegacy : public MachineFunctionPass {
+public:
+  static char ID;
+  AlphaExpandPseudoLegacy() : MachineFunctionPass(ID) {
+    initializeAlphaExpandPseudoLegacyPass(*PassRegistry::getPassRegistry());
+  }
+
+  StringRef getPassName() const override {
+    return "Alpha post-RA pseudo instruction expansion pass";
+  }
+
+  MachineFunctionProperties getRequiredProperties() const override {
+    return MachineFunctionProperties().setNoVRegs();
+  }
+
+  bool runOnMachineFunction(MachineFunction &MF) override {
+    return runAlphaExpandPseudo(MF);
+  }
+};
+
+} // end anonymous namespace
+
+char AlphaExpandPseudoLegacy::ID = 0;
+
+INITIALIZE_PASS(AlphaExpandPseudoLegacy, DEBUG_TYPE,
+                "Alpha post-RA pseudo instruction expansion pass", false, false)
+
 FunctionPass *llvm::createAlphaExpandPseudoPass() {
-  return new AlphaExpandPseudo();
+  return new AlphaExpandPseudoLegacy();
+}
+
+PreservedAnalyses
+AlphaExpandPseudoPass::run(MachineFunction &MF,
+                           MachineFunctionAnalysisManager &MFAM) {
+  MFPropsModifier _(*this, MF);
+  // Expanding LL/SC atomic pseudos splits basic blocks and does not preserve
+  // CFG analyses.
+  return runAlphaExpandPseudo(MF) ? getMachineFunctionPassPreservedAnalyses()
+                                  : PreservedAnalyses::all();
 }

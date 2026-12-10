@@ -37,6 +37,7 @@
 #include <memory>
 
 #define DEBUG_TYPE "alpha-isel"
+#define PASS_NAME "Alpha DAG->DAG Pattern Instruction Selection"
 using namespace llvm;
 
 namespace {
@@ -143,9 +144,10 @@ namespace {
     static uint64_t abs64(int64_t x) { return x < 0 ? -uint64_t(x) : x; }
 
   public:
-    explicit AlphaDAGToDAGISel(AlphaTargetMachine &TM)
-      : SelectionDAGISel(TM)
-    {}
+    AlphaDAGToDAGISel() = delete;
+
+    explicit AlphaDAGToDAGISel(AlphaTargetMachine &TM, CodeGenOptLevel OptLevel)
+        : SelectionDAGISel(TM, OptLevel) {}
 
     bool runOnMachineFunction(MachineFunction &MF) override {
       Subtarget = &MF.getSubtarget<AlphaSubtarget>();
@@ -161,10 +163,6 @@ namespace {
     // Select - Convert the specified operand from a target-independent to a
     // target-specific node if it hasn't already been changed.
     void Select(SDNode *N) override;
-    
-    StringRef getPassName() const {
-      return "Alpha DAG->DAG Pattern Instruction Selection";
-    } 
 
     /// SelectInlineAsmMemoryOperand - Implement addressing mode selection for
     /// inline asm expressions.
@@ -208,17 +206,20 @@ private:
   class AlphaDAGToDAGISelLegacy : public SelectionDAGISelLegacy {
   public:
     static char ID;
-    explicit AlphaDAGToDAGISelLegacy(AlphaTargetMachine &TM)
-        : SelectionDAGISelLegacy(ID,
-                                 std::make_unique<AlphaDAGToDAGISel>(TM)) {}
-
-    StringRef getPassName() const override {
-      return "Alpha DAG->DAG Pattern Instruction Selection";
+    explicit AlphaDAGToDAGISelLegacy(AlphaTargetMachine &TM,
+                                     CodeGenOptLevel OptLevel)
+        : SelectionDAGISelLegacy(
+              ID, std::make_unique<AlphaDAGToDAGISel>(TM, OptLevel)) {
+      initializeAlphaDAGToDAGISelLegacyPass(*PassRegistry::getPassRegistry());
     }
+
+    StringRef getPassName() const override { return PASS_NAME; }
   };
-}
+} // end anonymous namespace
 
 char AlphaDAGToDAGISelLegacy::ID = 0;
+
+INITIALIZE_PASS(AlphaDAGToDAGISelLegacy, DEBUG_TYPE, PASS_NAME, false, false)
 
 /// getGlobalBaseReg - Output the instructions required to put the
 /// GOT address into a register.
@@ -795,9 +796,14 @@ void AlphaDAGToDAGISel::SelectCALL(SDNode *N) {
 }
 
 
-/// createAlphaISelDag - This pass converts a legalized DAG into a 
+AlphaDAGToDAGISelPass::AlphaDAGToDAGISelPass(AlphaTargetMachine &TM,
+                                             CodeGenOptLevel OptLevel)
+    : SelectionDAGISelPass(std::make_unique<AlphaDAGToDAGISel>(TM, OptLevel)) {}
+
+/// createAlphaISelDag - This pass converts a legalized DAG into an
 /// Alpha-specific DAG, ready for instruction scheduling.
 ///
-FunctionPass *llvm::createAlphaISelDag(AlphaTargetMachine &TM) {
-  return new AlphaDAGToDAGISelLegacy(TM);
+FunctionPass *llvm::createAlphaISelDag(AlphaTargetMachine &TM,
+                                       CodeGenOptLevel OptLevel) {
+  return new AlphaDAGToDAGISelLegacy(TM, OptLevel);
 }

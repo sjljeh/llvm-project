@@ -1,6 +1,9 @@
 ; RUN: llc -mtriple=alpha-pc-windows-msvc -target-abi=taso -mcpu=ev67 -O2 -verify-machineinstrs < %s | FileCheck %s
+; RUN: llc -enable-new-pm -mtriple=alpha-pc-windows-msvc -target-abi=taso -mcpu=ev67 -O2 -verify-machineinstrs < %s | FileCheck %s
 ; RUN: llc -mtriple=alpha-unknown-linux-gnu -mcpu=ev67 -O2 -verify-machineinstrs < %s | FileCheck %s
+; RUN: llc -enable-new-pm -mtriple=alpha-unknown-linux-gnu -mcpu=ev67 -O2 -verify-machineinstrs < %s | FileCheck %s
 ; RUN: llc -mtriple=alpha-pc-windows-msvc -target-abi=taso -mcpu=ev67 -O2 -filetype=obj < %s -o /dev/null
+; RUN: llc -enable-new-pm -mtriple=alpha-pc-windows-msvc -target-abi=taso -mcpu=ev67 -O2 -filetype=obj < %s -o /dev/null
 
 ; 32-bit cmpxchg returning success bool: ldl_l sign-extends to 64-bit, so the
 ; expected value must be sign-extended (addl) rather than zero-extended (zapnot 15).

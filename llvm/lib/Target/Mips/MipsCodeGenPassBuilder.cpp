@@ -32,7 +32,13 @@ public:
   explicit MipsCodeGenPassBuilder(MipsTargetMachine &TM,
                                   const CGPassBuilderOption &Opts,
                                   PassInstrumentationCallbacks *PIC)
-      : CodeGenPassBuilder(TM, Opts, PIC) {}
+      : CodeGenPassBuilder(TM, Opts, PIC) {
+    // The current implementation of long branch pass requires a scratch
+    // register ($at) to be available before branch instructions. Tail merging
+    // can break this requirement.
+    Opt.EnableTailMerge = false;
+    Opt.EnableLoopTermFold = true;
+  }
 
 protected:
   void addIRPasses(PassManagerWrapper &PMW) override;

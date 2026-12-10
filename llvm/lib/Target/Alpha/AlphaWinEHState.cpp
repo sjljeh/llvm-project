@@ -39,18 +39,9 @@ namespace {
 constexpr int OverdefinedState = INT_MIN;
 constexpr int ParentBaseState = -1;
 
-class AlphaWinEHState : public FunctionPass {
+class AlphaWinEHStateImpl {
 public:
-  static char ID;
-  AlphaWinEHState() : FunctionPass(ID) {}
-
-  bool runOnFunction(Function &F) override;
-  StringRef getPassName() const override {
-    return "Windows Alpha C++ EH state stores";
-  }
-  void getAnalysisUsage(AnalysisUsage &AU) const override {
-    AU.setPreservesCFG();
-  }
+  bool run(Function &F);
 
 private:
   void insertStateStore(Instruction *IP, int State);
@@ -61,12 +52,44 @@ private:
 
   AllocaInst *EHContext = nullptr;
 };
+
+static bool runAlphaWinEHState(Function &F) {
+  return AlphaWinEHStateImpl().run(F);
+}
+
+class AlphaWinEHStateLegacy : public FunctionPass {
+public:
+  static char ID;
+  AlphaWinEHStateLegacy() : FunctionPass(ID) {
+    initializeAlphaWinEHStateLegacyPass(*PassRegistry::getPassRegistry());
+  }
+
+  bool runOnFunction(Function &F) override { return runAlphaWinEHState(F); }
+  StringRef getPassName() const override {
+    return "Windows Alpha C++ EH state stores";
+  }
+  void getAnalysisUsage(AnalysisUsage &AU) const override {
+    AU.setPreservesCFG();
+  }
+};
 } // end anonymous namespace
 
-char AlphaWinEHState::ID = 0;
+char AlphaWinEHStateLegacy::ID = 0;
+
+INITIALIZE_PASS(AlphaWinEHStateLegacy, DEBUG_TYPE,
+                "Windows Alpha C++ EH state stores", false, false)
 
 FunctionPass *llvm::createAlphaWinEHStatePass() {
-  return new AlphaWinEHState();
+  return new AlphaWinEHStateLegacy();
+}
+
+PreservedAnalyses AlphaWinEHStatePass::run(Function &F,
+                                           FunctionAnalysisManager &FAM) {
+  if (!runAlphaWinEHState(F))
+    return PreservedAnalyses::all();
+  PreservedAnalyses PA = PreservedAnalyses::none();
+  PA.preserveSet<CFGAnalyses>();
+  return PA;
 }
 
 bool llvm::isAlphaWinCXXEHContext(const AllocaInst &AI) {
@@ -84,14 +107,14 @@ static bool usesLegacyCxxFrameHandler(const Function &F) {
          classifyEHPersonality(PerFn) == EHPersonality::MSVC_CXX;
 }
 
-void AlphaWinEHState::insertStateStore(Instruction *IP, int State) {
+void AlphaWinEHStateImpl::insertStateStore(Instruction *IP, int State) {
   IRBuilder<> Builder(IP);
   // Volatile: nothing in this function reads the state; the runtime does.
   Builder.CreateAlignedStore(Builder.getInt32(State), EHContext, Align(4),
                              /*isVolatile=*/true);
 }
 
-int AlphaWinEHState::getBaseStateForBB(
+int AlphaWinEHStateImpl::getBaseStateForBB(
     DenseMap<BasicBlock *, ColorVector> &BlockColors, WinEHFuncInfo &FuncInfo,
     BasicBlock *BB) {
   auto &BBColors = BlockColors[BB];
@@ -106,7 +129,7 @@ int AlphaWinEHState::getBaseStateForBB(
   return ParentBaseState;
 }
 
-int AlphaWinEHState::getStateForCall(
+int AlphaWinEHStateImpl::getStateForCall(
     DenseMap<BasicBlock *, ColorVector> &BlockColors, WinEHFuncInfo &FuncInfo,
     CallBase &Call) {
   if (auto *II = dyn_cast<InvokeInst>(&Call)) {
@@ -168,7 +191,7 @@ static int getSuccState(DenseMap<BasicBlock *, int> &InitialStates,
 
 static bool isStateStoreNeeded(CallBase &Call) { return !Call.doesNotThrow(); }
 
-bool AlphaWinEHState::runOnFunction(Function &F) {
+bool AlphaWinEHStateImpl::run(Function &F) {
   if (F.hasAvailableExternallyLinkage() || !usesLegacyCxxFrameHandler(F))
     return false;
 

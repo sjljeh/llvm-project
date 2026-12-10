@@ -16,6 +16,7 @@ add_public_tablegen_target(AlphaCommonTableGen)
 set(LLVM_OPTIONAL_SOURCES
   AlphaAsmPrinter.cpp
   AlphaBranchSelector.cpp
+  AlphaCodeGenPassBuilder.cpp
   AlphaExpandPseudo.cpp
   AlphaFrameLowering.cpp
   AlphaInstrInfo.cpp
@@ -33,6 +34,7 @@ set(LLVM_OPTIONAL_SOURCES
 add_llvm_target(AlphaCodeGen
   AlphaAsmPrinter.cpp
   AlphaBranchSelector.cpp
+  AlphaCodeGenPassBuilder.cpp
   AlphaExpandPseudo.cpp
   AlphaFrameLowering.cpp
   AlphaInstrInfo.cpp
@@ -53,8 +55,10 @@ add_llvm_target(AlphaCodeGen
   Analysis
   AsmPrinter
   CodeGen
+  CodeGenTypes
   Core
   MC
+  Passes
   SelectionDAG
   Support
   Target

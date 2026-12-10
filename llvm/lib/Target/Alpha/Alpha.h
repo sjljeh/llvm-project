@@ -16,11 +16,27 @@
 #define TARGET_ALPHA_H
 
 #include "MCTargetDesc/AlphaMCTargetDesc.h"
+#include "llvm/CodeGen/MachineFunctionAnalysisManager.h"
+#include "llvm/CodeGen/MachineFunctionProperties.h"
+#include "llvm/CodeGen/SelectionDAGISel.h"
+#include "llvm/IR/Analysis.h"
+#include "llvm/IR/PassManager.h"
+#include "llvm/Support/CodeGen.h"
 #include "llvm/Target/TargetMachine.h"
 
 namespace llvm {
+class AllocaInst;
+class AlphaTargetMachine;
 class AsmPrinter;
 class AsmPrinterHandler;
+class Function;
+class FunctionPass;
+class MCContext;
+class MCSymbol;
+class MachineFunction;
+class PassRegistry;
+class StringRef;
+class formatted_raw_ostream;
 
 /// Synthesizes NTUW unwind rules from emitted instructions.
 std::unique_ptr<AsmPrinterHandler> createAlphaNTUWRuleTracker(AsmPrinter &AP);
@@ -41,20 +57,65 @@ std::unique_ptr<AsmPrinterHandler> createAlphaNTUWRuleTracker(AsmPrinter &AP);
     };
   }
 
-  class AllocaInst;
-  class AlphaTargetMachine;
-  class MCContext;
-  class MCSymbol;
-  class StringRef;
-  class FunctionPass;
-  class formatted_raw_ostream;
+  class AlphaDAGToDAGISelPass : public SelectionDAGISelPass {
+  public:
+    AlphaDAGToDAGISelPass(AlphaTargetMachine &TM,
+                          CodeGenOptLevel OptLevel = CodeGenOptLevel::Default);
+  };
 
-  FunctionPass *createAlphaISelDag(AlphaTargetMachine &TM);
+  class AlphaWinEHStatePass
+      : public RequiredPassInfoMixin<AlphaWinEHStatePass> {
+  public:
+    PreservedAnalyses run(Function &F, FunctionAnalysisManager &FAM);
+  };
+
+  class AlphaExpandPseudoPass
+      : public RequiredPassInfoMixin<AlphaExpandPseudoPass> {
+  public:
+    PreservedAnalyses run(MachineFunction &MF,
+                          MachineFunctionAnalysisManager &MFAM);
+
+    MachineFunctionProperties getRequiredProperties() const {
+      return MachineFunctionProperties().setNoVRegs();
+    }
+  };
+
+  class AlphaBranchSelectorPass
+      : public RequiredPassInfoMixin<AlphaBranchSelectorPass> {
+  public:
+    PreservedAnalyses run(MachineFunction &MF,
+                          MachineFunctionAnalysisManager &MFAM);
+  };
+
+  class AlphaTrapShadowPass
+      : public RequiredPassInfoMixin<AlphaTrapShadowPass> {
+  public:
+    PreservedAnalyses run(MachineFunction &MF,
+                          MachineFunctionAnalysisManager &MFAM);
+  };
+
+  class AlphaLLRPPass : public RequiredPassInfoMixin<AlphaLLRPPass> {
+  public:
+    PreservedAnalyses run(MachineFunction &MF,
+                          MachineFunctionAnalysisManager &MFAM);
+  };
+
+  FunctionPass *
+  createAlphaISelDag(AlphaTargetMachine &TM,
+                     CodeGenOptLevel OptLevel = CodeGenOptLevel::Default);
   FunctionPass *createAlphaExpandPseudoPass();
   FunctionPass *createAlphaTrapShadowPass();
   FunctionPass *createAlphaLLRPPass();
   FunctionPass *createAlphaBranchSelectionPass();
   FunctionPass *createAlphaWinEHStatePass();
+
+  void initializeAlphaAsmPrinterPass(PassRegistry &);
+  void initializeAlphaDAGToDAGISelLegacyPass(PassRegistry &);
+  void initializeAlphaWinEHStateLegacyPass(PassRegistry &);
+  void initializeAlphaExpandPseudoLegacyPass(PassRegistry &);
+  void initializeAlphaBranchSelectorLegacyPass(PassRegistry &);
+  void initializeAlphaTrapShadowLegacyPass(PassRegistry &);
+  void initializeAlphaLLRPLegacyPass(PassRegistry &);
 
   /// Whether \p AI is the Windows C++ EH context record that
   /// AlphaWinEHState allocates.

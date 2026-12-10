@@ -19,6 +19,7 @@
 ; MIPS-NEXT:   loop
 ; MIPS-NEXT:     canon-freeze
 ; MIPS-NEXT:     loop-reduce
+; MIPS-NEXT:     loop-term-fold
 ; MIPS-NEXT:   gc-lowering
 ; MIPS-NEXT: shadow-stack-gc-lowering
 ; MIPS-NEXT: function
@@ -84,7 +85,7 @@
 ; MIPS-NEXT:     machine-cp
 ; MIPS-NEXT:     post-ra-pseudos
 ; MIPS-NEXT:     post-RA-sched
-; MIPS-NEXT:     block-placement
+; MIPS-NEXT:     block-placement<no-tail-merge>
 ; MIPS-NEXT:     fentry-insert
 ; MIPS-NEXT:     xray-instrumentation
 ; MIPS-NEXT:     patchable-function
@@ -118,6 +119,7 @@
 ; MIPS-OS16-NEXT:   loop
 ; MIPS-OS16-NEXT:     canon-freeze
 ; MIPS-OS16-NEXT:     loop-reduce
+; MIPS-OS16-NEXT:     loop-term-fold
 ; MIPS-OS16-NEXT:   gc-lowering
 ; MIPS-OS16-NEXT: shadow-stack-gc-lowering
 ; MIPS-OS16-NEXT: function
@@ -184,7 +186,7 @@
 ; MIPS-OS16-NEXT:     machine-cp
 ; MIPS-OS16-NEXT:     post-ra-pseudos
 ; MIPS-OS16-NEXT:     post-RA-sched
-; MIPS-OS16-NEXT:     block-placement
+; MIPS-OS16-NEXT:     block-placement<no-tail-merge>
 ; MIPS-OS16-NEXT:     fentry-insert
 ; MIPS-OS16-NEXT:     xray-instrumentation
 ; MIPS-OS16-NEXT:     patchable-function
@@ -218,6 +220,7 @@
 ; MIPS-MFIX4300-NEXT:   loop
 ; MIPS-MFIX4300-NEXT:     canon-freeze
 ; MIPS-MFIX4300-NEXT:     loop-reduce
+; MIPS-MFIX4300-NEXT:     loop-term-fold
 ; MIPS-MFIX4300-NEXT:   gc-lowering
 ; MIPS-MFIX4300-NEXT: shadow-stack-gc-lowering
 ; MIPS-MFIX4300-NEXT: function
@@ -283,7 +286,7 @@
 ; MIPS-MFIX4300-NEXT:     machine-cp
 ; MIPS-MFIX4300-NEXT:     post-ra-pseudos
 ; MIPS-MFIX4300-NEXT:     post-RA-sched
-; MIPS-MFIX4300-NEXT:     block-placement
+; MIPS-MFIX4300-NEXT:     block-placement<no-tail-merge>
 ; MIPS-MFIX4300-NEXT:     fentry-insert
 ; MIPS-MFIX4300-NEXT:     xray-instrumentation
 ; MIPS-MFIX4300-NEXT:     patchable-function

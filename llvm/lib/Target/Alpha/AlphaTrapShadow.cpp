@@ -35,6 +35,7 @@
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/CodeGen/MachinePassManager.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/CodeGen/TargetRegisterInfo.h"
 #include "llvm/IR/Function.h"
@@ -43,29 +44,7 @@ using namespace llvm;
 
 #define DEBUG_TYPE "alpha-trap-shadow"
 
-namespace {
-
-class AlphaTrapShadow : public MachineFunctionPass {
-public:
-  static char ID;
-  AlphaTrapShadow() : MachineFunctionPass(ID) {}
-
-  StringRef getPassName() const override {
-    return "Alpha IEEE FP Trap Shadow Barrier Pass";
-  }
-
-  bool runOnMachineFunction(MachineFunction &MF) override;
-
-private:
-  static bool isTrappingOp(unsigned Opc);
-  static bool isFPCROp(unsigned Opc);
-};
-
-} // end anonymous namespace
-
-char AlphaTrapShadow::ID = 0;
-
-bool AlphaTrapShadow::isFPCROp(unsigned Opc) {
+static bool isFPCROp(unsigned Opc) {
   switch (Opc) {
   case Alpha::MF_FPCR:
   case Alpha::MT_FPCR:
@@ -119,7 +98,7 @@ bool AlphaTrapShadow::isFPCROp(unsigned Opc) {
   case Alpha::OP##_SVIM:                                                       \
   case Alpha::OP##_SVID:
 
-bool AlphaTrapShadow::isTrappingOp(unsigned Opc) {
+static bool isTrappingOp(unsigned Opc) {
   switch (Opc) {
   // IEEE S_floating & T_floating arithmetic with software/underflow traps.
   ALPHA_FP_SU_CASES(ADDS)
@@ -174,7 +153,7 @@ bool AlphaTrapShadow::isTrappingOp(unsigned Opc) {
 #undef ALPHA_FP_BASE_TRAP_CASES
 #undef ALPHA_FP_V_CASES
 
-bool AlphaTrapShadow::runOnMachineFunction(MachineFunction &MF) {
+static bool runAlphaTrapShadow(MachineFunction &MF) {
   const AlphaSubtarget &STI = MF.getSubtarget<AlphaSubtarget>();
   bool StrictFP = MF.getFunction().hasFnAttribute(Attribute::StrictFP);
   bool NeedsTrapShadow = !STI.hasPreciseTrap() || StrictFP;
@@ -301,6 +280,44 @@ bool AlphaTrapShadow::runOnMachineFunction(MachineFunction &MF) {
   return Changed;
 }
 
+namespace {
+
+class AlphaTrapShadowLegacy : public MachineFunctionPass {
+public:
+  static char ID;
+  AlphaTrapShadowLegacy() : MachineFunctionPass(ID) {
+    initializeAlphaTrapShadowLegacyPass(*PassRegistry::getPassRegistry());
+  }
+
+  StringRef getPassName() const override {
+    return "Alpha IEEE FP Trap Shadow Barrier Pass";
+  }
+
+  void getAnalysisUsage(AnalysisUsage &AU) const override {
+    AU.setPreservesCFG();
+    MachineFunctionPass::getAnalysisUsage(AU);
+  }
+
+  bool runOnMachineFunction(MachineFunction &MF) override {
+    return runAlphaTrapShadow(MF);
+  }
+};
+
+} // end anonymous namespace
+
+char AlphaTrapShadowLegacy::ID = 0;
+
+INITIALIZE_PASS(AlphaTrapShadowLegacy, DEBUG_TYPE,
+                "Alpha IEEE FP Trap Shadow Barrier Pass", false, false)
+
 FunctionPass *llvm::createAlphaTrapShadowPass() {
-  return new AlphaTrapShadow();
+  return new AlphaTrapShadowLegacy();
+}
+
+PreservedAnalyses
+AlphaTrapShadowPass::run(MachineFunction &MF,
+                         MachineFunctionAnalysisManager &MFAM) {
+  if (!runAlphaTrapShadow(MF))
+    return PreservedAnalyses::all();
+  return getMachineFunctionPassPreservedAnalyses().preserveSet<CFGAnalyses>();
 }

@@ -23,6 +23,15 @@ using namespace llvm;
 
 extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeAlphaTarget() {
   RegisterTargetMachine<AlphaTargetMachine> X(getTheAlphaTarget());
+
+  PassRegistry &PR = *PassRegistry::getPassRegistry();
+  initializeAlphaAsmPrinterPass(PR);
+  initializeAlphaDAGToDAGISelLegacyPass(PR);
+  initializeAlphaWinEHStateLegacyPass(PR);
+  initializeAlphaExpandPseudoLegacyPass(PR);
+  initializeAlphaBranchSelectorLegacyPass(PR);
+  initializeAlphaTrapShadowLegacyPass(PR);
+  initializeAlphaLLRPLegacyPass(PR);
 }
 
 static Reloc::Model getEffectiveRelocModel(std::optional<Reloc::Model> RM) {
