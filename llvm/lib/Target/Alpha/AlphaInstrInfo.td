@@ -1889,25 +1889,85 @@ def : Pat<(mul GPRC:$RA, immRemP2n:$imm),
 } //Added complexity
 
 //===----------------------------------------------------------------------===//
+// Assembly-Only Synthetic Pseudo Instructions (expanded in AlphaAsmParser)
+//===----------------------------------------------------------------------===//
+
+def PseudoLDIL   : AsmPseudoAlpha<(outs GPRC:$RA), (ins imm64:$IMM), "ldil $RA,$IMM">;
+def PseudoLDIQ   : AsmPseudoAlpha<(outs GPRC:$RA), (ins imm64:$IMM), "ldiq $RA,$IMM">;
+def PseudoMOVi   : AsmPseudoAlpha<(outs GPRC:$RC), (ins imm64:$IMM), "mov $IMM,$RC">;
+def PseudoLDAImm : AsmPseudoAlpha<(outs GPRC:$RA), (ins anyexpr:$IMM), "lda $RA,$IMM">;
+
+//===----------------------------------------------------------------------===//
 // Assembly Instruction Aliases (Alpha Assembly Language Programmer's Guide)
 //===----------------------------------------------------------------------===//
 
 def : InstAlias<"nop",             (BISr R31, R31, R31), 0>;
 def : InstAlias<"fnop",            (CPYST F31, F31, F31), 0>;
-def : InstAlias<"unop",            (LDQ_U R31, 0, R30), 0>;
+def : InstAlias<"unop",            (UNOP), 0>;
 def : InstAlias<"clr $RC",         (BISr GPRC:$RC, R31, R31), 0>;
 def : InstAlias<"mov $RB, $RC",    (BISr GPRC:$RC, R31, GPRC:$RB), 0>;
 def : InstAlias<"mov $L, $RC",     (BISi GPRC:$RC, R31, u8imm:$L), 0>;
 def : InstAlias<"fmov $FA, $FC",   (CPYST F8RC:$FC, F8RC:$FA, F8RC:$FA), 0>;
 def : InstAlias<"fabs $FB, $FC",   (CPYST F8RC:$FC, F31, F8RC:$FB), 0>;
 def : InstAlias<"fneg $FA, $FC",   (CPYSNT F8RC:$FC, F8RC:$FA, F8RC:$FA), 0>;
+def : InstAlias<"not $RC",         (ORNOTr GPRC:$RC, R31, GPRC:$RC), 0>;
 def : InstAlias<"not $RB, $RC",    (ORNOTr GPRC:$RC, R31, GPRC:$RB), 0>;
+def : InstAlias<"negl $RC",        (SUBLr GPRC:$RC, R31, GPRC:$RC), 0>;
 def : InstAlias<"negl $RB, $RC",   (SUBLr GPRC:$RC, R31, GPRC:$RB), 0>;
 def : InstAlias<"negl $L, $RC",    (SUBLi GPRC:$RC, R31, u8imm:$L), 0>;
+def : InstAlias<"negq $RC",        (SUBQr GPRC:$RC, R31, GPRC:$RC), 0>;
 def : InstAlias<"negq $RB, $RC",   (SUBQr GPRC:$RC, R31, GPRC:$RB), 0>;
 def : InstAlias<"negq $L, $RC",    (SUBQi GPRC:$RC, R31, u8imm:$L), 0>;
+def : InstAlias<"sextl $RC",       (ADDLr GPRC:$RC, GPRC:$RC, R31), 0>;
 def : InstAlias<"sextl $RA, $RC",  (ADDLr GPRC:$RC, GPRC:$RA, R31), 0>;
-def : InstAlias<"ret",             (RET_R R31, R26, 1), 0>;
-def : InstAlias<"rpcc $RA",        (RPCC_R GPRC:$RA, R31), 0>;
-def : InstAlias<"br $DISP",        (BR_R R31, target:$DISP), 0>;
-def : InstAlias<"bsr $DISP",       (BSR_R R26, target:$DISP), 0>;
+
+// Alternate logical mnemonics (Alpha Assembly Language Programmer's Guide).
+def : InstAlias<"andnot $RA, $RB, $RC", (BICr GPRC:$RC, GPRC:$RA, GPRC:$RB), 0>;
+def : InstAlias<"andnot $RA, $L, $RC",  (BICi GPRC:$RC, GPRC:$RA, u8imm:$L), 0>;
+def : InstAlias<"or $RA, $RB, $RC",     (BISr GPRC:$RC, GPRC:$RA, GPRC:$RB), 0>;
+def : InstAlias<"or $RA, $L, $RC",      (BISi GPRC:$RC, GPRC:$RA, u8imm:$L), 0>;
+def : InstAlias<"xornot $RA, $RB, $RC", (EQVr GPRC:$RC, GPRC:$RA, GPRC:$RB), 0>;
+def : InstAlias<"xornot $RA, $L, $RC",  (EQVi GPRC:$RC, GPRC:$RA, u8imm:$L), 0>;
+
+// Optional-operand jump, branch, system, FPCR, and cache-hint forms.
+def : InstAlias<"ret",                       (RETDAG), 0>;
+def : InstAlias<"ret ($RB)",                 (RET_R R31, GPRC:$RB, 1), 0>;
+def : InstAlias<"ret ($RB), $DISP",          (RET_R R31, GPRC:$RB, s14imm:$DISP), 0>;
+def : InstAlias<"ret $RA, ($RB)",            (RET_R GPRC:$RA, GPRC:$RB, 1), 0>;
+def : InstAlias<"jmp ($RB)",                 (JMP_R R31, GPRC:$RB, 0), 0>;
+def : InstAlias<"jmp ($RB), $DISP",          (JMP_R R31, GPRC:$RB, s14imm:$DISP), 0>;
+def : InstAlias<"jmp $RA, ($RB)",            (JMP_R GPRC:$RA, GPRC:$RB, 0), 0>;
+def : InstAlias<"jsr $RA, ($RB)",            (JSR_R GPRC:$RA, GPRC:$RB, 0), 0>;
+def : InstAlias<"jsr_coroutine $RA, ($RB)",  (JSR_COROUTINE GPRC:$RA, GPRC:$RB, 0), 0>;
+def : InstAlias<"rpcc $RA",                  (RPCC GPRC:$RA), 0>;
+def : InstAlias<"br $DISP",                  (BR_R R31, target:$DISP), 0>;
+def : InstAlias<"bsr $DISP",                 (BSR_R R26, target:$DISP), 0>;
+def : InstAlias<"mf_fpcr $RA, $RB, $RC",     (MF_FPCR3 F8RC:$RC, F8RC:$RA, F8RC:$RB), 0>;
+def : InstAlias<"mt_fpcr $RA, $RB, $RC",     (MT_FPCR3 F8RC:$RA, F8RC:$RB, F8RC:$RC), 0>;
+def : InstAlias<"fetch ($RB)",               (FETCH GPRC:$RB), 0>;
+def : InstAlias<"fetch_m ($RB)",             (FETCH_M GPRC:$RB), 0>;
+def : InstAlias<"ecb 0($RB)",                (ECB GPRC:$RB), 0>;
+def : InstAlias<"wh64 0($RB)",               (WH64 GPRC:$RB), 0>;
+def : InstAlias<"wh64en 0($RB)",             (WH64EN GPRC:$RB), 0>;
+
+// Zero-displacement memory operand shorthand: op $Ra, ($Rb) -> op $Ra, 0($Rb).
+def : InstAlias<"lda $RA, ($RB)",   (LDA GPRC:$RA, 0, GPRC:$RB), 0>;
+def : InstAlias<"ldah $RA, ($RB)",  (LDAH GPRC:$RA, 0, GPRC:$RB), 0>;
+def : InstAlias<"ldbu $RA, ($RB)",  (LDBU GPRC:$RA, 0, GPRC:$RB), 0>;
+def : InstAlias<"ldwu $RA, ($RB)",  (LDWU GPRC:$RA, 0, GPRC:$RB), 0>;
+def : InstAlias<"ldl $RA, ($RB)",   (LDL GPRC:$RA, 0, GPRC:$RB), 0>;
+def : InstAlias<"ldl_l $RA, ($RB)", (LDL_L GPRC:$RA, 0, GPRC:$RB), 0>;
+def : InstAlias<"ldq $RA, ($RB)",   (LDQ GPRC:$RA, 0, GPRC:$RB), 0>;
+def : InstAlias<"ldq_l $RA, ($RB)", (LDQ_L GPRC:$RA, 0, GPRC:$RB), 0>;
+def : InstAlias<"ldq_u $RA, ($RB)", (LDQ_U GPRC:$RA, 0, GPRC:$RB), 0>;
+def : InstAlias<"stb $RA, ($RB)",   (STB GPRC:$RA, 0, GPRC:$RB), 0>;
+def : InstAlias<"stw $RA, ($RB)",   (STW GPRC:$RA, 0, GPRC:$RB), 0>;
+def : InstAlias<"stl $RA, ($RB)",   (STL GPRC:$RA, 0, GPRC:$RB), 0>;
+def : InstAlias<"stl_c $RA, ($RB)", (STL_C GPRC:$RA, 0, GPRC:$RB), 0>;
+def : InstAlias<"stq $RA, ($RB)",   (STQ GPRC:$RA, 0, GPRC:$RB), 0>;
+def : InstAlias<"stq_c $RA, ($RB)", (STQ_C GPRC:$RA, 0, GPRC:$RB), 0>;
+def : InstAlias<"stq_u $RA, ($RB)", (STQ_U GPRC:$RA, 0, GPRC:$RB), 0>;
+def : InstAlias<"lds $RA, ($RB)",   (LDS F4RC:$RA, 0, GPRC:$RB), 0>;
+def : InstAlias<"sts $RA, ($RB)",   (STS F4RC:$RA, 0, GPRC:$RB), 0>;
+def : InstAlias<"ldt $RA, ($RB)",   (LDT F8RC:$RA, 0, GPRC:$RB), 0>;
+def : InstAlias<"stt $RA, ($RB)",   (STT F8RC:$RA, 0, GPRC:$RB), 0>;
