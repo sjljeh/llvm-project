@@ -131,6 +131,8 @@ def IIC_SprMTPMR     : InstrItinClass;
 include "PPCInstrInfo.td"
 
 include "PPCSchedPredicates.td"
+include "PPCSchedule604.td"
+include "PPCSchedule750.td"
 include "PPCScheduleG3.td"
 include "PPCSchedule440.td"
 include "PPCScheduleG4.td"

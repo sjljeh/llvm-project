@@ -101,6 +101,7 @@ constexpr EnumStringDef<MCAsmInfo::AtSpecifierKind> COFFAtSpecifierDefs[] = {
     {{"h"}, PPC::S_HI},
     {{"l"}, PPC::S_LO},
     {{"toc"}, PPC::S_TOC},
+    {{"tocv"}, PPC::S_TOCV},
     {{"<<ifglue>>"}, PPC::S_IFGLUE},
     {{"secrel@ha"}, PPC::S_SECREL_HA},
     {{"secrel@l"}, PPC::S_SECREL_LO},

@@ -138,6 +138,10 @@ class PPCAsmParser : public MCTargetAsmParser {
 
   bool parseDirectiveWord(unsigned Size, AsmToken ID);
   bool parseDirectiveAsciiZ();
+  bool parseDirectiveUnicode(bool NullTerminate);
+  bool parseDirectiveVByte(AsmToken ID);
+  bool parseDirectiveLwi(SMLoc L);
+  ParseStatus tryParsePASMDataRelocOperand(unsigned Size);
   bool parseDirectiveFunction(SMLoc L);
   bool parseDirectiveZnop(SMLoc L);
   bool parseDirectiveEndian(StringRef Directive, SMLoc L);
@@ -1769,6 +1773,8 @@ bool PPCAsmParser::parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc) {
     PPCMCExpr::Specifier Specifier;
     if (Modifier.equals_insensitive("toc"))
       Specifier = PPC::S_TOC;
+    else if (Modifier.equals_insensitive("tocv"))
+      Specifier = PPC::S_TOCV;
     else if (Modifier.equals_insensitive("hia"))
       Specifier = PPC::S_HA;
     else if (Modifier.equals_insensitive("lo"))
@@ -2092,12 +2098,21 @@ bool PPCAsmParser::ParseDirective(AsmToken DirectiveID) {
   StringRef IDVal = DirectiveID.getIdentifier();
   if (IDVal == ".word")
     parseDirectiveWord(IsPPCWinCOFF ? 4 : 2, DirectiveID);
-  else if (IsPPCWinCOFF && IDVal == ".half")
+  else if (IsPPCWinCOFF && (IDVal == ".half" || IDVal == ".uahalf" ||
+                            IDVal == ".uashort"))
     parseDirectiveWord(2, DirectiveID);
-  else if (IsPPCWinCOFF && IDVal == ".uashort")
-    parseDirectiveWord(2, DirectiveID);
-  else if (IsPPCWinCOFF && IDVal == ".ualong")
+  else if (IsPPCWinCOFF && (IDVal == ".ualong" || IDVal == ".uaword"))
     parseDirectiveWord(4, DirectiveID);
+  else if (IsPPCWinCOFF && (IDVal == ".dword" || IDVal == ".uadword"))
+    parseDirectiveWord(8, DirectiveID);
+  else if (IsPPCWinCOFF && IDVal == ".unicode")
+    parseDirectiveUnicode(/*NullTerminate=*/false);
+  else if (IsPPCWinCOFF && IDVal == ".unicodez")
+    parseDirectiveUnicode(/*NullTerminate=*/true);
+  else if (IsPPCWinCOFF && IDVal == ".vbyte")
+    parseDirectiveVByte(DirectiveID);
+  else if (IsPPCWinCOFF && IDVal == ".lwi")
+    parseDirectiveLwi(DirectiveID.getLoc());
   else if (IsPPCWinCOFF && IDVal == ".function")
     parseDirectiveFunction(DirectiveID.getLoc());
   else if (IsPPCWinCOFF && IDVal == ".znop")
@@ -2139,52 +2154,185 @@ bool PPCAsmParser::parseDirectiveAsciiZ() {
   return false;
 }
 
+bool PPCAsmParser::parseDirectiveUnicode(bool NullTerminate) {
+  auto emitCodeUnit = [&](uint16_t Unit) {
+    if (PASMIsLittleEndian) {
+      getStreamer().emitIntValue(Unit, 2);
+    } else {
+      char Bytes[2] = {static_cast<char>((Unit >> 8) & 0xff),
+                       static_cast<char>(Unit & 0xff)};
+      getStreamer().emitBytes(StringRef(Bytes, 2));
+    }
+  };
+  auto parseOp = [&]() -> bool {
+    if (getLexer().is(AsmToken::String)) {
+      std::string Data;
+      if (getParser().parseEscapedString(Data))
+        return true;
+      for (unsigned char C : Data)
+        emitCodeUnit(C);
+      if (NullTerminate)
+        emitCodeUnit(0);
+      return false;
+    }
+    int64_t Val;
+    SMLoc ExprLoc = getParser().getTok().getLoc();
+    if (getParser().parseAbsoluteExpression(Val))
+      return true;
+    if (!isUIntN(16, Val) && !isIntN(16, Val))
+      return Error(ExprLoc, "literal value out of range for unicode directive");
+    emitCodeUnit(static_cast<uint16_t>(Val));
+    return false;
+  };
+
+  if (parseMany(parseOp))
+    return addErrorSuffix(NullTerminate ? " in '.unicodez' directive"
+                                        : " in '.unicode' directive");
+  return false;
+}
+
+bool PPCAsmParser::parseDirectiveVByte(AsmToken ID) {
+  SMLoc SizeLoc = getParser().getTok().getLoc();
+  int64_t Size;
+  if (getParser().parseAbsoluteExpression(Size))
+    return true;
+  if (Size != 1 && Size != 2 && Size != 4 && Size != 8)
+    return Error(SizeLoc, "'.vbyte' size must be 1, 2, 4, or 8");
+  if (parseToken(AsmToken::Comma, "expected ',' in '.vbyte' directive"))
+    return true;
+  return parseDirectiveWord(static_cast<unsigned>(Size), ID);
+}
+
+bool PPCAsmParser::parseDirectiveLwi(SMLoc L) {
+  SMLoc RegLoc = getParser().getTok().getLoc();
+  const MCExpr *RegExpr;
+  if (getParser().parseExpression(RegExpr))
+    return true;
+  int64_t RegNum;
+  if (!RegExpr->evaluateAsAbsolute(RegNum) || RegNum < 0 || RegNum > 31)
+    return Error(RegLoc, "expected general-purpose register in '.lwi' directive");
+  if (parseToken(AsmToken::Comma, "expected ',' in '.lwi' directive"))
+    return true;
+
+  const MCExpr *ValExpr;
+  if (parseExpression(ValExpr))
+    return true;
+  if (parseToken(AsmToken::EndOfStatement))
+    return addErrorSuffix(" in '.lwi' directive");
+
+  MCRegister Reg = RRegs[RegNum];
+  MCStreamer &Out = getStreamer();
+  int64_t ImmVal;
+  if (ValExpr->evaluateAsAbsolute(ImmVal)) {
+    if (isInt<16>(ImmVal)) {
+      MCInst Inst;
+      Inst.setOpcode(PPC::LI);
+      Inst.addOperand(MCOperand::createReg(Reg));
+      Inst.addOperand(MCOperand::createImm(ImmVal));
+      Out.emitInstruction(Inst, getSTI());
+    } else {
+      int64_t Hi = SignExtend64<16>((ImmVal >> 16) & 0xffff);
+      int64_t Lo = ImmVal & 0xffff;
+      MCInst LisInst;
+      LisInst.setOpcode(PPC::LIS);
+      LisInst.addOperand(MCOperand::createReg(Reg));
+      LisInst.addOperand(MCOperand::createImm(Hi));
+      Out.emitInstruction(LisInst, getSTI());
+      if (Lo != 0) {
+        MCInst OriInst;
+        OriInst.setOpcode(PPC::ORI);
+        OriInst.addOperand(MCOperand::createReg(Reg));
+        OriInst.addOperand(MCOperand::createReg(Reg));
+        OriInst.addOperand(MCOperand::createImm(Lo));
+        Out.emitInstruction(OriInst, getSTI());
+      }
+    }
+    return false;
+  }
+
+  if (Reg == PPC::R0)
+    return Error(RegLoc, "cannot use r0 as target of relocatable '.lwi'");
+
+  const MCExpr *HiExpr =
+      MCSpecifierExpr::create(ValExpr, PPC::S_HA, getContext());
+  const MCExpr *LoExpr =
+      MCSpecifierExpr::create(ValExpr, PPC::S_LO, getContext());
+  MCInst LisInst;
+  LisInst.setOpcode(PPC::LIS);
+  LisInst.addOperand(MCOperand::createReg(Reg));
+  LisInst.addOperand(MCOperand::createExpr(HiExpr));
+  Out.emitInstruction(LisInst, getSTI());
+
+  MCInst AddiInst;
+  AddiInst.setOpcode(PPC::ADDI);
+  AddiInst.addOperand(MCOperand::createReg(Reg));
+  AddiInst.addOperand(MCOperand::createReg(Reg));
+  AddiInst.addOperand(MCOperand::createExpr(LoExpr));
+  Out.emitInstruction(AddiInst, getSTI());
+  return false;
+}
+
+ParseStatus PPCAsmParser::tryParsePASMDataRelocOperand(unsigned Size) {
+  if (!IsPPCWinCOFF || getLexer().isNot(AsmToken::LBrac))
+    return ParseStatus::NoMatch;
+
+  SMLoc BracketLoc = getParser().getTok().getLoc();
+  getParser().Lex();
+
+  if (getLexer().isNot(AsmToken::Identifier)) {
+    Error(getParser().getTok().getLoc(), "expected PASM relocation modifier");
+    return ParseStatus::Failure;
+  }
+
+  StringRef Modifier = getParser().getTok().getIdentifier();
+  bool IsSecOff = Modifier.equals_insensitive("secoff");
+  bool IsSecNum = Modifier.equals_insensitive("secnum");
+  if (!IsSecOff && !IsSecNum) {
+    Error(getParser().getTok().getLoc(),
+          "unknown PASM relocation modifier '" + Modifier + "'");
+    return ParseStatus::Failure;
+  }
+  getParser().Lex();
+
+  if (parseToken(AsmToken::RBrac, "expected ']'"))
+    return ParseStatus::Failure;
+
+  MCSymbol *Symbol;
+  if (getParser().parseSymbol(Symbol)) {
+    Error(getParser().getTok().getLoc(),
+          "expected symbol after PASM relocation modifier");
+    return ParseStatus::Failure;
+  }
+
+  if (IsSecOff) {
+    if (Size != 4) {
+      Error(BracketLoc, "'[secoff]' requires a 4-byte directive");
+      return ParseStatus::Failure;
+    }
+    int64_t Offset = 0;
+    if (getLexer().is(AsmToken::Plus) || getLexer().is(AsmToken::Minus)) {
+      if (getParser().parseAbsoluteExpression(Offset))
+        return ParseStatus::Failure;
+    }
+    getStreamer().emitCOFFSecRel32(Symbol, Offset);
+  } else {
+    if (Size != 2) {
+      Error(BracketLoc, "'[secnum]' requires a 2-byte directive");
+      return ParseStatus::Failure;
+    }
+    getStreamer().emitCOFFSectionIndex(Symbol);
+  }
+  return ParseStatus::Success;
+}
+
 ///  ::= .word [ expression (, expression)* ]
 bool PPCAsmParser::parseDirectiveWord(unsigned Size, AsmToken ID) {
   auto parseOp = [&]() -> bool {
-    if (IsPPCWinCOFF &&
-        (ID.getIdentifier() == ".ualong" ||
-         ID.getIdentifier() == ".uashort") &&
-        getLexer().is(AsmToken::LBrac)) {
-      SMLoc BracketLoc = getParser().getTok().getLoc();
-      getParser().Lex();
-
-      if (getLexer().isNot(AsmToken::Identifier))
-        return Error(getParser().getTok().getLoc(),
-                     "expected PASM relocation modifier");
-
-      StringRef Modifier = getParser().getTok().getIdentifier();
-      bool IsSecOff = Modifier.equals_insensitive("secoff");
-      bool IsSecNum = Modifier.equals_insensitive("secnum");
-      if (!IsSecOff && !IsSecNum)
-        return Error(getParser().getTok().getLoc(),
-                     "unknown PASM relocation modifier '" + Modifier + "'");
-      getParser().Lex();
-
-      if (parseToken(AsmToken::RBrac, "expected ']'"))
-        return true;
-
-      MCSymbol *Symbol;
-      if (getParser().parseSymbol(Symbol))
-        return Error(getParser().getTok().getLoc(),
-                     "expected symbol after PASM relocation modifier");
-
-      if (IsSecOff) {
-        if (Size != 4)
-          return Error(BracketLoc, "'[secoff]' requires a 4-byte directive");
-        int64_t Offset = 0;
-        if (getLexer().is(AsmToken::Plus) || getLexer().is(AsmToken::Minus)) {
-          if (getParser().parseAbsoluteExpression(Offset))
-            return true;
-        }
-        getStreamer().emitCOFFSecRel32(Symbol, Offset);
-      } else {
-        if (Size != 2)
-          return Error(BracketLoc, "'[secnum]' requires a 2-byte directive");
-        getStreamer().emitCOFFSectionIndex(Symbol);
-      }
+    ParseStatus RelocRes = tryParsePASMDataRelocOperand(Size);
+    if (RelocRes.isSuccess())
       return false;
-    }
+    if (RelocRes.isFailure())
+      return true;
 
     const MCExpr *Value;
     SMLoc ExprLoc = getParser().getTok().getLoc();
@@ -2217,7 +2365,16 @@ bool PPCAsmParser::parseDirectiveWord(unsigned Size, AsmToken ID) {
 
 ParseStatus PPCAsmParser::tryParseDataDirectiveOperand(StringRef Directive,
                                                        unsigned Size) {
-  if (!IsPPCWinCOFF || Directive != ".byte" || Size != 1 ||
+  if (!IsPPCWinCOFF)
+    return ParseStatus::NoMatch;
+
+  if (Size == 2 || Size == 4) {
+    ParseStatus RelocRes = tryParsePASMDataRelocOperand(Size);
+    if (!RelocRes.isNoMatch())
+      return RelocRes;
+  }
+
+  if (Directive != ".byte" || Size != 1 ||
       getLexer().isNot(AsmToken::String))
     return ParseStatus::NoMatch;
 

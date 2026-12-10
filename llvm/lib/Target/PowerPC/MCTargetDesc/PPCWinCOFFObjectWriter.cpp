@@ -134,6 +134,8 @@ unsigned PPCWinCOFFObjectWriter::getRelocType(
       return COFF::IMAGE_REL_PPC_SECRELLO;
     case PPC::S_TOC:
       return COFF::IMAGE_REL_PPC_TOCREL16;
+    case PPC::S_TOCV:
+      return COFF::IMAGE_REL_PPC_TOCREL16 | COFF::IMAGE_REL_PPC_TOCDEFN;
     }
   }
 }

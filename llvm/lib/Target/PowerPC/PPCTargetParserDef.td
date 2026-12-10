@@ -22,6 +22,8 @@ def P7Model : SchedMachineModel;
 def P8Model : SchedMachineModel;
 def P9Model : SchedMachineModel;
 def PPC440Model : SchedMachineModel;
+def PPC604Model : SchedMachineModel;
+def PPC750Model : SchedMachineModel;
 def PPCA2Model : SchedMachineModel;
 def PPCE500Model : SchedMachineModel;
 def PPCE500mcModel : SchedMachineModel;

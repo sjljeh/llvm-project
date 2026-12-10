@@ -154,6 +154,10 @@ private:
   /// to use SExt/ZExt flags in later optimization.
   std::vector<std::pair<Register, ISD::ArgFlagsTy>> LiveInAttrs;
 
+  /// Virtual register holding the incoming sret pointer on Windows PowerPC,
+  /// which must be returned in r3.
+  Register SRetReturnReg;
+
   /// Flags for aix-shared-lib-tls-model-opt, will be lazily initialized for
   /// each function.
   bool AIXFuncUseTLSIEForLD = false;
@@ -285,6 +289,9 @@ public:
   const SmallVectorImpl<Register> &
     getMustSaveCRs() const { return MustSaveCRs; }
   void addMustSaveCR(Register Reg) { MustSaveCRs.push_back(Reg); }
+
+  Register getSRetReturnReg() const { return SRetReturnReg; }
+  void setSRetReturnReg(Register Reg) { SRetReturnReg = Reg; }
 
   void setUsesPICBase(bool uses) { UsesPICBase = uses; }
   bool usesPICBase() const { return UsesPICBase; }

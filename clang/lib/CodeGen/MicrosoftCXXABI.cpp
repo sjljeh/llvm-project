@@ -64,7 +64,11 @@ public:
 
   RecordArgABI getRecordArgABI(const CXXRecordDecl *RD) const override;
 
-  bool isSRetParameterAfterThis() const override { return true; }
+  bool isSRetParameterAfterThis() const override {
+    // PowerPC Windows passes the hidden sret pointer before `this`
+    // (r3 = sret, r4 = this).
+    return !CGM.getTarget().getTriple().isPPC32();
+  }
 
   bool isThisCompleteObject(GlobalDecl GD) const override {
     // The Microsoft ABI doesn't use separate complete-object vs.
@@ -1238,8 +1242,10 @@ bool MicrosoftCXXABI::classifyReturnType(CGFunctionInfo &FI) const {
     FI.getReturnInfo() =
         ABIArgInfo::getIndirect(Align, /*AddrSpace=*/AS, /*ByVal=*/false);
 
-    // MSVC always passes `this` before the `sret` parameter.
-    FI.getReturnInfo().setSRetAfterThis(FI.isInstanceMethod());
+    // MSVC passes `this` before `sret` on x86/x64/ARM/AArch64, whereas
+    // PowerPC Windows passes `sret` before `this`.
+    FI.getReturnInfo().setSRetAfterThis(FI.isInstanceMethod() &&
+                                        isSRetParameterAfterThis());
 
     // On AArch64, use the `inreg` attribute if the object is considered to not
     // be trivially copyable, or if this is an instance method struct return.

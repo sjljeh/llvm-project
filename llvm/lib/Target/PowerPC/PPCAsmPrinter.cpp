@@ -2399,11 +2399,29 @@ void PPCWinCOFFAsmPrinter::emitFunctionBodyEnd() {
 void PPCWinCOFFAsmPrinter::emitFunctionDescriptor() {
   const unsigned PointerSize = getDataLayout().getPointerSize();
   MCSectionSubPair Current = OutStreamer->getCurrentSection();
-  // A COMDAT function section is keyed by the descriptor symbol, which must
-  // then be defined in that section so both are selected together.
-  MCSection *DescSection = Current.first;
-  if (!static_cast<const MCSectionCOFF *>(Current.first)->getCOMDATSymbol())
-    DescSection = OutContext.getCOFFSection(".rdata", COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ);
+  const auto *CurCOFF = static_cast<const MCSectionCOFF *>(Current.first);
+  unsigned RDataChars =
+      COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ;
+  MCSectionCOFF *BaseRData = OutContext.getCOFFSection(".rdata", RDataChars);
+  MCSection *DescSection = BaseRData;
+
+  if (const MCSymbol *ComdatSym = CurCOFF->getCOMDATSymbol()) {
+    if (CurCOFF->getSelection() == COFF::IMAGE_COMDAT_SELECT_ASSOCIATIVE) {
+      DescSection = OutContext.getAssociativeCOFFSection(
+          BaseRData, ComdatSym, CurCOFF->getUniqueID());
+    } else {
+      // Non-associative function .text COMDATs are keyed on "..func"; emit the
+      // 8-byte descriptor in a matching .rdata COMDAT keyed on "func" so .text
+      // remains free of data words and base relocations.
+      StringRef ComdatName = ComdatSym->getName();
+      StringRef DescComdatName = ComdatName.starts_with("..")
+                                     ? ComdatName.drop_front(2)
+                                     : CurrentFnDescSym->getName();
+      DescSection = OutContext.getCOFFSection(
+          ".rdata", RDataChars | COFF::IMAGE_SCN_LNK_COMDAT, DescComdatName,
+          CurCOFF->getSelection(), CurCOFF->getUniqueID());
+    }
+  }
 
   OutStreamer->switchSection(DescSection);
   OutStreamer->emitValueToAlignment(Align(PointerSize));

@@ -1340,6 +1340,13 @@ bool PPCMIPeephole::simplifyCode() {
       case PPC::TW: {
         if (!CLOpts.opt_conditional_trap)
           break;
+        // On Windows PowerPC, twi 6, reg, 0 is the integer divide-by-zero
+        // trap recognized by the OS trap handler via TO=6. Do not replace it
+        // with an unconditional trap (tw 31, 0, 0).
+        if (MF->getSubtarget<PPCSubtarget>().isWin32ABI() &&
+            MI.getOpcode() == PPC::TWI && MI.getOperand(0).getImm() == 6 &&
+            MI.getOperand(2).isImm() && MI.getOperand(2).getImm() == 0)
+          break;
         MachineInstr *LiMI1 = getVRegDefOrNull(&MI.getOperand(1), MRI);
         MachineInstr *LiMI2 = getVRegDefOrNull(&MI.getOperand(2), MRI);
         bool IsOperand2Immediate = MI.getOperand(2).isImm();

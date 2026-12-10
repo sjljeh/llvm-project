@@ -235,6 +235,85 @@ Value *CodeGenFunction::EmitPPCBuiltinExpr(unsigned BuiltinID,
     return llvm::PoisonValue::get(RetTy);
   }
 
+  if (BuiltinID == PPC::BI__gregister_get) {
+    Expr::EvalResult Result;
+    if (!E->getArg(0)->EvaluateAsInt(Result, CGM.getContext()))
+      llvm_unreachable("Sema will ensure that the parameter is constant");
+    uint64_t RegNum = Result.Val.getInt().getZExtValue() & 31;
+    llvm::Type *RetTy = ConvertType(E->getType());
+    llvm::Value *Val;
+    if (RegNum == 0) {
+      llvm::FunctionType *FTy =
+          llvm::FunctionType::get(Int32Ty, /*isVarArg=*/false);
+      llvm::InlineAsm *IA =
+          InlineAsm::get(FTy, "mr $0, 0", "=r", /*hasSideEffects=*/true);
+      Val = Builder.CreateCall(IA);
+    } else {
+      llvm::LLVMContext &Context = CGM.getLLVMContext();
+      llvm::MDNode *RegName = llvm::MDNode::get(
+          Context, llvm::MDString::get(Context, "r" + std::to_string(RegNum)));
+      llvm::Value *Metadata = llvm::MetadataAsValue::get(Context, RegName);
+      llvm::Function *F =
+          CGM.getIntrinsic(llvm::Intrinsic::read_register, {Int32Ty});
+      Val = Builder.CreateCall(F, {Metadata});
+    }
+    if (RetTy->isPointerTy())
+      return Builder.CreateIntToPtr(Val, RetTy);
+    return Builder.CreateZExtOrTrunc(Val, RetTy);
+  }
+
+  if (BuiltinID == PPC::BI__gregister_set) {
+    Expr::EvalResult Result;
+    if (!E->getArg(0)->EvaluateAsInt(Result, CGM.getContext()))
+      llvm_unreachable("Sema will ensure that the parameter is constant");
+    uint64_t RegNum = Result.Val.getInt().getZExtValue() & 31;
+    llvm::Value *Val =
+        Builder.CreateZExtOrTrunc(EmitScalarExpr(E->getArg(1)), Int32Ty);
+    if (RegNum == 0) {
+      llvm::FunctionType *FTy =
+          llvm::FunctionType::get(VoidTy, {Int32Ty}, /*isVarArg=*/false);
+      llvm::InlineAsm *IA =
+          InlineAsm::get(FTy, "mr 0, $0", "r", /*hasSideEffects=*/true);
+      return Builder.CreateCall(IA, {Val});
+    }
+    llvm::LLVMContext &Context = CGM.getLLVMContext();
+    llvm::MDNode *RegName = llvm::MDNode::get(
+        Context, llvm::MDString::get(Context, "r" + std::to_string(RegNum)));
+    llvm::Value *Metadata = llvm::MetadataAsValue::get(Context, RegName);
+    llvm::Function *F =
+        CGM.getIntrinsic(llvm::Intrinsic::write_register, {Int32Ty});
+    return Builder.CreateCall(F, {Metadata, Val});
+  }
+
+  if (BuiltinID == PPC::BI__sregister_get) {
+    Expr::EvalResult Result;
+    if (!E->getArg(0)->EvaluateAsInt(Result, CGM.getContext()))
+      llvm_unreachable("Sema will ensure that the parameter is constant");
+    uint64_t SprNum = Result.Val.getInt().getZExtValue() & 1023;
+    llvm::FunctionType *FTy =
+        llvm::FunctionType::get(Int32Ty, /*isVarArg=*/false);
+    llvm::InlineAsm *IA = InlineAsm::get(
+        FTy, "mfspr $0, " + std::to_string(SprNum), "=r",
+        /*hasSideEffects=*/true);
+    llvm::Value *Val = Builder.CreateCall(IA);
+    return Builder.CreateZExtOrTrunc(Val, ConvertType(E->getType()));
+  }
+
+  if (BuiltinID == PPC::BI__sregister_set) {
+    Expr::EvalResult Result;
+    if (!E->getArg(0)->EvaluateAsInt(Result, CGM.getContext()))
+      llvm_unreachable("Sema will ensure that the parameter is constant");
+    uint64_t SprNum = Result.Val.getInt().getZExtValue() & 1023;
+    llvm::Value *Val =
+        Builder.CreateZExtOrTrunc(EmitScalarExpr(E->getArg(1)), Int32Ty);
+    llvm::FunctionType *FTy =
+        llvm::FunctionType::get(VoidTy, {Int32Ty}, /*isVarArg=*/false);
+    llvm::InlineAsm *IA = InlineAsm::get(
+        FTy, "mtspr " + std::to_string(SprNum) + ", $0", "r",
+        /*hasSideEffects=*/true);
+    return Builder.CreateCall(IA, {Val});
+  }
+
   // Do not emit the builtin arguments in the arguments of a function call,
   // because the evaluation order of function arguments is not specified in C++.
   // This is important when testing to ensure the arguments are emitted in the

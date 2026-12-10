@@ -136,6 +136,8 @@ def FeatureBookE     : SubtargetFeature<"booke", "IsBookE", "true",
 def FeatureMSYNC     : SubtargetFeature<"msync", "HasOnlyMSYNC", "true",
                               "Has only the msync instruction instead of sync",
                               [FeatureBookE]>;
+def FeatureLWSync    : SubtargetFeature<"lwsync", "HasLWSync", "true",
+                              "Enable the lightweight sync (lwsync) instruction">;
 def FeatureE500      : SubtargetFeature<"e500", "IsE500", "true",
                                         "Enable E500/E500mc instructions">;
 def FeatureSecurePlt : SubtargetFeature<"secure-plt","IsSecurePlt", "true",
@@ -384,6 +386,10 @@ def IsBookE  : Predicate<"Subtarget->isBookE()">;
 def IsNotBookE  : Predicate<"!Subtarget->isBookE()">;
 def HasOnlyMSYNC : Predicate<"Subtarget->hasOnlyMSYNC()">;
 def HasSYNC   : Predicate<"!Subtarget->hasOnlyMSYNC()">;
+def HasLWSync : Predicate<"Subtarget->hasLWSync()">;
+def NoLWSync  : Predicate<"!Subtarget->hasLWSync()">;
+def IsWin32ABI : Predicate<"Subtarget->isWin32ABI()">;
+def IsNotWin32ABI : Predicate<"!Subtarget->isWin32ABI()">;
 def IsPPC4xx  : Predicate<"Subtarget->isPPC4xx()">;
 def IsPPC6xx  : Predicate<"Subtarget->isPPC6xx()">;
 def IsE500  : Predicate<"Subtarget->isE500()">;
@@ -478,6 +484,7 @@ def ProcessorFeatures {
                                                   FeatureBPERMD,
                                                   FeatureExtDiv,
                                                   FeatureMFTB,
+                                                  FeatureLWSync,
                                                   DeprecatedDST,
                                                   FeatureTwoConstNR,
                                                   FeatureUnalignedFloats,

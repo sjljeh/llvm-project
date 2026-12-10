@@ -2183,6 +2183,7 @@ bool PPCInstrInfo::isSchedulingBoundary(const MachineInstr &MI,
   case PPC::MFFS:
   case PPC::MTFSF:
   case PPC::FENCE:
+  case PPC::SEH_PrologEnd:
     return true;
   }
   return TargetInstrInfo::isSchedulingBoundary(MI, MBB, MF);

@@ -107,6 +107,7 @@ enum Specifier {
   S_TLSLD,          // symbol@tlsld
   S_TLS_PCREL,      // symbol@tls@pcrel
   S_TOC,            // symbol@toc
+  S_TOCV,           // [tocv]symbol (COFF IMAGE_REL_PPC_TOCREL16 | TOCDEFN)
   S_TOCBASE,        // symbol@tocbase
   S_TOC_HA,         // symbol@toc@ha
   S_TOC_HI,         // symbol@toc@h
