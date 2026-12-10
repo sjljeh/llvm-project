@@ -15,17 +15,77 @@
 //
 //===----------------------------------------------------------------------===//
 
+//===----------------------------------------------------------------------===//
+// Assembly Operand Match Classes
+//===----------------------------------------------------------------------===//
+
+def Imm64AsmOperand : AsmOperandClass {
+  let Name = "Imm64";
+  let DiagnosticType = "InvalidImm64";
+  let RenderMethod = "addConstantImmOperands";
+}
+
+def AnyExprAsmOperand : AsmOperandClass {
+  let Name = "AnyExpr";
+  let RenderMethod = "addImmOperands";
+}
+
+def UImm8AsmOperand : AsmOperandClass {
+  let Name = "UImm8";
+  let SuperClasses = [Imm64AsmOperand];
+  let DiagnosticType = "InvalidUImm8";
+  let RenderMethod = "addConstantImmOperands";
+}
+
+def SImm14AsmOperand : AsmOperandClass {
+  let Name = "SImm14";
+  let DiagnosticType = "InvalidSImm14";
+  let RenderMethod = "addConstantImmOperands";
+}
+
+def MemDispAsmOperand : AsmOperandClass {
+  let Name = "MemDisp";
+  let DiagnosticType = "InvalidMemDisp";
+  let ParserMethod = "parseMemDispOperand";
+  let RenderMethod = "addImmOperands";
+}
+
+def BranchTargetAsmOperand : AsmOperandClass {
+  let Name = "BranchTarget";
+  let DiagnosticType = "InvalidBranchTarget";
+  let ParserMethod = "parseBranchTarget";
+  let RenderMethod = "addImmOperands";
+}
+
+def CallPalAsmOperand : AsmOperandClass {
+  let Name = "CallPal";
+  let DiagnosticType = "InvalidCallPal";
+  let ParserMethod = "parseCallPalOperand";
+  let RenderMethod = "addConstantImmOperands";
+}
+
+def imm64 : Operand<i64> {
+  let ParserMatchClass = Imm64AsmOperand;
+}
+
+def anyexpr : Operand<i64> {
+  let ParserMatchClass = AnyExprAsmOperand;
+}
+
 def u8imm : Operand<i64> {
+  let ParserMatchClass = UImm8AsmOperand;
   let EncoderMethod = "getUImm8OpValue";
   let DecoderMethod = "decodeUImm8";
 }
 
 def s14imm : Operand<i64> {
+  let ParserMatchClass = SImm14AsmOperand;
   let EncoderMethod = "getHintTargetOpValue";
   let DecoderMethod = "decodeHintTarget";
 }
 
 def s16imm : Operand<i64> {
+  let ParserMatchClass = MemDispAsmOperand;
   let EncoderMethod = "getMemDispOpValue";
   let DecoderMethod = "decodeSImm16";
 }
@@ -33,6 +93,7 @@ def s16imm : Operand<i64> {
 def s21imm : Operand<i64>;
 
 def s64imm : Operand<i64> {
+  let ParserMatchClass = MemDispAsmOperand;
   let EncoderMethod = "getMemDispOpValue";
   let DecoderMethod = "decodeSImm16";
 }
@@ -40,6 +101,7 @@ def s64imm : Operand<i64> {
 def u64imm : Operand<i64>;
 
 def callpalimm : Operand<i64> {
+  let ParserMatchClass = CallPalAsmOperand;
   let EncoderMethod = "getCallPalOpValue";
   let DecoderMethod = "decodeCallPal";
 }
@@ -47,6 +109,7 @@ def callpalimm : Operand<i64> {
 def brtarget : Operand<OtherVT>;
 
 def target : Operand<OtherVT> {
+  let ParserMatchClass = BranchTargetAsmOperand;
   let EncoderMethod = "getBranchTargetOpValue";
   let DecoderMethod = "decodeBranchTarget";
 }
@@ -333,6 +396,18 @@ class PseudoInstAlpha<dag OOL, dag IOL, string nm, list<dag> pattern,
   let Pattern = pattern;
   let isPseudo = 1;
   let isCodeGenOnly = 1;
+  let hasNoSchedulingInfo = 1;
+  let SchedRW = [];
+  let Size = 0;
+}
+
+class AsmPseudoAlpha<dag OOL, dag IOL, string asmstr>
+    : InstAlpha<0, asmstr, s_pseudo> {
+  let OutOperandList = OOL;
+  let InOperandList = IOL;
+  let isPseudo = 1;
+  let isCodeGenOnly = 0;
+  let isAsmParserOnly = 1;
   let hasNoSchedulingInfo = 1;
   let SchedRW = [];
   let Size = 0;
