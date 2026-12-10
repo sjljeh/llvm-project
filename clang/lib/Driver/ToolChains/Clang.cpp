@@ -9,6 +9,7 @@
 #include "Clang.h"
 #include "Arch/AArch64.h"
 #include "Arch/ARM.h"
+#include "Arch/IA64.h"
 #include "Arch/LoongArch.h"
 #include "Arch/Mips.h"
 #include "Arch/PPC.h"
@@ -1623,6 +1624,10 @@ void Clang::RenderTargetOptions(const llvm::Triple &EffectiveTriple,
   case llvm::Triple::aarch64_32:
   case llvm::Triple::aarch64_be:
     AddAArch64TargetArgs(Args, CmdArgs);
+    break;
+
+  case llvm::Triple::ia64:
+    ia64::addIA64TargetArgs(EffectiveTriple, Args, CmdArgs);
     break;
 
   case llvm::Triple::alpha:
@@ -6598,12 +6603,18 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
     StringRef Value = A->getValue();
     unsigned TLSSize = 0;
     Value.getAsInteger(10, TLSSize);
-    if (!Triple.isAArch64() || !Triple.isOSBinFormatELF())
+    if (Triple.isIA64() && Triple.isOSBinFormatELF()) {
+      if (TLSSize != 14 && TLSSize != 22 && TLSSize != 64)
+        D.Diag(diag::err_drv_invalid_int_value)
+            << A->getOption().getName() << Value;
+    } else if (Triple.isAArch64() && Triple.isOSBinFormatELF()) {
+      if (TLSSize != 12 && TLSSize != 24 && TLSSize != 32 && TLSSize != 48)
+        D.Diag(diag::err_drv_invalid_int_value)
+            << A->getOption().getName() << Value;
+    } else {
       D.Diag(diag::err_drv_unsupported_opt_for_target)
           << A->getOption().getName() << TripleStr;
-    if (TLSSize != 12 && TLSSize != 24 && TLSSize != 32 && TLSSize != 48)
-      D.Diag(diag::err_drv_invalid_int_value)
-          << A->getOption().getName() << Value;
+    }
     Args.AddLastArg(CmdArgs, options::OPT_mtls_size_EQ);
   }
 
@@ -7555,6 +7566,9 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
       CmdArgs.push_back(Args.MakeArgString("-mstack-probe-size=" + Size));
     else
       CmdArgs.push_back("-mstack-probe-size=0");
+  } else if (Triple.isOSWindows() && Triple.isIA64()) {
+    // Windows IA-64 uses an 8 KB (8192-byte) page size for __chkstk probing.
+    CmdArgs.push_back("-mstack-probe-size=8192");
   }
 
   Args.addOptOutFlag(CmdArgs, options::OPT_mstack_arg_probe,

@@ -36,6 +36,7 @@
 #include "llvm/IR/Instruction.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/IntrinsicsAlpha.h"
+#include "llvm/IR/IntrinsicsIA64.h"
 #include "llvm/IR/IntrinsicsX86.h"
 #include "llvm/IR/MatrixBuilder.h"
 #include "llvm/Support/ConvertUTF.h"
@@ -276,6 +277,8 @@ static Value *EmitTargetArchBuiltinExpr(CodeGenFunction *CGF,
     return CGF->EmitSPIRVBuiltinExpr(BuiltinID, E);
   case llvm::Triple::alpha:
     return EmitAlphaBuiltinExpr(*CGF, BuiltinID, E);
+  case llvm::Triple::ia64:
+    return CGF->EmitIA64BuiltinExpr(BuiltinID, E, ReturnValue);
   case llvm::Triple::avr:
     return CGF->EmitAVRBuiltinExpr(BuiltinID, E);
   default:
@@ -1933,6 +1936,8 @@ static RValue EmitMSVCRTSetJmp(CodeGenFunction &CGF, MSVCSetJmpKind SJKind,
                                const CallExpr *E) {
   llvm::Value *Arg1 = nullptr;
   llvm::Type *Arg1Ty = nullptr;
+  llvm::Value *Arg2 = nullptr;
+  llvm::Type *Arg2Ty = nullptr;
   StringRef Name;
   bool IsVarArg = false;
   if (SJKind == MSVCSetJmpKind::_setjmp3) {
@@ -1952,17 +1957,27 @@ static RValue EmitMSVCRTSetJmp(CodeGenFunction &CGF, MSVCSetJmpKind SJKind,
       if (T.getArch() == llvm::Triple::aarch64 || T.isARM() || T.isThumb()) {
         Arg1 = CGF.Builder.CreateCall(
             CGF.CGM.getIntrinsic(Intrinsic::sponentry, CGF.AllocaInt8PtrTy));
-      } else
+      } else {
         Arg1 = CGF.Builder.CreateCall(
             CGF.CGM.getIntrinsic(Intrinsic::frameaddress, CGF.AllocaInt8PtrTy),
             llvm::ConstantInt::get(CGF.Int32Ty, 0));
+        if (T.isIA64()) {
+          // Windows IA-64 _setjmpex takes 3 arguments:
+          //   _setjmpex(jmp_buf env, void *entry_sp, void *ar_bsp)
+          Arg2Ty = CGF.Int8PtrTy;
+          Arg2 = CGF.Builder.CreateCall(
+              CGF.CGM.getIntrinsic(Intrinsic::ia64_bsp));
+        }
+      }
     }
   }
 
   // Mark the call site and declaration with ReturnsTwice.
-  SmallVector<llvm::Type *, 2> ArgTypes{CGF.Int8PtrTy};
+  SmallVector<llvm::Type *, 3> ArgTypes{CGF.Int8PtrTy};
   if (Arg1)
     ArgTypes.push_back(Arg1Ty);
+  if (Arg2)
+    ArgTypes.push_back(Arg2Ty);
   llvm::AttributeList ReturnsTwiceAttr = llvm::AttributeList::get(
       CGF.getLLVMContext(), llvm::AttributeList::FunctionIndex,
       llvm::Attribute::ReturnsTwice);
@@ -1972,9 +1987,11 @@ static RValue EmitMSVCRTSetJmp(CodeGenFunction &CGF, MSVCSetJmpKind SJKind,
 
   llvm::Value *Buf = CGF.Builder.CreateBitOrPointerCast(
       CGF.EmitScalarExpr(E->getArg(0)), CGF.Int8PtrTy);
-  SmallVector<llvm::Value *, 2> Args{Buf};
+  SmallVector<llvm::Value *, 3> Args{Buf};
   if (Arg1)
     Args.push_back(Arg1);
+  if (Arg2)
+    Args.push_back(Arg2);
   llvm::CallBase *CB = CGF.EmitRuntimeCallOrInvoke(SetJmpFn, Args);
   CB->setAttributes(ReturnsTwiceAttr);
   return RValue::get(CB);
@@ -2188,6 +2205,14 @@ Value *CodeGenFunction::EmitMSVCBuiltinExpr(MSVCIntrin BuiltinID,
     // sequences to do this are documented on MSDN:
     // https://msdn.microsoft.com/en-us/library/dn774154.aspx
     llvm::Triple::ArchType ISA = getTarget().getTriple().getArch();
+    if (ISA == llvm::Triple::ia64) {
+      (void)EmitScalarExpr(E->getArg(0));
+      llvm::CallInst *CI = Builder.CreateCall(
+          CGM.getIntrinsic(Intrinsic::ia64_break),
+          {llvm::ConstantInt::get(Int32Ty, 0x80016)});
+      CI->addFnAttr(llvm::Attribute::NoReturn);
+      return CI;
+    }
     StringRef Asm, Constraints;
     switch (ISA) {
     default:
@@ -6875,7 +6900,8 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
         E->getArg(0)->getType()->isPointerType()) {
       if (getTarget().getTriple().getArch() == llvm::Triple::x86)
         return EmitMSVCRTSetJmp(*this, MSVCSetJmpKind::_setjmp3, E);
-      else if (getTarget().getTriple().getArch() == llvm::Triple::aarch64)
+      else if (getTarget().getTriple().getArch() == llvm::Triple::aarch64 ||
+               getTarget().getTriple().isIA64())
         return EmitMSVCRTSetJmp(*this, MSVCSetJmpKind::_setjmpex, E);
       return EmitMSVCRTSetJmp(*this, MSVCSetJmpKind::_setjmp, E);
     }

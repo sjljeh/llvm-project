@@ -20,6 +20,7 @@
 #include "llvm/CodeGen/Register.h"
 #include "llvm/MC/MCRegister.h"
 #include <cstdint>
+#include <limits>
 
 namespace llvm {
 
@@ -55,6 +56,10 @@ class IA64MachineFunctionInfo : public MachineFunctionInfo {
   /// Frame index of the start of the variadic argument homing area.
   int VarArgsFrameIndex = 0;
 
+  /// Fixed frame index at offset 0 (psp / incoming sp) for Windows IA-64
+  /// llvm.localaddress / LOCAL_ESCAPE frame recovery.
+  int WinEHLocalAddressFI = std::numeric_limits<int>::max();
+
   /// Virtual register holding the hidden input-only sret pointer from r8.
   Register SRetReturnReg;
 
@@ -63,6 +68,9 @@ class IA64MachineFunctionInfo : public MachineFunctionInfo {
 
   /// True if IA64RSEFrameFinalizer emitted an entry `alloc` instruction.
   bool UsesAlloc = false;
+
+  /// True if an entry `alloc` is required even without calls/locals (e.g. varargs).
+  bool ForceAlloc = false;
 
   /// True if callee-saved GRs (r4..r7) or varargs require saving ar.unat.
   bool NeedsUnatSave = false;
@@ -118,6 +126,9 @@ public:
   int getVarArgsFrameIndex() const { return VarArgsFrameIndex; }
   void setVarArgsFrameIndex(int FI) { VarArgsFrameIndex = FI; }
 
+  int getWinEHLocalAddressFI() const { return WinEHLocalAddressFI; }
+  void setWinEHLocalAddressFI(int FI) { WinEHLocalAddressFI = FI; }
+
   Register getSRetReturnReg() const { return SRetReturnReg; }
   void setSRetReturnReg(Register Reg) { SRetReturnReg = Reg; }
 
@@ -126,6 +137,9 @@ public:
 
   bool getUsesAlloc() const { return UsesAlloc; }
   void setUsesAlloc(bool V) { UsesAlloc = V; }
+
+  bool getForceAlloc() const { return ForceAlloc; }
+  void setForceAlloc(bool V) { ForceAlloc = V; }
 
   bool getNeedsUnatSave() const { return NeedsUnatSave; }
   void setNeedsUnatSave(bool V) { NeedsUnatSave = V; }

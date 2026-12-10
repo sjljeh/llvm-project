@@ -31,16 +31,19 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DerivedTypes.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicsIA64.h"
 #include "llvm/IR/Type.h"
 #include "llvm/Support/Alignment.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MathExtras.h"
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 
 #define DEBUG_TYPE "ia64-lower"
 
@@ -424,6 +427,8 @@ IA64TargetLowering::IA64TargetLowering(const TargetMachine &TM,
     setOperationAction(Opc, MVT::i1, Expand);
   setOperationAction(ISD::LOAD, MVT::i1, Custom);
   setOperationAction(ISD::STORE, MVT::i1, Custom);
+  setOperationAction(ISD::ATOMIC_LOAD, MVT::i1, Custom);
+  setOperationAction(ISD::ATOMIC_STORE, MVT::i1, Custom);
   setOperationAction(ISD::SINT_TO_FP, MVT::i1, Promote);
   AddPromotedToType(ISD::SINT_TO_FP, MVT::i1, MVT::i64);
   setOperationAction(ISD::UINT_TO_FP, MVT::i1, Promote);
@@ -529,11 +534,16 @@ IA64TargetLowering::IA64TargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::TRAP, MVT::Other, Legal);
   setOperationAction(ISD::DEBUGTRAP, MVT::Other, Legal);
 
-  // Atomic operations: mf, xchg, cmpxchg are selected directly; all non-xchg
-  // atomicrmw ops expand to cmpxchg loops in AtomicExpandPass.
+  // Atomic operations: mf, ld/st, xchg, cmpxchg are selected directly; all
+  // non-xchg atomicrmw ops expand to cmpxchg loops in AtomicExpandPass.
   setOperationAction(ISD::ATOMIC_FENCE, MVT::Other, Legal);
+  setOperationAction(ISD::ATOMIC_LOAD, MVT::i64, Legal);
+  setOperationAction(ISD::ATOMIC_STORE, MVT::i64, Legal);
   setOperationAction(ISD::ATOMIC_SWAP, MVT::i64, Legal);
   setOperationAction(ISD::ATOMIC_CMP_SWAP, MVT::i64, Legal);
+  setOperationAction(ISD::ATOMIC_CMP_SWAP_WITH_SUCCESS, MVT::i64, Expand);
+  setOperationAction(ISD::INTRINSIC_WO_CHAIN, MVT::Other, Custom);
+  setOperationAction(ISD::INTRINSIC_W_CHAIN, MVT::i32, Custom);
   for (MVT VT : {MVT::i8, MVT::i16, MVT::i32, MVT::i64}) {
     setOperationAction(ISD::ATOMIC_LOAD_ADD, VT, Expand);
     setOperationAction(ISD::ATOMIC_LOAD_SUB, VT, Expand);
@@ -622,6 +632,10 @@ const char *IA64TargetLowering::getTargetNodeName(unsigned Opcode) const {
     return "IA64ISD::FNORM_S";
   case IA64ISD::FNORM_D:
     return "IA64ISD::FNORM_D";
+  case IA64ISD::FETCHADD4_ACQ:
+    return "IA64ISD::FETCHADD4_ACQ";
+  case IA64ISD::FETCHADD4_REL:
+    return "IA64ISD::FETCHADD4_REL";
   }
   return nullptr;
 }
@@ -719,6 +733,24 @@ IA64TargetLowering::shouldExpandAtomicRMWInIR(const AtomicRMWInst *RMW) const {
   return AtomicExpansionKind::CmpXChg;
 }
 
+Register IA64TargetLowering::getExceptionPointerRegister(
+    ExceptionHandling EH, const Constant *PersonalityFn) const {
+  if (Subtarget.isTargetWindows() ||
+      (PersonalityFn &&
+       isFuncletEHPersonality(classifyEHPersonality(PersonalityFn))))
+    return IA64::R8;
+  return IA64::R15;
+}
+
+Register IA64TargetLowering::getExceptionSelectorRegister(
+    ExceptionHandling EH, const Constant *PersonalityFn) const {
+  if (Subtarget.isTargetWindows() ||
+      (PersonalityFn &&
+       isFuncletEHPersonality(classifyEHPersonality(PersonalityFn))))
+    return Register();
+  return IA64::R16;
+}
+
 bool IA64TargetLowering::CanLowerReturn(
     CallingConv::ID CallConv, MachineFunction &MF, bool IsVarArg,
     const SmallVectorImpl<ISD::OutputArg> &Outs, LLVMContext &Context,
@@ -760,6 +792,7 @@ IA64TargetLowering::getConstraintType(StringRef Constraint) const {
     case 'r':
     case 'f':
     case 'b':
+    case 'c':
     case 'p':
       return C_RegisterClass;
     default:
@@ -781,6 +814,7 @@ IA64TargetLowering::getRegForInlineAsmConstraint(const TargetRegisterInfo *TRI,
       return {0U, &IA64::FRRegClass};
     case 'b':
       return {0U, &IA64::BRRegClass};
+    case 'c':
     case 'p':
       return {0U, &IA64::PR_NO0RegClass};
     default:
@@ -820,7 +854,7 @@ SDValue IA64TargetLowering::LowerFormalArguments(
     // Guarantee an entry `alloc` with sof >= 8 even for leaf varargs functions
     // so homing R32..R39 never triggers an Illegal Operation fault when the
     // caller passed fewer than 8 arguments.
-    IA64MFI->setNeedsUnatSave(true);
+    IA64MFI->setForceAlloc(true);
   }
   IA64MFI->setNumIns(std::max(IA64MFI->getNumIns(), NumInSlots));
 
@@ -1752,6 +1786,63 @@ SDValue IA64TargetLowering::LowerOperation(SDValue Op,
     }
     return SDValue();
   }
+  case ISD::ATOMIC_LOAD: {
+    auto *AN = cast<AtomicSDNode>(Op);
+    if (AN->getValueType(0) == MVT::i1) {
+      SDValue ByteLD =
+          DAG.getAtomicLoad(ISD::ZEXTLOAD, DL, MVT::i8, MVT::i64,
+                            AN->getChain(), AN->getBasePtr(),
+                            AN->getMemOperand());
+      SDValue Res = DAG.getNode(ISD::TRUNCATE, DL, MVT::i1, ByteLD);
+      return DAG.getMergeValues({Res, ByteLD.getValue(1)}, DL);
+    }
+    return SDValue();
+  }
+  case ISD::ATOMIC_STORE: {
+    auto *AN = cast<AtomicSDNode>(Op);
+    if (AN->getVal().getValueType() == MVT::i1) {
+      SDValue Val = DAG.getNode(ISD::ZERO_EXTEND, DL, MVT::i64, AN->getVal());
+      return DAG.getAtomic(ISD::ATOMIC_STORE, DL, MVT::i8, AN->getChain(), Val,
+                           AN->getBasePtr(), AN->getMemOperand());
+    }
+    return SDValue();
+  }
+  case ISD::INTRINSIC_WO_CHAIN: {
+    unsigned IntNo = Op.getConstantOperandVal(0);
+    switch (IntNo) {
+    case Intrinsic::localaddress: {
+      MachineFunction &MF = DAG.getMachineFunction();
+      MF.getFrameInfo().setFrameAddressIsTaken(true);
+      if (Subtarget.isTargetWindows()) {
+        // Windows IA-64 WinEH establishes frames at psp (incoming sp, offset 0
+        // relative to entry sp). Addressing a fixed object at offset 0 via r7
+        // produces parent's psp in both the parent function and every outlined
+        // funclet, matching LOCAL_ESCAPE and WinException::getFrameIndexOffset.
+        auto *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>();
+        int FI = IA64MFI->getWinEHLocalAddressFI();
+        if (FI == std::numeric_limits<int>::max()) {
+          FI = MF.getFrameInfo().CreateFixedObject(8, 0, /*IsImmutable=*/true);
+          IA64MFI->setWinEHLocalAddressFI(FI);
+        }
+        return DAG.getFrameIndex(FI, MVT::i64);
+      }
+      return DAG.getCopyFromReg(DAG.getEntryNode(), DL, IA64::R7, MVT::i64);
+    }
+    case Intrinsic::eh_recoverfp: {
+      SDValue FnOp = Op.getOperand(1);
+      SDValue IncomingFPOp = Op.getOperand(2);
+      auto *GSD = dyn_cast<GlobalAddressSDNode>(FnOp);
+      if (!dyn_cast_or_null<Function>(GSD ? GSD->getGlobal() : nullptr))
+        report_fatal_error(
+            "llvm.eh.recoverfp must take a function as the first argument");
+      // Windows IA-64 passes EstablisherFrame.MemoryStackFp (parent's psp)
+      // directly, which is the same frame anchor returned by llvm.localaddress.
+      return IncomingFPOp;
+    }
+    default:
+      return SDValue();
+    }
+  }
   case ISD::FRAMEADDR: {
     unsigned Depth = Op.getConstantOperandVal(0);
     if (Depth != 0)
@@ -1777,4 +1868,38 @@ SDValue IA64TargetLowering::LowerOperation(SDValue Op,
 SDValue IA64TargetLowering::PerformDAGCombine(SDNode *N,
                                               DAGCombinerInfo &DCI) const {
   return SDValue();
+}
+
+void IA64TargetLowering::ReplaceNodeResults(SDNode *N,
+                                            SmallVectorImpl<SDValue> &Results,
+                                            SelectionDAG &DAG) const {
+  if (N->getOpcode() == ISD::INTRINSIC_W_CHAIN) {
+    unsigned IntNo = N->getConstantOperandVal(1);
+    if (IntNo == Intrinsic::ia64_fetchadd4_acq ||
+        IntNo == Intrinsic::ia64_fetchadd4_rel) {
+      SDLoc DL(N);
+      unsigned Opc = (IntNo == Intrinsic::ia64_fetchadd4_acq)
+                         ? IA64ISD::FETCHADD4_ACQ
+                         : IA64ISD::FETCHADD4_REL;
+      int64_t Inc = cast<ConstantSDNode>(N->getOperand(3))->getSExtValue();
+      SDValue IncNode =
+          DAG.getTargetConstant(static_cast<uint64_t>(Inc), DL, MVT::i64);
+      SDValue Res;
+      if (auto *MN = dyn_cast<MemSDNode>(N)) {
+        SDValue Ops[] = {N->getOperand(0), N->getOperand(2), IncNode};
+        Res = DAG.getMemIntrinsicNode(
+            Opc, DL, DAG.getVTList(MVT::i64, MVT::Other), Ops, MVT::i32,
+            MN->getMemOperand());
+      } else {
+        Res = DAG.getNode(Opc, DL, DAG.getVTList(MVT::i64, MVT::Other),
+                          N->getOperand(0), N->getOperand(2), IncNode);
+      }
+      // fetchadd4 architecturally zero-extends its 32-bit result to 64 bits.
+      SDValue AssertZext = DAG.getNode(ISD::AssertZext, DL, MVT::i64, Res,
+                                       DAG.getValueType(MVT::i32));
+      Results.push_back(DAG.getNode(ISD::TRUNCATE, DL, MVT::i32, AssertZext));
+      Results.push_back(Res.getValue(1));
+      return;
+    }
+  }
 }

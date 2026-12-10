@@ -703,6 +703,7 @@ class FmtM13<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{26-20} = r3;
   let Inst{19-13} = 0b0000000;
   let Inst{12-6}  = 0b0000000;
+  let hasSideEffects = 1;
 }
 
 class FmtM14<bits<6> x6, bits<2> hint, string asmstr>
@@ -1500,6 +1501,7 @@ class FmtI25<bits<6> x6, string asmstr>
   let Inst{32-27} = x6;
   let Inst{26-13} = 0;
   let Inst{12-6}  = r1;
+  let hasSideEffects = 1;
 }
 
 // Format I26: Move GR to I-AR (op=0, x3=0, x6=0x2A).

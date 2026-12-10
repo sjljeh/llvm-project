@@ -61,6 +61,8 @@ public:
     if (Inst.getOpcode() == IA64::BUNDLE)
       visitSubInstExprs(Inst);
     MCELFStreamer::emitInstruction(Inst, STI);
+    if (auto *TS = static_cast<IA64TargetStreamer *>(getTargetStreamer()))
+      TS->noteBundleEmitted();
   }
 };
 

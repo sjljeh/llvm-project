@@ -2470,13 +2470,32 @@ void MCAsmStreamer::emitCFIValOffset(int64_t Register, int64_t Offset,
 void MCAsmStreamer::emitWinCFIStartProc(const MCSymbol *Symbol, SMLoc Loc) {
   MCStreamer::emitWinCFIStartProc(Symbol, Loc);
 
+  if (MAI->getWinEHEncodingType() == WinEH::EncodingType::IA64) {
+    OS << "\t.proc ";
+    Symbol->print(OS, MAI);
+    EmitEOL();
+    return;
+  }
+
   OS << ".seh_proc ";
   Symbol->print(OS, MAI);
   EmitEOL();
 }
 
 void MCAsmStreamer::emitWinCFIEndProc(SMLoc Loc) {
+  const MCSymbol *FuncSym =
+      getCurrentWinFrameInfo() ? getCurrentWinFrameInfo()->Function : nullptr;
   MCStreamer::emitWinCFIEndProc(Loc);
+
+  if (MAI->getWinEHEncodingType() == WinEH::EncodingType::IA64) {
+    OS << "\t.endp";
+    if (FuncSym) {
+      OS << ' ';
+      FuncSym->print(OS, MAI);
+    }
+    EmitEOL();
+    return;
+  }
 
   OS << "\t.seh_endproc";
   EmitEOL();
@@ -2499,6 +2518,15 @@ void MCAsmStreamer::emitWinCFISplitChained(SMLoc Loc) {
 void MCAsmStreamer::emitWinEHHandler(const MCSymbol *Sym, bool Unwind,
                                      bool Except, SMLoc Loc) {
   MCStreamer::emitWinEHHandler(Sym, Unwind, Except, Loc);
+
+  if (MAI->getWinEHEncodingType() == WinEH::EncodingType::IA64) {
+    OS << "\t.personality ";
+    Sym->print(OS, MAI);
+    if (Except != Unwind)
+      OS << (Except ? ", @except" : ", @unwind");
+    EmitEOL();
+    return;
+  }
 
   OS << "\t.seh_handler ";
   Sym->print(OS, MAI);
@@ -2531,7 +2559,10 @@ void MCAsmStreamer::emitWinEHHandlerData(SMLoc Loc) {
   MCSection *XData = getAssociatedXDataSection(TextSec);
   switchSectionNoPrint(XData);
 
-  OS << "\t.seh_handlerdata";
+  if (MAI->getWinEHEncodingType() == WinEH::EncodingType::IA64)
+    OS << "\t.handlerdata";
+  else
+    OS << "\t.seh_handlerdata";
   EmitEOL();
 }
 

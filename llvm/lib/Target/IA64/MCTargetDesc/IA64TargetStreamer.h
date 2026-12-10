@@ -41,6 +41,8 @@ public:
   // Procedure boundaries.
   virtual void emitProc(ArrayRef<MCSymbol *> Syms) {}
   virtual void emitEndp(ArrayRef<MCSymbol *> Syms) {}
+  virtual bool isProcActive() const { return false; }
+  virtual void setUnwindFlags(uint16_t Flags) {}
 
   // SCRA unwind region & descriptor directives.
   virtual void emitUnwindPrologue(uint32_t Mask, int32_t GrSave) {}
@@ -139,6 +141,7 @@ protected:
     bool HasFixedFrame = false;
     bool HandlerDataEmitted = false;
     bool PlabelEmitted = false;
+    uint16_t UnwindFlags = 0;
     int64_t FixedFrameSize = 0;
     uint64_t CurrentSlot = 0;
     MCSection *CodeSection = nullptr;
@@ -156,6 +159,7 @@ protected:
       HasFixedFrame = false;
       HandlerDataEmitted = false;
       PlabelEmitted = false;
+      UnwindFlags = 0;
       FixedFrameSize = 0;
       CurrentSlot = 0;
       CodeSection = nullptr;
@@ -201,6 +205,8 @@ public:
 
   void emitProc(ArrayRef<MCSymbol *> Syms) override;
   void emitEndp(ArrayRef<MCSymbol *> Syms) override;
+  bool isProcActive() const override { return CurProc.Active; }
+  void setUnwindFlags(uint16_t Flags) override;
   void emitUnwindPrologue(uint32_t Mask, int32_t GrSave) override;
   void emitUnwindBody() override;
   void emitUnwindSave(StringRef RegName, unsigned SaveReg) override;

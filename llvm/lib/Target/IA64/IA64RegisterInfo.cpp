@@ -18,6 +18,7 @@
 #include "IA64InstrInfo.h"
 #include "IA64Subtarget.h"
 #include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/StringRef.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
@@ -25,8 +26,12 @@
 #include "llvm/CodeGen/RegisterScavenging.h"
 #include "llvm/CodeGen/TargetFrameLowering.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
+#include "llvm/IR/Function.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MathExtras.h"
+#include <cctype>
+#include <string>
 
 #define DEBUG_TYPE "ia64-reg-info"
 
@@ -35,7 +40,75 @@
 
 using namespace llvm;
 
-IA64RegisterInfo::IA64RegisterInfo() : IA64GenRegisterInfo(IA64::B0) {}
+static cl::opt<std::string> IA64FixedRange(
+    "ia64-fixed-range", cl::init(""),
+    cl::desc("Comma-separated register ranges to reserve on IA-64 "
+             "(e.g. f32-f127,r4-r7)"));
+
+static bool parseIA64RegName(StringRef Name, char &Kind, unsigned &Num) {
+  Name = Name.trim();
+  if (Name.size() < 2)
+    return false;
+  char Prefix = static_cast<char>(std::tolower(static_cast<unsigned char>(Name[0])));
+  if (Prefix != 'r' && Prefix != 'f' && Prefix != 'b' && Prefix != 'p')
+    return false;
+  unsigned Idx = 0;
+  if (Name.drop_front(1).getAsInteger(10, Idx))
+    return false;
+  unsigned MaxIdx = (Prefix == 'b') ? 7 : ((Prefix == 'p') ? 63 : 127);
+  if (Idx > MaxIdx)
+    return false;
+  Kind = Prefix;
+  Num = Idx;
+  return true;
+}
+
+static void applyFixedRangeSpec(StringRef Spec, BitVector &Reserved) {
+  while (!Spec.empty()) {
+    auto [Entry, Rest] = Spec.split(',');
+    Spec = Rest;
+    Entry = Entry.trim();
+    if (Entry.empty())
+      continue;
+
+    auto [StartStr, EndStr] = Entry.split('-');
+    char StartKind = 0, EndKind = 0;
+    unsigned StartIdx = 0, EndIdx = 0;
+    if (!parseIA64RegName(StartStr, StartKind, StartIdx))
+      report_fatal_error("Invalid IA-64 fixed-range register: " + StartStr);
+    if (EndStr.empty()) {
+      EndKind = StartKind;
+      EndIdx = StartIdx;
+    } else if (!parseIA64RegName(EndStr, EndKind, EndIdx) ||
+               EndKind != StartKind || EndIdx < StartIdx) {
+      report_fatal_error("Invalid IA-64 fixed-range specification: " + Entry);
+    }
+
+    MCRegister BaseReg;
+    switch (StartKind) {
+    case 'r':
+      BaseReg = IA64::R0;
+      break;
+    case 'f':
+      BaseReg = IA64::F0;
+      break;
+    case 'b':
+      BaseReg = IA64::B0;
+      break;
+    case 'p':
+      BaseReg = IA64::P0;
+      break;
+    default:
+      llvm_unreachable("Unhandled IA-64 register class prefix");
+    }
+    for (unsigned I = StartIdx; I <= EndIdx; ++I)
+      Reserved.set(BaseReg + I);
+  }
+}
+
+IA64RegisterInfo::IA64RegisterInfo() : IA64GenRegisterInfo(IA64::B0) {
+  initIA64LLVMToCVRegMapping(this);
+}
 
 const MCPhysReg *
 IA64RegisterInfo::getCalleeSavedRegs(const MachineFunction *MF) const {
@@ -97,6 +170,23 @@ BitVector IA64RegisterInfo::getReservedRegs(const MachineFunction &MF) const {
     Reserved.set(Reg);
   for (unsigned Reg = IA64::CR0; Reg <= IA64::CR127; ++Reg)
     Reserved.set(Reg);
+
+  // Reserve high floating-point registers f32-f127 when +reserve-f32-f127 is
+  // enabled (Linux kernel -mfixed-range=f32-f127).
+  const IA64Subtarget &STI = MF.getSubtarget<IA64Subtarget>();
+  if (STI.reserveF32F127()) {
+    for (unsigned Reg = IA64::F32; Reg <= IA64::F127; ++Reg)
+      Reserved.set(Reg);
+  }
+
+  // Reserve additional registers requested via -ia64-fixed-range or the
+  // function attribute "ia64-fixed-range".
+  if (!IA64FixedRange.empty())
+    applyFixedRangeSpec(IA64FixedRange, Reserved);
+  const Function &F = MF.getFunction();
+  if (F.hasFnAttribute("ia64-fixed-range"))
+    applyFixedRangeSpec(
+        F.getFnAttribute("ia64-fixed-range").getValueAsString(), Reserved);
 
   return Reserved;
 }
@@ -166,10 +256,13 @@ bool IA64RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
   int FrameIndex = MI.getOperand(FIOperandNum).getIndex();
 
   if (MI.getOpcode() == TargetOpcode::LOCAL_ESCAPE) {
-    // Frame pointer r7 points to entry_sp - StackSize.
-    MI.getOperand(FIOperandNum)
-        .ChangeToImmediate(MFI.getObjectOffset(FrameIndex) +
-                           static_cast<int64_t>(MFI.getStackSize()));
+    // On Windows IA-64 WinEH, the establisher frame is psp (incoming sp) with
+    // SEHSetFrameOffset == 0, matching WinException::getFrameIndexOffset() and
+    // Intrinsic::localaddress.
+    int64_t EscOff = MFI.getObjectOffset(FrameIndex);
+    if (!MF.getSubtarget<IA64Subtarget>().isTargetWindows())
+      EscOff += static_cast<int64_t>(MFI.getStackSize());
+    MI.getOperand(FIOperandNum).ChangeToImmediate(EscOff);
     return false;
   }
 

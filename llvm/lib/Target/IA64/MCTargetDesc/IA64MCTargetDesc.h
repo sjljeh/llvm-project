@@ -59,6 +59,9 @@ MCTargetStreamer *createIA64ELFTargetStreamer(MCStreamer &S,
 
 MCTargetStreamer *createIA64WinCOFFTargetStreamer(MCStreamer &S);
 
+/// Populate LLVM MCRegister -> Microsoft CodeView CV_IA64_* register mappings.
+void initIA64LLVMToCVRegMapping(MCRegisterInfo *MRI);
+
 } // end namespace llvm
 
 // Defines symbolic names for IA-64 registers.

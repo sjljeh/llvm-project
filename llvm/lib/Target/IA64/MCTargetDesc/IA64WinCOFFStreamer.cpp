@@ -60,7 +60,43 @@ public:
     if (Inst.getOpcode() == IA64::BUNDLE)
       visitSubInstExprs(Inst);
     MCWinCOFFStreamer::emitInstruction(Inst, STI);
+    if (auto *TS = static_cast<IA64TargetStreamer *>(getTargetStreamer()))
+      TS->noteBundleEmitted();
   }
+
+  // Coordinate WinException's generic WinCFI hooks with IA64TargetWinCOFFStreamer
+  // so Windows IA-64 emits SCRA Version 3 .xdata/.pdata instead of x64 .seh_*.
+  void emitWinCFIStartProc(const MCSymbol *Symbol,
+                           SMLoc Loc = SMLoc()) override {
+    auto *TS = static_cast<IA64TargetStreamer *>(getTargetStreamer());
+    if (!TS->isProcActive())
+      TS->emitProc({const_cast<MCSymbol *>(Symbol)});
+  }
+
+  void emitWinEHHandler(const MCSymbol *Sym, bool Unwind, bool Except,
+                        SMLoc Loc = SMLoc()) override {
+    auto *TS = static_cast<IA64TargetStreamer *>(getTargetStreamer());
+    uint16_t Flags = 0;
+    if (Except)
+      Flags |= IA64Unwind::UNW_FLAG_EHANDLER;
+    if (Unwind)
+      Flags |= IA64Unwind::UNW_FLAG_UHANDLER;
+    TS->setUnwindFlags(Flags);
+    TS->emitUnwindPersonality(const_cast<MCSymbol *>(Sym));
+  }
+
+  void emitWinEHHandlerData(SMLoc Loc = SMLoc()) override {
+    auto *TS = static_cast<IA64TargetStreamer *>(getTargetStreamer());
+    TS->emitUnwindHandlerData();
+  }
+
+  void emitWinCFIEndProc(SMLoc Loc = SMLoc()) override {
+    auto *TS = static_cast<IA64TargetStreamer *>(getTargetStreamer());
+    TS->emitEndp({});
+  }
+
+  void emitWindowsUnwindTables(WinEH::FrameInfo * /*Frame*/) override {}
+  void emitWindowsUnwindTables() override {}
 };
 
 /// WinCOFF target streamer implementing Windows IA-64 .pdata, .xdata (Ver 3),
@@ -155,15 +191,32 @@ public:
                       static_cast<const MCSymbolCOFF *>(FuncSym)->isExternal();
     MCSectionCOFF *PlabelSec = nullptr;
     if (IsExternal) {
+      int Selection = COFF::IMAGE_COMDAT_SELECT_NODUPLICATES;
+      if (const auto *CodeCOFF =
+              static_cast<const MCSectionCOFF *>(CurProc.CodeSection)) {
+        if (CodeCOFF->getCOMDATSymbol()) {
+          int CodeSel = CodeCOFF->getSelection();
+          if (CodeSel == COFF::IMAGE_COMDAT_SELECT_ANY ||
+              CodeSel == COFF::IMAGE_COMDAT_SELECT_SAME_SIZE ||
+              CodeSel == COFF::IMAGE_COMDAT_SELECT_EXACT_MATCH ||
+              CodeSel == COFF::IMAGE_COMDAT_SELECT_LARGEST)
+            Selection = COFF::IMAGE_COMDAT_SELECT_ANY;
+        }
+      }
       PlabelSec = Ctx.getCOFFSection(
           ".rdata",
           COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ |
               COFF::IMAGE_SCN_LNK_COMDAT,
-          FuncSym->getName(), COFF::IMAGE_COMDAT_SELECT_NODUPLICATES);
+          FuncSym->getName(), Selection);
     } else {
       PlabelSec = Ctx.getCOFFSection(
           ".rdata",
           COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ);
+      if (const auto *CodeCOFF =
+              static_cast<const MCSectionCOFF *>(CurProc.CodeSection)) {
+        if (const MCSymbol *KeySym = CodeCOFF->getCOMDATSymbol())
+          PlabelSec = Ctx.getAssociativeCOFFSection(PlabelSec, KeySym);
+      }
     }
     PlabelSec->ensureMinAlignment(Align(16));
     Streamer.switchSection(PlabelSec);

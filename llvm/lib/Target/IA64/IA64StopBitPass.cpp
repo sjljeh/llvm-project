@@ -27,6 +27,7 @@
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachinePassManager.h"
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/MC/MCInst.h"
 #include "llvm/PassRegistry.h"
 #include <string>
@@ -62,16 +63,26 @@ static bool runIA64StopBitPass(MachineFunction &MF) {
         continue;
 
       // Inline assembly may read/write arbitrary state and contain internal
-      // stop bits; bracket it with explicit group boundaries when legal.
+      // stop bits; honor -mvolatile-asm-stop (+volatile-asm-stop) for
+      // volatile inline asm and always separate conflicting instruction groups.
       if (MI.isInlineAsm()) {
-        if (Checker.hasInstructionsInGroup() && !SawTerminator) {
+        const bool IsVolatileAsm =
+            MI.hasUnmodeledSideEffects() ||
+            (MI.getNumOperands() > InlineAsm::MIOp_ExtraInfo &&
+             MI.getOperand(InlineAsm::MIOp_ExtraInfo).isImm() &&
+             (MI.getOperand(InlineAsm::MIOp_ExtraInfo).getImm() &
+              InlineAsm::Extra_HasSideEffects) != 0);
+        const bool EmitVolatileStops =
+            !IsVolatileAsm || STI.hasVolatileAsmStop();
+        if (EmitVolatileStops && Checker.hasInstructionsInGroup() &&
+            !SawTerminator) {
           BuildMI(MBB, MI, MI.getDebugLoc(), TII->get(IA64::STOP));
           Changed = true;
         }
         Checker.resetAll();
         if (MI.isTerminator()) {
           SawTerminator = true;
-        } else if (!SawTerminator) {
+        } else if (EmitVolatileStops && !SawTerminator) {
           BuildMI(MBB, It, MI.getDebugLoc(), TII->get(IA64::STOP));
           Changed = true;
         }

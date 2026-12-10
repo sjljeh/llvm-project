@@ -34,6 +34,10 @@ class IA64Subtarget : public IA64GenSubtargetInfo {
   bool HasCmp8Xchg16 = false;
   bool HasHintPause = false;
   bool HasPoulson = false;
+  bool HasConstantGP = false;
+  bool HasAutoPIC = false;
+  bool HasVolatileAsmStop = false;
+  bool ReserveF32F127 = false;
 
   IA64InstrInfo InstrInfo;
   IA64FrameLowering FrameLowering;
@@ -57,6 +61,10 @@ public:
   bool hasCmp8Xchg16() const { return HasCmp8Xchg16; }
   bool hasHintPause() const { return HasHintPause; }
   bool hasPoulson() const { return HasPoulson; }
+  bool hasConstantGP() const { return HasConstantGP; }
+  bool hasAutoPIC() const { return HasAutoPIC; }
+  bool hasVolatileAsmStop() const { return HasVolatileAsmStop; }
+  bool reserveF32F127() const { return ReserveF32F127; }
 
   // Triple / binary-format helpers.
   bool isTargetWindows() const { return getTargetTriple().isOSWindows(); }

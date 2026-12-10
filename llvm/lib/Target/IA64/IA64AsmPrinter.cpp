@@ -29,10 +29,13 @@
 #include "MCTargetDesc/IA64InstPrinter.h"
 #include "MCTargetDesc/IA64TargetStreamer.h"
 #include "TargetInfo/IA64TargetInfo.h"
+#include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/Twine.h"
+#include "llvm/BinaryFormat/COFF.h"
 #include "llvm/CodeGen/AsmPrinter.h"
 #include "llvm/CodeGen/AsmPrinterAnalysis.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
+#include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstr.h"
 #include "llvm/CodeGen/MachineOperand.h"
@@ -44,12 +47,15 @@
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCInst.h"
+#include "llvm/MC/MCInstBuilder.h"
+#include "llvm/MC/MCSectionCOFF.h"
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/MC/MCSymbol.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/PassRegistry.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/raw_ostream.h"
+#include <initializer_list>
 #include <iterator>
 
 #define DEBUG_TYPE "asm-printer"
@@ -61,8 +67,8 @@ namespace {
 class IA64AsmPrinter : public AsmPrinter {
   MCSymbol *CurrentCodeSym = nullptr;
   bool InPrologue = false;
+  bool InFunclet = false;
   bool EmittedUnwindBody = false;
-  bool HasAnyRealCode = false;
   bool MultiEpilogue = false;
   bool NeedNewBodyAfterRet = false;
   unsigned RemainingFrameSetupBundles = 0;
@@ -75,6 +81,35 @@ class IA64AsmPrinter : public AsmPrinter {
   bool PendingUnatSave = false;
   bool PendingVframe = false;
   bool PendingFframe = false;
+
+  struct PendingCSRSpill {
+    MCRegister Reg;
+    int64_t PspOffset;
+    bool Emitted = false;
+  };
+  SmallVector<PendingCSRSpill, 8> PendingCSRSpills;
+
+  static std::string formatCSRUnwindRegName(MCRegister Reg) {
+    if (Reg >= IA64::R4 && Reg <= IA64::R7)
+      return ("r" + Twine(Reg - IA64::R0)).str();
+    if ((Reg >= IA64::F2 && Reg <= IA64::F5) ||
+        (Reg >= IA64::F16 && Reg <= IA64::F31))
+      return ("f" + Twine(Reg - IA64::F0)).str();
+    if (Reg >= IA64::B1 && Reg <= IA64::B5)
+      return ("b" + Twine(Reg - IA64::B0)).str();
+    return {};
+  }
+
+  void emitCSRSpillUnwind(PendingCSRSpill &Entry) {
+    if (Entry.Emitted)
+      return;
+    Entry.Emitted = true;
+    if (Entry.PspOffset > 16 || ((16 - Entry.PspOffset) & 3) != 0)
+      return;
+    std::string RegName = formatCSRUnwindRegName(Entry.Reg);
+    if (!RegName.empty())
+      getTargetStreamer().emitUnwindSavePsp(RegName, Entry.PspOffset);
+  }
 
   IA64TargetStreamer &getTargetStreamer() const {
     return static_cast<IA64TargetStreamer &>(
@@ -115,6 +150,8 @@ class IA64AsmPrinter : public AsmPrinter {
       TS.emitUnwindFframe(static_cast<int64_t>(IA64MFI.getFixedFrameSize()));
       PendingFframe = false;
     }
+    for (PendingCSRSpill &Entry : PendingCSRSpills)
+      emitCSRSpillUnwind(Entry);
   }
 
   void inspectPrologueSubInst(const MachineInstr &Sub,
@@ -145,12 +182,21 @@ class IA64AsmPrinter : public AsmPrinter {
                Sub.getOperand(0).getReg() == IA64::R12) {
       TS.emitUnwindFframe(static_cast<int64_t>(IA64MFI.getFixedFrameSize()));
       PendingFframe = false;
+    } else if ((Opc == IA64::ST8_SPILL || Opc == IA64::STF_SPILL) &&
+               Sub.getNumOperands() >= 2 && Sub.getOperand(1).isReg()) {
+      MCRegister SpilledReg = Sub.getOperand(1).getReg().asMCReg();
+      for (PendingCSRSpill &Entry : PendingCSRSpills) {
+        if (!Entry.Emitted && Entry.Reg == SpilledReg) {
+          emitCSRSpillUnwind(Entry);
+          break;
+        }
+      }
     }
   }
 
   bool isEpilogueSpRestoreSubInst(const MachineInstr &Sub,
                                   const IA64MachineFunctionInfo &IA64MFI,
-                                  bool HasFP) const {
+                                  bool HasFP, bool IsFunclet) const {
     if (!Sub.getFlag(MachineInstr::FrameDestroy))
       return false;
     unsigned Opc = Sub.getOpcode();
@@ -160,14 +206,100 @@ class IA64AsmPrinter : public AsmPrinter {
         Sub.getOperand(0).getReg() != IA64::R12)
       return false;
 
-    if (HasFP && IA64MFI.getSaveSpReg().isValid()) {
-      // With a frame pointer, emitEpilogue first restores sp from r7 and then
-      // restores sp from SaveSpReg (psp); record .restore sp on the final psp
-      // restoration.
+    if (!IsFunclet && HasFP && IA64MFI.getSaveSpReg().isValid()) {
+      // With a variable-size frame pointer, emitEpilogue first restores sp from
+      // r7 and then restores sp from SaveSpReg (psp); record .restore sp on the
+      // final psp restoration.
       return Opc == IA64::ADDS && Sub.getOperand(2).isReg() &&
              Sub.getOperand(2).getReg() == IA64MFI.getSaveSpReg();
     }
     return IA64MFI.getFixedFrameSize() > 0;
+  }
+
+  void beginUnwindRegion(MachineFunction::const_iterator StartMBB,
+                         MachineFunction::const_iterator EndMBB,
+                         bool IsFunclet) {
+    const IA64MachineFunctionInfo &IA64MFI =
+        *MF->getInfo<IA64MachineFunctionInfo>();
+    const bool HasFP = MF->getSubtarget().getFrameLowering()->hasFP(*MF);
+
+    InFunclet = IsFunclet;
+    InPrologue = true;
+    EmittedUnwindBody = false;
+    NeedNewBodyAfterRet = false;
+    RemainingFrameSetupBundles = 0;
+    RemainingEpilogueRestores = 0;
+
+    PendingPfsSave =
+        IA64MFI.getUsesAlloc() && IA64MFI.getSavePfsReg().isValid();
+    PendingRpSave = IA64MFI.getSaveRpReg().isValid();
+    PendingUnatSave = IA64MFI.getSaveUnatReg().isValid();
+    PendingVframe = !IsFunclet && HasFP && IA64MFI.getSaveSpReg().isValid();
+    PendingFframe = !PendingVframe && IA64MFI.getFixedFrameSize() > 0;
+
+    PendingCSRSpills.clear();
+    const MachineFrameInfo &MFI = MF->getFrameInfo();
+    for (const CalleeSavedInfo &CS : MFI.getCalleeSavedInfo()) {
+      if (CS.isSpilledToReg())
+        continue;
+      MCRegister Reg = CS.getReg();
+      if (!formatCSRUnwindRegName(Reg).empty()) {
+        int64_t PspOff = MFI.getObjectOffset(CS.getFrameIdx());
+        PendingCSRSpills.push_back({Reg, PspOff, false});
+      }
+    }
+
+    for (auto MBBI = StartMBB; MBBI != EndMBB; ++MBBI) {
+      const MachineBasicBlock &MBB = *MBBI;
+      for (const MachineInstr &MI : MBB) {
+        if (MI.getOpcode() == IA64::STOP || MI.isMetaInstruction() ||
+            MI.isDebugInstr() || MI.isInlineAsm())
+          continue;
+
+        if (MI.getFlag(MachineInstr::FrameSetup))
+          ++RemainingFrameSetupBundles;
+
+        if (MI.getFlag(MachineInstr::FrameDestroy)) {
+          bool HasSpRestore = false;
+          if (MI.isBundle()) {
+            for (auto MII = std::next(MI.getIterator()), MIE = MBB.instr_end();
+                 MII != MIE && MII->isInsideBundle(); ++MII) {
+              if (isEpilogueSpRestoreSubInst(*MII, IA64MFI, HasFP, IsFunclet)) {
+                HasSpRestore = true;
+                break;
+              }
+            }
+          } else {
+            HasSpRestore =
+                isEpilogueSpRestoreSubInst(MI, IA64MFI, HasFP, IsFunclet);
+          }
+          if (HasSpRestore)
+            ++RemainingEpilogueRestores;
+        }
+      }
+    }
+
+    bool HasMidFuncEpilogue = false;
+    if (RemainingEpilogueRestores > 0) {
+      for (auto MBBI = StartMBB; MBBI != EndMBB; ++MBBI) {
+        if (std::next(MBBI) == EndMBB)
+          break;
+        for (const MachineInstr &MI : *MBBI) {
+          if (MI.isReturn()) {
+            HasMidFuncEpilogue = true;
+            break;
+          }
+        }
+        if (HasMidFuncEpilogue)
+          break;
+      }
+    }
+    MultiEpilogue = (RemainingEpilogueRestores > 1) || HasMidFuncEpilogue;
+
+    getTargetStreamer().emitUnwindPrologue(0, -1);
+
+    if (RemainingFrameSetupBundles == 0)
+      closePrologueAndOpenBody(IA64MFI);
   }
 
   void printOperand(const MachineInstr *MI, unsigned OpNo, raw_ostream &O) {
@@ -211,6 +343,16 @@ public:
       : AsmPrinter(TM, std::move(Streamer), ID) {}
 
   StringRef getPassName() const override { return "IA-64 Assembly Printer"; }
+
+  MCSymbol *getFunctionSymbolForDebug(const GlobalValue *GV) const override {
+    MCSymbol *Sym = getSymbol(GV);
+    if (TM.getTargetTriple().isOSBinFormatCOFF()) {
+      StringRef Name = Sym->getName();
+      if (!IA64MCInstLower::isCodeOnlyDotSymbol(Name))
+        return OutContext.getOrCreateSymbol(Twine(".") + Name);
+    }
+    return Sym;
+  }
 
   const MCExpr *lowerConstant(const Constant *CV,
                               const Constant *BaseCV = nullptr,
@@ -260,7 +402,13 @@ public:
       if (CurrentCodeSym != CurrentFnSym)
         emitLinkage(&MF->getFunction(), CurrentCodeSym);
 
-      TS.emitProc({CurrentCodeSym});
+      // When Windows WinEH is active on COFF object output,
+      // WinException::beginFunction() opens the procedure via
+      // emitWinCFIStartProc(CurrentCodeSym) -> TS.emitProc(). On assembly text
+      // output (-S), MCAsmStreamer does not forward emitWinCFIStartProc to
+      // IA64TargetStreamer, so emit .proc directly there as well.
+      if (!MF->usesWindowsUnwindInfo() || OutStreamer->hasRawTextSupport())
+        TS.emitProc({CurrentCodeSym});
       CurrentCodeSym->redefineIfPossible();
       OutStreamer->emitLabel(CurrentCodeSym);
       return;
@@ -273,86 +421,32 @@ public:
   }
 
   void emitFunctionBodyStart() override {
-    const IA64MachineFunctionInfo &IA64MFI =
-        *MF->getInfo<IA64MachineFunctionInfo>();
-    const bool HasFP = MF->getSubtarget().getFrameLowering()->hasFP(*MF);
-
-    InPrologue = true;
-    EmittedUnwindBody = false;
-    HasAnyRealCode = false;
-    NeedNewBodyAfterRet = false;
-    RemainingFrameSetupBundles = 0;
-    RemainingEpilogueRestores = 0;
-
-    PendingPfsSave =
-        IA64MFI.getUsesAlloc() && IA64MFI.getSavePfsReg().isValid();
-    PendingRpSave = IA64MFI.getSaveRpReg().isValid();
-    PendingUnatSave = IA64MFI.getSaveUnatReg().isValid();
-    PendingVframe = HasFP && IA64MFI.getSaveSpReg().isValid();
-    PendingFframe = !PendingVframe && IA64MFI.getFixedFrameSize() > 0;
-
-    // Pre-scan the finalized MachineFunction to count FrameSetup bundles,
-    // epilogue SP restorations (for multi-epilogue .label_state/.copy_state),
-    // and whether any real code/inline asm exists (matching AsmPrinter's
-    // empty-function NOP check).
-    for (const MachineBasicBlock &MBB : *MF) {
-      for (const MachineInstr &MI : MBB) {
-        if (!MI.isPosition() && !MI.isImplicitDef() && !MI.isKill() &&
-            !MI.isDebugInstr() && !MI.isMetaInstruction()) {
-          HasAnyRealCode = true;
-        }
-        if (MI.getOpcode() == IA64::STOP || MI.isMetaInstruction() ||
-            MI.isDebugInstr() || MI.isInlineAsm())
-          continue;
-
-        if (MI.getFlag(MachineInstr::FrameSetup))
-          ++RemainingFrameSetupBundles;
-
-        if (MI.getFlag(MachineInstr::FrameDestroy)) {
-          bool HasSpRestore = false;
-          if (MI.isBundle()) {
-            for (auto MII = std::next(MI.getIterator()), MIE = MBB.instr_end();
-                 MII != MIE && MII->isInsideBundle(); ++MII) {
-              if (isEpilogueSpRestoreSubInst(*MII, IA64MFI, HasFP)) {
-                HasSpRestore = true;
-                break;
-              }
-            }
-          } else {
-            HasSpRestore = isEpilogueSpRestoreSubInst(MI, IA64MFI, HasFP);
-          }
-          if (HasSpRestore)
-            ++RemainingEpilogueRestores;
-        }
+    MachineFunction::const_iterator ParentEnd = MF->end();
+    for (MachineFunction::const_iterator MBBI = std::next(MF->begin());
+         MBBI != MF->end(); ++MBBI) {
+      if (MBBI->isEHFuncletEntry()) {
+        ParentEnd = MBBI;
+        break;
       }
     }
+    beginUnwindRegion(MF->begin(), ParentEnd, /*IsFunclet=*/false);
+  }
 
-    bool HasMidFuncEpilogue = false;
-    if (RemainingEpilogueRestores > 0) {
-      for (auto MBBI = MF->begin(), MBBE = MF->end(); MBBI != MBBE; ++MBBI) {
-        if (std::next(MBBI) == MBBE)
-          break;
-        for (const MachineInstr &MI : *MBBI) {
-          if (MI.isReturn()) {
-            HasMidFuncEpilogue = true;
-            break;
-          }
-        }
-        if (HasMidFuncEpilogue)
-          break;
-      }
-    }
-    MultiEpilogue = (RemainingEpilogueRestores > 1) || HasMidFuncEpilogue;
-
-    // Open the SCRA prologue unwind region at slot 0 so every compiled function
-    // emits valid unwind tables (.pdata/.xdata on Windows, .IA_64.unwind on
-    // ELF).
-    getTargetStreamer().emitUnwindPrologue(0, -1);
-
-    // Pure leaf functions (no FrameSetup bundles) transition immediately to
-    // `.body` at slot 0 so leading instructions / inline asm are in the body.
-    if (RemainingFrameSetupBundles == 0)
+  void emitBasicBlockStart(const MachineBasicBlock &MBB) override {
+    if (MBB.isEHFuncletEntry() && !EmittedUnwindBody) {
+      const IA64MachineFunctionInfo &IA64MFI =
+          *MF->getInfo<IA64MachineFunctionInfo>();
       closePrologueAndOpenBody(IA64MFI);
+    }
+    AsmPrinter::emitBasicBlockStart(MBB);
+    if (MBB.isEHFuncletEntry() && MF->usesWindowsUnwindInfo()) {
+      // WinException::beginFunclet() has opened a new funclet procedure;
+      // initialize SCRA unwind tracking for this funclet's prologue/epilogue.
+      MachineFunction::const_iterator FuncletEnd = std::next(MBB.getIterator());
+      while (FuncletEnd != MF->end() && !FuncletEnd->isEHFuncletEntry())
+        ++FuncletEnd;
+      beginUnwindRegion(MBB.getIterator(), FuncletEnd, /*IsFunclet=*/true);
+    }
   }
 
   void emitFunctionBodyEnd() override {
@@ -360,18 +454,17 @@ public:
         *MF->getInfo<IA64MachineFunctionInfo>();
     IA64TargetStreamer &TS = getTargetStreamer();
 
-    // If AsmPrinter inserted a single padding NOP bundle for an empty Windows
-    // COFF function right before emitFunctionBodyEnd(), account for its 3 slots.
-    if (!HasAnyRealCode && TM.getTargetTriple().isOSWindows() &&
-        TM.getTargetTriple().isOSBinFormatCOFF()) {
-      TS.noteBundleEmitted();
-    }
-
     if (!EmittedUnwindBody)
       closePrologueAndOpenBody(IA64MFI);
 
-    TS.emitEndp({CurrentCodeSym ? CurrentCodeSym : CurrentFnSym});
+    // When Windows WinEH is active on COFF object output,
+    // WinException::endFunction() closes the procedure via emitWinCFIEndProc()
+    // -> TS.emitEndp(). Emit .endp directly when WinEH is disabled or emitting
+    // textual assembly (-S).
+    if (!MF->usesWindowsUnwindInfo() || OutStreamer->hasRawTextSupport())
+      TS.emitEndp({CurrentCodeSym ? CurrentCodeSym : CurrentFnSym});
     CurrentCodeSym = nullptr;
+    InFunclet = false;
   }
 
   void emitInstruction(const MachineInstr *MI) override {
@@ -408,13 +501,14 @@ public:
         const MachineBasicBlock *MBB = MI->getParent();
         for (auto MII = std::next(MI->getIterator()), MIE = MBB->instr_end();
              MII != MIE && MII->isInsideBundle(); ++MII) {
-          if (isEpilogueSpRestoreSubInst(*MII, IA64MFI, HasFP)) {
+          if (isEpilogueSpRestoreSubInst(*MII, IA64MFI, HasFP, InFunclet)) {
             EmittedRestore = true;
             break;
           }
         }
       } else {
-        EmittedRestore = isEpilogueSpRestoreSubInst(*MI, IA64MFI, HasFP);
+        EmittedRestore =
+            isEpilogueSpRestoreSubInst(*MI, IA64MFI, HasFP, InFunclet);
       }
       if (EmittedRestore) {
         TS.emitUnwindRestoreSp();
@@ -425,18 +519,108 @@ public:
       }
     }
 
-    IA64MCInstLower Lower(OutContext, *this);
-    MCInst OutMI;
-    if (MI->isBundle()) {
-      Lower.lowerBundle(MI, OutMI);
-      if (OutMI.getNumOperands() <= 1)
-        return;
-    } else {
-      Lower.lowerInstruction(MI, OutMI);
-    }
+    auto emitPackedBundle = [&](uint8_t Template,
+                                std::initializer_list<MCInst> SubInsts) {
+      MCInst Bundle;
+      Bundle.setOpcode(IA64::BUNDLE);
+      Bundle.addOperand(MCOperand::createImm(Template));
+      for (const MCInst &Sub : SubInsts) {
+        MCInst *HeapSub = OutContext.createMCInst();
+        *HeapSub = Sub;
+        Bundle.addOperand(MCOperand::createInst(HeapSub));
+      }
+      EmitToStreamer(*OutStreamer, Bundle);
+    };
 
-    EmitToStreamer(*OutStreamer, OutMI);
-    TS.noteBundleEmitted();
+    if (MI->getOpcode() == IA64::CLEANUPRET) {
+      // { .mib ; nop.m 0 ; nop.i 0 ; br.ret.sptk.many b0 ;; }
+      emitPackedBundle(
+          0x11, {MCInstBuilder(IA64::NOP_M).addImm(0).addReg(IA64::P0),
+                 MCInstBuilder(IA64::NOP_I).addImm(0).addReg(IA64::P0),
+                 MCInstBuilder(IA64::BR_RET_SPTK_MANY)
+                     .addReg(IA64::B0)
+                     .addReg(IA64::P0)});
+    } else if (MI->getOpcode() == IA64::CATCHRET) {
+      const MachineBasicBlock *TargetMBB = MI->getOperand(0).getMBB();
+      const MCSymbol *TargetSym = TargetMBB->isEHContTarget()
+                                      ? TargetMBB->getEHContSymbol()
+                                      : TargetMBB->getSymbol();
+      if (TM.getTargetTriple().isOSBinFormatCOFF()) {
+        // Windows IA-64 __CxxFrameHandler3 expects the 32-bit image-relative
+        // RVA (@imagerel(TargetBB)) of the continuation target in r8.
+        MCSymbol *RvaSym = OutContext.createTempSymbol("catchret_rva");
+        const auto *CodeSec = static_cast<const MCSectionCOFF *>(
+            OutStreamer->getCurrentSectionOnly());
+        OutStreamer->pushSection();
+        MCSectionCOFF *RDataSec = OutContext.getCOFFSection(
+            ".rdata",
+            COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ);
+        if (CodeSec) {
+          if (const MCSymbol *KeySym = CodeSec->getCOMDATSymbol())
+            RDataSec = OutContext.getAssociativeCOFFSection(RDataSec, KeySym);
+        }
+        OutStreamer->switchSection(RDataSec);
+        OutStreamer->emitValueToAlignment(Align(4));
+        OutStreamer->emitLabel(RvaSym);
+        OutStreamer->emitCOFFImgRel32(TargetSym, 0);
+        OutStreamer->popSection();
+
+        const MCExpr *LtoffExpr = MCSpecifierExpr::create(
+            MCSymbolRefExpr::create(RvaSym, OutContext), IA64::S_LTOFF,
+            OutContext);
+        // Bundle 1 (.m;mi;; = 0x0B): addl r8 = @ltoff(RvaSym), r1 ;; ld8 r8 = [r8] ; nop.i 0 ;;
+        emitPackedBundle(
+            0x0B, {MCInstBuilder(IA64::ADDL)
+                       .addReg(IA64::R8)
+                       .addExpr(LtoffExpr)
+                       .addReg(IA64::R1)
+                       .addReg(IA64::P0),
+                   MCInstBuilder(IA64::LD8)
+                       .addReg(IA64::R8)
+                       .addReg(IA64::R8)
+                       .addReg(IA64::P0),
+                   MCInstBuilder(IA64::NOP_I).addImm(0).addReg(IA64::P0)});
+        // Bundle 2 (.mib;; = 0x11): ld4 r8 = [r8] ; nop.i 0 ; br.ret.sptk.many b0 ;;
+        emitPackedBundle(
+            0x11, {MCInstBuilder(IA64::LD4)
+                       .addReg(IA64::R8)
+                       .addReg(IA64::R8)
+                       .addReg(IA64::P0),
+                   MCInstBuilder(IA64::NOP_I).addImm(0).addReg(IA64::P0),
+                   MCInstBuilder(IA64::BR_RET_SPTK_MANY)
+                       .addReg(IA64::B0)
+                       .addReg(IA64::P0)});
+      } else {
+        const MCExpr *TargetExpr =
+            MCSymbolRefExpr::create(TargetSym, OutContext);
+        // Bundle 1 (.mlx;; = 0x05): nop.m 0 ; movl r8 = TargetSym ;;
+        emitPackedBundle(
+            0x05, {MCInstBuilder(IA64::NOP_M).addImm(0).addReg(IA64::P0),
+                   MCInstBuilder(IA64::MOVL)
+                       .addReg(IA64::R8)
+                       .addExpr(TargetExpr)
+                       .addReg(IA64::P0)});
+        // Bundle 2 (.mib;; = 0x11): nop.m 0 ; nop.i 0 ; br.ret.sptk.many b0 ;;
+        emitPackedBundle(
+            0x11, {MCInstBuilder(IA64::NOP_M).addImm(0).addReg(IA64::P0),
+                   MCInstBuilder(IA64::NOP_I).addImm(0).addReg(IA64::P0),
+                   MCInstBuilder(IA64::BR_RET_SPTK_MANY)
+                       .addReg(IA64::B0)
+                       .addReg(IA64::P0)});
+      }
+    } else {
+      IA64MCInstLower Lower(OutContext, *this);
+      MCInst OutMI;
+      if (MI->isBundle()) {
+        Lower.lowerBundle(MI, OutMI);
+        if (OutMI.getNumOperands() <= 1)
+          return;
+      } else {
+        Lower.lowerInstruction(MI, OutMI);
+      }
+
+      EmitToStreamer(*OutStreamer, OutMI);
+    }
 
     // Close the SCRA prologue region immediately after emitting the last
     // FrameSetup bundle so subsequent body bundles or inline asm land in
@@ -454,8 +638,9 @@ public:
     if (NeedNewBodyAfterRet && MI->isReturn()) {
       NeedNewBodyAfterRet = false;
       const MachineBasicBlock *CurMBB = MI->getParent();
+      auto NextMBBI = std::next(CurMBB->getIterator());
       bool HasFollowingCode =
-          (std::next(CurMBB->getIterator()) != MF->end()) ||
+          (NextMBBI != MF->end() && !NextMBBI->isEHFuncletEntry()) ||
           (RemainingEpilogueRestores > 0);
       if (HasFollowingCode) {
         TS.emitUnwindBody();

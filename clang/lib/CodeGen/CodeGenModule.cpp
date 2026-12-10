@@ -132,6 +132,11 @@ createTargetCodeGenInfo(CodeGenModule &CGM) {
       return createWindowsAlphaTargetCodeGenInfo(CGM);
     return createAlphaTargetCodeGenInfo(CGM);
 
+  case llvm::Triple::ia64:
+    if (Triple.isOSWindows())
+      return createWindowsIA64TargetCodeGenInfo(CGM);
+    return createIA64TargetCodeGenInfo(CGM);
+
   case llvm::Triple::m68k:
     return createM68kTargetCodeGenInfo(CGM);
   case llvm::Triple::mips:

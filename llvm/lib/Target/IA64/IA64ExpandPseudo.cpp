@@ -17,12 +17,14 @@
 #include "IA64MachineFunctionInfo.h"
 #include "IA64Subtarget.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/Twine.h"
 #include "llvm/CodeGen/MFPropsModifier.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachinePassManager.h"
+#include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MathExtras.h"
 #include <array>
@@ -35,7 +37,7 @@ using namespace llvm;
 namespace {
 
 static constexpr std::array<MCRegister, 6> FPScratchPool = {
-    IA64::F6, IA64::F7, IA64::F32, IA64::F33, IA64::F34, IA64::F35};
+    IA64::F6, IA64::F7, IA64::F12, IA64::F13, IA64::F14, IA64::F15};
 
 static SmallVector<MCRegister, 6>
 pickFPScratchRegs(ArrayRef<Register> Avoid, unsigned Count) {
@@ -521,10 +523,10 @@ static void expandIntDivRem64(MachineBasicBlock &MBB, MachineInstr &MI,
   // Scratch FR assignment (all 6 registers are in the pseudo's Defs list).
   const MCRegister FA = IA64::F6;
   const MCRegister FB = IA64::F7;
-  const MCRegister FY = IA64::F32;
-  const MCRegister FE = IA64::F33;
-  const MCRegister FQ = IA64::F34;
-  const MCRegister FR = IA64::F35;
+  const MCRegister FY = IA64::F12;
+  const MCRegister FE = IA64::F13;
+  const MCRegister FQ = IA64::F14;
+  const MCRegister FR = IA64::F15;
 
   // Convert 64-bit integer operands to exact 82-bit extended FP values.
   BuildMI(MBB, MI, DL, TII.get(IA64::SETF_SIG), FA)
@@ -803,20 +805,29 @@ static bool runIA64ExpandPseudo(MachineFunction &MF) {
         }
         assert(EntryReg && GpAddrReg && "Failed to pick indirect call scratch");
 
-        // Load 16-byte function descriptor { EntryVA, CalleeGP }.
-        BuildMI(MBB, MI, DL, TII.get(IA64::LD8), EntryReg)
-            .addReg(FptrReg, FptrUndef)
-            .addReg(IA64::P0)
-            .setMIFlags(MIFlags);
-        BuildMI(MBB, MI, DL, TII.get(IA64::ADDS), GpAddrReg)
-            .addImm(8)
-            .addReg(FptrReg, FptrUndef | getKillRegState(KillFptr))
-            .addReg(IA64::P0)
-            .setMIFlags(MIFlags);
-        BuildMI(MBB, MI, DL, TII.get(IA64::LD8), IA64::R1)
-            .addReg(GpAddrReg, RegState::Kill)
-            .addReg(IA64::P0)
-            .setMIFlags(MIFlags);
+        // Load 16-byte function descriptor { EntryVA, CalleeGP }. Under
+        // -mconstant-gp / -mauto-pic, GP (r1) is constant across all callees
+        // so skip reloading r1 from plabel[1].
+        if (STI.hasConstantGP() || STI.hasAutoPIC()) {
+          BuildMI(MBB, MI, DL, TII.get(IA64::LD8), EntryReg)
+              .addReg(FptrReg, FptrUndef | getKillRegState(KillFptr))
+              .addReg(IA64::P0)
+              .setMIFlags(MIFlags);
+        } else {
+          BuildMI(MBB, MI, DL, TII.get(IA64::LD8), EntryReg)
+              .addReg(FptrReg, FptrUndef)
+              .addReg(IA64::P0)
+              .setMIFlags(MIFlags);
+          BuildMI(MBB, MI, DL, TII.get(IA64::ADDS), GpAddrReg)
+              .addImm(8)
+              .addReg(FptrReg, FptrUndef | getKillRegState(KillFptr))
+              .addReg(IA64::P0)
+              .setMIFlags(MIFlags);
+          BuildMI(MBB, MI, DL, TII.get(IA64::LD8), IA64::R1)
+              .addReg(GpAddrReg, RegState::Kill)
+              .addReg(IA64::P0)
+              .setMIFlags(MIFlags);
+        }
         BuildMI(MBB, MI, DL, TII.get(IA64::MOV_TO_BR), IA64::B6)
             .addReg(EntryReg, RegState::Kill)
             .addImm(0)
@@ -993,6 +1004,237 @@ static bool runIA64ExpandPseudo(MachineFunction &MF) {
                                  getUndefRegState(PredOp.isUndef()))
             .addReg(DstReg, RegState::Implicit)
             .setMIFlags(MIFlags);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+      }
+
+      case IA64::PSEUDO_GETREG: {
+        Register Dst = MI.getOperand(0).getReg();
+        uint64_t CVReg = static_cast<uint64_t>(MI.getOperand(1).getImm());
+        const MachineRegisterInfo &MRI = MF.getRegInfo();
+        if (CVReg >= 1024 && CVReg <= 1151) {
+          // General registers r0..r127 (CV_IA64_IntR0..IntR127).
+          MCRegister SrcReg = IA64::R0 + static_cast<unsigned>(CVReg - 1024);
+          RegState SrcState =
+              MRI.isReserved(SrcReg) ? RegState::NoFlags : RegState::Undef;
+          BuildMI(MBB, MI, DL, TII.get(IA64::ADDS), Dst)
+              .addImm(0)
+              .addReg(SrcReg, SrcState)
+              .addReg(IA64::P0)
+              .setMIFlags(MIFlags);
+        } else if (CVReg >= 3072 && CVReg <= 3135) {
+          // M-unit application registers ar0..ar63.
+          MCRegister ARReg = IA64::AR0 + static_cast<unsigned>(CVReg - 3072);
+          BuildMI(MBB, MI, DL, TII.get(IA64::MOV_FROM_AR_M), Dst)
+              .addReg(ARReg)
+              .addReg(IA64::P0)
+              .setMIFlags(MIFlags);
+        } else if (CVReg >= 3136 && CVReg <= 3199) {
+          // I-unit application registers: only ar64..ar66 and ar112..ar127
+          // exist architecturally (ar67..ar111 are reserved/illegal).
+          unsigned ARIdx = static_cast<unsigned>(CVReg - 3072);
+          if (ARIdx > 66 && ARIdx < 112)
+            report_fatal_error(
+                "Reserved/illegal IA-64 application register ar" +
+                Twine(ARIdx) + " in llvm.ia64.getreg");
+          MCRegister ARReg = IA64::AR0 + ARIdx;
+          BuildMI(MBB, MI, DL, TII.get(IA64::MOV_FROM_AR_I), Dst)
+              .addReg(ARReg)
+              .addReg(IA64::P0)
+              .setMIFlags(MIFlags);
+        } else if (CVReg >= 4096 && CVReg <= 4223) {
+          // Control registers cr0..cr127.
+          MCRegister CRReg = IA64::CR0 + static_cast<unsigned>(CVReg - 4096);
+          BuildMI(MBB, MI, DL, TII.get(IA64::MOV_FROM_CR), Dst)
+              .addReg(CRReg)
+              .addReg(IA64::P0)
+              .setMIFlags(MIFlags);
+        } else if (CVReg >= 512 && CVReg <= 519) {
+          // Branch registers b0..b7.
+          MCRegister BRReg = IA64::B0 + static_cast<unsigned>(CVReg - 512);
+          RegState SrcState =
+              MRI.isReserved(BRReg) ? RegState::NoFlags : RegState::Undef;
+          BuildMI(MBB, MI, DL, TII.get(IA64::MOV_FROM_BR), Dst)
+              .addReg(BRReg, SrcState)
+              .addReg(IA64::P0)
+              .setMIFlags(MIFlags);
+        } else if (CVReg == 1016) {
+          // Instruction pointer (IP).
+          BuildMI(MBB, MI, DL, TII.get(IA64::MOV_FROM_IP), Dst)
+              .addReg(IA64::P0)
+              .setMIFlags(MIFlags);
+        } else if (CVReg == 1017) {
+          // User mask (PSR.UM).
+          BuildMI(MBB, MI, DL, TII.get(IA64::MOV_FROM_PSR_UM), Dst)
+              .addReg(IA64::P0)
+              .setMIFlags(MIFlags);
+        } else if (CVReg == 1019) {
+          // Processor status register (PSR).
+          BuildMI(MBB, MI, DL, TII.get(IA64::MOV_FROM_PSR), Dst)
+              .addReg(IA64::P0)
+              .setMIFlags(MIFlags);
+        } else if (CVReg == 768) {
+          // All 64 predicate registers (PR).
+          BuildMI(MBB, MI, DL, TII.get(IA64::MOV_FROM_PR), Dst)
+              .addReg(IA64::P0)
+              .setMIFlags(MIFlags);
+        } else {
+          report_fatal_error("Unsupported CV_IA64 register ID in "
+                             "llvm.ia64.getreg: " +
+                             Twine(CVReg));
+        }
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+      }
+
+      case IA64::PSEUDO_SETREG: {
+        uint64_t CVReg = static_cast<uint64_t>(MI.getOperand(0).getImm());
+        const MachineOperand &ValOp = MI.getOperand(1);
+        Register Val = ValOp.getReg();
+        RegState ValFlags =
+            getKillRegState(ValOp.isKill()) | getUndefRegState(ValOp.isUndef());
+        if (CVReg >= 1024 && CVReg <= 1151) {
+          // General registers r0..r127 (writes to hardwired r0 are ignored).
+          if (CVReg != 1024) {
+            MCRegister DstReg = IA64::R0 + static_cast<unsigned>(CVReg - 1024);
+            BuildMI(MBB, MI, DL, TII.get(IA64::ADDS), DstReg)
+                .addImm(0)
+                .addReg(Val, ValFlags)
+                .addReg(IA64::P0)
+                .setMIFlags(MIFlags);
+          }
+        } else if (CVReg >= 3072 && CVReg <= 3135) {
+          // M-unit application registers ar0..ar63.
+          MCRegister ARReg = IA64::AR0 + static_cast<unsigned>(CVReg - 3072);
+          BuildMI(MBB, MI, DL, TII.get(IA64::MOV_TO_AR_M), ARReg)
+              .addReg(Val, ValFlags)
+              .addReg(IA64::P0)
+              .setMIFlags(MIFlags);
+        } else if (CVReg >= 3136 && CVReg <= 3199) {
+          // I-unit application registers: only ar64..ar66 and ar112..ar127
+          // exist architecturally (ar67..ar111 are reserved/illegal).
+          unsigned ARIdx = static_cast<unsigned>(CVReg - 3072);
+          if (ARIdx > 66 && ARIdx < 112)
+            report_fatal_error(
+                "Reserved/illegal IA-64 application register ar" +
+                Twine(ARIdx) + " in llvm.ia64.setreg");
+          MCRegister ARReg = IA64::AR0 + ARIdx;
+          BuildMI(MBB, MI, DL, TII.get(IA64::MOV_TO_AR_I), ARReg)
+              .addReg(Val, ValFlags)
+              .addReg(IA64::P0)
+              .setMIFlags(MIFlags);
+        } else if (CVReg >= 4096 && CVReg <= 4223) {
+          // Control registers cr0..cr127.
+          MCRegister CRReg = IA64::CR0 + static_cast<unsigned>(CVReg - 4096);
+          BuildMI(MBB, MI, DL, TII.get(IA64::MOV_TO_CR), CRReg)
+              .addReg(Val, ValFlags)
+              .addReg(IA64::P0)
+              .setMIFlags(MIFlags);
+        } else if (CVReg >= 512 && CVReg <= 519) {
+          // Branch registers b0..b7.
+          MCRegister BRReg = IA64::B0 + static_cast<unsigned>(CVReg - 512);
+          BuildMI(MBB, MI, DL, TII.get(IA64::MOV_TO_BR), BRReg)
+              .addReg(Val, ValFlags)
+              .addImm(0)
+              .addReg(IA64::P0)
+              .setMIFlags(MIFlags);
+        } else if (CVReg == 1017) {
+          // User mask (PSR.UM).
+          BuildMI(MBB, MI, DL, TII.get(IA64::MOV_TO_PSR_UM))
+              .addReg(Val, ValFlags)
+              .addReg(IA64::P0)
+              .setMIFlags(MIFlags);
+        } else if (CVReg == 1019) {
+          // Processor status register lower 32 bits (PSR.L).
+          BuildMI(MBB, MI, DL, TII.get(IA64::MOV_TO_PSR_L))
+              .addReg(Val, ValFlags)
+              .addReg(IA64::P0)
+              .setMIFlags(MIFlags);
+        } else if (CVReg == 768) {
+          // All predicate registers (PR).
+          BuildMI(MBB, MI, DL, TII.get(IA64::MOV_TO_PR))
+              .addReg(Val, ValFlags)
+              .addImm(-1)
+              .addReg(IA64::P0)
+              .setMIFlags(MIFlags);
+        } else {
+          report_fatal_error("Unsupported CV_IA64 register ID in "
+                             "llvm.ia64.setreg: " +
+                             Twine(CVReg));
+        }
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+      }
+
+      case IA64::PSEUDO_CMPXCHG1_ACQ:
+      case IA64::PSEUDO_CMPXCHG2_ACQ:
+      case IA64::PSEUDO_CMPXCHG4_ACQ:
+      case IA64::PSEUDO_CMPXCHG8_ACQ:
+      case IA64::PSEUDO_CMPXCHG1_REL:
+      case IA64::PSEUDO_CMPXCHG2_REL:
+      case IA64::PSEUDO_CMPXCHG4_REL:
+      case IA64::PSEUDO_CMPXCHG8_REL: {
+        unsigned CmpXchgOpc = IA64::CMPXCHG8_ACQ;
+        switch (MI.getOpcode()) {
+        case IA64::PSEUDO_CMPXCHG1_ACQ:
+          CmpXchgOpc = IA64::CMPXCHG1_ACQ;
+          break;
+        case IA64::PSEUDO_CMPXCHG2_ACQ:
+          CmpXchgOpc = IA64::CMPXCHG2_ACQ;
+          break;
+        case IA64::PSEUDO_CMPXCHG4_ACQ:
+          CmpXchgOpc = IA64::CMPXCHG4_ACQ;
+          break;
+        case IA64::PSEUDO_CMPXCHG8_ACQ:
+          CmpXchgOpc = IA64::CMPXCHG8_ACQ;
+          break;
+        case IA64::PSEUDO_CMPXCHG1_REL:
+          CmpXchgOpc = IA64::CMPXCHG1_REL;
+          break;
+        case IA64::PSEUDO_CMPXCHG2_REL:
+          CmpXchgOpc = IA64::CMPXCHG2_REL;
+          break;
+        case IA64::PSEUDO_CMPXCHG4_REL:
+          CmpXchgOpc = IA64::CMPXCHG4_REL;
+          break;
+        case IA64::PSEUDO_CMPXCHG8_REL:
+          CmpXchgOpc = IA64::CMPXCHG8_REL;
+          break;
+        default:
+          llvm_unreachable("Unexpected PSEUDO_CMPXCHG opcode");
+        }
+
+        Register DstReg = MI.getOperand(0).getReg();
+        const MachineOperand &PtrOp = MI.getOperand(1);
+        const MachineOperand &CmpOp = MI.getOperand(2);
+        const MachineOperand &SwapOp = MI.getOperand(3);
+        Register PtrReg = PtrOp.getReg();
+        Register CmpReg = CmpOp.getReg();
+        Register SwapReg = SwapOp.getReg();
+
+        bool CmpUsedAgain = (CmpReg == PtrReg || CmpReg == SwapReg);
+        bool SamePtrSwap = (PtrReg == SwapReg);
+        RegState CmpState = getUndefRegState(CmpOp.isUndef()) |
+                            getKillRegState(CmpOp.isKill() && !CmpUsedAgain);
+        RegState PtrState = getUndefRegState(PtrOp.isUndef()) |
+                            getKillRegState(PtrOp.isKill() && !SamePtrSwap);
+        RegState SwapState =
+            getUndefRegState(SwapOp.isUndef()) |
+            getKillRegState(SwapOp.isKill() || (SamePtrSwap && PtrOp.isKill()));
+
+        BuildMI(MBB, MI, DL, TII.get(IA64::MOV_TO_AR_M), IA64::AR32)
+            .addReg(CmpReg, CmpState)
+            .addReg(IA64::P0)
+            .setMIFlags(MIFlags);
+        auto CmpXchgMI = BuildMI(MBB, MI, DL, TII.get(CmpXchgOpc), DstReg)
+                             .addReg(PtrReg, PtrState)
+                             .addReg(SwapReg, SwapState)
+                             .addReg(IA64::P0)
+                             .setMIFlags(MIFlags);
+        CmpXchgMI.cloneMemRefs(MI);
         MI.eraseFromParent();
         Changed = true;
         break;

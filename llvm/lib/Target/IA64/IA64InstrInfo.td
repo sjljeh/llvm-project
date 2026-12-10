@@ -526,22 +526,24 @@ def CHK_A_NC_F   : FmtM22<0b110, FR, "chk.a.nc $r1, $target25">;
 def CHK_A_CLR_F  : FmtM22<0b111, FR, "chk.a.clr $r1, $target25">;
 
 // Serialization, Memory Ordering, ALAT & RSE Management (Formats M24..M28).
-def INVALA     : FmtM24<0b01, 0x0, "invala">;
-def FWB        : FmtM24<0b10, 0x0, "fwb">;
-def MF         : FmtM24<0b10, 0x2, "mf">;
-def MF_A       : FmtM24<0b10, 0x3, "mf.a">;
-def SRLZ_D     : FmtM24<0b11, 0x0, "srlz.d">;
-def SRLZ_I     : FmtM24<0b11, 0x1, "srlz.i">;
-def SYNC_I     : FmtM24<0b11, 0x3, "sync.i">;
+let mayLoad = 1, mayStore = 1 in {
+  def INVALA     : FmtM24<0b01, 0x0, "invala">;
+  def FWB        : FmtM24<0b10, 0x0, "fwb">;
+  def MF         : FmtM24<0b10, 0x2, "mf">;
+  def MF_A       : FmtM24<0b10, 0x3, "mf.a">;
+  def SRLZ_D     : FmtM24<0b11, 0x0, "srlz.d">;
+  def SRLZ_I     : FmtM24<0b11, 0x1, "srlz.i">;
+  def SYNC_I     : FmtM24<0b11, 0x3, "sync.i">;
 
-def LOADRS     : FmtM25<0xA, "loadrs">;
-def FLUSHRS    : FmtM25<0xC, "flushrs">;
+  def LOADRS     : FmtM25<0xA, "loadrs">;
+  def FLUSHRS    : FmtM25<0xC, "flushrs">;
 
-def INVALA_E_R : FmtM26<0x2, GR, "invala.e $r1">;
-def INVALA_E_F : FmtM26<0x3, FR, "invala.e $r1">;
+  def INVALA_E_R : FmtM26<0x2, GR, "invala.e $r1">;
+  def INVALA_E_F : FmtM26<0x3, FR, "invala.e $r1">;
 
-def FC         : FmtM28<0x30, "fc $r3">;
-def PTC_E      : FmtM28<0x34, "ptc.e $r3">;
+  def FC         : FmtM28<0x30, "fc $r3">;
+  def PTC_E      : FmtM28<0x34, "ptc.e $r3">;
+}
 
 // M-Unit Application, Control & PSR Register Moves (Formats M29..M36).
 def MOV_TO_AR_M     : FmtM29<0x2A, AR_M, "mov.m $ar3 = $r2">;
@@ -588,6 +590,7 @@ def PTR_I  : FmtM45<0x0D, "ptr.i $r3, $r2">;
 let isTrap = 1, hasSideEffects = 1 in
 def BREAK_M : FmtM37<0x0, 0, "break.m $imm21">;
 def NOP_M   : FmtM37<0x1, 0, "nop.m $imm21">;
+let hasSideEffects = 1, mayLoad = 1, mayStore = 1 in
 def HINT_M  : FmtM37<0x1, 1, "hint.m $imm21">;
 
 //===----------------------------------------------------------------------===//
@@ -1494,6 +1497,19 @@ let isCodeGenOnly = 1, isBranch = 1, isTerminator = 1, isBarrier = 1,
 let isReturn = 1, isTerminator = 1, isBarrier = 1, Uses = [AR64, R12] in
 def PSEUDO_RET : IA64Pseudo<(outs), (ins), "", [(IA64retflag)]>;
 
+// Windows IA-64 EH funclet return pseudos (lowered in IA64AsmPrinter so
+// WinException::computeCallSiteTable / getEHScopeMembership can inspect
+// isEHScopeReturn and TII::getCatchReturnOpcode).
+let isBarrier = 1, isReturn = 1, isTerminator = 1, isEHScopeReturn = 1,
+    hasSideEffects = 1, hasCtrlDep = 1, Uses = [AR64, R12] in
+def CLEANUPRET : IA64Pseudo<(outs), (ins), "", [(cleanupret bb)]>;
+
+let isBarrier = 1, isReturn = 1, isTerminator = 1, isEHScopeReturn = 1,
+    hasSideEffects = 1, hasCtrlDep = 1, Defs = [R8],
+    Uses = [R1, AR64, R12] in
+def CATCHRET : IA64Pseudo<(outs), (ins brtarget25:$dst, brtarget25:$from),
+                          "", [(catchret bb:$dst, bb:$from)]>;
+
 // 64-bit constant & symbol address materialization pseudos.
 let isMoveImm = 1, isReMaterializable = 1, isAsCheapAsAMove = 1 in
 def PSEUDO_MOV_IMM64 : IA64Pseudo<(outs GR:$dst), (ins i64imm:$imm), "",
@@ -1521,7 +1537,7 @@ let Defs = [F6, F7] in {
 // Inline integer division / remainder via frcpa.s1 Newton-Raphson +
 // Windows div-by-zero trap ((p15) break.m 1).
 let Constraints = "@earlyclobber $dst",
-    Defs = [F6, F7, F32, F33, F34, F35, P6, P15] in {
+    Defs = [F6, F7, F12, F13, F14, F15, P6, P15] in {
   def PSEUDO_SDIV64 : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs), "",
                                  [(set GR:$dst, (sdiv GR:$lhs, GR:$rhs))]>;
   def PSEUDO_UDIV64 : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs), "",
@@ -1534,7 +1550,7 @@ let Constraints = "@earlyclobber $dst",
 
 // Inline FP division & square root via frcpa / frsqrta Newton-Raphson.
 let Constraints = "@earlyclobber $dst",
-    Defs = [F6, F7, F32, F33, F34, F35, P6] in {
+    Defs = [F6, F7, F12, F13, F14, F15, P6] in {
   def PSEUDO_FDIV_S  : IA64Pseudo<(outs FR:$dst), (ins FR:$lhs, FR:$rhs)>;
   def PSEUDO_FDIV_D  : IA64Pseudo<(outs FR:$dst), (ins FR:$lhs, FR:$rhs)>;
   def PSEUDO_FSQRT_S : IA64Pseudo<(outs FR:$dst), (ins FR:$src)>;
@@ -1601,6 +1617,28 @@ let hasSideEffects = 1 in {
 // Frame-index address materialization & register spill/reload pseudos
 // eliminated by IA64RegisterInfo::eliminateFrameIndex.
 def PSEUDO_FI_ADDR : IA64Pseudo<(outs GR:$dst), (ins i64imm:$fi, i64imm:$off)>;
+
+// Architectural register read/write pseudos for llvm.ia64.getreg / setreg / bsp
+// (indexed by Microsoft CodeView CV_IA64_* register ID), expanded post-RA in
+// IA64ExpandPseudoPass so non-allocatable AR/CR/IP/PSR/PR registers stay out of
+// register allocation while preserving full side-effect ordering.
+let hasSideEffects = 1 in {
+  def PSEUDO_GETREG : IA64Pseudo<(outs GR:$dst), (ins i64imm:$cvreg)>;
+  def PSEUDO_SETREG : IA64Pseudo<(outs), (ins i64imm:$cvreg, GR:$val)>;
+}
+
+// Atomic compare-and-exchange pseudos keeping `mov.m ar.ccv = cmp` and
+// `cmpxchg{1,2,4,8}.{acq,rel}` indivisible across register allocation.
+let mayLoad = 1, mayStore = 1, hasSideEffects = 1, Defs = [AR32] in {
+  def PSEUDO_CMPXCHG1_ACQ : IA64Pseudo<(outs GR:$dst), (ins GR:$ptr, GR:$cmp, GR:$swap)>;
+  def PSEUDO_CMPXCHG2_ACQ : IA64Pseudo<(outs GR:$dst), (ins GR:$ptr, GR:$cmp, GR:$swap)>;
+  def PSEUDO_CMPXCHG4_ACQ : IA64Pseudo<(outs GR:$dst), (ins GR:$ptr, GR:$cmp, GR:$swap)>;
+  def PSEUDO_CMPXCHG8_ACQ : IA64Pseudo<(outs GR:$dst), (ins GR:$ptr, GR:$cmp, GR:$swap)>;
+  def PSEUDO_CMPXCHG1_REL : IA64Pseudo<(outs GR:$dst), (ins GR:$ptr, GR:$cmp, GR:$swap)>;
+  def PSEUDO_CMPXCHG2_REL : IA64Pseudo<(outs GR:$dst), (ins GR:$ptr, GR:$cmp, GR:$swap)>;
+  def PSEUDO_CMPXCHG4_REL : IA64Pseudo<(outs GR:$dst), (ins GR:$ptr, GR:$cmp, GR:$swap)>;
+  def PSEUDO_CMPXCHG8_REL : IA64Pseudo<(outs GR:$dst), (ins GR:$ptr, GR:$cmp, GR:$swap)>;
+}
 
 let mayStore = 1 in {
   def PSEUDO_ST8_FI       : IA64Pseudo<(outs), (ins GR:$val, i64imm:$fi, i64imm:$off)>;
@@ -1791,3 +1829,19 @@ def : Pat<(i64 (fp_to_uint (f80 FR:$src))), (GETF_SIG (f80 (FCVT_FXU_TRUNC_S0 FR
 
 def : Pat<(f64 (bitconvert GR:$src)),        (SETF_D GR:$src)>;
 def : Pat<(i64 (bitconvert (f64 FR:$src))),  (GETF_D FR:$src)>;
+
+// Target-specific IA-64 intrinsics (IntrinsicsIA64.td).
+def : Pat<(int_ia64_ntcurrentteb),           (ADDS 0, R13)>;
+def : Pat<(int_ia64_popcnt GR:$r3),          (POPCNT GR:$r3)>;
+def : Pat<(int_ia64_umulh GR:$lhs, GR:$rhs), (PSEUDO_MULHU64 GR:$lhs, GR:$rhs)>;
+def : Pat<(int_ia64_mulh GR:$lhs, GR:$rhs),  (PSEUDO_MULH64 GR:$lhs, GR:$rhs)>;
+def : Pat<(int_ia64_mf),                     (MF)>;
+def : Pat<(int_ia64_mfa),                    (MF_A)>;
+def : Pat<(int_ia64_synci),                  (SYNC_I)>;
+def : Pat<(int_ia64_isrlz),                  (SRLZ_I)>;
+def : Pat<(int_ia64_dsrlz),                  (SRLZ_D)>;
+def : Pat<(int_ia64_invala),                 (INVALA)>;
+def : Pat<(int_ia64_fwb),                    (FWB)>;
+def : Pat<(int_ia64_flushrs),                (FLUSHRS)>;
+def : Pat<(int_ia64_fc GR:$r3),              (FC GR:$r3)>;
+def : Pat<(int_ia64_yield),                  (HINT_M 0)>;
