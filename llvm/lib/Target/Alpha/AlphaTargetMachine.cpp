@@ -9,6 +9,7 @@
 #include "AlphaTargetMachine.h"
 #include "Alpha.h"
 #include "AlphaMachineFunctionInfo.h"
+#include "AlphaTargetTransformInfo.h"
 #include "TargetInfo/AlphaTargetInfo.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
@@ -75,19 +76,29 @@ AlphaTargetMachine::~AlphaTargetMachine() = default;
 const AlphaSubtarget *
 AlphaTargetMachine::getSubtargetImpl(const Function &F) const {
   Attribute CPUAttr = F.getFnAttribute("target-cpu");
+  Attribute TuneAttr = F.getFnAttribute("tune-cpu");
   Attribute FSAttr = F.getFnAttribute("target-features");
   std::string CPU =
       CPUAttr.isValid() ? CPUAttr.getValueAsString().str() : TargetCPU;
+  std::string TuneCPU =
+      TuneAttr.isValid() ? TuneAttr.getValueAsString().str() : CPU;
   std::string FS =
       FSAttr.isValid() ? FSAttr.getValueAsString().str() : TargetFS;
 
   std::string Key = CPU;
   Key.push_back('\0');
+  Key += TuneCPU;
+  Key.push_back('\0');
   Key += FS;
   auto &I = SubtargetMap[Key];
   if (!I)
-    I = std::make_unique<AlphaSubtarget>(TargetTriple, CPU, FS, *this);
+    I = std::make_unique<AlphaSubtarget>(TargetTriple, CPU, TuneCPU, FS, *this);
   return I.get();
+}
+
+TargetTransformInfo
+AlphaTargetMachine::getTargetTransformInfo(const Function &F) const {
+  return TargetTransformInfo(std::make_unique<AlphaTTIImpl>(this, F));
 }
 
 namespace {
@@ -119,12 +130,17 @@ public:
     return false;
   }
 
+  void addPreEmitPass() override {
+    addPass(createAlphaExpandPseudoPass());
+  }
+
   void addPreEmitPass2() override {
     // Lower the COND_BRANCH pseudos at every optimization level; late
-    // optimization does not run at -O0. Both passes depend on the final block
+    // optimization does not run at -O0. These passes depend on the final block
     // order, so they run after FuncletLayout: alignment nops after a funclet
     // return would otherwise hide it from EH scope analysis.
     addPass(createAlphaBranchSelectionPass());
+    addPass(createAlphaTrapShadowPass());
     addPass(createAlphaLLRPPass());
   }
 };

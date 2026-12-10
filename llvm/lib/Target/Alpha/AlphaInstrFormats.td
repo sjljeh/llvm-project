@@ -29,17 +29,19 @@ def brtarget : Operand<OtherVT>;
 // Instruction format superclass
 //===----------------------------------------------------------------------===//
 // Alpha instruction baseline
-class InstAlpha<bits<6> op, string asmstr, InstrItinClass itin> : Instruction {
+class InstAlpha<bits<6> op, string asmstr, SchedWrite itin> : Instruction {
   field bits<32> Inst;
   let Namespace = "Alpha";
   let AsmString = asmstr;
   let Inst{31-26} = op;
-  let Itinerary = itin;
+  let Itinerary = NoItinerary;
+  let SchedRW = [itin];
+  let Size = 4;
 }
 
 
 //3.3.1
-class MForm<bits<6> opcode, bit load, string asmstr, list<dag> pattern, InstrItinClass itin> 
+class MForm<bits<6> opcode, bit load, string asmstr, list<dag> pattern, SchedWrite itin> 
         : InstAlpha<opcode, asmstr, itin> {
   let Pattern = pattern;
   let canFoldAsLoad = load;
@@ -52,17 +54,17 @@ class MForm<bits<6> opcode, bit load, string asmstr, list<dag> pattern, InstrIti
   let Inst{20-16} = Rb;
   let Inst{15-0} = disp;
 }
-class MfcForm<bits<6> opcode, bits<16> fc, string asmstr, InstrItinClass itin> 
-        : InstAlpha<opcode, asmstr, itin> {    
+class MfcForm<bits<6> opcode, bits<16> fc, string asmstr, SchedWrite itin>
+        : InstAlpha<opcode, asmstr, itin> {
   bits<5> Ra;
 
   let OutOperandList = (outs GPRC:$RA);
   let InOperandList = (ins);
   let Inst{25-21} = Ra;
-  let Inst{20-16} = 0;
+  let Inst{20-16} = 31; // Canonical Rb = $31 (avoids false EV6/EV7 dependency)
   let Inst{15-0} = fc;
 }
-class MfcPForm<bits<6> opcode, bits<16> fc, string asmstr, InstrItinClass itin> 
+class MfcPForm<bits<6> opcode, bits<16> fc, string asmstr, SchedWrite itin> 
         : InstAlpha<opcode, asmstr, itin> {    
   let OutOperandList = (outs);
   let InOperandList = (ins);
@@ -71,7 +73,7 @@ class MfcPForm<bits<6> opcode, bits<16> fc, string asmstr, InstrItinClass itin>
   let Inst{15-0} = fc;
 }
 
-class MbrForm<bits<6> opcode, bits<2> TB, dag OL, string asmstr, InstrItinClass itin>
+class MbrForm<bits<6> opcode, bits<2> TB, dag OL, string asmstr, SchedWrite itin>
     : InstAlpha<opcode, asmstr, itin> {
   bits<5> Ra;
   bits<5> Rb;
@@ -85,7 +87,7 @@ class MbrForm<bits<6> opcode, bits<2> TB, dag OL, string asmstr, InstrItinClass 
   let Inst{15-14} = TB;
   let Inst{13-0} = disp;
 }
-class MbrpForm<bits<6> opcode, bits<2> TB, dag OL, string asmstr, list<dag> pattern, InstrItinClass itin>
+class MbrpForm<bits<6> opcode, bits<2> TB, dag OL, string asmstr, list<dag> pattern, SchedWrite itin>
     : InstAlpha<opcode, asmstr, itin> {
   let Pattern=pattern;
   bits<5> Ra;
@@ -105,7 +107,7 @@ class MbrpForm<bits<6> opcode, bits<2> TB, dag OL, string asmstr, list<dag> patt
 def target : Operand<OtherVT> {}
 
 let isBranch = 1, isTerminator = 1, hasCtrlDep = 1 in {
-class BFormN<bits<6> opcode, dag OL, string asmstr, InstrItinClass itin>
+class BFormN<bits<6> opcode, dag OL, string asmstr, SchedWrite itin>
    : InstAlpha<opcode, asmstr, itin> {
   let OutOperandList = (outs);
   let InOperandList = OL;
@@ -118,7 +120,7 @@ class BFormN<bits<6> opcode, dag OL, string asmstr, InstrItinClass itin>
 }
 
 let isBranch = 1, isTerminator = 1 in
-class BFormD<bits<6> opcode, string asmstr, list<dag> pattern, InstrItinClass itin> 
+class BFormD<bits<6> opcode, string asmstr, list<dag> pattern, SchedWrite itin> 
     : InstAlpha<opcode, asmstr, itin> {
   let Pattern = pattern;
   let OutOperandList = (outs);
@@ -131,7 +133,7 @@ class BFormD<bits<6> opcode, string asmstr, list<dag> pattern, InstrItinClass it
 }
 
 //3.3.3
-class OForm<bits<6> opcode, bits<7> fun, string asmstr, list<dag> pattern, InstrItinClass itin> 
+class OForm<bits<6> opcode, bits<7> fun, string asmstr, list<dag> pattern, SchedWrite itin> 
     : InstAlpha<opcode, asmstr, itin> {
   let Pattern = pattern;
   let OutOperandList = (outs GPRC:$RC);
@@ -150,7 +152,7 @@ class OForm<bits<6> opcode, bits<7> fun, string asmstr, list<dag> pattern, Instr
   let Inst{4-0} = Rc;
 }
 
-class OForm2<bits<6> opcode, bits<7> fun, string asmstr, list<dag> pattern, InstrItinClass itin> 
+class OForm2<bits<6> opcode, bits<7> fun, string asmstr, list<dag> pattern, SchedWrite itin> 
     : InstAlpha<opcode, asmstr, itin> {
   let Pattern = pattern;
   let OutOperandList = (outs GPRC:$RC);
@@ -168,7 +170,7 @@ class OForm2<bits<6> opcode, bits<7> fun, string asmstr, list<dag> pattern, Inst
   let Inst{4-0} = Rc;
 }
 
-class OForm4<bits<6> opcode, bits<7> fun, string asmstr, list<dag> pattern, InstrItinClass itin> 
+class OForm4<bits<6> opcode, bits<7> fun, string asmstr, list<dag> pattern, SchedWrite itin> 
     : InstAlpha<opcode, asmstr, itin> {
   let Pattern = pattern;
   let OutOperandList = (outs GPRC:$RDEST);
@@ -189,7 +191,7 @@ class OForm4<bits<6> opcode, bits<7> fun, string asmstr, list<dag> pattern, Inst
 }
 
 
-class OFormL<bits<6> opcode, bits<7> fun, string asmstr, list<dag> pattern, InstrItinClass itin> 
+class OFormL<bits<6> opcode, bits<7> fun, string asmstr, list<dag> pattern, SchedWrite itin> 
     : InstAlpha<opcode, asmstr, itin> {
   let Pattern = pattern;
   let OutOperandList = (outs GPRC:$RC);
@@ -207,7 +209,7 @@ class OFormL<bits<6> opcode, bits<7> fun, string asmstr, list<dag> pattern, Inst
   let Inst{4-0} = Rc;
 }
 
-class OForm4L<bits<6> opcode, bits<7> fun, string asmstr, list<dag> pattern, InstrItinClass itin> 
+class OForm4L<bits<6> opcode, bits<7> fun, string asmstr, list<dag> pattern, SchedWrite itin> 
     : InstAlpha<opcode, asmstr, itin> {
   let Pattern = pattern;
   let OutOperandList = (outs GPRC:$RDEST);
@@ -227,7 +229,7 @@ class OForm4L<bits<6> opcode, bits<7> fun, string asmstr, list<dag> pattern, Ins
 }
 
 //3.3.4
-class FPForm<bits<6> opcode, bits<11> fun, string asmstr, list<dag> pattern, InstrItinClass itin> 
+class FPForm<bits<6> opcode, bits<11> fun, string asmstr, list<dag> pattern, SchedWrite itin> 
     : InstAlpha<opcode, asmstr, itin> {
   let Pattern = pattern;
 
@@ -243,7 +245,7 @@ class FPForm<bits<6> opcode, bits<11> fun, string asmstr, list<dag> pattern, Ins
 }
 
 //3.3.5
-class PALForm<bits<6> opcode, dag OL, string asmstr, InstrItinClass itin>
+class PALForm<bits<6> opcode, dag OL, string asmstr, SchedWrite itin>
     : InstAlpha<opcode, asmstr, itin> {
   let OutOperandList = (outs);
   let InOperandList = OL;
@@ -254,10 +256,14 @@ class PALForm<bits<6> opcode, dag OL, string asmstr, InstrItinClass itin>
 
 
 // Pseudo instructions.
-class PseudoInstAlpha<dag OOL, dag IOL, string nm, list<dag> pattern, InstrItinClass itin> 
-    : InstAlpha<0, nm, itin>  {
+class PseudoInstAlpha<dag OOL, dag IOL, string nm, list<dag> pattern, SchedWrite itin>
+    : InstAlpha<0, nm, itin> {
   let OutOperandList = OOL;
   let InOperandList = IOL;
   let Pattern = pattern;
-
+  let isPseudo = 1;
+  let isCodeGenOnly = 1;
+  let hasNoSchedulingInfo = 1;
+  let SchedRW = [];
+  let Size = 0;
 }

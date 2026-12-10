@@ -56,10 +56,22 @@ public:
       }
     case Alpha::fixup_Alpha_Branch:
       return COFF::IMAGE_REL_ALPHA_BRADDR;
+    case Alpha::fixup_Alpha_HINT:
+      return COFF::IMAGE_REL_ALPHA_HINT;
     case Alpha::fixup_Alpha_REFHI:
       return COFF::IMAGE_REL_ALPHA_REFHI;
     case Alpha::fixup_Alpha_REFLO:
       return COFF::IMAGE_REL_ALPHA_REFLO;
+    case Alpha::fixup_Alpha_REFQ3:
+      return COFF::IMAGE_REL_ALPHA_REFQ3;
+    case Alpha::fixup_Alpha_REFQ2:
+      return COFF::IMAGE_REL_ALPHA_REFQ2;
+    case Alpha::fixup_Alpha_REFQ1:
+      return COFF::IMAGE_REL_ALPHA_REFQ1;
+    case Alpha::fixup_Alpha_SECRELHI:
+      return COFF::IMAGE_REL_ALPHA_SECRELHI;
+    case Alpha::fixup_Alpha_SECRELLO:
+      return COFF::IMAGE_REL_ALPHA_SECRELLO;
     case FK_Data_8:
       if (Fixup.isPCRel()) {
         Ctx.reportError(Fixup.getLoc(),

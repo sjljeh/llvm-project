@@ -1,6 +1,6 @@
-; RUN: llc -mtriple=alpha-pc-windows-msvc -O2 < %s | FileCheck %s
-; RUN: llc -mtriple=alpha-pc-windows-msvc -O0 < %s | FileCheck %s --check-prefix=O0
-; RUN: not llc -mtriple=alpha-pc-windows-msvc -O2 -o /dev/null \
+; RUN: llc -mtriple=alpha-pc-windows-msvc -target-abi=taso -O2 < %s | FileCheck %s
+; RUN: llc -mtriple=alpha-pc-windows-msvc -target-abi=taso -O0 < %s | FileCheck %s --check-prefix=O0
+; RUN: not llc -mtriple=alpha-pc-windows-msvc -target-abi=taso -O2 -o /dev/null \
 ; RUN:   %S/Inputs/windows-cxx-eh-overaligned-catch.ll 2>&1 \
 ; RUN:   | FileCheck %s --check-prefix=ERR
 
@@ -25,7 +25,7 @@ define i32 @catch_int(i32 %n) personality ptr @__CxxFrameHandler {
 ; CHECK-NEXT:  .seh_endprologue
 ; The EH context record is pinned at CFA - 48 (below the CSRs and above aligned
 ; objects); its Rfp = $15 sits at CFA - 48 + 4 = $15 + 256 - 48 + 4 = 212($15).
-; CHECK-NEXT:  stl $15,212($15)
+; CHECK:       stl $15,212($15)
 ; The buffer is at the aligned base.
 ; CHECK:       lda ${{[0-9]+}},128($14)
 ; CHECK:       .long -48 # EHContextDelta

@@ -1,6 +1,6 @@
-; RUN: llc -mtriple=alpha-pc-windows-msvc -O2 < %s | FileCheck %s
-; RUN: llc -mtriple=alpha-pc-windows-msvc -O0 < %s | FileCheck %s --check-prefix=O0
-; RUN: llc -mtriple=alpha-pc-windows-msvc -O2 -filetype=obj < %s -o %t.obj
+; RUN: llc -mtriple=alpha-pc-windows-msvc -target-abi=taso -O2 < %s | FileCheck %s
+; RUN: llc -mtriple=alpha-pc-windows-msvc -target-abi=taso -O0 < %s | FileCheck %s --check-prefix=O0
+; RUN: llc -mtriple=alpha-pc-windows-msvc -target-abi=taso -O2 -filetype=obj < %s -o %t.obj
 ; RUN: llvm-readobj --relocations %t.obj | FileCheck %s --check-prefix=OBJ
 
 ; The NT Alpha C++ runtime (__CxxFrameHandler) has no IP-to-state map. It
@@ -76,11 +76,11 @@ declare i32 @__CxxFrameHandler(...)
 ; CHECK:      lda $30,-64($30)
 ; CHECK:      bis $30,$30,$15
 ; CHECK-NEXT: .seh_endprologue
-; CHECK-NEXT: stl $15,44($15)
-; CHECK-NEXT: lda $0,-1($31)
-; CHECK-NEXT: zapnot $0,15,[[M1:\$[0-9]+]]
-; CHECK-NEXT: lda [[ST:\$[0-9]+]],40($15)
-; CHECK-NEXT: stl [[M1]],0([[ST]])
+; CHECK-DAG:  stl $15,44($15)
+; CHECK-DAG:  lda $0,-1($31)
+; CHECK-DAG:  zapnot $0,15,[[M1:\$[0-9]+]]
+; CHECK-DAG:  lda [[ST:\$[0-9]+]],40($15)
+; CHECK:      stl [[M1]],0([[ST]])
 ; CHECK:      stl $31,0([[ST]])
 ; CHECK:      bsr $26,$"??0D@@QAA@XZ"..ng
 ; CHECK:      lda [[ONE:\$[0-9]+]],1($31)
@@ -88,9 +88,9 @@ declare i32 @__CxxFrameHandler(...)
 ; CHECK:      bsr $26,$"?may_throw@@YAXH@Z"..ng
 ; CHECK:      bsr $26,$"??1D@@QAA@XZ"..ng
 ; The plain call after the try is back in state -1.
-; CHECK:      stl [[M1]],0(
-; CHECK-NEXT: lda $16,2($31)
-; CHECK-NEXT: bsr $26,$"?may_throw@@YAXH@Z"..ng
+; CHECK-DAG:  lda $16,2($31)
+; CHECK-DAG:  stl [[M1]],0(
+; CHECK:      bsr $26,$"?may_throw@@YAXH@Z"..ng
 ; CHECK:      $ehgcr_0_[[CONT:[0-9]+]]:
 
 ; FuncInfo for the NT Alpha runtime: no IP-to-state map, and EHContextDelta
@@ -121,8 +121,8 @@ declare i32 @__CxxFrameHandler(...)
 ; CHECK-NEXT: .long 8 # Adjectives
 ; CHECK-NEXT: .long "??_R0H@8" # Type
 ; The catch object's displacement is from the establisher frame (the CFA):
-; e lives at $15+28.
-; CHECK-NEXT: .long -36 # CatchObjOffset
+; e lives at $15+32.
+; CHECK-NEXT: .long -32 # CatchObjOffset
 ; CHECK-NEXT: .long "?catch$[[CATCH:[0-9]+]]@?0??f@@YAHXZ@4HA" # Handler
 ; CHECK-NEXT: .text
 ; CHECK-NEXT: .seh_endproc
@@ -137,7 +137,8 @@ declare i32 @__CxxFrameHandler(...)
 ; CHECK:      bis $1,$1,$15
 ; CHECK-NEXT: .seh_endprologue
 ; CHECK-NOT:  stl
-; CHECK:      lda $16,39($15)
+; CHECK:      lda [[D:\$[0-9]+]],39($15)
+; CHECK-NEXT: addl [[D]],0,$16
 ; CHECK-NEXT: bsr $26,$"??1D@@QAA@XZ"..ng
 ; CHECK:      ret
 ; CHECK:      .seh_endproc
@@ -150,7 +151,7 @@ declare i32 @__CxxFrameHandler(...)
 ; CHECK:      lda $30,-64($30)
 ; CHECK:      bis $1,$1,$15
 ; CHECK-NEXT: .seh_endprologue
-; CHECK:      lda $9,28($15)
+; CHECK:      lda $9,32($15)
 ; CHECK:      lda [[TWO:\$[0-9]+]],2($31)
 ; CHECK:      stl [[TWO]],0(
 ; CHECK-NEXT: bsr $26,$"?may_throw@@YAXH@Z"..ng

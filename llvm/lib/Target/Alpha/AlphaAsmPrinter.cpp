@@ -16,6 +16,7 @@
 #include "Alpha.h"
 #include "AlphaInstrInfo.h"
 #include "AlphaTargetMachine.h"
+#include "MCTargetDesc/AlphaInstPrinter.h"
 #include "TargetInfo/AlphaTargetInfo.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/BinaryFormat/ELF.h"
@@ -197,9 +198,7 @@ namespace {
 char AlphaAsmPrinter::ID = 0;
 
 const char *AlphaAsmPrinter::getRegisterName(MCRegister RegNo) {
-  static thread_local std::string Name;
-  Name = AlphaRegisterInfo::getPrettyName(RegNo);
-  return Name.c_str();
+  return AlphaInstPrinter::getRegisterName(RegNo);
 }
 
 void AlphaAsmPrinter::printOperand(const MachineInstr *MI, int opNum,

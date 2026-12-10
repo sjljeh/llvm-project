@@ -31,19 +31,46 @@ namespace llvm {
     CVTQS_,
     CVTTQ_,
 
+    /// FIX single-precision register moves (ftois / itofs).
+    FTOIS,
+    ITOFS,
+
     /// GPRelHi/GPRelLo - These represent the high and low 16-bit
     /// parts of a global address respectively.
     GPRelHi,
     GPRelLo,
 
+    /// Alpha64 COFF 48-bit address materialization (REFQ3 -> sll 32 -> REFQ2 -> REFQ1).
+    RefQ3,
+    RefQ2,
+    RefQ1,
+
+    /// Windows COFF section-relative TLS relocations (SECRELHI / SECRELLO).
+    SecRelHi,
+    SecRelLo,
+
     /// RetLit - Literal Relocation of a Global
     RelLit,
 
-    /// Alpha ELF TLS address materialization.
+    /// Alpha ELF & Windows NT TLS address materialization.
     TPRelHi,
     TPRelLo,
     GOTTPRel,
     RDUNIQUE,
+    RDTEB,
+
+    /// Non-BWX unaligned quadword load/store and byte-manipulation DAG ops.
+    LDQ_U,
+    STQ_U,
+    EXTBL,
+    EXTWL,
+    EXTWH,
+    INSBL,
+    INSWL,
+    INSWH,
+    MSKBL,
+    MSKWL,
+    MSKWH,
 
     /// GlobalRetAddr - used to restore the return address
     GlobalRetAddr,
@@ -77,6 +104,8 @@ namespace llvm {
   }
 
   class AlphaTargetLowering : public TargetLowering {
+    const AlphaSubtarget &Subtarget;
+
   public:
     explicit AlphaTargetLowering(const TargetMachine &TM,
                                  const AlphaSubtarget &STI);
@@ -107,6 +136,48 @@ namespace llvm {
     MVT getPointerTy(const DataLayout &DL, uint32_t AS = 0) const override {
       return MVT::i64;
     }
+
+    MVT getPointerMemTy(const DataLayout &DL, uint32_t AS = 0) const override {
+      if (AS == 270 || AS == 271)
+        return MVT::i32;
+      if (AS == 272)
+        return MVT::i64;
+      return DL.getPointerSizeInBits(AS) == 32 ? MVT::i32 : MVT::i64;
+    }
+
+    /// Alpha ldl_l sign-extends 32-bit loads into 64-bit registers; inform
+    /// SelectionDAG so 32-bit cmpxchg compares canonical sign-extended values.
+    ISD::NodeType getExtendForAtomicOps() const override {
+      return ISD::SIGN_EXTEND;
+    }
+
+    bool isCheapToSpeculateCttz(Type *Ty) const override;
+    bool isCheapToSpeculateCtlz(Type *Ty) const override;
+
+    bool isLegalAddressingMode(const DataLayout &DL, const AddrMode &AM,
+                               Type *Ty, unsigned AddrSpace,
+                               Instruction *I = nullptr) const override;
+    bool isLegalICmpImmediate(int64_t Imm) const override;
+    bool isLegalAddImmediate(int64_t Imm) const override;
+    bool isTruncateFree(Type *FromTy, Type *ToTy) const override;
+    bool isTruncateFree(EVT FromVT, EVT ToVT) const override;
+    bool isZExtFree(SDValue Val, EVT VT2) const override;
+    bool hasAndNot(SDValue X) const override;
+    bool shouldReduceLoadWidth(
+        SDNode *Load, ISD::LoadExtType ExtTy, EVT NewVT,
+        std::optional<unsigned> ByteOffset = std::nullopt) const override;
+    bool allowsMisalignedMemoryAccesses(
+        EVT, unsigned AddrSpace = 0, Align Alignment = Align(1),
+        MachineMemOperand::Flags Flags = MachineMemOperand::MONone,
+        unsigned *Fast = nullptr) const override {
+      return false;
+    }
+    bool isFMAFasterThanFMulAndFAdd(const MachineFunction &MF,
+                                    EVT) const override {
+      return false;
+    }
+
+    SDValue PerformDAGCombine(SDNode *N, DAGCombinerInfo &DCI) const override;
 
     MVT getScalarShiftAmountTy(const DataLayout &, EVT) const override {
       return MVT::i64;

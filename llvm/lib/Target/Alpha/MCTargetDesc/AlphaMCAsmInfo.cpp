@@ -107,6 +107,9 @@ AlphaMCAsmInfoMicrosoftCOFF::AlphaMCAsmInfoMicrosoftCOFF(
   InternalSymbolPrefix = ".L";
   WeakRefDirective = "\t.weak\t";
   initializeAtSpecifiers(COFFAtSpecifiers);
-  WinEHEncodingType = TT.usesNTRISCTableUnwind() ? WinEH::EncodingType::NTUW
-                                                 : WinEH::EncodingType::Alpha;
+  if (TT.usesNTRISCTableUnwind())
+    WinEHEncodingType = WinEH::EncodingType::NTUW;
+  else
+    WinEHEncodingType = (CodePointerSize == 8) ? WinEH::EncodingType::Alpha64
+                                               : WinEH::EncodingType::Alpha;
 }

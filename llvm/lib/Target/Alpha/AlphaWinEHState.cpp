@@ -199,8 +199,10 @@ bool AlphaWinEHState::runOnFunction(Function &F) {
   IRBuilder<> Builder(&*F.getEntryBlock().getFirstInsertionPt());
   // Use a struct type (not an array type) so this compiler-synthesized EH
   // context record does not itself trigger sspstrong (/GS) protection.
+  // Layout is { ULONG State; PVOID Rfp; }: 8 bytes on Alpha32 (Rfp at +4),
+  // 16 bytes on Alpha64 (Rfp at +8).
   StructType *EHContextTy =
-      StructType::get(Ctx, {Builder.getInt32Ty(), Builder.getInt32Ty()});
+      StructType::get(Ctx, {Builder.getInt32Ty(), PointerType::getUnqual(Ctx)});
   EHContext = Builder.CreateAlloca(EHContextTy, nullptr, "ehcontext");
   EHContext->setAlignment(Align(8));
   EHContext->setMetadata("alpha.ehcontext", MDNode::get(Ctx, {}));

@@ -314,6 +314,8 @@ void AlphaFrameLowering::emitPrologue(MachineFunction &MF,
   // this pair for functions that provably make no GP-relative references.
   const AlphaSubtarget &STI = MF.getSubtarget<AlphaSubtarget>();
   if (STI.getTargetTriple().isOSBinFormatELF()) {
+    if (!MBB.isLiveIn(Alpha::R27))
+      MBB.addLiveIn(Alpha::R27);
     BuildMI(MBB, MBBI, dl, TII.get(Alpha::LDAHg), Alpha::R29)
         .addGlobalAddress(&MF.getFunction())
         .addReg(Alpha::R27)
@@ -546,7 +548,8 @@ void AlphaFrameLowering::emitPrologue(MachineFunction &MF,
     // recorded in its EH context record, which is the parent's $15.
     if (FP && IsNT) {
       if (MBB.isEHFuncletEntry() && isAlphaWinCXXEH(MF)) {
-        MBB.addLiveIn(Alpha::R1);
+        if (!MBB.isLiveIn(Alpha::R1))
+          MBB.addLiveIn(Alpha::R1);
         BuildMI(MBB, PrologEnd, dl, TII.get(Alpha::BISr), Alpha::R15)
             .addReg(Alpha::R1)
             .addReg(Alpha::R1)
@@ -556,7 +559,8 @@ void AlphaFrameLowering::emitPrologue(MachineFunction &MF,
         const unsigned Establisher =
             STI.getTargetTriple().usesNTRISCTableUnwind() ? Alpha::R17
                                                           : Alpha::R1;
-        MBB.addLiveIn(Establisher);
+        if (!MBB.isLiveIn(Establisher))
+          MBB.addLiveIn(Establisher);
         int64_t ParentSize = MFI.getStackSize();
         // Save the establisher frame where __CxxFrameHandler3 looks for it.
         const WinEHFuncInfo *EHInfo = MF.getWinEHFuncInfo();
@@ -623,8 +627,9 @@ void AlphaFrameLowering::emitPrologue(MachineFunction &MF,
     const WinEHFuncInfo *EHInfo = MF.getWinEHFuncInfo();
     if (FP && IsNT && !MBB.isEHFuncletEntry() && EHInfo &&
         EHInfo->EHRegNodeFrameIndex != std::numeric_limits<int>::max()) {
+      int64_t RfpOffset = STI.isTASO() ? 4 : 8;
       int64_t Off = MFI.getObjectOffset(EHInfo->EHRegNodeFrameIndex) +
-                    MFI.getStackSize() + 4;
+                    MFI.getStackSize() + RfpOffset;
       Register Base = Alpha::R15;
       if (Off < Alpha::IMM_LOW || Off > Alpha::IMM_HIGH) {
         BuildMI(MBB, PrologEnd, dl, TII.get(Alpha::LDAH), Alpha::R28)
@@ -633,7 +638,7 @@ void AlphaFrameLowering::emitPrologue(MachineFunction &MF,
         Off = getLower16(Off);
         Base = Alpha::R28;
       }
-      BuildMI(MBB, PrologEnd, dl, TII.get(Alpha::STL))
+      BuildMI(MBB, PrologEnd, dl, TII.get(STI.isTASO() ? Alpha::STL : Alpha::STQ))
           .addReg(Alpha::R15)
           .addImm(Off)
           .addReg(Base);
@@ -817,7 +822,8 @@ bool AlphaFrameLowering::isNTUWCXXEH(const MachineFunction &MF) {
     return false;
   const auto *PerFn =
       dyn_cast<Function>(F.getPersonalityFn()->stripPointerCasts());
-  return PerFn && PerFn->getName() == "__CxxFrameHandler3";
+  return PerFn && (PerFn->getName() == "__CxxFrameHandler3" ||
+                   PerFn->getName() == "__CxxFrameHandler4");
 }
 
 /// NTUW's __CxxFrameHandler3 reads two words at fixed offsets from an
@@ -943,12 +949,28 @@ void AlphaFrameLowering::emitEpilogue(MachineFunction &MF,
   // single frame release directly before it.
   if (MBBI != MBB.end() && MBBI->getOpcode() == Alpha::CATCHRET) {
     MachineBasicBlock *Target = MBBI->getOperand(0).getMBB();
-    BuildMI(MBB, MBBI, dl, TII.get(Alpha::LDAHr), Alpha::R0)
-        .addMBB(Target)
-        .addReg(Alpha::R31);
-    BuildMI(MBB, MBBI, dl, TII.get(Alpha::LDAr), Alpha::R0)
-        .addMBB(Target)
-        .addReg(Alpha::R0);
+    const AlphaSubtarget &STI = MF.getSubtarget<AlphaSubtarget>();
+    if (!STI.isTASO() && STI.getTargetTriple().isOSBinFormatCOFF()) {
+      BuildMI(MBB, MBBI, dl, TII.get(Alpha::LDAq3), Alpha::R0)
+          .addMBB(Target)
+          .addReg(Alpha::R31);
+      BuildMI(MBB, MBBI, dl, TII.get(Alpha::SLi), Alpha::R0)
+          .addReg(Alpha::R0)
+          .addImm(32);
+      BuildMI(MBB, MBBI, dl, TII.get(Alpha::LDAHq2), Alpha::R0)
+          .addMBB(Target)
+          .addReg(Alpha::R0);
+      BuildMI(MBB, MBBI, dl, TII.get(Alpha::LDAq1), Alpha::R0)
+          .addMBB(Target)
+          .addReg(Alpha::R0);
+    } else {
+      BuildMI(MBB, MBBI, dl, TII.get(Alpha::LDAHr), Alpha::R0)
+          .addMBB(Target)
+          .addReg(Alpha::R31);
+      BuildMI(MBB, MBBI, dl, TII.get(Alpha::LDAr), Alpha::R0)
+          .addMBB(Target)
+          .addReg(Alpha::R0);
+    }
   }
 
   // Get the number of bytes allocated from the FrameInfo...
@@ -1042,7 +1064,10 @@ bool AlphaFrameLowering::spillCalleeSavedRegisters(
 
   for (const CalleeSavedInfo &CS : CSI) {
     MCRegister Reg = CS.getReg();
-    bool IsKill = !MBB.isLiveIn(Reg);
+    bool IsLiveIn = MBB.isLiveIn(Reg);
+    if (!IsLiveIn)
+      MBB.addLiveIn(Reg);
+    bool IsKill = !IsLiveIn;
     if (CS.isSpilledToReg()) {
       BuildMI(MBB, MI, DebugLoc(), TII.get(TargetOpcode::COPY), CS.getDstReg())
           .addReg(Reg, getKillRegState(IsKill))

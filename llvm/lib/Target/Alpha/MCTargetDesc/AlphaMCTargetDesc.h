@@ -36,6 +36,7 @@ MCAsmBackend *createAlphaAsmBackend(const Target &T,
                                     const MCSubtargetInfo &STI,
                                     const MCRegisterInfo &MRI,
                                     const MCTargetOptions &Options);
+bool isAlphaAsmBackendTASO(const MCAsmBackend &AB);
 
 MCCodeEmitter *createAlphaMCCodeEmitter(const MCInstrInfo &MCII,
                                         MCContext &Ctx);
@@ -87,6 +88,11 @@ enum Fixups {
   fixup_Alpha_Branch = FirstTargetFixupKind,
   fixup_Alpha_REFHI,
   fixup_Alpha_REFLO,
+  fixup_Alpha_REFQ3,
+  fixup_Alpha_REFQ2,
+  fixup_Alpha_REFQ1,
+  fixup_Alpha_SECRELHI,
+  fixup_Alpha_SECRELLO,
   fixup_Alpha_LITERAL,
   fixup_Alpha_LITUSE,
   fixup_Alpha_GPDISP,
