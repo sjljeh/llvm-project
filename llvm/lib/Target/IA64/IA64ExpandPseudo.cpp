@@ -401,43 +401,20 @@ static void expandFSqrt(MachineBasicBlock &MBB, MachineInstr &MI,
       .addReg(IA64::P0)
       .setMIFlags(MIFlags);
 
-  // Materialize exact +0.5 in Half using only F-unit instructions (f1 = 1.0):
-  //   S = 2.0; Half = frcpa.s1(1.0, 2.0) = (1 - 2^-8)/2; 4 Newton steps reach
-  //   error < 2^-128, rounding bit-for-bit to exact +0.5 in sf1.
-  BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1), S)
-      .addReg(IA64::F1)
-      .addReg(IA64::F1)
-      .addReg(IA64::F1)
-      .addReg(IA64::P6)
+  // Materialize exact +0.5 in Half using 2 instructions (register-format
+  // exponent bias is 0xFFFF, so 0xFFFE = -1 and setf.exp sets sig = 1.0):
+  //   addl r14 = 0xfffe, r0 ;; setf.exp Half = r14
+  // Unconditional execution lets addl/setf.exp overlap frsqrta.s0 latency and
+  // keeps R14/Half unconditionally defined (both are in PSEUDO_FSQRT_* Defs).
+  BuildMI(MBB, MI, DL, TII.get(IA64::ADDL), IA64::R14)
+      .addImm(0xFFFE)
+      .addReg(IA64::R0)
+      .addReg(IA64::P0)
       .setMIFlags(MIFlags);
-  BuildMI(MBB, MI, DL, TII.get(IA64::FRCPA_S1), Half)
-      .addReg(IA64::P0, RegState::Define | RegState::Dead)
-      .addReg(IA64::F1)
-      .addReg(S)
-      .addReg(IA64::P6)
+  BuildMI(MBB, MI, DL, TII.get(IA64::SETF_EXP), Half)
+      .addReg(IA64::R14, RegState::Kill)
+      .addReg(IA64::P0)
       .setMIFlags(MIFlags);
-  BuildMI(MBB, MI, DL, TII.get(IA64::FNMA_S1), D)
-      .addReg(S)
-      .addReg(Half)
-      .addReg(IA64::F1)
-      .addReg(IA64::P6)
-      .setMIFlags(MIFlags);
-  for (unsigned Step = 0; Step < 4; ++Step) {
-    BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1), Half)
-        .addReg(D)
-        .addReg(Half)
-        .addReg(Half)
-        .addReg(IA64::P6)
-        .setMIFlags(MIFlags);
-    if (Step < 3) {
-      BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1), D)
-          .addReg(D)
-          .addReg(D)
-          .addReg(IA64::F0)
-          .addReg(IA64::P6)
-          .setMIFlags(MIFlags);
-    }
-  }
 
   // S0 = a * y0 (~sqrt(a)), H0 = 0.5 * y0 (~1 / (2 * sqrt(a)))
   BuildMI(MBB, MI, DL, TII.get(IA64::FMA_S1), S)

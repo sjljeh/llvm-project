@@ -569,6 +569,7 @@ void IA64TargetObjectStreamer::emitUnwindSave(StringRef RegName,
       return;
     }
     if (Key == "psp" || Key == "sp") {
+      R.Body.emitMemStackV(T);
       R.Body.emitPspGR(GR);
       return;
     }
@@ -656,6 +657,7 @@ void IA64TargetObjectStreamer::emitUnwindSaveSp(StringRef RegName,
       return;
     }
     if (Key == "psp" || Key == "sp") {
+      R.Body.emitMemStackV(T);
       R.Body.emitPspSprel(SpOff);
       return;
     }
@@ -726,7 +728,8 @@ void IA64TargetObjectStreamer::emitUnwindSavePsp(StringRef RegName,
       return;
     }
     if (Key == "psp" || Key == "sp") {
-      R.Body.emitPspPsprel(PspOff);
+      R.Body.emitMemStackV(T);
+      R.Body.emitPspPsprel(T, PspOff);
       return;
     }
   }
@@ -802,7 +805,7 @@ void IA64TargetObjectStreamer::emitUnwindVframePsp(int64_t Offset,
   UnwindRegion &R = ensureActiveRegion(/*DefaultPrologue=*/true);
   uint64_t T = currentRegionSlotOffset() + SlotOffset;
   R.Body.emitMemStackV(T);
-  R.Body.emitPspPsprel(encodePspoff(Offset));
+  R.Body.emitPspPsprel(T, encodePspoff(Offset));
 }
 
 void IA64TargetObjectStreamer::emitUnwindSpill(int64_t Offset) {

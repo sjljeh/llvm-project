@@ -53,6 +53,11 @@ class IA64MachineFunctionInfo : public MachineFunctionInfo {
   /// Stacked local GR assigned to save caller's ar.unat before st8.spill.
   MCRegister SaveUnatReg;
 
+  /// Stacked local GR assigned to save post-prologue primary ar.unat
+  /// (@priunat) when both prologue GR CSR spills and body varargs homing
+  /// execute st8.spill in the same function.
+  MCRegister SavePriUnatReg;
+
   /// Stacked local GR assigned to bulk-save caller's preserved predicates (pr).
   MCRegister SavePrReg;
 
@@ -77,6 +82,13 @@ class IA64MachineFunctionInfo : public MachineFunctionInfo {
 
   /// True if callee-saved GRs (r4..r7) or varargs require saving ar.unat.
   bool NeedsUnatSave = false;
+
+  /// True if varargs homing emits body st8.spill stores that modify ar.unat.
+  bool HasVarArgsSpill = false;
+
+  /// True if both prologue GR CSR st8.spill and body varargs st8.spill require
+  /// saving/restoring primary ar.unat (@priunat).
+  bool NeedsPriUnatSave = false;
 
   /// True if callee-saved predicates (p1..p5, p16..p63) require saving pr.
   bool NeedsPrSave = false;
@@ -129,6 +141,9 @@ public:
   MCRegister getSaveUnatReg() const { return SaveUnatReg; }
   void setSaveUnatReg(MCRegister Reg) { SaveUnatReg = Reg; }
 
+  MCRegister getSavePriUnatReg() const { return SavePriUnatReg; }
+  void setSavePriUnatReg(MCRegister Reg) { SavePriUnatReg = Reg; }
+
   MCRegister getSavePrReg() const { return SavePrReg; }
   void setSavePrReg(MCRegister Reg) { SavePrReg = Reg; }
 
@@ -152,6 +167,12 @@ public:
 
   bool getNeedsUnatSave() const { return NeedsUnatSave; }
   void setNeedsUnatSave(bool V) { NeedsUnatSave = V; }
+
+  bool getHasVarArgsSpill() const { return HasVarArgsSpill; }
+  void setHasVarArgsSpill(bool V) { HasVarArgsSpill = V; }
+
+  bool getNeedsPriUnatSave() const { return NeedsPriUnatSave; }
+  void setNeedsPriUnatSave(bool V) { NeedsPriUnatSave = V; }
 
   bool getNeedsPrSave() const { return NeedsPrSave; }
   void setNeedsPrSave(bool V) { NeedsPrSave = V; }

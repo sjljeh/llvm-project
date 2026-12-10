@@ -38,12 +38,15 @@
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstr.h"
+#include "llvm/CodeGen/MachineMemOperand.h"
 #include "llvm/CodeGen/MachineOperand.h"
 #include "llvm/CodeGen/MachinePassManager.h"
+#include "llvm/CodeGen/PseudoSourceValue.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalAlias.h"
 #include "llvm/IR/GlobalIFunc.h"
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCInst.h"
@@ -79,6 +82,7 @@ class IA64AsmPrinter : public AsmPrinter {
   bool PendingPfsSave = false;
   bool PendingRpSave = false;
   bool PendingUnatSave = false;
+  bool PendingPriUnatSave = false;
   bool PendingPrSave = false;
   bool PendingVframe = false;
   bool PendingFframe = false;
@@ -108,6 +112,7 @@ class IA64AsmPrinter : public AsmPrinter {
 
   struct PendingCSRSpill {
     MCRegister Reg;
+    int FrameIdx;
     int64_t PspOffset;
     bool Emitted = false;
   };
@@ -167,6 +172,10 @@ class IA64AsmPrinter : public AsmPrinter {
       TS.emitUnwindSave("ar.unat", IA64MFI.getSaveUnatReg());
       PendingUnatSave = false;
     }
+    if (PendingPriUnatSave) {
+      TS.emitUnwindSave("@priunat", IA64MFI.getSavePriUnatReg());
+      PendingPriUnatSave = false;
+    }
     if (PendingPrSave) {
       TS.emitUnwindSave("pr", IA64MFI.getSavePrReg());
       PendingPrSave = false;
@@ -202,6 +211,11 @@ class IA64AsmPrinter : public AsmPrinter {
                Sub.getOperand(0).getReg() == IA64MFI.getSaveUnatReg()) {
       TS.emitUnwindSave("ar.unat", IA64MFI.getSaveUnatReg(), SubIdx);
       PendingUnatSave = false;
+    } else if (PendingPriUnatSave && Opc == IA64::MOV_FROM_AR_M &&
+               Sub.getNumOperands() >= 2 && Sub.getOperand(0).isReg() &&
+               Sub.getOperand(0).getReg() == IA64MFI.getSavePriUnatReg()) {
+      TS.emitUnwindSave("@priunat", IA64MFI.getSavePriUnatReg(), SubIdx);
+      PendingPriUnatSave = false;
     } else if (PendingPrSave && Opc == IA64::MOV_FROM_PR &&
                Sub.getNumOperands() >= 1 && Sub.getOperand(0).isReg() &&
                Sub.getOperand(0).getReg() == IA64MFI.getSavePrReg()) {
@@ -225,6 +239,22 @@ class IA64AsmPrinter : public AsmPrinter {
         if (!Entry.Emitted && Entry.Reg == SpilledReg) {
           emitCSRSpillUnwind(Entry, SubIdx);
           break;
+        }
+      }
+    } else if (Opc == IA64::ST8 && Sub.hasOneMemOperand()) {
+      // PSEUDO_STBR_FI lowers to `mov tmp = bN ;; st8 [addr] = tmp` with a
+      // FixedStackPseudoSourceValue pointing to the branch CSR's spill slot.
+      const MachineMemOperand *MMO = *Sub.memoperands_begin();
+      if (const auto *PSV =
+              dyn_cast_or_null<FixedStackPseudoSourceValue>(
+                  MMO->getPseudoValue())) {
+        int FI = PSV->getFrameIndex();
+        for (PendingCSRSpill &Entry : PendingCSRSpills) {
+          if (!Entry.Emitted && Entry.FrameIdx == FI &&
+              Entry.Reg >= IA64::B1 && Entry.Reg <= IA64::B5) {
+            emitCSRSpillUnwind(Entry, SubIdx);
+            break;
+          }
         }
       }
     }
@@ -278,6 +308,7 @@ class IA64AsmPrinter : public AsmPrinter {
     PendingRpSave = IA64MFI.getSaveRpReg().isValid();
     PendingUnatSave =
         IA64MFI.getSaveUnatReg().isValid() && (!IsFunclet || HasGRSpill);
+    PendingPriUnatSave = !IsFunclet && IA64MFI.getSavePriUnatReg().isValid();
     PendingPrSave = IA64MFI.getSavePrReg().isValid();
     PendingVframe = !IsFunclet && HasFP && IA64MFI.getSaveSpReg().isValid();
     PendingFframe = !PendingVframe && IA64MFI.getFixedFrameSize() > 0;
@@ -288,8 +319,9 @@ class IA64AsmPrinter : public AsmPrinter {
         continue;
       MCRegister Reg = CS.getReg();
       if (!formatCSRUnwindRegName(Reg).empty()) {
-        int64_t PspOff = MFI.getObjectOffset(CS.getFrameIdx());
-        PendingCSRSpills.push_back({Reg, PspOff, false});
+        int FI = CS.getFrameIdx();
+        int64_t PspOff = MFI.getObjectOffset(FI);
+        PendingCSRSpills.push_back({Reg, FI, PspOff, false});
       }
     }
 
@@ -355,6 +387,19 @@ class IA64AsmPrinter : public AsmPrinter {
     case MachineOperand::MO_Immediate:
       O << MO.getImm();
       return;
+    case MachineOperand::MO_FPImmediate: {
+      const APFloat &APF = MO.getFPImm()->getValueAPF();
+      if (APF.isPosZero()) {
+        O << "f0";
+      } else if (APF.isExactlyValue(1.0)) {
+        O << "f1";
+      } else {
+        SmallString<32> Str;
+        APF.toString(Str);
+        O << Str;
+      }
+      return;
+    }
     case MachineOperand::MO_MachineBasicBlock:
       MO.getMBB()->getSymbol()->print(O, MAI);
       return;
@@ -704,18 +749,112 @@ public:
     }
   }
 
+  static bool isVolatileInlineAsmMem(const MachineInstr *MI, unsigned OpNo) {
+    if (MI->isInlineAsm() && OpNo > InlineAsm::MIOp_FirstOperand &&
+        MI->getOperand(OpNo - 1).isImm()) {
+      const InlineAsm::Flag F(
+          static_cast<unsigned>(MI->getOperand(OpNo - 1).getImm()));
+      if (F.isMemKind() &&
+          F.getMemoryConstraintID() == InlineAsm::ConstraintCode::Q)
+        return false; // GCC IA-64 'Q' explicitly denotes non-volatile memory.
+    }
+    for (const MachineMemOperand *MMO : MI->memoperands())
+      if (MMO->isVolatile())
+        return true;
+    if (MI->isInlineAsm() &&
+        MI->getNumOperands() > InlineAsm::MIOp_ExtraInfo &&
+        MI->getOperand(InlineAsm::MIOp_ExtraInfo).isImm()) {
+      return (MI->getOperand(InlineAsm::MIOp_ExtraInfo).getImm() &
+              InlineAsm::Extra_HasSideEffects) != 0;
+    }
+    return false;
+  }
+
   bool PrintAsmOperand(const MachineInstr *MI, unsigned OpNo,
                        const char *ExtraCode, raw_ostream &O) override {
-    if (ExtraCode && ExtraCode[0])
+    if (ExtraCode && ExtraCode[0]) {
+      if (ExtraCode[1] == '\0') {
+        const MachineOperand &MO = MI->getOperand(OpNo);
+        switch (ExtraCode[0]) {
+        case 'r':
+          // Print r0 for constant 0, otherwise the register name.
+          if (MO.isImm()) {
+            if (MO.getImm() == 0) {
+              O << "r0";
+              return false;
+            }
+            return true;
+          }
+          if (MO.isReg()) {
+            printOperand(MI, OpNo, O);
+            return false;
+          }
+          return true;
+        case 'F':
+          // Print f0 / f1 for +0.0 / +1.0 immediates, otherwise the FP reg.
+          if (MO.isFPImm()) {
+            const APFloat &APF = MO.getFPImm()->getValueAPF();
+            if (APF.isPosZero()) {
+              O << "f0";
+              return false;
+            }
+            if (APF.isExactlyValue(1.0)) {
+              O << "f1";
+              return false;
+            }
+            return true;
+          }
+          if (MO.isImm()) {
+            if (MO.getImm() == 0) {
+              O << "f0";
+              return false;
+            }
+            if (MO.getImm() == 1) {
+              O << "f1";
+              return false;
+            }
+            return true;
+          }
+          if (MO.isReg()) {
+            printOperand(MI, OpNo, O);
+            return false;
+          }
+          return true;
+        case 'O':
+          if (isVolatileInlineAsmMem(MI, OpNo))
+            O << ".acq";
+          return false;
+        case 'Q':
+          if (isVolatileInlineAsmMem(MI, OpNo))
+            O << ".rel";
+          return false;
+        default:
+          break;
+        }
+      }
       return AsmPrinter::PrintAsmOperand(MI, OpNo, ExtraCode, O);
+    }
     printOperand(MI, OpNo, O);
     return false;
   }
 
   bool PrintAsmMemoryOperand(const MachineInstr *MI, unsigned OpNo,
                              const char *ExtraCode, raw_ostream &O) override {
-    if (ExtraCode && ExtraCode[0])
+    if (ExtraCode && ExtraCode[0]) {
+      if (ExtraCode[1] == '\0') {
+        if (ExtraCode[0] == 'O') {
+          if (isVolatileInlineAsmMem(MI, OpNo))
+            O << ".acq";
+          return false;
+        }
+        if (ExtraCode[0] == 'Q') {
+          if (isVolatileInlineAsmMem(MI, OpNo))
+            O << ".rel";
+          return false;
+        }
+      }
       return true;
+    }
     O << '[';
     printOperand(MI, OpNo, O);
     O << ']';

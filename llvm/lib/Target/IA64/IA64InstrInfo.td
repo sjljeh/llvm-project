@@ -1867,6 +1867,8 @@ def SDT_IA64CallSeqStart : SDCallSeqStart<[SDTCisVT<0, i64>, SDTCisVT<1, i64>]>;
 def SDT_IA64CallSeqEnd   : SDCallSeqEnd<[SDTCisVT<0, i64>, SDTCisVT<1, i64>]>;
 def SDT_IA64LoadSym      : SDTypeProfile<1, 1, [SDTCisVT<0, i64>, SDTCisVT<1, i64>]>;
 def SDT_IA64BrCond       : SDTypeProfile<0, 2, [SDTCisVT<0, i1>, SDTCisVT<1, OtherVT>]>;
+def SDT_IA64Shrp         : SDTypeProfile<1, 3, [SDTCisVT<0, i64>, SDTCisVT<1, i64>,
+                                                SDTCisVT<2, i64>, SDTCisVT<3, i64>]>;
 
 def callseq_start : SDNode<"ISD::CALLSEQ_START", SDT_IA64CallSeqStart,
                            [SDNPHasChain, SDNPOutGlue]>;
@@ -1879,12 +1881,14 @@ def IA64load_global_addr : SDNode<"IA64ISD::LOAD_GLOBAL_ADDR", SDT_IA64LoadSym>;
 def IA64load_fptr        : SDNode<"IA64ISD::LOAD_FPTR", SDT_IA64LoadSym>;
 def IA64br_cond          : SDNode<"IA64ISD::BR_COND", SDT_IA64BrCond,
                                   [SDNPHasChain]>;
+def IA64shrp             : SDNode<"IA64ISD::SHRP", SDT_IA64Shrp>;
 
 def simm8_imm    : ImmLeaf<i64, [{ return isInt<8>(Imm); }]>;
 def simm14_imm   : ImmLeaf<i64, [{ return isInt<14>(Imm); }]>;
 def simm22_imm   : ImmLeaf<i64, [{ return isInt<22>(Imm); }]>;
 def shladd_count : ImmLeaf<i64, [{ return Imm >= 1 && Imm <= 4; }]>;
 def uimm6_nz     : ImmLeaf<i64, [{ return Imm >= 1 && Imm <= 63; }]>;
+def uimm6_timm   : TImmLeaf<i64, [{ return isUInt<6>(Imm); }]>;
 
 def sub64_xform : SDNodeXForm<imm, [{
   return CurDAG->getTargetConstant(64 - N->getZExtValue(), SDLoc(N), MVT::i64);
@@ -2009,6 +2013,9 @@ let Constraints = "@earlyclobber $dst",
     Defs = [F6, F7, F12, F13, F14, F15, P6] in {
   def PSEUDO_FDIV_S  : IA64Pseudo<(outs FR:$dst), (ins FR:$lhs, FR:$rhs)>;
   def PSEUDO_FDIV_D  : IA64Pseudo<(outs FR:$dst), (ins FR:$lhs, FR:$rhs)>;
+}
+let Constraints = "@earlyclobber $dst",
+    Defs = [R14, F6, F7, F12, F13, F14, F15, P6] in {
   def PSEUDO_FSQRT_S : IA64Pseudo<(outs FR:$dst), (ins FR:$src)>;
   def PSEUDO_FSQRT_D : IA64Pseudo<(outs FR:$dst), (ins FR:$src)>;
 }
@@ -2065,9 +2072,14 @@ let hasSideEffects = 1 in {
   def PSEUDO_SP_RESTORE   : IA64Pseudo<(outs), (ins)>;
 
   let Uses = [AR36] in
-  def PSEUDO_UNAT_SAVE    : IA64Pseudo<(outs), (ins)>;
+  def PSEUDO_UNAT_SAVE       : IA64Pseudo<(outs), (ins)>;
   let Defs = [AR36] in
-  def PSEUDO_UNAT_RESTORE : IA64Pseudo<(outs), (ins)>;
+  def PSEUDO_UNAT_RESTORE    : IA64Pseudo<(outs), (ins)>;
+
+  let Uses = [AR36] in
+  def PSEUDO_PRIUNAT_SAVE    : IA64Pseudo<(outs), (ins)>;
+  let Defs = [AR36] in
+  def PSEUDO_PRIUNAT_RESTORE : IA64Pseudo<(outs), (ins)>;
 
   def PSEUDO_PR_SAVE      : IA64Pseudo<(outs), (ins)>;
   def PSEUDO_PR_RESTORE   : IA64Pseudo<(outs), (ins)>;
@@ -2161,8 +2173,10 @@ def : Pat<(srl GR:$val, uimm6_nz:$c),
           (EXTR_U GR:$val, uimm6_nz:$c, (sub64_xform uimm6_nz:$c))>;
 def : Pat<(sra GR:$val, uimm6_nz:$c),
           (EXTR GR:$val, uimm6_nz:$c, (sub64_xform uimm6_nz:$c))>;
+def : Pat<(IA64shrp GR:$r2, GR:$r3, uimm6_timm:$count6),
+          (SHRP GR:$r2, GR:$r3, uimm6_timm:$count6)>;
 
-// Sign/zero extension and population count.
+// Sign/zero extension, population count, and bit-counting.
 def : Pat<(sext_inreg GR:$r3, i8),  (SXT1 GR:$r3)>;
 def : Pat<(sext_inreg GR:$r3, i16), (SXT2 GR:$r3)>;
 def : Pat<(sext_inreg GR:$r3, i32), (SXT4 GR:$r3)>;
@@ -2172,6 +2186,17 @@ let AddedComplexity = 5 in {
   def : Pat<(and GR:$r3, 4294967295), (ZXT4 GR:$r3)>;
 }
 def : Pat<(ctpop GR:$r3), (POPCNT GR:$r3)>;
+// cttz(x) = popcnt((x - 1) & ~x): exact for all 64-bit x including x == 0 (64).
+def : Pat<(cttz GR:$r3),
+          (POPCNT (ANDCM (ADDS -1, GR:$r3), GR:$r3))>;
+def : Pat<(cttz_zero_poison GR:$r3),
+          (POPCNT (ANDCM (ADDS -1, GR:$r3), GR:$r3))>;
+// ctlz_zero_poison(x): normalize unsigned 64-bit x in sf1 (exact 64-bit
+// significand, no traps/flags), extract biased exponent (0x1003E - ctlz(x)),
+// and subtract from 0x1003E. Uses legal f64 VT over full 82-bit FR hardware.
+def : Pat<(ctlz_zero_poison GR:$x),
+          (SUB (ADDL 0x1003E, R0),
+               (GETF_EXP (f64 (FMA_S1 (f64 (SETF_SIG GR:$x)), (f64 F1), (f64 F0)))))>;
 
 // Integer loads (IA-64 ld1/ld2/ld4 zero-extend to 64 bits).
 def : Pat<(i64 (load GR:$ptr)),        (LD8 GR:$ptr)>;
@@ -2202,9 +2227,6 @@ def : Pat<(f80 (extloadf64 GR:$ptr)),       (LDFD GR:$ptr)>;
 def : Pat<(store (f32 FR:$val), GR:$ptr),   (STFS GR:$ptr, FR:$val)>;
 def : Pat<(store (f64 FR:$val), GR:$ptr),   (STFD GR:$ptr, FR:$val)>;
 def : Pat<(store (f80 FR:$val), GR:$ptr),   (STFE GR:$ptr, FR:$val)>;
-def : Pat<(truncstoref32 (f64 FR:$val), GR:$ptr), (STFS GR:$ptr, FR:$val)>;
-def : Pat<(truncstoref32 (f80 FR:$val), GR:$ptr), (STFS GR:$ptr, FR:$val)>;
-def : Pat<(truncstoref64 (f80 FR:$val), GR:$ptr), (STFD GR:$ptr, FR:$val)>;
 
 // Floating-point arithmetic (fma/fms/fnma/fmerge).
 def : Pat<(f32 (fadd (f32 FR:$a), (f32 FR:$b))), (FMA_S_S0 FR:$a, (f32 F1), FR:$b)>;

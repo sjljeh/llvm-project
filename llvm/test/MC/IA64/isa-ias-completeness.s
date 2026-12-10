@@ -1,6 +1,6 @@
 // RUN: llvm-mc -triple=ia64-unknown-linux-gnu -filetype=obj %s -o %t.o
 // RUN: llvm-objdump -d %t.o | FileCheck --check-prefix=DISASM %s
-// RUN: llvm-readobj --unwind %t.o | FileCheck --check-prefix=UNWIND %s
+// RUN: llvm-readobj -r --unwind %t.o | FileCheck --check-prefix=UNWIND %s
 // RUN: llvm-ias -N so -F COFF32_PLUS -o %t.obj %s
 // RUN: llvm-readobj --sections --unwind %t.obj | FileCheck --check-prefix=COFF %s
 
@@ -21,6 +21,8 @@
 // DISASM: br.cond.sptk.few.clr
 // DISASM: br.ia.sptk.few
 
+// UNWIND: .rela.IA_64.unwind_info
+// UNWIND: R_IA_64_LTOFF_FPTR64LSB ext_personality
 // UNWIND: P10: abi
 // UNWIND: P5: frgr_mem
 // COFF: Name: .sdata
@@ -31,6 +33,7 @@
     .align 32
     .proc test_isa_ias#
     .global test_isa_ias#
+    .personality ext_personality
 test_isa_ias:
 .Lstart:
     .prologue

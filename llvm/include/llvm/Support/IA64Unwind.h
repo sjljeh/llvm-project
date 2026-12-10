@@ -513,7 +513,8 @@ inline StringRef getDescriptorName(DescriptorKind Kind) {
   return "unknown";
 }
 
-/// Return human-readable name for P10 ABI identifier.
+/// Return human-readable name for P10 ABI identifier (SCRA Appendix B /
+/// Intel IAS / ELFOSABI constants).
 inline StringRef getABIName(uint8_t ABI) {
   switch (ABI) {
   case 0:
@@ -523,12 +524,12 @@ inline StringRef getABIName(uint8_t ABI) {
   case 2:
     return "NT";
   case 3:
-    return "Linux";
-  case 4:
+    return "VMS";
+  case 9:
     return "FreeBSD";
-  case 5:
+  case 13:
     return "OpenVMS";
-  case 6:
+  case 14:
     return "NSK";
   default:
     return "unknown";
@@ -1282,6 +1283,8 @@ parseSCRAUnwindDescriptors(ArrayRef<uint8_t> Bytes,
         IsTime = true;
         break;
       case 20:
+        // Legacy non-standard P8 r=20 fallback; standard SCRA v1 encodes
+        // psp_psprel using general descriptor X1 (0xF9, 0x61, t, pspoff).
         D.Kind = DescriptorKind::P8_PspPsprel;
         break;
       default:
@@ -1479,7 +1482,12 @@ public:
   void emitPriunatPsprel(uint64_t PspOff) { emitP8(17, PspOff); }
   void emitPriunatSprel(uint64_t SpOff) { emitP8(18, SpOff); }
   void emitPriunatWhenMem(uint64_t Time) { emitP8(19, Time); }
-  void emitPspPsprel(uint64_t PspOff) { emitP8(20, PspOff); }
+
+  /// Emit standard SCRA v1 X1 spill_psprel for psp (0xF9, r=0, ab=3, reg=1 ->
+  /// 0x61, t, pspoff) per SCRA Appendix B Table B-14.
+  void emitPspPsprel(uint64_t Time, uint64_t PspOff) {
+    emitX1(/*IsSprel=*/false, /*AB=*/3, /*Reg=*/1, Time, PspOff);
+  }
 
   void emitGrGR(uint8_t GRMask4, uint8_t GR) {
     Buffer.push_back(0xF1);

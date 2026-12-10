@@ -105,10 +105,13 @@ protected:
           reinterpret_cast<const char *>(DescBytes.data()), DescBytes.size()));
 
     if (Personality) {
+      // Per SCRA §11.4.1 / ELF64 psABI, the .IA_64.unwind_info personality
+      // word holds a GP-relative offset to the linkage-table entry containing
+      // the official function descriptor (R_IA_64_LTOFF_FPTR64LSB/MSB).
       const MCExpr *PersRef = MCSymbolRefExpr::create(Personality, Ctx);
-      const MCExpr *PersGprel =
-          MCSpecifierExpr::create(PersRef, IA64::S_GPREL, Ctx);
-      Streamer.emitValue(PersGprel, 8);
+      const MCExpr *PersLtoffFptr =
+          MCSpecifierExpr::create(PersRef, IA64::S_LTOFF_FPTR, Ctx);
+      Streamer.emitValue(PersLtoffFptr, 8);
     }
 
     if (!KeepInUnwindInfoSection && CurProc.CodeSection)
