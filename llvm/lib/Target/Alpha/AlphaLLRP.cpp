@@ -39,7 +39,6 @@
 using namespace llvm;
 
 STATISTIC(nopintro, "Number of nops inserted");
-STATISTIC(nopalign, "Number of nops inserted for alignment");
 STATISTIC(ev6ReplayPadded,
           "Number of EV6/EV7 wrong-size or LDQ_U replay hazards padded");
 STATISTIC(ev5LasPadded, "Number of EV5 load-after-store hazards padded");
@@ -178,7 +177,12 @@ static bool runAlphaLLRP(MachineFunction &F) {
     };
 
     for (MachineBasicBlock &MBB : F) {
-      if (MBB.getAlignment() >= Align(16) || MBB.pred_size() > 1) {
+      // Only carry the sliding hazard window across MBB boundaries when this
+      // block is a direct single-predecessor layout fallthrough and not
+      // 16-byte aligned.
+      bool IsDirectFallthrough =
+          MBB.pred_size() == 1 && *MBB.pred_begin() == MBB.getPrevNode();
+      if (MBB.getAlignment() >= Align(16) || !IsDirectFallthrough) {
         count = 0;
         clearWindow();
       }
@@ -214,8 +218,15 @@ static bool runAlphaLLRP(MachineFunction &F) {
         bool InsidePrologEpilog =
             IsWindows && (MI->getFlag(MachineInstr::FrameSetup) ||
                           MI->getFlag(MachineInstr::FrameDestroy));
-        if (IsEV6Replay && count % 4 == 0)
-          clearWindow(); // Cleared at EV6 4-instruction fetch boundary
+        // On EV6/EV7, paired LDQ_U load-miss/load-order hazards are scoped to
+        // a 4-instruction fetch block, whereas wrong-size store->load hazards
+        // persist across fetch boundaries while the store is in the SQ.
+        if (IsEV6Replay && count % 4 == 0) {
+          for (MachineInstr *&P : prev) {
+            if (P && P->getOpcode() == Alpha::LDQ_U)
+              P = nullptr;
+          }
+        }
         ++count;
 
         if (Opc == Alpha::BR && MBB.getNextNode() &&
@@ -233,26 +244,23 @@ static bool runAlphaLLRP(MachineFunction &F) {
           continue;
         }
 
-        // Invalidate any tracked memory op whose base register is modified.
-        for (MachineInstr *&P : prev) {
-          if (P && MI->modifiesRegister(P->getOperand(2).getReg(), TRI))
-            P = nullptr;
-        }
-
         unsigned LdW = getLoadWidth(Opc);
         unsigned StW = getStoreWidth(Opc);
 
         if (IsEV6Replay) {
           if (!InLLSC && !InsidePrologEpilog && LdW > 0 && hasRegImmBase(MI)) {
-            if (hasEV6Hazard(prev[0], MI, LdW)) {
-              prev[0] = prev[1];
-              prev[1] = prev[2];
-              prev[2] = nullptr;
+            // Check closest predecessor first (prev[2] -> 3 UNOPs, prev[1] ->
+            // 2 UNOPs, prev[0] -> 1 UNOP) so an older hazard never masks a
+            // closer one.
+            if (hasEV6Hazard(prev[2], MI, LdW)) {
+              clearWindow();
+              BuildMI(MBB, MI, dl, TII->get(Alpha::UNOP));
+              BuildMI(MBB, MI, dl, TII->get(Alpha::UNOP));
               BuildMI(MBB, MI, dl, TII->get(Alpha::UNOP));
               Changed = true;
-              nopintro += 1;
+              nopintro += 3;
               ev6ReplayPadded += 1;
-              count += 1;
+              count += 3;
             } else if (hasEV6Hazard(prev[1], MI, LdW)) {
               prev[0] = prev[2];
               prev[1] = prev[2] = nullptr;
@@ -262,29 +270,30 @@ static bool runAlphaLLRP(MachineFunction &F) {
               nopintro += 2;
               ev6ReplayPadded += 1;
               count += 2;
-            } else if (hasEV6Hazard(prev[2], MI, LdW)) {
-              clearWindow();
-              BuildMI(MBB, MI, dl, TII->get(Alpha::UNOP));
-              BuildMI(MBB, MI, dl, TII->get(Alpha::UNOP));
+            } else if (hasEV6Hazard(prev[0], MI, LdW)) {
+              prev[0] = prev[1];
+              prev[1] = prev[2];
+              prev[2] = nullptr;
               BuildMI(MBB, MI, dl, TII->get(Alpha::UNOP));
               Changed = true;
-              nopintro += 3;
+              nopintro += 1;
               ev6ReplayPadded += 1;
-              count += 3;
+              count += 1;
             }
-            prev[0] = prev[1];
-            prev[1] = prev[2];
-            prev[2] = (Opc == Alpha::LDQ_U) ? MI : nullptr;
-          } else if (!InLLSC && (StW > 0 || Opc == Alpha::LDQ_U) &&
-                     hasRegImmBase(MI)) {
-            prev[0] = prev[1];
-            prev[1] = prev[2];
-            prev[2] = MI;
-          } else {
-            prev[0] = prev[1];
-            prev[1] = prev[2];
-            prev[2] = nullptr;
           }
+          // Invalidate tracked memory ops whose base register is modified by
+          // MI AFTER checking hazards (so self-reloading loads like
+          // `stb $17, 0($16); ldq $16, 0($16)` are still detected).
+          for (MachineInstr *&P : prev) {
+            if (P && MI->modifiesRegister(P->getOperand(2).getReg(), TRI))
+              P = nullptr;
+          }
+          prev[0] = prev[1];
+          prev[1] = prev[2];
+          if (!InLLSC && (StW > 0 || Opc == Alpha::LDQ_U) && hasRegImmBase(MI))
+            prev[2] = MI;
+          else
+            prev[2] = nullptr;
         } else if (IsEV5LAS) {
           if (!InLLSC && !InsidePrologEpilog && LdW > 0 && hasRegImmBase(MI)) {
             if (hasEV5LASHazard(prev[2], MI, LdW)) {
@@ -306,18 +315,17 @@ static bool runAlphaLLRP(MachineFunction &F) {
               ev5LasPadded += 1;
               count += 1;
             }
-            prev[0] = prev[1];
-            prev[1] = prev[2];
-            prev[2] = nullptr;
-          } else if (!InLLSC && StW > 0 && hasRegImmBase(MI)) {
-            prev[0] = prev[1];
-            prev[1] = prev[2];
-            prev[2] = MI;
-          } else {
-            prev[0] = prev[1];
-            prev[1] = prev[2];
-            prev[2] = nullptr;
           }
+          for (MachineInstr *&P : prev) {
+            if (P && MI->modifiesRegister(P->getOperand(2).getReg(), TRI))
+              P = nullptr;
+          }
+          prev[0] = prev[1];
+          prev[1] = prev[2];
+          if (!InLLSC && StW > 0 && hasRegImmBase(MI))
+            prev[2] = MI;
+          else
+            prev[2] = nullptr;
         }
       }
       if (AlignAll) {

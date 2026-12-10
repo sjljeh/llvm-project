@@ -10,6 +10,8 @@
 #include "AlphaAsmPrinter.h"
 #include "AlphaTargetMachine.h"
 #include "llvm/CodeGen/AtomicExpand.h"
+#include "llvm/CodeGen/EarlyIfConversion.h"
+#include "llvm/CodeGen/MachineCombiner.h"
 #include "llvm/IR/PassInstrumentation.h"
 #include "llvm/Passes/CodeGenPassBuilder.h"
 #include "llvm/Passes/PassBuilder.h"
@@ -32,12 +34,14 @@ public:
                                    PassInstrumentationCallbacks *PIC)
       : CodeGenPassBuilder(TM, Opts, PIC) {
     Opt.EnableTailMerge = false;
+    Opt.MISchedPostRA = true;
   }
 
 protected:
   void addIRPasses(PassManagerWrapper &PMW) override;
   void addPreISel(PassManagerWrapper &PMW) override;
   Error addInstSelector(PassManagerWrapper &PMW) override;
+  void addILPOpts(PassManagerWrapper &PMW) override;
   void addPreEmitPass(PassManagerWrapper &PMW) override;
   void addPreEmitPass2(PassManagerWrapper &PMW) override;
   void addAsmPrinterBegin(PassManagerWrapper &PMW) override;
@@ -61,6 +65,11 @@ void AlphaCodeGenPassBuilder::addPreISel(PassManagerWrapper &PMW) {
 Error AlphaCodeGenPassBuilder::addInstSelector(PassManagerWrapper &PMW) {
   addMachineFunctionPass(AlphaDAGToDAGISelPass(getTM()), PMW);
   return Error::success();
+}
+
+void AlphaCodeGenPassBuilder::addILPOpts(PassManagerWrapper &PMW) {
+  addMachineFunctionPass(EarlyIfConverterPass(), PMW);
+  addMachineFunctionPass(MachineCombinerPass(), PMW);
 }
 
 void AlphaCodeGenPassBuilder::addPreEmitPass(PassManagerWrapper &PMW) {

@@ -162,6 +162,8 @@ namespace llvm {
     bool isTruncateFree(Type *FromTy, Type *ToTy) const override;
     bool isTruncateFree(EVT FromVT, EVT ToVT) const override;
     bool isZExtFree(SDValue Val, EVT VT2) const override;
+    bool shouldConvertConstantLoadToIntImm(const APInt &Imm,
+                                           Type *Ty) const override;
     bool hasAndNot(SDValue X) const override;
     bool shouldReduceLoadWidth(
         SDNode *Load, ISD::LoadExtType ExtTy, EVT NewVT,

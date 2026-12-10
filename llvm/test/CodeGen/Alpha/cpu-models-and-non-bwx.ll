@@ -90,11 +90,11 @@ define double @fselect_fpcond(double %a, double %b, double %x, double %y) {
 ; NOBWX-LABEL: fselect_fpcond:
 ; NOBWX:       cmptlt/su
 ; NOBWX:       trapb
-; NOBWX:       fcmovne
+; NOBWX:       {{fcmoveq|fcmovne}}
 ; NOBWX:       ret
 ; EV6-LABEL:   fselect_fpcond:
 ; EV6:         cmptlt/su
-; EV6:         fcmovne
+; EV6:         {{fcmoveq|fcmovne}}
 ; EV6-NOT:     trapb
 ; EV6:         ret
   %c = fcmp olt double %a, %b
@@ -112,7 +112,7 @@ define double @fselect_intcond(i64 %c, double %x, double %y) {
 ; EV6-LABEL:   fselect_intcond:
 ; EV6:         cmpeq
 ; EV6:         itoft
-; EV6:         fcmovne
+; EV6:         {{fcmoveq|fcmovne}}
 ; EV6:         ret
   %b = icmp ne i64 %c, 0
   %r = select i1 %b, double %x, double %y

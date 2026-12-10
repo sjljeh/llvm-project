@@ -1009,12 +1009,15 @@ void AlphaFrameLowering::emitEpilogue(MachineFunction &MF,
         .setMIFlag(MachineInstr::FrameDestroy);
   } else if (FP) {
     // copy the FP into the SP (discards allocas and realignment)
-    BuildMI(MBB, MBBI, dl, TII.get(Alpha::BISr), Alpha::R30).addReg(Alpha::R15)
-      .addReg(Alpha::R15);
-    //restore the FP
+    BuildMI(MBB, MBBI, dl, TII.get(Alpha::BISr), Alpha::R30)
+        .addReg(Alpha::R15)
+        .addReg(Alpha::R15)
+        .setMIFlag(MachineInstr::FrameDestroy);
+    // restore the FP
     BuildMI(MBB, MBBI, dl, TII.get(Alpha::LDQ), Alpha::R15)
         .addImm(getFPSaveOffset(MF))
-        .addReg(Alpha::R15);
+        .addReg(Alpha::R15)
+        .setMIFlag(MachineInstr::FrameDestroy);
   }
 
   if (NumBytes > Alpha::IMM_HIGH &&
@@ -1025,16 +1028,23 @@ void AlphaFrameLowering::emitEpilogue(MachineFunction &MF,
       emitNTFrameSize(MBB, MBBI, dl, NumBytes);
     BuildMI(MBB, MBBI, dl, TII.get(Alpha::ADDQr), Alpha::R30)
         .addReg(Alpha::R30)
-        .addReg(Alpha::R28);
+        .addReg(Alpha::R28)
+        .setMIFlag(MachineInstr::FrameDestroy);
   } else if (NumBytes != 0) {
     if (NumBytes <= Alpha::IMM_HIGH) {
-      BuildMI(MBB, MBBI, dl, TII.get(Alpha::LDA), Alpha::R30).addImm(NumBytes)
-        .addReg(Alpha::R30);
+      BuildMI(MBB, MBBI, dl, TII.get(Alpha::LDA), Alpha::R30)
+          .addImm(NumBytes)
+          .addReg(Alpha::R30)
+          .setMIFlag(MachineInstr::FrameDestroy);
     } else if (getUpper16(NumBytes) <= Alpha::IMM_HIGH) {
       BuildMI(MBB, MBBI, dl, TII.get(Alpha::LDAH), Alpha::R30)
-        .addImm(getUpper16(NumBytes)).addReg(Alpha::R30);
+          .addImm(getUpper16(NumBytes))
+          .addReg(Alpha::R30)
+          .setMIFlag(MachineInstr::FrameDestroy);
       BuildMI(MBB, MBBI, dl, TII.get(Alpha::LDA), Alpha::R30)
-        .addImm(getLower16(NumBytes)).addReg(Alpha::R30);
+          .addImm(getLower16(NumBytes))
+          .addReg(Alpha::R30)
+          .setMIFlag(MachineInstr::FrameDestroy);
     } else {
       report_fatal_error("Too big a stack frame at " + Twine(NumBytes));
     }
