@@ -2895,10 +2895,24 @@ lowerFRAMEADDR(SDValue Op, SelectionDAG &DAG) const {
     return SDValue();
   }
 
-  MachineFrameInfo &MFI = DAG.getMachineFunction().getFrameInfo();
+  MachineFunction &MF = DAG.getMachineFunction();
+  MachineFrameInfo &MFI = MF.getFrameInfo();
   MFI.setFrameAddressIsTaken(true);
   EVT VT = Op.getValueType();
   SDLoc DL(Op);
+  if (Subtarget.getTargetTriple().isOSWindows()) {
+    // On Windows NT MIPS, llvm.frameaddress(0) (used by _setjmp/_setjmpex)
+    // must return the NT establisher frame (incoming $sp in single-step frames,
+    // or incoming $sp - WinSaveArea in two-step frames) rather than $fp at the
+    // bottom of the frame.
+    auto *MipsFI = MF.getInfo<MipsFunctionInfo>();
+    int FI = MipsFI->getWinEHFrameAddrFI();
+    if (FI == INT_MAX) {
+      FI = MFI.CreateFixedObject(ABI.ArePtrs64bit() ? 8 : 4, 0, false);
+      MipsFI->setWinEHFrameAddrFI(FI);
+    }
+    return DAG.getFrameIndex(FI, VT);
+  }
   SDValue FrameAddr = DAG.getCopyFromReg(
       DAG.getEntryNode(), DL, ABI.IsN64() ? Mips::FP_64 : Mips::FP, VT);
   return FrameAddr;

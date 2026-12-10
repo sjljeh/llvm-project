@@ -777,6 +777,17 @@ static bool searchRange(MachineBasicBlock &MBB, IterTy Begin, IterTy End,
     }
 
     const MipsSubtarget &STI = MBB.getParent()->getSubtarget<MipsSubtarget>();
+    // On Windows MIPS, do not pull prologue/epilogue (FrameSetup/FrameDestroy)
+    // instructions into unrelated branch delay slots, which can break NTUW
+    // unwind tracking (including split MIPS I lwc1/swc1 FPR pairs) or legacy
+    // NT reverse-execution unwind. Return $sp-release is handled explicitly
+    // before searchRange.
+    if (STI.getTargetTriple().isOSWindows() &&
+        (CurrI->getFlag(MachineInstr::FrameSetup) ||
+         CurrI->getFlag(MachineInstr::FrameDestroy))) {
+      RegDU.update(*CurrI, 0, CurrI->getNumOperands());
+      continue;
+    }
     if (delayHasHazard(STI, *CurrI, BranchInfo, RegDU, IM))
       continue;
 

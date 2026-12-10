@@ -11300,6 +11300,17 @@ SDValue RISCVTargetLowering::lowerFRAMEADDR(SDValue Op,
   SDLoc DL(Op);
   SDValue FrameAddr = DAG.getCopyFromReg(DAG.getEntryNode(), DL, FrameReg, VT);
   unsigned Depth = Op.getConstantOperandVal(0);
+  if (Depth == 0 && Subtarget.getTargetTriple().isOSWindows()) {
+    // In Windows variadic functions, s0 is set to incoming_sp - VarArgsSaveSize
+    // (RVUW UOP_SetCFA(s0, VarArgsSaveSize)), so add VarArgsSaveSize back to
+    // return the establisher CFA (sp_on_entry) expected by _setjmp/_setjmpex.
+    if (unsigned VarArgsSaveSize =
+            MF.getInfo<RISCVMachineFunctionInfo>()->getVarArgsSaveSize())
+      FrameAddr = DAG.getNode(
+          ISD::ADD, DL, VT, FrameAddr,
+          DAG.getConstant(VarArgsSaveSize, DL, VT));
+    return FrameAddr;
+  }
   while (Depth--) {
     int Offset = -(XLenInBytes * 2);
     SDValue Ptr = DAG.getNode(

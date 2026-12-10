@@ -105,6 +105,11 @@ public:
   int getWinEHLocalAddressFI(MachineFunction &MF);
   int getWinEHLocalAddressFI() const { return WinEHLocalAddressFI; }
 
+  /// A fixed object at the Windows NT establisher frame (incoming $sp less any
+  /// first allocation step), returned by llvm.frameaddress(0) for _setjmp.
+  int getWinEHFrameAddrFI() const { return WinEHFrameAddrFI; }
+  void setWinEHFrameAddrFI(int FI) { WinEHFrameAddrFI = FI; }
+
   int getMoveF64ViaSpillFI(MachineFunction &MF, const TargetRegisterClass *RC);
 
   std::map<const char *, const Mips16HardFloatInfo::FuncSignature *>
@@ -153,6 +158,7 @@ private:
 
   uint64_t WinSaveAreaSize = 0;
   int WinEHLocalAddressFI = INT_MAX;
+  int WinEHFrameAddrFI = INT_MAX;
 
   /// FrameIndex for expanding BuildPairF64 nodes to spill and reload when the
   /// O32 FPXX ABI is enabled. -1 is used to denote invalid index.
