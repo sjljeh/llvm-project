@@ -333,6 +333,17 @@ static std::string formatRegisterId(RegisterId Id, CPUType Cpu) {
     default:
       break;
     }
+  } else if (Cpu == CPUType::Ia64 || Cpu == CPUType::Ia64_2) {
+    switch (Id) {
+#define CV_REGISTERS_IA64
+#define CV_REGISTER(name, val) RETURN_CASE(RegisterId, name, #name)
+#include "llvm/DebugInfo/CodeView/CodeViewRegisters.def"
+#undef CV_REGISTER
+#undef CV_REGISTERS_IA64
+
+    default:
+      break;
+    }
   } else {
     switch (Id) {
 #define CV_REGISTERS_X86

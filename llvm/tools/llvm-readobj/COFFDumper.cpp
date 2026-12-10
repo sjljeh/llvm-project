@@ -87,7 +87,10 @@ public:
   friend class COFFObjectDumpDelegate;
   COFFDumper(const llvm::object::COFFObjectFile *Obj, ScopedPrinter &Writer)
       : ObjDumper(Writer, Obj->getFileName()), Obj(Obj), Writer(Writer),
-        Types(100) {}
+        Types(100) {
+    if (Obj->getMachine() == COFF::IMAGE_FILE_MACHINE_IA64)
+      CompilationCPUType = CPUType::Ia64_2;
+  }
 
   void printFileHeaders() override;
   void printSectionHeaders() override;
@@ -1552,7 +1555,11 @@ void COFFDumper::printCodeViewSymbolSection(StringRef SectionName,
       printFileNameForOffset("Filename", Entry.NameIndex);
       uint32_t ColumnIndex = 0;
       for (const auto &Line : Entry.LineNumbers) {
-        if (Line.Offset >= LineInfo.header()->CodeSize) {
+        // MSVC for IA-64 can emit section-relative line entries for sibling
+        // funclets in the same .text$x section inside a funclet's line table
+        // subsection whose header CodeSize only covers the first funclet.
+        if (Line.Offset >= LineInfo.header()->CodeSize &&
+            Obj->getMachine() != COFF::IMAGE_FILE_MACHINE_IA64) {
           reportError(errorCodeToError(object_error::parse_failed),
                       Obj->getFileName());
           return;

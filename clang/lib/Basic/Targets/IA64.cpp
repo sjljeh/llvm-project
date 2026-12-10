@@ -252,9 +252,10 @@ bool IA64TargetInfo::handleTargetFeatures(std::vector<std::string> &Features,
       HasReserveF32F127 = false;
   }
 
-  // Keep inline atomic width aligned with IA64ISelLowering's
-  // setMaxAtomicSizeInBitsSupported(64) until 128-bit cmp8xchg16 lowering is
-  // wired in the backend.
+  // Keep inline atomic width at 64 bits to match IA64ISelLowering's
+  // setMaxAtomicSizeInBitsSupported(64). Note also that IA-64's cmp8xchg16
+  // instruction compares only 8 bytes (against ar.ccv) while exchanging 16
+  // bytes, so it cannot implement a general 128-bit compare-and-swap.
   MaxAtomicInlineWidth = 64;
   return true;
 }
