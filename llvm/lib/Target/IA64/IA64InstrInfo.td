@@ -195,19 +195,24 @@ def PCMP4_GT  : FmtA9<1, 0, 0x9, 0b01, "pcmp4.gt $r1 = $r2, $r3">;
 //===----------------------------------------------------------------------===//
 
 // Integer Loads (Formats M1, M2, M3) with cache hints none / .nt1 / .nta.
-multiclass IA64IntLoadHint<bits<6> x6, string mnem, bit isChk = 0> {
+multiclass IA64IntLoadHint<bits<6> x6, string mnem, bit isChk = 0,
+                           SchedWrite loadWrite = WriteLoad> {
   let IsCheckLoad = isChk in {
-    def ""       : FmtM1<x6, 0b00, mnem # " $r1 = [$r3]">;
-    def _NT1     : FmtM1<x6, 0b01, mnem # ".nt1 $r1 = [$r3]">;
-    def _NTA     : FmtM1<x6, 0b11, mnem # ".nta $r1 = [$r3]">;
+    let SchedRW = [loadWrite] in {
+      def ""       : FmtM1<x6, 0b00, mnem # " $r1 = [$r3]">;
+      def _NT1     : FmtM1<x6, 0b01, mnem # ".nt1 $r1 = [$r3]">;
+      def _NTA     : FmtM1<x6, 0b11, mnem # ".nta $r1 = [$r3]">;
+    }
 
-    def _REG     : FmtM2<x6, 0b00, mnem # " $r1 = [$r3_wb], $r2">;
-    def _NT1_REG : FmtM2<x6, 0b01, mnem # ".nt1 $r1 = [$r3_wb], $r2">;
-    def _NTA_REG : FmtM2<x6, 0b11, mnem # ".nta $r1 = [$r3_wb], $r2">;
+    let SchedRW = [loadWrite, WriteAdr] in {
+      def _REG     : FmtM2<x6, 0b00, mnem # " $r1 = [$r3_wb], $r2">;
+      def _NT1_REG : FmtM2<x6, 0b01, mnem # ".nt1 $r1 = [$r3_wb], $r2">;
+      def _NTA_REG : FmtM2<x6, 0b11, mnem # ".nta $r1 = [$r3_wb], $r2">;
 
-    def _IMM     : FmtM3<x6, 0b00, mnem # " $r1 = [$r3_wb], $imm9">;
-    def _NT1_IMM : FmtM3<x6, 0b01, mnem # ".nt1 $r1 = [$r3_wb], $imm9">;
-    def _NTA_IMM : FmtM3<x6, 0b11, mnem # ".nta $r1 = [$r3_wb], $imm9">;
+      def _IMM     : FmtM3<x6, 0b00, mnem # " $r1 = [$r3_wb], $imm9">;
+      def _NT1_IMM : FmtM3<x6, 0b01, mnem # ".nt1 $r1 = [$r3_wb], $imm9">;
+      def _NTA_IMM : FmtM3<x6, 0b11, mnem # ".nta $r1 = [$r3_wb], $imm9">;
+    }
   }
 }
 
@@ -236,7 +241,7 @@ defm LD2_ACQ       : IA64IntLoadHint<0x15, "ld2.acq",       0>;
 defm LD4_ACQ       : IA64IntLoadHint<0x16, "ld4.acq",       0>;
 defm LD8_ACQ       : IA64IntLoadHint<0x17, "ld8.acq",       0>;
 let Uses = [AR36] in
-defm LD8_FILL      : IA64IntLoadHint<0x1B, "ld8.fill",      0>;
+defm LD8_FILL      : IA64IntLoadHint<0x1B, "ld8.fill",      0, WriteLoadFill>;
 defm LD1_C_CLR     : IA64IntLoadHint<0x20, "ld1.c.clr",     1>;
 defm LD2_C_CLR     : IA64IntLoadHint<0x21, "ld2.c.clr",     1>;
 defm LD4_C_CLR     : IA64IntLoadHint<0x22, "ld4.c.clr",     1>;
@@ -252,7 +257,7 @@ defm LD8_C_CLR_ACQ : IA64IntLoadHint<0x2B, "ld8.c.clr.acq", 1>;
 
 // ELF linker-relaxable GOT load `ld8.mov r1 = [r3], sym` (encodes identically
 // to ld8 M1 plus an R_IA_64_LDXMOV fixup; skipped by disassembler).
-let isAsmParserOnly = 1, mayLoad = 1 in
+let isAsmParserOnly = 1, mayLoad = 1, SchedRW = [WriteLoad] in
 def LD8_MOV : IA64PredInst<(outs GR:$r1), (ins GR:$r3, imm64:$sym),
                            "ld8.mov $r1 = [$r3], $sym", UnitM, "M"> {
   bits<7> r1;
@@ -448,7 +453,7 @@ let Predicates = [HasCmp8Xchg16] in {
     def CMP8XCHG16_REL : FmtM16<0x24, 0b00,
                                 "cmp8xchg16.rel $r1 = [$r3], $r2, ar.csd, ar.ccv">;
   }
-  let Defs = [AR25], mayLoad = 1 in {
+  let Defs = [AR25], mayLoad = 1, SchedRW = [WriteAtomic] in {
     def LD16 : IA64PredInst<(outs GR:$r1), (ins GR:$r3),
                             "ld16 $r1, ar.csd = [$r3]", UnitM, "M"> {
       bits<7> r1;
@@ -476,7 +481,7 @@ let Predicates = [HasCmp8Xchg16] in {
       let Inst{12-6}  = r1;
     }
   }
-  let Uses = [AR25], mayStore = 1 in {
+  let Uses = [AR25], mayStore = 1, SchedRW = [WriteStore] in {
     def ST16 : IA64PredInst<(outs), (ins GR:$r3, GR:$r2),
                             "st16 [$r3] = $r2, ar.csd", UnitM, "M"> {
       bits<7> r2;
@@ -587,7 +592,7 @@ def PTR_D  : FmtM45<0x0C, "ptr.d $r3, $r2">;
 def PTR_I  : FmtM45<0x0D, "ptr.i $r3, $r2">;
 
 // M-Unit Break, NOP, Hint (Formats M37, M48).
-let isTrap = 1, hasSideEffects = 1 in
+let isTrap = 1, hasSideEffects = 1, SchedRW = [WriteSys] in
 def BREAK_M : FmtM37<0x0, 0, "break.m $imm21">;
 def NOP_M   : FmtM37<0x1, 0, "nop.m $imm21">;
 let hasSideEffects = 1, mayLoad = 1, mayStore = 1 in
@@ -636,8 +641,10 @@ def MIX2_L    : FmtI_Op7_RR<0, 0b10, 1, 0b10, 0b10, "mix2.l $r1 = $r2, $r3">;
 def MIX4_R    : FmtI_Op7_RR<1, 0b10, 0, 0b10, 0b00, "mix4.r $r1 = $r2, $r3">;
 def MIX4_L    : FmtI_Op7_RR<1, 0b10, 0, 0b10, 0b10, "mix4.l $r1 = $r2, $r3">;
 
-def PMPY2_R    : FmtI_Op7_RR<0, 0b10, 1, 0b11, 0b01, "pmpy2.r $r1 = $r2, $r3">;
-def PMPY2_L    : FmtI_Op7_RR<0, 0b10, 1, 0b11, 0b11, "pmpy2.l $r1 = $r2, $r3">;
+let SchedRW = [WriteMul] in {
+  def PMPY2_R    : FmtI_Op7_RR<0, 0b10, 1, 0b11, 0b01, "pmpy2.r $r1 = $r2, $r3">;
+  def PMPY2_L    : FmtI_Op7_RR<0, 0b10, 1, 0b11, 0b11, "pmpy2.l $r1 = $r2, $r3">;
+}
 def PMPYSHR2_U : FmtI1<0b01, "pmpyshr2.u $r1 = $r2, $r3, $ct2">;
 def PMPYSHR2   : FmtI1<0b11, "pmpyshr2 $r1 = $r2, $r3, $ct2">;
 
@@ -721,13 +728,15 @@ def ZXT4   : FmtI29<0x12, "zxt4 $r1 = $r3">;
 def SXT1   : FmtI29<0x14, "sxt1 $r1 = $r3">;
 def SXT2   : FmtI29<0x15, "sxt2 $r1 = $r3">;
 def SXT4   : FmtI29<0x16, "sxt4 $r1 = $r3">;
-def CZX1_L : FmtI29<0x18, "czx1.l $r1 = $r3">;
-def CZX2_L : FmtI29<0x19, "czx2.l $r1 = $r3">;
-def CZX1_R : FmtI29<0x1C, "czx1.r $r1 = $r3">;
-def CZX2_R : FmtI29<0x1D, "czx2.r $r1 = $r3">;
+let SchedRW = [WriteShiftVar] in {
+  def CZX1_L : FmtI29<0x18, "czx1.l $r1 = $r3">;
+  def CZX2_L : FmtI29<0x19, "czx2.l $r1 = $r3">;
+  def CZX1_R : FmtI29<0x1C, "czx1.r $r1 = $r3">;
+  def CZX2_R : FmtI29<0x1D, "czx2.r $r1 = $r3">;
+}
 
 // I-Unit Break, NOP, Hint (Formats I18, I19).
-let isTrap = 1, hasSideEffects = 1 in
+let isTrap = 1, hasSideEffects = 1, SchedRW = [WriteSysI] in
 def BREAK_I : FmtI18<0x00, 0, "break.i $imm21">;
 def NOP_I   : FmtI18<0x01, 0, "nop.i $imm21">;
 def HINT_I  : FmtI18<0x01, 1, "hint.i $imm21">;
@@ -758,6 +767,7 @@ defm FNMA_D : IA64FmaSF<0xD, 0, "fnma.d">;
 defm FPNMA  : IA64FmaSF<0xD, 1, "fpnma">;
 
 // Format F2/F3: Fixed-Point Multiply-Add (xma) & FP Select (fselect).
+let SchedRW = [WriteFPMisc] in
 def FSELECT : FmtF2<0, 0b00, "fselect $f1 = $f3, $f4, $f2">;
 def XMA_L   : FmtF2<1, 0b00, "xma.l $f1 = $f3, $f4, $f2">;
 def XMA_HU  : FmtF2<1, 0b10, "xma.hu $f1 = $f3, $f4, $f2">;
@@ -863,7 +873,7 @@ def FCHKF_S2 : FmtF14<0b10, "fchkf.s2 $target25">;
 def FCHKF_S3 : FmtF14<0b11, "fchkf.s3 $target25">;
 
 // F-Unit Break, NOP, Hint (Formats F15, F16).
-let isTrap = 1, hasSideEffects = 1 in
+let isTrap = 1, hasSideEffects = 1, SchedRW = [WriteSysF] in
 def BREAK_F : FmtF15<0x00, 0, "break.f $imm21">;
 def NOP_F   : FmtF15<0x01, 0, "nop.f $imm21">;
 def HINT_F  : FmtF15<0x01, 1, "hint.f $imm21">;
@@ -1043,7 +1053,7 @@ let PlaceLast = 1 in {
 def EPC         : FmtB8<0x10, "epc">;
 
 // B-Unit Break, NOP, Hint (Format B9).
-let isTrap = 1, hasSideEffects = 1 in
+let isTrap = 1, hasSideEffects = 1, SchedRW = [WriteSysB] in
 def BREAK_B : FmtB9<0b0000, 0x00, "break.b $imm21">;
 def NOP_B   : FmtB9<0b0010, 0x00, "nop.b $imm21">;
 def HINT_B  : FmtB9<0b0010, 0x01, "hint.b $imm21">;
@@ -1052,7 +1062,7 @@ def HINT_B  : FmtB9<0b0010, 0x01, "hint.b $imm21">;
 // X-Unit Instructions (DecoderNamespace = "X", IsMLX = 1)
 //===----------------------------------------------------------------------===//
 
-let isTrap = 1, hasSideEffects = 1 in
+let isTrap = 1, hasSideEffects = 1, SchedRW = [WriteSysI] in
 def BREAK_X : FmtX1<0x00, 0, "break.x $imm62">;
 def NOP_X   : FmtX1<0x01, 0, "nop.x $imm62">;
 def HINT_X  : FmtX1<0x01, 1, "hint.x $imm62">;
@@ -1461,7 +1471,7 @@ def PSEUDO_TAIL_CALL : IA64Pseudo<(outs), (ins brtarget25:$target)>;
 // CodeGen-only unconditional branch barriers (identical B1/B4 hardware encoding
 // with qp = p0) so MachineVerifier recognizes them as block-ending barriers.
 let isCodeGenOnly = 1, isBranch = 1, isTerminator = 1, isBarrier = 1,
-    hasSideEffects = 0 in {
+    hasSideEffects = 0, SchedRW = [WriteBr] in {
   def BR_UNCOND_SPTK_FEW
       : IA64NoPredInst<(outs), (ins brtarget25:$target25),
                        "br.cond.sptk.few $target25", UnitB, ""> {
@@ -1612,6 +1622,9 @@ let hasSideEffects = 1 in {
   def PSEUDO_UNAT_SAVE    : IA64Pseudo<(outs), (ins)>;
   let Defs = [AR36] in
   def PSEUDO_UNAT_RESTORE : IA64Pseudo<(outs), (ins)>;
+
+  def PSEUDO_PR_SAVE      : IA64Pseudo<(outs), (ins)>;
+  def PSEUDO_PR_RESTORE   : IA64Pseudo<(outs), (ins)>;
 }
 
 // Frame-index address materialization & register spill/reload pseudos

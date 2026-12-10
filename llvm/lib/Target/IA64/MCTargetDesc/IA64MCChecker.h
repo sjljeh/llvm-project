@@ -21,6 +21,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <utility>
 
 namespace llvm {
 
@@ -101,7 +102,8 @@ public:
   /// Note: Callers should invoke checkSingleInstruction() separately for
   /// hard single-instruction architectural faults.
   bool checkInstruction(const MCInst &MI, const MCInstrInfo &MCII,
-                        SmallVectorImpl<std::string> &Diags) const;
+                        SmallVectorImpl<std::string> &Diags,
+                        bool *UsedMutex = nullptr) const;
 
   /// Record \p MI's reads, writes, placement, and serialization effects into
   /// the current instruction group.
@@ -183,8 +185,16 @@ private:
   std::array<uint64_t, 64> PredMutexMask = {};
   std::array<uint64_t, 64> PredImplyMask = {};
 
-  bool isWriteMutexWith(const WriteRecord &W, uint8_t CurQP,
-                        bool CurIsUncond) const;
+  // Predicate relations established by compares in the current instruction
+  // group; deferred until resetGroup() (`;;`) so in-group compares never
+  // falsely assert mutex between prior old-value readers and new-value readers.
+  SmallVector<std::pair<uint8_t, uint8_t>, 4> PendingPredMutex;
+  SmallVector<std::pair<uint8_t, uint8_t>, 4> PendingPredImply;
+
+  void invalidateGroupWriteQPs(uint64_t PredMask);
+
+  bool isWriteMutexWith(const WriteRecord &W, uint8_t CurQP, bool CurIsUncond,
+                        bool *UsedMutex = nullptr) const;
 };
 
 } // end namespace llvm

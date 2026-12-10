@@ -144,19 +144,16 @@ BitVector IA64RegisterInfo::getReservedRegs(const MachineFunction &MF) const {
   if (TFI->hasFP(MF))
     Reserved.set(IA64::R7);
 
-  // Reserve r115..r127 (up to 5 special RSE save locals + 8 call output slots
-  // so sof <= 83 + 5 + 8 = 96 is guaranteed) and virtual OUT0..OUT7.
-  for (unsigned Reg = IA64::R115; Reg <= IA64::R127; ++Reg)
+  // Reserve r114..r127 (up to 6 special RSE save locals [ar.pfs, b0, gp, sp,
+  // ar.unat, pr] + 8 call output slots so sof <= 82 + 6 + 8 = 96 is
+  // guaranteed) and virtual OUT0..OUT7.
+  for (unsigned Reg = IA64::R114; Reg <= IA64::R127; ++Reg)
     Reserved.set(Reg);
   for (unsigned Reg = IA64::OUT0; Reg <= IA64::OUT7; ++Reg)
     Reserved.set(Reg);
 
-  // Reserve callee-saved predicates (p1..p5) and rotating predicates
-  // (p16..p63) in Phase 3; scratch predicates p6..p15 remain allocatable.
-  for (unsigned Reg = IA64::P1; Reg <= IA64::P5; ++Reg)
-    Reserved.set(Reg);
-  for (unsigned Reg = IA64::P16; Reg <= IA64::P63; ++Reg)
-    Reserved.set(Reg);
+  // Callee-saved predicates (p1..p5, p16..p63) are allocatable and bulk-saved
+  // via `mov loc_pr = pr` / `mov pr = loc_pr, 0x1003e` when modified.
 
   // Non-allocatable system, application, and control registers.
   Reserved.set(IA64::PR_REG);

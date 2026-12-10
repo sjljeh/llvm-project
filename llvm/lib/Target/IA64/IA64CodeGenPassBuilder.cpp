@@ -15,6 +15,7 @@
 #include "IA64AsmPrinter.h"
 #include "IA64TargetMachine.h"
 #include "llvm/CodeGen/AtomicExpand.h"
+#include "llvm/CodeGen/IfConversion.h"
 #include "llvm/IR/PassInstrumentation.h"
 #include "llvm/Passes/CodeGenPassBuilder.h"
 #include "llvm/Passes/PassBuilder.h"
@@ -38,8 +39,13 @@ public:
       : CodeGenPassBuilder(TM, Opts, PIC) {}
 
 protected:
+  bool isMachinePipelinerEnabled() const override {
+    return getOptLevel() >= CodeGenOptLevel::Default &&
+           isIA64PipelinerEnabled();
+  }
   void addIRPasses(PassManagerWrapper &PMW) override;
   Error addInstSelector(PassManagerWrapper &PMW) override;
+  void addPreSched2(PassManagerWrapper &PMW) override;
   void addPreEmitPass(PassManagerWrapper &PMW) override;
   void addPreEmitPass2(PassManagerWrapper &PMW) override;
   void addAsmPrinterBegin(PassManagerWrapper &PMW) override;
@@ -57,6 +63,13 @@ void IA64CodeGenPassBuilder::addIRPasses(PassManagerWrapper &PMW) {
 Error IA64CodeGenPassBuilder::addInstSelector(PassManagerWrapper &PMW) {
   addMachineFunctionPass(IA64DAGToDAGISelPass(getTM(), TM.getOptLevel()), PMW);
   return Error::success();
+}
+
+void IA64CodeGenPassBuilder::addPreSched2(PassManagerWrapper &PMW) {
+  if (getOptLevel() != CodeGenOptLevel::None && isIA64IfCvtEnabled()) {
+    addMachineFunctionPass(IA64PrepareIfCvtPass(), PMW);
+    addMachineFunctionPass(IfConverterPass(), PMW);
+  }
 }
 
 void IA64CodeGenPassBuilder::addPreEmitPass(PassManagerWrapper &PMW) {
@@ -91,6 +104,9 @@ Error IA64TargetMachine::buildCodeGenPipeline(
     raw_pwrite_stream *DwoOut, CodeGenFileType FileType,
     const CGPassBuilderOption &Opt, MCContext &Ctx,
     PassInstrumentationCallbacks *PIC) {
-  auto CGPB = IA64CodeGenPassBuilder(*this, Opt, PIC);
+  CGPassBuilderOption LocalOpt = Opt;
+  if (getOptLevel() != CodeGenOptLevel::None)
+    LocalOpt.MISchedPostRA = true;
+  auto CGPB = IA64CodeGenPassBuilder(*this, LocalOpt, PIC);
   return CGPB.buildPipeline(MPM, MAM, Out, DwoOut, FileType, Ctx);
 }

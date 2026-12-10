@@ -53,6 +53,9 @@ class IA64MachineFunctionInfo : public MachineFunctionInfo {
   /// Stacked local GR assigned to save caller's ar.unat before st8.spill.
   MCRegister SaveUnatReg;
 
+  /// Stacked local GR assigned to bulk-save caller's preserved predicates (pr).
+  MCRegister SavePrReg;
+
   /// Frame index of the start of the variadic argument homing area.
   int VarArgsFrameIndex = 0;
 
@@ -74,6 +77,9 @@ class IA64MachineFunctionInfo : public MachineFunctionInfo {
 
   /// True if callee-saved GRs (r4..r7) or varargs require saving ar.unat.
   bool NeedsUnatSave = false;
+
+  /// True if callee-saved predicates (p1..p5, p16..p63) require saving pr.
+  bool NeedsPrSave = false;
 
   /// True once IA64ExpandPseudoPass has expanded all CodeGen pseudos.
   bool ExpandedPseudos = false;
@@ -123,6 +129,9 @@ public:
   MCRegister getSaveUnatReg() const { return SaveUnatReg; }
   void setSaveUnatReg(MCRegister Reg) { SaveUnatReg = Reg; }
 
+  MCRegister getSavePrReg() const { return SavePrReg; }
+  void setSavePrReg(MCRegister Reg) { SavePrReg = Reg; }
+
   int getVarArgsFrameIndex() const { return VarArgsFrameIndex; }
   void setVarArgsFrameIndex(int FI) { VarArgsFrameIndex = FI; }
 
@@ -143,6 +152,9 @@ public:
 
   bool getNeedsUnatSave() const { return NeedsUnatSave; }
   void setNeedsUnatSave(bool V) { NeedsUnatSave = V; }
+
+  bool getNeedsPrSave() const { return NeedsPrSave; }
+  void setNeedsPrSave(bool V) { NeedsPrSave = V; }
 
   bool getExpandedPseudos() const { return ExpandedPseudos; }
   void setExpandedPseudos(bool V) { ExpandedPseudos = V; }

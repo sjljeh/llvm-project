@@ -22,6 +22,7 @@
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/MC/MCInst.h"
 #include "llvm/Support/ErrorHandling.h"
+#include <utility>
 
 #define DEBUG_TYPE "ia64-instr-info"
 
@@ -369,6 +370,236 @@ void IA64InstrInfo::loadRegFromStackSlot(MachineBasicBlock &MBB,
       .setMIFlag(Flags);
 }
 
+static bool isModSchedBranchOpcode(unsigned Opc) {
+  switch (Opc) {
+  case IA64::BR_CTOP_SPTK_FEW:
+  case IA64::BR_CTOP_SPTK_FEW_CLR:
+  case IA64::BR_CTOP_SPTK_MANY:
+  case IA64::BR_CTOP_SPTK_MANY_CLR:
+  case IA64::BR_CTOP_SPNT_FEW:
+  case IA64::BR_CTOP_SPNT_FEW_CLR:
+  case IA64::BR_CTOP_SPNT_MANY:
+  case IA64::BR_CTOP_SPNT_MANY_CLR:
+  case IA64::BR_CTOP_DPTK_FEW:
+  case IA64::BR_CTOP_DPTK_FEW_CLR:
+  case IA64::BR_CTOP_DPTK_MANY:
+  case IA64::BR_CTOP_DPTK_MANY_CLR:
+  case IA64::BR_CTOP_DPNT_FEW:
+  case IA64::BR_CTOP_DPNT_FEW_CLR:
+  case IA64::BR_CTOP_DPNT_MANY:
+  case IA64::BR_CTOP_DPNT_MANY_CLR:
+  case IA64::BR_CEXIT_SPTK_FEW:
+  case IA64::BR_CEXIT_SPTK_FEW_CLR:
+  case IA64::BR_CEXIT_SPTK_MANY:
+  case IA64::BR_CEXIT_SPTK_MANY_CLR:
+  case IA64::BR_CEXIT_SPNT_FEW:
+  case IA64::BR_CEXIT_SPNT_FEW_CLR:
+  case IA64::BR_CEXIT_SPNT_MANY:
+  case IA64::BR_CEXIT_SPNT_MANY_CLR:
+  case IA64::BR_CEXIT_DPTK_FEW:
+  case IA64::BR_CEXIT_DPTK_FEW_CLR:
+  case IA64::BR_CEXIT_DPTK_MANY:
+  case IA64::BR_CEXIT_DPTK_MANY_CLR:
+  case IA64::BR_CEXIT_DPNT_FEW:
+  case IA64::BR_CEXIT_DPNT_FEW_CLR:
+  case IA64::BR_CEXIT_DPNT_MANY:
+  case IA64::BR_CEXIT_DPNT_MANY_CLR:
+  case IA64::BR_WTOP_SPTK_FEW:
+  case IA64::BR_WTOP_SPTK_FEW_CLR:
+  case IA64::BR_WTOP_SPTK_MANY:
+  case IA64::BR_WTOP_SPTK_MANY_CLR:
+  case IA64::BR_WTOP_SPNT_FEW:
+  case IA64::BR_WTOP_SPNT_FEW_CLR:
+  case IA64::BR_WTOP_SPNT_MANY:
+  case IA64::BR_WTOP_SPNT_MANY_CLR:
+  case IA64::BR_WTOP_DPTK_FEW:
+  case IA64::BR_WTOP_DPTK_FEW_CLR:
+  case IA64::BR_WTOP_DPTK_MANY:
+  case IA64::BR_WTOP_DPTK_MANY_CLR:
+  case IA64::BR_WTOP_DPNT_FEW:
+  case IA64::BR_WTOP_DPNT_FEW_CLR:
+  case IA64::BR_WTOP_DPNT_MANY:
+  case IA64::BR_WTOP_DPNT_MANY_CLR:
+  case IA64::BR_WEXIT_SPTK_FEW:
+  case IA64::BR_WEXIT_SPTK_FEW_CLR:
+  case IA64::BR_WEXIT_SPTK_MANY:
+  case IA64::BR_WEXIT_SPTK_MANY_CLR:
+  case IA64::BR_WEXIT_SPNT_FEW:
+  case IA64::BR_WEXIT_SPNT_FEW_CLR:
+  case IA64::BR_WEXIT_SPNT_MANY:
+  case IA64::BR_WEXIT_SPNT_MANY_CLR:
+  case IA64::BR_WEXIT_DPTK_FEW:
+  case IA64::BR_WEXIT_DPTK_FEW_CLR:
+  case IA64::BR_WEXIT_DPTK_MANY:
+  case IA64::BR_WEXIT_DPTK_MANY_CLR:
+  case IA64::BR_WEXIT_DPNT_FEW:
+  case IA64::BR_WEXIT_DPNT_FEW_CLR:
+  case IA64::BR_WEXIT_DPNT_MANY:
+  case IA64::BR_WEXIT_DPNT_MANY_CLR:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static bool isDualComplementCompareOpcode(unsigned Opc) {
+  switch (Opc) {
+  case IA64::CMP_EQ:
+  case IA64::CMP_EQ_UNC:
+  case IA64::CMP_EQ_IMM:
+  case IA64::CMP_EQ_UNC_IMM:
+  case IA64::CMP_LT:
+  case IA64::CMP_LT_UNC:
+  case IA64::CMP_LT_IMM:
+  case IA64::CMP_LT_UNC_IMM:
+  case IA64::CMP_LTU:
+  case IA64::CMP_LTU_UNC:
+  case IA64::CMP_LTU_IMM:
+  case IA64::CMP_LTU_UNC_IMM:
+  case IA64::CMP4_EQ:
+  case IA64::CMP4_EQ_UNC:
+  case IA64::CMP4_EQ_IMM:
+  case IA64::CMP4_EQ_UNC_IMM:
+  case IA64::CMP4_LT:
+  case IA64::CMP4_LT_UNC:
+  case IA64::CMP4_LT_IMM:
+  case IA64::CMP4_LT_UNC_IMM:
+  case IA64::CMP4_LTU:
+  case IA64::CMP4_LTU_UNC:
+  case IA64::CMP4_LTU_IMM:
+  case IA64::CMP4_LTU_UNC_IMM:
+  case IA64::FCMP_EQ_S0:
+  case IA64::FCMP_EQ_S1:
+  case IA64::FCMP_EQ_S2:
+  case IA64::FCMP_EQ_S3:
+  case IA64::FCMP_EQ_UNC_S0:
+  case IA64::FCMP_EQ_UNC_S1:
+  case IA64::FCMP_EQ_UNC_S2:
+  case IA64::FCMP_EQ_UNC_S3:
+  case IA64::FCMP_LT_S0:
+  case IA64::FCMP_LT_S1:
+  case IA64::FCMP_LT_S2:
+  case IA64::FCMP_LT_S3:
+  case IA64::FCMP_LT_UNC_S0:
+  case IA64::FCMP_LT_UNC_S1:
+  case IA64::FCMP_LT_UNC_S2:
+  case IA64::FCMP_LT_UNC_S3:
+  case IA64::FCMP_LE_S0:
+  case IA64::FCMP_LE_S1:
+  case IA64::FCMP_LE_S2:
+  case IA64::FCMP_LE_S3:
+  case IA64::FCMP_LE_UNC_S0:
+  case IA64::FCMP_LE_UNC_S1:
+  case IA64::FCMP_LE_UNC_S2:
+  case IA64::FCMP_LE_UNC_S3:
+  case IA64::FCMP_UNORD_S0:
+  case IA64::FCMP_UNORD_S1:
+  case IA64::FCMP_UNORD_S2:
+  case IA64::FCMP_UNORD_S3:
+  case IA64::FCMP_UNORD_UNC_S0:
+  case IA64::FCMP_UNORD_UNC_S1:
+  case IA64::FCMP_UNORD_UNC_S2:
+  case IA64::FCMP_UNORD_UNC_S3:
+  case IA64::FCLASS_M:
+  case IA64::FCLASS_M_UNC:
+  case IA64::TBIT_Z:
+  case IA64::TBIT_Z_UNC:
+  case IA64::TNAT_Z:
+  case IA64::TNAT_Z_UNC:
+  case IA64::TF_Z:
+  case IA64::TF_Z_UNC:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static bool isNopOpcode(unsigned Opc) {
+  switch (Opc) {
+  case IA64::NOP_M:
+  case IA64::NOP_I:
+  case IA64::NOP_F:
+  case IA64::NOP_B:
+  case IA64::NOP_X:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static bool instrKillsPhysReg(const MachineInstr &MI, MCRegister Reg) {
+  for (const MachineOperand &MO : MI.operands()) {
+    if (MO.isReg() && MO.isUse() && MO.isKill() && MO.getReg() == Reg)
+      return true;
+  }
+  return false;
+}
+
+static unsigned countNonDebugNonBranchInsts(const MachineBasicBlock &MBB) {
+  unsigned Count = 0;
+  for (const MachineInstr &MI : MBB) {
+    if (!MI.isDebugInstr() && !MI.isMetaInstruction() && !MI.isBranch())
+      ++Count;
+  }
+  return Count;
+}
+
+bool IA64InstrInfo::isDualComplementCompare(const MachineInstr &MI) {
+  if (!isDualComplementCompareOpcode(MI.getOpcode()))
+    return false;
+  if (MI.getDesc().getNumDefs() < 2 || MI.getNumOperands() < 2)
+    return false;
+  // Require unconditional execution (qp == p0): a predicated .unc compare
+  // writes (0, 0) when qp == 0, so its outputs are mutex but not logical
+  // complements.
+  int PIdx = MI.findFirstPredOperandIdx();
+  if (PIdx == -1 || !MI.getOperand(PIdx).isReg() ||
+      MI.getOperand(PIdx).getReg() != IA64::P0)
+    return false;
+  const MachineOperand &Op0 = MI.getOperand(0);
+  const MachineOperand &Op1 = MI.getOperand(1);
+  return Op0.isReg() && Op0.isDef() && Op1.isReg() && Op1.isDef();
+}
+
+bool IA64InstrInfo::instrClobbersPredReg(const MachineInstr &MI,
+                                         MCRegister PReg,
+                                         const TargetRegisterInfo *TRI) {
+  if (PReg < IA64::P1 || PReg > IA64::P63)
+    return false;
+  if (MI.isInlineAsm())
+    return true;
+
+  unsigned Opc = MI.getOpcode();
+  if (Opc == IA64::MOV_TO_PR) {
+    if (MI.getNumOperands() < 2 || !MI.getOperand(1).isImm())
+      return true;
+    uint64_t Mask = static_cast<uint64_t>(MI.getOperand(1).getImm()) & 0x1FFFFULL;
+    unsigned Idx = PReg - IA64::P0;
+    return (Idx <= 15) ? ((Mask & (1ULL << Idx)) != 0)
+                       : ((Mask & (1ULL << 16)) != 0);
+  }
+  if (Opc == IA64::MOV_TO_PR_ROT || isModSchedBranchOpcode(Opc) ||
+      Opc == IA64::CLRRRB || Opc == IA64::CLRRRB_PR)
+    return PReg >= IA64::P16 && PReg <= IA64::P63;
+  if (Opc == IA64::RFI)
+    return true;
+  if (Opc == IA64::PSEUDO_PR_RESTORE)
+    return (PReg >= IA64::P1 && PReg <= IA64::P5) ||
+           (PReg >= IA64::P16 && PReg <= IA64::P63);
+  if (Opc == IA64::PSEUDO_SETREG && MI.getNumOperands() >= 1 &&
+      MI.getOperand(0).isImm() && MI.getOperand(0).getImm() == 768)
+    return true;
+
+  for (const MachineOperand &MO : MI.operands()) {
+    if (MO.isReg() && MO.isDef() && MO.getReg().isPhysical() &&
+        TRI->regsOverlap(MO.getReg(), PReg))
+      return true;
+    if (MO.isRegMask() && MO.clobbersPhysReg(PReg))
+      return true;
+  }
+  return false;
+}
+
 static bool isDirectBrCondOpcode(unsigned Opc) {
   switch (Opc) {
   case IA64::BR_COND_SPTK_FEW:
@@ -506,7 +737,63 @@ bool IA64InstrInfo::analyzeBranch(MachineBasicBlock &MBB,
       return true; // Multiple conditional branches.
     CondBr = MI;
     TBB = Target;
+
+    // Post-RA, discover a live, unmodified complementary predicate pF from the
+    // defining unconditional dual-predicate compare in MBB so
+    // reverseBranchCondition() can invert branches and IfConverter can form
+    // zero-overhead dual-predicate diamonds.
+    // Always emit a fixed-arity 2-operand condition `{pT, pF_or_P0}` (where P0
+    // denotes no known complement) so iterative IfConverter predicate
+    // concatenation (`BBI.Predicate.append(Cond)`) is never ambiguous.
+    Register CompPredReg = IA64::P0;
+    if (PredReg.isPhysical() && MBB.getParent()->getProperties().hasNoVRegs()) {
+      MCRegister PReg = PredReg.asMCReg();
+      auto It = CondBr->getIterator();
+      while (It != MBB.begin()) {
+        --It;
+        if (It->isDebugInstr() || It->isMetaInstruction())
+          continue;
+        if (!instrClobbersPredReg(*It, PReg, &RI))
+          continue;
+        if (isDualComplementCompare(*It)) {
+          const MachineOperand &Op0 = It->getOperand(0);
+          const MachineOperand &Op1 = It->getOperand(1);
+          const MachineOperand *MainOp = nullptr;
+          const MachineOperand *CompOp = nullptr;
+          if (Op0.getReg() == PReg) {
+            MainOp = &Op0;
+            CompOp = &Op1;
+          } else if (Op1.getReg() == PReg) {
+            MainOp = &Op1;
+            CompOp = &Op0;
+          }
+          if (MainOp && !MainOp->isDead() && CompOp && !CompOp->isDead() &&
+              CompOp->getReg().isPhysical()) {
+            MCRegister CompReg = CompOp->getReg().asMCReg();
+            if (CompReg >= IA64::P1 && CompReg <= IA64::P63 &&
+                CompReg != PReg) {
+              bool CompClean = true;
+              for (auto Fwd = std::next(MachineBasicBlock::iterator(*It)),
+                        End = MBB.end();
+                   Fwd != End; ++Fwd) {
+                if (Fwd->isDebugInstr() || Fwd->isMetaInstruction())
+                  continue;
+                if (instrClobbersPredReg(*Fwd, CompReg, &RI) ||
+                    instrKillsPhysReg(*Fwd, CompReg)) {
+                  CompClean = false;
+                  break;
+                }
+              }
+              if (CompClean)
+                CompPredReg = CompReg;
+            }
+          }
+        }
+        break;
+      }
+    }
     Cond.push_back(MachineOperand::CreateReg(PredReg, /*isDef=*/false));
+    Cond.push_back(MachineOperand::CreateReg(CompPredReg, /*isDef=*/false));
   }
 
   (void)UncondBr;
@@ -520,7 +807,7 @@ unsigned IA64InstrInfo::insertBranch(MachineBasicBlock &MBB,
                                      const DebugLoc &DL,
                                      int *BytesAdded) const {
   assert(TBB && "insertBranch must not be told to insert a fallthrough");
-  assert(Cond.size() <= 1 && "IA-64 branch conditions have at most 1 operand");
+  assert(Cond.size() <= 2 && "IA-64 branch conditions have at most 2 operands");
 
   const IA64MachineFunctionInfo *IA64MFI =
       MBB.getParent()->getInfo<IA64MachineFunctionInfo>();
@@ -583,13 +870,28 @@ unsigned IA64InstrInfo::removeBranch(MachineBasicBlock &MBB,
 
 bool IA64InstrInfo::reverseBranchCondition(
     SmallVectorImpl<MachineOperand> &Cond) const {
-  // IA-64 instructions carry a positive qualifying predicate pN without an
-  // inverted-sense bit; inverting requires the complementary predicate from
-  // the defining compare, so report non-reversible here.
+  // When analyzeBranch() attached a live complementary predicate pair
+  // {pT, pF} from an unconditional dual-predicate compare, reversing simply
+  // swaps Cond[0] and Cond[1].
+  if (Cond.size() == 2 && Cond[0].isReg() && Cond[1].isReg() &&
+      Cond[0].getReg() != IA64::P0 && Cond[1].getReg() != IA64::P0 &&
+      Cond[0].getReg() != Cond[1].getReg()) {
+    std::swap(Cond[0], Cond[1]);
+    return false;
+  }
   return true;
 }
 
 bool IA64InstrInfo::isPredicated(const MachineInstr &MI) const {
+  if (MI.isPseudo()) {
+    if (MI.getOpcode() == IA64::PSEUDO_BR_COND)
+      return MI.getNumOperands() >= 1 && MI.getOperand(0).isReg() &&
+             MI.getOperand(0).getReg() != IA64::P0;
+    return false;
+  }
+  if (MI.isBundle() || MI.isInlineAsm() || MI.isMetaInstruction() ||
+      MI.isDebugInstr())
+    return false;
   if (!IA64::isPredicated(MI.getDesc().TSFlags))
     return false;
   int PIdx = MI.findFirstPredOperandIdx();
@@ -600,27 +902,98 @@ bool IA64InstrInfo::isPredicated(const MachineInstr &MI) const {
 }
 
 bool IA64InstrInfo::isPredicable(const MachineInstr &MI) const {
-  if (MI.isPseudo() || MI.isBundle() || MI.isInlineAsm())
+  if (MI.isBundle() || MI.isInlineAsm() || MI.isMetaInstruction() ||
+      MI.isDebugInstr())
     return false;
+  // Never predicate prologue/epilogue instructions (preserves SCRA unwind).
+  if (MI.getFlag(MachineInstr::FrameSetup) ||
+      MI.getFlag(MachineInstr::FrameDestroy))
+    return false;
+
+  unsigned Opc = MI.getOpcode();
+  // Direct unconditional MBB branches are predicable into conditional branches
+  // (needed by IfConverter for triangles ending in an unconditional jump).
+  if (Opc == IA64::PSEUDO_BR || Opc == IA64::BR_UNCOND_SPTK_FEW)
+    return MI.getNumOperands() >= 1 && MI.getOperand(0).isMBB();
+
+  if (MI.isPseudo() || MI.isBranch())
+    return false;
+  if (MI.isCall() || MI.isReturn() || MI.isIndirectBranch() || MI.isCompare())
+    return false;
+  if (MI.getDesc().isTrap() || MI.hasUnmodeledSideEffects() ||
+      MI.hasOrderedMemoryRef())
+    return false;
+  if (isNopOpcode(Opc) || Opc == IA64::MOV_TO_PR ||
+      Opc == IA64::MOV_TO_PR_ROT || isModSchedBranchOpcode(Opc))
+    return false;
+
   uint64_t Flags = MI.getDesc().TSFlags;
-  // Unconditional predicate writers (.unc, frcpa, frsqrta) write their target
-  // predicates even when qp == 0, so they cannot be safely predicated.
-  if (!IA64::isPredicated(Flags) || IA64::isUncondPredWriter(Flags))
+  // Unconditional predicate writers (.unc, frcpa, frsqrta) and special group-
+  // or slot-constrained instructions cannot be safely predicated here.
+  if (!IA64::isPredicated(Flags) || IA64::isUncondPredWriter(Flags) ||
+      IA64::isPlaceFirst(Flags) || IA64::isPlaceLast(Flags) ||
+      IA64::isPlaceSlot2(Flags))
     return false;
-  return MI.findFirstPredOperandIdx() != -1;
+
+  // Reject any remaining instruction that defines a predicate register so
+  // predicate-defining instructions never introduce subtle .unc hazards.
+  for (const MachineOperand &MO : MI.operands()) {
+    if (MO.isReg() && MO.isDef() && MO.getReg().isPhysical() &&
+        IA64::PRRegClass.contains(MO.getReg()))
+      return false;
+  }
+
+  int PIdx = MI.findFirstPredOperandIdx();
+  return PIdx != -1 && MI.getOperand(PIdx).isReg();
 }
 
 bool IA64InstrInfo::PredicateInstruction(MachineInstr &MI,
                                          ArrayRef<MachineOperand> Pred) const {
-  if (Pred.size() != 1 || !Pred[0].isReg())
+  if (Pred.size() != 2 || !Pred[0].isReg())
+    return false;
+  Register PredReg = Pred[0].getReg();
+  if (!PredReg.isPhysical() || !IA64::PRRegClass.contains(PredReg) ||
+      PredReg == IA64::P0)
     return false;
   if (!isPredicable(MI) || isPredicated(MI))
     return false;
+
+  if (MI.getOpcode() == IA64::PSEUDO_BR) {
+    MachineOperand Target = MI.getOperand(0);
+    SmallVector<MachineOperand, 2> ImpOps;
+    for (unsigned I = 1, E = MI.getNumOperands(); I < E; ++I)
+      ImpOps.push_back(MI.getOperand(I));
+    for (unsigned I = MI.getNumOperands(); I > 0; --I)
+      MI.removeOperand(I - 1);
+    MI.setDesc(get(IA64::PSEUDO_BR_COND));
+    MI.addOperand(MachineOperand::CreateReg(PredReg, /*isDef=*/false));
+    MI.addOperand(Target);
+    for (const MachineOperand &Imp : ImpOps)
+      MI.addOperand(Imp);
+    return true;
+  }
+  if (MI.getOpcode() == IA64::BR_UNCOND_SPTK_FEW) {
+    MachineOperand Target = MI.getOperand(0);
+    SmallVector<MachineOperand, 2> ImpOps;
+    for (unsigned I = 1, E = MI.getNumOperands(); I < E; ++I)
+      ImpOps.push_back(MI.getOperand(I));
+    for (unsigned I = MI.getNumOperands(); I > 0; --I)
+      MI.removeOperand(I - 1);
+    MI.setDesc(get(IA64::BR_COND_SPTK_FEW));
+    MI.addOperand(Target);
+    MI.addOperand(MachineOperand::CreateReg(PredReg, /*isDef=*/false));
+    for (const MachineOperand &Imp : ImpOps)
+      MI.addOperand(Imp);
+    return true;
+  }
+
   int PIdx = MI.findFirstPredOperandIdx();
   if (PIdx == -1)
     return false;
-  MI.getOperand(PIdx).setReg(Pred[0].getReg());
-  MI.getOperand(PIdx).setIsKill(false);
+  MachineOperand &QPOp = MI.getOperand(PIdx);
+  QPOp.setReg(PredReg);
+  QPOp.setIsKill(false);
+  QPOp.setIsUndef(false);
   return true;
 }
 
@@ -628,7 +1001,10 @@ bool IA64InstrInfo::SubsumesPredicate(ArrayRef<MachineOperand> Pred1,
                                       ArrayRef<MachineOperand> Pred2) const {
   if (Pred1.empty())
     return true;
-  if (Pred1.size() == 1 && Pred2.size() == 1 && Pred1[0].isReg() &&
+  // Every single IA-64 condition has fixed arity 2 `{pActive, pComp_or_P0}`.
+  // Reject concatenated multi-condition predicates (size >= 4) so iterative
+  // if-conversion never treats `{pA, compA}` as subsuming `{pA, compA, pB, ...}`.
+  if (Pred1.size() == 2 && Pred2.size() == 2 && Pred1[0].isReg() &&
       Pred2[0].isReg()) {
     return Pred1[0].getReg() == IA64::P0 ||
            Pred1[0].getReg() == Pred2[0].getReg();
@@ -639,12 +1015,25 @@ bool IA64InstrInfo::SubsumesPredicate(ArrayRef<MachineOperand> Pred1,
 bool IA64InstrInfo::ClobbersPredicate(MachineInstr &MI,
                                       std::vector<MachineOperand> &Pred,
                                       bool SkipDead) const {
+  unsigned Opc = MI.getOpcode();
+  if (MI.isInlineAsm() || Opc == IA64::MOV_TO_PR ||
+      Opc == IA64::MOV_TO_PR_ROT || Opc == IA64::PSEUDO_PR_RESTORE ||
+      Opc == IA64::CLRRRB || Opc == IA64::CLRRRB_PR || Opc == IA64::RFI ||
+      isModSchedBranchOpcode(Opc) ||
+      (Opc == IA64::PSEUDO_SETREG && MI.getNumOperands() >= 1 &&
+       MI.getOperand(0).isImm() && MI.getOperand(0).getImm() == 768)) {
+    Pred.push_back(MachineOperand::CreateReg(IA64::PR_REG, /*isDef=*/true,
+                                             /*isImp=*/true));
+    return true;
+  }
+
   bool Found = false;
   for (const MachineOperand &MO : MI.operands()) {
     if (MO.isReg() && MO.isDef()) {
       Register Reg = MO.getReg();
-      if (Reg.isPhysical() && Reg != IA64::P0 &&
-          IA64::PRRegClass.contains(Reg)) {
+      if (Reg.isPhysical() &&
+          ((Reg != IA64::P0 && IA64::PRRegClass.contains(Reg)) ||
+           Reg == IA64::PR_REG || Reg == IA64::PR_ROT)) {
         if (SkipDead && MO.isDead())
           continue;
         Pred.push_back(MO);
@@ -663,11 +1052,18 @@ bool IA64InstrInfo::ClobbersPredicate(MachineInstr &MI,
   return Found;
 }
 
+unsigned IA64InstrInfo::getPredicationCost(const MachineInstr & /*MI*/) const {
+  // Every IA-64 instruction already carries a 6-bit qualifying predicate field
+  // with zero extra syllable or latency cost.
+  return 0;
+}
+
 bool IA64InstrInfo::isProfitableToIfCvt(MachineBasicBlock &MBB,
                                         unsigned NumCycles,
                                         unsigned ExtraPredCycles,
                                         BranchProbability Probability) const {
-  return NumCycles <= 4 && ExtraPredCycles <= 2;
+  unsigned NumInsts = countNonDebugNonBranchInsts(MBB);
+  return NumInsts <= 12 && (NumCycles + ExtraPredCycles) <= 24;
 }
 
 bool IA64InstrInfo::isProfitableToIfCvt(MachineBasicBlock &TMBB,
@@ -677,7 +1073,25 @@ bool IA64InstrInfo::isProfitableToIfCvt(MachineBasicBlock &TMBB,
                                         unsigned NumFCycles,
                                         unsigned ExtraFCycles,
                                         BranchProbability Probability) const {
-  return (NumTCycles + NumFCycles) <= 6 && (ExtraTCycles + ExtraFCycles) <= 2;
+  unsigned NumInsts =
+      countNonDebugNonBranchInsts(TMBB) + countNonDebugNonBranchInsts(FMBB);
+  return NumInsts <= 16 &&
+         (NumTCycles + NumFCycles + ExtraTCycles + ExtraFCycles) <= 32;
+}
+
+bool IA64InstrInfo::isProfitableToDupForIfCvt(
+    MachineBasicBlock &MBB, unsigned NumCycles,
+    BranchProbability Probability) const {
+  return countNonDebugNonBranchInsts(MBB) <= 4 && NumCycles <= 8;
+}
+
+std::unique_ptr<TargetInstrInfo::PipelinerLoopInfo>
+IA64InstrInfo::analyzeLoopForPipelining(MachineBasicBlock * /*LoopBB*/) const {
+  // Swing Modulo Scheduling requires a counted-loop (br.cloop / ar.lc or
+  // induction-bound) PipelinerLoopInfo that synthesizes trip-count guards and
+  // adjusts the kernel trip count. Return nullptr until counted-loop
+  // lowering is wired so -ia64-enable-pipeliner never miscompiles general loops.
+  return nullptr;
 }
 
 void IA64InstrInfo::insertNoop(MachineBasicBlock &MBB,

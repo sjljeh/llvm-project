@@ -66,13 +66,26 @@ public:
   bool hasVolatileAsmStop() const { return HasVolatileAsmStop; }
   bool reserveF32F127() const { return ReserveF32F127; }
 
+  // Microarchitecture tuning helpers (respecting both -mcpu and -mtune).
+  bool isItanium1() const { return getSchedModel().LoadLatency >= 2; }
+  bool isPoulson() const { return getSchedModel().IssueWidth >= 12; }
+
   // Triple / binary-format helpers.
   bool isTargetWindows() const { return getTargetTriple().isOSWindows(); }
   bool isTargetCOFF() const { return getTargetTriple().isOSBinFormatCOFF(); }
   bool isTargetELF() const { return getTargetTriple().isOSBinFormatELF(); }
 
   bool enableMachineScheduler() const override { return true; }
+  bool enablePostRAScheduler() const override { return true; }
+  bool enablePostRAMachineScheduler() const override { return true; }
+  bool enableMachinePipeliner() const override;
+  bool useDFAforSMS() const override { return false; }
   bool useAA() const override { return true; }
+
+  void overrideSchedPolicy(MachineSchedPolicy &Policy,
+                           const SchedRegion &Region) const override;
+  void overridePostRASchedPolicy(MachineSchedPolicy &Policy,
+                                 const SchedRegion &Region) const override;
 
   const IA64InstrInfo *getInstrInfo() const override { return &InstrInfo; }
   const IA64FrameLowering *getFrameLowering() const override {

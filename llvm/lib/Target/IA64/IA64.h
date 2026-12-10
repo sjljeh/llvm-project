@@ -61,6 +61,18 @@ enum TOF : unsigned char {
 } // end namespace IA64II
 
 //===----------------------------------------------------------------------===//
+// Target-Wide EPIC Pipeline Option Queries
+//===----------------------------------------------------------------------===//
+
+/// Returns true when IA-64 post-RA if-conversion (predication) is enabled
+/// (-ia64-enable-ifcvt, default true).
+bool isIA64IfCvtEnabled();
+
+/// Returns true when IA-64 Swing Modulo Scheduling (MachinePipeliner) is
+/// enabled (-ia64-enable-pipeliner, default false).
+bool isIA64PipelinerEnabled();
+
+//===----------------------------------------------------------------------===//
 // LLVM 24 New Pass Manager (NPM) CodeGen Passes
 //===----------------------------------------------------------------------===//
 
@@ -68,6 +80,17 @@ class IA64DAGToDAGISelPass : public SelectionDAGISelPass {
 public:
   IA64DAGToDAGISelPass(IA64TargetMachine &TM,
                        CodeGenOptLevel OptLevel = CodeGenOptLevel::Default);
+};
+
+class IA64PrepareIfCvtPass
+    : public OptionalPassInfoMixin<IA64PrepareIfCvtPass> {
+public:
+  PreservedAnalyses run(MachineFunction &MF,
+                        MachineFunctionAnalysisManager &MFAM);
+
+  MachineFunctionProperties getRequiredProperties() const {
+    return MachineFunctionProperties().setNoVRegs();
+  }
 };
 
 class IA64RSEFrameFinalizerPass
@@ -119,6 +142,7 @@ public:
 FunctionPass *
 createIA64ISelDag(IA64TargetMachine &TM,
                   CodeGenOptLevel OptLevel = CodeGenOptLevel::Default);
+FunctionPass *createIA64PrepareIfCvtPass();
 FunctionPass *createIA64RSEFrameFinalizerPass();
 FunctionPass *createIA64ExpandPseudoPass();
 FunctionPass *createIA64StopBitPass();
@@ -126,6 +150,7 @@ FunctionPass *createIA64BundlerPass();
 
 void initializeIA64AsmPrinterPass(PassRegistry &);
 void initializeIA64DAGToDAGISelLegacyPass(PassRegistry &);
+void initializeIA64PrepareIfCvtLegacyPass(PassRegistry &);
 void initializeIA64RSEFrameFinalizerLegacyPass(PassRegistry &);
 void initializeIA64ExpandPseudoLegacyPass(PassRegistry &);
 void initializeIA64StopBitLegacyPass(PassRegistry &);

@@ -23,6 +23,7 @@ add_llvm_target(IA64CodeGen
   IA64ISelLowering.cpp
   IA64InstrInfo.cpp
   IA64MCInstLower.cpp
+  IA64PrepareIfCvt.cpp
   IA64RegisterInfo.cpp
   IA64StopBitPass.cpp
   IA64Subtarget.cpp

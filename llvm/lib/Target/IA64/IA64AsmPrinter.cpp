@@ -79,8 +79,32 @@ class IA64AsmPrinter : public AsmPrinter {
   bool PendingPfsSave = false;
   bool PendingRpSave = false;
   bool PendingUnatSave = false;
+  bool PendingPrSave = false;
   bool PendingVframe = false;
   bool PendingFframe = false;
+
+  static bool isFunctionExitSubInst(const MachineInstr &MI) {
+    if (MI.isReturn())
+      return true;
+    // Sibling tail calls expand from PSEUDO_TAIL_CALL to BR_COND_SPTK_MANY
+    // targeting a GlobalAddress/ExternalSymbol rather than an MBB.
+    return MI.isBranch() && MI.getNumOperands() >= 1 &&
+           (MI.getOperand(0).isGlobal() || MI.getOperand(0).isSymbol());
+  }
+
+  static bool isBundleReturn(const MachineInstr &MI) {
+    if (isFunctionExitSubInst(MI))
+      return true;
+    if (!MI.isBundle())
+      return false;
+    const MachineBasicBlock *MBB = MI.getParent();
+    for (auto MII = std::next(MI.getIterator()), MIE = MBB->instr_end();
+         MII != MIE && MII->isInsideBundle(); ++MII) {
+      if (isFunctionExitSubInst(*MII))
+        return true;
+    }
+    return false;
+  }
 
   struct PendingCSRSpill {
     MCRegister Reg;
@@ -142,6 +166,10 @@ class IA64AsmPrinter : public AsmPrinter {
       TS.emitUnwindSave("ar.unat", IA64MFI.getSaveUnatReg());
       PendingUnatSave = false;
     }
+    if (PendingPrSave) {
+      TS.emitUnwindSave("pr", IA64MFI.getSavePrReg());
+      PendingPrSave = false;
+    }
     if (PendingVframe) {
       TS.emitUnwindVframe(IA64MFI.getSaveSpReg());
       PendingVframe = false;
@@ -172,6 +200,11 @@ class IA64AsmPrinter : public AsmPrinter {
                Sub.getOperand(0).getReg() == IA64MFI.getSaveUnatReg()) {
       TS.emitUnwindSave("ar.unat", IA64MFI.getSaveUnatReg());
       PendingUnatSave = false;
+    } else if (PendingPrSave && Opc == IA64::MOV_FROM_PR &&
+               Sub.getNumOperands() >= 1 && Sub.getOperand(0).isReg() &&
+               Sub.getOperand(0).getReg() == IA64MFI.getSavePrReg()) {
+      TS.emitUnwindSave("pr", IA64MFI.getSavePrReg());
+      PendingPrSave = false;
     } else if (PendingVframe && Opc == IA64::ADDS &&
                Sub.getNumOperands() >= 3 && Sub.getOperand(0).isReg() &&
                Sub.getOperand(0).getReg() == IA64MFI.getSaveSpReg()) {
@@ -234,6 +267,7 @@ class IA64AsmPrinter : public AsmPrinter {
         IA64MFI.getUsesAlloc() && IA64MFI.getSavePfsReg().isValid();
     PendingRpSave = IA64MFI.getSaveRpReg().isValid();
     PendingUnatSave = IA64MFI.getSaveUnatReg().isValid();
+    PendingPrSave = IA64MFI.getSavePrReg().isValid();
     PendingVframe = !IsFunclet && HasFP && IA64MFI.getSaveSpReg().isValid();
     PendingFframe = !PendingVframe && IA64MFI.getFixedFrameSize() > 0;
 
@@ -285,7 +319,7 @@ class IA64AsmPrinter : public AsmPrinter {
         if (std::next(MBBI) == EndMBB)
           break;
         for (const MachineInstr &MI : *MBBI) {
-          if (MI.isReturn()) {
+          if (isBundleReturn(MI)) {
             HasMidFuncEpilogue = true;
             break;
           }
@@ -635,7 +669,7 @@ public:
     // In functions with mid-function epilogues, split the body unwind region
     // right after a non-final return bundle and restore the saved prologue
     // state via `.copy_state 1` for subsequent basic blocks.
-    if (NeedNewBodyAfterRet && MI->isReturn()) {
+    if (NeedNewBodyAfterRet && isBundleReturn(*MI)) {
       NeedNewBodyAfterRet = false;
       const MachineBasicBlock *CurMBB = MI->getParent();
       auto NextMBBI = std::next(CurMBB->getIterator());

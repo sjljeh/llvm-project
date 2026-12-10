@@ -14,6 +14,7 @@
 #include "IA64MCChecker.h"
 #include "IA64BaseInfo.h"
 #include "IA64MCTargetDesc.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/MC/MCInst.h"
 #include "llvm/MC/MCInstrDesc.h"
 #include "llvm/MC/MCInstrInfo.h"
@@ -664,9 +665,12 @@ struct InstAccesses {
   bool ConsumesDataSrlz = false;
   bool ConsumesInstrSrlz = false;
 
-  // Normal/.unc dual-predicate compare outputs for automatic mutex inference.
+  // Normal/.unc dual-predicate compare outputs for automatic mutex inference
+  // and predicated .unc implication propagation (P == 1 => QP == 1).
   unsigned AutoMutexP1 = 0;
   unsigned AutoMutexP2 = 0;
+  unsigned AutoImplyP1 = 0;
+  unsigned AutoImplyP2 = 0;
 };
 
 void collectInstAccesses(const MCInst &MI, const MCInstrInfo &MCII,
@@ -766,6 +770,17 @@ void collectInstAccesses(const MCInst &MI, const MCInstrInfo &MCII,
     if (P1 > 0 && P2 > 0 && P1 != P2) {
       A.AutoMutexP1 = static_cast<unsigned>(P1);
       A.AutoMutexP2 = static_cast<unsigned>(P2);
+    }
+    // For predicated .unc compares (qp != p0), either target can become 1 ONLY
+    // when qp == 1, so p1 => qp and p2 => qp (provided qp itself is not
+    // overwritten by this compare).
+    if (A.IsUncond && A.QP != 0 &&
+        static_cast<unsigned>(P1 > 0 ? P1 : 0) != A.QP &&
+        static_cast<unsigned>(P2 > 0 ? P2 : 0) != A.QP) {
+      if (P1 > 0)
+        A.AutoImplyP1 = static_cast<unsigned>(P1);
+      if (P2 > 0)
+        A.AutoImplyP2 = static_cast<unsigned>(P2);
     }
   }
 
@@ -996,6 +1011,15 @@ void IA64MCChecker::resetGroup() {
     InstrSrlzPending = true;
     InstrSrlzWrittenInCurGroup = false;
   }
+
+  // Commit predicate relations produced by compares in the completed group now
+  // that their outputs are architecturally visible in the next group.
+  for (auto [P1, P2] : PendingPredMutex)
+    addPredMutex(P1, P2);
+  PendingPredMutex.clear();
+  for (auto [P1, P2] : PendingPredImply)
+    addPredImply(P1, P2);
+  PendingPredImply.clear();
 }
 
 void IA64MCChecker::resetAll() {
@@ -1032,6 +1056,8 @@ void IA64MCChecker::addPredImply(unsigned P1, unsigned P2) {
 void IA64MCChecker::clearPredRelations() {
   PredMutexMask.fill(0);
   PredImplyMask.fill(0);
+  PendingPredMutex.clear();
+  PendingPredImply.clear();
 }
 
 void IA64MCChecker::clearPredRelationsFor(unsigned P) {
@@ -1043,6 +1069,48 @@ void IA64MCChecker::clearPredRelationsFor(unsigned P) {
   for (unsigned I = 1; I < 64; ++I) {
     PredMutexMask[I] &= ClearBit;
     PredImplyMask[I] &= ClearBit;
+  }
+  auto MentionsP = [P](const std::pair<uint8_t, uint8_t> &Entry) {
+    return Entry.first == P || Entry.second == P;
+  };
+  llvm::erase_if(PendingPredMutex, MentionsP);
+  llvm::erase_if(PendingPredImply, MentionsP);
+}
+
+void IA64MCChecker::invalidateGroupWriteQPs(uint64_t PredMask) {
+  if (PredMask == 0)
+    return;
+  auto InvalidateList = [PredMask](WriteList &L) {
+    for (WriteRecord &W : L) {
+      if (W.QP != 0 && (PredMask & (1ULL << W.QP)) != 0)
+        W.QP = 0;
+    }
+  };
+  for (auto &L : GRWrites)
+    InvalidateList(L);
+  for (auto &L : FRWrites)
+    InvalidateList(L);
+  for (auto &L : PRWrites)
+    InvalidateList(L);
+  for (auto &L : BRWrites)
+    InvalidateList(L);
+  for (auto &L : ARWrites)
+    InvalidateList(L);
+  for (auto &L : CRWrites)
+    InvalidateList(L);
+  InvalidateList(PSRWrites);
+  InvalidateList(PSRUMWrites);
+  InvalidateList(CFMWrites);
+  InvalidateList(RSEWrites);
+  InvalidateList(UNATWrites);
+  for (auto &L : FPSRControlWrites)
+    InvalidateList(L);
+  for (auto &L : FPSRFlagWrites)
+    InvalidateList(L);
+  InvalidateList(GlobalPTCWrites);
+  if ((PR63BranchReaderQPMask & PredMask) != 0) {
+    PR63BranchReaderQPMask &= ~PredMask;
+    PR63BranchReaderQPMask |= 1ULL;
   }
 }
 
@@ -1072,12 +1140,18 @@ void IA64MCChecker::noteInstrSerialized() {
 }
 
 bool IA64MCChecker::isWriteMutexWith(const WriteRecord &W, uint8_t CurQP,
-                                     bool CurIsUncond) const {
+                                     bool CurIsUncond,
+                                     bool *UsedMutex) const {
   // Unconditional predicate writers (.unc, frcpa, frsqrta) write even when
   // their qualifying predicate is 0, so mutex QPs NEVER suppress conflicts!
   if (W.IsUncond || CurIsUncond)
     return false;
-  return arePredsMutex(W.QP, CurQP);
+  if (arePredsMutex(W.QP, CurQP)) {
+    if (UsedMutex)
+      *UsedMutex = true;
+    return true;
+  }
+  return false;
 }
 
 //===----------------------------------------------------------------------===//
@@ -1240,10 +1314,14 @@ bool IA64MCChecker::isFPLoadInstruction(const MCInst &MI,
 // Per-Group Dependency Violation Checking
 //===----------------------------------------------------------------------===//
 
-bool IA64MCChecker::checkInstruction(
-    const MCInst &MI, const MCInstrInfo &MCII,
-    SmallVectorImpl<std::string> &Diags) const {
+bool IA64MCChecker::checkInstruction(const MCInst &MI, const MCInstrInfo &MCII,
+                                     SmallVectorImpl<std::string> &Diags,
+                                     bool *UsedMutex) const {
   bool NeedsStop = false;
+  auto isMutex = [&](const WriteRecord &W, uint8_t CurQP,
+                     bool CurIsUncond) -> bool {
+    return isWriteMutexWith(W, CurQP, CurIsUncond, UsedMutex);
+  };
 
   InstAccesses A;
   collectInstAccesses(MI, MCII, A);
@@ -1288,7 +1366,7 @@ bool IA64MCChecker::checkInstruction(
     for (const WriteRecord &W : GRWrites[R]) {
       if (W.IsCheckLoadData)
         continue; // Check-load data forwarding (RAW: NONE)
-      if (isWriteMutexWith(W, A.QP, /*CurIsUncond=*/false))
+      if (isMutex(W, A.QP, /*CurIsUncond=*/false))
         continue;
       Diags.push_back("RAW dependency violation on r" + std::to_string(R));
       NeedsStop = true;
@@ -1298,7 +1376,7 @@ bool IA64MCChecker::checkInstruction(
   for (auto [R, IsChkData] : A.GRWrites) {
     (void)IsChkData;
     for (const WriteRecord &W : GRWrites[R]) {
-      if (isWriteMutexWith(W, A.QP, /*CurIsUncond=*/false))
+      if (isMutex(W, A.QP, /*CurIsUncond=*/false))
         continue;
       Diags.push_back("WAW dependency violation on r" + std::to_string(R));
       NeedsStop = true;
@@ -1311,7 +1389,7 @@ bool IA64MCChecker::checkInstruction(
     for (const WriteRecord &W : FRWrites[F]) {
       if (W.IsCheckLoadData)
         continue; // Check-load FP data forwarding (RAW: NONE)
-      if (isWriteMutexWith(W, A.QP, /*CurIsUncond=*/false))
+      if (isMutex(W, A.QP, /*CurIsUncond=*/false))
         continue;
       Diags.push_back("RAW dependency violation on f" + std::to_string(F));
       NeedsStop = true;
@@ -1321,7 +1399,7 @@ bool IA64MCChecker::checkInstruction(
   for (auto [F, IsChkData] : A.FRWrites) {
     (void)IsChkData;
     for (const WriteRecord &W : FRWrites[F]) {
-      if (isWriteMutexWith(W, A.QP, /*CurIsUncond=*/false))
+      if (isMutex(W, A.QP, /*CurIsUncond=*/false))
         continue;
       Diags.push_back("WAW dependency violation on f" + std::to_string(F));
       NeedsStop = true;
@@ -1337,7 +1415,7 @@ bool IA64MCChecker::checkInstruction(
       if (A.IsBranchPredReader && P == A.QP && W.IsIntPredWriter &&
           !W.IsFPPredWriter)
         continue;
-      if (isWriteMutexWith(W, A.QP, /*CurIsUncond=*/false))
+      if (isMutex(W, A.QP, /*CurIsUncond=*/false))
         continue;
       if (W.IsFPPredWriter && A.IsBranchPredReader && P == A.QP)
         Diags.push_back("RAW dependency violation on p" + std::to_string(P) +
@@ -1355,7 +1433,7 @@ bool IA64MCChecker::checkInstruction(
           (Kind == PredWriteKind::Or && W.PredKind == PredWriteKind::Or))
         continue;
       // Mutex QP suppresses WAW ONLY when neither writer is unconditional!
-      if (isWriteMutexWith(W, A.QP, A.IsUncond))
+      if (isMutex(W, A.QP, A.IsUncond))
         continue;
       Diags.push_back("WAW dependency violation on p" + std::to_string(P));
       NeedsStop = true;
@@ -1376,6 +1454,8 @@ bool IA64MCChecker::checkInstruction(
           break;
         }
       }
+      if (!Conflict && UsedMutex)
+        *UsedMutex = true;
     }
     if (Conflict) {
       Diags.push_back("WAR dependency violation on p63 before modulo-scheduled "
@@ -1390,7 +1470,7 @@ bool IA64MCChecker::checkInstruction(
       // mov bX = rY -> indirect branch is RAW: NONE!
       if (W.IsMovToBR && A.IsIndirectBranch)
         continue;
-      if (isWriteMutexWith(W, A.QP, /*CurIsUncond=*/false))
+      if (isMutex(W, A.QP, /*CurIsUncond=*/false))
         continue;
       Diags.push_back("RAW dependency violation on b" + std::to_string(B));
       NeedsStop = true;
@@ -1402,7 +1482,7 @@ bool IA64MCChecker::checkInstruction(
       // Multiple br.call/brl.call targeting same BR is WAW: NONE.
       if (W.IsCall && A.IsCall)
         continue;
-      if (isWriteMutexWith(W, A.QP, /*CurIsUncond=*/false))
+      if (isMutex(W, A.QP, /*CurIsUncond=*/false))
         continue;
       Diags.push_back("WAW dependency violation on b" + std::to_string(B));
       NeedsStop = true;
@@ -1419,7 +1499,7 @@ bool IA64MCChecker::checkInstruction(
       // mov ar.pfs = rX -> br.ret is RAW: NONE!
       if (AR == 64 && W.IsMovToPFS && A.IsRet)
         continue;
-      if (isWriteMutexWith(W, A.QP, /*CurIsUncond=*/false))
+      if (isMutex(W, A.QP, /*CurIsUncond=*/false))
         continue;
       Diags.push_back("RAW dependency violation on ar" + std::to_string(AR));
       NeedsStop = true;
@@ -1433,7 +1513,7 @@ bool IA64MCChecker::checkInstruction(
       // Multiple br.call writing ar.pfs is WAW: NONE.
       if (AR == 64 && W.IsCall && A.IsCall)
         continue;
-      if (isWriteMutexWith(W, A.QP, /*CurIsUncond=*/false))
+      if (isMutex(W, A.QP, /*CurIsUncond=*/false))
         continue;
       Diags.push_back("WAW dependency violation on ar" + std::to_string(AR));
       NeedsStop = true;
@@ -1444,7 +1524,7 @@ bool IA64MCChecker::checkInstruction(
   // AR.UNAT RAW & WAW.
   if (A.ReadsUNAT) {
     for (const WriteRecord &W : UNATWrites) {
-      if (isWriteMutexWith(W, A.QP, false))
+      if (isMutex(W, A.QP, false))
         continue;
       Diags.push_back("RAW dependency violation on ar.unat");
       NeedsStop = true;
@@ -1457,7 +1537,7 @@ bool IA64MCChecker::checkInstruction(
       // UNAT bits are WAW: NONE (SDM Vol. 3, Table 5-1).
       if (W.IsSt8Spill && A.IsSt8Spill)
         continue;
-      if (isWriteMutexWith(W, A.QP, false))
+      if (isMutex(W, A.QP, false))
         continue;
       Diags.push_back("WAW dependency violation on ar.unat");
       NeedsStop = true;
@@ -1470,7 +1550,7 @@ bool IA64MCChecker::checkInstruction(
     uint8_t Bit = static_cast<uint8_t>(1U << SF);
     if (A.ReadsFPSRCtrlMask & Bit) {
       for (const WriteRecord &W : FPSRControlWrites[SF]) {
-        if (isWriteMutexWith(W, A.QP, false))
+        if (isMutex(W, A.QP, false))
           continue;
         Diags.push_back("RAW dependency violation on ar.fpsr.sf" +
                         std::to_string(SF) + " controls");
@@ -1480,7 +1560,7 @@ bool IA64MCChecker::checkInstruction(
     }
     if (A.WritesFPSRCtrlMask & Bit) {
       for (const WriteRecord &W : FPSRControlWrites[SF]) {
-        if (isWriteMutexWith(W, A.QP, false))
+        if (isMutex(W, A.QP, false))
           continue;
         Diags.push_back("WAW dependency violation on ar.fpsr.sf" +
                         std::to_string(SF) + " controls");
@@ -1490,7 +1570,7 @@ bool IA64MCChecker::checkInstruction(
     }
     if (A.ReadsFPSRFlagsMask & Bit) {
       for (const WriteRecord &W : FPSRFlagWrites[SF]) {
-        if (isWriteMutexWith(W, A.QP, false))
+        if (isMutex(W, A.QP, false))
           continue;
         Diags.push_back("RAW dependency violation on ar.fpsr.sf" +
                         std::to_string(SF) + " flags");
@@ -1504,7 +1584,7 @@ bool IA64MCChecker::checkInstruction(
         // WAW: NONE!
         if (W.IsFPArithFlags && A.IsFPArithFlags)
           continue;
-        if (isWriteMutexWith(W, A.QP, false))
+        if (isMutex(W, A.QP, false))
           continue;
         Diags.push_back("WAW dependency violation on ar.fpsr.sf" +
                         std::to_string(SF) + " flags");
@@ -1519,7 +1599,7 @@ bool IA64MCChecker::checkInstruction(
     for (const WriteRecord &W : CFMWrites) {
       if (W.IsAlloc)
         continue;
-      if (isWriteMutexWith(W, A.QP, false))
+      if (isMutex(W, A.QP, false))
         continue;
       Diags.push_back("RAW dependency violation on CFM");
       NeedsStop = true;
@@ -1530,7 +1610,7 @@ bool IA64MCChecker::checkInstruction(
     for (const WriteRecord &W : CFMWrites) {
       if ((W.IsCall || W.IsRet) && (A.IsCall || A.IsRet))
         continue;
-      if (isWriteMutexWith(W, A.QP, false))
+      if (isMutex(W, A.QP, false))
         continue;
       Diags.push_back("WAW dependency violation on CFM");
       NeedsStop = true;
@@ -1543,7 +1623,7 @@ bool IA64MCChecker::checkInstruction(
     for (const WriteRecord &W : RSEWrites) {
       if (W.IsAlloc)
         continue;
-      if (isWriteMutexWith(W, A.QP, false))
+      if (isMutex(W, A.QP, false))
         continue;
       Diags.push_back("RAW dependency violation on RSE state");
       NeedsStop = true;
@@ -1554,7 +1634,7 @@ bool IA64MCChecker::checkInstruction(
     for (const WriteRecord &W : RSEWrites) {
       if ((W.IsCall || W.IsRet) && (A.IsCall || A.IsRet))
         continue;
-      if (isWriteMutexWith(W, A.QP, false))
+      if (isMutex(W, A.QP, false))
         continue;
       Diags.push_back("WAW dependency violation on RSE state");
       NeedsStop = true;
@@ -1565,7 +1645,7 @@ bool IA64MCChecker::checkInstruction(
   // CR RAW & WAW.
   for (unsigned CR : A.CRReads) {
     for (const WriteRecord &W : CRWrites[CR]) {
-      if (isWriteMutexWith(W, A.QP, false))
+      if (isMutex(W, A.QP, false))
         continue;
       Diags.push_back("RAW dependency violation on cr" + std::to_string(CR));
       NeedsStop = true;
@@ -1574,7 +1654,7 @@ bool IA64MCChecker::checkInstruction(
   }
   for (unsigned CR : A.CRWrites) {
     for (const WriteRecord &W : CRWrites[CR]) {
-      if (isWriteMutexWith(W, A.QP, false))
+      if (isMutex(W, A.QP, false))
         continue;
       Diags.push_back("WAW dependency violation on cr" + std::to_string(CR));
       NeedsStop = true;
@@ -1585,7 +1665,7 @@ bool IA64MCChecker::checkInstruction(
   // PSR / PSR.um RAW & WAW.
   if (A.ReadsPSR) {
     for (const WriteRecord &W : PSRWrites) {
-      if (isWriteMutexWith(W, A.QP, false))
+      if (isMutex(W, A.QP, false))
         continue;
       Diags.push_back("RAW dependency violation on psr");
       NeedsStop = true;
@@ -1594,7 +1674,7 @@ bool IA64MCChecker::checkInstruction(
   }
   if (A.WritesPSR) {
     for (const WriteRecord &W : PSRWrites) {
-      if (isWriteMutexWith(W, A.QP, false))
+      if (isMutex(W, A.QP, false))
         continue;
       Diags.push_back("WAW dependency violation on psr");
       NeedsStop = true;
@@ -1603,7 +1683,7 @@ bool IA64MCChecker::checkInstruction(
   }
   if (A.ReadsPSRUM) {
     for (const WriteRecord &W : PSRUMWrites) {
-      if (isWriteMutexWith(W, A.QP, false))
+      if (isMutex(W, A.QP, false))
         continue;
       Diags.push_back("RAW dependency violation on psr.um");
       NeedsStop = true;
@@ -1612,7 +1692,7 @@ bool IA64MCChecker::checkInstruction(
   }
   if (A.WritesPSRUM) {
     for (const WriteRecord &W : PSRUMWrites) {
-      if (isWriteMutexWith(W, A.QP, false))
+      if (isMutex(W, A.QP, false))
         continue;
       Diags.push_back("WAW dependency violation on psr.um");
       NeedsStop = true;
@@ -1623,7 +1703,7 @@ bool IA64MCChecker::checkInstruction(
   // Global TLB purge limit: at most one ptc.g / ptc.ga per group.
   if (A.IsGlobalPTC) {
     for (const WriteRecord &W : GlobalPTCWrites) {
-      if (isWriteMutexWith(W, A.QP, false))
+      if (isMutex(W, A.QP, false))
         continue;
       Diags.push_back("multiple ptc.g/ptc.ga instructions in the same "
                       "instruction group");
@@ -1678,22 +1758,54 @@ void IA64MCChecker::recordInstruction(const MCInst &MI,
     W.IsCheckLoadData = IsChkData;
     FRWrites[F].push_back(W);
   }
+  unsigned Opc = MI.getOpcode();
+  uint64_t OverwrittenPredMask = 0;
   for (auto [P, Kind] : A.PRWrites) {
-    // Any write to P invalidates prior predicate relations involving P.
-    clearPredRelationsFor(P);
+    if (P > 0 && P < 64)
+      OverwrittenPredMask |= (1ULL << P);
+  }
+  // Modulo-scheduled branches and clrrrb/clrrrb.pr rotate or reset p16..p63;
+  // rfi restores CFM/PR state across all predicates.
+  if (A.IsModSchedBr || Opc == IA64::CLRRRB || Opc == IA64::CLRRRB_PR)
+    OverwrittenPredMask |= 0xFFFFFFFFFFFF0000ULL;
+  else if (Opc == IA64::RFI)
+    OverwrittenPredMask |= 0xFFFFFFFFFFFFFFFEULL;
+
+  if (OverwrittenPredMask != 0) {
+    if (OverwrittenPredMask == 0xFFFFFFFFFFFFFFFEULL) {
+      clearPredRelations();
+    } else {
+      for (unsigned P = 1; P < 64; ++P) {
+        if (OverwrittenPredMask & (1ULL << P))
+          clearPredRelationsFor(P);
+      }
+    }
+    // Invalidate QPs on already-recorded writes in this group so prior
+    // old-value predicated writes can never match post-write predicate values.
+    if (GroupInstCount > 1)
+      invalidateGroupWriteQPs(OverwrittenPredMask);
+  }
+
+  for (auto [P, Kind] : A.PRWrites) {
     WriteRecord W = BaseW;
     W.IsUncond = A.IsUncond;
     W.PredKind = Kind;
     PRWrites[P].push_back(W);
   }
-  // Normal/.unc dual-predicate compares establish mutex between p1 and p2.
+  // Defer new mutex/imply relations until resetGroup() (`;;`) so an in-group
+  // compare cannot establish mutex between prior old-value writers and a later
+  // branch reading the new predicate in the same group.
   if (A.AutoMutexP1 != 0 && A.AutoMutexP2 != 0)
-    addPredMutex(A.AutoMutexP1, A.AutoMutexP2);
+    PendingPredMutex.emplace_back(static_cast<uint8_t>(A.AutoMutexP1),
+                                  static_cast<uint8_t>(A.AutoMutexP2));
+  if (A.AutoImplyP1 != 0)
+    PendingPredImply.emplace_back(static_cast<uint8_t>(A.AutoImplyP1), A.QP);
+  if (A.AutoImplyP2 != 0)
+    PendingPredImply.emplace_back(static_cast<uint8_t>(A.AutoImplyP2), A.QP);
 
   for (unsigned B : A.BRWrites)
     BRWrites[B].push_back(BaseW);
 
-  unsigned Opc = MI.getOpcode();
   bool IsMovToARI = (Opc == IA64::MOV_TO_AR_I || Opc == IA64::MOV_IMM_TO_AR_I);
   for (unsigned AR : A.ARWrites) {
     if (AR == 36 || AR == 40)

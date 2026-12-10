@@ -63,6 +63,7 @@ include "IA64RegisterInfo.td"
 defm : RemapAllTargetPseudoPointerOperands<GR>;
 
 include "IA64CallingConv.td"
+include "IA64Schedule.td"
 include "IA64InstrInfo.td"
 
 def IA64InstrInfo : InstrInfo;
@@ -71,16 +72,31 @@ def IA64InstrInfo : InstrInfo;
 // IA-64 Processor Definitions
 //===----------------------------------------------------------------------===//
 
-class Proc<string Name, list<SubtargetFeature> Features>
-    : Processor<Name, NoItineraries, Features>;
+class IA64Proc<string Name, SchedMachineModel Model,
+               list<SubtargetFeature> Features>
+    : ProcessorModel<Name, Model, Features>;
 
-def : Proc<"generic",   [FeatureBrLong, FeatureVolatileAsmStop]>;
-def : Proc<"itanium1",  [FeatureVolatileAsmStop]>;
-def : Proc<"itanium2",  [FeatureBrLong, FeatureVolatileAsmStop]>;
-def : Proc<"montecito", [FeatureBrLong, FeatureCmp8Xchg16, FeatureHintPause,
-                         FeatureVolatileAsmStop]>;
-def : Proc<"poulson",   [FeatureBrLong, FeatureCmp8Xchg16, FeatureHintPause,
-                         FeaturePoulson, FeatureVolatileAsmStop]>;
+def : IA64Proc<"generic",   Itanium2Model,  [FeatureBrLong, FeatureVolatileAsmStop]>;
+def : IA64Proc<"itanium",   Itanium1Model,  [FeatureVolatileAsmStop]>;
+def : IA64Proc<"itanium1",  Itanium1Model,  [FeatureVolatileAsmStop]>;
+def : IA64Proc<"merced",    Itanium1Model,  [FeatureVolatileAsmStop]>;
+def : IA64Proc<"itanium2",  Itanium2Model,  [FeatureBrLong, FeatureVolatileAsmStop]>;
+def : IA64Proc<"mckinley",  Itanium2Model,  [FeatureBrLong, FeatureVolatileAsmStop]>;
+def : IA64Proc<"madison",   Itanium2Model,  [FeatureBrLong, FeatureVolatileAsmStop]>;
+def : IA64Proc<"montecito", MontecitoModel, [FeatureBrLong, FeatureCmp8Xchg16,
+                                             FeatureHintPause, FeatureVolatileAsmStop]>;
+def : IA64Proc<"montvale",  MontecitoModel, [FeatureBrLong, FeatureCmp8Xchg16,
+                                             FeatureHintPause, FeatureVolatileAsmStop]>;
+def : IA64Proc<"itanium2-p9000", MontecitoModel, [FeatureBrLong, FeatureCmp8Xchg16,
+                                                  FeatureHintPause, FeatureVolatileAsmStop]>;
+def : IA64Proc<"tukwila",   TukwilaModel,   [FeatureBrLong, FeatureCmp8Xchg16,
+                                             FeatureHintPause, FeatureVolatileAsmStop]>;
+def : IA64Proc<"poulson",   PoulsonModel,   [FeatureBrLong, FeatureCmp8Xchg16,
+                                             FeatureHintPause, FeaturePoulson,
+                                             FeatureVolatileAsmStop]>;
+def : IA64Proc<"kittson",   PoulsonModel,   [FeatureBrLong, FeatureCmp8Xchg16,
+                                             FeatureHintPause, FeaturePoulson,
+                                             FeatureVolatileAsmStop]>;
 
 //===----------------------------------------------------------------------===//
 // Target Declaration
