@@ -101,6 +101,10 @@ MipsSETargetLowering::MipsSETargetLowering(const MipsTargetMachine &TM,
   if (Subtarget.isGP64bit())
     addRegisterClass(MVT::i64, &Mips::GPR64RegClass);
 
+  if (Subtarget.hasMips4_32() && !Subtarget.hasMips32r6() &&
+      !Subtarget.inMicroMipsMode() && !Subtarget.hasNanoMips())
+    setOperationAction(ISD::PREFETCH, MVT::Other, Legal);
+
   if (Subtarget.hasDSP() || Subtarget.hasMSA()) {
     // Expand all truncating stores and extending loads.
     for (MVT VT0 : MVT::fixedlen_vector_valuetypes()) {

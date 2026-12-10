@@ -168,8 +168,8 @@ void MIPS_MC::initLLVMToCVRegMapping(MCRegisterInfo *MRI) {
       {codeview::RegisterId::MIPS_SP, Mips::SP},
       {codeview::RegisterId::MIPS_S8, Mips::FP},
       {codeview::RegisterId::MIPS_RA, Mips::RA},
-      {codeview::RegisterId::MIPS_LO, Mips::HI0},
-      {codeview::RegisterId::MIPS_HI, Mips::LO0},
+      {codeview::RegisterId::MIPS_LO, Mips::LO0},
+      {codeview::RegisterId::MIPS_HI, Mips::HI0},
       {codeview::RegisterId::MIPS_Fir, Mips::FCR0},
       {codeview::RegisterId::MIPS_Psr, Mips::COP012}, // CP0.Status
       {codeview::RegisterId::MIPS_F0, Mips::F0},
@@ -209,13 +209,6 @@ void MIPS_MC::initLLVMToCVRegMapping(MCRegisterInfo *MRI) {
   for (const auto &I : RegMap)
     MRI->mapLLVMRegToCVReg(I.Reg, static_cast<int>(I.CVReg));
 }
-
-namespace {
-class MipsWinCOFFTargetStreamer : public MipsTargetStreamer {
-public:
-  MipsWinCOFFTargetStreamer(MCStreamer &S) : MipsTargetStreamer(S) {}
-};
-} // end namespace
 
 /// Select the Mips CPU for the given triple and cpu name.
 StringRef MIPS_MC::selectMipsCPU(const Triple &TT, StringRef CPU) {
@@ -260,7 +253,11 @@ void MIPS_MC::setDefaultRegisterSizes(MCSubtargetInfo &STI, StringRef FS) {
   bool Mips3 = STI.hasFeature(Mips::FeatureMips3);
   if (!ExplicitGP64 && Mips3 && !STI.hasFeature(Mips::FeatureGP64Bit))
     STI.ToggleFeature(Mips::FeatureGP64Bit);
-  if (!ExplicitFP64 && (Mips3 || STI.hasFeature(Mips::FeatureMips32r6)) &&
+  const Triple &TT = STI.getTargetTriple();
+  if (!ExplicitFP64 &&
+      (STI.hasFeature(Mips::FeatureMips32r6) ||
+       (Mips3 && (!TT.isMIPS32() || TT.isABIN32() ||
+                  STI.hasFeature(Mips::FeatureMips32r2)))) &&
       !STI.hasFeature(Mips::FeatureFP64Bit))
     STI.ToggleFeature(Mips::FeatureFP64Bit);
 }

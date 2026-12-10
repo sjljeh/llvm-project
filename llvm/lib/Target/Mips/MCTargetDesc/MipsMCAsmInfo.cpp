@@ -88,6 +88,9 @@ static void printImpl(const MCAsmInfo &MAI, raw_ostream &OS,
   case Mips::S_HIGHEST:
     OS << "%highest";
     break;
+  case Mips::S_LITERAL:
+    OS << "%literal";
+    break;
   case Mips::S_LO:
     OS << "%lo";
     break;
@@ -99,6 +102,12 @@ static void printImpl(const MCAsmInfo &MAI, raw_ostream &OS,
     break;
   case Mips::S_PCREL_LO16:
     OS << "%pcrel_lo";
+    break;
+  case Mips::S_SECREL_HI:
+    OS << "%secrel_hi";
+    break;
+  case Mips::S_SECREL_LO:
+    OS << "%secrel_lo";
     break;
   case Mips::S_TLSGD:
     OS << "%tlsgd";
@@ -181,7 +190,11 @@ MipsELFMCAsmInfo::MipsELFMCAsmInfo(const Triple &TheTriple,
 
 MipsCOFFMCAsmInfo::MipsCOFFMCAsmInfo(const Triple &TheTriple,
                                      const MCTargetOptions &Options)
-    : MCAsmInfoGNUCOFF(Options) {
+    : MCAsmInfoMicrosoft(Options) {
+  if (TheTriple.isWindowsGNUEnvironment()) {
+    HasCOFFAssociativeComdats = false;
+    HasCOFFComdatConstants = false;
+  }
   initializeAtSpecifiers(COFFAtSpecifiers);
   HasSingleParameterDotFile = true;
   WinEHEncodingType = TheTriple.usesNTRISCTableUnwind()
