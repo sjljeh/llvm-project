@@ -1,0 +1,87 @@
+# REQUIRES: alpha-registered-target
+# RUN: split-file %s %t
+
+# Alpha64 mode flags (-a64, -64, -m64, -target alpha64-pc-windows-msvc) + CPU
+# switches (-21264a, -ev6, -21364, -21464, -ev8) + warning/debug flags.
+# RUN: llvm-asaxp -nologo -nopp -a64 -21264a -W3 -WX -g -o %t/a64.obj %t/proc.s
+# RUN: llvm-readobj --file-headers --sections --relocations --symbols %t/a64.obj \
+# RUN:   | FileCheck %s --check-prefix=A64
+
+# RUN: llvm-asaxp -nologo -nopp -64 -ev7 -Fo%t/m64.obj %t/proc.s
+# RUN: llvm-readobj --file-headers --sections %t/m64.obj \
+# RUN:   | FileCheck %s --check-prefix=A64-HDR
+
+# RUN: llvm-asaxp -nologo -nopp -m64 -21464 -o %t/ev8.obj %t/proc.s
+# RUN: llvm-readobj --file-headers --sections %t/ev8.obj \
+# RUN:   | FileCheck %s --check-prefix=A64-HDR
+
+# RUN: llvm-asaxp -nologo -nopp -target alpha64-pc-windows-msvc -ev8 -o %t/tgt64.obj %t/proc.s
+# RUN: llvm-readobj --file-headers --sections %t/tgt64.obj \
+# RUN:   | FileCheck %s --check-prefix=A64-HDR
+
+# Alpha32 (TASO) mode with EV4/EV5/EV56 CPU switches and 20-byte .pdata.
+# RUN: llvm-asaxp -nologo -nopp -taso -21064 -W0 -Fo%t/a32.obj %t/proc.s
+# RUN: llvm-readobj --file-headers --sections --relocations --symbols %t/a32.obj \
+# RUN:   | FileCheck %s --check-prefix=A32
+
+# RUN: llvm-asaxp -nologo -nopp -a32 -21164a -o %t/ev56.obj %t/proc.s
+# RUN: llvm-readobj --file-headers --sections %t/ev56.obj \
+# RUN:   | FileCheck %s --check-prefix=A32-HDR
+
+# A64:      AddressSize: 64bit
+# A64:      Machine: IMAGE_FILE_MACHINE_ALPHA64 (0x284)
+# A64:      Name: .pdata
+# A64-NEXT: VirtualSize: 0x0
+# A64-NEXT: VirtualAddress: 0x0
+# A64-NEXT: RawDataSize: 0x28
+# A64:      Section ({{[0-9]+}}) .pdata {
+# A64-NEXT:   0x0 IMAGE_REL_ALPHA_REFQUAD my_proc
+# A64-NEXT:   0x8 IMAGE_REL_ALPHA_REFQUAD .text
+# A64-NEXT:   0x10 IMAGE_REL_ALPHA_REFQUAD my_eh
+# A64-NEXT:   0x18 IMAGE_REL_ALPHA_REFQUAD my_eh_data
+# A64-NEXT:   0x20 IMAGE_REL_ALPHA_REFQUAD .text
+# A64-NEXT: }
+# A64:      Name: my_proc
+# A64:      ComplexType: Function (0x2)
+
+# A64-HDR:  Machine: IMAGE_FILE_MACHINE_ALPHA64 (0x284)
+# A64-HDR:  Name: .pdata
+# A64-HDR:  RawDataSize: 0x28
+
+# A32:      AddressSize: 32bit
+# A32:      Machine: IMAGE_FILE_MACHINE_ALPHA (0x184)
+# A32:      Name: .pdata
+# A32-NEXT: VirtualSize: 0x0
+# A32-NEXT: VirtualAddress: 0x0
+# A32-NEXT: RawDataSize: 0x14
+# A32:      Section ({{[0-9]+}}) .pdata {
+# A32-NEXT:   0x0 IMAGE_REL_ALPHA_REFLONG my_proc
+# A32-NEXT:   0x4 IMAGE_REL_ALPHA_REFLONG .text
+# A32-NEXT:   0x8 IMAGE_REL_ALPHA_REFLONG my_eh
+# A32-NEXT:   0xC IMAGE_REL_ALPHA_REFLONG my_eh_data
+# A32-NEXT:   0x10 IMAGE_REL_ALPHA_REFLONG .text
+# A32-NEXT: }
+# A32:      Name: my_proc
+# A32:      ComplexType: Function (0x2)
+
+# A32-HDR:  Machine: IMAGE_FILE_MACHINE_ALPHA (0x184)
+# A32-HDR:  Name: .pdata
+# A32-HDR:  RawDataSize: 0x14
+
+#--- proc.s
+        .text
+        .globl my_proc
+        .ent my_proc, 0
+my_proc:
+        .frame $sp, 16, $ra
+        .mask 0x04000000, -8
+        .edata 1, my_eh, my_eh_data
+        lda $sp, -16($sp)
+        stq $ra, 8($sp)
+        .prologue 1
+        call_pal rdteb
+        addq $v0, $a0, $v0
+        ldq $ra, 8($sp)
+        lda $sp, 16($sp)
+        ret $zero, ($ra), 1
+        .end my_proc
