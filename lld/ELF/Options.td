@@ -515,6 +515,9 @@ defm undefined: Eq<"undefined", "Force undefined symbol during linking">,
 defm undefined_glob: EEq<"undefined-glob", "Force undefined symbol during linking">,
   MetaVarName<"<pattern>">;
 
+def taso: F<"taso">,
+  HelpText<"Link in 31-bit TASO address space (Alpha only)">;
+
 def unique: F<"unique">, HelpText<"Creates a separate output section for every orphan input section">;
 
 defm unresolved_symbols:

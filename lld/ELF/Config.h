@@ -324,6 +324,7 @@ struct Config {
                   uint64_t>
       callGraphProfile;
   bool cmseImplib = false;
+  bool alphaTaso = false;
   bool allowMultipleDefinition;
   bool fatLTOObjects;
   bool androidPackDynRelocs = false;

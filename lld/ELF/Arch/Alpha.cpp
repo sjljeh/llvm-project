@@ -6,6 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "InputFiles.h"
 #include "RelocScan.h"
 #include "Symbols.h"
 #include "SyntheticSections.h"
@@ -24,6 +25,7 @@ namespace {
 class Alpha final : public TargetInfo {
 public:
   explicit Alpha(Ctx &);
+  uint32_t calcEFlags() const override;
   RelExpr getRelExpr(RelType type, const Symbol &s,
                      const uint8_t *loc) const override;
   RelType getDynRel(RelType type) const override;
@@ -50,12 +52,22 @@ Alpha::Alpha(Ctx &ctx) : TargetInfo(ctx) {
   gotPltHeaderEntriesNum = 0;
   bool openbsd = ctx.arg.osabi == ELFOSABI_OPENBSD ||
                  StringRef(ctx.arg.emulation).starts_with("elf64alpha_obsd");
-  defaultImageBase = openbsd ? 0x2000000 : 0x120000000;
+  defaultImageBase = ctx.arg.alphaTaso ? 0x12000000
+                                       : (openbsd ? 0x2000000 : 0x120000000);
   defaultCommonPageSize = 0x2000;
   defaultMaxPageSize = 0x10000;
 
   // call_pal 0x80 (bugchk) is used as a four-byte trap instruction.
   trapInstr = {0x80, 0x00, 0x00, 0x00};
+}
+
+uint32_t Alpha::calcEFlags() const {
+  uint32_t flags = 0;
+  for (InputFile *f : ctx.objectFiles)
+    flags |= cast<ObjFile<ELF64LE>>(f)->getObj().getHeader().e_flags;
+  if (ctx.arg.alphaTaso)
+    flags |= EF_ALPHA_32BIT;
+  return flags;
 }
 
 // Only handles relocations used by relocateNonAlloc and preprocessRelocs.
