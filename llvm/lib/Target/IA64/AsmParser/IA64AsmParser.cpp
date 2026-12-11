@@ -4103,6 +4103,26 @@ bool IA64AsmParser::parseDirectiveReal(unsigned ElemSize, bool Unaligned) {
   return parseDirectiveEOL();
 }
 
+static bool isIA64COFFShortDataSection(StringRef SecName) {
+  auto Matches = [&](StringRef Base) {
+    return SecName == Base ||
+           (SecName.starts_with(Base) && SecName[Base.size()] == '$');
+  };
+  return Matches(".sdata") || Matches(".sbss") || Matches(".srdata");
+}
+
+static unsigned getIA64COFFXDataSectionChars(StringRef SecName) {
+  unsigned Chars =
+      COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ;
+  if (isIA64COFFShortDataSection(SecName)) {
+    Chars |= COFF::IMAGE_SCN_GPREL;
+    if (SecName == ".sdata" || SecName.starts_with(".sdata$") ||
+        SecName == ".sbss" || SecName.starts_with(".sbss$"))
+      Chars |= COFF::IMAGE_SCN_MEM_WRITE;
+  }
+  return Chars;
+}
+
 bool IA64AsmParser::parseDirectiveXReal(unsigned ElemSize, bool Unaligned) {
   StringRef SecName;
   if (getLexer().is(AsmToken::String)) {
@@ -4127,8 +4147,7 @@ bool IA64AsmParser::parseDirectiveXReal(unsigned ElemSize, bool Unaligned) {
   MCSection *Sec = nullptr;
   if (isCOFF()) {
     Sec = getContext().getCOFFSection(SecName,
-                                      COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
-                                          COFF::IMAGE_SCN_MEM_READ);
+                                      getIA64COFFXDataSectionChars(SecName));
   } else {
     Sec = getContext().getELFSection(SecName, ELF::SHT_PROGBITS,
                                      ELF::SHF_ALLOC);
@@ -4213,8 +4232,7 @@ bool IA64AsmParser::parseDirectiveXData(unsigned ElemSize, bool Unaligned,
   MCSection *Sec = nullptr;
   if (isCOFF()) {
     Sec = getContext().getCOFFSection(SecName,
-                                      COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
-                                          COFF::IMAGE_SCN_MEM_READ);
+                                      getIA64COFFXDataSectionChars(SecName));
   } else {
     Sec = getContext().getELFSection(SecName, ELF::SHT_PROGBITS,
                                      ELF::SHF_ALLOC);
@@ -4371,9 +4389,6 @@ bool IA64AsmParser::parseDirectiveSectionIAS() {
       Chars |= COFF::IMAGE_SCN_CNT_INITIALIZED_DATA;
     if (IsWrite)
       Chars |= COFF::IMAGE_SCN_MEM_WRITE;
-    if (IsShort)
-      Chars |= COFF::IMAGE_SCN_GPREL;
-
     // For IAS COFF COMDAT sections (`.section ??.pdata = "aA", "comdat",
     // .pdata` or `.section ??.fn = "axD", "comdat"`), map synthetic `??.`
     // section aliases to their base COFF section name.
@@ -4384,6 +4399,8 @@ bool IA64AsmParser::parseDirectiveSectionIAS() {
       else if (FinalSecName.starts_with("??."))
         FinalSecName = IsCode ? ".text" : ".rdata";
     }
+    if (IsShort || isIA64COFFShortDataSection(FinalSecName))
+      Chars |= COFF::IMAGE_SCN_GPREL;
 
     MCSection *Sec = getContext().getCOFFSection(FinalSecName, Chars);
     if (Chars & COFF::IMAGE_SCN_MEM_EXECUTE)

@@ -1060,6 +1060,22 @@ void WinCOFFWriter::recordRelocation(const MCFragment &F, const MCFixup &Fixup,
     }
   }
 
+  bool IsIA64PCRel = false;
+  if (Header.Machine == COFF::IMAGE_FILE_MACHINE_IA64 && !Target.getSubSym()) {
+    switch (Reloc.Data.Type) {
+    case COFF::IMAGE_REL_IA64_PCREL21B:
+    case COFF::IMAGE_REL_IA64_PCREL21M:
+    case COFF::IMAGE_REL_IA64_PCREL21F:
+    case COFF::IMAGE_REL_IA64_PCREL60X:
+    case COFF::IMAGE_REL_IA64_PCREL60B:
+    case COFF::IMAGE_REL_IA64_PCREL60F:
+    case COFF::IMAGE_REL_IA64_PCREL60I:
+    case COFF::IMAGE_REL_IA64_PCREL60M:
+      IsIA64PCRel = true;
+      break;
+    }
+  }
+
   bool NeedsSecRelSymbol = false;
   bool UseSectionSymbol = A.isTemporary() && !SymbolMap.lookup(&A);
   uint64_t SecRelSymbolOffset = 0;
@@ -1080,6 +1096,19 @@ void WinCOFFWriter::recordRelocation(const MCFragment &F, const MCFixup &Fixup,
     NeedsSecRelSymbol = true;
     SecRelSymbolOffset =
         Asm->getSymbolOffset(A) + (IsRISCVPCRelLo ? FixedValue : 0);
+  } else if (IsIA64PCRel && A.isInSection()) {
+    // On Windows IA-64 COFF, IMAGE_REL_IA64_ADDEND is not legal on PCREL21* or
+    // PCREL60* branch relocations. Materialize a COFF LABEL symbol at the
+    // target offset when folding into a section symbol or applying an offset
+    // would otherwise require a non-zero addend (e.g. a cross-section branch
+    // into a split .text$zy section).
+    uint64_t EffectiveAddend = FixedValue;
+    if (UseSectionSymbol)
+      EffectiveAddend += Asm->getSymbolOffset(A);
+    if (EffectiveAddend != 0) {
+      NeedsSecRelSymbol = true;
+      SecRelSymbolOffset = Asm->getSymbolOffset(A) + FixedValue;
+    }
   }
 
   if (NeedsSecRelSymbol) {
@@ -1186,15 +1215,26 @@ void WinCOFFWriter::recordRelocation(const MCFragment &F, const MCFixup &Fixup,
   if (Fixup.getKind() == FK_SecRel_2)
     FixedValue = 0;
 
+  if (IsIA64PCRel && FixedValue != 0) {
+    --Reloc.Symb->Relocations;
+    getContext().reportError(
+        Fixup.getLoc(),
+        "IA-64 COFF branch relocation does not support non-zero addends on "
+        "external or non-section symbols");
+    return;
+  }
+
   if (OWriter.TargetObjectWriter->recordRelocation(Fixup)) {
+    bool EmitIA64Addend = OWriter.TargetObjectWriter->needsTrailingAddend(
+        Reloc.Data.Type, FixedValue);
+    if (EmitIA64Addend && !isInt<32>(static_cast<int64_t>(FixedValue))) {
+      --Reloc.Symb->Relocations;
+      getContext().reportError(Fixup.getLoc(),
+                               "IA-64 COFF relocation addend out of range");
+      return;
+    }
     Sec->Relocations.push_back(Reloc);
-    if (OWriter.TargetObjectWriter->needsTrailingAddend(Reloc.Data.Type,
-                                                        FixedValue)) {
-      if (!isInt<32>(static_cast<int64_t>(FixedValue))) {
-        getContext().reportError(Fixup.getLoc(),
-                                 "IA-64 COFF relocation addend out of range");
-        return;
-      }
+    if (EmitIA64Addend) {
       auto RelocAddend = Reloc;
       RelocAddend.Data.Type = COFF::IMAGE_REL_IA64_ADDEND;
       RelocAddend.Data.VirtualAddress = static_cast<uint32_t>(FixedValue);
