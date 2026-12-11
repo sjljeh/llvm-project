@@ -2250,47 +2250,52 @@ let isCall = 1, hasSideEffects = 1, Uses = [R12],
 // parent-load and intermediate NaT-propagating address-op descriptors so
 // IA64RSEFrameFinalizer remapping, MachineVerifier, and PostMachineScheduler
 // automatically preserve all chained recovery operands.
-let hasSideEffects = 1, mayLoad = 1, IsPredicated = 1, isNotDuplicable = 1,
-    SchedRW = [WriteSysMSt] in {
-  def PSEUDO_CHK_S_INT : IA64Pseudo<(outs),
-                                    (ins GR:$chk_reg, GR:$addr_reg,
-                                         i64imm:$orig_opc, i64imm:$postinc_imm,
-                                         qp_op:$qp)>;
-  def PSEUDO_CHK_S_FP  : IA64Pseudo<(outs),
-                                    (ins FR:$chk_reg, GR:$addr_reg,
-                                         i64imm:$orig_opc, i64imm:$postinc_imm,
-                                         qp_op:$qp)>;
-  def PSEUDO_CHK_S_CHAIN2_INT : IA64Pseudo<(outs),
-                                           (ins GR:$chk_reg, GR:$addr_reg,
-                                                i64imm:$orig_opc,
-                                                i64imm:$postinc_imm,
-                                                GR:$p_dst, GR:$p_addr,
-                                                i64imm:$p_orig_opc,
-                                                i64imm:$mid_opc,
-                                                GR:$mid_src1, GR:$mid_src2,
-                                                i64imm:$mid_imm1,
-                                                i64imm:$mid_imm2,
-                                                qp_op:$qp)>;
-  def PSEUDO_CHK_S_CHAIN2_FP  : IA64Pseudo<(outs),
-                                           (ins FR:$chk_reg, GR:$addr_reg,
-                                                i64imm:$orig_opc,
-                                                i64imm:$postinc_imm,
-                                                GR:$p_dst, GR:$p_addr,
-                                                i64imm:$p_orig_opc,
-                                                i64imm:$mid_opc,
-                                                GR:$mid_src1, GR:$mid_src2,
-                                                i64imm:$mid_imm1,
-                                                i64imm:$mid_imm2,
-                                                qp_op:$qp)>;
+let hasSideEffects = 1, mayLoad = 1, IsPredicated = 1, isNotDuplicable = 1 in {
+  let SchedRW = [WriteALU] in {
+    def PSEUDO_CHK_S_INT : IA64Pseudo<(outs),
+                                      (ins GR:$chk_reg, GR:$addr_reg,
+                                           i64imm:$orig_opc, i64imm:$postinc_imm,
+                                           qp_op:$qp)>;
+    def PSEUDO_CHK_S_CHAIN2_INT : IA64Pseudo<(outs),
+                                             (ins GR:$chk_reg, GR:$addr_reg,
+                                                  i64imm:$orig_opc,
+                                                  i64imm:$postinc_imm,
+                                                  GR:$p_dst, GR:$p_addr,
+                                                  i64imm:$p_orig_opc,
+                                                  i64imm:$mid_opc,
+                                                  GR:$mid_src1, GR:$mid_src2,
+                                                  i64imm:$mid_imm1,
+                                                  i64imm:$mid_imm2,
+                                                  qp_op:$qp)>;
+  }
+  let SchedRW = [WriteSysMSt] in {
+    def PSEUDO_CHK_S_FP  : IA64Pseudo<(outs),
+                                      (ins FR:$chk_reg, GR:$addr_reg,
+                                           i64imm:$orig_opc, i64imm:$postinc_imm,
+                                           qp_op:$qp)>;
+    def PSEUDO_CHK_S_CHAIN2_FP  : IA64Pseudo<(outs),
+                                             (ins FR:$chk_reg, GR:$addr_reg,
+                                                  i64imm:$orig_opc,
+                                                  i64imm:$postinc_imm,
+                                                  GR:$p_dst, GR:$p_addr,
+                                                  i64imm:$p_orig_opc,
+                                                  i64imm:$mid_opc,
+                                                  GR:$mid_src1, GR:$mid_src2,
+                                                  i64imm:$mid_imm1,
+                                                  i64imm:$mid_imm2,
+                                                  qp_op:$qp)>;
+  }
   // Merged NaT-propagating multi-load check pseudo: $group_id indexes
   // IA64MachineFunctionInfo::ChkSGroups, whose steps reference operand indices
   // on this instruction (live inputs as implicit uses, scratch intermediates
   // as implicit early-clobber dead defs) so RSE remapping stays exact while
   // AntiDepBreaker never aliases distinct replay operand slots onto each other.
   let hasExtraDefRegAllocReq = 1, hasExtraSrcRegAllocReq = 1 in {
+    let SchedRW = [WriteALU] in
     def PSEUDO_CHK_S_GROUP_INT  : IA64Pseudo<(outs),
                                              (ins GR:$chk_reg, i64imm:$group_id,
                                                   qp_op:$qp)>;
+    let SchedRW = [WriteSysMSt] in
     def PSEUDO_CHK_S_GROUP_FP   : IA64Pseudo<(outs),
                                              (ins FR:$chk_reg, i64imm:$group_id,
                                                   qp_op:$qp)>;

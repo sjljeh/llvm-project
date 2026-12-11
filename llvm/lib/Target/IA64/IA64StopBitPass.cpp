@@ -437,6 +437,12 @@ static bool sinkStandaloneGPRestoreToSucc(MachineFunction &MF,
         return false;
       if (&MBB != &MF.front() && MI.getFlag(MachineInstr::FrameSetup))
         return false;
+      // Reject delayed FrameSetup (e.g. if-converted early exit preceding the
+      // entry GP save) so SaveGpReg is guaranteed defined on every path leaving
+      // MF.front(), including shared FrameDestroy epilogues.
+      if (&MBB == &MF.front() && SaveGpDefCount == 0 &&
+          (MI.isBranch() || MI.isCall() || MI.isReturn() || MI.isTerminator()))
+        return false;
 
       bool ClobbersSaveGp = MI.modifiesRegister(SaveGpReg, TRI);
       if (!ClobbersSaveGp) {
@@ -468,6 +474,9 @@ static bool sinkStandaloneGPRestoreToSucc(MachineFunction &MF,
   }
   if (SaveGpDefCount != 1)
     return false;
+
+  const IA64Subtarget &STI = MF.getSubtarget<IA64Subtarget>();
+  const bool IsItanium1 = STI.isItanium1();
 
   auto findStandaloneTrailingGPRestore =
       [&](MachineBasicBlock &Pred,
@@ -502,6 +511,38 @@ static bool sinkStandaloneGPRestoreToSucc(MachineFunction &MF,
     return GPInst;
   };
 
+  // Find a trailing `mov r1 = SaveGpReg` on any single-successor predecessor
+  // ending in an unconditional branch to MergeMBB (used when checking whether
+  // every predecessor of a merge block already executes the identical GP
+  // restore).
+  auto findTrailingGPRestoreBeforeUncondBr =
+      [&](MachineBasicBlock &Pred,
+          MachineBasicBlock &MergeMBB) -> MachineInstr * {
+    if (Pred.succ_size() != 1 || *Pred.succ_begin() != &MergeMBB)
+      return nullptr;
+    if (Pred.isEndSection() || Pred.getSectionID() != MergeMBB.getSectionID())
+      return nullptr;
+    bool SawUncondBr = false;
+    for (auto RI = Pred.rbegin(), RE = Pred.rend(); RI != RE; ++RI) {
+      MachineInstr &MI = *RI;
+      if (isNonRealSkipInstr(MI) || MI.getOpcode() == IA64::STOP)
+        continue;
+      if (!SawUncondBr) {
+        unsigned Opc = MI.getOpcode();
+        if (Opc == IA64::BR_UNCOND_SPTK_FEW ||
+            Opc == IA64::BR_UNCOND_SPTK_MANY) {
+          SawUncondBr = true;
+          continue;
+        }
+        return nullptr;
+      }
+      if (isUnpredGPRestoreInstr(MI, SaveGpReg))
+        return &MI;
+      return nullptr;
+    }
+    return nullptr;
+  };
+
   DenseMap<const MachineBasicBlock *, unsigned> MBBOrder;
   unsigned OrderIdx = 0;
   for (const MachineBasicBlock &MBB : MF)
@@ -512,11 +553,42 @@ static bool sinkStandaloneGPRestoreToSucc(MachineFunction &MF,
   for (MachineBasicBlock &MergeMBB : MF) {
     if (MergeMBB.isEntryBlock() || MergeMBB.pred_empty() ||
         MergeMBB.isEHPad() || MergeMBB.isEHFuncletEntry() ||
-        MergeMBB.isBeginSection() || MergeMBB.getAlignment() >= Align(32) ||
+        MergeMBB.isBeginSection() ||
         IA64MFI->getOutsideFrameRecMBBs().count(&MergeMBB))
       continue;
 
-    // Avoid sinking a GP restore into a loop header (any layout backedge pred).
+    struct PredGPInfo {
+      MachineBasicBlock *Pred;
+      MachineInstr *GPInst;
+    };
+    SmallVector<PredGPInfo, 4> StandalonePreds;
+    SmallVector<PredGPInfo, 4> AllGPPreds;
+    bool AllPredsHaveGP = true;
+    for (MachineBasicBlock *Pred : MergeMBB.predecessors()) {
+      if (Pred == &MergeMBB) {
+        AllPredsHaveGP = false;
+        continue;
+      }
+      if (MachineInstr *GPInst =
+              findStandaloneTrailingGPRestore(*Pred, MergeMBB)) {
+        StandalonePreds.push_back({Pred, GPInst});
+        AllGPPreds.push_back({Pred, GPInst});
+      } else if (MachineInstr *GPInst =
+                     findTrailingGPRestoreBeforeUncondBr(*Pred, MergeMBB)) {
+        AllGPPreds.push_back({Pred, GPInst});
+      } else {
+        AllPredsHaveGP = false;
+      }
+    }
+    if (StandalonePreds.empty())
+      continue;
+
+    const bool SinglePred = (MergeMBB.pred_size() == 1);
+    if (!AllPredsHaveGP && MergeMBB.getAlignment() >= Align(32))
+      continue;
+
+    // Avoid sinking a GP restore into a loop header unless every incoming edge
+    // (including the backedge) already ends with the identical GP restore.
     unsigned MergePos = MBBOrder.lookup(&MergeMBB);
     bool HasBackedgePred = false;
     for (const MachineBasicBlock *Pred : MergeMBB.predecessors()) {
@@ -525,27 +597,12 @@ static bool sinkStandaloneGPRestoreToSucc(MachineFunction &MF,
         break;
       }
     }
-    if (HasBackedgePred)
+    if (HasBackedgePred && !AllPredsHaveGP)
       continue;
 
-    struct PredGPInfo {
-      MachineBasicBlock *Pred;
-      MachineInstr *GPInst;
-    };
-    SmallVector<PredGPInfo, 4> StandalonePreds;
-    for (MachineBasicBlock *Pred : MergeMBB.predecessors()) {
-      if (Pred == &MergeMBB)
-        continue;
-      if (MachineInstr *GPInst =
-              findStandaloneTrailingGPRestore(*Pred, MergeMBB))
-        StandalonePreds.push_back({Pred, GPInst});
-    }
-    if (StandalonePreds.empty())
-      continue;
-
-    // Verify MergeMBB's Cycle 0 has 1..2 instructions, no leading labels/CFI,
-    // no FrameSetup/Destroy or PlaceFirst/chk.s hazard, does not touch r1, and
-    // has zero DVs with `mov r1 = SaveGpReg`.
+    // Verify MergeMBB's Cycle 0 has free A-slot headroom, no leading
+    // labels/CFI, no FrameSetup or PlaceFirst/chk.s hazard, does not touch r1
+    // or SaveGpReg, and has zero DVs with `mov r1 = SaveGpReg`.
     MCInst GpMC;
     IA64MCInstLower::lowerToTempMCInst(*StandalonePreds[0].GPInst, GpMC);
     IA64MCChecker BaseChk;
@@ -553,7 +610,11 @@ static bool sinkStandaloneGPRestoreToSucc(MachineFunction &MF,
     WithGpChk.recordInstruction(GpMC, *TII);
 
     unsigned Cycle0Count = 0;
+    unsigned Cycle0Slots = 0;
+    bool Cycle0HasCtrl = false;
+    bool Cycle0HasX = false;
     bool Cycle0Safe = true;
+    const unsigned MaxCycle0Ops = IsItanium1 ? 2U : 5U;
     for (const MachineInstr &MI : MergeMBB) {
       if (MI.getOpcode() == IA64::STOP)
         break;
@@ -564,8 +625,7 @@ static bool sinkStandaloneGPRestoreToSucc(MachineFunction &MF,
       if (isNonRealSkipInstr(MI))
         continue;
       if (MI.isInlineAsm() || MI.isBundle() ||
-          MI.getFlag(MachineInstr::FrameSetup) ||
-          MI.getFlag(MachineInstr::FrameDestroy)) {
+          MI.getFlag(MachineInstr::FrameSetup)) {
         Cycle0Safe = false;
         break;
       }
@@ -615,6 +675,7 @@ static bool sinkStandaloneGPRestoreToSucc(MachineFunction &MF,
       if ((!IsDirectCall &&
            (MI.readsRegister(IA64::R1, TRI) ||
             MI.modifiesRegister(IA64::R1, TRI))) ||
+          MI.modifiesRegister(SaveGpReg, TRI) ||
           WithGpChk.checkInstruction(TmpMC, *TII, Diags)) {
         Cycle0Safe = false;
         break;
@@ -623,18 +684,43 @@ static bool sinkStandaloneGPRestoreToSucc(MachineFunction &MF,
       BaseChk.recordInstruction(TmpMC, *TII);
       WithGpChk.recordInstruction(TmpMC, *TII);
       ++Cycle0Count;
-      if (Cycle0Count > 2) {
+      IA64::UnitKind U = IA64::getUnitKind(TS);
+      if (U == IA64::UnitX) {
+        Cycle0HasX = true;
+        Cycle0Slots += 2;
+      } else {
+        Cycle0Slots += 1;
+      }
+      if (MI.isBranch() || MI.isCall() || MI.isReturn() || MI.isTerminator())
+        Cycle0HasCtrl = true;
+
+      if (Cycle0Count > MaxCycle0Ops) {
         Cycle0Safe = false;
         break;
       }
 
-      if (MI.isBranch() || MI.isCall() || MI.isReturn() || MI.isTerminator() ||
-          IA64::isPlaceLast(TS) || IA64::isPlaceSlot2(TS) ||
+      if (Cycle0HasCtrl || IA64::isPlaceLast(TS) || IA64::isPlaceSlot2(TS) ||
           (TS & IA64::TSFlagsPlaceStopAfter) != 0)
         break;
     }
 
-    if (!Cycle0Safe || Cycle0Count == 0 || Cycle0Count > 2)
+    bool ProfitableCount = false;
+    if (Cycle0Safe && Cycle0Count > 0) {
+      if (Cycle0Count <= 2 && Cycle0Slots <= 2) {
+        ProfitableCount = true;
+      } else if (!IsItanium1 && !Cycle0HasX) {
+        if ((Cycle0Count == 4 || Cycle0Count == 5) && !Cycle0HasCtrl &&
+            Cycle0Slots <= 5) {
+          ProfitableCount = true;
+        } else if (Cycle0Count == 3 && !HasBackedgePred &&
+                   (SinglePred ||
+                    StandalonePreds.size() == MergeMBB.pred_size()) &&
+                   Cycle0Slots <= 3) {
+          ProfitableCount = true;
+        }
+      }
+    }
+    if (!ProfitableCount)
       continue;
 
     // Verify all backward paths from MergeMBB reach MF.front() cleanly so
@@ -678,12 +764,13 @@ static bool sinkStandaloneGPRestoreToSucc(MachineFunction &MF,
     }
 
     // Move the triggering GP restore to MergeMBB.begin() and erase duplicates.
-    MachineInstr *MovedGP = StandalonePreds[0].GPInst;
-    MergeMBB.splice(MergeMBB.begin(), StandalonePreds[0].Pred,
+    const auto &PredsToErase = AllPredsHaveGP ? AllGPPreds : StandalonePreds;
+    MachineInstr *MovedGP = PredsToErase[0].GPInst;
+    MergeMBB.splice(MergeMBB.begin(), PredsToErase[0].Pred,
                     MovedGP->getIterator());
     MovedGP->clearKillInfo();
-    for (unsigned I = 1, E = StandalonePreds.size(); I < E; ++I)
-      StandalonePreds[I].GPInst->eraseFromParent();
+    for (unsigned I = 1, E = PredsToErase.size(); I < E; ++I)
+      PredsToErase[I].GPInst->eraseFromParent();
 
     Changed = true;
     ++NumGPRestoresSunk;

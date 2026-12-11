@@ -84,6 +84,35 @@ static bool functionHasRealCalls(const MachineFunction &MF) {
   return false;
 }
 
+/// Return true if \p MF requires a stacked `SaveGpReg` slot to preserve `r1`
+/// across calls, funclets, stack probes, inline assembly, or direct r1 writes.
+static bool functionNeedsGpSave(const MachineFunction &MF,
+                                const IA64Subtarget &STI) {
+  if (STI.hasConstantGP() || STI.hasAutoPIC())
+    return false;
+  if (MF.hasEHFunclets())
+    return true;
+  const TargetRegisterInfo *TRI = STI.getRegisterInfo();
+  for (const MachineBasicBlock &MBB : MF) {
+    for (const MachineInstr &MI : MBB) {
+      if (MI.isDebugInstr() || MI.isMetaInstruction())
+        continue;
+      if (MI.isInlineAsm())
+        return true;
+      unsigned Opc = MI.getOpcode();
+      if (Opc == IA64::PSEUDO_CHKSTK || Opc == IA64::PSEUDO_CHKSTK_REG ||
+          Opc == IA64::PSEUDO_SETREG)
+        return true;
+      if (IA64InstrInfo::callClobbersGP(MI, STI))
+        return true;
+      if (!MI.isCall() && Opc != IA64::PSEUDO_GP_RESTORE &&
+          MI.modifiesRegister(IA64::R1, TRI))
+        return true;
+    }
+  }
+  return false;
+}
+
 static bool functionWritesArLc(const MachineFunction &MF) {
   for (const MachineBasicBlock &MBB : MF) {
     for (const MachineInstr &MI : MBB) {
@@ -1022,7 +1051,8 @@ void IA64FrameLowering::emitPrologue(MachineFunction &MF,
         .setMIFlag(MachineInstr::FrameSetup);
     BuildMI(MBB, MBBI, DL, TII.get(IA64::PSEUDO_RP_SAVE))
         .setMIFlag(MachineInstr::FrameSetup);
-    if (!ConstantGP)
+    if (!ConstantGP &&
+        (IsFunclet || NeedsChkStk || functionNeedsGpSave(MF, STI)))
       BuildMI(MBB, MBBI, DL, TII.get(IA64::PSEUDO_GP_SAVE))
           .setMIFlag(MachineInstr::FrameSetup);
   } else if (NeedsChkStk) {
@@ -1154,30 +1184,13 @@ void IA64FrameLowering::emitEpilogue(MachineFunction &MF,
         .setMIFlag(MachineInstr::FrameDestroy);
   }
 
-  // Restore sp to entry sp (psp) AFTER callee-save restores.
-  if (UseVFrame) {
-    BuildMI(MBB, TermIt, DL, TII.get(IA64::PSEUDO_SP_RESTORE))
-        .setMIFlag(MachineInstr::FrameDestroy);
-  } else if (StackSize > 0) {
-    // r26 is a volatile scratch register never live-out at function return.
-    emitSPAdjust(MBB, TermIt, DL, TII, static_cast<int64_t>(StackSize),
-                 MachineInstr::FrameDestroy, IA64::R26);
-  }
-
-  // Restore caller's ar.unat if it was saved in emitPrologue (no GR CSR fill).
-  if (!IsFuncletReturn && IA64MFI->getNeedsUnatSave() &&
-      !hasGRCalleeSavedSpill(MFI)) {
-    BuildMI(MBB, TermIt, DL, TII.get(IA64::PSEUDO_UNAT_RESTORE))
-        .setMIFlag(MachineInstr::FrameDestroy);
-  }
-
-  // Restore caller's callee-saved ar.lc (AR65) if saved in prologue.
-  if (!IsFuncletReturn && IA64MFI->getNeedsLcSave()) {
-    BuildMI(MBB, TermIt, DL, TII.get(IA64::PSEUDO_LC_RESTORE))
-        .setMIFlag(MachineInstr::FrameDestroy);
-  }
-
-  // Restore return pointer b0 and ar.pfs before br.ret / CATCHRET / CLEANUPRET.
+  // Determine whether b0 and ar.pfs must be restored before emitting SP
+  // restoration so PSEUDO_RP_RESTORE (`mov.ret b0`, I0-only) can be placed
+  // BEFORE `adds r12` / PSEUDO_SP_RESTORE while PSEUDO_PFS_RESTORE
+  // (`mov.i ar.pfs`, I0-only) stays immediately before `br.ret` (0-cycle
+  // bypass). Separating the two I0-only restores lets `mov.ret b0` pack with
+  // preceding ops and lets `[adds r12 | mov.i ar.pfs | br.ret]` form a 0-NOP
+  // `.mib` bundle.
   // On pre-call early-return paths (no call, inline asm, or B0/AR64 clobber
   // on any CFG path from function entry to this return block), IA-64 `alloc`
   // and `mov rSave = b0` leave hardware b0 and ar.pfs intact, so emitting
@@ -1270,12 +1283,39 @@ void IA64FrameLowering::emitEpilogue(MachineFunction &MF,
       }
     }
   }
+
+  // Emit `mov.ret b0 = rSaveRp` before SP restoration to avoid I0 conflict
+  // with `mov.i ar.pfs = rSavePfs` and give b0 earlier branch-predictor setup.
   if (NeedRpPfsRestore) {
     BuildMI(MBB, TermIt, DL, TII.get(IA64::PSEUDO_RP_RESTORE))
         .setMIFlag(MachineInstr::FrameDestroy);
-    BuildMI(MBB, TermIt, DL, TII.get(IA64::PSEUDO_PFS_RESTORE))
+  }
+
+  // Restore sp to entry sp (psp) AFTER callee-save restores.
+  if (UseVFrame) {
+    BuildMI(MBB, TermIt, DL, TII.get(IA64::PSEUDO_SP_RESTORE))
         .setMIFlag(MachineInstr::FrameDestroy);
-  } else if (NeedsChkStk) {
+  } else if (StackSize > 0) {
+    // r26 is a volatile scratch register never live-out at function return.
+    emitSPAdjust(MBB, TermIt, DL, TII, static_cast<int64_t>(StackSize),
+                 MachineInstr::FrameDestroy, IA64::R26);
+  }
+
+  // Restore caller's ar.unat if it was saved in emitPrologue (no GR CSR fill).
+  if (!IsFuncletReturn && IA64MFI->getNeedsUnatSave() &&
+      !hasGRCalleeSavedSpill(MFI)) {
+    BuildMI(MBB, TermIt, DL, TII.get(IA64::PSEUDO_UNAT_RESTORE))
+        .setMIFlag(MachineInstr::FrameDestroy);
+  }
+
+  // Restore caller's callee-saved ar.lc (AR65) if saved in prologue.
+  if (!IsFuncletReturn && IA64MFI->getNeedsLcSave()) {
+    BuildMI(MBB, TermIt, DL, TII.get(IA64::PSEUDO_LC_RESTORE))
+        .setMIFlag(MachineInstr::FrameDestroy);
+  }
+
+  // Emit `mov.i ar.pfs = rSavePfs` immediately before `br.ret` (0-cycle bypass).
+  if (NeedRpPfsRestore || NeedsChkStk) {
     BuildMI(MBB, TermIt, DL, TII.get(IA64::PSEUDO_PFS_RESTORE))
         .setMIFlag(MachineInstr::FrameDestroy);
   }
@@ -1442,7 +1482,9 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
   if (HasCalls || HasFunclets) {
     NeedPfsSave = true;
     NeedRpSave = true;
-    if (!STI.hasConstantGP() && !STI.hasAutoPIC())
+    if (!STI.hasConstantGP() && !STI.hasAutoPIC() &&
+        (HasFunclets || HasChkStk || HasInlineAsm ||
+         functionNeedsGpSave(MF, STI)))
       NeedGpSave = true;
   }
 

@@ -235,7 +235,8 @@ static bool shouldUseIA64ScratchAntiDep(const MachineFunction &MF) {
 namespace {
 
 /// IA-64 Post-RA scheduling strategy extending PostGenericScheduler with
-/// lightweight EPIC M/I slot complementarity and 4th-op spillover tie-breakers.
+/// pseudo-aware EPIC M/I/B slot complementarity, universal critical-path
+/// height priority, compare-to-branch tie-breaking, and tail-bundle anti-spill.
 class IA64PostRASchedStrategy : public PostGenericScheduler {
   unsigned CurCycle = ~0U;
   unsigned MCnt = 0;
@@ -243,15 +244,69 @@ class IA64PostRASchedStrategy : public PostGenericScheduler {
   unsigned ACnt = 0;
   unsigned FCnt = 0;
   unsigned BCnt = 0;
+  unsigned XCnt = 0;
   unsigned IssueWidth = 6;
+  unsigned RemainingOps = 0;
+  bool RegionEndsWithExitBr = false;
+  BitVector FeedsExitBranch;
+
+  static IA64::UnitKind getUnitKindForMI(const MachineInstr *MI) {
+    if (!MI || MI->isDebugInstr() || MI->isMetaInstruction())
+      return IA64::UnitNone;
+    if (MI->isPseudo()) {
+      switch (MI->getOpcode()) {
+      case IA64::PSEUDO_CHK_S_INT:
+      case IA64::PSEUDO_CHK_S_CHAIN2_INT:
+      case IA64::PSEUDO_CHK_S_GROUP_INT:
+      case IA64::PSEUDO_GP_RESTORE:
+      case IA64::PSEUDO_GP_SAVE:
+      case IA64::PSEUDO_SP_SAVE:
+      case IA64::PSEUDO_SP_RESTORE:
+        return IA64::UnitA;
+      case IA64::PSEUDO_CHK_S_FP:
+      case IA64::PSEUDO_CHK_S_CHAIN2_FP:
+      case IA64::PSEUDO_CHK_S_GROUP_FP:
+      case IA64::PSEUDO_UNAT_SAVE:
+      case IA64::PSEUDO_UNAT_RESTORE:
+      case IA64::PSEUDO_PRIUNAT_SAVE:
+      case IA64::PSEUDO_PRIUNAT_RESTORE:
+      case IA64::PSEUDO_LOAD_GLOBAL_ADDR:
+      case IA64::PSEUDO_LOAD_FPTR:
+        return IA64::UnitM;
+      case IA64::PSEUDO_MOV_IMM64:
+      case IA64::PSEUDO_CALL_LONG:
+      case IA64::PSEUDO_CHKSTK:
+      case IA64::PSEUDO_CHKSTK_REG:
+        return IA64::UnitX;
+      case IA64::PSEUDO_BR_COND:
+      case IA64::PSEUDO_BR:
+      case IA64::PSEUDO_BR_CLOOP:
+      case IA64::PSEUDO_BR_IND:
+      case IA64::PSEUDO_CALL_DIRECT:
+      case IA64::PSEUDO_CALL_INDIRECT:
+      case IA64::PSEUDO_TAIL_CALL:
+      case IA64::PSEUDO_RET:
+      case IA64::PSEUDO_RET_COND:
+        return IA64::UnitB;
+      case IA64::PSEUDO_RP_SAVE:
+      case IA64::PSEUDO_RP_RESTORE:
+      case IA64::PSEUDO_PFS_RESTORE:
+      case IA64::PSEUDO_PR_SAVE:
+      case IA64::PSEUDO_PR_RESTORE:
+      case IA64::PSEUDO_LC_SAVE:
+      case IA64::PSEUDO_LC_RESTORE:
+        return IA64::UnitI;
+      default:
+        return IA64::UnitNone;
+      }
+    }
+    return IA64::getUnitKind(MI->getDesc().TSFlags);
+  }
 
   static IA64::UnitKind getUnitKindForSU(const SUnit *SU) {
     if (!SU || !SU->isInstr())
       return IA64::UnitNone;
-    const MachineInstr *MI = SU->getInstr();
-    if (!MI || MI->isPseudo() || MI->isDebugInstr() || MI->isMetaInstruction())
-      return IA64::UnitNone;
-    return IA64::getUnitKind(MI->getDesc().TSFlags);
+    return getUnitKindForMI(SU->getInstr());
   }
 
 public:
@@ -261,28 +316,62 @@ public:
   void initialize(ScheduleDAGMI *Dag) override {
     PostGenericScheduler::initialize(Dag);
     CurCycle = ~0U;
-    MCnt = ICnt = ACnt = FCnt = BCnt = 0;
+    MCnt = ICnt = ACnt = FCnt = BCnt = XCnt = 0;
     const auto &ST = DAG->MF.getSubtarget<IA64Subtarget>();
     IssueWidth = ST.isPoulson() ? 12U : 6U;
+
+    const unsigned NumSUs = static_cast<unsigned>(DAG->SUnits.size());
+    RemainingOps = 0;
+    FeedsExitBranch.clear();
+    FeedsExitBranch.resize(NumSUs);
+
+    const MachineInstr *ExitMI = DAG->ExitSU.getInstr();
+    RegionEndsWithExitBr = (getUnitKindForMI(ExitMI) == IA64::UnitB);
+
+    for (const SUnit &SU : DAG->SUnits) {
+      const MachineInstr *MI = SU.getInstr();
+      if (!MI || MI->isDebugInstr() || MI->isMetaInstruction())
+        continue;
+      if (getUnitKindForMI(MI) != IA64::UnitNone)
+        ++RemainingOps;
+      if (!MI->isCompare())
+        continue;
+      for (const SDep &Dep : SU.Succs) {
+        if (Dep.getKind() != SDep::Data)
+          continue;
+        const SUnit *SuccSU = Dep.getSUnit();
+        if (!SuccSU)
+          continue;
+        if ((SuccSU == &DAG->ExitSU && RegionEndsWithExitBr) ||
+            getUnitKindForSU(SuccSU) == IA64::UnitB) {
+          FeedsExitBranch.set(SU.NodeNum);
+          break;
+        }
+      }
+    }
   }
 
   void schedNode(SUnit *SU, bool IsTopNode) override {
     PostGenericScheduler::schedNode(SU, IsTopNode);
     if (!IsTopNode)
       return;
+    IA64::UnitKind U = getUnitKindForSU(SU);
+    if (U != IA64::UnitNone && RemainingOps > 0)
+      --RemainingOps;
+
     // If Top.bumpNode(SU) finished the cycle (CurrMOps reset to 0), SU belonged
     // to the previous cycle; start the new cycle cleanly with zero counts.
     if (Top.getCurrMOps() == 0) {
       CurCycle = Top.getCurrCycle();
-      MCnt = ICnt = ACnt = FCnt = BCnt = 0;
+      MCnt = ICnt = ACnt = FCnt = BCnt = XCnt = 0;
       return;
     }
     unsigned Now = Top.getCurrCycle();
     if (Now != CurCycle) {
       CurCycle = Now;
-      MCnt = ICnt = ACnt = FCnt = BCnt = 0;
+      MCnt = ICnt = ACnt = FCnt = BCnt = XCnt = 0;
     }
-    switch (getUnitKindForSU(SU)) {
+    switch (U) {
     case IA64::UnitM:
       ++MCnt;
       break;
@@ -297,6 +386,9 @@ public:
       break;
     case IA64::UnitB:
       ++BCnt;
+      break;
+    case IA64::UnitX:
+      ++XCnt;
       break;
     default:
       break;
@@ -324,20 +416,6 @@ protected:
                    Cluster))
       return TryCand.Reason != NoCand;
 
-    if (tryLess(TryCand.ResDelta.CritResources, Cand.ResDelta.CritResources,
-                TryCand, Cand, ResourceReduce))
-      return TryCand.Reason != NoCand;
-    if (tryGreater(TryCand.ResDelta.DemandedResources,
-                   Cand.ResDelta.DemandedResources, TryCand, Cand,
-                   ResourceDemand))
-      return TryCand.Reason != NoCand;
-
-    if (Cand.AtTop == TryCand.AtTop) {
-      if (Cand.Policy.ReduceLatency &&
-          tryLatency(TryCand, Cand, Cand.AtTop ? Top : Bot))
-        return TryCand.Reason != NoCand;
-    }
-
     if (Cand.AtTop && TryCand.AtTop) {
       unsigned Now = Top.getCurrCycle();
       unsigned CurM = (Now == CurCycle) ? MCnt : 0;
@@ -345,7 +423,48 @@ protected:
       unsigned CurA = (Now == CurCycle) ? ACnt : 0;
       unsigned CurF = (Now == CurCycle) ? FCnt : 0;
       unsigned CurB = (Now == CurCycle) ? BCnt : 0;
-      unsigned CurTotal = CurM + CurI + CurA + CurF + CurB;
+      unsigned CurX = (Now == CurCycle) ? XCnt : 0;
+      unsigned CurTotal = CurM + CurI + CurA + CurF + CurB + 2U * CurX;
+      unsigned SlotInBundle = CurTotal % 3U;
+
+      IA64::UnitKind TryU = getUnitKindForSU(TryCand.SU);
+      IA64::UnitKind CandU = getUnitKindForSU(Cand.SU);
+
+      // Tail-bundle anti-spill for ready branch/call ops: fill Slots 0/1 with
+      // M/I/A/F ops before issuing a ready UnitB call/branch, and complete
+      // Slot 2 of a bundle with a ready UnitB op.
+      auto branchTailScore = [&](IA64::UnitKind U) -> int {
+        if (U != IA64::UnitB)
+          return 0;
+        if (SlotInBundle == 2)
+          return 1;
+        if (RemainingOps > 1)
+          return -1;
+        return 0;
+      };
+      if (tryGreater(branchTailScore(TryU), branchTailScore(CandU), TryCand,
+                     Cand, ResourceDemand))
+        return TryCand.Reason != NoCand;
+
+      // Critical-path height priority on ALL slots and ALL subtargets
+      // (including 12-wide Poulson): launching long-latency chains as early as
+      // possible maximizes instruction-group width (ILP) before the downstream
+      // cross-group DP bundler packs slots optimally.
+      if (tryGreater(static_cast<int>(TryCand.SU->getHeight()),
+                     static_cast<int>(Cand.SU->getHeight()), TryCand, Cand,
+                     BotHeightReduce))
+        return TryCand.Reason != NoCand;
+
+      if (tryLess(TryCand.ResDelta.CritResources, Cand.ResDelta.CritResources,
+                  TryCand, Cand, ResourceReduce))
+        return TryCand.Reason != NoCand;
+      if (tryGreater(TryCand.ResDelta.DemandedResources,
+                     Cand.ResDelta.DemandedResources, TryCand, Cand,
+                     ResourceDemand))
+        return TryCand.Reason != NoCand;
+
+      if (Cand.Policy.ReduceLatency && tryLatency(TryCand, Cand, Top))
+        return TryCand.Reason != NoCand;
 
       auto slotComplementScore = [&](IA64::UnitKind U) -> int {
         // 1. Break M-port bursts (e.g. st+st or ld+ld) by preferring an I/A
@@ -400,20 +519,32 @@ protected:
         return 0;
       };
 
-      int TrySlotScore = slotComplementScore(getUnitKindForSU(TryCand.SU));
-      int CandSlotScore = slotComplementScore(getUnitKindForSU(Cand.SU));
-      if (tryGreater(TrySlotScore, CandSlotScore, TryCand, Cand,
-                     ResourceDemand))
+      if (tryGreater(slotComplementScore(TryU), slotComplementScore(CandU),
+                     TryCand, Cand, ResourceDemand))
         return TryCand.Reason != NoCand;
 
-      // On the 4th op of a 6-wide cycle, prefer the lower-slack (higher
-      // height) candidate so critical ops issue ahead of slack spillover ops.
-      if (CurTotal == 3 && IssueWidth == 6) {
-        if (tryGreater(static_cast<int>(TryCand.SU->getHeight()),
-                       static_cast<int>(Cand.SU->getHeight()), TryCand, Cand,
+      // Secondary tie-breaker: start compare-to-branch chains as early as
+      // data dependencies allow while slots remain open in the current cycle.
+      if (CurTotal < IssueWidth) {
+        bool TryFeedsBr = TryCand.SU->NodeNum < FeedsExitBranch.size() &&
+                          FeedsExitBranch.test(TryCand.SU->NodeNum);
+        bool CandFeedsBr = Cand.SU->NodeNum < FeedsExitBranch.size() &&
+                           FeedsExitBranch.test(Cand.SU->NodeNum);
+        if (tryGreater(TryFeedsBr, CandFeedsBr, TryCand, Cand,
                        BotHeightReduce))
           return TryCand.Reason != NoCand;
       }
+    } else {
+      if (tryLess(TryCand.ResDelta.CritResources, Cand.ResDelta.CritResources,
+                  TryCand, Cand, ResourceReduce))
+        return TryCand.Reason != NoCand;
+      if (tryGreater(TryCand.ResDelta.DemandedResources,
+                     Cand.ResDelta.DemandedResources, TryCand, Cand,
+                     ResourceDemand))
+        return TryCand.Reason != NoCand;
+      if (Cand.AtTop == TryCand.AtTop && Cand.Policy.ReduceLatency &&
+          tryLatency(TryCand, Cand, Cand.AtTop ? Top : Bot))
+        return TryCand.Reason != NoCand;
     }
 
     if (TryCand.SU->NodeNum < Cand.SU->NodeNum) {

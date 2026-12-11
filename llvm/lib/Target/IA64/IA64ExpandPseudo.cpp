@@ -1009,7 +1009,9 @@ static void expandFDiv(MachineBasicBlock &MBB, MachineInstr &MI,
                        const TargetInstrInfo &TII, bool IsDouble) {
   DebugLoc DL = MI.getDebugLoc();
   uint32_t MIFlags = MI.getFlags();
-  Register Dst = MI.getOperand(0).getReg();
+  const MachineOperand &DstOp = MI.getOperand(0);
+  Register Dst = DstOp.getReg();
+  RegState FinalDstState = RegState::Define | getDeadRegState(DstOp.isDead());
   const MachineOperand &AOp = MI.getOperand(1);
   const MachineOperand &BOp = MI.getOperand(2);
   Register A = AOp.getReg();
@@ -1108,7 +1110,8 @@ static void expandFDiv(MachineBasicBlock &MBB, MachineInstr &MI,
       .addReg(IA64::P6)
       .setMIFlags(MIFlags);
   // (p6) dst = rn_{s,d}(q + r * y) in sf0 (exact IEEE-754 rounding & flags)
-  BuildMI(MBB, MI, DL, TII.get(IsDouble ? IA64::FMA_D_S0 : IA64::FMA_S_S0), Dst)
+  BuildMI(MBB, MI, DL, TII.get(IsDouble ? IA64::FMA_D_S0 : IA64::FMA_S_S0))
+      .addReg(Dst, FinalDstState)
       .addReg(R)
       .addReg(Y)
       .addReg(Q)
@@ -1123,7 +1126,9 @@ static void expandFSqrt(MachineBasicBlock &MBB, MachineInstr &MI,
                         const TargetInstrInfo &TII, bool IsDouble) {
   DebugLoc DL = MI.getDebugLoc();
   uint32_t MIFlags = MI.getFlags();
-  Register Dst = MI.getOperand(0).getReg();
+  const MachineOperand &DstOp = MI.getOperand(0);
+  Register Dst = DstOp.getReg();
+  RegState FinalDstState = RegState::Define | getDeadRegState(DstOp.isDead());
   const MachineOperand &AOp = MI.getOperand(1);
   Register A = AOp.getReg();
   RegState AUndef = getUndefRegState(AOp.isUndef());
@@ -1209,7 +1214,8 @@ static void expandFSqrt(MachineBasicBlock &MBB, MachineInstr &MI,
       .addReg(A, AUndef)
       .addReg(IA64::P6)
       .setMIFlags(MIFlags);
-  BuildMI(MBB, MI, DL, TII.get(IsDouble ? IA64::FMA_D_S0 : IA64::FMA_S_S0), Dst)
+  BuildMI(MBB, MI, DL, TII.get(IsDouble ? IA64::FMA_D_S0 : IA64::FMA_S_S0))
+      .addReg(Dst, FinalDstState)
       .addReg(D)
       .addReg(H)
       .addReg(S)
@@ -2151,6 +2157,34 @@ static bool runIA64ExpandPreSchedPseudo(MachineFunction &MF) {
         Changed = true;
         break;
 
+      case IA64::PSEUDO_FDIV_S:
+        expandFDiv(MBB, MI, TII, /*IsDouble=*/false);
+        MI.eraseFromParent();
+        NeedRecomputeLiveness = true;
+        Changed = true;
+        break;
+
+      case IA64::PSEUDO_FDIV_D:
+        expandFDiv(MBB, MI, TII, /*IsDouble=*/true);
+        MI.eraseFromParent();
+        NeedRecomputeLiveness = true;
+        Changed = true;
+        break;
+
+      case IA64::PSEUDO_FSQRT_S:
+        expandFSqrt(MBB, MI, TII, /*IsDouble=*/false);
+        MI.eraseFromParent();
+        NeedRecomputeLiveness = true;
+        Changed = true;
+        break;
+
+      case IA64::PSEUDO_FSQRT_D:
+        expandFSqrt(MBB, MI, TII, /*IsDouble=*/true);
+        MI.eraseFromParent();
+        NeedRecomputeLiveness = true;
+        Changed = true;
+        break;
+
       case IA64::PSEUDO_DIV_CORE32:
         expandDivCore32(MBB, MI, TII);
         MI.eraseFromParent();
@@ -2162,6 +2196,27 @@ static bool runIA64ExpandPreSchedPseudo(MachineFunction &MF) {
         MI.eraseFromParent();
         Changed = true;
         break;
+
+      case IA64::PSEUDO_BR_IND: {
+        // Only expand pre-sched when PSEUDO_BR_IND is the first terminator so
+        // inserting non-terminator MOV_TO_BR preserves terminator ordering.
+        if (MI.getIterator() != MBB.getFirstTerminator())
+          break;
+        const MachineOperand &TgtOp = MI.getOperand(0);
+        Register TargetReg = TgtOp.getReg();
+        BuildMI(MBB, MI, DL, TII.get(IA64::MOV_TO_BR), IA64::B6)
+            .addReg(TargetReg, getKillRegState(TgtOp.isKill()) |
+                                   getUndefRegState(TgtOp.isUndef()))
+            .addImm(0)
+            .addReg(IA64::P0)
+            .setMIFlags(MIFlags);
+        BuildMI(MBB, MI, DL, TII.get(IA64::BR_UNCOND_IND_SPTK_FEW))
+            .addReg(IA64::B6, RegState::Kill)
+            .setMIFlags(MIFlags);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+      }
 
       case IA64::PSEUDO_LOOP_SETUP_REG:
       case IA64::PSEUDO_LOOP_SETUP_IMM:
@@ -2561,32 +2616,6 @@ static bool invertFallthroughBranches(MachineFunction &MF,
   return Changed;
 }
 
-/// Return true if executing \p MI can clobber the caller's global pointer (r1).
-/// Same-image direct calls (local linkage or strong DSO-local definitions in
-/// this translation unit) share the caller's gp and return with gp intact per
-/// the SCRA psABI contract.
-static bool callClobbersGP(const MachineInstr &MI, const IA64Subtarget &STI) {
-  if (STI.hasConstantGP() || STI.hasAutoPIC())
-    return false;
-  unsigned Opc = MI.getOpcode();
-  if (Opc == IA64::PSEUDO_CALL_INDIRECT)
-    return true;
-  if (Opc != IA64::PSEUDO_CALL_DIRECT && Opc != IA64::PSEUDO_CALL_LONG)
-    return false;
-  if (MI.getNumOperands() < 1 || !MI.getOperand(0).isGlobal())
-    return true;
-  const GlobalValue *GV = MI.getOperand(0).getGlobal();
-  if (!GV)
-    return true;
-  if (const auto *CalleeFn = dyn_cast<Function>(GV);
-      CalleeFn && CalleeFn->hasFnAttribute(Attribute::Naked))
-    return true;
-  bool SameImage = GV->hasLocalLinkage() ||
-                   (GV->isDSOLocal() && !GV->isDeclarationForLinker() &&
-                    !GV->isInterposable());
-  return !SameImage;
-}
-
 /// Demand-driven backward liveness dataflow for global pointer `gp` (R1).
 /// Returns the exact set of GP-clobbering call instructions that must emit
 /// `mov r1 = rSaveGp` immediately after returning.
@@ -2606,7 +2635,7 @@ computeCallsNeedingGPRestore(const MachineFunction &MF,
   bool HasClobbersGP = false;
   for (const MachineBasicBlock &MBB : MF) {
     for (const MachineInstr &MI : MBB) {
-      if (callClobbersGP(MI, STI)) {
+      if (IA64InstrInfo::callClobbersGP(MI, STI)) {
         HasClobbersGP = true;
         break;
       }
@@ -2685,7 +2714,7 @@ computeCallsNeedingGPRestore(const MachineFunction &MF,
   for (const MachineBasicBlock &MBB : MF) {
     bool LiveR1 = LiveOutR1[&MBB];
     for (auto It = MBB.rbegin(), End = MBB.rend(); It != End; ++It) {
-      if (callClobbersGP(*It, STI) && LiveR1)
+      if (IA64InstrInfo::callClobbersGP(*It, STI) && LiveR1)
         NeedRestore.insert(&*It);
       LiveR1 = stepBackwardR1(*It, LiveR1);
     }
@@ -3377,7 +3406,10 @@ static bool runIA64ExpandPseudo(MachineFunction &MF,
       case IA64::PSEUDO_BR_IND: {
         const MachineOperand &TgtOp = MI.getOperand(0);
         Register TargetReg = TgtOp.getReg();
-        BuildMI(MBB, MI, DL, TII.get(IA64::MOV_TO_BR), IA64::B6)
+        MachineBasicBlock::iterator MovInsertIt = MBB.getFirstTerminator();
+        if (MovInsertIt == MBB.end())
+          MovInsertIt = MI;
+        BuildMI(MBB, MovInsertIt, DL, TII.get(IA64::MOV_TO_BR), IA64::B6)
             .addReg(TargetReg, getKillRegState(TgtOp.isKill()) |
                                    getUndefRegState(TgtOp.isUndef()))
             .addImm(0)

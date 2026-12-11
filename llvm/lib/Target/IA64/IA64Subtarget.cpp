@@ -80,6 +80,7 @@ void IA64Subtarget::overridePostRASchedPolicy(
   // front-end dispersal and downstream VLIW bundling pass.
   Policy.OnlyTopDown = true;
   Policy.OnlyBottomUp = false;
+  Policy.DisableLatencyHeuristic = false;
 }
 
 void IA64Subtarget::getCriticalPathRCs(RegClassVector &CriticalPathRCs) const {

@@ -237,6 +237,12 @@ public:
   bool isSchedulingBoundary(const MachineInstr &MI,
                             const MachineBasicBlock *MBB,
                             const MachineFunction &MF) const override;
+
+  /// Return true if executing \p MI can clobber the caller's global pointer
+  /// (r1). Only direct calls to non-interposable, non-naked same-module
+  /// Function definitions (without +constant-gp/+auto-pic mismatch) preserve
+  /// gp across the call.
+  static bool callClobbersGP(const MachineInstr &MI, const IA64Subtarget &STI);
 };
 
 } // end namespace llvm

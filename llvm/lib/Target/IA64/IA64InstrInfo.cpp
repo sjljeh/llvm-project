@@ -27,6 +27,7 @@
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/PseudoSourceValue.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/GlobalAlias.h"
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/MC/MCInst.h"
 #include "llvm/Support/CommandLine.h"
@@ -3822,6 +3823,29 @@ bool IA64InstrInfo::canPromotePredicatedInstr(
   if (MI.mayRaiseFPException())
     return false;
 
+  // Reject floating-point arithmetic/status ops even when TableGen lacks
+  // mayRaiseFPException: promoting a predicated sf1/sf0 FP instruction (such
+  // as Newton-Raphson `(p6) fnma.s1`) executes it unconditionally on special
+  // inputs, polluting ar.fpsr status flags and risking FP SWA traps.
+  if (IA64::getUnitKind(Flags) == IA64::UnitF || IA64::isFP(Flags)) {
+    switch (Opc) {
+    case IA64::FMERGE_S:
+    case IA64::FMERGE_NS:
+    case IA64::FMERGE_SE:
+    case IA64::FAND:
+    case IA64::FANDCM:
+    case IA64::FOR:
+    case IA64::FXOR:
+    case IA64::FSELECT:
+    case IA64::XMA_L:
+    case IA64::XMA_H:
+    case IA64::XMA_HU:
+      break;
+    default:
+      return false;
+    }
+  }
+
   if (MI.mayLoad() &&
       !isIA64LoadGuaranteedDereferenceable(*this, MI,
                                            /*AllowGeneralDerefMMO=*/false))
@@ -4150,6 +4174,26 @@ bool IA64InstrInfo::isSafeToHoistAcrossBranch(
   if (MI.mayRaiseFPException())
     return false;
 
+  if (!WillPredicate &&
+      (IA64::getUnitKind(Flags) == IA64::UnitF || IA64::isFP(Flags))) {
+    switch (Opc) {
+    case IA64::FMERGE_S:
+    case IA64::FMERGE_NS:
+    case IA64::FMERGE_SE:
+    case IA64::FAND:
+    case IA64::FANDCM:
+    case IA64::FOR:
+    case IA64::FXOR:
+    case IA64::FSELECT:
+    case IA64::XMA_L:
+    case IA64::XMA_H:
+    case IA64::XMA_HU:
+      break;
+    default:
+      return false;
+    }
+  }
+
   // Avoid hoisting compares in predicated mode (would upgrade to .unc).
   if (WillPredicate && (MI.isCompare() || !isPredicable(MI) || isPredicated(MI)))
     return false;
@@ -4206,4 +4250,73 @@ bool IA64InstrInfo::isSafeToHoistAcrossBranch(
     return false;
 
   return true;
+}
+
+bool IA64InstrInfo::callClobbersGP(const MachineInstr &MI,
+                                   const IA64Subtarget &STI) {
+  if (STI.hasConstantGP() || STI.hasAutoPIC())
+    return false;
+  unsigned Opc = MI.getOpcode();
+  if (Opc == IA64::PSEUDO_CHKSTK || Opc == IA64::PSEUDO_CHKSTK_REG ||
+      Opc == IA64::PSEUDO_TAIL_CALL)
+    return false;
+  if (!MI.isCall())
+    return false;
+  if (Opc != IA64::PSEUDO_CALL_DIRECT && Opc != IA64::PSEUDO_CALL_LONG)
+    return true;
+  if (MI.getNumOperands() < 1 || !MI.getOperand(0).isGlobal())
+    return true;
+  const GlobalValue *GV = MI.getOperand(0).getGlobal();
+  if (!GV)
+    return true;
+
+  // Peel non-interposable same-module GlobalAlias chains; reject GlobalIFunc,
+  // GlobalVariable, declarations, interposable symbols, and cross-DSO calls.
+  for (unsigned Depth = 0; Depth < 8; ++Depth) {
+    bool SameModuleNonInterposable =
+        !GV->isDeclarationForLinker() &&
+        (GV->hasLocalLinkage() ||
+         (GV->isDSOLocal() && !GV->isInterposable()));
+    if (!SameModuleNonInterposable)
+      return true;
+    const auto *GA = dyn_cast<GlobalAlias>(GV);
+    if (!GA)
+      break;
+    const Constant *Aliasee = GA->getAliasee();
+    if (!Aliasee)
+      return true;
+    GV = dyn_cast<GlobalValue>(Aliasee->stripPointerCasts());
+    if (!GV)
+      return true;
+  }
+
+  const auto *CalleeFn = dyn_cast<Function>(GV);
+  if (!CalleeFn || CalleeFn->isDeclarationForLinker() ||
+      CalleeFn->hasFnAttribute(Attribute::Naked))
+    return true;
+
+  // Reject same-module callees whose target-features enable +constant-gp or
+  // +auto-pic, since such callees omit their own gp save/restore around
+  // external calls while this caller does not assume constant GP.
+  if (CalleeFn->hasFnAttribute("target-features")) {
+    StringRef Features =
+        CalleeFn->getFnAttribute("target-features").getValueAsString();
+    bool CalleeConstGP = false;
+    bool CalleeAutoPIC = false;
+    SmallVector<StringRef, 8> FeatList;
+    Features.split(FeatList, ',', -1, /*KeepEmpty=*/false);
+    for (StringRef F : FeatList) {
+      if (F == "+constant-gp")
+        CalleeConstGP = true;
+      else if (F == "-constant-gp")
+        CalleeConstGP = false;
+      else if (F == "+auto-pic")
+        CalleeAutoPIC = true;
+      else if (F == "-auto-pic")
+        CalleeAutoPIC = false;
+    }
+    if (CalleeConstGP || CalleeAutoPIC)
+      return true;
+  }
+  return false;
 }

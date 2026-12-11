@@ -3038,29 +3038,6 @@ static bool optimizeMFNarrowingPeephole(MachineFunction &MF,
   return Changed;
 }
 
-static bool callClobbersGPPreSched(const MachineInstr &MI,
-                                   const IA64Subtarget &STI) {
-  if (STI.hasConstantGP() || STI.hasAutoPIC())
-    return false;
-  unsigned Opc = MI.getOpcode();
-  if (Opc == IA64::PSEUDO_CALL_INDIRECT)
-    return true;
-  if (Opc != IA64::PSEUDO_CALL_DIRECT && Opc != IA64::PSEUDO_CALL_LONG)
-    return false;
-  if (MI.getNumOperands() < 1 || !MI.getOperand(0).isGlobal())
-    return true;
-  const GlobalValue *GV = MI.getOperand(0).getGlobal();
-  if (!GV)
-    return true;
-  if (const auto *CalleeFn = dyn_cast<Function>(GV);
-      CalleeFn && CalleeFn->hasFnAttribute(Attribute::Naked))
-    return true;
-  bool SameImage = GV->hasLocalLinkage() ||
-                   (GV->isDSOLocal() && !GV->isDeclarationForLinker() &&
-                    !GV->isInterposable());
-  return !SameImage;
-}
-
 /// Insert `PSEUDO_GP_RESTORE` (hasSideEffects = 0, Defs = [R1]) right after
 /// GP-clobbering calls whose restored R1 is live, BEFORE PostMachineScheduler
 /// runs, so PostMachineScheduler can co-schedule `mov r1 = rSaveGp` alongside
@@ -3082,7 +3059,7 @@ static bool insertPreSchedGPRestores(MachineFunction &MF,
     for (const MachineInstr &MI : MBB) {
       if (MI.getOpcode() == IA64::PSEUDO_GP_SAVE)
         HasGPSave = true;
-      if (callClobbersGPPreSched(MI, STI))
+      if (IA64InstrInfo::callClobbersGP(MI, STI))
         HasClobbersGP = true;
     }
   }
@@ -3158,7 +3135,7 @@ static bool insertPreSchedGPRestores(MachineFunction &MF,
     bool LiveR1 = LiveOutR1[&MBB];
     SmallVector<MachineInstr *, 4> CallsToRestore;
     for (auto It = MBB.rbegin(), End = MBB.rend(); It != End; ++It) {
-      if (callClobbersGPPreSched(*It, STI) && LiveR1)
+      if (IA64InstrInfo::callClobbersGP(*It, STI) && LiveR1)
         CallsToRestore.push_back(&*It);
       LiveR1 = stepBackwardR1(*It, LiveR1);
     }
