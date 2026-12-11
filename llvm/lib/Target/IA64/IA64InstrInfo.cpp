@@ -20,9 +20,13 @@
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineMemOperand.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
+#include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalValue.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicsIA64.h"
 #include "llvm/MC/MCInst.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Target/TargetMachine.h"
 #include <utility>
 
 #define DEBUG_TYPE "ia64-instr-info"
@@ -304,6 +308,86 @@ void IA64InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
   }
 
   report_fatal_error("Unsupported IA-64 physical register copy");
+}
+
+static bool calleeMayClobberGPInIR(const Function &Callee,
+                                   const IA64Subtarget &CallerSTI,
+                                   const MachineFunction *CallerMF,
+                                   DenseMap<const Function *, bool> *Cache) {
+  if (Cache) {
+    if (auto It = Cache->find(&Callee); It != Cache->end())
+      return It->second;
+  }
+
+  bool Clobbers = false;
+  // On ELF Itanium C++ EH (non-funclet landing pads), an invoke landing pad
+  // may resume with a clobbered GP without restoring r1 before returning.
+  if (CallerSTI.isTargetELF() && Callee.hasPersonalityFn()) {
+    Clobbers = true;
+  } else if (CallerMF) {
+    // Reject callees compiled with per-function +constant-gp / +auto-pic that
+    // skip restoring r1 after their own external calls.
+    const auto &CalleeSTI =
+        CallerMF->getTarget().getSubtarget<IA64Subtarget>(Callee);
+    if (CalleeSTI.hasConstantGP() || CalleeSTI.hasAutoPIC())
+      Clobbers = true;
+  }
+
+  if (!Clobbers) {
+    for (const BasicBlock &BB : Callee) {
+      for (const Instruction &I : BB) {
+        if (const auto *CB = dyn_cast<CallBase>(&I)) {
+          if (CB->isInlineAsm()) {
+            Clobbers = true;
+            break;
+          }
+          if (const Function *Intr = CB->getCalledFunction()) {
+            if (Intr->getIntrinsicID() == Intrinsic::ia64_setreg) {
+              Clobbers = true;
+              break;
+            }
+          }
+        }
+      }
+      if (Clobbers)
+        break;
+    }
+  }
+
+  if (Cache)
+    (*Cache)[&Callee] = Clobbers;
+  return Clobbers;
+}
+
+bool IA64InstrInfo::callClobbersGP(const MachineInstr &MI,
+                                   const IA64Subtarget &STI,
+                                   DenseMap<const Function *, bool> *Cache) {
+  if (STI.hasConstantGP() || STI.hasAutoPIC())
+    return false;
+  unsigned Opc = MI.getOpcode();
+  if (Opc == IA64::PSEUDO_CHKSTK || Opc == IA64::PSEUDO_CHKSTK_REG ||
+      Opc == IA64::PSEUDO_TAIL_CALL)
+    return false;
+  if (Opc == IA64::PSEUDO_CALL_INDIRECT)
+    return true;
+  if (Opc == IA64::PSEUDO_CALL_DIRECT || Opc == IA64::PSEUDO_CALL_LONG) {
+    if (MI.getNumOperands() >= 1 && MI.getOperand(0).isGlobal() &&
+        MI.getOperand(0).getOffset() == 0) {
+      if (const auto *Callee =
+              dyn_cast<Function>(MI.getOperand(0).getGlobal())) {
+        // A strong, non-interposable, non-available_externally, non-naked
+        // dso_local definition in this translation unit shares our module GP
+        // and restores GP after any GP-clobbering call before returning.
+        if (Callee->isStrongDefinitionForLinker() && Callee->isDSOLocal() &&
+            !Callee->hasDLLImportStorageClass() &&
+            !Callee->hasFnAttribute(Attribute::Naked) &&
+            !calleeMayClobberGPInIR(*Callee, STI, MI.getMF(), Cache))
+          return false;
+      }
+    }
+    return true;
+  }
+  return true;
 }
 
 void IA64InstrInfo::storeRegToStackSlot(MachineBasicBlock &MBB,

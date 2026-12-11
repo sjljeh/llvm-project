@@ -51,7 +51,18 @@ def R0 : IA64Reg<0, "r0">, DwarfRegNum<[0]>;
 
 def R1 : IA64Reg<1, "r1", ["gp"]>, DwarfRegNum<[1]>;
 
-foreach I = 2-11 in
+foreach I = 2-3 in
+  def R#I : IA64Reg<I, "r"#I>, DwarfRegNum<[I]>;
+
+// Static callee-saved GRs incur explicit st8.spill/ld8.fill + ar.unat
+// save/restore overhead; mark CostPerUse = 1 so RAGreedy strongly prefers
+// volatile scratch GRs and hardware-managed RSE stacked locals (R32..R111).
+let CostPerUse = [1] in {
+  foreach I = 4-7 in
+    def R#I : IA64Reg<I, "r"#I>, DwarfRegNum<[I]>;
+}
+
+foreach I = 8-11 in
   def R#I : IA64Reg<I, "r"#I>, DwarfRegNum<[I]>;
 
 def R12 : IA64Reg<12, "r12", ["sp"]>, DwarfRegNum<[12]>;
@@ -225,10 +236,12 @@ def PSR_UM : IA64SpecReg<"psr.um">;
 //===----------------------------------------------------------------------===//
 
 // General Registers:
-// Allocation order prioritizes:
-//   1. Volatile static scratch GRs: R14..R31, R2..R3, R8..R11
-//   2. Stacked locals (RSE-preserved across calls): R32..R111 (80 regs)
-//   3. Static callee-saved GRs (last resort): R4..R7
+// 5-tier RSE-first allocation order:
+//   Tier 1: Pure volatile static scratch GRs: R14..R31 (18 regs, zero RSE cost)
+//   Tier 2: ABI-shared volatile scratch GRs: R2..R3 (GR0_3), R8..R11 (returns)
+//   Tier 3: Incoming stacked parameters: R32..R(32+NumIns-1) (already in `ins`)
+//   Tier 4: Stacked locals (RSE-preserved across calls): R(32+NumIns)..R111
+//   Tier 5: Static callee-saved GRs (CostPerUse = 1, last resort): R4..R7
 // Reserved / non-allocatable registers stay at the end: R0 (zero), R1 (gp),
 // R12 (sp), R13 (tp/TEB), R112 (dedicated SCRA-safe emergency scavenging /
 // BR-copy scratch local, compacted into RSE only if referenced), R113..R127

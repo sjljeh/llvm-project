@@ -19,6 +19,7 @@
 #include "IA64Subtarget.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/CodeGen/LiveRegMatrix.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
@@ -188,6 +189,29 @@ BitVector IA64RegisterInfo::getReservedRegs(const MachineFunction &MF) const {
         F.getFnAttribute("ia64-fixed-range").getValueAsString(), Reserved);
 
   return Reserved;
+}
+
+bool IA64RegisterInfo::getRegAllocationHints(
+    Register VirtReg, ArrayRef<MCPhysReg> Order,
+    SmallSetVector<MCPhysReg, 16> &Hints, const MachineFunction &MF,
+    const VirtRegMap *VRM, const LiveRegMatrix *Matrix) const {
+  // Preserve default copy-coalescing hints first (e.g. incoming r32..r39 or
+  // return r8..r11), but avoid hinting an unused static callee-saved GR r4..r7
+  // when RSE stacked locals are available.
+  bool HardHint = TargetRegisterInfo::getRegAllocationHints(
+      VirtReg, Order, Hints, MF, VRM, Matrix);
+  if (HardHint)
+    return true;
+
+  const MachineRegisterInfo &MRI = MF.getRegInfo();
+  if (MRI.getRegClass(VirtReg) == &IA64::GRRegClass && !Hints.empty()) {
+    Hints.remove_if([&](MCPhysReg Reg) {
+      return Reg >= IA64::R4 && Reg <= IA64::R7 &&
+             (!Matrix || !Matrix->isPhysRegUsed(Reg)) &&
+             !MRI.isPhysRegUsed(Reg);
+    });
+  }
+  return false;
 }
 
 bool IA64RegisterInfo::useFPForScavengingIndex(

@@ -73,6 +73,7 @@ namespace {
 class IA64AsmPrinter : public AsmPrinter {
   MCSymbol *CurrentCodeSym = nullptr;
   const MachineBasicBlock *CurrentPrologueMBB = nullptr;
+  IA64ScopeRSEInfo CurrentScopeRSE;
   bool InPrologue = false;
   bool InFunclet = false;
   bool EmittedUnwindBody = false;
@@ -183,27 +184,27 @@ class IA64AsmPrinter : public AsmPrinter {
   void flushPendingPrologueUnwind(const IA64MachineFunctionInfo &IA64MFI) {
     IA64TargetStreamer &TS = getTargetStreamer();
     if (PendingPfsSave) {
-      TS.emitUnwindSave("ar.pfs", IA64MFI.getSavePfsReg());
+      TS.emitUnwindSave("ar.pfs", CurrentScopeRSE.SavePfsReg);
       PendingPfsSave = false;
     }
     if (PendingRpSave) {
-      TS.emitUnwindSave("rp", IA64MFI.getSaveRpReg());
+      TS.emitUnwindSave("rp", CurrentScopeRSE.SaveRpReg);
       PendingRpSave = false;
     }
     if (PendingUnatSave) {
-      TS.emitUnwindSave("ar.unat", IA64MFI.getSaveUnatReg());
+      TS.emitUnwindSave("ar.unat", CurrentScopeRSE.SaveUnatReg);
       PendingUnatSave = false;
     }
     if (PendingPriUnatSave) {
-      TS.emitUnwindSave("@priunat", IA64MFI.getSavePriUnatReg());
+      TS.emitUnwindSave("@priunat", CurrentScopeRSE.SavePriUnatReg);
       PendingPriUnatSave = false;
     }
     if (PendingPrSave) {
-      TS.emitUnwindSave("pr", IA64MFI.getSavePrReg());
+      TS.emitUnwindSave("pr", CurrentScopeRSE.SavePrReg);
       PendingPrSave = false;
     }
     if (PendingVframe) {
-      TS.emitUnwindVframe(IA64MFI.getSaveSpReg());
+      TS.emitUnwindVframe(CurrentScopeRSE.SaveSpReg);
       PendingVframe = false;
     }
     if (PendingFframe) {
@@ -221,32 +222,32 @@ class IA64AsmPrinter : public AsmPrinter {
     unsigned Opc = Sub.getOpcode();
 
     if (PendingPfsSave && Opc == IA64::ALLOC) {
-      TS.emitUnwindSave("ar.pfs", IA64MFI.getSavePfsReg(), SubIdx);
+      TS.emitUnwindSave("ar.pfs", CurrentScopeRSE.SavePfsReg, SubIdx);
       PendingPfsSave = false;
     } else if (PendingRpSave && Opc == IA64::MOV_FROM_BR &&
                Sub.getNumOperands() >= 2 && Sub.getOperand(0).isReg() &&
-               Sub.getOperand(0).getReg() == IA64MFI.getSaveRpReg()) {
-      TS.emitUnwindSave("rp", IA64MFI.getSaveRpReg(), SubIdx);
+               Sub.getOperand(0).getReg() == CurrentScopeRSE.SaveRpReg) {
+      TS.emitUnwindSave("rp", CurrentScopeRSE.SaveRpReg, SubIdx);
       PendingRpSave = false;
     } else if (PendingUnatSave && Opc == IA64::MOV_FROM_AR_M &&
                Sub.getNumOperands() >= 2 && Sub.getOperand(0).isReg() &&
-               Sub.getOperand(0).getReg() == IA64MFI.getSaveUnatReg()) {
-      TS.emitUnwindSave("ar.unat", IA64MFI.getSaveUnatReg(), SubIdx);
+               Sub.getOperand(0).getReg() == CurrentScopeRSE.SaveUnatReg) {
+      TS.emitUnwindSave("ar.unat", CurrentScopeRSE.SaveUnatReg, SubIdx);
       PendingUnatSave = false;
     } else if (PendingPriUnatSave && Opc == IA64::MOV_FROM_AR_M &&
                Sub.getNumOperands() >= 2 && Sub.getOperand(0).isReg() &&
-               Sub.getOperand(0).getReg() == IA64MFI.getSavePriUnatReg()) {
-      TS.emitUnwindSave("@priunat", IA64MFI.getSavePriUnatReg(), SubIdx);
+               Sub.getOperand(0).getReg() == CurrentScopeRSE.SavePriUnatReg) {
+      TS.emitUnwindSave("@priunat", CurrentScopeRSE.SavePriUnatReg, SubIdx);
       PendingPriUnatSave = false;
     } else if (PendingPrSave && Opc == IA64::MOV_FROM_PR &&
                Sub.getNumOperands() >= 1 && Sub.getOperand(0).isReg() &&
-               Sub.getOperand(0).getReg() == IA64MFI.getSavePrReg()) {
-      TS.emitUnwindSave("pr", IA64MFI.getSavePrReg(), SubIdx);
+               Sub.getOperand(0).getReg() == CurrentScopeRSE.SavePrReg) {
+      TS.emitUnwindSave("pr", CurrentScopeRSE.SavePrReg, SubIdx);
       PendingPrSave = false;
     } else if (PendingVframe && Opc == IA64::ADDS &&
                Sub.getNumOperands() >= 3 && Sub.getOperand(0).isReg() &&
-               Sub.getOperand(0).getReg() == IA64MFI.getSaveSpReg()) {
-      TS.emitUnwindVframe(IA64MFI.getSaveSpReg(), SubIdx);
+               Sub.getOperand(0).getReg() == CurrentScopeRSE.SaveSpReg) {
+      TS.emitUnwindVframe(CurrentScopeRSE.SaveSpReg, SubIdx);
       PendingVframe = false;
     } else if (PendingFframe && (Opc == IA64::ADDS || Opc == IA64::ADD) &&
                Sub.getNumOperands() >= 1 && Sub.getOperand(0).isReg() &&
@@ -326,14 +327,16 @@ class IA64AsmPrinter : public AsmPrinter {
                  IA64::GRRegClass.contains(CS.getReg());
         });
 
+    CurrentScopeRSE = IA64MFI.getScopeRSEInfo(
+        StartMBB != EndMBB ? &*StartMBB : nullptr);
     PendingPfsSave =
-        IA64MFI.getUsesAlloc() && IA64MFI.getSavePfsReg().isValid();
-    PendingRpSave = IA64MFI.getSaveRpReg().isValid();
+        CurrentScopeRSE.UsesAlloc && CurrentScopeRSE.SavePfsReg.isValid();
+    PendingRpSave = CurrentScopeRSE.SaveRpReg.isValid();
     PendingUnatSave =
-        IA64MFI.getSaveUnatReg().isValid() && (!IsFunclet || HasGRSpill);
-    PendingPriUnatSave = !IsFunclet && IA64MFI.getSavePriUnatReg().isValid();
-    PendingPrSave = IA64MFI.getSavePrReg().isValid();
-    PendingVframe = !IsFunclet && HasFP && IA64MFI.getSaveSpReg().isValid();
+        CurrentScopeRSE.SaveUnatReg.isValid() && (!IsFunclet || HasGRSpill);
+    PendingPriUnatSave = CurrentScopeRSE.SavePriUnatReg.isValid();
+    PendingPrSave = CurrentScopeRSE.SavePrReg.isValid();
+    PendingVframe = !IsFunclet && HasFP && CurrentScopeRSE.SaveSpReg.isValid();
     PendingFframe = !PendingVframe && IA64MFI.getFixedFrameSize() > 0;
 
     PendingCSRSpills.clear();
