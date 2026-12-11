@@ -180,11 +180,11 @@ void IA64InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
     return;
   }
 
-  // GR -> PR: tbit.z p0, DestReg = SrcReg, 0 (tests bit 0 only, safe even
+  // GR -> PR: tbit.z.unc p0, DestReg = SrcReg, 0 (tests bit 0 only, safe even
   // with UndefinedBooleanContent; p0 != DestReg).
   if (IA64::PRRegClass.contains(DestReg) && IA64::GRRegClass.contains(SrcReg)) {
     assert(DestReg != IA64::P0 && "Cannot copy into hardwired p0");
-    BuildMI(MBB, MI, DL, get(IA64::TBIT_Z))
+    BuildMI(MBB, MI, DL, get(IA64::TBIT_Z_UNC))
         .addReg(IA64::P0, RegState::Define | RegState::Dead)
         .addReg(DestReg, RegState::Define | DestState)
         .addReg(SrcReg, SrcState)
@@ -1026,7 +1026,72 @@ MCInst IA64InstrInfo::getNop() const {
   return Nop;
 }
 
+bool IA64InstrInfo::isReMaterializableImpl(const MachineInstr &MI) const {
+  if (isPredicated(MI) || !MI.getNumOperands() || !MI.getOperand(0).isReg() ||
+      !MI.getOperand(0).getReg().isVirtual())
+    return false;
+
+  unsigned Opc = MI.getOpcode();
+  if (Opc == IA64::PSEUDO_FI_ADDR)
+    return MI.getNumOperands() >= 2;
+
+  const MachineFunction &MF = *MI.getMF();
+  const MachineRegisterInfo &MRI = MF.getRegInfo();
+  const auto *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>();
+  auto isGPInvariant = [&]() {
+    if (Subtarget.hasConstantGP())
+      return true;
+    if (IA64MFI && IA64MFI->getExpandedPseudos())
+      return false;
+    // On ELF Itanium C++ EH, an invoke landing pad may enter with clobbered gp.
+    if (Subtarget.isTargetELF() && MF.getFunction().hasPersonalityFn())
+      return false;
+    return MRI.isConstantPhysReg(IA64::R1);
+  };
+
+  if (Opc == IA64::PSEUDO_LOAD_GLOBAL_ADDR) {
+    if (MI.getNumOperands() < 2)
+      return false;
+    unsigned char Flags = MI.getOperand(1).getTargetFlags();
+    // Only rematerialize direct single-op address forms, not 2-op GOT loads.
+    if (Flags == IA64II::MO_SECREL || Flags == IA64II::MO_TPREL ||
+        Flags == IA64II::MO_DTPREL)
+      return true;
+    if (Flags == IA64II::MO_GPREL)
+      return isGPInvariant();
+    return false;
+  }
+  if (Opc == IA64::PSEUDO_LOAD_FPTR)
+    return false;
+
+  // Never rematerialize r1 (gp)-dependent ADDL/ADDS unless gp is invariant.
+  if (MI.readsRegister(IA64::R1, &RI)) {
+    if (!Subtarget.hasConstantGP() ||
+        (Opc != IA64::ADDL && Opc != IA64::ADDS))
+      return false;
+    for (const MachineOperand &MO : MI.operands()) {
+      if (MO.isReg() && MO.getReg().isPhysical() && MO.isUse() &&
+          MO.getReg() != IA64::R1 && !MRI.isConstantPhysReg(MO.getReg()))
+        return false;
+    }
+    return true;
+  }
+
+  return TargetInstrInfo::isReMaterializableImpl(MI);
+}
+
+bool IA64InstrInfo::isAsCheapAsAMove(const MachineInstr &MI) const {
+  if (isPredicated(MI))
+    return false;
+  if (MI.getOpcode() == IA64::PSEUDO_LOAD_GLOBAL_ADDR)
+    return MI.getNumOperands() >= 2 &&
+           MI.getOperand(1).getTargetFlags() == IA64II::MO_GPREL;
+  return MI.isAsCheapAsAMove();
+}
+
 bool IA64InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
+  if (expandIA64EarlyPseudo(MI, Subtarget, *this))
+    return true;
   if (MI.getOpcode() != TargetOpcode::LOAD_STACK_GUARD)
     return false;
 
@@ -1183,8 +1248,9 @@ unsigned IA64InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
 bool IA64InstrInfo::isSchedulingBoundary(const MachineInstr &MI,
                                          const MachineBasicBlock *MBB,
                                          const MachineFunction &MF) const {
-  if (MI.getOpcode() == IA64::STOP || MI.getOpcode() == IA64::STOP_TERM ||
-      MI.getOpcode() == IA64::ALLOC)
+  unsigned Opc = MI.getOpcode();
+  if (Opc == IA64::STOP || Opc == IA64::STOP_TERM || Opc == IA64::ALLOC ||
+      Opc == IA64::PSEUDO_SETREG)
     return true;
   return TargetInstrInfo::isSchedulingBoundary(MI, MBB, MF);
 }

@@ -19,6 +19,7 @@
 #include "IA64RegisterInfo.h"
 #include "IA64Subtarget.h"
 #include "IA64TargetMachine.h"
+#include "IA64TargetObjectFile.h"
 #include "MCTargetDesc/IA64BaseInfo.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/CodeGen/CallingConvLower.h"
@@ -373,22 +374,25 @@ static Register addLiveInReg(MachineFunction &MF, MCRegister PReg,
   return VReg;
 }
 
-static bool isSmallCOFFGlobal(const GlobalValue *GV, const DataLayout &DL) {
-  const auto *GVar = dyn_cast<GlobalVariable>(GV);
-  if (!GVar || GVar->isThreadLocal() || GVar->hasDLLImportStorageClass())
+static bool isSmallCOFFGlobal(const GlobalValue *GV, const TargetMachine &TM) {
+  if (TM.getCodeModel() == CodeModel::Large)
     return false;
-  // Respect explicit section placement (never emit GPREL22 against non-short
-  // custom sections like .data/.rdata).
+  const auto *GVar = dyn_cast<GlobalVariable>(GV);
+  if (!GVar || GVar->isThreadLocal() || GVar->hasDLLImportStorageClass() ||
+      GVar->hasComdat() || GVar->hasExternalWeakLinkage())
+    return false;
   if (GVar->hasSection()) {
     StringRef Sec = GVar->getSection();
-    return Sec == ".sdata" || Sec == ".srdata" || Sec == ".sbss";
+    return Sec == ".sdata" || Sec == ".srdata" || Sec == ".srodata" ||
+           Sec == ".sbss";
   }
   if (!GVar->hasInitializer() || !GVar->isStrongDefinitionForLinker())
     return false;
-  Type *ValTy = GVar->getValueType();
-  if (!ValTy->isSized())
+  if (GVar->isConstant() && GVar->getInitializer()->needsRelocation())
     return false;
-  return DL.getTypeAllocSize(ValTy) <= 8;
+  const auto *TLOF = static_cast<const IA64WinCOFFTargetObjectFile *>(
+      TM.getObjFileLowering());
+  return TLOF && TLOF->isGlobalInSmallSection(GVar, TM);
 }
 
 static MCRegister mapInRegToOutReg(MCRegister Reg) {
@@ -526,6 +530,16 @@ IA64TargetLowering::IA64TargetLowering(const TargetMachine &TM,
   setTruncStoreAction(MVT::f64, MVT::f32, Expand);
   setTruncStoreAction(MVT::f80, MVT::f32, Expand);
   setTruncStoreAction(MVT::f80, MVT::f64, Expand);
+
+  // Post-increment loads (imm9 / reg) and stores (imm9), keyed by MemVT.
+  for (MVT VT : {MVT::i8, MVT::i16, MVT::i32, MVT::i64, MVT::f32, MVT::f64}) {
+    setIndexedLoadAction(ISD::POST_INC, VT, Legal);
+    setIndexedStoreAction(ISD::POST_INC, VT, Legal);
+  }
+  if (STI.isTargetELF()) {
+    setIndexedLoadAction(ISD::POST_INC, MVT::f80, Legal);
+    setIndexedStoreAction(ISD::POST_INC, MVT::f80, Legal);
+  }
 
   // Floating-point operations.
   SmallVector<MVT, 3> FPVTs = {MVT::f32, MVT::f64};
@@ -753,6 +767,79 @@ bool IA64TargetLowering::isLegalAddressingMode(const DataLayout &DL,
   if (AM.Scale != 0 && !(AM.Scale == 1 && !AM.HasBaseReg))
     return false;
   return true;
+}
+
+bool IA64TargetLowering::getPostIndexedAddressParts(
+    SDNode *N, SDNode *Op, SDValue &Base, SDValue &Offset,
+    ISD::MemIndexedMode &AM, SelectionDAG &DAG) const {
+  bool IsLoad = false;
+  SDValue Ptr;
+  EVT ValVT, MemVT;
+  if (auto *LD = dyn_cast<LoadSDNode>(N)) {
+    if (LD->isVolatile() || LD->isAtomic())
+      return false;
+    ValVT = LD->getValueType(0);
+    MemVT = LD->getMemoryVT();
+    Ptr = LD->getBasePtr();
+    IsLoad = true;
+  } else if (auto *ST = dyn_cast<StoreSDNode>(N)) {
+    if (ST->isVolatile() || ST->isAtomic() ||
+        (ST->getValue().getValueType().isFloatingPoint() && ST->isTruncatingStore()))
+      return false;
+    ValVT = ST->getValue().getValueType();
+    MemVT = ST->getMemoryVT();
+    Ptr = ST->getBasePtr();
+  } else {
+    return false;
+  }
+
+  if (!isTypeLegal(ValVT) || isa<FrameIndexSDNode>(Ptr))
+    return false;
+  bool LegalMem = (ValVT == MVT::i64)
+                      ? (MemVT == MVT::i8 || MemVT == MVT::i16 ||
+                         MemVT == MVT::i32 || MemVT == MVT::i64)
+                      : (MemVT == MVT::f32 || MemVT == MVT::f64 ||
+                         (Subtarget.isTargetELF() && MemVT == MVT::f80));
+  if (!LegalMem)
+    return false;
+
+  if (Op->getOpcode() == ISD::ADD) {
+    SDValue Stride;
+    if (Op->getOperand(0) == Ptr)
+      Stride = Op->getOperand(1);
+    else if (Op->getOperand(1) == Ptr)
+      Stride = Op->getOperand(0);
+    else
+      return false;
+
+    if (auto *CN = dyn_cast<ConstantSDNode>(Stride)) {
+      int64_t Imm = CN->getSExtValue();
+      if (!isInt<9>(Imm) || Imm == 0)
+        return false;
+    } else if (!IsLoad || Stride.getValueType() != MVT::i64) {
+      // Stores only support signed 9-bit immediate post-increment (FmtM5/M10).
+      return false;
+    }
+    Base = Ptr;
+    Offset = Stride;
+    AM = ISD::POST_INC;
+    return true;
+  }
+
+  if (Op->getOpcode() == ISD::SUB && Op->getOperand(0) == Ptr) {
+    auto *CN = dyn_cast<ConstantSDNode>(Op->getOperand(1));
+    if (!CN || CN->getSExtValue() == std::numeric_limits<int64_t>::min())
+      return false;
+    int64_t NegImm = -CN->getSExtValue();
+    if (!isInt<9>(NegImm) || NegImm == 0)
+      return false;
+    Base = Ptr;
+    Offset =
+        DAG.getConstant(static_cast<uint64_t>(NegImm), SDLoc(Op), MVT::i64);
+    AM = ISD::POST_INC;
+    return true;
+  }
+  return false;
 }
 
 bool IA64TargetLowering::isOffsetFoldingLegal(
@@ -1691,6 +1778,83 @@ SDValue IA64TargetLowering::LowerReturn(
 // Custom Operation Lowering
 //===----------------------------------------------------------------------===//
 
+/// Synthesize `X * M` (M >= 1) in at most \p MaxOps 1-cycle IA-64 A-unit ops
+/// (`shladd`, `add`, `sub`, `shl`) to avoid the ~15-cycle `setf.sig + xma.l +
+/// getf.sig` round-trip.
+static SDValue synthesizeMulByPosConst(SDValue X, uint64_t M, unsigned MaxOps,
+                                       const SDLoc &DL, SelectionDAG &DAG) {
+  auto shl = [&](SDValue V, unsigned Sh) {
+    return DAG.getNode(ISD::SHL, DL, MVT::i64, V,
+                       DAG.getConstant(Sh, DL, MVT::i64));
+  };
+  auto shladd = [&](SDValue V, unsigned Sh, SDValue Add) {
+    return DAG.getNode(ISD::ADD, DL, MVT::i64, shl(V, Sh), Add);
+  };
+
+  if (M == 1)
+    return X;
+  if (MaxOps == 0)
+    return SDValue();
+
+  unsigned TZ = llvm::countr_zero(M);
+  if (TZ > 0) {
+    if (M == (1ULL << TZ))
+      return shl(X, TZ);
+    if (MaxOps < 2)
+      return SDValue();
+    if (SDValue Sub =
+            synthesizeMulByPosConst(X, M >> TZ, MaxOps - 1, DL, DAG))
+      return shl(Sub, TZ);
+    return SDValue();
+  }
+
+  // 1-op shladd: M in {3, 5, 9, 17}.
+  if (M == 3 || M == 5 || M == 9 || M == 17)
+    return shladd(X, llvm::countr_zero(M - 1), X);
+
+  if (MaxOps < 2)
+    return SDValue();
+
+  // 2-op: 2^k + 1 or 2^k - 1.
+  if (isPowerOf2_64(M - 1))
+    return DAG.getNode(ISD::ADD, DL, MVT::i64,
+                       shl(X, llvm::countr_zero(M - 1)), X);
+  if (M != ~0ULL && isPowerOf2_64(M + 1))
+    return DAG.getNode(ISD::SUB, DL, MVT::i64,
+                       shl(X, llvm::countr_zero(M + 1)), X);
+
+  // Factored shladd: M = F * Q for F in {3, 5, 9, 17}.
+  for (uint64_t F : {3ULL, 5ULL, 9ULL, 17ULL}) {
+    if (M % F == 0) {
+      if (SDValue Q =
+              synthesizeMulByPosConst(X, M / F, MaxOps - 1, DL, DAG))
+        return shladd(Q, llvm::countr_zero(F - 1), Q);
+    }
+  }
+
+  // Additive shladd: M = (A << s) + 1 for s in 1..4 (e.g. 11, 13, 19, 37, 41).
+  for (unsigned S = 1; S <= 4; ++S) {
+    if (((M - 1) & ((1ULL << S) - 1)) == 0) {
+      if (SDValue A =
+              synthesizeMulByPosConst(X, (M - 1) >> S, MaxOps - 1, DL, DAG))
+        return shladd(A, S, X);
+    }
+  }
+
+  // Subtractive: M = (A << s) - 1 for s in 1..4 when budget >= 3 (e.g. 23, 39).
+  if (MaxOps >= 3 && M != ~0ULL) {
+    for (unsigned S = 1; S <= 4; ++S) {
+      if (((M + 1) & ((1ULL << S) - 1)) == 0) {
+        if (SDValue A =
+                synthesizeMulByPosConst(X, (M + 1) >> S, MaxOps - 2, DL, DAG))
+          return DAG.getNode(ISD::SUB, DL, MVT::i64, shl(A, S), X);
+      }
+    }
+  }
+
+  return SDValue();
+}
+
 static SDValue lowerMulConstant(SDValue Op, SelectionDAG &DAG) {
   auto *CN = dyn_cast<ConstantSDNode>(Op.getOperand(1));
   if (!CN)
@@ -1707,72 +1871,17 @@ static SDValue lowerMulConstant(SDValue Op, SelectionDAG &DAG) {
   if (C == -1)
     return DAG.getNode(ISD::SUB, DL, MVT::i64,
                        DAG.getConstant(0, DL, MVT::i64), X);
+  if (C == std::numeric_limits<int64_t>::min())
+    return DAG.getNode(ISD::SHL, DL, MVT::i64, X,
+                       DAG.getConstant(63, DL, MVT::i64));
 
   bool Neg = (C < 0);
   uint64_t AbsC = Neg ? (0ULL - static_cast<uint64_t>(C))
                       : static_cast<uint64_t>(C);
-
-  auto shladd = [&](SDValue V, unsigned Sh, SDValue Add) {
-    SDValue Shifted = DAG.getNode(ISD::SHL, DL, MVT::i64, V,
-                                  DAG.getConstant(Sh, DL, MVT::i64));
-    return DAG.getNode(ISD::ADD, DL, MVT::i64, Shifted, Add);
-  };
-  auto shl = [&](SDValue V, unsigned Sh) {
-    return DAG.getNode(ISD::SHL, DL, MVT::i64, V,
-                       DAG.getConstant(Sh, DL, MVT::i64));
-  };
-
-  // Strength-reduce small constants into 1-2 cycle shladd/add/sub sequences
-  // instead of a ~15-cycle setf.sig + xma.l + getf.sig round-trip.
-  SDValue Res;
-  switch (AbsC) {
-  case 3:
-    Res = shladd(X, 1, X);
-    break;
-  case 5:
-    Res = shladd(X, 2, X);
-    break;
-  case 6:
-    Res = shl(shladd(X, 1, X), 1);
-    break;
-  case 7:
-    Res = DAG.getNode(ISD::SUB, DL, MVT::i64, shl(X, 3), X);
-    break;
-  case 9:
-    Res = shladd(X, 3, X);
-    break;
-  case 10:
-    Res = shl(shladd(X, 2, X), 1);
-    break;
-  case 12:
-    Res = shl(shladd(X, 1, X), 2);
-    break;
-  case 15: {
-    SDValue T3 = shladd(X, 1, X);
-    Res = shladd(T3, 2, T3);
-    break;
-  }
-  case 17:
-    Res = shladd(X, 4, X);
-    break;
-  case 18:
-    Res = shl(shladd(X, 3, X), 1);
-    break;
-  case 20:
-    Res = shl(shladd(X, 2, X), 2);
-    break;
-  case 24:
-    Res = shl(shladd(X, 1, X), 3);
-    break;
-  case 25: {
-    SDValue T5 = shladd(X, 2, X);
-    Res = shladd(T5, 2, T5);
-    break;
-  }
-  default:
+  // Allow up to 4 1-cycle ALU ops (3 when a final negation is needed).
+  SDValue Res = synthesizeMulByPosConst(X, AbsC, Neg ? 3U : 4U, DL, DAG);
+  if (!Res)
     return SDValue();
-  }
-
   if (Neg)
     Res = DAG.getNode(ISD::SUB, DL, MVT::i64, DAG.getConstant(0, DL, MVT::i64),
                       Res);
@@ -1801,7 +1910,7 @@ SDValue IA64TargetLowering::lowerGlobalAddress(SDValue Op,
     if (Subtarget.isTargetCOFF()) {
       if (GV->hasDLLImportStorageClass())
         Flags = IA64II::MO_DLLIMPORT;
-      else if (isSmallCOFFGlobal(GV, DAG.getDataLayout()))
+      else if (isSmallCOFFGlobal(GV, getTargetMachine()))
         Flags = IA64II::MO_GPREL;
       else
         Flags = IA64II::MO_LTOFF;
@@ -1834,6 +1943,21 @@ SDValue IA64TargetLowering::lowerConstantPool(SDValue Op,
   SDLoc DL(Op);
   unsigned Flags =
       Subtarget.isTargetCOFF() ? IA64II::MO_LTOFF : IA64II::MO_LTOFFX;
+  if (!N->isMachineConstantPoolEntry() &&
+      getTargetMachine().getCodeModel() != CodeModel::Large) {
+    if (const Constant *C = N->getConstVal();
+        C && C->getType()->isSized() && !C->needsRelocation()) {
+      uint64_t Size = DAG.getDataLayout().getTypeAllocSize(C->getType());
+      const auto *Obj = getTargetMachine().getObjFileLowering();
+      bool Small = Subtarget.isTargetCOFF()
+                       ? static_cast<const IA64WinCOFFTargetObjectFile *>(Obj)
+                             ->isInSmallSection(Size)
+                       : static_cast<const IA64ELFTargetObjectFile *>(Obj)
+                             ->isInSmallSection(Size);
+      if (Small)
+        Flags = IA64II::MO_GPREL;
+    }
+  }
   SDValue Target;
   if (N->isMachineConstantPoolEntry())
     Target = DAG.getTargetConstantPool(N->getMachineCPVal(), MVT::i64,

@@ -111,12 +111,17 @@ public:
                   MachineBasicBlock::iterator MI) const override;
   MCInst getNop() const override;
 
+  bool isAsCheapAsAMove(const MachineInstr &MI) const override;
+
   bool expandPostRAPseudo(MachineInstr &MI) const override;
 
   unsigned getInstSizeInBytes(const MachineInstr &MI) const override;
   bool isSchedulingBoundary(const MachineInstr &MI,
                             const MachineBasicBlock *MBB,
                             const MachineFunction &MF) const override;
+
+protected:
+  bool isReMaterializableImpl(const MachineInstr &MI) const override;
 };
 
 } // end namespace llvm

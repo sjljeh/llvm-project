@@ -82,6 +82,7 @@ void IA64ELFTargetObjectFile::initialize(MCContext &Ctx,
   TargetLoweringObjectFileELF::initialize(Ctx, TM, M);
 
   SSThreshold = readSmallDataLimit(M, /*DefaultLimit=*/8);
+  IsLargeCodeModel = (TM.getCodeModel() == CodeModel::Large);
 
   SmallDataSection = getContext().getELFSection(
       ".sdata", ELF::SHT_PROGBITS,
@@ -94,7 +95,7 @@ void IA64ELFTargetObjectFile::initialize(MCContext &Ctx,
 }
 
 bool IA64ELFTargetObjectFile::isInSmallSection(uint64_t Size) const {
-  return Size > 0 && Size <= SSThreshold;
+  return !IsLargeCodeModel && Size > 0 && Size <= SSThreshold;
 }
 
 bool IA64ELFTargetObjectFile::isGlobalInSmallSection(
@@ -145,6 +146,17 @@ MCSection *IA64ELFTargetObjectFile::SelectSectionForGlobal(
 
 MCSection *IA64ELFTargetObjectFile::getSectionForConstant(
     const DataLayout &DL, SectionKind Kind, const Constant *C, Align &Alignment,
+    const Function *F, StringRef SectionSuffix) const {
+  if (C && !Kind.isReadOnlyWithRel() &&
+      isInSmallSection(DL.getTypeAllocSize(C->getType())))
+    return SmallRODataSection;
+
+  return TargetLoweringObjectFileELF::getSectionForConstant(
+      DL, Kind, C, Alignment, F, SectionSuffix);
+}
+
+MCSection *IA64ELFTargetObjectFile::getSectionForConstant(
+    const DataLayout &DL, SectionKind Kind, const Constant *C, Align &Alignment,
     const Function *F) const {
   if (C && !Kind.isReadOnlyWithRel() &&
       isInSmallSection(DL.getTypeAllocSize(C->getType())))
@@ -164,6 +176,7 @@ void IA64WinCOFFTargetObjectFile::initialize(MCContext &Ctx,
   TargetLoweringObjectFileCOFF::initialize(Ctx, TM, M);
 
   SSThreshold = readSmallDataLimit(M, /*DefaultLimit=*/8);
+  IsLargeCodeModel = (TM.getCodeModel() == CodeModel::Large);
 
   SmallDataSection = getContext().getCOFFSection(
       ".sdata", COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
@@ -179,7 +192,7 @@ void IA64WinCOFFTargetObjectFile::initialize(MCContext &Ctx,
 }
 
 bool IA64WinCOFFTargetObjectFile::isInSmallSection(uint64_t Size) const {
-  return Size > 0 && Size <= SSThreshold;
+  return !IsLargeCodeModel && Size > 0 && Size <= SSThreshold;
 }
 
 bool IA64WinCOFFTargetObjectFile::isGlobalInSmallSection(

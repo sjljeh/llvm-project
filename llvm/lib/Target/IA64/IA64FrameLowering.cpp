@@ -1185,18 +1185,40 @@ static void compactRSEScope(MachineFunction &MF, MachineBasicBlock &ScopeEntry,
       SmallVector<MachineBasicBlock *, 16> WL;
       SmallPtrSet<const MachineBasicBlock *, 16> Queued;
       for (MachineBasicBlock *MBB : ScopeMBBs) {
+        // Track qualifying predicates under which OutReg has already been
+        // defined in MBB so a predicated def-then-use chain (e.g., if-converted
+        // `(p6) addl out0 = ...; (p6) ld8 out0 = [out0]`) is not misclassified
+        // as an upward-exposed live-in.
+        SmallVector<MCRegister, 4> DefPreds;
         for (const MachineInstr &MI : *MBB) {
           if (MI.isDebugInstr() || MI.isMetaInstruction())
             continue;
-          if (MI.readsRegister(OutReg, TRI)) {
-            if (!MBB->isLiveIn(OutReg))
-              MBB->addLiveIn(OutReg);
-            if (Queued.insert(MBB).second)
-              WL.push_back(MBB);
-            break;
+          MCRegister CurQP;
+          if (TII.isPredicated(MI)) {
+            int PIdx = MI.findFirstPredOperandIdx();
+            if (PIdx != -1 && MI.getOperand(PIdx).isReg() &&
+                MI.getOperand(PIdx).getReg().isPhysical())
+              CurQP = MI.getOperand(PIdx).getReg().asMCReg();
           }
-          if (!TII.isPredicated(MI) && MI.definesRegister(OutReg, TRI))
-            break;
+          if (MI.readsRegister(OutReg, TRI)) {
+            if (!CurQP || !llvm::is_contained(DefPreds, CurQP)) {
+              if (!MBB->isLiveIn(OutReg))
+                MBB->addLiveIn(OutReg);
+              if (Queued.insert(MBB).second)
+                WL.push_back(MBB);
+              break;
+            }
+          }
+          if (MI.definesRegister(OutReg, TRI)) {
+            if (!TII.isPredicated(MI))
+              break;
+            if (CurQP && !llvm::is_contained(DefPreds, CurQP))
+              DefPreds.push_back(CurQP);
+          }
+          // Invalidate any tracked predicate clobbered by MI.
+          llvm::erase_if(DefPreds, [&](MCRegister PReg) {
+            return IA64InstrInfo::instrClobbersPredReg(MI, PReg, TRI);
+          });
         }
       }
       while (!WL.empty()) {
