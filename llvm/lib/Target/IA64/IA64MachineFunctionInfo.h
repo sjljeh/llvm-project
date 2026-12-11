@@ -41,6 +41,7 @@ struct IA64ScopeRSEInfo {
   MCRegister SaveUnatReg;
   MCRegister SavePriUnatReg;
   MCRegister SavePrReg;
+  MCRegister SaveLcReg;
   MCRegister ScratchBRReg;
   bool UsesAlloc = false;
 };
@@ -78,6 +79,9 @@ class IA64MachineFunctionInfo : public MachineFunctionInfo {
 
   /// Stacked local GR assigned to bulk-save caller's preserved predicates (pr).
   MCRegister SavePrReg;
+
+  /// Stacked local GR assigned to save caller's loop count register (ar.lc).
+  MCRegister SaveLcReg;
 
   /// Dedicated compacted stacked local GR (from reserved r112) used as a
   /// SCRA-safe scratch temporary for PSEUDO_COPY_BR fallback expansion.
@@ -131,6 +135,18 @@ class IA64MachineFunctionInfo : public MachineFunctionInfo {
 
   /// True if callee-saved predicates (p1..p5, p16..p63) require saving pr.
   bool NeedsPrSave = false;
+
+  /// True if a br.ctop modulo-scheduled loop modifies callee-saved ar.lc.
+  bool NeedsLcSave = false;
+
+  /// True if this function contains a br.ctop / br.wtop software-pipelined
+  /// loop using hardware rotating registers (requires reserving f32..f127,
+  /// p16..p63, and saving ar.pfs / pr).
+  bool HasRotatingSWP = false;
+
+  /// Number of rotating stacked GRs (r32 .. r(32 + RotatingGRs - 1), always a
+  /// multiple of 8, matching `alloc`'s `sor * 8`).
+  unsigned RotatingGRs = 0;
 
   /// True once IA64ExpandPseudoPass has expanded all CodeGen pseudos.
   bool ExpandedPseudos = false;
@@ -200,6 +216,9 @@ public:
   MCRegister getSavePrReg() const { return SavePrReg; }
   void setSavePrReg(MCRegister Reg) { SavePrReg = Reg; }
 
+  MCRegister getSaveLcReg() const { return SaveLcReg; }
+  void setSaveLcReg(MCRegister Reg) { SaveLcReg = Reg; }
+
   MCRegister getScratchBRReg() const { return ScratchBRReg; }
   void setScratchBRReg(MCRegister Reg) { ScratchBRReg = Reg; }
 
@@ -265,6 +284,7 @@ public:
     Parent.SaveUnatReg = SaveUnatReg;
     Parent.SavePriUnatReg = SavePriUnatReg;
     Parent.SavePrReg = SavePrReg;
+    Parent.SaveLcReg = SaveLcReg;
     Parent.ScratchBRReg = ScratchBRReg;
     Parent.UsesAlloc = UsesAlloc;
     return Parent;
@@ -295,6 +315,18 @@ public:
 
   bool getNeedsPrSave() const { return NeedsPrSave; }
   void setNeedsPrSave(bool V) { NeedsPrSave = V; }
+
+  bool getNeedsLcSave() const { return NeedsLcSave; }
+  void setNeedsLcSave(bool V) { NeedsLcSave = V; }
+
+  bool getHasRotatingSWP() const { return HasRotatingSWP; }
+  void setHasRotatingSWP(bool V) { HasRotatingSWP = V; }
+
+  unsigned getRotatingGRs() const { return RotatingGRs; }
+  void setRotatingGRs(unsigned N) {
+    if (N > RotatingGRs)
+      RotatingGRs = N;
+  }
 
   bool getExpandedPseudos() const { return ExpandedPseudos; }
   void setExpandedPseudos(bool V) { ExpandedPseudos = V; }

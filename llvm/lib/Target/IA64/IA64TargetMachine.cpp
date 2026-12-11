@@ -34,7 +34,7 @@ static cl::opt<bool> EnableIA64IfCvt(
     cl::desc("Enable IA-64 post-RA if-conversion (EPIC predication)"));
 
 static cl::opt<bool> EnableIA64Pipeliner(
-    "ia64-enable-pipeliner", cl::init(false), cl::Hidden,
+    "ia64-enable-pipeliner", cl::init(true), cl::Hidden,
     cl::desc("Enable IA-64 MachinePipeliner (Swing Modulo Scheduling)"));
 
 bool llvm::isIA64IfCvtEnabled() { return EnableIA64IfCvt; }

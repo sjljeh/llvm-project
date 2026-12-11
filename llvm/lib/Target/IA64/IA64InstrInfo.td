@@ -2204,6 +2204,10 @@ let hasSideEffects = 1, SchedRW = [WriteSys] in {
 
   def PSEUDO_PR_SAVE      : IA64Pseudo<(outs), (ins)>;
   def PSEUDO_PR_RESTORE   : IA64Pseudo<(outs), (ins)>;
+  let Uses = [AR65] in
+  def PSEUDO_LC_SAVE      : IA64Pseudo<(outs), (ins)>;
+  let Defs = [AR65] in
+  def PSEUDO_LC_RESTORE   : IA64Pseudo<(outs), (ins)>;
 }
 
 // Frame-index address materialization & register spill/reload pseudos

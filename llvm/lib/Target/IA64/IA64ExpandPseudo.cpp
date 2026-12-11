@@ -1133,13 +1133,26 @@ static bool runIA64ExpandPseudo(MachineFunction &MF) {
         break;
       }
 
-      case IA64::PSEUDO_BR:
+      case IA64::PSEUDO_BR: {
+        // Elide a redundant fallthrough branch immediately following a
+        // modulo-scheduled loop branch (br.ctop / br.wtop) once block layout
+        // is final.
+        if (MI.getOperand(0).isMBB() &&
+            MBB.isLayoutSuccessor(MI.getOperand(0).getMBB()) &&
+            std::next(MI.getIterator()) == MBB.end() &&
+            MI.getIterator() != MBB.begin() &&
+            IA64::isModSchedBranch(std::prev(MI.getIterator())->getDesc().TSFlags)) {
+          MI.eraseFromParent();
+          Changed = true;
+          break;
+        }
         BuildMI(MBB, MI, DL, TII.get(IA64::BR_UNCOND_SPTK_FEW))
             .add(MI.getOperand(0))
             .setMIFlags(MIFlags);
         MI.eraseFromParent();
         Changed = true;
         break;
+      }
 
       case IA64::PSEUDO_BR_COND:
         BuildMI(MBB, MI, DL, TII.get(IA64::BR_COND_SPTK_FEW))

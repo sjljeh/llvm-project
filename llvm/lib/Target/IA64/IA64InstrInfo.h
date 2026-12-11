@@ -140,9 +140,15 @@ public:
   bool isProfitableToDupForIfCvt(MachineBasicBlock &MBB, unsigned NumCycles,
                                  BranchProbability Probability) const override;
 
-  // Software pipelining (Swing Modulo Scheduling) hook.
+  // Software pipelining (Swing Modulo Scheduling) hooks.
   std::unique_ptr<PipelinerLoopInfo>
   analyzeLoopForPipelining(MachineBasicBlock *LoopBB) const override;
+  DFAPacketizer *
+  CreateTargetScheduleState(const TargetSubtargetInfo &STI) const override;
+  std::optional<unsigned>
+  getOperandLatency(const InstrItineraryData *ItinData,
+                    const MachineInstr &DefMI, unsigned DefIdx,
+                    const MachineInstr &UseMI, unsigned UseIdx) const override;
 
   void insertNoop(MachineBasicBlock &MBB,
                   MachineBasicBlock::iterator MI) const override;
@@ -160,6 +166,12 @@ public:
 protected:
   bool isReMaterializableImpl(const MachineInstr &MI) const override;
 };
+
+/// Analyze a single-BB counted or while loop for IA-64 hardware rotating-
+/// register software pipelining (br.ctop / br.wtop) via MachinePipeliner.
+std::unique_ptr<TargetInstrInfo::PipelinerLoopInfo>
+createIA64PipelinerLoopInfo(MachineBasicBlock &LoopBB, const IA64InstrInfo &TII,
+                            const IA64Subtarget &STI);
 
 } // end namespace llvm
 

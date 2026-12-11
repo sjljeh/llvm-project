@@ -451,7 +451,10 @@ bool MachinePipelinerImpl::scheduleLoop(MachineLoop &L) {
   if (useSwingModuloScheduler())
     Changed = swingModuloScheduler(L);
 
-  if (useWindowScheduler(Changed))
+  if (Changed && !RegClassInfo->hasCurrentReservedRegs())
+    RegClassInfo->updateReservedRegs(MF->getRegInfo().getReservedRegs());
+
+  if (useWindowScheduler(Changed) && !LI.LoopPipelinerInfo->isWhileLoop())
     Changed = runWindowScheduler(L);
 
 #ifdef EXPENSIVE_CHECKS
@@ -967,11 +970,9 @@ void SwingSchedulerDAG::schedule() {
     });
     return;
   }
-  // Check that the maximum stage count is less than user-defined limit.
-  if (Opts.pipeliner_max_stages > -1 &&
-      (int)numStages > Opts.pipeliner_max_stages) {
-    LLVM_DEBUG(dbgs() << "numStages:" << numStages << ">"
-                      << Opts.pipeliner_max_stages
+  // Check that the maximum stage count is less than user-defined/policy limit.
+  if (Policy.MaxStages > -1 && (int)numStages > Policy.MaxStages) {
+    LLVM_DEBUG(dbgs() << "numStages:" << numStages << ">" << Policy.MaxStages
                       << " : too many stages, abort\n");
     NumFailLargeMaxStage++;
     ORE->emit([&]() {
@@ -979,7 +980,7 @@ void SwingSchedulerDAG::schedule() {
                  DEBUG_TYPE, "schedule", Loop.getStartLoc(), Loop.getHeader())
              << "Too many stages in schedule: "
              << ore::NV("numStages", (int)numStages) << " > "
-             << ore::NV("SwpMaxStages", Opts.pipeliner_max_stages)
+             << ore::NV("SwpMaxStages", Policy.MaxStages)
              << ". Refer to -pipeliner-max-stages.";
     });
     return;
@@ -1018,6 +1019,20 @@ void SwingSchedulerDAG::schedule() {
     MSTI.annotate();
     return;
   }
+  // Allow targets with hardware rotating registers (e.g., IA-64 br.ctop/br.wtop)
+  // to emit a single predicated kernel without software prolog/epilog copies.
+  if (NewInstrChanges.empty() &&
+      LoopPipelinerInfo->expandModuloSchedule(MF, MS, LIS, MDT)) {
+    ++NumPipelined;
+    return;
+  }
+  if (LoopPipelinerInfo->isWhileLoop()) {
+    LLVM_DEBUG(dbgs() << "While-loop requires target custom modulo schedule "
+                         "expander, abort pipelining\n");
+    Scheduled = false;
+    return;
+  }
+
   // ModuloScheduleExpander cannot rotate a chained loop-carried PHI recurrence
   // through the epilog and would emit a stale value on the last iteration.
   // The PeelingModuloScheduleExpander handles such loops correctly, but it
@@ -2865,6 +2880,7 @@ void SwingSchedulerDAG::initPolicy() {
   // After subtarget overrides, apply command line options.
   Policy.ShouldLimitRegPressure =
       valueOr(Opts.pipeliner_register_pressure, Policy.ShouldLimitRegPressure);
+  Policy.MaxStages = Opts.pipeliner_max_stages.value_or(Policy.MaxStages);
 }
 
 /// Process the nodes in the computed order and create the pipelined schedule
@@ -2938,8 +2954,8 @@ bool SwingSchedulerDAG::schedulePipeline(SMSchedule &Schedule) {
       // Even if we find a schedule, make sure the schedule doesn't exceed the
       // allowable number of stages. We keep trying if this happens.
       if (scheduleFound)
-        if (Opts.pipeliner_max_stages > -1 &&
-            Schedule.getMaxStageCount() > (unsigned)Opts.pipeliner_max_stages)
+        if (Policy.MaxStages > -1 &&
+            Schedule.getMaxStageCount() > (unsigned)Policy.MaxStages)
           scheduleFound = false;
 
       LLVM_DEBUG({
@@ -3643,6 +3659,18 @@ SmallPtrSet<SUnit *, 8> SMSchedule::computeUnpipelineableNodes(
 // and ensure that they are in stage 0.  If unable to do so, return false.
 bool SMSchedule::normalizeNonPipelinedInstructions(
     SwingSchedulerDAG *SSD, TargetInstrInfo::PipelinerLoopInfo *PLI) {
+  // For while-loops whose continuation predicate is computed inside the loop
+  // body, keep the loop-closing compare inside the DAG with full latencies and
+  // simply require it to be scheduled in Stage 0 so no iteration executes
+  // speculatively past loop exit.
+  if (PLI->isWhileLoop()) {
+    for (SUnit &SU : SSD->SUnits)
+      if (SU.isInstr() && PLI->shouldIgnoreForPipelining(SU.getInstr()) &&
+          stageScheduled(&SU) != 0)
+        return false;
+    return true;
+  }
+
   SmallPtrSet<SUnit *, 8> DNP = computeUnpipelineableNodes(SSD, PLI);
 
   int NewLastCycle = INT_MIN;

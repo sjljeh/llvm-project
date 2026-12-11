@@ -839,6 +839,15 @@ void RegionDAG::build(ArrayRef<MachineInstr *> Insts,
     // and is replayed after reload if chk.s traps.
     if (PrevN.IsChkS && isLegalPostChkSTailOp(CurN, RegionHasFrameDestroy))
       return 0;
+    // Modulo-scheduled branches (br.ctop / br.wtop) rotate GRs/FRs/PRs at the
+    // end of the instruction group; their implicit rotating-reg defs have zero
+    // WAW latency with same-group writes (only PR63 has an architectural WAW).
+    if (IA64::isModSchedBranch(CurN.TSFlags) && CurDef.IsImplicit &&
+        CurDef.Reg != IA64::P63 &&
+        ((CurDef.Reg >= IA64::R32 && CurDef.Reg <= IA64::R127) ||
+         (CurDef.Reg >= IA64::F32 && CurDef.Reg <= IA64::F127) ||
+         (CurDef.Reg >= IA64::P16 && CurDef.Reg <= IA64::P62)))
+      return 0;
     return 1;
   };
 
@@ -995,8 +1004,14 @@ void RegionDAG::build(ArrayRef<MachineInstr *> Insts,
       }
     }
     if (WritesWholePR) {
+      // Modulo-scheduled branches (br.ctop / br.wtop) allow same-group
+      // compares (e.g. `(p17) cmp.eq.unc p0, p16 = ...` feeding `(p16) br.wtop`)
+      // via the 0-cycle cmp->br bypass; only writes to p63 conflict (handled
+      // by per-register WAW above).
+      const unsigned WriterLat =
+          IA64::isModSchedBranch(CurN.TSFlags) ? 0U : 1U;
       for (unsigned Prev : LastPRWriters)
-        addEdge(Prev, I, /*Latency=*/1, /*IsDataDep=*/true);
+        addEdge(Prev, I, WriterLat, /*IsDataDep=*/true);
       for (unsigned Prev : LastPRReaders)
         addEdge(Prev, I, /*Latency=*/0, /*IsDataDep=*/true);
       LastPRWriters.clear();
