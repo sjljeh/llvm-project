@@ -86,6 +86,14 @@ public:
 
   bool isPredicated(const MachineInstr &MI) const override;
   bool isPredicable(const MachineInstr &MI) const override;
+  bool hasPredicatePartitionGraph() const override { return true; }
+  Register extractPredicate(const MachineInstr &MI,
+                            bool &IsInverted) const override;
+  PredicateDefInfo
+  analyzeComparePredicate(const MachineInstr &MI) const override;
+  bool isUncondPredicateDef(const MachineInstr &MI) const override;
+  bool isParallelPredicateDef(const MachineInstr &MI) const override;
+  bool isPredicateBarrier(const MachineInstr &MI) const override;
   bool PredicateInstruction(MachineInstr &MI,
                             ArrayRef<MachineOperand> Pred) const override;
   bool SubsumesPredicate(ArrayRef<MachineOperand> Pred1,

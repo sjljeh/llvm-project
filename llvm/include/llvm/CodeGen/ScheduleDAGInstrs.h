@@ -27,6 +27,7 @@
 #include "llvm/Support/Compiler.h"
 #include <cassert>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -41,6 +42,7 @@ namespace llvm {
   class MachineInstr;
   class MachineLoopInfo;
   class MachineOperand;
+  class MachinePredicateGraph;
   struct MCSchedClassDesc;
   class PressureDiffs;
   class PseudoSourceValue;
@@ -204,12 +206,21 @@ namespace llvm {
     /// Set of live physical registers for updating kill flags.
     LiveRegUnits LiveRegs;
 
+    /// Optional per-block Predicate Partition Graph (populated during
+    /// buildSchedGraph when TII->hasPredicatePartitionGraph() returns true).
+    std::unique_ptr<MachinePredicateGraph> MPG;
+    bool HasLiveIntervals = false;
+
   public:
     explicit ScheduleDAGInstrs(MachineFunction &mf,
                                const MachineLoopInfo *mli,
                                bool RemoveKillFlags = false);
 
-    ~ScheduleDAGInstrs() override = default;
+    ~ScheduleDAGInstrs() override;
+
+    /// Returns the Predicate Partition Graph for the current block, or nullptr
+    /// if predicate partition analysis is not enabled for this target.
+    const MachinePredicateGraph *getPredicateGraph() const { return MPG.get(); }
 
     /// Gets the machine model for instruction scheduling.
     const TargetSchedModel *getSchedModel() const { return &SchedModel; }
@@ -341,6 +352,22 @@ namespace llvm {
 
     /// Returns true if the def register in \p MO has no uses.
     bool deadDefHasNoUse(const MachineOperand &MO);
+
+    /// Return true if \p MI belongs to an instruction class whose register
+    /// dependencies must never be pruned or bypassed by predicate analysis.
+    bool isNonPrunablePredDepInstr(const MachineInstr &MI) const;
+
+    /// Return true if a WAW (Output) or WAR (Anti) register dependency on
+    /// \p Reg between \p SU1 and \p SU2 can be safely suppressed using MPG.
+    bool canPrunePredicatedRegDep(const SUnit *SU1, const SUnit *SU2,
+                                  Register Reg, bool Def1IsDead,
+                                  bool Def2IsDead) const;
+
+    /// Return true if a definition at \p DefMI unconditionally dominates the
+    /// execution of \p LaterSU so \p DefMI kills \p LaterSU's register state
+    /// during bottom-up DAG construction.
+    bool defKillsLaterSUnit(const MachineInstr &DefMI,
+                            const SUnit *LaterSU) const;
   };
 
   /// Creates a new SUnit and return a ptr to it.
