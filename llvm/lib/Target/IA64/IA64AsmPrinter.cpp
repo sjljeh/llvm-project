@@ -61,9 +61,12 @@
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/PassRegistry.h"
 #include "llvm/Support/Compiler.h"
+#include "llvm/Support/IA64Unwind.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
 #include <initializer_list>
 #include <iterator>
+#include <optional>
 
 #define DEBUG_TYPE "asm-printer"
 
@@ -193,6 +196,46 @@ class IA64AsmPrinter : public AsmPrinter {
   IA64TargetStreamer &getTargetStreamer() const {
     return static_cast<IA64TargetStreamer &>(
         *OutStreamer->getTargetStreamer());
+  }
+
+  /// Return the signed 32-bit psp-relative /GS cookie offset when the current
+  /// Windows COFF procedure uses __GSHandlerCheck without a separate EH
+  /// personality (matching WinException::getNTUWGSCookieOffset).
+  std::optional<int32_t> getSplitGSCookieOffset() const {
+    if (!TM.getTargetTriple().isOSBinFormatCOFF() ||
+        !TM.getTargetTriple().isOSMSVCRT() || !MF->usesWindowsUnwindInfo() ||
+        MF->getFunction().hasPersonalityFn())
+      return std::nullopt;
+    const MachineFrameInfo &MFI = MF->getFrameInfo();
+    if (!MFI.hasStackProtectorIndex())
+      return std::nullopt;
+    if (MF->getSubtarget().getRegisterInfo()->hasStackRealignment(*MF))
+      return std::nullopt;
+    int64_t Off = MFI.getObjectOffset(MFI.getStackProtectorIndex());
+    if (!isInt<32>(Off) || (Off & 7) != 0)
+      return std::nullopt;
+    return static_cast<int32_t>(Off);
+  }
+
+  void attachSplitGSHandlerIfNeeded(IA64TargetStreamer &TS) {
+    if (!getSplitGSCookieOffset())
+      return;
+    TS.setUnwindFlags(IA64Unwind::UNW_FLAG_EHANDLER |
+                      IA64Unwind::UNW_FLAG_UHANDLER);
+    TS.emitUnwindPersonality(OutContext.getOrCreateSymbol("__GSHandlerCheck"));
+  }
+
+  void emitSplitGSHandlerDataIfNeeded() {
+    auto Off = getSplitGSCookieOffset();
+    if (!Off)
+      return;
+    auto SavedSec = OutStreamer->getCurrentSection();
+    getTargetStreamer().emitUnwindHandlerData();
+    if (OutStreamer->isVerboseAsm())
+      OutStreamer->AddComment("GS handler data (cookie offset | flags)");
+    OutStreamer->emitInt32(static_cast<uint32_t>(*Off));
+    if (SavedSec.first && OutStreamer->getCurrentSection() != SavedSec)
+      OutStreamer->switchSection(SavedSec.first, SavedSec.second);
   }
 
   void closePrologueAndOpenBody(const IA64MachineFunctionInfo &IA64MFI) {
@@ -609,8 +652,7 @@ public:
 
   bool hasExplicitWinCFIRanges() const override {
     return MF && MF->hasBBSections() && !MF->hasEHFunclets() &&
-           !MF->getFunction().hasPersonalityFn() &&
-           !MF->getFrameInfo().hasStackProtectorIndex();
+           !MF->getFunction().hasPersonalityFn();
   }
 
   void emitStartOfAsmFile(Module &M) override {
@@ -769,6 +811,8 @@ public:
         TS.emitProc({CurrentCodeSym});
       CurrentCodeSym->redefineIfPossible();
       OutStreamer->emitLabel(CurrentCodeSym);
+      if (hasExplicitWinCFIRanges())
+        attachSplitGSHandlerIfNeeded(TS);
       return;
     }
 
@@ -828,6 +872,7 @@ public:
       CurrentColdSym = MBB.getSymbol();
       TS.emitSplitColdProc(CurrentColdSym);
       InColdSectionProc = true;
+      attachSplitGSHandlerIfNeeded(TS);
       TS.emitUnwindPrologue(0, -1);
       if (!(ShrinkWrapped && OutsideFrameMBBs.count(&MBB)))
         emitClonedParentPrologueUnwind(IA64MFI);
@@ -870,6 +915,7 @@ public:
     IA64TargetStreamer &TS = getTargetStreamer();
 
     if (InColdSectionProc) {
+      emitSplitGSHandlerDataIfNeeded();
       TS.emitEndp({CurrentColdSym});
       InColdSectionProc = false;
       CurrentColdSym = nullptr;
@@ -881,6 +927,7 @@ public:
         !NextMBBI->isEHFuncletEntry() && !ParentProcClosedEarly) {
       if (!EmittedUnwindBody)
         closePrologueAndOpenBody(IA64MFI);
+      emitSplitGSHandlerDataIfNeeded();
       TS.emitEndp({CurrentCodeSym ? CurrentCodeSym : CurrentFnSym});
       ParentProcClosedEarly = true;
     }
@@ -895,6 +942,7 @@ public:
       closePrologueAndOpenBody(IA64MFI);
 
     if (InColdSectionProc) {
+      emitSplitGSHandlerDataIfNeeded();
       TS.emitEndp({CurrentColdSym});
       InColdSectionProc = false;
       CurrentColdSym = nullptr;
@@ -906,8 +954,11 @@ public:
     // the hot parent `.proc` was already closed before entering `.text$zy` /
     // `.text.split.<fn>`.
     if (!ParentProcClosedEarly &&
-        (!MF->usesWindowsUnwindInfo() || hasExplicitWinCFIRanges()))
+        (!MF->usesWindowsUnwindInfo() || hasExplicitWinCFIRanges())) {
+      if (hasExplicitWinCFIRanges())
+        emitSplitGSHandlerDataIfNeeded();
       TS.emitEndp({CurrentCodeSym ? CurrentCodeSym : CurrentFnSym});
+    }
     CurrentCodeSym = nullptr;
     CurrentColdSym = nullptr;
     InFunclet = false;

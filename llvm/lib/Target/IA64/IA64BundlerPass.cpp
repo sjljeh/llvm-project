@@ -3589,6 +3589,9 @@ static bool runIA64BundlerPass(MachineFunction &MF) {
   unsigned BundleAddrParity = 0;
 
   for (MachineBasicBlock &MBB : MF) {
+    const bool PreAlignParityKnown = ParityKnown;
+    const unsigned PreAlignParity = BundleAddrParity;
+    bool Applied32BAlign = false;
     if (&MBB != &MF.front()) {
       const Align MBBAlign = MBB.getAlignment();
       if (MBB.isBeginSection() || MBB.isEHFuncletEntry()) {
@@ -3599,6 +3602,7 @@ static bool runIA64BundlerPass(MachineFunction &MF) {
         if (MBB.getMaxBytesForAlignment() == 0) {
           BundleAddrParity = 0;
           ParityKnown = true;
+          Applied32BAlign = true;
         } else {
           ParityKnown = false;
         }
@@ -3815,6 +3819,52 @@ static bool runIA64BundlerPass(MachineFunction &MF) {
       Changed = true;
     } else {
       forceStopOnLastBundle(LastBundleHeader, AtGroupStart, Cycle, Changed);
+    }
+
+    // Downgrade 32-byte loop alignment to 16-byte bundle alignment when Bundle
+    // 0 already ends Cycle 0 (either via an end-of-bundle stop or a mid-bundle
+    // stop): a 32-byte fetch line yields zero extra Cycle 0 issue width, so a
+    // 3-NOP alignment padding bundle is pure waste. On Poulson, keep 32-byte
+    // alignment if any bundle in MBB relied on assumed even parity for `.mi;i`.
+    if (MBB.getAlignment() >= Align(32) && !MBB.isEntryBlock() &&
+        !MBB.isBeginSection() && !MBB.isEHFuncletEntry() &&
+        !MBB.hasAddressTaken()) {
+      bool Cycle0EndsInBundle0 = false;
+      bool HasMidStopMII = false;
+      bool SawFirstBundle = false;
+      for (const MachineInstr &MI : MBB) {
+        if (isTransparentMeta(MI) || MI.isPosition())
+          continue;
+        if (!MI.isBundle() || MI.getNumOperands() < 1 ||
+            !MI.getOperand(0).isImm()) {
+          if (!SawFirstBundle)
+            break;
+          continue;
+        }
+        uint8_t T = static_cast<uint8_t>(MI.getOperand(0).getImm());
+        if (!SawFirstBundle) {
+          SawFirstBundle = true;
+          Cycle0EndsInBundle0 =
+              ((T & 1U) != 0) || (IA64::getTemplateInfo(T).MidStopSlot >= 0);
+          if (!Cycle0EndsInBundle0)
+            break;
+        }
+        if ((T & ~1U) == 0x02)
+          HasMidStopMII = true;
+      }
+      bool ParityChangeSafe =
+          !Limits.AvoidEvenMII || !Applied32BAlign ||
+          (PreAlignParityKnown && PreAlignParity == 0) || !HasMidStopMII;
+      if (Cycle0EndsInBundle0 && ParityChangeSafe) {
+        MBB.setAlignment(Align(16));
+        if (Applied32BAlign && ParityKnown) {
+          ParityKnown = PreAlignParityKnown;
+          BundleAddrParity = (PreAlignParity ^ BundleAddrParity) & 1U;
+        } else if (Applied32BAlign) {
+          ParityKnown = false;
+        }
+        Changed = true;
+      }
     }
   }
 

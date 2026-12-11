@@ -190,6 +190,8 @@ public:
 
   bool needsFixedCatchObjects() const override { return false; }
 
+  bool useLoadStackGuardNode(const Module &M) const override { return true; }
+
   Register
   getExceptionPointerRegister(ExceptionHandling EH,
                               const Constant *PersonalityFn) const override;

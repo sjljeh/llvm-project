@@ -59,6 +59,7 @@
 #include "llvm/Support/BranchProbability.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/MathExtras.h"
 #include <algorithm>
 #include <iterator>
 #include <memory>
@@ -229,36 +230,69 @@ static bool isHoistableAddrAdds(const MachineInstr &MI, MCRegister &OutDst,
   return OutDst != OutBase;
 }
 
-/// Identify blocks that execute before a shrink-wrapped prologue so control
-/// speculation never hoists stacked/CSR accesses into a pre-prologue block.
-static void computeShrinkWrapPrePrologueMBBs(
+/// Identify blocks that execute outside a shrink-wrapped frame (both
+/// pre-prologue blocks reachable from entry without crossing PrologueMBB and
+/// post-epilogue blocks reachable after FrameDestroy restores), matching
+/// IA64AsmPrinter's unwind state tracking.
+static void computeShrinkWrapOutsideFrameMBBs(
     const MachineFunction &MF,
-    SmallPtrSetImpl<const MachineBasicBlock *> &PrePrologueMBBs) {
+    SmallPtrSetImpl<const MachineBasicBlock *> &OutsideFrameMBBs,
+    const MachineBasicBlock **OutPrologueMBB = nullptr,
+    bool *OutMultiplePrologues = nullptr) {
+  if (OutPrologueMBB)
+    *OutPrologueMBB = nullptr;
+  if (OutMultiplePrologues)
+    *OutMultiplePrologues = false;
   if (MF.empty())
     return;
+
   const MachineBasicBlock *PrologueMBB = nullptr;
+  SmallVector<const MachineBasicBlock *, 4> RestoreMBBs;
   for (const MachineBasicBlock &MBB : MF) {
+    bool HasSetup = false;
+    bool HasDestroy = false;
     for (const MachineInstr &MI : MBB) {
-      if (MI.getFlag(MachineInstr::FrameSetup)) {
-        PrologueMBB = &MBB;
-        break;
-      }
+      if (MI.getFlag(MachineInstr::FrameSetup))
+        HasSetup = true;
+      if (MI.getFlag(MachineInstr::FrameDestroy))
+        HasDestroy = true;
     }
-    if (PrologueMBB)
-      break;
+    if (HasSetup) {
+      if (!PrologueMBB)
+        PrologueMBB = &MBB;
+      else if (PrologueMBB != &MBB && OutMultiplePrologues)
+        *OutMultiplePrologues = true;
+    }
+    if (HasDestroy)
+      RestoreMBBs.push_back(&MBB);
   }
+  if (OutPrologueMBB)
+    *OutPrologueMBB = PrologueMBB;
   if (!PrologueMBB || PrologueMBB == &MF.front())
     return;
 
   SmallVector<const MachineBasicBlock *, 16> Worklist;
   Worklist.push_back(&MF.front());
-  PrePrologueMBBs.insert(&MF.front());
+  OutsideFrameMBBs.insert(&MF.front());
   while (!Worklist.empty()) {
     const MachineBasicBlock *Cur = Worklist.pop_back_val();
     for (const MachineBasicBlock *Succ : Cur->successors()) {
       if (Succ == PrologueMBB)
         continue;
-      if (PrePrologueMBBs.insert(Succ).second)
+      if (OutsideFrameMBBs.insert(Succ).second)
+        Worklist.push_back(Succ);
+    }
+  }
+  for (const MachineBasicBlock *RMBB : RestoreMBBs) {
+    for (const MachineBasicBlock *Succ : RMBB->successors()) {
+      if (Succ != PrologueMBB && OutsideFrameMBBs.insert(Succ).second)
+        Worklist.push_back(Succ);
+    }
+  }
+  while (!Worklist.empty()) {
+    const MachineBasicBlock *Cur = Worklist.pop_back_val();
+    for (const MachineBasicBlock *Succ : Cur->successors()) {
+      if (Succ != PrologueMBB && OutsideFrameMBBs.insert(Succ).second)
         Worklist.push_back(Succ);
     }
   }
@@ -303,7 +337,7 @@ static bool runIA64ControlSpec(MachineFunction &MF) {
     return false;
 
   SmallPtrSet<const MachineBasicBlock *, 16> PrePrologueMBBs;
-  computeShrinkWrapPrePrologueMBBs(MF, PrePrologueMBBs);
+  computeShrinkWrapOutsideFrameMBBs(MF, PrePrologueMBBs);
 
   bool Changed = false;
 
@@ -928,24 +962,40 @@ static void clearKillAndDeadFlags(MachineInstr &MI) {
   }
 }
 
-static bool isEligibleForColdSectionSplit(const MachineFunction &MF) {
+static bool isEligibleForColdSectionSplit(const MachineFunction &MF,
+                                          bool AnyRecFromOutsideFrame) {
   if (!EnableIA64ColdSectionSplit || MF.hasBBSections() || MF.hasEHFunclets() ||
-      MF.getFrameInfo().hasStackProtectorIndex())
+      AnyRecFromOutsideFrame)
     return false;
   const Function &F = MF.getFunction();
   if (F.hasPersonalityFn() || F.hasFnAttribute(Attribute::Naked) ||
       F.hasSection())
     return false;
 
-  // Keep cold recovery blocks inside the ±16 MiB chk.s / br25 displacement
-  // window and skip shrink-wrapped functions whose entry lacks FrameSetup so
-  // every split cold `.proc` cleanly clones the entry prologue unwind state.
-  bool EntryHasFrameSetup = blockHasFlag(MF.front(), MachineInstr::FrameSetup);
-  unsigned TotalInsts = 0;
-  for (const MachineBasicBlock &MBB : MF) {
-    if (&MBB != &MF.front() && !EntryHasFrameSetup &&
-        blockHasFlag(MBB, MachineInstr::FrameSetup))
+  // On /GS functions, verify the stack-protector cookie offset can be encoded
+  // cleanly in Windows IA-64 .xdata (32-bit signed, 8-byte aligned, no dynamic
+  // stack realignment); otherwise fall back to keeping recovery blocks inline.
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  if (MFI.hasStackProtectorIndex()) {
+    if (MF.getSubtarget().getRegisterInfo()->hasStackRealignment(MF))
       return false;
+    int64_t Off = MFI.getObjectOffset(MFI.getStackProtectorIndex());
+    if (!isInt<32>(Off) || (Off & 7) != 0)
+      return false;
+  }
+
+  // Keep cold recovery blocks inside the ±16 MiB chk.s / br25 displacement
+  // window and require at most one prologue block so every split cold `.proc`
+  // cleanly clones the parent function's single prologue unwind state.
+  unsigned TotalInsts = 0;
+  const MachineBasicBlock *PrologueMBB = nullptr;
+  for (const MachineBasicBlock &MBB : MF) {
+    if (blockHasFlag(MBB, MachineInstr::FrameSetup)) {
+      if (!PrologueMBB)
+        PrologueMBB = &MBB;
+      else if (PrologueMBB != &MBB)
+        return false;
+    }
     TotalInsts += MBB.size();
   }
   return MF.size() < 4096 && TotalInsts < 65536;
@@ -956,10 +1006,20 @@ static bool runIA64EmitRecoveryBlocks(MachineFunction &MF) {
   const IA64InstrInfo &TII = *STI.getInstrInfo();
   const TargetRegisterInfo *TRI = STI.getRegisterInfo();
 
+  SmallPtrSet<const MachineBasicBlock *, 16> OutsideFrameMBBs;
+  const MachineBasicBlock *PrologueMBB = nullptr;
+  bool MultiplePrologues = false;
+  computeShrinkWrapOutsideFrameMBBs(MF, OutsideFrameMBBs, &PrologueMBB,
+                                    &MultiplePrologues);
+  bool AnyRecFromOutsideFrame = MultiplePrologues;
+
   SmallVector<MachineBasicBlock *, 16> Worklist;
   for (MachineBasicBlock &MBB : MF) {
     for (const MachineInstr &MI : MBB) {
       if (isPseudoChkS(MI.getOpcode())) {
+        if (OutsideFrameMBBs.contains(&MBB) ||
+            (PrologueMBB && PrologueMBB != &MF.front() && &MBB == PrologueMBB))
+          AnyRecFromOutsideFrame = true;
         Worklist.push_back(&MBB);
         break;
       }
@@ -1165,7 +1225,8 @@ static bool runIA64EmitRecoveryBlocks(MachineFunction &MF) {
 
   // Assign cold recovery blocks at the tail of MF to `.text$zy` (WinCOFF) or
   // `.text.split.<fn>` (ELF) when eligible.
-  if (!CreatedRecBBs.empty() && isEligibleForColdSectionSplit(MF)) {
+  if (!CreatedRecBBs.empty() &&
+      isEligibleForColdSectionSplit(MF, AnyRecFromOutsideFrame)) {
     CreatedRecBBs.front()->setAlignment(Align(16));
     for (MachineBasicBlock *RecBB : CreatedRecBBs) {
       RecBB->setSectionID(MBBSectionID::ColdSectionID);

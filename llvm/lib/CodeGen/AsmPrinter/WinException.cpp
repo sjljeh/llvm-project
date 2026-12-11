@@ -744,7 +744,9 @@ void WinException::beginFunclet(const MachineBasicBlock &MBB, MCSymbol *Sym) {
     if (!CurrentFuncletEntry->isCleanupFuncletEntry())
       Asm->OutStreamer->emitWinEHHandler(PersHandlerSym, HandlerUnwind,
                                          HandlerExcept);
-  } else if (GSCookieOffset && !MBB.isEHFuncletEntry()) {
+  } else if (GSCookieOffset && !MBB.isEHFuncletEntry() &&
+             (!HasExplicitWinCFIRanges ||
+              Asm->OutStreamer->hasActiveWinCFI())) {
     // A function with no active EH handler (including one whose EH pads were
     // optimized away) checks its cookie with __GSHandlerCheck while unwound.
     StringRef Name = Asm->TM.getTargetTriple().isWindowsArm64EC()
@@ -842,7 +844,9 @@ void WinException::endFuncletImpl() {
       if (GSCookieOffset)
         emitNTUWGSHandlerData();
     } else if (GSCookieOffset && !CurrentFuncletUsesPersonality &&
-               !CurrentFuncletEntry->isEHFuncletEntry()) {
+               !CurrentFuncletEntry->isEHFuncletEntry() &&
+               (!HasExplicitWinCFIRanges ||
+                Asm->OutStreamer->hasActiveWinCFI())) {
       Asm->OutStreamer->emitWinEHHandlerData();
       emitNTUWGSHandlerData();
     } else if (shouldEmitPersonality || shouldEmitLSDA) {

@@ -16,7 +16,9 @@
 #include "IA64ISelLowering.h"
 #include "IA64Subtarget.h"
 #include "IA64TargetMachine.h"
+#include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
+#include "llvm/CodeGen/PseudoSourceValue.h"
 #include "llvm/CodeGen/SelectionDAG.h"
 #include "llvm/CodeGen/SelectionDAGISel.h"
 #include "llvm/CodeGen/SelectionDAGNodes.h"
@@ -87,6 +89,19 @@ private:
   void selectCMP(SDNode *N);
   void selectFCMP(SDNode *N);
   void selectCALL(SDNode *N, unsigned Opcode);
+  bool isStackProtectorSlotMemOp(const MemSDNode *MN) const {
+    const MachineFrameInfo &MFI = CurDAG->getMachineFunction().getFrameInfo();
+    if (!MFI.hasStackProtectorIndex())
+      return false;
+    const MachineMemOperand *MMO = MN->getMemOperand();
+    if (!MMO)
+      return false;
+    if (const auto *PSV =
+            dyn_cast_or_null<FixedStackPseudoSourceValue>(MMO->getPseudoValue()))
+      return PSV->getFrameIndex() == MFI.getStackProtectorIndex();
+    return false;
+  }
+
   bool selectPostIncLoad(LoadSDNode *LD);
   bool selectPostIncStore(StoreSDNode *ST);
   bool selectNonTemporalLoad(LoadSDNode *LD);
@@ -2235,6 +2250,25 @@ void IA64DAGToDAGISel::Select(SDNode *N) {
       return;
     if (selectNonTemporalLoad(LD))
       return;
+    if (isStackProtectorSlotMemOp(LD) &&
+        LD->getSuccessOrdering() == AtomicOrdering::NotAtomic &&
+        LD->getValueType(0) == MVT::i64 && LD->getMemoryVT() == MVT::i64) {
+      // Stack-protector cookie slot reloads do not require IA-64 acquire
+      // semantics; emit plain ld8 with a non-volatile MMO so scheduling and
+      // control speculation are not artificially serialized.
+      MachineFunction &MF = CurDAG->getMachineFunction();
+      MachineMemOperand *OrigMMO = LD->getMemOperand();
+      MachineMemOperand *PlainMMO = MF.getMachineMemOperand(
+          OrigMMO, OrigMMO->getFlags() & ~MachineMemOperand::MOVolatile);
+      SDValue Ops[] = {LD->getBasePtr(), getP0(), LD->getChain()};
+      SDNode *LoadNode = CurDAG->getMachineNode(
+          IA64::LD8, DL, CurDAG->getVTList(MVT::i64, MVT::Other), Ops);
+      CurDAG->setNodeMemRefs(cast<MachineSDNode>(LoadNode), {PlainMMO});
+      ReplaceUses(SDValue(N, 0), SDValue(LoadNode, 0));
+      ReplaceUses(SDValue(N, 1), SDValue(LoadNode, 1));
+      CurDAG->RemoveDeadNode(N);
+      return;
+    }
     if (LD->isVolatile() || isAcquireOrStronger(LD->getSuccessOrdering())) {
       EVT ValVT = LD->getValueType(0);
       EVT MemVT = LD->getMemoryVT();
@@ -2327,6 +2361,26 @@ void IA64DAGToDAGISel::Select(SDNode *N) {
       return;
     if (selectNonTemporalStore(ST))
       return;
+    if (isStackProtectorSlotMemOp(ST) &&
+        ST->getSuccessOrdering() == AtomicOrdering::NotAtomic &&
+        ST->getValue().getValueType() == MVT::i64 &&
+        ST->getMemoryVT() == MVT::i64) {
+      // Stack-protector cookie slot stores do not require IA-64 release
+      // semantics; emit plain st8 with a non-volatile MMO so prologue
+      // scheduling and control speculation are not artificially serialized.
+      MachineFunction &MF = CurDAG->getMachineFunction();
+      MachineMemOperand *OrigMMO = ST->getMemOperand();
+      MachineMemOperand *PlainMMO = MF.getMachineMemOperand(
+          OrigMMO, OrigMMO->getFlags() & ~MachineMemOperand::MOVolatile);
+      SDValue Ops[] = {ST->getBasePtr(), ST->getValue(), getP0(),
+                       ST->getChain()};
+      SDNode *StoreNode =
+          CurDAG->getMachineNode(IA64::ST8, DL, MVT::Other, Ops);
+      CurDAG->setNodeMemRefs(cast<MachineSDNode>(StoreNode), {PlainMMO});
+      ReplaceUses(SDValue(N, 0), SDValue(StoreNode, 0));
+      CurDAG->RemoveDeadNode(N);
+      return;
+    }
     if (ST->isVolatile() || isReleaseOrStronger(ST->getSuccessOrdering())) {
       EVT ValVT = ST->getValue().getValueType();
       EVT MemVT = ST->getMemoryVT();

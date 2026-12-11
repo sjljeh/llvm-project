@@ -27,6 +27,7 @@
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/PseudoSourceValue.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/GlobalValue.h"
 #include "llvm/MC/MCInst.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -179,6 +180,99 @@ bool IA64InstrInfo::isReMaterializableImpl(const MachineInstr &MI) const {
   default:
     return TargetInstrInfo::isReMaterializableImpl(MI);
   }
+}
+
+bool IA64InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
+  if (MI.getOpcode() != TargetOpcode::LOAD_STACK_GUARD)
+    return false;
+
+  MachineBasicBlock &MBB = *MI.getParent();
+  const DebugLoc &DL = MI.getDebugLoc();
+  uint32_t MIFlags = MI.getFlags();
+  const MachineOperand &DstOp = MI.getOperand(0);
+  Register DstReg = DstOp.getReg();
+  RegState FinalDstState = RegState::Define | getDeadRegState(DstOp.isDead());
+
+  const GlobalValue *GV = nullptr;
+  MachineMemOperand *MMO = nullptr;
+  if (!MI.memoperands_empty()) {
+    MMO = *MI.memoperands_begin();
+    if (MMO)
+      GV = dyn_cast_or_null<GlobalValue>(MMO->getValue());
+  }
+
+  auto addGuardSym = [&](MachineInstrBuilder &MIB, unsigned char Flags) {
+    if (GV)
+      MIB.addGlobalAddress(GV, 0, Flags);
+    else
+      MIB.addExternalSymbol(
+          Subtarget.isTargetCOFF() ? "__security_cookie" : "__stack_chk_guard",
+          Flags);
+  };
+
+  if (Subtarget.isTargetCOFF()) {
+    if (GV && GV->hasDLLImportStorageClass()) {
+      auto Addl = BuildMI(MBB, MI, DL, get(IA64::ADDL), DstReg);
+      addGuardSym(Addl, IA64II::MO_DLLIMPORT);
+      Addl.addReg(IA64::R1).addReg(IA64::P0).setMIFlags(MIFlags);
+
+      BuildMI(MBB, MI, DL, get(IA64::LD8), DstReg)
+          .addReg(DstReg, RegState::Kill)
+          .addReg(IA64::P0)
+          .setMIFlags(MIFlags);
+    } else {
+      bool UseGPREL = true;
+      if (GV && GV->hasSection()) {
+        StringRef Sec = GV->getSection();
+        UseGPREL = (Sec == ".sdata" || Sec == ".srdata" || Sec == ".sbss");
+      }
+      if (UseGPREL) {
+        // Windows IA-64 CRT places __security_cookie in .sdata: 1-insn
+        // @gprel22 address formation + plain non-volatile ld8.
+        auto Addl = BuildMI(MBB, MI, DL, get(IA64::ADDL), DstReg);
+        addGuardSym(Addl, IA64II::MO_GPREL);
+        Addl.addReg(IA64::R1).addReg(IA64::P0).setMIFlags(MIFlags);
+      } else {
+        auto Addl = BuildMI(MBB, MI, DL, get(IA64::ADDL), DstReg);
+        addGuardSym(Addl, IA64II::MO_LTOFF);
+        Addl.addReg(IA64::R1).addReg(IA64::P0).setMIFlags(MIFlags);
+
+        BuildMI(MBB, MI, DL, get(IA64::LD8), DstReg)
+            .addReg(DstReg, RegState::Kill)
+            .addReg(IA64::P0)
+            .setMIFlags(MIFlags);
+      }
+    }
+
+    auto Ld = BuildMI(MBB, MI, DL, get(IA64::LD8))
+                  .addReg(DstReg, FinalDstState)
+                  .addReg(DstReg, RegState::Kill)
+                  .addReg(IA64::P0)
+                  .setMIFlags(MIFlags);
+    if (MMO)
+      Ld.addMemOperand(MMO);
+  } else {
+    // ELF64 IA-64: linker-relaxable @ltoffx + ld8.mov + plain non-volatile ld8.
+    auto Addl = BuildMI(MBB, MI, DL, get(IA64::ADDL), DstReg);
+    addGuardSym(Addl, IA64II::MO_LTOFFX);
+    Addl.addReg(IA64::R1).addReg(IA64::P0).setMIFlags(MIFlags);
+
+    auto LdGot = BuildMI(MBB, MI, DL, get(IA64::LD8_MOV), DstReg)
+                     .addReg(DstReg, RegState::Kill);
+    addGuardSym(LdGot, IA64II::MO_NO_FLAG);
+    LdGot.addReg(IA64::P0).setMIFlags(MIFlags);
+
+    auto Ld = BuildMI(MBB, MI, DL, get(IA64::LD8))
+                  .addReg(DstReg, FinalDstState)
+                  .addReg(DstReg, RegState::Kill)
+                  .addReg(IA64::P0)
+                  .setMIFlags(MIFlags);
+    if (MMO)
+      Ld.addMemOperand(MMO);
+  }
+
+  MI.eraseFromParent();
+  return true;
 }
 
 void IA64InstrInfo::copyPhysReg(MachineBasicBlock &MBB,

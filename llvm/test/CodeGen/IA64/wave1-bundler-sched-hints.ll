@@ -146,13 +146,14 @@ f:
   ret void
 }
 
-; 6. 32-byte loop and function alignment (`.p2align 5`) for optimal fetch-line
-;    alignment on Itanium 2 / Montecito / Tukwila / Poulson, and CPU-specific
+; 6. Function alignment (`.p2align 5`) and adaptive loop alignment: a narrow
+;    loop whose Cycle 0 ends inside Bundle 0 downgrades to 16-byte alignment
+;    (`.p2align 4`) to avoid zero-gain 3-NOP padding bundles, while CPU-specific
 ;    loop-backedge branch hints (`br.cond.sptk` on It2 vs `br.cond.dptk` on
-;    Poulson for a data-dependent non-counted loop).
+;    Poulson) are preserved for data-dependent non-counted loops.
 ; CHECK: {{(\.p2align|\.prefalign)[ \t]+5}}
 ; CHECK-LABEL: aligned_loop:
-; CHECK: .p2align{{[ \t]+}}5
+; CHECK: .p2align{{[ \t]+}}4
 ; IT2: br.cond.sptk.
 ; POULSON: br.cond.dptk.
 define i64 @aligned_loop(ptr %arr, ptr %out) {
@@ -173,6 +174,37 @@ done:
   store i64 %res, ptr %out, align 8
   call void @hot_sink()
   ret i64 %res
+}
+
+; 7. Wide loop whose Cycle 0 spans 2 bundles (4+ independent operations without
+;    an early stop in Bundle 0) keeps 32-byte fetch-line alignment (`.p2align 5`).
+; CHECK: {{(\.p2align|\.prefalign)[ \t]+5}}
+; CHECK-LABEL: aligned_wide_loop:
+; CHECK: .p2align{{[ \t]+}}5
+define i64 @aligned_wide_loop(ptr noalias %a, ptr noalias %b, i64 %n) {
+entry:
+  %cmp0 = icmp sgt i64 %n, 0
+  br i1 %cmp0, label %loop, label %done
+loop:
+  %i = phi i64 [ 0, %entry ], [ %ni, %loop ]
+  %pa = phi ptr [ %a, %entry ], [ %npa, %loop ]
+  %pb = phi ptr [ %b, %entry ], [ %npb, %loop ]
+  %s0 = phi i64 [ 0, %entry ], [ %ns0, %loop ]
+  %s1 = phi i64 [ 1, %entry ], [ %ns1, %loop ]
+  %va = load i64, ptr %pa, align 8
+  %vb = load i64, ptr %pb, align 8
+  %npa = getelementptr inbounds i64, ptr %pa, i64 1
+  %npb = getelementptr inbounds i64, ptr %pb, i64 1
+  %ni = add nuw nsw i64 %i, 1
+  %ns0 = add i64 %s0, %va
+  %ns1 = xor i64 %s1, %vb
+  %cond = icmp slt i64 %ni, %n
+  br i1 %cond, label %loop, label %done, !prof !22
+done:
+  %r0 = phi i64 [ 0, %entry ], [ %ns0, %loop ]
+  %r1 = phi i64 [ 1, %entry ], [ %ns1, %loop ]
+  %r = add i64 %r0, %r1
+  ret i64 %r
 }
 
 !llvm.dbg.cu = !{!0}

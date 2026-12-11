@@ -945,7 +945,7 @@ static bool tryChainFieldWalk(MachineBasicBlock &MBB,
                               const IA64InstrInfo &TII,
                               const TargetRegisterInfo *TRI) {
   constexpr unsigned MaxBackWindow = 16;
-  constexpr unsigned MaxFwdWindow = 24;
+  constexpr unsigned MaxFwdWindow = 32;
 
   struct DerivedEntry {
     MachineInstr *AddMI = nullptr;
@@ -1242,18 +1242,18 @@ static bool tryChainFieldWalk(MachineBasicBlock &MBB,
   // Preserve 2-wide M-port ILP on Itanium 2 / Poulson (2 load ports, 2 store
   // ports):
   //  - For ValidLen == 2, fold when Delta == 0, when Chain[0] -> Chain[1] is
-  //    already RAW-serialized, when RA already serialized them onto WalkReg
-  //    (AddDst == WalkReg), or under -Os/-Oz.
-  //  - For ValidLen >= 3, prefer Dual-Lane Stride-2 chaining (Lane 0 on
-  //    WalkReg, Lane 1 on WalkReg1 = OddEntry.Reg), falling back to Single-Lane
-  //    walking on WalkReg when OddEntry.Reg == WalkReg or Dual-Lane is illegal.
+  //    already RAW-serialized, or under -Os/-Oz. At -O2, do NOT treat RA
+  //    reusing WalkReg (`AddDst == WalkReg`) as serialized: leave unchained so
+  //    PostMachineScheduler's AntiDepBreaker can break the WAW anti-dep and
+  //    co-issue both memory operations 2-wide.
+  //  - For ValidLen >= 3, prefer Dual-Lane Stride-2 chaining (scavenging a
+  //    free volatile scratch GR when OddEntry.Reg == WalkReg or OddEntry.Reg
+  //    is clobbered/live across Lane 1), falling back to Single-Lane walking
+  //    only under OptSize.
   if (ValidLen == 2) {
     int64_t Delta = Chain[1].Offset - Chain[0].Offset;
     if (Delta != 0) {
-      bool AlreadySerialized =
-          MBB.getParent()->getFunction().hasOptSize() ||
-          (Chain[1].DerivedIdx >= 0 &&
-           Entries[static_cast<unsigned>(Chain[1].DerivedIdx)].Reg == WalkReg);
+      bool AlreadySerialized = MBB.getParent()->getFunction().hasOptSize();
       if (!AlreadySerialized && Chain[0].Info.IsLoad) {
         MCRegister LoadedReg = Chain[0].Info.DataReg;
         for (auto It = std::next(Chain[0].MI->getIterator());; ++It) {
@@ -1280,18 +1280,16 @@ static bool tryChainFieldWalk(MachineBasicBlock &MBB,
     return true;
   }
 
-  // Try Dual-Lane Stride-2 Chaining for ValidLen >= 3 when OddEntry.Reg !=
-  // WalkReg; otherwise (or if Dual-Lane validation fails) fall back cleanly to
-  // Single-Lane walking on WalkReg.
+  // Try Dual-Lane Stride-2 Chaining for ValidLen >= 3. When OddEntry.Reg
+  // collides with WalkReg or cannot survive across Lane 1 (e.g. self-clobbering
+  // loads `ld r14 = [r14]`), scavenge a free volatile scratch GR for Lane 1 and
+  // rewrite KeepAddMI's destination to that scratch register.
   auto tryDualLane = [&]() -> bool {
     int OddEntryIdx = Chain[1].DerivedIdx;
     if (OddEntryIdx < 0)
       return false;
     const DerivedEntry &OddEntry = Entries[static_cast<unsigned>(OddEntryIdx)];
     MachineInstr *KeepAddMI = OddEntry.AddMI;
-    MCRegister WalkReg1 = OddEntry.Reg;
-    if (WalkReg1 == WalkReg)
-      return false;
 
     SmallVector<unsigned, 8> Lane0, Lane1;
     for (unsigned I = 0; I < ValidLen; ++I) {
@@ -1299,6 +1297,11 @@ static bool tryChainFieldWalk(MachineBasicBlock &MBB,
         Lane0.push_back(I);
       else
         Lane1.push_back(I);
+    }
+
+    for (unsigned Idx : Lane0) {
+      if (Chain[Idx].DerivedIdx == OddEntryIdx)
+        return false;
     }
 
     for (unsigned K = 0; K + 1 < Lane0.size(); ++K) {
@@ -1311,28 +1314,14 @@ static bool tryChainFieldWalk(MachineBasicBlock &MBB,
         return false;
     }
 
-    bool NeedHoistKeepAdd = false;
-    if (WalkReg == RootBase) {
-      bool KeepBeforeM0 = false;
-      for (auto It = MBB.begin(); &*It != Chain[0].MI; ++It) {
-        if (&*It == KeepAddMI) {
-          KeepBeforeM0 = true;
-          break;
-        }
-      }
-      if (!KeepBeforeM0) {
-        for (auto It = Chain[0].MI->getIterator(); &*It != KeepAddMI; ++It) {
-          if (It->isDebugInstr() || It->isMetaInstruction())
-            continue;
-          if (It->readsRegister(WalkReg1, TRI) ||
-              It->modifiesRegister(WalkReg1, TRI))
-            return false;
-          if (&*It != Chain[0].MI && It->modifiesRegister(RootBase, TRI))
-            return false;
-        }
-        NeedHoistKeepAdd = true;
+    bool KeepBeforeM0 = false;
+    for (auto It = MBB.begin(); &*It != Chain[0].MI; ++It) {
+      if (&*It == KeepAddMI) {
+        KeepBeforeM0 = true;
+        break;
       }
     }
+    bool NeedHoistKeepAdd = (WalkReg == RootBase) && !KeepBeforeM0;
 
     SmallPtrSet<MachineInstr *, 8> AddsToErase;
     for (MachineInstr *AddMI : ValidAdds) {
@@ -1342,44 +1331,130 @@ static bool tryChainFieldWalk(MachineBasicBlock &MBB,
     if (AddsToErase.empty())
       return false;
 
-    if (Lane1.size() >= 2) {
-      if (!isWritableWalkBase(WalkReg1, MBB.getParent()->getRegInfo()) ||
-          WalkReg1 == WalkReg)
+    const MachineRegisterInfo &MRI = MBB.getParent()->getRegInfo();
+
+    auto validateWalkReg1 = [&](MCRegister Cand, bool IsScavenged) -> bool {
+      if (!Cand.isValid() || Cand == WalkReg || Cand == RootBase ||
+          Cand == M0.QPReg)
         return false;
-      for (unsigned K = 0; K + 1 < Lane1.size(); ++K) {
-        unsigned Cur = Lane1[K], Nxt = Lane1[K + 1];
-        int64_t Delta = Chain[Nxt].Offset - Chain[Cur].Offset;
-        if (!isInt<9>(Delta))
+      if (NeedHoistKeepAdd) {
+        for (auto It = Chain[0].MI->getIterator(); &*It != KeepAddMI; ++It) {
+          if (It->isDebugInstr() || It->isMetaInstruction())
+            continue;
+          if (It->readsRegister(Cand, TRI) || It->modifiesRegister(Cand, TRI))
+            return false;
+          if (&*It != Chain[0].MI && It->modifiesRegister(RootBase, TRI))
+            return false;
+        }
+      }
+      if (Lane1.size() >= 2) {
+        if (!isWritableWalkBase(Cand, MRI))
           return false;
-        if (Delta != 0 && Chain[Cur].Info.IsIntLoad &&
-            Chain[Cur].Info.DataReg == WalkReg1)
+        for (unsigned K = 0; K + 1 < Lane1.size(); ++K) {
+          unsigned Cur = Lane1[K], Nxt = Lane1[K + 1];
+          int64_t Delta = Chain[Nxt].Offset - Chain[Cur].Offset;
+          if (!isInt<9>(Delta))
+            return false;
+          if (Delta != 0 && Chain[Cur].Info.IsIntLoad &&
+              Chain[Cur].Info.DataReg == Cand)
+            return false;
+        }
+        MachineInstr *LastOddMI = Chain[Lane1.back()].MI;
+        SmallPtrSet<const MachineInstr *, 8> Lane1MIs;
+        for (unsigned Idx : Lane1)
+          Lane1MIs.insert(Chain[Idx].MI);
+        auto StartIt = NeedHoistKeepAdd ? Chain[0].MI->getIterator()
+                                        : std::next(KeepAddMI->getIterator());
+        for (auto It = StartIt; &*It != LastOddMI; ++It) {
+          if (It->isDebugInstr() || It->isMetaInstruction())
+            continue;
+          if (&*It == KeepAddMI || AddsToErase.count(&*It) ||
+              Lane1MIs.count(&*It))
+            continue;
+          if (It->readsRegister(Cand, TRI) || It->modifiesRegister(Cand, TRI))
+            return false;
+        }
+        bool LastOddOverwrites = M0.QPReg == IA64::P0 &&
+                                 Chain[Lane1.back()].Info.IsIntLoad &&
+                                 Chain[Lane1.back()].Info.DataReg == Cand;
+        if (!LastOddOverwrites && isRegLiveAfter(MBB, *LastOddMI, Cand, TRI))
+          return false;
+      } else if (IsScavenged) {
+        auto StartIt = NeedHoistKeepAdd ? Chain[0].MI->getIterator()
+                                        : std::next(KeepAddMI->getIterator());
+        for (auto It = StartIt; &*It != Chain[1].MI; ++It) {
+          if (It->isDebugInstr() || It->isMetaInstruction())
+            continue;
+          if (&*It == KeepAddMI || AddsToErase.count(&*It))
+            continue;
+          if (It->readsRegister(Cand, TRI) || It->modifiesRegister(Cand, TRI))
+            return false;
+        }
+        if (isRegLiveAfter(MBB, *Chain[1].MI, Cand, TRI))
           return false;
       }
-      MachineInstr *LastOddMI = Chain[Lane1.back()].MI;
-      SmallPtrSet<const MachineInstr *, 8> Lane1MIs;
-      for (unsigned Idx : Lane1)
-        Lane1MIs.insert(Chain[Idx].MI);
-      auto StartIt = NeedHoistKeepAdd ? Chain[0].MI->getIterator()
-                                      : std::next(KeepAddMI->getIterator());
-      for (auto It = StartIt; &*It != LastOddMI; ++It) {
-        if (It->isDebugInstr() || It->isMetaInstruction())
-          continue;
-        if (&*It == KeepAddMI || AddsToErase.count(&*It) ||
-            Lane1MIs.count(&*It))
-          continue;
-        if (It->readsRegister(WalkReg1, TRI) ||
-            It->modifiesRegister(WalkReg1, TRI))
-          return false;
+      return true;
+    };
+
+    MCRegister WalkReg1 = OddEntry.Reg;
+    bool ScavengedWalkReg1 = false;
+    if (!validateWalkReg1(WalkReg1, /*IsScavenged=*/false)) {
+      static constexpr MCRegister ScratchCands[] = {
+          IA64::R14, IA64::R15, IA64::R16, IA64::R17, IA64::R18, IA64::R19,
+          IA64::R20, IA64::R21, IA64::R22, IA64::R23, IA64::R24, IA64::R25,
+          IA64::R26, IA64::R27, IA64::R28, IA64::R29, IA64::R30, IA64::R31,
+          IA64::R8,  IA64::R9,  IA64::R10, IA64::R11, IA64::R2,  IA64::R3};
+
+      auto RangeBegin =
+          KeepBeforeM0 ? KeepAddMI->getIterator() : Chain[0].MI->getIterator();
+      auto RangeEnd = Chain[ValidLen - 1].MI->getIterator();
+
+      LivePhysRegs LPR(*TRI);
+      LPR.addLiveOuts(MBB);
+      for (auto RIt = MBB.end(); RIt != std::next(RangeEnd);) {
+        --RIt;
+        LPR.stepBackward(*RIt);
       }
-      bool LastOddOverwrites = M0.QPReg == IA64::P0 &&
-                               Chain[Lane1.back()].Info.IsIntLoad &&
-                               Chain[Lane1.back()].Info.DataReg == WalkReg1;
-      if (!LastOddOverwrites && isRegLiveAfter(MBB, *LastOddMI, WalkReg1, TRI))
+      SmallDenseSet<MCRegister, 32> BusyRegs;
+      auto markLive = [&]() {
+        for (MCRegister R : ScratchCands)
+          if (LPR.contains(R))
+            BusyRegs.insert(R);
+      };
+      markLive();
+      for (auto RIt = std::next(RangeEnd); RIt != RangeBegin;) {
+        --RIt;
+        for (const MachineOperand &MO : RIt->operands()) {
+          if (MO.isReg() && MO.getReg().isPhysical())
+            BusyRegs.insert(MO.getReg().asMCReg());
+          else if (MO.isRegMask()) {
+            for (MCRegister R : ScratchCands)
+              if (MO.clobbersPhysReg(R))
+                BusyRegs.insert(R);
+          }
+        }
+        LPR.stepBackward(*RIt);
+        markLive();
+      }
+
+      MCRegister NewWalkReg1;
+      for (MCRegister Cand : ScratchCands) {
+        if (!isWritableWalkBase(Cand, MRI) || BusyRegs.count(Cand))
+          continue;
+        if (validateWalkReg1(Cand, /*IsScavenged=*/true)) {
+          NewWalkReg1 = Cand;
+          break;
+        }
+      }
+      if (!NewWalkReg1.isValid())
         return false;
-      for (unsigned Idx : Lane0) {
-        if (Chain[Idx].DerivedIdx == OddEntryIdx)
-          return false;
-      }
+      WalkReg1 = NewWalkReg1;
+      ScavengedWalkReg1 = true;
+    }
+
+    if (ScavengedWalkReg1) {
+      KeepAddMI->getOperand(0).setReg(WalkReg1);
+      KeepAddMI->getOperand(0).setIsDead(false);
     }
 
     if (NeedHoistKeepAdd) {
@@ -1393,7 +1468,7 @@ static bool tryChainFieldWalk(MachineBasicBlock &MBB,
     }
 
     RewriteLane(Lane0, WalkReg);
-    if (Lane1.size() >= 2)
+    if (Lane1.size() >= 2 || ScavengedWalkReg1)
       RewriteLane(Lane1, WalkReg1);
     for (MachineInstr *AddMI : AddsToErase)
       AddMI->eraseFromParent();
@@ -1403,13 +1478,10 @@ static bool tryChainFieldWalk(MachineBasicBlock &MBB,
   if (tryDualLane())
     return true;
 
-  // Single-lane fallback for ValidLen >= 3 ONLY when RA already serialized
-  // Chain[1] onto WalkReg (AddDst == WalkReg) or under OptSize, so we never
-  // serialize parallel 2-wide M-port loads/stores behind one walking pointer.
-  bool AlreadySerializedOnWalk =
-      (Chain[1].DerivedIdx >= 0 &&
-       Entries[static_cast<unsigned>(Chain[1].DerivedIdx)].Reg == WalkReg);
-  if (!AlreadySerializedOnWalk && !MBB.getParent()->getFunction().hasOptSize())
+  // Single-lane fallback for ValidLen >= 3 ONLY under OptSize; at -O2 leave
+  // independent `adds + mem` unchained so PostMachineScheduler's AntiDepBreaker
+  // can break WAW anti-deps and co-issue 2-wide.
+  if (!MBB.getParent()->getFunction().hasOptSize())
     return false;
 
   SmallVector<unsigned, 8> AllSteps;
@@ -1471,10 +1543,10 @@ static bool tryRenameWalkRegForLoadChain(MachineBasicBlock &MBB,
   if (!SeedAdd || !RootBase.isValid())
     return false;
 
-  // Determine the forward window (up to MaxFwdWindow = 24 non-debug steps) and
+  // Determine the forward window (up to MaxFwdWindow = 32 non-debug steps) and
   // check that at least one follow-up `adds` from RootBase exists so we only
   // rename when a chain can actually form.
-  constexpr unsigned MaxFwdWindow = 24;
+  constexpr unsigned MaxFwdWindow = 32;
   MachineBasicBlock::iterator WindowEnd = RootIt;
   SmallDenseSet<MCRegister, 16> ForbiddenRegs;
   ForbiddenRegs.insert(RootBase);

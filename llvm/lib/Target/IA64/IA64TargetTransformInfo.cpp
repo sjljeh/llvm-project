@@ -172,22 +172,36 @@ void IA64TTIImpl::getUnrollingPreferences(
     return;
   }
 
-  UP.Runtime = true;
-  UP.DefaultUnrollRuntimeCount = 4;
-  UP.PartialThreshold = ST->isPoulson() ? 160 : 120;
+  bool IsCompactSingleBB =
+      L->isInnermost() && L->getNumBlocks() == 1 && InstCount <= 20;
   // Coordinate unrolling with Swing Modulo Scheduling (MachinePipeliner):
   // avoid runtime-unrolling compact single-BB counted loops so SWP and
   // br.cloop form tight kernels without remainder bloat.
   bool SwpCandidate =
       isIA64PipelinerEnabled() && OptLevel >= CodeGenOptLevel::Default &&
-      L->isInnermost() && L->getNumBlocks() == 1 && InstCount <= 20 &&
-      SE.hasLoopInvariantBackedgeTakenCount(L);
+      IsCompactSingleBB && SE.hasLoopInvariantBackedgeTakenCount(L);
+
+  if (!HasFP && !IsCompactSingleBB) {
+    // Avoid runtime unrolling and remainder bloat on multi-BB or large integer
+    // loops where branch-heavy bodies gain little ILP from 4x duplication.
+    UP.Runtime = false;
+    UP.UnrollRemainder = false;
+    UP.PartialThreshold = 60;
+    UP.MaxCount = 2;
+    return;
+  }
+
+  UP.Runtime = true;
+  UP.DefaultUnrollRuntimeCount = 4;
+  UP.PartialThreshold = ST->isPoulson() ? 160 : 120;
   if (SwpCandidate) {
     UP.Runtime = false;
     UP.UnrollRemainder = false;
     UP.MaxCount = 2;
-  } else if (L->isInnermost() && L->getNumBlocks() == 1 && InstCount <= 20) {
-    UP.MaxCount = HasFP ? 4 : 8;
+  } else if (IsCompactSingleBB && !HasFP) {
+    UP.DefaultUnrollRuntimeCount = 2;
+    UP.MaxCount = 4;
+    UP.UnrollRemainder = false;
   } else {
     UP.MaxCount = 4;
   }
@@ -486,7 +500,7 @@ InstructionCost IA64TTIImpl::getArithmeticInstrCost(
                          isa<ConstantInt>(CtxI->getOperand(1)));
       if (!IsConstRHS && (CostKind == TTI::TCK_CodeSize ||
                           CostKind == TTI::TCK_SizeAndLatency))
-        return Ty->getIntegerBitWidth() <= 32 ? 12 : 18;
+        return Ty->getIntegerBitWidth() <= 32 ? 36 : 48;
       // High cost reflects inline frcpa.s1 Newton-Raphson sequence (~35 cyc)
       // so middle-end aggressively strength-reduces divides.
       return 35;
@@ -503,7 +517,7 @@ InstructionCost IA64TTIImpl::getArithmeticInstrCost(
                          isa<ConstantInt>(CtxI->getOperand(1)));
       if (!IsConstRHS && (CostKind == TTI::TCK_CodeSize ||
                           CostKind == TTI::TCK_SizeAndLatency))
-        return Ty->getIntegerBitWidth() <= 32 ? 12 : 18;
+        return Ty->getIntegerBitWidth() <= 32 ? 40 : 54;
       return 38;
     }
     break;
