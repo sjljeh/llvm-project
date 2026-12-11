@@ -41,6 +41,7 @@
 
 namespace llvm {
 
+class AAResults;
 class DFAPacketizer;
 class InstrItineraryData;
 class LiveIntervals;
@@ -1941,6 +1942,21 @@ public:
                                 SpecLoadKind Kind) const {
     return false;
   }
+
+  /// Return true if non-volatile, non-atomic \p LoadMI may be data-speculatively
+  /// advanced above may-alias \p StoreMI using hardware alias tracking (e.g.,
+  /// ALAT `ld.a`/`ld.sa`). Targets must reject `MustAlias` stores and obvious
+  /// same-base/same-slot collisions that would guarantee alias misses.
+  virtual bool canAdvanceLoadAcrossStore(const MachineInstr &LoadMI,
+                                         const MachineInstr &StoreMI,
+                                         AAResults *AA) const {
+    return false;
+  }
+
+  /// Return the maximum number of simultaneously active hardware
+  /// data-speculative loads (`ld.a`/`ld.sa`) permitted along any path in a
+  /// scheduling region (defaults to 8 to avoid ALAT set-associative conflicts).
+  virtual unsigned getMaxActiveDataSpecLoads() const { return 8; }
 
   /// Rewrite \p LoadMI in-place to its hardware speculative opcode for \p Kind
   /// (e.g., ld -> ld.s / ld.a / ld.sa). Returns true on success.

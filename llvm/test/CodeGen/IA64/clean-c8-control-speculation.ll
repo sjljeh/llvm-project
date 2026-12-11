@@ -713,7 +713,7 @@ null_ret:
 define i64 @no_spec_across_may_alias_store(ptr %p, ptr %q, i64 %x) {
 ; WIN-LABEL:   .proc .no_spec_across_may_alias_store
 ; ELF-LABEL:   .proc no_spec_across_may_alias_store
-; CHECK-NOT:   ld8.s
+; CHECK-NOT:   {{ld8\.s[^a]}}
 ; CHECK-NOT:   chk.s
 ; CHECK:       br.ret.sptk.many b0
 entry:
