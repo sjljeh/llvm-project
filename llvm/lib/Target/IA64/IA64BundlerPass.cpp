@@ -35,6 +35,7 @@
 #include "MCTargetDesc/IA64MCChecker.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/bit.h"
 #include "llvm/CodeGen/MFPropsModifier.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -44,8 +45,10 @@
 #include "llvm/CodeGen/MachineMemOperand.h"
 #include "llvm/CodeGen/MachinePassManager.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/LLVMContext.h"
 #include "llvm/MC/MCInst.h"
 #include "llvm/PassRegistry.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MathExtras.h"
 #include <algorithm>
@@ -56,10 +59,16 @@
 #include <limits>
 #include <string>
 #include <utility>
+#include <vector>
 
 #define DEBUG_TYPE "ia64-bundler"
 
 using namespace llvm;
+
+static cl::opt<bool> EnableCrossGroupDPBundler(
+    "ia64-cross-group-dp-bundler", cl::init(true), cl::Hidden,
+    cl::desc("Enable boundary-conditioned cross-stop-group shortest-path DP "
+             "bundler on IA-64"));
 
 namespace {
 
@@ -226,6 +235,9 @@ struct PendingInst {
   bool IsA9A10MMALU = false;
   bool IsRealBranch = false;
   bool IsNopX = false;
+  bool IsEpilogueSpRestore = false;
+  bool IsFrameSetup = false;
+  bool IsFrameDestroy = false;
   uint8_t QualPred = 0;
   uint64_t QualPredMutex = 0;
 };
@@ -1159,6 +1171,16 @@ void packStopGroupWindow(MachineBasicBlock &MBB,
           Pri -= 120;
       }
 
+      // Epilogue stack-pointer restore (`adds r12 = +FrameSize, r12`) prefers
+      // M-slots so it never steals scarce I-slots from `mov.ret b0` /
+      // `mov.i ar.pfs` / `mov pr`.
+      if (P.IsEpilogueSpRestore) {
+        if (SlotU == IA64::UnitM)
+          Pri += 90;
+        else if (SlotU == IA64::UnitI)
+          Pri -= 90;
+      }
+
       // On Itanium 2/9100/9300, avoid congesting M01/M23/I0 within the cycle.
       if (SlotU == IA64::UnitM && P.Unit == IA64::UnitM) {
         if (P.IsM0Only && CurCycle.M0Only >= Limits.MaxM0)
@@ -1258,7 +1280,7 @@ void packStopGroupWindow(MachineBasicBlock &MBB,
           CurPlaced |= static_cast<uint16_t>(1U << IdxX);
         } else {
           unsigned RealF = 0;
-          unsigned RealB = 0;
+          unsigned UnitBCount = 0;
           unsigned TemplateF = 0;
           unsigned TemplateB = 0;
           for (unsigned S = 0; S < 3; ++S) {
@@ -1279,11 +1301,17 @@ void packStopGroupWindow(MachineBasicBlock &MBB,
               CurPlaced |= static_cast<uint16_t>(1U << Idx);
               if (P.Unit == IA64::UnitF)
                 ++RealF;
-              if (P.IsRealBranch)
-                ++RealB;
+              if (P.Unit == IA64::UnitB)
+                ++UnitBCount;
               if (Limits.PreferMMALUInI && P.IsA9A10MMALU &&
                   TI.SlotUnits[S] == IA64::UnitM)
                 BundlePenalty += 300;
+              if (P.IsEpilogueSpRestore) {
+                if (TI.SlotUnits[S] == IA64::UnitM)
+                  BundlePenalty -= 90;
+                else if (TI.SlotUnits[S] == IA64::UnitI)
+                  BundlePenalty += 90;
+              }
             } else {
               ++NopsInBundle;
             }
@@ -1294,9 +1322,9 @@ void packStopGroupWindow(MachineBasicBlock &MBB,
           // F/B instruction occupies them.
           if (TemplateF > 0 && RealF == 0)
             continue;
-          if (TemplateB > 0 && RealB == 0)
+          if (TemplateB > 0 && UnitBCount == 0)
             continue;
-          if (TemplateB >= 2 && RealB < 2)
+          if (TemplateB >= 2 && UnitBCount < 2)
             continue;
           // Penalize branch templates before the final bundle of the group.
           if (TemplateB > 0 && CurPlaced != FullMask)
@@ -1596,8 +1624,8 @@ bool tryMatch3SlotAssignment(uint8_t BaseT, ArrayRef<PendingInst> Slice,
 
 int scoreCandidate(const BundleMatch &M, ArrayRef<PendingInst> Slice,
                    const DispersalState &CurCycle,
-                   const DispersalLimits &Limits,
-                   unsigned BundleAddrParity) {
+                   const DispersalLimits &Limits, unsigned BundleAddrParity,
+                   bool ParityKnown) {
   const IA64::TemplateInfo &TI = IA64::getTemplateInfo(M.Template);
   const uint8_t BaseT = M.Template & 0xFE;
   const bool IsMLX = (TI.SlotUnits[1] == IA64::UnitL);
@@ -1615,7 +1643,8 @@ int scoreCandidate(const BundleMatch &M, ArrayRef<PendingInst> Slice,
   if (!IsMLX && TI.MidStopSlot >= 0) {
     if (Limits.Arch == MicroArch::Poulson) {
       // Poulson even-address MI;;I erratum avoidance (IP[4] == 0).
-      if (Limits.AvoidEvenMII && BaseT == 0x02 && (BundleAddrParity & 1U) == 0)
+      if (Limits.AvoidEvenMII && BaseT == 0x02 &&
+          (!ParityKnown || (BundleAddrParity & 1U) == 0))
         Score -= 1500;
       else if (!Limits.OptSize)
         Score -= 40;
@@ -1656,9 +1685,9 @@ int scoreCandidate(const BundleMatch &M, ArrayRef<PendingInst> Slice,
   unsigned RealBCount = 0;
   unsigned RealFCount = 0;
   for (unsigned I = 0; I < M.Count; ++I) {
-    if (Slice[I].IsRealBranch)
+    if (Slice[I].Unit == IA64::UnitB)
       ++RealBCount;
-    else if (M.Slots[I] < PreStopEnd)
+    if (!Slice[I].IsRealBranch && M.Slots[I] < PreStopEnd)
       HasNonBranchInPreStop = true;
     if (Slice[I].Unit == IA64::UnitF)
       ++RealFCount;
@@ -1770,6 +1799,20 @@ int scoreCandidate(const BundleMatch &M, ArrayRef<PendingInst> Slice,
     }
   }
 
+  // 5b. Epilogue stack-pointer restore (`adds r12 = +FrameSize, r12`) strongly
+  // prefers M-slots so it never steals I-slots from `mov.ret b0` / `mov.i
+  // ar.pfs` / `mov pr`.
+  if (!IsMLX) {
+    for (unsigned I = 0; I < M.Count; ++I) {
+      if (Slice[I].IsEpilogueSpRestore) {
+        if (TI.SlotUnits[M.Slots[I]] == IA64::UnitM)
+          Score += 90;
+        else if (TI.SlotUnits[M.Slots[I]] == IA64::UnitI)
+          Score -= 90;
+      }
+    }
+  }
+
   // 6. Prefer clean group-ending stop when already stopping after Last.
   if (M.EndsGroup)
     Score += 40;
@@ -1839,7 +1882,7 @@ BundleMatch selectBundleTemplate(ArrayRef<PendingInst> Slice, bool AtGroupStart,
                                  bool ForceEndStopOnLast,
                                  const DispersalState &CurCycle,
                                  const DispersalLimits &Limits,
-                                 unsigned BundleAddrParity) {
+                                 unsigned BundleAddrParity, bool ParityKnown) {
   assert(!Slice.empty() && "Cannot bundle empty slice");
 
   unsigned MaxK = std::min<unsigned>(3U, static_cast<unsigned>(Slice.size()));
@@ -1848,7 +1891,8 @@ BundleMatch selectBundleTemplate(ArrayRef<PendingInst> Slice, bool AtGroupStart,
   BundleMatch BestMatch;
 
   auto consider = [&](const BundleMatch &Cand) {
-    int S = scoreCandidate(Cand, Slice, CurCycle, Limits, BundleAddrParity);
+    int S = scoreCandidate(Cand, Slice, CurCycle, Limits, BundleAddrParity,
+                           ParityKnown);
     if (!FoundAny || S > BestScore) {
       FoundAny = true;
       BestScore = S;
@@ -1859,6 +1903,9 @@ BundleMatch selectBundleTemplate(ArrayRef<PendingInst> Slice, bool AtGroupStart,
   for (unsigned K = MaxK; K >= 1; --K) {
     for (uint8_t BaseT : AllBaseTemplates) {
       if (Limits.AvoidBBB && BaseT == 0x16)
+        continue;
+      if (Limits.AvoidEvenMII && BaseT == 0x02 &&
+          (!ParityKnown || (BundleAddrParity & 1U) == 0))
         continue;
 
       BundleMatch Cand;
@@ -1978,14 +2025,1265 @@ struct EmittedBundleInfo {
   unsigned EndPos = 0;
 };
 
+//===----------------------------------------------------------------------===//
+// Boundary-Conditioned Cross-Stop-Group Shortest-Path DP Bundler
+//===----------------------------------------------------------------------===//
+
+enum class BridgeKind : uint8_t {
+  Clean = 0,  // Group boundary lies cleanly on a 16-byte bundle boundary
+  TailM = 1,  // 1 M/A op carried over to Slot 0 of `.m;mi` (0x0A/0x0B)
+  TailMI = 2, // 1 (Slot 1) or 2 (Slots 0,1) ops carried over to `.mi;i` (0x02/0x03)
+  NumKinds = 3,
+};
+
+struct DPCost {
+  unsigned Cycles = 0;
+  unsigned Bundles = 0;
+  unsigned Nops = 0;
+  int MicroPen = 0;
+
+  bool betterThan(const DPCost &Other, bool OptSize) const {
+    if (OptSize) {
+      if (Bundles != Other.Bundles)
+        return Bundles < Other.Bundles;
+      if (Nops != Other.Nops)
+        return Nops < Other.Nops;
+      if (Cycles != Other.Cycles)
+        return Cycles < Other.Cycles;
+      return MicroPen < Other.MicroPen;
+    }
+    if (Cycles != Other.Cycles)
+      return Cycles < Other.Cycles;
+    if (Bundles != Other.Bundles)
+      return Bundles < Other.Bundles;
+    if (Nops != Other.Nops)
+      return Nops < Other.Nops;
+    return MicroPen < Other.MicroPen;
+  }
+
+  DPCost operator+(const DPCost &RHS) const {
+    return {Cycles + RHS.Cycles, Bundles + RHS.Bundles, Nops + RHS.Nops,
+            MicroPen + RHS.MicroPen};
+  }
+};
+
+struct GroupPlan {
+  bool Valid = false;
+  DPCost Cost;
+  uint8_t OrderLen = 0;
+  uint8_t Order[12] = {};
+
+  bool HasInBridge = false;
+  uint8_t InBridgeTemplate = 0;
+  uint8_t InPostCount = 0;
+  uint8_t InPostSlots[2] = {0, 0};
+
+  SmallVector<BundleMatch, 6> InteriorBundles;
+
+  uint8_t OutTailCount = 0;
+  uint8_t OutTailSlots[2] = {0, 0};
+
+  DispersalState EndCycle;
+  uint8_t EndParity = 0;
+};
+
+int getDPTemplateBasePenalty(uint8_t BaseT, const DispersalLimits &Limits,
+                             unsigned RealBCount) {
+  switch (BaseT) {
+  case 0x08: // .mmi
+    return Limits.DynamicAToM ? 0 : 15;
+  case 0x00: // .mii
+    return Limits.DynamicAToM ? 10 : 0;
+  case 0x0C: // .mfi
+    return 5;
+  case 0x0E: // .mmf
+    return Limits.MMFAlwaysSplits ? 30 : 6;
+  case 0x18: // .mmb
+    return Limits.DynamicAToM ? 2 : 12;
+  case 0x10: // .mib
+    return 8;
+  case 0x1C: // .mfb
+    return 10;
+  case 0x04: // .mlx
+    return 15;
+  case 0x0A: // .m;mi
+    return 18;
+  case 0x02: // .mi;i
+    return 20;
+  case 0x12: // .mbb
+    return (RealBCount >= 2) ? 5 : 40;
+  case 0x16: // .bbb
+    return 50;
+  default:
+    return 60;
+  }
+}
+
+int getDPSlotAffinityPenalty(const PendingInst &P, IA64::UnitKind SlotU,
+                             unsigned SlotIdx, const DispersalLimits &Limits) {
+  int Pen = 0;
+  if (Limits.PreferMMALUInI && P.IsA9A10MMALU) {
+    if (SlotU == IA64::UnitI)
+      Pen -= 80;
+    else if (SlotU == IA64::UnitM)
+      Pen += 300;
+  }
+  if (P.IsEpilogueSpRestore) {
+    if (SlotU == IA64::UnitM)
+      Pen -= 90;
+    else if (SlotU == IA64::UnitI)
+      Pen += 90;
+  }
+  if (P.Unit == IA64::UnitB)
+    Pen -= static_cast<int>(SlotIdx) * 4;
+  else
+    Pen += static_cast<int>(SlotIdx) * 2;
+  return Pen;
+}
+
+unsigned computePreStopExtraCycles(const DispersalState &CurCycle,
+                                   uint8_t BaseT,
+                                   ArrayRef<PendingInst> TailInsts,
+                                   const unsigned (&TailSlots)[3],
+                                   unsigned PreStopEnd,
+                                   const DispersalLimits &Limits) {
+  if (CurCycle.BundlesInCycle == 0)
+    return 1U;
+  BundleMatch PreM;
+  PreM.Template = BaseT;
+  PreM.Count = static_cast<unsigned>(TailInsts.size());
+  for (unsigned I = 0; I < PreM.Count; ++I)
+    PreM.Slots[I] = TailSlots[I];
+  PreM.EndsGroup = true;
+
+  DispersalState Trial = CurCycle;
+  ++Trial.BundlesInCycle;
+  addSlotsToDispersal(Trial, BaseT, TailInsts, PreM, 0, PreStopEnd, Limits);
+  bool IsFourth = (CurCycle.BundlesInCycle == 3);
+  return fitsInCycle(Trial, Limits, IsFourth, /*HasNonBranchInBundle=*/true)
+             ? 0U
+             : 1U;
+}
+
+unsigned advanceCycleForNormalBundle(const DispersalState &CurCycle,
+                                     uint8_t BaseT,
+                                     ArrayRef<PendingInst> ChosenInsts,
+                                     const BundleMatch &Match, bool IsMLX,
+                                     const DispersalLimits &Limits,
+                                     DispersalState &OutCycle) {
+  bool HasRealBranch = false;
+  bool HasNonBranch = false;
+  for (const PendingInst &P : ChosenInsts) {
+    if (P.IsRealBranch)
+      HasRealBranch = true;
+    else
+      HasNonBranch = true;
+  }
+
+  unsigned SlotEnd = IsMLX ? 2U : 3U;
+  DispersalState Single;
+  Single.BundlesInCycle = 1;
+  addSlotsToDispersal(Single, BaseT, ChosenInsts, Match, 0, SlotEnd, Limits);
+  bool SingleFits = fitsInCycle(Single, Limits, /*IsFourth=*/false, HasNonBranch);
+
+  unsigned ExtraCycles = 0;
+  if (!SingleFits) {
+    // Asymmetric single-bundle port overflow (e.g. 2 I0-only ops in `.mii` or
+    // 2 M0-only ops in `.mmi`) triggers an intra-bundle hardware split (+1
+    // extra cycle beyond the bundle's base cycle).
+    ExtraCycles = 2U;
+    OutCycle.reset();
+    if (!Match.EndsGroup && !HasRealBranch && !IsMLX &&
+        !(Limits.MMFAlwaysSplits && BaseT == 0x0E)) {
+      OutCycle.BundlesInCycle = 1;
+      addSlotsToDispersal(OutCycle, BaseT, ChosenInsts, Match, 2U, 3U, Limits);
+    }
+    return ExtraCycles;
+  }
+
+  if (CurCycle.BundlesInCycle == 0) {
+    ExtraCycles = 1U;
+    OutCycle = Single;
+  } else {
+    DispersalState Trial = CurCycle;
+    ++Trial.BundlesInCycle;
+    addSlotsToDispersal(Trial, BaseT, ChosenInsts, Match, 0, SlotEnd, Limits);
+    bool IsFourth = (CurCycle.BundlesInCycle == 3);
+    if (fitsInCycle(Trial, Limits, IsFourth, HasNonBranch)) {
+      ExtraCycles = 0U;
+      OutCycle = Trial;
+    } else {
+      ExtraCycles = 1U;
+      OutCycle = Single;
+    }
+  }
+
+  if (Match.EndsGroup || HasRealBranch ||
+      OutCycle.BundlesInCycle >= Limits.MaxBundlesPerCycle ||
+      (Limits.MMFAlwaysSplits && BaseT == 0x0E)) {
+    OutCycle.reset();
+  }
+  return ExtraCycles;
+}
+
+/// Solve a single stop group G (1 <= K <= 12) for a fixed incoming bridge mode
+/// and parity, simultaneously populating optimal plans for all reachable
+/// outgoing bridge modes (Clean, TailM, TailMI) and parities.
+void solveGroupWithBoundary(
+    ArrayRef<PendingInst> Group, const uint16_t DepMask[12], BridgeKind InMode,
+    uint8_t InParity, bool ParityKnown, bool InAtGroupStart,
+    const DispersalState &InCycle, bool StopAfterGroup, bool CanExportM,
+    bool CanExportMI, const DispersalLimits &Limits,
+    GroupPlan (&BestOut)[static_cast<unsigned>(BridgeKind::NumKinds)][2]) {
+  const unsigned K = static_cast<unsigned>(Group.size());
+  assert(K >= 1 && K <= 12);
+  const uint16_t FullMask = static_cast<uint16_t>((1U << K) - 1U);
+
+  auto PoulsonForbidsMIIAt = [&](uint8_t P) -> bool {
+    return Limits.AvoidEvenMII && (!ParityKnown || (P & 1U) == 0);
+  };
+
+  if (InMode == BridgeKind::TailMI && PoulsonForbidsMIIAt(InParity))
+    return;
+
+  struct InnerState {
+    uint16_t Placed = 0;
+    uint8_t OrderLen = 0;
+    uint8_t Order[12] = {};
+    DispersalState Cycle;
+    uint8_t Parity = 0;
+    DPCost Cost;
+    bool HasInBridge = false;
+    uint8_t InBridgeTemplate = 0;
+    uint8_t InPostCount = 0;
+    uint8_t InPostSlots[2] = {0, 0};
+    SmallVector<BundleMatch, 6> Bundles;
+  };
+
+  auto relaxOut = [&](BridgeKind OutMode, uint8_t OutParity,
+                      const InnerState &St, const DPCost &FinalCost,
+                      const DispersalState &FinalCycle,
+                      unsigned TailCount = 0, uint8_t TailSlot0 = 0,
+                      uint8_t TailSlot1 = 0,
+                      const uint8_t *TailIndices = nullptr) {
+    GroupPlan &Dst = BestOut[static_cast<unsigned>(OutMode)][OutParity & 1U];
+    if (Dst.Valid && !FinalCost.betterThan(Dst.Cost, Limits.OptSize))
+      return;
+    Dst.Valid = true;
+    Dst.Cost = FinalCost;
+    Dst.OrderLen = static_cast<uint8_t>(St.OrderLen + TailCount);
+    for (unsigned I = 0; I < St.OrderLen; ++I)
+      Dst.Order[I] = St.Order[I];
+    for (unsigned I = 0; I < TailCount; ++I)
+      Dst.Order[St.OrderLen + I] = TailIndices[I];
+    Dst.HasInBridge = St.HasInBridge;
+    Dst.InBridgeTemplate = St.InBridgeTemplate;
+    Dst.InPostCount = St.InPostCount;
+    Dst.InPostSlots[0] = St.InPostSlots[0];
+    Dst.InPostSlots[1] = St.InPostSlots[1];
+    Dst.InteriorBundles = St.Bundles;
+    Dst.OutTailCount = static_cast<uint8_t>(TailCount);
+    Dst.OutTailSlots[0] = TailSlot0;
+    Dst.OutTailSlots[1] = TailSlot1;
+    Dst.EndCycle = FinalCycle;
+    Dst.EndParity = OutParity & 1U;
+  };
+
+  // Pick best ready instruction for a slot (matching packStopGroupWindow
+  // affinity rules plus epilogue SP-restore M-slot affinity).
+  auto pickBestForSlot = [&](uint16_t CurPlaced, IA64::UnitKind SlotU,
+                             unsigned SlotIdx, bool IsGroupStart,
+                             const DispersalState &CurCycle,
+                             bool RequireI0Only = false,
+                             bool AllowMustBeLast = true) -> int {
+    int BestIdx = -1;
+    int BestPri = std::numeric_limits<int>::min();
+
+    for (unsigned I = 0; I < K; ++I) {
+      uint16_t Bit = static_cast<uint16_t>(1U << I);
+      if (CurPlaced & Bit)
+        continue;
+      if ((DepMask[I] & ~CurPlaced) != 0)
+        continue;
+
+      const PendingInst &P = Group[I];
+      if (!IA64::unitFitsSlot(P.Unit, SlotU))
+        continue;
+      if (RequireI0Only && !P.IsI0Only)
+        continue;
+      if (P.MustBeFirst && !(IsGroupStart && SlotIdx == 0))
+        continue;
+      if (P.MustBeSlot2 && SlotIdx != 2)
+        continue;
+      const bool IsLastSlot =
+          (SlotU == IA64::UnitX) ? (SlotIdx == 1) : (SlotIdx == 2);
+      if (P.MustBeLast && (!AllowMustBeLast || !IsLastSlot))
+        continue;
+
+      int Pri = 0;
+      if (P.Unit == SlotU)
+        Pri += 100;
+      else if (P.Unit == IA64::UnitA)
+        Pri += 40;
+
+      if (Limits.PreferMMALUInI && P.IsA9A10MMALU) {
+        if (SlotU == IA64::UnitI)
+          Pri += 80;
+        else if (SlotU == IA64::UnitM)
+          Pri -= 120;
+      }
+
+      if (P.IsEpilogueSpRestore) {
+        if (SlotU == IA64::UnitM)
+          Pri += 90;
+        else if (SlotU == IA64::UnitI)
+          Pri -= 90;
+      }
+
+      if (SlotU == IA64::UnitM && P.Unit == IA64::UnitM) {
+        if (P.IsM0Only && CurCycle.M0Only >= Limits.MaxM0)
+          Pri -= 60;
+        if (P.IsM2Only && CurCycle.M2Only >= Limits.MaxM2)
+          Pri -= 60;
+        if (P.IsM01Only && CurCycle.M01Only >= Limits.MaxM01)
+          Pri -= 40;
+        if (P.IsM23Only && CurCycle.M23Only >= Limits.MaxM23)
+          Pri -= 40;
+      } else if (SlotU == IA64::UnitI && P.Unit == IA64::UnitI) {
+        if (P.IsI0Only && CurCycle.I0Only >= Limits.MaxI0)
+          Pri -= 60;
+      }
+
+      Pri -= static_cast<int>(I);
+      if (BestIdx == -1 || Pri > BestPri) {
+        BestIdx = static_cast<int>(I);
+        BestPri = Pri;
+      }
+    }
+    return BestIdx;
+  };
+
+  // Pick distinct representative ready indices for bridge post-stop slots
+  // (up to 1 strict-unit + 1 A-unit candidate) so seeding stays O(K).
+  auto pickBridgeRoots = [&](uint16_t CurPlaced, IA64::UnitKind SlotU,
+                             unsigned SlotIdx, bool AllowMustBeFirst,
+                             bool AllowMustBeLastIfFinal,
+                             SmallVectorImpl<uint8_t> &OutCands) {
+    int BestStrict = -1, BestStrictPri = std::numeric_limits<int>::min();
+    int BestA = -1, BestAPri = std::numeric_limits<int>::min();
+    for (unsigned I = 0; I < K; ++I) {
+      uint16_t Bit = static_cast<uint16_t>(1U << I);
+      if (CurPlaced & Bit)
+        continue;
+      if ((DepMask[I] & ~CurPlaced) != 0)
+        continue;
+      const PendingInst &P = Group[I];
+      if (!IA64::unitFitsSlot(P.Unit, SlotU))
+        continue;
+      if (P.IsEpilogueSpRestore && SlotU == IA64::UnitI)
+        continue;
+      if (P.MustBeFirst && !AllowMustBeFirst)
+        continue;
+      if (P.MustBeSlot2)
+        continue;
+      uint16_t NextPlaced = static_cast<uint16_t>(CurPlaced | Bit);
+      if (P.MustBeLast && !(AllowMustBeLastIfFinal && NextPlaced == FullMask))
+        continue;
+
+      int Pri = -getDPSlotAffinityPenalty(P, SlotU, SlotIdx, Limits) -
+                static_cast<int>(I);
+      if (P.Unit == SlotU) {
+        if (BestStrict == -1 || Pri > BestStrictPri) {
+          BestStrict = static_cast<int>(I);
+          BestStrictPri = Pri;
+        }
+      } else {
+        if (BestA == -1 || Pri > BestAPri) {
+          BestA = static_cast<int>(I);
+          BestAPri = Pri;
+        }
+      }
+    }
+    if (BestStrict >= 0)
+      OutCands.push_back(static_cast<uint8_t>(BestStrict));
+    if (BestA >= 0)
+      OutCands.push_back(static_cast<uint8_t>(BestA));
+  };
+
+  SmallVector<InnerState, 24> Beam;
+  const unsigned MercedMidStopExtra =
+      (Limits.Arch == MicroArch::Merced) ? 1U : 0U;
+
+  if (InMode == BridgeKind::Clean) {
+    InnerState Init;
+    Init.Cycle = InCycle;
+    Init.Parity = InParity & 1U;
+    Beam.push_back(std::move(Init));
+  } else if (InMode == BridgeKind::TailM) {
+    // Post-stop half of `.m;mi` (0x0A/0x0B): Slot 1 (M/A) and/or Slot 2 (I/A).
+    auto addMBridgeSeed = [&](const uint8_t *Idxs, const uint8_t *Slots,
+                              unsigned Cnt, unsigned PostNops) {
+      uint16_t Placed = 0;
+      PendingInst PostInsts[2];
+      BundleMatch PostM;
+      PostM.Count = Cnt;
+      int SlotPen = 0;
+      bool HasMustBeLast = false;
+      for (unsigned J = 0; J < Cnt; ++J) {
+        Placed |= static_cast<uint16_t>(1U << Idxs[J]);
+        PostInsts[J] = Group[Idxs[J]];
+        PostM.Slots[J] = Slots[J];
+        IA64::UnitKind SU = (Slots[J] == 1) ? IA64::UnitM : IA64::UnitI;
+        SlotPen += getDPSlotAffinityPenalty(PostInsts[J], SU, Slots[J], Limits);
+        if (PostInsts[J].MustBeLast)
+          HasMustBeLast = true;
+      }
+      bool EndStop = (Placed == FullMask) && (StopAfterGroup || HasMustBeLast);
+      uint8_t Tpl = static_cast<uint8_t>(0x0A | (EndStop ? 1U : 0U));
+      PostM.Template = Tpl;
+      PostM.EndsGroup = EndStop;
+
+      InnerState Seed;
+      Seed.Placed = Placed;
+      Seed.OrderLen = static_cast<uint8_t>(Cnt);
+      for (unsigned J = 0; J < Cnt; ++J) {
+        Seed.Order[J] = Idxs[J];
+        Seed.InPostSlots[J] = Slots[J];
+      }
+      Seed.HasInBridge = true;
+      Seed.InBridgeTemplate = Tpl;
+      Seed.InPostCount = static_cast<uint8_t>(Cnt);
+      Seed.Parity = (InParity ^ 1U) & 1U;
+      Seed.Cost.Cycles = 1U + MercedMidStopExtra;
+      Seed.Cost.Bundles = 1U;
+      Seed.Cost.Nops = PostNops;
+      Seed.Cost.MicroPen = getDPTemplateBasePenalty(0x0A, Limits, 0) +
+                           (EndStop ? 0 : 12) + SlotPen;
+      if (!EndStop) {
+        Seed.Cycle.BundlesInCycle = 1;
+        addSlotsToDispersal(Seed.Cycle, Tpl, ArrayRef(PostInsts, Cnt), PostM,
+                            1U, 3U, Limits);
+      }
+
+      if (Seed.Placed == FullMask)
+        relaxOut(BridgeKind::Clean, Seed.Parity, Seed, Seed.Cost, Seed.Cycle);
+      else
+        Beam.push_back(std::move(Seed));
+    };
+
+    SmallVector<uint8_t, 2> Slot1Cands;
+    pickBridgeRoots(0, IA64::UnitM, 1, /*AllowMustBeFirst=*/true,
+                    /*AllowMustBeLastIfFinal=*/false, Slot1Cands);
+    for (uint8_t I1 : Slot1Cands) {
+      // 1-op post-stop in Slot 1 + NOP_I in Slot 2.
+      uint8_t Idxs1[1] = {I1};
+      uint8_t Slots1[1] = {1};
+      addMBridgeSeed(Idxs1, Slots1, 1, /*PostNops=*/1);
+
+      // 2-op post-stop in Slots 1 + 2 (0 post-stop NOPs).
+      SmallVector<uint8_t, 2> Slot2Cands;
+      pickBridgeRoots(static_cast<uint16_t>(1U << I1), IA64::UnitI, 2,
+                      /*AllowMustBeFirst=*/false,
+                      /*AllowMustBeLastIfFinal=*/true, Slot2Cands);
+      for (uint8_t I2 : Slot2Cands) {
+        uint8_t Idxs2[2] = {I1, I2};
+        uint8_t Slots2[2] = {1, 2};
+        addMBridgeSeed(Idxs2, Slots2, 2, /*PostNops=*/0);
+      }
+    }
+
+    // 1-op post-stop in Slot 2 + NOP_M in Slot 1.
+    SmallVector<uint8_t, 2> Slot2OnlyCands;
+    pickBridgeRoots(0, IA64::UnitI, 2, /*AllowMustBeFirst=*/false,
+                    /*AllowMustBeLastIfFinal=*/true, Slot2OnlyCands);
+    for (uint8_t I2 : Slot2OnlyCands) {
+      uint8_t Idxs[1] = {I2};
+      uint8_t Slots[1] = {2};
+      addMBridgeSeed(Idxs, Slots, 1, /*PostNops=*/1);
+    }
+  } else {
+    // InMode == BridgeKind::TailMI: post-stop half of `.mi;i` (0x02/0x03),
+    // Slot 2 (I/A).
+    SmallVector<uint8_t, 2> Slot2Cands;
+    pickBridgeRoots(0, IA64::UnitI, 2, /*AllowMustBeFirst=*/true,
+                    /*AllowMustBeLastIfFinal=*/true, Slot2Cands);
+    for (uint8_t I2 : Slot2Cands) {
+      uint16_t Placed = static_cast<uint16_t>(1U << I2);
+      const PendingInst &P = Group[I2];
+      bool EndStop = (Placed == FullMask) && (StopAfterGroup || P.MustBeLast);
+      uint8_t Tpl = static_cast<uint8_t>(0x02 | (EndStop ? 1U : 0U));
+
+      BundleMatch PostM;
+      PostM.Template = Tpl;
+      PostM.Count = 1;
+      PostM.Slots[0] = 2;
+      PostM.EndsGroup = EndStop;
+
+      InnerState Seed;
+      Seed.Placed = Placed;
+      Seed.OrderLen = 1;
+      Seed.Order[0] = I2;
+      Seed.HasInBridge = true;
+      Seed.InBridgeTemplate = Tpl;
+      Seed.InPostCount = 1;
+      Seed.InPostSlots[0] = 2;
+      Seed.Parity = (InParity ^ 1U) & 1U;
+      Seed.Cost.Cycles = 1U + MercedMidStopExtra;
+      Seed.Cost.Bundles = 1U;
+      Seed.Cost.Nops = 0U;
+      Seed.Cost.MicroPen = getDPTemplateBasePenalty(0x02, Limits, 0) +
+                           (EndStop ? 0 : 12) +
+                           getDPSlotAffinityPenalty(P, IA64::UnitI, 2, Limits);
+      if (!EndStop) {
+        Seed.Cycle.BundlesInCycle = 1;
+        addSlotsToDispersal(Seed.Cycle, Tpl, ArrayRef(&P, 1), PostM, 2U, 3U,
+                            Limits);
+      }
+
+      if (Seed.Placed == FullMask)
+        relaxOut(BridgeKind::Clean, Seed.Parity, Seed, Seed.Cost, Seed.Cycle);
+      else
+        Beam.push_back(std::move(Seed));
+    }
+  }
+
+  constexpr unsigned BeamWidth = 16;
+
+  for (unsigned Depth = 0; Depth < K && !Beam.empty(); ++Depth) {
+    SmallVector<InnerState, 96> NextBeam;
+
+    for (const InnerState &St : Beam) {
+      assert(St.Placed != FullMask);
+      const uint16_t Rem = static_cast<uint16_t>(FullMask & ~St.Placed);
+      const unsigned RemCount = llvm::popcount(static_cast<unsigned>(Rem));
+      const bool AtGroupStartNow = (St.Placed == 0) && InAtGroupStart;
+
+      // A. Check tail export transitions to Group g+1.
+      if (CanExportM && RemCount == 1) {
+        unsigned R = llvm::countr_zero(static_cast<unsigned>(Rem));
+        const PendingInst &P = Group[R];
+        if ((DepMask[R] & ~St.Placed) == 0 &&
+            IA64::unitFitsSlot(P.Unit, IA64::UnitM) && !P.MustBeSlot2 &&
+            !P.MustBeLast && !P.IsEpilogueSpRestore && !P.IsRealBranch &&
+            (!P.MustBeFirst || AtGroupStartNow)) {
+          unsigned TSlots[3] = {0, 0, 0};
+          unsigned ExtraCyc = computePreStopExtraCycles(
+              St.Cycle, 0x0A, ArrayRef(&P, 1), TSlots, 1U, Limits);
+          DPCost FinalCost =
+              St.Cost +
+              DPCost{ExtraCyc, 0U, 0U,
+                     getDPSlotAffinityPenalty(P, IA64::UnitM, 0, Limits)};
+          uint8_t TIdx[1] = {static_cast<uint8_t>(R)};
+          relaxOut(BridgeKind::TailM, St.Parity, St, FinalCost,
+                   DispersalState{}, /*TailCount=*/1, /*TailSlot0=*/0, 0, TIdx);
+        }
+      }
+
+      if (CanExportMI && !PoulsonForbidsMIIAt(St.Parity)) {
+        if (RemCount == 2) {
+          unsigned A = llvm::countr_zero(static_cast<unsigned>(Rem));
+          unsigned B =
+              llvm::countr_zero(static_cast<unsigned>(Rem ^ (1U << A)));
+          const unsigned PairOrders[2][2] = {{A, B}, {B, A}};
+          for (const auto &Ord : PairOrders) {
+            unsigned F = Ord[0], S = Ord[1];
+            if ((DepMask[F] & ~St.Placed) != 0)
+              continue;
+            uint16_t AfterF = static_cast<uint16_t>(St.Placed | (1U << F));
+            if ((DepMask[S] & ~AfterF) != 0)
+              continue;
+            const PendingInst &PF = Group[F];
+            const PendingInst &PS = Group[S];
+            if (!IA64::unitFitsSlot(PF.Unit, IA64::UnitM) || PF.MustBeSlot2 ||
+                PF.MustBeLast || PF.IsEpilogueSpRestore || PF.IsRealBranch ||
+                (PF.MustBeFirst && !AtGroupStartNow))
+              continue;
+            if (!IA64::unitFitsSlot(PS.Unit, IA64::UnitI) || PS.MustBeFirst ||
+                PS.MustBeSlot2 || PS.MustBeLast || PS.IsEpilogueSpRestore ||
+                PS.IsRealBranch)
+              continue;
+
+            PendingInst TInsts[2] = {PF, PS};
+            unsigned TSlots[3] = {0, 1, 0};
+            unsigned ExtraCyc = computePreStopExtraCycles(
+                St.Cycle, 0x02, ArrayRef(TInsts, 2), TSlots, 2U, Limits);
+            int TailPen =
+                getDPSlotAffinityPenalty(PF, IA64::UnitM, 0, Limits) +
+                getDPSlotAffinityPenalty(PS, IA64::UnitI, 1, Limits);
+            DPCost FinalCost = St.Cost + DPCost{ExtraCyc, 0U, 0U, TailPen};
+            uint8_t TIdx[2] = {static_cast<uint8_t>(F),
+                               static_cast<uint8_t>(S)};
+            relaxOut(BridgeKind::TailMI, St.Parity, St, FinalCost,
+                     DispersalState{}, /*TailCount=*/2, /*TailSlot0=*/0,
+                     /*TailSlot1=*/1, TIdx);
+          }
+        } else if (RemCount == 1) {
+          unsigned R = llvm::countr_zero(static_cast<unsigned>(Rem));
+          const PendingInst &P = Group[R];
+          if ((DepMask[R] & ~St.Placed) == 0 &&
+              IA64::unitFitsSlot(P.Unit, IA64::UnitI) && !P.MustBeFirst &&
+              !P.MustBeSlot2 && !P.MustBeLast && !P.IsEpilogueSpRestore &&
+              !P.IsRealBranch) {
+            unsigned TSlots[3] = {1, 0, 0};
+            unsigned ExtraCyc = computePreStopExtraCycles(
+                St.Cycle, 0x02, ArrayRef(&P, 1), TSlots, 2U, Limits);
+            int TailPen = getDPSlotAffinityPenalty(P, IA64::UnitI, 1, Limits);
+            DPCost FinalCost =
+                St.Cost + DPCost{ExtraCyc, 0U, 1U /*NOP_M in Slot 0*/, TailPen};
+            uint8_t TIdx[1] = {static_cast<uint8_t>(R)};
+            relaxOut(BridgeKind::TailMI, St.Parity, St, FinalCost,
+                     DispersalState{}, /*TailCount=*/1, /*TailSlot0=*/1, 0,
+                     TIdx);
+          }
+        }
+      }
+
+      // B. PlaceLast M-unit instruction (e.g. ptc.g, itc.d) MUST emit `.m;mi;;`
+      // (0x0B) with the instruction in Slot 0 so `;;` immediately follows it.
+      if (RemCount == 1) {
+        unsigned R = llvm::countr_zero(static_cast<unsigned>(Rem));
+        const PendingInst &P = Group[R];
+        if ((DepMask[R] & ~St.Placed) == 0 && P.MustBeLast &&
+            P.Unit == IA64::UnitM && (!P.MustBeFirst || AtGroupStartNow)) {
+          unsigned TSlots[3] = {0, 0, 0};
+          unsigned ExtraCyc = computePreStopExtraCycles(
+              St.Cycle, 0x0A, ArrayRef(&P, 1), TSlots, 1U, Limits);
+          InnerState Next = St;
+          Next.Placed = FullMask;
+          Next.Order[Next.OrderLen++] = static_cast<uint8_t>(R);
+          BundleMatch BM;
+          BM.Template = 0x0B;
+          BM.Count = 1;
+          BM.Slots[0] = 0;
+          BM.EndsGroup = true;
+          Next.Bundles.push_back(BM);
+          Next.Parity = (St.Parity ^ 1U) & 1U;
+          Next.Cycle.reset();
+          Next.Cost =
+              St.Cost +
+              DPCost{ExtraCyc, 1U, 2U,
+                     getDPTemplateBasePenalty(0x0A, Limits, 0)};
+          relaxOut(BridgeKind::Clean, Next.Parity, Next, Next.Cost, Next.Cycle);
+        }
+      }
+
+      // C. Standard non-mid-stop IA-64 templates within Group g.
+      for (uint8_t BaseT : GroupPackTemplates) {
+        if (Limits.AvoidBBB && BaseT == 0x16)
+          continue;
+
+        const IA64::TemplateInfo &TI = IA64::getTemplateInfo(BaseT);
+        const bool IsMLX = (TI.SlotUnits[1] == IA64::UnitL);
+
+        uint16_t CurPlaced = St.Placed;
+        PendingInst ChosenInsts[3];
+        uint8_t ChosenIndices[3] = {0, 0, 0};
+        BundleMatch Match;
+        Match.Template = BaseT;
+        Match.Count = 0;
+        Match.EndsGroup = false;
+
+        int BundlePen = 0;
+        unsigned NopsInBundle = 0;
+        unsigned UnitBCount = 0;
+        bool HasMustBeLast = false;
+
+        if (IsMLX) {
+          int Idx0 = pickBestForSlot(CurPlaced, IA64::UnitM, 0, AtGroupStartNow,
+                                     St.Cycle, /*RequireI0Only=*/false,
+                                     /*AllowMustBeLast=*/false);
+          uint16_t After0 = CurPlaced;
+          if (Idx0 >= 0)
+            After0 |= static_cast<uint16_t>(1U << Idx0);
+          int IdxX = pickBestForSlot(After0, IA64::UnitX, 1,
+                                     AtGroupStartNow && Idx0 < 0, St.Cycle);
+          if (IdxX < 0)
+            continue;
+
+          if (Idx0 >= 0) {
+            ChosenInsts[Match.Count] = Group[Idx0];
+            ChosenIndices[Match.Count] = static_cast<uint8_t>(Idx0);
+            Match.Slots[Match.Count] = 0;
+            BundlePen +=
+                getDPSlotAffinityPenalty(Group[Idx0], IA64::UnitM, 0, Limits);
+            ++Match.Count;
+            CurPlaced |= static_cast<uint16_t>(1U << Idx0);
+          } else {
+            ++NopsInBundle;
+          }
+          ChosenInsts[Match.Count] = Group[IdxX];
+          ChosenIndices[Match.Count] = static_cast<uint8_t>(IdxX);
+          Match.Slots[Match.Count] = 1;
+          if (Group[IdxX].MustBeLast)
+            HasMustBeLast = true;
+          ++Match.Count;
+          CurPlaced |= static_cast<uint16_t>(1U << IdxX);
+          if (HasMustBeLast && CurPlaced != FullMask)
+            continue;
+          BundlePen += getDPTemplateBasePenalty(BaseT, Limits, 0);
+        } else {
+          unsigned RealF = 0;
+          unsigned TemplateF = 0;
+          unsigned TemplateB = 0;
+          for (unsigned S = 0; S < 3; ++S) {
+            if (TI.SlotUnits[S] == IA64::UnitF)
+              ++TemplateF;
+            else if (TI.SlotUnits[S] == IA64::UnitB)
+              ++TemplateB;
+
+            int Idx = pickBestForSlot(CurPlaced, TI.SlotUnits[S], S,
+                                      AtGroupStartNow && Match.Count == 0,
+                                      St.Cycle);
+            if (Idx >= 0) {
+              const PendingInst &P = Group[Idx];
+              // A MustBeLast op can only be placed if this bundle finishes the
+              // entire stop group.
+              if (P.MustBeLast &&
+                  static_cast<uint16_t>(CurPlaced | (1U << Idx)) != FullMask) {
+                ++NopsInBundle;
+                continue;
+              }
+              ChosenInsts[Match.Count] = P;
+              ChosenIndices[Match.Count] = static_cast<uint8_t>(Idx);
+              Match.Slots[Match.Count] = S;
+              ++Match.Count;
+              CurPlaced |= static_cast<uint16_t>(1U << Idx);
+              if (P.Unit == IA64::UnitF)
+                ++RealF;
+              if (P.Unit == IA64::UnitB)
+                ++UnitBCount;
+              if (P.MustBeLast)
+                HasMustBeLast = true;
+              BundlePen +=
+                  getDPSlotAffinityPenalty(P, TI.SlotUnits[S], S, Limits);
+            } else {
+              ++NopsInBundle;
+            }
+          }
+          if (Match.Count == 0)
+            continue;
+          if (TemplateF > 0 && RealF == 0)
+            continue;
+          if (TemplateB > 0 && UnitBCount == 0)
+            continue;
+          if (TemplateB >= 2 && UnitBCount < 2)
+            continue;
+
+          BundlePen += getDPTemplateBasePenalty(BaseT, Limits, UnitBCount);
+          if (TemplateB > 0 && CurPlaced != FullMask)
+            BundlePen += 500;
+          if (Limits.MMFAlwaysSplits && BaseT == 0x0E && CurPlaced != FullMask)
+            BundlePen += 600;
+          if (Match.Count == 1 && CurPlaced != FullMask)
+            BundlePen += 40;
+        }
+
+        const bool EndsGroup =
+            (CurPlaced == FullMask) && (StopAfterGroup || HasMustBeLast);
+        Match.Template = static_cast<uint8_t>(BaseT | (EndsGroup ? 1U : 0U));
+        Match.EndsGroup = EndsGroup;
+
+        InnerState Next = St;
+        Next.Placed = CurPlaced;
+        for (unsigned I = 0; I < Match.Count; ++I)
+          Next.Order[Next.OrderLen++] = ChosenIndices[I];
+        Next.Bundles.push_back(Match);
+        Next.Parity = (St.Parity ^ 1U) & 1U;
+
+        unsigned ExtraCyc = advanceCycleForNormalBundle(
+            St.Cycle, BaseT, ArrayRef(ChosenInsts, Match.Count), Match, IsMLX,
+            Limits, Next.Cycle);
+        Next.Cost =
+            St.Cost + DPCost{ExtraCyc, 1U, NopsInBundle, BundlePen};
+
+        if (CurPlaced == FullMask)
+          relaxOut(BridgeKind::Clean, Next.Parity, Next, Next.Cost, Next.Cycle);
+        else
+          NextBeam.push_back(std::move(Next));
+      }
+
+      // D. Optional intra-group `.mi;i` (0x02/0x03) split for two I0-only ops
+      // (e.g. `mov.ret b0 ;; mov.i ar.pfs`, `pmpyshr2.u ;; pmpyshr2.u`) when
+      // MaxI0 == 1 would force a 2-cycle split anyway.
+      if (Limits.MaxI0 == 1 && RemCount >= 2 &&
+          !PoulsonForbidsMIIAt(St.Parity)) {
+        uint16_t CurPlaced = St.Placed;
+        int Idx0 = pickBestForSlot(CurPlaced, IA64::UnitM, 0, AtGroupStartNow,
+                                   St.Cycle, /*RequireI0Only=*/false,
+                                   /*AllowMustBeLast=*/false);
+        uint16_t After0 = CurPlaced;
+        if (Idx0 >= 0)
+          After0 |= static_cast<uint16_t>(1U << Idx0);
+        int Idx1 = pickBestForSlot(After0, IA64::UnitI, 1,
+                                   /*IsGroupStart=*/false, St.Cycle,
+                                   /*RequireI0Only=*/true,
+                                   /*AllowMustBeLast=*/false);
+        if (Idx1 >= 0) {
+          uint16_t After1 = static_cast<uint16_t>(After0 | (1U << Idx1));
+          DispersalState FreshPost;
+          int Idx2 = pickBestForSlot(After1, IA64::UnitI, 2,
+                                     /*IsGroupStart=*/true, FreshPost,
+                                     /*RequireI0Only=*/true,
+                                     /*AllowMustBeLast=*/true);
+          if (Idx2 >= 0) {
+            uint16_t After2 = static_cast<uint16_t>(After1 | (1U << Idx2));
+            if (!Group[Idx2].MustBeLast || After2 == FullMask) {
+              PendingInst PreInsts[2];
+              unsigned PreSlots[3] = {0, 0, 0};
+              unsigned PreCnt = 0;
+              BundleMatch Match;
+              Match.Count = 0;
+              int BundlePen = getDPTemplateBasePenalty(0x02, Limits, 0);
+              uint8_t ChosenIndices[3] = {0, 0, 0};
+
+              if (Idx0 >= 0) {
+                PreInsts[PreCnt] = Group[Idx0];
+                PreSlots[PreCnt] = 0;
+                ++PreCnt;
+                ChosenIndices[Match.Count] = static_cast<uint8_t>(Idx0);
+                Match.Slots[Match.Count++] = 0;
+                BundlePen += getDPSlotAffinityPenalty(Group[Idx0], IA64::UnitM,
+                                                      0, Limits);
+              }
+              PreInsts[PreCnt] = Group[Idx1];
+              PreSlots[PreCnt] = 1;
+              ++PreCnt;
+              ChosenIndices[Match.Count] = static_cast<uint8_t>(Idx1);
+              Match.Slots[Match.Count++] = 1;
+              BundlePen += getDPSlotAffinityPenalty(Group[Idx1], IA64::UnitI, 1,
+                                                    Limits);
+
+              ChosenIndices[Match.Count] = static_cast<uint8_t>(Idx2);
+              Match.Slots[Match.Count++] = 2;
+              BundlePen += getDPSlotAffinityPenalty(Group[Idx2], IA64::UnitI, 2,
+                                                    Limits);
+
+              bool EndStop = (After2 == FullMask) &&
+                             (StopAfterGroup || Group[Idx2].MustBeLast);
+              uint8_t Tpl = static_cast<uint8_t>(0x02 | (EndStop ? 1U : 0U));
+              Match.Template = Tpl;
+              Match.EndsGroup = EndStop;
+              if (!EndStop)
+                BundlePen += 12;
+
+              unsigned PreCyc = computePreStopExtraCycles(
+                  St.Cycle, 0x02, ArrayRef(PreInsts, PreCnt), PreSlots, 2U,
+                  Limits);
+              unsigned PostCyc = 1U + MercedMidStopExtra;
+              unsigned Nops = (Idx0 >= 0) ? 0U : 1U;
+
+              InnerState Next = St;
+              Next.Placed = After2;
+              for (unsigned I = 0; I < Match.Count; ++I)
+                Next.Order[Next.OrderLen++] = ChosenIndices[I];
+              Next.Bundles.push_back(Match);
+              Next.Parity = (St.Parity ^ 1U) & 1U;
+              Next.Cycle.reset();
+              if (!EndStop) {
+                BundleMatch PostM;
+                PostM.Template = Tpl;
+                PostM.Count = 1;
+                PostM.Slots[0] = 2;
+                PostM.EndsGroup = false;
+                Next.Cycle.BundlesInCycle = 1;
+                addSlotsToDispersal(Next.Cycle, Tpl, ArrayRef(&Group[Idx2], 1),
+                                    PostM, 2U, 3U, Limits);
+              }
+              Next.Cost = St.Cost +
+                          DPCost{PreCyc + PostCyc, 1U, Nops, BundlePen};
+
+              if (After2 == FullMask)
+                relaxOut(BridgeKind::Clean, Next.Parity, Next, Next.Cost,
+                         Next.Cycle);
+              else
+                NextBeam.push_back(std::move(Next));
+            }
+          }
+        }
+      }
+    }
+
+    // Deduplicate NextBeam by (Placed, Parity, Cycle.BundlesInCycle) and keep
+    // top BeamWidth states.
+    std::sort(NextBeam.begin(), NextBeam.end(),
+              [&](const InnerState &A, const InnerState &B) {
+                if (A.Placed != B.Placed)
+                  return A.Placed < B.Placed;
+                if (A.Parity != B.Parity)
+                  return A.Parity < B.Parity;
+                if (A.Cycle.BundlesInCycle != B.Cycle.BundlesInCycle)
+                  return A.Cycle.BundlesInCycle < B.Cycle.BundlesInCycle;
+                return A.Cost.betterThan(B.Cost, Limits.OptSize);
+              });
+    NextBeam.erase(
+        std::unique(NextBeam.begin(), NextBeam.end(),
+                    [](const InnerState &A, const InnerState &B) {
+                      return A.Placed == B.Placed && A.Parity == B.Parity &&
+                             A.Cycle.BundlesInCycle == B.Cycle.BundlesInCycle;
+                    }),
+        NextBeam.end());
+
+    std::sort(NextBeam.begin(), NextBeam.end(),
+              [&](const InnerState &A, const InnerState &B) {
+                return A.Cost.betterThan(B.Cost, Limits.OptSize);
+              });
+    if (NextBeam.size() > BeamWidth)
+      NextBeam.resize(BeamWidth);
+
+    Beam = std::move(NextBeam);
+  }
+}
+
+/// Pure read-only fallback planner for unusually large stop groups (K > 12)
+/// whose instructions have already been pre-packed by chunked
+/// packStopGroupWindow().
+GroupPlan solveLargeGroupClean(ArrayRef<PendingInst> Group, uint8_t InParity,
+                               bool ParityKnown, bool InAtGroupStart,
+                               const DispersalState &InCycle,
+                               bool StopAfterGroup,
+                               const DispersalLimits &Limits) {
+  GroupPlan Plan;
+  Plan.Valid = true;
+  DispersalState CurCycle = InCycle;
+  bool CurAtGroupStart = InAtGroupStart;
+  unsigned CurParity = InParity & 1U;
+  unsigned Pos = 0;
+  const unsigned K = static_cast<unsigned>(Group.size());
+
+  while (Pos < K) {
+    ArrayRef<PendingInst> Slice(Group.data() + Pos, K - Pos);
+    BundleMatch M =
+        selectBundleTemplate(Slice, CurAtGroupStart, StopAfterGroup, CurCycle,
+                             Limits, CurParity, ParityKnown);
+    const IA64::TemplateInfo &TI = IA64::getTemplateInfo(M.Template);
+    const bool IsMLX = (TI.SlotUnits[1] == IA64::UnitL);
+    const unsigned NumSlots = IsMLX ? 2U : 3U;
+    unsigned Nops = NumSlots > M.Count ? (NumSlots - M.Count) : 0U;
+
+    DispersalState NextCycle;
+    unsigned ExtraCyc = 1U;
+    if (!IsMLX && TI.MidStopSlot >= 0) {
+      unsigned PreStopEnd = static_cast<unsigned>(TI.MidStopSlot + 1);
+      PendingInst PreInsts[2];
+      unsigned PreSlots[3] = {0, 0, 0};
+      unsigned PreCnt = 0;
+      bool HasPostInst = false;
+      for (unsigned I = 0; I < M.Count; ++I) {
+        if (M.Slots[I] < PreStopEnd) {
+          PreInsts[PreCnt] = Slice[I];
+          PreSlots[PreCnt] = M.Slots[I];
+          ++PreCnt;
+        } else {
+          HasPostInst = true;
+        }
+      }
+      unsigned PreCyc = computePreStopExtraCycles(
+          CurCycle, M.Template & 0xFE, ArrayRef(PreInsts, PreCnt), PreSlots,
+          PreStopEnd, Limits);
+      unsigned PostCyc =
+          HasPostInst ? (1U + (Limits.Arch == MicroArch::Merced ? 1U : 0U))
+                      : 0U;
+      ExtraCyc = PreCyc + PostCyc;
+      NextCycle = CurCycle;
+      updateDispersalAfterBundle(NextCycle, M, Slice, Limits);
+    } else {
+      ExtraCyc = advanceCycleForNormalBundle(
+          CurCycle, M.Template & 0xFE, Slice.take_front(M.Count), M, IsMLX,
+          Limits, NextCycle);
+    }
+
+    Plan.InteriorBundles.push_back(M);
+    Plan.Cost.Cycles += ExtraCyc;
+    Plan.Cost.Bundles += 1U;
+    Plan.Cost.Nops += Nops;
+    CurCycle = NextCycle;
+    CurAtGroupStart = M.EndsGroup;
+    CurParity ^= 1U;
+    Pos += M.Count;
+  }
+
+  Plan.EndCycle = CurCycle;
+  Plan.EndParity = static_cast<uint8_t>(CurParity & 1U);
+  return Plan;
+}
+
+/// 2-level shortest-path DP bundler across all stop groups in a contiguous
+/// run `Pending[0..N-1]`. Reorders each stop group in-place via adjacent swaps
+/// (preserving MBB order & kill flags) and returns the globally optimal flat
+/// sequence of `BundleMatch` packets covering `Pending[0..N-1]`.
+bool packRunCrossGroupDP(MachineBasicBlock &MBB,
+                         SmallVectorImpl<PendingInst> &Pending,
+                         const IA64InstrInfo *TII,
+                         const TargetRegisterInfo *TRI,
+                         const DispersalLimits &Limits, bool InAtGroupStart,
+                         const DispersalState &InCycle,
+                         unsigned InBundleAddrParity, bool ParityKnown,
+                         bool ForceEndStop,
+                         SmallVectorImpl<BundleMatch> &OutBundles) {
+  const unsigned N = static_cast<unsigned>(Pending.size());
+  assert(N > 0);
+
+  struct StopGroupInfo {
+    unsigned Start = 0;
+    unsigned End = 0;
+    bool StopAfterGroup = false;
+    bool HasMustBeFirst = false;
+    bool HasMustBeLast = false;
+    bool HasFrameSetup = false;
+    bool HasFrameDestroy = false;
+    bool HasSpRestore = false;
+  };
+
+  SmallVector<StopGroupInfo, 16> Groups;
+  for (unsigned GStart = 0; GStart < N;) {
+    unsigned GEnd = GStart + 1;
+    while (GEnd < N && !Pending[GEnd - 1].StopAfter &&
+           !Pending[GEnd - 1].MustBeLast && !Pending[GEnd].MustBeFirst) {
+      ++GEnd;
+    }
+    StopGroupInfo Info;
+    Info.Start = GStart;
+    Info.End = GEnd;
+    Info.StopAfterGroup =
+        Pending[GEnd - 1].StopAfter || Pending[GEnd - 1].MustBeLast ||
+        (GEnd < N && Pending[GEnd].MustBeFirst) ||
+        (GEnd == N && ForceEndStop);
+    Info.HasMustBeFirst = Pending[GStart].MustBeFirst;
+    Info.HasMustBeLast = Pending[GEnd - 1].MustBeLast;
+    for (unsigned I = GStart; I < GEnd; ++I) {
+      Info.HasFrameSetup |= Pending[I].IsFrameSetup;
+      Info.HasFrameDestroy |= Pending[I].IsFrameDestroy;
+      Info.HasSpRestore |= Pending[I].IsEpilogueSpRestore;
+    }
+    Groups.push_back(Info);
+    GStart = GEnd;
+  }
+
+  const unsigned M = static_cast<unsigned>(Groups.size());
+
+  // Pre-pack any unusually large stop group (K > 12) once via chunked
+  // packStopGroupWindow so the DP loop stays strictly read-only on Pending.
+  for (const StopGroupInfo &GI : Groups) {
+    unsigned K = GI.End - GI.Start;
+    if (K > 12) {
+      bool SavedStop = Pending[GI.End - 1].StopAfter;
+      Pending[GI.End - 1].StopAfter = false;
+      for (unsigned WStart = GI.Start; WStart < GI.End; WStart += 12) {
+        unsigned WK = std::min<unsigned>(12U, GI.End - WStart);
+        if (WK >= 2)
+          packStopGroupWindow(MBB, Pending, WStart, WK, WStart == GI.Start, TII,
+                              TRI, Limits);
+      }
+      Pending[GI.End - 1].StopAfter = SavedStop;
+    }
+  }
+
+  constexpr unsigned NumModes = static_cast<unsigned>(BridgeKind::NumKinds);
+  struct DPNode {
+    bool Reachable = false;
+    DPCost Cost;
+    uint8_t PrevMode = 0;
+    uint8_t PrevParity = 0;
+    GroupPlan Plan;
+  };
+
+  std::vector<std::array<std::array<DPNode, 2>, NumModes>> DP(M + 1);
+  uint8_t StartParity = static_cast<uint8_t>(InBundleAddrParity & 1U);
+  DP[0][static_cast<unsigned>(BridgeKind::Clean)][StartParity].Reachable = true;
+
+  for (unsigned G = 0; G < M; ++G) {
+    const StopGroupInfo &GI = Groups[G];
+    const unsigned K = GI.End - GI.Start;
+    ArrayRef<PendingInst> GroupSlice(Pending.data() + GI.Start, K);
+
+    // Check whether bridging from Group G to Group G+1 is legally permitted
+    // (respecting SCRA unwind FrameSetup/FrameDestroy separation and
+    // MustBeFirst / MustBeLast / epilogue SP-restore anchors).
+    bool CanBridgeOut = false;
+    if (G + 1 < M && K <= 12) {
+      const StopGroupInfo &NextGI = Groups[G + 1];
+      unsigned NextK = NextGI.End - NextGI.Start;
+      if (NextK <= 12 && !GI.HasMustBeLast && !GI.HasSpRestore &&
+          !NextGI.HasMustBeFirst && !NextGI.HasSpRestore &&
+          !(GI.HasFrameSetup && NextGI.HasFrameDestroy) &&
+          !(GI.HasFrameDestroy && NextGI.HasFrameSetup)) {
+        CanBridgeOut = true;
+      }
+    }
+
+    uint16_t DepMask[12] = {};
+    if (K <= 12) {
+      for (unsigned I = 0; I < K; ++I) {
+        for (unsigned J = I + 1; J < K; ++J) {
+          if (!canSwapInGroup(GroupSlice[I], GroupSlice[J], TII, TRI))
+            DepMask[J] |= static_cast<uint16_t>(1U << I);
+        }
+      }
+    }
+
+    for (unsigned InM = 0; InM < NumModes; ++InM) {
+      for (unsigned InP = 0; InP < 2; ++InP) {
+        const DPNode &Src = DP[G][InM][InP];
+        if (!Src.Reachable)
+          continue;
+
+        GroupPlan LocalBest[NumModes][2];
+        const bool IsFirstGroup = (G == 0);
+        const bool CurAtGroupStart = IsFirstGroup ? InAtGroupStart : true;
+        const DispersalState &CurCycle =
+            IsFirstGroup ? InCycle : DispersalState{};
+
+        if (K > 12) {
+          if (InM != static_cast<unsigned>(BridgeKind::Clean))
+            continue;
+          GroupPlan P = solveLargeGroupClean(
+              GroupSlice, static_cast<uint8_t>(InP), ParityKnown,
+              CurAtGroupStart, CurCycle, GI.StopAfterGroup, Limits);
+          LocalBest[static_cast<unsigned>(BridgeKind::Clean)][P.EndParity] =
+              std::move(P);
+        } else {
+          solveGroupWithBoundary(
+              GroupSlice, DepMask, static_cast<BridgeKind>(InM),
+              static_cast<uint8_t>(InP), ParityKnown, CurAtGroupStart, CurCycle,
+              GI.StopAfterGroup, CanBridgeOut, CanBridgeOut, Limits, LocalBest);
+        }
+
+        for (unsigned OutM = 0; OutM < NumModes; ++OutM) {
+          for (unsigned OutP = 0; OutP < 2; ++OutP) {
+            const GroupPlan &LP = LocalBest[OutM][OutP];
+            if (!LP.Valid)
+              continue;
+            DPCost CandCost = Src.Cost + LP.Cost;
+            DPNode &Dst = DP[G + 1][OutM][OutP];
+            if (!Dst.Reachable ||
+                CandCost.betterThan(Dst.Cost, Limits.OptSize)) {
+              Dst.Reachable = true;
+              Dst.Cost = CandCost;
+              Dst.PrevMode = static_cast<uint8_t>(InM);
+              Dst.PrevParity = static_cast<uint8_t>(InP);
+              Dst.Plan = LP;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Pick optimal Clean ending at boundary M across parities 0 and 1.
+  const unsigned CleanIdx = static_cast<unsigned>(BridgeKind::Clean);
+  int BestEndParity = -1;
+  for (unsigned P = 0; P < 2; ++P) {
+    if (!DP[M][CleanIdx][P].Reachable)
+      continue;
+    if (BestEndParity == -1 ||
+        DP[M][CleanIdx][P].Cost.betterThan(
+            DP[M][CleanIdx][BestEndParity].Cost, Limits.OptSize)) {
+      BestEndParity = static_cast<int>(P);
+    }
+  }
+  if (BestEndParity == -1)
+    return false;
+
+  // Backtrack winning per-group plans.
+  SmallVector<const GroupPlan *, 16> WinningPlans(M, nullptr);
+  unsigned CurM = CleanIdx;
+  unsigned CurP = static_cast<unsigned>(BestEndParity);
+  for (unsigned G = M; G > 0; --G) {
+    const DPNode &Node = DP[G][CurM][CurP];
+    WinningPlans[G - 1] = &Node.Plan;
+    CurM = Node.PrevMode;
+    CurP = Node.PrevParity;
+  }
+
+  // 1. Apply each stop group's winning topological permutation in-place via
+  // adjacent swaps (preserving MBB order & kill flags).
+  for (unsigned G = 0; G < M; ++G) {
+    const StopGroupInfo &GI = Groups[G];
+    const GroupPlan &Plan = *WinningPlans[G];
+    unsigned K = GI.End - GI.Start;
+    if (K < 2 || K > 12 || Plan.OrderLen != K)
+      continue;
+
+    bool GroupHadStop = Pending[GI.End - 1].StopAfter;
+    Pending[GI.End - 1].StopAfter = false;
+
+    uint8_t CurPos[12];
+    for (unsigned I = 0; I < K; ++I)
+      CurPos[I] = static_cast<uint8_t>(I);
+
+    for (unsigned TargetSlot = 0; TargetSlot < K; ++TargetSlot) {
+      uint8_t DesiredOrig = Plan.Order[TargetSlot];
+      unsigned Pos = TargetSlot;
+      while (Pos < K && CurPos[Pos] != DesiredOrig)
+        ++Pos;
+      assert(Pos < K && "Invalid permutation in packRunCrossGroupDP");
+
+      while (Pos > TargetSlot) {
+        MachineInstr *PrevMI = Pending[GI.Start + Pos - 1].MI;
+        MachineInstr *CurMI = Pending[GI.Start + Pos].MI;
+        MBB.splice(PrevMI->getIterator(), &MBB, CurMI->getIterator());
+        fixKillFlagsAfterSwap(*CurMI, *PrevMI, TRI);
+        std::swap(Pending[GI.Start + Pos - 1], Pending[GI.Start + Pos]);
+        std::swap(CurPos[Pos - 1], CurPos[Pos]);
+        --Pos;
+      }
+    }
+
+    Pending[GI.End - 1].StopAfter = GroupHadStop;
+  }
+
+  // 2. Stitch shared bridge bundles and interior bundles into a flat sequence
+  // consuming strictly contiguous slices of Pending[0..N-1].
+  OutBundles.clear();
+  unsigned PendingTailCount = 0;
+  uint8_t PendingTailSlots[2] = {0, 0};
+
+  for (unsigned G = 0; G < M; ++G) {
+    const GroupPlan &Plan = *WinningPlans[G];
+    if (Plan.HasInBridge) {
+      assert(PendingTailCount > 0 && Plan.InPostCount > 0 &&
+             PendingTailCount + Plan.InPostCount <= 3 &&
+             "Malformed cross-group bridge bundle");
+      BundleMatch Bridge;
+      Bridge.Template = Plan.InBridgeTemplate;
+      Bridge.Count = PendingTailCount + Plan.InPostCount;
+      for (unsigned I = 0; I < PendingTailCount; ++I)
+        Bridge.Slots[I] = PendingTailSlots[I];
+      for (unsigned J = 0; J < Plan.InPostCount; ++J)
+        Bridge.Slots[PendingTailCount + J] = Plan.InPostSlots[J];
+      Bridge.EndsGroup = (Bridge.Template & 1U) != 0;
+      OutBundles.push_back(Bridge);
+      PendingTailCount = 0;
+    } else {
+      assert(PendingTailCount == 0 && "Dangling exported bridge tail");
+    }
+
+    OutBundles.append(Plan.InteriorBundles.begin(), Plan.InteriorBundles.end());
+
+    PendingTailCount = Plan.OutTailCount;
+    PendingTailSlots[0] = Plan.OutTailSlots[0];
+    PendingTailSlots[1] = Plan.OutTailSlots[1];
+  }
+
+  assert(PendingTailCount == 0 && "Unconsumed exported bridge tail at run end");
+#ifndef NDEBUG
+  unsigned TotalConsumed = 0;
+  for (const BundleMatch &BM : OutBundles)
+    TotalConsumed += BM.Count;
+  assert(TotalConsumed == N &&
+         "Cross-group DP bundle plan must cover all pending instructions");
+#endif
+  return true;
+}
+
 void emitPackedRun(MachineFunction &MF, MachineBasicBlock &MBB,
                    const IA64InstrInfo *TII, const TargetRegisterInfo *TRI,
                    const DispersalLimits &Limits,
                    SmallVectorImpl<PendingInst> &Pending,
                    SmallVectorImpl<PendingMeta> &PendingMetas,
                    bool &AtGroupStart, DispersalState &Cycle,
-                   unsigned &BundleAddrParity, MachineInstr *&LastBundleHeader,
-                   bool ForceEndStop) {
+                   unsigned &BundleAddrParity, bool ParityKnown,
+                   MachineInstr *&LastBundleHeader, bool ForceEndStop) {
   if (Pending.empty())
     return;
 
@@ -2008,19 +3306,47 @@ void emitPackedRun(MachineFunction &MF, MachineBasicBlock &MBB,
     }
   }
 
-  // Template-aware intra-group packing before bundle template selection.
-  optimizeStopGroups(MBB, Pending, TII, TRI, Limits);
+  SmallVector<BundleMatch, 16> PlannedBundles;
+  bool UseDPPlan = false;
+  if (EnableCrossGroupDPBundler) {
+    UseDPPlan = packRunCrossGroupDP(MBB, Pending, TII, TRI, Limits,
+                                    AtGroupStart, Cycle, BundleAddrParity,
+                                    ParityKnown, ForceEndStop, PlannedBundles);
+  }
+  if (!UseDPPlan) {
+    // Legacy single-group template-aware packing before greedy bundle
+    // template selection.
+    optimizeStopGroups(MBB, Pending, TII, TRI, Limits);
+  }
 
   SmallVector<EmittedBundleInfo, 8> EmittedBundles;
   unsigned Pos = 0;
+  unsigned PlanIdx = 0;
 
   while (Pos < N) {
     ArrayRef<PendingInst> Slice(Pending.data() + Pos, N - Pos);
-    BundleMatch M = selectBundleTemplate(Slice, AtGroupStart, ForceEndStop,
-                                         Cycle, Limits, BundleAddrParity);
+    BundleMatch M = UseDPPlan ? PlannedBundles[PlanIdx++]
+                              : selectBundleTemplate(Slice, AtGroupStart,
+                                                     ForceEndStop, Cycle,
+                                                     Limits, BundleAddrParity,
+                                                     ParityKnown);
     const IA64::TemplateInfo &TI = IA64::getTemplateInfo(M.Template);
     const bool IsMLX = (TI.SlotUnits[1] == IA64::UnitL);
     const unsigned NumSlots = IsMLX ? 2U : 3U;
+
+    assert(TI.Valid && "Invalid IA-64 bundle template selected");
+    assert(M.Count >= 1 && M.Count <= NumSlots && "Invalid bundle inst count");
+    for (unsigned I = 0; I < M.Count; ++I) {
+      assert(M.Slots[I] < NumSlots && "Bundle slot index out of range");
+      if (I > 0)
+        assert(M.Slots[I] > M.Slots[I - 1] &&
+               "Bundle slot indices must be strictly increasing");
+      IA64::UnitKind SU =
+          (IsMLX && M.Slots[I] == 1) ? IA64::UnitX : TI.SlotUnits[M.Slots[I]];
+      (void)SU;
+      assert(IA64::unitFitsSlot(Slice[I].Unit, SU) &&
+             "Instruction unit does not match assigned bundle slot");
+    }
 
     MachineInstr *SlotMIs[3] = {nullptr, nullptr, nullptr};
     for (unsigned I = 0; I < M.Count; ++I)
@@ -2119,6 +3445,27 @@ void emitPackedRun(MachineFunction &MF, MachineBasicBlock &MBB,
       while (BIdx + 1 < EmittedBundles.size() &&
              PM.AnchorIdx > EmittedBundles[BIdx].EndPos)
         ++BIdx;
+      // If intra-group reordering moved an earlier reader of a killed register
+      // into a later bundle, advance KILL past the last reading bundle (before
+      // any redefinition) so MachineVerifier never sees a use after KILL.
+      if (PM.MI->isKill()) {
+        SmallVector<Register, 4> KilledRegs;
+        for (const MachineOperand &MO : PM.MI->operands()) {
+          if (MO.isReg() && MO.getReg().isPhysical())
+            KilledRegs.push_back(MO.getReg());
+        }
+        unsigned TargetB = BIdx;
+        for (Register KReg : KilledRegs) {
+          for (unsigned K = BIdx + 1; K < EmittedBundles.size(); ++K) {
+            const MachineInstr &NextHdr = *EmittedBundles[K].HeaderIt;
+            if (NextHdr.readsRegister(KReg, TRI))
+              TargetB = std::max(TargetB, K);
+            if (NextHdr.modifiesRegister(KReg, TRI))
+              break;
+          }
+        }
+        BIdx = TargetB;
+      }
       if (BIdx + 1 < EmittedBundles.size()) {
         InsertPt = EmittedBundles[BIdx + 1].HeaderIt;
       } else {
@@ -2154,6 +3501,9 @@ PendingInst classifyPendingInst(MachineInstr &MI, IA64::UnitKind Unit,
   PI.IsRealBranch = (MI.isBranch() || MI.isCall() || MI.isReturn());
   PI.IsNopX = (Opc == IA64::NOP_X);
   PI.IsA9A10MMALU = (Unit == IA64::UnitA && isA9A10MMALUOpcode(Opc));
+  PI.IsEpilogueSpRestore = isEpilogueSpRestore(MI);
+  PI.IsFrameSetup = MI.getFlag(MachineInstr::FrameSetup);
+  PI.IsFrameDestroy = MI.getFlag(MachineInstr::FrameDestroy);
 
   // Microarchitecture-specific asymmetric port classification.
   if (Unit == IA64::UnitM) {
@@ -2224,7 +3574,36 @@ static bool runIA64BundlerPass(MachineFunction &MF) {
   const DispersalLimits Limits = getDispersalLimits(STI, OptSize);
   bool Changed = false;
 
+  // Track exact IP[4] bundle address parity across MBBs so Poulson's
+  // even-address 0x02/0x03 (`.mi;i`) erratum guard stays exact even across
+  // unaligned basic blocks, aligned loops, prefix data, and inline assembly.
+  const Function &F = MF.getFunction();
+  const Align FuncAlign =
+      std::max(MF.getAlignment(), MF.getPreferredAlignment());
+  const bool HasEntryPrefix =
+      F.hasPrefixData() || F.getMetadata(LLVMContext::MD_kcfi_type) ||
+      F.getMetadata(LLVMContext::MD_func_sanitize) ||
+      F.getFnAttributeAsParsedInteger("patchable-function-prefix") != 0;
+  bool ParityKnown = (FuncAlign >= Align(32)) && !HasEntryPrefix;
+  unsigned BundleAddrParity = 0;
+
   for (MachineBasicBlock &MBB : MF) {
+    if (&MBB != &MF.front()) {
+      const Align MBBAlign = MBB.getAlignment();
+      if (MBB.isBeginSection() || MBB.isEHFuncletEntry()) {
+        ParityKnown =
+            (MBBAlign >= Align(32) && MBB.getMaxBytesForAlignment() == 0);
+        BundleAddrParity = 0;
+      } else if (MBBAlign >= Align(32)) {
+        if (MBB.getMaxBytesForAlignment() == 0) {
+          BundleAddrParity = 0;
+          ParityKnown = true;
+        } else {
+          ParityKnown = false;
+        }
+      }
+    }
+
     SmallVector<PendingInst, 16> Pending;
     SmallVector<PendingMeta, 8> PendingMetas;
     IA64MCChecker GroupChecker;
@@ -2233,7 +3612,6 @@ static bool runIA64BundlerPass(MachineFunction &MF) {
     bool PendingHasFrameSetup = false;
     unsigned StopsSinceLastFrameSetup = 0;
     DispersalState Cycle;
-    unsigned BundleAddrParity = 0;
     MachineInstr *LastBundleHeader = nullptr;
 
     for (auto It = MBB.begin(), End = MBB.end(); It != End;) {
@@ -2258,15 +3636,22 @@ static bool runIA64BundlerPass(MachineFunction &MF) {
             MI.isInlineAsm() || MI.isEHLabel() || MI.isBundle();
         if (!Pending.empty()) {
           emitPackedRun(MF, MBB, TII, TRI, Limits, Pending, PendingMetas,
-                        AtGroupStart, Cycle, BundleAddrParity, LastBundleHeader,
-                        NeedStopBeforeBarrier);
+                        AtGroupStart, Cycle, BundleAddrParity, ParityKnown,
+                        LastBundleHeader, NeedStopBeforeBarrier);
           PendingHasFrameSetup = false;
           StopsSinceLastFrameSetup = 0;
           Changed = true;
         } else if (NeedStopBeforeBarrier) {
           forceStopOnLastBundle(LastBundleHeader, AtGroupStart, Cycle, Changed);
         }
-        if (MI.isInlineAsm() || MI.isBundle()) {
+        if (MI.isInlineAsm()) {
+          ParityKnown = false;
+          LastBundleHeader = nullptr;
+          AtGroupStart = true;
+          Cycle.reset();
+          GroupChecker.resetAll();
+        } else if (MI.isBundle()) {
+          BundleAddrParity ^= 1U;
           LastBundleHeader = nullptr;
           AtGroupStart = true;
           Cycle.reset();
@@ -2291,13 +3676,18 @@ static bool runIA64BundlerPass(MachineFunction &MF) {
         // untouched so downstream verification reports it clearly.
         if (!Pending.empty()) {
           emitPackedRun(MF, MBB, TII, TRI, Limits, Pending, PendingMetas,
-                        AtGroupStart, Cycle, BundleAddrParity, LastBundleHeader,
-                        /*ForceEndStop=*/true);
+                        AtGroupStart, Cycle, BundleAddrParity, ParityKnown,
+                        LastBundleHeader, /*ForceEndStop=*/true);
           PendingHasFrameSetup = false;
           StopsSinceLastFrameSetup = 0;
           Changed = true;
         } else {
           forceStopOnLastBundle(LastBundleHeader, AtGroupStart, Cycle, Changed);
+        }
+        if (MI.getOpcode() == IA64::CLEANUPRET) {
+          BundleAddrParity ^= 1U;
+        } else if (MI.getOpcode() != IA64::CATCHRET) {
+          ParityKnown = false;
         }
         LastBundleHeader = nullptr;
         AtGroupStart = true;
@@ -2326,8 +3716,8 @@ static bool runIA64BundlerPass(MachineFunction &MF) {
       if (!Pending.empty() &&
           ((CurIsFrameSetup && !SeenFrameSetupInMBB) || FlushForFrameSetup)) {
         emitPackedRun(MF, MBB, TII, TRI, Limits, Pending, PendingMetas,
-                      AtGroupStart, Cycle, BundleAddrParity, LastBundleHeader,
-                      /*ForceEndStop=*/false);
+                      AtGroupStart, Cycle, BundleAddrParity, ParityKnown,
+                      LastBundleHeader, /*ForceEndStop=*/false);
         PendingHasFrameSetup = false;
         StopsSinceLastFrameSetup = 0;
         Changed = true;
@@ -2419,8 +3809,8 @@ static bool runIA64BundlerPass(MachineFunction &MF) {
     if (!Pending.empty()) {
       // Always close the final bundle of every MBB with a stop bit.
       emitPackedRun(MF, MBB, TII, TRI, Limits, Pending, PendingMetas,
-                    AtGroupStart, Cycle, BundleAddrParity, LastBundleHeader,
-                    /*ForceEndStop=*/true);
+                    AtGroupStart, Cycle, BundleAddrParity, ParityKnown,
+                    LastBundleHeader, /*ForceEndStop=*/true);
       Changed = true;
     } else {
       forceStopOnLastBundle(LastBundleHeader, AtGroupStart, Cycle, Changed);

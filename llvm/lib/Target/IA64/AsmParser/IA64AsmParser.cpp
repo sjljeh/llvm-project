@@ -1559,9 +1559,14 @@ void IA64AsmParser::doBeforeLabelEmit(MCSymbol *Symbol, SMLoc IDLoc) {
     return;
   }
   if (!InExplicitBundle) {
-    packFrontOfQueue(getParser().getStreamer(), /*ForceDrainAll=*/true,
-                     /*TerminateGroupAtEnd=*/true);
-    Checker.resetAll();
+    bool IsDebugTempLabel =
+        Symbol && (Symbol->getName().starts_with(".Ltmp") ||
+                   Symbol->getName().starts_with(".Ldebug"));
+    if (!IsDebugTempLabel) {
+      packFrontOfQueue(getParser().getStreamer(), /*ForceDrainAll=*/true,
+                       /*TerminateGroupAtEnd=*/true);
+      Checker.resetAll();
+    }
   }
 }
 

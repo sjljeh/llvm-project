@@ -33,6 +33,7 @@
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/InitializePasses.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Target/TargetMachine.h"
@@ -43,6 +44,10 @@
 #define DEBUG_TYPE "ia64-expand-pseudo"
 
 using namespace llvm;
+
+static cl::opt<bool> EnableShareColdEpilogues(
+    "ia64-share-cold-epilogues", cl::init(true), cl::Hidden,
+    cl::desc("Tail-share identical cold multi-bundle epilogues on IA-64"));
 
 namespace {
 
@@ -2283,13 +2288,303 @@ computeCallsNeedingGPRestore(const MachineFunction &MF,
   return NeedRestore;
 }
 
+static bool isEpilogueI0OnlyOpc(unsigned Opc) {
+  switch (Opc) {
+  case IA64::MOV_RET_TO_BR:
+  case IA64::MOV_RET_TO_BR_SPTK:
+  case IA64::MOV_RET_TO_BR_DPTK:
+  case IA64::MOV_RET_TO_BR_IMP:
+  case IA64::MOV_RET_TO_BR_SPTK_IMP:
+  case IA64::MOV_RET_TO_BR_DPTK_IMP:
+  case IA64::MOV_TO_AR_I:
+  case IA64::MOV_IMM_TO_AR_I:
+  case IA64::MOV_TO_PR:
+  case IA64::MOV_TO_PR_ROT:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static bool areEpilogueInstrsIdentical(const MachineInstr &A,
+                                       const MachineInstr &B) {
+  if (A.getOpcode() != B.getOpcode() || A.getFlags() != B.getFlags() ||
+      A.getNumOperands() != B.getNumOperands())
+    return false;
+
+  for (unsigned I = 0, E = A.getNumOperands(); I < E; ++I) {
+    const MachineOperand &MOA = A.getOperand(I);
+    const MachineOperand &MOB = B.getOperand(I);
+    if (MOA.getType() != MOB.getType())
+      return false;
+    if (MOA.isReg()) {
+      if (MOA.getReg() != MOB.getReg() || MOA.isDef() != MOB.isDef() ||
+          MOA.isImplicit() != MOB.isImplicit() ||
+          MOA.isUndef() != MOB.isUndef() || MOA.getSubReg() != MOB.getSubReg())
+        return false;
+    } else if (MOA.isImm()) {
+      if (MOA.getImm() != MOB.getImm())
+        return false;
+    } else if (!MOA.isIdenticalTo(MOB)) {
+      return false;
+    }
+  }
+
+  if (A.getNumMemOperands() != B.getNumMemOperands())
+    return false;
+  for (auto ItA = A.memoperands_begin(), ItB = B.memoperands_begin(),
+            EndA = A.memoperands_end();
+       ItA != EndA; ++ItA, ++ItB) {
+    const MachineMemOperand *MA = *ItA;
+    const MachineMemOperand *MB = *ItB;
+    if (MA->getValue() != MB->getValue() ||
+        MA->getPseudoValue() != MB->getPseudoValue() ||
+        MA->getOffset() != MB->getOffset() || MA->getSize() != MB->getSize() ||
+        MA->getFlags() != MB->getFlags())
+      return false;
+  }
+  return true;
+}
+
+/// Tail-share identical cold multi-bundle epilogues (e.g. duplicated error
+/// exits that survived MachineBlockPlacement tail duplication) onto a single
+/// canonical fallthrough epilogue block, keeping the hot return path 100%
+/// straight-line while saving 2+ bundles and SCRA unwind descriptors per cold
+/// duplicate.
+static bool shareColdDuplicateEpilogues(
+    MachineFunction &MF, const IA64InstrInfo &TII,
+    const MachineBranchProbabilityInfo *MBPI) {
+  if (!EnableShareColdEpilogues || MF.size() < 2 || MF.hasEHFunclets() ||
+      MF.getFunction().hasOptNone() ||
+      MF.getFunction().hasFnAttribute(Attribute::Naked) ||
+      !MF.getRegInfo().tracksLiveness())
+    return false;
+
+  // Skip shrink-wrapped functions so OutsideFrameMBBs unwind state transitions
+  // remain untouched.
+  for (const MachineBasicBlock &MBB : MF) {
+    if (&MBB == &MF.front())
+      continue;
+    for (const MachineInstr &MI : MBB) {
+      if (MI.getFlag(MachineInstr::FrameSetup))
+        return false;
+    }
+  }
+
+  struct EpiCand {
+    MachineBasicBlock *MBB = nullptr;
+    MachineBasicBlock::iterator FirstDestroy;
+    SmallVector<const MachineInstr *, 8> TailInsts;
+    DebugLoc RetDL;
+    BranchProbability MaxPredProb = BranchProbability::getZero();
+    bool PureEpilogue = false;
+    unsigned LayoutPos = 0;
+  };
+
+  SmallVector<EpiCand, 8> Cands;
+  unsigned BlockPos = 0;
+  const MBBSectionID EntrySectionID = MF.front().getSectionID();
+  for (MachineBasicBlock &MBB : MF) {
+    unsigned CurPos = BlockPos++;
+    if (&MBB == &MF.front() || MBB.isEHPad() || MBB.isEHFuncletEntry() ||
+        MBB.isBeginSection() || MBB.isEndSection() ||
+        MBB.getSectionID() != EntrySectionID || MBB.hasAddressTaken() ||
+        MBB.empty() || MBB.pred_empty() || !MBB.succ_empty())
+      continue;
+
+    bool UnsafeBlock = false;
+    for (const MachineInstr &MI : MBB) {
+      if (MI.getFlag(MachineInstr::FrameSetup) || MI.isInlineAsm() ||
+          MI.isPosition()) {
+        UnsafeBlock = true;
+        break;
+      }
+    }
+    if (UnsafeBlock)
+      continue;
+
+    auto RetIt = MBB.getLastNonDebugInstr();
+    if (RetIt == MBB.end() || !RetIt->isReturn() || TII.isPredicated(*RetIt) ||
+        RetIt->getOpcode() == IA64::CLEANUPRET ||
+        RetIt->getOpcode() == IA64::CATCHRET)
+      continue;
+
+    SmallVector<const MachineInstr *, 8> RevTail;
+    RevTail.push_back(&*RetIt);
+    MachineBasicBlock::iterator FirstIt = RetIt;
+    unsigned NumI0 = 0;
+    bool HasLoad = false;
+
+    for (auto It = RetIt; It != MBB.begin();) {
+      --It;
+      if (It->isDebugInstr())
+        continue;
+      if (It->isMetaInstruction() || !It->getFlag(MachineInstr::FrameDestroy) ||
+          It->isBranch() || It->isCall() || It->isTerminator() ||
+          It->isInlineAsm() || It->isPosition() || It->hasOrderedMemoryRef())
+        break;
+      bool HasRegMask = false;
+      for (const MachineOperand &MO : It->operands()) {
+        if (MO.isRegMask()) {
+          HasRegMask = true;
+          break;
+        }
+      }
+      if (HasRegMask)
+        break;
+
+      RevTail.push_back(&*It);
+      FirstIt = It;
+      if (isEpilogueI0OnlyOpc(It->getOpcode()))
+        ++NumI0;
+      if (It->mayLoad())
+        HasLoad = true;
+    }
+
+    // Only share multi-bundle epilogues (>= 4 instructions, or 3 instructions
+    // with >= 2 I0-only ops or a load) where replacing with a single `br`
+    // guarantees net bundle reduction.
+    if (RevTail.size() < 4 && !(RevTail.size() == 3 && (NumI0 >= 2 || HasLoad)))
+      continue;
+
+    bool Pure = true;
+    for (auto It = MBB.begin(); It != FirstIt; ++It) {
+      if (!It->isDebugInstr()) {
+        Pure = false;
+        break;
+      }
+    }
+
+    BranchProbability MaxProb = BranchProbability::getZero();
+    if (MBPI) {
+      for (const MachineBasicBlock *Pred : MBB.predecessors()) {
+        BranchProbability P = MBPI->getEdgeProbability(Pred, &MBB);
+        if (P > MaxProb)
+          MaxProb = P;
+      }
+    } else {
+      MaxProb = BranchProbability(1, 2);
+    }
+
+    EpiCand EC;
+    EC.MBB = &MBB;
+    EC.FirstDestroy = FirstIt;
+    EC.TailInsts.assign(RevTail.rbegin(), RevTail.rend());
+    EC.RetDL = RetIt->getDebugLoc();
+    EC.MaxPredProb = MaxProb;
+    EC.PureEpilogue = Pure;
+    EC.LayoutPos = CurPos;
+    Cands.push_back(std::move(EC));
+  }
+
+  if (Cands.size() < 2)
+    return false;
+
+  const bool OptSize = MF.getFunction().hasOptSize();
+  SmallVector<bool, 8> Visited(Cands.size(), false);
+  bool CFGChanged = false;
+
+  for (unsigned I = 0; I < Cands.size(); ++I) {
+    if (Visited[I])
+      continue;
+    Visited[I] = true;
+
+    SmallVector<unsigned, 8> Group;
+    Group.push_back(I);
+    for (unsigned J = I + 1; J < Cands.size(); ++J) {
+      if (Visited[J] ||
+          Cands[I].TailInsts.size() != Cands[J].TailInsts.size())
+        continue;
+      bool Same = true;
+      for (unsigned K = 0, KE = Cands[I].TailInsts.size(); K < KE; ++K) {
+        if (!areEpilogueInstrsIdentical(*Cands[I].TailInsts[K],
+                                        *Cands[J].TailInsts[K])) {
+          Same = false;
+          break;
+        }
+      }
+      if (Same) {
+        Visited[J] = true;
+        Group.push_back(J);
+      }
+    }
+
+    if (Group.size() < 2)
+      continue;
+
+    // Select the canonical host block (highest incoming edge probability;
+    // tie-break toward pure epilogue block, then layout-last block).
+    unsigned HostIdx = Group[0];
+    for (unsigned GIdx : Group) {
+      const EpiCand &Cur = Cands[GIdx];
+      const EpiCand &Best = Cands[HostIdx];
+      if (Cur.MaxPredProb > Best.MaxPredProb ||
+          (Cur.MaxPredProb == Best.MaxPredProb &&
+           Cur.PureEpilogue && !Best.PureEpilogue) ||
+          (Cur.MaxPredProb == Best.MaxPredProb &&
+           Cur.PureEpilogue == Best.PureEpilogue &&
+           Cur.LayoutPos > Best.LayoutPos)) {
+        HostIdx = GIdx;
+      }
+    }
+
+    // Collect cold duplicate blocks eligible for redirection to the host tail.
+    SmallVector<unsigned, 8> ColdDups;
+    for (unsigned GIdx : Group) {
+      if (GIdx == HostIdx)
+        continue;
+      const EpiCand &Cand = Cands[GIdx];
+      bool IsCold = OptSize ||
+                    Cand.MaxPredProb <= BranchProbability(1, 4) ||
+                    (Group.size() >= 3 && Cand.TailInsts.size() >= 4 &&
+                     Cand.MaxPredProb < BranchProbability(1, 2));
+      if (IsCold)
+        ColdDups.push_back(GIdx);
+    }
+
+    if (ColdDups.empty())
+      continue;
+
+    EpiCand &Host = Cands[HostIdx];
+    MachineBasicBlock *TailMBB = Host.MBB;
+    if (!Host.PureEpilogue) {
+      TailMBB = MF.CreateMachineBasicBlock(Host.MBB->getBasicBlock());
+      MF.insert(std::next(Host.MBB->getIterator()), TailMBB);
+      TailMBB->splice(TailMBB->begin(), Host.MBB, Host.FirstDestroy,
+                      Host.MBB->end());
+      Host.MBB->addSuccessor(TailMBB, BranchProbability::getOne());
+    }
+
+    // Recompute exact live-ins on TailMBB (including restored callee-saved
+    // live-outs via addLiveOutsNoPristines and pruning any stale dead live-ins
+    // if Host.MBB was reused) so every redirected cold predecessor satisfies
+    // MachineVerifier live-in invariants.
+    recomputeLiveIns(*TailMBB);
+
+    for (unsigned CIdx : ColdDups) {
+      EpiCand &Cand = Cands[CIdx];
+      Cand.MBB->erase(Cand.FirstDestroy, Cand.MBB->end());
+      unsigned BrOpc = TII.selectUncondBranchOpcode(TailMBB);
+      BuildMI(*Cand.MBB, Cand.MBB->end(), Cand.RetDL, TII.get(BrOpc))
+          .addMBB(TailMBB);
+      Cand.MBB->addSuccessor(TailMBB, BranchProbability::getOne());
+    }
+
+    CFGChanged = true;
+  }
+
+  return CFGChanged;
+}
+
 static bool runIA64ExpandPseudo(MachineFunction &MF,
-                                const MachineBranchProbabilityInfo *MBPI) {
+                                const MachineBranchProbabilityInfo *MBPI,
+                                bool &CFGChanged) {
   const IA64Subtarget &STI = MF.getSubtarget<IA64Subtarget>();
   const IA64InstrInfo &TII = *STI.getInstrInfo();
   const TargetRegisterInfo *TRI = STI.getRegisterInfo();
   IA64MachineFunctionInfo *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>();
 
+  CFGChanged = false;
   bool Changed = invertFallthroughBranches(MF, TII, TRI);
   SmallPtrSet<const MachineInstr *, 16> CallsNeedingGPRestore =
       computeCallsNeedingGPRestore(MF, STI, TII, TRI, IA64MFI);
@@ -3139,6 +3434,11 @@ static bool runIA64ExpandPseudo(MachineFunction &MF,
     }
   }
 
+  if (shareColdDuplicateEpilogues(MF, TII, MBPI)) {
+    CFGChanged = true;
+    Changed = true;
+  }
+
   IA64MFI->setExpandedPseudos(true);
   return Changed;
 }
@@ -3179,7 +3479,6 @@ public:
 
   void getAnalysisUsage(AnalysisUsage &AU) const override {
     AU.addRequired<MachineBranchProbabilityInfoWrapperPass>();
-    AU.addPreserved<MachineBranchProbabilityInfoWrapperPass>();
     MachineFunctionPass::getAnalysisUsage(AU);
   }
 
@@ -3190,7 +3489,8 @@ public:
   bool runOnMachineFunction(MachineFunction &MF) override {
     const auto &MBPI =
         getAnalysis<MachineBranchProbabilityInfoWrapperPass>().getMBPI();
-    return runIA64ExpandPseudo(MF, &MBPI);
+    bool CFGChanged = false;
+    return runIA64ExpandPseudo(MF, &MBPI, CFGChanged);
   }
 };
 
@@ -3233,9 +3533,11 @@ IA64ExpandPseudoPass::run(MachineFunction &MF,
                           MachineFunctionAnalysisManager &MFAM) {
   MFPropsModifier _(*this, MF);
   const auto &MBPI = MFAM.getResult<MachineBranchProbabilityAnalysis>(MF);
-  if (!runIA64ExpandPseudo(MF, &MBPI))
+  bool CFGChanged = false;
+  if (!runIA64ExpandPseudo(MF, &MBPI, CFGChanged))
     return PreservedAnalyses::all();
   auto PA = getMachineFunctionPassPreservedAnalyses();
-  PA.preserveSet<CFGAnalyses>();
+  if (!CFGChanged)
+    PA.preserveSet<CFGAnalyses>();
   return PA;
 }
