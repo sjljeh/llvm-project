@@ -163,6 +163,7 @@
 #include "llvm/CodeGen/MachinePostDominators.h"
 #include "llvm/CodeGen/MachinePredicateRenamer.h"
 #include "llvm/CodeGen/MachineRegionInfo.h"
+#include "llvm/CodeGen/MachineRegionScheduler.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/MachineScheduler.h"
 #include "llvm/CodeGen/MachineSink.h"

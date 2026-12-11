@@ -1907,6 +1907,43 @@ public:
   /// by hyperblock if-conversion profitability modeling.
   virtual unsigned getBranchMispredictPenalty() const { return 6; }
 
+  /// Kind of hardware speculative load used by MachineRegionScheduler.
+  enum class SpecLoadKind : uint8_t {
+    None,
+    ControlSpec,     ///< Deferred-fault speculative load (e.g., ld.s).
+    DataSpec,        ///< Alias-tracked advanced load (e.g., ld.a).
+    ControlDataSpec  ///< Combined deferred-fault + alias-tracked load.
+  };
+
+  /// Return true if this target opts into pre-RA pure-SSA global wavefront
+  /// hoisting in MachineRegionScheduler.
+  virtual bool enableRegionScheduling() const { return false; }
+
+  /// Return true if \p LoadMI's memory address is guaranteed fault-free and
+  /// properly aligned when hoisted speculatively to a dominating block (e.g.,
+  /// in-bounds static stack slot, constant pool, GOT, or proven dereferenceable
+  /// pointer), permitting non-speculative hoisting without hardware fault
+  /// deferral.
+  virtual bool isSafeMemoryAddress(const MachineInstr &LoadMI,
+                                   const MachineFunction &MF) const {
+    return false;
+  }
+
+  /// Return true if non-memory instruction \p MI is pure, non-trapping, does
+  /// not raise FP exceptions or modify architectural status/control registers,
+  /// and is safe to hoist speculatively across control-flow branches.
+  virtual bool isSafeToSpeculateALU(const MachineInstr &MI) const {
+    return false;
+  }
+
+  /// Return a target-specific scalar live-vreg pressure ceiling for
+  /// MachineRegionScheduler, or 0 to derive limits solely from
+  /// TargetRegisterInfo pressure sets.
+  virtual unsigned
+  getRegionSchedPressureLimit(const MachineFunction &MF) const {
+    return 0;
+  }
+
   /// Return true if it's safe to move a machine
   /// instruction that defines the specified register class.
   virtual bool isSafeToMoveRegClassDefs(const TargetRegisterClass *RC) const {

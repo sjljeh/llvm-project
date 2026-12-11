@@ -2140,7 +2140,7 @@ let Constraints = "@earlyclobber $dst",
 }
 
 // Branch pseudos (lowered to BR_COND_* / MOV_TO_BR + BR_COND_IND_*).
-let isBranch = 1, isTerminator = 1, SchedRW = [WriteBr] in {
+let isBranch = 1, isTerminator = 1, hasSideEffects = 0, SchedRW = [WriteBr] in {
   def PSEUDO_BR_COND : IA64Pseudo<(outs), (ins PR_NO0:$pred, brtarget25:$target),
                                   "", [(IA64br_cond PR_NO0:$pred, bb:$target)]>;
   let isBarrier = 1 in

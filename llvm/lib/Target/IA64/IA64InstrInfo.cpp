@@ -15,18 +15,26 @@
 #include "IA64MachineFunctionInfo.h"
 #include "IA64Subtarget.h"
 #include "MCTargetDesc/IA64BaseInfo.h"
+#include "llvm/Analysis/Loads.h"
+#include "llvm/Analysis/SimplifyQuery.h"
+#include "llvm/CodeGen/MachineConstantPool.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineMemOperand.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
+#include "llvm/CodeGen/PseudoSourceValue.h"
+#include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalValue.h"
+#include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicsIA64.h"
 #include "llvm/MC/MCInst.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Target/TargetMachine.h"
+#include <cstdint>
 #include <utility>
 
 #define DEBUG_TYPE "ia64-instr-info"
@@ -1536,4 +1544,359 @@ bool IA64InstrInfo::isSchedulingBoundary(const MachineInstr &MI,
       Opc == IA64::PSEUDO_SETREG)
     return true;
   return TargetInstrInfo::isSchedulingBoundary(MI, MBB, MF);
+}
+
+static bool getPlainIA64ScalarLoadLayout(unsigned Opc, uint64_t &HWSize,
+                                         Align &HWAlign) {
+  switch (Opc) {
+  case IA64::LD1:
+  case IA64::LD1_NT1:
+  case IA64::LD1_NTA:
+  case IA64::PSEUDO_LDPR_FI:
+    HWSize = 1;
+    HWAlign = Align(1);
+    return true;
+  case IA64::LD2:
+  case IA64::LD2_NT1:
+  case IA64::LD2_NTA:
+    HWSize = 2;
+    HWAlign = Align(2);
+    return true;
+  case IA64::LD4:
+  case IA64::LD4_NT1:
+  case IA64::LD4_NTA:
+  case IA64::LDFS:
+  case IA64::LDFS_NT1:
+  case IA64::LDFS_NTA:
+    HWSize = 4;
+    HWAlign = Align(4);
+    return true;
+  case IA64::LD8:
+  case IA64::LD8_NT1:
+  case IA64::LD8_NTA:
+  case IA64::LD8_MOV:
+  case IA64::LDFD:
+  case IA64::LDFD_NT1:
+  case IA64::LDFD_NTA:
+  case IA64::LDF8:
+  case IA64::LDF8_NT1:
+  case IA64::LDF8_NTA:
+  case IA64::PSEUDO_LD8_FI:
+  case IA64::PSEUDO_LDBR_FI:
+    HWSize = 8;
+    HWAlign = Align(8);
+    return true;
+  case IA64::LDFE:
+  case IA64::LDFE_NT1:
+  case IA64::LDFE_NTA:
+    HWSize = 10;
+    HWAlign = Align(16);
+    return true;
+  default:
+    return false;
+  }
+}
+
+static bool isDirectInBoundsConstPoolLoad(const MachineInstr &LoadMI,
+                                          const MachineFunction &MF,
+                                          int64_t Offset, uint64_t AccessSize,
+                                          Align ReqAlign) {
+  if (LoadMI.getNumOperands() < 2 || !LoadMI.getOperand(1).isReg())
+    return false;
+  Register BaseReg = LoadMI.getOperand(1).getReg();
+  if (!BaseReg.isVirtual())
+    return false;
+
+  const MachineInstr *DefMI = MF.getRegInfo().getUniqueVRegDef(BaseReg);
+  if (!DefMI || DefMI->getOpcode() != IA64::PSEUDO_LOAD_GLOBAL_ADDR ||
+      DefMI->getNumOperands() < 2 || !DefMI->getOperand(1).isCPI())
+    return false;
+
+  int CPI = DefMI->getOperand(1).getIndex();
+  const MachineConstantPool *MCP = MF.getConstantPool();
+  if (!MCP || CPI < 0 || static_cast<size_t>(CPI) >= MCP->getConstants().size())
+    return false;
+
+  const MachineConstantPoolEntry &Entry = MCP->getConstants()[CPI];
+  if (Entry.isMachineConstantPoolEntry() || Entry.getAlign() < ReqAlign)
+    return false;
+
+  int64_t OpOff = DefMI->getOperand(1).getOffset();
+  if (OpOff < 0 || Offset < 0)
+    return false;
+  if (Offset != 0 && Offset != OpOff)
+    return false;
+
+  uint64_t UOff = static_cast<uint64_t>(OpOff);
+  if ((UOff % ReqAlign.value()) != 0)
+    return false;
+  uint64_t EntrySize = Entry.getSizeInBytes(MF.getDataLayout());
+  return UOff <= EntrySize && AccessSize <= EntrySize - UOff;
+}
+
+static bool isSafeIA64MemOperand(const MachineInstr &LoadMI,
+                                 const MachineMemOperand *MMO,
+                                 const MachineFunction &MF, uint64_t HWSize,
+                                 Align HWAlign) {
+  if (!MMO || !MMO->isLoad() || MMO->isStore() || !MMO->isUnordered())
+    return false;
+
+  LocationSize LocSize = MMO->getSize();
+  if (!LocSize.hasValue() || LocSize.isScalable())
+    return false;
+  uint64_t MMOSize = LocSize.getValue();
+  if (MMOSize == 0 || MMOSize > 16)
+    return false;
+
+  uint64_t AccessSize = std::max(MMOSize, HWSize);
+  // IA-64 enforces natural alignment on scalar loads (misaligned loads raise
+  // an Unaligned Data Reference fault on Windows IA-64).
+  Align ReqAlign = std::max(
+      HWAlign,
+      Align(std::min<uint64_t>(llvm::bit_ceil(AccessSize), uint64_t(16))));
+  if (MMO->getAlign() < ReqAlign)
+    return false;
+
+  int64_t Offset = MMO->getOffset();
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+
+  if (const PseudoSourceValue *PSV = MMO->getPseudoValue()) {
+    switch (PSV->kind()) {
+    case PseudoSourceValue::GOT:
+    case PseudoSourceValue::GlobalValueCallEntry: {
+      if (Offset < 0 || AccessSize > 8)
+        return false;
+      uint64_t UOff = static_cast<uint64_t>(Offset);
+      return (UOff % ReqAlign.value()) == 0 && UOff <= 8 - AccessSize;
+    }
+    case PseudoSourceValue::ConstantPool:
+      return isDirectInBoundsConstPoolLoad(LoadMI, MF, Offset, AccessSize,
+                                           ReqAlign);
+    case PseudoSourceValue::FixedStack: {
+      const auto *FSV = cast<FixedStackPseudoSourceValue>(PSV);
+      int FI = FSV->getFrameIndex();
+      if (MFI.isVariableSizedObjectIndex(FI) || MFI.isDeadObjectIndex(FI))
+        return false;
+      if (MFI.getObjectAlign(FI) < ReqAlign)
+        return false;
+      int64_t ObjSize = MFI.getObjectSize(FI);
+      if (ObjSize <= 0 || Offset < 0)
+        return false;
+      uint64_t UOff = static_cast<uint64_t>(Offset);
+      uint64_t UObj = static_cast<uint64_t>(ObjSize);
+      return (UOff % ReqAlign.value()) == 0 && UOff <= UObj &&
+             AccessSize <= UObj - UOff;
+    }
+    default:
+      // Conservatively reject JumpTable (may be indexed above range guard)
+      // and any other pseudo source values.
+      return false;
+    }
+  }
+
+  const Value *V = MMO->getValue();
+  if (!V || !V->getType()->isPointerTy() || Offset < 0)
+    return false;
+  if (V->getType()->getPointerAddressSpace() != 0)
+    return false;
+
+  uint64_t UOff = static_cast<uint64_t>(Offset);
+  if ((UOff % ReqAlign.value()) != 0)
+    return false;
+  if (UOff > UINT64_MAX - AccessSize)
+    return false;
+  uint64_t EndOffset = UOff + AccessSize;
+
+  const DataLayout &DL = MF.getDataLayout();
+  unsigned PtrBits = DL.getPointerTypeSizeInBits(V->getType());
+  if (PtrBits == 0 || !isUIntN(PtrBits, EndOffset))
+    return false;
+
+  // Use context-independent SimplifyQuery (CtxI == nullptr) so only globally
+  // valid dereferenceability & alignment (static allocas, sized non-weak
+  // globals, dereferenceable function arguments) are accepted.
+  return isDereferenceableAndAlignedPointer(
+      V, ReqAlign, APInt(PtrBits, EndOffset), SimplifyQuery(DL));
+}
+
+bool IA64InstrInfo::isSafeMemoryAddress(const MachineInstr &LoadMI,
+                                        const MachineFunction &MF) const {
+  if (isPredicated(LoadMI))
+    return false;
+  if (!LoadMI.mayLoad() || LoadMI.mayStore() || LoadMI.hasOrderedMemoryRef() ||
+      LoadMI.hasUnmodeledSideEffects() || LoadMI.memoperands_empty())
+    return false;
+
+  uint64_t TS = LoadMI.getDesc().TSFlags;
+  if (IA64::getPostIncKind(TS) != IA64::PostInc_None || IA64::isLdfp(TS) ||
+      IA64::isCheckLoad(TS) || IA64::getSpecKind(TS) != IA64::Spec_None ||
+      IA64::getALATKind(TS) != IA64::ALAT_None)
+    return false;
+
+  uint64_t HWSize = 0;
+  Align HWAlign;
+  unsigned Opc = LoadMI.getOpcode();
+  if (!getPlainIA64ScalarLoadLayout(Opc, HWSize, HWAlign))
+    return false;
+
+  if (Opc == IA64::PSEUDO_LD8_FI || Opc == IA64::PSEUDO_LDBR_FI ||
+      Opc == IA64::PSEUDO_LDPR_FI) {
+    if (LoadMI.getNumOperands() < 3 || !LoadMI.getOperand(1).isFI() ||
+        !LoadMI.getOperand(2).isImm() || LoadMI.getOperand(2).getImm() != 0)
+      return false;
+  }
+
+  for (const MachineMemOperand *MMO : LoadMI.memoperands()) {
+    if (!isSafeIA64MemOperand(LoadMI, MMO, MF, HWSize, HWAlign))
+      return false;
+  }
+  return true;
+}
+
+static bool isPureIA64IUnitALU(unsigned Opc) {
+  switch (Opc) {
+  case IA64::SHL:
+  case IA64::SHR:
+  case IA64::SHR_U:
+  case IA64::PSHR2_U:
+  case IA64::PSHR2:
+  case IA64::PSHL2:
+  case IA64::PSHR4_U:
+  case IA64::PSHR4:
+  case IA64::PSHL4:
+  case IA64::PSHR2_U_IMM:
+  case IA64::PSHR2_IMM:
+  case IA64::PSHR4_U_IMM:
+  case IA64::PSHR4_IMM:
+  case IA64::PSHL2_IMM:
+  case IA64::PSHL4_IMM:
+  case IA64::PMIN1_U:
+  case IA64::PMAX1_U:
+  case IA64::PSAD1:
+  case IA64::PMIN2:
+  case IA64::PMAX2:
+  case IA64::POPCNT:
+  case IA64::CLZ:
+  case IA64::MPY4:
+  case IA64::MPYSHL4:
+  case IA64::PACK2_USS:
+  case IA64::PACK2_SSS:
+  case IA64::PACK4_SSS:
+  case IA64::UNPACK1_H:
+  case IA64::UNPACK1_L:
+  case IA64::UNPACK2_H:
+  case IA64::UNPACK2_L:
+  case IA64::UNPACK4_H:
+  case IA64::UNPACK4_L:
+  case IA64::MIX1_R:
+  case IA64::MIX1_L:
+  case IA64::MIX2_R:
+  case IA64::MIX2_L:
+  case IA64::MIX4_R:
+  case IA64::MIX4_L:
+  case IA64::PMPY2_R:
+  case IA64::PMPY2_L:
+  case IA64::PMPYSHR2_U:
+  case IA64::PMPYSHR2:
+  case IA64::MUX1:
+  case IA64::MUX2:
+  case IA64::SHRP:
+  case IA64::EXTR_U:
+  case IA64::EXTR:
+  case IA64::DEP_Z:
+  case IA64::DEP_Z_IMM:
+  case IA64::DEP_IMM1:
+  case IA64::DEP:
+  case IA64::TBIT_Z:
+  case IA64::TBIT_Z_UNC:
+  case IA64::ZXT1:
+  case IA64::ZXT2:
+  case IA64::ZXT4:
+  case IA64::SXT1:
+  case IA64::SXT2:
+  case IA64::SXT4:
+  case IA64::CZX1_L:
+  case IA64::CZX2_L:
+  case IA64::CZX1_R:
+  case IA64::CZX2_R:
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool IA64InstrInfo::isSafeToSpeculateALU(const MachineInstr &MI) const {
+  if (isPredicated(MI))
+    return false;
+  if (MI.mayLoad() || MI.mayStore() || MI.hasUnmodeledSideEffects() ||
+      MI.isTerminator() || MI.isBranch() || MI.isCall() || MI.isReturn() ||
+      MI.isBarrier() || MI.mayRaiseFPException() || MI.isInlineAsm() ||
+      MI.isMetaInstruction() || MI.isCopy())
+    return false;
+
+  uint64_t TS = MI.getDesc().TSFlags;
+  if (IA64::isNopOrHint(TS) || IA64::isPlaceFirst(TS) ||
+      IA64::isPlaceLast(TS) || IA64::isFPArithFlagWriter(TS) ||
+      IA64::getCheckKind(TS) != IA64::Check_None ||
+      IA64::getALATKind(TS) != IA64::ALAT_None)
+    return false;
+
+  // Under exception handling (WinEH funclets or ELF landing pads without
+  // constant-gp), GP (r1) may be clobbered or restored across EH boundaries.
+  if (MI.readsRegister(IA64::R1, &RI) && !Subtarget.hasConstantGP()) {
+    if (const MachineBasicBlock *MBB = MI.getParent()) {
+      if (const MachineFunction *MF = MBB->getParent()) {
+        if (MF->hasEHFunclets() ||
+            (Subtarget.isTargetELF() && MF->getFunction().hasPersonalityFn()))
+          return false;
+      }
+    }
+  }
+
+  unsigned Opc = MI.getOpcode();
+  if (MI.isPseudo()) {
+    switch (Opc) {
+    // Avoid hoisting 2-slot MLX PSEUDO_MOV_IMM64 across branches: it occupies
+    // an entire bundle and is rematerialized by RAGreedy under pressure.
+    case IA64::PSEUDO_FI_ADDR:
+    case IA64::PSEUDO_SELECT_GR:
+    case IA64::PSEUDO_SELECT_FR:
+      return true;
+    case IA64::PSEUDO_LOAD_GLOBAL_ADDR: {
+      if (MI.getNumOperands() < 2)
+        return false;
+      unsigned char Flags = MI.getOperand(1).getTargetFlags();
+      return Flags == IA64II::MO_GPREL || Flags == IA64II::MO_LTOFF ||
+             Flags == IA64II::MO_LTOFFX || Flags == IA64II::MO_SECREL ||
+             Flags == IA64II::MO_DLLIMPORT;
+    }
+    default:
+      return false;
+    }
+  }
+
+  switch (IA64::getUnitKind(TS)) {
+  case IA64::UnitA:
+    return IA64::getParallelCmpKind(TS) == IA64::ParCmpNone;
+  case IA64::UnitI:
+    return isPureIA64IUnitALU(Opc);
+  case IA64::UnitM:
+    return Opc == IA64::SETF_SIG || Opc == IA64::SETF_EXP ||
+           Opc == IA64::SETF_S || Opc == IA64::SETF_D ||
+           Opc == IA64::GETF_SIG || Opc == IA64::GETF_EXP ||
+           Opc == IA64::GETF_S || Opc == IA64::GETF_D;
+  case IA64::UnitF:
+    return Opc == IA64::FMERGE_S || Opc == IA64::FMERGE_NS ||
+           Opc == IA64::FMERGE_SE || Opc == IA64::FPMERGE_S ||
+           Opc == IA64::FPMERGE_NS || Opc == IA64::FPMERGE_SE ||
+           Opc == IA64::FAND || Opc == IA64::FANDCM || Opc == IA64::FOR ||
+           Opc == IA64::FXOR || Opc == IA64::FSWAP || Opc == IA64::FSWAP_NL ||
+           Opc == IA64::FSWAP_NR || Opc == IA64::FMIX_LR ||
+           Opc == IA64::FMIX_R || Opc == IA64::FMIX_L || Opc == IA64::FSXT_R ||
+           Opc == IA64::FSXT_L || Opc == IA64::FSELECT ||
+           Opc == IA64::FCVT_XF || Opc == IA64::XMA_L || Opc == IA64::XMA_H ||
+           Opc == IA64::XMA_HU;
+  default:
+    return false;
+  }
 }

@@ -1066,10 +1066,18 @@ bool IfConverterImpl::ValidForkedDiamond(BBInfo &TrueBBI, BBInfo &FalseBBI,
     return false;
 
   // The size is used to decide whether to if-convert, and the shared portions
-  // are subtracted off. Because of the subtraction, we just use the size that
-  // was calculated by the original ScanInstructions, as it is correct.
-  TrueBBICalc.NonPredSize = TrueBBI.NonPredSize;
-  FalseBBICalc.NonPredSize = FalseBBI.NonPredSize;
+  // are subtracted off. When ScanInstructions bailed early on an unpredicable
+  // common tail (e.g., identical returns in both diamond arms),
+  // TrueBBI/FalseBBI.NonPredSize did not count the Dups2 tail instructions;
+  // restore the full count from the rescanned un-duplicated range so
+  // MeetIfcvtSizeLimit and hyperblock profitability do not underflow to 0.
+  if (EnableHyperblock) {
+    TrueBBICalc.NonPredSize += Dups1 + Dups2;
+    FalseBBICalc.NonPredSize += Dups1 + Dups2;
+  } else {
+    TrueBBICalc.NonPredSize = TrueBBI.NonPredSize;
+    FalseBBICalc.NonPredSize = FalseBBI.NonPredSize;
+  }
   return true;
 }
 
@@ -1556,10 +1564,18 @@ bool IfConverterImpl::ValidDiamond(BBInfo &TrueBBI, BBInfo &FalseBBI,
       return false;
   }
   // The size is used to decide whether to if-convert, and the shared portions
-  // are subtracted off. Because of the subtraction, we just use the size that
-  // was calculated by the original ScanInstructions, as it is correct.
-  TrueBBICalc.NonPredSize = TrueBBI.NonPredSize;
-  FalseBBICalc.NonPredSize = FalseBBI.NonPredSize;
+  // are subtracted off. When ScanInstructions bailed early on an unpredicable
+  // common tail (e.g., identical returns in both diamond arms),
+  // TrueBBI/FalseBBI.NonPredSize did not count the Dups2 tail instructions;
+  // restore the full count from the rescanned un-duplicated range so
+  // MeetIfcvtSizeLimit and hyperblock profitability do not underflow to 0.
+  if (EnableHyperblock) {
+    TrueBBICalc.NonPredSize += Dups1 + Dups2;
+    FalseBBICalc.NonPredSize += Dups1 + Dups2;
+  } else {
+    TrueBBICalc.NonPredSize = TrueBBI.NonPredSize;
+    FalseBBICalc.NonPredSize = FalseBBI.NonPredSize;
+  }
   return true;
 }
 
@@ -2971,8 +2987,15 @@ bool IfConverterImpl::IfConvertDiamondCommon(
   // Skip dbg_value instructions.
   MachineBasicBlock::iterator DI1 = MBB1.getFirstNonDebugInstr(false);
   MachineBasicBlock::iterator DI2 = MBB2.getFirstNonDebugInstr(false);
-  BBI1->NonPredSize -= NumDups1;
-  BBI2->NonPredSize -= NumDups1;
+  if (EnableHyperblock) {
+    BBI1->NonPredSize =
+        BBI1->NonPredSize > NumDups1 ? BBI1->NonPredSize - NumDups1 : 0;
+    BBI2->NonPredSize =
+        BBI2->NonPredSize > NumDups1 ? BBI2->NonPredSize - NumDups1 : 0;
+  } else {
+    BBI1->NonPredSize -= NumDups1;
+    BBI2->NonPredSize -= NumDups1;
+  }
 
   // Skip past the dups on each side separately since there may be
   // differing dbg_value entries. NumDups1 can include a "return"
@@ -3047,9 +3070,14 @@ bool IfConverterImpl::IfConvertDiamondCommon(
   DI2 = BBI2->BB->end();
   // The branches have been checked to match. Skip over the branch in the false
   // block so that we don't try to predicate it.
-  if (RemoveBranch)
-    BBI2->NonPredSize -= TII->removeBranch(*BBI2->BB);
-  else {
+  if (RemoveBranch) {
+    unsigned Removed = TII->removeBranch(*BBI2->BB);
+    if (EnableHyperblock)
+      BBI2->NonPredSize =
+          BBI2->NonPredSize > Removed ? BBI2->NonPredSize - Removed : 0;
+    else
+      BBI2->NonPredSize -= Removed;
+  } else {
     // Make DI2 point to the end of the range where the common "tail"
     // instructions could be found.
     while (DI2 != MBB2.begin()) {

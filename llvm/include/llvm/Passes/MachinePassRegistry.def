@@ -98,6 +98,8 @@ MACHINE_FUNCTION_PASS("machine-instr-printer", MachineFunctionPrinterPass())
 MACHINE_FUNCTION_PASS("machine-latecleanup", MachineLateInstrsCleanupPass())
 MACHINE_FUNCTION_PASS("machine-predicate-renamer",
                       MachinePredicateRenamerPass())
+MACHINE_FUNCTION_PASS("machine-region-scheduler",
+                      MachineRegionSchedulerPass())
 MACHINE_FUNCTION_PASS("machine-sanmd", MachineSanitizerBinaryMetadataPass())
 MACHINE_FUNCTION_PASS("machine-scheduler", MachineSchedulerPass(TM))
 MACHINE_FUNCTION_PASS("mir-fs-discriminators", MIRAddFSDiscriminatorsPass())
