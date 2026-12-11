@@ -93,6 +93,7 @@ add_llvm_component_library(LLVMCodeGen
   GlobalMerge.cpp
   GlobalMergeFunctions.cpp
   HardwareLoops.cpp
+  HyperblockTailDup.cpp
   IfConversion.cpp
   ImplicitNullChecks.cpp
   IndirectBrExpandPass.cpp
@@ -194,6 +195,7 @@ add_llvm_component_library(LLVMCodeGen
   PHIEliminationUtils.cpp
   PostRAHazardRecognizer.cpp
   PostRASchedulerList.cpp
+  PredicatedPromotion.cpp
   PreISelIntrinsicLowering.cpp
   ProcessImplicitDefs.cpp
   PrologEpilogInserter.cpp
@@ -253,6 +255,7 @@ add_llvm_component_library(LLVMCodeGen
   StackSlotColoring.cpp
   StaticDataSplitter.cpp
   StaticDataAnnotator.cpp
+  SuperblockHoist.cpp
   SwiftErrorValueTracking.cpp
   SwitchLoweringUtils.cpp
   TailDuplication.cpp

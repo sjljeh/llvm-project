@@ -1186,8 +1186,13 @@ void IA64FrameLowering::emitEpilogue(MachineFunction &MF,
     }
     if (!Dirty) {
       NeedRpPfsRestore = false;
-      // Propagate B0 live-in across clean ancestors -> MBB so MachineVerifier
-      // sees B0 live into PSEUDO_RET without PSEUDO_RP_RESTORE.
+      // Record the implicit B0 use on the return pseudo and propagate B0
+      // live-in across clean ancestors -> MBB so MachineVerifier and
+      // LivePhysRegs (e.g. recomputeLiveIns in SuperblockHoist) keep B0 live
+      // into PSEUDO_RET without PSEUDO_RP_RESTORE.
+      if (TermIt != MBB.end() && !TermIt->readsRegister(IA64::B0, /*TRI=*/nullptr))
+        TermIt->addOperand(MF, MachineOperand::CreateReg(
+                                   IA64::B0, /*isDef=*/false, /*isImp=*/true));
       if (!MBB.isLiveIn(IA64::B0))
         MBB.addLiveIn(IA64::B0);
       for (MachineBasicBlock *Anc : Ancestors) {
@@ -1523,13 +1528,34 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
       }
     }
 
+    SmallDenseSet<MCRegister, 8> DefinedOutRegs;
     for (MachineInstr &MI : MBB) {
+      // First check uses of remapped OUT0..OUT7 registers: before this pass,
+      // OUT0..OUT7 were reserved so generic passes (e.g. LivePhysRegs /
+      // recomputeLiveIns) do not record them in MBB live-ins. Once remapped
+      // to non-reserved stacked r(32+sol+k), ensure any live-through use has
+      // its remapped register recorded in MBB live-ins.
       for (MachineOperand &MO : MI.operands()) {
         if (!MO.isReg() || !MO.getReg().isPhysical())
           continue;
-        auto It = Remap.find(MO.getReg().asMCReg());
-        if (It != Remap.end())
-          MO.setReg(It->second);
+        MCRegister OrigReg = MO.getReg().asMCReg();
+        auto It = Remap.find(OrigReg);
+        if (It != Remap.end()) {
+          MCRegister NewReg = It->second;
+          MO.setReg(NewReg);
+          if (OrigReg >= IA64::OUT0 && OrigReg <= IA64::OUT7) {
+            if (MO.isUse() && !MO.isUndef() && !DefinedOutRegs.contains(NewReg) &&
+                !MBB.isLiveIn(NewReg))
+              MBB.addLiveIn(NewReg);
+          }
+        }
+      }
+      for (const MachineOperand &MO : MI.operands()) {
+        if (MO.isReg() && MO.isDef() && MO.getReg().isPhysical()) {
+          MCRegister Reg = MO.getReg().asMCReg();
+          if (Reg >= IA64::R32 + Sol && Reg < IA64::R32 + Sol + NumOuts)
+            DefinedOutRegs.insert(Reg);
+        }
       }
     }
   }

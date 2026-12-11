@@ -318,6 +318,18 @@ LLVM_ABI extern char &StackFrameLayoutAnalysisPassID;
 /// IfConverter - This pass performs machine code if conversion.
 LLVM_ABI extern char &IfConverterID;
 
+/// HyperblockTailDup - Post-RA BFI/MBPI-guided side-entrance tail duplication
+/// to form single-entry hyperblocks before IfConversion.
+LLVM_ABI extern char &HyperblockTailDupLegacyID;
+
+/// PredicatedPromotion - Post-IfConversion predicate promotion and
+/// mutually-exclusive instruction merging.
+LLVM_ABI extern char &PredicatedPromotionLegacyID;
+
+/// SuperblockHoist - Resource-aware post-RA superblock upward hoisting across
+/// hot single-entry side-exit branches.
+LLVM_ABI extern char &SuperblockHoistLegacyID;
+
 LLVM_ABI FunctionPass *
 createIfConverterLegacyPass(std::function<bool(const MachineFunction &)> Ftor);
 

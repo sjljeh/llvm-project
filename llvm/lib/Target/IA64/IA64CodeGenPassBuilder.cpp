@@ -17,8 +17,11 @@
 #include "llvm/CodeGen/AtomicExpand.h"
 #include "llvm/CodeGen/BranchRelaxation.h"
 #include "llvm/CodeGen/HardwareLoops.h"
+#include "llvm/CodeGen/HyperblockTailDup.h"
 #include "llvm/CodeGen/IfConversion.h"
 #include "llvm/CodeGen/MachineCombiner.h"
+#include "llvm/CodeGen/PredicatedPromotion.h"
+#include "llvm/CodeGen/SuperblockHoist.h"
 #include "llvm/IR/PassInstrumentation.h"
 #include "llvm/Passes/CodeGenPassBuilder.h"
 #include "llvm/Passes/PassBuilder.h"
@@ -87,11 +90,15 @@ void IA64CodeGenPassBuilder::addILPOpts(PassManagerWrapper &PMW) {
 void IA64CodeGenPassBuilder::addPreSched2(PassManagerWrapper &PMW) {
   addMachineFunctionPass(IA64ExpandPreSchedPseudoPass(), PMW);
   if (getOptLevel() != CodeGenOptLevel::None && isIA64IfCvtEnabled()) {
+    addMachineFunctionPass(HyperblockTailDupPass(), PMW);
     addMachineFunctionPass(IA64PrepareIfCvtPass(), PMW);
     addMachineFunctionPass(IfConverterPass(), PMW);
+    addMachineFunctionPass(PredicatedPromotionPass(), PMW);
   }
-  if (getOptLevel() != CodeGenOptLevel::None)
+  if (getOptLevel() != CodeGenOptLevel::None) {
+    addMachineFunctionPass(SuperblockHoistPass(), PMW);
     addMachineFunctionPass(IA64LoadPairOptPass(), PMW);
+  }
 }
 
 void IA64CodeGenPassBuilder::addPreEmitPass(PassManagerWrapper &PMW) {

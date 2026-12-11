@@ -26,6 +26,7 @@
 #include "IA64InstrInfo.h"
 #include "IA64Subtarget.h"
 #include "llvm/ADT/DepthFirstIterator.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/CodeGen/MFPropsModifier.h"
@@ -428,28 +429,90 @@ class IA64ParallelComparesImpl {
 
   bool trivialTailPHIs(const Candidate &C) const {
     for (const MachineInstr &MI : *C.Tail) {
+      if (MI.isDebugInstr() || MI.isPosition())
+        continue;
       if (!MI.isPHI())
         break;
       Register HeadReg, CmpReg;
       unsigned HeadSub = 0, CmpSub = 0;
+      bool HeadUndef = false, CmpUndef = false;
       bool FoundHead = false, FoundCmp = false;
       for (unsigned I = 1, E = MI.getNumOperands(); I < E; I += 2) {
         const MachineOperand &ValOp = MI.getOperand(I);
         MachineBasicBlock *Pred = MI.getOperand(I + 1).getMBB();
         if (Pred == C.Head) {
+          if (FoundHead &&
+              (HeadReg != ValOp.getReg() || HeadSub != ValOp.getSubReg() ||
+               HeadUndef != ValOp.isUndef()))
+            return false;
           HeadReg = ValOp.getReg();
           HeadSub = ValOp.getSubReg();
+          HeadUndef = ValOp.isUndef();
           FoundHead = true;
         } else if (Pred == C.CmpBB) {
+          if (FoundCmp &&
+              (CmpReg != ValOp.getReg() || CmpSub != ValOp.getSubReg() ||
+               CmpUndef != ValOp.isUndef()))
+            return false;
           CmpReg = ValOp.getReg();
           CmpSub = ValOp.getSubReg();
+          CmpUndef = ValOp.isUndef();
           FoundCmp = true;
         }
       }
-      if (!FoundHead || !FoundCmp || HeadReg != CmpReg || HeadSub != CmpSub)
+      if (!FoundHead || !FoundCmp || HeadReg != CmpReg || HeadSub != CmpSub ||
+          HeadUndef != CmpUndef)
         return false;
     }
     return true;
+  }
+
+  bool validExitPHIs(const Candidate &C) const {
+    for (const MachineInstr &MI : *C.ExitBB) {
+      if (MI.isDebugInstr() || MI.isPosition())
+        continue;
+      if (!MI.isPHI())
+        break;
+      Register CmpReg;
+      unsigned CmpSub = 0;
+      bool CmpUndef = false;
+      bool FoundCmp = false;
+      for (unsigned I = 1, E = MI.getNumOperands(); I < E; I += 2) {
+        const MachineOperand &ValOp = MI.getOperand(I);
+        MachineBasicBlock *Pred = MI.getOperand(I + 1).getMBB();
+        if (Pred == C.Head)
+          return false;
+        if (Pred == C.CmpBB) {
+          if (FoundCmp &&
+              (CmpReg != ValOp.getReg() || CmpSub != ValOp.getSubReg() ||
+               CmpUndef != ValOp.isUndef()))
+            return false;
+          CmpReg = ValOp.getReg();
+          CmpSub = ValOp.getSubReg();
+          CmpUndef = ValOp.isUndef();
+          FoundCmp = true;
+        }
+      }
+    }
+    return true;
+  }
+
+  bool hasExternalPHIRef(const Candidate &C) const {
+    for (const MachineBasicBlock &MBB : *MF) {
+      if (&MBB == C.Tail || &MBB == C.ExitBB)
+        continue;
+      for (const MachineInstr &MI : MBB) {
+        if (MI.isDebugInstr() || MI.isPosition())
+          continue;
+        if (!MI.isPHI())
+          break;
+        for (unsigned I = 2, E = MI.getNumOperands(); I < E; I += 2) {
+          if (MI.getOperand(I).getMBB() == C.CmpBB)
+            return true;
+        }
+      }
+    }
+    return false;
   }
 
   /// Attempt to retrieve the virtual register holding `!P0BrReg` from `Def0`
@@ -488,6 +551,8 @@ class IA64ParallelComparesImpl {
       FBB_H = findFallthroughSucc(Head, TBB_H);
     if (!FBB_H || TBB_H == FBB_H)
       return false;
+    if (!Head->isSuccessor(TBB_H) || !Head->isSuccessor(FBB_H))
+      return false;
 
     Register P0BrReg = CondH[0].getReg();
     if (!P0BrReg.isVirtual())
@@ -503,9 +568,17 @@ class IA64ParallelComparesImpl {
       if (CmpBB->pred_size() != 1 || *CmpBB->pred_begin() != Head)
         continue;
       if (CmpBB->hasAddressTaken() || CmpBB->isEHPad() ||
-          CmpBB->isEHFuncletEntry())
+          CmpBB->isEHFuncletEntry() || Tail->isEHPad() ||
+          Tail->isEHFuncletEntry())
         continue;
-      if (!CmpBB->empty() && CmpBB->front().isPHI())
+      bool CmpHasPHI = false;
+      for (const MachineInstr &MI : *CmpBB) {
+        if (MI.isDebugInstr() || MI.isPosition())
+          continue;
+        CmpHasPHI = MI.isPHI();
+        break;
+      }
+      if (CmpHasPHI)
         continue;
       if (CmpBB->succ_size() != 2)
         continue;
@@ -522,6 +595,8 @@ class IA64ParallelComparesImpl {
         FBB_C = findFallthroughSucc(CmpBB, TBB_C);
       if (!FBB_C || TBB_C == FBB_C)
         continue;
+      if (!CmpBB->isSuccessor(TBB_C) || !CmpBB->isSuccessor(FBB_C))
+        continue;
 
       bool CmpGoesToExitOnTrue = false;
       MachineBasicBlock *ExitBB = nullptr;
@@ -535,7 +610,8 @@ class IA64ParallelComparesImpl {
         continue;
       }
       if (ExitBB == Head || ExitBB == CmpBB || ExitBB == Tail ||
-          Head->isSuccessor(ExitBB))
+          Head->isSuccessor(ExitBB) || ExitBB->isEHPad() ||
+          ExitBB->isEHFuncletEntry())
         continue;
 
       Register P1BrReg = CondC[0].getReg();
@@ -605,7 +681,8 @@ class IA64ParallelComparesImpl {
       Cand.Cmp1BranchUsesOp0 = Cmp1UsesOp0;
       Cand.SpecInstrCount = SpecCount;
 
-      if (!trivialTailPHIs(Cand))
+      if (!trivialTailPHIs(Cand) || !validExitPHIs(Cand) ||
+          hasExternalPHIRef(Cand))
         continue;
 
       ++NumParCmpConsidered;
@@ -721,13 +798,14 @@ class IA64ParallelComparesImpl {
 
   void updateTailPHIs(const Candidate &C) {
     for (MachineInstr &MI : *C.Tail) {
+      if (MI.isDebugInstr() || MI.isPosition())
+        continue;
       if (!MI.isPHI())
         break;
       for (unsigned I = MI.getNumOperands(); I > 1; I -= 2) {
         if (MI.getOperand(I - 1).getMBB() == C.CmpBB) {
           MI.removeOperand(I - 1);
           MI.removeOperand(I - 2);
-          break;
         }
       }
     }
@@ -735,11 +813,21 @@ class IA64ParallelComparesImpl {
 
   void updateExitPHIs(const Candidate &C) {
     for (MachineInstr &MI : *C.ExitBB) {
+      if (MI.isDebugInstr() || MI.isPosition())
+        continue;
       if (!MI.isPHI())
         break;
-      for (unsigned I = 2, E = MI.getNumOperands(); I < E; I += 2) {
-        if (MI.getOperand(I).getMBB() == C.CmpBB)
-          MI.getOperand(I).setMBB(C.Head);
+      bool ReplacedFirst = false;
+      for (unsigned I = MI.getNumOperands(); I > 1; I -= 2) {
+        if (MI.getOperand(I - 1).getMBB() == C.CmpBB) {
+          if (!ReplacedFirst) {
+            MI.getOperand(I - 1).setMBB(C.Head);
+            ReplacedFirst = true;
+          } else {
+            MI.removeOperand(I - 1);
+            MI.removeOperand(I - 2);
+          }
+        }
       }
     }
   }
@@ -931,12 +1019,19 @@ public:
     MinSize = MF.getFunction().hasMinSize();
 
     bool Changed = false;
-    // Visit dominator tree in pre-order so chained `a && b && c` / `a || b || c`
-    // diamonds collapse iteratively into Head.
-    for (MachineDomTreeNode *Node : depth_first(DomTree)) {
-      MachineBasicBlock *Head = Node->getBlock();
+    // Snapshot dominator tree pre-order before mutating CFG/DomTree so erasing
+    // collapsed CmpBBs cannot invalidate DomTree traversal iterators.
+    SmallVector<MachineBasicBlock *, 32> Blocks;
+    for (MachineDomTreeNode *Node : depth_first(DomTree))
+      Blocks.push_back(Node->getBlock());
+
+    SmallPtrSet<MachineBasicBlock *, 16> ErasedBlocks;
+    for (MachineBasicBlock *Head : Blocks) {
+      if (ErasedBlocks.contains(Head))
+        continue;
       Candidate C;
       while (findCandidate(Head, C) && shouldConvert(C)) {
+        ErasedBlocks.insert(C.CmpBB);
         convert(C);
         Changed = true;
       }

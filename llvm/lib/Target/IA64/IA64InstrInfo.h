@@ -128,6 +128,43 @@ public:
   bool isProfitableToDupForIfCvt(MachineBasicBlock &MBB, unsigned NumCycles,
                                  BranchProbability Probability) const override;
 
+  // Generic hyperblock / superblock hooks.
+  HyperblockConfig
+  getHyperblockConfig(const MachineFunction &MF) const override;
+  SuperblockHoistConfig
+  getSuperblockHoistConfig(const MachineFunction &MF) const override;
+  unsigned estimateBlockResourceCycles(
+      const MachineBasicBlock &MBB,
+      ArrayRef<const MachineInstr *> ExtraInsts = {}) const override;
+  bool hasAvailablePredicateReg(const MachineBasicBlock &MBB,
+                                const LivePhysRegs &LiveAtEnd,
+                                unsigned NeededPreds) const override;
+  bool extractInstrPredicate(const MachineInstr &MI,
+                             SmallVectorImpl<MachineOperand> &Pred) const override;
+  bool arePredicatesMutuallyExclusive(
+      ArrayRef<MachineOperand> Pred1, ArrayRef<MachineOperand> Pred2,
+      const MachineBasicBlock &MBB,
+      MachineBasicBlock::const_iterator BeforeIt) const override;
+  bool canPromotePredicatedInstr(
+      const MachineInstr &MI, ArrayRef<MachineOperand> CurPred,
+      ArrayRef<MachineOperand> NewPred) const override;
+  bool promotePredicatedInstr(MachineInstr &MI,
+                              ArrayRef<MachineOperand> NewPred) const override;
+  bool canCombineExitCondition(
+      const MachineBasicBlock &HeadMBB, const MachineBasicBlock &ArmMBB,
+      ArrayRef<MachineOperand> ArmCond, ArrayRef<MachineOperand> ExitCond,
+      const LivePhysRegs &LiveAtHeadEnd) const override;
+  bool materializeCombinedExitCondition(
+      MachineBasicBlock &HeadMBB, ArrayRef<MachineOperand> ArmCond,
+      ArrayRef<MachineOperand> ExitCond,
+      SmallVectorImpl<MachineOperand> &CombinedExitCond,
+      const DebugLoc &DL) const override;
+  bool isSafeToHoistAcrossBranch(const MachineInstr &MI,
+                                 const MachineBasicBlock &SrcMBB,
+                                 const MachineBasicBlock &DstMBB,
+                                 bool WillPredicate,
+                                 ArrayRef<MachineOperand> Cond) const override;
+
   // Memory addressing, disjointness & clustering hooks.
   bool isPostIncrement(const MachineInstr &MI) const override;
   bool getMemOperandsWithOffsetWidth(

@@ -68,6 +68,8 @@ STATISTIC(NumTriangleFalse,"Number of triangle (F) if-conversions performed");
 STATISTIC(NumTriangleFRev, "Number of triangle (F/R) if-conversions performed");
 STATISTIC(NumDiamonds,     "Number of diamond if-conversions performed");
 STATISTIC(NumForkedDiamonds, "Number of forked-diamond if-conversions performed");
+STATISTIC(NumColdExitDiamonds,
+          "Number of 1-cold-exit diamond if-conversions performed");
 STATISTIC(NumIfConvBBs,    "Number of if-converted blocks");
 STATISTIC(NumDupBBs,       "Number of duplicated blocks");
 STATISTIC(NumUnpred,       "Number of true blocks of diamonds unpredicated");
@@ -82,10 +84,12 @@ class IfConverterImpl {
     ICTriangleFRev,  // Same as ICTriangleFalse, but false path rev condition.
     ICTriangleRev,   // Same as ICTriangle, but true path rev condition.
     ICTriangleFalse, // Same as ICTriangle, but on the false path.
-    ICTriangle,      // BB is entry of a triangle sub-CFG.
-    ICDiamond,       // BB is entry of a diamond sub-CFG.
-    ICForkedDiamond  // BB is entry of an almost diamond sub-CFG, with a
-                     // common tail that can be shared.
+    ICTriangle,        // BB is entry of a triangle sub-CFG.
+    ICDiamondColdExitT,// Diamond where TrueBB has a single cold side-exit.
+    ICDiamondColdExitF,// Diamond where FalseBB has a single cold side-exit.
+    ICDiamond,         // BB is entry of a diamond sub-CFG.
+    ICForkedDiamond    // BB is entry of an almost diamond sub-CFG, with a
+                       // common tail that can be shared.
   };
 
   /// One per MachineBasicBlock, this is used to cache the result
@@ -182,6 +186,7 @@ class IfConverterImpl {
   MachineRegisterInfo *MRI = nullptr;
 
   LivePhysRegs Redefs;
+  TargetInstrInfo::HyperblockConfig HBCfg;
 
   bool PreRegAlloc = true;
   bool MadeChange = false;
@@ -203,6 +208,10 @@ class IfConverterImpl {
   bool ValidForkedDiamond(BBInfo &TrueBBI, BBInfo &FalseBBI, unsigned &Dups1,
                           unsigned &Dups2, BBInfo &TrueBBICalc,
                           BBInfo &FalseBBICalc) const;
+  bool ValidColdExitDiamond(BBInfo &BBI, BBInfo &TrueBBI, BBInfo &FalseBBI,
+                            bool ExitInTrue,
+                            ArrayRef<MachineOperand> RevCond,
+                            BBInfo &TrueBBICalc, BBInfo &FalseBBICalc) const;
   void AnalyzeBranches(BBInfo &BBI);
   void ScanInstructions(BBInfo &BBI, MachineBasicBlock::iterator &Begin,
                         MachineBasicBlock::iterator &End,
@@ -231,6 +240,7 @@ class IfConverterImpl {
   bool IfConvertForkedDiamond(BBInfo &BBI, IfcvtKind Kind, unsigned NumDups1,
                               unsigned NumDups2, bool TClobbers,
                               bool FClobbers);
+  bool IfConvertDiamondColdExit(BBInfo &BBI, IfcvtKind Kind);
   void PredicateBlock(BBInfo &BBI, MachineBasicBlock::iterator E,
                       SmallVectorImpl<MachineOperand> &Cond,
                       SmallSet<MCRegister, 4> *LaterRedefs = nullptr);
@@ -459,6 +469,7 @@ bool IfConverterImpl::runOnMachineFunction(
   SchedModel.init(&ST);
 
   if (!TII) return false;
+  HBCfg = TII->getHyperblockConfig(MF);
 
   PreRegAlloc = MRI->isSSA();
 
@@ -485,7 +496,8 @@ bool IfConverterImpl::runOnMachineFunction(
   std::vector<std::unique_ptr<IfcvtToken>> Tokens;
   MadeChange = false;
   unsigned NumIfCvts = NumSimple + NumSimpleFalse + NumTriangle +
-    NumTriangleRev + NumTriangleFalse + NumTriangleFRev + NumDiamonds;
+    NumTriangleRev + NumTriangleFalse + NumTriangleFRev + NumDiamonds +
+    NumColdExitDiamonds;
   while (Opts.ifcvt_limit == -1 || (int)NumIfCvts < Opts.ifcvt_limit) {
     // Do an initial analysis for each basic block and find all the potential
     // candidates to perform if-conversion.
@@ -588,6 +600,19 @@ bool IfConverterImpl::runOnMachineFunction(
         LLVM_DEBUG(dbgs() << (RetVal ? "succeeded!" : "failed!") << "\n");
         if (RetVal) ++NumForkedDiamonds;
         break;
+      case ICDiamondColdExitT:
+      case ICDiamondColdExitF:
+        if (!Opts.ifcvt_diamond)
+          break;
+        LLVM_DEBUG(dbgs() << "Ifcvt (Cold-Exit Diamond "
+                          << (Kind == ICDiamondColdExitT ? "T" : "F")
+                          << "): " << printMBBReference(*BBI.BB)
+                          << " (T:" << BBI.TrueBB->getNumber()
+                          << ",F:" << BBI.FalseBB->getNumber() << ") ");
+        RetVal = IfConvertDiamondColdExit(BBI, Kind);
+        LLVM_DEBUG(dbgs() << (RetVal ? "succeeded!" : "failed!") << "\n");
+        if (RetVal) ++NumColdExitDiamonds;
+        break;
       }
 
       if (RetVal && MRI->tracksLiveness())
@@ -596,7 +621,7 @@ bool IfConverterImpl::runOnMachineFunction(
       Change |= RetVal;
 
       NumIfCvts = NumSimple + NumSimpleFalse + NumTriangle + NumTriangleRev +
-        NumTriangleFalse + NumTriangleFRev + NumDiamonds;
+        NumTriangleFalse + NumTriangleFRev + NumDiamonds + NumColdExitDiamonds;
       if (Opts.ifcvt_limit != -1 && (int)NumIfCvts >= Opts.ifcvt_limit)
         break;
     }
@@ -1027,6 +1052,161 @@ bool IfConverterImpl::ValidDiamond(BBInfo &TrueBBI, BBInfo &FalseBBI,
   return true;
 }
 
+/// ValidColdExitDiamond - Returns true if TrueBBI and FalseBBI form a diamond
+/// where exactly one arm has an additional cold side-exit branch whose exit
+/// condition can be combined with the arm guard predicate into a single
+/// trailing conditional exit branch.
+bool IfConverterImpl::ValidColdExitDiamond(
+    BBInfo &BBI, BBInfo &TrueBBI, BBInfo &FalseBBI, bool ExitInTrue,
+    ArrayRef<MachineOperand> RevCond, BBInfo &TrueBBICalc,
+    BBInfo &FalseBBICalc) const {
+  if (!HBCfg.Enabled || !HBCfg.EnableSingleColdExitDiamond)
+    return false;
+  if (BBI.BB->getParent()->getFunction().hasMinSize())
+    return false;
+  if (TrueBBI.IsBeingAnalyzed || TrueBBI.IsDone ||
+      FalseBBI.IsBeingAnalyzed || FalseBBI.IsDone)
+    return false;
+  if (TrueBBI.BB == FalseBBI.BB || TrueBBI.BB->hasAddressTaken() ||
+      FalseBBI.BB->hasAddressTaken())
+    return false;
+  if (TrueBBI.BB->pred_size() != 1 || FalseBBI.BB->pred_size() != 1)
+    return false;
+  if (!TrueBBI.Predicate.empty() || !FalseBBI.Predicate.empty())
+    return false;
+  if (BBI.BB->succ_size() != 2)
+    return false;
+
+  BBInfo &ExitArmBBI = ExitInTrue ? TrueBBI : FalseBBI;
+  BBInfo &PlainArmBBI = ExitInTrue ? FalseBBI : TrueBBI;
+
+  if (!PlainArmBBI.IsBrAnalyzable || PlainArmBBI.FalseBB != nullptr ||
+      !PlainArmBBI.BrCond.empty() || PlainArmBBI.BB->succ_size() != 1 ||
+      PlainArmBBI.BB->hasEHPadSuccessor())
+    return false;
+  MachineBasicBlock *TailBB = PlainArmBBI.TrueBB;
+  if (!TailBB && blockAlwaysFallThrough(PlainArmBBI))
+    TailBB = getNextBlock(*PlainArmBBI.BB);
+  if (!TailBB || !PlainArmBBI.BB->isSuccessor(TailBB) || TailBB->isEHPad() ||
+      TailBB == BBI.BB || TailBB == TrueBBI.BB || TailBB == FalseBBI.BB)
+    return false;
+
+  if (!ExitArmBBI.IsBrAnalyzable || ExitArmBBI.BrCond.empty() ||
+      !ExitArmBBI.TrueBB || !ExitArmBBI.FalseBB ||
+      ExitArmBBI.TrueBB == ExitArmBBI.FalseBB ||
+      ExitArmBBI.BB->succ_size() != 2 || ExitArmBBI.BB->hasEHPadSuccessor())
+    return false;
+
+  MachineBasicBlock *ColdExitBB = nullptr;
+  SmallVector<MachineOperand, 4> ExitCond(ExitArmBBI.BrCond.begin(),
+                                          ExitArmBBI.BrCond.end());
+  if (ExitArmBBI.FalseBB == TailBB) {
+    ColdExitBB = ExitArmBBI.TrueBB;
+  } else if (ExitArmBBI.TrueBB == TailBB) {
+    ColdExitBB = ExitArmBBI.FalseBB;
+    if (TII->reverseBranchCondition(ExitCond))
+      return false;
+  } else {
+    return false;
+  }
+  if (!ColdExitBB || ColdExitBB->isEHPad() ||
+      !ExitArmBBI.BB->isSuccessor(TailBB) ||
+      !ExitArmBBI.BB->isSuccessor(ColdExitBB) || ColdExitBB == BBI.BB ||
+      ColdExitBB == TrueBBI.BB || ColdExitBB == FalseBBI.BB ||
+      ColdExitBB == TailBB)
+    return false;
+
+  // Gate on cold exit probability.
+  BranchProbability ExitProb = MBPI->getEdgeProbability(ExitArmBBI.BB, ColdExitBB);
+  if (ExitProb.isUnknown() ||
+      ExitProb > BranchProbability(HBCfg.ColdExitNumerator, 100))
+    return false;
+
+  // Scan non-branch instructions of both arms.
+  auto ScanNonBranches = [&](BBInfo &Src, BBInfo &Dst) -> bool {
+    Dst.BB = Src.BB;
+    Dst.IsBrAnalyzable = Src.IsBrAnalyzable;
+    MachineBasicBlock::iterator Begin = Src.BB->begin();
+    MachineBasicBlock::iterator End = Src.BB->getFirstTerminator();
+    for (const MachineInstr &MI : make_range(Begin, End)) {
+      if (MI.isReturn() || MI.getOpcode() == TargetOpcode::INLINEASM_BR ||
+          MI.getFlag(MachineInstr::FrameSetup) ||
+          MI.getFlag(MachineInstr::FrameDestroy) || TII->isPredicated(MI))
+        return false;
+    }
+    for (const MachineInstr &MI : make_range(End, Src.BB->end())) {
+      if (MI.isReturn() || MI.getOpcode() == TargetOpcode::INLINEASM_BR)
+        return false;
+    }
+    ScanInstructions(Dst, Begin, End);
+    return !Dst.IsUnpredicable;
+  };
+
+  if (!ScanNonBranches(TrueBBI, TrueBBICalc) ||
+      !ScanNonBranches(FalseBBI, FalseBBICalc))
+    return false;
+
+  if (TrueBBICalc.NonPredSize + FalseBBICalc.NonPredSize >
+      HBCfg.MaxHyperblockInsts)
+    return false;
+
+  // Verify neither arm clobbers the predicates guarding it (and PlainArmBBI,
+  // which executes first, does not clobber ExitArmCond).
+  ArrayRef<MachineOperand> ExitArmCond =
+      ExitInTrue ? ArrayRef<MachineOperand>(BBI.BrCond) : RevCond;
+  ArrayRef<MachineOperand> PlainArmCond =
+      ExitInTrue ? RevCond : ArrayRef<MachineOperand>(BBI.BrCond);
+
+  auto ModifiesCondRange = [&](MachineBasicBlock::const_iterator Begin,
+                               MachineBasicBlock::const_iterator End,
+                               ArrayRef<MachineOperand> Cond) -> bool {
+    for (const MachineInstr &MI : make_range(Begin, End)) {
+      if (MI.isDebugInstr() || MI.isMetaInstruction() || MI.isPosition())
+        continue;
+      for (const MachineOperand &MO : Cond) {
+        if (MO.isReg() && MO.getReg().isPhysical() &&
+            !TRI->isConstantPhysReg(MO.getReg()) &&
+            MI.modifiesRegister(MO.getReg(), TRI))
+          return true;
+      }
+    }
+    return false;
+  };
+
+  if (ModifiesCondRange(PlainArmBBI.BB->begin(),
+                        PlainArmBBI.BB->getFirstTerminator(), PlainArmCond) ||
+      ModifiesCondRange(PlainArmBBI.BB->begin(),
+                        PlainArmBBI.BB->getFirstTerminator(), ExitArmCond))
+    return false;
+
+  // Allow the final non-meta instruction of ExitArmBBI (the inner exit
+  // compare) to redefine ExitArmCond (e.g. `(p6) cmp.*.unc p6, p7 = ...`),
+  // provided no earlier instruction in ExitArmBBI clobbers ExitArmCond and
+  // the target approves the combination in canCombineExitCondition().
+  MachineBasicBlock::const_iterator ExitCheckEnd =
+      ExitArmBBI.BB->getFirstTerminator();
+  while (ExitCheckEnd != ExitArmBBI.BB->begin()) {
+    auto Prev = std::prev(ExitCheckEnd);
+    if (!Prev->isDebugInstr() && !Prev->isMetaInstruction() &&
+        !Prev->isPosition()) {
+      ExitCheckEnd = Prev;
+      break;
+    }
+    ExitCheckEnd = Prev;
+  }
+  if (ModifiesCondRange(ExitArmBBI.BB->begin(), ExitCheckEnd, ExitArmCond))
+    return false;
+
+  LivePhysRegs LiveAtHeadEnd(*TRI);
+  if (MRI->tracksLiveness())
+    LiveAtHeadEnd.addLiveOuts(*BBI.BB);
+  if (!TII->canCombineExitCondition(*BBI.BB, *ExitArmBBI.BB, ExitArmCond,
+                                    ExitCond, LiveAtHeadEnd))
+    return false;
+
+  return true;
+}
+
 /// AnalyzeBranches - Look at the branches at the end of a block to determine if
 /// the block is predicable.
 void IfConverterImpl::AnalyzeBranches(BBInfo &BBI) {
@@ -1349,6 +1529,23 @@ void IfConverterImpl::AnalyzeBlock(
               BBI, ICForkedDiamond, TNeedSub | FNeedSub, Dups, Dups2,
               (bool) TrueBBICalc.ClobbersPred, (bool) FalseBBICalc.ClobbersPred));
           Enqueued = true;
+        }
+      } else if (HBCfg.Enabled && HBCfg.EnableSingleColdExitDiamond) {
+        for (bool ExitInTrue : {true, false}) {
+          BBInfo TCalc, FCalc;
+          if (ValidColdExitDiamond(BBI, TrueBBI, FalseBBI, ExitInTrue, RevCond,
+                                   TCalc, FCalc) &&
+              TII->isProfitableToIfCvt(
+                  *TrueBBI.BB, TCalc.NonPredSize + TCalc.ExtraCost,
+                  TCalc.ExtraCost2, *FalseBBI.BB,
+                  FCalc.NonPredSize + FCalc.ExtraCost, FCalc.ExtraCost2,
+                  Prediction)) {
+            Tokens.push_back(std::make_unique<IfcvtToken>(
+                BBI, ExitInTrue ? ICDiamondColdExitT : ICDiamondColdExitF,
+                /*s=*/false, /*d=*/0));
+            Enqueued = true;
+            break;
+          }
         }
       }
     }
@@ -2100,6 +2297,131 @@ bool IfConverterImpl::IfConvertDiamond(BBInfo &BBI, IfcvtKind Kind,
   InvalidatePreds(*BBI.BB);
 
   // FIXME: Must maintain LiveIns.
+  return true;
+}
+
+/// If-convert a diamond where one arm has a single cold side-exit branch.
+/// Both arms are predicated into BBI.BB (PlainArm first, ExitArm second) and
+/// the combined conditional exit branch is placed at the end of BBI.BB so
+/// MIR terminator invariants are strictly preserved.
+bool IfConverterImpl::IfConvertDiamondColdExit(BBInfo &BBI, IfcvtKind Kind) {
+  bool ExitInTrue = (Kind == ICDiamondColdExitT);
+  BBInfo &TrueBBI = BBAnalysis[BBI.TrueBB->getNumber()];
+  BBInfo &FalseBBI = BBAnalysis[BBI.FalseBB->getNumber()];
+  BBInfo &ExitArmBBI = ExitInTrue ? TrueBBI : FalseBBI;
+  BBInfo &PlainArmBBI = ExitInTrue ? FalseBBI : TrueBBI;
+
+  if (TrueBBI.IsDone || FalseBBI.IsDone ||
+      TrueBBI.BB->pred_size() != 1 || FalseBBI.BB->pred_size() != 1 ||
+      TrueBBI.BB->hasAddressTaken() || FalseBBI.BB->hasAddressTaken() ||
+      BBI.BB->succ_size() != 2 || PlainArmBBI.BB->succ_size() != 1 ||
+      ExitArmBBI.BB->succ_size() != 2) {
+    BBI.IsAnalyzed = false;
+    TrueBBI.IsAnalyzed = false;
+    FalseBBI.IsAnalyzed = false;
+    return false;
+  }
+
+  MachineBasicBlock *TailBB = PlainArmBBI.TrueBB;
+  if (!TailBB && blockAlwaysFallThrough(PlainArmBBI))
+    TailBB = getNextBlock(*PlainArmBBI.BB);
+  if (!TailBB || !PlainArmBBI.BB->isSuccessor(TailBB))
+    return false;
+
+  MachineBasicBlock *ColdExitBB = nullptr;
+  SmallVector<MachineOperand, 4> ExitCond(ExitArmBBI.BrCond.begin(),
+                                          ExitArmBBI.BrCond.end());
+  if (ExitArmBBI.FalseBB == TailBB) {
+    ColdExitBB = ExitArmBBI.TrueBB;
+  } else if (ExitArmBBI.TrueBB == TailBB) {
+    ColdExitBB = ExitArmBBI.FalseBB;
+    if (TII->reverseBranchCondition(ExitCond))
+      return false;
+  } else {
+    return false;
+  }
+  if (!ColdExitBB || !ExitArmBBI.BB->isSuccessor(TailBB) ||
+      !ExitArmBBI.BB->isSuccessor(ColdExitBB))
+    return false;
+
+  SmallVector<MachineOperand, 4> RevCond(BBI.BrCond.begin(), BBI.BrCond.end());
+  if (TII->reverseBranchCondition(RevCond))
+    return false;
+
+  SmallVector<MachineOperand, 4> PlainCond =
+      ExitInTrue ? RevCond
+                 : SmallVector<MachineOperand, 4>(BBI.BrCond.begin(),
+                                                  BBI.BrCond.end());
+  SmallVector<MachineOperand, 4> ExitArmCond =
+      ExitInTrue ? SmallVector<MachineOperand, 4>(BBI.BrCond.begin(),
+                                                  BBI.BrCond.end())
+                 : RevCond;
+
+  LivePhysRegs LiveAtHeadEnd(*TRI);
+  if (MRI->tracksLiveness())
+    LiveAtHeadEnd.addLiveOuts(*BBI.BB);
+  if (!TII->canCombineExitCondition(*BBI.BB, *ExitArmBBI.BB, ExitArmCond,
+                                    ExitCond, LiveAtHeadEnd))
+    return false;
+
+  // Compute updated edge probabilities before mutating CFG edges.
+  BranchProbability HeadToArmProb =
+      MBPI->getEdgeProbability(BBI.BB, ExitArmBBI.BB);
+  BranchProbability ArmToExitProb =
+      MBPI->getEdgeProbability(ExitArmBBI.BB, ColdExitBB);
+  BranchProbability NewExitProb = HeadToArmProb * ArmToExitProb;
+  BranchProbability NewTailProb = NewExitProb.getCompl();
+
+  DebugLoc DL;
+  if (auto TI = ExitArmBBI.BB->getFirstTerminator();
+      TI != ExitArmBBI.BB->end())
+    DL = TI->getDebugLoc();
+
+  // Initialize Redefs before mutating any block.
+  Redefs.init(*TRI);
+  if (MRI->tracksLiveness()) {
+    Redefs.addLiveInsNoPristines(*PlainArmBBI.BB);
+    Redefs.addLiveInsNoPristines(*ExitArmBBI.BB);
+  }
+
+  // Remove branches from entry and both arms.
+  BBI.NonPredSize -= TII->removeBranch(*BBI.BB);
+  PlainArmBBI.NonPredSize -= TII->removeBranch(*PlainArmBBI.BB);
+  ExitArmBBI.NonPredSize -= TII->removeBranch(*ExitArmBBI.BB);
+
+  // Predicate PlainArm first, then ExitArm (without unpredicating PlainArm
+  // so registers live-in to ColdExitBB are never clobbered).
+  PredicateBlock(PlainArmBBI, PlainArmBBI.BB->end(), PlainCond,
+                 /*LaterRedefs=*/nullptr);
+  PredicateBlock(ExitArmBBI, ExitArmBBI.BB->end(), ExitArmCond,
+                 /*LaterRedefs=*/nullptr);
+
+  // Merge both arms into BBI.BB without auto-transferring edges.
+  MergeBlocks(BBI, PlainArmBBI, /*AddEdges=*/false);
+  MergeBlocks(BBI, ExitArmBBI, /*AddEdges=*/false);
+
+  SmallVector<MachineOperand, 4> CombinedExitCond;
+  bool MatOK = TII->materializeCombinedExitCondition(
+      *BBI.BB, ExitArmCond, ExitCond, CombinedExitCond, DL);
+  assert(MatOK && "materializeCombinedExitCondition failed after "
+                  "canCombineExitCondition returned true");
+  (void)MatOK;
+
+  // Replace BBI's successor edges with ColdExitBB and TailBB.
+  BBI.BB->removeSuccessor(TrueBBI.BB);
+  BBI.BB->removeSuccessor(FalseBBI.BB, /*NormalizeSuccessors=*/true);
+  BBI.BB->addSuccessor(ColdExitBB, NewExitProb);
+  BBI.BB->addSuccessor(TailBB, NewTailProb);
+  BBI.BB->normalizeSuccProbs();
+
+  MachineBasicBlock *FallThroughTarget =
+      BBI.BB->isLayoutSuccessor(TailBB) ? nullptr : TailBB;
+  TII->insertBranch(*BBI.BB, ColdExitBB, FallThroughTarget, CombinedExitCond,
+                    DL);
+  BBI.HasFallThrough = (FallThroughTarget == nullptr);
+
+  BBI.IsDone = TrueBBI.IsDone = FalseBBI.IsDone = true;
+  InvalidatePreds(*BBI.BB);
   return true;
 }
 

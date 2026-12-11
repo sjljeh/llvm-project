@@ -2565,3 +2565,67 @@ bool TargetInstrInfo::isGlobalMemoryObject(const MachineInstr *MI) const {
   return MI->isCall() || MI->hasUnmodeledSideEffects() ||
          (MI->hasOrderedMemoryRef() && !MI->isDereferenceableInvariantLoad());
 }
+
+unsigned TargetInstrInfo::estimateBlockResourceCycles(
+    const MachineBasicBlock &MBB,
+    ArrayRef<const MachineInstr *> ExtraInsts) const {
+  const MachineFunction *MF = MBB.getParent();
+  if (!MF)
+    return 0;
+
+  TargetSchedModel SchedModel;
+  SchedModel.init(&MF->getSubtarget());
+
+  unsigned IssueWidth = std::max(1U, SchedModel.getIssueWidth());
+  unsigned NumNonMeta = 0;
+  bool HasSchedModel = SchedModel.hasInstrSchedModel();
+  SmallVector<unsigned, 16> ResCycles;
+  if (HasSchedModel)
+    ResCycles.assign(SchedModel.getNumProcResourceKinds(), 0);
+
+  auto AccountMI = [&](const MachineInstr &MI) {
+    if (MI.isDebugInstr() || MI.isMetaInstruction() || MI.isPosition())
+      return;
+    if (MI.isBundle()) {
+      NumNonMeta += MI.getBundleSize();
+      return;
+    }
+    ++NumNonMeta;
+    if (!HasSchedModel)
+      return;
+    const MCSchedClassDesc *SC = SchedModel.resolveSchedClass(&MI);
+    if (!SC || !SC->isValid() || SC->isVariant())
+      return;
+    for (const MCWriteProcResEntry *PI = SchedModel.getWriteProcResBegin(SC),
+                                   *PE = SchedModel.getWriteProcResEnd(SC);
+         PI != PE; ++PI) {
+      if (static_cast<size_t>(PI->ProcResourceIdx) < ResCycles.size()) {
+        unsigned Cyc = PI->ReleaseAtCycle > PI->AcquireAtCycle
+                           ? static_cast<unsigned>(PI->ReleaseAtCycle -
+                                                   PI->AcquireAtCycle)
+                           : 1U;
+        ResCycles[PI->ProcResourceIdx] += Cyc;
+      }
+    }
+  };
+
+  for (const MachineInstr &MI : MBB)
+    AccountMI(MI);
+  for (const MachineInstr *MI : ExtraInsts) {
+    if (MI)
+      AccountMI(*MI);
+  }
+
+  unsigned EstCycles = (NumNonMeta + IssueWidth - 1) / IssueWidth;
+  if (HasSchedModel) {
+    for (unsigned Idx = 1, E = ResCycles.size(); Idx < E; ++Idx) {
+      if (ResCycles[Idx] == 0)
+        continue;
+      const MCProcResourceDesc *Desc = SchedModel.getProcResource(Idx);
+      unsigned Units = (Desc && Desc->NumUnits > 0) ? Desc->NumUnits : 1U;
+      unsigned C = (ResCycles[Idx] + Units - 1) / Units;
+      EstCycles = std::max(EstCycles, C);
+    }
+  }
+  return EstCycles;
+}

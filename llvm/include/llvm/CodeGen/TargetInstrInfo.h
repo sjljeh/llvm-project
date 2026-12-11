@@ -44,6 +44,7 @@ namespace llvm {
 class DFAPacketizer;
 class InstrItineraryData;
 class LiveIntervals;
+class LivePhysRegs;
 class MachineCycleInfo;
 class MachineLoop;
 class MachineLoopInfo;
@@ -2462,6 +2463,132 @@ public:
                           MachineBasicBlock::iterator InsertBefore,
                           const GlobalValue *GV) const {
     llvm_unreachable("target did not implement");
+  }
+
+  /// Target-tunable policy for generic post-RA hyperblock formation
+  /// (HyperblockTailDup, 1-cold-exit diamond IfConversion, and
+  /// PredicatedPromotion). All features default to opt-out (`false`).
+  struct HyperblockConfig {
+    bool Enabled = false;
+    bool EnableTailDup = false;
+    bool EnableSingleColdExitDiamond = false;
+    bool EnablePredPromotion = false;
+    float ArchWidthScale = 1.0f;
+    unsigned MaxTailDupSize = 4;
+    unsigned MaxCodeGrowthPct = 15;
+    unsigned MaxExitsPerHyperblock = 6;
+    unsigned MaxHyperblockInsts = 16;
+    unsigned ColdExitNumerator = 5;
+    float NodeSplitFSVRatio = 3.0f;
+  };
+
+  /// Target-tunable policy for generic post-RA SuperblockHoist.
+  /// Defaults to opt-out (`Enabled = false`).
+  struct SuperblockHoistConfig {
+    bool Enabled = false;
+    bool AllowPredicatedHoist = true;
+    bool AllowRegScavenging = false;
+    bool RequirePacketHeadroom = true;
+    unsigned MinFallthroughProbPct = 65;
+    unsigned MaxTraceLength = 4;
+    unsigned MaxHoistsPerEdge = 4;
+  };
+
+  /// Return target policy for generic hyperblock formation.
+  virtual HyperblockConfig
+  getHyperblockConfig(const MachineFunction &MF) const {
+    return {};
+  }
+
+  /// Return target policy for generic post-RA superblock hoisting.
+  virtual SuperblockHoistConfig
+  getSuperblockHoistConfig(const MachineFunction &MF) const {
+    return {};
+  }
+
+  /// Estimate execution cycles for \p MBB plus optional candidate
+  /// \p ExtraInsts based on target issue width and processor resources.
+  virtual unsigned estimateBlockResourceCycles(
+      const MachineBasicBlock &MBB,
+      ArrayRef<const MachineInstr *> ExtraInsts = {}) const;
+
+  /// Return true if target has at least \p NeededPreds free predicate registers
+  /// (not present in \p LiveAtEnd) to introduce new control-dependence
+  /// predicates without spilling.
+  virtual bool hasAvailablePredicateReg(const MachineBasicBlock &MBB,
+                                        const LivePhysRegs &LiveAtEnd,
+                                        unsigned NeededPreds) const {
+    return false;
+  }
+
+  /// Extract canonical predicate operands (matching analyzeBranch /
+  /// PredicateInstruction format) from an already-predicated \p MI.
+  /// Returns false if \p MI is unpredicated or unsupported.
+  virtual bool extractInstrPredicate(const MachineInstr &MI,
+                                     SmallVectorImpl<MachineOperand> &Pred) const {
+    return false;
+  }
+
+  /// Return true if \p Pred1 and \p Pred2 are guaranteed mutually exclusive at
+  /// \p BeforeIt in \p MBB (i.e., Pred1 && Pred2 == false).
+  virtual bool arePredicatesMutuallyExclusive(
+      ArrayRef<MachineOperand> Pred1, ArrayRef<MachineOperand> Pred2,
+      const MachineBasicBlock &MBB,
+      MachineBasicBlock::const_iterator BeforeIt) const {
+    return false;
+  }
+
+  /// Return true if predicated \p MI can legally and profitably have its guard
+  /// predicate relaxed from \p CurPred to \p NewPred (empty \p NewPred denotes
+  /// unpredicated execution).
+  virtual bool canPromotePredicatedInstr(
+      const MachineInstr &MI, ArrayRef<MachineOperand> CurPred,
+      ArrayRef<MachineOperand> NewPred) const {
+    return false;
+  }
+
+  /// Rewrite \p MI in place to use \p NewPred (empty == unpredicated).
+  /// Must only be called after canPromotePredicatedInstr() returned true.
+  virtual bool promotePredicatedInstr(MachineInstr &MI,
+                                      ArrayRef<MachineOperand> NewPred) const {
+    return false;
+  }
+
+  /// For 1-cold-exit diamond IfConversion: return true if \p ArmCond &&
+  /// \p ExitCond can be materialized as a single valid branch condition at the
+  /// end of \p HeadMBB after \p ArmMBB is predicated and merged.
+  virtual bool canCombineExitCondition(
+      const MachineBasicBlock &HeadMBB, const MachineBasicBlock &ArmMBB,
+      ArrayRef<MachineOperand> ArmCond, ArrayRef<MachineOperand> ExitCond,
+      const LivePhysRegs &LiveAtHeadEnd) const {
+    return false;
+  }
+
+  /// Materialize \p CombinedExitCond into \p HeadMBB (after the exit arm has
+  /// been predicated and merged) so the exit branch triggers iff
+  /// \p ArmCond && \p ExitCond.
+  virtual bool materializeCombinedExitCondition(
+      MachineBasicBlock &HeadMBB, ArrayRef<MachineOperand> ArmCond,
+      ArrayRef<MachineOperand> ExitCond,
+      SmallVectorImpl<MachineOperand> &CombinedExitCond,
+      const DebugLoc &DL) const {
+    return false;
+  }
+
+  /// Target approval for SuperblockHoist moving \p MI from \p SrcMBB above
+  /// \p DstMBB's conditional side-exit branch. Default returns false.
+  virtual bool isSafeToHoistAcrossBranch(
+      const MachineInstr &MI, const MachineBasicBlock &SrcMBB,
+      const MachineBasicBlock &DstMBB, bool WillPredicate,
+      ArrayRef<MachineOperand> Cond) const {
+    return false;
+  }
+
+  /// Return the insertion point in \p DstMBB for a hoisted instruction.
+  virtual MachineBasicBlock::iterator getSuperblockHoistInsertPoint(
+      MachineBasicBlock &DstMBB, const MachineInstr &MI, bool WillPredicate,
+      ArrayRef<MachineOperand> Cond) const {
+    return DstMBB.getFirstTerminator();
   }
 
 private:

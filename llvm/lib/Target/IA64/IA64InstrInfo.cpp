@@ -16,6 +16,7 @@
 #include "IA64Subtarget.h"
 #include "MCTargetDesc/IA64BaseInfo.h"
 #include "llvm/CodeGen/LiveIntervals.h"
+#include "llvm/CodeGen/LivePhysRegs.h"
 #include "llvm/CodeGen/MachineBranchProbabilityInfo.h"
 #include "llvm/CodeGen/MachineCombinerPattern.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
@@ -27,6 +28,7 @@
 #include "llvm/CodeGen/PseudoSourceValue.h"
 #include "llvm/IR/Function.h"
 #include "llvm/MC/MCInst.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MathExtras.h"
 #include <cstdlib>
@@ -38,6 +40,26 @@
 #include "IA64GenInstrInfo.inc"
 
 using namespace llvm;
+
+static cl::opt<bool> EnableIA64Hyperblock(
+    "ia64-enable-hyperblock", cl::init(true), cl::Hidden,
+    cl::desc("Enable IA-64 generic post-RA hyperblock formation"));
+
+static cl::opt<bool> EnableIA64HyperblockTailDup(
+    "ia64-enable-hyperblock-tail-dup", cl::init(true), cl::Hidden,
+    cl::desc("Enable IA-64 hyperblock side-entrance tail duplication"));
+
+static cl::opt<bool> EnableIA64ColdExitDiamond(
+    "ia64-enable-cold-exit-diamond", cl::init(true), cl::Hidden,
+    cl::desc("Enable IA-64 1-cold-exit diamond IfConversion"));
+
+static cl::opt<bool> EnableIA64PredPromotion(
+    "ia64-enable-pred-promotion", cl::init(true), cl::Hidden,
+    cl::desc("Enable IA-64 post-IfConversion predicate promotion"));
+
+static cl::opt<bool> EnableIA64SuperblockHoist(
+    "ia64-enable-superblock-hoist", cl::init(true), cl::Hidden,
+    cl::desc("Enable IA-64 post-RA superblock hoisting"));
 
 IA64InstrInfo::IA64InstrInfo(const IA64Subtarget &STI)
     : IA64GenInstrInfo(STI, RI, IA64::ADJCALLSTACKDOWN, IA64::ADJCALLSTACKUP,
@@ -3158,4 +3180,494 @@ bool IA64InstrInfo::isSchedulingBoundary(const MachineInstr &MI,
   if (MI.getOpcode() == IA64::STOP || MI.getOpcode() == IA64::ALLOC)
     return true;
   return TargetInstrInfo::isSchedulingBoundary(MI, MBB, MF);
+}
+
+static bool isIA64LoadGuaranteedDereferenceable(const IA64InstrInfo &TII,
+                                                const MachineInstr &MI,
+                                                bool AllowGeneralDerefMMO) {
+  if (MI.hasOrderedMemoryRef() || TII.isPostIncrement(MI))
+    return false;
+  int FI = 0;
+  if (TII.isLoadFromStackSlot(MI, FI))
+    return true;
+  if (MI.memoperands_empty())
+    return false;
+  for (const MachineMemOperand *MMO : MI.memoperands()) {
+    if (MMO->isVolatile() || MMO->isAtomic())
+      return false;
+    const PseudoSourceValue *PSV = MMO->getPseudoValue();
+    if (PSV && (PSV->isGOT() || PSV->isConstantPool() ||
+                PSV->kind() == PseudoSourceValue::FixedStack))
+      continue;
+    if (AllowGeneralDerefMMO && MMO->isDereferenceable())
+      continue;
+    return false;
+  }
+  return true;
+}
+
+TargetInstrInfo::HyperblockConfig
+IA64InstrInfo::getHyperblockConfig(const MachineFunction &MF) const {
+  HyperblockConfig Cfg;
+  if (!EnableIA64Hyperblock ||
+      MF.getTarget().getOptLevel() == CodeGenOptLevel::None ||
+      MF.hasEHFunclets())
+    return Cfg;
+
+  bool OptSize = MF.getFunction().hasOptSize();
+  bool MinSize = MF.getFunction().hasMinSize();
+  bool IsPoulson = Subtarget.isPoulson();
+  bool IsMerced = Subtarget.isItanium1();
+
+  Cfg.Enabled = true;
+  Cfg.EnableTailDup = EnableIA64HyperblockTailDup && !OptSize;
+  Cfg.EnableSingleColdExitDiamond = EnableIA64ColdExitDiamond && !MinSize;
+  Cfg.EnablePredPromotion = EnableIA64PredPromotion;
+  Cfg.ArchWidthScale = IsPoulson ? 2.2f : (IsMerced ? 1.0f : 1.5f);
+  Cfg.MaxTailDupSize = IsPoulson ? 10U : 8U;
+  Cfg.MaxCodeGrowthPct = 15U;
+  Cfg.MaxExitsPerHyperblock = 6U;
+  Cfg.MaxHyperblockInsts = IsPoulson ? 32U : 24U;
+  Cfg.ColdExitNumerator = 5U;
+  Cfg.NodeSplitFSVRatio = 3.0f;
+  return Cfg;
+}
+
+TargetInstrInfo::SuperblockHoistConfig
+IA64InstrInfo::getSuperblockHoistConfig(const MachineFunction &MF) const {
+  SuperblockHoistConfig Cfg;
+  if (!EnableIA64SuperblockHoist ||
+      MF.getTarget().getOptLevel() == CodeGenOptLevel::None ||
+      MF.hasEHFunclets())
+    return Cfg;
+
+  Cfg.Enabled = true;
+  Cfg.AllowPredicatedHoist = true;
+  Cfg.AllowRegScavenging = false;
+  Cfg.RequirePacketHeadroom = false;
+  Cfg.MinFallthroughProbPct = 65U;
+  Cfg.MaxTraceLength = 4U;
+  Cfg.MaxHoistsPerEdge = Subtarget.isPoulson() ? 6U : 4U;
+  return Cfg;
+}
+
+unsigned IA64InstrInfo::estimateBlockResourceCycles(
+    const MachineBasicBlock &MBB,
+    ArrayRef<const MachineInstr *> ExtraInsts) const {
+  unsigned TotalSlots = 0;
+  unsigned NumM = 0;
+  unsigned NumMem = 0;
+  unsigned NumI = 0;
+  unsigned NumA = 0;
+  unsigned NumF = 0;
+  unsigned NumB = 0;
+  unsigned NumX = 0;
+
+  auto AccountMI = [&](const MachineInstr &MI) {
+    if (MI.isDebugInstr() || MI.isMetaInstruction() || MI.isPosition() ||
+        MI.getOpcode() == IA64::STOP)
+      return;
+    if (MI.isBundle()) {
+      TotalSlots += MI.getBundleSize();
+      return;
+    }
+    uint64_t Flags = MI.getDesc().TSFlags;
+    if (IA64::isMLX(Flags)) {
+      TotalSlots += 2;
+      ++NumX;
+      return;
+    }
+    ++TotalSlots;
+    switch (IA64::getUnitKind(Flags)) {
+    case IA64::UnitM:
+      ++NumM;
+      if (MI.mayLoad() || MI.mayStore())
+        ++NumMem;
+      break;
+    case IA64::UnitI:
+      ++NumI;
+      break;
+    case IA64::UnitA:
+      ++NumA;
+      break;
+    case IA64::UnitF:
+      ++NumF;
+      break;
+    case IA64::UnitB:
+      ++NumB;
+      break;
+    case IA64::UnitL:
+    case IA64::UnitX:
+      ++NumX;
+      break;
+    case IA64::UnitNone:
+      ++NumA;
+      break;
+    }
+  };
+
+  for (const MachineInstr &MI : MBB)
+    AccountMI(MI);
+  for (const MachineInstr *MI : ExtraInsts) {
+    if (MI)
+      AccountMI(*MI);
+  }
+
+  if (TotalSlots == 0)
+    return 0;
+
+  bool IsPoulson = Subtarget.isPoulson();
+  bool IsMerced = Subtarget.isItanium1();
+  unsigned IssueWidth = IsPoulson ? 12U : 6U;
+  unsigned MaxM = IsMerced ? 2U : 4U;
+  unsigned MaxMem = IsMerced ? 2U : 4U;
+  unsigned MaxI = IsPoulson ? 4U : 2U;
+  unsigned MaxMIA = IsPoulson ? 8U : (IsMerced ? 4U : 6U);
+  unsigned MaxF = 2U;
+  unsigned MaxB = 3U;
+
+  auto CeilDiv = [](unsigned Num, unsigned Den) {
+    return (Num + Den - 1U) / Den;
+  };
+
+  unsigned Cyc = CeilDiv(TotalSlots, IssueWidth);
+  Cyc = std::max(Cyc, CeilDiv(NumM, MaxM));
+  Cyc = std::max(Cyc, CeilDiv(NumMem, MaxMem));
+  Cyc = std::max(Cyc, CeilDiv(NumI, MaxI));
+  Cyc = std::max(Cyc, CeilDiv(NumM + NumI + NumA + NumX, MaxMIA));
+  Cyc = std::max(Cyc, CeilDiv(NumF, MaxF));
+  Cyc = std::max(Cyc, CeilDiv(NumB, MaxB));
+  return Cyc;
+}
+
+bool IA64InstrInfo::hasAvailablePredicateReg(const MachineBasicBlock & /*MBB*/,
+                                             const LivePhysRegs &LiveAtEnd,
+                                             unsigned NeededPreds) const {
+  unsigned FreeCount = 0;
+  for (unsigned P = IA64::P6; P <= IA64::P15; ++P) {
+    if (!LiveAtEnd.contains(MCRegister(P)))
+      ++FreeCount;
+  }
+  return FreeCount >= NeededPreds;
+}
+
+bool IA64InstrInfo::extractInstrPredicate(
+    const MachineInstr &MI, SmallVectorImpl<MachineOperand> &Pred) const {
+  if (!isPredicated(MI))
+    return false;
+  Register PredReg;
+  unsigned Opc = MI.getOpcode();
+  if (Opc == IA64::PSEUDO_BR_COND || Opc == IA64::PSEUDO_RET_COND) {
+    if (MI.getNumOperands() < 1 || !MI.getOperand(0).isReg())
+      return false;
+    PredReg = MI.getOperand(0).getReg();
+  } else {
+    int PIdx = MI.findFirstPredOperandIdx();
+    if (PIdx == -1 || !MI.getOperand(PIdx).isReg())
+      return false;
+    PredReg = MI.getOperand(PIdx).getReg();
+  }
+  if (!PredReg.isPhysical() || PredReg == IA64::P0 ||
+      !IA64::PRRegClass.contains(PredReg))
+    return false;
+  Pred.clear();
+  Pred.push_back(MachineOperand::CreateReg(PredReg, /*isDef=*/false));
+  Pred.push_back(MachineOperand::CreateReg(IA64::P0, /*isDef=*/false));
+  return true;
+}
+
+bool IA64InstrInfo::arePredicatesMutuallyExclusive(
+    ArrayRef<MachineOperand> Pred1, ArrayRef<MachineOperand> Pred2,
+    const MachineBasicBlock &MBB,
+    MachineBasicBlock::const_iterator BeforeIt) const {
+  if (Pred1.size() != 2 || Pred2.size() != 2 || !Pred1[0].isReg() ||
+      !Pred2[0].isReg())
+    return false;
+  Register R1 = Pred1[0].getReg();
+  Register R2 = Pred2[0].getReg();
+  if (!R1.isPhysical() || !R2.isPhysical() || R1 == IA64::P0 ||
+      R2 == IA64::P0 || R1 == R2)
+    return false;
+  MCRegister P1 = R1.asMCReg();
+  MCRegister P2 = R2.asMCReg();
+  if (!IA64::PRRegClass.contains(P1) || !IA64::PRRegClass.contains(P2))
+    return false;
+
+  auto It = BeforeIt;
+  while (It != MBB.begin()) {
+    --It;
+    if (It->isDebugInstr() || It->isMetaInstruction() || It->isPosition())
+      continue;
+    bool IsDualCmp =
+        isDualComplementCompare(*It) ||
+        (IA64::isUncondPredWriter(It->getDesc().TSFlags) &&
+         It->getDesc().getNumDefs() >= 2 && It->getNumOperands() >= 2 &&
+         It->getOperand(0).isReg() && It->getOperand(0).isDef() &&
+         It->getOperand(1).isReg() && It->getOperand(1).isDef());
+    if (IsDualCmp) {
+      Register D0 = It->getOperand(0).getReg();
+      Register D1 = It->getOperand(1).getReg();
+      if ((D0 == P1 && D1 == P2) || (D0 == P2 && D1 == P1))
+        return true;
+    }
+    if (instrClobbersPredReg(*It, P1, &RI) ||
+        instrClobbersPredReg(*It, P2, &RI))
+      return false;
+  }
+  return false;
+}
+
+bool IA64InstrInfo::canPromotePredicatedInstr(
+    const MachineInstr &MI, ArrayRef<MachineOperand> /*CurPred*/,
+    ArrayRef<MachineOperand> NewPred) const {
+  if (!isPredicated(MI))
+    return false;
+  if (MI.isPseudo() || MI.isBundle() || MI.isInlineAsm() ||
+      MI.isMetaInstruction() || MI.isDebugInstr() || MI.isBranch() ||
+      MI.isCall() || MI.isReturn() || MI.isTerminator() || MI.isCompare() ||
+      MI.mayStore() || MI.getDesc().isTrap() || MI.hasUnmodeledSideEffects() ||
+      MI.hasOrderedMemoryRef() || MI.getFlag(MachineInstr::FrameSetup) ||
+      MI.getFlag(MachineInstr::FrameDestroy) || isPostIncrement(MI))
+    return false;
+
+  unsigned Opc = MI.getOpcode();
+  if (isNopOpcode(Opc) || Opc == IA64::STOP || Opc == IA64::ALLOC ||
+      Opc == IA64::MOV_TO_PR || Opc == IA64::MOV_TO_PR_ROT ||
+      Opc == IA64::MOV_FROM_PR || Opc == IA64::MOV_TO_AR_M ||
+      Opc == IA64::MOV_TO_AR_I || Opc == IA64::MOV_FROM_AR_M ||
+      Opc == IA64::MOV_FROM_AR_I || isModSchedBranchOpcode(Opc))
+    return false;
+
+  uint64_t Flags = MI.getDesc().TSFlags;
+  if (!IA64::isPredicated(Flags) || IA64::isUncondPredWriter(Flags) ||
+      IA64::isPlaceFirst(Flags) || IA64::isPlaceLast(Flags) ||
+      IA64::isPlaceSlot2(Flags) || IA64::isCheckLoad(Flags))
+    return false;
+
+  if (MI.mayRaiseFPException())
+    return false;
+
+  if (MI.mayLoad() &&
+      !isIA64LoadGuaranteedDereferenceable(*this, MI,
+                                           /*AllowGeneralDerefMMO=*/false))
+    return false;
+
+  // Only allow promoting instructions whose physical defs are non-reserved
+  // GR/FR data registers (never PR, AR, BR, CR, SP, FP, TP, or GP).
+  const MachineFunction *MF = MI.getMF();
+  if (!MF)
+    return false;
+  const MachineRegisterInfo &MRI = MF->getRegInfo();
+  for (const MachineOperand &MO : MI.operands()) {
+    if (MO.isReg() && MO.isDef() && MO.getReg().isPhysical()) {
+      Register R = MO.getReg();
+      if (RI.isConstantPhysReg(R))
+        continue;
+      if (MRI.isReserved(R) ||
+          (!IA64::GRRegClass.contains(R) && !IA64::FRRegClass.contains(R)))
+        return false;
+    }
+  }
+
+  if (!NewPred.empty()) {
+    if (NewPred.size() != 2 || !NewPred[0].isReg() ||
+        !NewPred[0].getReg().isPhysical() ||
+        !IA64::PRRegClass.contains(NewPred[0].getReg()))
+      return false;
+  }
+
+  int PIdx = MI.findFirstPredOperandIdx();
+  return PIdx != -1 && MI.getOperand(PIdx).isReg();
+}
+
+bool IA64InstrInfo::promotePredicatedInstr(
+    MachineInstr &MI, ArrayRef<MachineOperand> NewPred) const {
+  if (!canPromotePredicatedInstr(MI, {}, NewPred))
+    return false;
+  int PIdx = MI.findFirstPredOperandIdx();
+  if (PIdx == -1)
+    return false;
+
+  MCRegister NewPReg =
+      NewPred.empty() ? IA64::P0 : NewPred[0].getReg().asMCReg();
+  MachineOperand &QPOp = MI.getOperand(PIdx);
+  Register OldPReg = QPOp.getReg();
+  QPOp.setReg(NewPReg);
+  QPOp.setIsKill(false);
+  QPOp.setIsUndef(false);
+
+  // Collect explicit defs so we can strip any implicit-use tie added solely
+  // for predicated redef tracking when promoting to unconditional (P0).
+  SmallVector<MCRegister, 4> ExplicitDefs;
+  if (NewPReg == IA64::P0) {
+    for (unsigned I = 0, E = MI.getNumExplicitOperands(); I < E; ++I) {
+      const MachineOperand &MO = MI.getOperand(I);
+      if (MO.isReg() && MO.isDef() && MO.getReg().isPhysical())
+        ExplicitDefs.push_back(MO.getReg().asMCReg());
+    }
+  }
+
+  for (unsigned I = MI.getNumOperands(); I > MI.getNumExplicitOperands(); --I) {
+    const MachineOperand &MO = MI.getOperand(I - 1);
+    if (!MO.isReg() || !MO.isImplicit() || !MO.isUse())
+      continue;
+    Register R = MO.getReg();
+    if (OldPReg != NewPReg && R == OldPReg) {
+      MI.removeOperand(I - 1);
+      continue;
+    }
+    if (NewPReg == IA64::P0 && R.isPhysical()) {
+      bool MatchesExplicitDef = false;
+      for (MCRegister D : ExplicitDefs) {
+        if (RI.regsOverlap(R, D)) {
+          MatchesExplicitDef = true;
+          break;
+        }
+      }
+      if (MatchesExplicitDef)
+        MI.removeOperand(I - 1);
+    }
+  }
+  return true;
+}
+
+bool IA64InstrInfo::canCombineExitCondition(
+    const MachineBasicBlock & /*HeadMBB*/, const MachineBasicBlock &ArmMBB,
+    ArrayRef<MachineOperand> ArmCond, ArrayRef<MachineOperand> ExitCond,
+    const LivePhysRegs & /*LiveAtHeadEnd*/) const {
+  if (ArmCond.size() != 2 || ExitCond.size() != 2 || !ArmCond[0].isReg() ||
+      !ExitCond[0].isReg())
+    return false;
+  Register ArmR = ArmCond[0].getReg();
+  Register ExitR = ExitCond[0].getReg();
+  if (!ArmR.isPhysical() || !ExitR.isPhysical() || ArmR == IA64::P0 ||
+      ExitR == IA64::P0)
+    return false;
+  MCRegister ArmP = ArmR.asMCReg();
+  MCRegister ExitP = ExitR.asMCReg();
+  if (!IA64::PRRegClass.contains(ArmP) || !IA64::PRRegClass.contains(ExitP))
+    return false;
+
+  // Verify ExitP is defined inside ArmMBB by an unpredicated dual-complement
+  // compare upgradable to `.unc` via PredicateInstruction, with no subsequent
+  // clobber of ExitP and no clobber of ArmP before the compare. If the compare
+  // itself writes ArmP (e.g. `(p6) cmp.*.unc p6, p7 = ...`), it must be the
+  // last non-meta instruction before the terminator so no later instruction
+  // in ArmMBB is predicated on the overwritten ArmP.
+  MachineBasicBlock::const_iterator TermIt = ArmMBB.getFirstTerminator();
+  bool FoundDef = false;
+  bool SawInstrAfterDef = false;
+  for (auto It = TermIt; It != ArmMBB.begin();) {
+    --It;
+    if (It->isDebugInstr() || It->isMetaInstruction() || It->isPosition())
+      continue;
+    if (!FoundDef) {
+      if (getUncCompareOpcode(It->getOpcode()) != 0 && isPredicable(*It) &&
+          It->getNumOperands() >= 2 && It->getOperand(0).isReg() &&
+          It->getOperand(1).isReg()) {
+        const MachineOperand &Op0 = It->getOperand(0);
+        const MachineOperand &Op1 = It->getOperand(1);
+        if ((Op0.getReg() == ExitP && !Op0.isDead()) ||
+            (Op1.getReg() == ExitP && !Op1.isDead())) {
+          if (SawInstrAfterDef && instrClobbersPredReg(*It, ArmP, &RI))
+            return false;
+          FoundDef = true;
+          continue;
+        }
+      }
+      if (instrClobbersPredReg(*It, ExitP, &RI) ||
+          instrClobbersPredReg(*It, ArmP, &RI))
+        return false;
+      SawInstrAfterDef = true;
+      continue;
+    }
+    if (instrClobbersPredReg(*It, ArmP, &RI))
+      return false;
+  }
+  return FoundDef;
+}
+
+bool IA64InstrInfo::materializeCombinedExitCondition(
+    MachineBasicBlock & /*HeadMBB*/, ArrayRef<MachineOperand> /*ArmCond*/,
+    ArrayRef<MachineOperand> ExitCond,
+    SmallVectorImpl<MachineOperand> &CombinedExitCond,
+    const DebugLoc & /*DL*/) const {
+  if (ExitCond.size() != 2 || !ExitCond[0].isReg() ||
+      !ExitCond[0].getReg().isPhysical() || ExitCond[0].getReg() == IA64::P0)
+    return false;
+  // PredicateBlock upgraded ArmMBB's defining compare to `(ArmP) cmp.*.unc`,
+  // which already computes ExitP = (ArmP && ExitCond) in zero extra ops.
+  CombinedExitCond.clear();
+  CombinedExitCond.push_back(
+      MachineOperand::CreateReg(ExitCond[0].getReg(), /*isDef=*/false));
+  CombinedExitCond.push_back(
+      MachineOperand::CreateReg(IA64::P0, /*isDef=*/false));
+  return true;
+}
+
+bool IA64InstrInfo::isSafeToHoistAcrossBranch(
+    const MachineInstr &MI, const MachineBasicBlock & /*SrcMBB*/,
+    const MachineBasicBlock & /*DstMBB*/, bool WillPredicate,
+    ArrayRef<MachineOperand> Cond) const {
+  // Never hoist across counted-loop (`br.cloop`) branches encoded as a single
+  // immediate opcode condition.
+  if (Cond.size() == 1 && Cond[0].isImm())
+    return false;
+
+  if (MI.isPseudo() || MI.isBundle() || MI.isInlineAsm() ||
+      MI.isMetaInstruction() || MI.isDebugInstr() || MI.isTerminator() ||
+      MI.isBranch() || MI.isCall() || MI.isReturn() || MI.mayStore() ||
+      MI.getDesc().isTrap() || MI.hasUnmodeledSideEffects() ||
+      MI.hasOrderedMemoryRef() || MI.getFlag(MachineInstr::FrameSetup) ||
+      MI.getFlag(MachineInstr::FrameDestroy) || isPostIncrement(MI))
+    return false;
+
+  unsigned Opc = MI.getOpcode();
+  if (isNopOpcode(Opc) || Opc == IA64::STOP || Opc == IA64::ALLOC ||
+      Opc == IA64::MOV_TO_PR || Opc == IA64::MOV_TO_PR_ROT ||
+      Opc == IA64::MOV_FROM_PR || Opc == IA64::MOV_TO_AR_M ||
+      Opc == IA64::MOV_TO_AR_I || Opc == IA64::MOV_FROM_AR_M ||
+      Opc == IA64::MOV_FROM_AR_I || isModSchedBranchOpcode(Opc))
+    return false;
+
+  // Only allow hoisting instructions whose physical defs are non-reserved
+  // GR/FR/PR registers (never SP, FP, TP, GP, AR, BR, or system registers).
+  const MachineFunction *MF = MI.getMF();
+  if (!MF)
+    return false;
+  const MachineRegisterInfo &MRI = MF->getRegInfo();
+  for (const MachineOperand &MO : MI.operands()) {
+    if (MO.isReg() && MO.isDef() && MO.getReg().isPhysical()) {
+      Register R = MO.getReg();
+      if (RI.isConstantPhysReg(R))
+        continue;
+      if (MRI.isReserved(R) ||
+          (!IA64::GRRegClass.contains(R) && !IA64::FRRegClass.contains(R) &&
+           !IA64::PRRegClass.contains(R)))
+        return false;
+    }
+  }
+
+  uint64_t Flags = MI.getDesc().TSFlags;
+  if (IA64::isPlaceFirst(Flags) || IA64::isPlaceLast(Flags) ||
+      IA64::isPlaceSlot2(Flags) || IA64::isCheckLoad(Flags) ||
+      IA64::isUncondPredWriter(Flags))
+    return false;
+
+  if (MI.mayRaiseFPException())
+    return false;
+
+  // Avoid hoisting compares in predicated mode (would upgrade to .unc).
+  if (WillPredicate && (MI.isCompare() || !isPredicable(MI) || isPredicated(MI)))
+    return false;
+
+  // Allow loads only when guaranteed non-faulting (fixed-stack/GOT/
+  // constant-pool or explicit dereferenceable MMO). Speculative pointer loads
+  // require hardware `ld.s`/`chk.s`.
+  if (MI.mayLoad() &&
+      !isIA64LoadGuaranteedDereferenceable(*this, MI,
+                                           /*AllowGeneralDerefMMO=*/true))
+    return false;
+
+  return true;
 }

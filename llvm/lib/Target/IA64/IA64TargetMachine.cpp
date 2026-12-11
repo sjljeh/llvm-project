@@ -165,11 +165,15 @@ public:
   void addPreSched2() override {
     addPass(createIA64ExpandPreSchedPseudoPass());
     if (getOptLevel() != CodeGenOptLevel::None && isIA64IfCvtEnabled()) {
+      addPass(&HyperblockTailDupLegacyID);
       addPass(createIA64PrepareIfCvtPass());
       addPass(&IfConverterID);
+      addPass(&PredicatedPromotionLegacyID);
     }
-    if (getOptLevel() != CodeGenOptLevel::None)
+    if (getOptLevel() != CodeGenOptLevel::None) {
+      addPass(&SuperblockHoistLegacyID);
       addPass(createIA64LoadPairOptPass());
+    }
   }
 
   void addPreEmitPass() override {

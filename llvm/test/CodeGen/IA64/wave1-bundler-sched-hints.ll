@@ -100,12 +100,12 @@ exit:
   ret i64 %r
 }
 
-; 4. Mutex co-issue select expansion: dual-complement compare feeds two
-;    mutually-exclusive predicated moves without an intervening stop bit.
+; 4. Select expansion with predicate promotion: dual-complement compare feeds
+;    one promoted unconditional default move (co-issued with compare) and one
+;    predicated override move.
 ; CHECK-LABEL: mutex_select_coissue:
 ; CHECK: cmp.lt {{p[0-9]+}}, {{p[0-9]+}} =
-; CHECK: ({{p[0-9]+}}) {{(adds r8 = 0,|mov r8 =)}} r{{[0-9]+}}
-; CHECK-NOT: ;;
+; CHECK: {{(adds r8 = 0,|mov r8 =)}} r{{[0-9]+}}
 ; CHECK: ({{p[0-9]+}}) {{(adds r8 = 0,|mov r8 =)}} r{{[0-9]+}}
 ; CHECK: br.ret.sptk.many b0
 define i64 @mutex_select_coissue(i64 %a, i64 %b, i64 %x, i64 %y) {
