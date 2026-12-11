@@ -769,6 +769,84 @@ bool IA64InstrInfo::isDualComplementCompare(const MachineInstr &MI) {
   return Op0.isReg() && Op0.isDef() && Op1.isReg() && Op1.isDef();
 }
 
+static bool isOrAndcmCompareOpcode(unsigned Opc) {
+  switch (Opc) {
+  case IA64::CMP_EQ_OR_ANDCM:
+  case IA64::CMP_NE_OR_ANDCM:
+  case IA64::CMP_EQ_OR_ANDCM_IMM:
+  case IA64::CMP_NE_OR_ANDCM_IMM:
+  case IA64::CMP_GT_OR_ANDCM_Z:
+  case IA64::CMP_LE_OR_ANDCM_Z:
+  case IA64::CMP_GE_OR_ANDCM_Z:
+  case IA64::CMP_LT_OR_ANDCM_Z:
+  case IA64::CMP4_EQ_OR_ANDCM:
+  case IA64::CMP4_NE_OR_ANDCM:
+  case IA64::CMP4_EQ_OR_ANDCM_IMM:
+  case IA64::CMP4_NE_OR_ANDCM_IMM:
+  case IA64::CMP4_GT_OR_ANDCM_Z:
+  case IA64::CMP4_LE_OR_ANDCM_Z:
+  case IA64::CMP4_GE_OR_ANDCM_Z:
+  case IA64::CMP4_LT_OR_ANDCM_Z:
+  case IA64::TBIT_Z_OR_ANDCM:
+  case IA64::TBIT_NZ_OR_ANDCM:
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool IA64InstrInfo::isPairedOrAndcmCompare(const MachineInstr &MI,
+                                           const TargetRegisterInfo *TRI) {
+  if (!isOrAndcmCompareOpcode(MI.getOpcode()))
+    return false;
+  if (MI.getDesc().getNumDefs() < 2 || MI.getNumOperands() < 2)
+    return false;
+  int PIdx = MI.findFirstPredOperandIdx();
+  if (PIdx == -1 || !MI.getOperand(PIdx).isReg() ||
+      MI.getOperand(PIdx).getReg() != IA64::P0)
+    return false;
+  const MachineOperand &Op0 = MI.getOperand(0);
+  const MachineOperand &Op1 = MI.getOperand(1);
+  if (!Op0.isReg() || !Op0.isDef() || !Op1.isReg() || !Op1.isDef() ||
+      !Op0.getReg().isPhysical() || !Op1.getReg().isPhysical())
+    return false;
+  MCRegister P1 = Op0.getReg().asMCReg();
+  MCRegister P2 = Op1.getReg().asMCReg();
+  if (P1 < IA64::P1 || P1 > IA64::P63 || P2 < IA64::P1 || P2 > IA64::P63 ||
+      P1 == P2)
+    return false;
+  const MachineBasicBlock *MBB = MI.getParent();
+  if (!MBB)
+    return false;
+  auto It = MI.getIterator();
+  while (It != MBB->begin()) {
+    --It;
+    if (It->isDebugInstr() || It->isMetaInstruction())
+      continue;
+    bool Clob1 = instrClobbersPredReg(*It, P1, TRI);
+    bool Clob2 = instrClobbersPredReg(*It, P2, TRI);
+    if (!Clob1 && !Clob2)
+      continue;
+    if (!Clob1 || !Clob2)
+      return false;
+    if (isDualComplementCompare(*It)) {
+      Register R0 = It->getOperand(0).getReg();
+      Register R1 = It->getOperand(1).getReg();
+      return (R0 == P1 && R1 == P2) || (R0 == P2 && R1 == P1);
+    }
+    if (isOrAndcmCompareOpcode(It->getOpcode())) {
+      int PrevPIdx = It->findFirstPredOperandIdx();
+      if (PrevPIdx == -1 || !It->getOperand(PrevPIdx).isReg() ||
+          It->getOperand(PrevPIdx).getReg() != IA64::P0)
+        return false;
+      if (It->getOperand(0).getReg() == P1 && It->getOperand(1).getReg() == P2)
+        continue;
+    }
+    return false;
+  }
+  return false;
+}
+
 unsigned IA64InstrInfo::getUncCompareOpcode(unsigned Opc) {
   switch (Opc) {
   case IA64::CMP_EQ:          return IA64::CMP_EQ_UNC;
@@ -1118,7 +1196,7 @@ bool IA64InstrInfo::analyzeBranch(MachineBasicBlock &MBB,
         if (!instrClobbersPredReg(*It, PReg, &RI))
           continue;
         FoundClobberInMBB = true;
-        if (isDualComplementCompare(*It)) {
+        if (isDualComplementCompare(*It) || isPairedOrAndcmCompare(*It, &RI)) {
           const MachineOperand &Op0 = It->getOperand(0);
           const MachineOperand &Op1 = It->getOperand(1);
           const MachineOperand *MainOp = nullptr;
@@ -1155,7 +1233,8 @@ bool IA64InstrInfo::analyzeBranch(MachineBasicBlock &MBB,
               continue;
             if (!instrClobbersPredReg(*PIt, PReg, &RI))
               continue;
-            if (isDualComplementCompare(*PIt)) {
+            if (isDualComplementCompare(*PIt) ||
+                isPairedOrAndcmCompare(*PIt, &RI)) {
               const MachineOperand &Op0 = PIt->getOperand(0);
               const MachineOperand &Op1 = PIt->getOperand(1);
               const MachineOperand *MainOp = nullptr;
@@ -3427,6 +3506,8 @@ unsigned IA64InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
     case IA64::PSEUDO_CHK_S_FP:
     case IA64::PSEUDO_CHK_S_CHAIN2_INT:
     case IA64::PSEUDO_CHK_S_CHAIN2_FP:
+    case IA64::PSEUDO_CHK_S_GROUP_INT:
+    case IA64::PSEUDO_CHK_S_GROUP_FP:
       return 16;
     case IA64::CATCHRET:
       return 32;

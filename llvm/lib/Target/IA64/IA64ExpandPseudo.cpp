@@ -353,6 +353,58 @@ static void expandMulLoHi64(MachineBasicBlock &MBB, MachineInstr &MI,
       .setMIFlags(MIFlags);
 }
 
+/// Before expanding `PSEUDO_PRED_NOT pOut = pIn` into 2-cycle `cmp.eq.unc ;;
+/// cmp.ne.and`, check whether the reaching unpredicated dual-complement compare
+/// in \p MBB defines `pIn` alongside an unused `p0` complement slot and `pOut`
+/// is untouched across the intervening interval; if so, write `pOut` directly
+/// into that free complement slot (0 extra ops, 0 extra cycles).
+static bool tryFoldPredNotIntoCompare(MachineBasicBlock &MBB, MachineInstr &MI,
+                                      const TargetRegisterInfo *TRI) {
+  const MachineOperand &DstOp = MI.getOperand(0);
+  const MachineOperand &SrcOp = MI.getOperand(1);
+  if (SrcOp.isUndef() || !DstOp.getReg().isPhysical() ||
+      !SrcOp.getReg().isPhysical())
+    return false;
+  MCRegister DstReg = DstOp.getReg().asMCReg();
+  MCRegister SrcReg = SrcOp.getReg().asMCReg();
+  if (DstReg == IA64::P0 || SrcReg == IA64::P0 || DstReg == SrcReg)
+    return false;
+
+  auto It = MI.getIterator();
+  while (It != MBB.begin()) {
+    --It;
+    if (It->isDebugInstr() || It->isMetaInstruction())
+      continue;
+    unsigned CurOpc = It->getOpcode();
+    if (It->isCall() || It->isBranch() || It->isReturn() ||
+        It->isTerminator() || It->isInlineAsm() ||
+        CurOpc == IA64::MOV_FROM_PR || CurOpc == IA64::PSEUDO_PR_SAVE ||
+        CurOpc == IA64::PSEUDO_GETREG)
+      return false;
+    if (It->readsRegister(DstReg, TRI) ||
+        IA64InstrInfo::instrClobbersPredReg(*It, DstReg, TRI))
+      return false;
+    if (IA64InstrInfo::instrClobbersPredReg(*It, SrcReg, TRI)) {
+      if (!IA64InstrInfo::isDualComplementCompare(*It))
+        return false;
+      MachineOperand &Op0 = It->getOperand(0);
+      MachineOperand &Op1 = It->getOperand(1);
+      MachineOperand *FreeOp = nullptr;
+      if (Op0.getReg() == SrcReg && Op1.getReg() == IA64::P0)
+        FreeOp = &Op1;
+      else if (Op1.getReg() == SrcReg && Op0.getReg() == IA64::P0)
+        FreeOp = &Op0;
+      else
+        return false;
+      FreeOp->setReg(DstReg);
+      FreeOp->setIsDead(DstOp.isDead());
+      FreeOp->setIsRenamable(DstOp.isRenamable());
+      return true;
+    }
+  }
+  return false;
+}
+
 /// Expand PSEUDO_PRED_{NOT,OR,AND,XOR} directly into IA-64 predicate-register
 /// compare operations (cmp.eq.unc / cmp.ne.and / cmp.eq.or) with zero GR
 /// round-trips.
@@ -2055,6 +2107,14 @@ static bool runIA64ExpandPreSchedPseudo(MachineFunction &MF) {
         break;
 
       case IA64::PSEUDO_PRED_NOT:
+        if (tryFoldPredNotIntoCompare(MBB, MI, TRI))
+          NeedRecomputeLiveness = true;
+        else
+          expandPredLogic(MBB, MI, TII);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+
       case IA64::PSEUDO_PRED_OR:
       case IA64::PSEUDO_PRED_AND:
       case IA64::PSEUDO_PRED_XOR:
@@ -2936,6 +2996,7 @@ static bool runIA64ExpandPseudo(MachineFunction &MF,
       computeCallsNeedingGPRestore(MF, STI, TII, TRI, IA64MFI);
 
   for (MachineBasicBlock &MBB : MF) {
+    bool NeedRecomputeLiveness = false;
     for (auto I = MBB.begin(), E = MBB.end(); I != E;) {
       MachineInstr &MI = *I++;
       DebugLoc DL = MI.getDebugLoc();
@@ -2981,6 +3042,14 @@ static bool runIA64ExpandPseudo(MachineFunction &MF,
         break;
 
       case IA64::PSEUDO_PRED_NOT:
+        if (tryFoldPredNotIntoCompare(MBB, MI, TRI))
+          NeedRecomputeLiveness = true;
+        else
+          expandPredLogic(MBB, MI, TII);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+
       case IA64::PSEUDO_PRED_OR:
       case IA64::PSEUDO_PRED_AND:
       case IA64::PSEUDO_PRED_XOR:
@@ -3804,6 +3873,8 @@ static bool runIA64ExpandPseudo(MachineFunction &MF,
         break;
       }
     }
+    if (NeedRecomputeLiveness && MF.getRegInfo().tracksLiveness())
+      recomputeLivenessFlags(MBB);
   }
 
   if (shareColdDuplicateEpilogues(MF, TII, MBPI)) {

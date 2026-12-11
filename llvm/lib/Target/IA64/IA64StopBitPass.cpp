@@ -572,7 +572,9 @@ static bool sinkStandaloneGPRestoreToSucc(MachineFunction &MF,
       unsigned Opc = MI.getOpcode();
       if (Opc == IA64::PSEUDO_CHK_S_INT || Opc == IA64::PSEUDO_CHK_S_FP ||
           Opc == IA64::PSEUDO_CHK_S_CHAIN2_INT ||
-          Opc == IA64::PSEUDO_CHK_S_CHAIN2_FP || Opc == IA64::CHK_S_M ||
+          Opc == IA64::PSEUDO_CHK_S_CHAIN2_FP ||
+          Opc == IA64::PSEUDO_CHK_S_GROUP_INT ||
+          Opc == IA64::PSEUDO_CHK_S_GROUP_FP || Opc == IA64::CHK_S_M ||
           Opc == IA64::CHK_S_I || Opc == IA64::CHK_S_FP) {
         Cycle0Safe = false;
         break;

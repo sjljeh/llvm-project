@@ -108,6 +108,8 @@ public:
 
   // EPIC predication & control speculation hooks.
   static bool isDualComplementCompare(const MachineInstr &MI);
+  static bool isPairedOrAndcmCompare(const MachineInstr &MI,
+                                     const TargetRegisterInfo *TRI);
   static unsigned getUncCompareOpcode(unsigned Opc);
   static bool instrClobbersPredReg(const MachineInstr &MI, MCRegister PReg,
                                    const TargetRegisterInfo *TRI);

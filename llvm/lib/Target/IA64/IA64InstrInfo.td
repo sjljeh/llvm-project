@@ -2250,7 +2250,8 @@ let isCall = 1, hasSideEffects = 1, Uses = [R12],
 // parent-load and intermediate NaT-propagating address-op descriptors so
 // IA64RSEFrameFinalizer remapping, MachineVerifier, and PostMachineScheduler
 // automatically preserve all chained recovery operands.
-let hasSideEffects = 1, mayLoad = 1, IsPredicated = 1, SchedRW = [WriteSysMSt] in {
+let hasSideEffects = 1, mayLoad = 1, IsPredicated = 1, isNotDuplicable = 1,
+    SchedRW = [WriteSysMSt] in {
   def PSEUDO_CHK_S_INT : IA64Pseudo<(outs),
                                     (ins GR:$chk_reg, GR:$addr_reg,
                                          i64imm:$orig_opc, i64imm:$postinc_imm,
@@ -2281,6 +2282,19 @@ let hasSideEffects = 1, mayLoad = 1, IsPredicated = 1, SchedRW = [WriteSysMSt] i
                                                 i64imm:$mid_imm1,
                                                 i64imm:$mid_imm2,
                                                 qp_op:$qp)>;
+  // Merged NaT-propagating multi-load check pseudo: $group_id indexes
+  // IA64MachineFunctionInfo::ChkSGroups, whose steps reference operand indices
+  // on this instruction (live inputs as implicit uses, scratch intermediates
+  // as implicit early-clobber dead defs) so RSE remapping stays exact while
+  // AntiDepBreaker never aliases distinct replay operand slots onto each other.
+  let hasExtraDefRegAllocReq = 1, hasExtraSrcRegAllocReq = 1 in {
+    def PSEUDO_CHK_S_GROUP_INT  : IA64Pseudo<(outs),
+                                             (ins GR:$chk_reg, i64imm:$group_id,
+                                                  qp_op:$qp)>;
+    def PSEUDO_CHK_S_GROUP_FP   : IA64Pseudo<(outs),
+                                             (ins FR:$chk_reg, i64imm:$group_id,
+                                                  qp_op:$qp)>;
+  }
 }
 
 // RSE stacked-local save/restore pseudos expanded by IA64RSEFrameFinalizer
@@ -2460,10 +2474,13 @@ def : Pat<(IA64mix4_r GR:$r2, GR:$r3),
 def : Pat<(sext_inreg GR:$r3, i8),  (SXT1 GR:$r3)>;
 def : Pat<(sext_inreg GR:$r3, i16), (SXT2 GR:$r3)>;
 def : Pat<(sext_inreg GR:$r3, i32), (SXT4 GR:$r3)>;
+// A-unit `addp4 r1 = r2, r0` computes {r0[63:61], 0^29, (r2 + 0)[31:0]} with
+// NaT propagation (Intel SDM Vol. 3), which is bit-for-bit identical to
+// I-only `zxt4 r1 = r2` while executing on any M or I port.
 let AddedComplexity = 5 in {
   def : Pat<(and GR:$r3, 255),        (ZXT1 GR:$r3)>;
   def : Pat<(and GR:$r3, 65535),      (ZXT2 GR:$r3)>;
-  def : Pat<(and GR:$r3, 4294967295), (ZXT4 GR:$r3)>;
+  def : Pat<(and GR:$r3, 4294967295), (ADDP4 GR:$r3, R0)>;
 }
 def : Pat<(ctpop GR:$r3), (POPCNT GR:$r3)>;
 // cttz(x) = popcnt((x - 1) & ~x): exact for all 64-bit x including x == 0 (64).
@@ -2493,7 +2510,7 @@ let Predicates = [HasPoulson], AddedComplexity = 10 in {
   def : Pat<(sext_inreg (mul GR:$r2, GR:$r3), i32),
             (SXT4 (MPY4 GR:$r2, GR:$r3))>;
   def : Pat<(and (mul GR:$r2, GR:$r3), (i64 4294967295)),
-            (ZXT4 (MPY4 GR:$r2, GR:$r3))>;
+            (ADDP4 (MPY4 GR:$r2, GR:$r3), R0)>;
   def : Pat<(truncstorei32 (mul GR:$r2, GR:$r3), GR:$ptr),
             (ST4 GR:$ptr, (MPY4 GR:$r2, GR:$r3))>;
 }

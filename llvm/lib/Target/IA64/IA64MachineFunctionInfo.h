@@ -18,6 +18,7 @@
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/Register.h"
 #include "llvm/MC/MCRegister.h"
@@ -137,6 +138,41 @@ class IA64MachineFunctionInfo : public MachineFunctionInfo {
   /// `.body ; .copy_state 2` for them even though recovery blocks have no CFG
   /// predecessors.
   SmallPtrSet<const MachineBasicBlock *, 4> OutsideFrameRecMBBs;
+
+public:
+  /// Sentinel operand indices for hardwired constant registers in a
+  /// `PSEUDO_CHK_S_GROUP_{INT,FP}` replay step descriptor.
+  static constexpr uint8_t ChkSOpNone = 252;
+  static constexpr uint8_t ChkSOpF1 = 253;
+  static constexpr uint8_t ChkSOpF0 = 254;
+  static constexpr uint8_t ChkSOpR0 = 255;
+
+  /// Single replay step (either a non-speculative load or a NaT-propagating
+  /// combine operation) inside a merged `PSEUDO_CHK_S_GROUP_{INT,FP}` recovery
+  /// block. Register references are stored as operand indices into the
+  /// `PSEUDO_CHK_S_GROUP_*` instruction so post-speculation register remapping
+  /// (RSE finalization, anti-dep breaking) automatically stays in sync.
+  struct ChkSGroupStep {
+    bool IsLoad = false;
+    uint16_t Opc = 0;
+    uint8_t DstOpIdx = ChkSOpNone;
+    uint8_t SrcOpIdx[3] = {ChkSOpNone, ChkSOpNone, ChkSOpNone};
+    uint8_t NumSrcs = 0;
+    uint8_t NumImms = 0;
+    uint8_t FirstMMO = 0;
+    uint8_t NumMMOs = 0;
+    int64_t Imms[3] = {0, 0, 0};
+  };
+
+  struct ChkSGroupDesc {
+    SmallVector<ChkSGroupStep, 8> Steps;
+  };
+
+private:
+  /// Side-table of merged NaT-propagating speculative load/combine recovery
+  /// sequences indexed by the `$group_id` immediate operand on
+  /// `PSEUDO_CHK_S_GROUP_{INT,FP}`.
+  SmallVector<ChkSGroupDesc, 8> ChkSGroups;
 
 public:
   IA64MachineFunctionInfo() = default;
@@ -270,6 +306,15 @@ public:
   const SmallPtrSetImpl<const MachineBasicBlock *> &
   getOutsideFrameRecMBBs() const {
     return OutsideFrameRecMBBs;
+  }
+
+  unsigned addChkSGroup(ChkSGroupDesc Desc) {
+    unsigned ID = static_cast<unsigned>(ChkSGroups.size());
+    ChkSGroups.push_back(std::move(Desc));
+    return ID;
+  }
+  const ChkSGroupDesc *getChkSGroup(unsigned ID) const {
+    return ID < ChkSGroups.size() ? &ChkSGroups[ID] : nullptr;
   }
 };
 

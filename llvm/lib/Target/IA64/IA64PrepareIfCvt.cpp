@@ -110,12 +110,13 @@ static bool isUncondBranchInstr(const MachineInstr &MI) {
 }
 
 /// Return true if no instruction in `(DefIt, MBB.end())` reads, kills, or
-/// clobbers \p PReg, and \p DefMI itself does not read \p PReg.
+/// clobbers \p PReg, and (unless \p AllowSelfRead is set for paired `or.andcm`
+/// tied RMW outputs) \p DefMI itself does not read \p PReg.
 static bool isPredCleanAfterDef(const MachineBasicBlock &MBB,
                                 MachineBasicBlock::const_iterator DefIt,
-                                MCRegister PReg,
-                                const TargetRegisterInfo *TRI) {
-  if (DefIt->readsRegister(PReg, TRI))
+                                MCRegister PReg, const TargetRegisterInfo *TRI,
+                                bool AllowSelfRead = false) {
+  if (!AllowSelfRead && DefIt->readsRegister(PReg, TRI))
     return false;
   for (auto It = std::next(DefIt), End = MBB.end(); It != End; ++It) {
     if (It->isDebugInstr() || It->isMetaInstruction())
@@ -242,7 +243,11 @@ static bool runIA64PrepareIfCvt(MachineFunction &MF) {
         }
       }
     }
-    if (!DefMI || !IA64InstrInfo::isDualComplementCompare(*DefMI))
+    bool IsPairedOrAndcm =
+        DefMI && !IA64InstrInfo::isDualComplementCompare(*DefMI) &&
+        IA64InstrInfo::isPairedOrAndcmCompare(*DefMI, TRI);
+    if (!DefMI ||
+        (!IA64InstrInfo::isDualComplementCompare(*DefMI) && !IsPairedOrAndcm))
       continue;
 
     MachineOperand &Op0 = DefMI->getOperand(0);
@@ -285,7 +290,8 @@ static bool runIA64PrepareIfCvt(MachineFunction &MF) {
       if (IsCrossMBB && !MBB.isLiveIn(OtherReg) &&
           isPredCleanAfterDef(*DefMBB,
                               MachineBasicBlock::const_iterator(*DefIt),
-                              OtherReg, TRI) &&
+                              OtherReg, TRI,
+                              /*AllowSelfRead=*/IsPairedOrAndcm) &&
           isPredCleanInMBB(MBB, OtherReg)) {
         MBB.addLiveIn(OtherReg);
         ++NumDualPredsPreserved;
@@ -309,9 +315,9 @@ static bool runIA64PrepareIfCvt(MachineFunction &MF) {
         return false;
       if (IsCrossMBB && !PredLiveOut.available(MRI, Cand))
         return false;
-      if (!isPredCleanAfterDef(*DefMBB,
-                               MachineBasicBlock::const_iterator(*DefIt), Cand,
-                               TRI))
+      if (!isPredCleanAfterDef(
+              *DefMBB, MachineBasicBlock::const_iterator(*DefIt), Cand, TRI,
+              /*AllowSelfRead=*/(IsPairedOrAndcm && Cand == OtherReg)))
         return false;
       if (IsCrossMBB && !isPredCleanInMBB(MBB, Cand))
         return false;
@@ -329,6 +335,11 @@ static bool runIA64PrepareIfCvt(MachineFunction &MF) {
       Changed = true;
       continue;
     }
+
+    // Never reallocate a fresh complement register for `or.andcm`: its second
+    // output is tied to the initializing compare's complement predicate.
+    if (IsPairedOrAndcm)
+      continue;
 
     // Case 2: Allocate a free caller-saved scratch predicate in P6..P15.
     // Never touch callee-saved predicates P1..P5 / P16..P63 here.
@@ -433,11 +444,7 @@ static bool runIA64CleanupIfCvtPreds(MachineFunction &MF) {
 
     for (auto I = MBB.begin(), E = MBB.end(); I != E; ++I) {
       MachineInstr &MI = *I;
-      if (!MI.isCompare() || MI.getNumOperands() < 2 ||
-          !MI.getOperand(0).isReg() || !MI.getOperand(0).isDef() ||
-          !MI.getOperand(1).isReg() || !MI.getOperand(1).isDef() ||
-          !IA64::PRRegClass.contains(MI.getOperand(0).getReg()) ||
-          !IA64::PRRegClass.contains(MI.getOperand(1).getReg()))
+      if (!IA64InstrInfo::isDualComplementCompare(MI))
         continue;
 
       MachineOperand &P1 = MI.getOperand(0);

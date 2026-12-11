@@ -1259,14 +1259,12 @@ static bool tryChainFieldWalk(MachineBasicBlock &MBB,
     int64_t Delta = Chain[1].Offset - Chain[0].Offset;
     if (Delta != 0) {
       bool AlreadySerialized = MBB.getParent()->getFunction().hasOptSize();
-      unsigned NonDebugDist = 0;
       if (!AlreadySerialized) {
         MCRegister LoadedReg =
             Chain[0].Info.IsLoad ? Chain[0].Info.DataReg : MCRegister();
         bool LoadedRedef = false;
         for (auto It = std::next(Chain[0].MI->getIterator());; ++It) {
           if (!It->isDebugInstr() && !It->isMetaInstruction()) {
-            ++NonDebugDist;
             if (LoadedReg.isValid() && !LoadedRedef) {
               if (It->readsRegister(LoadedReg, TRI)) {
                 AlreadySerialized = true;
@@ -1289,67 +1287,7 @@ static bool tryChainFieldWalk(MachineBasicBlock &MBB,
           AlreadySerialized = true;
       }
 
-      // Also fold straight-line 2-load struct-field walks inside a single-pred
-      // guard successor (scanning up to 12 non-debug ops) when the base is a
-      // non-stack/non-GP pointer and WalkReg is dead in sibling exits so
-      // IA64ControlSpecPass can hoist the resulting post-increment
-      // `ld*.s [rA], delta` across the preceding conditional guard.
-      bool SafeSpecTwoLoadWalk = false;
-      if (!AlreadySerialized && NonDebugDist <= 12 && Chain[0].Info.IsLoad &&
-          Chain[1].Info.IsLoad && MBB.pred_size() == 1 && !MBB.isEHPad() &&
-          RootBase != IA64::R12 && RootBase != IA64::R1) {
-        const MachineBasicBlock *Pred = *MBB.pred_begin();
-        bool ValidSpecGuardPred = false;
-        if (Pred && Pred != &MBB &&
-            (Pred->succ_size() == 2 || Pred->succ_size() == 1)) {
-          auto TermIt = Pred->getFirstTerminator();
-          if (TermIt != Pred->end()) {
-            ValidSpecGuardPred = true;
-            bool SawCondRet = false;
-            for (auto TI = TermIt, TE = Pred->end(); TI != TE; ++TI) {
-              if (TI->isDebugInstr() || TI->isMetaInstruction())
-                continue;
-              unsigned TOpc = TI->getOpcode();
-              if (Pred->succ_size() == 1) {
-                if (TOpc == IA64::PSEUDO_RET_COND)
-                  SawCondRet = true;
-                else if (TOpc != IA64::PSEUDO_BR &&
-                         TOpc != IA64::BR_UNCOND_SPTK_FEW &&
-                         TOpc != IA64::BR_UNCOND_SPTK_MANY) {
-                  ValidSpecGuardPred = false;
-                  break;
-                }
-              } else if (TI->isIndirectBranch() || TI->isReturn() ||
-                         TI->isCall() ||
-                         IA64::isPlaceSlot2(TI->getDesc().TSFlags)) {
-                ValidSpecGuardPred = false;
-                break;
-              }
-            }
-            if (Pred->succ_size() == 1 && !SawCondRet)
-              ValidSpecGuardPred = false;
-          }
-        }
-        if (ValidSpecGuardPred) {
-          if (WalkReg != RootBase) {
-            SafeSpecTwoLoadWalk = true;
-          } else if (Pred->succ_size() == 2) {
-            SafeSpecTwoLoadWalk = true;
-            for (const MachineBasicBlock *Sib : Pred->successors()) {
-              if (Sib == &MBB)
-                continue;
-              LivePhysRegs SibLive(*TRI);
-              SibLive.addLiveIns(*Sib);
-              if (SibLive.contains(WalkReg)) {
-                SafeSpecTwoLoadWalk = false;
-                break;
-              }
-            }
-          }
-        }
-      }
-
-      if (!AlreadySerialized && !SafeSpecTwoLoadWalk)
+      if (!AlreadySerialized)
         return false;
     }
 
@@ -1410,6 +1348,32 @@ static bool tryChainFieldWalk(MachineBasicBlock &MBB,
     }
     if (AddsToErase.empty())
       return false;
+
+    // For >= 4 independent loads at -O2, require enough non-memory ALU work
+    // in MBB so erasing address `adds` does not starve `.mmi` I-slots into
+    // 2-op `[ld | ld | nop.i]` bundles.
+    if (ValidLen >= 4 && !MBB.getParent()->getFunction().hasOptSize()) {
+      bool AllLoads = true;
+      for (unsigned I = 0; I < ValidLen; ++I) {
+        if (!Chain[I].Info.IsLoad) {
+          AllLoads = false;
+          break;
+        }
+      }
+      if (AllLoads) {
+        unsigned NonMemALUs = 0;
+        for (const MachineInstr &BMI : MBB) {
+          if (BMI.isDebugInstr() || BMI.isMetaInstruction() ||
+              BMI.mayLoadOrStore() || BMI.isBranch() || BMI.isCall() ||
+              BMI.isReturn() || BMI.isTerminator() ||
+              AddsToErase.contains(&BMI))
+            continue;
+          ++NonMemALUs;
+        }
+        if (NonMemALUs < 2)
+          return false;
+      }
+    }
 
     const MachineRegisterInfo &MRI = MBB.getParent()->getRegInfo();
 
@@ -2253,6 +2217,12 @@ static uint8_t getZeroExtDefWidth(const MachineInstr &MI) {
   case IA64::ZXT4:
     return 32;
 
+  case IA64::ADDP4:
+    if (MI.getNumOperands() >= 3 && MI.getOperand(2).isReg() &&
+        MI.getOperand(2).getReg() == IA64::R0)
+      return 32;
+    return 64;
+
   case IA64::AND_IMM:
     if (MI.getOperand(1).isImm() && MI.getOperand(1).getImm() >= 0)
       return 8;
@@ -2394,6 +2364,35 @@ static bool is32BitOnlyConsumer(const MachineInstr &MI, MCRegister Reg,
     case IA64::MPYSHL4:
       return Idx == 1 || Idx == 2;
 
+    // `addp4 r1 = r2, r3` computes {r3[63:61], 0^29, (r2 + r3)[31:0]}; bits
+    // [63:32] of r2 (Idx 1) are always ignored, while r3[63:61] (Idx 2) are read.
+    case IA64::ADDP4:
+      return Idx == 1;
+
+    // `dep r1 = r2, r3, pos6, len4` reads only bits [len4-1:0] (len4 <= 16) of r2.
+    case IA64::DEP:
+      return Idx == 1;
+
+    // `dep.z r1 = r2, pos6, len6` reads only bits [len6-1:0] of r2.
+    case IA64::DEP_Z:
+      return Idx == 1 && MI.getNumOperands() >= 4 &&
+             MI.getOperand(3).isImm() && MI.getOperand(3).getImm() <= 32;
+
+    // `extr`/`extr.u r1 = r3, pos6, len6` reads bits [pos6+len6-1:pos6] of r3.
+    case IA64::EXTR:
+    case IA64::EXTR_U:
+      return Idx == 1 && MI.getNumOperands() >= 4 &&
+             MI.getOperand(2).isImm() && MI.getOperand(3).isImm() &&
+             MI.getOperand(2).getImm() + MI.getOperand(3).getImm() <= 32;
+
+    // `mix4.r r1 = r2, r3` reads only bits [31:0] of r2 and r3.
+    case IA64::MIX4_R:
+      return Idx == 1 || Idx == 2;
+
+    // `setf.s f1 = r2` converts only bits [31:0] of r2.
+    case IA64::SETF_S:
+      return Idx == 1;
+
     default:
       return false;
     }
@@ -2481,47 +2480,183 @@ static void transferZExtWidth(const MachineInstr &MI, const IA64InstrInfo &TII,
   KnownZExtWidth[0] = 0;
 }
 
-/// Peephole over a single MBB (seeded with CFG-wide RPO `EntryZExtWidth`) that:
-///  1. Eliminates in-place redundant `zxt1`/`zxt2`/`zxt4 rD = rD` when `rD` is
-///     already known zero-extended to <= N bits across predecessors, or lowers
-///     cross-register `zxtN rD = rS` to A-unit `adds rD = 0, rS`.
-///  2. Eliminates `zxt4` whose local consumers only inspect bits [31:0]
-///     (`cmp4.*`, `st1`/`st2`/`st4` value, `sxt*`/`zxt*`, low `tbit`, `mpy4`).
-///  3. Narrow 2-slot `.mlx` `movl rD = C` -> 1-slot `adds rD = SignExt32(C), r0`
+static uint8_t getSignExtDefWidth(const MachineInstr &MI) {
+  switch (MI.getOpcode()) {
+  case IA64::SXT1:
+  case IA64::POPCNT:
+  case IA64::CLZ:
+    return 8;
+  case IA64::SXT2:
+    return 16;
+  case IA64::SXT4:
+    return 32;
+  case IA64::AND_IMM:
+    if (MI.getNumOperands() >= 2 && MI.getOperand(1).isImm() &&
+        MI.getOperand(1).getImm() >= 0)
+      return 8;
+    return 64;
+  case IA64::EXTR:
+    if (MI.getNumOperands() >= 4 && MI.getOperand(3).isImm()) {
+      int64_t Len = MI.getOperand(3).getImm();
+      if (Len <= 8)
+        return 8;
+      if (Len <= 16)
+        return 16;
+      if (Len <= 32)
+        return 32;
+    }
+    return 64;
+  case IA64::EXTR_U:
+    if (MI.getNumOperands() >= 4 && MI.getOperand(3).isImm()) {
+      int64_t Len = MI.getOperand(3).getImm();
+      if (Len <= 7)
+        return 8;
+      if (Len <= 15)
+        return 16;
+      if (Len <= 31)
+        return 32;
+    }
+    return 64;
+  case IA64::ADDS:
+  case IA64::ADDL:
+    if (MI.getNumOperands() >= 3 && MI.getOperand(1).isImm() &&
+        MI.getOperand(2).isReg() && MI.getOperand(2).getReg() == IA64::R0) {
+      int64_t Imm = MI.getOperand(1).getImm();
+      if (isInt<8>(Imm))
+        return 8;
+      if (isInt<16>(Imm))
+        return 16;
+      if (isInt<32>(Imm))
+        return 32;
+    }
+    return 64;
+  default: {
+    // Zero-extended 8-bit values [0, 255] are sign-extended from 16 bits, and
+    // zero-extended 16-bit values [0, 65535] are sign-extended from 32 bits.
+    // 32-bit zero-extending ops (LD4/ZXT4/ADDP4) do NOT sign-extend bit 31.
+    uint8_t ZW = getZeroExtDefWidth(MI);
+    if (ZW <= 8)
+      return 16;
+    if (ZW <= 16)
+      return 32;
+    return 64;
+  }
+  }
+}
+
+static void transferSExtWidth(const MachineInstr &MI, const IA64InstrInfo &TII,
+                              ZExtWidthState &KnownSExtWidth) {
+  if (MI.isDebugInstr() || MI.isMetaInstruction())
+    return;
+  if (MI.isInlineAsm()) {
+    std::fill(KnownSExtWidth.begin() + 1, KnownSExtWidth.end(), 64);
+    KnownSExtWidth[0] = 8;
+    return;
+  }
+
+  unsigned Opc = MI.getOpcode();
+  bool IsPred = TII.isPredicated(MI);
+
+  uint8_t CopyWidth = 64;
+  if (Opc == IA64::ADDS && MI.getNumOperands() >= 3 &&
+      MI.getOperand(1).isImm() && MI.getOperand(1).getImm() == 0 &&
+      MI.getOperand(2).isReg() && isPhysGR(MI.getOperand(2).getReg())) {
+    CopyWidth = KnownSExtWidth[MI.getOperand(2).getReg().asMCReg() - IA64::R0];
+  }
+
+  uint8_t Def0Width = 64;
+  MCRegister Def0Reg;
+  if (MI.getNumOperands() >= 1 && MI.getOperand(0).isReg() &&
+      MI.getOperand(0).isDef() && isPhysGR(MI.getOperand(0).getReg())) {
+    Def0Reg = MI.getOperand(0).getReg().asMCReg();
+    if (Def0Reg != IA64::R0)
+      Def0Width = (CopyWidth < 64) ? CopyWidth : getSignExtDefWidth(MI);
+  }
+
+  for (const MachineOperand &MO : MI.operands()) {
+    if (MO.isRegMask()) {
+      for (unsigned R = 1; R < 128; ++R) {
+        if (MO.clobbersPhysReg(IA64::R0 + R))
+          KnownSExtWidth[R] = 64;
+      }
+      continue;
+    }
+    if (!MO.isReg() || !MO.isDef() || !isPhysGR(MO.getReg()))
+      continue;
+    MCRegister DefR = MO.getReg().asMCReg();
+    if (DefR == IA64::R0)
+      continue;
+    if (IsPred && DefR == Def0Reg && Def0Width < 64)
+      KnownSExtWidth[DefR - IA64::R0] =
+          std::max(KnownSExtWidth[DefR - IA64::R0], Def0Width);
+    else if (!IsPred && DefR == Def0Reg && Def0Width < 64)
+      KnownSExtWidth[DefR - IA64::R0] = Def0Width;
+    else
+      KnownSExtWidth[DefR - IA64::R0] = 64;
+  }
+
+  KnownSExtWidth[0] = 8;
+}
+
+/// Peephole over a single MBB (seeded with CFG-wide RPO `EntryZExtWidth` and
+/// `EntrySExtWidth`) that:
+///  1. Eliminates in-place redundant `zxt1`/`zxt2`/`zxt4`/`addp4 r,r0` and
+///     `sxt1`/`sxt2`/`sxt4`, or lowers cross-register redundant extensions to
+///     A-unit `adds rD = 0, rS`.
+///  2. Eliminates dead `zxt4`, `addp4 rD = rS, r0`, and `sxt4` whose local and
+///     single-hop successor consumers only inspect bits [31:0].
+///  3. Narrows 2-slot `.mlx` `movl rD = C` -> 1-slot `adds rD = SignExt32(C), r0`
 ///     when `isInt<14>(SignExt32(C))` and all local uses are 32-bit-only.
 static bool optimizeMBBNarrowingPeephole(MachineBasicBlock &MBB,
                                          const IA64InstrInfo &TII,
                                          const TargetRegisterInfo *TRI,
-                                         const ZExtWidthState &EntryWidth) {
+                                         const ZExtWidthState &EntryZExt,
+                                         const ZExtWidthState &EntrySExt,
+                                         bool AllowRedundantElim,
+                                         bool AllowDead32BitElim) {
   if (MBB.empty())
     return false;
 
+  const MachineRegisterInfo &MRI = MBB.getParent()->getRegInfo();
   LivePhysRegs LiveOut(*TRI);
   LiveOut.addLiveOuts(MBB);
 
-  ZExtWidthState KnownZExtWidth = EntryWidth;
+  ZExtWidthState KnownZExtWidth = EntryZExt;
   KnownZExtWidth[0] = 0; // r0 is hardwired zero.
+  ZExtWidthState KnownSExtWidth = EntrySExt;
+  KnownSExtWidth[0] = 8;
 
-  // Scan forward from NextIt checking whether all local uses of Dst before
-  // unconditional redef/exit are 32-bit-only. If Src != Dst, also requires Src
-  // to stay unmodified through the last use.
+  struct SuccUseRecord {
+    MachineBasicBlock *Succ = nullptr;
+    SmallVector<MachineInstr *, 4> Uses;
+  };
+
+  // Scan forward from NextIt checking whether all uses of Dst (locally and
+  // optionally across a single-hop successor boundary) before unconditional
+  // redefinition/death are 32-bit-only. If Src != Dst, also requires Src to
+  // stay unmodified through the last use and single-predecessor successors.
   auto collect32BitOnlyUses =
       [&](MachineBasicBlock::iterator NextIt, MCRegister Dst, MCRegister Src,
-          SmallVectorImpl<MachineInstr *> &Uses) -> bool {
-    Uses.clear();
+          SmallVectorImpl<MachineInstr *> &LocalUses,
+          SmallVectorImpl<SuccUseRecord> *SuccUsesOut) -> bool {
+    LocalUses.clear();
+    if (SuccUsesOut)
+      SuccUsesOut->clear();
     bool SrcModified = false;
     bool RedefinedBeforeExit = false;
 
     for (auto Fwd = NextIt, End = MBB.end(); Fwd != End; ++Fwd) {
       if (Fwd->isDebugInstr() || Fwd->isMetaInstruction())
         continue;
+      if (Fwd->getOpcode() == IA64::PSEUDO_GETREG)
+        return false;
 
       if (Fwd->readsRegister(Dst, TRI)) {
         if (!is32BitOnlyConsumer(*Fwd, Dst, TRI))
           return false;
         if (Src != Dst && SrcModified)
           return false;
-        Uses.push_back(&*Fwd);
+        LocalUses.push_back(&*Fwd);
       }
 
       bool ModifiesDst = Fwd->modifiesRegister(Dst, TRI);
@@ -2536,52 +2671,77 @@ static bool optimizeMBBNarrowingPeephole(MachineBasicBlock &MBB,
         SrcModified = true;
     }
 
-    if (!RedefinedBeforeExit && LiveOut.contains(Dst))
-      return false;
+    if (!RedefinedBeforeExit && LiveOut.contains(Dst)) {
+      if (!SuccUsesOut || MBB.succ_empty() || MBB.isReturnBlock())
+        return false;
+      if (Src != Dst && SrcModified)
+        return false;
+      bool FoundLiveInSucc = false;
+      for (MachineBasicBlock *Succ : MBB.successors()) {
+        if (!Succ->isLiveIn(Dst))
+          continue;
+        FoundLiveInSucc = true;
+        if (Succ == &MBB || Succ->isEHPad() || Succ->isEHFuncletEntry())
+          return false;
+        if (Src != Dst && Succ->pred_size() != 1)
+          return false;
+        SuccUseRecord Rec;
+        Rec.Succ = Succ;
+        bool SuccSrcMod = false;
+        bool SuccRedef = false;
+        for (MachineInstr &SInstr : *Succ) {
+          if (SInstr.isDebugInstr() || SInstr.isMetaInstruction())
+            continue;
+          if (SInstr.getOpcode() == IA64::PSEUDO_GETREG)
+            return false;
+          if (SInstr.readsRegister(Dst, TRI)) {
+            if (!is32BitOnlyConsumer(SInstr, Dst, TRI))
+              return false;
+            if (Src != Dst && SuccSrcMod)
+              return false;
+            Rec.Uses.push_back(&SInstr);
+          }
+          if (SInstr.modifiesRegister(Dst, TRI)) {
+            if (TII.isPredicated(SInstr))
+              return false;
+            SuccRedef = true;
+            break;
+          }
+          if (Src != Dst && SInstr.modifiesRegister(Src, TRI))
+            SuccSrcMod = true;
+        }
+        if (!SuccRedef) {
+          LivePhysRegs SuccLiveOut(*TRI);
+          SuccLiveOut.addLiveOuts(*Succ);
+          if (SuccLiveOut.contains(Dst))
+            return false;
+        }
+        SuccUsesOut->push_back(std::move(Rec));
+      }
+      if (!FoundLiveInSucc)
+        return false;
+    }
     return true;
   };
 
-  bool Changed = false;
-  for (auto It = MBB.begin(), End = MBB.end(); It != End;) {
-    MachineInstr &MI = *It++;
-    if (MI.isDebugInstr() || MI.isMetaInstruction())
-      continue;
-
-    unsigned Opc = MI.getOpcode();
-    bool IsPred = TII.isPredicated(MI);
-
-    // 1. Redundant zxt1 / zxt2 / zxt4.
-    if (!IsPred &&
-        (Opc == IA64::ZXT1 || Opc == IA64::ZXT2 || Opc == IA64::ZXT4) &&
-        isPhysGR(MI.getOperand(0).getReg()) &&
-        isPhysGR(MI.getOperand(1).getReg()) && !MI.getOperand(1).isUndef()) {
-      MCRegister Dst = MI.getOperand(0).getReg().asMCReg();
-      MCRegister Src = MI.getOperand(1).getReg().asMCReg();
-      uint8_t ZxtWidth = (Opc == IA64::ZXT1) ? 8 : (Opc == IA64::ZXT2 ? 16 : 32);
-
-      // 1a. In-place `zxtN r = r` already known <= N bits: completely dead.
-      if (Dst == Src && KnownZExtWidth[Src - IA64::R0] <= ZxtWidth) {
-        MI.eraseFromParent();
-        Changed = true;
-        continue;
-      }
-
-      // 2. Dead `zxt4` whose local consumers only inspect bits [31:0].
-      if (Opc == IA64::ZXT4 && Dst != IA64::R0) {
-        SmallVector<MachineInstr *, 4> Uses;
-        if (collect32BitOnlyUses(It, Dst, Src, Uses)) {
-          if (Dst != Src && !Uses.empty()) {
-            // Clear stale kill flags on Src between MI and the last use.
-            MachineInstr *LastUse = Uses.back();
-            for (auto Fwd = It; Fwd != End; ++Fwd) {
+  auto rewriteAndEraseDead32BitExt =
+      [&](MachineInstr &MI, MachineBasicBlock::iterator NextIt, MCRegister Dst,
+          MCRegister Src, ArrayRef<MachineInstr *> LocalUses,
+          ArrayRef<SuccUseRecord> SuccUses) {
+        if (Dst != Src) {
+          if (!LocalUses.empty() || !SuccUses.empty()) {
+            MachineInstr *LastLocalUse =
+                (!SuccUses.empty() || LocalUses.empty()) ? nullptr
+                                                         : LocalUses.back();
+            for (auto Fwd = NextIt, End = MBB.end(); Fwd != End; ++Fwd) {
               for (MachineOperand &MO : Fwd->operands()) {
                 if (MO.isReg() && MO.isUse() && MO.getReg() == Src)
                   MO.setIsKill(false);
               }
-              if (&*Fwd == LastUse)
+              if (LastLocalUse && &*Fwd == LastLocalUse)
                 break;
             }
-            for (MachineInstr *UseMI : Uses) {
+            for (MachineInstr *UseMI : LocalUses) {
               for (MachineOperand &MO : UseMI->operands()) {
                 if (MO.isReg() && MO.isUse() && !MO.isImplicit() &&
                     MO.getReg() == Dst) {
@@ -2591,15 +2751,79 @@ static bool optimizeMBBNarrowingPeephole(MachineBasicBlock &MBB,
               }
             }
           }
-          MI.eraseFromParent();
+          for (const SuccUseRecord &Rec : SuccUses) {
+            MachineBasicBlock *Succ = Rec.Succ;
+            for (MachineInstr *UseMI : Rec.Uses) {
+              for (MachineOperand &MO : UseMI->operands()) {
+                if (MO.isReg() && MO.isUse() && !MO.isImplicit() &&
+                    MO.getReg() == Dst) {
+                  MO.setReg(Src);
+                  MO.setIsKill(false);
+                }
+              }
+            }
+            Succ->removeLiveIn(Dst);
+            if (!Rec.Uses.empty() && !Succ->isLiveIn(Src) &&
+                !MRI.isReserved(Src))
+              Succ->addLiveIn(Src);
+            Succ->sortUniqueLiveIns();
+            recomputeLivenessFlags(*Succ);
+          }
+        }
+        MI.eraseFromParent();
+      };
+
+  bool Changed = false;
+  bool NeedRecomputeMBB = false;
+  for (auto It = MBB.begin(), End = MBB.end(); It != End;) {
+    MachineInstr &MI = *It++;
+    if (MI.isDebugInstr() || MI.isMetaInstruction())
+      continue;
+
+    unsigned Opc = MI.getOpcode();
+    bool IsPred = TII.isPredicated(MI);
+
+    bool IsZxt =
+        (Opc == IA64::ZXT1 || Opc == IA64::ZXT2 || Opc == IA64::ZXT4);
+    bool IsAddp4Zxt4 =
+        (Opc == IA64::ADDP4 && MI.getNumOperands() >= 3 &&
+         MI.getOperand(2).isReg() && MI.getOperand(2).getReg() == IA64::R0);
+    bool IsSxt =
+        (Opc == IA64::SXT1 || Opc == IA64::SXT2 || Opc == IA64::SXT4);
+
+    // 1. Redundant / dead zxt1, zxt2, zxt4, and A-unit `addp4 rD = rS, r0`.
+    if (!IsPred && (IsZxt || IsAddp4Zxt4) &&
+        isPhysGR(MI.getOperand(0).getReg()) &&
+        isPhysGR(MI.getOperand(1).getReg()) && !MI.getOperand(1).isUndef()) {
+      MCRegister Dst = MI.getOperand(0).getReg().asMCReg();
+      MCRegister Src = MI.getOperand(1).getReg().asMCReg();
+      uint8_t ZxtWidth = (Opc == IA64::ZXT1) ? 8 : (Opc == IA64::ZXT2 ? 16 : 32);
+
+      // 1a. In-place `zxtN`/`addp4 r = r, r0` already known <= N bits: dead.
+      if (AllowRedundantElim && Dst == Src &&
+          KnownZExtWidth[Src - IA64::R0] <= ZxtWidth) {
+        MI.eraseFromParent();
+        Changed = true;
+        NeedRecomputeMBB = true;
+        continue;
+      }
+
+      // 2. Dead 32-bit zero-extend whose consumers only inspect bits [31:0].
+      if (AllowDead32BitElim && (Opc == IA64::ZXT4 || IsAddp4Zxt4) &&
+          Dst != IA64::R0) {
+        SmallVector<MachineInstr *, 4> LocalUses;
+        SmallVector<SuccUseRecord, 2> SuccUses;
+        if (collect32BitOnlyUses(It, Dst, Src, LocalUses, &SuccUses)) {
+          rewriteAndEraseDead32BitExt(MI, It, Dst, Src, LocalUses, SuccUses);
           Changed = true;
+          NeedRecomputeMBB = true;
           continue;
         }
       }
 
       // 1b. Cross-register `zxtN rD = rS` when rS is already zero-extended to
-      //     <= N bits: lower I-unit zxtN to flexible A-unit `adds rD = 0, rS`.
-      if (Dst != Src && Dst != IA64::R0 &&
+      //     <= N bits: lower to flexible A-unit `adds rD = 0, rS`.
+      if (AllowRedundantElim && Dst != Src && Dst != IA64::R0 &&
           KnownZExtWidth[Src - IA64::R0] <= ZxtWidth) {
         const MachineOperand &DstOp = MI.getOperand(0);
         const MachineOperand &SrcOp = MI.getOperand(1);
@@ -2611,6 +2835,56 @@ static bool optimizeMBBNarrowingPeephole(MachineBasicBlock &MBB,
             .addReg(IA64::P0)
             .setMIFlags(MI.getFlags());
         KnownZExtWidth[Dst - IA64::R0] = KnownZExtWidth[Src - IA64::R0];
+        KnownSExtWidth[Dst - IA64::R0] = KnownSExtWidth[Src - IA64::R0];
+        MI.eraseFromParent();
+        Changed = true;
+        continue;
+      }
+    }
+
+    // 1c & 2b. Redundant / architecturally dead sxt1 / sxt2 / sxt4.
+    if (!IsPred && IsSxt && isPhysGR(MI.getOperand(0).getReg()) &&
+        isPhysGR(MI.getOperand(1).getReg()) && !MI.getOperand(1).isUndef()) {
+      MCRegister Dst = MI.getOperand(0).getReg().asMCReg();
+      MCRegister Src = MI.getOperand(1).getReg().asMCReg();
+      uint8_t SxtWidth = (Opc == IA64::SXT1) ? 8 : (Opc == IA64::SXT2 ? 16 : 32);
+
+      // In-place `sxtN r = r` already known sign-extended from <= N bits: dead.
+      if (AllowRedundantElim && Dst == Src &&
+          KnownSExtWidth[Src - IA64::R0] <= SxtWidth) {
+        MI.eraseFromParent();
+        Changed = true;
+        NeedRecomputeMBB = true;
+        continue;
+      }
+
+      // Dead `sxt4` whose local and 1-hop consumers only inspect bits [31:0].
+      if (AllowDead32BitElim && Opc == IA64::SXT4 && Dst != IA64::R0) {
+        SmallVector<MachineInstr *, 4> LocalUses;
+        SmallVector<SuccUseRecord, 2> SuccUses;
+        if (collect32BitOnlyUses(It, Dst, Src, LocalUses, &SuccUses)) {
+          rewriteAndEraseDead32BitExt(MI, It, Dst, Src, LocalUses, SuccUses);
+          Changed = true;
+          NeedRecomputeMBB = true;
+          continue;
+        }
+      }
+
+      // Cross-register `sxtN rD = rS` already known sign-extended: lower to
+      // flexible A-unit `adds rD = 0, rS`.
+      if (AllowRedundantElim && Dst != Src && Dst != IA64::R0 &&
+          KnownSExtWidth[Src - IA64::R0] <= SxtWidth) {
+        const MachineOperand &DstOp = MI.getOperand(0);
+        const MachineOperand &SrcOp = MI.getOperand(1);
+        BuildMI(MBB, MI, MI.getDebugLoc(), TII.get(IA64::ADDS))
+            .addReg(Dst, RegState::Define | getDeadRegState(DstOp.isDead()))
+            .addImm(0)
+            .addReg(Src, getKillRegState(SrcOp.isKill()) |
+                             getUndefRegState(SrcOp.isUndef()))
+            .addReg(IA64::P0)
+            .setMIFlags(MI.getFlags());
+        KnownZExtWidth[Dst - IA64::R0] = KnownZExtWidth[Src - IA64::R0];
+        KnownSExtWidth[Dst - IA64::R0] = KnownSExtWidth[Src - IA64::R0];
         MI.eraseFromParent();
         Changed = true;
         continue;
@@ -2619,14 +2893,14 @@ static bool optimizeMBBNarrowingPeephole(MachineBasicBlock &MBB,
 
     // 3. Narrow 2-slot `.mlx` `movl rD = C` -> 1-slot A-unit `adds rD = S32, r0`
     //    when all local consumers only read bits [31:0].
-    if (!IsPred && Opc == IA64::MOVL && isPhysGR(MI.getOperand(0).getReg()) &&
-        MI.getOperand(1).isImm()) {
+    if (AllowDead32BitElim && !IsPred && Opc == IA64::MOVL &&
+        isPhysGR(MI.getOperand(0).getReg()) && MI.getOperand(1).isImm()) {
       MCRegister Dst = MI.getOperand(0).getReg().asMCReg();
       int64_t C = MI.getOperand(1).getImm();
       int64_t SExt32 = SignExtend64<32>(static_cast<uint64_t>(C));
       if (Dst != IA64::R0 && SExt32 != C && isInt<14>(SExt32)) {
         SmallVector<MachineInstr *, 4> Uses;
-        if (collect32BitOnlyUses(It, Dst, Dst, Uses) && !Uses.empty()) {
+        if (collect32BitOnlyUses(It, Dst, Dst, Uses, nullptr) && !Uses.empty()) {
           const MachineOperand &DstOp = MI.getOperand(0);
           BuildMI(MBB, MI, MI.getDebugLoc(), TII.get(IA64::ADDS))
               .addReg(Dst, RegState::Define | getDeadRegState(DstOp.isDead()))
@@ -2634,7 +2908,8 @@ static bool optimizeMBBNarrowingPeephole(MachineBasicBlock &MBB,
               .addReg(IA64::R0)
               .addReg(IA64::P0)
               .setMIFlags(MI.getFlags());
-          KnownZExtWidth[Dst - IA64::R0] = 64;
+          KnownZExtWidth[Dst - IA64::R0] = (SExt32 >= 0) ? 16 : 64;
+          KnownSExtWidth[Dst - IA64::R0] = isInt<8>(SExt32) ? 8 : 16;
           MI.eraseFromParent();
           Changed = true;
           continue;
@@ -2643,14 +2918,18 @@ static bool optimizeMBBNarrowingPeephole(MachineBasicBlock &MBB,
     }
 
     transferZExtWidth(MI, TII, KnownZExtWidth);
+    transferSExtWidth(MI, TII, KnownSExtWidth);
   }
+
+  if (NeedRecomputeMBB)
+    recomputeLivenessFlags(MBB);
 
   return Changed;
 }
 
-/// Function-wide forward RPO fixed-point dataflow for zero-extension width
-/// (`InWidth[MBB][r] = max_{P in preds} OutWidth[P][r]`) driving cross-BB
-/// redundant `zxt1`/`zxt2`/`zxt4` elimination and `movl` narrowing.
+/// Function-wide forward RPO fixed-point dataflow for zero-extension and
+/// sign-extension widths (`In[MBB][r] = max_{P in preds} Out[P][r]`) driving
+/// cross-BB redundant `zxt*`/`addp4`/`sxt*` elimination and `movl` narrowing.
 static bool optimizeMFNarrowingPeephole(MachineFunction &MF,
                                         const IA64InstrInfo &TII,
                                         const TargetRegisterInfo *TRI) {
@@ -2658,12 +2937,18 @@ static bool optimizeMFNarrowingPeephole(MachineFunction &MF,
     return false;
 
   const unsigned NumBBs = MF.getNumBlockIDs();
-  ZExtWidthState TopState;
-  TopState.fill(64);
-  TopState[0] = 0;
+  ZExtWidthState TopZExt;
+  TopZExt.fill(64);
+  TopZExt[0] = 0;
 
-  SmallVector<ZExtWidthState, 16> InWidth(NumBBs, TopState);
-  SmallVector<ZExtWidthState, 16> OutWidth(NumBBs, TopState);
+  ZExtWidthState TopSExt;
+  TopSExt.fill(64);
+  TopSExt[0] = 8;
+
+  SmallVector<ZExtWidthState, 16> InZExt(NumBBs, TopZExt);
+  SmallVector<ZExtWidthState, 16> OutZExt(NumBBs, TopZExt);
+  SmallVector<ZExtWidthState, 16> InSExt(NumBBs, TopSExt);
+  SmallVector<ZExtWidthState, 16> OutSExt(NumBBs, TopSExt);
   SmallVector<bool, 32> Visited(NumBBs, false);
 
   ReversePostOrderTraversal<MachineFunction *> RPOT(&MF);
@@ -2674,34 +2959,47 @@ static bool optimizeMFNarrowingPeephole(MachineFunction &MF,
     ChangedDF = false;
     for (MachineBasicBlock *MBB : Order) {
       unsigned ID = static_cast<unsigned>(MBB->getNumber());
-      ZExtWidthState NewIn;
+      ZExtWidthState NewInZ, NewInS;
       if (MBB == &MF.front() || MBB->isEHPad() || MBB->isEHFuncletEntry() ||
           MBB->pred_empty()) {
-        NewIn = TopState;
+        NewInZ = TopZExt;
+        NewInS = TopSExt;
       } else {
-        NewIn.fill(0);
+        NewInZ.fill(0);
+        NewInS.fill(0);
         bool HasVisitedPred = false;
         for (const MachineBasicBlock *Pred : MBB->predecessors()) {
           unsigned PID = static_cast<unsigned>(Pred->getNumber());
           if (!Visited[PID])
             continue;
           HasVisitedPred = true;
-          const ZExtWidthState &POut = OutWidth[PID];
-          for (unsigned R = 1; R < 128; ++R)
-            NewIn[R] = std::max(NewIn[R], POut[R]);
+          const ZExtWidthState &POutZ = OutZExt[PID];
+          const ZExtWidthState &POutS = OutSExt[PID];
+          for (unsigned R = 1; R < 128; ++R) {
+            NewInZ[R] = std::max(NewInZ[R], POutZ[R]);
+            NewInS[R] = std::max(NewInS[R], POutS[R]);
+          }
         }
-        if (!HasVisitedPred)
-          NewIn = TopState;
-        NewIn[0] = 0;
+        if (!HasVisitedPred) {
+          NewInZ = TopZExt;
+          NewInS = TopSExt;
+        }
+        NewInZ[0] = 0;
+        NewInS[0] = 8;
       }
 
-      if (!Visited[ID] || NewIn != InWidth[ID]) {
-        InWidth[ID] = NewIn;
-        ZExtWidthState Cur = NewIn;
-        for (const MachineInstr &MI : *MBB)
-          transferZExtWidth(MI, TII, Cur);
-        if (!Visited[ID] || Cur != OutWidth[ID]) {
-          OutWidth[ID] = Cur;
+      if (!Visited[ID] || NewInZ != InZExt[ID] || NewInS != InSExt[ID]) {
+        InZExt[ID] = NewInZ;
+        InSExt[ID] = NewInS;
+        ZExtWidthState CurZ = NewInZ;
+        ZExtWidthState CurS = NewInS;
+        for (const MachineInstr &MI : *MBB) {
+          transferZExtWidth(MI, TII, CurZ);
+          transferSExtWidth(MI, TII, CurS);
+        }
+        if (!Visited[ID] || CurZ != OutZExt[ID] || CurS != OutSExt[ID]) {
+          OutZExt[ID] = CurZ;
+          OutSExt[ID] = CurS;
           ChangedDF = true;
         }
         Visited[ID] = true;
@@ -2709,11 +3007,33 @@ static bool optimizeMFNarrowingPeephole(MachineFunction &MF,
     }
   }
 
+  // If the optimistic RPO fixed-point loop hit its iteration cap before
+  // converging (e.g. irreducible CFG), fall back conservatively to Top.
+  if (ChangedDF) {
+    InZExt.assign(NumBBs, TopZExt);
+    InSExt.assign(NumBBs, TopSExt);
+  }
+
+  // Strictly two-phase mutation:
+  //  Phase 1: Redundant extension elimination (Rules 1a/1b/1c) using converged
+  //           InZExt/InSExt. Preserves exact 64-bit register values across all
+  //           blocks so OutZExt/OutSExt invariants stay valid throughout.
+  //  Phase 2: Dead 32-bit-only extension elimination (Rule 2, incl. 1-hop) and
+  //           `movl` narrowing (Rule 3), which may alter upper 32 bits and
+  //           never consults InZExt/InSExt.
   bool Changed = false;
   for (MachineBasicBlock &MBB : MF) {
     unsigned ID = static_cast<unsigned>(MBB.getNumber());
-    const ZExtWidthState &EntryState = Visited[ID] ? InWidth[ID] : TopState;
-    Changed |= optimizeMBBNarrowingPeephole(MBB, TII, TRI, EntryState);
+    const ZExtWidthState &EntryZ = Visited[ID] ? InZExt[ID] : TopZExt;
+    const ZExtWidthState &EntryS = Visited[ID] ? InSExt[ID] : TopSExt;
+    Changed |= optimizeMBBNarrowingPeephole(MBB, TII, TRI, EntryZ, EntryS,
+                                             /*AllowRedundantElim=*/true,
+                                             /*AllowDead32BitElim=*/false);
+  }
+  for (MachineBasicBlock &MBB : MF) {
+    Changed |= optimizeMBBNarrowingPeephole(MBB, TII, TRI, TopZExt, TopSExt,
+                                             /*AllowRedundantElim=*/false,
+                                             /*AllowDead32BitElim=*/true);
   }
   return Changed;
 }

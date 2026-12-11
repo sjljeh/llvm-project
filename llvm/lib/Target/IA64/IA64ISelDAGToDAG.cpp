@@ -108,6 +108,7 @@ private:
   bool selectNonTemporalLoad(LoadSDNode *LD);
   bool selectNonTemporalStore(StoreSDNode *ST);
   bool trySelectShrpPair(SDNode *N, SDValue Op0, SDValue Op1);
+  bool trySelectDisjointDep(SDNode *N, SDValue Op0, SDValue Op1, bool IsAdd);
   bool selectBitfieldAnd(SDNode *N);
   bool selectBitfieldOr(SDNode *N);
   bool selectBitfieldShift(SDNode *N);
@@ -1036,6 +1037,124 @@ bool IA64DAGToDAGISel::selectBitfieldAnd(SDNode *N) {
   return false;
 }
 
+bool IA64DAGToDAGISel::trySelectDisjointDep(SDNode *N, SDValue Op0, SDValue Op1,
+                                            bool IsAdd) {
+  SDLoc DL(N);
+  auto matchDep = [&](SDValue Base, SDValue InsPart) -> bool {
+    // Only fold when InsPart has a single use so we eliminate the shift/mask
+    // instead of keeping it live for another consumer.
+    if (!InsPart.hasOneUse())
+      return false;
+
+    SDValue Src;
+    unsigned Pos = 0;
+    unsigned Len = 0;
+    uint64_t FieldMask = 0;
+
+    if (InsPart.getOpcode() == ISD::AND) {
+      SDValue A = InsPart.getOperand(0);
+      SDValue B = InsPart.getOperand(1);
+      if (isa<ConstantSDNode>(A) && !isa<ConstantSDNode>(B))
+        std::swap(A, B);
+      auto *MaskCN = dyn_cast<ConstantSDNode>(B);
+      if (!MaskCN)
+        return false;
+      uint64_t Mask = MaskCN->getZExtValue();
+      if (Mask == 0 || !isShiftedMask_64(Mask))
+        return false;
+      unsigned MPos = static_cast<unsigned>(llvm::countr_zero(Mask));
+      unsigned MLen = static_cast<unsigned>(llvm::popcount(Mask));
+      if (MLen < 1 || MLen > 16 || MPos >= 64 || MPos + MLen > 64)
+        return false;
+      if (A.getOpcode() == ISD::SHL && MPos >= 1) {
+        auto *Sh = dyn_cast<ConstantSDNode>(A.getOperand(1));
+        if (!Sh || Sh->getZExtValue() != MPos)
+          return false;
+        Src = A.getOperand(0);
+        Pos = MPos;
+        Len = MLen;
+        FieldMask = Mask;
+      } else if (MPos == 0 && !IsAdd) {
+        Src = A;
+        Pos = 0;
+        Len = MLen;
+        FieldMask = Mask;
+      } else {
+        return false;
+      }
+    } else if (InsPart.getOpcode() == ISD::SHL) {
+      auto *Sh = dyn_cast<ConstantSDNode>(InsPart.getOperand(1));
+      if (!Sh)
+        return false;
+      uint64_t ShVal = Sh->getZExtValue();
+      if (ShVal < 1 || ShVal >= 64)
+        return false;
+      Pos = static_cast<unsigned>(ShVal);
+      // On ISD::ADD with shift 1..4, keep 1-cycle A-unit `shladd`.
+      if (IsAdd && Pos <= 4)
+        return false;
+      SDValue Inner = InsPart.getOperand(0);
+      if (Inner.getOpcode() == ISD::AND) {
+        SDValue A = Inner.getOperand(0);
+        SDValue B = Inner.getOperand(1);
+        if (isa<ConstantSDNode>(A) && !isa<ConstantSDNode>(B))
+          std::swap(A, B);
+        if (auto *MaskCN = dyn_cast<ConstantSDNode>(B)) {
+          uint64_t Mask = MaskCN->getZExtValue();
+          if (Mask != 0 && isMask_64(Mask)) {
+            unsigned MLen = static_cast<unsigned>(llvm::popcount(Mask));
+            if (MLen >= 1 && MLen <= 16 && Pos + MLen <= 64) {
+              Src = A;
+              Len = MLen;
+              FieldMask = Mask << Pos;
+            }
+          }
+        }
+      }
+      if (!Src && Pos >= 48) {
+        Len = 64 - Pos;
+        Src = Inner;
+        uint64_t LowMask = maskTrailingOnes<uint64_t>(Len);
+        if (Inner.getOpcode() == ISD::AND) {
+          SDValue A = Inner.getOperand(0);
+          SDValue B = Inner.getOperand(1);
+          if (isa<ConstantSDNode>(A) && !isa<ConstantSDNode>(B))
+            std::swap(A, B);
+          if (auto *MaskCN = dyn_cast<ConstantSDNode>(B);
+              MaskCN && (MaskCN->getZExtValue() & LowMask) == LowMask)
+            Src = A;
+        }
+        FieldMask = (~0ULL << Pos);
+      }
+      if (!Src) {
+        KnownBits KB = CurDAG->computeKnownBits(Inner);
+        unsigned ActiveBits = 64 - KB.countMinLeadingZeros();
+        if (ActiveBits >= 1 && ActiveBits <= 16 && Pos + ActiveBits <= 64) {
+          Src = Inner;
+          Len = ActiveBits;
+          FieldMask = maskTrailingOnes<uint64_t>(Len) << Pos;
+        }
+      }
+    } else {
+      return false;
+    }
+
+    if (!Src || Len < 1 || Len > 16 || Pos >= 64 || Pos + Len > 64)
+      return false;
+    if (IsAdd && Pos <= 4)
+      return false;
+
+    if (!CurDAG->MaskedValueIsZero(Base, APInt(64, FieldMask)))
+      return false;
+
+    CurDAG->SelectNodeTo(N, IA64::DEP, MVT::i64,
+                         {Src, Base, getI64Imm(Pos, DL), getI64Imm(Len, DL),
+                          getP0()});
+    return true;
+  };
+  return matchDep(Op0, Op1) || matchDep(Op1, Op0);
+}
+
 bool IA64DAGToDAGISel::selectBitfieldOr(SDNode *N) {
   SDLoc DL(N);
   SDValue Op0 = N->getOperand(0);
@@ -1122,6 +1241,12 @@ bool IA64DAGToDAGISel::selectBitfieldOr(SDNode *N) {
     return true;
   };
   if (tryMatchDep(Op0, Op1) || tryMatchDep(Op1, Op0))
+    return true;
+
+  // Disjoint bitfield insertion & byte-assembly without an explicit clearing
+  // mask: `(or Base, (shl Val, Pos))` -> `dep Val, Base, Pos, Len` when
+  // `Base[Pos+Len-1:Pos]` is known zero (halves unaligned load combine chains).
+  if (trySelectDisjointDep(N, Op0, Op1, /*IsAdd=*/false))
     return true;
 
   // Set contiguous bitfield: (or X, ShiftedMask) -> dep -1, X, pos, len.
@@ -1623,7 +1748,9 @@ void IA64DAGToDAGISel::Select(SDNode *N) {
       }
     }
     if (N->getValueType(0) == MVT::i64 &&
-        trySelectShrpPair(N, N->getOperand(0), N->getOperand(1)))
+        (trySelectShrpPair(N, N->getOperand(0), N->getOperand(1)) ||
+         trySelectDisjointDep(N, N->getOperand(0), N->getOperand(1),
+                              /*IsAdd=*/true)))
       return;
     break;
   }
@@ -1739,7 +1866,9 @@ void IA64DAGToDAGISel::Select(SDNode *N) {
       return;
     }
     if (N->getValueType(0) == MVT::i64 &&
-        trySelectShrpPair(N, N->getOperand(0), N->getOperand(1)))
+        (trySelectShrpPair(N, N->getOperand(0), N->getOperand(1)) ||
+         trySelectDisjointDep(N, N->getOperand(0), N->getOperand(1),
+                              /*IsAdd=*/false)))
       return;
     break;
   }
@@ -2247,7 +2376,7 @@ void IA64DAGToDAGISel::Select(SDNode *N) {
     case MVT::i32:
       Opc = IsPureRelease ? IA64::PSEUDO_CMPXCHG4_REL
                           : IA64::PSEUDO_CMPXCHG4_ACQ;
-      ZxtOpc = IA64::ZXT4;
+      ZxtOpc = IA64::ADDP4;
       break;
     case MVT::i64:
       Opc = IsPureRelease ? IA64::PSEUDO_CMPXCHG8_REL
@@ -2259,7 +2388,11 @@ void IA64DAGToDAGISel::Select(SDNode *N) {
 
     // cmpxchg{1,2,4} compares the full 64-bit ar.ccv against the zero-extended
     // memory value, so zero-extend CmpVal before PSEUDO_CMPXCHG*.
-    if (ZxtOpc != 0)
+    if (ZxtOpc == IA64::ADDP4)
+      CmpVal = SDValue(CurDAG->getMachineNode(IA64::ADDP4, DL, MVT::i64,
+                                              CmpVal, getR0(), getP0()),
+                       0);
+    else if (ZxtOpc != 0)
       CmpVal = SDValue(
           CurDAG->getMachineNode(ZxtOpc, DL, MVT::i64, CmpVal, getP0()), 0);
 

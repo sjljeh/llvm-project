@@ -863,6 +863,27 @@ bool canSwapInGroup(const PendingInst &X, const PendingInst &Y,
       !IA64::isUncondPredWriter(X.TSFlags) &&
       !IA64::isUncondPredWriter(Y.TSFlags);
 
+  // Never move a predicate writer Y ahead of a predicated instruction X when Y
+  // overwrites a predicate P that is mutually exclusive with X.QualPred; doing
+  // so places Y between an earlier (P)-guarded instruction and X, invalidating
+  // the (P, X.QualPred) mutex relation in IA64MCChecker / assembler DV checks.
+  if (X.QualPred != 0 && X.QualPredMutex != 0) {
+    unsigned YOpc = MY.getOpcode();
+    if (YOpc == IA64::MOV_TO_PR || YOpc == IA64::MOV_TO_PR_ROT ||
+        YOpc == IA64::CLRRRB || YOpc == IA64::CLRRRB_PR)
+      return false;
+    for (const MachineOperand &MOY : MY.operands()) {
+      if (!MOY.isReg() || !MOY.isDef() || !MOY.getReg().isPhysical())
+        continue;
+      MCRegister RY = MOY.getReg().asMCReg();
+      if (RY >= IA64::P1 && RY <= IA64::P63) {
+        unsigned PNum = RY - IA64::P0;
+        if ((X.QualPredMutex & (1ULL << PNum)) != 0)
+          return false;
+      }
+    }
+  }
+
   // Check pairwise physical register overlaps (skipping hardwired constant
   // registers r0, f0, f1, p0).
   for (const MachineOperand &MOX : MX.operands()) {
@@ -2169,12 +2190,6 @@ int getDPSlotAffinityPenalty(const PendingInst &P, IA64::UnitKind SlotU,
       Pen -= 90;
     else if (SlotU == IA64::UnitI)
       Pen += 90;
-  }
-  if (P.IsDualUnitChkS) {
-    if (SlotU == IA64::UnitM)
-      Pen -= 4;
-    else if (SlotU == IA64::UnitI)
-      Pen += 4;
   }
   if (P.Unit == IA64::UnitB)
     Pen -= static_cast<int>(SlotIdx) * 4;
@@ -3758,16 +3773,19 @@ bool packRunCrossGroupDP(MachineBasicBlock &MBB,
     ArrayRef<PendingInst> GroupSlice(Pending.data() + GI.Start, K);
 
     // Check whether bridging from Group G to Group G+1 is legally permitted
-    // (respecting SCRA unwind FrameSetup/FrameDestroy separation and
-    // MustBeFirst / MustBeLast / epilogue SP-restore anchors).
+    // (respecting SCRA unwind FrameSetup/FrameDestroy separation, MustBeFirst /
+    // MustBeLast / epilogue SP-restore anchors, and keeping `chk.s` stop groups
+    // ending on a bundle boundary while still allowing incoming bridges into
+    // `NextGI` when `NextGI.HasChkS` is true).
     bool CanBridgeOut = false;
     if (G + 1 < M && K <= 12) {
       const StopGroupInfo &NextGI = Groups[G + 1];
       unsigned NextK = NextGI.End - NextGI.Start;
       if (NextK <= 12 && !GI.HasMustBeLast && !GI.HasSpRestore &&
-          !NextGI.HasMustBeFirst && !NextGI.HasSpRestore &&
+          !GI.HasChkS && !NextGI.HasMustBeFirst && !NextGI.HasSpRestore &&
           !(GI.HasFrameSetup && NextGI.HasFrameDestroy) &&
-          !(GI.HasFrameDestroy && NextGI.HasFrameSetup)) {
+          !(GI.HasFrameDestroy && NextGI.HasFrameSetup) &&
+          !(GI.HasFrameDestroy && NextGI.HasChkS)) {
         CanBridgeOut = true;
       }
     }

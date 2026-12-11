@@ -79,6 +79,8 @@ STATISTIC(NumSpecChainedHoisted,
           "Number of IA-64 chained 2-deep speculative loads hoisted");
 STATISTIC(NumSpecSharedChkSElided,
           "Number of IA-64 depth-1 chk.s elided via NaT-propagating chained chk.s");
+STATISTIC(NumSpecNatMerged,
+          "Number of IA-64 speculative checks merged via NaT propagation");
 STATISTIC(NumSpecDstRenamed,
           "Number of IA-64 speculative loads enabled via scratch DstReg renaming");
 STATISTIC(NumChkSSunk,
@@ -118,13 +120,20 @@ static bool isPseudoChkSChain2(unsigned Opc) {
          Opc == IA64::PSEUDO_CHK_S_CHAIN2_FP;
 }
 
+static bool isPseudoChkSGroup(unsigned Opc) {
+  return Opc == IA64::PSEUDO_CHK_S_GROUP_INT ||
+         Opc == IA64::PSEUDO_CHK_S_GROUP_FP;
+}
+
 static bool isPseudoChkS(unsigned Opc) {
   return Opc == IA64::PSEUDO_CHK_S_INT || Opc == IA64::PSEUDO_CHK_S_FP ||
-         isPseudoChkSChain2(Opc);
+         isPseudoChkSChain2(Opc) || isPseudoChkSGroup(Opc);
 }
 
 static bool isPseudoChkSFP(unsigned Opc) {
-  return Opc == IA64::PSEUDO_CHK_S_FP || Opc == IA64::PSEUDO_CHK_S_CHAIN2_FP;
+  return Opc == IA64::PSEUDO_CHK_S_FP ||
+         Opc == IA64::PSEUDO_CHK_S_CHAIN2_FP ||
+         Opc == IA64::PSEUDO_CHK_S_GROUP_FP;
 }
 
 static bool isRealChkSOpcode(unsigned Opc) {
@@ -132,7 +141,9 @@ static bool isRealChkSOpcode(unsigned Opc) {
 }
 
 static MCRegister getPseudoChkSQP(const MachineInstr &MI) {
-  unsigned Idx = isPseudoChkSChain2(MI.getOpcode()) ? 12U : 4U;
+  unsigned Opc = MI.getOpcode();
+  unsigned Idx =
+      isPseudoChkSChain2(Opc) ? 12U : (isPseudoChkSGroup(Opc) ? 2U : 4U);
   return MI.getOperand(Idx).getReg().asMCReg();
 }
 
@@ -143,9 +154,29 @@ getPseudoChkSWatchRegs(const MachineInstr &MI,
   CheckedRegs.clear();
   AddrBaseRegs.clear();
   MCRegister ChkReg = MI.getOperand(0).getReg().asMCReg();
-  MCRegister AddrReg = MI.getOperand(1).getReg().asMCReg();
   if (ChkReg != IA64::R0)
     CheckedRegs.push_back(ChkReg);
+
+  if (isPseudoChkSGroup(MI.getOpcode())) {
+    for (unsigned I = 3, E = MI.getNumOperands(); I < E; ++I) {
+      const MachineOperand &MO = MI.getOperand(I);
+      if (!MO.isReg() || !MO.getReg().isPhysical())
+        continue;
+      MCRegister R = MO.getReg().asMCReg();
+      if (R == IA64::R0 || R == IA64::F0 || R == IA64::F1 || R == IA64::P0)
+        continue;
+      if (MO.isDef()) {
+        if (!llvm::is_contained(CheckedRegs, R))
+          CheckedRegs.push_back(R);
+      } else if (MO.readsReg()) {
+        if (!llvm::is_contained(AddrBaseRegs, R))
+          AddrBaseRegs.push_back(R);
+      }
+    }
+    return;
+  }
+
+  MCRegister AddrReg = MI.getOperand(1).getReg().asMCReg();
   if (AddrReg != IA64::R0)
     AddrBaseRegs.push_back(AddrReg);
 
@@ -194,6 +225,7 @@ static bool extractMidAddrOpDesc(const MachineInstr &MI, MidAddrOpDesc &Out) {
     Out.Src1 = MI.getOperand(2).getReg().asMCReg();
     return true;
   case IA64::ADD:
+  case IA64::ADDP4:
     if (MI.getNumOperands() < 4 || !MI.getOperand(1).isReg() ||
         !MI.getOperand(2).isReg() || !MI.getOperand(1).getReg().isPhysical() ||
         !MI.getOperand(2).getReg().isPhysical())
@@ -262,7 +294,8 @@ static void emitMidAddrOp(MachineBasicBlock &BB,
         .addReg(PredReg);
     return;
   case IA64::ADD:
-    BuildMI(BB, InsertPt, DL, TII.get(IA64::ADD), DstReg)
+  case IA64::ADDP4:
+    BuildMI(BB, InsertPt, DL, TII.get(Desc.Opc), DstReg)
         .addReg(Desc.Src1)
         .addReg(Desc.Src2)
         .addReg(PredReg);
@@ -387,8 +420,8 @@ static bool isWritableSpecDstReg(MCRegister Reg, bool IsFP,
 }
 
 static bool isGuaranteedSafeLoad(const MachineInstr &MI,
-                                 const IA64InstrInfo &TII,
-                                 MCRegister AddrReg) {
+                                 const IA64InstrInfo &TII, MCRegister AddrReg,
+                                 bool AllowConstantPool = true) {
   if (AddrReg == IA64::R12 || AddrReg == IA64::R1)
     return true;
   int FI = 0;
@@ -398,7 +431,8 @@ static bool isGuaranteedSafeLoad(const MachineInstr &MI,
     bool AllSafePSV = true;
     for (const MachineMemOperand *MMO : MI.memoperands()) {
       const PseudoSourceValue *PSV = MMO->getPseudoValue();
-      if (!PSV || (!PSV->isGOT() && !PSV->isConstantPool() &&
+      if (!PSV || (!PSV->isGOT() &&
+                   !(AllowConstantPool && PSV->isConstantPool()) &&
                    PSV->kind() != PseudoSourceValue::FixedStack &&
                    PSV->kind() != PseudoSourceValue::Stack)) {
         AllSafePSV = false;
@@ -459,6 +493,38 @@ static bool isIndirectBrCallOpcode(unsigned Opc) {
   }
 }
 
+static bool isDirectBrRetOpcode(unsigned Opc) {
+  switch (Opc) {
+  case IA64::BR_RET_SPTK_FEW:
+  case IA64::BR_RET_SPTK_FEW_CLR:
+  case IA64::BR_RET_SPTK_MANY:
+  case IA64::BR_RET_SPTK_MANY_CLR:
+  case IA64::BR_RET_SPNT_FEW:
+  case IA64::BR_RET_SPNT_FEW_CLR:
+  case IA64::BR_RET_SPNT_MANY:
+  case IA64::BR_RET_SPNT_MANY_CLR:
+  case IA64::BR_RET_DPTK_FEW:
+  case IA64::BR_RET_DPTK_FEW_CLR:
+  case IA64::BR_RET_DPTK_MANY:
+  case IA64::BR_RET_DPTK_MANY_CLR:
+  case IA64::BR_RET_DPNT_FEW:
+  case IA64::BR_RET_DPNT_FEW_CLR:
+  case IA64::BR_RET_DPNT_MANY:
+  case IA64::BR_RET_DPNT_MANY_CLR:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static bool isDirectUncondBrRet(const MachineInstr &MI) {
+  if (!isDirectBrRetOpcode(MI.getOpcode()))
+    return false;
+  int PIdx = MI.findFirstPredOperandIdx();
+  return PIdx >= 0 && MI.getOperand(PIdx).isReg() &&
+         MI.getOperand(PIdx).getReg() == IA64::P0;
+}
+
 static bool clobbersViaRegMask(const MachineInstr &MI, MCRegister Reg) {
   for (const MachineOperand &MO : MI.operands()) {
     if (MO.isRegMask() && MO.clobbersPhysReg(Reg))
@@ -489,6 +555,7 @@ static bool isHoistableAddrOp(const MachineInstr &MI, MCRegister &OutDst,
   switch (Opc) {
   case IA64::ADDS:
   case IA64::ADD:
+  case IA64::ADDP4:
   case IA64::SHLADD:
   case IA64::ZXT1:
   case IA64::ZXT2:
@@ -747,6 +814,10 @@ static void recordRegAccesses(const MachineInstr &MI,
   }
 }
 
+static bool mergeNatPropagatingChecks(MachineFunction &MF,
+                                      const IA64InstrInfo &TII,
+                                      const TargetRegisterInfo *TRI);
+
 static bool runIA64ControlSpec(MachineFunction &MF) {
   if (!EnableIA64ControlSpec)
     return false;
@@ -841,6 +912,7 @@ static bool runIA64ControlSpec(MachineFunction &MF) {
       MachineBasicBlock *HotSucc = nullptr;
       MachineBasicBlock *SideExit = nullptr;
       LivePhysRegs SideExitLive(*TRI);
+      BranchProbability HotProb = BranchProbability(3, 4);
       bool LowProbEdge = false;
 
       if (IsEarlyReturnGuard) {
@@ -870,7 +942,7 @@ static bool runIA64ControlSpec(MachineFunction &MF) {
         BranchProbability P0 = getProb(SuccIt0);
         BranchProbability P1 = getProb(SuccIt1);
 
-        BranchProbability HotProb = BranchProbability::getZero();
+        HotProb = BranchProbability::getZero();
         if (Elig0 && Elig1) {
           if (P0 > P1 || (P0 == P1 && DstMBB.isLayoutSuccessor(S0))) {
             HotSucc = S0;
@@ -1142,6 +1214,38 @@ static bool runIA64ControlSpec(MachineFunction &MF) {
           if (NewCyc > BaseCyc) {
             recordAndSkip();
             continue;
+          }
+        } else {
+          // First-hop profitability check (HotProb >= 1/2): require either free
+          // M-port headroom in DstMBB, or HotProb >= 5/8 (including early-ret
+          // guards) with a near consumer within 5 non-debug ops so hoisting
+          // hides real load-use latency rather than adding an extra cycle to an
+          // M-saturated predecessor.
+          unsigned BaseCyc = TII.estimateBlockResourceCycles(DstMBB);
+          unsigned NewCyc = TII.estimateBlockResourceCycles(DstMBB, {&MI});
+          if (NewCyc > BaseCyc) {
+            bool Profitable = false;
+            if (IsEarlyReturnGuard || HotProb >= BranchProbability(5, 8)) {
+              unsigned Dist = 0;
+              for (auto UIt = std::next(MI.getIterator()),
+                        UEnd = HotSucc->instr_end();
+                   UIt != UEnd && Dist < 5; ++UIt) {
+                if (UIt->isDebugInstr() || UIt->isMetaInstruction())
+                  continue;
+                ++Dist;
+                if (UIt->readsRegister(DstReg, TRI)) {
+                  Profitable = true;
+                  break;
+                }
+                if (!TII.isPredicated(*UIt) &&
+                    UIt->modifiesRegister(DstReg, TRI))
+                  break;
+              }
+            }
+            if (!Profitable) {
+              recordAndSkip();
+              continue;
+            }
           }
         }
 
@@ -1780,8 +1884,10 @@ static bool runIA64ControlSpec(MachineFunction &MF) {
       break;
   }
 
-  if (Changed)
+  if (Changed) {
+    mergeNatPropagatingChecks(MF, TII, TRI);
     sinkPseudoChkS(MF, TRI);
+  }
 
   return Changed;
 }
@@ -1790,11 +1896,758 @@ static bool runIA64ControlSpec(MachineFunction &MF) {
 // PostMachineScheduler DAG Mutation: 0-Cycle `chk.s` Consumer Co-Scheduling
 //===----------------------------------------------------------------------===//
 
+struct NatCombineOpDesc {
+  uint16_t Opc = 0;
+  bool IsFP = false;
+  MCRegister Dst;
+  MCRegister Srcs[3] = {};
+  uint8_t NumSrcs = 0;
+  int64_t Imms[3] = {0, 0, 0};
+  uint8_t NumImms = 0;
+};
+
+static bool isHardwiredSpecConstReg(MCRegister R) {
+  return R == IA64::R0 || R == IA64::F0 || R == IA64::F1 || R == IA64::P0;
+}
+
+static uint8_t encodeGroupOpReg(
+    MCRegister R, const DenseMap<MCRegister, uint8_t> &RegToOpIdx) {
+  if (R == IA64::R0)
+    return IA64MachineFunctionInfo::ChkSOpR0;
+  if (R == IA64::F0)
+    return IA64MachineFunctionInfo::ChkSOpF0;
+  if (R == IA64::F1)
+    return IA64MachineFunctionInfo::ChkSOpF1;
+  auto It = RegToOpIdx.find(R);
+  assert(It != RegToOpIdx.end() && "Missing operand index for ChkSGroup reg");
+  return It->second;
+}
+
+static MCRegister decodeGroupOpReg(const MachineInstr &ChkPseudo,
+                                   uint8_t OpIdx) {
+  if (OpIdx == IA64MachineFunctionInfo::ChkSOpR0)
+    return IA64::R0;
+  if (OpIdx == IA64MachineFunctionInfo::ChkSOpF0)
+    return IA64::F0;
+  if (OpIdx == IA64MachineFunctionInfo::ChkSOpF1)
+    return IA64::F1;
+  assert(OpIdx < ChkPseudo.getNumOperands() &&
+         ChkPseudo.getOperand(OpIdx).isReg() &&
+         "Invalid ChkSGroup operand index");
+  return ChkPseudo.getOperand(OpIdx).getReg().asMCReg();
+}
+
+/// Match an unpredicated pure NaT-propagating integer or FP combine instruction
+/// per Intel Itanium SDM Vol. 1 §5.5 & Vol. 3.
+static bool extractNatCombineOp(const MachineInstr &MI,
+                                const IA64InstrInfo &TII, bool AllowFP,
+                                NatCombineOpDesc &Out) {
+  Out = NatCombineOpDesc{};
+  if (MI.getFlag(MachineInstr::FrameSetup) ||
+      MI.getFlag(MachineInstr::FrameDestroy) || TII.isPredicated(MI))
+    return false;
+  if (MI.getNumOperands() < 3 || !MI.getOperand(0).isReg() ||
+      !MI.getOperand(0).isDef() || !MI.getOperand(0).getReg().isPhysical())
+    return false;
+  int PIdx = MI.findFirstPredOperandIdx();
+  if (PIdx < 0 || !MI.getOperand(PIdx).isReg() ||
+      MI.getOperand(PIdx).getReg() != IA64::P0)
+    return false;
+
+  MCRegister Dst = MI.getOperand(0).getReg().asMCReg();
+  if (isHardwiredSpecConstReg(Dst))
+    return false;
+
+  auto getPhysSrc = [&](unsigned Idx, MCRegister &RegOut) -> bool {
+    if (Idx >= MI.getNumOperands())
+      return false;
+    const MachineOperand &MO = MI.getOperand(Idx);
+    if (!MO.isReg() || MO.isUndef() || !MO.getReg().isPhysical())
+      return false;
+    RegOut = MO.getReg().asMCReg();
+    return true;
+  };
+
+  unsigned Opc = MI.getOpcode();
+  Out.Opc = static_cast<uint16_t>(Opc);
+  Out.Dst = Dst;
+
+  switch (Opc) {
+  // Binary RR integer ALU / shift / mix: (dst, r2, r3, qp).
+  case IA64::ADD:
+  case IA64::ADD_1:
+  case IA64::SUB:
+  case IA64::SUB_1:
+  case IA64::ADDP4:
+  case IA64::AND:
+  case IA64::OR:
+  case IA64::XOR:
+  case IA64::ANDCM:
+  case IA64::SHL:
+  case IA64::SHR:
+  case IA64::SHR_U:
+  case IA64::MIX1_L:
+  case IA64::MIX1_R:
+  case IA64::MIX2_L:
+  case IA64::MIX2_R:
+  case IA64::MIX4_L:
+  case IA64::MIX4_R:
+    if (!getPhysSrc(1, Out.Srcs[0]) || !getPhysSrc(2, Out.Srcs[1]))
+      return false;
+    Out.NumSrcs = 2;
+    return true;
+
+  // Binary Imm-Reg integer ALU: (dst, imm, r3, qp).
+  case IA64::ADDS:
+  case IA64::ADDP4_IMM:
+  case IA64::SUB_IMM:
+  case IA64::AND_IMM:
+  case IA64::ANDCM_IMM:
+  case IA64::OR_IMM:
+  case IA64::XOR_IMM:
+    if (!MI.getOperand(1).isImm() || !getPhysSrc(2, Out.Srcs[0]))
+      return false;
+    // Reject pure constant moves (`adds r = imm, r0`) which do not propagate NaT.
+    if (Out.Srcs[0] == IA64::R0)
+      return false;
+    Out.Imms[0] = MI.getOperand(1).getImm();
+    Out.NumSrcs = 1;
+    Out.NumImms = 1;
+    return true;
+
+  // Unary sign/zero extend: (dst, r3, qp).
+  case IA64::ZXT1:
+  case IA64::ZXT2:
+  case IA64::ZXT4:
+  case IA64::SXT1:
+  case IA64::SXT2:
+  case IA64::SXT4:
+    if (!getPhysSrc(1, Out.Srcs[0]) || Out.Srcs[0] == IA64::R0)
+      return false;
+    Out.NumSrcs = 1;
+    return true;
+
+  // Shift-left-and-add: (dst, r2, ct2, r3, qp).
+  case IA64::SHLADD:
+  case IA64::SHLADDP4:
+    if (!getPhysSrc(1, Out.Srcs[0]) || !MI.getOperand(2).isImm() ||
+        !getPhysSrc(3, Out.Srcs[1]))
+      return false;
+    Out.Imms[0] = MI.getOperand(2).getImm();
+    Out.NumSrcs = 2;
+    Out.NumImms = 1;
+    return true;
+
+  // Deposit reg-reg: (dst, r2, r3, pos6, len4, qp).
+  case IA64::DEP:
+    if (!getPhysSrc(1, Out.Srcs[0]) || !getPhysSrc(2, Out.Srcs[1]) ||
+        !MI.getOperand(3).isImm() || !MI.getOperand(4).isImm())
+      return false;
+    Out.Imms[0] = MI.getOperand(3).getImm();
+    Out.Imms[1] = MI.getOperand(4).getImm();
+    Out.NumSrcs = 2;
+    Out.NumImms = 2;
+    return true;
+
+  // Zero-deposit / extract: (dst, r2/r3, pos6, len6, qp).
+  case IA64::DEP_Z:
+  case IA64::EXTR:
+  case IA64::EXTR_U:
+    if (!getPhysSrc(1, Out.Srcs[0]) || !MI.getOperand(2).isImm() ||
+        !MI.getOperand(3).isImm() || Out.Srcs[0] == IA64::R0)
+      return false;
+    Out.Imms[0] = MI.getOperand(2).getImm();
+    Out.Imms[1] = MI.getOperand(3).getImm();
+    Out.NumSrcs = 1;
+    Out.NumImms = 2;
+    return true;
+
+  // Shift right pair: (dst, r2, r3, count6, qp).
+  case IA64::SHRP:
+    if (!getPhysSrc(1, Out.Srcs[0]) || !getPhysSrc(2, Out.Srcs[1]) ||
+        !MI.getOperand(3).isImm())
+      return false;
+    Out.Imms[0] = MI.getOperand(3).getImm();
+    Out.NumSrcs = 2;
+    Out.NumImms = 1;
+    return true;
+
+  // Deposit imm1: (dst, imm1, r3, pos6, len6, qp).
+  case IA64::DEP_IMM1:
+    if (!MI.getOperand(1).isImm() || !getPhysSrc(2, Out.Srcs[0]) ||
+        !MI.getOperand(3).isImm() || !MI.getOperand(4).isImm() ||
+        Out.Srcs[0] == IA64::R0)
+      return false;
+    Out.Imms[0] = MI.getOperand(1).getImm();
+    Out.Imms[1] = MI.getOperand(3).getImm();
+    Out.Imms[2] = MI.getOperand(4).getImm();
+    Out.NumSrcs = 1;
+    Out.NumImms = 3;
+    return true;
+
+  // FP FMA/FMS/FNMA (NaTVal propagation): (dst, f3, f4, f2, qp).
+  case IA64::FMA_S0:
+  case IA64::FMA_S1:
+  case IA64::FMA_S2:
+  case IA64::FMA_S3:
+  case IA64::FMA_S_S0:
+  case IA64::FMA_S_S1:
+  case IA64::FMA_S_S2:
+  case IA64::FMA_S_S3:
+  case IA64::FMA_D_S0:
+  case IA64::FMA_D_S1:
+  case IA64::FMA_D_S2:
+  case IA64::FMA_D_S3:
+  case IA64::FMS_S0:
+  case IA64::FMS_S1:
+  case IA64::FMS_S2:
+  case IA64::FMS_S3:
+  case IA64::FMS_S_S0:
+  case IA64::FMS_S_S1:
+  case IA64::FMS_S_S2:
+  case IA64::FMS_S_S3:
+  case IA64::FMS_D_S0:
+  case IA64::FMS_D_S1:
+  case IA64::FMS_D_S2:
+  case IA64::FMS_D_S3:
+  case IA64::FNMA_S0:
+  case IA64::FNMA_S1:
+  case IA64::FNMA_S2:
+  case IA64::FNMA_S3:
+  case IA64::FNMA_S_S0:
+  case IA64::FNMA_S_S1:
+  case IA64::FNMA_S_S2:
+  case IA64::FNMA_S_S3:
+  case IA64::FNMA_D_S0:
+  case IA64::FNMA_D_S1:
+  case IA64::FNMA_D_S2:
+  case IA64::FNMA_D_S3:
+    if (!AllowFP)
+      return false;
+    if (!getPhysSrc(1, Out.Srcs[0]) || !getPhysSrc(2, Out.Srcs[1]) ||
+        !getPhysSrc(3, Out.Srcs[2]))
+      return false;
+    Out.IsFP = true;
+    Out.NumSrcs = 3;
+    return true;
+
+  default:
+    return false;
+  }
+}
+
+static void emitGroupCombineStep(MachineBasicBlock &BB,
+                                 MachineBasicBlock::iterator InsertPt,
+                                 const DebugLoc &DL,
+                                 const IA64MachineFunctionInfo::ChkSGroupStep &S,
+                                 const MachineInstr &ChkPseudo,
+                                 MCRegister PredReg, const IA64InstrInfo &TII) {
+  MCRegister Dst = decodeGroupOpReg(ChkPseudo, S.DstOpIdx);
+  unsigned Opc = S.Opc;
+  switch (Opc) {
+  case IA64::ADD:
+  case IA64::ADD_1:
+  case IA64::SUB:
+  case IA64::SUB_1:
+  case IA64::ADDP4:
+  case IA64::AND:
+  case IA64::OR:
+  case IA64::XOR:
+  case IA64::ANDCM:
+  case IA64::SHL:
+  case IA64::SHR:
+  case IA64::SHR_U:
+  case IA64::MIX1_L:
+  case IA64::MIX1_R:
+  case IA64::MIX2_L:
+  case IA64::MIX2_R:
+  case IA64::MIX4_L:
+  case IA64::MIX4_R:
+    BuildMI(BB, InsertPt, DL, TII.get(Opc), Dst)
+        .addReg(decodeGroupOpReg(ChkPseudo, S.SrcOpIdx[0]))
+        .addReg(decodeGroupOpReg(ChkPseudo, S.SrcOpIdx[1]))
+        .addReg(PredReg);
+    return;
+
+  case IA64::ADDS:
+  case IA64::ADDP4_IMM:
+  case IA64::SUB_IMM:
+  case IA64::AND_IMM:
+  case IA64::ANDCM_IMM:
+  case IA64::OR_IMM:
+  case IA64::XOR_IMM:
+    BuildMI(BB, InsertPt, DL, TII.get(Opc), Dst)
+        .addImm(S.Imms[0])
+        .addReg(decodeGroupOpReg(ChkPseudo, S.SrcOpIdx[0]))
+        .addReg(PredReg);
+    return;
+
+  case IA64::ZXT1:
+  case IA64::ZXT2:
+  case IA64::ZXT4:
+  case IA64::SXT1:
+  case IA64::SXT2:
+  case IA64::SXT4:
+    BuildMI(BB, InsertPt, DL, TII.get(Opc), Dst)
+        .addReg(decodeGroupOpReg(ChkPseudo, S.SrcOpIdx[0]))
+        .addReg(PredReg);
+    return;
+
+  case IA64::SHLADD:
+  case IA64::SHLADDP4:
+    BuildMI(BB, InsertPt, DL, TII.get(Opc), Dst)
+        .addReg(decodeGroupOpReg(ChkPseudo, S.SrcOpIdx[0]))
+        .addImm(S.Imms[0])
+        .addReg(decodeGroupOpReg(ChkPseudo, S.SrcOpIdx[1]))
+        .addReg(PredReg);
+    return;
+
+  case IA64::DEP:
+    BuildMI(BB, InsertPt, DL, TII.get(Opc), Dst)
+        .addReg(decodeGroupOpReg(ChkPseudo, S.SrcOpIdx[0]))
+        .addReg(decodeGroupOpReg(ChkPseudo, S.SrcOpIdx[1]))
+        .addImm(S.Imms[0])
+        .addImm(S.Imms[1])
+        .addReg(PredReg);
+    return;
+
+  case IA64::DEP_Z:
+  case IA64::EXTR:
+  case IA64::EXTR_U:
+    BuildMI(BB, InsertPt, DL, TII.get(Opc), Dst)
+        .addReg(decodeGroupOpReg(ChkPseudo, S.SrcOpIdx[0]))
+        .addImm(S.Imms[0])
+        .addImm(S.Imms[1])
+        .addReg(PredReg);
+    return;
+
+  case IA64::SHRP:
+    BuildMI(BB, InsertPt, DL, TII.get(Opc), Dst)
+        .addReg(decodeGroupOpReg(ChkPseudo, S.SrcOpIdx[0]))
+        .addReg(decodeGroupOpReg(ChkPseudo, S.SrcOpIdx[1]))
+        .addImm(S.Imms[0])
+        .addReg(PredReg);
+    return;
+
+  case IA64::DEP_IMM1:
+    BuildMI(BB, InsertPt, DL, TII.get(Opc), Dst)
+        .addImm(S.Imms[0])
+        .addReg(decodeGroupOpReg(ChkPseudo, S.SrcOpIdx[0]))
+        .addImm(S.Imms[1])
+        .addImm(S.Imms[2])
+        .addReg(PredReg);
+    return;
+
+  default:
+    // FP FMA/FMS/FNMA ternary forms.
+    BuildMI(BB, InsertPt, DL, TII.get(Opc), Dst)
+        .addReg(decodeGroupOpReg(ChkPseudo, S.SrcOpIdx[0]))
+        .addReg(decodeGroupOpReg(ChkPseudo, S.SrcOpIdx[1]))
+        .addReg(decodeGroupOpReg(ChkPseudo, S.SrcOpIdx[2]))
+        .addReg(PredReg);
+    return;
+  }
+}
+
+/// Merge 2..4 unpredicated non-post-inc `PSEUDO_CHK_S_{INT,FP}` checks whose
+/// values feed a single pure NaT-propagating combine tree (e.g. 4-byte
+/// unaligned `ld1.s + dep` assembly or `ld.s + ld.s + add`) into ONE shared
+/// `PSEUDO_CHK_S_GROUP_{INT,FP}` on the combined result register, replaying
+/// the loads and combine ops in a single cold recovery block.
+static bool mergeNatPropagatingChecks(MachineFunction &MF,
+                                      const IA64InstrInfo &TII,
+                                      const TargetRegisterInfo *TRI) {
+  auto *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>();
+  if (!IA64MFI)
+    return false;
+  const MachineRegisterInfo &MRI = MF.getRegInfo();
+  const bool AllowFP = !MF.getFunction().hasFnAttribute(Attribute::StrictFP);
+
+  struct ReplayStepLocal {
+    bool IsLoad = false;
+    uint16_t Opc = 0;
+    MCRegister Dst;
+    MCRegister Srcs[3] = {};
+    uint8_t NumSrcs = 0;
+    int64_t Imms[3] = {0, 0, 0};
+    uint8_t NumImms = 0;
+    MachineInstr *OrigChkMI = nullptr;
+  };
+
+  struct ReplayTree {
+    bool IsFP = false;
+    MCRegister CurReg;
+    unsigned LoadCount = 0;
+    unsigned OpCount = 0;
+    MachineInstr *LastAnchorMI = nullptr;
+    SmallVector<ReplayStepLocal, 11> Steps;
+    SmallSet<MCRegister, 8> RequiredLiveInputs;
+    SmallSet<MCRegister, 8> WrittenRegs;
+  };
+
+  bool Changed = false;
+  for (MachineBasicBlock &MBB : MF) {
+    unsigned ChkCount = 0;
+    for (const MachineInstr &MI : MBB) {
+      unsigned Opc = MI.getOpcode();
+      if ((Opc == IA64::PSEUDO_CHK_S_INT || Opc == IA64::PSEUDO_CHK_S_FP) &&
+          MI.getOperand(3).getImm() == 0 &&
+          MI.getOperand(4).getReg() == IA64::P0)
+        ++ChkCount;
+    }
+    if (ChkCount < 2)
+      continue;
+
+    LivePhysRegs MBBLiveOut(*TRI);
+    MBBLiveOut.addLiveOuts(MBB);
+
+    auto isRegLiveAfter = [&](const MachineInstr &AfterMI,
+                              MCRegister R) -> bool {
+      for (MachineBasicBlock::const_instr_iterator
+               Fwd = std::next(AfterMI.getIterator()),
+               End = MBB.instr_end();
+           Fwd != End; ++Fwd) {
+        if (Fwd->isDebugInstr() || Fwd->isMetaInstruction())
+          continue;
+        if (Fwd->readsRegister(R, TRI))
+          return true;
+        if (Fwd->modifiesRegister(R, TRI) && !TII.isPredicated(*Fwd))
+          return false;
+      }
+      return MBBLiveOut.contains(R);
+    };
+
+    bool MBBChanged = false;
+    DenseMap<MCRegister, ReplayTree> ActiveTrees;
+
+    auto commitTree = [&](const ReplayTree &T) {
+      if (T.LoadCount < 2 || !T.LastAnchorMI)
+        return;
+
+      unsigned GroupOpc = T.IsFP ? IA64::PSEUDO_CHK_S_GROUP_FP
+                                 : IA64::PSEUDO_CHK_S_GROUP_INT;
+      auto InsertPt = std::next(T.LastAnchorMI->getIterator());
+      auto ChkMIB = BuildMI(MBB, InsertPt, T.LastAnchorMI->getDebugLoc(),
+                            TII.get(GroupOpc))
+                        .addReg(T.CurReg)
+                        .addImm(0)
+                        .addReg(IA64::P0);
+
+      DenseMap<MCRegister, uint8_t> RegToOpIdx;
+      RegToOpIdx[T.CurReg] = 0;
+      uint8_t NextOpIdx = 3;
+
+      for (MCRegister InR : T.RequiredLiveInputs) {
+        if (isHardwiredSpecConstReg(InR) || RegToOpIdx.count(InR))
+          continue;
+        ChkMIB.addReg(InR, RegState::Implicit);
+        RegToOpIdx[InR] = NextOpIdx++;
+      }
+      for (MCRegister WrR : T.WrittenRegs) {
+        if (WrR == T.CurReg || isHardwiredSpecConstReg(WrR) ||
+            RegToOpIdx.count(WrR))
+          continue;
+        ChkMIB.addReg(WrR, RegState::ImplicitDefine | RegState::Dead |
+                               RegState::EarlyClobber);
+        RegToOpIdx[WrR] = NextOpIdx++;
+      }
+
+      IA64MachineFunctionInfo::ChkSGroupDesc Desc;
+      uint8_t CurMMOIdx = 0;
+      SmallVector<MachineInstr *, 4> ChksToErase;
+      for (const ReplayStepLocal &LS : T.Steps) {
+        IA64MachineFunctionInfo::ChkSGroupStep S;
+        S.IsLoad = LS.IsLoad;
+        S.Opc = LS.Opc;
+        S.DstOpIdx = encodeGroupOpReg(LS.Dst, RegToOpIdx);
+        S.NumSrcs = LS.NumSrcs;
+        for (unsigned K = 0; K < LS.NumSrcs; ++K)
+          S.SrcOpIdx[K] = encodeGroupOpReg(LS.Srcs[K], RegToOpIdx);
+        S.NumImms = LS.NumImms;
+        for (unsigned K = 0; K < LS.NumImms; ++K)
+          S.Imms[K] = LS.Imms[K];
+        if (LS.IsLoad && LS.OrigChkMI) {
+          S.FirstMMO = CurMMOIdx;
+          uint8_t Count = 0;
+          for (MachineMemOperand *MMO : LS.OrigChkMI->memoperands()) {
+            ChkMIB.addMemOperand(MMO);
+            ++Count;
+          }
+          S.NumMMOs = Count;
+          CurMMOIdx = static_cast<uint8_t>(CurMMOIdx + Count);
+          ChksToErase.push_back(LS.OrigChkMI);
+        }
+        Desc.Steps.push_back(S);
+      }
+
+      unsigned GroupID = IA64MFI->addChkSGroup(std::move(Desc));
+      ChkMIB.getInstr()->getOperand(1).setImm(static_cast<int64_t>(GroupID));
+
+      for (MachineInstr *OldChk : ChksToErase)
+        OldChk->eraseFromParent();
+
+      NumSpecNatMerged += (T.LoadCount - 1);
+      MBBChanged = true;
+    };
+
+    auto commitAndClearAll = [&]() {
+      SmallVector<MCRegister, 8> Keys;
+      for (const auto &KV : ActiveTrees)
+        Keys.push_back(KV.first);
+      for (MCRegister K : Keys) {
+        commitTree(ActiveTrees[K]);
+        ActiveTrees.erase(K);
+      }
+    };
+
+    auto invalidateAffectedTrees = [&](const MachineInstr &Inst,
+                                       MCRegister SkipRoot = MCRegister()) {
+      SmallVector<MCRegister, 8> ToEvict;
+      for (const auto &KV : ActiveTrees) {
+        MCRegister Root = KV.first;
+        if (Root == SkipRoot)
+          continue;
+        const ReplayTree &T = KV.second;
+        bool Conflict = Inst.readsRegister(Root, TRI) ||
+                        Inst.modifiesRegister(Root, TRI) ||
+                        clobbersViaRegMask(Inst, Root);
+        if (!Conflict) {
+          for (MCRegister InR : T.RequiredLiveInputs) {
+            if (Inst.modifiesRegister(InR, TRI) ||
+                clobbersViaRegMask(Inst, InR)) {
+              Conflict = true;
+              break;
+            }
+          }
+        }
+        if (!Conflict && Inst.mayStore()) {
+          for (const ReplayStepLocal &S : T.Steps) {
+            if (S.IsLoad && S.OrigChkMI &&
+                !TII.areMemAccessesTriviallyDisjoint(Inst, *S.OrigChkMI)) {
+              Conflict = true;
+              break;
+            }
+          }
+        }
+        if (Conflict)
+          ToEvict.push_back(Root);
+      }
+      for (MCRegister K : ToEvict) {
+        commitTree(ActiveTrees[K]);
+        ActiveTrees.erase(K);
+      }
+    };
+
+    for (auto It = MBB.begin(), End = MBB.end(); It != End;) {
+      MachineInstr &MI = *It++;
+      if (MI.isDebugInstr() || MI.isMetaInstruction())
+        continue;
+
+      unsigned Opc = MI.getOpcode();
+      // Start a singleton replay tree for each unpredicated non-post-inc
+      // PSEUDO_CHK_S_{INT,FP}.
+      if ((Opc == IA64::PSEUDO_CHK_S_INT || Opc == IA64::PSEUDO_CHK_S_FP) &&
+          MI.getOperand(3).getImm() == 0 &&
+          MI.getOperand(4).getReg() == IA64::P0) {
+        MCRegister Dst = MI.getOperand(0).getReg().asMCReg();
+        MCRegister Addr = MI.getOperand(1).getReg().asMCReg();
+        unsigned OrigOpc = static_cast<unsigned>(MI.getOperand(2).getImm());
+        invalidateAffectedTrees(MI);
+        if (Dst != Addr && !isHardwiredSpecConstReg(Dst) &&
+            !MRI.isReserved(Dst)) {
+          ReplayTree T;
+          T.IsFP = (Opc == IA64::PSEUDO_CHK_S_FP);
+          T.CurReg = Dst;
+          T.LoadCount = 1;
+          T.OpCount = 0;
+          T.LastAnchorMI = &MI;
+          ReplayStepLocal Step;
+          Step.IsLoad = true;
+          Step.Opc = static_cast<uint16_t>(OrigOpc);
+          Step.Dst = Dst;
+          Step.Srcs[0] = Addr;
+          Step.NumSrcs = 1;
+          Step.OrigChkMI = &MI;
+          T.Steps.push_back(Step);
+          if (!isHardwiredSpecConstReg(Addr))
+            T.RequiredLiveInputs.insert(Addr);
+          T.WrittenRegs.insert(Dst);
+          ActiveTrees[Dst] = std::move(T);
+        }
+        continue;
+      }
+
+      if (ActiveTrees.empty())
+        continue;
+
+      if (MI.isCall() || MI.isBranch() || MI.isReturn() || MI.isTerminator() ||
+          MI.isInlineAsm() || MI.isPosition() || MI.hasUnmodeledSideEffects() ||
+          MI.hasOrderedMemoryRef() || MI.getDesc().isTrap() ||
+          MI.getFlag(MachineInstr::FrameSetup) ||
+          MI.getFlag(MachineInstr::FrameDestroy) || isPseudoChkS(Opc)) {
+        commitAndClearAll();
+        continue;
+      }
+
+      bool HasVolOrAtom = false;
+      for (const MachineMemOperand *MMO : MI.memoperands()) {
+        if (MMO && (MMO->isVolatile() || MMO->isAtomic())) {
+          HasVolOrAtom = true;
+          break;
+        }
+      }
+      if (HasVolOrAtom) {
+        commitAndClearAll();
+        continue;
+      }
+
+      // Attempt to extend/merge active tree(s) through a pure NaT-propagating
+      // combine op (allowing OUT0..OUT7 as CDesc.Dst since IA64RSEFrameFinalizer
+      // remaps all operands on PSEUDO_CHK_S_GROUP_*).
+      NatCombineOpDesc CDesc;
+      auto isAllowedNatDst = [&](MCRegister R, bool IsFP) {
+        if (!R.isValid() || isHardwiredSpecConstReg(R))
+          return false;
+        if (!IsFP && R >= IA64::OUT0 && R <= IA64::OUT7)
+          return true;
+        return !MRI.isReserved(R);
+      };
+      if (extractNatCombineOp(MI, TII, AllowFP, CDesc) &&
+          isAllowedNatDst(CDesc.Dst, CDesc.IsFP)) {
+        SmallVector<MCRegister, 3> TreeSrcRoots;
+        SmallVector<MCRegister, 3> ExtSrcs;
+        bool TypeMismatch = false;
+        for (unsigned K = 0; K < CDesc.NumSrcs; ++K) {
+          MCRegister SR = CDesc.Srcs[K];
+          if (isHardwiredSpecConstReg(SR))
+            continue;
+          auto TIt = ActiveTrees.find(SR);
+          if (TIt != ActiveTrees.end()) {
+            if (TIt->second.IsFP != CDesc.IsFP) {
+              TypeMismatch = true;
+              break;
+            }
+            if (!llvm::is_contained(TreeSrcRoots, SR))
+              TreeSrcRoots.push_back(SR);
+          } else if (!llvm::is_contained(ExtSrcs, SR)) {
+            ExtSrcs.push_back(SR);
+          }
+        }
+
+        if (!TypeMismatch && !TreeSrcRoots.empty()) {
+          unsigned TotalLoads = 0;
+          unsigned TotalOps = 1;
+          for (MCRegister Root : TreeSrcRoots) {
+            TotalLoads += ActiveTrees[Root].LoadCount;
+            TotalOps += ActiveTrees[Root].OpCount;
+          }
+
+          bool Legal = (TotalLoads <= 4 && TotalOps <= 7);
+          // Verify ordered replay interference across TreeSrcRoots[0..k-1] + MI.
+          for (unsigned A = 0; Legal && A < TreeSrcRoots.size(); ++A) {
+            const ReplayTree &TA = ActiveTrees[TreeSrcRoots[A]];
+            for (MCRegister E : ExtSrcs) {
+              if (TA.WrittenRegs.contains(E)) {
+                Legal = false;
+                break;
+              }
+            }
+            for (unsigned B = A + 1; Legal && B < TreeSrcRoots.size(); ++B) {
+              const ReplayTree &TB = ActiveTrees[TreeSrcRoots[B]];
+              for (MCRegister InB : TB.RequiredLiveInputs) {
+                if (TA.WrittenRegs.contains(InB)) {
+                  Legal = false;
+                  break;
+                }
+              }
+              if (TB.WrittenRegs.contains(TA.CurReg))
+                Legal = false;
+            }
+          }
+
+          // Build candidate merged tree and verify RequiredLiveInputs are
+          // preserved past Dst and no clobbered intermediate escapes live.
+          ReplayTree Merged;
+          if (Legal) {
+            Merged.IsFP = CDesc.IsFP;
+            Merged.CurReg = CDesc.Dst;
+            Merged.LoadCount = TotalLoads;
+            Merged.OpCount = TotalOps;
+            Merged.LastAnchorMI = &MI;
+            for (MCRegister Root : TreeSrcRoots) {
+              const ReplayTree &T = ActiveTrees[Root];
+              Merged.Steps.append(T.Steps.begin(), T.Steps.end());
+              for (MCRegister InR : T.RequiredLiveInputs)
+                Merged.RequiredLiveInputs.insert(InR);
+              for (MCRegister WrR : T.WrittenRegs)
+                Merged.WrittenRegs.insert(WrR);
+            }
+            for (MCRegister E : ExtSrcs)
+              Merged.RequiredLiveInputs.insert(E);
+            Merged.WrittenRegs.insert(CDesc.Dst);
+
+            ReplayStepLocal CombStep;
+            CombStep.IsLoad = false;
+            CombStep.Opc = CDesc.Opc;
+            CombStep.Dst = CDesc.Dst;
+            CombStep.NumSrcs = CDesc.NumSrcs;
+            for (unsigned K = 0; K < CDesc.NumSrcs; ++K)
+              CombStep.Srcs[K] = CDesc.Srcs[K];
+            CombStep.NumImms = CDesc.NumImms;
+            for (unsigned K = 0; K < CDesc.NumImms; ++K)
+              CombStep.Imms[K] = CDesc.Imms[K];
+            Merged.Steps.push_back(CombStep);
+
+            if (Merged.RequiredLiveInputs.contains(CDesc.Dst))
+              Legal = false;
+            for (MCRegister WrR : Merged.WrittenRegs) {
+              if (WrR == CDesc.Dst)
+                continue;
+              if (MRI.isReserved(WrR) || isHardwiredSpecConstReg(WrR) ||
+                  Merged.RequiredLiveInputs.contains(WrR) ||
+                  isRegLiveAfter(MI, WrR)) {
+                Legal = false;
+                break;
+              }
+            }
+          }
+
+          if (Legal) {
+            for (MCRegister Root : TreeSrcRoots)
+              ActiveTrees.erase(Root);
+            invalidateAffectedTrees(MI);
+            ActiveTrees[CDesc.Dst] = std::move(Merged);
+            continue;
+          }
+        }
+      }
+
+      invalidateAffectedTrees(MI);
+    }
+
+    commitAndClearAll();
+    if (MBBChanged) {
+      recomputeLivenessFlags(MBB);
+      Changed = true;
+    }
+  }
+  return Changed;
+}
+
 class IA64SpecCheckDAGMutation : public ScheduleDAGMutation {
 public:
   void apply(ScheduleDAGInstrs *DAG) override {
     const TargetRegisterInfo *TRI = DAG->TRI;
     const unsigned NumSUs = DAG->SUnits.size();
+
+    bool RegionHasFrameDestroy = false;
+    for (unsigned I = 0; I < NumSUs; ++I) {
+      const MachineInstr *MI = DAG->SUnits[I].getInstr();
+      if (MI && MI->getFlag(MachineInstr::FrameDestroy)) {
+        RegionHasFrameDestroy = true;
+        break;
+      }
+    }
 
     for (unsigned I = 0; I < NumSUs; ++I) {
       SUnit &ChkSU = DAG->SUnits[I];
@@ -1802,8 +2655,23 @@ public:
       if (!ChkMI || !isPseudoChkS(ChkMI->getOpcode()))
         continue;
       if (ChkMI->getNumOperands() < 2 || !ChkMI->getOperand(0).isReg() ||
-          !ChkMI->getOperand(1).isReg())
+          (!isPseudoChkSGroup(ChkMI->getOpcode()) &&
+           !ChkMI->getOperand(1).isReg()))
         continue;
+
+      // Never allow PSEUDO_CHK_S_* to move ahead of earlier FrameSetup ops.
+      for (unsigned J = 0; J < I; ++J) {
+        SUnit &SetupSU = DAG->SUnits[J];
+        const MachineInstr *SetupMI = SetupSU.getInstr();
+        if (!SetupMI || !SetupMI->getFlag(MachineInstr::FrameSetup))
+          continue;
+        if (!DAG->IsReachable(&ChkSU, &SetupSU) &&
+            !DAG->IsReachable(&SetupSU, &ChkSU)) {
+          SDep Dep(&SetupSU, SDep::Artificial);
+          Dep.setLatency(1);
+          DAG->addEdge(&ChkSU, Dep);
+        }
+      }
 
       SmallVector<MCRegister, 4> CheckedRegs, AddrBaseRegs;
       getPseudoChkSWatchRegs(*ChkMI, CheckedRegs, AddrBaseRegs);
@@ -1858,15 +2726,31 @@ public:
           }
         }
 
+        // Never allow FrameDestroy epilogue ops (sp restore, CSR fills, mov
+        // b0/ar.pfs) to schedule ahead of or co-issue with PSEUDO_CHK_S_*:
+        // recovery blocks carry active-frame prologue unwind descriptors and
+        // Windows IA-64 has no stack red zone.
+        if (UseMI->getFlag(MachineInstr::FrameDestroy)) {
+          setZeroOrWantLat(UseSU, /*WantLat=*/1U, /*CanCoIssue=*/false);
+          continue;
+        }
+
         // Allow direct br.call (and already-expanded direct/indirect br.call)
-        // to co-issue in the same instruction group strictly after chk.s: on a
-        // NaT fault, hardware cancels br.call and RecBB reloads ChkReg before
-        // executing the cloned br.call.
+        // or direct non-epilogue br.ret to co-issue in the same instruction
+        // group strictly after chk.s: on a NaT fault, hardware cancels the
+        // trailing branch/call/ret and RecBB reloads ChkReg before executing it.
         unsigned UseOpc = UseMI->getOpcode();
         if (UseMI->isCall() && !UseMI->isReturn() &&
             !UseMI->isIndirectBranch() &&
             (UseOpc == IA64::PSEUDO_CALL_DIRECT ||
              isDirectBrCallOpcode(UseOpc) || isIndirectBrCallOpcode(UseOpc))) {
+          setZeroOrWantLat(UseSU, /*WantLat=*/0U, /*CanCoIssue=*/true);
+          continue;
+        }
+        if (UseMI->isReturn() && !RegionHasFrameDestroy &&
+            !UseMI->getFlag(MachineInstr::FrameDestroy) &&
+            (UseOpc == IA64::PSEUDO_RET || UseOpc == IA64::PSEUDO_RET_COND ||
+             isDirectBrRetOpcode(UseOpc))) {
           setZeroOrWantLat(UseSU, /*WantLat=*/0U, /*CanCoIssue=*/true);
           continue;
         }
@@ -1960,57 +2844,43 @@ static unsigned chooseRealChkSOpcode(const MachineBasicBlock &MBB,
   return IA64::CHK_S_M;
 }
 
-struct LoweredChkInfo {
-  SmallVector<MCRegister, 4> CheckedRegs;
-  SmallVector<MCRegister, 4> AddrBaseRegs;
-  MCRegister QP;
-};
-
 static bool isConstZeroReg(MCRegister Reg) {
   return Reg == IA64::R0 || Reg == IA64::F0 || Reg == IA64::F1 ||
          Reg == IA64::P0;
 }
 
 static bool canAbsorbIntoChkSGroup(
-    const MachineInstr &MI, ArrayRef<MCRegister> CurCheckedRegs,
+    const MachineInstr &MI,
     const SmallDenseSet<MCRegister, 16> &AbsorbedWrittenRegs,
     const SmallDenseSet<MCRegister, 8> &AbsorbedIntPredWritten,
-    unsigned AbsorbedChkCount,
-    const DenseMap<const MachineInstr *, LoweredChkInfo> &LoweredChkMap,
-    bool AllowCallAbsorption) {
+    bool AllowCallAbsorption, bool AllowRetAbsorption) {
   unsigned Opc = MI.getOpcode();
-  if (isPseudoChkS(Opc) || Opc == IA64::CHK_A_NC_R ||
+  if (isPseudoChkS(Opc) || isRealChkSOpcode(Opc) || Opc == IA64::CHK_A_NC_R ||
       Opc == IA64::CHK_A_CLR_R || Opc == IA64::CHK_A_NC_F ||
       Opc == IA64::CHK_A_CLR_F)
     return false;
-  if (MI.mayLoadOrStore() || MI.isReturn() || MI.isIndirectBranch() ||
+  if (MI.mayLoadOrStore() || (MI.isIndirectBranch() && !MI.isReturn()) ||
       MI.isInlineAsm() || MI.isPosition() || MI.getDesc().isTrap() ||
       MI.getFlag(MachineInstr::FrameSetup) ||
       MI.getFlag(MachineInstr::FrameDestroy))
     return false;
 
-  // Consecutive already-lowered `chk.s` in the same stop group (processed
-  // bottom-up): allow absorbing up to 2 nested checks provided their checked
-  // registers are disjoint from ours and neither their checked/address/QP
-  // registers were written by an earlier absorbed op.
-  if (isRealChkSOpcode(Opc)) {
-    if (AbsorbedChkCount >= 2)
+  // Direct `br.ret` (predicated or unpredicated, without FrameDestroy) may
+  // co-issue strictly after `chk.s` and read a predicate written by an earlier
+  // absorbed integer compare in the same stop group (0-cycle bypass).
+  if (MI.isReturn()) {
+    if (!AllowRetAbsorption || !isDirectBrRetOpcode(Opc))
       return false;
-    auto LIt = LoweredChkMap.find(&MI);
-    if (LIt == LoweredChkMap.end())
-      return false;
-    const LoweredChkInfo &Info = LIt->second;
-    for (MCRegister R : Info.CheckedRegs) {
-      if (llvm::is_contained(CurCheckedRegs, R) ||
-          AbsorbedWrittenRegs.contains(R))
+    for (const MachineOperand &MO : MI.operands()) {
+      if (!MO.isReg() || !MO.readsReg() || !MO.getReg().isPhysical())
+        continue;
+      MCRegister R = MO.getReg().asMCReg();
+      if (isConstZeroReg(R))
+        continue;
+      if (AbsorbedWrittenRegs.contains(R) &&
+          !AbsorbedIntPredWritten.contains(R))
         return false;
     }
-    for (MCRegister R : Info.AddrBaseRegs) {
-      if (AbsorbedWrittenRegs.contains(R))
-        return false;
-    }
-    if (Info.QP != IA64::P0 && AbsorbedWrittenRegs.contains(Info.QP))
-      return false;
     return true;
   }
 
@@ -2077,12 +2947,82 @@ static bool canAbsorbIntoChkSGroup(
 
 static void emitRecoveryLoad(MachineBasicBlock &BB,
                              MachineBasicBlock::iterator InsertPt,
-                             const DebugLoc &DL, unsigned OrigLoadOpc,
-                             MCRegister ChkReg, MCRegister AddrReg,
-                             int64_t PostIncImm, MCRegister PredReg,
-                             bool IsFP, const MachineInstr &ChkPseudo,
-                             const IA64InstrInfo &TII) {
-  if (isPseudoChkSChain2(ChkPseudo.getOpcode())) {
+                             const DebugLoc &DL, MCRegister PredReg,
+                             const MachineInstr &ChkPseudo,
+                             const IA64InstrInfo &TII,
+                             const IA64MachineFunctionInfo *IA64MFI) {
+  unsigned PseudoOpc = ChkPseudo.getOpcode();
+  if (isPseudoChkSGroup(PseudoOpc)) {
+    unsigned GroupID = static_cast<unsigned>(ChkPseudo.getOperand(1).getImm());
+    const IA64MachineFunctionInfo::ChkSGroupDesc *Desc =
+        IA64MFI ? IA64MFI->getChkSGroup(GroupID) : nullptr;
+    assert(Desc && "Missing ChkSGroup descriptor for PSEUDO_CHK_S_GROUP");
+
+#ifndef NDEBUG
+    // Verify all non-constant operand slots (Op0 and implicit slots 3..N-1)
+    // remain pairwise distinct (guards against post-RA aliasing/renaming bugs).
+    {
+      SmallDenseSet<MCRegister, 8> SeenOpRegs;
+      auto checkUniqueOp = [&](unsigned Idx) {
+        if (Idx >= ChkPseudo.getNumOperands())
+          return;
+        const MachineOperand &MO = ChkPseudo.getOperand(Idx);
+        if (!MO.isReg() || !MO.getReg().isPhysical())
+          return;
+        MCRegister R = MO.getReg().asMCReg();
+        if (isConstZeroReg(R))
+          return;
+        assert(SeenOpRegs.insert(R).second &&
+               "PSEUDO_CHK_S_GROUP operand registers were aliased!");
+      };
+      checkUniqueOp(0);
+      for (unsigned Idx = 3, E = ChkPseudo.getNumOperands(); Idx < E; ++Idx)
+        checkUniqueOp(Idx);
+    }
+#endif
+
+    SmallVector<MachineMemOperand *, 8> AllMMOs(ChkPseudo.memoperands().begin(),
+                                                ChkPseudo.memoperands().end());
+    SmallDenseSet<MCRegister, 8> WrittenInCurGroup;
+    for (const IA64MachineFunctionInfo::ChkSGroupStep &S : Desc->Steps) {
+      MCRegister Dst = decodeGroupOpReg(ChkPseudo, S.DstOpIdx);
+      bool NeedsStop = WrittenInCurGroup.contains(Dst);
+      for (unsigned K = 0; !NeedsStop && K < S.NumSrcs; ++K) {
+        MCRegister SR = decodeGroupOpReg(ChkPseudo, S.SrcOpIdx[K]);
+        if (!isConstZeroReg(SR) && WrittenInCurGroup.contains(SR))
+          NeedsStop = true;
+      }
+      if (NeedsStop) {
+        BuildMI(BB, InsertPt, DL, TII.get(IA64::STOP));
+        WrittenInCurGroup.clear();
+      }
+      if (S.IsLoad) {
+        MCRegister Addr = decodeGroupOpReg(ChkPseudo, S.SrcOpIdx[0]);
+        auto LoadMI = BuildMI(BB, InsertPt, DL, TII.get(S.Opc), Dst)
+                          .addReg(Addr)
+                          .addReg(PredReg);
+        if (S.NumMMOs > 0 && S.FirstMMO + S.NumMMOs <= AllMMOs.size()) {
+          for (unsigned M = 0; M < S.NumMMOs; ++M)
+            LoadMI.addMemOperand(AllMMOs[S.FirstMMO + M]);
+        } else {
+          LoadMI.cloneMemRefs(ChkPseudo);
+        }
+      } else {
+        emitGroupCombineStep(BB, InsertPt, DL, S, ChkPseudo, PredReg, TII);
+      }
+      if (!isConstZeroReg(Dst))
+        WrittenInCurGroup.insert(Dst);
+    }
+    return;
+  }
+
+  bool IsFP = isPseudoChkSFP(PseudoOpc);
+  MCRegister ChkReg = ChkPseudo.getOperand(0).getReg().asMCReg();
+  MCRegister AddrReg = ChkPseudo.getOperand(1).getReg().asMCReg();
+  unsigned OrigLoadOpc = static_cast<unsigned>(ChkPseudo.getOperand(2).getImm());
+  int64_t PostIncImm = ChkPseudo.getOperand(3).getImm();
+
+  if (isPseudoChkSChain2(PseudoOpc)) {
     MCRegister PDst = ChkPseudo.getOperand(4).getReg().asMCReg();
     MCRegister PAddr = ChkPseudo.getOperand(5).getReg().asMCReg();
     unsigned POrigOpc = static_cast<unsigned>(ChkPseudo.getOperand(6).getImm());
@@ -2201,6 +3141,49 @@ static bool hasFrameSetupAfter(MachineBasicBlock::iterator Start,
   return false;
 }
 
+static bool hasFrameDestroyBefore(MachineBasicBlock::iterator Start,
+                                  MachineBasicBlock::iterator End) {
+  for (auto It = Start; It != End; ++It)
+    if (It->getFlag(MachineInstr::FrameDestroy))
+      return true;
+  return false;
+}
+
+static void materializeInlineRecovery(MachineBasicBlock &MBB,
+                                      MachineInstr &ChkPseudo,
+                                      const IA64InstrInfo &TII,
+                                      const IA64MachineFunctionInfo *IA64MFI) {
+  const DebugLoc DL = ChkPseudo.getDebugLoc();
+  // Preserve post-IA64StopBitPass stop-bit invariants around inline replay.
+  bool NeedLeadStop = false;
+  for (auto Prev = ChkPseudo.getIterator(); Prev != MBB.instr_begin();) {
+    --Prev;
+    if (Prev->isDebugInstr() || Prev->isMetaInstruction())
+      continue;
+    NeedLeadStop = (Prev->getOpcode() != IA64::STOP);
+    break;
+  }
+  if (NeedLeadStop)
+    BuildMI(MBB, ChkPseudo.getIterator(), DL, TII.get(IA64::STOP));
+
+  emitRecoveryLoad(MBB, ChkPseudo.getIterator(), DL, getPseudoChkSQP(ChkPseudo),
+                   ChkPseudo, TII, IA64MFI);
+
+  bool NeedTrailStop = false;
+  for (auto Next = std::next(ChkPseudo.getIterator()), End = MBB.instr_end();
+       Next != End; ++Next) {
+    if (Next->isDebugInstr() || Next->isMetaInstruction())
+      continue;
+    NeedTrailStop = (Next->getOpcode() != IA64::STOP);
+    break;
+  }
+  if (NeedTrailStop)
+    BuildMI(MBB, ChkPseudo.getIterator(), DL, TII.get(IA64::STOP));
+
+  ChkPseudo.eraseFromParent();
+  recomputeLivenessFlags(MBB);
+}
+
 static bool runIA64EmitRecoveryBlocks(MachineFunction &MF) {
   const IA64Subtarget &STI = MF.getSubtarget<IA64Subtarget>();
   const IA64InstrInfo &TII = *STI.getInstrInfo();
@@ -2227,16 +3210,15 @@ static bool runIA64EmitRecoveryBlocks(MachineFunction &MF) {
     return false;
 
   SmallVector<MachineBasicBlock *, 16> ColdRecBBs;
-  DenseMap<const MachineInstr *, LoweredChkInfo> LoweredChkMap;
   bool Changed = false;
 
   while (!Worklist.empty()) {
     MachineBasicBlock *MBB = Worklist.pop_back_val();
 
-    // Find the first stop group in MBB containing a PSEUDO_CHK_S_*, then pick
-    // the LAST PSEUDO_CHK_S_* in that stop group (bottom-up lowering allows
-    // consecutive `chk.s` in the same stop group to absorb each other with
-    // zero hot-path splits!).
+    // Find the first stop group in MBB containing a PSEUDO_CHK_S_*. All
+    // compatible co-issued PSEUDO_CHK_S_* in this stop group are lowered
+    // together as a single linear O(K) recovery chain (K-1 cold chk.s and 1
+    // shared TailBB instead of O(K^2) nested cloning).
     auto FirstChkIt = MBB->end();
     for (auto It = MBB->begin(), End = MBB->end(); It != End; ++It) {
       if (isPseudoChkS(It->getOpcode())) {
@@ -2247,32 +3229,38 @@ static bool runIA64EmitRecoveryBlocks(MachineFunction &MF) {
     if (FirstChkIt == MBB->end())
       continue;
 
-    auto ChkIt = FirstChkIt;
-    for (auto It = std::next(FirstChkIt), End = MBB->end();
-         It != End && It->getOpcode() != IA64::STOP; ++It) {
-      if (isPseudoChkS(It->getOpcode()))
-        ChkIt = It;
+    bool InOutsideFrame = OutsideFrameMBBs.contains(MBB);
+    bool IsFromMidPrologue =
+        (MBB == PrologueMBB &&
+         hasFrameSetupAfter(std::next(FirstChkIt), MBB->end()));
+    bool IsPostFrameDestroy = hasFrameDestroyBefore(MBB->begin(), FirstChkIt);
+    if (IsFromMidPrologue || IsPostFrameDestroy) {
+      // Never split FrameSetup across two MBBs or emit an active-frame cold
+      // RecBB after epilogue FrameDestroy; materialize recovery load inline.
+      materializeInlineRecovery(*MBB, *FirstChkIt, TII, IA64MFI);
+      Changed = true;
+      for (const MachineInstr &RemMI : *MBB) {
+        if (isPseudoChkS(RemMI.getOpcode())) {
+          Worklist.push_back(MBB);
+          break;
+        }
+      }
+      continue;
     }
 
-    MachineInstr &ChkPseudo = *ChkIt;
-    DebugLoc DL = ChkPseudo.getDebugLoc();
-    bool IsFP = isPseudoChkSFP(ChkPseudo.getOpcode());
-    MCRegister ChkReg = ChkPseudo.getOperand(0).getReg().asMCReg();
-    MCRegister AddrReg = ChkPseudo.getOperand(1).getReg().asMCReg();
-    unsigned OrigLoadOpc = static_cast<unsigned>(ChkPseudo.getOperand(2).getImm());
-    int64_t PostIncImm = ChkPseudo.getOperand(3).getImm();
-    MCRegister QP = getPseudoChkSQP(ChkPseudo);
-    SmallVector<MCRegister, 4> CheckedRegs, AddrBaseRegs;
-    getPseudoChkSWatchRegs(ChkPseudo, CheckedRegs, AddrBaseRegs);
-
-    // Pre-absorption intra-group sink: move independent pure non-trapping
-    // integer ALU/mov ops from after ChkIt to immediately before FirstChkIt
-    // (avoiding FP/FPSR ops and loads to preserve precise fault ordering) so
-    // they complete before `chk.s` and need zero cloning into RecBB.
+    // Group-level pre-absorption sink: move independent pure non-trapping
+    // integer ALU/mov ops and guaranteed non-faulting stack/GOT/CP loads from
+    // after FirstChkIt to immediately before FirstChkIt so they complete before
+    // all co-issued `chk.s` and need zero cloning into cold recovery blocks.
     {
+      auto GroupEndIt = MBB->end();
       SmallDenseSet<MCRegister, 16> GroupChkRegs;
       SmallDenseSet<MCRegister, 16> GroupAddrAndQPRegs;
-      for (auto CIt = FirstChkIt;; ++CIt) {
+      for (auto CIt = FirstChkIt, E = MBB->end(); CIt != E; ++CIt) {
+        if (CIt->getOpcode() == IA64::STOP) {
+          GroupEndIt = CIt;
+          break;
+        }
         if (isPseudoChkS(CIt->getOpcode())) {
           SmallVector<MCRegister, 4> CR, AR;
           getPseudoChkSWatchRegs(*CIt, CR, AR);
@@ -2284,52 +3272,62 @@ static bool runIA64EmitRecoveryBlocks(MachineFunction &MF) {
           if (CQP != IA64::P0)
             GroupAddrAndQPRegs.insert(CQP);
         }
-        if (CIt == ChkIt)
-          break;
       }
 
       SmallDenseSet<MCRegister, 16> SkippedReads;
       SmallDenseSet<MCRegister, 16> SkippedWrites;
-      if (FirstChkIt != ChkIt) {
-        for (auto PreIt = std::next(FirstChkIt); PreIt != ChkIt; ++PreIt) {
-          if (PreIt->isDebugInstr() || PreIt->isMetaInstruction() ||
-              isPseudoChkS(PreIt->getOpcode()))
-            continue;
-          for (const MachineOperand &MO : PreIt->operands()) {
-            if (!MO.isReg() || !MO.getReg().isPhysical())
-              continue;
-            MCRegister R = MO.getReg().asMCReg();
-            if (isConstZeroReg(R))
-              continue;
-            if (MO.isDef())
-              SkippedWrites.insert(R);
-            else if (MO.readsReg())
-              SkippedReads.insert(R);
-          }
-        }
-      }
-
-      for (auto MoveIt = std::next(ChkIt), MEnd = MBB->end();
-           MoveIt != MEnd && MoveIt->getOpcode() != IA64::STOP;) {
+      for (auto MoveIt = std::next(FirstChkIt); MoveIt != GroupEndIt;) {
         MachineInstr &Cand = *MoveIt++;
         if (Cand.isDebugInstr() || Cand.isMetaInstruction())
           continue;
         unsigned COpc = Cand.getOpcode();
+        if (isPseudoChkS(COpc))
+          continue;
         if (Cand.isTerminator() || Cand.isBranch() || Cand.isReturn() ||
-            Cand.isCall() || Cand.mayLoadOrStore() || Cand.isInlineAsm() ||
+            Cand.isCall() || Cand.mayStore() || Cand.isInlineAsm() ||
             Cand.isPosition() || Cand.hasUnmodeledSideEffects() ||
             Cand.hasOrderedMemoryRef() || Cand.getDesc().isTrap() ||
-            isPseudoChkS(COpc) || isRealChkSOpcode(COpc) ||
-            COpc == IA64::CHK_A_NC_R || COpc == IA64::CHK_A_CLR_R ||
-            COpc == IA64::CHK_A_NC_F || COpc == IA64::CHK_A_CLR_F ||
+            isRealChkSOpcode(COpc) || COpc == IA64::CHK_A_NC_R ||
+            COpc == IA64::CHK_A_CLR_R || COpc == IA64::CHK_A_NC_F ||
+            COpc == IA64::CHK_A_CLR_F ||
             Cand.getFlag(MachineInstr::FrameSetup) ||
             Cand.getFlag(MachineInstr::FrameDestroy))
           break;
 
         const uint64_t CTS = Cand.getDesc().TSFlags;
+        bool IsSafeNonFaultLoad = false;
+        if (Cand.mayLoad()) {
+          // Whitelist only plain non-post-inc, non-ALAT, non-acquire scalar
+          // loads (`LD{1,2,4,8}` / `LDF{S,D,E,8}`) where Operand(1) is strictly
+          // `$r3` and memory is guaranteed non-faulting (stack/GOT, never
+          // variable-indexed ConstantPool).
+          bool HasVolOrAtom = false;
+          for (const MachineMemOperand *MMO : Cand.memoperands()) {
+            if (MMO && (MMO->isVolatile() || MMO->isAtomic())) {
+              HasVolOrAtom = true;
+              break;
+            }
+          }
+          if (HasVolOrAtom || TII.isPostIncrement(Cand) ||
+              IA64::isCheckLoad(CTS) ||
+              IA64InstrInfo::getSpeculativeLoadOpcode(COpc) == 0)
+            break;
+          MCRegister LdAddr;
+          if (Cand.getNumOperands() >= 2 && Cand.getOperand(1).isReg() &&
+              Cand.getOperand(1).getReg().isPhysical())
+            LdAddr = Cand.getOperand(1).getReg().asMCReg();
+          if (LdAddr.isValid() &&
+              isGuaranteedSafeLoad(Cand, TII, LdAddr,
+                                   /*AllowConstantPool=*/false))
+            IsSafeNonFaultLoad = true;
+          else
+            break;
+        }
+
         bool CanMoveBefore =
             !IA64::isPlaceFirst(CTS) && !IA64::isPlaceLast(CTS) &&
-            !IA64::isPlaceSlot2(CTS) && !IA64::isFP(CTS);
+            !IA64::isPlaceSlot2(CTS) &&
+            (IsSafeNonFaultLoad || !IA64::isFP(CTS));
         if (CanMoveBefore) {
           for (const MachineOperand &MO : Cand.operands()) {
             if (MO.isRegMask()) {
@@ -2376,35 +3374,44 @@ static bool runIA64EmitRecoveryBlocks(MachineFunction &MF) {
       }
     }
 
-    unsigned RealChkOpc = chooseRealChkSOpcode(*MBB, ChkPseudo, IsFP);
-    bool InOutsideFrame = OutsideFrameMBBs.contains(MBB);
-    bool IsFromMidPrologue =
-        (MBB == PrologueMBB && hasFrameSetupAfter(std::next(ChkIt), MBB->end()));
-    if (IsFromMidPrologue) {
-      // Never split FrameSetup across two MBBs (IA64AsmPrinter closes .prologue
-      // at the end of PrologueMBB); materialize recovery load inline.
-      emitRecoveryLoad(*MBB, ChkPseudo.getIterator(), DL, OrigLoadOpc, ChkReg,
-                       AddrReg, PostIncImm, QP, IsFP, ChkPseudo, TII);
-      ChkPseudo.eraseFromParent();
-      recomputeLivenessFlags(*MBB);
-      Changed = true;
-      for (const MachineInstr &RemMI : *MBB) {
-        if (isPseudoChkS(RemMI.getOpcode())) {
-          Worklist.push_back(MBB);
-          break;
-        }
-      }
-      continue;
-    }
     bool AllowCallAbsorption = FuncAllowsCallAbsorption && !InOutsideFrame;
+    bool AllowRetAbsorption =
+        !MF.hasEHFunclets() && !blockHasFlag(*MBB, MachineInstr::FrameDestroy);
 
-    // Scan forward within the same stop group to absorb safe trailing
-    // consumers (giving 0-cycle hot-path `chk.s` overhead!).
-    SmallVector<MachineInstr *, 8> Absorbed;
+    struct ChainElem {
+      MachineInstr *ChkMI = nullptr;
+      DebugLoc DL;
+      bool IsFP = false;
+      MCRegister ChkReg;
+      MCRegister QP;
+      unsigned RealChkOpc = 0;
+      SmallVector<MCRegister, 4> CheckedRegs;
+      SmallVector<MCRegister, 4> AddrBaseRegs;
+      SmallVector<MachineInstr *, 8> MidOps;
+    };
+
+    SmallVector<ChainElem, 6> Chain;
+    SmallDenseSet<MCRegister, 16> AllCheckedRegs;
     SmallDenseSet<MCRegister, 16> AbsorbedWrittenRegs;
     SmallDenseSet<MCRegister, 8> AbsorbedIntPredWritten;
-    unsigned AbsorbedChkCount = 0;
-    auto ScanIt = std::next(ChkIt);
+
+    auto initChainElem = [&](MachineInstr &MI) -> ChainElem {
+      ChainElem E;
+      E.ChkMI = &MI;
+      E.DL = MI.getDebugLoc();
+      E.IsFP = isPseudoChkSFP(MI.getOpcode());
+      E.ChkReg = MI.getOperand(0).getReg().asMCReg();
+      E.QP = getPseudoChkSQP(MI);
+      E.RealChkOpc = chooseRealChkSOpcode(*MBB, MI, E.IsFP);
+      getPseudoChkSWatchRegs(MI, E.CheckedRegs, E.AddrBaseRegs);
+      return E;
+    };
+
+    Chain.push_back(initChainElem(*FirstChkIt));
+    for (MCRegister R : Chain.back().CheckedRegs)
+      AllCheckedRegs.insert(R);
+
+    auto ScanIt = std::next(FirstChkIt);
     bool StoppedAtExplicitStop = false;
 
     for (; ScanIt != MBB->end(); ++ScanIt) {
@@ -2414,13 +3421,44 @@ static bool runIA64EmitRecoveryBlocks(MachineFunction &MF) {
       }
       if (ScanIt->isDebugInstr() || ScanIt->isMetaInstruction())
         continue;
-      if (!canAbsorbIntoChkSGroup(*ScanIt, CheckedRegs, AbsorbedWrittenRegs,
-                                  AbsorbedIntPredWritten, AbsorbedChkCount,
-                                  LoweredChkMap, AllowCallAbsorption))
+
+      // Co-issued subsequent PSEUDO_CHK_S_* in the same stop group: join the
+      // linear O(K) recovery chain if its checked registers are disjoint from
+      // earlier checks and none of its checked/address/QP registers were
+      // written by an earlier absorbed op in this group.
+      if (isPseudoChkS(ScanIt->getOpcode())) {
+        SmallVector<MCRegister, 4> NextChecked, NextAddr;
+        getPseudoChkSWatchRegs(*ScanIt, NextChecked, NextAddr);
+        MCRegister NextQP = getPseudoChkSQP(*ScanIt);
+        bool CanJoin = true;
+        for (MCRegister R : NextChecked) {
+          if (AllCheckedRegs.contains(R) || AbsorbedWrittenRegs.contains(R)) {
+            CanJoin = false;
+            break;
+          }
+        }
+        for (MCRegister R : NextAddr) {
+          if (AbsorbedWrittenRegs.contains(R)) {
+            CanJoin = false;
+            break;
+          }
+        }
+        if (NextQP != IA64::P0 && AbsorbedWrittenRegs.contains(NextQP))
+          CanJoin = false;
+        if (!CanJoin)
+          break;
+        Chain.push_back(initChainElem(*ScanIt));
+        for (MCRegister R : Chain.back().CheckedRegs)
+          AllCheckedRegs.insert(R);
+        continue;
+      }
+
+      if (!canAbsorbIntoChkSGroup(*ScanIt, AbsorbedWrittenRegs,
+                                  AbsorbedIntPredWritten, AllowCallAbsorption,
+                                  AllowRetAbsorption))
         break;
-      Absorbed.push_back(&*ScanIt);
-      if (isRealChkSOpcode(ScanIt->getOpcode()))
-        ++AbsorbedChkCount;
+
+      Chain.back().MidOps.push_back(&*ScanIt);
       bool IsIntCmp =
           ScanIt->isCompare() && !IA64::isFP(ScanIt->getDesc().TSFlags);
       for (const MachineOperand &MO : ScanIt->operands()) {
@@ -2433,7 +3471,7 @@ static bool runIA64EmitRecoveryBlocks(MachineFunction &MF) {
         if (IsIntCmp && IA64::PRRegClass.contains(R))
           AbsorbedIntPredWritten.insert(R);
       }
-      if (ScanIt->isCall()) {
+      if (ScanIt->isCall() || isDirectUncondBrRet(*ScanIt)) {
         ++ScanIt;
         if (ScanIt != MBB->end() && ScanIt->getOpcode() == IA64::STOP)
           StoppedAtExplicitStop = true;
@@ -2441,13 +3479,15 @@ static bool runIA64EmitRecoveryBlocks(MachineFunction &MF) {
       }
     }
 
-    // If any absorbed branch is followed by a non-absorbable instruction, roll
-    // back absorbed branches so we never split inside terminators.
+    // If any absorbed branch/return is followed by a non-absorbable
+    // instruction, roll back trailing terminators so we never split inside
+    // terminators.
     bool ReachedGroupEnd = StoppedAtExplicitStop || (ScanIt == MBB->end());
     if (!ReachedGroupEnd) {
-      while (!Absorbed.empty() && Absorbed.back()->isTerminator()) {
-        ScanIt = Absorbed.back()->getIterator();
-        Absorbed.pop_back();
+      auto &TailOps = Chain.back().MidOps;
+      while (!TailOps.empty() && TailOps.back()->isTerminator()) {
+        ScanIt = TailOps.back()->getIterator();
+        TailOps.pop_back();
       }
     }
 
@@ -2455,30 +3495,29 @@ static bool runIA64EmitRecoveryBlocks(MachineFunction &MF) {
     bool HasTail = hasRealInstFrom(SplitPoint, MBB->end());
 
     // Determine whether Case 2 (no split needed, absorbed through end of MBB)
-    // has a valid resume/branch destination.
-    bool AbsorbedEndsWithUncondBr =
-        !Absorbed.empty() && isDirectUncondMbbBranch(*Absorbed.back());
+    // has a valid resume/branch/return destination.
+    auto &AbsTailRef = Chain.back().MidOps;
+    bool AbsorbedEndsWithUncondExit =
+        !AbsTailRef.empty() &&
+        (isDirectUncondMbbBranch(*AbsTailRef.back()) ||
+         isDirectUncondBrRet(*AbsTailRef.back()));
     MachineBasicBlock *FallthroughBB = nullptr;
-    if (!HasTail && !AbsorbedEndsWithUncondBr) {
+    if (!HasTail && !AbsorbedEndsWithUncondExit) {
       auto NextIt = std::next(MBB->getIterator());
       if (NextIt != MF.end() && MBB->isSuccessor(&*NextIt))
         FallthroughBB = &*NextIt;
       else {
         // Rare defensive fallback: no valid fallthrough block (e.g. unreachable
-        // tail or noreturn call). Stop absorbing before terminators and do not
-        // absorb.
-        Absorbed.clear();
-        ScanIt = std::next(ChkIt);
+        // tail or noreturn call). Stop absorbing and fall back to K=1 or inline.
+        Chain.resize(1);
+        Chain[0].MidOps.clear();
+        ScanIt = std::next(FirstChkIt);
         StoppedAtExplicitStop =
             (ScanIt != MBB->end() && ScanIt->getOpcode() == IA64::STOP);
         SplitPoint = StoppedAtExplicitStop ? std::next(ScanIt) : ScanIt;
         HasTail = hasRealInstFrom(SplitPoint, MBB->end());
         if (!HasTail) {
-          emitRecoveryLoad(*MBB, ChkPseudo.getIterator(), DL, OrigLoadOpc,
-                           ChkReg, AddrReg, PostIncImm, QP, IsFP, ChkPseudo,
-                           TII);
-          ChkPseudo.eraseFromParent();
-          recomputeLivenessFlags(*MBB);
+          materializeInlineRecovery(*MBB, *FirstChkIt, TII, IA64MFI);
           Changed = true;
           for (const MachineInstr &RemMI : *MBB) {
             if (isPseudoChkS(RemMI.getOpcode())) {
@@ -2491,24 +3530,14 @@ static bool runIA64EmitRecoveryBlocks(MachineFunction &MF) {
       }
     }
 
-    // Create out-of-line recovery block at the tail of MF.
-    MachineBasicBlock *RecBB = MF.CreateMachineBasicBlock();
-    MF.push_back(RecBB);
-    RecBB->setLabelMustBeEmitted();
-    if (InOutsideFrame) {
-      if (IA64MFI)
-        IA64MFI->addOutsideFrameRecMBB(RecBB);
-    } else if (!MultiplePrologues) {
-      ColdRecBBs.push_back(RecBB);
-    }
-
+    const unsigned K = static_cast<unsigned>(Chain.size());
+    const DebugLoc GroupDL = Chain[0].DL;
     MachineBasicBlock *ResumeBB = nullptr;
-
     if (HasTail) {
       // Split MBB right after the absorbed stop group into ResumeBB (placed
       // immediately after MBB so hot execution falls through with 0 branches).
       if (!StoppedAtExplicitStop)
-        BuildMI(*MBB, SplitPoint, DL, TII.get(IA64::STOP));
+        BuildMI(*MBB, SplitPoint, GroupDL, TII.get(IA64::STOP));
 
       ResumeBB = MF.CreateMachineBasicBlock(MBB->getBasicBlock());
       MF.insert(std::next(MBB->getIterator()), ResumeBB);
@@ -2518,84 +3547,238 @@ static bool runIA64EmitRecoveryBlocks(MachineFunction &MF) {
         OutsideFrameMBBs.insert(ResumeBB);
 
       MBB->addSuccessor(ResumeBB, BranchProbability::getOne());
-      RecBB->addSuccessor(ResumeBB, BranchProbability::getOne());
 
-      // Populate RecBB: non-speculative load ;; absorbed consumers ;; br ResumeBB
-      emitRecoveryLoad(*RecBB, RecBB->end(), DL, OrigLoadOpc, ChkReg, AddrReg,
-                       PostIncImm, IA64::P0, IsFP, ChkPseudo, TII);
-      BuildMI(RecBB, DL, TII.get(IA64::STOP));
-
-      for (MachineInstr *AbsMI : Absorbed) {
-        MachineInstr *Cloned = MF.CloneMachineInstr(AbsMI);
-        clearKillAndDeadFlags(*Cloned);
-        RecBB->push_back(Cloned);
-      }
-      if (!Absorbed.empty())
-        BuildMI(RecBB, DL, TII.get(IA64::STOP));
-
-      BuildMI(RecBB, DL, TII.get(IA64::BR_UNCOND_SPTK_FEW)).addMBB(ResumeBB);
-
-      // ResumeBB may contain additional PSEUDO_CHK_S_* instructions.
       for (const MachineInstr &RMI : *ResumeBB) {
         if (isPseudoChkS(RMI.getOpcode())) {
           Worklist.push_back(ResumeBB);
           break;
         }
       }
-    } else {
-      // Absorbed through MBB.end(): no hot-path split required!
-      emitRecoveryLoad(*RecBB, RecBB->end(), DL, OrigLoadOpc, ChkReg, AddrReg,
-                       PostIncImm, IA64::P0, IsFP, ChkPseudo, TII);
-      BuildMI(RecBB, DL, TII.get(IA64::STOP));
+    }
 
-      bool RecHasTerminator = false;
-      for (MachineInstr *AbsMI : Absorbed) {
+    MachineBasicBlock *ExitTarget = HasTail ? ResumeBB : FallthroughBB;
+    const SmallVectorImpl<MachineInstr *> &AbsTail = Chain.back().MidOps;
+
+    auto createColdRecBlock = [&]() -> MachineBasicBlock * {
+      MachineBasicBlock *BB = MF.CreateMachineBasicBlock();
+      MF.push_back(BB);
+      BB->setLabelMustBeEmitted();
+      if (InOutsideFrame) {
+        if (IA64MFI)
+          IA64MFI->addOutsideFrameRecMBB(BB);
+      } else if (!MultiplePrologues) {
+        ColdRecBBs.push_back(BB);
+      }
+      return BB;
+    };
+
+    auto cloneOpsIntoBB = [&](MachineBasicBlock *BB,
+                              ArrayRef<MachineInstr *> Ops) -> bool {
+      bool SawTerm = false;
+      for (MachineInstr *AbsMI : Ops) {
         MachineInstr *Cloned = MF.CloneMachineInstr(AbsMI);
         clearKillAndDeadFlags(*Cloned);
-        RecBB->push_back(Cloned);
+        BB->push_back(Cloned);
         if (Cloned->isTerminator())
-          RecHasTerminator = true;
+          SawTerm = true;
         if (Cloned->isBranch() && Cloned->getNumOperands() >= 1 &&
             Cloned->getOperand(0).isMBB()) {
           MachineBasicBlock *Tgt = Cloned->getOperand(0).getMBB();
-          if (!RecBB->isSuccessor(Tgt))
-            RecBB->addSuccessor(Tgt);
+          if (!BB->isSuccessor(Tgt))
+            BB->addSuccessor(Tgt);
+        }
+      }
+      return SawTerm;
+    };
+
+    auto emitTailAndExit = [&](MachineBasicBlock *BB, const DebugLoc &DL) {
+      bool TailHasTerm = cloneOpsIntoBB(BB, AbsTail);
+      if (HasTail) {
+        if (!AbsTail.empty())
+          BuildMI(BB, DL, TII.get(IA64::STOP));
+        BuildMI(BB, DL, TII.get(IA64::BR_UNCOND_SPTK_FEW)).addMBB(ResumeBB);
+        if (!BB->isSuccessor(ResumeBB))
+          BB->addSuccessor(ResumeBB, BranchProbability::getOne());
+      } else if (!AbsorbedEndsWithUncondExit) {
+        assert(FallthroughBB && "Expected valid fallthrough block");
+        if (!AbsTail.empty() && !TailHasTerm)
+          BuildMI(BB, DL, TII.get(IA64::STOP));
+        BuildMI(BB, DL, TII.get(IA64::BR_UNCOND_SPTK_FEW))
+            .addMBB(FallthroughBB);
+        if (!BB->isSuccessor(FallthroughBB))
+          BB->addSuccessor(FallthroughBB);
+      }
+    };
+
+    unsigned TotalAbsorbed = 0;
+    for (const ChainElem &E : Chain)
+      TotalAbsorbed += static_cast<unsigned>(E.MidOps.size());
+
+    if (K == 1) {
+      MachineBasicBlock *RecBB = createColdRecBlock();
+      emitRecoveryLoad(*RecBB, RecBB->end(), Chain[0].DL, IA64::P0,
+                       *Chain[0].ChkMI, TII, IA64MFI);
+      BuildMI(RecBB, Chain[0].DL, TII.get(IA64::STOP));
+      emitTailAndExit(RecBB, Chain[0].DL);
+
+      BuildMI(*MBB, *Chain[0].ChkMI, Chain[0].DL, TII.get(Chain[0].RealChkOpc))
+          .addReg(Chain[0].ChkReg)
+          .addMBB(RecBB)
+          .addReg(Chain[0].QP);
+      Chain[0].ChkMI->eraseFromParent();
+
+      if (ResumeBB) {
+        recomputeLiveIns(*ResumeBB);
+        recomputeLivenessFlags(*ResumeBB);
+      }
+      recomputeLiveIns(*RecBB);
+      recomputeLivenessFlags(*RecBB);
+      recomputeLivenessFlags(*MBB);
+
+      ++NumRecoveryBlocksEmitted;
+    } else {
+      // Linear O(K) recovery chain for K >= 2 co-issued checks:
+      // Layout order (strictly preserved across cold section splitting):
+      //   Rec[0] -> (Check[2] -> ... -> Check[K-1] ->) [TailBB] ,
+      //   Rec[1], Rec[2], ..., Rec[K-1]
+      // - Rec[0]: reload(C_0) ;; [Mid_0 ;;] chk.s C_1, Rec[1] ;; [Mid_1 ;;]
+      //           (falls through to Check[2] / TailBB, or br ExitTarget)
+      // - Check[j] (j = 2..K-1): chk.s C_j, Rec[j] ;; [Mid_j ;;]
+      //           (falls through to Check[j+1] / TailBB, or br ExitTarget)
+      // - TailBB (if !AbsTail.empty()): AbsTail ;; [br ExitTarget]
+      // - Rec[i] (i = 1..K-1): reload(C_i) ;; [Mid_i ;;] br Check[i+1]/TailBB
+      // Total cold chk.s = K - 1; total AbsTail copies = 1.
+      const bool NeedTailBB = !AbsTail.empty();
+
+      SmallVector<MachineBasicBlock *, 6> RecBBs(K, nullptr);
+      SmallVector<MachineBasicBlock *, 6> CheckBBs(K, nullptr);
+      MachineBasicBlock *TailBB = nullptr;
+
+      RecBBs[0] = createColdRecBlock();
+      for (unsigned J = 2; J < K; ++J)
+        CheckBBs[J] = createColdRecBlock();
+      if (NeedTailBB)
+        TailBB = createColdRecBlock();
+      for (unsigned I = 1; I < K; ++I)
+        RecBBs[I] = createColdRecBlock();
+
+      // Populate Rec[0] (reloads C_0, runs Mid_0, checks C_1 -> Rec[1],
+      // runs Mid_1 if K >= 3, then falls through to Check[2]/TailBB or exits).
+      {
+        MachineBasicBlock *BB = RecBBs[0];
+        emitRecoveryLoad(*BB, BB->end(), Chain[0].DL, IA64::P0, *Chain[0].ChkMI,
+                         TII, IA64MFI);
+        BuildMI(BB, Chain[0].DL, TII.get(IA64::STOP));
+        if (!Chain[0].MidOps.empty()) {
+          cloneOpsIntoBB(BB, Chain[0].MidOps);
+          BuildMI(BB, Chain[0].DL, TII.get(IA64::STOP));
+        }
+        unsigned ColdChk1Opc = Chain[1].IsFP ? IA64::CHK_S_FP : IA64::CHK_S_M;
+        BuildMI(BB, Chain[1].DL, TII.get(ColdChk1Opc))
+            .addReg(Chain[1].ChkReg)
+            .addMBB(RecBBs[1])
+            .addReg(Chain[1].QP);
+        BuildMI(BB, Chain[1].DL, TII.get(IA64::STOP));
+        if (K >= 3 && !Chain[1].MidOps.empty()) {
+          cloneOpsIntoBB(BB, Chain[1].MidOps);
+          BuildMI(BB, Chain[1].DL, TII.get(IA64::STOP));
+        }
+        if (K >= 3) {
+          BB->addSuccessor(CheckBBs[2], BranchProbability::getOne());
+        } else if (NeedTailBB) {
+          BB->addSuccessor(TailBB, BranchProbability::getOne());
+        } else {
+          assert(ExitTarget && "Expected exit target when AbsTail is empty");
+          BuildMI(BB, Chain[1].DL, TII.get(IA64::BR_UNCOND_SPTK_FEW))
+              .addMBB(ExitTarget);
+          BB->addSuccessor(ExitTarget, BranchProbability::getOne());
         }
       }
 
-      if (!AbsorbedEndsWithUncondBr) {
-        assert(FallthroughBB && "Expected valid fallthrough block");
-        if (!Absorbed.empty() && !RecHasTerminator)
-          BuildMI(RecBB, DL, TII.get(IA64::STOP));
-        BuildMI(RecBB, DL, TII.get(IA64::BR_UNCOND_SPTK_FEW))
-            .addMBB(FallthroughBB);
-        if (!RecBB->isSuccessor(FallthroughBB))
-          RecBB->addSuccessor(FallthroughBB);
+      // Populate Check[j] for j = 2..K-1.
+      for (unsigned J = 2; J < K; ++J) {
+        MachineBasicBlock *BB = CheckBBs[J];
+        unsigned ColdChkOpc = Chain[J].IsFP ? IA64::CHK_S_FP : IA64::CHK_S_M;
+        BuildMI(BB, Chain[J].DL, TII.get(ColdChkOpc))
+            .addReg(Chain[J].ChkReg)
+            .addMBB(RecBBs[J])
+            .addReg(Chain[J].QP);
+        BuildMI(BB, Chain[J].DL, TII.get(IA64::STOP));
+        if (J + 1 < K && !Chain[J].MidOps.empty()) {
+          cloneOpsIntoBB(BB, Chain[J].MidOps);
+          BuildMI(BB, Chain[J].DL, TII.get(IA64::STOP));
+        }
+        if (J + 1 < K) {
+          BB->addSuccessor(CheckBBs[J + 1], BranchProbability::getOne());
+        } else if (NeedTailBB) {
+          BB->addSuccessor(TailBB, BranchProbability::getOne());
+        } else {
+          assert(ExitTarget && "Expected exit target when AbsTail is empty");
+          BuildMI(BB, Chain[J].DL, TII.get(IA64::BR_UNCOND_SPTK_FEW))
+              .addMBB(ExitTarget);
+          BB->addSuccessor(ExitTarget, BranchProbability::getOne());
+        }
       }
+
+      // Populate shared TailBB (single copy of AbsTail + exit branch).
+      if (NeedTailBB)
+        emitTailAndExit(TailBB, Chain.back().DL);
+
+      // Populate Rec[i] for i = 1..K-1.
+      for (unsigned I = 1; I < K; ++I) {
+        MachineBasicBlock *BB = RecBBs[I];
+        emitRecoveryLoad(*BB, BB->end(), Chain[I].DL, IA64::P0, *Chain[I].ChkMI,
+                         TII, IA64MFI);
+        BuildMI(BB, Chain[I].DL, TII.get(IA64::STOP));
+        if (I + 1 < K && !Chain[I].MidOps.empty()) {
+          cloneOpsIntoBB(BB, Chain[I].MidOps);
+          BuildMI(BB, Chain[I].DL, TII.get(IA64::STOP));
+        }
+        MachineBasicBlock *NextTgt =
+            (I + 1 < K) ? CheckBBs[I + 1] : (NeedTailBB ? TailBB : ExitTarget);
+        assert(NextTgt && "Expected valid continuation target for Rec[i]");
+        BuildMI(BB, Chain[I].DL, TII.get(IA64::BR_UNCOND_SPTK_FEW))
+            .addMBB(NextTgt);
+        BB->addSuccessor(NextTgt, BranchProbability::getOne());
+      }
+
+      // Replace all K PSEUDO_CHK_S_* in MBB with real CHK_S_M / CHK_S_I /
+      // CHK_S_FP targeting RecBBs[0..K-1].
+      for (unsigned I = 0; I < K; ++I) {
+        BuildMI(*MBB, *Chain[I].ChkMI, Chain[I].DL,
+                TII.get(Chain[I].RealChkOpc))
+            .addReg(Chain[I].ChkReg)
+            .addMBB(RecBBs[I])
+            .addReg(Chain[I].QP);
+        Chain[I].ChkMI->eraseFromParent();
+      }
+
+      // Recompute live-ins strictly in reverse CFG order (ResumeBB -> TailBB ->
+      // Rec/Check[K-1] down to Rec[0] -> MBB) so MachineVerifier passes.
+      if (ResumeBB) {
+        recomputeLiveIns(*ResumeBB);
+        recomputeLivenessFlags(*ResumeBB);
+      }
+      if (TailBB) {
+        recomputeLiveIns(*TailBB);
+        recomputeLivenessFlags(*TailBB);
+      }
+      for (unsigned I = K - 1; I >= 2; --I) {
+        recomputeLiveIns(*RecBBs[I]);
+        recomputeLivenessFlags(*RecBBs[I]);
+        recomputeLiveIns(*CheckBBs[I]);
+        recomputeLivenessFlags(*CheckBBs[I]);
+      }
+      recomputeLiveIns(*RecBBs[1]);
+      recomputeLivenessFlags(*RecBBs[1]);
+      recomputeLiveIns(*RecBBs[0]);
+      recomputeLivenessFlags(*RecBBs[0]);
+      recomputeLivenessFlags(*MBB);
+
+      NumRecoveryBlocksEmitted += K;
     }
 
-    // Replace PSEUDO_CHK_S_* with real CHK_S_M / CHK_S_I / CHK_S_FP.
-    MachineInstr *RealChkMI =
-        BuildMI(*MBB, ChkPseudo, DL, TII.get(RealChkOpc))
-            .addReg(ChkReg)
-            .addMBB(RecBB)
-            .addReg(QP)
-            .getInstr();
-    ChkPseudo.eraseFromParent();
-    LoweredChkMap[RealChkMI] = {std::move(CheckedRegs), std::move(AddrBaseRegs),
-                                QP};
-
-    // Recompute exact live-ins and kill/dead flags so MachineVerifier passes.
-    if (ResumeBB) {
-      recomputeLiveIns(*ResumeBB);
-      recomputeLivenessFlags(*ResumeBB);
-    }
-    recomputeLiveIns(*RecBB);
-    recomputeLivenessFlags(*RecBB);
-    recomputeLivenessFlags(*MBB);
-
-    // If MBB still has an earlier PSEUDO_CHK_S_* in the same stop group, re-add
-    // MBB to Worklist so it lowers bottom-up and absorbs RealChkMI.
+    // Re-queue MBB if another PSEUDO_CHK_S_* remains in a later stop group.
     for (const MachineInstr &RemMI : *MBB) {
       if (isPseudoChkS(RemMI.getOpcode())) {
         Worklist.push_back(MBB);
@@ -2603,8 +3786,7 @@ static bool runIA64EmitRecoveryBlocks(MachineFunction &MF) {
       }
     }
 
-    ++NumRecoveryBlocksEmitted;
-    NumSameGroupConsumersAbsorbed += Absorbed.size();
+    NumSameGroupConsumersAbsorbed += TotalAbsorbed;
     Changed = true;
   }
 

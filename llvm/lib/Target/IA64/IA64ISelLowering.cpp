@@ -19,6 +19,7 @@
 #include "IA64RegisterInfo.h"
 #include "IA64Subtarget.h"
 #include "IA64TargetMachine.h"
+#include "IA64TargetObjectFile.h"
 #include "MCTargetDesc/IA64BaseInfo.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/CodeGen/CallingConvLower.h"
@@ -2129,6 +2130,23 @@ SDValue IA64TargetLowering::lowerConstantPool(SDValue Op,
   SDLoc DL(Op);
   unsigned Flags =
       Subtarget.isTargetCOFF() ? IA64II::MO_LTOFF : IA64II::MO_LTOFFX;
+  // On Windows COFF, IA64WinCOFFTargetObjectFile::getSectionForConstant places
+  // non-relocatable constants within SSThreshold (default <= 8 bytes) directly
+  // in `.srdata` (IMAGE_SCN_GPREL), so address them with 1-op `@gprel22`
+  // instead of `@ltoff22` + `ld8` + GOT entry.
+  if (Subtarget.isTargetCOFF() && !N->isMachineConstantPoolEntry() &&
+      getTargetMachine().getCodeModel() != CodeModel::Large) {
+    if (const Constant *C = N->getConstVal()) {
+      Type *Ty = C->getType();
+      if (Ty->isSized() && !C->needsRelocation()) {
+        uint64_t Size = DAG.getDataLayout().getTypeAllocSize(Ty);
+        const auto *TLOF = static_cast<const IA64WinCOFFTargetObjectFile *>(
+            getTargetMachine().getObjFileLowering());
+        if (TLOF && TLOF->isInSmallSection(Size))
+          Flags = IA64II::MO_GPREL;
+      }
+    }
+  }
   SDValue Target;
   if (N->isMachineConstantPoolEntry())
     Target = DAG.getTargetConstantPool(N->getMachineCPVal(), MVT::i64,
