@@ -28,6 +28,7 @@
 #include "llvm/Support/KnownBits.h"
 #include "llvm/Support/MathExtras.h"
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -430,6 +431,43 @@ void IA64DAGToDAGISel::selectCMP(SDNode *N) {
     if (isInt<8>(Imm)) {
       Cmp = CurDAG->getMachineNode(ImmOpc, DL, MVT::i1, MVT::i1,
                                    getI64Imm(Imm, DL), RHS, getP0());
+    }
+  } else if (!Commutative) {
+    if (auto *RCN = dyn_cast<ConstantSDNode>(RHS)) {
+      // Intel SDM Vol. 3 Table 2-16: Format A8 compares imm8 against r3.
+      // Rewrite `(LHS < R)` as `!((R - 1) < LHS)` (flipping p1/p2 via
+      // `ResIdx ^= 1`) whenever `R - 1` does not underflow and fits in the
+      // sign-extended imm8 range for the active comparison width.
+      if (RegOpc == IA64::CMP_LT || RegOpc == IA64::CMP4_LT) {
+        int64_t RImm = getCmpImm(RCN);
+        int64_t MinSigned = UseCmp4 ? static_cast<int64_t>(
+                                          std::numeric_limits<int32_t>::min())
+                                    : std::numeric_limits<int64_t>::min();
+        // Preserve `cmp.lt rX, r0` when R == 0 (hardwired r0 is zero-cost and
+        // enables Format A7 parallel-compare-against-zero folding).
+        if (RImm != 0 && RImm != MinSigned && isInt<8>(RImm - 1)) {
+          Cmp = CurDAG->getMachineNode(ImmOpc, DL, MVT::i1, MVT::i1,
+                                       getI64Imm(RImm - 1, DL), LHS, getP0());
+          ResIdx ^= 1U;
+        }
+      } else if (RegOpc == IA64::CMP_LTU || RegOpc == IA64::CMP4_LTU) {
+        uint64_t RU =
+            UseCmp4
+                ? static_cast<uint64_t>(
+                      static_cast<uint32_t>(RCN->getZExtValue()))
+                : RCN->getZExtValue();
+        if (RU != 0) {
+          uint64_t Rm1 = RU - 1;
+          int64_t Adj = UseCmp4
+                            ? static_cast<int64_t>(static_cast<int32_t>(Rm1))
+                            : static_cast<int64_t>(Rm1);
+          if (isInt<8>(Adj)) {
+            Cmp = CurDAG->getMachineNode(ImmOpc, DL, MVT::i1, MVT::i1,
+                                         getI64Imm(Adj, DL), LHS, getP0());
+            ResIdx ^= 1U;
+          }
+        }
+      }
     }
   }
   if (!Cmp)

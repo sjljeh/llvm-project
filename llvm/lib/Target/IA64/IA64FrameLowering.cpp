@@ -1288,10 +1288,14 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
   bool SawPseudoPrSave = false;
   bool HasInlineAsm = false;
   bool HasGetOrSetReg = false;
+  bool HasChkStk = false;
 
   MachineBasicBlock *UniqueFrameSetupMBB = nullptr;
   bool MultipleFrameSetupMBBs = false;
   bool EntryHasFrameSetup = false;
+  MachineBasicBlock *SaveLcMBB = nullptr;
+  bool MultipleLcSaveMBBs = false;
+  SmallPtrSet<MachineBasicBlock *, 4> LcRestoreMBBs;
 
   auto recordReg = [&](MCRegister Reg) {
     if (Reg >= IA64::R32 + NumIns && Reg <= IA64::R111)
@@ -1344,8 +1348,19 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
         NeedPrSave = true;
         break;
       case IA64::PSEUDO_LC_SAVE:
+        NeedLcSave = true;
+        if (!SaveLcMBB)
+          SaveLcMBB = &MBB;
+        else if (SaveLcMBB != &MBB)
+          MultipleLcSaveMBBs = true;
+        break;
       case IA64::PSEUDO_LC_RESTORE:
         NeedLcSave = true;
+        LcRestoreMBBs.insert(&MBB);
+        break;
+      case IA64::PSEUDO_CHKSTK:
+      case IA64::PSEUDO_CHKSTK_REG:
+        HasChkStk = true;
         break;
       case IA64::PSEUDO_GETREG:
       case IA64::PSEUDO_SETREG: {
@@ -1439,10 +1454,104 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
   }
   const bool HasRotatingSWP = RotNeedsPrSave || RotGRs > 0;
 
+  // If `ar.lc` preservation is the sole reason this leaf function would emit
+  // `alloc`, save/restore `ar.lc` in a completely unused volatile scratch GR
+  // (`r31..r14`) with a standard SCRA Format P3 `lc_gr` unwind descriptor and
+  // keep `UsesAlloc = false` (sof = 0).
+  MCRegister FreeScratchLcReg;
+  SmallPtrSet<const MachineBasicBlock *, 16> LcPrePrologue;
+  SmallPtrSet<const MachineBasicBlock *, 8> LcPostEpilogue;
+  const bool LcOnlyAlloc =
+      NeedLcSave && !HasCalls && !HasFunclets && !HasChkStk &&
+      !IA64MFI->getForceAlloc() && UsedExtraLocals.empty() && NumOuts == 0 &&
+      !NeedPfsSave && !NeedRpSave && !NeedGpSave && !NeedSpSave &&
+      !NeedUnatSave && !NeedPriUnatSave && !NeedPrSave && !HasRotatingSWP &&
+      !HasInlineAsm && !HasGetOrSetReg &&
+      !MF.getFunction().hasFnAttribute(Attribute::Naked) && SaveLcMBB &&
+      !MultipleLcSaveMBBs &&
+      (SaveLcMBB != &MF.front() || SaveLcMBB->pred_empty());
+
+  if (LcOnlyAlloc) {
+    const MachineRegisterInfo &MRI = MF.getRegInfo();
+    SmallDenseSet<MCRegister, 32> UsedScratchGRs;
+    for (unsigned R = IA64::R14; R <= IA64::R31; ++R)
+      if (MRI.isReserved(MCRegister(R)))
+        UsedScratchGRs.insert(MCRegister(R));
+    for (const MachineBasicBlock &MBB : MF) {
+      for (const auto &LI : MBB.liveins())
+        if (LI.PhysReg >= IA64::R14 && LI.PhysReg <= IA64::R31)
+          UsedScratchGRs.insert(LI.PhysReg);
+      for (const MachineInstr &MI : MBB) {
+        for (const MachineOperand &MO : MI.operands()) {
+          if (MO.isReg() && MO.getReg().isPhysical()) {
+            MCRegister Reg = MO.getReg().asMCReg();
+            if (Reg >= IA64::R14 && Reg <= IA64::R31)
+              UsedScratchGRs.insert(Reg);
+          } else if (MO.isRegMask()) {
+            for (unsigned R = IA64::R14; R <= IA64::R31; ++R)
+              if (MO.clobbersPhysReg(MCRegister(R)))
+                UsedScratchGRs.insert(MCRegister(R));
+          }
+        }
+      }
+    }
+
+    MCRegister CandReg;
+    for (unsigned R = IA64::R31; R >= IA64::R14; --R) {
+      if (!UsedScratchGRs.contains(MCRegister(R))) {
+        CandReg = MCRegister(R);
+        break;
+      }
+    }
+
+    if (CandReg.isValid()) {
+      bool LayoutSafe = true;
+      if (SaveLcMBB != &MF.front()) {
+        collectPrePrologueMBBs(MF, SaveLcMBB, LcPrePrologue);
+        bool Reachable = false;
+        for (const MachineBasicBlock *PreBB : LcPrePrologue) {
+          for (const MachineBasicBlock *Succ : PreBB->successors())
+            if (Succ == SaveLcMBB)
+              Reachable = true;
+        }
+        if (!Reachable)
+          LayoutSafe = false;
+      }
+      if (LayoutSafe && !LcRestoreMBBs.empty()) {
+        SmallVector<const MachineBasicBlock *, 8> Worklist;
+        for (const MachineBasicBlock *RMBB : LcRestoreMBBs) {
+          if (LcPrePrologue.count(RMBB)) {
+            LayoutSafe = false;
+            break;
+          }
+          for (const MachineBasicBlock *Succ : RMBB->successors()) {
+            if (Succ != SaveLcMBB && LcPostEpilogue.insert(Succ).second)
+              Worklist.push_back(Succ);
+          }
+        }
+        while (LayoutSafe && !Worklist.empty()) {
+          const MachineBasicBlock *Cur = Worklist.pop_back_val();
+          for (const MachineBasicBlock *Succ : Cur->successors()) {
+            if (Succ != SaveLcMBB && LcPostEpilogue.insert(Succ).second)
+              Worklist.push_back(Succ);
+          }
+        }
+        for (const MachineBasicBlock *RMBB : LcRestoreMBBs)
+          if (LcPostEpilogue.count(RMBB))
+            LayoutSafe = false;
+        if (LcPostEpilogue.count(SaveLcMBB))
+          LayoutSafe = false;
+      }
+      if (LayoutSafe)
+        FreeScratchLcReg = CandReg;
+    }
+  }
+
   bool NeedAlloc = HasCalls || HasFunclets || IA64MFI->getForceAlloc() ||
                    !UsedExtraLocals.empty() || NumOuts > 0 || NeedPfsSave ||
                    NeedRpSave || NeedGpSave || NeedSpSave || NeedUnatSave ||
-                   NeedPriUnatSave || NeedPrSave || NeedLcSave ||
+                   NeedPriUnatSave || NeedPrSave ||
+                   (NeedLcSave && !FreeScratchLcReg.isValid()) ||
                    HasRotatingSWP;
 
   // Scratch-only leaf functions need no `alloc` instruction at all, but `b0`
@@ -1454,6 +1563,35 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
     IA64MFI->setNumRotGRs(0);
     IA64MFI->setHasRotatingSWP(false);
     IA64MFI->setUsesAlloc(false);
+    IA64MFI->setSaveLcReg(FreeScratchLcReg);
+    if (FreeScratchLcReg.isValid()) {
+      for (MachineBasicBlock &MBB : MF) {
+        for (auto I = MBB.begin(), E = MBB.end(); I != E;) {
+          MachineInstr &MI = *I++;
+          DebugLoc DL = MI.getDebugLoc();
+          uint32_t MIFlags = MI.getFlags();
+          if (MI.getOpcode() == IA64::PSEUDO_LC_SAVE) {
+            BuildMI(MBB, MI, DL, TII.get(IA64::MOV_FROM_AR_I), FreeScratchLcReg)
+                .addReg(IA64::AR65)
+                .addReg(IA64::P0)
+                .setMIFlags(MIFlags);
+            MI.eraseFromParent();
+          } else if (MI.getOpcode() == IA64::PSEUDO_LC_RESTORE) {
+            BuildMI(MBB, MI, DL, TII.get(IA64::MOV_TO_AR_I), IA64::AR65)
+                .addReg(FreeScratchLcReg)
+                .addReg(IA64::P0)
+                .setMIFlags(MIFlags);
+            MI.eraseFromParent();
+          }
+        }
+      }
+      MF.getRegInfo().clearKillFlags(FreeScratchLcReg);
+      for (MachineBasicBlock &MBB : MF) {
+        if (&MBB != SaveLcMBB && !LcPrePrologue.count(&MBB) &&
+            !LcPostEpilogue.count(&MBB) && !MBB.isLiveIn(FreeScratchLcReg))
+          MBB.addLiveIn(FreeScratchLcReg);
+      }
+    }
     MF.getRegInfo().clearKillFlags(IA64::B0);
     for (MachineBasicBlock &MBB : MF)
       if (!MBB.isLiveIn(IA64::B0))

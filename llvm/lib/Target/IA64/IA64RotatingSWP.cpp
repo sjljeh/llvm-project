@@ -893,6 +893,179 @@ static bool analyzeRotatingLoop(MachineBasicBlock &LoopBB,
   if (!HasCrossStageRot)
     return false;
 
+  const unsigned SorGRs =
+      (NextRotGR == 0) ? 0U : static_cast<unsigned>(alignTo(NextRotGR, 8));
+
+  // Profitability gate for rotating GR allocation (`sor >= 8`):
+  // Allocating rotating GRs adds at least 8 stacked registers to `alloc`,
+  // requires preserving callee-saved `pr`, evacuates incoming arguments, and
+  // emits two `clrrrb` setup/teardown bundles. Restrict `sor >= 8` to loops
+  // that either span >= 3 pipeline stages or save >= 2 cycles/iteration in II,
+  // and skip loops with a tiny known constant trip count (< NumStages + 2).
+  // FR/PR-only rotating loops (`SorGRs == 0`) remain unrestricted.
+  if (SorGRs >= 8) {
+    auto findKnownConstantTripCount =
+        [](const MachineBasicBlock &PH) -> uint64_t {
+      MCRegister LcSrcReg;
+      for (auto It = PH.rbegin(), End = PH.rend(); It != End; ++It) {
+        const MachineInstr &MI = *It;
+        if (MI.isDebugInstr() || MI.isMetaInstruction())
+          continue;
+        unsigned Opc = MI.getOpcode();
+        if (!LcSrcReg.isValid()) {
+          if (Opc == IA64::MOV_IMM_TO_AR_I && MI.getNumOperands() >= 2 &&
+              MI.getOperand(0).isReg() &&
+              MI.getOperand(0).getReg() == IA64::AR65 &&
+              MI.getOperand(1).isImm()) {
+            int64_t LcVal = MI.getOperand(1).getImm();
+            return (LcVal >= 0) ? (static_cast<uint64_t>(LcVal) + 1ULL) : 0ULL;
+          }
+          if (Opc == IA64::MOV_TO_AR_I && MI.getNumOperands() >= 2 &&
+              MI.getOperand(0).isReg() &&
+              MI.getOperand(0).getReg() == IA64::AR65 &&
+              MI.getOperand(1).isReg() &&
+              MI.getOperand(1).getReg().isPhysical()) {
+            LcSrcReg = MI.getOperand(1).getReg().asMCReg();
+            if (LcSrcReg == IA64::R0)
+              return 1ULL;
+            continue;
+          }
+          if (MI.modifiesRegister(IA64::AR65, /*TRI=*/nullptr))
+            return 0ULL;
+        } else if (MI.modifiesRegister(LcSrcReg, /*TRI=*/nullptr)) {
+          if ((Opc == IA64::ADDS || Opc == IA64::ADDL) &&
+              MI.getNumOperands() >= 3 && MI.getOperand(0).isReg() &&
+              MI.getOperand(0).getReg() == LcSrcReg &&
+              MI.getOperand(1).isImm() && MI.getOperand(2).isReg() &&
+              MI.getOperand(2).getReg() == IA64::R0) {
+            int64_t LcVal = MI.getOperand(1).getImm();
+            return (LcVal >= 0) ? (static_cast<uint64_t>(LcVal) + 1ULL) : 0ULL;
+          }
+          if ((Opc == IA64::MOVL || Opc == IA64::PSEUDO_MOV_IMM64) &&
+              MI.getNumOperands() >= 2 && MI.getOperand(0).isReg() &&
+              MI.getOperand(0).getReg() == LcSrcReg &&
+              MI.getOperand(1).isImm()) {
+            int64_t LcVal = MI.getOperand(1).getImm();
+            return (LcVal >= 0) ? (static_cast<uint64_t>(LcVal) + 1ULL) : 0ULL;
+          }
+          return 0ULL;
+        }
+      }
+      return 0ULL;
+    };
+
+    uint64_t KnownTripCount = findKnownConstantTripCount(*Preheader);
+    if (KnownTripCount > 0 && KnownTripCount < NumStages + 2)
+      return false;
+
+    const bool IsMerced =
+        LoopBB.getParent()->getSubtarget<IA64Subtarget>().isItanium1();
+    auto estimateInstLatency = [IsMerced](const MachineInstr &MI) -> unsigned {
+      unsigned Opc = MI.getOpcode();
+      if (Opc == IA64::SETF_SIG || Opc == IA64::SETF_EXP ||
+          Opc == IA64::SETF_S || Opc == IA64::SETF_D)
+        return 6U;
+      if (Opc == IA64::GETF_SIG || Opc == IA64::GETF_EXP ||
+          Opc == IA64::GETF_S || Opc == IA64::GETF_D)
+        return 5U;
+      if (MI.mayLoad()) {
+        if (MI.getNumOperands() >= 1 && MI.getOperand(0).isReg() &&
+            IA64::FRRegClass.contains(MI.getOperand(0).getReg()))
+          return 6U;
+        return IsMerced ? 2U : 1U;
+      }
+      if (IA64::getUnitKind(MI.getDesc().TSFlags) == IA64::UnitF) {
+        if (MI.getNumOperands() >= 1 && MI.getOperand(0).isReg() &&
+            IA64::PRRegClass.contains(MI.getOperand(0).getReg()))
+          return 2U;
+        return 4U;
+      }
+      return 1U;
+    };
+
+    auto hasRAWOrMemDep = [&](unsigned SrcIdx, unsigned DstIdx) -> bool {
+      const MachineInstr &SrcMI = *BodyInsts[SrcIdx];
+      const MachineInstr &DstMI = *BodyInsts[DstIdx];
+      for (const MachineOperand &DefMO : SrcMI.operands()) {
+        if (!DefMO.isReg() || !DefMO.isDef() || !DefMO.getReg().isPhysical())
+          continue;
+        MCRegister DefReg = DefMO.getReg().asMCReg();
+        if (DefReg == IA64::P0 || DefReg == IA64::R0)
+          continue;
+        if (DstMI.readsRegister(DefReg, &TRI))
+          return true;
+      }
+      if ((SrcMI.mayStore() || DstMI.mayStore()) && SrcMI.mayLoadOrStore() &&
+          DstMI.mayLoadOrStore() &&
+          !areMemOpsDisjointAcrossIters(SrcMI, DstMI))
+        return true;
+      return false;
+    };
+
+    unsigned TrueMOps = 0, TrueIOps = 0, FOps = 0;
+    for (const MachineInstr *MI : BodyInsts) {
+      IA64::UnitKind U = IA64::getUnitKind(MI->getDesc().TSFlags);
+      if (U == IA64::UnitM)
+        ++TrueMOps;
+      else if (U == IA64::UnitI)
+        ++TrueIOps;
+      else if (U == IA64::UnitF)
+        ++FOps;
+    }
+    unsigned ResMII = std::max({1U, (N + 1U + 5U) / 6U, (TrueMOps + 1U) / 2U,
+                                (TrueIOps + 1U) / 2U, (FOps + 1U) / 2U});
+
+    SmallVector<unsigned, 16> OrigReady(N, 0);
+    SmallVector<unsigned, 16> PipeReady(N, 0);
+    for (unsigned I = 0; I < N; ++I) {
+      for (unsigned J = 0; J < I; ++J) {
+        if (!hasRAWOrMemDep(J, I))
+          continue;
+        unsigned Lat = estimateInstLatency(*BodyInsts[J]);
+        OrigReady[I] = std::max(OrigReady[I], OrigReady[J] + Lat);
+        if (Stage[J] == Stage[I])
+          PipeReady[I] = std::max(PipeReady[I], PipeReady[J] + Lat);
+      }
+    }
+
+    unsigned OrigKernelCycles = ResMII;
+    unsigned PipelinedII = ResMII;
+    for (unsigned I = 0; I < N; ++I) {
+      OrigKernelCycles = std::max(OrigKernelCycles, OrigReady[I] + 1U);
+      PipelinedII = std::max(PipelinedII, PipeReady[I] + 1U);
+    }
+    for (unsigned I = 0; I < N; ++I) {
+      for (unsigned J = I; J < N; ++J) {
+        if (Stage[I] != Stage[J])
+          continue;
+        bool CarriedEdge = false;
+        for (const MachineOperand &DefMO : BodyInsts[J]->operands()) {
+          if (DefMO.isReg() && DefMO.isDef() && DefMO.getReg().isPhysical() &&
+              CarriedRegs.contains(DefMO.getReg().asMCReg()) &&
+              BodyInsts[I]->readsRegister(DefMO.getReg(), &TRI)) {
+            CarriedEdge = true;
+            break;
+          }
+        }
+        if (CarriedEdge) {
+          unsigned Lat = estimateInstLatency(*BodyInsts[J]);
+          if (PipeReady[J] + Lat > PipeReady[I])
+            PipelinedII =
+                std::max(PipelinedII, PipeReady[J] + Lat - PipeReady[I]);
+          if (OrigReady[J] + Lat > OrigReady[I])
+            OrigKernelCycles =
+                std::max(OrigKernelCycles, OrigReady[J] + Lat - OrigReady[I]);
+        }
+      }
+    }
+
+    unsigned DeltaII = (OrigKernelCycles > PipelinedII)
+                           ? (OrigKernelCycles - PipelinedII)
+                           : 0U;
+    if (NumStages < 3 && DeltaII < 2)
+      return false;
+  }
+
   Plan.Preheader = Preheader;
   Plan.LoopBB = &LoopBB;
   Plan.ExitBB = ExitBB;
@@ -906,7 +1079,7 @@ static bool analyzeRotatingLoop(MachineBasicBlock &LoopBB,
   Plan.InvariantRegs = std::move(InvariantRegs);
   Plan.NumStages = NumStages;
   Plan.NumRotGRSlots = NextRotGR;
-  Plan.SorGRs = (NextRotGR == 0) ? 0U : static_cast<unsigned>(alignTo(NextRotGR, 8));
+  Plan.SorGRs = SorGRs;
   Plan.NumRotFRSlots = NextRotFR;
   Plan.NumRotPRSlots = NextRotPR;
   return true;

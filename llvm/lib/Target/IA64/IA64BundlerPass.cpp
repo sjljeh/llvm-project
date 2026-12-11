@@ -4018,6 +4018,227 @@ bool fuseFallthroughBranchesToMBB(MachineFunction &MF, const IA64InstrInfo *TII,
   return Changed;
 }
 
+bool isUnconditionalBarrierSubInst(const MachineInstr &MI) {
+  unsigned Opc = MI.getOpcode();
+  if (Opc == IA64::CLEANUPRET || Opc == IA64::CATCHRET)
+    return true;
+  if (getQualPredIndex(MI) != 0)
+    return false;
+  return MI.isReturn() || isDirectB1BranchOpcode(Opc) ||
+         (MI.isBarrier() && MI.isBranch());
+}
+
+bool isReturnSubInst(const MachineInstr &MI) {
+  unsigned Opc = MI.getOpcode();
+  if (Opc == IA64::CLEANUPRET || Opc == IA64::CATCHRET)
+    return true;
+  return MI.isReturn() && getQualPredIndex(MI) == 0;
+}
+
+bool bundleContainsCallMI(const MachineBasicBlock &MBB,
+                          const MachineInstr &MI) {
+  if (MI.isCall() && !MI.isReturn())
+    return true;
+  if (!MI.isBundle())
+    return false;
+  for (auto MII = std::next(MI.getIterator()), MIE = MBB.instr_end();
+       MII != MIE && MII->isInsideBundle(); ++MII) {
+    if (MII->isCall() && !MII->isReturn())
+      return true;
+  }
+  return false;
+}
+
+const MachineInstr *findLastRealInstrInMBB(const MachineBasicBlock &MBB) {
+  for (auto MII = MBB.rbegin(), MIE = MBB.rend(); MII != MIE; ++MII) {
+    const MachineInstr &MI = *MII;
+    if (MI.isMetaInstruction() || MI.isDebugInstr() || MI.isCFIInstruction() ||
+        MI.isPosition() || MI.isImplicitDef() || MI.isKill() ||
+        MI.isTransient())
+      continue;
+    return &MI;
+  }
+  return nullptr;
+}
+
+bool mbbEndsWithUnconditionalBarrier(const MachineBasicBlock &MBB) {
+  const MachineInstr *Last = findLastRealInstrInMBB(MBB);
+  if (!Last)
+    return false;
+  if (!Last->isBundle())
+    return isUnconditionalBarrierSubInst(*Last);
+  for (auto MII = std::next(Last->getIterator()), MIE = MBB.instr_end();
+       MII != MIE && MII->isInsideBundle(); ++MII) {
+    if (isUnconditionalBarrierSubInst(*MII))
+      return true;
+  }
+  return false;
+}
+
+bool mbbEndsWithReturn(const MachineBasicBlock &MBB) {
+  const MachineInstr *Last = findLastRealInstrInMBB(MBB);
+  if (!Last)
+    return false;
+  if (!Last->isBundle())
+    return isReturnSubInst(*Last);
+  for (auto MII = std::next(Last->getIterator()), MIE = MBB.instr_end();
+       MII != MIE && MII->isInsideBundle(); ++MII) {
+    if (isReturnSubInst(*MII))
+      return true;
+  }
+  return false;
+}
+
+bool mbbHasFlag(const MachineBasicBlock &MBB, MachineInstr::MIFlag Flag) {
+  for (const MachineInstr &MI : MBB.instrs()) {
+    if (MI.getFlag(Flag))
+      return true;
+  }
+  return false;
+}
+
+/// Relocate a trailing non-fallthrough call block (such as a cold stack-check
+/// failure block) before an earlier non-fallthrough block within the same hot
+/// procedure region so `b0 = call_ip + 16` falls strictly inside `[Begin, End)`
+/// per SCRA §11.4 without emitting a trailing `break.m 0` sentinel bundle.
+bool relocateSectionTailCallMBB(MachineFunction &MF,
+                                const DispersalLimits &Limits,
+                                MachineFunction::iterator RegionBegin,
+                                MachineFunction::iterator RegionEnd,
+                                bool &CFGChanged) {
+  if (!MF.getLandingPads().empty() || MF.hasEHFunclets() ||
+      MF.getFunction().hasPersonalityFn())
+    return false;
+  if (RegionBegin->isEHFuncletEntry() ||
+      (RegionBegin->isBeginSection() && !RegionBegin->isEntryBlock()))
+    return false;
+  if (std::distance(RegionBegin, RegionEnd) < 2)
+    return false;
+
+  auto TailIt = std::prev(RegionEnd);
+  MachineBasicBlock &TailMBB = *TailIt;
+  if (TailMBB.isEntryBlock() || TailMBB.isBeginSection() ||
+      TailMBB.isEHFuncletEntry() || TailMBB.isEHPad() ||
+      TailMBB.hasAddressTaken() || !TailMBB.succ_empty())
+    return false;
+
+  const MachineInstr *TailLast = findLastRealInstrInMBB(TailMBB);
+  if (!TailLast || !bundleContainsCallMI(TailMBB, *TailLast))
+    return false;
+
+  // Reject TailMBB if it participates in prologue/epilogue unwind setup or
+  // contains inline asm / EH labels, and count emitted bundles for Poulson
+  // parity verification.
+  unsigned TailBundles = 0;
+  for (const MachineInstr &MI : TailMBB.instrs()) {
+    if (MI.getFlag(MachineInstr::FrameSetup) ||
+        MI.getFlag(MachineInstr::FrameDestroy) || MI.isInlineAsm() ||
+        MI.isEHLabel())
+      return false;
+    if (MI.isBundle())
+      ++TailBundles;
+    else if (!MI.isInsideBundle() && !MI.isMetaInstruction() &&
+             !MI.isDebugInstr() && !MI.isCFIInstruction() && !MI.isPosition() &&
+             !MI.isImplicitDef() && !MI.isKill() && !MI.isTransient())
+      ++TailBundles;
+  }
+  if (TailBundles == 0)
+    return false;
+
+  // Verify the layout predecessor of TailMBB cannot fall through into TailMBB.
+  const MachineBasicBlock &PrevOfTail = *std::prev(TailIt);
+  bool PrevOfTailCanFT = PrevOfTail.isSuccessor(&TailMBB) &&
+                         !mbbEndsWithUnconditionalBarrier(PrevOfTail);
+  if (PrevOfTailCanFT)
+    return false;
+
+  // Ensure the new final real bundle of [RegionBegin, TailIt) is not a call.
+  bool FoundNewLast = false;
+  for (auto MBBI = TailIt; MBBI != RegionBegin;) {
+    --MBBI;
+    if (const MachineInstr *Last = findLastRealInstrInMBB(*MBBI)) {
+      if (bundleContainsCallMI(*MBBI, *Last))
+        return false;
+      FoundNewLast = true;
+      break;
+    }
+  }
+  if (!FoundNewLast)
+    return false;
+
+  // Never move TailMBB before or into the entry block or any FrameSetup block
+  // so .prologue/.body and shrink-wrapped unwind region ordering stay intact.
+  auto LastFrameSetupIt = RegionBegin;
+  for (auto It = RegionBegin; It != TailIt; ++It) {
+    if (mbbHasFlag(*It, MachineInstr::FrameSetup))
+      LastFrameSetupIt = It;
+  }
+
+  // Search backward for a safe insertion anchor strictly after LastFrameSetupIt
+  // whose layout predecessor cannot fall through into it.
+  for (auto CandIt = std::prev(TailIt);
+       CandIt != LastFrameSetupIt && CandIt != RegionBegin; --CandIt) {
+    MachineBasicBlock &InsertMBB = *CandIt;
+    const MachineBasicBlock &PrevMBB = *std::prev(CandIt);
+
+    if (!TailMBB.sameSection(&InsertMBB) || InsertMBB.isBeginSection() ||
+        InsertMBB.isEHFuncletEntry() || InsertMBB.isEHPad())
+      continue;
+    if (!findLastRealInstrInMBB(InsertMBB))
+      continue;
+
+    bool PrevNoFallThrough =
+        mbbEndsWithUnconditionalBarrier(PrevMBB) ||
+        (!PrevMBB.isSuccessor(&InsertMBB) && PrevMBB.succ_empty() &&
+         findLastRealInstrInMBB(PrevMBB) != nullptr);
+    if (!PrevNoFallThrough)
+      continue;
+
+    // If PrevMBB performed an epilogue FrameDestroy restore, it must close the
+    // epilogue with a return so IA64AsmPrinter emits `.body ; .copy_state 1`.
+    if (mbbHasFlag(PrevMBB, MachineInstr::FrameDestroy) &&
+        !mbbEndsWithReturn(PrevMBB))
+      continue;
+
+    // On Poulson (`AvoidEvenMII`), shifting subsequent blocks by an odd number
+    // of bundles (or inserting a 32-byte-aligned block) must not move any
+    // `.mi;i` (0x02/0x03) bundle onto an even 16-byte address.
+    if (Limits.AvoidEvenMII &&
+        ((TailBundles & 1U) != 0 || TailMBB.getAlignment() >= Align(32))) {
+      bool ParityHazard = false;
+      for (auto PIt = CandIt; PIt != TailIt; ++PIt) {
+        if (PIt->getAlignment() >= Align(32) &&
+            PIt->getMaxBytesForAlignment() == 0)
+          break;
+        for (const MachineInstr &MI : *PIt) {
+          if (MI.isBundle() && MI.getNumOperands() >= 1 &&
+              MI.getOperand(0).isImm() &&
+              ((static_cast<uint8_t>(MI.getOperand(0).getImm()) & ~1U) ==
+               0x02)) {
+            ParityHazard = true;
+            break;
+          }
+        }
+        if (ParityHazard)
+          break;
+      }
+      if (ParityHazard)
+        continue;
+    }
+
+    bool WasEndSection = TailMBB.isEndSection();
+    TailMBB.moveBefore(&InsertMBB);
+    if (WasEndSection) {
+      TailMBB.setIsEndSection(false);
+      std::prev(RegionEnd)->setIsEndSection(true);
+    }
+    CFGChanged = true;
+    return true;
+  }
+
+  return false;
+}
+
 } // end anonymous namespace
 
 static bool runIA64BundlerPass(MachineFunction &MF, bool *OutCFGChanged = nullptr) {
@@ -4328,23 +4549,11 @@ static bool runIA64BundlerPass(MachineFunction &MF, bool *OutCFGChanged = nullpt
       fuseFallthroughBranchesToMBB(MF, TII, TRI, Limits, CFGChanged);
 
   // Per Intel SDM Vol. 3 (`br.call`/`brl.call` sets b0 = bundle_ip + 16) and
-  // SCRA §11.4 (unwind lookup requires Begin <= b0 < End), emit a trailing
-  // 16-byte sentinel bundle whenever a procedure or WinEH funclet's final
-  // emitted bundle contains a call instruction.
-  auto bundleContainsCall = [](const MachineBasicBlock &MBB,
-                               const MachineInstr &MI) -> bool {
-    if (MI.isCall() && !MI.isReturn())
-      return true;
-    if (!MI.isBundle())
-      return false;
-    for (auto MII = std::next(MI.getIterator()), MIE = MBB.instr_end();
-         MII != MIE && MII->isInsideBundle(); ++MII) {
-      if (MII->isCall() && !MII->isReturn())
-        return true;
-    }
-    return false;
-  };
-
+  // SCRA §11.4 (unwind lookup requires Begin <= b0 < End), first attempt to
+  // relocate a trailing non-fallthrough call block before an earlier barrier
+  // block in the same hot region; otherwise emit a trailing 16-byte sentinel
+  // bundle whenever a procedure or WinEH funclet's final emitted bundle
+  // contains a call instruction.
   for (auto RegionBegin = MF.begin(), MFEnd = MF.end(); RegionBegin != MFEnd;) {
     auto RegionEnd = std::next(RegionBegin);
     while (RegionEnd != MFEnd && !RegionEnd->isEHFuncletEntry() &&
@@ -4355,16 +4564,16 @@ static bool runIA64BundlerPass(MachineFunction &MF, bool *OutCFGChanged = nullpt
     bool FoundAny = false;
     for (auto MBBI = RegionEnd; MBBI != RegionBegin && !FoundAny;) {
       --MBBI;
-      for (auto MII = MBBI->rbegin(), MIE = MBBI->rend(); MII != MIE; ++MII) {
-        const MachineInstr &MI = *MII;
-        if (MI.isMetaInstruction() || MI.isDebugInstr() ||
-            MI.isCFIInstruction() || MI.isPosition() || MI.isImplicitDef() ||
-            MI.isKill() || MI.isTransient())
-          continue;
+      if (const MachineInstr *Last = findLastRealInstrInMBB(*MBBI)) {
         FoundAny = true;
-        LastIsCall = bundleContainsCall(*MBBI, MI);
-        break;
+        LastIsCall = bundleContainsCallMI(*MBBI, *Last);
       }
+    }
+
+    if (LastIsCall && relocateSectionTailCallMBB(MF, Limits, RegionBegin,
+                                                 RegionEnd, CFGChanged)) {
+      LastIsCall = false;
+      Changed = true;
     }
 
     if (LastIsCall) {

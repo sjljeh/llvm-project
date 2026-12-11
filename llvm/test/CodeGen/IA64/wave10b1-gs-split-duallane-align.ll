@@ -159,12 +159,12 @@ done:
 }
 
 ; 5. P2: TTI code-size costs for non-constant inline Newton-Raphson integer
-;    division (36 / 48) and remainder (40 / 54).
+;    division (48 / 72) and remainder (54 / 80).
 ; COST-LABEL: 'int_div_rem_cost'
-; COST: Cost Model: Found an estimated cost of 36 for instruction: %q32 = sdiv i32
-; COST: Cost Model: Found an estimated cost of 48 for instruction: %q64 = udiv i64
-; COST: Cost Model: Found an estimated cost of 40 for instruction: %r32 = srem i32
-; COST: Cost Model: Found an estimated cost of 54 for instruction: %r64 = urem i64
+; COST: Cost Model: Found an estimated cost of 48 for instruction: %q32 = sdiv i32
+; COST: Cost Model: Found an estimated cost of 72 for instruction: %q64 = udiv i64
+; COST: Cost Model: Found an estimated cost of 54 for instruction: %r32 = srem i32
+; COST: Cost Model: Found an estimated cost of 80 for instruction: %r64 = urem i64
 define i64 @int_div_rem_cost(i32 %a32, i32 %b32, i64 %a64, i64 %b64) {
 entry:
   %q32 = sdiv i32 %a32, %b32

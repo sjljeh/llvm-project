@@ -45,6 +45,40 @@ static bool hasNonTrivialStaticAlloca(const Function &Fn,
   return false;
 }
 
+static bool hasNonConstIntDivRem(const Function &Fn, const CallBase *Call) {
+  if (Fn.isDeclaration())
+    return false;
+  for (const BasicBlock &BB : Fn) {
+    for (const Instruction &I : BB) {
+      unsigned Opc = I.getOpcode();
+      if (Opc != Instruction::SDiv && Opc != Instruction::UDiv &&
+          Opc != Instruction::SRem && Opc != Instruction::URem)
+        continue;
+      Type *Ty = I.getType();
+      if (!Ty->isIntegerTy() || Ty->getIntegerBitWidth() > 64)
+        continue;
+      const Value *Divisor = I.getOperand(1);
+      if (isa<ConstantInt>(Divisor))
+        continue;
+      const Value *BaseDiv = Divisor;
+      if (const auto *Cast = dyn_cast<CastInst>(BaseDiv)) {
+        if (isa<ZExtInst>(Cast) || isa<SExtInst>(Cast) || isa<TruncInst>(Cast))
+          BaseDiv = Cast->getOperand(0);
+      }
+      if (Call) {
+        if (const auto *Arg = dyn_cast<Argument>(BaseDiv)) {
+          unsigned ArgNo = Arg->getArgNo();
+          if (ArgNo < Call->arg_size() &&
+              isa<ConstantInt>(Call->getArgOperand(ArgNo)))
+            continue;
+        }
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
 unsigned IA64TTIImpl::getInlineCallPenalty(const Function *F,
                                            const CallBase &Call,
                                            unsigned DefaultCallPenalty) const {
@@ -55,9 +89,10 @@ unsigned IA64TTIImpl::getInlineCallPenalty(const Function *F,
 
   // When pricing a nested call inside a callee being analyzed for inlining
   // into Caller F (F != Call.getCaller()), raise the penalty if Caller F is
-  // already large (to avoid inflating IA-64's RSE stacked frame) or if the
+  // already large (to avoid inflating IA-64's RSE stacked frame), if the
   // callee brings a non-trivial static stack alloca (> 16 bytes) into a
-  // zero-alloca caller (forcing a stack frame & stack-protector overhead).
+  // zero-alloca caller (forcing a stack frame & stack-protector overhead), or
+  // if the callee contains an inline non-constant integer divide/remainder.
   if (F != Call.getCaller()) {
     unsigned Penalty = DefaultCallPenalty;
     if (CallerInsts > 350)
@@ -65,24 +100,31 @@ unsigned IA64TTIImpl::getInlineCallPenalty(const Function *F,
     else if (CallerInsts > 200)
       Penalty += 40;
     const Function *Callee = Call.getCaller();
-    if (Callee && !Callee->hasFnAttribute(Attribute::AlwaysInline) &&
-        hasNonTrivialStaticAlloca(*Callee, DL) &&
-        !hasNonTrivialStaticAlloca(*F, DL))
-      Penalty += 100;
+    if (Callee && !Callee->hasFnAttribute(Attribute::AlwaysInline)) {
+      if (hasNonTrivialStaticAlloca(*Callee, DL) &&
+          !hasNonTrivialStaticAlloca(*F, DL))
+        Penalty += 100;
+      if (hasNonConstIntDivRem(*Callee, nullptr))
+        Penalty += 120;
+    }
     return Penalty;
   }
 
   // When pricing the candidate callsite itself (F == Call.getCaller()), IA-64's
   // hardware RSE makes direct calls cheap; eliminate call-elimination savings
   // when inlining a callee with a >16-byte static stack alloca into a caller
-  // with none, and reduce savings on already-large callers.
+  // with none or a callee containing a non-constant integer divide/remainder
+  // (~14-16 bundle inline Newton-Raphson expansion), and reduce savings on
+  // already-large callers.
   if (const Function *Callee = Call.getCalledFunction();
       Callee && !Callee->isDeclaration() &&
       !Callee->hasFnAttribute(Attribute::AlwaysInline)) {
     if (hasNonTrivialStaticAlloca(*Callee, DL) &&
         !hasNonTrivialStaticAlloca(*F, DL))
       return 0U;
-    if (CallerInsts > 250 && Callee->getInstructionCount() > 50)
+    if (hasNonConstIntDivRem(*Callee, &Call))
+      return 0U;
+    if (CallerInsts > 180 && Callee->getInstructionCount() > 40)
       return std::min(DefaultCallPenalty, 5U);
   }
   return DefaultCallPenalty;
@@ -500,7 +542,7 @@ InstructionCost IA64TTIImpl::getArithmeticInstrCost(
                          isa<ConstantInt>(CtxI->getOperand(1)));
       if (!IsConstRHS && (CostKind == TTI::TCK_CodeSize ||
                           CostKind == TTI::TCK_SizeAndLatency))
-        return Ty->getIntegerBitWidth() <= 32 ? 36 : 48;
+        return Ty->getIntegerBitWidth() <= 32 ? 48 : 72;
       // High cost reflects inline frcpa.s1 Newton-Raphson sequence (~35 cyc)
       // so middle-end aggressively strength-reduces divides.
       return 35;
@@ -517,7 +559,7 @@ InstructionCost IA64TTIImpl::getArithmeticInstrCost(
                          isa<ConstantInt>(CtxI->getOperand(1)));
       if (!IsConstRHS && (CostKind == TTI::TCK_CodeSize ||
                           CostKind == TTI::TCK_SizeAndLatency))
-        return Ty->getIntegerBitWidth() <= 32 ? 40 : 54;
+        return Ty->getIntegerBitWidth() <= 32 ? 54 : 80;
       return 38;
     }
     break;

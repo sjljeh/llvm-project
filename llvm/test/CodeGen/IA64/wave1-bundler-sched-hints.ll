@@ -181,7 +181,7 @@ done:
 ; CHECK: {{(\.p2align|\.prefalign)[ \t]+5}}
 ; CHECK-LABEL: aligned_wide_loop:
 ; CHECK: .p2align{{[ \t]+}}5
-define i64 @aligned_wide_loop(ptr noalias %a, ptr noalias %b, i64 %n) {
+define i64 @aligned_wide_loop(ptr noalias %a, ptr noalias %b, ptr noalias %c, i64 %n) {
 entry:
   %cmp0 = icmp sgt i64 %n, 0
   br i1 %cmp0, label %loop, label %done
@@ -189,21 +189,28 @@ loop:
   %i = phi i64 [ 0, %entry ], [ %ni, %loop ]
   %pa = phi ptr [ %a, %entry ], [ %npa, %loop ]
   %pb = phi ptr [ %b, %entry ], [ %npb, %loop ]
+  %pc = phi ptr [ %c, %entry ], [ %npc, %loop ]
   %s0 = phi i64 [ 0, %entry ], [ %ns0, %loop ]
   %s1 = phi i64 [ 1, %entry ], [ %ns1, %loop ]
+  %s2 = phi i64 [ 3, %entry ], [ %ns2, %loop ]
   %va = load i64, ptr %pa, align 8
   %vb = load i64, ptr %pb, align 8
+  %vc = load i64, ptr %pc, align 8
   %npa = getelementptr inbounds i64, ptr %pa, i64 1
   %npb = getelementptr inbounds i64, ptr %pb, i64 1
+  %npc = getelementptr inbounds i64, ptr %pc, i64 1
   %ni = add nuw nsw i64 %i, 1
   %ns0 = add i64 %s0, %va
   %ns1 = xor i64 %s1, %vb
+  %ns2 = sub i64 %s2, %vc
   %cond = icmp slt i64 %ni, %n
   br i1 %cond, label %loop, label %done, !prof !22
 done:
   %r0 = phi i64 [ 0, %entry ], [ %ns0, %loop ]
   %r1 = phi i64 [ 1, %entry ], [ %ns1, %loop ]
-  %r = add i64 %r0, %r1
+  %r2 = phi i64 [ 3, %entry ], [ %ns2, %loop ]
+  %t = add i64 %r0, %r1
+  %r = add i64 %t, %r2
   ret i64 %r
 }
 

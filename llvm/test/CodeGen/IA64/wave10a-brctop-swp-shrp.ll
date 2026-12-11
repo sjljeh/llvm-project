@@ -15,23 +15,24 @@ declare i64 @llvm.fshl.i64(i64, i64, i64)
 declare i32 @llvm.fshr.i32(i32, i32, i32)
 declare i32 @llvm.fshl.i32(i32, i32, i32)
 
-; 1. Rotating-register `br.ctop` SWP on a streaming 64-bit array reduction with
-;    a live-across-loop incoming argument (%n used after the loop):
+; 1. Rotating-register `br.ctop` SWP on a 3-stage streaming 64-bit array
+;    reduction with a live-across-loop incoming argument (%n used after the loop):
 ;    - `alloc` allocates sor=8 rotating GRs (r32..r39)
 ;    - Incoming args are evacuated to static stacked locals >= r40
 ;    - `pr` and `ar.lc` are saved/restored with SCRA unwind descriptors
-;    - Preheader emits `clrrrb`, `mov pr.rot = 65536`, `mov.i ar.ec = 2`
-;    - Kernel executes `(p16) ld8 r32 = [r..], 8` and `(p17) add r.. = r.., r33`
-;      ending with `br.ctop.sptk.few`
+;    - Preheader emits `clrrrb`, `mov pr.rot = 65536`, `mov.i ar.ec = 3`
+;    - Kernel executes `(p16) ld8 r32 = [r..], 8`, `(p17) xor`, and `(p18) add`
+;      ending with `br.ctop.sptk.`
 ; ELF-LABEL: rot_swp_sum_i64:
 ; ELF-DAG: .save pr, r{{[0-9]+}}
 ; ELF-DAG: .save ar.lc, r{{[0-9]+}}
 ; ELF-DAG: alloc r{{[0-9]+}} = ar.pfs, 0, {{[0-9]+}}, 0, 8
 ; ELF: clrrrb
 ; ELF: mov pr.rot = 65536
-; ELF: mov.i ar.ec = 2
-; ELF: (p16) ld8 r32 = [r{{[0-9]+}}]
-; ELF: (p17) add r{{[0-9]+}} =
+; ELF: mov.i ar.ec = 3
+; ELF-DAG: (p16) ld8 r32 = [r{{[0-9]+}}]
+; ELF-DAG: (p17) xor r{{[0-9]+}} =
+; ELF-DAG: (p18) add r{{[0-9]+}} =
 ; ELF: br.ctop.sptk.
 ; ELF: clrrrb
 ; ELF: mov pr = r{{[0-9]+}}, 65598
@@ -41,7 +42,7 @@ declare i32 @llvm.fshl.i32(i32, i32, i32)
 ; WIN: alloc r{{[0-9]+}} = ar.pfs, 0, {{[0-9]+}}, 0, 8
 ; WIN: clrrrb
 ; WIN: mov pr.rot = 65536
-; WIN: mov.i ar.ec = 2
+; WIN: mov.i ar.ec = 3
 ; WIN: br.ctop.sptk.
 ; WIN: clrrrb
 ; WIN: br.ret.sptk.many b0
@@ -62,7 +63,8 @@ loop:
   %sum = phi i64 [ 0, %entry ], [ %add, %loop ]
   %gep = getelementptr inbounds i64, ptr %p, i64 %i
   %val = load i64, ptr %gep, align 8
-  %add = add i64 %sum, %val
+  %mix = xor i64 %val, %n
+  %add = add i64 %sum, %mix
   %inc = add nuw nsw i64 %i, 1
   %cond = icmp slt i64 %inc, %n
   br i1 %cond, label %loop, label %exit
