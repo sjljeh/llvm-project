@@ -43,6 +43,7 @@ class IA64Subtarget : public IA64GenSubtargetInfo {
   IA64FrameLowering FrameLowering;
   IA64TargetLowering TLInfo;
   SelectionDAGTargetInfo TSInfo;
+  InstrItineraryData InstrItins;
 
   IA64Subtarget &initializeSubtargetDependencies(StringRef CPU,
                                                  StringRef TuneCPU,
@@ -79,11 +80,15 @@ public:
   bool enablePostRAScheduler() const override { return false; }
   bool enablePostRAMachineScheduler() const override { return false; }
   bool enableMachinePipeliner() const override;
-  bool useDFAforSMS() const override { return false; }
+  bool enableWindowScheduler() const override { return false; }
+  bool useDFAforSMS() const override {
+    return getInstrItineraryData() && !getInstrItineraryData()->isEmpty();
+  }
   bool useAA() const override { return true; }
 
   void overrideSchedPolicy(MachineSchedPolicy &Policy,
                            const SchedRegion &Region) const override;
+  void overridePipelinerPolicy(MachinePipelinerPolicy &Policy) const override;
 
   const IA64InstrInfo *getInstrInfo() const override { return &InstrInfo; }
   const IA64FrameLowering *getFrameLowering() const override {
@@ -97,6 +102,9 @@ public:
   }
   const SelectionDAGTargetInfo *getSelectionDAGInfo() const override {
     return &TSInfo;
+  }
+  const InstrItineraryData *getInstrItineraryData() const override {
+    return &InstrItins;
   }
 
   void initLibcallLoweringInfo(LibcallLoweringInfo &Info) const override;

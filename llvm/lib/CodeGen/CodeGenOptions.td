@@ -292,7 +292,7 @@ defm : ValueField<"pipeliner-max-mii", "int", "27",
 defm : ValueField<"pipeliner-max-num-stores", "unsigned", "200",
   "Maximum number of stores allwed in the target loop">;
 // A command line argument to limit the number of stages in the pipeline.
-defm : ValueField<"pipeliner-max-stages", "int", "3",
+defm : OptionalValueField<"pipeliner-max-stages", "int",
   "Maximum stages allowed in the generated scheduled">;
 defm : BoolField<"pipeliner-mve-cg", "false",
   "Use the MVE code generator for software pipelining">;

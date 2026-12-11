@@ -46,6 +46,7 @@ class DFAPacketizer;
 class InstrItineraryData;
 class LiveIntervals;
 class MachineCycleInfo;
+class MachineDominatorTree;
 class MachineLoop;
 class MachineLoopInfo;
 class MachineMemOperand;
@@ -55,6 +56,7 @@ class MCAsmInfo;
 class MCInst;
 struct MCSchedModel;
 class Module;
+class ModuloSchedule;
 class ScheduleDAG;
 class ScheduleDAGMI;
 class ScheduleHazardRecognizer;
@@ -915,6 +917,21 @@ public:
     /// Return true if the target can expand pipelined schedule with modulo
     /// variable expansion.
     virtual bool isMVEExpanderSupported() { return false; }
+
+    /// Return true if the analyzed loop is a while-loop whose continuation
+    /// predicate is computed inside the loop body (e.g., lowered to hardware
+    /// br.wtop) rather than a counted trip-count loop (br.ctop).
+    virtual bool isWhileLoop() const { return false; }
+
+    /// Target-custom modulo schedule expander (e.g., hardware rotating-register
+    /// kernel using br.ctop/br.wtop with zero software prolog/epilog blocks).
+    /// Returns true if the target fully expanded MS and updated LIS/MDT;
+    /// returns false to fall back to LLVM's generic software expanders.
+    virtual bool expandModuloSchedule(MachineFunction &MF, ModuloSchedule &MS,
+                                      LiveIntervals &LIS,
+                                      MachineDominatorTree *MDT) {
+      return false;
+    }
   };
 
   /// Analyze loop L, which must be a single-basic-block loop, and if the

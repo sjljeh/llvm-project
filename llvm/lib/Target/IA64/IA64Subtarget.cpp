@@ -15,6 +15,7 @@
 #include "IA64.h"
 #include "IA64TargetMachine.h"
 #include "llvm/CodeGen/LibcallLoweringInfo.h"
+#include "llvm/CodeGen/MachinePipeliner.h"
 #include "llvm/CodeGen/MachineScheduler.h"
 
 #define DEBUG_TYPE "ia64-subtarget"
@@ -24,6 +25,8 @@
 #include "IA64GenSubtargetInfo.inc"
 
 using namespace llvm;
+
+#include "IA64GenDFAPacketizer.inc"
 
 IA64Subtarget::IA64Subtarget(const Triple &TT, StringRef CPU, StringRef TuneCPU,
                              StringRef FS, const IA64TargetMachine &TM)
@@ -40,6 +43,7 @@ IA64Subtarget::initializeSubtargetDependencies(StringRef CPU, StringRef TuneCPU,
   std::string CPUName = CPU.empty() ? std::string("generic") : std::string(CPU);
   std::string TuneName = TuneCPU.empty() ? CPUName : std::string(TuneCPU);
   ParseSubtargetFeatures(CPUName, TuneName, FS);
+  InstrItins = getInstrItineraryForCPU(TuneName);
   return *this;
 }
 
@@ -54,6 +58,14 @@ void IA64Subtarget::overrideSchedPolicy(MachineSchedPolicy &Policy,
   Policy.OnlyTopDown = false;
   Policy.OnlyBottomUp = false;
   Policy.DisableLatencyHeuristic = false;
+}
+
+void IA64Subtarget::overridePipelinerPolicy(
+    MachinePipelinerPolicy &Policy) const {
+  // IA-64 hardware rotating registers (br.ctop / br.wtop) execute up to 16
+  // overlapped stages in a single compact kernel with zero prolog/epilog
+  // code-size expansion (crucial for 6-cycle FP loads + 4-cycle FMACs).
+  Policy.MaxStages = 15;
 }
 
 void IA64Subtarget::initLibcallLoweringInfo(LibcallLoweringInfo &Info) const {

@@ -99,6 +99,12 @@ static bool hasGRCalleeSavedSpill(const MachineFrameInfo &MFI) {
   });
 }
 
+static bool hasPRCalleeSaved(const MachineFrameInfo &MFI) {
+  return llvm::any_of(MFI.getCalleeSavedInfo(), [](const CalleeSavedInfo &CS) {
+    return IA64::PRRegClass.contains(CS.getReg());
+  });
+}
+
 static void emitSPAdjust(MachineBasicBlock &MBB,
                          MachineBasicBlock::iterator MBBI, const DebugLoc &DL,
                          const TargetInstrInfo &TII, int64_t Delta,
@@ -605,6 +611,7 @@ void IA64FrameLowering::emitPrologue(MachineFunction &MF,
   const bool NeedsStaticChkStk =
       needsStaticWinChkStk(MF, STI, IA64MFI, StackSize);
   const bool HasAnyChkStk = NeedsStaticChkStk || functionHasChkStk(MF);
+  const bool HasRotSWP = !IsFunclet && IA64MFI->getHasRotatingSWP();
   const bool ConstantGP = STI.hasConstantGP() || STI.hasAutoPIC();
   const bool NeedRSEState = HasCalls || HasFunclets || IsFunclet;
   const bool UseVFrame =
@@ -637,12 +644,28 @@ void IA64FrameLowering::emitPrologue(MachineFunction &MF,
     if (!ConstantGP)
       BuildMI(MBB, MBBI, DL, TII.get(IA64::PSEUDO_GP_SAVE))
           .setMIFlag(MachineInstr::FrameSetup);
-  } else if (HasAnyChkStk) {
-    // `brl.call b7 = .__chkstk` overwrites ar.pfs (AR64) even though .__chkstk
-    // preserves b0 and gp, so leaf functions probing the stack must save and
-    // restore ar.pfs.
+  } else if (HasAnyChkStk || HasRotSWP) {
+    // `brl.call b7 = .__chkstk` overwrites ar.pfs (AR64), and br.ctop /
+    // br.wtop modify ar.ec (which lives in ar.pfs.ec), so leaf functions
+    // probing the stack or running rotating SWP must save and restore ar.pfs.
     BuildMI(MBB, MBBI, DL, TII.get(IA64::PSEUDO_PFS_SAVE))
         .setMIFlag(MachineInstr::FrameSetup);
+  }
+
+  // Hardware rotating-register SWP modifies callee-saved rotating predicates
+  // (p16..p63) and (for br.ctop) callee-saved loop count register ar.lc.
+  if (HasRotSWP) {
+    if (!hasPRCalleeSaved(MFI)) {
+      IA64MFI->setNeedsPrSave(true);
+      BuildMI(MBB, MBBI, DL, TII.get(IA64::PSEUDO_PR_SAVE))
+          .setMIFlag(MachineInstr::FrameSetup);
+    }
+    if (IA64MFI->getNeedsLcSave()) {
+      if (!MBB.isLiveIn(IA64::AR65))
+        MBB.addLiveIn(IA64::AR65);
+      BuildMI(MBB, MBBI, DL, TII.get(IA64::PSEUDO_LC_SAVE))
+          .setMIFlag(MachineInstr::FrameSetup);
+    }
   }
 
   // Capture entry sp (psp) in a stacked local before subtracting StackSize
@@ -778,6 +801,19 @@ void IA64FrameLowering::emitEpilogue(MachineFunction &MF,
         .setMIFlag(MachineInstr::FrameDestroy);
   }
 
+  // Restore caller's ar.lc and pr for functions with hardware rotating SWP.
+  const bool HasRotSWP = !IsFuncletReturn && IA64MFI->getHasRotatingSWP();
+  if (HasRotSWP) {
+    if (IA64MFI->getNeedsLcSave()) {
+      BuildMI(MBB, TermIt, DL, TII.get(IA64::PSEUDO_LC_RESTORE))
+          .setMIFlag(MachineInstr::FrameDestroy);
+    }
+    if (!hasPRCalleeSaved(MFI)) {
+      BuildMI(MBB, TermIt, DL, TII.get(IA64::PSEUDO_PR_RESTORE))
+          .setMIFlag(MachineInstr::FrameDestroy);
+    }
+  }
+
   // Restore return pointer b0 and ar.pfs before br.ret / CATCHRET / CLEANUPRET.
   const bool HasAnyChkStk =
       needsStaticWinChkStk(MF, STI, IA64MFI, StackSize) ||
@@ -787,7 +823,7 @@ void IA64FrameLowering::emitEpilogue(MachineFunction &MF,
         .setMIFlag(MachineInstr::FrameDestroy);
     BuildMI(MBB, TermIt, DL, TII.get(IA64::PSEUDO_PFS_RESTORE))
         .setMIFlag(MachineInstr::FrameDestroy);
-  } else if (HasAnyChkStk) {
+  } else if (HasAnyChkStk || HasRotSWP) {
     BuildMI(MBB, TermIt, DL, TII.get(IA64::PSEUDO_PFS_RESTORE))
         .setMIFlag(MachineInstr::FrameDestroy);
   }
@@ -831,24 +867,28 @@ static void compactRSEScope(MachineFunction &MF, MachineBasicBlock &ScopeEntry,
 
   // Step 2: Scan scope blocks for exact extra stacked locals, exact NumOuts,
   // calls, GP-clobbering calls, and required saves.
+  const bool HasRotSWP = !IsFunclet && IA64MFI->getHasRotatingSWP();
+  const unsigned RotGRs = HasRotSWP ? IA64MFI->getRotatingGRs() : 0;
+  const unsigned FirstStaticLocal = std::max(NumIns, RotGRs);
   unsigned NumOuts = 0;
   std::set<MCRegister> UsedExtraLocals;
   bool HasCalls = false;
   bool HasGpClobberingCall = false;
   bool HasChkStk = false;
   bool HasInlineAsm = false;
-  bool NeedPfsSave = false;
+  bool NeedPfsSave = HasRotSWP;
   bool NeedRpSave = false;
   bool HasExplicitGpRestore = false;
   bool NeedSpSave = false;
   bool NeedUnatSave = false;
   bool NeedPriUnatSave = false;
-  bool NeedPrSave = false;
+  bool NeedPrSave = HasRotSWP;
+  bool NeedLcSave = HasRotSWP && IA64MFI->getNeedsLcSave();
   bool HasBodySt8Spill = false;
   bool HasPrologueSt8Spill = false;
 
   auto recordReg = [&](MCRegister Reg) {
-    if (Reg >= IA64::R32 + NumIns && Reg <= IA64::R112)
+    if (Reg >= IA64::R32 + FirstStaticLocal && Reg <= IA64::R112)
       UsedExtraLocals.insert(Reg);
     else if (Reg >= IA64::OUT0 && Reg <= IA64::OUT7)
       NumOuts = std::max(NumOuts, static_cast<unsigned>(Reg - IA64::OUT0) + 1);
@@ -906,6 +946,10 @@ static void compactRSEScope(MachineFunction &MF, MachineBasicBlock &ScopeEntry,
       case IA64::PSEUDO_PR_SAVE:
       case IA64::PSEUDO_PR_RESTORE:
         NeedPrSave = true;
+        break;
+      case IA64::PSEUDO_LC_SAVE:
+      case IA64::PSEUDO_LC_RESTORE:
+        NeedLcSave = true;
         break;
       case IA64::PSEUDO_COPY_BR:
         // Ensure reserved emergency stacked local r112 is compacted into the
@@ -969,13 +1013,14 @@ static void compactRSEScope(MachineFunction &MF, MachineBasicBlock &ScopeEntry,
 
   const bool ForceAlloc = !IsFunclet && IA64MFI->getForceAlloc();
   const bool NeedAlloc = HasCalls || IsFunclet || (!IsFunclet && HasFunclets) ||
-                         ForceAlloc || !UsedExtraLocals.empty() ||
+                         ForceAlloc || HasRotSWP || !UsedExtraLocals.empty() ||
                          NumOuts > 0 || NeedPfsSave || NeedRpSave ||
                          NeedGpSave || NeedSpSave || NeedUnatSave ||
-                         NeedPriUnatSave || NeedPrSave;
+                         NeedPriUnatSave || NeedPrSave || NeedLcSave;
 
-  // Step 3: Compact used stacked locals densely right after in0..in{NumIns-1},
-  // then assign dedicated stacked locals for required saves.
+  // Step 3: Compact used stacked locals densely right after
+  // max(NumIns, RotGRs) so all non-rotating locals and special save registers
+  // live strictly at r(32 + sor) and above, immune to br.ctop/br.wtop rotation.
   MCRegister SavePfsReg;
   MCRegister SaveRpReg;
   MCRegister SaveGpReg;
@@ -983,12 +1028,13 @@ static void compactRSEScope(MachineFunction &MF, MachineBasicBlock &ScopeEntry,
   MCRegister SaveUnatReg;
   MCRegister SavePriUnatReg;
   MCRegister SavePrReg;
+  MCRegister SaveLcReg;
   DenseMap<MCRegister, MCRegister> Remap;
   unsigned Sol = NumIns;
   unsigned Sof = NumIns;
 
   if (NeedAlloc) {
-    unsigned NextSlot = NumIns;
+    unsigned NextSlot = FirstStaticLocal;
     for (MCRegister OldReg : UsedExtraLocals) {
       MCRegister NewReg = IA64::R32 + NextSlot++;
       Remap[OldReg] = NewReg;
@@ -1007,6 +1053,8 @@ static void compactRSEScope(MachineFunction &MF, MachineBasicBlock &ScopeEntry,
       SavePriUnatReg = IA64::R32 + NextSlot++;
     if (NeedPrSave)
       SavePrReg = IA64::R32 + NextSlot++;
+    if (NeedLcSave)
+      SaveLcReg = IA64::R32 + NextSlot++;
 
     Sol = NextSlot;
     Sof = Sol + NumOuts;
@@ -1028,6 +1076,7 @@ static void compactRSEScope(MachineFunction &MF, MachineBasicBlock &ScopeEntry,
   OutInfo.SaveUnatReg = SaveUnatReg;
   OutInfo.SavePriUnatReg = SavePriUnatReg;
   OutInfo.SavePrReg = SavePrReg;
+  OutInfo.SaveLcReg = SaveLcReg;
   OutInfo.UsesAlloc = NeedAlloc;
   if (auto It = Remap.find(IA64::R112); It != Remap.end())
     OutInfo.ScratchBRReg = It->second;
@@ -1045,6 +1094,7 @@ static void compactRSEScope(MachineFunction &MF, MachineBasicBlock &ScopeEntry,
     IA64MFI->setSaveUnatReg(SaveUnatReg);
     IA64MFI->setSavePriUnatReg(SavePriUnatReg);
     IA64MFI->setSavePrReg(SavePrReg);
+    IA64MFI->setSaveLcReg(SaveLcReg);
     IA64MFI->setScratchBRReg(OutInfo.ScratchBRReg);
   } else {
     IA64MFI->setFuncletRSEInfo(&ScopeEntry, OutInfo);
@@ -1209,6 +1259,20 @@ static void compactRSEScope(MachineFunction &MF, MachineBasicBlock &ScopeEntry,
         MI.eraseFromParent();
         break;
       }
+      case IA64::PSEUDO_LC_SAVE:
+        BuildMI(*MBB, MI, DL, TII.get(IA64::MOV_FROM_AR_I), SaveLcReg)
+            .addReg(IA64::AR65)
+            .addReg(IA64::P0)
+            .setMIFlags(MIFlags);
+        MI.eraseFromParent();
+        break;
+      case IA64::PSEUDO_LC_RESTORE:
+        BuildMI(*MBB, MI, DL, TII.get(IA64::MOV_TO_AR_I), IA64::AR65)
+            .addReg(SaveLcReg)
+            .addReg(IA64::P0)
+            .setMIFlags(MIFlags);
+        MI.eraseFromParent();
+        break;
       case IA64::CLEANUPRET:
       case IA64::CATCHRET:
         if (!MI.readsRegister(IA64::B0, /*TRI=*/nullptr))
@@ -1226,11 +1290,14 @@ static void compactRSEScope(MachineFunction &MF, MachineBasicBlock &ScopeEntry,
     ScopeEntry.addLiveIn(IA64::B0);
 
   if (NeedAlloc) {
+    unsigned SorField = RotGRs / 8;
+    assert(RotGRs % 8 == 0 && SorField <= 12 && RotGRs <= Sol &&
+           "Invalid IA-64 rotating GR allocation");
     BuildMI(ScopeEntry, ScopeEntry.begin(), DebugLoc(), TII.get(IA64::ALLOC),
             SavePfsReg)
         .addImm(Sof)
         .addImm(Sol)
-        .addImm(0)
+        .addImm(SorField)
         .setMIFlag(MachineInstr::FrameSetup);
   }
 
@@ -1304,7 +1371,7 @@ static void compactRSEScope(MachineFunction &MF, MachineBasicBlock &ScopeEntry,
         MBB->addLiveIn(IA64::B0);
   }
 
-  SmallVector<MCRegister, 7> SavedRegs;
+  SmallVector<MCRegister, 8> SavedRegs;
   if (SavePfsReg)
     SavedRegs.push_back(SavePfsReg);
   if (SaveRpReg)
@@ -1319,6 +1386,8 @@ static void compactRSEScope(MachineFunction &MF, MachineBasicBlock &ScopeEntry,
     SavedRegs.push_back(SavePriUnatReg);
   if (SavePrReg)
     SavedRegs.push_back(SavePrReg);
+  if (SaveLcReg)
+    SavedRegs.push_back(SaveLcReg);
 
   if (!SavedRegs.empty()) {
     for (MachineBasicBlock *MBB : ScopeMBBs) {

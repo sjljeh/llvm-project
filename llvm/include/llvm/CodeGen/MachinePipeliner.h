@@ -76,6 +76,11 @@ struct MachinePipelinerPolicy {
   /// Limit the register pressure of the scheduled loop, retrying at a higher
   /// II when a schedule needs too many registers.
   bool ShouldLimitRegPressure = false;
+
+  /// Default maximum number of pipeline stages (MaxStageCount). Targets with
+  /// hardware rotating registers can raise this without software prolog/epilog
+  /// code-size growth; explicitly setting -pipeliner-max-stages always wins.
+  int MaxStages = 3;
 };
 
 class LLVM_ABI MachinePipelinerLegacy : public MachineFunctionPass {

@@ -2119,8 +2119,17 @@ bool MachineRegionSchedulerImpl::run() {
   // reachable blocks, including single-BB compute loops.
   if (RegionSchedEnableDataSpec && MaxActiveALAT > 0 &&
       !MF.getFunction().hasOptSize() && !MF.getFunction().hasMinSize()) {
-    for (MachineBasicBlock &MBB : MF)
-      Changed |= scheduleIntraBlockDataSpec(MBB);
+    for (MachineBasicBlock &MBB : MF) {
+      bool SkipMBB = false;
+      for (const MachineInstr &Term : MBB.terminators()) {
+        if (TII.isPredicateBarrier(Term)) {
+          SkipMBB = true;
+          break;
+        }
+      }
+      if (!SkipMBB)
+        Changed |= scheduleIntraBlockDataSpec(MBB);
+    }
   }
 
   return Changed;

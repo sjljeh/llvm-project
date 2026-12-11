@@ -25,8 +25,10 @@
 namespace llvm {
 
 class FunctionPass;
+class IA64InstrInfo;
 class IA64Subtarget;
 class IA64TargetMachine;
+class MachineBasicBlock;
 class MachineFunction;
 class MachineInstr;
 class PassRegistry;
@@ -78,7 +80,7 @@ enum TOF : unsigned char {
 bool isIA64IfCvtEnabled();
 
 /// Returns true when IA-64 Swing Modulo Scheduling (MachinePipeliner) is
-/// enabled (-ia64-enable-pipeliner, default false).
+/// enabled (-ia64-enable-pipeliner, default true).
 bool isIA64PipelinerEnabled();
 
 /// Expand target pseudos that have no dependency on RSE frame finalization

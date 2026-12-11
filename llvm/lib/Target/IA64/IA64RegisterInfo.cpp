@@ -16,6 +16,7 @@
 #include "IA64.h"
 #include "IA64FrameLowering.h"
 #include "IA64InstrInfo.h"
+#include "IA64MachineFunctionInfo.h"
 #include "IA64Subtarget.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/StringRef.h"
@@ -177,6 +178,27 @@ BitVector IA64RegisterInfo::getReservedRegs(const MachineFunction &MF) const {
   if (STI.reserveF32F127()) {
     for (unsigned Reg = IA64::F32; Reg <= IA64::F127; ++Reg)
       Reserved.set(Reg);
+  }
+
+  // Reserve hardware rotating register windows whenever this function contains
+  // a br.ctop / br.wtop software-pipelined loop:
+  //  - r32..r(32 + sor - 1): rotating GR window so RAGreedy never allocates
+  //    any non-loop virtual register inside the rotating region.
+  //  - f32..f127 & p16..p63: unconditionally rotated on every br.ctop /
+  //    br.wtop so loop-invariant values never land in rotating registers.
+  //  - r111 (when ar.lc is saved): preserves headroom for the 8th special RSE
+  //    save local (SaveLcReg) so sof <= 96 always holds.
+  if (const auto *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>();
+      IA64MFI && IA64MFI->getHasRotatingSWP()) {
+    unsigned RotGRs = IA64MFI->getRotatingGRs();
+    for (unsigned I = 0; I < RotGRs && IA64::R32 + I <= IA64::R111; ++I)
+      Reserved.set(IA64::R32 + I);
+    for (unsigned Reg = IA64::F32; Reg <= IA64::F127; ++Reg)
+      Reserved.set(Reg);
+    for (unsigned Reg = IA64::P16; Reg <= IA64::P63; ++Reg)
+      Reserved.set(Reg);
+    if (IA64MFI->getNeedsLcSave())
+      Reserved.set(IA64::R111);
   }
 
   // Reserve additional registers requested via -ia64-fixed-range or the

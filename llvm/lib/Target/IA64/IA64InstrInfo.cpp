@@ -19,6 +19,7 @@
 #include "llvm/Analysis/Loads.h"
 #include "llvm/Analysis/MemoryLocation.h"
 #include "llvm/Analysis/SimplifyQuery.h"
+#include "llvm/CodeGen/DFAPacketizer.h"
 #include "llvm/CodeGen/MachineConstantPool.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -1486,12 +1487,44 @@ bool IA64InstrInfo::isProfitableToDupForIfCvt(
 }
 
 std::unique_ptr<TargetInstrInfo::PipelinerLoopInfo>
-IA64InstrInfo::analyzeLoopForPipelining(MachineBasicBlock * /*LoopBB*/) const {
-  // Swing Modulo Scheduling requires a counted-loop (br.cloop / ar.lc or
-  // induction-bound) PipelinerLoopInfo that synthesizes trip-count guards and
-  // adjusts the kernel trip count. Return nullptr until counted-loop
-  // lowering is wired so -ia64-enable-pipeliner never miscompiles general loops.
-  return nullptr;
+IA64InstrInfo::analyzeLoopForPipelining(MachineBasicBlock *LoopBB) const {
+  if (!LoopBB)
+    return nullptr;
+  return createIA64PipelinerLoopInfo(*LoopBB, *this, Subtarget);
+}
+
+DFAPacketizer *IA64InstrInfo::CreateTargetScheduleState(
+    const TargetSubtargetInfo &STI) const {
+  const InstrItineraryData *IID = STI.getInstrItineraryData();
+  if (!IID || IID->isEmpty())
+    return nullptr;
+  return static_cast<const IA64Subtarget &>(STI).createDFAPacketizer(IID);
+}
+
+std::optional<unsigned> IA64InstrInfo::getOperandLatency(
+    const InstrItineraryData *ItinData, const MachineInstr &DefMI,
+    unsigned DefIdx, const MachineInstr &UseMI, unsigned UseIdx) const {
+  const MCSchedModel &SM = Subtarget.getSchedModel();
+  if (SM.hasInstrSchedModel()) {
+    const MCSchedClassDesc *SCDesc =
+        SM.getSchedClassDesc(DefMI.getDesc().getSchedClass());
+    if (SCDesc && SCDesc->isValid()) {
+      unsigned DefPos = 0;
+      for (unsigned I = 0; I < DefIdx; ++I) {
+        const MachineOperand &MO = DefMI.getOperand(I);
+        if (MO.isReg() && MO.isDef())
+          ++DefPos;
+      }
+      if (DefPos < SCDesc->NumWriteLatencyEntries) {
+        const MCWriteLatencyEntry *WLE =
+            Subtarget.getWriteLatencyEntry(SCDesc, DefPos);
+        if (WLE && WLE->Cycles >= 0)
+          return static_cast<unsigned>(WLE->Cycles);
+      }
+    }
+  }
+  return TargetInstrInfo::getOperandLatency(ItinData, DefMI, DefIdx, UseMI,
+                                            UseIdx);
 }
 
 void IA64InstrInfo::insertNoop(MachineBasicBlock &MBB,
@@ -1740,7 +1773,8 @@ bool IA64InstrInfo::isSchedulingBoundary(const MachineInstr &MI,
                                          const MachineFunction &MF) const {
   unsigned Opc = MI.getOpcode();
   if (Opc == IA64::STOP || Opc == IA64::STOP_TERM || Opc == IA64::ALLOC ||
-      Opc == IA64::PSEUDO_SETREG)
+      Opc == IA64::PSEUDO_SETREG || Opc == IA64::CLRRRB ||
+      Opc == IA64::CLRRRB_PR || Opc == IA64::MOV_TO_PR_ROT)
     return true;
   return TargetInstrInfo::isSchedulingBoundary(MI, MBB, MF);
 }
