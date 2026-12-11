@@ -49,8 +49,7 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeIA64Target() {
   initializeIA64PrepareIfCvtLegacyPass(PR);
   initializeIA64RSEFrameFinalizerLegacyPass(PR);
   initializeIA64ExpandPseudoLegacyPass(PR);
-  initializeIA64StopBitLegacyPass(PR);
-  initializeIA64BundlerLegacyPass(PR);
+  initializeIA64VLIWBundlerSchedulerLegacyPass(PR);
 }
 
 static Reloc::Model getEffectiveRelocModel(std::optional<Reloc::Model> RM) {
@@ -115,10 +114,7 @@ namespace {
 class IA64PassConfig : public TargetPassConfig {
 public:
   IA64PassConfig(IA64TargetMachine &TM, PassManagerBase &PM)
-      : TargetPassConfig(TM, PM) {
-    if (TM.getOptLevel() != CodeGenOptLevel::None)
-      substitutePass(&PostRASchedulerID, &PostMachineSchedulerID);
-  }
+      : TargetPassConfig(TM, PM) {}
 
   IA64TargetMachine &getIA64TargetMachine() const {
     return getTM<IA64TargetMachine>();
@@ -152,8 +148,7 @@ public:
   }
 
   void addPreEmitPass2() override {
-    addPass(createIA64StopBitPass());
-    addPass(createIA64BundlerPass());
+    addPass(createIA64VLIWBundlerSchedulerPass());
   }
 };
 

@@ -56,14 +56,6 @@ void IA64Subtarget::overrideSchedPolicy(MachineSchedPolicy &Policy,
   Policy.DisableLatencyHeuristic = false;
 }
 
-void IA64Subtarget::overridePostRASchedPolicy(
-    MachineSchedPolicy &Policy, const SchedRegion & /*Region*/) const {
-  // Top-down post-RA scheduling aligns directly with IA-64's strictly in-order
-  // front-end dispersal and downstream VLIW bundling pass.
-  Policy.OnlyTopDown = true;
-  Policy.OnlyBottomUp = false;
-}
-
 void IA64Subtarget::initLibcallLoweringInfo(LibcallLoweringInfo &Info) const {
   Info.setLibcallImpl(RTLIB::MEMCPY, RTLIB::impl_memcpy);
   Info.setLibcallImpl(RTLIB::MEMMOVE, RTLIB::impl_memmove);

@@ -10,7 +10,7 @@
 // Itanium (IA-64) architecture (Intel Itanium Architecture SDM, Vol. 3, Ch. 5).
 //
 // Shared by IA64AsmParser (.explicit DV diagnostics and .auto stop-bit
-// insertion) and the post-RA CodeGen stop-bit insertion pass.
+// insertion) and the unified IA64VLIWBundlerScheduler pass.
 //
 //===----------------------------------------------------------------------===//
 

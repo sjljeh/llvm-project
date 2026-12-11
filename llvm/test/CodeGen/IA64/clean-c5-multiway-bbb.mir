@@ -1,0 +1,63 @@
+# RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=itanium2 -start-before=ia64-vliw-bundler-scheduler \
+# RUN:   -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=poulson -start-before=ia64-vliw-bundler-scheduler \
+# RUN:   -verify-machineinstrs %s -o %t.poulson.s
+# RUN: llvm-ias -N so %t.poulson.s -o %t.poulson.obj
+
+# Verify 3-way .bbb branch packing with strict B0 -> B1 -> B2 priority order
+# (Intel SDM Vol. 3: the first taken branch in slot order wins) and 2-bundle
+# 6-wide co-issue with the preceding 0-cycle integer compares.
+
+--- |
+  define i64 @multiway_bbb_three_way(i64 %a, i64 %b) {
+  entry:
+    ret i64 0
+  }
+...
+---
+name:            multiway_bbb_three_way
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    successors: %bb.1, %bb.2, %bb.3
+    liveins: $r32, $r33, $b0, $r12, $ar64
+
+    $p6, $p0 = CMP_EQ_UNC_IMM 1, $r32, $p0
+    $p7, $p0 = CMP_EQ_UNC_IMM 2, $r33, $p0
+    BR_COND_SPTK_FEW %bb.1, killed $p6
+    BR_COND_SPTK_FEW %bb.2, killed $p7
+    BR_COND_SPTK_FEW %bb.3, $p0
+
+  bb.1:
+    liveins: $b0, $r12, $ar64
+
+    $r8 = ADDS 10, $r0, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12, implicit killed $r8
+
+  bb.2:
+    liveins: $b0, $r12, $ar64
+
+    $r8 = ADDS 20, $r0, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12, implicit killed $r8
+
+  bb.3:
+    liveins: $b0, $r12, $ar64
+
+    $r8 = ADDS 30, $r0, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12, implicit killed $r8
+...
+
+# CHECK-LABEL: .proc .multiway_bbb_three_way
+# CHECK:       { .mmi
+# CHECK-NEXT:    cmp.eq.unc p6, p0 = 1, r32
+# CHECK-NEXT:    cmp.eq.unc p7, p0 = 2, r33
+# CHECK-NEXT:    nop.i 0
+# CHECK-NEXT:  }
+# CHECK-NEXT:  { .bbb
+# CHECK-NEXT:    (p6) br.cond.sptk.few $LBB0_1
+# CHECK-NEXT:    (p7) br.cond.sptk.few $LBB0_2
+# CHECK-NEXT:    br.cond.sptk.few $LBB0_3 ;;
+# CHECK-NEXT:  }

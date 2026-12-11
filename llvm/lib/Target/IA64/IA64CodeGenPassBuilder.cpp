@@ -78,8 +78,7 @@ void IA64CodeGenPassBuilder::addPreEmitPass(PassManagerWrapper &PMW) {
 }
 
 void IA64CodeGenPassBuilder::addPreEmitPass2(PassManagerWrapper &PMW) {
-  addMachineFunctionPass(IA64StopBitPass(), PMW);
-  addMachineFunctionPass(IA64BundlerPass(), PMW);
+  addMachineFunctionPass(IA64VLIWBundlerSchedulerPass(), PMW);
 }
 
 void IA64CodeGenPassBuilder::addAsmPrinterBegin(PassManagerWrapper &PMW) {
@@ -104,9 +103,6 @@ Error IA64TargetMachine::buildCodeGenPipeline(
     raw_pwrite_stream *DwoOut, CodeGenFileType FileType,
     const CGPassBuilderOption &Opt, MCContext &Ctx,
     PassInstrumentationCallbacks *PIC) {
-  CGPassBuilderOption LocalOpt = Opt;
-  if (getOptLevel() != CodeGenOptLevel::None)
-    LocalOpt.MISchedPostRA = true;
-  auto CGPB = IA64CodeGenPassBuilder(*this, LocalOpt, PIC);
+  auto CGPB = IA64CodeGenPassBuilder(*this, Opt, PIC);
   return CGPB.buildPipeline(MPM, MAM, Out, DwoOut, FileType, Ctx);
 }

@@ -76,16 +76,14 @@ public:
   bool isTargetELF() const { return getTargetTriple().isOSBinFormatELF(); }
 
   bool enableMachineScheduler() const override { return true; }
-  bool enablePostRAScheduler() const override { return true; }
-  bool enablePostRAMachineScheduler() const override { return true; }
+  bool enablePostRAScheduler() const override { return false; }
+  bool enablePostRAMachineScheduler() const override { return false; }
   bool enableMachinePipeliner() const override;
   bool useDFAforSMS() const override { return false; }
   bool useAA() const override { return true; }
 
   void overrideSchedPolicy(MachineSchedPolicy &Policy,
                            const SchedRegion &Region) const override;
-  void overridePostRASchedPolicy(MachineSchedPolicy &Policy,
-                                 const SchedRegion &Region) const override;
 
   const IA64InstrInfo *getInstrInfo() const override { return &InstrInfo; }
   const IA64FrameLowering *getFrameLowering() const override {
