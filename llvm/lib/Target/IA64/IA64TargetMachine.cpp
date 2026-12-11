@@ -135,6 +135,11 @@ public:
     return false;
   }
 
+  void addPreRegAlloc() override {
+    if (getOptLevel() != CodeGenOptLevel::None)
+      addPass(createMachineRegionSchedulerPass());
+  }
+
   void addPreSched2() override {
     if (getOptLevel() != CodeGenOptLevel::None && isIA64IfCvtEnabled()) {
       addPass(createIA64PrepareIfCvtPass());

@@ -66,7 +66,11 @@ inner_f:
   br label %outer_join
 outer_join:
   %ret = phi i64 [ %x, %entry ], [ %t1, %inner_t ], [ %f1, %inner_f ]
-  ret i64 %ret
+  %r1 = xor i64 %ret, %a
+  %r2 = add i64 %r1, %b
+  %r3 = shl i64 %r2, 2
+  %r4 = add i64 %r3, %x
+  ret i64 %r4
 }
 
 ; 3. Single-arm predicated call with volatile predicate (p6..p15): no PR save

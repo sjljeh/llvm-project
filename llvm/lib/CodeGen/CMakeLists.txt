@@ -167,6 +167,7 @@ add_llvm_component_library(LLVMCodeGen
   MachinePredicateAnalysis.cpp
   MachinePredicateRenamer.cpp
   MachineRegionInfo.cpp
+  MachineRegionScheduler.cpp
   MachineRegisterInfo.cpp
   MachineScheduler.cpp
   MachineSink.cpp

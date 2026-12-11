@@ -93,6 +93,14 @@ public:
                             MCRegister PReg) const override;
   ArrayRef<MCPhysReg> getScratchPredicatePool() const override;
   unsigned getBranchMispredictPenalty() const override { return 6; }
+  bool enableRegionScheduling() const override { return true; }
+  bool isSafeMemoryAddress(const MachineInstr &LoadMI,
+                           const MachineFunction &MF) const override;
+  bool isSafeToSpeculateALU(const MachineInstr &MI) const override;
+  unsigned
+  getRegionSchedPressureLimit(const MachineFunction &MF) const override {
+    return 44;
+  }
   Register extractPredicate(const MachineInstr &MI,
                             bool &IsInverted) const override;
   PredicateDefInfo
