@@ -191,7 +191,9 @@ IA64WinCOFFMCAsmInfo::IA64WinCOFFMCAsmInfo(const Triple & /*TT*/,
   MaxInstLength = 16;
   MinInstAlignment = 16;
   CommentString = "//";
-  InternalSymbolPrefix = ".L";
+  // Windows IA-64 prefixes function code-entry symbols with `.` (e.g. `.LoadLibraryA`),
+  // so `.L` would collide with any function starting with `L`. Use `$L` instead.
+  InternalSymbolPrefix = "$L";
   SupportsDebugInformation = true;
   AllowQuestionAtStartOfIdentifier = true;
   WinEHEncodingType = WinEH::EncodingType::IA64;

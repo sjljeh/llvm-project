@@ -86,7 +86,7 @@ define i64 @test_switch_jumptable(i32 %k, i64 %a) {
 ; WIN-NOT:   .LJTI{{[0-9]+}}_{{[0-9]+}}:
 ; WIN:       .section .rdata,"dr"
 ; WIN:       .LJTI{{[0-9]+}}_{{[0-9]+}}:
-; WIN:       .long @gprel(.LBB
+; WIN:       .long @gprel($LBB
 ; WIN:       .text
 ; WIN:       .endp .test_switch_jumptable
 ;
