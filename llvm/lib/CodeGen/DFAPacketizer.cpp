@@ -29,6 +29,7 @@
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstr.h"
 #include "llvm/CodeGen/MachineInstrBundle.h"
+#include "llvm/CodeGen/MachinePredicateAnalysis.h"
 #include "llvm/CodeGen/ScheduleDAG.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
@@ -122,6 +123,18 @@ VLIWPacketizerList::VLIWPacketizerList(MachineFunction &mf,
 VLIWPacketizerList::~VLIWPacketizerList() {
   delete VLIWScheduler;
   delete ResourceTracker;
+}
+
+const MachinePredicateGraph *VLIWPacketizerList::getPredicateGraph() const {
+  return VLIWScheduler ? VLIWScheduler->getPredicateGraph() : nullptr;
+}
+
+bool VLIWPacketizerList::arePredicatesDisjoint(const MachineInstr &A,
+                                               const MachineInstr &B) const {
+  const MachinePredicateGraph *MPG = getPredicateGraph();
+  if (!MPG || TII->isUncondPredicateDef(A) || TII->isUncondPredicateDef(B))
+    return false;
+  return MPG->areInstsDisjoint(A, B);
 }
 
 // End the current packet, bundle packet instructions and reset DFA state.

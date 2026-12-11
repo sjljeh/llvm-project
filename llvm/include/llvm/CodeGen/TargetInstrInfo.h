@@ -1818,6 +1818,70 @@ public:
     return MI.getDesc().isPredicable();
   }
 
+  /// Kind of predicate-defining compare/test instruction for Predicate
+  /// Partition Graph (PPG) construction.
+  enum class PredicateDefKind : uint8_t {
+    None,            ///< Not a predicate-producing compare/test.
+    Normal,          ///< Conditional update: if (qp) { pT = c; pF = !c; }
+    Unconditional,   ///< Unconditional partition: pT = qp & c; pF = qp & !c.
+    ParallelAnd,     ///< Wired-AND: if (qp && !c) { pT = 0; pF = 0; }
+    ParallelOr,      ///< Wired-OR:  if (qp &&  c) { pT = 1; pF = 1; }
+    ParallelOrAndCm, ///< Mixed:     if (qp &&  c) { pT = 1; pF = 0; }
+  };
+
+  /// Summary of a predicate-defining compare/test instruction.
+  struct PredicateDefInfo {
+    PredicateDefKind Kind = PredicateDefKind::None;
+    Register QualPred;          ///< Qualifying predicate (NoRegister if unpred).
+    Register TruePred;          ///< First destination predicate (or NoRegister).
+    Register FalsePred;         ///< Second destination predicate (or NoRegister).
+    bool IsInverted = false;    ///< True if QualPred is negated.
+    bool IsConstTrue = false;   ///< True if compare relation is statically true.
+    bool IsConstFalse = false;  ///< True if compare relation is statically false.
+  };
+
+  /// Return true if this target opts into generic Predicate Partition Graph
+  /// (MachinePredicateGraph) analysis during scheduling and VLIW packetization.
+  virtual bool hasPredicatePartitionGraph() const { return false; }
+
+  /// Extract the qualifying predicate register guarding \p MI.
+  /// Returns an invalid Register if \p MI executes unconditionally (or uses an
+  /// always-true architectural predicate). Sets \p IsInverted to true if \p MI
+  /// executes when the returned predicate register is false.
+  virtual Register extractPredicate(const MachineInstr &MI,
+                                    bool &IsInverted) const {
+    IsInverted = false;
+    return Register();
+  }
+
+  /// Analyze a predicate-defining compare/test instruction for PPG construction.
+  virtual PredicateDefInfo
+  analyzeComparePredicate(const MachineInstr &MI) const {
+    return PredicateDefInfo();
+  }
+
+  /// Return true if \p MI unconditionally writes its destination predicate(s)
+  /// even when its qualifying predicate evaluates to false (e.g., cmp.unc).
+  virtual bool isUncondPredicateDef(const MachineInstr &MI) const {
+    return analyzeComparePredicate(MI).Kind == PredicateDefKind::Unconditional;
+  }
+
+  /// Return true if \p MI participates in a parallel wired-AND/OR predicate
+  /// reduction.
+  virtual bool isParallelPredicateDef(const MachineInstr &MI) const {
+    PredicateDefKind K = analyzeComparePredicate(MI).Kind;
+    return K == PredicateDefKind::ParallelAnd ||
+           K == PredicateDefKind::ParallelOr ||
+           K == PredicateDefKind::ParallelOrAndCm;
+  }
+
+  /// Return true if \p MI may clobber predicate state in a way not fully
+  /// described by explicit register def operands or call regmasks (e.g.,
+  /// whole-predicate moves, predicate rotation branches, or inline assembly).
+  virtual bool isPredicateBarrier(const MachineInstr &MI) const {
+    return MI.isInlineAsm() || MI.hasUnmodeledSideEffects();
+  }
+
   /// Return true if it's safe to move a machine
   /// instruction that defines the specified register class.
   virtual bool isSafeToMoveRegClassDefs(const TargetRegisterClass *RC) const {

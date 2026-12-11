@@ -815,6 +815,170 @@ bool IA64InstrInfo::isPredicated(const MachineInstr &MI) const {
   return Op.isReg() && Op.getReg() != IA64::P0;
 }
 
+Register IA64InstrInfo::extractPredicate(const MachineInstr &MI,
+                                         bool &IsInverted) const {
+  IsInverted = false;
+  if (MI.isBundle() || MI.isInlineAsm() || MI.isMetaInstruction() ||
+      MI.isDebugInstr())
+    return Register();
+
+  if (MI.isPseudo()) {
+    if (MI.getOpcode() == IA64::PSEUDO_BR_COND && MI.getNumOperands() >= 1 &&
+        MI.getOperand(0).isReg()) {
+      Register Reg = MI.getOperand(0).getReg();
+      return (Reg.isValid() && Reg != IA64::P0) ? Reg : Register();
+    }
+    return Register();
+  }
+
+  if (!IA64::isPredicated(MI.getDesc().TSFlags))
+    return Register();
+  int PIdx = MI.findFirstPredOperandIdx();
+  if (PIdx == -1 || !MI.getOperand(PIdx).isReg())
+    return Register();
+  Register Reg = MI.getOperand(PIdx).getReg();
+  return (Reg.isValid() && Reg != IA64::P0) ? Reg : Register();
+}
+
+TargetInstrInfo::PredicateDefInfo
+IA64InstrInfo::analyzeComparePredicate(const MachineInstr &MI) const {
+  PredicateDefInfo Info;
+  if (MI.isPseudo() || MI.isBundle() || MI.isInlineAsm() ||
+      MI.isMetaInstruction() || MI.isDebugInstr())
+    return Info;
+
+  uint64_t Flags = MI.getDesc().TSFlags;
+  bool IsDual = IA64::isDualComplementCompare(Flags);
+  IA64::ParallelCmpKind ParKind = IA64::getParallelCmpKind(Flags);
+  bool IsUnc = IA64::isUncondPredWriter(Flags);
+  if (!IsDual && ParKind == IA64::ParCmpNone && !IsUnc)
+    return Info;
+
+  bool IsInv = false;
+  Info.QualPred = extractPredicate(MI, IsInv);
+  Info.IsInverted = IsInv;
+
+  auto filterDestPred = [](const MachineOperand &MO) -> Register {
+    if (!MO.isReg() || !MO.isDef())
+      return Register();
+    Register R = MO.getReg();
+    return (R.isValid() && R != IA64::P0) ? R : Register();
+  };
+
+  // frcpa / fprcpa / frsqrta / fprsqrta write (FR:$f1, PR:$p2) where $p2 is
+  // unconditionally cleared when qp == 0.
+  if (IsUnc && !IsDual && ParKind == IA64::ParCmpNone) {
+    if (MI.getNumOperands() >= 2) {
+      Info.Kind = PredicateDefKind::Unconditional;
+      Info.TruePred = filterDestPred(MI.getOperand(1));
+    }
+    return Info;
+  }
+
+  if (MI.getNumOperands() < 2 || !MI.getOperand(0).isReg() ||
+      !MI.getOperand(0).isDef() || !MI.getOperand(1).isReg() ||
+      !MI.getOperand(1).isDef())
+    return PredicateDefInfo();
+
+  Info.TruePred = filterDestPred(MI.getOperand(0));
+  Info.FalsePred = filterDestPred(MI.getOperand(1));
+
+  if (IsDual) {
+    // Note: if either compare source is NaT / NaTVal (speculative load),
+    // hardware clears both destinations to 0; mutual disjointness remains
+    // sound, whereas partition completeness assumes non-NaT inputs.
+    Info.Kind =
+        IsUnc ? PredicateDefKind::Unconditional : PredicateDefKind::Normal;
+
+    // Recognize constant comparisons against hardwired r0 (NaT bit is always 0
+    // for r0, so `(qp) cmp.eq.unc pDest, p0 = r0, r0` is an exact predicate
+    // copy and `cmp.eq.unc p0, pDest = r0, r0` clears pDest).
+    if (MI.getNumOperands() >= 4) {
+      const MachineOperand &Op2 = MI.getOperand(2);
+      const MachineOperand &Op3 = MI.getOperand(3);
+      unsigned Opc = MI.getOpcode();
+      bool R3IsR0 = Op3.isReg() && Op3.getReg() == IA64::R0;
+      if (R3IsR0 && Op2.isReg() && Op2.getReg() == IA64::R0) {
+        switch (Opc) {
+        case IA64::CMP_EQ:
+        case IA64::CMP_EQ_UNC:
+        case IA64::CMP4_EQ:
+        case IA64::CMP4_EQ_UNC:
+          Info.IsConstTrue = true;
+          break;
+        case IA64::CMP_LT:
+        case IA64::CMP_LT_UNC:
+        case IA64::CMP_LTU:
+        case IA64::CMP_LTU_UNC:
+        case IA64::CMP4_LT:
+        case IA64::CMP4_LT_UNC:
+        case IA64::CMP4_LTU:
+        case IA64::CMP4_LTU_UNC:
+          Info.IsConstFalse = true;
+          break;
+        default:
+          break;
+        }
+      } else if (R3IsR0 && Op2.isImm()) {
+        switch (Opc) {
+        case IA64::CMP_EQ_IMM:
+        case IA64::CMP_EQ_UNC_IMM:
+        case IA64::CMP4_EQ_IMM:
+        case IA64::CMP4_EQ_UNC_IMM:
+          if (Op2.getImm() == 0)
+            Info.IsConstTrue = true;
+          else
+            Info.IsConstFalse = true;
+          break;
+        default:
+          break;
+        }
+      }
+    }
+    return Info;
+  }
+
+  switch (ParKind) {
+  case IA64::ParCmpAnd:
+  case IA64::ParCmpAndCm:
+    Info.Kind = PredicateDefKind::ParallelAnd;
+    break;
+  case IA64::ParCmpOr:
+  case IA64::ParCmpOrCm:
+    Info.Kind = PredicateDefKind::ParallelOr;
+    break;
+  case IA64::ParCmpOrAndCm:
+    Info.Kind = PredicateDefKind::ParallelOrAndCm;
+    break;
+  case IA64::ParCmpAndOrCm:
+    Info.Kind = PredicateDefKind::ParallelOrAndCm;
+    std::swap(Info.TruePred, Info.FalsePred);
+    break;
+  case IA64::ParCmpNone:
+    break;
+  }
+  return Info;
+}
+
+bool IA64InstrInfo::isUncondPredicateDef(const MachineInstr &MI) const {
+  return IA64::isUncondPredWriter(MI.getDesc().TSFlags);
+}
+
+bool IA64InstrInfo::isParallelPredicateDef(const MachineInstr &MI) const {
+  return IA64::getParallelCmpKind(MI.getDesc().TSFlags) != IA64::ParCmpNone;
+}
+
+bool IA64InstrInfo::isPredicateBarrier(const MachineInstr &MI) const {
+  if (MI.isInlineAsm() || MI.hasUnmodeledSideEffects())
+    return true;
+  if (IA64::isModSchedBranch(MI.getDesc().TSFlags))
+    return true;
+  unsigned Opc = MI.getOpcode();
+  return Opc == IA64::MOV_TO_PR || Opc == IA64::MOV_TO_PR_ROT ||
+         Opc == IA64::PSEUDO_PR_RESTORE || Opc == IA64::CLRRRB ||
+         Opc == IA64::CLRRRB_PR || Opc == IA64::RFI;
+}
+
 bool IA64InstrInfo::isPredicable(const MachineInstr &MI) const {
   if (MI.isBundle() || MI.isInlineAsm() || MI.isMetaInstruction() ||
       MI.isDebugInstr())

@@ -30,6 +30,7 @@
 #include "llvm/CodeGen/MachineInstrBundle.h"
 #include "llvm/CodeGen/MachineMemOperand.h"
 #include "llvm/CodeGen/MachineOperand.h"
+#include "llvm/CodeGen/MachinePredicateAnalysis.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/PseudoSourceValue.h"
 #include "llvm/CodeGen/RegisterPressure.h"
@@ -72,6 +73,8 @@ ScheduleDAGInstrs::ScheduleDAGInstrs(MachineFunction &mf,
   const TargetSubtargetInfo &ST = mf.getSubtarget();
   SchedModel.init(&ST, Opts.schedmodel, Opts.scheditins);
 }
+
+ScheduleDAGInstrs::~ScheduleDAGInstrs() = default;
 
 /// If this machine instruction has memory reference information, collect the
 /// list of underlying objects in \p Objects. If any of these objects are
@@ -125,11 +128,78 @@ static bool getUnderlyingObjectsForInstr(const MachineInstr *MI,
 
 void ScheduleDAGInstrs::startBlock(MachineBasicBlock *bb) {
   BB = bb;
+  if (MPG)
+    MPG->clear();
 }
 
 void ScheduleDAGInstrs::finishBlock() {
   // Subclasses should no longer refer to the old block.
   BB = nullptr;
+  if (MPG)
+    MPG->clear();
+}
+
+bool ScheduleDAGInstrs::isNonPrunablePredDepInstr(
+    const MachineInstr &MI) const {
+  return MI.isCall() || MI.isInlineAsm() || MI.isBarrier() ||
+         MI.isPosition() || MI.hasUnmodeledSideEffects() || MI.isCompare() ||
+         TII->isUncondPredicateDef(MI) || TII->isParallelPredicateDef(MI) ||
+         TII->analyzeComparePredicate(MI).Kind !=
+             TargetInstrInfo::PredicateDefKind::None;
+}
+
+bool ScheduleDAGInstrs::canPrunePredicatedRegDep(const SUnit *SU1,
+                                                 const SUnit *SU2,
+                                                 Register Reg,
+                                                 bool Def1IsDead,
+                                                 bool Def2IsDead) const {
+  if (!MPG || HasLiveIntervals)
+    return false;
+  if (!SU1 || !SU2 || SU1 == &ExitSU || SU2 == &ExitSU)
+    return false;
+  if (Def1IsDead || Def2IsDead)
+    return false;
+
+  const MachineInstr *MI1 = SU1->getInstr();
+  const MachineInstr *MI2 = SU2->getInstr();
+  if (!MI1 || !MI2)
+    return false;
+  if (isNonPrunablePredDepInstr(*MI1) || isNonPrunablePredDepInstr(*MI2))
+    return false;
+
+  // Never suppress dependencies on either instruction's qualifying predicate.
+  bool Inv1 = false;
+  bool Inv2 = false;
+  Register QP1 = TII->extractPredicate(*MI1, Inv1);
+  Register QP2 = TII->extractPredicate(*MI2, Inv2);
+  if (!QP1.isValid() || !QP2.isValid())
+    return false;
+
+  auto overlapsReg = [this](Register A, Register B) {
+    if (A == B)
+      return true;
+    if (A.isPhysical() && B.isPhysical())
+      return TRI->regsOverlap(A, B);
+    return false;
+  };
+  if (overlapsReg(Reg, QP1) || overlapsReg(Reg, QP2))
+    return false;
+
+  return MPG->areInstsDisjoint(*MI1, *MI2);
+}
+
+bool ScheduleDAGInstrs::defKillsLaterSUnit(const MachineInstr &DefMI,
+                                          const SUnit *LaterSU) const {
+  if (!MPG || HasLiveIntervals)
+    return true;
+  if (TII->isParallelPredicateDef(DefMI))
+    return false;
+  MachinePredicateGraph::PredID DefP = MPG->getInstPredicate(DefMI);
+  if (DefP == MachinePredicateGraph::TruePredID)
+    return true;
+  if (!LaterSU || LaterSU == &ExitSU || !LaterSU->getInstr())
+    return false;
+  return MPG->implies(MPG->getInstPredicate(*LaterSU->getInstr()), DefP);
 }
 
 void ScheduleDAGInstrs::enterRegion(MachineBasicBlock *bb,
@@ -286,14 +356,19 @@ void ScheduleDAGInstrs::addPhysRegDeps(SUnit *SU, unsigned OperIdx) {
       MachineOperand &DefMO = DefInstr->getOperand(I->OpIdx);
       if (DefSU != SU &&
           (Kind != SDep::Output || !MO.isDead() || !DefMO.isDead())) {
-        SDep Dep(SU, Kind, DefMO.getReg());
-        if (Kind != SDep::Anti) {
-          Dep.setLatency(
-              SchedModel.computeOutputLatency(MI, OperIdx, DefInstr));
+        bool Def1Dead = (Kind == SDep::Output) && MO.isDead();
+        bool Def2Dead = DefMO.isDead();
+        if (!canPrunePredicatedRegDep(SU, DefSU, DefMO.getReg(), Def1Dead,
+                                      Def2Dead)) {
+          SDep Dep(SU, Kind, DefMO.getReg());
+          if (Kind != SDep::Anti) {
+            Dep.setLatency(
+                SchedModel.computeOutputLatency(MI, OperIdx, DefInstr));
+          }
+          ST.adjustSchedDependency(SU, OperIdx, DefSU, I->OpIdx, Dep,
+                                   &SchedModel);
+          DefSU->addPred(Dep);
         }
-        ST.adjustSchedDependency(SU, OperIdx, DefSU, I->OpIdx, Dep,
-                                 &SchedModel);
-        DefSU->addPred(Dep);
       }
     }
   }
@@ -311,10 +386,41 @@ void ScheduleDAGInstrs::addPhysRegDeps(SUnit *SU, unsigned OperIdx) {
     addPhysRegDataDeps(SU, OperIdx);
 
     // Clear previous uses and defs of this register and its subregisters.
-    for (MCRegUnit Unit : TRI->regunits(Reg)) {
-      Uses.eraseAll(Unit);
-      if (!MO.isDead())
-        Defs.eraseAll(Unit);
+    // For predicated defs under PPG analysis, only erase later entries whose
+    // execution implies MI's predicate so earlier disjoint defs retain edges
+    // to downstream consumers and same-predicate defs.
+    bool IsPredDef =
+        MPG && !HasLiveIntervals &&
+        MPG->getInstPredicate(*MI) != MachinePredicateGraph::TruePredID;
+    if (!IsPredDef) {
+      for (MCRegUnit Unit : TRI->regunits(Reg)) {
+        Uses.eraseAll(Unit);
+        if (!MO.isDead())
+          Defs.eraseAll(Unit);
+      }
+    } else {
+      for (MCRegUnit Unit : TRI->regunits(Reg)) {
+        for (auto I = Uses.find(Unit); I != Uses.end();) {
+          if (defKillsLaterSUnit(*MI, I->SU))
+            I = Uses.erase(I);
+          else
+            ++I;
+        }
+        if (!MO.isDead() && !isNonPrunablePredDepInstr(*MI)) {
+          for (auto I = Defs.find(Unit); I != Defs.end();) {
+            SUnit *LaterDefSU = I->SU;
+            const MachineInstr *LaterDefMI =
+                LaterDefSU ? LaterDefSU->getInstr() : nullptr;
+            bool LaterIsDeadOrSpecial =
+                !LaterDefMI || LaterDefMI->getOperand(I->OpIdx).isDead() ||
+                isNonPrunablePredDepInstr(*LaterDefMI);
+            if (!LaterIsDeadOrSpecial && defKillsLaterSUnit(*MI, LaterDefSU))
+              I = Defs.erase(I);
+            else
+              ++I;
+          }
+        }
+      }
     }
 
     if (MO.isDead() && SU->isCall) {
@@ -357,10 +463,36 @@ LaneBitmask ScheduleDAGInstrs::getLaneMaskForMO(const MachineOperand &MO) const
 }
 
 bool ScheduleDAGInstrs::deadDefHasNoUse(const MachineOperand &MO) {
-  auto RegUse = CurrentVRegUses.find(MO.getReg());
-  if (RegUse == CurrentVRegUses.end())
-    return true;
-  return (RegUse->LaneMask & getLaneMaskForMO(MO)).none();
+  const MachineInstr *DefMI = MO.getParent();
+  LaneBitmask DefMask = getLaneMaskForMO(MO);
+  for (auto I = CurrentVRegUses.find(MO.getReg()), E = CurrentVRegUses.end();
+       I != E; ++I) {
+    LaneBitmask UseOverlap = I->LaneMask & DefMask;
+    if (UseOverlap.none())
+      continue;
+    if (MPG && !HasLiveIntervals && DefMI) {
+      if (I->SU && I->SU != &ExitSU && I->SU->getInstr() &&
+          MPG->areInstsDisjoint(*DefMI, *I->SU->getInstr()))
+        continue;
+      // A later predicated def whose predicate is implied by DefMI overwrites
+      // DefMI before any downstream consumer can read it.
+      MachinePredicateGraph::PredID DefP = MPG->getInstPredicate(*DefMI);
+      LaneBitmask CoveredLanes;
+      for (const VReg2SUnit &V2SU :
+           make_range(CurrentVRegDefs.find(MO.getReg()),
+                      CurrentVRegDefs.end())) {
+        if ((V2SU.LaneMask & UseOverlap).none() || !V2SU.SU ||
+            !V2SU.SU->getInstr())
+          continue;
+        if (MPG->implies(DefP, MPG->getInstPredicate(*V2SU.SU->getInstr())))
+          CoveredLanes |= (V2SU.LaneMask & UseOverlap);
+      }
+      if ((UseOverlap & ~CoveredLanes).none())
+        continue;
+    }
+    return false;
+  }
+  return true;
 }
 
 /// Adds register output and data dependencies from this SUnit to instructions
@@ -402,6 +534,10 @@ void ScheduleDAGInstrs::addVRegDefDeps(SUnit *SU, unsigned OperIdx) {
     KillLaneMask = LaneBitmask::getAll();
   }
 
+  bool IsPredDef =
+      MPG && !HasLiveIntervals &&
+      MPG->getInstPredicate(*MI) != MachinePredicateGraph::TruePredID;
+
   if (MO.isDead()) {
     assert(deadDefHasNoUse(MO) && "Dead defs should have no uses");
   } else {
@@ -427,13 +563,17 @@ void ScheduleDAGInstrs::addVRegDefDeps(SUnit *SU, unsigned OperIdx) {
         UseSU->addPred(Dep);
       }
 
-      LaneMask &= ~KillLaneMask;
-      // If we found a Def for all lanes of this use, remove it from the list.
-      if (LaneMask.any()) {
-        I->LaneMask = LaneMask;
+      if (!IsPredDef || defKillsLaterSUnit(*MI, I->SU)) {
+        LaneMask &= ~KillLaneMask;
+        // If we found a Def for all lanes of this use, remove it from the list.
+        if (LaneMask.any()) {
+          I->LaneMask = LaneMask;
+          ++I;
+        } else
+          I = CurrentVRegUses.erase(I);
+      } else {
         ++I;
-      } else
-        I = CurrentVRegUses.erase(I);
+      }
     }
   }
 
@@ -449,38 +589,85 @@ void ScheduleDAGInstrs::addVRegDefDeps(SUnit *SU, unsigned OperIdx) {
   // are not eliminated sometime during scheduling. The output dependence edge
   // is also useful if output latency exceeds def-use latency.
   LaneBitmask LaneMask = DefLaneMask;
-  for (VReg2SUnit &V2SU : make_range(CurrentVRegDefs.find(Reg),
-                                     CurrentVRegDefs.end())) {
-    // Ignore defs for other lanes.
-    if ((V2SU.LaneMask & LaneMask).none())
-      continue;
-    // Add an output dependence.
-    SUnit *DefSU = V2SU.SU;
-    // Ignore additional defs of the same lanes in one instruction. This can
-    // happen because lanemasks are shared for targets with too many
-    // subregisters. We also use some representration tricks/hacks where we
-    // add super-register defs/uses, to imply that although we only access parts
-    // of the reg we care about the full one.
-    if (DefSU == SU)
-      continue;
-    SDep Dep(SU, SDep::Output, Reg);
-    Dep.setLatency(
-      SchedModel.computeOutputLatency(MI, OperIdx, DefSU->getInstr()));
-    DefSU->addPred(Dep);
+  if (!MPG || HasLiveIntervals) {
+    for (VReg2SUnit &V2SU : make_range(CurrentVRegDefs.find(Reg),
+                                       CurrentVRegDefs.end())) {
+      // Ignore defs for other lanes.
+      if ((V2SU.LaneMask & LaneMask).none())
+        continue;
+      // Add an output dependence.
+      SUnit *DefSU = V2SU.SU;
+      // Ignore additional defs of the same lanes in one instruction. This can
+      // happen because lanemasks are shared for targets with too many
+      // subregisters. We also use some representration tricks/hacks where we
+      // add super-register defs/uses, to imply that although we only access
+      // parts of the reg we care about the full one.
+      if (DefSU == SU)
+        continue;
+      SDep Dep(SU, SDep::Output, Reg);
+      Dep.setLatency(
+          SchedModel.computeOutputLatency(MI, OperIdx, DefSU->getInstr()));
+      DefSU->addPred(Dep);
 
-    // Update current definition. This can get tricky if the def was about a
-    // bigger lanemask before. We then have to shrink it and create a new
-    // VReg2SUnit for the non-overlapping part.
-    LaneBitmask OverlapMask = V2SU.LaneMask & LaneMask;
-    LaneBitmask NonOverlapMask = V2SU.LaneMask & ~LaneMask;
-    V2SU.SU = SU;
-    V2SU.LaneMask = OverlapMask;
-    if (NonOverlapMask.any())
-      CurrentVRegDefs.insert(VReg2SUnit(Reg, NonOverlapMask, DefSU));
+      // Update current definition. This can get tricky if the def was about a
+      // bigger lanemask before. We then have to shrink it and create a new
+      // VReg2SUnit for the non-overlapping part.
+      LaneBitmask OverlapMask = V2SU.LaneMask & LaneMask;
+      LaneBitmask NonOverlapMask = V2SU.LaneMask & ~LaneMask;
+      V2SU.SU = SU;
+      V2SU.LaneMask = OverlapMask;
+      if (NonOverlapMask.any())
+        CurrentVRegDefs.insert(VReg2SUnit(Reg, NonOverlapMask, DefSU));
+    }
+    // If there was no CurrentVRegDefs entry for some lanes yet, create one.
+    if (LaneMask.any())
+      CurrentVRegDefs.insert(VReg2SUnit(Reg, LaneMask, SU));
+  } else {
+    bool CanEraseLater = !MO.isDead() && !isNonPrunablePredDepInstr(*MI);
+    for (auto I = CurrentVRegDefs.find(Reg), E = CurrentVRegDefs.end();
+         I != E;) {
+      VReg2SUnit &V2SU = *I;
+      if ((V2SU.LaneMask & LaneMask).none() || V2SU.SU == SU) {
+        ++I;
+        continue;
+      }
+      SUnit *DefSU = V2SU.SU;
+      const MachineInstr *DefMI = DefSU->getInstr();
+      bool Def2Dead = false;
+      if (DefMI) {
+        for (const MachineOperand &DMO : DefMI->defs())
+          if (DMO.isReg() && DMO.getReg() == Reg && DMO.isDead())
+            Def2Dead = true;
+      }
+      if (IsPredDef &&
+          canPrunePredicatedRegDep(SU, DefSU, Reg, MO.isDead(), Def2Dead)) {
+        ++I;
+        continue;
+      }
+      SDep Dep(SU, SDep::Output, Reg);
+      Dep.setLatency(SchedModel.computeOutputLatency(MI, OperIdx, DefMI));
+      DefSU->addPred(Dep);
+
+      bool LaterIsSpecial =
+          Def2Dead || !DefMI || isNonPrunablePredDepInstr(*DefMI);
+      bool ShouldErase = !IsPredDef ||
+                         (CanEraseLater && !LaterIsSpecial &&
+                          defKillsLaterSUnit(*MI, DefSU));
+      if (ShouldErase) {
+        LaneBitmask NonOverlapMask = V2SU.LaneMask & ~LaneMask;
+        if (NonOverlapMask.any()) {
+          V2SU.LaneMask = NonOverlapMask;
+          ++I;
+        } else {
+          I = CurrentVRegDefs.erase(I);
+        }
+      } else {
+        ++I;
+      }
+    }
+    if (LaneMask.any())
+      CurrentVRegDefs.insert(VReg2SUnit(Reg, LaneMask, SU));
   }
-  // If there was no CurrentVRegDefs entry for some lanes yet, create one.
-  if (LaneMask.any())
-    CurrentVRegDefs.insert(VReg2SUnit(Reg, LaneMask, SU));
 }
 
 /// Adds a register data dependency if the instruction that defines the
@@ -509,6 +696,16 @@ void ScheduleDAGInstrs::addVRegUseDeps(SUnit *SU, unsigned OperIdx) {
     if ((PrevDefLaneMask & LaneMask).none())
       continue;
     if (V2SU.SU == SU)
+      continue;
+
+    bool DefDead = false;
+    if (MPG && !HasLiveIntervals && V2SU.SU && V2SU.SU->getInstr()) {
+      for (const MachineOperand &DMO : V2SU.SU->getInstr()->defs())
+        if (DMO.isReg() && DMO.getReg() == Reg && DMO.isDead())
+          DefDead = true;
+    }
+    if (canPrunePredicatedRegDep(SU, V2SU.SU, Reg, /*Def1IsDead=*/false,
+                                 DefDead))
       continue;
 
     V2SU.SU->addPred(SDep(SU, SDep::Anti, Reg));
@@ -1149,6 +1346,12 @@ void ScheduleDAGInstrs::buildSchedGraph(AAResults *AA,
   const TargetSubtargetInfo &ST = MF.getSubtarget();
   bool UseAA = valueOr(Opts.sched_mi_aa, ST.useAA());
   this->TrackLaneMasks = TrackLaneMasks;
+  HasLiveIntervals = (LIS != nullptr);
+  if (BB && TII->hasPredicatePartitionGraph()) {
+    if (!MPG)
+      MPG = std::make_unique<MachinePredicateGraph>();
+    MPG->build(*BB, *TII, *TRI);
+  }
   MISUnitMap.clear();
   ScheduleDAG::clearDAG();
 
@@ -1187,6 +1390,7 @@ void ScheduleDAGInstrs::buildSchedGraph(AAResults *AA,
   Uses.clear();
   CurrentVRegDefs.clear();
   CurrentVRegUses.clear();
+  HasLiveIntervals = false;
 
   Topo.MarkDirty();
 }
