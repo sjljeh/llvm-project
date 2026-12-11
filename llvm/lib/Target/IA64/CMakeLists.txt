@@ -17,7 +17,6 @@ add_public_tablegen_target(IA64CommonTableGen)
 
 add_llvm_target(IA64CodeGen
   IA64AsmPrinter.cpp
-  IA64BundlerPass.cpp
   IA64CodeGenPassBuilder.cpp
   IA64ExpandPseudo.cpp
   IA64FrameLowering.cpp
@@ -27,12 +26,13 @@ add_llvm_target(IA64CodeGen
   IA64MCInstLower.cpp
   IA64PrepareIfCvt.cpp
   IA64RegisterInfo.cpp
-  IA64StopBitPass.cpp
   IA64Subtarget.cpp
   IA64TargetMachine.cpp
   IA64TargetObjectFile.cpp
+  IA64VLIWBundlerScheduler.cpp
 
   LINK_COMPONENTS
+  Analysis
   AsmPrinter
   CodeGen
   CodeGenTypes

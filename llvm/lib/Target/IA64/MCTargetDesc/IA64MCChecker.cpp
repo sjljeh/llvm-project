@@ -1164,6 +1164,9 @@ bool IA64MCChecker::checkInstruction(const MCInst &MI, const MCInstrInfo &MCII,
       // mov ar.pfs = rX -> br.ret is RAW: NONE!
       if (AR == 64 && W.IsMovToPFS && A.IsRet)
         continue;
+      // br.ret -> br.call on ar.ec is RAW: NONE (first taken branch ends group).
+      if (AR == 66 && W.IsRet && A.IsCall)
+        continue;
       if (isMutex(W, A.QP, /*CurIsUncond=*/false))
         continue;
       Diags.push_back("RAW dependency violation on ar" + std::to_string(AR));
@@ -1175,8 +1178,10 @@ bool IA64MCChecker::checkInstruction(const MCInst &MI, const MCInstrInfo &MCII,
     if (AR == 36 || AR == 40)
       continue;
     for (const WriteRecord &W : ARWrites[AR]) {
-      // Multiple br.call writing ar.pfs is WAW: NONE.
-      if (AR == 64 && W.IsCall && A.IsCall)
+      // Multiple br.call writing ar.pfs or br.ret writing ar.ec is WAW: NONE
+      // (SDM Vol. 3, Table 5-1: first taken branch ends the group).
+      if ((AR == 64 && W.IsCall && A.IsCall) ||
+          (AR == 66 && W.IsRet && A.IsRet))
         continue;
       if (isMutex(W, A.QP, /*CurIsUncond=*/false))
         continue;

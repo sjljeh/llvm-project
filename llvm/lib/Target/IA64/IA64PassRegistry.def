@@ -24,10 +24,10 @@ MODULE_PASS("ia64-asm-printer-end", IA64AsmPrinterEndPass())
 #define MACHINE_FUNCTION_PASS(NAME, CREATE_PASS)
 #endif
 MACHINE_FUNCTION_PASS("ia64-asm-printer", IA64AsmPrinterPass())
-MACHINE_FUNCTION_PASS("ia64-bundler", IA64BundlerPass())
 MACHINE_FUNCTION_PASS("ia64-expand-pseudo", IA64ExpandPseudoPass())
 MACHINE_FUNCTION_PASS("ia64-isel", IA64DAGToDAGISelPass(*this))
 MACHINE_FUNCTION_PASS("ia64-prepare-ifcvt", IA64PrepareIfCvtPass())
 MACHINE_FUNCTION_PASS("ia64-rse-frame-finalizer", IA64RSEFrameFinalizerPass())
-MACHINE_FUNCTION_PASS("ia64-stop-bits", IA64StopBitPass())
+MACHINE_FUNCTION_PASS("ia64-vliw-bundler-scheduler",
+                      IA64VLIWBundlerSchedulerPass())
 #undef MACHINE_FUNCTION_PASS

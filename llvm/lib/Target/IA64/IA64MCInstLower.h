@@ -8,7 +8,7 @@
 //
 // Declares IA64MCInstLower for lowering single IA-64 MachineInstrs and 128-bit
 // TargetOpcode::BUNDLE packets to MCInsts, plus a lightweight context-free
-// lowering helper used by IA64StopBitPass to query IA64MCChecker.
+// lowering helper used by IA64VLIWBundlerScheduler to query IA64MCChecker.
 //
 //===----------------------------------------------------------------------===//
 

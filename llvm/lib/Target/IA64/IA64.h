@@ -83,7 +83,7 @@ bool isIA64PipelinerEnabled();
 
 /// Expand target pseudos that have no dependency on RSE frame finalization
 /// (MOV_IMM64, LOAD_GLOBAL_ADDR/FPTR, MUL64, FDIV/FSQRT, BR_IND) during
-/// ExpandPostRAPseudos so IfConverter and PostMachineScheduler see real ops.
+/// ExpandPostRAPseudos so IfConverter and IA64VLIWBundlerScheduler see real ops.
 bool expandIA64EarlyPseudo(MachineInstr &MI, const IA64Subtarget &STI,
                            const TargetInstrInfo &TII);
 
@@ -130,17 +130,8 @@ public:
   }
 };
 
-class IA64StopBitPass : public RequiredPassInfoMixin<IA64StopBitPass> {
-public:
-  PreservedAnalyses run(MachineFunction &MF,
-                        MachineFunctionAnalysisManager &MFAM);
-
-  MachineFunctionProperties getRequiredProperties() const {
-    return MachineFunctionProperties().setNoVRegs();
-  }
-};
-
-class IA64BundlerPass : public RequiredPassInfoMixin<IA64BundlerPass> {
+class IA64VLIWBundlerSchedulerPass
+    : public RequiredPassInfoMixin<IA64VLIWBundlerSchedulerPass> {
 public:
   PreservedAnalyses run(MachineFunction &MF,
                         MachineFunctionAnalysisManager &MFAM);
@@ -160,16 +151,14 @@ createIA64ISelDag(IA64TargetMachine &TM,
 FunctionPass *createIA64PrepareIfCvtPass();
 FunctionPass *createIA64RSEFrameFinalizerPass();
 FunctionPass *createIA64ExpandPseudoPass();
-FunctionPass *createIA64StopBitPass();
-FunctionPass *createIA64BundlerPass();
+FunctionPass *createIA64VLIWBundlerSchedulerPass();
 
 void initializeIA64AsmPrinterPass(PassRegistry &);
 void initializeIA64DAGToDAGISelLegacyPass(PassRegistry &);
 void initializeIA64PrepareIfCvtLegacyPass(PassRegistry &);
 void initializeIA64RSEFrameFinalizerLegacyPass(PassRegistry &);
 void initializeIA64ExpandPseudoLegacyPass(PassRegistry &);
-void initializeIA64StopBitLegacyPass(PassRegistry &);
-void initializeIA64BundlerLegacyPass(PassRegistry &);
+void initializeIA64VLIWBundlerSchedulerLegacyPass(PassRegistry &);
 
 } // end namespace llvm
 
