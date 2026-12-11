@@ -29,6 +29,7 @@ add_llvm_target(IA64CodeGen
   IA64PrepareIfCvt.cpp
   IA64RegAllocHints.cpp
   IA64RegisterInfo.cpp
+  IA64RotatingSWP.cpp
   IA64StopBitPass.cpp
   IA64Subtarget.cpp
   IA64TargetMachine.cpp

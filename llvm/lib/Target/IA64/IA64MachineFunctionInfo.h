@@ -38,6 +38,9 @@ class IA64MachineFunctionInfo : public MachineFunctionInfo {
   /// Number of outgoing call parameter registers out0..out{NumOuts-1}.
   unsigned NumOuts = 0;
 
+  /// Number of rotating general registers (multiple of 8, `sor * 8`, r32..).
+  unsigned NumRotGRs = 0;
+
   /// Stacked local GR assigned to save ar.pfs (written by entry `alloc`).
   MCRegister SavePfsReg;
 
@@ -114,6 +117,10 @@ class IA64MachineFunctionInfo : public MachineFunctionInfo {
   /// MachineBlockPlacement).
   bool InIfConverter = false;
 
+  /// True if IA64RSEFrameFinalizer prepared RSE/PR state for rotating-register
+  /// `br.ctop` software pipelining in this function.
+  bool HasRotatingSWP = false;
+
   /// Finalized fixed stack frame size in bytes (16-byte aligned).
   uint64_t FixedFrameSize = 0;
 
@@ -144,6 +151,12 @@ public:
 
   unsigned getNumOuts() const { return NumOuts; }
   void setNumOuts(unsigned N) { NumOuts = N; }
+
+  unsigned getNumRotGRs() const { return NumRotGRs; }
+  void setNumRotGRs(unsigned N) { NumRotGRs = N; }
+
+  bool getHasRotatingSWP() const { return HasRotatingSWP; }
+  void setHasRotatingSWP(bool V) { HasRotatingSWP = V; }
 
   unsigned getSol() const { return NumIns + NumLocals; }
   unsigned getSof() const { return NumIns + NumLocals + NumOuts; }

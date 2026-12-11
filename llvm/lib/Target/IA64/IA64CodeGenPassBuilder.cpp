@@ -104,6 +104,8 @@ void IA64CodeGenPassBuilder::addPreSched2(PassManagerWrapper &PMW) {
 
 void IA64CodeGenPassBuilder::addPreEmitPass(PassManagerWrapper &PMW) {
   addMachineFunctionPass(IA64RSEFrameFinalizerPass(), PMW);
+  if (getOptLevel() >= CodeGenOptLevel::Default && isIA64RotatingSWPEnabled())
+    addMachineFunctionPass(IA64RotatingSWPPass(), PMW);
   addMachineFunctionPass(IA64ExpandPseudoPass(), PMW);
   addMachineFunctionPass(BranchRelaxationPass(), PMW);
 }

@@ -92,6 +92,7 @@ public:
       const MachineBasicBlock &SrcMBB, const MachineBasicBlock *TargetMBB,
       const MachineBranchProbabilityInfo *MBPI = nullptr) const;
   unsigned selectCloopBranchOpcode(const MachineBasicBlock *TargetMBB) const;
+  unsigned selectCtopBranchOpcode(const MachineBasicBlock *TargetMBB) const;
 
   // Long branch relaxation (`br` -> `brl`) hooks for BranchRelaxationPass.
   MachineBasicBlock *getBranchDestBlock(const MachineInstr &MI) const override;

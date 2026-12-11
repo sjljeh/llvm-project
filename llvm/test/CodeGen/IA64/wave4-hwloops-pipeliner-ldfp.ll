@@ -21,16 +21,16 @@ declare i64 @llvm.fshr.i64(i64, i64, i64)
 ; CHECK: .save ar.lc, r{{[0-9]+}}
 ; CHECK: mov.i r{{[0-9]+}} = ar.lc
 ; CHECK: mov.i ar.lc = r{{[0-9]+}}
-; CHECK: br.cloop.sptk.
+; CHECK: br.{{cloop|ctop}}.sptk.
 ; CHECK: mov.i ar.lc = r{{[0-9]+}}
 ; CHECK: br.ret.sptk.many b0
 ; IT1-LABEL: hwloop_sum_i64:
 ; IT1: mov.i ar.lc =
 ; IT1: mov.i ar.ec =
-; IT1: br.cloop.sptk.
+; IT1: br.{{cloop|ctop}}.sptk.
 ; WIN-LABEL: .hwloop_sum_i64:
 ; WIN: .save ar.lc, r{{[0-9]+}}
-; WIN: br.cloop.sptk.
+; WIN: br.{{cloop|ctop}}.sptk.
 define i64 @hwloop_sum_i64(ptr nocapture readonly %p, i64 %n) {
 entry:
   %cmp0 = icmp sgt i64 %n, 0
@@ -56,8 +56,8 @@ exit:
 ;    -verify-machineinstrs on both Legacy and NPM).
 ; CHECK-LABEL: swp_fp_dot_product:
 ; CHECK: .save ar.lc, r{{[0-9]+}}
-; CHECK: br.cloop.sptk.
 ; CHECK: fma.d.s0
+; CHECK: br.{{cloop|ctop}}.sptk.
 ; CHECK: br.ret.sptk.many b0
 define double @swp_fp_dot_product(ptr nocapture readonly %a, ptr nocapture readonly %b, i64 %n) {
 entry:

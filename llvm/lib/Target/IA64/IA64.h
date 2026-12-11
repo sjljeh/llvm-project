@@ -15,6 +15,7 @@
 #define LLVM_LIB_TARGET_IA64_IA64_H
 
 #include "MCTargetDesc/IA64MCTargetDesc.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/CodeGen/MachineFunctionAnalysisManager.h"
 #include "llvm/CodeGen/MachineFunctionProperties.h"
 #include "llvm/CodeGen/SelectionDAGISel.h"
@@ -26,6 +27,7 @@ namespace llvm {
 
 class FunctionPass;
 class IA64TargetMachine;
+class MachineBasicBlock;
 class MachineFunction;
 class PassRegistry;
 
@@ -77,6 +79,17 @@ bool isIA64IfCvtEnabled();
 /// Returns true when IA-64 Swing Modulo Scheduling (MachinePipeliner) is
 /// enabled (-ia64-enable-pipeliner, default true at -O2/-O3).
 bool isIA64PipelinerEnabled();
+
+/// Returns true when IA-64 rotating-register br.ctop software pipelining is
+/// enabled (-ia64-enable-rotating-swp, default true at -O2/-O3).
+bool isIA64RotatingSWPEnabled();
+
+/// Pre-RSE read-only planner computing the rotating GR bank size (`RequiredRotGRs`,
+/// a multiple of 8), whether callee-saved `pr` must be saved (`NeedsPrSave`),
+/// and optionally the set of loop MBBs slated for `br.ctop` rotation.
+bool analyzeIA64RotatingSWPFunction(
+    const MachineFunction &MF, unsigned &RequiredRotGRs, bool &NeedsPrSave,
+    SmallPtrSetImpl<const MachineBasicBlock *> *RotLoopMBBs = nullptr);
 
 //===----------------------------------------------------------------------===//
 // LLVM 24 New Pass Manager (NPM) CodeGen Passes
@@ -187,6 +200,17 @@ public:
   }
 };
 
+class IA64RotatingSWPPass
+    : public OptionalPassInfoMixin<IA64RotatingSWPPass> {
+public:
+  PreservedAnalyses run(MachineFunction &MF,
+                        MachineFunctionAnalysisManager &MFAM);
+
+  MachineFunctionProperties getRequiredProperties() const {
+    return MachineFunctionProperties().setNoVRegs();
+  }
+};
+
 class IA64ExpandPseudoPass
     : public RequiredPassInfoMixin<IA64ExpandPseudoPass> {
 public:
@@ -245,6 +269,7 @@ FunctionPass *createIA64CleanupIfCvtPredsPass();
 FunctionPass *createIA64ControlSpecPass();
 FunctionPass *createIA64LoadPairOptPass();
 FunctionPass *createIA64RSEFrameFinalizerPass();
+FunctionPass *createIA64RotatingSWPPass();
 FunctionPass *createIA64ExpandPseudoPass();
 FunctionPass *createIA64StopBitPass();
 FunctionPass *createIA64EmitRecoveryBlocksPass();
@@ -261,6 +286,7 @@ void initializeIA64CleanupIfCvtPredsLegacyPass(PassRegistry &);
 void initializeIA64ControlSpecLegacyPass(PassRegistry &);
 void initializeIA64LoadPairOptLegacyPass(PassRegistry &);
 void initializeIA64RSEFrameFinalizerLegacyPass(PassRegistry &);
+void initializeIA64RotatingSWPLegacyPass(PassRegistry &);
 void initializeIA64ExpandPseudoLegacyPass(PassRegistry &);
 void initializeIA64StopBitLegacyPass(PassRegistry &);
 void initializeIA64EmitRecoveryBlocksLegacyPass(PassRegistry &);

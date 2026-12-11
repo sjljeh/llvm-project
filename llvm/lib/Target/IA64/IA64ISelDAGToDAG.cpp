@@ -757,7 +757,7 @@ bool IA64DAGToDAGISel::trySelectShrpPair(SDNode *N, SDValue Op0, SDValue Op1) {
         if (isa<ConstantSDNode>(A) && !isa<ConstantSDNode>(B))
           std::swap(A, B);
         if (auto *M = dyn_cast<ConstantSDNode>(B);
-            M && M->getZExtValue() == (~0ULL << Sh))
+            M && (M->getZExtValue() & (~0ULL << Sh)) == (~0ULL << Sh))
           Inner = A;
       }
       Src = Inner;
@@ -804,7 +804,7 @@ bool IA64DAGToDAGISel::trySelectShrpPair(SDNode *N, SDValue Op0, SDValue Op1) {
           std::swap(A, B);
         uint64_t LowMask = (1ULL << (64 - Sh)) - 1;
         if (auto *M = dyn_cast<ConstantSDNode>(B);
-            M && M->getZExtValue() == LowMask)
+            M && (M->getZExtValue() & LowMask) == LowMask)
           Inner = A;
       }
       Src = Inner;
@@ -837,12 +837,33 @@ bool IA64DAGToDAGISel::trySelectShrpPair(SDNode *N, SDValue Op0, SDValue Op1) {
   auto matchPair = [&](SDValue A, SDValue B) -> bool {
     SDValue LoSrc, HiSrc;
     uint64_t ShR = 0, ShL = 0;
-    if (!matchRight(A, LoSrc, ShR) || !matchLeft(B, HiSrc, ShL))
-      return false;
-    if (ShR + ShL == 64) {
+    if (matchRight(A, LoSrc, ShR) && matchLeft(B, HiSrc, ShL) &&
+        ShR + ShL == 64) {
       CurDAG->SelectNodeTo(N, IA64::SHRP, MVT::i64,
                            {HiSrc, LoSrc, getI64Imm(ShR, DL), getP0()});
       return true;
+    }
+    // 32-bit word packing into 64-bit GR:
+    //   (or/xor/add (shl Hi, 32), Lo32) -> mix4.r Hi, LoRaw
+    // where Lo32 has upper 32 bits known zero.
+    if (matchLeft(B, HiSrc, ShL) && ShL == 32) {
+      SDValue LoRaw;
+      if (A.getOpcode() == ISD::AND) {
+        SDValue X = A.getOperand(0);
+        SDValue Y = A.getOperand(1);
+        if (isa<ConstantSDNode>(X) && !isa<ConstantSDNode>(Y))
+          std::swap(X, Y);
+        if (auto *M = dyn_cast<ConstantSDNode>(Y);
+            M && M->getZExtValue() == 0xFFFFFFFFULL)
+          LoRaw = X;
+      }
+      if (!LoRaw && CurDAG->MaskedValueIsZero(A, APInt(64, 0xFFFFFFFF00000000ULL)))
+        LoRaw = A;
+      if (LoRaw) {
+        CurDAG->SelectNodeTo(N, IA64::MIX4_R, MVT::i64,
+                             {HiSrc, LoRaw, getP0()});
+        return true;
+      }
     }
     return false;
   };
@@ -886,6 +907,52 @@ bool IA64DAGToDAGISel::selectBitfieldAnd(SDNode *N) {
         return true;
       }
     }
+  }
+
+  // Zero-extended 32-bit funnel shift / rotate:
+  //   (and (or/xor/add (shl Hi, ShL), (srl Lo32, ShR)), 0xffffffff)
+  //   with ShL + ShR == 32 -> mix4.r Pair = Hi, LoRaw ;; extr.u Pair, ShR, 32.
+  if (Mask == 0xFFFFFFFFULL &&
+      (LHS.getOpcode() == ISD::OR || LHS.getOpcode() == ISD::XOR ||
+       LHS.getOpcode() == ISD::ADD)) {
+    auto tryMatchZExt32Funnel = [&](SDValue A, SDValue B) -> bool {
+      if (A.getOpcode() != ISD::SHL || B.getOpcode() != ISD::SRL)
+        return false;
+      auto *ShLCN = dyn_cast<ConstantSDNode>(A.getOperand(1));
+      auto *ShRCN = dyn_cast<ConstantSDNode>(B.getOperand(1));
+      if (!ShLCN || !ShRCN)
+        return false;
+      uint64_t ShL = ShLCN->getZExtValue();
+      uint64_t ShR = ShRCN->getZExtValue();
+      if (ShL < 1 || ShL > 31 || ShR < 1 || ShR > 31 || ShL + ShR != 32)
+        return false;
+      SDValue LoVal = B.getOperand(0);
+      SDValue LoRaw;
+      if (LoVal.getOpcode() == ISD::AND) {
+        SDValue X = LoVal.getOperand(0);
+        SDValue Y = LoVal.getOperand(1);
+        if (isa<ConstantSDNode>(X) && !isa<ConstantSDNode>(Y))
+          std::swap(X, Y);
+        if (auto *M = dyn_cast<ConstantSDNode>(Y);
+            M && M->getZExtValue() == 0xFFFFFFFFULL)
+          LoRaw = X;
+      }
+      if (!LoRaw &&
+          CurDAG->MaskedValueIsZero(LoVal, APInt(64, 0xFFFFFFFF00000000ULL)))
+        LoRaw = LoVal;
+      if (!LoRaw)
+        return false;
+      SDValue HiVal = A.getOperand(0);
+      SDNode *Pair = CurDAG->getMachineNode(IA64::MIX4_R, DL, MVT::i64,
+                                            {HiVal, LoRaw, getP0()});
+      CurDAG->SelectNodeTo(N, IA64::EXTR_U, MVT::i64,
+                           {SDValue(Pair, 0), getI64Imm(ShR, DL),
+                            getI64Imm(32, DL), getP0()});
+      return true;
+    };
+    if (tryMatchZExt32Funnel(LHS.getOperand(0), LHS.getOperand(1)) ||
+        tryMatchZExt32Funnel(LHS.getOperand(1), LHS.getOperand(0)))
+      return true;
   }
 
   // Skip masks already handled by 1-cycle A-unit and imm8 or zxt1/2/4.

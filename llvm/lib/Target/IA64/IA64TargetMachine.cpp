@@ -38,8 +38,13 @@ static cl::opt<bool> EnableIA64Pipeliner(
     "ia64-enable-pipeliner", cl::init(true), cl::Hidden,
     cl::desc("Enable IA-64 MachinePipeliner (Swing Modulo Scheduling)"));
 
+static cl::opt<bool> EnableIA64RotatingSWP(
+    "ia64-enable-rotating-swp", cl::init(true), cl::Hidden,
+    cl::desc("Enable IA-64 rotating-register br.ctop software pipelining"));
+
 bool llvm::isIA64IfCvtEnabled() { return EnableIA64IfCvt; }
 bool llvm::isIA64PipelinerEnabled() { return EnableIA64Pipeliner; }
+bool llvm::isIA64RotatingSWPEnabled() { return EnableIA64RotatingSWP; }
 
 extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeIA64Target() {
   RegisterTargetMachine<IA64TargetMachine> X(getTheIA64Target());
@@ -56,6 +61,7 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeIA64Target() {
   initializeIA64ControlSpecLegacyPass(PR);
   initializeIA64LoadPairOptLegacyPass(PR);
   initializeIA64RSEFrameFinalizerLegacyPass(PR);
+  initializeIA64RotatingSWPLegacyPass(PR);
   initializeIA64ExpandPseudoLegacyPass(PR);
   initializeIA64StopBitLegacyPass(PR);
   initializeIA64EmitRecoveryBlocksLegacyPass(PR);
@@ -181,6 +187,9 @@ public:
 
   void addPreEmitPass() override {
     addPass(createIA64RSEFrameFinalizerPass());
+    if (getOptLevel() >= CodeGenOptLevel::Default &&
+        isIA64RotatingSWPEnabled())
+      addPass(createIA64RotatingSWPPass());
     addPass(createIA64ExpandPseudoPass());
     addPass(&BranchRelaxationPassID);
   }

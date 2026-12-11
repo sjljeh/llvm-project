@@ -129,7 +129,7 @@ entry:
 ;    accepted by HardwareLoops and MachinePipeliner.
 ; CHECK-LABEL: tight_byte_sum:
 ; CHECK: .save ar.lc, r{{[0-9]+}}
-; CHECK: br.cloop.sptk.
+; CHECK: br.{{cloop|ctop}}.sptk.
 ; CHECK: br.ret.sptk.many b0
 define i64 @tight_byte_sum(ptr nocapture readonly %p, i64 %n) {
 entry:

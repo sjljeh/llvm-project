@@ -708,7 +708,7 @@ bool isBrpOpcode(unsigned Opc) {
 
 bool isB2OnlyPoulson(unsigned Opc, uint64_t TS) {
   return IA64::isPlaceSlot2(TS) || Opc == IA64::COVER || Opc == IA64::RFI ||
-         isBrpOpcode(Opc);
+         Opc == IA64::CLRRRB || Opc == IA64::CLRRRB_PR || isBrpOpcode(Opc);
 }
 
 bool isDirectB1BranchOpcode(unsigned Opc) {

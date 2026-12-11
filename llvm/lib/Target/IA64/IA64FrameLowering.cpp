@@ -265,6 +265,23 @@ bool IA64FrameLowering::enableShrinkWrapping(const MachineFunction &MF) const {
       IA64MFI->getForceAlloc() || IA64MFI->getHasVarArgsSpill())
     return false;
 
+  // Avoid shrink-wrapping functions with compact counted loops that are
+  // candidates for rotating-register `br.ctop` SWP, so `alloc ... sor`, `pr`
+  // save, and incoming-argument evacuation remain unified in MF.front().
+  if (isIA64RotatingSWPEnabled() &&
+      MF.getTarget().getOptLevel() >= CodeGenOptLevel::Default &&
+      !F.hasMinSize()) {
+    for (const MachineBasicBlock &MBB : MF) {
+      if (MBB.isSuccessor(&MBB) && MBB.pred_size() == 2 &&
+          MBB.succ_size() == 2) {
+        for (const MachineInstr &MI : MBB.terminators()) {
+          if (MI.getOpcode() == IA64::PSEUDO_BR_CLOOP)
+            return false;
+        }
+      }
+    }
+  }
+
   // On Windows IA-64, disallow shrink-wrapping whenever static stack probing
   // (`__chkstk`, which clobbers r26..r30, p6, b7) could be emitted in the
   // prologue. Include 1 KB headroom above the pre-PEI stack estimate to cover
@@ -1268,6 +1285,7 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
   bool NeedPriUnatSave = IA64MFI->getNeedsPriUnatSave();
   bool NeedPrSave = IA64MFI->getNeedsPrSave();
   bool NeedLcSave = IA64MFI->getNeedsLcSave();
+  bool SawPseudoPrSave = false;
   bool HasInlineAsm = false;
   bool HasGetOrSetReg = false;
 
@@ -1319,6 +1337,9 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
         NeedPriUnatSave = true;
         break;
       case IA64::PSEUDO_PR_SAVE:
+        SawPseudoPrSave = true;
+        NeedPrSave = true;
+        break;
       case IA64::PSEUDO_PR_RESTORE:
         NeedPrSave = true;
         break;
@@ -1372,10 +1393,57 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
       NeedGpSave = true;
   }
 
+  // Query rotating-register `br.ctop` SWP requirements before finalizing the
+  // RSE partition so `sor` (multiple of 8), static stacked local offsets
+  // (`>= r(32 + sor)`), incoming-argument evacuation copies, and callee-saved
+  // `pr` preservation are accounted for atomically in one `alloc`.
+  // Never engage rotating SWP if ShrinkWrap already relocated FrameSetup away
+  // from MF.front(), as forcing `alloc` into MF.front() would split the SCRA
+  // prologue across two blocks.
+  const bool HasRelocatedFrameSetup =
+      (!EntryHasFrameSetup && UniqueFrameSetupMBB &&
+       UniqueFrameSetupMBB != &MF.front()) ||
+      MultipleFrameSetupMBBs;
+  unsigned RotGRs = 0;
+  bool RotNeedsPrSave = false;
+  SmallPtrSet<const MachineBasicBlock *, 4> RotLoopMBBs;
+  if (isIA64RotatingSWPEnabled() &&
+      MF.getTarget().getOptLevel() >= CodeGenOptLevel::Default &&
+      !HasFunclets && !HasInlineAsm && !HasGetOrSetReg &&
+      !HasRelocatedFrameSetup &&
+      !MF.getFunction().hasFnAttribute(Attribute::Naked) &&
+      MF.front().pred_empty()) {
+    unsigned PlannedRotGRs = 0;
+    bool PlannedPrSave = false;
+    SmallPtrSet<const MachineBasicBlock *, 4> PlannedLoopMBBs;
+    if (analyzeIA64RotatingSWPFunction(MF, PlannedRotGRs, PlannedPrSave,
+                                       &PlannedLoopMBBs)) {
+      unsigned SpecialSaves =
+          1U + (NeedRpSave ? 1U : 0U) + (NeedGpSave ? 1U : 0U) +
+          (NeedSpSave ? 1U : 0U) + (NeedUnatSave ? 1U : 0U) +
+          (NeedPriUnatSave ? 1U : 0U) +
+          ((NeedPrSave || PlannedPrSave) ? 1U : 0U) +
+          (NeedLcSave ? 1U : 0U);
+      unsigned WorstCaseSof =
+          PlannedRotGRs + NumIns +
+          static_cast<unsigned>(UsedExtraLocals.size()) + SpecialSaves +
+          NumOuts;
+      if (WorstCaseSof <= 96) {
+        RotGRs = PlannedRotGRs;
+        RotNeedsPrSave = PlannedPrSave;
+        RotLoopMBBs = std::move(PlannedLoopMBBs);
+        if (RotNeedsPrSave)
+          NeedPrSave = true;
+      }
+    }
+  }
+  const bool HasRotatingSWP = RotNeedsPrSave || RotGRs > 0;
+
   bool NeedAlloc = HasCalls || HasFunclets || IA64MFI->getForceAlloc() ||
                    !UsedExtraLocals.empty() || NumOuts > 0 || NeedPfsSave ||
                    NeedRpSave || NeedGpSave || NeedSpSave || NeedUnatSave ||
-                   NeedPriUnatSave || NeedPrSave || NeedLcSave;
+                   NeedPriUnatSave || NeedPrSave || NeedLcSave ||
+                   HasRotatingSWP;
 
   // Scratch-only leaf functions need no `alloc` instruction at all, but `b0`
   // remains live from entry to every return block.
@@ -1383,6 +1451,8 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
     IA64MFI->setNumIns(NumIns);
     IA64MFI->setNumLocals(0);
     IA64MFI->setNumOuts(0);
+    IA64MFI->setNumRotGRs(0);
+    IA64MFI->setHasRotatingSWP(false);
     IA64MFI->setUsesAlloc(false);
     MF.getRegInfo().clearKillFlags(IA64::B0);
     for (MachineBasicBlock &MBB : MF)
@@ -1396,8 +1466,9 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
   MachineBasicBlock *AllocMBB = &MF.front();
   bool IsShrinkWrapped = false;
   SmallPtrSet<const MachineBasicBlock *, 16> PrePrologue;
-  if (!HasFunclets && !EntryHasFrameSetup && !MultipleFrameSetupMBBs &&
-      UniqueFrameSetupMBB && UniqueFrameSetupMBB != &MF.front()) {
+  if (!HasFunclets && !HasRotatingSWP && !EntryHasFrameSetup &&
+      !MultipleFrameSetupMBBs && UniqueFrameSetupMBB &&
+      UniqueFrameSetupMBB != &MF.front()) {
     collectPrePrologueMBBs(MF, UniqueFrameSetupMBB, PrePrologue);
     bool Reachable = false;
     bool SafePrePrologue = true;
@@ -1419,10 +1490,23 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
     }
   }
 
-  // Step 2: Compact used stacked locals densely right after in0..in{NumIns-1},
-  // then assign dedicated stacked locals for ar.pfs, b0, gp, sp, ar.unat.
+  // Step 2: Compact used stacked locals densely right after in0..in{NumIns-1}
+  // (or after the rotating GR bank r32..r(32+RotGRs-1) when rotating SWP is
+  // active, evacuating incoming arguments into static locals >= r(32+RotGRs)),
+  // then assign dedicated stacked locals for ar.pfs, b0, gp, sp, ar.unat, pr, lc.
   DenseMap<MCRegister, MCRegister> Remap;
-  unsigned NextSlot = NumIns;
+  SmallVector<std::pair<MCRegister, MCRegister>, 8> EvacInCopies;
+  unsigned NextSlot = (RotGRs > 0) ? RotGRs : NumIns;
+
+  if (RotGRs > 0) {
+    for (unsigned K = 0; K < NumIns; ++K) {
+      MCRegister OrigIn = IA64::R32 + K;
+      MCRegister EvacReg = IA64::R32 + NextSlot++;
+      Remap[OrigIn] = EvacReg;
+      if (AllocMBB->isLiveIn(OrigIn))
+        EvacInCopies.emplace_back(EvacReg, OrigIn);
+    }
+  }
 
   for (MCRegister OldReg : UsedExtraLocals) {
     MCRegister NewReg = IA64::R32 + NextSlot++;
@@ -1490,6 +1574,8 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
   IA64MFI->setNumIns(NumIns);
   IA64MFI->setNumLocals(Sol - NumIns);
   IA64MFI->setNumOuts(NumOuts);
+  IA64MFI->setNumRotGRs(RotGRs);
+  IA64MFI->setHasRotatingSWP(HasRotatingSWP);
   IA64MFI->setUsesAlloc(true);
   IA64MFI->setHasCalls(HasCalls);
   IA64MFI->setSavePfsReg(SavePfsReg);
@@ -1510,6 +1596,14 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
       SmallVector<MachineBasicBlock::RegisterMaskPair, 8> NewLiveIns;
       bool ChangedLI = false;
       for (const auto &LI : OrigLiveIns) {
+        // When evacuating incoming args out of the rotating bank r32..r39,
+        // keep the original incoming registers live-in to AllocMBB so the
+        // entry evacuation copies read valid live-ins.
+        if (RotGRs > 0 && &MBB == AllocMBB && LI.PhysReg >= IA64::R32 &&
+            LI.PhysReg < IA64::R32 + NumIns) {
+          NewLiveIns.push_back(LI);
+          continue;
+        }
         auto It = Remap.find(LI.PhysReg);
         if (It != Remap.end()) {
           NewLiveIns.push_back({It->second, LI.LaneMask});
@@ -1519,9 +1613,13 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
         }
       }
       if (ChangedLI) {
-        for (const auto &LI : OrigLiveIns)
+        for (const auto &LI : OrigLiveIns) {
+          if (RotGRs > 0 && &MBB == AllocMBB && LI.PhysReg >= IA64::R32 &&
+              LI.PhysReg < IA64::R32 + NumIns)
+            continue;
           if (Remap.count(LI.PhysReg))
             MBB.removeLiveIn(LI.PhysReg);
+        }
         for (const auto &LI : NewLiveIns)
           if (!MBB.isLiveIn(LI.PhysReg))
             MBB.addLiveIn(LI);
@@ -1677,6 +1775,8 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
         Init = {true, true, true, true};
       DirtyIn[&MBB] = Init;
       EarlyRetDirtyState Out = Init;
+      if (RotLoopMBBs.count(&MBB))
+        Out.PRDirty = true;
       for (const MachineInstr &MI : MBB)
         stepForwardDirty(MI, Out);
       DirtyOut[&MBB] = Out;
@@ -1694,6 +1794,8 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
         if (!(NewIn == DirtyIn[&MBB])) {
           DirtyIn[&MBB] = NewIn;
           EarlyRetDirtyState NewOut = NewIn;
+          if (RotLoopMBBs.count(&MBB))
+            NewOut.PRDirty = true;
           for (const MachineInstr &MI : MBB)
             stepForwardDirty(MI, NewOut);
           DirtyOut[&MBB] = NewOut;
@@ -1711,6 +1813,8 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
     EarlyRetDirtyState CurState = EnableEarlyRetPrune
                                       ? DirtyIn[&MBB]
                                       : EarlyRetDirtyState{true, true, true, true};
+    if (RotLoopMBBs.count(&MBB))
+      CurState.PRDirty = true;
     for (auto I = MBB.begin(), E = MBB.end(); I != E;) {
       MachineInstr &MI = *I++;
       DebugLoc DL = MI.getDebugLoc();
@@ -1861,6 +1965,29 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
             .setMIFlags(MIFlags);
         MI.eraseFromParent();
         break;
+      case IA64::PSEUDO_RET:
+      case IA64::PSEUDO_TAIL_CALL:
+        if (RotNeedsPrSave && !SawPseudoPrSave &&
+            (!EnableEarlyRetPrune || CurState.PRDirty)) {
+          BuildMI(MBB, MI, DL, TII.get(IA64::MOV_TO_PR))
+              .addReg(SavePrReg)
+              .addImm(0x1003E)
+              .addReg(IA64::P0)
+              .setMIFlag(MachineInstr::FrameDestroy);
+        }
+        break;
+      case IA64::PSEUDO_RET_COND:
+        if (RotNeedsPrSave && !SawPseudoPrSave &&
+            (!EnableEarlyRetPrune || CurState.PRDirty) &&
+            MI.getNumOperands() >= 1 && MI.getOperand(0).isReg()) {
+          MCRegister PredReg = MI.getOperand(0).getReg().asMCReg();
+          BuildMI(MBB, MI, DL, TII.get(IA64::MOV_TO_PR))
+              .addReg(SavePrReg)
+              .addImm(0x1003E)
+              .addReg(PredReg)
+              .setMIFlag(MachineInstr::FrameDestroy);
+        }
+        break;
       case IA64::CLEANUPRET:
       case IA64::CATCHRET:
         // Record the implicit B0 use post-PEI (once PSEUDO_RP_RESTORE has
@@ -1881,6 +2008,7 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
   // (AllocMBB, which is MF.front() unless shrink-wrapped) AND every outlined EH
   // funclet entry block (satisfying IA-64's PlaceFirst rule), maintain accurate
   // MBB live-ins, and restore gp (r1) at parent EH resumption blocks.
+  unsigned SorField = RotGRs >> 3;
   auto emitEntryAlloc = [&](MachineBasicBlock &EntryMBB) {
     if (!EntryMBB.isLiveIn(IA64::B0))
       EntryMBB.addLiveIn(IA64::B0);
@@ -1889,19 +2017,36 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
               SavePfsReg)
           .addImm(Sof)
           .addImm(Sol)
-          .addImm(0)
+          .addImm(SorField)
           .setMIFlag(MachineInstr::FrameSetup);
     } else {
       BuildMI(EntryMBB, EntryMBB.begin(), DebugLoc(), TII.get(IA64::ALLOC))
           .addReg(DeadScratchPfsReg, RegState::Define | RegState::Dead)
           .addImm(Sof)
           .addImm(Sol)
-          .addImm(0)
+          .addImm(SorField)
           .setMIFlag(MachineInstr::FrameSetup);
     }
   };
 
   emitEntryAlloc(*AllocMBB);
+
+  // Immediately after `alloc`, save caller's preserved predicates (when PEI
+  // did not already emit PSEUDO_PR_SAVE) and evacuate live-in arguments out
+  // of the rotating GR region r32..r(32+RotGRs-1) into static stacked locals.
+  MachineBasicBlock::iterator AfterAllocIt = std::next(AllocMBB->begin());
+  if (RotNeedsPrSave && !SawPseudoPrSave) {
+    BuildMI(*AllocMBB, AfterAllocIt, DebugLoc(), TII.get(IA64::MOV_FROM_PR),
+            SavePrReg)
+        .addReg(IA64::P0)
+        .setMIFlag(MachineInstr::FrameSetup);
+  }
+  for (auto [EvacReg, OrigIn] : EvacInCopies) {
+    BuildMI(*AllocMBB, AfterAllocIt, DebugLoc(), TII.get(IA64::ADDS), EvacReg)
+        .addImm(0)
+        .addReg(OrigIn, RegState::Kill)
+        .addReg(IA64::P0);
+  }
 
   SmallPtrSet<const MachineBasicBlock *, 8> PostEpilogueMBBs;
   if (!EpilogueRestoreMBBs.empty()) {

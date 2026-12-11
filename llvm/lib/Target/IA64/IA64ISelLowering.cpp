@@ -466,6 +466,12 @@ IA64TargetLowering::IA64TargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::ROTR, MVT::i64, Custom);
   setOperationAction(ISD::FSHL, MVT::i64, Custom);
   setOperationAction(ISD::FSHR, MVT::i64, Custom);
+  // Custom-lower constant-count 32-bit rotates and funnel shifts via
+  // `mix4.r` + `shrp` before integer type promotion expands them.
+  setOperationAction(ISD::ROTL, MVT::i32, Custom);
+  setOperationAction(ISD::ROTR, MVT::i32, Custom);
+  setOperationAction(ISD::FSHL, MVT::i32, Custom);
+  setOperationAction(ISD::FSHR, MVT::i32, Custom);
   setOperationAction(ISD::SHL_PARTS, MVT::i64, Expand);
   setOperationAction(ISD::SRL_PARTS, MVT::i64, Expand);
   setOperationAction(ISD::SRA_PARTS, MVT::i64, Expand);
@@ -647,6 +653,7 @@ IA64TargetLowering::IA64TargetLowering(const TargetMachine &TM,
   }
 
   setTargetDAGCombine(ISD::SELECT);
+  setTargetDAGCombine(ISD::OR);
 
   // Atomic operations: mf, ld/st, xchg, cmpxchg, and inc3 fetchadd4/8 are
   // selected directly; all other atomicrmw ops expand to cmpxchg loops in
@@ -761,6 +768,8 @@ const char *IA64TargetLowering::getTargetNodeName(unsigned Opcode) const {
     return "IA64ISD::ST8_SPILL";
   case IA64ISD::SHRP:
     return "IA64ISD::SHRP";
+  case IA64ISD::MIX4_R:
+    return "IA64ISD::MIX4_R";
   case IA64ISD::FMIN:
     return "IA64ISD::FMIN";
   case IA64ISD::FMAX:
@@ -2738,13 +2747,68 @@ SDValue IA64TargetLowering::PerformDAGCombine(SDNode *N,
         return MinMax;
     }
   }
+  // Canonicalize 32-bit `(or (shl Hi, k), (srl Lo, 32 - k))` to `ISD::FSHR`
+  // before type legalization so ReplaceNodeResults emits `mix4.r` + `shrp`.
+  if (N->getOpcode() == ISD::OR && N->getValueType(0) == MVT::i32 &&
+      !DCI.isAfterLegalizeDAG()) {
+    auto tryMatch32Funnel = [&](SDValue A, SDValue B) -> SDValue {
+      if (A.getOpcode() != ISD::SHL || B.getOpcode() != ISD::SRL)
+        return SDValue();
+      auto *ShLCN = dyn_cast<ConstantSDNode>(A.getOperand(1));
+      auto *ShRCN = dyn_cast<ConstantSDNode>(B.getOperand(1));
+      if (!ShLCN || !ShRCN)
+        return SDValue();
+      uint64_t ShL = ShLCN->getZExtValue();
+      uint64_t ShR = ShRCN->getZExtValue();
+      if (ShL < 1 || ShL > 31 || ShR < 1 || ShR > 31 || ShL + ShR != 32)
+        return SDValue();
+      SDLoc DL(N);
+      return DAG.getNode(ISD::FSHR, DL, MVT::i32, A.getOperand(0),
+                         B.getOperand(0), DAG.getConstant(ShR, DL, MVT::i32));
+    };
+    if (SDValue V = tryMatch32Funnel(N->getOperand(0), N->getOperand(1)))
+      return V;
+    if (SDValue V = tryMatch32Funnel(N->getOperand(1), N->getOperand(0)))
+      return V;
+  }
   return SDValue();
 }
 
 void IA64TargetLowering::ReplaceNodeResults(SDNode *N,
                                             SmallVectorImpl<SDValue> &Results,
                                             SelectionDAG &DAG) const {
-  if (N->getOpcode() == ISD::BITCAST) {
+  unsigned Opc = N->getOpcode();
+  if ((Opc == ISD::ROTL || Opc == ISD::ROTR || Opc == ISD::FSHL ||
+       Opc == ISD::FSHR) &&
+      N->getValueType(0) == MVT::i32) {
+    const bool IsFunnel = (Opc == ISD::FSHL || Opc == ISD::FSHR);
+    auto *CN = dyn_cast<ConstantSDNode>(N->getOperand(IsFunnel ? 2 : 1));
+    if (!CN)
+      return;
+    uint64_t Shift = CN->getZExtValue() & 31ULL;
+    SDValue Hi32 = N->getOperand(0);
+    SDValue Lo32 = IsFunnel ? N->getOperand(1) : Hi32;
+    if (Shift == 0) {
+      Results.push_back((Opc == ISD::ROTL || Opc == ISD::FSHL) ? Hi32 : Lo32);
+      return;
+    }
+    SDLoc DL(N);
+    uint64_t Count =
+        (Opc == ISD::ROTL || Opc == ISD::FSHL) ? (32ULL - Shift) : Shift;
+    // mix4.r packs Hi32{31:0} into bits [63:32] and Lo32{31:0} into [31:0],
+    // ignoring arbitrary upper 32 bits; shrp then extracts the exact 32-bit
+    // rotated/funnel-shifted word into bits [31:0].
+    SDValue Hi64 = DAG.getNode(ISD::ANY_EXTEND, DL, MVT::i64, Hi32);
+    SDValue Lo64 = (Hi32 == Lo32)
+                       ? Hi64
+                       : DAG.getNode(ISD::ANY_EXTEND, DL, MVT::i64, Lo32);
+    SDValue Pair = DAG.getNode(IA64ISD::MIX4_R, DL, MVT::i64, Hi64, Lo64);
+    SDValue Rot = DAG.getNode(IA64ISD::SHRP, DL, MVT::i64, Pair, Pair,
+                              DAG.getTargetConstant(Count, DL, MVT::i64));
+    Results.push_back(DAG.getNode(ISD::TRUNCATE, DL, MVT::i32, Rot));
+    return;
+  }
+  if (Opc == ISD::BITCAST) {
     if (N->getValueType(0) == MVT::i32 &&
         N->getOperand(0).getValueType() == MVT::f32) {
       SDLoc DL(N);

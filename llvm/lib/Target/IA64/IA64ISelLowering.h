@@ -109,6 +109,10 @@ enum NodeType : unsigned {
   /// Single-cycle 128-bit shift-right-pair (`shrp dst = hi, lo, count6`).
   SHRP,
 
+  /// Pack low 32-bit words of two GRs (`mix4.r dst = hi, lo`:
+  /// dst{63:32} = hi{31:0}, dst{31:0} = lo{31:0}).
+  MIX4_R,
+
   /// Hardware floating-point min/max/amin/amax (Format F8: returns f3 on NaN
   /// or +-0.0).
   FMIN,

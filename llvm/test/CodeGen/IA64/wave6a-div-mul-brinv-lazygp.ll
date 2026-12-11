@@ -62,7 +62,7 @@ entry:
 ; CHECK-LABEL: {{^\.?}}mul64_loop_hoist:
 ; CHECK: setf.sig
 ; CHECK: xmpy.l
-; CHECK: br.cloop.sptk.
+; CHECK: br.{{cloop|ctop}}.sptk.
 ; CHECK-NOT: br.cond.sptk.
 ; CHECK: br.ret.sptk.many b0
 define i64 @mul64_loop_hoist(ptr nocapture readonly %p, i64 %n, i64 %seed, i64 %prime) {

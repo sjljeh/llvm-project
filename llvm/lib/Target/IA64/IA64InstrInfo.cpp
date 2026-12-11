@@ -1108,6 +1108,12 @@ unsigned IA64InstrInfo::selectCloopBranchOpcode(
                                       : IA64::BR_CLOOP_SPTK_FEW;
 }
 
+unsigned IA64InstrInfo::selectCtopBranchOpcode(
+    const MachineBasicBlock *TargetMBB) const {
+  return isManyTargetBlock(TargetMBB) ? IA64::BR_CTOP_SPTK_MANY
+                                      : IA64::BR_CTOP_SPTK_FEW;
+}
+
 MachineBasicBlock *
 IA64InstrInfo::getBranchDestBlock(const MachineInstr &MI) const {
   unsigned Opc = MI.getOpcode();
@@ -2561,8 +2567,12 @@ IA64InstrInfo::analyzeLoopForPipelining(MachineBasicBlock *LoopBB) const {
 
   // Validate loop body safety: no calls, inline asm, volatile/atomic ops,
   // unmodeled side effects, fixed physical register defs, or oversized body.
-  const MachineRegisterInfo &MRI = LoopBB->getParent()->getRegInfo();
+  const MachineFunction &MF = *LoopBB->getParent();
+  const MachineRegisterInfo &MRI = MF.getRegInfo();
   unsigned BodyInsts = 0;
+  unsigned NumPhis = 0;
+  bool HasLoadOrFP = false;
+  bool HasUnsafeForRotSWP = false;
   for (const MachineInstr &MI : *LoopBB) {
     if (MI.isDebugInstr() || MI.isMetaInstruction() || &MI == EndLoop ||
         &MI == ExitBr)
@@ -2572,8 +2582,10 @@ IA64InstrInfo::analyzeLoopForPipelining(MachineBasicBlock *LoopBB) const {
       if (!Dst.isVirtual())
         return nullptr;
       const TargetRegisterClass *RC = MRI.getRegClass(Dst);
-      if (RC != &IA64::GRRegClass && RC != &IA64::FRRegClass)
+      if (RC != &IA64::GRRegClass && RC != &IA64::FRRegClass &&
+          RC != &IA64::PRRegClass && RC != &IA64::PR_NO0RegClass)
         return nullptr;
+      ++NumPhis;
       continue;
     }
     if (MI.isCall() || MI.isInlineAsm() || MI.isPosition() ||
@@ -2585,7 +2597,14 @@ IA64InstrInfo::analyzeLoopForPipelining(MachineBasicBlock *LoopBB) const {
         Opc == IA64::PSEUDO_LOOP_SETUP_IMM || Opc == IA64::PSEUDO_LOOP_DEC ||
         Opc == IA64::PSEUDO_GETREG || Opc == IA64::PSEUDO_SETREG)
       return nullptr;
+    if (MI.mayLoad() || IA64::getUnitKind(MI.getDesc().TSFlags) == IA64::UnitF)
+      HasLoadOrFP = true;
+    if (MI.isPseudo() && Opc != IA64::PSEUDO_SELECT_GR &&
+        Opc != IA64::PSEUDO_SELECT_FR)
+      HasUnsafeForRotSWP = true;
     for (const MachineOperand &MO : MI.operands()) {
+      if (MO.isFI())
+        HasUnsafeForRotSWP = true;
       if (!MO.isReg() || !MO.getReg().isPhysical())
         continue;
       MCRegister Reg = MO.getReg().asMCReg();
@@ -2604,6 +2623,30 @@ IA64InstrInfo::analyzeLoopForPipelining(MachineBasicBlock *LoopBB) const {
   }
   if (BodyInsts < 2)
     return nullptr;
+
+  // Defer compact single-BB counted loops to IA64RotatingSWPPass so they form
+  // zero-prolog/zero-epilog rotating-register `br.ctop` kernels instead of
+  // explicit prolog/epilog `br.cloop` expansions.
+  if (isIA64RotatingSWPEnabled() && HasLoadOrFP && !HasUnsafeForRotSWP &&
+      BodyInsts <= 14 && NumPhis <= 6 && !MF.getFunction().hasMinSize() &&
+      !MF.getFunction().hasFnAttribute(Attribute::Naked) &&
+      !MF.hasEHFunclets() && MF.front().pred_empty()) {
+    bool FnHasBlockedOp = false;
+    for (const MachineBasicBlock &MBB : MF) {
+      for (const MachineInstr &FMI : MBB) {
+        if (FMI.isInlineAsm() || FMI.getOpcode() == IA64::PSEUDO_GETREG ||
+            FMI.getOpcode() == IA64::PSEUDO_SETREG ||
+            FMI.getOpcode() == IA64::PSEUDO_TAIL_CALL) {
+          FnHasBlockedOp = true;
+          break;
+        }
+      }
+      if (FnHasBlockedOp)
+        break;
+    }
+    if (!FnHasBlockedOp)
+      return nullptr;
+  }
 
   // Find the matching PSEUDO_LOOP_SETUP_{REG,IMM} in Preheader with no
   // intervening AR65 clobber or call.

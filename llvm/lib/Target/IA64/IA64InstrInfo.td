@@ -1921,6 +1921,7 @@ def IA64br_cond          : SDNode<"IA64ISD::BR_COND", SDT_IA64BrCond,
 def IA64br_cloop         : SDNode<"IA64ISD::BR_CLOOP", SDT_IA64BrCloop,
                                   [SDNPHasChain]>;
 def IA64shrp             : SDNode<"IA64ISD::SHRP", SDT_IA64Shrp>;
+def IA64mix4_r           : SDNode<"IA64ISD::MIX4_R", SDTIntBinOp>;
 def IA64fmin             : SDNode<"IA64ISD::FMIN", SDTFPBinOp>;
 def IA64fmax             : SDNode<"IA64ISD::FMAX", SDTFPBinOp>;
 def IA64famin            : SDNode<"IA64ISD::FAMIN", SDTFPBinOp>;
@@ -2394,6 +2395,8 @@ def : Pat<(sra GR:$val, uimm6_nz:$c),
           (EXTR GR:$val, uimm6_nz:$c, (sub64_xform uimm6_nz:$c))>;
 def : Pat<(IA64shrp GR:$r2, GR:$r3, uimm6_timm:$count6),
           (SHRP GR:$r2, GR:$r3, uimm6_timm:$count6)>;
+def : Pat<(IA64mix4_r GR:$r2, GR:$r3),
+          (MIX4_R GR:$r2, GR:$r3)>;
 
 // Sign/zero extension, population count, and bit-counting.
 def : Pat<(sext_inreg GR:$r3, i8),  (SXT1 GR:$r3)>;
