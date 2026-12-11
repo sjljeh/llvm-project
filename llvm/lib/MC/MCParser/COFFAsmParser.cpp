@@ -28,6 +28,14 @@ using namespace llvm;
 
 namespace {
 
+static bool isIA64ShortDataSection(StringRef SectionName) {
+  auto Matches = [&](StringRef Base) {
+    return SectionName == Base ||
+           (SectionName.starts_with(Base) && SectionName[Base.size()] == '$');
+  };
+  return Matches(".sdata") || Matches(".sbss") || Matches(".srdata");
+}
+
 static bool getMicrosoftSectionProperties(StringRef Section,
                                           unsigned &Characteristics,
                                           Align &Alignment) {
@@ -443,6 +451,10 @@ bool COFFAsmParser::parseDirectiveMicrosoftSection(StringRef Directive, SMLoc) {
     return TokError("unexpected token in section switching directive");
   Lex();
 
+  if (getContext().getTargetTriple().getArch() == Triple::ia64 &&
+      isIA64ShortDataSection(Directive))
+    Characteristics |= COFF::IMAGE_SCN_GPREL;
+
   MCSectionCOFF *Section =
       getContext().getCOFFSection(Directive, Characteristics);
   Section->ensureMinAlignment(Alignment);
@@ -575,11 +587,12 @@ bool COFFAsmParser::parseSectionArguments(StringRef Directive, SMLoc) {
   if (getLexer().isNot(AsmToken::EndOfStatement))
     return TokError("unexpected token in directive");
 
-  if (Flags & COFF::IMAGE_SCN_CNT_CODE) {
-    const Triple &T = getContext().getTargetTriple();
-    if (T.getArch() == Triple::arm || T.getArch() == Triple::thumb)
-      Flags |= COFF::IMAGE_SCN_MEM_16BIT;
-  }
+  const Triple &T = getContext().getTargetTriple();
+  if ((Flags & COFF::IMAGE_SCN_CNT_CODE) &&
+      (T.getArch() == Triple::arm || T.getArch() == Triple::thumb))
+    Flags |= COFF::IMAGE_SCN_MEM_16BIT;
+  if (T.getArch() == Triple::ia64 && isIA64ShortDataSection(SectionName))
+    Flags |= COFF::IMAGE_SCN_GPREL;
   parseSectionSwitch(SectionName, Flags, COMDATSymName, Type, UniqueID,
                      Alignment, OmitAlignment);
   return false;

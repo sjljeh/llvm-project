@@ -36,29 +36,20 @@ public:
     if (FixedValue == 0)
       return false;
 
-    // On Windows IA-64 PE/COFF, instruction relocations with non-zero addend
-    // carry the addend in an immediately following IMAGE_REL_IA64_ADDEND
-    // relocation record (VirtualAddress = Addend, SymbolTableIndex = 0).
-    // Data relocations (DIR32, DIR64, DIR32NB, SECREL32, GPREL32, SREL32)
-    // store their addend in-place in the section data.
+    // Per the Microsoft PE/COFF specification, IMAGE_REL_IA64_ADDEND is valid
+    // only immediately following a non-branch instruction relocation (VirtualAddress
+    // carries the 32-bit signed addend, SymbolTableIndex = 0). Branch relocations
+    // (PCREL21*, PCREL60*), span-dependent hints (SREL14, SREL22), and data
+    // relocations (DIR32, DIR64, DIR32NB, SECREL32, GPREL32, SREL32) must not
+    // emit IMAGE_REL_IA64_ADDEND.
     switch (Type) {
     case COFF::IMAGE_REL_IA64_IMM14:
     case COFF::IMAGE_REL_IA64_IMM22:
     case COFF::IMAGE_REL_IA64_IMM64:
-    case COFF::IMAGE_REL_IA64_PCREL21B:
-    case COFF::IMAGE_REL_IA64_PCREL21M:
-    case COFF::IMAGE_REL_IA64_PCREL21F:
     case COFF::IMAGE_REL_IA64_GPREL22:
     case COFF::IMAGE_REL_IA64_LTOFF22:
     case COFF::IMAGE_REL_IA64_SECREL22:
     case COFF::IMAGE_REL_IA64_SECREL64I:
-    case COFF::IMAGE_REL_IA64_SREL14:
-    case COFF::IMAGE_REL_IA64_SREL22:
-    case COFF::IMAGE_REL_IA64_PCREL60X:
-    case COFF::IMAGE_REL_IA64_PCREL60B:
-    case COFF::IMAGE_REL_IA64_PCREL60F:
-    case COFF::IMAGE_REL_IA64_PCREL60I:
-    case COFF::IMAGE_REL_IA64_PCREL60M:
     case COFF::IMAGE_REL_IA64_IMMGPREL64:
       return true;
     default:
@@ -76,6 +67,16 @@ public:
     }
 
     uint32_t Spec = Target.getSpecifier();
+
+    // Instruction fixups do not support cross-section symbol differences on
+    // Windows IA-64 COFF.
+    if (IsCrossSection && Fixup.getKind() >= FirstTargetFixupKind) {
+      Ctx.reportError(
+          Fixup.getLoc(),
+          "cross-section symbol subtraction unsupported on IA-64 COFF "
+          "instruction relocations");
+      return COFF::IMAGE_REL_IA64_ABSOLUTE;
+    }
 
     switch (Fixup.getKind()) {
     case FK_NONE:

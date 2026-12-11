@@ -1899,7 +1899,12 @@ static void applyRelIA64(COFFLinkerContext &ctx, const SectionChunk &sec,
                          uint8_t *off, const coff_relocation &rel,
                          OutputSection *os, uint64_t s, uint64_t p,
                          uint64_t imageBase) {
-  if (rel.Type == IMAGE_REL_IA64_ABSOLUTE || rel.Type == IMAGE_REL_IA64_ADDEND)
+  // ABSOLUTE, trailing ADDEND metadata, and declarative span-dependent hints
+  // (SREL14/SREL22/SREL32/UREL32, where the compiler has already encoded the
+  // section-relative difference in-place) require no byte modifications.
+  if (rel.Type == IMAGE_REL_IA64_ABSOLUTE || rel.Type == IMAGE_REL_IA64_ADDEND ||
+      rel.Type == IMAGE_REL_IA64_SREL14 || rel.Type == IMAGE_REL_IA64_SREL22 ||
+      rel.Type == IMAGE_REL_IA64_SREL32 || rel.Type == IMAGE_REL_IA64_UREL32)
     return;
 
   int64_t addend = getIA64TrailingAddend(sec, rel);
@@ -1929,30 +1934,6 @@ static void applyRelIA64(COFFLinkerContext &ctx, const SectionChunk &sec,
         return;
       }
       write32le(off, static_cast<uint32_t>(secRel));
-    }
-    return;
-  case IMAGE_REL_IA64_SREL32:
-    if (checkSecRel(&sec, os)) {
-      int64_t v = int64_t(s) - int64_t(os->getRVA()) +
-                  SignExtend64<32>(read32le(off)) + addend;
-      if (!isInt<32>(v)) {
-        error("overflow in IA-64 SREL32 relocation in section: " +
-              sec.getSectionName());
-        return;
-      }
-      write32le(off, static_cast<uint32_t>(v));
-    }
-    return;
-  case IMAGE_REL_IA64_UREL32:
-    if (checkSecRel(&sec, os)) {
-      uint64_t v = (s - os->getRVA()) + static_cast<uint64_t>(read32le(off)) +
-                   static_cast<uint64_t>(addend);
-      if (v > UINT32_MAX) {
-        error("overflow in IA-64 UREL32 relocation in section: " +
-              sec.getSectionName());
-        return;
-      }
-      write32le(off, static_cast<uint32_t>(v));
     }
     return;
   case IMAGE_REL_IA64_GPREL32: {
@@ -2140,30 +2121,16 @@ static void applyRelIA64(COFFLinkerContext &ctx, const SectionChunk &sec,
     patchIA64Imm64(slots[1], slots[2], delta);
     break;
   }
-  case IMAGE_REL_IA64_SECREL22:
-  case IMAGE_REL_IA64_SREL22: {
+  case IMAGE_REL_IA64_SECREL22: {
     if (!checkSecRel(&sec, os))
       return;
     int64_t v = static_cast<int64_t>(s) - static_cast<int64_t>(os->getRVA()) +
                 readIA64Imm22(slots[slot]) + addend;
     if (!isInt<22>(v)) {
-      error("IA-64 SECREL22/SREL22 relocation out of range in " +
-            toString(sec.file));
+      error("IA-64 SECREL22 relocation out of range in " + toString(sec.file));
       return;
     }
     slots[slot] = patchIA64Imm22(slots[slot], static_cast<uint64_t>(v));
-    break;
-  }
-  case IMAGE_REL_IA64_SREL14: {
-    if (!checkSecRel(&sec, os))
-      return;
-    int64_t v = static_cast<int64_t>(s) - static_cast<int64_t>(os->getRVA()) +
-                readIA64Imm14(slots[slot]) + addend;
-    if (!isInt<14>(v)) {
-      error("IA-64 SREL14 relocation out of range in " + toString(sec.file));
-      return;
-    }
-    slots[slot] = patchIA64Imm14(slots[slot], static_cast<uint64_t>(v));
     break;
   }
   case IMAGE_REL_IA64_SECREL64I: {

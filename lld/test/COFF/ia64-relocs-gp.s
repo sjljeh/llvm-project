@@ -40,11 +40,22 @@ dvar:
     addl r14 = @gprel(svar), gp
     addl r15 = @ltoff(dvar + 8), gp
     movl r16 = dvar ;;
+    chk.s.m r14, .Lrecovery ;;
     br.call.sptk.many b0 = .callee ;;
     mov b0 = r34
     mov ar.pfs = r35 ;;
     br.ret.sptk.many b0 ;;
     .endp .main
+
+    .section .text$zy, "xr"
+    .align 16
+    nop.m 0
+    nop.i 0
+    nop.b 0 ;;
+.Lrecovery:
+    nop.m 0
+    nop.i 0
+    br.ret.sptk.many b0 ;;
 
 // PE: Format: COFF-IA64
 // PE: Machine: IMAGE_FILE_MACHINE_IA64 (0x200)
