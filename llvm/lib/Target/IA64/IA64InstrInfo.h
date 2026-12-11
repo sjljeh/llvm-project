@@ -76,10 +76,13 @@ public:
   bool
   reverseBranchCondition(SmallVectorImpl<MachineOperand> &Cond) const override;
 
-  // EPIC predication hooks.
+  // EPIC predication and GP-preservation helpers.
   static bool isDualComplementCompare(const MachineInstr &MI);
   static bool instrClobbersPredReg(const MachineInstr &MI, MCRegister PReg,
                                    const TargetRegisterInfo *TRI);
+  static bool
+  callClobbersGP(const MachineInstr &MI, const IA64Subtarget &STI,
+                 DenseMap<const Function *, bool> *CalleeCache = nullptr);
 
   bool isPredicated(const MachineInstr &MI) const override;
   bool isPredicable(const MachineInstr &MI) const override;

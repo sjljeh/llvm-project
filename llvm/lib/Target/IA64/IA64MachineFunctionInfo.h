@@ -16,6 +16,9 @@
 #ifndef LLVM_LIB_TARGET_IA64_IA64MACHINEFUNCTIONINFO_H
 #define LLVM_LIB_TARGET_IA64_IA64MACHINEFUNCTIONINFO_H
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/Register.h"
 #include "llvm/MC/MCRegister.h"
@@ -25,7 +28,22 @@
 namespace llvm {
 
 class Function;
+class MachineBasicBlock;
 class TargetSubtargetInfo;
+
+/// Per-procedure-scope RSE save registers (one for the parent function and one
+/// independent compact layout for each outlined Windows EH funclet).
+struct IA64ScopeRSEInfo {
+  MCRegister SavePfsReg;
+  MCRegister SaveRpReg;
+  MCRegister SaveGpReg;
+  MCRegister SaveSpReg;
+  MCRegister SaveUnatReg;
+  MCRegister SavePriUnatReg;
+  MCRegister SavePrReg;
+  MCRegister ScratchBRReg;
+  bool UsesAlloc = false;
+};
 
 class IA64MachineFunctionInfo : public MachineFunctionInfo {
   /// Number of incoming parameter registers in0..in{NumIns-1} (R32..R39).
@@ -90,6 +108,13 @@ class IA64MachineFunctionInfo : public MachineFunctionInfo {
   /// True if varargs homing emits body st8.spill stores that modify ar.unat.
   bool HasVarArgsSpill = false;
 
+  /// Per-funclet compacted RSE save register assignments keyed by funclet
+  /// entry MBB, plus MBB -> scope entry mapping for O(1) lookup in
+  /// IA64ExpandPseudo and IA64AsmPrinter.
+  DenseMap<const MachineBasicBlock *, IA64ScopeRSEInfo> FuncletRSEInfo;
+  DenseMap<const MachineBasicBlock *, const MachineBasicBlock *>
+      BlockToScopeEntry;
+
   /// True if both prologue GR CSR st8.spill and body varargs st8.spill require
   /// saving/restoring primary ar.unat (@priunat).
   bool NeedsPriUnatSave = false;
@@ -115,7 +140,21 @@ public:
   clone(BumpPtrAllocator &Allocator, MachineFunction &DestMF,
         const DenseMap<MachineBasicBlock *, MachineBasicBlock *> &Src2DstMBB)
       const override {
-    return DestMF.cloneInfo<IA64MachineFunctionInfo>(*this);
+    auto *Cloned = DestMF.cloneInfo<IA64MachineFunctionInfo>(*this);
+    Cloned->FuncletRSEInfo.clear();
+    for (const auto &[MBB, Info] : FuncletRSEInfo) {
+      if (auto It = Src2DstMBB.find(const_cast<MachineBasicBlock *>(MBB));
+          It != Src2DstMBB.end())
+        Cloned->FuncletRSEInfo[It->second] = Info;
+    }
+    Cloned->BlockToScopeEntry.clear();
+    for (const auto &[MBB, Entry] : BlockToScopeEntry) {
+      auto BIt = Src2DstMBB.find(const_cast<MachineBasicBlock *>(MBB));
+      auto EIt = Src2DstMBB.find(const_cast<MachineBasicBlock *>(Entry));
+      if (BIt != Src2DstMBB.end() && EIt != Src2DstMBB.end())
+        Cloned->BlockToScopeEntry[BIt->second] = EIt->second;
+    }
+    return Cloned;
   }
 
   unsigned getNumIns() const { return NumIns; }
@@ -177,6 +216,55 @@ public:
 
   bool getHasVarArgsSpill() const { return HasVarArgsSpill; }
   void setHasVarArgsSpill(bool V) { HasVarArgsSpill = V; }
+
+  void setFuncletRSEInfo(const MachineBasicBlock *FuncletEntry,
+                         const IA64ScopeRSEInfo &Info) {
+    FuncletRSEInfo[FuncletEntry] = Info;
+  }
+  void mapBlockToScopeEntry(const MachineBasicBlock *MBB,
+                            const MachineBasicBlock *ScopeEntry) {
+    BlockToScopeEntry[MBB] = ScopeEntry;
+  }
+
+  IA64ScopeRSEInfo
+  getScopeRSEInfo(const MachineBasicBlock *ScopeEntry) const {
+    if (ScopeEntry) {
+      if (auto It = FuncletRSEInfo.find(ScopeEntry);
+          It != FuncletRSEInfo.end())
+        return It->second;
+    }
+    IA64ScopeRSEInfo Parent;
+    Parent.SavePfsReg = SavePfsReg;
+    Parent.SaveRpReg = SaveRpReg;
+    Parent.SaveGpReg = SaveGpReg;
+    Parent.SaveSpReg = SaveSpReg;
+    Parent.SaveUnatReg = SaveUnatReg;
+    Parent.SavePriUnatReg = SavePriUnatReg;
+    Parent.SavePrReg = SavePrReg;
+    Parent.ScratchBRReg = ScratchBRReg;
+    Parent.UsesAlloc = UsesAlloc;
+    return Parent;
+  }
+
+  MCRegister getSaveGpRegForMBB(const MachineBasicBlock &MBB) const {
+    if (FuncletRSEInfo.empty())
+      return SaveGpReg;
+    if (auto BIt = BlockToScopeEntry.find(&MBB); BIt != BlockToScopeEntry.end())
+      if (auto FIt = FuncletRSEInfo.find(BIt->second);
+          FIt != FuncletRSEInfo.end())
+        return FIt->second.SaveGpReg;
+    return SaveGpReg;
+  }
+
+  MCRegister getScratchBRRegForMBB(const MachineBasicBlock &MBB) const {
+    if (FuncletRSEInfo.empty())
+      return ScratchBRReg;
+    if (auto BIt = BlockToScopeEntry.find(&MBB); BIt != BlockToScopeEntry.end())
+      if (auto FIt = FuncletRSEInfo.find(BIt->second);
+          FIt != FuncletRSEInfo.end())
+        return FIt->second.ScratchBRReg;
+    return ScratchBRReg;
+  }
 
   bool getNeedsPriUnatSave() const { return NeedsPriUnatSave; }
   void setNeedsPriUnatSave(bool V) { NeedsPriUnatSave = V; }

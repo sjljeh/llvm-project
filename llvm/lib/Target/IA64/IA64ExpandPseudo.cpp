@@ -126,7 +126,7 @@ static void emitGPRestoreIfNeeded(MachineBasicBlock &MBB,
                                   const TargetInstrInfo &TII,
                                   const IA64MachineFunctionInfo *IA64MFI,
                                   uint32_t MIFlags) {
-  MCRegister SaveGp = IA64MFI->getSaveGpReg();
+  MCRegister SaveGp = IA64MFI->getSaveGpRegForMBB(MBB);
   if (!SaveGp)
     return;
   BuildMI(MBB, MBBI, DL, TII.get(IA64::ADDS), IA64::R1)
@@ -669,8 +669,8 @@ static void expandIntDivRem64(MachineBasicBlock &MBB, MachineInstr &MI,
 }
 
 /// Expand PSEUDO_COPY_BR (BR -> BR copy) through a dead volatile static GR,
-/// falling back to a 16-byte downward stack save/restore when all volatile
-/// static GRs are live or reserved.
+/// falling back to the dedicated compacted RSE stacked local (ScratchBRReg
+/// from reserved r112) when all volatile static GRs are live or reserved.
 static void expandCopyBR(MachineBasicBlock &MBB, MachineInstr &MI,
                          const TargetInstrInfo &TII,
                          const TargetRegisterInfo *TRI) {
@@ -727,8 +727,9 @@ static void expandCopyBR(MachineBasicBlock &MBB, MachineInstr &MI,
   // IA64::R112 by IA64RSEFrameFinalizer. This never adjusts sp (r12) inside
   // the function body, preserving SCRA fixed-frame unwind invariants.
   if (!DeadTmp)
-    DeadTmp =
-        MBB.getParent()->getInfo<IA64MachineFunctionInfo>()->getScratchBRReg();
+    DeadTmp = MBB.getParent()
+                  ->getInfo<IA64MachineFunctionInfo>()
+                  ->getScratchBRRegForMBB(MBB);
   assert(DeadTmp.isValid() &&
          "Expected dead volatile GR or reserved RSE scratch GR for "
          "PSEUDO_COPY_BR");
@@ -751,6 +752,7 @@ static bool runIA64ExpandPseudo(MachineFunction &MF) {
   IA64MachineFunctionInfo *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>();
 
   bool Changed = false;
+  DenseMap<const Function *, bool> GpClobberCache;
 
   for (MachineBasicBlock &MBB : MF) {
     for (auto I = MBB.begin(), E = MBB.end(); I != E;) {
@@ -849,7 +851,8 @@ static bool runIA64ExpandPseudo(MachineFunction &MF) {
                           .addReg(IA64::R12, RegState::Implicit)
                           .setMIFlags(MIFlags);
         copyCallImplicitOperands(MI, CallMI);
-        emitGPRestoreIfNeeded(MBB, MI, DL, TII, IA64MFI, MIFlags);
+        if (IA64InstrInfo::callClobbersGP(MI, STI, &GpClobberCache))
+          emitGPRestoreIfNeeded(MBB, MI, DL, TII, IA64MFI, MIFlags);
         MI.eraseFromParent();
         Changed = true;
         break;
