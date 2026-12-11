@@ -2480,6 +2480,19 @@ FunctionDecl *Sema::CreateBuiltin(IdentifierInfo *II, QualType Type,
 NamedDecl *Sema::LazilyCreateBuiltin(IdentifierInfo *II, unsigned ID,
                                      Scope *S, bool ForRedeclaration,
                                      SourceLocation Loc) {
+  // For target-specific non-library builtins marked IgnoreSignature (e.g. MS
+  // intrinsics whose headers use target-specific pointer or aggregate types
+  // such as struct _TEB *, void *, or __m64), defer to the explicit C-linkage
+  // header declaration instead of synthesizing a conflicting implicit builtin
+  // declaration. ActOnFunctionDeclarator still attaches BuiltinAttr via
+  // allowTypeMismatch when the declaration has C language linkage.
+  if (ForRedeclaration && Context.BuiltinInfo.isTSBuiltin(ID) &&
+      !Context.BuiltinInfo.isPredefinedLibFunction(ID) &&
+      !Context.BuiltinInfo.hasCustomTypechecking(ID) &&
+      Context.BuiltinInfo.allowTypeMismatch(ID) &&
+      (!getLangOpts().CPlusPlus || CurContext->isExternCContext()))
+    return nullptr;
+
   LookupNecessaryTypesForBuiltin(S, ID);
 
   ASTContext::GetBuiltinTypeError Error;

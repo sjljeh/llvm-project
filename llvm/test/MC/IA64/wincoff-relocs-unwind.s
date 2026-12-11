@@ -1,9 +1,11 @@
 // RUN: llvm-mc -triple=ia64-pc-windows-msvc -filetype=obj %s -o %t.obj
-// RUN: llvm-readobj --file-headers --relocations --unwind %t.obj | FileCheck %s --check-prefix=COFF
+// RUN: llvm-readobj --file-headers --sections --symbols --relocations --unwind %t.obj | FileCheck %s --check-prefix=COFF
 // RUN: llvm-objdump -d %t.obj | FileCheck %s --check-prefix=DISASM
 
-// Test Windows IA-64 COFF relocations, trailing IMAGE_REL_IA64_ADDEND,
-// Plabel COMDAT emission, and SCRA v3 .pdata/.xdata unwind tables.
+// Test Windows IA-64 COFF relocations, trailing IMAGE_REL_IA64_ADDEND on
+// non-branch relocations, COFF LABEL materialization for cross-section branch
+// targets (no ADDEND on PCREL21*), IMAGE_SCN_GPREL preservation on short data
+// sections, Plabel COMDAT emission, and SCRA v3 .pdata/.xdata unwind tables.
     .global ext_sym
     .global ext_sdata
     .global ext_fn
@@ -31,6 +33,8 @@
     addl r14 = @gprel(ext_sdata + 16), gp
     addl r15 = @ltoff(ext_sym + 8), gp
     movl r16 = @gprel(ext_sym) ;;
+    chk.s.m r14, .Lcold_target
+    br.cond.dpnt.many .Lcold_target ;;
     br.call.sptk.many b0 = ext_fn
     brl.call.sptk.many b0 = ext_fn ;;
     mov b0 = r34
@@ -42,6 +46,36 @@
     data4 0xCAFEBABE
     .endp .win_fn
 
+    .section .text$zy, "xr"
+    .align 16
+    nop.m 0
+    nop.i 0
+    nop.b 0 ;;
+.Lcold_target:
+    nop.m 0
+    nop.i 0
+    br.ret.sptk.many b0 ;;
+
+    .section .sdata, "dw"
+    .align 8
+sdata_item:
+    data8 1
+
+    .section .sbss, "bw"
+    .align 8
+sbss_item:
+    .space 8
+
+    .section .srdata, "dr"
+    .align 8
+srdata_item:
+    data8 2
+
+    .section .sdata$sub, "dw"
+    .align 8
+sdata_sub_item:
+    data8 3
+
     .section .data, "aw", "progbits"
     data4 @imagerel(ext_sym)
     data4 @secrel(ext_sym)
@@ -49,13 +83,23 @@
 
 // COFF: Format: COFF-IA64
 // COFF: Machine: IMAGE_FILE_MACHINE_IA64 (0x200)
+// COFF: Name: .sdata
+// COFF: IMAGE_SCN_GPREL (0x8000)
+// COFF: Name: .sbss
+// COFF: IMAGE_SCN_GPREL (0x8000)
+// COFF: Name: .srdata
+// COFF: IMAGE_SCN_GPREL (0x8000)
+// COFF: Name: .sdata$sub
+// COFF: IMAGE_SCN_GPREL (0x8000)
 // COFF: IMAGE_REL_IA64_GPREL22 ext_sdata
-// COFF: 0x10 IMAGE_REL_IA64_ADDEND
-// COFF: IMAGE_REL_IA64_LTOFF22 ext_sym
-// COFF: 0x8 IMAGE_REL_IA64_ADDEND
-// COFF: IMAGE_REL_IA64_IMMGPREL64 ext_sym
-// COFF: IMAGE_REL_IA64_PCREL21B ext_fn
-// COFF: IMAGE_REL_IA64_PCREL60B ext_fn
+// COFF-NEXT: 0x10 IMAGE_REL_IA64_ADDEND
+// COFF-NEXT: IMAGE_REL_IA64_LTOFF22 ext_sym
+// COFF-NEXT: 0x8 IMAGE_REL_IA64_ADDEND
+// COFF-NEXT: IMAGE_REL_IA64_IMMGPREL64 ext_sym
+// COFF-NEXT: IMAGE_REL_IA64_PCREL21M .Lcold_target
+// COFF-NEXT: IMAGE_REL_IA64_PCREL21B .Lcold_target
+// COFF-NEXT: IMAGE_REL_IA64_PCREL21B ext_fn
+// COFF-NEXT: IMAGE_REL_IA64_PCREL60B ext_fn
 // COFF: Section ({{.*}}) .data {
 // COFF: IMAGE_REL_IA64_DIR32NB ext_sym
 // COFF: IMAGE_REL_IA64_SECREL32 ext_sym
@@ -69,6 +113,10 @@
 // COFF: P6: gr_mem(grmask=[r4])
 // COFF: ExceptionHandler: ext_handler+0x0
 // COFF: ExceptionHandlerData: 0xCAFEBABE
+// COFF: Name: .Lcold_target
+// COFF-NEXT: Value: 16
+// COFF-NEXT: Section: .text$zy
+// COFF: StorageClass: Label (0x6)
 
 // DISASM: <.win_fn>:
 // DISASM: movl r16 = 0x0 ;;

@@ -63,8 +63,9 @@ let Attributes = [NoThrow, IgnoreSignature] in {
   def NtCurrentTeb : IA64MSBuiltin<"void *()">;
   def _rdteb : IA64MSBuiltin<"void *()">;
   def _rdtebex : IA64MSBuiltin<"void *()">;
-  // VS 2010 <intrin.h> declares void __fc(__int64) and void __fci(__int64),
-  // while code may also pass pointers; IgnoreSignature permits both forms cleanly.
+  // MSVC <intrin.h> declares void __fc(__int64) and void __fci(void *), while
+  // standalone code may pass either pointers or integers; IgnoreSignature
+  // permits both forms cleanly.
   def __fc : IA64MSBuiltin<"void(long long int)">;
   def __fci : IA64MSBuiltin<"void(long long int)">;
   // VS 2010 <intrin.h> declares void __lfetch*(int, volatile void const *).

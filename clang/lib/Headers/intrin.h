@@ -510,6 +510,66 @@ void __cdecl __prefetch2(const void *, unsigned char);
 
 #endif
 
+/*----------------------------------------------------------------------------*\
+|* MS IA-64 specific
+\*----------------------------------------------------------------------------*/
+#if defined(__ia64__)
+unsigned short __cdecl _byteswap_ushort(unsigned short _Val);
+unsigned long __cdecl _byteswap_ulong(unsigned long _Val);
+unsigned __int64 __cdecl _byteswap_uint64(unsigned __int64 _Val);
+
+__int64 __mulh(__int64 _Multiplier, __int64 _Multiplicand);
+unsigned __int64 __umulh(unsigned __int64 _Multiplier,
+                         unsigned __int64 _Multiplicand);
+__int64 __MULH(__int64 _Multiplier, __int64 _Multiplicand);
+unsigned __int64 __UMULH(unsigned __int64 _Multiplier,
+                         unsigned __int64 _Multiplicand);
+
+unsigned __int64 __getReg(int _Reg);
+void __setReg(int _Reg, unsigned __int64 _Value);
+void __mf(void);
+void __mfa(void);
+void __synci(void);
+void __isrlz(void);
+void __dsrlz(void);
+void __invalat(void);
+void __fwb(void);
+void __flushrs(void);
+void __yield(void);
+void __break(int _Imm);
+void __rsm(int _Mask);
+void __ssm(int _Mask);
+void __rum(int _Mask);
+void __sum(int _Mask);
+
+void *_rdteb(void);
+void *_rdtebex(void);
+void __fc(__int64 _Addr);
+void __fci(void *_Addr);
+void __lfetch(int _Level, void const volatile *_Addr);
+void __lfetchfault(int _Level, void const volatile *_Addr);
+void __lfetch_excl(int _Level, void const volatile *_Addr);
+void __lfetchfault_excl(int _Level, void const volatile *_Addr);
+void _ReleaseSpinLock(unsigned __int64 *_Lock);
+
+__int64 __thash(__int64 _Addr);
+__int64 __ttag(__int64 _Addr);
+__int64 __tpa(__int64 _Addr);
+__int64 __tak(__int64 _Addr);
+void __ptce(__int64 _Addr);
+void __ptcl(__int64 _Addr, __int64 _Size);
+void __ptcg(__int64 _Addr, __int64 _Size);
+void __ptcga(__int64 _Addr, __int64 _Size);
+void __ptri(__int64 _Addr, __int64 _Size);
+void __ptrd(__int64 _Addr, __int64 _Size);
+void __itcd(__int64 _Addr);
+void __itci(__int64 _Addr);
+void __itrd(__int64 _Slot, __int64 _Addr);
+void __itri(__int64 _Slot, __int64 _Addr);
+void __loadrs(void);
+void __copy_br(void);
+#endif
+
 #if defined(__arm64ec__)
 static __inline__ void __DEFAULT_FN_ATTRS
 _Arm64XGenerateThunk(unsigned int __kind) {
