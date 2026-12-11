@@ -250,6 +250,7 @@ struct PendingInst {
   bool IsFrameDestroy = false;
   uint8_t QualPred = 0;
   uint64_t QualPredMutex = 0;
+  unsigned OrigIdx = 0;
 };
 
 struct BundleMatch {
@@ -911,9 +912,20 @@ bool canSwapInGroup(const PendingInst &X, const PendingInst &Y,
 
 void fixKillFlagsAfterSwap(MachineInstr &EarlierNew, MachineInstr &LaterNew,
                            const TargetRegisterInfo *TRI) {
+  auto definesOverlappingReg = [&](const MachineInstr &MI, MCRegister Reg) {
+    for (const MachineOperand &MO : MI.operands()) {
+      if (MO.isReg() && MO.isDef() && MO.getReg().isPhysical() &&
+          !isConstantHardwiredReg(MO.getReg().asMCReg()) &&
+          TRI->regsOverlap(MO.getReg().asMCReg(), Reg))
+        return true;
+    }
+    return false;
+  };
+
   // EarlierNew was formerly after LaterNew; if EarlierNew killed a register
   // that LaterNew also reads, transfer/clear the kill flag so MachineVerifier
-  // stays consistent. Skip <undef> operands so we never attach kill to undef.
+  // stays consistent. Never transfer kill onto LaterNew if EarlierNew also
+  // defines an overlapping register.
   for (MachineOperand &MOE : EarlierNew.operands()) {
     if (!MOE.isReg() || !MOE.isUse() || MOE.isUndef() || !MOE.isKill() ||
         !MOE.getReg().isPhysical())
@@ -926,11 +938,23 @@ void fixKillFlagsAfterSwap(MachineInstr &EarlierNew, MachineInstr &LaterNew,
       MCRegister RL = MOL.getReg().asMCReg();
       if (TRI->regsOverlap(RE, RL)) {
         MOE.setIsKill(false);
-        if (RE == RL)
+        if (RE == RL && !definesOverlappingReg(EarlierNew, RL))
           MOL.setIsKill(true);
         break;
       }
     }
+  }
+
+  // If EarlierNew defines a physical register that LaterNew kills (e.g. after a
+  // multi-step swap involving mutually exclusive predicates), clear LaterNew's
+  // kill flag so it never kills EarlierNew's newly preceding definition.
+  for (MachineOperand &MOL : LaterNew.operands()) {
+    if (!MOL.isReg() || !MOL.isUse() || MOL.isUndef() || !MOL.isKill() ||
+        !MOL.getReg().isPhysical())
+      continue;
+    MCRegister RL = MOL.getReg().asMCReg();
+    if (!isConstantHardwiredReg(RL) && definesOverlappingReg(EarlierNew, RL))
+      MOL.setIsKill(false);
   }
 }
 
@@ -3913,6 +3937,84 @@ bool packRunCrossGroupDP(MachineBasicBlock &MBB,
   return true;
 }
 
+/// Finalize an IA-64 128-bit bundle and attach its 5-bit template operand.
+///
+/// LLVM's generic `finalizeBundle()` is not predicate-aware: when a bundle
+/// contains a predicated def of `$rX` alongside a mutually-exclusive predicated
+/// `killed $rX` use (or a mid-bundle stop), `finalizeBundle()` marks `$rX` as
+/// an internal read and attaches `implicit-def dead $rX` to the `BUNDLE`
+/// header, breaking downstream `MachineVerifier` liveness if `$rX` is used
+/// later. Strip `isKill()` on any register use overlapping another instruction's
+/// def in the same bundle before calling `finalizeBundle()`, and ensure the
+/// `BUNDLE` header never marks an overlapping live def as `dead`.
+MachineBasicBlock::instr_iterator
+finalizeIA64Bundle(MachineFunction &MF, MachineBasicBlock &MBB,
+                   MachineBasicBlock::instr_iterator BundleFirst,
+                   MachineBasicBlock::instr_iterator BundleLast,
+                   uint8_t Template, const TargetRegisterInfo *TRI) {
+  for (auto UseIt = BundleFirst; UseIt != BundleLast; ++UseIt) {
+    if (UseIt->isDebugInstr())
+      continue;
+    for (MachineOperand &UseMO : UseIt->all_uses()) {
+      if (!UseMO.isKill() || !UseMO.getReg().isPhysical())
+        continue;
+      MCRegister UseReg = UseMO.getReg().asMCReg();
+      if (isConstantHardwiredReg(UseReg))
+        continue;
+      bool DefinedBySibling = false;
+      for (auto DefIt = BundleFirst; DefIt != BundleLast; ++DefIt) {
+        if (DefIt == UseIt || DefIt->isDebugInstr())
+          continue;
+        for (const MachineOperand &DefMO : DefIt->all_defs()) {
+          if (DefMO.getReg().isPhysical() &&
+              TRI->regsOverlap(DefMO.getReg().asMCReg(), UseReg)) {
+            DefinedBySibling = true;
+            break;
+          }
+        }
+        if (DefinedBySibling)
+          break;
+      }
+      if (DefinedBySibling)
+        UseMO.setIsKill(false);
+    }
+  }
+
+  finalizeBundle(MBB, BundleFirst, BundleLast);
+
+  MachineBasicBlock::instr_iterator HeaderIt = std::prev(BundleFirst);
+  assert(HeaderIt->isBundle() && "Expected TargetOpcode::BUNDLE header");
+  for (MachineOperand &HdrMO : HeaderIt->all_defs()) {
+    if (!HdrMO.isDead() || !HdrMO.getReg().isPhysical())
+      continue;
+    MCRegister HdrReg = HdrMO.getReg().asMCReg();
+    if (isConstantHardwiredReg(HdrReg))
+      continue;
+    for (auto InnerIt = BundleFirst; InnerIt != BundleLast; ++InnerIt) {
+      if (InnerIt->isDebugInstr())
+        continue;
+      bool HasLiveInnerDef = false;
+      for (const MachineOperand &InnerMO : InnerIt->all_defs()) {
+        if (!InnerMO.isDead() && InnerMO.getReg().isPhysical() &&
+            TRI->regsOverlap(InnerMO.getReg().asMCReg(), HdrReg)) {
+          HasLiveInnerDef = true;
+          break;
+        }
+      }
+      if (HasLiveInnerDef) {
+        HdrMO.setIsDead(false);
+        break;
+      }
+    }
+  }
+
+  HeaderIt->addOperand(MF, MachineOperand::CreateImm(Template));
+  assert(HeaderIt->getOperand(0).isImm() &&
+         HeaderIt->getOperand(0).getImm() == Template &&
+         "5-bit template must reside at Operand 0 of TargetOpcode::BUNDLE");
+  return HeaderIt;
+}
+
 void emitPackedRun(MachineFunction &MF, MachineBasicBlock &MBB,
                    const IA64InstrInfo *TII, const TargetRegisterInfo *TRI,
                    const DispersalLimits &Limits,
@@ -4039,14 +4141,8 @@ void emitPackedRun(MachineFunction &MF, MachineBasicBlock &MBB,
     MachineBasicBlock::instr_iterator BundleLast =
         std::next(FinalSlots[NumSlots - 1]->getIterator());
 
-    finalizeBundle(MBB, BundleFirst, BundleLast);
-
-    MachineBasicBlock::instr_iterator HeaderIt = std::prev(BundleFirst);
-    assert(HeaderIt->isBundle() && "Expected TargetOpcode::BUNDLE header");
-    HeaderIt->addOperand(MF, MachineOperand::CreateImm(M.Template));
-    assert(HeaderIt->getOperand(0).isImm() &&
-           HeaderIt->getOperand(0).getImm() == M.Template &&
-           "5-bit template must reside at Operand 0 of TargetOpcode::BUNDLE");
+    MachineBasicBlock::instr_iterator HeaderIt = finalizeIA64Bundle(
+        MF, MBB, BundleFirst, BundleLast, M.Template, TRI);
 
     EmittedBundles.push_back({HeaderIt, Pos, Pos + M.Count});
 
@@ -4058,74 +4154,243 @@ void emitPackedRun(MachineFunction &MF, MachineBasicBlock &MBB,
   }
 
   // Re-place interior transparent meta/debug instructions cleanly OUTSIDE the
-  // finalized bundles in exact program order:
-  //   - IMPLICIT_DEF before the earliest bundle reading its def (or its anchor
-  //     bundle), never crossing an earlier def of the same register.
-  //   - DBG_VALUE* / DBG_LABEL / KILL / CFI_INSTRUCTION immediately after the
-  //     bundle covering AnchorIdx (preserving relative order).
+  // finalized bundles while preserving exact liveness invariants:
+  //   - Dead `IMPLICIT_DEF` has no live definition and must never sink past a
+  //     reordered bundle defining its register; drop it cleanly.
+  //   - Live `IMPLICIT_DEF` goes before the earliest bundle containing a
+  //     post-AnchorIdx instruction reading or modifying its register (or stays
+  //     at RunEnd if its consumer lies after this run), clearing any kill/dead
+  //     marker in that bundle if it does not live-define the register.
+  //   - Pure-use `KILL` never sinks past a post-AnchorIdx def or jumps ahead
+  //     of a pre-AnchorIdx def/read of any of its registers.
+  //   - `DBG_VALUE*` / `DBG_LABEL` / `CFI_INSTRUCTION` follow the latest bundle
+  //     containing a pre-AnchorIdx instruction (`OrigIdx < AnchorIdx`).
+  const unsigned NumBundles = static_cast<unsigned>(EmittedBundles.size());
+  unsigned FirstTermB = NumBundles;
+  for (unsigned B = 0; B < NumBundles; ++B) {
+    if (EmittedBundles[B].HeaderIt->isTerminator()) {
+      FirstTermB = B;
+      break;
+    }
+  }
+  auto findLastBundleBeforeAnchor = [&](unsigned AnchorIdx) -> int {
+    int LastB = -1;
+    for (unsigned B = 0; B < NumBundles; ++B) {
+      for (unsigned P = EmittedBundles[B].StartPos;
+           P < EmittedBundles[B].EndPos; ++P) {
+        if (Pending[P].OrigIdx < AnchorIdx)
+          LastB = std::max(LastB, static_cast<int>(B));
+      }
+    }
+    return LastB;
+  };
+
   for (const PendingMeta &PM : PendingMetas) {
-    if (PM.AnchorIdx >= N)
+    if (PM.AnchorIdx >= N &&
+        (FirstTermB >= NumBundles || PM.MI->isDebugInstr() ||
+         PM.MI->isCFIInstruction()))
       continue;
 
     MachineBasicBlock::instr_iterator InsertPt = RunEnd;
     if (PM.MI->isImplicitDef()) {
-      // IMPLICIT_DEF precedes Pending[AnchorIdx]: find the bundle containing
-      // AnchorIdx (`StartPos <= AnchorIdx < EndPos`).
-      unsigned BIdx = 0;
-      while (BIdx + 1 < EmittedBundles.size() &&
-             PM.AnchorIdx >= EmittedBundles[BIdx].EndPos)
-        ++BIdx;
-      unsigned TargetB = BIdx;
+      bool AllDefsDead = true;
+      for (const MachineOperand &MO : PM.MI->operands()) {
+        if (MO.isReg() && MO.isDef() && !MO.isDead()) {
+          AllDefsDead = false;
+          break;
+        }
+      }
+      if (AllDefsDead) {
+        PM.MI->eraseFromParent();
+        continue;
+      }
+
       Register DefReg;
       if (PM.MI->getNumOperands() >= 1 && PM.MI->getOperand(0).isReg() &&
           PM.MI->getOperand(0).getReg().isPhysical())
         DefReg = PM.MI->getOperand(0).getReg();
-      if (DefReg) {
-        // Walk back to the earliest bundle in this run reading DefReg without
-        // passing any earlier bundle that defines DefReg.
-        for (unsigned K = BIdx; K > 0; --K) {
-          const MachineInstr &PrevHdr = *EmittedBundles[K - 1].HeaderIt;
-          if (PrevHdr.modifiesRegister(DefReg, TRI))
+
+      // Locate the earliest bundle containing a post-AnchorIdx instruction
+      // that reads or modifies DefReg (falling back to the earliest
+      // post-AnchorIdx bundle only when DefReg is not a physical register).
+      // If no post-AnchorIdx instruction in this run touches DefReg, keep the
+      // IMPLICIT_DEF at RunEnd so earlier bundles cannot kill or clobber it.
+      unsigned TargetB = NumBundles;
+      for (unsigned B = 0; B < NumBundles && TargetB == NumBundles; ++B) {
+        for (unsigned P = EmittedBundles[B].StartPos;
+             P < EmittedBundles[B].EndPos; ++P) {
+          if (Pending[P].OrigIdx < PM.AnchorIdx)
+            continue;
+          if (!DefReg || Pending[P].MI->readsRegister(DefReg, TRI) ||
+              Pending[P].MI->modifiesRegister(DefReg, TRI)) {
+            TargetB = B;
             break;
-          if (PrevHdr.readsRegister(DefReg, TRI))
-            TargetB = K - 1;
+          }
+        }
+      }
+      if (TargetB >= NumBundles) {
+        if (FirstTermB < NumBundles)
+          TargetB = FirstTermB;
+        else
+          continue;
+      } else if (TargetB > FirstTermB) {
+        TargetB = FirstTermB;
+      }
+
+      if (DefReg) {
+        // If TargetB kills or dead-defs DefReg from a pre-AnchorIdx slot
+        // packed into the same bundle without live-defining DefReg, clear
+        // those kill/dead flags so the IMPLICIT_DEF value remains live.
+        MachineBasicBlock::instr_iterator HdrIt =
+            EmittedBundles[TargetB].HeaderIt;
+        bool TargetBHasLiveDef = false;
+        for (const MachineOperand &MO : HdrIt->all_defs()) {
+          if (!MO.isDead() && MO.getReg().isPhysical() &&
+              TRI->regsOverlap(MO.getReg().asMCReg(), DefReg.asMCReg())) {
+            TargetBHasLiveDef = true;
+            break;
+          }
+        }
+        if (!TargetBHasLiveDef) {
+          for (auto SIt = HdrIt, SEnd = MBB.instr_end();
+               SIt != SEnd && (SIt == HdrIt || SIt->isInsideBundle()); ++SIt) {
+            for (MachineOperand &MO : SIt->all_uses()) {
+              if (MO.isKill() && MO.getReg().isPhysical() &&
+                  TRI->regsOverlap(MO.getReg().asMCReg(), DefReg.asMCReg()))
+                MO.setIsKill(false);
+            }
+            for (MachineOperand &MO : SIt->all_defs()) {
+              if (MO.isDead() && MO.getReg().isPhysical() &&
+                  TRI->regsOverlap(MO.getReg().asMCReg(), DefReg.asMCReg()))
+                MO.setIsDead(false);
+            }
+          }
         }
       }
       InsertPt = EmittedBundles[TargetB].HeaderIt;
-    } else {
-      // DBG_VALUE* / DBG_LABEL / KILL / CFI_INSTRUCTION follow Pending[AnchorIdx - 1]:
-      // find the bundle containing AnchorIdx - 1 (`AnchorIdx <= EndPos`).
-      unsigned BIdx = 0;
-      while (BIdx + 1 < EmittedBundles.size() &&
-             PM.AnchorIdx > EmittedBundles[BIdx].EndPos)
-        ++BIdx;
-      // If intra-group reordering moved an earlier reader of a killed register
-      // into a later bundle, advance KILL past the last reading bundle (before
-      // any redefinition) so MachineVerifier never sees a use after KILL.
-      if (PM.MI->isKill()) {
-        SmallVector<Register, 4> KilledRegs;
-        for (const MachineOperand &MO : PM.MI->operands()) {
-          if (MO.isReg() && MO.getReg().isPhysical())
-            KilledRegs.push_back(MO.getReg());
-        }
-        unsigned TargetB = BIdx;
-        for (Register KReg : KilledRegs) {
-          for (unsigned K = BIdx + 1; K < EmittedBundles.size(); ++K) {
-            const MachineInstr &NextHdr = *EmittedBundles[K].HeaderIt;
-            if (NextHdr.readsRegister(KReg, TRI))
-              TargetB = std::max(TargetB, K);
-            if (NextHdr.modifiesRegister(KReg, TRI))
-              break;
+    } else if (PM.MI->isKill()) {
+      SmallVector<Register, 4> DefRegs;
+      SmallVector<Register, 4> KilledRegs;
+      for (const MachineOperand &MO : PM.MI->operands()) {
+        if (!MO.isReg() || !MO.getReg().isPhysical())
+          continue;
+        if (MO.isDef())
+          DefRegs.push_back(MO.getReg());
+        else
+          KilledRegs.push_back(MO.getReg());
+      }
+
+      if (DefRegs.empty() && !KilledRegs.empty()) {
+        unsigned FirstDefAfterB = NumBundles;
+        int LastTouchBeforeB = -1;
+        for (unsigned B = 0; B < NumBundles; ++B) {
+          for (unsigned P = EmittedBundles[B].StartPos;
+               P < EmittedBundles[B].EndPos; ++P) {
+            const MachineInstr &SlotMI = *Pending[P].MI;
+            for (Register KReg : KilledRegs) {
+              if (Pending[P].OrigIdx >= PM.AnchorIdx) {
+                if (FirstDefAfterB == NumBundles &&
+                    SlotMI.modifiesRegister(KReg, TRI))
+                  FirstDefAfterB = B;
+              } else {
+                if (SlotMI.readsRegister(KReg, TRI) ||
+                    SlotMI.modifiesRegister(KReg, TRI))
+                  LastTouchBeforeB =
+                      std::max(LastTouchBeforeB, static_cast<int>(B));
+              }
+            }
           }
         }
-        BIdx = TargetB;
-      }
-      if (BIdx + 1 < EmittedBundles.size()) {
-        InsertPt = EmittedBundles[BIdx + 1].HeaderIt;
+        if (FirstDefAfterB < NumBundles) {
+          if (LastTouchBeforeB < static_cast<int>(FirstDefAfterB)) {
+            InsertPt = EmittedBundles[FirstDefAfterB].HeaderIt;
+          } else {
+            // Pre-AnchorIdx def/read and post-AnchorIdx def landed in the same
+            // bundle or crossed; drop the pure physical-register kill hint so
+            // it cannot kill the new definition or precede the old def.
+            PM.MI->eraseFromParent();
+            continue;
+          }
+        } else {
+          int BaseB = LastTouchBeforeB;
+          if (BaseB < 0)
+            BaseB = findLastBundleBeforeAnchor(PM.AnchorIdx);
+          unsigned TargetB =
+              (BaseB >= 0) ? static_cast<unsigned>(BaseB) : 0U;
+          for (Register KReg : KilledRegs) {
+            for (unsigned K = TargetB + 1; K < NumBundles; ++K) {
+              const MachineInstr &NextHdr = *EmittedBundles[K].HeaderIt;
+              if (NextHdr.readsRegister(KReg, TRI))
+                TargetB = std::max(TargetB, K);
+              if (NextHdr.modifiesRegister(KReg, TRI))
+                break;
+            }
+          }
+          if (TargetB + 1 < FirstTermB) {
+            InsertPt = EmittedBundles[TargetB + 1].HeaderIt;
+          } else if (FirstTermB < NumBundles) {
+            PM.MI->eraseFromParent();
+            continue;
+          } else {
+            continue;
+          }
+        }
       } else {
-        // Last bundle in the run: PM.MI is already sitting right before RunEnd.
-        continue;
+        int LastDefBeforeB = -1;
+        unsigned FirstUseAfterB = NumBundles;
+        for (unsigned B = 0; B < NumBundles; ++B) {
+          for (unsigned P = EmittedBundles[B].StartPos;
+               P < EmittedBundles[B].EndPos; ++P) {
+            const MachineInstr &SlotMI = *Pending[P].MI;
+            if (Pending[P].OrigIdx < PM.AnchorIdx) {
+              for (Register UReg : KilledRegs) {
+                if (SlotMI.modifiesRegister(UReg, TRI))
+                  LastDefBeforeB =
+                      std::max(LastDefBeforeB, static_cast<int>(B));
+              }
+            } else {
+              for (Register DReg : DefRegs) {
+                if (FirstUseAfterB == NumBundles &&
+                    SlotMI.readsRegister(DReg, TRI))
+                  FirstUseAfterB = B;
+              }
+            }
+          }
+        }
+        unsigned KillTargetB = NumBundles;
+        if (FirstUseAfterB < NumBundles &&
+            LastDefBeforeB < static_cast<int>(FirstUseAfterB)) {
+          KillTargetB = FirstUseAfterB;
+        } else {
+          int LastBeforeB = (LastDefBeforeB >= 0)
+                                ? LastDefBeforeB
+                                : findLastBundleBeforeAnchor(PM.AnchorIdx);
+          if (LastBeforeB < 0)
+            KillTargetB = 0;
+          else if (static_cast<unsigned>(LastBeforeB) + 1 < NumBundles)
+            KillTargetB = static_cast<unsigned>(LastBeforeB) + 1;
+        }
+        if (FirstTermB < NumBundles && KillTargetB > FirstTermB)
+          KillTargetB = FirstTermB;
+        if (KillTargetB < NumBundles)
+          InsertPt = EmittedBundles[KillTargetB].HeaderIt;
+        else
+          continue;
       }
+    } else {
+      // DBG_VALUE* / DBG_LABEL / CFI_INSTRUCTION follow the latest bundle
+      // containing a pre-AnchorIdx instruction; non-debug/non-CFI meta ops
+      // (e.g. JUMP_TABLE_DEBUG_INFO) must not follow the first terminator.
+      int LastBeforeB = findLastBundleBeforeAnchor(PM.AnchorIdx);
+      unsigned MetaTargetB =
+          (LastBeforeB < 0) ? 0U : static_cast<unsigned>(LastBeforeB) + 1U;
+      if (!PM.MI->isDebugInstr() && !PM.MI->isCFIInstruction() &&
+          FirstTermB < NumBundles && MetaTargetB > FirstTermB)
+        MetaTargetB = FirstTermB;
+      if (MetaTargetB < NumBundles)
+        InsertPt = EmittedBundles[MetaTargetB].HeaderIt;
+      else
+        continue;
     }
 
     auto MetaIt = PM.MI->getIterator();
@@ -4668,11 +4933,9 @@ bool fuseFallthroughBranchesToMBB(MachineFunction &MF, const IA64InstrInfo *TII,
     MBB_A.splice(std::next(Slot1MI->getIterator()), &MBB_B,
                  Slot2MI->getIterator());
 
-    finalizeBundle(MBB_A, Slot0MI->getIterator(),
-                   std::next(Slot2MI->getIterator()));
-    MachineBasicBlock::instr_iterator NewHdr = std::prev(Slot0MI->getIterator());
-    assert(NewHdr->isBundle() && "Expected fused .mbb bundle header");
-    NewHdr->addOperand(MF, MachineOperand::CreateImm(0x13)); // .mbb + EndStop
+    finalizeIA64Bundle(MF, MBB_A, Slot0MI->getIterator(),
+                       std::next(Slot2MI->getIterator()), 0x13,
+                       TRI); // .mbb + EndStop
 
     if (Slot2IsCall) {
       SmallVector<MachineBasicBlock::RegisterMaskPair, 4> ReservedLiveIns;
@@ -5205,6 +5468,7 @@ static bool runIA64BundlerPass(MachineFunction &MF, bool *OutCFGChanged = nullpt
       } else if (PendingHasFrameSetup && StopAfterCur) {
         ++StopsSinceLastFrameSetup;
       }
+      PI.OrigIdx = static_cast<unsigned>(Pending.size());
       Pending.push_back(PI);
     }
 
@@ -5312,10 +5576,8 @@ static bool runIA64BundlerPass(MachineFunction &MF, bool *OutCFGChanged = nullpt
                         TII->get(IA64::NOP_I))
                     .addImm(0)
                     .addReg(IA64::P0);
-      finalizeBundle(TailMBB, B0->getIterator(), std::next(B2->getIterator()));
-      MachineBasicBlock::instr_iterator HeaderIt = std::prev(B0->getIterator());
-      assert(HeaderIt->isBundle() && "Expected TargetOpcode::BUNDLE header");
-      HeaderIt->addOperand(MF, MachineOperand::CreateImm(0x09));
+      finalizeIA64Bundle(MF, TailMBB, B0->getIterator(),
+                         std::next(B2->getIterator()), 0x09, TRI);
       Changed = true;
     }
 

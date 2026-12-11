@@ -65,6 +65,7 @@
 #include "llvm/CodeGen/RegisterPressure.h"
 #include "llvm/CodeGen/ScheduleDAG.h"
 #include "llvm/CodeGen/ScheduleDAGMutation.h"
+#include "llvm/CodeGen/SlotIndexes.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/CodeGen/TargetOpcodes.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
@@ -374,12 +375,14 @@ bool MachinePipelinerLegacy::runOnMachineFunction(MachineFunction &MF) {
 PreservedAnalyses
 MachinePipelinerPass::run(MachineFunction &MF,
                           MachineFunctionAnalysisManager &MFAM) {
+  bool QueriedLIS = false;
   if (!runMachinePipeliner(
           MF,
           [&]() -> const MachineLoopInfo & {
             return MFAM.getResult<MachineLoopAnalysis>(MF);
           },
           [&]() -> LiveIntervals & {
+            QueriedLIS = true;
             return MFAM.getResult<LiveIntervalsAnalysis>(MF);
           },
           [&]() -> AAResults & {
@@ -396,8 +399,18 @@ MachinePipelinerPass::run(MachineFunction &MF,
           },
           [&]() -> MachineDominatorTree * {
             return MFAM.getCachedResult<MachineDominatorTreeAnalysis>(MF);
-          }))
-    return PreservedAnalyses::all();
+          })) {
+    if (!QueriedLIS)
+      return PreservedAnalyses::all();
+    // MachinePipeliner runs while the function is still in SSA form (before
+    // PHIElimination). Abandon any lazily computed SSA-form LiveIntervals and
+    // SlotIndexes so downstream non-SSA passes (such as RAGreedy) recompute
+    // fresh post-PHI intervals, matching the legacy pass manager.
+    PreservedAnalyses PA = PreservedAnalyses::all();
+    PA.abandon<LiveIntervalsAnalysis>();
+    PA.abandon<SlotIndexesAnalysis>();
+    return PA;
+  }
 
   PreservedAnalyses PA = getMachineFunctionPassPreservedAnalyses();
   PA.preserve<MachineRegisterClassAnalysis>();

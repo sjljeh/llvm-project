@@ -544,15 +544,69 @@ class IA64AsmPrinter : public AsmPrinter {
     MultiEpilogue = (RemainingEpilogueRestores > 1) || HasMidFuncEpilogue;
 
     if (!IsFunclet && RemainingFrameSetupBundles > 0 && FirstRealMI &&
-        !FirstRealMI->getFlag(MachineInstr::FrameSetup) && PrologueMBB &&
-        PrologueMBB != &*StartMBB) {
-      // Shrink-wrapped procedure: emit a 0-length leaf prologue + body labeled
-      // state 2 for pre-prologue / early-exit blocks, then open the real
-      // `.prologue` when PrologueMBB's FrameSetup bundles begin.
+        !FirstRealMI->getFlag(MachineInstr::FrameSetup) && PrologueMBB) {
+      // Shrink-wrapped procedure (including when IfConverter merged a
+      // pre-prologue diamond or early-exit branch before SavePoint into
+      // StartMBB): emit a 0-length leaf prologue + body labeled state 2 for
+      // pre-prologue / early-exit regions, then open the real `.prologue` when
+      // PrologueMBB's FrameSetup bundles begin.
       ShrinkWrapped = true;
       SmallVector<const MachineBasicBlock *, 16> Worklist;
-      Worklist.push_back(&*StartMBB);
-      OutsideFrameMBBs.insert(&*StartMBB);
+      if (PrologueMBB != &*StartMBB) {
+        Worklist.push_back(&*StartMBB);
+        OutsideFrameMBBs.insert(&*StartMBB);
+      } else {
+        // PrologueMBB == StartMBB: StartMBB itself executes pre-prologue
+        // bundles in state 2 and transitions to state 1 at FrameSetup. Only
+        // targets of branches appearing strictly before the first FrameSetup
+        // bundle (and not targeted post-prologue) are pre-prologue
+        // OutsideFrameMBBs.
+        SmallPtrSet<const MachineBasicBlock *, 8> PostPrologueTargets;
+        SmallVector<const MachineBasicBlock *, 8> PrePrologueTargets;
+        bool SeenSetup = false;
+        auto collectMBBTargets =
+            [](const MachineInstr &Inst,
+               SmallVectorImpl<const MachineBasicBlock *> &Out) {
+              auto addOps = [&](const MachineInstr &OpMI) {
+                for (const MachineOperand &MO : OpMI.operands())
+                  if (MO.isMBB() && MO.getMBB())
+                    Out.push_back(MO.getMBB());
+              };
+              if (Inst.isBundle()) {
+                for (auto MII = std::next(Inst.getIterator()),
+                          MIE = Inst.getParent()->instr_end();
+                     MII != MIE && MII->isInsideBundle(); ++MII)
+                  addOps(*MII);
+              } else {
+                addOps(Inst);
+              }
+            };
+        for (const MachineInstr &MI : *StartMBB) {
+          if (MI.getOpcode() == IA64::STOP || MI.isMetaInstruction() ||
+              MI.isDebugInstr())
+            continue;
+          if (MI.getFlag(MachineInstr::FrameSetup))
+            SeenSetup = true;
+          SmallVector<const MachineBasicBlock *, 4> Tgts;
+          collectMBBTargets(MI, Tgts);
+          for (const MachineBasicBlock *T : Tgts) {
+            if (SeenSetup)
+              PostPrologueTargets.insert(T);
+            else
+              PrePrologueTargets.push_back(T);
+          }
+        }
+        if (SeenSetup && !llvm::is_contained(RestoreMBBs, &*StartMBB)) {
+          auto NextMBB = std::next(StartMBB);
+          if (NextMBB != EndMBB && StartMBB->isSuccessor(&*NextMBB))
+            PostPrologueTargets.insert(&*NextMBB);
+        }
+        for (const MachineBasicBlock *T : PrePrologueTargets) {
+          if (T != PrologueMBB && !PostPrologueTargets.count(T) &&
+              OutsideFrameMBBs.insert(T).second)
+            Worklist.push_back(T);
+        }
+      }
       while (!Worklist.empty()) {
         const MachineBasicBlock *Cur = Worklist.pop_back_val();
         for (const MachineBasicBlock *Succ : Cur->successors()) {

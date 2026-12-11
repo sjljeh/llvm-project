@@ -1916,6 +1916,8 @@ def IA64retflag          : SDNode<"IA64ISD::RET_FLAG", SDTNone,
                                   [SDNPHasChain, SDNPOptInGlue, SDNPVariadic]>;
 def IA64load_global_addr : SDNode<"IA64ISD::LOAD_GLOBAL_ADDR", SDT_IA64LoadSym>;
 def IA64load_fptr        : SDNode<"IA64ISD::LOAD_FPTR", SDT_IA64LoadSym>;
+def IA64get_gp           : SDNode<"IA64ISD::GET_GP",
+                                  SDTypeProfile<1, 0, [SDTCisVT<0, i64>]>>;
 def IA64br_cond          : SDNode<"IA64ISD::BR_COND", SDT_IA64BrCond,
                                   [SDNPHasChain]>;
 def IA64br_cloop         : SDNode<"IA64ISD::BR_CLOOP", SDT_IA64BrCloop,
@@ -2414,6 +2416,9 @@ def : Pat<(IA64load_global_addr tconstpool:$sym),     (PSEUDO_LOAD_GLOBAL_ADDR t
 def : Pat<(IA64load_global_addr tjumptable:$sym),     (PSEUDO_LOAD_GLOBAL_ADDR tjumptable:$sym)>;
 def : Pat<(IA64load_global_addr tblockaddress:$sym),  (PSEUDO_LOAD_GLOBAL_ADDR tblockaddress:$sym)>;
 def : Pat<(IA64load_fptr texternalsym:$sym),          (PSEUDO_LOAD_FPTR texternalsym:$sym)>;
+let AddedComplexity = 5 in
+def : Pat<(add GR:$r2, (IA64get_gp)),                 (ADD GR:$r2, R1)>;
+def : Pat<(IA64get_gp),                               (ADDS 0, R1)>;
 
 // Integer ALU.
 def : Pat<(add GR:$r2, GR:$r3),                  (ADD GR:$r2, GR:$r3)>;

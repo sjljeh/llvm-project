@@ -51,6 +51,9 @@ enum NodeType : unsigned {
   /// Materialize function pointer (Plabel / .opd descriptor address).
   LOAD_FPTR,
 
+  /// Read the current global pointer `gp` (`r1`).
+  GET_GP,
+
   /// Integer 64-bit multiply via FP unit (setf.sig + xma.{l,h,hu} + getf.sig).
   MUL64,
   MULH64,
@@ -224,6 +227,15 @@ public:
 
   bool hasInlineStackProbe(const MachineFunction &MF) const override;
   unsigned getStackProbeSize(const MachineFunction &MF) const;
+
+  unsigned getJumpTableEncoding() const override;
+  bool isJumpTableRelative() const override { return true; }
+  SDValue getPICJumpTableRelocBase(SDValue Table,
+                                   SelectionDAG &DAG) const override;
+  const MCExpr *LowerCustomJumpTableEntry(const MachineJumpTableInfo *MJTI,
+                                          const MachineBasicBlock *MBB,
+                                          unsigned uid,
+                                          MCContext &Ctx) const override;
 
 private:
   SDValue LowerFormalArguments(SDValue Chain, CallingConv::ID CallConv,

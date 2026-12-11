@@ -138,6 +138,40 @@ static void collectPrePrologueMBBs(
   }
 }
 
+static bool instrUsesStackedOrCallBeforeAlloc(const MachineInstr &MI,
+                                              unsigned NumIns,
+                                              bool RejectFrameFlags) {
+  auto isDisallowedReg = [&](MCRegister Reg) {
+    return (Reg >= IA64::R32 + NumIns && Reg <= IA64::R111) ||
+           (Reg >= IA64::OUT0 && Reg <= IA64::OUT7);
+  };
+  if (MI.isDebugInstr() || MI.isMetaInstruction())
+    return false;
+  if (RejectFrameFlags && (MI.getFlag(MachineInstr::FrameSetup) ||
+                           MI.getFlag(MachineInstr::FrameDestroy)))
+    return true;
+  unsigned Opc = MI.getOpcode();
+  if (isRealCallInstr(MI) || MI.isInlineAsm() || Opc == IA64::PSEUDO_GETREG ||
+      Opc == IA64::PSEUDO_SETREG || Opc == IA64::PSEUDO_CHKSTK ||
+      Opc == IA64::PSEUDO_CHKSTK_REG || Opc == IA64::ALLOC ||
+      Opc == IA64::PSEUDO_LOOP_SETUP_REG ||
+      Opc == IA64::PSEUDO_LOOP_SETUP_IMM || Opc == IA64::PSEUDO_BR_CLOOP ||
+      Opc == IA64::PSEUDO_LOOP_DEC)
+    return true;
+  for (const MachineOperand &MO : MI.operands()) {
+    if (!MO.isReg() || !MO.getReg().isPhysical())
+      continue;
+    MCRegister Reg = MO.getReg().asMCReg();
+    if (isDisallowedReg(Reg))
+      return true;
+    if (MO.isDef() && (Reg == IA64::B0 || Reg == IA64::AR64 ||
+                       Reg == IA64::R12 || Reg == IA64::R1 ||
+                       Reg == IA64::AR36 || Reg == IA64::AR65))
+      return true;
+  }
+  return false;
+}
+
 static bool blockUsesStackedOrCallBeforeAlloc(const MachineBasicBlock &MBB,
                                               unsigned NumIns,
                                               bool RejectFrameFlags) {
@@ -149,30 +183,8 @@ static bool blockUsesStackedOrCallBeforeAlloc(const MachineBasicBlock &MBB,
     if (isDisallowedReg(LI.PhysReg))
       return true;
   for (const MachineInstr &MI : MBB) {
-    if (MI.isDebugInstr() || MI.isMetaInstruction())
-      continue;
-    if (RejectFrameFlags && (MI.getFlag(MachineInstr::FrameSetup) ||
-                             MI.getFlag(MachineInstr::FrameDestroy)))
+    if (instrUsesStackedOrCallBeforeAlloc(MI, NumIns, RejectFrameFlags))
       return true;
-    unsigned Opc = MI.getOpcode();
-    if (isRealCallInstr(MI) || MI.isInlineAsm() || Opc == IA64::PSEUDO_GETREG ||
-        Opc == IA64::PSEUDO_SETREG || Opc == IA64::PSEUDO_CHKSTK ||
-        Opc == IA64::PSEUDO_CHKSTK_REG || Opc == IA64::ALLOC ||
-        Opc == IA64::PSEUDO_LOOP_SETUP_REG ||
-        Opc == IA64::PSEUDO_LOOP_SETUP_IMM ||
-        Opc == IA64::PSEUDO_BR_CLOOP || Opc == IA64::PSEUDO_LOOP_DEC)
-      return true;
-    for (const MachineOperand &MO : MI.operands()) {
-      if (!MO.isReg() || !MO.getReg().isPhysical())
-        continue;
-      MCRegister Reg = MO.getReg().asMCReg();
-      if (isDisallowedReg(Reg))
-        return true;
-      if (MO.isDef() && (Reg == IA64::B0 || Reg == IA64::AR64 ||
-                         Reg == IA64::R12 || Reg == IA64::R1 ||
-                         Reg == IA64::AR36 || Reg == IA64::AR65))
-        return true;
-    }
   }
   return false;
 }
@@ -980,6 +992,32 @@ void IA64FrameLowering::emitPrologue(MachineFunction &MF,
   if (NeedRSEState) {
     if (!MBB.isLiveIn(IA64::B0))
       MBB.addLiveIn(IA64::B0);
+    // When ShrinkWrap relocates the prologue to a non-entry SavePoint, b0 is
+    // not tracked in CalleeSavedInfo (it is saved via PSEUDO_RP_SAVE), so PEI
+    // does not automatically propagate b0 live-in from MF.front() through
+    // pre-prologue blocks. Propagate b0 along all paths from MF.front() to
+    // SavePoint so MachineVerifier and IfConverter (when merging pre-prologue
+    // diamonds with SavePoint into MF.front()) keep b0 live-in everywhere.
+    if (!IsFunclet && &MBB != &MF.front()) {
+      MF.getRegInfo().clearKillFlags(IA64::B0);
+      SmallPtrSet<MachineBasicBlock *, 16> Visited;
+      SmallVector<MachineBasicBlock *, 16> Worklist;
+      Visited.insert(&MBB);
+      Worklist.push_back(&MBB);
+      while (!Worklist.empty()) {
+        MachineBasicBlock *Cur = Worklist.pop_back_val();
+        for (MachineBasicBlock *Pred : Cur->predecessors()) {
+          if (Visited.insert(Pred).second) {
+            if (!Pred->isLiveIn(IA64::B0))
+              Pred->addLiveIn(IA64::B0);
+            if (Pred != &MF.front())
+              Worklist.push_back(Pred);
+          }
+        }
+      }
+      if (!MF.front().isLiveIn(IA64::B0))
+        MF.front().addLiveIn(IA64::B0);
+    }
     BuildMI(MBB, MBBI, DL, TII.get(IA64::PSEUDO_PFS_SAVE))
         .setMIFlag(MachineInstr::FrameSetup);
     BuildMI(MBB, MBBI, DL, TII.get(IA64::PSEUDO_RP_SAVE))
@@ -1415,10 +1453,24 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
   // Never engage rotating SWP if ShrinkWrap already relocated FrameSetup away
   // from MF.front(), as forcing `alloc` into MF.front() would split the SCRA
   // prologue across two blocks.
+  bool EntryHasDelayedFrameSetup = false;
+  if (EntryHasFrameSetup && !HasFunclets) {
+    for (const MachineInstr &MI : MF.front()) {
+      if (MI.isDebugInstr() || MI.isMetaInstruction())
+        continue;
+      if (MI.getFlag(MachineInstr::FrameSetup))
+        break;
+      if (MI.isBranch() || MI.isReturn() || MI.isCall() || MI.isTerminator()) {
+        EntryHasDelayedFrameSetup = true;
+        break;
+      }
+    }
+  }
+
   const bool HasRelocatedFrameSetup =
       (!EntryHasFrameSetup && UniqueFrameSetupMBB &&
        UniqueFrameSetupMBB != &MF.front()) ||
-      MultipleFrameSetupMBBs;
+      MultipleFrameSetupMBBs || EntryHasDelayedFrameSetup;
   unsigned RotGRs = 0;
   bool RotNeedsPrSave = false;
   SmallPtrSet<const MachineBasicBlock *, 4> RotLoopMBBs;
@@ -1651,6 +1703,26 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
     Remap[OldReg] = NewReg;
   }
 
+  auto findSafeDelayedAllocInsertPt =
+      [&](MachineBasicBlock &EntryMBB) -> MachineBasicBlock::iterator {
+    if (IsShrinkWrapped || !EntryHasDelayedFrameSetup || HasFunclets ||
+        &EntryMBB != &MF.front())
+      return EntryMBB.begin();
+    MachineBasicBlock::iterator FirstSetup = EntryMBB.end();
+    for (auto It = EntryMBB.begin(), E = EntryMBB.end(); It != E; ++It) {
+      if (It->isDebugInstr() || It->isMetaInstruction())
+        continue;
+      if (It->getFlag(MachineInstr::FrameSetup)) {
+        FirstSetup = It;
+        break;
+      }
+      if (instrUsesStackedOrCallBeforeAlloc(*It, NumIns,
+                                            /*RejectFrameFlags=*/true))
+        return EntryMBB.begin();
+    }
+    return (FirstSetup != EntryMBB.end()) ? FirstSetup : EntryMBB.begin();
+  };
+
   // In call-free leaf functions that never modify ar.pfs, target a dead
   // volatile scratch GR on `alloc` instead of consuming a stacked local for
   // SavePfsReg (SCRA unwind defaults ar.pfs to hardware ar.pfs).
@@ -1660,9 +1732,10 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
       !HasGetOrSetReg && MF.getRegInfo().tracksLiveness()) {
     const TargetRegisterInfo *TRI = STI.getRegisterInfo();
     const MachineRegisterInfo &MRI = MF.getRegInfo();
+    MachineBasicBlock::iterator StopIt = findSafeDelayedAllocInsertPt(*AllocMBB);
     LivePhysRegs LPR(*TRI);
     LPR.addLiveOuts(*AllocMBB);
-    for (auto It = AllocMBB->end(); It != AllocMBB->begin();) {
+    for (auto It = AllocMBB->end(); It != StopIt;) {
       --It;
       LPR.stepBackward(*It);
     }
@@ -2142,37 +2215,86 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
     }
   }
 
-  // Step 5: Emit `alloc` as the very first instruction in the prologue block
-  // (AllocMBB, which is MF.front() unless shrink-wrapped) AND every outlined EH
-  // funclet entry block (satisfying IA-64's PlaceFirst rule), maintain accurate
-  // MBB live-ins, and restore gp (r1) at parent EH resumption blocks.
+  // Step 5: Emit `alloc` at the start of the prologue (AllocMBB->begin(), or
+  // right before the first FrameSetup instruction if IfConverter merged a
+  // pre-prologue diamond/early-exit before SavePoint into MF.front()) AND at
+  // every outlined EH funclet entry block (satisfying IA-64's PlaceFirst rule),
+  // maintain accurate MBB live-ins, and restore gp (r1) at parent EH resumption
+  // blocks.
   unsigned SorField = RotGRs >> 3;
-  auto emitEntryAlloc = [&](MachineBasicBlock &EntryMBB) {
+  auto emitEntryAlloc = [&](MachineBasicBlock &EntryMBB,
+                            MachineBasicBlock::iterator InsertPt)
+      -> MachineBasicBlock::iterator {
     if (!EntryMBB.isLiveIn(IA64::B0))
       EntryMBB.addLiveIn(IA64::B0);
     if (SavePfsReg.isValid()) {
-      BuildMI(EntryMBB, EntryMBB.begin(), DebugLoc(), TII.get(IA64::ALLOC),
-              SavePfsReg)
+      return BuildMI(EntryMBB, InsertPt, DebugLoc(), TII.get(IA64::ALLOC),
+                     SavePfsReg)
           .addImm(Sof)
           .addImm(Sol)
           .addImm(SorField)
-          .setMIFlag(MachineInstr::FrameSetup);
-    } else {
-      BuildMI(EntryMBB, EntryMBB.begin(), DebugLoc(), TII.get(IA64::ALLOC))
-          .addReg(DeadScratchPfsReg, RegState::Define | RegState::Dead)
-          .addImm(Sof)
-          .addImm(Sol)
-          .addImm(SorField)
-          .setMIFlag(MachineInstr::FrameSetup);
+          .setMIFlag(MachineInstr::FrameSetup)
+          ->getIterator();
     }
+    return BuildMI(EntryMBB, InsertPt, DebugLoc(), TII.get(IA64::ALLOC))
+        .addReg(DeadScratchPfsReg, RegState::Define | RegState::Dead)
+        .addImm(Sof)
+        .addImm(Sol)
+        .addImm(SorField)
+        .setMIFlag(MachineInstr::FrameSetup)
+        ->getIterator();
   };
 
-  emitEntryAlloc(*AllocMBB);
+  MachineBasicBlock::iterator AllocInsertPt =
+      findSafeDelayedAllocInsertPt(*AllocMBB);
+  MachineBasicBlock::iterator AllocIt = emitEntryAlloc(*AllocMBB, AllocInsertPt);
+
+  // When IfConverter merged a pre-prologue diamond or early-exit branch with
+  // SavePoint into MF.front() so `alloc` was placed after pre-prologue ops,
+  // record any blocks branched to strictly before `alloc` (and not targeted
+  // post-prologue) in PrePrologue so they receive B0 live-in and do NOT
+  // receive bogus ParentSavedLocals live-ins.
+  if (!IsShrinkWrapped && AllocMBB == &MF.front() &&
+      AllocIt != AllocMBB->begin()) {
+    SmallPtrSet<const MachineBasicBlock *, 8> PostPrologueTargets;
+    SmallVector<const MachineBasicBlock *, 8> PrePrologueTargets;
+    bool SeenAlloc = false;
+    for (auto It = AllocMBB->begin(), E = AllocMBB->end(); It != E; ++It) {
+      if (It == AllocIt)
+        SeenAlloc = true;
+      for (const MachineOperand &MO : It->operands()) {
+        if (MO.isMBB() && MO.getMBB()) {
+          if (!SeenAlloc)
+            PrePrologueTargets.push_back(MO.getMBB());
+          else
+            PostPrologueTargets.insert(MO.getMBB());
+        }
+      }
+    }
+    if (!EpilogueRestoreMBBs.count(AllocMBB)) {
+      if (const MachineBasicBlock *FT = AllocMBB->getFallThrough())
+        PostPrologueTargets.insert(FT);
+    }
+    SmallVector<const MachineBasicBlock *, 16> WL;
+    for (const MachineBasicBlock *T : PrePrologueTargets) {
+      if (T != AllocMBB && !PostPrologueTargets.count(T) &&
+          PrePrologue.insert(T).second)
+        WL.push_back(T);
+    }
+    while (!WL.empty()) {
+      const MachineBasicBlock *Cur = WL.pop_back_val();
+      for (const MachineBasicBlock *Succ : Cur->successors()) {
+        if (Succ != AllocMBB && !PostPrologueTargets.count(Succ) &&
+            PrePrologue.insert(Succ).second)
+          WL.push_back(Succ);
+      }
+    }
+  }
 
   // Immediately after `alloc`, save caller's preserved predicates (when PEI
   // did not already emit PSEUDO_PR_SAVE) and evacuate live-in arguments out
   // of the rotating GR region r32..r(32+RotGRs-1) into static stacked locals.
-  MachineBasicBlock::iterator AfterAllocIt = std::next(AllocMBB->begin());
+  MachineBasicBlock::iterator AfterAllocIt = std::next(AllocIt);
   if (RotNeedsPrSave && !SawPseudoPrSave) {
     BuildMI(*AllocMBB, AfterAllocIt, DebugLoc(), TII.get(IA64::MOV_FROM_PR),
             SavePrReg)
@@ -2209,8 +2331,8 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
     for (MachineBasicBlock &MBB : MF)
       if (!MBB.isLiveIn(IA64::B0))
         MBB.addLiveIn(IA64::B0);
-  } else if (IsShrinkWrapped || !PostEpilogueMBBs.empty() ||
-             PrunedAnyRpRestore) {
+  } else if (IsShrinkWrapped || !PrePrologue.empty() ||
+             !PostEpilogueMBBs.empty() || PrunedAnyRpRestore) {
     MF.getRegInfo().clearKillFlags(IA64::B0);
     for (MachineBasicBlock &MBB : MF) {
       if (PrePrologue.count(&MBB) || PostEpilogueMBBs.count(&MBB) ||
@@ -2263,11 +2385,10 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
     if (&MBB == AllocMBB)
       continue;
     if (MBB.isEHFuncletEntry()) {
-      emitEntryAlloc(MBB);
+      emitEntryAlloc(MBB, MBB.begin());
       continue;
     }
-    if (IsShrinkWrapped &&
-        (PrePrologue.count(&MBB) || PostEpilogueMBBs.count(&MBB)))
+    if (PrePrologue.count(&MBB) || PostEpilogueMBBs.count(&MBB))
       continue;
     bool IsParentMBB = !HasFunclets || ScopeMap.lookup(&MBB) == EntryMBBNum;
     ArrayRef<MCRegister> Locals =
@@ -2276,6 +2397,56 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
     for (MCRegister Reg : Locals) {
       if (!MBB.isLiveIn(Reg))
         MBB.addLiveIn(Reg);
+    }
+  }
+
+  // OUT0..OUT7 were reserved prior to remapping, so earlier passes did not
+  // maintain MBB live-in lists for cross-MBB outgoing arguments (e.g. hoisted
+  // or CSE'd arg setup). Propagate live-ins backward for each remapped output
+  // register r(32 + Sol + k) from every exposed read up to its defining MBB.
+  if (NumOuts > 0 && MF.getRegInfo().tracksLiveness()) {
+    const TargetRegisterInfo *TRI = STI.getRegisterInfo();
+    for (unsigned K = 0; K < NumOuts; ++K) {
+      MCRegister OutReg = IA64::R32 + Sol + K;
+      SmallVector<MachineBasicBlock *, 16> WL;
+      SmallPtrSet<const MachineBasicBlock *, 16> Queued;
+      for (MachineBasicBlock &MBB : MF) {
+        for (const MachineInstr &MI : MBB) {
+          if (MI.isDebugInstr() || MI.isMetaInstruction())
+            continue;
+          if (MI.readsRegister(OutReg, TRI)) {
+            if (!MBB.isLiveIn(OutReg))
+              MBB.addLiveIn(OutReg);
+            if (Queued.insert(&MBB).second)
+              WL.push_back(&MBB);
+            break;
+          }
+          if (!TII.isPredicated(MI) && MI.definesRegister(OutReg, TRI))
+            break;
+        }
+      }
+      while (!WL.empty()) {
+        MachineBasicBlock *Cur = WL.pop_back_val();
+        for (MachineBasicBlock *Pred : Cur->predecessors()) {
+          bool DefinedInPred = false;
+          for (const MachineInstr &MI : llvm::reverse(*Pred)) {
+            if (MI.isDebugInstr() || MI.isMetaInstruction())
+              continue;
+            if (!TII.isPredicated(MI) && MI.definesRegister(OutReg, TRI)) {
+              DefinedInPred = true;
+              break;
+            }
+          }
+          if (!DefinedInPred) {
+            if (!Pred->isLiveIn(OutReg))
+              Pred->addLiveIn(OutReg);
+            if (Queued.insert(Pred).second)
+              WL.push_back(Pred);
+          }
+        }
+      }
+      if (!Queued.empty())
+        MF.getRegInfo().clearKillFlags(OutReg);
     }
   }
 
