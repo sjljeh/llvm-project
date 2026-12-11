@@ -79,20 +79,70 @@ static bool hasNonConstIntDivRem(const Function &Fn, const CallBase *Call) {
   return false;
 }
 
+/// Bounded instruction count up to \p Cap (avoiding full O(|Fn|) walks on
+/// large functions during repeated InlineCost queries).
+static unsigned countInstsCapped(const Function &Fn, unsigned Cap) {
+  unsigned Count = 0;
+  for (const BasicBlock &BB : Fn) {
+    for (const Instruction &I : BB) {
+      if (isa<DbgInfoIntrinsic>(&I))
+        continue;
+      if (++Count > Cap)
+        return Count;
+    }
+  }
+  return Count;
+}
+
+static bool hasFDivOrFSqrt(const Function &Fn) {
+  if (Fn.isDeclaration())
+    return false;
+  for (const BasicBlock &BB : Fn) {
+    for (const Instruction &I : BB) {
+      Type *ScalarTy = I.getType()->getScalarType();
+      if (I.getOpcode() == Instruction::FDiv &&
+          (ScalarTy->isFloatTy() || ScalarTy->isDoubleTy()))
+        return true;
+      if (const auto *II = dyn_cast<IntrinsicInst>(&I)) {
+        if (II->getIntrinsicID() == Intrinsic::sqrt &&
+            (ScalarTy->isFloatTy() || ScalarTy->isDoubleTy()))
+          return true;
+      }
+    }
+  }
+  return false;
+}
+
+static bool hasNonIntrinsicCall(const Function &Fn) {
+  if (Fn.isDeclaration())
+    return false;
+  for (const BasicBlock &BB : Fn) {
+    for (const Instruction &I : BB) {
+      if (const auto *CB = dyn_cast<CallBase>(&I)) {
+        if (!isa<IntrinsicInst>(CB))
+          return true;
+      }
+    }
+  }
+  return false;
+}
+
 unsigned IA64TTIImpl::getInlineCallPenalty(const Function *F,
                                            const CallBase &Call,
                                            unsigned DefaultCallPenalty) const {
   if (!F)
     return DefaultCallPenalty;
 
-  unsigned CallerInsts = F->getInstructionCount();
+  unsigned CallerInsts = countInstsCapped(*F, 351U);
 
   // When pricing a nested call inside a callee being analyzed for inlining
   // into Caller F (F != Call.getCaller()), raise the penalty if Caller F is
   // already large (to avoid inflating IA-64's RSE stacked frame), if the
   // callee brings a non-trivial static stack alloca (> 16 bytes) into a
-  // zero-alloca caller (forcing a stack frame & stack-protector overhead), or
-  // if the callee contains an inline non-constant integer divide/remainder.
+  // zero-alloca caller (forcing a stack frame & stack-protector overhead), if
+  // the callee contains an inline non-constant divide/sqrt expansion, or if
+  // a non-trivial call-containing callee would bloat callers despite cheap
+  // IA-64 hardware RSE direct calls.
   if (F != Call.getCaller()) {
     unsigned Penalty = DefaultCallPenalty;
     if (CallerInsts > 350)
@@ -106,6 +156,14 @@ unsigned IA64TTIImpl::getInlineCallPenalty(const Function *F,
         Penalty += 100;
       if (hasNonConstIntDivRem(*Callee, nullptr))
         Penalty += 120;
+      if (hasFDivOrFSqrt(*Callee))
+        Penalty += 100;
+      bool IsSingleCallerStatic =
+          Callee->hasLocalLinkage() && Callee->hasOneLiveUse();
+      if (!IsSingleCallerStatic && !isa<IntrinsicInst>(&Call) &&
+          (Callee->size() > 1 || countInstsCapped(*Callee, 21U) > 20) &&
+          (!Callee->hasLocalLinkage() || CallerInsts > 60))
+        Penalty += 120;
     }
     return Penalty;
   }
@@ -113,18 +171,27 @@ unsigned IA64TTIImpl::getInlineCallPenalty(const Function *F,
   // When pricing the candidate callsite itself (F == Call.getCaller()), IA-64's
   // hardware RSE makes direct calls cheap; eliminate call-elimination savings
   // when inlining a callee with a >16-byte static stack alloca into a caller
-  // with none or a callee containing a non-constant integer divide/remainder
-  // (~14-16 bundle inline Newton-Raphson expansion), and reduce savings on
-  // already-large callers.
+  // with none, a callee containing an inline Newton-Raphson divide/sqrt
+  // expansion, or a non-trivial multi-BB/non-leaf callee whose out-of-line
+  // copy cannot be eliminated or would inflate a non-trivial caller.
   if (const Function *Callee = Call.getCalledFunction();
       Callee && !Callee->isDeclaration() &&
+      !Call.hasFnAttr(Attribute::AlwaysInline) &&
       !Callee->hasFnAttribute(Attribute::AlwaysInline)) {
     if (hasNonTrivialStaticAlloca(*Callee, DL) &&
         !hasNonTrivialStaticAlloca(*F, DL))
       return 0U;
     if (hasNonConstIntDivRem(*Callee, &Call))
       return 0U;
-    if (CallerInsts > 180 && Callee->getInstructionCount() > 40)
+    if (hasFDivOrFSqrt(*Callee))
+      return 0U;
+    bool IsSingleCallerStatic =
+        Callee->hasLocalLinkage() && Callee->hasOneLiveUse();
+    if (!IsSingleCallerStatic && hasNonIntrinsicCall(*Callee) &&
+        (Callee->size() > 1 || countInstsCapped(*Callee, 21U) > 20) &&
+        (!Callee->hasLocalLinkage() || CallerInsts > 60))
+      return 0U;
+    if (CallerInsts > 180 && countInstsCapped(*Callee, 41U) > 40)
       return std::min(DefaultCallPenalty, 5U);
   }
   return DefaultCallPenalty;
@@ -161,17 +228,43 @@ void IA64TTIImpl::getUnrollingPreferences(
   bool HasCall = false;
   bool HasFP = false;
   bool HasIntDiv = false;
+  bool HasFDivOrFSqrt = false;
+  bool HasVolatileFP = false;
   unsigned InstCount = 0;
   for (const BasicBlock *BB : L->blocks()) {
     for (const Instruction &I : *BB) {
-      if (I.isLifetimeStartOrEnd())
+      if (isa<DbgInfoIntrinsic>(&I) || I.isLifetimeStartOrEnd())
         continue;
       ++InstCount;
       if (const auto *CB = dyn_cast<CallBase>(&I)) {
-        if (!isa<IntrinsicInst>(CB))
+        if (const auto *II = dyn_cast<IntrinsicInst>(CB)) {
+          Type *ScalarTy = II->getType()->getScalarType();
+          if (II->getIntrinsicID() == Intrinsic::sqrt &&
+              (ScalarTy->isFloatTy() || ScalarTy->isDoubleTy())) {
+            HasFP = true;
+            HasFDivOrFSqrt = true;
+          } else if (II->getType()->isFPOrFPVectorTy()) {
+            HasFP = true;
+          }
+        } else {
           HasCall = true;
-      } else if (I.getType()->isFloatingPointTy()) {
+        }
+      } else if (const auto *LI = dyn_cast<LoadInst>(&I)) {
+        if (LI->getType()->isFPOrFPVectorTy()) {
+          HasFP = true;
+          if (LI->isVolatile())
+            HasVolatileFP = true;
+        }
+      } else if (const auto *SI = dyn_cast<StoreInst>(&I)) {
+        if (SI->getValueOperand()->getType()->isFPOrFPVectorTy()) {
+          HasFP = true;
+          if (SI->isVolatile())
+            HasVolatileFP = true;
+        }
+      } else if (I.getType()->isFPOrFPVectorTy()) {
         HasFP = true;
+        if (I.getOpcode() == Instruction::FDiv)
+          HasFDivOrFSqrt = true;
       } else {
         unsigned Opc = I.getOpcode();
         if ((Opc == Instruction::SDiv || Opc == Instruction::UDiv ||
@@ -182,16 +275,17 @@ void IA64TTIImpl::getUnrollingPreferences(
     }
   }
 
-  // Cap full unrolling so byte/word fill loops stay compact br.cloop kernels
-  // instead of exploding stacked GR demand and I-cache footprint.
-  UP.Threshold = HasFP ? 150 : 48;
-  UP.FullUnrollMaxCount = HasFP ? 16 : 8;
+  // Cap full unrolling so byte/word fill and FP loops stay compact kernels
+  // instead of exploding stacked GR/FR demand and I-cache footprint.
+  UP.Threshold = HasFP ? 80 : 48;
+  UP.FullUnrollMaxCount = 8;
 
-  // Never duplicate multi-bundle inline Newton-Raphson integer divisions via
-  // partial or runtime unrolling.
-  if (HasIntDiv) {
+  // Never duplicate multi-bundle inline Newton-Raphson divisions/sqrts or
+  // ordered volatile FP accesses via partial or runtime unrolling.
+  if (HasIntDiv || HasFDivOrFSqrt || HasVolatileFP) {
     UP.Runtime = false;
     UP.Partial = false;
+    UP.UnrollRemainder = false;
     UP.MaxCount = 1;
     return;
   }
@@ -214,8 +308,8 @@ void IA64TTIImpl::getUnrollingPreferences(
     return;
   }
 
-  bool IsCompactSingleBB =
-      L->isInnermost() && L->getNumBlocks() == 1 && InstCount <= 20;
+  bool IsCompactSingleBB = L->isInnermost() && L->getNumBlocks() == 1 &&
+                           InstCount <= (HasFP ? 24U : 20U);
   // Coordinate unrolling with Swing Modulo Scheduling (MachinePipeliner):
   // avoid runtime-unrolling compact single-BB counted loops so SWP and
   // br.cloop form tight kernels without remainder bloat.
@@ -223,9 +317,9 @@ void IA64TTIImpl::getUnrollingPreferences(
       isIA64PipelinerEnabled() && OptLevel >= CodeGenOptLevel::Default &&
       IsCompactSingleBB && SE.hasLoopInvariantBackedgeTakenCount(L);
 
-  if (!HasFP && !IsCompactSingleBB) {
-    // Avoid runtime unrolling and remainder bloat on multi-BB or large integer
-    // loops where branch-heavy bodies gain little ILP from 4x duplication.
+  if (!IsCompactSingleBB) {
+    // Avoid runtime unrolling and remainder bloat on multi-BB or large loops
+    // where branch-heavy bodies gain little ILP from 4x duplication.
     UP.Runtime = false;
     UP.UnrollRemainder = false;
     UP.PartialThreshold = 60;
@@ -496,9 +590,15 @@ InstructionCost IA64TTIImpl::getArithmeticInstrCost(
     return IsLatency ? FmaLat : 1;
   case Instruction::FDiv:
     if (Ty->isFloatTy())
-      return 24;
+      return (CostKind == TTI::TCK_CodeSize ||
+              CostKind == TTI::TCK_SizeAndLatency)
+                 ? 32
+                 : 24;
     if (Ty->isDoubleTy())
-      return 32;
+      return (CostKind == TTI::TCK_CodeSize ||
+              CostKind == TTI::TCK_SizeAndLatency)
+                 ? 44
+                 : 32;
     break;
   case Instruction::Shl:
     // Shl by 1..4 feeding Add folds directly into 1-cycle shladd.
@@ -569,6 +669,18 @@ InstructionCost IA64TTIImpl::getArithmeticInstrCost(
 
   return BaseT::getArithmeticInstrCost(Opcode, Ty, CostKind, Opd1Info, Opd2Info,
                                        Args, CtxI, TLibInfo, Scalars);
+}
+
+InstructionCost IA64TTIImpl::getIntrinsicInstrCost(
+    const IntrinsicCostAttributes &ICA, TTI::TargetCostKind CostKind) const {
+  if (ICA.getID() == Intrinsic::sqrt && !ICA.getReturnType()->isVectorTy()) {
+    // Inline frsqrta + Newton-Raphson sqrt expansion (~14 ops f32, ~17 ops f64).
+    if (ICA.getReturnType()->isFloatTy())
+      return (CostKind == TTI::TCK_Latency) ? 28 : 14;
+    if (ICA.getReturnType()->isDoubleTy())
+      return (CostKind == TTI::TCK_Latency) ? 36 : 17;
+  }
+  return BaseT::getIntrinsicInstrCost(ICA, CostKind);
 }
 
 InstructionCost IA64TTIImpl::getCmpSelInstrCost(

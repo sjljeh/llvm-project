@@ -140,6 +140,7 @@ public:
                            BranchProbability Probability) const override;
   bool isProfitableToDupForIfCvt(MachineBasicBlock &MBB, unsigned NumCycles,
                                  BranchProbability Probability) const override;
+  unsigned getTailDuplicateSize(CodeGenOptLevel OptLevel) const override;
 
   // Generic hyperblock / superblock hooks.
   HyperblockConfig

@@ -211,6 +211,22 @@ bool IA64InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
           Flags);
   };
 
+  auto makeGotMMO = [&]() -> MachineMemOperand * {
+    MachineFunction &MF = *MBB.getParent();
+    return MF.getMachineMemOperand(
+        MachinePointerInfo::getGOT(MF),
+        MachineMemOperand::MOLoad | MachineMemOperand::MOInvariant |
+            MachineMemOperand::MODereferenceable,
+        8, Align(8));
+  };
+
+  if (MMO) {
+    MMO = MBB.getParent()->getMachineMemOperand(
+        MMO, (MMO->getFlags() & ~MachineMemOperand::MOVolatile) |
+                 MachineMemOperand::MOLoad | MachineMemOperand::MOInvariant |
+                 MachineMemOperand::MODereferenceable);
+  }
+
   if (Subtarget.isTargetCOFF()) {
     if (GV && GV->hasDLLImportStorageClass()) {
       auto Addl = BuildMI(MBB, MI, DL, get(IA64::ADDL), DstReg);
@@ -220,6 +236,7 @@ bool IA64InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
       BuildMI(MBB, MI, DL, get(IA64::LD8), DstReg)
           .addReg(DstReg, RegState::Kill)
           .addReg(IA64::P0)
+          .addMemOperand(makeGotMMO())
           .setMIFlags(MIFlags);
     } else {
       bool UseGPREL = true;
@@ -241,6 +258,7 @@ bool IA64InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
         BuildMI(MBB, MI, DL, get(IA64::LD8), DstReg)
             .addReg(DstReg, RegState::Kill)
             .addReg(IA64::P0)
+            .addMemOperand(makeGotMMO())
             .setMIFlags(MIFlags);
       }
     }
@@ -261,7 +279,7 @@ bool IA64InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
     auto LdGot = BuildMI(MBB, MI, DL, get(IA64::LD8_MOV), DstReg)
                      .addReg(DstReg, RegState::Kill);
     addGuardSym(LdGot, IA64II::MO_NO_FLAG);
-    LdGot.addReg(IA64::P0).setMIFlags(MIFlags);
+    LdGot.addReg(IA64::P0).addMemOperand(makeGotMMO()).setMIFlags(MIFlags);
 
     auto Ld = BuildMI(MBB, MI, DL, get(IA64::LD8))
                   .addReg(DstReg, FinalDstState)
@@ -1908,7 +1926,14 @@ bool IA64InstrInfo::isProfitableToDupForIfCvt(
     MachineBasicBlock &MBB, unsigned NumCycles,
     BranchProbability Probability) const {
   unsigned NumInsts = countNonDebugNonBranchInsts(MBB);
-  if (NumInsts <= 1 && MBB.isReturnBlock()) {
+  // Allow duplicating tiny clean-b0 return blocks (<= 2 non-branch ops plus
+  // br.ret, <= 3 ops total, no FrameDestroy) so conditional branches to shared
+  // epilogues predicate directly into `(p) ...; (p) br.ret` and pack into
+  // .mib/.mbb bundles without extra jumps.
+  unsigned MaxTinyRetOps =
+      MBB.getParent()->getFunction().hasMinSize() ? 1U : 2U;
+  if (NumInsts <= MaxTinyRetOps && MBB.isReturnBlock() &&
+      !blockHasFrameDestroy(MBB)) {
     bool AllPredicable = true;
     for (const MachineInstr &MI : MBB) {
       if (MI.isDebugInstr() || MI.isMetaInstruction() || MI.isPosition())
@@ -1930,6 +1955,14 @@ bool IA64InstrInfo::isProfitableToDupForIfCvt(
   unsigned MaxInsts = (MispredictPenalty >= 9) ? 6U : 4U;
   unsigned MaxCycles = (MispredictPenalty >= 9) ? 12U : 8U;
   return NumInsts <= MaxInsts && NumCycles <= MaxCycles;
+}
+
+unsigned
+IA64InstrInfo::getTailDuplicateSize(CodeGenOptLevel OptLevel) const {
+  // Permit tail-duplicating tiny <= 3-op epilogues (`[adds r12] +
+  // [mov.i ar.pfs] + br.ret`) during MachineBlockPlacement at -O2 instead of
+  // jumping unconditionally to a shared epilogue block.
+  return OptLevel >= CodeGenOptLevel::Aggressive ? 4U : 3U;
 }
 
 //===----------------------------------------------------------------------===//
@@ -3597,7 +3630,7 @@ IA64InstrInfo::getHyperblockConfig(const MachineFunction &MF) const {
   Cfg.EnablePredPromotion = EnableIA64PredPromotion;
   Cfg.ArchWidthScale = IsPoulson ? 2.2f : (IsMerced ? 1.0f : 1.5f);
   Cfg.MaxTailDupSize = IsPoulson ? 10U : 8U;
-  Cfg.MaxCodeGrowthPct = 15U;
+  Cfg.MaxCodeGrowthPct = 8U;
   Cfg.MaxExitsPerHyperblock = 6U;
   Cfg.MaxHyperblockInsts = IsPoulson ? 32U : 24U;
   Cfg.ColdExitNumerator = 5U;

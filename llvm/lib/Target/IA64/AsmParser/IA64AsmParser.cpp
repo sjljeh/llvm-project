@@ -1340,16 +1340,32 @@ bool IA64AsmParser::parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc) {
       std::string FullName = ("$" + getTok().getString()).str();
       EndLoc = getTok().getEndLoc();
       getParser().Lex(); // Eat identifier/number suffix.
+      bool HasHash = false;
       if (getLexer().is(AsmToken::Hash)) {
+        HasHash = true;
         EndLoc = getTok().getEndLoc();
         getParser().Lex(); // Eat '#'.
       }
-      auto AliasIt = SymbolAliases.find(FullName);
+      // Split known Windows COFF `@Specifier` suffixes (e.g., `$Ltmp4@IMGREL`),
+      // using rsplit so internal `@` characters inside MSVC labels are kept.
+      // Preserve literal symbol names when explicitly disambiguated with `#`.
+      uint16_t Spec = 0;
+      StringRef NameRef(FullName);
+      if (!HasHash) {
+        if (auto [Base, Suffix] = NameRef.rsplit('@'); !Suffix.empty()) {
+          if (auto SpecOpt =
+                  getContext().getAsmInfo().getSpecifierForName(Suffix)) {
+            NameRef = Base;
+            Spec = static_cast<uint16_t>(*SpecOpt);
+          }
+        }
+      }
+      auto AliasIt = SymbolAliases.find(NameRef);
       StringRef FinalName =
           (AliasIt != SymbolAliases.end()) ? StringRef(AliasIt->second)
-                                           : StringRef(FullName);
+                                           : NameRef;
       MCSymbol *Sym = getContext().getOrCreateSymbol(FinalName);
-      Res = MCSymbolRefExpr::create(Sym, getContext(), DollarLoc);
+      Res = MCSymbolRefExpr::create(Sym, Spec, getContext(), DollarLoc);
       return false;
     }
   }
@@ -1359,26 +1375,36 @@ bool IA64AsmParser::parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc) {
     SMLoc IdentLoc = getLoc();
 
     // Trailing `#` symbol disambiguation (`sym#`, `r1#`), or identifiers
-    // containing `@` (e.g., `foo@bar`) whose suffix is NOT a known MCAsmInfo
-    // specifier (preserving Windows COFF `sym@IMGREL`).
+    // containing `@` (e.g., `foo@bar` or MSVC C++ `?foo@@YAXXZ@IMGREL`).
+    // Use rsplit('@') so internal `@` characters in mangled names are preserved
+    // while trailing known MCAsmInfo specifiers (e.g., `@IMGREL`) are parsed.
     bool HasHash = getLexer().peekTok().is(AsmToken::Hash);
-    bool IsLiteralAtIdent =
-        Ident.contains('@') &&
-        !getContext().getAsmInfo().getSpecifierForName(
-            Ident.split('@').second);
-    if (HasHash || IsLiteralAtIdent) {
-      EndLoc = getTok().getEndLoc();
-      getParser().Lex(); // Eat identifier.
-      if (getLexer().is(AsmToken::Hash)) {
-        EndLoc = getTok().getEndLoc();
-        getParser().Lex(); // Eat '#'.
+    if (HasHash || Ident.contains('@')) {
+      uint16_t Spec = 0;
+      StringRef NameRef = Ident;
+      if (!HasHash) {
+        if (auto [Base, Suffix] = Ident.rsplit('@'); !Suffix.empty()) {
+          if (auto SpecOpt =
+                  getContext().getAsmInfo().getSpecifierForName(Suffix)) {
+            NameRef = Base;
+            Spec = static_cast<uint16_t>(*SpecOpt);
+          }
+        }
       }
-      auto It = SymbolAliases.find(Ident);
-      StringRef FinalName = (It != SymbolAliases.end()) ? StringRef(It->second)
-                                                        : Ident;
-      MCSymbol *Sym = getContext().getOrCreateSymbol(FinalName);
-      Res = MCSymbolRefExpr::create(Sym, getContext(), IdentLoc);
-      return false;
+      if (HasHash || Spec != 0 || Ident.contains('@')) {
+        EndLoc = getTok().getEndLoc();
+        getParser().Lex(); // Eat identifier.
+        if (getLexer().is(AsmToken::Hash)) {
+          EndLoc = getTok().getEndLoc();
+          getParser().Lex(); // Eat '#'.
+        }
+        auto It = SymbolAliases.find(NameRef);
+        StringRef FinalName = (It != SymbolAliases.end()) ? StringRef(It->second)
+                                                          : NameRef;
+        MCSymbol *Sym = getContext().getOrCreateSymbol(FinalName);
+        Res = MCSymbolRefExpr::create(Sym, Spec, getContext(), IdentLoc);
+        return false;
+      }
     }
 
     // Symbolic PSR bitmask constants (`psr.ic`, `psr.i`, `psr.be`, etc.).

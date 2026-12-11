@@ -36,6 +36,7 @@
 #include "IA64InstrInfo.h"
 #include "IA64MachineFunctionInfo.h"
 #include "IA64Subtarget.h"
+#include "MCTargetDesc/IA64BaseInfo.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
@@ -45,6 +46,7 @@
 #include "llvm/CodeGen/MFPropsModifier.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
 #include "llvm/CodeGen/MachineDominators.h"
+#include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
@@ -52,14 +54,18 @@
 #include "llvm/CodeGen/MachineMemOperand.h"
 #include "llvm/CodeGen/MachinePassManager.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
+#include "llvm/CodeGen/PseudoSourceValue.h"
 #include "llvm/CodeGen/TargetFrameLowering.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/PassRegistry.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/MathExtras.h"
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <map>
+#include <string>
 
 #define DEBUG_TYPE "ia64-regalloc-hints"
 
@@ -73,6 +79,12 @@ STATISTIC(NumLoadAntiHintsEmitted,
           "Number of soft load base/dest anti-hint pairs emitted");
 STATISTIC(NumFPPairMatesRecorded,
           "Number of adjacent aligned FP load pairs recorded for parity hints");
+STATISTIC(NumSSPFailReloadsEliminated,
+          "Number of redundant stack-protector FailBB cookie reloads removed");
+STATISTIC(NumGOTLoadsCSEd,
+          "Number of redundant GOT address loads eliminated via dominator CSE");
+STATISTIC(NumGOTLoadsHoisted,
+          "Number of invariant GOT address loads hoisted to loops/dominators");
 
 using namespace llvm;
 
@@ -83,6 +95,14 @@ static cl::opt<bool> EnableIA64SinkTrivialAddr(
 static cl::opt<bool> EnableIA64RegAllocHints(
     "ia64-enable-regalloc-hints", cl::init(true), cl::Hidden,
     cl::desc("Enable IA-64 pre-RA anti-clobber hints, FP parity & IV pre-offset"));
+
+static cl::opt<bool> EnableIA64GOTCSE(
+    "ia64-enable-got-cse", cl::init(true), cl::Hidden,
+    cl::desc("Enable IA-64 pre-RA function-wide GOT load CSE and hoisting"));
+
+static cl::opt<bool> EnableIA64SSPCompact(
+    "ia64-enable-ssp-compact", cl::init(true), cl::Hidden,
+    cl::desc("Enable IA-64 pre-RA stack-protector FailBB cookie reload compaction"));
 
 namespace {
 
@@ -196,6 +216,145 @@ static MachineInstr *cloneTrivialAddr(const TrivialAddrInfo &Info,
 }
 
 //===----------------------------------------------------------------------===//
+// Pre-RA Stack-Protector FailBB Reload Compaction
+//===----------------------------------------------------------------------===//
+
+static bool isStackProtectorSlotLoad(const MachineInstr &MI, int SPFI,
+                                     const MachineRegisterInfo &MRI) {
+  if (MI.getOpcode() != IA64::LD8 || MI.getNumOperands() < 3)
+    return false;
+  if (!MI.getOperand(0).isReg() || !MI.getOperand(0).getReg().isVirtual() ||
+      !MI.getOperand(1).isReg() || !MI.getOperand(1).getReg().isVirtual() ||
+      !MI.getOperand(2).isReg() || MI.getOperand(2).getReg() != IA64::P0)
+    return false;
+  if (MI.hasOrderedMemoryRef() || MI.hasUnmodeledSideEffects() ||
+      !MI.hasOneMemOperand())
+    return false;
+  const MachineMemOperand *MMO = *MI.memoperands_begin();
+  if (!MMO || MMO->isVolatile() || MMO->isAtomic())
+    return false;
+  const auto *FSV =
+      dyn_cast_or_null<FixedStackPseudoSourceValue>(MMO->getPseudoValue());
+  if (!FSV || FSV->getFrameIndex() != SPFI)
+    return false;
+  const MachineInstr *AddrDef = MRI.getVRegDef(MI.getOperand(1).getReg());
+  if (!AddrDef || AddrDef->getOpcode() != IA64::PSEUDO_FI_ADDR ||
+      AddrDef->getNumOperands() < 3 || !AddrDef->getOperand(1).isFI() ||
+      AddrDef->getOperand(1).getIndex() != SPFI ||
+      !AddrDef->getOperand(2).isImm() || AddrDef->getOperand(2).getImm() != 0)
+    return false;
+  return true;
+}
+
+/// Eliminate redundant stack-protector slot reloads in single-predecessor
+/// failure blocks (`__security_check_cookie(slot_val)`): when the sole
+/// predecessor loaded the stack-protector slot immediately before branching to
+/// `FailBB` with no intervening stores or calls, forward that virtual register
+/// directly to `FailBB` and erase the redundant `ld8` (and dead address `adds`).
+static bool compactStackProtectorFailReloads(MachineFunction &MF,
+                                             MachineRegisterInfo &MRI,
+                                             const IA64InstrInfo &TII) {
+  if (!EnableIA64SSPCompact)
+    return false;
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  if (!MFI.hasStackProtectorIndex())
+    return false;
+  int SPFI = MFI.getStackProtectorIndex();
+  bool Changed = false;
+
+  for (MachineBasicBlock &FailBB : MF) {
+    if (FailBB.pred_empty() || &FailBB == &MF.front() || FailBB.isEHPad() ||
+        FailBB.isEHFuncletEntry() || FailBB.hasAddressTaken())
+      continue;
+
+    MachineInstr *FailLoad = nullptr;
+    for (MachineInstr &MI : FailBB) {
+      if (MI.isDebugInstr() || MI.isMetaInstruction() || MI.isPHI())
+        continue;
+      if (isStackProtectorSlotLoad(MI, SPFI, MRI)) {
+        FailLoad = &MI;
+        break;
+      }
+      if (MI.mayStore() || MI.isCall() || MI.isInlineAsm() ||
+          MI.hasUnmodeledSideEffects())
+        break;
+    }
+    if (!FailLoad)
+      continue;
+
+    Register FailVal = FailLoad->getOperand(0).getReg();
+    const TargetRegisterClass *FailRC = MRI.getRegClass(FailVal);
+
+    SmallVector<std::pair<Register, MachineBasicBlock *>, 4> IncomingVals;
+    SmallPtrSet<MachineBasicBlock *, 4> SeenPreds;
+    bool AllPredsReady = true;
+    for (MachineBasicBlock *ParentBB : FailBB.predecessors()) {
+      if (!ParentBB || ParentBB == &FailBB || ParentBB->hasEHPadSuccessor() ||
+          !SeenPreds.insert(ParentBB).second) {
+        AllPredsReady = false;
+        break;
+      }
+      MachineInstr *ParentLoad = nullptr;
+      for (MachineInstr &MI : llvm::reverse(*ParentBB)) {
+        if (MI.isDebugInstr() || MI.isMetaInstruction())
+          continue;
+        if (isStackProtectorSlotLoad(MI, SPFI, MRI)) {
+          ParentLoad = &MI;
+          break;
+        }
+        if (MI.mayStore() || MI.isCall() || MI.isInlineAsm() ||
+            MI.hasUnmodeledSideEffects())
+          break;
+      }
+      if (!ParentLoad) {
+        AllPredsReady = false;
+        break;
+      }
+      Register ParentVal = ParentLoad->getOperand(0).getReg();
+      if (ParentVal == FailVal || MRI.getRegClass(ParentVal) != FailRC) {
+        AllPredsReady = false;
+        break;
+      }
+      IncomingVals.push_back({ParentVal, ParentBB});
+    }
+    if (!AllPredsReady || IncomingVals.empty())
+      continue;
+
+    Register ReplacementReg;
+    if (IncomingVals.size() == 1) {
+      ReplacementReg = IncomingVals[0].first;
+    } else {
+      ReplacementReg = MRI.createVirtualRegister(FailRC);
+      auto PhiMIB = BuildMI(FailBB, FailBB.begin(), FailLoad->getDebugLoc(),
+                            TII.get(TargetOpcode::PHI), ReplacementReg);
+      for (auto [ValReg, PredMBB] : IncomingVals) {
+        PhiMIB.addReg(ValReg).addMBB(PredMBB);
+        clearKillFlagsForVReg(ValReg, MRI);
+      }
+    }
+
+    Register FailAddr = FailLoad->getOperand(1).getReg();
+    MRI.replaceRegWith(FailVal, ReplacementReg);
+    clearKillFlagsForVReg(ReplacementReg, MRI);
+    FailLoad->eraseFromParent();
+
+    if (FailAddr.isVirtual() && MRI.use_nodbg_empty(FailAddr)) {
+      if (MachineInstr *AddrDef = MRI.getVRegDef(FailAddr);
+          AddrDef && AddrDef->getOpcode() == IA64::PSEUDO_FI_ADDR &&
+          AddrDef->getParent() == &FailBB) {
+        MRI.markUsesInDebugValueAsUndef(FailAddr);
+        AddrDef->eraseFromParent();
+      }
+    }
+
+    ++NumSSPFailReloadsEliminated;
+    Changed = true;
+  }
+
+  return Changed;
+}
+
+//===----------------------------------------------------------------------===//
 // Pass 1: IA64SinkTrivialAddrPass (Pre-RA SSA Cross-Call Trivial Addr Sink)
 //===----------------------------------------------------------------------===//
 
@@ -208,13 +367,16 @@ struct IA64SinkTrivialAddrImpl {
       : DomTree(DT), Loops(LI) {}
 
   bool run(MachineFunction &MF) {
-    if (!EnableIA64SinkTrivialAddr)
-      return false;
-
     const IA64Subtarget &STI = MF.getSubtarget<IA64Subtarget>();
     const IA64InstrInfo &TII = *STI.getInstrInfo();
-    const TargetFrameLowering *TFI = STI.getFrameLowering();
     MachineRegisterInfo &MRI = MF.getRegInfo();
+    bool Changed = compactStackProtectorFailReloads(MF, MRI, TII);
+
+    if (!EnableIA64SinkTrivialAddr)
+      return Changed;
+
+    const TargetFrameLowering *TFI = STI.getFrameLowering();
+    const MachineFrameInfo &MFI = MF.getFrameInfo();
 
     // Fast path: only functions with normal calls incur RSE stacked-local cost.
     bool FunctionHasCall = false;
@@ -229,9 +391,8 @@ struct IA64SinkTrivialAddrImpl {
         break;
     }
     if (!FunctionHasCall)
-      return false;
+      return Changed;
 
-    bool Changed = false;
     constexpr unsigned CloneCrossCallThreshold = 8;
     constexpr unsigned MaxClonesPerDef = 4;
 
@@ -393,6 +554,52 @@ struct IA64SinkTrivialAddrImpl {
           if (!isBaseProfitableToExtend(Info, NextCallOrd, UseMBB))
             continue;
 
+          // Cross-MBB sink guard: avoid sinking a single-use trivial address
+          // into a tiny (<= 6-inst) successor block when the consumer feeds a
+          // compare or branch in that block, preventing critical-path
+          // serialization (`adds ;; ld ;; cmp ;; br`) when the predecessor has
+          // free A-slots.
+          if (UseMBB != &MBB && CrossCallVRegs <= 32) {
+            unsigned UseMBBInsts = 0;
+            for (const MachineInstr &UMI : *UseMBB) {
+              if (!UMI.isDebugInstr() && !UMI.isMetaInstruction() &&
+                  !UMI.isPHI())
+                ++UseMBBInsts;
+            }
+            if (UseMBBInsts <= 6) {
+              auto feedsCmpOrBr = [&](const MachineInstr *StartMI) -> bool {
+                if (StartMI->isCompare() || StartMI->isBranch())
+                  return true;
+                for (const MachineOperand &DefMO : StartMI->operands()) {
+                  if (!DefMO.isReg() || !DefMO.isDef() ||
+                      !DefMO.getReg().isVirtual())
+                    continue;
+                  for (const MachineInstr &U :
+                       MRI.use_nodbg_instructions(DefMO.getReg())) {
+                    if (U.getParent() != UseMBB)
+                      continue;
+                    if (U.isCompare() || U.isBranch())
+                      return true;
+                    for (const MachineOperand &UDef : U.operands()) {
+                      if (!UDef.isReg() || !UDef.isDef() ||
+                          !UDef.getReg().isVirtual())
+                        continue;
+                      for (const MachineInstr &U2 :
+                           MRI.use_nodbg_instructions(UDef.getReg())) {
+                        if (U2.getParent() == UseMBB &&
+                            (U2.isCompare() || U2.isBranch()))
+                          return true;
+                      }
+                    }
+                  }
+                }
+                return false;
+              };
+              if (feedsCmpOrBr(UseMI))
+                continue;
+            }
+          }
+
           clearKillFlagsForVReg(Info.Base, MRI);
           MRI.markUsesInDebugValueAsUndef(Info.Dst);
           UseMBB->splice(UseMI->getIterator(), &MBB, Info.MI->getIterator());
@@ -401,10 +608,13 @@ struct IA64SinkTrivialAddrImpl {
           continue;
         }
 
-        // Case 2: Multi-use trivial address when call-crossing pressure > 8.
-        // Clone per post-call segment only if ALL post-call uses can be
-        // rewritten (guaranteeing Info.Dst no longer crosses NextCallOrd).
-        if (CrossCallVRegs <= CloneCrossCallThreshold)
+        // Case 2: Multi-use trivial address when call-crossing pressure > 8,
+        // or for the stack-protector slot PSEUDO_FI_ADDR (so the cookie slot
+        // address does not pin a stacked local across the whole function and
+        // its epilogue `adds` schedules in parallel with `addl @gprel`).
+        bool IsSSPSlotFI = Info.IsFIAddr && MFI.hasStackProtectorIndex() &&
+                           Info.FrameIndex == MFI.getStackProtectorIndex();
+        if (CrossCallVRegs <= CloneCrossCallThreshold && !IsSSPSlotFI)
           continue;
 
         SmallVector<MachineInstr *, 4> PreCallUses;
@@ -430,8 +640,12 @@ struct IA64SinkTrivialAddrImpl {
           }
           PostCallUses.push_back(UseMI);
         }
+        unsigned MaxAllowedClones =
+            (IsSSPSlotFI && CrossCallVRegs <= CloneCrossCallThreshold)
+                ? 2U
+                : MaxClonesPerDef;
         if (!CanRewriteAllPostCall || PostCallUses.empty() ||
-            PostCallUses.size() > MaxClonesPerDef)
+            PostCallUses.size() > MaxAllowedClones)
           continue;
 
         bool BaseOK = Info.HasFixedBase ||
@@ -868,10 +1082,465 @@ static bool hoistLoopPreOffsets(MachineFunction &MF, MachineRegisterInfo &MRI,
   return Changed;
 }
 
+//===----------------------------------------------------------------------===//
+// Pre-RA Function-Wide Invariant GOT Load CSE & Hoisting
+//===----------------------------------------------------------------------===//
+
+static bool isHoistableGOTTargetFlags(unsigned char Flags) {
+  switch (Flags) {
+  case IA64II::MO_NO_FLAG:
+  case IA64II::MO_LTOFF:
+  case IA64II::MO_LTOFFX:
+  case IA64II::MO_FPTR:
+  case IA64II::MO_LTOFF_FPTR:
+  case IA64II::MO_DLLIMPORT:
+    return true;
+  default:
+    return false;
+  }
+}
+
+struct GOTLoadKey {
+  unsigned Opcode = 0;
+  uint8_t OpKind = 0;
+  uint8_t TargetFlags = 0;
+  uintptr_t PtrVal = 0;
+  int IndexVal = 0;
+  int64_t Offset = 0;
+  std::string ExtSym;
+
+  bool operator==(const GOTLoadKey &O) const {
+    return Opcode == O.Opcode && OpKind == O.OpKind &&
+           TargetFlags == O.TargetFlags && PtrVal == O.PtrVal &&
+           IndexVal == O.IndexVal && Offset == O.Offset && ExtSym == O.ExtSym;
+  }
+
+  bool operator<(const GOTLoadKey &O) const {
+    if (Opcode != O.Opcode)
+      return Opcode < O.Opcode;
+    if (OpKind != O.OpKind)
+      return OpKind < O.OpKind;
+    if (TargetFlags != O.TargetFlags)
+      return TargetFlags < O.TargetFlags;
+    if (PtrVal != O.PtrVal)
+      return PtrVal < O.PtrVal;
+    if (IndexVal != O.IndexVal)
+      return IndexVal < O.IndexVal;
+    if (Offset != O.Offset)
+      return Offset < O.Offset;
+    return ExtSym < O.ExtSym;
+  }
+};
+
+static bool extractGOTLoadKey(const MachineInstr &MI, GOTLoadKey &Key) {
+  unsigned Opc = MI.getOpcode();
+  if (Opc != IA64::PSEUDO_LOAD_GLOBAL_ADDR && Opc != IA64::PSEUDO_LOAD_FPTR)
+    return false;
+  if (MI.getNumOperands() < 2 || !MI.getOperand(0).isReg() ||
+      !MI.getOperand(0).getReg().isVirtual())
+    return false;
+
+  const MachineOperand &SymOp = MI.getOperand(1);
+  unsigned char Flags = SymOp.getTargetFlags();
+  if (!isHoistableGOTTargetFlags(Flags))
+    return false;
+
+  Key = GOTLoadKey{};
+  Key.Opcode = Opc;
+  Key.OpKind = static_cast<uint8_t>(SymOp.getType());
+  Key.TargetFlags = Flags;
+
+  switch (SymOp.getType()) {
+  case MachineOperand::MO_GlobalAddress:
+    Key.PtrVal = reinterpret_cast<uintptr_t>(SymOp.getGlobal());
+    Key.Offset = SymOp.getOffset();
+    return true;
+  case MachineOperand::MO_ExternalSymbol:
+    Key.ExtSym = SymOp.getSymbolName();
+    Key.Offset = SymOp.getOffset();
+    return true;
+  case MachineOperand::MO_ConstantPoolIndex:
+    Key.IndexVal = SymOp.getIndex();
+    Key.Offset = SymOp.getOffset();
+    return true;
+  case MachineOperand::MO_JumpTableIndex:
+    Key.IndexVal = SymOp.getIndex();
+    return true;
+  case MachineOperand::MO_BlockAddress:
+    Key.PtrVal = reinterpret_cast<uintptr_t>(SymOp.getBlockAddress());
+    Key.Offset = SymOp.getOffset();
+    return true;
+  default:
+    return false;
+  }
+}
+
+static unsigned estimateMaxCrossCallGRPressure(const MachineFunction &MF,
+                                               const MachineRegisterInfo &MRI) {
+  unsigned MaxCrossCall = 0;
+  for (const MachineBasicBlock &MBB : MF) {
+    DenseMap<const MachineInstr *, unsigned> Ord;
+    SmallVector<unsigned, 8> Calls;
+    unsigned Cur = 0;
+    for (const MachineInstr &MI : MBB) {
+      Ord[&MI] = Cur;
+      if (isNormalCall(MI))
+        Calls.push_back(Cur);
+      ++Cur;
+    }
+    if (Calls.empty())
+      continue;
+    unsigned FirstCall = Calls.front();
+    unsigned LastCall = Calls.back();
+    unsigned LocalCross = 0;
+    for (const MachineInstr &MI : MBB) {
+      unsigned DefOrd = Ord[&MI];
+      if (DefOrd >= LastCall)
+        break;
+      if (MI.isDebugInstr() || MI.isMetaInstruction())
+        continue;
+      auto CallIt = llvm::upper_bound(Calls, DefOrd);
+      if (CallIt == Calls.end())
+        continue;
+      unsigned NextCall = *CallIt;
+      for (const MachineOperand &MO : MI.operands()) {
+        if (!MO.isReg() || !MO.isDef() || !MO.getReg().isVirtual())
+          continue;
+        Register VReg = MO.getReg();
+        if (MRI.getRegClass(VReg) != &IA64::GRRegClass)
+          continue;
+        bool Crosses = false;
+        for (const MachineInstr &UseMI : MRI.use_nodbg_instructions(VReg)) {
+          if (UseMI.getParent() != &MBB) {
+            Crosses = true;
+            break;
+          }
+          auto UIt = Ord.find(&UseMI);
+          if (UIt != Ord.end() && UIt->second > NextCall) {
+            Crosses = true;
+            break;
+          }
+        }
+        if (Crosses) {
+          ++LocalCross;
+          break;
+        }
+      }
+    }
+    // Also include PHI defs in this block that survive past FirstCall.
+    for (const MachineInstr &PHI : MBB.phis()) {
+      Register VReg = PHI.getOperand(0).getReg();
+      if (!VReg.isVirtual() || MRI.getRegClass(VReg) != &IA64::GRRegClass)
+        continue;
+      for (const MachineInstr &UseMI : MRI.use_nodbg_instructions(VReg)) {
+        if (UseMI.getParent() != &MBB) {
+          ++LocalCross;
+          break;
+        }
+        auto UIt = Ord.find(&UseMI);
+        if (UIt != Ord.end() && UIt->second > FirstCall) {
+          ++LocalCross;
+          break;
+        }
+      }
+    }
+    MaxCrossCall = std::max(MaxCrossCall, LocalCross);
+  }
+  return MaxCrossCall;
+}
+
+/// Pre-RA SSA function-wide GOT-load CSE & hoisting for IA-64.
+/// Because `PSEUDO_LOAD_GLOBAL_ADDR` / `PSEUDO_LOAD_FPTR` carry implicit
+/// `Uses = [R1]` and external calls clobber `R1`, generic MachineCSE /
+/// MachineLICM cannot hoist or CSE identical GOT loads across calls or blocks.
+/// Under the Intel SCRA psABI, `r1` (GP) is restored to the function's entry GP
+/// before every GP-relative use, so GOT loads of the same symbol/offset produce
+/// an invariant address throughout the function.
+static bool hoistAndCSEInvariantGOTLoads(MachineFunction &MF,
+                                         MachineRegisterInfo &MRI,
+                                         const IA64Subtarget &STI,
+                                         const IA64InstrInfo &TII,
+                                         const MachineDominatorTree *DomTree,
+                                         const MachineLoopInfo *Loops) {
+  if (!EnableIA64GOTCSE || !DomTree || MF.empty() || MF.hasEHFunclets() ||
+      MF.getFunction().hasFnAttribute(Attribute::Naked) || STI.hasAutoPIC())
+    return false;
+
+  const TargetRegisterInfo *TRI = STI.getRegisterInfo();
+  bool FunctionHasCall = false;
+  for (const MachineBasicBlock &MBB : MF) {
+    for (const MachineInstr &MI : MBB) {
+      if (MI.getOpcode() == IA64::PSEUDO_SETREG) {
+        if (MI.getNumOperands() < 1 || !MI.getOperand(0).isImm() ||
+            MI.getOperand(0).getImm() == 1025)
+          return false;
+      }
+      if (!MI.isCall() && MI.modifiesRegister(IA64::R1, TRI))
+        return false;
+      if (isNormalCall(MI))
+        FunctionHasCall = true;
+    }
+  }
+
+  unsigned EstStackedGRs =
+      FunctionHasCall ? estimateMaxCrossCallGRPressure(MF, MRI) : 0U;
+  constexpr unsigned MaxStackedGRBudget = 48;
+  constexpr unsigned MaxCrossCallHoistsPerFunc = 16;
+  unsigned AddedCrossCallGRs = 0;
+
+  auto canExtendCrossCall = [&]() -> bool {
+    if (!FunctionHasCall)
+      return true;
+    return EstStackedGRs + AddedCrossCallGRs < MaxStackedGRBudget &&
+           AddedCrossCallGRs < MaxCrossCallHoistsPerFunc;
+  };
+
+  bool Changed = false;
+
+  // Step 1: Hoist loop-header GOT loads out of loops to their preheaders.
+  if (Loops && canExtendCrossCall()) {
+    SmallVector<MachineInstr *, 16> HeaderGOTs;
+    for (MachineBasicBlock &MBB : MF) {
+      if (MBB.isEHPad() || MBB.isEHFuncletEntry())
+        continue;
+      MachineLoop *L = Loops->getLoopFor(&MBB);
+      if (!L || L->getHeader() != &MBB)
+        continue;
+      for (MachineInstr &MI : MBB) {
+        GOTLoadKey Key;
+        if (extractGOTLoadKey(MI, Key))
+          HeaderGOTs.push_back(&MI);
+      }
+    }
+
+    for (MachineInstr *MI : HeaderGOTs) {
+      if (!canExtendCrossCall())
+        break;
+      MachineBasicBlock *CurMBB = MI->getParent();
+      MachineLoop *L = Loops->getLoopFor(CurMBB);
+      MachineBasicBlock *TargetPreheader = nullptr;
+      while (L && L->getHeader() == CurMBB) {
+        MachineBasicBlock *PH = L->getLoopPreheader();
+        if (!PH || PH->isEHPad() || PH->isEHFuncletEntry() ||
+            PH->hasEHPadSuccessor())
+          break;
+        TargetPreheader = PH;
+        CurMBB = PH;
+        L = L->getParentLoop();
+      }
+      if (!TargetPreheader || TargetPreheader == MI->getParent())
+        continue;
+      Register Dst = MI->getOperand(0).getReg();
+      clearKillFlagsForVReg(Dst, MRI);
+      MI->setDebugLoc(DebugLoc());
+      TargetPreheader->splice(TargetPreheader->getFirstTerminator(),
+                              MI->getParent(), MI->getIterator());
+      if (FunctionHasCall)
+        ++AddedCrossCallGRs;
+      ++NumGOTLoadsHoisted;
+      Changed = true;
+    }
+  }
+
+  // Step 2: Collect all remaining hoistable GOT loads, grouped by GOTLoadKey,
+  // and sort groups by occurrence count descending so the most-duplicated
+  // symbols receive priority within the stacked-GR budget.
+  struct KeyGroup {
+    GOTLoadKey Key;
+    SmallVector<MachineInstr *, 8> Insts;
+  };
+  SmallVector<KeyGroup, 16> Groups;
+  std::map<GOTLoadKey, size_t> KeyToGroupIdx;
+
+  // Walk blocks in dominator-tree preorder so dominating occurrences naturally
+  // precede dominated occurrences.
+  SmallVector<MachineBasicBlock *, 32> PreorderMBBs;
+  if (const MachineDomTreeNode *Root = DomTree->getRootNode()) {
+    SmallVector<const MachineDomTreeNode *, 32> Stack;
+    Stack.push_back(Root);
+    while (!Stack.empty()) {
+      const MachineDomTreeNode *Node = Stack.pop_back_val();
+      PreorderMBBs.push_back(Node->getBlock());
+      SmallVector<const MachineDomTreeNode *, 8> Children(Node->begin(),
+                                                          Node->end());
+      for (const MachineDomTreeNode *Child : llvm::reverse(Children))
+        Stack.push_back(Child);
+    }
+  }
+
+  for (MachineBasicBlock *MBB : PreorderMBBs) {
+    if (MBB->isEHPad() || MBB->isEHFuncletEntry())
+      continue;
+    for (MachineInstr &MI : *MBB) {
+      GOTLoadKey Key;
+      if (!extractGOTLoadKey(MI, Key))
+        continue;
+      auto It = KeyToGroupIdx.find(Key);
+      if (It == KeyToGroupIdx.end()) {
+        size_t Idx = Groups.size();
+        KeyToGroupIdx.emplace(Key, Idx);
+        Groups.push_back({std::move(Key), {&MI}});
+      } else {
+        Groups[It->second].Insts.push_back(&MI);
+      }
+    }
+  }
+
+  SmallVector<size_t, 16> Order;
+  for (size_t I = 0; I < Groups.size(); ++I) {
+    if (Groups[I].Insts.size() >= 2)
+      Order.push_back(I);
+  }
+  llvm::stable_sort(Order, [&](size_t A, size_t B) {
+    return Groups[A].Insts.size() > Groups[B].Insts.size();
+  });
+
+  auto hasCallBetweenInSameMBB = [](const MachineInstr *A,
+                                    const MachineInstr *B) -> bool {
+    for (auto It = std::next(A->getIterator()), End = B->getIterator();
+         It != End; ++It) {
+      if (isNormalCall(*It))
+        return true;
+    }
+    return false;
+  };
+
+  for (size_t GIdx : Order) {
+    KeyGroup &G = Groups[GIdx];
+
+    // Step 2A: Dominator-tree CSE (zero speculation).
+    SmallVector<MachineInstr *, 8> SurvivingRoots;
+    bool AccountedForGroup = false;
+    for (MachineInstr *MI : G.Insts) {
+      MachineInstr *DomMI = nullptr;
+      for (MachineInstr *Cand : SurvivingRoots) {
+        if (Cand->getParent() == MI->getParent() ||
+            (!Cand->getParent()->hasEHPadSuccessor() &&
+             DomTree->dominates(Cand->getParent(), MI->getParent()))) {
+          DomMI = Cand;
+          break;
+        }
+      }
+      if (!DomMI) {
+        SurvivingRoots.push_back(MI);
+        continue;
+      }
+
+      bool CrossesCall = FunctionHasCall &&
+                         (DomMI->getParent() != MI->getParent() ||
+                          hasCallBetweenInSameMBB(DomMI, MI));
+      if (CrossesCall && !AccountedForGroup && !canExtendCrossCall()) {
+        SurvivingRoots.push_back(MI);
+        continue;
+      }
+
+      Register DomDst = DomMI->getOperand(0).getReg();
+      Register DupDst = MI->getOperand(0).getReg();
+      if (MRI.getRegClass(DomDst) != MRI.getRegClass(DupDst)) {
+        SurvivingRoots.push_back(MI);
+        continue;
+      }
+
+      MRI.replaceRegWith(DupDst, DomDst);
+      clearKillFlagsForVReg(DomDst, MRI);
+      MI->eraseFromParent();
+      if (CrossesCall && !AccountedForGroup) {
+        ++AddedCrossCallGRs;
+        AccountedForGroup = true;
+      }
+      ++NumGOTLoadsCSEd;
+      Changed = true;
+    }
+
+    // Step 2B: Nearest-common-dominator hoisting across >= 2 mutually
+    // non-dominating sibling blocks when profitable and within GR budget.
+    if (SurvivingRoots.size() < 2)
+      continue;
+    if (FunctionHasCall && !AccountedForGroup && !canExtendCrossCall())
+      continue;
+
+    MachineBasicBlock *NCD = SurvivingRoots[0]->getParent();
+    SmallPtrSet<MachineBasicBlock *, 8> RootMBBs;
+    for (MachineInstr *R : SurvivingRoots) {
+      RootMBBs.insert(R->getParent());
+      NCD = DomTree->findNearestCommonDominator(NCD, R->getParent());
+      if (!NCD)
+        break;
+    }
+    if (!NCD || NCD->isEHPad() || NCD->isEHFuncletEntry() ||
+        NCD->hasEHPadSuccessor() || RootMBBs.contains(NCD))
+      continue;
+
+    // Avoid speculating onto a fast path that never uses the symbol:
+    // require either all successors of NCD are covered by RootMBBs (zero
+    // speculation), or >= 3 distinct blocks under a non-entry NCD, or >= 4
+    // distinct blocks under entry.
+    bool AllNCDSuccsCovered =
+        !NCD->succ_empty() &&
+        llvm::all_of(NCD->successors(), [&](MachineBasicBlock *Succ) {
+          return RootMBBs.contains(Succ);
+        });
+    bool Profitable =
+        AllNCDSuccsCovered ||
+        (SurvivingRoots.size() >= 3 && NCD != &MF.front()) ||
+        (SurvivingRoots.size() >= 4);
+    if (!Profitable)
+      continue;
+
+    // Never hoist into a deeper loop than the shallowest root.
+    if (Loops) {
+      unsigned NCDDepth = Loops->getLoopDepth(NCD);
+      unsigned MinRootDepth = ~0U;
+      for (MachineInstr *R : SurvivingRoots)
+        MinRootDepth = std::min(MinRootDepth, Loops->getLoopDepth(R->getParent()));
+      if (NCDDepth > MinRootDepth)
+        continue;
+    }
+
+    // Verify all SurvivingRoots share a compatible register subclass (e.g.,
+    // GR0_3 vs GR) so replacing all defs with HoistedDst preserves constraints.
+    MachineInstr *Proto = SurvivingRoots[0];
+    const TargetRegisterClass *CommonRC =
+        MRI.getRegClass(Proto->getOperand(0).getReg());
+    for (MachineInstr *R : SurvivingRoots) {
+      const TargetRegisterClass *RC =
+          MRI.getRegClass(R->getOperand(0).getReg());
+      CommonRC = TRI->getCommonSubClass(CommonRC, RC);
+      if (!CommonRC)
+        break;
+    }
+    if (!CommonRC)
+      continue;
+
+    Register HoistedDst = MRI.createVirtualRegister(CommonRC);
+    BuildMI(*NCD, NCD->getFirstTerminator(), DebugLoc(),
+            TII.get(Proto->getOpcode()), HoistedDst)
+        .add(Proto->getOperand(1));
+
+    for (MachineInstr *R : SurvivingRoots) {
+      Register OldDst = R->getOperand(0).getReg();
+      MRI.replaceRegWith(OldDst, HoistedDst);
+      R->eraseFromParent();
+    }
+    clearKillFlagsForVReg(HoistedDst, MRI);
+
+    if (FunctionHasCall && !AccountedForGroup)
+      ++AddedCrossCallGRs;
+    ++NumGOTLoadsHoisted;
+    NumGOTLoadsCSEd += static_cast<unsigned>(SurvivingRoots.size() - 1);
+    Changed = true;
+  }
+
+  return Changed;
+}
+
 struct IA64RegAllocHintsImpl {
+  const MachineDominatorTree *DomTree;
   const MachineLoopInfo *Loops;
 
-  explicit IA64RegAllocHintsImpl(const MachineLoopInfo *LI) : Loops(LI) {}
+  IA64RegAllocHintsImpl(const MachineDominatorTree *DT,
+                       const MachineLoopInfo *LI)
+      : DomTree(DT), Loops(LI) {}
 
   bool run(MachineFunction &MF) {
     if (!EnableIA64RegAllocHints)
@@ -883,6 +1552,9 @@ struct IA64RegAllocHintsImpl {
     IA64MachineFunctionInfo *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>();
 
     bool Changed = false;
+
+    // 0. Function-wide invariant GOT load CSE & hoisting.
+    Changed |= hoistAndCSEInvariantGOTLoads(MF, MRI, STI, TII, DomTree, Loops);
 
     // 1. SSA loop pre-offset hoisting (unlocks `ld [rIV'], stride`).
     if (Loops)
@@ -1075,17 +1747,20 @@ public:
 
   void getAnalysisUsage(AnalysisUsage &AU) const override {
     AU.setPreservesCFG();
+    AU.addRequired<MachineDominatorTreeWrapperPass>();
+    AU.addPreserved<MachineDominatorTreeWrapperPass>();
     AU.addRequired<MachineLoopInfoWrapperPass>();
     AU.addPreserved<MachineLoopInfoWrapperPass>();
-    AU.addPreserved<MachineDominatorTreeWrapperPass>();
     MachineFunctionPass::getAnalysisUsage(AU);
   }
 
   bool runOnMachineFunction(MachineFunction &MF) override {
     if (skipFunction(MF.getFunction()))
       return false;
+    const auto *DomTree =
+        &getAnalysis<MachineDominatorTreeWrapperPass>().getDomTree();
     const auto *Loops = &getAnalysis<MachineLoopInfoWrapperPass>().getLI();
-    IA64RegAllocHintsImpl Impl(Loops);
+    IA64RegAllocHintsImpl Impl(DomTree, Loops);
     return Impl.run(MF);
   }
 };
@@ -1104,6 +1779,7 @@ INITIALIZE_PASS_END(IA64SinkTrivialAddrLegacy, "ia64-sink-trivial-addr",
 
 INITIALIZE_PASS_BEGIN(IA64RegAllocHintsLegacy, "ia64-regalloc-hints",
                       "IA-64 Pre-RA Anti-Clobber & Parity Hints", false, false)
+INITIALIZE_PASS_DEPENDENCY(MachineDominatorTreeWrapperPass)
 INITIALIZE_PASS_DEPENDENCY(MachineLoopInfoWrapperPass)
 INITIALIZE_PASS_END(IA64RegAllocHintsLegacy, "ia64-regalloc-hints",
                     "IA-64 Pre-RA Anti-Clobber & Parity Hints", false, false)
@@ -1136,8 +1812,9 @@ PreservedAnalyses
 IA64RegAllocHintsPass::run(MachineFunction &MF,
                            MachineFunctionAnalysisManager &MFAM) {
   MFPropsModifier _(*this, MF);
+  const auto *DomTree = &MFAM.getResult<MachineDominatorTreeAnalysis>(MF);
   const auto *Loops = &MFAM.getResult<MachineLoopAnalysis>(MF);
-  IA64RegAllocHintsImpl Impl(Loops);
+  IA64RegAllocHintsImpl Impl(DomTree, Loops);
   if (!Impl.run(MF))
     return PreservedAnalyses::all();
   PreservedAnalyses PA = getMachineFunctionPassPreservedAnalyses();

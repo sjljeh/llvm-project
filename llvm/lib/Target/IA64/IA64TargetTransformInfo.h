@@ -141,6 +141,10 @@ public:
       const TargetLibraryInfo *TLibInfo = nullptr,
       ArrayRef<const Value *> Scalars = {}) const override;
 
+  InstructionCost getIntrinsicInstrCost(
+      const IntrinsicCostAttributes &ICA,
+      TTI::TargetCostKind CostKind) const override;
+
   InstructionCost getCmpSelInstrCost(
       unsigned Opcode, Type *ValTy, Type *CondTy, CmpInst::Predicate VecPred,
       TTI::TargetCostKind CostKind,

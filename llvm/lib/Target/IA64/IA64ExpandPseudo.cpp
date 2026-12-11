@@ -170,6 +170,15 @@ static void expandLoadSymbolAddr(MachineBasicBlock &MBB, MachineInstr &MI,
   unsigned char Flags = SymOp.getTargetFlags();
   bool IsFptr = (MI.getOpcode() == IA64::PSEUDO_LOAD_FPTR);
 
+  auto makeGotMMO = [&]() -> MachineMemOperand * {
+    MachineFunction &MF = *MBB.getParent();
+    return MF.getMachineMemOperand(
+        MachinePointerInfo::getGOT(MF),
+        MachineMemOperand::MOLoad | MachineMemOperand::MOInvariant |
+            MachineMemOperand::MODereferenceable,
+        8, Align(8));
+  };
+
   if (IsFptr) {
     unsigned char AddlFlags = IA64II::MO_LTOFF;
     if (Flags == IA64II::MO_DLLIMPORT)
@@ -187,6 +196,7 @@ static void expandLoadSymbolAddr(MachineBasicBlock &MBB, MachineInstr &MI,
         .addReg(DstReg, FinalDstState)
         .addReg(DstReg)
         .addReg(IA64::P0)
+        .addMemOperand(makeGotMMO())
         .setMIFlags(MIFlags);
     return;
   }
@@ -226,7 +236,7 @@ static void expandLoadSymbolAddr(MachineBasicBlock &MBB, MachineInstr &MI,
                   .addReg(DstReg, FinalDstState)
                   .addReg(DstReg);
     addSymOperandWithFlags(Ld, SymOp, IA64II::MO_NO_FLAG);
-    Ld.addReg(IA64::P0).setMIFlags(MIFlags);
+    Ld.addReg(IA64::P0).addMemOperand(makeGotMMO()).setMIFlags(MIFlags);
     return;
   }
 
@@ -243,6 +253,7 @@ static void expandLoadSymbolAddr(MachineBasicBlock &MBB, MachineInstr &MI,
       .addReg(DstReg, FinalDstState)
       .addReg(DstReg)
       .addReg(IA64::P0)
+      .addMemOperand(makeGotMMO())
       .setMIFlags(MIFlags);
 }
 

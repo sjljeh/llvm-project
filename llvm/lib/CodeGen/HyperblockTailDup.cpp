@@ -95,6 +95,47 @@ float computeBlockHazardChar(const MachineBasicBlock &MBB) {
   return Char;
 }
 
+/// Check whether \p MBB is compatible with downstream IfConversion predication:
+/// reject blocks containing calls, inline asm, indirect branches, traps,
+/// ordered memory operations, unmodeled side effects, non-branch barriers,
+/// already-predicated instructions (which IfConverter marks IsUnpredicable),
+/// unanalyzable conditional branches, or unpredicable instructions.
+/// Conditional branch terminators are allowed only when \p AllowCondBranchTerm
+/// is true (e.g., a hammock tail block or superblock continuation).
+bool isPredicationViableBlock(MachineBasicBlock &MBB,
+                              const TargetInstrInfo *TII,
+                              bool AllowCondBranchTerm) {
+  bool CheckedCondBranch = false;
+  for (const MachineInstr &MI : MBB) {
+    if (MI.isDebugInstr() || MI.isMetaInstruction() || MI.isPosition() ||
+        MI.isPHI())
+      continue;
+    if (MI.isCall() || MI.isInlineAsm() || MI.isIndirectBranch() ||
+        MI.hasUnmodeledSideEffects() || MI.hasOrderedMemoryRef() ||
+        MI.getDesc().isTrap())
+      return false;
+    if (MI.isConditionalBranch()) {
+      if (!AllowCondBranchTerm)
+        return false;
+      if (!CheckedCondBranch) {
+        MachineBasicBlock *TBB = nullptr;
+        MachineBasicBlock *FBB = nullptr;
+        SmallVector<MachineOperand, 4> Cond;
+        if (TII->analyzeBranch(MBB, TBB, FBB, Cond, /*AllowModify=*/false))
+          return false;
+        CheckedCondBranch = true;
+      }
+      continue;
+    }
+    if (MI.isTerminator() && MI.isBarrier() && !MI.isUnconditionalBranch() &&
+        !MI.isReturn())
+      return false;
+    if (TII->isPredicated(MI) || !TII->isPredicable(MI))
+      return false;
+  }
+  return true;
+}
+
 /// Check if \p MBB is legally duplicable as a post-RA merge block and return
 /// its non-meta instruction count in \p NumOps.
 bool isLegallyDuplicableMerge(MachineBasicBlock &MBB,
@@ -264,29 +305,47 @@ public:
 
       if (!HotPreds.empty() && !ExcludedPreds.empty() &&
           ExcludedPreds.size() <= 2) {
-        for (MachineBasicBlock *C : ExcludedPreds) {
-          if (Duplicator.canTailDuplicate(M, C))
-            CandPreds.push_back(C);
-        }
-        if (!CandPreds.empty()) {
-          KeepPred = HotPreds.front();
-          IsSideEntrance = true;
+        // Predication-viability pre-check: avoid permanently duplicating merge
+        // block M into side-entrance predecessors unless M itself is free of
+        // unpredicable instructions/calls/barriers AND the hot hammock arms
+        // are viable for downstream IfConversion.
+        bool MergeViable = isPredicationViableBlock(
+            *M, TII, /*AllowCondBranchTerm=*/HotPreds.size() >= 2);
+        // When HotPreds.size() == 1, the single hot predecessor is a hammock
+        // header (not itself predicated by IfConverter); only require hot
+        // hammock arms to be predication-viable when there are >= 2 hot arms.
+        bool HotArmsViable =
+            MergeViable &&
+            (HotPreds.size() < 2 ||
+             llvm::all_of(HotPreds, [&](MachineBasicBlock *HP) {
+               return isPredicationViableBlock(*HP, TII,
+                                               /*AllowCondBranchTerm=*/true);
+             }));
+        if (HotArmsViable) {
+          for (MachineBasicBlock *C : ExcludedPreds) {
+            if (Duplicator.canTailDuplicate(M, C))
+              CandPreds.push_back(C);
+          }
+          if (!CandPreds.empty()) {
+            KeepPred = HotPreds.front();
+            IsSideEntrance = true;
+          }
         }
       }
 
       // Condition 2: Selective node splitting for strongly unbalanced
       // intra-hyperblock merges (max(FSV) / min(FSV) >= NodeSplitFSVRatio).
-      // Never split a merge block that contains a call (which would destroy
-      // if-convertibility of BestHot->Pred) or a 2-pred diamond merge whose
-      // two arms share a single common parent (leaving it intact for
-      // IfConverter to predicate as a diamond / 1-cold-exit diamond).
-      bool MergeHasCall = llvm::any_of(
-          *M, [](const MachineInstr &MI) { return MI.isCall(); });
+      // Never split a merge block that contains a call or unpredicable barrier
+      // (which would destroy if-convertibility of BestHot->Pred) or a 2-pred
+      // diamond merge whose two arms share a single common parent (leaving it
+      // intact for IfConverter to predicate as a diamond / 1-cold-exit diamond).
+      bool MergeViableForSplit =
+          isPredicationViableBlock(*M, TII, /*AllowCondBranchTerm=*/true);
       bool IsTwoArmDiamondMerge =
           Preds.size() == 2 && Preds[0].Pred->pred_size() == 1 &&
           Preds[1].Pred->pred_size() == 1 &&
           *Preds[0].Pred->pred_begin() == *Preds[1].Pred->pred_begin();
-      if (CandPreds.empty() && !MergeHasCall && !IsTwoArmDiamondMerge &&
+      if (CandPreds.empty() && MergeViableForSplit && !IsTwoArmDiamondMerge &&
           Cfg.NodeSplitFSVRatio > 1.0f) {
         const PredMetric *BestHot = nullptr;
         const PredMetric *WorstSlow = nullptr;
