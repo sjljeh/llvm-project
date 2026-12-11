@@ -139,6 +139,7 @@ public:
     if (getOptLevel() != CodeGenOptLevel::None && isIA64IfCvtEnabled()) {
       addPass(createIA64PrepareIfCvtPass());
       addPass(&IfConverterID);
+      addPass(&MachinePredicateRenamerID);
     }
   }
 

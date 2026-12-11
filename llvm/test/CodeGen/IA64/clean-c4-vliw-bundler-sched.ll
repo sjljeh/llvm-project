@@ -331,7 +331,8 @@ t2:
 ; 12. Cross-block single-predecessor NOP-slot filling (Case B speculative
 ;     hoist): pure non-trapping GR ALU (`adds r14 = 19, r34`) whose def is dead
 ;     on `%taken` hoists into `%entry`'s open M1 NOP slot before `(p6) br.cond`.
-define i64 @pred_nop_fill_spec(i64 %a, i64 %b, i64 %x, i64 %y) {
+;     Uses an indirect call in `%fall` so IfConversion leaves the branch intact.
+define i64 @pred_nop_fill_spec(i64 %a, i64 %b, i64 %x, i64 %y, ptr %fn) {
 ; COMMON-LABEL: .proc .pred_nop_fill_spec
 ; IT2:          .body
 ; IT2-NEXT:     { .mmb
@@ -351,7 +352,7 @@ entry:
 fall:
   %s0 = add i64 %x, 19
   %s1 = xor i64 %s0, %y
-  call void @external_callee(i64 %s1)
+  call void %fn(i64 %s1)
   ret i64 %s1
 taken:
   ret i64 %a

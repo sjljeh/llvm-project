@@ -87,6 +87,12 @@ public:
   bool isPredicated(const MachineInstr &MI) const override;
   bool isPredicable(const MachineInstr &MI) const override;
   bool hasPredicatePartitionGraph() const override { return true; }
+  bool enableHyperblockIfConversion() const override { return true; }
+  bool isCallPredicable(const MachineInstr &MI) const override;
+  bool isPredRegCalleeSaved(const MachineFunction &MF,
+                            MCRegister PReg) const override;
+  ArrayRef<MCPhysReg> getScratchPredicatePool() const override;
+  unsigned getBranchMispredictPenalty() const override { return 6; }
   Register extractPredicate(const MachineInstr &MI,
                             bool &IsInverted) const override;
   PredicateDefInfo

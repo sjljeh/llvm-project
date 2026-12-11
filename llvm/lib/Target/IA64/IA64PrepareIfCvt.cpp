@@ -25,6 +25,7 @@
 
 #include "IA64.h"
 #include "IA64InstrInfo.h"
+#include "IA64MachineFunctionInfo.h"
 #include "IA64Subtarget.h"
 #include "MCTargetDesc/IA64BaseInfo.h"
 #include "llvm/ADT/SmallSet.h"
@@ -33,6 +34,7 @@
 #include "llvm/CodeGen/LivePhysRegs.h"
 #include "llvm/CodeGen/MFPropsModifier.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
+#include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachinePassManager.h"
@@ -86,14 +88,15 @@ static bool isUncondBranchInstr(const MachineInstr &MI) {
 /// clobbers \p PReg, and \p DefMI itself does not read \p PReg.
 static bool isPredCleanAfterDef(const MachineBasicBlock &MBB,
                                 MachineBasicBlock::const_iterator DefIt,
-                                MCRegister PReg,
+                                MCRegister PReg, const IA64InstrInfo &TII,
                                 const TargetRegisterInfo *TRI) {
   if (DefIt->readsRegister(PReg, TRI))
     return false;
   for (auto It = std::next(DefIt), End = MBB.end(); It != End; ++It) {
     if (It->isDebugInstr() || It->isMetaInstruction())
       continue;
-    if (It->readsRegister(PReg, TRI) || It->killsRegister(PReg, TRI) ||
+    if (TII.isPredicateBarrier(*It) || It->readsRegister(PReg, TRI) ||
+        It->killsRegister(PReg, TRI) ||
         IA64InstrInfo::instrClobbersPredReg(*It, PReg, TRI))
       return false;
   }
@@ -124,13 +127,65 @@ collectSuccClobberedScratchPreds(const MachineBasicBlock &MBB,
   return Clobbered;
 }
 
+/// Return true if any immediate successor of \p MBB contains a predicable call.
+static bool succHasPredicableCall(const MachineBasicBlock &MBB,
+                                  const IA64InstrInfo &TII) {
+  for (const MachineBasicBlock *Succ : MBB.successors()) {
+    for (const MachineInstr &MI : *Succ) {
+      if (TII.isCallPredicable(MI))
+        return true;
+    }
+  }
+  return false;
+}
+
+/// Collect callee-saved predicate registers that are already saved in \p MF's
+/// prologue/epilogue CalleeSavedInfo (never returns unsaved CSR predicates).
+static SmallVector<MCRegister, 8>
+collectSavedCSRPreds(const MachineFunction &MF, const IA64InstrInfo &TII) {
+  SmallVector<MCRegister, 8> Saved;
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  if (!MFI.isCalleeSavedInfoValid())
+    return Saved;
+  const auto *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>();
+  if (!IA64MFI || !IA64MFI->getNeedsPrSave())
+    return Saved;
+  for (const CalleeSavedInfo &CS : MFI.getCalleeSavedInfo()) {
+    MCRegister Reg = CS.getReg();
+    if (TII.isPredRegCalleeSaved(MF, Reg) && !llvm::is_contained(Saved, Reg))
+      Saved.push_back(Reg);
+  }
+  return Saved;
+}
+
+static bool isPredUsedOrClobberedInSuccs(const MachineBasicBlock &MBB,
+                                         MCRegister PReg,
+                                         const IA64InstrInfo &TII,
+                                         const TargetRegisterInfo *TRI) {
+  for (const MachineBasicBlock *Succ : MBB.successors()) {
+    if (Succ->isLiveIn(PReg))
+      return true;
+    for (const MachineInstr &MI : *Succ) {
+      if (MI.isDebugInstr() || MI.isMetaInstruction())
+        continue;
+      if (TII.isPredicateBarrier(MI) || MI.readsRegister(PReg, TRI) ||
+          IA64InstrInfo::instrClobbersPredReg(MI, PReg, TRI))
+        return true;
+    }
+  }
+  return false;
+}
+
 static bool runIA64PrepareIfCvt(MachineFunction &MF) {
   const MachineRegisterInfo &MRI = MF.getRegInfo();
   if (!MF.getProperties().hasNoVRegs() || !MRI.tracksLiveness())
     return false;
 
   const IA64Subtarget &STI = MF.getSubtarget<IA64Subtarget>();
+  const IA64InstrInfo &TII = *STI.getInstrInfo();
   const TargetRegisterInfo *TRI = STI.getRegisterInfo();
+  const SmallVector<MCRegister, 8> SavedCSRPreds =
+      collectSavedCSRPreds(MF, TII);
   bool Changed = false;
 
   for (MachineBasicBlock &MBB : MF) {
@@ -219,12 +274,43 @@ static bool runIA64PrepareIfCvt(MachineFunction &MF) {
     LivePhysRegs LiveOut(*TRI);
     LiveOut.addLiveOuts(MBB);
 
+    // When a successor contains a predicable call and this function already
+    // saves callee-saved predicates in CSI, prefer an already-saved free CSR
+    // predicate for the complement so it survives a predicated call across
+    // arms. Never touch unsaved CSR predicates.
+    const bool SuccHasCall =
+        !SavedCSRPreds.empty() && succHasPredicableCall(MBB, TII);
+    if (SuccHasCall) {
+      MCRegister ChosenCSR;
+      for (MCRegister Cand : SavedCSRPreds) {
+        if (Cand == PredReg)
+          continue;
+        if (!LiveOut.available(MRI, Cand))
+          continue;
+        if (!isPredCleanAfterDef(MBB, MachineBasicBlock::const_iterator(*DefIt),
+                                 Cand, TII, TRI))
+          continue;
+        if (isPredUsedOrClobberedInSuccs(MBB, Cand, TII, TRI))
+          continue;
+        ChosenCSR = Cand;
+        break;
+      }
+      if (ChosenCSR) {
+        OtherOp->setReg(ChosenCSR);
+        OtherOp->setIsDead(false);
+        OtherOp->setIsRenamable(false);
+        ++NumDualPredsAllocated;
+        Changed = true;
+        continue;
+      }
+    }
+
     // Case 1: Reuse the existing physical register if it is dead-marked,
     // non-reserved, not live-out, and untouched in (DefMI, MBB.end()).
     if (OtherReg != IA64::P0 && OtherReg != PredReg && OtherOp->isDead() &&
         !MRI.isReserved(OtherReg) && !LiveOut.contains(OtherReg) &&
         isPredCleanAfterDef(MBB, MachineBasicBlock::const_iterator(*DefIt),
-                            OtherReg, TRI)) {
+                            OtherReg, TII, TRI)) {
       OtherOp->setIsDead(false);
       ++NumDualPredsPreserved;
       Changed = true;
@@ -244,7 +330,7 @@ static bool runIA64PrepareIfCvt(MachineFunction &MF) {
       if (!LiveOut.available(MRI, Cand))
         continue;
       if (!isPredCleanAfterDef(MBB, MachineBasicBlock::const_iterator(*DefIt),
-                               Cand, TRI))
+                               Cand, TII, TRI))
         continue;
       if (!SuccClobbered.contains(Cand)) {
         BestCand = Cand;
@@ -280,6 +366,11 @@ public:
 
   StringRef getPassName() const override {
     return "IA-64 Dual-Predicate If-Conversion Preparation";
+  }
+
+  void getAnalysisUsage(AnalysisUsage &AU) const override {
+    AU.setPreservesCFG();
+    MachineFunctionPass::getAnalysisUsage(AU);
   }
 
   MachineFunctionProperties getRequiredProperties() const override {
