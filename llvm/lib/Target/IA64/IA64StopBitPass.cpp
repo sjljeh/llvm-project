@@ -54,12 +54,13 @@ static bool runIA64StopBitPass(MachineFunction &MF) {
 
   for (MachineBasicBlock &MBB : MF) {
     IA64MCChecker Checker;
+    Checker.setItanium1(STI.isItanium1());
     bool SawTerminator = false;
 
     for (auto It = MBB.begin(), End = MBB.end(); It != End;) {
       MachineInstr &MI = *It++;
 
-      if (MI.getOpcode() == IA64::STOP) {
+      if (MI.getOpcode() == IA64::STOP || MI.getOpcode() == IA64::STOP_TERM) {
         Checker.resetGroup();
         continue;
       }
@@ -79,16 +80,17 @@ static bool runIA64StopBitPass(MachineFunction &MF) {
               InlineAsm::Extra_HasSideEffects) != 0);
         const bool EmitVolatileStops =
             !IsVolatileAsm || STI.hasVolatileAsmStop();
-        if (EmitVolatileStops && Checker.hasInstructionsInGroup() &&
-            !SawTerminator) {
-          BuildMI(MBB, MI, MI.getDebugLoc(), TII->get(IA64::STOP));
+        if (EmitVolatileStops && Checker.hasInstructionsInGroup()) {
+          unsigned PreStopOpc = SawTerminator ? IA64::STOP_TERM : IA64::STOP;
+          BuildMI(MBB, MI, MI.getDebugLoc(), TII->get(PreStopOpc));
           Changed = true;
         }
         Checker.resetAll();
-        if (MI.isTerminator()) {
+        if (MI.isTerminator())
           SawTerminator = true;
-        } else if (EmitVolatileStops && !SawTerminator) {
-          BuildMI(MBB, It, MI.getDebugLoc(), TII->get(IA64::STOP));
+        if (EmitVolatileStops) {
+          unsigned PostStopOpc = SawTerminator ? IA64::STOP_TERM : IA64::STOP;
+          BuildMI(MBB, It, MI.getDebugLoc(), TII->get(PostStopOpc));
           Changed = true;
         }
         continue;
@@ -115,14 +117,13 @@ static bool runIA64StopBitPass(MachineFunction &MF) {
       }
 
       if (NeedsStopBefore) {
-        // Never insert non-terminator IA64::STOP after the first terminator
-        // (MachineVerifier rejects non-terminators after terminators);
-        // IA64BundlerPass closes terminator bundles with EndStop = true.
-        if (!SawTerminator) {
-          BuildMI(MBB, MI, MI.getDebugLoc(), TII->get(IA64::STOP));
-          ++NumStopBitsInserted;
-          Changed = true;
-        }
+        // Use IA64::STOP_TERM (isTerminator=1, isMeta=1) once past the first
+        // terminator so MachineVerifier accepts stop bits between terminators
+        // while preserving full DV checking across terminator sequences.
+        unsigned PreStopOpc = SawTerminator ? IA64::STOP_TERM : IA64::STOP;
+        BuildMI(MBB, MI, MI.getDebugLoc(), TII->get(PreStopOpc));
+        ++NumStopBitsInserted;
+        Changed = true;
         Checker.resetGroup();
       } else if (UsedMutex) {
         ++NumMutexCoIssues;
@@ -134,14 +135,12 @@ static bool runIA64StopBitPass(MachineFunction &MF) {
           IA64::isPlaceLast(TS) || (TS & IA64::TSFlagsPlaceStopAfter) != 0 ||
           IsMemFence || MI.isBranch() || MI.isCall() || MI.isReturn();
 
-      if (MI.isTerminator()) {
+      if (MI.isTerminator())
         SawTerminator = true;
-        if (NeedsStopAfter)
-          Checker.resetGroup();
-        if (MI.isCall())
-          Checker.clearPredRelations();
-      } else if (NeedsStopAfter) {
-        BuildMI(MBB, It, MI.getDebugLoc(), TII->get(IA64::STOP));
+
+      if (NeedsStopAfter) {
+        unsigned PostStopOpc = SawTerminator ? IA64::STOP_TERM : IA64::STOP;
+        BuildMI(MBB, It, MI.getDebugLoc(), TII->get(PostStopOpc));
         ++NumStopBitsInserted;
         Checker.resetGroup();
         if (MI.isCall())
@@ -150,11 +149,11 @@ static bool runIA64StopBitPass(MachineFunction &MF) {
       }
     }
 
-    // Ensure every fallthrough MBB ends with an explicit group boundary so
-    // cross-MBB fallthroughs and branch targets never suffer RAW/WAW hazards.
-    // (MBBs ending in terminators are closed with EndStop by IA64BundlerPass.)
-    if (Checker.hasInstructionsInGroup() && !SawTerminator) {
-      BuildMI(MBB, MBB.end(), DebugLoc(), TII->get(IA64::STOP));
+    // Ensure every MBB ends with an explicit group boundary so cross-MBB
+    // fallthroughs and branch targets never suffer RAW/WAW hazards.
+    if (Checker.hasInstructionsInGroup()) {
+      unsigned EndStopOpc = SawTerminator ? IA64::STOP_TERM : IA64::STOP;
+      BuildMI(MBB, MBB.end(), DebugLoc(), TII->get(EndStopOpc));
       ++NumStopBitsInserted;
       Changed = true;
     }

@@ -17,6 +17,7 @@
 #ifndef LLVM_LIB_TARGET_IA64_MCTARGETDESC_IA64MCCHECKER_H
 #define LLVM_LIB_TARGET_IA64_MCTARGETDESC_IA64MCCHECKER_H
 
+#include "IA64BaseInfo.h"
 #include "llvm/ADT/SmallVector.h"
 #include <array>
 #include <cstdint>
@@ -62,6 +63,9 @@ public:
   };
 
   IA64MCChecker() = default;
+
+  /// Configure Itanium 1 (Merced) microarchitectural ALAT same-group rules.
+  void setItanium1(bool Enable) { IsItanium1 = Enable; }
 
   /// Reset per-instruction-group hazard tracking at a stop bit (`;;`).
   /// Updates multi-group serialization tracking for `srlz.d` and `srlz.i`.
@@ -163,6 +167,16 @@ private:
   std::array<WriteList, 4> FPSRControlWrites; // sf0..sf3
   std::array<WriteList, 4> FPSRFlagWrites;    // sf0..sf3
   WriteList GlobalPTCWrites;
+
+  /// ALAT operation recorded in the current instruction group (SDM Vol. 3 Ch. 5).
+  struct ALATRecord {
+    uint8_t QP = 0;
+    IA64::ALATKind Kind = IA64::ALAT_None;
+    bool IsFP = false;
+    uint8_t RegIdx = 0;
+  };
+  SmallVector<ALATRecord, 8> ALATGroupOps;
+  bool IsItanium1 = false;
 
   // Per-group branch-reader tracking for the sole architectural WAR (PR63):
   // Bit q is set when a pr-readers-br branch with QP == q read PR63.

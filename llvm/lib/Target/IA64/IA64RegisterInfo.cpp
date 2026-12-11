@@ -144,10 +144,12 @@ BitVector IA64RegisterInfo::getReservedRegs(const MachineFunction &MF) const {
   if (TFI->hasFP(MF))
     Reserved.set(IA64::R7);
 
-  // Reserve r113..r127 (up to 7 special RSE save locals [ar.pfs, b0, gp, sp,
-  // ar.unat, priunat, pr] + 8 call output slots so sof <= 81 + 7 + 8 = 96 is
-  // guaranteed) and virtual OUT0..OUT7.
-  for (unsigned Reg = IA64::R113; Reg <= IA64::R127; ++Reg)
+  // Reserve r112 (dedicated SCRA-safe emergency scavenging address temporary,
+  // compacted into the RSE frame only if actually used) and r113..r127 (up to
+  // 7 special RSE save locals [ar.pfs, b0, gp, sp, ar.unat, priunat, pr] + 8
+  // call output slots, guaranteeing sof <= 80 + 1 + 7 + 8 = 96) plus virtual
+  // OUT0..OUT7.
+  for (unsigned Reg = IA64::R112; Reg <= IA64::R127; ++Reg)
     Reserved.set(Reg);
   for (unsigned Reg = IA64::OUT0; Reg <= IA64::OUT7; ++Reg)
     Reserved.set(Reg);
@@ -310,14 +312,12 @@ bool IA64RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
 
   // For normal spills/reloads, compute the address into ReuseReg (when free)
   // or a freshly created virtual register scavenged by PEI.
-  // For an emergency spill slot with non-zero offset, never move sp upward
-  // (Windows has no red zone) and never create a new VReg inside scavenging:
-  // allocate 16 bytes downward on sp, save a temp GR (r26 or r27) at [sp],
-  // compute the arbitrary 64-bit address into that temp GR, perform the
-  // memory op, then reload the temp GR and pop 16 bytes from sp.
-  Register EmergencySavedTmp;
-  auto emitMemAddr = [&](Register ReuseReg,
-                         Register ForbiddenReg) -> std::pair<Register, bool> {
+  // For an emergency spill slot with non-zero offset, compute the effective
+  // address into reserved stacked GR r112 so sp (r12) is never dynamically
+  // adjusted inside a fixed-frame body (preserving SCRA unwind invariants) and
+  // no new virtual register is created during scavenging. IA64RSEFrameFinalizer
+  // compacts r112 into the RSE frame only if it is actually referenced.
+  auto emitMemAddr = [&](Register ReuseReg) -> std::pair<Register, bool> {
     if (TotalOff == 0)
       return {BaseReg, false};
     if (ReuseReg && ReuseReg != BaseReg) {
@@ -326,42 +326,14 @@ bool IA64RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
       return {ReuseReg, false};
     }
     if (IsEmergencySlot) {
-      EmergencySavedTmp =
-          (ForbiddenReg == IA64::R26) ? IA64::R27 : IA64::R26;
-      BuildMI(MBB, II, DL, TII.get(IA64::ADDS), IA64::R12)
-          .addImm(-16)
-          .addReg(IA64::R12)
-          .addReg(IA64::P0)
-          .setMIFlags(MIFlags);
-      BuildMI(MBB, II, DL, TII.get(IA64::ST8))
-          .addReg(IA64::R12)
-          .addReg(EmergencySavedTmp)
-          .addReg(IA64::P0)
-          .setMIFlags(MIFlags);
-      int64_t AdjOff = TotalOff + (BaseReg == IA64::R12 ? 16 : 0);
-      emitAddFrameOffset(MBB, II, DL, TII, MRI, EmergencySavedTmp, BaseReg,
-                         AdjOff, MIFlags);
-      return {EmergencySavedTmp, false};
+      emitAddFrameOffset(MBB, II, DL, TII, MRI, IA64::R112, BaseReg, TotalOff,
+                         MIFlags);
+      return {IA64::R112, true};
     }
     Register AddrReg = MRI.createVirtualRegister(&IA64::GRRegClass);
     emitAddFrameOffset(MBB, II, DL, TII, MRI, AddrReg, BaseReg, TotalOff,
                        MIFlags);
     return {AddrReg, true};
-  };
-
-  auto restoreEmergencyTmp = [&]() {
-    if (EmergencySavedTmp) {
-      BuildMI(MBB, II, DL, TII.get(IA64::LD8), EmergencySavedTmp)
-          .addReg(IA64::R12)
-          .addReg(IA64::P0)
-          .setMIFlags(MIFlags);
-      BuildMI(MBB, II, DL, TII.get(IA64::ADDS), IA64::R12)
-          .addImm(16)
-          .addReg(IA64::R12)
-          .addReg(IA64::P0)
-          .setMIFlags(MIFlags);
-      EmergencySavedTmp = Register();
-    }
   };
 
   switch (Opc) {
@@ -378,14 +350,13 @@ bool IA64RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
                             : (Opc == IA64::PSEUDO_ST8_SPILL_FI
                                    ? IA64::ST8_SPILL
                                    : IA64::STF_SPILL);
-    auto [AddrReg, KillAddr] = emitMemAddr(Register(), ValReg);
+    auto [AddrReg, KillAddr] = emitMemAddr(Register());
     auto NewMI = BuildMI(MBB, II, DL, TII.get(StoreOpc))
                      .addReg(AddrReg, getKillRegState(KillAddr))
                      .addReg(ValReg, ValState)
                      .addReg(IA64::P0)
                      .setMIFlags(MIFlags);
     NewMI.cloneMemRefs(MI);
-    restoreEmergencyTmp();
     MI.eraseFromParent();
     return true;
   }
@@ -407,19 +378,20 @@ bool IA64RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
     Register Reuse =
         (Opc != IA64::PSEUDO_LDF_FILL_FI && DstReg != BaseReg) ? DstReg
                                                                : Register();
-    auto [AddrReg, KillAddr] = emitMemAddr(Reuse, DstReg);
+    auto [AddrReg, KillAddr] = emitMemAddr(Reuse);
     auto NewMI = BuildMI(MBB, II, DL, TII.get(LoadOpc))
                      .addReg(DstReg, DstState)
                      .addReg(AddrReg, getKillRegState(KillAddr))
                      .addReg(IA64::P0)
                      .setMIFlags(MIFlags);
     NewMI.cloneMemRefs(MI);
-    restoreEmergencyTmp();
     MI.eraseFromParent();
     return true;
   }
 
   case IA64::PSEUDO_STBR_FI: {
+    assert(!IsEmergencySlot &&
+           "Emergency scavenging slots are reserved for GR spills only");
     const MachineOperand &BrOp = MI.getOperand(0);
     Register BrReg = BrOp.getReg();
     RegState BrState = getKillRegState(BrOp.isKill()) |
@@ -430,22 +402,23 @@ bool IA64RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
         .addReg(BrReg, BrState)
         .addReg(IA64::P0)
         .setMIFlags(MIFlags);
-    auto [AddrReg, KillAddr] = emitMemAddr(Register(), TmpGR);
+    auto [AddrReg, KillAddr] = emitMemAddr(Register());
     auto NewMI = BuildMI(MBB, II, DL, TII.get(IA64::ST8))
                      .addReg(AddrReg, getKillRegState(KillAddr))
                      .addReg(TmpGR, RegState::Kill)
                      .addReg(IA64::P0)
                      .setMIFlags(MIFlags);
     NewMI.cloneMemRefs(MI);
-    restoreEmergencyTmp();
     MI.eraseFromParent();
     return true;
   }
 
   case IA64::PSEUDO_LDBR_FI: {
+    assert(!IsEmergencySlot &&
+           "Emergency scavenging slots are reserved for GR reloads only");
     Register BrReg = MI.getOperand(0).getReg();
     Register TmpGR = MRI.createVirtualRegister(&IA64::GRRegClass);
-    auto [AddrReg, KillAddr] = emitMemAddr(TmpGR, TmpGR);
+    auto [AddrReg, KillAddr] = emitMemAddr(TmpGR);
     auto NewMI = BuildMI(MBB, II, DL, TII.get(IA64::LD8), TmpGR)
                      .addReg(AddrReg, getKillRegState(KillAddr))
                      .addReg(IA64::P0)
@@ -461,6 +434,8 @@ bool IA64RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
   }
 
   case IA64::PSEUDO_STPR_FI: {
+    assert(!IsEmergencySlot &&
+           "Emergency scavenging slots are reserved for GR spills only");
     const MachineOperand &PrOp = MI.getOperand(0);
     Register PrReg = PrOp.getReg();
     RegState PrState = getKillRegState(PrOp.isKill()) |
@@ -478,23 +453,24 @@ bool IA64RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
         .addReg(PrReg, PrState)
         .addReg(TmpGR, RegState::Implicit)
         .setMIFlags(MIFlags);
-    auto [AddrReg, KillAddr] = emitMemAddr(Register(), TmpGR);
+    auto [AddrReg, KillAddr] = emitMemAddr(Register());
     auto NewMI = BuildMI(MBB, II, DL, TII.get(IA64::ST1))
                      .addReg(AddrReg, getKillRegState(KillAddr))
                      .addReg(TmpGR, RegState::Kill)
                      .addReg(IA64::P0)
                      .setMIFlags(MIFlags);
     NewMI.cloneMemRefs(MI);
-    restoreEmergencyTmp();
     MI.eraseFromParent();
     return true;
   }
 
   case IA64::PSEUDO_LDPR_FI: {
+    assert(!IsEmergencySlot &&
+           "Emergency scavenging slots are reserved for GR reloads only");
     Register PrReg = MI.getOperand(0).getReg();
     assert(PrReg != IA64::P0 && "Cannot reload constant predicate p0");
     Register TmpGR = MRI.createVirtualRegister(&IA64::GRRegClass);
-    auto [AddrReg, KillAddr] = emitMemAddr(TmpGR, TmpGR);
+    auto [AddrReg, KillAddr] = emitMemAddr(TmpGR);
     auto NewMI = BuildMI(MBB, II, DL, TII.get(IA64::LD1), TmpGR)
                      .addReg(AddrReg, getKillRegState(KillAddr))
                      .addReg(IA64::P0)

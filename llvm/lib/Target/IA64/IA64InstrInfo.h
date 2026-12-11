@@ -27,7 +27,7 @@ class IA64Subtarget;
 
 class IA64InstrInfo : public IA64GenInstrInfo {
   const IA64RegisterInfo RI;
-  [[maybe_unused]] const IA64Subtarget &Subtarget;
+  const IA64Subtarget &Subtarget;
 
 public:
   explicit IA64InstrInfo(const IA64Subtarget &STI);
@@ -107,6 +107,8 @@ public:
   void insertNoop(MachineBasicBlock &MBB,
                   MachineBasicBlock::iterator MI) const override;
   MCInst getNop() const override;
+
+  bool expandPostRAPseudo(MachineInstr &MI) const override;
 
   unsigned getInstSizeInBytes(const MachineInstr &MI) const override;
   bool isSchedulingBoundary(const MachineInstr &MI,

@@ -722,57 +722,25 @@ static void expandCopyBR(MachineBasicBlock &MBB, MachineInstr &MI,
     }
   }
 
-  if (DeadTmp) {
-    BuildMI(MBB, MI, DL, TII.get(IA64::MOV_FROM_BR), DeadTmp)
-        .addReg(SrcReg, SrcState)
-        .addReg(IA64::P0)
-        .setMIFlags(MIFlags);
-    BuildMI(MBB, MI, DL, TII.get(IA64::MOV_TO_BR))
-        .addReg(DstReg, DstState)
-        .addReg(DeadTmp, RegState::Kill)
-        .addImm(0)
-        .addReg(IA64::P0)
-        .setMIFlags(MIFlags);
-    return;
-  }
-
   // Fallback when all volatile static GRs are live or reserved (or liveness is
-  // not tracked): allocate 16 bytes below sp (r12), spill a temp GR, perform
-  // the BR -> GR -> BR transfer, reload the temp GR, and restore sp.
-  MCRegister SaveTmp = IA64::R14;
-  for (MCRegister Cand : VolatileGRs) {
-    if (!MRI.isReserved(Cand)) {
-      SaveTmp = Cand;
-      break;
-    }
-  }
-  BuildMI(MBB, MI, DL, TII.get(IA64::ADDS), IA64::R12)
-      .addImm(-16)
-      .addReg(IA64::R12)
-      .addReg(IA64::P0)
-      .setMIFlags(MIFlags);
-  BuildMI(MBB, MI, DL, TII.get(IA64::ST8))
-      .addReg(IA64::R12)
-      .addReg(SaveTmp)
-      .addReg(IA64::P0)
-      .setMIFlags(MIFlags);
-  BuildMI(MBB, MI, DL, TII.get(IA64::MOV_FROM_BR), SaveTmp)
+  // not tracked): use the dedicated compacted stacked local GR reserved from
+  // IA64::R112 by IA64RSEFrameFinalizer. This never adjusts sp (r12) inside
+  // the function body, preserving SCRA fixed-frame unwind invariants.
+  if (!DeadTmp)
+    DeadTmp =
+        MBB.getParent()->getInfo<IA64MachineFunctionInfo>()->getScratchBRReg();
+  assert(DeadTmp.isValid() &&
+         "Expected dead volatile GR or reserved RSE scratch GR for "
+         "PSEUDO_COPY_BR");
+
+  BuildMI(MBB, MI, DL, TII.get(IA64::MOV_FROM_BR), DeadTmp)
       .addReg(SrcReg, SrcState)
       .addReg(IA64::P0)
       .setMIFlags(MIFlags);
   BuildMI(MBB, MI, DL, TII.get(IA64::MOV_TO_BR))
       .addReg(DstReg, DstState)
-      .addReg(SaveTmp, getKillRegState(!MRI.isReserved(SaveTmp)))
+      .addReg(DeadTmp, RegState::Kill)
       .addImm(0)
-      .addReg(IA64::P0)
-      .setMIFlags(MIFlags);
-  BuildMI(MBB, MI, DL, TII.get(IA64::LD8), SaveTmp)
-      .addReg(IA64::R12)
-      .addReg(IA64::P0)
-      .setMIFlags(MIFlags);
-  BuildMI(MBB, MI, DL, TII.get(IA64::ADDS), IA64::R12)
-      .addImm(16)
-      .addReg(IA64::R12)
       .addReg(IA64::P0)
       .setMIFlags(MIFlags);
 }

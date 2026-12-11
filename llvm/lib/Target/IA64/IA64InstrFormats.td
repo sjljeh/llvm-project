@@ -262,7 +262,18 @@ class IA64BaseInst<dag outs, dag ins, string asmstr, IA64Unit unit,
   let Pattern = pattern;
   let Size = 8;
 
-  // TSFlags fields (must match IA64::TSFlagsBits in IA64BaseInfo.h).
+  // Map encoding unit to the 11-unit DFA itinerary class (overridden to
+  // IIC_MLd / IIC_MSt / IIC_I0 / IIC_Nop on specialized formats).
+  let Itinerary = !cond(
+      !eq(unit.Value, 1): IIC_M,
+      !eq(unit.Value, 2): IIC_I,
+      !eq(unit.Value, 3): IIC_F,
+      !eq(unit.Value, 4): IIC_B,
+      !eq(unit.Value, 6): IIC_I,
+      !eq(unit.Value, 7): IIC_ALU,
+      true: NoItinerary);
+
+  // 41-bit TSFlags fields (must match IA64::TSFlagsBits in IA64BaseInfo.h).
   IA64Unit Unit = unit;
   bit PlaceFirst = 0;
   bit PlaceLast = 0;
@@ -274,18 +285,50 @@ class IA64BaseInst<dag outs, dag ins, string asmstr, IA64Unit unit,
   bit IsUncondPredWriter = 0;
   bit IsCheckLoad = 0;
   bit IsFP = 0;
+  bits<3> SlotClass = 0; // 0=Any, 1=M0Only, 2=M0M1, 3=I0Only, 4=B0Only, 5=F0F1
+  bit IsA9MMALU = 0;
+  bit IsModSchedBranch = 0;
+  bit IsCountedBranch = 0;
+  bit IsDirectBrCond = 0;
+  bit IsDualComplementCompare = 0;
+  bits<3> ParallelCmpKind = 0; // 0=None, 1=And, 2=Or, 3=AndCm, 4=OrCm, 5=OrAndCm, 6=AndOrCm
+  bit IsNopOrHint = 0;
+  bit IsLdfp = 0;
+  bit IsFPArithFlagWriter = 0;
+  bits<3> FPSRStatusField = 0; // 0=None, 1=S0, 2=S1, 3=S2, 4=S3
+  bits<3> ALATKind = 0;        // 0=None, 1=Alloc, 2=CheckClr, 3=CheckNC, 4=InvalAll, 5=InvalEntry, 6=Store
+  bits<2> SpecKind = 0;        // 0=None, 1=Control, 2=Data, 3=ControlData
+  bit IsPredicableTS = 0;
+  bits<2> PostIncKind = 0;     // 0=None, 1=Imm, 2=Reg
+  bits<3> CheckKind = 0;       // 0=None, 1=ChkSM, 2=ChkSI, 3=ChkAM, 4=ChkAF
 
-  let TSFlags{2-0} = Unit.Value;
-  let TSFlags{3}   = PlaceFirst;
-  let TSFlags{4}   = PlaceLast;
-  let TSFlags{5}   = PlaceSlot2;
-  let TSFlags{6}   = PlaceStopBefore;
-  let TSFlags{7}   = PlaceStopAfter;
-  let TSFlags{8}   = IsPredicated;
-  let TSFlags{9}   = IsMLX;
-  let TSFlags{10}  = IsUncondPredWriter;
-  let TSFlags{11}  = IsCheckLoad;
-  let TSFlags{12}  = IsFP;
+  let TSFlags{2-0}   = Unit.Value;
+  let TSFlags{3}     = PlaceFirst;
+  let TSFlags{4}     = PlaceLast;
+  let TSFlags{5}     = PlaceSlot2;
+  let TSFlags{6}     = PlaceStopBefore;
+  let TSFlags{7}     = PlaceStopAfter;
+  let TSFlags{8}     = IsPredicated;
+  let TSFlags{9}     = IsMLX;
+  let TSFlags{10}    = IsUncondPredWriter;
+  let TSFlags{11}    = IsCheckLoad;
+  let TSFlags{12}    = IsFP;
+  let TSFlags{15-13} = SlotClass;
+  let TSFlags{16}    = IsA9MMALU;
+  let TSFlags{17}    = IsModSchedBranch;
+  let TSFlags{18}    = IsCountedBranch;
+  let TSFlags{19}    = IsDirectBrCond;
+  let TSFlags{20}    = IsDualComplementCompare;
+  let TSFlags{23-21} = ParallelCmpKind;
+  let TSFlags{24}    = IsNopOrHint;
+  let TSFlags{25}    = IsLdfp;
+  let TSFlags{26}    = IsFPArithFlagWriter;
+  let TSFlags{29-27} = FPSRStatusField;
+  let TSFlags{32-30} = ALATKind;
+  let TSFlags{34-33} = SpecKind;
+  let TSFlags{35}    = IsPredicableTS;
+  let TSFlags{37-36} = PostIncKind;
+  let TSFlags{40-38} = CheckKind;
 
   let hasSideEffects = 0;
   let mayLoad = 0;
@@ -301,6 +344,7 @@ class IA64PredInst<dag oops, dag iops, string asmstr, IA64Unit unit,
   bits<6> qp;
   let Inst{5-0} = qp;
   let IsPredicated = 1;
+  let IsPredicableTS = 1;
 }
 
 // Unpredicatable IA-64 instruction: bits [5:0] are hardwired to 0 (p0).
@@ -503,6 +547,7 @@ class FmtA9<bit za, bit zb, bits<4> x4, bits<2> x2b, string asmstr>
   let Inst{26-20} = r3;
   let Inst{19-13} = r2;
   let Inst{12-6}  = r1;
+  let IsA9MMALU = 1;
   let SchedRW = [WriteMMALU];
 }
 
@@ -525,6 +570,7 @@ class FmtA10<bits<4> x4, string asmstr>
   let Inst{26-20} = r3;
   let Inst{19-13} = r2;
   let Inst{12-6}  = r1;
+  let IsA9MMALU = 1;
   let SchedRW = [WriteMMALU];
 }
 
@@ -547,6 +593,7 @@ class FmtM1<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{19-13} = 0b0000000;
   let Inst{12-6}  = r1;
   let mayLoad = 1;
+  let SlotClass = 2; // SlotM0M1
   let SchedRW = [WriteLoad];
 }
 
@@ -568,6 +615,8 @@ class FmtM2<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{19-13} = r2;
   let Inst{12-6}  = r1;
   let mayLoad = 1;
+  let SlotClass = 2; // SlotM0M1
+  let PostIncKind = 2; // PostInc_Reg
   let SchedRW = [WriteLoad, WriteAdr];
 }
 
@@ -589,6 +638,8 @@ class FmtM3<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{19-13} = imm9{6-0};
   let Inst{12-6}  = r1;
   let mayLoad = 1;
+  let SlotClass = 2; // SlotM0M1
+  let PostIncKind = 1; // PostInc_Imm
   let SchedRW = [WriteLoad, WriteAdr];
 }
 
@@ -607,6 +658,7 @@ class FmtM4<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{19-13} = r2;
   let Inst{12-6}  = 0b0000000;
   let mayStore = 1;
+  let ALATKind = 6; // ALAT_Store
   let SchedRW = [WriteStore];
 }
 
@@ -628,6 +680,8 @@ class FmtM5<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{19-13} = r2;
   let Inst{12-6}  = imm9{6-0};
   let mayStore = 1;
+  let ALATKind = 6; // ALAT_Store
+  let PostIncKind = 1; // PostInc_Imm
   let SchedRW = [WriteStore];
 }
 
@@ -667,6 +721,7 @@ class FmtM7<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{19-13} = r2;
   let Inst{12-6}  = f1;
   let mayLoad = 1;
+  let PostIncKind = 2; // PostInc_Reg
   let SchedRW = [WriteFPLoad, WriteAdr];
 }
 
@@ -688,6 +743,7 @@ class FmtM8<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{19-13} = imm9{6-0};
   let Inst{12-6}  = f1;
   let mayLoad = 1;
+  let PostIncKind = 1; // PostInc_Imm
   let SchedRW = [WriteFPLoad, WriteAdr];
 }
 
@@ -706,6 +762,7 @@ class FmtM9<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{19-13} = f2;
   let Inst{12-6}  = 0b0000000;
   let mayStore = 1;
+  let ALATKind = 6; // ALAT_Store
   let SchedRW = [WriteFPStore];
 }
 
@@ -727,6 +784,8 @@ class FmtM10<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{19-13} = f2;
   let Inst{12-6}  = imm9{6-0};
   let mayStore = 1;
+  let ALATKind = 6; // ALAT_Store
+  let PostIncKind = 1; // PostInc_Imm
   let SchedRW = [WriteFPStore];
 }
 
@@ -746,6 +805,7 @@ class FmtM11<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{19-13} = f2;
   let Inst{12-6}  = f1;
   let mayLoad = 1;
+  let IsLdfp = 1;
   let SchedRW = [WriteFPLoad, WriteFPLoad2];
 }
 
@@ -767,6 +827,8 @@ class FmtM12<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{19-13} = f2;
   let Inst{12-6}  = f1;
   let mayLoad = 1;
+  let IsLdfp = 1;
+  let PostIncKind = 1; // PostInc_Imm
   let SchedRW = [WriteFPLoad, WriteFPLoad2, WriteAdr];
 }
 
@@ -826,6 +888,7 @@ class FmtM14<bits<6> x6, bits<2> hint, string asmstr, bit d_hi = 0>
   let Inst{19-13} = r2;
   let Inst{12}    = d_hi;
   let Inst{11-6}  = 0b000000;
+  let PostIncKind = 2; // PostInc_Reg
   let SchedRW = [WriteSys];
 }
 
@@ -845,6 +908,7 @@ class FmtM15<bits<6> x6, bits<2> hint, string asmstr, bit d_hi = 0>
   let Inst{19-13} = imm9{6-0};
   let Inst{12}    = d_hi;
   let Inst{11-6}  = 0b000000;
+  let PostIncKind = 1; // PostInc_Imm
   let SchedRW = [WriteSys];
 }
 
@@ -865,6 +929,8 @@ class FmtM16<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{12-6}  = r1;
   let mayLoad = 1;
   let mayStore = 1;
+  let SlotClass = 2; // SlotM0M1
+  let ALATKind = 6;  // ALAT_Store
   let SchedRW = [WriteAtomic];
 }
 
@@ -886,6 +952,8 @@ class FmtM17<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{12-6}  = r1;
   let mayLoad = 1;
   let mayStore = 1;
+  let SlotClass = 2; // SlotM0M1
+  let ALATKind = 6;  // ALAT_Store
   let SchedRW = [WriteAtomic];
 }
 
@@ -920,6 +988,7 @@ class FmtM19<bits<6> x6, string asmstr>
   let Inst{26-20} = 0b0000000;
   let Inst{19-13} = f2;
   let Inst{12-6}  = r1;
+  let SlotClass = 2; // SlotM0M1
   let SchedRW = [WriteGetf];
 }
 
@@ -937,6 +1006,8 @@ class FmtM20<bits<3> x3, RegisterClass RC, string asmstr>
   let Inst{19-13} = r2;
   let Inst{12-6}  = target25{6-0};
   let hasSideEffects = 1;
+  let SlotClass = 1; // SlotM0Only
+  let CheckKind = 1; // Check_ChkSM
   let SchedRW = [WriteSys];
 }
 
@@ -953,6 +1024,7 @@ class FmtM22<bits<3> x3, RegisterClass RC, string asmstr>
   let Inst{32-13} = target25{19-0};
   let Inst{12-6}  = r1;
   let hasSideEffects = 1;
+  let SlotClass = 1; // SlotM0Only
   let SchedRW = [WriteSys];
 }
 
@@ -966,6 +1038,7 @@ class FmtM24<bits<2> x2, bits<4> x4, string asmstr>
   let Inst{30-27} = x4;
   let Inst{26-6}  = 0;
   let hasSideEffects = 1;
+  let SlotClass = 1; // SlotM0Only
   let SchedRW = [WriteSys];
 }
 
@@ -980,6 +1053,7 @@ class FmtM25<bits<4> x4, string asmstr>
   let Inst{26-6}  = 0;
   let PlaceFirst = 1;
   let hasSideEffects = 1;
+  let SlotClass = 1; // SlotM0Only
   let SchedRW = [WriteSys];
 }
 
@@ -996,6 +1070,8 @@ class FmtM26<bits<4> x4, RegisterClass RC, string asmstr>
   let Inst{26-13} = 0;
   let Inst{12-6}  = r1;
   let hasSideEffects = 1;
+  let SlotClass = 1; // SlotM0Only
+  let ALATKind = 5;  // ALAT_InvalEntry
   let SchedRW = [WriteSys];
 }
 
@@ -1085,6 +1161,7 @@ class FmtM34<string asmstr>
   let Inst{12-6}  = r1;
   let PlaceFirst = 1;
   let hasSideEffects = 1;
+  let SlotClass = 1; // SlotM0Only
   let SchedRW = [WriteAlloc];
 }
 
@@ -1337,6 +1414,7 @@ class FmtI1<bits<2> x2b, string asmstr>
   let Inst{26-20} = r3;
   let Inst{19-13} = r2;
   let Inst{12-6}  = r1;
+  let SlotClass = 3; // SlotI0Only
   let SchedRW = [WriteMul];
 }
 
@@ -1359,6 +1437,7 @@ class FmtI3<string asmstr>
   let Inst{23-20} = mbt4;
   let Inst{19-13} = r2;
   let Inst{12-6}  = r1;
+  let SlotClass = 3; // SlotI0Only
   let SchedRW = [WriteShiftVar];
 }
 
@@ -1380,6 +1459,7 @@ class FmtI4<string asmstr>
   let Inst{27-20} = mht8;
   let Inst{19-13} = r2;
   let Inst{12-6}  = r1;
+  let SlotClass = 3; // SlotI0Only
   let SchedRW = [WriteShiftVar];
 }
 
@@ -1449,6 +1529,7 @@ class FmtI9<string asmstr, bits<2> x2c = 0b10>
   let Inst{26-20} = r3;
   let Inst{19-13} = 0b0000000;
   let Inst{12-6}  = r1;
+  let SlotClass = 3; // SlotI0Only
   let SchedRW = [WriteShiftVar];
 }
 
@@ -1674,6 +1755,8 @@ class FmtI20<string asmstr>
   let Inst{19-13} = r2;
   let Inst{12-6}  = target25{6-0};
   let hasSideEffects = 1;
+  let SlotClass = 3; // SlotI0Only
+  let CheckKind = 2; // Check_ChkSI
   let SchedRW = [WriteSysI];
 }
 
@@ -1695,6 +1778,7 @@ class FmtI21<bit ih, bit x, bits<2> wh, string asmstr>
   let Inst{19-13} = r2;
   let Inst{12-9}  = 0b0000;
   let Inst{8-6}   = b1;
+  let SlotClass = 3; // SlotI0Only
   let SchedRW = [WriteMovToBr];
 }
 
@@ -1711,6 +1795,7 @@ class FmtI22<string asmstr>
   let Inst{26-16} = 0;
   let Inst{15-13} = b2;
   let Inst{12-6}  = r1;
+  let SlotClass = 3; // SlotI0Only
   let SchedRW = [WriteMovFromBr];
 }
 
@@ -1729,6 +1814,9 @@ class FmtI23<string asmstr>
   let Inst{19-13} = r2;
   let Inst{12-6}  = mask17{6-0};
   let hasSideEffects = 1;
+  let SlotClass = 3; // SlotI0Only
+  let IsPredicableTS = 0;
+  let Itinerary = IIC_I0;
   let SchedRW = [WriteSysI];
 }
 
@@ -1742,6 +1830,9 @@ class FmtI24<string asmstr>
   let Inst{35-33} = 0b010;
   let Inst{32-6}  = imm44{26-0};
   let hasSideEffects = 1;
+  let SlotClass = 3; // SlotI0Only
+  let IsPredicableTS = 0;
+  let Itinerary = IIC_I0;
   let SchedRW = [WriteSysI];
 }
 
@@ -1757,6 +1848,7 @@ class FmtI25<bits<6> x6, string asmstr>
   let Inst{26-13} = 0;
   let Inst{12-6}  = r1;
   let hasSideEffects = 1;
+  let SlotClass = 3; // SlotI0Only
   let SchedRW = [WriteSysI];
 }
 
@@ -1774,6 +1866,7 @@ class FmtI26<string asmstr>
   let Inst{19-13} = r2;
   let Inst{12-6}  = 0b0000000;
   let hasSideEffects = 1;
+  let SlotClass = 3; // SlotI0Only
   let SchedRW = [WriteSysI];
 }
 
@@ -1791,6 +1884,7 @@ class FmtI27<string asmstr>
   let Inst{19-13} = imm8{6-0};
   let Inst{12-6}  = 0b0000000;
   let hasSideEffects = 1;
+  let SlotClass = 3; // SlotI0Only
   let SchedRW = [WriteSysI];
 }
 
@@ -1808,6 +1902,7 @@ class FmtI28<string asmstr>
   let Inst{19-13} = 0b0000000;
   let Inst{12-6}  = r1;
   let hasSideEffects = 1;
+  let SlotClass = 3; // SlotI0Only
   let SchedRW = [WriteSysI];
 }
 
@@ -1848,6 +1943,11 @@ class FmtF1<bits<4> op, bit x, bits<2> sf, string asmstr>
   let Inst{19-13} = f2;
   let Inst{12-6}  = f1;
   let IsFP = 1;
+  let SlotClass = 5; // SlotF0F1
+  let IsFPArithFlagWriter = 1;
+  let FPSRStatusField = !add(sf, 1);
+  let IsPredicableTS = !if(!eq(sf, 1), 0, 1);
+  let mayRaiseFPException = 1;
   let SchedRW = [WriteFMAC];
 }
 
@@ -1868,6 +1968,7 @@ class FmtF2<bit x, bits<2> x2, string asmstr>
   let Inst{19-13} = f2;
   let Inst{12-6}  = f1;
   let IsFP = 1;
+  let SlotClass = 5; // SlotF0F1
   let SchedRW = [WriteXMA];
 }
 
@@ -1891,7 +1992,13 @@ class FmtF4<bit rb, bits<2> sf, bit ra, bit ta, string asmstr>
   let Inst{11-6}  = p1;
   let isCompare = 1;
   let IsFP = 1;
+  let SlotClass = 5; // SlotF0F1
   let IsUncondPredWriter = ta;
+  let IsDualComplementCompare = 1;
+  let IsFPArithFlagWriter = 1;
+  let FPSRStatusField = !add(sf, 1);
+  let IsPredicableTS = 0;
+  let mayRaiseFPException = 1;
   let SchedRW = [WriteFPCmp, WriteFPCmp2];
 }
 
@@ -1914,7 +2021,9 @@ class FmtF5<bit ta, string asmstr>
   let Inst{11-6}  = p1;
   let isCompare = 1;
   let IsFP = 1;
+  let SlotClass = 5; // SlotF0F1
   let IsUncondPredWriter = ta;
+  let IsDualComplementCompare = 1;
   let SchedRW = [WriteFPCmp, WriteFPCmp2];
 }
 
@@ -1936,7 +2045,12 @@ class FmtF6<bits<2> sf, string asmstr, bits<4> op = 0b0000>
   let Inst{19-13} = f2;
   let Inst{12-6}  = f1;
   let IsFP = 1;
+  let SlotClass = 5; // SlotF0F1
   let IsUncondPredWriter = 1;
+  let IsFPArithFlagWriter = 1;
+  let FPSRStatusField = !add(sf, 1);
+  let IsPredicableTS = 0;
+  let mayRaiseFPException = 1;
   let SchedRW = [WriteFPRec, WriteFPCmp2];
 }
 
@@ -1956,7 +2070,12 @@ class FmtF7<bits<2> sf, string asmstr, bits<4> op = 0b0000>
   let Inst{19-13} = 0b0000000;
   let Inst{12-6}  = f1;
   let IsFP = 1;
+  let SlotClass = 5; // SlotF0F1
   let IsUncondPredWriter = 1;
+  let IsFPArithFlagWriter = 1;
+  let FPSRStatusField = !add(sf, 1);
+  let IsPredicableTS = 0;
+  let mayRaiseFPException = 1;
   let SchedRW = [WriteFPRec, WriteFPCmp2];
 }
 
@@ -1976,6 +2095,11 @@ class FmtF8<bits<2> sf, bits<6> x6, string asmstr, bits<4> op = 0b0000>
   let Inst{19-13} = f2;
   let Inst{12-6}  = f1;
   let IsFP = 1;
+  let SlotClass = 5; // SlotF0F1
+  let IsFPArithFlagWriter = 1;
+  let FPSRStatusField = !add(sf, 1);
+  let IsPredicableTS = !if(!eq(sf, 1), 0, 1);
+  let mayRaiseFPException = 1;
   let SchedRW = [WriteFPMisc];
 }
 
@@ -1995,6 +2119,7 @@ class FmtF9<bits<6> x6, string asmstr, bits<4> op = 0b0000>
   let Inst{19-13} = f2;
   let Inst{12-6}  = f1;
   let IsFP = 1;
+  let SlotClass = 5; // SlotF0F1
   let SchedRW = [WriteFPMisc];
 }
 
@@ -2013,6 +2138,11 @@ class FmtF10<bits<2> sf, bits<6> x6, string asmstr, bits<4> op = 0b0000>
   let Inst{19-13} = f2;
   let Inst{12-6}  = f1;
   let IsFP = 1;
+  let SlotClass = 5; // SlotF0F1
+  let IsFPArithFlagWriter = 1;
+  let FPSRStatusField = !add(sf, 1);
+  let IsPredicableTS = !if(!eq(sf, 1), 0, 1);
+  let mayRaiseFPException = 1;
   let SchedRW = [WriteFMAC];
 }
 
@@ -2033,6 +2163,8 @@ class FmtF12<bits<2> sf, string asmstr>
   let Inst{12-6}  = 0b0000000;
   let hasSideEffects = 1;
   let IsFP = 1;
+  let SlotClass = 5; // SlotF0F1
+  let FPSRStatusField = !add(sf, 1);
   let SchedRW = [WriteSysF];
 }
 
@@ -2047,6 +2179,8 @@ class FmtF13<bits<2> sf, string asmstr>
   let Inst{26-6}  = 0;
   let hasSideEffects = 1;
   let IsFP = 1;
+  let SlotClass = 5; // SlotF0F1
+  let FPSRStatusField = !add(sf, 1);
   let SchedRW = [WriteSysF];
 }
 
@@ -2064,6 +2198,8 @@ class FmtF14<bits<2> sf, string asmstr>
   let Inst{25-6}  = target25{19-0};
   let hasSideEffects = 1;
   let IsFP = 1;
+  let SlotClass = 5; // SlotF0F1
+  let FPSRStatusField = !add(sf, 1);
   let SchedRW = [WriteSysF];
 }
 
@@ -2139,6 +2275,7 @@ class FmtB3<bits<2> wh, bit p, bit d, string asmstr>
   let Inst{11-9}  = 0b000;
   let Inst{8-6}   = b1;
   let isCall = 1;
+  let SlotClass = 4; // SlotB0Only
   let SchedRW = [WriteBr];
 }
 
@@ -2160,6 +2297,7 @@ class FmtB4<bits<6> x6, bits<3> btype, bits<2> wh, bit p, bit d, string asmstr>
   let isBranch = 1;
   let isIndirectBranch = 1;
   let isTerminator = 1;
+  let SlotClass = 4; // SlotB0Only
   let SchedRW = [WriteBr];
 }
 
@@ -2182,6 +2320,7 @@ class FmtB4_IA<bits<2> wh, bit p, bit d, string asmstr>
   let isIndirectBranch = 1;
   let isTerminator = 1;
   let hasSideEffects = 1;
+  let SlotClass = 4; // SlotB0Only
   let SchedRW = [WriteBr];
 }
 
@@ -2202,6 +2341,7 @@ class FmtB5<bits<2> wh, bit p, bit d, string asmstr>
   let Inst{11-9}  = 0b000;
   let Inst{8-6}   = b1;
   let isCall = 1;
+  let SlotClass = 4; // SlotB0Only
   let SchedRW = [WriteBr];
 }
 
@@ -2256,6 +2396,7 @@ class FmtB8<bits<6> x6, string asmstr>
   let Inst{32-27} = x6;
   let Inst{26-6}  = 0;
   let hasSideEffects = 1;
+  let SlotClass = 4; // SlotB0Only
   let SchedRW = [WriteSysB];
 }
 

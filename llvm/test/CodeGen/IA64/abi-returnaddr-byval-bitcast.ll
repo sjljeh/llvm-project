@@ -167,10 +167,12 @@ define float @bitcast_i32_to_f32(i32 %x) {
 }
 
 ; 7. High GR pressure with BR spill (PSEUDO_STBR_FI with non-zero frame offset)
-; and BR -> BR copy stack-save fallback when all volatile static GRs are reserved.
+; and SCRA-safe BR -> BR copy via compacted stacked scratch GR when all
+; volatile static GRs are reserved (zero body sp adjustment).
 ; CHECK-LABEL: {{^\.?}}br_spill_high_pressure:
 ; CHECK: br.call.sptk.many b0 = {{.*}}callee_void
-; CHECK: mov b{{[67]}} = r14
+; CHECK-NOT: adds r12 = -16, r12
+; CHECK: mov b{{[67]}} = r{{[0-9]+}}
 ; CHECK: br.ret.sptk.many b0
 define void @br_spill_high_pressure() #0 {
   %buf = alloca [8 x i64], align 16

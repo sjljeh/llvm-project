@@ -791,6 +791,12 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
       case IA64::PSEUDO_PR_RESTORE:
         NeedPrSave = true;
         break;
+      case IA64::PSEUDO_COPY_BR:
+        // Ensure reserved emergency stacked local r112 is compacted into the
+        // RSE frame so IA64ExpandPseudo::expandCopyBR always has a SCRA-safe
+        // scratch GR without ever adjusting sp inside the function body.
+        UsedExtraLocals.insert(IA64::R112);
+        break;
       case IA64::PSEUDO_GETREG:
       case IA64::PSEUDO_SETREG: {
         unsigned ImmOp = (MI.getOpcode() == IA64::PSEUDO_GETREG) ? 1 : 0;
@@ -800,11 +806,12 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
           // RSE `alloc` covers at least up to this stacked register index
           // without shifting its physical register number.
           unsigned MinSlots = static_cast<unsigned>(CVReg - 1056) + 1;
-          if (MinSlots > 81)
+          if (MinSlots > 80)
             report_fatal_error(
                 "IA-64 getreg/setreg stacked register r" +
                 Twine(32 + MinSlots - 1) +
-                " lies in reserved RSE save/output range (r113..r127)");
+                " lies in reserved RSE emergency/save/output range "
+                "(r112..r127)");
           for (unsigned K = NumIns; K < MinSlots; ++K)
             UsedExtraLocals.insert(IA64::R32 + K);
           NeedPfsSave = true;
@@ -896,6 +903,8 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
   IA64MFI->setSaveUnatReg(SaveUnatReg);
   IA64MFI->setSavePriUnatReg(SavePriUnatReg);
   IA64MFI->setSavePrReg(SavePrReg);
+  if (auto It = Remap.find(IA64::R112); It != Remap.end())
+    IA64MFI->setScratchBRReg(It->second);
 
   // Step 3: Atomically rewrite all remapped physical register operands and MBB
   // live-in sets across the entire MachineFunction.
@@ -1138,6 +1147,63 @@ static bool runIA64RSEFrameFinalizer(MachineFunction &MF) {
     for (MCRegister Reg : Locals) {
       if (!It->isLiveIn(Reg))
         It->addLiveIn(Reg);
+    }
+  }
+
+  // OUT0..OUT7 were reserved prior to remapping, so earlier passes did not
+  // maintain MBB live-in lists for cross-MBB outgoing arguments (e.g. hoisted
+  // or CSE'd arg setup). Propagate live-ins backward for each remapped output
+  // register r(32 + Sol + k) from every exposed read up to its defining MBB.
+  if (NumOuts > 0 && MF.getRegInfo().tracksLiveness()) {
+    const TargetRegisterInfo *TRI = STI.getRegisterInfo();
+    for (unsigned K = 0; K < NumOuts; ++K) {
+      MCRegister OutReg = IA64::R32 + Sol + K;
+      SmallVector<MachineBasicBlock *, 16> WL;
+      SmallPtrSet<const MachineBasicBlock *, 16> Queued;
+      for (MachineBasicBlock &MBB : MF) {
+        for (const MachineInstr &MI : MBB) {
+          if (MI.isDebugInstr() || MI.isMetaInstruction())
+            continue;
+          if (MI.readsRegister(OutReg, TRI)) {
+            if (!MBB.isLiveIn(OutReg))
+              MBB.addLiveIn(OutReg);
+            if (Queued.insert(&MBB).second)
+              WL.push_back(&MBB);
+            break;
+          }
+          if (!TII.isPredicated(MI) && MI.definesRegister(OutReg, TRI))
+            break;
+        }
+      }
+      while (!WL.empty()) {
+        MachineBasicBlock *Cur = WL.pop_back_val();
+        for (MachineBasicBlock *Pred : Cur->predecessors()) {
+          // Outgoing call argument registers are never live-in at function or
+          // EH funclet entry blocks.
+          if (Pred == &MF.front() || Pred->isEHFuncletEntry())
+            continue;
+          bool DefinedOrClobberedInPred = false;
+          for (const MachineInstr &MI : llvm::reverse(*Pred)) {
+            if (MI.isDebugInstr() || MI.isMetaInstruction())
+              continue;
+            if ((!TII.isPredicated(MI) && MI.definesRegister(OutReg, TRI)) ||
+                llvm::any_of(MI.operands(), [&](const MachineOperand &MO) {
+                  return MO.isRegMask() && MO.clobbersPhysReg(OutReg);
+                })) {
+              DefinedOrClobberedInPred = true;
+              break;
+            }
+          }
+          if (!DefinedOrClobberedInPred) {
+            if (!Pred->isLiveIn(OutReg))
+              Pred->addLiveIn(OutReg);
+            if (Queued.insert(Pred).second)
+              WL.push_back(Pred);
+          }
+        }
+      }
+      if (!Queued.empty())
+        MF.getRegInfo().clearKillFlags(OutReg);
     }
   }
 

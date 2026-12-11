@@ -26,6 +26,7 @@
 #include "IA64.h"
 #include "IA64InstrInfo.h"
 #include "IA64Subtarget.h"
+#include "MCTargetDesc/IA64BaseInfo.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
@@ -48,30 +49,6 @@ STATISTIC(NumDualPredsAllocated,
 
 using namespace llvm;
 
-static bool isDirectBrCondOpcode(unsigned Opc) {
-  switch (Opc) {
-  case IA64::BR_COND_SPTK_FEW:
-  case IA64::BR_COND_SPTK_FEW_CLR:
-  case IA64::BR_COND_SPTK_MANY:
-  case IA64::BR_COND_SPTK_MANY_CLR:
-  case IA64::BR_COND_SPNT_FEW:
-  case IA64::BR_COND_SPNT_FEW_CLR:
-  case IA64::BR_COND_SPNT_MANY:
-  case IA64::BR_COND_SPNT_MANY_CLR:
-  case IA64::BR_COND_DPTK_FEW:
-  case IA64::BR_COND_DPTK_FEW_CLR:
-  case IA64::BR_COND_DPTK_MANY:
-  case IA64::BR_COND_DPTK_MANY_CLR:
-  case IA64::BR_COND_DPNT_FEW:
-  case IA64::BR_COND_DPNT_FEW_CLR:
-  case IA64::BR_COND_DPNT_MANY:
-  case IA64::BR_COND_DPNT_MANY_CLR:
-    return true;
-  default:
-    return false;
-  }
-}
-
 /// Extract the branch predicate register if \p MI is a single conditional
 /// branch analyzable by IA64InstrInfo::analyzeBranch.
 static MCRegister getCondBranchPredReg(const MachineInstr &MI) {
@@ -82,7 +59,7 @@ static MCRegister getCondBranchPredReg(const MachineInstr &MI) {
         !MI.getOperand(1).isMBB())
       return MCRegister();
     Reg = MI.getOperand(0).getReg();
-  } else if (isDirectBrCondOpcode(Opc)) {
+  } else if (IA64::isDirectBrCond(MI.getDesc().TSFlags)) {
     if (MI.getNumOperands() < 2 || !MI.getOperand(0).isMBB() ||
         !MI.getOperand(1).isReg())
       return MCRegister();

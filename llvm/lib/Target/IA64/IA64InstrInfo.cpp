@@ -20,6 +20,7 @@
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineMemOperand.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
+#include "llvm/IR/GlobalValue.h"
 #include "llvm/MC/MCInst.h"
 #include "llvm/Support/ErrorHandling.h"
 #include <utility>
@@ -379,163 +380,6 @@ void IA64InstrInfo::loadRegFromStackSlot(MachineBasicBlock &MBB,
       .setMIFlag(Flags);
 }
 
-static bool isModSchedBranchOpcode(unsigned Opc) {
-  switch (Opc) {
-  case IA64::BR_CTOP_SPTK_FEW:
-  case IA64::BR_CTOP_SPTK_FEW_CLR:
-  case IA64::BR_CTOP_SPTK_MANY:
-  case IA64::BR_CTOP_SPTK_MANY_CLR:
-  case IA64::BR_CTOP_SPNT_FEW:
-  case IA64::BR_CTOP_SPNT_FEW_CLR:
-  case IA64::BR_CTOP_SPNT_MANY:
-  case IA64::BR_CTOP_SPNT_MANY_CLR:
-  case IA64::BR_CTOP_DPTK_FEW:
-  case IA64::BR_CTOP_DPTK_FEW_CLR:
-  case IA64::BR_CTOP_DPTK_MANY:
-  case IA64::BR_CTOP_DPTK_MANY_CLR:
-  case IA64::BR_CTOP_DPNT_FEW:
-  case IA64::BR_CTOP_DPNT_FEW_CLR:
-  case IA64::BR_CTOP_DPNT_MANY:
-  case IA64::BR_CTOP_DPNT_MANY_CLR:
-  case IA64::BR_CEXIT_SPTK_FEW:
-  case IA64::BR_CEXIT_SPTK_FEW_CLR:
-  case IA64::BR_CEXIT_SPTK_MANY:
-  case IA64::BR_CEXIT_SPTK_MANY_CLR:
-  case IA64::BR_CEXIT_SPNT_FEW:
-  case IA64::BR_CEXIT_SPNT_FEW_CLR:
-  case IA64::BR_CEXIT_SPNT_MANY:
-  case IA64::BR_CEXIT_SPNT_MANY_CLR:
-  case IA64::BR_CEXIT_DPTK_FEW:
-  case IA64::BR_CEXIT_DPTK_FEW_CLR:
-  case IA64::BR_CEXIT_DPTK_MANY:
-  case IA64::BR_CEXIT_DPTK_MANY_CLR:
-  case IA64::BR_CEXIT_DPNT_FEW:
-  case IA64::BR_CEXIT_DPNT_FEW_CLR:
-  case IA64::BR_CEXIT_DPNT_MANY:
-  case IA64::BR_CEXIT_DPNT_MANY_CLR:
-  case IA64::BR_WTOP_SPTK_FEW:
-  case IA64::BR_WTOP_SPTK_FEW_CLR:
-  case IA64::BR_WTOP_SPTK_MANY:
-  case IA64::BR_WTOP_SPTK_MANY_CLR:
-  case IA64::BR_WTOP_SPNT_FEW:
-  case IA64::BR_WTOP_SPNT_FEW_CLR:
-  case IA64::BR_WTOP_SPNT_MANY:
-  case IA64::BR_WTOP_SPNT_MANY_CLR:
-  case IA64::BR_WTOP_DPTK_FEW:
-  case IA64::BR_WTOP_DPTK_FEW_CLR:
-  case IA64::BR_WTOP_DPTK_MANY:
-  case IA64::BR_WTOP_DPTK_MANY_CLR:
-  case IA64::BR_WTOP_DPNT_FEW:
-  case IA64::BR_WTOP_DPNT_FEW_CLR:
-  case IA64::BR_WTOP_DPNT_MANY:
-  case IA64::BR_WTOP_DPNT_MANY_CLR:
-  case IA64::BR_WEXIT_SPTK_FEW:
-  case IA64::BR_WEXIT_SPTK_FEW_CLR:
-  case IA64::BR_WEXIT_SPTK_MANY:
-  case IA64::BR_WEXIT_SPTK_MANY_CLR:
-  case IA64::BR_WEXIT_SPNT_FEW:
-  case IA64::BR_WEXIT_SPNT_FEW_CLR:
-  case IA64::BR_WEXIT_SPNT_MANY:
-  case IA64::BR_WEXIT_SPNT_MANY_CLR:
-  case IA64::BR_WEXIT_DPTK_FEW:
-  case IA64::BR_WEXIT_DPTK_FEW_CLR:
-  case IA64::BR_WEXIT_DPTK_MANY:
-  case IA64::BR_WEXIT_DPTK_MANY_CLR:
-  case IA64::BR_WEXIT_DPNT_FEW:
-  case IA64::BR_WEXIT_DPNT_FEW_CLR:
-  case IA64::BR_WEXIT_DPNT_MANY:
-  case IA64::BR_WEXIT_DPNT_MANY_CLR:
-    return true;
-  default:
-    return false;
-  }
-}
-
-static bool isDualComplementCompareOpcode(unsigned Opc) {
-  switch (Opc) {
-  case IA64::CMP_EQ:
-  case IA64::CMP_EQ_UNC:
-  case IA64::CMP_EQ_IMM:
-  case IA64::CMP_EQ_UNC_IMM:
-  case IA64::CMP_LT:
-  case IA64::CMP_LT_UNC:
-  case IA64::CMP_LT_IMM:
-  case IA64::CMP_LT_UNC_IMM:
-  case IA64::CMP_LTU:
-  case IA64::CMP_LTU_UNC:
-  case IA64::CMP_LTU_IMM:
-  case IA64::CMP_LTU_UNC_IMM:
-  case IA64::CMP4_EQ:
-  case IA64::CMP4_EQ_UNC:
-  case IA64::CMP4_EQ_IMM:
-  case IA64::CMP4_EQ_UNC_IMM:
-  case IA64::CMP4_LT:
-  case IA64::CMP4_LT_UNC:
-  case IA64::CMP4_LT_IMM:
-  case IA64::CMP4_LT_UNC_IMM:
-  case IA64::CMP4_LTU:
-  case IA64::CMP4_LTU_UNC:
-  case IA64::CMP4_LTU_IMM:
-  case IA64::CMP4_LTU_UNC_IMM:
-  case IA64::FCMP_EQ_S0:
-  case IA64::FCMP_EQ_S1:
-  case IA64::FCMP_EQ_S2:
-  case IA64::FCMP_EQ_S3:
-  case IA64::FCMP_EQ_UNC_S0:
-  case IA64::FCMP_EQ_UNC_S1:
-  case IA64::FCMP_EQ_UNC_S2:
-  case IA64::FCMP_EQ_UNC_S3:
-  case IA64::FCMP_LT_S0:
-  case IA64::FCMP_LT_S1:
-  case IA64::FCMP_LT_S2:
-  case IA64::FCMP_LT_S3:
-  case IA64::FCMP_LT_UNC_S0:
-  case IA64::FCMP_LT_UNC_S1:
-  case IA64::FCMP_LT_UNC_S2:
-  case IA64::FCMP_LT_UNC_S3:
-  case IA64::FCMP_LE_S0:
-  case IA64::FCMP_LE_S1:
-  case IA64::FCMP_LE_S2:
-  case IA64::FCMP_LE_S3:
-  case IA64::FCMP_LE_UNC_S0:
-  case IA64::FCMP_LE_UNC_S1:
-  case IA64::FCMP_LE_UNC_S2:
-  case IA64::FCMP_LE_UNC_S3:
-  case IA64::FCMP_UNORD_S0:
-  case IA64::FCMP_UNORD_S1:
-  case IA64::FCMP_UNORD_S2:
-  case IA64::FCMP_UNORD_S3:
-  case IA64::FCMP_UNORD_UNC_S0:
-  case IA64::FCMP_UNORD_UNC_S1:
-  case IA64::FCMP_UNORD_UNC_S2:
-  case IA64::FCMP_UNORD_UNC_S3:
-  case IA64::FCLASS_M:
-  case IA64::FCLASS_M_UNC:
-  case IA64::TBIT_Z:
-  case IA64::TBIT_Z_UNC:
-  case IA64::TNAT_Z:
-  case IA64::TNAT_Z_UNC:
-  case IA64::TF_Z:
-  case IA64::TF_Z_UNC:
-    return true;
-  default:
-    return false;
-  }
-}
-
-static bool isNopOpcode(unsigned Opc) {
-  switch (Opc) {
-  case IA64::NOP_M:
-  case IA64::NOP_I:
-  case IA64::NOP_F:
-  case IA64::NOP_B:
-  case IA64::NOP_X:
-    return true;
-  default:
-    return false;
-  }
-}
-
 static bool instrKillsPhysReg(const MachineInstr &MI, MCRegister Reg) {
   for (const MachineOperand &MO : MI.operands()) {
     if (MO.isReg() && MO.isUse() && MO.isKill() && MO.getReg() == Reg)
@@ -554,7 +398,7 @@ static unsigned countNonDebugNonBranchInsts(const MachineBasicBlock &MBB) {
 }
 
 bool IA64InstrInfo::isDualComplementCompare(const MachineInstr &MI) {
-  if (!isDualComplementCompareOpcode(MI.getOpcode()))
+  if (!IA64::isDualComplementCompare(MI.getDesc().TSFlags))
     return false;
   if (MI.getDesc().getNumDefs() < 2 || MI.getNumOperands() < 2)
     return false;
@@ -587,7 +431,8 @@ bool IA64InstrInfo::instrClobbersPredReg(const MachineInstr &MI,
     return (Idx <= 15) ? ((Mask & (1ULL << Idx)) != 0)
                        : ((Mask & (1ULL << 16)) != 0);
   }
-  if (Opc == IA64::MOV_TO_PR_ROT || isModSchedBranchOpcode(Opc) ||
+  if (Opc == IA64::MOV_TO_PR_ROT ||
+      IA64::isModSchedBranch(MI.getDesc().TSFlags) ||
       Opc == IA64::CLRRRB || Opc == IA64::CLRRRB_PR)
     return PReg >= IA64::P16 && PReg <= IA64::P63;
   if (Opc == IA64::RFI)
@@ -607,30 +452,6 @@ bool IA64InstrInfo::instrClobbersPredReg(const MachineInstr &MI,
       return true;
   }
   return false;
-}
-
-static bool isDirectBrCondOpcode(unsigned Opc) {
-  switch (Opc) {
-  case IA64::BR_COND_SPTK_FEW:
-  case IA64::BR_COND_SPTK_FEW_CLR:
-  case IA64::BR_COND_SPTK_MANY:
-  case IA64::BR_COND_SPTK_MANY_CLR:
-  case IA64::BR_COND_SPNT_FEW:
-  case IA64::BR_COND_SPNT_FEW_CLR:
-  case IA64::BR_COND_SPNT_MANY:
-  case IA64::BR_COND_SPNT_MANY_CLR:
-  case IA64::BR_COND_DPTK_FEW:
-  case IA64::BR_COND_DPTK_FEW_CLR:
-  case IA64::BR_COND_DPTK_MANY:
-  case IA64::BR_COND_DPTK_MANY_CLR:
-  case IA64::BR_COND_DPNT_FEW:
-  case IA64::BR_COND_DPNT_FEW_CLR:
-  case IA64::BR_COND_DPNT_MANY:
-  case IA64::BR_COND_DPNT_MANY_CLR:
-    return true;
-  default:
-    return false;
-  }
 }
 
 static bool parseAnalyzableBranch(const MachineInstr &MI,
@@ -658,7 +479,7 @@ static bool parseAnalyzableBranch(const MachineInstr &MI,
     PredReg = IA64::P0;
     return true;
   }
-  if (isDirectBrCondOpcode(Opc)) {
+  if (IA64::isDirectBrCond(MI.getDesc().TSFlags)) {
     if (!MI.getOperand(0).isMBB() || !MI.getOperand(1).isReg())
       return false;
     Target = MI.getOperand(0).getMBB();
@@ -932,16 +753,18 @@ bool IA64InstrInfo::isPredicable(const MachineInstr &MI) const {
   if (MI.getDesc().isTrap() || MI.hasUnmodeledSideEffects() ||
       MI.hasOrderedMemoryRef())
     return false;
-  if (isNopOpcode(Opc) || Opc == IA64::MOV_TO_PR ||
-      Opc == IA64::MOV_TO_PR_ROT || isModSchedBranchOpcode(Opc))
+  uint64_t Flags = MI.getDesc().TSFlags;
+  if (IA64::isNopOrHint(Flags) || Opc == IA64::MOV_TO_PR ||
+      Opc == IA64::MOV_TO_PR_ROT || IA64::isModSchedBranch(Flags))
     return false;
 
-  uint64_t Flags = MI.getDesc().TSFlags;
-  // Unconditional predicate writers (.unc, frcpa, frsqrta) and special group-
-  // or slot-constrained instructions cannot be safely predicated here.
-  if (!IA64::isPredicated(Flags) || IA64::isUncondPredWriter(Flags) ||
-      IA64::isPlaceFirst(Flags) || IA64::isPlaceLast(Flags) ||
-      IA64::isPlaceSlot2(Flags))
+  // Unconditional predicate writers (.unc, frcpa, frsqrta), special group- or
+  // slot-constrained instructions, and sf1 Newton-Raphson FP ops cannot be
+  // safely predicated or re-predicated here.
+  if (!IA64::isPredicated(Flags) || !IA64::isPredicableTS(Flags) ||
+      IA64::isUncondPredWriter(Flags) || IA64::isPlaceFirst(Flags) ||
+      IA64::isPlaceLast(Flags) || IA64::isPlaceSlot2(Flags) ||
+      IA64::getFPSRStatusField(Flags) == IA64::FPSR_S1)
     return false;
 
   // Reject any remaining instruction that defines a predicate register so
@@ -1028,7 +851,7 @@ bool IA64InstrInfo::ClobbersPredicate(MachineInstr &MI,
   if (MI.isInlineAsm() || Opc == IA64::MOV_TO_PR ||
       Opc == IA64::MOV_TO_PR_ROT || Opc == IA64::PSEUDO_PR_RESTORE ||
       Opc == IA64::CLRRRB || Opc == IA64::CLRRRB_PR || Opc == IA64::RFI ||
-      isModSchedBranchOpcode(Opc) ||
+      IA64::isModSchedBranch(MI.getDesc().TSFlags) ||
       (Opc == IA64::PSEUDO_SETREG && MI.getNumOperands() >= 1 &&
        MI.getOperand(0).isImm() && MI.getOperand(0).getImm() == 768)) {
     Pred.push_back(MachineOperand::CreateReg(IA64::PR_REG, /*isDef=*/true,
@@ -1119,8 +942,120 @@ MCInst IA64InstrInfo::getNop() const {
   return Nop;
 }
 
+bool IA64InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
+  if (MI.getOpcode() != TargetOpcode::LOAD_STACK_GUARD)
+    return false;
+
+  MachineBasicBlock &MBB = *MI.getParent();
+  const DebugLoc &DL = MI.getDebugLoc();
+  uint32_t MIFlags = MI.getFlags();
+  const MachineOperand &DstOp = MI.getOperand(0);
+  Register DstReg = DstOp.getReg();
+  RegState FinalDstState = RegState::Define | getDeadRegState(DstOp.isDead());
+
+  const GlobalValue *GV = nullptr;
+  MachineMemOperand *MMO = nullptr;
+  if (!MI.memoperands_empty()) {
+    MMO = *MI.memoperands_begin();
+    if (MMO)
+      GV = dyn_cast_or_null<GlobalValue>(MMO->getValue());
+  }
+
+  auto addGuardSym = [&](MachineInstrBuilder &MIB, unsigned char Flags) {
+    if (GV)
+      MIB.addGlobalAddress(GV, 0, Flags);
+    else
+      MIB.addExternalSymbol(
+          Subtarget.isTargetCOFF() ? "__security_cookie" : "__stack_chk_guard",
+          Flags);
+  };
+
+  auto makeGotMMO = [&]() -> MachineMemOperand * {
+    MachineFunction &MF = *MBB.getParent();
+    return MF.getMachineMemOperand(
+        MachinePointerInfo::getGOT(MF),
+        MachineMemOperand::MOLoad | MachineMemOperand::MOInvariant |
+            MachineMemOperand::MODereferenceable,
+        8, Align(8));
+  };
+
+  if (MMO) {
+    MMO = MBB.getParent()->getMachineMemOperand(
+        MMO, (MMO->getFlags() & ~MachineMemOperand::MOVolatile) |
+                 MachineMemOperand::MOLoad | MachineMemOperand::MOInvariant |
+                 MachineMemOperand::MODereferenceable);
+  }
+
+  if (Subtarget.isTargetCOFF()) {
+    if (GV && GV->hasDLLImportStorageClass()) {
+      auto Addl = BuildMI(MBB, MI, DL, get(IA64::ADDL), DstReg);
+      addGuardSym(Addl, IA64II::MO_DLLIMPORT);
+      Addl.addReg(IA64::R1).addReg(IA64::P0).setMIFlags(MIFlags);
+
+      BuildMI(MBB, MI, DL, get(IA64::LD8), DstReg)
+          .addReg(DstReg, RegState::Kill)
+          .addReg(IA64::P0)
+          .addMemOperand(makeGotMMO())
+          .setMIFlags(MIFlags);
+    } else {
+      bool UseGPREL = true;
+      if (GV && GV->hasSection()) {
+        StringRef Sec = GV->getSection();
+        UseGPREL = (Sec == ".sdata" || Sec == ".srdata" || Sec == ".sbss");
+      }
+      if (UseGPREL) {
+        // Windows IA-64 places __security_cookie in .sdata: 1-insn @gprel22
+        // address formation + non-volatile ld8.
+        auto Addl = BuildMI(MBB, MI, DL, get(IA64::ADDL), DstReg);
+        addGuardSym(Addl, IA64II::MO_GPREL);
+        Addl.addReg(IA64::R1).addReg(IA64::P0).setMIFlags(MIFlags);
+      } else {
+        auto Addl = BuildMI(MBB, MI, DL, get(IA64::ADDL), DstReg);
+        addGuardSym(Addl, IA64II::MO_LTOFF);
+        Addl.addReg(IA64::R1).addReg(IA64::P0).setMIFlags(MIFlags);
+
+        BuildMI(MBB, MI, DL, get(IA64::LD8), DstReg)
+            .addReg(DstReg, RegState::Kill)
+            .addReg(IA64::P0)
+            .addMemOperand(makeGotMMO())
+            .setMIFlags(MIFlags);
+      }
+    }
+
+    auto Ld = BuildMI(MBB, MI, DL, get(IA64::LD8))
+                  .addReg(DstReg, FinalDstState)
+                  .addReg(DstReg, RegState::Kill)
+                  .addReg(IA64::P0)
+                  .setMIFlags(MIFlags);
+    if (MMO)
+      Ld.addMemOperand(MMO);
+  } else {
+    // ELF64 IA-64: linker-relaxable @ltoffx + ld8.mov + non-volatile ld8.
+    auto Addl = BuildMI(MBB, MI, DL, get(IA64::ADDL), DstReg);
+    addGuardSym(Addl, IA64II::MO_LTOFFX);
+    Addl.addReg(IA64::R1).addReg(IA64::P0).setMIFlags(MIFlags);
+
+    auto LdGot = BuildMI(MBB, MI, DL, get(IA64::LD8_MOV), DstReg)
+                     .addReg(DstReg, RegState::Kill);
+    addGuardSym(LdGot, IA64II::MO_NO_FLAG);
+    LdGot.addReg(IA64::P0).addMemOperand(makeGotMMO()).setMIFlags(MIFlags);
+
+    auto Ld = BuildMI(MBB, MI, DL, get(IA64::LD8))
+                  .addReg(DstReg, FinalDstState)
+                  .addReg(DstReg, RegState::Kill)
+                  .addReg(IA64::P0)
+                  .setMIFlags(MIFlags);
+    if (MMO)
+      Ld.addMemOperand(MMO);
+  }
+
+  MI.eraseFromParent();
+  return true;
+}
+
 unsigned IA64InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
-  if (MI.isMetaInstruction() || MI.getOpcode() == IA64::STOP)
+  if (MI.isMetaInstruction() || MI.getOpcode() == IA64::STOP ||
+      MI.getOpcode() == IA64::STOP_TERM)
     return 0;
   if (MI.isBundle())
     return 16;
@@ -1164,7 +1099,8 @@ unsigned IA64InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
 bool IA64InstrInfo::isSchedulingBoundary(const MachineInstr &MI,
                                          const MachineBasicBlock *MBB,
                                          const MachineFunction &MF) const {
-  if (MI.getOpcode() == IA64::STOP || MI.getOpcode() == IA64::ALLOC)
+  if (MI.getOpcode() == IA64::STOP || MI.getOpcode() == IA64::STOP_TERM ||
+      MI.getOpcode() == IA64::ALLOC)
     return true;
   return TargetInstrInfo::isSchedulingBoundary(MI, MBB, MF);
 }

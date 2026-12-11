@@ -61,6 +61,10 @@ class IA64MachineFunctionInfo : public MachineFunctionInfo {
   /// Stacked local GR assigned to bulk-save caller's preserved predicates (pr).
   MCRegister SavePrReg;
 
+  /// Dedicated compacted stacked local GR (from reserved r112) used as a
+  /// SCRA-safe scratch temporary for PSEUDO_COPY_BR fallback expansion.
+  MCRegister ScratchBRReg;
+
   /// Frame index of the start of the variadic argument homing area.
   int VarArgsFrameIndex = 0;
 
@@ -146,6 +150,9 @@ public:
 
   MCRegister getSavePrReg() const { return SavePrReg; }
   void setSavePrReg(MCRegister Reg) { SavePrReg = Reg; }
+
+  MCRegister getScratchBRReg() const { return ScratchBRReg; }
+  void setScratchBRReg(MCRegister Reg) { ScratchBRReg = Reg; }
 
   int getVarArgsFrameIndex() const { return VarArgsFrameIndex; }
   void setVarArgsFrameIndex(int FI) { VarArgsFrameIndex = FI; }

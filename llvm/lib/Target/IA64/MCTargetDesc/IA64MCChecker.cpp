@@ -62,142 +62,6 @@ int getCRIndex(MCRegister Reg) {
   return -1;
 }
 
-bool isModSchedBranchOpc(unsigned Opc) {
-  switch (Opc) {
-  case IA64::BR_CTOP_SPTK_FEW:
-  case IA64::BR_CTOP_SPTK_FEW_CLR:
-  case IA64::BR_CTOP_SPTK_MANY:
-  case IA64::BR_CTOP_SPTK_MANY_CLR:
-  case IA64::BR_CTOP_SPNT_FEW:
-  case IA64::BR_CTOP_SPNT_FEW_CLR:
-  case IA64::BR_CTOP_SPNT_MANY:
-  case IA64::BR_CTOP_SPNT_MANY_CLR:
-  case IA64::BR_CTOP_DPTK_FEW:
-  case IA64::BR_CTOP_DPTK_FEW_CLR:
-  case IA64::BR_CTOP_DPTK_MANY:
-  case IA64::BR_CTOP_DPTK_MANY_CLR:
-  case IA64::BR_CTOP_DPNT_FEW:
-  case IA64::BR_CTOP_DPNT_FEW_CLR:
-  case IA64::BR_CTOP_DPNT_MANY:
-  case IA64::BR_CTOP_DPNT_MANY_CLR:
-  case IA64::BR_CEXIT_SPTK_FEW:
-  case IA64::BR_CEXIT_SPTK_FEW_CLR:
-  case IA64::BR_CEXIT_SPTK_MANY:
-  case IA64::BR_CEXIT_SPTK_MANY_CLR:
-  case IA64::BR_CEXIT_SPNT_FEW:
-  case IA64::BR_CEXIT_SPNT_FEW_CLR:
-  case IA64::BR_CEXIT_SPNT_MANY:
-  case IA64::BR_CEXIT_SPNT_MANY_CLR:
-  case IA64::BR_CEXIT_DPTK_FEW:
-  case IA64::BR_CEXIT_DPTK_FEW_CLR:
-  case IA64::BR_CEXIT_DPTK_MANY:
-  case IA64::BR_CEXIT_DPTK_MANY_CLR:
-  case IA64::BR_CEXIT_DPNT_FEW:
-  case IA64::BR_CEXIT_DPNT_FEW_CLR:
-  case IA64::BR_CEXIT_DPNT_MANY:
-  case IA64::BR_CEXIT_DPNT_MANY_CLR:
-  case IA64::BR_WTOP_SPTK_FEW:
-  case IA64::BR_WTOP_SPTK_FEW_CLR:
-  case IA64::BR_WTOP_SPTK_MANY:
-  case IA64::BR_WTOP_SPTK_MANY_CLR:
-  case IA64::BR_WTOP_SPNT_FEW:
-  case IA64::BR_WTOP_SPNT_FEW_CLR:
-  case IA64::BR_WTOP_SPNT_MANY:
-  case IA64::BR_WTOP_SPNT_MANY_CLR:
-  case IA64::BR_WTOP_DPTK_FEW:
-  case IA64::BR_WTOP_DPTK_FEW_CLR:
-  case IA64::BR_WTOP_DPTK_MANY:
-  case IA64::BR_WTOP_DPTK_MANY_CLR:
-  case IA64::BR_WTOP_DPNT_FEW:
-  case IA64::BR_WTOP_DPNT_FEW_CLR:
-  case IA64::BR_WTOP_DPNT_MANY:
-  case IA64::BR_WTOP_DPNT_MANY_CLR:
-  case IA64::BR_WEXIT_SPTK_FEW:
-  case IA64::BR_WEXIT_SPTK_FEW_CLR:
-  case IA64::BR_WEXIT_SPTK_MANY:
-  case IA64::BR_WEXIT_SPTK_MANY_CLR:
-  case IA64::BR_WEXIT_SPNT_FEW:
-  case IA64::BR_WEXIT_SPNT_FEW_CLR:
-  case IA64::BR_WEXIT_SPNT_MANY:
-  case IA64::BR_WEXIT_SPNT_MANY_CLR:
-  case IA64::BR_WEXIT_DPTK_FEW:
-  case IA64::BR_WEXIT_DPTK_FEW_CLR:
-  case IA64::BR_WEXIT_DPTK_MANY:
-  case IA64::BR_WEXIT_DPTK_MANY_CLR:
-  case IA64::BR_WEXIT_DPNT_FEW:
-  case IA64::BR_WEXIT_DPNT_FEW_CLR:
-  case IA64::BR_WEXIT_DPNT_MANY:
-  case IA64::BR_WEXIT_DPNT_MANY_CLR:
-    return true;
-  default:
-    return false;
-  }
-}
-
-bool isCountedBranchOpc(unsigned Opc) {
-  switch (Opc) {
-  case IA64::BR_CLOOP_SPTK_FEW:
-  case IA64::BR_CLOOP_SPTK_FEW_CLR:
-  case IA64::BR_CLOOP_SPTK_MANY:
-  case IA64::BR_CLOOP_SPTK_MANY_CLR:
-  case IA64::BR_CLOOP_SPNT_FEW:
-  case IA64::BR_CLOOP_SPNT_FEW_CLR:
-  case IA64::BR_CLOOP_SPNT_MANY:
-  case IA64::BR_CLOOP_SPNT_MANY_CLR:
-  case IA64::BR_CLOOP_DPTK_FEW:
-  case IA64::BR_CLOOP_DPTK_FEW_CLR:
-  case IA64::BR_CLOOP_DPTK_MANY:
-  case IA64::BR_CLOOP_DPTK_MANY_CLR:
-  case IA64::BR_CLOOP_DPNT_FEW:
-  case IA64::BR_CLOOP_DPNT_FEW_CLR:
-  case IA64::BR_CLOOP_DPNT_MANY:
-  case IA64::BR_CLOOP_DPNT_MANY_CLR:
-    return true;
-  default:
-    return false;
-  }
-}
-
-bool isCTopOrCExitOpc(unsigned Opc) {
-  switch (Opc) {
-  case IA64::BR_CTOP_SPTK_FEW:
-  case IA64::BR_CTOP_SPTK_FEW_CLR:
-  case IA64::BR_CTOP_SPTK_MANY:
-  case IA64::BR_CTOP_SPTK_MANY_CLR:
-  case IA64::BR_CTOP_SPNT_FEW:
-  case IA64::BR_CTOP_SPNT_FEW_CLR:
-  case IA64::BR_CTOP_SPNT_MANY:
-  case IA64::BR_CTOP_SPNT_MANY_CLR:
-  case IA64::BR_CTOP_DPTK_FEW:
-  case IA64::BR_CTOP_DPTK_FEW_CLR:
-  case IA64::BR_CTOP_DPTK_MANY:
-  case IA64::BR_CTOP_DPTK_MANY_CLR:
-  case IA64::BR_CTOP_DPNT_FEW:
-  case IA64::BR_CTOP_DPNT_FEW_CLR:
-  case IA64::BR_CTOP_DPNT_MANY:
-  case IA64::BR_CTOP_DPNT_MANY_CLR:
-  case IA64::BR_CEXIT_SPTK_FEW:
-  case IA64::BR_CEXIT_SPTK_FEW_CLR:
-  case IA64::BR_CEXIT_SPTK_MANY:
-  case IA64::BR_CEXIT_SPTK_MANY_CLR:
-  case IA64::BR_CEXIT_SPNT_FEW:
-  case IA64::BR_CEXIT_SPNT_FEW_CLR:
-  case IA64::BR_CEXIT_SPNT_MANY:
-  case IA64::BR_CEXIT_SPNT_MANY_CLR:
-  case IA64::BR_CEXIT_DPTK_FEW:
-  case IA64::BR_CEXIT_DPTK_FEW_CLR:
-  case IA64::BR_CEXIT_DPTK_MANY:
-  case IA64::BR_CEXIT_DPTK_MANY_CLR:
-  case IA64::BR_CEXIT_DPNT_FEW:
-  case IA64::BR_CEXIT_DPNT_FEW_CLR:
-  case IA64::BR_CEXIT_DPNT_MANY:
-  case IA64::BR_CEXIT_DPNT_MANY_CLR:
-    return true;
-  default:
-    return false;
-  }
-}
-
 bool isMovToBROpc(unsigned Opc) {
   switch (Opc) {
   case IA64::MOV_TO_BR:
@@ -218,149 +82,34 @@ bool isMovToBROpc(unsigned Opc) {
   }
 }
 
-bool isFrcpaOrFrsqrtaOpc(unsigned Opc) {
-  switch (Opc) {
-  case IA64::FRCPA_S0:
-  case IA64::FRCPA_S1:
-  case IA64::FRCPA_S2:
-  case IA64::FRCPA_S3:
-  case IA64::FRSQRTA_S0:
-  case IA64::FRSQRTA_S1:
-  case IA64::FRSQRTA_S2:
-  case IA64::FRSQRTA_S3:
-  case IA64::FPRCPA_S0:
-  case IA64::FPRCPA_S1:
-  case IA64::FPRCPA_S2:
-  case IA64::FPRCPA_S3:
-  case IA64::FPRSQRTA_S0:
-  case IA64::FPRSQRTA_S1:
-  case IA64::FPRSQRTA_S2:
-  case IA64::FPRSQRTA_S3:
-    return true;
-  default:
+bool isFPPredWriterOpc(const MCInstrDesc &Desc) {
+  uint64_t TS = Desc.TSFlags;
+  if (!IA64::isFP(TS))
     return false;
-  }
-}
-
-bool isFPPredWriterOpc(unsigned Opc, const MCInstrDesc &Desc) {
-  if (isFrcpaOrFrsqrtaOpc(Opc))
-    return true;
-  return IA64::isFP(Desc.TSFlags) && Desc.isCompare();
-}
-
-bool isUncondPredWriterOpc(unsigned Opc, const MCInstrDesc &Desc) {
-  if (IA64::isUncondPredWriter(Desc.TSFlags))
-    return true;
-  if (isFrcpaOrFrsqrtaOpc(Opc))
-    return true;
-  switch (Opc) {
-  case IA64::FCMP_EQ_UNC_S0:
-  case IA64::FCMP_EQ_UNC_S1:
-  case IA64::FCMP_EQ_UNC_S2:
-  case IA64::FCMP_EQ_UNC_S3:
-  case IA64::FCMP_LT_UNC_S0:
-  case IA64::FCMP_LT_UNC_S1:
-  case IA64::FCMP_LT_UNC_S2:
-  case IA64::FCMP_LT_UNC_S3:
-  case IA64::FCMP_LE_UNC_S0:
-  case IA64::FCMP_LE_UNC_S1:
-  case IA64::FCMP_LE_UNC_S2:
-  case IA64::FCMP_LE_UNC_S3:
-  case IA64::FCMP_UNORD_UNC_S0:
-  case IA64::FCMP_UNORD_UNC_S1:
-  case IA64::FCMP_UNORD_UNC_S2:
-  case IA64::FCMP_UNORD_UNC_S3:
-  case IA64::FCLASS_M_UNC:
-    return true;
-  default:
-    return false;
-  }
+  // fcmp/fclass (isCompare) and frcpa/frsqrta/fprcpa/fprsqrta (IsUncondPredWriter).
+  return Desc.isCompare() || IA64::isUncondPredWriter(TS);
 }
 
 /// Return the parallel combiner polarity for predicate output operands (p1, p2)
-/// of an integer compare / test instruction.
+/// of an integer compare / test instruction directly from TSFlags.
 std::pair<IA64MCChecker::PredWriteKind, IA64MCChecker::PredWriteKind>
-getParallelPredKinds(unsigned Opc) {
+getParallelPredKinds(uint64_t TS) {
   using PWK = IA64MCChecker::PredWriteKind;
-  switch (Opc) {
-  // Parallel AND writers: both p1 and p2 are AND combiners.
-  case IA64::CMP_EQ_AND:
-  case IA64::CMP_NE_AND:
-  case IA64::CMP_GT_AND_Z:
-  case IA64::CMP_LE_AND_Z:
-  case IA64::CMP_GE_AND_Z:
-  case IA64::CMP_LT_AND_Z:
-  case IA64::CMP_EQ_AND_IMM:
-  case IA64::CMP_NE_AND_IMM:
-  case IA64::CMP4_EQ_AND:
-  case IA64::CMP4_NE_AND:
-  case IA64::CMP4_GT_AND_Z:
-  case IA64::CMP4_LE_AND_Z:
-  case IA64::CMP4_GE_AND_Z:
-  case IA64::CMP4_LT_AND_Z:
-  case IA64::CMP4_EQ_AND_IMM:
-  case IA64::CMP4_NE_AND_IMM:
-  case IA64::TBIT_Z_AND:
-  case IA64::TBIT_NZ_AND:
-  case IA64::TNAT_Z_AND:
-  case IA64::TNAT_NZ_AND:
-  case IA64::TF_Z_AND:
-  case IA64::TF_NZ_AND:
+  switch (IA64::getParallelCmpKind(TS)) {
+  case IA64::ParCmpAnd:
+  case IA64::ParCmpAndCm:
     return {PWK::And, PWK::And};
-
-  // Parallel OR writers: both p1 and p2 are OR combiners.
-  case IA64::CMP_EQ_OR:
-  case IA64::CMP_NE_OR:
-  case IA64::CMP_GT_OR_Z:
-  case IA64::CMP_LE_OR_Z:
-  case IA64::CMP_GE_OR_Z:
-  case IA64::CMP_LT_OR_Z:
-  case IA64::CMP_EQ_OR_IMM:
-  case IA64::CMP_NE_OR_IMM:
-  case IA64::CMP4_EQ_OR:
-  case IA64::CMP4_NE_OR:
-  case IA64::CMP4_GT_OR_Z:
-  case IA64::CMP4_LE_OR_Z:
-  case IA64::CMP4_GE_OR_Z:
-  case IA64::CMP4_LT_OR_Z:
-  case IA64::CMP4_EQ_OR_IMM:
-  case IA64::CMP4_NE_OR_IMM:
-  case IA64::TBIT_Z_OR:
-  case IA64::TBIT_NZ_OR:
-  case IA64::TNAT_Z_OR:
-  case IA64::TNAT_NZ_OR:
-  case IA64::TF_Z_OR:
-  case IA64::TF_NZ_OR:
+  case IA64::ParCmpOr:
+  case IA64::ParCmpOrCm:
     return {PWK::Or, PWK::Or};
-
-  // Mixed .or.andcm writers: p1 is OR combiner, p2 is AND combiner!
-  case IA64::CMP_EQ_OR_ANDCM:
-  case IA64::CMP_NE_OR_ANDCM:
-  case IA64::CMP_GT_OR_ANDCM_Z:
-  case IA64::CMP_LE_OR_ANDCM_Z:
-  case IA64::CMP_GE_OR_ANDCM_Z:
-  case IA64::CMP_LT_OR_ANDCM_Z:
-  case IA64::CMP_EQ_OR_ANDCM_IMM:
-  case IA64::CMP_NE_OR_ANDCM_IMM:
-  case IA64::CMP4_EQ_OR_ANDCM:
-  case IA64::CMP4_NE_OR_ANDCM:
-  case IA64::CMP4_GT_OR_ANDCM_Z:
-  case IA64::CMP4_LE_OR_ANDCM_Z:
-  case IA64::CMP4_GE_OR_ANDCM_Z:
-  case IA64::CMP4_LT_OR_ANDCM_Z:
-  case IA64::CMP4_EQ_OR_ANDCM_IMM:
-  case IA64::CMP4_NE_OR_ANDCM_IMM:
-  case IA64::TBIT_Z_OR_ANDCM:
-  case IA64::TBIT_NZ_OR_ANDCM:
-  case IA64::TNAT_Z_OR_ANDCM:
-  case IA64::TNAT_NZ_OR_ANDCM:
-  case IA64::TF_Z_OR_ANDCM:
-  case IA64::TF_NZ_OR_ANDCM:
+  case IA64::ParCmpOrAndCm:
     return {PWK::Or, PWK::And};
-
-  default:
+  case IA64::ParCmpAndOrCm:
+    return {PWK::And, PWK::Or};
+  case IA64::ParCmpNone:
     return {PWK::Normal, PWK::Normal};
   }
+  return {PWK::Normal, PWK::Normal};
 }
 
 bool isSt8SpillOpc(unsigned Opc) {
@@ -392,122 +141,6 @@ bool isLd8FillOpc(unsigned Opc) {
   }
 }
 
-bool isLdfpOpc(unsigned Opc) {
-  switch (Opc) {
-  case IA64::LDFP8:
-  case IA64::LDFP8_NT1:
-  case IA64::LDFP8_NTA:
-  case IA64::LDFP8_INC:
-  case IA64::LDFP8_NT1_INC:
-  case IA64::LDFP8_NTA_INC:
-  case IA64::LDFPS:
-  case IA64::LDFPS_NT1:
-  case IA64::LDFPS_NTA:
-  case IA64::LDFPS_INC:
-  case IA64::LDFPS_NT1_INC:
-  case IA64::LDFPS_NTA_INC:
-  case IA64::LDFPD:
-  case IA64::LDFPD_NT1:
-  case IA64::LDFPD_NTA:
-  case IA64::LDFPD_INC:
-  case IA64::LDFPD_NT1_INC:
-  case IA64::LDFPD_NTA_INC:
-  case IA64::LDFP8_S:
-  case IA64::LDFP8_S_NT1:
-  case IA64::LDFP8_S_NTA:
-  case IA64::LDFP8_S_INC:
-  case IA64::LDFP8_S_NT1_INC:
-  case IA64::LDFP8_S_NTA_INC:
-  case IA64::LDFPS_S:
-  case IA64::LDFPS_S_NT1:
-  case IA64::LDFPS_S_NTA:
-  case IA64::LDFPS_S_INC:
-  case IA64::LDFPS_S_NT1_INC:
-  case IA64::LDFPS_S_NTA_INC:
-  case IA64::LDFPD_S:
-  case IA64::LDFPD_S_NT1:
-  case IA64::LDFPD_S_NTA:
-  case IA64::LDFPD_S_INC:
-  case IA64::LDFPD_S_NT1_INC:
-  case IA64::LDFPD_S_NTA_INC:
-  case IA64::LDFP8_A:
-  case IA64::LDFP8_A_NT1:
-  case IA64::LDFP8_A_NTA:
-  case IA64::LDFP8_A_INC:
-  case IA64::LDFP8_A_NT1_INC:
-  case IA64::LDFP8_A_NTA_INC:
-  case IA64::LDFPS_A:
-  case IA64::LDFPS_A_NT1:
-  case IA64::LDFPS_A_NTA:
-  case IA64::LDFPS_A_INC:
-  case IA64::LDFPS_A_NT1_INC:
-  case IA64::LDFPS_A_NTA_INC:
-  case IA64::LDFPD_A:
-  case IA64::LDFPD_A_NT1:
-  case IA64::LDFPD_A_NTA:
-  case IA64::LDFPD_A_INC:
-  case IA64::LDFPD_A_NT1_INC:
-  case IA64::LDFPD_A_NTA_INC:
-  case IA64::LDFP8_SA:
-  case IA64::LDFP8_SA_NT1:
-  case IA64::LDFP8_SA_NTA:
-  case IA64::LDFP8_SA_INC:
-  case IA64::LDFP8_SA_NT1_INC:
-  case IA64::LDFP8_SA_NTA_INC:
-  case IA64::LDFPS_SA:
-  case IA64::LDFPS_SA_NT1:
-  case IA64::LDFPS_SA_NTA:
-  case IA64::LDFPS_SA_INC:
-  case IA64::LDFPS_SA_NT1_INC:
-  case IA64::LDFPS_SA_NTA_INC:
-  case IA64::LDFPD_SA:
-  case IA64::LDFPD_SA_NT1:
-  case IA64::LDFPD_SA_NTA:
-  case IA64::LDFPD_SA_INC:
-  case IA64::LDFPD_SA_NT1_INC:
-  case IA64::LDFPD_SA_NTA_INC:
-  case IA64::LDFP8_C_CLR:
-  case IA64::LDFP8_C_CLR_NT1:
-  case IA64::LDFP8_C_CLR_NTA:
-  case IA64::LDFP8_C_CLR_INC:
-  case IA64::LDFP8_C_CLR_NT1_INC:
-  case IA64::LDFP8_C_CLR_NTA_INC:
-  case IA64::LDFPS_C_CLR:
-  case IA64::LDFPS_C_CLR_NT1:
-  case IA64::LDFPS_C_CLR_NTA:
-  case IA64::LDFPS_C_CLR_INC:
-  case IA64::LDFPS_C_CLR_NT1_INC:
-  case IA64::LDFPS_C_CLR_NTA_INC:
-  case IA64::LDFPD_C_CLR:
-  case IA64::LDFPD_C_CLR_NT1:
-  case IA64::LDFPD_C_CLR_NTA:
-  case IA64::LDFPD_C_CLR_INC:
-  case IA64::LDFPD_C_CLR_NT1_INC:
-  case IA64::LDFPD_C_CLR_NTA_INC:
-  case IA64::LDFP8_C_NC:
-  case IA64::LDFP8_C_NC_NT1:
-  case IA64::LDFP8_C_NC_NTA:
-  case IA64::LDFP8_C_NC_INC:
-  case IA64::LDFP8_C_NC_NT1_INC:
-  case IA64::LDFP8_C_NC_NTA_INC:
-  case IA64::LDFPS_C_NC:
-  case IA64::LDFPS_C_NC_NT1:
-  case IA64::LDFPS_C_NC_NTA:
-  case IA64::LDFPS_C_NC_INC:
-  case IA64::LDFPS_C_NC_NT1_INC:
-  case IA64::LDFPS_C_NC_NTA_INC:
-  case IA64::LDFPD_C_NC:
-  case IA64::LDFPD_C_NC_NT1:
-  case IA64::LDFPD_C_NC_NTA:
-  case IA64::LDFPD_C_NC_INC:
-  case IA64::LDFPD_C_NC_NT1_INC:
-  case IA64::LDFPD_C_NC_NTA_INC:
-    return true;
-  default:
-    return false;
-  }
-}
-
 bool isFSetcOpc(unsigned Opc) {
   return Opc == IA64::FSETC_S0 || Opc == IA64::FSETC_S1 ||
          Opc == IA64::FSETC_S2 || Opc == IA64::FSETC_S3;
@@ -523,57 +156,10 @@ bool isFChkfOpc(unsigned Opc) {
          Opc == IA64::FCHKF_S2 || Opc == IA64::FCHKF_S3;
 }
 
-bool isFPArithFlagWriterOpc(unsigned Opc, const MCInstrDesc &Desc) {
-  if (!IA64::isFP(Desc.TSFlags))
-    return false;
-  if (isFSetcOpc(Opc) || isFClrfOpc(Opc) || isFChkfOpc(Opc))
-    return false;
-  switch (Opc) {
-  case IA64::NOP_F:
-  case IA64::HINT_F:
-  case IA64::BREAK_F:
-  case IA64::FMERGE_S:
-  case IA64::FMERGE_NS:
-  case IA64::FMERGE_SE:
-  case IA64::FPMERGE_S:
-  case IA64::FPMERGE_NS:
-  case IA64::FPMERGE_SE:
-  case IA64::FAND:
-  case IA64::FANDCM:
-  case IA64::FOR:
-  case IA64::FXOR:
-  case IA64::FSELECT:
-  case IA64::FSWAP:
-  case IA64::FSWAP_NL:
-  case IA64::FSWAP_NR:
-  case IA64::FMIX_L:
-  case IA64::FMIX_R:
-  case IA64::FMIX_LR:
-  case IA64::FSXT_L:
-  case IA64::FSXT_R:
-  case IA64::FPACK:
-  case IA64::XMA_L:
-  case IA64::XMA_H:
-  case IA64::XMA_HU:
-  case IA64::FCVT_XF:
-  case IA64::FCLASS_M:
-  case IA64::FCLASS_M_UNC:
-    return false;
-  default:
-    return true;
-  }
-}
-
-uint8_t getFPSRFieldMask(unsigned Opc, const MCInstrInfo &MCII) {
-  StringRef Name = MCII.getName(Opc);
-  if (Name.ends_with("_S0"))
-    return 1U << 0;
-  if (Name.ends_with("_S1"))
-    return 1U << 1;
-  if (Name.ends_with("_S2"))
-    return 1U << 2;
-  if (Name.ends_with("_S3"))
-    return 1U << 3;
+uint8_t getFPSRFieldMask(uint64_t TS) {
+  IA64::FPSRStatusField SF = IA64::getFPSRStatusField(TS);
+  if (SF >= IA64::FPSR_S0 && SF <= IA64::FPSR_S3)
+    return static_cast<uint8_t>(1U << (SF - IA64::FPSR_S0));
   return 0xFU;
 }
 
@@ -587,24 +173,6 @@ bool isBranchPredReaderOpc(const MCInstrDesc &Desc) {
   // Only actual branch/call/return instructions (pr-readers-br), excluding
   // nop.b, hint.b, break.b, etc.
   return Desc.isBranch() || Desc.isCall() || Desc.isReturn();
-}
-
-bool isNopOrHintOpc(unsigned Opc) {
-  switch (Opc) {
-  case IA64::NOP_M:
-  case IA64::NOP_I:
-  case IA64::NOP_F:
-  case IA64::NOP_B:
-  case IA64::NOP_X:
-  case IA64::HINT_M:
-  case IA64::HINT_I:
-  case IA64::HINT_F:
-  case IA64::HINT_B:
-  case IA64::HINT_X:
-    return true;
-  default:
-    return false;
-  }
 }
 
 uint8_t extractQP(const MCInst &MI, const MCInstrDesc &Desc) {
@@ -670,6 +238,14 @@ struct InstAccesses {
   bool IsFPArithFlags = false;
   bool IsGlobalPTC = false;
 
+  // ALAT resource accesses (0..2 entries: ldfp* touches two FR ALAT entries).
+  struct ALATOp {
+    IA64::ALATKind Kind = IA64::ALAT_None;
+    bool IsFP = false;
+    uint8_t RegIdx = 0;
+  };
+  SmallVector<ALATOp, 2> ALATOps;
+
   // Serialization triggers and consumers.
   bool TriggersDataSrlz = false;
   bool TriggersInstrSrlz = false;
@@ -691,7 +267,7 @@ void collectInstAccesses(const MCInst &MI, const MCInstrInfo &MCII,
   uint64_t TS = Desc.TSFlags;
 
   A.QP = extractQP(MI, Desc);
-  A.IsUncond = isUncondPredWriterOpc(Opc, Desc);
+  A.IsUncond = IA64::isUncondPredWriter(TS);
   A.IsBranchPredReader = isBranchPredReaderOpc(Desc);
   A.IsIndirectBranch = Desc.isIndirectBranch() ||
                        (Desc.isReturn() && Opc != IA64::RFI);
@@ -703,10 +279,10 @@ void collectInstAccesses(const MCInst &MI, const MCInstrInfo &MCII,
   }
   A.IsCall = Desc.isCall();
   A.IsRet = Desc.isReturn() && Opc != IA64::RFI;
-  A.IsModSchedBr = isModSchedBranchOpc(Opc);
+  A.IsModSchedBr = IA64::isModSchedBranch(TS);
   A.IsAlloc = (Opc == IA64::ALLOC);
   A.IsCheckLoad = IA64::isCheckLoad(TS);
-  A.IsFPPredWriter = isFPPredWriterOpc(Opc, Desc);
+  A.IsFPPredWriter = isFPPredWriterOpc(Desc);
   // Only integer cmp/tbit/tnat/tf (pr-writers-int) bypass to branches
   // (RAW: NONE). mov pr / mov pr.rot -> branch requires ';;' (IMPLIEDF).
   A.IsIntPredWriter = (!A.IsFPPredWriter && Desc.isCompare());
@@ -718,7 +294,7 @@ void collectInstAccesses(const MCInst &MI, const MCInstrInfo &MCII,
 
   // Pure NOPs and hints do not architecturally read their qualifying predicate
   // or any other registers.
-  if (isNopOrHintOpc(Opc))
+  if (IA64::isNopOrHint(TS))
     return;
 
   // Qualifying predicate read (if non-zero); rotating PRs (p16..p63) read CFM.
@@ -733,7 +309,7 @@ void collectInstAccesses(const MCInst &MI, const MCInstrInfo &MCII,
   unsigned EndUseOp =
       (IA64::isPredicated(TS) && NumOps > 0) ? (NumOps - 1) : NumOps;
 
-  auto [P1Kind, P2Kind] = getParallelPredKinds(Opc);
+  auto [P1Kind, P2Kind] = getParallelPredKinds(TS);
   unsigned PRDefOrdinal = 0;
 
   // Explicit defs (operands 0 .. NumDefs - 1).
@@ -749,7 +325,7 @@ void collectInstAccesses(const MCInst &MI, const MCInstrInfo &MCII,
       if (Idx >= 32)
         A.ReadsCFM = true;
     } else if (int Idx = getFRIndex(Reg); Idx >= 2) {
-      bool IsChkData = A.IsCheckLoad && (i == 0 || (isLdfpOpc(Opc) && i == 1));
+      bool IsChkData = A.IsCheckLoad && (i == 0 || (IA64::isLdfp(TS) && i == 1));
       A.FRWrites.emplace_back(static_cast<unsigned>(Idx), IsChkData);
       if (Idx >= 32)
         A.ReadsCFM = true;
@@ -883,16 +459,40 @@ void collectInstAccesses(const MCInst &MI, const MCInstrInfo &MCII,
 
   // FPSR sub-fields per status field sf0..sf3 (controls vs sticky flags).
   if (isFSetcOpc(Opc))
-    A.WritesFPSRCtrlMask |= getFPSRFieldMask(Opc, MCII);
+    A.WritesFPSRCtrlMask |= getFPSRFieldMask(TS);
   else if (isFClrfOpc(Opc))
-    A.WritesFPSRFlagsMask |= getFPSRFieldMask(Opc, MCII);
+    A.WritesFPSRFlagsMask |= getFPSRFieldMask(TS);
   else if (isFChkfOpc(Opc))
-    A.ReadsFPSRFlagsMask |= getFPSRFieldMask(Opc, MCII);
-  else if (isFPArithFlagWriterOpc(Opc, Desc)) {
-    uint8_t SFMask = getFPSRFieldMask(Opc, MCII);
+    A.ReadsFPSRFlagsMask |= getFPSRFieldMask(TS);
+  else if (IA64::isFPArithFlagWriter(TS)) {
+    uint8_t SFMask = getFPSRFieldMask(TS);
     A.ReadsFPSRCtrlMask |= SFMask;
     A.WritesFPSRFlagsMask |= SFMask;
     A.IsFPArithFlags = true;
+  }
+
+  // ALAT resource accesses directly from TSFlags[32:30].
+  IA64::ALATKind AK = IA64::getALATKind(TS);
+  if (AK != IA64::ALAT_None) {
+    if (AK == IA64::ALAT_InvalAll || AK == IA64::ALAT_Store) {
+      A.ALATOps.push_back({AK, false, 0});
+    } else {
+      // ALAT_Alloc, ALAT_CheckClear, ALAT_CheckNC, ALAT_InvalEntry:
+      // Operand 0 holds the primary register (r1 or f1); ldfp* also touches f2
+      // at operand 1.
+      auto addALATRegOp = [&](unsigned OpIdx) {
+        if (OpIdx >= NumOps || !MI.getOperand(OpIdx).isReg())
+          return;
+        MCRegister R = MI.getOperand(OpIdx).getReg();
+        if (int Idx = getGRIndex(R); Idx > 0)
+          A.ALATOps.push_back({AK, false, static_cast<uint8_t>(Idx)});
+        else if (int Idx = getFRIndex(R); Idx >= 2)
+          A.ALATOps.push_back({AK, true, static_cast<uint8_t>(Idx)});
+      };
+      addALATRegOp(0);
+      if (IA64::isLdfp(TS))
+        addALATRegOp(1);
+    }
   }
 
   // Branch/call/return/loop AR & CFM & RSE interactions.
@@ -908,12 +508,14 @@ void collectInstAccesses(const MCInst &MI, const MCInstrInfo &MCII,
     A.WritesCFM = true;
     A.WritesRSE = true;
   }
-  if (isCountedBranchOpc(Opc)) {
+  if (IA64::isCountedBranch(TS)) {
     A.ARReads.push_back(65);  // ar.lc
     A.ARWrites.push_back(65); // ar.lc
   }
   if (A.IsModSchedBr) {
-    if (isCTopOrCExitOpc(Opc)) {
+    // Format B2 (br.ctop / br.cexit) are unpredicated counted modulo branches
+    // that read/write ar.lc; Format B1 (br.wtop / br.wexit) are predicated.
+    if (!IA64::isPredicated(TS)) {
       A.ARReads.push_back(65);
       A.ARWrites.push_back(65);
     }
@@ -1013,6 +615,7 @@ void IA64MCChecker::resetGroup() {
   for (auto &L : FPSRFlagWrites)
     L.clear();
   GlobalPTCWrites.clear();
+  ALATGroupOps.clear();
 
   PR63BranchReaderQPMask = 0;
   GroupInstCount = 0;
@@ -1130,6 +733,10 @@ void IA64MCChecker::invalidateGroupWriteQPs(uint64_t PredMask) {
   for (auto &L : FPSRFlagWrites)
     InvalidateList(L);
   InvalidateList(GlobalPTCWrites);
+  for (ALATRecord &AR : ALATGroupOps) {
+    if (AR.QP != 0 && (PredMask & (1ULL << AR.QP)) != 0)
+      AR.QP = 0;
+  }
   if ((PR63BranchReaderQPMask & PredMask) != 0) {
     PR63BranchReaderQPMask &= ~PredMask;
     PR63BranchReaderQPMask |= 1ULL;
@@ -1221,8 +828,8 @@ bool IA64MCChecker::checkSingleInstruction(
 
   // 3. Floating-point load pair (ldfp*) parity constraint: f1 and f2 must have
   // opposite parity (one even, one odd).
-  if (isLdfpOpc(Opc) && MI.getNumOperands() >= 2 && MI.getOperand(0).isReg() &&
-      MI.getOperand(1).isReg()) {
+  if (IA64::isLdfp(Desc.TSFlags) && MI.getNumOperands() >= 2 &&
+      MI.getOperand(0).isReg() && MI.getOperand(1).isReg()) {
     int F1 = getFRIndex(MI.getOperand(0).getReg());
     int F2 = getFRIndex(MI.getOperand(1).getReg());
     if (F1 >= 0 && F2 >= 0 && ((F1 ^ F2) & 1) == 0) {
@@ -1753,6 +1360,89 @@ bool IA64MCChecker::checkInstruction(const MCInst &MI, const MCInstrInfo &MCII,
     }
   }
 
+  // ALAT dependency violations (Intel Itanium Architecture SDM Vol. 3, Ch. 5,
+  // plus Itanium 1 / Merced same-group ALAT restrictions).
+  auto isCheckKind = [](IA64::ALATKind K) {
+    return K == IA64::ALAT_CheckClear || K == IA64::ALAT_CheckNC;
+  };
+  for (const auto &Cur : A.ALATOps) {
+    bool ReportedALAT = false;
+    for (const ALATRecord &Prev : ALATGroupOps) {
+      if (Prev.QP != 0 && A.QP != 0 && arePredsMutex(Prev.QP, A.QP)) {
+        if (UsedMutex)
+          *UsedMutex = true;
+        continue;
+      }
+
+      const bool SameReg =
+          (Prev.IsFP == Cur.IsFP && Prev.RegIdx == Cur.RegIdx &&
+           Cur.RegIdx != 0);
+      const char *Msg = nullptr;
+
+      // 1. invala conflicts with any other ALAT alloc/check/inval op.
+      if ((Prev.Kind == IA64::ALAT_InvalAll && Cur.Kind != IA64::ALAT_Store) ||
+          (Cur.Kind == IA64::ALAT_InvalAll && Prev.Kind != IA64::ALAT_Store)) {
+        Msg = "ALAT dependency violation with invala (requires ';;')";
+      }
+      // 2. invala.e conflicts with same-register alloc/check/invala.e.
+      else if (SameReg &&
+               ((Prev.Kind == IA64::ALAT_InvalEntry &&
+                 (Cur.Kind == IA64::ALAT_Alloc || isCheckKind(Cur.Kind) ||
+                  Cur.Kind == IA64::ALAT_InvalEntry)) ||
+                (Cur.Kind == IA64::ALAT_InvalEntry &&
+                 (Prev.Kind == IA64::ALAT_Alloc || isCheckKind(Prev.Kind))))) {
+        Msg = "ALAT dependency violation with invala.e on same register "
+              "(requires ';;')";
+      }
+      // 3. ld.a/ld.sa -> ld.c/chk.a (RAW on ALAT; any reg on Merced).
+      else if (Prev.Kind == IA64::ALAT_Alloc && isCheckKind(Cur.Kind) &&
+               (SameReg || IsItanium1)) {
+        Msg = "ALAT RAW dependency violation (advanced load to check requires "
+              "';;')";
+      }
+      // 4. ld.a/ld.sa -> ld.a/ld.sa, ld.c.clr/chk.a.clr -> alloc/check, or
+      //    ld.c.nc/chk.a.nc -> alloc/check-clear on the same register (WAW/RAW/
+      //    WAR on ALAT entry per Intel SDM Vol. 3, Ch. 5).
+      else if (SameReg &&
+               ((Prev.Kind == IA64::ALAT_Alloc &&
+                 Cur.Kind == IA64::ALAT_Alloc) ||
+                (Prev.Kind == IA64::ALAT_CheckClear &&
+                 (Cur.Kind == IA64::ALAT_Alloc || isCheckKind(Cur.Kind))) ||
+                (Prev.Kind == IA64::ALAT_CheckNC &&
+                 (Cur.Kind == IA64::ALAT_Alloc ||
+                  Cur.Kind == IA64::ALAT_CheckClear)))) {
+        Msg = "ALAT entry dependency violation on same register (requires "
+              "';;')";
+      }
+      // 5. ld.a/ld.sa -> store (ALAT entry must allocate before store check).
+      else if (Prev.Kind == IA64::ALAT_Alloc && Cur.Kind == IA64::ALAT_Store) {
+        Msg = "ALAT dependency violation (advanced load before store requires "
+              "';;')";
+      }
+      // 6. store -> ld.c/chk.a (RAW on ALAT: store invalidation must precede
+      //    check in an earlier instruction group).
+      else if (Prev.Kind == IA64::ALAT_Store && isCheckKind(Cur.Kind)) {
+        Msg = "ALAT RAW dependency violation (store before ALAT check requires "
+              "';;')";
+      }
+      // 7. Itanium 1 (Merced): check followed by store in same group.
+      else if (IsItanium1 && isCheckKind(Prev.Kind) &&
+               Cur.Kind == IA64::ALAT_Store) {
+        Msg = "ALAT dependency violation (Itanium 1 forbids ALAT check and "
+              "store in same group)";
+      }
+
+      if (Msg) {
+        Diags.push_back(Msg);
+        NeedsStop = true;
+        ReportedALAT = true;
+        break;
+      }
+    }
+    if (ReportedALAT)
+      break;
+  }
+
   return NeedsStop;
 }
 
@@ -1878,6 +1568,9 @@ void IA64MCChecker::recordInstruction(const MCInst &MI,
     PSRUMWrites.push_back(BaseW);
   if (A.IsGlobalPTC)
     GlobalPTCWrites.push_back(BaseW);
+
+  for (const auto &AO : A.ALATOps)
+    ALATGroupOps.push_back({A.QP, AO.Kind, AO.IsFP, AO.RegIdx});
 
   // Serialization state updates.
   if (A.TriggersDataSrlz)

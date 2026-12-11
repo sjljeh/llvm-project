@@ -66,9 +66,10 @@ define i64 @test_inline_asm_mods(i64 %x) {
 
 ; 6. P3-14: Single-cycle shrp rotate, popcnt cttz, getf.exp ctlz, 2-insn 0.5 fsqrt.
 ; ASM-LABEL: test_epic_bitops:
-; ASM: shrp
-; ASM: popcnt
-; ASM: getf.exp
+; ASM-DAG: shrp
+; ASM-DAG: popcnt
+; ASM-DAG: getf.exp
+; ASM: br.ret.sptk.many b0
 define i64 @test_epic_bitops(i64 %a, i64 %b) {
   %rot = call i64 @llvm.fshl.i64(i64 %a, i64 %b, i64 13)
   %tz = call i64 @llvm.cttz.i64(i64 %a, i1 false)

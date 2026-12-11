@@ -39,6 +39,11 @@ public:
   MCSection *SelectSectionForGlobal(const GlobalObject *GO, SectionKind Kind,
                                     const TargetMachine &TM) const override;
 
+  bool shouldPutJumpTableInFunctionSection(bool UsesLabelDifference,
+                                           const Function &F) const override {
+    return false;
+  }
+
   using TargetLoweringObjectFileELF::getSectionForConstant;
   MCSection *getSectionForConstant(const DataLayout &DL, SectionKind Kind,
                                    const Constant *C, Align &Alignment,
@@ -70,6 +75,11 @@ public:
 
   MCSection *getSectionForJumpTable(const Function &F,
                                     const TargetMachine &TM) const override;
+
+  bool shouldPutJumpTableInFunctionSection(bool UsesLabelDifference,
+                                           const Function &F) const override {
+    return false;
+  }
 
   using TargetLoweringObjectFileCOFF::getSectionForConstant;
   MCSection *getSectionForConstant(const DataLayout &DL, SectionKind Kind,
