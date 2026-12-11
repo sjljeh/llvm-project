@@ -181,8 +181,8 @@ public:
     }
     if (getOptLevel() != CodeGenOptLevel::None) {
       addPass(&SuperblockHoistLegacyID);
-      addPass(createIA64ControlSpecPass());
       addPass(createIA64LoadPairOptPass());
+      addPass(createIA64ControlSpecPass());
     }
   }
 

@@ -17,6 +17,7 @@
 #define LLVM_LIB_TARGET_IA64_IA64MACHINEFUNCTIONINFO_H
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/Register.h"
 #include "llvm/MC/MCRegister.h"
@@ -131,6 +132,12 @@ class IA64MachineFunctionInfo : public MachineFunctionInfo {
   /// pair to its partner so RA hints opposite register parity for `ldfp*`).
   DenseMap<Register, Register> FPPairMate;
 
+  /// Inline `chk.s` recovery blocks originating outside a shrink-wrapped frame
+  /// (pre-prologue / post-epilogue state-2 blocks) so IA64AsmPrinter emits
+  /// `.body ; .copy_state 2` for them even though recovery blocks have no CFG
+  /// predecessors.
+  SmallPtrSet<const MachineBasicBlock *, 4> OutsideFrameRecMBBs;
+
 public:
   IA64MachineFunctionInfo() = default;
 
@@ -140,7 +147,13 @@ public:
   clone(BumpPtrAllocator &Allocator, MachineFunction &DestMF,
         const DenseMap<MachineBasicBlock *, MachineBasicBlock *> &Src2DstMBB)
       const override {
-    return DestMF.cloneInfo<IA64MachineFunctionInfo>(*this);
+    auto *Copy = DestMF.cloneInfo<IA64MachineFunctionInfo>(*this);
+    Copy->OutsideFrameRecMBBs.clear();
+    for (const MachineBasicBlock *MBB : OutsideFrameRecMBBs) {
+      if (auto *Dst = Src2DstMBB.lookup(const_cast<MachineBasicBlock *>(MBB)))
+        Copy->OutsideFrameRecMBBs.insert(Dst);
+    }
+    return Copy;
   }
 
   unsigned getNumIns() const { return NumIns; }
@@ -249,6 +262,14 @@ public:
       if (MIt != FPPairMate.end() && MIt->second == OldReg)
         MIt->second = NewReg;
     }
+  }
+
+  void addOutsideFrameRecMBB(const MachineBasicBlock *MBB) {
+    OutsideFrameRecMBBs.insert(MBB);
+  }
+  const SmallPtrSetImpl<const MachineBasicBlock *> &
+  getOutsideFrameRecMBBs() const {
+    return OutsideFrameRecMBBs;
   }
 };
 

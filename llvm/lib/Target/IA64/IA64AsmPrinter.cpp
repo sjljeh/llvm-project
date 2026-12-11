@@ -575,6 +575,8 @@ class IA64AsmPrinter : public AsmPrinter {
             Worklist.push_back(Succ);
         }
       }
+      for (const MachineBasicBlock *RecMBB : IA64MFI.getOutsideFrameRecMBBs())
+        OutsideFrameMBBs.insert(RecMBB);
 
       IA64TargetStreamer &TS = getTargetStreamer();
       TS.emitUnwindPrologue(0, -1);

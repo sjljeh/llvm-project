@@ -29,6 +29,7 @@
 #include "IA64InstrInfo.h"
 #include "IA64MachineFunctionInfo.h"
 #include "IA64Subtarget.h"
+#include "MCTargetDesc/IA64BaseInfo.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/PostOrderIterator.h"
@@ -1258,22 +1259,97 @@ static bool tryChainFieldWalk(MachineBasicBlock &MBB,
     int64_t Delta = Chain[1].Offset - Chain[0].Offset;
     if (Delta != 0) {
       bool AlreadySerialized = MBB.getParent()->getFunction().hasOptSize();
-      if (!AlreadySerialized && Chain[0].Info.IsLoad) {
-        MCRegister LoadedReg = Chain[0].Info.DataReg;
+      unsigned NonDebugDist = 0;
+      if (!AlreadySerialized) {
+        MCRegister LoadedReg =
+            Chain[0].Info.IsLoad ? Chain[0].Info.DataReg : MCRegister();
+        bool LoadedRedef = false;
         for (auto It = std::next(Chain[0].MI->getIterator());; ++It) {
           if (!It->isDebugInstr() && !It->isMetaInstruction()) {
-            if (It->readsRegister(LoadedReg, TRI)) {
+            ++NonDebugDist;
+            if (LoadedReg.isValid() && !LoadedRedef) {
+              if (It->readsRegister(LoadedReg, TRI)) {
+                AlreadySerialized = true;
+                break;
+              }
+              if (&*It != Chain[1].MI && It->modifiesRegister(LoadedReg, TRI))
+                LoadedRedef = true;
+            }
+            if (&*It != Chain[1].MI && It->mayStore()) {
               AlreadySerialized = true;
               break;
             }
-            if (&*It != Chain[1].MI && It->modifiesRegister(LoadedReg, TRI))
-              break;
           }
           if (&*It == Chain[1].MI)
             break;
         }
+        if (!AlreadySerialized &&
+            (Chain[0].Info.IsLoad != Chain[1].Info.IsLoad) &&
+            !TII.areMemAccessesTriviallyDisjoint(*Chain[0].MI, *Chain[1].MI))
+          AlreadySerialized = true;
       }
-      if (!AlreadySerialized)
+
+      // Also fold straight-line 2-load struct-field walks inside a single-pred
+      // guard successor (scanning up to 12 non-debug ops) when the base is a
+      // non-stack/non-GP pointer and WalkReg is dead in sibling exits so
+      // IA64ControlSpecPass can hoist the resulting post-increment
+      // `ld*.s [rA], delta` across the preceding conditional guard.
+      bool SafeSpecTwoLoadWalk = false;
+      if (!AlreadySerialized && NonDebugDist <= 12 && Chain[0].Info.IsLoad &&
+          Chain[1].Info.IsLoad && MBB.pred_size() == 1 && !MBB.isEHPad() &&
+          RootBase != IA64::R12 && RootBase != IA64::R1) {
+        const MachineBasicBlock *Pred = *MBB.pred_begin();
+        bool ValidSpecGuardPred = false;
+        if (Pred && Pred != &MBB &&
+            (Pred->succ_size() == 2 || Pred->succ_size() == 1)) {
+          auto TermIt = Pred->getFirstTerminator();
+          if (TermIt != Pred->end()) {
+            ValidSpecGuardPred = true;
+            bool SawCondRet = false;
+            for (auto TI = TermIt, TE = Pred->end(); TI != TE; ++TI) {
+              if (TI->isDebugInstr() || TI->isMetaInstruction())
+                continue;
+              unsigned TOpc = TI->getOpcode();
+              if (Pred->succ_size() == 1) {
+                if (TOpc == IA64::PSEUDO_RET_COND)
+                  SawCondRet = true;
+                else if (TOpc != IA64::PSEUDO_BR &&
+                         TOpc != IA64::BR_UNCOND_SPTK_FEW &&
+                         TOpc != IA64::BR_UNCOND_SPTK_MANY) {
+                  ValidSpecGuardPred = false;
+                  break;
+                }
+              } else if (TI->isIndirectBranch() || TI->isReturn() ||
+                         TI->isCall() ||
+                         IA64::isPlaceSlot2(TI->getDesc().TSFlags)) {
+                ValidSpecGuardPred = false;
+                break;
+              }
+            }
+            if (Pred->succ_size() == 1 && !SawCondRet)
+              ValidSpecGuardPred = false;
+          }
+        }
+        if (ValidSpecGuardPred) {
+          if (WalkReg != RootBase) {
+            SafeSpecTwoLoadWalk = true;
+          } else if (Pred->succ_size() == 2) {
+            SafeSpecTwoLoadWalk = true;
+            for (const MachineBasicBlock *Sib : Pred->successors()) {
+              if (Sib == &MBB)
+                continue;
+              LivePhysRegs SibLive(*TRI);
+              SibLive.addLiveIns(*Sib);
+              if (SibLive.contains(WalkReg)) {
+                SafeSpecTwoLoadWalk = false;
+                break;
+              }
+            }
+          }
+        }
+      }
+
+      if (!AlreadySerialized && !SafeSpecTwoLoadWalk)
         return false;
     }
 

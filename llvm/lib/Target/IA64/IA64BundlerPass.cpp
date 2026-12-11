@@ -239,6 +239,8 @@ struct PendingInst {
   bool IsRealBranch = false;
   bool IsNopX = false;
   bool IsEpilogueSpRestore = false;
+  bool IsChkS = false;
+  bool IsDualUnitChkS = false;
   bool IsFrameSetup = false;
   bool IsFrameDestroy = false;
   uint8_t QualPred = 0;
@@ -813,7 +815,7 @@ bool canSwapInGroup(const PendingInst &X, const PendingInst &Y,
   // register/memory dependency may reorder safely because IA64AsmPrinter
   // records exact sub-instruction slot timestamps.
   auto isPinned = [](const PendingInst &P, const MachineInstr &MI) {
-    return P.MustBeFirst || P.MustBeLast || P.MustBeSlot2 ||
+    return P.MustBeFirst || P.MustBeLast || P.MustBeSlot2 || P.IsChkS ||
            isEpilogueSpRestore(MI) || MI.isCall() || MI.isBranch() ||
            MI.isReturn() || MI.isTerminator() || MI.getDesc().isTrap() ||
            MI.hasUnmodeledSideEffects();
@@ -936,7 +938,7 @@ void addSlotsToDispersal(DispersalState &S, uint8_t Template,
   const bool IsMLX = (TI.SlotUnits[1] == IA64::UnitL);
 
   auto recordMInst = [&](const PendingInst &P) {
-    if (P.Unit == IA64::UnitM) {
+    if (P.Unit == IA64::UnitM || P.IsDualUnitChkS) {
       ++S.TrueM;
       if (P.IsM0Only)
         ++S.M0Only;
@@ -953,7 +955,7 @@ void addSlotsToDispersal(DispersalState &S, uint8_t Template,
   };
 
   auto recordIInst = [&](const PendingInst &P) {
-    if (P.Unit == IA64::UnitI) {
+    if (P.Unit == IA64::UnitI || P.IsDualUnitChkS) {
       ++S.TrueI;
       if (P.IsI0Only)
         ++S.I0Only;
@@ -1186,7 +1188,7 @@ void packStopGroupWindow(MachineBasicBlock &MBB,
       }
 
       // On Itanium 2/9100/9300, avoid congesting M01/M23/I0 within the cycle.
-      if (SlotU == IA64::UnitM && P.Unit == IA64::UnitM) {
+      if (SlotU == IA64::UnitM && (P.Unit == IA64::UnitM || P.IsDualUnitChkS)) {
         if (P.IsM0Only && CurCycle.M0Only >= Limits.MaxM0)
           Pri -= 60;
         if (P.IsM2Only && CurCycle.M2Only >= Limits.MaxM2)
@@ -1195,7 +1197,8 @@ void packStopGroupWindow(MachineBasicBlock &MBB,
           Pri -= 40;
         if (P.IsM23Only && CurCycle.M23Only >= Limits.MaxM23)
           Pri -= 40;
-      } else if (SlotU == IA64::UnitI && P.Unit == IA64::UnitI) {
+      } else if (SlotU == IA64::UnitI &&
+                 (P.Unit == IA64::UnitI || P.IsDualUnitChkS)) {
         if (P.IsI0Only && CurCycle.I0Only >= Limits.MaxI0)
           Pri -= 60;
       }
@@ -2138,6 +2141,12 @@ int getDPSlotAffinityPenalty(const PendingInst &P, IA64::UnitKind SlotU,
     else if (SlotU == IA64::UnitI)
       Pen += 90;
   }
+  if (P.IsDualUnitChkS) {
+    if (SlotU == IA64::UnitM)
+      Pen -= 4;
+    else if (SlotU == IA64::UnitI)
+      Pen += 4;
+  }
   if (P.Unit == IA64::UnitB)
     Pen -= static_cast<int>(SlotIdx) * 4;
   else
@@ -2313,7 +2322,7 @@ void solveGroupWithBoundary(
       const PendingInst &P = Group[I];
       if (!IA64::unitFitsSlot(P.Unit, SlotU))
         continue;
-      if (RequireI0Only && !P.IsI0Only)
+      if (RequireI0Only && (P.Unit != IA64::UnitI || !P.IsI0Only))
         continue;
       if (P.MustBeFirst && !(IsGroupStart && SlotIdx == 0))
         continue;
@@ -2344,7 +2353,7 @@ void solveGroupWithBoundary(
           Pri -= 90;
       }
 
-      if (SlotU == IA64::UnitM && P.Unit == IA64::UnitM) {
+      if (SlotU == IA64::UnitM && (P.Unit == IA64::UnitM || P.IsDualUnitChkS)) {
         if (P.IsM0Only && CurCycle.M0Only >= Limits.MaxM0)
           Pri -= 60;
         if (P.IsM2Only && CurCycle.M2Only >= Limits.MaxM2)
@@ -2353,7 +2362,8 @@ void solveGroupWithBoundary(
           Pri -= 40;
         if (P.IsM23Only && CurCycle.M23Only >= Limits.MaxM23)
           Pri -= 40;
-      } else if (SlotU == IA64::UnitI && P.Unit == IA64::UnitI) {
+      } else if (SlotU == IA64::UnitI &&
+                 (P.Unit == IA64::UnitI || P.IsDualUnitChkS)) {
         if (P.IsI0Only && CurCycle.I0Only >= Limits.MaxI0)
           Pri -= 60;
       }
@@ -3353,8 +3363,17 @@ void emitPackedRun(MachineFunction &MF, MachineBasicBlock &MBB,
     }
 
     MachineInstr *SlotMIs[3] = {nullptr, nullptr, nullptr};
-    for (unsigned I = 0; I < M.Count; ++I)
-      SlotMIs[M.Slots[I]] = Slice[I].MI;
+    for (unsigned I = 0; I < M.Count; ++I) {
+      MachineInstr *SMI = Slice[I].MI;
+      if (Slice[I].IsDualUnitChkS) {
+        IA64::UnitKind SU =
+            (IsMLX && M.Slots[I] == 1) ? IA64::UnitX : TI.SlotUnits[M.Slots[I]];
+        unsigned WantOpc = (SU == IA64::UnitI) ? IA64::CHK_S_I : IA64::CHK_S_M;
+        if (SMI->getOpcode() != WantOpc)
+          SMI->setDesc(TII->get(WantOpc));
+      }
+      SlotMIs[M.Slots[I]] = SMI;
+    }
 
     MachineBasicBlock::instr_iterator AfterLast =
         std::next(Slice[M.Count - 1].MI->getIterator());
@@ -3506,11 +3525,24 @@ PendingInst classifyPendingInst(MachineInstr &MI, IA64::UnitKind Unit,
   PI.IsNopX = (Opc == IA64::NOP_X);
   PI.IsA9A10MMALU = (Unit == IA64::UnitA && isA9A10MMALUOpcode(Opc));
   PI.IsEpilogueSpRestore = isEpilogueSpRestore(MI);
+  PI.IsChkS =
+      (Opc == IA64::CHK_S_M || Opc == IA64::CHK_S_I || Opc == IA64::CHK_S_FP);
+  PI.IsDualUnitChkS = (Opc == IA64::CHK_S_M || Opc == IA64::CHK_S_I);
   PI.IsFrameSetup = MI.getFlag(MachineInstr::FrameSetup);
   PI.IsFrameDestroy = MI.getFlag(MachineInstr::FrameDestroy);
 
   // Microarchitecture-specific asymmetric port classification.
-  if (Unit == IA64::UnitM) {
+  // Integer GR `chk.s` executes on either M2/M3 (Format M20 `chk.s.m`) or I0
+  // (Format I20 `chk.s.i`); classify it as dual-unit `UnitA` so M-slot-heavy
+  // groups automatically materialize `chk.s.i` in an I-slot (`CHK_S_FP` stays
+  // strictly M-unit only).
+  if (PI.IsDualUnitChkS) {
+    PI.Unit = IA64::UnitA;
+    PI.IsI0Only = true;
+    if (Limits.Arch == MicroArch::Itanium2 ||
+        Limits.Arch == MicroArch::MontecitoTukwila)
+      PI.IsM23Only = true;
+  } else if (Unit == IA64::UnitM) {
     const bool IsFPLd = isFPLoadInstr(MI);
     const bool IsIntLd = MI.mayLoad() && !MI.mayStore() && !IA64::isFP(TS) &&
                          !IsFPLd && Opc != IA64::LD16 &&
@@ -3778,9 +3810,12 @@ bool fuseFallthroughBranchesToMBB(MachineFunction &MF, const IA64InstrInfo *TII,
     if (!Slot0IsNop) {
       uint64_t TS0 = Slot0MI->getDesc().TSFlags;
       IA64::UnitKind U0 = IA64::getUnitKind(TS0);
+      unsigned Opc0 = Slot0MI->getOpcode();
       if ((U0 != IA64::UnitM && U0 != IA64::UnitA) || IA64::isPlaceLast(TS0) ||
           IA64::isPlaceSlot2(TS0) || Slot0MI->isBranch() || Slot0MI->isCall() ||
-          Slot0MI->isReturn() || Slot0MI->isTerminator()) {
+          Slot0MI->isReturn() || Slot0MI->isTerminator() ||
+          Opc0 == IA64::CHK_S_M || Opc0 == IA64::CHK_S_I ||
+          Opc0 == IA64::CHK_S_FP) {
         ++ItA;
         continue;
       }

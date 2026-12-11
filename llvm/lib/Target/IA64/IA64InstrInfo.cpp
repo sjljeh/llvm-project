@@ -3425,6 +3425,8 @@ unsigned IA64InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
     case IA64::CLEANUPRET:
     case IA64::PSEUDO_CHK_S_INT:
     case IA64::PSEUDO_CHK_S_FP:
+    case IA64::PSEUDO_CHK_S_CHAIN2_INT:
+    case IA64::PSEUDO_CHK_S_CHAIN2_FP:
       return 16;
     case IA64::CATCHRET:
       return 32;

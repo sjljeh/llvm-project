@@ -2244,6 +2244,10 @@ let isCall = 1, hasSideEffects = 1, Uses = [R12],
 // chk.s + out-of-line recovery blocks with zero-cycle same-group consumer
 // absorption.
 // Operands: ($chk_reg, $addr_reg, $orig_opc, $postinc_imm, $qp).
+// Chained 2-deep forms (`PSEUDO_CHK_S_CHAIN2_*`) additionally carry explicit
+// parent-load and intermediate NaT-propagating address-op descriptors so
+// IA64RSEFrameFinalizer remapping, MachineVerifier, and PostMachineScheduler
+// automatically preserve all chained recovery operands.
 let hasSideEffects = 1, mayLoad = 1, IsPredicated = 1, SchedRW = [WriteSysMSt] in {
   def PSEUDO_CHK_S_INT : IA64Pseudo<(outs),
                                     (ins GR:$chk_reg, GR:$addr_reg,
@@ -2253,6 +2257,28 @@ let hasSideEffects = 1, mayLoad = 1, IsPredicated = 1, SchedRW = [WriteSysMSt] i
                                     (ins FR:$chk_reg, GR:$addr_reg,
                                          i64imm:$orig_opc, i64imm:$postinc_imm,
                                          qp_op:$qp)>;
+  def PSEUDO_CHK_S_CHAIN2_INT : IA64Pseudo<(outs),
+                                           (ins GR:$chk_reg, GR:$addr_reg,
+                                                i64imm:$orig_opc,
+                                                i64imm:$postinc_imm,
+                                                GR:$p_dst, GR:$p_addr,
+                                                i64imm:$p_orig_opc,
+                                                i64imm:$mid_opc,
+                                                GR:$mid_src1, GR:$mid_src2,
+                                                i64imm:$mid_imm1,
+                                                i64imm:$mid_imm2,
+                                                qp_op:$qp)>;
+  def PSEUDO_CHK_S_CHAIN2_FP  : IA64Pseudo<(outs),
+                                           (ins FR:$chk_reg, GR:$addr_reg,
+                                                i64imm:$orig_opc,
+                                                i64imm:$postinc_imm,
+                                                GR:$p_dst, GR:$p_addr,
+                                                i64imm:$p_orig_opc,
+                                                i64imm:$mid_opc,
+                                                GR:$mid_src1, GR:$mid_src2,
+                                                i64imm:$mid_imm1,
+                                                i64imm:$mid_imm2,
+                                                qp_op:$qp)>;
 }
 
 // RSE stacked-local save/restore pseudos expanded by IA64RSEFrameFinalizer

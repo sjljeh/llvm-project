@@ -44,17 +44,21 @@ ret_zero:
 }
 
 ; 2. P3: Chained 2-deep speculative load (`ld8.s` -> `ld8.s`) across a guard
-;    with ordered `chk.s` checks in the hot successor.
+;    with co-issued `chk.s` checks and split cold recovery.
 ; ELF-LABEL: chained_two_deep_spec_load:
 ; ELF: ld8.s r{{[0-9]+}} = [r{{[0-9]+}}]
 ; ELF: ld8.s r{{[0-9]+}} = [r{{[0-9]+}}]
 ; ELF: chk.s.{{[mi]}} r{{[0-9]+}},
 ; ELF: chk.s.{{[mi]}} r{{[0-9]+}},
+; ELF: .section .text.split.chained_two_deep_spec_load,"ax",@progbits
+; ELF: ld8 r{{[0-9]+}} = [r{{[0-9]+}}]
 ; WIN-LABEL: .chained_two_deep_spec_load:
 ; WIN: ld8.s r{{[0-9]+}} = [r{{[0-9]+}}]
 ; WIN: ld8.s r{{[0-9]+}} = [r{{[0-9]+}}]
 ; WIN: chk.s.{{[mi]}} r{{[0-9]+}},
 ; WIN: chk.s.{{[mi]}} r{{[0-9]+}},
+; WIN: .section .text$zy,"xr"
+; WIN: ld8 r{{[0-9]+}} = [r{{[0-9]+}}]
 define i64 @chained_two_deep_spec_load(ptr %pp, i64 %x) {
 entry:
   %isnull = icmp eq ptr %pp, null
