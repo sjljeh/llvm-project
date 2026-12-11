@@ -31,6 +31,9 @@
 #include "IA64Subtarget.h"
 #include "MCTargetDesc/IA64BaseInfo.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/CodeGen/MFPropsModifier.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
@@ -52,6 +55,32 @@
 
 using namespace llvm;
 
+namespace llvm::IA64 {
+
+struct DispersalTableEntry {
+  uint8_t ArchID;
+  uint8_t MaxBundlesPerCycle;
+  uint8_t MaxM;
+  uint8_t MaxTrueM;
+  uint8_t MaxMLoad;
+  uint8_t MaxMStore;
+  uint8_t MaxI;
+  uint8_t MaxTrueI;
+  uint8_t MaxALU;
+  uint8_t MaxF;
+  uint8_t MaxB;
+  bool DynamicAToM;
+  bool PreferMMALUInI;
+  bool FourthBundleBranchOnly;
+  bool AvoidEvenMII;
+};
+
+#define GET_IA64DispersalTable_DECL
+#define GET_IA64DispersalTable_IMPL
+#include "IA64GenSearchableTables.inc"
+
+} // namespace llvm::IA64
+
 namespace {
 
 struct DispersalLimits {
@@ -68,58 +97,42 @@ struct DispersalLimits {
   bool DynamicAToM = true;
   bool PreferMMALUInI = false;
   bool FourthBundleBranchOnly = false;
+  bool AvoidEvenMII = false;
 };
 
 DispersalLimits getDispersalLimits(const IA64Subtarget &STI) {
-  DispersalLimits L;
+  IA64::MicroArchID ArchID = IA64::ArchItanium2;
   if (STI.isPoulson()) {
-    // Itanium 9500 (Poulson): 12-wide (4 bundles/cycle), 2M + 2I + 2A + 2F + 3B.
-    // 4th bundle in a cycle may only issue B-ops and squashed NOPs.
-    L.MaxBundlesPerCycle = 4;
-    L.MaxM = 4;
-    L.MaxTrueM = 2;
-    L.MaxMLoad = 2;
-    L.MaxMStore = 2;
-    L.MaxI = 4;
-    L.MaxTrueI = 2;
-    L.MaxALU = 6;
-    L.MaxF = 2;
-    L.MaxB = 3;
-    L.DynamicAToM = true;
-    L.PreferMMALUInI = true;
-    L.FourthBundleBranchOnly = true;
+    ArchID = IA64::ArchPoulson;
   } else if (STI.isItanium1()) {
-    // Itanium 1 (Merced): 6-wide (2 bundles/cycle), 2M + 2I + 2F + 3B.
-    L.MaxBundlesPerCycle = 2;
-    L.MaxM = 2;
-    L.MaxTrueM = 2;
-    L.MaxMLoad = 2;
-    L.MaxMStore = 2;
-    L.MaxI = 2;
-    L.MaxTrueI = 2;
-    L.MaxALU = 4;
-    L.MaxF = 2;
-    L.MaxB = 3;
-    L.DynamicAToM = false;
-    L.PreferMMALUInI = false;
-    L.FourthBundleBranchOnly = false;
+    ArchID = IA64::ArchItanium1;
   } else {
-    // Itanium 2 / Montecito / Tukwila: 6-wide (2 bundles/cycle),
-    // 4M (2 load M0/M1 + 2 store M2/M3) + 2I + 2F + 3B with dynamic A->M steer.
-    L.MaxBundlesPerCycle = 2;
-    L.MaxM = 4;
-    L.MaxTrueM = 4;
-    L.MaxMLoad = 2;
-    L.MaxMStore = 2;
-    L.MaxI = 2;
-    L.MaxTrueI = 2;
-    L.MaxALU = 6;
-    L.MaxF = 2;
-    L.MaxB = 3;
-    L.DynamicAToM = true;
-    L.PreferMMALUInI = false;
-    L.FourthBundleBranchOnly = false;
+    StringRef CPU = STI.getCPU();
+    if (CPU == "montecito" || CPU == "montvale" || CPU == "itanium2-9000" ||
+        CPU == "itanium2-9100")
+      ArchID = IA64::ArchMontecito;
+    else if (CPU == "tukwila" || CPU == "itanium-9300")
+      ArchID = IA64::ArchTukwila;
   }
+
+  const IA64::DispersalTableEntry *Entry = IA64::lookupDispersalLimits(ArchID);
+  assert(Entry && "Missing IA64DispersalTable entry for MicroArchID");
+
+  DispersalLimits L;
+  L.MaxBundlesPerCycle = Entry->MaxBundlesPerCycle;
+  L.MaxM = Entry->MaxM;
+  L.MaxTrueM = Entry->MaxTrueM;
+  L.MaxMLoad = Entry->MaxMLoad;
+  L.MaxMStore = Entry->MaxMStore;
+  L.MaxI = Entry->MaxI;
+  L.MaxTrueI = Entry->MaxTrueI;
+  L.MaxALU = Entry->MaxALU;
+  L.MaxF = Entry->MaxF;
+  L.MaxB = Entry->MaxB;
+  L.DynamicAToM = Entry->DynamicAToM;
+  L.PreferMMALUInI = Entry->PreferMMALUInI;
+  L.FourthBundleBranchOnly = Entry->FourthBundleBranchOnly;
+  L.AvoidEvenMII = Entry->AvoidEvenMII;
   return L;
 }
 
@@ -197,10 +210,14 @@ unsigned getNopOpcodeForUnit(IA64::UnitKind U) {
   return IA64::NOP_M;
 }
 
-bool isBundleBarrier(const MachineInstr &MI) {
-  return MI.isInlineAsm() || MI.isCFIInstruction() || MI.isPosition() ||
-         MI.isDebugInstr() || MI.isImplicitDef() || MI.isKill() ||
-         MI.isMetaInstruction() || MI.isTransient() || MI.isBundle();
+bool isHardBundleBarrier(const MachineInstr &MI) {
+  return MI.isInlineAsm() || MI.isEHLabel() || MI.isPosition() || MI.isBundle();
+}
+
+bool isTransparentMeta(const MachineInstr &MI) {
+  return !isHardBundleBarrier(MI) &&
+         (MI.isDebugInstr() || MI.isImplicitDef() || MI.isKill() ||
+          MI.isCFIInstruction() || MI.isMetaInstruction() || MI.isTransient());
 }
 
 bool isConstantHardwiredReg(MCRegister Reg) {
@@ -208,42 +225,184 @@ bool isConstantHardwiredReg(MCRegister Reg) {
          Reg == IA64::P0;
 }
 
-bool isA9MMALUOpcode(unsigned Opc) {
-  switch (Opc) {
-  case IA64::PADD1:
-  case IA64::PADD1_SSS:
-  case IA64::PADD1_UUU:
-  case IA64::PADD1_UUS:
-  case IA64::PSUB1:
-  case IA64::PSUB1_SSS:
-  case IA64::PSUB1_UUU:
-  case IA64::PSUB1_UUS:
-  case IA64::PAVG1:
-  case IA64::PAVG1_RAZ:
-  case IA64::PAVGSUB1:
-  case IA64::PCMP1_EQ:
-  case IA64::PCMP1_GT:
-  case IA64::PADD2:
-  case IA64::PADD2_SSS:
-  case IA64::PADD2_UUU:
-  case IA64::PADD2_UUS:
-  case IA64::PSUB2:
-  case IA64::PSUB2_SSS:
-  case IA64::PSUB2_UUU:
-  case IA64::PSUB2_UUS:
-  case IA64::PAVG2:
-  case IA64::PAVG2_RAZ:
-  case IA64::PAVGSUB2:
-  case IA64::PCMP2_EQ:
-  case IA64::PCMP2_GT:
-  case IA64::PADD4:
-  case IA64::PSUB4:
-  case IA64::PCMP4_EQ:
-  case IA64::PCMP4_GT:
-    return true;
-  default:
-    return false;
+struct PendingMeta {
+  MachineInstr *MI = nullptr;
+  MachineInstr *AnchorMI = nullptr;
+  MachineInstr *NextMI = nullptr;
+};
+
+struct EmittedBundle {
+  MachineInstr *Header = nullptr;
+  bool HasTerminator = false;
+};
+
+/// Finalize a 128-bit IA-64 bundle while preserving EPIC group-level liveness:
+///  - Within a single instruction group (no intervening mid-bundle stop), an
+///    earlier predicated def of R followed by a sibling predicated use of R
+///    reads the pre-bundle EXTERNAL value of R (never the earlier slot's def).
+///    Strip `<kill>` on that use before `finalizeBundle` (so the earlier def is
+///    not falsely marked `dead`), clear the spurious `InternalRead` flag after
+///    `finalizeBundle`, and ensure R is recorded as an external use on the
+///    `TargetOpcode::BUNDLE` header.
+///  - Across a mid-bundle stop (`.m;mi` / `.mi;i`), preserve `<kill>` so a
+///    genuinely consumed internal def is accurately marked `dead` on the header.
+///  - Ensure no header def is marked `dead` when a sibling def in the same
+///    final group (or an unkilled pre-stop def) remains live.
+MachineInstr *finalizeIA64Bundle(MachineFunction &MF, MachineBasicBlock &MBB,
+                                 MachineBasicBlock::instr_iterator First,
+                                 MachineBasicBlock::instr_iterator Last,
+                                 uint8_t Template,
+                                 const TargetRegisterInfo *TRI) {
+  const IA64::TemplateInfo &TI = IA64::getTemplateInfo(Template);
+  const int MidStopSlot = TI.MidStopSlot;
+
+  // Group boundary helper: slot index 0..MidStopSlot is group 0; > MidStopSlot
+  // is group 1 (when MidStopSlot >= 0).
+  auto groupOfSlot = [MidStopSlot](int SlotIdx) -> unsigned {
+    return (MidStopSlot >= 0 && SlotIdx > MidStopSlot) ? 1U : 0U;
+  };
+
+  auto extractInstQP = [](const MachineInstr &MI) -> MCRegister {
+    if (!IA64::isPredicated(MI.getDesc().TSFlags))
+      return IA64::P0;
+    int PIdx = MI.findFirstPredOperandIdx();
+    if (PIdx != -1 && MI.getOperand(PIdx).isReg() &&
+        MI.getOperand(PIdx).getReg().isPhysical())
+      return MI.getOperand(PIdx).getReg().asMCReg();
+    return IA64::P0;
+  };
+
+  // Track (DefReg, DefQP) in the current instruction group so we distinguish:
+  //  - Mutually-exclusive predicated def-then-use (`(p6) def R ; (p7) use R`)
+  //    in the same instruction group: strip `<kill>` on the later use before
+  //    `finalizeBundle` so it does not falsely mark the sibling def `dead`,
+  //    while leaving LLVM's `InternalRead` classification intact for LLVM's
+  //    linear (non-predicate-aware) MachineVerifier.
+  //  - Cross-mid-bundle-stop def-then-use (`.m;mi` / `.mi;i`): preserve
+  //    `<kill>` so a genuinely consumed internal def is accurately marked
+  //    `dead` on the `BUNDLE` header.
+  SmallVector<std::pair<MCRegister, MCRegister>, 8> CurGroupDefs;
+  SmallVector<MCRegister, 8> PreStopLiveDefs;
+  SmallVector<MCRegister, 8> PostStopLiveDefs;
+  SmallVector<MCRegister, 8> PostStopKills;
+
+  unsigned CurGroup = 0;
+  int SlotIdx = 0;
+  for (auto I = First; I != Last; ++I) {
+    if (I->isDebugInstr())
+      continue;
+    unsigned G = groupOfSlot(SlotIdx);
+    if (G != CurGroup) {
+      CurGroup = G;
+      CurGroupDefs.clear();
+    }
+
+    MCRegister CurQP = extractInstQP(*I);
+
+    for (unsigned OpIdx = 0, E = I->getNumOperands(); OpIdx < E; ++OpIdx) {
+      MachineOperand &MO = I->getOperand(OpIdx);
+      if (!MO.isReg() || !MO.isUse() || MO.isUndef() ||
+          !MO.getReg().isPhysical())
+        continue;
+      MCRegister UReg = MO.getReg().asMCReg();
+      if (isConstantHardwiredReg(UReg))
+        continue;
+
+      if (!MO.isKill())
+        continue;
+
+      bool ClearKill = false;
+      for (auto [DReg, DefQP] : CurGroupDefs) {
+        if (TRI->regsOverlap(UReg, DReg) && DefQP != IA64::P0 &&
+            CurQP != IA64::P0 && CurQP != DefQP) {
+          ClearKill = true;
+          break;
+        }
+      }
+
+      if (!ClearKill) {
+        // Clear kill if another sub-instruction in the SAME instruction group
+        // also reads UReg.
+        int JSlot = SlotIdx + 1;
+        for (auto J = std::next(I); J != Last && !ClearKill; ++J) {
+          if (J->isDebugInstr())
+            continue;
+          if (groupOfSlot(JSlot++) != G)
+            break;
+          for (const MachineOperand &JMO : J->operands()) {
+            if (JMO.isReg() && JMO.isUse() && !JMO.isUndef() &&
+                JMO.getReg().isPhysical() &&
+                TRI->regsOverlap(UReg, JMO.getReg().asMCReg())) {
+              ClearKill = true;
+              break;
+            }
+          }
+        }
+      }
+
+      if (ClearKill)
+        MO.setIsKill(false);
+      else if (G == 1)
+        PostStopKills.push_back(UReg);
+    }
+
+    for (const MachineOperand &MO : I->operands()) {
+      if (!MO.isReg() || !MO.isDef() || !MO.getReg().isPhysical())
+        continue;
+      MCRegister DReg = MO.getReg().asMCReg();
+      if (isConstantHardwiredReg(DReg))
+        continue;
+      CurGroupDefs.emplace_back(DReg, CurQP);
+      if (!MO.isDead()) {
+        if (G == 0)
+          PreStopLiveDefs.push_back(DReg);
+        else
+          PostStopLiveDefs.push_back(DReg);
+      }
+    }
+    ++SlotIdx;
   }
+
+  finalizeBundle(MBB, First, Last);
+
+  MachineBasicBlock::instr_iterator HeaderIt = std::prev(First);
+  assert(HeaderIt->isBundle() && "Expected TargetOpcode::BUNDLE header");
+
+  // Ensure no header def is marked dead when a live inner def survives past
+  // the bundle (either defined in the post-stop group, or defined in the
+  // pre-stop group without being killed in the post-stop group).
+  auto isSurvivingLiveDef = [&](MCRegister HReg) -> bool {
+    for (MCRegister LReg : PostStopLiveDefs)
+      if (TRI->regsOverlap(HReg, LReg))
+        return true;
+    for (MCRegister LReg : PreStopLiveDefs) {
+      if (!TRI->regsOverlap(HReg, LReg))
+        continue;
+      bool KilledPostStop = false;
+      for (MCRegister KReg : PostStopKills) {
+        if (TRI->regsOverlap(LReg, KReg)) {
+          KilledPostStop = true;
+          break;
+        }
+      }
+      if (!KilledPostStop)
+        return true;
+    }
+    return false;
+  };
+
+  for (MachineOperand &MO : HeaderIt->operands()) {
+    if (!MO.isReg() || !MO.isDef() || !MO.isDead() || !MO.getReg().isPhysical())
+      continue;
+    if (isSurvivingLiveDef(MO.getReg().asMCReg()))
+      MO.setIsDead(false);
+  }
+
+  HeaderIt->addOperand(MF, MachineOperand::CreateImm(Template));
+  assert(HeaderIt->getOperand(0).isImm() &&
+         HeaderIt->getOperand(0).getImm() == Template &&
+         "5-bit template must reside at Operand 0 of TargetOpcode::BUNDLE");
+  return &*HeaderIt;
 }
 
 bool isFPLoadInstr(const MachineInstr &MI) {
@@ -895,6 +1054,9 @@ BundleMatch selectBundleTemplate(ArrayRef<PendingInst> Slice, bool AtGroupStart,
     };
 
     for (uint8_t BaseT : AllBaseTemplates) {
+      // Poulson (Itanium 9500) even-address `.mi;i` erratum protection.
+      if (BaseT == 0x02 && Limits.AvoidEvenMII)
+        continue;
       BundleMatch Cand;
       if (BaseT == 0x04) {
         if (K <= 2 &&
@@ -1001,11 +1163,20 @@ void forceStopOnLastBundle(MachineInstr *LastBundleHeader, bool &AtGroupStart,
 void emitPackedRun(MachineFunction &MF, MachineBasicBlock &MBB,
                    const IA64InstrInfo *TII, const TargetRegisterInfo *TRI,
                    const DispersalLimits &Limits,
-                   SmallVectorImpl<PendingInst> &Pending, bool &AtGroupStart,
+                   SmallVectorImpl<PendingInst> &Pending,
+                   SmallVectorImpl<PendingMeta> &PendingMetas,
+                   MachineBasicBlock::instr_iterator RunEnd, bool &AtGroupStart,
                    DispersalState &Cycle, MachineInstr *&LastBundleHeader,
                    bool ForceEndStop) {
-  if (Pending.empty())
+  if (Pending.empty()) {
+    PendingMetas.clear();
     return;
+  }
+
+  // Temporarily splice transparent meta instructions to RunEnd so all real MIs
+  // in Pending are strictly contiguous during group reordering and bundling.
+  for (const PendingMeta &PM : PendingMetas)
+    MBB.splice(RunEnd, &MBB, PM.MI->getIterator());
 
   if (ForceEndStop)
     Pending.back().StopAfter = true;
@@ -1015,6 +1186,9 @@ void emitPackedRun(MachineFunction &MF, MachineBasicBlock &MBB,
 
   unsigned Pos = 0;
   const unsigned N = static_cast<unsigned>(Pending.size());
+  SmallVector<EmittedBundle, 16> Bundles;
+  DenseMap<const MachineInstr *, unsigned> MIToBundleIdx;
+  MachineInstr *FirstTermB = nullptr;
 
   while (Pos < N) {
     ArrayRef<PendingInst> Slice(Pending.data() + Pos, N - Pos);
@@ -1025,8 +1199,14 @@ void emitPackedRun(MachineFunction &MF, MachineBasicBlock &MBB,
     const unsigned NumSlots = IsMLX ? 2U : 3U;
 
     MachineInstr *SlotMIs[3] = {nullptr, nullptr, nullptr};
-    for (unsigned I = 0; I < M.Count; ++I)
+    bool BundleHasTerm = false;
+    unsigned CurBundleIdx = static_cast<unsigned>(Bundles.size());
+    for (unsigned I = 0; I < M.Count; ++I) {
       SlotMIs[M.Slots[I]] = Slice[I].MI;
+      MIToBundleIdx[Slice[I].MI] = CurBundleIdx;
+      if (Slice[I].MI->isTerminator())
+        BundleHasTerm = true;
+    }
 
     // Insert canonical NOPs in exact slot positions around the real MIs so all
     // NumSlots instructions form a contiguous range in MBB.
@@ -1065,22 +1245,105 @@ void emitPackedRun(MachineFunction &MF, MachineBasicBlock &MBB,
     MachineBasicBlock::instr_iterator BundleLast =
         std::next(FinalSlots[NumSlots - 1]->getIterator());
 
-    finalizeBundle(MBB, BundleFirst, BundleLast);
+    MachineInstr *Header =
+        finalizeIA64Bundle(MF, MBB, BundleFirst, BundleLast, M.Template, TRI);
 
-    // finalizeBundle prepends TargetOpcode::BUNDLE before BundleFirst with
-    // only implicit register operands (post-RA, no tied operands). Adding an
-    // explicit immediate operand places the 5-bit template at Operand 0.
-    MachineBasicBlock::instr_iterator HeaderIt = std::prev(BundleFirst);
-    assert(HeaderIt->isBundle() && "Expected TargetOpcode::BUNDLE header");
-    HeaderIt->addOperand(MF, MachineOperand::CreateImm(M.Template));
-    assert(HeaderIt->getOperand(0).isImm() &&
-           HeaderIt->getOperand(0).getImm() == M.Template &&
-           "5-bit template must reside at Operand 0 of TargetOpcode::BUNDLE");
+    if (BundleHasTerm && !FirstTermB)
+      FirstTermB = Header;
+    Bundles.push_back({Header, BundleHasTerm});
 
-    LastBundleHeader = &*HeaderIt;
+    LastBundleHeader = Header;
     AtGroupStart = M.EndsGroup;
     updateDispersalAfterBundle(Cycle, M, Slice, Limits);
     Pos += M.Count;
+  }
+
+  // Re-splice transparent meta instructions back around their anchor bundles
+  // using exact MI->bundle tracking (robust across optimizeStopGroups swaps)
+  // and forward-order-preserving NextBundleStart cursors (so metas after the
+  // last bundle never reverse order).
+  if (!PendingMetas.empty()) {
+    unsigned FirstTermIdx = Bundles.size();
+    SmallVector<MachineBasicBlock::instr_iterator, 16> NextBundleStart;
+    NextBundleStart.reserve(Bundles.size() + 1);
+    for (unsigned I = 0; I < Bundles.size(); ++I) {
+      NextBundleStart.push_back(Bundles[I].Header->getIterator());
+      if (Bundles[I].Header == FirstTermB)
+        FirstTermIdx = I;
+    }
+    NextBundleStart.push_back(RunEnd);
+
+    for (const PendingMeta &PM : PendingMetas) {
+      MachineInstr *MetaMI = PM.MI;
+      auto AnchorIt = MIToBundleIdx.find(PM.AnchorMI);
+      unsigned BIdx =
+          (AnchorIt != MIToBundleIdx.end()) ? AnchorIt->second : 0U;
+
+      if (MetaMI->isImplicitDef() && MetaMI->getNumOperands() >= 1 &&
+          MetaMI->getOperand(0).isReg() &&
+          MetaMI->getOperand(0).getReg().isPhysical()) {
+        MCRegister DefReg = MetaMI->getOperand(0).getReg().asMCReg();
+        // If the immediately following real instruction's bundle reads DefReg,
+        // place IMPLICIT_DEF right before that bundle (never hoisting across
+        // unrelated earlier bundles that may read an incoming live-in value).
+        if (PM.NextMI) {
+          auto NextIt = MIToBundleIdx.find(PM.NextMI);
+          if (NextIt != MIToBundleIdx.end()) {
+            unsigned NextBIdx = NextIt->second;
+            if (NextBIdx <= BIdx &&
+                Bundles[NextBIdx].Header->readsRegister(DefReg, TRI)) {
+              unsigned TargetIdx = std::min(NextBIdx, FirstTermIdx);
+              MBB.splice(Bundles[TargetIdx].Header->getIterator(), &MBB,
+                         MetaMI->getIterator());
+              continue;
+            }
+          }
+        }
+        // If the anchor bundle already defines DefReg (without reading it for
+        // NextMI), emitting IMPLICIT_DEF after it would clobber the live def.
+        if (Bundles[BIdx].Header->definesRegister(DefReg, TRI)) {
+          MetaMI->eraseFromParent();
+          continue;
+        }
+        if (FirstTermB && BIdx >= FirstTermIdx) {
+          MBB.splice(FirstTermB->getIterator(), &MBB, MetaMI->getIterator());
+        } else {
+          MBB.splice(NextBundleStart[BIdx + 1], &MBB, MetaMI->getIterator());
+        }
+        continue;
+      }
+
+      if (MetaMI->isDebugInstr() || MetaMI->isTerminator()) {
+        MBB.splice(NextBundleStart[BIdx + 1], &MBB, MetaMI->getIterator());
+        continue;
+      }
+
+      // KILL meta: erase if clamped across FirstTermB or if the anchor bundle
+      // redefines any register referenced by KILL (e.g. across a mid-stop).
+      if (MetaMI->isKill()) {
+        bool RedefinedInBundle = false;
+        for (const MachineOperand &MO : MetaMI->operands()) {
+          if (MO.isReg() && MO.getReg().isPhysical() &&
+              Bundles[BIdx].Header->definesRegister(MO.getReg(), TRI)) {
+            RedefinedInBundle = true;
+            break;
+          }
+        }
+        if (RedefinedInBundle || (FirstTermB && BIdx >= FirstTermIdx)) {
+          MetaMI->eraseFromParent();
+          continue;
+        }
+      }
+
+      // Non-debug, non-terminator meta (CFI_INSTRUCTION /
+      // JUMP_TABLE_DEBUG_INFO / safe KILL): never place after FirstTermB.
+      if (FirstTermB && BIdx >= FirstTermIdx) {
+        MBB.splice(FirstTermB->getIterator(), &MBB, MetaMI->getIterator());
+      } else {
+        MBB.splice(NextBundleStart[BIdx + 1], &MBB, MetaMI->getIterator());
+      }
+    }
+    PendingMetas.clear();
   }
 
   Pending.clear();
@@ -1097,6 +1360,7 @@ static bool runIA64BundlerPass(MachineFunction &MF) {
 
   for (MachineBasicBlock &MBB : MF) {
     SmallVector<PendingInst, 16> Pending;
+    SmallVector<PendingMeta, 8> PendingMetas;
     bool AtGroupStart = true;
     bool PrevWasFrameSetup = false;
     DispersalState Cycle;
@@ -1105,7 +1369,7 @@ static bool runIA64BundlerPass(MachineFunction &MF) {
     for (auto It = MBB.begin(), End = MBB.end(); It != End;) {
       MachineInstr &MI = *It++;
 
-      if (MI.getOpcode() == IA64::STOP) {
+      if (MI.getOpcode() == IA64::STOP || MI.getOpcode() == IA64::STOP_TERM) {
         if (!Pending.empty())
           Pending.back().StopAfter = true;
         else
@@ -1115,12 +1379,19 @@ static bool runIA64BundlerPass(MachineFunction &MF) {
         continue;
       }
 
-      if (isBundleBarrier(MI)) {
+      if (isTransparentMeta(MI)) {
+        if (!Pending.empty())
+          PendingMetas.push_back({&MI, Pending.back().MI, nullptr});
+        continue;
+      }
+
+      if (isHardBundleBarrier(MI)) {
         bool NeedStopBeforeBarrier =
             MI.isInlineAsm() || MI.isEHLabel() || MI.isBundle();
         if (!Pending.empty()) {
-          emitPackedRun(MF, MBB, TII, TRI, Limits, Pending, AtGroupStart, Cycle,
-                        LastBundleHeader, NeedStopBeforeBarrier);
+          emitPackedRun(MF, MBB, TII, TRI, Limits, Pending, PendingMetas,
+                        MI.getIterator(), AtGroupStart, Cycle, LastBundleHeader,
+                        NeedStopBeforeBarrier);
           Changed = true;
         } else if (NeedStopBeforeBarrier) {
           forceStopOnLastBundle(LastBundleHeader, AtGroupStart, Cycle, Changed);
@@ -1139,8 +1410,9 @@ static bool runIA64BundlerPass(MachineFunction &MF) {
         // Unexpected pseudo/non-slot instruction: flush before it and leave it
         // untouched so downstream verification reports it clearly.
         if (!Pending.empty()) {
-          emitPackedRun(MF, MBB, TII, TRI, Limits, Pending, AtGroupStart, Cycle,
-                        LastBundleHeader, /*ForceEndStop=*/true);
+          emitPackedRun(MF, MBB, TII, TRI, Limits, Pending, PendingMetas,
+                        MI.getIterator(), AtGroupStart, Cycle, LastBundleHeader,
+                        /*ForceEndStop=*/true);
           Changed = true;
         } else {
           forceStopOnLastBundle(LastBundleHeader, AtGroupStart, Cycle, Changed);
@@ -1156,8 +1428,9 @@ static bool runIA64BundlerPass(MachineFunction &MF) {
       // exactly to bundle boundaries without needing extra stop bits.
       const bool CurIsFrameSetup = MI.getFlag(MachineInstr::FrameSetup);
       if (!Pending.empty() && PrevWasFrameSetup != CurIsFrameSetup) {
-        emitPackedRun(MF, MBB, TII, TRI, Limits, Pending, AtGroupStart, Cycle,
-                      LastBundleHeader, /*ForceEndStop=*/false);
+        emitPackedRun(MF, MBB, TII, TRI, Limits, Pending, PendingMetas,
+                      MI.getIterator(), AtGroupStart, Cycle, LastBundleHeader,
+                      /*ForceEndStop=*/false);
         Changed = true;
       }
       PrevWasFrameSetup = CurIsFrameSetup;
@@ -1165,8 +1438,9 @@ static bool runIA64BundlerPass(MachineFunction &MF) {
       // Align epilogue SP-restore (`adds sp = N, sp`) to Slot 0 of its bundle
       // so IA64AsmPrinter's `.restore sp` directive records the exact slot.
       if (!Pending.empty() && isEpilogueSpRestore(MI)) {
-        emitPackedRun(MF, MBB, TII, TRI, Limits, Pending, AtGroupStart, Cycle,
-                      LastBundleHeader, /*ForceEndStop=*/false);
+        emitPackedRun(MF, MBB, TII, TRI, Limits, Pending, PendingMetas,
+                      MI.getIterator(), AtGroupStart, Cycle, LastBundleHeader,
+                      /*ForceEndStop=*/false);
         Changed = true;
       }
 
@@ -1183,7 +1457,7 @@ static bool runIA64BundlerPass(MachineFunction &MF) {
       PI.IsIntLoad = (Unit == IA64::UnitM && MI.mayLoad() && !MI.mayStore() &&
                       !IA64::isFP(TS) && !isFPLoadInstr(MI));
       PI.IsStore = (Unit == IA64::UnitM && MI.mayStore());
-      PI.IsA9MMALU = (Unit == IA64::UnitA && isA9MMALUOpcode(MI.getOpcode()));
+      PI.IsA9MMALU = (Unit == IA64::UnitA && IA64::isA9MMALU(TS));
       PI.IsRealBranch = (MI.isBranch() || MI.isCall() || MI.isReturn());
 
       if (PI.MustBeFirst || (TS & IA64::TSFlagsPlaceStopBefore) != 0) {
@@ -1193,13 +1467,17 @@ static bool runIA64BundlerPass(MachineFunction &MF) {
           forceStopOnLastBundle(LastBundleHeader, AtGroupStart, Cycle, Changed);
       }
 
+      for (auto ItM = PendingMetas.rbegin(), EndM = PendingMetas.rend();
+           ItM != EndM && ItM->NextMI == nullptr; ++ItM)
+        ItM->NextMI = &MI;
       Pending.push_back(PI);
     }
 
     if (!Pending.empty()) {
       // Always close the final bundle of every MBB with a stop bit.
-      emitPackedRun(MF, MBB, TII, TRI, Limits, Pending, AtGroupStart, Cycle,
-                    LastBundleHeader, /*ForceEndStop=*/true);
+      emitPackedRun(MF, MBB, TII, TRI, Limits, Pending, PendingMetas,
+                    MBB.instr_end(), AtGroupStart, Cycle, LastBundleHeader,
+                    /*ForceEndStop=*/true);
       Changed = true;
     } else {
       forceStopOnLastBundle(LastBundleHeader, AtGroupStart, Cycle, Changed);
@@ -1209,16 +1487,16 @@ static bool runIA64BundlerPass(MachineFunction &MF) {
   // Per Intel SDM Vol. 3 (`br.call`/`brl.call` sets b0 = bundle_ip + 16) and
   // SCRA §11.4 (unwind lookup requires Begin <= b0 < End), emit a trailing
   // 16-byte sentinel bundle whenever a procedure or WinEH funclet's final
-  // emitted bundle contains a call instruction.
-  auto bundleContainsCall = [](const MachineBasicBlock &MBB,
-                               const MachineInstr &MI) -> bool {
-    if (MI.isCall())
+  // emitted bundle contains a non-tail call instruction.
+  auto bundleContainsNonTailCall = [](const MachineBasicBlock &MBB,
+                                      const MachineInstr &MI) -> bool {
+    if (MI.isCall() && !MI.isReturn())
       return true;
     if (!MI.isBundle())
       return false;
     for (auto MII = std::next(MI.getIterator()), MIE = MBB.instr_end();
          MII != MIE && MII->isInsideBundle(); ++MII) {
-      if (MII->isCall())
+      if (MII->isCall() && !MII->isReturn())
         return true;
     }
     return false;
@@ -1226,7 +1504,8 @@ static bool runIA64BundlerPass(MachineFunction &MF) {
 
   for (auto RegionBegin = MF.begin(), MFEnd = MF.end(); RegionBegin != MFEnd;) {
     auto RegionEnd = std::next(RegionBegin);
-    while (RegionEnd != MFEnd && !RegionEnd->isEHFuncletEntry())
+    while (RegionEnd != MFEnd && !RegionEnd->isEHFuncletEntry() &&
+           !RegionEnd->isBeginSection())
       ++RegionEnd;
 
     bool LastIsCall = false;
@@ -1240,7 +1519,7 @@ static bool runIA64BundlerPass(MachineFunction &MF) {
             MI.isKill() || MI.isTransient())
           continue;
         FoundAny = true;
-        LastIsCall = bundleContainsCall(*MBBI, MI);
+        LastIsCall = bundleContainsNonTailCall(*MBBI, MI);
         break;
       }
     }
@@ -1251,18 +1530,15 @@ static bool runIA64BundlerPass(MachineFunction &MF) {
                         TII->get(IA64::BREAK_M))
                     .addImm(0)
                     .addReg(IA64::P0);
-      BuildMI(TailMBB, TailMBB.end(), DebugLoc(),
-                        TII->get(IA64::NOP_M))
-                    .addImm(0)
-                    .addReg(IA64::P0);
+      BuildMI(TailMBB, TailMBB.end(), DebugLoc(), TII->get(IA64::NOP_M))
+          .addImm(0)
+          .addReg(IA64::P0);
       auto B2 = BuildMI(TailMBB, TailMBB.end(), DebugLoc(),
                         TII->get(IA64::NOP_I))
                     .addImm(0)
                     .addReg(IA64::P0);
-      finalizeBundle(TailMBB, B0->getIterator(), std::next(B2->getIterator()));
-      MachineBasicBlock::instr_iterator HeaderIt = std::prev(B0->getIterator());
-      assert(HeaderIt->isBundle() && "Expected TargetOpcode::BUNDLE header");
-      HeaderIt->addOperand(MF, MachineOperand::CreateImm(0x09));
+      finalizeIA64Bundle(MF, TailMBB, B0->getIterator(),
+                         std::next(B2->getIterator()), 0x09, TRI);
       Changed = true;
     }
 

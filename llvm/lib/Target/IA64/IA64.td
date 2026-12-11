@@ -65,6 +65,7 @@ defm : RemapAllTargetPseudoPointerOperands<GR>;
 include "IA64CallingConv.td"
 include "IA64Schedule.td"
 include "IA64InstrInfo.td"
+include "IA64InstrTables.td"
 
 def IA64InstrInfo : InstrInfo;
 

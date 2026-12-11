@@ -22,6 +22,46 @@
 //===----------------------------------------------------------------------===//
 
 //===----------------------------------------------------------------------===//
+// 11-Unit Functional Units & Itinerary Classes (for MachinePipeliner DFA)
+//===----------------------------------------------------------------------===//
+
+def FU_M0 : FuncUnit;
+def FU_M1 : FuncUnit;
+def FU_M2 : FuncUnit;
+def FU_M3 : FuncUnit;
+def FU_I0 : FuncUnit;
+def FU_I1 : FuncUnit;
+def FU_F0 : FuncUnit;
+def FU_F1 : FuncUnit;
+def FU_B0 : FuncUnit;
+def FU_B1 : FuncUnit;
+def FU_B2 : FuncUnit;
+
+def IIC_ALU   : InstrItinClass;
+def IIC_M     : InstrItinClass;
+def IIC_MLd   : InstrItinClass;
+def IIC_MSt   : InstrItinClass;
+def IIC_I     : InstrItinClass;
+def IIC_I0    : InstrItinClass;
+def IIC_F     : InstrItinClass;
+def IIC_B     : InstrItinClass;
+def IIC_Nop   : InstrItinClass;
+
+def IA64Itineraries : ProcessorItineraries<
+    [FU_M0, FU_M1, FU_M2, FU_M3, FU_I0, FU_I1, FU_F0, FU_F1, FU_B0, FU_B1, FU_B2],
+    [], [
+  InstrItinData<IIC_ALU, [InstrStage<1, [FU_M0, FU_M1, FU_M2, FU_M3, FU_I0, FU_I1]>]>,
+  InstrItinData<IIC_M,   [InstrStage<1, [FU_M0, FU_M1, FU_M2, FU_M3]>]>,
+  InstrItinData<IIC_MLd, [InstrStage<1, [FU_M0, FU_M1]>]>,
+  InstrItinData<IIC_MSt, [InstrStage<1, [FU_M2, FU_M3]>]>,
+  InstrItinData<IIC_I,   [InstrStage<1, [FU_I0, FU_I1]>]>,
+  InstrItinData<IIC_I0,  [InstrStage<1, [FU_I0]>]>,
+  InstrItinData<IIC_F,   [InstrStage<1, [FU_F0, FU_F1]>]>,
+  InstrItinData<IIC_B,   [InstrStage<1, [FU_B0, FU_B1, FU_B2]>]>,
+  InstrItinData<IIC_Nop, []>
+]>;
+
+//===----------------------------------------------------------------------===//
 // Target-Wide SchedWrite Definitions
 //===----------------------------------------------------------------------===//
 
@@ -81,7 +121,7 @@ def Itanium1Model : SchedMachineModel {
   let HighLatency = 9;       // 9-cycle L2D FP load / setf latency.
   let MispredictPenalty = 9; // 10-stage pipeline branch misprediction penalty.
   let PostRAScheduler = 1;
-  let CompleteModel = 0;
+  let CompleteModel = 1;
 }
 
 let SchedModel = Itanium1Model in {
@@ -140,6 +180,7 @@ let SchedModel = Itanium1Model in {
   def : WriteRes<WriteSysF,     [It1UnitF]> { let Latency = 5; }
   def : WriteRes<WriteSysB,     [It1UnitB]> { let Latency = 2; }
   def : WriteRes<WriteNop,      []>         { let Latency = 0; let NumMicroOps = 0; }
+  def : InstRW<[WriteALU], (instrs COPY)>;
 }
 
 //===----------------------------------------------------------------------===//
@@ -153,7 +194,8 @@ def Itanium2Model : SchedMachineModel {
   let HighLatency = 6;       // 6-cycle L2D FP load / setf latency.
   let MispredictPenalty = 6; // 6-cycle branch misprediction penalty.
   let PostRAScheduler = 1;
-  let CompleteModel = 0;
+  let CompleteModel = 1;
+  let Itineraries = IA64Itineraries;
 }
 
 let SchedModel = Itanium2Model in {
@@ -213,6 +255,7 @@ let SchedModel = Itanium2Model in {
   def : WriteRes<WriteSysF,     [It2UnitF]>   { let Latency = 4; }
   def : WriteRes<WriteSysB,     [It2UnitB]>   { let Latency = 2; }
   def : WriteRes<WriteNop,      []>           { let Latency = 0; let NumMicroOps = 0; }
+  def : InstRW<[WriteALU], (instrs COPY)>;
 }
 
 //===----------------------------------------------------------------------===//
@@ -226,7 +269,8 @@ def MontecitoModel : SchedMachineModel {
   let HighLatency = 6;       // 6-cycle split L2D FP load latency.
   let MispredictPenalty = 6;
   let PostRAScheduler = 1;
-  let CompleteModel = 0;
+  let CompleteModel = 1;
+  let Itineraries = IA64Itineraries;
 }
 
 let SchedModel = MontecitoModel in {
@@ -280,6 +324,7 @@ let SchedModel = MontecitoModel in {
   def : WriteRes<WriteSysF,     [MontUnitF]>   { let Latency = 4; }
   def : WriteRes<WriteSysB,     [MontUnitB]>   { let Latency = 2; }
   def : WriteRes<WriteNop,      []>            { let Latency = 0; let NumMicroOps = 0; }
+  def : InstRW<[WriteALU], (instrs COPY)>;
 }
 
 //===----------------------------------------------------------------------===//
@@ -293,7 +338,8 @@ def TukwilaModel : SchedMachineModel {
   let HighLatency = 7;       // Split 256 KB L2D / FP load latency.
   let MispredictPenalty = 6;
   let PostRAScheduler = 1;
-  let CompleteModel = 0;
+  let CompleteModel = 1;
+  let Itineraries = IA64Itineraries;
 }
 
 let SchedModel = TukwilaModel in {
@@ -347,6 +393,7 @@ let SchedModel = TukwilaModel in {
   def : WriteRes<WriteSysF,     [TukUnitF]>   { let Latency = 4; }
   def : WriteRes<WriteSysB,     [TukUnitB]>   { let Latency = 2; }
   def : WriteRes<WriteNop,      []>           { let Latency = 0; let NumMicroOps = 0; }
+  def : InstRW<[WriteALU], (instrs COPY)>;
 }
 
 //===----------------------------------------------------------------------===//
@@ -362,7 +409,7 @@ def PoulsonModel : SchedMachineModel {
   let HighLatency = 9;       // 9-cycle MLD FP load / setf latency (Table 2-13, 2-26).
   let MispredictPenalty = 8; // 11-stage replay-based pipeline.
   let PostRAScheduler = 1;
-  let CompleteModel = 0;
+  let CompleteModel = 1;
 }
 
 let SchedModel = PoulsonModel in {
@@ -427,4 +474,5 @@ let SchedModel = PoulsonModel in {
   def : WriteRes<WriteSysF,     [PoulsonUnitF]>     { let Latency = 6; }
   def : WriteRes<WriteSysB,     [PoulsonUnitB]>     { let Latency = 2; }
   def : WriteRes<WriteNop,      []>                 { let Latency = 0; let NumMicroOps = 0; }
+  def : InstRW<[WriteALU], (instrs COPY)>;
 }

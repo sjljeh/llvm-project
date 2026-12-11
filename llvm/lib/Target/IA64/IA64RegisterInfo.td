@@ -227,21 +227,23 @@ def PSR_UM : IA64SpecReg<"psr.um">;
 // General Registers:
 // Allocation order prioritizes:
 //   1. Volatile static scratch GRs: R14..R31, R2..R3, R8..R11
-//   2. Stacked locals (RSE-preserved across calls): R32..R112 (81 regs)
+//   2. Stacked locals (RSE-preserved across calls): R32..R111 (80 regs)
 //   3. Static callee-saved GRs (last resort): R4..R7
 // Reserved / non-allocatable registers stay at the end: R0 (zero), R1 (gp),
-// R12 (sp), R13 (tp/TEB), R113..R127 (15 stacked regs reserved for up to 7
-// special RSE save slots [ar.pfs, b0, gp, sp, ar.unat, priunat, pr] + 8 call
-// outputs so sof <= 81 + 7 + 8 = 96 is architecturally guaranteed), and virtual
-// OUT0..OUT7 (rewritten to physical r(32 + sol + k) by IA64RSEFrameFinalizer).
+// R12 (sp), R13 (tp/TEB), R112 (dedicated SCRA-safe emergency scavenging /
+// BR-copy scratch local, compacted into RSE only if referenced), R113..R127
+// (15 stacked regs reserved for up to 7 special RSE save slots [ar.pfs, b0,
+// gp, sp, ar.unat, priunat, pr] + 8 call outputs so sof <= 80 + 1 + 7 + 8 = 96
+// is architecturally guaranteed), and virtual OUT0..OUT7 (rewritten to
+// physical r(32 + sol + k) by IA64RSEFrameFinalizer).
 def GR : RegisterClass<"IA64", [i64], 64,
                        (add (sequence "R%u", 14, 31),
                             R2, R3,
                             R8, R9, R10, R11,
-                            (sequence "R%u", 32, 112),
+                            (sequence "R%u", 32, 111),
                             R4, R5, R6, R7,
                             R0, R1, R12, R13,
-                            (sequence "R%u", 113, 127),
+                            (sequence "R%u", 112, 127),
                             (sequence "OUT%u", 0, 7))>;
 
 // 2-bit register class for addl's r3 field (r0..r3 only).

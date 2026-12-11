@@ -11,6 +11,8 @@ llvm_tablegen(IA64GenAsmWriter.inc -gen-asm-writer)
 llvm_tablegen(IA64GenAsmMatcher.inc -gen-asm-matcher)
 llvm_tablegen(IA64GenMCCodeEmitter.inc -gen-emitter)
 llvm_tablegen(IA64GenDisassemblerTables.inc -gen-disassembler)
+llvm_tablegen(IA64GenSearchableTables.inc -gen-searchable-tables)
+llvm_tablegen(IA64GenDFAPacketizer.inc -gen-dfa-packetizer)
 add_public_tablegen_target(IA64CommonTableGen)
 
 add_llvm_target(IA64CodeGen

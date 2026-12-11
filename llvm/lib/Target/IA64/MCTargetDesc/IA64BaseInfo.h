@@ -43,7 +43,72 @@ enum PlacementFlags : uint8_t {
   PlaceStopAfter = 0x10   // Requires stop bit after instruction
 };
 
-/// TSFlags bitfield layout matching IA64Inst in IA64InstrFormats.td.
+/// Microarchitectural port / slot dispersal sub-class (TSFlags[15:13]).
+enum SlotClass : uint8_t {
+  SlotAny = 0,
+  SlotM0Only = 1, // System / control / alloc / chk.s.m / chk.a (M0-only)
+  SlotM0M1 = 2,   // Integer loads / atomics / getf (M0/M1)
+  SlotI0Only = 3, // Shifts / MM / imul / br/pr/ar moves / chk.s.i (I0-only)
+  SlotB0Only = 4, // br.call / br.ret / indirect br / B-unit system ops
+  SlotF0F1 = 5    // F-unit arithmetic / compare / misc
+};
+
+/// Parallel compare combiner kind (TSFlags[23:21]).
+enum ParallelCmpKind : uint8_t {
+  ParCmpNone = 0,
+  ParCmpAnd = 1,
+  ParCmpOr = 2,
+  ParCmpAndCm = 3,
+  ParCmpOrCm = 4,
+  ParCmpOrAndCm = 5,
+  ParCmpAndOrCm = 6
+};
+
+/// Floating-point status field sf0..sf3 (TSFlags[29:27]).
+enum FPSRStatusField : uint8_t {
+  FPSR_None = 0,
+  FPSR_S0 = 1,
+  FPSR_S1 = 2,
+  FPSR_S2 = 3,
+  FPSR_S3 = 4
+};
+
+/// ALAT resource access classification (TSFlags[32:30], SDM Vol. 3 Ch. 5).
+enum ALATKind : uint8_t {
+  ALAT_None = 0,
+  ALAT_Alloc = 1,      // ld.a / ld.sa / ldf.a / ldf.sa / ldfp.a / ldfp.sa
+  ALAT_CheckClear = 2, // ld.c.clr / ld.c.clr.acq / ldf.c.clr / ldfp.c.clr / chk.a.clr
+  ALAT_CheckNC = 3,    // ld.c.nc / ldf.c.nc / ldfp.c.nc / chk.a.nc
+  ALAT_InvalAll = 4,   // invala
+  ALAT_InvalEntry = 5, // invala.e r1 / f1
+  ALAT_Store = 6       // st* / stf* / cmpxchg* / xchg* / fetchadd*
+};
+
+/// Speculative load kind (TSFlags[34:33]).
+enum SpecKind : uint8_t {
+  Spec_None = 0,
+  Spec_Control = 1,     // ld.s / ldf.s / ldfp.s
+  Spec_Data = 2,        // ld.a / ldf.a / ldfp.a
+  Spec_ControlData = 3  // ld.sa / ldf.sa / ldfp.sa
+};
+
+/// Post-increment addressing kind (TSFlags[37:36]).
+enum PostIncKind : uint8_t {
+  PostInc_None = 0,
+  PostInc_Imm = 1, // Format M3 / M5 / M8 / M10 / M12 / M15
+  PostInc_Reg = 2  // Format M2 / M7 / M14
+};
+
+/// Speculation / ALAT check kind (TSFlags[40:38]).
+enum CheckKind : uint8_t {
+  Check_None = 0,
+  Check_ChkSM = 1, // chk.s.m / chk.s (FP)
+  Check_ChkSI = 2, // chk.s.i
+  Check_ChkAM = 3, // chk.a.{nc,clr} (GR)
+  Check_ChkAF = 4  // chk.a.{nc,clr} (FR)
+};
+
+/// 41-bit TSFlags layout matching IA64BaseInst in IA64InstrFormats.td.
 enum TSFlagsBits : uint64_t {
   TSFlagsUnitShift = 0,
   TSFlagsUnitMask = 0x7ULL,
@@ -60,7 +125,40 @@ enum TSFlagsBits : uint64_t {
   TSFlagsIsMLX = 1ULL << 9,
   TSFlagsIsUncondPredWriter = 1ULL << 10,
   TSFlagsIsCheckLoad = 1ULL << 11,
-  TSFlagsIsFP = 1ULL << 12
+  TSFlagsIsFP = 1ULL << 12,
+
+  TSFlagsSlotClassShift = 13,
+  TSFlagsSlotClassMask = 0x7ULL,
+
+  TSFlagsIsA9MMALU = 1ULL << 16,
+  TSFlagsIsModSchedBranch = 1ULL << 17,
+  TSFlagsIsCountedBranch = 1ULL << 18,
+  TSFlagsIsDirectBrCond = 1ULL << 19, // Format B1 direct PC-relative br.cond
+  TSFlagsIsDualComplementCompare = 1ULL << 20,
+
+  TSFlagsParallelCmpShift = 21,
+  TSFlagsParallelCmpMask = 0x7ULL,
+
+  TSFlagsIsNopOrHint = 1ULL << 24,
+  TSFlagsIsLdfp = 1ULL << 25,
+  TSFlagsIsFPArithFlagWriter = 1ULL << 26,
+
+  TSFlagsFPSRFieldShift = 27,
+  TSFlagsFPSRFieldMask = 0x7ULL,
+
+  TSFlagsALATKindShift = 30,
+  TSFlagsALATKindMask = 0x7ULL,
+
+  TSFlagsSpecKindShift = 33,
+  TSFlagsSpecKindMask = 0x3ULL,
+
+  TSFlagsIsPredicable = 1ULL << 35,
+
+  TSFlagsPostIncKindShift = 36,
+  TSFlagsPostIncKindMask = 0x3ULL,
+
+  TSFlagsCheckKindShift = 38,
+  TSFlagsCheckKindMask = 0x7ULL
 };
 
 inline UnitKind getUnitKind(uint64_t TSFlags) {
@@ -99,6 +197,84 @@ inline bool isCheckLoad(uint64_t TSFlags) {
 }
 
 inline bool isFP(uint64_t TSFlags) { return (TSFlags & TSFlagsIsFP) != 0; }
+
+inline SlotClass getSlotClass(uint64_t TSFlags) {
+  return static_cast<SlotClass>((TSFlags >> TSFlagsSlotClassShift) &
+                                TSFlagsSlotClassMask);
+}
+
+inline bool isA9MMALU(uint64_t TSFlags) {
+  return (TSFlags & TSFlagsIsA9MMALU) != 0;
+}
+
+inline bool isModSchedBranch(uint64_t TSFlags) {
+  return (TSFlags & TSFlagsIsModSchedBranch) != 0;
+}
+
+inline bool isCountedBranch(uint64_t TSFlags) {
+  return (TSFlags & TSFlagsIsCountedBranch) != 0;
+}
+
+inline bool isDirectBrCond(uint64_t TSFlags) {
+  return (TSFlags & TSFlagsIsDirectBrCond) != 0;
+}
+
+inline bool isDualComplementCompare(uint64_t TSFlags) {
+  return (TSFlags & TSFlagsIsDualComplementCompare) != 0;
+}
+
+inline ParallelCmpKind getParallelCmpKind(uint64_t TSFlags) {
+  return static_cast<ParallelCmpKind>((TSFlags >> TSFlagsParallelCmpShift) &
+                                      TSFlagsParallelCmpMask);
+}
+
+inline bool isNopOrHint(uint64_t TSFlags) {
+  return (TSFlags & TSFlagsIsNopOrHint) != 0;
+}
+
+inline bool isLdfp(uint64_t TSFlags) { return (TSFlags & TSFlagsIsLdfp) != 0; }
+
+inline bool isFPArithFlagWriter(uint64_t TSFlags) {
+  return (TSFlags & TSFlagsIsFPArithFlagWriter) != 0;
+}
+
+inline FPSRStatusField getFPSRStatusField(uint64_t TSFlags) {
+  return static_cast<FPSRStatusField>((TSFlags >> TSFlagsFPSRFieldShift) &
+                                      TSFlagsFPSRFieldMask);
+}
+
+inline ALATKind getALATKind(uint64_t TSFlags) {
+  return static_cast<ALATKind>((TSFlags >> TSFlagsALATKindShift) &
+                               TSFlagsALATKindMask);
+}
+
+inline SpecKind getSpecKind(uint64_t TSFlags) {
+  return static_cast<SpecKind>((TSFlags >> TSFlagsSpecKindShift) &
+                               TSFlagsSpecKindMask);
+}
+
+inline bool isPredicableTS(uint64_t TSFlags) {
+  return (TSFlags & TSFlagsIsPredicable) != 0;
+}
+
+inline PostIncKind getPostIncKind(uint64_t TSFlags) {
+  return static_cast<PostIncKind>((TSFlags >> TSFlagsPostIncKindShift) &
+                                  TSFlagsPostIncKindMask);
+}
+
+inline CheckKind getCheckKind(uint64_t TSFlags) {
+  return static_cast<CheckKind>((TSFlags >> TSFlagsCheckKindShift) &
+                                TSFlagsCheckKindMask);
+}
+
+/// Microarchitecture IDs matching IA64DispersalTable in IA64InstrTables.td.
+enum MicroArchID : uint8_t {
+  ArchItanium1 = 0,  // Merced
+  ArchItanium2 = 1,  // McKinley / Madison
+  ArchMontecito = 2, // Itanium 2 9000/9100
+  ArchTukwila = 3,   // Itanium 9300
+  ArchPoulson = 4    // Itanium 9500 (Poulson / Kittson)
+};
 
 /// Returns true if an instruction of type \p InsnUnit can execute in a bundle
 /// slot of unit \p SlotUnit. A-type instructions can occupy either M or I.

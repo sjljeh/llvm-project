@@ -72,6 +72,7 @@ namespace {
 
 class IA64AsmPrinter : public AsmPrinter {
   MCSymbol *CurrentCodeSym = nullptr;
+  const MachineBasicBlock *CurrentPrologueMBB = nullptr;
   bool InPrologue = false;
   bool InFunclet = false;
   bool EmittedUnwindBody = false;
@@ -97,6 +98,24 @@ class IA64AsmPrinter : public AsmPrinter {
     // targeting a GlobalAddress/ExternalSymbol rather than an MBB.
     return MI.isBranch() && MI.getNumOperands() >= 1 &&
            (MI.getOperand(0).isGlobal() || MI.getOperand(0).isSymbol());
+  }
+
+  static bool isBundleControlFlowOrCall(const MachineInstr &MI) {
+    auto isCFSub = [](const MachineInstr &Sub) {
+      return Sub.isCall() || Sub.isBranch() || Sub.isReturn() ||
+             Sub.isTerminator();
+    };
+    if (isCFSub(MI))
+      return true;
+    if (!MI.isBundle())
+      return false;
+    const MachineBasicBlock *MBB = MI.getParent();
+    for (auto MII = std::next(MI.getIterator()), MIE = MBB->instr_end();
+         MII != MIE && MII->isInsideBundle(); ++MII) {
+      if (isCFSub(*MII))
+        return true;
+    }
+    return false;
   }
 
   static bool isBundleReturn(const MachineInstr &MI) {
@@ -296,6 +315,7 @@ class IA64AsmPrinter : public AsmPrinter {
     InPrologue = true;
     EmittedUnwindBody = false;
     NeedNewBodyAfterRet = false;
+    CurrentPrologueMBB = nullptr;
     RemainingFrameSetupBundles = 0;
     RemainingEpilogueRestores = 0;
 
@@ -330,13 +350,27 @@ class IA64AsmPrinter : public AsmPrinter {
 
     for (auto MBBI = StartMBB; MBBI != EndMBB; ++MBBI) {
       const MachineBasicBlock &MBB = *MBBI;
+      bool ClosedPrologueScan = false;
       for (const MachineInstr &MI : MBB) {
-        if (MI.getOpcode() == IA64::STOP || MI.isMetaInstruction() ||
-            MI.isDebugInstr() || MI.isInlineAsm())
+        if (MI.getOpcode() == IA64::STOP || MI.getOpcode() == IA64::STOP_TERM ||
+            MI.isMetaInstruction() || MI.isDebugInstr())
           continue;
 
-        if (MI.getFlag(MachineInstr::FrameSetup))
-          ++RemainingFrameSetupBundles;
+        if (MI.isInlineAsm()) {
+          if (&MBB == CurrentPrologueMBB)
+            ClosedPrologueScan = true;
+          continue;
+        }
+
+        if (MI.getFlag(MachineInstr::FrameSetup)) {
+          if (!CurrentPrologueMBB)
+            CurrentPrologueMBB = &MBB;
+          if (&MBB == CurrentPrologueMBB && !ClosedPrologueScan)
+            ++RemainingFrameSetupBundles;
+        } else if (&MBB == CurrentPrologueMBB &&
+                   isBundleControlFlowOrCall(MI)) {
+          ClosedPrologueScan = true;
+        }
 
         if (MI.getFlag(MachineInstr::FrameDestroy)) {
           bool HasSpRestore = false;
@@ -644,12 +678,21 @@ public:
     if (!MF->usesWindowsUnwindInfo())
       TS.emitEndp({CurrentCodeSym ? CurrentCodeSym : CurrentFnSym});
     CurrentCodeSym = nullptr;
+    CurrentPrologueMBB = nullptr;
     InFunclet = false;
   }
 
+  void emitInlineAsmStart() const override {
+    if (InPrologue && MF) {
+      const IA64MachineFunctionInfo &IA64MFI =
+          *MF->getInfo<IA64MachineFunctionInfo>();
+      const_cast<IA64AsmPrinter *>(this)->closePrologueAndOpenBody(IA64MFI);
+    }
+  }
+
   void emitInstruction(const MachineInstr *MI) override {
-    if (MI->getOpcode() == IA64::STOP || MI->isMetaInstruction() ||
-        MI->isDebugInstr())
+    if (MI->getOpcode() == IA64::STOP || MI->getOpcode() == IA64::STOP_TERM ||
+        MI->isMetaInstruction() || MI->isDebugInstr())
       return;
 
     const IA64MachineFunctionInfo &IA64MFI =
@@ -659,22 +702,27 @@ public:
     const bool IsFrameSetup = MI->getFlag(MachineInstr::FrameSetup);
 
     if (InPrologue) {
-      if (!IsFrameSetup) {
+      if (MI->getParent() != CurrentPrologueMBB ||
+          (!IsFrameSetup && (RemainingFrameSetupBundles == 0 ||
+                             isBundleControlFlowOrCall(*MI)))) {
         closePrologueAndOpenBody(IA64MFI);
-      } else if (MI->isBundle()) {
-        const MachineBasicBlock *MBB = MI->getParent();
-        unsigned SubIdx = 0;
-        for (auto MII = std::next(MI->getIterator()), MIE = MBB->instr_end();
-             MII != MIE && MII->isInsideBundle(); ++MII) {
-          if (MII->isDebugInstr() || MII->isMetaInstruction() ||
-              MII->getOpcode() == IA64::STOP)
-            continue;
-          if (MII->getFlag(MachineInstr::FrameSetup))
-            inspectPrologueSubInst(*MII, IA64MFI, SubIdx);
-          ++SubIdx;
+      } else if (IsFrameSetup) {
+        if (MI->isBundle()) {
+          const MachineBasicBlock *MBB = MI->getParent();
+          unsigned SubIdx = 0;
+          for (auto MII = std::next(MI->getIterator()), MIE = MBB->instr_end();
+               MII != MIE && MII->isInsideBundle(); ++MII) {
+            if (MII->isDebugInstr() || MII->isMetaInstruction() ||
+                MII->getOpcode() == IA64::STOP ||
+                MII->getOpcode() == IA64::STOP_TERM)
+              continue;
+            if (MII->getFlag(MachineInstr::FrameSetup))
+              inspectPrologueSubInst(*MII, IA64MFI, SubIdx);
+            ++SubIdx;
+          }
+        } else {
+          inspectPrologueSubInst(*MI, IA64MFI, /*SubIdx=*/0);
         }
-      } else {
-        inspectPrologueSubInst(*MI, IA64MFI, /*SubIdx=*/0);
       }
     }
 
@@ -689,7 +737,8 @@ public:
         for (auto MII = std::next(MI->getIterator()), MIE = MBB->instr_end();
              MII != MIE && MII->isInsideBundle(); ++MII) {
           if (MII->isDebugInstr() || MII->isMetaInstruction() ||
-              MII->getOpcode() == IA64::STOP)
+              MII->getOpcode() == IA64::STOP ||
+              MII->getOpcode() == IA64::STOP_TERM)
             continue;
           if (isEpilogueSpRestoreSubInst(*MII, IA64MFI, HasFP, InFunclet)) {
             EmittedRestore = true;

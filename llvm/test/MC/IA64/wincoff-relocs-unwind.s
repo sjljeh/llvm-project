@@ -33,8 +33,8 @@
     addl r14 = @gprel(ext_sdata + 16), gp
     addl r15 = @ltoff(ext_sym + 8), gp
     movl r16 = @gprel(ext_sym) ;;
-    chk.s.m r14, .Lcold_target
-    br.cond.dpnt.many .Lcold_target ;;
+    chk.s.m r14, $Lcold_target
+    br.cond.dpnt.many $Lcold_target ;;
     br.call.sptk.many b0 = ext_fn
     brl.call.sptk.many b0 = ext_fn ;;
     mov b0 = r34
@@ -51,7 +51,7 @@
     nop.m 0
     nop.i 0
     nop.b 0 ;;
-.Lcold_target:
+$Lcold_target:
     nop.m 0
     nop.i 0
     br.ret.sptk.many b0 ;;
@@ -96,8 +96,8 @@ sdata_sub_item:
 // COFF-NEXT: IMAGE_REL_IA64_LTOFF22 ext_sym
 // COFF-NEXT: 0x8 IMAGE_REL_IA64_ADDEND
 // COFF-NEXT: IMAGE_REL_IA64_IMMGPREL64 ext_sym
-// COFF-NEXT: IMAGE_REL_IA64_PCREL21M .Lcold_target
-// COFF-NEXT: IMAGE_REL_IA64_PCREL21B .Lcold_target
+// COFF-NEXT: IMAGE_REL_IA64_PCREL21M $Lcold_target
+// COFF-NEXT: IMAGE_REL_IA64_PCREL21B $Lcold_target
 // COFF-NEXT: IMAGE_REL_IA64_PCREL21B ext_fn
 // COFF-NEXT: IMAGE_REL_IA64_PCREL60B ext_fn
 // COFF: Section ({{.*}}) .data {
@@ -113,7 +113,7 @@ sdata_sub_item:
 // COFF: P6: gr_mem(grmask=[r4])
 // COFF: ExceptionHandler: ext_handler+0x0
 // COFF: ExceptionHandlerData: 0xCAFEBABE
-// COFF: Name: .Lcold_target
+// COFF: Name: $Lcold_target
 // COFF-NEXT: Value: 16
 // COFF-NEXT: Section: .text$zy
 // COFF: StorageClass: Label (0x6)

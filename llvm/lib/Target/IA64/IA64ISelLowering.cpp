@@ -19,11 +19,13 @@
 #include "IA64RegisterInfo.h"
 #include "IA64Subtarget.h"
 #include "IA64TargetMachine.h"
+#include "MCTargetDesc/IA64BaseInfo.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/CodeGen/CallingConvLower.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/CodeGen/MachineJumpTableInfo.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/SelectionDAG.h"
 #include "llvm/CodeGen/TargetLoweringObjectFileImpl.h"
@@ -38,6 +40,7 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicsIA64.h"
 #include "llvm/IR/Type.h"
+#include "llvm/MC/MCExpr.h"
 #include "llvm/Support/Alignment.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MathExtras.h"
@@ -654,6 +657,8 @@ const char *IA64TargetLowering::getTargetNodeName(unsigned Opcode) const {
     return "IA64ISD::LOAD_GLOBAL_ADDR";
   case IA64ISD::LOAD_FPTR:
     return "IA64ISD::LOAD_FPTR";
+  case IA64ISD::GET_GP:
+    return "IA64ISD::GET_GP";
   case IA64ISD::MUL64:
     return "IA64ISD::MUL64";
   case IA64ISD::MULH64:
@@ -1837,6 +1842,36 @@ SDValue IA64TargetLowering::lowerConstantPool(SDValue Op,
     Target = DAG.getTargetConstantPool(N->getConstVal(), MVT::i64,
                                        N->getAlign(), N->getOffset(), Flags);
   return DAG.getNode(IA64ISD::LOAD_GLOBAL_ADDR, DL, MVT::i64, Target);
+}
+
+unsigned IA64TargetLowering::getJumpTableEncoding() const {
+  // Emit compact 4-byte signed GP-relative (`@gprel(...)`) jump table entries
+  // in `.rdata` (WinCOFF) / `.rodata` (ELF Small/Medium) rather than inline in
+  // `.text`, keeping `.text` strictly 16-byte bundle-aligned. Under ELF64
+  // CodeModel::Large, fall back to full 64-bit entries to avoid GPREL32
+  // overflow beyond +-2 GiB.
+  if (!Subtarget.isTargetCOFF() &&
+      getTargetMachine().getCodeModel() == CodeModel::Large)
+    return TargetLowering::getJumpTableEncoding();
+  return MachineJumpTableInfo::EK_Custom32;
+}
+
+bool IA64TargetLowering::isJumpTableRelative() const {
+  return getJumpTableEncoding() == MachineJumpTableInfo::EK_Custom32;
+}
+
+SDValue IA64TargetLowering::getPICJumpTableRelocBase(SDValue Table,
+                                                     SelectionDAG &DAG) const {
+  return DAG.getNode(IA64ISD::GET_GP, SDLoc(Table), MVT::i64);
+}
+
+const MCExpr *IA64TargetLowering::LowerCustomJumpTableEntry(
+    const MachineJumpTableInfo *MJTI, const MachineBasicBlock *MBB,
+    unsigned uid, MCContext &Ctx) const {
+  assert(MJTI->getEntryKind() == MachineJumpTableInfo::EK_Custom32 &&
+         "Expected EK_Custom32 jump table encoding on IA-64");
+  const MCExpr *Sym = MCSymbolRefExpr::create(MBB->getSymbol(), Ctx);
+  return MCSpecifierExpr::create(Sym, IA64::S_GPREL, Ctx);
 }
 
 SDValue IA64TargetLowering::lowerJumpTable(SDValue Op,

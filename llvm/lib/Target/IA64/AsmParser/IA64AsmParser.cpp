@@ -729,6 +729,9 @@ public:
                 const MCInstrInfo &MII)
       : MCTargetAsmParser(STI, MII) {
     setAvailableFeatures(ComputeAvailableFeatures(STI.getFeatureBits()));
+    StringRef CPU = STI.getCPU();
+    Checker.setItanium1(CPU == "itanium" || CPU == "itanium1" ||
+                        CPU == "merced");
     initIASOptions(Parser);
   }
 };
@@ -1340,16 +1343,36 @@ bool IA64AsmParser::parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc) {
       std::string FullName = ("$" + getTok().getString()).str();
       EndLoc = getTok().getEndLoc();
       getParser().Lex(); // Eat identifier/number suffix.
+      bool HasHash = false;
       if (getLexer().is(AsmToken::Hash)) {
+        HasHash = true;
         EndLoc = getTok().getEndLoc();
         getParser().Lex(); // Eat '#'.
       }
-      auto AliasIt = SymbolAliases.find(FullName);
+      // Split known Windows COFF `@Specifier` suffixes (e.g., `$Ltmp4@IMGREL`),
+      // using rsplit so internal `@` characters inside labels are preserved.
+      // Preserve literal symbol names when explicitly disambiguated with `#`.
+      uint16_t Spec = 0;
+      StringRef NameRef(FullName);
+      if (!HasHash) {
+        if (auto [Base, Suffix] = NameRef.rsplit('@'); !Suffix.empty()) {
+          if (auto SpecOpt =
+                  getContext().getAsmInfo().getSpecifierForName(Suffix)) {
+            NameRef = Base;
+            Spec = static_cast<uint16_t>(*SpecOpt);
+          }
+        }
+      }
+      auto AliasIt = SymbolAliases.find(NameRef);
       StringRef FinalName =
           (AliasIt != SymbolAliases.end()) ? StringRef(AliasIt->second)
-                                           : StringRef(FullName);
+                                           : NameRef;
       MCSymbol *Sym = getContext().getOrCreateSymbol(FinalName);
-      Res = MCSymbolRefExpr::create(Sym, getContext(), DollarLoc);
+      if (Spec == 0 && Sym->isVariable()) {
+        Res = Sym->getVariableValue();
+        return false;
+      }
+      Res = MCSymbolRefExpr::create(Sym, Spec, getContext(), DollarLoc);
       return false;
     }
   }
@@ -1359,25 +1382,37 @@ bool IA64AsmParser::parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc) {
     SMLoc IdentLoc = getLoc();
 
     // Trailing `#` symbol disambiguation (`sym#`, `r1#`), or identifiers
-    // containing `@` (e.g., `foo@bar`) whose suffix is NOT a known MCAsmInfo
-    // specifier (preserving Windows COFF `sym@IMGREL`).
+    // containing `@` (e.g., `foo@bar` or C++ mangled `?foo@@YAXXZ@IMGREL`).
+    // Use rsplit('@') so internal `@` characters in mangled names are preserved
+    // while trailing known MCAsmInfo specifiers (e.g., `@IMGREL`) are parsed.
     bool HasHash = getLexer().peekTok().is(AsmToken::Hash);
-    bool IsLiteralAtIdent =
-        Ident.contains('@') &&
-        !getContext().getAsmInfo().getSpecifierForName(
-            Ident.split('@').second);
-    if (HasHash || IsLiteralAtIdent) {
+    if (HasHash || Ident.contains('@')) {
+      uint16_t Spec = 0;
+      StringRef NameRef = Ident;
+      if (!HasHash) {
+        if (auto [Base, Suffix] = Ident.rsplit('@'); !Suffix.empty()) {
+          if (auto SpecOpt =
+                  getContext().getAsmInfo().getSpecifierForName(Suffix)) {
+            NameRef = Base;
+            Spec = static_cast<uint16_t>(*SpecOpt);
+          }
+        }
+      }
       EndLoc = getTok().getEndLoc();
       getParser().Lex(); // Eat identifier.
       if (getLexer().is(AsmToken::Hash)) {
         EndLoc = getTok().getEndLoc();
         getParser().Lex(); // Eat '#'.
       }
-      auto It = SymbolAliases.find(Ident);
+      auto It = SymbolAliases.find(NameRef);
       StringRef FinalName = (It != SymbolAliases.end()) ? StringRef(It->second)
-                                                        : Ident;
+                                                        : NameRef;
       MCSymbol *Sym = getContext().getOrCreateSymbol(FinalName);
-      Res = MCSymbolRefExpr::create(Sym, getContext(), IdentLoc);
+      if (Spec == 0 && Sym->isVariable()) {
+        Res = Sym->getVariableValue();
+        return false;
+      }
+      Res = MCSymbolRefExpr::create(Sym, Spec, getContext(), IdentLoc);
       return false;
     }
 
@@ -1559,9 +1594,16 @@ void IA64AsmParser::doBeforeLabelEmit(MCSymbol *Symbol, SMLoc IDLoc) {
     return;
   }
   if (!InExplicitBundle) {
-    packFrontOfQueue(getParser().getStreamer(), /*ForceDrainAll=*/true,
-                     /*TerminateGroupAtEnd=*/true);
-    Checker.resetAll();
+    bool IsDebugTempLabel =
+        Symbol && (Symbol->getName().starts_with(".Ltmp") ||
+                   Symbol->getName().starts_with(".Ldebug") ||
+                   Symbol->getName().starts_with("$Ltmp") ||
+                   Symbol->getName().starts_with("$Ldebug"));
+    if (!IsDebugTempLabel) {
+      packFrontOfQueue(getParser().getStreamer(), /*ForceDrainAll=*/true,
+                       /*TerminateGroupAtEnd=*/true);
+      Checker.resetAll();
+    }
   }
 }
 
@@ -2220,9 +2262,12 @@ bool IA64AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
   }
 
   // 2$. `$`-prefixed label (`$T80374: data4 ...`, `$LN21@test_seh:`) or
-  //     assignment (`$var = expr`).
-  if (Name == "$" && (getLexer().is(AsmToken::Identifier) ||
-                      getLexer().is(AsmToken::Integer))) {
+  //     assignment (`$var = expr`). Require adjacency between `$` and suffix
+  //     so `$ foo:` with whitespace is never merged into `$foo:`.
+  if (Name == "$" &&
+      (getLexer().is(AsmToken::Identifier) ||
+       getLexer().is(AsmToken::Integer)) &&
+      NameLoc.getPointer() + 1 == getLoc().getPointer()) {
     std::string FullName = ("$" + getTok().getString()).str();
     getParser().Lex(); // Eat suffix.
     if (getLexer().is(AsmToken::Hash))
@@ -4398,6 +4443,8 @@ bool IA64AsmParser::parseDirectiveSectionIAS() {
       Chars |= COFF::IMAGE_SCN_GPREL;
 
     MCSection *Sec = getContext().getCOFFSection(FinalSecName, Chars);
+    if (Chars & COFF::IMAGE_SCN_MEM_EXECUTE)
+      Sec->ensureMinAlignment(Align(16));
     Out.switchSection(Sec);
   } else {
     unsigned Flags = 0;
@@ -4431,6 +4478,8 @@ bool IA64AsmParser::parseDirectiveSectionIAS() {
     unsigned Type = IsNoBits ? ELF::SHT_NOBITS : ELF::SHT_PROGBITS;
     MCSection *Sec =
         getContext().getELFSection(SecName, Type, Flags, EntrySize);
+    if (Flags & ELF::SHF_EXECINSTR)
+      Sec->ensureMinAlignment(Align(16));
     Out.switchSection(Sec);
   }
   Checker.resetAll();
