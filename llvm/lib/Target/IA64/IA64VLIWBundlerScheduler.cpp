@@ -762,6 +762,11 @@ void RegionDAG::build(ArrayRef<MachineInstr *> Insts,
         UseMI.getOpcode() != IA64::RFI && UseA.Reg == IA64::AR64)
       return 0;
 
+    // ALAT advanced-load -> check-load only requires 1-cycle ALAT allocation
+    // separation (not the full 6-cycle FP load latency).
+    if (DefN.ALAT == IA64::ALAT_Alloc && UseN.IsCheckLoad && UseA.IsImplicit)
+      return 1;
+
     // 0-cycle bypass 4: Check-load data destination -> consumer (excluding
     // post-increment base register writeback).
     if (DefN.IsCheckLoad) {
@@ -1138,7 +1143,19 @@ void RegionDAG::build(ArrayRef<MachineInstr *> Insts,
         RegAccess DefA{I, OpIdx, Reg, MO.isImplicit()};
         for (MCRegUnit U : TRI.regunits(Reg)) {
           if (!CurIsPred) {
-            LastDefs[U].clear();
+            const bool IsChkData =
+                CurN.IsCheckLoad &&
+                (OpIdx == 0 || (IA64::isLdfp(CurN.TSFlags) && OpIdx == 1));
+            if (IsChkData) {
+              // Keep any paired ALAT_Alloc (ld*.a / ld*.sa) in LastDefs so
+              // downstream consumers still observe the true load latency (e.g.
+              // 6 cycles for FP loads) alongside ld*.c's 0-cycle bypass.
+              llvm::erase_if(LastDefs[U], [&](const RegAccess &A) {
+                return Nodes[A.NodeIdx].ALAT != IA64::ALAT_Alloc;
+              });
+            } else {
+              LastDefs[U].clear();
+            }
             LastUses[U].clear();
           }
           LastDefs[U].push_back(DefA);
@@ -1160,6 +1177,25 @@ void RegionDAG::build(ArrayRef<MachineInstr *> Insts,
 
   auto isALATCheck = [](IA64::ALATKind K) {
     return K == IA64::ALAT_CheckClear || K == IA64::ALAT_CheckNC;
+  };
+  auto sharesALATTargetReg = [](const MachineInstr &A,
+                                const MachineInstr &B) -> bool {
+    auto collectRegs = [](const MachineInstr &MI,
+                          SmallVectorImpl<MCRegister> &Out) {
+      if (MI.getNumOperands() >= 1 && MI.getOperand(0).isReg() &&
+          MI.getOperand(0).getReg().isPhysical())
+        Out.push_back(MI.getOperand(0).getReg().asMCReg());
+      if (IA64::isLdfp(MI.getDesc().TSFlags) && MI.getNumOperands() >= 2 &&
+          MI.getOperand(1).isReg() && MI.getOperand(1).getReg().isPhysical())
+        Out.push_back(MI.getOperand(1).getReg().asMCReg());
+    };
+    SmallVector<MCRegister, 2> RegsA, RegsB;
+    collectRegs(A, RegsA);
+    collectRegs(B, RegsB);
+    for (MCRegister RA : RegsA)
+      if (llvm::is_contained(RegsB, RA))
+        return true;
+    return false;
   };
 
   for (unsigned I = 0; I < N; ++I) {
@@ -1190,11 +1226,27 @@ void RegionDAG::build(ArrayRef<MachineInstr *> Insts,
       if (HasOrderedMem)
         addEdge(LastOrderedMem, I, 1U, /*IsDataDep=*/false);
       for (unsigned S : PrevStores) {
-        if (!canSuppressViaPPG(S, I))
+        if (canSuppressViaPPG(S, I))
+          continue;
+        if (CurN.ALAT == IA64::ALAT_Alloc) {
+          if (Insts[S]->mayAlias(BatchAA, MI, /*UseTBAA=*/true))
+            addEdge(S, I, 1U, /*IsDataDep=*/false);
+        } else {
+          // Hardware ALAT RAW: st -> ld.c / chk.a / invala* always requires ;;.
           addEdge(S, I, 1U, /*IsDataDep=*/false);
+        }
       }
       for (unsigned A : PrevALATNonStore) {
-        if (!canSuppressViaPPG(A, I))
+        if (canSuppressViaPPG(A, I))
+          continue;
+        // Independent ld.a / ld.c targeting distinct registers can co-issue in
+        // the same cycle on Itanium 2+; serialize only same-register ALAT ops,
+        // invala, or Itanium 1 Alloc->Check.
+        if (Nodes[A].ALAT == IA64::ALAT_InvalAll ||
+            CurN.ALAT == IA64::ALAT_InvalAll ||
+            (STI.isItanium1() && Nodes[A].ALAT == IA64::ALAT_Alloc &&
+             isALATCheck(CurN.ALAT)) ||
+            sharesALATTargetReg(*Insts[A], MI))
           addEdge(A, I, 1U, /*IsDataDep=*/false);
       }
       PrevALATNonStore.push_back(I);

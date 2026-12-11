@@ -16,6 +16,8 @@
 #include "IA64InstrInfo.h"
 #include "IA64MachineFunctionInfo.h"
 #include "IA64Subtarget.h"
+#include "MCTargetDesc/IA64BaseInfo.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/CodeGen/LivePhysRegs.h"
@@ -815,6 +817,100 @@ static bool expandEarlyPseudoImpl(MachineInstr &MI, const IA64Subtarget &STI,
   }
 }
 
+/// Verify that along every CFG path reaching \p CheckMI (bounded to 32 blocks),
+/// the immediately preceding definition/clobber of \p DstReg is a matching
+/// ALAT-allocating load (`ld*.a`/`ld*.sa` with CheckClr == \p CheckOpc) with no
+/// intervening `invala`/`invala.e` invalidation or RA copy/spill redefinition.
+static bool verifyDirectALATAllocReaches(const MachineInstr &CheckMI,
+                                         MCRegister DstReg, unsigned CheckOpc,
+                                         MCRegister QPReg,
+                                         const TargetRegisterInfo *TRI) {
+  const MachineBasicBlock *StartMBB = CheckMI.getParent();
+  if (!StartMBB)
+    return false;
+
+  SmallPtrSet<const MachineBasicBlock *, 32> VisitedFull;
+  SmallVector<std::pair<const MachineBasicBlock *,
+                        MachineBasicBlock::const_iterator>,
+              16>
+      Worklist;
+  Worklist.push_back({StartMBB, CheckMI.getIterator()});
+
+  while (!Worklist.empty()) {
+    auto [CurMBB, EndIt] = Worklist.pop_back_val();
+    const bool InStartSlice = (CurMBB == StartMBB && EndIt != CurMBB->end());
+    bool QPModified = false;
+    bool FoundAlloc = false;
+
+    auto It = EndIt;
+    while (It != CurMBB->begin()) {
+      --It;
+      const MachineInstr &Cur = *It;
+      if (Cur.isDebugInstr() || Cur.isMetaInstruction())
+        continue;
+
+      // On IA-64, ALAT entries are indexed by 7-bit architectural register
+      // number (not RSE frame). Any intervening call, inline asm, or
+      // modulo-scheduled loop branch (which rotates registers / alters ALAT
+      // tag correspondence) may overwrite or invalidate the ALAT entry for
+      // DstReg without listing DstReg as a def.
+      if (Cur.isCall() || Cur.isInlineAsm() ||
+          IA64::isModSchedBranch(Cur.getDesc().TSFlags))
+        return false;
+
+      unsigned CurOpc = Cur.getOpcode();
+      IA64::ALATKind CurALAT = IA64::getALATKind(Cur.getDesc().TSFlags);
+      if (CurALAT == IA64::ALAT_InvalAll)
+        return false;
+      if (CurALAT == IA64::ALAT_InvalEntry && Cur.getNumOperands() >= 1 &&
+          Cur.getOperand(0).isReg() && Cur.getOperand(0).getReg() == DstReg)
+        return false;
+
+      if (Cur.modifiesRegister(DstReg, TRI)) {
+        uint64_t TS = Cur.getDesc().TSFlags;
+        if (IA64::getALATKind(TS) != IA64::ALAT_Alloc ||
+            Cur.getNumOperands() < 1 || !Cur.getOperand(0).isReg() ||
+            Cur.getOperand(0).getReg() != DstReg ||
+            IA64InstrInfo::getSpecLoadCheckClrOpcode(CurOpc) != CheckOpc)
+          return false;
+
+        MCRegister DefQP = IA64::P0;
+        int PIdx = Cur.findFirstPredOperandIdx();
+        if (PIdx != -1 && Cur.getOperand(PIdx).isReg() &&
+            Cur.getOperand(PIdx).getReg().isPhysical())
+          DefQP = Cur.getOperand(PIdx).getReg().asMCReg();
+
+        if (DefQP != IA64::P0 &&
+            !(InStartSlice && !QPModified && DefQP == QPReg))
+          return false;
+
+        FoundAlloc = true;
+        break;
+      }
+
+      if (InStartSlice && QPReg != IA64::P0 &&
+          IA64InstrInfo::instrClobbersPredReg(Cur, QPReg, TRI))
+        QPModified = true;
+    }
+
+    if (FoundAlloc)
+      continue;
+
+    if (CurMBB->pred_empty())
+      return false;
+
+    for (const MachineBasicBlock *Pred : CurMBB->predecessors()) {
+      if (VisitedFull.insert(Pred).second) {
+        if (VisitedFull.size() > 32)
+          return false;
+        Worklist.push_back({Pred, Pred->end()});
+      }
+    }
+  }
+
+  return true;
+}
+
 static bool runIA64ExpandPseudo(MachineFunction &MF) {
   const IA64Subtarget &STI = MF.getSubtarget<IA64Subtarget>();
   const TargetInstrInfo &TII = *STI.getInstrInfo();
@@ -1531,6 +1627,55 @@ static bool runIA64ExpandPseudo(MachineFunction &MF) {
                              .addReg(IA64::P0)
                              .setMIFlags(MIFlags);
         CmpXchgMI.cloneMemRefs(MI);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+      }
+
+      case IA64::PSEUDO_LD_C_GR:
+      case IA64::PSEUDO_LD_C_FR: {
+        MCRegister DstReg = MI.getOperand(0).getReg().asMCReg();
+        MCRegister ValReg = MI.getOperand(1).getReg().asMCReg();
+        const MachineOperand &BaseOp = MI.getOperand(2);
+        unsigned CheckOpc = static_cast<unsigned>(MI.getOperand(3).getImm());
+        const MachineOperand &QPOp = MI.getOperand(5);
+        MCRegister QPReg = QPOp.getReg().asMCReg();
+
+        assert(DstReg == ValReg && "PSEUDO_LD_C_* dst and val must be tied");
+        assert(DstReg != BaseOp.getReg().asMCReg() &&
+               "PSEUDO_LD_C_* destination must not clobber reload base");
+        (void)ValReg;
+
+        const bool HasMatchingALATDef =
+            !MI.getOperand(1).isUndef() &&
+            verifyDirectALATAllocReaches(MI, DstReg, CheckOpc, QPReg,
+                                         STI.getRegisterInfo());
+        unsigned EmitOpc = CheckOpc;
+        if (!HasMatchingALATDef) {
+          unsigned BaseOpc = IA64InstrInfo::getCheckClrBaseOpcode(CheckOpc);
+          assert(BaseOpc != 0 && "Missing base load opcode for check-load");
+          EmitOpc = BaseOpc;
+        }
+
+        auto NewMI =
+            BuildMI(MBB, MI, DL, TII.get(EmitOpc))
+                .addReg(DstReg,
+                        RegState::Define |
+                            getDeadRegState(MI.getOperand(0).isDead()) |
+                            getRenamableRegState(MI.getOperand(0).isRenamable()))
+                .addReg(BaseOp.getReg(),
+                        getKillRegState(BaseOp.isKill()) |
+                            getUndefRegState(BaseOp.isUndef()) |
+                            getRenamableRegState(BaseOp.isRenamable()))
+                .addReg(QPReg, getKillRegState(QPOp.isKill()) |
+                                   getUndefRegState(QPOp.isUndef()) |
+                                   getRenamableRegState(QPOp.isRenamable()))
+                .setMIFlags(MIFlags);
+        if (HasMatchingALATDef || QPReg != IA64::P0)
+          NewMI.addReg(DstReg,
+                       RegState::Implicit |
+                           getUndefRegState(MI.getOperand(1).isUndef()));
+        NewMI.cloneMemRefs(MI);
         MI.eraseFromParent();
         Changed = true;
         break;

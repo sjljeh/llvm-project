@@ -2306,6 +2306,29 @@ let mayLoad = 1, hasSideEffects = 1, IsPredicated = 1, IsPredicableTS = 1,
                    (ins FR:$val, GR:$base, i32imm:$orig_opc, qp_op:$qp)>;
 }
 
+// SSA-tied inline data/combined-speculation check-load pseudos materialized by
+// MachineRegionScheduler (ld*.a / ld*.sa -> PSEUDO_LD_C_*). Kept intact across
+// RA, IfConversion, MachinePredicateRenamer, and RSEFrameFinalizer;
+// IA64ExpandPseudo lowers them to hardware ld*.c.clr (or plain non-speculative
+// ld* if RA split/spilled the speculative value away from its ALAT register).
+// `@earlyclobber $dst` on the GR variant structurally enforces `DstReg != BaseReg`
+// so the advanced load never overwrites the check-load base address.
+let mayLoad = 1, hasSideEffects = 1, IsPredicated = 1, IsPredicableTS = 1,
+    isPredicable = 1, IsCheckLoad = 1, ALATKind = 2, Unit = UnitM,
+    SlotClass = 2 in {
+  let Constraints = "@earlyclobber $dst, $dst = $val",
+      SchedRW = [WriteLoad] in
+  def PSEUDO_LD_C_GR
+      : IA64Pseudo<(outs GR:$dst),
+                   (ins GR:$val, GR:$base, i32imm:$chk_opc, i32imm:$is_nat_spec,
+                        qp_op:$qp)>;
+  let Constraints = "$dst = $val", IsFP = 1, SchedRW = [WriteFPLoad] in
+  def PSEUDO_LD_C_FR
+      : IA64Pseudo<(outs FR:$dst),
+                   (ins FR:$val, GR:$base, i32imm:$chk_opc, i32imm:$is_nat_spec,
+                        qp_op:$qp)>;
+}
+
 //===----------------------------------------------------------------------===//
 // SelectionDAG Patterns
 //===----------------------------------------------------------------------===//

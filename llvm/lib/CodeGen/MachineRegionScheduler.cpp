@@ -82,7 +82,13 @@ STATISTIC(NumALUHoisted,
 STATISTIC(NumSafeLoadsHoisted,
           "Number of fault-free loads hoisted");
 STATISTIC(NumControlSpecLoadsHoisted,
-          "Number of control-speculative loads hoisted");
+          "Number of control-speculative loads hoisted (ld.s)");
+STATISTIC(NumDataSpecLoadsHoisted,
+          "Number of cross-block data-speculative loads hoisted (ld.a)");
+STATISTIC(NumControlDataSpecLoadsHoisted,
+          "Number of combined control+data speculative loads hoisted (ld.sa)");
+STATISTIC(NumIntraDataSpecLoadsHoisted,
+          "Number of intra-block data-speculative loads hoisted (ld.a)");
 
 static cl::opt<bool> EnableMachineRegionScheduler(
     "enable-machine-region-scheduler", cl::init(true), cl::Hidden,
@@ -139,6 +145,40 @@ static cl::opt<unsigned> RegionSchedMaxControlSpecPerBlock(
     "region-sched-max-control-spec-per-block", cl::init(4), cl::Hidden,
     cl::desc("Maximum control-speculative loads hoisted into one block"));
 
+static cl::opt<bool> RegionSchedEnableDataSpec(
+    "region-sched-enable-data-spec", cl::init(true), cl::Hidden,
+    cl::desc("Enable pre-RA SSA data and combined load speculation "
+             "(ld.a / ld.sa / inline ld.c)"));
+
+static cl::opt<unsigned> RegionSchedDataSpecMinProbPct(
+    "region-sched-data-spec-min-prob-pct", cl::init(35), cl::Hidden,
+    cl::desc("Minimum cumulative reachability probability (%) to hoist a "
+             "cross-block data-speculative load (ld.a)"));
+
+static cl::opt<unsigned> RegionSchedControlDataSpecMinProbPct(
+    "region-sched-control-data-spec-min-prob-pct", cl::init(50), cl::Hidden,
+    cl::desc("Minimum cumulative reachability probability (%) to hoist a "
+             "combined control+data speculative load (ld.sa)"));
+
+static cl::opt<unsigned> RegionSchedMaxDataSpecPerBlock(
+    "region-sched-max-data-spec-per-block", cl::init(4), cl::Hidden,
+    cl::desc("Maximum cross-block data/combined speculative loads hoisted into "
+             "one destination block"));
+
+static cl::opt<unsigned> RegionSchedIntraIntMinSep(
+    "region-sched-intra-int-min-sep", cl::init(2), cl::Hidden,
+    cl::desc("Minimum cycle separation before a may-alias store to advance an "
+             "intra-block integer load (ld.a)"));
+
+static cl::opt<unsigned> RegionSchedIntraFPMinSep(
+    "region-sched-intra-fp-min-sep", cl::init(1), cl::Hidden,
+    cl::desc("Minimum cycle separation before a may-alias store to advance an "
+             "intra-block high-latency/FP load (ld.a)"));
+
+static cl::opt<unsigned> RegionSchedMaxIntraDataSpecPerBlock(
+    "region-sched-max-intra-data-spec-per-block", cl::init(8), cl::Hidden,
+    cl::desc("Maximum intra-block data-speculative loads advanced per block"));
+
 namespace {
 
 static constexpr unsigned MaxInterveningBlocks = 64;
@@ -174,8 +214,20 @@ struct DstBlockState {
   unsigned FreeSlots = 0;
   unsigned HoistedCount = 0;
   unsigned ControlSpecCount = 0;
+  unsigned DataSpecCount = 0;
   bool Valid = false;
 };
+
+enum class LoadAliasStatus : uint8_t {
+  NoAlias,
+  Advanceable,
+  Blocked
+};
+
+static bool isDataSpecKind(TargetInstrInfo::SpecLoadKind K) {
+  return K == TargetInstrInfo::SpecLoadKind::DataSpec ||
+         K == TargetInstrInfo::SpecLoadKind::ControlDataSpec;
+}
 
 /// Statically verified hoist candidate collected during Phase A for B_dst.
 struct EligibleInst {
@@ -201,6 +253,26 @@ struct ScoredCandidate {
 static bool isCountableOp(const MachineInstr &MI) {
   return !MI.isPHI() && !MI.isDebugInstr() && !MI.isMetaInstruction() &&
          !MI.isPosition() && !MI.isLabel() && !MI.isCopy() && !MI.isTransient();
+}
+
+static unsigned getModelInstrLatency(const TargetSchedModel &SchedModel,
+                                     const TargetSubtargetInfo &STI,
+                                     const MachineInstr &MI) {
+  if (SchedModel.hasInstrSchedModel()) {
+    const MCSchedClassDesc *SCDesc = SchedModel.resolveSchedClass(&MI);
+    if (SCDesc && SCDesc->isValid()) {
+      unsigned Latency = 0;
+      for (unsigned DefIdx = 0, DefEnd = SCDesc->NumWriteLatencyEntries;
+           DefIdx != DefEnd; ++DefIdx) {
+        int Cyc = STI.getWriteLatencyEntry(SCDesc, DefIdx)->Cycles;
+        if (Cyc > 0)
+          Latency = std::max(Latency, static_cast<unsigned>(Cyc));
+      }
+      if (Latency > 0)
+        return Latency;
+    }
+  }
+  return SchedModel.computeInstrLatency(&MI);
 }
 
 static bool isPureBranchInst(const MachineInstr &MI) {
@@ -234,15 +306,21 @@ class MachineRegionSchedulerImpl {
   MachineDominatorTree &MDT;
   MachineLoopInfo &MLI;
   MachineBranchProbabilityInfo &MBPI;
+  AAResults *RawAA = nullptr;
   mutable std::optional<BatchAAResults> BAA;
   TargetSchedModel SchedModel;
 
   unsigned IssueWidth = 1;
   unsigned NumPSets = 0;
   unsigned TargetScalarCap = 0;
+  unsigned MaxActiveALAT = 8;
 
   /// Flattened [MBBNum * NumPSets + PSet] inter-block live vreg count.
   std::vector<int> BlockLive;
+
+  /// Active cross-block data-speculative loads (ld.a / ld.sa) live across each
+  /// basic block, bounded by MaxActiveALAT.
+  std::vector<unsigned> BlockActiveALAT;
 
   int &liveAt(unsigned MBBNum, int PSet) {
     return BlockLive[MBBNum * NumPSets + static_cast<unsigned>(PSet)];
@@ -266,6 +344,7 @@ class MachineRegionSchedulerImpl {
 
   bool scheduleRegion(const AcyclicRegion &Reg);
   bool scheduleDstBlock(const AcyclicRegion &Reg, unsigned DstIdx);
+  bool scheduleIntraBlockDataSpec(MachineBasicBlock &MBB);
   DstBlockState analyzeDstBlock(MachineBasicBlock &DstBB) const;
 
   void computeReachableProbs(
@@ -277,8 +356,16 @@ class MachineRegionSchedulerImpl {
                           MachineBasicBlock &HomeBB,
                           MachineLoop *CurLoop) const;
 
+  bool canAllocateCrossBlockALAT(const MachineBasicBlock &DstBB,
+                                 const PathSummary &Path,
+                                 const MachineBasicBlock &HomeBB) const;
+  void recordCrossBlockALAT(const MachineBasicBlock &DstBB,
+                            const PathSummary &Path,
+                            const MachineBasicBlock &HomeBB);
+
   bool classifyHoistableInst(const MachineInstr &MI,
                              const MachineBasicBlock &HomeBB, double Prob,
+                             bool IsUncondReach, LoadAliasStatus AliasStatus,
                              TargetInstrInfo::SpecLoadKind &OutSpecKind) const;
   bool checkStaticOperands(const MachineInstr &MI, const DstBlockState &Dst,
                            const PathSummary &Path,
@@ -289,9 +376,10 @@ class MachineRegionSchedulerImpl {
                                      const PathSummary &Path,
                                      const MachineBasicBlock &HomeBB,
                                      const MachineInstr &TargetMI) const;
-  bool checkLoadAliasing(const MachineInstr &LoadMI, const PathSummary &Path,
-                         bool SawMemBarrierInHome,
-                         ArrayRef<const MachineInstr *> HomeStoresBefore) const;
+  LoadAliasStatus
+  analyzeLoadAliasing(const MachineInstr &LoadMI, const PathSummary &Path,
+                      bool SawMemBarrierInHome,
+                      ArrayRef<const MachineInstr *> HomeStoresBefore) const;
 
   bool checkDataReadiness(const MachineInstr &MI, const DstBlockState &Dst,
                           unsigned &OutChainDepth) const;
@@ -309,13 +397,14 @@ public:
                              AAResults *AA)
       : MF(MF), MRI(MF.getRegInfo()), TII(*MF.getSubtarget().getInstrInfo()),
         TRI(*MF.getSubtarget().getRegisterInfo()), MDT(MDT), MLI(MLI),
-        MBPI(MBPI) {
+        MBPI(MBPI), RawAA(AA) {
     if (AA)
       BAA.emplace(*AA);
     SchedModel.init(&MF.getSubtarget());
     IssueWidth = std::clamp(SchedModel.getIssueWidth(), 1u, 6u);
     NumPSets = TRI.getNumRegPressureSets();
     TargetScalarCap = TII.getRegionSchedPressureLimit(MF);
+    MaxActiveALAT = TII.getMaxActiveDataSpecLoads();
   }
 
   bool run();
@@ -324,6 +413,7 @@ public:
 void MachineRegionSchedulerImpl::computeInitialPressure() {
   unsigned NumBlockIDs = MF.getNumBlockIDs();
   BlockLive.assign(NumBlockIDs * NumPSets, 0);
+  BlockActiveALAT.assign(NumBlockIDs, 0);
   if (NumPSets == 0)
     return;
 
@@ -560,7 +650,7 @@ MachineRegionSchedulerImpl::analyzeDstBlock(MachineBasicBlock &DstBB) const {
       }
     }
 
-    unsigned Lat = SchedModel.computeInstrLatency(&MI);
+    unsigned Lat = getModelInstrLatency(SchedModel, MF.getSubtarget(), MI);
     unsigned EndCycle = StartCycle + std::max(1u, Lat);
     MaxDepth = std::max(MaxDepth, EndCycle);
 
@@ -759,8 +849,33 @@ MachineRegionSchedulerImpl::analyzePath(const DstBlockState &Dst,
   return Summary;
 }
 
+bool MachineRegionSchedulerImpl::canAllocateCrossBlockALAT(
+    const MachineBasicBlock &DstBB, const PathSummary &Path,
+    const MachineBasicBlock &HomeBB) const {
+  if (MaxActiveALAT == 0)
+    return false;
+  if (BlockActiveALAT[DstBB.getNumber()] >= MaxActiveALAT ||
+      BlockActiveALAT[HomeBB.getNumber()] >= MaxActiveALAT)
+    return false;
+  for (const MachineBasicBlock *BetweenBB : Path.BetweenBlocks) {
+    if (BlockActiveALAT[BetweenBB->getNumber()] >= MaxActiveALAT)
+      return false;
+  }
+  return true;
+}
+
+void MachineRegionSchedulerImpl::recordCrossBlockALAT(
+    const MachineBasicBlock &DstBB, const PathSummary &Path,
+    const MachineBasicBlock &HomeBB) {
+  ++BlockActiveALAT[DstBB.getNumber()];
+  for (const MachineBasicBlock *BetweenBB : Path.BetweenBlocks)
+    ++BlockActiveALAT[BetweenBB->getNumber()];
+  ++BlockActiveALAT[HomeBB.getNumber()];
+}
+
 bool MachineRegionSchedulerImpl::classifyHoistableInst(
     const MachineInstr &MI, const MachineBasicBlock &HomeBB, double Prob,
+    bool IsUncondReach, LoadAliasStatus AliasStatus,
     TargetInstrInfo::SpecLoadKind &OutSpecKind) const {
   OutSpecKind = TargetInstrInfo::SpecLoadKind::None;
   if (MI.isPHI() || MI.isDebugInstr() || MI.isMetaInstruction() ||
@@ -818,14 +933,48 @@ bool MachineRegionSchedulerImpl::classifyHoistableInst(
   }
 
   if (MI.mayLoad()) {
-    if (TII.isSafeMemoryAddress(MI, MF))
-      return true;
-    const double ControlSpecMinProb =
-        static_cast<double>(RegionSchedControlSpecMinProbPct) / 100.0;
-    if (RegionSchedEnableControlSpec && !MF.getFunction().hasOptSize() &&
-        !MF.getFunction().hasMinSize() && Prob >= ControlSpecMinProb &&
-        TII.canSpeculateLoad(MI, TargetInstrInfo::SpecLoadKind::ControlSpec)) {
-      OutSpecKind = TargetInstrInfo::SpecLoadKind::ControlSpec;
+    if (AliasStatus == LoadAliasStatus::Blocked)
+      return false;
+
+    const bool IsSafeAddr = TII.isSafeMemoryAddress(MI, MF);
+    const bool OptForSize =
+        MF.getFunction().hasOptSize() || MF.getFunction().hasMinSize();
+
+    if (AliasStatus == LoadAliasStatus::NoAlias) {
+      if (IsSafeAddr)
+        return true;
+      const double ControlSpecMinProb =
+          static_cast<double>(RegionSchedControlSpecMinProbPct) / 100.0;
+      if (!IsUncondReach && RegionSchedEnableControlSpec && !OptForSize &&
+          Prob >= ControlSpecMinProb &&
+          TII.canSpeculateLoad(MI, TargetInstrInfo::SpecLoadKind::ControlSpec)) {
+        OutSpecKind = TargetInstrInfo::SpecLoadKind::ControlSpec;
+        return true;
+      }
+      return false;
+    }
+
+    // AliasStatus == LoadAliasStatus::Advanceable (may-alias store(s) present,
+    // all verified by canAdvanceLoadAcrossStore).
+    if (!RegionSchedEnableDataSpec || OptForSize || MaxActiveALAT == 0)
+      return false;
+    if (IsSafeAddr || IsUncondReach) {
+      const double DataSpecMinProb =
+          static_cast<double>(RegionSchedDataSpecMinProbPct) / 100.0;
+      if (Prob >= DataSpecMinProb &&
+          TII.canSpeculateLoad(MI, TargetInstrInfo::SpecLoadKind::DataSpec)) {
+        OutSpecKind = TargetInstrInfo::SpecLoadKind::DataSpec;
+        return true;
+      }
+      return false;
+    }
+
+    const double ControlDataSpecMinProb =
+        static_cast<double>(RegionSchedControlDataSpecMinProbPct) / 100.0;
+    if (Prob >= ControlDataSpecMinProb &&
+        TII.canSpeculateLoad(MI,
+                             TargetInstrInfo::SpecLoadKind::ControlDataSpec)) {
+      OutSpecKind = TargetInstrInfo::SpecLoadKind::ControlDataSpec;
       return true;
     }
     return false;
@@ -931,28 +1080,36 @@ bool MachineRegionSchedulerImpl::checkStaticOperands(
   return HasLiveVirtDef;
 }
 
-bool MachineRegionSchedulerImpl::checkLoadAliasing(
+LoadAliasStatus MachineRegionSchedulerImpl::analyzeLoadAliasing(
     const MachineInstr &LoadMI, const PathSummary &Path,
     bool SawMemBarrierInHome,
     ArrayRef<const MachineInstr *> HomeStoresBefore) const {
   // Dereferenceable invariant loads (e.g., GOT / constant pool) cannot alias
   // stores or calls.
   if (LoadMI.isDereferenceableInvariantLoad())
-    return true;
+    return LoadAliasStatus::NoAlias;
 
   if (Path.HasMemBarrierBetween || SawMemBarrierInHome)
-    return false;
+    return LoadAliasStatus::Blocked;
 
   BatchAAResults *AA = BAA ? &*BAA : nullptr;
-  for (const MachineInstr *StoreMI : Path.InterveningStores) {
-    if (LoadMI.mayAlias(AA, *StoreMI, /*UseTBAA=*/true))
-      return false;
-  }
-  for (const MachineInstr *StoreMI : HomeStoresBefore) {
-    if (LoadMI.mayAlias(AA, *StoreMI, /*UseTBAA=*/true))
-      return false;
-  }
-  return true;
+  bool SawMayAlias = false;
+  auto checkStores = [&](ArrayRef<const MachineInstr *> Stores) -> bool {
+    for (const MachineInstr *StoreMI : Stores) {
+      if (!LoadMI.mayAlias(AA, *StoreMI, /*UseTBAA=*/true))
+        continue;
+      SawMayAlias = true;
+      if (!RegionSchedEnableDataSpec || MaxActiveALAT == 0 ||
+          !TII.canAdvanceLoadAcrossStore(LoadMI, *StoreMI, RawAA))
+        return false;
+    }
+    return true;
+  };
+
+  if (!checkStores(Path.InterveningStores) || !checkStores(HomeStoresBefore))
+    return LoadAliasStatus::Blocked;
+
+  return SawMayAlias ? LoadAliasStatus::Advanceable : LoadAliasStatus::NoAlias;
 }
 
 bool MachineRegionSchedulerImpl::checkDataReadiness(
@@ -991,9 +1148,16 @@ bool MachineRegionSchedulerImpl::scoreCandidate(
   const MachineInstr &MI = *Cand.MI;
   const bool IsControlSpec =
       Cand.SpecKind == TargetInstrInfo::SpecLoadKind::ControlSpec;
+  const bool IsDataSpec = isDataSpecKind(Cand.SpecKind);
   if (IsControlSpec &&
       Dst.ControlSpecCount >= RegionSchedMaxControlSpecPerBlock)
     return false;
+  if (IsDataSpec) {
+    if (Dst.DataSpecCount >= RegionSchedMaxDataSpecPerBlock)
+      return false;
+    if (!canAllocateCrossBlockALAT(*Dst.MBB, Path, *Cand.HomeBB))
+      return false;
+  }
 
   // Compute net register-pressure delta per pressure set.
   SmallDenseMap<int, int, 4> DeltaByPSet;
@@ -1051,7 +1215,8 @@ bool MachineRegionSchedulerImpl::scoreCandidate(
   // Compute start/end cycle inside DstBB if hoisted. Avoid extending DstBB's
   // critical path beyond its existing cycles for low/medium-probability ALU
   // chains (which would slow down the untaken / early-exit path).
-  unsigned Lat = std::max(1u, SchedModel.computeInstrLatency(&MI));
+  unsigned Lat =
+      std::max(1u, getModelInstrLatency(SchedModel, MF.getSubtarget(), MI));
   unsigned StartCycle = 0;
   for (Register VReg : UniqueUses) {
     if (auto CIt = Dst.LocalReadyCycle.find(VReg);
@@ -1060,10 +1225,16 @@ bool MachineRegionSchedulerImpl::scoreCandidate(
     }
   }
   unsigned EndCycle = StartCycle + Lat;
-  unsigned CycleExt = (EndCycle > Dst.CritDepth) ? (EndCycle - Dst.CritDepth) : 0;
+  // A hoisted load's consumers live in B_home (not B_dst), so the load only
+  // occupies an issue cycle in B_dst at StartCycle and does not extend B_dst's
+  // own exit critical path by its full memory latency (e.g., 6-cycle FP load).
+  unsigned DstIssueEnd = Cand.IsLoad ? (StartCycle + 1) : EndCycle;
+  unsigned CycleExt =
+      (DstIssueEnd > Dst.CritDepth) ? (DstIssueEnd - Dst.CritDepth) : 0;
   const double MinCycleExtProb =
       static_cast<double>(RegionSchedCycleExtProbPct) / 100.0;
-  if (CycleExt > 0 && (!Cand.IsLoad || IsControlSpec) &&
+  if (CycleExt > 0 &&
+      (!Cand.IsLoad || Cand.SpecKind != TargetInstrInfo::SpecLoadKind::None) &&
       Cand.Prob < MinCycleExtProb)
     return false;
 
@@ -1117,7 +1288,12 @@ bool MachineRegionSchedulerImpl::scoreCandidate(
   double SlotBonus = (Dst.FreeSlots > 0) ? 2.0 : 0.5;
   double ChainPenalty =
       0.25 * static_cast<double>(ChainDepth - 1) + 1.5 * static_cast<double>(CycleExt);
-  double SpecCost = IsControlSpec ? 1.5 : 0.0;
+  double SpecCost = 0.0;
+  if (Cand.SpecKind == TargetInstrInfo::SpecLoadKind::DataSpec)
+    SpecCost = 1.0;
+  else if (Cand.SpecKind == TargetInstrInfo::SpecLoadKind::ControlSpec ||
+           Cand.SpecKind == TargetInstrInfo::SpecLoadKind::ControlDataSpec)
+    SpecCost = 1.5;
   double Priority =
       CritHeight * Cand.Prob + SlotBonus - RegPenalty - ChainPenalty - SpecCost;
 
@@ -1191,12 +1367,16 @@ void MachineRegionSchedulerImpl::hoistInstruction(
         Dst.LocalReadyCycle[MO.getReg()] = Scored.EndCycle;
       }
     }
-  } else {
+  } else if (Cand.SpecKind == TargetInstrInfo::SpecLoadKind::ControlSpec) {
     ++Dst.ControlSpecCount;
+  } else {
+    ++Dst.DataSpecCount;
+    recordCrossBlockALAT(*DstBB, Path, *HomeBB);
   }
   ++Dst.NumOps;
   ++Dst.HoistedCount;
-  Dst.CritDepth = std::max(Dst.CritDepth, Scored.EndCycle);
+  unsigned DstIssueEnd = Cand.IsLoad ? (Scored.StartCycle + 1) : Scored.EndCycle;
+  Dst.CritDepth = std::max(Dst.CritDepth, DstIssueEnd);
   unsigned MinCycles = std::max(
       {1u, Dst.CritDepth, (Dst.NumOps + IssueWidth - 1) / IssueWidth});
   unsigned Capacity = MinCycles * IssueWidth;
@@ -1211,8 +1391,12 @@ void MachineRegionSchedulerImpl::hoistInstruction(
   }
 
   ++NumInstsHoisted;
-  if (IsSpecLoad)
+  if (Cand.SpecKind == TargetInstrInfo::SpecLoadKind::ControlSpec)
     ++NumControlSpecLoadsHoisted;
+  else if (Cand.SpecKind == TargetInstrInfo::SpecLoadKind::DataSpec)
+    ++NumDataSpecLoadsHoisted;
+  else if (Cand.SpecKind == TargetInstrInfo::SpecLoadKind::ControlDataSpec)
+    ++NumControlDataSpecLoadsHoisted;
   else if (Cand.IsLoad)
     ++NumSafeLoadsHoisted;
   else
@@ -1292,17 +1476,20 @@ bool MachineRegionSchedulerImpl::scheduleDstBlock(const AcyclicRegion &Reg,
 
       // Never hoist across a call in B_home (avoids call-crossing register
       // pressure bloat) or out of an open call-frame setup bracket.
-      TargetInstrInfo::SpecLoadKind SpecKind =
-          TargetInstrInfo::SpecLoadKind::None;
-      if (!SawCallInHome && CallFrameDepth == 0 &&
-          classifyHoistableInst(MI, *HomeBB, Probs[HomeIdx], SpecKind) &&
-          !(SpecKind == TargetInstrInfo::SpecLoadKind::ControlSpec &&
-            DstBB->succ_size() <= 1 && StoredPath.BetweenBlocks.empty()) &&
-          checkStaticOperands(MI, Dst, StoredPath, *HomeBB,
-                              SawPhysBarrierInHome)) {
-        bool IsLoad = MI.mayLoad();
-        if (!IsLoad || checkLoadAliasing(MI, StoredPath, SawMemBarrierInHome,
-                                         HomeStoresBefore)) {
+      if (!SawCallInHome && CallFrameDepth == 0) {
+        const bool IsLoad = MI.mayLoad();
+        const bool IsUncondReach =
+            DstBB->succ_size() <= 1 && StoredPath.BetweenBlocks.empty();
+        LoadAliasStatus AliasStatus =
+            IsLoad ? analyzeLoadAliasing(MI, StoredPath, SawMemBarrierInHome,
+                                         HomeStoresBefore)
+                   : LoadAliasStatus::NoAlias;
+        TargetInstrInfo::SpecLoadKind SpecKind =
+            TargetInstrInfo::SpecLoadKind::None;
+        if (classifyHoistableInst(MI, *HomeBB, Probs[HomeIdx], IsUncondReach,
+                                  AliasStatus, SpecKind) &&
+            checkStaticOperands(MI, Dst, StoredPath, *HomeBB,
+                                SawPhysBarrierInHome)) {
           EligibleInst E;
           E.MI = &MI;
           E.HomeBB = HomeBB;
@@ -1366,6 +1553,524 @@ bool MachineRegionSchedulerImpl::scheduleDstBlock(const AcyclicRegion &Reg,
   return Changed;
 }
 
+bool MachineRegionSchedulerImpl::scheduleIntraBlockDataSpec(
+    MachineBasicBlock &MBB) {
+  if (!RegionSchedEnableDataSpec || MaxActiveALAT == 0 ||
+      MF.getFunction().hasOptSize() || MF.getFunction().hasMinSize())
+    return false;
+  if (MBB.isEHPad() || MBB.isInlineAsmBrIndirectTarget() ||
+      !MDT.isReachableFromEntry(&MBB))
+    return false;
+  if (BlockActiveALAT[MBB.getNumber()] >= MaxActiveALAT)
+    return false;
+
+  const unsigned SetupOpc = TII.getCallFrameSetupOpcode();
+  const unsigned DestroyOpc = TII.getCallFrameDestroyOpcode();
+  BatchAAResults *AA = BAA ? &*BAA : nullptr;
+
+  SmallVector<MachineInstr *, 64> Insts;
+  SmallVector<int, 64> FrameDepth;
+  SmallVector<unsigned, 64> Epoch;
+  SmallVector<unsigned, 64> EpochStartIdx;
+  SmallVector<unsigned, 64> EpochBaseCycle;
+  SmallVector<unsigned, 64> EstCycle;
+  DenseMap<Register, unsigned> DefPos;
+  DenseMap<Register, unsigned> VRegReadyCycle;
+
+  unsigned FirstNonPHIIdx = 0;
+  bool SawNonPHI = false;
+  int CurFrameDepth = 0;
+  unsigned CurEpoch = 0;
+  unsigned CurEpochStart = 0;
+  unsigned CurEpochBaseCycle = 0;
+  SmallVector<unsigned, 16> StoresInEpoch;
+
+  for (MachineInstr &MI : MBB) {
+    unsigned Idx = Insts.size();
+    Insts.push_back(&MI);
+
+    unsigned Opc = MI.getOpcode();
+    if (Opc == SetupOpc)
+      ++CurFrameDepth;
+    FrameDepth.push_back(CurFrameDepth);
+    if (Opc == DestroyOpc) {
+      if (CurFrameDepth > 0) {
+        --CurFrameDepth;
+      } else {
+        // An unbalanced cross-BB call-frame destroy implies all earlier
+        // instructions in this block lie inside an open call frame.
+        for (unsigned K = 0; K <= Idx; ++K)
+          FrameDepth[K] = std::max(FrameDepth[K], 1);
+      }
+    }
+
+    if (!SawNonPHI && !MI.isPHI() && !MI.isLabel() && !MI.isDebugInstr()) {
+      FirstNonPHIIdx = Idx;
+      SawNonPHI = true;
+    }
+
+    const bool IsBarrier =
+        MI.isCall() || MI.isLifetimeMarker() || MI.isTerminator() ||
+        isMemBarrierInst(MI) || isPhysRegBarrierInst(MI, TII) ||
+        TII.isSchedulingBoundary(MI, &MBB, MF);
+
+    unsigned StartCyc = CurEpochBaseCycle;
+    if (isCountableOp(MI)) {
+      for (const MachineOperand &MO : MI.all_uses()) {
+        if (!MO.isReg() || !MO.getReg().isVirtual() || MO.isUndef())
+          continue;
+        if (auto It = VRegReadyCycle.find(MO.getReg());
+            It != VRegReadyCycle.end())
+          StartCyc = std::max(StartCyc, It->second);
+      }
+      if (MI.mayLoad()) {
+        for (unsigned SIdx : StoresInEpoch) {
+          if (MI.mayAlias(AA, *Insts[SIdx], /*UseTBAA=*/true))
+            StartCyc = std::max(StartCyc, EstCycle[SIdx]);
+        }
+      }
+      unsigned Lat =
+          std::max(1u, getModelInstrLatency(SchedModel, MF.getSubtarget(), MI));
+      for (const MachineOperand &MO : MI.all_defs()) {
+        if (MO.isReg() && MO.getReg().isVirtual()) {
+          DefPos[MO.getReg()] = Idx;
+          VRegReadyCycle[MO.getReg()] = StartCyc + Lat;
+        }
+      }
+    } else {
+      for (const MachineOperand &MO : MI.all_defs()) {
+        if (MO.isReg() && MO.getReg().isVirtual()) {
+          DefPos[MO.getReg()] = Idx;
+          VRegReadyCycle[MO.getReg()] = StartCyc;
+        }
+      }
+    }
+
+    EstCycle.push_back(StartCyc);
+    Epoch.push_back(CurEpoch);
+    EpochStartIdx.push_back(CurEpochStart);
+    EpochBaseCycle.push_back(CurEpochBaseCycle);
+
+    if (IsBarrier) {
+      ++CurEpoch;
+      CurEpochStart = Idx + 1;
+      CurEpochBaseCycle = StartCyc + 1;
+      StoresInEpoch.clear();
+    } else if (MI.mayStore()) {
+      StoresInEpoch.push_back(Idx);
+    }
+  }
+
+  if (!SawNonPHI || Insts.size() < 2)
+    return false;
+
+  const unsigned N = Insts.size();
+  const unsigned BaseALAT = BlockActiveALAT[MBB.getNumber()];
+  const double CapFrac =
+      static_cast<double>(RegionSchedPressureCapPct) / 100.0;
+  SmallVector<std::pair<unsigned, unsigned>, 8> ActiveIntervals;
+
+  auto maxOverlapInRange = [&](unsigned Lo, unsigned Hi) -> unsigned {
+    unsigned MaxOv = 0;
+    auto countAt = [&](unsigned Pt) -> unsigned {
+      unsigned Cnt = 0;
+      for (auto [A, B] : ActiveIntervals)
+        if (A <= Pt && Pt <= B)
+          ++Cnt;
+      return Cnt;
+    };
+    MaxOv = std::max(MaxOv, countAt(Lo));
+    for (auto [A, B] : ActiveIntervals) {
+      if (A >= Lo && A <= Hi)
+        MaxOv = std::max(MaxOv, countAt(A));
+    }
+    return MaxOv;
+  };
+
+  bool Changed = false;
+  unsigned IntraHoisted = 0;
+  SmallVector<bool, 64> MovedEarlier(N, false);
+
+  auto checkPureInstOperands =
+      [&](const MachineInstr &MI, bool RequireLiveVirtDef,
+          SmallVectorImpl<MCRegister> &ReservedPhysUses,
+          SmallVectorImpl<Register> &VirtUses) -> bool {
+    bool HasLiveVirtDef = false;
+    for (const MachineOperand &MO : MI.operands()) {
+      if (MO.isRegMask())
+        return false;
+      if (MO.isFI()) {
+        Register FrameReg = TRI.getFrameRegister(MF);
+        if (!FrameReg.isPhysical())
+          return false;
+        ReservedPhysUses.push_back(FrameReg.asMCReg());
+        continue;
+      }
+      if (!MO.isReg() || !MO.getReg().isValid())
+        continue;
+      Register Reg = MO.getReg();
+      if (MO.isDef()) {
+        if (Reg.isPhysical()) {
+          if (!MO.isDead() || MO.isEarlyClobber() ||
+              !TRI.isConstantPhysReg(Reg.asMCReg()))
+            return false;
+        } else {
+          if (!TII.isSafeToMoveRegClassDefs(MRI.getRegClass(Reg)))
+            return false;
+          if (!MO.isDead() && !MRI.use_nodbg_empty(Reg))
+            HasLiveVirtDef = true;
+        }
+        continue;
+      }
+      if (MO.isUndef())
+        continue;
+      if (Reg.isPhysical()) {
+        MCRegister PhysReg = Reg.asMCReg();
+        if (TRI.isConstantPhysReg(PhysReg))
+          continue;
+        if (!MRI.isReserved(PhysReg))
+          return false;
+        ReservedPhysUses.push_back(PhysReg);
+      } else {
+        if (!MRI.getUniqueVRegDef(Reg))
+          return false;
+        VirtUses.push_back(Reg);
+      }
+    }
+    return !RequireLiveVirtDef || HasLiveVirtDef;
+  };
+
+  auto isHoistableIntraAddrOp = [&](unsigned Idx, unsigned EpochStart,
+                                    unsigned LoadIdx) -> bool {
+    if (Idx < FirstNonPHIIdx || Idx < EpochStart || Idx >= LoadIdx ||
+        MovedEarlier[Idx] || FrameDepth[Idx] != 0)
+      return false;
+    const MachineInstr &AMI = *Insts[Idx];
+    if (AMI.isPHI() || AMI.isDebugInstr() || AMI.isMetaInstruction() ||
+        AMI.isPosition() || AMI.isLabel() || AMI.isTerminator() ||
+        AMI.isBranch() || AMI.isReturn() || AMI.isCall() || AMI.isInlineAsm() ||
+        AMI.isConvergent() || AMI.hasUnmodeledSideEffects() ||
+        AMI.isBundled() || AMI.mayLoad() || AMI.mayStore() ||
+        AMI.hasOrderedMemoryRef() || AMI.isCopy() || AMI.isTransient() ||
+        AMI.mayRaiseFPException())
+      return false;
+    unsigned AOpc = AMI.getOpcode();
+    if (AOpc == SetupOpc || AOpc == DestroyOpc)
+      return false;
+    return TII.isSafeToMove(AMI, &MBB, MF) &&
+           !TII.isSchedulingBoundary(AMI, &MBB, MF) &&
+           TII.isSafeToSpeculateALU(AMI);
+  };
+
+  for (unsigned I = FirstNonPHIIdx;
+       I < N && IntraHoisted < RegionSchedMaxIntraDataSpecPerBlock; ++I) {
+    if (MovedEarlier[I])
+      continue;
+    MachineInstr &LoadMI = *Insts[I];
+    if (FrameDepth[I] != 0)
+      continue;
+    if (!LoadMI.mayLoad() || LoadMI.mayStore() || LoadMI.isPHI() ||
+        LoadMI.isDebugInstr() || LoadMI.isMetaInstruction() ||
+        LoadMI.isPosition() || LoadMI.isLabel() || LoadMI.isTerminator() ||
+        LoadMI.isBranch() || LoadMI.isReturn() || LoadMI.isCall() ||
+        LoadMI.isInlineAsm() || LoadMI.isConvergent() ||
+        LoadMI.hasUnmodeledSideEffects() || LoadMI.isBundled() ||
+        LoadMI.hasOrderedMemoryRef() || LoadMI.isCopy() || LoadMI.isTransient())
+      continue;
+    if (!TII.isSafeToMove(LoadMI, &MBB, MF) ||
+        TII.isSchedulingBoundary(LoadMI, &MBB, MF))
+      continue;
+    if (!TII.canSpeculateLoad(LoadMI, TargetInstrInfo::SpecLoadKind::DataSpec))
+      continue;
+
+    const unsigned BaseMinIdx = std::max(FirstNonPHIIdx, EpochStartIdx[I]);
+    SmallVector<MCRegister, 4> ReservedPhysUses;
+    SmallVector<Register, 4> LoadVirtUses;
+    if (!checkPureInstOperands(LoadMI, /*RequireLiveVirtDef=*/true,
+                               ReservedPhysUses, LoadVirtUses))
+      continue;
+
+    // For high-latency loads (e.g. 6-cycle FP loads), optionally collect up to
+    // 2 pure address-computation ops (e.g. adds / shladd) in the same epoch
+    // that sit after a may-alias store and block hoisting LoadMI above it.
+    const unsigned LoadLat = std::max(
+        1u, getModelInstrLatency(SchedModel, MF.getSubtarget(), LoadMI));
+    SmallVector<unsigned, 2> AddrIndices;
+    SmallVector<Register, 8> PendingUses(LoadVirtUses.begin(),
+                                         LoadVirtUses.end());
+
+    auto computeMinIdxFromUses = [&](unsigned &OutLatestDefIdx) -> unsigned {
+      unsigned MinIdx = BaseMinIdx;
+      OutLatestDefIdx = N;
+      for (Register Reg : PendingUses) {
+        auto It = DefPos.find(Reg);
+        if (It == DefPos.end())
+          continue;
+        unsigned Pos = It->second;
+        if (llvm::is_contained(AddrIndices, Pos))
+          continue;
+        if (Pos + 1 > MinIdx) {
+          MinIdx = Pos + 1;
+          OutLatestDefIdx = Pos;
+        }
+      }
+      return MinIdx;
+    };
+
+    auto hasStoreBefore = [&](unsigned LimitIdx) -> bool {
+      for (unsigned J = LimitIdx; J > BaseMinIdx; --J) {
+        const MachineInstr &PrevMI = *Insts[J - 1];
+        if (PrevMI.mayStore() &&
+            LoadMI.mayAlias(AA, PrevMI, /*UseTBAA=*/true) &&
+            TII.canAdvanceLoadAcrossStore(LoadMI, PrevMI, RawAA))
+          return true;
+      }
+      return false;
+    };
+
+    unsigned LatestDefIdx = N;
+    unsigned MinLegalIdx = computeMinIdxFromUses(LatestDefIdx);
+    while (LoadLat >= 4 && AddrIndices.size() < 2 && LatestDefIdx < I &&
+           hasStoreBefore(LatestDefIdx) &&
+           isHoistableIntraAddrOp(LatestDefIdx, EpochStartIdx[I], I)) {
+      SmallVector<MCRegister, 2> ExtraPhys;
+      SmallVector<Register, 4> ExtraVirt;
+      if (!checkPureInstOperands(*Insts[LatestDefIdx],
+                                 /*RequireLiveVirtDef=*/false, ExtraPhys,
+                                 ExtraVirt))
+        break;
+      AddrIndices.push_back(LatestDefIdx);
+      ReservedPhysUses.append(ExtraPhys.begin(), ExtraPhys.end());
+      PendingUses.append(ExtraVirt.begin(), ExtraVirt.end());
+      MinLegalIdx = computeMinIdxFromUses(LatestDefIdx);
+    }
+
+    if (MinLegalIdx >= I)
+      continue;
+
+    std::sort(AddrIndices.begin(), AddrIndices.end());
+
+    // Compute earliest cycle at which LoadMI can issue once AddrIndices +
+    // LoadMI are hoisted (bounded below by the current epoch's base cycle).
+    const unsigned EpochFloor = EpochBaseCycle[I];
+    DenseMap<Register, unsigned> TempReady;
+    for (unsigned AIdx : AddrIndices) {
+      const MachineInstr &AMI = *Insts[AIdx];
+      unsigned StartC = EpochFloor;
+      for (const MachineOperand &MO : AMI.all_uses()) {
+        if (!MO.isReg() || !MO.getReg().isVirtual() || MO.isUndef())
+          continue;
+        Register U = MO.getReg();
+        if (auto TIt = TempReady.find(U); TIt != TempReady.end())
+          StartC = std::max(StartC, TIt->second);
+        else if (auto VIt = VRegReadyCycle.find(U); VIt != VRegReadyCycle.end())
+          StartC = std::max(StartC, VIt->second);
+      }
+      unsigned ALat = std::max(
+          1u, getModelInstrLatency(SchedModel, MF.getSubtarget(), AMI));
+      for (const MachineOperand &MO : AMI.all_defs()) {
+        if (MO.isReg() && MO.getReg().isVirtual())
+          TempReady[MO.getReg()] = StartC + ALat;
+      }
+    }
+
+    unsigned HoistReadyCycle = EpochFloor;
+    for (Register U : LoadVirtUses) {
+      if (auto TIt = TempReady.find(U); TIt != TempReady.end())
+        HoistReadyCycle = std::max(HoistReadyCycle, TIt->second);
+      else if (auto VIt = VRegReadyCycle.find(U); VIt != VRegReadyCycle.end())
+        HoistReadyCycle = std::max(HoistReadyCycle, VIt->second);
+    }
+
+    // Walk backward from I-1 down to MinLegalIdx collecting advanceable
+    // may-alias stores; stop at the first un-advanceable aliasing store or
+    // modification of any reserved physreg used by LoadMI or AddrIndices.
+    unsigned FirstAliasStoreIdx = N;
+    unsigned LastAliasStoreIdx = N;
+    unsigned NumAliasStores = 0;
+
+    for (unsigned J = I; J > MinLegalIdx; --J) {
+      unsigned Idx = J - 1;
+      const MachineInstr &PrevMI = *Insts[Idx];
+      bool ModifiesPhys = false;
+      for (MCRegister PhysReg : ReservedPhysUses) {
+        if (PrevMI.modifiesRegister(PhysReg, &TRI)) {
+          ModifiesPhys = true;
+          break;
+        }
+      }
+      if (ModifiesPhys) {
+        MinLegalIdx = Idx + 1;
+        break;
+      }
+      if (!PrevMI.mayStore())
+        continue;
+      if (!LoadMI.mayAlias(AA, PrevMI, /*UseTBAA=*/true))
+        continue;
+      if (!TII.canAdvanceLoadAcrossStore(LoadMI, PrevMI, RawAA)) {
+        MinLegalIdx = Idx + 1;
+        break;
+      }
+      if (LastAliasStoreIdx == N)
+        LastAliasStoreIdx = Idx;
+      FirstAliasStoreIdx = Idx;
+      ++NumAliasStores;
+    }
+
+    if (NumAliasStores == 0 || FirstAliasStoreIdx >= I)
+      continue;
+
+    // Any collected address op that already precedes FirstAliasStoreIdx does
+    // not need to move, and must remain strictly before HoistIdx (def-before-
+    // use).
+    for (unsigned AIdx : AddrIndices) {
+      if (AIdx < FirstAliasStoreIdx)
+        MinLegalIdx = std::max(MinLegalIdx, AIdx + 1);
+    }
+    llvm::erase_if(AddrIndices, [&](unsigned AIdx) {
+      return AIdx < FirstAliasStoreIdx;
+    });
+
+    // Place AddrIndices + LoadMI at the earliest legal unmoved slot outside
+    // any call-frame bracket strictly before FirstAliasStoreIdx.
+    unsigned HoistIdx = MinLegalIdx;
+    while (HoistIdx < FirstAliasStoreIdx &&
+           (MovedEarlier[HoistIdx] || FrameDepth[HoistIdx] != 0 ||
+            Insts[HoistIdx]->isPHI() || Insts[HoistIdx]->isLabel() ||
+            Insts[HoistIdx]->isDebugInstr() ||
+            Insts[HoistIdx]->getOpcode() == SetupOpc ||
+            Insts[HoistIdx]->getOpcode() == DestroyOpc))
+      ++HoistIdx;
+    if (HoistIdx > FirstAliasStoreIdx || MovedEarlier[HoistIdx] ||
+        FrameDepth[HoistIdx] != 0)
+      continue;
+
+    // Require genuine latency-hiding separation before the last may-alias store
+    // so adding inline ld.c.clr hides real pipeline/cache latency instead of
+    // stretching a single-cycle st->ld pair.
+    const unsigned LastStoreCycle = EstCycle[LastAliasStoreIdx];
+    const unsigned MinSep = (LoadLat >= 4)
+                                ? static_cast<unsigned>(RegionSchedIntraFPMinSep)
+                                : (NumAliasStores >= 2
+                                       ? 1u
+                                       : static_cast<unsigned>(
+                                             RegionSchedIntraIntMinSep));
+    if (LastStoreCycle < HoistReadyCycle + MinSep)
+      continue;
+
+    // Enforce active ALAT entry cap (cross-block + overlapping intra-block).
+    if (BaseALAT + maxOverlapInRange(HoistIdx, I) >= MaxActiveALAT)
+      continue;
+
+    // Enforce register-pressure soft cap on MBB (accounting for LoadMI + any
+    // hoisted address ops).
+    bool PressureOK = true;
+    SmallDenseMap<int, int, 4> IntraPSetDelta;
+    auto addDefPressure = [&](const MachineInstr &DefInst) {
+      for (const MachineOperand &MO : DefInst.all_defs()) {
+        if (!MO.isReg() || !MO.getReg().isVirtual() || MO.isDead())
+          continue;
+        const int *PSets =
+            TRI.getRegClassPressureSets(MRI.getRegClass(MO.getReg()));
+        for (const int *P = PSets; PSets && *P != -1; ++P)
+          IntraPSetDelta[*P] += 1;
+      }
+    };
+    addDefPressure(LoadMI);
+    for (unsigned AIdx : AddrIndices)
+      addDefPressure(*Insts[AIdx]);
+
+    for (auto &[PSet, Delta] : IntraPSetDelta) {
+      unsigned Limit = getEffectivePSetLimit(PSet);
+      unsigned SoftCap =
+          std::max(1u, static_cast<unsigned>(std::floor(Limit * CapFrac)));
+      if (static_cast<unsigned>(std::max(0, liveAt(MBB.getNumber(), PSet)) +
+                                Delta) > SoftCap) {
+        PressureOK = false;
+        break;
+      }
+    }
+    if (!PressureOK)
+      continue;
+
+    LLVM_DEBUG(dbgs() << "MachineRegionScheduler: intra-block data-spec "
+                      << "advancing in %bb." << MBB.getNumber()
+                      << " (sep=" << (LastStoreCycle - HoistReadyCycle)
+                      << ", lat=" << LoadLat
+                      << ", addrOps=" << AddrIndices.size() << "): " << LoadMI);
+
+    MachineBasicBlock::iterator InsertPt = Insts[HoistIdx]->getIterator();
+
+    // Splice any hoisted pure address-computation ops in ascending order.
+    for (unsigned AIdx : AddrIndices) {
+      MachineInstr *AMI = Insts[AIdx];
+      for (MachineOperand &MO : AMI->all_uses()) {
+        if (!MO.isReg() || !MO.getReg().isValid())
+          continue;
+        MO.setIsKill(false);
+        if (MO.getReg().isVirtual())
+          MRI.clearKillFlags(MO.getReg());
+      }
+      MBB.splice(InsertPt, &MBB, AMI);
+      AMI->setDebugLoc(DebugLoc());
+      MovedEarlier[AIdx] = true;
+      for (const MachineOperand &MO : AMI->all_defs()) {
+        if (MO.isReg() && MO.getReg().isVirtual()) {
+          DefPos[MO.getReg()] = HoistIdx;
+          if (auto TIt = TempReady.find(MO.getReg()); TIt != TempReady.end())
+            VRegReadyCycle[MO.getReg()] = TIt->second;
+        }
+      }
+    }
+
+    for (MachineOperand &MO : LoadMI.all_uses()) {
+      if (!MO.isReg() || !MO.getReg().isValid())
+        continue;
+      MO.setIsKill(false);
+      if (MO.getReg().isVirtual())
+        MRI.clearKillFlags(MO.getReg());
+    }
+
+    bool Converted = TII.convertToSpeculativeLoad(
+        LoadMI, TargetInstrInfo::SpecLoadKind::DataSpec);
+    assert(Converted &&
+           "canSpeculateLoad(DataSpec) succeeded but conversion failed");
+    (void)Converted;
+
+    MachineBasicBlock::iterator HomePos = std::next(LoadMI.getIterator());
+    MBB.splice(InsertPt, &MBB, &LoadMI);
+
+    TargetInstrInfo::SpeculativeCheckInfo CheckInfo =
+        TII.createSpeculativeCheck(MBB, HomePos, LoadMI,
+                                   TargetInstrInfo::SpecLoadKind::DataSpec, {});
+    assert(CheckInfo.CheckMI &&
+           "createSpeculativeCheck(DataSpec) must materialize check-load");
+    LoadMI.setDebugLoc(DebugLoc());
+
+    // Keep Insts[I] and DefPos/VRegReadyCycle synchronized with the materialized
+    // check-load at the original load position.
+    Insts[I] = CheckInfo.CheckMI;
+    for (const MachineOperand &MO : CheckInfo.CheckMI->all_defs()) {
+      if (MO.isReg() && MO.getReg().isVirtual()) {
+        DefPos[MO.getReg()] = I;
+        VRegReadyCycle[MO.getReg()] =
+            std::max(EstCycle[I], HoistReadyCycle + LoadLat);
+      }
+    }
+
+    ActiveIntervals.push_back({HoistIdx, I});
+    for (auto &[PSet, Delta] : IntraPSetDelta)
+      liveAt(MBB.getNumber(), PSet) += Delta;
+
+    ++IntraHoisted;
+    ++NumIntraDataSpecLoadsHoisted;
+    ++NumInstsHoisted;
+    Changed = true;
+  }
+
+  return Changed;
+}
+
 bool MachineRegionSchedulerImpl::scheduleRegion(const AcyclicRegion &Reg) {
   ++NumRegionsScheduled;
   bool Changed = false;
@@ -1383,30 +2088,40 @@ bool MachineRegionSchedulerImpl::run() {
     return false;
   if (!MF.getProperties().hasIsSSA())
     return false;
-  if (MF.size() <= 1)
+  if (MF.empty())
     return false;
 
   computeInitialPressure();
 
-  // Schedule natural loops bottom-up (innermost first), then top-level blocks.
-  SmallVector<MachineLoop *, 16> LoopsBottomUp;
-  for (MachineLoop *TopLoop : MLI)
-    collectLoopsBottomUp(TopLoop, LoopsBottomUp);
-
   bool Changed = false;
-  SmallVector<AcyclicRegion, 8> Regions;
+  if (MF.size() > 1) {
+    // Schedule natural loops bottom-up (innermost first), then top-level blocks.
+    SmallVector<MachineLoop *, 16> LoopsBottomUp;
+    for (MachineLoop *TopLoop : MLI)
+      collectLoopsBottomUp(TopLoop, LoopsBottomUp);
 
-  for (MachineLoop *L : LoopsBottomUp) {
+    SmallVector<AcyclicRegion, 8> Regions;
+
+    for (MachineLoop *L : LoopsBottomUp) {
+      Regions.clear();
+      buildScopeRegions(L, Regions);
+      for (const AcyclicRegion &Reg : Regions)
+        Changed |= scheduleRegion(Reg);
+    }
+
     Regions.clear();
-    buildScopeRegions(L, Regions);
+    buildScopeRegions(/*L=*/nullptr, Regions);
     for (const AcyclicRegion &Reg : Regions)
       Changed |= scheduleRegion(Reg);
   }
 
-  Regions.clear();
-  buildScopeRegions(/*L=*/nullptr, Regions);
-  for (const AcyclicRegion &Reg : Regions)
-    Changed |= scheduleRegion(Reg);
+  // Run intra-block data speculation (ld.a + inline ld.c.clr) across all
+  // reachable blocks, including single-BB compute loops.
+  if (RegionSchedEnableDataSpec && MaxActiveALAT > 0 &&
+      !MF.getFunction().hasOptSize() && !MF.getFunction().hasMinSize()) {
+    for (MachineBasicBlock &MBB : MF)
+      Changed |= scheduleIntraBlockDataSpec(MBB);
+  }
 
   return Changed;
 }
@@ -1481,7 +2196,7 @@ MachineRegionSchedulerPass::run(MachineFunction &MF,
   if (!EnableMachineRegionScheduler ||
       !MF.getSubtarget().getInstrInfo()->enableRegionScheduling() ||
       MF.getFunction().hasOptNone() || !MF.getProperties().hasIsSSA() ||
-      MF.size() <= 1)
+      MF.empty())
     return PreservedAnalyses::all();
 
   auto &MDT = MFAM.getResult<MachineDominatorTreeAnalysis>(MF);

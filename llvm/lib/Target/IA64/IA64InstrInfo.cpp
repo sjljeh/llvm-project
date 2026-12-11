@@ -15,7 +15,9 @@
 #include "IA64MachineFunctionInfo.h"
 #include "IA64Subtarget.h"
 #include "MCTargetDesc/IA64BaseInfo.h"
+#include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/Loads.h"
+#include "llvm/Analysis/MemoryLocation.h"
 #include "llvm/Analysis/SimplifyQuery.h"
 #include "llvm/CodeGen/MachineConstantPool.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
@@ -66,6 +68,18 @@ static bool isChkSPseudoOpc(unsigned Opc) {
          Opc == IA64::PSEUDO_CHK_S_I || Opc == IA64::PSEUDO_CHK_S_FR;
 }
 
+static bool isLdCPseudoOpc(unsigned Opc) {
+  return Opc == IA64::PSEUDO_LD_C_GR || Opc == IA64::PSEUDO_LD_C_FR;
+}
+
+static bool isNaTSpecCheckPseudo(const MachineInstr &MI) {
+  unsigned Opc = MI.getOpcode();
+  if (isChkSPseudoOpc(Opc))
+    return true;
+  return Opc == IA64::PSEUDO_LD_C_GR && MI.getNumOperands() >= 5 &&
+         MI.getOperand(4).isImm() && MI.getOperand(4).getImm() != 0;
+}
+
 static bool functionHasControlSpecGRLoad(const MachineFunction &MF) {
   if (const auto *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>();
       IA64MFI && IA64MFI->getHasControlSpecGRLoads())
@@ -81,8 +95,9 @@ static bool functionHasControlSpecGRLoad(const MachineFunction &MF) {
   return false;
 }
 
-/// Return true if virtual GR \p Reg feeds operand 1 ($val) of any
-/// PSEUDO_CHK_S_* directly or transitively through COPY/PHI/subreg chains.
+/// Return true if virtual GR \p Reg feeds operand 1 ($val) of any NaT-checking
+/// pseudo (PSEUDO_CHK_S_* or ld*.sa-backed PSEUDO_LD_C_GR) directly or
+/// transitively through COPY/PHI/subreg chains.
 static bool doesVRegFeedChkS(const MachineFunction &MF, Register Reg) {
   if (!Reg.isValid() || !Reg.isVirtual())
     return false;
@@ -98,7 +113,7 @@ static bool doesVRegFeedChkS(const MachineFunction &MF, Register Reg) {
     for (const MachineInstr &UseMI : MRI.use_nodbg_instructions(Cur)) {
       if (!VisitedMIs.insert(&UseMI).second)
         continue;
-      if (isChkSPseudoOpc(UseMI.getOpcode()) && UseMI.getNumOperands() >= 2 &&
+      if (isNaTSpecCheckPseudo(UseMI) && UseMI.getNumOperands() >= 2 &&
           UseMI.getOperand(1).isReg() && UseMI.getOperand(1).getReg() == Cur)
         return true;
       if (UseMI.isCopy() || UseMI.isPHI() || UseMI.isRegSequence() ||
@@ -121,7 +136,8 @@ static bool doesVRegFeedChkS(const MachineFunction &MF, Register Reg) {
 }
 
 /// Return true if GR \p Reg may hold a NaT bit from a control-speculative load
-/// (ld*.s / ld*.sa) that has not yet been validated by PSEUDO_CHK_S_*.
+/// (ld*.s / ld*.sa) that has not yet been validated by PSEUDO_CHK_S_* or
+/// PSEUDO_LD_C_*. Pure data-speculative loads (ld*.a) never set NaT.
 static bool isPotentiallySpeculativeGR(const MachineFunction &MF,
                                        Register Reg) {
   if (!Reg.isValid())
@@ -145,7 +161,7 @@ static bool isPotentiallySpeculativeGR(const MachineFunction &MF,
       if (!VisitedMIs.insert(&DefMI).second)
         continue;
       unsigned Opc = DefMI.getOpcode();
-      if (isChkSPseudoOpc(Opc))
+      if (isChkSPseudoOpc(Opc) || isLdCPseudoOpc(Opc))
         continue; // Post-check value is guaranteed non-NaT.
       IA64::SpecKind SK = IA64::getSpecKind(DefMI.getDesc().TSFlags);
       if (SK == IA64::Spec_Control || SK == IA64::Spec_ControlData)
@@ -529,6 +545,21 @@ bool IA64InstrInfo::callClobbersGP(const MachineInstr &MI,
     return true;
   }
   return true;
+}
+
+unsigned IA64InstrInfo::getCheckClrBaseOpcode(unsigned CheckClrOpc) {
+  if (const IA64::SpecLoadEntry *E = IA64::lookupSpecLoadByCheckClr(CheckClrOpc))
+    return E->Base;
+  return 0;
+}
+
+unsigned IA64InstrInfo::getSpecLoadCheckClrOpcode(unsigned SpecLoadOpc) {
+  if (const IA64::SpecLoadEntry *E = IA64::lookupSpecLoadByDataSpec(SpecLoadOpc))
+    return E->CheckClr;
+  if (const IA64::SpecLoadEntry *E =
+          IA64::lookupSpecLoadByControlDataSpec(SpecLoadOpc))
+    return E->CheckClr;
+  return 0;
 }
 
 void IA64InstrInfo::storeRegToStackSlot(MachineBasicBlock &MBB,
@@ -968,7 +999,7 @@ bool IA64InstrInfo::isPredicated(const MachineInstr &MI) const {
         Opc == IA64::PSEUDO_CALL_LONG_PRED)
       return MI.getNumOperands() >= 2 && MI.getOperand(1).isReg() &&
              MI.getOperand(1).getReg() != IA64::P0;
-    if (!isChkSPseudoOpc(Opc))
+    if (!isChkSPseudoOpc(Opc) && !isLdCPseudoOpc(Opc))
       return false;
   }
   if (MI.isBundle() || MI.isInlineAsm() || MI.isMetaInstruction() ||
@@ -1064,7 +1095,7 @@ Register IA64InstrInfo::extractPredicate(const MachineInstr &MI,
       Register Reg = MI.getOperand(1).getReg();
       return (Reg.isValid() && Reg != IA64::P0) ? Reg : Register();
     }
-    if (!isChkSPseudoOpc(Opc))
+    if (!isChkSPseudoOpc(Opc) && !isLdCPseudoOpc(Opc))
       return Register();
   }
 
@@ -1206,7 +1237,8 @@ bool IA64InstrInfo::isParallelPredicateDef(const MachineInstr &MI) const {
 }
 
 bool IA64InstrInfo::isPredicateBarrier(const MachineInstr &MI) const {
-  if (IA64::getCheckKind(MI.getDesc().TSFlags) != IA64::Check_None)
+  if (IA64::getCheckKind(MI.getDesc().TSFlags) != IA64::Check_None ||
+      IA64::isCheckLoad(MI.getDesc().TSFlags))
     return false;
   if (MI.isInlineAsm() || MI.hasUnmodeledSideEffects())
     return true;
@@ -1239,9 +1271,9 @@ bool IA64InstrInfo::isPredicable(const MachineInstr &MI) const {
   if (Opc == IA64::PSEUDO_CALL_DIRECT || Opc == IA64::PSEUDO_CALL_LONG)
     return isCallPredicable(MI);
 
-  // Control-speculation check pseudos carry an explicit qualifying predicate
-  // (Intel SDM supports predicated `(qp) chk.s.m`/`chk.s.i`/`chk.s`).
-  if (isChkSPseudoOpc(Opc))
+  // Speculative check pseudos carry an explicit qualifying predicate
+  // (Intel SDM supports predicated `(qp) chk.s.*` and `(qp) ld*.c.clr`).
+  if (isChkSPseudoOpc(Opc) || isLdCPseudoOpc(Opc))
     return !isPredicated(MI);
 
   if (MI.isPseudo() || MI.isBranch())
@@ -1676,6 +1708,8 @@ unsigned IA64InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
     case IA64::PSEUDO_CHK_S_M:
     case IA64::PSEUDO_CHK_S_I:
     case IA64::PSEUDO_CHK_S_FR:
+    case IA64::PSEUDO_LD_C_GR:
+    case IA64::PSEUDO_LD_C_FR:
       return 16;
     case IA64::CATCHRET:
       return 32;
@@ -1920,7 +1954,7 @@ bool IA64InstrInfo::isSafeMemoryAddress(const MachineInstr &LoadMI,
 
 bool IA64InstrInfo::canSpeculateLoad(const MachineInstr &LoadMI,
                                      SpecLoadKind Kind) const {
-  if (Kind != SpecLoadKind::ControlSpec)
+  if (Kind == SpecLoadKind::None)
     return false;
   if (isPredicated(LoadMI))
     return false;
@@ -1929,7 +1963,8 @@ bool IA64InstrInfo::canSpeculateLoad(const MachineInstr &LoadMI,
     return false;
 
   for (const MachineMemOperand *MMO : LoadMI.memoperands()) {
-    if (!MMO || !MMO->isLoad() || MMO->isStore() || !MMO->isUnordered())
+    if (!MMO || !MMO->isLoad() || MMO->isStore() || !MMO->isUnordered() ||
+        MMO->isVolatile())
       return false;
   }
 
@@ -1941,7 +1976,15 @@ bool IA64InstrInfo::canSpeculateLoad(const MachineInstr &LoadMI,
 
   const IA64::SpecLoadEntry *Entry =
       IA64::lookupSpecLoadByBase(LoadMI.getOpcode());
-  if (!Entry || Entry->ControlSpec == 0)
+  if (!Entry)
+    return false;
+  if (Kind == SpecLoadKind::ControlSpec && Entry->ControlSpec == 0)
+    return false;
+  if (Kind == SpecLoadKind::DataSpec &&
+      (Entry->DataSpec == 0 || Entry->CheckClr == 0))
+    return false;
+  if (Kind == SpecLoadKind::ControlDataSpec &&
+      (Entry->ControlDataSpec == 0 || Entry->CheckClr == 0))
     return false;
 
   // Require standard single-def scalar load shape: (dst, base, qp=p0).
@@ -1957,11 +2000,11 @@ bool IA64InstrInfo::canSpeculateLoad(const MachineInstr &LoadMI,
     return false;
   if (const MachineBasicBlock *MBB = LoadMI.getParent()) {
     const MachineFunction *MF = MBB->getParent();
-    // Do not move potentially faulting reloads into cold `.text$zy`/`.text.cold`
-    // recovery stubs inside personality-bearing EH/SEH functions, where async
-    // exception tables (e.g. Windows SEH __try/__except or non-call exceptions)
-    // only cover the primary hot `.text` procedure range.
-    if (MF->getFunction().hasPersonalityFn())
+    // Respect the EH personality guard on deferred-fault speculative loads
+    // (ld*.s / ld*.sa) inside personality-bearing EH/SEH functions.
+    if ((Kind == SpecLoadKind::ControlSpec ||
+         Kind == SpecLoadKind::ControlDataSpec) &&
+        MF->getFunction().hasPersonalityFn())
       return false;
     const MachineRegisterInfo &MRI = MF->getRegInfo();
     const TargetRegisterClass *RC = MRI.getRegClass(DstOp.getReg());
@@ -1972,23 +2015,333 @@ bool IA64InstrInfo::canSpeculateLoad(const MachineInstr &LoadMI,
   return true;
 }
 
+namespace {
+
+struct DecomposedIA64Addr {
+  Register RootReg;
+  int FrameIndex = std::numeric_limits<int>::min();
+  int64_t ConstOffset = 0;
+  bool HasFI = false;
+  bool HasUnknownOffset = false;
+};
+
+DecomposedIA64Addr decomposeIA64Address(Register AddrReg,
+                                        const MachineRegisterInfo &MRI) {
+  DecomposedIA64Addr Res;
+  Res.RootReg = AddrReg;
+  Register Cur = AddrReg;
+
+  for (unsigned Depth = 0; Depth < 4 && Cur.isVirtual(); ++Depth) {
+    const MachineInstr *DefMI = MRI.getUniqueVRegDef(Cur);
+    if (!DefMI)
+      break;
+    unsigned Opc = DefMI->getOpcode();
+    if (DefMI->isCopy() && DefMI->getNumOperands() >= 2 &&
+        DefMI->getOperand(1).isReg()) {
+      Cur = DefMI->getOperand(1).getReg();
+      Res.RootReg = Cur;
+      continue;
+    }
+    if ((Opc == IA64::ADDS || Opc == IA64::ADDL) &&
+        DefMI->getNumOperands() >= 3 && DefMI->getOperand(1).isImm() &&
+        DefMI->getOperand(2).isReg()) {
+      Res.ConstOffset += DefMI->getOperand(1).getImm();
+      Cur = DefMI->getOperand(2).getReg();
+      Res.RootReg = Cur;
+      continue;
+    }
+    if (Opc == IA64::PSEUDO_FI_ADDR && DefMI->getNumOperands() >= 3 &&
+        DefMI->getOperand(1).isFI() && DefMI->getOperand(2).isImm()) {
+      Res.HasFI = true;
+      Res.FrameIndex = DefMI->getOperand(1).getIndex();
+      Res.ConstOffset += DefMI->getOperand(2).getImm();
+      Res.RootReg = Register();
+      break;
+    }
+    if ((Opc == IA64::SHLADD || Opc == IA64::SHLADDP4) &&
+        DefMI->getNumOperands() >= 4 && DefMI->getOperand(3).isReg()) {
+      // shladd r1 = r2, ct, r3: r3 is the base pointer, r2 << ct is the index.
+      Res.HasUnknownOffset = true;
+      Cur = DefMI->getOperand(3).getReg();
+      Res.RootReg = Cur;
+      continue;
+    }
+    break;
+  }
+  return Res;
+}
+
+bool rangesMayOverlap(int64_t OffA, uint64_t SizeA, int64_t OffB,
+                      uint64_t SizeB) {
+  if (SizeA == 0 || SizeB == 0)
+    return true;
+  if (OffA <= OffB)
+    return (static_cast<uint64_t>(OffB) - static_cast<uint64_t>(OffA)) < SizeA;
+  return (static_cast<uint64_t>(OffA) - static_cast<uint64_t>(OffB)) < SizeB;
+}
+
+bool extractStoreBaseAndFI(const MachineInstr &StoreMI, Register &OutBaseReg,
+                           int &OutFI, int64_t &OutFIOff) {
+  unsigned Opc = StoreMI.getOpcode();
+  if (Opc == IA64::PSEUDO_ST8_FI || Opc == IA64::PSEUDO_ST8_SPILL_FI ||
+      Opc == IA64::PSEUDO_STF_SPILL_FI || Opc == IA64::PSEUDO_STBR_FI ||
+      Opc == IA64::PSEUDO_STPR_FI) {
+    if (StoreMI.getNumOperands() >= 3 && StoreMI.getOperand(1).isFI() &&
+        StoreMI.getOperand(2).isImm()) {
+      OutFI = StoreMI.getOperand(1).getIndex();
+      OutFIOff = StoreMI.getOperand(2).getImm();
+      return true;
+    }
+    return false;
+  }
+
+  uint64_t TS = StoreMI.getDesc().TSFlags;
+  unsigned BaseOpIdx =
+      (IA64::getPostIncKind(TS) != IA64::PostInc_None) ? 1U : 0U;
+  if (StoreMI.getNumOperands() > BaseOpIdx &&
+      StoreMI.getOperand(BaseOpIdx).isReg() &&
+      !StoreMI.getOperand(BaseOpIdx).isDef()) {
+    OutBaseReg = StoreMI.getOperand(BaseOpIdx).getReg();
+    return OutBaseReg.isValid();
+  }
+  return false;
+}
+
+bool isDerivedFromAddWithReg(Register AddrReg, Register TargetRoot,
+                             const MachineRegisterInfo &MRI) {
+  if (!AddrReg.isVirtual() || !TargetRoot.isValid())
+    return false;
+  const MachineInstr *DefMI = MRI.getUniqueVRegDef(AddrReg);
+  if (!DefMI)
+    return false;
+  unsigned Opc = DefMI->getOpcode();
+  if (Opc == IA64::ADD && DefMI->getNumOperands() >= 3) {
+    return (DefMI->getOperand(1).isReg() &&
+            DefMI->getOperand(1).getReg() == TargetRoot) ||
+           (DefMI->getOperand(2).isReg() &&
+            DefMI->getOperand(2).getReg() == TargetRoot);
+  }
+  return false;
+}
+
+bool shareCommonAddOperand(Register RegA, Register RegB,
+                           const MachineRegisterInfo &MRI) {
+  if (!RegA.isVirtual() || !RegB.isVirtual())
+    return false;
+  const MachineInstr *DefA = MRI.getUniqueVRegDef(RegA);
+  const MachineInstr *DefB = MRI.getUniqueVRegDef(RegB);
+  if (!DefA || !DefB || DefA->getOpcode() != IA64::ADD ||
+      DefB->getOpcode() != IA64::ADD || DefA->getNumOperands() < 3 ||
+      DefB->getNumOperands() < 3)
+    return false;
+  Register A1 = DefA->getOperand(1).isReg() ? DefA->getOperand(1).getReg()
+                                            : Register();
+  Register A2 = DefA->getOperand(2).isReg() ? DefA->getOperand(2).getReg()
+                                            : Register();
+  Register B1 = DefB->getOperand(1).isReg() ? DefB->getOperand(1).getReg()
+                                            : Register();
+  Register B2 = DefB->getOperand(2).isReg() ? DefB->getOperand(2).getReg()
+                                            : Register();
+  return (A1.isValid() && (A1 == B1 || A1 == B2)) ||
+         (A2.isValid() && (A2 == B1 || A2 == B2));
+}
+
+} // end anonymous namespace
+
+bool IA64InstrInfo::canAdvanceLoadAcrossStore(const MachineInstr &LoadMI,
+                                              const MachineInstr &StoreMI,
+                                              AAResults *AA) const {
+  if (!canSpeculateLoad(LoadMI, SpecLoadKind::DataSpec))
+    return false;
+  if (!StoreMI.mayStore() || StoreMI.mayLoad() ||
+      StoreMI.hasOrderedMemoryRef() || StoreMI.hasUnmodeledSideEffects() ||
+      StoreMI.isCall() || StoreMI.isInlineAsm() || StoreMI.memoperands_empty())
+    return false;
+
+  for (const MachineMemOperand *SMMO : StoreMI.memoperands()) {
+    if (!SMMO || !SMMO->isStore() || !SMMO->isUnordered() || SMMO->isVolatile())
+      return false;
+  }
+
+  const MachineBasicBlock *MBB = LoadMI.getParent();
+  if (!MBB)
+    return false;
+  const MachineRegisterInfo &MRI = MBB->getParent()->getRegInfo();
+
+  Register LoadBaseReg = LoadMI.getOperand(1).getReg();
+  Register StoreBaseReg;
+  int StoreFI = std::numeric_limits<int>::min();
+  int64_t StoreFIOff = 0;
+  bool HasStoreBase =
+      extractStoreBaseAndFI(StoreMI, StoreBaseReg, StoreFI, StoreFIOff);
+  if (!HasStoreBase)
+    return false;
+
+  // Reject identical base pointer register immediately (100% ALAT miss!).
+  if (StoreBaseReg.isValid() && LoadBaseReg == StoreBaseReg)
+    return false;
+
+  uint64_t LoadSize = 0;
+  if (LoadMI.hasOneMemOperand()) {
+    LocationSize LS = (*LoadMI.memoperands_begin())->getSize();
+    if (LS.hasValue() && !LS.isScalable())
+      LoadSize = LS.getValue();
+  }
+  uint64_t StoreSize = 0;
+  if (StoreMI.hasOneMemOperand()) {
+    LocationSize SS = (*StoreMI.memoperands_begin())->getSize();
+    if (SS.hasValue() && !SS.isScalable())
+      StoreSize = SS.getValue();
+  }
+
+  DecomposedIA64Addr LoadAddr = decomposeIA64Address(LoadBaseReg, MRI);
+  DecomposedIA64Addr StoreAddr;
+  if (StoreBaseReg.isValid()) {
+    StoreAddr = decomposeIA64Address(StoreBaseReg, MRI);
+  } else {
+    StoreAddr.HasFI = true;
+    StoreAddr.FrameIndex = StoreFI;
+    StoreAddr.ConstOffset = StoreFIOff;
+  }
+
+  // Reject same stack slot or same base pointer register with unknown or
+  // overlapping offset (guaranteed ALAT invalidation / wasted cycles).
+  if (LoadAddr.HasFI && StoreAddr.HasFI &&
+      LoadAddr.FrameIndex == StoreAddr.FrameIndex) {
+    if (LoadAddr.HasUnknownOffset || StoreAddr.HasUnknownOffset ||
+        rangesMayOverlap(LoadAddr.ConstOffset, LoadSize, StoreAddr.ConstOffset,
+                         StoreSize))
+      return false;
+  }
+  if (LoadAddr.RootReg.isValid() && StoreAddr.RootReg.isValid()) {
+    if (LoadAddr.RootReg == StoreAddr.RootReg) {
+      if (LoadAddr.HasUnknownOffset || StoreAddr.HasUnknownOffset ||
+          rangesMayOverlap(LoadAddr.ConstOffset, LoadSize,
+                           StoreAddr.ConstOffset, StoreSize))
+        return false;
+    }
+    if (isDerivedFromAddWithReg(LoadAddr.RootReg, StoreAddr.RootReg, MRI) ||
+        isDerivedFromAddWithReg(StoreAddr.RootReg, LoadAddr.RootReg, MRI) ||
+        shareCommonAddOperand(LoadAddr.RootReg, StoreAddr.RootReg, MRI))
+      return false;
+  }
+
+  // MMO and AliasAnalysis MustAlias / PartialAlias / FixedStack guardrails.
+  const DataLayout &DL = MBB->getParent()->getDataLayout();
+  for (const MachineMemOperand *LMMO : LoadMI.memoperands()) {
+    LocationSize LSize = LMMO->getSize();
+    uint64_t LW =
+        (LSize.hasValue() && !LSize.isScalable()) ? LSize.getValue() : 0;
+    for (const MachineMemOperand *SMMO : StoreMI.memoperands()) {
+      LocationSize SSize = SMMO->getSize();
+      uint64_t SW =
+          (SSize.hasValue() && !SSize.isScalable()) ? SSize.getValue() : 0;
+
+      const PseudoSourceValue *LPSV = LMMO->getPseudoValue();
+      const PseudoSourceValue *SPSV = SMMO->getPseudoValue();
+      if (LPSV && SPSV) {
+        const auto *LFS = dyn_cast<FixedStackPseudoSourceValue>(LPSV);
+        const auto *SFS = dyn_cast<FixedStackPseudoSourceValue>(SPSV);
+        if (LFS && SFS && LFS->getFrameIndex() == SFS->getFrameIndex())
+          return false;
+        if (LPSV == SPSV &&
+            rangesMayOverlap(LMMO->getOffset(), LW, SMMO->getOffset(), SW))
+          return false;
+      }
+
+      const Value *LV = LMMO->getValue();
+      const Value *SV = SMMO->getValue();
+      if (!LV || !SV)
+        continue;
+      if (!LV->getType()->isPointerTy() || !SV->getType()->isPointerTy())
+        return false;
+      if (LV->getType()->getPointerAddressSpace() !=
+          SV->getType()->getPointerAddressSpace())
+        return false;
+
+      if (LV == SV) {
+        if (rangesMayOverlap(LMMO->getOffset(), LW, SMMO->getOffset(), SW))
+          return false;
+        continue;
+      }
+
+      if (AA) {
+        int64_t LOff = LMMO->getOffset();
+        int64_t SOff = SMMO->getOffset();
+        if (LOff == 0 && SOff == 0) {
+          AliasResult AR =
+              AA->alias(MemoryLocation(LV, LSize, LMMO->getAAInfo()),
+                        MemoryLocation(SV, SSize, SMMO->getAAInfo()));
+          if (AR == AliasResult::MustAlias || AR == AliasResult::PartialAlias)
+            return false;
+        } else {
+          unsigned PtrBits = DL.getIndexTypeSizeInBits(LV->getType());
+          APInt LAcc(PtrBits, 0, true), SAcc(PtrBits, 0, true);
+          const Value *LBase = LV->stripAndAccumulateConstantOffsets(
+              DL, LAcc, /*AllowNonInbounds=*/true);
+          const Value *SBase = SV->stripAndAccumulateConstantOffsets(
+              DL, SAcc, /*AllowNonInbounds=*/true);
+          bool BaseMustAlias = (LBase == SBase);
+          if (!BaseMustAlias) {
+            AliasResult BaseAR =
+                AA->alias(MemoryLocation(LBase, LocationSize::precise(1)),
+                          MemoryLocation(SBase, LocationSize::precise(1)));
+            BaseMustAlias = (BaseAR == AliasResult::MustAlias);
+          }
+          if (BaseMustAlias) {
+            bool LOver = false, SOver = false;
+            APInt LTot = LAcc.sextOrTrunc(64).sadd_ov(APInt(64, LOff, true), LOver);
+            APInt STot = SAcc.sextOrTrunc(64).sadd_ov(APInt(64, SOff, true), SOver);
+            if (LOver || SOver ||
+                rangesMayOverlap(LTot.getSExtValue(), LW, STot.getSExtValue(),
+                                 SW))
+              return false;
+          }
+        }
+      }
+    }
+  }
+
+  return true;
+}
+
 bool IA64InstrInfo::convertToSpeculativeLoad(MachineInstr &LoadMI,
                                              SpecLoadKind Kind) const {
-  if (Kind != SpecLoadKind::ControlSpec)
+  if (Kind == SpecLoadKind::None)
     return false;
   const IA64::SpecLoadEntry *Entry =
       IA64::lookupSpecLoadByBase(LoadMI.getOpcode());
-  if (!Entry || Entry->ControlSpec == 0)
+  if (!Entry)
     return false;
 
-  LoadMI.setDesc(get(Entry->ControlSpec));
-  if (MachineBasicBlock *MBB = LoadMI.getParent()) {
-    MachineFunction &MF = *MBB->getParent();
-    const MachineRegisterInfo &MRI = MF.getRegInfo();
-    Register DstReg = LoadMI.getOperand(0).getReg();
-    if (DstReg.isVirtual() &&
-        IA64::GRRegClass.hasSubClassEq(MRI.getRegClass(DstReg))) {
-      MF.getInfo<IA64MachineFunctionInfo>()->setHasControlSpecGRLoads(true);
+  unsigned NewOpc = 0;
+  switch (Kind) {
+  case SpecLoadKind::ControlSpec:
+    NewOpc = Entry->ControlSpec;
+    break;
+  case SpecLoadKind::DataSpec:
+    NewOpc = Entry->DataSpec;
+    break;
+  case SpecLoadKind::ControlDataSpec:
+    NewOpc = Entry->ControlDataSpec;
+    break;
+  case SpecLoadKind::None:
+    return false;
+  }
+  if (NewOpc == 0)
+    return false;
+
+  LoadMI.setDesc(get(NewOpc));
+  if ((Kind == SpecLoadKind::ControlSpec ||
+       Kind == SpecLoadKind::ControlDataSpec)) {
+    if (MachineBasicBlock *MBB = LoadMI.getParent()) {
+      MachineFunction &MF = *MBB->getParent();
+      const MachineRegisterInfo &MRI = MF.getRegInfo();
+      Register DstReg = LoadMI.getOperand(0).getReg();
+      if (DstReg.isVirtual() &&
+          IA64::GRRegClass.hasSubClassEq(MRI.getRegClass(DstReg))) {
+        MF.getInfo<IA64MachineFunctionInfo>()->setHasControlSpecGRLoads(true);
+      }
     }
   }
   return true;
@@ -1998,11 +2351,23 @@ TargetInstrInfo::SpeculativeCheckInfo IA64InstrInfo::createSpeculativeCheck(
     MachineBasicBlock &HomeBB, MachineBasicBlock::iterator HomePos,
     MachineInstr &SpecLoadMI, SpecLoadKind Kind,
     ArrayRef<Register> /*LiveSliceRegs*/) const {
-  if (Kind != SpecLoadKind::ControlSpec)
+  if (Kind == SpecLoadKind::None)
     return {};
 
-  const IA64::SpecLoadEntry *Entry =
-      IA64::lookupSpecLoadByControlSpec(SpecLoadMI.getOpcode());
+  const IA64::SpecLoadEntry *Entry = nullptr;
+  switch (Kind) {
+  case SpecLoadKind::ControlSpec:
+    Entry = IA64::lookupSpecLoadByControlSpec(SpecLoadMI.getOpcode());
+    break;
+  case SpecLoadKind::DataSpec:
+    Entry = IA64::lookupSpecLoadByDataSpec(SpecLoadMI.getOpcode());
+    break;
+  case SpecLoadKind::ControlDataSpec:
+    Entry = IA64::lookupSpecLoadByControlDataSpec(SpecLoadMI.getOpcode());
+    break;
+  case SpecLoadKind::None:
+    return {};
+  }
   if (!Entry || Entry->Base == 0)
     return {};
 
@@ -2014,8 +2379,6 @@ TargetInstrInfo::SpeculativeCheckInfo IA64InstrInfo::createSpeculativeCheck(
   MachineRegisterInfo &MRI = MF.getRegInfo();
   const TargetRegisterClass *RC = MRI.getRegClass(SpecVal);
   bool IsFR = IA64::FRRegClass.hasSubClassEq(RC);
-  unsigned CheckOpc = IsFR ? IA64::PSEUDO_CHK_S_FR : IA64::PSEUDO_CHK_S_GR;
-
   Register CheckedVal = MRI.createVirtualRegister(RC);
 
   // Rewrite all existing uses of SpecVal (including downstream PHIs and debug
@@ -2031,15 +2394,33 @@ TargetInstrInfo::SpeculativeCheckInfo IA64InstrInfo::createSpeculativeCheck(
     MRI.clearKillFlags(BaseReg);
 
   DebugLoc DL = SpecLoadMI.getDebugLoc();
+  if (Kind == SpecLoadKind::ControlSpec) {
+    unsigned CheckOpc = IsFR ? IA64::PSEUDO_CHK_S_FR : IA64::PSEUDO_CHK_S_GR;
+    MachineInstrBuilder MIB =
+        BuildMI(HomeBB, HomePos, DL, get(CheckOpc), CheckedVal)
+            .addReg(SpecVal)
+            .addReg(BaseReg)
+            .addImm(Entry->Base)
+            .addReg(IA64::P0);
+    MIB.cloneMemRefs(SpecLoadMI);
+    return {MIB.getInstr(), /*NeedsRecoveryBlock=*/true};
+  }
+
+  // DataSpec (ld*.a) and ControlDataSpec (ld*.sa): materialize inline
+  // two-address tied PSEUDO_LD_C_{GR,FR} -> hardware ld*.c.clr (zero cold stub!).
+  if (Entry->CheckClr == 0)
+    return {};
+  unsigned CheckPseudoOpc = IsFR ? IA64::PSEUDO_LD_C_FR : IA64::PSEUDO_LD_C_GR;
+  int64_t IsNaTSpec = (Kind == SpecLoadKind::ControlDataSpec) ? 1 : 0;
   MachineInstrBuilder MIB =
-      BuildMI(HomeBB, HomePos, DL, get(CheckOpc), CheckedVal)
+      BuildMI(HomeBB, HomePos, DL, get(CheckPseudoOpc), CheckedVal)
           .addReg(SpecVal)
           .addReg(BaseReg)
-          .addImm(Entry->Base)
+          .addImm(Entry->CheckClr)
+          .addImm(IsNaTSpec)
           .addReg(IA64::P0);
   MIB.cloneMemRefs(SpecLoadMI);
-
-  return {MIB.getInstr(), /*NeedsRecoveryBlock=*/true};
+  return {MIB.getInstr(), /*NeedsRecoveryBlock=*/false};
 }
 
 static bool isPureIA64IUnitALU(unsigned Opc) {

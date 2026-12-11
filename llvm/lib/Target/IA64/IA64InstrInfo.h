@@ -83,6 +83,8 @@ public:
   static bool
   callClobbersGP(const MachineInstr &MI, const IA64Subtarget &STI,
                  DenseMap<const Function *, bool> *CalleeCache = nullptr);
+  static unsigned getCheckClrBaseOpcode(unsigned CheckClrOpc);
+  static unsigned getSpecLoadCheckClrOpcode(unsigned SpecLoadOpc);
 
   bool isPredicated(const MachineInstr &MI) const override;
   bool isPredicable(const MachineInstr &MI) const override;
@@ -98,6 +100,10 @@ public:
                            const MachineFunction &MF) const override;
   bool canSpeculateLoad(const MachineInstr &LoadMI,
                         SpecLoadKind Kind) const override;
+  bool canAdvanceLoadAcrossStore(const MachineInstr &LoadMI,
+                                 const MachineInstr &StoreMI,
+                                 AAResults *AA) const override;
+  unsigned getMaxActiveDataSpecLoads() const override { return 8; }
   bool convertToSpeculativeLoad(MachineInstr &LoadMI,
                                 SpecLoadKind Kind) const override;
   SpeculativeCheckInfo

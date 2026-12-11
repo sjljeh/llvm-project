@@ -54,6 +54,11 @@ def lookupSpecLoadByControlDataSpec : SearchIndex {
   let Key = ["ControlDataSpec"];
 }
 
+def lookupSpecLoadByCheckClr : SearchIndex {
+  let Table = IA64SpecLoadMap;
+  let Key = ["CheckClr"];
+}
+
 multiclass IA64SpecLoadFamily<string pfx> {
   foreach sfx = ["", "_NT1", "_NTA",
                  "_REG", "_NT1_REG", "_NTA_REG",
