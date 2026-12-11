@@ -2127,6 +2127,27 @@ let isCompare = 1, Constraints = "$p_out = $p_in", SchedRW = [WriteCmpI] in {
       : IA64Pseudo<(outs PR_NO0:$p_out),
                    (ins PR_NO0:$p_in, GR:$r3, uimm6:$pos6, i64imm:$opc)>;
 }
+let isCompare = 1, Constraints = "$p1_out = $p1_in,$p2_out = $p2_in",
+    SchedRW = [WriteCmp] in {
+  def PSEUDO_CMP_PAR_OR_ANDCM_RR
+      : IA64Pseudo<(outs PR_NO0:$p1_out, PR_NO0:$p2_out),
+                   (ins PR_NO0:$p1_in, PR_NO0:$p2_in, GR:$r2, GR:$r3,
+                        i64imm:$opc)>;
+  def PSEUDO_CMP_PAR_OR_ANDCM_IMM
+      : IA64Pseudo<(outs PR_NO0:$p1_out, PR_NO0:$p2_out),
+                   (ins PR_NO0:$p1_in, PR_NO0:$p2_in, simm8:$imm8, GR:$r3,
+                        i64imm:$opc)>;
+  def PSEUDO_CMP_PAR_OR_ANDCM_Z
+      : IA64Pseudo<(outs PR_NO0:$p1_out, PR_NO0:$p2_out),
+                   (ins PR_NO0:$p1_in, PR_NO0:$p2_in, GR:$r3, i64imm:$opc)>;
+}
+let isCompare = 1, Constraints = "$p1_out = $p1_in,$p2_out = $p2_in",
+    SchedRW = [WriteCmpI] in {
+  def PSEUDO_TBIT_PAR_OR_ANDCM
+      : IA64Pseudo<(outs PR_NO0:$p1_out, PR_NO0:$p2_out),
+                   (ins PR_NO0:$p1_in, PR_NO0:$p2_in, GR:$r3, uimm6:$pos6,
+                        i64imm:$opc)>;
+}
 
 // Legacy whole-sequence integer division / remainder pseudos (kept for
 // fallback expansion; normal SelectionDAG selects SDIV/UDIV/SREM/UREM/
@@ -2222,23 +2243,29 @@ let isCall = 1, hasSideEffects = 1, Uses = [R12],
 // after IA64StopBitPass by IA64EmitRecoveryBlocksPass into real chk.s.{m,i} /
 // chk.s + out-of-line recovery blocks with zero-cycle same-group consumer
 // absorption.
-// Operands: ($chk_reg, $addr_reg, $orig_opc, $qp).
+// Operands: ($chk_reg, $addr_reg, $orig_opc, $postinc_imm, $qp).
 let hasSideEffects = 1, mayLoad = 1, IsPredicated = 1, SchedRW = [WriteSysMSt] in {
   def PSEUDO_CHK_S_INT : IA64Pseudo<(outs),
                                     (ins GR:$chk_reg, GR:$addr_reg,
-                                         i64imm:$orig_opc, qp_op:$qp)>;
+                                         i64imm:$orig_opc, i64imm:$postinc_imm,
+                                         qp_op:$qp)>;
   def PSEUDO_CHK_S_FP  : IA64Pseudo<(outs),
                                     (ins FR:$chk_reg, GR:$addr_reg,
-                                         i64imm:$orig_opc, qp_op:$qp)>;
+                                         i64imm:$orig_opc, i64imm:$postinc_imm,
+                                         qp_op:$qp)>;
 }
 
 // RSE stacked-local save/restore pseudos expanded by IA64RSEFrameFinalizer
 // once SaveGpReg / SavePfsReg / SaveRpReg / SaveSpReg / SaveUnatReg are assigned.
+// PSEUDO_GP_RESTORE has hasSideEffects = 0 so PostMachineScheduler freely
+// co-schedules post-call `mov r1 = rSaveGp` alongside independent post-call
+// instructions while strictly enforcing RAW dependencies on R1.
+let hasSideEffects = 0, Defs = [R1], SchedRW = [WriteALU] in
+def PSEUDO_GP_RESTORE   : IA64Pseudo<(outs), (ins)>;
+
 let hasSideEffects = 1 in {
   let Uses = [R1], SchedRW = [WriteALU] in
   def PSEUDO_GP_SAVE      : IA64Pseudo<(outs), (ins)>;
-  let Defs = [R1], SchedRW = [WriteALU] in
-  def PSEUDO_GP_RESTORE   : IA64Pseudo<(outs), (ins)>;
 
   let Uses = [AR64], SchedRW = [WriteNop] in
   def PSEUDO_PFS_SAVE     : IA64Pseudo<(outs), (ins)>;

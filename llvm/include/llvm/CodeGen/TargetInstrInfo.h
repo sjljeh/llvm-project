@@ -2490,6 +2490,7 @@ public:
     bool AllowRegScavenging = false;
     bool RequirePacketHeadroom = true;
     unsigned MinFallthroughProbPct = 65;
+    unsigned RequireHeadroomBelowProbPct = 0;
     unsigned MaxTraceLength = 4;
     unsigned MaxHoistsPerEdge = 4;
   };

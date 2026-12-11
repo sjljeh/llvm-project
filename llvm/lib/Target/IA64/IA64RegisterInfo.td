@@ -253,6 +253,15 @@ def OUTGR : RegisterClass<"IA64", [i64], 64, (sequence "OUT%u", 0, 7)> {
   let isAllocatable = 0;
 }
 
+// Volatile caller-saved scratch GR class for leaf/shrink-wrapped post-RA
+// critical-path anti-dependency breaking (never forces `alloc` or CSR spills).
+def GR_SCRATCH : RegisterClass<"IA64", [i64], 64,
+                               (add (sequence "R%u", 14, 31),
+                                    R8, R9, R10, R11,
+                                    R2, R3)> {
+  let isAllocatable = 0;
+}
+
 // Floating-Point Registers:
 // Prioritize scratch FRs (F6..F15, F32..F127) ahead of callee-saved FRs
 // (F2..F5, F16..F31); F0 (+0.0) and F1 (+1.0) are constant/reserved.
@@ -278,6 +287,12 @@ def PR_NO0 : RegisterClass<"IA64", [i1], 8,
                            (add (sequence "P%u", 6, 15),
                                 (sequence "P%u", 1, 5),
                                 (sequence "P%u", 16, 63))>;
+
+// Volatile caller-saved scratch PR class for leaf/shrink-wrapped post-RA
+// critical-path anti-dependency breaking.
+def PR_SCRATCH : RegisterClass<"IA64", [i1], 8, (sequence "P%u", 6, 15)> {
+  let isAllocatable = 0;
+}
 
 def PR_WHOLE : RegisterClass<"IA64", [i64], 64, (add PR_REG, PR_ROT)> {
   let isAllocatable = 0;

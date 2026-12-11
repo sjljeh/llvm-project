@@ -14,6 +14,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/CodeGen/SuperblockHoist.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/AliasAnalysis.h"
@@ -39,6 +41,7 @@
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/raw_ostream.h"
+#include <algorithm>
 
 using namespace llvm;
 
@@ -205,11 +208,20 @@ public:
       return false;
 
     const BranchProbability MinHotProb(Cfg.MinFallthroughProbPct, 100);
+    const BranchProbability RequireHeadroomBelowProb(
+        Cfg.RequireHeadroomBelowProbPct, 100);
+    const unsigned MaxIters = std::clamp(Cfg.MaxTraceLength, 1U, 4U);
+    DenseMap<const MachineBasicBlock *, unsigned> TotalHoistedToDst;
     bool Changed = false;
 
-    for (MachineBasicBlock &DstMBB : MF) {
-      if (DstMBB.empty() || DstMBB.succ_size() != 2)
-        continue;
+    for (unsigned Iter = 0; Iter < MaxIters; ++Iter) {
+      bool IterChanged = false;
+      for (MachineBasicBlock &DstMBB : llvm::reverse(MF)) {
+        if (DstMBB.empty() || DstMBB.succ_size() != 2)
+          continue;
+        unsigned &DstTotalHoisted = TotalHoistedToDst[&DstMBB];
+        if (DstTotalHoisted >= Cfg.MaxHoistsPerEdge)
+          continue;
 
       MachineBasicBlock *TBB = nullptr;
       MachineBasicBlock *FBB = nullptr;
@@ -271,7 +283,7 @@ public:
       LivePhysRegs SideExitLiveInNoPristines(*TRI);
       SideExitLiveInNoPristines.addLiveInsNoPristines(*SideExitMBB);
 
-      unsigned HoistedCount = 0;
+      unsigned HoistedCount = DstTotalHoisted;
       bool EdgeChanged = false;
       MachineBasicBlock::iterator SrcEnd = SrcMBB->getFirstTerminator();
 
@@ -396,8 +408,12 @@ public:
         unsigned BaseCyc = TII->estimateBlockResourceCycles(DstMBB);
         unsigned NewCyc = TII->estimateBlockResourceCycles(DstMBB, {&MI});
         bool HasHeadroom = (NewCyc <= BaseCyc);
+        bool NeedHeadroom =
+            Cfg.RequirePacketHeadroom ||
+            (Cfg.RequireHeadroomBelowProbPct > 0 &&
+             BestProb < RequireHeadroomBelowProb);
         bool CriticalLoad =
-            !Cfg.RequirePacketHeadroom &&
+            !NeedHeadroom &&
             isLatencyCriticalLoad(MI, It, SrcEnd, Defs, TRI);
         if (!HasHeadroom && !CriticalLoad)
           continue;
@@ -450,8 +466,13 @@ public:
         }
         recomputeLivenessFlags(*SrcMBB);
         recomputeLivenessFlags(DstMBB);
+        DstTotalHoisted = HoistedCount;
+        IterChanged = true;
         Changed = true;
       }
+      }
+      if (!IterChanged)
+        break;
     }
 
     return Changed;

@@ -54,6 +54,10 @@ STATISTIC(NumParCmpParallel,
           "Number of short-circuit diamonds lowered to parallel cmp.{and,or}");
 STATISTIC(NumParCmpUnc,
           "Number of short-circuit diamonds lowered to predicated cmp.unc");
+STATISTIC(NumIntraMBBPredFolded,
+          "Number of intra-MBB PSEUDO_PRED_{OR,AND} folded to parallel cmp");
+STATISTIC(NumIntraMBBOrAndcmFolded,
+          "Number of intra-MBB compare pairs folded to dual-output cmp.or.andcm");
 
 using namespace llvm;
 
@@ -197,6 +201,43 @@ bool isParallelAndTargetOpc(unsigned Opc) {
   default:
     return false;
   }
+}
+
+unsigned getOrAndcmTargetOpc(unsigned OrTargetOpc) {
+  switch (OrTargetOpc) {
+  case IA64::CMP_EQ_OR:      return IA64::CMP_EQ_OR_ANDCM;
+  case IA64::CMP_NE_OR:      return IA64::CMP_NE_OR_ANDCM;
+  case IA64::CMP_EQ_OR_IMM:  return IA64::CMP_EQ_OR_ANDCM_IMM;
+  case IA64::CMP_NE_OR_IMM:  return IA64::CMP_NE_OR_ANDCM_IMM;
+  case IA64::CMP_GT_OR_Z:    return IA64::CMP_GT_OR_ANDCM_Z;
+  case IA64::CMP_LE_OR_Z:    return IA64::CMP_LE_OR_ANDCM_Z;
+  case IA64::CMP_GE_OR_Z:    return IA64::CMP_GE_OR_ANDCM_Z;
+  case IA64::CMP_LT_OR_Z:    return IA64::CMP_LT_OR_ANDCM_Z;
+  case IA64::CMP4_EQ_OR:     return IA64::CMP4_EQ_OR_ANDCM;
+  case IA64::CMP4_NE_OR:     return IA64::CMP4_NE_OR_ANDCM;
+  case IA64::CMP4_EQ_OR_IMM: return IA64::CMP4_EQ_OR_ANDCM_IMM;
+  case IA64::CMP4_NE_OR_IMM: return IA64::CMP4_NE_OR_ANDCM_IMM;
+  case IA64::CMP4_GT_OR_Z:   return IA64::CMP4_GT_OR_ANDCM_Z;
+  case IA64::CMP4_LE_OR_Z:   return IA64::CMP4_LE_OR_ANDCM_Z;
+  case IA64::CMP4_GE_OR_Z:   return IA64::CMP4_GE_OR_ANDCM_Z;
+  case IA64::CMP4_LT_OR_Z:   return IA64::CMP4_LT_OR_ANDCM_Z;
+  case IA64::TBIT_Z_OR:      return IA64::TBIT_Z_OR_ANDCM;
+  case IA64::TBIT_NZ_OR:     return IA64::TBIT_NZ_OR_ANDCM;
+  default:                   return 0;
+  }
+}
+
+bool hasSafeSSASourceOps(const MachineInstr &MI) {
+  for (const MachineOperand &MO : MI.operands()) {
+    if (!MO.isReg() || MO.isDef())
+      continue;
+    Register R = MO.getReg();
+    if (!R || R.isVirtual())
+      continue;
+    if (!isConstantOrFixedReg(R.asMCReg()))
+      return false;
+  }
+  return true;
 }
 
 bool isParallelPseudo(const MachineInstr &MI, bool &IsOrMode) {
@@ -999,6 +1040,336 @@ class IA64ParallelComparesImpl {
     TII->insertBranch(*C.Head, BranchTBB, BranchFBB, NewCond, DL);
   }
 
+  bool foldIntraMBBPredLogic() {
+    bool Changed = false;
+
+    for (MachineBasicBlock &MBB : *MF) {
+      bool MBBChanged = false;
+      for (auto I = MBB.begin(), E = MBB.end(); I != E;) {
+        MachineInstr &MI = *I++;
+        unsigned Opc = MI.getOpcode();
+        if (Opc != IA64::PSEUDO_PRED_OR && Opc != IA64::PSEUDO_PRED_AND)
+          continue;
+
+        bool IsOrMode = (Opc == IA64::PSEUDO_PRED_OR);
+        Register DstReg = MI.getOperand(0).getReg();
+        unsigned LHSIdx = IsOrMode ? 1U : 2U;
+        unsigned RHSIdx = IsOrMode ? 2U : 3U;
+        if (!IsOrMode) {
+          Register TmpReg = MI.getOperand(1).getReg();
+          if (!TmpReg.isVirtual() || !MRI->use_empty(TmpReg))
+            continue;
+        }
+        if (!DstReg.isVirtual())
+          continue;
+
+        const MachineOperand &LHSOp = MI.getOperand(LHSIdx);
+        const MachineOperand &RHSOp = MI.getOperand(RHSIdx);
+        if (LHSOp.isUndef() || RHSOp.isUndef())
+          continue;
+        Register LHSReg = LHSOp.getReg();
+        Register RHSReg = RHSOp.getReg();
+        if (!LHSReg.isVirtual() || !RHSReg.isVirtual() || LHSReg == RHSReg)
+          continue;
+
+        MachineInstr *DefL = MRI->getUniqueVRegDef(LHSReg);
+        MachineInstr *DefR = MRI->getUniqueVRegDef(RHSReg);
+        if (!DefL || !DefR || DefL == DefR || DefL->getParent() != &MBB ||
+            DefR->getParent() != &MBB)
+          continue;
+
+        auto emitSinglePar = [&](MachineInstr *CmpA, Register RegA,
+                                 MachineInstr *CmpB, const ParallelMatch &PM) {
+          if (IA64InstrInfo::isDualComplementCompare(*CmpA)) {
+            if (unsigned Unc0 = getUncCompareOpc(CmpA->getOpcode()))
+              CmpA->setDesc(TII->get(Unc0));
+          }
+          MRI->constrainRegClass(RegA, &IA64::PR_NO0RegClass);
+          MRI->clearKillFlags(RegA);
+          if (PM.SrcRegA.isVirtual())
+            MRI->clearKillFlags(PM.SrcRegA);
+          if (PM.SrcRegB && PM.SrcRegB.isVirtual())
+            MRI->clearKillFlags(PM.SrcRegB);
+
+          Register NewPred = MRI->createVirtualRegister(&IA64::PR_NO0RegClass);
+          DebugLoc DL = MI.getDebugLoc();
+          if (PM.PseudoOpc == IA64::PSEUDO_CMP_PAR_RR) {
+            BuildMI(MBB, MI, DL, TII->get(IA64::PSEUDO_CMP_PAR_RR), NewPred)
+                .addReg(RegA)
+                .addReg(PM.SrcRegA)
+                .addReg(PM.SrcRegB)
+                .addImm(PM.TargetOpc);
+          } else if (PM.PseudoOpc == IA64::PSEUDO_CMP_PAR_IMM) {
+            BuildMI(MBB, MI, DL, TII->get(IA64::PSEUDO_CMP_PAR_IMM), NewPred)
+                .addReg(RegA)
+                .addImm(PM.Imm)
+                .addReg(PM.SrcRegA)
+                .addImm(PM.TargetOpc);
+          } else if (PM.PseudoOpc == IA64::PSEUDO_CMP_PAR_Z) {
+            BuildMI(MBB, MI, DL, TII->get(IA64::PSEUDO_CMP_PAR_Z), NewPred)
+                .addReg(RegA)
+                .addReg(PM.SrcRegA)
+                .addImm(PM.TargetOpc);
+          } else {
+            BuildMI(MBB, MI, DL, TII->get(IA64::PSEUDO_TBIT_PAR), NewPred)
+                .addReg(RegA)
+                .addReg(PM.SrcRegA)
+                .addImm(PM.Imm)
+                .addImm(PM.TargetOpc);
+          }
+
+          CmpB->eraseFromParent();
+          MI.eraseFromParent();
+          MRI->replaceRegWith(DstReg, NewPred);
+          ++NumIntraMBBPredFolded;
+          MBBChanged = true;
+        };
+
+        auto emitDualOrAndcm = [&](MachineInstr *CmpA, Register RegA,
+                                   Register CompA, MachineInstr *CmpB,
+                                   const ParallelMatch &PM, unsigned OrAndcmOpc,
+                                   MachineInstr *ExtraMI, Register ExtraDst) {
+          if (unsigned Unc0 = getUncCompareOpc(CmpA->getOpcode()))
+            CmpA->setDesc(TII->get(Unc0));
+          for (MachineOperand &MO : CmpA->defs()) {
+            if (MO.isReg() && (MO.getReg() == RegA || MO.getReg() == CompA))
+              MO.setIsDead(false);
+          }
+          MRI->constrainRegClass(RegA, &IA64::PR_NO0RegClass);
+          MRI->constrainRegClass(CompA, &IA64::PR_NO0RegClass);
+          MRI->clearKillFlags(RegA);
+          MRI->clearKillFlags(CompA);
+          if (PM.SrcRegA.isVirtual())
+            MRI->clearKillFlags(PM.SrcRegA);
+          if (PM.SrcRegB && PM.SrcRegB.isVirtual())
+            MRI->clearKillFlags(PM.SrcRegB);
+
+          Register NewOr = MRI->createVirtualRegister(&IA64::PR_NO0RegClass);
+          Register NewAndcm = MRI->createVirtualRegister(&IA64::PR_NO0RegClass);
+          DebugLoc DL = MI.getDebugLoc();
+          if (PM.PseudoOpc == IA64::PSEUDO_CMP_PAR_RR) {
+            BuildMI(MBB, MI, DL, TII->get(IA64::PSEUDO_CMP_PAR_OR_ANDCM_RR))
+                .addReg(NewOr, RegState::Define)
+                .addReg(NewAndcm, RegState::Define)
+                .addReg(RegA)
+                .addReg(CompA)
+                .addReg(PM.SrcRegA)
+                .addReg(PM.SrcRegB)
+                .addImm(OrAndcmOpc);
+          } else if (PM.PseudoOpc == IA64::PSEUDO_CMP_PAR_IMM) {
+            BuildMI(MBB, MI, DL, TII->get(IA64::PSEUDO_CMP_PAR_OR_ANDCM_IMM))
+                .addReg(NewOr, RegState::Define)
+                .addReg(NewAndcm, RegState::Define)
+                .addReg(RegA)
+                .addReg(CompA)
+                .addImm(PM.Imm)
+                .addReg(PM.SrcRegA)
+                .addImm(OrAndcmOpc);
+          } else if (PM.PseudoOpc == IA64::PSEUDO_CMP_PAR_Z) {
+            BuildMI(MBB, MI, DL, TII->get(IA64::PSEUDO_CMP_PAR_OR_ANDCM_Z))
+                .addReg(NewOr, RegState::Define)
+                .addReg(NewAndcm, RegState::Define)
+                .addReg(RegA)
+                .addReg(CompA)
+                .addReg(PM.SrcRegA)
+                .addImm(OrAndcmOpc);
+          } else {
+            BuildMI(MBB, MI, DL, TII->get(IA64::PSEUDO_TBIT_PAR_OR_ANDCM))
+                .addReg(NewOr, RegState::Define)
+                .addReg(NewAndcm, RegState::Define)
+                .addReg(RegA)
+                .addReg(CompA)
+                .addReg(PM.SrcRegA)
+                .addImm(PM.Imm)
+                .addImm(OrAndcmOpc);
+          }
+
+          if (I == ExtraMI->getIterator())
+            ++I;
+          ExtraMI->eraseFromParent();
+          CmpB->eraseFromParent();
+          MI.eraseFromParent();
+          MRI->replaceRegWith(DstReg, NewOr);
+          MRI->replaceRegWith(ExtraDst, NewAndcm);
+          ++NumIntraMBBOrAndcmFolded;
+          MBBChanged = true;
+        };
+
+        // Try both operand orders so either side can serve as the parallel
+        // compare CmpB while the other serves as CmpA.
+        bool Folded = false;
+        std::pair<std::pair<MachineInstr *, Register>,
+                  std::pair<MachineInstr *, Register>>
+            Orders[2] = {{{DefL, LHSReg}, {DefR, RHSReg}},
+                         {{DefR, RHSReg}, {DefL, LHSReg}}};
+
+        // Pass 1: Native parallel compare (including dual-output .or.andcm).
+        for (const auto &Ord : Orders) {
+          MachineInstr *CmpA = Ord.first.first;
+          Register RegA = Ord.first.second;
+          MachineInstr *CmpB = Ord.second.first;
+          Register RegB = Ord.second.second;
+
+          if (!IA64InstrInfo::isDualComplementCompare(*CmpB) ||
+              !hasSafeSSASourceOps(*CmpB))
+            continue;
+          bool WantOp0B = false;
+          Register CompB;
+          if (CmpB->getOperand(0).getReg() == RegB) {
+            WantOp0B = true;
+            CompB = CmpB->getOperand(1).getReg();
+          } else if (CmpB->getOperand(1).getReg() == RegB) {
+            WantOp0B = false;
+            CompB = CmpB->getOperand(0).getReg();
+          } else {
+            continue;
+          }
+          if (!MRI->hasOneUse(RegB))
+            continue;
+
+          auto PM = tryMatchNativeParallel(*CmpB, WantOp0B, IsOrMode);
+          if (!PM)
+            continue;
+
+          // Check dual-output `cmp.*.or.andcm` when IsOrMode and CmpA is a
+          // dual-complement compare with a virtual complement `CompA`.
+          if (IsOrMode && IA64InstrInfo::isDualComplementCompare(*CmpA)) {
+            Register CompA = getComplementVReg(CmpA, RegA);
+            unsigned OrAndcmOpc = getOrAndcmTargetOpc(PM->TargetOpc);
+            if (CompA.isVirtual() && OrAndcmOpc != 0) {
+              // Subpattern 1a: `PSEUDO_PRED_OR(p1, p3)` + `PSEUDO_PRED_NOT(or)`
+              if (!CompB.isVirtual() || MRI->use_empty(CompB)) {
+                MachineInstr *NotMI = nullptr;
+                for (auto Scan = I; Scan != E; ++Scan) {
+                  if (Scan->getOpcode() == IA64::PSEUDO_PRED_NOT &&
+                      Scan->getOperand(1).getReg() == DstReg &&
+                      !Scan->getOperand(1).isUndef() &&
+                      Scan->getOperand(0).getReg().isVirtual()) {
+                    NotMI = &*Scan;
+                    break;
+                  }
+                }
+                if (NotMI) {
+                  emitDualOrAndcm(CmpA, RegA, CompA, CmpB, *PM, OrAndcmOpc,
+                                  NotMI, NotMI->getOperand(0).getReg());
+                  Folded = true;
+                  break;
+                }
+              }
+
+              // Subpattern 1b: `PSEUDO_PRED_OR(p1, p3)` +
+              //                `PSEUDO_PRED_AND(p2, p4)` on complements!
+              if (CompB.isVirtual() && MRI->hasOneUse(CompB)) {
+                MachineInstr *AndMI = nullptr;
+                for (auto Scan = I; Scan != E; ++Scan) {
+                  if (Scan->getOpcode() == IA64::PSEUDO_PRED_AND &&
+                      Scan->getOperand(0).getReg().isVirtual() &&
+                      Scan->getOperand(1).getReg().isVirtual() &&
+                      MRI->use_empty(Scan->getOperand(1).getReg()) &&
+                      !Scan->getOperand(2).isUndef() &&
+                      !Scan->getOperand(3).isUndef()) {
+                    Register AL = Scan->getOperand(2).getReg();
+                    Register AR = Scan->getOperand(3).getReg();
+                    if ((AL == CompA && AR == CompB) ||
+                        (AL == CompB && AR == CompA)) {
+                      AndMI = &*Scan;
+                      break;
+                    }
+                  }
+                }
+                if (AndMI) {
+                  emitDualOrAndcm(CmpA, RegA, CompA, CmpB, *PM, OrAndcmOpc,
+                                  AndMI, AndMI->getOperand(0).getReg());
+                  Folded = true;
+                  break;
+                }
+              }
+            }
+          }
+
+          // Single-output parallel compare: CmpB's complement must be unused.
+          if (CompB.isVirtual() && !MRI->use_empty(CompB))
+            continue;
+
+          bool ExistingParIsOr = false;
+          bool CmpAValid =
+              IA64InstrInfo::isDualComplementCompare(*CmpA) ||
+              (isParallelPseudo(*CmpA, ExistingParIsOr) &&
+               ExistingParIsOr == IsOrMode);
+          if (!CmpAValid)
+            continue;
+
+          emitSinglePar(CmpA, RegA, CmpB, *PM);
+          Folded = true;
+          break;
+        }
+
+        if (Folded)
+          continue;
+
+        // Pass 2: For `PSEUDO_PRED_AND` with a non-parallelizable compare
+        // (e.g. 2-reg cmp.lt / cmp.ltu / fcmp), lower to `(RegA) cmpB.unc`.
+        if (!IsOrMode) {
+          for (const auto &Ord : Orders) {
+            Register RegA = Ord.first.second;
+            MachineInstr *CmpB = Ord.second.first;
+            Register RegB = Ord.second.second;
+
+            if (!IA64InstrInfo::isDualComplementCompare(*CmpB) ||
+                !hasSafeSSASourceOps(*CmpB) || !MRI->hasOneUse(RegB))
+              continue;
+            Register CompB = (CmpB->getOperand(0).getReg() == RegB)
+                                 ? CmpB->getOperand(1).getReg()
+                                 : CmpB->getOperand(0).getReg();
+            if (CompB.isVirtual() && !MRI->use_empty(CompB))
+              continue;
+
+            unsigned UncOpc = getUncCompareOpc(CmpB->getOpcode());
+            if (UncOpc == 0 && isAlreadyUncCompareOpc(CmpB->getOpcode()))
+              UncOpc = CmpB->getOpcode();
+            if (UncOpc == 0)
+              continue;
+
+            MRI->constrainRegClass(RegA, &IA64::PR_NO0RegClass);
+            MRI->clearKillFlags(RegA);
+            for (const MachineOperand &MO : CmpB->uses()) {
+              if (MO.isReg() && MO.getReg().isVirtual())
+                MRI->clearKillFlags(MO.getReg());
+            }
+
+            MBB.splice(MI.getIterator(), &MBB, CmpB->getIterator());
+            CmpB->setDesc(TII->get(UncOpc));
+            int PIdx = CmpB->findFirstPredOperandIdx();
+            assert(PIdx != -1 && "Compare must have qualifying predicate");
+            MachineOperand &QPOp = CmpB->getOperand(PIdx);
+            QPOp.setReg(RegA);
+            QPOp.setIsKill(false);
+            QPOp.setIsUndef(false);
+
+            for (MachineOperand &MO : CmpB->defs()) {
+              if (MO.isReg() && MO.getReg() == RegB)
+                MO.setIsDead(false);
+            }
+            MRI->constrainRegClass(RegB, &IA64::PR_NO0RegClass);
+            MI.eraseFromParent();
+            MRI->replaceRegWith(DstReg, RegB);
+            ++NumIntraMBBPredFolded;
+            MBBChanged = true;
+            break;
+          }
+        }
+      }
+
+      if (MBBChanged) {
+        if (Traces)
+          Traces->invalidate(&MBB);
+        Changed = true;
+      }
+    }
+
+    return Changed;
+  }
+
 public:
   IA64ParallelComparesImpl(const MachineBranchProbabilityInfo *MBPI,
                            MachineDominatorTree *DomTree,
@@ -1019,6 +1390,10 @@ public:
     MinSize = MF.getFunction().hasMinSize();
 
     bool Changed = false;
+    // First fold intra-MBB PSEUDO_PRED_{OR,AND} compare trees into O(1)-depth
+    // parallel compares (including dual-output `cmp.*.or.andcm`).
+    Changed |= foldIntraMBBPredLogic();
+
     // Snapshot dominator tree pre-order before mutating CFG/DomTree so erasing
     // collapsed CmpBBs cannot invalidate DomTree traversal iterators.
     SmallVector<MachineBasicBlock *, 32> Blocks;

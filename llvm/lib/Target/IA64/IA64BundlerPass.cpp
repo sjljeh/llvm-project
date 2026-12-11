@@ -36,6 +36,7 @@
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/bit.h"
+#include "llvm/CodeGen/LivePhysRegs.h"
 #include "llvm/CodeGen/MFPropsModifier.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -44,10 +45,12 @@
 #include "llvm/CodeGen/MachineInstrBundle.h"
 #include "llvm/CodeGen/MachineMemOperand.h"
 #include "llvm/CodeGen/MachinePassManager.h"
+#include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/MC/MCInst.h"
 #include "llvm/PassRegistry.h"
+#include "llvm/Support/BranchProbability.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MathExtras.h"
@@ -3565,15 +3568,466 @@ MachineInstr *peekNextRealInstr(MachineBasicBlock::iterator It,
   return nullptr;
 }
 
+bool isNopSlotInstr(const MachineInstr &MI) {
+  switch (MI.getOpcode()) {
+  case IA64::NOP_M:
+  case IA64::NOP_I:
+  case IA64::NOP_F:
+  case IA64::NOP_B:
+  case IA64::NOP_X:
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool isSafeMBBSlot2Branch(const MachineInstr &MI) {
+  if (MI.isPseudo() || MI.isInlineAsm() ||
+      MI.getFlag(MachineInstr::FrameSetup) ||
+      MI.getFlag(MachineInstr::FrameDestroy))
+    return false;
+  unsigned Opc = MI.getOpcode();
+  if (isDirectB1BranchOpcode(Opc))
+    return true;
+  switch (Opc) {
+  case IA64::BR_CALL_SPTK_FEW:
+  case IA64::BR_CALL_SPTK_FEW_CLR:
+  case IA64::BR_CALL_SPTK_MANY:
+  case IA64::BR_CALL_SPTK_MANY_CLR:
+  case IA64::BR_CALL_SPNT_FEW:
+  case IA64::BR_CALL_SPNT_FEW_CLR:
+  case IA64::BR_CALL_SPNT_MANY:
+  case IA64::BR_CALL_SPNT_MANY_CLR:
+  case IA64::BR_CALL_DPTK_FEW:
+  case IA64::BR_CALL_DPTK_FEW_CLR:
+  case IA64::BR_CALL_DPTK_MANY:
+  case IA64::BR_CALL_DPTK_MANY_CLR:
+  case IA64::BR_CALL_DPNT_FEW:
+  case IA64::BR_CALL_DPNT_FEW_CLR:
+  case IA64::BR_CALL_DPNT_MANY:
+  case IA64::BR_CALL_DPNT_MANY_CLR:
+  case IA64::BR_CALL_IND_SPTK_FEW:
+  case IA64::BR_CALL_IND_SPTK_FEW_CLR:
+  case IA64::BR_CALL_IND_SPTK_MANY:
+  case IA64::BR_CALL_IND_SPTK_MANY_CLR:
+  case IA64::BR_CALL_IND_SPNT_FEW:
+  case IA64::BR_CALL_IND_SPNT_FEW_CLR:
+  case IA64::BR_CALL_IND_SPNT_MANY:
+  case IA64::BR_CALL_IND_SPNT_MANY_CLR:
+  case IA64::BR_CALL_IND_DPTK_FEW:
+  case IA64::BR_CALL_IND_DPTK_FEW_CLR:
+  case IA64::BR_CALL_IND_DPTK_MANY:
+  case IA64::BR_CALL_IND_DPTK_MANY_CLR:
+  case IA64::BR_CALL_IND_DPNT_FEW:
+  case IA64::BR_CALL_IND_DPNT_FEW_CLR:
+  case IA64::BR_CALL_IND_DPNT_MANY:
+  case IA64::BR_CALL_IND_DPNT_MANY_CLR:
+  case IA64::BR_RET_SPTK_FEW:
+  case IA64::BR_RET_SPTK_FEW_CLR:
+  case IA64::BR_RET_SPTK_MANY:
+  case IA64::BR_RET_SPTK_MANY_CLR:
+  case IA64::BR_RET_SPNT_FEW:
+  case IA64::BR_RET_SPNT_FEW_CLR:
+  case IA64::BR_RET_SPNT_MANY:
+  case IA64::BR_RET_SPNT_MANY_CLR:
+  case IA64::BR_RET_DPTK_FEW:
+  case IA64::BR_RET_DPTK_FEW_CLR:
+  case IA64::BR_RET_DPTK_MANY:
+  case IA64::BR_RET_DPTK_MANY_CLR:
+  case IA64::BR_RET_DPNT_FEW:
+  case IA64::BR_RET_DPNT_FEW_CLR:
+  case IA64::BR_RET_DPNT_MANY:
+  case IA64::BR_RET_DPNT_MANY_CLR:
+  case IA64::BR_TAIL_SPTK_MANY:
+    return true;
+  default:
+    return false;
+  }
+}
+
+/// Safe `.mbb` fallthrough branch fusion: when `MBB_A` ends with
+/// `{ .mib/.mmb/.mfb/.mbb; <=1 M/A op; nop; (p) br.cond TgtA ;; }` and falls
+/// through directly to a single-predecessor, non-address-taken, same-section
+/// `MBB_B` starting with `{ .*; nop; nop; br.{cond,uncond,call,ret,tail} ;; }`,
+/// fuse both bundles into a single `.mbb` multi-way bundle (saving 16 bytes,
+/// 1 stop group, and 2–3 NOPs) after verifying zero DVs via IA64MCChecker and
+/// exact MachineVerifier liveness preservation.
+bool fuseFallthroughBranchesToMBB(MachineFunction &MF, const IA64InstrInfo *TII,
+                                  const TargetRegisterInfo *TRI,
+                                  const DispersalLimits &Limits,
+                                  bool &CFGChanged) {
+  if (Limits.Arch == MicroArch::Merced || MF.size() < 2 || MF.hasEHFunclets() ||
+      !MF.getRegInfo().tracksLiveness())
+    return false;
+
+  const MachineRegisterInfo &MRI = MF.getRegInfo();
+  bool Changed = false;
+
+  auto extractThreeSlots = [](MachineBasicBlock &MBB, MachineInstr &BundleHdr,
+                              MachineInstr *Slots[3]) -> bool {
+    unsigned Idx = 0;
+    for (auto It = std::next(BundleHdr.getIterator()), End = MBB.instr_end();
+         It != End && It->isInsideBundle(); ++It) {
+      if (It->isDebugInstr() || It->isImplicitDef() || It->isKill() ||
+          It->isTransient())
+        continue;
+      if (It->isCFIInstruction() || It->isPosition() ||
+          It->getFlag(MachineInstr::FrameSetup) ||
+          It->getFlag(MachineInstr::FrameDestroy))
+        return false;
+      if (Idx >= 3)
+        return false;
+      Slots[Idx++] = &*It;
+    }
+    return Idx == 3;
+  };
+
+  for (auto ItA = MF.begin(); ItA != MF.end();) {
+    MachineBasicBlock &MBB_A = *ItA;
+    auto ItB = std::next(ItA);
+    if (ItB == MF.end())
+      break;
+    MachineBasicBlock &MBB_B = *ItB;
+
+    if (!MBB_A.isSuccessor(&MBB_B) || MBB_B.pred_size() != 1 ||
+        *MBB_B.pred_begin() != &MBB_A || MBB_B.hasAddressTaken() ||
+        MBB_B.isEHPad() || MBB_B.isEHFuncletEntry() ||
+        MBB_B.isBeginSection() || MBB_B.isEndSection() ||
+        MBB_A.isEndSection() || MBB_B.getSectionID() != MBB_A.getSectionID() ||
+        MBB_B.hasLabelMustBeEmitted() || MBB_B.getAlignment() > Align(16)) {
+      ++ItA;
+      continue;
+    }
+
+    // Locate the final bundle of MBB_A with no trailing real/CFI/position ops.
+    MachineInstr *BundleA = nullptr;
+    bool ValidA = true;
+    for (auto RI = MBB_A.rbegin(), RE = MBB_A.rend(); RI != RE; ++RI) {
+      if (RI->isDebugInstr() || RI->isImplicitDef() || RI->isKill() ||
+          RI->isTransient())
+        continue;
+      if (RI->isBundle()) {
+        BundleA = &*RI;
+      } else {
+        ValidA = false;
+      }
+      break;
+    }
+
+    // Locate the first bundle of MBB_B with no leading real/CFI/position ops.
+    MachineInstr *BundleB = nullptr;
+    bool ValidB = true;
+    bool HasMoreInB = false;
+    for (MachineInstr &MI : MBB_B) {
+      if (MI.isDebugInstr() || MI.isImplicitDef() || MI.isKill() ||
+          MI.isTransient())
+        continue;
+      if (!BundleB) {
+        if (MI.isBundle())
+          BundleB = &MI;
+        else {
+          ValidB = false;
+          break;
+        }
+      } else {
+        HasMoreInB = true;
+        break;
+      }
+    }
+
+    if (!ValidA || !ValidB || !BundleA || !BundleB ||
+        BundleA->getNumOperands() < 1 || !BundleA->getOperand(0).isImm() ||
+        BundleB->getNumOperands() < 1 || !BundleB->getOperand(0).isImm()) {
+      ++ItA;
+      continue;
+    }
+
+    uint8_t TA = static_cast<uint8_t>(BundleA->getOperand(0).getImm());
+    uint8_t TB = static_cast<uint8_t>(BundleB->getOperand(0).getImm());
+    if ((TA & 1U) == 0 || (TB & 1U) == 0) {
+      ++ItA;
+      continue;
+    }
+    uint8_t BaseTA = TA & ~1U;
+    if (BaseTA != 0x10 && BaseTA != 0x18 && BaseTA != 0x1C && BaseTA != 0x12) {
+      ++ItA;
+      continue;
+    }
+
+    MachineInstr *SlotsA[3] = {nullptr, nullptr, nullptr};
+    MachineInstr *SlotsB[3] = {nullptr, nullptr, nullptr};
+    if (!extractThreeSlots(MBB_A, *BundleA, SlotsA) ||
+        !extractThreeSlots(MBB_B, *BundleB, SlotsB)) {
+      ++ItA;
+      continue;
+    }
+
+    MachineInstr *Slot0MI = SlotsA[0];
+    MachineInstr *Slot1MI = SlotsA[2];
+    MachineInstr *Slot2MI = SlotsB[2];
+
+    if (!isNopSlotInstr(*SlotsA[1]) || !isPredicatedDirectCondB1Branch(*Slot1MI) ||
+        !isNopSlotInstr(*SlotsB[0]) || !isNopSlotInstr(*SlotsB[1]) ||
+        !isSafeMBBSlot2Branch(*Slot2MI)) {
+      ++ItA;
+      continue;
+    }
+
+    // Slot0MI must be either NOP_M or a single legal M/A slot-0 op.
+    bool Slot0IsNop = isNopSlotInstr(*Slot0MI);
+    if (!Slot0IsNop) {
+      uint64_t TS0 = Slot0MI->getDesc().TSFlags;
+      IA64::UnitKind U0 = IA64::getUnitKind(TS0);
+      if ((U0 != IA64::UnitM && U0 != IA64::UnitA) || IA64::isPlaceLast(TS0) ||
+          IA64::isPlaceSlot2(TS0) || Slot0MI->isBranch() || Slot0MI->isCall() ||
+          Slot0MI->isReturn() || Slot0MI->isTerminator()) {
+        ++ItA;
+        continue;
+      }
+      // Conservatively ensure Slot0MI does not modify any register read by
+      // Slot2MI.
+      bool ClobbersSlot2Use = false;
+      for (const MachineOperand &MO : Slot2MI->operands()) {
+        if (MO.isReg() && MO.readsReg() && MO.getReg().isPhysical() &&
+            Slot0MI->modifiesRegister(MO.getReg(), TRI)) {
+          ClobbersSlot2Use = true;
+          break;
+        }
+      }
+      if (ClobbersSlot2Use) {
+        ++ItA;
+        continue;
+      }
+    }
+
+    bool Slot2IsCall = Slot2MI->isCall() && !Slot2MI->isReturn();
+    if (Slot2IsCall) {
+      // Keep MBB_B non-empty after a fused br.call so br.call never becomes
+      // the trailing bundle of a section, and verify br.call's RegMask/defs do
+      // not clobber any register live-in to MBB_A's other taken successor(s).
+      if (!HasMoreInB) {
+        ++ItA;
+        continue;
+      }
+      bool ClobbersTakenSucc = false;
+      for (const MachineBasicBlock *SuccA : MBB_A.successors()) {
+        if (SuccA == &MBB_B)
+          continue;
+        for (const auto &LI : SuccA->liveins()) {
+          if (Slot2MI->modifiesRegister(LI.PhysReg, TRI)) {
+            ClobbersTakenSucc = true;
+            break;
+          }
+          for (const MachineOperand &MO : Slot2MI->operands()) {
+            if (MO.isRegMask() && MO.clobbersPhysReg(LI.PhysReg)) {
+              ClobbersTakenSucc = true;
+              break;
+            }
+          }
+          if (ClobbersTakenSucc)
+            break;
+        }
+        if (ClobbersTakenSucc)
+          break;
+      }
+      if (ClobbersTakenSucc) {
+        ++ItA;
+        continue;
+      }
+    } else if (HasMoreInB) {
+      ++ItA;
+      continue;
+    }
+
+    // Verify exact architectural DV legality of the entire open instruction
+    // group ending at BundleA plus Slot2MI via IA64MCChecker.
+    IA64MCChecker Checker;
+    SmallVector<std::string, 2> Diags;
+    SmallVector<const MachineInstr *, 12> OpenGroupOps;
+    bool OpenGroupSafe = true;
+    for (auto PrevIt = BundleA->getIterator(); PrevIt != MBB_A.instr_begin();) {
+      --PrevIt;
+      if (!PrevIt->isBundle())
+        continue;
+      if (PrevIt->getNumOperands() < 1 || !PrevIt->getOperand(0).isImm()) {
+        OpenGroupSafe = false;
+        break;
+      }
+      uint8_t PrevT = static_cast<uint8_t>(PrevIt->getOperand(0).getImm());
+      if ((PrevT & 1U) != 0)
+        break;
+      SmallVector<const MachineInstr *, 3> PrevSlots;
+      for (auto SIt = std::next(PrevIt), SEnd = MBB_A.instr_end();
+           SIt != SEnd && SIt->isInsideBundle(); ++SIt) {
+        if (SIt->isDebugInstr() || SIt->isMetaInstruction() ||
+            SIt->isPosition() || SIt->isCFIInstruction() ||
+            SIt->isTransient())
+          continue;
+        if (SIt->isInlineAsm()) {
+          OpenGroupSafe = false;
+          break;
+        }
+        PrevSlots.push_back(&*SIt);
+      }
+      if (!OpenGroupSafe || PrevSlots.size() != 3) {
+        OpenGroupSafe = false;
+        break;
+      }
+      int MidStop = IA64::getTemplateInfo(PrevT).MidStopSlot;
+      int StartSlot = (MidStop >= 0) ? (MidStop + 1) : 0;
+      for (int S = 2; S >= StartSlot; --S) {
+        if (!isNopSlotInstr(*PrevSlots[S]))
+          OpenGroupOps.push_back(PrevSlots[S]);
+      }
+      if (MidStop >= 0)
+        break;
+    }
+    if (!OpenGroupSafe) {
+      ++ItA;
+      continue;
+    }
+    for (const MachineInstr *PrevMI : llvm::reverse(OpenGroupOps)) {
+      MCInst PrevMC;
+      IA64MCInstLower::lowerToTempMCInst(*PrevMI, PrevMC);
+      Checker.recordInstruction(PrevMC, *TII);
+    }
+    if (!Slot0IsNop) {
+      MCInst MC0;
+      IA64MCInstLower::lowerToTempMCInst(*Slot0MI, MC0);
+      Checker.recordInstruction(MC0, *TII);
+    }
+    MCInst MC1;
+    IA64MCInstLower::lowerToTempMCInst(*Slot1MI, MC1);
+    if (Checker.checkInstruction(MC1, *TII, Diags)) {
+      ++ItA;
+      continue;
+    }
+    Checker.recordInstruction(MC1, *TII);
+
+    MCInst MC2;
+    IA64MCInstLower::lowerToTempMCInst(*Slot2MI, MC2);
+    if (Checker.checkInstruction(MC2, *TII, Diags)) {
+      ++ItA;
+      continue;
+    }
+
+    // Unbundle BundleA and BundleB without losing any inner transparent meta.
+    auto unbundleHdr = [](MachineBasicBlock &MBB, MachineInstr *Hdr) {
+      SmallVector<MachineInstr *, 8> Members;
+      for (auto It = std::next(Hdr->getIterator()), End = MBB.instr_end();
+           It != End && It->isInsideBundle(); ++It)
+        Members.push_back(&*It);
+      for (MachineInstr *M : Members) {
+        if (M->isBundledWithPred())
+          M->unbundleFromPred();
+        if (M->isBundledWithSucc())
+          M->unbundleFromSucc();
+      }
+      Hdr->eraseFromParent();
+    };
+
+    unbundleHdr(MBB_A, BundleA);
+    unbundleHdr(MBB_B, BundleB);
+
+    // Clear kill flags on both branches since Slot2 executes conditionally on
+    // !Slot1 and must not kill registers live into Slot1's taken target.
+    for (MachineOperand &MO : Slot1MI->operands()) {
+      if (MO.isReg() && MO.isUse())
+        MO.setIsKill(false);
+    }
+    for (MachineOperand &MO : Slot2MI->operands()) {
+      if (MO.isReg() && MO.isUse())
+        MO.setIsKill(false);
+    }
+
+    SlotsA[1]->eraseFromParent();
+    SlotsB[0]->eraseFromParent();
+    SlotsB[1]->eraseFromParent();
+
+    // Ensure Slot0 is NOP_M if it was a NOP of another unit.
+    if (Slot0IsNop && Slot0MI->getOpcode() != IA64::NOP_M) {
+      MachineInstr *NewNop =
+          BuildMI(MBB_A, Slot0MI->getIterator(), Slot0MI->getDebugLoc(),
+                  TII->get(IA64::NOP_M))
+              .addImm(0)
+              .addReg(IA64::P0);
+      Slot0MI->eraseFromParent();
+      Slot0MI = NewNop;
+    }
+
+    MBB_A.splice(std::next(Slot1MI->getIterator()), &MBB_B,
+                 Slot2MI->getIterator());
+
+    finalizeBundle(MBB_A, Slot0MI->getIterator(),
+                   std::next(Slot2MI->getIterator()));
+    MachineBasicBlock::instr_iterator NewHdr = std::prev(Slot0MI->getIterator());
+    assert(NewHdr->isBundle() && "Expected fused .mbb bundle header");
+    NewHdr->addOperand(MF, MachineOperand::CreateImm(0x13)); // .mbb + EndStop
+
+    if (Slot2IsCall) {
+      SmallVector<MachineBasicBlock::RegisterMaskPair, 4> ReservedLiveIns;
+      for (const auto &LI : MBB_B.liveins()) {
+        if (MRI.isReserved(LI.PhysReg))
+          ReservedLiveIns.push_back(LI);
+      }
+      recomputeLiveIns(MBB_B);
+      for (const auto &LI : ReservedLiveIns) {
+        if (!MBB_B.isLiveIn(LI.PhysReg))
+          MBB_B.addLiveIn(LI);
+      }
+    } else {
+      // MBB_B has no remaining real bundles; merge its successors into MBB_A
+      // and remove MBB_B cleanly.
+      BranchProbability ProbAB = BranchProbability::getUnknown();
+      if (MBB_A.hasSuccessorProbabilities()) {
+        auto SIt = llvm::find(MBB_A.successors(), &MBB_B);
+        if (SIt != MBB_A.succ_end())
+          ProbAB = MBB_A.getSuccProbability(SIt);
+      }
+      MBB_A.removeSuccessor(&MBB_B);
+
+      SmallVector<std::pair<MachineBasicBlock *, BranchProbability>, 4> BSuccs;
+      for (auto SIt = MBB_B.succ_begin(), SEnd = MBB_B.succ_end(); SIt != SEnd;
+           ++SIt) {
+        BranchProbability PB = MBB_B.hasSuccessorProbabilities()
+                                   ? MBB_B.getSuccProbability(SIt)
+                                   : BranchProbability::getUnknown();
+        BSuccs.emplace_back(*SIt, PB);
+      }
+      for (auto &[SuccB, PB] : BSuccs) {
+        MBB_B.removeSuccessor(SuccB);
+        if (!MBB_A.isSuccessor(SuccB)) {
+          if (!ProbAB.isUnknown() && !PB.isUnknown())
+            MBB_A.addSuccessor(SuccB, ProbAB * PB);
+          else
+            MBB_A.addSuccessorWithoutProb(SuccB);
+        }
+      }
+      if (MBB_A.hasSuccessorProbabilities())
+        MBB_A.normalizeSuccProbs();
+
+      MBB_A.splice(MBB_A.end(), &MBB_B, MBB_B.begin(), MBB_B.end());
+      MBB_B.eraseFromParent();
+      CFGChanged = true;
+    }
+
+    Changed = true;
+    ++ItA;
+  }
+
+  return Changed;
+}
+
 } // end anonymous namespace
 
-static bool runIA64BundlerPass(MachineFunction &MF) {
+static bool runIA64BundlerPass(MachineFunction &MF, bool *OutCFGChanged = nullptr) {
   const IA64Subtarget &STI = MF.getSubtarget<IA64Subtarget>();
   const IA64InstrInfo *TII = STI.getInstrInfo();
   const TargetRegisterInfo *TRI = STI.getRegisterInfo();
   const bool OptSize = MF.getFunction().hasOptSize();
   const DispersalLimits Limits = getDispersalLimits(STI, OptSize);
   bool Changed = false;
+  bool CFGChanged = false;
 
   // Track exact IP[4] bundle address parity across MBBs so Poulson's
   // even-address 0x02/0x03 (`.mi;i`) erratum guard stays exact even across
@@ -3868,6 +4322,11 @@ static bool runIA64BundlerPass(MachineFunction &MF) {
     }
   }
 
+  // Fuse safe fallthrough `(p) br.cond` + bare `br.{cond,uncond,call,ret,tail}`
+  // pairs across adjacent single-predecessor MBBs into a single `.mbb` bundle.
+  Changed |=
+      fuseFallthroughBranchesToMBB(MF, TII, TRI, Limits, CFGChanged);
+
   // Per Intel SDM Vol. 3 (`br.call`/`brl.call` sets b0 = bundle_ip + 16) and
   // SCRA §11.4 (unwind lookup requires Begin <= b0 < End), emit a trailing
   // 16-byte sentinel bundle whenever a procedure or WinEH funclet's final
@@ -4020,6 +4479,8 @@ static bool runIA64BundlerPass(MachineFunction &MF) {
     }
   }
 
+  if (OutCFGChanged)
+    *OutCFGChanged = CFGChanged;
   return Changed;
 }
 
@@ -4061,8 +4522,11 @@ PreservedAnalyses
 IA64BundlerPass::run(MachineFunction &MF,
                      MachineFunctionAnalysisManager &MFAM) {
   MFPropsModifier _(*this, MF);
-  if (!runIA64BundlerPass(MF))
+  bool CFGChanged = false;
+  if (!runIA64BundlerPass(MF, &CFGChanged))
     return PreservedAnalyses::all();
+  if (CFGChanged)
+    return PreservedAnalyses::none();
   auto PA = getMachineFunctionPassPreservedAnalyses();
   PA.preserveSet<CFGAnalyses>();
   return PA;

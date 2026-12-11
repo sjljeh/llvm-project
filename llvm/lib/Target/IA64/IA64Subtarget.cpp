@@ -168,6 +168,10 @@ bool isIA64IntCmpForFusion(unsigned Opc) {
   case IA64::PSEUDO_CMP_PAR_IMM:
   case IA64::PSEUDO_CMP_PAR_Z:
   case IA64::PSEUDO_TBIT_PAR:
+  case IA64::PSEUDO_CMP_PAR_OR_ANDCM_RR:
+  case IA64::PSEUDO_CMP_PAR_OR_ANDCM_IMM:
+  case IA64::PSEUDO_CMP_PAR_OR_ANDCM_Z:
+  case IA64::PSEUDO_TBIT_PAR_OR_ANDCM:
     return true;
   default:
     return false;

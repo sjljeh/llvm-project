@@ -20,6 +20,7 @@
 #include "TargetInfo/IA64TargetInfo.h"
 #include "llvm/CodeGen/MachineScheduler.h"
 #include "llvm/CodeGen/Passes.h"
+#include "llvm/CodeGen/RegisterClassInfo.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/LegacyPassManager.h"
@@ -212,10 +213,16 @@ IA64TargetMachine::getTargetTransformInfo(const Function &F) const {
   return TargetTransformInfo(std::make_unique<IA64TTIImpl>(this, F));
 }
 
-static bool isUnsafeForIA64AntiDepBreak(const MachineFunction &MF) {
+enum class IA64AntiDepPolicy : uint8_t {
+  None,
+  ScratchCritical,
+  Full,
+};
+
+static IA64AntiDepPolicy classifyIA64AntiDepPolicy(const MachineFunction &MF) {
   if (MF.hasEHFunclets() || MF.empty() ||
       MF.getFunction().hasFnAttribute(Attribute::Naked))
-    return true;
+    return IA64AntiDepPolicy::None;
   const IA64MachineFunctionInfo *IA64MFI =
       MF.getInfo<IA64MachineFunctionInfo>();
   unsigned NumIns = std::min(IA64MFI->getNumIns(), 8U);
@@ -234,7 +241,7 @@ static bool isUnsafeForIA64AntiDepBreak(const MachineFunction &MF) {
     for (const MachineInstr &MI : MBB) {
       unsigned Opc = MI.getOpcode();
       if (Opc == IA64::PSEUDO_GETREG || Opc == IA64::PSEUDO_SETREG)
-        return true;
+        return IA64AntiDepPolicy::None;
       if (MI.isCall() && Opc != IA64::PSEUDO_CHKSTK &&
           Opc != IA64::PSEUDO_CHKSTK_REG && Opc != IA64::PSEUDO_TAIL_CALL)
         HasExistingAllocNeed = true;
@@ -258,15 +265,64 @@ static bool isUnsafeForIA64AntiDepBreak(const MachineFunction &MF) {
       }
     }
   }
-  // Avoid breaking anti-deps in shrink-wrapped functions (where renaming a
-  // pre-prologue scratch GR into a stacked local would violate pre-alloc
-  // rules) and in zero-alloc scratch-only leaf functions (where
-  // AggressiveAntiDepBreaker's reverse GR walk would pick R112 first and
-  // force an unnecessary `alloc`).
-  if (!EntryHasFrameSetup && NonEntryHasFrameSetup)
-    return true;
-  return !HasExistingAllocNeed && !EntryHasFrameSetup;
+  // In shrink-wrapped functions and zero-alloc scratch-only leaf functions,
+  // run ANTIDEP_CRITICAL strictly restricted to caller-saved scratch registers
+  // (GR_SCRATCH + PR_SCRATCH) so WAW/WAR stalls break without ever forcing
+  // `alloc`, touching stacked registers before prologue, or spilling CSRs.
+  if ((!EntryHasFrameSetup && NonEntryHasFrameSetup) ||
+      (!HasExistingAllocNeed && !EntryHasFrameSetup))
+    return IA64AntiDepPolicy::ScratchCritical;
+  return IA64AntiDepPolicy::Full;
 }
+
+namespace {
+
+/// Owns a RegisterClassInfo restricted strictly to IA-64 volatile caller-saved
+/// scratch registers (GR_SCRATCH + PR_SCRATCH) for CriticalAntiDepBreaker on
+/// leaf and shrink-wrapped functions. Constructed before ScheduleDAGMI and
+/// destroyed after ScheduleDAGMI so AntiDepBreaker's reference remains valid.
+struct IA64ScratchRCIHolder {
+  RegisterClassInfo ScratchRCI;
+  RegisterClassInfo *SavedRCI = nullptr;
+  MachineSchedContext *Ctx = nullptr;
+
+  explicit IA64ScratchRCIHolder(MachineSchedContext *C) : Ctx(C) {
+    ScratchRCI.runOnMachineFunction(*C->MF);
+    const MachineRegisterInfo &MRI = C->MF->getRegInfo();
+    const TargetRegisterInfo *TRI = C->MF->getSubtarget().getRegisterInfo();
+    BitVector ScratchReserved = MRI.getReservedRegs();
+    for (unsigned R = 1, E = TRI->getNumRegs(); R != E; ++R) {
+      if (!IA64::GR_SCRATCHRegClass.contains(R) &&
+          !IA64::PR_SCRATCHRegClass.contains(R))
+        ScratchReserved.set(R);
+    }
+    ScratchRCI.updateReservedRegs(ScratchReserved);
+    SavedRCI = C->RegClassInfo;
+    C->RegClassInfo = &ScratchRCI;
+  }
+
+  ~IA64ScratchRCIHolder() {
+    if (Ctx && SavedRCI)
+      Ctx->RegClassInfo = SavedRCI;
+  }
+};
+
+class IA64ScratchAntiDepScheduleDAGMI : private IA64ScratchRCIHolder,
+                                        public ScheduleDAGMI {
+public:
+  explicit IA64ScratchAntiDepScheduleDAGMI(MachineSchedContext *C)
+      : IA64ScratchRCIHolder(C),
+        ScheduleDAGMI(C, std::make_unique<PostGenericScheduler>(C),
+                      /*RemoveKillFlags=*/true,
+                      TargetSubtargetInfo::ANTIDEP_CRITICAL) {
+    // AntiDepState has bound CriticalAntiDepBreaker to ScratchRCI; restore
+    // C->RegClassInfo immediately so external callers stay untouched.
+    C->RegClassInfo = SavedRCI;
+    SavedRCI = nullptr;
+  }
+};
+
+} // end anonymous namespace
 
 ScheduleDAGInstrs *
 IA64TargetMachine::createMachineScheduler(MachineSchedContext *C) const {
@@ -280,14 +336,24 @@ ScheduleDAGInstrs *
 IA64TargetMachine::createPostMachineScheduler(MachineSchedContext *C) const {
   const IA64Subtarget &ST = C->MF->getSubtarget<IA64Subtarget>();
   TargetSubtargetInfo::AntiDepBreakMode AntiDepMode = getPostRABreakAntiDeps();
+  ScheduleDAGMI *DAG = nullptr;
   if (AntiDepMode == TargetSubtargetInfo::ANTIDEP_NONE &&
-      C->MF->getRegInfo().tracksLiveness() &&
-      !isUnsafeForIA64AntiDepBreak(*C->MF)) {
-    AntiDepMode = ST.getAntiDepBreakMode();
+      C->MF->getRegInfo().tracksLiveness()) {
+    switch (classifyIA64AntiDepPolicy(*C->MF)) {
+    case IA64AntiDepPolicy::None:
+      break;
+    case IA64AntiDepPolicy::ScratchCritical:
+      DAG = new IA64ScratchAntiDepScheduleDAGMI(C);
+      break;
+    case IA64AntiDepPolicy::Full:
+      AntiDepMode = ST.getAntiDepBreakMode();
+      break;
+    }
   }
-  ScheduleDAGMI *DAG = new ScheduleDAGMI(
-      C, std::make_unique<PostGenericScheduler>(C), /*RemoveKillFlags=*/true,
-      AntiDepMode);
+  if (!DAG) {
+    DAG = new ScheduleDAGMI(C, std::make_unique<PostGenericScheduler>(C),
+                            /*RemoveKillFlags=*/true, AntiDepMode);
+  }
   DAG->addMutation(IA64Subtarget::createMacroFusionDAGMutation());
   DAG->addMutation(IA64Subtarget::createMemoryHazardDAGMutation());
   DAG->addMutation(IA64Subtarget::createSpecCheckDAGMutation());

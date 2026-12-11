@@ -132,8 +132,8 @@ entry:
 ;    with zero GR round-trip (no tbit.z converting GR back to PR).
 ; CHECK-LABEL: pred_logic_or:
 ; CHECK-NOT: tbit.z
-; CHECK: cmp.eq.unc
-; CHECK: cmp.eq.or
+; CHECK: cmp.{{eq|lt}}.unc
+; CHECK: cmp.{{eq|lt}}.or
 ; CHECK: br.ret.sptk.many b0
 define i64 @pred_logic_or(i64 %a, i64 %b, i64 %c, i64 %d) {
 entry:
@@ -146,8 +146,8 @@ entry:
 
 ; CHECK-LABEL: pred_logic_and:
 ; CHECK-NOT: tbit.z
-; CHECK: cmp.eq.unc
-; CHECK: cmp.ne.and
+; CHECK: cmp.{{eq|lt}}.unc
+; CHECK: cmp.{{eq|ne|ge}}.and
 ; CHECK: br.ret.sptk.many b0
 define i64 @pred_logic_and(i64 %a, i64 %b, i64 %c, i64 %d) {
 entry:

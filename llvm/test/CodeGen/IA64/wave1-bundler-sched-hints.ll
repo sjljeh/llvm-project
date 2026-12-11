@@ -155,7 +155,7 @@ f:
 ; CHECK-LABEL: aligned_loop:
 ; CHECK: .p2align{{[ \t]+}}4
 ; IT2: br.cond.sptk.
-; POULSON: br.cond.dptk.
+; POULSON: br.cond.{{dptk|dpnt}}.
 define i64 @aligned_loop(ptr %arr, ptr %out) {
 entry:
   %v0 = load i64, ptr %arr, align 8

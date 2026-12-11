@@ -1828,6 +1828,19 @@ bool IA64InstrInfo::isProfitableToDupForIfCvt(
     MachineBasicBlock &MBB, unsigned NumCycles,
     BranchProbability Probability) const {
   unsigned NumInsts = countNonDebugNonBranchInsts(MBB);
+  if (NumInsts <= 1 && MBB.isReturnBlock()) {
+    bool AllPredicable = true;
+    for (const MachineInstr &MI : MBB) {
+      if (MI.isDebugInstr() || MI.isMetaInstruction() || MI.isPosition())
+        continue;
+      if (!isPredicable(MI)) {
+        AllPredicable = false;
+        break;
+      }
+    }
+    if (AllPredicable)
+      return true;
+  }
   if (MBB.getParent()->getFunction().hasOptSize())
     return NumInsts <= 2 && NumCycles <= 4;
   if (!Probability.isUnknown() && Probability < BranchProbability(3, 100))
@@ -2258,7 +2271,13 @@ unsigned IA64InstrInfo::getSpeculativeLoadOpcode(unsigned Opc) {
   case IA64::NONSPEC##_NT1:                                                    \
     return IA64::SPEC##_NT1;                                                   \
   case IA64::NONSPEC##_NTA:                                                    \
-    return IA64::SPEC##_NTA;
+    return IA64::SPEC##_NTA;                                                   \
+  case IA64::NONSPEC##_IMM:                                                    \
+    return IA64::SPEC##_IMM;                                                   \
+  case IA64::NONSPEC##_NT1_IMM:                                                \
+    return IA64::SPEC##_NT1_IMM;                                               \
+  case IA64::NONSPEC##_NTA_IMM:                                                \
+    return IA64::SPEC##_NTA_IMM;
 
   IA64_SPEC_PAIR(LD1, LD1_S)
   IA64_SPEC_PAIR(LD2, LD2_S)
@@ -2282,7 +2301,13 @@ unsigned IA64InstrInfo::getNonSpeculativeLoadOpcode(unsigned Opc) {
   case IA64::SPEC##_NT1:                                                       \
     return IA64::NONSPEC##_NT1;                                                \
   case IA64::SPEC##_NTA:                                                       \
-    return IA64::NONSPEC##_NTA;
+    return IA64::NONSPEC##_NTA;                                                \
+  case IA64::SPEC##_IMM:                                                       \
+    return IA64::NONSPEC##_IMM;                                                \
+  case IA64::SPEC##_NT1_IMM:                                                   \
+    return IA64::NONSPEC##_NT1_IMM;                                            \
+  case IA64::SPEC##_NTA_IMM:                                                   \
+    return IA64::NONSPEC##_NTA_IMM;
 
   IA64_UNSPEC_PAIR(LD1_S, LD1)
   IA64_UNSPEC_PAIR(LD2_S, LD2)
@@ -3508,9 +3533,10 @@ IA64InstrInfo::getSuperblockHoistConfig(const MachineFunction &MF) const {
   Cfg.AllowPredicatedHoist = true;
   Cfg.AllowRegScavenging = false;
   Cfg.RequirePacketHeadroom = false;
-  Cfg.MinFallthroughProbPct = 65U;
+  Cfg.MinFallthroughProbPct = 50U;
+  Cfg.RequireHeadroomBelowProbPct = 65U;
   Cfg.MaxTraceLength = 4U;
-  Cfg.MaxHoistsPerEdge = Subtarget.isPoulson() ? 6U : 4U;
+  Cfg.MaxHoistsPerEdge = Subtarget.isPoulson() ? 8U : 6U;
   return Cfg;
 }
 

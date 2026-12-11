@@ -31,6 +31,8 @@
 #include "IA64Subtarget.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/PostOrderIterator.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/CodeGen/LivePhysRegs.h"
@@ -43,10 +45,12 @@
 #include "llvm/CodeGen/MachinePassManager.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/GlobalValue.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/PassRegistry.h"
 #include "llvm/Support/MathExtras.h"
 #include <algorithm>
+#include <array>
 #include <cstdint>
 
 #define DEBUG_TYPE "ia64-load-pair-opt"
@@ -2340,22 +2344,87 @@ static bool is32BitOnlyConsumer(const MachineInstr &MI, MCRegister Reg,
 ///     (`cmp4.*`, `st1`/`st2`/`st4` value, `sxt*`/`zxt*`, low `tbit`, `mpy4`).
 ///  3. Narrow 2-slot `.mlx` `movl rD = C` -> 1-slot `adds rD = SignExt32(C), r0`
 ///     when `isInt<14>(SignExt32(C))` and all local uses are 32-bit-only.
+using ZExtWidthState = std::array<uint8_t, 128>;
+
+static bool isPhysGR(Register R) {
+  return R.isPhysical() && R >= IA64::R0 && R <= IA64::R127;
+}
+
+static void transferZExtWidth(const MachineInstr &MI, const IA64InstrInfo &TII,
+                              ZExtWidthState &KnownZExtWidth) {
+  if (MI.isDebugInstr() || MI.isMetaInstruction())
+    return;
+  if (MI.isInlineAsm()) {
+    std::fill(KnownZExtWidth.begin() + 1, KnownZExtWidth.end(), 64);
+    KnownZExtWidth[0] = 0;
+    return;
+  }
+
+  unsigned Opc = MI.getOpcode();
+  bool IsPred = TII.isPredicated(MI);
+
+  // Propagate width through `adds rD = 0, rS` (`mov rD = rS`).
+  uint8_t CopyWidth = 64;
+  if (Opc == IA64::ADDS && MI.getNumOperands() >= 3 &&
+      MI.getOperand(1).isImm() && MI.getOperand(1).getImm() == 0 &&
+      MI.getOperand(2).isReg() && isPhysGR(MI.getOperand(2).getReg())) {
+    CopyWidth = KnownZExtWidth[MI.getOperand(2).getReg().asMCReg() - IA64::R0];
+  }
+
+  uint8_t Def0Width = 64;
+  MCRegister Def0Reg;
+  if (MI.getNumOperands() >= 1 && MI.getOperand(0).isReg() &&
+      MI.getOperand(0).isDef() && isPhysGR(MI.getOperand(0).getReg())) {
+    Def0Reg = MI.getOperand(0).getReg().asMCReg();
+    if (Def0Reg != IA64::R0)
+      Def0Width = (CopyWidth < 64) ? CopyWidth : getZeroExtDefWidth(MI);
+  }
+
+  for (const MachineOperand &MO : MI.operands()) {
+    if (MO.isRegMask()) {
+      for (unsigned R = 1; R < 128; ++R) {
+        if (MO.clobbersPhysReg(IA64::R0 + R))
+          KnownZExtWidth[R] = 64;
+      }
+      continue;
+    }
+    if (!MO.isReg() || !MO.isDef() || !isPhysGR(MO.getReg()))
+      continue;
+    MCRegister DefR = MO.getReg().asMCReg();
+    if (DefR == IA64::R0)
+      continue;
+    if (IsPred && DefR == Def0Reg && Def0Width < 64)
+      KnownZExtWidth[DefR - IA64::R0] =
+          std::max(KnownZExtWidth[DefR - IA64::R0], Def0Width);
+    else if (!IsPred && DefR == Def0Reg && Def0Width < 64)
+      KnownZExtWidth[DefR - IA64::R0] = Def0Width;
+    else
+      KnownZExtWidth[DefR - IA64::R0] = 64;
+  }
+
+  KnownZExtWidth[0] = 0;
+}
+
+/// Peephole over a single MBB (seeded with CFG-wide RPO `EntryZExtWidth`) that:
+///  1. Eliminates in-place redundant `zxt1`/`zxt2`/`zxt4 rD = rD` when `rD` is
+///     already known zero-extended to <= N bits across predecessors, or lowers
+///     cross-register `zxtN rD = rS` to A-unit `adds rD = 0, rS`.
+///  2. Eliminates `zxt4` whose local consumers only inspect bits [31:0]
+///     (`cmp4.*`, `st1`/`st2`/`st4` value, `sxt*`/`zxt*`, low `tbit`, `mpy4`).
+///  3. Narrow 2-slot `.mlx` `movl rD = C` -> 1-slot `adds rD = SignExt32(C), r0`
+///     when `isInt<14>(SignExt32(C))` and all local uses are 32-bit-only.
 static bool optimizeMBBNarrowingPeephole(MachineBasicBlock &MBB,
                                          const IA64InstrInfo &TII,
-                                         const TargetRegisterInfo *TRI) {
+                                         const TargetRegisterInfo *TRI,
+                                         const ZExtWidthState &EntryWidth) {
   if (MBB.empty())
     return false;
 
   LivePhysRegs LiveOut(*TRI);
   LiveOut.addLiveOuts(MBB);
 
-  uint8_t KnownZExtWidth[128];
-  std::fill(std::begin(KnownZExtWidth), std::end(KnownZExtWidth), 64);
+  ZExtWidthState KnownZExtWidth = EntryWidth;
   KnownZExtWidth[0] = 0; // r0 is hardwired zero.
-
-  auto isGR = [](Register R) -> bool {
-    return R.isPhysical() && R >= IA64::R0 && R <= IA64::R127;
-  };
 
   // Scan forward from NextIt checking whether all local uses of Dst before
   // unconditional redef/exit are 32-bit-only. If Src != Dst, also requires Src
@@ -2408,8 +2477,8 @@ static bool optimizeMBBNarrowingPeephole(MachineBasicBlock &MBB,
     // 1. Redundant zxt1 / zxt2 / zxt4.
     if (!IsPred &&
         (Opc == IA64::ZXT1 || Opc == IA64::ZXT2 || Opc == IA64::ZXT4) &&
-        isGR(MI.getOperand(0).getReg()) && isGR(MI.getOperand(1).getReg()) &&
-        !MI.getOperand(1).isUndef()) {
+        isPhysGR(MI.getOperand(0).getReg()) &&
+        isPhysGR(MI.getOperand(1).getReg()) && !MI.getOperand(1).isUndef()) {
       MCRegister Dst = MI.getOperand(0).getReg().asMCReg();
       MCRegister Src = MI.getOperand(1).getReg().asMCReg();
       uint8_t ZxtWidth = (Opc == IA64::ZXT1) ? 8 : (Opc == IA64::ZXT2 ? 16 : 32);
@@ -2474,7 +2543,7 @@ static bool optimizeMBBNarrowingPeephole(MachineBasicBlock &MBB,
 
     // 3. Narrow 2-slot `.mlx` `movl rD = C` -> 1-slot A-unit `adds rD = S32, r0`
     //    when all local consumers only read bits [31:0].
-    if (!IsPred && Opc == IA64::MOVL && isGR(MI.getOperand(0).getReg()) &&
+    if (!IsPred && Opc == IA64::MOVL && isPhysGR(MI.getOperand(0).getReg()) &&
         MI.getOperand(1).isImm()) {
       MCRegister Dst = MI.getOperand(0).getReg().asMCReg();
       int64_t C = MI.getOperand(1).getImm();
@@ -2497,47 +2566,212 @@ static bool optimizeMBBNarrowingPeephole(MachineBasicBlock &MBB,
       }
     }
 
-    // Update KnownZExtWidth for MI's definitions and clobbers.
-    if (MI.isInlineAsm()) {
-      std::fill(std::begin(KnownZExtWidth) + 1, std::end(KnownZExtWidth), 64);
-      continue;
-    }
-
-    // Propagate width through unconditional `adds rD = 0, rS` (`mov rD = rS`).
-    uint8_t CopyWidth = 64;
-    if (!IsPred && Opc == IA64::ADDS && MI.getOperand(1).isImm() &&
-        MI.getOperand(1).getImm() == 0 && isGR(MI.getOperand(2).getReg())) {
-      CopyWidth = KnownZExtWidth[MI.getOperand(2).getReg().asMCReg() - IA64::R0];
-    }
-
-    for (const MachineOperand &MO : MI.operands()) {
-      if (MO.isRegMask()) {
-        for (unsigned R = 1; R < 128; ++R) {
-          if (MO.clobbersPhysReg(IA64::R0 + R))
-            KnownZExtWidth[R] = 64;
-        }
-        continue;
-      }
-      if (!MO.isReg() || !MO.isDef() || !isGR(MO.getReg()))
-        continue;
-      MCRegister DefR = MO.getReg().asMCReg();
-      if (DefR == IA64::R0)
-        continue;
-      KnownZExtWidth[DefR - IA64::R0] = 64;
-    }
-
-    if (!IsPred && MI.getNumOperands() >= 1 && MI.getOperand(0).isReg() &&
-        MI.getOperand(0).isDef() && isGR(MI.getOperand(0).getReg())) {
-      MCRegister Def0 = MI.getOperand(0).getReg().asMCReg();
-      if (Def0 != IA64::R0) {
-        uint8_t W = (CopyWidth < 64) ? CopyWidth : getZeroExtDefWidth(MI);
-        if (W < 64)
-          KnownZExtWidth[Def0 - IA64::R0] = W;
-      }
-    }
-    KnownZExtWidth[0] = 0;
+    transferZExtWidth(MI, TII, KnownZExtWidth);
   }
 
+  return Changed;
+}
+
+/// Function-wide forward RPO fixed-point dataflow for zero-extension width
+/// (`InWidth[MBB][r] = max_{P in preds} OutWidth[P][r]`) driving cross-BB
+/// redundant `zxt1`/`zxt2`/`zxt4` elimination and `movl` narrowing.
+static bool optimizeMFNarrowingPeephole(MachineFunction &MF,
+                                        const IA64InstrInfo &TII,
+                                        const TargetRegisterInfo *TRI) {
+  if (MF.empty())
+    return false;
+
+  const unsigned NumBBs = MF.getNumBlockIDs();
+  ZExtWidthState TopState;
+  TopState.fill(64);
+  TopState[0] = 0;
+
+  SmallVector<ZExtWidthState, 16> InWidth(NumBBs, TopState);
+  SmallVector<ZExtWidthState, 16> OutWidth(NumBBs, TopState);
+  SmallVector<bool, 32> Visited(NumBBs, false);
+
+  ReversePostOrderTraversal<MachineFunction *> RPOT(&MF);
+  SmallVector<MachineBasicBlock *, 32> Order(RPOT.begin(), RPOT.end());
+
+  bool ChangedDF = true;
+  for (unsigned Iter = 0; Iter < 16 && ChangedDF; ++Iter) {
+    ChangedDF = false;
+    for (MachineBasicBlock *MBB : Order) {
+      unsigned ID = static_cast<unsigned>(MBB->getNumber());
+      ZExtWidthState NewIn;
+      if (MBB == &MF.front() || MBB->isEHPad() || MBB->isEHFuncletEntry() ||
+          MBB->pred_empty()) {
+        NewIn = TopState;
+      } else {
+        NewIn.fill(0);
+        bool HasVisitedPred = false;
+        for (const MachineBasicBlock *Pred : MBB->predecessors()) {
+          unsigned PID = static_cast<unsigned>(Pred->getNumber());
+          if (!Visited[PID])
+            continue;
+          HasVisitedPred = true;
+          const ZExtWidthState &POut = OutWidth[PID];
+          for (unsigned R = 1; R < 128; ++R)
+            NewIn[R] = std::max(NewIn[R], POut[R]);
+        }
+        if (!HasVisitedPred)
+          NewIn = TopState;
+        NewIn[0] = 0;
+      }
+
+      if (!Visited[ID] || NewIn != InWidth[ID]) {
+        InWidth[ID] = NewIn;
+        ZExtWidthState Cur = NewIn;
+        for (const MachineInstr &MI : *MBB)
+          transferZExtWidth(MI, TII, Cur);
+        if (!Visited[ID] || Cur != OutWidth[ID]) {
+          OutWidth[ID] = Cur;
+          ChangedDF = true;
+        }
+        Visited[ID] = true;
+      }
+    }
+  }
+
+  bool Changed = false;
+  for (MachineBasicBlock &MBB : MF) {
+    unsigned ID = static_cast<unsigned>(MBB.getNumber());
+    const ZExtWidthState &EntryState = Visited[ID] ? InWidth[ID] : TopState;
+    Changed |= optimizeMBBNarrowingPeephole(MBB, TII, TRI, EntryState);
+  }
+  return Changed;
+}
+
+static bool callClobbersGPPreSched(const MachineInstr &MI,
+                                   const IA64Subtarget &STI) {
+  if (STI.hasConstantGP() || STI.hasAutoPIC())
+    return false;
+  unsigned Opc = MI.getOpcode();
+  if (Opc == IA64::PSEUDO_CALL_INDIRECT)
+    return true;
+  if (Opc != IA64::PSEUDO_CALL_DIRECT && Opc != IA64::PSEUDO_CALL_LONG)
+    return false;
+  if (MI.getNumOperands() < 1 || !MI.getOperand(0).isGlobal())
+    return true;
+  const GlobalValue *GV = MI.getOperand(0).getGlobal();
+  if (!GV)
+    return true;
+  if (const auto *CalleeFn = dyn_cast<Function>(GV);
+      CalleeFn && CalleeFn->hasFnAttribute(Attribute::Naked))
+    return true;
+  bool SameImage = GV->hasLocalLinkage() ||
+                   (GV->isDSOLocal() && !GV->isDeclarationForLinker() &&
+                    !GV->isInterposable());
+  return !SameImage;
+}
+
+/// Insert `PSEUDO_GP_RESTORE` (hasSideEffects = 0, Defs = [R1]) right after
+/// GP-clobbering calls whose restored R1 is live, BEFORE PostMachineScheduler
+/// runs, so PostMachineScheduler can co-schedule `mov r1 = rSaveGp` alongside
+/// post-call `cmp`/`adds`/loads while still strictly obeying R1 RAW edges.
+/// IA64RSEFrameFinalizer lowers `PSEUDO_GP_RESTORE` into `adds r1 = 0, rSaveGp`,
+/// and IA64ExpandPseudo's backward R1 liveness sees R1 already restored so zero
+/// duplicate restores are ever emitted.
+static bool insertPreSchedGPRestores(MachineFunction &MF,
+                                     const IA64Subtarget &STI,
+                                     const IA64InstrInfo &TII,
+                                     const TargetRegisterInfo *TRI) {
+  if (STI.hasConstantGP() || STI.hasAutoPIC() ||
+      MF.getFunction().hasFnAttribute(Attribute::Naked))
+    return false;
+
+  bool HasGPSave = false;
+  bool HasClobbersGP = false;
+  for (const MachineBasicBlock &MBB : MF) {
+    for (const MachineInstr &MI : MBB) {
+      if (MI.getOpcode() == IA64::PSEUDO_GP_SAVE)
+        HasGPSave = true;
+      if (callClobbersGPPreSched(MI, STI))
+        HasClobbersGP = true;
+    }
+  }
+  if (!HasGPSave || !HasClobbersGP)
+    return false;
+
+  auto stepBackwardR1 = [&](const MachineInstr &MI, bool LiveR1) -> bool {
+    if (MI.isDebugInstr() || MI.isMetaInstruction())
+      return LiveR1;
+    unsigned Opc = MI.getOpcode();
+    switch (Opc) {
+    case IA64::PSEUDO_CALL_INDIRECT:
+    case IA64::PSEUDO_GP_RESTORE:
+      return false;
+    case IA64::PSEUDO_CALL_DIRECT:
+    case IA64::PSEUDO_CALL_LONG:
+    case IA64::PSEUDO_TAIL_CALL:
+    case IA64::PSEUDO_RET:
+    case IA64::PSEUDO_RET_COND:
+    case IA64::CLEANUPRET:
+    case IA64::CATCHRET:
+    case IA64::PSEUDO_LOAD_GLOBAL_ADDR:
+    case IA64::PSEUDO_LOAD_FPTR:
+    case IA64::PSEUDO_GETREG:
+      return true;
+    case IA64::PSEUDO_CHKSTK:
+    case IA64::PSEUDO_CHKSTK_REG:
+      return LiveR1;
+    default:
+      break;
+    }
+    if (MI.isInlineAsm() || MI.isReturn())
+      return true;
+    if (MI.readsRegister(IA64::R1, TRI))
+      return true;
+    if (!TII.isPredicated(MI) && MI.definesRegister(IA64::R1, TRI))
+      return false;
+    if (MI.isCall())
+      return true;
+    return LiveR1;
+  };
+
+  DenseMap<const MachineBasicBlock *, bool> LiveInR1, LiveOutR1;
+  for (const MachineBasicBlock &MBB : MF) {
+    LiveInR1[&MBB] = false;
+    LiveOutR1[&MBB] = false;
+  }
+
+  bool ChangedDF = true;
+  while (ChangedDF) {
+    ChangedDF = false;
+    for (const MachineBasicBlock &MBB : llvm::reverse(MF)) {
+      bool Out = false;
+      for (const MachineBasicBlock *Succ : MBB.successors()) {
+        if (LiveInR1[Succ]) {
+          Out = true;
+          break;
+        }
+      }
+      bool Cur = Out;
+      for (auto It = MBB.rbegin(), End = MBB.rend(); It != End; ++It)
+        Cur = stepBackwardR1(*It, Cur);
+      if (Out != LiveOutR1[&MBB] || Cur != LiveInR1[&MBB]) {
+        LiveOutR1[&MBB] = Out;
+        LiveInR1[&MBB] = Cur;
+        ChangedDF = true;
+      }
+    }
+  }
+
+  bool Changed = false;
+  for (MachineBasicBlock &MBB : MF) {
+    bool LiveR1 = LiveOutR1[&MBB];
+    SmallVector<MachineInstr *, 4> CallsToRestore;
+    for (auto It = MBB.rbegin(), End = MBB.rend(); It != End; ++It) {
+      if (callClobbersGPPreSched(*It, STI) && LiveR1)
+        CallsToRestore.push_back(&*It);
+      LiveR1 = stepBackwardR1(*It, LiveR1);
+    }
+    for (MachineInstr *CallMI : CallsToRestore) {
+      BuildMI(MBB, std::next(CallMI->getIterator()), CallMI->getDebugLoc(),
+              TII.get(IA64::PSEUDO_GP_RESTORE));
+      Changed = true;
+    }
+  }
   return Changed;
 }
 
@@ -2558,9 +2792,10 @@ static bool runIA64LoadPairOpt(MachineFunction &MF) {
   for (MachineBasicBlock &MBB : MF) {
     Changed |= optimizeMBBLoadPairs(MBB, TII, TRI);
     Changed |= optimizeMBBPostInc(MBB, TII, TRI, MRI);
-    Changed |= optimizeMBBNarrowingPeephole(MBB, TII, TRI);
   }
   Changed |= optimizeLoopLatchPostInc(MF, TII, TRI, MRI);
+  Changed |= optimizeMFNarrowingPeephole(MF, TII, TRI);
+  Changed |= insertPreSchedGPRestores(MF, STI, TII, TRI);
   return Changed;
 }
 
