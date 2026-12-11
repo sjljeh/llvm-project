@@ -429,8 +429,11 @@ void HexagonPassConfig::addPostRegAlloc() {
 void HexagonPassConfig::addPreSched2() {
   bool NoOpt = (getOptLevel() == CodeGenOptLevel::None);
   addPass(createHexagonCopyToCombine());
-  if (getOptLevel() != CodeGenOptLevel::None)
+  if (!NoOpt) {
     addPass(&IfConverterID);
+    if (isHexagonSuperblockHoistEnabled())
+      addPass(&SuperblockHoistLegacyID);
+  }
   addPass(createHexagonSplitConst32AndConst64());
   if (!NoOpt && CLOpts.gen_mask)
     addPass(createHexagonMask());

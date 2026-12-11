@@ -11,12 +11,14 @@
 //===----------------------------------------------------------------------===//
 
 #include "HexagonInstrInfo.h"
+#include "Hexagon.h"
 #include "HexagonFrameLowering.h"
 #include "HexagonHazardRecognizer.h"
 #include "HexagonMachineFunctionInfo.h"
 #include "HexagonRegisterInfo.h"
 #include "HexagonSubtarget.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
@@ -35,12 +37,14 @@
 #include "llvm/CodeGen/MachineMemOperand.h"
 #include "llvm/CodeGen/MachineOperand.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
+#include "llvm/CodeGen/PseudoSourceValue.h"
 #include "llvm/CodeGen/ScheduleDAG.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/CodeGen/TargetOpcodes.h"
 #include "llvm/CodeGen/TargetRegisterInfo.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
 #include "llvm/CodeGenTypes/MachineValueType.h"
+#include "llvm/IR/Argument.h"
 #include "llvm/IR/DebugLoc.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/MC/MCAsmInfo.h"
@@ -102,6 +106,15 @@ static cl::opt<bool> BranchRelaxAsmLarge("branch-relax-asm-large",
 static cl::opt<bool>
     UseDFAHazardRec("dfa-hazard-rec", cl::init(true), cl::Hidden,
                     cl::desc("Use the DFA based hazard recognizer."));
+
+static cl::opt<bool> EnableHexagonSuperblockHoist(
+    "hexagon-superblock-hoist", cl::init(true), cl::Hidden,
+    cl::desc("Enable generic resource-aware post-RA superblock hoisting for "
+             "Hexagon."));
+
+namespace llvm {
+bool isHexagonSuperblockHoistEnabled() { return EnableHexagonSuperblockHoist; }
+} // namespace llvm
 
 /// Constants for Hexagon instructions.
 const int Hexagon_MEMW_OFFSET_MAX = 4095;
@@ -1844,7 +1857,6 @@ bool HexagonInstrInfo::PredicateInstruction(
 
 bool HexagonInstrInfo::SubsumesPredicate(ArrayRef<MachineOperand> Pred1,
       ArrayRef<MachineOperand> Pred2) const {
-  // TODO: Fix this
   return false;
 }
 
@@ -5687,4 +5699,603 @@ void HexagonInstrInfo::findInstrPredicate(
       }
     }
   }
+}
+
+namespace {
+
+bool extractSimpleHexagonPred(const HexagonInstrInfo &HII,
+                              ArrayRef<MachineOperand> Pred, Register &PredReg,
+                              bool &IsTrue) {
+  if (Pred.size() != 2 || !Pred[0].isImm() || !Pred[1].isReg())
+    return false;
+  unsigned Opc = Pred[0].getImm();
+  if (!HII.PredOpcodeHasJMP_c(Opc) || HII.isPredicatedNew(Opc))
+    return false;
+  if (Pred[1].isUndef())
+    return false;
+  Register Reg = Pred[1].getReg();
+  if (!Reg.isPhysical() || !Hexagon::PredRegsRegClass.contains(Reg))
+    return false;
+  PredReg = Reg;
+  IsTrue = HII.isPredicatedTrue(Opc);
+  return true;
+}
+
+bool immFitsUnextended(const MCInstrDesc &Desc, int64_t Val) {
+  const uint64_t F = Desc.TSFlags;
+  if ((F >> HexagonII::ExtendedPos) & HexagonII::ExtendedMask)
+    return false;
+  if (!((F >> HexagonII::ExtendablePos) & HexagonII::ExtendableMask))
+    return true;
+  unsigned Bits = (F >> HexagonII::ExtentBitsPos) & HexagonII::ExtentBitsMask;
+  if (Bits == 0)
+    return false;
+  if (Bits >= 32)
+    return true;
+  unsigned Align =
+      (F >> HexagonII::ExtentAlignPos) & HexagonII::ExtentAlignMask;
+  if (Align > 0 && (static_cast<uint64_t>(Val) & ((1ULL << Align) - 1)) != 0)
+    return false;
+  bool Signed =
+      ((F >> HexagonII::ExtentSignedPos) & HexagonII::ExtentSignedMask) != 0;
+  if (Signed) {
+    int64_t MinV = -(1LL << (Bits - 1));
+    int64_t MaxV = (1LL << (Bits - 1)) - 1;
+    return Val >= MinV && Val <= MaxV;
+  }
+  uint64_t MaxV = (1ULL << Bits) - 1;
+  return Val >= 0 && static_cast<uint64_t>(Val) <= MaxV;
+}
+
+bool isNVJCompareCandidate(const MachineInstr &MI) {
+  switch (MI.getOpcode()) {
+  case Hexagon::C2_cmpeq:
+  case Hexagon::C2_cmpgt:
+  case Hexagon::C2_cmpgtu:
+  case Hexagon::C4_cmpneq:
+  case Hexagon::C4_cmplte:
+  case Hexagon::C4_cmplteu:
+    return MI.getNumExplicitOperands() >= 3 && MI.getOperand(1).isReg() &&
+           MI.getOperand(2).isReg() &&
+           MI.getOperand(1).getReg() != MI.getOperand(2).getReg();
+  case Hexagon::C2_cmpeqi:
+  case Hexagon::C4_cmpneqi:
+  case Hexagon::C2_cmpgti:
+  case Hexagon::C4_cmpltei:
+    if (MI.getNumExplicitOperands() < 3 || !MI.getOperand(2).isImm())
+      return false;
+    return isUInt<5>(MI.getOperand(2).getImm()) ||
+           MI.getOperand(2).getImm() == -1;
+  case Hexagon::C2_cmpgtui:
+  case Hexagon::C4_cmplteui:
+    if (MI.getNumExplicitOperands() < 3 || !MI.getOperand(2).isImm())
+      return false;
+    return isUInt<5>(MI.getOperand(2).getImm());
+  default:
+    return false;
+  }
+}
+
+bool isSafeConstExtended(const HexagonInstrInfo &HII, const MachineInstr &MI) {
+  if (HII.isExtended(MI))
+    return true;
+  if (!HII.isExtendable(MI) || MI.isCall())
+    return false;
+  unsigned ExtOpNum = HII.getCExtOpNum(MI);
+  if (ExtOpNum >= MI.getNumOperands())
+    return false;
+  const MachineOperand &MO = MI.getOperand(ExtOpNum);
+  if (MO.getTargetFlags() & HexagonII::HMOTF_ConstExtended)
+    return true;
+  if (MO.isMBB())
+    return false;
+  if (MO.isGlobal() || MO.isSymbol() || MO.isBlockAddress() || MO.isJTI() ||
+      MO.isCPI() || MO.isFPImm())
+    return true;
+  if (MO.isImm())
+    return !immFitsUnextended(MI.getDesc(), MO.getImm());
+  // Conservatively treat unexpected extendable operand kinds as extended.
+  return true;
+}
+
+bool isHexagonLoadSafeToSpeculate(const HexagonInstrInfo &HII,
+                                  const MachineInstr &MI) {
+  if (!MI.mayLoad() || MI.mayStore() || MI.hasOrderedMemoryRef() ||
+      MI.hasUnmodeledSideEffects() || HII.isPostIncrement(MI) ||
+      HII.isMemOp(MI) || HII.isHVXVec(MI) || HII.isHLXVec(MI))
+    return false;
+  if (MI.memoperands_empty())
+    return false;
+
+  // Guard getMemAccessSize() against NoMemAccess (which calls llvm_unreachable).
+  const uint64_t F = MI.getDesc().TSFlags;
+  unsigned AccessKind =
+      (F >> HexagonII::MemAccessSizePos) & HexagonII::MemAccesSizeMask;
+  if (AccessKind == HexagonII::NoMemAccess)
+    return false;
+
+  // Reject register-indexed and absolute-set loads whose effective address can
+  // go out-of-bounds across a guard branch.
+  unsigned AM = HII.getAddrMode(MI);
+  if (AM == HexagonII::BaseRegOffset || AM == HexagonII::BaseLongOffset ||
+      AM == HexagonII::AbsoluteSet)
+    return false;
+
+  const MachineFunction *MF = MI.getMF();
+  if (!MF)
+    return false;
+  const MachineFrameInfo &MFI = MF->getFrameInfo();
+  unsigned AccessSize = HII.getMemAccessSize(MI);
+
+  // Check alignment unconditionally for ALL scalar loads (Hexagon traps on
+  // misaligned memh/memw/memd even for invariant/dereferenceable loads).
+  for (const MachineMemOperand *MMO : MI.memoperands()) {
+    if (!MMO->isLoad() || MMO->isStore() || MMO->isVolatile() ||
+        !MMO->isUnordered())
+      return false;
+    if (AccessSize > 1 && MMO->getAlign().value() < AccessSize)
+      return false;
+  }
+
+  if (MI.isDereferenceableInvariantLoad())
+    return true;
+
+  bool IsFrameBaseImm = false;
+  if (AM == HexagonII::BaseImmOffset) {
+    unsigned BasePos = 0, OffsetPos = 0;
+    if (HII.getBaseAndOffsetPosition(MI, BasePos, OffsetPos) &&
+        MI.getOperand(BasePos).isReg() && MI.getOperand(OffsetPos).isImm()) {
+      Register BaseReg = MI.getOperand(BasePos).getReg();
+      IsFrameBaseImm = (BaseReg == Hexagon::R29 || BaseReg == Hexagon::R30);
+    }
+  }
+
+  for (const MachineMemOperand *MMO : MI.memoperands()) {
+    if (const PseudoSourceValue *PSV = MMO->getPseudoValue()) {
+      if (PSV->isConstant(&MFI))
+        continue;
+      if ((PSV->kind() == PseudoSourceValue::FixedStack ||
+           PSV->kind() == PseudoSourceValue::Stack) &&
+          IsFrameBaseImm)
+        continue;
+    }
+    if (MMO->isDereferenceable() &&
+        (AM == HexagonII::Absolute || AM == HexagonII::NoAddrMode)) {
+      if (const Value *V = MMO->getValue()) {
+        if (isa<GlobalValue>(V))
+          continue;
+      }
+    }
+    return false;
+  }
+  return true;
+}
+
+} // end anonymous namespace
+
+TargetInstrInfo::SuperblockHoistConfig
+HexagonInstrInfo::getSuperblockHoistConfig(const MachineFunction &MF) const {
+  SuperblockHoistConfig Cfg;
+  if (!EnableHexagonSuperblockHoist || MF.getFunction().hasOptSize())
+    return Cfg;
+
+  Cfg.Enabled = true;
+  Cfg.AllowPredicatedHoist = true;
+  Cfg.AllowRegScavenging = false;
+  Cfg.RequirePacketHeadroom = true;
+  Cfg.MinFallthroughProbPct = 65;
+  Cfg.MaxTraceLength = 4;
+  Cfg.MaxHoistsPerEdge = 4;
+  return Cfg;
+}
+
+unsigned HexagonInstrInfo::estimateBlockResourceCycles(
+    const MachineBasicBlock &MBB,
+    ArrayRef<const MachineInstr *> ExtraInsts) const {
+  std::unique_ptr<DFAPacketizer> DFA(CreateTargetScheduleState(Subtarget));
+  if (!DFA)
+    return TargetInstrInfo::estimateBlockResourceCycles(MBB, ExtraInsts);
+
+  const MCInstrDesc *ExtDesc = &get(Hexagon::A4_ext);
+  unsigned Packets = 0;
+  unsigned SlotsInPacket = 0;
+  SmallVector<const MachineInstr *, 4> CurPacket;
+
+  auto ClosePacket = [&]() {
+    if (SlotsInPacket > 0) {
+      ++Packets;
+      DFA->clearResources();
+      CurPacket.clear();
+      SlotsInPacket = 0;
+    }
+  };
+
+  auto CanSharePacketWithCur = [&](const MachineInstr &MI) -> bool {
+    for (const MachineInstr *Prev : CurPacket) {
+      // Check WAW and RAW dependencies between Prev and MI.
+      for (const MachineOperand &DefMO : Prev->all_defs()) {
+        if (!DefMO.isReg() || !DefMO.getReg().isPhysical())
+          continue;
+        Register DefReg = DefMO.getReg();
+        if (MI.modifiesRegister(DefReg, &RegInfo))
+          return false;
+        if (MI.readsRegister(DefReg, &RegInfo)) {
+          // Allow same-packet .new predicate forwarding when legal.
+          bool AllowedDotNew = false;
+          if (Hexagon::PredRegsRegClass.contains(DefReg) &&
+              (MI.isBranch() || isPredicated(MI)) &&
+              predCanBeUsedAsDotNew(*Prev, DefReg) &&
+              (MI.isBranch() ||
+               Hexagon::getPredNewOpcode(MI.getOpcode()) >= 0)) {
+            SmallVector<MachineOperand, 2> PredOps;
+            if (extractInstrPredicate(MI, PredOps) && PredOps.size() == 2 &&
+                PredOps[1].isReg() && PredOps[1].getReg() == DefReg)
+              AllowedDotNew = true;
+          }
+          // Allow same-packet .new store forwarding only when DefReg is read
+          // exclusively as the stored value (last explicit operand) and not as
+          // the base/offset/predicate operand.
+          if (!AllowedDotNew && mayBeNewStore(MI) &&
+              MI.getNumExplicitOperands() > 0) {
+            unsigned ValIdx = MI.getNumExplicitOperands() - 1;
+            const MachineOperand &ValMO = MI.getOperand(ValIdx);
+            if (ValMO.isReg() && ValMO.isUse() &&
+                RegInfo.regsOverlap(ValMO.getReg(), DefReg)) {
+              bool UsedElsewhere = false;
+              for (unsigned OpI = 0; OpI < ValIdx; ++OpI) {
+                const MachineOperand &OM = MI.getOperand(OpI);
+                if (OM.isReg() && OM.isUse() &&
+                    RegInfo.regsOverlap(OM.getReg(), DefReg)) {
+                  UsedElsewhere = true;
+                  break;
+                }
+              }
+              if (!UsedElsewhere)
+                AllowedDotNew = true;
+            }
+          }
+          if (!AllowedDotNew)
+            return false;
+        }
+      }
+    }
+    return true;
+  };
+
+  auto AccountMI = [&](const MachineInstr &MI) {
+    if (MI.isDebugInstr() || MI.isMetaInstruction() || MI.isPosition() ||
+        MI.isTransient() || isEndLoopN(MI.getOpcode()))
+      return;
+    if (MI.isBundle()) {
+      ClosePacket();
+      ++Packets;
+      return;
+    }
+    if (MI.isInlineAsm() || isSolo(MI)) {
+      ClosePacket();
+      ++Packets;
+      return;
+    }
+
+    const MCInstrDesc *Desc = &MI.getDesc();
+    bool NeedsExt = !MI.isPseudo() && isSafeConstExtended(*this, MI);
+
+    if (SlotsInPacket > 0 && !CanSharePacketWithCur(MI))
+      ClosePacket();
+
+    bool EndsPacket = MI.isCall() || MI.isReturn() || MI.isBarrier();
+
+    if (SlotsInPacket > 0) {
+      if (!DFA->canReserveResources(Desc)) {
+        ClosePacket();
+      } else {
+        DFA->reserveResources(Desc);
+        if (NeedsExt) {
+          if (DFA->canReserveResources(ExtDesc)) {
+            DFA->reserveResources(ExtDesc);
+            CurPacket.push_back(&MI);
+            SlotsInPacket += 2;
+            if (EndsPacket)
+              ClosePacket();
+            return;
+          }
+          ClosePacket();
+        } else {
+          CurPacket.push_back(&MI);
+          SlotsInPacket += 1;
+          if (EndsPacket)
+            ClosePacket();
+          return;
+        }
+      }
+    }
+
+    // Fresh empty packet.
+    if (DFA->canReserveResources(Desc)) {
+      DFA->reserveResources(Desc);
+      SlotsInPacket = 1;
+      if (NeedsExt && DFA->canReserveResources(ExtDesc)) {
+        DFA->reserveResources(ExtDesc);
+        SlotsInPacket = 2;
+      }
+      CurPacket.push_back(&MI);
+      if (EndsPacket)
+        ClosePacket();
+    } else {
+      // Unmodeled pseudo / zero-action itinerary: conservatively 1 packet.
+      ++Packets;
+    }
+  };
+
+  // Place ExtraInsts right before the first terminator so packet headroom
+  // reflects where hoisted/merged instructions actually land.
+  MachineBasicBlock::const_iterator Term = MBB.getFirstTerminator();
+  for (auto It = MBB.begin(); It != Term; ++It)
+    AccountMI(*It);
+  for (const MachineInstr *Extra : ExtraInsts) {
+    if (Extra)
+      AccountMI(*Extra);
+  }
+  for (auto It = Term; It != MBB.end(); ++It)
+    AccountMI(*It);
+
+  ClosePacket();
+  return Packets;
+}
+
+bool HexagonInstrInfo::extractInstrPredicate(
+    const MachineInstr &MI, SmallVectorImpl<MachineOperand> &Pred) const {
+  Pred.clear();
+  if (!isPredicated(MI) || isNewValueJump(MI) || isPredicatedNew(MI))
+    return false;
+
+  unsigned PredIdx = MI.getDesc().getNumDefs();
+  if (PredIdx >= MI.getNumExplicitOperands())
+    return false;
+  const MachineOperand &MO = MI.getOperand(PredIdx);
+  if (!MO.isReg() || !MO.isUse() || MO.isImplicit())
+    return false;
+  Register PredReg = MO.getReg();
+  if (!PredReg.isPhysical() || !Hexagon::PredRegsRegClass.contains(PredReg))
+    return false;
+
+  unsigned BrOpc = isPredicatedTrue(MI) ? Hexagon::J2_jumpt : Hexagon::J2_jumpf;
+  Pred.push_back(MachineOperand::CreateImm(BrOpc));
+  Pred.push_back(MachineOperand::CreateReg(PredReg, /*isDef=*/false,
+                                           /*isImp=*/false, /*isKill=*/false,
+                                           /*isDead=*/false, MO.isUndef()));
+  return true;
+}
+
+bool HexagonInstrInfo::isSafeToHoistAcrossBranch(
+    const MachineInstr &MI, const MachineBasicBlock & /*SrcMBB*/,
+    const MachineBasicBlock &DstMBB, bool WillPredicate,
+    ArrayRef<MachineOperand> Cond) const {
+  if (!Cond.empty() && Cond[0].isImm()) {
+    unsigned BrOpc = Cond[0].getImm();
+    if (isEndLoopN(BrOpc) || isNewValueJump(BrOpc))
+      return false;
+  }
+
+  // Never hoist into prologue/epilogue blocks (allocframe/deallocframe +
+  // callee-saved spills are co-packetized with entry branches by the
+  // packetizer using pre-allocframe SP semantics).
+  for (const MachineInstr &DMI : DstMBB) {
+    if (DMI.getFlag(MachineInstr::FrameSetup) ||
+        DMI.getFlag(MachineInstr::FrameDestroy) ||
+        DMI.getOpcode() == Hexagon::S2_allocframe ||
+        DMI.getOpcode() == Hexagon::L2_deallocframe ||
+        isDeallocRet(DMI))
+      return false;
+  }
+
+  // Never hoist across hardware-loop, NVJ, compound, or SWP loop terminators.
+  for (auto It = DstMBB.getFirstTerminator(), E = DstMBB.end(); It != E; ++It) {
+    if (isEndLoopN(It->getOpcode()) || isNewValueJump(*It) ||
+        isCompoundBranchInstr(*It) || isSoftwarePipelineLoopInstr(*It))
+      return false;
+  }
+
+  if (MI.isPseudo() || MI.isBundle() || MI.isInlineAsm() ||
+      MI.isMetaInstruction() || MI.isDebugInstr() || MI.isTerminator() ||
+      MI.isBranch() || MI.isCall() || MI.isReturn() || MI.mayStore() ||
+      MI.hasUnmodeledSideEffects() || MI.hasOrderedMemoryRef() ||
+      MI.getFlag(MachineInstr::FrameSetup) ||
+      MI.getFlag(MachineInstr::FrameDestroy))
+    return false;
+
+  if (isPredicated(MI) || isDotNewInst(MI) || isDotCurInst(MI) ||
+      isDotTmpInst(MI) || isNewValueInst(MI) || isLoopN(MI) ||
+      isEndLoopN(MI.getOpcode()) || isSoftwarePipelineLoopInstr(MI) ||
+      isSolo(MI) || isMemOp(MI) || isPostIncrement(MI) || isDeallocRet(MI) ||
+      isHMXActivateInstr(MI) || isHMXWeightInstr(MI) || isTmpLoadPseudo(MI) ||
+      isNewStorePseudo(MI) || isHVXVec(MI) || isHLXVec(MI) || isFloat(MI) ||
+      isSpillPredRegOp(MI) || MI.getOpcode() == Hexagon::S2_allocframe ||
+      MI.getOpcode() == Hexagon::L2_deallocframe ||
+      getDuplexOpcode(MI, /*ForBigCore=*/false) >= 0)
+    return false;
+
+  // Only hoist ops defining non-reserved IntRegs, DoubleRegs, or PredRegs.
+  const MachineFunction *MF = MI.getMF();
+  if (!MF)
+    return false;
+  const MachineRegisterInfo &MRI = MF->getRegInfo();
+  for (const MachineOperand &MO : MI.operands()) {
+    if (!MO.isReg() || !MO.isDef() || !MO.getReg().isPhysical())
+      continue;
+    Register R = MO.getReg();
+    if (MRI.isReserved(R))
+      return false;
+    if (!Hexagon::IntRegsRegClass.contains(R) &&
+        !Hexagon::DoubleRegsRegClass.contains(R) &&
+        !Hexagon::PredRegsRegClass.contains(R))
+      return false;
+  }
+
+  if (MI.mayLoad()) {
+    if (!WillPredicate) {
+      if (!isHexagonLoadSafeToSpeculate(*this, MI))
+        return false;
+    } else {
+      if (MI.memoperands_empty())
+        return false;
+      for (const MachineMemOperand *MMO : MI.memoperands()) {
+        if (!MMO->isLoad() || MMO->isStore() || MMO->isVolatile() ||
+            !MMO->isUnordered())
+          return false;
+      }
+    }
+  }
+
+  if (WillPredicate) {
+    Register PredReg;
+    bool IsTrue = false;
+    if (!extractSimpleHexagonPred(*this, Cond, PredReg, IsTrue))
+      return false;
+    if (!isPredicable(MI))
+      return false;
+
+    int PredOpc = Hexagon::getPredOpcode(
+        MI.getOpcode(),
+        IsTrue ? Hexagon::PredSense_true : Hexagon::PredSense_false);
+    if (PredOpc < 0)
+      return false;
+
+    const MCInstrDesc &CurDesc = MI.getDesc();
+    const MCInstrDesc &PredDesc = get(PredOpc);
+    bool PredIsCondTfr =
+        PredOpc == Hexagon::A2_tfrt || PredOpc == Hexagon::A2_tfrf;
+    unsigned PredIdx = CurDesc.getNumDefs();
+    if (CurDesc.isVariadic() || PredDesc.isVariadic() ||
+        (PredDesc.isPseudo() && !PredIsCondTfr) ||
+        PredDesc.getNumDefs() != CurDesc.getNumDefs() ||
+        PredDesc.getNumOperands() != CurDesc.getNumOperands() + 1 ||
+        MI.getNumExplicitOperands() != CurDesc.getNumOperands())
+      return false;
+
+    // Require identical built-in implicit defs/uses (blocks GP-relative loads
+    // like L2_loadrubgp whose PredRel counterpart L4_ploadrubt_abs drops GP).
+    if (CurDesc.implicit_defs() != PredDesc.implicit_defs() ||
+        CurDesc.implicit_uses() != PredDesc.implicit_uses())
+      return false;
+
+    for (const MachineOperand &MO : MI.operands()) {
+      if (MO.isReg() && MO.isTied())
+        return false;
+    }
+    for (unsigned I = 0, E = PredDesc.getNumOperands(); I < E; ++I) {
+      if (PredDesc.getOperandConstraint(I, MCOI::TIED_TO) != -1)
+        return false;
+    }
+
+    // Validate exact operand compatibility & extender safety against PredDesc.
+    bool CurIsExtended = isSafeConstExtended(*this, MI);
+    const uint64_t PF = PredDesc.TSFlags;
+    bool PredExtendable =
+        ((PF >> HexagonII::ExtendablePos) & HexagonII::ExtendableMask) != 0;
+    bool PredExtended =
+        ((PF >> HexagonII::ExtendedPos) & HexagonII::ExtendedMask) != 0;
+    unsigned PredExtOpNum =
+        (PF >> HexagonII::ExtendableOpPos) & HexagonII::ExtendableOpMask;
+    if (PredExtended && !CurIsExtended)
+      return false;
+    if (CurIsExtended && !PredExtendable && !PredExtended)
+      return false;
+
+    for (unsigned OldI = 0, E = CurDesc.getNumOperands(); OldI < E; ++OldI) {
+      unsigned NewI = (OldI < PredIdx) ? OldI : (OldI + 1);
+      const MCOperandInfo &OldInfo = CurDesc.operands()[OldI];
+      const MCOperandInfo &NewInfo = PredDesc.operands()[NewI];
+      const MachineOperand &MO = MI.getOperand(OldI);
+      if (MO.isReg()) {
+        if (NewInfo.RegClass == -1 || !MO.getReg().isPhysical())
+          return false;
+        const TargetRegisterClass *NewRC =
+            RegInfo.getRegClass(NewInfo.RegClass);
+        if (!NewRC || !NewRC->contains(MO.getReg()))
+          return false;
+      } else if (MO.isImm()) {
+        if (NewInfo.RegClass != -1)
+          return false;
+        bool HasExtFlag =
+            (MO.getTargetFlags() & HexagonII::HMOTF_ConstExtended) != 0;
+        if (HasExtFlag && (!PredExtendable || NewI != PredExtOpNum))
+          return false;
+        if (PredExtendable && NewI == PredExtOpNum) {
+          // Do not predicate-hoist if predicating forces a new A4_ext constant
+          // extender (which eats an extra packet slot and bloats code size).
+          if (!CurIsExtended && !immFitsUnextended(PredDesc, MO.getImm()))
+            return false;
+        } else if (OldInfo.OperandType != NewInfo.OperandType) {
+          return false;
+        }
+      } else {
+        if (!PredExtendable || NewI != PredExtOpNum)
+          return false;
+      }
+    }
+
+    // Avoid breaking an NVJ-foldable compare+jump in DstMBB by introducing a
+    // new read of PredReg between the compare and jump.
+    bool PredLiveOut = llvm::any_of(
+        DstMBB.successors(),
+        [&](const MachineBasicBlock *Succ) { return Succ->isLiveIn(PredReg); });
+    if (!PredLiveOut) {
+      for (auto It = DstMBB.getFirstTerminator(); It != DstMBB.begin();) {
+        --It;
+        if (It->isDebugInstr() || It->isMetaInstruction() || It->isPosition())
+          continue;
+        if (It->isCall() || It->mayStore() || It->isInlineAsm())
+          break;
+        if (It->definesRegister(PredReg, &RegInfo)) {
+          if (isNVJCompareCandidate(*It))
+            return false;
+          break;
+        }
+        if (It->modifiesRegister(PredReg, &RegInfo))
+          break;
+      }
+    }
+  }
+
+  return true;
+}
+
+MachineBasicBlock::iterator HexagonInstrInfo::getSuperblockHoistInsertPoint(
+    MachineBasicBlock &DstMBB, const MachineInstr & /*MI*/, bool WillPredicate,
+    ArrayRef<MachineOperand> /*Cond*/) const {
+  MachineBasicBlock::iterator Term = DstMBB.getFirstTerminator();
+  if (WillPredicate || Term == DstMBB.begin() || Term == DstMBB.end())
+    return Term;
+
+  if (!PredOpcodeHasJMP_c(Term->getOpcode()) ||
+      Term->getNumExplicitOperands() < 2 || !Term->getOperand(0).isReg())
+    return Term;
+
+  Register PredReg = Term->getOperand(0).getReg();
+  if (!PredReg.isPhysical() || !Hexagon::PredRegsRegClass.contains(PredReg))
+    return Term;
+
+  for (const MachineBasicBlock *Succ : DstMBB.successors()) {
+    if (Succ->isLiveIn(PredReg))
+      return Term;
+  }
+
+  // Insert unpredicated hoisted instructions before an NVJ-candidate compare
+  // feeding the conditional jump so HexagonNewValueJump can still fuse them.
+  for (auto It = Term; It != DstMBB.begin();) {
+    --It;
+    if (It->isDebugInstr() || It->isMetaInstruction() || It->isPosition())
+      continue;
+    if (It->isCall() || It->mayStore() || It->isInlineAsm())
+      break;
+    if (It->definesRegister(PredReg, &RegInfo)) {
+      if (isNVJCompareCandidate(*It))
+        return It;
+      break;
+    }
+    if (It->modifiesRegister(PredReg, &RegInfo))
+      break;
+  }
+  return Term;
 }

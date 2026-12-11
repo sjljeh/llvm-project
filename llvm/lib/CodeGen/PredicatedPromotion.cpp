@@ -247,7 +247,8 @@ class PredicatedPromotionImpl {
         }
       }
 
-      if (!FwdIsPred && Fwd->definesRegister(DefReg, TRI) &&
+      if (!FwdIsPred && !TII->isPredicated(*Fwd) &&
+          Fwd->definesRegister(DefReg, TRI) &&
           !Fwd->readsRegister(DefReg, TRI))
         return true;
 

@@ -324,6 +324,24 @@ public:
   /// PredicateOperand.
   bool isPredicable(const MachineInstr &MI) const override;
 
+  /// Generic post-RA superblock hoisting hooks (DFA packet-headroom gated).
+  SuperblockHoistConfig
+  getSuperblockHoistConfig(const MachineFunction &MF) const override;
+  unsigned estimateBlockResourceCycles(
+      const MachineBasicBlock &MBB,
+      ArrayRef<const MachineInstr *> ExtraInsts = {}) const override;
+  bool extractInstrPredicate(
+      const MachineInstr &MI,
+      SmallVectorImpl<MachineOperand> &Pred) const override;
+  bool isSafeToHoistAcrossBranch(const MachineInstr &MI,
+                                 const MachineBasicBlock &SrcMBB,
+                                 const MachineBasicBlock &DstMBB,
+                                 bool WillPredicate,
+                                 ArrayRef<MachineOperand> Cond) const override;
+  MachineBasicBlock::iterator getSuperblockHoistInsertPoint(
+      MachineBasicBlock &DstMBB, const MachineInstr &MI, bool WillPredicate,
+      ArrayRef<MachineOperand> Cond) const override;
+
   /// Test if the given instruction should be considered a scheduling boundary.
   /// This primarily includes labels and terminators.
   bool isSchedulingBoundary(const MachineInstr &MI,

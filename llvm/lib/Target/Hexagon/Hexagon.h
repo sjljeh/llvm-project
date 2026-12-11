@@ -133,6 +133,8 @@ FunctionPass *createHexagonQFPOptimizer();
 FunctionPass *createHexagonPostRAHandleQFP();
 FunctionPass *createHexagonXQFloatGenerator();
 
+bool isHexagonSuperblockHoistEnabled();
+
 } // end namespace llvm;
 
 #endif
