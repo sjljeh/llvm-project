@@ -17,6 +17,7 @@
 #include "IA64MachineFunctionInfo.h"
 #include "IA64TargetObjectFile.h"
 #include "IA64TargetTransformInfo.h"
+#include "MCTargetDesc/IA64BaseInfo.h"
 #include "TargetInfo/IA64TargetInfo.h"
 #include "llvm/CodeGen/MachineScheduler.h"
 #include "llvm/CodeGen/Passes.h"
@@ -42,6 +43,10 @@ static cl::opt<bool> EnableIA64Pipeliner(
 static cl::opt<bool> EnableIA64RotatingSWP(
     "ia64-enable-rotating-swp", cl::init(true), cl::Hidden,
     cl::desc("Enable IA-64 rotating-register br.ctop software pipelining"));
+
+static cl::opt<bool> EnableIA64ScratchAntiDep(
+    "ia64-postra-scratch-antidep", cl::init(true), cl::Hidden,
+    cl::desc("Enable scratch-restricted post-RA ANTIDEP_ALL on IA-64"));
 
 bool llvm::isIA64IfCvtEnabled() { return EnableIA64IfCvt; }
 bool llvm::isIA64PipelinerEnabled() { return EnableIA64Pipeliner; }
@@ -213,74 +218,221 @@ IA64TargetMachine::getTargetTransformInfo(const Function &F) const {
   return TargetTransformInfo(std::make_unique<IA64TTIImpl>(this, F));
 }
 
-enum class IA64AntiDepPolicy : uint8_t {
-  None,
-  ScratchCritical,
-  Full,
-};
-
-static IA64AntiDepPolicy classifyIA64AntiDepPolicy(const MachineFunction &MF) {
+static bool shouldUseIA64ScratchAntiDep(const MachineFunction &MF) {
   if (MF.hasEHFunclets() || MF.empty() ||
       MF.getFunction().hasFnAttribute(Attribute::Naked))
-    return IA64AntiDepPolicy::None;
-  const IA64MachineFunctionInfo *IA64MFI =
-      MF.getInfo<IA64MachineFunctionInfo>();
-  unsigned NumIns = std::min(IA64MFI->getNumIns(), 8U);
-  for (const auto &LI : MF.front().liveins()) {
-    if (LI.PhysReg >= IA64::R32 && LI.PhysReg <= IA64::R39)
-      NumIns = std::max(NumIns, static_cast<unsigned>(LI.PhysReg - IA64::R32) + 1);
-  }
-  bool EntryHasFrameSetup = false;
-  bool NonEntryHasFrameSetup = false;
-  bool HasExistingAllocNeed =
-      IA64MFI->getHasCalls() || IA64MFI->getForceAlloc() ||
-      IA64MFI->getNeedsUnatSave() || IA64MFI->getNeedsPriUnatSave() ||
-      IA64MFI->getNeedsPrSave() || IA64MFI->getNeedsLcSave() ||
-      IA64MFI->getNumOuts() > 0;
+    return false;
   for (const MachineBasicBlock &MBB : MF) {
     for (const MachineInstr &MI : MBB) {
       unsigned Opc = MI.getOpcode();
       if (Opc == IA64::PSEUDO_GETREG || Opc == IA64::PSEUDO_SETREG)
-        return IA64AntiDepPolicy::None;
-      if (MI.isCall() && Opc != IA64::PSEUDO_CHKSTK &&
-          Opc != IA64::PSEUDO_CHKSTK_REG && Opc != IA64::PSEUDO_TAIL_CALL)
-        HasExistingAllocNeed = true;
-      if (MI.getFlag(MachineInstr::FrameSetup)) {
-        if (&MBB == &MF.front())
-          EntryHasFrameSetup = true;
-        else
-          NonEntryHasFrameSetup = true;
-      }
-      if (!HasExistingAllocNeed) {
-        for (const MachineOperand &MO : MI.operands()) {
-          if (!MO.isReg() || !MO.getReg().isPhysical())
-            continue;
-          MCRegister Reg = MO.getReg().asMCReg();
-          if ((Reg >= IA64::R32 + NumIns && Reg <= IA64::R111) ||
-              (Reg >= IA64::OUT0 && Reg <= IA64::OUT7)) {
-            HasExistingAllocNeed = true;
-            break;
-          }
-        }
-      }
+        return false;
     }
   }
-  // In shrink-wrapped functions and zero-alloc scratch-only leaf functions,
-  // run ANTIDEP_CRITICAL strictly restricted to caller-saved scratch registers
-  // (GR_SCRATCH + PR_SCRATCH) so WAW/WAR stalls break without ever forcing
-  // `alloc`, touching stacked registers before prologue, or spilling CSRs.
-  if ((!EntryHasFrameSetup && NonEntryHasFrameSetup) ||
-      (!HasExistingAllocNeed && !EntryHasFrameSetup))
-    return IA64AntiDepPolicy::ScratchCritical;
-  return IA64AntiDepPolicy::Full;
+  return true;
 }
 
 namespace {
 
+/// IA-64 Post-RA scheduling strategy extending PostGenericScheduler with
+/// lightweight EPIC M/I slot complementarity and 4th-op spillover tie-breakers.
+class IA64PostRASchedStrategy : public PostGenericScheduler {
+  unsigned CurCycle = ~0U;
+  unsigned MCnt = 0;
+  unsigned ICnt = 0;
+  unsigned ACnt = 0;
+  unsigned FCnt = 0;
+  unsigned BCnt = 0;
+  unsigned IssueWidth = 6;
+
+  static IA64::UnitKind getUnitKindForSU(const SUnit *SU) {
+    if (!SU || !SU->isInstr())
+      return IA64::UnitNone;
+    const MachineInstr *MI = SU->getInstr();
+    if (!MI || MI->isPseudo() || MI->isDebugInstr() || MI->isMetaInstruction())
+      return IA64::UnitNone;
+    return IA64::getUnitKind(MI->getDesc().TSFlags);
+  }
+
+public:
+  explicit IA64PostRASchedStrategy(const MachineSchedContext *C)
+      : PostGenericScheduler(C) {}
+
+  void initialize(ScheduleDAGMI *Dag) override {
+    PostGenericScheduler::initialize(Dag);
+    CurCycle = ~0U;
+    MCnt = ICnt = ACnt = FCnt = BCnt = 0;
+    const auto &ST = DAG->MF.getSubtarget<IA64Subtarget>();
+    IssueWidth = ST.isPoulson() ? 12U : 6U;
+  }
+
+  void schedNode(SUnit *SU, bool IsTopNode) override {
+    PostGenericScheduler::schedNode(SU, IsTopNode);
+    if (!IsTopNode)
+      return;
+    // If Top.bumpNode(SU) finished the cycle (CurrMOps reset to 0), SU belonged
+    // to the previous cycle; start the new cycle cleanly with zero counts.
+    if (Top.getCurrMOps() == 0) {
+      CurCycle = Top.getCurrCycle();
+      MCnt = ICnt = ACnt = FCnt = BCnt = 0;
+      return;
+    }
+    unsigned Now = Top.getCurrCycle();
+    if (Now != CurCycle) {
+      CurCycle = Now;
+      MCnt = ICnt = ACnt = FCnt = BCnt = 0;
+    }
+    switch (getUnitKindForSU(SU)) {
+    case IA64::UnitM:
+      ++MCnt;
+      break;
+    case IA64::UnitI:
+      ++ICnt;
+      break;
+    case IA64::UnitA:
+      ++ACnt;
+      break;
+    case IA64::UnitF:
+      ++FCnt;
+      break;
+    case IA64::UnitB:
+      ++BCnt;
+      break;
+    default:
+      break;
+    }
+  }
+
+protected:
+  bool tryCandidate(SchedCandidate &Cand, SchedCandidate &TryCand) override {
+    if (!Cand.isValid()) {
+      TryCand.Reason = FirstValid;
+      return true;
+    }
+
+    if (tryLess(Top.getLatencyStallCycles(TryCand.SU),
+                Top.getLatencyStallCycles(Cand.SU), TryCand, Cand, Stall))
+      return TryCand.Reason != NoCand;
+
+    unsigned CandZoneCluster = Cand.AtTop ? TopClusterID : BotClusterID;
+    unsigned TryCandZoneCluster = TryCand.AtTop ? TopClusterID : BotClusterID;
+    bool CandIsClusterSucc =
+        isTheSameCluster(CandZoneCluster, Cand.SU->ParentClusterIdx);
+    bool TryCandIsClusterSucc =
+        isTheSameCluster(TryCandZoneCluster, TryCand.SU->ParentClusterIdx);
+    if (tryGreater(TryCandIsClusterSucc, CandIsClusterSucc, TryCand, Cand,
+                   Cluster))
+      return TryCand.Reason != NoCand;
+
+    if (tryLess(TryCand.ResDelta.CritResources, Cand.ResDelta.CritResources,
+                TryCand, Cand, ResourceReduce))
+      return TryCand.Reason != NoCand;
+    if (tryGreater(TryCand.ResDelta.DemandedResources,
+                   Cand.ResDelta.DemandedResources, TryCand, Cand,
+                   ResourceDemand))
+      return TryCand.Reason != NoCand;
+
+    if (Cand.AtTop == TryCand.AtTop) {
+      if (Cand.Policy.ReduceLatency &&
+          tryLatency(TryCand, Cand, Cand.AtTop ? Top : Bot))
+        return TryCand.Reason != NoCand;
+    }
+
+    if (Cand.AtTop && TryCand.AtTop) {
+      unsigned Now = Top.getCurrCycle();
+      unsigned CurM = (Now == CurCycle) ? MCnt : 0;
+      unsigned CurI = (Now == CurCycle) ? ICnt : 0;
+      unsigned CurA = (Now == CurCycle) ? ACnt : 0;
+      unsigned CurF = (Now == CurCycle) ? FCnt : 0;
+      unsigned CurB = (Now == CurCycle) ? BCnt : 0;
+      unsigned CurTotal = CurM + CurI + CurA + CurF + CurB;
+
+      auto slotComplementScore = [&](IA64::UnitKind U) -> int {
+        // 1. Break M-port bursts (e.g. st+st or ld+ld) by preferring an I/A
+        //    op to fill the bundle's I-slot instead of spilling a 3rd M-op.
+        if (CurM >= 2 && CurI == 0 && CurA == 0) {
+          if (U == IA64::UnitI)
+            return 3;
+          if (U == IA64::UnitA)
+            return 2;
+          if (U == IA64::UnitF)
+            return 1;
+          if (U == IA64::UnitM)
+            return -2;
+          return 0;
+        }
+        // 2. Break I-port bursts by preferring M/A to fill the M-slot.
+        if (CurI >= 2 && CurM == 0 && CurA == 0) {
+          if (U == IA64::UnitM)
+            return 3;
+          if (U == IA64::UnitA)
+            return 2;
+          if (U == IA64::UnitF)
+            return 1;
+          if (U == IA64::UnitI)
+            return -2;
+          return 0;
+        }
+        // 3. Seed Slot 0 M-unit when a bundle currently has only 1 I/A op.
+        if (CurTotal == 1 && CurM == 0 && (CurI + CurA) == 1) {
+          if (U == IA64::UnitM)
+            return 2;
+          if (U == IA64::UnitA)
+            return 1;
+          return 0;
+        }
+        // 4. Starting Bundle 1 of a 6-wide cycle: balance M/I slots.
+        if (CurTotal == 3 && IssueWidth == 6) {
+          if (CurM >= 2 && CurI == 0) {
+            if (U == IA64::UnitI)
+              return 2;
+            if (U == IA64::UnitA)
+              return 1;
+            if (U == IA64::UnitM)
+              return -1;
+          } else if (CurM == 0) {
+            if (U == IA64::UnitM)
+              return 2;
+            if (U == IA64::UnitA)
+              return 1;
+          }
+        }
+        return 0;
+      };
+
+      int TrySlotScore = slotComplementScore(getUnitKindForSU(TryCand.SU));
+      int CandSlotScore = slotComplementScore(getUnitKindForSU(Cand.SU));
+      if (tryGreater(TrySlotScore, CandSlotScore, TryCand, Cand,
+                     ResourceDemand))
+        return TryCand.Reason != NoCand;
+
+      // On the 4th op of a 6-wide cycle, prefer the lower-slack (higher
+      // height) candidate so critical ops issue ahead of slack spillover ops.
+      if (CurTotal == 3 && IssueWidth == 6) {
+        if (tryGreater(static_cast<int>(TryCand.SU->getHeight()),
+                       static_cast<int>(Cand.SU->getHeight()), TryCand, Cand,
+                       BotHeightReduce))
+          return TryCand.Reason != NoCand;
+      }
+    }
+
+    if (TryCand.SU->NodeNum < Cand.SU->NodeNum) {
+      TryCand.Reason = NodeOrder;
+      return true;
+    }
+
+    return false;
+  }
+};
+
 /// Owns a RegisterClassInfo restricted strictly to IA-64 volatile caller-saved
-/// scratch registers (GR_SCRATCH + PR_SCRATCH) for CriticalAntiDepBreaker on
-/// leaf and shrink-wrapped functions. Constructed before ScheduleDAGMI and
-/// destroyed after ScheduleDAGMI so AntiDepBreaker's reference remains valid.
+/// scratch registers (GR_SCRATCH: r14..r31, PR_SCRATCH: p6..p15, FR_SCRATCH:
+/// f6..f15) for AggressiveAntiDepBreaker (ANTIDEP_ALL). Because stacked
+/// registers (r32..r127), all CSRs, and rotating FRs (f32..f127) are marked
+/// reserved in ScratchRCI, ANTIDEP_ALL guarantees delta-sof == 0 and never
+/// forces `alloc` on leaf functions or touches pre-prologue stacked frames.
+/// Constructed before ScheduleDAGMI and destroyed after ScheduleDAGMI so
+/// AntiDepBreaker's reference remains valid.
 struct IA64ScratchRCIHolder {
   RegisterClassInfo ScratchRCI;
   RegisterClassInfo *SavedRCI = nullptr;
@@ -293,7 +445,8 @@ struct IA64ScratchRCIHolder {
     BitVector ScratchReserved = MRI.getReservedRegs();
     for (unsigned R = 1, E = TRI->getNumRegs(); R != E; ++R) {
       if (!IA64::GR_SCRATCHRegClass.contains(R) &&
-          !IA64::PR_SCRATCHRegClass.contains(R))
+          !IA64::PR_SCRATCHRegClass.contains(R) &&
+          !IA64::FR_SCRATCHRegClass.contains(R))
         ScratchReserved.set(R);
     }
     ScratchRCI.updateReservedRegs(ScratchReserved);
@@ -310,12 +463,14 @@ struct IA64ScratchRCIHolder {
 class IA64ScratchAntiDepScheduleDAGMI : private IA64ScratchRCIHolder,
                                         public ScheduleDAGMI {
 public:
-  explicit IA64ScratchAntiDepScheduleDAGMI(MachineSchedContext *C)
+  explicit IA64ScratchAntiDepScheduleDAGMI(
+      MachineSchedContext *C,
+      TargetSubtargetInfo::AntiDepBreakMode Mode =
+          TargetSubtargetInfo::ANTIDEP_ALL)
       : IA64ScratchRCIHolder(C),
-        ScheduleDAGMI(C, std::make_unique<PostGenericScheduler>(C),
-                      /*RemoveKillFlags=*/true,
-                      TargetSubtargetInfo::ANTIDEP_CRITICAL) {
-    // AntiDepState has bound CriticalAntiDepBreaker to ScratchRCI; restore
+        ScheduleDAGMI(C, std::make_unique<IA64PostRASchedStrategy>(C),
+                      /*RemoveKillFlags=*/true, Mode) {
+    // AntiDepState has bound AntiDepBreaker to ScratchRCI; restore
     // C->RegClassInfo immediately so external callers stay untouched.
     C->RegClassInfo = SavedRCI;
     SavedRCI = nullptr;
@@ -334,25 +489,24 @@ IA64TargetMachine::createMachineScheduler(MachineSchedContext *C) const {
 
 ScheduleDAGInstrs *
 IA64TargetMachine::createPostMachineScheduler(MachineSchedContext *C) const {
-  const IA64Subtarget &ST = C->MF->getSubtarget<IA64Subtarget>();
   TargetSubtargetInfo::AntiDepBreakMode AntiDepMode = getPostRABreakAntiDeps();
   ScheduleDAGMI *DAG = nullptr;
-  if (AntiDepMode == TargetSubtargetInfo::ANTIDEP_NONE &&
-      C->MF->getRegInfo().tracksLiveness()) {
-    switch (classifyIA64AntiDepPolicy(*C->MF)) {
-    case IA64AntiDepPolicy::None:
-      break;
-    case IA64AntiDepPolicy::ScratchCritical:
-      DAG = new IA64ScratchAntiDepScheduleDAGMI(C);
-      break;
-    case IA64AntiDepPolicy::Full:
-      AntiDepMode = ST.getAntiDepBreakMode();
-      break;
+  if (C->MF->getRegInfo().tracksLiveness() &&
+      shouldUseIA64ScratchAntiDep(*C->MF)) {
+    if (AntiDepMode == TargetSubtargetInfo::ANTIDEP_NONE &&
+        EnableIA64ScratchAntiDep) {
+      DAG = new IA64ScratchAntiDepScheduleDAGMI(
+          C, TargetSubtargetInfo::ANTIDEP_ALL);
+    } else if (AntiDepMode != TargetSubtargetInfo::ANTIDEP_NONE) {
+      // Even under explicit CLI override, keep anti-dep breaking restricted to
+      // scratch registers so delta-sof == 0 and CSR/rotating safety hold.
+      DAG = new IA64ScratchAntiDepScheduleDAGMI(C, AntiDepMode);
     }
   }
   if (!DAG) {
-    DAG = new ScheduleDAGMI(C, std::make_unique<PostGenericScheduler>(C),
-                            /*RemoveKillFlags=*/true, AntiDepMode);
+    DAG = new ScheduleDAGMI(C, std::make_unique<IA64PostRASchedStrategy>(C),
+                            /*RemoveKillFlags=*/true,
+                            TargetSubtargetInfo::ANTIDEP_NONE);
   }
   DAG->addMutation(IA64Subtarget::createMacroFusionDAGMutation());
   DAG->addMutation(IA64Subtarget::createMemoryHazardDAGMutation());

@@ -2493,6 +2493,9 @@ public:
     unsigned RequireHeadroomBelowProbPct = 0;
     unsigned MaxTraceLength = 4;
     unsigned MaxHoistsPerEdge = 4;
+    bool AllowScratchRename = false;
+    bool AllowTargetReservedDefs = false;
+    bool PreferUnpredicatedOverPredicated = false;
   };
 
   /// Return target policy for generic hyperblock formation.
@@ -2590,6 +2593,28 @@ public:
       MachineBasicBlock &DstMBB, const MachineInstr &MI, bool WillPredicate,
       ArrayRef<MachineOperand> Cond) const {
     return DstMBB.getFirstTerminator();
+  }
+
+  /// Return an optional register class of volatile caller-saved scratch
+  /// registers safe for local single-BB destination renaming in
+  /// SuperblockHoist when \c SuperblockHoistConfig::AllowScratchRename is set.
+  /// Returning nullptr disables scratch renaming for \p MI / \p OrigReg.
+  virtual const TargetRegisterClass *
+  getSuperblockHoistScratchRC(const MachineFunction &MF,
+                              const MachineInstr &MI,
+                              MCRegister OrigReg) const {
+    return nullptr;
+  }
+
+  /// Return true if reserved physical register \p Reg defined by \p MI may be
+  /// hoisted unpredicated across \p DstMBB -> \p SrcMBB (for example, target
+  /// outgoing call-argument registers proven dead along \p SideExitMBB) when
+  /// \c SuperblockHoistConfig::AllowTargetReservedDefs is enabled.
+  virtual bool isSafeReservedDefForSuperblockHoist(
+      MCRegister Reg, const MachineInstr &MI, const MachineBasicBlock &SrcMBB,
+      const MachineBasicBlock &DstMBB,
+      const MachineBasicBlock &SideExitMBB) const {
+    return false;
   }
 
 private:

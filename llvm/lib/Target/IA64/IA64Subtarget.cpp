@@ -84,12 +84,11 @@ void IA64Subtarget::overridePostRASchedPolicy(
 
 void IA64Subtarget::getCriticalPathRCs(RegClassVector &CriticalPathRCs) const {
   CriticalPathRCs.clear();
-  // Focus GR and PR anti-dep breaking on the critical path so round-robin
-  // renaming does not needlessly inflate stacked GR count (`sof`) on cold
-  // side chains, while freely breaking FR anti-dependencies across 106 scratch
-  // floating-point registers.
-  CriticalPathRCs.push_back(&IA64::GRRegClass);
-  CriticalPathRCs.push_back(&IA64::PRRegClass);
+  // Leave CriticalPathRCs empty: IA64TargetMachine binds post-RA ANTIDEP_ALL
+  // strictly to a scratch-only RegisterClassInfo (GR_SCRATCH + PR_SCRATCH +
+  // FR_SCRATCH), so aggressive anti-dep breaking can eliminate all GR/PR/FR
+  // false WAW/WAR chains across volatile scratch registers without ever
+  // allocating stacked locals (`sof`), callee-saved registers, or rotating FRs.
 }
 
 namespace {

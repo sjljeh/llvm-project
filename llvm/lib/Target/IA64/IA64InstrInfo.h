@@ -175,6 +175,13 @@ public:
                                  const MachineBasicBlock &DstMBB,
                                  bool WillPredicate,
                                  ArrayRef<MachineOperand> Cond) const override;
+  const TargetRegisterClass *
+  getSuperblockHoistScratchRC(const MachineFunction &MF, const MachineInstr &MI,
+                              MCRegister OrigReg) const override;
+  bool isSafeReservedDefForSuperblockHoist(
+      MCRegister Reg, const MachineInstr &MI, const MachineBasicBlock &SrcMBB,
+      const MachineBasicBlock &DstMBB,
+      const MachineBasicBlock &SideExitMBB) const override;
 
   // Memory addressing, disjointness & clustering hooks.
   bool isPostIncrement(const MachineInstr &MI) const override;

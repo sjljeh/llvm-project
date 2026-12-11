@@ -73,6 +73,11 @@ static cl::opt<bool> EnableCrossGroupDPBundler(
     cl::desc("Enable boundary-conditioned cross-stop-group shortest-path DP "
              "bundler on IA-64"));
 
+static cl::opt<bool> EnableCrossGroupBalance(
+    "ia64-cross-group-balance", cl::init(true), cl::Hidden,
+    cl::desc("Enable pre-DP cross-stop-group 1-op deferral and pull-up "
+             "balancing on IA-64"));
+
 namespace {
 
 enum class MicroArch : uint8_t {
@@ -3021,6 +3026,630 @@ GroupPlan solveLargeGroupClean(ArrayRef<PendingInst> Group, uint8_t InParity,
   return Plan;
 }
 
+struct StopGroupInfo {
+  unsigned Start = 0;
+  unsigned End = 0;
+  bool StopAfterGroup = false;
+  bool HasMustBeFirst = false;
+  bool HasMustBeLast = false;
+  bool HasFrameSetup = false;
+  bool HasFrameDestroy = false;
+  bool HasSpRestore = false;
+  bool HasChkS = false;
+  bool HasRealBranch = false;
+};
+
+bool isOneCyclePureIntIOp(unsigned Opc) {
+  switch (Opc) {
+  case IA64::ZXT1:
+  case IA64::ZXT2:
+  case IA64::ZXT4:
+  case IA64::SXT1:
+  case IA64::SXT2:
+  case IA64::SXT4:
+  case IA64::EXTR:
+  case IA64::EXTR_U:
+  case IA64::DEP_Z:
+  case IA64::DEP_Z_IMM:
+  case IA64::DEP_IMM1:
+  case IA64::DEP:
+  case IA64::SHRP:
+  case IA64::SHL:
+  case IA64::SHR:
+  case IA64::SHR_U:
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool isGPRestoreADDS(const MachineInstr &MI) {
+  return MI.getOpcode() == IA64::ADDS && MI.getNumOperands() >= 4 &&
+         MI.getOperand(0).isReg() && MI.getOperand(0).isDef() &&
+         MI.getOperand(0).getReg() == IA64::R1 && MI.getOperand(1).isImm() &&
+         MI.getOperand(1).getImm() == 0 && MI.getOperand(3).isReg() &&
+         MI.getOperand(3).getReg() == IA64::P0;
+}
+
+bool hasNoRegOverlap(const MachineInstr &A, const MachineInstr &B,
+                     const TargetRegisterInfo *TRI) {
+  for (const MachineOperand &MOA : A.operands()) {
+    if (MOA.isRegMask())
+      return false;
+  }
+  for (const MachineOperand &MOB : B.operands()) {
+    if (MOB.isRegMask())
+      return false;
+  }
+  for (const MachineOperand &MOA : A.operands()) {
+    if (!MOA.isReg() || !MOA.getReg().isPhysical())
+      continue;
+    MCRegister RA = MOA.getReg().asMCReg();
+    if (isConstantHardwiredReg(RA))
+      continue;
+    for (const MachineOperand &MOB : B.operands()) {
+      if (!MOB.isReg() || !MOB.getReg().isPhysical())
+        continue;
+      MCRegister RB = MOB.getReg().asMCReg();
+      if (isConstantHardwiredReg(RB))
+        continue;
+      if ((MOA.isDef() || MOB.isDef()) && TRI->regsOverlap(RA, RB))
+        return false;
+    }
+  }
+  return true;
+}
+
+bool checkStopGroupNoDVs(ArrayRef<const MachineInstr *> Ops,
+                         const IA64InstrInfo *TII) {
+  IA64MCChecker Chk;
+  SmallVector<std::string, 2> Diags;
+  for (const MachineInstr *MI : Ops) {
+    MCInst TmpMC;
+    IA64MCInstLower::lowerToTempMCInst(*MI, TmpMC);
+    if (Chk.hasInstructionsInGroup() &&
+        (Chk.checkInstruction(TmpMC, *TII, Diags) ||
+         Chk.requiresStopAfterPrev()))
+      return false;
+    Chk.recordInstruction(TmpMC, *TII);
+  }
+  return true;
+}
+
+/// Return true if \p Ops (1 <= size <= 3) can pack into a single non-mid-stop
+/// bundle with zero intra-bundle dispersal split, preserving branch ordering.
+bool groupFitsSingleBundle(ArrayRef<PendingInst> Ops,
+                           const DispersalLimits &Limits) {
+  const unsigned K = static_cast<unsigned>(Ops.size());
+  if (K == 0 || K > 3)
+    return false;
+
+  std::array<unsigned, 3> Perm = {0, 1, 2};
+  do {
+    // Never reorder real branches relative to each other or before non-branches
+    // when checking single-bundle feasibility.
+    bool OrderOK = true;
+    int LastBrOrig = -1;
+    bool SeenBr = false;
+    for (unsigned I = 0; I < K; ++I) {
+      unsigned Idx = Perm[I];
+      if (Ops[Idx].IsRealBranch) {
+        if (static_cast<int>(Idx) < LastBrOrig) {
+          OrderOK = false;
+          break;
+        }
+        LastBrOrig = static_cast<int>(Idx);
+        SeenBr = true;
+      } else if (SeenBr) {
+        OrderOK = false;
+        break;
+      }
+    }
+    if (!OrderOK)
+      continue;
+
+    PendingInst Ordered[3];
+    for (unsigned I = 0; I < K; ++I)
+      Ordered[I] = Ops[Perm[I]];
+
+    for (uint8_t BaseT : GroupPackTemplates) {
+      if (Limits.AvoidBBB && BaseT == 0x16)
+        continue;
+      const IA64::TemplateInfo &TI = IA64::getTemplateInfo(BaseT);
+      const bool IsMLX = (TI.SlotUnits[1] == IA64::UnitL);
+      const unsigned NumSlots = IsMLX ? 2U : 3U;
+      if (K > NumSlots)
+        continue;
+
+      // Enumerate strictly increasing slot assignments for K ops in NumSlots.
+      auto trySlots = [&](const unsigned (&Slots)[3]) -> bool {
+        bool HasNonBr = false;
+        for (unsigned I = 0; I < K; ++I) {
+          const PendingInst &P = Ordered[I];
+          unsigned S = Slots[I];
+          IA64::UnitKind SU = (IsMLX && S == 1) ? IA64::UnitX : TI.SlotUnits[S];
+          if (!IA64::unitFitsSlot(P.Unit, SU))
+            return false;
+          if (P.MustBeSlot2 && S != NumSlots - 1)
+            return false;
+          if (!P.IsRealBranch)
+            HasNonBr = true;
+        }
+        BundleMatch M;
+        M.Template = BaseT;
+        M.Count = K;
+        for (unsigned I = 0; I < K; ++I)
+          M.Slots[I] = Slots[I];
+        M.EndsGroup = true;
+        DispersalState S;
+        S.BundlesInCycle = 1;
+        addSlotsToDispersal(S, BaseT, ArrayRef(Ordered, K), M, 0, NumSlots,
+                            Limits);
+        return fitsInCycle(S, Limits, /*IsFourth=*/false, HasNonBr);
+      };
+
+      if (K == 1) {
+        for (unsigned S0 = 0; S0 < NumSlots; ++S0) {
+          unsigned Slots[3] = {S0, 0, 0};
+          if (trySlots(Slots))
+            return true;
+        }
+      } else if (K == 2) {
+        for (unsigned S0 = 0; S0 < NumSlots; ++S0) {
+          for (unsigned S1 = S0 + 1; S1 < NumSlots; ++S1) {
+            unsigned Slots[3] = {S0, S1, 0};
+            if (trySlots(Slots))
+              return true;
+          }
+        }
+      } else {
+        unsigned Slots[3] = {0, 1, 2};
+        if (trySlots(Slots))
+          return true;
+      }
+    }
+  } while (std::next_permutation(Perm.begin(), Perm.begin() + K));
+
+  return false;
+}
+
+bool canDeferOpToNextGroup(const SmallVectorImpl<PendingInst> &Pending,
+                           const SmallVectorImpl<StopGroupInfo> &Groups,
+                           unsigned GIdx, unsigned YIdx,
+                           const IA64InstrInfo *TII,
+                           const TargetRegisterInfo *TRI,
+                           const DispersalLimits &Limits) {
+  const StopGroupInfo &G = Groups[GIdx];
+  const StopGroupInfo &NextG = Groups[GIdx + 1];
+  const unsigned K = G.End - G.Start;
+  const unsigned NextK = NextG.End - NextG.Start;
+  if (K < 2 || K > 12 || NextK == 0 || NextK >= 12)
+    return false;
+  if (G.HasChkS || NextG.HasChkS || G.HasFrameSetup || G.HasFrameDestroy ||
+      G.HasSpRestore || NextG.HasFrameSetup || NextG.HasFrameDestroy ||
+      NextG.HasSpRestore || G.HasMustBeLast || G.HasRealBranch ||
+      NextG.HasMustBeFirst)
+    return false;
+
+  const PendingInst &Y = Pending[YIdx];
+  const MachineInstr &MY = *Y.MI;
+  if (Y.MustBeFirst || Y.MustBeLast || Y.MustBeSlot2 || Y.IsRealBranch ||
+      Y.IsChkS || Y.IsFrameSetup || Y.IsFrameDestroy || Y.IsEpilogueSpRestore ||
+      Y.IsNopX)
+    return false;
+  if (MY.isCall() || MY.isBranch() || MY.isReturn() || MY.isTerminator() ||
+      MY.isInlineAsm() || MY.getDesc().isTrap() ||
+      MY.hasUnmodeledSideEffects() || MY.mayLoadOrStore() || MY.isCompare())
+    return false;
+
+  // Restrict deferral to strictly 1-cycle pure GR ALU/mov/ext/shift ops so
+  // deferring across one stop boundary adds 0 stall cycles on G+2.
+  const bool IsOneCycle =
+      (Y.Unit == IA64::UnitA) ||
+      (Y.Unit == IA64::UnitI && isOneCyclePureIntIOp(MY.getOpcode()));
+  if (!IsOneCycle)
+    return false;
+
+  SmallVector<MCRegister, 2> YDefs;
+  for (const MachineOperand &MO : MY.operands()) {
+    if (MO.isRegMask())
+      return false;
+    if (!MO.isReg() || !MO.isDef() || !MO.getReg().isPhysical())
+      continue;
+    MCRegister R = MO.getReg().asMCReg();
+    if (isConstantHardwiredReg(R))
+      continue;
+    if (!IA64::GRRegClass.contains(R) || R == IA64::R12 || R == IA64::R13)
+      return false;
+    YDefs.push_back(R);
+  }
+  if (YDefs.empty())
+    return false;
+
+  // Must have zero register overlap with all remaining ops in G (prevents WAR,
+  // RAW, and WAW inversions across the stop boundary) and legally swap past
+  // all later ops in G.
+  for (unsigned I = G.Start; I < G.End; ++I) {
+    if (I == YIdx)
+      continue;
+    if (!hasNoRegOverlap(*Pending[I].MI, MY, TRI))
+      return false;
+    if (I > YIdx && !canSwapInGroup(Pending[YIdx], Pending[I], TII, TRI))
+      return false;
+  }
+
+  // Must not introduce RAW, WAW, or predicate hazards when placed at the start
+  // of NextG (before all existing ops in NextG).
+  SmallVector<const MachineInstr *, 12> TrialNextOps;
+  TrialNextOps.push_back(&MY);
+  for (unsigned I = NextG.Start; I < NextG.End; ++I) {
+    const MachineInstr &W = *Pending[I].MI;
+    if (Y.QualPred != 0 && W.modifiesRegister(IA64::P0 + Y.QualPred, TRI))
+      return false;
+    for (MCRegister D : YDefs) {
+      for (unsigned OpI = 0, OpE = W.getNumOperands(); OpI < OpE; ++OpI) {
+        const MachineOperand &MO = W.getOperand(OpI);
+        if (MO.isRegMask()) {
+          if (D != IA64::R1 && MO.clobbersPhysReg(D) &&
+              !W.readsRegister(D, TRI))
+            return false;
+          continue;
+        }
+        if (!MO.isReg() || !MO.getReg().isPhysical())
+          continue;
+        if (!TRI->regsOverlap(MO.getReg(), D))
+          continue;
+        if (MO.isDef())
+          return false;
+        if (MO.isUse() && (!MO.isImplicit() || !W.isCall()))
+          return false;
+      }
+    }
+    TrialNextOps.push_back(&W);
+  }
+
+  if (!checkStopGroupNoDVs(TrialNextOps, TII))
+    return false;
+
+  // On Itanium 1 (Merced), ALU -> MADDR has 2-cycle latency; avoid deferring
+  // into a branch group or right before a G+2 memory op reading YDefs.
+  if (Limits.Arch == MicroArch::Merced) {
+    if (NextG.HasRealBranch)
+      return false;
+    if (GIdx + 2 < Groups.size()) {
+      const StopGroupInfo &G2 = Groups[GIdx + 2];
+      for (unsigned I = G2.Start; I < G2.End; ++I) {
+        const MachineInstr &M2 = *Pending[I].MI;
+        if (!M2.mayLoadOrStore())
+          continue;
+        for (MCRegister D : YDefs) {
+          if (M2.readsRegister(D, TRI))
+            return false;
+        }
+      }
+    }
+  }
+
+  return true;
+}
+
+bool canPullUpOpToPrevGroup(const SmallVectorImpl<PendingInst> &Pending,
+                            const SmallVectorImpl<StopGroupInfo> &Groups,
+                            unsigned GIdx, unsigned YIdx,
+                            const IA64InstrInfo *TII,
+                            const TargetRegisterInfo *TRI,
+                            const DispersalLimits &Limits) {
+  const StopGroupInfo &G = Groups[GIdx];
+  const StopGroupInfo &NextG = Groups[GIdx + 1];
+  const unsigned K = G.End - G.Start;
+  const unsigned NextK = NextG.End - NextG.Start;
+  if (K == 0 || K >= 12 || NextK == 0 || NextK > 12)
+    return false;
+  if (G.HasChkS || NextG.HasChkS || G.HasFrameSetup || G.HasFrameDestroy ||
+      G.HasSpRestore || NextG.HasFrameSetup || NextG.HasFrameDestroy ||
+      NextG.HasSpRestore || G.HasMustBeLast || G.HasRealBranch ||
+      NextG.HasMustBeFirst)
+    return false;
+
+  const PendingInst &Y = Pending[YIdx];
+  const MachineInstr &MY = *Y.MI;
+  if (Y.MustBeFirst || Y.MustBeLast || Y.MustBeSlot2 || Y.IsRealBranch ||
+      Y.IsChkS || Y.IsFrameSetup || Y.IsFrameDestroy || Y.IsEpilogueSpRestore ||
+      Y.IsNopX)
+    return false;
+  if (MY.isCall() || MY.isBranch() || MY.isReturn() || MY.isTerminator() ||
+      MY.isInlineAsm() || MY.getDesc().isTrap() ||
+      MY.hasUnmodeledSideEffects() || MY.mayStore() ||
+      isChkAOpcode(MY.getOpcode()) || IA64::isCheckLoad(Y.TSFlags))
+    return false;
+  for (const MachineOperand &MO : MY.operands()) {
+    if (MO.isRegMask())
+      return false;
+  }
+
+  const bool YIsLoad = MY.mayLoad();
+  if (YIsLoad && !isPureNonOrderedLoad(MY, Y.TSFlags))
+    return false;
+
+  auto hasVolatileOrAtomicMMO = [](const MachineInstr &MI) -> bool {
+    for (const MachineMemOperand *MMO : MI.memoperands()) {
+      if (MMO->isVolatile() || MMO->isAtomic())
+        return true;
+    }
+    return false;
+  };
+
+  // Must legally bubble backward past [NextG.Start, YIdx).
+  for (unsigned I = NextG.Start; I < YIdx; ++I) {
+    const MachineInstr &P = *Pending[I].MI;
+    if (!canSwapInGroup(Pending[I], Y, TII, TRI))
+      return false;
+    if (YIsLoad) {
+      if (P.hasOrderedMemoryRef() || P.hasUnmodeledSideEffects() ||
+          hasVolatileOrAtomicMMO(P))
+        return false;
+      if (P.mayStore() &&
+          (!isNonOrderedMemOp(P, Pending[I].TSFlags) ||
+           !TII->areMemAccessesTriviallyDisjoint(P, MY)))
+        return false;
+    }
+  }
+
+  // Must have zero register/memory/ordering/ALAT hazard and zero DVs with G.
+  SmallVector<const MachineInstr *, 12> TrialGOps;
+  for (unsigned I = G.Start; I < G.End; ++I) {
+    const MachineInstr &W = *Pending[I].MI;
+    if (W.hasUnmodeledSideEffects() || W.isInlineAsm() || W.getDesc().isTrap())
+      return false;
+    if (!hasNoRegOverlap(W, MY, TRI))
+      return false;
+    if (YIsLoad) {
+      if (W.hasOrderedMemoryRef() || hasVolatileOrAtomicMMO(W))
+        return false;
+      if (W.mayStore() &&
+          (!isNonOrderedMemOp(W, Pending[I].TSFlags) ||
+           !TII->areMemAccessesTriviallyDisjoint(W, MY)))
+        return false;
+      // Itanium 1 (Merced) ALAT restriction: never co-issue an advanced load
+      // with `ld.c` or `chk.a` in the same instruction group.
+      if (Limits.Arch == MicroArch::Merced &&
+          (IA64::isCheckLoad(Pending[I].TSFlags) ||
+           isChkAOpcode(W.getOpcode())))
+        return false;
+    }
+    TrialGOps.push_back(&W);
+  }
+  TrialGOps.push_back(&MY);
+
+  return checkStopGroupNoDVs(TrialGOps, TII);
+}
+
+/// Pre-DP cross-stop-group 1-op balancing: safely defers or pulls up single
+/// independent instructions across stop boundaries to eliminate 1-op stop
+/// groups, 4th/7th-op spillover bundles, and unbridgeable `MA;M`/`AA;M`
+/// standalone loads while preserving exact MBB order, kill flags, `chk.s`
+/// slot ordering, and zero architectural DVs.
+void optimizeStopGroupBalance(MachineBasicBlock &MBB,
+                              SmallVectorImpl<PendingInst> &Pending,
+                              SmallVectorImpl<StopGroupInfo> &Groups,
+                              const IA64InstrInfo *TII,
+                              const TargetRegisterInfo *TRI,
+                              const DispersalLimits &Limits) {
+  if (!EnableCrossGroupBalance || Groups.size() < 2)
+    return;
+
+  auto refreshGroupFlags = [&](StopGroupInfo &GI) {
+    GI.HasMustBeFirst = Pending[GI.Start].MustBeFirst;
+    GI.HasMustBeLast = Pending[GI.End - 1].MustBeLast;
+    GI.HasFrameSetup = false;
+    GI.HasFrameDestroy = false;
+    GI.HasSpRestore = false;
+    GI.HasChkS = false;
+    GI.HasRealBranch = false;
+    for (unsigned I = GI.Start; I < GI.End; ++I) {
+      GI.HasFrameSetup |= Pending[I].IsFrameSetup;
+      GI.HasFrameDestroy |= Pending[I].IsFrameDestroy;
+      GI.HasSpRestore |= Pending[I].IsEpilogueSpRestore;
+      GI.HasChkS |= Pending[I].IsChkS;
+      GI.HasRealBranch |= Pending[I].IsRealBranch;
+    }
+  };
+
+  auto applyDefer = [&](unsigned GIdx, unsigned YIdx) {
+    StopGroupInfo &G = Groups[GIdx];
+    StopGroupInfo &NextG = Groups[GIdx + 1];
+    bool SavedStop = Pending[G.End - 1].StopAfter;
+    Pending[G.End - 1].StopAfter = false;
+    for (unsigned Pos = YIdx; Pos + 1 < G.End; ++Pos) {
+      MachineInstr *CurMI = Pending[Pos].MI;
+      MachineInstr *NextMI = Pending[Pos + 1].MI;
+      MBB.splice(CurMI->getIterator(), &MBB, NextMI->getIterator());
+      fixKillFlagsAfterSwap(*NextMI, *CurMI, TRI);
+      std::swap(Pending[Pos], Pending[Pos + 1]);
+    }
+    Pending[G.End - 2].StopAfter = SavedStop;
+    Pending[G.End - 1].StopAfter = false;
+    Pending[G.End - 1].QualPredMutex = 0;
+    G.End -= 1;
+    NextG.Start -= 1;
+    refreshGroupFlags(G);
+    refreshGroupFlags(NextG);
+  };
+
+  auto applyPullUp = [&](unsigned GIdx, unsigned YIdx) {
+    StopGroupInfo &G = Groups[GIdx];
+    StopGroupInfo &NextG = Groups[GIdx + 1];
+    bool SavedNextStop = Pending[NextG.End - 1].StopAfter;
+    Pending[NextG.End - 1].StopAfter = false;
+    for (unsigned Pos = YIdx; Pos > NextG.Start; --Pos) {
+      MachineInstr *PrevMI = Pending[Pos - 1].MI;
+      MachineInstr *CurMI = Pending[Pos].MI;
+      MBB.splice(PrevMI->getIterator(), &MBB, CurMI->getIterator());
+      fixKillFlagsAfterSwap(*CurMI, *PrevMI, TRI);
+      std::swap(Pending[Pos - 1], Pending[Pos]);
+    }
+    Pending[NextG.End - 1].StopAfter = SavedNextStop;
+    Pending[G.End - 1].StopAfter = false;
+    Pending[NextG.Start].QualPredMutex = 0;
+    if (NextG.End - NextG.Start == 1) {
+      // Eliminated a 1-op stop group completely.
+      G.End = NextG.End;
+      G.StopAfterGroup = NextG.StopAfterGroup;
+      Pending[G.End - 1].StopAfter = SavedNextStop;
+      refreshGroupFlags(G);
+      Groups.erase(Groups.begin() + GIdx + 1);
+    } else {
+      Pending[NextG.Start].StopAfter = true;
+      G.End += 1;
+      NextG.Start += 1;
+      refreshGroupFlags(G);
+      refreshGroupFlags(NextG);
+    }
+  };
+
+  for (unsigned GIdx = 0; GIdx + 1 < Groups.size();) {
+    const unsigned K = Groups[GIdx].End - Groups[GIdx].Start;
+    const unsigned NextK = Groups[GIdx + 1].End - Groups[GIdx + 1].Start;
+
+    // Pattern 3 (highest priority): 1-op pull-up eliminating a 1-op stop group
+    // (saves a full cycle + bundle + 3 NOPs) or a 4th/7th-op spillover bundle.
+    if ((K == 1 || K == 2) && (NextK == 1 || NextK == 4 || NextK == 7)) {
+      bool Pulled = false;
+      for (unsigned YIdx = Groups[GIdx + 1].Start; YIdx < Groups[GIdx + 1].End;
+           ++YIdx) {
+        if (!canPullUpOpToPrevGroup(Pending, Groups, GIdx, YIdx, TII, TRI,
+                                    Limits))
+          continue;
+        SmallVector<PendingInst, 3> TrialG;
+        for (unsigned I = Groups[GIdx].Start; I < Groups[GIdx].End; ++I)
+          TrialG.push_back(Pending[I]);
+        TrialG.push_back(Pending[YIdx]);
+        if (!groupFitsSingleBundle(TrialG, Limits))
+          continue;
+        applyPullUp(GIdx, YIdx);
+        Pulled = true;
+        break;
+      }
+      if (Pulled) {
+        // If a 1-op group was absorbed, re-evaluate GIdx against its new next
+        // neighbor; otherwise advance to GIdx + 1.
+        if (NextK != 1)
+          ++GIdx;
+        continue;
+      }
+    }
+
+    // Pattern 1: `[2-op MA/AA/IA] ;; [1-op M]` -> 1 FULL `.m;mi;` bundle.
+    if (K == 2 && NextK == 1) {
+      const PendingInst &NextOp = Pending[Groups[GIdx + 1].Start];
+      if (NextOp.Unit == IA64::UnitM ||
+          (Limits.AvoidEvenMII &&
+           IA64::unitFitsSlot(NextOp.Unit, IA64::UnitM))) {
+        bool Deferred = false;
+        for (unsigned YIdx = Groups[GIdx].Start; YIdx < Groups[GIdx].End;
+             ++YIdx) {
+          unsigned OtherIdx = (YIdx == Groups[GIdx].Start)
+                                  ? (Groups[GIdx].Start + 1)
+                                  : Groups[GIdx].Start;
+          const PendingInst &RemOp = Pending[OtherIdx];
+          const PendingInst &DefOp = Pending[YIdx];
+          // Remaining op must fit M0 of `.m;mi`, and {DefOp, NextOp} must fit
+          // (M1, I0) of `.m;mi`.
+          if (!IA64::unitFitsSlot(RemOp.Unit, IA64::UnitM))
+            continue;
+          bool FitsM1I0 = (IA64::unitFitsSlot(DefOp.Unit, IA64::UnitM) &&
+                           IA64::unitFitsSlot(NextOp.Unit, IA64::UnitI)) ||
+                          (IA64::unitFitsSlot(NextOp.Unit, IA64::UnitM) &&
+                           IA64::unitFitsSlot(DefOp.Unit, IA64::UnitI));
+          if (!FitsM1I0)
+            continue;
+          if (!canDeferOpToNextGroup(Pending, Groups, GIdx, YIdx, TII, TRI,
+                                     Limits))
+            continue;
+          applyDefer(GIdx, YIdx);
+          Deferred = true;
+          break;
+        }
+        if (Deferred) {
+          ++GIdx;
+          continue;
+        }
+      }
+    }
+
+    // Pattern 2: `[4-op or 7-op spillover] ;; [1-op or 2-op]` -> eliminate
+    // 2-NOP spillover bundle (prioritizing `mov r1 = rSaveGp` and pure A ops).
+    if ((K == 4 || K == 7) && (NextK == 1 || NextK == 2)) {
+      int BestY = -1;
+      int BestPrio = -1;
+      for (unsigned YIdx = Groups[GIdx].Start; YIdx < Groups[GIdx].End;
+           ++YIdx) {
+        if (!canDeferOpToNextGroup(Pending, Groups, GIdx, YIdx, TII, TRI,
+                                   Limits))
+          continue;
+        SmallVector<PendingInst, 3> TrialNext;
+        TrialNext.push_back(Pending[YIdx]);
+        for (unsigned I = Groups[GIdx + 1].Start; I < Groups[GIdx + 1].End; ++I)
+          TrialNext.push_back(Pending[I]);
+        if (!groupFitsSingleBundle(TrialNext, Limits))
+          continue;
+        if (K == 4) {
+          SmallVector<PendingInst, 3> TrialG;
+          for (unsigned I = Groups[GIdx].Start; I < Groups[GIdx].End; ++I) {
+            if (I != YIdx)
+              TrialG.push_back(Pending[I]);
+          }
+          if (!groupFitsSingleBundle(TrialG, Limits))
+            continue;
+        }
+        int Prio = 1;
+        if (isGPRestoreADDS(*Pending[YIdx].MI))
+          Prio = 4;
+        else if (Pending[YIdx].Unit == IA64::UnitA)
+          Prio = 3;
+        else
+          Prio = 2;
+        if (Prio > BestPrio) {
+          BestPrio = Prio;
+          BestY = static_cast<int>(YIdx);
+        }
+      }
+      if (BestY != -1) {
+        applyDefer(GIdx, static_cast<unsigned>(BestY));
+        ++GIdx;
+        continue;
+      }
+    }
+
+    // Pattern 4: `[5-op] ;; [1-op M]` -> `[3] + [M/A ; M, I/A]` (2 full
+    // bundles instead of 3 bundles with 3 NOPs).
+    if (K == 5 && NextK == 1 &&
+        Pending[Groups[GIdx + 1].Start].Unit == IA64::UnitM) {
+      const PendingInst &NextOp = Pending[Groups[GIdx + 1].Start];
+      for (unsigned YIdx = Groups[GIdx].Start; YIdx < Groups[GIdx].End;
+           ++YIdx) {
+        if (!IA64::unitFitsSlot(Pending[YIdx].Unit, IA64::UnitI))
+          continue;
+        if (!canDeferOpToNextGroup(Pending, Groups, GIdx, YIdx, TII, TRI,
+                                   Limits))
+          continue;
+        bool HasMRem = false;
+        for (unsigned I = Groups[GIdx].Start; I < Groups[GIdx].End; ++I) {
+          if (I != YIdx && IA64::unitFitsSlot(Pending[I].Unit, IA64::UnitM)) {
+            HasMRem = true;
+            break;
+          }
+        }
+        if (!HasMRem || !IA64::unitFitsSlot(NextOp.Unit, IA64::UnitM))
+          continue;
+        applyDefer(GIdx, YIdx);
+        break;
+      }
+    }
+    ++GIdx;
+  }
+}
+
 /// 2-level shortest-path DP bundler across all stop groups in a contiguous
 /// run `Pending[0..N-1]`. Reorders each stop group in-place via adjacent swaps
 /// (preserving MBB order & kill flags) and returns the globally optimal flat
@@ -3032,21 +3661,10 @@ bool packRunCrossGroupDP(MachineBasicBlock &MBB,
                          const DispersalLimits &Limits, bool InAtGroupStart,
                          const DispersalState &InCycle,
                          unsigned InBundleAddrParity, bool ParityKnown,
-                         bool ForceEndStop,
+                         bool ForceEndStop, bool AllowCrossGroupBalance,
                          SmallVectorImpl<BundleMatch> &OutBundles) {
   const unsigned N = static_cast<unsigned>(Pending.size());
   assert(N > 0);
-
-  struct StopGroupInfo {
-    unsigned Start = 0;
-    unsigned End = 0;
-    bool StopAfterGroup = false;
-    bool HasMustBeFirst = false;
-    bool HasMustBeLast = false;
-    bool HasFrameSetup = false;
-    bool HasFrameDestroy = false;
-    bool HasSpRestore = false;
-  };
 
   SmallVector<StopGroupInfo, 16> Groups;
   for (unsigned GStart = 0; GStart < N;) {
@@ -3068,10 +3686,15 @@ bool packRunCrossGroupDP(MachineBasicBlock &MBB,
       Info.HasFrameSetup |= Pending[I].IsFrameSetup;
       Info.HasFrameDestroy |= Pending[I].IsFrameDestroy;
       Info.HasSpRestore |= Pending[I].IsEpilogueSpRestore;
+      Info.HasChkS |= Pending[I].IsChkS;
+      Info.HasRealBranch |= Pending[I].IsRealBranch;
     }
     Groups.push_back(Info);
     GStart = GEnd;
   }
+
+  if (AllowCrossGroupBalance && Groups.size() >= 2)
+    optimizeStopGroupBalance(MBB, Pending, Groups, TII, TRI, Limits);
 
   const unsigned M = static_cast<unsigned>(Groups.size());
 
@@ -3323,9 +3946,17 @@ void emitPackedRun(MachineFunction &MF, MachineBasicBlock &MBB,
   SmallVector<BundleMatch, 16> PlannedBundles;
   bool UseDPPlan = false;
   if (EnableCrossGroupDPBundler) {
+    bool HasCFIMeta = false;
+    for (const PendingMeta &PM : PendingMetas) {
+      if (PM.MI->isCFIInstruction()) {
+        HasCFIMeta = true;
+        break;
+      }
+    }
     UseDPPlan = packRunCrossGroupDP(MBB, Pending, TII, TRI, Limits,
                                     AtGroupStart, Cycle, BundleAddrParity,
-                                    ParityKnown, ForceEndStop, PlannedBundles);
+                                    ParityKnown, ForceEndStop, !HasCFIMeta,
+                                    PlannedBundles);
   }
   if (!UseDPPlan) {
     // Legacy single-group template-aware packing before greedy bundle
@@ -3819,17 +4450,61 @@ bool fuseFallthroughBranchesToMBB(MachineFunction &MF, const IA64InstrInfo *TII,
         ++ItA;
         continue;
       }
-      // Conservatively ensure Slot0MI does not modify any register read by
-      // Slot2MI.
+      // Conservatively ensure Slot0MI does not modify any register explicitly
+      // read by Slot2MI (allow Slot0 to write call output/GP registers since
+      // IA64MCChecker below verifies exact architectural DV legality).
       bool ClobbersSlot2Use = false;
       for (const MachineOperand &MO : Slot2MI->operands()) {
         if (MO.isReg() && MO.readsReg() && MO.getReg().isPhysical() &&
+            !TRI->isConstantPhysReg(MO.getReg()) &&
+            !(MO.isImplicit() && Slot2MI->isCall()) &&
             Slot0MI->modifiesRegister(MO.getReg(), TRI)) {
           ClobbersSlot2Use = true;
           break;
         }
       }
       if (ClobbersSlot2Use) {
+        ++ItA;
+        continue;
+      }
+    }
+
+    // On Poulson, fusing BundleA + BundleB removes 1 bundle (16 bytes), which
+    // flips IP[4] parity for every subsequent bundle up to the next section
+    // boundary or hard 32-byte alignment. Skip fusion if any affected bundle
+    // uses `.mi;i` (0x02/0x03) to preserve the even-address `.mi;i` erratum.
+    if (Limits.AvoidEvenMII) {
+      bool WouldFlipMIIParity = false;
+      for (auto MIIt = std::next(BundleB->getIterator()),
+                MIEnd = MBB_B.instr_end();
+           MIIt != MIEnd; ++MIIt) {
+        if (MIIt->isBundle() && MIIt->getNumOperands() >= 1 &&
+            MIIt->getOperand(0).isImm() &&
+            (static_cast<uint8_t>(MIIt->getOperand(0).getImm()) & ~1U) ==
+                0x02) {
+          WouldFlipMIIParity = true;
+          break;
+        }
+      }
+      for (auto ScanIt = std::next(ItB); !WouldFlipMIIParity && ScanIt != MF.end();
+           ++ScanIt) {
+        if (ScanIt->isBeginSection() || ScanIt->isEHFuncletEntry() ||
+            ScanIt->getSectionID() != MBB_B.getSectionID())
+          break;
+        if (ScanIt->getAlignment() >= Align(32) &&
+            ScanIt->getMaxBytesForAlignment() == 0)
+          break;
+        for (const MachineInstr &ScanMI : *ScanIt) {
+          if (ScanMI.isBundle() && ScanMI.getNumOperands() >= 1 &&
+              ScanMI.getOperand(0).isImm() &&
+              (static_cast<uint8_t>(ScanMI.getOperand(0).getImm()) & ~1U) ==
+                  0x02) {
+            WouldFlipMIIParity = true;
+            break;
+          }
+        }
+      }
+      if (WouldFlipMIIParity) {
         ++ItA;
         continue;
       }
@@ -4479,8 +5154,10 @@ static bool runIA64BundlerPass(MachineFunction &MF, bool *OutCFGChanged = nullpt
 
       // Determine whether this instruction ends its instruction group.
       // On Itanium 2/9100/9300/Poulson, allow a predicated direct B1
-      // conditional branch to co-issue with an immediately following direct B1
-      // branch in `.mbb` ONLY when IA64MCChecker confirms zero DVs.
+      // conditional branch to co-issue with an immediately following B-unit
+      // branch (`br.cond`, `br.uncond`, `br.ret`, `br.call`, `br.tail`) in
+      // `.mbb` ONLY when IA64MCChecker confirms zero DVs and no unwind/frame
+      // hazard exists.
       bool StopAfterCur = PI.MustBeLast || PI.MustBeSlot2 || MI.isCall() ||
                           MI.isReturn() || MI.isIndirectBranch();
       if (!StopAfterCur && MI.isBranch()) {
@@ -4488,11 +5165,21 @@ static bool runIA64BundlerPass(MachineFunction &MF, bool *OutCFGChanged = nullpt
         if (Limits.Arch != MicroArch::Merced &&
             isPredicatedDirectCondB1Branch(MI)) {
           if (MachineInstr *NextMI = peekNextRealInstr(It, End)) {
-            if (isDirectB1BranchOpcode(NextMI->getOpcode()) &&
-                !NextMI->isCall() && !NextMI->isReturn() &&
-                !NextMI->isIndirectBranch() &&
+            bool OpenGroupHasSpRestore = false;
+            for (auto RI = Pending.rbegin(), RE = Pending.rend(); RI != RE;
+                 ++RI) {
+              if (RI->StopAfter)
+                break;
+              if (RI->IsEpilogueSpRestore) {
+                OpenGroupHasSpRestore = true;
+                break;
+              }
+            }
+            if (isSafeMBBSlot2Branch(*NextMI) &&
                 !IA64::isPlaceLast(NextMI->getDesc().TSFlags) &&
-                !IA64::isPlaceSlot2(NextMI->getDesc().TSFlags)) {
+                !IA64::isPlaceSlot2(NextMI->getDesc().TSFlags) &&
+                !(OpenGroupHasSpRestore &&
+                  (NextMI->isReturn() || NextMI->isCall()))) {
               MCInst NextMC;
               IA64MCInstLower::lowerToTempMCInst(*NextMI, NextMC);
               SmallVector<std::string, 2> NextDiags;

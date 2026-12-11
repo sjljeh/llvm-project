@@ -3535,10 +3535,13 @@ IA64InstrInfo::getSuperblockHoistConfig(const MachineFunction &MF) const {
   Cfg.AllowPredicatedHoist = true;
   Cfg.AllowRegScavenging = false;
   Cfg.RequirePacketHeadroom = false;
-  Cfg.MinFallthroughProbPct = 50U;
+  Cfg.MinFallthroughProbPct = 38U;
   Cfg.RequireHeadroomBelowProbPct = 65U;
   Cfg.MaxTraceLength = 4U;
   Cfg.MaxHoistsPerEdge = Subtarget.isPoulson() ? 8U : 6U;
+  Cfg.AllowScratchRename = true;
+  Cfg.AllowTargetReservedDefs = true;
+  Cfg.PreferUnpredicatedOverPredicated = true;
   return Cfg;
 }
 
@@ -3896,9 +3899,121 @@ bool IA64InstrInfo::materializeCombinedExitCondition(
   return true;
 }
 
+static bool isIA64ActiveFrameForOutRegHoist(const MachineFunction &MF,
+                                            const MachineBasicBlock &DstMBB,
+                                            const MachineBasicBlock &SrcMBB) {
+  if (MF.empty() || MF.hasEHFunclets() ||
+      MF.getFunction().hasFnAttribute(Attribute::Naked))
+    return false;
+  // Require a non-shrink-wrapped entry prologue (`FrameSetup` in entry block
+  // only, and never inside SrcMBB or after DstMBB's insert point) so stacked
+  // OUT0..OUT7 registers are guaranteed allocated in DstMBB.
+  bool EntryHasFrameSetup = false;
+  for (const MachineInstr &MI : MF.front()) {
+    if (MI.getFlag(MachineInstr::FrameSetup)) {
+      EntryHasFrameSetup = true;
+      break;
+    }
+  }
+  if (!EntryHasFrameSetup)
+    return false;
+  for (const MachineInstr &MI : SrcMBB) {
+    if (MI.getFlag(MachineInstr::FrameSetup) ||
+        MI.getFlag(MachineInstr::FrameDestroy))
+      return false;
+  }
+  for (const MachineInstr &MI : DstMBB) {
+    if (MI.getFlag(MachineInstr::FrameDestroy))
+      return false;
+  }
+  for (auto It = DstMBB.getFirstTerminator(), End = DstMBB.end(); It != End;
+       ++It) {
+    if (It->getFlag(MachineInstr::FrameSetup))
+      return false;
+  }
+  return true;
+}
+
+const TargetRegisterClass *
+IA64InstrInfo::getSuperblockHoistScratchRC(const MachineFunction &MF,
+                                           const MachineInstr &MI,
+                                           MCRegister OrigReg) const {
+  if (MF.hasEHFunclets() || MF.getFunction().hasFnAttribute(Attribute::Naked))
+    return nullptr;
+  if (IA64::GRRegClass.contains(OrigReg))
+    return &IA64::GR_SCRATCHRegClass;
+  return nullptr;
+}
+
+bool IA64InstrInfo::isSafeReservedDefForSuperblockHoist(
+    MCRegister Reg, const MachineInstr &MI, const MachineBasicBlock &SrcMBB,
+    const MachineBasicBlock &DstMBB,
+    const MachineBasicBlock &SideExitMBB) const {
+  if (Reg < IA64::OUT0 || Reg > IA64::OUT7)
+    return false;
+  if (MI.isPseudo() || MI.isCall() || MI.mayStore() ||
+      MI.hasUnmodeledSideEffects() || MI.hasOrderedMemoryRef() ||
+      isPostIncrement(MI))
+    return false;
+  const MachineFunction *MF = MI.getMF();
+  if (!MF || !isIA64ActiveFrameForOutRegHoist(*MF, DstMBB, SrcMBB))
+    return false;
+  if (DstMBB.isLiveIn(Reg) || SideExitMBB.isLiveIn(Reg))
+    return false;
+  for (const MachineInstr &DMI : DstMBB) {
+    if (DMI.isDebugInstr() || DMI.isMetaInstruction() || DMI.isPosition())
+      continue;
+    if (DMI.readsRegister(Reg, &RI) || DMI.modifiesRegister(Reg, &RI))
+      return false;
+  }
+  // Prove Reg is dead/unobserved along all paths reachable from SideExitMBB
+  // (handling predicated defs and multi-BB trampolines via bounded BFS).
+  constexpr unsigned MaxSideExitVisit = 16;
+  SmallPtrSet<const MachineBasicBlock *, 16> Visited;
+  SmallVector<const MachineBasicBlock *, 16> Worklist;
+  Visited.insert(&SideExitMBB);
+  Worklist.push_back(&SideExitMBB);
+  while (!Worklist.empty()) {
+    const MachineBasicBlock *Cur = Worklist.pop_back_val();
+    if (Cur->isLiveIn(Reg))
+      return false;
+    bool KilledOnPath = false;
+    for (const MachineInstr &EMI : *Cur) {
+      if (EMI.isDebugInstr() || EMI.isMetaInstruction() || EMI.isPosition())
+        continue;
+      if (EMI.readsRegister(Reg, &RI))
+        return false;
+      if (!isPredicated(EMI) &&
+          (EMI.definesRegister(Reg, &RI) || EMI.isCall() || EMI.isReturn())) {
+        KilledOnPath = true;
+        break;
+      }
+    }
+    if (KilledOnPath)
+      continue;
+    for (const MachineBasicBlock *Succ : Cur->successors()) {
+      if (Visited.contains(Succ))
+        continue;
+      if (Visited.size() >= MaxSideExitVisit)
+        return false;
+      Visited.insert(Succ);
+      Worklist.push_back(Succ);
+    }
+  }
+  // Require that SrcMBB actually consumes Reg at a call inside SrcMBB.
+  bool ConsumedByCallInSrc = false;
+  for (const MachineInstr &SMI : SrcMBB) {
+    if (SMI.isCall() && SMI.readsRegister(Reg, &RI)) {
+      ConsumedByCallInSrc = true;
+      break;
+    }
+  }
+  return ConsumedByCallInSrc;
+}
+
 bool IA64InstrInfo::isSafeToHoistAcrossBranch(
-    const MachineInstr &MI, const MachineBasicBlock & /*SrcMBB*/,
-    const MachineBasicBlock & /*DstMBB*/, bool WillPredicate,
+    const MachineInstr &MI, const MachineBasicBlock &SrcMBB,
+    const MachineBasicBlock &DstMBB, bool WillPredicate,
     ArrayRef<MachineOperand> Cond) const {
   // Never hoist across counted-loop (`br.cloop`) branches encoded as a single
   // immediate opcode condition.
@@ -3922,7 +4037,8 @@ bool IA64InstrInfo::isSafeToHoistAcrossBranch(
     return false;
 
   // Only allow hoisting instructions whose physical defs are non-reserved
-  // GR/FR/PR registers (never SP, FP, TP, GP, AR, BR, or system registers).
+  // GR/FR/PR registers, or unpredicated outgoing call-arg registers OUT0..OUT7
+  // inside an active non-shrink-wrapped frame.
   const MachineFunction *MF = MI.getMF();
   if (!MF)
     return false;
@@ -3932,9 +4048,14 @@ bool IA64InstrInfo::isSafeToHoistAcrossBranch(
       Register R = MO.getReg();
       if (RI.isConstantPhysReg(R))
         continue;
-      if (MRI.isReserved(R) ||
-          (!IA64::GRRegClass.contains(R) && !IA64::FRRegClass.contains(R) &&
-           !IA64::PRRegClass.contains(R)))
+      if (MRI.isReserved(R)) {
+        if (!WillPredicate && R >= IA64::OUT0 && R <= IA64::OUT7 &&
+            isIA64ActiveFrameForOutRegHoist(*MF, DstMBB, SrcMBB))
+          continue;
+        return false;
+      }
+      if (!IA64::GRRegClass.contains(R) && !IA64::FRRegClass.contains(R) &&
+          !IA64::PRRegClass.contains(R))
         return false;
     }
   }
@@ -3951,6 +4072,49 @@ bool IA64InstrInfo::isSafeToHoistAcrossBranch(
   // Avoid hoisting compares in predicated mode (would upgrade to .unc).
   if (WillPredicate && (MI.isCompare() || !isPredicable(MI) || isPredicated(MI)))
     return false;
+
+  // Protect IA-64's 0-cycle integer `cmp -> (p) br` bypass: hoisting a
+  // predicated instruction `(pNotTaken) op` between an integer compare/tbit
+  // and its trailing conditional branch introduces a 1-cycle predicate RAW
+  // stop and splits `cmp` into a standalone 2-NOP bundle.
+  if (WillPredicate && !Cond.empty() && Cond[0].isReg() &&
+      Cond[0].getReg().isPhysical() && Cond[0].getReg() != IA64::P0) {
+    MCRegister PredReg = Cond[0].getReg().asMCReg();
+    SmallVector<const MachineInstr *, 8> AfterCmpOps;
+    const MachineInstr *DefMI = nullptr;
+    for (auto It = DstMBB.getFirstTerminator(); It != DstMBB.begin();) {
+      --It;
+      if (It->isDebugInstr() || It->isMetaInstruction() || It->isPosition())
+        continue;
+      if (instrClobbersPredReg(*It, PredReg, &RI)) {
+        DefMI = &*It;
+        break;
+      }
+      AfterCmpOps.push_back(&*It);
+    }
+    if (DefMI && !IA64::isFP(DefMI->getDesc().TSFlags) &&
+        (DefMI->isCompare() || isDualComplementCompareOpcode(DefMI->getOpcode()))) {
+      SmallVector<MCRegister, 2> DefPreds;
+      for (const MachineOperand &MO : DefMI->operands()) {
+        if (MO.isReg() && MO.isDef() && MO.getReg().isPhysical() &&
+            MO.getReg() != IA64::P0 && IA64::PRRegClass.contains(MO.getReg()))
+          DefPreds.push_back(MO.getReg().asMCReg());
+      }
+      bool AlreadyHasNonBranchPredReader = false;
+      for (const MachineInstr *Op : AfterCmpOps) {
+        for (MCRegister DP : DefPreds) {
+          if (Op->readsRegister(DP, &RI)) {
+            AlreadyHasNonBranchPredReader = true;
+            break;
+          }
+        }
+        if (AlreadyHasNonBranchPredReader)
+          break;
+      }
+      if (!AlreadyHasNonBranchPredReader)
+        return false;
+    }
+  }
 
   // Allow loads only when guaranteed non-faulting (fixed-stack/GOT/
   // constant-pool or explicit dereferenceable MMO). Speculative pointer loads

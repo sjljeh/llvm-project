@@ -17,9 +17,12 @@
 #include "IA64.h"
 #include "IA64InstrInfo.h"
 #include "IA64MCInstLower.h"
+#include "IA64MachineFunctionInfo.h"
 #include "IA64Subtarget.h"
 #include "MCTargetDesc/IA64BaseInfo.h"
 #include "MCTargetDesc/IA64MCChecker.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/CodeGen/MFPropsModifier.h"
@@ -28,6 +31,7 @@
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachinePassManager.h"
+#include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/MC/MCInst.h"
 #include "llvm/PassRegistry.h"
@@ -38,6 +42,10 @@
 STATISTIC(NumStopBitsInserted, "Number of IA-64 stop bits inserted");
 STATISTIC(NumMutexCoIssues,
           "Number of mutex-predicated WAW/RAW hazards co-issued without stop bits");
+STATISTIC(NumLinearFTMerged,
+          "Number of linear non-branch fallthrough MBB pairs coalesced");
+STATISTIC(NumGPRestoresSunk,
+          "Number of standalone trailing GP restores sunk into successor Cycle 0");
 
 using namespace llvm;
 
@@ -283,11 +291,416 @@ static bool isAdvancedLoadInstr(const MachineInstr &MI) {
   }
 }
 
-static bool runIA64StopBitPass(MachineFunction &MF) {
+/// Coalesce strictly linear non-branch fallthrough MBB pairs (`MBB_A -> MBB_B`)
+/// before stop-bit insertion so cross-BB fallthroughs share instruction groups
+/// without artificial MBB-end stop bits, while strictly preserving labels,
+/// sections, alignment, EH pads, CFI, and SCRA shrink-wrap unwind states.
+static bool mergeLinearFallthroughMBBs(MachineFunction &MF, bool &CFGChanged) {
+  if (MF.size() < 2 || MF.hasEHFunclets())
+    return false;
+
+  const IA64MachineFunctionInfo *IA64MFI =
+      MF.getInfo<IA64MachineFunctionInfo>();
+  bool Changed = false;
+
+  for (auto ItA = MF.begin(); ItA != MF.end();) {
+    auto ItB = std::next(ItA);
+    if (ItB == MF.end())
+      break;
+    MachineBasicBlock &MBB_A = *ItA;
+    MachineBasicBlock &MBB_B = *ItB;
+
+    if (MBB_A.succ_size() != 1 || *MBB_A.succ_begin() != &MBB_B ||
+        MBB_B.pred_size() != 1 || *MBB_B.pred_begin() != &MBB_A ||
+        MBB_B.hasAddressTaken() || MBB_B.isIRBlockAddressTaken() ||
+        MBB_B.hasLabelMustBeEmitted() || MBB_B.isEHPad() ||
+        MBB_B.isEHFuncletEntry() || MBB_B.isEHScopeEntry() ||
+        MBB_B.isInlineAsmBrIndirectTarget() || MBB_B.isBeginSection() ||
+        MBB_A.isEndSection() || MBB_A.getSectionID() != MBB_B.getSectionID() ||
+        MBB_B.getAlignment() > Align(16)) {
+      ++ItA;
+      continue;
+    }
+
+    if (IA64MFI && IA64MFI->getOutsideFrameRecMBBs().count(&MBB_A) !=
+                       IA64MFI->getOutsideFrameRecMBBs().count(&MBB_B)) {
+      ++ItA;
+      continue;
+    }
+
+    bool SafeA = true;
+    bool AHasFrameSetup = false;
+    for (const MachineInstr &MI : MBB_A) {
+      if (MI.isTerminator() || MI.isBranch() || MI.isReturn() ||
+          MI.isEHLabel() || MI.isGCLabel() || MI.isCFIInstruction() ||
+          MI.getOpcode() == TargetOpcode::INLINEASM_BR ||
+          MI.getFlag(MachineInstr::FrameDestroy)) {
+        SafeA = false;
+        break;
+      }
+      if (MI.getFlag(MachineInstr::FrameSetup))
+        AHasFrameSetup = true;
+    }
+    if (!SafeA) {
+      ++ItA;
+      continue;
+    }
+
+    bool SafeB = true;
+    bool BHasFrameDestroy = false;
+    for (const MachineInstr &MI : MBB_B) {
+      if (MI.getFlag(MachineInstr::FrameSetup) || MI.isEHLabel() ||
+          MI.isGCLabel() || MI.isCFIInstruction()) {
+        SafeB = false;
+        break;
+      }
+      if (MI.getFlag(MachineInstr::FrameDestroy))
+        BHasFrameDestroy = true;
+    }
+    if (!SafeB || (AHasFrameSetup && BHasFrameDestroy)) {
+      ++ItA;
+      continue;
+    }
+
+    MBB_A.splice(MBB_A.end(), &MBB_B, MBB_B.begin(), MBB_B.end());
+    MBB_A.removeSuccessor(&MBB_B);
+    MBB_A.transferSuccessors(&MBB_B);
+    if (MBB_B.isEndSection())
+      MBB_A.setIsEndSection(true);
+    MBB_B.eraseFromParent();
+    CFGChanged = true;
+    Changed = true;
+    ++NumLinearFTMerged;
+    // Stay on ItA to coalesce chained linear fallthroughs A -> B -> C
+    // (unless MBB_A now ends the section, in which case next iteration skips).
+  }
+
+  return Changed;
+}
+
+static bool isUnpredGPRestoreInstr(const MachineInstr &MI,
+                                   MCRegister SaveGpReg) {
+  return MI.getOpcode() == IA64::ADDS &&
+         !MI.getFlag(MachineInstr::FrameSetup) &&
+         !MI.getFlag(MachineInstr::FrameDestroy) && MI.getNumOperands() >= 4 &&
+         MI.getOperand(0).isReg() && MI.getOperand(0).isDef() &&
+         MI.getOperand(0).getReg() == IA64::R1 && MI.getOperand(1).isImm() &&
+         MI.getOperand(1).getImm() == 0 && MI.getOperand(2).isReg() &&
+         MI.getOperand(2).getReg() == SaveGpReg && MI.getOperand(3).isReg() &&
+         MI.getOperand(3).getReg() == IA64::P0;
+}
+
+static bool isUnpredGPSaveInstr(const MachineInstr &MI, MCRegister SaveGpReg) {
+  return MI.getOpcode() == IA64::ADDS &&
+         MI.getFlag(MachineInstr::FrameSetup) && MI.getNumOperands() >= 4 &&
+         MI.getOperand(0).isReg() && MI.getOperand(0).isDef() &&
+         MI.getOperand(0).getReg() == SaveGpReg && MI.getOperand(1).isImm() &&
+         MI.getOperand(1).getImm() == 0 && MI.getOperand(2).isReg() &&
+         MI.getOperand(2).getReg() == IA64::R1 && MI.getOperand(3).isReg() &&
+         MI.getOperand(3).getReg() == IA64::P0;
+}
+
+/// Sink standalone trailing `mov r1 = SaveGpReg` (after a call at the end of
+/// a fallthrough block) into Cycle 0 of a merge successor block when single
+/// entry-prologue GP invariance holds and Cycle 0 has free issue slots with
+/// zero architectural DVs.
+static bool sinkStandaloneGPRestoreToSucc(MachineFunction &MF,
+                                          const IA64InstrInfo *TII,
+                                          const TargetRegisterInfo *TRI) {
+  if (MF.size() < 2 || MF.hasEHFunclets() ||
+      MF.getFunction().hasFnAttribute(Attribute::Naked) ||
+      !MF.getRegInfo().tracksLiveness())
+    return false;
+
+  const IA64MachineFunctionInfo *IA64MFI =
+      MF.getInfo<IA64MachineFunctionInfo>();
+  if (!IA64MFI || !IA64MFI->getUsesAlloc())
+    return false;
+  MCRegister SaveGpReg = IA64MFI->getSaveGpReg();
+  if (!SaveGpReg.isValid())
+    return false;
+
+  // Prove function-wide GP invariance:
+  //   1. Single entry prologue (no FrameSetup in non-entry MBBs).
+  //   2. SaveGpReg is written exactly once (by unpredicated FrameSetup save of
+  //      r1 in MF.front()) and never clobbered elsewhere.
+  //   3. No inline assembly anywhere in MF.
+  //   4. Every non-restore write to r1 (e.g. indirect-call plabel GP load) is
+  //      consumed by a call inside the same MBB before any exit/branch.
+  unsigned SaveGpDefCount = 0;
+  for (const MachineBasicBlock &MBB : MF) {
+    bool R1DirtyInMBB = false;
+    for (const MachineInstr &MI : MBB) {
+      if (MI.isDebugInstr() || MI.isMetaInstruction() || MI.isPosition())
+        continue;
+      if (MI.isInlineAsm())
+        return false;
+      if (&MBB != &MF.front() && MI.getFlag(MachineInstr::FrameSetup))
+        return false;
+
+      bool ClobbersSaveGp = MI.modifiesRegister(SaveGpReg, TRI);
+      if (!ClobbersSaveGp) {
+        for (const MachineOperand &MO : MI.operands()) {
+          if (MO.isRegMask() && MO.clobbersPhysReg(SaveGpReg)) {
+            ClobbersSaveGp = true;
+            break;
+          }
+        }
+      }
+      if (ClobbersSaveGp) {
+        if (&MBB != &MF.front() || !isUnpredGPSaveInstr(MI, SaveGpReg))
+          return false;
+        ++SaveGpDefCount;
+      }
+
+      if (MI.isCall()) {
+        R1DirtyInMBB = false;
+      } else if (isUnpredGPRestoreInstr(MI, SaveGpReg)) {
+        R1DirtyInMBB = false;
+      } else if (MI.modifiesRegister(IA64::R1, TRI)) {
+        R1DirtyInMBB = true;
+      }
+      if (R1DirtyInMBB && (MI.isBranch() || MI.isReturn() || MI.isTerminator()))
+        return false;
+    }
+    if (R1DirtyInMBB)
+      return false;
+  }
+  if (SaveGpDefCount != 1)
+    return false;
+
+  auto findStandaloneTrailingGPRestore =
+      [&](MachineBasicBlock &Pred,
+          MachineBasicBlock &MergeMBB) -> MachineInstr * {
+    if (Pred.succ_size() != 1 || *Pred.succ_begin() != &MergeMBB)
+      return nullptr;
+    if (Pred.isEndSection() || Pred.getSectionID() != MergeMBB.getSectionID())
+      return nullptr;
+    // Must be a pure fallthrough into MergeMBB (no trailing branch/terminator).
+    auto NextIt = std::next(Pred.getIterator());
+    if (NextIt == MF.end() || &*NextIt != &MergeMBB)
+      return nullptr;
+    MachineInstr *GPInst = nullptr;
+    for (auto RI = Pred.rbegin(), RE = Pred.rend(); RI != RE; ++RI) {
+      MachineInstr &MI = *RI;
+      if (isNonRealSkipInstr(MI))
+        continue;
+      if (!GPInst) {
+        if (MI.getOpcode() == IA64::STOP)
+          continue;
+        if (MI.isTerminator() || MI.isBranch() || MI.isReturn() ||
+            !isUnpredGPRestoreInstr(MI, SaveGpReg))
+          return nullptr;
+        GPInst = &MI;
+        continue;
+      }
+      // GPInst is standalone iff preceded immediately by STOP or a call.
+      if (MI.getOpcode() == IA64::STOP || MI.isCall())
+        return GPInst;
+      return nullptr;
+    }
+    return GPInst;
+  };
+
+  DenseMap<const MachineBasicBlock *, unsigned> MBBOrder;
+  unsigned OrderIdx = 0;
+  for (const MachineBasicBlock &MBB : MF)
+    MBBOrder[&MBB] = OrderIdx++;
+
+  bool Changed = false;
+
+  for (MachineBasicBlock &MergeMBB : MF) {
+    if (MergeMBB.isEntryBlock() || MergeMBB.pred_empty() ||
+        MergeMBB.isEHPad() || MergeMBB.isEHFuncletEntry() ||
+        MergeMBB.isBeginSection() || MergeMBB.getAlignment() >= Align(32) ||
+        IA64MFI->getOutsideFrameRecMBBs().count(&MergeMBB))
+      continue;
+
+    // Avoid sinking a GP restore into a loop header (any layout backedge pred).
+    unsigned MergePos = MBBOrder.lookup(&MergeMBB);
+    bool HasBackedgePred = false;
+    for (const MachineBasicBlock *Pred : MergeMBB.predecessors()) {
+      if (MBBOrder.lookup(Pred) >= MergePos) {
+        HasBackedgePred = true;
+        break;
+      }
+    }
+    if (HasBackedgePred)
+      continue;
+
+    struct PredGPInfo {
+      MachineBasicBlock *Pred;
+      MachineInstr *GPInst;
+    };
+    SmallVector<PredGPInfo, 4> StandalonePreds;
+    for (MachineBasicBlock *Pred : MergeMBB.predecessors()) {
+      if (Pred == &MergeMBB)
+        continue;
+      if (MachineInstr *GPInst =
+              findStandaloneTrailingGPRestore(*Pred, MergeMBB))
+        StandalonePreds.push_back({Pred, GPInst});
+    }
+    if (StandalonePreds.empty())
+      continue;
+
+    // Verify MergeMBB's Cycle 0 has 1..2 instructions, no leading labels/CFI,
+    // no FrameSetup/Destroy or PlaceFirst/chk.s hazard, does not touch r1, and
+    // has zero DVs with `mov r1 = SaveGpReg`.
+    MCInst GpMC;
+    IA64MCInstLower::lowerToTempMCInst(*StandalonePreds[0].GPInst, GpMC);
+    IA64MCChecker BaseChk;
+    IA64MCChecker WithGpChk;
+    WithGpChk.recordInstruction(GpMC, *TII);
+
+    unsigned Cycle0Count = 0;
+    bool Cycle0Safe = true;
+    for (const MachineInstr &MI : MergeMBB) {
+      if (MI.getOpcode() == IA64::STOP)
+        break;
+      if (Cycle0Count == 0 && (MI.isPosition() || MI.isCFIInstruction())) {
+        Cycle0Safe = false;
+        break;
+      }
+      if (isNonRealSkipInstr(MI))
+        continue;
+      if (MI.isInlineAsm() || MI.isBundle() ||
+          MI.getFlag(MachineInstr::FrameSetup) ||
+          MI.getFlag(MachineInstr::FrameDestroy)) {
+        Cycle0Safe = false;
+        break;
+      }
+      unsigned Opc = MI.getOpcode();
+      if (Opc == IA64::PSEUDO_CHK_S_INT || Opc == IA64::PSEUDO_CHK_S_FP ||
+          Opc == IA64::PSEUDO_CHK_S_CHAIN2_INT ||
+          Opc == IA64::PSEUDO_CHK_S_CHAIN2_FP || Opc == IA64::CHK_S_M ||
+          Opc == IA64::CHK_S_I || Opc == IA64::CHK_S_FP) {
+        Cycle0Safe = false;
+        break;
+      }
+      uint64_t TS = MI.getDesc().TSFlags;
+      if (IA64::isPlaceFirst(TS) ||
+          (TS & IA64::TSFlagsPlaceStopBefore) != 0) {
+        if (Cycle0Count == 0)
+          Cycle0Safe = false;
+        break;
+      }
+
+      MCInst TmpMC;
+      IA64MCInstLower::lowerToTempMCInst(MI, TmpMC);
+      SmallVector<std::string, 2> Diags;
+      if (BaseChk.hasInstructionsInGroup() &&
+          (BaseChk.checkInstruction(TmpMC, *TII, Diags) ||
+           BaseChk.requiresStopAfterPrev()))
+        break;
+
+      const bool IsDirectCall =
+          MI.isCall() && !MI.isReturn() &&
+          (Opc == IA64::BR_CALL_SPTK_FEW || Opc == IA64::BR_CALL_SPTK_FEW_CLR ||
+           Opc == IA64::BR_CALL_SPTK_MANY ||
+           Opc == IA64::BR_CALL_SPTK_MANY_CLR ||
+           Opc == IA64::BR_CALL_SPNT_FEW ||
+           Opc == IA64::BR_CALL_SPNT_FEW_CLR ||
+           Opc == IA64::BR_CALL_SPNT_MANY ||
+           Opc == IA64::BR_CALL_SPNT_MANY_CLR ||
+           Opc == IA64::BR_CALL_DPTK_FEW ||
+           Opc == IA64::BR_CALL_DPTK_FEW_CLR ||
+           Opc == IA64::BR_CALL_DPTK_MANY ||
+           Opc == IA64::BR_CALL_DPTK_MANY_CLR ||
+           Opc == IA64::BR_CALL_DPNT_FEW ||
+           Opc == IA64::BR_CALL_DPNT_FEW_CLR ||
+           Opc == IA64::BR_CALL_DPNT_MANY ||
+           Opc == IA64::BR_CALL_DPNT_MANY_CLR);
+      if ((!IsDirectCall &&
+           (MI.readsRegister(IA64::R1, TRI) ||
+            MI.modifiesRegister(IA64::R1, TRI))) ||
+          WithGpChk.checkInstruction(TmpMC, *TII, Diags)) {
+        Cycle0Safe = false;
+        break;
+      }
+
+      BaseChk.recordInstruction(TmpMC, *TII);
+      WithGpChk.recordInstruction(TmpMC, *TII);
+      ++Cycle0Count;
+      if (Cycle0Count > 2) {
+        Cycle0Safe = false;
+        break;
+      }
+
+      if (MI.isBranch() || MI.isCall() || MI.isReturn() || MI.isTerminator() ||
+          IA64::isPlaceLast(TS) || IA64::isPlaceSlot2(TS) ||
+          (TS & IA64::TSFlagsPlaceStopAfter) != 0)
+        break;
+    }
+
+    if (!Cycle0Safe || Cycle0Count == 0 || Cycle0Count > 2)
+      continue;
+
+    // Verify all backward paths from MergeMBB reach MF.front() cleanly so
+    // SaveGpReg live-in propagation is 100% MachineVerifier-sound.
+    SmallPtrSet<MachineBasicBlock *, 16> BackwardCone;
+    SmallVector<MachineBasicBlock *, 16> Worklist;
+    BackwardCone.insert(&MergeMBB);
+    Worklist.push_back(&MergeMBB);
+    bool ReachedEntry = false;
+    bool HasUnreachablePred = false;
+    while (!Worklist.empty()) {
+      MachineBasicBlock *Cur = Worklist.pop_back_val();
+      if (Cur == &MF.front()) {
+        ReachedEntry = true;
+        continue;
+      }
+      if (Cur->pred_empty()) {
+        HasUnreachablePred = true;
+        break;
+      }
+      for (MachineBasicBlock *P : Cur->predecessors()) {
+        if (BackwardCone.insert(P).second)
+          Worklist.push_back(P);
+      }
+    }
+    if (!ReachedEntry || HasUnreachablePred)
+      continue;
+
+    // Propagate SaveGpReg liveness across the backward cone and clear stale
+    // kill flags on SaveGpReg.
+    for (MachineBasicBlock *B : BackwardCone) {
+      if (B != &MF.front() && !B->isLiveIn(SaveGpReg))
+        B->addLiveIn(SaveGpReg);
+      for (MachineInstr &MI : *B) {
+        for (MachineOperand &MO : MI.operands()) {
+          if (MO.isReg() && MO.isUse() && MO.isKill() &&
+              MO.getReg() == SaveGpReg)
+            MO.setIsKill(false);
+        }
+      }
+    }
+
+    // Move the triggering GP restore to MergeMBB.begin() and erase duplicates.
+    MachineInstr *MovedGP = StandalonePreds[0].GPInst;
+    MergeMBB.splice(MergeMBB.begin(), StandalonePreds[0].Pred,
+                    MovedGP->getIterator());
+    MovedGP->clearKillInfo();
+    for (unsigned I = 1, E = StandalonePreds.size(); I < E; ++I)
+      StandalonePreds[I].GPInst->eraseFromParent();
+
+    Changed = true;
+    ++NumGPRestoresSunk;
+  }
+
+  return Changed;
+}
+
+static bool runIA64StopBitPass(MachineFunction &MF,
+                               bool *OutCFGChanged = nullptr) {
   const IA64Subtarget &STI = MF.getSubtarget<IA64Subtarget>();
   const IA64InstrInfo *TII = STI.getInstrInfo();
+  const TargetRegisterInfo *TRI = STI.getRegisterInfo();
   const bool IsItanium1 = STI.isItanium1();
+  bool CFGChanged = false;
   bool Changed = false;
+
+  Changed |= mergeLinearFallthroughMBBs(MF, CFGChanged);
+  Changed |= sinkStandaloneGPRestoreToSucc(MF, TII, TRI);
 
   for (MachineBasicBlock &MBB : MF) {
     IA64MCChecker Checker;
@@ -437,6 +850,8 @@ static bool runIA64StopBitPass(MachineFunction &MF) {
     }
   }
 
+  if (OutCFGChanged)
+    *OutCFGChanged = CFGChanged;
   return Changed;
 }
 
@@ -478,8 +893,11 @@ PreservedAnalyses
 IA64StopBitPass::run(MachineFunction &MF,
                      MachineFunctionAnalysisManager &MFAM) {
   MFPropsModifier _(*this, MF);
-  if (!runIA64StopBitPass(MF))
+  bool CFGChanged = false;
+  if (!runIA64StopBitPass(MF, &CFGChanged))
     return PreservedAnalyses::all();
+  if (CFGChanged)
+    return PreservedAnalyses::none();
   auto PA = getMachineFunctionPassPreservedAnalyses();
   PA.preserveSet<CFGAnalyses>();
   return PA;
