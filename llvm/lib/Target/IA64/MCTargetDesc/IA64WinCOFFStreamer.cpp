@@ -92,7 +92,8 @@ public:
 
   void emitWinCFIEndProc(SMLoc Loc = SMLoc()) override {
     auto *TS = static_cast<IA64TargetStreamer *>(getTargetStreamer());
-    TS->emitEndp({});
+    if (TS->isProcActive())
+      TS->emitEndp({});
   }
 
   void emitWindowsUnwindTables(WinEH::FrameInfo * /*Frame*/) override {}
@@ -182,11 +183,13 @@ protected:
   void onEndProc(ArrayRef<MCSymbol *> Syms) override {
     // Windows IA-64 COFF dual-symbol convention: if `.proc .foo` is used,
     // automatically synthesize the 16-byte .rdata COMDAT Plabel `foo` pointing
-    // to `{ DIR64 .foo, DIR64 _gp }` unless already explicitly emitted.
-    if (!CurProc.PlabelEmitted) {
+    // to `{ DIR64 .foo, DIR64 _gp }` unless already explicitly emitted or
+    // suppressed for a split cold `.text$zy` sub-procedure.
+    if (!CurProc.PlabelEmitted && !CurProc.SuppressPlabel) {
       for (MCSymbol *CodeSym : Syms) {
         StringRef Name = CodeSym->getName();
-        if (Name.size() > 1 && Name.starts_with(".")) {
+        if (Name.size() > 1 && Name.starts_with(".") &&
+            !Name.starts_with(".LBB")) {
           MCSymbol *FuncSym =
               getContext().getOrCreateSymbol(Name.drop_front(1));
           if (!FuncSym->isDefined())

@@ -73,8 +73,11 @@ namespace {
 
 class IA64AsmPrinter : public AsmPrinter {
   MCSymbol *CurrentCodeSym = nullptr;
+  MCSymbol *CurrentColdSym = nullptr;
   bool InPrologue = false;
   bool InFunclet = false;
+  bool ParentProcClosedEarly = false;
+  bool InColdSectionProc = false;
   bool EmittedUnwindBody = false;
   bool MultiEpilogue = false;
   bool NeedNewBodyAfterRet = false;
@@ -146,6 +149,23 @@ class IA64AsmPrinter : public AsmPrinter {
     bool Emitted = false;
   };
   SmallVector<PendingCSRSpill, 8> PendingCSRSpills;
+
+  // Snapshot of the parent function's prologue unwind descriptors captured
+  // before hot prologue emission clears Pending*, so split cold `.proc`
+  // regions in `.text$zy` / `.text.split.<fn>` can emit SCRA §11.4
+  // zero-length cloned-prologue descriptors (RLen = 0, t = 0).
+  struct SavedParentPrologue {
+    bool PfsSave = false;
+    bool RpSave = false;
+    bool UnatSave = false;
+    bool PriUnatSave = false;
+    bool PrSave = false;
+    bool LcSave = false;
+    bool Vframe = false;
+    bool Fframe = false;
+    SmallVector<PendingCSRSpill, 8> CSRSpills;
+  };
+  SavedParentPrologue ParentPrologueSnapshot;
 
   static std::string formatCSRUnwindRegName(MCRegister Reg) {
     if (Reg >= IA64::R4 && Reg <= IA64::R7)
@@ -224,6 +244,30 @@ class IA64AsmPrinter : public AsmPrinter {
     }
     for (PendingCSRSpill &Entry : PendingCSRSpills)
       emitCSRSpillUnwind(Entry);
+  }
+
+  void emitClonedParentPrologueUnwind(const IA64MachineFunctionInfo &IA64MFI) {
+    IA64TargetStreamer &TS = getTargetStreamer();
+    if (ParentPrologueSnapshot.PfsSave)
+      TS.emitUnwindSave("ar.pfs", IA64MFI.getSavePfsReg());
+    if (ParentPrologueSnapshot.RpSave)
+      TS.emitUnwindSave("rp", IA64MFI.getSaveRpReg());
+    if (ParentPrologueSnapshot.UnatSave)
+      TS.emitUnwindSave("ar.unat", IA64MFI.getSaveUnatReg());
+    if (ParentPrologueSnapshot.PriUnatSave)
+      TS.emitUnwindSave("@priunat", IA64MFI.getSavePriUnatReg());
+    if (ParentPrologueSnapshot.PrSave)
+      TS.emitUnwindSave("pr", IA64MFI.getSavePrReg());
+    if (ParentPrologueSnapshot.LcSave)
+      TS.emitUnwindSave("ar.lc", IA64MFI.getSaveLcReg());
+    if (ParentPrologueSnapshot.Vframe)
+      TS.emitUnwindVframe(IA64MFI.getSaveSpReg());
+    if (ParentPrologueSnapshot.Fframe)
+      TS.emitUnwindFframe(static_cast<int64_t>(IA64MFI.getFixedFrameSize()));
+    for (PendingCSRSpill Entry : ParentPrologueSnapshot.CSRSpills) {
+      Entry.Emitted = false;
+      emitCSRSpillUnwind(Entry);
+    }
   }
 
   void inspectPrologueSubInst(const MachineInstr &Sub,
@@ -381,6 +425,18 @@ class IA64AsmPrinter : public AsmPrinter {
         int64_t PspOff = MFI.getObjectOffset(FI);
         PendingCSRSpills.push_back({Reg, FI, PspOff, false});
       }
+    }
+
+    if (!IsFunclet) {
+      ParentPrologueSnapshot.PfsSave = PendingPfsSave;
+      ParentPrologueSnapshot.RpSave = PendingRpSave;
+      ParentPrologueSnapshot.UnatSave = PendingUnatSave;
+      ParentPrologueSnapshot.PriUnatSave = PendingPriUnatSave;
+      ParentPrologueSnapshot.PrSave = PendingPrSave;
+      ParentPrologueSnapshot.LcSave = PendingLcSave;
+      ParentPrologueSnapshot.Vframe = PendingVframe;
+      ParentPrologueSnapshot.Fframe = PendingFframe;
+      ParentPrologueSnapshot.CSRSpills = PendingCSRSpills;
     }
 
     const MachineInstr *FirstRealMI = nullptr;
@@ -551,6 +607,12 @@ public:
 
   StringRef getPassName() const override { return "IA-64 Assembly Printer"; }
 
+  bool hasExplicitWinCFIRanges() const override {
+    return MF && MF->hasBBSections() && !MF->hasEHFunclets() &&
+           !MF->getFunction().hasPersonalityFn() &&
+           !MF->getFrameInfo().hasStackProtectorIndex();
+  }
+
   void emitStartOfAsmFile(Module &M) override {
     if (M.getTargetTriple().isOSBinFormatCOFF()) {
       emitCOFFFeatureSymbol(M);
@@ -698,11 +760,12 @@ public:
       if (CurrentCodeSym != CurrentFnSym)
         emitLinkage(&MF->getFunction(), CurrentCodeSym);
 
-      // When Windows WinEH is active, WinException::beginFunction() opens the
-      // procedure via emitWinCFIStartProc(CurrentCodeSym), which emits `.proc`
-      // on both COFF object output (IA64WinCOFFStreamer) and textual assembly
-      // output (MCAsmStreamer). Only emit `.proc` directly when WinEH is off.
-      if (!MF->usesWindowsUnwindInfo())
+      // When Windows WinEH is active without split cold sections,
+      // WinException::beginFunction() opens the procedure via
+      // emitWinCFIStartProc(CurrentCodeSym). When WinEH is off or when
+      // IA64AsmPrinter manages explicit split hot/cold `.proc` ranges, open
+      // `.proc` directly here.
+      if (!MF->usesWindowsUnwindInfo() || hasExplicitWinCFIRanges())
         TS.emitProc({CurrentCodeSym});
       CurrentCodeSym->redefineIfPossible();
       OutStreamer->emitLabel(CurrentCodeSym);
@@ -716,10 +779,13 @@ public:
   }
 
   void emitFunctionBodyStart() override {
+    ParentProcClosedEarly = false;
+    InColdSectionProc = false;
+    CurrentColdSym = nullptr;
     MachineFunction::const_iterator ParentEnd = MF->end();
     for (MachineFunction::const_iterator MBBI = std::next(MF->begin());
          MBBI != MF->end(); ++MBBI) {
-      if (MBBI->isEHFuncletEntry()) {
+      if (MBBI->isEHFuncletEntry() || MBBI->isBeginSection()) {
         ParentEnd = MBBI;
         break;
       }
@@ -734,6 +800,13 @@ public:
       closePrologueAndOpenBody(IA64MFI);
     }
     AsmPrinter::emitBasicBlockStart(MBB);
+    // AsmPrinter::shouldEmitLabelForBasicBlock skips labels for pred_empty()
+    // non-section-start blocks even when hasLabelMustBeEmitted() is set (e.g.
+    // non-first chk.s recovery blocks in .text$zy or non-split recovery blocks).
+    if (MBB.pred_empty() && MBB.hasLabelMustBeEmitted() &&
+        !MBB.isEntryBlock() && !MBB.isBeginSection() &&
+        !MF->getTarget().Options.BBAddrMap)
+      OutStreamer->emitLabel(MBB.getSymbol());
     if (MBB.isEHFuncletEntry() && MF->usesWindowsUnwindInfo()) {
       // WinException::beginFunclet() has opened a new funclet procedure;
       // initialize SCRA unwind tracking for this funclet's prologue/epilogue.
@@ -743,6 +816,28 @@ public:
       beginUnwindRegion(MBB.getIterator(), FuncletEnd, /*IsFunclet=*/true);
       return;
     }
+    if (MBB.isBeginSection() && !MBB.isEntryBlock() &&
+        !MBB.isEHFuncletEntry()) {
+      // Base AsmPrinter::emitBasicBlockStart() has switched to `.text$zy`
+      // (WinCOFF) or `.text.split.<fn>` (ELF) and emitted MBB.getSymbol().
+      // Open a split cold `.proc` with a SCRA §11.4 zero-length cloned-prologue
+      // descriptor (RLen = 0) replicating the parent frame state at slot t = 0.
+      const IA64MachineFunctionInfo &IA64MFI =
+          *MF->getInfo<IA64MachineFunctionInfo>();
+      IA64TargetStreamer &TS = getTargetStreamer();
+      CurrentColdSym = MBB.getSymbol();
+      TS.emitSplitColdProc(CurrentColdSym);
+      InColdSectionProc = true;
+      TS.emitUnwindPrologue(0, -1);
+      if (!(ShrinkWrapped && OutsideFrameMBBs.count(&MBB)))
+        emitClonedParentPrologueUnwind(IA64MFI);
+      TS.emitUnwindBody();
+      InPrologue = false;
+      EmittedUnwindBody = true;
+      return;
+    }
+    if (InColdSectionProc)
+      return;
     if (!MBB.isEHFuncletEntry() && InPrologue && &MBB != CurrentPrologueMBB) {
       const IA64MachineFunctionInfo &IA64MFI =
           *MF->getInfo<IA64MachineFunctionInfo>();
@@ -765,22 +860,59 @@ public:
     }
   }
 
+  void emitBasicBlockEnd(const MachineBasicBlock &MBB) override {
+    AsmPrinter::emitBasicBlockEnd(MBB);
+    if (!MBB.isEndSection())
+      return;
+
+    const IA64MachineFunctionInfo &IA64MFI =
+        *MF->getInfo<IA64MachineFunctionInfo>();
+    IA64TargetStreamer &TS = getTargetStreamer();
+
+    if (InColdSectionProc) {
+      TS.emitEndp({CurrentColdSym});
+      InColdSectionProc = false;
+      CurrentColdSym = nullptr;
+      return;
+    }
+
+    auto NextMBBI = std::next(MBB.getIterator());
+    if (NextMBBI != MF->end() && NextMBBI->isBeginSection() &&
+        !NextMBBI->isEHFuncletEntry() && !ParentProcClosedEarly) {
+      if (!EmittedUnwindBody)
+        closePrologueAndOpenBody(IA64MFI);
+      TS.emitEndp({CurrentCodeSym ? CurrentCodeSym : CurrentFnSym});
+      ParentProcClosedEarly = true;
+    }
+  }
+
   void emitFunctionBodyEnd() override {
     const IA64MachineFunctionInfo &IA64MFI =
         *MF->getInfo<IA64MachineFunctionInfo>();
     IA64TargetStreamer &TS = getTargetStreamer();
 
-    if (!EmittedUnwindBody)
+    if (!EmittedUnwindBody && !ParentProcClosedEarly)
       closePrologueAndOpenBody(IA64MFI);
 
-    // When Windows WinEH is active, WinException::endFunction() emits any
-    // `.handlerdata` and closes the procedure via emitWinCFIEndProc() on both
-    // COFF object output and textual assembly (-S). Only emit `.endp` directly
-    // when WinEH is inactive (ELF or -exception-model=none).
-    if (!MF->usesWindowsUnwindInfo())
+    if (InColdSectionProc) {
+      TS.emitEndp({CurrentColdSym});
+      InColdSectionProc = false;
+      CurrentColdSym = nullptr;
+    }
+
+    // When Windows WinEH is active without split cold sections,
+    // WinException::endFunction() emits any `.handlerdata` and closes the
+    // procedure via emitWinCFIEndProc(). Otherwise emit `.endp` directly unless
+    // the hot parent `.proc` was already closed before entering `.text$zy` /
+    // `.text.split.<fn>`.
+    if (!ParentProcClosedEarly &&
+        (!MF->usesWindowsUnwindInfo() || hasExplicitWinCFIRanges()))
       TS.emitEndp({CurrentCodeSym ? CurrentCodeSym : CurrentFnSym});
     CurrentCodeSym = nullptr;
+    CurrentColdSym = nullptr;
     InFunclet = false;
+    ParentProcClosedEarly = false;
+    InColdSectionProc = false;
     ShrinkWrapped = false;
     PrologueEmitted = false;
     CurrentPrologueMBB = nullptr;
@@ -798,7 +930,8 @@ public:
     IA64TargetStreamer &TS = getTargetStreamer();
     const bool IsFrameSetup = MI->getFlag(MachineInstr::FrameSetup);
 
-    if (ShrinkWrapped && !PrologueEmitted && IsFrameSetup) {
+    if (!InColdSectionProc && ShrinkWrapped && !PrologueEmitted &&
+        IsFrameSetup) {
       TS.emitUnwindPrologue(0, -1);
       InPrologue = true;
       EmittedUnwindBody = false;
@@ -978,12 +1111,14 @@ public:
     // In functions with mid-function epilogues, split the body unwind region
     // right after a non-final return bundle and restore the saved prologue
     // state via `.copy_state 1` for subsequent basic blocks.
-    if (!ShrinkWrapped && NeedNewBodyAfterRet && isBundleReturn(*MI)) {
+    if (!InColdSectionProc && !ShrinkWrapped && NeedNewBodyAfterRet &&
+        isBundleReturn(*MI)) {
       NeedNewBodyAfterRet = false;
       const MachineBasicBlock *CurMBB = MI->getParent();
       auto NextMBBI = std::next(CurMBB->getIterator());
       bool HasFollowingCode =
-          (NextMBBI != MF->end() && !NextMBBI->isEHFuncletEntry()) ||
+          (NextMBBI != MF->end() && !NextMBBI->isEHFuncletEntry() &&
+           !NextMBBI->isBeginSection()) ||
           (RemainingEpilogueRestores > 0);
       if (HasFollowingCode) {
         TS.emitUnwindBody();

@@ -243,29 +243,55 @@ bool shouldScheduleIA64Adjacent(const TargetInstrInfo & /*TII*/,
 
 bool isIA64IntLoadOpc(unsigned Opc) {
   switch (Opc) {
-  case IA64::LD1:
-  case IA64::LD1_NT1:
-  case IA64::LD1_NTA:
-  case IA64::LD1_IMM:
-  case IA64::LD1_REG:
-  case IA64::LD2:
-  case IA64::LD2_NT1:
-  case IA64::LD2_NTA:
-  case IA64::LD2_IMM:
-  case IA64::LD2_REG:
-  case IA64::LD4:
-  case IA64::LD4_NT1:
-  case IA64::LD4_NTA:
-  case IA64::LD4_IMM:
-  case IA64::LD4_REG:
-  case IA64::LD8:
-  case IA64::LD8_NT1:
-  case IA64::LD8_NTA:
-  case IA64::LD8_IMM:
-  case IA64::LD8_REG:
-  case IA64::LD8_FILL:
-  case IA64::LD8_FILL_IMM:
-  case IA64::LD8_FILL_REG:
+#define IA64_INT_LD_CASES(BASE)                                                \
+  case IA64::BASE:                                                             \
+  case IA64::BASE##_NT1:                                                       \
+  case IA64::BASE##_NTA:                                                       \
+  case IA64::BASE##_REG:                                                       \
+  case IA64::BASE##_NT1_REG:                                                   \
+  case IA64::BASE##_NTA_REG:                                                   \
+  case IA64::BASE##_IMM:                                                       \
+  case IA64::BASE##_NT1_IMM:                                                   \
+  case IA64::BASE##_NTA_IMM:
+
+  IA64_INT_LD_CASES(LD1)
+  IA64_INT_LD_CASES(LD2)
+  IA64_INT_LD_CASES(LD4)
+  IA64_INT_LD_CASES(LD8)
+  IA64_INT_LD_CASES(LD1_S)
+  IA64_INT_LD_CASES(LD2_S)
+  IA64_INT_LD_CASES(LD4_S)
+  IA64_INT_LD_CASES(LD8_S)
+  IA64_INT_LD_CASES(LD1_A)
+  IA64_INT_LD_CASES(LD2_A)
+  IA64_INT_LD_CASES(LD4_A)
+  IA64_INT_LD_CASES(LD8_A)
+  IA64_INT_LD_CASES(LD1_SA)
+  IA64_INT_LD_CASES(LD2_SA)
+  IA64_INT_LD_CASES(LD4_SA)
+  IA64_INT_LD_CASES(LD8_SA)
+  IA64_INT_LD_CASES(LD1_BIAS)
+  IA64_INT_LD_CASES(LD2_BIAS)
+  IA64_INT_LD_CASES(LD4_BIAS)
+  IA64_INT_LD_CASES(LD8_BIAS)
+  IA64_INT_LD_CASES(LD1_ACQ)
+  IA64_INT_LD_CASES(LD2_ACQ)
+  IA64_INT_LD_CASES(LD4_ACQ)
+  IA64_INT_LD_CASES(LD8_ACQ)
+  IA64_INT_LD_CASES(LD8_FILL)
+  IA64_INT_LD_CASES(LD1_C_CLR)
+  IA64_INT_LD_CASES(LD2_C_CLR)
+  IA64_INT_LD_CASES(LD4_C_CLR)
+  IA64_INT_LD_CASES(LD8_C_CLR)
+  IA64_INT_LD_CASES(LD1_C_NC)
+  IA64_INT_LD_CASES(LD2_C_NC)
+  IA64_INT_LD_CASES(LD4_C_NC)
+  IA64_INT_LD_CASES(LD8_C_NC)
+  IA64_INT_LD_CASES(LD1_C_CLR_ACQ)
+  IA64_INT_LD_CASES(LD2_C_CLR_ACQ)
+  IA64_INT_LD_CASES(LD4_C_CLR_ACQ)
+  IA64_INT_LD_CASES(LD8_C_CLR_ACQ)
+#undef IA64_INT_LD_CASES
   case IA64::LD8_MOV:
     return true;
   default:

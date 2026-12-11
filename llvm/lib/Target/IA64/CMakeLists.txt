@@ -17,6 +17,7 @@ add_llvm_target(IA64CodeGen
   IA64AsmPrinter.cpp
   IA64BundlerPass.cpp
   IA64CodeGenPassBuilder.cpp
+  IA64ControlSpec.cpp
   IA64ExpandPseudo.cpp
   IA64FrameLowering.cpp
   IA64ISelDAGToDAG.cpp

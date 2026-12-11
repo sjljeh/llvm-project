@@ -101,6 +101,8 @@ public:
   createMacroFusionDAGMutation();
   static std::unique_ptr<ScheduleDAGMutation>
   createMemoryHazardDAGMutation();
+  static std::unique_ptr<ScheduleDAGMutation>
+  createSpecCheckDAGMutation();
 
   const IA64InstrInfo *getInstrInfo() const override { return &InstrInfo; }
   const IA64FrameLowering *getFrameLowering() const override {

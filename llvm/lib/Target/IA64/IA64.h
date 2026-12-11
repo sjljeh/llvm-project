@@ -154,6 +154,17 @@ public:
   }
 };
 
+class IA64ControlSpecPass
+    : public OptionalPassInfoMixin<IA64ControlSpecPass> {
+public:
+  PreservedAnalyses run(MachineFunction &MF,
+                        MachineFunctionAnalysisManager &MFAM);
+
+  MachineFunctionProperties getRequiredProperties() const {
+    return MachineFunctionProperties().setNoVRegs();
+  }
+};
+
 class IA64LoadPairOptPass
     : public OptionalPassInfoMixin<IA64LoadPairOptPass> {
 public:
@@ -197,6 +208,17 @@ public:
   }
 };
 
+class IA64EmitRecoveryBlocksPass
+    : public RequiredPassInfoMixin<IA64EmitRecoveryBlocksPass> {
+public:
+  PreservedAnalyses run(MachineFunction &MF,
+                        MachineFunctionAnalysisManager &MFAM);
+
+  MachineFunctionProperties getRequiredProperties() const {
+    return MachineFunctionProperties().setNoVRegs();
+  }
+};
+
 class IA64BundlerPass : public RequiredPassInfoMixin<IA64BundlerPass> {
 public:
   PreservedAnalyses run(MachineFunction &MF,
@@ -220,10 +242,12 @@ FunctionPass *createIA64RegAllocHintsPass();
 FunctionPass *createIA64ExpandPreSchedPseudoPass();
 FunctionPass *createIA64PrepareIfCvtPass();
 FunctionPass *createIA64CleanupIfCvtPredsPass();
+FunctionPass *createIA64ControlSpecPass();
 FunctionPass *createIA64LoadPairOptPass();
 FunctionPass *createIA64RSEFrameFinalizerPass();
 FunctionPass *createIA64ExpandPseudoPass();
 FunctionPass *createIA64StopBitPass();
+FunctionPass *createIA64EmitRecoveryBlocksPass();
 FunctionPass *createIA64BundlerPass();
 
 void initializeIA64AsmPrinterPass(PassRegistry &);
@@ -234,10 +258,12 @@ void initializeIA64RegAllocHintsLegacyPass(PassRegistry &);
 void initializeIA64ExpandPreSchedPseudoLegacyPass(PassRegistry &);
 void initializeIA64PrepareIfCvtLegacyPass(PassRegistry &);
 void initializeIA64CleanupIfCvtPredsLegacyPass(PassRegistry &);
+void initializeIA64ControlSpecLegacyPass(PassRegistry &);
 void initializeIA64LoadPairOptLegacyPass(PassRegistry &);
 void initializeIA64RSEFrameFinalizerLegacyPass(PassRegistry &);
 void initializeIA64ExpandPseudoLegacyPass(PassRegistry &);
 void initializeIA64StopBitLegacyPass(PassRegistry &);
+void initializeIA64EmitRecoveryBlocksLegacyPass(PassRegistry &);
 void initializeIA64BundlerLegacyPass(PassRegistry &);
 
 } // end namespace llvm

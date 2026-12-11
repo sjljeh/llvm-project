@@ -43,6 +43,10 @@ public:
   MCSection *getSectionForConstant(const DataLayout &DL, SectionKind Kind,
                                    const Constant *C, Align &Alignment,
                                    const Function *F) const override;
+
+  MCSection *getSectionForMachineBasicBlock(
+      const Function &F, const MachineBasicBlock &MBB,
+      const TargetMachine &TM) const override;
 };
 
 /// PE/COFF TargetLoweringObjectFile for Windows IA-64.
@@ -75,6 +79,13 @@ public:
   MCSection *getSectionForConstant(const DataLayout &DL, SectionKind Kind,
                                    const Constant *C, Align &Alignment,
                                    const Function *F) const override;
+
+  MCSection *getSectionForMachineBasicBlock(
+      const Function &F, const MachineBasicBlock &MBB,
+      const TargetMachine &TM) const override;
+
+  MCSection *getUniqueSectionForFunction(const Function &F,
+                                         const TargetMachine &TM) const override;
 };
 
 } // end namespace llvm

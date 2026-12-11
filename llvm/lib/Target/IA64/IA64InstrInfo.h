@@ -103,11 +103,19 @@ public:
                             int64_t BrOffset = 0,
                             RegScavenger *RS = nullptr) const override;
 
-  // EPIC predication hooks.
+  // EPIC predication & control speculation hooks.
   static bool isDualComplementCompare(const MachineInstr &MI);
   static unsigned getUncCompareOpcode(unsigned Opc);
   static bool instrClobbersPredReg(const MachineInstr &MI, MCRegister PReg,
                                    const TargetRegisterInfo *TRI);
+  /// Convert a non-speculative scalar load opcode (`ld{1,2,4,8}` /
+  /// `ldf{s,d,e,8}`, preserving `.nt1`/`.nta` hints) to its `.s` speculative
+  /// counterpart, or return 0 if not convertible.
+  static unsigned getSpeculativeLoadOpcode(unsigned Opc);
+  /// Convert a `.s` speculative scalar load opcode back to its non-speculative
+  /// counterpart (preserving `.nt1`/`.nta` hints), or return 0 if not a `.s`
+  /// scalar load.
+  static unsigned getNonSpeculativeLoadOpcode(unsigned Opc);
 
   bool isPredicated(const MachineInstr &MI) const override;
   bool isPredicable(const MachineInstr &MI) const override;

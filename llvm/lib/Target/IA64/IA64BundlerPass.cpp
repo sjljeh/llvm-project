@@ -565,6 +565,7 @@ bool isI0OnlyOpcode(unsigned Opc, MicroArch Arch) {
   case IA64::MOV_FROM_PR:
   case IA64::MOV_FROM_IP:
   case IA64::MOV_FROM_AR_I:
+  case IA64::CHK_S_I:
     return true;
   default:
     break;
@@ -3837,7 +3838,8 @@ static bool runIA64BundlerPass(MachineFunction &MF) {
 
   for (auto RegionBegin = MF.begin(), MFEnd = MF.end(); RegionBegin != MFEnd;) {
     auto RegionEnd = std::next(RegionBegin);
-    while (RegionEnd != MFEnd && !RegionEnd->isEHFuncletEntry())
+    while (RegionEnd != MFEnd && !RegionEnd->isEHFuncletEntry() &&
+           !RegionEnd->isBeginSection())
       ++RegionEnd;
 
     bool LastIsCall = false;

@@ -4386,6 +4386,8 @@ bool IA64AsmParser::parseDirectiveSectionIAS() {
     }
 
     MCSection *Sec = getContext().getCOFFSection(FinalSecName, Chars);
+    if (Chars & COFF::IMAGE_SCN_MEM_EXECUTE)
+      Sec->ensureMinAlignment(Align(16));
     Out.switchSection(Sec);
   } else {
     unsigned Flags = 0;
@@ -4419,6 +4421,8 @@ bool IA64AsmParser::parseDirectiveSectionIAS() {
     unsigned Type = IsNoBits ? ELF::SHT_NOBITS : ELF::SHT_PROGBITS;
     MCSection *Sec =
         getContext().getELFSection(SecName, Type, Flags, EntrySize);
+    if (Flags & ELF::SHF_EXECINSTR)
+      Sec->ensureMinAlignment(Align(16));
     Out.switchSection(Sec);
   }
   Checker.resetAll();

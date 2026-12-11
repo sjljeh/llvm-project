@@ -2217,6 +2217,20 @@ let isCall = 1, hasSideEffects = 1, Uses = [R12],
   def PSEUDO_CHKSTK_REG : IA64Pseudo<(outs), (ins GR:$size)>;
 }
 
+// Control speculation check pseudos emitted by IA64ControlSpecPass and lowered
+// after IA64StopBitPass by IA64EmitRecoveryBlocksPass into real chk.s.{m,i} /
+// chk.s + out-of-line recovery blocks with zero-cycle same-group consumer
+// absorption.
+// Operands: ($chk_reg, $addr_reg, $orig_opc, $qp).
+let hasSideEffects = 1, mayLoad = 1, IsPredicated = 1, SchedRW = [WriteSysMSt] in {
+  def PSEUDO_CHK_S_INT : IA64Pseudo<(outs),
+                                    (ins GR:$chk_reg, GR:$addr_reg,
+                                         i64imm:$orig_opc, qp_op:$qp)>;
+  def PSEUDO_CHK_S_FP  : IA64Pseudo<(outs),
+                                    (ins FR:$chk_reg, GR:$addr_reg,
+                                         i64imm:$orig_opc, qp_op:$qp)>;
+}
+
 // RSE stacked-local save/restore pseudos expanded by IA64RSEFrameFinalizer
 // once SaveGpReg / SavePfsReg / SaveRpReg / SaveSpReg / SaveUnatReg are assigned.
 let hasSideEffects = 1 in {

@@ -53,10 +53,12 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeIA64Target() {
   initializeIA64ExpandPreSchedPseudoLegacyPass(PR);
   initializeIA64PrepareIfCvtLegacyPass(PR);
   initializeIA64CleanupIfCvtPredsLegacyPass(PR);
+  initializeIA64ControlSpecLegacyPass(PR);
   initializeIA64LoadPairOptLegacyPass(PR);
   initializeIA64RSEFrameFinalizerLegacyPass(PR);
   initializeIA64ExpandPseudoLegacyPass(PR);
   initializeIA64StopBitLegacyPass(PR);
+  initializeIA64EmitRecoveryBlocksLegacyPass(PR);
   initializeIA64BundlerLegacyPass(PR);
 }
 
@@ -172,6 +174,7 @@ public:
     }
     if (getOptLevel() != CodeGenOptLevel::None) {
       addPass(&SuperblockHoistLegacyID);
+      addPass(createIA64ControlSpecPass());
       addPass(createIA64LoadPairOptPass());
     }
   }
@@ -184,6 +187,7 @@ public:
 
   void addPreEmitPass2() override {
     addPass(createIA64StopBitPass());
+    addPass(createIA64EmitRecoveryBlocksPass());
     addPass(createIA64BundlerPass());
   }
 };
@@ -277,6 +281,7 @@ IA64TargetMachine::createPostMachineScheduler(MachineSchedContext *C) const {
       AntiDepMode);
   DAG->addMutation(IA64Subtarget::createMacroFusionDAGMutation());
   DAG->addMutation(IA64Subtarget::createMemoryHazardDAGMutation());
+  DAG->addMutation(IA64Subtarget::createSpecCheckDAGMutation());
   return DAG;
 }
 

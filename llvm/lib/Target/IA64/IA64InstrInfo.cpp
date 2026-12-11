@@ -1450,6 +1450,24 @@ bool IA64InstrInfo::isPredicable(const MachineInstr &MI) const {
     return isStrictlyLocalPred(P1) && isStrictlyLocalPred(P2);
   }
 
+  // Speculation checks (chk.s.{m,i}, chk.s FP) and advanced load checks
+  // (chk.a.{nc,clr}) carry hasSideEffects=1 to preserve ordering, yet they are
+  // architecturally predicable in IA-64 Formats M20/M22/I20.
+  switch (Opc) {
+  case IA64::CHK_S_M:
+  case IA64::CHK_S_I:
+  case IA64::CHK_S_FP:
+  case IA64::CHK_A_NC_R:
+  case IA64::CHK_A_CLR_R:
+  case IA64::CHK_A_NC_F:
+  case IA64::CHK_A_CLR_F: {
+    int PIdx = MI.findFirstPredOperandIdx();
+    return PIdx != -1 && MI.getOperand(PIdx).isReg();
+  }
+  default:
+    break;
+  }
+
   if (MI.isPseudo() || MI.isBranch())
     return false;
   if (MI.isCall() || MI.isReturn() || MI.isIndirectBranch() || MI.isCompare())
@@ -1755,62 +1773,57 @@ static std::optional<IA64MemOpDesc> classifyIA64MemOp(unsigned Opc) {
     return IA64MemOpDesc{1, 1, false, true};
 
   // M1 integer loads: $r1 = [$r3], $qp (base at op 1).
-  case IA64::LD1:
-  case IA64::LD1_NT1:
-  case IA64::LD1_NTA:
-  case IA64::LD1_S:
-  case IA64::LD1_S_NT1:
-  case IA64::LD1_S_NTA:
-  case IA64::LD1_A:
-  case IA64::LD1_A_NT1:
-  case IA64::LD1_A_NTA:
-  case IA64::LD1_ACQ:
-  case IA64::LD1_ACQ_NT1:
-  case IA64::LD1_ACQ_NTA:
+#define IA64_M1_LD_CASES(BASE)                                                 \
+  case IA64::BASE:                                                             \
+  case IA64::BASE##_NT1:                                                       \
+  case IA64::BASE##_NTA:
+
+  IA64_M1_LD_CASES(LD1)
+  IA64_M1_LD_CASES(LD1_S)
+  IA64_M1_LD_CASES(LD1_A)
+  IA64_M1_LD_CASES(LD1_SA)
+  IA64_M1_LD_CASES(LD1_BIAS)
+  IA64_M1_LD_CASES(LD1_ACQ)
+  IA64_M1_LD_CASES(LD1_C_CLR)
+  IA64_M1_LD_CASES(LD1_C_NC)
+  IA64_M1_LD_CASES(LD1_C_CLR_ACQ)
     return IA64MemOpDesc{1, 1, false, false};
-  case IA64::LD2:
-  case IA64::LD2_NT1:
-  case IA64::LD2_NTA:
-  case IA64::LD2_S:
-  case IA64::LD2_S_NT1:
-  case IA64::LD2_S_NTA:
-  case IA64::LD2_A:
-  case IA64::LD2_A_NT1:
-  case IA64::LD2_A_NTA:
-  case IA64::LD2_ACQ:
-  case IA64::LD2_ACQ_NT1:
-  case IA64::LD2_ACQ_NTA:
+
+  IA64_M1_LD_CASES(LD2)
+  IA64_M1_LD_CASES(LD2_S)
+  IA64_M1_LD_CASES(LD2_A)
+  IA64_M1_LD_CASES(LD2_SA)
+  IA64_M1_LD_CASES(LD2_BIAS)
+  IA64_M1_LD_CASES(LD2_ACQ)
+  IA64_M1_LD_CASES(LD2_C_CLR)
+  IA64_M1_LD_CASES(LD2_C_NC)
+  IA64_M1_LD_CASES(LD2_C_CLR_ACQ)
     return IA64MemOpDesc{1, 2, false, false};
-  case IA64::LD4:
-  case IA64::LD4_NT1:
-  case IA64::LD4_NTA:
-  case IA64::LD4_S:
-  case IA64::LD4_S_NT1:
-  case IA64::LD4_S_NTA:
-  case IA64::LD4_A:
-  case IA64::LD4_A_NT1:
-  case IA64::LD4_A_NTA:
-  case IA64::LD4_ACQ:
-  case IA64::LD4_ACQ_NT1:
-  case IA64::LD4_ACQ_NTA:
+
+  IA64_M1_LD_CASES(LD4)
+  IA64_M1_LD_CASES(LD4_S)
+  IA64_M1_LD_CASES(LD4_A)
+  IA64_M1_LD_CASES(LD4_SA)
+  IA64_M1_LD_CASES(LD4_BIAS)
+  IA64_M1_LD_CASES(LD4_ACQ)
+  IA64_M1_LD_CASES(LD4_C_CLR)
+  IA64_M1_LD_CASES(LD4_C_NC)
+  IA64_M1_LD_CASES(LD4_C_CLR_ACQ)
     return IA64MemOpDesc{1, 4, false, false};
-  case IA64::LD8:
-  case IA64::LD8_NT1:
-  case IA64::LD8_NTA:
-  case IA64::LD8_S:
-  case IA64::LD8_S_NT1:
-  case IA64::LD8_S_NTA:
-  case IA64::LD8_A:
-  case IA64::LD8_A_NT1:
-  case IA64::LD8_A_NTA:
-  case IA64::LD8_ACQ:
-  case IA64::LD8_ACQ_NT1:
-  case IA64::LD8_ACQ_NTA:
-  case IA64::LD8_FILL:
-  case IA64::LD8_FILL_NT1:
-  case IA64::LD8_FILL_NTA:
+
+  IA64_M1_LD_CASES(LD8)
+  IA64_M1_LD_CASES(LD8_S)
+  IA64_M1_LD_CASES(LD8_A)
+  IA64_M1_LD_CASES(LD8_SA)
+  IA64_M1_LD_CASES(LD8_BIAS)
+  IA64_M1_LD_CASES(LD8_ACQ)
+  IA64_M1_LD_CASES(LD8_FILL)
+  IA64_M1_LD_CASES(LD8_C_CLR)
+  IA64_M1_LD_CASES(LD8_C_NC)
+  IA64_M1_LD_CASES(LD8_C_CLR_ACQ)
   case IA64::LD8_MOV:
     return IA64MemOpDesc{1, 8, false, false};
+
   case IA64::LD16:
   case IA64::LD16_NT1:
   case IA64::LD16_NTA:
@@ -1820,39 +1833,57 @@ static std::optional<IA64MemOpDesc> classifyIA64MemOp(unsigned Opc) {
     return IA64MemOpDesc{1, 16, false, false};
 
   // M2/M3 post-increment integer loads: $r1, $r3_wb = [$r3], $inc, $qp (base op 2).
-  case IA64::LD1_REG:
-  case IA64::LD1_NT1_REG:
-  case IA64::LD1_NTA_REG:
-  case IA64::LD1_IMM:
-  case IA64::LD1_NT1_IMM:
-  case IA64::LD1_NTA_IMM:
+#define IA64_M23_LD_CASES(BASE)                                                \
+  case IA64::BASE##_REG:                                                       \
+  case IA64::BASE##_NT1_REG:                                                   \
+  case IA64::BASE##_NTA_REG:                                                   \
+  case IA64::BASE##_IMM:                                                       \
+  case IA64::BASE##_NT1_IMM:                                                   \
+  case IA64::BASE##_NTA_IMM:
+
+  IA64_M23_LD_CASES(LD1)
+  IA64_M23_LD_CASES(LD1_S)
+  IA64_M23_LD_CASES(LD1_A)
+  IA64_M23_LD_CASES(LD1_SA)
+  IA64_M23_LD_CASES(LD1_BIAS)
+  IA64_M23_LD_CASES(LD1_ACQ)
+  IA64_M23_LD_CASES(LD1_C_CLR)
+  IA64_M23_LD_CASES(LD1_C_NC)
+  IA64_M23_LD_CASES(LD1_C_CLR_ACQ)
     return IA64MemOpDesc{2, 1, true, false};
-  case IA64::LD2_REG:
-  case IA64::LD2_NT1_REG:
-  case IA64::LD2_NTA_REG:
-  case IA64::LD2_IMM:
-  case IA64::LD2_NT1_IMM:
-  case IA64::LD2_NTA_IMM:
+
+  IA64_M23_LD_CASES(LD2)
+  IA64_M23_LD_CASES(LD2_S)
+  IA64_M23_LD_CASES(LD2_A)
+  IA64_M23_LD_CASES(LD2_SA)
+  IA64_M23_LD_CASES(LD2_BIAS)
+  IA64_M23_LD_CASES(LD2_ACQ)
+  IA64_M23_LD_CASES(LD2_C_CLR)
+  IA64_M23_LD_CASES(LD2_C_NC)
+  IA64_M23_LD_CASES(LD2_C_CLR_ACQ)
     return IA64MemOpDesc{2, 2, true, false};
-  case IA64::LD4_REG:
-  case IA64::LD4_NT1_REG:
-  case IA64::LD4_NTA_REG:
-  case IA64::LD4_IMM:
-  case IA64::LD4_NT1_IMM:
-  case IA64::LD4_NTA_IMM:
+
+  IA64_M23_LD_CASES(LD4)
+  IA64_M23_LD_CASES(LD4_S)
+  IA64_M23_LD_CASES(LD4_A)
+  IA64_M23_LD_CASES(LD4_SA)
+  IA64_M23_LD_CASES(LD4_BIAS)
+  IA64_M23_LD_CASES(LD4_ACQ)
+  IA64_M23_LD_CASES(LD4_C_CLR)
+  IA64_M23_LD_CASES(LD4_C_NC)
+  IA64_M23_LD_CASES(LD4_C_CLR_ACQ)
     return IA64MemOpDesc{2, 4, true, false};
-  case IA64::LD8_REG:
-  case IA64::LD8_NT1_REG:
-  case IA64::LD8_NTA_REG:
-  case IA64::LD8_IMM:
-  case IA64::LD8_NT1_IMM:
-  case IA64::LD8_NTA_IMM:
-  case IA64::LD8_FILL_REG:
-  case IA64::LD8_FILL_NT1_REG:
-  case IA64::LD8_FILL_NTA_REG:
-  case IA64::LD8_FILL_IMM:
-  case IA64::LD8_FILL_NT1_IMM:
-  case IA64::LD8_FILL_NTA_IMM:
+
+  IA64_M23_LD_CASES(LD8)
+  IA64_M23_LD_CASES(LD8_S)
+  IA64_M23_LD_CASES(LD8_A)
+  IA64_M23_LD_CASES(LD8_SA)
+  IA64_M23_LD_CASES(LD8_BIAS)
+  IA64_M23_LD_CASES(LD8_ACQ)
+  IA64_M23_LD_CASES(LD8_FILL)
+  IA64_M23_LD_CASES(LD8_C_CLR)
+  IA64_M23_LD_CASES(LD8_C_NC)
+  IA64_M23_LD_CASES(LD8_C_CLR_ACQ)
     return IA64MemOpDesc{2, 8, true, false};
 
   // M4 integer stores: [$r3] = $r2, $qp (base at op 0).
@@ -1909,59 +1940,71 @@ static std::optional<IA64MemOpDesc> classifyIA64MemOp(unsigned Opc) {
     return IA64MemOpDesc{1, 8, true, false};
 
   // M6 FP loads: $f1 = [$r3], $qp (base at op 1).
-  case IA64::LDFS:
-  case IA64::LDFS_NT1:
-  case IA64::LDFS_NTA:
+  IA64_M1_LD_CASES(LDFS)
+  IA64_M1_LD_CASES(LDFS_S)
+  IA64_M1_LD_CASES(LDFS_A)
+  IA64_M1_LD_CASES(LDFS_SA)
+  IA64_M1_LD_CASES(LDFS_C_CLR)
+  IA64_M1_LD_CASES(LDFS_C_NC)
     return IA64MemOpDesc{1, 4, false, false};
-  case IA64::LDFD:
-  case IA64::LDFD_NT1:
-  case IA64::LDFD_NTA:
-  case IA64::LDF8:
-  case IA64::LDF8_NT1:
-  case IA64::LDF8_NTA:
+
+  IA64_M1_LD_CASES(LDFD)
+  IA64_M1_LD_CASES(LDFD_S)
+  IA64_M1_LD_CASES(LDFD_A)
+  IA64_M1_LD_CASES(LDFD_SA)
+  IA64_M1_LD_CASES(LDFD_C_CLR)
+  IA64_M1_LD_CASES(LDFD_C_NC)
+  IA64_M1_LD_CASES(LDF8)
+  IA64_M1_LD_CASES(LDF8_S)
+  IA64_M1_LD_CASES(LDF8_A)
+  IA64_M1_LD_CASES(LDF8_SA)
+  IA64_M1_LD_CASES(LDF8_C_CLR)
+  IA64_M1_LD_CASES(LDF8_C_NC)
     return IA64MemOpDesc{1, 8, false, false};
-  case IA64::LDFE:
-  case IA64::LDFE_NT1:
-  case IA64::LDFE_NTA:
-  case IA64::LDF_FILL:
-  case IA64::LDF_FILL_NT1:
-  case IA64::LDF_FILL_NTA:
+
+  IA64_M1_LD_CASES(LDFE)
+  IA64_M1_LD_CASES(LDFE_S)
+  IA64_M1_LD_CASES(LDFE_A)
+  IA64_M1_LD_CASES(LDFE_SA)
+  IA64_M1_LD_CASES(LDFE_C_CLR)
+  IA64_M1_LD_CASES(LDFE_C_NC)
+  IA64_M1_LD_CASES(LDF_FILL)
     return IA64MemOpDesc{1, 16, false, false};
 
   // M7/M8 post-inc FP loads: $f1, $r3_wb = [$r3], $inc, $qp (base at op 2).
-  case IA64::LDFS_REG:
-  case IA64::LDFS_NT1_REG:
-  case IA64::LDFS_NTA_REG:
-  case IA64::LDFS_IMM:
-  case IA64::LDFS_NT1_IMM:
-  case IA64::LDFS_NTA_IMM:
+  IA64_M23_LD_CASES(LDFS)
+  IA64_M23_LD_CASES(LDFS_S)
+  IA64_M23_LD_CASES(LDFS_A)
+  IA64_M23_LD_CASES(LDFS_SA)
+  IA64_M23_LD_CASES(LDFS_C_CLR)
+  IA64_M23_LD_CASES(LDFS_C_NC)
     return IA64MemOpDesc{2, 4, true, false};
-  case IA64::LDFD_REG:
-  case IA64::LDFD_NT1_REG:
-  case IA64::LDFD_NTA_REG:
-  case IA64::LDFD_IMM:
-  case IA64::LDFD_NT1_IMM:
-  case IA64::LDFD_NTA_IMM:
-  case IA64::LDF8_REG:
-  case IA64::LDF8_NT1_REG:
-  case IA64::LDF8_NTA_REG:
-  case IA64::LDF8_IMM:
-  case IA64::LDF8_NT1_IMM:
-  case IA64::LDF8_NTA_IMM:
+
+  IA64_M23_LD_CASES(LDFD)
+  IA64_M23_LD_CASES(LDFD_S)
+  IA64_M23_LD_CASES(LDFD_A)
+  IA64_M23_LD_CASES(LDFD_SA)
+  IA64_M23_LD_CASES(LDFD_C_CLR)
+  IA64_M23_LD_CASES(LDFD_C_NC)
+  IA64_M23_LD_CASES(LDF8)
+  IA64_M23_LD_CASES(LDF8_S)
+  IA64_M23_LD_CASES(LDF8_A)
+  IA64_M23_LD_CASES(LDF8_SA)
+  IA64_M23_LD_CASES(LDF8_C_CLR)
+  IA64_M23_LD_CASES(LDF8_C_NC)
     return IA64MemOpDesc{2, 8, true, false};
-  case IA64::LDFE_REG:
-  case IA64::LDFE_NT1_REG:
-  case IA64::LDFE_NTA_REG:
-  case IA64::LDFE_IMM:
-  case IA64::LDFE_NT1_IMM:
-  case IA64::LDFE_NTA_IMM:
-  case IA64::LDF_FILL_REG:
-  case IA64::LDF_FILL_NT1_REG:
-  case IA64::LDF_FILL_NTA_REG:
-  case IA64::LDF_FILL_IMM:
-  case IA64::LDF_FILL_NT1_IMM:
-  case IA64::LDF_FILL_NTA_IMM:
+
+  IA64_M23_LD_CASES(LDFE)
+  IA64_M23_LD_CASES(LDFE_S)
+  IA64_M23_LD_CASES(LDFE_A)
+  IA64_M23_LD_CASES(LDFE_SA)
+  IA64_M23_LD_CASES(LDFE_C_CLR)
+  IA64_M23_LD_CASES(LDFE_C_NC)
+  IA64_M23_LD_CASES(LDF_FILL)
     return IA64MemOpDesc{2, 16, true, false};
+
+#undef IA64_M1_LD_CASES
+#undef IA64_M23_LD_CASES
 
   // M9 FP stores: [$r3] = $f2, $qp (base at op 0).
   case IA64::STFS:
@@ -1994,28 +2037,61 @@ static std::optional<IA64MemOpDesc> classifyIA64MemOp(unsigned Opc) {
     return IA64MemOpDesc{1, 16, true, false};
 
   // M11/M12 FP load pairs.
-  case IA64::LDFPS:
-  case IA64::LDFPS_NT1:
-  case IA64::LDFPS_NTA:
+#define IA64_M11_LDFP_CASES(BASE)                                              \
+  case IA64::BASE:                                                             \
+  case IA64::BASE##_NT1:                                                       \
+  case IA64::BASE##_NTA:
+#define IA64_M12_LDFP_CASES(BASE)                                              \
+  case IA64::BASE##_INC:                                                       \
+  case IA64::BASE##_NT1_INC:                                                   \
+  case IA64::BASE##_NTA_INC:
+
+  IA64_M11_LDFP_CASES(LDFPS)
+  IA64_M11_LDFP_CASES(LDFPS_S)
+  IA64_M11_LDFP_CASES(LDFPS_A)
+  IA64_M11_LDFP_CASES(LDFPS_SA)
+  IA64_M11_LDFP_CASES(LDFPS_C_CLR)
+  IA64_M11_LDFP_CASES(LDFPS_C_NC)
     return IA64MemOpDesc{2, 8, false, false};
-  case IA64::LDFPD:
-  case IA64::LDFPD_NT1:
-  case IA64::LDFPD_NTA:
-  case IA64::LDFP8:
-  case IA64::LDFP8_NT1:
-  case IA64::LDFP8_NTA:
+
+  IA64_M11_LDFP_CASES(LDFPD)
+  IA64_M11_LDFP_CASES(LDFPD_S)
+  IA64_M11_LDFP_CASES(LDFPD_A)
+  IA64_M11_LDFP_CASES(LDFPD_SA)
+  IA64_M11_LDFP_CASES(LDFPD_C_CLR)
+  IA64_M11_LDFP_CASES(LDFPD_C_NC)
+  IA64_M11_LDFP_CASES(LDFP8)
+  IA64_M11_LDFP_CASES(LDFP8_S)
+  IA64_M11_LDFP_CASES(LDFP8_A)
+  IA64_M11_LDFP_CASES(LDFP8_SA)
+  IA64_M11_LDFP_CASES(LDFP8_C_CLR)
+  IA64_M11_LDFP_CASES(LDFP8_C_NC)
     return IA64MemOpDesc{2, 16, false, false};
-  case IA64::LDFPS_INC:
-  case IA64::LDFPS_NT1_INC:
-  case IA64::LDFPS_NTA_INC:
+
+  IA64_M12_LDFP_CASES(LDFPS)
+  IA64_M12_LDFP_CASES(LDFPS_S)
+  IA64_M12_LDFP_CASES(LDFPS_A)
+  IA64_M12_LDFP_CASES(LDFPS_SA)
+  IA64_M12_LDFP_CASES(LDFPS_C_CLR)
+  IA64_M12_LDFP_CASES(LDFPS_C_NC)
     return IA64MemOpDesc{3, 8, true, false};
-  case IA64::LDFPD_INC:
-  case IA64::LDFPD_NT1_INC:
-  case IA64::LDFPD_NTA_INC:
-  case IA64::LDFP8_INC:
-  case IA64::LDFP8_NT1_INC:
-  case IA64::LDFP8_NTA_INC:
+
+  IA64_M12_LDFP_CASES(LDFPD)
+  IA64_M12_LDFP_CASES(LDFPD_S)
+  IA64_M12_LDFP_CASES(LDFPD_A)
+  IA64_M12_LDFP_CASES(LDFPD_SA)
+  IA64_M12_LDFP_CASES(LDFPD_C_CLR)
+  IA64_M12_LDFP_CASES(LDFPD_C_NC)
+  IA64_M12_LDFP_CASES(LDFP8)
+  IA64_M12_LDFP_CASES(LDFP8_S)
+  IA64_M12_LDFP_CASES(LDFP8_A)
+  IA64_M12_LDFP_CASES(LDFP8_SA)
+  IA64_M12_LDFP_CASES(LDFP8_C_CLR)
+  IA64_M12_LDFP_CASES(LDFP8_C_NC)
     return IA64MemOpDesc{3, 16, true, false};
+
+#undef IA64_M11_LDFP_CASES
+#undef IA64_M12_LDFP_CASES
 
   default:
     return std::nullopt;
@@ -2073,6 +2149,54 @@ static bool tracePhysBaseOffsetInMBB(const MachineInstr &MI, Register AddrReg,
 }
 
 } // end anonymous namespace
+
+unsigned IA64InstrInfo::getSpeculativeLoadOpcode(unsigned Opc) {
+  switch (Opc) {
+#define IA64_SPEC_PAIR(NONSPEC, SPEC)                                          \
+  case IA64::NONSPEC:                                                          \
+    return IA64::SPEC;                                                         \
+  case IA64::NONSPEC##_NT1:                                                    \
+    return IA64::SPEC##_NT1;                                                   \
+  case IA64::NONSPEC##_NTA:                                                    \
+    return IA64::SPEC##_NTA;
+
+  IA64_SPEC_PAIR(LD1, LD1_S)
+  IA64_SPEC_PAIR(LD2, LD2_S)
+  IA64_SPEC_PAIR(LD4, LD4_S)
+  IA64_SPEC_PAIR(LD8, LD8_S)
+  IA64_SPEC_PAIR(LDFS, LDFS_S)
+  IA64_SPEC_PAIR(LDFD, LDFD_S)
+  IA64_SPEC_PAIR(LDFE, LDFE_S)
+  IA64_SPEC_PAIR(LDF8, LDF8_S)
+#undef IA64_SPEC_PAIR
+  default:
+    return 0;
+  }
+}
+
+unsigned IA64InstrInfo::getNonSpeculativeLoadOpcode(unsigned Opc) {
+  switch (Opc) {
+#define IA64_UNSPEC_PAIR(SPEC, NONSPEC)                                        \
+  case IA64::SPEC:                                                             \
+    return IA64::NONSPEC;                                                      \
+  case IA64::SPEC##_NT1:                                                       \
+    return IA64::NONSPEC##_NT1;                                                \
+  case IA64::SPEC##_NTA:                                                       \
+    return IA64::NONSPEC##_NTA;
+
+  IA64_UNSPEC_PAIR(LD1_S, LD1)
+  IA64_UNSPEC_PAIR(LD2_S, LD2)
+  IA64_UNSPEC_PAIR(LD4_S, LD4)
+  IA64_UNSPEC_PAIR(LD8_S, LD8)
+  IA64_UNSPEC_PAIR(LDFS_S, LDFS)
+  IA64_UNSPEC_PAIR(LDFD_S, LDFD)
+  IA64_UNSPEC_PAIR(LDFE_S, LDFE)
+  IA64_UNSPEC_PAIR(LDF8_S, LDF8)
+#undef IA64_UNSPEC_PAIR
+  default:
+    return 0;
+  }
+}
 
 bool IA64InstrInfo::isPostIncrement(const MachineInstr &MI) const {
   auto Desc = classifyIA64MemOp(MI.getOpcode());
@@ -3137,6 +3261,8 @@ unsigned IA64InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
     case IA64::PSEUDO_PFS_SAVE:
       return 0;
     case IA64::CLEANUPRET:
+    case IA64::PSEUDO_CHK_S_INT:
+    case IA64::PSEUDO_CHK_S_FP:
       return 16;
     case IA64::CATCHRET:
       return 32;

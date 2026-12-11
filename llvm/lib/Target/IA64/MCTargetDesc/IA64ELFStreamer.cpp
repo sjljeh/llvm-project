@@ -151,6 +151,8 @@ protected:
   }
 
   void onEndProc(ArrayRef<MCSymbol *> Syms) override {
+    if (CurProc.SuppressELFSize)
+      return;
     MCContext &Ctx = getContext();
     const MCExpr *SizeExpr = MCBinaryExpr::createSub(
         MCSymbolRefExpr::create(CurProc.EndSym, Ctx),

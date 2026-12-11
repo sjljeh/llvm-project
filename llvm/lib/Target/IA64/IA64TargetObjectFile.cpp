@@ -16,6 +16,8 @@
 #include "llvm/ADT/SmallString.h"
 #include "llvm/BinaryFormat/COFF.h"
 #include "llvm/BinaryFormat/ELF.h"
+#include "llvm/CodeGen/MachineBasicBlock.h"
+#include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/IR/Comdat.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
@@ -154,6 +156,16 @@ MCSection *IA64ELFTargetObjectFile::getSectionForConstant(
                                                             Alignment, F);
 }
 
+MCSection *IA64ELFTargetObjectFile::getSectionForMachineBasicBlock(
+    const Function &F, const MachineBasicBlock &MBB,
+    const TargetMachine &TM) const {
+  MCSection *Sec =
+      TargetLoweringObjectFileELF::getSectionForMachineBasicBlock(F, MBB, TM);
+  if (Sec)
+    Sec->ensureMinAlignment(Align(getTextSectionAlignment()));
+  return Sec;
+}
+
 //===----------------------------------------------------------------------===//
 // IA64WinCOFFTargetObjectFile
 //===----------------------------------------------------------------------===//
@@ -271,4 +283,36 @@ MCSection *IA64WinCOFFTargetObjectFile::getSectionForConstant(
 
   return TargetLoweringObjectFileCOFF::getSectionForConstant(DL, Kind, C,
                                                              Alignment, F);
+}
+
+MCSection *IA64WinCOFFTargetObjectFile::getSectionForMachineBasicBlock(
+    const Function &F, const MachineBasicBlock &MBB,
+    const TargetMachine &TM) const {
+  assert(MBB.isBeginSection() && "Basic block does not start a section!");
+  MCSection *ParentRaw = MBB.getParent() ? MBB.getParent()->getSection()
+                                         : nullptr;
+  if (!ParentRaw)
+    ParentRaw = SectionForGlobal(&F, SectionKind::getText(), TM);
+  auto *ParentSec = static_cast<MCSectionCOFF *>(ParentRaw);
+
+  if (MBB.getSectionID() == MBBSectionID::ColdSectionID) {
+    unsigned Characteristics = COFF::IMAGE_SCN_CNT_CODE |
+                               COFF::IMAGE_SCN_MEM_EXECUTE |
+                               COFF::IMAGE_SCN_MEM_READ;
+    MCSectionCOFF *ColdSec =
+        getContext().getCOFFSection(".text$zy", Characteristics);
+    if (ParentSec) {
+      if (const MCSymbol *KeySym = ParentSec->getCOMDATSymbol())
+        ColdSec = getContext().getAssociativeCOFFSection(ColdSec, KeySym);
+    }
+    ColdSec->ensureMinAlignment(Align(getTextSectionAlignment()));
+    return ColdSec;
+  }
+
+  return ParentSec;
+}
+
+MCSection *IA64WinCOFFTargetObjectFile::getUniqueSectionForFunction(
+    const Function &F, const TargetMachine &TM) const {
+  return SectionForGlobal(&F, SectionKind::getText(), TM);
 }
