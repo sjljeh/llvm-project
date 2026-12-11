@@ -65,6 +65,7 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeIA64Target() {
   initializeIA64PrepareIfCvtLegacyPass(PR);
   initializeIA64CleanupIfCvtPredsLegacyPass(PR);
   initializeIA64ControlSpecLegacyPass(PR);
+  initializeIA64DataSpecLegacyPass(PR);
   initializeIA64LoadPairOptLegacyPass(PR);
   initializeIA64RSEFrameFinalizerLegacyPass(PR);
   initializeIA64RotatingSWPLegacyPass(PR);
@@ -188,6 +189,7 @@ public:
       addPass(&SuperblockHoistLegacyID);
       addPass(createIA64LoadPairOptPass());
       addPass(createIA64ControlSpecPass());
+      addPass(createIA64DataSpecPass());
     }
   }
 

@@ -14,6 +14,7 @@
 #include "IA64Subtarget.h"
 #include "IA64.h"
 #include "IA64TargetMachine.h"
+#include "MCTargetDesc/IA64BaseInfo.h"
 #include "llvm/CodeGen/LibcallLoweringInfo.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineMemOperand.h"
@@ -303,6 +304,41 @@ bool isIA64IntLoadOpc(unsigned Opc) {
   }
 }
 
+bool isIA64AdvLoadOpc(unsigned Opc) {
+  switch (Opc) {
+#define IA64_ADV_LD_CASES(BASE)                                                \
+  case IA64::BASE:                                                             \
+  case IA64::BASE##_NT1:                                                       \
+  case IA64::BASE##_NTA:                                                       \
+  case IA64::BASE##_REG:                                                       \
+  case IA64::BASE##_NT1_REG:                                                   \
+  case IA64::BASE##_NTA_REG:                                                   \
+  case IA64::BASE##_IMM:                                                       \
+  case IA64::BASE##_NT1_IMM:                                                   \
+  case IA64::BASE##_NTA_IMM:
+
+  IA64_ADV_LD_CASES(LD1_A)
+  IA64_ADV_LD_CASES(LD2_A)
+  IA64_ADV_LD_CASES(LD4_A)
+  IA64_ADV_LD_CASES(LD8_A)
+  IA64_ADV_LD_CASES(LD1_SA)
+  IA64_ADV_LD_CASES(LD2_SA)
+  IA64_ADV_LD_CASES(LD4_SA)
+  IA64_ADV_LD_CASES(LD8_SA)
+  IA64_ADV_LD_CASES(LDFS_A)
+  IA64_ADV_LD_CASES(LDFD_A)
+  IA64_ADV_LD_CASES(LDFE_A)
+  IA64_ADV_LD_CASES(LDF8_A)
+  IA64_ADV_LD_CASES(LDFS_SA)
+  IA64_ADV_LD_CASES(LDFD_SA)
+  IA64_ADV_LD_CASES(LDFE_SA)
+  IA64_ADV_LD_CASES(LDF8_SA)
+#undef IA64_ADV_LD_CASES
+  default:
+    return false;
+  }
+}
+
 /// Extract a comparable (BaseKind/ID, ByteOffset) pair for detecting Poulson
 /// FLD same-set store-vs-store replay hazards (`VA[7:5]` equal, `VA[11:8]`
 /// different).
@@ -360,8 +396,44 @@ public:
       if (!MI0 || MI0->isDebugInstr() || MI0->isMetaInstruction())
         continue;
 
+      // 0. Restore true `ld*.a / ldf*.a -> ld*.c.* / ldf*.c.*` load latency on
+      // ALAT check pairs. ScheduleDAGInstrs assigns Latency=0 to extra implicit
+      // uses (`ImplicitPseudoUse`) and Latency=1 to in-order Output edges,
+      // which would otherwise under-report FP load latency (6/9 cyc -> 1 cyc)
+      // and Merced int load latency (2 cyc -> 1 cyc).
+      if (isIA64AdvLoadOpc(MI0->getOpcode())) {
+        const TargetSchedModel *SM = DAG->getSchedModel();
+        unsigned AdvLat = SM ? SM->computeInstrLatency(MI0) : 1U;
+        if (AdvLat > 1U) {
+          for (SDep &SuccDep : S0.Succs) {
+            if (SuccDep.getKind() != SDep::Data &&
+                SuccDep.getKind() != SDep::Output)
+              continue;
+            SUnit *SuccSU = SuccDep.getSUnit();
+            const MachineInstr *SuccMI = SuccSU ? SuccSU->getInstr() : nullptr;
+            if (!SuccMI || !IA64::isCheckLoad(SuccMI->getDesc().TSFlags))
+              continue;
+            if (SuccDep.getLatency() < AdvLat) {
+              SuccDep.setLatency(AdvLat);
+              for (SDep &PredDep : SuccSU->Preds) {
+                if (PredDep.getSUnit() == &S0 &&
+                    PredDep.getKind() == SuccDep.getKind() &&
+                    PredDep.getReg() == SuccDep.getReg() &&
+                    PredDep.getLatency() < AdvLat)
+                  PredDep.setLatency(AdvLat);
+              }
+            }
+          }
+        }
+      }
+
       // 1. Enforce `ld -> MADDR` latency on Data dependencies into memory ops.
+      // For ALAT check loads (`ld*.c.*`), the preceding `ld*.a -> ld*.c.*` edge
+      // already enforces `ld*.a` latency (1 cyc It2/Poulson, 2 cyc It1), so 1
+      // additional cycle suffices to guarantee full `ld*.a -> MADDR` spacing.
       if (isIA64IntLoadOpc(MI0->getOpcode())) {
+        const unsigned NeedAddrLat =
+            IA64::isCheckLoad(MI0->getDesc().TSFlags) ? 1U : MinLdAddrLat;
         for (SDep &SuccDep : S0.Succs) {
           if (SuccDep.getKind() != SDep::Data)
             continue;
@@ -378,14 +450,14 @@ public:
               BaseOps.size() != 1 || !BaseOps[0]->isReg() ||
               BaseOps[0]->getReg() != SuccDep.getReg())
             continue;
-          if (SuccDep.getLatency() < MinLdAddrLat) {
-            SuccDep.setLatency(MinLdAddrLat);
+          if (SuccDep.getLatency() < NeedAddrLat) {
+            SuccDep.setLatency(NeedAddrLat);
             for (SDep &PredDep : SuccSU->Preds) {
               if (PredDep.getSUnit() == &S0 &&
                   PredDep.getKind() == SDep::Data &&
                   PredDep.getReg() == SuccDep.getReg() &&
-                  PredDep.getLatency() < MinLdAddrLat)
-                PredDep.setLatency(MinLdAddrLat);
+                  PredDep.getLatency() < NeedAddrLat)
+                PredDep.setLatency(NeedAddrLat);
             }
           }
         }
@@ -395,13 +467,15 @@ public:
         continue;
 
       // 2. Raise latency on existing `st -> potentially-aliasing ld` ordering
-      // edges.
+      // edges. Skip ALAT check loads (`ld*.c.*`), which check the ALAT on hit
+      // without incurring a store-buffer forwarding stall.
       for (SDep &SuccDep : S0.Succs) {
         if (SuccDep.getKind() != SDep::Order)
           continue;
         SUnit *SuccSU = SuccDep.getSUnit();
         const MachineInstr *SuccMI = SuccSU ? SuccSU->getInstr() : nullptr;
         if (!SuccMI || !SuccMI->mayLoad() ||
+            IA64::isCheckLoad(SuccMI->getDesc().TSFlags) ||
             TII.areMemAccessesTriviallyDisjoint(*MI0, *SuccMI))
           continue;
         if (SuccDep.getLatency() < MinStLdLat) {

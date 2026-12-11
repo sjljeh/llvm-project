@@ -27,6 +27,7 @@ MACHINE_FUNCTION_PASS("ia64-asm-printer", IA64AsmPrinterPass())
 MACHINE_FUNCTION_PASS("ia64-bundler", IA64BundlerPass())
 MACHINE_FUNCTION_PASS("ia64-cleanup-ifcvt-preds", IA64CleanupIfCvtPredsPass())
 MACHINE_FUNCTION_PASS("ia64-control-spec", IA64ControlSpecPass())
+MACHINE_FUNCTION_PASS("ia64-data-spec", IA64DataSpecPass())
 MACHINE_FUNCTION_PASS("ia64-emit-recovery-blocks",
                       IA64EmitRecoveryBlocksPass())
 MACHINE_FUNCTION_PASS("ia64-expand-presched-pseudo",

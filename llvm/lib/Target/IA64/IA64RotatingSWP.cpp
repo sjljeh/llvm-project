@@ -456,6 +456,8 @@ static bool analyzeRotatingLoop(MachineBasicBlock &LoopBB,
       return false;
 
     const uint64_t TS = MI.getDesc().TSFlags;
+    if (IA64::isCheckLoad(TS))
+      return false;
     int QPIdx = MI.findFirstPredOperandIdx();
     if (!IA64::isPredicated(TS) || QPIdx < 0 ||
         !MI.getOperand(QPIdx).isReg() ||

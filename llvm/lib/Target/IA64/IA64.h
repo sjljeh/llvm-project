@@ -178,6 +178,16 @@ public:
   }
 };
 
+class IA64DataSpecPass : public OptionalPassInfoMixin<IA64DataSpecPass> {
+public:
+  PreservedAnalyses run(MachineFunction &MF,
+                        MachineFunctionAnalysisManager &MFAM);
+
+  MachineFunctionProperties getRequiredProperties() const {
+    return MachineFunctionProperties().setNoVRegs();
+  }
+};
+
 class IA64LoadPairOptPass
     : public OptionalPassInfoMixin<IA64LoadPairOptPass> {
 public:
@@ -267,6 +277,7 @@ FunctionPass *createIA64ExpandPreSchedPseudoPass();
 FunctionPass *createIA64PrepareIfCvtPass();
 FunctionPass *createIA64CleanupIfCvtPredsPass();
 FunctionPass *createIA64ControlSpecPass();
+FunctionPass *createIA64DataSpecPass();
 FunctionPass *createIA64LoadPairOptPass();
 FunctionPass *createIA64RSEFrameFinalizerPass();
 FunctionPass *createIA64RotatingSWPPass();
@@ -284,6 +295,7 @@ void initializeIA64ExpandPreSchedPseudoLegacyPass(PassRegistry &);
 void initializeIA64PrepareIfCvtLegacyPass(PassRegistry &);
 void initializeIA64CleanupIfCvtPredsLegacyPass(PassRegistry &);
 void initializeIA64ControlSpecLegacyPass(PassRegistry &);
+void initializeIA64DataSpecLegacyPass(PassRegistry &);
 void initializeIA64LoadPairOptLegacyPass(PassRegistry &);
 void initializeIA64RSEFrameFinalizerLegacyPass(PassRegistry &);
 void initializeIA64RotatingSWPLegacyPass(PassRegistry &);

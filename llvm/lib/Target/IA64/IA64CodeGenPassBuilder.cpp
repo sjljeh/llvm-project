@@ -99,6 +99,7 @@ void IA64CodeGenPassBuilder::addPreSched2(PassManagerWrapper &PMW) {
     addMachineFunctionPass(SuperblockHoistPass(), PMW);
     addMachineFunctionPass(IA64LoadPairOptPass(), PMW);
     addMachineFunctionPass(IA64ControlSpecPass(), PMW);
+    addMachineFunctionPass(IA64DataSpecPass(), PMW);
   }
 }
 

@@ -265,6 +265,10 @@ defm LD1_S         : IA64IntLoadHint<0x04, "ld1.s",         0>;
 defm LD2_S         : IA64IntLoadHint<0x05, "ld2.s",         0>;
 defm LD4_S         : IA64IntLoadHint<0x06, "ld4.s",         0>;
 defm LD8_S         : IA64IntLoadHint<0x07, "ld8.s",         0>;
+// Advanced loads allocate ALAT entries keyed by physical destination register;
+// mark hasExtraDefRegAllocReq so post-RA anti-dep breaking never renames r1
+// away from its matching check load.
+let hasExtraDefRegAllocReq = 1 in {
 defm LD1_A         : IA64IntLoadHint<0x08, "ld1.a",         0>;
 defm LD2_A         : IA64IntLoadHint<0x09, "ld2.a",         0>;
 defm LD4_A         : IA64IntLoadHint<0x0A, "ld4.a",         0>;
@@ -273,6 +277,7 @@ defm LD1_SA        : IA64IntLoadHint<0x0C, "ld1.sa",        0>;
 defm LD2_SA        : IA64IntLoadHint<0x0D, "ld2.sa",        0>;
 defm LD4_SA        : IA64IntLoadHint<0x0E, "ld4.sa",        0>;
 defm LD8_SA        : IA64IntLoadHint<0x0F, "ld8.sa",        0>;
+}
 defm LD1_BIAS      : IA64IntLoadHint<0x10, "ld1.bias",      0>;
 defm LD2_BIAS      : IA64IntLoadHint<0x11, "ld2.bias",      0>;
 defm LD4_BIAS      : IA64IntLoadHint<0x12, "ld4.bias",      0>;
@@ -283,18 +288,22 @@ defm LD4_ACQ       : IA64IntLoadHint<0x16, "ld4.acq",       0>;
 defm LD8_ACQ       : IA64IntLoadHint<0x17, "ld8.acq",       0>;
 let Uses = [AR36] in
 defm LD8_FILL      : IA64IntLoadHint<0x1B, "ld8.fill",      0, WriteLoadFill>;
-defm LD1_C_CLR     : IA64IntLoadHint<0x20, "ld1.c.clr",     1>;
-defm LD2_C_CLR     : IA64IntLoadHint<0x21, "ld2.c.clr",     1>;
-defm LD4_C_CLR     : IA64IntLoadHint<0x22, "ld4.c.clr",     1>;
-defm LD8_C_CLR     : IA64IntLoadHint<0x23, "ld8.c.clr",     1>;
-defm LD1_C_NC      : IA64IntLoadHint<0x24, "ld1.c.nc",      1>;
-defm LD2_C_NC      : IA64IntLoadHint<0x25, "ld2.c.nc",      1>;
-defm LD4_C_NC      : IA64IntLoadHint<0x26, "ld4.c.nc",      1>;
-defm LD8_C_NC      : IA64IntLoadHint<0x27, "ld8.c.nc",      1>;
-defm LD1_C_CLR_ACQ : IA64IntLoadHint<0x28, "ld1.c.clr.acq", 1>;
-defm LD2_C_CLR_ACQ : IA64IntLoadHint<0x29, "ld2.c.clr.acq", 1>;
-defm LD4_C_CLR_ACQ : IA64IntLoadHint<0x2A, "ld4.c.clr.acq", 1>;
-defm LD8_C_CLR_ACQ : IA64IntLoadHint<0x2B, "ld8.c.clr.acq", 1>;
+// Check loads verify the ALAT entry keyed by physical r1 and forward in 0
+// cycles on hit (RAW: NONE); pin def/src regs against post-RA renaming.
+let hasExtraDefRegAllocReq = 1, hasExtraSrcRegAllocReq = 1 in {
+defm LD1_C_CLR     : IA64IntLoadHint<0x20, "ld1.c.clr",     1, WriteCheckLoad>;
+defm LD2_C_CLR     : IA64IntLoadHint<0x21, "ld2.c.clr",     1, WriteCheckLoad>;
+defm LD4_C_CLR     : IA64IntLoadHint<0x22, "ld4.c.clr",     1, WriteCheckLoad>;
+defm LD8_C_CLR     : IA64IntLoadHint<0x23, "ld8.c.clr",     1, WriteCheckLoad>;
+defm LD1_C_NC      : IA64IntLoadHint<0x24, "ld1.c.nc",      1, WriteCheckLoad>;
+defm LD2_C_NC      : IA64IntLoadHint<0x25, "ld2.c.nc",      1, WriteCheckLoad>;
+defm LD4_C_NC      : IA64IntLoadHint<0x26, "ld4.c.nc",      1, WriteCheckLoad>;
+defm LD8_C_NC      : IA64IntLoadHint<0x27, "ld8.c.nc",      1, WriteCheckLoad>;
+defm LD1_C_CLR_ACQ : IA64IntLoadHint<0x28, "ld1.c.clr.acq", 1, WriteCheckLoad>;
+defm LD2_C_CLR_ACQ : IA64IntLoadHint<0x29, "ld2.c.clr.acq", 1, WriteCheckLoad>;
+defm LD4_C_CLR_ACQ : IA64IntLoadHint<0x2A, "ld4.c.clr.acq", 1, WriteCheckLoad>;
+defm LD8_C_CLR_ACQ : IA64IntLoadHint<0x2B, "ld8.c.clr.acq", 1, WriteCheckLoad>;
+}
 
 // ELF linker-relaxable GOT load `ld8.mov r1 = [r3], sym` (encodes identically
 // to ld8 M1 plus an R_IA_64_LDXMOV fixup; skipped by disassembler).
@@ -365,6 +374,7 @@ defm LDFE_S     : IA64FPLoadHint<0x04, "ldfe.s",     0>;
 defm LDF8_S     : IA64FPLoadHint<0x05, "ldf8.s",     0>;
 defm LDFS_S     : IA64FPLoadHint<0x06, "ldfs.s",     0>;
 defm LDFD_S     : IA64FPLoadHint<0x07, "ldfd.s",     0>;
+let hasExtraDefRegAllocReq = 1 in {
 defm LDFE_A     : IA64FPLoadHint<0x08, "ldfe.a",     0, WriteFPLoadPair>;
 defm LDF8_A     : IA64FPLoadHint<0x09, "ldf8.a",     0, WriteFPLoadPair>;
 defm LDFS_A     : IA64FPLoadHint<0x0A, "ldfs.a",     0, WriteFPLoadPair>;
@@ -373,15 +383,18 @@ defm LDFE_SA    : IA64FPLoadHint<0x0C, "ldfe.sa",    0, WriteFPLoadPair>;
 defm LDF8_SA    : IA64FPLoadHint<0x0D, "ldf8.sa",    0, WriteFPLoadPair>;
 defm LDFS_SA    : IA64FPLoadHint<0x0E, "ldfs.sa",    0, WriteFPLoadPair>;
 defm LDFD_SA    : IA64FPLoadHint<0x0F, "ldfd.sa",    0, WriteFPLoadPair>;
+}
 defm LDF_FILL   : IA64FPLoadHint<0x1B, "ldf.fill",   0>;
-defm LDFE_C_CLR : IA64FPLoadHint<0x20, "ldfe.c.clr", 1, WriteFPLoadPair>;
-defm LDF8_C_CLR : IA64FPLoadHint<0x21, "ldf8.c.clr", 1, WriteFPLoadPair>;
-defm LDFS_C_CLR : IA64FPLoadHint<0x22, "ldfs.c.clr", 1, WriteFPLoadPair>;
-defm LDFD_C_CLR : IA64FPLoadHint<0x23, "ldfd.c.clr", 1, WriteFPLoadPair>;
-defm LDFE_C_NC  : IA64FPLoadHint<0x24, "ldfe.c.nc",  1, WriteFPLoadPair>;
-defm LDF8_C_NC  : IA64FPLoadHint<0x25, "ldf8.c.nc",  1, WriteFPLoadPair>;
-defm LDFS_C_NC  : IA64FPLoadHint<0x26, "ldfs.c.nc",  1, WriteFPLoadPair>;
-defm LDFD_C_NC  : IA64FPLoadHint<0x27, "ldfd.c.nc",  1, WriteFPLoadPair>;
+let hasExtraDefRegAllocReq = 1, hasExtraSrcRegAllocReq = 1 in {
+defm LDFE_C_CLR : IA64FPLoadHint<0x20, "ldfe.c.clr", 1, WriteFPCheckLoad>;
+defm LDF8_C_CLR : IA64FPLoadHint<0x21, "ldf8.c.clr", 1, WriteFPCheckLoad>;
+defm LDFS_C_CLR : IA64FPLoadHint<0x22, "ldfs.c.clr", 1, WriteFPCheckLoad>;
+defm LDFD_C_CLR : IA64FPLoadHint<0x23, "ldfd.c.clr", 1, WriteFPCheckLoad>;
+defm LDFE_C_NC  : IA64FPLoadHint<0x24, "ldfe.c.nc",  1, WriteFPCheckLoad>;
+defm LDF8_C_NC  : IA64FPLoadHint<0x25, "ldf8.c.nc",  1, WriteFPCheckLoad>;
+defm LDFS_C_NC  : IA64FPLoadHint<0x26, "ldfs.c.nc",  1, WriteFPCheckLoad>;
+defm LDFD_C_NC  : IA64FPLoadHint<0x27, "ldfd.c.nc",  1, WriteFPCheckLoad>;
+}
 
 // Floating-Point Load Pairs (Formats M11, M12).
 multiclass IA64FPLoadPairHint<bits<6> x6, string mnem, string incStr,
@@ -403,18 +416,22 @@ defm LDFPD       : IA64FPLoadPairHint<0x03, "ldfpd",       "16", 0>;
 defm LDFP8_S     : IA64FPLoadPairHint<0x05, "ldfp8.s",     "16", 0>;
 defm LDFPS_S     : IA64FPLoadPairHint<0x06, "ldfps.s",     "8",  0>;
 defm LDFPD_S     : IA64FPLoadPairHint<0x07, "ldfpd.s",     "16", 0>;
+let hasExtraDefRegAllocReq = 1 in {
 defm LDFP8_A     : IA64FPLoadPairHint<0x09, "ldfp8.a",     "16", 0>;
 defm LDFPS_A     : IA64FPLoadPairHint<0x0A, "ldfps.a",     "8",  0>;
 defm LDFPD_A     : IA64FPLoadPairHint<0x0B, "ldfpd.a",     "16", 0>;
 defm LDFP8_SA    : IA64FPLoadPairHint<0x0D, "ldfp8.sa",    "16", 0>;
 defm LDFPS_SA    : IA64FPLoadPairHint<0x0E, "ldfps.sa",    "8",  0>;
 defm LDFPD_SA    : IA64FPLoadPairHint<0x0F, "ldfpd.sa",    "16", 0>;
+}
+let hasExtraDefRegAllocReq = 1, hasExtraSrcRegAllocReq = 1 in {
 defm LDFP8_C_CLR : IA64FPLoadPairHint<0x21, "ldfp8.c.clr", "16", 1>;
 defm LDFPS_C_CLR : IA64FPLoadPairHint<0x22, "ldfps.c.clr", "8",  1>;
 defm LDFPD_C_CLR : IA64FPLoadPairHint<0x23, "ldfpd.c.clr", "16", 1>;
 defm LDFP8_C_NC  : IA64FPLoadPairHint<0x25, "ldfp8.c.nc",  "16", 1>;
 defm LDFPS_C_NC  : IA64FPLoadPairHint<0x26, "ldfps.c.nc",  "8",  1>;
 defm LDFPD_C_NC  : IA64FPLoadPairHint<0x27, "ldfpd.c.nc",  "16", 1>;
+}
 
 // Floating-Point Stores (Formats M9, M10).
 multiclass IA64FPStoreHint<bits<6> x6, string mnem> {

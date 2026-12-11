@@ -866,12 +866,13 @@ static bool runIA64StopBitPass(MachineFunction &MF,
       }
 
       // Itanium 1 (Merced) ALAT same-cycle restriction (Doc 245473-003):
-      // never co-issue `st` + `chk.a` or `ld.a` + `ld.c`/`chk.a` in the same
-      // instruction group.
+      // never co-issue `st` + `ld.c`/`chk.a` or `ld.a` + `ld.c`/`chk.a` in the
+      // same instruction group.
       if (IsItanium1 && Checker.hasInstructionsInGroup()) {
         const bool IsChkA = isChkAOpcode(MI.getOpcode());
-        if ((GroupHasStore && IsChkA) ||
-            (GroupHasAdvLoad && (IA64::isCheckLoad(TS) || IsChkA))) {
+        const bool IsChkLd = IA64::isCheckLoad(TS);
+        if ((GroupHasStore && (IsChkLd || IsChkA)) ||
+            (GroupHasAdvLoad && (IsChkLd || IsChkA))) {
           NeedsStopBefore = true;
         }
       }
