@@ -182,8 +182,9 @@ protected:
   void onEndProc(ArrayRef<MCSymbol *> Syms) override {
     // Windows IA-64 COFF dual-symbol convention: if `.proc .foo` is used,
     // automatically synthesize the 16-byte .rdata COMDAT Plabel `foo` pointing
-    // to `{ DIR64 .foo, DIR64 _gp }` unless already explicitly emitted.
-    if (!CurProc.PlabelEmitted) {
+    // to `{ DIR64 .foo, DIR64 _gp }` unless already explicitly emitted or
+    // suppressed for split cold recovery procedures.
+    if (!CurProc.PlabelEmitted && !CurProc.SuppressPlabel) {
       for (MCSymbol *CodeSym : Syms) {
         StringRef Name = CodeSym->getName();
         if (Name.size() > 1 && Name.starts_with(".")) {

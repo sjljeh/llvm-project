@@ -2276,6 +2276,36 @@ let mayLoad = 1 in {
   def PSEUDO_LDF_FILL_FI    : IA64Pseudo<(outs FR:$val), (ins i64imm:$fi, i64imm:$off)>;
 }
 
+// SSA-tied control-speculation check pseudos materialized by
+// MachineRegionScheduler (ld*.s -> PSEUDO_CHK_S_*). Kept intact across RA,
+// IfConversion, and MachinePredicateRenamer; IA64VLIWBundlerScheduler routes
+// PSEUDO_CHK_S_GR to either PSEUDO_CHK_S_M (M-slot) or PSEUDO_CHK_S_I (I-slot),
+// and IA64RecoveryEmitter lowers them to hardware chk.s.m / chk.s.i / chk.s
+// (FP) + cold recovery stubs. `@earlyclobber $dst` on GR variants enforces
+// `DstReg != BaseReg` structurally at the MIR contract level.
+let mayLoad = 1, hasSideEffects = 1, IsPredicated = 1, IsPredicableTS = 1,
+    isPredicable = 1, SchedRW = [WriteALU] in {
+  let Constraints = "@earlyclobber $dst, $dst = $val" in {
+    let Unit = UnitA, CheckKind = 1 in
+    def PSEUDO_CHK_S_GR
+        : IA64Pseudo<(outs GR:$dst),
+                     (ins GR:$val, GR:$base, i32imm:$orig_opc, qp_op:$qp)>;
+    let Unit = UnitM, SlotClass = 1, CheckKind = 1 in
+    def PSEUDO_CHK_S_M
+        : IA64Pseudo<(outs GR:$dst),
+                     (ins GR:$val, GR:$base, i32imm:$orig_opc, qp_op:$qp)>;
+    let Unit = UnitI, SlotClass = 3, CheckKind = 2 in
+    def PSEUDO_CHK_S_I
+        : IA64Pseudo<(outs GR:$dst),
+                     (ins GR:$val, GR:$base, i32imm:$orig_opc, qp_op:$qp)>;
+  }
+  let Constraints = "$dst = $val", Unit = UnitM, SlotClass = 1, IsFP = 1,
+      CheckKind = 1 in
+  def PSEUDO_CHK_S_FR
+      : IA64Pseudo<(outs FR:$dst),
+                   (ins FR:$val, GR:$base, i32imm:$orig_opc, qp_op:$qp)>;
+}
+
 //===----------------------------------------------------------------------===//
 // SelectionDAG Patterns
 //===----------------------------------------------------------------------===//

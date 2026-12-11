@@ -229,6 +229,50 @@ void IA64FrameLowering::determineCalleeSaves(MachineFunction &MF,
   // Reserve and spill static callee-saved r7 when used as frame pointer.
   if (hasFP(MF))
     SavedRegs.set(IA64::R7);
+
+  // Ensure every spill/reload touching a NaT-tainted speculative spill slot
+  // uses st8.spill / ld8.fill consistently before prologue/epilogue emission.
+  // Pass 1 discovers any FI referenced by an existing PSEUDO_ST8_SPILL_FI /
+  // PSEUDO_LD8_FILL_FI (recovering slots merged by StackSlotColoring); Pass 2
+  // upgrades all matching PSEUDO_ST8_FI / PSEUDO_LD8_FI accesses on those FIs.
+  IA64MachineFunctionInfo *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>();
+  if (IA64MFI->getHasControlSpecGRLoads() ||
+      !IA64MFI->getSpeculativeSpillFIs().empty()) {
+    for (const MachineBasicBlock &MBB : MF) {
+      for (const MachineInstr &MI : MBB) {
+        unsigned Opc = MI.getOpcode();
+        if ((Opc == IA64::PSEUDO_ST8_SPILL_FI ||
+             Opc == IA64::PSEUDO_LD8_FILL_FI) &&
+            MI.getNumOperands() >= 2 && MI.getOperand(1).isFI())
+          IA64MFI->markSpeculativeSpillFI(MI.getOperand(1).getIndex());
+      }
+    }
+  }
+  if (!IA64MFI->getSpeculativeSpillFIs().empty()) {
+    const TargetInstrInfo &TII = *STI.getInstrInfo();
+    bool FoundAny = false;
+    for (MachineBasicBlock &MBB : MF) {
+      for (MachineInstr &MI : MBB) {
+        unsigned Opc = MI.getOpcode();
+        if (Opc != IA64::PSEUDO_ST8_FI && Opc != IA64::PSEUDO_LD8_FI &&
+            Opc != IA64::PSEUDO_ST8_SPILL_FI &&
+            Opc != IA64::PSEUDO_LD8_FILL_FI)
+          continue;
+        if (MI.getNumOperands() >= 2 && MI.getOperand(1).isFI() &&
+            IA64MFI->isSpeculativeSpillFI(MI.getOperand(1).getIndex())) {
+          FoundAny = true;
+          if (Opc == IA64::PSEUDO_ST8_FI)
+            MI.setDesc(TII.get(IA64::PSEUDO_ST8_SPILL_FI));
+          else if (Opc == IA64::PSEUDO_LD8_FI)
+            MI.setDesc(TII.get(IA64::PSEUDO_LD8_FILL_FI));
+        }
+      }
+    }
+    if (FoundAny) {
+      IA64MFI->setNeedsUnatSave(true);
+      IA64MFI->setHasBodyUnatSpill(true);
+    }
+  }
 }
 
 bool IA64FrameLowering::assignCalleeSavedSpillSlots(
@@ -317,10 +361,12 @@ bool IA64FrameLowering::spillCalleeSavedRegisters(
         .setMIFlag(MachineInstr::FrameSetup);
   }
 
-  // If this variadic function also homes argument registers with st8.spill in
-  // the entry body, snapshot post-prologue ar.unat (@priunat) so body
-  // st8.spill cannot clobber the NaT bits belonging to spilled GR CSRs.
-  if (!MBB.isEHFuncletEntry() && HasGRSpill && IA64MFI->getHasVarArgsSpill()) {
+  // If the function body also executes st8.spill (variadic argument homing or
+  // NaT-safe speculative GR spills), snapshot post-prologue ar.unat (@priunat)
+  // so body st8.spill cannot clobber the NaT bits belonging to GR CSRs.
+  if (HasGRSpill &&
+      ((!MBB.isEHFuncletEntry() && IA64MFI->getHasVarArgsSpill()) ||
+       IA64MFI->getHasBodyUnatSpill())) {
     IA64MFI->setNeedsPriUnatSave(true);
     BuildMI(MBB, MI, DL, TII.get(IA64::PSEUDO_PRIUNAT_SAVE))
         .setMIFlag(MachineInstr::FrameSetup);
@@ -351,9 +397,11 @@ bool IA64FrameLowering::restoreCalleeSavedRegisters(
   });
 
   // Restore primary ar.unat (@priunat) captured after prologue GR CSR spills
-  // right before executing epilogue ld8.fill instructions so varargs body
-  // st8.spill updates cannot corrupt GR CSR NaT bits.
-  if (!IsFuncletReturn && HasGRFill && IA64MFI->getNeedsPriUnatSave()) {
+  // right before executing epilogue ld8.fill instructions so body st8.spill
+  // updates (varargs homing or speculative GR spills) cannot corrupt GR CSR
+  // NaT bits.
+  if (HasGRFill && IA64MFI->getNeedsPriUnatSave() &&
+      (!IsFuncletReturn || IA64MFI->getHasBodyUnatSpill())) {
     BuildMI(MBB, MI, DL, TII.get(IA64::PSEUDO_PRIUNAT_RESTORE))
         .setMIFlag(MachineInstr::FrameDestroy);
   }
@@ -499,14 +547,37 @@ void IA64FrameLowering::processFunctionBeforeFrameFinalized(
         break;
     }
     if (NeedsScavSlot) {
-      RS->addScavengingFrameIndex(MFI.CreateSpillStackObject(8, Align(8)));
+      int ScavFI0 = MFI.CreateSpillStackObject(8, Align(8));
+      RS->addScavengingFrameIndex(ScavFI0);
+      if (IA64MFI->getHasControlSpecGRLoads() || IA64MFI->getHasBodyUnatSpill())
+        IA64MFI->markSpeculativeSpillFI(ScavFI0);
       // BR/PR spill pseudos (PSEUDO_STBR_FI / PSEUDO_STPR_FI) and Windows
       // dynamic call-frame probing can require two simultaneously live
       // scavenged GRs when TotalOff != 0 (TmpGR + AddrReg).
-      if (NeedsTwoScavSlots)
-        RS->addScavengingFrameIndex(MFI.CreateSpillStackObject(8, Align(8)));
+      if (NeedsTwoScavSlots) {
+        int ScavFI1 = MFI.CreateSpillStackObject(8, Align(8));
+        RS->addScavengingFrameIndex(ScavFI1);
+        if (IA64MFI->getHasControlSpecGRLoads() ||
+            IA64MFI->getHasBodyUnatSpill())
+          IA64MFI->markSpeculativeSpillFI(ScavFI1);
+      }
     }
   }
+}
+
+void IA64FrameLowering::orderFrameObjects(
+    const MachineFunction &MF,
+    SmallVectorImpl<int> &ObjectsToAllocate) const {
+  const auto *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>();
+  if (IA64MFI->getSpeculativeSpillFIs().empty())
+    return;
+  // Group all body st8.spill / ld8.fill slots (speculative GR spills +
+  // emergency RegScavenger slots) contiguously at the front of the local frame
+  // so up to 64 simultaneous 8-byte slots lie inside one 512-byte window and
+  // map to distinct `ar.unat[(addr >> 3) & 63]` bits even in >512B frames.
+  std::stable_partition(
+      ObjectsToAllocate.begin(), ObjectsToAllocate.end(),
+      [IA64MFI](int FI) { return IA64MFI->isSpeculativeSpillFI(FI); });
 }
 
 void IA64FrameLowering::emitPrologue(MachineFunction &MF,
@@ -581,9 +652,11 @@ void IA64FrameLowering::emitPrologue(MachineFunction &MF,
         .setMIFlag(MachineInstr::FrameSetup);
   }
 
-  // Save caller's ar.unat when body instructions (e.g. NaT-safe varargs
-  // st8.spill homing) modify ar.unat without any GR callee-saved spills.
-  if (!IsFunclet && IA64MFI->getNeedsUnatSave() && !hasGRCalleeSavedSpill(MFI)) {
+  // Save caller's ar.unat when body instructions (NaT-safe varargs homing or
+  // speculative GR spills) modify ar.unat without any GR callee-saved spills.
+  if (((!IsFunclet && IA64MFI->getNeedsUnatSave()) ||
+       IA64MFI->getHasBodyUnatSpill()) &&
+      !hasGRCalleeSavedSpill(MFI)) {
     BuildMI(MBB, MBBI, DL, TII.get(IA64::PSEUDO_UNAT_SAVE))
         .setMIFlag(MachineInstr::FrameSetup);
   }
@@ -698,7 +771,8 @@ void IA64FrameLowering::emitEpilogue(MachineFunction &MF,
   }
 
   // Restore caller's ar.unat if it was saved in emitPrologue (no GR CSR fill).
-  if (!IsFuncletReturn && IA64MFI->getNeedsUnatSave() &&
+  if (((!IsFuncletReturn && IA64MFI->getNeedsUnatSave()) ||
+       IA64MFI->getHasBodyUnatSpill()) &&
       !hasGRCalleeSavedSpill(MFI)) {
     BuildMI(MBB, TermIt, DL, TII.get(IA64::PSEUDO_UNAT_RESTORE))
         .setMIFlag(MachineInstr::FrameDestroy);
@@ -770,6 +844,8 @@ static void compactRSEScope(MachineFunction &MF, MachineBasicBlock &ScopeEntry,
   bool NeedUnatSave = false;
   bool NeedPriUnatSave = false;
   bool NeedPrSave = false;
+  bool HasBodySt8Spill = false;
+  bool HasPrologueSt8Spill = false;
 
   auto recordReg = [&](MCRegister Reg) {
     if (Reg >= IA64::R32 + NumIns && Reg <= IA64::R112)
@@ -821,6 +897,12 @@ static void compactRSEScope(MachineFunction &MF, MachineBasicBlock &ScopeEntry,
       case IA64::PSEUDO_PRIUNAT_RESTORE:
         NeedPriUnatSave = true;
         break;
+      case IA64::ST8_SPILL:
+        if (MI.getFlag(MachineInstr::FrameSetup))
+          HasPrologueSt8Spill = true;
+        else
+          HasBodySt8Spill = true;
+        break;
       case IA64::PSEUDO_PR_SAVE:
       case IA64::PSEUDO_PR_RESTORE:
         NeedPrSave = true;
@@ -858,6 +940,17 @@ static void compactRSEScope(MachineFunction &MF, MachineBasicBlock &ScopeEntry,
       }
     }
   }
+
+  // Safety net: if post-prologue PEI emergency scavenging emitted a late body
+  // st8.spill in a speculative function without an existing ar.unat/@priunat
+  // save/restore, synthesize them here before finalizing the RSE frame.
+  const bool SynthesizeLateUnat = HasBodySt8Spill && !NeedUnatSave;
+  const bool SynthesizeLatePriUnat =
+      HasBodySt8Spill && HasPrologueSt8Spill && !NeedPriUnatSave;
+  if (SynthesizeLateUnat)
+    NeedUnatSave = true;
+  if (SynthesizeLatePriUnat)
+    NeedPriUnatSave = true;
 
   if (HasCalls || IsFunclet || (!IsFunclet && HasFunclets)) {
     NeedPfsSave = true;
@@ -1139,6 +1232,69 @@ static void compactRSEScope(MachineFunction &MF, MachineBasicBlock &ScopeEntry,
         .addImm(Sol)
         .addImm(0)
         .setMIFlag(MachineInstr::FrameSetup);
+  }
+
+  if (SynthesizeLateUnat) {
+    auto SavePos = ScopeEntry.begin();
+    if (SavePos != ScopeEntry.end() && SavePos->getOpcode() == IA64::ALLOC)
+      ++SavePos;
+    BuildMI(ScopeEntry, SavePos, DebugLoc(), TII.get(IA64::MOV_FROM_AR_M),
+            SaveUnatReg)
+        .addReg(IA64::AR36)
+        .addReg(IA64::P0)
+        .setMIFlag(MachineInstr::FrameSetup);
+    for (MachineBasicBlock *MBB : ScopeMBBs) {
+      for (auto It = MBB->getFirstTerminator(), End = MBB->end(); It != End;
+           ++It) {
+        if (It->isReturn() || It->getOpcode() == IA64::CATCHRET ||
+            It->getOpcode() == IA64::CLEANUPRET) {
+          MCRegister RetQP = IA64::P0;
+          if (TII.isPredicated(*It)) {
+            for (int OpI = static_cast<int>(It->getNumOperands()) - 1;
+                 OpI >= 0; --OpI) {
+              const MachineOperand &MO = It->getOperand(OpI);
+              if (MO.isReg() && !MO.isImplicit() && MO.isUse() &&
+                  IA64::PRRegClass.contains(MO.getReg())) {
+                RetQP = MO.getReg().asMCReg();
+                break;
+              }
+            }
+          }
+          BuildMI(*MBB, It, It->getDebugLoc(), TII.get(IA64::MOV_TO_AR_M),
+                  IA64::AR36)
+              .addReg(SaveUnatReg)
+              .addReg(RetQP)
+              .setMIFlag(MachineInstr::FrameDestroy);
+        }
+      }
+    }
+  }
+  if (SynthesizeLatePriUnat) {
+    auto LastSetupSpill = ScopeEntry.end();
+    for (auto It = ScopeEntry.begin(), End = ScopeEntry.end(); It != End; ++It)
+      if (It->getOpcode() == IA64::ST8_SPILL &&
+          It->getFlag(MachineInstr::FrameSetup))
+        LastSetupSpill = It;
+    if (LastSetupSpill != ScopeEntry.end()) {
+      BuildMI(ScopeEntry, std::next(LastSetupSpill), DebugLoc(),
+              TII.get(IA64::MOV_FROM_AR_M), SavePriUnatReg)
+          .addReg(IA64::AR36)
+          .addReg(IA64::P0)
+          .setMIFlag(MachineInstr::FrameSetup);
+    }
+    for (MachineBasicBlock *MBB : ScopeMBBs) {
+      for (auto It = MBB->begin(), End = MBB->end(); It != End; ++It) {
+        if (It->getOpcode() == IA64::LD8_FILL &&
+            It->getFlag(MachineInstr::FrameDestroy)) {
+          BuildMI(*MBB, It, It->getDebugLoc(), TII.get(IA64::MOV_TO_AR_M),
+                  IA64::AR36)
+              .addReg(SavePriUnatReg)
+              .addReg(IA64::P0)
+              .setMIFlag(MachineInstr::FrameDestroy);
+          break;
+        }
+      }
+    }
   }
 
   if (!NeedRpSave) {

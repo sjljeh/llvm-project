@@ -289,12 +289,12 @@ entry:
 define i64 @multiway_mbb_order(i64 %a, i64 %b, i64 %c, i64 %d, ptr %p) {
 ; COMMON-LABEL: .proc .multiway_mbb_order
 ; IT2:          { .mbb
-; IT2-NEXT:       {{st8 \[r36\] =|nop\.m 0}}
+; IT2-NEXT:       {{st8 \[r36\] =|add r|nop\.m 0}}
 ; IT2-NEXT:       (p{{[0-9]+}}) br.cond.sptk.few [[T1:\$LBB[0-9_]+]]
 ; IT2-NEXT:       br.cond.sptk.few [[T2:\$LBB[0-9_]+]] ;;
 ; IT2-NEXT:     }
 ; POULSON:      { .mbb
-; POULSON-NEXT:   {{st8 \[r36\] =|nop\.m 0}}
+; POULSON-NEXT:   {{st8 \[r36\] =|add r|nop\.m 0}}
 ; POULSON-NEXT:   (p{{[0-9]+}}) br.cond.sptk.few
 ; POULSON-NEXT:   br.cond.sptk.few
 ; POULSON-NEXT: }

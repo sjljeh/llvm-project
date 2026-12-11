@@ -108,6 +108,16 @@ class IA64MachineFunctionInfo : public MachineFunctionInfo {
   /// True if varargs homing emits body st8.spill stores that modify ar.unat.
   bool HasVarArgsSpill = false;
 
+  /// True if the function contains any control-speculative GR load (ld*.s).
+  bool HasControlSpecGRLoads = false;
+
+  /// True if body speculative GR spills emit st8.spill stores modifying ar.unat.
+  bool HasBodyUnatSpill = false;
+
+  /// Stack frame indices holding NaT-tainted GR spills (must use st8.spill /
+  /// ld8.fill consistently for every store and reload).
+  DenseSet<int> SpeculativeSpillFIs;
+
   /// Per-funclet compacted RSE save register assignments keyed by funclet
   /// entry MBB, plus MBB -> scope entry mapping for O(1) lookup in
   /// IA64ExpandPseudo and IA64AsmPrinter.
@@ -216,6 +226,20 @@ public:
 
   bool getHasVarArgsSpill() const { return HasVarArgsSpill; }
   void setHasVarArgsSpill(bool V) { HasVarArgsSpill = V; }
+
+  bool getHasControlSpecGRLoads() const { return HasControlSpecGRLoads; }
+  void setHasControlSpecGRLoads(bool V) { HasControlSpecGRLoads = V; }
+
+  bool getHasBodyUnatSpill() const { return HasBodyUnatSpill; }
+  void setHasBodyUnatSpill(bool V) { HasBodyUnatSpill = V; }
+
+  void markSpeculativeSpillFI(int FI) { SpeculativeSpillFIs.insert(FI); }
+  bool isSpeculativeSpillFI(int FI) const {
+    return SpeculativeSpillFIs.contains(FI);
+  }
+  const DenseSet<int> &getSpeculativeSpillFIs() const {
+    return SpeculativeSpillFIs;
+  }
 
   void setFuncletRSEInfo(const MachineBasicBlock *FuncletEntry,
                          const IA64ScopeRSEInfo &Info) {

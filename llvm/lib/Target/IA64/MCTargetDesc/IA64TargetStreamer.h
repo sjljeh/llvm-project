@@ -45,6 +45,7 @@ public:
 
   // Procedure boundaries.
   virtual void emitProc(ArrayRef<MCSymbol *> Syms) {}
+  virtual void emitSplitColdProc(MCSymbol *Sym) { emitProc({Sym}); }
   virtual void promoteProcSymbol(MCSymbol *OldSym, MCSymbol *NewSym) {}
   virtual void emitEndp(ArrayRef<MCSymbol *> Syms) {}
   virtual bool isProcActive() const { return false; }
@@ -165,6 +166,8 @@ protected:
     bool HasFixedFrame = false;
     bool HandlerDataEmitted = false;
     bool PlabelEmitted = false;
+    bool SuppressPlabel = false;
+    bool SuppressELFSize = false;
     uint16_t UnwindFlags = 0;
     int64_t FixedFrameSize = 0;
     uint64_t CurrentSlot = 0;
@@ -183,6 +186,8 @@ protected:
       HasFixedFrame = false;
       HandlerDataEmitted = false;
       PlabelEmitted = false;
+      SuppressPlabel = false;
+      SuppressELFSize = false;
       UnwindFlags = 0;
       FixedFrameSize = 0;
       CurrentSlot = 0;
@@ -228,6 +233,7 @@ public:
   ~IA64TargetObjectStreamer() override;
 
   void emitProc(ArrayRef<MCSymbol *> Syms) override;
+  void emitSplitColdProc(MCSymbol *Sym) override;
   void promoteProcSymbol(MCSymbol *OldSym, MCSymbol *NewSym) override;
   void emitEndp(ArrayRef<MCSymbol *> Syms) override;
   bool isProcActive() const override { return CurProc.Active; }

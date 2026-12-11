@@ -1929,6 +1929,39 @@ public:
     return false;
   }
 
+  /// Result of TargetInstrInfo::createSpeculativeCheck().
+  struct SpeculativeCheckInfo {
+    MachineInstr *CheckMI = nullptr; ///< Inserted check or check-load MI.
+    bool NeedsRecoveryBlock = false; ///< True for chk.s / chk.a; false for inline ld.c.
+  };
+
+  /// Return true if non-volatile, non-atomic load \p LoadMI can be promoted to
+  /// hardware speculative load kind \p Kind (e.g., ld.s / ld.a / ld.sa).
+  virtual bool canSpeculateLoad(const MachineInstr &LoadMI,
+                                SpecLoadKind Kind) const {
+    return false;
+  }
+
+  /// Rewrite \p LoadMI in-place to its hardware speculative opcode for \p Kind
+  /// (e.g., ld -> ld.s / ld.a / ld.sa). Returns true on success.
+  virtual bool convertToSpeculativeLoad(MachineInstr &LoadMI,
+                                        SpecLoadKind Kind) const {
+    return false;
+  }
+
+  /// Materialize an SSA-clean check instruction at \p HomePos in \p HomeBB for
+  /// hoisted speculative load \p SpecLoadMI (e.g., two-address tied
+  /// `%Checked = PSEUDO_CHK_S %SpecVal(tied-def 0), %BaseAddr, ...`) and
+  /// rewrite downstream uses of the loaded vreg dominated by \p HomePos (plus
+  /// outgoing PHI edges from \p HomeBB) to `%Checked`.
+  virtual SpeculativeCheckInfo
+  createSpeculativeCheck(MachineBasicBlock &HomeBB,
+                         MachineBasicBlock::iterator HomePos,
+                         MachineInstr &SpecLoadMI, SpecLoadKind Kind,
+                         ArrayRef<Register> LiveSliceRegs) const {
+    return {};
+  }
+
   /// Return true if non-memory instruction \p MI is pure, non-trapping, does
   /// not raise FP exceptions or modify architectural status/control registers,
   /// and is safe to hoist speculatively across control-flow branches.

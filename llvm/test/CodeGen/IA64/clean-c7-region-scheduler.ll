@@ -1,10 +1,10 @@
-; RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=itanium2 -O2 -verify-machineinstrs < %s \
+; RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=itanium2 -O2 -region-sched-enable-control-spec=false -verify-machineinstrs < %s \
 ; RUN:   | FileCheck %s
-; RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=itanium2 -O2 -enable-new-pm -verify-machineinstrs < %s \
+; RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=itanium2 -O2 -region-sched-enable-control-spec=false -enable-new-pm -verify-machineinstrs < %s \
 ; RUN:   | FileCheck %s
-; RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=itanium2 -O2 -verify-machineinstrs < %s -o %t.leg.s
+; RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=itanium2 -O2 -region-sched-enable-control-spec=false -verify-machineinstrs < %s -o %t.leg.s
 ; RUN: llvm-ias -N so %t.leg.s -o %t.leg.obj
-; RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=itanium2 -O2 -enable-new-pm -verify-machineinstrs < %s -o %t.npm.s
+; RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=itanium2 -O2 -region-sched-enable-control-spec=false -enable-new-pm -verify-machineinstrs < %s -o %t.npm.s
 ; RUN: llvm-ias -N so %t.npm.s -o %t.npm.obj
 
 ; Verify Commit 7 pre-RA pure-SSA MachineRegionScheduler (non-speculative
