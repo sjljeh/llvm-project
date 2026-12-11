@@ -1882,6 +1882,31 @@ public:
     return MI.isInlineAsm() || MI.hasUnmodeledSideEffects();
   }
 
+  /// Return true if this target opts into multi-block hyperblock / cold-exit
+  /// if-conversion and predicated-call support in IfConversion.
+  virtual bool enableHyperblockIfConversion() const { return false; }
+
+  /// Return true if call instruction \p MI may be predicated by IfConversion
+  /// when enableHyperblockIfConversion() is enabled.
+  virtual bool isCallPredicable(const MachineInstr &MI) const { return false; }
+
+  /// Return true if physical predicate register \p PReg is preserved across
+  /// calls AND already saved in \p MF (e.g., active in prologue/epilogue CSI),
+  /// so it can safely guard instructions executed after a predicated call.
+  virtual bool isPredRegCalleeSaved(const MachineFunction &MF,
+                                    MCRegister PReg) const {
+    return false;
+  }
+
+  /// Return the pool of volatile scratch predicate physical registers eligible
+  /// for local renaming by MachinePredicateRenamer to break false WAR/WAW
+  /// dependencies before post-RA scheduling and bundling.
+  virtual ArrayRef<MCPhysReg> getScratchPredicatePool() const { return {}; }
+
+  /// Return the target's typical branch misprediction penalty in cycles, used
+  /// by hyperblock if-conversion profitability modeling.
+  virtual unsigned getBranchMispredictPenalty() const { return 6; }
+
   /// Return true if it's safe to move a machine
   /// instruction that defines the specified register class.
   virtual bool isSafeToMoveRegClassDefs(const TargetRegisterClass *RC) const {

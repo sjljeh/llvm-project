@@ -25,6 +25,7 @@
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachinePassManager.h"
+#include "llvm/CodeGen/MachinePredicateAnalysis.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MathExtras.h"
@@ -823,6 +824,21 @@ static bool runIA64ExpandPseudo(MachineFunction &MF) {
   DenseMap<const Function *, bool> GpClobberCache;
 
   for (MachineBasicBlock &MBB : MF) {
+    // Lazily build a Predicate Partition Graph only for blocks that contain a
+    // predicated direct call so adjacent mutually-exclusive calls can share a
+    // single deferred GP restore and co-issue in one .mbb bundle.
+    bool HasPredCall = llvm::any_of(MBB, [](const MachineInstr &I) {
+      unsigned Opc = I.getOpcode();
+      return Opc == IA64::PSEUDO_CALL_DIRECT_PRED ||
+             Opc == IA64::PSEUDO_CALL_LONG_PRED;
+    });
+    MachinePredicateGraph MPG;
+    if (HasPredCall)
+      MPG.build(MBB, TII, *STI.getRegisterInfo());
+
+    SmallVector<MachinePredicateGraph::PredID, 4> DeferredCallPreds;
+    bool PendingGPRestore = false;
+
     for (auto I = MBB.begin(), E = MBB.end(); I != E;) {
       MachineInstr &MI = *I++;
       DebugLoc DL = MI.getDebugLoc();
@@ -865,19 +881,62 @@ static bool runIA64ExpandPseudo(MachineFunction &MF) {
         break;
 
       case IA64::PSEUDO_CALL_DIRECT:
-      case IA64::PSEUDO_CALL_LONG: {
-        unsigned CallOpc = (MI.getOpcode() == IA64::PSEUDO_CALL_LONG)
-                               ? IA64::BRL_CALL_SPTK_MANY
-                               : IA64::BR_CALL_SPTK_MANY;
+      case IA64::PSEUDO_CALL_LONG:
+      case IA64::PSEUDO_CALL_DIRECT_PRED:
+      case IA64::PSEUDO_CALL_LONG_PRED: {
+        unsigned Opc = MI.getOpcode();
+        bool IsLong = (Opc == IA64::PSEUDO_CALL_LONG ||
+                       Opc == IA64::PSEUDO_CALL_LONG_PRED);
+        bool IsPred = (Opc == IA64::PSEUDO_CALL_DIRECT_PRED ||
+                       Opc == IA64::PSEUDO_CALL_LONG_PRED);
+        Register QP = IsPred ? MI.getOperand(1).getReg() : Register(IA64::P0);
+        RegState QPState =
+            IsPred ? (getKillRegState(MI.getOperand(1).isKill()) |
+                      getUndefRegState(MI.getOperand(1).isUndef()))
+                   : RegState::NoFlags;
+        unsigned CallOpc =
+            IsLong ? IA64::BRL_CALL_SPTK_MANY : IA64::BR_CALL_SPTK_MANY;
         auto CallMI = BuildMI(MBB, MI, DL, TII.get(CallOpc), IA64::B0)
                           .add(MI.getOperand(0))
-                          .addReg(IA64::P0)
+                          .addReg(QP, QPState)
                           .addReg(IA64::R1, RegState::Implicit)
                           .addReg(IA64::R12, RegState::Implicit)
                           .setMIFlags(MIFlags);
         copyCallImplicitOperands(MI, CallMI);
-        if (IA64InstrInfo::callClobbersGP(MI, STI, &GpClobberCache))
-          emitGPRestoreIfNeeded(MBB, MI, DL, TII, IA64MFI, MIFlags);
+
+        bool ClobbersGP =
+            IA64InstrInfo::callClobbersGP(MI, STI, &GpClobberCache);
+        PendingGPRestore |= ClobbersGP;
+
+        // If this is a predicated direct call and the next non-debug/non-meta
+        // instruction is also a predicated direct call provably disjoint from
+        // every call in the current run, defer the single unconditional GP
+        // restore until after the run so both calls pack into one .mbb bundle.
+        bool DeferRestore = false;
+        if (IsPred && HasPredCall) {
+          DeferredCallPreds.push_back(MPG.getInstPredicate(MI));
+          for (auto Look = I; Look != E; ++Look) {
+            if (Look->isDebugInstr() || Look->isMetaInstruction())
+              continue;
+            unsigned LookOpc = Look->getOpcode();
+            if (LookOpc == IA64::PSEUDO_CALL_DIRECT_PRED ||
+                LookOpc == IA64::PSEUDO_CALL_LONG_PRED) {
+              MachinePredicateGraph::PredID LookPred =
+                  MPG.getInstPredicate(*Look);
+              DeferRestore = llvm::all_of(
+                  DeferredCallPreds, [&](MachinePredicateGraph::PredID PrevP) {
+                    return MPG.isDisjoint(PrevP, LookPred);
+                  });
+            }
+            break;
+          }
+        }
+        if (!DeferRestore) {
+          if (PendingGPRestore)
+            emitGPRestoreIfNeeded(MBB, MI, DL, TII, IA64MFI, MIFlags);
+          PendingGPRestore = false;
+          DeferredCallPreds.clear();
+        }
         MI.eraseFromParent();
         Changed = true;
         break;

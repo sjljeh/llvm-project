@@ -2016,6 +2016,10 @@ let Defs = [R12], Uses = [R12], hasSideEffects = 1,
 let isCall = 1, Defs = [B0, AR64], Uses = [R1, R12], SchedRW = [WriteBr] in {
   def PSEUDO_CALL_DIRECT : IA64Pseudo<(outs), (ins brtarget25:$target)>;
   def PSEUDO_CALL_LONG   : IA64Pseudo<(outs), (ins brtarget64:$target)>;
+  def PSEUDO_CALL_DIRECT_PRED
+      : IA64Pseudo<(outs), (ins brtarget25:$target, qp_op:$qp)>;
+  def PSEUDO_CALL_LONG_PRED
+      : IA64Pseudo<(outs), (ins brtarget64:$target, qp_op:$qp)>;
 }
 
 let isCall = 1, Defs = [B0, B6, AR64, R1], Uses = [R1, R12],

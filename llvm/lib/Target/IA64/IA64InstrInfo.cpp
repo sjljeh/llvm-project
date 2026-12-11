@@ -370,7 +370,9 @@ bool IA64InstrInfo::callClobbersGP(const MachineInstr &MI,
     return false;
   if (Opc == IA64::PSEUDO_CALL_INDIRECT)
     return true;
-  if (Opc == IA64::PSEUDO_CALL_DIRECT || Opc == IA64::PSEUDO_CALL_LONG) {
+  if (Opc == IA64::PSEUDO_CALL_DIRECT || Opc == IA64::PSEUDO_CALL_LONG ||
+      Opc == IA64::PSEUDO_CALL_DIRECT_PRED ||
+      Opc == IA64::PSEUDO_CALL_LONG_PRED) {
     if (MI.getNumOperands() >= 1 && MI.getOperand(0).isGlobal() &&
         MI.getOperand(0).getOffset() == 0) {
       if (const auto *Callee =
@@ -798,9 +800,14 @@ bool IA64InstrInfo::reverseBranchCondition(
 
 bool IA64InstrInfo::isPredicated(const MachineInstr &MI) const {
   if (MI.isPseudo()) {
-    if (MI.getOpcode() == IA64::PSEUDO_BR_COND)
+    unsigned Opc = MI.getOpcode();
+    if (Opc == IA64::PSEUDO_BR_COND)
       return MI.getNumOperands() >= 1 && MI.getOperand(0).isReg() &&
              MI.getOperand(0).getReg() != IA64::P0;
+    if (Opc == IA64::PSEUDO_CALL_DIRECT_PRED ||
+        Opc == IA64::PSEUDO_CALL_LONG_PRED)
+      return MI.getNumOperands() >= 2 && MI.getOperand(1).isReg() &&
+             MI.getOperand(1).getReg() != IA64::P0;
     return false;
   }
   if (MI.isBundle() || MI.isInlineAsm() || MI.isMetaInstruction() ||
@@ -815,6 +822,67 @@ bool IA64InstrInfo::isPredicated(const MachineInstr &MI) const {
   return Op.isReg() && Op.getReg() != IA64::P0;
 }
 
+bool IA64InstrInfo::isCallPredicable(const MachineInstr &MI) const {
+  unsigned Opc = MI.getOpcode();
+  if (Opc != IA64::PSEUDO_CALL_DIRECT && Opc != IA64::PSEUDO_CALL_LONG)
+    return false;
+  if (MI.getFlag(MachineInstr::FrameSetup) ||
+      MI.getFlag(MachineInstr::FrameDestroy))
+    return false;
+  const MachineBasicBlock *MBB = MI.getParent();
+  if (!MBB)
+    return false;
+  for (const MachineBasicBlock *Succ : MBB->successors()) {
+    if (Succ->isEHPad())
+      return false;
+  }
+  // Require a standard call-preserved regmask preserving sp and all
+  // callee-saved predicates (p1..p5, p16..p63); reject noreturn / custom
+  // regmasks that clobber preserved predicates.
+  bool HasPreservingMask = false;
+  for (const MachineOperand &MO : MI.operands()) {
+    if (MO.isRegMask()) {
+      if (MO.clobbersPhysReg(IA64::R12))
+        return false;
+      for (unsigned P = IA64::P1; P <= IA64::P5; ++P)
+        if (MO.clobbersPhysReg(P))
+          return false;
+      for (unsigned P = IA64::P16; P <= IA64::P63; ++P)
+        if (MO.clobbersPhysReg(P))
+          return false;
+      HasPreservingMask = true;
+    }
+  }
+  return HasPreservingMask;
+}
+
+bool IA64InstrInfo::isPredRegCalleeSaved(const MachineFunction &MF,
+                                         MCRegister PReg) const {
+  if (!((PReg >= IA64::P1 && PReg <= IA64::P5) ||
+        (PReg >= IA64::P16 && PReg <= IA64::P63)))
+    return false;
+  if (MF.getRegInfo().isReserved(PReg))
+    return false;
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  if (!MFI.isCalleeSavedInfoValid() || !MFI.getSavePoints().empty())
+    return false;
+  const auto *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>();
+  if (!IA64MFI || !IA64MFI->getNeedsPrSave())
+    return false;
+  // Require PReg to be explicitly recorded in CalleeSavedInfo so it is already
+  // saved/restored by the function prologue/epilogue and non-pristine.
+  return llvm::any_of(MFI.getCalleeSavedInfo(), [&](const CalleeSavedInfo &CS) {
+    return CS.getReg() == PReg;
+  });
+}
+
+ArrayRef<MCPhysReg> IA64InstrInfo::getScratchPredicatePool() const {
+  static constexpr MCPhysReg ScratchPreds[] = {
+      IA64::P6,  IA64::P7,  IA64::P8,  IA64::P9,  IA64::P10,
+      IA64::P11, IA64::P12, IA64::P13, IA64::P14, IA64::P15};
+  return ScratchPreds;
+}
+
 Register IA64InstrInfo::extractPredicate(const MachineInstr &MI,
                                          bool &IsInverted) const {
   IsInverted = false;
@@ -823,9 +891,16 @@ Register IA64InstrInfo::extractPredicate(const MachineInstr &MI,
     return Register();
 
   if (MI.isPseudo()) {
-    if (MI.getOpcode() == IA64::PSEUDO_BR_COND && MI.getNumOperands() >= 1 &&
+    unsigned Opc = MI.getOpcode();
+    if (Opc == IA64::PSEUDO_BR_COND && MI.getNumOperands() >= 1 &&
         MI.getOperand(0).isReg()) {
       Register Reg = MI.getOperand(0).getReg();
+      return (Reg.isValid() && Reg != IA64::P0) ? Reg : Register();
+    }
+    if ((Opc == IA64::PSEUDO_CALL_DIRECT_PRED ||
+         Opc == IA64::PSEUDO_CALL_LONG_PRED) &&
+        MI.getNumOperands() >= 2 && MI.getOperand(1).isReg()) {
+      Register Reg = MI.getOperand(1).getReg();
       return (Reg.isValid() && Reg != IA64::P0) ? Reg : Register();
     }
     return Register();
@@ -975,7 +1050,9 @@ bool IA64InstrInfo::isPredicateBarrier(const MachineInstr &MI) const {
     return true;
   unsigned Opc = MI.getOpcode();
   return Opc == IA64::MOV_TO_PR || Opc == IA64::MOV_TO_PR_ROT ||
-         Opc == IA64::PSEUDO_PR_RESTORE || Opc == IA64::CLRRRB ||
+         Opc == IA64::MOV_FROM_PR || Opc == IA64::PSEUDO_PR_SAVE ||
+         Opc == IA64::PSEUDO_PR_RESTORE || Opc == IA64::PSEUDO_GETREG ||
+         Opc == IA64::PSEUDO_SETREG || Opc == IA64::CLRRRB ||
          Opc == IA64::CLRRRB_PR || Opc == IA64::RFI;
 }
 
@@ -993,6 +1070,10 @@ bool IA64InstrInfo::isPredicable(const MachineInstr &MI) const {
   // (needed by IfConverter for triangles ending in an unconditional jump).
   if (Opc == IA64::PSEUDO_BR || Opc == IA64::BR_UNCOND_SPTK_FEW)
     return MI.getNumOperands() >= 1 && MI.getOperand(0).isMBB();
+
+  // Direct calls are predicable when verified by hyperblock IfConversion.
+  if (Opc == IA64::PSEUDO_CALL_DIRECT || Opc == IA64::PSEUDO_CALL_LONG)
+    return isCallPredicable(MI);
 
   if (MI.isPseudo() || MI.isBranch())
     return false;
@@ -1035,10 +1116,40 @@ bool IA64InstrInfo::PredicateInstruction(MachineInstr &MI,
   if (!PredReg.isPhysical() || !IA64::PRRegClass.contains(PredReg) ||
       PredReg == IA64::P0)
     return false;
-  if (!isPredicable(MI) || isPredicated(MI))
+  if (isPredicated(MI))
     return false;
 
-  if (MI.getOpcode() == IA64::PSEUDO_BR) {
+  // Allow predicating verified unconditional compares (cmp*.unc) for nested
+  // hyperblocks and cold-exit diamonds, in addition to isPredicable() ops.
+  const bool IsVerifiedUncCmp =
+      MI.isCompare() && !MI.isPseudo() &&
+      IA64::isUncondPredWriter(MI.getDesc().TSFlags) &&
+      IA64::isPredicated(MI.getDesc().TSFlags) &&
+      !MI.getFlag(MachineInstr::FrameSetup) &&
+      !MI.getFlag(MachineInstr::FrameDestroy);
+  if (!IsVerifiedUncCmp && !isPredicable(MI))
+    return false;
+
+  unsigned Opc = MI.getOpcode();
+  if (Opc == IA64::PSEUDO_CALL_DIRECT || Opc == IA64::PSEUDO_CALL_LONG) {
+    unsigned NewOpc = (Opc == IA64::PSEUDO_CALL_LONG)
+                          ? IA64::PSEUDO_CALL_LONG_PRED
+                          : IA64::PSEUDO_CALL_DIRECT_PRED;
+    MachineOperand Target = MI.getOperand(0);
+    SmallVector<MachineOperand, 8> ImpOps;
+    for (unsigned I = 1, E = MI.getNumOperands(); I < E; ++I)
+      ImpOps.push_back(MI.getOperand(I));
+    for (unsigned I = MI.getNumOperands(); I > 0; --I)
+      MI.removeOperand(I - 1);
+    MI.setDesc(get(NewOpc));
+    MI.addOperand(Target);
+    MI.addOperand(MachineOperand::CreateReg(PredReg, /*isDef=*/false));
+    for (const MachineOperand &Imp : ImpOps)
+      MI.addOperand(Imp);
+    return true;
+  }
+
+  if (Opc == IA64::PSEUDO_BR) {
     MachineOperand Target = MI.getOperand(0);
     SmallVector<MachineOperand, 2> ImpOps;
     for (unsigned I = 1, E = MI.getNumOperands(); I < E; ++I)
@@ -1162,7 +1273,15 @@ bool IA64InstrInfo::isProfitableToIfCvt(MachineBasicBlock &TMBB,
 bool IA64InstrInfo::isProfitableToDupForIfCvt(
     MachineBasicBlock &MBB, unsigned NumCycles,
     BranchProbability Probability) const {
-  return countNonDebugNonBranchInsts(MBB) <= 4 && NumCycles <= 8;
+  const Function &F = MBB.getParent()->getFunction();
+  if (F.hasMinSize() || F.hasOptSize())
+    return false;
+  unsigned NumInsts = countNonDebugNonBranchInsts(MBB);
+  if (NumInsts <= 4 && NumCycles <= 8)
+    return true;
+  // Selective small-block tail duplication inside hyperblocks for hot edges.
+  return NumInsts <= 6 && NumCycles <= 12 &&
+         Probability >= BranchProbability(60, 100);
 }
 
 std::unique_ptr<TargetInstrInfo::PipelinerLoopInfo>

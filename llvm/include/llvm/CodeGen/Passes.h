@@ -318,6 +318,10 @@ LLVM_ABI extern char &StackFrameLayoutAnalysisPassID;
 /// IfConverter - This pass performs machine code if conversion.
 LLVM_ABI extern char &IfConverterID;
 
+/// MachinePredicateRenamer - Locally renames scratch predicate live ranges to
+/// break false WAR/WAW dependencies before post-RA scheduling and bundling.
+LLVM_ABI extern char &MachinePredicateRenamerID;
+
 LLVM_ABI FunctionPass *
 createIfConverterLegacyPass(std::function<bool(const MachineFunction &)> Ftor);
 
