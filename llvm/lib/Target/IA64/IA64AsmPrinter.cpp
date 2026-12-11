@@ -23,6 +23,7 @@
 #include "IA64InstrInfo.h"
 #include "IA64MCInstLower.h"
 #include "IA64MachineFunctionInfo.h"
+#include "IA64RecoveryEmitter.h"
 #include "IA64Subtarget.h"
 #include "IA64TargetMachine.h"
 #include "MCTargetDesc/IA64BaseInfo.h"
@@ -73,7 +74,10 @@ namespace {
 class IA64AsmPrinter : public AsmPrinter {
   MCSymbol *CurrentCodeSym = nullptr;
   const MachineBasicBlock *CurrentPrologueMBB = nullptr;
+  const MachineBasicBlock *CurrentScopeEntry = nullptr;
   IA64ScopeRSEInfo CurrentScopeRSE;
+  IA64RecoveryEmitter RecoveryEmitter;
+  int ActiveChkStubIdx = -1;
   bool InPrologue = false;
   bool InFunclet = false;
   bool EmittedUnwindBody = false;
@@ -321,19 +325,13 @@ class IA64AsmPrinter : public AsmPrinter {
     RemainingEpilogueRestores = 0;
 
     const MachineFrameInfo &MFI = MF->getFrameInfo();
-    bool HasGRSpill = llvm::any_of(
-        MFI.getCalleeSavedInfo(), [](const CalleeSavedInfo &CS) {
-          return !CS.isSpilledToReg() &&
-                 IA64::GRRegClass.contains(CS.getReg());
-        });
 
     CurrentScopeRSE = IA64MFI.getScopeRSEInfo(
         StartMBB != EndMBB ? &*StartMBB : nullptr);
     PendingPfsSave =
         CurrentScopeRSE.UsesAlloc && CurrentScopeRSE.SavePfsReg.isValid();
     PendingRpSave = CurrentScopeRSE.SaveRpReg.isValid();
-    PendingUnatSave =
-        CurrentScopeRSE.SaveUnatReg.isValid() && (!IsFunclet || HasGRSpill);
+    PendingUnatSave = CurrentScopeRSE.SaveUnatReg.isValid();
     PendingPriUnatSave = CurrentScopeRSE.SavePriUnatReg.isValid();
     PendingPrSave = CurrentScopeRSE.SavePrReg.isValid();
     PendingVframe = !IsFunclet && HasFP && CurrentScopeRSE.SaveSpReg.isValid();
@@ -472,6 +470,19 @@ public:
       : AsmPrinter(TM, std::move(Streamer), ID) {}
 
   StringRef getPassName() const override { return "IA-64 Assembly Printer"; }
+
+  bool runOnMachineFunction(MachineFunction &MF) override {
+    RecoveryEmitter.clear();
+    ActiveChkStubIdx = -1;
+    CurrentScopeEntry = nullptr;
+    bool Ret = AsmPrinter::runOnMachineFunction(MF);
+    if (!RecoveryEmitter.empty()) {
+      RecoveryEmitter.emitRecoveryStubs(MF, OutContext, getSubtargetInfo(),
+                                        *OutStreamer, getTargetStreamer());
+      RecoveryEmitter.clear();
+    }
+    return Ret;
+  }
 
   void emitStartOfAsmFile(Module &M) override {
     if (M.getTargetTriple().isOSBinFormatCOFF()) {
@@ -638,6 +649,7 @@ public:
   }
 
   void emitFunctionBodyStart() override {
+    CurrentScopeEntry = nullptr;
     MachineFunction::const_iterator ParentEnd = MF->end();
     for (MachineFunction::const_iterator MBBI = std::next(MF->begin());
          MBBI != MF->end(); ++MBBI) {
@@ -650,6 +662,8 @@ public:
   }
 
   void emitBasicBlockStart(const MachineBasicBlock &MBB) override {
+    assert(ActiveChkStubIdx == -1 &&
+           "Two-bundle chk.s cycle cannot cross basic block boundary");
     if (MBB.isEHFuncletEntry() && !EmittedUnwindBody) {
       const IA64MachineFunctionInfo &IA64MFI =
           *MF->getInfo<IA64MachineFunctionInfo>();
@@ -657,6 +671,7 @@ public:
     }
     AsmPrinter::emitBasicBlockStart(MBB);
     if (MBB.isEHFuncletEntry() && MF->usesWindowsUnwindInfo()) {
+      CurrentScopeEntry = &MBB;
       // WinException::beginFunclet() has opened a new funclet procedure;
       // initialize SCRA unwind tracking for this funclet's prologue/epilogue.
       MachineFunction::const_iterator FuncletEnd = std::next(MBB.getIterator());
@@ -667,6 +682,8 @@ public:
   }
 
   void emitFunctionBodyEnd() override {
+    assert(ActiveChkStubIdx == -1 &&
+           "Unclosed two-bundle chk.s cycle at function end");
     const IA64MachineFunctionInfo &IA64MFI =
         *MF->getInfo<IA64MachineFunctionInfo>();
     IA64TargetStreamer &TS = getTargetStreamer();
@@ -855,15 +872,149 @@ public:
     } else {
       IA64MCInstLower Lower(OutContext, *this);
       MCInst OutMI;
+      MCSymbol *ChkResumeSym = nullptr;
+      auto isUncondBranchOrRet = [](const MachineInstr &SubMI) -> bool {
+        if (!SubMI.isBranch() && !SubMI.isReturn())
+          return false;
+        const uint64_t TS = SubMI.getDesc().TSFlags;
+        if (IA64::isModSchedBranch(TS) || IA64::isCountedBranch(TS))
+          return false;
+        if (!IA64::isPredicated(TS))
+          return true;
+        for (int I = static_cast<int>(SubMI.getNumOperands()) - 1; I >= 0;
+             --I) {
+          const MachineOperand &MO = SubMI.getOperand(I);
+          if (MO.isReg() && !MO.isImplicit() && MO.isUse() &&
+              IA64::PRRegClass.contains(MO.getReg()))
+            return MO.getReg() == IA64::P0;
+        }
+        return false;
+      };
+      auto makeCanonicalNop = [](IA64::UnitKind U) -> MCInst {
+        unsigned NopOpc = IA64::NOP_M;
+        if (U == IA64::UnitI)
+          NopOpc = IA64::NOP_I;
+        else if (U == IA64::UnitF)
+          NopOpc = IA64::NOP_F;
+        else if (U == IA64::UnitB)
+          NopOpc = IA64::NOP_B;
+        return MCInstBuilder(NopOpc).addImm(0).addReg(IA64::P0);
+      };
+
       if (MI->isBundle()) {
-        Lower.lowerBundle(MI, OutMI);
+        uint8_t Template = 0x09;
+        if (MI->getNumOperands() > 0 && MI->getOperand(0).isImm())
+          Template = static_cast<uint8_t>(MI->getOperand(0).getImm() & 0x1F);
+        const IA64::TemplateInfo &TI = IA64::getTemplateInfo(Template);
+        const bool HasEndStop = (Template & 1U) != 0;
+        OutMI.setOpcode(IA64::BUNDLE);
+        OutMI.addOperand(MCOperand::createImm(Template));
+
+        const MachineBasicBlock *MBB = MI->getParent();
+        auto MII = MI->getIterator();
+        auto MIE = MBB->instr_end();
+        if (ActiveChkStubIdx >= 0) {
+          assert(HasEndStop &&
+                 "Second bundle of a chk.s cycle must end with a stop bit");
+          IA64RecoveryEmitter::TailBundle TB;
+          TB.Template = static_cast<uint8_t>(Template | 1U);
+          bool HasRealTailOp = false;
+          for (++MII; MII != MIE && MII->isInsideBundle(); ++MII) {
+            if (MII->isDebugInstr() || MII->isMetaInstruction() ||
+                MII->getOpcode() == IA64::STOP)
+              continue;
+            assert(!IA64RecoveryEmitter::isChkSPseudoOpc(MII->getOpcode()) &&
+                   "At most one chk.s per cycle");
+            MCInst *Sub = OutContext.createMCInst();
+            Lower.lowerInstruction(&*MII, *Sub);
+            OutMI.addOperand(MCOperand::createInst(Sub));
+            TB.Slots.push_back(*Sub);
+            const uint64_t SubTS = MII->getDesc().TSFlags;
+            if (IA64::isNopOrHint(SubTS)) {
+              TB.Units.push_back(IA64::UnitNone);
+            } else {
+              TB.Units.push_back(IA64::getUnitKind(SubTS));
+              HasRealTailOp = true;
+            }
+            if (isUncondBranchOrRet(*MII))
+              TB.EndsWithUncondBranch = true;
+          }
+          if (HasRealTailOp)
+            RecoveryEmitter.addTailBundle(
+                static_cast<unsigned>(ActiveChkStubIdx), std::move(TB));
+          else
+            RecoveryEmitter.ensureLastTailHasStop(
+                static_cast<unsigned>(ActiveChkStubIdx));
+          ChkResumeSym = RecoveryEmitter.getResumeSym(
+              static_cast<unsigned>(ActiveChkStubIdx));
+          ActiveChkStubIdx = -1;
+        } else {
+          int FoundChkStubIdx = -1;
+          IA64RecoveryEmitter::TailBundle TB;
+          TB.Template = HasEndStop ? static_cast<uint8_t>(Template | 1U)
+                                   : static_cast<uint8_t>(Template & 0xFE);
+          bool HasRealTailOp = false;
+          unsigned SlotIdx = 0;
+          for (++MII; MII != MIE && MII->isInsideBundle(); ++MII) {
+            if (MII->isDebugInstr() || MII->isMetaInstruction() ||
+                MII->getOpcode() == IA64::STOP)
+              continue;
+            MCInst *Sub = OutContext.createMCInst();
+            if (IA64RecoveryEmitter::isChkSPseudoOpc(MII->getOpcode())) {
+              assert(FoundChkStubIdx < 0 && "At most one chk.s per bundle");
+              FoundChkStubIdx = static_cast<int>(
+                  RecoveryEmitter.lowerChkSPseudo(*MII, OutContext,
+                                                  CurrentScopeEntry, *Sub));
+              for (unsigned K = 0; K <= SlotIdx; ++K) {
+                TB.Slots.push_back(makeCanonicalNop(TI.SlotUnits[K]));
+                TB.Units.push_back(IA64::UnitNone);
+              }
+            } else {
+              Lower.lowerInstruction(&*MII, *Sub);
+              if (FoundChkStubIdx >= 0) {
+                TB.Slots.push_back(*Sub);
+                const uint64_t SubTS = MII->getDesc().TSFlags;
+                if (IA64::isNopOrHint(SubTS)) {
+                  TB.Units.push_back(IA64::UnitNone);
+                } else {
+                  TB.Units.push_back(IA64::getUnitKind(SubTS));
+                  HasRealTailOp = true;
+                }
+                if (isUncondBranchOrRet(*MII))
+                  TB.EndsWithUncondBranch = true;
+              }
+            }
+            OutMI.addOperand(MCOperand::createInst(Sub));
+            ++SlotIdx;
+          }
+          if (FoundChkStubIdx >= 0) {
+            if (HasRealTailOp)
+              RecoveryEmitter.addTailBundle(
+                  static_cast<unsigned>(FoundChkStubIdx), std::move(TB));
+            if (HasEndStop)
+              ChkResumeSym = RecoveryEmitter.getResumeSym(
+                  static_cast<unsigned>(FoundChkStubIdx));
+            else
+              ActiveChkStubIdx = FoundChkStubIdx;
+          }
+        }
         if (OutMI.getNumOperands() <= 1)
           return;
+      } else if (IA64RecoveryEmitter::isChkSPseudoOpc(MI->getOpcode())) {
+        assert(ActiveChkStubIdx == -1 &&
+               "Standalone chk.s cannot follow unclosed two-bundle cycle");
+        unsigned StubIdx = RecoveryEmitter.lowerChkSPseudo(
+            *MI, OutContext, CurrentScopeEntry, OutMI);
+        ChkResumeSym = RecoveryEmitter.getResumeSym(StubIdx);
       } else {
+        assert(ActiveChkStubIdx == -1 &&
+               "Unbundled instruction cannot follow unclosed two-bundle cycle");
         Lower.lowerInstruction(MI, OutMI);
       }
 
       EmitToStreamer(*OutStreamer, OutMI);
+      if (ChkResumeSym)
+        OutStreamer->emitLabel(ChkResumeSym);
     }
 
     // Close the SCRA prologue region immediately after emitting the last

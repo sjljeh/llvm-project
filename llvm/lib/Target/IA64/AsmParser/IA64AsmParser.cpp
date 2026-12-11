@@ -4367,11 +4367,21 @@ bool IA64AsmParser::parseDirectiveSectionIAS() {
         TypeStr = getTok().getString().lower();
         getParser().Lex();
       }
-      // Optional 4th argument: associative section name for IAS COFF COMDAT,
-      // or entry size for ELF SHF_MERGE sections.
+      // Optional 4th argument: associative/COMDAT key symbol or section name
+      // for COFF, or entry size for ELF SHF_MERGE sections.
+      auto isCOFFComdatType = [](StringRef T) {
+        return T.equals_insensitive("comdat") ||
+               T.equals_insensitive("associative") ||
+               T.equals_insensitive("discard") ||
+               T.equals_insensitive("one_only") ||
+               T.equals_insensitive("same_size") ||
+               T.equals_insensitive("largest") ||
+               T.equals_insensitive("newest") ||
+               T.equals_insensitive("no_duplicates");
+      };
       if (getLexer().is(AsmToken::Comma)) {
         getParser().Lex();
-        if (StringRef(TypeStr).equals_insensitive("comdat")) {
+        if (isCOFFComdatType(TypeStr)) {
           if (getLexer().is(AsmToken::String)) {
             if (getParser().parseEscapedString(AssocSecName))
               return true;
@@ -4442,7 +4452,30 @@ bool IA64AsmParser::parseDirectiveSectionIAS() {
     if (IsShort || isIA64COFFShortDataSection(FinalSecName))
       Chars |= COFF::IMAGE_SCN_GPREL;
 
-    MCSection *Sec = getContext().getCOFFSection(FinalSecName, Chars);
+    int COFFComdatSel = 0;
+    if (StringRef(TypeStr).equals_insensitive("associative"))
+      COFFComdatSel = COFF::IMAGE_COMDAT_SELECT_ASSOCIATIVE;
+    else if (StringRef(TypeStr).equals_insensitive("discard"))
+      COFFComdatSel = COFF::IMAGE_COMDAT_SELECT_ANY;
+    else if (StringRef(TypeStr).equals_insensitive("one_only"))
+      COFFComdatSel = COFF::IMAGE_COMDAT_SELECT_NODUPLICATES;
+    else if (StringRef(TypeStr).equals_insensitive("no_duplicates"))
+      COFFComdatSel = COFF::IMAGE_COMDAT_SELECT_NODUPLICATES;
+    else if (StringRef(TypeStr).equals_insensitive("same_size"))
+      COFFComdatSel = COFF::IMAGE_COMDAT_SELECT_SAME_SIZE;
+    else if (StringRef(TypeStr).equals_insensitive("largest"))
+      COFFComdatSel = COFF::IMAGE_COMDAT_SELECT_LARGEST;
+    else if (StringRef(TypeStr).equals_insensitive("newest"))
+      COFFComdatSel = COFF::IMAGE_COMDAT_SELECT_NEWEST;
+
+    MCSection *Sec = nullptr;
+    if (COFFComdatSel != 0 && !AssocSecName.empty()) {
+      Chars |= COFF::IMAGE_SCN_LNK_COMDAT;
+      Sec = getContext().getCOFFSection(FinalSecName, Chars, AssocSecName,
+                                        COFFComdatSel);
+    } else {
+      Sec = getContext().getCOFFSection(FinalSecName, Chars);
+    }
     if (Chars & COFF::IMAGE_SCN_MEM_EXECUTE)
       Sec->ensureMinAlignment(Align(16));
     Out.switchSection(Sec);

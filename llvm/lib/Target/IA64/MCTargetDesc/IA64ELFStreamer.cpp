@@ -151,12 +151,14 @@ protected:
   }
 
   void onEndProc(ArrayRef<MCSymbol *> Syms) override {
+    if (CurProc.SuppressELFSize)
+      return;
     MCContext &Ctx = getContext();
     const MCExpr *SizeExpr = MCBinaryExpr::createSub(
         MCSymbolRefExpr::create(CurProc.EndSym, Ctx),
         MCSymbolRefExpr::create(CurProc.BeginSym, Ctx), Ctx);
     for (MCSymbol *Sym : Syms) {
-      if (Sym->isDefined())
+      if (Sym->isDefined() && !Sym->isTemporary())
         Streamer.emitELFSize(Sym, SizeExpr);
     }
   }

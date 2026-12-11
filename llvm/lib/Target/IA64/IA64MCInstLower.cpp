@@ -220,7 +220,24 @@ void IA64MCInstLower::lowerBundle(const MachineInstr *MI,
 
 void IA64MCInstLower::lowerToTempMCInst(const MachineInstr &MI, MCInst &OutMI) {
   OutMI.clear();
-  OutMI.setOpcode(MI.getOpcode());
+  unsigned Opc = MI.getOpcode();
+  // Map control-speculation check pseudos to their hardware CHK_S_* forms for
+  // architectural DV checking in IA64MCChecker (rBase safety is enforced by the
+  // bundler DAG via explicit MachineInstr operands).
+  if (Opc == IA64::PSEUDO_CHK_S_GR || Opc == IA64::PSEUDO_CHK_S_M ||
+      Opc == IA64::PSEUDO_CHK_S_I || Opc == IA64::PSEUDO_CHK_S_FR) {
+    unsigned HwOpc = (Opc == IA64::PSEUDO_CHK_S_FR)
+                         ? IA64::CHK_S_FP
+                         : (Opc == IA64::PSEUDO_CHK_S_I ? IA64::CHK_S_I
+                                                        : IA64::CHK_S_M);
+    OutMI.setOpcode(HwOpc);
+    OutMI.addOperand(MCOperand::createReg(MI.getOperand(0).getReg()));
+    OutMI.addOperand(MCOperand::createImm(0));
+    OutMI.addOperand(MCOperand::createReg(MI.getOperand(4).getReg()));
+    return;
+  }
+
+  OutMI.setOpcode(Opc);
 
   for (const MachineOperand &MO : MI.operands()) {
     switch (MO.getType()) {

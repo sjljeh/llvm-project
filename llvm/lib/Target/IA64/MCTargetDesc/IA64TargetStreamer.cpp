@@ -461,6 +461,12 @@ void IA64TargetObjectStreamer::emitProc(ArrayRef<MCSymbol *> Syms) {
   onBeginProc(Syms);
 }
 
+void IA64TargetObjectStreamer::emitSplitColdProc(MCSymbol *Sym) {
+  emitProc({Sym});
+  CurProc.SuppressPlabel = true;
+  CurProc.SuppressELFSize = true;
+}
+
 void IA64TargetObjectStreamer::promoteProcSymbol(MCSymbol *OldSym,
                                                  MCSymbol *NewSym) {
   if (!CurProc.Active)

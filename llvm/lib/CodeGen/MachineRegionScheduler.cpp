@@ -81,6 +81,8 @@ STATISTIC(NumALUHoisted,
           "Number of pure ALU/compare instructions hoisted");
 STATISTIC(NumSafeLoadsHoisted,
           "Number of fault-free loads hoisted");
+STATISTIC(NumControlSpecLoadsHoisted,
+          "Number of control-speculative loads hoisted");
 
 static cl::opt<bool> EnableMachineRegionScheduler(
     "enable-machine-region-scheduler", cl::init(true), cl::Hidden,
@@ -124,6 +126,19 @@ static cl::opt<bool> RegionSchedPreserveDiamondCmp(
     cl::desc("Keep branch-feeding compares inside small diamond headers so "
              "downstream IfConversion can discover dual-complement predicates"));
 
+static cl::opt<bool> RegionSchedEnableControlSpec(
+    "region-sched-enable-control-spec", cl::init(true), cl::Hidden,
+    cl::desc("Enable pre-RA SSA control-speculative load hoisting (ld.s/chk.s)"));
+
+static cl::opt<unsigned> RegionSchedControlSpecMinProbPct(
+    "region-sched-control-spec-min-prob-pct", cl::init(35), cl::Hidden,
+    cl::desc("Minimum cumulative reachability probability (%) to hoist a "
+             "control-speculative load"));
+
+static cl::opt<unsigned> RegionSchedMaxControlSpecPerBlock(
+    "region-sched-max-control-spec-per-block", cl::init(4), cl::Hidden,
+    cl::desc("Maximum control-speculative loads hoisted into one block"));
+
 namespace {
 
 static constexpr unsigned MaxInterveningBlocks = 64;
@@ -158,6 +173,7 @@ struct DstBlockState {
   unsigned CritDepth = 1;
   unsigned FreeSlots = 0;
   unsigned HoistedCount = 0;
+  unsigned ControlSpecCount = 0;
   bool Valid = false;
 };
 
@@ -261,8 +277,9 @@ class MachineRegionSchedulerImpl {
                           MachineBasicBlock &HomeBB,
                           MachineLoop *CurLoop) const;
 
-  bool isBasicHoistableInst(const MachineInstr &MI,
-                            const MachineBasicBlock &HomeBB) const;
+  bool classifyHoistableInst(const MachineInstr &MI,
+                             const MachineBasicBlock &HomeBB, double Prob,
+                             TargetInstrInfo::SpecLoadKind &OutSpecKind) const;
   bool checkStaticOperands(const MachineInstr &MI, const DstBlockState &Dst,
                            const PathSummary &Path,
                            const MachineBasicBlock &HomeBB,
@@ -742,8 +759,10 @@ MachineRegionSchedulerImpl::analyzePath(const DstBlockState &Dst,
   return Summary;
 }
 
-bool MachineRegionSchedulerImpl::isBasicHoistableInst(
-    const MachineInstr &MI, const MachineBasicBlock &HomeBB) const {
+bool MachineRegionSchedulerImpl::classifyHoistableInst(
+    const MachineInstr &MI, const MachineBasicBlock &HomeBB, double Prob,
+    TargetInstrInfo::SpecLoadKind &OutSpecKind) const {
+  OutSpecKind = TargetInstrInfo::SpecLoadKind::None;
   if (MI.isPHI() || MI.isDebugInstr() || MI.isMetaInstruction() ||
       MI.isPosition() || MI.isLabel() || MI.isTerminator() || MI.isBranch() ||
       MI.isReturn() || MI.isCall() || MI.isInlineAsm() || MI.isConvergent() ||
@@ -798,8 +817,19 @@ bool MachineRegionSchedulerImpl::isBasicHoistableInst(
     }
   }
 
-  if (MI.mayLoad())
-    return TII.isSafeMemoryAddress(MI, MF);
+  if (MI.mayLoad()) {
+    if (TII.isSafeMemoryAddress(MI, MF))
+      return true;
+    const double ControlSpecMinProb =
+        static_cast<double>(RegionSchedControlSpecMinProbPct) / 100.0;
+    if (RegionSchedEnableControlSpec && !MF.getFunction().hasOptSize() &&
+        !MF.getFunction().hasMinSize() && Prob >= ControlSpecMinProb &&
+        TII.canSpeculateLoad(MI, TargetInstrInfo::SpecLoadKind::ControlSpec)) {
+      OutSpecKind = TargetInstrInfo::SpecLoadKind::ControlSpec;
+      return true;
+    }
+    return false;
+  }
 
   if (MI.mayRaiseFPException())
     return false;
@@ -959,6 +989,11 @@ bool MachineRegionSchedulerImpl::scoreCandidate(
     const PathSummary &Path, unsigned ChainDepth,
     ScoredCandidate &OutScored) const {
   const MachineInstr &MI = *Cand.MI;
+  const bool IsControlSpec =
+      Cand.SpecKind == TargetInstrInfo::SpecLoadKind::ControlSpec;
+  if (IsControlSpec &&
+      Dst.ControlSpecCount >= RegionSchedMaxControlSpecPerBlock)
+    return false;
 
   // Compute net register-pressure delta per pressure set.
   SmallDenseMap<int, int, 4> DeltaByPSet;
@@ -994,17 +1029,22 @@ bool MachineRegionSchedulerImpl::scoreCandidate(
       continue;
     UniqueUses.push_back(VReg);
 
-    bool SoleUser = true;
-    for (const MachineInstr &User : MRI.use_nodbg_instructions(VReg)) {
-      if (&User != &MI) {
-        SoleUser = false;
-        break;
+    // For speculative loads, the base-address operand remains live until
+    // HomePos (consumed by the materialized check/recovery instruction), so
+    // hoisting does not shorten its live range.
+    if (Cand.SpecKind == TargetInstrInfo::SpecLoadKind::None) {
+      bool SoleUser = true;
+      for (const MachineInstr &User : MRI.use_nodbg_instructions(VReg)) {
+        if (&User != &MI) {
+          SoleUser = false;
+          break;
+        }
       }
-    }
-    if (SoleUser) {
-      const int *PSets = TRI.getRegClassPressureSets(MRI.getRegClass(VReg));
-      for (const int *P = PSets; PSets && *P != -1; ++P)
-        DeltaByPSet[*P] -= 1;
+      if (SoleUser) {
+        const int *PSets = TRI.getRegClassPressureSets(MRI.getRegClass(VReg));
+        for (const int *P = PSets; PSets && *P != -1; ++P)
+          DeltaByPSet[*P] -= 1;
+      }
     }
   }
 
@@ -1023,7 +1063,8 @@ bool MachineRegionSchedulerImpl::scoreCandidate(
   unsigned CycleExt = (EndCycle > Dst.CritDepth) ? (EndCycle - Dst.CritDepth) : 0;
   const double MinCycleExtProb =
       static_cast<double>(RegionSchedCycleExtProbPct) / 100.0;
-  if (CycleExt > 0 && !Cand.IsLoad && Cand.Prob < MinCycleExtProb)
+  if (CycleExt > 0 && (!Cand.IsLoad || IsControlSpec) &&
+      Cand.Prob < MinCycleExtProb)
     return false;
 
   // Check slot availability: if DstBB is already full, only allow high-prob
@@ -1076,8 +1117,9 @@ bool MachineRegionSchedulerImpl::scoreCandidate(
   double SlotBonus = (Dst.FreeSlots > 0) ? 2.0 : 0.5;
   double ChainPenalty =
       0.25 * static_cast<double>(ChainDepth - 1) + 1.5 * static_cast<double>(CycleExt);
+  double SpecCost = IsControlSpec ? 1.5 : 0.0;
   double Priority =
-      CritHeight * Cand.Prob + SlotBonus - RegPenalty - ChainPenalty;
+      CritHeight * Cand.Prob + SlotBonus - RegPenalty - ChainPenalty - SpecCost;
 
   if (Priority <= 0.0)
     return false;
@@ -1112,20 +1154,45 @@ void MachineRegionSchedulerImpl::hoistInstruction(
       MRI.clearKillFlags(MO.getReg());
   }
 
-  // Drop debug location when hoisting speculatively across a branch.
-  if (DstBB->succ_size() > 1 || Cand.Prob < 1.0)
-    MI->setDebugLoc(DebugLoc());
+  const bool IsSpecLoad =
+      Cand.SpecKind != TargetInstrInfo::SpecLoadKind::None;
+  MachineBasicBlock::iterator HomePos = std::next(MI->getIterator());
+
+  if (IsSpecLoad) {
+    bool Converted = TII.convertToSpeculativeLoad(*MI, Cand.SpecKind);
+    assert(Converted &&
+           "canSpeculateLoad() succeeded but convertToSpeculativeLoad() failed");
+    (void)Converted;
+  }
 
   // Splice MI into DstBB right before SafeInsertPt.
   DstBB->splice(Dst.SafeInsertPt, HomeBB, MI);
 
+  // Materialize the SSA-tied check at HomePos BEFORE dropping MI's DebugLoc so
+  // the check retains the original home source location.
+  if (IsSpecLoad) {
+    TargetInstrInfo::SpeculativeCheckInfo CheckInfo =
+        TII.createSpeculativeCheck(*HomeBB, HomePos, *MI, Cand.SpecKind, {});
+    assert(CheckInfo.CheckMI &&
+           "createSpeculativeCheck() must materialize a check instruction");
+    (void)CheckInfo;
+  }
+
+  // Drop debug location when hoisting speculatively across a branch.
+  if (DstBB->succ_size() > 1 || Cand.Prob < 1.0)
+    MI->setDebugLoc(DebugLoc());
+
   // Update DstBB tracking state.
   Dst.InstsBeforeInsertPt.insert(MI);
-  for (const MachineOperand &MO : MI->all_defs()) {
-    if (MO.isReg() && MO.getReg().isVirtual()) {
-      Dst.HoistChainDepth[MO.getReg()] = Scored.ChainDepth;
-      Dst.LocalReadyCycle[MO.getReg()] = Scored.EndCycle;
+  if (!IsSpecLoad) {
+    for (const MachineOperand &MO : MI->all_defs()) {
+      if (MO.isReg() && MO.getReg().isVirtual()) {
+        Dst.HoistChainDepth[MO.getReg()] = Scored.ChainDepth;
+        Dst.LocalReadyCycle[MO.getReg()] = Scored.EndCycle;
+      }
     }
+  } else {
+    ++Dst.ControlSpecCount;
   }
   ++Dst.NumOps;
   ++Dst.HoistedCount;
@@ -1144,7 +1211,9 @@ void MachineRegionSchedulerImpl::hoistInstruction(
   }
 
   ++NumInstsHoisted;
-  if (Cand.IsLoad)
+  if (IsSpecLoad)
+    ++NumControlSpecLoadsHoisted;
+  else if (Cand.IsLoad)
     ++NumSafeLoadsHoisted;
   else
     ++NumALUHoisted;
@@ -1223,8 +1292,12 @@ bool MachineRegionSchedulerImpl::scheduleDstBlock(const AcyclicRegion &Reg,
 
       // Never hoist across a call in B_home (avoids call-crossing register
       // pressure bloat) or out of an open call-frame setup bracket.
+      TargetInstrInfo::SpecLoadKind SpecKind =
+          TargetInstrInfo::SpecLoadKind::None;
       if (!SawCallInHome && CallFrameDepth == 0 &&
-          isBasicHoistableInst(MI, *HomeBB) &&
+          classifyHoistableInst(MI, *HomeBB, Probs[HomeIdx], SpecKind) &&
+          !(SpecKind == TargetInstrInfo::SpecLoadKind::ControlSpec &&
+            DstBB->succ_size() <= 1 && StoredPath.BetweenBlocks.empty()) &&
           checkStaticOperands(MI, Dst, StoredPath, *HomeBB,
                               SawPhysBarrierInHome)) {
         bool IsLoad = MI.mayLoad();
@@ -1236,7 +1309,7 @@ bool MachineRegionSchedulerImpl::scheduleDstBlock(const AcyclicRegion &Reg,
           E.PathIdx = PathIdx;
           E.Prob = Probs[HomeIdx];
           E.IsLoad = IsLoad;
-          E.SpecKind = TargetInstrInfo::SpecLoadKind::None;
+          E.SpecKind = SpecKind;
           Eligible.push_back(E);
         }
       }
