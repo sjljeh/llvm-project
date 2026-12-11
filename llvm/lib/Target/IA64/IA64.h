@@ -25,9 +25,12 @@
 namespace llvm {
 
 class FunctionPass;
+class IA64Subtarget;
 class IA64TargetMachine;
 class MachineFunction;
+class MachineInstr;
 class PassRegistry;
+class TargetInstrInfo;
 
 namespace IA64II {
 
@@ -77,6 +80,12 @@ bool isIA64IfCvtEnabled();
 /// Returns true when IA-64 Swing Modulo Scheduling (MachinePipeliner) is
 /// enabled (-ia64-enable-pipeliner, default false).
 bool isIA64PipelinerEnabled();
+
+/// Expand target pseudos that have no dependency on RSE frame finalization
+/// (MOV_IMM64, LOAD_GLOBAL_ADDR/FPTR, MUL64, FDIV/FSQRT, BR_IND) during
+/// ExpandPostRAPseudos so IfConverter and PostMachineScheduler see real ops.
+bool expandIA64EarlyPseudo(MachineInstr &MI, const IA64Subtarget &STI,
+                           const TargetInstrInfo &TII);
 
 //===----------------------------------------------------------------------===//
 // LLVM 24 New Pass Manager (NPM) CodeGen Passes

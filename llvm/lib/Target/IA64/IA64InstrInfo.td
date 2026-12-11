@@ -126,9 +126,10 @@ def OR_IMM    : FmtA3<0xB, 0b10, "or $r1 = $imm8, $r3">;
 def XOR_IMM   : FmtA3<0xB, 0b11, "xor $r1 = $imm8, $r3">;
 
 // Format A4: Add Imm14 (op=8, x2a=2/3, ve=0).
-let isAdd = 1, isReMaterializable = 1, isAsCheapAsAMove = 1 in
-def ADDS      : FmtA4<0b10, "adds $r1 = $imm14, $r3">;
-def ADDP4_IMM : FmtA4<0b11, "addp4 $r1 = $imm14, $r3">;
+let isAdd = 1, isReMaterializable = 1, isAsCheapAsAMove = 1 in {
+  def ADDS      : FmtA4<0b10, "adds $r1 = $imm14, $r3">;
+  def ADDP4_IMM : FmtA4<0b11, "addp4 $r1 = $imm14, $r3">;
+}
 
 // Format A5: Add Imm22 (op=9, r3 in GR0_3).
 let isAdd = 1, isMoveImm = 1, isReMaterializable = 1, isAsCheapAsAMove = 1 in
@@ -1081,6 +1082,7 @@ defm FPCMP_ORD   : IA64FMinMaxSF<0x37, "fpcmp.ord",   0b0001>;
 
 // Format F9: FP Merge (scalar & parallel), Pack, Logical, Swap, Mix, Sign-Extend.
 def FMERGE_S   : FmtF9<0x10, "fmerge.s $f1 = $f2, $f3",   0b0000>;
+let isReMaterializable = 1, isAsCheapAsAMove = 1 in
 def FMERGE_NS  : FmtF9<0x11, "fmerge.ns $f1 = $f2, $f3",  0b0000>;
 def FMERGE_SE  : FmtF9<0x12, "fmerge.se $f1 = $f2, $f3",  0b0000>;
 def FPMERGE_S  : FmtF9<0x10, "fpmerge.s $f1 = $f2, $f3",  0b0001>;
@@ -2079,8 +2081,9 @@ def CATCHRET : IA64Pseudo<(outs), (ins brtarget25:$dst, brtarget25:$from),
                           "", [(catchret bb:$dst, bb:$from)]>;
 
 // 64-bit constant & symbol address materialization pseudos.
-let isMoveImm = 1, isReMaterializable = 1, isAsCheapAsAMove = 1,
-    SchedRW = [WriteMovl] in
+// PSEUDO_MOV_IMM64 expands to a 2-slot MLX movl bundle, so it is
+// rematerializable under pressure without being marked asCheapAsAMove.
+let isMoveImm = 1, isReMaterializable = 1, SchedRW = [WriteMovl] in
 def PSEUDO_MOV_IMM64 : IA64Pseudo<(outs GR:$dst), (ins i64imm:$imm), "",
                                   [(set GR:$dst, imm:$imm)]>;
 
@@ -2106,7 +2109,7 @@ let Defs = [F6, F7], SchedRW = [WriteXMA] in {
 // Inline integer division / remainder via frcpa.s1 Newton-Raphson +
 // Windows div-by-zero trap ((p15) break.m 1).
 let Constraints = "@earlyclobber $dst",
-    Defs = [F6, F7, F12, F13, F14, F15, P6, P15], SchedRW = [WriteFPRec] in {
+    Defs = [F6, F7, F11, F12, F13, F14, F15, P6, P15], SchedRW = [WriteFPRec] in {
   def PSEUDO_SDIV64 : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs), "",
                                  [(set GR:$dst, (sdiv GR:$lhs, GR:$rhs))]>;
   def PSEUDO_UDIV64 : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs), "",
@@ -2118,13 +2121,16 @@ let Constraints = "@earlyclobber $dst",
 }
 
 // Inline FP division & square root via frcpa / frsqrta Newton-Raphson.
+// Provide 7 volatile FP scratch registers so 4 scratches remain disjoint even
+// when Dst is dead and allocated alongside A and B inside the scratch pool.
 let Constraints = "@earlyclobber $dst",
-    Defs = [F6, F7, F12, F13, F14, F15, P6], SchedRW = [WriteFPRec] in {
+    Defs = [F6, F7, F11, F12, F13, F14, F15, P6], SchedRW = [WriteFPRec] in {
   def PSEUDO_FDIV_S  : IA64Pseudo<(outs FR:$dst), (ins FR:$lhs, FR:$rhs)>;
   def PSEUDO_FDIV_D  : IA64Pseudo<(outs FR:$dst), (ins FR:$lhs, FR:$rhs)>;
 }
 let Constraints = "@earlyclobber $dst",
-    Defs = [R14, F6, F7, F12, F13, F14, F15, P6], SchedRW = [WriteFPRec] in {
+    Defs = [R14, F6, F7, F11, F12, F13, F14, F15, P6],
+    SchedRW = [WriteFPRec] in {
   def PSEUDO_FSQRT_S : IA64Pseudo<(outs FR:$dst), (ins FR:$src)>;
   def PSEUDO_FSQRT_D : IA64Pseudo<(outs FR:$dst), (ins FR:$src)>;
 }
@@ -2198,7 +2204,7 @@ let hasSideEffects = 1, SchedRW = [WriteSys] in {
 
 // Frame-index address materialization & register spill/reload pseudos
 // eliminated by IA64RegisterInfo::eliminateFrameIndex.
-let SchedRW = [WriteALU] in
+let isReMaterializable = 1, isAsCheapAsAMove = 1, SchedRW = [WriteALU] in
 def PSEUDO_FI_ADDR : IA64Pseudo<(outs GR:$dst), (ins i64imm:$fi, i64imm:$off)>;
 
 // Post-RA branch-to-branch copy pseudo (IA-64 has no architectural
@@ -2214,7 +2220,9 @@ def PSEUDO_COPY_BR : IA64Pseudo<(outs BR:$dst), (ins BR:$src)>;
 // always pick a scratch register disjoint from $val.
 let hasSideEffects = 1, SchedRW = [WriteSys] in {
   def PSEUDO_GETREG : IA64Pseudo<(outs GR:$dst), (ins i64imm:$cvreg)>;
-  let Defs = [R14, R15] in
+  // Include R1 in Defs because __setReg(CV_IA64_IntR1=1025, val) modifies gp,
+  // preventing unsafe rematerialization or reordering of R1-dependent ops.
+  let Defs = [R1, R14, R15] in
   def PSEUDO_SETREG : IA64Pseudo<(outs), (ins i64imm:$cvreg, GR:$val)>;
 }
 
@@ -2288,6 +2296,7 @@ def : Pat<(IA64get_gp),                               (ADDS 0, R1)>;
 // Integer ALU.
 def : Pat<(add GR:$r2, GR:$r3),                  (ADD GR:$r2, GR:$r3)>;
 def : Pat<(add GR:$r3, simm14_imm:$imm14),       (ADDS simm14_imm:$imm14, GR:$r3)>;
+let AddedComplexity = 10 in
 def : Pat<(add (shl GR:$r2, shladd_count:$ct2), GR:$r3),
           (SHLADD GR:$r2, shladd_count:$ct2, GR:$r3)>;
 def : Pat<(sub GR:$r2, GR:$r3),                  (SUB GR:$r2, GR:$r3)>;
@@ -2305,6 +2314,11 @@ def : Pat<(xor GR:$r3, simm8_imm:$imm8),         (XOR_IMM simm8_imm:$imm8, GR:$r
 def : Pat<(shl GR:$val, GR:$amt), (SHL GR:$val, GR:$amt)>;
 def : Pat<(srl GR:$val, GR:$amt), (SHR_U GR:$amt, GR:$val)>;
 def : Pat<(sra GR:$val, GR:$amt), (SHR GR:$amt, GR:$val)>;
+// Use A-unit shladd r = x, c, r0 for constant left shifts by 1..4 so shifts
+// execute on any M/I port (up to 6/cycle) rather than competing for I0 dep.z.
+let AddedComplexity = 5 in
+def : Pat<(shl GR:$val, shladd_count:$c),
+          (SHLADD GR:$val, shladd_count:$c, R0)>;
 def : Pat<(shl GR:$val, uimm6_nz:$c),
           (DEP_Z GR:$val, uimm6_nz:$c, (sub64_xform uimm6_nz:$c))>;
 def : Pat<(srl GR:$val, uimm6_nz:$c),
@@ -2321,7 +2335,8 @@ def : Pat<(sext_inreg GR:$r3, i32), (SXT4 GR:$r3)>;
 let AddedComplexity = 5 in {
   def : Pat<(and GR:$r3, 255),        (ZXT1 GR:$r3)>;
   def : Pat<(and GR:$r3, 65535),      (ZXT2 GR:$r3)>;
-  def : Pat<(and GR:$r3, 4294967295), (ZXT4 GR:$r3)>;
+  // A-unit addp4 r = x, r0 zero-extends bits 31:0 on any M/I port (r0{63:61}=0).
+  def : Pat<(and GR:$r3, 4294967295), (ADDP4 GR:$r3, R0)>;
 }
 def : Pat<(ctpop GR:$r3), (POPCNT GR:$r3)>;
 // cttz(x) = popcnt((x - 1) & ~x): exact for all 64-bit x including x == 0 (64).

@@ -25,6 +25,7 @@ class IA64ELFTargetObjectFile : public TargetLoweringObjectFileELF {
   MCSection *SmallBSSSection = nullptr;
   MCSection *SmallRODataSection = nullptr;
   unsigned SSThreshold = 8;
+  bool IsLargeCodeModel = false;
 
 public:
   unsigned getTextSectionAlignment() const override { return 16; }
@@ -47,6 +48,10 @@ public:
   using TargetLoweringObjectFileELF::getSectionForConstant;
   MCSection *getSectionForConstant(const DataLayout &DL, SectionKind Kind,
                                    const Constant *C, Align &Alignment,
+                                   const Function *F,
+                                   StringRef SectionSuffix) const override;
+  MCSection *getSectionForConstant(const DataLayout &DL, SectionKind Kind,
+                                   const Constant *C, Align &Alignment,
                                    const Function *F) const override;
 };
 
@@ -56,6 +61,7 @@ class IA64WinCOFFTargetObjectFile : public TargetLoweringObjectFileCOFF {
   MCSection *SmallBSSSection = nullptr;
   MCSection *SmallRODataSection = nullptr;
   unsigned SSThreshold = 8;
+  bool IsLargeCodeModel = false;
 
 public:
   unsigned getTextSectionAlignment() const override { return 16; }

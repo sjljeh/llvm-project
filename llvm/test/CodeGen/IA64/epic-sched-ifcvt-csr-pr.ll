@@ -17,7 +17,7 @@ define i64 @leaf_add(i64 %a, i64 %b) {
 ; 2. True side-effecting diamond if-converted with dual predicates (pT, pF)
 ;    and zero conditional branches.
 ; IT2-LABEL: diamond_store:
-; IT2: cmp.lt {{p[0-9]+}}, {{p[0-9]+}} =
+; IT2: cmp.lt.unc {{p[0-9]+}}, {{p[0-9]+}} =
 ; IT2-NOT: br.cond
 ; IT2: ({{p[0-9]+}}) st8 [{{r[0-9]+}}] =
 ; IT2: ({{p[0-9]+}}) st8 [{{r[0-9]+}}] =

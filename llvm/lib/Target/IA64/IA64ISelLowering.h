@@ -148,6 +148,9 @@ public:
   bool isLegalAddressingMode(const DataLayout &DL, const AddrMode &AM, Type *Ty,
                              unsigned AddrSpace,
                              Instruction *I = nullptr) const override;
+  bool getPostIndexedAddressParts(SDNode *N, SDNode *Op, SDValue &Base,
+                                  SDValue &Offset, ISD::MemIndexedMode &AM,
+                                  SelectionDAG &DAG) const override;
   bool isOffsetFoldingLegal(const GlobalAddressSDNode *GA) const override;
   using TargetLowering::isFMAFasterThanFMulAndFAdd;
   bool isFMAFasterThanFMulAndFAdd(const MachineFunction &MF,

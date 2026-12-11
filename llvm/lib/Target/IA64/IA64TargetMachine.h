@@ -39,6 +39,8 @@ public:
 
   const IA64Subtarget *getSubtargetImpl(const Function &F) const override;
 
+  TargetTransformInfo getTargetTransformInfo(const Function &F) const override;
+
   TargetPassConfig *createPassConfig(PassManagerBase &PM) override;
 
   MachineFunctionInfo *

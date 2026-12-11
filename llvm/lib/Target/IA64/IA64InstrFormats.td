@@ -605,7 +605,7 @@ class FmtM2<bits<6> x6, bits<2> hint, string asmstr>
   bits<7> r2;
   bits<7> r3;
 
-  let Constraints = "$r3 = $r3_wb";
+  let Constraints = "@earlyclobber $r1, $r3 = $r3_wb";
   let Inst{40-37} = 0b0100;
   let Inst{36}    = 0b1;
   let Inst{35-30} = x6;
@@ -628,7 +628,7 @@ class FmtM3<bits<6> x6, bits<2> hint, string asmstr>
   bits<7> r3;
   bits<9> imm9;
 
-  let Constraints = "$r3 = $r3_wb";
+  let Constraints = "@earlyclobber $r1, $r3 = $r3_wb";
   let Inst{40-37} = 0b0101;
   let Inst{36}    = imm9{8};
   let Inst{35-30} = x6;

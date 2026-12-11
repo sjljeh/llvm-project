@@ -840,6 +840,23 @@ bool IA64MCChecker::checkSingleInstruction(
     }
   }
 
+  // 4. Integer post-increment load r1 == r3 constraint (SDM Vol. 3, Formats
+  // M2 & M3): writing both loaded value and updated address to the same GR is
+  // an architectural Illegal Operation fault.
+  if (IA64::getPostIncKind(Desc.TSFlags) != IA64::PostInc_None &&
+      Desc.mayLoad() && !IA64::isFP(Desc.TSFlags) && Desc.getNumDefs() >= 2 &&
+      MI.getNumOperands() >= 2 && MI.getOperand(0).isReg() &&
+      MI.getOperand(1).isReg()) {
+    int R1 = getGRIndex(MI.getOperand(0).getReg());
+    int R3 = getGRIndex(MI.getOperand(1).getReg());
+    if (R1 >= 0 && R3 >= 0 && R1 == R3) {
+      Diags.push_back("post-increment integer load target r" +
+                      std::to_string(R1) + " and base r" + std::to_string(R3) +
+                      " must be distinct (architectural illegal operation)");
+      HasFault = true;
+    }
+  }
+
   return HasFault;
 }
 
