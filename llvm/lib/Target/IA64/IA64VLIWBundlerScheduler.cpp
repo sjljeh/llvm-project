@@ -90,6 +90,8 @@ STATISTIC(NumMidStopFusionsMMI,
           "Number of .m;mi mid-bundle stop fusions performed");
 STATISTIC(NumMidStopFusionsMII,
           "Number of .mi;i mid-bundle stop fusions performed");
+STATISTIC(NumCycleBalanceMoves,
+          "Number of pre-DP cross-cycle 1-op balance moves performed");
 STATISTIC(NumMultiWayBranchCycles,
           "Number of multi-way .mbb/.bbb branch cycles emitted");
 STATISTIC(NumPredNopFills,
@@ -2098,30 +2100,45 @@ void computeIntraCyclePredMask(ArrayRef<const DAGNode *> Ops,
       const DAGNode *NI = Ops[I];
       bool MustOrder = false;
 
-      // 1. Placement / branch / call / side-effect / RegMask / predicate-def
-      //    ordering (never reorder a predicate writer across a predicated op in
-      //    the same cycle, since IA64MCChecker invalidates prior mutex relations
-      //    and group-write QPs at the slot where a predicate is overwritten).
-      if (NJ->MustBeFirst || NI->MustBeLast || NI->IsChkS || NJ->IsChkS ||
-          NI->IsRealBranch || NJ->IsRealBranch || NJ->HasRegMask ||
-          NI->HasRegMask ||
-          NJ->TouchesAllPRs || NI->TouchesAllPRs ||
-          (NI->WritesAnyPR && NJ->QPIdx != 0) ||
-          (NJ->WritesAnyPR && NI->QPIdx != 0) ||
-          NJ->TouchesUNAT || NI->TouchesUNAT ||
-          NJ->TouchesFPSR || NI->TouchesFPSR ||
-          NJ->TouchesCFMRSE || NI->TouchesCFMRSE) {
-        MustOrder = true;
+      // 1. Direct DAG edge J -> I or I -> J (evaluated first so reverse DAG
+      //    edges never collide with Steps 2..4 and create cycles in Mask).
+      bool FoundRevEdge = false;
+      for (const DAGNode::Edge &E : NJ->Succs) {
+        if (E.Succ == NI->Index) {
+          MustOrder = true;
+          break;
+        }
       }
-
-      // 2. Direct DAG edge J -> I.
       if (!MustOrder) {
-        for (const DAGNode::Edge &E : NJ->Succs) {
-          if (E.Succ == NI->Index) {
-            MustOrder = true;
+        for (const DAGNode::Edge &E : NI->Succs) {
+          if (E.Succ == NJ->Index) {
+            Mask[J] |= static_cast<uint8_t>(1U << I);
+            FoundRevEdge = true;
             break;
           }
         }
+      }
+      if (FoundRevEdge)
+        continue;
+
+      // 2. Placement / branch / call / side-effect / RegMask / predicate-def
+      //    ordering (never reorder a predicate writer across a predicated op in
+      //    the same cycle, since IA64MCChecker invalidates prior mutex relations
+      //    and group-write QPs at the slot where a predicate is overwritten).
+      if (!MustOrder &&
+          (NJ->MustBeFirst || NI->MustBeLast || NI->IsChkS || NJ->IsChkS ||
+           NI->IsRealBranch || NJ->IsRealBranch || NJ->HasRegMask ||
+           NI->HasRegMask ||
+           (NJ->TouchesAllPRs &&
+            (NI->TouchesAllPRs || NI->WritesAnyPR || NI->QPIdx != 0)) ||
+           (NI->TouchesAllPRs &&
+            (NJ->TouchesAllPRs || NJ->WritesAnyPR || NJ->QPIdx != 0)) ||
+           (NI->WritesAnyPR && NJ->QPIdx != 0) ||
+           (NJ->WritesAnyPR && NI->QPIdx != 0) ||
+           (NJ->TouchesUNAT && NI->TouchesUNAT) ||
+           (NJ->TouchesFPSR && NI->TouchesFPSR) ||
+           (NJ->TouchesCFMRSE && NI->TouchesCFMRSE))) {
+        MustOrder = true;
       }
 
       // 3. Direct physical register overlap (WAR/RAW/WAW safety even if PPG
@@ -2159,9 +2176,9 @@ void computeIntraCyclePredMask(ArrayRef<const DAGNode *> Ops,
     }
   }
 
-  // Transitive closure over K <= 6 elements.
+  // Transitive closure (Floyd-Warshall) over K <= 6 elements.
   for (unsigned KMid = 0; KMid < K; ++KMid) {
-    for (unsigned I = KMid + 1; I < K; ++I) {
+    for (unsigned I = 0; I < K; ++I) {
       if (Mask[I] & (1U << KMid))
         Mask[I] |= Mask[KMid];
     }
@@ -2754,6 +2771,7 @@ class IA64VLIWBundlerScheduler {
   struct PlannedBundle {
     uint8_t Template = 0x09;
     unsigned NumSlots = 3;
+    uint32_t RegionID = 0;
     MachineInstr *Slots[3] = {nullptr, nullptr, nullptr};
     bool IsNopSlot[3] = {false, false, false};
     bool HasTerminator = false;
@@ -2764,6 +2782,7 @@ class IA64VLIWBundlerScheduler {
   struct ScheduledCycle {
     CyclePlan Plan;
     SmallVector<const DAGNode *, MaxCycleOps> Ops;
+    unsigned IssueTime = 0;
     // When true, Bundle 0 of Plan is a fused mid-stop bundle (.m;mi or .mi;i)
     // whose pre-stop slots (0..MidStopSlot) belong to the preceding cycle.
     bool StartsWithFusedBundle = false;
@@ -2783,6 +2802,7 @@ class IA64VLIWBundlerScheduler {
     SmallVector<PlannedBundle, 32> Bundles;
     DenseMap<const MachineInstr *, unsigned> MIToBundleIdx;
     SmallVector<RegionEmitRecord, 8> EmitRecords;
+    uint32_t NextRegionID = 0;
     bool AnyReordered = false;
     bool HasLeadingBarrier = false;
     bool HasLeadingEHLabel = false;
@@ -2819,10 +2839,19 @@ class IA64VLIWBundlerScheduler {
                                SmallVectorImpl<PlannedBundle> &MBBBundles,
                                SmallVectorImpl<ScheduledCycle> &EmittedCycles);
 
+  void balanceCyclesBeforeDP(const RegionDAG &DAG,
+                             SmallVectorImpl<ScheduledCycle> &Cycles,
+                             ArrayRef<PendingMeta> RegionMetas,
+                             const MachinePredicateGraph &MPG,
+                             const IA64MCChecker &RegionStartChecker,
+                             IA64MCChecker &RegionEndChecker,
+                             BatchAAResults *BatchAA);
+
   void fuseMidBundleStops(SmallVectorImpl<ScheduledCycle> &Cycles,
                           ArrayRef<PendingMeta> RegionMetas,
                           bool PreserveOrder,
                           const IA64MCChecker &RegionStartChecker,
+                          IA64MCChecker &RegionEndChecker,
                           BatchAAResults *BatchAA);
 
   bool fillPredecessorNopSlots(
@@ -2868,6 +2897,7 @@ void IA64VLIWBundlerScheduler::scheduleCyclesInOrder(
     ScheduledCycle SC;
     SC.Plan = CurPlan;
     SC.Ops = CurOps;
+    SC.IssueTime = static_cast<unsigned>(EmittedCycles.size());
     EmittedCycles.push_back(std::move(SC));
     CurOps.clear();
     CurPlanReordered = false;
@@ -3437,6 +3467,7 @@ void IA64VLIWBundlerScheduler::scheduleCyclesOptimized(
     ScheduledCycle SC;
     SC.Plan = CurPlan;
     SC.Ops = CurOps;
+    SC.IssueTime = CurCycle + CycleStall;
     EmittedCycles.push_back(std::move(SC));
 
     Checker.resetGroup();
@@ -3446,411 +3477,1003 @@ void IA64VLIWBundlerScheduler::scheduleCyclesOptimized(
   }
 }
 
-void IA64VLIWBundlerScheduler::fuseMidBundleStops(
-    SmallVectorImpl<ScheduledCycle> &Cycles, ArrayRef<PendingMeta> RegionMetas,
-    bool PreserveOrder, const IA64MCChecker &RegionStartChecker,
+void IA64VLIWBundlerScheduler::balanceCyclesBeforeDP(
+    const RegionDAG &DAG, SmallVectorImpl<ScheduledCycle> &Cycles,
+    ArrayRef<PendingMeta> RegionMetas, const MachinePredicateGraph &MPG,
+    const IA64MCChecker &RegionStartChecker, IA64MCChecker &RegionEndChecker,
     BatchAAResults *BatchAA) {
-  const unsigned NumCycles = static_cast<unsigned>(Cycles.size());
-  if (NumCycles < 2)
+  if (Cycles.size() < 2)
     return;
 
-  // Helper: replay all emitted ops belonging to cycle C into Checker.
-  auto replayCycleOps = [&](const ScheduledCycle &C,
-                            IA64MCChecker &Chk) -> bool {
-    SmallVector<std::string, 2> Diags;
-    for (unsigned B = 0; B < C.Plan.NumBundles; ++B) {
-      const IA64::TemplateInfo &TI = IA64::getTemplateInfo(C.Plan.Templates[B]);
-      unsigned SlotBegin = 0;
-      if (B == 0 && C.StartsWithFusedBundle && TI.MidStopSlot >= 0)
-        SlotBegin = static_cast<unsigned>(TI.MidStopSlot + 1);
-      for (unsigned S = SlotBegin; S < C.Plan.NumSlots[B]; ++S) {
-        int8_t Idx = C.Plan.SlotOpIdx[B][S];
-        if (Idx < 0)
-          continue;
-        const MCInst &MC = C.Ops[Idx]->TempMC;
-        if (Chk.hasInstructionsInGroup()) {
-          if (Chk.requiresStopAfterPrev())
+  auto hasMetaBarrierBetween = [&](const ScheduledCycle &C0,
+                                   const ScheduledCycle &C1) -> bool {
+    if (RegionMetas.empty())
+      return false;
+    unsigned MinAll = std::numeric_limits<unsigned>::max();
+    unsigned MaxAll = 0;
+    for (const DAGNode *N : C0.Ops) {
+      MinAll = std::min(MinAll, N->Index);
+      MaxAll = std::max(MaxAll, N->Index);
+    }
+    for (const DAGNode *N : C1.Ops) {
+      MinAll = std::min(MinAll, N->Index);
+      MaxAll = std::max(MaxAll, N->Index);
+    }
+    for (const PendingMeta &PM : RegionMetas) {
+      if (!PM.MI->isImplicitDef() && !PM.MI->isCFIInstruction())
+        continue;
+      if (PM.OrigRegionPos > MinAll && PM.OrigRegionPos <= MaxAll)
+        return true;
+    }
+    return false;
+  };
+
+  auto cycleHasChkS = [](const ScheduledCycle &C) -> bool {
+    for (const DAGNode *N : C.Ops)
+      if (N->IsChkS)
+        return true;
+    return false;
+  };
+
+  auto cycleClosesEarly = [](const ScheduledCycle &C) -> bool {
+    for (const DAGNode *N : C.Ops)
+      if (N->IsRealBranch || N->MustCloseCycle || N->StopAfter)
+        return true;
+    return false;
+  };
+
+  auto isMovableOp = [](const DAGNode *N) -> bool {
+    return !N->MustBeFirst && !N->MustBeLast && !N->MustCloseCycle &&
+           !N->StopAfter && !N->StopBefore && !N->IsRealBranch &&
+           !N->IsMemFence && !N->IsChkS && !N->IsFrameDestroy &&
+           !N->HasRegMask && !N->TouchesAllPRs;
+  };
+
+  auto tryBuildCycle = [&](ArrayRef<const DAGNode *> Ops,
+                           const IA64MCChecker &StartChk, CyclePlan &OutPlan,
+                           IA64MCChecker &OutChk) -> bool {
+    if (Ops.empty() || Ops.size() > MaxCycleOps)
+      return false;
+    // Validate multi-way branch packability if >= 2 branches coexist.
+    SmallVector<const DAGNode *, 3> Brs;
+    for (const DAGNode *N : Ops) {
+      if (N->IsRealBranch) {
+        for (const DAGNode *PrevBr : Brs)
+          if (!areBranchesPackableTogether(*PrevBr, *N, MPG, StartChk))
             return false;
-          Diags.clear();
-          if (Chk.checkInstruction(MC, TII, Diags))
-            return false;
-        }
-        Chk.recordInstruction(MC, TII);
+        Brs.push_back(N);
+      }
+    }
+    std::array<uint8_t, MaxCycleOps> PredMask;
+    computeIntraCyclePredMask(Ops, StartChk, BatchAA,
+                              /*PreserveExactOrder=*/false, PredMask);
+    if (!tryAssignTwoBundleTemplates(Ops, PredMask, Limits, OutPlan,
+                                     /*AllowTwoBundles=*/true,
+                                     /*AllowMultiBranch=*/true))
+      return false;
+    if (!verifyPlanInEmittedSlotOrder(StartChk, Ops, OutPlan, TII, &OutChk))
+      return false;
+    OutChk.resetGroup();
+    return true;
+  };
+
+  auto verifySuffix = [&](unsigned StartIdx, IA64MCChecker Chk) -> bool {
+    for (unsigned I = StartIdx; I < Cycles.size(); ++I) {
+      if (!verifyPlanInEmittedSlotOrder(Chk, Cycles[I].Ops, Cycles[I].Plan,
+                                        TII, &Chk))
+        return false;
+      Chk.resetGroup();
+      if (cycleHasChkS(Cycles[I]))
+        Chk.clearPredRelations();
+    }
+    return true;
+  };
+
+  // Precompute reverse DAG edges (Preds[To] = {(From, Latency)}) so canPullUpOp
+  // verifies predecessor latencies across ALL earlier cycles 0..K in O(deg).
+  SmallVector<SmallVector<std::pair<unsigned, uint16_t>, 4>, 32> NodePreds(
+      DAG.Nodes.size());
+  for (unsigned U = 0, E = static_cast<unsigned>(DAG.Nodes.size()); U < E; ++U) {
+    for (const DAGNode::Edge &Edge : DAG.Nodes[U].Succs)
+      NodePreds[Edge.Succ].push_back({U, Edge.Latency});
+  }
+
+  SmallVector<unsigned, 32> NodeToCycle(DAG.Nodes.size(), 0);
+  auto rebuildNodeToCycle = [&]() {
+    for (unsigned C = 0; C < Cycles.size(); ++C)
+      for (const DAGNode *N : Cycles[C].Ops)
+        NodeToCycle[N->Index] = C;
+  };
+
+  auto canDeferOp = [&](unsigned K, unsigned OpPos) -> bool {
+    const DAGNode *X = Cycles[K].Ops[OpPos];
+    if (!isMovableOp(X))
+      return false;
+    const unsigned NextIssue = Cycles[K + 1].IssueTime;
+    for (const DAGNode::Edge &E : X->Succs) {
+      unsigned SuccCyc = NodeToCycle[E.Succ];
+      if (SuccCyc == K)
+        return false;
+      if (SuccCyc == K + 1) {
+        if (E.Latency > 0)
+          return false;
+      } else if (SuccCyc > K + 1 && E.Latency > 0) {
+        if (Cycles[SuccCyc].IssueTime < NextIssue + E.Latency)
+          return false;
       }
     }
     return true;
   };
 
-  // Helper: check whether any IMPLICIT_DEF or CFI_INSTRUCTION meta sits
-  // anywhere in the original index range spanning C0 and C1 (never fuse across
-  // them, even if intra-region reordering inverted MaxPos0 vs MinPos1).
+  auto canPullUpOp = [&](unsigned K, unsigned OpPos) -> bool {
+    if (cycleClosesEarly(Cycles[K]))
+      return false;
+    const DAGNode *Y = Cycles[K + 1].Ops[OpPos];
+    if (!isMovableOp(Y))
+      return false;
+    const unsigned TargetIssue = Cycles[K].IssueTime;
+    for (auto [PredIdx, Lat] : NodePreds[Y->Index]) {
+      unsigned PredCyc = NodeToCycle[PredIdx];
+      if (PredCyc == K + 1)
+        return false; // Cannot jump above an intra-cycle predecessor in K+1.
+      if (PredCyc == K) {
+        if (Lat > 0)
+          return false;
+      } else if (PredCyc < K && Lat > 0) {
+        if (Cycles[PredCyc].IssueTime + Lat > TargetIssue)
+          return false; // Would stall Cycle K waiting on an earlier producer.
+      }
+    }
+    return true;
+  };
+
+  // Run up to 2 sweeps so cascading 1-op eliminations converge cleanly in O(M).
+  for (unsigned Pass = 0; Pass < 2; ++Pass) {
+    bool PassChanged = false;
+    rebuildNodeToCycle();
+    IA64MCChecker RunningChk = RegionStartChecker;
+
+    for (unsigned K = 0; K + 1 < Cycles.size();) {
+      ScheduledCycle &C0 = Cycles[K];
+      ScheduledCycle &C1 = Cycles[K + 1];
+
+      auto advanceRunningChk = [&]() {
+        verifyPlanInEmittedSlotOrder(RunningChk, Cycles[K].Ops, Cycles[K].Plan,
+                                     TII, &RunningChk);
+        RunningChk.resetGroup();
+        if (cycleHasChkS(Cycles[K]))
+          RunningChk.clearPredRelations();
+        ++K;
+      };
+
+      if (C0.IsCarryOverBody || C1.IsCarryOverBody ||
+          C0.StartsWithFusedBundle || C1.StartsWithFusedBundle ||
+          cycleHasChkS(C0) || cycleHasChkS(C1) ||
+          hasMetaBarrierBetween(C0, C1)) {
+        advanceRunningChk();
+        continue;
+      }
+
+      const unsigned K0 = static_cast<unsigned>(C0.Ops.size());
+      const unsigned K1 = static_cast<unsigned>(C1.Ops.size());
+      bool DidMove = false;
+
+      // 1. Eliminate a 1-op C0 completely by deferring its sole op into C1
+      //    without increasing C1's bundle count (saves 1 bundle + 1 cycle).
+      if (!DidMove && K0 == 1 && K1 < MaxCycleOps && canDeferOp(K, 0)) {
+        const DAGNode *X = C0.Ops[0];
+        SmallVector<const DAGNode *, MaxCycleOps> NewOps1;
+        NewOps1.push_back(X);
+        NewOps1.append(C1.Ops.begin(), C1.Ops.end());
+        CyclePlan NewPlan1;
+        IA64MCChecker AfterC1Chk;
+        if (tryBuildCycle(NewOps1, RunningChk, NewPlan1, AfterC1Chk) &&
+            NewPlan1.NumBundles <= C1.Plan.NumBundles &&
+            (!X->WritesAnyPR || verifySuffix(K + 2, AfterC1Chk))) {
+          C1.Ops = std::move(NewOps1);
+          C1.Plan = NewPlan1;
+          Cycles.erase(Cycles.begin() + K);
+          rebuildNodeToCycle();
+          ++NumCycleBalanceMoves;
+          PassChanged = true;
+          DidMove = true;
+          continue; // Re-inspect new Cycles[K] at same RunningChk!
+        }
+      }
+
+      // 2. Eliminate a 1-op C1 completely by pulling its sole op up into C0
+      //    without increasing C0's bundle count (saves 1 bundle + 1 cycle).
+      if (!DidMove && K1 == 1 && K0 < MaxCycleOps && canPullUpOp(K, 0)) {
+        const DAGNode *Y = C1.Ops[0];
+        SmallVector<const DAGNode *, MaxCycleOps> NewOps0(C0.Ops.begin(),
+                                                          C0.Ops.end());
+        NewOps0.push_back(Y);
+        CyclePlan NewPlan0;
+        IA64MCChecker AfterC0Chk;
+        if (tryBuildCycle(NewOps0, RunningChk, NewPlan0, AfterC0Chk) &&
+            NewPlan0.NumBundles <= C0.Plan.NumBundles &&
+            (!Y->WritesAnyPR || verifySuffix(K + 2, AfterC0Chk))) {
+          C0.Ops = std::move(NewOps0);
+          C0.Plan = NewPlan0;
+          Cycles.erase(Cycles.begin() + K + 1);
+          rebuildNodeToCycle();
+          ++NumCycleBalanceMoves;
+          PassChanged = true;
+          DidMove = true;
+          continue; // Re-inspect expanded Cycles[K] with new Cycles[K+1]!
+        }
+      }
+
+      // 3. Shrink a 2-bundle C0 (2..4 ops) down to 1 bundle by deferring 1 op
+      //    into C1 without growing C1's bundle count (saves 1 full bundle).
+      if (!DidMove && C0.Plan.NumBundles == 2 && K0 >= 2 && K0 <= 4 &&
+          K1 < MaxCycleOps) {
+        for (unsigned I = 0; I < K0; ++I) {
+          if (!canDeferOp(K, I))
+            continue;
+          const DAGNode *X = C0.Ops[I];
+          SmallVector<const DAGNode *, MaxCycleOps> NewOps0;
+          for (unsigned J = 0; J < K0; ++J)
+            if (J != I)
+              NewOps0.push_back(C0.Ops[J]);
+          SmallVector<const DAGNode *, MaxCycleOps> NewOps1;
+          NewOps1.push_back(X);
+          NewOps1.append(C1.Ops.begin(), C1.Ops.end());
+          CyclePlan NewPlan0, NewPlan1;
+          IA64MCChecker AfterC0Chk, AfterC1Chk;
+          if (tryBuildCycle(NewOps0, RunningChk, NewPlan0, AfterC0Chk) &&
+              NewPlan0.NumBundles == 1 &&
+              tryBuildCycle(NewOps1, AfterC0Chk, NewPlan1, AfterC1Chk) &&
+              NewPlan1.NumBundles <= C1.Plan.NumBundles &&
+              (!X->WritesAnyPR || verifySuffix(K + 2, AfterC1Chk))) {
+            C0.Ops = std::move(NewOps0);
+            C0.Plan = NewPlan0;
+            C1.Ops = std::move(NewOps1);
+            C1.Plan = NewPlan1;
+            NodeToCycle[X->Index] = K + 1;
+            ++NumCycleBalanceMoves;
+            PassChanged = true;
+            DidMove = true;
+            break;
+          }
+        }
+      }
+
+      // 4. Shrink a 2-bundle C1 (2..4 ops) down to 1 bundle by pulling 1 op up
+      //    into C0 without growing C0's bundle count (saves 1 full bundle).
+      if (!DidMove && C1.Plan.NumBundles == 2 && K1 >= 2 && K1 <= 4 &&
+          K0 < MaxCycleOps) {
+        for (unsigned I = 0; I < K1; ++I) {
+          if (!canPullUpOp(K, I))
+            continue;
+          const DAGNode *Y = C1.Ops[I];
+          SmallVector<const DAGNode *, MaxCycleOps> NewOps0(C0.Ops.begin(),
+                                                            C0.Ops.end());
+          NewOps0.push_back(Y);
+          SmallVector<const DAGNode *, MaxCycleOps> NewOps1;
+          for (unsigned J = 0; J < K1; ++J)
+            if (J != I)
+              NewOps1.push_back(C1.Ops[J]);
+          CyclePlan NewPlan0, NewPlan1;
+          IA64MCChecker AfterC0Chk, AfterC1Chk;
+          if (tryBuildCycle(NewOps0, RunningChk, NewPlan0, AfterC0Chk) &&
+              NewPlan0.NumBundles <= C0.Plan.NumBundles &&
+              tryBuildCycle(NewOps1, AfterC0Chk, NewPlan1, AfterC1Chk) &&
+              NewPlan1.NumBundles == 1 &&
+              (!Y->WritesAnyPR || verifySuffix(K + 2, AfterC1Chk))) {
+            C0.Ops = std::move(NewOps0);
+            C0.Plan = NewPlan0;
+            C1.Ops = std::move(NewOps1);
+            C1.Plan = NewPlan1;
+            NodeToCycle[Y->Index] = K;
+            ++NumCycleBalanceMoves;
+            PassChanged = true;
+            DidMove = true;
+            break;
+          }
+        }
+      }
+
+      // 5. Unlock 0-NOP `.m;mi` fusion on (2-op C0) + (1-op M-only C1):
+      //    deferring 1 I/A op from C0 into C1 turns `[M/A, I/A] + [M]` (2 bdl,
+      //    unbridgeable via `.mi;i`) into `[M/A] + [M, I/A]` -> 1 `.m;mi` bdl!
+      if (!DidMove && C0.Plan.NumBundles == 1 && C1.Plan.NumBundles == 1 &&
+          K0 == 2 && K1 == 1 && C1.Ops[0]->Unit == IA64::UnitM &&
+          !C1.Ops[0]->MustBeFirst && !C1.Ops[0]->MustCloseCycle &&
+          !C1.Ops[0]->MustBeSlot2 && !C1.Ops[0]->IsRealBranch) {
+        for (unsigned I = 0; I < 2; ++I) {
+          const DAGNode *X = C0.Ops[I];
+          const DAGNode *Keep = C0.Ops[1 - I];
+          if (!IA64::unitFitsSlot(X->Unit, IA64::UnitI) ||
+              !IA64::unitFitsSlot(Keep->Unit, IA64::UnitM) ||
+              Keep->IsRealBranch || Keep->MustCloseCycle ||
+              Keep->MustBeSlot2 || Keep->Unit == IA64::UnitX)
+            continue;
+          if (!canDeferOp(K, I))
+            continue;
+          // Ensure X has no 0-cycle ordering edge or PR-ordering constraint
+          // forcing X before UnitM C1.Ops[0] (which prevents [M, I/A] `.m;mi`).
+          if ((X->WritesAnyPR && C1.Ops[0]->QPIdx != 0) ||
+              (C1.Ops[0]->WritesAnyPR && X->QPIdx != 0))
+            continue;
+          bool HasZeroEdgeToC1 = false;
+          for (const DAGNode::Edge &E : X->Succs) {
+            if (E.Succ == C1.Ops[0]->Index) {
+              HasZeroEdgeToC1 = true;
+              break;
+            }
+          }
+          if (HasZeroEdgeToC1)
+            continue;
+          SmallVector<const DAGNode *, MaxCycleOps> NewOps0 = {Keep};
+          SmallVector<const DAGNode *, MaxCycleOps> NewOps1 = {X, C1.Ops[0]};
+          CyclePlan NewPlan0, NewPlan1;
+          IA64MCChecker AfterC0Chk, AfterC1Chk;
+          if (tryBuildCycle(NewOps0, RunningChk, NewPlan0, AfterC0Chk) &&
+              NewPlan0.NumBundles == 1 &&
+              tryBuildCycle(NewOps1, AfterC0Chk, NewPlan1, AfterC1Chk) &&
+              NewPlan1.NumBundles == 1 && NewPlan1.SlotOpIdx[0][0] == 1 &&
+              (!X->WritesAnyPR || verifySuffix(K + 2, AfterC1Chk))) {
+            C0.Ops = std::move(NewOps0);
+            C0.Plan = NewPlan0;
+            C1.Ops = std::move(NewOps1);
+            C1.Plan = NewPlan1;
+            NodeToCycle[X->Index] = K + 1;
+            ++NumCycleBalanceMoves;
+            PassChanged = true;
+            DidMove = true;
+            break;
+          }
+        }
+      }
+
+      advanceRunningChk();
+    }
+
+    if (!PassChanged)
+      break;
+  }
+
+  // Keep RegionEndChecker exact in case balancing collapsed Cycles down to 1.
+  IA64MCChecker FinalChk = RegionStartChecker;
+  for (const ScheduledCycle &C : Cycles) {
+    verifyPlanInEmittedSlotOrder(FinalChk, C.Ops, C.Plan, TII, &FinalChk);
+    FinalChk.resetGroup();
+    if (cycleHasChkS(C))
+      FinalChk.clearPredRelations();
+  }
+  RegionEndChecker = std::move(FinalChk);
+}
+
+void IA64VLIWBundlerScheduler::fuseMidBundleStops(
+    SmallVectorImpl<ScheduledCycle> &Cycles, ArrayRef<PendingMeta> RegionMetas,
+    bool PreserveOrder, const IA64MCChecker &RegionStartChecker,
+    IA64MCChecker &RegionEndChecker, BatchAAResults *BatchAA) {
+  const unsigned NumCycles = static_cast<unsigned>(Cycles.size());
+  if (NumCycles < 2)
+    return;
+
+  enum class BridgeMode : uint8_t {
+    Clean = 0,  // Ended cleanly on a 16-byte bundle boundary (`;;`)
+    TailM = 1,  // 1 M/A op carried into Slot 0 of `.m;mi` (0x0A/0x0B)
+    TailMI = 2, // 2 [M/A, I/A] or 1 [nop.m, I] op carried into `.mi;i` (0x02/0x03)
+    NumModes = 3
+  };
+  constexpr unsigned NumModes = static_cast<unsigned>(BridgeMode::NumModes);
+
+  struct FusionCost {
+    unsigned Bundles = 0;
+    unsigned Nops = 0;
+    unsigned PartialBundles = 0;
+    unsigned MidStops = 0;
+
+    bool operator<(const FusionCost &RHS) const {
+      if (Bundles != RHS.Bundles)
+        return Bundles < RHS.Bundles;
+      if (Nops != RHS.Nops)
+        return Nops < RHS.Nops;
+      if (PartialBundles != RHS.PartialBundles)
+        return PartialBundles < RHS.PartialBundles;
+      return MidStops < RHS.MidStops;
+    }
+
+    FusionCost operator+(const FusionCost &RHS) const {
+      return {Bundles + RHS.Bundles, Nops + RHS.Nops,
+              PartialBundles + RHS.PartialBundles, MidStops + RHS.MidStops};
+    }
+  };
+
+  struct CarriedTail {
+    uint8_t BaseMidT = 0;
+    const DAGNode *PreSlots[2] = {nullptr, nullptr};
+  };
+
+  struct StepPlan {
+    CyclePlan Plan;
+    bool StartsWithFusedBundle = false;
+    const DAGNode *FusedPreSlots[2] = {nullptr, nullptr};
+    CarriedTail OutTail;
+  };
+
+  struct DPState {
+    bool Reachable = false;
+    FusionCost Cost;
+    uint8_t PrevMode = 0;
+    StepPlan Step;
+  };
+
+  auto addBundleCost = [](FusionCost &C, unsigned RealOps, unsigned MaxSlots,
+                          bool IsMidStop) {
+    C.Bundles += 1;
+    unsigned Nops = (MaxSlots > RealOps) ? (MaxSlots - RealOps) : 0U;
+    C.Nops += Nops;
+    if (Nops > 0)
+      C.PartialBundles += 1;
+    if (IsMidStop)
+      C.MidStops += 1;
+  };
+
+  auto computePlanCost = [&](const CyclePlan &Plan,
+                             bool StartsWithFused,
+                             const DAGNode *const FusedPre[2]) -> FusionCost {
+    FusionCost C;
+    for (unsigned B = 0; B < Plan.NumBundles; ++B) {
+      const IA64::TemplateInfo &TI = IA64::getTemplateInfo(Plan.Templates[B]);
+      unsigned RealOps = 0;
+      for (unsigned S = 0; S < Plan.NumSlots[B]; ++S) {
+        if (B == 0 && StartsWithFused && TI.MidStopSlot >= 0 &&
+            static_cast<int>(S) <= TI.MidStopSlot) {
+          if (FusedPre[S] != nullptr)
+            ++RealOps;
+        } else if (Plan.SlotOpIdx[B][S] >= 0) {
+          ++RealOps;
+        }
+      }
+      addBundleCost(C, RealOps, Plan.NumSlots[B], TI.MidStopSlot >= 0);
+    }
+    return C;
+  };
+
   auto hasMetaBarrierBetween = [&](const ScheduledCycle &C0,
                                    const ScheduledCycle &C1) -> bool {
     if (RegionMetas.empty())
       return false;
-    unsigned MinPos0 = std::numeric_limits<unsigned>::max();
-    unsigned MaxPos1 = 0;
-    for (const DAGNode *N : C0.Ops)
-      MinPos0 = std::min(MinPos0, N->Index);
-    for (const DAGNode *N : C1.Ops)
-      MaxPos1 = std::max(MaxPos1, N->Index);
+    unsigned MinAll = std::numeric_limits<unsigned>::max();
+    unsigned MaxAll = 0;
+    for (const DAGNode *N : C0.Ops) {
+      MinAll = std::min(MinAll, N->Index);
+      MaxAll = std::max(MaxAll, N->Index);
+    }
+    for (const DAGNode *N : C1.Ops) {
+      MinAll = std::min(MinAll, N->Index);
+      MaxAll = std::max(MaxAll, N->Index);
+    }
     for (const PendingMeta &PM : RegionMetas) {
       if (!PM.MI->isImplicitDef() && !PM.MI->isCFIInstruction())
         continue;
-      if (PM.OrigRegionPos > MinPos0 && PM.OrigRegionPos <= MaxPos1)
+      if (PM.OrigRegionPos > MinAll && PM.OrigRegionPos <= MaxAll)
         return true;
     }
     return false;
   };
 
-  // Helper: inspect the trailing bundle of C0 and extract 1 M/A op (.m;mi) or
-  // 2 M/A + I/A ops (.mi;i, honoring Poulson AvoidEvenMII) eligible for fusion.
-  auto extractFusableTail =
-      [&](const ScheduledCycle &C0, uint8_t &OutBaseMidT,
-          SmallVectorImpl<const DAGNode *> &OutPreOps) -> bool {
-    OutPreOps.clear();
-    if (C0.Plan.NumBundles == 0 || C0.IsCarryOverBody)
-      return false;
-    const unsigned TailB = C0.Plan.NumBundles - 1;
-    // Never add a second mid-stop to a bundle that already starts with one.
-    if (TailB == 0 && C0.StartsWithFusedBundle)
-      return false;
-    const uint8_t Tmpl = C0.Plan.Templates[TailB];
-    if ((Tmpl & 1U) == 0)
-      return false;
-    const IA64::TemplateInfo &TI = IA64::getTemplateInfo(Tmpl);
-    if (TI.SlotUnits[1] == IA64::UnitL || TI.MidStopSlot >= 0)
-      return false;
-
-    for (unsigned S = 0; S < C0.Plan.NumSlots[TailB]; ++S) {
-      int8_t Idx = C0.Plan.SlotOpIdx[TailB][S];
-      if (Idx < 0)
-        continue;
-      const DAGNode *N = C0.Ops[Idx];
-      if (N->IsRealBranch || N->MustCloseCycle || N->MustBeSlot2 ||
-          N->Unit == IA64::UnitX)
-        return false;
-      OutPreOps.push_back(N);
-    }
-    for (const DAGNode *N : C0.Ops) {
+  auto cycleHasChkS = [](const ScheduledCycle &C) -> bool {
+    for (const DAGNode *N : C.Ops)
       if (N->IsChkS)
-        return false;
-    }
-
-    if (OutPreOps.size() == 1 &&
-        IA64::unitFitsSlot(OutPreOps[0]->Unit, IA64::UnitM)) {
-      OutBaseMidT = 0x0A; // .m;mi
-      return true;
-    }
-    if (OutPreOps.size() == 2 && !Limits.AvoidEvenMII) {
-      if (IA64::unitFitsSlot(OutPreOps[0]->Unit, IA64::UnitM) &&
-          IA64::unitFitsSlot(OutPreOps[1]->Unit, IA64::UnitI)) {
-        OutBaseMidT = 0x02; // .mi;i
         return true;
-      }
-      // If tail is [UnitA, UnitM] (e.g. adds + ld/st in .mmi), swap to
-      // [UnitM, UnitA] when independent so it fuses cleanly via .mi;i.
-      if (!PreserveOrder && !OutPreOps[0]->MustBeFirst &&
-          !OutPreOps[1]->MustBeLast &&
-          IA64::unitFitsSlot(OutPreOps[1]->Unit, IA64::UnitM) &&
-          IA64::unitFitsSlot(OutPreOps[0]->Unit, IA64::UnitI)) {
-        std::array<uint8_t, MaxCycleOps> TailMask;
-        IA64MCChecker EmptyChk;
-        EmptyChk.setItanium1(STI.isItanium1());
-        computeIntraCyclePredMask(OutPreOps, EmptyChk, BatchAA,
-                                  /*PreserveExactOrder=*/false, TailMask);
-        if ((TailMask[1] & 1U) == 0) {
-          std::swap(OutPreOps[0], OutPreOps[1]);
-          OutBaseMidT = 0x02; // .mi;i
-          return true;
-        }
-      }
-    }
     return false;
   };
 
-  struct FusionCandidate {
-    ScheduledCycle NewC1;
-    bool SavesBundleImmediately = false;
-    IA64MCChecker PostC1Checker;
+  auto isTailEligible = [](const DAGNode *N) -> bool {
+    return !N->IsRealBranch && !N->MustCloseCycle && !N->MustBeSlot2 &&
+           N->Unit != IA64::UnitX;
   };
 
-  // Try fusing C0's tail (PreOps) with C1 via BaseMidT (0x0A .m;mi or 0x02
-  // .mi;i), verifying intra-cycle order, 2-bundle dispersal, and IA64MCChecker.
-  auto tryBuildFusion = [&](const ScheduledCycle &C0, const ScheduledCycle &C1,
-                            uint8_t BaseMidT,
-                            ArrayRef<const DAGNode *> PreOps,
-                            const IA64MCChecker &StartC0Checker,
-                            FusionCandidate &Out) -> bool {
-    if (C1.Plan.NumBundles == 0 || C1.Ops.empty() || C1.StartsWithFusedBundle)
-      return false;
-    for (const DAGNode *N : C1.Ops) {
-      if (N->IsChkS)
-        return false;
-    }
-    if (hasMetaBarrierBetween(C0, C1))
-      return false;
+  auto isPeelableOp = [](const DAGNode *N) -> bool {
+    // STRICT SAFETY: Never fuse PlaceFirst (alloc/flushrs/loadrs),
+    // PlaceLast/StopAfter/memfence, PlaceSlot2, branches, or X-unit into
+    // post-stop slots 1..2 of a mid-stop bundle.
+    return !N->MustBeFirst && !N->MustCloseCycle && !N->MustBeSlot2 &&
+           !N->IsRealBranch && N->Unit != IA64::UnitX;
+  };
 
-    // Replay C0 (Bundle 0 if 2-bundle + PreOps in exact fused slot order) and
-    // transition across the mid-bundle stop bit (`resetGroup`).
-    IA64MCChecker AfterC0Checker = StartC0Checker;
+  auto replayNode = [&](const DAGNode *N, IA64MCChecker &Chk) -> bool {
     SmallVector<std::string, 2> Diags;
-    if (C0.Plan.NumBundles == 2) {
-      const IA64::TemplateInfo &TI0 =
-          IA64::getTemplateInfo(C0.Plan.Templates[0]);
-      unsigned SlotBegin0 =
-          (C0.StartsWithFusedBundle && TI0.MidStopSlot >= 0)
-              ? static_cast<unsigned>(TI0.MidStopSlot + 1)
-              : 0U;
-      for (unsigned S = SlotBegin0; S < C0.Plan.NumSlots[0]; ++S) {
-        int8_t Idx = C0.Plan.SlotOpIdx[0][S];
-        if (Idx < 0)
-          continue;
-        if (AfterC0Checker.hasInstructionsInGroup()) {
-          if (AfterC0Checker.requiresStopAfterPrev())
-            return false;
-          Diags.clear();
-          if (AfterC0Checker.checkInstruction(C0.Ops[Idx]->TempMC, TII, Diags))
-            return false;
+    if (Chk.hasInstructionsInGroup()) {
+      if (Chk.requiresStopAfterPrev())
+        return false;
+      Diags.clear();
+      if (Chk.checkInstruction(N->TempMC, TII, Diags))
+        return false;
+    }
+    Chk.recordInstruction(N->TempMC, TII);
+    return true;
+  };
+
+  auto replayBundleSlots = [&](const CyclePlan &Plan, unsigned B,
+                               unsigned SlotBegin, ArrayRef<const DAGNode *> Ops,
+                               IA64MCChecker &Chk) -> bool {
+    for (unsigned S = SlotBegin; S < Plan.NumSlots[B]; ++S) {
+      int8_t Idx = Plan.SlotOpIdx[B][S];
+      if (Idx >= 0 && !replayNode(Ops[Idx], Chk))
+        return false;
+    }
+    return true;
+  };
+
+  auto isSuffixMask = [](uint8_t TailMask, unsigned CK,
+                         const std::array<uint8_t, MaxCycleOps> &PredMask) {
+    for (unsigned I = 0; I < CK; ++I) {
+      if ((TailMask & (1U << I)) == 0 && (PredMask[I] & TailMask) != 0)
+        return false;
+    }
+    return true;
+  };
+
+  std::vector<std::array<DPState, NumModes>> DP(NumCycles + 1);
+  DP[0][static_cast<unsigned>(BridgeMode::Clean)].Reachable = true;
+
+  // Keep only 6 rolling IA64MCChecker instances total (O(1) space).
+  std::array<IA64MCChecker, NumModes> CurCheckers;
+  std::array<IA64MCChecker, NumModes> NextCheckers;
+  CurCheckers[static_cast<unsigned>(BridgeMode::Clean)] = RegionStartChecker;
+
+  for (unsigned K = 0; K < NumCycles; ++K) {
+    const ScheduledCycle &CK = Cycles[K];
+    const unsigned NumOps = static_cast<unsigned>(CK.Ops.size());
+    const bool HasChkS = cycleHasChkS(CK);
+
+    bool CanBridgeOut = (K + 1 < NumCycles) && !CK.IsCarryOverBody &&
+                        !HasChkS && !cycleHasChkS(Cycles[K + 1]) &&
+                        !hasMetaBarrierBetween(CK, Cycles[K + 1]);
+    if (CanBridgeOut) {
+      for (const DAGNode *N : CK.Ops) {
+        if (N->IsRealBranch || N->MustCloseCycle || N->StopAfter) {
+          CanBridgeOut = false;
+          break;
         }
-        AfterC0Checker.recordInstruction(C0.Ops[Idx]->TempMC, TII);
       }
     }
-    for (const DAGNode *PreN : PreOps) {
-      if (AfterC0Checker.hasInstructionsInGroup()) {
-        if (AfterC0Checker.requiresStopAfterPrev())
-          return false;
-        Diags.clear();
-        if (AfterC0Checker.checkInstruction(PreN->TempMC, TII, Diags))
-          return false;
+
+    auto relax = [&](BridgeMode OutMode, const FusionCost &CandCost,
+                     unsigned InM, const StepPlan &Step,
+                     const IA64MCChecker &PostChk) {
+      unsigned OutM = static_cast<unsigned>(OutMode);
+      DPState &Dst = DP[K + 1][OutM];
+      if (!Dst.Reachable || CandCost < Dst.Cost) {
+        Dst.Reachable = true;
+        Dst.Cost = CandCost;
+        Dst.PrevMode = static_cast<uint8_t>(InM);
+        Dst.Step = Step;
+        NextCheckers[OutM] = PostChk;
       }
-      AfterC0Checker.recordInstruction(PreN->TempMC, TII);
-    }
-    AfterC0Checker.resetGroup();
-
-    const unsigned K1 = static_cast<unsigned>(C1.Ops.size());
-    std::array<uint8_t, MaxCycleOps> PredMask1;
-    computeIntraCyclePredMask(C1.Ops, AfterC0Checker, BatchAA, PreserveOrder,
-                              PredMask1);
-
-    auto isPeelableOp = [&](const DAGNode *N) -> bool {
-      // STRICT SAFETY: Never fuse PlaceFirst (alloc/flushrs/loadrs),
-      // PlaceLast/StopAfter/memfence, PlaceSlot2, branches, or X-unit into
-      // post-stop slots 1..2 of a mid-stop bundle.
-      return !N->MustBeFirst && !N->MustCloseCycle && !N->MustBeSlot2 &&
-             !N->IsRealBranch && N->Unit != IA64::UnitX;
     };
 
-    // Enumerate legal peeled op choices for the post-stop slot(s) of BaseMidT.
-    struct PeelOption {
-      int8_t Slot1Idx = -1; // For .m;mi (Slot 1 = M)
-      int8_t Slot2Idx = -1; // For .m;mi (Slot 2 = I) or .mi;i (Slot 2 = I)
-      uint8_t PeeledMask = 0;
-    };
-    SmallVector<PeelOption, 16> PeelOptions;
+    for (unsigned InM = 0; InM < NumModes; ++InM) {
+      const DPState &Src = DP[K][InM];
+      if (!Src.Reachable)
+        continue;
 
-    if (BaseMidT == 0x0A) {
-      // Prefer peeling 2 ops (Slot 1 = M/A, Slot 2 = I/A) before 1 op.
-      for (unsigned I = 0; I < K1; ++I) {
-        if (PredMask1[I] != 0 || !isPeelableOp(C1.Ops[I]) ||
-            !IA64::unitFitsSlot(C1.Ops[I]->Unit, IA64::UnitM))
-          continue;
-        uint8_t MaskI = static_cast<uint8_t>(1U << I);
-        for (unsigned J = 0; J < K1; ++J) {
-          if (J == I)
+      const IA64MCChecker &BaseChk = CurCheckers[InM];
+
+      if (InM == static_cast<unsigned>(BridgeMode::Clean)) {
+        // Transition 1: Clean -> Clean (keep existing optimal CyclePlan).
+        {
+          IA64MCChecker PostChk = BaseChk;
+          bool OK = true;
+          for (unsigned B = 0; B < CK.Plan.NumBundles && OK; ++B)
+            OK = replayBundleSlots(CK.Plan, B, 0, CK.Ops, PostChk);
+          if (OK) {
+            PostChk.resetGroup();
+            if (HasChkS)
+              PostChk.clearPredRelations();
+            StepPlan SP;
+            SP.Plan = CK.Plan;
+            const DAGNode *NoPre[2] = {nullptr, nullptr};
+            FusionCost Delta = computePlanCost(SP.Plan, false, NoPre);
+            relax(BridgeMode::Clean, Src.Cost + Delta, InM, SP, PostChk);
+          }
+        }
+
+        // Transition 2: Clean -> TailM / TailMI (carry 1 or 2 suffix ops out).
+        if (CanBridgeOut && NumOps >= 1 && NumOps <= 5) {
+          std::array<uint8_t, MaxCycleOps> PredMaskK;
+          computeIntraCyclePredMask(CK.Ops, BaseChk, BatchAA, PreserveOrder,
+                                    PredMaskK);
+
+          auto tryEmitCleanToTail = [&](BridgeMode OutMode, uint8_t BaseMidT,
+                                        uint8_t TailMask, int8_t PreIdx0,
+                                        int8_t PreIdx1) {
+            if (!isSuffixMask(TailMask, NumOps, PredMaskK))
+              return;
+            SmallVector<const DAGNode *, MaxCycleOps> PrefixOps;
+            SmallVector<unsigned, MaxCycleOps> PrefixOrig;
+            for (unsigned I = 0; I < NumOps; ++I) {
+              if ((TailMask & (1U << I)) == 0) {
+                PrefixOps.push_back(CK.Ops[I]);
+                PrefixOrig.push_back(I);
+              }
+            }
+            if (PrefixOps.size() > 3)
+              return;
+            // PreIdx1 always lands in Slot 1 of `.mi;i`, so MustBeFirst is
+            // never legal there; PreIdx0 lands in Slot 0 only when PrefixOps
+            // is empty.
+            if (PreIdx1 >= 0 && CK.Ops[PreIdx1]->MustBeFirst)
+              return;
+            if (!PrefixOps.empty() && PreIdx0 >= 0 &&
+                CK.Ops[PreIdx0]->MustBeFirst)
+              return;
+
+            StepPlan SP;
+            SP.OutTail.BaseMidT = BaseMidT;
+            SP.OutTail.PreSlots[0] = (PreIdx0 >= 0) ? CK.Ops[PreIdx0] : nullptr;
+            SP.OutTail.PreSlots[1] = (PreIdx1 >= 0) ? CK.Ops[PreIdx1] : nullptr;
+
+            IA64MCChecker PostChk = BaseChk;
+            FusionCost Delta;
+
+            if (PrefixOps.empty()) {
+              SP.Plan.NumBundles = 0;
+              // Single-bundle dispersal check for pre-stop tail alone.
+              CyclePlan DispPlan;
+              DispPlan.NumBundles = 1;
+              DispPlan.Templates[0] = BaseMidT;
+              DispPlan.NumSlots[0] = 3;
+              DispPlan.SlotOpIdx[0][0] = PreIdx0;
+              DispPlan.SlotOpIdx[0][1] = PreIdx1;
+              DispPlan.SlotOpIdx[0][2] = -1;
+              if (!fitsCycleDispersal(CK.Ops, DispPlan, Limits))
+                return;
+            } else {
+              std::array<uint8_t, MaxCycleOps> PrefMask;
+              PrefMask.fill(0);
+              for (unsigned PI = 0; PI < PrefixOps.size(); ++PI)
+                for (unsigned PJ = 0; PJ < PrefixOps.size(); ++PJ)
+                  if (PJ != PI &&
+                      (PredMaskK[PrefixOrig[PI]] & (1U << PrefixOrig[PJ])))
+                    PrefMask[PI] |= static_cast<uint8_t>(1U << PJ);
+
+              CyclePlan PrefPlan;
+              if (!tryAssignTwoBundleTemplates(PrefixOps, PrefMask, Limits,
+                                               PrefPlan,
+                                               /*AllowTwoBundles=*/false,
+                                               /*AllowMultiBranch=*/false))
+                return;
+              assert(PrefPlan.NumBundles == 1);
+
+              // Remap prefix slot indices into CK.Ops and clear EndStop.
+              SP.Plan.NumBundles = 1;
+              SP.Plan.Templates[0] =
+                  static_cast<uint8_t>(PrefPlan.Templates[0] & 0xFE);
+              SP.Plan.NumSlots[0] = PrefPlan.NumSlots[0];
+              for (unsigned S = 0; S < 3; ++S) {
+                int8_t PIdx = PrefPlan.SlotOpIdx[0][S];
+                SP.Plan.SlotOpIdx[0][S] =
+                    (PIdx >= 0) ? static_cast<int8_t>(PrefixOrig[PIdx]) : -1;
+              }
+
+              // Verify combined 2-bundle dispersal [Prefix, OutBridge(pre-stop)].
+              CyclePlan DispPlan = SP.Plan;
+              DispPlan.NumBundles = 2;
+              DispPlan.Templates[1] = BaseMidT;
+              DispPlan.NumSlots[1] = 3;
+              DispPlan.SlotOpIdx[1][0] = PreIdx0;
+              DispPlan.SlotOpIdx[1][1] = PreIdx1;
+              DispPlan.SlotOpIdx[1][2] = -1;
+              if (!fitsCycleDispersal(CK.Ops, DispPlan, Limits))
+                return;
+
+              if (!replayBundleSlots(SP.Plan, 0, 0, CK.Ops, PostChk))
+                return;
+              const DAGNode *NoPre[2] = {nullptr, nullptr};
+              Delta = computePlanCost(SP.Plan, false, NoPre);
+            }
+
+            if (PreIdx0 >= 0 && !replayNode(CK.Ops[PreIdx0], PostChk))
+              return;
+            if (PreIdx1 >= 0 && !replayNode(CK.Ops[PreIdx1], PostChk))
+              return;
+            PostChk.resetGroup();
+            relax(OutMode, Src.Cost + Delta, InM, SP, PostChk);
+          };
+
+          // 2a. OutMode = TailM (.m;mi, 1 M/A op in Slot 0).
+          if (NumOps <= 4) {
+            for (unsigned I = 0; I < NumOps; ++I) {
+              if (!isTailEligible(CK.Ops[I]) ||
+                  !IA64::unitFitsSlot(CK.Ops[I]->Unit, IA64::UnitM))
+                continue;
+              tryEmitCleanToTail(BridgeMode::TailM, 0x0A,
+                                 static_cast<uint8_t>(1U << I),
+                                 static_cast<int8_t>(I), -1);
+            }
+          }
+
+          // 2b. OutMode = TailMI (.mi;i, gated on !Limits.AvoidEvenMII).
+          if (!Limits.AvoidEvenMII) {
+            // 2-op tail [M/A, I/A] in Slots 0..1.
+            if (NumOps >= 2) {
+              for (unsigned I = 0; I < NumOps; ++I) {
+                if (!isTailEligible(CK.Ops[I]) ||
+                    !IA64::unitFitsSlot(CK.Ops[I]->Unit, IA64::UnitM))
+                  continue;
+                for (unsigned J = 0; J < NumOps; ++J) {
+                  if (J == I || !isTailEligible(CK.Ops[J]) ||
+                      !IA64::unitFitsSlot(CK.Ops[J]->Unit, IA64::UnitI))
+                    continue;
+                  if (PredMaskK[I] & (1U << J))
+                    continue; // J must precede I -> cannot put I before J.
+                  tryEmitCleanToTail(
+                      BridgeMode::TailMI, 0x02,
+                      static_cast<uint8_t>((1U << I) | (1U << J)),
+                      static_cast<int8_t>(I), static_cast<int8_t>(J));
+                }
+              }
+            }
+            // 1-op true UnitI tail [nop.m, I] in Slot 1.
+            if (NumOps <= 4) {
+              for (unsigned I = 0; I < NumOps; ++I) {
+                if (!isTailEligible(CK.Ops[I]) ||
+                    CK.Ops[I]->Unit != IA64::UnitI)
+                  continue;
+                tryEmitCleanToTail(BridgeMode::TailMI, 0x02,
+                                   static_cast<uint8_t>(1U << I), -1,
+                                   static_cast<int8_t>(I));
+              }
+            }
+          }
+        }
+        continue;
+      }
+
+      // Incoming bridge (TailM or TailMI): cannot bridge into a chk.s cycle.
+      if (HasChkS || NumOps == 0)
+        continue;
+
+      const CarriedTail &InTail = Src.Step.OutTail;
+      std::array<uint8_t, MaxCycleOps> PredMaskK;
+      computeIntraCyclePredMask(CK.Ops, BaseChk, BatchAA, PreserveOrder,
+                                PredMaskK);
+
+      struct PeelOption {
+        int8_t Slot1Idx = -1;
+        int8_t Slot2Idx = -1;
+        uint8_t PeeledMask = 0;
+      };
+      SmallVector<PeelOption, 20> PeelOptions;
+
+      if (InTail.BaseMidT == 0x0A) {
+        // .m;mi: peel 2 ops (Slot 1 = M/A, Slot 2 = I/A), or 1 op.
+        for (unsigned I = 0; I < NumOps; ++I) {
+          if (PredMaskK[I] != 0 || !isPeelableOp(CK.Ops[I]) ||
+              !IA64::unitFitsSlot(CK.Ops[I]->Unit, IA64::UnitM))
             continue;
-          if ((PredMask1[J] & ~MaskI) != 0 || !isPeelableOp(C1.Ops[J]) ||
-              !IA64::unitFitsSlot(C1.Ops[J]->Unit, IA64::UnitI))
+          uint8_t MaskI = static_cast<uint8_t>(1U << I);
+          for (unsigned J = 0; J < NumOps; ++J) {
+            if (J == I)
+              continue;
+            if ((PredMaskK[J] & ~MaskI) != 0 || !isPeelableOp(CK.Ops[J]) ||
+                !IA64::unitFitsSlot(CK.Ops[J]->Unit, IA64::UnitI))
+              continue;
+            PeelOptions.push_back(
+                {static_cast<int8_t>(I), static_cast<int8_t>(J),
+                 static_cast<uint8_t>(MaskI | (1U << J))});
+          }
+        }
+        for (unsigned I = 0; I < NumOps; ++I) {
+          if (PredMaskK[I] != 0 || !isPeelableOp(CK.Ops[I]))
+            continue;
+          uint8_t MaskI = static_cast<uint8_t>(1U << I);
+          if (IA64::unitFitsSlot(CK.Ops[I]->Unit, IA64::UnitM))
+            PeelOptions.push_back({static_cast<int8_t>(I), -1, MaskI});
+          else if (IA64::unitFitsSlot(CK.Ops[I]->Unit, IA64::UnitI))
+            PeelOptions.push_back({-1, static_cast<int8_t>(I), MaskI});
+        }
+      } else {
+        // .mi;i: peel 1 op into Slot 2 (I/A).
+        for (unsigned I = 0; I < NumOps; ++I) {
+          if (PredMaskK[I] != 0 || !isPeelableOp(CK.Ops[I]) ||
+              !IA64::unitFitsSlot(CK.Ops[I]->Unit, IA64::UnitI))
             continue;
           PeelOptions.push_back(
-              {static_cast<int8_t>(I), static_cast<int8_t>(J),
-               static_cast<uint8_t>(MaskI | (1U << J))});
-        }
-      }
-      // Also try peeling 1 op into Slot 1 (M/A) or Slot 2 (I).
-      for (unsigned I = 0; I < K1; ++I) {
-        if (PredMask1[I] != 0 || !isPeelableOp(C1.Ops[I]))
-          continue;
-        uint8_t MaskI = static_cast<uint8_t>(1U << I);
-        if (IA64::unitFitsSlot(C1.Ops[I]->Unit, IA64::UnitM))
-          PeelOptions.push_back({static_cast<int8_t>(I), -1, MaskI});
-        else if (IA64::unitFitsSlot(C1.Ops[I]->Unit, IA64::UnitI))
-          PeelOptions.push_back({-1, static_cast<int8_t>(I), MaskI});
-      }
-    } else {
-      // .mi;i (0x02): peel 1 op into Slot 2 (I/A).
-      for (unsigned I = 0; I < K1; ++I) {
-        if (PredMask1[I] != 0 || !isPeelableOp(C1.Ops[I]) ||
-            !IA64::unitFitsSlot(C1.Ops[I]->Unit, IA64::UnitI))
-          continue;
-        PeelOptions.push_back(
-            {-1, static_cast<int8_t>(I), static_cast<uint8_t>(1U << I)});
-      }
-    }
-
-    for (const PeelOption &PO : PeelOptions) {
-      SmallVector<const DAGNode *, MaxCycleOps> RemOps;
-      SmallVector<unsigned, MaxCycleOps> RemOrigIdx;
-      for (unsigned I = 0; I < K1; ++I) {
-        if ((PO.PeeledMask & (1U << I)) == 0) {
-          RemOps.push_back(C1.Ops[I]);
-          RemOrigIdx.push_back(I);
+              {-1, static_cast<int8_t>(I), static_cast<uint8_t>(1U << I)});
         }
       }
 
-      ScheduledCycle CandC1;
-      CandC1.Ops = C1.Ops;
-      CandC1.StartsWithFusedBundle = true;
-      CandC1.FusedPreSlots[0] = PreOps[0];
-      CandC1.FusedPreSlots[1] = (PreOps.size() > 1) ? PreOps[1] : nullptr;
-
-      if (RemOps.empty()) {
-        // Entire C1 fits into the fused mid-stop bundle!
-        CandC1.Plan.NumBundles = 1;
-        CandC1.Plan.Templates[0] = static_cast<uint8_t>(BaseMidT | 1U);
-        CandC1.Plan.NumSlots[0] = 3;
-        CandC1.Plan.SlotOpIdx[0][0] = -1;
-        CandC1.Plan.SlotOpIdx[0][1] = PO.Slot1Idx;
-        CandC1.Plan.SlotOpIdx[0][2] = PO.Slot2Idx;
-        if (!fitsCycleDispersal(CandC1.Ops, CandC1.Plan, Limits,
-                                /*Bundle0PostMidStop=*/true))
-          continue;
-      } else {
-        // Remaining ops must fit cleanly into ONE single bundle!
-        std::array<uint8_t, MaxCycleOps> RemPredMask;
-        RemPredMask.fill(0);
-        for (unsigned RI = 0; RI < RemOps.size(); ++RI) {
-          for (unsigned RJ = 0; RJ < RI; ++RJ) {
-            if (PredMask1[RemOrigIdx[RI]] & (1U << RemOrigIdx[RJ]))
-              RemPredMask[RI] |= static_cast<uint8_t>(1U << RJ);
+      for (const PeelOption &PO : PeelOptions) {
+        SmallVector<const DAGNode *, MaxCycleOps> RemOps;
+        SmallVector<unsigned, MaxCycleOps> RemOrig;
+        for (unsigned I = 0; I < NumOps; ++I) {
+          if ((PO.PeeledMask & (1U << I)) == 0) {
+            RemOps.push_back(CK.Ops[I]);
+            RemOrig.push_back(I);
           }
         }
-        CyclePlan RemPlan;
-        if (!tryAssignTwoBundleTemplates(RemOps, RemPredMask, Limits, RemPlan,
-                                         /*AllowTwoBundles=*/false,
-                                         /*AllowMultiBranch=*/!PreserveOrder))
-          continue;
-        assert(RemPlan.NumBundles == 1);
 
-        CandC1.Plan.NumBundles = 2;
-        CandC1.Plan.Templates[0] = BaseMidT; // No EndStop; continues to B1.
-        CandC1.Plan.Templates[1] = RemPlan.Templates[0];
-        CandC1.Plan.NumSlots[0] = 3;
-        CandC1.Plan.NumSlots[1] = RemPlan.NumSlots[0];
-        CandC1.Plan.SlotOpIdx[0][0] = -1;
-        CandC1.Plan.SlotOpIdx[0][1] = PO.Slot1Idx;
-        CandC1.Plan.SlotOpIdx[0][2] = PO.Slot2Idx;
-        for (unsigned S = 0; S < 3; ++S) {
-          int8_t RIdx = RemPlan.SlotOpIdx[0][S];
-          CandC1.Plan.SlotOpIdx[1][S] =
-              (RIdx >= 0) ? static_cast<int8_t>(RemOrigIdx[RIdx]) : -1;
-        }
-        if (!fitsCycleDispersal(CandC1.Ops, CandC1.Plan, Limits,
-                                /*Bundle0PostMidStop=*/true))
-          continue;
-      }
-
-      // Authoritative IA64MCChecker verification of C1's exact emitted order!
-      IA64MCChecker TrialChecker = AfterC0Checker;
-      if (!replayCycleOps(CandC1, TrialChecker))
-        continue;
-      TrialChecker.resetGroup();
-
-      // Did fusing C0 + C1 strictly reduce total bundle count?
-      // Before: 1 (C0 tail) + C1.Plan.NumBundles. After: CandC1.Plan.NumBundles.
-      bool SavesNow = (CandC1.Plan.NumBundles < 1 + C1.Plan.NumBundles);
-      Out.NewC1 = std::move(CandC1);
-      Out.SavesBundleImmediately = SavesNow;
-      Out.PostC1Checker = std::move(TrialChecker);
-      return true;
-    }
-
-    return false;
-  };
-
-  IA64MCChecker RunningChecker = RegionStartChecker;
-  for (unsigned K = 0; K + 1 < NumCycles; ++K) {
-    uint8_t BaseMidT = 0;
-    SmallVector<const DAGNode *, 2> PreOps;
-    if (extractFusableTail(Cycles[K], BaseMidT, PreOps)) {
-      FusionCandidate Cand1;
-      if (tryBuildFusion(Cycles[K], Cycles[K + 1], BaseMidT, PreOps,
-                         RunningChecker, Cand1)) {
-        if (Cand1.SavesBundleImmediately) {
-          --Cycles[K].Plan.NumBundles;
-          Cycles[K + 1] = std::move(Cand1.NewC1);
-          if (BaseMidT == 0x0A)
-            ++NumMidStopFusionsMMI;
-          else
-            ++NumMidStopFusionsMII;
-          // Advance RunningChecker through C[K] (now including PreOps in C[K+1]).
-          if (Cycles[K].Plan.NumBundles > 0)
-            replayCycleOps(Cycles[K], RunningChecker);
-          for (const DAGNode *PreN : PreOps)
-            RunningChecker.recordInstruction(PreN->TempMC, TII);
-          RunningChecker.resetGroup();
-          continue;
-        }
-
-        // Chained 3-cycle lookahead: C[K] + C[K+1] stayed neutral in bundle
-        // count (1+1 -> 2), so check if Cand1's new sparse tail fuses with
-        // C[K+2] to eliminate a full 16B bundle across 3 cycles (3 -> 2)!
-        if (K + 2 < NumCycles) {
-          uint8_t BaseMidT2 = 0;
-          SmallVector<const DAGNode *, 2> PreOps2;
-          if (extractFusableTail(Cand1.NewC1, BaseMidT2, PreOps2)) {
-            // Recompute StartC1Checker (= post-C0 checker before Cand1).
-            IA64MCChecker StartC1Checker = RunningChecker;
-            if (Cycles[K].Plan.NumBundles == 2) {
-              ScheduledCycle C0Prefix = Cycles[K];
-              C0Prefix.Plan.NumBundles = 1;
-              replayCycleOps(C0Prefix, StartC1Checker);
+        // Transition 3: (TailM | TailMI) -> Clean.
+        if (RemOps.empty()) {
+          StepPlan SP;
+          SP.StartsWithFusedBundle = true;
+          SP.FusedPreSlots[0] = InTail.PreSlots[0];
+          SP.FusedPreSlots[1] = InTail.PreSlots[1];
+          SP.Plan.NumBundles = 1;
+          SP.Plan.Templates[0] = static_cast<uint8_t>(InTail.BaseMidT | 1U);
+          SP.Plan.NumSlots[0] = 3;
+          SP.Plan.SlotOpIdx[0][0] = -1;
+          SP.Plan.SlotOpIdx[0][1] = PO.Slot1Idx;
+          SP.Plan.SlotOpIdx[0][2] = PO.Slot2Idx;
+          if (fitsCycleDispersal(CK.Ops, SP.Plan, Limits,
+                                 /*Bundle0PostMidStop=*/true)) {
+            IA64MCChecker PostChk = BaseChk;
+            unsigned PostStart =
+                static_cast<unsigned>(
+                    IA64::getTemplateInfo(InTail.BaseMidT).MidStopSlot + 1);
+            if (replayBundleSlots(SP.Plan, 0, PostStart, CK.Ops, PostChk)) {
+              PostChk.resetGroup();
+              FusionCost Delta =
+                  computePlanCost(SP.Plan, true, SP.FusedPreSlots);
+              relax(BridgeMode::Clean, Src.Cost + Delta, InM, SP, PostChk);
             }
-            for (const DAGNode *PreN : PreOps)
-              StartC1Checker.recordInstruction(PreN->TempMC, TII);
-            StartC1Checker.resetGroup();
+          }
+        } else if (RemOps.size() <= 3) {
+          std::array<uint8_t, MaxCycleOps> RemMask;
+          RemMask.fill(0);
+          for (unsigned RI = 0; RI < RemOps.size(); ++RI)
+            for (unsigned RJ = 0; RJ < RemOps.size(); ++RJ)
+              if (RJ != RI && (PredMaskK[RemOrig[RI]] & (1U << RemOrig[RJ])))
+                RemMask[RI] |= static_cast<uint8_t>(1U << RJ);
 
-            FusionCandidate Cand2;
-            if (tryBuildFusion(Cand1.NewC1, Cycles[K + 2], BaseMidT2, PreOps2,
-                               StartC1Checker, Cand2) &&
-                Cand2.SavesBundleImmediately) {
-              --Cycles[K].Plan.NumBundles;
-              --Cand1.NewC1.Plan.NumBundles;
-              Cycles[K + 1] = std::move(Cand1.NewC1);
-              Cycles[K + 2] = std::move(Cand2.NewC1);
-              if (BaseMidT == 0x0A)
-                ++NumMidStopFusionsMMI;
-              else
-                ++NumMidStopFusionsMII;
-              if (BaseMidT2 == 0x0A)
-                ++NumMidStopFusionsMMI;
-              else
-                ++NumMidStopFusionsMII;
-
-              // Advance RunningChecker past C[K] and C[K+1], and skip K+1.
-              RunningChecker = std::move(StartC1Checker);
-              replayCycleOps(Cycles[K + 1], RunningChecker);
-              for (const DAGNode *PreN : PreOps2)
-                RunningChecker.recordInstruction(PreN->TempMC, TII);
-              RunningChecker.resetGroup();
-              ++K;
-              continue;
+          CyclePlan RemPlan;
+          if (tryAssignTwoBundleTemplates(RemOps, RemMask, Limits, RemPlan,
+                                          /*AllowTwoBundles=*/false,
+                                          /*AllowMultiBranch=*/!PreserveOrder)) {
+            StepPlan SP;
+            SP.StartsWithFusedBundle = true;
+            SP.FusedPreSlots[0] = InTail.PreSlots[0];
+            SP.FusedPreSlots[1] = InTail.PreSlots[1];
+            SP.Plan.NumBundles = 2;
+            SP.Plan.Templates[0] = InTail.BaseMidT; // No EndStop; continues.
+            SP.Plan.Templates[1] = RemPlan.Templates[0];
+            SP.Plan.NumSlots[0] = 3;
+            SP.Plan.NumSlots[1] = RemPlan.NumSlots[0];
+            SP.Plan.SlotOpIdx[0][0] = -1;
+            SP.Plan.SlotOpIdx[0][1] = PO.Slot1Idx;
+            SP.Plan.SlotOpIdx[0][2] = PO.Slot2Idx;
+            for (unsigned S = 0; S < 3; ++S) {
+              int8_t RIdx = RemPlan.SlotOpIdx[0][S];
+              SP.Plan.SlotOpIdx[1][S] =
+                  (RIdx >= 0) ? static_cast<int8_t>(RemOrig[RIdx]) : -1;
             }
+            if (fitsCycleDispersal(CK.Ops, SP.Plan, Limits,
+                                   /*Bundle0PostMidStop=*/true)) {
+              IA64MCChecker PostChk = BaseChk;
+              unsigned PostStart =
+                  static_cast<unsigned>(
+                      IA64::getTemplateInfo(InTail.BaseMidT).MidStopSlot + 1);
+              if (replayBundleSlots(SP.Plan, 0, PostStart, CK.Ops, PostChk) &&
+                  replayBundleSlots(SP.Plan, 1, 0, CK.Ops, PostChk)) {
+                PostChk.resetGroup();
+                FusionCost Delta =
+                    computePlanCost(SP.Plan, true, SP.FusedPreSlots);
+                relax(BridgeMode::Clean, Src.Cost + Delta, InM, SP, PostChk);
+              }
+            }
+          }
+        }
+
+        // Transition 4: (TailM | TailMI) -> (TailM | TailMI) (chained peeling!
+        // e.g. 2+2+2 -> .mi;i + .m;mi, 1+3+3+2 -> .m;mi + .m;mi + .m;mi).
+        if (CanBridgeOut && (RemOps.size() == 1 || RemOps.size() == 2)) {
+          bool AllTailOK = true;
+          for (const DAGNode *RN : RemOps) {
+            if (!isTailEligible(RN) || RN->MustBeFirst) {
+              AllTailOK = false;
+              break;
+            }
+          }
+          if (!AllTailOK)
+            continue;
+
+          auto tryChainBridge = [&](BridgeMode OutMode, uint8_t OutBaseMidT,
+                                    int8_t OutPre0, int8_t OutPre1) {
+            StepPlan SP;
+            SP.StartsWithFusedBundle = true;
+            SP.FusedPreSlots[0] = InTail.PreSlots[0];
+            SP.FusedPreSlots[1] = InTail.PreSlots[1];
+            SP.Plan.NumBundles = 1;
+            SP.Plan.Templates[0] = InTail.BaseMidT; // No EndStop; continues!
+            SP.Plan.NumSlots[0] = 3;
+            SP.Plan.SlotOpIdx[0][0] = -1;
+            SP.Plan.SlotOpIdx[0][1] = PO.Slot1Idx;
+            SP.Plan.SlotOpIdx[0][2] = PO.Slot2Idx;
+            SP.OutTail.BaseMidT = OutBaseMidT;
+            SP.OutTail.PreSlots[0] = (OutPre0 >= 0) ? CK.Ops[OutPre0] : nullptr;
+            SP.OutTail.PreSlots[1] = (OutPre1 >= 0) ? CK.Ops[OutPre1] : nullptr;
+
+            // Verify 2-bundle dispersal [InBridge(post-stop), OutBridge(pre-stop)].
+            CyclePlan DispPlan = SP.Plan;
+            DispPlan.NumBundles = 2;
+            DispPlan.Templates[1] = OutBaseMidT;
+            DispPlan.NumSlots[1] = 3;
+            DispPlan.SlotOpIdx[1][0] = OutPre0;
+            DispPlan.SlotOpIdx[1][1] = OutPre1;
+            DispPlan.SlotOpIdx[1][2] = -1;
+            if (!fitsCycleDispersal(CK.Ops, DispPlan, Limits,
+                                    /*Bundle0PostMidStop=*/true))
+              return;
+
+            IA64MCChecker PostChk = BaseChk;
+            unsigned PostStart =
+                static_cast<unsigned>(
+                    IA64::getTemplateInfo(InTail.BaseMidT).MidStopSlot + 1);
+            if (!replayBundleSlots(SP.Plan, 0, PostStart, CK.Ops, PostChk))
+              return;
+            if (OutPre0 >= 0 && !replayNode(CK.Ops[OutPre0], PostChk))
+              return;
+            if (OutPre1 >= 0 && !replayNode(CK.Ops[OutPre1], PostChk))
+              return;
+            PostChk.resetGroup();
+
+            FusionCost Delta = computePlanCost(SP.Plan, true, SP.FusedPreSlots);
+            relax(OutMode, Src.Cost + Delta, InM, SP, PostChk);
+          };
+
+          if (RemOps.size() == 1) {
+            int8_t R0 = static_cast<int8_t>(RemOrig[0]);
+            if (IA64::unitFitsSlot(RemOps[0]->Unit, IA64::UnitM))
+              tryChainBridge(BridgeMode::TailM, 0x0A, R0, -1);
+            else if (!Limits.AvoidEvenMII && RemOps[0]->Unit == IA64::UnitI)
+              tryChainBridge(BridgeMode::TailMI, 0x02, -1, R0);
+          } else if (RemOps.size() == 2 && !Limits.AvoidEvenMII) {
+            unsigned I0 = RemOrig[0];
+            unsigned I1 = RemOrig[1];
+            if ((PredMaskK[I0] & (1U << I1)) == 0 &&
+                IA64::unitFitsSlot(CK.Ops[I0]->Unit, IA64::UnitM) &&
+                IA64::unitFitsSlot(CK.Ops[I1]->Unit, IA64::UnitI))
+              tryChainBridge(BridgeMode::TailMI, 0x02, static_cast<int8_t>(I0),
+                             static_cast<int8_t>(I1));
+            if ((PredMaskK[I1] & (1U << I0)) == 0 &&
+                IA64::unitFitsSlot(CK.Ops[I1]->Unit, IA64::UnitM) &&
+                IA64::unitFitsSlot(CK.Ops[I0]->Unit, IA64::UnitI))
+              tryChainBridge(BridgeMode::TailMI, 0x02, static_cast<int8_t>(I1),
+                             static_cast<int8_t>(I0));
           }
         }
       }
     }
 
-    // No fusion at K: advance RunningChecker through C[K]'s current ops.
-    replayCycleOps(Cycles[K], RunningChecker);
-    RunningChecker.resetGroup();
-    for (const DAGNode *N : Cycles[K].Ops) {
-      if (N->IsChkS) {
-        RunningChecker.clearPredRelations();
-        break;
-      }
+    CurCheckers = NextCheckers;
+  }
+
+  const unsigned CleanIdx = static_cast<unsigned>(BridgeMode::Clean);
+  if (!DP[NumCycles][CleanIdx].Reachable)
+    return;
+
+  // Backtrack winning per-cycle plans from DP[NumCycles][Clean].
+  SmallVector<const StepPlan *, 16> Winning(NumCycles, nullptr);
+  unsigned CurM = CleanIdx;
+  for (unsigned K = NumCycles; K > 0; --K) {
+    const DPState &Node = DP[K][CurM];
+    Winning[K - 1] = &Node.Step;
+    CurM = Node.PrevMode;
+  }
+
+  for (unsigned K = 0; K < NumCycles; ++K) {
+    const StepPlan &SP = *Winning[K];
+    Cycles[K].Plan = SP.Plan;
+    Cycles[K].StartsWithFusedBundle = SP.StartsWithFusedBundle;
+    Cycles[K].FusedPreSlots[0] = SP.FusedPreSlots[0];
+    Cycles[K].FusedPreSlots[1] = SP.FusedPreSlots[1];
+    if (SP.StartsWithFusedBundle && SP.Plan.NumBundles > 0) {
+      if ((SP.Plan.Templates[0] & 0xFE) == 0x0A)
+        ++NumMidStopFusionsMMI;
+      else if ((SP.Plan.Templates[0] & 0xFE) == 0x02)
+        ++NumMidStopFusionsMII;
     }
   }
+
+  RegionEndChecker = CurCheckers[CleanIdx];
 }
 
 bool IA64VLIWBundlerScheduler::scheduleRegion(
@@ -3891,16 +4514,24 @@ bool IA64VLIWBundlerScheduler::scheduleRegion(
   if (Cycles.empty() || !Cycles[0].IsCarryOverBody)
     RegionStartChecker.resetGroup();
 
-  // Run post-scheduling mid-bundle stop fusion (.m;mi and .mi;i) within this
-  // region (skipped at -O0; preserves strict order in FrameSetup prologues).
+  // Pre-DP cross-cycle 1-op balancing (defer/pull-up with zero latency slip
+  // to eliminate 4th-op spill bundles, standalone 1-op cycles, and unlock
+  // 0-NOP `.m;mi` fusions).
+  if (!OptNone && !PreserveOrder && Cycles.size() >= 2)
+    balanceCyclesBeforeDP(DAG, Cycles, RegionMetas, MPG, RegionStartChecker,
+                          Checker, BatchAA);
+
+  // Run exact linear-time DP mid-bundle stop fusion (.m;mi and .mi;i) within
+  // this region (skipped at -O0; preserves strict order in FrameSetup prologues).
   if (!OptNone && Cycles.size() >= 2)
     fuseMidBundleStops(Cycles, RegionMetas, PreserveOrder, RegionStartChecker,
-                       BatchAA);
+                       Checker, BatchAA);
 
   bool Reordered = false;
   unsigned PrevOrigIdx = 0;
   bool FirstReal = true;
 
+  const uint32_t CurRegionID = State.NextRegionID++;
   RegionEmitRecord Rec;
   Rec.BundleStartIdx = static_cast<unsigned>(State.Bundles.size());
   Rec.OrigInsts.assign(RegionInsts.begin(), RegionInsts.end());
@@ -3912,6 +4543,7 @@ bool IA64VLIWBundlerScheduler::scheduleRegion(
       PlannedBundle PB;
       PB.Template = SC.Plan.Templates[B];
       PB.NumSlots = SC.Plan.NumSlots[B];
+      PB.RegionID = CurRegionID;
       PB.IsFrameSetup = IsFrameSetupRegion;
       const IA64::TemplateInfo &TI = IA64::getTemplateInfo(PB.Template);
       const bool IsMLX = (TI.SlotUnits[1] == IA64::UnitL);
@@ -4061,6 +4693,167 @@ bool IA64VLIWBundlerScheduler::fillPredecessorNopSlots(
     return false;
 
   bool Changed = false;
+
+  // Shared helper: try fusing two standalone 1-bundle cycles (First + Second)
+  // into a single 0- or 1-NOP mid-stop bundle (.m;mi 0x0B or .mi;i 0x03).
+  // Validates placement rules, unit fit, Poulson AvoidEvenMII, dispersal, and
+  // IA64MCChecker across both pre-stop and post-stop groups.
+  auto tryFuseTwoStandaloneBundles =
+      [&](const PlannedBundle &First, const PlannedBundle &Second,
+          uint8_t &OutTemplate, MachineInstr *OutSlots[3]) -> bool {
+    if (First.IsFrameSetup || Second.IsFrameSetup || First.NumSlots != 3 ||
+        Second.NumSlots != 3)
+      return false;
+    if ((First.Template & 1U) == 0 || (Second.Template & 1U) == 0)
+      return false;
+    const IA64::TemplateInfo &FTI = IA64::getTemplateInfo(First.Template);
+    const IA64::TemplateInfo &STI2 = IA64::getTemplateInfo(Second.Template);
+    if (FTI.SlotUnits[1] == IA64::UnitL || FTI.MidStopSlot >= 0 ||
+        STI2.SlotUnits[1] == IA64::UnitL || STI2.MidStopSlot >= 0)
+      return false;
+
+    SmallVector<DAGNode, 3> PreNodes;
+    SmallVector<DAGNode, 3> PostNodes;
+    for (unsigned S = 0; S < 3; ++S) {
+      if (!First.IsNopSlot[S]) {
+        DAGNode N = makeLightweightNode(*First.Slots[S]);
+        if (N.IsChkS || N.IsRealBranch || N.MustCloseCycle || N.MustBeSlot2 ||
+            N.Unit == IA64::UnitX)
+          return false;
+        PreNodes.push_back(std::move(N));
+      }
+      if (!Second.IsNopSlot[S]) {
+        DAGNode N = makeLightweightNode(*Second.Slots[S]);
+        if (N.IsChkS || N.IsRealBranch || N.MustBeFirst || N.MustCloseCycle ||
+            N.MustBeSlot2 || N.Unit == IA64::UnitX)
+          return false;
+        PostNodes.push_back(std::move(N));
+      }
+    }
+    if (PreNodes.empty() || PostNodes.empty() ||
+        PreNodes.size() + PostNodes.size() > 3)
+      return false;
+
+    auto verifyFused = [&](uint8_t Tmpl, const DAGNode *S0, const DAGNode *S1,
+                           const DAGNode *S2) -> bool {
+      const IA64::TemplateInfo &TI = IA64::getTemplateInfo(Tmpl);
+      const DAGNode *Arr[3] = {S0, S1, S2};
+      IA64MCChecker Chk;
+      Chk.setItanium1(STI.isItanium1());
+      SmallVector<std::string, 2> Diags;
+      auto checkAndRec = [&](const DAGNode *N) -> bool {
+        if (!N)
+          return true;
+        if (Chk.hasInstructionsInGroup()) {
+          if (Chk.requiresStopAfterPrev())
+            return false;
+          Diags.clear();
+          if (Chk.checkInstruction(N->TempMC, TII, Diags))
+            return false;
+        }
+        Chk.recordInstruction(N->TempMC, TII);
+        return true;
+      };
+      for (int S = 0; S <= TI.MidStopSlot; ++S)
+        if (!checkAndRec(Arr[S]))
+          return false;
+      Chk.resetGroup();
+      for (int S = TI.MidStopSlot + 1; S < 3; ++S)
+        if (!checkAndRec(Arr[S]))
+          return false;
+
+      // Verify both pre-stop and post-stop dispersal via fitsCycleDispersal.
+      SmallVector<const DAGNode *, 3> PreList;
+      CyclePlan PrePlan;
+      PrePlan.NumBundles = 1;
+      PrePlan.Templates[0] = Tmpl;
+      PrePlan.NumSlots[0] = 3;
+      PrePlan.SlotOpIdx[0][0] = -1;
+      PrePlan.SlotOpIdx[0][1] = -1;
+      PrePlan.SlotOpIdx[0][2] = -1;
+      for (int S = 0; S <= TI.MidStopSlot; ++S) {
+        if (Arr[S]) {
+          PrePlan.SlotOpIdx[0][S] = static_cast<int8_t>(PreList.size());
+          PreList.push_back(Arr[S]);
+        }
+      }
+      if (!fitsCycleDispersal(PreList, PrePlan, Limits,
+                              /*Bundle0PostMidStop=*/false))
+        return false;
+
+      SmallVector<const DAGNode *, 3> PostList;
+      CyclePlan PostPlan;
+      PostPlan.NumBundles = 1;
+      PostPlan.Templates[0] = Tmpl;
+      PostPlan.NumSlots[0] = 3;
+      PostPlan.SlotOpIdx[0][0] = -1;
+      PostPlan.SlotOpIdx[0][1] = -1;
+      PostPlan.SlotOpIdx[0][2] = -1;
+      for (int S = TI.MidStopSlot + 1; S < 3; ++S) {
+        if (Arr[S]) {
+          PostPlan.SlotOpIdx[0][S] = static_cast<int8_t>(PostList.size());
+          PostList.push_back(Arr[S]);
+        }
+      }
+      if (!fitsCycleDispersal(PostList, PostPlan, Limits,
+                              /*Bundle0PostMidStop=*/true))
+        return false;
+
+      OutTemplate = Tmpl;
+      OutSlots[0] = S0 ? S0->MI : nullptr;
+      OutSlots[1] = S1 ? S1->MI : nullptr;
+      OutSlots[2] = S2 ? S2->MI : nullptr;
+      return true;
+    };
+
+    // Option 1: .m;mi (0x0B) with 1 M/A pre-stop op and 1..2 post-stop ops.
+    if (PreNodes.size() == 1 &&
+        IA64::unitFitsSlot(PreNodes[0].Unit, IA64::UnitM)) {
+      if (PostNodes.size() == 2) {
+        if (IA64::unitFitsSlot(PostNodes[0].Unit, IA64::UnitM) &&
+            IA64::unitFitsSlot(PostNodes[1].Unit, IA64::UnitI) &&
+            verifyFused(0x0B, &PreNodes[0], &PostNodes[0], &PostNodes[1]))
+          return true;
+        if (!opsConflictForHoist(*PostNodes[0].MI, *PostNodes[1].MI, TRI,
+                                 BatchAA) &&
+            IA64::unitFitsSlot(PostNodes[1].Unit, IA64::UnitM) &&
+            IA64::unitFitsSlot(PostNodes[0].Unit, IA64::UnitI) &&
+            verifyFused(0x0B, &PreNodes[0], &PostNodes[1], &PostNodes[0]))
+          return true;
+      } else if (PostNodes.size() == 1) {
+        if (IA64::unitFitsSlot(PostNodes[0].Unit, IA64::UnitM) &&
+            verifyFused(0x0B, &PreNodes[0], &PostNodes[0], nullptr))
+          return true;
+        if (IA64::unitFitsSlot(PostNodes[0].Unit, IA64::UnitI) &&
+            verifyFused(0x0B, &PreNodes[0], nullptr, &PostNodes[0]))
+          return true;
+      }
+    }
+
+    // Option 2: .mi;i (0x03, gated on !Limits.AvoidEvenMII) with 1 I/A post op.
+    if (!Limits.AvoidEvenMII && PostNodes.size() == 1 &&
+        IA64::unitFitsSlot(PostNodes[0].Unit, IA64::UnitI)) {
+      if (PreNodes.size() == 2) {
+        if (IA64::unitFitsSlot(PreNodes[0].Unit, IA64::UnitM) &&
+            IA64::unitFitsSlot(PreNodes[1].Unit, IA64::UnitI) &&
+            verifyFused(0x03, &PreNodes[0], &PreNodes[1], &PostNodes[0]))
+          return true;
+        if (!PreNodes[0].MustBeFirst &&
+            !opsConflictForHoist(*PreNodes[0].MI, *PreNodes[1].MI, TRI,
+                                 BatchAA) &&
+            IA64::unitFitsSlot(PreNodes[1].Unit, IA64::UnitM) &&
+            IA64::unitFitsSlot(PreNodes[0].Unit, IA64::UnitI) &&
+            verifyFused(0x03, &PreNodes[1], &PreNodes[0], &PostNodes[0]))
+          return true;
+      } else if (PreNodes.size() == 1 && PreNodes[0].Unit == IA64::UnitI &&
+                 !PreNodes[0].MustBeFirst) {
+        if (verifyFused(0x03, nullptr, &PreNodes[0], &PostNodes[0]))
+          return true;
+      }
+    }
+
+    return false;
+  };
 
   for (MachineBasicBlock &B : MF) {
     if (B.pred_size() != 1 || B.isEHPad() || B.isEHFuncletEntry() ||
@@ -4213,7 +5006,9 @@ bool IA64VLIWBundlerScheduler::fillPredecessorNopSlots(
     // op into B's first bundle eliminates PredPB entirely (-16B, -1 SG, -3 NOP).
     const bool PredSoleBundlePinned =
         PredState.Bundles.size() <= 1 &&
-        (Pred == &MF.front() || Pred->isEHPad() || Pred->hasAddressTaken() ||
+        (Pred == &MF.front() || Pred->isEHPad() || Pred->isEHFuncletEntry() ||
+         Pred->isEHScopeEntry() || Pred->hasAddressTaken() ||
+         Pred->isInlineAsmBrIndirectTarget() || Pred->isBeginSection() ||
          PredState.HasLeadingEHLabel);
     if (!IsSpeculativeCondBr && PredBranchCount == 0 && !PredPrevPB &&
         Pred->isLayoutSuccessor(&B) && !PredSoleBundlePinned) {
@@ -4246,7 +5041,20 @@ bool IA64VLIWBundlerScheduler::fillPredecessorNopSlots(
                  ? (isPostCallGPRestore(*SinkMI) ||
                     isPureSpeculativeHoistOp(*SinkMI, MRI, DummyDef))
                  : isSafeFallthroughHoistOp(*SinkMI));
-        if (SinkOpSafe && !FirstPB.IsFrameSetup && !FirstPB.IsFrameDestroy &&
+        const PlannedBundle *BSecondPBCheck =
+            (BState.Bundles.size() >= 2 && (FirstPB.Template & 1U) == 0)
+                ? &BState.Bundles[1]
+                : nullptr;
+        bool CycleHasFrameDestroy =
+            FirstPB.IsFrameDestroy ||
+            (BSecondPBCheck && BSecondPBCheck->IsFrameDestroy);
+        bool CanSinkIntoFrameDestroy =
+            !CycleHasFrameDestroy ||
+            (isPostCallGPRestore(*SinkMI) ||
+             (!SinkMI->mayLoadOrStore() &&
+              !SinkMI->readsRegister(IA64::R12, &TRI) &&
+              !SinkMI->definesRegister(IA64::R12, &TRI)));
+        if (SinkOpSafe && !FirstPB.IsFrameSetup && CanSinkIntoFrameDestroy &&
             FirstPB.NumSlots == 3 && FirstTI.SlotUnits[1] != IA64::UnitL &&
             FirstTI.MidStopSlot < 0 && countOpenNonBNopSlots(FirstPB) >= 1) {
           SmallVector<DAGNode, 4> B0Nodes;
@@ -4429,9 +5237,115 @@ bool IA64VLIWBundlerScheduler::fillPredecessorNopSlots(
           }
         }
       }
+      // Case A (unconditional single-predecessor layout fallthrough) Cross-Block
+      // Mid-Stop Fusion: when PredPB could not co-issue into B's FirstPB (e.g.
+      // due to a RAW dependency like post-call `mov r1 = rSave` -> `addl r14 =
+      // @ltoff(...), r1`), fuse PredPB + FirstPB into a single `.m;mi` / `.mi;i`
+      // bundle inside B and delete PredPB (-16B, +1 full mid-stop bundle!).
+      if (!PredLastHasMeta && !BState.HasLeadingEHLabel &&
+          !BState.Bundles.empty() && !PredRealOps.empty() &&
+          PredRealOps.size() <= 2) {
+        bool AllPredOpsSafe = true;
+        for (const MachineInstr *PMI : PredRealOps) {
+          if (!isSafeFallthroughHoistOp(*PMI) && !isPostCallGPRestore(*PMI)) {
+            AllPredOpsSafe = false;
+            break;
+          }
+        }
+        PlannedBundle &FirstPB = BState.Bundles.front();
+        uint8_t FusedTmpl = 0;
+        MachineInstr *FusedSlots[3] = {nullptr, nullptr, nullptr};
+        if (AllPredOpsSafe &&
+            tryFuseTwoStandaloneBundles(PredPB, FirstPB, FusedTmpl,
+                                        FusedSlots)) {
+          MachineBasicBlock::instr_iterator B0After =
+              std::next(FirstPB.Slots[2]->getIterator());
+          SmallVector<MachineInstr *, 3> OldB0Nops;
+          for (unsigned BS = 0; BS < 3; ++BS)
+            if (FirstPB.IsNopSlot[BS])
+              OldB0Nops.push_back(FirstPB.Slots[BS]);
+
+          FirstPB.Template = FusedTmpl;
+          FirstPB.NumSlots = 3;
+          FirstPB.HasTerminator = false;
+          const IA64::TemplateInfo &FusedTI = IA64::getTemplateInfo(FusedTmpl);
+          for (unsigned BS = 0; BS < 3; ++BS) {
+            if (FusedSlots[BS]) {
+              MachineInstr *SMI = FusedSlots[BS];
+              B.splice(B0After, SMI->getParent(), SMI->getIterator());
+              FirstPB.Slots[BS] = SMI;
+              FirstPB.IsNopSlot[BS] = false;
+              BState.MIToBundleIdx[SMI] = 0;
+              if (SMI->isTerminator())
+                FirstPB.HasTerminator = true;
+              if (SMI->getFlag(MachineInstr::FrameDestroy))
+                FirstPB.IsFrameDestroy = true;
+            } else {
+              unsigned NopOpc = getNopOpcodeForUnit(FusedTI.SlotUnits[BS]);
+              MachineInstr *NewNop =
+                  BuildMI(B, B0After, DebugLoc(), TII.get(NopOpc))
+                      .addImm(0)
+                      .addReg(IA64::P0);
+              FirstPB.Slots[BS] = NewNop;
+              FirstPB.IsNopSlot[BS] = true;
+            }
+          }
+          for (MachineInstr *OldNop : OldB0Nops)
+            OldNop->eraseFromParent();
+
+          // Delete emptied PredPB from Pred.
+          for (MachineInstr *PMI : PredRealOps)
+            PredState.MIToBundleIdx.erase(PMI);
+          for (unsigned PS = 0; PS < 3; ++PS)
+            if (PredPB.IsNopSlot[PS])
+              PredPB.Slots[PS]->eraseFromParent();
+          PredState.Bundles.pop_back();
+
+          // Update B's live-ins in reverse execution order across the moved
+          // pre-stop instructions (so upward-exposed uses and killed defs are
+          // exact even if two pre-stop ops have an intra-group def/use).
+          const IA64::TemplateInfo &PreFusedTI =
+              IA64::getTemplateInfo(FusedTmpl);
+          for (int S = PreFusedTI.MidStopSlot; S >= 0; --S) {
+            MachineInstr *PMI = FusedSlots[S];
+            if (!PMI)
+              continue;
+            if (!isPredicatedNonUncond(*PMI)) {
+              for (const MachineOperand &MO : PMI->operands()) {
+                if (MO.isReg() && MO.isDef() && MO.getReg().isPhysical()) {
+                  MCRegister DReg = MO.getReg().asMCReg();
+                  if (!isConstantHardwiredReg(DReg) && !MRI.isReserved(DReg) &&
+                      B.isLiveIn(DReg))
+                    B.removeLiveIn(DReg);
+                }
+              }
+            }
+            for (const MachineOperand &MO : PMI->operands()) {
+              if (MO.isReg() && MO.readsReg() && MO.getReg().isPhysical()) {
+                MCRegister UReg = MO.getReg().asMCReg();
+                if (!isConstantHardwiredReg(UReg) && !MRI.isReserved(UReg) &&
+                    !B.isLiveIn(UReg))
+                  B.addLiveIn(UReg);
+              }
+            }
+          }
+
+          PredState.AnyReordered = true;
+          BState.AnyReordered = true;
+          ++NumPredNopFills;
+          ++NumPredEmptyBundlesDeleted;
+          if ((FusedTmpl & 0xFE) == 0x0A)
+            ++NumMidStopFusionsMMI;
+          else
+            ++NumMidStopFusionsMII;
+          Changed = true;
+          continue;
+        }
+      }
     }
 
     // Try hoisting up to 2 leading ops from B's first bundle into PredPB.
+    bool AnyHoistedFromB = false;
     for (unsigned Attempt = 0; Attempt < 2; ++Attempt) {
       if (BState.Bundles.empty() || countOpenNonBNopSlots(PredPB) == 0)
         break;
@@ -4896,12 +5810,90 @@ bool IA64VLIWBundlerScheduler::fillPredecessorNopSlots(
         BState.AnyReordered = true;
         ++NumPredNopFills;
         Changed = true;
+        AnyHoistedFromB = true;
         HoistedOne = !EmptiedFirstPB;
         break;
       }
 
       if (!HoistedOne)
         break;
+    }
+
+    // Post-hoist intra-MBB mid-stop re-fusion: if hoisting left B's FirstPB as
+    // a sparse standalone bundle (e.g., after stripping the pre-stop op of a
+    // `.m;mi` bundle), re-fuse B.Bundles[0] + B.Bundles[1] into 1 mid-stop
+    // bundle when they belong to the same scheduling region with no pinned meta.
+    if (AnyHoistedFromB && BState.Bundles.size() >= 2) {
+      PlannedBundle &B0 = BState.Bundles[0];
+      PlannedBundle &B1 = BState.Bundles[1];
+      bool HasMetaBetweenB0B1 = false;
+      for (const RegionEmitRecord &Rec : BState.EmitRecords) {
+        if (Rec.BundleStartIdx <= 1 && !Rec.Metas.empty()) {
+          for (const PendingMeta &PM : Rec.Metas) {
+            if (PM.MI->isImplicitDef() || PM.MI->isCFIInstruction()) {
+              HasMetaBetweenB0B1 = true;
+              break;
+            }
+          }
+        }
+        if (HasMetaBetweenB0B1)
+          break;
+      }
+      uint8_t ReFusedTmpl = 0;
+      MachineInstr *ReFusedSlots[3] = {nullptr, nullptr, nullptr};
+      if (!HasMetaBetweenB0B1 && B0.RegionID == B1.RegionID &&
+          tryFuseTwoStandaloneBundles(B0, B1, ReFusedTmpl, ReFusedSlots)) {
+        MachineBasicBlock::instr_iterator AfterB1 =
+            std::next(B1.Slots[2]->getIterator());
+        SmallVector<MachineInstr *, 6> OldNops;
+        for (unsigned S = 0; S < 3; ++S) {
+          if (B0.IsNopSlot[S])
+            OldNops.push_back(B0.Slots[S]);
+          if (B1.IsNopSlot[S])
+            OldNops.push_back(B1.Slots[S]);
+        }
+        B0.Template = ReFusedTmpl;
+        B0.NumSlots = 3;
+        B0.HasTerminator = false;
+        B0.IsFrameDestroy |= B1.IsFrameDestroy;
+        const IA64::TemplateInfo &ReTI = IA64::getTemplateInfo(ReFusedTmpl);
+        for (unsigned S = 0; S < 3; ++S) {
+          if (ReFusedSlots[S]) {
+            MachineInstr *SMI = ReFusedSlots[S];
+            B.splice(AfterB1, &B, SMI->getIterator());
+            B0.Slots[S] = SMI;
+            B0.IsNopSlot[S] = false;
+            BState.MIToBundleIdx[SMI] = 0;
+            if (SMI->isTerminator())
+              B0.HasTerminator = true;
+          } else {
+            unsigned NopOpc = getNopOpcodeForUnit(ReTI.SlotUnits[S]);
+            MachineInstr *NewNop =
+                BuildMI(B, AfterB1, DebugLoc(), TII.get(NopOpc))
+                    .addImm(0)
+                    .addReg(IA64::P0);
+            B0.Slots[S] = NewNop;
+            B0.IsNopSlot[S] = true;
+          }
+        }
+        for (MachineInstr *ON : OldNops)
+          ON->eraseFromParent();
+        BState.Bundles.erase(BState.Bundles.begin() + 1);
+        for (auto &KV : BState.MIToBundleIdx)
+          if (KV.second > 1)
+            --KV.second;
+        for (RegionEmitRecord &Rec : BState.EmitRecords) {
+          if (Rec.BundleStartIdx > 1)
+            --Rec.BundleStartIdx;
+          if (Rec.BundleEndIdx > 1)
+            --Rec.BundleEndIdx;
+        }
+        ++NumPredEmptyBundlesDeleted;
+        if ((ReFusedTmpl & 0xFE) == 0x0A)
+          ++NumMidStopFusionsMMI;
+        else
+          ++NumMidStopFusionsMII;
+      }
     }
   }
 
@@ -5013,9 +6005,18 @@ void IA64VLIWBundlerScheduler::finalizeMBB(MachineBasicBlock &MBB,
         continue;
       }
 
-      if (MetaMI->isDebugInstr() || MetaMI->isTerminator()) {
+      if (MetaMI->isTerminator()) {
         MBB.splice(NextBundleStart[LocalBIdx + 1], &MBB,
                    MetaMI->getIterator());
+        continue;
+      }
+
+      if (MetaMI->isDebugInstr()) {
+        if (FirstTermB && BIdx >= FirstTermIdx)
+          MBB.splice(FirstTermB->getIterator(), &MBB, MetaMI->getIterator());
+        else
+          MBB.splice(NextBundleStart[LocalBIdx + 1], &MBB,
+                     MetaMI->getIterator());
         continue;
       }
 
