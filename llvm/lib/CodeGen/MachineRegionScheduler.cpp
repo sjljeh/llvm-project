@@ -56,6 +56,7 @@
 #include "llvm/CodeGen/MachineOperand.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/Passes.h"
+#include "llvm/CodeGen/TargetFrameLowering.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/CodeGen/TargetRegisterInfo.h"
 #include "llvm/CodeGen/TargetSchedule.h"
@@ -91,6 +92,8 @@ STATISTIC(NumControlDataSpecLoadsHoisted,
           "Number of combined control+data speculative loads hoisted (ld.sa)");
 STATISTIC(NumIntraDataSpecLoadsHoisted,
           "Number of intra-block data-speculative loads hoisted (ld.a)");
+STATISTIC(NumSiblingOpsMerged,
+          "Number of identical sibling-branch instructions merged and hoisted");
 
 static cl::opt<bool> EnableMachineRegionScheduler(
     "enable-machine-region-scheduler", cl::init(true), cl::Hidden,
@@ -113,11 +116,11 @@ static cl::opt<unsigned> RegionSchedMaxChainDepth(
     cl::desc("Maximum dependent hoist chain depth per destination block wave"));
 
 static cl::opt<unsigned> RegionSchedMaxHoistPerBlock(
-    "region-sched-max-hoist-per-block", cl::init(16), cl::Hidden,
+    "region-sched-max-hoist-per-block", cl::init(20), cl::Hidden,
     cl::desc("Maximum instructions hoisted into a single destination block"));
 
 static cl::opt<unsigned> RegionSchedMinProbPct(
-    "region-sched-min-prob-pct", cl::init(15), cl::Hidden,
+    "region-sched-min-prob-pct", cl::init(12), cl::Hidden,
     cl::desc("Minimum cumulative reachability probability (%) to hoist"));
 
 static cl::opt<unsigned> RegionSchedPressureCapPct(
@@ -139,12 +142,12 @@ static cl::opt<bool> RegionSchedEnableControlSpec(
     cl::desc("Enable pre-RA SSA control-speculative load hoisting (ld.s/chk.s)"));
 
 static cl::opt<unsigned> RegionSchedControlSpecMinProbPct(
-    "region-sched-control-spec-min-prob-pct", cl::init(35), cl::Hidden,
+    "region-sched-control-spec-min-prob-pct", cl::init(30), cl::Hidden,
     cl::desc("Minimum cumulative reachability probability (%) to hoist a "
              "control-speculative load"));
 
 static cl::opt<unsigned> RegionSchedMaxControlSpecPerBlock(
-    "region-sched-max-control-spec-per-block", cl::init(6), cl::Hidden,
+    "region-sched-max-control-spec-per-block", cl::init(8), cl::Hidden,
     cl::desc("Maximum control-speculative loads hoisted into one block"));
 
 static cl::opt<bool> RegionSchedEnableDataSpec(
@@ -153,22 +156,22 @@ static cl::opt<bool> RegionSchedEnableDataSpec(
              "(ld.a / ld.sa / inline ld.c)"));
 
 static cl::opt<unsigned> RegionSchedDataSpecMinProbPct(
-    "region-sched-data-spec-min-prob-pct", cl::init(35), cl::Hidden,
+    "region-sched-data-spec-min-prob-pct", cl::init(25), cl::Hidden,
     cl::desc("Minimum cumulative reachability probability (%) to hoist a "
              "cross-block data-speculative load (ld.a)"));
 
 static cl::opt<unsigned> RegionSchedControlDataSpecMinProbPct(
-    "region-sched-control-data-spec-min-prob-pct", cl::init(50), cl::Hidden,
+    "region-sched-control-data-spec-min-prob-pct", cl::init(30), cl::Hidden,
     cl::desc("Minimum cumulative reachability probability (%) to hoist a "
              "combined control+data speculative load (ld.sa)"));
 
 static cl::opt<unsigned> RegionSchedMaxDataSpecPerBlock(
-    "region-sched-max-data-spec-per-block", cl::init(4), cl::Hidden,
+    "region-sched-max-data-spec-per-block", cl::init(8), cl::Hidden,
     cl::desc("Maximum cross-block data/combined speculative loads hoisted into "
              "one destination block"));
 
 static cl::opt<unsigned> RegionSchedIntraIntMinSep(
-    "region-sched-intra-int-min-sep", cl::init(2), cl::Hidden,
+    "region-sched-intra-int-min-sep", cl::init(1), cl::Hidden,
     cl::desc("Minimum cycle separation before a may-alias store to advance an "
              "intra-block integer load (ld.a)"));
 
@@ -178,8 +181,16 @@ static cl::opt<unsigned> RegionSchedIntraFPMinSep(
              "intra-block high-latency/FP load (ld.a)"));
 
 static cl::opt<unsigned> RegionSchedMaxIntraDataSpecPerBlock(
-    "region-sched-max-intra-data-spec-per-block", cl::init(8), cl::Hidden,
+    "region-sched-max-intra-data-spec-per-block", cl::init(12), cl::Hidden,
     cl::desc("Maximum intra-block data-speculative loads advanced per block"));
+
+static cl::opt<bool> RegionSchedEnableSiblingMerge(
+    "region-sched-enable-sibling-merge", cl::init(true), cl::Hidden,
+    cl::desc("Enable pure-SSA identical sibling-branch instruction merging"));
+
+static cl::opt<unsigned> RegionSchedMaxSiblingMergePerBlock(
+    "region-sched-max-sibling-merge-per-block", cl::init(6), cl::Hidden,
+    cl::desc("Maximum sibling-branch instructions merged into one block"));
 
 namespace {
 
@@ -284,21 +295,31 @@ static bool isPureBranchInst(const MachineInstr &MI) {
          !MI.isIndirectBranch() && !MI.isReturn();
 }
 
-static bool isMemBarrierInst(const MachineInstr &MI) {
+static bool isCallFramePseudo(const MachineInstr &MI,
+                              const TargetInstrInfo &TII) {
+  unsigned Opc = MI.getOpcode();
+  return Opc == TII.getCallFrameSetupOpcode() ||
+         Opc == TII.getCallFrameDestroyOpcode();
+}
+
+static bool isMemBarrierInst(const MachineInstr &MI, const TargetInstrInfo &TII,
+                             bool HasReservedCallFrame) {
   if (isPureBranchInst(MI))
+    return false;
+  if (HasReservedCallFrame && isCallFramePseudo(MI, TII))
     return false;
   return MI.isCall() || MI.isInlineAsm() || MI.hasUnmodeledSideEffects() ||
          MI.hasOrderedMemoryRef();
 }
 
 static bool isPhysRegBarrierInst(const MachineInstr &MI,
-                                 const TargetInstrInfo &TII) {
+                                 const TargetInstrInfo &TII,
+                                 bool HasReservedCallFrame) {
   if (isPureBranchInst(MI))
     return false;
-  unsigned Opc = MI.getOpcode();
-  return MI.isCall() || MI.isInlineAsm() || MI.hasUnmodeledSideEffects() ||
-         Opc == TII.getCallFrameSetupOpcode() ||
-         Opc == TII.getCallFrameDestroyOpcode();
+  if (isCallFramePseudo(MI, TII))
+    return !HasReservedCallFrame;
+  return MI.isCall() || MI.isInlineAsm() || MI.hasUnmodeledSideEffects();
 }
 
 class MachineRegionSchedulerImpl {
@@ -317,6 +338,7 @@ class MachineRegionSchedulerImpl {
   unsigned NumPSets = 0;
   unsigned TargetScalarCap = 0;
   unsigned MaxActiveALAT = 8;
+  bool HasReservedCallFrame = false;
 
   /// Flattened [MBBNum * NumPSets + PSet] inter-block live vreg count.
   std::vector<int> BlockLive;
@@ -346,9 +368,30 @@ class MachineRegionSchedulerImpl {
                          SmallVectorImpl<AcyclicRegion> &Regions) const;
 
   bool scheduleRegion(const AcyclicRegion &Reg);
+  bool hoistCommonSiblingOps(MachineBasicBlock &DstBB, MachineLoop *CurLoop);
   bool scheduleDstBlock(const AcyclicRegion &Reg, unsigned DstIdx);
   bool scheduleIntraBlockDataSpec(MachineBasicBlock &MBB);
   DstBlockState analyzeDstBlock(MachineBasicBlock &DstBB) const;
+
+  bool shouldPreserveDiamondCmp(const MachineInstr &MI,
+                                const MachineBasicBlock &HomeBB) const;
+  bool canMergeSiblingOperands(
+      const MachineInstr &IA, const MachineInstr &IB,
+      SmallVectorImpl<std::pair<Register, Register>> &DefPairs) const;
+  bool isSiblingMergeableInst(
+      const MachineInstr &MI, const MachineBasicBlock &ArmBB, bool SawTrapInArm,
+      bool SawMemBarrierInArm, ArrayRef<const MachineInstr *> ArmStores,
+      bool DstHasMemBarrier, ArrayRef<const MachineInstr *> DstTailStores) const;
+  bool checkSiblingMergePressure(
+      const MachineInstr &IA, const MachineInstr &IB,
+      ArrayRef<std::pair<Register, Register>> DefPairs,
+      const MachineBasicBlock &DstBB, double CapFrac,
+      SmallDenseMap<int, int, 4> &DeltaByPSet) const;
+  void commitSiblingMerge(MachineInstr &IA, MachineInstr &IB,
+                          ArrayRef<std::pair<Register, Register>> DefPairs,
+                          bool DropPoisonFlags, MachineBasicBlock &SuccA,
+                          DstBlockState &Dst,
+                          const SmallDenseMap<int, int, 4> &DeltaByPSet);
 
   void computeReachableProbs(
       const AcyclicRegion &Reg, unsigned DstIdx,
@@ -414,6 +457,8 @@ public:
     NumPSets = TRI.getNumRegPressureSets();
     TargetScalarCap = TII.getRegionSchedPressureLimit(MF);
     MaxActiveALAT = TII.getMaxActiveDataSpecLoads();
+    if (const TargetFrameLowering *TFI = MF.getSubtarget().getFrameLowering())
+      HasReservedCallFrame = TFI->hasReservedCallFrame(MF);
   }
 
   bool run();
@@ -591,24 +636,29 @@ MachineRegionSchedulerImpl::analyzeDstBlock(MachineBasicBlock &DstBB) const {
       DstBB.SkipPHIsLabelsAndDebug(DstBB.begin());
   MachineBasicBlock::iterator FirstTerm = DstBB.getFirstTerminator();
 
-  // Never insert inside an ADJCALLSTACKDOWN..ADJCALLSTACKUP bracket.
+  // Never insert inside an active stack-adjusting ADJCALLSTACKDOWN..UP bracket.
+  // When hasReservedCallFrame(MF) is true, call-frame pseudos do not modify SP
+  // and pure virtual-register ops may safely be inserted before terminators.
   unsigned SetupOpc = TII.getCallFrameSetupOpcode();
   unsigned DestroyOpc = TII.getCallFrameDestroyOpcode();
   int CallFrameDepth = 0;
   MachineBasicBlock::iterator LastZeroDepthPt = FirstNonPHI;
   bool SawZeroDepth = true;
 
-  for (MachineBasicBlock::iterator It = DstBB.begin(); It != FirstTerm; ++It) {
-    unsigned Opc = It->getOpcode();
-    if (Opc == SetupOpc) {
-      if (CallFrameDepth == 0)
-        LastZeroDepthPt = It;
-      ++CallFrameDepth;
-    } else if (Opc == DestroyOpc) {
-      if (CallFrameDepth > 0)
-        --CallFrameDepth;
-      if (CallFrameDepth == 0)
-        LastZeroDepthPt = std::next(It);
+  if (!HasReservedCallFrame) {
+    for (MachineBasicBlock::iterator It = DstBB.begin(); It != FirstTerm;
+         ++It) {
+      unsigned Opc = It->getOpcode();
+      if (Opc == SetupOpc) {
+        if (CallFrameDepth == 0)
+          LastZeroDepthPt = It;
+        ++CallFrameDepth;
+      } else if (Opc == DestroyOpc) {
+        if (CallFrameDepth > 0)
+          --CallFrameDepth;
+        if (CallFrameDepth == 0)
+          LastZeroDepthPt = std::next(It);
+      }
     }
   }
 
@@ -630,12 +680,23 @@ MachineRegionSchedulerImpl::analyzeDstBlock(MachineBasicBlock &DstBB) const {
   }
 
   // Record instructions strictly before SafeInsertPt and estimate critical
-  // depth and open issue slots in DstBB.
+  // depth and open issue slots in DstBB. If DstBB contains a call before
+  // SafeInsertPt, the call terminates its instruction group, so only
+  // instructions after the last call compete for issue slots at SafeInsertPt
+  // (while all pre-call defs are already ready at cycle 0 of the post-call
+  // tail).
+  MachineBasicBlock::iterator TailStart = DstBB.begin();
+  for (MachineBasicBlock::iterator It = DstBB.begin();
+       It != State.SafeInsertPt; ++It) {
+    State.InstsBeforeInsertPt.insert(&*It);
+    if (It->isCall())
+      TailStart = std::next(It);
+  }
+
   unsigned MaxDepth = 1;
   unsigned NumOps = 0;
 
-  for (MachineBasicBlock::iterator It = DstBB.begin(); It != DstBB.end();
-       ++It) {
+  for (MachineBasicBlock::iterator It = TailStart; It != DstBB.end(); ++It) {
     const MachineInstr &MI = *It;
     if (!isCountableOp(MI))
       continue;
@@ -667,11 +728,6 @@ MachineRegionSchedulerImpl::analyzeDstBlock(MachineBasicBlock &DstBB) const {
       if (MO.isReg() && MO.getReg().isVirtual())
         State.LocalReadyCycle[MO.getReg()] = StartCycle + std::max(1u, Lat);
     }
-  }
-
-  for (MachineBasicBlock::iterator It = DstBB.begin();
-       It != State.SafeInsertPt; ++It) {
-    State.InstsBeforeInsertPt.insert(&*It);
   }
 
   State.NumOps = NumOps;
@@ -716,7 +772,8 @@ void MachineRegionSchedulerImpl::computeReachableProbs(
     if (I != DstIdx && (U->isEHPad() || U->isInlineAsmBrIndirectTarget()))
       continue;
 
-    if (I != DstIdx && P >= MinProb &&
+    bool IsColdDirectSucc = P >= 0.03 && DstBB->isSuccessor(U);
+    if (I != DstIdx && (P >= MinProb || IsColdDirectSucc) &&
         MDT.dominates(DstBB, U) && MLI.getLoopFor(U) == Reg.Loop) {
       ReachableOrder.push_back(I);
       ScannedInsts += U->size();
@@ -815,16 +872,20 @@ MachineRegionSchedulerImpl::analyzePath(const DstBlockState &Dst,
       const MachineInstr &MI = *It;
       unsigned Opc = MI.getOpcode();
       if (Opc == SetupOpc) {
-        ++FrameDepth;
-        Summary.HasPhysRegBarrierBetween = true;
+        if (!HasReservedCallFrame) {
+          ++FrameDepth;
+          Summary.HasPhysRegBarrierBetween = true;
+        }
         continue;
       }
       if (Opc == DestroyOpc) {
-        if (FrameDepth == 0)
-          UnbalancedCallFrame = true;
-        else
-          --FrameDepth;
-        Summary.HasPhysRegBarrierBetween = true;
+        if (!HasReservedCallFrame) {
+          if (FrameDepth == 0)
+            UnbalancedCallFrame = true;
+          else
+            --FrameDepth;
+          Summary.HasPhysRegBarrierBetween = true;
+        }
         continue;
       }
       if (MI.isLifetimeMarker()) {
@@ -835,9 +896,9 @@ MachineRegionSchedulerImpl::analyzePath(const DstBlockState &Dst,
         continue;
       if (MI.isCall())
         Summary.HasCallBetween = true;
-      if (isMemBarrierInst(MI))
+      if (isMemBarrierInst(MI, TII, HasReservedCallFrame))
         Summary.HasMemBarrierBetween = true;
-      if (isPhysRegBarrierInst(MI, TII))
+      if (isPhysRegBarrierInst(MI, TII, HasReservedCallFrame))
         Summary.HasPhysRegBarrierBetween = true;
       if (MI.mayStore() && !Summary.HasMemBarrierBetween)
         Summary.InterveningStores.push_back(&MI);
@@ -882,6 +943,40 @@ void MachineRegionSchedulerImpl::recordCrossBlockALAT(
   ++BlockActiveALAT[HomeBB.getNumber()];
 }
 
+bool MachineRegionSchedulerImpl::shouldPreserveDiamondCmp(
+    const MachineInstr &MI, const MachineBasicBlock &HomeBB) const {
+  if (!RegionSchedPreserveDiamondCmp || !MI.isCompare() ||
+      HomeBB.succ_size() != 2)
+    return false;
+  bool FeedsHomeBranch = false;
+  for (const MachineOperand &MO : MI.all_defs()) {
+    if (!MO.isReg() || !MO.getReg().isVirtual() || MO.isDead())
+      continue;
+    for (const MachineInstr &User : MRI.use_nodbg_instructions(MO.getReg())) {
+      if (User.getParent() == &HomeBB && User.isBranch()) {
+        FeedsHomeBranch = true;
+        break;
+      }
+    }
+    if (FeedsHomeBranch)
+      break;
+  }
+  if (!FeedsHomeBranch)
+    return false;
+  auto SIt = HomeBB.succ_begin();
+  const MachineBasicBlock *S0 = *SIt++;
+  const MachineBasicBlock *S1 = *SIt;
+  auto isSmallArm = [](const MachineBasicBlock *B) {
+    return B->size() <= 14 && B->succ_size() <= 1;
+  };
+  return (isSmallArm(S0) && isSmallArm(S1) &&
+          ((S0->succ_empty() && S1->succ_empty()) ||
+           (!S0->succ_empty() && !S1->succ_empty() &&
+            *S0->succ_begin() == *S1->succ_begin()))) ||
+         (isSmallArm(S0) && !S0->succ_empty() && *S0->succ_begin() == S1) ||
+         (isSmallArm(S1) && !S1->succ_empty() && *S1->succ_begin() == S0);
+}
+
 bool MachineRegionSchedulerImpl::classifyHoistableInst(
     const MachineInstr &MI, const MachineBasicBlock &HomeBB, double Prob,
     bool IsUncondReach, LoadAliasStatus AliasStatus,
@@ -906,40 +1001,8 @@ bool MachineRegionSchedulerImpl::classifyHoistableInst(
   // When a compare directly feeds a conditional branch of a small diamond/
   // hammock header, keeping it in HomeBB preserves single-block complement
   // predicate discovery for downstream hyperblock IfConversion.
-  if (RegionSchedPreserveDiamondCmp && MI.isCompare() &&
-      HomeBB.succ_size() == 2) {
-    bool FeedsHomeBranch = false;
-    for (const MachineOperand &MO : MI.all_defs()) {
-      if (!MO.isReg() || !MO.getReg().isVirtual() || MO.isDead())
-        continue;
-      for (const MachineInstr &User : MRI.use_nodbg_instructions(MO.getReg())) {
-        if (User.getParent() == &HomeBB && User.isBranch()) {
-          FeedsHomeBranch = true;
-          break;
-        }
-      }
-      if (FeedsHomeBranch)
-        break;
-    }
-    if (FeedsHomeBranch) {
-      auto SIt = HomeBB.succ_begin();
-      const MachineBasicBlock *S0 = *SIt++;
-      const MachineBasicBlock *S1 = *SIt;
-      auto isSmallArm = [](const MachineBasicBlock *B) {
-        return B->size() <= 14 && B->succ_size() <= 1;
-      };
-      // Diamond (S0 and S1 share a join or both return) or triangle.
-      bool IsDiamondOrTri =
-          (isSmallArm(S0) && isSmallArm(S1) &&
-           ((S0->succ_empty() && S1->succ_empty()) ||
-            (!S0->succ_empty() && !S1->succ_empty() &&
-             *S0->succ_begin() == *S1->succ_begin()))) ||
-          (isSmallArm(S0) && !S0->succ_empty() && *S0->succ_begin() == S1) ||
-          (isSmallArm(S1) && !S1->succ_empty() && *S1->succ_begin() == S0);
-      if (IsDiamondOrTri)
-        return false;
-    }
-  }
+  if (shouldPreserveDiamondCmp(MI, HomeBB))
+    return false;
 
   if (MI.mayLoad()) {
     if (AliasStatus == LoadAliasStatus::Blocked)
@@ -1001,7 +1064,9 @@ bool MachineRegionSchedulerImpl::checkReservedPhysRegInvariant(
   auto modifies = [&](const MachineInstr &MI) -> bool {
     if (MI.isDebugInstr() || MI.isMetaInstruction() || MI.isPosition())
       return false;
-    if (isPhysRegBarrierInst(MI, TII))
+    if (HasReservedCallFrame && isCallFramePseudo(MI, TII))
+      return false;
+    if (isPhysRegBarrierInst(MI, TII, HasReservedCallFrame))
       return true;
     return MI.modifiesRegister(PhysReg, &TRI);
   };
@@ -1242,20 +1307,37 @@ bool MachineRegionSchedulerImpl::scoreCandidate(
       (DstIssueEnd > Dst.CritDepth) ? (DstIssueEnd - Dst.CritDepth) : 0;
   const double MinCycleExtProb =
       static_cast<double>(RegionSchedCycleExtProbPct) / 100.0;
-  if (CycleExt > 0 &&
-      (!Cand.IsLoad || Cand.SpecKind != TargetInstrInfo::SpecLoadKind::None) &&
-      Cand.Prob < MinCycleExtProb)
-    return false;
+  if (CycleExt > 0) {
+    if (Cand.IsLoad) {
+      if (Cand.SpecKind != TargetInstrInfo::SpecLoadKind::None) {
+        // When DstBB has open issue slots (e.g., a 1-cycle cmp+br.cond block),
+        // permit a 1-cycle extension for a dependent speculative load chain.
+        bool AllowShortLoadExt =
+            Dst.FreeSlots > 0 && CycleExt == 1 && Cand.Prob >= 0.30;
+        if (!AllowShortLoadExt && Cand.Prob < MinCycleExtProb)
+          return false;
+      }
+    } else {
+      bool AllowAddrForLoad =
+          FeedsLoad && Dst.FreeSlots > 0 && CycleExt == 1 && Cand.Prob >= 0.50;
+      if (!AllowAddrForLoad && Cand.Prob < MinCycleExtProb)
+        return false;
+    }
+  }
 
   // Check slot availability: if DstBB is already full, only allow high-prob
-  // multi-cycle safe loads that hide real memory latency.
+  // loads that start memory latency earlier.
   if (Dst.FreeSlots == 0) {
-    if (!Cand.IsLoad || Lat < 2 || Cand.Prob < 0.65)
+    if (!Cand.IsLoad || Cand.Prob < 0.65)
+      return false;
+    if (Cand.SpecKind != TargetInstrInfo::SpecLoadKind::None && Lat < 2 &&
+        Cand.Prob < 0.75)
       return false;
   }
 
   // Enforce per-pressure-set soft cap across {B_dst} U BetweenBlocks.
   double RegPenalty = 0.0;
+  int MaxPSetDelta = 0;
   const double CapFrac =
       static_cast<double>(RegionSchedPressureCapPct) / 100.0;
   const double LowProbCapFrac = std::min(CapFrac, 0.70);
@@ -1265,6 +1347,7 @@ bool MachineRegionSchedulerImpl::scoreCandidate(
   for (auto &[PSet, Delta] : DeltaByPSet) {
     if (Delta == 0)
       continue;
+    MaxPSetDelta = std::max(MaxPSetDelta, Delta);
     OutScored.PSetDeltas.push_back({PSet, Delta});
     if (Delta > 0) {
       unsigned Limit = getEffectivePSetLimit(PSet);
@@ -1287,7 +1370,24 @@ bool MachineRegionSchedulerImpl::scoreCandidate(
     }
   }
 
-  double CritHeight = static_cast<double>(Lat);
+  // Low-probability non-load ops (e.g., constants/moves from early-return
+  // targets) are only hoisted as zero-cycle-extension open-slot fillers.
+  // Very cold direct-successor targets (P < MinProb) may only hoist zero-use
+  // constant materializers into open slots of DstBB.
+  const double MinProb = static_cast<double>(RegionSchedMinProbPct) / 100.0;
+  if (Cand.Prob < MinProb) {
+    if (Cand.IsLoad || !UniqueUses.empty() || CycleExt > 0 ||
+        Dst.FreeSlots == 0 || ChainDepth > 1 || MaxPSetDelta > 1)
+      return false;
+  } else if (!Cand.IsLoad && Cand.Prob < 0.25) {
+    if (CycleExt > 0 || Dst.FreeSlots == 0 || ChainDepth > 1 ||
+        MaxPSetDelta > 1)
+      return false;
+  }
+
+  double EffLat = Cand.IsLoad ? std::max<double>(Lat, 2.0)
+                              : static_cast<double>(Lat);
+  double CritHeight = EffLat;
   if (Cand.IsLoad)
     CritHeight += 1.5;
   if (FeedsLoad)
@@ -1296,14 +1396,19 @@ bool MachineRegionSchedulerImpl::scoreCandidate(
     CritHeight += 1.0;
 
   double SlotBonus = (Dst.FreeSlots > 0) ? 2.0 : 0.5;
+  double CycleExtPenalty =
+      (Cand.IsLoad && Dst.FreeSlots > 0 && CycleExt == 1)
+          ? 0.5
+          : 1.5 * static_cast<double>(CycleExt);
   double ChainPenalty =
-      0.25 * static_cast<double>(ChainDepth - 1) + 1.5 * static_cast<double>(CycleExt);
+      0.25 * static_cast<double>(ChainDepth - 1) + CycleExtPenalty;
   double SpecCost = 0.0;
   if (Cand.SpecKind == TargetInstrInfo::SpecLoadKind::DataSpec)
+    SpecCost = 0.45;
+  else if (Cand.SpecKind == TargetInstrInfo::SpecLoadKind::ControlDataSpec)
+    SpecCost = 0.65;
+  else if (Cand.SpecKind == TargetInstrInfo::SpecLoadKind::ControlSpec)
     SpecCost = 1.0;
-  else if (Cand.SpecKind == TargetInstrInfo::SpecLoadKind::ControlSpec ||
-           Cand.SpecKind == TargetInstrInfo::SpecLoadKind::ControlDataSpec)
-    SpecCost = 1.5;
   double Priority =
       CritHeight * Cand.Prob + SlotBonus - RegPenalty - ChainPenalty - SpecCost;
 
@@ -1368,8 +1473,9 @@ MachineInstr *MachineRegionSchedulerImpl::findSpecDependentALU(
     if (It->isDebugInstr() || It->isMetaInstruction() || It->isPosition())
       continue;
     unsigned Opc = It->getOpcode();
-    if (It->isCall() || Opc == SetupOpc || Opc == DestroyOpc ||
-        isPhysRegBarrierInst(*It, TII))
+    if (It->isCall() ||
+        (!HasReservedCallFrame && (Opc == SetupOpc || Opc == DestroyOpc)) ||
+        isPhysRegBarrierInst(*It, TII, HasReservedCallFrame))
       return nullptr;
   }
   if (!FoundAluAfterLoad)
@@ -1637,20 +1743,24 @@ bool MachineRegionSchedulerImpl::scheduleDstBlock(const AcyclicRegion &Reg,
     for (MachineInstr &MI : *HomeBB) {
       unsigned Opc = MI.getOpcode();
       if (Opc == SetupOpc) {
-        ++CallFrameDepth;
-        SawPhysBarrierInHome = true;
+        if (!HasReservedCallFrame) {
+          ++CallFrameDepth;
+          SawPhysBarrierInHome = true;
+        }
         continue;
       }
       if (Opc == DestroyOpc) {
-        if (CallFrameDepth == 0) {
-          // HomeBB closes an unbalanced cross-BB call-frame bracket; discard
-          // any instructions collected from inside that bracket and stop.
-          while (!Eligible.empty() && Eligible.back().HomeBB == HomeBB)
-            Eligible.pop_back();
-          break;
+        if (!HasReservedCallFrame) {
+          if (CallFrameDepth == 0) {
+            // HomeBB closes an unbalanced cross-BB call-frame bracket; discard
+            // any instructions collected from inside that bracket and stop.
+            while (!Eligible.empty() && Eligible.back().HomeBB == HomeBB)
+              Eligible.pop_back();
+            break;
+          }
+          --CallFrameDepth;
+          SawPhysBarrierInHome = true;
         }
-        --CallFrameDepth;
-        SawPhysBarrierInHome = true;
         continue;
       }
 
@@ -1692,9 +1802,9 @@ bool MachineRegionSchedulerImpl::scheduleDstBlock(const AcyclicRegion &Reg,
         }
       }
 
-      if (isMemBarrierInst(MI))
+      if (isMemBarrierInst(MI, TII, HasReservedCallFrame))
         SawMemBarrierInHome = true;
-      if (isPhysRegBarrierInst(MI, TII))
+      if (isPhysRegBarrierInst(MI, TII, HasReservedCallFrame))
         SawPhysBarrierInHome = true;
       if (MI.mayStore() && !SawMemBarrierInHome)
         HomeStoresBefore.push_back(&MI);
@@ -1781,10 +1891,10 @@ bool MachineRegionSchedulerImpl::scheduleIntraBlockDataSpec(
     Insts.push_back(&MI);
 
     unsigned Opc = MI.getOpcode();
-    if (Opc == SetupOpc)
+    if (!HasReservedCallFrame && Opc == SetupOpc)
       ++CurFrameDepth;
     FrameDepth.push_back(CurFrameDepth);
-    if (Opc == DestroyOpc) {
+    if (!HasReservedCallFrame && Opc == DestroyOpc) {
       if (CurFrameDepth > 0) {
         --CurFrameDepth;
       } else {
@@ -1802,7 +1912,8 @@ bool MachineRegionSchedulerImpl::scheduleIntraBlockDataSpec(
 
     const bool IsBarrier =
         MI.isCall() || MI.isLifetimeMarker() || MI.isTerminator() ||
-        isMemBarrierInst(MI) || isPhysRegBarrierInst(MI, TII) ||
+        isMemBarrierInst(MI, TII, HasReservedCallFrame) ||
+        isPhysRegBarrierInst(MI, TII, HasReservedCallFrame) ||
         TII.isSchedulingBoundary(MI, &MBB, MF);
 
     unsigned StartCyc = CurEpochBaseCycle;
@@ -2021,7 +2132,8 @@ bool MachineRegionSchedulerImpl::scheduleIntraBlockDataSpec(
 
     unsigned LatestDefIdx = N;
     unsigned MinLegalIdx = computeMinIdxFromUses(LatestDefIdx);
-    while (LoadLat >= 4 && AddrIndices.size() < 2 && LatestDefIdx < I &&
+    const unsigned MaxAddrOps = (LoadLat >= 4) ? 2u : 1u;
+    while (AddrIndices.size() < MaxAddrOps && LatestDefIdx < I &&
            hasStoreBefore(LatestDefIdx) &&
            isHoistableIntraAddrOp(LatestDefIdx, EpochStartIdx[I], I)) {
       SmallVector<MCRegister, 2> ExtraPhys;
@@ -2262,9 +2374,460 @@ bool MachineRegionSchedulerImpl::scheduleIntraBlockDataSpec(
   return Changed;
 }
 
+bool MachineRegionSchedulerImpl::canMergeSiblingOperands(
+    const MachineInstr &IA, const MachineInstr &IB,
+    SmallVectorImpl<std::pair<Register, Register>> &DefPairs) const {
+  DefPairs.clear();
+  if (IA.getOpcode() != IB.getOpcode() ||
+      IA.getNumOperands() != IB.getNumOperands())
+    return false;
+
+  for (unsigned K = 0, E = IA.getNumOperands(); K != E; ++K) {
+    const MachineOperand &MOA = IA.getOperand(K);
+    const MachineOperand &MOB = IB.getOperand(K);
+    if (MOA.isRegMask() || MOB.isRegMask() || MOA.isTied() || MOB.isTied())
+      return false;
+
+    if (MOA.isReg() || MOB.isReg()) {
+      if (!MOA.isReg() || !MOB.isReg() || MOA.isDef() != MOB.isDef() ||
+          MOA.isImplicit() != MOB.isImplicit() ||
+          MOA.isUndef() != MOB.isUndef())
+        return false;
+      if (MOA.isDef()) {
+        if (MOA.isEarlyClobber() || MOB.isEarlyClobber())
+          return false;
+        Register RegA = MOA.getReg();
+        Register RegB = MOB.getReg();
+        if (!RegA.isValid() || !RegB.isValid())
+          return false;
+        if (RegA.isPhysical() || RegB.isPhysical()) {
+          if (RegA != RegB || !MOA.isDead() || !MOB.isDead() ||
+              !TRI.isConstantPhysReg(RegA.asMCReg()))
+            return false;
+          continue;
+        }
+        if (MOA.getSubReg() != 0 || MOB.getSubReg() != 0 || MOA.isDead() ||
+            MOB.isDead() || MRI.use_nodbg_empty(RegA) ||
+            MRI.use_nodbg_empty(RegB))
+          return false;
+        const TargetRegisterClass *CommonRC =
+            TRI.getCommonSubClass(MRI.getRegClass(RegA), MRI.getRegClass(RegB));
+        if (!CommonRC || !TII.isSafeToMoveRegClassDefs(CommonRC))
+          return false;
+        DefPairs.push_back({RegA, RegB});
+        continue;
+      }
+      if (MOA.isUndef() || !MOA.isIdenticalTo(MOB))
+        return false;
+      continue;
+    }
+
+    if (!MOA.isIdenticalTo(MOB))
+      return false;
+  }
+
+  return !DefPairs.empty() && DefPairs.size() <= 2;
+}
+
+bool MachineRegionSchedulerImpl::isSiblingMergeableInst(
+    const MachineInstr &MI, const MachineBasicBlock &ArmBB, bool SawTrapInArm,
+    bool SawMemBarrierInArm, ArrayRef<const MachineInstr *> ArmStores,
+    bool DstHasMemBarrier, ArrayRef<const MachineInstr *> DstTailStores) const {
+  if (MI.isPHI() || MI.isDebugInstr() || MI.isMetaInstruction() ||
+      MI.isPosition() || MI.isLabel() || MI.isTerminator() || MI.isBranch() ||
+      MI.isReturn() || MI.isCall() || MI.isInlineAsm() || MI.isConvergent() ||
+      MI.hasUnmodeledSideEffects() || MI.isBundled() || MI.mayStore() ||
+      MI.hasOrderedMemoryRef() || MI.isCopy() || MI.isTransient() ||
+      MI.mayRaiseFPException() || MI.getFlag(MachineInstr::NoMerge) ||
+      MI.getFlag(MachineInstr::FrameSetup) ||
+      MI.getFlag(MachineInstr::FrameDestroy) || TII.isPredicated(MI))
+    return false;
+
+  if (isCallFramePseudo(MI, TII))
+    return false;
+
+  if (!TII.isSafeToMove(MI, &ArmBB, MF) ||
+      TII.isSchedulingBoundary(MI, &ArmBB, MF))
+    return false;
+
+  if (shouldPreserveDiamondCmp(MI, ArmBB))
+    return false;
+
+  if (!MI.mayLoad())
+    return TII.isSafeToSpeculateALU(MI);
+
+  // Restrict sibling load merging to plain target-validated scalar loads
+  // (excluding target-special loads such as fill/advanced/speculative/pair
+  // loads).
+  const bool IsSafeAddr = TII.isSafeMemoryAddress(MI, MF);
+  if (!IsSafeAddr &&
+      !TII.canSpeculateLoad(MI, TargetInstrInfo::SpecLoadKind::DataSpec))
+    return false;
+
+  if (!MI.hasOneMemOperand())
+    return false;
+  const MachineMemOperand *MMO = *MI.memoperands_begin();
+  if (!MMO || !MMO->isLoad() || MMO->isStore() || !MMO->isUnordered() ||
+      MMO->isVolatile())
+    return false;
+
+  if (!MI.isDereferenceableInvariantLoad()) {
+    if (DstHasMemBarrier || SawMemBarrierInArm)
+      return false;
+    BatchAAResults *AA = BAA ? &*BAA : nullptr;
+    for (const MachineInstr *St : DstTailStores)
+      if (MI.mayAlias(AA, *St, /*UseTBAA=*/true))
+        return false;
+    for (const MachineInstr *St : ArmStores)
+      if (MI.mayAlias(AA, *St, /*UseTBAA=*/true))
+        return false;
+  }
+
+  if (!IsSafeAddr && SawTrapInArm)
+    return false;
+
+  return true;
+}
+
+bool MachineRegionSchedulerImpl::checkSiblingMergePressure(
+    const MachineInstr &IA, const MachineInstr &IB,
+    ArrayRef<std::pair<Register, Register>> DefPairs,
+    const MachineBasicBlock &DstBB, double CapFrac,
+    SmallDenseMap<int, int, 4> &DeltaByPSet) const {
+  DeltaByPSet.clear();
+  for (auto [RegA, RegB] : DefPairs) {
+    const TargetRegisterClass *CommonRC =
+        TRI.getCommonSubClass(MRI.getRegClass(RegA), MRI.getRegClass(RegB));
+    const int *PSets = TRI.getRegClassPressureSets(CommonRC);
+    for (const int *P = PSets; PSets && *P != -1; ++P)
+      DeltaByPSet[*P] += 1;
+  }
+
+  SmallVector<Register, 4> UniqueUses;
+  for (const MachineOperand &MO : IA.all_uses()) {
+    if (!MO.isReg() || !MO.getReg().isVirtual() || MO.isUndef())
+      continue;
+    Register U = MO.getReg();
+    if (llvm::is_contained(UniqueUses, U))
+      continue;
+    UniqueUses.push_back(U);
+    bool OnlyUsedByPair = true;
+    for (const MachineInstr &User : MRI.use_nodbg_instructions(U)) {
+      if (&User != &IA && &User != &IB) {
+        OnlyUsedByPair = false;
+        break;
+      }
+    }
+    if (OnlyUsedByPair) {
+      const int *PSets = TRI.getRegClassPressureSets(MRI.getRegClass(U));
+      for (const int *P = PSets; PSets && *P != -1; ++P)
+        DeltaByPSet[*P] -= 1;
+    }
+  }
+
+  for (auto &[PSet, Delta] : DeltaByPSet) {
+    if (Delta <= 0)
+      continue;
+    unsigned Limit = getEffectivePSetLimit(PSet);
+    unsigned SoftCap =
+        std::max(1u, static_cast<unsigned>(std::floor(Limit * CapFrac)));
+    if (static_cast<unsigned>(std::max(0, liveAt(DstBB.getNumber(), PSet)) +
+                              Delta) > SoftCap)
+      return false;
+  }
+  return true;
+}
+
+void MachineRegionSchedulerImpl::commitSiblingMerge(
+    MachineInstr &IA, MachineInstr &IB,
+    ArrayRef<std::pair<Register, Register>> DefPairs, bool DropPoisonFlags,
+    MachineBasicBlock &SuccA, DstBlockState &Dst,
+    const SmallDenseMap<int, int, 4> &DeltaByPSet) {
+  MachineBasicBlock &DstBB = *Dst.MBB;
+
+  uint32_t CommonMIFlags = IA.getFlags() & IB.getFlags();
+  if (DropPoisonFlags)
+    CommonMIFlags &= ~MachineInstr::getPoisonGeneratingFlags();
+  IA.setFlags(CommonMIFlags);
+
+  if (IA.mayLoad()) {
+    const MachineMemOperand *MA = *IA.memoperands_begin();
+    const MachineMemOperand *MB = *IB.memoperands_begin();
+    if (MA->getAlign() != MB->getAlign() || MA->getFlags() != MB->getFlags() ||
+        MA->getAAInfo() != MB->getAAInfo() ||
+        MA->getRanges() != MB->getRanges() ||
+        MA->getPointerInfo().V != MB->getPointerInfo().V ||
+        MA->getPointerInfo().StackID != MB->getPointerInfo().StackID ||
+        MA->getOffset() != MB->getOffset()) {
+      MachineMemOperand::Flags CommonFlags = MA->getFlags() & MB->getFlags();
+      Align CommonAlign = std::min(MA->getAlign(), MB->getAlign());
+      AAMDNodes CommonAA = (MA->getAAInfo() == MB->getAAInfo())
+                               ? MA->getAAInfo()
+                               : AAMDNodes();
+      const MDNode *CommonRanges =
+          (MA->getRanges() == MB->getRanges()) ? MA->getRanges() : nullptr;
+      MachinePointerInfo CommonPtr =
+          (MA->getPointerInfo().V == MB->getPointerInfo().V &&
+           MA->getPointerInfo().StackID == MB->getPointerInfo().StackID &&
+           MA->getOffset() == MB->getOffset())
+              ? MA->getPointerInfo()
+              : MachinePointerInfo(MA->getAddrSpace());
+      IA.setMemRefs(MF, {MF.getMachineMemOperand(
+                            CommonPtr, CommonFlags, MA->getSize(), CommonAlign,
+                            MMOMetadata(CommonAA, CommonRanges))});
+    }
+  }
+
+  for (MachineOperand &MO : IA.all_uses()) {
+    if (!MO.isReg() || !MO.getReg().isValid())
+      continue;
+    MO.setIsKill(false);
+    if (MO.getReg().isVirtual())
+      MRI.clearKillFlags(MO.getReg());
+  }
+
+  for (auto [RegA, RegB] : DefPairs) {
+    const TargetRegisterClass *Constrained =
+        MRI.constrainRegClass(RegA, MRI.getRegClass(RegB));
+    assert(Constrained && "getCommonSubClass verified compatibility");
+    (void)Constrained;
+    MRI.replaceRegWith(RegB, RegA);
+    MRI.clearKillFlags(RegA);
+  }
+
+  DstBB.splice(Dst.SafeInsertPt, &SuccA, &IA);
+  IA.setDebugLoc(DebugLoc());
+  IA.setDebugInstrNum(0);
+  IB.eraseFromParent();
+
+  Dst.InstsBeforeInsertPt.insert(&IA);
+  for (auto &[PSet, Delta] : DeltaByPSet)
+    liveAt(DstBB.getNumber(), PSet) += Delta;
+}
+
+bool MachineRegionSchedulerImpl::hoistCommonSiblingOps(
+    MachineBasicBlock &DstBB, MachineLoop *CurLoop) {
+  if (!RegionSchedEnableSiblingMerge || RegionSchedMaxSiblingMergePerBlock == 0)
+    return false;
+  if (DstBB.isEHPad() || !DstBB.isLegalToHoistInto() ||
+      DstBB.hasEHPadSuccessor() || DstBB.mayHaveInlineAsmBr() ||
+      DstBB.succ_size() != 2)
+    return false;
+
+  auto SIt = DstBB.succ_begin();
+  MachineBasicBlock *SuccA = *SIt++;
+  MachineBasicBlock *SuccB = *SIt;
+  if (SuccA == SuccB || SuccA == &DstBB || SuccB == &DstBB)
+    return false;
+  if (SuccA->pred_size() != 1 || SuccB->pred_size() != 1)
+    return false;
+  if (!MDT.properlyDominates(&DstBB, SuccA) ||
+      !MDT.properlyDominates(&DstBB, SuccB))
+    return false;
+  if (SuccA->hasAddressTaken() || SuccB->hasAddressTaken())
+    return false;
+  if (MLI.getLoopFor(SuccA) != CurLoop || MLI.getLoopFor(SuccB) != CurLoop)
+    return false;
+  if (SuccA->isEHPad() || SuccB->isEHPad() ||
+      SuccA->isInlineAsmBrIndirectTarget() ||
+      SuccB->isInlineAsmBrIndirectTarget())
+    return false;
+
+  DstBlockState Dst = analyzeDstBlock(DstBB);
+  if (!Dst.Valid)
+    return false;
+
+  const unsigned SetupOpc = TII.getCallFrameSetupOpcode();
+  const unsigned DestroyOpc = TII.getCallFrameDestroyOpcode();
+
+  bool DstTailHasCall = false;
+  bool DstTailHasMemBarrier = false;
+  bool DstTailHasPhysBarrier = false;
+  bool DstTailHasTrap = false;
+  SmallVector<const MachineInstr *, 8> DstTailStores;
+
+  for (MachineBasicBlock::const_iterator It = Dst.SafeInsertPt,
+                                         End = DstBB.end();
+       It != End; ++It) {
+    const MachineInstr &MI = *It;
+    if (MI.isDebugInstr() || MI.isMetaInstruction() || MI.isPosition())
+      continue;
+    if (isCallFramePseudo(MI, TII)) {
+      if (!HasReservedCallFrame) {
+        DstTailHasPhysBarrier = true;
+        DstTailHasTrap = true;
+      }
+      continue;
+    }
+    if (MI.isLifetimeMarker()) {
+      DstTailHasMemBarrier = true;
+      continue;
+    }
+    if (MI.isCall())
+      DstTailHasCall = true;
+    if (isMemBarrierInst(MI, TII, HasReservedCallFrame))
+      DstTailHasMemBarrier = true;
+    if (isPhysRegBarrierInst(MI, TII, HasReservedCallFrame))
+      DstTailHasPhysBarrier = true;
+    if (MI.mayStore())
+      DstTailStores.push_back(&MI);
+    if (!isPureBranchInst(MI))
+      DstTailHasTrap = true;
+  }
+  if (DstTailHasCall)
+    return false;
+
+  PathSummary EmptyPath;
+  EmptyPath.Valid = true;
+  EmptyPath.HasMemBarrierBetween = DstTailHasMemBarrier;
+  EmptyPath.HasPhysRegBarrierBetween = DstTailHasPhysBarrier;
+
+  struct ArmCandidate {
+    MachineInstr *MI = nullptr;
+    bool SawTrap = false;
+  };
+
+  auto collectArmCandidates = [&](MachineBasicBlock &ArmBB,
+                                  SmallVectorImpl<ArmCandidate> &Out) {
+    Out.clear();
+    int CallFrameDepth = 0;
+    bool SawMemBarrier = false;
+    bool SawPhysBarrier = false;
+    bool SawTrap = false;
+    SmallVector<const MachineInstr *, 8> ArmStores;
+    unsigned Scanned = 0;
+
+    for (MachineInstr &MI : ArmBB) {
+      unsigned Opc = MI.getOpcode();
+      if (Opc == SetupOpc) {
+        if (!HasReservedCallFrame) {
+          ++CallFrameDepth;
+          SawPhysBarrier = true;
+          SawTrap = true;
+        }
+        continue;
+      }
+      if (Opc == DestroyOpc) {
+        if (!HasReservedCallFrame) {
+          if (CallFrameDepth == 0) {
+            Out.clear();
+            break;
+          }
+          --CallFrameDepth;
+          SawPhysBarrier = true;
+        }
+        continue;
+      }
+      if (MI.isLifetimeMarker()) {
+        SawMemBarrier = true;
+        continue;
+      }
+      if (MI.isDebugInstr() || MI.isMetaInstruction() || MI.isPosition() ||
+          MI.isLabel() || MI.isPHI())
+        continue;
+      if (MI.isCall() || MI.isTerminator() || MI.isBranch())
+        break;
+      if (++Scanned > 24)
+        break;
+
+      if (CallFrameDepth == 0 &&
+          isSiblingMergeableInst(MI, ArmBB, SawTrap, SawMemBarrier, ArmStores,
+                                 DstTailHasMemBarrier, DstTailStores) &&
+          checkStaticOperands(MI, Dst, EmptyPath, ArmBB, SawPhysBarrier)) {
+        Out.push_back({&MI, SawTrap});
+      }
+
+      if (isMemBarrierInst(MI, TII, HasReservedCallFrame))
+        SawMemBarrier = true;
+      if (isPhysRegBarrierInst(MI, TII, HasReservedCallFrame))
+        SawPhysBarrier = true;
+      if (MI.mayStore() && !SawMemBarrier)
+        ArmStores.push_back(&MI);
+      if (MI.mayLoad() || MI.mayStore() || MI.hasUnmodeledSideEffects() ||
+          MI.isInlineAsm() || MI.mayRaiseFPException() ||
+          isMemBarrierInst(MI, TII, HasReservedCallFrame))
+        SawTrap = true;
+    }
+  };
+
+  const double CapFrac =
+      static_cast<double>(RegionSchedPressureCapPct) / 100.0;
+  bool Changed = false;
+  unsigned Merges = 0;
+
+  while (Merges < RegionSchedMaxSiblingMergePerBlock) {
+    SmallVector<ArmCandidate, 16> CandsA, CandsB;
+    collectArmCandidates(*SuccA, CandsA);
+    collectArmCandidates(*SuccB, CandsB);
+    if (CandsA.empty() || CandsB.empty())
+      break;
+
+    bool MergedOne = false;
+    SmallVector<std::pair<Register, Register>, 2> DefPairs;
+    SmallDenseMap<int, int, 4> DeltaByPSet;
+
+    for (const ArmCandidate &CA : CandsA) {
+      MachineInstr *IA = CA.MI;
+      unsigned DummyChain = 1;
+      if (!checkDataReadiness(*IA, Dst, DummyChain))
+        continue;
+
+      for (const ArmCandidate &CB : CandsB) {
+        MachineInstr *IB = CB.MI;
+        if (!canMergeSiblingOperands(*IA, *IB, DefPairs))
+          continue;
+
+        bool CrossedTrap = DstTailHasTrap || CA.SawTrap || CB.SawTrap;
+        if (IA->mayLoad()) {
+          const MachineMemOperand *MA = *IA->memoperands_begin();
+          const MachineMemOperand *MB = *IB->memoperands_begin();
+          if (MA->getSize() != MB->getSize() ||
+              MA->getAddrSpace() != MB->getAddrSpace())
+            continue;
+          if ((!TII.isSafeMemoryAddress(*IA, MF) ||
+               !TII.isSafeMemoryAddress(*IB, MF)) &&
+              CrossedTrap)
+            continue;
+        }
+
+        if (!checkSiblingMergePressure(*IA, *IB, DefPairs, DstBB, CapFrac,
+                                       DeltaByPSet))
+          continue;
+
+        LLVM_DEBUG(dbgs() << "MachineRegionScheduler: merging sibling ops from "
+                          << "%bb." << SuccA->getNumber() << " & %bb."
+                          << SuccB->getNumber() << " into %bb."
+                          << DstBB.getNumber() << ": " << *IA);
+
+        commitSiblingMerge(*IA, *IB, DefPairs, CrossedTrap, *SuccA, Dst,
+                           DeltaByPSet);
+
+        ++Merges;
+        ++NumSiblingOpsMerged;
+        ++NumInstsHoisted;
+        Changed = true;
+        MergedOne = true;
+        break;
+      }
+      if (MergedOne)
+        break;
+    }
+
+    if (!MergedOne)
+      break;
+  }
+
+  return Changed;
+}
+
 bool MachineRegionSchedulerImpl::scheduleRegion(const AcyclicRegion &Reg) {
   ++NumRegionsScheduled;
   bool Changed = false;
+  // First merge identical pure ops from sibling branch arms bottom-up so
+  // common prefixes collapse into dominating branch blocks before wavefront
+  // speculative hoisting runs top-down.
+  for (unsigned I = Reg.Blocks.size(); I > 0; --I)
+    Changed |= hoistCommonSiblingOps(*Reg.Blocks[I - 1], Reg.Loop);
   for (unsigned DstIdx = 0, N = Reg.Blocks.size(); DstIdx + 1 < N; ++DstIdx)
     Changed |= scheduleDstBlock(Reg, DstIdx);
   return Changed;

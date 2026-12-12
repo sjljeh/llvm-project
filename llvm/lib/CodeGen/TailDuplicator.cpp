@@ -534,23 +534,59 @@ bool TailDuplicator::shouldTailDuplicate(bool IsSimple,
   // When doing tail-duplication during layout, the block ordering is in flux,
   // so canFallThrough returns a result based on incorrect information and
   // should just be ignored.
-  if (!LayoutMode && TailBB.canFallThrough())
+  // Set the limit on the cost to duplicate. When optimizing for size,
+  // duplicate only one, because one branch instruction can be eliminated to
+  // compensate for the duplication.
+  const bool OptForSize = llvm::shouldOptimizeForSize(&TailBB, PSI, MBFI);
+  unsigned MaxDuplicateCount;
+  if (TailDupSize == 0)
+    MaxDuplicateCount = Opts->tail_dup_size;
+  else if (PreRegAlloc && !LayoutMode && Opts->tail_dup_size != 2)
+    MaxDuplicateCount = Opts->tail_dup_size;
+  else
+    MaxDuplicateCount = TailDupSize;
+  if (OptForSize)
+    MaxDuplicateCount = 1;
+
+  // When a target explicitly opts into pre-RA superblock tail-duplication via
+  // a non-zero TailDupSize, permit duplicating small true-diamond fallthrough
+  // join blocks (2..3 predecessors all sharing one common single predecessor
+  // Parent != TailBB). Because Parent strictly dominates every predecessor and
+  // TailBB, TailBB can never be a loop header and duplicating it into its
+  // predecessors can never create an irreducible cycle.
+  bool AllowSuperblockFallthrough = false;
+  if (PreRegAlloc && TailDupSize != 0 && !OptForSize &&
+      MaxDuplicateCount >= 2 && TailBB.pred_size() >= 2 &&
+      TailBB.pred_size() <= 3) {
+    MachineBasicBlock *CommonParent = nullptr;
+    bool IsTrueDiamondJoin = true;
+    for (MachineBasicBlock *PredBB : TailBB.predecessors()) {
+      if (PredBB == &TailBB || PredBB->pred_size() != 1) {
+        IsTrueDiamondJoin = false;
+        break;
+      }
+      MachineBasicBlock *Parent = *PredBB->pred_begin();
+      if (Parent == &TailBB || Parent == PredBB) {
+        IsTrueDiamondJoin = false;
+        break;
+      }
+      if (!CommonParent)
+        CommonParent = Parent;
+      else if (CommonParent != Parent) {
+        IsTrueDiamondJoin = false;
+        break;
+      }
+    }
+    if (IsTrueDiamondJoin && CommonParent &&
+        !llvm::is_contained(TailBB.predecessors(), CommonParent))
+      AllowSuperblockFallthrough = true;
+  }
+  if (!LayoutMode && TailBB.canFallThrough() && !AllowSuperblockFallthrough)
     return false;
 
   // Don't try to tail-duplicate single-block loops.
   if (TailBB.isSuccessor(&TailBB))
     return false;
-
-  // Set the limit on the cost to duplicate. When optimizing for size,
-  // duplicate only one, because one branch instruction can be eliminated to
-  // compensate for the duplication.
-  unsigned MaxDuplicateCount;
-  if (TailDupSize == 0)
-    MaxDuplicateCount = Opts->tail_dup_size;
-  else
-    MaxDuplicateCount = TailDupSize;
-  if (llvm::shouldOptimizeForSize(&TailBB, PSI, MBFI))
-    MaxDuplicateCount = 1;
 
   // If the block to be duplicated ends in an unanalyzable fallthrough, don't
   // duplicate it.
