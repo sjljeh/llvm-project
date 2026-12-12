@@ -290,6 +290,20 @@ public:
     return Parent;
   }
 
+  const MachineBasicBlock *
+  getScopeEntryForMBB(const MachineBasicBlock &MBB) const {
+    if (!FuncletRSEInfo.empty()) {
+      if (auto BIt = BlockToScopeEntry.find(&MBB);
+          BIt != BlockToScopeEntry.end())
+        return BIt->second;
+    }
+    return nullptr;
+  }
+
+  void eraseBlockFromScopeMap(const MachineBasicBlock *MBB) {
+    BlockToScopeEntry.erase(MBB);
+  }
+
   IA64ScopeRSEInfo getScopeRSEInfoForMBB(const MachineBasicBlock &MBB) const {
     if (!FuncletRSEInfo.empty()) {
       if (auto BIt = BlockToScopeEntry.find(&MBB);

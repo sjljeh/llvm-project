@@ -87,6 +87,7 @@
 #include <cstdint>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <string>
 #include <utility>
 
@@ -124,7 +125,13 @@ STATISTIC(NumBranchesCalibrated,
 STATISTIC(NumCrossBranchHoists,
           "Number of post-RA instructions hoisted across branches");
 STATISTIC(NumCrossBranchScratchRenames,
-          "Number of cross-branch hoists unlocked via scratch GR renaming");
+          "Number of cross-branch hoists unlocked via scratch GR/FR/PR renaming");
+STATISTIC(NumJoinBlockCompHoists,
+          "Number of join-block instructions hoisted via all-pred clones");
+STATISTIC(NumTinyEpilogueDups,
+          "Number of tiny return epilogues tail-duplicated into predecessors");
+STATISTIC(NumEmptyTrampolinesFolded,
+          "Number of empty unconditional-branch trampolines folded");
 STATISTIC(NumCondBranchCallCoIssues,
           "Number of fallthrough br.call ops co-issued with conditional branches");
 
@@ -133,6 +140,24 @@ using namespace llvm;
 static cl::opt<bool> EnablePostRACrossBranchHoist(
     "ia64-enable-postra-cross-branch-hoist", cl::init(true), cl::Hidden,
     cl::desc("Enable post-RA cross-branch global wavefront hoisting"));
+static cl::opt<bool> EnablePostRAJoinBlockHoist(
+    "ia64-enable-postra-join-hoist", cl::init(true), cl::Hidden,
+    cl::desc("Enable multi-predecessor join-block compensation hoisting"));
+static cl::opt<unsigned> JoinBlockHoistMaxPreds(
+    "ia64-join-hoist-max-preds", cl::init(3), cl::Hidden,
+    cl::desc("Maximum predecessors for join-block compensation hoisting"));
+static cl::opt<unsigned> JoinBlockHoistMaxOps(
+    "ia64-join-hoist-max-ops", cl::init(6), cl::Hidden,
+    cl::desc("Maximum ops hoisted per join block"));
+static cl::opt<bool> EnableTinyEpilogueDup(
+    "ia64-enable-tiny-epilogue-dup", cl::init(true), cl::Hidden,
+    cl::desc("Enable tiny shared epilogue tail-duplication"));
+static cl::opt<unsigned> TinyEpilogueMaxOps(
+    "ia64-tiny-epilogue-max-ops", cl::init(5), cl::Hidden,
+    cl::desc("Maximum real ops in a tiny shared epilogue for tail-duplication"));
+static cl::opt<bool> EnableFoldEmptyTrampolines(
+    "ia64-enable-fold-empty-trampolines", cl::init(true), cl::Hidden,
+    cl::desc("Fold single-instruction fallthrough unconditional branch blocks"));
 static cl::opt<bool> EnablePostRABranchCallCoIssue(
     "ia64-enable-postra-br-call-coissue", cl::init(true), cl::Hidden,
     cl::desc("Enable fallthrough br.call co-issue with conditional branches"));
@@ -148,9 +173,18 @@ static cl::opt<unsigned> CrossBranchMaxHops(
 static cl::opt<bool> EnableCrossBranchSafeLoads(
     "ia64-cross-branch-safe-loads", cl::init(true), cl::Hidden,
     cl::desc("Allow hoisting guaranteed-safe stack/GOT/CP loads across branches"));
+static cl::opt<bool> EnableCrossBranchHoistLdS(
+    "ia64-cross-branch-hoist-lds", cl::init(true), cl::Hidden,
+    cl::desc("Allow hoisting already-speculative ld.s across branches"));
+static cl::opt<bool> EnableCrossBranchPRRename(
+    "ia64-cross-branch-pr-rename", cl::init(true), cl::Hidden,
+    cl::desc("Enable on-demand volatile PR/FR renaming during cross-branch hoist"));
 static cl::opt<bool> EnableCrossBranchCoalesce4Op(
     "ia64-coalesce-4op-cycles", cl::init(true), cl::Hidden,
     cl::desc("Allow balanceCyclesBeforeDP to coalesce 2+2 into 4-op branch cycles"));
+static cl::opt<bool> EnableCoalesce13Cycles(
+    "ia64-coalesce-13-cycles", cl::init(true), cl::Hidden,
+    cl::desc("Allow balanceCyclesBeforeDP to coalesce 1+3 and 3+1 into 4-op cycles"));
 
 namespace llvm::IA64 {
 
@@ -2983,8 +3017,9 @@ class IA64VLIWBundlerScheduler {
   TargetSchedModel SchedModel;
   AliasAnalysis *AA;
   const MachineBranchProbabilityInfo *MBPI;
-  const MachineLoopInfo *MLI;
+  MachineLoopInfo *MLI;
   bool OptNone;
+  bool CFGChanged = false;
   SmallPtrSet<const MachineInstr *, 16> Pattern2CoIssueCalls;
 
   struct PlannedBundle {
@@ -3081,9 +3116,19 @@ class IA64VLIWBundlerScheduler {
     SmallVector<MachineBasicBlock::RegisterMaskPair, 16> OrigFallLiveIns;
   };
 
+  bool foldEmptyUncondTrampolines();
+
+  bool tailDuplicateTinyEpilogues();
+
   bool hoistAcrossBranchesGlobal(BatchAAResults *BatchAA,
                                  bool HasAnyControlSpecGR,
-                                 bool HasAnyControlSpecFP);
+                                 bool HasAnyControlSpecFP,
+                                 bool AllowHighFRRename);
+
+  bool hoistJoinBlocksAllPreds(BatchAAResults *BatchAA,
+                               bool HasAnyControlSpecGR,
+                               bool HasAnyControlSpecFP,
+                               bool AllowHighFRRename);
 
   bool coIssueFallthroughCalls(
       DenseMap<MachineBasicBlock *, CoIssuedCallRecord> &CoIssuedCalls);
@@ -3105,7 +3150,7 @@ class IA64VLIWBundlerScheduler {
 public:
   IA64VLIWBundlerScheduler(MachineFunction &MF, AliasAnalysis *AA,
                            const MachineBranchProbabilityInfo *MBPI,
-                           const MachineLoopInfo *MLI)
+                           MachineLoopInfo *MLI)
       : MF(MF), STI(MF.getSubtarget<IA64Subtarget>()), TII(*STI.getInstrInfo()),
         TRI(*STI.getRegisterInfo()), MRI(MF.getRegInfo()),
         Limits(getDispersalLimits(STI)), AA(AA), MBPI(MBPI), MLI(MLI),
@@ -3113,6 +3158,8 @@ public:
                 MF.getTarget().getOptLevel() == CodeGenOptLevel::None) {
     SchedModel.init(&STI);
   }
+
+  bool didModifyCFG() const { return CFGChanged; }
 
   bool run();
 };
@@ -3926,10 +3973,13 @@ void IA64VLIWBundlerScheduler::balanceCyclesBeforeDP(
       const unsigned K1 = static_cast<unsigned>(C1.Ops.size());
       bool DidMove = false;
 
-      // 0. Coalesce two adjacent cycles (K0 >= 2, K1 >= 2, K0 + K1 <= 6) into
-      //    one single 5/6-op cycle (or strictly fewer bundles, e.g. 4+2 -> 6,
-      //    2+4 -> 6, 3+3 -> 6) with zero latency regression.
-      if (!DidMove && K0 >= 2 && K1 >= 2 && K0 + K1 <= MaxCycleOps) {
+      // 0. Coalesce two adjacent cycles (K0 + K1 <= 6) into one single cycle
+      //    with zero latency regression and <= OrigBdls bundles (including
+      //    2+2 -> 4 and 1+3 / 3+1 -> 4 when enabled).
+      const bool Eligible0 =
+          (K0 >= 2 && K1 >= 2) ||
+          (EnableCoalesce13Cycles && ((K0 == 1 && K1 >= 3) || (K0 >= 3 && K1 == 1)));
+      if (!DidMove && Eligible0 && K0 + K1 <= MaxCycleOps) {
         bool AllCanMerge = true;
         bool AnyPRWriterInC0 = false;
         bool AnyLoadInC0 = false;
@@ -3971,9 +4021,10 @@ void IA64VLIWBundlerScheduler::balanceCyclesBeforeDP(
           if (tryBuildCycle(MergedOps, RunningChk, MergedPlan, AfterC1Chk)) {
             unsigned OrigBdls = C0.Plan.NumBundles + C1.Plan.NumBundles;
             bool SavesBundle = MergedPlan.NumBundles < OrigBdls;
-            unsigned MinMergeOps =
-                (EnableCrossBranchCoalesce4Op && cycleClosesEarly(C1)) ? 4U
-                                                                       : 5U;
+            bool Allow4Op =
+                (EnableCrossBranchCoalesce4Op && cycleClosesEarly(C1)) ||
+                (EnableCoalesce13Cycles && (K0 == 1 || K1 == 1));
+            unsigned MinMergeOps = Allow4Op ? 4U : 5U;
             bool SavesCycle = (MergedPlan.NumBundles == OrigBdls) &&
                               (K0 + K1 >= MinMergeOps) && !AnyLoadInC0;
             if ((SavesBundle || SavesCycle) &&
@@ -3993,9 +4044,9 @@ void IA64VLIWBundlerScheduler::balanceCyclesBeforeDP(
 
       // 0b. Pull all ops of C1 (including a branch/call/ret tail) up into C0
       //     when every op in C1 is already latency-ready at C0.IssueTime and
-      //     the merged cycle saves a bundle or turns two cycles into one 5/6-op
-      //     cycle with zero latency regression.
-      if (!DidMove && K0 >= 2 && K1 >= 2 && K0 + K1 <= MaxCycleOps &&
+      //     the merged cycle saves a bundle or turns two cycles into one
+      //     4..6-op cycle with zero latency regression.
+      if (!DidMove && Eligible0 && K0 + K1 <= MaxCycleOps &&
           !cycleClosesEarly(C0)) {
         bool AllCanPull = true;
         bool AnyPRWriterInC1 = false;
@@ -4036,9 +4087,10 @@ void IA64VLIWBundlerScheduler::balanceCyclesBeforeDP(
           if (tryBuildCycle(MergedOps, RunningChk, MergedPlan, AfterC0Chk)) {
             unsigned OrigBdls = C0.Plan.NumBundles + C1.Plan.NumBundles;
             bool SavesBundle = MergedPlan.NumBundles < OrigBdls;
-            unsigned MinMergeOps =
-                (EnableCrossBranchCoalesce4Op && cycleClosesEarly(C1)) ? 4U
-                                                                       : 5U;
+            bool Allow4Op =
+                (EnableCrossBranchCoalesce4Op && cycleClosesEarly(C1)) ||
+                (EnableCoalesce13Cycles && (K0 == 1 || K1 == 1));
+            unsigned MinMergeOps = Allow4Op ? 4U : 5U;
             bool SavesCycle = (MergedPlan.NumBundles == OrigBdls) &&
                               (K0 + K1 >= MinMergeOps);
             if ((SavesBundle || SavesCycle) &&
@@ -5440,7 +5492,9 @@ bool IA64VLIWBundlerScheduler::fillPredecessorNopSlots(
           isMemFenceOpc(PMI->getOpcode()) ||
           isSerializationOpc(PMI->getOpcode()) ||
           PMI->getDesc().isIndirectBranch() || IA64::isModSchedBranch(PTS) ||
-          IA64::isCountedBranch(PTS)) {
+          IA64::isCountedBranch(PTS) ||
+          (PMI->isBranch() &&
+           (PMI->getNumOperands() < 1 || !PMI->getOperand(0).isMBB()))) {
         PredHasDisallowed = true;
         break;
       }
@@ -8892,6 +8946,15 @@ static bool isVolatileScratchGR(MCRegister Reg) {
          (Reg >= IA64::R8 && Reg <= IA64::R11);
 }
 
+static bool isVolatileScratchFR(MCRegister Reg, bool AllowHighFRRename) {
+  return (Reg >= IA64::F6 && Reg <= IA64::F15) ||
+         (AllowHighFRRename && Reg >= IA64::F32 && Reg <= IA64::F127);
+}
+
+static bool isRenamableLocalPR(MCRegister Reg) {
+  return Reg >= IA64::P1 && Reg <= IA64::P15;
+}
+
 static bool isMovToNonRetBROpc(unsigned Opc) {
   switch (Opc) {
   case IA64::MOV_TO_BR:
@@ -9101,6 +9164,12 @@ static bool collectTrailingTerminators(
       return false;
     if (MI.isCall())
       return false; // Tail calls have RegMasks/ABI constraints; skip.
+    // Reject sibling tail-call branches targeting a symbol rather than an MBB
+    // (e.g. `(p) br.cond @callee` from PSEUDO_TAIL_CALL): they exit the
+    // function without appearing in MBB's CFG successor list.
+    if (MI.isBranch() && !MI.isReturn() &&
+        (MI.getNumOperands() < 1 || !MI.getOperand(0).isMBB()))
+      return false;
     if (MI.isReturn())
       HasReturn = true;
     if (extractInstQP(MI) == IA64::P0)
@@ -9129,8 +9198,9 @@ static MCRegister getRawLoadBasePtrReg(const MachineInstr &MI) {
 
 /// Return true if \p MI is a guaranteed non-trapping post-RA instruction safe
 /// to execute speculatively across a conditional branch (when its defs are
-/// dead on all alternate exits). Sets \p OutIsSafeLoad and \p OutIsInvariantLoad
-/// when \p MI is a guaranteed-dereferenceable, naturally-aligned load.
+/// dead on all alternate exits), or non-speculatively when \p AllowNonSpecLoads
+/// is true (unconditional single-successor edge with no preceding trap barrier).
+/// Sets \p OutIsSafeLoad and \p OutIsInvariantLoad when \p MI is a load.
 static bool isSpeculativelySafePostRAHoistOp(
     const MachineInstr &MI, const IA64InstrInfo &TII,
     const MachineRegisterInfo &MRI, const MachineFrameInfo &MFI,
@@ -9138,6 +9208,7 @@ static bool isSpeculativelySafePostRAHoistOp(
     const SmallSet<MCRegister, 16> &ProvenNonNaTGRs,
     const SmallSet<MCRegister, 16> &ProvenConstGPBase,
     const SmallSet<MCRegister, 16> &ProvenConstStackBase, bool AllowSafeLoads,
+    bool AllowSpecControlLoads, bool AllowNonSpecLoads,
     bool PredTailAllowsStackLoad, bool HasAnyControlSpecGR,
     bool HasAnyControlSpecFP, bool &OutIsSafeLoad, bool &OutIsInvariantLoad) {
   OutIsSafeLoad = false;
@@ -9168,55 +9239,102 @@ static bool isSpeculativelySafePostRAHoistOp(
     return false;
 
   if (MI.mayLoad()) {
-    if (!AllowSafeLoads || U != IA64::UnitM || MI.hasOrderedMemoryRef() ||
+    if (U != IA64::UnitM || MI.hasOrderedMemoryRef() ||
         isOrderedMemoryOp(MI, TII) || isLd8FillOpc(Opc) || IA64::isLdfp(TS) ||
-        IA64::getSpecKind(TS) != IA64::Spec_None || MI.getNumDefs() != 1 ||
-        MI.memoperands_empty())
+        MI.getNumDefs() != 1)
       return false;
-    MCRegister BaseR = getRawLoadBasePtrReg(MI);
-    if (!BaseR.isValid())
+
+    const auto SpecKind = IA64::getSpecKind(TS);
+    if (SpecKind == IA64::Spec_Control) {
+      // Hardware control-speculative loads (`ld*.s`) defer all data faults and
+      // NaT consumption into NaT/NaTVal on the destination register. Require
+      // unordered non-volatile memory semantics and SP stability.
+      if (!AllowSpecControlLoads || !PredTailAllowsStackLoad)
+        return false;
+      for (const MachineMemOperand *MMO : MI.memoperands()) {
+        if (!MMO->isLoad() || MMO->isStore() || MMO->isVolatile() ||
+            MMO->isAtomic() || !MMO->isUnordered())
+          return false;
+      }
+      OutIsSafeLoad = true;
+      OutIsInvariantLoad = false;
+    } else if (SpecKind != IA64::Spec_None) {
       return false;
-    // Require natural alignment, non-NaT constant base, and strict bounds so
-    // speculative loads can never raise unaligned, OOB, or NULL faults.
-    bool AllInvariant = true;
-    for (const MachineMemOperand *MMO : MI.memoperands()) {
-      if (!MMO->isLoad() || MMO->isStore() || MMO->isVolatile() ||
-          MMO->isAtomic() || !MMO->getSize().hasValue())
-        return false;
-      const uint64_t AccessBytes = MMO->getSize().getValue();
-      if (AccessBytes == 0 || AccessBytes > 8 || !isPowerOf2_64(AccessBytes) ||
-          MMO->getAlign().value() < AccessBytes)
-        return false;
-      const PseudoSourceValue *PSV = MMO->getPseudoValue();
-      if (!PSV)
-        return false;
-      if (PSV->isGOT()) {
-        if (!ProvenConstGPBase.contains(BaseR))
-          return false;
-        continue;
-      }
-      if (PSV->isConstantPool()) {
-        if (!ProvenConstGPBase.contains(BaseR) || MMO->getOffset() < 0)
-          return false;
-        continue;
-      }
-      AllInvariant = false;
-      if (PredTailAllowsStackLoad && ProvenConstStackBase.contains(BaseR)) {
-        if (const auto *FSV = dyn_cast<FixedStackPseudoSourceValue>(PSV)) {
-          int FI = FSV->getFrameIndex();
-          int64_t Off = MMO->getOffset();
-          int64_t ObjSize = MFI.getObjectSize(FI);
-          if (!MFI.isVariableSizedObjectIndex(FI) &&
-              !MFI.isDeadObjectIndex(FI) && Off >= 0 && ObjSize > 0 &&
-              static_cast<uint64_t>(Off) + AccessBytes <=
-                  static_cast<uint64_t>(ObjSize))
-            continue;
+    } else {
+      bool ProvenSafe = false;
+      bool AllInvariant = true;
+      if (AllowSafeLoads && !MI.memoperands_empty()) {
+        MCRegister BaseR = getRawLoadBasePtrReg(MI);
+        if (BaseR.isValid()) {
+          ProvenSafe = true;
+          for (const MachineMemOperand *MMO : MI.memoperands()) {
+            if (!MMO->isLoad() || MMO->isStore() || MMO->isVolatile() ||
+                MMO->isAtomic() || !MMO->getSize().hasValue()) {
+              ProvenSafe = false;
+              break;
+            }
+            const uint64_t AccessBytes = MMO->getSize().getValue();
+            if (AccessBytes == 0 || AccessBytes > 8 ||
+                !isPowerOf2_64(AccessBytes) ||
+                MMO->getAlign().value() < AccessBytes) {
+              ProvenSafe = false;
+              break;
+            }
+            const PseudoSourceValue *PSV = MMO->getPseudoValue();
+            if (!PSV) {
+              ProvenSafe = false;
+              break;
+            }
+            if (PSV->isGOT()) {
+              if (!ProvenConstGPBase.contains(BaseR)) {
+                ProvenSafe = false;
+                break;
+              }
+              continue;
+            }
+            if (PSV->isConstantPool()) {
+              if (!ProvenConstGPBase.contains(BaseR) || MMO->getOffset() < 0) {
+                ProvenSafe = false;
+                break;
+              }
+              continue;
+            }
+            AllInvariant = false;
+            if (PredTailAllowsStackLoad && ProvenConstStackBase.contains(BaseR)) {
+              if (const auto *FSV =
+                      dyn_cast<FixedStackPseudoSourceValue>(PSV)) {
+                int FI = FSV->getFrameIndex();
+                int64_t Off = MMO->getOffset();
+                int64_t ObjSize = MFI.getObjectSize(FI);
+                if (!MFI.isVariableSizedObjectIndex(FI) &&
+                    !MFI.isDeadObjectIndex(FI) && Off >= 0 && ObjSize > 0 &&
+                    static_cast<uint64_t>(Off) + AccessBytes <=
+                        static_cast<uint64_t>(ObjSize))
+                  continue;
+              }
+            }
+            ProvenSafe = false;
+            break;
+          }
         }
       }
-      return false;
+      if (ProvenSafe) {
+        OutIsSafeLoad = true;
+        OutIsInvariantLoad = AllInvariant;
+      } else if (AllowNonSpecLoads && PredTailAllowsStackLoad) {
+        // Non-speculative unconditional edge: allow regular unordered loads
+        // subject to full store-alias disambiguation.
+        for (const MachineMemOperand *MMO : MI.memoperands()) {
+          if (!MMO->isLoad() || MMO->isStore() || MMO->isVolatile() ||
+              MMO->isAtomic() || !MMO->isUnordered())
+            return false;
+        }
+        OutIsSafeLoad = true;
+        OutIsInvariantLoad = false;
+      } else {
+        return false;
+      }
     }
-    OutIsSafeLoad = true;
-    OutIsInvariantLoad = AllInvariant;
   } else {
     bool OpcAllowed = false;
     if (U == IA64::UnitA) {
@@ -9290,23 +9408,29 @@ static bool isRenamableLocalGR(MCRegister Reg) {
   return isVolatileScratchGR(Reg) || (Reg >= IA64::R32 && Reg <= IA64::R127);
 }
 
-/// On-demand anti-dependency scratch GR renamer for cross-branch hoisting:
-/// when a single-GR-def candidate \p *MIIt writes a block-local GR \p DefReg
-/// (either volatile scratch or stacked temp) that is live on an alternate exit
-/// or read by a skipped earlier op in \p SuccBB, attempt to rename \p DefReg's
-/// block-local live range in \p SuccBB to a free volatile scratch GR that is
-/// dead everywhere needed (zero RSE sof cost).
+static bool isRenamableLocalFR(MCRegister Reg, bool AllowHighFRRename) {
+  return isVolatileScratchFR(Reg, AllowHighFRRename);
+}
+
+/// On-demand anti-dependency scratch GR/FR renamer for cross-branch hoisting:
+/// when a single-def candidate \p *MIIt writes a block-local GR or volatile FR
+/// \p DefReg that is live on an alternate exit or read by a skipped earlier op
+/// in \p SuccBB, attempt to rename \p DefReg's block-local live range in
+/// \p SuccBB to a free volatile scratch register at zero RSE sof cost.
 static MCRegister tryRenameLocalScratchDefForHoist(
     MachineBasicBlock &SuccBB, MachineBasicBlock::iterator MIIt,
-    MCRegister DefReg, const IA64InstrInfo &TII, const TargetRegisterInfo &TRI,
-    const MachineRegisterInfo &MRI, const LivePhysRegs &OtherExitLive,
-    const LivePhysRegs &SuccLiveIn, const LivePhysRegs &SuccLiveOut,
-    const LiveRegUnits &BlockedInSucc, const LiveRegUnits &PredTailDefs,
+    MCRegister DefReg, bool AllowHighFRRename, const IA64InstrInfo &TII,
+    const TargetRegisterInfo &TRI, const MachineRegisterInfo &MRI,
+    const LivePhysRegs &OtherExitLive, const LivePhysRegs &SuccLiveIn,
+    const LivePhysRegs &SuccLiveOut, const LiveRegUnits &BlockedInSucc,
+    const LiveRegUnits &PredTailDefs,
     const SmallSet<MCRegister, 32> &ForbiddenDefs) {
-  if (!isRenamableLocalGR(DefReg) || MRI.isReserved(DefReg) ||
+  const bool IsGR = isRenamableLocalGR(DefReg);
+  const bool IsFR = !IsGR && isRenamableLocalFR(DefReg, AllowHighFRRename);
+  if ((!IsGR && !IsFR) || MRI.isReserved(DefReg) ||
       ForbiddenDefs.contains(DefReg))
     return MCRegister();
-  const bool OrigIsStacked = (DefReg >= IA64::R32 && DefReg <= IA64::R127);
+  const bool OrigIsStacked = IsGR && (DefReg >= IA64::R32 && DefReg <= IA64::R127);
 
   MachineInstr &DefMI = *MIIt;
   int DefOpIdx = -1;
@@ -9344,9 +9468,20 @@ static MCRegister tryRenameLocalScratchDefForHoist(
       if (MO.isReg() && MO.getReg().isPhysical())
         UsedInSpan.addReg(MO.getReg().asMCReg());
       else if (MO.isRegMask()) {
-        for (unsigned R = IA64::R2; R <= IA64::R31; ++R)
-          if (isVolatileScratchGR(R) && MO.clobbersPhysReg(R))
-            UsedInSpan.addReg(R);
+        if (IsGR) {
+          for (unsigned R = IA64::R2; R <= IA64::R31; ++R)
+            if (isVolatileScratchGR(R) && MO.clobbersPhysReg(R))
+              UsedInSpan.addReg(R);
+        } else {
+          for (unsigned F = IA64::F6; F <= IA64::F15; ++F)
+            if (MO.clobbersPhysReg(F))
+              UsedInSpan.addReg(F);
+          if (AllowHighFRRename) {
+            for (unsigned F = IA64::F32; F <= IA64::F127; ++F)
+              if (MO.clobbersPhysReg(F))
+                UsedInSpan.addReg(F);
+          }
+        }
       }
     }
   };
@@ -9356,6 +9491,7 @@ static MCRegister tryRenameLocalScratchDefForHoist(
     markInstRegs(*PreIt);
 
   bool ClosedInBlock = false;
+  bool SeenControlExit = false;
   for (auto It = std::next(MIIt), End = SuccBB.end(); It != End; ++It) {
     MachineInstr &J = *It;
     if (J.isDebugInstr()) {
@@ -9370,7 +9506,7 @@ static MCRegister tryRenameLocalScratchDefForHoist(
         J.isTransient())
       continue;
     if (J.isImplicitDef()) {
-      if (J.definesRegister(DefReg, &TRI)) {
+      if (!SeenControlExit && J.definesRegister(DefReg, &TRI)) {
         ClosedInBlock = true;
         break;
       }
@@ -9382,17 +9518,17 @@ static MCRegister tryRenameLocalScratchDefForHoist(
     if (J.isBundle() || J.isInlineAsm() ||
         (J.isPseudo() && !isChkSPseudoOpc(J.getOpcode())) ||
         J.getFlag(MachineInstr::FrameSetup) ||
-        J.getFlag(MachineInstr::FrameDestroy))
+        J.getFlag(MachineInstr::FrameDestroy) ||
+        IA64::isModSchedBranch(J.getDesc().TSFlags))
       return MCRegister();
     // Stacked GRs are call-preserved while replacement volatile scratch GRs
     // are call-clobbered; never extend a stacked-to-scratch rename across call.
     if (OrigIsStacked && J.isCall())
       return MCRegister();
 
-    // Stop before setting ClosedInBlock once any terminator/branch/return is
-    // reached (e.g. a conditional branch followed by a tail-call RegMask must
-    // not mask a DefReg that is live-out along the earlier branch edge!).
     const bool IsControlExit = J.isTerminator() || J.isBranch() || J.isReturn();
+    if (IsControlExit)
+      SeenControlExit = true;
     bool KillsDefReg = false;
     const uint64_t JTS = J.getDesc().TSFlags;
     const bool JIsPred = isPredicatedNonUncond(J) ||
@@ -9412,22 +9548,22 @@ static MCRegister tryRenameLocalScratchDefForHoist(
           UseOps.push_back({&J, I});
           TouchesDefRegUse = true;
         } else if (MO.isDef()) {
-          if (MO.isTied() || JIsPred)
+          if (SeenControlExit || MO.isTied() || JIsPred)
             return MCRegister();
-          if (!IsControlExit)
-            KillsDefReg = true;
+          KillsDefReg = true;
         }
       } else if (MO.isRegMask()) {
-        if (!JIsPred && !IsControlExit && MO.clobbersPhysReg(DefReg))
-          KillsDefReg = true;
+        if (MO.clobbersPhysReg(DefReg)) {
+          if (SeenControlExit)
+            return MCRegister();
+          if (!JIsPred)
+            KillsDefReg = true;
+        }
       }
     }
 
     if (TouchesDefRegUse || !KillsDefReg)
       markInstRegs(J);
-
-    if (IsControlExit)
-      break;
 
     if (KillsDefReg) {
       ClosedInBlock = true;
@@ -9440,42 +9576,287 @@ static MCRegister tryRenameLocalScratchDefForHoist(
   if (!ClosedInBlock && SuccLiveOut.contains(DefReg))
     return MCRegister();
 
-  // Prefer high volatile scratch GRs (r18..r31, r2..r3) first to minimize
-  // collisions with RAGreedy's low scratch pool (r14..r17) and ABI r8..r11.
-  static constexpr MCPhysReg CandidatePool[] = {
-      IA64::R18, IA64::R19, IA64::R20, IA64::R21, IA64::R22, IA64::R23,
-      IA64::R24, IA64::R25, IA64::R26, IA64::R27, IA64::R28, IA64::R29,
-      IA64::R30, IA64::R31, IA64::R2,  IA64::R3,  IA64::R14, IA64::R15,
-      IA64::R16, IA64::R17, IA64::R8,  IA64::R9,  IA64::R10, IA64::R11,
-  };
-
-  for (MCRegister Cand : CandidatePool) {
+  auto tryCandidate = [&](MCRegister Cand) -> bool {
     if (Cand == DefReg || MRI.isReserved(Cand) || ForbiddenDefs.contains(Cand))
-      continue;
+      return false;
     if (OtherExitLive.contains(Cand) || SuccLiveIn.contains(Cand) ||
         !BlockedInSucc.available(Cand) || !PredTailDefs.available(Cand) ||
         !UsedInSpan.available(Cand))
-      continue;
-    bool FitsAllRCs = true;
+      return false;
     for (const TargetRegisterClass *RC : ReqRCs) {
-      if (!RC->contains(Cand)) {
-        FitsAllRCs = false;
-        break;
-      }
+      if (!RC->contains(Cand))
+        return false;
     }
-    if (!FitsAllRCs)
-      continue;
-
-    // Rewrite DefReg -> Cand across the local live range.
     DefMI.getOperand(DefOpIdx).setReg(Cand);
     for (auto [UseMI, OpIdx] : UseOps)
       UseMI->getOperand(OpIdx).setReg(Cand);
     for (auto [DbgMI, OpIdx] : DebugOps)
       DbgMI->getOperand(OpIdx).setReg(Cand);
-    return Cand;
+    return true;
+  };
+
+  if (IsGR) {
+    static constexpr MCPhysReg GRCandidatePool[] = {
+        IA64::R18, IA64::R19, IA64::R20, IA64::R21, IA64::R22, IA64::R23,
+        IA64::R24, IA64::R25, IA64::R26, IA64::R27, IA64::R28, IA64::R29,
+        IA64::R30, IA64::R31, IA64::R2,  IA64::R3,  IA64::R14, IA64::R15,
+        IA64::R16, IA64::R17, IA64::R8,  IA64::R9,  IA64::R10, IA64::R11,
+    };
+    for (MCRegister Cand : GRCandidatePool) {
+      if (tryCandidate(Cand))
+        return Cand;
+    }
+  } else {
+    static constexpr MCPhysReg LowFRPool[] = {
+        IA64::F10, IA64::F11, IA64::F12, IA64::F13, IA64::F14, IA64::F15,
+        IA64::F6,  IA64::F7,  IA64::F8,  IA64::F9,
+    };
+    for (MCRegister Cand : LowFRPool) {
+      if (tryCandidate(Cand))
+        return Cand;
+    }
+    if (AllowHighFRRename) {
+      for (unsigned F = IA64::F32; F <= IA64::F127; ++F) {
+        if (tryCandidate(F))
+          return MCRegister(F);
+      }
+    }
   }
 
   return MCRegister();
+}
+
+/// On-demand volatile predicate register renamer for cross-branch hoisting:
+/// when an unpredicated non-parallel compare/test (`cmp*.unc` / `tbit*.unc`) in
+/// \p SuccBB defines one or two non-P0 predicate registers that conflict with
+/// \p PredBB's branch predicate or skipped ops, rename each conflicting
+/// block-local PR live range to a distinct free volatile PR (`p6..p15`), or
+/// sink a dead PR def to `p0`. Commits atomically only if all defs succeed.
+static bool tryRenameLocalScratchPRsForHoist(
+    MachineBasicBlock &SuccBB, MachineBasicBlock::iterator MIIt,
+    SmallVectorImpl<MCRegister> &AllDefRegs, const IA64InstrInfo &TII,
+    const TargetRegisterInfo &TRI, const MachineRegisterInfo &MRI,
+    const LivePhysRegs &OtherExitLive, const LivePhysRegs &SuccLiveIn,
+    const LivePhysRegs &SuccLiveOut, const LiveRegUnits &BlockedInSucc,
+    const LiveRegUnits &PredTailDefs, const LiveRegUnits &SkippedDefs,
+    const SmallSet<MCRegister, 32> &ForbiddenDefs) {
+  MachineInstr &DefMI = *MIIt;
+  if (!EnableCrossBranchPRRename || AllDefRegs.empty() ||
+      AllDefRegs.size() > 2 || extractInstQP(DefMI) != IA64::P0 ||
+      IA64::getParallelCmpKind(DefMI.getDesc().TSFlags) != IA64::ParCmpNone)
+    return false;
+
+  for (MCRegister R : AllDefRegs) {
+    if (!isRenamableLocalPR(R) || MRI.isReserved(R) ||
+        ForbiddenDefs.contains(R) || !SkippedDefs.available(R))
+      return false;
+  }
+
+  // Reject if SuccBB touches whole-PR state or opaque constructs anywhere.
+  for (const MachineInstr &J : SuccBB) {
+    if (J.isDebugInstr() || J.isKill())
+      continue;
+    unsigned Opc = J.getOpcode();
+    if (Opc == IA64::MOV_FROM_PR || Opc == IA64::MOV_TO_PR ||
+        Opc == IA64::MOV_TO_PR_ROT || Opc == IA64::CLRRRB ||
+        Opc == IA64::CLRRRB_PR || J.isBundle() || J.isInlineAsm() ||
+        J.getFlag(MachineInstr::FrameSetup) ||
+        J.getFlag(MachineInstr::FrameDestroy))
+      return false;
+  }
+
+  struct PRRenamePlan {
+    unsigned DefOpIdx = 0;
+    MCRegister OrigReg;
+    MCRegister NewReg;
+    bool IsDeadSink = false;
+    SmallVector<std::pair<MachineInstr *, unsigned>, 8> UseOps;
+    SmallVector<std::pair<MachineInstr *, unsigned>, 4> DebugOps;
+  };
+  SmallVector<PRRenamePlan, 2> Plans;
+  SmallSet<MCRegister, 4> ChosenCands;
+
+  for (unsigned OpIdx = 0, E = DefMI.getNumOperands(); OpIdx < E; ++OpIdx) {
+    const MachineOperand &MO = DefMI.getOperand(OpIdx);
+    if (!MO.isReg() || !MO.isDef() || !MO.getReg().isPhysical())
+      continue;
+    MCRegister DefReg = MO.getReg().asMCReg();
+    if (isConstantHardwiredReg(DefReg))
+      continue;
+    if (MO.isImplicit() || MO.isTied() || !isRenamableLocalPR(DefReg))
+      return false;
+    const TargetRegisterClass *DefRC = TII.getRegClass(DefMI.getDesc(), OpIdx);
+    if (!DefRC)
+      return false;
+
+    PRRenamePlan Plan;
+    Plan.DefOpIdx = OpIdx;
+    Plan.OrigReg = DefReg;
+
+    if (MO.isDead()) {
+      if (!DefRC->contains(IA64::P0))
+        return false;
+      Plan.NewReg = IA64::P0;
+      Plan.IsDeadSink = true;
+      Plans.push_back(std::move(Plan));
+      continue;
+    }
+
+    const bool OrigIsCalleeSaved = (DefReg >= IA64::P1 && DefReg <= IA64::P5);
+    SmallVector<const TargetRegisterClass *, 4> ReqRCs;
+    ReqRCs.push_back(DefRC);
+    LiveRegUnits UsedInSpan(TRI);
+    auto markPRs = [&](const MachineInstr &J) {
+      if (J.isDebugInstr() || J.isKill())
+        return;
+      for (const MachineOperand &JMO : J.operands()) {
+        if (JMO.isReg() && JMO.getReg().isPhysical()) {
+          MCRegister R = JMO.getReg().asMCReg();
+          if (IA64::PRRegClass.contains(R))
+            UsedInSpan.addReg(R);
+        } else if (JMO.isRegMask()) {
+          for (unsigned P = IA64::P6; P <= IA64::P15; ++P)
+            if (JMO.clobbersPhysReg(P))
+              UsedInSpan.addReg(P);
+        }
+      }
+    };
+    for (auto PreIt = SuccBB.begin(); PreIt != std::next(MIIt); ++PreIt)
+      markPRs(*PreIt);
+
+    bool ClosedInBlock = false;
+    bool SeenControlExit = false;
+    for (auto It = std::next(MIIt), End = SuccBB.end(); It != End; ++It) {
+      MachineInstr &J = *It;
+      if (J.isDebugInstr()) {
+        for (unsigned I = 0, JE = J.getNumOperands(); I < JE; ++I) {
+          const MachineOperand &JMO = J.getOperand(I);
+          if (JMO.isReg() && JMO.isUse() && JMO.getReg() == Register(DefReg))
+            Plan.DebugOps.push_back({&J, I});
+        }
+        continue;
+      }
+      if (J.isKill() || J.isCFIInstruction() || J.isEHLabel() ||
+          J.isPosition() || J.isTransient())
+        continue;
+      if (J.isImplicitDef()) {
+        if (!SeenControlExit && J.definesRegister(DefReg, &TRI)) {
+          ClosedInBlock = true;
+          break;
+        }
+        continue;
+      }
+      if (J.isMetaInstruction())
+        continue;
+      if ((J.isPseudo() && !isChkSPseudoOpc(J.getOpcode())) ||
+          IA64::isModSchedBranch(J.getDesc().TSFlags))
+        return false;
+      if (OrigIsCalleeSaved && J.isCall())
+        return false;
+
+      const bool IsControlExit =
+          J.isTerminator() || J.isBranch() || J.isReturn();
+      if (IsControlExit)
+        SeenControlExit = true;
+      const uint64_t JTS = J.getDesc().TSFlags;
+      const bool JIsPred =
+          isPredicatedNonUncond(J) ||
+          IA64::getCheckKind(JTS) != IA64::Check_None ||
+          IA64::getParallelCmpKind(JTS) != IA64::ParCmpNone;
+      bool KillsDefReg = false;
+      bool TouchesDefUse = false;
+      for (unsigned I = 0, JE = J.getNumOperands(); I < JE; ++I) {
+        const MachineOperand &JMO = J.getOperand(I);
+        if (JMO.isReg() && JMO.getReg().isPhysical() &&
+            JMO.getReg() == Register(DefReg)) {
+          if (JMO.isUse()) {
+            if (JMO.isImplicit() || JMO.isTied())
+              return false;
+            const TargetRegisterClass *RC = TII.getRegClass(J.getDesc(), I);
+            if (!RC)
+              return false;
+            ReqRCs.push_back(RC);
+            Plan.UseOps.push_back({&J, I});
+            TouchesDefUse = true;
+          } else if (JMO.isDef()) {
+            if (SeenControlExit || JMO.isTied() || JIsPred)
+              return false;
+            KillsDefReg = true;
+          }
+        } else if (JMO.isRegMask()) {
+          if (JMO.clobbersPhysReg(DefReg)) {
+            if (SeenControlExit)
+              return false;
+            if (!JIsPred)
+              KillsDefReg = true;
+          }
+        }
+      }
+      if (TouchesDefUse || !KillsDefReg)
+        markPRs(J);
+      if (KillsDefReg) {
+        ClosedInBlock = true;
+        break;
+      }
+    }
+
+    if (Plan.UseOps.empty())
+      return false;
+    if (!ClosedInBlock && SuccLiveOut.contains(DefReg))
+      return false;
+
+    static constexpr MCPhysReg PRCandidatePool[] = {
+        IA64::P7,  IA64::P8,  IA64::P9,  IA64::P10, IA64::P11,
+        IA64::P12, IA64::P13, IA64::P14, IA64::P15, IA64::P6,
+    };
+    MCRegister Chosen;
+    for (MCRegister Cand : PRCandidatePool) {
+      if (Cand == DefReg || ChosenCands.contains(Cand) ||
+          MRI.isReserved(Cand) || ForbiddenDefs.contains(Cand))
+        continue;
+      if (OtherExitLive.contains(Cand) || SuccLiveIn.contains(Cand) ||
+          !BlockedInSucc.available(Cand) || !PredTailDefs.available(Cand) ||
+          !UsedInSpan.available(Cand))
+        continue;
+      bool FitsAll = true;
+      for (const TargetRegisterClass *RC : ReqRCs) {
+        if (!RC->contains(Cand)) {
+          FitsAll = false;
+          break;
+        }
+      }
+      if (FitsAll) {
+        Chosen = Cand;
+        break;
+      }
+    }
+    if (!Chosen.isValid())
+      return false;
+    Plan.NewReg = Chosen;
+    ChosenCands.insert(Chosen);
+    Plans.push_back(std::move(Plan));
+  }
+
+  if (Plans.empty())
+    return false;
+
+  // Commit all PR rewrites atomically and refresh AllDefRegs.
+  AllDefRegs.clear();
+  for (const PRRenamePlan &Plan : Plans) {
+    MachineOperand &DefMO = DefMI.getOperand(Plan.DefOpIdx);
+    DefMO.setReg(Plan.NewReg);
+    if (Plan.IsDeadSink) {
+      DefMO.setIsRenamable(false);
+      DefMO.setIsDead(true);
+    } else {
+      for (auto [UseMI, OpIdx] : Plan.UseOps)
+        UseMI->getOperand(OpIdx).setReg(Plan.NewReg);
+      for (auto [DbgMI, OpIdx] : Plan.DebugOps)
+        DbgMI->getOperand(OpIdx).setReg(Plan.NewReg);
+      AllDefRegs.push_back(Plan.NewReg);
+    }
+  }
+  return true;
 }
 
 /// Compute a deterministic post-order traversal of all MBBs in \p MF so
@@ -9499,25 +9880,298 @@ computePostOrderMBBs(MachineFunction &MF) {
   return Order;
 }
 
-bool IA64VLIWBundlerScheduler::hoistAcrossBranchesGlobal(
-    BatchAAResults *BatchAA, bool HasAnyControlSpecGR,
-    bool HasAnyControlSpecFP) {
-  if (OptNone || !EnablePostRACrossBranchHoist || !MRI.tracksLiveness() ||
-      MF.size() < 2)
+/// Predecessor tail-region analysis summary shared by single-predecessor
+/// cross-branch hoisting and multi-predecessor join-block compensation hoisting.
+struct PredTailSummary {
+  MachineBasicBlock *BB = nullptr;
+  SmallVector<MachineInstr *, 4> Terms;
+  MachineBasicBlock::iterator InsertBefore;
+  bool HasUncondBr = false;
+  bool HasReturn = false;
+  SmallVector<MachineInstr *, 32> TailInsts;
+  bool TailHasFrameSetup = false;
+  bool TailHasFrameSetupCall = false;
+  bool TailHasFrameDestroy = false;
+  bool TailModifiesR12 = false;
+  bool TailHasOrderedMem = false;
+  SmallVector<const MachineInstr *, 8> TailStores;
+
+  DenseMap<MCRegUnit, unsigned> RegAvailCycle;
+  DenseMap<MCRegUnit, unsigned> RegLastDefCycle;
+  LiveRegUnits PredTailDefs;
+  unsigned PredCritCycle = 0;
+  unsigned PredSlotCost = 0;
+  unsigned PredCycles = 1;
+  unsigned EffectiveCritCycle = 0;
+  unsigned OpenSlots = 0;
+
+  SmallSet<MCRegister, 16> ProvenNonNaTGRs;
+  SmallSet<MCRegister, 16> ProvenConstGPBase;
+  SmallSet<MCRegister, 16> ProvenConstStackBase;
+  SmallSet<MCRegister, 32> ForbiddenDefs;
+  LivePhysRegs OtherExitLive;
+
+  PredTailSummary(const TargetRegisterInfo &TRI)
+      : PredTailDefs(TRI), OtherExitLive(TRI) {}
+};
+
+static unsigned getPostRAHoistSlotCost(const MachineInstr &MI) {
+  return (MI.getOpcode() == IA64::MOVL) ? 2U : 1U;
+}
+
+static unsigned estimatePostRAHoistLatency(const MachineInstr &MI,
+                                           const TargetSchedModel &SchedModel) {
+  if (MI.isCompare() || MI.isBranch() || MI.isCall() || MI.isReturn())
+    return 1U;
+  unsigned Lat = SchedModel.computeInstrLatency(&MI);
+  return std::clamp(Lat, 1U, 6U);
+}
+
+static void recordPredTailOpTiming(PredTailSummary &S, const MachineInstr &MI,
+                                   unsigned EstCyc, bool IsBranchTerm,
+                                   const TargetRegisterInfo &TRI,
+                                   const TargetSchedModel &SchedModel) {
+  S.PredSlotCost += getPostRAHoistSlotCost(MI);
+  if (EstCyc > S.PredCritCycle)
+    S.PredCritCycle = EstCyc;
+  if (IsBranchTerm)
+    return;
+  unsigned Lat = estimatePostRAHoistLatency(MI, SchedModel);
+  const bool IsIntCmp = MI.isCompare() && !IA64::isFP(MI.getDesc().TSFlags);
+  unsigned Opc = MI.getOpcode();
+  if (Opc == IA64::MOV_TO_PR || Opc == IA64::MOV_TO_PR_ROT ||
+      Opc == IA64::CLRRRB || Opc == IA64::CLRRRB_PR) {
+    unsigned StartP = (Opc == IA64::MOV_TO_PR) ? IA64::P1 : IA64::P16;
+    for (unsigned P = StartP; P <= IA64::P63; ++P) {
+      S.PredTailDefs.addReg(P);
+      for (MCRegUnit U : TRI.regunits(P)) {
+        S.RegAvailCycle[U] = std::max(S.RegAvailCycle.lookup(U), EstCyc + Lat);
+        S.RegLastDefCycle[U] = std::max(S.RegLastDefCycle.lookup(U), EstCyc);
+      }
+    }
+  }
+  for (const MachineOperand &MO : MI.operands()) {
+    if (!MO.isReg() || !MO.isDef() || !MO.getReg().isPhysical())
+      continue;
+    MCRegister R = MO.getReg().asMCReg();
+    if (isConstantHardwiredReg(R))
+      continue;
+    S.PredTailDefs.addReg(R);
+    for (MCRegUnit U : TRI.regunits(R)) {
+      unsigned Avail =
+          (IsIntCmp && IA64::PRRegClass.contains(R)) ? EstCyc : EstCyc + Lat;
+      S.RegAvailCycle[U] = std::max(S.RegAvailCycle.lookup(U), Avail);
+      S.RegLastDefCycle[U] = std::max(S.RegLastDefCycle.lookup(U), EstCyc);
+    }
+  }
+}
+
+static void updatePredProvenBaseRegs(PredTailSummary &S,
+                                     const MachineInstr &MI) {
+  unsigned Opc = MI.getOpcode();
+  if (extractInstQP(MI) == IA64::P0 && Opc == IA64::MOVL) {
+    if (MI.getNumOperands() >= 1 && MI.getOperand(0).isReg() &&
+        MI.getOperand(0).isDef() && MI.getOperand(0).getReg().isPhysical()) {
+      MCRegister Dst = MI.getOperand(0).getReg().asMCReg();
+      S.ProvenNonNaTGRs.insert(Dst);
+      if (Dst != IA64::R1)
+        S.ProvenConstGPBase.erase(Dst);
+      if (Dst != IA64::R12)
+        S.ProvenConstStackBase.erase(Dst);
+    }
+  } else if (extractInstQP(MI) == IA64::P0 &&
+             (Opc == IA64::ADDS || Opc == IA64::ADDL)) {
+    if (MI.getNumOperands() >= 3 && MI.getOperand(0).isReg() &&
+        MI.getOperand(0).isDef() && MI.getOperand(0).getReg().isPhysical() &&
+        MI.getOperand(2).isReg() && MI.getOperand(2).getReg().isPhysical()) {
+      MCRegister Dst = MI.getOperand(0).getReg().asMCReg();
+      MCRegister Src = MI.getOperand(2).getReg().asMCReg();
+      if (S.ProvenNonNaTGRs.contains(Src))
+        S.ProvenNonNaTGRs.insert(Dst);
+      else
+        S.ProvenNonNaTGRs.erase(Dst);
+      if (S.ProvenConstGPBase.contains(Src))
+        S.ProvenConstGPBase.insert(Dst);
+      else if (Dst != IA64::R1)
+        S.ProvenConstGPBase.erase(Dst);
+      if (S.ProvenConstStackBase.contains(Src))
+        S.ProvenConstStackBase.insert(Dst);
+      else if (Dst != IA64::R12)
+        S.ProvenConstStackBase.erase(Dst);
+    }
+  } else {
+    for (const MachineOperand &MO : MI.all_defs()) {
+      if (MO.isReg() && MO.getReg().isPhysical()) {
+        MCRegister R = MO.getReg().asMCReg();
+        if (R != IA64::R0 && R != IA64::R1 && R != IA64::R12 && R != IA64::R13)
+          S.ProvenNonNaTGRs.erase(R);
+        if (R != IA64::R1)
+          S.ProvenConstGPBase.erase(R);
+        if (R != IA64::R12)
+          S.ProvenConstStackBase.erase(R);
+      }
+    }
+  }
+}
+
+static bool analyzePredTailSummary(
+    MachineBasicBlock &PredBB, const IA64InstrInfo &TII,
+    const TargetRegisterInfo &TRI, const TargetSchedModel &SchedModel,
+    const IA64MachineFunctionInfo *IA64MFI,
+    const SmallSet<MCRegister, 32> &GlobalSaveRegs, unsigned ReservedCallSlots,
+    PredTailSummary &S) {
+  S.BB = &PredBB;
+  if (PredBB.empty() || PredBB.succ_empty() || PredBB.hasEHPadSuccessor())
     return false;
 
-  const IA64MachineFunctionInfo *IA64MFI =
-      MF.getInfo<IA64MachineFunctionInfo>();
-  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  if (!collectTrailingTerminators(PredBB, S.Terms, S.InsertBefore,
+                                  S.HasUncondBr, S.HasReturn))
+    return false;
+  if (S.Terms.empty() && PredBB.succ_size() != 1)
+    return false;
 
-  SmallSet<MCRegister, 32> CSRSet;
-  if (const MCPhysReg *CSRs = TRI.getCalleeSavedRegs(&MF)) {
-    for (const MCPhysReg *R = CSRs; *R; ++R)
-      CSRSet.insert(*R);
+  for (auto Back = S.InsertBefore; Back != PredBB.begin();) {
+    --Back;
+    MachineInstr &MI = *Back;
+    if (isTransparentMeta(MI))
+      continue;
+    if (MI.getFlag(MachineInstr::FrameSetup) && MI.isCall()) {
+      S.TailHasFrameSetupCall = true;
+      break;
+    }
+    if (isHardRegionBarrier(MI) || MI.getOpcode() == IA64::STOP ||
+        MI.getOpcode() == IA64::STOP_TERM ||
+        (MI.isCall() && !MI.isTerminator()))
+      break;
+    const IA64::UnitKind U = IA64::getUnitKind(MI.getDesc().TSFlags);
+    if (U == IA64::UnitNone || U == IA64::UnitL)
+      break;
+    if (MI.getFlag(MachineInstr::FrameSetup))
+      S.TailHasFrameSetup = true;
+    if (MI.getFlag(MachineInstr::FrameDestroy))
+      S.TailHasFrameDestroy = true;
+    if (MI.definesRegister(IA64::R12, &TRI))
+      S.TailModifiesR12 = true;
+    if (MI.hasOrderedMemoryRef() || isOrderedMemoryOp(MI, TII))
+      S.TailHasOrderedMem = true;
+    if (MI.mayStore())
+      S.TailStores.push_back(&MI);
+    S.TailInsts.push_back(&MI);
+    if (S.TailInsts.size() >= MaxRegionInsts - 16)
+      break;
+  }
+  if (S.TailHasFrameSetupCall || S.TailHasFrameDestroy ||
+      S.TailInsts.size() + S.Terms.size() >= MaxRegionInsts - 12)
+    return false;
+
+  std::reverse(S.TailInsts.begin(), S.TailInsts.end());
+
+  for (const MachineInstr *TMI : S.TailInsts) {
+    unsigned Est = 0;
+    for (const MachineOperand &MO : TMI->operands()) {
+      if (!MO.isReg() || !MO.getReg().isPhysical())
+        continue;
+      MCRegister R = MO.getReg().asMCReg();
+      if (isConstantHardwiredReg(R))
+        continue;
+      if (MO.readsReg()) {
+        for (MCRegUnit U : TRI.regunits(R))
+          Est = std::max(Est, S.RegAvailCycle.lookup(U));
+      } else if (MO.isDef()) {
+        for (MCRegUnit U : TRI.regunits(R)) {
+          if (auto It = S.RegLastDefCycle.find(U); It != S.RegLastDefCycle.end())
+            Est = std::max(Est, It->second + 1U);
+        }
+      }
+    }
+    recordPredTailOpTiming(S, *TMI, Est, /*IsBranchTerm=*/false, TRI,
+                           SchedModel);
+  }
+  for (const MachineInstr *BrMI : S.Terms) {
+    unsigned Est = S.PredCritCycle;
+    for (const MachineOperand &MO : BrMI->operands()) {
+      if (MO.isReg() && MO.readsReg() && MO.getReg().isPhysical()) {
+        MCRegister R = MO.getReg().asMCReg();
+        if (!isConstantHardwiredReg(R)) {
+          for (MCRegUnit U : TRI.regunits(R))
+            Est = std::max(Est, S.RegAvailCycle.lookup(U));
+        }
+      }
+    }
+    recordPredTailOpTiming(S, *BrMI, Est, /*IsBranchTerm=*/true, TRI,
+                           SchedModel);
   }
 
-  // Collect parent-scope RSE save slots that must never be speculatively
-  // overwritten across branches.
+  const unsigned WidthCycles =
+      (S.PredSlotCost + ReservedCallSlots + MaxCycleOps - 1U) / MaxCycleOps;
+  S.PredCycles = std::max(S.PredCritCycle + 1U, WidthCycles);
+  S.EffectiveCritCycle = S.PredCycles - 1U;
+  const unsigned TotalSlotBudget = MaxCycleOps * S.PredCycles;
+  S.OpenSlots = (S.PredSlotCost + ReservedCallSlots < TotalSlotBudget)
+                    ? (TotalSlotBudget - S.PredSlotCost - ReservedCallSlots)
+                    : 0U;
+
+  S.ProvenNonNaTGRs.insert(IA64::R0);
+  S.ProvenNonNaTGRs.insert(IA64::R1);
+  S.ProvenNonNaTGRs.insert(IA64::R12);
+  S.ProvenNonNaTGRs.insert(IA64::R13);
+  S.ProvenConstGPBase.insert(IA64::R1);
+  S.ProvenConstStackBase.insert(IA64::R12);
+  for (const MachineInstr *TMI : S.TailInsts)
+    updatePredProvenBaseRegs(S, *TMI);
+
+  S.ForbiddenDefs = GlobalSaveRegs;
+  if (IA64MFI) {
+    IA64ScopeRSEInfo ScopeInfo = IA64MFI->getScopeRSEInfoForMBB(PredBB);
+    auto addScopeReg = [&](MCRegister R) {
+      if (R.isValid())
+        S.ForbiddenDefs.insert(R);
+    };
+    addScopeReg(ScopeInfo.SavePfsReg);
+    addScopeReg(ScopeInfo.SaveRpReg);
+    addScopeReg(ScopeInfo.SaveGpReg);
+    addScopeReg(ScopeInfo.SaveSpReg);
+    addScopeReg(ScopeInfo.SaveUnatReg);
+    addScopeReg(ScopeInfo.SavePriUnatReg);
+    addScopeReg(ScopeInfo.SavePrReg);
+    addScopeReg(ScopeInfo.SaveLcReg);
+    addScopeReg(ScopeInfo.ScratchBRReg);
+  }
+  return true;
+}
+
+static void populateOtherExitLive(const MachineBasicBlock &PredBB,
+                                  const MachineBasicBlock &TargetSucc,
+                                  ArrayRef<MachineInstr *> Terms,
+                                  const SmallSet<MCRegister, 32> &CSRSet,
+                                  LivePhysRegs &OtherExitLive) {
+  OtherExitLive.clear();
+  for (const MachineBasicBlock *AltSucc : PredBB.successors()) {
+    if (AltSucc != &TargetSucc)
+      OtherExitLive.addLiveIns(*AltSucc);
+  }
+  for (const MachineInstr *TermMI : Terms) {
+    for (const MachineOperand &MO : TermMI->operands()) {
+      if (MO.isReg() && MO.readsReg() && MO.getReg().isPhysical())
+        OtherExitLive.addReg(MO.getReg().asMCReg());
+    }
+    if (TermMI->isReturn()) {
+      for (MCRegister CSR : CSRSet)
+        OtherExitLive.addReg(CSR);
+      for (unsigned R = IA64::R8; R <= IA64::R11; ++R)
+        OtherExitLive.addReg(R);
+      for (unsigned F = IA64::F8; F <= IA64::F15; ++F)
+        OtherExitLive.addReg(F);
+      OtherExitLive.addReg(IA64::B0);
+      OtherExitLive.addReg(IA64::AR64);
+      OtherExitLive.addReg(IA64::AR65);
+      OtherExitLive.addReg(IA64::AR36);
+    }
+  }
+}
+
+static SmallSet<MCRegister, 32>
+collectGlobalSaveRegs(const IA64MachineFunctionInfo *IA64MFI) {
   SmallSet<MCRegister, 32> GlobalSaveRegs;
   if (IA64MFI) {
     IA64ScopeRSEInfo Info = IA64MFI->getScopeRSEInfo(nullptr);
@@ -9535,17 +10189,335 @@ bool IA64VLIWBundlerScheduler::hoistAcrossBranchesGlobal(
     addIfValid(Info.SaveLcReg);
     addIfValid(Info.ScratchBRReg);
   }
+  return GlobalSaveRegs;
+}
 
-  auto getInstSlotCost = [](const MachineInstr &MI) -> unsigned {
-    return (MI.getOpcode() == IA64::MOVL) ? 2U : 1U;
+static SmallSet<MCRegister, 32>
+collectCSRSet(const MachineFunction &MF, const TargetRegisterInfo &TRI) {
+  SmallSet<MCRegister, 32> CSRSet;
+  if (const MCPhysReg *CSRs = TRI.getCalleeSavedRegs(&MF)) {
+    for (const MCPhysReg *R = CSRs; *R; ++R)
+      CSRSet.insert(*R);
+  }
+  return CSRSet;
+}
+
+bool IA64VLIWBundlerScheduler::foldEmptyUncondTrampolines() {
+  if (OptNone || !EnableFoldEmptyTrampolines || !MRI.tracksLiveness() ||
+      MF.size() < 2)
+    return false;
+
+  bool Changed = false;
+  for (auto It = MF.begin(), End = MF.end(); It != End;) {
+    MachineBasicBlock &PredBB = *It++;
+    if (It == End)
+      break;
+    MachineBasicBlock &FallBB = *It;
+    if (PredBB.empty() || PredBB.hasEHPadSuccessor() ||
+        !PredBB.isSuccessor(&FallBB) || FallBB.pred_size() != 1 ||
+        FallBB.isEHPad() || FallBB.isEHFuncletEntry() ||
+        FallBB.isEHScopeEntry() || FallBB.hasAddressTaken() ||
+        FallBB.isInlineAsmBrIndirectTarget() || FallBB.isBeginSection() ||
+        FallBB.hasEHPadSuccessor() ||
+        FallBB.getSectionID() != PredBB.getSectionID() ||
+        FallBB.getAlignment() > Align(16) ||
+        (MLI && MLI->isLoopHeader(&FallBB)))
+      continue;
+
+    SmallVector<MachineInstr *, 4> Terms;
+    MachineBasicBlock::iterator InsertBefore;
+    bool HasUncondBr = false;
+    bool HasReturn = false;
+    if (!collectTrailingTerminators(PredBB, Terms, InsertBefore, HasUncondBr,
+                                    HasReturn))
+      continue;
+    if (Terms.empty() || HasUncondBr || Terms.size() >= Limits.MaxB)
+      continue;
+
+    // Ensure FallBB contains strictly a single unpredicated direct branch.
+    MachineInstr *SoleBr = nullptr;
+    bool FallValid = true;
+    for (MachineInstr &MI : FallBB) {
+      if (MI.isDebugInstr() || MI.isKill())
+        continue;
+      if (MI.isMetaInstruction() || MI.isCFIInstruction() || MI.isPosition() ||
+          MI.isEHLabel() || isHardRegionBarrier(MI) ||
+          MI.getOpcode() == IA64::STOP || MI.getOpcode() == IA64::STOP_TERM ||
+          MI.getFlag(MachineInstr::FrameSetup) ||
+          MI.getFlag(MachineInstr::FrameDestroy) || SoleBr) {
+        FallValid = false;
+        break;
+      }
+      const uint64_t TS = MI.getDesc().TSFlags;
+      if (MI.isBranch() && !MI.isReturn() && !MI.isCall() &&
+          !MI.isIndirectBranch() && !MI.isPseudo() &&
+          IA64::getUnitKind(TS) == IA64::UnitB && extractInstQP(MI) == IA64::P0 &&
+          !IA64::isCountedBranch(TS) && !IA64::isModSchedBranch(TS) &&
+          !IA64::isPlaceFirst(TS) && !IA64::isPlaceLast(TS) &&
+          !IA64::isPlaceSlot2(TS) &&
+          (TS & (IA64::TSFlagsPlaceStopBefore | IA64::TSFlagsPlaceStopAfter)) ==
+              0 &&
+          MI.getNumOperands() >= 1 && MI.getOperand(0).isMBB()) {
+        SoleBr = &MI;
+      } else {
+        FallValid = false;
+        break;
+      }
+    }
+    if (!FallValid || !SoleBr)
+      continue;
+
+    MachineBasicBlock *TargetBB = SoleBr->getOperand(0).getMBB();
+    if (!TargetBB || TargetBB == &FallBB || FallBB.succ_size() != 1 ||
+        !FallBB.isSuccessor(TargetBB) || PredBB.isSuccessor(TargetBB))
+      continue;
+
+    // Ensure none of PredBB's conditional branches target FallBB directly.
+    bool TargetsFall = false;
+    for (const MachineInstr *TMI : Terms) {
+      if (TMI->isBranch() && TMI->getNumOperands() >= 1 &&
+          TMI->getOperand(0).isMBB() && TMI->getOperand(0).getMBB() == &FallBB) {
+        TargetsFall = true;
+        break;
+      }
+    }
+    if (TargetsFall)
+      continue;
+
+    // Fold SoleBr into PredBB immediately after its trailing terminator and
+    // delete the empty FallBB trampoline cleanly.
+    PredBB.splice(std::next(Terms.back()->getIterator()), &FallBB,
+                  SoleBr->getIterator());
+    PredBB.replaceSuccessor(&FallBB, TargetBB);
+    while (!FallBB.succ_empty())
+      FallBB.removeSuccessor(FallBB.succ_begin());
+    ++It; // Advance past FallBB before erasing it.
+    if (MLI && MLI->getLoopFor(&FallBB))
+      MLI->removeBlock(&FallBB);
+    if (auto *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>())
+      IA64MFI->eraseBlockFromScopeMap(&FallBB);
+    FallBB.eraseFromParent();
+    ++NumEmptyTrampolinesFolded;
+    CFGChanged = true;
+    Changed = true;
+  }
+  return Changed;
+}
+
+bool IA64VLIWBundlerScheduler::tailDuplicateTinyEpilogues() {
+  if (OptNone || !EnableTinyEpilogueDup || !MRI.tracksLiveness() ||
+      MF.size() < 2)
+    return false;
+
+  IA64MachineFunctionInfo *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>();
+
+  auto sameWinEHScope = [&](const MachineBasicBlock &A,
+                            const MachineBasicBlock &B) -> bool {
+    if (!IA64MFI)
+      return true;
+    return IA64MFI->getScopeEntryForMBB(A) == IA64MFI->getScopeEntryForMBB(B);
   };
 
-  auto estimateInstLatency = [&](const MachineInstr &MI) -> unsigned {
-    if (MI.isCompare() || MI.isBranch() || MI.isCall() || MI.isReturn())
-      return 1U;
-    unsigned Lat = SchedModel.computeInstrLatency(&MI);
-    return std::clamp(Lat, 1U, 6U);
-  };
+  bool Changed = false;
+  SmallVector<MachineBasicBlock *, 8> DeadEpiBBs;
+
+  for (MachineBasicBlock &EpiBB : MF) {
+    if (&EpiBB == &MF.front() || EpiBB.empty() || !EpiBB.succ_empty() ||
+        EpiBB.pred_empty() || EpiBB.isEHPad() || EpiBB.isEHFuncletEntry() ||
+        EpiBB.isEHScopeEntry() || EpiBB.isBeginSection() ||
+        (MLI && MLI->getLoopFor(&EpiBB)))
+      continue;
+
+    // Validate EpiBB as a compact pure return epilogue (<= TinyEpilogueMaxOps
+    // real instructions ending in an unpredicated UnitB br.ret).
+    SmallVector<const MachineInstr *, 8> EpiInsts;
+    bool EpiValid = true;
+    bool EpiHasFrameDestroy = false;
+    bool SawRet = false;
+    unsigned EpiLoads = 0;
+    for (const MachineInstr &MI : EpiBB) {
+      if (MI.isDebugInstr() || MI.isKill())
+        continue;
+      if (SawRet || MI.isMetaInstruction() || MI.isCFIInstruction() ||
+          MI.isPosition() || MI.isEHLabel() || isHardRegionBarrier(MI) ||
+          MI.getOpcode() == IA64::STOP || MI.getOpcode() == IA64::STOP_TERM ||
+          MI.isPseudo() || MI.isBundle() || MI.isInlineAsm() || MI.isCall() ||
+          MI.getDesc().isTrap() || MI.getFlag(MachineInstr::FrameSetup) ||
+          MI.mayStore() || isMemFenceOpc(MI.getOpcode()) ||
+          isSerializationOpc(MI.getOpcode()) ||
+          (MI.mayLoadOrStore() &&
+           (MI.hasOrderedMemoryRef() ||
+            isAcquireReleaseOrAtomicOpc(MI, TII)))) {
+        EpiValid = false;
+        break;
+      }
+      if (MI.mayLoad()) {
+        ++EpiLoads;
+        if (EpiLoads > 1) {
+          EpiValid = false;
+          break;
+        }
+        for (const MachineMemOperand *MMO : MI.memoperands()) {
+          if (MMO->isVolatile() || MMO->isAtomic() || !MMO->isUnordered()) {
+            EpiValid = false;
+            break;
+          }
+        }
+        if (!EpiValid)
+          break;
+      }
+      if (MI.getFlag(MachineInstr::FrameDestroy))
+        EpiHasFrameDestroy = true;
+      const uint64_t TS = MI.getDesc().TSFlags;
+      const IA64::UnitKind U = IA64::getUnitKind(TS);
+      if (U == IA64::UnitNone || U == IA64::UnitL) {
+        EpiValid = false;
+        break;
+      }
+      if (MI.isReturn()) {
+        if (extractInstQP(MI) != IA64::P0 || U != IA64::UnitB ||
+            MI.getOpcode() == IA64::RFI) {
+          EpiValid = false;
+          break;
+        }
+        SawRet = true;
+      } else if (MI.isBranch() || MI.isTerminator()) {
+        EpiValid = false;
+        break;
+      }
+      EpiInsts.push_back(&MI);
+      if (EpiInsts.size() > TinyEpilogueMaxOps) {
+        EpiValid = false;
+        break;
+      }
+    }
+    if (!EpiValid || !SawRet || EpiInsts.empty())
+      continue;
+
+    const unsigned EpiOps = static_cast<unsigned>(EpiInsts.size());
+    SmallVector<MachineBasicBlock *, 8> Preds(EpiBB.pred_begin(),
+                                              EpiBB.pred_end());
+
+    for (MachineBasicBlock *PredBB : Preds) {
+      if (!PredBB || PredBB == &EpiBB || PredBB->succ_size() != 1 ||
+          *PredBB->succ_begin() != &EpiBB || PredBB->hasEHPadSuccessor() ||
+          PredBB->getSectionID() != EpiBB.getSectionID() ||
+          !sameWinEHScope(*PredBB, EpiBB))
+        continue;
+      if (EpiHasFrameDestroy && PredBB->isEHFuncletEntry())
+        continue;
+
+      SmallVector<MachineInstr *, 4> Terms;
+      MachineBasicBlock::iterator InsertBefore;
+      bool HasUncondBr = false;
+      bool HasReturn = false;
+      if (!collectTrailingTerminators(*PredBB, Terms, InsertBefore, HasUncondBr,
+                                      HasReturn))
+        continue;
+
+      MachineInstr *UncondBr = nullptr;
+      if (Terms.empty()) {
+        if (!PredBB->isLayoutSuccessor(&EpiBB))
+          continue;
+      } else if (Terms.size() == 1 && HasUncondBr && !HasReturn &&
+                 Terms[0]->isBranch() && !Terms[0]->isIndirectBranch() &&
+                 Terms[0]->getNumOperands() >= 1 &&
+                 Terms[0]->getOperand(0).isMBB() &&
+                 Terms[0]->getOperand(0).getMBB() == &EpiBB) {
+        UncondBr = Terms[0];
+      } else {
+        continue;
+      }
+
+      // Inspect PredBB's final scheduling region (after last call/barrier).
+      unsigned TailOps = 0;
+      bool TailUnsafe = false;
+      for (auto Back = InsertBefore; Back != PredBB->begin();) {
+        --Back;
+        const MachineInstr &MI = *Back;
+        if (isTransparentMeta(MI))
+          continue;
+        if (MI.getFlag(MachineInstr::FrameSetup) && MI.isCall()) {
+          TailUnsafe = true;
+          break;
+        }
+        if (isHardRegionBarrier(MI) || MI.getOpcode() == IA64::STOP ||
+            MI.getOpcode() == IA64::STOP_TERM ||
+            (MI.isCall() && !MI.isTerminator()))
+          break;
+        if (MI.getFlag(MachineInstr::FrameDestroy) ||
+            (EpiHasFrameDestroy && MI.getFlag(MachineInstr::FrameSetup)) ||
+            isChkSPseudoOpc(MI.getOpcode()) ||
+            IA64::getCheckKind(MI.getDesc().TSFlags) != IA64::Check_None) {
+          TailUnsafe = true;
+          break;
+        }
+        // Always complete the full region safety scan (do not break early at
+        // TailOps > MaxCycleOps because ZeroGrowthJumpElim ignores TailOps).
+        TailOps = std::min(TailOps + getPostRAHoistSlotCost(MI),
+                           MaxCycleOps + 1U);
+      }
+      if (TailUnsafe)
+        continue;
+
+      // Profitability gate:
+      //  1. Zero-growth jump elimination when EpiBB fits in 1 bundle (<= 3 ops)
+      //     and PredBB ends in an unconditional jump to EpiBB, OR
+      //  2. Tail + EpiBB packs into a single <= 6-op cycle (eliminating 1-op
+      //     post-call `mov r1 = rSave` bubbles or 1-op `br.cond EpiBB` jumps).
+      const bool ZeroGrowthJumpElim = (UncondBr != nullptr && EpiOps <= 3);
+      const bool SingleCyclePack =
+          (TailOps + EpiOps <= MaxCycleOps) &&
+          (TailOps > 0 || UncondBr != nullptr);
+      if (!ZeroGrowthJumpElim && !SingleCyclePack)
+        continue;
+
+      // Commit tail-duplication of EpiBB into PredBB.
+      if (UncondBr)
+        UncondBr->eraseFromParent();
+      for (const MachineInstr *OrigMI : EpiInsts) {
+        MachineInstr *Clone = MF.CloneMachineInstr(OrigMI);
+        for (MachineOperand &MO : Clone->operands()) {
+          if (MO.isReg() && MO.isUse())
+            MO.setIsKill(false);
+        }
+        PredBB->insert(PredBB->end(), Clone);
+      }
+      PredBB->removeSuccessor(&EpiBB);
+      fixupKillsPredicatedSafe(*PredBB, MRI, TRI);
+      ++NumTinyEpilogueDups;
+      CFGChanged = true;
+      Changed = true;
+    }
+
+    if (EpiBB.pred_empty() && !EpiBB.hasAddressTaken() &&
+        !EpiBB.isInlineAsmBrIndirectTarget())
+      DeadEpiBBs.push_back(&EpiBB);
+  }
+
+  for (MachineBasicBlock *DeadBB : DeadEpiBBs) {
+    assert((!MLI || !MLI->getLoopFor(DeadBB)) &&
+           "Return epilogue must not belong to a loop");
+    if (IA64MFI)
+      IA64MFI->eraseBlockFromScopeMap(DeadBB);
+    DeadBB->eraseFromParent();
+  }
+
+  return Changed;
+}
+
+bool IA64VLIWBundlerScheduler::hoistAcrossBranchesGlobal(
+    BatchAAResults *BatchAA, bool HasAnyControlSpecGR,
+    bool HasAnyControlSpecFP, bool AllowHighFRRename) {
+  if (OptNone || !EnablePostRACrossBranchHoist || !MRI.tracksLiveness() ||
+      MF.size() < 2)
+    return false;
+
+  const IA64MachineFunctionInfo *IA64MFI =
+      MF.getInfo<IA64MachineFunctionInfo>();
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  SmallSet<MCRegister, 32> CSRSet = collectCSRSet(MF, TRI);
+  SmallSet<MCRegister, 32> GlobalSaveRegs = collectGlobalSaveRegs(IA64MFI);
 
   // Detect whether a layout fallthrough SuccBB starts with a br.call that
   // coIssueFallthroughCalls() will later pack into PredBB's branch cycle
@@ -9611,130 +10583,15 @@ bool IA64VLIWBundlerScheduler::hoistAcrossBranchesGlobal(
     if (PredBB->empty() || PredBB->succ_empty() || PredBB->hasEHPadSuccessor())
       continue;
 
-    SmallVector<MachineInstr *, 4> Terms;
-    MachineBasicBlock::iterator InsertBefore;
-    bool HasUncondBr = false;
-    bool HasReturn = false;
-    if (!collectTrailingTerminators(*PredBB, Terms, InsertBefore, HasUncondBr,
-                                    HasReturn))
+    SmallVector<MachineInstr *, 4> PreviewTerms;
+    MachineBasicBlock::iterator PreviewInsert;
+    bool PreviewUncond = false;
+    bool PreviewRet = false;
+    if (!collectTrailingTerminators(*PredBB, PreviewTerms, PreviewInsert,
+                                    PreviewUncond, PreviewRet))
       continue;
-
-    // Require either at least one branch/return terminator or an unconditional
-    // single-successor fallthrough.
-    if (Terms.empty() && PredBB->succ_size() != 1)
+    if (PreviewTerms.empty() && PredBB->succ_size() != 1)
       continue;
-
-    // Analyze PredBB's final scheduling region (up to InsertBefore + Terms)
-    // to obtain exact critical-path cycle height, slot capacity, register
-    // availability cycles, and stores for safe-load disambiguation.
-    SmallVector<MachineInstr *, 32> TailInsts;
-    bool TailHasFrameSetup = false;
-    bool TailHasFrameSetupCall = false;
-    bool TailHasFrameDestroy = false;
-    bool TailModifiesR12 = false;
-    SmallVector<const MachineInstr *, 8> TailStores;
-
-    for (auto Back = InsertBefore; Back != PredBB->begin();) {
-      --Back;
-      MachineInstr &MI = *Back;
-      if (isTransparentMeta(MI))
-        continue;
-      if (MI.getFlag(MachineInstr::FrameSetup) && MI.isCall()) {
-        TailHasFrameSetupCall = true;
-        break;
-      }
-      if (isHardRegionBarrier(MI) || MI.getOpcode() == IA64::STOP ||
-          MI.getOpcode() == IA64::STOP_TERM ||
-          (MI.isCall() && !MI.isTerminator()))
-        break;
-      const IA64::UnitKind U = IA64::getUnitKind(MI.getDesc().TSFlags);
-      if (U == IA64::UnitNone || U == IA64::UnitL)
-        break;
-      if (MI.getFlag(MachineInstr::FrameSetup))
-        TailHasFrameSetup = true;
-      if (MI.getFlag(MachineInstr::FrameDestroy))
-        TailHasFrameDestroy = true;
-      if (MI.definesRegister(IA64::R12, &TRI))
-        TailModifiesR12 = true;
-      if (MI.mayStore())
-        TailStores.push_back(&MI);
-      TailInsts.push_back(&MI);
-      if (TailInsts.size() >= MaxRegionInsts - 16)
-        break;
-    }
-    if (TailHasFrameSetupCall || TailHasFrameDestroy ||
-        TailInsts.size() + Terms.size() >= MaxRegionInsts - 12)
-      continue;
-
-    std::reverse(TailInsts.begin(), TailInsts.end());
-
-    // Forward critical-path cycle estimate over TailInsts + Terms.
-    DenseMap<MCRegUnit, unsigned> RegAvailCycle;
-    DenseMap<MCRegUnit, unsigned> RegLastDefCycle;
-    LiveRegUnits PredTailDefs(TRI);
-    unsigned PredCritCycle = 0;
-    unsigned PredSlotCost = 0;
-
-    auto recordPredOpTiming = [&](const MachineInstr &MI, unsigned EstCyc,
-                                  bool IsBranchTerm) {
-      PredSlotCost += getInstSlotCost(MI);
-      if (EstCyc > PredCritCycle)
-        PredCritCycle = EstCyc;
-      if (IsBranchTerm)
-        return;
-      unsigned Lat = estimateInstLatency(MI);
-      const bool IsIntCmp =
-          MI.isCompare() && !IA64::isFP(MI.getDesc().TSFlags);
-      for (const MachineOperand &MO : MI.operands()) {
-        if (!MO.isReg() || !MO.isDef() || !MO.getReg().isPhysical())
-          continue;
-        MCRegister R = MO.getReg().asMCReg();
-        if (isConstantHardwiredReg(R))
-          continue;
-        PredTailDefs.addReg(R);
-        for (MCRegUnit U : TRI.regunits(R)) {
-          // Int cmp -> branch is 0-cycle; general RAW is Lat; WAW is 1 cycle.
-          unsigned Avail =
-              (IsIntCmp && IA64::PRRegClass.contains(R)) ? EstCyc : EstCyc + Lat;
-          RegAvailCycle[U] = std::max(RegAvailCycle.lookup(U), Avail);
-          RegLastDefCycle[U] = std::max(RegLastDefCycle.lookup(U), EstCyc);
-        }
-      }
-    };
-
-    for (const MachineInstr *TMI : TailInsts) {
-      unsigned Est = 0;
-      for (const MachineOperand &MO : TMI->operands()) {
-        if (!MO.isReg() || !MO.getReg().isPhysical())
-          continue;
-        MCRegister R = MO.getReg().asMCReg();
-        if (isConstantHardwiredReg(R))
-          continue;
-        if (MO.readsReg()) {
-          for (MCRegUnit U : TRI.regunits(R))
-            Est = std::max(Est, RegAvailCycle.lookup(U));
-        } else if (MO.isDef()) {
-          for (MCRegUnit U : TRI.regunits(R)) {
-            if (auto It = RegLastDefCycle.find(U); It != RegLastDefCycle.end())
-              Est = std::max(Est, It->second + 1U);
-          }
-        }
-      }
-      recordPredOpTiming(*TMI, Est, /*IsBranchTerm=*/false);
-    }
-    for (const MachineInstr *BrMI : Terms) {
-      unsigned Est = PredCritCycle;
-      for (const MachineOperand &MO : BrMI->operands()) {
-        if (MO.isReg() && MO.readsReg() && MO.getReg().isPhysical()) {
-          MCRegister R = MO.getReg().asMCReg();
-          if (!isConstantHardwiredReg(R)) {
-            for (MCRegUnit U : TRI.regunits(R))
-              Est = std::max(Est, RegAvailCycle.lookup(U));
-          }
-        }
-      }
-      recordPredOpTiming(*BrMI, Est, /*IsBranchTerm=*/true);
-    }
 
     // Build list of eligible single-predecessor successors sorted by edge
     // probability descending (hotter arm gets priority on PredBB's open slots).
@@ -9754,8 +10611,8 @@ bool IA64VLIWBundlerScheduler::hoistAcrossBranchesGlobal(
           MBPI ? MBPI->getEdgeProbability(PredBB, SuccBB)
                : BranchProbability(1, std::max<unsigned>(1, PredBB->succ_size()));
       const bool IsUncondEdge =
-          (PredBB->succ_size() == 1 && !HasReturn && Terms.size() <= 1);
-      if (!IsUncondEdge && !HasReturn && Prob < MinSpecProb)
+          (PredBB->succ_size() == 1 && !PreviewRet && PreviewTerms.size() <= 1);
+      if (!IsUncondEdge && !PreviewRet && Prob < MinSpecProb)
         continue;
       CandSuccs.push_back({SuccBB, Prob});
     }
@@ -9771,134 +10628,29 @@ bool IA64VLIWBundlerScheduler::hoistAcrossBranchesGlobal(
     unsigned ReservedCallSlots = 0;
     for (auto [SuccBB, Prob] : CandSuccs) {
       (void)Prob;
-      if (succStartsWithCoIssueCall(*PredBB, *SuccBB, Terms, HasUncondBr)) {
+      if (succStartsWithCoIssueCall(*PredBB, *SuccBB, PreviewTerms,
+                                    PreviewUncond)) {
         ReservedCallSlots = 1;
         break;
       }
     }
 
-    const unsigned WidthCycles =
-        (PredSlotCost + ReservedCallSlots + MaxCycleOps - 1U) / MaxCycleOps;
-    const unsigned PredCycles = std::max(PredCritCycle + 1U, WidthCycles);
-    const unsigned EffectiveCritCycle = PredCycles - 1U;
-    const unsigned TotalSlotBudget = MaxCycleOps * PredCycles;
-    if (PredSlotCost + ReservedCallSlots >= TotalSlotBudget)
+    PredTailSummary Pred(TRI);
+    if (!analyzePredTailSummary(*PredBB, TII, TRI, SchedModel, IA64MFI,
+                                GlobalSaveRegs, ReservedCallSlots, Pred) ||
+        Pred.OpenSlots == 0)
       continue;
-    unsigned OpenSlots = TotalSlotBudget - PredSlotCost - ReservedCallSlots;
 
-    // Track GRs proven non-NaT and proven constant GP/SP base addresses at
-    // InsertBefore (architectural constants + SP/GP/TP + local constant-offset
-    // defs in PredBB tail + hoisted constant-offset defs).
-    SmallSet<MCRegister, 16> ProvenNonNaTGRs;
-    SmallSet<MCRegister, 16> ProvenConstGPBase;
-    SmallSet<MCRegister, 16> ProvenConstStackBase;
-    ProvenNonNaTGRs.insert(IA64::R0);
-    ProvenNonNaTGRs.insert(IA64::R1);
-    ProvenNonNaTGRs.insert(IA64::R12);
-    ProvenNonNaTGRs.insert(IA64::R13);
-    ProvenConstGPBase.insert(IA64::R1);
-    ProvenConstStackBase.insert(IA64::R12);
-    auto updateProvenBaseRegs = [&](const MachineInstr &MI) {
-      unsigned Opc = MI.getOpcode();
-      if (extractInstQP(MI) == IA64::P0 && Opc == IA64::MOVL) {
-        if (MI.getNumOperands() >= 1 && MI.getOperand(0).isReg() &&
-            MI.getOperand(0).isDef() && MI.getOperand(0).getReg().isPhysical()) {
-          MCRegister Dst = MI.getOperand(0).getReg().asMCReg();
-          ProvenNonNaTGRs.insert(Dst);
-          if (Dst != IA64::R1)
-            ProvenConstGPBase.erase(Dst);
-          if (Dst != IA64::R12)
-            ProvenConstStackBase.erase(Dst);
-        }
-      } else if (extractInstQP(MI) == IA64::P0 &&
-                 (Opc == IA64::ADDS || Opc == IA64::ADDL)) {
-        if (MI.getNumOperands() >= 3 && MI.getOperand(0).isReg() &&
-            MI.getOperand(0).isDef() && MI.getOperand(0).getReg().isPhysical() &&
-            MI.getOperand(2).isReg() && MI.getOperand(2).getReg().isPhysical()) {
-          MCRegister Dst = MI.getOperand(0).getReg().asMCReg();
-          MCRegister Src = MI.getOperand(2).getReg().asMCReg();
-          if (ProvenNonNaTGRs.contains(Src))
-            ProvenNonNaTGRs.insert(Dst);
-          else
-            ProvenNonNaTGRs.erase(Dst);
-          if (ProvenConstGPBase.contains(Src))
-            ProvenConstGPBase.insert(Dst);
-          else if (Dst != IA64::R1)
-            ProvenConstGPBase.erase(Dst);
-          if (ProvenConstStackBase.contains(Src))
-            ProvenConstStackBase.insert(Dst);
-          else if (Dst != IA64::R12)
-            ProvenConstStackBase.erase(Dst);
-        }
-      } else {
-        for (const MachineOperand &MO : MI.defs()) {
-          if (MO.isReg() && MO.getReg().isPhysical()) {
-            MCRegister R = MO.getReg().asMCReg();
-            if (R != IA64::R0 && R != IA64::R1 && R != IA64::R12 &&
-                R != IA64::R13)
-              ProvenNonNaTGRs.erase(R);
-            if (R != IA64::R1)
-              ProvenConstGPBase.erase(R);
-            if (R != IA64::R12)
-              ProvenConstStackBase.erase(R);
-          }
-        }
-      }
-    };
-    for (const MachineInstr *TMI : TailInsts)
-      updateProvenBaseRegs(*TMI);
-
-    // Build scope-specific forbidden defs (all 9 RSE save slots for PredBB's
-    // exact procedure or WinEH funclet scope, plus parent save regs).
-    SmallSet<MCRegister, 32> ForbiddenDefs = GlobalSaveRegs;
-    if (IA64MFI) {
-      IA64ScopeRSEInfo ScopeInfo = IA64MFI->getScopeRSEInfoForMBB(*PredBB);
-      auto addScopeReg = [&](MCRegister R) {
-        if (R.isValid())
-          ForbiddenDefs.insert(R);
-      };
-      addScopeReg(ScopeInfo.SavePfsReg);
-      addScopeReg(ScopeInfo.SaveRpReg);
-      addScopeReg(ScopeInfo.SaveGpReg);
-      addScopeReg(ScopeInfo.SaveSpReg);
-      addScopeReg(ScopeInfo.SaveUnatReg);
-      addScopeReg(ScopeInfo.SavePriUnatReg);
-      addScopeReg(ScopeInfo.SavePrReg);
-      addScopeReg(ScopeInfo.SaveLcReg);
-      addScopeReg(ScopeInfo.ScratchBRReg);
-    }
+    const bool IsSingleUncondEdge =
+        (PredBB->succ_size() == 1 && !Pred.HasReturn && Pred.Terms.size() <= 1);
 
     for (auto [SuccBB, Prob] : CandSuccs) {
       (void)Prob;
-      if (OpenSlots == 0)
+      if (Pred.OpenSlots == 0)
         break;
 
-      // Build exact OtherExitLive = union of live-ins of all alternate
-      // successors, all registers read by PredBB's terminators, and (if any
-      // terminator is a conditional return) all CSRs + return value regs.
-      LivePhysRegs OtherExitLive(TRI);
-      for (const MachineBasicBlock *AltSucc : PredBB->successors()) {
-        if (AltSucc != SuccBB)
-          OtherExitLive.addLiveIns(*AltSucc);
-      }
-      for (const MachineInstr *TermMI : Terms) {
-        for (const MachineOperand &MO : TermMI->operands()) {
-          if (MO.isReg() && MO.readsReg() && MO.getReg().isPhysical())
-            OtherExitLive.addReg(MO.getReg().asMCReg());
-        }
-        if (TermMI->isReturn()) {
-          for (MCRegister CSR : CSRSet)
-            OtherExitLive.addReg(CSR);
-          for (unsigned R = IA64::R8; R <= IA64::R11; ++R)
-            OtherExitLive.addReg(R);
-          for (unsigned F = IA64::F8; F <= IA64::F15; ++F)
-            OtherExitLive.addReg(F);
-          OtherExitLive.addReg(IA64::B0);
-          OtherExitLive.addReg(IA64::AR64);
-          OtherExitLive.addReg(IA64::AR65);
-          OtherExitLive.addReg(IA64::AR36);
-        }
-      }
+      populateOtherExitLive(*PredBB, *SuccBB, Pred.Terms, CSRSet,
+                            Pred.OtherExitLive);
 
       LivePhysRegs SuccLiveIn(TRI);
       SuccLiveIn.addLiveIns(*SuccBB);
@@ -9910,7 +10662,8 @@ bool IA64VLIWBundlerScheduler::hoistAcrossBranchesGlobal(
       // into a stranded 1-op 2-NOP bundle when the trailing branch/call cannot
       // co-issue into PredBB.
       const bool SuccEndsWithCoIssueCall =
-          succStartsWithCoIssueCall(*PredBB, *SuccBB, Terms, HasUncondBr);
+          succStartsWithCoIssueCall(*PredBB, *SuccBB, Pred.Terms,
+                                    Pred.HasUncondBr);
       SmallVector<const MachineInstr *, 16> SuccLeadInsts;
       const MachineInstr *SuccFirstBrOrCall = nullptr;
       for (const MachineInstr &SMI : *SuccBB) {
@@ -9947,8 +10700,6 @@ bool IA64VLIWBundlerScheduler::hoistAcrossBranchesGlobal(
         }
         if (CandDefs.empty())
           return false;
-        // mov b6/b7 -> indirect br.call has a 1-cycle RAW latency on IA-64,
-        // so hoisting mov-to-br always hides latency before the call.
         if (isMovToNonRetBROpc(CandMI.getOpcode()))
           return true;
         bool SeenCand = false;
@@ -9967,14 +10718,12 @@ bool IA64VLIWBundlerScheduler::hoistAcrossBranchesGlobal(
         return false;
       };
 
-      // Walk a wavefront window across SuccBB collecting hoistable instructions
-      // that have no conflicting dependencies with skipped instructions and do
-      // not lengthen PredBB's critical-path cycle depth.
       LiveRegUnits SkippedDefs(TRI);
       LiveRegUnits SkippedUses(TRI);
       LiveRegUnits BlockedInSucc(TRI);
       SmallVector<const MachineInstr *, 8> SkippedStores;
       bool SkippedOrderedMem = false;
+      bool SkippedTrapBarrier = false;
       unsigned ScannedOps = 0;
       unsigned HoistedOnEdge = 0;
       constexpr unsigned MaxScanWindow = 16;
@@ -9984,8 +10733,10 @@ bool IA64VLIWBundlerScheduler::hoistAcrossBranchesGlobal(
           SkippedStores.push_back(&MI);
         if (MI.hasOrderedMemoryRef() || isOrderedMemoryOp(MI, TII))
           SkippedOrderedMem = true;
-        // Track implicit whole-PR instructions whose PR accesses do not appear
-        // as individual P1..P63 MachineOperands.
+        if (MI.mayLoadOrStore() || MI.mayRaiseFPException() ||
+            MI.getDesc().isTrap() || isChkSPseudoOpc(MI.getOpcode()) ||
+            IA64::getCheckKind(MI.getDesc().TSFlags) != IA64::Check_None)
+          SkippedTrapBarrier = true;
         unsigned Opc = MI.getOpcode();
         if (Opc == IA64::MOV_FROM_PR) {
           for (unsigned P = IA64::P1; P <= IA64::P63; ++P) {
@@ -10038,14 +10789,13 @@ bool IA64VLIWBundlerScheduler::hoistAcrossBranchesGlobal(
 
       for (auto It = SuccBB->begin(), End = SuccBB->end();
            It != End && ScannedOps < MaxScanWindow &&
-           HoistedOnEdge < CrossBranchMaxHoistPerEdge && OpenSlots > 0;) {
+           HoistedOnEdge < CrossBranchMaxHoistPerEdge && Pred.OpenSlots > 0;) {
         auto CurIt = It++;
         MachineInstr &MI = *CurIt;
 
         if (MI.isDebugInstr() || MI.isKill())
           continue;
         if (MI.isImplicitDef()) {
-          // Treat IMPLICIT_DEF as a def barrier on its register.
           if (MI.getNumOperands() >= 1 && MI.getOperand(0).isReg() &&
               MI.getOperand(0).getReg().isPhysical()) {
             MCRegister R = MI.getOperand(0).getReg().asMCReg();
@@ -10067,8 +10817,8 @@ bool IA64VLIWBundlerScheduler::hoistAcrossBranchesGlobal(
         ++ScannedOps;
 
         const unsigned CurHops = HoistHops.lookup(&MI);
-        const unsigned SlotCost = getInstSlotCost(MI);
-        if (CurHops >= CrossBranchMaxHops || SlotCost > OpenSlots) {
+        const unsigned SlotCost = getPostRAHoistSlotCost(MI);
+        if (CurHops >= CrossBranchMaxHops || SlotCost > Pred.OpenSlots) {
           recordSkipped(MI);
           continue;
         }
@@ -10076,20 +10826,21 @@ bool IA64VLIWBundlerScheduler::hoistAcrossBranchesGlobal(
         bool IsSafeLoad = false;
         bool IsInvariantLoad = false;
         if (!isSpeculativelySafePostRAHoistOp(
-                MI, TII, MRI, MFI, ForbiddenDefs, ProvenNonNaTGRs,
-                ProvenConstGPBase, ProvenConstStackBase,
-                EnableCrossBranchSafeLoads,
-                /*PredTailAllowsStackLoad=*/!TailHasFrameSetup &&
-                    !TailModifiesR12,
+                MI, TII, MRI, MFI, Pred.ForbiddenDefs, Pred.ProvenNonNaTGRs,
+                Pred.ProvenConstGPBase, Pred.ProvenConstStackBase,
+                EnableCrossBranchSafeLoads, EnableCrossBranchHoistLdS,
+                /*AllowNonSpecLoads=*/IsSingleUncondEdge && !SkippedTrapBarrier,
+                /*PredTailAllowsStackLoad=*/!Pred.TailHasFrameSetup &&
+                    !Pred.TailModifiesR12,
                 HasAnyControlSpecGR, HasAnyControlSpecFP, IsSafeLoad,
                 IsInvariantLoad)) {
           recordSkipped(MI);
           continue;
         }
 
-        // Memory disambiguation for non-invariant safe stack loads.
+        // Memory disambiguation for non-invariant loads.
         if (IsSafeLoad && !IsInvariantLoad) {
-          bool AliasConflict = SkippedOrderedMem;
+          bool AliasConflict = SkippedOrderedMem || Pred.TailHasOrderedMem;
           if (!AliasConflict) {
             for (const MachineInstr *St : SkippedStores) {
               if (MI.mayAlias(BatchAA, *St, /*UseTBAA=*/true)) {
@@ -10099,7 +10850,7 @@ bool IA64VLIWBundlerScheduler::hoistAcrossBranchesGlobal(
             }
           }
           if (!AliasConflict) {
-            for (const MachineInstr *St : TailStores) {
+            for (const MachineInstr *St : Pred.TailStores) {
               if (MI.mayAlias(BatchAA, *St, /*UseTBAA=*/true)) {
                 AliasConflict = true;
                 break;
@@ -10128,18 +10879,12 @@ bool IA64VLIWBundlerScheduler::hoistAcrossBranchesGlobal(
           continue;
         }
 
-        // Profitability gate: never hollow out a compact 1-bundle branch/call
-        // prefix (leaving <= 2 ops before a non-co-issuable branch/call) unless
-        // hoisting reduces a real >=1-cycle dependency chain in SuccBB or
-        // unlocks fallthrough br.call co-issue.
         if (SuccFirstBrOrCall && !SuccEndsWithCoIssueCall &&
             RemainingSuccLeadOps <= 2 && !feedsRealConsumerInSucc(MI)) {
           recordSkipped(MI);
           continue;
         }
 
-        // Estimate earliest issue cycle from source reads first (def WAW cycle
-        // is added after checking whether an on-demand scratch rename applies).
         unsigned ReadEstCyc = 0;
         for (const MachineOperand &MO : MI.operands()) {
           if (!MO.isReg() || !MO.readsReg() || !MO.getReg().isPhysical())
@@ -10148,17 +10893,13 @@ bool IA64VLIWBundlerScheduler::hoistAcrossBranchesGlobal(
           if (isConstantHardwiredReg(R))
             continue;
           for (MCRegUnit U : TRI.regunits(R))
-            ReadEstCyc = std::max(ReadEstCyc, RegAvailCycle.lookup(U));
+            ReadEstCyc = std::max(ReadEstCyc, Pred.RegAvailCycle.lookup(U));
         }
-        if (ReadEstCyc > EffectiveCritCycle) {
+        if (ReadEstCyc > Pred.EffectiveCritCycle) {
           recordSkipped(MI);
           continue;
         }
 
-        // Check WAW/WAR with skipped ops in SuccBB and liveness on alternate
-        // exits for ALL non-constant defs (including `dead` defs, which still
-        // physically overwrite the register!). Also compute EstCyc including
-        // any WAW against PredBB tail.
         SmallVector<MCRegister, 2> AllDefRegs;
         bool DefConflict = false;
         bool HasDeadDef = false;
@@ -10172,62 +10913,68 @@ bool IA64VLIWBundlerScheduler::hoistAcrossBranchesGlobal(
           AllDefRegs.push_back(R);
           if (MO.isDead())
             HasDeadDef = true;
-          if (OtherExitLive.contains(R) || !SkippedDefs.available(R) ||
+          if (Pred.OtherExitLive.contains(R) || !SkippedDefs.available(R) ||
               !SkippedUses.available(R))
             DefConflict = true;
           for (MCRegUnit U : TRI.regunits(R)) {
-            if (auto DIt = RegLastDefCycle.find(U);
-                DIt != RegLastDefCycle.end())
+            if (auto DIt = Pred.RegLastDefCycle.find(U);
+                DIt != Pred.RegLastDefCycle.end())
               EstCyc = std::max(EstCyc, DIt->second + 1U);
           }
         }
 
-        // If blocked solely by a single non-dead local GR def (either
-        // alternate-exit live-in, skipped WAR, or PredBB WAW exceeding
-        // EffectiveCritCycle), try on-demand local scratch GR renaming to
-        // unlock hoisting. Because every candidate is disjoint from
-        // PredTailDefs, EstCyc drops back to ReadEstCyc <= EffectiveCritCycle,
-        // guaranteeing the hoist commits.
+        // On-demand block-local GR / FR / PR anti-dependency renaming to unlock
+        // cross-branch hoisting at zero RSE sof cost.
         bool DidScratchRename = false;
-        if (DefConflict || EstCyc > EffectiveCritCycle) {
+        if (DefConflict || EstCyc > Pred.EffectiveCritCycle) {
           if (AllDefRegs.size() == 1 && !HasDeadDef &&
-              isRenamableLocalGR(AllDefRegs[0]) &&
+              (isRenamableLocalGR(AllDefRegs[0]) ||
+               (EnableCrossBranchPRRename &&
+                isRenamableLocalFR(AllDefRegs[0], AllowHighFRRename))) &&
               SkippedDefs.available(AllDefRegs[0])) {
             MCRegister Renamed = tryRenameLocalScratchDefForHoist(
-                *SuccBB, CurIt, AllDefRegs[0], TII, TRI, MRI, OtherExitLive,
-                SuccLiveIn, SuccLiveOut, BlockedInSucc, PredTailDefs,
-                ForbiddenDefs);
+                *SuccBB, CurIt, AllDefRegs[0], AllowHighFRRename, TII, TRI, MRI,
+                Pred.OtherExitLive, SuccLiveIn, SuccLiveOut, BlockedInSucc,
+                Pred.PredTailDefs, Pred.ForbiddenDefs);
             if (Renamed.isValid()) {
               AllDefRegs[0] = Renamed;
               DefConflict = false;
               EstCyc = ReadEstCyc;
               DidScratchRename = true;
             }
+          } else if (!AllDefRegs.empty() && AllDefRegs.size() <= 2 &&
+                     isRenamableLocalPR(AllDefRegs[0])) {
+            if (tryRenameLocalScratchPRsForHoist(
+                    *SuccBB, CurIt, AllDefRegs, TII, TRI, MRI,
+                    Pred.OtherExitLive, SuccLiveIn, SuccLiveOut, BlockedInSucc,
+                    Pred.PredTailDefs, SkippedDefs, Pred.ForbiddenDefs)) {
+              DefConflict = false;
+              EstCyc = ReadEstCyc;
+              DidScratchRename = true;
+            }
           }
         }
-        if (DefConflict || EstCyc > EffectiveCritCycle) {
+        if (DefConflict || EstCyc > Pred.EffectiveCritCycle) {
           recordSkipped(MI);
           continue;
         }
 
-        // Commit hoist: splice MI from SuccBB into PredBB right before
-        // InsertBefore (the first trailing terminator).
-        PredBB->splice(InsertBefore, SuccBB, CurIt);
+        // Commit hoist: splice MI from SuccBB into PredBB before InsertBefore.
+        PredBB->splice(Pred.InsertBefore, SuccBB, CurIt);
         HoistHops[&MI] = CurHops + 1U;
         if (RemainingSuccLeadOps > 0)
           --RemainingSuccLeadOps;
 
-        // Update SuccBB's live-ins cleanly and keep SuccLiveIn in sync.
         updateSuccLiveInsAfterHoist(*SuccBB, MI, TRI, MRI);
         SuccLiveIn.clear();
         SuccLiveIn.addLiveIns(*SuccBB);
 
-        // Update PredBB's timing, slot budget, and register tracking.
-        recordPredOpTiming(MI, EstCyc, /*IsBranchTerm=*/false);
-        updateProvenBaseRegs(MI);
+        recordPredTailOpTiming(Pred, MI, EstCyc, /*IsBranchTerm=*/false, TRI,
+                               SchedModel);
+        updatePredProvenBaseRegs(Pred, MI);
         for (MCRegister DReg : AllDefRegs)
           BlockedInSucc.addReg(DReg);
-        OpenSlots -= SlotCost;
+        Pred.OpenSlots -= SlotCost;
         ++HoistedOnEdge;
         ++NumCrossBranchHoists;
         if (DidScratchRename)
@@ -10236,6 +10983,486 @@ bool IA64VLIWBundlerScheduler::hoistAcrossBranchesGlobal(
         ModifiedMBBs.insert(SuccBB);
         AnyChanged = true;
       }
+    }
+  }
+
+  for (MachineBasicBlock *MBB : ModifiedMBBs)
+    fixupKillsPredicatedSafe(*MBB, MRI, TRI);
+
+  return AnyChanged;
+}
+
+bool IA64VLIWBundlerScheduler::hoistJoinBlocksAllPreds(
+    BatchAAResults *BatchAA, bool HasAnyControlSpecGR,
+    bool HasAnyControlSpecFP, bool AllowHighFRRename) {
+  if (OptNone || !EnablePostRAJoinBlockHoist || !MRI.tracksLiveness() ||
+      MF.size() < 3)
+    return false;
+
+  const IA64MachineFunctionInfo *IA64MFI =
+      MF.getInfo<IA64MachineFunctionInfo>();
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  SmallSet<MCRegister, 32> CSRSet = collectCSRSet(MF, TRI);
+  SmallSet<MCRegister, 32> GlobalSaveRegs = collectGlobalSaveRegs(IA64MFI);
+
+  SmallPtrSet<MachineBasicBlock *, 32> ModifiedMBBs;
+  bool AnyChanged = false;
+
+  SmallVector<MachineBasicBlock *, 32> PostOrder = computePostOrderMBBs(MF);
+
+  for (MachineBasicBlock *JoinBB : PostOrder) {
+    if (!JoinBB || JoinBB == &MF.front() || JoinBB->empty() ||
+        JoinBB->pred_size() < 2 || JoinBB->pred_size() > JoinBlockHoistMaxPreds ||
+        JoinBB->isEHPad() || JoinBB->isEHFuncletEntry() ||
+        JoinBB->isEHScopeEntry() || JoinBB->hasAddressTaken() ||
+        JoinBB->isInlineAsmBrIndirectTarget() || JoinBB->isBeginSection())
+      continue;
+
+    const MachineLoop *JoinLoop = MLI ? MLI->getLoopFor(JoinBB) : nullptr;
+    SmallPtrSet<MachineBasicBlock *, 4> SeenPreds;
+    SmallVector<std::unique_ptr<PredTailSummary>, 4> Preds;
+    LivePhysRegs UnionOtherExitLive(TRI);
+    LiveRegUnits UnionPredTailDefs(TRI);
+    SmallSet<MCRegister, 32> UnionForbiddenDefs = GlobalSaveRegs;
+    bool AllPredsEligible = true;
+    bool AllPredsUncondToJoin = true;
+
+    for (MachineBasicBlock *PredBB : JoinBB->predecessors()) {
+      if (!PredBB || PredBB == JoinBB || !SeenPreds.insert(PredBB).second ||
+          PredBB->isEHPad() || PredBB->isEHFuncletEntry() ||
+          PredBB->isEHScopeEntry() ||
+          PredBB->getSectionID() != JoinBB->getSectionID()) {
+        AllPredsEligible = false;
+        break;
+      }
+      if (MLI && MLI->getLoopFor(PredBB) != JoinLoop) {
+        AllPredsEligible = false;
+        break;
+      }
+      Preds.push_back(std::make_unique<PredTailSummary>(TRI));
+      PredTailSummary &P = *Preds.back();
+      if (!analyzePredTailSummary(*PredBB, TII, TRI, SchedModel, IA64MFI,
+                                  GlobalSaveRegs, /*ReservedCallSlots=*/0, P) ||
+          P.OpenSlots == 0) {
+        AllPredsEligible = false;
+        break;
+      }
+      populateOtherExitLive(*PredBB, *JoinBB, P.Terms, CSRSet, P.OtherExitLive);
+      for (MCPhysReg R : P.OtherExitLive)
+        UnionOtherExitLive.addReg(R);
+      for (const MachineInstr *TMI : P.TailInsts) {
+        unsigned TOpc = TMI->getOpcode();
+        if (TOpc == IA64::MOV_TO_PR || TOpc == IA64::MOV_TO_PR_ROT ||
+            TOpc == IA64::CLRRRB || TOpc == IA64::CLRRRB_PR) {
+          unsigned StartP = (TOpc == IA64::MOV_TO_PR) ? IA64::P1 : IA64::P16;
+          for (unsigned PR = StartP; PR <= IA64::P63; ++PR)
+            UnionPredTailDefs.addReg(PR);
+        }
+        for (const MachineOperand &MO : TMI->all_defs()) {
+          if (MO.isReg() && MO.getReg().isPhysical()) {
+            MCRegister R = MO.getReg().asMCReg();
+            if (!isConstantHardwiredReg(R))
+              UnionPredTailDefs.addReg(R);
+          }
+        }
+      }
+      for (MCRegister FR : P.ForbiddenDefs)
+        UnionForbiddenDefs.insert(FR);
+      if (!(PredBB->succ_size() == 1 && !P.HasReturn && P.Terms.size() <= 1))
+        AllPredsUncondToJoin = false;
+    }
+    if (!AllPredsEligible || Preds.size() < 2)
+      continue;
+
+    LivePhysRegs JoinLiveIn(TRI);
+    JoinLiveIn.addLiveIns(*JoinBB);
+    LivePhysRegs JoinLiveOut(TRI);
+    JoinLiveOut.addLiveOuts(*JoinBB);
+
+    // Pre-scan JoinBB's leading scheduling region to avoid hollowing out a
+    // compact 1-bundle branch/call block without reducing critical depth.
+    SmallVector<const MachineInstr *, 16> JoinLeadInsts;
+    const MachineInstr *JoinFirstBrOrCall = nullptr;
+    for (const MachineInstr &JMI : *JoinBB) {
+      if (JMI.isDebugInstr() || JMI.isKill() || JMI.isImplicitDef() ||
+          JMI.isMetaInstruction() || JMI.isTransient())
+        continue;
+      if (JMI.isCFIInstruction() || JMI.isPosition() || JMI.isEHLabel() ||
+          isHardRegionBarrier(JMI) || JMI.getOpcode() == IA64::STOP ||
+          JMI.getOpcode() == IA64::STOP_TERM ||
+          JMI.getFlag(MachineInstr::FrameSetup) ||
+          JMI.getFlag(MachineInstr::FrameDestroy))
+        break;
+      if (JMI.isBranch() || JMI.isCall() || JMI.isReturn() ||
+          JMI.isTerminator()) {
+        JoinFirstBrOrCall = &JMI;
+        break;
+      }
+      JoinLeadInsts.push_back(&JMI);
+      if (JoinLeadInsts.size() >= 16)
+        break;
+    }
+    unsigned RemainingJoinLeadOps = static_cast<unsigned>(JoinLeadInsts.size());
+
+    auto feedsRealConsumerInJoin = [&](const MachineInstr &CandMI) -> bool {
+      SmallVector<MCRegister, 2> CandDefs;
+      for (const MachineOperand &MO : CandMI.operands()) {
+        if (MO.isReg() && MO.isDef() && !MO.isDead() &&
+            MO.getReg().isPhysical()) {
+          MCRegister R = MO.getReg().asMCReg();
+          if (!isConstantHardwiredReg(R))
+            CandDefs.push_back(R);
+        }
+      }
+      if (CandDefs.empty())
+        return false;
+      if (isMovToNonRetBROpc(CandMI.getOpcode()))
+        return true;
+      bool SeenCand = false;
+      for (const MachineInstr *JMI : JoinLeadInsts) {
+        if (JMI == &CandMI) {
+          SeenCand = true;
+          continue;
+        }
+        if (!SeenCand)
+          continue;
+        for (MCRegister DReg : CandDefs) {
+          if (JMI->readsRegister(DReg, &TRI))
+            return true;
+        }
+      }
+      return false;
+    };
+
+    LiveRegUnits SkippedDefs(TRI);
+    LiveRegUnits SkippedUses(TRI);
+    LiveRegUnits BlockedInJoin(TRI);
+    SmallVector<const MachineInstr *, 8> SkippedStores;
+    bool SkippedOrderedMem = false;
+    bool SkippedTrapBarrier = false;
+    unsigned ScannedOps = 0;
+    unsigned HoistedFromJoin = 0;
+    constexpr unsigned MaxScanWindow = 16;
+
+    auto recordSkipped = [&](const MachineInstr &MI) {
+      if (MI.mayStore())
+        SkippedStores.push_back(&MI);
+      if (MI.hasOrderedMemoryRef() || isOrderedMemoryOp(MI, TII))
+        SkippedOrderedMem = true;
+      if (MI.mayLoadOrStore() || MI.mayRaiseFPException() ||
+          MI.getDesc().isTrap() || isChkSPseudoOpc(MI.getOpcode()) ||
+          IA64::getCheckKind(MI.getDesc().TSFlags) != IA64::Check_None)
+        SkippedTrapBarrier = true;
+      unsigned Opc = MI.getOpcode();
+      if (Opc == IA64::MOV_FROM_PR) {
+        for (unsigned P = IA64::P1; P <= IA64::P63; ++P) {
+          SkippedUses.addReg(P);
+          BlockedInJoin.addReg(P);
+        }
+      } else if (Opc == IA64::MOV_TO_PR || Opc == IA64::MOV_TO_PR_ROT ||
+                 Opc == IA64::CLRRRB || Opc == IA64::CLRRRB_PR) {
+        unsigned StartP = (Opc == IA64::MOV_TO_PR) ? IA64::P1 : IA64::P16;
+        for (unsigned P = StartP; P <= IA64::P63; ++P) {
+          SkippedDefs.addReg(P);
+          SkippedUses.addReg(P);
+          BlockedInJoin.addReg(P);
+        }
+      }
+      for (const MachineOperand &MO : MI.operands()) {
+        if (MO.isReg() && MO.getReg().isPhysical()) {
+          MCRegister R = MO.getReg().asMCReg();
+          if (isConstantHardwiredReg(R))
+            continue;
+          BlockedInJoin.addReg(R);
+          if (MO.isDef())
+            SkippedDefs.addReg(R);
+          if (MO.readsReg())
+            SkippedUses.addReg(R);
+        } else if (MO.isRegMask()) {
+          for (unsigned R = IA64::R2; R <= IA64::R127; ++R)
+            if (MO.clobbersPhysReg(R)) {
+              SkippedDefs.addReg(R);
+              BlockedInJoin.addReg(R);
+            }
+          for (unsigned F = IA64::F2; F <= IA64::F127; ++F)
+            if (MO.clobbersPhysReg(F)) {
+              SkippedDefs.addReg(F);
+              BlockedInJoin.addReg(F);
+            }
+          for (unsigned P = IA64::P1; P <= IA64::P63; ++P)
+            if (MO.clobbersPhysReg(P)) {
+              SkippedDefs.addReg(P);
+              BlockedInJoin.addReg(P);
+            }
+          for (unsigned B = IA64::B0; B <= IA64::B7; ++B)
+            if (MO.clobbersPhysReg(B)) {
+              SkippedDefs.addReg(B);
+              BlockedInJoin.addReg(B);
+            }
+        }
+      }
+    };
+
+    for (auto It = JoinBB->begin(), End = JoinBB->end();
+         It != End && ScannedOps < MaxScanWindow &&
+         HoistedFromJoin < JoinBlockHoistMaxOps;) {
+      auto CurIt = It++;
+      MachineInstr &MI = *CurIt;
+
+      if (MI.isDebugInstr() || MI.isKill())
+        continue;
+      if (MI.isImplicitDef()) {
+        if (MI.getNumOperands() >= 1 && MI.getOperand(0).isReg() &&
+            MI.getOperand(0).getReg().isPhysical()) {
+          MCRegister R = MI.getOperand(0).getReg().asMCReg();
+          SkippedDefs.addReg(R);
+          BlockedInJoin.addReg(R);
+        }
+        continue;
+      }
+      if (MI.isCFIInstruction() || MI.isPosition() || MI.isEHLabel() ||
+          isHardRegionBarrier(MI) || MI.getOpcode() == IA64::STOP ||
+          MI.getOpcode() == IA64::STOP_TERM || MI.isBranch() || MI.isCall() ||
+          MI.isReturn() || MI.isTerminator() ||
+          MI.getFlag(MachineInstr::FrameSetup) ||
+          MI.getFlag(MachineInstr::FrameDestroy))
+        break;
+      if (MI.isMetaInstruction() || MI.isTransient())
+        continue;
+
+      ++ScannedOps;
+
+      const unsigned SlotCost = getPostRAHoistSlotCost(MI);
+      // Verify every predecessor has open slots in its existing cycles.
+      bool AnyPredFull = false;
+      bool AllHaveSlots = true;
+      unsigned PredsWithNopRoom = 0;
+      for (const std::unique_ptr<PredTailSummary> &PPtr : Preds) {
+        const PredTailSummary &P = *PPtr;
+        if (P.OpenSlots == 0) {
+          AnyPredFull = true;
+          break;
+        }
+        if (P.OpenSlots < SlotCost)
+          AllHaveSlots = false;
+        if ((P.PredSlotCost % 3U) != 0U)
+          ++PredsWithNopRoom;
+      }
+      if (AnyPredFull)
+        break;
+      if (!AllHaveSlots) {
+        recordSkipped(MI);
+        continue;
+      }
+
+      // For 3-pred joins, require at least 2 predecessors to absorb MI into
+      // existing NOP slots (keeping .text tight while eliminating cycles).
+      if (Preds.size() >= 3 && PredsWithNopRoom < 2) {
+        recordSkipped(MI);
+        continue;
+      }
+
+      if (JoinFirstBrOrCall && RemainingJoinLeadOps <= 2 &&
+          !feedsRealConsumerInJoin(MI)) {
+        recordSkipped(MI);
+        continue;
+      }
+
+      // Check RAW against skipped ops in JoinBB and verify every non-undef
+      // source register is live-in to JoinBB.
+      bool UsesBlocked = false;
+      for (const MachineOperand &MO : MI.operands()) {
+        if (!MO.isReg() || !MO.readsReg() || !MO.getReg().isPhysical())
+          continue;
+        MCRegister R = MO.getReg().asMCReg();
+        if (isConstantHardwiredReg(R))
+          continue;
+        if (!SkippedDefs.available(R) ||
+            (!MO.isUndef() && !MRI.isReserved(R) && !JoinLiveIn.contains(R))) {
+          UsesBlocked = true;
+          break;
+        }
+      }
+      if (UsesBlocked) {
+        recordSkipped(MI);
+        continue;
+      }
+
+      // Validate MI safety, load aliasing, and source readiness independently
+      // against EVERY predecessor Pi before checking def conflicts.
+      SmallVector<unsigned, 3> PerPredReadEst(Preds.size(), 0);
+      SmallVector<unsigned, 3> PerPredEstCyc(Preds.size(), 0);
+      SmallVector<MCRegister, 2> AllDefRegs;
+      bool HasDeadDef = false;
+      bool AnyDefBlockedInJoin = false;
+      for (const MachineOperand &MO : MI.operands()) {
+        if (!MO.isReg() || !MO.isDef() || !MO.getReg().isPhysical())
+          continue;
+        MCRegister R = MO.getReg().asMCReg();
+        if (isConstantHardwiredReg(R))
+          continue;
+        AllDefRegs.push_back(R);
+        if (MO.isDead())
+          HasDeadDef = true;
+        if (!SkippedDefs.available(R) || !SkippedUses.available(R))
+          AnyDefBlockedInJoin = true;
+      }
+
+      bool AllPredsSafe = true;
+      bool AnyPredDefConflict = AnyDefBlockedInJoin;
+      for (unsigned PI = 0, PE = static_cast<unsigned>(Preds.size()); PI < PE;
+           ++PI) {
+        const PredTailSummary &P = *Preds[PI];
+        bool IsSafeLoad = false;
+        bool IsInvariantLoad = false;
+        if (!isSpeculativelySafePostRAHoistOp(
+                MI, TII, MRI, MFI, P.ForbiddenDefs, P.ProvenNonNaTGRs,
+                P.ProvenConstGPBase, P.ProvenConstStackBase,
+                EnableCrossBranchSafeLoads, EnableCrossBranchHoistLdS,
+                /*AllowNonSpecLoads=*/AllPredsUncondToJoin &&
+                    !SkippedTrapBarrier,
+                /*PredTailAllowsStackLoad=*/!P.TailHasFrameSetup &&
+                    !P.TailModifiesR12,
+                HasAnyControlSpecGR, HasAnyControlSpecFP, IsSafeLoad,
+                IsInvariantLoad)) {
+          AllPredsSafe = false;
+          break;
+        }
+
+        if (IsSafeLoad && !IsInvariantLoad) {
+          if (SkippedOrderedMem || P.TailHasOrderedMem) {
+            AllPredsSafe = false;
+            break;
+          }
+          for (const MachineInstr *St : SkippedStores) {
+            if (MI.mayAlias(BatchAA, *St, /*UseTBAA=*/true)) {
+              AllPredsSafe = false;
+              break;
+            }
+          }
+          if (!AllPredsSafe)
+            break;
+          for (const MachineInstr *St : P.TailStores) {
+            if (MI.mayAlias(BatchAA, *St, /*UseTBAA=*/true)) {
+              AllPredsSafe = false;
+              break;
+            }
+          }
+          if (!AllPredsSafe)
+            break;
+        }
+
+        unsigned ReadEst = 0;
+        for (const MachineOperand &MO : MI.operands()) {
+          if (!MO.isReg() || !MO.readsReg() || !MO.getReg().isPhysical())
+            continue;
+          MCRegister R = MO.getReg().asMCReg();
+          if (isConstantHardwiredReg(R))
+            continue;
+          for (MCRegUnit U : TRI.regunits(R))
+            ReadEst = std::max(ReadEst, P.RegAvailCycle.lookup(U));
+        }
+        if (ReadEst > P.EffectiveCritCycle) {
+          AllPredsSafe = false;
+          break;
+        }
+        PerPredReadEst[PI] = ReadEst;
+
+        unsigned EstCyc = ReadEst;
+        for (MCRegister R : AllDefRegs) {
+          if (P.OtherExitLive.contains(R))
+            AnyPredDefConflict = true;
+          for (MCRegUnit U : TRI.regunits(R)) {
+            if (auto DIt = P.RegLastDefCycle.find(U);
+                DIt != P.RegLastDefCycle.end())
+              EstCyc = std::max(EstCyc, DIt->second + 1U);
+          }
+        }
+        if (EstCyc > P.EffectiveCritCycle)
+          AnyPredDefConflict = true;
+        PerPredEstCyc[PI] = EstCyc;
+      }
+
+      if (!AllPredsSafe) {
+        recordSkipped(MI);
+        continue;
+      }
+
+      // If blocked solely by a renamable block-local GR / FR / PR def conflict
+      // across predecessors, try renaming in JoinBB to a free volatile scratch
+      // register disjoint from ALL predecessors' OtherExitLive & TailDefs.
+      bool DidScratchRename = false;
+      if (AnyPredDefConflict) {
+        if (AllDefRegs.size() == 1 && !HasDeadDef &&
+            (isRenamableLocalGR(AllDefRegs[0]) ||
+             (EnableCrossBranchPRRename &&
+              isRenamableLocalFR(AllDefRegs[0], AllowHighFRRename))) &&
+            SkippedDefs.available(AllDefRegs[0])) {
+          MCRegister Renamed = tryRenameLocalScratchDefForHoist(
+              *JoinBB, CurIt, AllDefRegs[0], AllowHighFRRename, TII, TRI, MRI,
+              UnionOtherExitLive, JoinLiveIn, JoinLiveOut, BlockedInJoin,
+              UnionPredTailDefs, UnionForbiddenDefs);
+          if (Renamed.isValid()) {
+            AllDefRegs[0] = Renamed;
+            AnyPredDefConflict = false;
+            PerPredEstCyc = PerPredReadEst;
+            DidScratchRename = true;
+          }
+        } else if (!AllDefRegs.empty() && AllDefRegs.size() <= 2 &&
+                   isRenamableLocalPR(AllDefRegs[0])) {
+          if (tryRenameLocalScratchPRsForHoist(
+                  *JoinBB, CurIt, AllDefRegs, TII, TRI, MRI,
+                  UnionOtherExitLive, JoinLiveIn, JoinLiveOut, BlockedInJoin,
+                  UnionPredTailDefs, SkippedDefs, UnionForbiddenDefs)) {
+            AnyPredDefConflict = false;
+            PerPredEstCyc = PerPredReadEst;
+            DidScratchRename = true;
+          }
+        }
+      }
+
+      if (AnyPredDefConflict) {
+        recordSkipped(MI);
+        continue;
+      }
+
+      // Commit compensation-clone hoist: clone MI into every predecessor Pi
+      // right before Pi.InsertBefore and remove MI from JoinBB.
+      for (unsigned PI = 0, PE = static_cast<unsigned>(Preds.size()); PI < PE;
+           ++PI) {
+        PredTailSummary &P = *Preds[PI];
+        MachineInstr *Clone = MF.CloneMachineInstr(&MI);
+        for (MachineOperand &MO : Clone->operands()) {
+          if (MO.isReg() && MO.isUse())
+            MO.setIsKill(false);
+        }
+        P.BB->insert(P.InsertBefore, Clone);
+        recordPredTailOpTiming(P, *Clone, PerPredEstCyc[PI],
+                               /*IsBranchTerm=*/false, TRI, SchedModel);
+        updatePredProvenBaseRegs(P, *Clone);
+        P.OpenSlots -= SlotCost;
+        ModifiedMBBs.insert(P.BB);
+      }
+
+      JoinBB->remove(&MI);
+      updateSuccLiveInsAfterHoist(*JoinBB, MI, TRI, MRI);
+      llvm::erase(JoinLeadInsts, &MI);
+      MF.deleteMachineInstr(&MI);
+      JoinLiveIn.clear();
+      JoinLiveIn.addLiveIns(*JoinBB);
+      for (MCRegister DReg : AllDefRegs) {
+        BlockedInJoin.addReg(DReg);
+        UnionPredTailDefs.addReg(DReg);
+      }
+      if (RemainingJoinLeadOps > 0)
+        --RemainingJoinLeadOps;
+
+      ++HoistedFromJoin;
+      ++NumJoinBlockCompHoists;
+      if (DidScratchRename)
+        ++NumCrossBranchScratchRenames;
+      ModifiedMBBs.insert(JoinBB);
+      AnyChanged = true;
     }
   }
 
@@ -10515,12 +11742,17 @@ bool IA64VLIWBundlerScheduler::run() {
   // physical-register liveness and kill flags):
   //   0a. Dead-path de-predication across all MBBs (unlocks unpredicated ops
   //       for cross-branch hoisting).
-  //   0b. Bottom-up post-RA cross-branch wavefront hoisting (expanding 1-bundle
+  //   0b. Empty fallthrough unconditional-branch trampoline folding and tiny
+  //       shared return epilogue tail-duplication (eliminating 1-op `mov r1`
+  //       and 1-op `br.cond EpiBB` bubbles).
+  //   0c. Bottom-up post-RA cross-branch wavefront hoisting (expanding 1-bundle
   //       branch cycles into 4..6-op 2-bundle branch cycles with zero added
-  //       branch latency, including on-demand scratch GR anti-dep renaming).
-  //   0c. Per-MBB local scratch GR/FR anti-dep renaming and parallel compare
+  //       branch latency, including on-demand scratch GR/FR/PR anti-dep
+  //       renaming and safe ld.s / unconditional-edge load hoisting).
+  //   0d. Multi-predecessor join-block all-predecessor compensation hoisting.
+  //   0e. Per-MBB local scratch GR/FR anti-dep renaming and parallel compare
   //       pre-initialization (runs on standard MIR before call co-issue).
-  //   0d. Fallthrough br.call co-issue with conditional `(p) br.cond` /
+  //   0f. Fallthrough br.call co-issue with conditional `(p) br.cond` /
   //       `(p) br.ret` into a single `.mbb` / `.bbb` branch cycle.
   DenseMap<MachineBasicBlock *, CoIssuedCallRecord> CoIssuedCalls;
   const bool AllowHighFRRename = !OptNone && canRenameIA64HighFRs(MF, STI);
@@ -10533,8 +11765,18 @@ bool IA64VLIWBundlerScheduler::run() {
       }
     }
 
+    if (foldEmptyUncondTrampolines())
+      Changed = true;
+
+    if (tailDuplicateTinyEpilogues())
+      Changed = true;
+
     if (hoistAcrossBranchesGlobal(BAAPtr, HasAnyControlSpecGR,
-                                  HasAnyControlSpecFP))
+                                  HasAnyControlSpecFP, AllowHighFRRename))
+      Changed = true;
+
+    if (hoistJoinBlocksAllPreds(BAAPtr, HasAnyControlSpecGR,
+                                HasAnyControlSpecFP, AllowHighFRRename))
       Changed = true;
 
     for (MachineBasicBlock &MBB : MF) {
@@ -10913,10 +12155,7 @@ public:
     AU.addRequired<AAResultsWrapperPass>();
     AU.addPreserved<AAResultsWrapperPass>();
     AU.addRequired<MachineBranchProbabilityInfoWrapperPass>();
-    AU.addPreserved<MachineBranchProbabilityInfoWrapperPass>();
     AU.addRequired<MachineLoopInfoWrapperPass>();
-    AU.addPreserved<MachineLoopInfoWrapperPass>();
-    AU.setPreservesCFG();
     MachineFunctionPass::getAnalysisUsage(AU);
   }
 
@@ -10924,7 +12163,7 @@ public:
     AliasAnalysis *AA = &getAnalysis<AAResultsWrapperPass>().getAAResults();
     const MachineBranchProbabilityInfo *MBPI =
         &getAnalysis<MachineBranchProbabilityInfoWrapperPass>().getMBPI();
-    const MachineLoopInfo *MLI =
+    MachineLoopInfo *MLI =
         &getAnalysis<MachineLoopInfoWrapperPass>().getLI();
     IA64VLIWBundlerScheduler Sched(MF, AA, MBPI, MLI);
     return Sched.run();
@@ -10960,7 +12199,7 @@ PreservedAnalyses IA64VLIWBundlerSchedulerPass::run(
                        MF.getTarget().getOptLevel() == CodeGenOptLevel::None;
   const MachineBranchProbabilityInfo *MBPI =
       OptNone ? nullptr : &MFAM.getResult<MachineBranchProbabilityAnalysis>(MF);
-  const MachineLoopInfo *MLI =
+  MachineLoopInfo *MLI =
       OptNone ? nullptr : &MFAM.getResult<MachineLoopAnalysis>(MF);
 
   IA64VLIWBundlerScheduler Sched(MF, AA, MBPI, MLI);
@@ -10968,10 +12207,12 @@ PreservedAnalyses IA64VLIWBundlerSchedulerPass::run(
     return PreservedAnalyses::all();
 
   auto PA = getMachineFunctionPassPreservedAnalyses();
-  PA.preserveSet<CFGAnalyses>();
-  if (!OptNone) {
-    PA.preserve<MachineBranchProbabilityAnalysis>();
-    PA.preserve<MachineLoopAnalysis>();
+  if (!Sched.didModifyCFG()) {
+    PA.preserveSet<CFGAnalyses>();
+    if (!OptNone) {
+      PA.preserve<MachineBranchProbabilityAnalysis>();
+      PA.preserve<MachineLoopAnalysis>();
+    }
   }
   return PA;
 }
