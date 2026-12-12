@@ -17,6 +17,7 @@
 #include "IA64Subtarget.h"
 #include "IA64TargetMachine.h"
 #include "llvm/CodeGen/MachineFunction.h"
+#include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/SelectionDAG.h"
 #include "llvm/CodeGen/SelectionDAGISel.h"
 #include "llvm/CodeGen/SelectionDAGNodes.h"
@@ -81,10 +82,18 @@ private:
 
   SDValue getP0() { return CurDAG->getRegister(IA64::P0, MVT::i1); }
   SDValue getR0() { return CurDAG->getRegister(IA64::R0, MVT::i64); }
+  SDValue getF0() { return CurDAG->getRegister(IA64::F0, MVT::f64); }
 
   void selectCMP(SDNode *N);
   void selectFCMP(SDNode *N);
   void selectCALL(SDNode *N, unsigned Opcode);
+  bool isEligibleMulAddend(SDValue Addend, SDValue MulLHS, SDValue MulRHS,
+                           bool StayingInFR) const;
+  bool matchFusableMulAdd(SDValue V, bool StayingInFR, SDValue &MulLHS,
+                          SDValue &MulRHS, SDValue &Addend) const;
+  SDValue emitFRValue(SDValue V, const SDLoc &DL, unsigned Depth = 0);
+  void selectIntMul(SDNode *N, unsigned XmaOpc, SDValue LHS, SDValue RHS);
+  bool selectMulAdd(SDNode *N);
   bool selectIndexedLoad(LoadSDNode *LD);
   bool selectIndexedStore(StoreSDNode *ST);
   bool selectBitfieldAnd(SDNode *N);
@@ -1537,6 +1546,198 @@ bool IA64DAGToDAGISel::selectIntrinsicVoid(SDNode *N) {
   }
 }
 
+static bool matchIntMulNode(SDValue V, unsigned &XmaOpc, SDValue &LHS,
+                            SDValue &RHS) {
+  if (V.getValueType() != MVT::i64)
+    return false;
+  switch (V.getOpcode()) {
+  case ISD::MUL:
+    XmaOpc = IA64::XMA_L;
+    LHS = V.getOperand(0);
+    RHS = V.getOperand(1);
+    return true;
+  case ISD::MULHS:
+    XmaOpc = IA64::XMA_H;
+    LHS = V.getOperand(0);
+    RHS = V.getOperand(1);
+    return true;
+  case ISD::MULHU:
+    XmaOpc = IA64::XMA_HU;
+    LHS = V.getOperand(0);
+    RHS = V.getOperand(1);
+    return true;
+  case ISD::INTRINSIC_WO_CHAIN: {
+    unsigned IntNo = V->getConstantOperandVal(0);
+    if (IntNo == Intrinsic::ia64_mulh) {
+      XmaOpc = IA64::XMA_H;
+      LHS = V.getOperand(1);
+      RHS = V.getOperand(2);
+      return true;
+    }
+    if (IntNo == Intrinsic::ia64_umulh) {
+      XmaOpc = IA64::XMA_HU;
+      LHS = V.getOperand(1);
+      RHS = V.getOperand(2);
+      return true;
+    }
+    return false;
+  }
+  default:
+    return false;
+  }
+}
+
+static bool dependsOnPHI(SDValue V, const MachineRegisterInfo &MRI,
+                         unsigned Depth = 3) {
+  if (V.getOpcode() == ISD::CopyFromReg) {
+    Register Reg = cast<RegisterSDNode>(V.getOperand(1))->getReg();
+    if (Reg.isVirtual()) {
+      if (const MachineInstr *Def = MRI.getUniqueVRegDef(Reg))
+        return Def->isPHI();
+    }
+    return false;
+  }
+  if (Depth == 0)
+    return false;
+  switch (V.getOpcode()) {
+  case ISD::ADD:
+  case ISD::SUB:
+  case ISD::AND:
+  case ISD::OR:
+  case ISD::XOR:
+  case ISD::SHL:
+  case ISD::SRL:
+  case ISD::SRA:
+  case ISD::SIGN_EXTEND_INREG:
+    for (const SDValue &Op : V->ops()) {
+      if (dependsOnPHI(Op, MRI, Depth - 1))
+        return true;
+    }
+    return false;
+  default:
+    return false;
+  }
+}
+
+bool IA64DAGToDAGISel::isEligibleMulAddend(SDValue Addend, SDValue MulLHS,
+                                           SDValue MulRHS,
+                                           bool StayingInFR) const {
+  if (isNullConstant(Addend))
+    return true;
+  // Reusing an operand already transferred via setf.sig (a * b + a) costs zero
+  // extra setf.sig ops and eliminates the post-getf.sig add cycle.
+  if (Addend == MulLHS || Addend == MulRHS)
+    return true;
+  // Never pull a loop-carried PHI accumulator or induction variable across the
+  // 15-cycle setf.sig -> xma.l -> getf.sig boundary.
+  if (dependsOnPHI(Addend, MF->getRegInfo()))
+    return false;
+  if (Addend.getOpcode() == IA64ISD::GET_GP)
+    return false;
+  if (StayingInFR)
+    return true;
+
+  // At a GR-producing root (a * b + c), fusing into xma.l adds a 6-cycle
+  // setf.sig on c. Only fuse when c is already available at BB entry (non-PHI
+  // live-in CopyFromReg from EntryToken, so setf.sig issues at cycle 0 in
+  // parallel with a/b and can be hoisted by MachineLICM) or under OptSize when
+  // c is already in FR from another single-use multiply.
+  if (Addend.getOpcode() == ISD::CopyFromReg && Addend.getNumOperands() == 2 &&
+      Addend.getOperand(0).getOpcode() == ISD::EntryToken) {
+    Register Reg = cast<RegisterSDNode>(Addend.getOperand(1))->getReg();
+    if (Reg.isVirtual() || Reg == IA64::R0)
+      return true;
+  }
+  if (MF->getFunction().hasOptSize()) {
+    unsigned DummyOpc = 0;
+    SDValue DummyL, DummyR;
+    if (Addend.hasOneUse() && matchIntMulNode(Addend, DummyOpc, DummyL, DummyR))
+      return true;
+  }
+  return false;
+}
+
+bool IA64DAGToDAGISel::matchFusableMulAdd(SDValue V, bool StayingInFR,
+                                          SDValue &MulLHS, SDValue &MulRHS,
+                                          SDValue &Addend) const {
+  if (V.getOpcode() != ISD::ADD || V.getValueType() != MVT::i64)
+    return false;
+  SDValue A = V.getOperand(0);
+  SDValue B = V.getOperand(1);
+  for (int Pass = 0; Pass < 2; ++Pass, std::swap(A, B)) {
+    if (A.getOpcode() == ISD::MUL && A.hasOneUse() &&
+        isEligibleMulAddend(B, A.getOperand(0), A.getOperand(1), StayingInFR)) {
+      MulLHS = A.getOperand(0);
+      MulRHS = A.getOperand(1);
+      Addend = B;
+      return true;
+    }
+  }
+  return false;
+}
+
+SDValue IA64DAGToDAGISel::emitFRValue(SDValue V, const SDLoc &DL,
+                                      unsigned Depth) {
+  if (isNullConstant(V) ||
+      (V.getOpcode() == ISD::CopyFromReg && V.getNumOperands() == 2 &&
+       V.getOperand(0).getOpcode() == ISD::EntryToken &&
+       cast<RegisterSDNode>(V.getOperand(1))->getReg() == IA64::R0))
+    return getF0();
+  if (Depth < 8 && V.hasOneUse() && V.getValueType() == MVT::i64) {
+    unsigned XmaOpc = 0;
+    SDValue LHS, RHS;
+    if (matchIntMulNode(V, XmaOpc, LHS, RHS)) {
+      SDValue FA = emitFRValue(LHS, DL, Depth + 1);
+      SDValue FB = emitFRValue(RHS, DL, Depth + 1);
+      return SDValue(CurDAG->getMachineNode(XmaOpc, DL, MVT::f64,
+                                            {FA, FB, getF0(), getP0()}),
+                     0);
+    }
+    SDValue MulLHS, MulRHS, Addend;
+    if (matchFusableMulAdd(V, /*StayingInFR=*/true, MulLHS, MulRHS, Addend)) {
+      SDValue FA = emitFRValue(MulLHS, DL, Depth + 1);
+      SDValue FB = emitFRValue(MulRHS, DL, Depth + 1);
+      SDValue FC = emitFRValue(Addend, DL, Depth + 1);
+      return SDValue(CurDAG->getMachineNode(IA64::XMA_L, DL, MVT::f64,
+                                            {FA, FB, FC, getP0()}),
+                     0);
+    }
+  }
+  return SDValue(
+      CurDAG->getMachineNode(IA64::SETF_SIG, DL, MVT::f64, V, getP0()), 0);
+}
+
+void IA64DAGToDAGISel::selectIntMul(SDNode *N, unsigned XmaOpc, SDValue LHS,
+                                    SDValue RHS) {
+  SDLoc DL(N);
+  SDValue FA = emitFRValue(LHS, DL);
+  SDValue FB = emitFRValue(RHS, DL);
+  SDNode *Xma = CurDAG->getMachineNode(XmaOpc, DL, MVT::f64,
+                                       {FA, FB, getF0(), getP0()});
+  SDNode *Getf = CurDAG->getMachineNode(IA64::GETF_SIG, DL, MVT::i64,
+                                        SDValue(Xma, 0), getP0());
+  ReplaceUses(SDValue(N, 0), SDValue(Getf, 0));
+  CurDAG->RemoveDeadNode(N);
+}
+
+bool IA64DAGToDAGISel::selectMulAdd(SDNode *N) {
+  SDValue MulLHS, MulRHS, Addend;
+  if (!matchFusableMulAdd(SDValue(N, 0), /*StayingInFR=*/false, MulLHS, MulRHS,
+                          Addend))
+    return false;
+  SDLoc DL(N);
+  SDValue FA = emitFRValue(MulLHS, DL);
+  SDValue FB = emitFRValue(MulRHS, DL);
+  SDValue FC = emitFRValue(Addend, DL);
+  SDNode *Xma = CurDAG->getMachineNode(IA64::XMA_L, DL, MVT::f64,
+                                       {FA, FB, FC, getP0()});
+  SDNode *Getf = CurDAG->getMachineNode(IA64::GETF_SIG, DL, MVT::i64,
+                                        SDValue(Xma, 0), getP0());
+  ReplaceUses(SDValue(N, 0), SDValue(Getf, 0));
+  CurDAG->RemoveDeadNode(N);
+  return true;
+}
+
 void IA64DAGToDAGISel::Select(SDNode *N) {
   if (N->isMachineOpcode()) {
     N->setNodeId(-1);
@@ -1567,8 +1768,43 @@ void IA64DAGToDAGISel::Select(SDNode *N) {
         return;
       }
     }
-    if (N->getValueType(0) == MVT::i64 && selectCombineOp(N))
+    if (N->getValueType(0) == MVT::i64 &&
+        (selectCombineOp(N) || selectMulAdd(N)))
       return;
+    break;
+  }
+
+  case ISD::MUL:
+    if (N->getValueType(0) == MVT::i64) {
+      selectIntMul(N, IA64::XMA_L, N->getOperand(0), N->getOperand(1));
+      return;
+    }
+    break;
+
+  case ISD::MULHS:
+    if (N->getValueType(0) == MVT::i64) {
+      selectIntMul(N, IA64::XMA_H, N->getOperand(0), N->getOperand(1));
+      return;
+    }
+    break;
+
+  case ISD::MULHU:
+    if (N->getValueType(0) == MVT::i64) {
+      selectIntMul(N, IA64::XMA_HU, N->getOperand(0), N->getOperand(1));
+      return;
+    }
+    break;
+
+  case ISD::INTRINSIC_WO_CHAIN: {
+    unsigned IntNo = N->getConstantOperandVal(0);
+    if (IntNo == Intrinsic::ia64_mulh && N->getValueType(0) == MVT::i64) {
+      selectIntMul(N, IA64::XMA_H, N->getOperand(1), N->getOperand(2));
+      return;
+    }
+    if (IntNo == Intrinsic::ia64_umulh && N->getValueType(0) == MVT::i64) {
+      selectIntMul(N, IA64::XMA_HU, N->getOperand(1), N->getOperand(2));
+      return;
+    }
     break;
   }
 

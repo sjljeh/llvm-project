@@ -2171,10 +2171,6 @@ unsigned IA64InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
       return 32;
     case IA64::PSEUDO_CALL_INDIRECT:
       return 64;
-    case IA64::PSEUDO_MUL64:
-    case IA64::PSEUDO_MULH64:
-    case IA64::PSEUDO_MULHU64:
-      return 64;
     case IA64::PSEUDO_SDIV32:
     case IA64::PSEUDO_UDIV32:
       return 256;

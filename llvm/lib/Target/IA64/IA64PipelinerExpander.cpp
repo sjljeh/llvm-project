@@ -1059,6 +1059,9 @@ class IA64PipelinerLoopInfo final : public TargetInstrInfo::PipelinerLoopInfo {
       LivePhis.push_back(&Phi);
     }
 
+    const auto *TRI = static_cast<const IA64RegisterInfo *>(
+        MF.getSubtarget().getRegisterInfo());
+    BitVector ExtReserved = TRI->getExternalFixedReservedRegs(MF);
     unsigned NextGR = 0;
     unsigned NextFR = 0;
 
@@ -1067,10 +1070,20 @@ class IA64PipelinerLoopInfo final : public TargetInstrInfo::PipelinerLoopInfo {
         if (NextFR + Span > 96)
           return MCRegister();
         MCRegister Base = IA64::F32 + NextFR;
+        for (unsigned K = 0; K < Span; ++K) {
+          if (ExtReserved.test(Base + K))
+            return MCRegister();
+        }
         NextFR += Span;
         return Base;
       }
+      if (NextGR + Span > 96)
+        return MCRegister();
       MCRegister Base = IA64::R32 + NextGR;
+      for (unsigned K = 0; K < Span; ++K) {
+        if (ExtReserved.test(Base + K))
+          return MCRegister();
+      }
       NextGR += Span;
       return Base;
     };
@@ -1277,6 +1290,17 @@ class IA64PipelinerLoopInfo final : public TargetInstrInfo::PipelinerLoopInfo {
     Plan.NeedRotGR = NextGR;
     Plan.SorGRs = (NextGR == 0) ? 0U : static_cast<unsigned>(alignTo(NextGR, 8));
     Plan.NeedRotFR = NextFR;
+
+    // br.ctop/br.wtop unconditionally rotates p16..p63 and r32..r(32+sor-1);
+    // reject if any register in those rotating windows is externally reserved.
+    for (unsigned P = IA64::P16; P <= IA64::P63; ++P) {
+      if (ExtReserved.test(P))
+        return Plan;
+    }
+    for (unsigned K = 0; K < Plan.SorGRs; ++K) {
+      if (ExtReserved.test(IA64::R32 + K))
+        return Plan;
+    }
 
     // Enforce rotating GR cap vs non-loop register pressure (Section 6.4).
     const auto *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>();

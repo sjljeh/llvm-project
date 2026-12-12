@@ -54,11 +54,6 @@ enum NodeType : unsigned {
   /// Read the current global pointer `gp` (`r1`).
   GET_GP,
 
-  /// Integer 64-bit multiply via FP unit (setf.sig + xma.{l,h,hu} + getf.sig).
-  MUL64,
-  MULH64,
-  MULHU64,
-
   /// Inline integer divide/remainder via frcpa.s1 parallel Newton-Raphson.
   SDIV32,
   UDIV32,
@@ -169,6 +164,8 @@ public:
   using TargetLowering::isZExtFree;
   bool isZExtFree(SDValue Val, EVT VT2) const override;
   bool hasAndNot(SDValue X) const override;
+  bool decomposeMulByConstant(LLVMContext &Context, EVT VT,
+                              SDValue C) const override;
 
   using TargetLowering::getFPImmAction;
   FPImmAction getFPImmAction(const APFloat &Imm, EVT VT,

@@ -85,7 +85,23 @@ let isConstant = true in {
   def F1 : IA64Reg<1, "f1">, DwarfRegNum<[129]>;
 }
 
-foreach I = 2-127 in
+// Callee-saved FRs incur explicit 16-byte stf.spill/ldf.fill prologue/epilogue
+// saves; mark CostPerUse = 1 so RAGreedy strongly prefers volatile FRs
+// (F6..F15, F32..F127) unless live across a call in a profitable loop.
+let CostPerUse = [1] in {
+  foreach I = 2-5 in
+    def F#I : IA64Reg<I, "f"#I>, DwarfRegNum<[!add(128, I)]>;
+}
+
+foreach I = 6-15 in
+  def F#I : IA64Reg<I, "f"#I>, DwarfRegNum<[!add(128, I)]>;
+
+let CostPerUse = [1] in {
+  foreach I = 16-31 in
+    def F#I : IA64Reg<I, "f"#I>, DwarfRegNum<[!add(128, I)]>;
+}
+
+foreach I = 32-127 in
   def F#I : IA64Reg<I, "f"#I>, DwarfRegNum<[!add(128, I)]>;
 
 //===----------------------------------------------------------------------===//
