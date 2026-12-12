@@ -2048,6 +2048,20 @@ let isCodeGenOnly = 1, isBranch = 1, isTerminator = 1, isBarrier = 1,
     let Inst{8-6}   = 0b000;
   }
 
+  def BR_UNCOND_SPTK_MANY
+      : IA64NoPredInst<(outs), (ins brtarget25:$target25),
+                       "br.cond.sptk.many $target25", UnitB, ""> {
+    bits<21> target25;
+    let Inst{40-37} = 0b0100;
+    let Inst{36}    = target25{20};
+    let Inst{35}    = 0b0;
+    let Inst{34-33} = 0b00;
+    let Inst{32-13} = target25{19-0};
+    let Inst{12}    = 0b1;
+    let Inst{11-9}  = 0b000;
+    let Inst{8-6}   = 0b000;
+  }
+
   let isIndirectBranch = 1 in
   def BR_UNCOND_IND_SPTK_FEW
       : IA64NoPredInst<(outs), (ins BR:$b2),

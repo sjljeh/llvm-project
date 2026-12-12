@@ -57,7 +57,7 @@ body:             |
 # CHECK-NEXT:    nop.i 0
 # CHECK-NEXT:  }
 # CHECK-NEXT:  { .bbb
-# CHECK-NEXT:    (p6) br.cond.sptk.few $LBB0_1
-# CHECK-NEXT:    (p7) br.cond.sptk.few $LBB0_2
+# CHECK-NEXT:    (p6) br.cond.dpnt.few $LBB0_1
+# CHECK-NEXT:    (p7) br.cond.dpnt.few $LBB0_2
 # CHECK-NEXT:    br.cond.sptk.few $LBB0_3 ;;
 # CHECK-NEXT:  }

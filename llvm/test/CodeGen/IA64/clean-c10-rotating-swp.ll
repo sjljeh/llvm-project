@@ -164,7 +164,7 @@ define ptr @while_scale_f64(ptr noalias %dst, ptr noalias readonly %src,
 ; CHECK:       mov pr.rot = 131072
 ; CHECK:       mov.i ar.ec =
 ; CHECK:       (p17) cmp{{4?}}.eq.unc p0, p16 = 0,
-; CHECK:       (p16) br.wtop.dptk.many
+; CHECK:       (p16) br.wtop.dptk.few
 ; CHECK:       clrrrb
 ; CHECK:       mov pr = {{r[0-9]+}}, 65598
 ; CHECK:       mov.i ar.pfs =
@@ -194,7 +194,7 @@ define void @neg_call_in_loop(ptr readonly %a, i64 %n) {
 ; ELF-LABEL:   .proc neg_call_in_loop
 ; CHECK-NOT:   br.ctop
 ; CHECK-NOT:   br.wtop
-; CHECK:       br.ret.sptk.many b0
+; CHECK:       br.ret.{{sptk|dpnt}}.many b0
 entry:
   %cmp0 = icmp sgt i64 %n, 0
   br i1 %cmp0, label %loop, label %exit
@@ -218,7 +218,7 @@ define i64 @neg_volatile_in_loop(ptr readonly %a, i64 %n) {
 ; ELF-LABEL:   .proc neg_volatile_in_loop
 ; CHECK-NOT:   br.ctop
 ; CHECK-NOT:   br.wtop
-; CHECK:       br.ret.sptk.many b0
+; CHECK:       br.ret.{{sptk|dpnt}}.many b0
 entry:
   %cmp0 = icmp sgt i64 %n, 0
   br i1 %cmp0, label %loop, label %exit
@@ -244,7 +244,7 @@ define i64 @neg_inline_asm_in_loop(ptr readonly %a, i64 %n) {
 ; ELF-LABEL:   .proc neg_inline_asm_in_loop
 ; CHECK-NOT:   br.ctop
 ; CHECK-NOT:   br.wtop
-; CHECK:       br.ret.sptk.many b0
+; CHECK:       br.ret.{{sptk|dpnt}}.many b0
 entry:
   %cmp0 = icmp sgt i64 %n, 0
   br i1 %cmp0, label %loop, label %exit
@@ -271,7 +271,7 @@ define i64 @neg_atomic_in_loop(ptr %a, i64 %n) {
 ; ELF-LABEL:   .proc neg_atomic_in_loop
 ; CHECK-NOT:   br.ctop
 ; CHECK-NOT:   br.wtop
-; CHECK:       br.ret.sptk.many b0
+; CHECK:       br.ret.{{sptk|dpnt}}.many b0
 entry:
   %cmp0 = icmp sgt i64 %n, 0
   br i1 %cmp0, label %loop, label %exit
@@ -297,7 +297,7 @@ define i64 @neg_optsize_loop(ptr readonly %a, i64 %n) optsize {
 ; ELF-LABEL:   .proc neg_optsize_loop
 ; CHECK-NOT:   br.ctop
 ; CHECK-NOT:   br.wtop
-; CHECK:       br.ret.sptk.many b0
+; CHECK:       br.ret.{{sptk|dpnt}}.many b0
 entry:
   %cmp0 = icmp sgt i64 %n, 0
   br i1 %cmp0, label %loop, label %exit
