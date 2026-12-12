@@ -290,6 +290,18 @@ public:
     return Parent;
   }
 
+  IA64ScopeRSEInfo getScopeRSEInfoForMBB(const MachineBasicBlock &MBB) const {
+    if (!FuncletRSEInfo.empty()) {
+      if (auto BIt = BlockToScopeEntry.find(&MBB);
+          BIt != BlockToScopeEntry.end()) {
+        if (auto FIt = FuncletRSEInfo.find(BIt->second);
+            FIt != FuncletRSEInfo.end())
+          return FIt->second;
+      }
+    }
+    return getScopeRSEInfo(nullptr);
+  }
+
   MCRegister getSaveGpRegForMBB(const MachineBasicBlock &MBB) const {
     if (FuncletRSEInfo.empty())
       return SaveGpReg;

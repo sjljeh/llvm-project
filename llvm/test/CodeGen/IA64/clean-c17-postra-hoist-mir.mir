@@ -1,0 +1,301 @@
+# RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=itanium2 -start-before=ia64-vliw-bundler-scheduler \
+# RUN:   -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=itanium2 -start-before=ia64-vliw-bundler-scheduler \
+# RUN:   -verify-machineinstrs %s -o %t.s
+# RUN: llvm-ias -N so -F COFF32_PLUS -X explicit %t.s -o %t.obj
+
+# Focused MIR unit tests for Commit 17 post-RA cross-branch hoisting:
+#  1. On-demand scratch GR renaming unlocks hoisting when the original scratch
+#     def (r16) is live-in along the taken branch arm.
+#  2. Pattern 1: `(p) br.cond Target` + fallthrough `br.call` co-issues in .mbb.
+#  3. Pattern 2: `(p) br.cond FallBB; br.cond OtherBB` + `FallBB: br.call`
+#     rewrites to `(p) br.call | br.cond OtherBB` in one .mbb bundle.
+#  4. Soundness: a pre-existing predicated `(p) br.call` followed by `br.cond`
+#     in the same block MUST NOT pack into one .mbb bundle (the call must
+#     return and still execute `br.cond`).
+
+--- |
+  declare void @ext_callee()
+  define i64 @hoist_rename_scratch_live_other(i64 %a, i64 %b) { entry: ret i64 0 }
+  define i64 @coissue_pattern1_cond_call(i64 %a) { entry: ret i64 0 }
+  define i64 @coissue_pattern2_pred_call(i64 %a) { entry: ret i64 0 }
+  define i64 @no_coissue_existing_pred_call(i64 %a) { entry: ret i64 0 }
+  define i64 @no_hoist_dead_def_clobber(i64 %a, i64 %b) { entry: ret i64 0 }
+  define i64 @no_hoist_past_mov_from_pr(i64 %a, i64 %b) { entry: ret i64 0 }
+  define i64 @no_rename_past_cond_br_tailcall(i64 %a, i64 %b) { entry: ret i64 0 }
+  define i64 @no_hoist_mov_to_br_with_lds(i64 %a, i64 %b) { entry: ret i64 0 }
+...
+---
+name:            hoist_rename_scratch_live_other
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    successors: %bb.2, %bb.1
+    liveins: $r32, $r33, $r16, $b0, $r12, $ar64
+
+    $p6, $p0 = CMP_EQ_UNC_IMM 0, $r32, $p0
+    BR_COND_DPNT_FEW %bb.2, killed $p6
+
+  bb.1:
+    successors:
+    liveins: $r33, $b0, $r12, $ar64
+
+    $r16 = ADDS 16, $r33, $p0
+    $r8 = LD8 killed $r16, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12, implicit killed $r8
+
+  bb.2:
+    liveins: $r16, $b0, $r12, $ar64
+
+    $r8 = ADDS 1, killed $r16, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12, implicit killed $r8
+...
+# CHECK-LABEL: .proc .hoist_rename_scratch_live_other
+# CHECK:       cmp.eq.unc p6, p0 = 0, r32
+# CHECK-NEXT:  adds [[REN:r[0-9]+]] = 16, r33
+# CHECK-NEXT:  (p6) br.cond
+# CHECK:       ld8 r8 = [[[REN]]]
+# CHECK:       adds r8 = 1, r16
+---
+name:            coissue_pattern1_cond_call
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    successors: %bb.2, %bb.1
+    liveins: $r32, $r33, $r1, $b0, $r12, $ar64
+
+    $p6, $p0 = CMP_EQ_UNC_IMM 0, $r32, $p0
+    BR_COND_DPNT_FEW %bb.2, killed $p6
+
+  bb.1:
+    liveins: $r33, $r1, $b0, $r12, $ar64
+
+    $r34 = ADDS 0, $r33, $p0
+    $b0 = BR_CALL_SPTK_MANY @ext_callee, $p0, csr_ia64_callpreserved, implicit-def $ar64, implicit $r1, implicit $r12, implicit killed $r34, implicit-def $r8
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12, implicit killed $r8
+
+  bb.2:
+    liveins: $b0, $r12, $ar64
+
+    $r8 = ADDS 0, $r0, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12, implicit killed $r8
+...
+# CHECK-LABEL: .proc .coissue_pattern1_cond_call
+# CHECK:       { .mmi
+# CHECK:         cmp.eq.unc p6, p0 = 0, r32
+# CHECK:         mov{{[[:space:]]+}}r34 = r33
+# CHECK:       }
+# CHECK-NEXT:  { .mbb
+# CHECK:         (p6) br.cond
+# CHECK-NEXT:    br.call.sptk.many b0 = .ext_callee ;;
+# CHECK-NEXT:  }
+---
+name:            coissue_pattern2_pred_call
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $r32, $r33, $r1, $b0, $r12, $ar64
+
+    $p6, $p0 = CMP_EQ_UNC_IMM 0, $r32, $p0
+    BR_COND_DPTK_FEW %bb.1, killed $p6
+    BR_UNCOND_SPTK_FEW %bb.2
+
+  bb.1:
+    liveins: $r33, $r1, $b0, $r12, $ar64
+
+    $b0 = BR_CALL_SPTK_MANY @ext_callee, $p0, csr_ia64_callpreserved, implicit-def $ar64, implicit $r1, implicit $r12, implicit-def $r8
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12, implicit killed $r8
+
+  bb.2:
+    liveins: $b0, $r12, $ar64
+
+    $r8 = ADDS 0, $r0, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12, implicit killed $r8
+...
+# CHECK-LABEL: .proc .coissue_pattern2_pred_call
+# CHECK:       { .mbb
+# CHECK-NEXT:    cmp.eq.unc p6, p0 = 0, r32
+# CHECK-NEXT:    (p6) br.call.sptk.many b0 = .ext_callee
+# CHECK-NEXT:    br.cond.sptk.few $LBB2_2 ;;
+# CHECK-NEXT:  }
+---
+name:            no_coissue_existing_pred_call
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    successors: %bb.1
+    liveins: $r32, $r1, $b0, $r12, $ar64
+
+    $p6, $p0 = CMP_EQ_UNC_IMM 0, $r32, $p0
+    $b0 = BR_CALL_SPTK_MANY @ext_callee, killed $p6, csr_ia64_callpreserved, implicit-def $ar64, implicit $r1, implicit $r12, implicit-def dead $r8
+    BR_UNCOND_SPTK_FEW %bb.1
+
+  bb.1:
+    liveins: $b0, $r12, $ar64
+
+    $r8 = ADDS 7, $r0, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12, implicit killed $r8
+...
+# CHECK-LABEL: .proc .no_coissue_existing_pred_call
+# CHECK:       (p6) br.call.sptk.many b0 = .ext_callee ;;
+# CHECK-NEXT:  }
+# CHECK-NEXT:  { .{{(mmb|mib)}}
+# CHECK:         br.cond.sptk.few $LBB3_1 ;;
+---
+name:            no_hoist_dead_def_clobber
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    successors: %bb.2, %bb.1
+    liveins: $r32, $r33, $p7, $b0, $r12, $ar64
+
+    $p6, $p0 = CMP_EQ_UNC_IMM 0, $r32, $p0
+    BR_COND_DPNT_FEW %bb.2, killed $p6
+
+  bb.1:
+    successors:
+    liveins: $r33, $b0, $r12, $ar64
+
+    $p8, dead $p7 = CMP_EQ_UNC_IMM 1, $r33, $p0
+    $r8 = ADDS 1, $r0, $p0
+    $r8 = ADDS 2, $r0, killed $p8, implicit killed $r8
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12, implicit killed $r8
+
+  bb.2:
+    liveins: $p7, $b0, $r12, $ar64
+
+    $r8 = ADDS 0, $r0, $p0
+    $r8 = ADDS 9, $r0, killed $p7, implicit killed $r8
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12, implicit killed $r8
+...
+# CHECK-LABEL: .proc .no_hoist_dead_def_clobber
+# CHECK:       cmp.eq.unc p6, p0 = 0, r32
+# CHECK-NOT:   cmp.eq.unc p8, p7
+# CHECK:       (p6) br.cond
+# CHECK:       cmp.eq.unc p8, p7 = 1, r33
+---
+name:            no_hoist_past_mov_from_pr
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    successors: %bb.2, %bb.1
+    liveins: $r32, $r33, $b0, $r12, $ar64
+
+    $p6, $p0 = CMP_EQ_UNC_IMM 0, $r32, $p0
+    BR_COND_DPNT_FEW %bb.2, killed $p6
+
+  bb.1:
+    successors:
+    liveins: $r33, $b0, $r12, $ar64
+
+    $r14 = MOV_FROM_PR $p0
+    $p8, $p0 = CMP_EQ_UNC_IMM 1, $r33, $p0
+    $r8 = ADDS 0, killed $r14, $p0
+    $r8 = ADDS 5, $r0, killed $p8, implicit killed $r8
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12, implicit killed $r8
+
+  bb.2:
+    liveins: $b0, $r12, $ar64
+
+    $r8 = ADDS 0, $r0, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12, implicit killed $r8
+...
+# CHECK-LABEL: .proc .no_hoist_past_mov_from_pr
+# CHECK:       cmp.eq.unc p6, p0 = 0, r32
+# CHECK-NOT:   cmp.eq.unc p8, p0
+# CHECK:       (p6) br.cond
+# CHECK:       mov r14 = pr
+# CHECK:       cmp.eq.unc p8, p0 = 1, r33
+---
+name:            no_rename_past_cond_br_tailcall
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    successors: %bb.2, %bb.1
+    liveins: $r32, $r33, $r16, $p7, $r1, $b0, $r12, $ar64
+
+    $p6, $p0 = CMP_EQ_UNC_IMM 0, $r32, $p0
+    BR_COND_DPNT_FEW %bb.2, killed $p6
+
+  bb.1:
+    successors: %bb.3
+    liveins: $r33, $p7, $r1, $b0, $r12, $ar64
+
+    $r16 = ADDS 16, $r33, $p0
+    $r14 = LD8 $r16, $p0
+    BR_COND_DPNT_FEW %bb.3, killed $p7
+    BR_COND_SPTK_MANY @ext_callee, $p0, csr_ia64_callpreserved, implicit $r1, implicit $r12, implicit $ar64, implicit $b0
+
+  bb.2:
+    successors:
+    liveins: $r16, $b0, $r12, $ar64
+
+    $r8 = ADDS 1, killed $r16, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12, implicit killed $r8
+
+  bb.3:
+    liveins: $r16, $b0, $r12, $ar64
+
+    $r8 = ADDS 2, killed $r16, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12, implicit killed $r8
+...
+# CHECK-LABEL: .proc .no_rename_past_cond_br_tailcall
+# CHECK:       cmp.eq.unc p6, p0 = 0, r32
+# CHECK-NOT:   adds r{{[0-9]+}} = 16, r33
+# CHECK:       (p6) br.cond
+# CHECK:       adds r16 = 16, r33
+---
+name:            no_hoist_mov_to_br_with_lds
+alignment:       16
+tracksRegLiveness: true
+noPhis:          true
+noVRegs:         true
+body:             |
+  bb.0:
+    successors: %bb.2, %bb.1
+    liveins: $r32, $r33, $r1, $b0, $r12, $ar64
+
+    $r14 = LD8_S $r33, $p0
+    $p6, $p0 = CMP_EQ_UNC_IMM 0, $r32, $p0
+    BR_COND_DPNT_FEW %bb.2, killed $p6
+
+  bb.1:
+    successors:
+    liveins: $r14, $r1, $b0, $r12, $ar64
+
+    $b6 = MOV_TO_BR killed $r14, 0, $p0
+    $b0 = BR_CALL_IND_SPTK_MANY killed $b6, $p0, csr_ia64_callpreserved, implicit-def $ar64, implicit $r1, implicit $r12, implicit-def $r8
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12, implicit killed $r8
+
+  bb.2:
+    liveins: $b0, $r12, $ar64
+
+    $r8 = ADDS 0, $r0, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12, implicit killed $r8
+...
+# CHECK-LABEL: .proc .no_hoist_mov_to_br_with_lds
+# CHECK:       (p6) br.cond
+# CHECK:       mov{{[[:space:]]+}}b6 = r14
+
