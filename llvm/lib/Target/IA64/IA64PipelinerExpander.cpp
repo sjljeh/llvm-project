@@ -531,6 +531,7 @@ static CountedLoopDesc analyzeCountedLoop(MachineBasicBlock &LoopBB,
     // `ContinueOnTrue` here means `ContinueWhenCmpTrue`: loop continues iff
     // the raw comparison relation (`==`, `<`, `<u`) evaluates to true.
     Desc.StepShift = 0;
+    int64_t EffectiveBoundImm = OtherIsImm ? OtherImm : 0;
     if (DC.Kind == IntCmpKind::Eq) {
       // Loop continues while `IV != Bound`, i.e., ContinueWhenCmpTrue == false.
       if (ContinueOnTrue)
@@ -569,19 +570,29 @@ static CountedLoopDesc analyzeCountedLoop(MachineBasicBlock &LoopBB,
       }
     } else {
       // DC.Kind is Lt or Ltu: Cmp tests `LHS < RHS`.
-      // We need ContinueOnTrue == true:
-      //  - If IVOnLHS: continues while `IV < Bound` -> requires Step == +1.
-      //  - If !IVOnLHS: continues while `Bound < IV` -> requires Step == -1.
-      if (!ContinueOnTrue)
-        return false;
-      if (IVOnLHS && Step == 1) {
+      //  - ContinueOnTrue && IVOnLHS && Step == +1: continues while `IV < Bound`.
+      //  - ContinueOnTrue && !IVOnLHS && Step == -1: continues while `Bound < IV`.
+      //  - !ContinueOnTrue && !IVOnLHS && OtherIsImm && Step == +1:
+      //    Format A8 `!(imm8 < IV)` <=> `IV <= imm8` <=> `IV < (imm8 + 1)`
+      //    (for unsigned, exclude imm8 == -1 where imm8 + 1 wraps to 0).
+      if (ContinueOnTrue) {
+        if (IVOnLHS && Step == 1) {
+          Desc.Formula = IsPostIncCmp
+                             ? CountedLoopDesc::FormulaKind::LtStepPos1
+                             : CountedLoopDesc::FormulaKind::PreLtStepPos1;
+        } else if (!IVOnLHS && Step == -1) {
+          Desc.Formula = IsPostIncCmp
+                             ? CountedLoopDesc::FormulaKind::GtStepNeg1
+                             : CountedLoopDesc::FormulaKind::PreGtStepNeg1;
+        } else {
+          return false;
+        }
+      } else if (!IVOnLHS && OtherIsImm && Step == 1 && isInt<8>(OtherImm) &&
+                 (DC.Kind == IntCmpKind::Lt || OtherImm != -1)) {
+        EffectiveBoundImm = OtherImm + 1;
         Desc.Formula = IsPostIncCmp
                            ? CountedLoopDesc::FormulaKind::LtStepPos1
                            : CountedLoopDesc::FormulaKind::PreLtStepPos1;
-      } else if (!IVOnLHS && Step == -1) {
-        Desc.Formula = IsPostIncCmp
-                           ? CountedLoopDesc::FormulaKind::GtStepNeg1
-                           : CountedLoopDesc::FormulaKind::PreGtStepNeg1;
       } else {
         return false;
       }
@@ -591,7 +602,7 @@ static CountedLoopDesc analyzeCountedLoop(MachineBasicBlock &LoopBB,
     Desc.CmpRegRegUncOpc = DC.RegRegUncOpc;
     Desc.InitReg = InitReg;
     Desc.BoundReg = OtherIsImm ? Register() : OtherReg;
-    Desc.BoundImm = OtherIsImm ? OtherImm : 0;
+    Desc.BoundImm = EffectiveBoundImm;
     Desc.IVPhi = PhiMI;
     Desc.IVStep = StepMI;
     Desc.LoopCmp = &CmpMI;

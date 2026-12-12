@@ -122,7 +122,7 @@ define i64 @depredicate_dead_call_arg(ptr %flagp, i64 %arg, i64 %retv) {
 ; ELF-LABEL: .proc depredicate_dead_call_arg
 ; CHECK-NOT: (p{{[1-9][0-9]*}}) adds r{{[0-9]+}} = 0, r33
 ; CHECK:     mov r{{[0-9]+}} = r33
-; CHECK:     cmp.eq.unc [[P:p[0-9]+]], p0 = 0, r{{[0-9]+}}
+; CHECK:     cmp4.eq.unc [[P:p[0-9]+]], p0 = 0, r{{[0-9]+}}
 ; CHECK-NOT: ;;
 ; CHECK:     ([[P]]) br.call
 entry:

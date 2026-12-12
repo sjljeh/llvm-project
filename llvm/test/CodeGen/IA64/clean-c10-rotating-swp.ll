@@ -37,7 +37,7 @@ define i64 @counted_sum_i64(ptr readonly %a, i64 %n) {
 ; CHECK:       alloc r40 = ar.pfs, 0, {{[0-9]+}}, 0, 8
 ; CHECK-DAG:   .save pr, r4{{[12]}}
 ; CHECK-DAG:   .save ar.lc, r4{{[12]}}
-; CHECK:       cmp.lt.unc
+; CHECK-DAG:   cmp.lt.unc
 ; CHECK:       br.cond
 ; CHECK:       mov.i ar.lc =
 ; CHECK:       clrrrb
