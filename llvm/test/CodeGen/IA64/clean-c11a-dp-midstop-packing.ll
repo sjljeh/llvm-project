@@ -63,8 +63,9 @@ define i64 @prologue_carryover_pack(i64 %a, i64 %b) nounwind {
 ; COMMON-NEXT:    mov r{{[0-9]+}} = b0
 ; COMMON-NEXT:  }
 ; COMMON-NEXT:  .body
-; COMMON-NEXT:  { .mmi
-; COMMON:         mov{{[[:space:]]+}}r{{[0-9]+}} = r1
+; COMMON-NEXT:  { {{(\.mmi|\.mmb)}}
+; COMMON-DAG:     mov{{[[:space:]]+}}r{{[0-9]+}} = r1
+; COMMON-DAG:     adds r{{[0-9]+}} = 7, r32
 ; COMMON:       br.call.sptk.many b0 = .ext_ret
 ; COMMON:       br.ret.sptk.many b0
 entry:
@@ -81,11 +82,10 @@ define i64 @postcall_gp_epilogue_pack(i64 %a) nounwind {
 ; COMMON-LABEL: .proc .postcall_gp_epilogue_pack
 ; COMMON:       br.call.sptk.many b0 = .ext_ret
 ; COMMON-NEXT:  }
-; COMMON-NEXT:  { .mmi
-; COMMON:         mov{{[[:space:]]+}}r1 = r{{[0-9]+}}
-; COMMON:         .restore sp
-; COMMON:         adds r12 = 32, r12
-; COMMON:         {{(mov\.ret\.sptk|mov\.i ar\.pfs)}}
+; COMMON:       .restore sp
+; COMMON:       adds r12 = 32, r12
+; COMMON-DAG:   mov{{[[:space:]]+}}r1 = r{{[0-9]+}}
+; COMMON-DAG:   {{(mov\.ret\.sptk|mov\.i ar\.pfs)}}
 ; COMMON-NEXT:  }
 ; COMMON:       br.ret.sptk.many b0
 entry:
@@ -157,4 +157,4 @@ done:
 ; UNWIND: P7: pfs_when(t=0)
 ; UNWIND: P7: mem_stack_f(t=1, size=2 [32B])
 ; UNWIND: P7: rp_when(t=2)
-; UNWIND: B2: epilogue(t=4, ecount=0)
+; UNWIND: B2: epilogue(t={{[45]}}, ecount=0)

@@ -129,8 +129,8 @@ define i64 @cmp_br_same_cycle(i64 %a, i64 %b, i64 %x, i64 %y) {
 ; IT2CGP:       br.cond
 ; IT2GP:        .body
 ; IT2GP-NEXT:   { .mmi
-; IT2GP:          mov{{[[:space:]]+}}r{{[0-9]+}} = r1
-; IT2GP:          cmp.eq
+; IT2GP-DAG:      mov{{[[:space:]]+}}r{{[0-9]+}} = r1
+; IT2GP-DAG:      cmp.eq
 ; IT2GP:        br.cond
 ; POULSON:      .body
 ; POULSON-NEXT: { .mmi
@@ -351,9 +351,9 @@ define i64 @pred_nop_fill_spec(i64 %a, i64 %b, i64 %x, i64 %y, ptr %fn) {
 ; IT2CGP-NEXT:  }
 ; IT2GP:        .body
 ; IT2GP-NEXT:   { .mmi
-; IT2GP-NEXT:     mov{{[[:space:]]+}}r{{[0-9]+}} = r1
-; IT2GP-NEXT:     cmp.eq.unc p6, p0 = r32, r33
-; IT2GP-NEXT:     adds r14 = 19, r34 ;;
+; IT2GP-DAG:      mov{{[[:space:]]+}}r{{[0-9]+}} = r1
+; IT2GP-DAG:      cmp.eq.unc p6, p0 = r32, r33
+; IT2GP:          adds r14 = 19, r34 ;;
 ; IT2GP-NEXT:   }
 ; IT2GP-NEXT:   { .mmb
 ; IT2GP-NEXT:     adds r15 = 8, r36

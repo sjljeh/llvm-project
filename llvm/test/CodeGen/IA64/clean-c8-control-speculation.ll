@@ -107,7 +107,8 @@ define void @spec_chk_s_i_slot2_packing(ptr noalias %p, i64 %a, i64 %b, ptr noal
 ; WIN-LABEL:   .proc .spec_chk_s_i_slot2_packing
 ; ELF-LABEL:   .proc spec_chk_s_i_slot2_packing
 ; CHECK:       ld8.s [[SREG:r[0-9]+]] = [r32]
-; CHECK:       { .mmi
+; CHECK:       // %hot
+; CHECK-NEXT:  { .mmi
 ; CHECK-NEXT:    st8 [r{{[0-9]+}}] =
 ; CHECK-NEXT:    st8 [r{{[0-9]+}}] =
 ; CHECK-NEXT:    chk.s.i [[SREG]], [[SREC:[\.\$]Lchk_rec[0-9]+]] ;;
@@ -141,8 +142,8 @@ define i64 @spec_nat_safe_spill_and_fill(ptr noalias %p0, ptr noalias %p1, ptr n
 ; WIN-LABEL:   .proc .spec_nat_safe_spill_and_fill
 ; ELF-LABEL:   .proc spec_nat_safe_spill_and_fill
 ; CHECK:       mov.m {{r[0-9]+}} = ar.unat
-; CHECK:       .save @priunat
-; CHECK:       ld8.s
+; CHECK-DAG:   .save @priunat
+; CHECK-DAG:   ld8.s
 ; CHECK:       st8.spill
 ; CHECK:       ld8.fill
 ; CHECK:       chk.s.

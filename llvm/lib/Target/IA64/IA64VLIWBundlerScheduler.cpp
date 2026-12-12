@@ -39,6 +39,7 @@
 #include "IA64.h"
 #include "IA64InstrInfo.h"
 #include "IA64MCInstLower.h"
+#include "IA64MachineFunctionInfo.h"
 #include "IA64RegisterInfo.h"
 #include "IA64ScratchRegRenamer.h"
 #include "IA64Subtarget.h"
@@ -54,6 +55,7 @@
 #include "llvm/CodeGen/MFPropsModifier.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
 #include "llvm/CodeGen/MachineBranchProbabilityInfo.h"
+#include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
@@ -64,6 +66,7 @@
 #include "llvm/CodeGen/MachinePredicateAnalysis.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/PseudoSourceValue.h"
+#include "llvm/CodeGen/TargetFrameLowering.h"
 #include "llvm/CodeGen/TargetSchedule.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/PassManager.h"
@@ -413,6 +416,8 @@ bool isAcquireReleaseOrAtomicOpc(const MachineInstr &MI,
 
 bool isOrderedMemoryOp(const MachineInstr &MI, const IA64InstrInfo &TII) {
   unsigned Opc = MI.getOpcode();
+  if (Opc == IA64::ALLOC)
+    return false;
   uint64_t TS = MI.getDesc().TSFlags;
   if (MI.isCall() || isMemFenceOpc(Opc) || isSerializationOpc(Opc) ||
       MI.getDesc().isTrap())
@@ -542,7 +547,10 @@ struct DAGNode {
   bool IsFPPredWriter = false;
   bool IsMovToBR = false;
   bool IsCheckLoad = false;
+  bool IsFrameSetup = false;
   bool IsFrameDestroy = false;
+  bool IsEarlyEpilogueRestore = false;
+  bool FeedsBranch = false;
   bool WritesAnyPR = false;
 
   unsigned SchedLatency = 1;
@@ -572,9 +580,34 @@ struct DAGNode {
   bool TouchesCFMRSE = false;
 };
 
+/// Return true if returning inside a post-chk.s tail must be disallowed
+/// because the function allocates a stack frame (so `.text$zy`/`.text.cold`
+/// cloned unwind describes a live stack frame that may already be restored)
+/// or the region contains a FrameDestroy SP/memory restore.
+bool disallowReturnInChkTail(ArrayRef<DAGNode> Nodes,
+                             const TargetRegisterInfo &TRI) {
+  if (!Nodes.empty()) {
+    const MachineFunction &MF = *Nodes[0].MI->getMF();
+    const MachineFrameInfo &MFI = MF.getFrameInfo();
+    const IA64MachineFunctionInfo &IA64MFI =
+        *MF.getInfo<IA64MachineFunctionInfo>();
+    if (MFI.getStackSize() > 0 || IA64MFI.getFixedFrameSize() > 0 ||
+        MF.getSubtarget().getFrameLowering()->hasFP(MF))
+      return true;
+  }
+  for (const DAGNode &Node : Nodes) {
+    if (Node.IsFrameDestroy &&
+        (Node.MI->mayLoadOrStore() ||
+         Node.MI->definesRegister(IA64::R12, &TRI)))
+      return true;
+  }
+  return false;
+}
+
 /// Return true if \p N can legally execute AFTER a chk.s in the same cycle
 /// (replayed in the cold recovery stub if chk.s traps on NaT).
-bool isLegalPostChkSTailOp(const DAGNode &N, bool RegionHasFrameDestroy) {
+bool isLegalPostChkSTailOp(const DAGNode &N, const IA64InstrInfo &TII,
+                           bool DisallowReturnInChkTail) {
   const MachineInstr &MI = *N.MI;
   unsigned Opc = MI.getOpcode();
   if (N.IsChkS || N.HasRegMask || MI.isCall() || MI.isInlineAsm() ||
@@ -593,9 +626,20 @@ bool isLegalPostChkSTailOp(const DAGNode &N, bool RegionHasFrameDestroy) {
     return false;
   if (N.ALAT != IA64::ALAT_None && N.ALAT != IA64::ALAT_Store)
     return false;
+  if (MI.mayLoadOrStore()) {
+    if ((MI.mayLoad() && MI.mayStore()) ||
+        isAcquireReleaseOrAtomicOpc(MI, TII) || MI.hasOrderedMemoryRef())
+      return false;
+    for (const MachineMemOperand *MMO : MI.memoperands())
+      if (!MMO->isUnordered() || MMO->isVolatile())
+        return false;
+  }
+  if (MI.isBranch() && !MI.isReturn() && MI.getNumOperands() >= 1 &&
+      !MI.getOperand(0).isMBB())
+    return false;
   if (MI.isIndirectBranch() && !MI.isReturn())
     return false;
-  if (MI.isReturn() && RegionHasFrameDestroy)
+  if (MI.isReturn() && DisallowReturnInChkTail)
     return false;
   if (N.TouchesCFMRSE && !MI.isReturn())
     return false;
@@ -688,7 +732,19 @@ void RegionDAG::build(ArrayRef<MachineInstr *> Insts,
     Node.IsIntPredWriter = (!Node.IsFPPredWriter && MI->getDesc().isCompare());
     Node.IsMovToBR = isMovToBROpc(Opc);
     Node.IsCheckLoad = IA64::isCheckLoad(TS);
+    Node.IsFrameSetup = MI->getFlag(MachineInstr::FrameSetup);
     Node.IsFrameDestroy = MI->getFlag(MachineInstr::FrameDestroy);
+    // Prioritize early scheduling of `mov.ret b0 = rSave` (and `mov.i ar.lc`
+    // / `mov pr` when `ar.pfs` is also restored) so I0-only epilogue restores
+    // overlap earlier body cycles instead of colliding on I0 with `mov.i ar.pfs`
+    // at the return bundle. Keep `mov.i ar.pfs` at natural height so its
+    // 0-cycle bypass stays packed with `br.ret`.
+    Node.IsEarlyEpilogueRestore =
+        Node.IsFrameDestroy && !MI->mayLoadOrStore() &&
+        !MI->definesRegister(IA64::R12, &TRI) &&
+        Node.SlotCls == IA64::SlotI0Only &&
+        !(MI->getOpcode() == IA64::MOV_TO_AR_I &&
+          MI->definesRegister(IA64::AR64, &TRI));
 
     unsigned Lat = SchedModel.computeInstrLatency(MI);
     Node.SchedLatency = std::max(1U, Lat);
@@ -756,13 +812,7 @@ void RegionDAG::build(ArrayRef<MachineInstr *> Insts,
     return MPG.areInstsDisjoint(*Nodes[U].MI, *Nodes[V].MI);
   };
 
-  bool RegionHasFrameDestroy = false;
-  for (const DAGNode &Node : Nodes) {
-    if (Node.IsFrameDestroy) {
-      RegionHasFrameDestroy = true;
-      break;
-    }
-  }
+  const bool DisallowReturnInChkTail = disallowReturnInChkTail(Nodes, TRI);
 
   auto computeRawLatency = [&](const RegAccess &DefA,
                                const RegAccess &UseA) -> unsigned {
@@ -821,7 +871,8 @@ void RegionDAG::build(ArrayRef<MachineInstr *> Insts,
     // if chk.s traps on NaT, all post-chk.s ops in the cycle are replayed in
     // the cold recovery stub after reloading rD.
     if (DefN.IsChkS)
-      return isLegalPostChkSTailOp(UseN, RegionHasFrameDestroy) ? 0U : 1U;
+      return isLegalPostChkSTailOp(UseN, TII, DisallowReturnInChkTail) ? 0U
+                                                                       : 1U;
 
     // 0-cycle bypass 8: Parallel compare -> same-combiner parallel compare
     // implicit preservation use (e.g., two cmp.or.andcm targeting the same
@@ -878,7 +929,8 @@ void RegionDAG::build(ArrayRef<MachineInstr *> Insts,
     // chk.s does not modify rD on the hot path (tied def models recovery);
     // a subsequent write to rD in the same cycle is architecturally WAR: NONE
     // and is replayed after reload if chk.s traps.
-    if (PrevN.IsChkS && isLegalPostChkSTailOp(CurN, RegionHasFrameDestroy))
+    if (PrevN.IsChkS &&
+        isLegalPostChkSTailOp(CurN, TII, DisallowReturnInChkTail))
       return 0;
     // Modulo-scheduled branches (br.ctop / br.wtop) rotate GRs/FRs/PRs at the
     // end of the instruction group; their implicit rotating-reg defs have zero
@@ -1374,6 +1426,36 @@ void RegionDAG::build(ArrayRef<MachineInstr *> Insts,
         addEdge(I, J, PostLat, /*IsDataDep=*/false);
     }
 
+    // SCRA prologue unwind invariants when FrameSetup ops interleave with entry
+    // body instructions:
+    //  1. Fixed-frame SP allocation (`adds r12 = -N, r12`) strictly precedes
+    //     all FrameSetup CSR spill stores (`Latency = 1`).
+    //  2. All FrameSetup ops complete strictly before any non-FrameSetup
+    //     branch/call/return (SCRA §11.4.2.1: regular calls/branches must not
+    //     execute inside `.prologue`), chk.s (whose cold recovery stub assumes
+    //     a finished prologue), FrameDestroy epilogue op (so `.body` always
+    //     opens before `.restore sp`), or trap.
+    if (CurN.IsFrameSetup) {
+      const bool DefinesR12 = MI.definesRegister(IA64::R12, &TRI);
+      for (unsigned J = I + 1; J < N; ++J) {
+        const DAGNode &LaterN = Nodes[J];
+        if (DefinesR12 && LaterN.IsFrameSetup && Insts[J]->mayLoadOrStore())
+          addEdge(I, J, /*Latency=*/1, /*IsDataDep=*/false);
+        if (!LaterN.IsFrameSetup &&
+            (LaterN.IsChkS || LaterN.IsFrameDestroy || LaterN.IsRealBranch ||
+             Insts[J]->getDesc().isTrap()))
+          addEdge(I, J, /*Latency=*/1, /*IsDataDep=*/false);
+      }
+    }
+
+    // Never hoist any FrameDestroy epilogue op above an earlier branch/call.
+    if (CurN.IsFrameDestroy) {
+      for (unsigned J = 0; J < I; ++J) {
+        if (Nodes[J].IsRealBranch)
+          addEdge(J, I, /*Latency=*/1, /*IsDataDep=*/false);
+      }
+    }
+
     // FrameDestroy epilogue SP restore (.restore sp) must never be hoisted
     // above any preceding stack load/store, ordered op, or CSR fill because
     // IA-64 has no red zone below r12 and SCRA unwind descriptors rely on
@@ -1404,12 +1486,16 @@ void RegionDAG::computeHeights() {
   for (int I = static_cast<int>(Nodes.size()) - 1; I >= 0; --I) {
     DAGNode &Node = Nodes[I];
     unsigned H = Node.SchedLatency;
+    bool FeedsBr = Node.IsRealBranch;
     for (const DAGNode::Edge &E : Node.Succs) {
       unsigned CandH = Nodes[E.Succ].Height + E.Latency;
       if (CandH > H)
         H = CandH;
+      if (E.IsDataDep && Nodes[E.Succ].FeedsBranch)
+        FeedsBr = true;
     }
     Node.Height = H;
+    Node.FeedsBranch = FeedsBr;
   }
 }
 
@@ -2597,6 +2683,7 @@ DAGNode makeLightweightNode(MachineInstr &MI) {
                  !IA64::isFP(TS) && !isFPLoadInstr(MI) && !N.IsChkS);
   N.IsStore = (N.Unit == IA64::UnitM && MI.mayStore());
   N.IsA9MMALU = (N.Unit == IA64::UnitA && IA64::isA9MMALU(TS));
+  N.IsFrameSetup = MI.getFlag(MachineInstr::FrameSetup);
   N.IsFrameDestroy = MI.getFlag(MachineInstr::FrameDestroy);
   return N;
 }
@@ -3065,13 +3152,7 @@ void IA64VLIWBundlerScheduler::scheduleCyclesOptimized(
     SmallVectorImpl<PlannedBundle> &MBBBundles,
     SmallVectorImpl<ScheduledCycle> &EmittedCycles) {
   const unsigned N = static_cast<unsigned>(DAG.Nodes.size());
-  bool RegionHasFrameDestroy = false;
-  for (const DAGNode &Node : DAG.Nodes) {
-    if (Node.IsFrameDestroy) {
-      RegionHasFrameDestroy = true;
-      break;
-    }
-  }
+  const bool DisallowReturnInChkTail = disallowReturnInChkTail(DAG.Nodes, TRI);
   SmallVector<unsigned, 32> Ready;
   for (unsigned I = 0; I < N; ++I) {
     if (DAG.Nodes[I].NumPredsLeft == 0)
@@ -3304,7 +3385,7 @@ void IA64VLIWBundlerScheduler::scheduleCyclesOptimized(
               SawChk = true;
             continue;
           }
-          if (!isLegalPostChkSTailOp(*N, RegionHasFrameDestroy))
+          if (!isLegalPostChkSTailOp(*N, TII, DisallowReturnInChkTail))
             return false;
           if (TailChk.hasInstructionsInGroup()) {
             if (TailChk.requiresStopAfterPrev())
@@ -3342,7 +3423,7 @@ void IA64VLIWBundlerScheduler::scheduleCyclesOptimized(
         if (!CurOps.empty() && (Node.StopBefore || Node.IsMemFence))
           continue;
         if (CycleHasChkS &&
-            !isLegalPostChkSTailOp(Node, RegionHasFrameDestroy))
+            !isLegalPostChkSTailOp(Node, TII, DisallowReturnInChkTail))
           continue;
         if (!BranchesInCycle.empty()) {
           if (Node.IsChkS)
@@ -3373,7 +3454,11 @@ void IA64VLIWBundlerScheduler::scheduleCyclesOptimized(
         bool ReadyB = (NB.LatencyReadyCycle <= CurCycle);
         if (ReadyA != ReadyB)
           return ReadyA;
-        // 3. Independent non-closing ops before chk.s, and chk.s before
+        // 3. Complete SCRA prologue FrameSetup ops early (Cycles 0..2) so
+        //    `.prologue` stays compact while body ops pack the remaining slots.
+        if (NA.IsFrameSetup != NB.IsFrameSetup)
+          return NA.IsFrameSetup;
+        // 4. Independent non-closing ops before chk.s, and chk.s before
         //    cycle-closing branches / PlaceLast ops. Placing ready independent
         //    ops before chk.s keeps them out of cold recovery stubs (shrinking
         //    `.text$zy`/`.text.cold` and steering chk.s into I-slots) while
@@ -3389,17 +3474,32 @@ void IA64VLIWBundlerScheduler::scheduleCyclesOptimized(
         unsigned RankB = closingRank(NB);
         if (RankA != RankB)
           return RankA < RankB;
-        // 4. Critical-path Height (longest latency path to exit first).
-        if (NA.Height != NB.Height)
-          return NA.Height > NB.Height;
-        // 5. Loads & multi-cycle ops early to maximize latency hiding.
+        // 5. Critical-path Height (longest latency path to exit first), with a
+        //    small SlotI0Only epilogue-restore priority nudge for `mov.ret b0`
+        //    (Itanium 2 TAR prefetch lead time + avoiding I0 collision with
+        //    `mov.i ar.pfs`) without ever outranking critical-path ops.
+        auto effectiveHeight = [](const DAGNode &N) -> unsigned {
+          unsigned H = N.Height;
+          if (N.IsEarlyEpilogueRestore)
+            H += N.IsMovToBR ? 2U : 1U;
+          return H;
+        };
+        unsigned EffHA = effectiveHeight(NA);
+        unsigned EffHB = effectiveHeight(NB);
+        if (EffHA != EffHB)
+          return EffHA > EffHB;
+        // 6. Loads & multi-cycle ops early to maximize latency hiding, breaking
+        //    ties in favor of branch-feeding ops so branch conditions resolve
+        //    early for 5/6-op branch-cycle packing.
         bool LoadA = NA.MI->mayLoad() && !NA.IsChkS;
         bool LoadB = NB.MI->mayLoad() && !NB.IsChkS;
         if (LoadA != LoadB)
           return LoadA;
+        if (NA.FeedsBranch != NB.FeedsBranch)
+          return NA.FeedsBranch;
         if (NA.SchedLatency != NB.SchedLatency)
           return NA.SchedLatency > NB.SchedLatency;
-        // 6. Deterministic original program order tie-breaker.
+        // 7. Deterministic original program order tie-breaker.
         return NA.Index < NB.Index;
       });
 
@@ -3410,6 +3510,16 @@ void IA64VLIWBundlerScheduler::scheduleCyclesOptimized(
       for (unsigned CI = 0; CI < ScanLimit; ++CI) {
         unsigned Idx = Cands[CI];
         const DAGNode &Node = DAG.Nodes[Idx];
+
+        // Defer a non-critical branch-feeding chk.s (zero positive-latency
+        // successors) when adding it would spill a full 1-bundle cycle (3 ops)
+        // into 2 bundles while the region still has a later cycle with plenty
+        // of room (<= 5 remaining ops) to co-issue chk.s + cmp + br.cond.
+        if (Node.IsChkS && Node.FeedsBranch && CurOps.size() == 3 &&
+            !CycleHasChkS && !hasPositiveLatSucc(Node) &&
+            RemainingCrit > CurCycle + 1 &&
+            (N - ScheduledCount) <= 5)
+          continue;
 
         // Co-issue a non-latency-ready op whenever stalling CurOps adds zero
         // cycles to the region's critical path:
@@ -3598,8 +3708,8 @@ void IA64VLIWBundlerScheduler::balanceCyclesBeforeDP(
   auto isMovableOp = [](const DAGNode *N) -> bool {
     return !N->MustBeFirst && !N->MustBeLast && !N->MustCloseCycle &&
            !N->StopAfter && !N->StopBefore && !N->IsRealBranch &&
-           !N->IsMemFence && !N->IsChkS && !N->IsFrameDestroy &&
-           !N->HasRegMask && !N->TouchesAllPRs;
+           !N->IsMemFence && !N->IsChkS && !N->IsFrameSetup &&
+           !N->IsFrameDestroy && !N->HasRegMask && !N->TouchesAllPRs;
   };
 
   auto tryBuildCycle = [&](ArrayRef<const DAGNode *> Ops,
@@ -3730,6 +3840,131 @@ void IA64VLIWBundlerScheduler::balanceCyclesBeforeDP(
       const unsigned K0 = static_cast<unsigned>(C0.Ops.size());
       const unsigned K1 = static_cast<unsigned>(C1.Ops.size());
       bool DidMove = false;
+
+      // 0. Coalesce two adjacent cycles (K0 >= 2, K1 >= 2, K0 + K1 <= 6) into
+      //    one single 5/6-op cycle (or strictly fewer bundles, e.g. 4+2 -> 6,
+      //    2+4 -> 6, 3+3 -> 6) with zero latency regression.
+      if (!DidMove && K0 >= 2 && K1 >= 2 && K0 + K1 <= MaxCycleOps) {
+        bool AllCanMerge = true;
+        bool AnyPRWriterInC0 = false;
+        bool AnyLoadInC0 = false;
+        const unsigned NextIssue = C1.IssueTime;
+        for (const DAGNode *X : C0.Ops) {
+          if (!isMovableOp(X)) {
+            AllCanMerge = false;
+            break;
+          }
+          if (X->WritesAnyPR)
+            AnyPRWriterInC0 = true;
+          if (X->MI->mayLoad())
+            AnyLoadInC0 = true;
+          for (const DAGNode::Edge &E : X->Succs) {
+            unsigned SuccCyc = NodeToCycle[E.Succ];
+            if (SuccCyc == K)
+              continue;
+            if (SuccCyc == K + 1) {
+              if (E.Latency > 0) {
+                AllCanMerge = false;
+                break;
+              }
+            } else if (SuccCyc > K + 1 && E.Latency > 0) {
+              if (Cycles[SuccCyc].IssueTime < NextIssue + E.Latency) {
+                AllCanMerge = false;
+                break;
+              }
+            }
+          }
+          if (!AllCanMerge)
+            break;
+        }
+        if (AllCanMerge) {
+          SmallVector<const DAGNode *, MaxCycleOps> MergedOps(C0.Ops.begin(),
+                                                              C0.Ops.end());
+          MergedOps.append(C1.Ops.begin(), C1.Ops.end());
+          CyclePlan MergedPlan;
+          IA64MCChecker AfterC1Chk;
+          if (tryBuildCycle(MergedOps, RunningChk, MergedPlan, AfterC1Chk)) {
+            unsigned OrigBdls = C0.Plan.NumBundles + C1.Plan.NumBundles;
+            bool SavesBundle = MergedPlan.NumBundles < OrigBdls;
+            bool SavesCycle =
+                (MergedPlan.NumBundles == OrigBdls) && (K0 + K1 >= 5) &&
+                !AnyLoadInC0;
+            if ((SavesBundle || SavesCycle) &&
+                (!AnyPRWriterInC0 || verifySuffix(K + 2, AfterC1Chk))) {
+              C1.Ops = std::move(MergedOps);
+              C1.Plan = MergedPlan;
+              Cycles.erase(Cycles.begin() + K);
+              rebuildNodeToCycle();
+              ++NumCycleBalanceMoves;
+              PassChanged = true;
+              DidMove = true;
+              continue;
+            }
+          }
+        }
+      }
+
+      // 0b. Pull all ops of C1 (including a branch/call/ret tail) up into C0
+      //     when every op in C1 is already latency-ready at C0.IssueTime and
+      //     the merged cycle saves a bundle or turns two cycles into one 5/6-op
+      //     cycle with zero latency regression.
+      if (!DidMove && K0 >= 2 && K1 >= 2 && K0 + K1 <= MaxCycleOps &&
+          !cycleClosesEarly(C0)) {
+        bool AllCanPull = true;
+        bool AnyPRWriterInC1 = false;
+        const unsigned TargetIssue = C0.IssueTime;
+        for (const DAGNode *Y : C1.Ops) {
+          if (Y->MustBeFirst || Y->StopBefore || Y->IsMemFence || Y->IsChkS ||
+              Y->IsFrameSetup || Y->TouchesAllPRs) {
+            AllCanPull = false;
+            break;
+          }
+          if (Y->WritesAnyPR)
+            AnyPRWriterInC1 = true;
+          for (auto [PredIdx, Lat] : NodePreds[Y->Index]) {
+            unsigned PredCyc = NodeToCycle[PredIdx];
+            if (PredCyc == K + 1)
+              continue; // Moving together with its intra-cycle predecessor.
+            if (PredCyc == K) {
+              if (Lat > 0) {
+                AllCanPull = false;
+                break;
+              }
+            } else if (PredCyc < K && Lat > 0) {
+              if (Cycles[PredCyc].IssueTime + Lat > TargetIssue) {
+                AllCanPull = false;
+                break;
+              }
+            }
+          }
+          if (!AllCanPull)
+            break;
+        }
+        if (AllCanPull) {
+          SmallVector<const DAGNode *, MaxCycleOps> MergedOps(C0.Ops.begin(),
+                                                              C0.Ops.end());
+          MergedOps.append(C1.Ops.begin(), C1.Ops.end());
+          CyclePlan MergedPlan;
+          IA64MCChecker AfterC0Chk;
+          if (tryBuildCycle(MergedOps, RunningChk, MergedPlan, AfterC0Chk)) {
+            unsigned OrigBdls = C0.Plan.NumBundles + C1.Plan.NumBundles;
+            bool SavesBundle = MergedPlan.NumBundles < OrigBdls;
+            bool SavesCycle =
+                (MergedPlan.NumBundles == OrigBdls) && (K0 + K1 >= 5);
+            if ((SavesBundle || SavesCycle) &&
+                (!AnyPRWriterInC1 || verifySuffix(K + 2, AfterC0Chk))) {
+              C0.Ops = std::move(MergedOps);
+              C0.Plan = MergedPlan;
+              Cycles.erase(Cycles.begin() + K + 1);
+              rebuildNodeToCycle();
+              ++NumCycleBalanceMoves;
+              PassChanged = true;
+              DidMove = true;
+              continue;
+            }
+          }
+        }
+      }
 
       // 1. Eliminate a 1-op C0 completely by deferring its sole op into C1
       //    without increasing C1's bundle count (saves 1 bundle + 1 cycle).
@@ -4179,12 +4414,26 @@ void IA64VLIWBundlerScheduler::fuseMidBundleStops(
   std::array<IA64MCChecker, NumModes> NextCheckers;
   CurCheckers[static_cast<unsigned>(BridgeMode::Clean)] = RegionStartChecker;
 
+  // Track the final cycle containing any FrameSetup op so mid-bundle stop
+  // fusion never bridges across the SCRA `.prologue` -> `.body` boundary (which
+  // must open on a clean 16-byte bundle boundary before any `.restore sp`).
+  int LastFrameSetupCycle = -1;
+  for (unsigned K = 0; K < NumCycles; ++K) {
+    for (const DAGNode *N : Cycles[K].Ops) {
+      if (N->IsFrameSetup) {
+        LastFrameSetupCycle = static_cast<int>(K);
+        break;
+      }
+    }
+  }
+
   for (unsigned K = 0; K < NumCycles; ++K) {
     const ScheduledCycle &CK = Cycles[K];
     const unsigned NumOps = static_cast<unsigned>(CK.Ops.size());
     const bool HasChkS = cycleHasChkS(CK);
 
     bool CanBridgeOut = (K + 1 < NumCycles) && !CK.IsCarryOverBody &&
+                        static_cast<int>(K) != LastFrameSetupCycle &&
                         !HasChkS && !cycleHasChkS(Cycles[K + 1]) &&
                         !hasMetaBarrierBetween(CK, Cycles[K + 1]);
     if (CanBridgeOut) {
@@ -4760,6 +5009,8 @@ bool IA64VLIWBundlerScheduler::scheduleRegion(
           State.MIToBundleIdx[MI] = CurBIdx;
           if (MI->isTerminator())
             PB.HasTerminator = true;
+          if (MI->getFlag(MachineInstr::FrameSetup))
+            PB.IsFrameSetup = true;
           if (MI->getFlag(MachineInstr::FrameDestroy))
             PB.IsFrameDestroy = true;
         } else {
@@ -4780,6 +5031,18 @@ bool IA64VLIWBundlerScheduler::scheduleRegion(
   }
 
   Rec.BundleEndIdx = static_cast<unsigned>(State.Bundles.size());
+
+  // Protect all bundles inside an interleaved SCRA `.prologue` span (from
+  // region start through the final FrameSetup bundle) from post-bundling slot
+  // mutations that could shift `.save`/`.fframe` slot offsets.
+  int LastFrameSetupBIdx = -1;
+  for (unsigned BIdx = Rec.BundleStartIdx; BIdx < Rec.BundleEndIdx; ++BIdx) {
+    if (State.Bundles[BIdx].IsFrameSetup)
+      LastFrameSetupBIdx = static_cast<int>(BIdx);
+  }
+  for (int BIdx = static_cast<int>(Rec.BundleStartIdx);
+       BIdx <= LastFrameSetupBIdx; ++BIdx)
+    State.Bundles[BIdx].IsFrameSetup = true;
 
   // If a FrameSetup prologue region ends with a 1-bundle cycle (including a
   // fused .m;mi or .mi;i prologue bundle whose post-stop ops don't close the
@@ -7799,25 +8062,34 @@ bool IA64VLIWBundlerScheduler::run() {
     MBBScheduleState &State = MBBStates[&MBB];
 
     bool PrevWasFrameSetup = false;
+    bool RegionHasFrameSetup = false;
+    bool RegionHasFrameSetupCall = false;
     PrologueCarryOver CarryOver;
 
     auto flushRegion = [&](MachineBasicBlock::instr_iterator RunEnd,
                            bool FollowedByBody = false) {
       if (RegionInsts.empty()) {
         RegionMetas.clear();
+        RegionHasFrameSetup = false;
+        RegionHasFrameSetupCall = false;
         if (!FollowedByBody && CarryOver.Active) {
           CarryOver.Active = false;
           Checker.resetGroup();
         }
         return;
       }
-      // Keep FrameSetup prologue ops and -O0/optnone functions in strict
-      // program order (still packed tightly into 2-bundle 6-wide cycles).
-      bool PreserveOrder = OptNone || PrevWasFrameSetup;
+      // At -O1+, interleave non-chkstk FrameSetup prologue ops with entry body
+      // ops in a single scheduling region (SCRA unwind records exact per-slot
+      // `when` offsets). Keep -O0/optnone and Windows `__chkstk` prologue
+      // prefixes strictly isolated in program order.
+      bool PreserveOrder = OptNone || RegionHasFrameSetupCall;
+      bool IsIsolatedFrameSetup = RegionHasFrameSetup && PreserveOrder;
       bool Reordered = scheduleRegion(
           MBB, RegionInsts, RegionMetas, RunEnd, PreserveOrder,
-          PrevWasFrameSetup, FollowedByBody, CarryOver, MPG, Checker, BAAPtr,
+          IsIsolatedFrameSetup, FollowedByBody, CarryOver, MPG, Checker, BAAPtr,
           State);
+      RegionHasFrameSetup = false;
+      RegionHasFrameSetupCall = false;
       State.AnyReordered |= Reordered;
       State.HasTrailingBarrier = false;
       Changed = true;
@@ -7871,10 +8143,13 @@ bool IA64VLIWBundlerScheduler::run() {
         continue;
       }
 
-      // Never mix SCRA prologue FrameSetup ops with body ops in the same
-      // region or 128-bit bundle.
+      // At -O0/optnone, keep FrameSetup prologues isolated from body ops. At
+      // -O1+, allow entry FrameSetup ops to interleave with the immediately
+      // following body ops (flushing only if FrameSetup ever reappears after
+      // body ops; Windows `__chkstk` calls flush automatically below).
       const bool CurIsFrameSetup = MI.getFlag(MachineInstr::FrameSetup);
-      if (!RegionInsts.empty() && PrevWasFrameSetup != CurIsFrameSetup)
+      if (!RegionInsts.empty() && PrevWasFrameSetup != CurIsFrameSetup &&
+          (OptNone || (!PrevWasFrameSetup && CurIsFrameSetup)))
         flushRegion(MI.getIterator(),
                     /*FollowedByBody=*/PrevWasFrameSetup && !CurIsFrameSetup);
       PrevWasFrameSetup = CurIsFrameSetup;
@@ -7888,6 +8163,11 @@ bool IA64VLIWBundlerScheduler::run() {
         ItM->NextMI = &MI;
 
       RegionInsts.push_back(&MI);
+      if (CurIsFrameSetup) {
+        RegionHasFrameSetup = true;
+        if (MI.isCall())
+          RegionHasFrameSetupCall = true;
+      }
 
       // Keep consecutive terminators in the same scheduling region so up to 3
       // branches pack into .mbb/.bbb! Flush after a non-terminator call unless

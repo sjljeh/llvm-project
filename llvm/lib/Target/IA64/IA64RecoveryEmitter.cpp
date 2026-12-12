@@ -191,6 +191,8 @@ static void emitClonedPrologueUnwind(const MachineFunction &MF,
     TS.emitUnwindSave("@priunat", RSE.SavePriUnatReg, 0);
   if (RSE.SavePrReg.isValid())
     TS.emitUnwindSave("pr", RSE.SavePrReg, 0);
+  if (RSE.SaveLcReg.isValid())
+    TS.emitUnwindSave("ar.lc", RSE.SaveLcReg, 0);
 
   if (!IsFunclet && HasFP && RSE.SaveSpReg.isValid())
     TS.emitUnwindVframe(RSE.SaveSpReg, 0);
@@ -440,7 +442,10 @@ void IA64RecoveryEmitter::emitRecoveryStubs(const MachineFunction &MF,
           IA64::UnitKind U0 = RealUnits[0];
           IA64::UnitKind U1 = RealUnits[1];
           if (U0 == IA64::UnitM || U0 == IA64::UnitA) {
-            if (U1 == IA64::UnitI || U1 == IA64::UnitA) {
+            if (U1 == IA64::UnitM) {
+              emitBundle3(0x19, RealOps[0], RealOps[1], BrResInst); // .mmb;;
+              FoldedResume = true;
+            } else if (U1 == IA64::UnitI || U1 == IA64::UnitA) {
               emitBundle3(0x11, RealOps[0], RealOps[1], BrResInst); // .mib;;
               FoldedResume = true;
             } else if (U1 == IA64::UnitF) {
@@ -450,6 +455,9 @@ void IA64RecoveryEmitter::emitRecoveryStubs(const MachineFunction &MF,
               emitBundle3(0x13, RealOps[0], RealOps[1], BrResInst); // .mbb;;
               FoldedResume = true;
             }
+          } else if (U0 == IA64::UnitB && U1 == IA64::UnitB) {
+            emitBundle3(0x17, RealOps[0], RealOps[1], BrResInst); // .bbb;;
+            FoldedResume = true;
           }
         }
       }
