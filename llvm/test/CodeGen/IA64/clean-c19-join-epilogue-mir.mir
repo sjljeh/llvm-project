@@ -338,7 +338,7 @@ body:             |
     BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12, implicit killed $r8
 ...
 # CHECK-LABEL: .proc .no_fold_counted_cloop_latch
-# CHECK:       (p6) br.cond
+# CHECK:       (p6) br.{{(cond|ret)}}
 # CHECK:       br.cloop.dptk.few
 ---
 # 9. Regression (Critical #3): Predicated sibling tail call `(p6) br.cond @sym`
@@ -437,5 +437,5 @@ body:             |
 ...
 # CHECK-LABEL: .proc .hoist_spec_control_lds
 # CHECK:       ld8.s r14 = [r33]
-# CHECK:       (p6) br.cond
+# CHECK:       (p6) br.{{(cond|ret)}}
 # CHECK:       adds r8 = 1, r14

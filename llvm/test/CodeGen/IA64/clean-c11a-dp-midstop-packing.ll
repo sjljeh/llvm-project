@@ -82,12 +82,14 @@ define i64 @postcall_gp_epilogue_pack(i64 %a) nounwind {
 ; COMMON-LABEL: .proc .postcall_gp_epilogue_pack
 ; COMMON:       br.call.sptk.many b0 = .ext_ret
 ; COMMON-NEXT:  }
+; COMMON:       mov{{[[:space:]]+}}r1 = r{{[0-9]+}}
+; COMMON:       mov.ret.sptk{{[[:space:]]+}}b0 = r{{[0-9]+}}
 ; COMMON:       .restore sp
-; COMMON:       adds r12 = 32, r12
-; COMMON-DAG:   mov{{[[:space:]]+}}r1 = r{{[0-9]+}}
-; COMMON-DAG:   {{(mov\.ret\.sptk|mov\.i ar\.pfs)}}
+; COMMON-NEXT:  { {{(\.mib|\.mmb)}}
+; COMMON-NEXT:    adds r12 = 32, r12
+; COMMON-NEXT:    {{(mov\.i ar\.pfs = r[0-9]+|nop\.m 0)}}
+; COMMON-NEXT:    br.ret.sptk.many b0 ;;
 ; COMMON-NEXT:  }
-; COMMON:       br.ret.sptk.many b0
 entry:
   %v = call i64 @ext_ret(i64 %a)
   ret i64 %v
@@ -157,4 +159,4 @@ done:
 ; UNWIND: P7: pfs_when(t=0)
 ; UNWIND: P7: mem_stack_f(t=1, size=2 [32B])
 ; UNWIND: P7: rp_when(t=2)
-; UNWIND: B2: epilogue(t={{[45]}}, ecount=0)
+; UNWIND: B2: epilogue(t=2, ecount=0)

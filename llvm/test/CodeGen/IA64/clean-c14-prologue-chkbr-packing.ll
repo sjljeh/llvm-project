@@ -35,13 +35,13 @@
 ; UNWIND-WIN:        P7: preds_when(t=2)
 ; UNWIND-WIN:        P7: mem_stack_f(t=4, size=2 [32B])
 ; UNWIND-WIN:        P7: rp_when(t=8)
-; UNWIND-WIN:        B2: epilogue(t=7, ecount=0)
+; UNWIND-WIN:        B2: epilogue(t={{[12]}}, ecount=0)
 ; UNWIND-WIN:      RuntimeFunction {
 ; UNWIND-WIN:        R1: prologue(rlen=3)
 ; UNWIND-WIN:        P7: pfs_when(t=0)
 ; UNWIND-WIN:        P7: mem_stack_f(t=1, size=2 [32B])
 ; UNWIND-WIN:        P7: rp_when(t=2)
-; UNWIND-WIN:        B2: epilogue(t=7, ecount=0)
+; UNWIND-WIN:        B2: epilogue(t={{[12]}}, ecount=0)
 ; UNWIND-WIN:      RuntimeFunction {
 ; UNWIND-WIN:        P7: mem_stack_f(t=13, size=602 [9632B])
 ; UNWIND-WIN:      RuntimeFunction {
@@ -56,13 +56,13 @@
 ; UNWIND-ELF:          P7: preds_when(t=2)
 ; UNWIND-ELF:          P7: mem_stack_f(t=4, size=2 [32B])
 ; UNWIND-ELF:          P7: rp_when(t=8)
-; UNWIND-ELF:          B2: epilogue(t=7, ecount=0)
+; UNWIND-ELF:          B2: epilogue(t={{[12]}}, ecount=0)
 ; UNWIND-ELF:        Entry {
 ; UNWIND-ELF:          R1: prologue(rlen=3)
 ; UNWIND-ELF:          P7: pfs_when(t=0)
 ; UNWIND-ELF:          P7: mem_stack_f(t=1, size=2 [32B])
 ; UNWIND-ELF:          P7: rp_when(t=2)
-; UNWIND-ELF:          B2: epilogue(t=7, ecount=0)
+; UNWIND-ELF:          B2: epilogue(t={{[12]}}, ecount=0)
 ; UNWIND-ELF:        Entry {
 ; UNWIND-ELF:          P7: mem_stack_v(t=4)
 ; UNWIND-ELF:          X1: spill_psprel(reg=r7, t=9, pspoff=6)
@@ -158,10 +158,10 @@ define i64 @early_ret_epilogue_pack(ptr %p0, ptr %p1, i64 %x, i64 %y) nounwind {
 ; WIN-LABEL: .proc .early_ret_epilogue_pack
 ; ELF-LABEL: .proc early_ret_epilogue_pack
 ; CHECK:     br.call.sptk.many b0 =
-; CHECK:     mov.ret.sptk b0 =
+; CHECK:     mov.ret.sptk{{[[:space:]]+}}b0 =
+; CHECK:     mov.i ar.pfs =
 ; CHECK:     .restore sp
 ; CHECK:     adds r12 =
-; CHECK:     mov.i ar.pfs =
 ; CHECK:     br.ret.sptk.many b0
 entry:
   %c = call i64 @ext_fn(i64 %x, i64 %y)

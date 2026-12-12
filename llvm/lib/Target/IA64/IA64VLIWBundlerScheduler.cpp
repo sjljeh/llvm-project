@@ -131,6 +131,8 @@ STATISTIC(NumJoinBlockCompHoists,
           "Number of join-block instructions hoisted via all-pred clones");
 STATISTIC(NumTinyEpilogueDups,
           "Number of tiny return epilogues tail-duplicated into predecessors");
+STATISTIC(NumTinyJumpTargetDups,
+          "Number of tiny unconditional-jump target blocks tail-duplicated");
 STATISTIC(NumEmptyTrampolinesFolded,
           "Number of empty unconditional-branch trampolines folded");
 STATISTIC(NumLeafReturnsFolded,
@@ -160,6 +162,27 @@ static cl::opt<bool> EnableTinyEpilogueDup(
 static cl::opt<unsigned> TinyEpilogueMaxOps(
     "ia64-tiny-epilogue-max-ops", cl::init(5), cl::Hidden,
     cl::desc("Maximum real ops in a tiny shared epilogue for tail-duplication"));
+static cl::opt<unsigned> EpilogueUncondDupMaxOps(
+    "ia64-epilogue-uncond-dup-max-ops", cl::init(5), cl::Hidden,
+    cl::desc("Maximum real ops in an epilogue for general unconditional-jump "
+             "tail-duplication"));
+static cl::opt<unsigned> EpilogueUncondDupMaxPreds(
+    "ia64-epilogue-uncond-dup-max-preds", cl::init(8), cl::Hidden,
+    cl::desc("Maximum predecessors of a shared (>3-op) epilogue for general "
+             "unconditional-jump tail-duplication"));
+static cl::opt<bool> EnableTinyJumpTargetDup(
+    "ia64-enable-tiny-jump-dup", cl::init(true), cl::Hidden,
+    cl::desc("Enable tail-duplication of tiny unconditional-branch target blocks"));
+static cl::opt<unsigned> TinyJumpTargetMaxOps(
+    "ia64-tiny-jump-max-ops", cl::init(3), cl::Hidden,
+    cl::desc("Maximum real ops in a non-epilogue jump target for "
+             "tail-duplication"));
+static cl::opt<bool> EnableDeferEpilogueSpRestore(
+    "ia64-defer-epilogue-sp-restore", cl::init(true), cl::Hidden,
+    cl::desc("Defer FrameDestroy SP restore into the return cycle"));
+static cl::opt<bool> EnableHoistSuffixSlotCheck(
+    "ia64-hoist-suffix-slot-check", cl::init(true), cl::Hidden,
+    cl::desc("Enforce per-suffix-cycle 6-op cap during cross-branch hoisting"));
 static cl::opt<bool> EnableFoldEmptyTrampolines(
     "ia64-enable-fold-empty-trampolines", cl::init(true), cl::Hidden,
     cl::desc("Fold single-instruction fallthrough unconditional branch blocks"));
@@ -349,7 +372,23 @@ static uint64_t getWholePRWriteMask(const MachineInstr &MI) {
   return 0ULL;
 }
 
+bool isMovRetToBROpc(unsigned Opc) {
+  switch (Opc) {
+  case IA64::MOV_RET_TO_BR:
+  case IA64::MOV_RET_TO_BR_SPTK:
+  case IA64::MOV_RET_TO_BR_DPTK:
+  case IA64::MOV_RET_TO_BR_IMP:
+  case IA64::MOV_RET_TO_BR_SPTK_IMP:
+  case IA64::MOV_RET_TO_BR_DPTK_IMP:
+    return true;
+  default:
+    return false;
+  }
+}
+
 bool isMovToBROpc(unsigned Opc) {
+  if (isMovRetToBROpc(Opc))
+    return true;
   switch (Opc) {
   case IA64::MOV_TO_BR:
   case IA64::MOV_TO_BR_SPTK:
@@ -357,12 +396,6 @@ bool isMovToBROpc(unsigned Opc) {
   case IA64::MOV_TO_BR_IMP:
   case IA64::MOV_TO_BR_SPTK_IMP:
   case IA64::MOV_TO_BR_DPTK_IMP:
-  case IA64::MOV_RET_TO_BR:
-  case IA64::MOV_RET_TO_BR_SPTK:
-  case IA64::MOV_RET_TO_BR_DPTK:
-  case IA64::MOV_RET_TO_BR_IMP:
-  case IA64::MOV_RET_TO_BR_SPTK_IMP:
-  case IA64::MOV_RET_TO_BR_DPTK_IMP:
     return true;
   default:
     return false;
@@ -845,17 +878,17 @@ void RegionDAG::build(ArrayRef<MachineInstr *> Insts,
     Node.IsCheckLoad = IA64::isCheckLoad(TS);
     Node.IsFrameSetup = MI->getFlag(MachineInstr::FrameSetup);
     Node.IsFrameDestroy = MI->getFlag(MachineInstr::FrameDestroy);
-    // Prioritize early scheduling of `mov.ret b0 = rSave` (and `mov.i ar.lc`
-    // / `mov pr` when `ar.pfs` is also restored) so I0-only epilogue restores
-    // overlap earlier body cycles instead of colliding on I0 with `mov.i ar.pfs`
-    // at the return bundle. Keep `mov.i ar.pfs` at natural height so its
-    // 0-cycle bypass stays packed with `br.ret`.
+    // Prioritize early scheduling of FrameDestroy I0-only epilogue restores
+    // (`mov.ret b0`, `mov.i ar.lc`, `mov pr`) so they overlap earlier body
+    // cycles instead of colliding on I0 with `mov.i ar.pfs` at the return
+    // bundle. Keep `mov.i ar.pfs` at natural height so its 0-cycle bypass stays
+    // packed with `br.ret`. Pre-hoisted `mov.ret b0` (FrameDestroy cleared) is
+    // promoted below only when the region actually has >= 2 SlotI0Only ops.
     Node.IsEarlyEpilogueRestore =
         Node.IsFrameDestroy && !MI->mayLoadOrStore() &&
         !MI->definesRegister(IA64::R12, &TRI) &&
         Node.SlotCls == IA64::SlotI0Only &&
-        !(MI->getOpcode() == IA64::MOV_TO_AR_I &&
-          MI->definesRegister(IA64::AR64, &TRI));
+        !(Opc == IA64::MOV_TO_AR_I && MI->definesRegister(IA64::AR64, &TRI));
 
     unsigned Lat = SchedModel.computeInstrLatency(MI);
     Node.SchedLatency = std::max(1U, Lat);
@@ -903,6 +936,22 @@ void RegionDAG::build(ArrayRef<MachineInstr *> Insts,
         for (MCRegUnit U : TRI.regunits(Reg))
           Node.UseUnits.push_back(U);
       }
+    }
+  }
+
+  // Promote pre-hoisted `mov.ret b0` (whose FrameDestroy flag was cleared) to
+  // IsEarlyEpilogueRestore only when the region contains >= 2 SlotI0Only ops
+  // (e.g., after epilogue duplication merges `mov.i ar.pfs; br.ret` into the
+  // same region), avoiding unnecessary I0 stealing in single-I0 regions.
+  unsigned RegionI0OnlyCount = 0;
+  for (const DAGNode &Node : Nodes) {
+    if (Node.SlotCls == IA64::SlotI0Only)
+      ++RegionI0OnlyCount;
+  }
+  if (RegionI0OnlyCount >= 2) {
+    for (DAGNode &Node : Nodes) {
+      if (isMovRetToBROpc(Node.MI->getOpcode()))
+        Node.IsEarlyEpilogueRestore = true;
     }
   }
 
@@ -3288,6 +3337,8 @@ class IA64VLIWBundlerScheduler {
 
   bool preHoistEpilogueRestores(bool HasInlineAsm, bool HasBodyWholePROp);
 
+  bool tailDuplicateTinyJumpTargets();
+
   bool tailDuplicateTinyEpilogues();
 
   bool hoistAcrossBranchesGlobal(BatchAAResults *BatchAA,
@@ -3858,6 +3909,67 @@ void IA64VLIWBundlerScheduler::scheduleCyclesOptimized(
             NextCycleGuaranteed = true;
           if (NextCycleGuaranteed && UnschedI0 == 1)
             continue;
+        }
+
+        // Defer a FrameDestroy SP restore (`adds r12 = N, r12`) with no
+        // positive-latency consumers when a later cycle containing `br.ret` is
+        // guaranteed and has room: packing `.restore sp` directly into the
+        // final `{ .mib adds r12; mov.i ar.pfs; br.ret ;; }` return bundle
+        // raises return-cycle IPC, eliminates trailing 1-NOP return bundles,
+        // and unlocks `.mi;i` fusion of earlier `mov.ret b0 ;; mov pr ;;`
+        // cycles while keeping SCRA `.restore sp` tight against `br.ret`.
+        if (EnableDeferEpilogueSpRestore && Node.IsFrameDestroy &&
+            !Node.IsRealBranch && !Node.MustCloseCycle && !CurOps.empty() &&
+            !Node.MI->mayLoadOrStore() && Node.QP == IA64::P0 &&
+            Node.MI->definesRegister(IA64::R12, &TRI) &&
+            !hasPositiveLatSucc(Node)) {
+          bool CurHasRet = false;
+          bool CurHasI0 = false;
+          unsigned CurStores = 0, CurLoads = 0;
+          for (const DAGNode *Op : CurOps) {
+            if (Op->MI->isReturn())
+              CurHasRet = true;
+            if (Op->SlotCls == IA64::SlotI0Only)
+              CurHasI0 = true;
+            if (Op->IsStore)
+              ++CurStores;
+            else if (Op->IsIntLoad)
+              ++CurLoads;
+          }
+          if (!CurHasRet) {
+            bool HasUnschedRet = false;
+            unsigned UnschedI0 = 0;
+            unsigned UnschedStores = 0, UnschedLoads = 0;
+            for (unsigned K = 0; K < N; ++K) {
+              if (!DAG.Nodes[K].Scheduled) {
+                if (DAG.Nodes[K].MI->isReturn())
+                  HasUnschedRet = true;
+                if (DAG.Nodes[K].SlotCls == IA64::SlotI0Only)
+                  ++UnschedI0;
+                if (DAG.Nodes[K].IsStore)
+                  ++UnschedStores;
+                else if (DAG.Nodes[K].IsIntLoad)
+                  ++UnschedLoads;
+              }
+            }
+            const unsigned EffectiveCurCycle = CurCycle + CycleStall;
+            unsigned CritFuture =
+                (RemainingCrit > EffectiveCurCycle + 1)
+                    ? (RemainingCrit - EffectiveCurCycle - 1)
+                    : 0U;
+            unsigned I0Future =
+                CurHasI0 ? UnschedI0 : (UnschedI0 > 1 ? UnschedI0 - 1 : 0U);
+            unsigned MemFuture =
+                ((UnschedStores > 0 && CurStores >= Limits.MaxMStore) ||
+                 (UnschedLoads > 0 && CurLoads >= Limits.MaxMLoad))
+                    ? 1U
+                    : 0U;
+            unsigned MinFutureCycles =
+                std::max({CritFuture, I0Future, MemFuture});
+            if (HasUnschedRet && MinFutureCycles >= 1 &&
+                (N - ScheduledCount) <= MaxCycleOps * MinFutureCycles)
+              continue;
+          }
         }
 
         // Co-issue a non-latency-ready op whenever stalling CurOps adds zero
@@ -10203,6 +10315,21 @@ struct PredTailSummary {
   unsigned PredCycles = 1;
   unsigned EffectiveCritCycle = 0;
   unsigned OpenSlots = 0;
+  SmallVector<unsigned, 8> SlotsInCycle;
+
+  bool hasSuffixSlotRoom(unsigned StartCyc, unsigned SlotCost) const {
+    if (!EnableHoistSuffixSlotCheck)
+      return true;
+    if (StartCyc > EffectiveCritCycle)
+      return false;
+    unsigned SuffixSlots = SlotCost;
+    for (unsigned C = StartCyc; C <= EffectiveCritCycle; ++C) {
+      if (C < SlotsInCycle.size())
+        SuffixSlots += SlotsInCycle[C];
+    }
+    unsigned SuffixBudget = MaxCycleOps * (EffectiveCritCycle - StartCyc + 1U);
+    return SuffixSlots <= SuffixBudget;
+  }
 
   SmallSet<MCRegister, 16> ProvenNonNaTGRs;
   SmallSet<MCRegister, 16> ProvenConstGPBase;
@@ -10237,6 +10364,9 @@ static void recordPredTailOpTiming(PredTailSummary &S, const MachineInstr &MI,
     S.PredCritCycle = EstCyc;
   if (IsBranchTerm)
     return;
+  if (EstCyc >= S.SlotsInCycle.size())
+    S.SlotsInCycle.resize(EstCyc + 1U, 0U);
+  S.SlotsInCycle[EstCyc] += getPostRAHoistSlotCost(MI);
   unsigned Lat = estimatePostRAHoistLatency(MI, SchedModel);
   const bool IsIntCmp = MI.isCompare() && !IA64::isFP(MI.getDesc().TSFlags);
   unsigned Opc = MI.getOpcode();
@@ -10407,6 +10537,10 @@ static bool analyzePredTailSummary(
       (S.PredSlotCost + ReservedCallSlots + MaxCycleOps - 1U) / MaxCycleOps;
   S.PredCycles = std::max({S.PredCritCycle + 1U, WidthCycles, S.UsedI0Only});
   S.EffectiveCritCycle = S.PredCycles - 1U;
+  if (S.EffectiveCritCycle >= S.SlotsInCycle.size())
+    S.SlotsInCycle.resize(S.EffectiveCritCycle + 1U, 0U);
+  S.SlotsInCycle[S.EffectiveCritCycle] +=
+      static_cast<unsigned>(S.Terms.size()) + ReservedCallSlots;
   const unsigned TotalSlotBudget = MaxCycleOps * S.PredCycles;
   S.OpenSlots = (S.PredSlotCost + ReservedCallSlots < TotalSlotBudget)
                     ? (TotalSlotBudget - S.PredSlotCost - ReservedCallSlots)
@@ -10675,6 +10809,9 @@ bool IA64VLIWBundlerScheduler::foldLeafReturns() {
     }
   };
 
+  const SmallSet<MCRegister, 32> CSRSet = collectCSRSet(MF, TRI);
+  const SmallSet<MCRegister, 32> GlobalSaveRegs =
+      collectGlobalSaveRegs(IA64MFI);
   bool Changed = false;
   SmallVector<MachineBasicBlock *, 8> DeadRetBBs;
 
@@ -10686,7 +10823,13 @@ bool IA64VLIWBundlerScheduler::foldLeafReturns() {
         (MLI && MLI->getLoopFor(&LeafRetBB)))
       continue;
 
-    // Validate LeafRetBB as a pure single-instruction unpredicated `br.ret b0`.
+    // Validate LeafRetBB as either:
+    //  1. A pure single-instruction unpredicated `br.ret b0`, OR
+    //  2. A 2-instruction constant-return leaf block (`adds/addl/mov rD = imm, r0`
+    //     writing a single non-reserved GR/FR from hardwired constants, followed
+    //     by unpredicated `br.ret b0`).
+    const MachineInstr *DefMI = nullptr;
+    MCRegister ConstDstReg;
     const MachineInstr *RetMI = nullptr;
     bool ValidLeafRet = true;
     for (const MachineInstr &MI : LeafRetBB) {
@@ -10712,6 +10855,59 @@ bool IA64VLIWBundlerScheduler::foldLeafReturns() {
           MI.getNumOperands() >= 2 && MI.getOperand(0).isReg() &&
           MI.getOperand(0).getReg() == IA64::B0) {
         RetMI = &MI;
+      } else if (!DefMI && !MI.isBranch() && !MI.isCall() && !MI.isReturn() &&
+                 !MI.isTerminator() && !MI.isCompare() && !MI.mayLoadOrStore() &&
+                 !MI.hasUnmodeledSideEffects() &&
+                 !isChkSPseudoOpc(MI.getOpcode()) &&
+                 IA64::getCheckKind(TS) == IA64::Check_None &&
+                 extractInstQP(MI) == IA64::P0 &&
+                 getPostRAHoistSlotCost(MI) == 1 &&
+                 !IA64::isPlaceFirst(TS) && !IA64::isPlaceLast(TS) &&
+                 !IA64::isPlaceSlot2(TS) &&
+                 (TS & (IA64::TSFlagsPlaceStopBefore |
+                        IA64::TSFlagsPlaceStopAfter)) == 0 &&
+                 (IA64::getUnitKind(TS) == IA64::UnitA ||
+                  IA64::getUnitKind(TS) == IA64::UnitM ||
+                  IA64::getUnitKind(TS) == IA64::UnitI)) {
+        MCRegister Dst;
+        bool DefValid = true;
+        for (const MachineOperand &MO : MI.operands()) {
+          if (MO.isRegMask()) {
+            DefValid = false;
+            break;
+          }
+          if (!MO.isReg())
+            continue;
+          if (!MO.getReg().isPhysical()) {
+            DefValid = false;
+            break;
+          }
+          MCRegister R = MO.getReg().asMCReg();
+          if (MO.isDef()) {
+            if (isConstantHardwiredReg(R) || MRI.isReserved(R) ||
+                R == IA64::R1 || R == IA64::R12 || R == IA64::R13 ||
+                CSRSet.contains(R) ||
+                !(IA64::GRRegClass.contains(R) ||
+                  IA64::FRRegClass.contains(R)) ||
+                Dst.isValid()) {
+              DefValid = false;
+              break;
+            }
+            Dst = R;
+          } else if (!MO.isUndef() || !MO.isImplicit()) {
+            if (!isConstantHardwiredReg(R)) {
+              DefValid = false;
+              break;
+            }
+          }
+        }
+        if (DefValid && Dst.isValid()) {
+          DefMI = &MI;
+          ConstDstReg = Dst;
+        } else {
+          ValidLeafRet = false;
+          break;
+        }
       } else {
         ValidLeafRet = false;
         break;
@@ -10721,8 +10917,9 @@ bool IA64VLIWBundlerScheduler::foldLeafReturns() {
       continue;
 
     // Phase A: Fold taken direct branches `(p) br.cond LeafRetBB` (and uncond
-    // `br.cond LeafRetBB`) directly into `(p) br.ret b0` (0-byte growth,
-    // eliminates the jump target and unlocks `(p) br.ret | br.call` co-issue).
+    // `br.cond LeafRetBB`) directly into `(p) br.ret b0` (plus unpredicated
+    // constant-return materialization when ConstDstReg is dead on all other
+    // exits).
     SmallVector<MachineBasicBlock *, 8> Preds;
     SmallPtrSet<MachineBasicBlock *, 8> SeenPreds;
     for (MachineBasicBlock *P : LeafRetBB.predecessors()) {
@@ -10765,6 +10962,44 @@ bool IA64VLIWBundlerScheduler::foldLeafReturns() {
       if (MatchedBrs.empty())
         continue;
 
+      // Preserve Pattern 2 fallthrough call co-issue (`(p) br.call | br.cond`)
+      // when Terms[0] branches to a layout-adjacent FallBB starting with a
+      // predicable `br.call` and Terms[1] is the unconditional jump to
+      // LeafRetBB: replacing Terms[1] with `br.ret b0` would introduce a `b0`
+      // RAW hazard preventing `(p) br.call` and `br.ret` from co-issuing.
+      if (EnablePostRABranchCallCoIssue && HasUncondBr && Terms.size() == 2 &&
+          MatchedBrs.size() == 1 && MatchedBrs[0] == Terms[1] &&
+          Terms[0]->isBranch() && extractInstQP(*Terms[0]) != IA64::P0 &&
+          Terms[0]->getNumOperands() >= 1 && Terms[0]->getOperand(0).isMBB()) {
+        MachineBasicBlock *AltBB = Terms[0]->getOperand(0).getMBB();
+        if (AltBB && AltBB != &LeafRetBB && PredBB->isLayoutSuccessor(AltBB) &&
+            AltBB->pred_size() == 1 && !AltBB->hasEHPadSuccessor()) {
+          bool AltStartsWithPredCall = false;
+          for (const MachineInstr &AMI : *AltBB) {
+            if (AMI.isDebugInstr() || AMI.isKill())
+              continue;
+            if (AMI.isMetaInstruction() || isHardRegionBarrier(AMI) ||
+                AMI.getOpcode() == IA64::STOP ||
+                AMI.getOpcode() == IA64::STOP_TERM)
+              break;
+            if (AMI.isCall() && !AMI.isReturn() && !AMI.isTerminator() &&
+                !AMI.isPseudo() &&
+                IA64::getUnitKind(AMI.getDesc().TSFlags) == IA64::UnitB &&
+                extractInstQP(AMI) == IA64::P0 &&
+                IA64::isPredicableTS(AMI.getDesc().TSFlags) &&
+                AMI.findFirstPredOperandIdx() >= 0) {
+              AltStartsWithPredCall = true;
+              break;
+            }
+            if (AMI.mayLoadOrStore() || AMI.isBranch() || AMI.isReturn() ||
+                AMI.isTerminator() || AMI.isPseudo())
+              break;
+          }
+          if (AltStartsWithPredCall)
+            continue;
+        }
+      }
+
       // Ensure no other instruction in PredBB references LeafRetBB.
       bool HasOtherRef = false;
       for (const MachineInstr &PMI : *PredBB) {
@@ -10781,6 +11016,55 @@ bool IA64VLIWBundlerScheduler::foldLeafReturns() {
       }
       if (HasOtherRef)
         continue;
+
+      if (DefMI) {
+        // For 2-op constant-return blocks, require ConstDstReg to be dead on
+        // every other exit of PredBB, untouched by PredBB's terminators, not
+        // modified in PredBB's final scheduling region (zero WAW latency), and
+        // absorbable into an existing open slot of PredBB (zero added cycles).
+        LivePhysRegs OtherExitLive(TRI);
+        populateOtherExitLive(*PredBB, LeafRetBB, Terms, CSRSet, OtherExitLive);
+        if (OtherExitLive.contains(ConstDstReg))
+          continue;
+        bool TermTouchesDst = false;
+        for (const MachineInstr *TMI : Terms) {
+          if (TMI->readsRegister(ConstDstReg, &TRI) ||
+              TMI->modifiesRegister(ConstDstReg, &TRI)) {
+            TermTouchesDst = true;
+            break;
+          }
+        }
+        if (TermTouchesDst)
+          continue;
+        PredTailSummary P(TRI);
+        if (!analyzePredTailSummary(*PredBB, TII, TRI, SchedModel, IA64MFI,
+                                    GlobalSaveRegs, /*ReservedCallSlots=*/0,
+                                    P) ||
+            P.TailHasFrameSetup || P.TailHasFrameDestroy || P.OpenSlots == 0 ||
+            P.ForbiddenDefs.contains(ConstDstReg) ||
+            !P.PredTailDefs.available(ConstDstReg))
+          continue;
+        if (IA64::getSlotClass(DefMI->getDesc().TSFlags) == IA64::SlotI0Only &&
+            P.UsedI0Only >= P.PredCycles)
+          continue;
+        bool TailTouchesDst = false;
+        for (const MachineInstr *TMI : P.TailInsts) {
+          if (TMI->modifiesRegister(ConstDstReg, &TRI) ||
+              TMI->readsRegister(ConstDstReg, &TRI)) {
+            TailTouchesDst = true;
+            break;
+          }
+        }
+        if (TailTouchesDst)
+          continue;
+
+        MachineInstr *CloneDef = MF.CloneMachineInstr(DefMI);
+        for (MachineOperand &MO : CloneDef->operands()) {
+          if (MO.isReg() && MO.isUse())
+            MO.setIsKill(false);
+        }
+        PredBB->insert(InsertBefore, CloneDef);
+      }
 
       const bool PreferTakenHint =
           MBPI &&
@@ -10800,11 +11084,11 @@ bool IA64VLIWBundlerScheduler::foldLeafReturns() {
       Changed = true;
     }
 
-    // Phase B: If LeafRetBB now has a single predecessor that ends in 1..2
-    // conditional branches and falls through directly to LeafRetBB, append
-    // `br.ret b0` to PredBB so both pack into one `.mbb`/`.bbb` cycle and
-    // LeafRetBB is deleted cleanly.
-    if (LeafRetBB.pred_size() == 1) {
+    // Phase B: If LeafRetBB (pure 1-op br.ret) now has a single predecessor
+    // that ends in 1..2 conditional branches and falls through directly to
+    // LeafRetBB, append `br.ret b0` to PredBB so both pack into one
+    // `.mbb`/`.bbb` cycle and LeafRetBB is deleted cleanly.
+    if (!DefMI && LeafRetBB.pred_size() == 1) {
       MachineBasicBlock *PredBB = *LeafRetBB.pred_begin();
       if (PredBB && PredBB != &LeafRetBB && !PredBB->empty() &&
           !PredBB->hasEHPadSuccessor() &&
@@ -11439,6 +11723,309 @@ bool IA64VLIWBundlerScheduler::preHoistEpilogueRestores(
   return AnyChanged;
 }
 
+bool IA64VLIWBundlerScheduler::tailDuplicateTinyJumpTargets() {
+  if (OptNone || !EnableTinyJumpTargetDup || !MRI.tracksLiveness() ||
+      MF.size() < 2)
+    return false;
+
+  IA64MachineFunctionInfo *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>();
+
+  auto sameWinEHScope = [&](const MachineBasicBlock &A,
+                            const MachineBasicBlock &B) -> bool {
+    if (!IA64MFI)
+      return true;
+    return IA64MFI->getScopeEntryForMBB(A) == IA64MFI->getScopeEntryForMBB(B);
+  };
+
+  bool Changed = false;
+  SmallVector<MachineBasicBlock *, 8> DeadTgtBBs;
+
+  for (MachineBasicBlock &TgtBB : MF) {
+    if (&TgtBB == &MF.front() || TgtBB.empty() || TgtBB.succ_empty() ||
+        TgtBB.pred_empty() || TgtBB.isEHPad() || TgtBB.isEHFuncletEntry() ||
+        TgtBB.isEHScopeEntry() || TgtBB.isBeginSection() ||
+        TgtBB.hasEHPadSuccessor() || TgtBB.isSuccessor(&TgtBB) ||
+        (MLI && MLI->isLoopHeader(&TgtBB)))
+      continue;
+
+    SmallVector<MachineInstr *, 4> TgtTerms;
+    MachineBasicBlock::iterator TgtInsertBefore;
+    bool TgtHasUncondBr = false;
+    bool TgtHasReturn = false;
+    if (!collectTrailingTerminators(TgtBB, TgtTerms, TgtInsertBefore,
+                                    TgtHasUncondBr, TgtHasReturn))
+      continue;
+    if (!TgtHasUncondBr || TgtHasReturn || TgtTerms.empty() ||
+        TgtTerms.size() > Limits.MaxB)
+      continue;
+
+    SmallPtrSet<const MachineBasicBlock *, 4> TgtTermTargets;
+    bool TgtTermsValid = true;
+    for (const MachineInstr *TMI : TgtTerms) {
+      const uint64_t TS = TMI->getDesc().TSFlags;
+      if (!TMI->isBranch() || TMI->isIndirectBranch() || TMI->isCall() ||
+          TMI->isReturn() || TMI->isPseudo() ||
+          IA64::getUnitKind(TS) != IA64::UnitB ||
+          IA64::isCountedBranch(TS) || IA64::isModSchedBranch(TS) ||
+          IA64::isPlaceFirst(TS) || IA64::isPlaceLast(TS) ||
+          IA64::isPlaceSlot2(TS) ||
+          (TS & (IA64::TSFlagsPlaceStopBefore | IA64::TSFlagsPlaceStopAfter)) !=
+              0 ||
+          TMI->getNumOperands() < 1 || !TMI->getOperand(0).isMBB()) {
+        TgtTermsValid = false;
+        break;
+      }
+      const MachineBasicBlock *SuccMBB = TMI->getOperand(0).getMBB();
+      if (!SuccMBB || SuccMBB == &TgtBB || !TgtBB.isSuccessor(SuccMBB)) {
+        TgtTermsValid = false;
+        break;
+      }
+      TgtTermTargets.insert(SuccMBB);
+    }
+    if (!TgtTermsValid || TgtTermTargets.size() != TgtBB.succ_size())
+      continue;
+
+    const bool CanEraseTgtIfEmpty =
+        !TgtBB.hasAddressTaken() && !TgtBB.isInlineAsmBrIndirectTarget();
+    const bool IsSinglePredTgt =
+        (TgtBB.pred_size() == 1 && CanEraseTgtIfEmpty);
+    const unsigned MaxAllowedInsts =
+        IsSinglePredTgt ? 12U : static_cast<unsigned>(TinyJumpTargetMaxOps);
+    const unsigned MaxAllowedSlots = IsSinglePredTgt ? 16U : 4U;
+
+    SmallVector<const MachineInstr *, 12> TgtInsts;
+    SmallPtrSet<const MachineInstr *, 4> TgtTermSet(TgtTerms.begin(),
+                                                    TgtTerms.end());
+    unsigned TgtSlotCost = 0;
+    unsigned TgtLoads = 0;
+    unsigned TgtStores = 0;
+    bool TgtValid = true;
+    for (const MachineInstr &MI : TgtBB) {
+      if (MI.isDebugInstr() || MI.isKill())
+        continue;
+      if (MI.isMetaInstruction() || MI.isCFIInstruction() || MI.isPosition() ||
+          MI.isEHLabel() || isHardRegionBarrier(MI) ||
+          MI.getOpcode() == IA64::STOP || MI.getOpcode() == IA64::STOP_TERM ||
+          MI.isPseudo() || MI.isBundle() || MI.isInlineAsm() || MI.isCall() ||
+          MI.isReturn() || MI.getDesc().isTrap() ||
+          MI.getFlag(MachineInstr::FrameSetup) ||
+          MI.getFlag(MachineInstr::FrameDestroy) ||
+          isChkSPseudoOpc(MI.getOpcode()) ||
+          IA64::getCheckKind(MI.getDesc().TSFlags) != IA64::Check_None ||
+          (MI.hasUnmodeledSideEffects() && !MI.isBranch()) ||
+          isMemFenceOpc(MI.getOpcode()) || isSerializationOpc(MI.getOpcode()) ||
+          (!IsSinglePredTgt &&
+           (MI.getOpcode() == IA64::MOV_TO_PR ||
+            MI.getOpcode() == IA64::MOV_TO_PR_ROT ||
+            MI.getOpcode() == IA64::MOV_FROM_PR ||
+            MI.getOpcode() == IA64::CLRRRB ||
+            MI.getOpcode() == IA64::CLRRRB_PR)) ||
+          (MI.mayLoadOrStore() &&
+           (MI.hasOrderedMemoryRef() ||
+            isAcquireReleaseOrAtomicOpc(MI, TII)))) {
+        TgtValid = false;
+        break;
+      }
+      if (!TgtTermSet.contains(&MI) && (MI.isBranch() || MI.isTerminator())) {
+        TgtValid = false;
+        break;
+      }
+      if (MI.mayLoadOrStore()) {
+        if (!IsSinglePredTgt) {
+          if (MI.mayLoad() && ++TgtLoads > 1) {
+            TgtValid = false;
+            break;
+          }
+          if (MI.mayStore() && ++TgtStores > 1) {
+            TgtValid = false;
+            break;
+          }
+        }
+        for (const MachineMemOperand *MMO : MI.memoperands()) {
+          if (MMO->isVolatile() || MMO->isAtomic() || !MMO->isUnordered()) {
+            TgtValid = false;
+            break;
+          }
+        }
+        if (!TgtValid)
+          break;
+      }
+      const uint64_t TS = MI.getDesc().TSFlags;
+      const IA64::UnitKind U = IA64::getUnitKind(TS);
+      if (U == IA64::UnitNone || U == IA64::UnitL ||
+          IA64::isPlaceFirst(TS) || IA64::isPlaceLast(TS) ||
+          IA64::isPlaceSlot2(TS) ||
+          (TS & (IA64::TSFlagsPlaceStopBefore | IA64::TSFlagsPlaceStopAfter)) !=
+              0) {
+        TgtValid = false;
+        break;
+      }
+      TgtInsts.push_back(&MI);
+      TgtSlotCost += getPostRAHoistSlotCost(MI);
+      if (TgtInsts.size() > MaxAllowedInsts || TgtSlotCost > MaxAllowedSlots) {
+        TgtValid = false;
+        break;
+      }
+    }
+    if (!TgtValid || TgtInsts.empty())
+      continue;
+
+    SmallVector<std::pair<MachineBasicBlock *, BranchProbability>, 4> TgtSuccs;
+    for (auto SI = TgtBB.succ_begin(), SE = TgtBB.succ_end(); SI != SE; ++SI)
+      TgtSuccs.push_back({*SI, TgtBB.getSuccProbability(SI)});
+
+    // Precompute registers read/defined by TgtBB so shared-target duplication
+    // only fires when TgtBB has zero RAW/WAW cycle split against PredBB's tail.
+    LiveRegUnits TgtUsesDefs(TRI);
+    for (const MachineInstr *TMI : TgtInsts) {
+      for (const MachineOperand &MO : TMI->operands()) {
+        if (!MO.isReg() || !MO.getReg().isPhysical())
+          continue;
+        MCRegister R = MO.getReg().asMCReg();
+        if (isConstantHardwiredReg(R))
+          continue;
+        if (MO.isDef() || MO.readsReg())
+          TgtUsesDefs.addReg(R);
+      }
+    }
+
+    const MachineLoop *TgtLoop = MLI ? MLI->getLoopFor(&TgtBB) : nullptr;
+    SmallVector<MachineBasicBlock *, 8> Preds(TgtBB.pred_begin(),
+                                              TgtBB.pred_end());
+
+    for (MachineBasicBlock *PredBB : Preds) {
+      if (!PredBB || PredBB == &TgtBB || PredBB->succ_size() != 1 ||
+          *PredBB->succ_begin() != &TgtBB || PredBB->hasEHPadSuccessor() ||
+          TgtBB.isSuccessor(PredBB) ||
+          PredBB->getSectionID() != TgtBB.getSectionID() ||
+          !sameWinEHScope(*PredBB, TgtBB))
+        continue;
+      if (MLI && MLI->getLoopFor(PredBB) != TgtLoop)
+        continue;
+
+      SmallVector<MachineInstr *, 4> PredTerms;
+      MachineBasicBlock::iterator PredInsertBefore;
+      bool PredHasUncondBr = false;
+      bool PredHasReturn = false;
+      if (!collectTrailingTerminators(*PredBB, PredTerms, PredInsertBefore,
+                                      PredHasUncondBr, PredHasReturn))
+        continue;
+      if (PredTerms.size() != 1 || !PredHasUncondBr || PredHasReturn ||
+          !PredTerms[0]->isBranch() || PredTerms[0]->isIndirectBranch() ||
+          PredTerms[0]->getNumOperands() < 1 ||
+          !PredTerms[0]->getOperand(0).isMBB() ||
+          PredTerms[0]->getOperand(0).getMBB() != &TgtBB)
+        continue;
+
+      MachineInstr *UncondBr = PredTerms[0];
+      bool HasOtherRef = false;
+      for (const MachineInstr &PMI : *PredBB) {
+        if (&PMI == UncondBr)
+          continue;
+        for (const MachineOperand &MO : PMI.operands()) {
+          if (MO.isMBB() && MO.getMBB() == &TgtBB) {
+            HasOtherRef = true;
+            break;
+          }
+        }
+        if (HasOtherRef)
+          break;
+      }
+      if (HasOtherRef)
+        continue;
+
+      unsigned TailOps = 0;
+      bool TailUnsafe = false;
+      bool HasTailDepWithTgt = false;
+      for (auto Back = PredInsertBefore; Back != PredBB->begin();) {
+        --Back;
+        const MachineInstr &MI = *Back;
+        if (isTransparentMeta(MI))
+          continue;
+        if (MI.getFlag(MachineInstr::FrameSetup) && MI.isCall()) {
+          TailUnsafe = true;
+          break;
+        }
+        if (isHardRegionBarrier(MI) || MI.getOpcode() == IA64::STOP ||
+            MI.getOpcode() == IA64::STOP_TERM ||
+            (MI.isCall() && !MI.isTerminator()))
+          break;
+        if (MI.getFlag(MachineInstr::FrameDestroy) ||
+            MI.getFlag(MachineInstr::FrameSetup) ||
+            isChkSPseudoOpc(MI.getOpcode()) ||
+            IA64::getCheckKind(MI.getDesc().TSFlags) != IA64::Check_None) {
+          TailUnsafe = true;
+          break;
+        }
+        if (!HasTailDepWithTgt) {
+          if (MI.mayStore() && TgtLoads > 0)
+            HasTailDepWithTgt = true;
+          for (const MachineOperand &MO : MI.operands()) {
+            if (MO.isReg() && MO.isDef() && MO.getReg().isPhysical()) {
+              MCRegister R = MO.getReg().asMCReg();
+              if (!isConstantHardwiredReg(R) && !TgtUsesDefs.available(R)) {
+                HasTailDepWithTgt = true;
+                break;
+              }
+            }
+          }
+        }
+        TailOps = std::min(TailOps + getPostRAHoistSlotCost(MI),
+                           MaxCycleOps + 1U);
+      }
+      if (TailUnsafe)
+        continue;
+
+      const bool ZeroDepSingleCyclePack =
+          !HasTailDepWithTgt && (TailOps + TgtSlotCost <= MaxCycleOps);
+      const bool PureTrampoline = (TgtInsts.size() == 1);
+      const bool SinglePredMerge =
+          (TgtBB.pred_size() == 1 && CanEraseTgtIfEmpty);
+      if (!ZeroDepSingleCyclePack && !PureTrampoline && !SinglePredMerge)
+        continue;
+
+      MachineBasicBlock::iterator InsertPos = UncondBr->getIterator();
+      for (const MachineInstr *OrigMI : TgtInsts) {
+        MachineInstr *Clone = MF.CloneMachineInstr(OrigMI);
+        for (MachineOperand &MO : Clone->operands()) {
+          if (MO.isReg() && MO.isUse())
+            MO.setIsKill(false);
+        }
+        PredBB->insert(InsertPos, Clone);
+      }
+      UncondBr->eraseFromParent();
+
+      PredBB->removeSuccessor(&TgtBB);
+      for (const auto &[Succ, Prob] : TgtSuccs) {
+        if (!PredBB->isSuccessor(Succ))
+          PredBB->addSuccessor(Succ, Prob);
+      }
+      fixupKillsPredicatedSafe(*PredBB, MRI, TRI);
+      ++NumTinyJumpTargetDups;
+      CFGChanged = true;
+      Changed = true;
+    }
+
+    if (TgtBB.pred_empty() && CanEraseTgtIfEmpty) {
+      while (!TgtBB.succ_empty())
+        TgtBB.removeSuccessor(TgtBB.succ_begin());
+      DeadTgtBBs.push_back(&TgtBB);
+    }
+  }
+
+  for (MachineBasicBlock *DeadBB : DeadTgtBBs) {
+    while (!DeadBB->succ_empty())
+      DeadBB->removeSuccessor(DeadBB->succ_begin());
+    if (MLI && MLI->getLoopFor(DeadBB))
+      MLI->removeBlock(DeadBB);
+    if (IA64MFI)
+      IA64MFI->eraseBlockFromScopeMap(DeadBB);
+    DeadBB->eraseFromParent();
+  }
+
+  return Changed;
+}
+
 bool IA64VLIWBundlerScheduler::tailDuplicateTinyEpilogues() {
   if (OptNone || !EnableTinyEpilogueDup || !MRI.tracksLiveness() ||
       MF.size() < 2)
@@ -11464,12 +12051,20 @@ bool IA64VLIWBundlerScheduler::tailDuplicateTinyEpilogues() {
       continue;
 
     // Validate EpiBB as a compact pure return epilogue (<= TinyEpilogueMaxOps
-    // real instructions ending in an unpredicated UnitB br.ret).
-    SmallVector<const MachineInstr *, 8> EpiInsts;
+    // for shared epilogues, or up to 12 ops for single-predecessor epilogues
+    // that merge cleanly with zero code duplication).
+    const bool IsSinglePredEpi =
+        (EpiBB.pred_size() == 1) && !EpiBB.hasAddressTaken() &&
+        !EpiBB.isInlineAsmBrIndirectTarget();
+    const unsigned MaxEpiAllowedOps =
+        IsSinglePredEpi ? 12U : static_cast<unsigned>(TinyEpilogueMaxOps);
+    SmallVector<const MachineInstr *, 12> EpiInsts;
     bool EpiValid = true;
     bool EpiHasFrameDestroy = false;
     bool SawRet = false;
     unsigned EpiLoads = 0;
+    unsigned EpiStores = 0;
+    unsigned EpiSlotCost = 0;
     for (const MachineInstr &MI : EpiBB) {
       if (MI.isDebugInstr() || MI.isKill())
         continue;
@@ -11478,7 +12073,13 @@ bool IA64VLIWBundlerScheduler::tailDuplicateTinyEpilogues() {
           MI.getOpcode() == IA64::STOP || MI.getOpcode() == IA64::STOP_TERM ||
           MI.isPseudo() || MI.isBundle() || MI.isInlineAsm() || MI.isCall() ||
           MI.getDesc().isTrap() || MI.getFlag(MachineInstr::FrameSetup) ||
-          MI.mayStore() || isMemFenceOpc(MI.getOpcode()) ||
+          isChkSPseudoOpc(MI.getOpcode()) ||
+          IA64::getCheckKind(MI.getDesc().TSFlags) != IA64::Check_None ||
+          MI.getOpcode() == IA64::MOV_FROM_IP ||
+          (MI.hasUnmodeledSideEffects() && !MI.isReturn() &&
+           !MI.getFlag(MachineInstr::FrameDestroy) &&
+           !isMovRetToBROpc(MI.getOpcode())) ||
+          isMemFenceOpc(MI.getOpcode()) ||
           isSerializationOpc(MI.getOpcode()) ||
           (MI.mayLoadOrStore() &&
            (MI.hasOrderedMemoryRef() ||
@@ -11486,11 +12087,16 @@ bool IA64VLIWBundlerScheduler::tailDuplicateTinyEpilogues() {
         EpiValid = false;
         break;
       }
-      if (MI.mayLoad()) {
-        ++EpiLoads;
-        if (EpiLoads > 1) {
-          EpiValid = false;
-          break;
+      if (MI.mayLoadOrStore()) {
+        if (!IsSinglePredEpi) {
+          if (MI.mayLoad() && ++EpiLoads > 1) {
+            EpiValid = false;
+            break;
+          }
+          if (MI.mayStore() && ++EpiStores > 1) {
+            EpiValid = false;
+            break;
+          }
         }
         for (const MachineMemOperand *MMO : MI.memoperands()) {
           if (MMO->isVolatile() || MMO->isAtomic() || !MMO->isUnordered()) {
@@ -11521,7 +12127,8 @@ bool IA64VLIWBundlerScheduler::tailDuplicateTinyEpilogues() {
         break;
       }
       EpiInsts.push_back(&MI);
-      if (EpiInsts.size() > TinyEpilogueMaxOps) {
+      EpiSlotCost += getPostRAHoistSlotCost(MI);
+      if (EpiInsts.size() > MaxEpiAllowedOps) {
         EpiValid = false;
         break;
       }
@@ -11530,16 +12137,35 @@ bool IA64VLIWBundlerScheduler::tailDuplicateTinyEpilogues() {
       continue;
 
     const unsigned EpiOps = static_cast<unsigned>(EpiInsts.size());
+    bool EpiDefinesR12 = false;
     unsigned EpiI0Only = 0;
     for (const MachineInstr *EMI : EpiInsts) {
       if (IA64::getSlotClass(EMI->getDesc().TSFlags) == IA64::SlotI0Only)
         ++EpiI0Only;
+      if (EMI->getFlag(MachineInstr::FrameDestroy) &&
+          EMI->definesRegister(IA64::R12, &TRI))
+        EpiDefinesR12 = true;
     }
-    SmallVector<MachineBasicBlock *, 8> Preds(EpiBB.pred_begin(),
-                                              EpiBB.pred_end());
 
-    for (MachineBasicBlock *PredBB : Preds) {
-      if (!PredBB || PredBB == &EpiBB || PredBB->succ_size() != 1 ||
+    struct EpiPredCand {
+      MachineBasicBlock *PredBB = nullptr;
+      MachineInstr *UncondBr = nullptr;
+      unsigned TailOps = 0;
+      unsigned TailSlotTotal = 0;
+      unsigned TailCycles = 1;
+      bool HasI0Collision = false;
+      bool FitsI0InTailCycles = false;
+      bool LastCycleHasMemBlockingR12 = false;
+    };
+    SmallVector<EpiPredCand, 8> EligiblePreds;
+    SmallPtrSet<MachineBasicBlock *, 8> SeenPreds;
+    unsigned UniquePredCount = 0;
+
+    for (MachineBasicBlock *PredBB : EpiBB.predecessors()) {
+      if (!PredBB || !SeenPreds.insert(PredBB).second)
+        continue;
+      ++UniquePredCount;
+      if (PredBB == &EpiBB || PredBB->succ_size() != 1 ||
           *PredBB->succ_begin() != &EpiBB || PredBB->hasEHPadSuccessor() ||
           PredBB->getSectionID() != EpiBB.getSectionID() ||
           !sameWinEHScope(*PredBB, EpiBB))
@@ -11569,10 +12195,29 @@ bool IA64VLIWBundlerScheduler::tailDuplicateTinyEpilogues() {
         continue;
       }
 
+      // Ensure no other instruction in PredBB references EpiBB directly.
+      bool HasOtherRef = false;
+      for (const MachineInstr &PMI : *PredBB) {
+        if (&PMI == UncondBr)
+          continue;
+        for (const MachineOperand &MO : PMI.operands()) {
+          if (MO.isMBB() && MO.getMBB() == &EpiBB) {
+            HasOtherRef = true;
+            break;
+          }
+        }
+        if (HasOtherRef)
+          break;
+      }
+      if (HasOtherRef)
+        continue;
+
       // Inspect PredBB's final scheduling region (after last call/barrier).
       unsigned TailOps = 0;
+      unsigned TailSlotTotal = 0;
       unsigned TailI0Only = 0;
       SmallVector<const MachineInstr *, 16> TailInsts;
+      bool TailTruncated = false;
       bool TailUnsafe = false;
       for (auto Back = InsertBefore; Back != PredBB->begin();) {
         --Back;
@@ -11596,80 +12241,139 @@ bool IA64VLIWBundlerScheduler::tailDuplicateTinyEpilogues() {
         }
         if (IA64::getSlotClass(MI.getDesc().TSFlags) == IA64::SlotI0Only)
           ++TailI0Only;
+        unsigned Cost = getPostRAHoistSlotCost(MI);
+        TailSlotTotal += Cost;
         // Always complete the full region safety scan (do not break early at
-        // TailOps > MaxCycleOps because ZeroGrowthJumpElim ignores TailOps).
-        TailOps = std::min(TailOps + getPostRAHoistSlotCost(MI),
-                           MaxCycleOps + 1U);
+        // TailOps > MaxCycleOps because UncondBr elimination ignores TailOps).
+        TailOps = std::min(TailOps + Cost, MaxCycleOps + 1U);
         if (TailInsts.size() < 16)
           TailInsts.push_back(&MI);
+        else
+          TailTruncated = true;
       }
       if (TailUnsafe)
         continue;
 
-      // Estimate whether PredBB's tail has >= 2 cycles when checking I0-only
-      // collisions against EpiBB (e.g. a pre-hoisted `mov.ret b0` in PredBB vs
-      // `mov.i ar.pfs` in EpiBB). Duplicating a shared EpiBB into a 1-cycle
-      // PredBB that already uses I0 would still require 2 cycles while adding
-      // extra bundles and NOPs.
-      bool HasI0Collision = false;
-      if (TailI0Only > 0 && EpiI0Only > 0 && EpiBB.pred_size() >= 2) {
-        unsigned TailCycles = std::max(1U, TailI0Only);
-        if (TailOps > MaxCycleOps)
-          TailCycles = std::max(TailCycles, 2U);
-        if (TailCycles < TailI0Only + EpiI0Only) {
-          std::reverse(TailInsts.begin(), TailInsts.end());
-          DenseMap<MCRegUnit, unsigned> Avail;
-          unsigned Crit = 0;
-          for (const MachineInstr *TMI : TailInsts) {
-            unsigned Est = 0;
-            for (const MachineOperand &MO : TMI->operands()) {
-              if (MO.isReg() && MO.readsReg() && MO.getReg().isPhysical()) {
-                MCRegister R = MO.getReg().asMCReg();
-                if (!isConstantHardwiredReg(R))
-                  for (MCRegUnit U : TRI.regunits(R))
-                    Est = std::max(Est, Avail.lookup(U));
-              }
-            }
-            Crit = std::max(Crit, Est);
-            unsigned Lat = estimatePostRAHoistLatency(*TMI, SchedModel);
-            for (const MachineOperand &MO : TMI->operands()) {
-              if (MO.isReg() && MO.isDef() && MO.getReg().isPhysical()) {
-                MCRegister R = MO.getReg().asMCReg();
-                if (!isConstantHardwiredReg(R))
-                  for (MCRegUnit U : TRI.regunits(R))
-                    Avail[U] = std::max(Avail.lookup(U), Est + Lat);
-              }
+      // Estimate PredBB's tail cycles and check I0-only / R12-memory overlap.
+      unsigned TailCycles = std::max(
+          {1U, TailI0Only, (TailSlotTotal + MaxCycleOps - 1U) / MaxCycleOps});
+      bool LastCycleHasMemBlockingR12 = false;
+      if (!TailInsts.empty() && !TailTruncated) {
+        std::reverse(TailInsts.begin(), TailInsts.end());
+        DenseMap<MCRegUnit, unsigned> Avail;
+        unsigned Crit = 0;
+        unsigned MaxMemEst = 0;
+        bool AnyMem = false;
+        for (const MachineInstr *TMI : TailInsts) {
+          unsigned Est = 0;
+          for (const MachineOperand &MO : TMI->operands()) {
+            if (MO.isReg() && MO.readsReg() && MO.getReg().isPhysical()) {
+              MCRegister R = MO.getReg().asMCReg();
+              if (!isConstantHardwiredReg(R))
+                for (MCRegUnit U : TRI.regunits(R))
+                  Est = std::max(Est, Avail.lookup(U));
             }
           }
-          TailCycles = std::max(TailCycles, Crit + 1U);
+          Crit = std::max(Crit, Est);
+          if (TMI->mayLoadOrStore()) {
+            AnyMem = true;
+            MaxMemEst = std::max(MaxMemEst, Est);
+          }
+          unsigned Lat = estimatePostRAHoistLatency(*TMI, SchedModel);
+          for (const MachineOperand &MO : TMI->operands()) {
+            if (MO.isReg() && MO.isDef() && MO.getReg().isPhysical()) {
+              MCRegister R = MO.getReg().asMCReg();
+              if (!isConstantHardwiredReg(R))
+                for (MCRegUnit U : TRI.regunits(R))
+                  Avail[U] = std::max(Avail.lookup(U), Est + Lat);
+            }
+          }
         }
-        HasI0Collision = (TailI0Only + EpiI0Only > TailCycles);
+        TailCycles = std::max(TailCycles, Crit + 1U);
+        if (EpiDefinesR12 && AnyMem && MaxMemEst + 1U >= TailCycles)
+          LastCycleHasMemBlockingR12 = true;
+      } else if (TailTruncated && EpiDefinesR12) {
+        LastCycleHasMemBlockingR12 = true;
       }
 
-      // Profitability gate:
-      //  1. Zero-growth jump elimination when EpiBB fits in 1 bundle (<= 3 ops)
-      //     and PredBB ends in an unconditional jump to EpiBB, OR
-      //  2. Tail + EpiBB packs into a single <= 6-op cycle (eliminating 1-op
-      //     post-call `mov r1 = rSave` bubbles or 1-op `br.cond EpiBB` jumps).
+      const bool HasI0Collision =
+          (TailI0Only > 0 && EpiI0Only > 0 && EpiBB.pred_size() >= 2 &&
+           TailI0Only + EpiI0Only > TailCycles);
+      const bool FitsI0InTailCycles = (TailI0Only + EpiI0Only <= TailCycles);
+
+      EligiblePreds.push_back({PredBB, UncondBr, TailOps, TailSlotTotal,
+                               TailCycles, HasI0Collision, FitsI0InTailCycles,
+                               LastCycleHasMemBlockingR12});
+    }
+
+    const bool AllPredsEligible =
+        (EligiblePreds.size() == UniquePredCount) &&
+        !EpiBB.hasAddressTaken() && !EpiBB.isInlineAsmBrIndirectTarget();
+    bool AllDualPredsKillable = AllPredsEligible && UniquePredCount == 2 &&
+                                EpiOps <= EpilogueUncondDupMaxOps;
+    if (AllDualPredsKillable) {
+      for (const EpiPredCand &Cand : EligiblePreds) {
+        const bool ZeroGrowth =
+            !Cand.HasI0Collision &&
+            (Cand.UncondBr != nullptr && EpiSlotCost <= 3);
+        const bool SinglePack =
+            !Cand.HasI0Collision &&
+            (Cand.TailOps + EpiSlotCost <= MaxCycleOps) &&
+            (Cand.TailOps > 0 || Cand.UncondBr != nullptr);
+        const bool DualKill =
+            (Cand.UncondBr != nullptr) && Cand.FitsI0InTailCycles;
+        if (!ZeroGrowth && !SinglePack && !DualKill) {
+          AllDualPredsKillable = false;
+          break;
+        }
+      }
+    }
+
+    for (const EpiPredCand &Cand : EligiblePreds) {
+      // Profitability gate (strict zero-SG-regression discipline):
+      //  1. Zero-growth jump elimination when EpiBB fits in 1 bundle (<= 3
+      //     slots) and PredBB ends in an unconditional jump to EpiBB, OR
+      //  2. Tail + EpiBB packs into a single <= 6-slot cycle, OR
+      //  3. Single-predecessor / all-killable 2-pred epilogue merge (deletes
+      //     EpiBB entirely, strictly saving bundles and stop groups), OR
+      //  4. Multi-cycle zero-extra-SG absorption: PredBB already spans >= 2
+      //     cycles with free I0 and total slot room so `mov.ret b0`/`mov pr`
+      //     float into earlier cycles and the return cycle co-issues with
+      //     PredBB's final cycle with zero added stop groups.
       const bool ZeroGrowthJumpElim =
-          !HasI0Collision && (UncondBr != nullptr && EpiOps <= 3);
+          !Cand.HasI0Collision &&
+          (Cand.UncondBr != nullptr && EpiSlotCost <= 3);
       const bool SingleCyclePack =
-          !HasI0Collision && (TailOps + EpiOps <= MaxCycleOps) &&
-          (TailOps > 0 || UncondBr != nullptr);
-      if (!ZeroGrowthJumpElim && !SingleCyclePack)
+          !Cand.HasI0Collision &&
+          (Cand.TailOps + EpiSlotCost <= MaxCycleOps) &&
+          (Cand.TailOps > 0 || Cand.UncondBr != nullptr);
+      const bool KillSmallEpi =
+          (AllPredsEligible && UniquePredCount == 1 &&
+           (Cand.UncondBr != nullptr || Cand.TailOps > 0)) ||
+          AllDualPredsKillable;
+      const bool MultiCycleZeroExtraSG =
+          Cand.FitsI0InTailCycles && (Cand.UncondBr != nullptr) &&
+          (EpiOps <= EpilogueUncondDupMaxOps) && (Cand.TailCycles >= 2) &&
+          (Cand.TailSlotTotal + EpiSlotCost <= MaxCycleOps * Cand.TailCycles) &&
+          !Cand.LastCycleHasMemBlockingR12 &&
+          (AllPredsEligible || UniquePredCount <= EpilogueUncondDupMaxPreds);
+      if (!ZeroGrowthJumpElim && !SingleCyclePack && !KillSmallEpi &&
+          !MultiCycleZeroExtraSG)
         continue;
 
-      // Commit tail-duplication of EpiBB into PredBB.
-      if (UncondBr)
-        UncondBr->eraseFromParent();
+      MachineBasicBlock *PredBB = Cand.PredBB;
+      MachineBasicBlock::iterator InsertPos =
+          Cand.UncondBr ? Cand.UncondBr->getIterator() : PredBB->end();
       for (const MachineInstr *OrigMI : EpiInsts) {
         MachineInstr *Clone = MF.CloneMachineInstr(OrigMI);
         for (MachineOperand &MO : Clone->operands()) {
           if (MO.isReg() && MO.isUse())
             MO.setIsKill(false);
         }
-        PredBB->insert(PredBB->end(), Clone);
+        PredBB->insert(InsertPos, Clone);
       }
+      if (Cand.UncondBr)
+        Cand.UncondBr->eraseFromParent();
       PredBB->removeSuccessor(&EpiBB);
       fixupKillsPredicatedSafe(*PredBB, MRI, TRI);
       ++NumTinyEpilogueDups;
@@ -12084,7 +12788,8 @@ bool IA64VLIWBundlerScheduler::hoistAcrossBranchesGlobal(
           for (MCRegUnit U : TRI.regunits(R))
             ReadEstCyc = std::max(ReadEstCyc, Pred.RegAvailCycle.lookup(U));
         }
-        if (ReadEstCyc > Pred.EffectiveCritCycle) {
+        if (ReadEstCyc > Pred.EffectiveCritCycle ||
+            !Pred.hasSuffixSlotRoom(ReadEstCyc, SlotCost)) {
           recordSkipped(MI);
           continue;
         }
@@ -12115,7 +12820,8 @@ bool IA64VLIWBundlerScheduler::hoistAcrossBranchesGlobal(
         // On-demand block-local GR / FR / PR anti-dependency renaming to unlock
         // cross-branch hoisting at zero RSE sof cost.
         bool DidScratchRename = false;
-        if (DefConflict || EstCyc > Pred.EffectiveCritCycle) {
+        if (DefConflict || EstCyc > Pred.EffectiveCritCycle ||
+            !Pred.hasSuffixSlotRoom(EstCyc, SlotCost)) {
           if (AllDefRegs.size() == 1 && !HasDeadDef &&
               (isRenamableLocalGR(AllDefRegs[0]) ||
                (EnableCrossBranchPRRename &&
@@ -12143,7 +12849,8 @@ bool IA64VLIWBundlerScheduler::hoistAcrossBranchesGlobal(
             }
           }
         }
-        if (DefConflict || EstCyc > Pred.EffectiveCritCycle) {
+        if (DefConflict || EstCyc > Pred.EffectiveCritCycle ||
+            !Pred.hasSuffixSlotRoom(EstCyc, SlotCost)) {
           recordSkipped(MI);
           continue;
         }
@@ -12553,7 +13260,8 @@ bool IA64VLIWBundlerScheduler::hoistJoinBlocksAllPreds(
           for (MCRegUnit U : TRI.regunits(R))
             ReadEst = std::max(ReadEst, P.RegAvailCycle.lookup(U));
         }
-        if (ReadEst > P.EffectiveCritCycle) {
+        if (ReadEst > P.EffectiveCritCycle ||
+            !P.hasSuffixSlotRoom(ReadEst, SlotCost)) {
           AllPredsSafe = false;
           break;
         }
@@ -12569,7 +13277,8 @@ bool IA64VLIWBundlerScheduler::hoistJoinBlocksAllPreds(
               EstCyc = std::max(EstCyc, DIt->second + 1U);
           }
         }
-        if (EstCyc > P.EffectiveCritCycle)
+        if (EstCyc > P.EffectiveCritCycle ||
+            !P.hasSuffixSlotRoom(EstCyc, SlotCost))
           AnyPredDefConflict = true;
         PerPredEstCyc[PI] = EstCyc;
       }
@@ -12985,6 +13694,9 @@ bool IA64VLIWBundlerScheduler::run() {
       Changed = true;
 
     if (preHoistEpilogueRestores(HasAnyInlineAsm, HasBodyWholePROp))
+      Changed = true;
+
+    if (tailDuplicateTinyJumpTargets())
       Changed = true;
 
     if (tailDuplicateTinyEpilogues()) {
