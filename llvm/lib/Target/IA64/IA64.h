@@ -109,6 +109,17 @@ public:
   }
 };
 
+class IA64PostIncFoldPass
+    : public OptionalPassInfoMixin<IA64PostIncFoldPass> {
+public:
+  PreservedAnalyses run(MachineFunction &MF,
+                        MachineFunctionAnalysisManager &MFAM);
+
+  MachineFunctionProperties getRequiredProperties() const {
+    return MachineFunctionProperties().setIsSSA();
+  }
+};
+
 class IA64PrepareIfCvtPass
     : public OptionalPassInfoMixin<IA64PrepareIfCvtPass> {
 public:
@@ -161,6 +172,7 @@ FunctionPass *
 createIA64ISelDag(IA64TargetMachine &TM,
                   CodeGenOptLevel OptLevel = CodeGenOptLevel::Default);
 FunctionPass *createIA64OptExtPass();
+FunctionPass *createIA64PostIncFoldPass();
 FunctionPass *createIA64PrepareIfCvtPass();
 FunctionPass *createIA64RSEFrameFinalizerPass();
 FunctionPass *createIA64ExpandPseudoPass();
@@ -169,6 +181,7 @@ FunctionPass *createIA64VLIWBundlerSchedulerPass();
 void initializeIA64AsmPrinterPass(PassRegistry &);
 void initializeIA64DAGToDAGISelLegacyPass(PassRegistry &);
 void initializeIA64OptExtLegacyPass(PassRegistry &);
+void initializeIA64PostIncFoldLegacyPass(PassRegistry &);
 void initializeIA64PrepareIfCvtLegacyPass(PassRegistry &);
 void initializeIA64RSEFrameFinalizerLegacyPass(PassRegistry &);
 void initializeIA64ExpandPseudoLegacyPass(PassRegistry &);

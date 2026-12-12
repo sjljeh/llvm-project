@@ -26,6 +26,7 @@ add_llvm_target(IA64CodeGen
   IA64MCInstLower.cpp
   IA64OptExt.cpp
   IA64PipelinerExpander.cpp
+  IA64PostIncFold.cpp
   IA64PrepareIfCvt.cpp
   IA64RecoveryEmitter.cpp
   IA64RegisterInfo.cpp

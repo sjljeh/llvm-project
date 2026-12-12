@@ -283,37 +283,55 @@ static BitProps computeRegBitProps(Register Reg, const MachineRegisterInfo &MRI,
       return {32, 32};
     return {0, 0};
   case IA64::LD1:
+  case IA64::LD1_NT1:
+  case IA64::LD1_NTA:
   case IA64::LD1_ACQ:
   case IA64::LD1_BIAS:
   case IA64::LD1_S:
   case IA64::LD1_A:
   case IA64::LD1_SA:
   case IA64::LD1_IMM:
+  case IA64::LD1_NT1_IMM:
+  case IA64::LD1_NTA_IMM:
   case IA64::LD1_REG:
+  case IA64::LD1_NT1_REG:
+  case IA64::LD1_NTA_REG:
   case IA64::LD1_C_CLR:
   case IA64::LD1_C_NC:
   case IA64::ZXT1:
     return {56, 56};
   case IA64::LD2:
+  case IA64::LD2_NT1:
+  case IA64::LD2_NTA:
   case IA64::LD2_ACQ:
   case IA64::LD2_BIAS:
   case IA64::LD2_S:
   case IA64::LD2_A:
   case IA64::LD2_SA:
   case IA64::LD2_IMM:
+  case IA64::LD2_NT1_IMM:
+  case IA64::LD2_NTA_IMM:
   case IA64::LD2_REG:
+  case IA64::LD2_NT1_REG:
+  case IA64::LD2_NTA_REG:
   case IA64::LD2_C_CLR:
   case IA64::LD2_C_NC:
   case IA64::ZXT2:
     return {48, 48};
   case IA64::LD4:
+  case IA64::LD4_NT1:
+  case IA64::LD4_NTA:
   case IA64::LD4_ACQ:
   case IA64::LD4_BIAS:
   case IA64::LD4_S:
   case IA64::LD4_A:
   case IA64::LD4_SA:
   case IA64::LD4_IMM:
+  case IA64::LD4_NT1_IMM:
+  case IA64::LD4_NTA_IMM:
   case IA64::LD4_REG:
+  case IA64::LD4_NT1_REG:
+  case IA64::LD4_NTA_REG:
   case IA64::LD4_C_CLR:
   case IA64::LD4_C_NC:
   case IA64::ZXT4:
@@ -668,19 +686,25 @@ static uint8_t getOperandDemandedBits(
   unsigned Opc = UseMI.getOpcode();
   switch (Opc) {
   case IA64::ST1:
+  case IA64::ST1_NTA:
   case IA64::ST1_REL:
     return (OpIdx == 1) ? 8 : 64;
   case IA64::ST1_IMM:
+  case IA64::ST1_NTA_IMM:
     return (OpIdx == 2) ? 8 : 64;
   case IA64::ST2:
+  case IA64::ST2_NTA:
   case IA64::ST2_REL:
     return (OpIdx == 1) ? 16 : 64;
   case IA64::ST2_IMM:
+  case IA64::ST2_NTA_IMM:
     return (OpIdx == 2) ? 16 : 64;
   case IA64::ST4:
+  case IA64::ST4_NTA:
   case IA64::ST4_REL:
     return (OpIdx == 1) ? 32 : 64;
   case IA64::ST4_IMM:
+  case IA64::ST4_NTA_IMM:
     return (OpIdx == 2) ? 32 : 64;
   case IA64::SXT1:
   case IA64::ZXT1:

@@ -72,6 +72,7 @@ void IA64CodeGenPassBuilder::addPreRegAlloc(PassManagerWrapper &PMW) {
   if (getOptLevel() != CodeGenOptLevel::None) {
     addMachineFunctionPass(IA64OptExtPass(), PMW);
     addMachineFunctionPass(MachineRegionSchedulerPass(), PMW);
+    addMachineFunctionPass(IA64PostIncFoldPass(), PMW);
   }
 }
 
