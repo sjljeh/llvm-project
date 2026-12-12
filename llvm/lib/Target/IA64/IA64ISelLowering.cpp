@@ -444,12 +444,14 @@ IA64TargetLowering::IA64TargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::SMUL_LOHI, MVT::i64, Expand);
   setOperationAction(ISD::UMUL_LOHI, MVT::i64, Expand);
 
-  setOperationAction(ISD::SDIV, MVT::i64, Legal);
-  setOperationAction(ISD::UDIV, MVT::i64, Legal);
-  setOperationAction(ISD::SREM, MVT::i64, Legal);
-  setOperationAction(ISD::UREM, MVT::i64, Legal);
-  setOperationAction(ISD::SDIVREM, MVT::i64, Expand);
-  setOperationAction(ISD::UDIVREM, MVT::i64, Expand);
+  setOperationAction(ISD::SDIV, MVT::i64, Custom);
+  setOperationAction(ISD::UDIV, MVT::i64, Custom);
+  setOperationAction(ISD::SREM, MVT::i64, Custom);
+  setOperationAction(ISD::UREM, MVT::i64, Custom);
+  setOperationAction(ISD::SDIVREM, MVT::i64, Custom);
+  setOperationAction(ISD::UDIVREM, MVT::i64, Custom);
+  setTargetDAGCombine({ISD::SDIV, ISD::UDIV, ISD::SREM, ISD::UREM,
+                       ISD::SDIVREM, ISD::UDIVREM});
 
   setOperationAction(ISD::CTPOP, MVT::i64, Legal);
   setOperationAction(ISD::BSWAP, MVT::i64, Legal);
@@ -685,6 +687,18 @@ const char *IA64TargetLowering::getTargetNodeName(unsigned Opcode) const {
     return "IA64ISD::MULH64";
   case IA64ISD::MULHU64:
     return "IA64ISD::MULHU64";
+  case IA64ISD::SDIV32:
+    return "IA64ISD::SDIV32";
+  case IA64ISD::UDIV32:
+    return "IA64ISD::UDIV32";
+  case IA64ISD::SREM32:
+    return "IA64ISD::SREM32";
+  case IA64ISD::UREM32:
+    return "IA64ISD::UREM32";
+  case IA64ISD::SDIVREM32:
+    return "IA64ISD::SDIVREM32";
+  case IA64ISD::UDIVREM32:
+    return "IA64ISD::UDIVREM32";
   case IA64ISD::SDIV64:
     return "IA64ISD::SDIV64";
   case IA64ISD::UDIV64:
@@ -693,6 +707,10 @@ const char *IA64TargetLowering::getTargetNodeName(unsigned Opcode) const {
     return "IA64ISD::SREM64";
   case IA64ISD::UREM64:
     return "IA64ISD::UREM64";
+  case IA64ISD::SDIVREM64:
+    return "IA64ISD::SDIVREM64";
+  case IA64ISD::UDIVREM64:
+    return "IA64ISD::UDIVREM64";
   case IA64ISD::FDIV_S:
     return "IA64ISD::FDIV_S";
   case IA64ISD::FDIV_D:
@@ -2324,6 +2342,75 @@ SDValue IA64TargetLowering::LowerOperation(SDValue Op,
       return Res;
     return Op;
   }
+  case ISD::SDIV:
+  case ISD::UDIV:
+  case ISD::SREM:
+  case ISD::UREM:
+  case ISD::SDIVREM:
+  case ISD::UDIVREM: {
+    SDValue LHS = Op.getOperand(0);
+    SDValue RHS = Op.getOperand(1);
+    unsigned Opc = Op.getOpcode();
+    bool IsSigned =
+        (Opc == ISD::SDIV || Opc == ISD::SREM || Opc == ISD::SDIVREM);
+    APInt High32 = APInt::getHighBitsSet(64, 32);
+    bool Is32 = false;
+    if (IsSigned) {
+      // Exact 32-bit integer division handles all signed/unsigned 32-bit
+      // operands in [-(2^31), 2^32 - 1] (including INT32_MIN / -1 = +2^31).
+      bool LHS32 = DAG.ComputeNumSignBits(LHS) >= 33 ||
+                   DAG.MaskedValueIsZero(LHS, High32);
+      bool RHS32 = DAG.ComputeNumSignBits(RHS) >= 33 ||
+                   DAG.MaskedValueIsZero(RHS, High32);
+      Is32 = LHS32 && RHS32;
+    } else {
+      Is32 = DAG.MaskedValueIsZero(LHS, High32) &&
+             DAG.MaskedValueIsZero(RHS, High32);
+    }
+
+    if (Opc == ISD::SDIVREM || Opc == ISD::UDIVREM) {
+      bool NeedQ = Op.getNode()->hasAnyUseOfValue(0);
+      bool NeedR = Op.getNode()->hasAnyUseOfValue(1);
+      if (NeedQ && !NeedR) {
+        unsigned DivOpc = IsSigned
+                              ? (Is32 ? IA64ISD::SDIV32 : IA64ISD::SDIV64)
+                              : (Is32 ? IA64ISD::UDIV32 : IA64ISD::UDIV64);
+        SDValue Q = DAG.getNode(DivOpc, DL, MVT::i64, LHS, RHS);
+        return DAG.getMergeValues({Q, DAG.getUNDEF(MVT::i64)}, DL);
+      }
+      if (!NeedQ && NeedR) {
+        unsigned RemOpc = IsSigned
+                              ? (Is32 ? IA64ISD::SREM32 : IA64ISD::SREM64)
+                              : (Is32 ? IA64ISD::UREM32 : IA64ISD::UREM64);
+        SDValue R = DAG.getNode(RemOpc, DL, MVT::i64, LHS, RHS);
+        return DAG.getMergeValues({DAG.getUNDEF(MVT::i64), R}, DL);
+      }
+      unsigned DROpc = IsSigned
+                           ? (Is32 ? IA64ISD::SDIVREM32 : IA64ISD::SDIVREM64)
+                           : (Is32 ? IA64ISD::UDIVREM32 : IA64ISD::UDIVREM64);
+      return DAG.getNode(DROpc, DL, DAG.getVTList(MVT::i64, MVT::i64), LHS,
+                         RHS);
+    }
+
+    unsigned TargetOpc = 0;
+    switch (Opc) {
+    case ISD::SDIV:
+      TargetOpc = Is32 ? IA64ISD::SDIV32 : IA64ISD::SDIV64;
+      break;
+    case ISD::UDIV:
+      TargetOpc = Is32 ? IA64ISD::UDIV32 : IA64ISD::UDIV64;
+      break;
+    case ISD::SREM:
+      TargetOpc = Is32 ? IA64ISD::SREM32 : IA64ISD::SREM64;
+      break;
+    case ISD::UREM:
+      TargetOpc = Is32 ? IA64ISD::UREM32 : IA64ISD::UREM64;
+      break;
+    default:
+      llvm_unreachable("Unexpected integer div/rem opcode");
+    }
+    return DAG.getNode(TargetOpc, DL, MVT::i64, LHS, RHS);
+  }
   case ISD::ROTL:
   case ISD::ROTR: {
     auto *CN = dyn_cast<ConstantSDNode>(Op.getOperand(1));
@@ -2511,6 +2598,54 @@ SDValue IA64TargetLowering::LowerOperation(SDValue Op,
 
 SDValue IA64TargetLowering::PerformDAGCombine(SDNode *N,
                                               DAGCombinerInfo &DCI) const {
+  unsigned Opc = N->getOpcode();
+  // If a previously fused SDIVREM/UDIVREM later discovers a constant divisor
+  // before LegalizeOps, unpack it back to SDIV/UDIV + SUB(LHS, MUL(Q, C)) so
+  // DAGCombiner's constant-divisor magic-multiply/shift strength reduction
+  // still fires instead of falling into inline FP Newton-Raphson.
+  if ((Opc == ISD::SDIVREM || Opc == ISD::UDIVREM) &&
+      N->getValueType(0) == MVT::i64 && DCI.isBeforeLegalizeOps() &&
+      isa<ConstantSDNode>(N->getOperand(1))) {
+    SelectionDAG &DAG = DCI.DAG;
+    SDLoc DL(N);
+    SDValue LHS = N->getOperand(0);
+    SDValue RHS = N->getOperand(1);
+    unsigned DivOpc = (Opc == ISD::SDIVREM) ? ISD::SDIV : ISD::UDIV;
+    SDValue Q = DAG.getNode(DivOpc, DL, MVT::i64, LHS, RHS);
+    SDValue Mul = DAG.getNode(ISD::MUL, DL, MVT::i64, Q, RHS);
+    SDValue R = DAG.getNode(ISD::SUB, DL, MVT::i64, LHS, Mul);
+    DCI.AddToWorklist(Q.getNode());
+    DCI.AddToWorklist(Mul.getNode());
+    DCI.AddToWorklist(R.getNode());
+    return DCI.CombineTo(N, Q, R);
+  }
+  if ((Opc == ISD::SDIV || Opc == ISD::UDIV || Opc == ISD::SREM ||
+       Opc == ISD::UREM) &&
+      N->getValueType(0) == MVT::i64 && !N->use_empty() &&
+      DCI.isBeforeLegalizeOps() && !isa<ConstantSDNode>(N->getOperand(1))) {
+    SelectionDAG &DAG = DCI.DAG;
+    SDValue LHS = N->getOperand(0);
+    SDValue RHS = N->getOperand(1);
+    bool IsSigned = (Opc == ISD::SDIV || Opc == ISD::SREM);
+    bool IsDiv = (Opc == ISD::SDIV || Opc == ISD::UDIV);
+    unsigned OtherOpc = IsDiv ? (IsSigned ? ISD::SREM : ISD::UREM)
+                              : (IsSigned ? ISD::SDIV : ISD::UDIV);
+    unsigned DivRemOpc = IsSigned ? ISD::SDIVREM : ISD::UDIVREM;
+    if (SDNode *Other =
+            DAG.getNodeIfExists(OtherOpc, N->getVTList(), {LHS, RHS})) {
+      if (!Other->use_empty()) {
+        SDLoc DL(N);
+        SDValue DivRem = DAG.getNode(
+            DivRemOpc, DL, DAG.getVTList(MVT::i64, MVT::i64), LHS, RHS);
+        if (IsDiv) {
+          DCI.CombineTo(Other, DivRem.getValue(1));
+          return DivRem.getValue(0);
+        }
+        DCI.CombineTo(Other, DivRem.getValue(0));
+        return DivRem.getValue(1);
+      }
+    }
+  }
   return SDValue();
 }
 

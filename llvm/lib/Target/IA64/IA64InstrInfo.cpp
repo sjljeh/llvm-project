@@ -2171,15 +2171,26 @@ unsigned IA64InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
     case IA64::PSEUDO_MULH64:
     case IA64::PSEUDO_MULHU64:
       return 64;
-    case IA64::PSEUDO_SDIV64:
-    case IA64::PSEUDO_UDIV64:
-    case IA64::PSEUDO_SREM64:
-    case IA64::PSEUDO_UREM64:
+    case IA64::PSEUDO_SDIV32:
+    case IA64::PSEUDO_UDIV32:
+      return 256;
+    case IA64::PSEUDO_SREM32:
+    case IA64::PSEUDO_UREM32:
+    case IA64::PSEUDO_SDIVREM32:
+    case IA64::PSEUDO_UDIVREM32:
     case IA64::PSEUDO_FDIV_S:
     case IA64::PSEUDO_FDIV_D:
     case IA64::PSEUDO_FSQRT_S:
     case IA64::PSEUDO_FSQRT_D:
-      return 256;
+      return 288;
+    case IA64::PSEUDO_SDIV64:
+    case IA64::PSEUDO_UDIV64:
+      return 320;
+    case IA64::PSEUDO_SREM64:
+    case IA64::PSEUDO_UREM64:
+    case IA64::PSEUDO_SDIVREM64:
+    case IA64::PSEUDO_UDIVREM64:
+      return 368;
     default:
       return 32;
     }

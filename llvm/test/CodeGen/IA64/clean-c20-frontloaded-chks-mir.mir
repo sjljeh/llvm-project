@@ -67,8 +67,8 @@ body: |
     ; IT2-NEXT:      nop.m 0
     ; IT2-NEXT:      br.cond.sptk.many [[RES]] ;;
     ; IT2-NEXT:    }
-    early-clobber $r15 = PSEUDO_CHK_S_GR $r15, $r32, 1321, $p0
-    early-clobber $r14 = PSEUDO_CHK_S_GR $r14, $r15, 1321, $p0
+    early-clobber $r15 = PSEUDO_CHK_S_GR $r15, $r32, 1329, $p0
+    early-clobber $r14 = PSEUDO_CHK_S_GR $r14, $r15, 1329, $p0
     $b6 = MOV_TO_BR $r14, 0, $p0
     $b0 = BR_CALL_IND_SPTK_MANY killed $b6, $p0, csr_ia64_callpreserved, implicit-def $ar64, implicit $r1, implicit $r12
     BR_RET_SPTK_MANY $b0, $p0, implicit $ar64
@@ -94,9 +94,9 @@ body: |
     ; IT2:           br.cond.sptk.many [[RES3]] ;;
     ; IT2:         [[R3C]]:
     ; IT2:           br.cond.sptk.many [[RES3]] ;;
-    early-clobber $r14 = PSEUDO_CHK_S_GR $r14, $r32, 1321, $p0
-    early-clobber $r15 = PSEUDO_CHK_S_GR $r15, $r33, 1321, $p0
-    early-clobber $r16 = PSEUDO_CHK_S_GR $r16, $r34, 1321, $p0
+    early-clobber $r14 = PSEUDO_CHK_S_GR $r14, $r32, 1329, $p0
+    early-clobber $r15 = PSEUDO_CHK_S_GR $r15, $r33, 1329, $p0
+    early-clobber $r16 = PSEUDO_CHK_S_GR $r16, $r34, 1329, $p0
     $r35 = ADD $r14, $r15, $p0
     $b0 = BR_CALL_SPTK_MANY @ext_callee, $p0, csr_ia64_callpreserved, implicit-def $ar64, implicit $r1, implicit $r12, implicit $r35, implicit $r16
     BR_RET_SPTK_MANY $b0, $p0, implicit $ar64
@@ -118,8 +118,8 @@ body: |
     ; IT2:           br.cond.sptk.many [[RESF]] ;;
     ; IT2:         [[RI]]:
     ; IT2:           br.cond.sptk.many [[RESF]] ;;
-    $f8 = PSEUDO_CHK_S_FR $f8, $r32, 1466, $p0
-    early-clobber $r14 = PSEUDO_CHK_S_GR $r14, $r33, 1321, $p6
+    $f8 = PSEUDO_CHK_S_FR $f8, $r32, 1474, $p0
+    early-clobber $r14 = PSEUDO_CHK_S_GR $r14, $r33, 1329, $p6
     $b0 = BR_CALL_SPTK_MANY @ext_callee, $p0, csr_ia64_callpreserved, implicit-def $ar64, implicit $r1, implicit $r12, implicit $f8, implicit $r14
     BR_RET_SPTK_MANY $b0, $p0, implicit $ar64
 ...
@@ -138,7 +138,7 @@ body: |
     ; CHECK:       br.ret.sptk.many b0 ;;
     $p6, $p7 = CMP_EQ_UNC_IMM 0, $r33, $p0
     STOP
-    early-clobber $r14 = PSEUDO_CHK_S_GR $r14, $r32, 1321, $p0
+    early-clobber $r14 = PSEUDO_CHK_S_GR $r14, $r32, 1329, $p0
     $r8 = ADD $r34, $r14, $p6, implicit-def $r8
     $r8 = ADD $r35, $r14, $p7, implicit $r8
     BR_RET_SPTK_MANY $b0, $p0, implicit $r8, implicit $ar64
@@ -160,7 +160,7 @@ body: |
     ; POULSON:     }
     ; POULSON:     ld8 r17 = [r34]
     ; POULSON:     chk.s.i r14,
-    early-clobber $r14 = PSEUDO_CHK_S_GR $r14, $r32, 1321, $p0
+    early-clobber $r14 = PSEUDO_CHK_S_GR $r14, $r32, 1329, $p0
     $r15 = MOVL 123456789012345, $p0
     $r16 = LD8 $r33, $p0
     $r17 = LD8 $r34, $p0
@@ -184,7 +184,7 @@ body: |
     ; CHECK-NOT:   br.call
     ; CHECK:       br.cond.sptk.many $Lchk_res
     ST8 $r33, $r34, $p0
-    early-clobber $r14 = PSEUDO_CHK_S_GR $r14, $r32, 1321, $p0
+    early-clobber $r14 = PSEUDO_CHK_S_GR $r14, $r32, 1329, $p0
     $r35 = ADDS 0, $r14, $p0
     $b0 = BR_CALL_SPTK_MANY @ext_callee, $p0, csr_ia64_callpreserved, implicit-def $ar64, implicit $r1, implicit $r12, implicit $r35
     BR_RET_SPTK_MANY $b0, $p0, implicit $ar64
@@ -208,7 +208,7 @@ body: |
     ; CHECK:       adds r8 = 7, r14
     ; CHECK:       br.ret.sptk.many b0 ;;
     ST8 $r33, $r34, $p0
-    early-clobber $r14 = PSEUDO_CHK_S_GR $r14, $r32, 1321, $p0
+    early-clobber $r14 = PSEUDO_CHK_S_GR $r14, $r32, 1329, $p0
     $r8 = ADDS 7, $r14, $p0
     BR_RET_SPTK_MANY $b0, $p0, implicit $r8, implicit $ar64
 ...
