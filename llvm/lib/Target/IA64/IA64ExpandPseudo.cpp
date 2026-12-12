@@ -1114,10 +1114,14 @@ static bool runIA64ExpandPseudo(MachineFunction &MF) {
         break;
       }
 
-      case IA64::PSEUDO_RET: {
+      case IA64::PSEUDO_RET:
+      case IA64::PSEUDO_RET_PRED: {
+        Register QPReg = (MI.getOpcode() == IA64::PSEUDO_RET_PRED)
+                             ? MI.getOperand(0).getReg()
+                             : Register(IA64::P0);
         auto RetMI = BuildMI(MBB, MI, DL, TII.get(IA64::BR_RET_SPTK_MANY))
                          .addReg(IA64::B0)
-                         .addReg(IA64::P0)
+                         .addReg(QPReg)
                          .setMIFlags(MIFlags);
         for (unsigned OpIdx = MI.getDesc().getNumOperands(),
                       OpEnd = MI.getNumOperands();
@@ -1775,16 +1779,34 @@ static bool runIA64ExpandPseudo(MachineFunction &MF) {
 
           if (P1.getReg().isPhysical() && P2.getReg().isPhysical() &&
               P1.getReg() != IA64::P0 && P2.getReg() != IA64::P0) {
+            const bool IsParCmp =
+                IA64::getParallelCmpKind(MI.getDesc().TSFlags) !=
+                IA64::ParCmpNone;
+            auto dropImplicitPreservationUse = [&](Register OldP) {
+              if (!IsParCmp)
+                return;
+              for (int Idx = static_cast<int>(MI.getNumOperands()) - 1;
+                   Idx >= 2; --Idx) {
+                const MachineOperand &MO = MI.getOperand(Idx);
+                if (MO.isReg() && MO.isImplicit() && MO.isUse() &&
+                    MO.getReg() == OldP)
+                  MI.removeOperand(Idx);
+              }
+            };
             if (P1.isDead() || isPredUnusedAfter(P1.getReg().asMCReg())) {
+              Register OldP1 = P1.getReg();
               P1.setReg(IA64::P0);
               P1.setIsDead(true);
               P1.setIsRenamable(false);
+              dropImplicitPreservationUse(OldP1);
               Changed = true;
             } else if (P2.isDead() ||
                        isPredUnusedAfter(P2.getReg().asMCReg())) {
+              Register OldP2 = P2.getReg();
               P2.setReg(IA64::P0);
               P2.setIsDead(true);
               P2.setIsRenamable(false);
+              dropImplicitPreservationUse(OldP2);
               Changed = true;
             }
           }

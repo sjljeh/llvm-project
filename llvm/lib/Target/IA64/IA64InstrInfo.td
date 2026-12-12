@@ -2070,6 +2070,10 @@ let isReturn = 1, isTerminator = 1, isBarrier = 1, Uses = [AR64, R12],
     SchedRW = [WriteBr] in
 def PSEUDO_RET : IA64Pseudo<(outs), (ins), "", [(IA64retflag)]>;
 
+let isReturn = 1, isTerminator = 1, IsPredicated = 1, Uses = [AR64, R12],
+    SchedRW = [WriteBr] in
+def PSEUDO_RET_PRED : IA64Pseudo<(outs), (ins qp_op:$qp)>;
+
 // Windows IA-64 EH funclet return pseudos (lowered in IA64AsmPrinter so
 // WinException::computeCallSiteTable / getEHScopeMembership can inspect
 // isEHScopeReturn and TII::getCatchReturnOpcode).
@@ -2302,6 +2306,45 @@ let mayLoad = 1, hasSideEffects = 1, IsPredicated = 1, IsPredicableTS = 1,
     def PSEUDO_CHK_S_I
         : IA64Pseudo<(outs GR:$dst),
                      (ins GR:$val, GR:$base, i32imm:$orig_opc, qp_op:$qp)>;
+
+    // 1-hop speculative dependent-ALU chain checks: checks $val = AluOp(ld.s)
+    // and replays `ldX $dst = [$base] ;; AluOp $dst = ...` in .text$zy/.text.cold.
+    // `@earlyclobber $dst` structurally guarantees `$dst != $base` and
+    // (for binary reg-reg forms) `$dst != $other`.
+    let Unit = UnitA, CheckKind = 1 in
+    def PSEUDO_CHK_S_CHAIN_IMM_GR
+        : IA64Pseudo<(outs GR:$dst),
+                     (ins GR:$val, GR:$base, i32imm:$orig_opc, i32imm:$alu_opc,
+                          i64imm:$imm1, i64imm:$imm2, qp_op:$qp)>;
+    let Unit = UnitM, SlotClass = 1, CheckKind = 1 in
+    def PSEUDO_CHK_S_CHAIN_IMM_M
+        : IA64Pseudo<(outs GR:$dst),
+                     (ins GR:$val, GR:$base, i32imm:$orig_opc, i32imm:$alu_opc,
+                          i64imm:$imm1, i64imm:$imm2, qp_op:$qp)>;
+    let Unit = UnitI, SlotClass = 3, CheckKind = 2 in
+    def PSEUDO_CHK_S_CHAIN_IMM_I
+        : IA64Pseudo<(outs GR:$dst),
+                     (ins GR:$val, GR:$base, i32imm:$orig_opc, i32imm:$alu_opc,
+                          i64imm:$imm1, i64imm:$imm2, qp_op:$qp)>;
+
+    let Unit = UnitA, CheckKind = 1 in
+    def PSEUDO_CHK_S_CHAIN_REG_GR
+        : IA64Pseudo<(outs GR:$dst),
+                     (ins GR:$val, GR:$base, GR:$other, i32imm:$orig_opc,
+                          i32imm:$alu_opc, i32imm:$imm1, i32imm:$reg_pos,
+                          qp_op:$qp)>;
+    let Unit = UnitM, SlotClass = 1, CheckKind = 1 in
+    def PSEUDO_CHK_S_CHAIN_REG_M
+        : IA64Pseudo<(outs GR:$dst),
+                     (ins GR:$val, GR:$base, GR:$other, i32imm:$orig_opc,
+                          i32imm:$alu_opc, i32imm:$imm1, i32imm:$reg_pos,
+                          qp_op:$qp)>;
+    let Unit = UnitI, SlotClass = 3, CheckKind = 2 in
+    def PSEUDO_CHK_S_CHAIN_REG_I
+        : IA64Pseudo<(outs GR:$dst),
+                     (ins GR:$val, GR:$base, GR:$other, i32imm:$orig_opc,
+                          i32imm:$alu_opc, i32imm:$imm1, i32imm:$reg_pos,
+                          qp_op:$qp)>;
   }
   let Constraints = "$dst = $val", Unit = UnitM, SlotClass = 1, IsFP = 1,
       CheckKind = 1 in
