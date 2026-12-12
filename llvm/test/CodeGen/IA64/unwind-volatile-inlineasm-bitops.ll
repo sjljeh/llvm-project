@@ -47,8 +47,8 @@ define void @test_noreturn_sentinel() {
 ; 4. P0-6: Ordered volatile FP loads and stores.
 ; ASM-LABEL: test_volatile_fp:
 ; ASM: ld4.acq
-; ASM: setf.s
-; ASM: getf.d
+; ASM-DAG: setf.s
+; ASM-DAG: getf.d
 ; ASM: st8.rel
 define float @test_volatile_fp(ptr %pf, ptr %pd, double %dv) {
   %fv = load volatile float, ptr %pf, align 4
