@@ -59,6 +59,12 @@ static cl::opt<bool> IA64AvoidStraightLinePostIncLoad(
     cl::desc("Avoid folding post-increment loads when the incremented pointer "
              "only feeds loads in the same basic block"));
 
+static cl::opt<bool> IA64AvoidStraightLinePostIncStore(
+    "ia64-avoid-straight-line-postinc-store", cl::init(true), cl::Hidden,
+    cl::desc("Avoid folding single-stream post-increment stores on straight-line "
+             "multi-store bursts so IA64PostIncFold can emit dual-stream "
+             "post-increment"));
+
 //===----------------------------------------------------------------------===//
 // Intel SCRA Calling Convention Helpers (invoked by IA64GenCallingConv.inc)
 //===----------------------------------------------------------------------===//
@@ -825,17 +831,87 @@ bool IA64TargetLowering::getPostIndexedAddressParts(
   if (!LegalMem)
     return false;
 
-  auto isStraightLineLoadOnlyPtr = [&]() -> bool {
-    if (!IsLoad || !IA64AvoidStraightLinePostIncLoad)
+  auto isLoadAddressOnlyChain = [](const SDNode *Node, auto &Self,
+                                   unsigned Depth) -> bool {
+    if (Depth > 3)
       return false;
     bool HasAnyUser = false;
-    for (const SDNode *U : Op->users()) {
+    for (const SDNode *U : Node->users()) {
       HasAnyUser = true;
-      const auto *UseLD = dyn_cast<LoadSDNode>(U);
-      if (!UseLD || UseLD->getBasePtr().getNode() != Op)
+      if (const auto *UseLD = dyn_cast<LoadSDNode>(U)) {
+        if (UseLD->getBasePtr().getNode() == Node)
+          continue;
         return false;
+      }
+      if (U->getOpcode() == ISD::ADD &&
+          (isa<ConstantSDNode>(U->getOperand(0)) ||
+           isa<ConstantSDNode>(U->getOperand(1)))) {
+        if (Self(U, Self, Depth + 1))
+          continue;
+      }
+      if (U->getOpcode() == ISD::SUB && U->getOperand(0).getNode() == Node &&
+          isa<ConstantSDNode>(U->getOperand(1))) {
+        if (Self(U, Self, Depth + 1))
+          continue;
+      }
+      return false;
     }
     return HasAnyUser;
+  };
+
+  auto isStoreAddressOnlyChain = [](const SDNode *Node, auto &Self,
+                                    unsigned Depth) -> bool {
+    if (Depth > 3)
+      return false;
+    bool HasAnyUser = false;
+    for (const SDNode *U : Node->users()) {
+      HasAnyUser = true;
+      if (const auto *UseST = dyn_cast<StoreSDNode>(U)) {
+        if (UseST->getBasePtr().getNode() == Node)
+          continue;
+        return false;
+      }
+      if (U->getOpcode() == ISD::ADD &&
+          (isa<ConstantSDNode>(U->getOperand(0)) ||
+           isa<ConstantSDNode>(U->getOperand(1)))) {
+        if (Self(U, Self, Depth + 1))
+          continue;
+      }
+      if (U->getOpcode() == ISD::SUB && U->getOperand(0).getNode() == Node &&
+          isa<ConstantSDNode>(U->getOperand(1))) {
+        if (Self(U, Self, Depth + 1))
+          continue;
+      }
+      return false;
+    }
+    return HasAnyUser;
+  };
+
+  auto isStraightLineBurstOnlyPtr = [&]() -> bool {
+    if (IsLoad) {
+      if (!IA64AvoidStraightLinePostIncLoad)
+        return false;
+      return isLoadAddressOnlyChain(Op, isLoadAddressOnlyChain, 0);
+    }
+    if (!IA64AvoidStraightLinePostIncStore)
+      return false;
+    if (!isStoreAddressOnlyChain(Op, isStoreAddressOnlyChain, 0))
+      return false;
+    // Defer to IA64PostIncFold when the base pointer has >= 2 sibling
+    // constant-offset address computations (3+ store burst), preventing
+    // greedy 1-stream serialization of the head store.
+    unsigned SiblingConstAddrs = 0;
+    for (const SDNode *U : Ptr->users()) {
+      if ((U->getOpcode() == ISD::ADD &&
+           (isa<ConstantSDNode>(U->getOperand(0)) ||
+            isa<ConstantSDNode>(U->getOperand(1)))) ||
+          (U->getOpcode() == ISD::SUB && U->getOperand(0) == Ptr &&
+           isa<ConstantSDNode>(U->getOperand(1)))) {
+        if (++SiblingConstAddrs >= 2)
+          return true;
+      }
+    }
+    return false;
   };
 
   if (Op->getOpcode() == ISD::ADD) {
@@ -847,7 +923,7 @@ bool IA64TargetLowering::getPostIndexedAddressParts(
     else
       return false;
 
-    if (isStraightLineLoadOnlyPtr())
+    if (isStraightLineBurstOnlyPtr())
       return false;
 
     if (auto *CN = dyn_cast<ConstantSDNode>(Stride)) {
@@ -871,7 +947,7 @@ bool IA64TargetLowering::getPostIndexedAddressParts(
     int64_t NegImm = -CN->getSExtValue();
     if (!isInt<9>(NegImm) || NegImm == 0)
       return false;
-    if (isStraightLineLoadOnlyPtr())
+    if (isStraightLineBurstOnlyPtr())
       return false;
     Base = Ptr;
     Offset =

@@ -27,7 +27,7 @@ define void @gr_antidep_wide_chains(ptr noalias nocapture readonly %src,
 ; WIN-LABEL: .proc .gr_antidep_wide_chains
 ; ELF-LABEL: .proc gr_antidep_wide_chains
 ; CHECK-DAG: adds r{{1[89]|2[0-9]}} =
-; CHECK-DAG: ld8 r{{[0-9]+}} = [r{{1[89]|2[0-9]}}]
+; CHECK-DAG: ld8 r{{1[89]|2[0-9]}} = [r{{[0-9]+}}]
 ; CHECK:     br.ret.sptk.many b0
 entry:
   %p0 = getelementptr inbounds i64, ptr %src, i64 1
