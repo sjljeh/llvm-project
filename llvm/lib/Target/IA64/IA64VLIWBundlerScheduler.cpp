@@ -134,7 +134,9 @@ STATISTIC(NumTinyEpilogueDups,
 STATISTIC(NumTinyJumpTargetDups,
           "Number of tiny unconditional-jump target blocks tail-duplicated");
 STATISTIC(NumEmptyTrampolinesFolded,
-          "Number of empty unconditional-branch trampolines folded");
+          "Number of empty branch trampolines folded into multi-way bundles");
+STATISTIC(NumEarlyExitCountedLoopsFolded,
+          "Number of early-exit counted loops/branches folded and inverted");
 STATISTIC(NumLeafReturnsFolded,
           "Number of conditional/fallthrough leaf return branches folded");
 STATISTIC(NumEpilogueRestoresHoisted,
@@ -3331,7 +3333,13 @@ class IA64VLIWBundlerScheduler {
     SmallVector<std::pair<MachineInstr *, unsigned>, 2> OrigPredChkSOpcs;
   };
 
-  bool foldEmptyUncondTrampolines();
+  bool foldEmptyBranchTrampolines();
+
+  bool foldEarlyExitBranchAndCountedLoops(
+      const DenseMap<MachineBasicBlock *, CoIssuedCallRecord> &CoIssuedCalls,
+      const DenseMap<const MachineBasicBlock *, std::array<uint64_t, 2>>
+          *EntryGRNaT,
+      bool HasAnyControlSpecGR, bool HasAnyControlSpecFP);
 
   bool foldLeafReturns();
 
@@ -3761,15 +3769,18 @@ void IA64VLIWBundlerScheduler::scheduleCyclesOptimized(
     while (!CycleClosed && CurOps.size() < MaxCycleOps) {
       // Compute current lower bound on region finish cycle across ready ops so
       // we can co-issue short-stall ops whenever stalling CurOps adds zero
-      // cycles to the region's critical path.
+      // cycles to the region's critical path. Use EffectiveCurCycle so 0-cycle
+      // successors released after a stalled op (e.g. fcmp -> br1 -> br2) stay
+      // eligible to co-issue in the same stalled cycle.
+      const unsigned EffectiveCurCycle = CurCycle + CycleStall;
       unsigned RemainingCrit = MaxInFlightFinish;
       SmallVector<unsigned, 32> Cands;
       for (unsigned Idx : Ready) {
         const DAGNode &Node = DAG.Nodes[Idx];
-        unsigned ReadyAt = std::max(CurCycle, Node.LatencyReadyCycle);
+        unsigned ReadyAt = std::max(EffectiveCurCycle, Node.LatencyReadyCycle);
         if (ReadyAt + Node.Height > RemainingCrit)
           RemainingCrit = ReadyAt + Node.Height;
-        if (Node.MinCycle > CurCycle)
+        if (Node.MinCycle > EffectiveCurCycle)
           continue;
         if (!CurOps.empty() && (Node.StopBefore || Node.IsMemFence))
           continue;
@@ -3801,8 +3812,8 @@ void IA64VLIWBundlerScheduler::scheduleCyclesOptimized(
         if (CurOps.empty() && NA.MustBeFirst != NB.MustBeFirst)
           return NA.MustBeFirst;
         // 2. Zero-stall latency-ready ops strictly before stalled ops.
-        bool ReadyA = (NA.LatencyReadyCycle <= CurCycle);
-        bool ReadyB = (NB.LatencyReadyCycle <= CurCycle);
+        bool ReadyA = (NA.LatencyReadyCycle <= EffectiveCurCycle);
+        bool ReadyB = (NB.LatencyReadyCycle <= EffectiveCurCycle);
         if (ReadyA != ReadyB)
           return ReadyA;
         // 3. Complete SCRA prologue FrameSetup ops early (Cycles 0..2) so
@@ -3868,7 +3879,7 @@ void IA64VLIWBundlerScheduler::scheduleCyclesOptimized(
         // of room (<= 5 remaining ops) to co-issue chk.s + cmp + br.cond.
         if (Node.IsChkS && Node.FeedsBranch && CurOps.size() == 3 &&
             !CycleHasChkS && !hasPositiveLatSucc(Node) &&
-            RemainingCrit > CurCycle + 1 &&
+            RemainingCrit > EffectiveCurCycle + 1 &&
             (N - ScheduledCount) <= 5)
           continue;
 
@@ -3882,7 +3893,7 @@ void IA64VLIWBundlerScheduler::scheduleCyclesOptimized(
             !Node.MustCloseCycle && CurOps.size() == 3 &&
             CurPlan.NumBundles == 1 && !hasPositiveLatSucc(Node) &&
             (N - ScheduledCount) >= 2 && (N - ScheduledCount) <= 3) {
-          bool NextCycleGuaranteed = (RemainingCrit > CurCycle + 1);
+          bool NextCycleGuaranteed = (RemainingCrit > EffectiveCurCycle + 1);
           unsigned UnschedI0 = 0;
           unsigned CurStores = 0, CurLoads = 0;
           unsigned UnschedStores = 0, UnschedLoads = 0;
@@ -3952,7 +3963,6 @@ void IA64VLIWBundlerScheduler::scheduleCyclesOptimized(
                   ++UnschedLoads;
               }
             }
-            const unsigned EffectiveCurCycle = CurCycle + CycleStall;
             unsigned CritFuture =
                 (RemainingCrit > EffectiveCurCycle + 1)
                     ? (RemainingCrit - EffectiveCurCycle - 1)
@@ -3984,7 +3994,7 @@ void IA64VLIWBundlerScheduler::scheduleCyclesOptimized(
                                  : 0U;
         unsigned EffectivePktHeight =
             (NodeStall == 1) ? MaxPktInternalHeight : MaxPktHeight;
-        if (!CurOps.empty() && NodeStall > 0 &&
+        if (!CurOps.empty() && NodeStall > CycleStall &&
             Node.Height < EffectivePktHeight && (ScheduledCount + 1 < N)) {
           bool ZeroCritImpact =
               (NodeStall <= 2 &&
@@ -5860,6 +5870,19 @@ bool IA64VLIWBundlerScheduler::fillPredecessorNopSlots(
     MBBScheduleState &BState = ItB->second;
     if (PredState.Bundles.empty() || BState.Bundles.empty() ||
         PredState.HasTrailingBarrier || BState.HasLeadingBarrier)
+      continue;
+
+    // Never hoist into PredPB if an earlier bundle in Pred already contains a
+    // terminator (e.g. a multi-branch tail that split across 2 cycles): taking
+    // the earlier branch could jump directly to B and skip PredPB.
+    bool EarlierBundleHasTerminator = false;
+    for (size_t BI = 0, BE = PredState.Bundles.size() - 1; BI < BE; ++BI) {
+      if (PredState.Bundles[BI].HasTerminator) {
+        EarlierBundleHasTerminator = true;
+        break;
+      }
+    }
+    if (EarlierBundleHasTerminator)
       continue;
 
     // Never touch FrameSetup / FrameDestroy / MLX / mid-stop bundles on Pred.
@@ -8565,13 +8588,54 @@ void IA64VLIWBundlerScheduler::emitTrailingCallSentinels(bool &Changed) {
   }
 }
 
+static SmallSet<MCRegister, 32>
+collectGlobalSaveRegs(const IA64MachineFunctionInfo *IA64MFI) {
+  SmallSet<MCRegister, 32> GlobalSaveRegs;
+  if (IA64MFI) {
+    IA64ScopeRSEInfo Info = IA64MFI->getScopeRSEInfo(nullptr);
+    auto addIfValid = [&](MCRegister R) {
+      if (R.isValid())
+        GlobalSaveRegs.insert(R);
+    };
+    addIfValid(Info.SavePfsReg);
+    addIfValid(Info.SaveRpReg);
+    addIfValid(Info.SaveGpReg);
+    addIfValid(Info.SaveSpReg);
+    addIfValid(Info.SaveUnatReg);
+    addIfValid(Info.SavePriUnatReg);
+    addIfValid(Info.SavePrReg);
+    addIfValid(Info.SaveLcReg);
+    addIfValid(Info.ScratchBRReg);
+  }
+  return GlobalSaveRegs;
+}
+
+/// Return true if \p Reg is a remapped parent-scope outgoing call-argument
+/// stacked GR (`out0..out{NumOuts-1}` mapped to `r(32 + sol + k)`). When
+/// `sol + k >= 80` (`r112..r127`), MRI marks the register reserved for the
+/// register allocator, yet it behaves as a normal outgoing argument slot.
+static bool isRemappedOutArgGR(MCRegister Reg, const MachineBasicBlock &MBB,
+                               const IA64MachineFunctionInfo *IA64MFI,
+                               const SmallSet<MCRegister, 32> &GlobalSaveRegs) {
+  if (!IA64MFI || !IA64MFI->getUsesAlloc())
+    return false;
+  const MachineBasicBlock *ScopeEntry = IA64MFI->getScopeEntryForMBB(MBB);
+  if (ScopeEntry && ScopeEntry != &MBB.getParent()->front())
+    return false;
+  const unsigned FirstOut = IA64::R32 + IA64MFI->getSol();
+  const unsigned EndOut = FirstOut + IA64MFI->getNumOuts();
+  return Reg.id() >= FirstOut && Reg.id() < EndOut &&
+         !GlobalSaveRegs.contains(Reg);
+}
+
 /// Return true if \p MI is a predicated pure non-trapping GR ALU/move
 /// instruction eligible for dead-path de-predication, outputting its single
 /// destination GR and non-P0 qualifying predicate.
-static bool isSafeDepredicateALU(const MachineInstr &MI,
-                                 const MachineRegisterInfo &MRI,
-                                 MCRegister &OutDefReg,
-                                 MCRegister &OutQualPred) {
+static bool isSafeDepredicateALU(
+    const MachineInstr &MI, const MachineBasicBlock &MBB,
+    const MachineRegisterInfo &MRI, const IA64MachineFunctionInfo *IA64MFI,
+    const SmallSet<MCRegister, 32> &GlobalSaveRegs, MCRegister &OutDefReg,
+    MCRegister &OutQualPred) {
   const uint64_t TS = MI.getDesc().TSFlags;
   if (MI.mayLoadOrStore() || MI.hasUnmodeledSideEffects() || MI.isBranch() ||
       MI.isCall() || MI.isReturn() || MI.isTerminator() ||
@@ -8618,8 +8682,11 @@ static bool isSafeDepredicateALU(const MachineInstr &MI,
       return false;
     MCRegister Reg = MO.getReg().asMCReg();
     if (MO.isDef()) {
+      const bool IsReservedNonOut =
+          MRI.isReserved(Reg) &&
+          !isRemappedOutArgGR(Reg, MBB, IA64MFI, GlobalSaveRegs);
       if (MO.isDead() || MO.isImplicit() || isConstantHardwiredReg(Reg) ||
-          MRI.isReserved(Reg) || !IA64::GRRegClass.contains(Reg) ||
+          IsReservedNonOut || !IA64::GRRegClass.contains(Reg) ||
           Reg == IA64::R1 || Reg == IA64::R12 || Reg == IA64::R13)
         return false;
       if (FoundDef.isValid())
@@ -8645,15 +8712,209 @@ static bool isSafeDepredicateALU(const MachineInstr &MI,
   return true;
 }
 
-/// Return true if GR \p SrcR is locally proven to have NaT == 0 at \p CurIt
-/// inside \p MBB (used when \p MF contains control-speculative GR loads).
-static bool isGRLocallyProvenNonNaT(const MachineBasicBlock &MBB,
-                                    MachineBasicBlock::const_iterator CurIt,
-                                    MCRegister SrcR,
-                                    const TargetRegisterInfo &TRI) {
+using GRNaTMask = std::array<uint64_t, 2>;
+
+static bool testGRNaT(const GRNaTMask &M, MCRegister Reg) {
+  if (Reg < IA64::R0 || Reg > IA64::R127)
+    return false;
+  unsigned Idx = static_cast<unsigned>(Reg - IA64::R0);
+  return (M[Idx >> 6] & (1ULL << (Idx & 63))) != 0ULL;
+}
+
+static void setGRNaT(GRNaTMask &M, MCRegister Reg) {
+  if (Reg < IA64::R2 || Reg > IA64::R127 || Reg == IA64::R12 ||
+      Reg == IA64::R13)
+    return;
+  unsigned Idx = static_cast<unsigned>(Reg - IA64::R0);
+  M[Idx >> 6] |= (1ULL << (Idx & 63));
+}
+
+static void clearGRNaT(GRNaTMask &M, MCRegister Reg) {
+  if (Reg < IA64::R0 || Reg > IA64::R127)
+    return;
+  unsigned Idx = static_cast<unsigned>(Reg - IA64::R0);
+  M[Idx >> 6] &= ~(1ULL << (Idx & 63));
+}
+
+static GRNaTMask makeAllGRNaTMask() {
+  GRNaTMask M = {~0ULL, ~0ULL};
+  clearGRNaT(M, IA64::R0);
+  clearGRNaT(M, IA64::R1);
+  clearGRNaT(M, IA64::R12);
+  clearGRNaT(M, IA64::R13);
+  return M;
+}
+
+static bool isChainRegChkSOpc(unsigned Opc) {
+  return Opc == IA64::PSEUDO_CHK_S_CHAIN_REG_GR ||
+         Opc == IA64::PSEUDO_CHK_S_CHAIN_REG_M ||
+         Opc == IA64::PSEUDO_CHK_S_CHAIN_REG_I;
+}
+
+/// Advance flow-sensitive may-be-NaT GR bitmask across a single instruction.
+/// Called only when the function contains control-speculative loads, so any
+/// non-constant FR read (e.g. `getf.*` after `setf.*` on a NaT GR) is treated
+/// conservatively as potentially producing NaT.
+static void stepGRNaTState(GRNaTMask &CurNaT, const MachineInstr &MI) {
+  if (isTransparentMeta(MI))
+    return;
+  if (MI.isInlineAsm() || MI.isBundle()) {
+    CurNaT = makeAllGRNaTMask();
+    return;
+  }
+
+  const uint64_t TS = MI.getDesc().TSFlags;
+  const unsigned Opc = MI.getOpcode();
+  const bool IsUnpred = (extractInstQP(MI) == IA64::P0);
+
+  // Modulo-scheduled rotating branches rotate r32..r(32+sor-1); conservatively
+  // taint all stacked registers so NaT propagation across rotations is sound.
+  if (IA64::isModSchedBranch(TS)) {
+    for (unsigned R = IA64::R32; R <= IA64::R127; ++R)
+      setGRNaT(CurNaT, R);
+    return;
+  }
+
+  // An unpredicated control-speculation check ONLY tests Operand 0 ($dst/$val),
+  // never its recovery $base (Op 2) or $other (Op 3). For chained register
+  // checks, cold replay combines $val with $other, so only clear Op 0 when
+  // $other is itself proven non-NaT.
+  const IA64::CheckKind CK = IA64::getCheckKind(TS);
+  if (isChkSPseudoOpc(Opc) || CK == IA64::Check_ChkSM ||
+      CK == IA64::Check_ChkSI) {
+    if (IsUnpred && MI.getNumOperands() >= 1 && MI.getOperand(0).isReg() &&
+        MI.getOperand(0).getReg().isPhysical() &&
+        IA64::GRRegClass.contains(MI.getOperand(0).getReg())) {
+      bool OtherMayBeNaT = false;
+      if (isChainRegChkSOpc(Opc) && MI.getNumOperands() >= 4 &&
+          MI.getOperand(3).isReg() && MI.getOperand(3).getReg().isPhysical())
+        OtherMayBeNaT = testGRNaT(CurNaT, MI.getOperand(3).getReg().asMCReg());
+      if (!OtherMayBeNaT)
+        clearGRNaT(CurNaT, MI.getOperand(0).getReg().asMCReg());
+    }
+    return;
+  }
+
+  // Calls: taint every GR clobbered by RegMask (a predicated or void call may
+  // leave scratch registers with NaT), then clear only explicit/implicit
+  // non-dead return-value defs in r8..r11 on unpredicated calls (so probe calls
+  // like `__chkstk` that preserve r8..r11 never falsely clear a live NaT).
+  if (MI.isCall()) {
+    for (const MachineOperand &MO : MI.operands()) {
+      if (!MO.isRegMask())
+        continue;
+      for (unsigned R = IA64::R2; R <= IA64::R127; ++R) {
+        if (R == IA64::R12 || R == IA64::R13)
+          continue;
+        if (MO.clobbersPhysReg(R))
+          setGRNaT(CurNaT, R);
+      }
+    }
+    if (IsUnpred) {
+      for (const MachineOperand &MO : MI.operands()) {
+        if (!MO.isReg() || !MO.isDef() || MO.isDead() ||
+            !MO.getReg().isPhysical())
+          continue;
+        MCRegister R = MO.getReg().asMCReg();
+        if (R >= IA64::R8 && R <= IA64::R11)
+          clearGRNaT(CurNaT, R);
+      }
+    }
+    return;
+  }
+
+  const auto SK = IA64::getSpecKind(TS);
+  bool ProducesNaT = (SK == IA64::Spec_Control ||
+                      SK == IA64::Spec_ControlData || isLd8FillOpc(Opc) ||
+                      MI.isPseudo());
+  if (!ProducesNaT) {
+    for (const MachineOperand &MO : MI.operands()) {
+      if (!MO.isReg() || !MO.isUse() || (MO.isImplicit() && MO.isUndef()) ||
+          !MO.getReg().isPhysical())
+        continue;
+      MCRegister R = MO.getReg().asMCReg();
+      if (IA64::GRRegClass.contains(R) && testGRNaT(CurNaT, R)) {
+        ProducesNaT = true;
+        break;
+      }
+      // `setf.*` converts a NaT GR into a NaTVal FR even without FP `ld.s`,
+      // and `getf.*` converts NaTVal back into a NaT GR.
+      if (IA64::FRRegClass.contains(R) && !isConstantHardwiredReg(R)) {
+        ProducesNaT = true;
+        break;
+      }
+    }
+  }
+
+  for (const MachineOperand &MO : MI.operands()) {
+    if (!MO.isReg() || !MO.isDef() || !MO.getReg().isPhysical())
+      continue;
+    MCRegister DReg = MO.getReg().asMCReg();
+    if (!IA64::GRRegClass.contains(DReg))
+      continue;
+    if (ProducesNaT)
+      setGRNaT(CurNaT, DReg);
+    else if (IsUnpred)
+      clearGRNaT(CurNaT, DReg);
+  }
+}
+
+/// Compute flow-sensitive per-MBB entry may-be-NaT GR bitmasks across \p MF.
+/// Only executed when \p MF actually contains control-speculative GR loads.
+static DenseMap<const MachineBasicBlock *, GRNaTMask>
+computeGRNaTEntryMasks(const MachineFunction &MF) {
+  DenseMap<const MachineBasicBlock *, GRNaTMask> EntryNaT;
+  SmallVector<const MachineBasicBlock *, 32> Worklist;
+  SmallPtrSet<const MachineBasicBlock *, 32> InWL;
+  const GRNaTMask AllGR = makeAllGRNaTMask();
+
+  for (const MachineBasicBlock &MBB : MF) {
+    GRNaTMask Init = {0ULL, 0ULL};
+    if (&MBB != &MF.front() && (MBB.pred_empty() || MBB.isEHPad()))
+      Init = AllGR;
+    EntryNaT[&MBB] = Init;
+    Worklist.push_back(&MBB);
+    InWL.insert(&MBB);
+  }
+
+  while (!Worklist.empty()) {
+    const MachineBasicBlock *MBB = Worklist.pop_back_val();
+    InWL.erase(MBB);
+    GRNaTMask Cur = EntryNaT[MBB];
+    for (const MachineInstr &MI : *MBB)
+      stepGRNaTState(Cur, MI);
+    for (const MachineBasicBlock *Succ : MBB->successors()) {
+      GRNaTMask &S = EntryNaT[Succ];
+      GRNaTMask Merged = {S[0] | Cur[0], S[1] | Cur[1]};
+      if (Merged != S) {
+        S = Merged;
+        if (InWL.insert(Succ).second)
+          Worklist.push_back(Succ);
+      }
+    }
+  }
+  return EntryNaT;
+}
+
+/// Return true if GR \p SrcR is proven to have NaT == 0 immediately before
+/// \p CurIt inside \p MBB. Uses flow-sensitive \p EntryGRNaT when available,
+/// falling back to local intra-block provenance.
+static bool isGRProvenNonNaTAt(
+    const MachineBasicBlock &MBB, MachineBasicBlock::const_iterator CurIt,
+    MCRegister SrcR, const TargetRegisterInfo &TRI,
+    const DenseMap<const MachineBasicBlock *, GRNaTMask> *EntryGRNaT) {
   if (SrcR == IA64::R0 || SrcR == IA64::R1 || SrcR == IA64::R12 ||
       SrcR == IA64::R13)
     return true;
+  if (EntryGRNaT) {
+    auto EIt = EntryGRNaT->find(&MBB);
+    if (EIt != EntryGRNaT->end()) {
+      GRNaTMask Cur = EIt->second;
+      for (auto It = MBB.begin(); It != CurIt; ++It)
+        stepGRNaTState(Cur, *It);
+      return !testGRNaT(Cur, SrcR);
+    }
+  }
   for (auto Back = CurIt; Back != MBB.begin();) {
     --Back;
     if (isTransparentMeta(*Back))
@@ -8661,27 +8922,38 @@ static bool isGRLocallyProvenNonNaT(const MachineBasicBlock &MBB,
     if (Back->isInlineAsm() || Back->isBundle())
       return false;
     const uint64_t TS = Back->getDesc().TSFlags;
-    if (IA64::getCheckKind(TS) != IA64::Check_None &&
-        extractInstQP(*Back) == IA64::P0 && Back->readsRegister(SrcR, &TRI))
+    const unsigned BOpc = Back->getOpcode();
+    const IA64::CheckKind BCK = IA64::getCheckKind(TS);
+    if ((isChkSPseudoOpc(BOpc) || BCK == IA64::Check_ChkSM ||
+         BCK == IA64::Check_ChkSI) &&
+        !isChainRegChkSOpc(BOpc) && extractInstQP(*Back) == IA64::P0 &&
+        Back->getNumOperands() >= 1 && Back->getOperand(0).isReg() &&
+        Back->getOperand(0).getReg() == SrcR)
       return true;
     if (!Back->modifiesRegister(SrcR, &TRI))
       continue;
     if (extractInstQP(*Back) != IA64::P0)
       return false;
-    if (Back->isCall())
-      return SrcR >= IA64::R8 && SrcR <= IA64::R11;
+    if (Back->isCall()) {
+      for (const MachineOperand &MO : Back->operands()) {
+        if (MO.isReg() && MO.isDef() && !MO.isDead() &&
+            MO.getReg() == SrcR && SrcR >= IA64::R8 && SrcR <= IA64::R11)
+          return true;
+      }
+      return false;
+    }
     if (Back->mayLoad()) {
       auto SK = IA64::getSpecKind(TS);
       return SK != IA64::Spec_Control && SK != IA64::Spec_ControlData &&
-             !isLd8FillOpc(Back->getOpcode());
+             !isLd8FillOpc(BOpc);
     }
-    unsigned Opc = Back->getOpcode();
-    if (Opc == IA64::MOVL || Opc == IA64::ALLOC || Opc == IA64::MOV_FROM_BR ||
-        Opc == IA64::MOV_FROM_AR_I || Opc == IA64::MOV_FROM_AR_M ||
-        Opc == IA64::MOV_FROM_PR)
+    if (BOpc == IA64::MOVL || BOpc == IA64::ALLOC ||
+        BOpc == IA64::MOV_FROM_BR || BOpc == IA64::MOV_FROM_AR_I ||
+        BOpc == IA64::MOV_FROM_AR_M || BOpc == IA64::MOV_FROM_PR)
       return true;
-    if ((Opc == IA64::ADDS || Opc == IA64::ADDL) && Back->getNumOperands() >= 3 &&
-        Back->getOperand(2).isReg() && Back->getOperand(2).getReg() == IA64::R0)
+    if ((BOpc == IA64::ADDS || BOpc == IA64::ADDL) &&
+        Back->getNumOperands() >= 3 && Back->getOperand(2).isReg() &&
+        Back->getOperand(2).getReg() == IA64::R0)
       return true;
     return false;
   }
@@ -8696,12 +8968,13 @@ static bool isGRLocallyProvenNonNaT(const MachineBasicBlock &MBB,
 /// setup or branch-arm constant materialization) to co-issue with earlier
 /// loads or with `cmp + (p) br`, eliminating standalone 1-op `cmp.unc` stop
 /// groups.
-static bool depredicateDeadPathALU(MachineBasicBlock &MBB,
-                                   const IA64InstrInfo &TII,
-                                   const TargetRegisterInfo &TRI,
-                                   const MachineRegisterInfo &MRI,
-                                   bool HasAnyControlSpecGR,
-                                   bool HasAnyControlSpecFP) {
+static bool depredicateDeadPathALU(
+    MachineBasicBlock &MBB, const IA64InstrInfo &TII,
+    const TargetRegisterInfo &TRI, const MachineRegisterInfo &MRI,
+    const IA64MachineFunctionInfo *IA64MFI,
+    const SmallSet<MCRegister, 32> &GlobalSaveRegs,
+    const DenseMap<const MachineBasicBlock *, GRNaTMask> *EntryGRNaT,
+    bool HasAnyControlSpecGR, bool HasAnyControlSpecFP) {
   if (MBB.size() < 2)
     return false;
 
@@ -8800,7 +9073,7 @@ static bool depredicateDeadPathALU(MachineBasicBlock &MBB,
         // and Comp to 0 (violating P | Comp == 1).
         for (const MachineInstr *CMI : CmpChain) {
           if (IA64::isFP(CMI->getDesc().TSFlags)) {
-            if (HasAnyControlSpecFP)
+            if (HasAnyControlSpecFP || HasAnyControlSpecGR)
               return MCRegister();
             continue;
           }
@@ -8813,8 +9086,8 @@ static bool depredicateDeadPathALU(MachineBasicBlock &MBB,
                 !IA64::GRRegClass.contains(MO.getReg()) ||
                 MO.getReg() == IA64::R0)
               continue;
-            if (!isGRLocallyProvenNonNaT(MBB, CMI->getIterator(),
-                                         MO.getReg().asMCReg(), TRI))
+            if (!isGRProvenNonNaTAt(MBB, CMI->getIterator(),
+                                    MO.getReg().asMCReg(), TRI, EntryGRNaT))
               return MCRegister();
           }
         }
@@ -8833,7 +9106,6 @@ static bool depredicateDeadPathALU(MachineBasicBlock &MBB,
     // P-predicated producer or read uninitialized registers.
     LivePhysRegs AlwaysDef(TRI);
     AlwaysDef.addLiveIns(MBB);
-    AlwaysDef.addReg(IA64::R0);
     AlwaysDef.addReg(IA64::R1);
     AlwaysDef.addReg(IA64::R12);
     AlwaysDef.addReg(IA64::R13);
@@ -8845,10 +9117,10 @@ static bool depredicateDeadPathALU(MachineBasicBlock &MBB,
         continue;
 
       MCRegister DstReg, P;
-      if (!isSafeDepredicateALU(MI, MRI, DstReg, P)) {
+      if (!isSafeDepredicateALU(MI, MBB, MRI, IA64MFI, GlobalSaveRegs, DstReg,
+                                P)) {
         if (MI.isInlineAsm()) {
           AlwaysDef.clear();
-          AlwaysDef.addReg(IA64::R0);
           AlwaysDef.addReg(IA64::R1);
           AlwaysDef.addReg(IA64::R12);
           AlwaysDef.addReg(IA64::R13);
@@ -8883,6 +9155,8 @@ static bool depredicateDeadPathALU(MachineBasicBlock &MBB,
       }
 
       // All explicit GR sources must already be initialized on all paths.
+      // Hardwired constant registers (r0) are never stored in LivePhysRegs
+      // (TRI->isConstantPhysReg returns true) and are always defined.
       bool AllSourcesAlwaysDef = true;
       int PIdx = MI.findFirstPredOperandIdx();
       for (unsigned I = 0, E = MI.getNumOperands(); I < E; ++I) {
@@ -8892,7 +9166,7 @@ static bool depredicateDeadPathALU(MachineBasicBlock &MBB,
         if (!MO.isReg() || MO.isDef() || MO.isImplicit())
           continue;
         MCRegister SrcR = MO.getReg().asMCReg();
-        if (!AlwaysDef.contains(SrcR)) {
+        if (!isConstantHardwiredReg(SrcR) && !AlwaysDef.contains(SrcR)) {
           AllSourcesAlwaysDef = false;
           break;
         }
@@ -8924,6 +9198,37 @@ static bool depredicateDeadPathALU(MachineBasicBlock &MBB,
       }
       if (EarlierMutexWrite)
         continue;
+
+      // Track whether DstReg may hold a live definition along the `!P` path
+      // (live-in to MBB or defined by any non-current-P instruction prior to
+      // It). Walk backward so any earlier def predicated on an older value of
+      // P (prior to a redefinition of P) is conservatively treated as `!P`.
+      bool DefOnNotP = AlwaysDef.contains(DstReg);
+      if (!DefOnNotP && CompP.isValid()) {
+        bool PStillSame = true;
+        for (auto Back = It; Back != MBB.begin();) {
+          --Back;
+          if (isTransparentMeta(*Back))
+            continue;
+          if (Back->isInlineAsm() || Back->isBundle()) {
+            DefOnNotP = true;
+            break;
+          }
+          if (Back->isCall() || TII.isPredicateBarrier(*Back))
+            PStillSame = false;
+          if (Back->modifiesRegister(DstReg, &TRI)) {
+            const bool StrictlyCurrentP =
+                PStillSame && extractInstQP(*Back) == P &&
+                !TII.isUncondPredicateDef(*Back);
+            if (!StrictlyCurrentP) {
+              DefOnNotP = true;
+              break;
+            }
+          }
+          if (Back->modifiesRegister(P, &TRI))
+            PStillSame = false;
+        }
+      }
 
       // Forward dataflow proof: verify DstReg is dead along every `!P` path.
       bool PValid = true;
@@ -8959,7 +9264,24 @@ static bool depredicateDeadPathALU(MachineBasicBlock &MBB,
         // Case 2: Instruction predicated by CompP == !P (always runs on !P).
         if (CompValid && JQ == CompP && !JIsUnc) {
           if (J.readsRegister(DstReg, &TRI)) {
-            DeadOnNotP = false;
+            bool IsCallPreservationTieOnly = false;
+            if (!DefOnNotP && J.isCall() && !MBB.hasEHPadSuccessor() &&
+                J.modifiesRegister(DstReg, &TRI)) {
+              IsCallPreservationTieOnly = true;
+              for (const MachineOperand &MO : J.operands()) {
+                if (MO.isReg() && MO.readsReg() && MO.getReg().isPhysical() &&
+                    TRI.regsOverlap(MO.getReg().asMCReg(), DstReg) &&
+                    !MO.isImplicit()) {
+                  IsCallPreservationTieOnly = false;
+                  break;
+                }
+              }
+            }
+            if (!IsCallPreservationTieOnly) {
+              DeadOnNotP = false;
+              break;
+            }
+            TerminatedOnNotP = true;
             break;
           }
           if (J.isReturn()) {
@@ -8981,8 +9303,13 @@ static bool depredicateDeadPathALU(MachineBasicBlock &MBB,
               break;
             }
           }
-          // Conservatively do not stop at a CompP-predicated non-branch
-          // overwrite (avoids creating WAW hazards in diamond arms).
+          // Avoid introducing a 1-cycle WAW stall against a later mutually-
+          // exclusive `(CompP)` non-call write to DstReg (which otherwise
+          // co-issues 0-cycle via PPG).
+          if (J.modifiesRegister(DstReg, &TRI)) {
+            DeadOnNotP = false;
+            break;
+          }
           if (TII.isPredicateBarrier(J) || J.modifiesRegister(P, &TRI))
             PValid = false;
           if (TII.isPredicateBarrier(J) || J.modifiesRegister(CompP, &TRI))
@@ -9032,6 +9359,8 @@ static bool depredicateDeadPathALU(MachineBasicBlock &MBB,
             TerminatedOnNotP = true;
             break;
           }
+          if (J.modifiesRegister(DstReg, &TRI))
+            DefOnNotP = true;
           if (TII.isPredicateBarrier(J) || J.modifiesRegister(P, &TRI))
             PValid = false;
           if (CompValid &&
@@ -9047,6 +9376,8 @@ static bool depredicateDeadPathALU(MachineBasicBlock &MBB,
           TerminatedOnNotP = true;
           break;
         }
+        if (J.modifiesRegister(DstReg, &TRI))
+          DefOnNotP = true;
 
         if (TII.isPredicateBarrier(J) || J.modifiesRegister(P, &TRI))
           PValid = false;
@@ -9283,9 +9614,9 @@ static bool promoteParallelCompareInits(MachineBasicBlock &MBB,
     if (HasAnyControlSpecGR) {
       bool AllNonNaT = true;
       for (MCRegister SrcR : AnchorSrcGRs) {
-        if (!isGRLocallyProvenNonNaT(
+        if (!isGRProvenNonNaTAt(
                 MBB, MachineBasicBlock::const_iterator(AnchorMI->getIterator()),
-                SrcR, TRI)) {
+                SrcR, TRI, /*EntryGRNaT=*/nullptr)) {
           AllNonNaT = false;
           break;
         }
@@ -10606,28 +10937,6 @@ static void populateOtherExitLive(const MachineBasicBlock &PredBB,
 }
 
 static SmallSet<MCRegister, 32>
-collectGlobalSaveRegs(const IA64MachineFunctionInfo *IA64MFI) {
-  SmallSet<MCRegister, 32> GlobalSaveRegs;
-  if (IA64MFI) {
-    IA64ScopeRSEInfo Info = IA64MFI->getScopeRSEInfo(nullptr);
-    auto addIfValid = [&](MCRegister R) {
-      if (R.isValid())
-        GlobalSaveRegs.insert(R);
-    };
-    addIfValid(Info.SavePfsReg);
-    addIfValid(Info.SaveRpReg);
-    addIfValid(Info.SaveGpReg);
-    addIfValid(Info.SaveSpReg);
-    addIfValid(Info.SaveUnatReg);
-    addIfValid(Info.SavePriUnatReg);
-    addIfValid(Info.SavePrReg);
-    addIfValid(Info.SaveLcReg);
-    addIfValid(Info.ScratchBRReg);
-  }
-  return GlobalSaveRegs;
-}
-
-static SmallSet<MCRegister, 32>
 collectCSRSet(const MachineFunction &MF, const TargetRegisterInfo &TRI) {
   SmallSet<MCRegister, 32> CSRSet;
   if (const MCPhysReg *CSRs = TRI.getCalleeSavedRegs(&MF)) {
@@ -10637,26 +10946,444 @@ collectCSRSet(const MachineFunction &MF, const TargetRegisterInfo &TRI) {
   return CSRSet;
 }
 
-bool IA64VLIWBundlerScheduler::foldEmptyUncondTrampolines() {
+static bool isPackableDirectUnitBBranch(const MachineInstr &MI) {
+  const uint64_t TS = MI.getDesc().TSFlags;
+  return MI.isBranch() && !MI.isReturn() && !MI.isCall() &&
+         !MI.isIndirectBranch() && !MI.isPseudo() &&
+         !MI.getFlag(MachineInstr::FrameSetup) &&
+         !MI.getFlag(MachineInstr::FrameDestroy) &&
+         IA64::getUnitKind(TS) == IA64::UnitB && !IA64::isCountedBranch(TS) &&
+         !IA64::isModSchedBranch(TS) && !IA64::isPlaceFirst(TS) &&
+         !IA64::isPlaceLast(TS) && !IA64::isPlaceSlot2(TS) &&
+         (TS & (IA64::TSFlagsPlaceStopBefore | IA64::TSFlagsPlaceStopAfter)) ==
+             0 &&
+         MI.getNumOperands() >= 1 && MI.getOperand(0).isMBB();
+}
+
+static bool isPackableCountedLoopBranch(const MachineInstr &MI) {
+  const uint64_t TS = MI.getDesc().TSFlags;
+  return MI.isBranch() && !MI.isReturn() && !MI.isCall() &&
+         !MI.isIndirectBranch() && !MI.isPseudo() &&
+         !MI.getFlag(MachineInstr::FrameSetup) &&
+         !MI.getFlag(MachineInstr::FrameDestroy) &&
+         IA64::getUnitKind(TS) == IA64::UnitB && IA64::isCountedBranch(TS) &&
+         !IA64::isModSchedBranch(TS) && !IA64::isPlaceFirst(TS) &&
+         !IA64::isPlaceLast(TS) &&
+         (TS & (IA64::TSFlagsPlaceStopBefore | IA64::TSFlagsPlaceStopAfter)) ==
+             0 &&
+         MI.getNumOperands() >= 1 && MI.getOperand(0).isMBB();
+}
+
+static void replaceFallthroughSuccessor(MachineBasicBlock &PredBB,
+                                        MachineBasicBlock &FallBB) {
+  const bool HasProbs = PredBB.hasSuccessorProbabilities();
+  BranchProbability FallProb = BranchProbability::getZero();
+  if (HasProbs) {
+    auto FIt = llvm::find(PredBB.successors(), &FallBB);
+    if (FIt != PredBB.succ_end())
+      FallProb = PredBB.getSuccProbability(FIt);
+  }
+  SmallVector<std::pair<MachineBasicBlock *, BranchProbability>, 4> FallSuccs;
+  const bool FallHasProbs = FallBB.hasSuccessorProbabilities();
+  for (auto SI = FallBB.succ_begin(), SE = FallBB.succ_end(); SI != SE; ++SI) {
+    BranchProbability SP =
+        FallHasProbs
+            ? FallBB.getSuccProbability(SI)
+            : BranchProbability(1, std::max<unsigned>(1, FallBB.succ_size()));
+    FallSuccs.push_back({*SI, SP});
+  }
+  PredBB.removeSuccessor(&FallBB);
+  for (auto [Succ, SP] : FallSuccs) {
+    BranchProbability Scaled = FallProb * SP;
+    auto Existing = llvm::find(PredBB.successors(), Succ);
+    if (Existing != PredBB.succ_end()) {
+      if (HasProbs) {
+        uint64_t SumN =
+            static_cast<uint64_t>(
+                PredBB.getSuccProbability(Existing).getNumerator()) +
+            static_cast<uint64_t>(Scaled.getNumerator());
+        uint32_t Clamped = static_cast<uint32_t>(
+            std::min<uint64_t>(SumN, BranchProbability::getDenominator()));
+        PredBB.setSuccProbability(Existing,
+                                  BranchProbability::getRaw(Clamped));
+      }
+    } else if (HasProbs) {
+      PredBB.addSuccessor(Succ, Scaled);
+    } else {
+      PredBB.addSuccessorWithoutProb(Succ);
+    }
+  }
+  if (HasProbs && !PredBB.succ_empty())
+    PredBB.normalizeSuccProbs();
+}
+
+static void eraseFoldedTrampolineBlock(MachineBasicBlock &DeadBB,
+                                       MachineLoopInfo *MLI,
+                                       IA64MachineFunctionInfo *IA64MFI) {
+  while (!DeadBB.succ_empty())
+    DeadBB.removeSuccessor(DeadBB.succ_begin());
+  if (MLI && MLI->getLoopFor(&DeadBB))
+    MLI->removeBlock(&DeadBB);
+  if (IA64MFI)
+    IA64MFI->eraseBlockFromScopeMap(&DeadBB);
+  DeadBB.eraseFromParent();
+}
+
+static bool verifyBranchOnlyBlockSuccessors(
+    const MachineBasicBlock &BB, ArrayRef<MachineInstr *> Branches,
+    bool EndsWithUncondBr, const MachineFunction &MF) {
+  SmallPtrSet<const MachineBasicBlock *, 4> Expected;
+  for (const MachineInstr *Br : Branches) {
+    const MachineBasicBlock *Tgt = Br->getOperand(0).getMBB();
+    if (!Tgt || Tgt == &BB || !BB.isSuccessor(Tgt))
+      return false;
+    Expected.insert(Tgt);
+  }
+  if (!EndsWithUncondBr) {
+    auto NextIt = std::next(BB.getIterator());
+    if (NextIt != MF.end())
+      Expected.insert(&*NextIt);
+  }
+  for (const MachineBasicBlock *Succ : BB.successors()) {
+    if (!Expected.contains(Succ))
+      return false;
+  }
+  return true;
+}
+
+bool IA64VLIWBundlerScheduler::foldEmptyBranchTrampolines() {
   if (OptNone || !EnableFoldEmptyTrampolines || !MRI.tracksLiveness() ||
       MF.size() < 2)
     return false;
 
+  IA64MachineFunctionInfo *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>();
+  auto sameWinEHScope = [&](const MachineBasicBlock &A,
+                            const MachineBasicBlock &B) -> bool {
+    return !IA64MFI ||
+           IA64MFI->getScopeEntryForMBB(A) == IA64MFI->getScopeEntryForMBB(B);
+  };
+
   bool Changed = false;
   for (auto It = MF.begin(), End = MF.end(); It != End;) {
     MachineBasicBlock &PredBB = *It++;
-    if (It == End)
+    while (It != End) {
+      MachineBasicBlock &FallBB = *It;
+      if (PredBB.empty() || PredBB.hasEHPadSuccessor() ||
+          !PredBB.isSuccessor(&FallBB) || FallBB.isEHPad() ||
+          FallBB.isEHFuncletEntry() || FallBB.isEHScopeEntry() ||
+          FallBB.isBeginSection() || FallBB.hasEHPadSuccessor() ||
+          FallBB.getSectionID() != PredBB.getSectionID() ||
+          !sameWinEHScope(PredBB, FallBB) ||
+          FallBB.getAlignment() > Align(16) ||
+          (MLI && MLI->isLoopHeader(&FallBB)))
+        break;
+
+      SmallVector<MachineInstr *, 4> Terms;
+      MachineBasicBlock::iterator InsertBefore;
+      bool HasUncondBr = false;
+      bool HasReturn = false;
+      if (!collectTrailingTerminators(PredBB, Terms, InsertBefore, HasUncondBr,
+                                      HasReturn))
+        break;
+      if (Terms.empty() || HasUncondBr || Terms.size() >= Limits.MaxB)
+        break;
+
+      // Ensure none of PredBB's conditional branches target FallBB directly.
+      bool TargetsFall = false;
+      for (const MachineInstr *TMI : Terms) {
+        if (TMI->isBranch() && TMI->getNumOperands() >= 1 &&
+            TMI->getOperand(0).isMBB() &&
+            TMI->getOperand(0).getMBB() == &FallBB) {
+          TargetsFall = true;
+          break;
+        }
+      }
+      if (TargetsFall)
+        break;
+
+      // Collect all real instructions in FallBB: require strictly 1..2 direct
+      // UnitB branches (no non-branch ops, no barriers/meta/FrameSetup/Destroy).
+      SmallVector<MachineInstr *, 3> FallBrs;
+      bool FallHasUncondBr = false;
+      bool FallValid = true;
+      for (MachineInstr &MI : FallBB) {
+        if (MI.isDebugInstr() || MI.isKill())
+          continue;
+        if (MI.isMetaInstruction() || MI.isCFIInstruction() ||
+            MI.isPosition() || MI.isEHLabel() || isHardRegionBarrier(MI) ||
+            MI.getOpcode() == IA64::STOP ||
+            MI.getOpcode() == IA64::STOP_TERM || FallHasUncondBr) {
+          FallValid = false;
+          break;
+        }
+        if (isPackableDirectUnitBBranch(MI) &&
+            FallBrs.size() < Limits.MaxB) {
+          if (extractInstQP(MI) == IA64::P0)
+            FallHasUncondBr = true;
+          FallBrs.push_back(&MI);
+        } else {
+          FallValid = false;
+          break;
+        }
+      }
+      if (!FallValid || FallBrs.empty() ||
+          Terms.size() + FallBrs.size() > Limits.MaxB ||
+          !verifyBranchOnlyBlockSuccessors(FallBB, FallBrs, FallHasUncondBr, MF))
+        break;
+
+      const bool SinglePredErasable =
+          (FallBB.pred_size() == 1 && !FallBB.hasAddressTaken() &&
+           !FallBB.isInlineAsmBrIndirectTarget());
+
+      if (SinglePredErasable) {
+        // Case 1: Single-predecessor fallthrough 1..2-branch block (uncond or
+        // cond): splice directly into PredBB so all branches pack into one
+        // .mbb/.bbb cycle and delete FallBB cleanly.
+        MachineBasicBlock::iterator InsertPos =
+            std::next(Terms.back()->getIterator());
+        for (MachineInstr *BrMI : FallBrs) {
+          for (MachineOperand &MO : BrMI->operands()) {
+            if (MO.isReg() && MO.isUse())
+              MO.setIsKill(false);
+          }
+          PredBB.splice(InsertPos, &FallBB, BrMI->getIterator());
+        }
+        replaceFallthroughSuccessor(PredBB, FallBB);
+        ++It; // Advance past FallBB before erasing it.
+        eraseFoldedTrampolineBlock(FallBB, MLI, IA64MFI);
+        fixupKillsPredicatedSafe(PredBB, MRI, TRI);
+        ++NumEmptyTrampolinesFolded;
+        CFGChanged = true;
+        Changed = true;
+        // Loop to inspect the new layout successor of PredBB for 3-way cascades.
+        continue;
+      }
+
+      // Case 2: Shared (pred_size >= 2) 1-op unconditional trampoline: clone
+      // `br.cond TargetBB` directly into PredBB's trailing branch slot so
+      // fallthrough execution packs into .mbb/.bbb (0 extra SGs).
+      if (FallBrs.size() == 1 && FallHasUncondBr && FallBB.succ_size() == 1) {
+        MachineInstr *SoleBr = FallBrs[0];
+        MachineInstr *CloneBr = MF.CloneMachineInstr(SoleBr);
+        for (MachineOperand &MO : CloneBr->operands()) {
+          if (MO.isReg() && MO.isUse())
+            MO.setIsKill(false);
+        }
+        PredBB.insert(std::next(Terms.back()->getIterator()), CloneBr);
+        replaceFallthroughSuccessor(PredBB, FallBB);
+        fixupKillsPredicatedSafe(PredBB, MRI, TRI);
+        ++NumEmptyTrampolinesFolded;
+        CFGChanged = true;
+        Changed = true;
+      }
       break;
-    MachineBasicBlock &FallBB = *It;
+    }
+  }
+  return Changed;
+}
+
+bool IA64VLIWBundlerScheduler::foldEarlyExitBranchAndCountedLoops(
+    const DenseMap<MachineBasicBlock *, CoIssuedCallRecord> &CoIssuedCalls,
+    const DenseMap<const MachineBasicBlock *, GRNaTMask> *EntryGRNaT,
+    bool HasAnyControlSpecGR, bool HasAnyControlSpecFP) {
+  if (OptNone || !EnableFoldEmptyTrampolines || !MRI.tracksLiveness() ||
+      MF.size() < 2)
+    return false;
+
+  IA64MachineFunctionInfo *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>();
+  auto sameWinEHScope = [&](const MachineBasicBlock &A,
+                            const MachineBasicBlock &B) -> bool {
+    return !IA64MFI ||
+           IA64MFI->getScopeEntryForMBB(A) == IA64MFI->getScopeEntryForMBB(B);
+  };
+
+  SmallPtrSet<const MachineBasicBlock *, 16> BlockedBBs;
+  for (const auto &[Pred, Rec] : CoIssuedCalls) {
+    BlockedBBs.insert(Pred);
+    if (Rec.FallBB)
+      BlockedBBs.insert(Rec.FallBB);
+  }
+
+  auto isRegLiveInMBB = [&](const MachineBasicBlock &B, MCRegister Reg) -> bool {
+    for (const auto &LI : B.liveins()) {
+      if (TRI.regsOverlap(LI.PhysReg, Reg))
+        return true;
+    }
+    return false;
+  };
+
+  // Inspect a single-predecessor branch/br.cloop-only successor block.
+  struct BranchOnlyInfo {
+    bool Valid = false;
+    bool IsCloop = false;
+    bool EndsWithUncondBr = false;
+    SmallVector<MachineInstr *, 2> Branches;
+  };
+  auto classifyBranchOrCloopOnlyBB =
+      [&](MachineBasicBlock &BB, bool AllowRegularBranches) -> BranchOnlyInfo {
+    BranchOnlyInfo Info;
+    for (MachineInstr &MI : BB) {
+      if (MI.isDebugInstr() || MI.isKill())
+        continue;
+      if (MI.isMetaInstruction() || MI.isCFIInstruction() || MI.isPosition() ||
+          MI.isEHLabel() || isHardRegionBarrier(MI) ||
+          MI.getOpcode() == IA64::STOP || MI.getOpcode() == IA64::STOP_TERM ||
+          Info.EndsWithUncondBr)
+        return {};
+      if (isPackableCountedLoopBranch(MI)) {
+        if (!Info.Branches.empty())
+          return {};
+        Info.IsCloop = true;
+        Info.Branches.push_back(&MI);
+      } else if (isPackableDirectUnitBBranch(MI)) {
+        const bool IsUncond = (extractInstQP(MI) == IA64::P0);
+        if (Info.IsCloop) {
+          // Only allow a single trailing unpredicated exit branch after br.cloop.
+          if (!IsUncond || Info.Branches.size() != 1)
+            return {};
+          Info.EndsWithUncondBr = true;
+          Info.Branches.push_back(&MI);
+        } else {
+          if (!AllowRegularBranches || Info.Branches.size() >= Limits.MaxB)
+            return {};
+          if (IsUncond)
+            Info.EndsWithUncondBr = true;
+          Info.Branches.push_back(&MI);
+        }
+      } else {
+        return {};
+      }
+    }
+    if (Info.Branches.empty())
+      return {};
+    if (!verifyBranchOnlyBlockSuccessors(BB, Info.Branches,
+                                         Info.EndsWithUncondBr, MF))
+      return {};
+    Info.Valid = true;
+    return Info;
+  };
+
+  auto isCandidateTargetBB = [&](const MachineBasicBlock &PredBB,
+                                 const MachineBasicBlock &TgtBB) -> bool {
+    return &TgtBB != &PredBB && &TgtBB != &MF.front() &&
+           TgtBB.pred_size() == 1 && !BlockedBBs.contains(&TgtBB) &&
+           !TgtBB.hasAddressTaken() && !TgtBB.isInlineAsmBrIndirectTarget() &&
+           !TgtBB.isEHPad() && !TgtBB.isEHFuncletEntry() &&
+           !TgtBB.isEHScopeEntry() && !TgtBB.isBeginSection() &&
+           !TgtBB.hasEHPadSuccessor() &&
+           TgtBB.getSectionID() == PredBB.getSectionID() &&
+           sameWinEHScope(PredBB, TgtBB) &&
+           TgtBB.getAlignment() <= Align(16) &&
+           !(MLI && MLI->isLoopHeader(&TgtBB));
+  };
+
+  // Obtain an exact complement predicate for P (either an already-live
+  // complement predicate CompP from the defining dual-complement compare, or
+  // by swapping Op0 <-> Op1 of a single-use dead-complement compare).
+  auto findOrInvertPredForBranch =
+      [&](MachineBasicBlock &PredBB, MachineInstr &CondBr, MCRegister P,
+          const MachineBasicBlock &NextBB, const MachineBasicBlock &ExitBB,
+          MachineInstr *&OutSwapCmp, MachineInstr *&OutClearDeadCmp,
+          MCRegister &OutInvP) -> bool {
+    OutSwapCmp = nullptr;
+    OutClearDeadCmp = nullptr;
+    OutInvP = MCRegister();
+
+    bool SawEarlierReadOfP = false;
+    MachineBasicBlock::iterator DefIt(CondBr);
+    while (DefIt != PredBB.begin()) {
+      --DefIt;
+      if (isTransparentMeta(*DefIt))
+        continue;
+      if (DefIt->isCall() || DefIt->isInlineAsm() || DefIt->isBundle() ||
+          TII.isPredicateBarrier(*DefIt))
+        return false;
+      if (!DefIt->modifiesRegister(P, &TRI)) {
+        if (DefIt->readsRegister(P, &TRI))
+          SawEarlierReadOfP = true;
+        continue;
+      }
+
+      if (!IA64InstrInfo::isDualComplementCompare(*DefIt) ||
+          extractInstQP(*DefIt) != IA64::P0 || DefIt->getNumOperands() < 2 ||
+          !DefIt->getOperand(0).isReg() || !DefIt->getOperand(1).isReg() ||
+          !DefIt->getOperand(0).getReg().isPhysical() ||
+          !DefIt->getOperand(1).getReg().isPhysical())
+        return false;
+
+      // Guard against NaT / NaTVal inputs where both predicates clear to 0.
+      // Because `setf.*` converts a NaT GR into a NaTVal FR, reject FP
+      // compares whenever either FP or GR control speculation exists in MF.
+      if (IA64::isFP(DefIt->getDesc().TSFlags)) {
+        if (HasAnyControlSpecFP || HasAnyControlSpecGR)
+          return false;
+      } else if (HasAnyControlSpecGR) {
+        for (unsigned I = 2, E = DefIt->getNumOperands(); I < E; ++I) {
+          const MachineOperand &MO = DefIt->getOperand(I);
+          if (!MO.isReg() || MO.isDef() || MO.isImplicit() ||
+              !MO.getReg().isPhysical() ||
+              !IA64::GRRegClass.contains(MO.getReg()) ||
+              MO.getReg() == IA64::R0)
+            continue;
+          if (!isGRProvenNonNaTAt(PredBB, DefIt, MO.getReg().asMCReg(), TRI,
+                                  EntryGRNaT))
+            return false;
+        }
+      }
+
+      MCRegister Op0 = DefIt->getOperand(0).getReg().asMCReg();
+      MCRegister Op1 = DefIt->getOperand(1).getReg().asMCReg();
+      if (Op0 != P && Op1 != P)
+        return false;
+      MCRegister Other = (Op0 == P) ? Op1 : Op0;
+
+      // Option 1: Reuse existing live complement predicate CompP unmodified.
+      if (Other >= IA64::P1 && Other <= IA64::P63 && Other != P) {
+        bool CompClobbered = false;
+        for (auto Fwd = std::next(DefIt);
+             Fwd != MachineBasicBlock::iterator(CondBr); ++Fwd) {
+          if (isTransparentMeta(*Fwd))
+            continue;
+          if (Fwd->isCall() || Fwd->isInlineAsm() || Fwd->isBundle() ||
+              TII.isPredicateBarrier(*Fwd) ||
+              Fwd->modifiesRegister(Other, &TRI)) {
+            CompClobbered = true;
+            break;
+          }
+        }
+        if (!CompClobbered) {
+          OutClearDeadCmp = &*DefIt;
+          OutInvP = Other;
+          return true;
+        }
+        return false;
+      }
+
+      // Option 2: Swap (P, P0) <-> (P0, P) when P is strictly single-use dead.
+      if (Other == IA64::P0 && !SawEarlierReadOfP &&
+          !isRegLiveInMBB(ExitBB, P)) {
+        for (const MachineInstr &NMI : NextBB) {
+          if (!isTransparentMeta(NMI) && NMI.readsRegister(P, &TRI))
+            return false;
+        }
+        for (const MachineBasicBlock *Succ : NextBB.successors()) {
+          if (isRegLiveInMBB(*Succ, P))
+            return false;
+        }
+        OutSwapCmp = &*DefIt;
+        OutInvP = P;
+        return true;
+      }
+      return false;
+    }
+    return false;
+  };
+
+  bool Changed = false;
+  for (auto It = MF.begin(), End = MF.end(); It != End;) {
+    MachineBasicBlock &PredBB = *It++;
     if (PredBB.empty() || PredBB.hasEHPadSuccessor() ||
-        !PredBB.isSuccessor(&FallBB) || FallBB.pred_size() != 1 ||
-        FallBB.isEHPad() || FallBB.isEHFuncletEntry() ||
-        FallBB.isEHScopeEntry() || FallBB.hasAddressTaken() ||
-        FallBB.isInlineAsmBrIndirectTarget() || FallBB.isBeginSection() ||
-        FallBB.hasEHPadSuccessor() ||
-        FallBB.getSectionID() != PredBB.getSectionID() ||
-        FallBB.getAlignment() > Align(16) ||
-        (MLI && MLI->isLoopHeader(&FallBB)))
+        BlockedBBs.contains(&PredBB))
       continue;
 
     SmallVector<MachineInstr *, 4> Terms;
@@ -10666,76 +11393,155 @@ bool IA64VLIWBundlerScheduler::foldEmptyUncondTrampolines() {
     if (!collectTrailingTerminators(PredBB, Terms, InsertBefore, HasUncondBr,
                                     HasReturn))
       continue;
-    if (Terms.empty() || HasUncondBr || Terms.size() >= Limits.MaxB)
+    if (Terms.empty() || HasReturn)
       continue;
 
-    // Ensure FallBB contains strictly a single unpredicated direct branch.
-    MachineInstr *SoleBr = nullptr;
-    bool FallValid = true;
-    for (MachineInstr &MI : FallBB) {
-      if (MI.isDebugInstr() || MI.isKill())
+    // Pattern A: Fallthrough `br.cloop` co-issue.
+    //   `PredBB: ...; (p) br.cond ExitBB` falling through to single-pred
+    //   `FallBB: br.cloop Header [; br.cond LoopExitBB]`
+    // Packs `(p) br.cond ExitBB` (Slot 1) + `br.cloop Header` (Slot 2) into one
+    // `.mbb` bundle inside the hot loop (zero duplication of `br.cloop`).
+    if (!HasUncondBr && Terms.size() < Limits.MaxB && It != End) {
+      MachineBasicBlock &FallBB = *It;
+      if (PredBB.isSuccessor(&FallBB) && isCandidateTargetBB(PredBB, FallBB)) {
+        bool TargetsFall = false;
+        for (const MachineInstr *TMI : Terms) {
+          if (TMI->isBranch() && TMI->getNumOperands() >= 1 &&
+              TMI->getOperand(0).isMBB() &&
+              TMI->getOperand(0).getMBB() == &FallBB) {
+            TargetsFall = true;
+            break;
+          }
+        }
+        if (!TargetsFall) {
+          BranchOnlyInfo Info =
+              classifyBranchOrCloopOnlyBB(FallBB, /*AllowRegularBranches=*/false);
+          if (Info.Valid && Info.IsCloop &&
+              (!MLI || MLI->getLoopFor(&PredBB) == MLI->getLoopFor(&FallBB))) {
+            MachineBasicBlock::iterator InsertPos =
+                std::next(Terms.back()->getIterator());
+            for (MachineInstr *BrMI : Info.Branches) {
+              for (MachineOperand &MO : BrMI->operands()) {
+                if (MO.isReg() && MO.isUse())
+                  MO.setIsKill(false);
+              }
+              PredBB.splice(InsertPos, &FallBB, BrMI->getIterator());
+            }
+            replaceFallthroughSuccessor(PredBB, FallBB);
+            ++It; // Advance past FallBB before erasing it.
+            eraseFoldedTrampolineBlock(FallBB, MLI, IA64MFI);
+            fixupKillsPredicatedSafe(PredBB, MRI, TRI);
+            ++NumEarlyExitCountedLoopsFolded;
+            CFGChanged = true;
+            Changed = true;
+            continue;
+          }
+        }
+      }
+    }
+
+    // Pattern B: Jump-over-exit branch inversion.
+    //   `PredBB: ...; (p) br.cond NextBB; br.cond ExitBB`
+    //   `NextBB: br.cloop Header [; br.cond LoopExitBB]`
+    //     OR `NextBB: (p2) br.cond T2 [; br.cond T3]`
+    // Inverted to:
+    //   `PredBB: ...; (~p) br.cond ExitBB; <NextBB branches>`
+    // Eliminates both the unconditional `br.cond ExitBB` and the standalone
+    // 1-op `br.cloop` / `(p2) br.cond` block so both co-issue in `.mbb`/`.bbb`!
+    if (HasUncondBr && Terms.size() == 2 &&
+        isPackableDirectUnitBBranch(*Terms[0]) &&
+        isPackableDirectUnitBBranch(*Terms[1]) &&
+        Terms[0]->findFirstPredOperandIdx() >= 0 &&
+        extractInstQP(*Terms[1]) == IA64::P0) {
+      MCRegister P = extractInstQP(*Terms[0]);
+      if (P < IA64::P1 || P > IA64::P63)
         continue;
-      if (MI.isMetaInstruction() || MI.isCFIInstruction() || MI.isPosition() ||
-          MI.isEHLabel() || isHardRegionBarrier(MI) ||
-          MI.getOpcode() == IA64::STOP || MI.getOpcode() == IA64::STOP_TERM ||
-          MI.getFlag(MachineInstr::FrameSetup) ||
-          MI.getFlag(MachineInstr::FrameDestroy) || SoleBr) {
-        FallValid = false;
-        break;
+      MachineBasicBlock *NextBB = Terms[0]->getOperand(0).getMBB();
+      MachineBasicBlock *ExitBB = Terms[1]->getOperand(0).getMBB();
+      if (!NextBB || !ExitBB || NextBB == ExitBB ||
+          !PredBB.isSuccessor(NextBB) || !isCandidateTargetBB(PredBB, *NextBB))
+        continue;
+
+      // Ensure no other instruction in PredBB references NextBB.
+      bool HasOtherRef = false;
+      for (const MachineInstr &PMI : PredBB) {
+        if (&PMI == Terms[0])
+          continue;
+        for (const MachineOperand &MO : PMI.operands()) {
+          if (MO.isMBB() && MO.getMBB() == NextBB) {
+            HasOtherRef = true;
+            break;
+          }
+        }
+        if (HasOtherRef)
+          break;
       }
-      const uint64_t TS = MI.getDesc().TSFlags;
-      if (MI.isBranch() && !MI.isReturn() && !MI.isCall() &&
-          !MI.isIndirectBranch() && !MI.isPseudo() &&
-          IA64::getUnitKind(TS) == IA64::UnitB && extractInstQP(MI) == IA64::P0 &&
-          !IA64::isCountedBranch(TS) && !IA64::isModSchedBranch(TS) &&
-          !IA64::isPlaceFirst(TS) && !IA64::isPlaceLast(TS) &&
-          !IA64::isPlaceSlot2(TS) &&
-          (TS & (IA64::TSFlagsPlaceStopBefore | IA64::TSFlagsPlaceStopAfter)) ==
-              0 &&
-          MI.getNumOperands() >= 1 && MI.getOperand(0).isMBB()) {
-        SoleBr = &MI;
-      } else {
-        FallValid = false;
-        break;
+      if (HasOtherRef)
+        continue;
+
+      BranchOnlyInfo Info =
+          classifyBranchOrCloopOnlyBB(*NextBB, /*AllowRegularBranches=*/true);
+      if (!Info.Valid)
+        continue;
+      if (Info.IsCloop && MLI &&
+          MLI->getLoopFor(&PredBB) != MLI->getLoopFor(NextBB))
+        continue;
+      if (!Info.IsCloop && 1U + Info.Branches.size() > Limits.MaxB)
+        continue;
+      if (!Info.EndsWithUncondBr && !PredBB.isLayoutSuccessor(NextBB))
+        continue;
+
+      MachineInstr *SwapCmp = nullptr;
+      MachineInstr *ClearDeadCmp = nullptr;
+      MCRegister InvP;
+      if (!findOrInvertPredForBranch(PredBB, *Terms[0], P, *NextBB, *ExitBB,
+                                     SwapCmp, ClearDeadCmp, InvP))
+        continue;
+
+      if (SwapCmp) {
+        MachineOperand &MO0 = SwapCmp->getOperand(0);
+        MachineOperand &MO1 = SwapCmp->getOperand(1);
+        MCRegister R0 = MO0.getReg().asMCReg();
+        MCRegister R1 = MO1.getReg().asMCReg();
+        MO0.setReg(R1);
+        MO1.setReg(R0);
+        MO0.setIsDead(R1 == IA64::P0);
+        MO1.setIsDead(R0 == IA64::P0);
+      } else if (ClearDeadCmp) {
+        for (unsigned OpIdx = 0; OpIdx < 2; ++OpIdx) {
+          MachineOperand &MO = ClearDeadCmp->getOperand(OpIdx);
+          if (MO.isReg() && MO.isDef() && MO.getReg() == InvP)
+            MO.setIsDead(false);
+        }
       }
+
+      Terms[0]->getOperand(0).setMBB(ExitBB);
+      int PIdx = Terms[0]->findFirstPredOperandIdx();
+      Terms[0]->getOperand(PIdx).setReg(InvP);
+      Terms[0]->getOperand(PIdx).setIsKill(false);
+      Terms[0]->getOperand(PIdx).setIsUndef(false);
+      Terms[1]->eraseFromParent();
+
+      MachineBasicBlock::iterator InsertPos =
+          std::next(Terms[0]->getIterator());
+      for (MachineInstr *BrMI : Info.Branches) {
+        for (MachineOperand &MO : BrMI->operands()) {
+          if (MO.isReg() && MO.isUse())
+            MO.setIsKill(false);
+        }
+        PredBB.splice(InsertPos, NextBB, BrMI->getIterator());
+      }
+      replaceFallthroughSuccessor(PredBB, *NextBB);
+      if (It != End && &*It == NextBB)
+        ++It;
+      eraseFoldedTrampolineBlock(*NextBB, MLI, IA64MFI);
+      fixupKillsPredicatedSafe(PredBB, MRI, TRI);
+      ++NumEarlyExitCountedLoopsFolded;
+      CFGChanged = true;
+      Changed = true;
     }
-    if (!FallValid || !SoleBr)
-      continue;
-
-    MachineBasicBlock *TargetBB = SoleBr->getOperand(0).getMBB();
-    if (!TargetBB || TargetBB == &FallBB || FallBB.succ_size() != 1 ||
-        !FallBB.isSuccessor(TargetBB) || PredBB.isSuccessor(TargetBB))
-      continue;
-
-    // Ensure none of PredBB's conditional branches target FallBB directly.
-    bool TargetsFall = false;
-    for (const MachineInstr *TMI : Terms) {
-      if (TMI->isBranch() && TMI->getNumOperands() >= 1 &&
-          TMI->getOperand(0).isMBB() && TMI->getOperand(0).getMBB() == &FallBB) {
-        TargetsFall = true;
-        break;
-      }
-    }
-    if (TargetsFall)
-      continue;
-
-    // Fold SoleBr into PredBB immediately after its trailing terminator and
-    // delete the empty FallBB trampoline cleanly.
-    PredBB.splice(std::next(Terms.back()->getIterator()), &FallBB,
-                  SoleBr->getIterator());
-    PredBB.replaceSuccessor(&FallBB, TargetBB);
-    while (!FallBB.succ_empty())
-      FallBB.removeSuccessor(FallBB.succ_begin());
-    ++It; // Advance past FallBB before erasing it.
-    if (MLI && MLI->getLoopFor(&FallBB))
-      MLI->removeBlock(&FallBB);
-    if (auto *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>())
-      IA64MFI->eraseBlockFromScopeMap(&FallBB);
-    FallBB.eraseFromParent();
-    ++NumEmptyTrampolinesFolded;
-    CFGChanged = true;
-    Changed = true;
   }
+
   return Changed;
 }
 
@@ -13679,15 +14485,26 @@ bool IA64VLIWBundlerScheduler::run() {
   DenseMap<MachineBasicBlock *, CoIssuedCallRecord> CoIssuedCalls;
   const bool AllowHighFRRename = !OptNone && canRenameIA64HighFRs(MF, STI);
   if (!OptNone) {
+    const IA64MachineFunctionInfo *IA64MFI =
+        MF.getInfo<IA64MachineFunctionInfo>();
+    const SmallSet<MCRegister, 32> GlobalSaveRegs =
+        collectGlobalSaveRegs(IA64MFI);
+    DenseMap<const MachineBasicBlock *, GRNaTMask> EntryGRNaTStorage;
+    const DenseMap<const MachineBasicBlock *, GRNaTMask> *EntryGRNaT = nullptr;
+    if (HasAnyControlSpecGR && !HasAnyInlineAsm) {
+      EntryGRNaTStorage = computeGRNaTEntryMasks(MF);
+      EntryGRNaT = &EntryGRNaTStorage;
+    }
     for (MachineBasicBlock &MBB : MF) {
-      if (depredicateDeadPathALU(MBB, TII, TRI, MRI, HasAnyControlSpecGR,
+      if (depredicateDeadPathALU(MBB, TII, TRI, MRI, IA64MFI, GlobalSaveRegs,
+                                 EntryGRNaT, HasAnyControlSpecGR,
                                  HasAnyControlSpecFP)) {
         fixupKillsPredicatedSafe(MBB, MRI, TRI);
         Changed = true;
       }
     }
 
-    if (foldEmptyUncondTrampolines())
+    if (foldEmptyBranchTrampolines())
       Changed = true;
 
     if (foldLeafReturns())
@@ -13716,6 +14533,11 @@ bool IA64VLIWBundlerScheduler::run() {
                                 HasAnyControlSpecFP, AllowHighFRRename))
       Changed = true;
 
+    // Fold fallthrough branch trampolines newly emptied by cross-branch and
+    // join-block hoisting into multi-way .mbb/.bbb branch cycles.
+    if (foldEmptyBranchTrampolines())
+      Changed = true;
+
     for (MachineBasicBlock &MBB : MF) {
       bool LocalChanged =
           renameIA64LocalScratchRegs(MBB, TII, TRI, MRI, AllowHighFRRename);
@@ -13728,6 +14550,20 @@ bool IA64VLIWBundlerScheduler::run() {
     }
 
     if (coIssueFallthroughCalls(CoIssuedCalls))
+      Changed = true;
+
+    // Recompute exact flow-sensitive GR NaT masks after CFG/hoist mutations so
+    // early-exit branch inversion proves non-NaT compare inputs precisely.
+    if (HasAnyControlSpecGR && !HasAnyInlineAsm) {
+      EntryGRNaTStorage = computeGRNaTEntryMasks(MF);
+      EntryGRNaT = &EntryGRNaTStorage;
+    }
+
+    // Fold fallthrough early-exit `br.cloop` latches and invert jump-over-exit
+    // branches targeting single-pred `br.cloop`/branch blocks into `.mbb`/`.bbb`.
+    if (foldEarlyExitBranchAndCountedLoops(CoIssuedCalls, EntryGRNaT,
+                                           HasAnyControlSpecGR,
+                                           HasAnyControlSpecFP))
       Changed = true;
   }
 
