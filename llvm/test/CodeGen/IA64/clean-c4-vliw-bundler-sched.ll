@@ -119,14 +119,19 @@ entry:
   ret i64 %sum
 }
 
-; 3. 0-cycle cmp -> br same-cycle ordering: cmp executes in an M/I slot before
-;    the predicated branch in the B slot of the same cycle (+constant-gp), or
-;    co-issues with the 1-bundle FrameSetup prologue in Cycle 0 (default GP).
+; 3. Prologue + cross-branch hoisting & 0-cycle cmp -> br scheduling:
+;    post-RA hoisting fills Cycle 0 alongside the 3-op FrameSetup prologue
+;    and co-issues `(p) br.cond` + fallthrough `br.call` in `.mbb`.
 define i64 @cmp_br_same_cycle(i64 %a, i64 %b, i64 %x, i64 %y) {
 ; COMMON-LABEL: .proc .cmp_br_same_cycle
-; IT2CGP:       cmp.eq
-; IT2CGP-NOT:   ;;
-; IT2CGP:       br.cond
+; IT2CGP:       .body
+; IT2CGP-NEXT:  { .mmi
+; IT2CGP-DAG:     cmp.eq
+; IT2CGP-DAG:     mov{{[[:space:]]+}}r{{[0-9]+}} = r34
+; IT2CGP-DAG:     adds r8 = -3, r35
+; IT2CGP:       { .mbb
+; IT2CGP:         br.cond
+; IT2CGP-NEXT:    br.call
 ; IT2GP:        .body
 ; IT2GP-NEXT:   { .mmi
 ; IT2GP-DAG:      mov{{[[:space:]]+}}r{{[0-9]+}} = r1
