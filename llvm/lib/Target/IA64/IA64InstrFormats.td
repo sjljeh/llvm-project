@@ -2256,6 +2256,7 @@ class FmtB2<bits<3> btype, bits<2> wh, bit p, bit d, string asmstr>
   let Inst{8-6}   = btype;
   let isBranch = 1;
   let isTerminator = 1;
+  let isNotDuplicable = 1;
   let PlaceSlot2 = 1;
   let SchedRW = [WriteBr];
 }

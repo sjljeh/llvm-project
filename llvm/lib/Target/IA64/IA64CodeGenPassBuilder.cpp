@@ -15,6 +15,7 @@
 #include "IA64AsmPrinter.h"
 #include "IA64TargetMachine.h"
 #include "llvm/CodeGen/AtomicExpand.h"
+#include "llvm/CodeGen/HardwareLoops.h"
 #include "llvm/CodeGen/IfConversion.h"
 #include "llvm/CodeGen/MachinePredicateRenamer.h"
 #include "llvm/CodeGen/MachineRegionScheduler.h"
@@ -46,6 +47,7 @@ protected:
            isIA64PipelinerEnabled();
   }
   void addIRPasses(PassManagerWrapper &PMW) override;
+  void addPreISel(PassManagerWrapper &PMW) override;
   Error addInstSelector(PassManagerWrapper &PMW) override;
   void addPreRegAlloc(PassManagerWrapper &PMW) override;
   void addPreSched2(PassManagerWrapper &PMW) override;
@@ -61,6 +63,11 @@ protected:
 void IA64CodeGenPassBuilder::addIRPasses(PassManagerWrapper &PMW) {
   addFunctionPass(AtomicExpandPass(getTM()), PMW);
   Base::addIRPasses(PMW);
+}
+
+void IA64CodeGenPassBuilder::addPreISel(PassManagerWrapper &PMW) {
+  if (getOptLevel() != CodeGenOptLevel::None && isIA64HardwareLoopsEnabled())
+    addFunctionPass(HardwareLoopsPass(), PMW);
 }
 
 Error IA64CodeGenPassBuilder::addInstSelector(PassManagerWrapper &PMW) {

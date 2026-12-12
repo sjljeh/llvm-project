@@ -1278,7 +1278,7 @@ let IsModSchedBranch = 1 in {
   defm BR_WTOP     : IA64BrB1All<0b011, "br.wtop",  1>;
 }
 
-let IsCountedBranch = 1 in
+let IsCountedBranch = 1, Uses = [AR65], Defs = [AR65] in
 defm BR_CLOOP    : IA64BrB2All<0b101, "br.cloop">;
 let IsModSchedBranch = 1 in {
   defm BR_CEXIT    : IA64BrB2All<0b110, "br.cexit">;
@@ -2272,6 +2272,13 @@ let hasSideEffects = 1, SchedRW = [WriteSys] in {
   def PSEUDO_LC_SAVE      : IA64Pseudo<(outs), (ins)>;
   let Defs = [AR65] in
   def PSEUDO_LC_RESTORE   : IA64Pseudo<(outs), (ins)>;
+}
+
+// Hardware counted loop counter initialization pseudos (expanded post-RA to
+// `mov.i ar.lc = $val` / `mov.i ar.lc = $imm8`).
+let hasSideEffects = 1, Defs = [AR65], SchedRW = [WriteSysI] in {
+  def PSEUDO_SET_LC     : IA64Pseudo<(outs), (ins GR:$val)>;
+  def PSEUDO_SET_LC_IMM : IA64Pseudo<(outs), (ins simm8:$imm8)>;
 }
 
 // Frame-index address materialization & register spill/reload pseudos

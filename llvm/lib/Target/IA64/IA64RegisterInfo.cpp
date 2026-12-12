@@ -188,15 +188,16 @@ BitVector IA64RegisterInfo::getReservedRegs(const MachineFunction &MF) const {
   //    br.wtop so loop-invariant values never land in rotating registers.
   //  - r111 (when ar.lc is saved): preserves headroom for the 8th special RSE
   //    save local (SaveLcReg) so sof <= 96 always holds.
-  if (const auto *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>();
-      IA64MFI && IA64MFI->getHasRotatingSWP()) {
-    unsigned RotGRs = IA64MFI->getRotatingGRs();
-    for (unsigned I = 0; I < RotGRs && IA64::R32 + I <= IA64::R111; ++I)
-      Reserved.set(IA64::R32 + I);
-    for (unsigned Reg = IA64::F32; Reg <= IA64::F127; ++Reg)
-      Reserved.set(Reg);
-    for (unsigned Reg = IA64::P16; Reg <= IA64::P63; ++Reg)
-      Reserved.set(Reg);
+  if (const auto *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>()) {
+    if (IA64MFI->getHasRotatingSWP()) {
+      unsigned RotGRs = IA64MFI->getRotatingGRs();
+      for (unsigned I = 0; I < RotGRs && IA64::R32 + I <= IA64::R111; ++I)
+        Reserved.set(IA64::R32 + I);
+      for (unsigned Reg = IA64::F32; Reg <= IA64::F127; ++Reg)
+        Reserved.set(Reg);
+      for (unsigned Reg = IA64::P16; Reg <= IA64::P63; ++Reg)
+        Reserved.set(Reg);
+    }
     if (IA64MFI->getNeedsLcSave())
       Reserved.set(IA64::R111);
   }

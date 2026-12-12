@@ -16,6 +16,7 @@
 #ifndef LLVM_LIB_TARGET_IA64_IA64TARGETTRANSFORMINFO_H
 #define LLVM_LIB_TARGET_IA64_IA64TARGETTRANSFORMINFO_H
 
+#include "IA64.h"
 #include "IA64Subtarget.h"
 #include "IA64TargetMachine.h"
 #include "llvm/Analysis/LoopInfo.h"
@@ -24,6 +25,7 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/IntrinsicsIA64.h"
 #include <tuple>
 
 namespace llvm {
@@ -197,6 +199,178 @@ public:
     if (CallerInsts > 180 && countInstsCapped(*Callee, 41U) > 40)
       return std::min(DefaultCallPenalty, 5U);
     return DefaultCallPenalty;
+  }
+
+  bool isHardwareLoopProfitable(Loop *L, ScalarEvolution &SE,
+                                AssumptionCache &AC,
+                                TargetLibraryInfo *LibInfo,
+                                HardwareLoopInfo &HWLoopInfo) const override {
+    if (OptLevel == CodeGenOptLevel::None || !isIA64HardwareLoopsEnabled())
+      return false;
+
+    const Function *F = L->getHeader()->getParent();
+    if (F->hasOptNone())
+      return false;
+
+    // IA-64 has a single architectural loop count register (ar.lc); only
+    // convert innermost loops.
+    if (!L->isInnermost())
+      return false;
+
+    // Skip tiny statically-known loops (<= 2 iterations) where ar.lc setup
+    // and callee-saved prologue/epilogue preservation outweigh branch savings.
+    unsigned SmallTC = SE.getSmallConstantTripCount(L);
+    if (SmallTC != 0 && SmallTC <= 2)
+      return false;
+
+    // Require a single loop latch whose conditional backedge is the exiting
+    // block selected by HardwareLoopInfo::isHardwareLoopCandidate() so
+    // br.cloop always closes the backedge rather than introducing an extra
+    // taken branch in the middle of the loop.
+    BasicBlock *Latch = L->getLoopLatch();
+    if (!Latch)
+      return false;
+    const auto *LatchBr = dyn_cast<CondBrInst>(Latch->getTerminator());
+    if (!LatchBr || (LatchBr->getSuccessor(0) != L->getHeader() &&
+                     LatchBr->getSuccessor(1) != L->getHeader()))
+      return false;
+
+    SmallVector<BasicBlock *, 4> ExitingBlocks;
+    L->getExitingBlocks(ExitingBlocks);
+    const SCEV *SelectedEC = nullptr;
+    bool LatchSelected = false;
+    for (BasicBlock *BB : ExitingBlocks) {
+      const SCEV *EC = SE.getExitCount(L, BB);
+      if (isa<SCEVCouldNotCompute>(EC))
+        continue;
+      if (const auto *ConstEC = dyn_cast<SCEVConstant>(EC)) {
+        if (ConstEC->getValue()->isZero())
+          continue;
+      } else if (!SE.isLoopInvariant(EC, L)) {
+        continue;
+      }
+      if (SE.getTypeSizeInBits(EC->getType()) > 64)
+        continue;
+      if (!isa<CondBrInst>(BB->getTerminator()))
+        continue;
+      LatchSelected = (BB == Latch);
+      SelectedEC = EC;
+      break;
+    }
+    if (!LatchSelected || !SelectedEC)
+      return false;
+
+    // Also skip tiny statically-known multi-exit loops (BTC <= 1 -> <= 2
+    // iterations), which getSmallConstantTripCount() does not report.
+    if (const auto *ConstEC = dyn_cast<SCEVConstant>(SelectedEC)) {
+      if (ConstEC->getAPInt().ule(1))
+        return false;
+    }
+
+    // Bound preheader SCEV expansion cost: IA-64's `mov.i ar.lc` already
+    // incurs a 1-cycle RAW latency before `br.cloop` and callee-saved `ar.lc`
+    // preservation in prologue/epilogue. Expanding complex trip counts with
+    // min/max guards (`umax`/`umin`), non-power-of-two divisions, or deep
+    // arithmetic chains (common on strided/unrolled pointer loops that must
+    // still update the pointer inside the loop) adds 5-7 serial stop groups
+    // to the preheader and regresses both code size and outer-loop latency.
+    constexpr unsigned kExpensive = 100;
+    auto computeSCEVSetupCost = [&](auto &Self, const SCEV *S,
+                                    unsigned Depth) -> unsigned {
+      if (!S || Depth > 6)
+        return kExpensive;
+      switch (S->getSCEVType()) {
+      case scConstant:
+      case scUnknown:
+        return 0;
+      case scTruncate:
+      case scZeroExtend:
+      case scSignExtend:
+      case scPtrToAddr:
+        return Self(Self, cast<SCEVCastExpr>(S)->getOperand(), Depth + 1);
+      case scMulExpr: {
+        const auto *Mul = cast<SCEVMulExpr>(S);
+        if (Mul->getNumOperands() == 2) {
+          if (const auto *C = dyn_cast<SCEVConstant>(Mul->getOperand(0))) {
+            if (C->getAPInt().isAllOnes())
+              return Self(Self, Mul->getOperand(1), Depth + 1);
+          }
+        }
+        return kExpensive;
+      }
+      case scAddExpr: {
+        const auto *Add = cast<SCEVAddExpr>(S);
+        unsigned Cost = 0;
+        unsigned NonConst = 0;
+        for (const SCEV *Op : Add->operands()) {
+          if (isa<SCEVConstant>(Op))
+            continue;
+          ++NonConst;
+          if (NonConst > 2)
+            return kExpensive;
+          unsigned Sub = Self(Self, Op, Depth + 1);
+          if (Sub >= kExpensive)
+            return kExpensive;
+          Cost += Sub;
+        }
+        return Cost + (NonConst > 1 ? 1U : 0U);
+      }
+      case scUDivExpr: {
+        const auto *Div = cast<SCEVUDivExpr>(S);
+        const auto *C = dyn_cast<SCEVConstant>(Div->getRHS());
+        if (!C || !C->getAPInt().isPowerOf2())
+          return kExpensive;
+        unsigned Sub = Self(Self, Div->getLHS(), Depth + 1);
+        return Sub >= kExpensive ? kExpensive : Sub + 1U;
+      }
+      default:
+        // Reject umax/umin/smax/smin, AddRec, vscale, and unknown SCEVs.
+        return kExpensive;
+      }
+    };
+    if (computeSCEVSetupCost(computeSCEVSetupCost, SelectedEC, 0) > 1)
+      return false;
+
+    // Reject loops containing EH transfers, inline assembly, manual register
+    // intrinsics, returns_twice calls (setjmp), or existing hardware-loop
+    // intrinsics. Regular CallInsts are safe because ar.lc is callee-saved
+    // across calls in both Windows IA-64 and ELF64 IA-64 ABIs.
+    for (const BasicBlock *BB : L->blocks()) {
+      if (BB->isEHPad())
+        return false;
+      for (const Instruction &I : *BB) {
+        if (isa<InvokeInst>(&I) || isa<CallBrInst>(&I) ||
+            isa<CatchSwitchInst>(&I))
+          return false;
+        if (const auto *CB = dyn_cast<CallBase>(&I)) {
+          if (CB->isInlineAsm() || CB->hasFnAttr(Attribute::ReturnsTwice))
+            return false;
+          if (const auto *II = dyn_cast<IntrinsicInst>(CB)) {
+            switch (II->getIntrinsicID()) {
+            case Intrinsic::set_loop_iterations:
+            case Intrinsic::test_set_loop_iterations:
+            case Intrinsic::start_loop_iterations:
+            case Intrinsic::test_start_loop_iterations:
+            case Intrinsic::loop_decrement:
+            case Intrinsic::loop_decrement_reg:
+            case Intrinsic::ia64_getreg:
+            case Intrinsic::ia64_setreg:
+              return false;
+            default:
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    LLVMContext &Ctx = L->getHeader()->getContext();
+    HWLoopInfo.CountType = Type::getInt64Ty(Ctx);
+    HWLoopInfo.LoopDecrement = ConstantInt::get(HWLoopInfo.CountType, 1);
+    HWLoopInfo.IsNestingLegal = false;
+    HWLoopInfo.CounterInReg = false;
+    HWLoopInfo.PerformEntryTest = false;
+    return true;
   }
 
   void getUnrollingPreferences(Loop *L, ScalarEvolution &SE,

@@ -1457,16 +1457,27 @@ static bool runIA64ExpandPseudo(MachineFunction &MF) {
 
       case IA64::PSEUDO_BR: {
         // Elide a redundant fallthrough branch immediately following a
-        // modulo-scheduled loop branch (br.ctop / br.wtop) once block layout
-        // is final.
+        // counted or modulo-scheduled loop branch (br.cloop / br.ctop /
+        // br.wtop) once block layout is final.
         if (MI.getOperand(0).isMBB() &&
             MBB.isLayoutSuccessor(MI.getOperand(0).getMBB()) &&
-            std::next(MI.getIterator()) == MBB.end() &&
-            MI.getIterator() != MBB.begin() &&
-            IA64::isModSchedBranch(std::prev(MI.getIterator())->getDesc().TSFlags)) {
-          MI.eraseFromParent();
-          Changed = true;
-          break;
+            std::next(MI.getIterator()) == MBB.end()) {
+          auto PrevIt = MachineBasicBlock::iterator(MI);
+          bool FoundLoopBr = false;
+          while (PrevIt != MBB.begin()) {
+            --PrevIt;
+            if (PrevIt->isDebugInstr() || PrevIt->isMetaInstruction() ||
+                PrevIt->isTransient())
+              continue;
+            FoundLoopBr = IA64::isModSchedBranch(PrevIt->getDesc().TSFlags) ||
+                          IA64::isCountedBranch(PrevIt->getDesc().TSFlags);
+            break;
+          }
+          if (FoundLoopBr) {
+            MI.eraseFromParent();
+            Changed = true;
+            break;
+          }
         }
         BuildMI(MBB, MI, DL, TII.get(IA64::BR_UNCOND_SPTK_FEW))
             .add(MI.getOperand(0))
@@ -1475,6 +1486,27 @@ static bool runIA64ExpandPseudo(MachineFunction &MF) {
         Changed = true;
         break;
       }
+
+      case IA64::PSEUDO_SET_LC: {
+        const MachineOperand &ValOp = MI.getOperand(0);
+        BuildMI(MBB, MI, DL, TII.get(IA64::MOV_TO_AR_I), IA64::AR65)
+            .addReg(ValOp.getReg(), getKillRegState(ValOp.isKill()) |
+                                        getUndefRegState(ValOp.isUndef()))
+            .addReg(IA64::P0)
+            .setMIFlags(MIFlags);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+      }
+
+      case IA64::PSEUDO_SET_LC_IMM:
+        BuildMI(MBB, MI, DL, TII.get(IA64::MOV_IMM_TO_AR_I), IA64::AR65)
+            .addImm(MI.getOperand(0).getImm())
+            .addReg(IA64::P0)
+            .setMIFlags(MIFlags);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
 
       case IA64::PSEUDO_BR_COND:
         BuildMI(MBB, MI, DL, TII.get(IA64::BR_COND_SPTK_FEW))

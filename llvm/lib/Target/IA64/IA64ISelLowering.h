@@ -81,6 +81,14 @@ enum NodeType : unsigned {
   /// Predicated conditional branch: (chain, pred_reg, dest_bb) -> chain.
   BR_COND,
 
+  /// Hardware counted loop initialization (`mov.i ar.lc = count_minus_1`):
+  /// (chain, count_minus_1) -> chain.
+  SET_LOOP_COUNT,
+
+  /// Hardware counted loop backedge branch (`br.cloop target`):
+  /// (chain, target_bb) -> chain.
+  BR_CLOOP,
+
   /// Indirect branch via branch register: (chain, target_gr) -> chain.
   BR_IND,
 

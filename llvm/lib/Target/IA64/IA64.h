@@ -83,6 +83,10 @@ bool isIA64IfCvtEnabled();
 /// enabled (-ia64-enable-pipeliner, default true).
 bool isIA64PipelinerEnabled();
 
+/// Returns true when IA-64 hardware counted loops (ar.lc + br.cloop) are
+/// enabled (-ia64-hardware-loops, default true).
+bool isIA64HardwareLoopsEnabled();
+
 /// Expand target pseudos that have no dependency on RSE frame finalization
 /// (MOV_IMM64, LOAD_GLOBAL_ADDR/FPTR, FDIV/FSQRT, BR_IND) during
 /// ExpandPostRAPseudos so IfConverter and IA64VLIWBundlerScheduler see real ops.
