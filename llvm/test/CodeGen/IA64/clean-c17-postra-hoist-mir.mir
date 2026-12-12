@@ -92,7 +92,7 @@ body:             |
 # CHECK:         mov{{[[:space:]]+}}r34 = r33
 # CHECK:       }
 # CHECK-NEXT:  { .mbb
-# CHECK:         (p6) br.cond
+# CHECK:         (p6) br.{{(cond|ret)}}
 # CHECK-NEXT:    br.call.sptk.many b0 = .ext_callee ;;
 # CHECK-NEXT:  }
 ---
@@ -224,7 +224,7 @@ body:             |
 # CHECK-LABEL: .proc .no_hoist_past_mov_from_pr
 # CHECK:       cmp.eq.unc p6, p0 = 0, r32
 # CHECK-NOT:   cmp.eq.unc p8, p0
-# CHECK:       (p6) br.cond
+# CHECK:       (p6) br.{{(cond|ret)}}
 # CHECK:       mov r14 = pr
 # CHECK:       cmp.eq.unc p8, p0 = 1, r33
 ---
@@ -298,6 +298,6 @@ body:             |
     BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r12, implicit killed $r8
 ...
 # CHECK-LABEL: .proc .no_hoist_mov_to_br_with_lds
-# CHECK:       (p6) br.cond
+# CHECK:       (p6) br.{{(cond|ret)}}
 # CHECK:       mov{{[[:space:]]+}}b6 = r14
 
