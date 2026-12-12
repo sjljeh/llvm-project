@@ -1,9 +1,9 @@
 ; RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=itanium2 -mattr=+constant-gp -O2 -verify-machineinstrs < %s \
-; RUN:   | FileCheck %s --check-prefixes=IT2,COMMON,SENTINEL
+; RUN:   | FileCheck %s --check-prefixes=IT2,IT2CGP,COMMON,SENTINEL
 ; RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=itanium2 -O2 -verify-machineinstrs < %s \
 ; RUN:   | FileCheck %s --check-prefixes=IT2,IT2GP,COMMON
 ; RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=itanium2 -O2 -enable-new-pm -verify-machineinstrs < %s \
-; RUN:   | FileCheck %s --check-prefixes=IT2,COMMON
+; RUN:   | FileCheck %s --check-prefixes=IT2,IT2GP,COMMON
 ; RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=itanium1 -O2 -verify-machineinstrs < %s \
 ; RUN:   | FileCheck %s --check-prefixes=IT1,COMMON
 ; RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=poulson -O2 -verify-machineinstrs < %s \
@@ -120,14 +120,21 @@ entry:
 }
 
 ; 3. 0-cycle cmp -> br same-cycle ordering: cmp executes in an M/I slot before
-;    the predicated branch in the B slot of the same cycle.
+;    the predicated branch in the B slot of the same cycle (+constant-gp), or
+;    co-issues with the 1-bundle FrameSetup prologue in Cycle 0 (default GP).
 define i64 @cmp_br_same_cycle(i64 %a, i64 %b, i64 %x, i64 %y) {
 ; COMMON-LABEL: .proc .cmp_br_same_cycle
-; IT2:          cmp.eq
-; IT2-NOT:      ;;
-; IT2:          br.cond
-; POULSON:      cmp.eq
-; POULSON-NOT:  ;;
+; IT2CGP:       cmp.eq
+; IT2CGP-NOT:   ;;
+; IT2CGP:       br.cond
+; IT2GP:        .body
+; IT2GP-NEXT:   { .mmi
+; IT2GP:          mov{{[[:space:]]+}}r{{[0-9]+}} = r1
+; IT2GP:          cmp.eq
+; IT2GP:        br.cond
+; POULSON:      .body
+; POULSON-NEXT: { .mmi
+; POULSON:        cmp.eq
 ; POULSON:      br.cond
 entry:
   %c = icmp eq i64 %a, %b
@@ -330,22 +337,38 @@ t2:
 
 ; 12. Cross-block single-predecessor NOP-slot filling (Case B speculative
 ;     hoist): pure non-trapping GR ALU (`adds r14 = 19, r34`) whose def is dead
-;     on `%taken` hoists into `%entry`'s open M1 NOP slot before `(p6) br.cond`.
+;     on `%taken` hoists into `%entry`'s open M1 NOP slot before `(p6) br.cond`
+;     (with +constant-gp, or packs into the 6-op prologue carry-over bundle and
+;     hoists `%fall`'s `adds r15 = 8, r36` into the branch bundle under default GP).
 ;     Uses an indirect call in `%fall` so IfConversion leaves the branch intact.
 define i64 @pred_nop_fill_spec(i64 %a, i64 %b, i64 %x, i64 %y, ptr %fn) {
 ; COMMON-LABEL: .proc .pred_nop_fill_spec
-; IT2:          .body
-; IT2-NEXT:     { .mmb
-; IT2-NEXT:       cmp.eq.unc p6, p0 = r32, r33
-; IT2-NEXT:       adds r14 = 19, r34
-; IT2-NEXT:       (p6) br.cond.sptk.few
-; IT2-NEXT:     }
+; IT2CGP:       .body
+; IT2CGP-NEXT:  { .mmb
+; IT2CGP-NEXT:    cmp.eq.unc p6, p0 = r32, r33
+; IT2CGP-NEXT:    adds r14 = 19, r34
+; IT2CGP-NEXT:    (p6) br.cond.sptk.few
+; IT2CGP-NEXT:  }
+; IT2GP:        .body
+; IT2GP-NEXT:   { .mmi
+; IT2GP-NEXT:     mov{{[[:space:]]+}}r{{[0-9]+}} = r1
+; IT2GP-NEXT:     cmp.eq.unc p6, p0 = r32, r33
+; IT2GP-NEXT:     adds r14 = 19, r34 ;;
+; IT2GP-NEXT:   }
+; IT2GP-NEXT:   { .mmb
+; IT2GP-NEXT:     adds r15 = 8, r36
+; IT2GP-NEXT:     nop.m 0
+; IT2GP-NEXT:     (p6) br.cond.sptk.few
+; IT2GP-NEXT:   }
 ; POULSON:      .body
+; POULSON-NEXT: { .mmi
+; POULSON:        cmp.eq.unc p6, p0 = r32, r33
+; POULSON:        adds r14 = 19, r34 ;;
+; POULSON:      }
 ; POULSON-NEXT: { .mmb
-; POULSON-NEXT:   cmp.eq.unc p6, p0 = r32, r33
-; POULSON-NEXT:   adds r14 = 19, r34
-; POULSON-NEXT:   (p6) br.cond.sptk.few
-; POULSON-NEXT: }
+; POULSON:        adds r15 = 8, r36
+; POULSON:        (p6) br.cond.sptk.few
+; POULSON:      }
 entry:
   %c = icmp eq i64 %a, %b
   br i1 %c, label %taken, label %fall

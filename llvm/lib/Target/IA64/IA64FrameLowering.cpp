@@ -641,7 +641,7 @@ void IA64FrameLowering::emitPrologue(MachineFunction &MF,
         .setMIFlag(MachineInstr::FrameSetup);
     BuildMI(MBB, MBBI, DL, TII.get(IA64::PSEUDO_RP_SAVE))
         .setMIFlag(MachineInstr::FrameSetup);
-    if (!ConstantGP)
+    if (!ConstantGP && NeedsStaticChkStk)
       BuildMI(MBB, MBBI, DL, TII.get(IA64::PSEUDO_GP_SAVE))
           .setMIFlag(MachineInstr::FrameSetup);
   } else if (HasAnyChkStk || HasRotSWP) {
@@ -740,6 +740,20 @@ void IA64FrameLowering::emitPrologue(MachineFunction &MF,
           .addReg(IA64::P0)
           .setMIFlag(MachineInstr::FrameSetup);
     }
+  }
+
+  // Emit caller GP save (`mov rSaveGp = r1`) immediately after the SCRA
+  // FrameSetup unwind instructions (without FrameSetup). GP is caller-saved
+  // and has no SCRA unwind descriptor; keeping FrameSetup strictly to SCRA
+  // unwind ops allows standard 3-op prologues (alloc + adds sp + mov rp) to
+  // pack into a single zero-NOP bundle that co-issues with Body Bundle 0 via
+  // PrologueCarryOver.
+  if (NeedRSEState && !ConstantGP && !NeedsStaticChkStk) {
+    MachineBasicBlock::iterator AfterSetup = MBBI;
+    while (AfterSetup != MBB.end() &&
+           AfterSetup->getFlag(MachineInstr::FrameSetup))
+      ++AfterSetup;
+    BuildMI(MBB, AfterSetup, DebugLoc(), TII.get(IA64::PSEUDO_GP_SAVE));
   }
 }
 
