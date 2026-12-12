@@ -170,9 +170,15 @@ static bool doesVRegFeedChkS(const MachineFunction &MF, Register Reg) {
       if (isNaTSpecCheckPseudo(UseMI) && UseMI.getNumOperands() >= 2 &&
           UseMI.getOperand(1).isReg() && UseMI.getOperand(1).getReg() == Cur)
         return true;
+      IA64::SpecKind SK = IA64::getSpecKind(UseMI.getDesc().TSFlags);
+      bool IsSpecBaseUse =
+          (SK == IA64::Spec_Control || SK == IA64::Spec_ControlData) &&
+          UseMI.getNumOperands() >= 2 && UseMI.getOperand(1).isReg() &&
+          UseMI.getOperand(1).getReg() == Cur;
       if (UseMI.isCopy() || UseMI.isPHI() || UseMI.isRegSequence() ||
           UseMI.isInsertSubreg() || UseMI.isExtractSubreg() ||
-          UseMI.isSubregToReg()) {
+          UseMI.isSubregToReg() ||
+          isNaTPropagatingReplayALU(UseMI.getOpcode()) || IsSpecBaseUse) {
         for (const MachineOperand &MO : UseMI.defs()) {
           if (!MO.isReg() || !MO.getReg().isVirtual())
             continue;
@@ -687,11 +693,13 @@ void IA64InstrInfo::loadRegFromStackSlot(MachineBasicBlock &MBB,
     auto *IA64MFI = MF->getInfo<IA64MachineFunctionInfo>();
     bool IsSpec = IA64MFI->isSpeculativeSpillFI(FrameIndex) ||
                   doesVRegFeedChkS(*MF, DestReg) ||
-                  (VReg.isValid() && doesVRegFeedChkS(*MF, VReg)) ||
+                  (VReg.isValid() && isPotentiallySpeculativeGR(*MF, VReg)) ||
                   (DestReg.isPhysical() && functionHasControlSpecGRLoad(*MF));
     if (IsSpec) {
       Opc = IA64::PSEUDO_LD8_FILL_FI;
       IA64MFI->markSpeculativeSpillFI(FrameIndex);
+      IA64MFI->setNeedsUnatSave(true);
+      IA64MFI->setHasBodyUnatSpill(true);
     } else {
       Opc = IA64::PSEUDO_LD8_FI;
     }
@@ -2805,10 +2813,41 @@ bool IA64InstrInfo::convertToSpeculativeLoad(MachineInstr &LoadMI,
   return true;
 }
 
+Register IA64InstrInfo::getSpecLoadBaseReg(const MachineInstr &LoadMI) const {
+  if (LoadMI.getNumOperands() < 3)
+    return Register();
+  const MachineOperand &BaseOp = LoadMI.getOperand(1);
+  if (!BaseOp.isReg() || BaseOp.isDef() || BaseOp.isUndef() ||
+      !BaseOp.getReg().isValid())
+    return Register();
+  return BaseOp.getReg();
+}
+
+bool IA64InstrInfo::rewriteSpecLoadBaseReg(MachineInstr &LoadMI,
+                                           Register OldBase,
+                                           Register NewBase) const {
+  if (LoadMI.getNumOperands() < 3 || !OldBase.isValid() || !NewBase.isValid())
+    return false;
+  MachineOperand &BaseOp = LoadMI.getOperand(1);
+  if (!BaseOp.isReg() || BaseOp.isDef() || BaseOp.getReg() != OldBase)
+    return false;
+  BaseOp.setReg(NewBase);
+  BaseOp.setIsKill(false);
+  return true;
+}
+
 TargetInstrInfo::SpeculativeCheckInfo IA64InstrInfo::createSpeculativeCheck(
     MachineBasicBlock &HomeBB, MachineBasicBlock::iterator HomePos,
     MachineInstr &SpecLoadMI, SpecLoadKind Kind,
     ArrayRef<Register> /*LiveSliceRegs*/) const {
+  return createSpeculativeCheckWithBase(HomeBB, HomePos, SpecLoadMI, Kind,
+                                        Register());
+}
+
+TargetInstrInfo::SpeculativeCheckInfo
+IA64InstrInfo::createSpeculativeCheckWithBase(
+    MachineBasicBlock &HomeBB, MachineBasicBlock::iterator HomePos,
+    MachineInstr &SpecLoadMI, SpecLoadKind Kind, Register CheckBaseReg) const {
   if (Kind == SpecLoadKind::None)
     return {};
 
@@ -2830,7 +2869,8 @@ TargetInstrInfo::SpeculativeCheckInfo IA64InstrInfo::createSpeculativeCheck(
     return {};
 
   Register SpecVal = SpecLoadMI.getOperand(0).getReg();
-  Register BaseReg = SpecLoadMI.getOperand(1).getReg();
+  Register BaseReg =
+      CheckBaseReg.isValid() ? CheckBaseReg : SpecLoadMI.getOperand(1).getReg();
   assert(SpecVal.isVirtual() && "Speculative load destination must be virtual");
 
   MachineFunction &MF = *HomeBB.getParent();
@@ -3083,6 +3123,7 @@ IA64InstrInfo::createSpeculativeChainCheck(MachineBasicBlock &HomeBB,
             .addImm(SpecAluMI.getOpcode())
             .addImm(Spec.Imm1)
             .addImm(Spec.RegPos)
+            .addImm(/*alu_first=*/0)
             .addReg(IA64::P0);
     MIB.cloneMemRefs(SpecLoadMI);
     return {MIB.getInstr(), /*NeedsRecoveryBlock=*/true};
@@ -3097,6 +3138,115 @@ IA64InstrInfo::createSpeculativeChainCheck(MachineBasicBlock &HomeBB,
           .addImm(SpecAluMI.getOpcode())
           .addImm(Spec.Imm1)
           .addImm(Spec.Imm2)
+          .addImm(/*alu_first=*/0)
+          .addReg(IA64::P0);
+  MIB.cloneMemRefs(SpecLoadMI);
+  return {MIB.getInstr(), /*NeedsRecoveryBlock=*/true};
+}
+
+bool IA64InstrInfo::canSpeculateAddrLoadChain(const MachineInstr &AddrMI,
+                                              const MachineInstr &LoadMI,
+                                              Register CheckedBaseReg) const {
+  if (!CheckedBaseReg.isVirtual() || isPredicated(AddrMI))
+    return false;
+  if (!canSpeculateLoad(LoadMI, SpecLoadKind::ControlSpec))
+    return false;
+  const MachineBasicBlock *MBB = LoadMI.getParent();
+  if (!MBB || !MBB->getParent())
+    return false;
+  const MachineRegisterInfo &MRI = MBB->getParent()->getRegInfo();
+
+  // Address-then-load recovery replays `AluOp DstReg = f(BaseReg, ...)` then
+  // `ldX DstReg = [DstReg]`, which requires a GR load destination.
+  Register LoadDstReg = LoadMI.getOperand(0).getReg();
+  if (!LoadDstReg.isVirtual() ||
+      !IA64::GRRegClass.hasSubClassEq(MRI.getRegClass(LoadDstReg)))
+    return false;
+  if (!IA64::GRRegClass.hasSubClassEq(MRI.getRegClass(CheckedBaseReg)))
+    return false;
+
+  ReplayALUSpec Spec;
+  if (!analyzeNaTPropagatingReplayALU(AddrMI, CheckedBaseReg, Spec))
+    return false;
+  Register AddrDstReg = AddrMI.getOperand(0).getReg();
+  if (AddrDstReg != LoadMI.getOperand(1).getReg() ||
+      !IA64::GRRegClass.hasSubClassEq(MRI.getRegClass(AddrDstReg)))
+    return false;
+  if (Spec.IsRegReg && Spec.OtherReg.isValid()) {
+    if (Spec.OtherReg.isPhysical())
+      return Spec.OtherReg == IA64::R0;
+    if (!IA64::GRRegClass.hasSubClassEq(MRI.getRegClass(Spec.OtherReg)))
+      return false;
+  }
+  return true;
+}
+
+TargetInstrInfo::SpeculativeCheckInfo
+IA64InstrInfo::createSpeculativeAddrLoadCheck(
+    MachineBasicBlock &HomeBB, MachineBasicBlock::iterator HomePos,
+    MachineInstr &SpecAddrMI, MachineInstr &SpecLoadMI, Register CheckedBaseReg,
+    SpecLoadKind Kind) const {
+  if (Kind != SpecLoadKind::ControlSpec || !CheckedBaseReg.isVirtual())
+    return {};
+  const IA64::SpecLoadEntry *Entry =
+      IA64::lookupSpecLoadByControlSpec(SpecLoadMI.getOpcode());
+  if (!Entry || Entry->Base == 0)
+    return {};
+
+  Register LoadVal = SpecLoadMI.getOperand(0).getReg();
+  ReplayALUSpec Spec;
+  if (!LoadVal.isVirtual() ||
+      !analyzeNaTPropagatingReplayALU(SpecAddrMI, CheckedBaseReg, Spec))
+    return {};
+
+  MachineFunction &MF = *HomeBB.getParent();
+  MachineRegisterInfo &MRI = MF.getRegInfo();
+  const TargetRegisterClass *RC = MRI.getRegClass(LoadVal);
+  if (!IA64::GRRegClass.hasSubClassEq(RC))
+    return {};
+  Register CheckedVal = MRI.createVirtualRegister(RC);
+
+  for (MachineOperand &MO : llvm::make_early_inc_range(MRI.use_operands(LoadVal))) {
+    MO.setReg(CheckedVal);
+    if (!MO.isDebug())
+      MO.setIsKill(false);
+  }
+
+  MRI.clearKillFlags(CheckedBaseReg);
+  if (Spec.IsRegReg && Spec.OtherReg.isVirtual())
+    MRI.clearKillFlags(Spec.OtherReg);
+
+  DebugLoc DL = SpecLoadMI.getDebugLoc();
+  if (!DL)
+    DL = SpecAddrMI.getDebugLoc();
+
+  if (Spec.IsRegReg) {
+    MachineInstrBuilder MIB =
+        BuildMI(HomeBB, HomePos, DL, get(IA64::PSEUDO_CHK_S_CHAIN_REG_GR),
+                CheckedVal)
+            .addReg(LoadVal)
+            .addReg(CheckedBaseReg)
+            .addReg(Spec.OtherReg)
+            .addImm(Entry->Base)
+            .addImm(SpecAddrMI.getOpcode())
+            .addImm(Spec.Imm1)
+            .addImm(Spec.RegPos)
+            .addImm(/*alu_first=*/1)
+            .addReg(IA64::P0);
+    MIB.cloneMemRefs(SpecLoadMI);
+    return {MIB.getInstr(), /*NeedsRecoveryBlock=*/true};
+  }
+
+  MachineInstrBuilder MIB =
+      BuildMI(HomeBB, HomePos, DL, get(IA64::PSEUDO_CHK_S_CHAIN_IMM_GR),
+              CheckedVal)
+          .addReg(LoadVal)
+          .addReg(CheckedBaseReg)
+          .addImm(Entry->Base)
+          .addImm(SpecAddrMI.getOpcode())
+          .addImm(Spec.Imm1)
+          .addImm(Spec.Imm2)
+          .addImm(/*alu_first=*/1)
           .addReg(IA64::P0);
   MIB.cloneMemRefs(SpecLoadMI);
   return {MIB.getInstr(), /*NeedsRecoveryBlock=*/true};

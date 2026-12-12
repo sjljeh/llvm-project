@@ -84,6 +84,8 @@ STATISTIC(NumSafeLoadsHoisted,
           "Number of fault-free loads hoisted");
 STATISTIC(NumControlSpecLoadsHoisted,
           "Number of control-speculative loads hoisted (ld.s)");
+STATISTIC(NumMultiHopSpecLoadsHoisted,
+          "Number of multi-hop control-speculative pointer-chase loads hoisted");
 STATISTIC(NumSpecALUChainsHoisted,
           "Number of speculative dependent-ALU chains hoisted above chk.s");
 STATISTIC(NumDataSpecLoadsHoisted,
@@ -150,23 +152,28 @@ static cl::opt<unsigned> RegionSchedMaxControlSpecPerBlock(
     "region-sched-max-control-spec-per-block", cl::init(8), cl::Hidden,
     cl::desc("Maximum control-speculative loads hoisted into one block"));
 
+static cl::opt<unsigned> RegionSchedMaxMultiHopSpecPerBlock(
+    "region-sched-max-multihop-spec-per-block", cl::init(3), cl::Hidden,
+    cl::desc("Maximum multi-hop control-speculative pointer-chase loads "
+             "hoisted into one destination block"));
+
 static cl::opt<bool> RegionSchedEnableDataSpec(
     "region-sched-enable-data-spec", cl::init(true), cl::Hidden,
     cl::desc("Enable pre-RA SSA data and combined load speculation "
              "(ld.a / ld.sa / inline ld.c)"));
 
 static cl::opt<unsigned> RegionSchedDataSpecMinProbPct(
-    "region-sched-data-spec-min-prob-pct", cl::init(25), cl::Hidden,
+    "region-sched-data-spec-min-prob-pct", cl::init(20), cl::Hidden,
     cl::desc("Minimum cumulative reachability probability (%) to hoist a "
              "cross-block data-speculative load (ld.a)"));
 
 static cl::opt<unsigned> RegionSchedControlDataSpecMinProbPct(
-    "region-sched-control-data-spec-min-prob-pct", cl::init(30), cl::Hidden,
+    "region-sched-control-data-spec-min-prob-pct", cl::init(25), cl::Hidden,
     cl::desc("Minimum cumulative reachability probability (%) to hoist a "
              "combined control+data speculative load (ld.sa)"));
 
 static cl::opt<unsigned> RegionSchedMaxDataSpecPerBlock(
-    "region-sched-max-data-spec-per-block", cl::init(8), cl::Hidden,
+    "region-sched-max-data-spec-per-block", cl::init(10), cl::Hidden,
     cl::desc("Maximum cross-block data/combined speculative loads hoisted into "
              "one destination block"));
 
@@ -181,7 +188,7 @@ static cl::opt<unsigned> RegionSchedIntraFPMinSep(
              "intra-block high-latency/FP load (ld.a)"));
 
 static cl::opt<unsigned> RegionSchedMaxIntraDataSpecPerBlock(
-    "region-sched-max-intra-data-spec-per-block", cl::init(12), cl::Hidden,
+    "region-sched-max-intra-data-spec-per-block", cl::init(24), cl::Hidden,
     cl::desc("Maximum intra-block data-speculative loads advanced per block"));
 
 static cl::opt<bool> RegionSchedEnableSiblingMerge(
@@ -215,12 +222,33 @@ struct PathSummary {
   SmallVector<const MachineInstr *, 16> InterveningStores;
 };
 
+/// Mapping from a checked speculative load result in a dominated block back to
+/// its unchecked speculative vreg already hoisted into B_dst.
+struct SpecCheckedDef {
+  Register SpecReg;
+  unsigned ReadyCycle = 0;
+  unsigned ChainDepth = 1;
+};
+
+/// Plan for hoisting a multi-hop control-speculative pointer-chase load
+/// (`ld.s -> ld.s` or `ld.s -> addr-ALU -> ld.s`) into B_dst.
+struct SpecHopPlan {
+  bool Active = false;
+  MachineInstr *AddrMI = nullptr;
+  Register CheckedBaseReg;
+  Register SpecBaseReg;
+  unsigned AddrEndCycle = 0;
+  unsigned LoadStartCycle = 0;
+  unsigned ChainDepth = 1;
+};
+
 /// Scheduling state for the current destination block B_dst.
 struct DstBlockState {
   MachineBasicBlock *MBB = nullptr;
   MachineBasicBlock::iterator SafeInsertPt;
   DenseSet<const MachineInstr *> InstsBeforeInsertPt;
   DenseSet<Register> UncheckedSpecVRegs;
+  DenseMap<Register, SpecCheckedDef> CheckedToSpec;
   DenseMap<Register, unsigned> LocalReadyCycle;
   DenseMap<Register, unsigned> HoistChainDepth;
   unsigned NumOps = 0;
@@ -228,6 +256,7 @@ struct DstBlockState {
   unsigned FreeSlots = 0;
   unsigned HoistedCount = 0;
   unsigned ControlSpecCount = 0;
+  unsigned MultiHopSpecCount = 0;
   unsigned DataSpecCount = 0;
   bool Valid = false;
 };
@@ -261,6 +290,7 @@ struct ScoredCandidate {
   unsigned StartCycle = 0;
   unsigned EndCycle = 1;
   double Priority = -1e9;
+  SpecHopPlan HopPlan;
   SmallVector<std::pair<int, int>, 4> PSetDeltas;
 };
 
@@ -429,9 +459,14 @@ class MachineRegionSchedulerImpl {
 
   bool checkDataReadiness(const MachineInstr &MI, const DstBlockState &Dst,
                           unsigned &OutChainDepth) const;
+  bool checkSpeculativeLoadReadiness(const EligibleInst &Cand,
+                                     const DstBlockState &Dst,
+                                     ArrayRef<EligibleInst> Eligible,
+                                     SpecHopPlan &OutPlan) const;
   bool scoreCandidate(const EligibleInst &Cand, unsigned EligibleIdx,
                       const DstBlockState &Dst, const PathSummary &Path,
-                      unsigned ChainDepth, ScoredCandidate &OutScored) const;
+                      unsigned ChainDepth, const SpecHopPlan &HopPlan,
+                      ScoredCandidate &OutScored) const;
   MachineInstr *findSpecDependentALU(const EligibleInst &Cand,
                                      const ScoredCandidate &Scored,
                                      const DstBlockState &Dst,
@@ -1215,14 +1250,203 @@ bool MachineRegionSchedulerImpl::checkDataReadiness(
   return OutChainDepth <= RegionSchedMaxChainDepth;
 }
 
+bool MachineRegionSchedulerImpl::checkSpeculativeLoadReadiness(
+    const EligibleInst &Cand, const DstBlockState &Dst,
+    ArrayRef<EligibleInst> Eligible, SpecHopPlan &OutPlan) const {
+  OutPlan = SpecHopPlan();
+  if (!Cand.IsLoad ||
+      Cand.SpecKind != TargetInstrInfo::SpecLoadKind::ControlSpec ||
+      Dst.CheckedToSpec.empty())
+    return false;
+
+  const MachineInstr &LoadMI = *Cand.MI;
+  Register BaseReg = TII.getSpecLoadBaseReg(LoadMI);
+  if (!BaseReg.isVirtual())
+    return false;
+
+  // Verify BaseReg is the only unready virtual operand of LoadMI.
+  for (const MachineOperand &MO : LoadMI.all_uses()) {
+    if (!MO.isReg() || !MO.getReg().isVirtual() || MO.isUndef())
+      continue;
+    Register U = MO.getReg();
+    if (U == BaseReg)
+      continue;
+    const MachineInstr *DefMI = MRI.getUniqueVRegDef(U);
+    if (!DefMI)
+      return false;
+    const MachineBasicBlock *DefBB = DefMI->getParent();
+    if (DefBB == Dst.MBB) {
+      if (!Dst.InstsBeforeInsertPt.contains(DefMI))
+        return false;
+    } else if (!MDT.properlyDominates(DefBB, Dst.MBB)) {
+      return false;
+    }
+  }
+
+  // Case 1: Direct multi-hop (`ld.s -> ld.s` or `(ld.s+addr) -> ld.s`):
+  // BaseReg is directly the checked output of a ControlSpec load already
+  // hoisted into DstBB.
+  if (auto CIt = Dst.CheckedToSpec.find(BaseReg);
+      CIt != Dst.CheckedToSpec.end()) {
+    unsigned Depth = CIt->second.ChainDepth + 1;
+    if (Depth > RegionSchedMaxChainDepth)
+      return false;
+    OutPlan.Active = true;
+    OutPlan.CheckedBaseReg = BaseReg;
+    OutPlan.SpecBaseReg = CIt->second.SpecReg;
+    OutPlan.LoadStartCycle = CIt->second.ReadyCycle;
+    OutPlan.ChainDepth = Depth;
+    return true;
+  }
+
+  // Case 2: Address-ALU multi-hop (`ld.s -> addr-ALU -> ld.s`):
+  // BaseReg is defined by a single-use pure address op in HomeBB consuming a
+  // checked pointer in Dst.CheckedToSpec.
+  MachineInstr *AddrMI = MRI.getUniqueVRegDef(BaseReg);
+  MachineBasicBlock *HomeBB = Cand.HomeBB;
+  if (!AddrMI || AddrMI->getParent() != HomeBB ||
+      !MRI.hasOneNonDBGUse(BaseReg))
+    return false;
+  if (AddrMI->isPHI() || AddrMI->isDebugInstr() || AddrMI->isMetaInstruction() ||
+      AddrMI->isPosition() || AddrMI->isLabel() || AddrMI->isTerminator() ||
+      AddrMI->isBranch() || AddrMI->isReturn() || AddrMI->isCall() ||
+      AddrMI->isInlineAsm() || AddrMI->isConvergent() ||
+      AddrMI->hasUnmodeledSideEffects() || AddrMI->isBundled() ||
+      AddrMI->mayLoadOrStore() || AddrMI->isCopy() || AddrMI->isTransient() ||
+      AddrMI->mayRaiseFPException())
+    return false;
+
+  for (const EligibleInst &E : Eligible) {
+    if (E.MI == AddrMI && E.Hoisted)
+      return false;
+  }
+
+  // Verify AddrMI strictly precedes LoadMI in HomeBB without intervening calls
+  // or call-frame/physreg barriers.
+  unsigned SetupOpc = TII.getCallFrameSetupOpcode();
+  unsigned DestroyOpc = TII.getCallFrameDestroyOpcode();
+  bool FoundLoadAfterAddr = false;
+  for (MachineBasicBlock::const_iterator
+           It = std::next(static_cast<const MachineInstr *>(AddrMI)->getIterator()),
+           End = HomeBB->end();
+       It != End; ++It) {
+    if (&*It == &LoadMI) {
+      FoundLoadAfterAddr = true;
+      break;
+    }
+    if (It->isDebugInstr() || It->isMetaInstruction() || It->isPosition())
+      continue;
+    unsigned Opc = It->getOpcode();
+    if (It->isCall() ||
+        (!HasReservedCallFrame && (Opc == SetupOpc || Opc == DestroyOpc)) ||
+        isPhysRegBarrierInst(*It, TII, HasReservedCallFrame))
+      return false;
+  }
+  if (!FoundLoadAfterAddr)
+    return false;
+
+  if (!TII.isSafeToSpeculateALU(*AddrMI) ||
+      !TII.isSafeToMove(*AddrMI, HomeBB, MF) ||
+      TII.isSchedulingBoundary(*AddrMI, HomeBB, MF))
+    return false;
+
+  // Verify AddrMI has single live virtual def == BaseReg, exactly one virtual
+  // use in Dst.CheckedToSpec, and all other uses ready & non-NaT in DstBB.
+  Register CheckedBaseReg;
+  SpecCheckedDef CheckedDef;
+  unsigned AddrStart = 0;
+  bool SawBaseDef = false;
+  for (const MachineOperand &MO : AddrMI->operands()) {
+    if (MO.isRegMask() || MO.isFI())
+      return false;
+    if (!MO.isReg() || !MO.getReg().isValid())
+      continue;
+    Register Reg = MO.getReg();
+    if (MO.isDef()) {
+      if (Reg.isPhysical()) {
+        if (!MO.isDead() || MO.isEarlyClobber() ||
+            !TRI.isConstantPhysReg(Reg.asMCReg()))
+          return false;
+        continue;
+      }
+      if (SawBaseDef || Reg != BaseReg || MO.isDead() ||
+          !TII.isSafeToMoveRegClassDefs(MRI.getRegClass(Reg)))
+        return false;
+      SawBaseDef = true;
+      continue;
+    }
+    if (MO.isUndef())
+      return false;
+    if (Reg.isPhysical()) {
+      if (!TRI.isConstantPhysReg(Reg.asMCReg()))
+        return false;
+      continue;
+    }
+    if (Dst.UncheckedSpecVRegs.contains(Reg))
+      return false;
+    if (auto CIt = Dst.CheckedToSpec.find(Reg);
+        CIt != Dst.CheckedToSpec.end()) {
+      if (CheckedBaseReg.isValid())
+        return false; // Reject two speculative inputs or duplicate use.
+      CheckedBaseReg = Reg;
+      CheckedDef = CIt->second;
+      AddrStart = std::max(AddrStart, CheckedDef.ReadyCycle);
+      continue;
+    }
+    const MachineInstr *DefMI = MRI.getUniqueVRegDef(Reg);
+    if (!DefMI)
+      return false;
+    const MachineBasicBlock *DefBB = DefMI->getParent();
+    if (DefBB == Dst.MBB) {
+      if (!Dst.InstsBeforeInsertPt.contains(DefMI))
+        return false;
+      if (auto RIt = Dst.LocalReadyCycle.find(Reg);
+          RIt != Dst.LocalReadyCycle.end())
+        AddrStart = std::max(AddrStart, RIt->second);
+    } else if (!MDT.properlyDominates(DefBB, Dst.MBB)) {
+      return false;
+    }
+  }
+  if (!SawBaseDef || !CheckedBaseReg.isValid())
+    return false;
+
+  unsigned Depth = CheckedDef.ChainDepth + 2;
+  if (Depth > RegionSchedMaxChainDepth)
+    return false;
+  if (!TII.canSpeculateAddrLoadChain(*AddrMI, LoadMI, CheckedBaseReg))
+    return false;
+
+  unsigned AddrLat =
+      std::max(1u, getModelInstrLatency(SchedModel, MF.getSubtarget(), *AddrMI));
+  OutPlan.Active = true;
+  OutPlan.AddrMI = AddrMI;
+  OutPlan.CheckedBaseReg = CheckedBaseReg;
+  OutPlan.SpecBaseReg = CheckedDef.SpecReg;
+  OutPlan.AddrEndCycle = AddrStart + AddrLat;
+  OutPlan.LoadStartCycle = OutPlan.AddrEndCycle;
+  OutPlan.ChainDepth = Depth;
+  return true;
+}
+
 bool MachineRegionSchedulerImpl::scoreCandidate(
     const EligibleInst &Cand, unsigned EligibleIdx, const DstBlockState &Dst,
-    const PathSummary &Path, unsigned ChainDepth,
+    const PathSummary &Path, unsigned ChainDepth, const SpecHopPlan &HopPlan,
     ScoredCandidate &OutScored) const {
   const MachineInstr &MI = *Cand.MI;
   const bool IsControlSpec =
       Cand.SpecKind == TargetInstrInfo::SpecLoadKind::ControlSpec;
   const bool IsDataSpec = isDataSpecKind(Cand.SpecKind);
+  if (HopPlan.Active) {
+    if (Dst.MultiHopSpecCount >= RegionSchedMaxMultiHopSpecPerBlock)
+      return false;
+    if (Cand.Prob < 0.50)
+      return false;
+    unsigned NeededOps = HopPlan.AddrMI ? 2u : 1u;
+    if (Dst.HoistedCount + NeededOps > RegionSchedMaxHoistPerBlock)
+      return false;
+    if (Cand.Prob < 0.80 && Dst.FreeSlots < NeededOps)
+      return false;
+  }
   if (IsControlSpec &&
       Dst.ControlSpecCount >= RegionSchedMaxControlSpecPerBlock)
     return false;
@@ -1291,8 +1515,10 @@ bool MachineRegionSchedulerImpl::scoreCandidate(
   // chains (which would slow down the untaken / early-exit path).
   unsigned Lat =
       std::max(1u, getModelInstrLatency(SchedModel, MF.getSubtarget(), MI));
-  unsigned StartCycle = 0;
+  unsigned StartCycle = HopPlan.Active ? HopPlan.LoadStartCycle : 0u;
   for (Register VReg : UniqueUses) {
+    if (HopPlan.Active && VReg == HopPlan.CheckedBaseReg)
+      continue;
     if (auto CIt = Dst.LocalReadyCycle.find(VReg);
         CIt != Dst.LocalReadyCycle.end()) {
       StartCycle = std::max(StartCycle, CIt->second);
@@ -1308,7 +1534,10 @@ bool MachineRegionSchedulerImpl::scoreCandidate(
   const double MinCycleExtProb =
       static_cast<double>(RegionSchedCycleExtProbPct) / 100.0;
   if (CycleExt > 0) {
-    if (Cand.IsLoad) {
+    if (HopPlan.Active) {
+      if (Cand.Prob < 0.80)
+        return false;
+    } else if (Cand.IsLoad) {
       if (Cand.SpecKind != TargetInstrInfo::SpecLoadKind::None) {
         // When DstBB has open issue slots (e.g., a 1-cycle cmp+br.cond block),
         // permit a 1-cycle extension for a dependent speculative load chain.
@@ -1408,7 +1637,7 @@ bool MachineRegionSchedulerImpl::scoreCandidate(
   else if (Cand.SpecKind == TargetInstrInfo::SpecLoadKind::ControlDataSpec)
     SpecCost = 0.65;
   else if (Cand.SpecKind == TargetInstrInfo::SpecLoadKind::ControlSpec)
-    SpecCost = 1.0;
+    SpecCost = HopPlan.Active ? 1.35 : 1.0;
   double Priority =
       CritHeight * Cand.Prob + SlotBonus - RegPenalty - ChainPenalty - SpecCost;
 
@@ -1420,6 +1649,7 @@ bool MachineRegionSchedulerImpl::scoreCandidate(
   OutScored.StartCycle = StartCycle;
   OutScored.EndCycle = EndCycle;
   OutScored.Priority = Priority;
+  OutScored.HopPlan = HopPlan;
   return true;
 }
 
@@ -1539,11 +1769,22 @@ MachineInstr *MachineRegionSchedulerImpl::findSpecDependentALU(
   unsigned AluLat =
       std::max(1u, getModelInstrLatency(SchedModel, MF.getSubtarget(), AluMI));
   unsigned AluEnd = AluStart + AluLat;
-  // Only hoist a speculative dependent ALU op above chk.s when it fits inside
-  // DstBB's existing critical depth for free (zero cycle extension on DstBB,
-  // hiding the ALU latency in DstBB's later cycles rather than adding an extra
-  // cycle to a 1-cycle guard block).
-  if (AluEnd > Dst.CritDepth)
+  // Allow a 1-cycle extension when the speculative dependent ALU computes an
+  // address directly feeding another load in HomeBB on a likely path (unlocks
+  // multi-hop pointer chasing including FP loads); otherwise require zero cycle
+  // extension on DstBB.
+  bool FeedsHomeLoad = false;
+  for (const MachineInstr &User : MRI.use_nodbg_instructions(AluDstReg)) {
+    if (User.getParent() == HomeBB && User.mayLoad()) {
+      FeedsHomeLoad = true;
+      break;
+    }
+  }
+  unsigned MaxAluEnd =
+      (FeedsHomeLoad && Dst.FreeSlots > 0 && Cand.Prob >= 0.45)
+          ? (Dst.CritDepth + 1)
+          : Dst.CritDepth;
+  if (AluEnd > MaxAluEnd)
     return nullptr;
 
   OutAluEndCycle = AluEnd;
@@ -1556,19 +1797,23 @@ void MachineRegionSchedulerImpl::hoistInstruction(
   MachineInstr *MI = Cand.MI;
   MachineBasicBlock *HomeBB = Cand.HomeBB;
   MachineBasicBlock *DstBB = Dst.MBB;
+  const SpecHopPlan &HopPlan = Scored.HopPlan;
 
   LLVM_DEBUG(dbgs() << "MachineRegionScheduler: hoisting from %bb."
                     << HomeBB->getNumber() << " into %bb." << DstBB->getNumber()
                     << " (P=" << Cand.Prob << ", prio=" << Scored.Priority
-                    << ", chain=" << Scored.ChainDepth << "): " << *MI);
+                    << ", chain=" << Scored.ChainDepth
+                    << ", multiHop=" << HopPlan.Active << "): " << *MI);
 
-  // Check if a control-speculative load can also hoist its single-use
+  // Check if a 1-hop control-speculative load can also hoist its single-use
   // NaT-propagating dependent ALU instruction in HomeBB above chk.s.
   unsigned ChainAluEndCycle = 0;
   MachineInstr *ChainAluMI =
-      findSpecDependentALU(Cand, Scored, Dst, Eligible, ChainAluEndCycle);
+      HopPlan.Active
+          ? nullptr
+          : findSpecDependentALU(Cand, Scored, Dst, Eligible, ChainAluEndCycle);
 
-  // Clear kill flags on all uses of MI's (and ChainAluMI's) virtual source
+  // Clear kill flags on all uses of MI's (and chained ALU's) virtual source
   // operands across the function so moving earlier never leaves stale kills.
   auto clearUsesKillFlags = [&](MachineInstr &Inst) {
     for (MachineOperand &MO : Inst.all_uses()) {
@@ -1582,6 +1827,14 @@ void MachineRegionSchedulerImpl::hoistInstruction(
   clearUsesKillFlags(*MI);
   if (ChainAluMI)
     clearUsesKillFlags(*ChainAluMI);
+  if (HopPlan.Active) {
+    if (HopPlan.AddrMI)
+      clearUsesKillFlags(*HopPlan.AddrMI);
+    if (HopPlan.SpecBaseReg.isVirtual())
+      MRI.clearKillFlags(HopPlan.SpecBaseReg);
+    if (HopPlan.CheckedBaseReg.isVirtual())
+      MRI.clearKillFlags(HopPlan.CheckedBaseReg);
+  }
 
   const bool IsSpecLoad =
       Cand.SpecKind != TargetInstrInfo::SpecLoadKind::None;
@@ -1596,7 +1849,24 @@ void MachineRegionSchedulerImpl::hoistInstruction(
     (void)Converted;
   }
 
-  // Splice MI (and ChainAluMI if present) into DstBB right before SafeInsertPt.
+  if (HopPlan.Active && !HopPlan.AddrMI) {
+    bool Rewrote = TII.rewriteSpecLoadBaseReg(*MI, HopPlan.CheckedBaseReg,
+                                              HopPlan.SpecBaseReg);
+    assert(Rewrote && "rewriteSpecLoadBaseReg() failed on multi-hop load");
+    (void)Rewrote;
+  }
+
+  // Splice AddrMI (if multi-hop addr+load), MI, and ChainAluMI into DstBB
+  // right before SafeInsertPt.
+  if (HopPlan.Active && HopPlan.AddrMI) {
+    Register AddrDstReg = HopPlan.AddrMI->getOperand(0).getReg();
+    for (MachineOperand &MO :
+         llvm::make_early_inc_range(MRI.use_operands(AddrDstReg))) {
+      if (MO.isDebug())
+        MO.setReg(Register());
+    }
+    DstBB->splice(Dst.SafeInsertPt, HomeBB, HopPlan.AddrMI);
+  }
   DstBB->splice(Dst.SafeInsertPt, HomeBB, MI);
   if (ChainAluMI) {
     // Invalidate any DBG_VALUE uses of the intermediate speculative load vreg
@@ -1612,17 +1882,33 @@ void MachineRegionSchedulerImpl::hoistInstruction(
 
   // Materialize the SSA-tied check at HomePos BEFORE dropping DebugLoc so the
   // check retains the original home source location.
+  TargetInstrInfo::SpeculativeCheckInfo CheckInfo;
   if (IsSpecLoad) {
-    TargetInstrInfo::SpeculativeCheckInfo CheckInfo;
-    if (ChainAluMI)
+    if (HopPlan.Active && HopPlan.AddrMI) {
+      // Create the address+load chain check while AddrMI still references
+      // CheckedBaseReg so operand-position analysis is unambiguous, then
+      // rewrite AddrMI to consume the speculative SpecBaseReg in DstBB.
+      CheckInfo = TII.createSpeculativeAddrLoadCheck(
+          *HomeBB, HomePos, *HopPlan.AddrMI, *MI, HopPlan.CheckedBaseReg,
+          Cand.SpecKind);
+      for (MachineOperand &MO : HopPlan.AddrMI->all_uses()) {
+        if (MO.isReg() && MO.getReg() == HopPlan.CheckedBaseReg) {
+          MO.setReg(HopPlan.SpecBaseReg);
+          MO.setIsKill(false);
+        }
+      }
+    } else if (HopPlan.Active) {
+      CheckInfo = TII.createSpeculativeCheckWithBase(
+          *HomeBB, HomePos, *MI, Cand.SpecKind, HopPlan.CheckedBaseReg);
+    } else if (ChainAluMI) {
       CheckInfo = TII.createSpeculativeChainCheck(*HomeBB, HomePos, *MI,
                                                   *ChainAluMI, Cand.SpecKind);
-    else
+    } else {
       CheckInfo =
           TII.createSpeculativeCheck(*HomeBB, HomePos, *MI, Cand.SpecKind, {});
+    }
     assert(CheckInfo.CheckMI &&
            "createSpeculativeCheck() must materialize a check instruction");
-    (void)CheckInfo;
   }
 
   // Drop debug location when hoisting speculatively across a branch.
@@ -1630,10 +1916,22 @@ void MachineRegionSchedulerImpl::hoistInstruction(
     MI->setDebugLoc(DebugLoc());
     if (ChainAluMI)
       ChainAluMI->setDebugLoc(DebugLoc());
+    if (HopPlan.Active && HopPlan.AddrMI)
+      HopPlan.AddrMI->setDebugLoc(DebugLoc());
   }
 
   // Update DstBB tracking state.
   Dst.InstsBeforeInsertPt.insert(MI);
+  if (HopPlan.Active && HopPlan.AddrMI) {
+    Dst.InstsBeforeInsertPt.insert(HopPlan.AddrMI);
+    Dst.UncheckedSpecVRegs.insert(HopPlan.AddrMI->getOperand(0).getReg());
+    for (EligibleInst &E : Eligible) {
+      if (E.MI == HopPlan.AddrMI) {
+        E.Hoisted = true;
+        break;
+      }
+    }
+  }
   if (ChainAluMI) {
     Dst.InstsBeforeInsertPt.insert(ChainAluMI);
     Dst.UncheckedSpecVRegs.insert(MI->getOperand(0).getReg());
@@ -1657,6 +1955,19 @@ void MachineRegionSchedulerImpl::hoistInstruction(
     if (MI->getNumOperands() >= 1 && MI->getOperand(0).isReg() &&
         MI->getOperand(0).getReg().isVirtual())
       Dst.UncheckedSpecVRegs.insert(MI->getOperand(0).getReg());
+    if (CheckInfo.CheckMI && CheckInfo.CheckMI->getNumOperands() >= 1 &&
+        CheckInfo.CheckMI->getOperand(0).isReg() &&
+        CheckInfo.CheckMI->getOperand(0).getReg().isVirtual()) {
+      Register CheckedReg = CheckInfo.CheckMI->getOperand(0).getReg();
+      Register FinalSpecReg =
+          ChainAluMI ? ChainAluMI->getOperand(0).getReg()
+                     : MI->getOperand(0).getReg();
+      unsigned FinalReady = ChainAluMI ? ChainAluEndCycle : Scored.EndCycle;
+      unsigned FinalDepth =
+          ChainAluMI ? (Scored.ChainDepth + 1) : Scored.ChainDepth;
+      if (FinalSpecReg.isVirtual())
+        Dst.CheckedToSpec[CheckedReg] = {FinalSpecReg, FinalReady, FinalDepth};
+    }
   } else {
     ++Dst.DataSpecCount;
     recordCrossBlockALAT(*DstBB, Path, *HomeBB);
@@ -1664,6 +1975,11 @@ void MachineRegionSchedulerImpl::hoistInstruction(
   ++Dst.NumOps;
   ++Dst.HoistedCount;
   unsigned DstIssueEnd = Cand.IsLoad ? (Scored.StartCycle + 1) : Scored.EndCycle;
+  if (HopPlan.Active && HopPlan.AddrMI) {
+    ++Dst.NumOps;
+    ++Dst.HoistedCount;
+    DstIssueEnd = std::max(DstIssueEnd, HopPlan.AddrEndCycle);
+  }
   if (ChainAluMI) {
     ++Dst.NumOps;
     ++Dst.HoistedCount;
@@ -1684,6 +2000,12 @@ void MachineRegionSchedulerImpl::hoistInstruction(
   }
 
   ++NumInstsHoisted;
+  if (HopPlan.Active) {
+    ++Dst.MultiHopSpecCount;
+    ++NumMultiHopSpecLoadsHoisted;
+    if (HopPlan.AddrMI)
+      ++NumInstsHoisted;
+  }
   if (ChainAluMI) {
     ++NumInstsHoisted;
     ++NumSpecALUChainsHoisted;
@@ -1829,11 +2151,16 @@ bool MachineRegionSchedulerImpl::scheduleDstBlock(const AcyclicRegion &Reg,
         continue;
 
       unsigned ChainDepth = 1;
-      if (!checkDataReadiness(*Cand.MI, Dst, ChainDepth))
-        continue;
+      SpecHopPlan HopPlan;
+      if (!checkDataReadiness(*Cand.MI, Dst, ChainDepth)) {
+        if (!checkSpeculativeLoadReadiness(Cand, Dst, Eligible, HopPlan))
+          continue;
+        ChainDepth = HopPlan.ChainDepth;
+      }
 
       ScoredCandidate Cur;
-      if (!scoreCandidate(Cand, I, Dst, Paths[Cand.PathIdx], ChainDepth, Cur))
+      if (!scoreCandidate(Cand, I, Dst, Paths[Cand.PathIdx], ChainDepth,
+                          HopPlan, Cur))
         continue;
 
       if (!FoundBest || Cur.Priority > Best.Priority) {
@@ -1876,6 +2203,7 @@ bool MachineRegionSchedulerImpl::scheduleIntraBlockDataSpec(
   SmallVector<unsigned, 64> EpochBaseCycle;
   SmallVector<unsigned, 64> EstCycle;
   DenseMap<Register, unsigned> DefPos;
+  DenseMap<Register, unsigned> MinInsertIdx;
   DenseMap<Register, unsigned> VRegReadyCycle;
 
   unsigned FirstNonPHIIdx = 0;
@@ -1936,6 +2264,7 @@ bool MachineRegionSchedulerImpl::scheduleIntraBlockDataSpec(
       for (const MachineOperand &MO : MI.all_defs()) {
         if (MO.isReg() && MO.getReg().isVirtual()) {
           DefPos[MO.getReg()] = Idx;
+          MinInsertIdx[MO.getReg()] = Idx + 1;
           VRegReadyCycle[MO.getReg()] = StartCyc + Lat;
         }
       }
@@ -1943,6 +2272,7 @@ bool MachineRegionSchedulerImpl::scheduleIntraBlockDataSpec(
       for (const MachineOperand &MO : MI.all_defs()) {
         if (MO.isReg() && MO.getReg().isVirtual()) {
           DefPos[MO.getReg()] = Idx;
+          MinInsertIdx[MO.getReg()] = Idx + 1;
           VRegReadyCycle[MO.getReg()] = StartCyc;
         }
       }
@@ -1970,21 +2300,49 @@ bool MachineRegionSchedulerImpl::scheduleIntraBlockDataSpec(
   const unsigned BaseALAT = BlockActiveALAT[MBB.getNumber()];
   const double CapFrac =
       static_cast<double>(RegionSchedPressureCapPct) / 100.0;
-  SmallVector<std::pair<unsigned, unsigned>, 8> ActiveIntervals;
+  struct ActiveALATInterval {
+    unsigned Lo = 0;
+    unsigned Hi = 0;
+    SmallVector<std::pair<int, int>, 4> PSetDeltas;
+  };
+  SmallVector<ActiveALATInterval, 16> ActiveIntervals;
 
   auto maxOverlapInRange = [&](unsigned Lo, unsigned Hi) -> unsigned {
     unsigned MaxOv = 0;
     auto countAt = [&](unsigned Pt) -> unsigned {
       unsigned Cnt = 0;
-      for (auto [A, B] : ActiveIntervals)
-        if (A <= Pt && Pt <= B)
+      for (const ActiveALATInterval &IV : ActiveIntervals)
+        if (IV.Lo <= Pt && Pt <= IV.Hi)
           ++Cnt;
       return Cnt;
     };
     MaxOv = std::max(MaxOv, countAt(Lo));
-    for (auto [A, B] : ActiveIntervals) {
-      if (A >= Lo && A <= Hi)
-        MaxOv = std::max(MaxOv, countAt(A));
+    for (const ActiveALATInterval &IV : ActiveIntervals) {
+      if (IV.Lo >= Lo && IV.Lo <= Hi)
+        MaxOv = std::max(MaxOv, countAt(IV.Lo));
+    }
+    return MaxOv;
+  };
+
+  auto maxOverlapPSetInRange = [&](unsigned Lo, unsigned Hi,
+                                   int PSet) -> unsigned {
+    unsigned MaxOv = 0;
+    auto countAt = [&](unsigned Pt) -> unsigned {
+      unsigned Cnt = 0;
+      for (const ActiveALATInterval &IV : ActiveIntervals) {
+        if (IV.Lo <= Pt && Pt <= IV.Hi) {
+          for (auto [PS, Delta] : IV.PSetDeltas) {
+            if (PS == PSet && Delta > 0)
+              Cnt += static_cast<unsigned>(Delta);
+          }
+        }
+      }
+      return Cnt;
+    };
+    MaxOv = std::max(MaxOv, countAt(Lo));
+    for (const ActiveALATInterval &IV : ActiveIntervals) {
+      if (IV.Lo >= Lo && IV.Lo <= Hi)
+        MaxOv = std::max(MaxOv, countAt(IV.Lo));
     }
     return MaxOv;
   };
@@ -2097,6 +2455,23 @@ bool MachineRegionSchedulerImpl::scheduleIntraBlockDataSpec(
     // that sit after a may-alias store and block hoisting LoadMI above it.
     const unsigned LoadLat = std::max(
         1u, getModelInstrLatency(SchedModel, MF.getSubtarget(), LoadMI));
+    // For low-latency integer loads whose sole non-debug user is a store in
+    // the same block (e.g. unrolled byte/word copy `st; ld; st`), advancing to
+    // `ld.a` + `ld.c.clr` still serializes `ld.c.clr` behind the prior store
+    // while adding an extra M-unit op and live register with no latency gain.
+    // (Conservative target-agnostic heuristic: skips store-address sole uses
+    // as well to avoid target-specific operand-index assumptions.)
+    if (LoadLat < 4 && LoadMI.getNumOperands() >= 1 &&
+        LoadMI.getOperand(0).isReg() && LoadMI.getOperand(0).isDef() &&
+        LoadMI.getOperand(0).getReg().isVirtual()) {
+      Register LoadDst = LoadMI.getOperand(0).getReg();
+      if (MRI.hasOneNonDBGUse(LoadDst)) {
+        const MachineInstr &SoleUser = *MRI.use_nodbg_instructions(LoadDst).begin();
+        if (SoleUser.getParent() == &MBB && SoleUser.mayStore() &&
+            !SoleUser.mayLoad())
+          continue;
+      }
+    }
     SmallVector<unsigned, 2> AddrIndices;
     SmallVector<Register, 8> PendingUses(LoadVirtUses.begin(),
                                          LoadVirtUses.end());
@@ -2105,15 +2480,18 @@ bool MachineRegionSchedulerImpl::scheduleIntraBlockDataSpec(
       unsigned MinIdx = BaseMinIdx;
       OutLatestDefIdx = N;
       for (Register Reg : PendingUses) {
-        auto It = DefPos.find(Reg);
-        if (It == DefPos.end())
+        auto MIt = MinInsertIdx.find(Reg);
+        if (MIt == MinInsertIdx.end())
           continue;
-        unsigned Pos = It->second;
-        if (llvm::is_contained(AddrIndices, Pos))
+        auto DIt = DefPos.find(Reg);
+        unsigned OrigPos = (DIt != DefPos.end()) ? DIt->second : N;
+        if (OrigPos < N && llvm::is_contained(AddrIndices, OrigPos))
           continue;
-        if (Pos + 1 > MinIdx) {
-          MinIdx = Pos + 1;
-          OutLatestDefIdx = Pos;
+        unsigned ReqIdx = MIt->second;
+        if (ReqIdx > MinIdx) {
+          MinIdx = ReqIdx;
+          OutLatestDefIdx =
+              (OrigPos < N && !MovedEarlier[OrigPos]) ? OrigPos : N;
         }
       }
       return MinIdx;
@@ -2132,7 +2510,7 @@ bool MachineRegionSchedulerImpl::scheduleIntraBlockDataSpec(
 
     unsigned LatestDefIdx = N;
     unsigned MinLegalIdx = computeMinIdxFromUses(LatestDefIdx);
-    const unsigned MaxAddrOps = (LoadLat >= 4) ? 2u : 1u;
+    const unsigned MaxAddrOps = (LoadLat >= 4) ? 3u : 2u;
     while (AddrIndices.size() < MaxAddrOps && LatestDefIdx < I &&
            hasStoreBefore(LatestDefIdx) &&
            isHoistableIntraAddrOp(LatestDefIdx, EpochStartIdx[I], I)) {
@@ -2152,38 +2530,6 @@ bool MachineRegionSchedulerImpl::scheduleIntraBlockDataSpec(
       continue;
 
     std::sort(AddrIndices.begin(), AddrIndices.end());
-
-    // Compute earliest cycle at which LoadMI can issue once AddrIndices +
-    // LoadMI are hoisted (bounded below by the current epoch's base cycle).
-    const unsigned EpochFloor = EpochBaseCycle[I];
-    DenseMap<Register, unsigned> TempReady;
-    for (unsigned AIdx : AddrIndices) {
-      const MachineInstr &AMI = *Insts[AIdx];
-      unsigned StartC = EpochFloor;
-      for (const MachineOperand &MO : AMI.all_uses()) {
-        if (!MO.isReg() || !MO.getReg().isVirtual() || MO.isUndef())
-          continue;
-        Register U = MO.getReg();
-        if (auto TIt = TempReady.find(U); TIt != TempReady.end())
-          StartC = std::max(StartC, TIt->second);
-        else if (auto VIt = VRegReadyCycle.find(U); VIt != VRegReadyCycle.end())
-          StartC = std::max(StartC, VIt->second);
-      }
-      unsigned ALat = std::max(
-          1u, getModelInstrLatency(SchedModel, MF.getSubtarget(), AMI));
-      for (const MachineOperand &MO : AMI.all_defs()) {
-        if (MO.isReg() && MO.getReg().isVirtual())
-          TempReady[MO.getReg()] = StartC + ALat;
-      }
-    }
-
-    unsigned HoistReadyCycle = EpochFloor;
-    for (Register U : LoadVirtUses) {
-      if (auto TIt = TempReady.find(U); TIt != TempReady.end())
-        HoistReadyCycle = std::max(HoistReadyCycle, TIt->second);
-      else if (auto VIt = VRegReadyCycle.find(U); VIt != VRegReadyCycle.end())
-        HoistReadyCycle = std::max(HoistReadyCycle, VIt->second);
-    }
 
     // Walk backward from I-1 down to MinLegalIdx collecting advanceable
     // may-alias stores; stop at the first un-advanceable aliasing store or
@@ -2248,16 +2594,45 @@ bool MachineRegionSchedulerImpl::scheduleIntraBlockDataSpec(
         FrameDepth[HoistIdx] != 0)
       continue;
 
+    // Compute earliest cycle at which LoadMI can issue once the actually-moved
+    // AddrIndices + LoadMI are hoisted (bounded below by EpochFloor).
+    const unsigned EpochFloor = EpochBaseCycle[I];
+    DenseMap<Register, unsigned> TempReady;
+    for (unsigned AIdx : AddrIndices) {
+      const MachineInstr &AMI = *Insts[AIdx];
+      unsigned StartC = EpochFloor;
+      for (const MachineOperand &MO : AMI.all_uses()) {
+        if (!MO.isReg() || !MO.getReg().isVirtual() || MO.isUndef())
+          continue;
+        Register U = MO.getReg();
+        if (auto TIt = TempReady.find(U); TIt != TempReady.end())
+          StartC = std::max(StartC, TIt->second);
+        else if (auto VIt = VRegReadyCycle.find(U); VIt != VRegReadyCycle.end())
+          StartC = std::max(StartC, VIt->second);
+      }
+      unsigned ALat = std::max(
+          1u, getModelInstrLatency(SchedModel, MF.getSubtarget(), AMI));
+      for (const MachineOperand &MO : AMI.all_defs()) {
+        if (MO.isReg() && MO.getReg().isVirtual())
+          TempReady[MO.getReg()] = StartC + ALat;
+      }
+    }
+
+    unsigned HoistReadyCycle = EpochFloor;
+    for (Register U : LoadVirtUses) {
+      if (auto TIt = TempReady.find(U); TIt != TempReady.end())
+        HoistReadyCycle = std::max(HoistReadyCycle, TIt->second);
+      else if (auto VIt = VRegReadyCycle.find(U); VIt != VRegReadyCycle.end())
+        HoistReadyCycle = std::max(HoistReadyCycle, VIt->second);
+    }
+
     // Require genuine latency-hiding separation before the last may-alias store
     // so adding inline ld.c.clr hides real pipeline/cache latency instead of
     // stretching a single-cycle st->ld pair.
     const unsigned LastStoreCycle = EstCycle[LastAliasStoreIdx];
-    const unsigned MinSep = (LoadLat >= 4)
-                                ? static_cast<unsigned>(RegionSchedIntraFPMinSep)
-                                : (NumAliasStores >= 2
-                                       ? 1u
-                                       : static_cast<unsigned>(
-                                             RegionSchedIntraIntMinSep));
+    const unsigned MinSep =
+        (LoadLat >= 4) ? static_cast<unsigned>(RegionSchedIntraFPMinSep)
+                       : static_cast<unsigned>(RegionSchedIntraIntMinSep);
     if (LastStoreCycle < HoistReadyCycle + MinSep)
       continue;
 
@@ -2265,8 +2640,9 @@ bool MachineRegionSchedulerImpl::scheduleIntraBlockDataSpec(
     if (BaseALAT + maxOverlapInRange(HoistIdx, I) >= MaxActiveALAT)
       continue;
 
-    // Enforce register-pressure soft cap on MBB (accounting for LoadMI + any
-    // hoisted address ops).
+    // Enforce register-pressure soft cap on MBB using true overlapping
+    // intra-block intervals (non-overlapping advanced loads reuse registers
+    // inside a single call-free epoch and may utilize volatile scratch GRs).
     bool PressureOK = true;
     SmallDenseMap<int, int, 4> IntraPSetDelta;
     auto addDefPressure = [&](const MachineInstr &DefInst) {
@@ -2284,11 +2660,15 @@ bool MachineRegionSchedulerImpl::scheduleIntraBlockDataSpec(
       addDefPressure(*Insts[AIdx]);
 
     for (auto &[PSet, Delta] : IntraPSetDelta) {
-      unsigned Limit = getEffectivePSetLimit(PSet);
+      unsigned RawLimit = TRI.getRegPressureSetLimit(MF, PSet);
+      unsigned EffLimit = getEffectivePSetLimit(PSet);
+      unsigned IntraLimit = std::min(RawLimit, EffLimit + 16u);
       unsigned SoftCap =
-          std::max(1u, static_cast<unsigned>(std::floor(Limit * CapFrac)));
-      if (static_cast<unsigned>(std::max(0, liveAt(MBB.getNumber(), PSet)) +
-                                Delta) > SoftCap) {
+          std::max(1u, static_cast<unsigned>(std::floor(IntraLimit * CapFrac)));
+      unsigned Overlap = maxOverlapPSetInRange(HoistIdx, I, PSet);
+      if (static_cast<unsigned>(std::max(0, liveAt(MBB.getNumber(), PSet))) +
+              Overlap + static_cast<unsigned>(Delta) >
+          SoftCap) {
         PressureOK = false;
         break;
       }
@@ -2319,7 +2699,7 @@ bool MachineRegionSchedulerImpl::scheduleIntraBlockDataSpec(
       MovedEarlier[AIdx] = true;
       for (const MachineOperand &MO : AMI->all_defs()) {
         if (MO.isReg() && MO.getReg().isVirtual()) {
-          DefPos[MO.getReg()] = HoistIdx;
+          MinInsertIdx[MO.getReg()] = HoistIdx;
           if (auto TIt = TempReady.find(MO.getReg()); TIt != TempReady.end())
             VRegReadyCycle[MO.getReg()] = TIt->second;
         }
@@ -2356,14 +2736,18 @@ bool MachineRegionSchedulerImpl::scheduleIntraBlockDataSpec(
     for (const MachineOperand &MO : CheckInfo.CheckMI->all_defs()) {
       if (MO.isReg() && MO.getReg().isVirtual()) {
         DefPos[MO.getReg()] = I;
+        MinInsertIdx[MO.getReg()] = I + 1;
         VRegReadyCycle[MO.getReg()] =
             std::max(EstCycle[I], HoistReadyCycle + LoadLat);
       }
     }
 
-    ActiveIntervals.push_back({HoistIdx, I});
+    ActiveALATInterval NewIV;
+    NewIV.Lo = HoistIdx;
+    NewIV.Hi = I;
     for (auto &[PSet, Delta] : IntraPSetDelta)
-      liveAt(MBB.getNumber(), PSet) += Delta;
+      NewIV.PSetDeltas.push_back({PSet, Delta});
+    ActiveIntervals.push_back(std::move(NewIV));
 
     ++IntraHoisted;
     ++NumIntraDataSpecLoadsHoisted;

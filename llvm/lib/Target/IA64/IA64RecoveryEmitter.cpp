@@ -76,8 +76,8 @@ static bool isChkSChainRegOpc(unsigned Opc) {
 }
 
 static MCInst buildReplayAluImmMCInst(unsigned AluOpc, MCRegister DstReg,
-                                      int64_t Imm1, int64_t Imm2,
-                                      uint8_t &OutUnit) {
+                                      MCRegister SrcReg, int64_t Imm1,
+                                      int64_t Imm2, uint8_t &OutUnit) {
   switch (AluOpc) {
   case IA64::ADDS:
   case IA64::ADDP4_IMM:
@@ -90,14 +90,14 @@ static MCInst buildReplayAluImmMCInst(unsigned AluOpc, MCRegister DstReg,
     return MCInstBuilder(AluOpc)
         .addReg(DstReg)
         .addImm(Imm1)
-        .addReg(DstReg)
+        .addReg(SrcReg)
         .addReg(IA64::P0);
   case IA64::EXTR:
   case IA64::EXTR_U:
     OutUnit = IA64::UnitI;
     return MCInstBuilder(AluOpc)
         .addReg(DstReg)
-        .addReg(DstReg)
+        .addReg(SrcReg)
         .addImm(Imm1)
         .addImm(Imm2)
         .addReg(IA64::P0);
@@ -108,17 +108,18 @@ static MCInst buildReplayAluImmMCInst(unsigned AluOpc, MCRegister DstReg,
   case IA64::SXT2:
   case IA64::SXT4:
     OutUnit = IA64::UnitI;
-    return MCInstBuilder(AluOpc).addReg(DstReg).addReg(DstReg).addReg(IA64::P0);
+    return MCInstBuilder(AluOpc).addReg(DstReg).addReg(SrcReg).addReg(IA64::P0);
   default:
     llvm_unreachable("Unsupported immediate ALU opcode in PSEUDO_CHK_S_CHAIN");
   }
 }
 
 static MCInst buildReplayAluRegMCInst(unsigned AluOpc, MCRegister DstReg,
-                                      MCRegister OtherReg, int64_t Imm1,
-                                      int64_t RegPos, uint8_t &OutUnit) {
-  MCRegister R2 = (RegPos == 0) ? DstReg : OtherReg;
-  MCRegister R3 = (RegPos == 0) ? OtherReg : DstReg;
+                                      MCRegister SrcReg, MCRegister OtherReg,
+                                      int64_t Imm1, int64_t RegPos,
+                                      uint8_t &OutUnit) {
+  MCRegister R2 = (RegPos == 0) ? SrcReg : OtherReg;
+  MCRegister R3 = (RegPos == 0) ? OtherReg : SrcReg;
   switch (AluOpc) {
   case IA64::ADD:
   case IA64::SUB:
@@ -234,17 +235,20 @@ unsigned IA64RecoveryEmitter::lowerChkSPseudo(
 
   RecoveryStub Stub;
   if (IsChainImm) {
-    assert(MI.getNumOperands() >= 8 && "Malformed PSEUDO_CHK_S_CHAIN_IMM_*");
+    assert(MI.getNumOperands() >= 9 && "Malformed PSEUDO_CHK_S_CHAIN_IMM_*");
     OrigLoadOpc = static_cast<unsigned>(MI.getOperand(3).getImm());
     unsigned AluOpc = static_cast<unsigned>(MI.getOperand(4).getImm());
     int64_t Imm1 = MI.getOperand(5).getImm();
     int64_t Imm2 = MI.getOperand(6).getImm();
-    QPReg = MI.getOperand(7).getReg().asMCReg();
+    bool AluFirst = MI.getOperand(7).getImm() != 0;
+    QPReg = MI.getOperand(8).getReg().asMCReg();
     Stub.HasReplayAlu = true;
-    Stub.ReplayAluInst =
-        buildReplayAluImmMCInst(AluOpc, DstReg, Imm1, Imm2, Stub.ReplayAluUnit);
+    Stub.ReplayAluBeforeLoad = AluFirst;
+    MCRegister AluSrcReg = AluFirst ? BaseReg : DstReg;
+    Stub.ReplayAluInst = buildReplayAluImmMCInst(AluOpc, DstReg, AluSrcReg,
+                                                 Imm1, Imm2, Stub.ReplayAluUnit);
   } else if (IsChainReg) {
-    assert(MI.getNumOperands() >= 9 && "Malformed PSEUDO_CHK_S_CHAIN_REG_*");
+    assert(MI.getNumOperands() >= 10 && "Malformed PSEUDO_CHK_S_CHAIN_REG_*");
     MCRegister OtherReg = MI.getOperand(3).getReg().asMCReg();
     assert(DstReg != OtherReg &&
            "PSEUDO_CHK_S_CHAIN_REG_* destination must not clobber other reg");
@@ -252,10 +256,13 @@ unsigned IA64RecoveryEmitter::lowerChkSPseudo(
     unsigned AluOpc = static_cast<unsigned>(MI.getOperand(5).getImm());
     int64_t Imm1 = MI.getOperand(6).getImm();
     int64_t RegPos = MI.getOperand(7).getImm();
-    QPReg = MI.getOperand(8).getReg().asMCReg();
+    bool AluFirst = MI.getOperand(8).getImm() != 0;
+    QPReg = MI.getOperand(9).getReg().asMCReg();
     Stub.HasReplayAlu = true;
+    Stub.ReplayAluBeforeLoad = AluFirst;
+    MCRegister AluSrcReg = AluFirst ? BaseReg : DstReg;
     Stub.ReplayAluInst = buildReplayAluRegMCInst(
-        AluOpc, DstReg, OtherReg, Imm1, RegPos, Stub.ReplayAluUnit);
+        AluOpc, DstReg, AluSrcReg, OtherReg, Imm1, RegPos, Stub.ReplayAluUnit);
   } else {
     OrigLoadOpc = static_cast<unsigned>(MI.getOperand(3).getImm());
     QPReg = MI.getOperand(4).getReg().asMCReg();
@@ -384,28 +391,51 @@ void IA64RecoveryEmitter::emitRecoveryStubs(const MachineFunction &MF,
         continue;
       }
 
-      // Reload DstReg in its own instruction group so the replayed ALU op
-      // and/or post-chk.s tail ops observe the architectural reloaded value:
-      //   { .mmi ; ldX DstReg = [BaseReg] ; nop.m 0 ; nop.i 0 ;; }
-      emitBundle3(0x09, LdInst, NopM, NopI);
-
-      if (S.HasReplayAlu) {
+      if (S.HasReplayAlu && S.ReplayAluBeforeLoad) {
+        // Address-then-load chain recovery stub: reconstruct the effective
+        // address in DstReg from BaseReg (DstReg != BaseReg via @earlyclobber),
+        // then reload DstReg = [DstReg].
         const auto AluUnit = static_cast<IA64::UnitKind>(S.ReplayAluUnit);
-        if (S.TailBundles.empty()) {
-          // Compact 2-bundle chain recovery stub:
-          //   { .mmb/.mib ; AluOp DstReg = ... ; nop ; br.sptk.many ResSym ;; }
-          if (AluUnit == IA64::UnitI)
-            emitBundle3(0x11, NopM, S.ReplayAluInst, BrResInst); // .mib;;
-          else
-            emitBundle3(0x19, S.ReplayAluInst, NopM, BrResInst); // .mmb;;
-          continue;
-        }
-        // Replay dependent ALU op with a stop bit so post-chk.s tail ops
-        // consume the reconstructed DstReg value cleanly.
         if (AluUnit == IA64::UnitI)
           emitBundle3(0x09, NopM, NopM, S.ReplayAluInst); // .mmi;;
         else
           emitBundle3(0x09, S.ReplayAluInst, NopM, NopI); // .mmi;;
+
+        MCInst ChainLdInst = MCInstBuilder(S.OrigLoadOpc)
+                                 .addReg(S.DstReg)
+                                 .addReg(S.DstReg)
+                                 .addReg(IA64::P0);
+        if (S.TailBundles.empty()) {
+          // Compact 2-bundle address+load recovery stub:
+          //   { .mmb ; ldX DstReg = [DstReg] ; nop.m 0 ; br.sptk.many ResSym ;; }
+          emitBundle3(0x19, ChainLdInst, NopM, BrResInst);
+          continue;
+        }
+        emitBundle3(0x09, ChainLdInst, NopM, NopI);
+      } else {
+        // Reload DstReg in its own instruction group so the replayed ALU op
+        // and/or post-chk.s tail ops observe the architectural reloaded value:
+        //   { .mmi ; ldX DstReg = [BaseReg] ; nop.m 0 ; nop.i 0 ;; }
+        emitBundle3(0x09, LdInst, NopM, NopI);
+
+        if (S.HasReplayAlu) {
+          const auto AluUnit = static_cast<IA64::UnitKind>(S.ReplayAluUnit);
+          if (S.TailBundles.empty()) {
+            // Compact 2-bundle chain recovery stub:
+            //   { .mmb/.mib ; AluOp DstReg = ... ; nop ; br.sptk.many ResSym ;; }
+            if (AluUnit == IA64::UnitI)
+              emitBundle3(0x11, NopM, S.ReplayAluInst, BrResInst); // .mib;;
+            else
+              emitBundle3(0x19, S.ReplayAluInst, NopM, BrResInst); // .mmb;;
+            continue;
+          }
+          // Replay dependent ALU op with a stop bit so post-chk.s tail ops
+          // consume the reconstructed DstReg value cleanly.
+          if (AluUnit == IA64::UnitI)
+            emitBundle3(0x09, NopM, NopM, S.ReplayAluInst); // .mmi;;
+          else
+            emitBundle3(0x09, S.ReplayAluInst, NopM, NopI); // .mmi;;
+        }
       }
 
       // Compact 2-bundle fast path: when a single tail bundle has 1-2 non-NOP

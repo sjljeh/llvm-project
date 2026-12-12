@@ -119,6 +119,14 @@ public:
                          MachineBasicBlock::iterator HomePos,
                          MachineInstr &SpecLoadMI, SpecLoadKind Kind,
                          ArrayRef<Register> LiveSliceRegs) const override;
+  Register getSpecLoadBaseReg(const MachineInstr &LoadMI) const override;
+  bool rewriteSpecLoadBaseReg(MachineInstr &LoadMI, Register OldBase,
+                              Register NewBase) const override;
+  SpeculativeCheckInfo
+  createSpeculativeCheckWithBase(MachineBasicBlock &HomeBB,
+                                 MachineBasicBlock::iterator HomePos,
+                                 MachineInstr &SpecLoadMI, SpecLoadKind Kind,
+                                 Register CheckBaseReg) const override;
   bool canSpeculateDependentALU(const MachineInstr &AluMI,
                                 const MachineInstr &LoadMI,
                                 Register LoadDstReg) const override;
@@ -127,6 +135,16 @@ public:
                               MachineBasicBlock::iterator HomePos,
                               MachineInstr &SpecLoadMI, MachineInstr &SpecAluMI,
                               SpecLoadKind Kind) const override;
+  bool canSpeculateAddrLoadChain(const MachineInstr &AddrMI,
+                                 const MachineInstr &LoadMI,
+                                 Register CheckedBaseReg) const override;
+  SpeculativeCheckInfo
+  createSpeculativeAddrLoadCheck(MachineBasicBlock &HomeBB,
+                                 MachineBasicBlock::iterator HomePos,
+                                 MachineInstr &SpecAddrMI,
+                                 MachineInstr &SpecLoadMI,
+                                 Register CheckedBaseReg,
+                                 SpecLoadKind Kind) const override;
   bool isSafeToSpeculateALU(const MachineInstr &MI) const override;
   unsigned
   getRegionSchedPressureLimit(const MachineFunction &MF) const override {

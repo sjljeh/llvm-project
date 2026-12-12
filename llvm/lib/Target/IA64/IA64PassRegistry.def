@@ -26,6 +26,7 @@ MODULE_PASS("ia64-asm-printer-end", IA64AsmPrinterEndPass())
 MACHINE_FUNCTION_PASS("ia64-asm-printer", IA64AsmPrinterPass())
 MACHINE_FUNCTION_PASS("ia64-expand-pseudo", IA64ExpandPseudoPass())
 MACHINE_FUNCTION_PASS("ia64-isel", IA64DAGToDAGISelPass(*this))
+MACHINE_FUNCTION_PASS("ia64-opt-ext", IA64OptExtPass())
 MACHINE_FUNCTION_PASS("ia64-prepare-ifcvt", IA64PrepareIfCvtPass())
 MACHINE_FUNCTION_PASS("ia64-rse-frame-finalizer", IA64RSEFrameFinalizerPass())
 MACHINE_FUNCTION_PASS("ia64-vliw-bundler-scheduler",

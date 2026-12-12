@@ -2020,6 +2020,32 @@ public:
     return {};
   }
 
+  /// Return the address-base register operand of a speculative-capable load
+  /// \p LoadMI, or an invalid Register if unsupported.
+  virtual Register getSpecLoadBaseReg(const MachineInstr &LoadMI) const {
+    return Register();
+  }
+
+  /// Rewrite the address-base register operand of speculative load \p LoadMI
+  /// from \p OldBase to \p NewBase. Returns true on success.
+  virtual bool rewriteSpecLoadBaseReg(MachineInstr &LoadMI, Register OldBase,
+                                      Register NewBase) const {
+    return false;
+  }
+
+  /// Materialize an SSA-clean check instruction at \p HomePos in \p HomeBB for
+  /// hoisted speculative load \p SpecLoadMI, optionally using \p CheckBaseReg
+  /// (e.g., a previously checked dominating pointer in a multi-hop speculative
+  /// load chain) as the recovery reload base address instead of \p SpecLoadMI's
+  /// speculative base operand.
+  virtual SpeculativeCheckInfo
+  createSpeculativeCheckWithBase(MachineBasicBlock &HomeBB,
+                                 MachineBasicBlock::iterator HomePos,
+                                 MachineInstr &SpecLoadMI, SpecLoadKind Kind,
+                                 Register CheckBaseReg) const {
+    return createSpeculativeCheck(HomeBB, HomePos, SpecLoadMI, Kind, {});
+  }
+
   /// Return true if single-result pure ALU instruction \p AluMI consuming
   /// \p LoadDstReg (from control-speculative load \p LoadMI) propagates
   /// deferred-fault tokens (e.g., NaT) unconditionally and can be hoisted above
@@ -2040,6 +2066,31 @@ public:
                               MachineInstr &SpecLoadMI,
                               MachineInstr &SpecAluMI,
                               SpecLoadKind Kind) const {
+    return {};
+  }
+
+  /// Return true if single-result pure address-forming ALU \p AddrMI consuming
+  /// \p CheckedBaseReg (a checked pointer from an earlier hoisted speculative
+  /// load) directly feeds \p LoadMI's base address and can be hoisted alongside
+  /// \p LoadMI as a multi-hop speculative pointer chase with recovery replay of
+  /// \p AddrMI followed by \p LoadMI.
+  virtual bool canSpeculateAddrLoadChain(const MachineInstr &AddrMI,
+                                         const MachineInstr &LoadMI,
+                                         Register CheckedBaseReg) const {
+    return false;
+  }
+
+  /// Materialize an SSA-clean speculation check at \p HomePos in \p HomeBB for
+  /// a hoisted 2-op speculative address+load chain (\p SpecAddrMI ->
+  /// \p SpecLoadMI) checking \p SpecLoadMI's destination register and replaying
+  /// \p SpecAddrMI (from \p CheckedBaseReg) followed by \p SpecLoadMI on fault.
+  virtual SpeculativeCheckInfo
+  createSpeculativeAddrLoadCheck(MachineBasicBlock &HomeBB,
+                                 MachineBasicBlock::iterator HomePos,
+                                 MachineInstr &SpecAddrMI,
+                                 MachineInstr &SpecLoadMI,
+                                 Register CheckedBaseReg,
+                                 SpecLoadKind Kind) const {
     return {};
   }
 
