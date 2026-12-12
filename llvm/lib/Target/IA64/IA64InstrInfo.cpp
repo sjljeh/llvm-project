@@ -919,19 +919,29 @@ bool IA64InstrInfo::analyzeBranch(MachineBasicBlock &MBB,
         if (!instrClobbersPredReg(*It, PReg, &RI))
           continue;
         // Recognize a parallel `.or.andcm` reduction chain updating (PReg,
-        // Comp) anchored by an unpredicated dual-complement compare: because
-        // `.or.andcm` sets PReg=1, Comp=0 when true and leaves both unchanged
-        // when false, {PReg, Comp} remains an exact dual-complement pair.
+        // Comp) or (Comp, PReg) anchored by an unpredicated dual-complement
+        // compare: because `.or.andcm` sets Op0=1, Op1=0 when true and leaves
+        // both unchanged when false, {Op0, Op1} remains an exact complement
+        // pair regardless of which output the branch tests.
         if (IA64::getParallelCmpKind(It->getDesc().TSFlags) ==
                 IA64::ParCmpOrAndCm &&
             !isPredicated(*It) && It->getNumOperands() >= 2 &&
             It->getOperand(0).isReg() && It->getOperand(1).isReg() &&
-            It->getOperand(0).getReg() == PReg &&
-            !It->getOperand(0).isDead() &&
+            It->getOperand(0).getReg().isPhysical() &&
             It->getOperand(1).getReg().isPhysical()) {
-          MCRegister Comp = It->getOperand(1).getReg().asMCReg();
-          if (Comp >= IA64::P1 && Comp <= IA64::P63 && Comp != PReg &&
-              (!ChainComp || ChainComp == Comp)) {
+          MCRegister Op0Reg = It->getOperand(0).getReg().asMCReg();
+          MCRegister Op1Reg = It->getOperand(1).getReg().asMCReg();
+          MCRegister Comp;
+          bool MainDead = false;
+          if (Op0Reg == PReg) {
+            Comp = Op1Reg;
+            MainDead = It->getOperand(0).isDead();
+          } else if (Op1Reg == PReg) {
+            Comp = Op0Reg;
+            MainDead = It->getOperand(1).isDead();
+          }
+          if (!MainDead && Comp >= IA64::P1 && Comp <= IA64::P63 &&
+              Comp != PReg && (!ChainComp || ChainComp == Comp)) {
             ChainComp = Comp;
             ChainParCmps.insert(&*It);
             continue;
@@ -959,6 +969,10 @@ bool IA64InstrInfo::analyzeBranch(MachineBasicBlock &MBB,
               for (auto Fwd = std::next(MachineBasicBlock::iterator(*It)),
                         End = MBB.end();
                    Fwd != End; ++Fwd) {
+                if (Fwd->isKill() && Fwd->readsRegister(CompReg, &RI)) {
+                  CompClean = false;
+                  break;
+                }
                 if (Fwd->isDebugInstr() || Fwd->isMetaInstruction())
                   continue;
                 if (ChainParCmps.contains(&*Fwd))
@@ -1183,8 +1197,8 @@ struct ParOrAndCmSpec {
 };
 
 static bool classifyParallelOrAndCm(const MachineInstr &CmpMI,
-                                    MCRegister CondPred,
-                                    ParOrAndCmSpec &Out) {
+                                    MCRegister CondPred, ParOrAndCmSpec &Out,
+                                    bool InvertCond = false) {
   if (CmpMI.isPseudo() || !CmpMI.isCompare() || CmpMI.getNumOperands() < 4)
     return false;
   if (!CmpMI.getOperand(0).isReg() || !CmpMI.getOperand(1).isReg())
@@ -1198,10 +1212,19 @@ static bool classifyParallelOrAndCm(const MachineInstr &CmpMI,
     BranchOnOp0 = false;
   else
     return false;
+  if (InvertCond)
+    BranchOnOp0 = !BranchOnOp0;
 
   auto copyCleanOp = [](const MachineOperand &MO) -> MachineOperand {
     if (MO.isReg())
-      return MachineOperand::CreateReg(MO.getReg(), /*isDef=*/false);
+      return MachineOperand::CreateReg(MO.getReg(), /*isDef=*/false,
+                                       /*isImp=*/false, /*isKill=*/false,
+                                       /*isDead=*/false,
+                                       /*isUndef=*/MO.isUndef(),
+                                       /*isEarlyClobber=*/false,
+                                       /*SubReg=*/0, /*isDebug=*/false,
+                                       /*isInternalRead=*/false,
+                                       /*isRenamable=*/MO.isRenamable());
     return MO;
   };
 
@@ -1361,37 +1384,50 @@ bool IA64InstrInfo::foldToParallelOrAndCm(MachineInstr &CmpMI,
                                           MCRegister CondPred,
                                           MCRegister TargetTruePred,
                                           MCRegister TargetFalsePred,
-                                          MCRegister QualPred) const {
+                                          MCRegister QualPred,
+                                          bool InvertCond) const {
   if (isPredicated(CmpMI))
     return false;
-  if (TargetTruePred < IA64::P1 || TargetTruePred > IA64::P63)
-    return false;
+  MCRegister TrueP = TargetTruePred.isValid() ? TargetTruePred : IA64::P0;
   MCRegister FalseP = TargetFalsePred.isValid() ? TargetFalsePred : IA64::P0;
   MCRegister QP = QualPred.isValid() ? QualPred : IA64::P0;
-  if (TargetTruePred == FalseP)
+  auto isWritablePred = [](MCRegister P) {
+    return P >= IA64::P1 && P <= IA64::P63;
+  };
+  if (TrueP != IA64::P0 && !isWritablePred(TrueP))
+    return false;
+  if (FalseP != IA64::P0 && !isWritablePred(FalseP))
+    return false;
+  if (QP != IA64::P0 && !isWritablePred(QP))
+    return false;
+  if (TrueP == IA64::P0 && FalseP == IA64::P0)
+    return false;
+  if (TrueP == FalseP)
     return false;
 
   ParOrAndCmSpec Spec;
-  if (!classifyParallelOrAndCm(CmpMI, CondPred, Spec))
+  if (!classifyParallelOrAndCm(CmpMI, CondPred, Spec, InvertCond))
     return false;
 
   for (unsigned I = CmpMI.getNumOperands(); I > 0; --I)
     CmpMI.removeOperand(I - 1);
 
   CmpMI.setDesc(get(Spec.NewOpc));
-  CmpMI.addOperand(
-      MachineOperand::CreateReg(TargetTruePred, /*isDef=*/true));
+  CmpMI.addOperand(MachineOperand::CreateReg(
+      TrueP, /*isDef=*/true, /*isImp=*/false, /*isKill=*/false,
+      /*isDead=*/(TrueP == IA64::P0)));
   CmpMI.addOperand(MachineOperand::CreateReg(
       FalseP, /*isDef=*/true, /*isImp=*/false, /*isKill=*/false,
       /*isDead=*/(FalseP == IA64::P0)));
   for (const MachineOperand &Src : Spec.SrcOps)
     CmpMI.addOperand(Src);
   CmpMI.addOperand(MachineOperand::CreateReg(QP, /*isDef=*/false));
-  // Record implicit preservation uses of TargetTruePred (and TargetFalsePred
-  // when live) so liveness, MachineVerifier, and MachinePredicateRenamer know
-  // `.or.andcm` conditionally preserves prior predicate values.
-  CmpMI.addOperand(MachineOperand::CreateReg(TargetTruePred, /*isDef=*/false,
-                                             /*isImp=*/true));
+  // Record implicit preservation uses of live target predicate(s) so liveness,
+  // MachineVerifier, and MachinePredicateRenamer know `.or.andcm`
+  // conditionally preserves prior predicate values.
+  if (TrueP != IA64::P0)
+    CmpMI.addOperand(MachineOperand::CreateReg(TrueP, /*isDef=*/false,
+                                               /*isImp=*/true));
   if (FalseP != IA64::P0)
     CmpMI.addOperand(MachineOperand::CreateReg(FalseP, /*isDef=*/false,
                                                /*isImp=*/true));
@@ -1824,7 +1860,7 @@ bool IA64InstrInfo::isProfitableToIfCvt(MachineBasicBlock &MBB,
                                         unsigned ExtraPredCycles,
                                         BranchProbability Probability) const {
   unsigned NumInsts = countNonDebugNonBranchInsts(MBB);
-  return NumInsts <= 12 && (NumCycles + ExtraPredCycles) <= 24;
+  return NumInsts <= 14 && (NumCycles + ExtraPredCycles) <= 28;
 }
 
 bool IA64InstrInfo::isProfitableToIfCvt(MachineBasicBlock &TMBB,
@@ -1836,8 +1872,8 @@ bool IA64InstrInfo::isProfitableToIfCvt(MachineBasicBlock &TMBB,
                                         BranchProbability Probability) const {
   unsigned NumInsts =
       countNonDebugNonBranchInsts(TMBB) + countNonDebugNonBranchInsts(FMBB);
-  return NumInsts <= 16 &&
-         (NumTCycles + NumFCycles + ExtraTCycles + ExtraFCycles) <= 32;
+  return NumInsts <= 20 &&
+         (NumTCycles + NumFCycles + ExtraTCycles + ExtraFCycles) <= 40;
 }
 
 bool IA64InstrInfo::isProfitableToDupForIfCvt(
@@ -3066,7 +3102,7 @@ IA64InstrInfo::createSpeculativeChainCheck(MachineBasicBlock &HomeBB,
   return {MIB.getInstr(), /*NeedsRecoveryBlock=*/true};
 }
 
-static bool isPureIA64IUnitALU(unsigned Opc) {
+bool IA64InstrInfo::isPureIUnitALU(unsigned Opc) {
   switch (Opc) {
   case IA64::SHL:
   case IA64::SHR:
@@ -3200,7 +3236,7 @@ bool IA64InstrInfo::isSafeToSpeculateALU(const MachineInstr &MI) const {
   case IA64::UnitA:
     return IA64::getParallelCmpKind(TS) == IA64::ParCmpNone;
   case IA64::UnitI:
-    return isPureIA64IUnitALU(Opc);
+    return isPureIUnitALU(Opc);
   case IA64::UnitM:
     return Opc == IA64::SETF_SIG || Opc == IA64::SETF_EXP ||
            Opc == IA64::SETF_S || Opc == IA64::SETF_D ||

@@ -193,8 +193,8 @@ miss:
 define i64 @parcmp_multiway_switch(i64 %m, i64 %k) {
 ; WIN-LABEL: .proc .parcmp_multiway_switch
 ; ELF-LABEL: .proc parcmp_multiway_switch
-; CHECK:     cmp4.eq.unc [[PS:p[0-9]+]], p0 = 3, r32
-; CHECK:     cmp4.eq.or.andcm [[PS]], p0 = 6, r32
+; CHECK:     cmp4.eq.unc [[PS:p[0-9]+]], p{{[0-9]+}} = 3, r32
+; CHECK:     cmp4.eq.or.andcm [[PS]], p{{[0-9]+}} = 6, r32
 ; CHECK:     { .bbb
 ; CHECK-NEXT:  ([[PS]]) br.cond
 ; CHECK-NEXT:  (p{{[0-9]+}}) br.cond
