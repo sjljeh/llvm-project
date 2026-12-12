@@ -152,29 +152,38 @@ void IA64DAGToDAGISel::selectCMP(SDNode *N) {
     }
   }
 
-  // Narrow 32-bit zero- or sign-extended compares to cmp4.*.unc.
+  // Narrow 32-bit compares to native cmp4.*.unc whenever both operands are
+  // proven 32-bit sign-extended or zero-extended under the predicate's exact
+  // semantics (Intel SDM Vol. 3):
+  //   - Signed order (<, <=, >, >=): both operands must be signed 32-bit
+  //     (sext_inreg i32 or ComputeNumSignBits >= 33).
+  //   - Unsigned order (<u, <=u, >u, >=u): both operands must be unsigned
+  //     32-bit (and x, 0xffffffff or MaskedValueIsZero(High32)).
+  //   - Equality (==, !=): both operands must agree on signed-32 OR both must
+  //     agree on unsigned-32. Never mix (sxt4 a) with (zxt4 b) unless both
+  //     also lie in [0, 2^31 - 1] (where both predicates hold).
+  // Always emit cmp4.* even without locally stripping an extension node so
+  // sextloadi32 (selected to sxt4(ld4)) and cross-block extensions become
+  // 32-bit-demanded for IA64OptExt.
   bool UseCmp4 = false;
-  bool Stripped = false;
-  bool IsSignedCC = CC == ISD::SETLT || CC == ISD::SETGE ||
-                    CC == ISD::SETGT || CC == ISD::SETLE;
-  auto unwrap32 = [&](SDValue V) -> SDValue {
-    if (!IsSignedCC) {
-      if (V.getOpcode() == ISD::AND) {
-        SDValue A = V.getOperand(0);
-        SDValue B = V.getOperand(1);
-        if (isa<ConstantSDNode>(A))
-          std::swap(A, B);
-        if (auto *M = dyn_cast<ConstantSDNode>(B)) {
-          if (M->getZExtValue() == 0xFFFFFFFFULL) {
-            Stripped = true;
-            return A;
-          }
+  auto unwrapU32 = [&](SDValue V, bool &Stripped) -> SDValue {
+    if (V.getOpcode() == ISD::AND) {
+      SDValue A = V.getOperand(0);
+      SDValue B = V.getOperand(1);
+      if (isa<ConstantSDNode>(A))
+        std::swap(A, B);
+      if (auto *M = dyn_cast<ConstantSDNode>(B)) {
+        if (M->getZExtValue() == 0xFFFFFFFFULL) {
+          Stripped = true;
+          return A;
         }
       }
-      if (CurDAG->MaskedValueIsZero(V, APInt(64, 0xFFFFFFFF00000000ULL)))
-        return V;
-      return SDValue();
     }
+    if (CurDAG->MaskedValueIsZero(V, APInt(64, 0xFFFFFFFF00000000ULL)))
+      return V;
+    return SDValue();
+  };
+  auto unwrapS32 = [&](SDValue V, bool &Stripped) -> SDValue {
     if (V.getOpcode() == ISD::SIGN_EXTEND_INREG &&
         cast<VTSDNode>(V.getOperand(1))->getVT() == MVT::i32) {
       Stripped = true;
@@ -184,18 +193,45 @@ void IA64DAGToDAGISel::selectCMP(SDNode *N) {
       return V;
     return SDValue();
   };
-  auto hasNarrowableImm8 = [&](SDValue V) {
-    auto *CN = dyn_cast<ConstantSDNode>(V);
-    return CN && !isInt<8>(CN->getSExtValue()) &&
-           isInt<8>(SignExtend64<32>(CN->getZExtValue()));
-  };
-  SDValue L32 = unwrap32(LHS);
-  SDValue R32 = unwrap32(RHS);
-  if (L32 && R32 &&
-      (Stripped || hasNarrowableImm8(L32) || hasNarrowableImm8(R32))) {
-    LHS = L32;
-    RHS = R32;
-    UseCmp4 = true;
+
+  if (CC == ISD::SETLT || CC == ISD::SETGE || CC == ISD::SETGT ||
+      CC == ISD::SETLE) {
+    bool Stripped = false;
+    SDValue L32 = unwrapS32(LHS, Stripped);
+    SDValue R32 = unwrapS32(RHS, Stripped);
+    if (L32 && R32) {
+      LHS = L32;
+      RHS = R32;
+      UseCmp4 = true;
+    }
+  } else if (CC == ISD::SETULT || CC == ISD::SETUGE || CC == ISD::SETUGT ||
+             CC == ISD::SETULE) {
+    bool Stripped = false;
+    SDValue L32 = unwrapU32(LHS, Stripped);
+    SDValue R32 = unwrapU32(RHS, Stripped);
+    if (L32 && R32) {
+      LHS = L32;
+      RHS = R32;
+      UseCmp4 = true;
+    }
+  } else if (CC == ISD::SETEQ || CC == ISD::SETNE) {
+    bool StrippedU = false;
+    SDValue LU = unwrapU32(LHS, StrippedU);
+    SDValue RU = unwrapU32(RHS, StrippedU);
+    bool StrippedS = false;
+    SDValue LS = unwrapS32(LHS, StrippedS);
+    SDValue RS = unwrapS32(RHS, StrippedS);
+    bool ValidU = static_cast<bool>(LU && RU);
+    bool ValidS = static_cast<bool>(LS && RS);
+    if (ValidU && (!ValidS || (StrippedU && !StrippedS))) {
+      LHS = LU;
+      RHS = RU;
+      UseCmp4 = true;
+    } else if (ValidS) {
+      LHS = LS;
+      RHS = RS;
+      UseCmp4 = true;
+    }
   }
 
   // Emit .unc by default for unconditional (p0) compares: semantically
@@ -273,6 +309,42 @@ void IA64DAGToDAGISel::selectCMP(SDNode *N) {
     OutImm = Val;
     return true;
   };
+  // Fold RHS constant in non-commutative ordering:
+  //   LHS <  C  <=>  !((C - 1) <  LHS)  for signed C in [-127, 128]
+  //   LHS <u C  <=>  !((C - 1) <u LHS)  for unsigned C != 0 with (C - 1) in imm8
+  auto getCmpRhsImm8 = [&](const ConstantSDNode *CN, int64_t &OutImm) -> bool {
+    if (Kind == 1) {
+      int64_t Val = UseCmp4 ? SignExtend64<32>(CN->getZExtValue())
+                            : CN->getSExtValue();
+      // 0 is already free as hardwired r0 (`cmp.lt x, r0`), so only fold
+      // non-zero constants that would otherwise require materialization.
+      if (Val == 0 || Val < -127 || Val > 128)
+        return false;
+      OutImm = Val - 1;
+      return true;
+    }
+    if (Kind == 2) {
+      if (UseCmp4) {
+        uint32_t U = static_cast<uint32_t>(CN->getZExtValue());
+        if (U == 0)
+          return false;
+        int64_t ImmVal = SignExtend64<32>(static_cast<uint64_t>(U - 1));
+        if (!isInt<8>(ImmVal))
+          return false;
+        OutImm = ImmVal;
+        return true;
+      }
+      uint64_t U = CN->getZExtValue();
+      if (U == 0)
+        return false;
+      int64_t ImmVal = static_cast<int64_t>(U - 1);
+      if (!isInt<8>(ImmVal))
+        return false;
+      OutImm = ImmVal;
+      return true;
+    }
+    return false;
+  };
 
   int64_t Imm = 0;
   if (Commutative && !isa<ConstantSDNode>(LHS)) {
@@ -287,6 +359,15 @@ void IA64DAGToDAGISel::selectCMP(SDNode *N) {
     if (getCmpImm8(CN, Imm))
       Cmp = CurDAG->getMachineNode(ImmOpc, DL, MVT::i1, MVT::i1,
                                    getI64Imm(Imm, DL), RHS, getP0());
+  }
+  if (!Cmp && !Commutative) {
+    if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
+      if (getCmpRhsImm8(CN, Imm)) {
+        Cmp = CurDAG->getMachineNode(ImmOpc, DL, MVT::i1, MVT::i1,
+                                     getI64Imm(Imm, DL), LHS, getP0());
+        ResIdx ^= 1;
+      }
+    }
   }
   if (!Cmp)
     Cmp = CurDAG->getMachineNode(RegOpc, DL, MVT::i1, MVT::i1, LHS, RHS,
