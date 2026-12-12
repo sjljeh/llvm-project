@@ -390,6 +390,9 @@ void HexagonPassConfig::addMachineSSAOptimization() {
 }
 
 void HexagonPassConfig::addPreRegAlloc() {
+  if (getOptLevel() != CodeGenOptLevel::None)
+    addPass(createMachineRegionSchedulerPass());
+
   // HMX activation/weight pairs must be adjacent before register allocation.
   // With optimized register allocation, run after the machine scheduler,
   // which may separate the pairs.

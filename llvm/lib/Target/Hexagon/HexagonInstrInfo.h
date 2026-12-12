@@ -324,6 +324,21 @@ public:
   /// PredicateOperand.
   bool isPredicable(const MachineInstr &MI) const override;
 
+  /// Generic Predicate Partition Graph (PPG) hooks.
+  bool hasPredicatePartitionGraph() const override;
+  Register extractPredicate(const MachineInstr &MI,
+                            bool &IsInverted) const override;
+  PredicateDefInfo
+  analyzeComparePredicate(const MachineInstr &MI) const override;
+
+  /// Generic pre-RA SSA MachineRegionScheduler hooks.
+  bool enableRegionScheduling() const override;
+  bool isSafeMemoryAddress(const MachineInstr &LoadMI,
+                           const MachineFunction &MF) const override;
+  bool isSafeToSpeculateALU(const MachineInstr &MI) const override;
+  unsigned
+  getRegionSchedPressureLimit(const MachineFunction &MF) const override;
+
   /// Test if the given instruction should be considered a scheduling boundary.
   /// This primarily includes labels and terminators.
   bool isSchedulingBoundary(const MachineInstr &MI,

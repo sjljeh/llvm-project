@@ -193,28 +193,27 @@ define i64 @fptosi.sat.i64.f64(double %x) {
 ; CHECK-NEXT:     p2 = dfcmp.uo(r3:2,r1:0)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     p1 = or(p2,p1)
 ; CHECK-NEXT:     r3:2 = convert_df2d(r1:0):chop
+; CHECK-NEXT:     p1 = or(p2,p1)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
 ; CHECK-NEXT:     p2 = dfcmp.uo(r1:0,r5:4)
 ; CHECK-NEXT:     p3 = dfcmp.gt(r1:0,r5:4)
+; CHECK-NEXT:     if (p1) r2 = ##-2147483648
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
 ; CHECK-NEXT:     p2 = and(p3,!p2)
 ; CHECK-NEXT:     r1 = mux(p1,r6,r2)
-; CHECK-NEXT:     r2 = mux(p1,##-2147483648,r3)
+; CHECK-NEXT:     if (!p1) r2 = add(r3,#0)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
 ; CHECK-NEXT:     if (p2) r1 = #-1
-; CHECK-NEXT:    }
-; CHECK-NEXT:    {
-; CHECK-NEXT:     r0 = mux(p0,r6,r1)
 ; CHECK-NEXT:     if (p2) r2 = ##2147483647
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     r1 = mux(p0,r6,r2)
+; CHECK-NEXT:     r0 = mux(p0,r6,r1)
 ; CHECK-NEXT:     jumpr r31
+; CHECK-NEXT:     r1 = mux(p0,r6,r2)
 ; CHECK-NEXT:    }
   %res = call i64 @llvm.fptosi.sat(double %x)
   ret i64 %res

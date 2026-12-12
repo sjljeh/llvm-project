@@ -86,19 +86,17 @@ define void @f1() #0 {
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
 ; CHECK-NEXT:     r6 = lsr(r5,r2)
-; CHECK-NEXT:    }
-; CHECK-NEXT:    {
-; CHECK-NEXT:     p0 = !bitsclr(r6,r0)
-; CHECK-NEXT:     if (p0.new) jumpr:nt r31
-; CHECK-NEXT:    }
-; CHECK-NEXT:  .LBB1_2: // %cmpxchg.trystore
-; CHECK-NEXT:    // in Loop: Header=BB1_1 Depth=1
-; CHECK-NEXT:    {
 ; CHECK-NEXT:     r5 = and(r5,r4)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
 ; CHECK-NEXT:     r5 |= asl(r1,r2)
+; CHECK-NEXT:     p0 = !bitsclr(r6,r0)
 ; CHECK-NEXT:    }
+; CHECK-NEXT:    {
+; CHECK-NEXT:     if (p0) jumpr:nt r31
+; CHECK-NEXT:    }
+; CHECK-NEXT:  .LBB1_2: // %cmpxchg.trystore
+; CHECK-NEXT:    // in Loop: Header=BB1_1 Depth=1
 ; CHECK-NEXT:    {
 ; CHECK-NEXT:     memw_locked(r3,p0) = r5
 ; CHECK-NEXT:    }

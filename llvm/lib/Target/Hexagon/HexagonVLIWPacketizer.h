@@ -143,6 +143,7 @@ protected:
   bool updateOffset(SUnit *SUI, SUnit *SUJ);
   void undoChangedOffset(MachineInstr &MI);
   bool arePredicatesComplements(MachineInstr &MI1, MachineInstr &MI2);
+  bool hasIllegalPredicatedMultipleDef(MachineInstr &I, MachineInstr &J);
   bool restrictingDepExistInPacket(MachineInstr&, unsigned);
   bool isNewifiable(const MachineInstr &MI, const TargetRegisterClass *NewRC);
   bool cannotCoexist(const MachineInstr &MI, const MachineInstr &MJ);

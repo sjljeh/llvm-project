@@ -22,11 +22,14 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Analysis/AliasAnalysis.h"
+#include "llvm/Analysis/Loads.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/CodeGen/DFAPacketizer.h"
 #include "llvm/CodeGen/LiveIntervals.h"
 #include "llvm/CodeGen/LivePhysRegs.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
 #include "llvm/CodeGen/MachineBranchProbabilityInfo.h"
+#include "llvm/CodeGen/MachineConstantPool.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstr.h"
@@ -35,6 +38,7 @@
 #include "llvm/CodeGen/MachineMemOperand.h"
 #include "llvm/CodeGen/MachineOperand.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
+#include "llvm/CodeGen/PseudoSourceValue.h"
 #include "llvm/CodeGen/ScheduleDAG.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/CodeGen/TargetOpcodes.h"
@@ -102,6 +106,19 @@ static cl::opt<bool> BranchRelaxAsmLarge("branch-relax-asm-large",
 static cl::opt<bool>
     UseDFAHazardRec("dfa-hazard-rec", cl::init(true), cl::Hidden,
                     cl::desc("Use the DFA based hazard recognizer."));
+
+static cl::opt<bool> EnableHexagonRegionSched(
+    "hexagon-region-sched", cl::init(true), cl::Hidden,
+    cl::desc("Enable generic pre-RA SSA MachineRegionScheduler on Hexagon."));
+
+static cl::opt<bool> EnableHexagonPPG(
+    "hexagon-ppg", cl::init(true), cl::Hidden,
+    cl::desc("Enable generic Predicate Partition Graph (PPG) on Hexagon."));
+
+static cl::opt<unsigned> HexagonRegionSchedPressureLimit(
+    "hexagon-region-sched-pressure-limit", cl::init(20), cl::Hidden,
+    cl::desc("Scalar live-vreg pressure ceiling for Hexagon "
+             "MachineRegionScheduler."));
 
 /// Constants for Hexagon instructions.
 const int Hexagon_MEMW_OFFSET_MAX = 4095;
@@ -5687,4 +5704,513 @@ void HexagonInstrInfo::findInstrPredicate(
       }
     }
   }
+}
+
+namespace {
+
+bool isHexagonPredReg(Register R, const MachineFunction *MF) {
+  if (!R.isValid())
+    return false;
+  if (R.isPhysical())
+    return Hexagon::PredRegsRegClass.contains(R);
+  if (!MF)
+    return false;
+  return Hexagon::PredRegsRegClass.hasSubClassEq(
+      MF->getRegInfo().getRegClass(R));
+}
+
+bool isHexagonScalarRegClass(const TargetRegisterClass *RC) {
+  return RC && (Hexagon::IntRegsRegClass.hasSubClassEq(RC) ||
+                Hexagon::DoubleRegsRegClass.hasSubClassEq(RC));
+}
+
+bool isHexagonReservedBaseReg(MCRegister PhysReg) {
+  return PhysReg == Hexagon::R29 || PhysReg == Hexagon::R30 ||
+         PhysReg == Hexagon::GP;
+}
+
+bool isHexagonHWLoopLatchBlock(const HexagonInstrInfo &HII,
+                               const MachineBasicBlock *MBB) {
+  if (!MBB)
+    return false;
+  for (const MachineInstr &Term : MBB->terminators()) {
+    unsigned Opc = Term.getOpcode();
+    if (HII.isEndLoopN(Opc) || Opc == Hexagon::ENDLOOP01)
+      return true;
+  }
+  return false;
+}
+
+bool isHexagonTrivialImmMat(unsigned Opc) {
+  switch (Opc) {
+  case Hexagon::A2_tfrsi:
+  case Hexagon::A2_tfrpi:
+  case Hexagon::A2_combineii:
+  case Hexagon::A4_combineii:
+  case Hexagon::F2_sfimm_p:
+  case Hexagon::F2_sfimm_n:
+  case Hexagon::F2_dfimm_p:
+  case Hexagon::F2_dfimm_n:
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool isHexagonPlainGPRelLoad(unsigned Opc) {
+  switch (Opc) {
+  case Hexagon::L2_loadrbgp:
+  case Hexagon::L2_loadrubgp:
+  case Hexagon::L2_loadrhgp:
+  case Hexagon::L2_loadruhgp:
+  case Hexagon::L2_loadrigp:
+  case Hexagon::L2_loadrdgp:
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool hasHexagonSanitizer(const MachineFunction &MF) {
+  const Function &F = MF.getFunction();
+  return F.hasFnAttribute(Attribute::SanitizeAddress) ||
+         F.hasFnAttribute(Attribute::SanitizeHWAddress) ||
+         F.hasFnAttribute(Attribute::SanitizeThread) ||
+         F.hasFnAttribute(Attribute::SanitizeMemory) ||
+         F.hasFnAttribute(Attribute::SanitizeRealtime);
+}
+
+bool feedsLocalHexagonCompareOrBranch(const MachineInstr &MI,
+                                      const MachineRegisterInfo &MRI) {
+  const MachineBasicBlock *HomeBB = MI.getParent();
+  if (!HomeBB)
+    return false;
+  for (const MachineOperand &DefMO : MI.all_defs()) {
+    if (!DefMO.isReg() || !DefMO.getReg().isVirtual() || DefMO.isDead())
+      continue;
+    for (const MachineInstr &User : MRI.use_nodbg_instructions(DefMO.getReg())) {
+      if (User.getParent() == HomeBB &&
+          (User.isCompare() || User.isBranch() || User.isTerminator()))
+        return true;
+    }
+  }
+  return false;
+}
+
+bool isDirectHexagonConstPoolSafe(const MachineInstr &LoadMI,
+                                  const MachineFunction &MF, int64_t Offset,
+                                  uint64_t AccessSize, Align ReqAlign,
+                                  unsigned AddrMode) {
+  const MachineConstantPool *MCP = MF.getConstantPool();
+  if (!MCP || Offset < 0)
+    return false;
+
+  // Reject loads with any dynamic virtual-register address operand (e.g.
+  // dynamically indexed constant-pool table loads).
+  if (AddrMode != HexagonII::NoAddrMode) {
+    for (const MachineOperand &MO : LoadMI.operands()) {
+      if (MO.isReg() && MO.isUse() && !MO.isImplicit() &&
+          MO.getReg().isVirtual())
+        return false;
+    }
+  }
+
+  for (const MachineOperand &MO : LoadMI.operands()) {
+    if (!MO.isCPI())
+      continue;
+    int CPI = MO.getIndex();
+    if (CPI < 0 || static_cast<size_t>(CPI) >= MCP->getConstants().size())
+      return false;
+    const MachineConstantPoolEntry &Entry = MCP->getConstants()[CPI];
+    if (Entry.getAlign() < ReqAlign)
+      return false;
+    int64_t OpOff = MO.getOffset();
+    if (OpOff < 0 || (Offset != 0 && Offset != OpOff))
+      return false;
+    uint64_t UOff = static_cast<uint64_t>(OpOff);
+    uint64_t EntrySize = Entry.getSizeInBytes(MF.getDataLayout());
+    return (UOff % ReqAlign.value()) == 0 && UOff <= EntrySize &&
+           AccessSize <= EntrySize - UOff;
+  }
+  return false;
+}
+
+bool isDirectHexagonFrameObjectSafe(const MachineInstr &LoadMI,
+                                    const MachineFunction &MF, int ExpectedFI,
+                                    bool RequireMatchFI, int64_t MMOOffset,
+                                    uint64_t AccessSize, Align ReqAlign,
+                                    unsigned AddrMode) {
+  if (AddrMode != HexagonII::BaseImmOffset)
+    return false;
+
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  for (unsigned I = 0, E = LoadMI.getNumExplicitOperands(); I < E; ++I) {
+    const MachineOperand &MO = LoadMI.getOperand(I);
+    if (!MO.isFI())
+      continue;
+    int FI = MO.getIndex();
+    if (RequireMatchFI && FI != ExpectedFI)
+      return false;
+    if (MFI.isVariableSizedObjectIndex(FI) || MFI.isDeadObjectIndex(FI))
+      return false;
+    if (MFI.getObjectAlign(FI) < ReqAlign)
+      return false;
+    int64_t ObjSize = MFI.getObjectSize(FI);
+    if (ObjSize <= 0)
+      return false;
+    if (I + 1 >= E || !LoadMI.getOperand(I + 1).isImm())
+      return false;
+    int64_t EffOffset = LoadMI.getOperand(I + 1).getImm();
+    if (EffOffset < 0 || (MMOOffset != 0 && MMOOffset != EffOffset))
+      return false;
+    uint64_t UOff = static_cast<uint64_t>(EffOffset);
+    uint64_t UObj = static_cast<uint64_t>(ObjSize);
+    return (UOff % ReqAlign.value()) == 0 && UOff <= UObj &&
+           AccessSize <= UObj - UOff;
+  }
+  return false;
+}
+
+bool isSafeHexagonMemOperand(const MachineInstr &LoadMI,
+                             const MachineMemOperand *MMO,
+                             const MachineFunction &MF, uint64_t HWSize,
+                             unsigned AddrMode) {
+  if (!MMO || !MMO->isLoad() || MMO->isStore() || MMO->isVolatile() ||
+      !MMO->isUnordered())
+    return false;
+
+  LocationSize LocSize = MMO->getSize();
+  if (!LocSize.hasValue() || LocSize.isScalable())
+    return false;
+  uint64_t MMOSize = LocSize.getValue();
+  if (MMOSize == 0 || MMOSize > 8)
+    return false;
+
+  uint64_t AccessSize = std::max(MMOSize, HWSize);
+  // Hexagon traps on misaligned scalar memh/memw/memd accesses.
+  Align ReqAlign(std::min<uint64_t>(llvm::bit_ceil(AccessSize), uint64_t(8)));
+  if (MMO->getAlign() < ReqAlign)
+    return false;
+
+  int64_t Offset = MMO->getOffset();
+
+  if (const PseudoSourceValue *PSV = MMO->getPseudoValue()) {
+    switch (PSV->kind()) {
+    case PseudoSourceValue::GOT:
+    case PseudoSourceValue::GlobalValueCallEntry: {
+      if (AddrMode != HexagonII::NoAddrMode || Offset < 0 || AccessSize > 4)
+        return false;
+      uint64_t UOff = static_cast<uint64_t>(Offset);
+      return (UOff % ReqAlign.value()) == 0 && UOff <= 4 - AccessSize;
+    }
+    case PseudoSourceValue::ConstantPool:
+      return isDirectHexagonConstPoolSafe(LoadMI, MF, Offset, AccessSize,
+                                          ReqAlign, AddrMode);
+    case PseudoSourceValue::FixedStack: {
+      const auto *FSV = cast<FixedStackPseudoSourceValue>(PSV);
+      return isDirectHexagonFrameObjectSafe(
+          LoadMI, MF, FSV->getFrameIndex(), /*RequireMatchFI=*/true, Offset,
+          AccessSize, ReqAlign, AddrMode);
+    }
+    case PseudoSourceValue::Stack:
+      return isDirectHexagonFrameObjectSafe(
+          LoadMI, MF, /*ExpectedFI=*/0, /*RequireMatchFI=*/false, Offset,
+          AccessSize, ReqAlign, AddrMode);
+    default:
+      return false;
+    }
+  }
+
+  const Value *V = MMO->getValue();
+  if (!V || !V->getType()->isPointerTy() || Offset < 0)
+    return false;
+  if (V->getType()->getPointerAddressSpace() != 0)
+    return false;
+
+  uint64_t UOff = static_cast<uint64_t>(Offset);
+  if ((UOff % ReqAlign.value()) != 0)
+    return false;
+  if (UOff > UINT64_MAX - AccessSize)
+    return false;
+  uint64_t EndOffset = UOff + AccessSize;
+
+  const DataLayout &DL = MF.getDataLayout();
+  unsigned PtrBits = DL.getPointerTypeSizeInBits(V->getType());
+  if (PtrBits == 0 || !isUIntN(PtrBits, EndOffset))
+    return false;
+
+  return isDereferenceableAndAlignedPointer(
+      V, ReqAlign, APInt(PtrBits, EndOffset), SimplifyQuery(DL));
+}
+
+} // end anonymous namespace
+
+bool HexagonInstrInfo::hasPredicatePartitionGraph() const {
+  return EnableHexagonPPG;
+}
+
+Register HexagonInstrInfo::extractPredicate(const MachineInstr &MI,
+                                            bool &IsInverted) const {
+  IsInverted = false;
+  if (!isPredicated(MI) || isNewValueJump(MI) || MI.isBundle() ||
+      MI.isInlineAsm() || MI.isMetaInstruction() || MI.isDebugInstr())
+    return Register();
+
+  const MachineFunction *MF = MI.getMF();
+  unsigned StartIdx = MI.getDesc().getNumDefs();
+  for (unsigned I = StartIdx, E = MI.getNumExplicitOperands(); I < E; ++I) {
+    const MachineOperand &MO = MI.getOperand(I);
+    if (!MO.isReg() || !MO.isUse() || MO.isImplicit())
+      continue;
+    if (isHexagonPredReg(MO.getReg(), MF)) {
+      if (MO.isUndef())
+        return Register();
+      IsInverted = !isPredicatedTrue(MI);
+      return MO.getReg();
+    }
+  }
+  return Register();
+}
+
+TargetInstrInfo::PredicateDefInfo
+HexagonInstrInfo::analyzeComparePredicate(const MachineInstr &MI) const {
+  PredicateDefInfo Info;
+  if (MI.isBundle() || MI.isInlineAsm() || MI.isMetaInstruction() ||
+      MI.isDebugInstr() || MI.isCopy() || MI.isCall() || MI.mayLoad() ||
+      MI.mayStore() || MI.hasUnmodeledSideEffects())
+    return Info;
+
+  unsigned Opc = MI.getOpcode();
+  if (MI.isPseudo() && Opc != Hexagon::C2_pxfer_map)
+    return Info;
+
+  const MachineFunction *MF = MI.getMF();
+  if (MI.getNumExplicitOperands() < 1)
+    return Info;
+  const MachineOperand &Def0 = MI.getOperand(0);
+  if (!Def0.isReg() || !Def0.isDef() || Def0.isImplicit() ||
+      !isHexagonPredReg(Def0.getReg(), MF))
+    return Info;
+
+  Register DestPred = Def0.getReg();
+  for (const MachineOperand &MO : MI.all_defs()) {
+    if (!MO.isReg() || MO.getReg() == DestPred)
+      continue;
+    Register R = MO.getReg();
+    if (R == Hexagon::P3_0 || isHexagonPredReg(R, MF))
+      return Info;
+  }
+
+  bool IsInv = false;
+  Info.QualPred = extractPredicate(MI, IsInv);
+  Info.IsInverted = IsInv;
+  Info.TruePred = DestPred;
+
+  // Predicated predicate-writing instructions update DestPred conditionally.
+  if (Info.QualPred.isValid()) {
+    Info.Kind = PredicateDefKind::Normal;
+    return Info;
+  }
+
+  auto getSrcPred = [&](unsigned OpIdx) -> Register {
+    if (OpIdx >= MI.getNumExplicitOperands())
+      return Register();
+    const MachineOperand &MO = MI.getOperand(OpIdx);
+    if (!MO.isReg() || !MO.isUse() || MO.isUndef())
+      return Register();
+    return isHexagonPredReg(MO.getReg(), MF) ? MO.getReg() : Register();
+  };
+
+  Info.Kind = PredicateDefKind::Unconditional;
+  switch (Opc) {
+  case Hexagon::C2_not:
+    if (Register Ps = getSrcPred(1)) {
+      Info.QualPred = Ps;
+      Info.IsInverted = true;
+      Info.IsConstTrue = true;
+    }
+    break;
+  case Hexagon::C2_pxfer_map:
+    if (Register Ps = getSrcPred(1)) {
+      Info.QualPred = Ps;
+      Info.IsConstTrue = true;
+    }
+    break;
+  case Hexagon::C2_or:
+    if (Register Pt = getSrcPred(1), Ps = getSrcPred(2);
+        Pt.isValid() && Pt == Ps) {
+      Info.QualPred = Pt;
+      Info.IsConstTrue = true;
+    }
+    break;
+  case Hexagon::C2_and:
+    if (Register Pt = getSrcPred(1), Ps = getSrcPred(2);
+        Pt.isValid() && Ps.isValid()) {
+      Info.QualPred = Pt;
+      if (Pt == Ps)
+        Info.IsConstTrue = true;
+    }
+    break;
+  case Hexagon::C2_andn:
+    // Note: when Pt == Ps (always-false), keep a fresh top-level partition
+    // rather than FalsePredID so downstream packetization never treats a dead
+    // predicate as simultaneously disjoint from both P and !P.
+    if (Register Pt = getSrcPred(1), Ps = getSrcPred(2);
+        Pt.isValid() && Ps.isValid() && Pt != Ps) {
+      Info.QualPred = Pt;
+    }
+    break;
+  case Hexagon::C4_and_and:
+  case Hexagon::C4_and_andn:
+  case Hexagon::C4_and_or:
+  case Hexagon::C4_and_orn:
+    if (Register Ps = getSrcPred(1))
+      Info.QualPred = Ps;
+    break;
+  default:
+    break;
+  }
+  return Info;
+}
+
+bool HexagonInstrInfo::enableRegionScheduling() const {
+  return EnableHexagonRegionSched;
+}
+
+bool HexagonInstrInfo::isSafeMemoryAddress(const MachineInstr &LoadMI,
+                                           const MachineFunction &MF) const {
+  if (hasHexagonSanitizer(MF))
+    return false;
+  if (isPredicated(LoadMI) || LoadMI.isPseudo() || LoadMI.isBundle() ||
+      LoadMI.isInlineAsm() || !LoadMI.mayLoad() || LoadMI.mayStore() ||
+      LoadMI.hasOrderedMemoryRef() || LoadMI.hasUnmodeledSideEffects() ||
+      LoadMI.memoperands_empty())
+    return false;
+
+  if (isPostIncrement(LoadMI) || isMemOp(LoadMI) || isHVXVec(LoadMI) ||
+      isHLXVec(LoadMI) || isDotCurInst(LoadMI) || isDotTmpInst(LoadMI) ||
+      isDotNewInst(LoadMI) || isNewValueInst(LoadMI) || isSolo(LoadMI) ||
+      isSpillPredRegOp(LoadMI) || isTmpLoadPseudo(LoadMI) ||
+      isHMXActivateInstr(LoadMI) || isHMXWeightInstr(LoadMI) ||
+      isDeallocRet(LoadMI) || isExtended(LoadMI) || isConstExtended(LoadMI) ||
+      LoadMI.getOpcode() == Hexagon::L2_deallocframe)
+    return false;
+
+  if (isHexagonHWLoopLatchBlock(*this, LoadMI.getParent()))
+    return false;
+
+  const uint64_t F = LoadMI.getDesc().TSFlags;
+  unsigned AccessKind =
+      (F >> HexagonII::MemAccessSizePos) & HexagonII::MemAccesSizeMask;
+  if (AccessKind == HexagonII::NoMemAccess)
+    return false;
+  unsigned HWSize = getMemAccessSize(LoadMI);
+  if (HWSize == 0 || HWSize > 8)
+    return false;
+
+  unsigned AM = getAddrMode(LoadMI);
+  if (AM == HexagonII::NoAddrMode) {
+    // Only admit plain scalar GP-relative loads under NoAddrMode; reject
+    // locked (mem*_locked) and acquire (mem*_aq) loads.
+    if (!isHexagonPlainGPRelLoad(LoadMI.getOpcode()))
+      return false;
+  } else if (AM != HexagonII::BaseImmOffset) {
+    return false;
+  }
+
+  const MachineRegisterInfo &MRI = MF.getRegInfo();
+  if (feedsLocalHexagonCompareOrBranch(LoadMI, MRI))
+    return false;
+
+  for (const MachineOperand &MO : LoadMI.operands()) {
+    if (MO.isRegMask())
+      return false;
+    if (!MO.isReg() || !MO.getReg().isValid())
+      continue;
+    if (MO.isDef()) {
+      if (!MO.getReg().isVirtual() ||
+          !isHexagonScalarRegClass(MRI.getRegClass(MO.getReg())))
+        return false;
+    } else if (MO.getReg().isPhysical() &&
+               !isHexagonReservedBaseReg(MO.getReg().asMCReg())) {
+      return false;
+    }
+  }
+
+  for (const MachineMemOperand *MMO : LoadMI.memoperands()) {
+    if (!isSafeHexagonMemOperand(LoadMI, MMO, MF, HWSize, AM))
+      return false;
+  }
+  return true;
+}
+
+bool HexagonInstrInfo::isSafeToSpeculateALU(const MachineInstr &MI) const {
+  if (MI.isPseudo() || MI.isBundle() || MI.isInlineAsm() ||
+      MI.isMetaInstruction() || MI.isDebugInstr() || MI.isTerminator() ||
+      MI.isBranch() || MI.isCall() || MI.isReturn() || MI.isBarrier() ||
+      MI.isPHI() || MI.isCopy() || MI.isTransient() || MI.mayLoad() ||
+      MI.mayStore() || MI.hasUnmodeledSideEffects() ||
+      MI.hasOrderedMemoryRef() || MI.mayRaiseFPException() || MI.isCompare() ||
+      MI.getFlag(MachineInstr::FrameSetup) ||
+      MI.getFlag(MachineInstr::FrameDestroy))
+    return false;
+
+  if (isPredicated(MI) || isDotNewInst(MI) || isDotCurInst(MI) ||
+      isDotTmpInst(MI) || isNewValueInst(MI) || isNewValue(MI) ||
+      isLoopN(MI) || isEndLoopN(MI.getOpcode()) ||
+      isSoftwarePipelineLoopInstr(MI) || isSolo(MI) || isMemOp(MI) ||
+      isPostIncrement(MI) || isDeallocRet(MI) || isHMXActivateInstr(MI) ||
+      isHMXWeightInstr(MI) || isTmpLoadPseudo(MI) || isNewStorePseudo(MI) ||
+      isHVXVec(MI) || isHLXVec(MI) || isFloat(MI) || isSpillPredRegOp(MI) ||
+      isExtended(MI) || isConstExtended(MI) ||
+      isHexagonTrivialImmMat(MI.getOpcode()) ||
+      MI.getOpcode() == Hexagon::S2_allocframe ||
+      MI.getOpcode() == Hexagon::L2_deallocframe)
+    return false;
+
+  if (isHexagonHWLoopLatchBlock(*this, MI.getParent()))
+    return false;
+
+  switch (getType(MI)) {
+  case HexagonII::TypeALU32_2op:
+  case HexagonII::TypeALU32_3op:
+  case HexagonII::TypeALU32_ADDI:
+  case HexagonII::TypeALU64:
+  case HexagonII::TypeS_2op:
+  case HexagonII::TypeS_3op:
+  case HexagonII::TypeM:
+    break;
+  default:
+    return false;
+  }
+
+  const MachineFunction *MF = MI.getMF();
+  if (!MF)
+    return false;
+  const MachineRegisterInfo &MRI = MF->getRegInfo();
+  if (feedsLocalHexagonCompareOrBranch(MI, MRI))
+    return false;
+
+  for (const MachineOperand &MO : MI.operands()) {
+    if (MO.isRegMask())
+      return false;
+    if (!MO.isReg() || !MO.getReg().isValid())
+      continue;
+    Register R = MO.getReg();
+    if (MO.isDef()) {
+      // Keep only pure scalar IntRegs/DoubleRegs defs: avoids touching the
+      // 4-register PredRegs file (preserving NVJ/compound compare-jump fusion)
+      // and rejects any physreg write (USR_OVF, LC0/LC1/SA0/SA1, M0/M1, etc.).
+      if (!R.isVirtual() || !isHexagonScalarRegClass(MRI.getRegClass(R)))
+        return false;
+    } else if (R.isPhysical() && !isHexagonReservedBaseReg(R.asMCReg())) {
+      return false;
+    }
+  }
+  return true;
+}
+
+unsigned
+HexagonInstrInfo::getRegionSchedPressureLimit(const MachineFunction &) const {
+  return HexagonRegionSchedPressureLimit;
 }

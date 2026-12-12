@@ -13,9 +13,9 @@ define i32 @f1(i32 %a0) #0 {
 ; CHECK-LABEL: f1:
 ; CHECK:       // %bb.0: // %b0
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     if (!p0.new) r0 = add(r0,#5)
-; CHECK-NEXT:     p0 = cmp.eq(r0,#0)
 ; CHECK-NEXT:     if (!p0.new) jumpr:nt r31
+; CHECK-NEXT:     r0 = add(r0,#5)
+; CHECK-NEXT:     p0 = cmp.eq(r0,#0)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:  .LBB0_1: // %b1
 ; CHECK-NEXT:    {

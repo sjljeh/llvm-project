@@ -1025,6 +1025,81 @@ bool HexagonPacketizerList::arePredicatesComplements(MachineInstr &MI1,
          HII->isDotNewInst(MI1) == HII->isDotNewInst(MI2);
 }
 
+// Mirror HexagonMCChecker::checkRegisters() for predicated instructions that
+// write overlapping non-predicate registers in the same packet. This guards
+// against ScheduleDAGInstrs PPG pruning SDep::Output across an in-packet
+// predicate redefinition (e.g. `if (p0) r0=...; p0=not(p0); if (p0.new) r0=...`
+// where PPG proves disjointness but HexagonMCChecker rejects duplicate
+// PredSense(p0, true) writes to r0).
+bool HexagonPacketizerList::hasIllegalPredicatedMultipleDef(MachineInstr &I,
+                                                            MachineInstr &J) {
+  if (!HII->isPredicated(I) || !HII->isPredicated(J) ||
+      HII->isNewValueJump(I) || HII->isNewValueJump(J))
+    return false;
+
+  bool InvI = false, InvJ = false;
+  Register PredI = HII->extractPredicate(I, InvI);
+  Register PredJ = HII->extractPredicate(J, InvJ);
+  if (!PredI.isValid() || !PredJ.isValid())
+    return false;
+
+  // Check whether I and J write any overlapping non-predicate register.
+  SmallVector<MCRegister, 4> SharedDefs;
+  for (const MachineOperand &DefI : I.all_defs()) {
+    if (!DefI.isReg() || !DefI.getReg().isPhysical() || DefI.isDead())
+      continue;
+    MCRegister RI = DefI.getReg().asMCReg();
+    if (Hexagon::PredRegsRegClass.contains(RI) || RI == Hexagon::P3_0)
+      continue;
+    for (const MachineOperand &DefJ : J.all_defs()) {
+      if (!DefJ.isReg() || !DefJ.getReg().isPhysical() || DefJ.isDead())
+        continue;
+      MCRegister RJ = DefJ.getReg().asMCReg();
+      if (Hexagon::PredRegsRegClass.contains(RJ) || RJ == Hexagon::P3_0)
+        continue;
+      if (HRI->regsOverlap(RI, RJ))
+        SharedDefs.push_back(RI);
+    }
+  }
+  if (SharedDefs.empty())
+    return false;
+
+  // Same predicate register and same sense (even .old vs .new) is rejected by
+  // HexagonMCChecker::checkRegisters().
+  if (PredI == PredJ) {
+    if (InvI == InvJ)
+      return true;
+    // Opposite sense on the same predicate register must satisfy the packet's
+    // complement rules (.old/.new consistency and no intervening predicate def).
+    if (!arePredicatesComplements(I, J))
+      return true;
+  }
+
+  // HexagonMCChecker::checkRegisters() also rejects >2 predicated defs of the
+  // same non-predicate register whenever a complementary pair (P, true)/(P, false)
+  // is present in the packet.
+  for (MCRegister SharedR : SharedDefs) {
+    unsigned DefCount = 1; // Counting candidate I.
+    bool HasCompPair = (PredI == PredJ && InvI != InvJ);
+    for (MachineInstr *P : CurrentPacketMIs) {
+      if (!P->modifiesRegister(SharedR, HRI))
+        continue;
+      ++DefCount;
+      if (!HII->isPredicated(*P) || HII->isNewValueJump(*P))
+        return true;
+      bool InvP = false;
+      Register PredP = HII->extractPredicate(*P, InvP);
+      if (PredP == PredI && InvP == InvI)
+        return true;
+      if (PredP == PredI && InvP != InvI)
+        HasCompPair = true;
+    }
+    if (HasCompPair && DefCount > 2)
+      return true;
+  }
+  return false;
+}
+
 // Initialize packetizer flags.
 void HexagonPacketizerList::initPacketizerState() {
   Dependence = false;
@@ -1412,6 +1487,11 @@ bool HexagonPacketizerList::isLegalToPacketizeTogether(SUnit *SUI, SUnit *SUJ) {
   if (Dependence)
     return false;
 
+  if (hasIllegalPredicatedMultipleDef(I, J)) {
+    Dependence = true;
+    return false;
+  }
+
   // If an instruction feeds new value jump, glue it.
   MachineBasicBlock::iterator NextMII = I.getIterator();
   ++NextMII;
@@ -1524,10 +1604,14 @@ bool HexagonPacketizerList::isLegalToPacketizeTogether(SUnit *SUI, SUnit *SUJ) {
         continue;
     }
 
-    // For predicated instructions, if the predicates are complements then
-    // there can be no dependence.
-    if (HII->isPredicated(I) && HII->isPredicated(J) &&
-        arePredicatesComplements(I, J)) {
+    // For predicated instructions, if the predicates are complements (or
+    // proven disjoint by the Predicate Partition Graph for non-call register
+    // dependences), there can be no dependence.
+    bool IsDisjointPredDep =
+        arePredicatesComplements(I, J) ||
+        (isRegDependence(DepType) && !I.isCall() && !J.isCall() &&
+         arePredicatesDisjoint(I, J));
+    if (HII->isPredicated(I) && HII->isPredicated(J) && IsDisjointPredDep) {
       // Not always safe to do this translation.
       // DAG Builder attempts to reduce dependence edges using transitive
       // nature of dependencies. Here is an example:
