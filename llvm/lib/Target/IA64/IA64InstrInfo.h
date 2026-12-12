@@ -85,6 +85,7 @@ public:
                  DenseMap<const Function *, bool> *CalleeCache = nullptr);
   static unsigned getCheckClrBaseOpcode(unsigned CheckClrOpc);
   static unsigned getSpecLoadCheckClrOpcode(unsigned SpecLoadOpc);
+  static bool isPureIUnitALU(unsigned Opc);
 
   bool isPredicated(const MachineInstr &MI) const override;
   bool isPredicable(const MachineInstr &MI) const override;
@@ -100,7 +101,8 @@ public:
   bool foldToParallelOrAndCm(MachineInstr &CmpMI, MCRegister CondPred,
                              MCRegister TargetTruePred,
                              MCRegister TargetFalsePred,
-                             MCRegister QualPred) const override;
+                             MCRegister QualPred,
+                             bool InvertCond = false) const override;
   bool enableRegionScheduling() const override { return true; }
   bool isSafeMemoryAddress(const MachineInstr &LoadMI,
                            const MachineFunction &MF) const override;

@@ -1936,12 +1936,17 @@ public:
 
   /// Rewrite \p CmpMI in-place into a parallel wired-OR / AND-complement
   /// compare updating (\p TargetTruePred, \p TargetFalsePred) under qualifying
-  /// predicate \p QualPred (or unconditional when invalid). Returns true on
-  /// success.
+  /// predicate \p QualPred (or unconditional when invalid). When \p InvertCond
+  /// is true, accumulate the logical negation of \p CondPred instead of
+  /// \p CondPred itself (so \p TargetTruePred |= !CondPred and
+  /// \p TargetFalsePred &= CondPred). Either \p TargetTruePred or
+  /// \p TargetFalsePred may be invalid (discarded), provided at least one is a
+  /// valid writable predicate register. Returns true on success.
   virtual bool foldToParallelOrAndCm(MachineInstr &CmpMI, MCRegister CondPred,
                                      MCRegister TargetTruePred,
                                      MCRegister TargetFalsePred,
-                                     MCRegister QualPred) const {
+                                     MCRegister QualPred,
+                                     bool InvertCond = false) const {
     return false;
   }
 
