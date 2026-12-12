@@ -797,7 +797,7 @@ static bool parseAnalyzableBranch(const MachineInstr &MI,
     Target = MI.getOperand(1).getMBB();
     return true;
   }
-  if (Opc == IA64::BR_UNCOND_SPTK_FEW) {
+  if (Opc == IA64::BR_UNCOND_SPTK_FEW || Opc == IA64::BR_UNCOND_SPTK_MANY) {
     if (!MI.getOperand(0).isMBB())
       return false;
     Target = MI.getOperand(0).getMBB();
@@ -1581,7 +1581,8 @@ bool IA64InstrInfo::isPredicable(const MachineInstr &MI) const {
   unsigned Opc = MI.getOpcode();
   // Direct unconditional MBB branches are predicable into conditional branches
   // (needed by IfConverter for triangles ending in an unconditional jump).
-  if (Opc == IA64::PSEUDO_BR || Opc == IA64::BR_UNCOND_SPTK_FEW)
+  if (Opc == IA64::PSEUDO_BR || Opc == IA64::BR_UNCOND_SPTK_FEW ||
+      Opc == IA64::BR_UNCOND_SPTK_MANY)
     return MI.getNumOperands() >= 1 && MI.getOperand(0).isMBB();
 
   // Direct calls are predicable when verified by hyperblock IfConversion.
@@ -1722,14 +1723,18 @@ bool IA64InstrInfo::PredicateInstruction(MachineInstr &MI,
       MI.addOperand(Imp);
     return true;
   }
-  if (MI.getOpcode() == IA64::BR_UNCOND_SPTK_FEW) {
+  if (MI.getOpcode() == IA64::BR_UNCOND_SPTK_FEW ||
+      MI.getOpcode() == IA64::BR_UNCOND_SPTK_MANY) {
+    unsigned NewOpc = (MI.getOpcode() == IA64::BR_UNCOND_SPTK_MANY)
+                          ? IA64::BR_COND_SPTK_MANY
+                          : IA64::BR_COND_SPTK_FEW;
     MachineOperand Target = MI.getOperand(0);
     SmallVector<MachineOperand, 2> ImpOps;
     for (unsigned I = 1, E = MI.getNumOperands(); I < E; ++I)
       ImpOps.push_back(MI.getOperand(I));
     for (unsigned I = MI.getNumOperands(); I > 0; --I)
       MI.removeOperand(I - 1);
-    MI.setDesc(get(IA64::BR_COND_SPTK_FEW));
+    MI.setDesc(get(NewOpc));
     MI.addOperand(Target);
     MI.addOperand(MachineOperand::CreateReg(PredReg, /*isDef=*/false));
     for (const MachineOperand &Imp : ImpOps)

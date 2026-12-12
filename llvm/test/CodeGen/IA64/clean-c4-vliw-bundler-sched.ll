@@ -297,12 +297,12 @@ define i64 @multiway_mbb_order(i64 %a, i64 %b, i64 %c, i64 %d, ptr %p) {
 ; COMMON-LABEL: .proc .multiway_mbb_order
 ; IT2:          { .mbb
 ; IT2-NEXT:       {{st8 \[r36\] =|add r|nop\.m 0}}
-; IT2-NEXT:       (p{{[0-9]+}}) br.cond.sptk.few [[T1:\$LBB[0-9_]+]]
+; IT2-NEXT:       (p{{[0-9]+}}) br.cond.{{dptk|dpnt}}.few [[T1:\$LBB[0-9_]+]]
 ; IT2-NEXT:       br.cond.sptk.few [[T2:\$LBB[0-9_]+]] ;;
 ; IT2-NEXT:     }
 ; POULSON:      { .mbb
 ; POULSON-NEXT:   {{st8 \[r36\] =|add r|nop\.m 0}}
-; POULSON-NEXT:   (p{{[0-9]+}}) br.cond.sptk.few
+; POULSON-NEXT:   (p{{[0-9]+}}) br.cond.{{dptk|dpnt}}.few
 ; POULSON-NEXT:   br.cond.sptk.few
 ; POULSON-NEXT: }
 entry:
@@ -347,7 +347,7 @@ define i64 @pred_nop_fill_spec(i64 %a, i64 %b, i64 %x, i64 %y, ptr %fn) {
 ; IT2CGP-NEXT:  { .mmb
 ; IT2CGP-NEXT:    cmp.eq.unc p6, p0 = r32, r33
 ; IT2CGP-NEXT:    adds r14 = 19, r34
-; IT2CGP-NEXT:    (p6) br.cond.sptk.few
+; IT2CGP-NEXT:    (p6) br.cond.dpnt.few
 ; IT2CGP-NEXT:  }
 ; IT2GP:        .body
 ; IT2GP-NEXT:   { .mmi
@@ -358,7 +358,7 @@ define i64 @pred_nop_fill_spec(i64 %a, i64 %b, i64 %x, i64 %y, ptr %fn) {
 ; IT2GP-NEXT:   { .mmb
 ; IT2GP-NEXT:     adds r15 = 8, r36
 ; IT2GP-NEXT:     nop.m 0
-; IT2GP-NEXT:     (p6) br.cond.sptk.few
+; IT2GP-NEXT:     (p6) br.cond.dpnt.few
 ; IT2GP-NEXT:   }
 ; POULSON:      .body
 ; POULSON-NEXT: { .mmi
@@ -367,7 +367,7 @@ define i64 @pred_nop_fill_spec(i64 %a, i64 %b, i64 %x, i64 %y, ptr %fn) {
 ; POULSON:      }
 ; POULSON-NEXT: { .mmb
 ; POULSON:        adds r15 = 8, r36
-; POULSON:        (p6) br.cond.sptk.few
+; POULSON:        (p6) br.cond.dpnt.few
 ; POULSON:      }
 entry:
   %c = icmp eq i64 %a, %b
