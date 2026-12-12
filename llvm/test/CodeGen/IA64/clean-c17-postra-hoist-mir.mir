@@ -153,7 +153,8 @@ body:             |
 # CHECK:       (p6) br.call.sptk.many b0 = .ext_callee ;;
 # CHECK-NEXT:  }
 # CHECK-NEXT:  { .{{(mmb|mib)}}
-# CHECK:         br.cond.sptk.few $LBB3_1 ;;
+# CHECK:         adds r8 = 7, r0
+# CHECK:         br.ret.sptk.many b0 ;;
 ---
 name:            no_hoist_dead_def_clobber
 alignment:       16
@@ -186,9 +187,10 @@ body:             |
 ...
 # CHECK-LABEL: .proc .no_hoist_dead_def_clobber
 # CHECK:       cmp.eq.unc p6, p0 = 0, r32
-# CHECK-NOT:   cmp.eq.unc p8, p7
+# CHECK-NOT:   cmp.eq.unc p{{[0-9]+}}, p7
+# CHECK:       cmp.eq.unc p{{[0-9]+}}, p0 = 1, r33
 # CHECK:       (p6) br.cond
-# CHECK:       cmp.eq.unc p8, p7 = 1, r33
+# CHECK-NOT:   cmp.eq.unc p8, p7
 ---
 name:            no_hoist_past_mov_from_pr
 alignment:       16

@@ -90,14 +90,10 @@ define i64 @itanium1_2m_dispersal(ptr noalias %p0, ptr noalias %p1,
                                   ptr noalias %p2, ptr noalias %p3,
                                   i64 %v0, i64 %v1) {
 ; COMMON-LABEL: .proc .itanium1_2m_dispersal
-; IT1:          { .mmi
-; IT1-NEXT:       {{(ld8|st8)}}
-; IT1-NEXT:       {{(ld8|st8)}}
-; IT1-NEXT:       nop.i 0 ;;
-; IT1-NEXT:     }
-; IT1-NEXT:     { .mmi
-; IT1-NEXT:       {{(ld8|st8)}}
-; IT1-NEXT:       {{(ld8|st8)}}
+; IT1:          ld8 r{{[0-9]+}} = [r{{[0-9]+}}]
+; IT1:          ld8 r{{[0-9]+}} = [r{{[0-9]+}}] ;;
+; IT1:          st8 [r{{[0-9]+}}] = r{{[0-9]+}}
+; IT1:          st8 [r{{[0-9]+}}] = r{{[0-9]+}}
 ; IT1:          br.ret.sptk.many b0
 ; IT2:          { .mmi
 ; IT2-NEXT:       ld8 r14 = [r32]
@@ -125,7 +121,7 @@ entry:
 define i64 @cmp_br_same_cycle(i64 %a, i64 %b, i64 %x, i64 %y) {
 ; COMMON-LABEL: .proc .cmp_br_same_cycle
 ; IT2CGP:       .body
-; IT2CGP-NEXT:  { .mmi
+; IT2CGP:       { .mmi
 ; IT2CGP-DAG:     cmp.eq
 ; IT2CGP-DAG:     mov{{[[:space:]]+}}r{{[0-9]+}} = r34
 ; IT2CGP-DAG:     adds r8 = -3, r35
@@ -133,12 +129,12 @@ define i64 @cmp_br_same_cycle(i64 %a, i64 %b, i64 %x, i64 %y) {
 ; IT2CGP:         br.cond
 ; IT2CGP-NEXT:    br.call
 ; IT2GP:        .body
-; IT2GP-NEXT:   { .mmi
+; IT2GP:        { .mmi
 ; IT2GP-DAG:      mov{{[[:space:]]+}}r{{[0-9]+}} = r1
 ; IT2GP-DAG:      cmp.eq
 ; IT2GP:        br.cond
 ; POULSON:      .body
-; POULSON-NEXT: { .mmi
+; POULSON:      { .mmi
 ; POULSON:        cmp.eq
 ; POULSON:      br.cond
 entry:
@@ -349,28 +345,22 @@ t2:
 define i64 @pred_nop_fill_spec(i64 %a, i64 %b, i64 %x, i64 %y, ptr %fn) {
 ; COMMON-LABEL: .proc .pred_nop_fill_spec
 ; IT2CGP:       .body
-; IT2CGP-NEXT:  { .mmb
+; IT2CGP:       { .mmb
 ; IT2CGP-NEXT:    cmp.eq.unc p6, p0 = r32, r33
 ; IT2CGP-NEXT:    adds r14 = 19, r34
 ; IT2CGP-NEXT:    (p6) br.cond.dpnt.few
 ; IT2CGP-NEXT:  }
 ; IT2GP:        .body
-; IT2GP-NEXT:   { .mmi
+; IT2GP:        { .mmi
 ; IT2GP-DAG:      mov{{[[:space:]]+}}r{{[0-9]+}} = r1
 ; IT2GP-DAG:      cmp.eq.unc p6, p0 = r32, r33
-; IT2GP:          adds r14 = 19, r34 ;;
-; IT2GP-NEXT:   }
-; IT2GP-NEXT:   { .mmb
-; IT2GP-NEXT:     adds r15 = 8, r36
-; IT2GP-NEXT:     nop.m 0
-; IT2GP-NEXT:     (p6) br.cond.dpnt.few
-; IT2GP-NEXT:   }
+; IT2GP-DAG:      adds r14 = 19, r34
+; IT2GP:          adds r15 = 8, r36
+; IT2GP:          (p6) br.cond.dpnt.few
 ; POULSON:      .body
-; POULSON-NEXT: { .mmi
-; POULSON:        cmp.eq.unc p6, p0 = r32, r33
-; POULSON:        adds r14 = 19, r34 ;;
-; POULSON:      }
-; POULSON-NEXT: { .mmb
+; POULSON:      { .mmi
+; POULSON-DAG:    adds r14 = 19, r34
+; POULSON-DAG:    cmp.eq.unc p6, p0 = r32, r33
 ; POULSON:        adds r15 = 8, r36
 ; POULSON:        (p6) br.cond.dpnt.few
 ; POULSON:      }

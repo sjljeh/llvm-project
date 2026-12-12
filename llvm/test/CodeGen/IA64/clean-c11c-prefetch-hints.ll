@@ -173,7 +173,7 @@ define i64 @calibrated_hints_basic(ptr nocapture readonly %a, i64 %n, i64 %guard
 ; CHECK:       (p{{[0-9]+}}) br.cond.dptk.few
 ; CHECK:       br.ret.sptk.many b0
 ; CHECK:       br.call.sptk.many b0 =
-; CHECK:       br.cond.sptk.few
+; CHECK:       br.ret.sptk.many b0
 entry:
   %bad = icmp eq i64 %guard, 0
   br i1 %bad, label %cold_err, label %hot_loop, !prof !0

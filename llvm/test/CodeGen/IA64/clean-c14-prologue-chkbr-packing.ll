@@ -29,7 +29,7 @@
 ; UNWIND-WIN:        StartAddress: .text$zy+0x0
 ; UNWIND-WIN:        R1: prologue(rlen=0)
 ; UNWIND-WIN:      RuntimeFunction {
-; UNWIND-WIN:        StartAddress: .text+0xA0
+; UNWIND-WIN:        StartAddress: .text+0xC0
 ; UNWIND-WIN:        R1: prologue(rlen=9)
 ; UNWIND-WIN:        P7: pfs_when(t=0)
 ; UNWIND-WIN:        P7: preds_when(t=2)
@@ -50,7 +50,7 @@
 
 ; UNWIND-ELF:      UnwindInformation {
 ; UNWIND-ELF:        Entry {
-; UNWIND-ELF:          StartAddress: .text+0xA0
+; UNWIND-ELF:          StartAddress: .text+0xC0
 ; UNWIND-ELF:          R1: prologue(rlen=9)
 ; UNWIND-ELF:          P7: pfs_when(t=0)
 ; UNWIND-ELF:          P7: preds_when(t=2)
