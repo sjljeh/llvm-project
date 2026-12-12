@@ -201,6 +201,10 @@ public:
                       const SmallVectorImpl<ISD::OutputArg> &Outs,
                       LLVMContext &Context, const Type *RetTy) const override;
 
+  LegalizeAction getCustomLoadAction(EVT ValVT, EVT MemVT, Align Alignment,
+                                     unsigned AddrSpace, unsigned ExtType,
+                                     bool Atomic) const override;
+
   SDValue LowerOperation(SDValue Op, SelectionDAG &DAG) const override;
   void ReplaceNodeResults(SDNode *N, SmallVectorImpl<SDValue> &Results,
                           SelectionDAG &DAG) const override;

@@ -108,8 +108,12 @@ static bool isNaTPropagatingReplayALU(unsigned Opc) {
   case IA64::SHL:
   case IA64::SHR:
   case IA64::SHR_U:
+  case IA64::MIX1_R:
+  case IA64::MIX2_R:
+  case IA64::MIX4_R:
   case IA64::EXTR:
   case IA64::EXTR_U:
+  case IA64::DEP_Z:
   case IA64::ZXT1:
   case IA64::ZXT2:
   case IA64::ZXT4:
@@ -2973,7 +2977,8 @@ static bool analyzeNaTPropagatingReplayALU(const MachineInstr &AluMI,
     return true;
   }
   case IA64::EXTR:
-  case IA64::EXTR_U: {
+  case IA64::EXTR_U:
+  case IA64::DEP_Z: {
     if (AluMI.getNumOperands() < 5 || !AluMI.getOperand(1).isReg() ||
         AluMI.getOperand(1).getReg() != LoadDstReg ||
         !AluMI.getOperand(2).isImm() || !AluMI.getOperand(3).isImm())
@@ -3004,7 +3009,10 @@ static bool analyzeNaTPropagatingReplayALU(const MachineInstr &AluMI,
   case IA64::XOR:
   case IA64::SHL:
   case IA64::SHR:
-  case IA64::SHR_U: {
+  case IA64::SHR_U:
+  case IA64::MIX1_R:
+  case IA64::MIX2_R:
+  case IA64::MIX4_R: {
     if (!AluMI.getOperand(1).isReg() || !AluMI.getOperand(2).isReg())
       return false;
     Register R2 = AluMI.getOperand(1).getReg();

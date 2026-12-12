@@ -352,6 +352,80 @@ static BitProps computeRegBitProps(Register Reg, const MachineRegisterInfo &MRI,
       }
     }
     return {0, 0};
+  case IA64::DEP:
+    // dep r1 = r2, r3, pos6, len4 preserves bits of r3 above pos+len-1.
+    if (DefMI->getNumOperands() >= 5 && DefMI->getOperand(3).isImm() &&
+        DefMI->getOperand(4).isImm()) {
+      int64_t Pos = DefMI->getOperand(3).getImm();
+      int64_t Len = DefMI->getOperand(4).getImm();
+      if (Pos >= 0 && Len >= 1 && Len <= 16 && Pos + Len <= 64) {
+        uint8_t AboveField = static_cast<uint8_t>(64 - (Pos + Len));
+        BitProps P3 = queryOp(DefMI->getOperand(2));
+        uint8_t Z = std::min(P3.ZeroBits, AboveField);
+        uint8_t S = std::max(Z, std::min(P3.SignBits, AboveField));
+        return {Z, S};
+      }
+    }
+    return {0, 0};
+  case IA64::DEP_IMM1:
+    // dep r1 = imm1, r3, pos6, len6 sets bits [pos+len-1:pos] to imm1 (0/-1)
+    // and preserves all other bits of r3.
+    if (DefMI->getNumOperands() >= 5 && DefMI->getOperand(1).isImm() &&
+        DefMI->getOperand(3).isImm() && DefMI->getOperand(4).isImm()) {
+      int64_t Imm1 = DefMI->getOperand(1).getImm();
+      int64_t Pos = DefMI->getOperand(3).getImm();
+      int64_t Len = DefMI->getOperand(4).getImm();
+      if ((Imm1 == 0 || Imm1 == -1) && Pos >= 0 && Len >= 1 && Pos + Len <= 64) {
+        uint8_t AboveField = static_cast<uint8_t>(64 - (Pos + Len));
+        BitProps P3 = queryOp(DefMI->getOperand(2));
+        uint8_t Z = 0;
+        if (Imm1 == 0) {
+          Z = (P3.ZeroBits >= AboveField)
+                  ? std::max(P3.ZeroBits, static_cast<uint8_t>(64 - Pos))
+                  : P3.ZeroBits;
+        } else {
+          Z = std::min(P3.ZeroBits, AboveField);
+        }
+        uint8_t S = std::max(Z, std::min(P3.SignBits, AboveField));
+        return {Z, S};
+      }
+    }
+    return {0, 0};
+  case IA64::MIX1_R:
+    // mix1.r r1 = r2, r3 interleaves even bytes [r2_b6, r3_b6, ..., r2_b0, r3_b0].
+    // When both operands have bits [63:8] == 0, bits [63:16] of r1 are 0.
+    if (DefMI->getNumOperands() >= 3) {
+      BitProps P2 = queryOp(DefMI->getOperand(1));
+      BitProps P3 = queryOp(DefMI->getOperand(2));
+      if (P2.ZeroBits >= 56 && P3.ZeroBits >= 56)
+        return {48, 48};
+    }
+    return {0, 0};
+  case IA64::MIX2_R:
+    // mix2.r r1 = r2, r3 interleaves even halfwords [r2_h2, r3_h2, r2_h0, r3_h0].
+    // When both operands have bits [63:16] == 0, bits [63:32] of r1 are 0.
+    if (DefMI->getNumOperands() >= 3) {
+      BitProps P2 = queryOp(DefMI->getOperand(1));
+      BitProps P3 = queryOp(DefMI->getOperand(2));
+      if (P2.ZeroBits >= 48 && P3.ZeroBits >= 48)
+        return {32, 32};
+    }
+    return {0, 0};
+  case IA64::MIX4_R:
+    // mix4.r r1 = r2, r3 sets r1[63:32] = r2[31:0], r1[31:0] = r3[31:0].
+    if (DefMI->getNumOperands() >= 3) {
+      BitProps P2 = queryOp(DefMI->getOperand(1));
+      if (P2.ZeroBits == 64) {
+        BitProps P3 = queryOp(DefMI->getOperand(2));
+        uint8_t Z = (P3.ZeroBits > 32) ? P3.ZeroBits : 32;
+        return {Z, Z};
+      }
+      if (P2.ZeroBits > 32) {
+        uint8_t Z = static_cast<uint8_t>(P2.ZeroBits - 32);
+        return {Z, Z};
+      }
+    }
+    return {0, 0};
   case IA64::AND:
     if (DefMI->getNumOperands() >= 3)
       return andBitProps(queryOp(DefMI->getOperand(1)),
@@ -621,6 +695,9 @@ static uint8_t getOperandDemandedBits(
   case IA64::SHLADDP4:
     // r2 only contributes to bits [31:0]; r3 also supplies bits [63:61].
     return (OpIdx == 1) ? 32 : 64;
+  case IA64::MIX4_R:
+    // mix4.r r1 = r2, r3 only inspects bits [31:0] of both r2 and r3.
+    return (OpIdx == 1 || OpIdx == 2) ? 32 : 64;
   case IA64::EXTR:
   case IA64::EXTR_U:
     if (OpIdx == 1 && UseMI.getNumOperands() >= 4 &&
