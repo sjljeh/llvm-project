@@ -40,6 +40,7 @@
 #include "IA64InstrInfo.h"
 #include "IA64MCInstLower.h"
 #include "IA64RegisterInfo.h"
+#include "IA64ScratchRegRenamer.h"
 #include "IA64Subtarget.h"
 #include "MCTargetDesc/IA64BaseInfo.h"
 #include "MCTargetDesc/IA64MCChecker.h"
@@ -95,7 +96,7 @@ STATISTIC(NumMidStopFusionsMMI,
 STATISTIC(NumMidStopFusionsMII,
           "Number of .mi;i mid-bundle stop fusions performed");
 STATISTIC(NumCycleBalanceMoves,
-          "Number of pre-DP cross-cycle 1-op balance moves performed");
+          "Number of pre-DP cross-cycle 1-op/2-op balance moves performed");
 STATISTIC(NumMultiWayBranchCycles,
           "Number of multi-way .mbb/.bbb branch cycles emitted");
 STATISTIC(NumPredNopFills,
@@ -159,7 +160,7 @@ namespace {
 
 // Hard compile-time bounds for region DAG construction and ready-queue scan.
 constexpr unsigned MaxRegionInsts = 256;
-constexpr unsigned MaxReadyScan = 32;
+constexpr unsigned MaxReadyScan = 64;
 constexpr unsigned MaxCycleOps = 6;
 constexpr unsigned MaxCycleBundles = 2;
 
@@ -2385,8 +2386,13 @@ void fixupKillsPredicatedSafe(MachineBasicBlock &MBB,
 
   LiveRegUnits LiveRegs(TRI);
   LiveRegs.addLiveOuts(MBB);
+  SmallVector<MachineInstr *, 4> StaleKills;
 
   for (MachineInstr &MI : llvm::reverse(MBB)) {
+    if (MI.isKill()) {
+      StaleKills.push_back(&MI);
+      continue;
+    }
     if (MI.isDebugInstr() || MI.isMetaInstruction() || MI.isCFIInstruction() ||
         MI.isEHLabel() || MI.isPosition() || MI.isTransient())
       continue;
@@ -2398,18 +2404,27 @@ void fixupKillsPredicatedSafe(MachineBasicBlock &MBB,
     const bool PreserveKillFlags =
         MI.isBundle() || MI.isInlineAsm() ||
         (MI.isPseudo() && !isChkSPseudoOpc(MI.getOpcode()));
+    const uint64_t TS = MI.getDesc().TSFlags;
+    const bool HasNonZeroQP =
+        !PreserveKillFlags && IA64::isPredicated(TS) &&
+        extractInstQP(MI) != IA64::P0;
+    const bool IsUncondPredOnly = HasNonZeroQP && IA64::isUncondPredWriter(TS);
     const bool IsPred =
         !PreserveKillFlags &&
         (isPredicatedNonUncond(MI) ||
-         IA64::getParallelCmpKind(MI.getDesc().TSFlags) != IA64::ParCmpNone);
+         IA64::getParallelCmpKind(TS) != IA64::ParCmpNone);
 
     // Step backward across defs and RegMask clobbers (only unconditional defs
-    // and unconditional RegMasks terminate incoming live ranges).
+    // and unconditional RegMasks terminate incoming live ranges; note that
+    // predicated `frcpa`/`frsqrta` write PR unconditionally but FR
+    // conditionally).
     for (const MachineOperand &MO : MI.operands()) {
       if (MO.isReg()) {
         if (!MO.isDef() || !MO.getReg().isPhysical())
           continue;
-        if (!IsPred && !MI.isBundle())
+        const bool IsCondFRDef =
+            IsUncondPredOnly && IA64::FRRegClass.contains(MO.getReg());
+        if (!IsPred && !IsCondFRDef && !MI.isBundle())
           LiveRegs.removeReg(MO.getReg());
       } else if (MO.isRegMask()) {
         if (!IsPred && !MI.isBundle())
@@ -2441,6 +2456,9 @@ void fixupKillsPredicatedSafe(MachineBasicBlock &MBB,
         LiveRegs.addReg(Reg);
     }
   }
+
+  for (MachineInstr *KillMI : StaleKills)
+    KillMI->eraseFromParent();
 }
 
 /// Return true if Plan emits instructions in a different order than the
@@ -3825,6 +3843,94 @@ void IA64VLIWBundlerScheduler::balanceCyclesBeforeDP(
             PassChanged = true;
             DidMove = true;
             break;
+          }
+        }
+      }
+
+      // 4b. Shrink a 2-bundle C0 (4..5 ops) + 1-op C1 down to 2 full/compact
+      //     1-bundle cycles (e.g. 5+1 -> 3+3, 4+1 -> 2+3) by deferring 2
+      //     independent movable ops with zero latency slip (saves 1 bundle).
+      if (!DidMove && C0.Plan.NumBundles == 2 && C1.Plan.NumBundles == 1 &&
+          (K0 == 4 || K0 == 5) && K1 == 1) {
+        for (unsigned I = 0; I < K0 && !DidMove; ++I) {
+          if (!canDeferOp(K, I))
+            continue;
+          for (unsigned J = I + 1; J < K0; ++J) {
+            if (!canDeferOp(K, J))
+              continue;
+            const DAGNode *XI = C0.Ops[I];
+            const DAGNode *XJ = C0.Ops[J];
+            SmallVector<const DAGNode *, MaxCycleOps> NewOps0;
+            for (unsigned P = 0; P < K0; ++P)
+              if (P != I && P != J)
+                NewOps0.push_back(C0.Ops[P]);
+            SmallVector<const DAGNode *, MaxCycleOps> NewOps1;
+            NewOps1.push_back(XI);
+            NewOps1.push_back(XJ);
+            NewOps1.append(C1.Ops.begin(), C1.Ops.end());
+            CyclePlan NewPlan0, NewPlan1;
+            IA64MCChecker AfterC0Chk, AfterC1Chk;
+            if (tryBuildCycle(NewOps0, RunningChk, NewPlan0, AfterC0Chk) &&
+                NewPlan0.NumBundles == 1 &&
+                tryBuildCycle(NewOps1, AfterC0Chk, NewPlan1, AfterC1Chk) &&
+                NewPlan1.NumBundles == 1 &&
+                ((!XI->WritesAnyPR && !XJ->WritesAnyPR) ||
+                 verifySuffix(K + 2, AfterC1Chk))) {
+              C0.Ops = std::move(NewOps0);
+              C0.Plan = NewPlan0;
+              C1.Ops = std::move(NewOps1);
+              C1.Plan = NewPlan1;
+              NodeToCycle[XI->Index] = K + 1;
+              NodeToCycle[XJ->Index] = K + 1;
+              ++NumCycleBalanceMoves;
+              PassChanged = true;
+              DidMove = true;
+              break;
+            }
+          }
+        }
+      }
+
+      // 4c. Mirror of 4b: shrink 1-op C0 + 2-bundle C1 (4..5 ops) down to
+      //     two 1-bundle cycles (e.g. 1+5 -> 3+3, 1+4 -> 3+2) by pulling 2
+      //     independent movable ops up into C0 (saves 1 full bundle).
+      if (!DidMove && C0.Plan.NumBundles == 1 && C1.Plan.NumBundles == 2 &&
+          K0 == 1 && (K1 == 4 || K1 == 5)) {
+        for (unsigned I = 0; I < K1 && !DidMove; ++I) {
+          if (!canPullUpOp(K, I))
+            continue;
+          for (unsigned J = I + 1; J < K1; ++J) {
+            if (!canPullUpOp(K, J))
+              continue;
+            const DAGNode *YI = C1.Ops[I];
+            const DAGNode *YJ = C1.Ops[J];
+            SmallVector<const DAGNode *, MaxCycleOps> NewOps0(C0.Ops.begin(),
+                                                              C0.Ops.end());
+            NewOps0.push_back(YI);
+            NewOps0.push_back(YJ);
+            SmallVector<const DAGNode *, MaxCycleOps> NewOps1;
+            for (unsigned P = 0; P < K1; ++P)
+              if (P != I && P != J)
+                NewOps1.push_back(C1.Ops[P]);
+            CyclePlan NewPlan0, NewPlan1;
+            IA64MCChecker AfterC0Chk, AfterC1Chk;
+            if (tryBuildCycle(NewOps0, RunningChk, NewPlan0, AfterC0Chk) &&
+                NewPlan0.NumBundles == 1 &&
+                tryBuildCycle(NewOps1, AfterC0Chk, NewPlan1, AfterC1Chk) &&
+                NewPlan1.NumBundles == 1 &&
+                ((!YI->WritesAnyPR && !YJ->WritesAnyPR) ||
+                 verifySuffix(K + 2, AfterC1Chk))) {
+              C0.Ops = std::move(NewOps0);
+              C0.Plan = NewPlan0;
+              C1.Ops = std::move(NewOps1);
+              C1.Plan = NewPlan1;
+              NodeToCycle[YI->Index] = K;
+              NodeToCycle[YJ->Index] = K;
+              ++NumCycleBalanceMoves;
+              PassChanged = true;
+              DidMove = true;
+              break;
+            }
           }
         }
       }
@@ -7669,10 +7775,18 @@ bool IA64VLIWBundlerScheduler::run() {
     }
   }
 
-  // Phase 1: Per-MBB cycle scheduling, multi-way branch packing, and
-  // intra-region mid-bundle stop fusion (leaving bundles unfinalized so
-  // cross-block predecessor NOP-slot filling can hoist cleanly).
+  // Phase 1: Per-MBB local scratch anti-dep renaming, cycle scheduling,
+  // multi-way branch packing, and intra-region mid-bundle stop fusion
+  // (leaving bundles unfinalized so cross-block predecessor NOP-slot filling
+  // can hoist cleanly).
+  const bool AllowHighFRRename = !OptNone && canRenameIA64HighFRs(MF, STI);
   for (MachineBasicBlock &MBB : MF) {
+    if (!OptNone &&
+        renameIA64LocalScratchRegs(MBB, TII, TRI, MRI, AllowHighFRRename)) {
+      fixupKillsPredicatedSafe(MBB, MRI, TRI);
+      Changed = true;
+    }
+
     MachinePredicateGraph MPG;
     if (!OptNone)
       MPG.build(MBB, TII, TRI);
