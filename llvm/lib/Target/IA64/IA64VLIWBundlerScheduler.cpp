@@ -669,6 +669,17 @@ bool disallowReturnInChkTail(ArrayRef<DAGNode> Nodes,
   return false;
 }
 
+/// Return true if \p N can legally execute AFTER a front-loaded chk.s in the
+/// same cycle (Resume-at-Bundle-0 recovery reloads DstReg in cold code with zero
+/// tail-op replay and re-enters Bundle 0 directly, so br.call, br.ret,
+/// FrameDestroy, additional chk.s ops, counted branches, etc. all execute in
+/// hot `.text`).
+bool isLegalAfterFrontLoadedChkS(const DAGNode &N) {
+  const MachineInstr &MI = *N.MI;
+  return !N.MustBeFirst && !N.StopBefore && !N.IsMemFence && !N.IsFrameSetup &&
+         !MI.isInlineAsm();
+}
+
 /// Return true if \p N can legally execute AFTER a chk.s in the same cycle
 /// (replayed in the cold recovery stub if chk.s traps on NaT).
 bool isLegalPostChkSTailOp(const DAGNode &N, const IA64InstrInfo &TII,
@@ -877,8 +888,6 @@ void RegionDAG::build(ArrayRef<MachineInstr *> Insts,
     return MPG.areInstsDisjoint(*Nodes[U].MI, *Nodes[V].MI);
   };
 
-  const bool DisallowReturnInChkTail = disallowReturnInChkTail(Nodes, TRI);
-
   auto computeRawLatency = [&](const RegAccess &DefA,
                                const RegAccess &UseA) -> unsigned {
     const DAGNode &DefN = Nodes[DefA.NodeIdx];
@@ -933,11 +942,12 @@ void RegionDAG::build(ArrayRef<MachineInstr *> Insts,
 
     // 0-cycle bypass 7: Control-speculation check (chk.s) -> consumer of rD.
     // Architecturally chk.s only reads rD (does not write on the hot path);
-    // if chk.s traps on NaT, all post-chk.s ops in the cycle are replayed in
-    // the cold recovery stub after reloading rD.
+    // when front-loaded at Bundle 0, Resume-at-Bundle-0 recovery reloads rD
+    // and re-enters Bundle 0 directly (unlocking br.call, br.ret, FrameDestroy,
+    // multi-chk.s, etc.); non-front-loaded cycles still enforce
+    // isLegalPostChkSTailOp during cycle verification.
     if (DefN.IsChkS)
-      return isLegalPostChkSTailOp(UseN, TII, DisallowReturnInChkTail) ? 0U
-                                                                       : 1U;
+      return isLegalAfterFrontLoadedChkS(UseN) ? 0U : 1U;
 
     // 0-cycle bypass 8: Parallel compare -> same-combiner parallel compare
     // implicit preservation use (e.g., two cmp.or.andcm targeting the same
@@ -992,10 +1002,8 @@ void RegionDAG::build(ArrayRef<MachineInstr *> Insts,
         IA64::isFPArithFlagWriter(CurN.TSFlags))
       return 0;
     // chk.s does not modify rD on the hot path (tied def models recovery);
-    // a subsequent write to rD in the same cycle is architecturally WAR: NONE
-    // and is replayed after reload if chk.s traps.
-    if (PrevN.IsChkS &&
-        isLegalPostChkSTailOp(CurN, TII, DisallowReturnInChkTail))
+    // a subsequent write to rD in the same cycle is architecturally WAR: NONE.
+    if (PrevN.IsChkS && isLegalAfterFrontLoadedChkS(CurN))
       return 0;
     // Modulo-scheduled branches (br.ctop / br.wtop) rotate GRs/FRs/PRs at the
     // end of the instruction group; their implicit rotating-reg defs have zero
@@ -1530,9 +1538,16 @@ void RegionDAG::build(ArrayRef<MachineInstr *> Insts,
     if (CurN.IsFrameDestroy && MI.definesRegister(IA64::R12, &TRI)) {
       for (unsigned J = 0; J < I; ++J) {
         const MachineInstr &PrevMI = *Insts[J];
-        if (PrevMI.mayLoadOrStore() || isOrderedMemoryOp(PrevMI, TII) ||
-            isFullOrderBarrier(PrevMI))
+        if (Nodes[J].IsChkS) {
+          // A front-loaded chk.s executes before `.restore sp` (on NaT it traps
+          // while SP is still intact and resumes at Bundle 0); keep a 0-cycle
+          // ordering edge so chk.s strictly precedes `.restore sp` in slot
+          // order.
+          addEdge(J, I, /*Latency=*/0, /*IsDataDep=*/false);
+        } else if (PrevMI.mayLoadOrStore() || isOrderedMemoryOp(PrevMI, TII) ||
+                   isFullOrderBarrier(PrevMI)) {
           addEdge(J, I, /*Latency=*/1, /*IsDataDep=*/false);
+        }
       }
     }
 
@@ -1576,6 +1591,57 @@ struct CyclePlan {
   int8_t SlotOpIdx[MaxCycleBundles][3] = {{-1, -1, -1}, {-1, -1, -1}};
   int Score = std::numeric_limits<int>::min();
 };
+
+/// Return true if every chk.s in \p Plan resides in Bundle 0 (with no mid-stop)
+/// and precedes every non-NOP, non-chk.s real instruction in slot order,
+/// enabling Resume-at-Bundle-0 cold recovery with zero tail-op replay.
+/// When \p OutEmitsPreLabel is non-null, sets it to true iff IA64AsmPrinter
+/// emits `$Lchk_res:` BEFORE Bundle 0 (rather than after a standalone 1-chk.s
+/// bundle with zero post-chk.s ops), matching IA64AsmPrinter::UseResumeAtBundle0
+/// 1:1.
+bool isFrontLoadedChkSPlan(ArrayRef<const DAGNode *> Ops, const CyclePlan &Plan,
+                           bool StartsWithFusedBundle = false,
+                           bool *OutEmitsPreLabel = nullptr) {
+  if (OutEmitsPreLabel)
+    *OutEmitsPreLabel = false;
+  if (StartsWithFusedBundle || Plan.NumBundles == 0)
+    return false;
+  const IA64::TemplateInfo &TI0 = IA64::getTemplateInfo(Plan.Templates[0]);
+  if (TI0.MidStopSlot >= 0)
+    return false;
+  unsigned ChkCount = 0;
+  bool SawNonChkReal = false;
+  bool HasPostChkReal = false;
+  for (unsigned B = 0; B < Plan.NumBundles; ++B) {
+    for (unsigned S = 0; S < Plan.NumSlots[B]; ++S) {
+      int8_t Idx = Plan.SlotOpIdx[B][S];
+      if (Idx < 0)
+        continue;
+      if (Ops[Idx]->IsChkS) {
+        if (B > 0 || SawNonChkReal)
+          return false;
+        ++ChkCount;
+      } else if (!IA64::isNopOrHint(Ops[Idx]->TSFlags)) {
+        SawNonChkReal = true;
+        if (ChkCount > 0)
+          HasPostChkReal = true;
+      }
+    }
+  }
+  if (ChkCount == 0)
+    return false;
+  if (OutEmitsPreLabel)
+    *OutEmitsPreLabel = (ChkCount > 1 || HasPostChkReal || Plan.NumBundles > 1);
+  return true;
+}
+
+bool emitsPreCycleChkResumeLabel(ArrayRef<const DAGNode *> Ops,
+                                 const CyclePlan &Plan,
+                                 bool StartsWithFusedBundle = false) {
+  bool EmitsPreLabel = false;
+  isFrontLoadedChkSPlan(Ops, Plan, StartsWithFusedBundle, &EmitsPreLabel);
+  return EmitsPreLabel;
+}
 
 // Base (even) non-mid-stop templates for single-cycle packing (including
 // multi-way branch templates .mbb and .bbb).
@@ -1634,10 +1700,16 @@ bool fitsCycleDispersal(ArrayRef<const DAGNode *> Ops, const CyclePlan &Plan,
       return;
     switch (N->SlotCls) {
     case IA64::SlotM0Only:
-      ++UsedM0Only;
+      // On Itanium 2+, chk.s.m / chk.s (FP) execute on any M-port (M0..M3);
+      // only Itanium 1 restricts them to M0.
+      if (!N->IsChkS || !Limits.DynamicAToM)
+        ++UsedM0Only;
       break;
     case IA64::SlotI0Only:
-      ++UsedI0Only;
+      // On Itanium 2+, chk.s.i executes on any I-port (I0..I1); only Itanium 1
+      // restricts it to I0.
+      if (!N->IsChkS || !Limits.DynamicAToM)
+        ++UsedI0Only;
       break;
     case IA64::SlotB0Only:
       // Real branch/call/ret ops execute across B0..B2 on Itanium 2/Poulson;
@@ -1659,8 +1731,11 @@ bool fitsCycleDispersal(ArrayRef<const DAGNode *> Ops, const CyclePlan &Plan,
       if (int8_t Idx0 = Plan.SlotOpIdx[B][0]; Idx0 >= 0) {
         const DAGNode *N = Ops[Idx0];
         accountSlotClass(N);
-        if (N->Unit == IA64::UnitM) {
+        if (N->Unit == IA64::UnitM ||
+            (N->IsChkS && N->Unit == IA64::UnitA)) {
           ++TrueM;
+          if (N->IsChkS && N->Unit == IA64::UnitA && !Limits.DynamicAToM)
+            ++UsedM0Only;
           if (N->IsIntLoad)
             ++IntLoad;
           if (N->IsStore)
@@ -1709,7 +1784,7 @@ bool fitsCycleDispersal(ArrayRef<const DAGNode *> Ops, const CyclePlan &Plan,
           if (N->Unit == IA64::UnitM ||
               (N->IsChkS && N->Unit == IA64::UnitA)) {
             ++TrueM;
-            if (N->IsChkS && N->Unit == IA64::UnitA)
+            if (N->IsChkS && N->Unit == IA64::UnitA && !Limits.DynamicAToM)
               ++UsedM0Only;
             if (N->IsIntLoad)
               ++IntLoad;
@@ -1727,7 +1802,7 @@ bool fitsCycleDispersal(ArrayRef<const DAGNode *> Ops, const CyclePlan &Plan,
           if (N->Unit == IA64::UnitI ||
               (N->IsChkS && N->Unit == IA64::UnitA)) {
             ++TrueI;
-            if (N->IsChkS && N->Unit == IA64::UnitA)
+            if (N->IsChkS && N->Unit == IA64::UnitA && !Limits.DynamicAToM)
               ++UsedI0Only;
           } else if (N->Unit == IA64::UnitA) {
             ++SteerableAInI;
@@ -1837,8 +1912,9 @@ int scoreCyclePlan(ArrayRef<const DAGNode *> Ops, const CyclePlan &Plan,
     }
 
     // Prefer lower slots for non-B instructions so NOPs trail cleanly.
-    // For dual-unit chk.s (PSEUDO_CHK_S_GR), prefer I-slots (chk.s.i) and
-    // later slots to preserve M-unit bandwidth and minimize recovery tails.
+    // Front-loaded chk.s in Bundle 0 enables zero-tail Resume-at-Bundle-0
+    // recovery; prefer lower slots for chk.s as well (and keep I-slot routing
+    // preference for non-front-loaded dual-unit chk.s).
     if (!IsMLX) {
       for (unsigned S = 0; S < 3; ++S) {
         int8_t Idx = Plan.SlotOpIdx[B][S];
@@ -1846,9 +1922,9 @@ int scoreCyclePlan(ArrayRef<const DAGNode *> Ops, const CyclePlan &Plan,
           if (Ops[Idx]->Unit == IA64::UnitB) {
             Score += static_cast<int>(S) * 4;
           } else if (Ops[Idx]->IsChkS) {
-            Score += static_cast<int>(S) * 2;
+            Score -= static_cast<int>(S) * 2;
             if (Ops[Idx]->Unit == IA64::UnitA && TI.SlotUnits[S] == IA64::UnitI)
-              Score += 35;
+              Score += 15;
           } else {
             Score -= static_cast<int>(S) * 2;
           }
@@ -1856,6 +1932,11 @@ int scoreCyclePlan(ArrayRef<const DAGNode *> Ops, const CyclePlan &Plan,
       }
     }
   }
+
+  // Reward front-loaded Bundle-0 chk.s placement (Resume-at-Bundle-0 recovery
+  // eliminates all cold tail-op replay while keeping 1-bundle +4000 dominant).
+  if (isFrontLoadedChkSPlan(Ops, Plan))
+    Score += 250;
 
   // Mid-bundle stop fusion synergy: when a 2-bundle cycle ends with a sparse
   // Bundle 1 (1 or 2 non-branch ops), prefer placing an M/A op in Slot 0 (or
@@ -1891,7 +1972,8 @@ bool tryMatchTemplateSequence(ArrayRef<const DAGNode *> Ops,
                               const std::array<uint8_t, MaxCycleOps> &PredMask,
                               unsigned NumBundles,
                               const uint8_t (&BaseTemplates)[MaxCycleBundles],
-                              const DispersalLimits &Limits, CyclePlan &Out) {
+                              const DispersalLimits &Limits, CyclePlan &Out,
+                              bool RequireFrontLoadedChkS = false) {
   const unsigned K = static_cast<unsigned>(Ops.size());
   assert(K >= 1 && K <= MaxCycleOps);
 
@@ -2004,6 +2086,14 @@ bool tryMatchTemplateSequence(ArrayRef<const DAGNode *> Ops,
   const unsigned LastBundleIdx = NumBundles - 1;
   const unsigned LastActiveSlot = ActiveSlots - 1;
   const uint8_t AllOpsMask = static_cast<uint8_t>((1U << K) - 1U);
+  uint8_t ChkMask = 0;
+  for (unsigned I = 0; I < K; ++I)
+    if (Ops[I]->IsChkS)
+      ChkMask |= static_cast<uint8_t>(1U << I);
+  const uint8_t NonChkMask = static_cast<uint8_t>(AllOpsMask & ~ChkMask);
+  if (RequireFrontLoadedChkS && ChkMask != 0 &&
+      IA64::getTemplateInfo(BaseTemplates[0]).MidStopSlot >= 0)
+    return false;
 
   auto opFitsFlatSlot = [&](unsigned OpIdx, unsigned FlatIdx,
                             uint8_t AssignedMask) -> bool {
@@ -2013,6 +2103,14 @@ bool tryMatchTemplateSequence(ArrayRef<const DAGNode *> Ops,
       return false;
     if (!IA64::unitFitsSlot(N->Unit, FS.Unit))
       return false;
+    if (RequireFrontLoadedChkS && ChkMask != 0) {
+      if (N->IsChkS) {
+        if (FS.BundleIdx != 0 || (AssignedMask & NonChkMask) != 0)
+          return false;
+      } else if ((ChkMask & ~AssignedMask) != 0) {
+        return false;
+      }
+    }
     if (N->MustBeFirst && FlatIdx != 0)
       return false;
     if (N->MustBeSlot2 && (FS.IsMLXSlot || FS.SlotInBundle != 2 ||
@@ -2079,6 +2177,8 @@ bool tryMatchTemplateSequence(ArrayRef<const DAGNode *> Ops,
       const DAGNode *NB = Ops[B];
       if (NA->MustBeFirst != NB->MustBeFirst)
         return NA->MustBeFirst;
+      if (NA->IsChkS != NB->IsChkS)
+        return NA->IsChkS;
       if (Limits.PreferMMALUInI && FS.Unit == IA64::UnitI &&
           NA->IsA9MMALU != NB->IsA9MMALU)
         return NA->IsA9MMALU;
@@ -2135,7 +2235,8 @@ bool tryAssignTwoBundleTemplates(
     ArrayRef<const DAGNode *> Ops,
     const std::array<uint8_t, MaxCycleOps> &PredMask,
     const DispersalLimits &Limits, CyclePlan &BestPlan,
-    bool AllowTwoBundles = true, bool AllowMultiBranch = true) {
+    bool AllowTwoBundles = true, bool AllowMultiBranch = true,
+    bool RequireFrontLoadedChkS = false) {
   const unsigned K = static_cast<unsigned>(Ops.size());
   if (K == 0 || K > MaxCycleOps)
     return false;
@@ -2223,7 +2324,7 @@ bool tryAssignTwoBundleTemplates(
       uint8_t Pair[MaxCycleBundles] = {T0, 0x08};
       CyclePlan Cand;
       if (tryMatchTemplateSequence(Ops, PredMask, /*NumBundles=*/1, Pair,
-                                   Limits, Cand))
+                                   Limits, Cand, RequireFrontLoadedChkS))
         consider(Cand);
     }
     if (Found)
@@ -2253,7 +2354,7 @@ bool tryAssignTwoBundleTemplates(
       uint8_t Pair[MaxCycleBundles] = {T0, T1};
       CyclePlan Cand;
       if (tryMatchTemplateSequence(Ops, PredMask, /*NumBundles=*/2, Pair,
-                                   Limits, Cand))
+                                   Limits, Cand, RequireFrontLoadedChkS))
         consider(Cand);
     }
   }
@@ -2320,7 +2421,7 @@ void computeIntraCyclePredMask(ArrayRef<const DAGNode *> Ops,
       //    the same cycle, since IA64MCChecker invalidates prior mutex relations
       //    and group-write QPs at the slot where a predicate is overwritten).
       if (!MustOrder &&
-          (NJ->MustBeFirst || NI->MustBeLast || NI->IsChkS || NJ->IsChkS ||
+          (NJ->MustBeFirst || NI->MustBeLast ||
            NI->IsRealBranch || NJ->IsRealBranch || NJ->HasRegMask ||
            NI->HasRegMask ||
            (NJ->TouchesAllPRs &&
@@ -3114,6 +3215,7 @@ class IA64VLIWBundlerScheduler {
     MachineInstr *ReplacedCondBr = nullptr; // Non-null for Pattern 2 ((p) br.call | br.cond)
     MachineInstr *PairedTermBr = nullptr;   // Uncond br.cond for Pattern 2
     SmallVector<MachineBasicBlock::RegisterMaskPair, 16> OrigFallLiveIns;
+    SmallVector<std::pair<MachineInstr *, unsigned>, 2> OrigPredChkSOpcs;
   };
 
   bool foldEmptyUncondTrampolines();
@@ -3552,8 +3654,7 @@ void IA64VLIWBundlerScheduler::scheduleCyclesOptimized(
           continue;
         if (!CurOps.empty() && (Node.StopBefore || Node.IsMemFence))
           continue;
-        if (CycleHasChkS &&
-            !isLegalPostChkSTailOp(Node, TII, DisallowReturnInChkTail))
+        if (CycleHasChkS && !isLegalAfterFrontLoadedChkS(Node))
           continue;
         if (!BranchesInCycle.empty()) {
           if (Node.IsChkS)
@@ -3589,15 +3690,13 @@ void IA64VLIWBundlerScheduler::scheduleCyclesOptimized(
         //    `.prologue` stays compact while body ops pack the remaining slots.
         if (NA.IsFrameSetup != NB.IsFrameSetup)
           return NA.IsFrameSetup;
-        // 4. Independent non-closing ops before chk.s, and chk.s before
-        //    cycle-closing branches / PlaceLast ops. Placing ready independent
-        //    ops before chk.s keeps them out of cold recovery stubs (shrinking
-        //    `.text$zy`/`.text.cold` and steering chk.s into I-slots) while
-        //    still releasing chk.s's 0-cycle consumers before branches.
+        // 4. Non-closing ops (including chk.s) before cycle-closing branches /
+        //    PlaceLast ops. Front-loaded chk.s at Bundle 0 uses Resume-at-
+        //    Bundle-0 recovery with zero cold tail-op replay, so scheduling
+        //    chk.s alongside other non-closing ops immediately releases its
+        //    0-cycle consumers (cmp, mov b6, br.call, br.ret, chained chk.s).
         auto closingRank = [](const DAGNode &N) -> unsigned {
           if (N.IsRealBranch || N.MustCloseCycle)
-            return 2;
-          if (N.IsChkS)
             return 1;
           return 0;
         };
@@ -3619,13 +3718,15 @@ void IA64VLIWBundlerScheduler::scheduleCyclesOptimized(
         unsigned EffHB = effectiveHeight(NB);
         if (EffHA != EffHB)
           return EffHA > EffHB;
-        // 6. Loads & multi-cycle ops early to maximize latency hiding, breaking
-        //    ties in favor of branch-feeding ops so branch conditions resolve
-        //    early for 5/6-op branch-cycle packing.
+        // 6. Loads & multi-cycle ops early to maximize latency hiding, then
+        //    chk.s (to release its 0-cycle consumers before cycle fill), then
+        //    branch-feeding ops.
         bool LoadA = NA.MI->mayLoad() && !NA.IsChkS;
         bool LoadB = NB.MI->mayLoad() && !NB.IsChkS;
         if (LoadA != LoadB)
           return LoadA;
+        if (NA.IsChkS != NB.IsChkS)
+          return NA.IsChkS;
         if (NA.FeedsBranch != NB.FeedsBranch)
           return NA.FeedsBranch;
         if (NA.SchedLatency != NB.SchedLatency)
@@ -3686,9 +3787,13 @@ void IA64VLIWBundlerScheduler::scheduleCyclesOptimized(
         // swapping, multi-way .mbb/.bbb packing, and intra-cycle ordering.
         SmallVector<const DAGNode *, MaxCycleOps> TrialOps = CurOps;
         TrialOps.push_back(&Node);
+        const bool TrialHasChkS = CycleHasChkS || Node.IsChkS;
+        IA64MCChecker FreshChk;
+        FreshChk.setItanium1(STI.isItanium1());
         std::array<uint8_t, MaxCycleOps> PredMask;
-        computeIntraCyclePredMask(TrialOps, Checker, BatchAA,
-                                  /*PreserveExactOrder=*/false, PredMask);
+        computeIntraCyclePredMask(TrialOps, TrialHasChkS ? FreshChk : Checker,
+                                  BatchAA, /*PreserveExactOrder=*/false,
+                                  PredMask);
         CyclePlan TrialPlan;
         if (!tryAssignTwoBundleTemplates(TrialOps, PredMask, Limits, TrialPlan,
                                          /*AllowTwoBundles=*/true,
@@ -3700,15 +3805,47 @@ void IA64VLIWBundlerScheduler::scheduleCyclesOptimized(
         // guarantee 100% DV equivalence with llvm-ias.
         bool Reorders =
             planReordersOps(TrialPlan, static_cast<unsigned>(TrialOps.size()));
-        if (Reorders && !verifyPlanInEmittedSlotOrder(
-                            CycleStartChecker, TrialOps, TrialPlan, TII))
+        if (TrialHasChkS) {
+          unsigned ChkCount = 0;
+          for (const DAGNode *Op : TrialOps)
+            if (Op->IsChkS)
+              ++ChkCount;
+          bool EmitsPreLabel = false;
+          bool FrontLoaded =
+              isFrontLoadedChkSPlan(TrialOps, TrialPlan, false, &EmitsPreLabel);
+          if (!FrontLoaded &&
+              (ChkCount > 1 ||
+               !verifyPostChkSTailInSlotOrder(TrialOps, TrialPlan))) {
+            CyclePlan FrontPlan;
+            if (!tryAssignTwoBundleTemplates(TrialOps, PredMask, Limits,
+                                             FrontPlan,
+                                             /*AllowTwoBundles=*/true,
+                                             /*AllowMultiBranch=*/true,
+                                             /*RequireFrontLoadedChkS=*/true))
+              continue;
+            TrialPlan = FrontPlan;
+            FrontLoaded = isFrontLoadedChkSPlan(TrialOps, TrialPlan, false,
+                                                &EmitsPreLabel);
+            Reorders = planReordersOps(TrialPlan,
+                                       static_cast<unsigned>(TrialOps.size()));
+          }
+          if (EmitsPreLabel) {
+            // Front-loaded chk.s emits `$Lchk_res:` before Bundle 0, which
+            // resets predicate-mutex state in llvm-ias; verify the full cycle
+            // from a fresh IA64MCChecker.
+            if (!verifyPlanInEmittedSlotOrder(FreshChk, TrialOps, TrialPlan,
+                                              TII))
+              continue;
+          } else if (Reorders && !verifyPlanInEmittedSlotOrder(
+                                     CycleStartChecker, TrialOps, TrialPlan,
+                                     TII)) {
+            continue;
+          }
+        } else if (Reorders && !verifyPlanInEmittedSlotOrder(
+                                   CycleStartChecker, TrialOps, TrialPlan,
+                                   TII)) {
           continue;
-        // When the cycle contains a chk.s, verify that all post-chk.s tail ops
-        // are DV-free in exact emitted slot order WITHOUT relying on pre-cycle
-        // predicate mutex relations (since they are replayed in .text$zy).
-        if ((CycleHasChkS || Node.IsChkS) &&
-            !verifyPostChkSTailInSlotOrder(TrialOps, TrialPlan))
-          continue;
+        }
 
         // Commit Node to the current cycle!
         // If NodeStall extends CycleStall, update downstream ready cycles of
@@ -3769,9 +3906,16 @@ void IA64VLIWBundlerScheduler::scheduleCyclesOptimized(
     }
 
     assert(!CurOps.empty() && "Scheduler must make progress every cycle");
-    if (CurPlanReordered)
+    const bool PreLabelChkS =
+        CycleHasChkS && emitsPreCycleChkResumeLabel(CurOps, CurPlan);
+    if (PreLabelChkS) {
+      IA64MCChecker FreshChk;
+      FreshChk.setItanium1(STI.isItanium1());
+      verifyPlanInEmittedSlotOrder(FreshChk, CurOps, CurPlan, TII, &Checker);
+    } else if (CurPlanReordered) {
       verifyPlanInEmittedSlotOrder(CycleStartChecker, CurOps, CurPlan, TII,
                                    &Checker);
+    }
     ++NumCyclesScheduled;
     if (CurOps.size() == 6)
       ++NumSixOpCycles;
@@ -3785,7 +3929,7 @@ void IA64VLIWBundlerScheduler::scheduleCyclesOptimized(
     EmittedCycles.push_back(std::move(SC));
 
     Checker.resetGroup();
-    if (CycleHasChkS)
+    if (CycleHasChkS && !PreLabelChkS)
       Checker.clearPredRelations();
     CurCycle += CycleStall + 1;
   }
@@ -3848,9 +3992,12 @@ void IA64VLIWBundlerScheduler::balanceCyclesBeforeDP(
                            IA64MCChecker &OutChk) -> bool {
     if (Ops.empty() || Ops.size() > MaxCycleOps)
       return false;
+    bool HasChkS = false;
     // Validate multi-way branch packability if >= 2 branches coexist.
     SmallVector<const DAGNode *, 3> Brs;
     for (const DAGNode *N : Ops) {
+      if (N->IsChkS)
+        HasChkS = true;
       if (N->IsRealBranch) {
         for (const DAGNode *PrevBr : Brs)
           if (!areBranchesPackableTogether(*PrevBr, *N, MPG, StartChk,
@@ -3859,26 +4006,41 @@ void IA64VLIWBundlerScheduler::balanceCyclesBeforeDP(
         Brs.push_back(N);
       }
     }
+    IA64MCChecker BaseChk = StartChk;
+    if (HasChkS)
+      BaseChk.clearPredRelations();
     std::array<uint8_t, MaxCycleOps> PredMask;
-    computeIntraCyclePredMask(Ops, StartChk, BatchAA,
+    computeIntraCyclePredMask(Ops, BaseChk, BatchAA,
                               /*PreserveExactOrder=*/false, PredMask);
     if (!tryAssignTwoBundleTemplates(Ops, PredMask, Limits, OutPlan,
                                      /*AllowTwoBundles=*/true,
-                                     /*AllowMultiBranch=*/true))
+                                     /*AllowMultiBranch=*/true,
+                                     /*RequireFrontLoadedChkS=*/HasChkS))
       return false;
-    if (!verifyPlanInEmittedSlotOrder(StartChk, Ops, OutPlan, TII, &OutChk))
+    bool EmitsPreLabel = false;
+    if (HasChkS && !isFrontLoadedChkSPlan(Ops, OutPlan, false, &EmitsPreLabel))
+      return false;
+    if (!verifyPlanInEmittedSlotOrder(BaseChk, Ops, OutPlan, TII, &OutChk))
       return false;
     OutChk.resetGroup();
+    if (HasChkS && !EmitsPreLabel)
+      OutChk.clearPredRelations();
     return true;
   };
 
   auto verifySuffix = [&](unsigned StartIdx, IA64MCChecker Chk) -> bool {
     for (unsigned I = StartIdx; I < Cycles.size(); ++I) {
+      const bool HasChk = cycleHasChkS(Cycles[I]);
+      const bool PreLabel =
+          HasChk && emitsPreCycleChkResumeLabel(Cycles[I].Ops, Cycles[I].Plan,
+                                                Cycles[I].StartsWithFusedBundle);
+      if (PreLabel)
+        Chk.clearPredRelations();
       if (!verifyPlanInEmittedSlotOrder(Chk, Cycles[I].Ops, Cycles[I].Plan,
                                         TII, &Chk))
         return false;
       Chk.resetGroup();
-      if (cycleHasChkS(Cycles[I]))
+      if (HasChk && !PreLabel)
         Chk.clearPredRelations();
     }
     return true;
@@ -3953,17 +4115,23 @@ void IA64VLIWBundlerScheduler::balanceCyclesBeforeDP(
       ScheduledCycle &C1 = Cycles[K + 1];
 
       auto advanceRunningChk = [&]() {
+        const bool HasChk = cycleHasChkS(Cycles[K]);
+        const bool PreLabel =
+            HasChk && emitsPreCycleChkResumeLabel(
+                          Cycles[K].Ops, Cycles[K].Plan,
+                          Cycles[K].StartsWithFusedBundle);
+        if (PreLabel)
+          RunningChk.clearPredRelations();
         verifyPlanInEmittedSlotOrder(RunningChk, Cycles[K].Ops, Cycles[K].Plan,
                                      TII, &RunningChk);
         RunningChk.resetGroup();
-        if (cycleHasChkS(Cycles[K]))
+        if (HasChk && !PreLabel)
           RunningChk.clearPredRelations();
         ++K;
       };
 
       if (C0.IsCarryOverBody || C1.IsCarryOverBody ||
           C0.StartsWithFusedBundle || C1.StartsWithFusedBundle ||
-          cycleHasChkS(C0) || cycleHasChkS(C1) ||
           hasMetaBarrierBetween(C0, C1)) {
         advanceRunningChk();
         continue;
@@ -3971,27 +4139,30 @@ void IA64VLIWBundlerScheduler::balanceCyclesBeforeDP(
 
       const unsigned K0 = static_cast<unsigned>(C0.Ops.size());
       const unsigned K1 = static_cast<unsigned>(C1.Ops.size());
+      const bool MergedHasChkS = cycleHasChkS(C0) || cycleHasChkS(C1);
       bool DidMove = false;
 
       // 0. Coalesce two adjacent cycles (K0 + K1 <= 6) into one single cycle
       //    with zero latency regression and <= OrigBdls bundles (including
-      //    2+2 -> 4 and 1+3 / 3+1 -> 4 when enabled).
+      //    2+2 -> 4, 1+3 / 3+1 -> 4, and front-loaded chk.s merges).
       const bool Eligible0 =
           (K0 >= 2 && K1 >= 2) ||
-          (EnableCoalesce13Cycles && ((K0 == 1 && K1 >= 3) || (K0 >= 3 && K1 == 1)));
+          (EnableCoalesce13Cycles &&
+           ((K0 == 1 && K1 >= 3) || (K0 >= 3 && K1 == 1))) ||
+          (MergedHasChkS && (K0 == 1 || K1 == 1));
       if (!DidMove && Eligible0 && K0 + K1 <= MaxCycleOps) {
         bool AllCanMerge = true;
         bool AnyPRWriterInC0 = false;
         bool AnyLoadInC0 = false;
         const unsigned NextIssue = C1.IssueTime;
         for (const DAGNode *X : C0.Ops) {
-          if (!isMovableOp(X)) {
+          if (!isMovableOp(X) && !X->IsChkS) {
             AllCanMerge = false;
             break;
           }
           if (X->WritesAnyPR)
             AnyPRWriterInC0 = true;
-          if (X->MI->mayLoad())
+          if (X->MI->mayLoad() && !X->IsChkS)
             AnyLoadInC0 = true;
           for (const DAGNode::Edge &E : X->Succs) {
             unsigned SuccCyc = NodeToCycle[E.Succ];
@@ -4028,7 +4199,8 @@ void IA64VLIWBundlerScheduler::balanceCyclesBeforeDP(
             bool SavesCycle = (MergedPlan.NumBundles == OrigBdls) &&
                               (K0 + K1 >= MinMergeOps) && !AnyLoadInC0;
             if ((SavesBundle || SavesCycle) &&
-                (!AnyPRWriterInC0 || verifySuffix(K + 2, AfterC1Chk))) {
+                (!(AnyPRWriterInC0 || MergedHasChkS) ||
+                 verifySuffix(K + 2, AfterC1Chk))) {
               C1.Ops = std::move(MergedOps);
               C1.Plan = MergedPlan;
               Cycles.erase(Cycles.begin() + K);
@@ -4052,7 +4224,7 @@ void IA64VLIWBundlerScheduler::balanceCyclesBeforeDP(
         bool AnyPRWriterInC1 = false;
         const unsigned TargetIssue = C0.IssueTime;
         for (const DAGNode *Y : C1.Ops) {
-          if (Y->MustBeFirst || Y->StopBefore || Y->IsMemFence || Y->IsChkS ||
+          if (Y->MustBeFirst || Y->StopBefore || Y->IsMemFence ||
               Y->IsFrameSetup || Y->TouchesAllPRs) {
             AllCanPull = false;
             break;
@@ -4094,7 +4266,8 @@ void IA64VLIWBundlerScheduler::balanceCyclesBeforeDP(
             bool SavesCycle = (MergedPlan.NumBundles == OrigBdls) &&
                               (K0 + K1 >= MinMergeOps);
             if ((SavesBundle || SavesCycle) &&
-                (!AnyPRWriterInC1 || verifySuffix(K + 2, AfterC0Chk))) {
+                (!(AnyPRWriterInC1 || MergedHasChkS) ||
+                 verifySuffix(K + 2, AfterC0Chk))) {
               C0.Ops = std::move(MergedOps);
               C0.Plan = MergedPlan;
               Cycles.erase(Cycles.begin() + K + 1);
@@ -4106,6 +4279,11 @@ void IA64VLIWBundlerScheduler::balanceCyclesBeforeDP(
             }
           }
         }
+      }
+
+      if (MergedHasChkS) {
+        advanceRunningChk();
+        continue;
       }
 
       // 1. Eliminate a 1-op C0 completely by deferring its sole op into C1
@@ -4375,9 +4553,15 @@ void IA64VLIWBundlerScheduler::balanceCyclesBeforeDP(
   // Keep RegionEndChecker exact in case balancing collapsed Cycles down to 1.
   IA64MCChecker FinalChk = RegionStartChecker;
   for (const ScheduledCycle &C : Cycles) {
+    const bool HasChk = cycleHasChkS(C);
+    const bool PreLabel =
+        HasChk &&
+        emitsPreCycleChkResumeLabel(C.Ops, C.Plan, C.StartsWithFusedBundle);
+    if (PreLabel)
+      FinalChk.clearPredRelations();
     verifyPlanInEmittedSlotOrder(FinalChk, C.Ops, C.Plan, TII, &FinalChk);
     FinalChk.resetGroup();
-    if (cycleHasChkS(C))
+    if (HasChk && !PreLabel)
       FinalChk.clearPredRelations();
   }
   RegionEndChecker = std::move(FinalChk);
@@ -4612,12 +4796,16 @@ void IA64VLIWBundlerScheduler::fuseMidBundleStops(
         // Transition 1: Clean -> Clean (keep existing optimal CyclePlan).
         {
           IA64MCChecker PostChk = BaseChk;
+          const bool PreLabel =
+              HasChkS && emitsPreCycleChkResumeLabel(CK.Ops, CK.Plan);
+          if (PreLabel)
+            PostChk.clearPredRelations();
           bool OK = true;
           for (unsigned B = 0; B < CK.Plan.NumBundles && OK; ++B)
             OK = replayBundleSlots(CK.Plan, B, 0, CK.Ops, PostChk);
           if (OK) {
             PostChk.resetGroup();
-            if (HasChkS)
+            if (HasChkS && !PreLabel)
               PostChk.clearPredRelations();
             StepPlan SP;
             SP.Plan = CK.Plan;
@@ -11543,8 +11731,8 @@ bool IA64VLIWBundlerScheduler::coIssueFallthroughCalls(
       continue;
 
     // Ensure PredBB's final region contains no FrameSetup call or FrameDestroy,
-    // and (for Pattern 2 full-rollback idempotency) no metas, chk.s pseudos,
-    // STOP pseudos, bundles, or inline asm in PredBB.
+    // and (for Pattern 2 full-rollback idempotency) no metas, STOP pseudos,
+    // bundles, or inline asm in PredBB.
     bool PredTailUnsafe = false;
     for (auto Back = InsertBefore; Back != PredBB.begin();) {
       --Back;
@@ -11566,7 +11754,7 @@ bool IA64VLIWBundlerScheduler::coIssueFallthroughCalls(
     }
     if (!PredTailUnsafe && IsPattern2) {
       for (const MachineInstr &MI : PredBB) {
-        if (isTransparentMeta(MI) || isChkSPseudoOpc(MI.getOpcode()) ||
+        if (isTransparentMeta(MI) ||
             MI.getOpcode() == IA64::STOP || MI.getOpcode() == IA64::STOP_TERM ||
             MI.isBundle() || MI.isInlineAsm()) {
           PredTailUnsafe = true;
@@ -11649,6 +11837,13 @@ bool IA64VLIWBundlerScheduler::coIssueFallthroughCalls(
       CallMI->getOperand(PIdx).setIsUndef(false);
       Rec.ReplacedCondBr = Terms[0];
       Rec.PairedTermBr = Terms[1];
+      for (MachineInstr &PMI : PredBB) {
+        unsigned Opc = PMI.getOpcode();
+        if (Opc == IA64::PSEUDO_CHK_S_GR ||
+            Opc == IA64::PSEUDO_CHK_S_CHAIN_IMM_GR ||
+            Opc == IA64::PSEUDO_CHK_S_CHAIN_REG_GR)
+          Rec.OrigPredChkSOpcs.push_back({&PMI, Opc});
+      }
       Pattern2CoIssueCalls.insert(CallMI);
       PredBB.splice(Terms[1]->getIterator(), &FallBB, CallMI->getIterator());
       PredBB.remove(Terms[0]);
@@ -12073,7 +12268,8 @@ bool IA64VLIWBundlerScheduler::run() {
             fixupKillsPredicatedSafe(*Rec.FallBB, MRI, TRI);
           }
         } else {
-          // Pattern 2 full rollback: erase planned NOPs, restore original
+          // Pattern 2 full rollback: erase planned NOPs, reset any unit-routed
+          // chk.s pseudos back to their dual-unit GR forms, restore original
           // `(p) br.cond FallBB`, return unpredicated CallMI to FallBB, and
           // re-schedule MBB cleanly.
           for (PlannedBundle &PB : State.Bundles) {
@@ -12081,6 +12277,8 @@ bool IA64VLIWBundlerScheduler::run() {
               if (PB.IsNopSlot[S])
                 PB.Slots[S]->eraseFromParent();
           }
+          for (auto [ChkMI, OrigOpc] : Rec.OrigPredChkSOpcs)
+            ChkMI->setDesc(TII.get(OrigOpc));
           State = MBBScheduleState{};
 
           Pattern2CoIssueCalls.erase(Rec.CallMI);

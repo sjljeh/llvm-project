@@ -66,8 +66,11 @@ public:
 
   /// Lower a PSEUDO_CHK_S_{M,I,FR,GR} MachineInstr into its architectural
   /// CHK_S_{M,I,FP} MCInst, queue a cold recovery stub, and return its index.
+  /// When \p CustomResSym is non-null, the recovery stub branches back to
+  /// \p CustomResSym (used for front-loaded Resume-at-Bundle-0 cycles).
   unsigned lowerChkSPseudo(const MachineInstr &MI, MCContext &Ctx,
-                           const MachineBasicBlock *ScopeEntry, MCInst &OutMI);
+                           const MachineBasicBlock *ScopeEntry, MCInst &OutMI,
+                           MCSymbol *CustomResSym = nullptr);
 
   /// Return the resume label to emit immediately after the cycle containing
   /// recovery stub \p StubIdx.

@@ -214,7 +214,7 @@ static void emitClonedPrologueUnwind(const MachineFunction &MF,
 
 unsigned IA64RecoveryEmitter::lowerChkSPseudo(
     const MachineInstr &MI, MCContext &Ctx, const MachineBasicBlock *ScopeEntry,
-    MCInst &OutMI) {
+    MCInst &OutMI, MCSymbol *CustomResSym) {
   unsigned Opc = MI.getOpcode();
   assert(isChkSPseudoOpc(Opc) && "Expected PSEUDO_CHK_S_* instruction");
   assert(MI.getNumOperands() >= 5 && "Malformed PSEUDO_CHK_S_* operands");
@@ -276,7 +276,8 @@ unsigned IA64RecoveryEmitter::lowerChkSPseudo(
     HwOpc = IA64::CHK_S_FP;
 
   MCSymbol *RecSym = Ctx.createTempSymbol("chk_rec");
-  MCSymbol *ResSym = Ctx.createTempSymbol("chk_res");
+  MCSymbol *ResSym =
+      CustomResSym ? CustomResSym : Ctx.createTempSymbol("chk_res");
 
   OutMI.clear();
   OutMI.setOpcode(HwOpc);

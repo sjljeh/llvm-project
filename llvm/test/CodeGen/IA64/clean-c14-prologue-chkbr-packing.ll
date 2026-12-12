@@ -73,25 +73,25 @@
 declare i64 @ext_fn(i64, i64)
 declare void @ext_void(ptr)
 
-; 1. Single-cycle chk.s + cmp + (p) br.cond co-issue + cold recovery stub
-;    replaying reload + cmp + conditional branch + resume branch.
+; 1. Single-cycle front-loaded chk.s + cmp + (p) br.cond co-issue with compact
+;    Resume-at-Bundle-0 cold recovery stub (`ld8 ;; br.cond.sptk.many $Lchk_res`,
+;    zero tail-op replay).
 define i64 @chk_cmp_br_single_cycle(ptr %p, ptr %out, i64 %a, i64 %b, i64 %c) nounwind {
 ; WIN-LABEL: .proc .chk_cmp_br_single_cycle
 ; ELF-LABEL: .proc chk_cmp_br_single_cycle
 ; CHECK:     ld8.s
-; CHECK:     chk.s.
+; CHECK:     [[RES:[\.\$]Lchk_res[0-9]+]]:
+; CHECK:     chk.s.{{[mi]}} [[VREG:r[0-9]+]], [[REC:[\.\$]Lchk_rec[0-9]+]]
 ; CHECK-NOT: ;;
 ; CHECK:     cmp.eq.unc
 ; CHECK-NOT: ;;
 ; CHECK:     br.cond.
-; CHECK:     {{[\.\$]}}Lchk_res
-; CHECK:     {{[\.\$]}}Lchk_rec
-; CHECK:     { .mmi
-; CHECK:       ld8
+; CHECK:     [[REC]]:
+; CHECK:     { .mmb
+; CHECK:       ld8 [[VREG]] =
+; CHECK:       nop.m 0
+; CHECK:       br.cond.sptk.many [[RES]] ;;
 ; CHECK:     }
-; CHECK:     cmp.eq.unc
-; CHECK:     br.cond.
-; CHECK:     br.cond.sptk.many {{[\.\$]}}Lchk_res
 entry:
   %g = icmp eq i64 %a, 0
   br i1 %g, label %cold, label %hot, !prof !0
