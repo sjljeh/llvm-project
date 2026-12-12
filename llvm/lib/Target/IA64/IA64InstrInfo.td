@@ -1973,6 +1973,10 @@ def SDT_IA64LoadSym      : SDTypeProfile<1, 1, [SDTCisVT<0, i64>, SDTCisVT<1, i6
 def SDT_IA64BrCond       : SDTypeProfile<0, 2, [SDTCisVT<0, i1>, SDTCisVT<1, OtherVT>]>;
 def SDT_IA64Shrp         : SDTypeProfile<1, 3, [SDTCisVT<0, i64>, SDTCisVT<1, i64>,
                                                 SDTCisVT<2, i64>, SDTCisVT<3, i64>]>;
+def SDT_IA64IntBinOp     : SDTypeProfile<1, 2, [SDTCisVT<0, i64>, SDTCisVT<1, i64>,
+                                                SDTCisVT<2, i64>]>;
+def SDT_IA64IntDivRem    : SDTypeProfile<2, 2, [SDTCisVT<0, i64>, SDTCisVT<1, i64>,
+                                                SDTCisVT<2, i64>, SDTCisVT<3, i64>]>;
 
 def callseq_start : SDNode<"ISD::CALLSEQ_START", SDT_IA64CallSeqStart,
                            [SDNPHasChain, SDNPOutGlue]>;
@@ -1988,6 +1992,18 @@ def IA64get_gp           : SDNode<"IA64ISD::GET_GP",
 def IA64br_cond          : SDNode<"IA64ISD::BR_COND", SDT_IA64BrCond,
                                   [SDNPHasChain]>;
 def IA64shrp             : SDNode<"IA64ISD::SHRP", SDT_IA64Shrp>;
+def IA64sdiv32           : SDNode<"IA64ISD::SDIV32", SDT_IA64IntBinOp>;
+def IA64udiv32           : SDNode<"IA64ISD::UDIV32", SDT_IA64IntBinOp>;
+def IA64srem32           : SDNode<"IA64ISD::SREM32", SDT_IA64IntBinOp>;
+def IA64urem32           : SDNode<"IA64ISD::UREM32", SDT_IA64IntBinOp>;
+def IA64sdivrem32        : SDNode<"IA64ISD::SDIVREM32", SDT_IA64IntDivRem>;
+def IA64udivrem32        : SDNode<"IA64ISD::UDIVREM32", SDT_IA64IntDivRem>;
+def IA64sdiv64           : SDNode<"IA64ISD::SDIV64", SDT_IA64IntBinOp>;
+def IA64udiv64           : SDNode<"IA64ISD::UDIV64", SDT_IA64IntBinOp>;
+def IA64srem64           : SDNode<"IA64ISD::SREM64", SDT_IA64IntBinOp>;
+def IA64urem64           : SDNode<"IA64ISD::UREM64", SDT_IA64IntBinOp>;
+def IA64sdivrem64        : SDNode<"IA64ISD::SDIVREM64", SDT_IA64IntDivRem>;
+def IA64udivrem64        : SDNode<"IA64ISD::UDIVREM64", SDT_IA64IntDivRem>;
 
 def simm8_imm    : ImmLeaf<i64, [{ return isInt<8>(Imm); }]>;
 def simm14_imm   : ImmLeaf<i64, [{ return isInt<14>(Imm); }]>;
@@ -2128,29 +2144,67 @@ let Defs = [F6, F7], SchedRW = [WriteXMA] in {
                                   [(set GR:$dst, (mulhu GR:$lhs, GR:$rhs))]>;
 }
 
-// Inline integer division / remainder via frcpa.s1 Newton-Raphson +
-// Windows div-by-zero trap ((p15) break.m 1).
-let Constraints = "@earlyclobber $dst",
+// Inline integer division / remainder via parallel 2-FMA-per-cycle frcpa.s1
+// Newton-Raphson + zero-divisor trap ((p15) break.m 1).
+// Mark hasSideEffects = 1 because the zero-divisor trap ((p15) break.m 1)
+// prevents MachineLICM / post-ISel passes from speculatively hoisting a
+// guarded integer divide above a non-zero divisor check.
+let hasSideEffects = 1, Constraints = "@earlyclobber $dst",
     Defs = [F6, F7, F11, F12, F13, F14, F15, P6, P15], SchedRW = [WriteFPRec] in {
+  def PSEUDO_SDIV32 : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs), "",
+                                 [(set GR:$dst, (IA64sdiv32 GR:$lhs, GR:$rhs))]>;
+  def PSEUDO_UDIV32 : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs), "",
+                                 [(set GR:$dst, (IA64udiv32 GR:$lhs, GR:$rhs))]>;
+  def PSEUDO_SREM32 : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs), "",
+                                 [(set GR:$dst, (IA64srem32 GR:$lhs, GR:$rhs))]>;
+  def PSEUDO_UREM32 : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs), "",
+                                 [(set GR:$dst, (IA64urem32 GR:$lhs, GR:$rhs))]>;
   def PSEUDO_SDIV64 : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs), "",
-                                 [(set GR:$dst, (sdiv GR:$lhs, GR:$rhs))]>;
+                                 [(set GR:$dst, (IA64sdiv64 GR:$lhs, GR:$rhs))]>;
   def PSEUDO_UDIV64 : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs), "",
-                                 [(set GR:$dst, (udiv GR:$lhs, GR:$rhs))]>;
+                                 [(set GR:$dst, (IA64udiv64 GR:$lhs, GR:$rhs))]>;
+}
+let hasSideEffects = 1, Constraints = "@earlyclobber $dst",
+    Defs = [F6, F7, F10, F11, F12, F13, F14, F15, P6, P15],
+    SchedRW = [WriteFPRec] in {
   def PSEUDO_SREM64 : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs), "",
-                                 [(set GR:$dst, (srem GR:$lhs, GR:$rhs))]>;
+                                 [(set GR:$dst, (IA64srem64 GR:$lhs, GR:$rhs))]>;
   def PSEUDO_UREM64 : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs), "",
-                                 [(set GR:$dst, (urem GR:$lhs, GR:$rhs))]>;
+                                 [(set GR:$dst, (IA64urem64 GR:$lhs, GR:$rhs))]>;
+}
+let hasSideEffects = 1, Constraints = "@earlyclobber $dstQ,@earlyclobber $dstR",
+    Defs = [F6, F7, F11, F12, F13, F14, F15, P6, P15], SchedRW = [WriteFPRec] in {
+  def PSEUDO_SDIVREM32 : IA64Pseudo<(outs GR:$dstQ, GR:$dstR),
+                                    (ins GR:$lhs, GR:$rhs), "",
+                                    [(set GR:$dstQ, GR:$dstR,
+                                          (IA64sdivrem32 GR:$lhs, GR:$rhs))]>;
+  def PSEUDO_UDIVREM32 : IA64Pseudo<(outs GR:$dstQ, GR:$dstR),
+                                    (ins GR:$lhs, GR:$rhs), "",
+                                    [(set GR:$dstQ, GR:$dstR,
+                                          (IA64udivrem32 GR:$lhs, GR:$rhs))]>;
+}
+let hasSideEffects = 1, Constraints = "@earlyclobber $dstQ,@earlyclobber $dstR",
+    Defs = [F6, F7, F10, F11, F12, F13, F14, F15, P6, P15],
+    SchedRW = [WriteFPRec] in {
+  def PSEUDO_SDIVREM64 : IA64Pseudo<(outs GR:$dstQ, GR:$dstR),
+                                    (ins GR:$lhs, GR:$rhs), "",
+                                    [(set GR:$dstQ, GR:$dstR,
+                                          (IA64sdivrem64 GR:$lhs, GR:$rhs))]>;
+  def PSEUDO_UDIVREM64 : IA64Pseudo<(outs GR:$dstQ, GR:$dstR),
+                                    (ins GR:$lhs, GR:$rhs), "",
+                                    [(set GR:$dstQ, GR:$dstR,
+                                          (IA64udivrem64 GR:$lhs, GR:$rhs))]>;
 }
 
 // Inline FP division & square root via frcpa / frsqrta Newton-Raphson.
 // Provide 7 volatile FP scratch registers so 4 scratches remain disjoint even
 // when Dst is dead and allocated alongside A and B inside the scratch pool.
-let Constraints = "@earlyclobber $dst",
+let mayRaiseFPException = 1, Constraints = "@earlyclobber $dst",
     Defs = [F6, F7, F11, F12, F13, F14, F15, P6], SchedRW = [WriteFPRec] in {
   def PSEUDO_FDIV_S  : IA64Pseudo<(outs FR:$dst), (ins FR:$lhs, FR:$rhs)>;
   def PSEUDO_FDIV_D  : IA64Pseudo<(outs FR:$dst), (ins FR:$lhs, FR:$rhs)>;
 }
-let Constraints = "@earlyclobber $dst",
+let mayRaiseFPException = 1, Constraints = "@earlyclobber $dst",
     Defs = [R14, F6, F7, F11, F12, F13, F14, F15, P6],
     SchedRW = [WriteFPRec] in {
   def PSEUDO_FSQRT_S : IA64Pseudo<(outs FR:$dst), (ins FR:$src)>;

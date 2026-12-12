@@ -248,6 +248,13 @@ public:
     UP.MaxCount = IsTightSingleBB ? 4 : 2;
   }
 
+  bool hasDivRemOp(Type *DataType, bool IsSigned) const override {
+    if (!DataType->isIntegerTy())
+      return false;
+    unsigned Bits = DataType->getIntegerBitWidth();
+    return Bits >= 8 && Bits <= 64;
+  }
+
   using BaseT::getIntImmCost;
   InstructionCost getIntImmCost(const APInt &Imm, Type *Ty,
                                 TTI::TargetCostKind CostKind) const override {

@@ -59,11 +59,19 @@ enum NodeType : unsigned {
   MULH64,
   MULHU64,
 
-  /// Inline integer divide/remainder via frcpa.s1 Newton-Raphson.
+  /// Inline integer divide/remainder via frcpa.s1 parallel Newton-Raphson.
+  SDIV32,
+  UDIV32,
+  SREM32,
+  UREM32,
+  SDIVREM32,
+  UDIVREM32,
   SDIV64,
   UDIV64,
   SREM64,
   UREM64,
+  SDIVREM64,
+  UDIVREM64,
 
   /// Inline FP divide and sqrt via frcpa / frsqrta Newton-Raphson.
   FDIV_S,
