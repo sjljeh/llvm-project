@@ -2053,6 +2053,12 @@ public:
     return 0;
   }
 
+  /// Return a target-specific maximum block instruction count for pre-RA
+  /// EarlyTailDuplicate, or 0 to keep the default `-tail-dup-size` option.
+  virtual unsigned getEarlyTailDupSize(const MachineFunction &MF) const {
+    return 0;
+  }
+
   /// Return true if it's safe to move a machine
   /// instruction that defines the specified register class.
   virtual bool isSafeToMoveRegClassDefs(const TargetRegisterClass *RC) const {

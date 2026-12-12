@@ -130,6 +130,7 @@ public:
   getRegionSchedPressureLimit(const MachineFunction &MF) const override {
     return 44;
   }
+  unsigned getEarlyTailDupSize(const MachineFunction &MF) const override;
   Register extractPredicate(const MachineInstr &MI,
                             bool &IsInverted) const override;
   PredicateDefInfo

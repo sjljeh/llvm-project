@@ -23,6 +23,7 @@
 #include "llvm/CodeGen/MachinePassManager.h"
 #include "llvm/CodeGen/RegisterClassInfo.h"
 #include "llvm/CodeGen/TailDuplicator.h"
+#include "llvm/CodeGen/TargetSubtargetInfo.h"
 #include "llvm/IR/Analysis.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Pass.h"
@@ -92,8 +93,11 @@ bool TailDuplicateBaseLegacy::runOnMachineFunction(MachineFunction &MF) {
                nullptr;
   if (MBFI)
     MBFIW = std::make_unique<MBFIWrapper>(*MBFI);
+  unsigned EarlyTailDupSize =
+      PreRegAlloc ? MF.getSubtarget().getInstrInfo()->getEarlyTailDupSize(MF)
+                  : 0;
   Duplicator.initMF(MF, PreRegAlloc, MBPI, MBFI ? MBFIW.get() : nullptr, PSI,
-                    /*LayoutMode=*/false);
+                    /*LayoutMode=*/false, EarlyTailDupSize);
 
   bool MadeChange = false;
   while (Duplicator.tailDuplicateBlocks())
@@ -118,8 +122,11 @@ PreservedAnalyses TailDuplicatePassBase<DerivedT, PreRegAlloc>::run(
     MBFIW = std::make_unique<MBFIWrapper>(*MBFI);
 
   TailDuplicator Duplicator;
+  unsigned EarlyTailDupSize =
+      PreRegAlloc ? MF.getSubtarget().getInstrInfo()->getEarlyTailDupSize(MF)
+                  : 0;
   Duplicator.initMF(MF, PreRegAlloc, MBPI, MBFI ? MBFIW.get() : nullptr, PSI,
-                    /*LayoutMode=*/false);
+                    /*LayoutMode=*/false, EarlyTailDupSize);
   bool MadeChange = false;
   while (Duplicator.tailDuplicateBlocks())
     MadeChange = true;

@@ -34,6 +34,7 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicsIA64.h"
 #include "llvm/MC/MCInst.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Target/TargetMachine.h"
@@ -41,6 +42,11 @@
 #include <utility>
 
 #define DEBUG_TYPE "ia64-instr-info"
+
+static llvm::cl::opt<unsigned> IA64EarlyTailDupSize(
+    "ia64-early-tail-dup-size", llvm::cl::init(4), llvm::cl::Hidden,
+    llvm::cl::desc("Maximum instruction count for IA-64 pre-RA superblock tail "
+                   "duplication (0 uses the generic -tail-dup-size default)"));
 
 #define GET_INSTRINFO_CTOR_DTOR
 #include "IA64GenInstrInfo.inc"
@@ -2422,10 +2428,14 @@ namespace {
 
 struct DecomposedIA64Addr {
   Register RootReg;
+  Register IndexReg;
+  int64_t IndexShift = 0;
   int FrameIndex = std::numeric_limits<int>::min();
   int64_t ConstOffset = 0;
   bool HasFI = false;
-  bool HasUnknownOffset = false;
+  bool HasIndex = false;
+  bool IsShlAddP4 = false;
+  bool HasComplexIndex = false;
 };
 
 DecomposedIA64Addr decomposeIA64Address(Register AddrReg,
@@ -2448,23 +2458,43 @@ DecomposedIA64Addr decomposeIA64Address(Register AddrReg,
     if ((Opc == IA64::ADDS || Opc == IA64::ADDL) &&
         DefMI->getNumOperands() >= 3 && DefMI->getOperand(1).isImm() &&
         DefMI->getOperand(2).isReg()) {
-      Res.ConstOffset += DefMI->getOperand(1).getImm();
+      int64_t NewOff = 0;
+      if (llvm::AddOverflow(Res.ConstOffset, DefMI->getOperand(1).getImm(),
+                            NewOff)) {
+        Res.HasComplexIndex = true;
+        break;
+      }
+      Res.ConstOffset = NewOff;
       Cur = DefMI->getOperand(2).getReg();
       Res.RootReg = Cur;
       continue;
     }
     if (Opc == IA64::PSEUDO_FI_ADDR && DefMI->getNumOperands() >= 3 &&
         DefMI->getOperand(1).isFI() && DefMI->getOperand(2).isImm()) {
+      int64_t NewOff = 0;
+      if (llvm::AddOverflow(Res.ConstOffset, DefMI->getOperand(2).getImm(),
+                            NewOff)) {
+        Res.HasComplexIndex = true;
+        break;
+      }
       Res.HasFI = true;
       Res.FrameIndex = DefMI->getOperand(1).getIndex();
-      Res.ConstOffset += DefMI->getOperand(2).getImm();
+      Res.ConstOffset = NewOff;
       Res.RootReg = Register();
       break;
     }
     if ((Opc == IA64::SHLADD || Opc == IA64::SHLADDP4) &&
-        DefMI->getNumOperands() >= 4 && DefMI->getOperand(3).isReg()) {
+        DefMI->getNumOperands() >= 4 && DefMI->getOperand(1).isReg() &&
+        DefMI->getOperand(2).isImm() && DefMI->getOperand(3).isReg()) {
       // shladd r1 = r2, ct, r3: r3 is the base pointer, r2 << ct is the index.
-      Res.HasUnknownOffset = true;
+      if (Res.HasIndex) {
+        Res.HasComplexIndex = true;
+      } else {
+        Res.HasIndex = true;
+        Res.IsShlAddP4 = (Opc == IA64::SHLADDP4);
+        Res.IndexReg = DefMI->getOperand(1).getReg();
+        Res.IndexShift = DefMI->getOperand(2).getImm();
+      }
       Cur = DefMI->getOperand(3).getReg();
       Res.RootReg = Cur;
       continue;
@@ -2481,6 +2511,17 @@ bool rangesMayOverlap(int64_t OffA, uint64_t SizeA, int64_t OffB,
   if (OffA <= OffB)
     return (static_cast<uint64_t>(OffB) - static_cast<uint64_t>(OffA)) < SizeA;
   return (static_cast<uint64_t>(OffA) - static_cast<uint64_t>(OffB)) < SizeB;
+}
+
+bool mayDecomposedIndexCollide(const DecomposedIA64Addr &A, uint64_t SizeA,
+                               const DecomposedIA64Addr &B, uint64_t SizeB) {
+  if (A.HasComplexIndex || B.HasComplexIndex || A.HasIndex != B.HasIndex)
+    return true;
+  if (A.HasIndex && (A.IsShlAddP4 != B.IsShlAddP4 ||
+                     A.IndexReg != B.IndexReg ||
+                     A.IndexShift != B.IndexShift))
+    return false;
+  return rangesMayOverlap(A.ConstOffset, SizeA, B.ConstOffset, SizeB);
 }
 
 bool extractStoreBaseAndFI(const MachineInstr &StoreMI, Register &OutBaseReg,
@@ -2510,25 +2551,8 @@ bool extractStoreBaseAndFI(const MachineInstr &StoreMI, Register &OutBaseReg,
   return false;
 }
 
-bool isDerivedFromAddWithReg(Register AddrReg, Register TargetRoot,
+bool hasIdenticalAddOperands(Register RegA, Register RegB,
                              const MachineRegisterInfo &MRI) {
-  if (!AddrReg.isVirtual() || !TargetRoot.isValid())
-    return false;
-  const MachineInstr *DefMI = MRI.getUniqueVRegDef(AddrReg);
-  if (!DefMI)
-    return false;
-  unsigned Opc = DefMI->getOpcode();
-  if (Opc == IA64::ADD && DefMI->getNumOperands() >= 3) {
-    return (DefMI->getOperand(1).isReg() &&
-            DefMI->getOperand(1).getReg() == TargetRoot) ||
-           (DefMI->getOperand(2).isReg() &&
-            DefMI->getOperand(2).getReg() == TargetRoot);
-  }
-  return false;
-}
-
-bool shareCommonAddOperand(Register RegA, Register RegB,
-                           const MachineRegisterInfo &MRI) {
   if (!RegA.isVirtual() || !RegB.isVirtual())
     return false;
   const MachineInstr *DefA = MRI.getUniqueVRegDef(RegA);
@@ -2545,8 +2569,9 @@ bool shareCommonAddOperand(Register RegA, Register RegB,
                                             : Register();
   Register B2 = DefB->getOperand(2).isReg() ? DefB->getOperand(2).getReg()
                                             : Register();
-  return (A1.isValid() && (A1 == B1 || A1 == B2)) ||
-         (A2.isValid() && (A2 == B1 || A2 == B2));
+  if (!A1.isValid() || !A2.isValid() || !B1.isValid() || !B2.isValid())
+    return false;
+  return (A1 == B1 && A2 == B2) || (A1 == B2 && A2 == B1);
 }
 
 } // end anonymous namespace
@@ -2607,25 +2632,19 @@ bool IA64InstrInfo::canAdvanceLoadAcrossStore(const MachineInstr &LoadMI,
     StoreAddr.ConstOffset = StoreFIOff;
   }
 
-  // Reject same stack slot or same base pointer register with unknown or
-  // overlapping offset (guaranteed ALAT invalidation / wasted cycles).
+  // Reject same stack slot or same base pointer register with guaranteed
+  // overlapping offset (100% ALAT invalidation / wasted cycles), while
+  // permitting distinct pointers (e.g. a[i] vs b[i]), distinct struct fields
+  // on the same indexed element (arr[i].x vs arr[i].y), and distinct indices
+  // on the same array (arr[i] vs arr[j]).
   if (LoadAddr.HasFI && StoreAddr.HasFI &&
-      LoadAddr.FrameIndex == StoreAddr.FrameIndex) {
-    if (LoadAddr.HasUnknownOffset || StoreAddr.HasUnknownOffset ||
-        rangesMayOverlap(LoadAddr.ConstOffset, LoadSize, StoreAddr.ConstOffset,
-                         StoreSize))
-      return false;
-  }
+      LoadAddr.FrameIndex == StoreAddr.FrameIndex &&
+      mayDecomposedIndexCollide(LoadAddr, LoadSize, StoreAddr, StoreSize))
+    return false;
   if (LoadAddr.RootReg.isValid() && StoreAddr.RootReg.isValid()) {
-    if (LoadAddr.RootReg == StoreAddr.RootReg) {
-      if (LoadAddr.HasUnknownOffset || StoreAddr.HasUnknownOffset ||
-          rangesMayOverlap(LoadAddr.ConstOffset, LoadSize,
-                           StoreAddr.ConstOffset, StoreSize))
-        return false;
-    }
-    if (isDerivedFromAddWithReg(LoadAddr.RootReg, StoreAddr.RootReg, MRI) ||
-        isDerivedFromAddWithReg(StoreAddr.RootReg, LoadAddr.RootReg, MRI) ||
-        shareCommonAddOperand(LoadAddr.RootReg, StoreAddr.RootReg, MRI))
+    if ((LoadAddr.RootReg == StoreAddr.RootReg ||
+         hasIdenticalAddOperands(LoadAddr.RootReg, StoreAddr.RootReg, MRI)) &&
+        mayDecomposedIndexCollide(LoadAddr, LoadSize, StoreAddr, StoreSize))
       return false;
   }
 
@@ -3117,6 +3136,14 @@ static bool isPureIA64IUnitALU(unsigned Opc) {
   default:
     return false;
   }
+}
+
+unsigned IA64InstrInfo::getEarlyTailDupSize(const MachineFunction &MF) const {
+  const Function &F = MF.getFunction();
+  if (F.hasOptNone() || F.hasOptSize() || F.hasMinSize() ||
+      MF.getTarget().getOptLevel() == CodeGenOptLevel::None)
+    return 0;
+  return IA64EarlyTailDupSize;
 }
 
 bool IA64InstrInfo::isSafeToSpeculateALU(const MachineInstr &MI) const {

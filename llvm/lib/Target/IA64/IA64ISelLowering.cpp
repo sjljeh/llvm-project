@@ -43,6 +43,7 @@
 #include "llvm/IR/Type.h"
 #include "llvm/MC/MCExpr.h"
 #include "llvm/Support/Alignment.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MathExtras.h"
 #include <algorithm>
@@ -52,6 +53,11 @@
 #define DEBUG_TYPE "ia64-lower"
 
 using namespace llvm;
+
+static cl::opt<bool> IA64AvoidStraightLinePostIncLoad(
+    "ia64-avoid-straight-line-postinc-load", cl::init(true), cl::Hidden,
+    cl::desc("Avoid folding post-increment loads when the incremented pointer "
+             "only feeds loads in the same basic block"));
 
 //===----------------------------------------------------------------------===//
 // Intel SCRA Calling Convention Helpers (invoked by IA64GenCallingConv.inc)
@@ -803,6 +809,19 @@ bool IA64TargetLowering::getPostIndexedAddressParts(
   if (!LegalMem)
     return false;
 
+  auto isStraightLineLoadOnlyPtr = [&]() -> bool {
+    if (!IsLoad || !IA64AvoidStraightLinePostIncLoad)
+      return false;
+    bool HasAnyUser = false;
+    for (const SDNode *U : Op->users()) {
+      HasAnyUser = true;
+      const auto *UseLD = dyn_cast<LoadSDNode>(U);
+      if (!UseLD || UseLD->getBasePtr().getNode() != Op)
+        return false;
+    }
+    return HasAnyUser;
+  };
+
   if (Op->getOpcode() == ISD::ADD) {
     SDValue Stride;
     if (Op->getOperand(0) == Ptr)
@@ -810,6 +829,9 @@ bool IA64TargetLowering::getPostIndexedAddressParts(
     else if (Op->getOperand(1) == Ptr)
       Stride = Op->getOperand(0);
     else
+      return false;
+
+    if (isStraightLineLoadOnlyPtr())
       return false;
 
     if (auto *CN = dyn_cast<ConstantSDNode>(Stride)) {
@@ -832,6 +854,8 @@ bool IA64TargetLowering::getPostIndexedAddressParts(
       return false;
     int64_t NegImm = -CN->getSExtValue();
     if (!isInt<9>(NegImm) || NegImm == 0)
+      return false;
+    if (isStraightLineLoadOnlyPtr())
       return false;
     Base = Ptr;
     Offset =
