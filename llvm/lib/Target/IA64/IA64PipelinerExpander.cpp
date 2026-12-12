@@ -353,6 +353,9 @@ struct CountedLoopDesc {
     PreLtStepPos1,
     /// Pre-increment `if (Bound < Init) ar.lc = Init - Bound else ar.lc = 0`.
     PreGtStepNeg1,
+    /// `ar.lc` is already initialized to `TripCount - 1` before LoopBB by
+    /// HardwareLoops (`PSEUDO_SET_LC[_IMM]` + `BR_CLOOP_*`).
+    PreloadedLC,
   };
 
   FormulaKind Formula = FormulaKind::None;
@@ -452,6 +455,8 @@ computeKnownTripCount(const CountedLoopDesc &Desc,
     return computeLtTrips(InitU, BoundU);
   case CountedLoopDesc::FormulaKind::PreGtStepNeg1:
     return computeLtTrips(BoundU, InitU);
+  case CountedLoopDesc::FormulaKind::PreloadedLC:
+    return Desc.KnownConstTripCount;
   case CountedLoopDesc::FormulaKind::None:
     return std::nullopt;
   }
@@ -643,8 +648,7 @@ static bool isFunctionSafeForRotatingSWP(const MachineFunction &MF) {
       return false;
     for (const MachineInstr &MI : MBB) {
       unsigned Opc = MI.getOpcode();
-      if (Opc == IA64::PSEUDO_GETREG || Opc == IA64::PSEUDO_SETREG ||
-          IA64::isCountedBranch(MI.getDesc().TSFlags))
+      if (Opc == IA64::PSEUDO_GETREG || Opc == IA64::PSEUDO_SETREG)
         return false;
       if (!AlreadyHasSWP &&
           (Opc == IA64::MOV_TO_PR_ROT || Opc == IA64::CLRRRB ||
@@ -652,10 +656,14 @@ static bool isFunctionSafeForRotatingSWP(const MachineFunction &MF) {
         return false;
       if (MI.isInlineAsm())
         return false;
-      if (!AlreadyHasSWP ||
-          (!IA64::isModSchedBranch(MI.getDesc().TSFlags) &&
-           Opc != IA64::MOV_TO_AR_I && Opc != IA64::MOV_IMM_TO_AR_I &&
-           Opc != IA64::MOV_FROM_AR_I)) {
+      const bool IsCompilerHWLoopOp =
+          IA64::isCountedBranch(MI.getDesc().TSFlags) ||
+          Opc == IA64::PSEUDO_SET_LC || Opc == IA64::PSEUDO_SET_LC_IMM;
+      if (!IsCompilerHWLoopOp &&
+          (!AlreadyHasSWP ||
+           (!IA64::isModSchedBranch(MI.getDesc().TSFlags) &&
+            Opc != IA64::MOV_TO_AR_I && Opc != IA64::MOV_IMM_TO_AR_I &&
+            Opc != IA64::MOV_FROM_AR_I))) {
         if (MI.readsRegister(IA64::AR65, /*TRI=*/nullptr) ||
             MI.definesRegister(IA64::AR65, /*TRI=*/nullptr) ||
             MI.readsRegister(IA64::AR66, /*TRI=*/nullptr) ||
@@ -986,7 +994,8 @@ class IA64PipelinerLoopInfo final : public TargetInstrInfo::PipelinerLoopInfo {
   /// loop control is transferred to `ar.lc` + `br.ctop`.
   void computeDeadControlInsts(const MachineRegisterInfo &MRI) {
     DeadControlInsts.clear();
-    if (IsWhile || !Counted.isValid())
+    if (IsWhile || !Counted.isValid() ||
+        Counted.Formula == CountedLoopDesc::FormulaKind::PreloadedLC)
       return;
     DeadControlInsts.insert(Counted.LoopCmp);
 
@@ -1387,6 +1396,10 @@ class IA64PipelinerLoopInfo final : public TargetInstrInfo::PipelinerLoopInfo {
                           MachineBasicBlock::iterator Pos, const DebugLoc &DL,
                           MachineRegisterInfo &MRI,
                           SmallVectorImpl<MachineInstr *> &NewInsts) const {
+    // HardwareLoops already emitted `PSEUDO_SET_LC[_IMM]` before PreIns.
+    if (Counted.Formula == CountedLoopDesc::FormulaKind::PreloadedLC)
+      return;
+
     // Fast path: statically known constant trip count!
     if (Counted.KnownConstTripCount && *Counted.KnownConstTripCount >= 1) {
       int64_t LCVal = static_cast<int64_t>(*Counted.KnownConstTripCount - 1);
@@ -1503,6 +1516,7 @@ class IA64PipelinerLoopInfo final : public TargetInstrInfo::PipelinerLoopInfo {
               .addReg(IA64::R0));
       break;
     }
+    case CountedLoopDesc::FormulaKind::PreloadedLC:
     case CountedLoopDesc::FormulaKind::None:
       llvm_unreachable("Invalid counted loop formula");
     }
@@ -2177,6 +2191,73 @@ llvm::createIA64PipelinerLoopInfo(MachineBasicBlock &LoopBB,
   SmallVector<MachineOperand, 4> Cond;
   if (TII.analyzeBranch(LoopBB, TBB, FBB, Cond, /*AllowModify=*/false))
     return nullptr;
+
+  // Upgrade HardwareLoops counted loops (`PSEUDO_SET_LC[_IMM]` + `BR_CLOOP_*`)
+  // directly to `br.ctop` rotating-register SWP whenever modulo scheduling is
+  // profitable; `ar.lc` is already initialized to `TripCount - 1` before LoopBB.
+  if (Cond.size() == 2 && Cond[0].isImm() && Cond[1].isReg() &&
+      Cond[1].getReg() == IA64::AR65) {
+    if (TBB != &LoopBB || (FBB != ExitBB && FBB != nullptr))
+      return nullptr;
+    unsigned NumBodyInsts = 0;
+    for (const MachineInstr &MI : LoopBB) {
+      if (!isBodyInstSafeForSWP(MI, /*LoopCmpMI=*/nullptr, TII, MRI))
+        return nullptr;
+      if (!MI.isPHI() && !MI.isDebugInstr() && !MI.isMetaInstruction() &&
+          !MI.isTerminator())
+        ++NumBodyInsts;
+    }
+    if (NumBodyInsts < 2 || NumBodyInsts > 64)
+      return nullptr;
+
+    CountedLoopDesc Counted;
+    Counted.Formula = CountedLoopDesc::FormulaKind::PreloadedLC;
+    bool FoundSetLC = false;
+    const MachineBasicBlock *ScanBB = PreheaderBB;
+    for (unsigned Hops = 0; Hops < 4 && ScanBB && !FoundSetLC; ++Hops) {
+      for (auto It = ScanBB->rbegin(), End = ScanBB->rend(); It != End; ++It) {
+        unsigned Opc = It->getOpcode();
+        if (Opc == IA64::PSEUDO_SET_LC_IMM) {
+          int64_t LCVal = It->getOperand(0).getImm();
+          if (LCVal >= 0)
+            Counted.KnownConstTripCount = static_cast<uint64_t>(LCVal) + 1ULL;
+          FoundSetLC = true;
+          break;
+        }
+        if (Opc == IA64::PSEUDO_SET_LC) {
+          if (auto LCVal =
+                  getConstantRegValue(It->getOperand(0).getReg(), MRI)) {
+            if (*LCVal >= 0 && *LCVal < std::numeric_limits<int64_t>::max())
+              Counted.KnownConstTripCount =
+                  static_cast<uint64_t>(*LCVal) + 1ULL;
+          }
+          FoundSetLC = true;
+          break;
+        }
+        if (It->definesRegister(IA64::AR65, /*TRI=*/nullptr) ||
+            IA64::isCountedBranch(It->getDesc().TSFlags) ||
+            IA64::isModSchedBranch(It->getDesc().TSFlags) ||
+            It->isInlineAsm())
+          return nullptr;
+      }
+      if (!FoundSetLC) {
+        if (ScanBB->pred_size() == 1 && !ScanBB->isEHPad()) {
+          const MachineBasicBlock *Pred = *ScanBB->pred_begin();
+          if (Pred == ScanBB || Pred == &LoopBB)
+            break;
+          ScanBB = Pred;
+        } else {
+          break;
+        }
+      }
+    }
+    if (!FoundSetLC)
+      return nullptr;
+    return std::make_unique<IA64PipelinerLoopInfo>(
+        LoopBB, *PreheaderBB, *ExitBB, TII, /*LoopCmpMI=*/nullptr, Register(),
+        /*ContinueOnTrue=*/true, /*IsWhile=*/false, Counted);
+  }
+
   if (Cond.empty() || !Cond[0].isReg() || !Cond[0].getReg().isVirtual())
     return nullptr;
 

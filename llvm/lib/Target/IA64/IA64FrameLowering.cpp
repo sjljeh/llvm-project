@@ -19,6 +19,7 @@
 #include "IA64MachineFunctionInfo.h"
 #include "IA64RegisterInfo.h"
 #include "IA64Subtarget.h"
+#include "MCTargetDesc/IA64BaseInfo.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
@@ -242,6 +243,22 @@ void IA64FrameLowering::determineCalleeSaves(MachineFunction &MF,
   // PSEUDO_LD8_FILL_FI (recovering slots merged by StackSlotColoring); Pass 2
   // upgrades all matching PSEUDO_ST8_FI / PSEUDO_LD8_FI accesses on those FIs.
   IA64MachineFunctionInfo *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>();
+  // Belt-and-suspenders check: ensure callee-saved ar.lc is preserved whenever
+  // any instruction in the function writes or decrements ar.lc.
+  if (!IA64MFI->getNeedsLcSave()) {
+    for (const MachineBasicBlock &MBB : MF) {
+      for (const MachineInstr &MI : MBB) {
+        unsigned Opc = MI.getOpcode();
+        if (Opc == IA64::PSEUDO_SET_LC || Opc == IA64::PSEUDO_SET_LC_IMM ||
+            IA64::isCountedBranch(MI.getDesc().TSFlags)) {
+          IA64MFI->setNeedsLcSave(true);
+          break;
+        }
+      }
+      if (IA64MFI->getNeedsLcSave())
+        break;
+    }
+  }
   if (IA64MFI->getHasControlSpecGRLoads() ||
       !IA64MFI->getSpeculativeSpillFIs().empty()) {
     for (const MachineBasicBlock &MBB : MF) {
@@ -653,19 +670,20 @@ void IA64FrameLowering::emitPrologue(MachineFunction &MF,
   }
 
   // Hardware rotating-register SWP modifies callee-saved rotating predicates
-  // (p16..p63) and (for br.ctop) callee-saved loop count register ar.lc.
-  if (HasRotSWP) {
-    if (!hasPRCalleeSaved(MFI)) {
-      IA64MFI->setNeedsPrSave(true);
-      BuildMI(MBB, MBBI, DL, TII.get(IA64::PSEUDO_PR_SAVE))
-          .setMIFlag(MachineInstr::FrameSetup);
-    }
-    if (IA64MFI->getNeedsLcSave()) {
-      if (!MBB.isLiveIn(IA64::AR65))
-        MBB.addLiveIn(IA64::AR65);
-      BuildMI(MBB, MBBI, DL, TII.get(IA64::PSEUDO_LC_SAVE))
-          .setMIFlag(MachineInstr::FrameSetup);
-    }
+  // (p16..p63).
+  if (HasRotSWP && !hasPRCalleeSaved(MFI)) {
+    IA64MFI->setNeedsPrSave(true);
+    BuildMI(MBB, MBBI, DL, TII.get(IA64::PSEUDO_PR_SAVE))
+        .setMIFlag(MachineInstr::FrameSetup);
+  }
+
+  // Save callee-saved loop count register ar.lc whenever this function (or
+  // funclet) modifies ar.lc via br.cloop or br.ctop.
+  if (IA64MFI->getNeedsLcSave()) {
+    if (!MBB.isLiveIn(IA64::AR65))
+      MBB.addLiveIn(IA64::AR65);
+    BuildMI(MBB, MBBI, DL, TII.get(IA64::PSEUDO_LC_SAVE))
+        .setMIFlag(MachineInstr::FrameSetup);
   }
 
   // Capture entry sp (psp) in a stacked local before subtracting StackSize
@@ -815,17 +833,17 @@ void IA64FrameLowering::emitEpilogue(MachineFunction &MF,
         .setMIFlag(MachineInstr::FrameDestroy);
   }
 
-  // Restore caller's ar.lc and pr for functions with hardware rotating SWP.
+  // Restore caller's ar.lc whenever saved for br.cloop or br.ctop loops.
+  if (IA64MFI->getNeedsLcSave()) {
+    BuildMI(MBB, TermIt, DL, TII.get(IA64::PSEUDO_LC_RESTORE))
+        .setMIFlag(MachineInstr::FrameDestroy);
+  }
+
+  // Restore caller's pr for functions with hardware rotating SWP.
   const bool HasRotSWP = !IsFuncletReturn && IA64MFI->getHasRotatingSWP();
-  if (HasRotSWP) {
-    if (IA64MFI->getNeedsLcSave()) {
-      BuildMI(MBB, TermIt, DL, TII.get(IA64::PSEUDO_LC_RESTORE))
-          .setMIFlag(MachineInstr::FrameDestroy);
-    }
-    if (!hasPRCalleeSaved(MFI)) {
-      BuildMI(MBB, TermIt, DL, TII.get(IA64::PSEUDO_PR_RESTORE))
-          .setMIFlag(MachineInstr::FrameDestroy);
-    }
+  if (HasRotSWP && !hasPRCalleeSaved(MFI)) {
+    BuildMI(MBB, TermIt, DL, TII.get(IA64::PSEUDO_PR_RESTORE))
+        .setMIFlag(MachineInstr::FrameDestroy);
   }
 
   // Restore return pointer b0 and ar.pfs before br.ret / CATCHRET / CLEANUPRET.
@@ -897,7 +915,7 @@ static void compactRSEScope(MachineFunction &MF, MachineBasicBlock &ScopeEntry,
   bool NeedUnatSave = false;
   bool NeedPriUnatSave = false;
   bool NeedPrSave = HasRotSWP;
-  bool NeedLcSave = HasRotSWP && IA64MFI->getNeedsLcSave();
+  bool ScopeModifiesLc = HasRotSWP && IA64MFI->getNeedsLcSave();
   bool HasBodySt8Spill = false;
   bool HasPrologueSt8Spill = false;
 
@@ -963,7 +981,11 @@ static void compactRSEScope(MachineFunction &MF, MachineBasicBlock &ScopeEntry,
         break;
       case IA64::PSEUDO_LC_SAVE:
       case IA64::PSEUDO_LC_RESTORE:
-        NeedLcSave = true;
+        // Only allocate SaveLcReg if this scope actually modifies ar.lc.
+        break;
+      case IA64::PSEUDO_SET_LC:
+      case IA64::PSEUDO_SET_LC_IMM:
+        ScopeModifiesLc = true;
         break;
       case IA64::PSEUDO_COPY_BR:
         // Ensure reserved emergency stacked local r112 is compacted into the
@@ -990,6 +1012,10 @@ static void compactRSEScope(MachineFunction &MF, MachineBasicBlock &ScopeEntry,
         break;
       }
       default:
+        if (!ScopeModifiesLc &&
+            (IA64::isCountedBranch(MI.getDesc().TSFlags) ||
+             MI.definesRegister(IA64::AR65, TRI)))
+          ScopeModifiesLc = true;
         break;
       }
       for (const MachineOperand &MO : MI.operands()) {
@@ -1021,6 +1047,10 @@ static void compactRSEScope(MachineFunction &MF, MachineBasicBlock &ScopeEntry,
   // must preserve gp because RtlUnwindEx may leave r1 clobbered on resume.
   // Otherwise, elide SaveGpReg completely whenever every call in the scope is a
   // provably same-TU GP-preserving call.
+  const bool NeedLcSave = ScopeModifiesLc;
+  if (!NeedLcSave && ScopeEntry.isLiveIn(IA64::AR65))
+    ScopeEntry.removeLiveIn(IA64::AR65);
+
   const bool NeedGpSave =
       !ConstantGP && (HasGpClobberingCall || HasExplicitGpRestore ||
                       HasInlineAsm || HasResumeBlocks);
@@ -1274,17 +1304,19 @@ static void compactRSEScope(MachineFunction &MF, MachineBasicBlock &ScopeEntry,
         break;
       }
       case IA64::PSEUDO_LC_SAVE:
-        BuildMI(*MBB, MI, DL, TII.get(IA64::MOV_FROM_AR_I), SaveLcReg)
-            .addReg(IA64::AR65)
-            .addReg(IA64::P0)
-            .setMIFlags(MIFlags);
+        if (SaveLcReg.isValid())
+          BuildMI(*MBB, MI, DL, TII.get(IA64::MOV_FROM_AR_I), SaveLcReg)
+              .addReg(IA64::AR65)
+              .addReg(IA64::P0)
+              .setMIFlags(MIFlags);
         MI.eraseFromParent();
         break;
       case IA64::PSEUDO_LC_RESTORE:
-        BuildMI(*MBB, MI, DL, TII.get(IA64::MOV_TO_AR_I), IA64::AR65)
-            .addReg(SaveLcReg)
-            .addReg(IA64::P0)
-            .setMIFlags(MIFlags);
+        if (SaveLcReg.isValid())
+          BuildMI(*MBB, MI, DL, TII.get(IA64::MOV_TO_AR_I), IA64::AR65)
+              .addReg(SaveLcReg)
+              .addReg(IA64::P0)
+              .setMIFlags(MIFlags);
         MI.eraseFromParent();
         break;
       case IA64::CLEANUPRET:

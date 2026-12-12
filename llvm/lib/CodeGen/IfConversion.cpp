@@ -2042,6 +2042,9 @@ bool IfConverterImpl::FeasibilityAnalysis(BBInfo &BBI,
                                           SmallVectorImpl<MachineOperand> &Pred,
                                           bool isTriangle, bool RevBranch,
                                           bool hasCommonTail) {
+  if (!Pred.empty() && !TII->canPredicateBranchCond(Pred))
+    return false;
+
   // If the block is dead or unpredicable, then it cannot be predicated.
   // Two blocks may share a common unpredicable tail, but this doesn't prevent
   // them from being if-converted. The non-shared portion is assumed to have
@@ -2124,7 +2127,8 @@ void IfConverterImpl::AnalyzeBlock(
 
       // Unanalyzable or ends with fallthrough or unconditional branch, or if is
       // not considered for ifcvt anymore.
-      if (!BBI.IsBrAnalyzable || BBI.BrCond.empty() || BBI.IsDone) {
+      if (!BBI.IsBrAnalyzable || BBI.BrCond.empty() || BBI.IsDone ||
+          !TII->canPredicateBranchCond(BBI.BrCond)) {
         BBI.IsBeingAnalyzed = false;
         BBI.IsAnalyzed = true;
         BBStack.pop_back();

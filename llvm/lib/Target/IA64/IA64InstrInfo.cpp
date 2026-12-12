@@ -799,7 +799,8 @@ bool IA64InstrInfo::instrClobbersPredReg(const MachineInstr &MI,
 
 static bool parseAnalyzableBranch(const MachineInstr &MI,
                                   MachineBasicBlock *&Target,
-                                  Register &PredReg) {
+                                  Register &PredReg, bool &IsCounted) {
+  IsCounted = false;
   unsigned Opc = MI.getOpcode();
   if (Opc == IA64::PSEUDO_BR) {
     if (!MI.getOperand(0).isMBB())
@@ -827,6 +828,14 @@ static bool parseAnalyzableBranch(const MachineInstr &MI,
       return false;
     Target = MI.getOperand(0).getMBB();
     PredReg = MI.getOperand(1).getReg();
+    return true;
+  }
+  if (IA64::isCountedBranch(MI.getDesc().TSFlags)) {
+    if (MI.getNumOperands() < 1 || !MI.getOperand(0).isMBB())
+      return false;
+    Target = MI.getOperand(0).getMBB();
+    PredReg = Register();
+    IsCounted = true;
     return true;
   }
   return false;
@@ -877,8 +886,24 @@ bool IA64InstrInfo::analyzeBranch(MachineBasicBlock &MBB,
     MachineInstr *MI = Terms[Idx];
     MachineBasicBlock *Target = nullptr;
     Register PredReg;
-    if (!parseAnalyzableBranch(*MI, Target, PredReg))
+    bool IsCounted = false;
+    if (!parseAnalyzableBranch(*MI, Target, PredReg, IsCounted))
       return true;
+
+    if (IsCounted) {
+      if (CondBr)
+        return true; // Multiple conditional branches.
+      // Reject degenerate counted branches targeting the fallthrough block so
+      // generic branch-folding / updateTerminator never elide the ar.lc
+      // decrement.
+      if (MBB.isLayoutSuccessor(Target))
+        return true;
+      CondBr = MI;
+      TBB = Target;
+      Cond.push_back(MachineOperand::CreateImm(MI->getOpcode()));
+      Cond.push_back(MachineOperand::CreateReg(IA64::AR65, /*isDef=*/false));
+      continue;
+    }
 
     bool IsUncond = (PredReg == IA64::P0);
     if (IsUncond) {
@@ -896,6 +921,12 @@ bool IA64InstrInfo::analyzeBranch(MachineBasicBlock &MBB,
         MI->eraseFromParent();
         return false;
       }
+
+      // Reject degenerate counted branch whose fallthrough target equals its
+      // taken target so BranchFolding cannot fold away the ar.lc decrement.
+      if (CondBr && Cond.size() == 2 && Cond[0].isImm() && Cond[1].isReg() &&
+          Cond[1].getReg() == IA64::AR65 && Target == TBB)
+        return true;
 
       UncondBr = MI;
       if (CondBr)
@@ -1032,6 +1063,17 @@ unsigned IA64InstrInfo::insertBranch(MachineBasicBlock &MBB,
     else
       BuildMI(&MBB, DL, get(IA64::PSEUDO_BR)).addMBB(TBB);
     Count = 1;
+  } else if (Cond.size() == 2 && Cond[0].isImm() && Cond[1].isReg() &&
+             Cond[1].getReg() == IA64::AR65) {
+    BuildMI(&MBB, DL, get(static_cast<unsigned>(Cond[0].getImm()))).addMBB(TBB);
+    Count = 1;
+    if (FBB) {
+      if (PostExpand)
+        BuildMI(&MBB, DL, get(IA64::BR_UNCOND_SPTK_FEW)).addMBB(FBB);
+      else
+        BuildMI(&MBB, DL, get(IA64::PSEUDO_BR)).addMBB(FBB);
+      Count = 2;
+    }
   } else {
     Register CondReg = Cond[0].getReg();
     if (PostExpand)
@@ -1089,7 +1131,8 @@ unsigned IA64InstrInfo::removeBranch(MachineBasicBlock &MBB,
       continue;
     MachineBasicBlock *Target = nullptr;
     Register PredReg;
-    if (!parseAnalyzableBranch(*I, Target, PredReg))
+    bool IsCounted = false;
+    if (!parseAnalyzableBranch(*I, Target, PredReg, IsCounted))
       break;
     I->eraseFromParent();
     I = MBB.end();
@@ -1709,6 +1752,15 @@ bool IA64InstrInfo::isPredicable(const MachineInstr &MI) const {
   return PIdx != -1 && MI.getOperand(PIdx).isReg();
 }
 
+bool IA64InstrInfo::canPredicateBranchCond(
+    ArrayRef<MachineOperand> Cond) const {
+  if (Cond.size() != 2 || !Cond[0].isReg())
+    return false;
+  Register PredReg = Cond[0].getReg();
+  return PredReg.isPhysical() && IA64::PRRegClass.contains(PredReg) &&
+         PredReg != IA64::P0;
+}
+
 bool IA64InstrInfo::PredicateInstruction(MachineInstr &MI,
                                          ArrayRef<MachineOperand> Pred) const {
   if (Pred.size() != 2 || !Pred[0].isReg())
@@ -2166,6 +2218,8 @@ unsigned IA64InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
     case IA64::PSEUDO_CHK_S_CHAIN_REG_I:
     case IA64::PSEUDO_LD_C_GR:
     case IA64::PSEUDO_LD_C_FR:
+    case IA64::PSEUDO_SET_LC:
+    case IA64::PSEUDO_SET_LC_IMM:
       return 16;
     case IA64::CATCHRET:
       return 32;

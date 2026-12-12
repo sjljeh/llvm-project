@@ -37,8 +37,13 @@ static cl::opt<bool> EnableIA64Pipeliner(
     "ia64-enable-pipeliner", cl::init(true), cl::Hidden,
     cl::desc("Enable IA-64 MachinePipeliner (Swing Modulo Scheduling)"));
 
+static cl::opt<bool> EnableIA64HardwareLoops(
+    "ia64-hardware-loops", cl::init(true), cl::Hidden,
+    cl::desc("Enable IA-64 hardware counted loops (ar.lc + br.cloop)"));
+
 bool llvm::isIA64IfCvtEnabled() { return EnableIA64IfCvt; }
 bool llvm::isIA64PipelinerEnabled() { return EnableIA64Pipeliner; }
+bool llvm::isIA64HardwareLoopsEnabled() { return EnableIA64HardwareLoops; }
 
 extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeIA64Target() {
   RegisterTargetMachine<IA64TargetMachine> X(getTheIA64Target());
@@ -130,6 +135,12 @@ public:
   void addIRPasses() override {
     addPass(createAtomicExpandLegacyPass());
     TargetPassConfig::addIRPasses();
+  }
+
+  bool addPreISel() override {
+    if (getOptLevel() != CodeGenOptLevel::None && isIA64HardwareLoopsEnabled())
+      addPass(createHardwareLoopsLegacyPass());
+    return false;
   }
 
   bool addInstSelector() override {

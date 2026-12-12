@@ -158,6 +158,7 @@ public:
   bool isUncondPredicateDef(const MachineInstr &MI) const override;
   bool isParallelPredicateDef(const MachineInstr &MI) const override;
   bool isPredicateBarrier(const MachineInstr &MI) const override;
+  bool canPredicateBranchCond(ArrayRef<MachineOperand> Cond) const override;
   bool PredicateInstruction(MachineInstr &MI,
                             ArrayRef<MachineOperand> Pred) const override;
   bool SubsumesPredicate(ArrayRef<MachineOperand> Pred1,

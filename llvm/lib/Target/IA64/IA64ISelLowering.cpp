@@ -457,7 +457,8 @@ IA64TargetLowering::IA64TargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::SDIVREM, MVT::i64, Custom);
   setOperationAction(ISD::UDIVREM, MVT::i64, Custom);
   setTargetDAGCombine({ISD::MUL, ISD::SDIV, ISD::UDIV, ISD::SREM, ISD::UREM,
-                       ISD::SDIVREM, ISD::UDIVREM});
+                       ISD::SDIVREM, ISD::UDIVREM, ISD::INTRINSIC_VOID,
+                       ISD::BRCOND, ISD::BR_CC});
 
   setOperationAction(ISD::CTPOP, MVT::i64, Legal);
   setOperationAction(ISD::BSWAP, MVT::i64, Legal);
@@ -657,6 +658,7 @@ IA64TargetLowering::IA64TargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::ATOMIC_CMP_SWAP_WITH_SUCCESS, MVT::i64, Expand);
   setOperationAction(ISD::INTRINSIC_WO_CHAIN, MVT::Other, Custom);
   setOperationAction(ISD::INTRINSIC_W_CHAIN, MVT::i32, Custom);
+  setOperationAction(ISD::INTRINSIC_VOID, MVT::Other, Custom);
   for (MVT VT : {MVT::i8, MVT::i16, MVT::i32, MVT::i64}) {
     setOperationAction(ISD::ATOMIC_LOAD_ADD, VT, Expand);
     setOperationAction(ISD::ATOMIC_LOAD_SUB, VT, Expand);
@@ -729,6 +731,10 @@ const char *IA64TargetLowering::getTargetNodeName(unsigned Opcode) const {
     return "IA64ISD::FCMP";
   case IA64ISD::BR_COND:
     return "IA64ISD::BR_COND";
+  case IA64ISD::SET_LOOP_COUNT:
+    return "IA64ISD::SET_LOOP_COUNT";
+  case IA64ISD::BR_CLOOP:
+    return "IA64ISD::BR_CLOOP";
   case IA64ISD::BR_IND:
     return "IA64ISD::BR_IND";
   case IA64ISD::SELECT_GR:
@@ -2726,6 +2732,24 @@ SDValue IA64TargetLowering::LowerOperation(SDValue Op,
     }
     return SDValue();
   }
+  case ISD::INTRINSIC_VOID: {
+    unsigned IntNo = Op.getConstantOperandVal(1);
+    if (IntNo == Intrinsic::set_loop_iterations) {
+      SDValue Chain = Op.getOperand(0);
+      SDValue Count = Op.getOperand(2);
+      EVT CountVT = Count.getValueType();
+      if (CountVT != MVT::i64) {
+        if (!CountVT.isScalarInteger() || CountVT.getSizeInBits() >= 64)
+          return SDValue();
+        Count = DAG.getNode(ISD::ZERO_EXTEND, DL, MVT::i64, Count);
+      }
+      SDValue LCInit = DAG.getNode(ISD::ADD, DL, MVT::i64, Count,
+                                   DAG.getConstant(-1, DL, MVT::i64));
+      return DAG.getNode(IA64ISD::SET_LOOP_COUNT, DL, MVT::Other, Chain,
+                         LCInit);
+    }
+    return SDValue();
+  }
   case ISD::INTRINSIC_WO_CHAIN: {
     unsigned IntNo = Op.getConstantOperandVal(0);
     switch (IntNo) {
@@ -2795,9 +2819,155 @@ SDValue IA64TargetLowering::LowerOperation(SDValue Op,
   }
 }
 
+/// Try to peel a single-bit comparison `LHS CC RHS` against constant 0 or 1,
+/// updating `IsInverted` if the comparison negates the boolean value.
+static bool peelBoolCompareConst(ISD::CondCode CC, SDValue LHS, SDValue RHS,
+                                 SDValue &Inner, bool &IsInverted) {
+  if (isa<ConstantSDNode>(LHS) && !isa<ConstantSDNode>(RHS)) {
+    std::swap(LHS, RHS);
+    CC = ISD::getSetCCSwappedOperands(CC);
+  }
+  auto *CN = dyn_cast<ConstantSDNode>(RHS);
+  if (!CN)
+    return false;
+  uint64_t CVal = CN->getZExtValue();
+  if (CVal > 1)
+    return false;
+
+  if (CC == ISD::SETEQ || CC == ISD::SETNE) {
+    if ((CC == ISD::SETEQ && CVal == 0) || (CC == ISD::SETNE && CVal == 1))
+      IsInverted = !IsInverted;
+    Inner = LHS;
+    return true;
+  }
+  if (LHS.getValueType() == MVT::i1) {
+    if ((CC == ISD::SETUGT && CVal == 0) || (CC == ISD::SETUGE && CVal == 1)) {
+      Inner = LHS;
+      return true;
+    }
+    if ((CC == ISD::SETULT && CVal == 1) || (CC == ISD::SETULE && CVal == 0)) {
+      IsInverted = !IsInverted;
+      Inner = LHS;
+      return true;
+    }
+  }
+  return false;
+}
+
+static SDValue peelLoopDecrementCond(SDValue Cond, bool &IsInverted) {
+  while (true) {
+    if (Cond.getOpcode() == ISD::XOR) {
+      SDValue Op0 = Cond.getOperand(0);
+      SDValue Op1 = Cond.getOperand(1);
+      if (isOneConstant(Op1)) {
+        Cond = Op0;
+        IsInverted = !IsInverted;
+        continue;
+      }
+      if (isOneConstant(Op0)) {
+        Cond = Op1;
+        IsInverted = !IsInverted;
+        continue;
+      }
+    }
+    if (Cond.getOpcode() == ISD::SETCC) {
+      ISD::CondCode CC = cast<CondCodeSDNode>(Cond.getOperand(2))->get();
+      SDValue Inner;
+      if (peelBoolCompareConst(CC, Cond.getOperand(0), Cond.getOperand(1),
+                               Inner, IsInverted)) {
+        Cond = Inner;
+        continue;
+      }
+    }
+    break;
+  }
+  return Cond;
+}
+
+static SDValue combineLoopDecrementBranch(SDNode *N,
+                                          TargetLowering::DAGCombinerInfo &DCI) {
+  SelectionDAG &DAG = DCI.DAG;
+  SDLoc DL(N);
+  SDValue Cond;
+  SDValue Dest;
+  bool IsInverted = false;
+
+  if (N->getOpcode() == ISD::BRCOND) {
+    Cond = N->getOperand(1);
+    Dest = N->getOperand(2);
+  } else {
+    assert(N->getOpcode() == ISD::BR_CC && "Expected BRCOND or BR_CC");
+    ISD::CondCode CC = cast<CondCodeSDNode>(N->getOperand(1))->get();
+    Dest = N->getOperand(4);
+    if (!peelBoolCompareConst(CC, N->getOperand(2), N->getOperand(3), Cond,
+                              IsInverted))
+      return SDValue();
+  }
+  Cond = peelLoopDecrementCond(Cond, IsInverted);
+
+  if (Cond.getOpcode() != ISD::INTRINSIC_W_CHAIN || Cond.getResNo() != 0 ||
+      Cond.getConstantOperandVal(1) != Intrinsic::loop_decrement)
+    return SDValue();
+
+  auto *StepCN = dyn_cast<ConstantSDNode>(Cond.getOperand(2));
+  if (!StepCN || !StepCN->isOne() || !Cond.getValue(0).hasOneUse())
+    return SDValue();
+
+  SDNode *TrailingBr = nullptr;
+  SDValue LoopTarget = Dest;
+  SDValue ExitTarget;
+  if (IsInverted) {
+    if (!N->hasOneUse() || N->user_begin()->getOpcode() != ISD::BR)
+      return SDValue();
+    TrailingBr = *N->user_begin();
+    LoopTarget = TrailingBr->getOperand(1);
+    ExitTarget = Dest;
+  }
+
+  SDValue DecChain = Cond.getOperand(0);
+  DAG.ReplaceAllUsesOfValueWith(Cond.getValue(1), DecChain);
+  SDValue CurBrChain = N->getOperand(0);
+  SDValue NewChain =
+      (CurBrChain == DecChain)
+          ? DecChain
+          : DAG.getNode(ISD::TokenFactor, DL, MVT::Other, DecChain, CurBrChain);
+
+  if (TrailingBr && LoopTarget != ExitTarget) {
+    SDValue NewBr = DAG.getNode(ISD::BR, SDLoc(TrailingBr), MVT::Other,
+                                SDValue(N, 0), ExitTarget);
+    DAG.ReplaceAllUsesOfValueWith(SDValue(TrailingBr, 0), NewBr);
+  }
+
+  return DAG.getNode(IA64ISD::BR_CLOOP, DL, MVT::Other, NewChain, LoopTarget);
+}
+
 SDValue IA64TargetLowering::PerformDAGCombine(SDNode *N,
                                               DAGCombinerInfo &DCI) const {
   unsigned Opc = N->getOpcode();
+  if (Opc == ISD::INTRINSIC_VOID &&
+      N->getConstantOperandVal(1) == Intrinsic::set_loop_iterations) {
+    SelectionDAG &DAG = DCI.DAG;
+    SDLoc DL(N);
+    SDValue Chain = N->getOperand(0);
+    SDValue Count = N->getOperand(2);
+    EVT CountVT = Count.getValueType();
+    if (CountVT != MVT::i64) {
+      if (CountVT.isScalarInteger() && CountVT.getSizeInBits() < 64)
+        Count = DAG.getNode(ISD::ZERO_EXTEND, DL, MVT::i64, Count);
+      else
+        return SDValue();
+    }
+    // IA-64 ar.lc holds BackedgeTakenCount = TripCount - 1. Computing
+    // Count + (-1) before legalization lets DAGCombiner fold (BTC + 1) - 1 ->
+    // BTC and constant trip counts directly into simm8 for mov.i ar.lc = imm8.
+    SDValue LCInit = DAG.getNode(ISD::ADD, DL, MVT::i64, Count,
+                                 DAG.getConstant(-1, DL, MVT::i64));
+    return DAG.getNode(IA64ISD::SET_LOOP_COUNT, DL, MVT::Other, Chain, LCInit);
+  }
+  if (Opc == ISD::BRCOND || Opc == ISD::BR_CC) {
+    if (SDValue Res = combineLoopDecrementBranch(N, DCI))
+      return Res;
+  }
   // Catch any post-legalize constant i64 multiplies exposed by DAG combines
   // (e.g. after constant-divisor division lowering or select folding).
   if (Opc == ISD::MUL && N->getValueType(0) == MVT::i64 &&

@@ -1804,6 +1804,14 @@ public:
     llvm_unreachable("Target didn't implement replaceBranchWithTailCall!");
   }
 
+  /// Return true if \p Cond (as returned by analyzeBranch) represents a
+  /// predicate condition that PredicateInstruction() can apply to successor
+  /// blocks. Targets with non-predicating analyzable branches (e.g., hardware
+  /// counted loop branches) override this to return false for those conditions.
+  virtual bool canPredicateBranchCond(ArrayRef<MachineOperand> Cond) const {
+    return true;
+  }
+
   /// Convert the instruction into a predicated instruction.
   /// It returns true if the operation was successful.
   virtual bool PredicateInstruction(MachineInstr &MI,

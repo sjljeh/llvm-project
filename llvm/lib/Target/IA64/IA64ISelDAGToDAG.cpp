@@ -14,6 +14,7 @@
 
 #include "IA64.h"
 #include "IA64ISelLowering.h"
+#include "IA64MachineFunctionInfo.h"
 #include "IA64Subtarget.h"
 #include "IA64TargetMachine.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -1934,6 +1935,29 @@ void IA64DAGToDAGISel::Select(SDNode *N) {
   case IA64ISD::FCMP:
     selectFCMP(N);
     return;
+
+  case IA64ISD::SET_LOOP_COUNT: {
+    MF->getInfo<IA64MachineFunctionInfo>()->setNeedsLcSave(true);
+    SDValue Chain = N->getOperand(0);
+    SDValue LCVal = N->getOperand(1);
+    if (auto *CN = dyn_cast<ConstantSDNode>(LCVal)) {
+      int64_t Imm = CN->getSExtValue();
+      if (isInt<8>(Imm)) {
+        CurDAG->SelectNodeTo(N, IA64::PSEUDO_SET_LC_IMM, MVT::Other,
+                             getI64Imm(Imm, DL), Chain);
+        return;
+      }
+    }
+    CurDAG->SelectNodeTo(N, IA64::PSEUDO_SET_LC, MVT::Other, LCVal, Chain);
+    return;
+  }
+
+  case IA64ISD::BR_CLOOP: {
+    MF->getInfo<IA64MachineFunctionInfo>()->setNeedsLcSave(true);
+    CurDAG->SelectNodeTo(N, IA64::BR_CLOOP_SPTK_MANY, MVT::Other,
+                         N->getOperand(1), N->getOperand(0));
+    return;
+  }
 
   case IA64ISD::CALL: {
     unsigned Opc = (getTargetMachine().getCodeModel() == CodeModel::Large &&

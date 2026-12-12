@@ -42,7 +42,7 @@ define double @read_stream_lfetch_nt1(ptr noalias nocapture readonly %a, i64 %n,
 ; ELF-LABEL:   .proc read_stream_lfetch_nt1
 ; CHECK:       adds r{{[0-9]+}} = 128, r{{[0-9]+}}
 ; CHECK:       lfetch.nt1 [r{{[0-9]+}}]
-; CHECK:       br.cond.dptk.{{few|many}}
+; CHECK:       br.{{cloop|cond}}.dptk.{{few|many}}
 ; CHECK:       br.ret.sptk.many b0
 entry:
   %cmp0 = icmp sgt i64 %n, 0
@@ -71,7 +71,7 @@ define void @write_stream_lfetch_excl_nt1(ptr noalias nocapture %dst, i64 %n, do
 ; ELF-LABEL:   .proc write_stream_lfetch_excl_nt1
 ; CHECK:       adds r{{[0-9]+}} = 128, r{{[0-9]+}}
 ; CHECK:       lfetch.excl.nt1 [r{{[0-9]+}}]
-; CHECK:       br.cond.dptk.{{few|many}}
+; CHECK:       br.{{cloop|cond}}.dptk.{{few|many}}
 ; CHECK:       br.ret.sptk.many b0
 entry:
   %cmp0 = icmp sgt i64 %n, 0
@@ -200,7 +200,7 @@ done:
 define i64 @large_loop_backedge_many(ptr nocapture %a, i64 %n) {
 ; WIN-LABEL:   .proc .large_loop_backedge_many
 ; ELF-LABEL:   .proc large_loop_backedge_many
-; CHECK:       (p{{[0-9]+}}) br.cond.dptk.many
+; CHECK:       br.cloop.dptk.many
 ; CHECK:       br.ret.sptk.many b0
 entry:
   %c0 = icmp sgt i64 %n, 0
