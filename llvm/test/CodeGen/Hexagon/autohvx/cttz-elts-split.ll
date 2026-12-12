@@ -72,42 +72,43 @@ define i32 @ctz_v32i1(<32 x i1> %m) {
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
 ; CHECK-NEXT:     r22 = and(r21,#255)
+; CHECK-NEXT:     r17 = r12
 ; CHECK-NEXT:     r15 = and(r15,#255)
 ; CHECK-NEXT:     r10 = memw(r8+#116)
-; CHECK-NEXT:     r11 = memw(r8+#72)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     r17 = r12
 ; CHECK-NEXT:     p3 = cmp.gtu(r22,#0)
 ; CHECK-NEXT:     p0 = cmp.gtu(r15,#0)
+; CHECK-NEXT:     r11 = memw(r8+#72)
 ; CHECK-NEXT:     r23 = memw(r8+#76)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
 ; CHECK-NEXT:     r19 = and(r10,#255)
-; CHECK-NEXT:     r20 = and(r23,#255)
 ; CHECK-NEXT:     r14 = mux(p1,#8,#0)
-; CHECK-NEXT:    }
-; CHECK-NEXT:    {
-; CHECK-NEXT:     p2 = cmp.gtu(r19,#0)
 ; CHECK-NEXT:     r22 = r17
 ; CHECK-NEXT:     r12 = and(r13,#255)
+; CHECK-NEXT:    }
+; CHECK-NEXT:    {
+; CHECK-NEXT:     r20 = and(r23,#255)
+; CHECK-NEXT:     p2 = cmp.gtu(r19,#0)
 ; CHECK-NEXT:     r15 = mux(p3,#2,#0)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
 ; CHECK-NEXT:     r16 = setbit(r14,#2)
+; CHECK-NEXT:     p0 = r22
 ; CHECK-NEXT:     r9 = mux(p0,##128,#0)
-; CHECK-NEXT:     p3 = cmp.gtu(r20,#0)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     p0 = r22
-; CHECK-NEXT:     p1 = cmp.gtu(r12,#0)
+; CHECK-NEXT:     if (!p0) r16 = add(r14,#0)
 ; CHECK-NEXT:     r13 = and(r18,#255)
 ; CHECK-NEXT:     r10 = mux(p2,#32,#0)
+; CHECK-NEXT:     r28 = and(r28,#255)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
 ; CHECK-NEXT:     r14 = setbit(r15,#0)
-; CHECK-NEXT:     if (!p0) r16 = add(r14,#0)
-; CHECK-NEXT:     r28 = and(r28,#255)
+; CHECK-NEXT:     p3 = cmp.gtu(r20,#0)
+; CHECK-NEXT:     p1 = cmp.gtu(r12,#0)
+; CHECK-NEXT:     r21 = and(r11,#255)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
 ; CHECK-NEXT:     r15 = setbit(r10,#4)
@@ -117,49 +118,48 @@ define i32 @ctz_v32i1(<32 x i1> %m) {
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
 ; CHECK-NEXT:     r28 = setbit(r9,#6)
-; CHECK-NEXT:     r21 = and(r11,#255)
 ; CHECK-NEXT:     p2 = cmp.gtu(r13,#0)
 ; CHECK-NEXT:     r23 = memw(r8+#64)
+; CHECK-NEXT:     r18 = memw(r8+#68)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
 ; CHECK-NEXT:     r17 = setbit(r12,#2)
 ; CHECK-NEXT:     p0 = cmp.gtu(r21,#0)
 ; CHECK-NEXT:     r14 = or(r14,r16)
-; CHECK-NEXT:     r18 = memw(r8+#68)
+; CHECK-NEXT:     if (!p2) r28 = add(r9,#0)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     r19 = and(r18,#255)
-; CHECK-NEXT:     if (!p2) r28 = add(r9,#0)
 ; CHECK-NEXT:     if (!p3) r15 = add(r10,#0)
 ; CHECK-NEXT:     if (!p0) r17 = add(r12,#0)
+; CHECK-NEXT:     r19 = and(r18,#255)
+; CHECK-NEXT:     r12 = memw(r8+#88)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
 ; CHECK-NEXT:     r14 |= or(r15,r28)
-; CHECK-NEXT:     p1 = cmp.gtu(r19,#0)
-; CHECK-NEXT:     r12 = memw(r8+#88)
 ; CHECK-NEXT:     r20 = memw(r8+#92)
+; CHECK-NEXT:     r15 = memw(r8+#80)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
 ; CHECK-NEXT:     p0 = r14
+; CHECK-NEXT:     p1 = cmp.gtu(r19,#0)
 ; CHECK-NEXT:     r21 = and(r20,#255)
-; CHECK-NEXT:     r15 = memw(r8+#80)
 ; CHECK-NEXT:     r22 = memw(r8+#84)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
 ; CHECK-NEXT:     r9:8 = vmux(p0,r3:2,r5:4)
 ; CHECK-NEXT:     r14 = and(r22,#255)
-; CHECK-NEXT:     r10 = mux(p1,#2,#0)
+; CHECK-NEXT:     r13 = and(r23,#255)
 ; CHECK-NEXT:     p0 = cmp.gtu(r21,#0)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
+; CHECK-NEXT:     r10 = mux(p1,#2,#0)
 ; CHECK-NEXT:     p1 = cmp.gtu(r14,#0)
-; CHECK-NEXT:     r13 = and(r23,#255)
-; CHECK-NEXT:     r12 = and(r12,#255)
+; CHECK-NEXT:     p2 = cmp.gtu(r13,#0)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
 ; CHECK-NEXT:     r13 = setbit(r10,#0)
-; CHECK-NEXT:     p2 = cmp.gtu(r13,#0)
 ; CHECK-NEXT:     r14 = mux(p0,##128,#0)
+; CHECK-NEXT:     r12 = and(r12,#255)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
 ; CHECK-NEXT:     r23:22 = extractu(r9:8,#8,#32)

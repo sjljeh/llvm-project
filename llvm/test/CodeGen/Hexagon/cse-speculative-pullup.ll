@@ -1,5 +1,5 @@
 ; RUN: llc -enable-global-sched=true -march=hexagon -mcpu=hexagonv73 -O3 -prevent-duplex-sep-v2=false \
-; RUN:   -hexagon-initial-cfg-cleanup=0 -disable-nvjump < %s | FileCheck %s
+; RUN:   -hexagon-initial-cfg-cleanup=0 -disable-nvjump -hexagon-region-sched=false < %s | FileCheck %s
 
 ; Disable new-value jumps so the compare keeps a predicate register that the
 ; speculatively pulled-up load can use.

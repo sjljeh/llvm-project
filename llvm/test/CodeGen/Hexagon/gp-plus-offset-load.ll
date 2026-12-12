@@ -7,7 +7,7 @@
 @g0 = common global %s.0 zeroinitializer, align 4
 
 ; CHECK-LABEL: f0:
-; CHECK: r{{[0-9]+}} = memw(##g0+4)
+; CHECK: r{{[0-9]+}} = memw({{##|gp\+#}}g0+4)
 define void @f0(i32 %a0, i32 %a1, ptr nocapture %a2) #0 {
 b0:
   %v0 = icmp sgt i32 %a0, %a1
@@ -23,7 +23,7 @@ b2:                                               ; preds = %b1, %b0
 }
 
 ; CHECK-LABEL: f1:
-; CHECK: r{{[0-9]+}} = memub(##g0+1)
+; CHECK: r{{[0-9]+}} = memub({{##|gp\+#}}g0+1)
 define void @f1(i32 %a0, i32 %a1, ptr nocapture %a2) #0 {
 b0:
   %v0 = icmp sgt i32 %a0, %a1
@@ -39,7 +39,7 @@ b2:                                               ; preds = %b1, %b0
 }
 
 ; CHECK-LABEL: f2:
-; CHECK: r{{[0-9]+}} = memuh(##g0+2)
+; CHECK: r{{[0-9]+}} = memuh({{##|gp\+#}}g0+2)
 define void @f2(i32 %a0, i32 %a1, ptr %a2) #0 {
 b0:
   %v0 = icmp sgt i32 %a0, %a1
