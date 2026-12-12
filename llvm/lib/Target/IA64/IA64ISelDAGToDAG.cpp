@@ -1346,10 +1346,15 @@ void IA64DAGToDAGISel::Select(SDNode *N) {
     }
 
     // cmpxchg{1,2,4} compares the full 64-bit ar.ccv against the zero-extended
-    // memory value, so zero-extend CmpVal before PSEUDO_CMPXCHG*.
-    if (ZxtOpc != 0)
-      CmpVal = SDValue(
-          CurDAG->getMachineNode(ZxtOpc, DL, MVT::i64, CmpVal, getP0()), 0);
+    // memory value, so zero-extend CmpVal before PSEUDO_CMPXCHG* unless its
+    // upper bits are already known zero.
+    if (ZxtOpc != 0) {
+      unsigned MemBits = AN->getMemoryVT().getSizeInBits();
+      APInt HighMask = APInt::getHighBitsSet(64, 64 - MemBits);
+      if (!CurDAG->MaskedValueIsZero(CmpVal, HighMask))
+        CmpVal = SDValue(
+            CurDAG->getMachineNode(ZxtOpc, DL, MVT::i64, CmpVal, getP0()), 0);
+    }
 
     if (NeedLeadMF)
       Chain = SDValue(

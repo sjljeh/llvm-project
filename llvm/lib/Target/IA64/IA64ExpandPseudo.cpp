@@ -143,6 +143,25 @@ static void emitGPRestoreIfNeeded(MachineBasicBlock &MBB,
       .setMIFlags(MIFlags);
 }
 
+/// Return true if control can never continue past an unconditional call at the
+/// end of \p MBB (a noreturn call terminating an unreachable block with zero
+/// CFG successors and no trailing real/EH instructions), making the post-call
+/// GP restore (`mov r1 = rSave`) provably dead.
+static bool isDeadPostCallPoint(const MachineBasicBlock &MBB,
+                                MachineBasicBlock::const_iterator NextIt,
+                                bool IsPred, Register QP) {
+  if (IsPred && QP != IA64::P0)
+    return false;
+  if (!MBB.succ_empty() || MBB.isReturnBlock())
+    return false;
+  for (auto It = NextIt, End = MBB.end(); It != End; ++It) {
+    if (It->isDebugInstr() || It->isKill())
+      continue;
+    return false;
+  }
+  return true;
+}
+
 static MachineMemOperand *makeGotMMO(MachineFunction &MF) {
   return MF.getMachineMemOperand(
       MachinePointerInfo::getGOT(MF),
@@ -1028,7 +1047,7 @@ static bool runIA64ExpandPseudo(MachineFunction &MF) {
           }
         }
         if (!DeferRestore) {
-          if (PendingGPRestore)
+          if (PendingGPRestore && !isDeadPostCallPoint(MBB, I, IsPred, QP))
             emitGPRestoreIfNeeded(MBB, MI, DL, TII, IA64MFI, MIFlags);
           PendingGPRestore = false;
           DeferredCallPreds.clear();
@@ -1095,7 +1114,8 @@ static bool runIA64ExpandPseudo(MachineFunction &MF) {
                 .addReg(IA64::R12, RegState::Implicit)
                 .setMIFlags(MIFlags);
         copyCallImplicitOperands(MI, CallMI, /*SkipB6Def=*/true);
-        emitGPRestoreIfNeeded(MBB, MI, DL, TII, IA64MFI, MIFlags);
+        if (!isDeadPostCallPoint(MBB, I, /*IsPred=*/false, IA64::P0))
+          emitGPRestoreIfNeeded(MBB, MI, DL, TII, IA64MFI, MIFlags);
         MI.eraseFromParent();
         Changed = true;
         break;
