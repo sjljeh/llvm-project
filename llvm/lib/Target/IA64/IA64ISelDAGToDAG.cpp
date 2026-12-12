@@ -23,8 +23,10 @@
 #include "llvm/IR/IntrinsicsIA64.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/KnownBits.h"
 #include "llvm/Support/MathExtras.h"
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -87,6 +89,9 @@ private:
   bool selectIndexedStore(StoreSDNode *ST);
   bool selectBitfieldAnd(SDNode *N);
   bool selectBitfieldShift(SDNode *N);
+  bool isKnownZeroExtended(SDValue V, unsigned WidthBits) const;
+  bool selectBytePack(SDNode *N);
+  bool selectDep(SDNode *N);
   bool selectCombineOp(SDNode *N);
   bool selectIntrinsicWChain(SDNode *N);
   bool selectIntrinsicVoid(SDNode *N);
@@ -737,6 +742,554 @@ bool IA64DAGToDAGISel::selectBitfieldShift(SDNode *N) {
   return true;
 }
 
+bool IA64DAGToDAGISel::isKnownZeroExtended(SDValue V,
+                                           unsigned WidthBits) const {
+  if (WidthBits >= 64)
+    return true;
+  APInt HighMask = APInt::getHighBitsSet(64, 64 - WidthBits);
+  if (CurDAG->MaskedValueIsZero(V, HighMask))
+    return true;
+  // IA-64 ld1/ld2/ld4 (and their acquire/indexed variants) architecturally
+  // zero-extend to 64 bits even when SelectionDAG represents the node as an
+  // any-extending EXTLOAD. Always verify ResNo == 0 so a post-increment load's
+  // updated 64-bit address output (ResNo == 1) is never mistaken for data.
+  if (V.getResNo() == 0) {
+    if (auto *LD = dyn_cast<LoadSDNode>(V)) {
+      ISD::LoadExtType Ext = LD->getExtensionType();
+      if (Ext == ISD::ZEXTLOAD || Ext == ISD::EXTLOAD) {
+        EVT MemVT = LD->getMemoryVT();
+        if ((MemVT == MVT::i1 || MemVT == MVT::i8) && WidthBits >= 8)
+          return true;
+        if (MemVT == MVT::i16 && WidthBits >= 16)
+          return true;
+        if (MemVT == MVT::i32 && WidthBits >= 32)
+          return true;
+      }
+    } else if (auto *AN = dyn_cast<AtomicSDNode>(V)) {
+      if (AN->getOpcode() == ISD::ATOMIC_LOAD) {
+        ISD::LoadExtType Ext = AN->getExtensionType();
+        if (Ext == ISD::ZEXTLOAD || Ext == ISD::EXTLOAD) {
+          EVT MemVT = AN->getMemoryVT();
+          if (MemVT == MVT::i8 && WidthBits >= 8)
+            return true;
+          if (MemVT == MVT::i16 && WidthBits >= 16)
+            return true;
+          if (MemVT == MVT::i32 && WidthBits >= 32)
+            return true;
+        }
+      }
+    } else if (V.isMachineOpcode()) {
+      switch (V.getMachineOpcode()) {
+      case IA64::LD1:
+      case IA64::LD1_ACQ:
+      case IA64::LD1_IMM:
+      case IA64::LD1_REG:
+      case IA64::ZXT1:
+        return WidthBits >= 8;
+      case IA64::LD2:
+      case IA64::LD2_ACQ:
+      case IA64::LD2_IMM:
+      case IA64::LD2_REG:
+      case IA64::ZXT2:
+        return WidthBits >= 16;
+      case IA64::LD4:
+      case IA64::LD4_ACQ:
+      case IA64::LD4_IMM:
+      case IA64::LD4_REG:
+      case IA64::ZXT4:
+        return WidthBits >= 32;
+      case IA64::ADDP4:
+        if (V.getNumOperands() >= 2) {
+          if (auto *R3 = dyn_cast<RegisterSDNode>(V.getOperand(1)))
+            if (R3->getReg() == IA64::R0)
+              return WidthBits >= 32;
+        }
+        break;
+      default:
+        break;
+      }
+    }
+  }
+  return false;
+}
+
+static SDValue stripLow32Mask(SDValue V, bool &Stripped,
+                              bool &SingleUseStripped) {
+  Stripped = false;
+  SingleUseStripped = false;
+  if (V.getOpcode() == ISD::AND) {
+    SDValue X = V.getOperand(0);
+    SDValue Y = V.getOperand(1);
+    if (isa<ConstantSDNode>(X))
+      std::swap(X, Y);
+    if (auto *M = dyn_cast<ConstantSDNode>(Y)) {
+      if (M->getZExtValue() == 0xFFFFFFFFULL) {
+        Stripped = true;
+        SingleUseStripped = V.hasOneUse();
+        return X;
+      }
+    }
+  }
+  return V;
+}
+
+bool IA64DAGToDAGISel::selectBytePack(SDNode *N) {
+  // Decompose any OR / XOR / ADD tree of disjoint byte/halfword/word-aligned
+  // pieces into an 8-byte lane table and synthesize a balanced tree of native
+  // IA-64 mix1.r -> mix2.r -> mix4.r (and dep / dep.z for sparse lanes).
+  //
+  // Soundness (Intel SDM Vol. 3):
+  //   - mix1.r r1 = hi, lo requires hi[63:8]==0 and lo[63:8]==0 -> result[63:16]==0
+  //   - mix2.r r1 = hi, lo requires hi[63:16]==0 and lo[63:16]==0 -> result[63:32]==0
+  //   - mix4.r r1 = hi, lo ignores upper 32 bits of both hi and lo unconditionally
+  //   - All leaves occupy strictly disjoint byte lanes, so OR == XOR == ADD
+  //     with zero carry across lanes.
+  struct BytePackState {
+    SDValue Slot1[8];
+    SDValue Slot2[4];
+    SDValue Slot4[2];
+    uint8_t UsedMask = 0;
+    unsigned NumLeaves = 0;
+    unsigned OrigOps = 0;
+    bool Slot4LoStrippedMask = false;
+  };
+
+  auto tryPlaceLeaf = [&](BytePackState &St, SDValue Val, unsigned StartByte,
+                          unsigned NumBytes, bool LoStripped = false) -> bool {
+    if (StartByte + NumBytes > 8 || (StartByte % NumBytes) != 0)
+      return false;
+    uint8_t Mask = static_cast<uint8_t>(((1u << NumBytes) - 1u) << StartByte);
+    if ((St.UsedMask & Mask) != 0)
+      return false;
+    St.UsedMask |= Mask;
+    ++St.NumLeaves;
+    if (NumBytes == 1)
+      St.Slot1[StartByte] = Val;
+    else if (NumBytes == 2)
+      St.Slot2[StartByte / 2] = Val;
+    else {
+      St.Slot4[StartByte / 4] = Val;
+      if (StartByte == 0)
+        St.Slot4LoStrippedMask = LoStripped;
+    }
+    return true;
+  };
+
+  auto isCombineOpc = [](unsigned Opc) {
+    return Opc == ISD::OR || Opc == ISD::XOR || Opc == ISD::ADD;
+  };
+
+  std::function<bool(SDValue, unsigned, unsigned, bool, BytePackState &)>
+      collect = [&](SDValue V, unsigned BaseByte, unsigned Depth, bool IsRoot,
+                    BytePackState &St) -> bool {
+    if (Depth > 16 || BaseByte >= 8 || St.NumLeaves > 8)
+      return false;
+
+    unsigned Opc = V.getOpcode();
+    if (isCombineOpc(Opc) && (IsRoot || V.hasOneUse())) {
+      BytePackState Saved = St;
+      ++St.OrigOps;
+      if (collect(V.getOperand(0), BaseByte, Depth + 1, false, St) &&
+          collect(V.getOperand(1), BaseByte, Depth + 1, false, St))
+        return true;
+      St = Saved;
+      if (IsRoot)
+        return false;
+    }
+
+    if (Opc == ISD::SHL) {
+      if (auto *ShC = dyn_cast<ConstantSDNode>(V.getOperand(1))) {
+        uint64_t Shift = ShC->getZExtValue();
+        if (Shift >= 8 && Shift <= 56 && (Shift & 7) == 0) {
+          unsigned NewBase = BaseByte + static_cast<unsigned>(Shift / 8);
+          if (NewBase >= 8)
+            return false;
+          SDValue Inner = V.getOperand(0);
+          bool SingleUseShl = V.hasOneUse();
+          if ((IsRoot || SingleUseShl) && Inner.hasOneUse() &&
+              isCombineOpc(Inner.getOpcode())) {
+            BytePackState Saved = St;
+            if (SingleUseShl)
+              ++St.OrigOps;
+            if (collect(Inner, NewBase, Depth + 1, false, St))
+              return true;
+            St = Saved;
+          }
+          if (isa<ConstantSDNode>(Inner))
+            return false;
+          if (isKnownZeroExtended(Inner, 8)) {
+            if (SingleUseShl)
+              ++St.OrigOps;
+            return tryPlaceLeaf(St, Inner, NewBase, 1);
+          }
+          if ((NewBase & 1) == 0 && isKnownZeroExtended(Inner, 16)) {
+            if (SingleUseShl)
+              ++St.OrigOps;
+            return tryPlaceLeaf(St, Inner, NewBase, 2);
+          }
+          if (NewBase == 4) {
+            bool Stripped = false, SingleUseStripped = false;
+            SDValue Raw = stripLow32Mask(Inner, Stripped, SingleUseStripped);
+            if (SingleUseShl)
+              ++St.OrigOps;
+            if (SingleUseStripped)
+              ++St.OrigOps;
+            return tryPlaceLeaf(St, Raw, 4, 4);
+          }
+          return false;
+        }
+      }
+    }
+
+    if (IsRoot || isa<ConstantSDNode>(V))
+      return false;
+
+    if (isKnownZeroExtended(V, 8))
+      return tryPlaceLeaf(St, V, BaseByte, 1);
+    if ((BaseByte & 1) == 0 && isKnownZeroExtended(V, 16))
+      return tryPlaceLeaf(St, V, BaseByte, 2);
+    if (BaseByte == 0) {
+      bool Stripped = false, SingleUseStripped = false;
+      SDValue Raw = stripLow32Mask(V, Stripped, SingleUseStripped);
+      if (Stripped) {
+        if (SingleUseStripped)
+          ++St.OrigOps;
+        return tryPlaceLeaf(St, Raw, 0, 4, /*LoStripped=*/true);
+      }
+      if (isKnownZeroExtended(V, 32))
+        return tryPlaceLeaf(St, V, 0, 4, /*LoStripped=*/false);
+    }
+    return false;
+  };
+
+  BytePackState St;
+  if (!collect(SDValue(N, 0), 0, 0, /*IsRoot=*/true, St) || St.NumLeaves < 2)
+    return false;
+
+  bool HasHalf[4];
+  for (unsigned H = 0; H < 4; ++H)
+    HasHalf[H] = bool(St.Slot2[H]) || bool(St.Slot1[2 * H]) ||
+                 bool(St.Slot1[2 * H + 1]);
+  bool HasWord[2];
+  for (unsigned W = 0; W < 2; ++W)
+    HasWord[W] = bool(St.Slot4[W]) || HasHalf[2 * W] || HasHalf[2 * W + 1];
+
+  auto isLoneOddByteHalf = [&](unsigned H) {
+    return !St.Slot2[H] && !St.Slot1[2 * H] && bool(St.Slot1[2 * H + 1]);
+  };
+
+  SDLoc DL(N);
+  auto synthesize = [&](bool Emit) -> unsigned {
+    unsigned OpsEmitted = 0;
+    auto emitOp = [&](bool IsRoot, unsigned Opc,
+                      ArrayRef<SDValue> Ops) -> SDValue {
+      ++OpsEmitted;
+      if (!Emit)
+        return SDValue();
+      if (IsRoot) {
+        CurDAG->SelectNodeTo(N, Opc, MVT::i64, Ops);
+        return SDValue(N, 0);
+      }
+      return SDValue(CurDAG->getMachineNode(Opc, DL, MVT::i64, Ops), 0);
+    };
+
+    auto buildHalf = [&](unsigned H, bool IsRoot) -> SDValue {
+      if (St.Slot2[H]) {
+        assert(!IsRoot && "Single Slot2 cannot be root");
+        return St.Slot2[H];
+      }
+      SDValue Even = St.Slot1[2 * H];
+      SDValue Odd = St.Slot1[2 * H + 1];
+      if (Even && Odd)
+        return emitOp(IsRoot, IA64::MIX1_R, {Odd, Even, getP0()});
+      if (Even) {
+        assert(!IsRoot && "Single even byte cannot be root");
+        return Even;
+      }
+      assert(Odd && "Expected populated halfword");
+      return emitOp(IsRoot, IA64::DEP_Z,
+                    {Odd, getI64Imm(8, DL), getI64Imm(8, DL), getP0()});
+    };
+
+    auto buildWord = [&](unsigned W, bool IsRoot) -> SDValue {
+      if (St.Slot4[W]) {
+        assert(!IsRoot && "Single Slot4 cannot be root");
+        return St.Slot4[W];
+      }
+      unsigned LoH = 2 * W;
+      unsigned HiH = 2 * W + 1;
+      if (HasHalf[LoH] && HasHalf[HiH]) {
+        SDValue LoVal = buildHalf(LoH, false);
+        if (isLoneOddByteHalf(HiH))
+          return emitOp(IsRoot, IA64::DEP,
+                        {St.Slot1[2 * HiH + 1], LoVal, getI64Imm(24, DL),
+                         getI64Imm(8, DL), getP0()});
+        SDValue HiVal = buildHalf(HiH, false);
+        return emitOp(IsRoot, IA64::MIX2_R, {HiVal, LoVal, getP0()});
+      }
+      if (HasHalf[LoH])
+        return buildHalf(LoH, IsRoot);
+      assert(HasHalf[HiH] && "Expected populated word");
+      if (isLoneOddByteHalf(HiH))
+        return emitOp(IsRoot, IA64::DEP_Z,
+                      {St.Slot1[2 * HiH + 1], getI64Imm(24, DL),
+                       getI64Imm(8, DL), getP0()});
+      SDValue HiVal = buildHalf(HiH, false);
+      return emitOp(IsRoot, IA64::DEP_Z,
+                    {HiVal, getI64Imm(16, DL), getI64Imm(16, DL), getP0()});
+    };
+
+    if (HasWord[0] && HasWord[1]) {
+      SDValue W0 = buildWord(0, false);
+      if (!St.Slot4LoStrippedMask && !St.Slot4[1]) {
+        if (!HasHalf[2] && HasHalf[3]) {
+          if (isLoneOddByteHalf(3)) {
+            emitOp(true, IA64::DEP,
+                   {St.Slot1[7], W0, getI64Imm(56, DL), getI64Imm(8, DL),
+                    getP0()});
+          } else {
+            SDValue H3 = buildHalf(3, false);
+            emitOp(true, IA64::DEP,
+                   {H3, W0, getI64Imm(48, DL), getI64Imm(16, DL), getP0()});
+          }
+          return OpsEmitted;
+        }
+        if (HasHalf[2] && !HasHalf[3] && isLoneOddByteHalf(2)) {
+          emitOp(true, IA64::DEP,
+                 {St.Slot1[5], W0, getI64Imm(40, DL), getI64Imm(8, DL),
+                  getP0()});
+          return OpsEmitted;
+        }
+      }
+      SDValue W1 = buildWord(1, false);
+      emitOp(true, IA64::MIX4_R, {W1, W0, getP0()});
+      return OpsEmitted;
+    }
+    if (HasWord[0]) {
+      buildWord(0, true);
+      return OpsEmitted;
+    }
+    assert(HasWord[1] && "Expected populated upper word");
+    if (!St.Slot4[1] && !HasHalf[2] && HasHalf[3]) {
+      SDValue H3 = buildHalf(3, false);
+      emitOp(true, IA64::DEP_Z,
+             {H3, getI64Imm(48, DL), getI64Imm(16, DL), getP0()});
+      return OpsEmitted;
+    }
+    if (!St.Slot4[1] && HasHalf[2] && !HasHalf[3]) {
+      SDValue H2 = buildHalf(2, false);
+      emitOp(true, IA64::DEP_Z,
+             {H2, getI64Imm(32, DL), getI64Imm(16, DL), getP0()});
+      return OpsEmitted;
+    }
+    SDValue W1 = buildWord(1, false);
+    emitOp(true, IA64::DEP_Z,
+           {W1, getI64Imm(32, DL), getI64Imm(32, DL), getP0()});
+    return OpsEmitted;
+  };
+
+  unsigned NewOps = synthesize(/*Emit=*/false);
+  if (NewOps == 0 || NewOps >= St.OrigOps)
+    return false;
+  synthesize(/*Emit=*/true);
+  return true;
+}
+
+bool IA64DAGToDAGISel::selectDep(SDNode *N) {
+  // General bitfield deposit: Format I15 `dep r1 = r2, r3, pos6, len4`
+  // with pos6 in [0..63], len4 in [1..16], pos6 + len4 <= 64.
+  // Copies r2[len-1:0] into r1[pos+len-1:pos] and preserves all other bits
+  // of r3. Valid for OR / XOR / ADD whenever Inserted is confined to
+  // FieldMask and Base is zero across FieldMask (so Inserted & Base == 0).
+  SDLoc DL(N);
+  SDValue A = N->getOperand(0);
+  SDValue B = N->getOperand(1);
+
+  for (int Pass = 0; Pass < 2; ++Pass, std::swap(A, B)) {
+    SDValue SrcVal;
+    unsigned Pos = 0;
+    unsigned Len = 0;
+    unsigned ReplacedOps = 1; // Root OR/XOR/ADD.
+
+    if (A.getOpcode() == ISD::SHL) {
+      auto *ShC = dyn_cast<ConstantSDNode>(A.getOperand(1));
+      if (!ShC)
+        continue;
+      uint64_t Shift = ShC->getZExtValue();
+      if (Shift < 1 || Shift > 63)
+        continue;
+      Pos = static_cast<unsigned>(Shift);
+      if (A.hasOneUse())
+        ++ReplacedOps;
+      SDValue Inner = A.getOperand(0);
+      bool MatchedMask = false;
+      if (Inner.getOpcode() == ISD::AND) {
+        SDValue X = Inner.getOperand(0);
+        SDValue Y = Inner.getOperand(1);
+        if (isa<ConstantSDNode>(X))
+          std::swap(X, Y);
+        if (auto *M = dyn_cast<ConstantSDNode>(Y)) {
+          uint64_t Mask = M->getZExtValue();
+          if (Mask != 0 && isMask_64(Mask)) {
+            unsigned K = static_cast<unsigned>(llvm::popcount(Mask));
+            unsigned EffLen = std::min(K, 64u - Pos);
+            if (EffLen >= 1 && EffLen <= 16) {
+              SrcVal = X;
+              Len = EffLen;
+              if (Inner.hasOneUse())
+                ++ReplacedOps;
+              MatchedMask = true;
+            }
+          }
+        }
+      }
+      if (!MatchedMask) {
+        unsigned ActiveBits =
+            64u - CurDAG->computeKnownBits(Inner).countMinLeadingZeros();
+        if (isKnownZeroExtended(Inner, 8))
+          ActiveBits = std::min(ActiveBits, 8u);
+        else if (isKnownZeroExtended(Inner, 16))
+          ActiveBits = std::min(ActiveBits, 16u);
+        unsigned EffLen = std::min(ActiveBits, 64u - Pos);
+        if (EffLen < 1 || EffLen > 16)
+          continue;
+        SrcVal = Inner;
+        Len = EffLen;
+      }
+    } else if (A.getOpcode() == ISD::AND) {
+      SDValue X = A.getOperand(0);
+      SDValue Y = A.getOperand(1);
+      if (isa<ConstantSDNode>(X))
+        std::swap(X, Y);
+      auto *M = dyn_cast<ConstantSDNode>(Y);
+      if (!M)
+        continue;
+      uint64_t Mask = M->getZExtValue();
+      if (Mask == 0 || Mask == ~0ULL)
+        continue;
+      if (X.getOpcode() == ISD::SHL) {
+        auto *ShC = dyn_cast<ConstantSDNode>(X.getOperand(1));
+        if (!ShC)
+          continue;
+        uint64_t Shift = ShC->getZExtValue();
+        if (Shift < 1 || Shift > 63)
+          continue;
+        uint64_t EffMask = Mask & (~0ULL << Shift);
+        if (EffMask == 0 || !isShiftedMask_64(EffMask))
+          continue;
+        unsigned MPos = static_cast<unsigned>(llvm::countr_zero(EffMask));
+        unsigned MLen = static_cast<unsigned>(llvm::popcount(EffMask));
+        if (MPos != Shift || MLen < 1 || MLen > 16 || MPos + MLen > 64)
+          continue;
+        SrcVal = X.getOperand(0);
+        Pos = MPos;
+        Len = MLen;
+        if (A.hasOneUse())
+          ++ReplacedOps;
+        if (X.hasOneUse())
+          ++ReplacedOps;
+      } else if (isMask_64(Mask)) {
+        // Low-bit insertion at pos 0: (Base & ~LowMask) | (Src & LowMask).
+        unsigned MLen = static_cast<unsigned>(llvm::popcount(Mask));
+        if (MLen < 1 || MLen > 16)
+          continue;
+        SrcVal = X;
+        Pos = 0;
+        Len = MLen;
+        if (A.hasOneUse())
+          ++ReplacedOps;
+      } else {
+        continue;
+      }
+    } else {
+      // Unshifted zero-extended value inserted at pos 0 into a cleared field.
+      if (isKnownZeroExtended(A, 8)) {
+        SrcVal = A;
+        Pos = 0;
+        Len = 8;
+      } else if (isKnownZeroExtended(A, 16)) {
+        SrcVal = A;
+        Pos = 0;
+        Len = 16;
+      } else {
+        continue;
+      }
+    }
+
+    if (!SrcVal || isa<ConstantSDNode>(SrcVal) || Len < 1 || Len > 16 ||
+        Pos + Len > 64)
+      continue;
+
+    uint64_t FieldMask = ((1ULL << Len) - 1ULL) << Pos;
+    SDValue BaseVal;
+    bool StrippedBaseAnd = false;
+    if (B.getOpcode() == ISD::AND) {
+      SDValue BX = B.getOperand(0);
+      SDValue BY = B.getOperand(1);
+      if (isa<ConstantSDNode>(BX))
+        std::swap(BX, BY);
+      if (auto *BM = dyn_cast<ConstantSDNode>(BY)) {
+        uint64_t BaseMask = BM->getZExtValue();
+        uint64_t NeedZeroInField = BaseMask & FieldMask;
+        uint64_t NeedZeroOutside = (~BaseMask) & (~FieldMask);
+        if ((NeedZeroInField == 0 ||
+             CurDAG->MaskedValueIsZero(BX, APInt(64, NeedZeroInField))) &&
+            (NeedZeroOutside == 0 ||
+             CurDAG->MaskedValueIsZero(BX, APInt(64, NeedZeroOutside)))) {
+          BaseVal = BX;
+          StrippedBaseAnd = true;
+          if (B.hasOneUse())
+            ++ReplacedOps;
+        }
+      }
+    }
+    if (!BaseVal) {
+      if (CurDAG->MaskedValueIsZero(B, APInt(64, FieldMask)) ||
+          (Pos > 0 && isKnownZeroExtended(B, Pos)))
+        BaseVal = B;
+    }
+    if (!BaseVal)
+      continue;
+
+    // Require strict op reduction. Prefer 1-cycle UnitA shladd over UnitI dep
+    // when DEP only replaces (shl X, 1..4) + add/disjoint-or/xor without
+    // stripping any mask. Also avoid replacing (shl + or imm8) with
+    // (adds imm8 + dep) when BaseVal is a non-zero imm8 and no mask was
+    // stripped.
+    if (ReplacedOps < 2)
+      continue;
+    if (Pos >= 1 && Pos <= 4 && ReplacedOps == 2 && A.getOpcode() == ISD::SHL &&
+        !StrippedBaseAnd &&
+        (N->getOpcode() == ISD::ADD || CurDAG->haveNoCommonBitsSet(A, B))) {
+      auto *BC = dyn_cast<ConstantSDNode>(BaseVal);
+      if (!BC || !isInt<8>(BC->getSExtValue()))
+        continue;
+    }
+    // Likewise, if pos == 0 only strips an imm8 AND while Base is (shl X, 1..4),
+    // `and imm8` + `shladd` uses two UnitA ops instead of `shladd` + UnitI `dep`.
+    if (Pos == 0 && ReplacedOps == 2 && !StrippedBaseAnd && Len <= 7 &&
+        B.getOpcode() == ISD::SHL &&
+        (N->getOpcode() == ISD::ADD || CurDAG->haveNoCommonBitsSet(A, B))) {
+      if (auto *ShC = dyn_cast<ConstantSDNode>(B.getOperand(1))) {
+        uint64_t Shift = ShC->getZExtValue();
+        if (Shift >= 1 && Shift <= 4)
+          continue;
+      }
+    }
+    if (auto *BC = dyn_cast<ConstantSDNode>(BaseVal)) {
+      if (BC->getSExtValue() != 0 && isInt<8>(BC->getSExtValue()) &&
+          !StrippedBaseAnd && ReplacedOps == 2)
+        continue;
+    }
+
+    CurDAG->SelectNodeTo(N, IA64::DEP, MVT::i64,
+                         {SrcVal, BaseVal, getI64Imm(Pos, DL),
+                          getI64Imm(Len, DL), getP0()});
+    return true;
+  }
+  return false;
+}
+
 bool IA64DAGToDAGISel::selectCombineOp(SDNode *N) {
   SDLoc DL(N);
   SDValue A = N->getOperand(0);
@@ -762,39 +1315,58 @@ bool IA64DAGToDAGISel::selectCombineOp(SDNode *N) {
         }
       }
     }
+  }
 
-    // 32-bit word pack: (or/xor/add (shl Hi, 32), Lo32) -> mix4.r Hi, LoRaw.
-    if (ShiftL == 32) {
-      SDValue LoRaw;
-      if (B.getOpcode() == ISD::AND) {
-        SDValue X = B.getOperand(0);
-        SDValue Y = B.getOperand(1);
-        if (isa<ConstantSDNode>(X))
-          std::swap(X, Y);
-        if (auto *M = dyn_cast<ConstantSDNode>(Y)) {
-          if (M->getZExtValue() == 0xFFFFFFFFULL)
-            LoRaw = X;
+  // Balanced native mix1.r / mix2.r / mix4.r byte/halfword/word pack trees.
+  if (selectBytePack(N))
+    return true;
+
+  // General bitfield insertion via Format I15 dep (declines 2-op non-stripping
+  // shifts of 1..4 so 1-cycle UnitA shladd wins below / in TableGen).
+  if (selectDep(N))
+    return true;
+
+  // Disjoint (or/xor (shl X, 1..4), Y) -> 1-cycle UnitA shladd X, c, Y.
+  // (ISD::ADD falls through to TableGen's SHLADD pattern.)
+  if (N->getOpcode() == ISD::OR || N->getOpcode() == ISD::XOR) {
+    A = N->getOperand(0);
+    B = N->getOperand(1);
+    for (int Pass = 0; Pass < 2; ++Pass, std::swap(A, B)) {
+      if (A.getOpcode() == ISD::SHL) {
+        if (auto *ShL = dyn_cast<ConstantSDNode>(A.getOperand(1))) {
+          uint64_t ShiftL = ShL->getZExtValue();
+          if (ShiftL >= 1 && ShiftL <= 4 && CurDAG->haveNoCommonBitsSet(A, B)) {
+            auto *CN = dyn_cast<ConstantSDNode>(B);
+            if (!CN || !isInt<8>(CN->getSExtValue())) {
+              CurDAG->SelectNodeTo(N, IA64::SHLADD, MVT::i64,
+                                   {A.getOperand(0), getI64Imm(ShiftL, DL), B,
+                                    getP0()});
+              return true;
+            }
+          }
         }
       }
-      if (!LoRaw &&
-          CurDAG->MaskedValueIsZero(B, APInt(64, 0xFFFFFFFF00000000ULL)))
-        LoRaw = B;
-      if (LoRaw) {
-        CurDAG->SelectNodeTo(N, IA64::MIX4_R, MVT::i64,
-                             {A.getOperand(0), LoRaw, getP0()});
-        return true;
-      }
     }
+  }
 
-    // Disjoint (or (shl X, 1..4), Y) -> shladd X, c, Y.
-    if (N->getOpcode() == ISD::OR && ShiftL >= 1 && ShiftL <= 4 &&
-        CurDAG->haveNoCommonBitsSet(A, B)) {
-      auto *CN = dyn_cast<ConstantSDNode>(B);
-      if (!CN || !isInt<8>(CN->getSExtValue())) {
-        CurDAG->SelectNodeTo(N, IA64::SHLADD, MVT::i64,
-                             {A.getOperand(0), getI64Imm(ShiftL, DL), B,
-                              getP0()});
-        return true;
+  // Contiguous set bitfield: (or X, ShiftedMask) -> dep -1, X, pos, len.
+  if (N->getOpcode() == ISD::OR) {
+    SDValue X = N->getOperand(0);
+    SDValue Y = N->getOperand(1);
+    if (isa<ConstantSDNode>(X))
+      std::swap(X, Y);
+    if (auto *CN = dyn_cast<ConstantSDNode>(Y)) {
+      uint64_t Mask = CN->getZExtValue();
+      if (Mask != 0 && Mask != ~0ULL && !isInt<8>(CN->getSExtValue()) &&
+          isShiftedMask_64(Mask)) {
+        unsigned Pos = static_cast<unsigned>(llvm::countr_zero(Mask));
+        unsigned Len = static_cast<unsigned>(llvm::popcount(Mask));
+        if (Pos < 64 && Len >= 1 && Pos + Len <= 64) {
+          CurDAG->SelectNodeTo(N, IA64::DEP_IMM1, MVT::i64,
+                               {getI64Imm(-1, DL), X, getI64Imm(Pos, DL),
+                                getI64Imm(Len, DL), getP0()});
+          return true;
+        }
       }
     }
   }

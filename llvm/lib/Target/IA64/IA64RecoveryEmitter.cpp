@@ -94,6 +94,7 @@ static MCInst buildReplayAluImmMCInst(unsigned AluOpc, MCRegister DstReg,
         .addReg(IA64::P0);
   case IA64::EXTR:
   case IA64::EXTR_U:
+  case IA64::DEP_Z:
     OutUnit = IA64::UnitI;
     return MCInstBuilder(AluOpc)
         .addReg(DstReg)
@@ -137,6 +138,9 @@ static MCInst buildReplayAluRegMCInst(unsigned AluOpc, MCRegister DstReg,
   case IA64::SHL:
   case IA64::SHR:
   case IA64::SHR_U:
+  case IA64::MIX1_R:
+  case IA64::MIX2_R:
+  case IA64::MIX4_R:
     OutUnit = IA64::UnitI;
     return MCInstBuilder(AluOpc)
         .addReg(DstReg)

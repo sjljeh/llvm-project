@@ -531,6 +531,10 @@ IA64TargetLowering::IA64TargetLowering(const TargetMachine &TM,
   setLoadExtAction(ISD::SEXTLOAD, MVT::i64, MVT::i1, Expand);
   setLoadExtAction(ISD::ZEXTLOAD, MVT::i64, MVT::i1, Expand);
   setLoadExtAction(ISD::EXTLOAD, MVT::i64, MVT::i1, Legal);
+  // Misaligned sextload i16/i32 expands to zero-extended sub-loads with root
+  // sign-extension (sxt2/sxt4) so byte/halfword assembly uses mix1.r/mix2.r.
+  setLoadExtAction(ISD::SEXTLOAD, MVT::i64, MVT::i16, Custom);
+  setLoadExtAction(ISD::SEXTLOAD, MVT::i64, MVT::i32, Custom);
   setTruncStoreAction(MVT::i64, MVT::i1, Custom);
   // IA-64 stfs/stfd pack register-format FP values without IEEE rounding;
   // expand FP truncating stores so LegalizeDAG inserts ISD::FP_ROUND
@@ -2333,6 +2337,19 @@ SDValue IA64TargetLowering::lowerDYNAMIC_STACKALLOC(SDValue Op,
   return DAG.getMergeValues({AllocPtr, Chain}, DL);
 }
 
+TargetLowering::LegalizeAction
+IA64TargetLowering::getCustomLoadAction(EVT ValVT, EVT MemVT, Align Alignment,
+                                        unsigned AddrSpace, unsigned ExtType,
+                                        bool Atomic) const {
+  if (!Atomic && ExtType == ISD::SEXTLOAD && ValVT == MVT::i64 &&
+      (MemVT == MVT::i16 || MemVT == MVT::i32)) {
+    if (Alignment >= MemVT.getStoreSize())
+      return Legal;
+    return Custom;
+  }
+  return Custom;
+}
+
 SDValue IA64TargetLowering::LowerOperation(SDValue Op,
                                            SelectionDAG &DAG) const {
   SDLoc DL(Op);
@@ -2488,6 +2505,53 @@ SDValue IA64TargetLowering::LowerOperation(SDValue Op,
                          LD->getBasePtr(), MVT::i8, LD->getMemOperand());
       SDValue Res = DAG.getNode(ISD::TRUNCATE, DL, MVT::i1, ByteLD);
       return DAG.getMergeValues({Res, ByteLD.getValue(1)}, DL);
+    }
+    EVT MemVT = LD->getMemoryVT();
+    if (LD->getValueType(0) == MVT::i64 &&
+        LD->getExtensionType() == ISD::SEXTLOAD &&
+        (MemVT == MVT::i16 || MemVT == MVT::i32) &&
+        LD->getAlign() < MemVT.getStoreSize()) {
+      assert(!LD->isIndexed() &&
+             "Unaligned indexed sextload is not supported on IA-64");
+      // Expand misaligned sextload i16/i32 using unsigned half-width sub-loads
+      // plus a root SIGN_EXTEND_INREG so the byte/halfword combination builds
+      // a pure zero-extended mix1.r/mix2.r tree and places sxt2/sxt4 at the
+      // root (where downstream 32-bit demanded-bit passes can also fold it).
+      unsigned HalfBits = MemVT.getSizeInBits() / 2;
+      EVT HalfVT = EVT::getIntegerVT(*DAG.getContext(), HalfBits);
+      unsigned Inc = HalfBits / 8;
+      Align Alignment = LD->getBaseAlign();
+      SDValue Ptr = LD->getBasePtr();
+      SDValue HiPtr = DAG.getObjectPtrOffset(DL, Ptr, TypeSize::getFixed(Inc));
+      SDValue Lo, Hi;
+      if (DAG.getDataLayout().isLittleEndian()) {
+        Lo = DAG.getExtLoad(ISD::ZEXTLOAD, DL, MVT::i64, LD->getChain(), Ptr,
+                            LD->getPointerInfo(), HalfVT, Alignment,
+                            LD->getMemOperand()->getFlags(),
+                            LD->getMMOMetadataForSubAccess());
+        Hi = DAG.getExtLoad(ISD::ZEXTLOAD, DL, MVT::i64, LD->getChain(), HiPtr,
+                            LD->getPointerInfo().getWithOffset(Inc), HalfVT,
+                            Alignment, LD->getMemOperand()->getFlags(),
+                            LD->getMMOMetadataForSubAccess());
+      } else {
+        Hi = DAG.getExtLoad(ISD::ZEXTLOAD, DL, MVT::i64, LD->getChain(), Ptr,
+                            LD->getPointerInfo(), HalfVT, Alignment,
+                            LD->getMemOperand()->getFlags(),
+                            LD->getMMOMetadataForSubAccess());
+        Lo = DAG.getExtLoad(ISD::ZEXTLOAD, DL, MVT::i64, LD->getChain(), HiPtr,
+                            LD->getPointerInfo().getWithOffset(Inc), HalfVT,
+                            Alignment, LD->getMemOperand()->getFlags(),
+                            LD->getMMOMetadataForSubAccess());
+      }
+      SDValue Shl =
+          DAG.getNode(ISD::SHL, DL, MVT::i64, Hi,
+                      DAG.getShiftAmountConstant(HalfBits, MVT::i64, DL));
+      SDValue Combined = DAG.getNode(ISD::OR, DL, MVT::i64, Shl, Lo);
+      SDValue SExt = DAG.getNode(ISD::SIGN_EXTEND_INREG, DL, MVT::i64, Combined,
+                                 DAG.getValueType(MemVT));
+      SDValue TF = DAG.getNode(ISD::TokenFactor, DL, MVT::Other, Lo.getValue(1),
+                               Hi.getValue(1));
+      return DAG.getMergeValues({SExt, TF}, DL);
     }
     return SDValue();
   }
