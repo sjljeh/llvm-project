@@ -1,0 +1,214 @@
+# RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=itanium2 -O2 -start-before=ia64-vliw-bundler-scheduler -verify-machineinstrs %s -o - \
+# RUN:   | FileCheck %s --check-prefixes=CHECK,IT2
+# RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=itanium2 -O2 -start-before=ia64-vliw-bundler-scheduler -verify-machineinstrs %s -o %t.it2.s
+# RUN: llvm-ias -N so -F COFF32_PLUS -X explicit %t.it2.s -o %t.it2.obj
+# RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=poulson -O2 -start-before=ia64-vliw-bundler-scheduler -verify-machineinstrs %s -o - \
+# RUN:   | FileCheck %s --check-prefixes=CHECK,POULSON
+# RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=poulson -O2 -start-before=ia64-vliw-bundler-scheduler -verify-machineinstrs %s -o %t.poulson.s
+# RUN: llvm-ias -N so -F COFF32_PLUS -X explicit %t.poulson.s -o %t.poulson.obj
+# RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=itanium1 -O2 -start-before=ia64-vliw-bundler-scheduler -verify-machineinstrs %s -o %t.it1.s
+# RUN: llvm-ias -N so -F COFF32_PLUS -X explicit %t.it1.s -o %t.it1.obj
+
+# Verify Commit 20 MIR bundler invariants (Itanium 1, Itanium 2, Poulson):
+#  1. Dependent multi-hop `chk.s r15 -> chk.s r14` + `mov b6 = r14` + `br.call b6`
+#     co-issue in ONE front-loaded cycle with strict slot order `r15` before
+#     `r14` and a shared Bundle-0 resume label.
+#  2. 3 front-loaded `chk.s` (`chk.s.m` + `chk.s.m` + `chk.s.i`) + `br.call`
+#     sharing ONE Bundle-0 resume label on Itanium 2.
+#  3. FP `chk.s` (`PSEUDO_CHK_S_FR`) + predicated `(p6) chk.s` + `br.call`.
+#  4. Predicate-mutex reset safety across `$Lchk_res:` (Cycle 0 establishes
+#     `cmp.eq p6, p7`; Cycle 1 has front-loaded `chk.s` + `(p6)`/`(p7)` writes
+#     to the same register — must pass `llvm-ias -N so` with ZERO DV!).
+#  5. Poulson `.mlx` + `chk.s` + 2 loads dispersal (`MaxTrueM == 2`: must NOT
+#     pack `chk.s.m` + `movl` + 2 `ld8` = 3 TrueM in one cycle on Poulson!).
+#  6. Negative safety: an aliasing store (`st8 [r33] = r34`) preceding
+#     `PSEUDO_CHK_S_GR` MUST NOT be reordered after `chk.s` (so `br.call`
+#     MUST NOT co-issue in that cycle).
+#  7. Non-front-loaded fallback: `st8` + `chk.s` + legal tail op replays
+#     cleanly in `.text$zy`.
+
+--- |
+  declare void @ext_callee(i64)
+  define void @pos_dependent_multihop_chks_indcall(ptr %pp) nounwind { ret void }
+  define void @pos_three_chks_br_call(ptr %p0, ptr %p1, ptr %p2) nounwind { ret void }
+  define void @pos_fp_and_pred_chks_br_call(ptr %pf, ptr %pi) nounwind { ret void }
+  define i64 @pos_pred_mutex_reset_chks(ptr %p, i64 %g, i64 %a, i64 %b) nounwind { ret i64 0 }
+  define i64 @pos_mlx_chks_poulson_dispersal(ptr %p0, ptr %p1, ptr %p2) nounwind { ret i64 0 }
+  define void @neg_aliasing_store_before_chks_call(ptr %p, ptr %q, i64 %v) nounwind { ret void }
+  define i64 @neg_nonfront_chks_tail_replay(ptr %p, ptr %q, i64 %v) nounwind { ret i64 0 }
+...
+---
+name: pos_dependent_multihop_chks_indcall
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $r1, $r12, $r32, $r14, $r15, $b0, $ar64
+    ; CHECK-LABEL: .proc .pos_dependent_multihop_chks_indcall
+    ; IT2:         [[RES:\$Lchk_res[0-9]+]]:
+    ; IT2-NEXT:    { .mmi
+    ; IT2-NEXT:      chk.s.m r15, [[REC1:\$Lchk_rec[0-9]+]]
+    ; IT2-NEXT:      chk.s.m r14, [[REC2:\$Lchk_rec[0-9]+]]
+    ; IT2-NEXT:      mov b6 = r14
+    ; IT2-NEXT:    }
+    ; IT2-NEXT:    { .mmb
+    ; IT2-NEXT:      nop.m 0
+    ; IT2-NEXT:      nop.m 0
+    ; IT2-NEXT:      br.call.sptk.many b0 = b6 ;;
+    ; IT2-NEXT:    }
+    ; IT2:         [[REC1]]:
+    ; IT2-NEXT:    { .mmb
+    ; IT2-NEXT:      ld8 r15 = [r32]
+    ; IT2-NEXT:      nop.m 0
+    ; IT2-NEXT:      br.cond.sptk.many [[RES]] ;;
+    ; IT2-NEXT:    }
+    ; IT2:         [[REC2]]:
+    ; IT2-NEXT:    { .mmb
+    ; IT2-NEXT:      ld8 r14 = [r15]
+    ; IT2-NEXT:      nop.m 0
+    ; IT2-NEXT:      br.cond.sptk.many [[RES]] ;;
+    ; IT2-NEXT:    }
+    early-clobber $r15 = PSEUDO_CHK_S_GR $r15, $r32, 1321, $p0
+    early-clobber $r14 = PSEUDO_CHK_S_GR $r14, $r15, 1321, $p0
+    $b6 = MOV_TO_BR $r14, 0, $p0
+    $b0 = BR_CALL_IND_SPTK_MANY killed $b6, $p0, csr_ia64_callpreserved, implicit-def $ar64, implicit $r1, implicit $r12
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64
+...
+---
+name: pos_three_chks_br_call
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $r1, $r12, $r32, $r33, $r34, $r14, $r15, $r16, $b0, $ar64
+    ; CHECK-LABEL: .proc .pos_three_chks_br_call
+    ; IT2:         [[RES3:\$Lchk_res[0-9]+]]:
+    ; IT2-NEXT:    { .mmi
+    ; IT2-NEXT:      chk.s.m r14, [[R3A:\$Lchk_rec[0-9]+]]
+    ; IT2-NEXT:      chk.s.m r15, [[R3B:\$Lchk_rec[0-9]+]]
+    ; IT2-NEXT:      chk.s.i r16, [[R3C:\$Lchk_rec[0-9]+]]
+    ; IT2-NEXT:    }
+    ; IT2-NEXT:    { .mmb
+    ; IT2:           br.call.sptk.many b0 = .ext_callee ;;
+    ; IT2:         [[R3A]]:
+    ; IT2:           br.cond.sptk.many [[RES3]] ;;
+    ; IT2:         [[R3B]]:
+    ; IT2:           br.cond.sptk.many [[RES3]] ;;
+    ; IT2:         [[R3C]]:
+    ; IT2:           br.cond.sptk.many [[RES3]] ;;
+    early-clobber $r14 = PSEUDO_CHK_S_GR $r14, $r32, 1321, $p0
+    early-clobber $r15 = PSEUDO_CHK_S_GR $r15, $r33, 1321, $p0
+    early-clobber $r16 = PSEUDO_CHK_S_GR $r16, $r34, 1321, $p0
+    $r35 = ADD $r14, $r15, $p0
+    $b0 = BR_CALL_SPTK_MANY @ext_callee, $p0, csr_ia64_callpreserved, implicit-def $ar64, implicit $r1, implicit $r12, implicit $r35, implicit $r16
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64
+...
+---
+name: pos_fp_and_pred_chks_br_call
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $r1, $r12, $r32, $r33, $f8, $r14, $p6, $b0, $ar64
+    ; CHECK-LABEL: .proc .pos_fp_and_pred_chks_br_call
+    ; IT2:         [[RESF:\$Lchk_res[0-9]+]]:
+    ; IT2-NEXT:    { .m{{[mi]}}b
+    ; IT2-NEXT:      chk.s f8, [[RF:\$Lchk_rec[0-9]+]]
+    ; IT2-NEXT:      (p6) chk.s.{{[mi]}} r14, [[RI:\$Lchk_rec[0-9]+]]
+    ; IT2-NEXT:      br.call.sptk.many b0 = .ext_callee ;;
+    ; IT2-NEXT:    }
+    ; IT2:         [[RF]]:
+    ; IT2:           br.cond.sptk.many [[RESF]] ;;
+    ; IT2:         [[RI]]:
+    ; IT2:           br.cond.sptk.many [[RESF]] ;;
+    $f8 = PSEUDO_CHK_S_FR $f8, $r32, 1466, $p0
+    early-clobber $r14 = PSEUDO_CHK_S_GR $r14, $r33, 1321, $p6
+    $b0 = BR_CALL_SPTK_MANY @ext_callee, $p0, csr_ia64_callpreserved, implicit-def $ar64, implicit $r1, implicit $r12, implicit $f8, implicit $r14
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64
+...
+---
+name: pos_pred_mutex_reset_chks
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $r1, $r12, $r32, $r33, $r34, $r35, $r14, $b0, $ar64
+    ; CHECK-LABEL: .proc .pos_pred_mutex_reset_chks
+    ; CHECK:       cmp.eq.unc p6, p7 = 0, r33
+    ; CHECK:       chk.s.
+    ; CHECK:       (p6) add r8 = r34, r14
+    ; CHECK:       ;;
+    ; CHECK:       (p7) add r8 = r35, r14
+    ; CHECK:       br.ret.sptk.many b0 ;;
+    $p6, $p7 = CMP_EQ_UNC_IMM 0, $r33, $p0
+    STOP
+    early-clobber $r14 = PSEUDO_CHK_S_GR $r14, $r32, 1321, $p0
+    $r8 = ADD $r34, $r14, $p6, implicit-def $r8
+    $r8 = ADD $r35, $r14, $p7, implicit $r8
+    BR_RET_SPTK_MANY $b0, $p0, implicit $r8, implicit $ar64
+...
+---
+name: pos_mlx_chks_poulson_dispersal
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $r1, $r12, $r32, $r33, $r34, $r14, $b0, $ar64
+    ; On Poulson (MaxTrueM == 2), { .mlx chk.s.m; movl } + { .mmi ld8; ld8 }
+    ; would have 3 TrueM ops (exceeding M0/M1); with accurate .mlx TrueM
+    ; accounting, Poulson routes chk.s to chk.s.i (2 TrueM + 2 TrueI) instead!
+    ; CHECK-LABEL: .proc .pos_mlx_chks_poulson_dispersal
+    ; POULSON-NOT: chk.s.m
+    ; POULSON:     { .mlx
+    ; POULSON:       ld8 r16 = [r33]
+    ; POULSON:       movl r15 = 123456789012345
+    ; POULSON:     }
+    ; POULSON:     ld8 r17 = [r34]
+    ; POULSON:     chk.s.i r14,
+    early-clobber $r14 = PSEUDO_CHK_S_GR $r14, $r32, 1321, $p0
+    $r15 = MOVL 123456789012345, $p0
+    $r16 = LD8 $r33, $p0
+    $r17 = LD8 $r34, $p0
+    $r8 = ADD $r14, $r15, $p0
+    $r8 = ADD $r8, $r16, $p0
+    $r8 = ADD $r8, $r17, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $r8, implicit $ar64
+...
+---
+name: neg_aliasing_store_before_chks_call
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $r1, $r12, $r32, $r33, $r34, $r14, $b0, $ar64
+    ; CHECK-LABEL: .proc .neg_aliasing_store_before_chks_call
+    ; CHECK:       st8 [r33] = r34
+    ; CHECK:       chk.s.
+    ; CHECK:       ;;
+    ; CHECK:       br.call.sptk.many b0 = .ext_callee
+    ; CHECK:       $Lchk_rec
+    ; CHECK-NOT:   br.call
+    ; CHECK:       br.cond.sptk.many $Lchk_res
+    ST8 $r33, $r34, $p0
+    early-clobber $r14 = PSEUDO_CHK_S_GR $r14, $r32, 1321, $p0
+    $r35 = ADDS 0, $r14, $p0
+    $b0 = BR_CALL_SPTK_MANY @ext_callee, $p0, csr_ia64_callpreserved, implicit-def $ar64, implicit $r1, implicit $r12, implicit $r35
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64
+...
+---
+name: neg_nonfront_chks_tail_replay
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $r1, $r12, $r32, $r33, $r34, $r14, $b0, $ar64
+    ; CHECK-LABEL: .proc .neg_nonfront_chks_tail_replay
+    ; CHECK:       st8 [r33] = r34
+    ; CHECK-NOT:   ;;
+    ; CHECK:       chk.s.
+    ; CHECK-NOT:   ;;
+    ; CHECK:       adds r8 = 7, r14
+    ; CHECK:       br.ret.sptk.many b0 ;;
+    ; CHECK:       $Lchk_res
+    ; CHECK:       $Lchk_rec
+    ; CHECK:       ld8 r14 = [r32]
+    ; CHECK:       adds r8 = 7, r14
+    ; CHECK:       br.ret.sptk.many b0 ;;
+    ST8 $r33, $r34, $p0
+    early-clobber $r14 = PSEUDO_CHK_S_GR $r14, $r32, 1321, $p0
+    $r8 = ADDS 7, $r14, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $r8, implicit $ar64
+...
