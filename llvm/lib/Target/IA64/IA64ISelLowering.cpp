@@ -450,7 +450,7 @@ IA64TargetLowering::IA64TargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::UREM, MVT::i64, Custom);
   setOperationAction(ISD::SDIVREM, MVT::i64, Custom);
   setOperationAction(ISD::UDIVREM, MVT::i64, Custom);
-  setTargetDAGCombine({ISD::SDIV, ISD::UDIV, ISD::SREM, ISD::UREM,
+  setTargetDAGCombine({ISD::MUL, ISD::SDIV, ISD::UDIV, ISD::SREM, ISD::UREM,
                        ISD::SDIVREM, ISD::UDIVREM});
 
   setOperationAction(ISD::CTPOP, MVT::i64, Legal);
@@ -685,12 +685,6 @@ const char *IA64TargetLowering::getTargetNodeName(unsigned Opcode) const {
     return "IA64ISD::LOAD_FPTR";
   case IA64ISD::GET_GP:
     return "IA64ISD::GET_GP";
-  case IA64ISD::MUL64:
-    return "IA64ISD::MUL64";
-  case IA64ISD::MULH64:
-    return "IA64ISD::MULH64";
-  case IA64ISD::MULHU64:
-    return "IA64ISD::MULHU64";
   case IA64ISD::SDIV32:
     return "IA64ISD::SDIV32";
   case IA64ISD::UDIV32:
@@ -928,6 +922,40 @@ bool IA64TargetLowering::isZExtFree(SDValue Val, EVT VT2) const {
 
 bool IA64TargetLowering::hasAndNot(SDValue X) const {
   return X.getValueType() == MVT::i64;
+}
+
+bool IA64TargetLowering::decomposeMulByConstant(LLVMContext &Context, EVT VT,
+                                                SDValue C) const {
+  if (!VT.isScalarInteger() || VT.getSizeInBits() > 64)
+    return false;
+
+  auto *CN = dyn_cast<ConstantSDNode>(C);
+  if (!CN || CN->isOpaque())
+    return false;
+
+  const APInt &Imm = CN->getAPIntValue();
+  unsigned BitWidth = Imm.getBitWidth();
+  if (Imm.isZero() || Imm.isOne() || Imm.isAllOnes() || Imm.isMinSignedValue())
+    return false;
+
+  APInt MulC = Imm.abs();
+  if (MulC.isPowerOf2())
+    return false;
+
+  unsigned TZeros = MulC.countr_zero();
+  // Only let DAGCombiner decompose odd constants C = +/-(2^k +/- 1) early:
+  // when TZeros > 0, defer to lowerMulConstant which emits shl(odd*x, TZeros)
+  // so 1..4-bit outer shifts fold into UnitA shladd (including base + x*stride)
+  // instead of splitting into I0-only dep.z pairs.
+  if (TZeros != 0)
+    return false;
+
+  if ((MulC - 1).isPowerOf2())
+    return (MulC - 1).logBase2() < BitWidth;
+  if ((MulC + 1).isPowerOf2())
+    return (MulC + 1).logBase2() < BitWidth;
+
+  return false;
 }
 
 TargetLowering::FPImmAction
@@ -1869,12 +1897,33 @@ static SDValue synthesizeMulByPosConst(SDValue X, uint64_t M, unsigned MaxOps,
     return DAG.getNode(ISD::SUB, DL, MVT::i64,
                        shl(X, llvm::countr_zero(M + 1)), X);
 
-  // Factored shladd: M = F * Q for F in {3, 5, 9, 17}.
-  for (uint64_t F : {3ULL, 5ULL, 9ULL, 17ULL}) {
+  // Factored shladd: M = F * Q, trying larger factors first so 45=9*5, 81=9*9,
+  // 153=17*9 take 2 ops instead of 3.
+  for (uint64_t F : {17ULL, 9ULL, 5ULL, 3ULL}) {
     if (M % F == 0) {
       if (SDValue Q =
               synthesizeMulByPosConst(X, M / F, MaxOps - 1, DL, DAG))
         return shladd(Q, llvm::countr_zero(F - 1), Q);
+    }
+  }
+
+  // 3-op / 2-cycle parallel decomposition: M = 2^k +/- F for F in {3,5,9,17}
+  // (e.g. 29=32-3, 59=64-5, 61=64-3, 67=64+3, 118=2*(64-5), 236=4*(64-5)).
+  // Check before the recursive additive shladd loop so 2^k - 3 and 2^k + F
+  // emit 2-cycle parallel (shl x, k) +/- shladd(x, s, x) rather than a 3-cycle
+  // serial chain; iterative deepening guarantees <=2-op constants are already
+  // solved at lower budgets.
+  if (MaxOps >= 3) {
+    for (uint64_t F : {3ULL, 5ULL, 9ULL, 17ULL}) {
+      unsigned S = llvm::countr_zero(F - 1);
+      if (M > F && isPowerOf2_64(M - F)) {
+        unsigned K = llvm::countr_zero(M - F);
+        return DAG.getNode(ISD::ADD, DL, MVT::i64, shl(X, K), shladd(X, S, X));
+      }
+      if (M <= ~0ULL - F && isPowerOf2_64(M + F)) {
+        unsigned K = llvm::countr_zero(M + F);
+        return DAG.getNode(ISD::SUB, DL, MVT::i64, shl(X, K), shladd(X, S, X));
+      }
     }
   }
 
@@ -1887,7 +1936,7 @@ static SDValue synthesizeMulByPosConst(SDValue X, uint64_t M, unsigned MaxOps,
     }
   }
 
-  // Subtractive: M = (A << s) - 1 for s in 1..4 when budget >= 3 (e.g. 23, 39).
+  // Subtractive: M = (A << s) - 1 for s in 1..4 (e.g. 23, 39, 79).
   if (MaxOps >= 3 && M != ~0ULL) {
     for (unsigned S = 1; S <= 4; ++S) {
       if (((M + 1) & ((1ULL << S) - 1)) == 0) {
@@ -1903,7 +1952,7 @@ static SDValue synthesizeMulByPosConst(SDValue X, uint64_t M, unsigned MaxOps,
 
 static SDValue lowerMulConstant(SDValue Op, SelectionDAG &DAG) {
   auto *CN = dyn_cast<ConstantSDNode>(Op.getOperand(1));
-  if (!CN)
+  if (!CN || CN->isOpaque())
     return SDValue();
 
   SDLoc DL(Op);
@@ -1924,8 +1973,18 @@ static SDValue lowerMulConstant(SDValue Op, SelectionDAG &DAG) {
   bool Neg = (C < 0);
   uint64_t AbsC = Neg ? (0ULL - static_cast<uint64_t>(C))
                       : static_cast<uint64_t>(C);
-  // Allow up to 4 1-cycle ALU ops (3 when a final negation is needed).
-  SDValue Res = synthesizeMulByPosConst(X, AbsC, Neg ? 3U : 4U, DL, DAG);
+  bool OptSize = DAG.getMachineFunction().getFunction().hasOptSize();
+  // Even a 4-op UnitA sequence is smaller and ~4x faster than a 5-op / 15-cyc
+  // mov+setf.sig+setf.sig+xma.l+getf.sig sequence; cap at 3 ops under OptSize.
+  unsigned MaxOps = OptSize ? 3U : 4U;
+  unsigned PosBudget = Neg ? (MaxOps - 1U) : MaxOps;
+
+  // Iterative deepening guarantees the minimum-op UnitA synthesis.
+  SDValue Res;
+  for (unsigned Budget = 1; Budget <= PosBudget; ++Budget) {
+    if ((Res = synthesizeMulByPosConst(X, AbsC, Budget, DL, DAG)))
+      break;
+  }
   if (!Res)
     return SDValue();
   if (Neg)
@@ -2663,6 +2722,13 @@ SDValue IA64TargetLowering::LowerOperation(SDValue Op,
 SDValue IA64TargetLowering::PerformDAGCombine(SDNode *N,
                                               DAGCombinerInfo &DCI) const {
   unsigned Opc = N->getOpcode();
+  // Catch any post-legalize constant i64 multiplies exposed by DAG combines
+  // (e.g. after constant-divisor division lowering or select folding).
+  if (Opc == ISD::MUL && N->getValueType(0) == MVT::i64 &&
+      !DCI.isBeforeLegalizeOps() && isa<ConstantSDNode>(N->getOperand(1))) {
+    if (SDValue Res = lowerMulConstant(SDValue(N, 0), DCI.DAG))
+      return Res;
+  }
   // If a previously fused SDIVREM/UDIVREM later discovers a constant divisor
   // before LegalizeOps, unpack it back to SDIV/UDIV + SUB(LHS, MUL(Q, C)) so
   // DAGCombiner's constant-divisor magic-multiply/shift strength reduction

@@ -1009,9 +1009,11 @@ defm FPNMA  : IA64FmaSF<0xD, 1, "fpnma">;
 // Format F2/F3: Fixed-Point Multiply-Add (xma) & FP Select (fselect).
 let SchedRW = [WriteFPMisc] in
 def FSELECT : FmtF2<0, 0b00, "fselect $f1 = $f3, $f4, $f2">;
-def XMA_L   : FmtF2<1, 0b00, "xma.l $f1 = $f3, $f4, $f2">;
-def XMA_HU  : FmtF2<1, 0b10, "xma.hu $f1 = $f3, $f4, $f2">;
-def XMA_H   : FmtF2<1, 0b11, "xma.h $f1 = $f3, $f4, $f2">;
+let isCommutable = 1 in {
+  def XMA_L   : FmtF2<1, 0b00, "xma.l $f1 = $f3, $f4, $f2">;
+  def XMA_HU  : FmtF2<1, 0b10, "xma.hu $f1 = $f3, $f4, $f2">;
+  def XMA_H   : FmtF2<1, 0b11, "xma.h $f1 = $f3, $f4, $f2">;
+}
 
 // Format F4: Floating-Point Compare (fcmp).
 multiclass IA64FCmpSF<bit rb, bit ra, bit ta, string mnem> {
@@ -2134,16 +2136,6 @@ let isReMaterializable = 1, Uses = [R1], SchedRW = [WriteLoad] in {
                    [(set GR:$dst, (IA64load_fptr tglobaladdr:$sym))]>;
 }
 
-// Integer multiply via FP unit (setf.sig + xma.{l,h,hu} + getf.sig).
-let Defs = [F6, F7], SchedRW = [WriteXMA] in {
-  def PSEUDO_MUL64   : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs), "",
-                                  [(set GR:$dst, (mul GR:$lhs, GR:$rhs))]>;
-  def PSEUDO_MULH64  : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs), "",
-                                  [(set GR:$dst, (mulhs GR:$lhs, GR:$rhs))]>;
-  def PSEUDO_MULHU64 : IA64Pseudo<(outs GR:$dst), (ins GR:$lhs, GR:$rhs), "",
-                                  [(set GR:$dst, (mulhu GR:$lhs, GR:$rhs))]>;
-}
-
 // Inline integer division / remainder via parallel 2-FMA-per-cycle frcpa.s1
 // Newton-Raphson + zero-divisor trap ((p15) break.m 1).
 // Mark hasSideEffects = 1 because the zero-divisor trap ((p15) break.m 1)
@@ -2646,9 +2638,9 @@ def : Pat<(i64 (bitconvert (f64 FR:$src))),  (GETF_D FR:$src)>;
 // Target-specific IA-64 intrinsics (IntrinsicsIA64.td).
 // Note: int_ia64_ntcurrentteb is selected in IA64ISelDAGToDAG as a chained
 // PSEUDO_GETREG(1037) so r13 reads are never hoisted across context switches.
+// Note: int_ia64_mulh / int_ia64_umulh are selected in IA64ISelDAGToDAG to
+// native virtual-FR SETF_SIG + XMA_{H,HU} + GETF_SIG with in-FR chaining.
 def : Pat<(int_ia64_popcnt GR:$r3),          (POPCNT GR:$r3)>;
-def : Pat<(int_ia64_umulh GR:$lhs, GR:$rhs), (PSEUDO_MULHU64 GR:$lhs, GR:$rhs)>;
-def : Pat<(int_ia64_mulh GR:$lhs, GR:$rhs),  (PSEUDO_MULH64 GR:$lhs, GR:$rhs)>;
 def : Pat<(int_ia64_mf),                     (MF)>;
 def : Pat<(int_ia64_mfa),                    (MF_A)>;
 def : Pat<(int_ia64_synci),                  (SYNC_I)>;

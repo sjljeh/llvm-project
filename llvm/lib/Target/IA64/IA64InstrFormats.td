@@ -971,6 +971,7 @@ class FmtM18<bits<6> x6, string asmstr>
   let Inst{26-20} = 0b0000000;
   let Inst{19-13} = r2;
   let Inst{12-6}  = f1;
+  let isReMaterializable = 1;
   let SchedRW = [WriteSetf];
 }
 

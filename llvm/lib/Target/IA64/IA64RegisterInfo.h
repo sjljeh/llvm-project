@@ -30,6 +30,7 @@ public:
   const uint32_t *getNoPreservedMask() const override;
 
   BitVector getReservedRegs(const MachineFunction &MF) const override;
+  BitVector getExternalFixedReservedRegs(const MachineFunction &MF) const;
 
   bool getRegAllocationHints(Register VirtReg, ArrayRef<MCPhysReg> Order,
                              SmallSetVector<MCPhysReg, 16> &Hints,

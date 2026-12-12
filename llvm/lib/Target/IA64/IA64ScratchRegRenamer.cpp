@@ -225,6 +225,30 @@ static bool isFrameUnwindInstr(const MachineInstr &MI) {
          MI.getFlag(MachineInstr::FrameDestroy);
 }
 
+/// Return true if operand \p OpIdx of a FrameSetup/FrameDestroy instruction is
+/// purely a volatile scratch GR address temporary for a CSR spill/fill
+/// (`adds rTmp = off, r12` feeding `stf.spill [rTmp]` / `ldf.fill [rTmp]` /
+/// `st8.spill [rTmp]` / `ld8.fill [rTmp]`). SCRA unwind descriptors only
+/// reference `sp` (`r12`), stacked `Save*Reg`, and the spilled CSR operand
+/// (never the scratch base pointer), so renaming the address temporary breaks
+/// `r14` WAR/WAW chains and allows 2-per-cycle CSR spills/fills.
+static bool isRenamableFrameAddrOp(const MachineInstr &MI, unsigned OpIdx) {
+  unsigned Opc = MI.getOpcode();
+  if (Opc == IA64::ADDS && OpIdx == 0 && MI.getNumOperands() >= 3 &&
+      MI.getOperand(0).isReg() && MI.getOperand(2).isReg() &&
+      MI.getOperand(0).getReg().isPhysical() &&
+      MI.getOperand(2).getReg().isPhysical()) {
+    MCRegister Dst = MI.getOperand(0).getReg().asMCReg();
+    MCRegister Base = MI.getOperand(2).getReg().asMCReg();
+    return Base == IA64::R12 && Dst != IA64::R12 && Dst != IA64::R26;
+  }
+  if ((Opc == IA64::STF_SPILL || Opc == IA64::ST8_SPILL) && OpIdx == 0)
+    return true;
+  if ((Opc == IA64::LDF_FILL || Opc == IA64::LD8_FILL) && OpIdx == 1)
+    return true;
+  return false;
+}
+
 class MBBScratchRenamer {
   MachineBasicBlock &MBB;
   const IA64InstrInfo &TII;
@@ -463,7 +487,9 @@ void MBBScratchRenamer::buildLocalRanges() {
         continue;
 
       ScratchLiveRange &R = Ranges[RIdx];
-      if (IsFrameOp || IsCheckOp ||
+      const bool UseFramePinned =
+          IsFrameOp && (Pool.IsFP || !isRenamableFrameAddrOp(MI, OpIdx));
+      if (UseFramePinned || IsCheckOp ||
           (IsALATRegIndexed && AK != IA64::ALAT_Alloc)) {
         R.Renamable = false;
         continue;
@@ -501,7 +527,9 @@ void MBBScratchRenamer::buildLocalRanges() {
 
       unsigned TiedUseIdx = 0;
       const bool IsTiedToUse = MI.isRegTiedToUseOperand(OpIdx, &TiedUseIdx);
-      const bool DefPinned = MO.isImplicit() || IsFrameOp || IsCallOrRet ||
+      const bool DefFramePinned =
+          IsFrameOp && (Pool.IsFP || !isRenamableFrameAddrOp(MI, OpIdx));
+      const bool DefPinned = MO.isImplicit() || DefFramePinned || IsCallOrRet ||
                              IsALATRegIndexed || IsCheckOp || IsLdfpOp ||
                              TiedUndefDefMask.test(K) || MI.isTerminator();
 

@@ -213,6 +213,23 @@ BitVector IA64RegisterInfo::getReservedRegs(const MachineFunction &MF) const {
   return Reserved;
 }
 
+BitVector IA64RegisterInfo::getExternalFixedReservedRegs(
+    const MachineFunction &MF) const {
+  BitVector Reserved(getNumRegs());
+  const IA64Subtarget &STI = MF.getSubtarget<IA64Subtarget>();
+  if (STI.reserveF32F127()) {
+    for (unsigned Reg = IA64::F32; Reg <= IA64::F127; ++Reg)
+      Reserved.set(Reg);
+  }
+  if (!IA64FixedRange.empty())
+    applyFixedRangeSpec(IA64FixedRange, Reserved);
+  const Function &F = MF.getFunction();
+  if (F.hasFnAttribute("ia64-fixed-range"))
+    applyFixedRangeSpec(
+        F.getFnAttribute("ia64-fixed-range").getValueAsString(), Reserved);
+  return Reserved;
+}
+
 bool IA64RegisterInfo::getRegAllocationHints(
     Register VirtReg, ArrayRef<MCPhysReg> Order,
     SmallSetVector<MCPhysReg, 16> &Hints, const MachineFunction &MF,

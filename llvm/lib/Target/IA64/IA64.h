@@ -84,7 +84,7 @@ bool isIA64IfCvtEnabled();
 bool isIA64PipelinerEnabled();
 
 /// Expand target pseudos that have no dependency on RSE frame finalization
-/// (MOV_IMM64, LOAD_GLOBAL_ADDR/FPTR, MUL64, FDIV/FSQRT, BR_IND) during
+/// (MOV_IMM64, LOAD_GLOBAL_ADDR/FPTR, FDIV/FSQRT, BR_IND) during
 /// ExpandPostRAPseudos so IfConverter and IA64VLIWBundlerScheduler see real ops.
 bool expandIA64EarlyPseudo(MachineInstr &MI, const IA64Subtarget &STI,
                            const TargetInstrInfo &TII);

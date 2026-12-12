@@ -263,52 +263,6 @@ static void expandLoadSymbolAddr(MachineBasicBlock &MBB, MachineInstr &MI,
       .setMIFlags(MIFlags);
 }
 
-/// Expand PSEUDO_MUL64 / PSEUDO_MULH64 / PSEUDO_MULHU64 via FP unit xma.
-static void expandMul64(MachineBasicBlock &MBB, MachineInstr &MI,
-                        const TargetInstrInfo &TII) {
-  DebugLoc DL = MI.getDebugLoc();
-  uint32_t MIFlags = MI.getFlags();
-  Register DstReg = MI.getOperand(0).getReg();
-  const MachineOperand &LHSOp = MI.getOperand(1);
-  const MachineOperand &RHSOp = MI.getOperand(2);
-  Register LHSReg = LHSOp.getReg();
-  Register RHSReg = RHSOp.getReg();
-  bool SameSrc = (LHSReg == RHSReg);
-
-  unsigned XmaOpc = IA64::XMA_L;
-  if (MI.getOpcode() == IA64::PSEUDO_MULH64)
-    XmaOpc = IA64::XMA_H;
-  else if (MI.getOpcode() == IA64::PSEUDO_MULHU64)
-    XmaOpc = IA64::XMA_HU;
-
-  RegState LHSState = getUndefRegState(LHSOp.isUndef()) |
-                      getKillRegState(LHSOp.isKill() && !SameSrc);
-  RegState RHSState = getUndefRegState(RHSOp.isUndef()) |
-                      getKillRegState(RHSOp.isKill() ||
-                                      (SameSrc && LHSOp.isKill()));
-
-  BuildMI(MBB, MI, DL, TII.get(IA64::SETF_SIG), IA64::F6)
-      .addReg(LHSReg, LHSState)
-      .addReg(IA64::P0)
-      .setMIFlags(MIFlags);
-  BuildMI(MBB, MI, DL, TII.get(IA64::SETF_SIG), IA64::F7)
-      .addReg(RHSReg, RHSState)
-      .addReg(IA64::P0)
-      .setMIFlags(MIFlags);
-  BuildMI(MBB, MI, DL, TII.get(XmaOpc), IA64::F6)
-      .addReg(IA64::F6)
-      .addReg(IA64::F7, RegState::Kill)
-      .addReg(IA64::F0)
-      .addReg(IA64::P0)
-      .setMIFlags(MIFlags);
-  BuildMI(MBB, MI, DL, TII.get(IA64::GETF_SIG))
-      .addReg(DstReg,
-              RegState::Define | getDeadRegState(MI.getOperand(0).isDead()))
-      .addReg(IA64::F6, RegState::Kill)
-      .addReg(IA64::P0)
-      .setMIFlags(MIFlags);
-}
-
 /// Expand PSEUDO_FDIV_S / PSEUDO_FDIV_D using exact IEEE-754 frcpa.s0 +
 /// predicated (p6) parallel 2-FMA-per-cycle Newton-Raphson in sf1 + final
 /// IEEE-rounded fma.{s,d}.s0 (Intel AN-245415 / Markstein).
@@ -1105,12 +1059,6 @@ static bool expandEarlyPseudoImpl(MachineInstr &MI, const IA64Subtarget &STI,
   case IA64::PSEUDO_LOAD_GLOBAL_ADDR:
   case IA64::PSEUDO_LOAD_FPTR:
     expandLoadSymbolAddr(MBB, MI, STI, TII);
-    MI.eraseFromParent();
-    return true;
-  case IA64::PSEUDO_MUL64:
-  case IA64::PSEUDO_MULH64:
-  case IA64::PSEUDO_MULHU64:
-    expandMul64(MBB, MI, TII);
     MI.eraseFromParent();
     return true;
   case IA64::PSEUDO_FDIV_S:
