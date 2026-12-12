@@ -48,6 +48,9 @@ public:
     MCRegister DstReg;
     MCRegister BaseReg;
     unsigned OrigLoadOpc = 0;
+    bool HasReplayAlu = false;
+    uint8_t ReplayAluUnit = 0; // IA64::UnitKind
+    MCInst ReplayAluInst;
     SmallVector<TailBundle, 2> TailBundles;
   };
 

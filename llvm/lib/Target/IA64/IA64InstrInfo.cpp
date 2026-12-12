@@ -65,8 +65,55 @@ struct SpecLoadEntry {
 using namespace llvm;
 
 static bool isChkSPseudoOpc(unsigned Opc) {
-  return Opc == IA64::PSEUDO_CHK_S_GR || Opc == IA64::PSEUDO_CHK_S_M ||
-         Opc == IA64::PSEUDO_CHK_S_I || Opc == IA64::PSEUDO_CHK_S_FR;
+  switch (Opc) {
+  case IA64::PSEUDO_CHK_S_GR:
+  case IA64::PSEUDO_CHK_S_M:
+  case IA64::PSEUDO_CHK_S_I:
+  case IA64::PSEUDO_CHK_S_FR:
+  case IA64::PSEUDO_CHK_S_CHAIN_IMM_GR:
+  case IA64::PSEUDO_CHK_S_CHAIN_IMM_M:
+  case IA64::PSEUDO_CHK_S_CHAIN_IMM_I:
+  case IA64::PSEUDO_CHK_S_CHAIN_REG_GR:
+  case IA64::PSEUDO_CHK_S_CHAIN_REG_M:
+  case IA64::PSEUDO_CHK_S_CHAIN_REG_I:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static bool isNaTPropagatingReplayALU(unsigned Opc) {
+  switch (Opc) {
+  case IA64::ADD:
+  case IA64::SUB:
+  case IA64::ADDP4:
+  case IA64::AND:
+  case IA64::ANDCM:
+  case IA64::OR:
+  case IA64::XOR:
+  case IA64::SHLADD:
+  case IA64::SUB_IMM:
+  case IA64::AND_IMM:
+  case IA64::ANDCM_IMM:
+  case IA64::OR_IMM:
+  case IA64::XOR_IMM:
+  case IA64::ADDS:
+  case IA64::ADDP4_IMM:
+  case IA64::SHL:
+  case IA64::SHR:
+  case IA64::SHR_U:
+  case IA64::EXTR:
+  case IA64::EXTR_U:
+  case IA64::ZXT1:
+  case IA64::ZXT2:
+  case IA64::ZXT4:
+  case IA64::SXT1:
+  case IA64::SXT2:
+  case IA64::SXT4:
+    return true;
+  default:
+    return false;
+  }
 }
 
 static bool isLdCPseudoOpc(unsigned Opc) {
@@ -175,7 +222,7 @@ static bool isPotentiallySpeculativeGR(const MachineFunction &MF,
         return true;
       if (DefMI.isCopy() || DefMI.isPHI() || DefMI.isRegSequence() ||
           DefMI.isInsertSubreg() || DefMI.isExtractSubreg() ||
-          DefMI.isSubregToReg()) {
+          DefMI.isSubregToReg() || isNaTPropagatingReplayALU(Opc)) {
         for (const MachineOperand &MO : DefMI.uses()) {
           if (!MO.isReg() || !MO.getReg().isVirtual() || MO.isUndef())
             continue;
@@ -857,12 +904,34 @@ bool IA64InstrInfo::analyzeBranch(MachineBasicBlock &MBB,
     if (PredReg.isPhysical() && MBB.getParent()->getProperties().hasNoVRegs()) {
       MCRegister PReg = PredReg.asMCReg();
       auto It = CondBr->getIterator();
+      MCRegister ChainComp;
+      SmallPtrSet<const MachineInstr *, 4> ChainParCmps;
       while (It != MBB.begin()) {
         --It;
         if (It->isDebugInstr() || It->isMetaInstruction())
           continue;
         if (!instrClobbersPredReg(*It, PReg, &RI))
           continue;
+        // Recognize a parallel `.or.andcm` reduction chain updating (PReg,
+        // Comp) anchored by an unpredicated dual-complement compare: because
+        // `.or.andcm` sets PReg=1, Comp=0 when true and leaves both unchanged
+        // when false, {PReg, Comp} remains an exact dual-complement pair.
+        if (IA64::getParallelCmpKind(It->getDesc().TSFlags) ==
+                IA64::ParCmpOrAndCm &&
+            !isPredicated(*It) && It->getNumOperands() >= 2 &&
+            It->getOperand(0).isReg() && It->getOperand(1).isReg() &&
+            It->getOperand(0).getReg() == PReg &&
+            !It->getOperand(0).isDead() &&
+            It->getOperand(1).getReg().isPhysical()) {
+          MCRegister Comp = It->getOperand(1).getReg().asMCReg();
+          if (Comp >= IA64::P1 && Comp <= IA64::P63 && Comp != PReg &&
+              (!ChainComp || ChainComp == Comp)) {
+            ChainComp = Comp;
+            ChainParCmps.insert(&*It);
+            continue;
+          }
+          break;
+        }
         if (isDualComplementCompare(*It)) {
           const MachineOperand &Op0 = It->getOperand(0);
           const MachineOperand &Op1 = It->getOperand(1);
@@ -879,12 +948,14 @@ bool IA64InstrInfo::analyzeBranch(MachineBasicBlock &MBB,
               CompOp->getReg().isPhysical()) {
             MCRegister CompReg = CompOp->getReg().asMCReg();
             if (CompReg >= IA64::P1 && CompReg <= IA64::P63 &&
-                CompReg != PReg) {
+                CompReg != PReg && (!ChainComp || ChainComp == CompReg)) {
               bool CompClean = true;
               for (auto Fwd = std::next(MachineBasicBlock::iterator(*It)),
                         End = MBB.end();
                    Fwd != End; ++Fwd) {
                 if (Fwd->isDebugInstr() || Fwd->isMetaInstruction())
+                  continue;
+                if (ChainParCmps.contains(&*Fwd))
                   continue;
                 if (instrClobbersPredReg(*Fwd, CompReg, &RI) ||
                     instrKillsPhysReg(*Fwd, CompReg)) {
@@ -930,14 +1001,36 @@ unsigned IA64InstrInfo::insertBranch(MachineBasicBlock &MBB,
       BuildMI(&MBB, DL, get(IA64::PSEUDO_BR)).addMBB(TBB);
     Count = 1;
   } else {
+    Register CondReg = Cond[0].getReg();
     if (PostExpand)
       BuildMI(&MBB, DL, get(IA64::BR_COND_SPTK_FEW))
           .addMBB(TBB)
-          .addReg(Cond[0].getReg());
+          .addReg(CondReg);
     else
       BuildMI(&MBB, DL, get(IA64::PSEUDO_BR_COND))
-          .addReg(Cond[0].getReg())
+          .addReg(CondReg)
           .addMBB(TBB);
+    // If a newly inserted conditional branch reads a physical predicate whose
+    // defining instruction in MBB was previously marked dead (e.g., after
+    // branch reversal on a `.or.andcm` pair), clear the dead flag so liveness
+    // remains valid for MachineVerifier.
+    if (CondReg.isPhysical() && CondReg != IA64::P0) {
+      auto BrIt = std::prev(MBB.end());
+      for (auto It = BrIt; It != MBB.begin();) {
+        --It;
+        if (It->isDebugInstr() || It->isMetaInstruction())
+          continue;
+        bool ClearedDef = false;
+        for (MachineOperand &MO : It->defs()) {
+          if (MO.isReg() && MO.getReg() == CondReg) {
+            MO.setIsDead(false);
+            ClearedDef = true;
+          }
+        }
+        if (ClearedDef || instrClobbersPredReg(*It, CondReg.asMCReg(), &RI))
+          break;
+      }
+    }
     Count = 1;
     if (FBB) {
       if (PostExpand)
@@ -993,7 +1086,7 @@ bool IA64InstrInfo::reverseBranchCondition(
 bool IA64InstrInfo::isPredicated(const MachineInstr &MI) const {
   if (MI.isPseudo()) {
     unsigned Opc = MI.getOpcode();
-    if (Opc == IA64::PSEUDO_BR_COND)
+    if (Opc == IA64::PSEUDO_BR_COND || Opc == IA64::PSEUDO_RET_PRED)
       return MI.getNumOperands() >= 1 && MI.getOperand(0).isReg() &&
              MI.getOperand(0).getReg() != IA64::P0;
     if (Opc == IA64::PSEUDO_CALL_DIRECT_PRED ||
@@ -1076,6 +1169,229 @@ ArrayRef<MCPhysReg> IA64InstrInfo::getScratchPredicatePool() const {
   return ScratchPreds;
 }
 
+namespace {
+
+struct ParOrAndCmSpec {
+  unsigned NewOpc = 0;
+  SmallVector<MachineOperand, 2> SrcOps;
+};
+
+static bool classifyParallelOrAndCm(const MachineInstr &CmpMI,
+                                    MCRegister CondPred,
+                                    ParOrAndCmSpec &Out) {
+  if (CmpMI.isPseudo() || !CmpMI.isCompare() || CmpMI.getNumOperands() < 4)
+    return false;
+  if (!CmpMI.getOperand(0).isReg() || !CmpMI.getOperand(1).isReg())
+    return false;
+  Register P0Reg = CmpMI.getOperand(0).getReg();
+  Register P1Reg = CmpMI.getOperand(1).getReg();
+  bool BranchOnOp0 = false;
+  if (P0Reg == CondPred)
+    BranchOnOp0 = true;
+  else if (P1Reg == CondPred)
+    BranchOnOp0 = false;
+  else
+    return false;
+
+  auto copyCleanOp = [](const MachineOperand &MO) -> MachineOperand {
+    if (MO.isReg())
+      return MachineOperand::CreateReg(MO.getReg(), /*isDef=*/false);
+    return MO;
+  };
+
+  unsigned Opc = CmpMI.getOpcode();
+  switch (Opc) {
+  case IA64::CMP_EQ:
+  case IA64::CMP_EQ_UNC:
+    if (!CmpMI.getOperand(2).isReg() || !CmpMI.getOperand(3).isReg())
+      return false;
+    Out.NewOpc = BranchOnOp0 ? IA64::CMP_EQ_OR_ANDCM : IA64::CMP_NE_OR_ANDCM;
+    Out.SrcOps.push_back(copyCleanOp(CmpMI.getOperand(2)));
+    Out.SrcOps.push_back(copyCleanOp(CmpMI.getOperand(3)));
+    return true;
+  case IA64::CMP4_EQ:
+  case IA64::CMP4_EQ_UNC:
+    if (!CmpMI.getOperand(2).isReg() || !CmpMI.getOperand(3).isReg())
+      return false;
+    Out.NewOpc = BranchOnOp0 ? IA64::CMP4_EQ_OR_ANDCM : IA64::CMP4_NE_OR_ANDCM;
+    Out.SrcOps.push_back(copyCleanOp(CmpMI.getOperand(2)));
+    Out.SrcOps.push_back(copyCleanOp(CmpMI.getOperand(3)));
+    return true;
+  case IA64::CMP_EQ_IMM:
+  case IA64::CMP_EQ_UNC_IMM:
+    if (!CmpMI.getOperand(2).isImm() || !CmpMI.getOperand(3).isReg())
+      return false;
+    Out.NewOpc =
+        BranchOnOp0 ? IA64::CMP_EQ_OR_ANDCM_IMM : IA64::CMP_NE_OR_ANDCM_IMM;
+    Out.SrcOps.push_back(copyCleanOp(CmpMI.getOperand(2)));
+    Out.SrcOps.push_back(copyCleanOp(CmpMI.getOperand(3)));
+    return true;
+  case IA64::CMP4_EQ_IMM:
+  case IA64::CMP4_EQ_UNC_IMM:
+    if (!CmpMI.getOperand(2).isImm() || !CmpMI.getOperand(3).isReg())
+      return false;
+    Out.NewOpc =
+        BranchOnOp0 ? IA64::CMP4_EQ_OR_ANDCM_IMM : IA64::CMP4_NE_OR_ANDCM_IMM;
+    Out.SrcOps.push_back(copyCleanOp(CmpMI.getOperand(2)));
+    Out.SrcOps.push_back(copyCleanOp(CmpMI.getOperand(3)));
+    return true;
+  case IA64::CMP_LT:
+  case IA64::CMP_LT_UNC:
+  case IA64::CMP4_LT:
+  case IA64::CMP4_LT_UNC: {
+    const bool Is32 = (Opc == IA64::CMP4_LT || Opc == IA64::CMP4_LT_UNC);
+    if (!CmpMI.getOperand(2).isReg() || !CmpMI.getOperand(3).isReg())
+      return false;
+    if (CmpMI.getOperand(2).getReg() == IA64::R0) {
+      // p0 = (0 < r3), p1 = (0 >= r3).
+      Out.NewOpc = BranchOnOp0
+                       ? (Is32 ? IA64::CMP4_LT_OR_ANDCM_Z
+                               : IA64::CMP_LT_OR_ANDCM_Z)
+                       : (Is32 ? IA64::CMP4_GE_OR_ANDCM_Z
+                               : IA64::CMP_GE_OR_ANDCM_Z);
+      Out.SrcOps.push_back(copyCleanOp(CmpMI.getOperand(3)));
+      return true;
+    }
+    if (CmpMI.getOperand(3).getReg() == IA64::R0) {
+      // p0 = (r2 < 0) = (0 > r2), p1 = (r2 >= 0) = (0 <= r2).
+      Out.NewOpc = BranchOnOp0
+                       ? (Is32 ? IA64::CMP4_GT_OR_ANDCM_Z
+                               : IA64::CMP_GT_OR_ANDCM_Z)
+                       : (Is32 ? IA64::CMP4_LE_OR_ANDCM_Z
+                               : IA64::CMP_LE_OR_ANDCM_Z);
+      Out.SrcOps.push_back(copyCleanOp(CmpMI.getOperand(2)));
+      return true;
+    }
+    return false;
+  }
+  case IA64::CMP_LT_IMM:
+  case IA64::CMP_LT_UNC_IMM:
+  case IA64::CMP4_LT_IMM:
+  case IA64::CMP4_LT_UNC_IMM: {
+    const bool Is32 =
+        (Opc == IA64::CMP4_LT_IMM || Opc == IA64::CMP4_LT_UNC_IMM);
+    if (!CmpMI.getOperand(2).isImm() || !CmpMI.getOperand(3).isReg())
+      return false;
+    int64_t Imm = CmpMI.getOperand(2).getImm();
+    if (Imm == 0) {
+      Out.NewOpc = BranchOnOp0
+                       ? (Is32 ? IA64::CMP4_LT_OR_ANDCM_Z
+                               : IA64::CMP_LT_OR_ANDCM_Z)
+                       : (Is32 ? IA64::CMP4_GE_OR_ANDCM_Z
+                               : IA64::CMP_GE_OR_ANDCM_Z);
+      Out.SrcOps.push_back(copyCleanOp(CmpMI.getOperand(3)));
+      return true;
+    }
+    if (Imm == -1) {
+      // p0 = (-1 < r3) = (0 <= r3), p1 = (-1 >= r3) = (0 > r3).
+      Out.NewOpc = BranchOnOp0
+                       ? (Is32 ? IA64::CMP4_LE_OR_ANDCM_Z
+                               : IA64::CMP_LE_OR_ANDCM_Z)
+                       : (Is32 ? IA64::CMP4_GT_OR_ANDCM_Z
+                               : IA64::CMP_GT_OR_ANDCM_Z);
+      Out.SrcOps.push_back(copyCleanOp(CmpMI.getOperand(3)));
+      return true;
+    }
+    return false;
+  }
+  case IA64::CMP_LTU:
+  case IA64::CMP_LTU_UNC:
+  case IA64::CMP4_LTU:
+  case IA64::CMP4_LTU_UNC:
+  case IA64::CMP_LTU_IMM:
+  case IA64::CMP_LTU_UNC_IMM:
+  case IA64::CMP4_LTU_IMM:
+  case IA64::CMP4_LTU_UNC_IMM: {
+    const bool Is32 = (Opc == IA64::CMP4_LTU || Opc == IA64::CMP4_LTU_UNC ||
+                       Opc == IA64::CMP4_LTU_IMM ||
+                       Opc == IA64::CMP4_LTU_UNC_IMM);
+    bool Op2IsZero =
+        (CmpMI.getOperand(2).isReg() &&
+         CmpMI.getOperand(2).getReg() == IA64::R0) ||
+        (CmpMI.getOperand(2).isImm() && CmpMI.getOperand(2).getImm() == 0);
+    if (!Op2IsZero || !CmpMI.getOperand(3).isReg())
+      return false;
+    // 0 <_u r3 <=> r3 != 0; 0 >=_u r3 <=> r3 == 0.
+    Out.NewOpc = BranchOnOp0
+                     ? (Is32 ? IA64::CMP4_NE_OR_ANDCM : IA64::CMP_NE_OR_ANDCM)
+                     : (Is32 ? IA64::CMP4_EQ_OR_ANDCM : IA64::CMP_EQ_OR_ANDCM);
+    Out.SrcOps.push_back(MachineOperand::CreateReg(IA64::R0, /*isDef=*/false));
+    Out.SrcOps.push_back(copyCleanOp(CmpMI.getOperand(3)));
+    return true;
+  }
+  case IA64::TBIT_Z:
+  case IA64::TBIT_Z_UNC:
+    if (!CmpMI.getOperand(2).isReg() || !CmpMI.getOperand(3).isImm())
+      return false;
+    Out.NewOpc = BranchOnOp0 ? IA64::TBIT_Z_OR_ANDCM : IA64::TBIT_NZ_OR_ANDCM;
+    Out.SrcOps.push_back(copyCleanOp(CmpMI.getOperand(2)));
+    Out.SrcOps.push_back(copyCleanOp(CmpMI.getOperand(3)));
+    return true;
+  case IA64::TNAT_Z:
+  case IA64::TNAT_Z_UNC:
+    if (!CmpMI.getOperand(2).isReg())
+      return false;
+    Out.NewOpc = BranchOnOp0 ? IA64::TNAT_Z_OR_ANDCM : IA64::TNAT_NZ_OR_ANDCM;
+    Out.SrcOps.push_back(copyCleanOp(CmpMI.getOperand(2)));
+    return true;
+  default:
+    return false;
+  }
+}
+
+} // end anonymous namespace
+
+bool IA64InstrInfo::canFoldToParallelOrAndCm(const MachineInstr &CmpMI,
+                                             MCRegister CondPred) const {
+  if (isPredicated(CmpMI))
+    return false;
+  if (CondPred < IA64::P1 || CondPred > IA64::P63)
+    return false;
+  ParOrAndCmSpec Spec;
+  return classifyParallelOrAndCm(CmpMI, CondPred, Spec);
+}
+
+bool IA64InstrInfo::foldToParallelOrAndCm(MachineInstr &CmpMI,
+                                          MCRegister CondPred,
+                                          MCRegister TargetTruePred,
+                                          MCRegister TargetFalsePred,
+                                          MCRegister QualPred) const {
+  if (isPredicated(CmpMI))
+    return false;
+  if (TargetTruePred < IA64::P1 || TargetTruePred > IA64::P63)
+    return false;
+  MCRegister FalseP = TargetFalsePred.isValid() ? TargetFalsePred : IA64::P0;
+  MCRegister QP = QualPred.isValid() ? QualPred : IA64::P0;
+  if (TargetTruePred == FalseP)
+    return false;
+
+  ParOrAndCmSpec Spec;
+  if (!classifyParallelOrAndCm(CmpMI, CondPred, Spec))
+    return false;
+
+  for (unsigned I = CmpMI.getNumOperands(); I > 0; --I)
+    CmpMI.removeOperand(I - 1);
+
+  CmpMI.setDesc(get(Spec.NewOpc));
+  CmpMI.addOperand(
+      MachineOperand::CreateReg(TargetTruePred, /*isDef=*/true));
+  CmpMI.addOperand(MachineOperand::CreateReg(
+      FalseP, /*isDef=*/true, /*isImp=*/false, /*isKill=*/false,
+      /*isDead=*/(FalseP == IA64::P0)));
+  for (const MachineOperand &Src : Spec.SrcOps)
+    CmpMI.addOperand(Src);
+  CmpMI.addOperand(MachineOperand::CreateReg(QP, /*isDef=*/false));
+  // Record implicit preservation uses of TargetTruePred (and TargetFalsePred
+  // when live) so liveness, MachineVerifier, and MachinePredicateRenamer know
+  // `.or.andcm` conditionally preserves prior predicate values.
+  CmpMI.addOperand(MachineOperand::CreateReg(TargetTruePred, /*isDef=*/false,
+                                             /*isImp=*/true));
+  if (FalseP != IA64::P0)
+    CmpMI.addOperand(MachineOperand::CreateReg(FalseP, /*isDef=*/false,
+                                               /*isImp=*/true));
+  return true;
+}
+
 Register IA64InstrInfo::extractPredicate(const MachineInstr &MI,
                                          bool &IsInverted) const {
   IsInverted = false;
@@ -1085,8 +1401,8 @@ Register IA64InstrInfo::extractPredicate(const MachineInstr &MI,
 
   if (MI.isPseudo()) {
     unsigned Opc = MI.getOpcode();
-    if (Opc == IA64::PSEUDO_BR_COND && MI.getNumOperands() >= 1 &&
-        MI.getOperand(0).isReg()) {
+    if ((Opc == IA64::PSEUDO_BR_COND || Opc == IA64::PSEUDO_RET_PRED) &&
+        MI.getNumOperands() >= 1 && MI.getOperand(0).isReg()) {
       Register Reg = MI.getOperand(0).getReg();
       return (Reg.isValid() && Reg != IA64::P0) ? Reg : Register();
     }
@@ -1272,6 +1588,34 @@ bool IA64InstrInfo::isPredicable(const MachineInstr &MI) const {
   if (Opc == IA64::PSEUDO_CALL_DIRECT || Opc == IA64::PSEUDO_CALL_LONG)
     return isCallPredicable(MI);
 
+  // Pure zero-epilogue returns (leaf functions or shrink-wrapped early returns
+  // before prologue setup) are predicable into PSEUDO_RET_PRED -> `(qp) br.ret`.
+  if (Opc == IA64::PSEUDO_RET) {
+    const MachineBasicBlock *MBB = MI.getParent();
+    if (!MBB || !MBB->getParent())
+      return false;
+    const MachineFunction &MF = *MBB->getParent();
+    if (MF.hasEHFunclets())
+      return false;
+    auto hasFrameFlag = [](const MachineBasicBlock &B) {
+      for (const MachineInstr &I : B) {
+        if (I.getFlag(MachineInstr::FrameSetup) ||
+            I.getFlag(MachineInstr::FrameDestroy) ||
+            I.getOpcode() == IA64::ADJCALLSTACKDOWN ||
+            I.getOpcode() == IA64::ADJCALLSTACKUP)
+          return true;
+      }
+      return false;
+    };
+    if (hasFrameFlag(*MBB))
+      return false;
+    for (const MachineBasicBlock *Pred : MBB->predecessors()) {
+      if (hasFrameFlag(*Pred))
+        return false;
+    }
+    return true;
+  }
+
   // Speculative check pseudos carry an explicit qualifying predicate
   // (Intel SDM supports predicated `(qp) chk.s.*` and `(qp) ld*.c.clr`).
   if (isChkSPseudoOpc(Opc) || isLdCPseudoOpc(Opc))
@@ -1345,6 +1689,19 @@ bool IA64InstrInfo::PredicateInstruction(MachineInstr &MI,
       MI.removeOperand(I - 1);
     MI.setDesc(get(NewOpc));
     MI.addOperand(Target);
+    MI.addOperand(MachineOperand::CreateReg(PredReg, /*isDef=*/false));
+    for (const MachineOperand &Imp : ImpOps)
+      MI.addOperand(Imp);
+    return true;
+  }
+
+  if (Opc == IA64::PSEUDO_RET) {
+    SmallVector<MachineOperand, 8> ImpOps;
+    for (unsigned I = 0, E = MI.getNumOperands(); I < E; ++I)
+      ImpOps.push_back(MI.getOperand(I));
+    for (unsigned I = MI.getNumOperands(); I > 0; --I)
+      MI.removeOperand(I - 1);
+    MI.setDesc(get(IA64::PSEUDO_RET_PRED));
     MI.addOperand(MachineOperand::CreateReg(PredReg, /*isDef=*/false));
     for (const MachineOperand &Imp : ImpOps)
       MI.addOperand(Imp);
@@ -1737,10 +2094,17 @@ unsigned IA64InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
     case IA64::PSEUDO_PFS_SAVE:
       return 0;
     case IA64::CLEANUPRET:
+    case IA64::PSEUDO_RET_PRED:
     case IA64::PSEUDO_CHK_S_GR:
     case IA64::PSEUDO_CHK_S_M:
     case IA64::PSEUDO_CHK_S_I:
     case IA64::PSEUDO_CHK_S_FR:
+    case IA64::PSEUDO_CHK_S_CHAIN_IMM_GR:
+    case IA64::PSEUDO_CHK_S_CHAIN_IMM_M:
+    case IA64::PSEUDO_CHK_S_CHAIN_IMM_I:
+    case IA64::PSEUDO_CHK_S_CHAIN_REG_GR:
+    case IA64::PSEUDO_CHK_S_CHAIN_REG_M:
+    case IA64::PSEUDO_CHK_S_CHAIN_REG_I:
     case IA64::PSEUDO_LD_C_GR:
     case IA64::PSEUDO_LD_C_FR:
       return 16;
@@ -2455,6 +2819,227 @@ TargetInstrInfo::SpeculativeCheckInfo IA64InstrInfo::createSpeculativeCheck(
           .addReg(IA64::P0);
   MIB.cloneMemRefs(SpecLoadMI);
   return {MIB.getInstr(), /*NeedsRecoveryBlock=*/false};
+}
+
+namespace {
+
+struct ReplayALUSpec {
+  bool IsRegReg = false;
+  Register OtherReg;
+  int64_t Imm1 = 0;
+  int64_t Imm2 = 0;
+  int64_t RegPos = 0; // 0 = LoadDst in r2, 1 = LoadDst in r3
+};
+
+static bool analyzeNaTPropagatingReplayALU(const MachineInstr &AluMI,
+                                           Register LoadDstReg,
+                                           ReplayALUSpec &Out) {
+  unsigned Opc = AluMI.getOpcode();
+  if (!isNaTPropagatingReplayALU(Opc) || AluMI.getNumOperands() < 3)
+    return false;
+  if (!AluMI.getOperand(0).isReg() || !AluMI.getOperand(0).isDef() ||
+      !AluMI.getOperand(0).getReg().isVirtual())
+    return false;
+  // Require unpredicated ALU instruction (QP == P0).
+  int PIdx = AluMI.findFirstPredOperandIdx();
+  if (PIdx == -1 || !AluMI.getOperand(PIdx).isReg() ||
+      AluMI.getOperand(PIdx).getReg() != IA64::P0)
+    return false;
+
+  switch (Opc) {
+  case IA64::ADDS:
+  case IA64::ADDP4_IMM:
+  case IA64::SUB_IMM:
+  case IA64::AND_IMM:
+  case IA64::ANDCM_IMM:
+  case IA64::OR_IMM:
+  case IA64::XOR_IMM: {
+    if (!AluMI.getOperand(1).isImm() || !AluMI.getOperand(2).isReg() ||
+        AluMI.getOperand(2).getReg() != LoadDstReg)
+      return false;
+    Out.IsRegReg = false;
+    Out.Imm1 = AluMI.getOperand(1).getImm();
+    return true;
+  }
+  case IA64::EXTR:
+  case IA64::EXTR_U: {
+    if (AluMI.getNumOperands() < 5 || !AluMI.getOperand(1).isReg() ||
+        AluMI.getOperand(1).getReg() != LoadDstReg ||
+        !AluMI.getOperand(2).isImm() || !AluMI.getOperand(3).isImm())
+      return false;
+    Out.IsRegReg = false;
+    Out.Imm1 = AluMI.getOperand(2).getImm();
+    Out.Imm2 = AluMI.getOperand(3).getImm();
+    return true;
+  }
+  case IA64::ZXT1:
+  case IA64::ZXT2:
+  case IA64::ZXT4:
+  case IA64::SXT1:
+  case IA64::SXT2:
+  case IA64::SXT4: {
+    if (!AluMI.getOperand(1).isReg() ||
+        AluMI.getOperand(1).getReg() != LoadDstReg)
+      return false;
+    Out.IsRegReg = false;
+    return true;
+  }
+  case IA64::ADD:
+  case IA64::SUB:
+  case IA64::ADDP4:
+  case IA64::AND:
+  case IA64::ANDCM:
+  case IA64::OR:
+  case IA64::XOR:
+  case IA64::SHL:
+  case IA64::SHR:
+  case IA64::SHR_U: {
+    if (!AluMI.getOperand(1).isReg() || !AluMI.getOperand(2).isReg())
+      return false;
+    Register R2 = AluMI.getOperand(1).getReg();
+    Register R3 = AluMI.getOperand(2).getReg();
+    if (R2 == LoadDstReg && R3 != LoadDstReg) {
+      Out.IsRegReg = true;
+      Out.OtherReg = R3;
+      Out.RegPos = 0;
+      return true;
+    }
+    if (R3 == LoadDstReg && R2 != LoadDstReg) {
+      Out.IsRegReg = true;
+      Out.OtherReg = R2;
+      Out.RegPos = 1;
+      return true;
+    }
+    return false;
+  }
+  case IA64::SHLADD: {
+    if (AluMI.getNumOperands() < 5 || !AluMI.getOperand(1).isReg() ||
+        !AluMI.getOperand(2).isImm() || !AluMI.getOperand(3).isReg())
+      return false;
+    Register R2 = AluMI.getOperand(1).getReg();
+    Register R3 = AluMI.getOperand(3).getReg();
+    Out.Imm1 = AluMI.getOperand(2).getImm();
+    if (R2 == LoadDstReg && R3 != LoadDstReg) {
+      Out.IsRegReg = true;
+      Out.OtherReg = R3;
+      Out.RegPos = 0;
+      return true;
+    }
+    if (R3 == LoadDstReg && R2 != LoadDstReg) {
+      Out.IsRegReg = true;
+      Out.OtherReg = R2;
+      Out.RegPos = 1;
+      return true;
+    }
+    return false;
+  }
+  default:
+    return false;
+  }
+}
+
+} // end anonymous namespace
+
+bool IA64InstrInfo::canSpeculateDependentALU(const MachineInstr &AluMI,
+                                             const MachineInstr &LoadMI,
+                                             Register LoadDstReg) const {
+  if (!LoadDstReg.isVirtual() || isPredicated(AluMI))
+    return false;
+  const MachineBasicBlock *MBB = LoadMI.getParent();
+  if (!MBB || !MBB->getParent())
+    return false;
+  ReplayALUSpec Spec;
+  if (!analyzeNaTPropagatingReplayALU(AluMI, LoadDstReg, Spec))
+    return false;
+
+  const MachineRegisterInfo &MRI = MBB->getParent()->getRegInfo();
+  // Only GR control-speculative loads propagate integer NaT bits through GR
+  // ALU ops (Intel SDM Vol. 1 §4.4.5).
+  if (!IA64::GRRegClass.hasSubClassEq(MRI.getRegClass(LoadDstReg)))
+    return false;
+  if (!IA64::GRRegClass.hasSubClassEq(
+          MRI.getRegClass(AluMI.getOperand(0).getReg())))
+    return false;
+  if (Spec.IsRegReg && Spec.OtherReg.isValid()) {
+    if (Spec.OtherReg.isPhysical())
+      return Spec.OtherReg == IA64::R0;
+    if (!IA64::GRRegClass.hasSubClassEq(MRI.getRegClass(Spec.OtherReg)))
+      return false;
+  }
+  return true;
+}
+
+TargetInstrInfo::SpeculativeCheckInfo
+IA64InstrInfo::createSpeculativeChainCheck(MachineBasicBlock &HomeBB,
+                                           MachineBasicBlock::iterator HomePos,
+                                           MachineInstr &SpecLoadMI,
+                                           MachineInstr &SpecAluMI,
+                                           SpecLoadKind Kind) const {
+  if (Kind != SpecLoadKind::ControlSpec)
+    return {};
+  const IA64::SpecLoadEntry *Entry =
+      IA64::lookupSpecLoadByControlSpec(SpecLoadMI.getOpcode());
+  if (!Entry || Entry->Base == 0)
+    return {};
+
+  Register LoadVal = SpecLoadMI.getOperand(0).getReg();
+  Register BaseReg = SpecLoadMI.getOperand(1).getReg();
+  Register AluVal = SpecAluMI.getOperand(0).getReg();
+  assert(LoadVal.isVirtual() && AluVal.isVirtual() &&
+         "Speculative chain load and ALU destinations must be virtual");
+
+  ReplayALUSpec Spec;
+  if (!analyzeNaTPropagatingReplayALU(SpecAluMI, LoadVal, Spec))
+    return {};
+
+  MachineFunction &MF = *HomeBB.getParent();
+  MachineRegisterInfo &MRI = MF.getRegInfo();
+  const TargetRegisterClass *RC = MRI.getRegClass(AluVal);
+  Register CheckedVal = MRI.createVirtualRegister(RC);
+
+  for (MachineOperand &MO : llvm::make_early_inc_range(MRI.use_operands(AluVal))) {
+    MO.setReg(CheckedVal);
+    if (!MO.isDebug())
+      MO.setIsKill(false);
+  }
+
+  if (BaseReg.isVirtual())
+    MRI.clearKillFlags(BaseReg);
+  if (Spec.IsRegReg && Spec.OtherReg.isVirtual())
+    MRI.clearKillFlags(Spec.OtherReg);
+
+  DebugLoc DL = SpecAluMI.getDebugLoc();
+  if (!DL)
+    DL = SpecLoadMI.getDebugLoc();
+
+  if (Spec.IsRegReg) {
+    MachineInstrBuilder MIB =
+        BuildMI(HomeBB, HomePos, DL, get(IA64::PSEUDO_CHK_S_CHAIN_REG_GR),
+                CheckedVal)
+            .addReg(AluVal)
+            .addReg(BaseReg)
+            .addReg(Spec.OtherReg)
+            .addImm(Entry->Base)
+            .addImm(SpecAluMI.getOpcode())
+            .addImm(Spec.Imm1)
+            .addImm(Spec.RegPos)
+            .addReg(IA64::P0);
+    MIB.cloneMemRefs(SpecLoadMI);
+    return {MIB.getInstr(), /*NeedsRecoveryBlock=*/true};
+  }
+
+  MachineInstrBuilder MIB =
+      BuildMI(HomeBB, HomePos, DL, get(IA64::PSEUDO_CHK_S_CHAIN_IMM_GR),
+              CheckedVal)
+          .addReg(AluVal)
+          .addReg(BaseReg)
+          .addImm(Entry->Base)
+          .addImm(SpecAluMI.getOpcode())
+          .addImm(Spec.Imm1)
+          .addImm(Spec.Imm2)
+          .addReg(IA64::P0);
+  MIB.cloneMemRefs(SpecLoadMI);
+  return {MIB.getInstr(), /*NeedsRecoveryBlock=*/true};
 }
 
 static bool isPureIA64IUnitALU(unsigned Opc) {

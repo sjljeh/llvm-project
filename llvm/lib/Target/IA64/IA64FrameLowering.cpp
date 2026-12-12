@@ -1325,15 +1325,16 @@ static void compactRSEScope(MachineFunction &MF, MachineBasicBlock &ScopeEntry,
         .addReg(IA64::P0)
         .setMIFlag(MachineInstr::FrameSetup);
     for (MachineBasicBlock *MBB : ScopeMBBs) {
-      for (auto It = MBB->getFirstTerminator(), End = MBB->end(); It != End;
-           ++It) {
-        if (It->isReturn() || It->getOpcode() == IA64::CATCHRET ||
-            It->getOpcode() == IA64::CLEANUPRET) {
+      auto FirstTerm = MBB->getFirstTerminator();
+      for (auto It = FirstTerm, End = MBB->end(); It != End;) {
+        auto CurIt = It++;
+        if (CurIt->isReturn() || CurIt->getOpcode() == IA64::CATCHRET ||
+            CurIt->getOpcode() == IA64::CLEANUPRET) {
           MCRegister RetQP = IA64::P0;
-          if (TII.isPredicated(*It)) {
-            for (int OpI = static_cast<int>(It->getNumOperands()) - 1;
+          if (TII.isPredicated(*CurIt)) {
+            for (int OpI = static_cast<int>(CurIt->getNumOperands()) - 1;
                  OpI >= 0; --OpI) {
-              const MachineOperand &MO = It->getOperand(OpI);
+              const MachineOperand &MO = CurIt->getOperand(OpI);
               if (MO.isReg() && !MO.isImplicit() && MO.isUse() &&
                   IA64::PRRegClass.contains(MO.getReg())) {
                 RetQP = MO.getReg().asMCReg();
@@ -1341,11 +1342,69 @@ static void compactRSEScope(MachineFunction &MF, MachineBasicBlock &ScopeEntry,
               }
             }
           }
-          BuildMI(*MBB, It, It->getDebugLoc(), TII.get(IA64::MOV_TO_AR_M),
-                  IA64::AR36)
-              .addReg(SaveUnatReg)
-              .addReg(RetQP)
-              .setMIFlag(MachineInstr::FrameDestroy);
+          if (CurIt == FirstTerm) {
+            // Safe: no preceding terminator in MBB can branch away before this
+            // return, and when RetQP != P0 the restore is predicated identically
+            // to the return itself.
+            BuildMI(*MBB, FirstTerm, CurIt->getDebugLoc(),
+                    TII.get(IA64::MOV_TO_AR_M), IA64::AR36)
+                .addReg(SaveUnatReg)
+                .addReg(RetQP)
+                .setMIFlag(MachineInstr::FrameDestroy);
+          } else {
+            // Preceded by another terminator in MBB: hoisting `mov ar.unat`
+            // above earlier conditional branches would clobber ar.unat on
+            // taken non-return paths. Split the restore+return into a dedicated
+            // epilogue block instead.
+            DebugLoc DL = CurIt->getDebugLoc();
+            MachineBasicBlock *RetMBB =
+                MF.CreateMachineBasicBlock(MBB->getBasicBlock());
+            auto populateRetLiveIns = [&](const MachineInstr &RetMI) {
+              if (!RetMBB->isLiveIn(SaveUnatReg))
+                RetMBB->addLiveIn(SaveUnatReg);
+              if (!NeedRpSave && !RetMBB->isLiveIn(IA64::B0))
+                RetMBB->addLiveIn(IA64::B0);
+              for (const MachineOperand &MO : RetMI.uses()) {
+                if (MO.isReg() && !MO.isUndef() && MO.getReg().isPhysical()) {
+                  MCRegister R = MO.getReg().asMCReg();
+                  if (!TRI->isConstantPhysReg(R) && !RetMBB->isLiveIn(R))
+                    RetMBB->addLiveIn(R);
+                }
+              }
+            };
+            if (RetQP == IA64::P0) {
+              // Unpredicated trailing barrier return: insert RetMBB right after
+              // MBB so MBB falls straight through into RetMBB when all earlier
+              // conditional branches are not taken.
+              MF.insert(std::next(MBB->getIterator()), RetMBB);
+              MBB->addSuccessor(RetMBB);
+              BuildMI(RetMBB, DL, TII.get(IA64::MOV_TO_AR_M), IA64::AR36)
+                  .addReg(SaveUnatReg)
+                  .addReg(IA64::P0)
+                  .setMIFlag(MachineInstr::FrameDestroy);
+              RetMBB->splice(RetMBB->end(), MBB, CurIt);
+              populateRetLiveIns(RetMBB->back());
+            } else {
+              // Predicated return preceded by another terminator: append RetMBB
+              // at MF.end() (preserving MBB's fallthrough) and replace the
+              // predicated return with `(RetQP) br.cond RetMBB`.
+              MF.push_back(RetMBB);
+              MBB->addSuccessor(RetMBB);
+              BuildMI(*MBB, CurIt, DL, TII.get(IA64::PSEUDO_BR_COND))
+                  .addReg(RetQP)
+                  .addMBB(RetMBB);
+              BuildMI(RetMBB, DL, TII.get(IA64::MOV_TO_AR_M), IA64::AR36)
+                  .addReg(SaveUnatReg)
+                  .addReg(IA64::P0)
+                  .setMIFlag(MachineInstr::FrameDestroy);
+              MachineInstrBuilder NewRet =
+                  BuildMI(RetMBB, DL, TII.get(IA64::PSEUDO_RET));
+              for (const MachineOperand &MO : CurIt->implicit_operands())
+                NewRet.add(MO);
+              populateRetLiveIns(*NewRet);
+              CurIt->eraseFromParent();
+            }
+          }
         }
       }
     }

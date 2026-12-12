@@ -95,6 +95,12 @@ public:
                             MCRegister PReg) const override;
   ArrayRef<MCPhysReg> getScratchPredicatePool() const override;
   unsigned getBranchMispredictPenalty() const override { return 6; }
+  bool canFoldToParallelOrAndCm(const MachineInstr &CmpMI,
+                                MCRegister CondPred) const override;
+  bool foldToParallelOrAndCm(MachineInstr &CmpMI, MCRegister CondPred,
+                             MCRegister TargetTruePred,
+                             MCRegister TargetFalsePred,
+                             MCRegister QualPred) const override;
   bool enableRegionScheduling() const override { return true; }
   bool isSafeMemoryAddress(const MachineInstr &LoadMI,
                            const MachineFunction &MF) const override;
@@ -111,6 +117,14 @@ public:
                          MachineBasicBlock::iterator HomePos,
                          MachineInstr &SpecLoadMI, SpecLoadKind Kind,
                          ArrayRef<Register> LiveSliceRegs) const override;
+  bool canSpeculateDependentALU(const MachineInstr &AluMI,
+                                const MachineInstr &LoadMI,
+                                Register LoadDstReg) const override;
+  SpeculativeCheckInfo
+  createSpeculativeChainCheck(MachineBasicBlock &HomeBB,
+                              MachineBasicBlock::iterator HomePos,
+                              MachineInstr &SpecLoadMI, MachineInstr &SpecAluMI,
+                              SpecLoadKind Kind) const override;
   bool isSafeToSpeculateALU(const MachineInstr &MI) const override;
   unsigned
   getRegionSchedPressureLimit(const MachineFunction &MF) const override {

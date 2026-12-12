@@ -225,15 +225,28 @@ void IA64MCInstLower::lowerToTempMCInst(const MachineInstr &MI, MCInst &OutMI) {
   // architectural DV checking in IA64MCChecker (rBase safety is enforced by the
   // bundler DAG via explicit MachineInstr operands).
   if (Opc == IA64::PSEUDO_CHK_S_GR || Opc == IA64::PSEUDO_CHK_S_M ||
-      Opc == IA64::PSEUDO_CHK_S_I || Opc == IA64::PSEUDO_CHK_S_FR) {
-    unsigned HwOpc = (Opc == IA64::PSEUDO_CHK_S_FR)
-                         ? IA64::CHK_S_FP
-                         : (Opc == IA64::PSEUDO_CHK_S_I ? IA64::CHK_S_I
-                                                        : IA64::CHK_S_M);
+      Opc == IA64::PSEUDO_CHK_S_I || Opc == IA64::PSEUDO_CHK_S_FR ||
+      Opc == IA64::PSEUDO_CHK_S_CHAIN_IMM_GR ||
+      Opc == IA64::PSEUDO_CHK_S_CHAIN_IMM_M ||
+      Opc == IA64::PSEUDO_CHK_S_CHAIN_IMM_I ||
+      Opc == IA64::PSEUDO_CHK_S_CHAIN_REG_GR ||
+      Opc == IA64::PSEUDO_CHK_S_CHAIN_REG_M ||
+      Opc == IA64::PSEUDO_CHK_S_CHAIN_REG_I) {
+    unsigned HwOpc = IA64::CHK_S_M;
+    if (Opc == IA64::PSEUDO_CHK_S_FR)
+      HwOpc = IA64::CHK_S_FP;
+    else if (Opc == IA64::PSEUDO_CHK_S_I ||
+             Opc == IA64::PSEUDO_CHK_S_CHAIN_IMM_I ||
+             Opc == IA64::PSEUDO_CHK_S_CHAIN_REG_I)
+      HwOpc = IA64::CHK_S_I;
+    int PIdx = MI.findFirstPredOperandIdx();
+    Register QPReg =
+        (PIdx != -1 && MI.getOperand(PIdx).isReg()) ? MI.getOperand(PIdx).getReg()
+                                                    : Register(IA64::P0);
     OutMI.setOpcode(HwOpc);
     OutMI.addOperand(MCOperand::createReg(MI.getOperand(0).getReg()));
     OutMI.addOperand(MCOperand::createImm(0));
-    OutMI.addOperand(MCOperand::createReg(MI.getOperand(4).getReg()));
+    OutMI.addOperand(MCOperand::createReg(QPReg));
     return;
   }
 

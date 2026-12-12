@@ -1524,6 +1524,33 @@ void IA64MCChecker::recordInstruction(const MCInst &MI,
   else if (Opc == IA64::RFI)
     OverwrittenPredMask |= 0xFFFFFFFFFFFFFFFEULL;
 
+  // Parallel `.or.andcm` / `.and.orcm` preserves existing mutual exclusion
+  // between its two distinct predicate targets (setting the .or target to 1
+  // simultaneously clears the .andcm target to 0). Check both established and
+  // same-group pending mutex pairs before clearing overwritten relations.
+  unsigned PreservedParMutexP1 = 0, PreservedParMutexP2 = 0;
+  if (A.PRWrites.size() == 2) {
+    auto [P1, K1] = A.PRWrites[0];
+    auto [P2, K2] = A.PRWrites[1];
+    if (P1 > 0 && P2 > 0 && P1 != P2 &&
+        ((K1 == PredWriteKind::Or && K2 == PredWriteKind::And) ||
+         (K1 == PredWriteKind::And && K2 == PredWriteKind::Or))) {
+      bool WasMutex = arePredsMutex(P1, P2);
+      if (!WasMutex) {
+        for (auto [MP1, MP2] : PendingPredMutex) {
+          if ((MP1 == P1 && MP2 == P2) || (MP1 == P2 && MP2 == P1)) {
+            WasMutex = true;
+            break;
+          }
+        }
+      }
+      if (WasMutex) {
+        PreservedParMutexP1 = P1;
+        PreservedParMutexP2 = P2;
+      }
+    }
+  }
+
   if (OverwrittenPredMask != 0) {
     if (OverwrittenPredMask == 0xFFFFFFFFFFFFFFFEULL) {
       clearPredRelations();
@@ -1551,6 +1578,9 @@ void IA64MCChecker::recordInstruction(const MCInst &MI,
   if (A.AutoMutexP1 != 0 && A.AutoMutexP2 != 0)
     PendingPredMutex.emplace_back(static_cast<uint8_t>(A.AutoMutexP1),
                                   static_cast<uint8_t>(A.AutoMutexP2));
+  else if (PreservedParMutexP1 != 0 && PreservedParMutexP2 != 0)
+    PendingPredMutex.emplace_back(static_cast<uint8_t>(PreservedParMutexP1),
+                                  static_cast<uint8_t>(PreservedParMutexP2));
   if (A.AutoImplyP1 != 0)
     PendingPredImply.emplace_back(static_cast<uint8_t>(A.AutoImplyP1), A.QP);
   if (A.AutoImplyP2 != 0)

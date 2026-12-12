@@ -79,6 +79,12 @@ STATISTIC(NumHyperblockPredCalls,
           "Number of predicated call blocks if-converted");
 STATISTIC(NumHyperblockNested,
           "Number of nested hyperblock if-conversions performed");
+STATISTIC(NumParOrAndCmFolds,
+          "Number of parallel .or.andcm compare reductions folded");
+STATISTIC(NumCascadeCaseA,
+          "Number of unpredicated multi-way branch cascades collapsed");
+STATISTIC(NumCascadeCaseB,
+          "Number of predicated guard-ladder branch cascades collapsed");
 STATISTIC(NumUnpred,       "Number of true blocks of diamonds unpredicated");
 
 static constexpr unsigned MaxHyperblockBBs = 8;
@@ -253,6 +259,8 @@ class IfConverterImpl {
                                      unsigned SharedDups, unsigned TailDupOps,
                                      BranchProbability TrueProb,
                                      bool HasColdExit) const;
+  bool foldParallelOrAndCmDiamonds(MachineFunction &MF);
+  bool collapseMultiWayCascades(MachineFunction &MF);
   bool ValidDiamondColdExit(const BBInfo &HeaderBBI, BBInfo &TrueBBI,
                             BBInfo &FalseBBI, ArrayRef<MachineOperand> TrueCond,
                             ArrayRef<MachineOperand> FalseCond,
@@ -550,6 +558,12 @@ bool IfConverterImpl::runOnMachineFunction(
     BFChange = BF.OptimizeFunction(MF, TII, ST.getRegisterInfo());
   }
 
+  // In hyperblock mode, fold consecutive same-target guard branches into
+  // parallel `.or.andcm` compares before if-conversion so compound `||`/`&&`
+  // conditions expose clean dual-complement diamonds and triangles.
+  if (EnableHyperblock)
+    BFChange |= foldParallelOrAndCmDiamonds(MF);
+
   LLVM_DEBUG(dbgs() << "\nIfcvt: function (" << ++FnNum << ") \'"
                     << MF.getName() << "\'");
 
@@ -706,6 +720,9 @@ bool IfConverterImpl::runOnMachineFunction(
     BranchFolder BF(false, false, MBFIWrap, *MBPI, PSI);
     BF.OptimizeFunction(MF, TII, MF.getSubtarget().getRegisterInfo());
   }
+
+  if (EnableHyperblock)
+    MadeChange |= collapseMultiWayCascades(MF);
 
   MBFI = nullptr;
   MadeChange |= BFChange;
@@ -2626,9 +2643,10 @@ bool IfConverterImpl::IfConvertTriangle(BBInfo &BBI, IfcvtKind Kind) {
     SmallVector<MCRegister, 2> Avoid;
     if (PReg)
       Avoid.push_back(PReg);
-    if (!renameConflictingInternalPreds(CvtMBB, CvtBBI->InternalUncPreds,
-                                        Avoid, /*SiblingBB=*/nullptr, &NextMBB,
-                                        /*ExtraBB=*/nullptr, /*DryRun=*/false))
+    if (!renameConflictingInternalPreds(
+            CvtMBB, CvtBBI->InternalUncPreds, Avoid, /*SiblingBB=*/nullptr,
+            &NextMBB, HasEarlyExit ? CvtBBI->FalseBB : nullptr,
+            /*DryRun=*/false, HasEarlyExit ? &CvtBBI->BrCond : nullptr))
       return false;
   }
 
@@ -3832,6 +3850,1358 @@ void IfConverterImpl::MergeBlocks(BBInfo &ToBBI, BBInfo &FromBBI,
   ToBBI.HasFallThrough = FromBBI.HasFallThrough;
   ToBBI.IsAnalyzed = false;
   FromBBI.IsAnalyzed = false;
+}
+
+namespace {
+
+/// Extract target MBB and predicate register from a direct conditional branch
+/// terminator (using TargetInstrInfo::extractPredicate and MBB operand).
+static bool parseDirectBranchTerm(const MachineInstr &MI,
+                                  const TargetInstrInfo &TII,
+                                  MachineBasicBlock *&OutTarget,
+                                  MCRegister &OutPred) {
+  OutTarget = nullptr;
+  OutPred = MCRegister();
+  if (!MI.isBranch() || MI.isIndirectBranch() || MI.isInlineAsm() ||
+      MI.hasUnmodeledSideEffects() || TII.isPredicateBarrier(MI))
+    return false;
+  for (const MachineOperand &MO : MI.operands()) {
+    if (MO.isMBB()) {
+      if (OutTarget)
+        return false; // Multiple MBB operands (not a simple direct branch).
+      OutTarget = MO.getMBB();
+    }
+  }
+  if (!OutTarget)
+    return false;
+  bool IsInv = false;
+  Register Pred = TII.extractPredicate(MI, IsInv);
+  if (IsInv)
+    return false;
+  if (Pred.isValid()) {
+    if (!Pred.isPhysical() || !MI.isConditionalBranch())
+      return false;
+    OutPred = Pred.asMCReg();
+  } else {
+    // Reject counted/modulo-scheduled loop branches (e.g. br.cloop/br.ctop)
+    // which are unpredicated branches without barrier semantics.
+    if (!MI.isUnconditionalBranch())
+      return false;
+  }
+  return true;
+}
+
+/// Find the defining compare of \p PredReg inside \p MBB scanning backwards
+/// from \p EndIt, returning nullptr if clobbered by a non-compare or barrier.
+static MachineInstr *findLocalPredDefCmp(MachineBasicBlock &MBB,
+                                         MachineBasicBlock::iterator EndIt,
+                                         MCRegister PredReg,
+                                         const TargetInstrInfo &TII,
+                                         const TargetRegisterInfo &TRI) {
+  for (auto It = EndIt; It != MBB.begin();) {
+    --It;
+    if (It->isDebugInstr() || It->isMetaInstruction())
+      continue;
+    if (It->isCall() || It->isInlineAsm() || TII.isPredicateBarrier(*It))
+      return nullptr;
+    if (It->modifiesRegister(PredReg, &TRI)) {
+      if (!It->isCompare())
+        return nullptr;
+      return &*It;
+    }
+  }
+  return nullptr;
+}
+
+/// Find a live, unmodified complementary predicate for \p PredReg defined in
+/// \p MBB by an unpredicated dual-complement compare (or `.or.andcm` chain
+/// anchored by one). Returns invalid MCRegister if none exists.
+static MCRegister findLiveComplementPred(MachineBasicBlock &MBB,
+                                         MachineBasicBlock::iterator EndIt,
+                                         MCRegister PredReg,
+                                         const TargetInstrInfo &TII,
+                                         const TargetRegisterInfo &TRI,
+                                         MachineInstr **OutDefCmp = nullptr) {
+  using Kind = TargetInstrInfo::PredicateDefKind;
+  if (OutDefCmp)
+    *OutDefCmp = nullptr;
+  if (!PredReg.isValid() || TRI.isConstantPhysReg(PredReg))
+    return MCRegister();
+
+  MCRegister ChainComp;
+  SmallPtrSet<const MachineInstr *, 4> ChainParCmps;
+  for (auto It = EndIt; It != MBB.begin();) {
+    --It;
+    if (It->isDebugInstr() || It->isMetaInstruction())
+      continue;
+    if (It->isCall() || It->isInlineAsm() || TII.isPredicateBarrier(*It))
+      return MCRegister();
+    if (!It->modifiesRegister(PredReg, &TRI))
+      continue;
+
+    auto Info = TII.analyzeComparePredicate(*It);
+    if (Info.Kind == Kind::ParallelOrAndCm && !Info.QualPred.isValid() &&
+        Info.TruePred == PredReg && Info.FalsePred.isValid() &&
+        Info.FalsePred.isPhysical() &&
+        !TRI.isConstantPhysReg(Info.FalsePred.asMCReg())) {
+      MCRegister Comp = Info.FalsePred.asMCReg();
+      if (Comp != PredReg && (!ChainComp || ChainComp == Comp)) {
+        ChainComp = Comp;
+        ChainParCmps.insert(&*It);
+        continue;
+      }
+      return MCRegister();
+    }
+
+    if ((Info.Kind == Kind::Unconditional || Info.Kind == Kind::Normal) &&
+        !Info.QualPred.isValid() && Info.TruePred.isValid() &&
+        Info.FalsePred.isValid() && Info.TruePred.isPhysical() &&
+        Info.FalsePred.isPhysical()) {
+      MCRegister Comp;
+      if (Info.TruePred == PredReg)
+        Comp = Info.FalsePred.asMCReg();
+      else if (Info.FalsePred == PredReg)
+        Comp = Info.TruePred.asMCReg();
+      else
+        return MCRegister();
+
+      if (Comp == PredReg || TRI.isConstantPhysReg(Comp))
+        return MCRegister();
+      if (ChainComp && ChainComp != Comp)
+        return MCRegister();
+
+      // Verify Comp is neither dead on the defining compare nor modified/killed
+      // before EndIt (ignoring `.or.andcm` instructions in the same chain).
+      bool CompDead = false;
+      for (const MachineOperand &MO : It->defs()) {
+        if (MO.isReg() && MO.getReg() == Comp && MO.isDead()) {
+          CompDead = true;
+          break;
+        }
+      }
+      if (CompDead)
+        return MCRegister();
+
+      for (auto Fwd = std::next(It); Fwd != EndIt; ++Fwd) {
+        if (Fwd->isDebugInstr() || Fwd->isMetaInstruction())
+          continue;
+        if (ChainParCmps.contains(&*Fwd))
+          continue;
+        if (Fwd->isCall() || Fwd->isInlineAsm() ||
+            TII.isPredicateBarrier(*Fwd) || Fwd->modifiesRegister(Comp, &TRI) ||
+            Fwd->killsRegister(Comp, &TRI))
+          return MCRegister();
+      }
+      if (OutDefCmp)
+        *OutDefCmp = &*It;
+      return Comp;
+    }
+    return MCRegister();
+  }
+  return MCRegister();
+}
+
+static bool hasFrameFlagInMBB(const MachineBasicBlock &MBB) {
+  for (const MachineInstr &MI : MBB) {
+    if (MI.getFlag(MachineInstr::FrameSetup) ||
+        MI.getFlag(MachineInstr::FrameDestroy))
+      return true;
+  }
+  return false;
+}
+
+static bool isPureFaultFreeCascadeOp(const MachineInstr &MI,
+                                     const MachineFunction &MF,
+                                     const TargetInstrInfo &TII) {
+  if (MI.isDebugInstr() || MI.isMetaInstruction() || MI.isPosition())
+    return true;
+  if (MI.isTerminator() || MI.isBranch() || MI.isReturn() || MI.isCall() ||
+      MI.isInlineAsm() || MI.isBundle() || MI.isBarrier() || MI.isConvergent() ||
+      MI.hasUnmodeledSideEffects() || MI.mayStore() || MI.hasOrderedMemoryRef() ||
+      MI.mayRaiseFPException() || MI.getDesc().isTrap() ||
+      TII.isPredicateBarrier(MI) || TII.isPredicated(MI))
+    return false;
+  if (MI.mayLoad())
+    return TII.isSafeMemoryAddress(MI, MF);
+  return TII.isSafeToSpeculateALU(MI);
+}
+
+static bool overlapsLivePhysRegs(MCRegister Reg, const LivePhysRegs &Live,
+                                 const TargetRegisterInfo &TRI) {
+  if (Live.contains(Reg))
+    return true;
+  for (MCRegAliasIterator A(Reg, &TRI, false); A.isValid(); ++A) {
+    if (Live.contains(*A))
+      return true;
+  }
+  return false;
+}
+
+/// Merge successor edge probabilities from \p B1 into \p B0 when collapsing
+/// B0 -> B1 (removing B0 -> B1 and redirecting B1's outgoing edges to B0).
+static void mergeCascadeSuccessors(MachineBasicBlock &B0,
+                                   MachineBasicBlock &B1,
+                                   const MachineBranchProbabilityInfo &MBPI) {
+  B0.normalizeSuccProbs();
+  BranchProbability P01 = MBPI.getEdgeProbability(&B0, &B1);
+  SmallVector<std::pair<MachineBasicBlock *, BranchProbability>, 4> B1Edges;
+  for (MachineBasicBlock *Succ : B1.successors())
+    B1Edges.push_back({Succ, MBPI.getEdgeProbability(&B1, Succ)});
+
+  B0.removeSuccessor(&B1);
+  for (auto [Succ, P1S] : B1Edges) {
+    B1.removeSuccessor(Succ);
+    BranchProbability NewP = P01 * P1S;
+    if (B0.isSuccessor(Succ)) {
+      auto It = llvm::find(B0.successors(), Succ);
+      B0.setSuccProbability(It, MBPI.getEdgeProbability(&B0, Succ) + NewP);
+    } else {
+      B0.addSuccessor(Succ, NewP);
+    }
+  }
+  B0.normalizeSuccProbs();
+}
+
+} // end anonymous namespace
+
+bool IfConverterImpl::foldParallelOrAndCmDiamonds(MachineFunction &MF) {
+  if (!EnableHyperblock || !MRI->tracksLiveness())
+    return false;
+
+  bool Changed = false;
+  SmallVector<MachineBasicBlock *, 64> Worklist;
+  for (MachineBasicBlock &MBB : MF)
+    Worklist.push_back(&MBB);
+  SmallPtrSet<const MachineBasicBlock *, 16> Erased;
+
+  for (MachineBasicBlock *B0 : Worklist) {
+    if (Erased.contains(B0))
+      continue;
+
+    for (unsigned Iter = 0; Iter < 8; ++Iter) {
+      if (B0->empty() || B0->isEHPad() || B0->hasEHPadSuccessor() ||
+          B0->mayHaveInlineAsmBr())
+        break;
+
+      MachineBasicBlock *LHit = nullptr, *B0FBB = nullptr;
+      SmallVector<MachineOperand, 4> B0Cond;
+      if (TII->analyzeBranch(*B0, LHit, B0FBB, B0Cond, /*AllowModify=*/false))
+        break;
+      if (!LHit || B0Cond.empty())
+        break;
+      MCRegister P0 = extractCondPredReg(B0Cond);
+      if (!P0.isValid() || TRI->isConstantPhysReg(P0))
+        break;
+
+      MachineBasicBlock *B1 = B0FBB ? B0FBB : getNextBlock(*B0);
+      if (!B1 || B1 == B0 || B1 == LHit || LHit == B0 || !B0->isSuccessor(B1) ||
+          B1->pred_size() != 1 || *B1->pred_begin() != B0)
+        break;
+      if (B1->empty() || B1->isEHPad() || B1->hasAddressTaken() ||
+          B1->isInlineAsmBrIndirectTarget() || B1->hasEHPadSuccessor() ||
+          B1->mayHaveInlineAsmBr() || hasFrameFlagInMBB(*B1))
+        break;
+      if (B0->size() + B1->size() > MaxHyperblockMergedInsts)
+        break;
+
+      MachineBasicBlock *B1TBB = nullptr, *B1FBB = nullptr;
+      SmallVector<MachineOperand, 4> B1Cond;
+      if (TII->analyzeBranch(*B1, B1TBB, B1FBB, B1Cond, /*AllowModify=*/false))
+        break;
+      if (B1Cond.empty())
+        break;
+      MachineBasicBlock *B1Fall = B1FBB ? B1FBB : getNextBlock(*B1);
+      MachineBasicBlock *B2 = nullptr;
+      if (B1TBB == LHit) {
+        B2 = B1Fall;
+      } else if (B1Fall == LHit && B1->isSuccessor(LHit) &&
+                 !TII->reverseBranchCondition(B1Cond)) {
+        // B1 branches to B2 and falls through to LHit (common on the last arm
+        // of an `a || b || c` chain); reversing B1Cond yields the predicate for
+        // jumping to LHit.
+        B2 = B1TBB;
+      } else {
+        break;
+      }
+      MCRegister P1 = extractCondPredReg(B1Cond);
+      if (!P1.isValid() || TRI->isConstantPhysReg(P1))
+        break;
+
+      if (!B2 || B2 == B1 || B2 == LHit || !B1->isSuccessor(B2))
+        break;
+
+      // Require either a small diamond/triangle shape (LHit, B2) that
+      // IfConversion can eliminate, OR a 3rd chained branch to LHit in B2.
+      auto isSmallArm = [](const MachineBasicBlock *B) {
+        return B->size() <= 16 && B->succ_size() <= 1 && !B->isEHPad();
+      };
+      bool FormsDiamondOrTri =
+          (isSmallArm(LHit) && isSmallArm(B2) &&
+           ((LHit->succ_empty() && B2->succ_empty()) ||
+            (!LHit->succ_empty() && !B2->succ_empty() &&
+             *LHit->succ_begin() == *B2->succ_begin()))) ||
+          (isSmallArm(LHit) && !LHit->succ_empty() &&
+           *LHit->succ_begin() == B2) ||
+          (isSmallArm(B2) && !B2->succ_empty() && *B2->succ_begin() == LHit);
+
+      bool ChainedThird = false;
+      if (!FormsDiamondOrTri && B2->pred_size() == 1 && !B2->isEHPad() &&
+          !B2->hasAddressTaken()) {
+        MachineBasicBlock *B2TBB = nullptr, *B2FBB = nullptr;
+        SmallVector<MachineOperand, 4> B2Cond;
+        if (!TII->analyzeBranch(*B2, B2TBB, B2FBB, B2Cond,
+                                /*AllowModify=*/false) &&
+            !B2Cond.empty()) {
+          MachineBasicBlock *B2Fall = B2FBB ? B2FBB : getNextBlock(*B2);
+          if (B2TBB == LHit || (B2Fall == LHit && B2->isSuccessor(LHit)))
+            ChainedThird = true;
+        }
+      }
+      if (!FormsDiamondOrTri && !ChainedThird)
+        break;
+
+      // Locate defining compare of P1 in B1 (or hoisted into B0 by pre-RA
+      // region scheduling) and verify B1's body is pure and fault-free.
+      auto B0FirstTerm = B0->getFirstTerminator();
+      auto B1FirstTerm = B1->getFirstTerminator();
+      MachineInstr *CmpB =
+          findLocalPredDefCmp(*B1, B1FirstTerm, P1, *TII, *TRI);
+      bool CmpBInB0 = false;
+      MachineInstr *CmpA = nullptr;
+      if (!CmpB) {
+        // Check if MachineRegionScheduler hoisted CmpB into B0 while leaving
+        // B1 as a branch-only (or pure) block with no clobber of P1.
+        bool B1TouchesP1 = false;
+        for (auto It = B1->begin(); It != B1FirstTerm; ++It) {
+          if (!It->isDebugInstr() && !It->isMetaInstruction() &&
+              (It->readsRegister(P1, TRI) || It->modifiesRegister(P1, TRI) ||
+               It->isCall() || It->isInlineAsm() ||
+               TII->isPredicateBarrier(*It))) {
+            B1TouchesP1 = true;
+            break;
+          }
+        }
+        if (!B1TouchesP1 && P1 != P0) {
+          CmpA = findLocalPredDefCmp(*B0, B0FirstTerm, P0, *TII, *TRI);
+          CmpB = findLocalPredDefCmp(*B0, B0FirstTerm, P1, *TII, *TRI);
+          if (CmpA && CmpB && CmpA != CmpB)
+            CmpBInB0 = true;
+          else
+            CmpB = nullptr;
+        }
+      }
+      if (!CmpB)
+        break;
+
+      // When both CmpA and CmpB already live in B0, ensure the folded compare
+      // strictly follows the anchoring compare in B0 (swapping A<->B if CmpB
+      // precedes CmpA, since `A || B == B || A`!).
+      MCRegister KeepP = P0;
+      MCRegister FoldP = P1;
+      MachineInstr *FoldCmp = CmpB;
+      if (CmpBInB0) {
+        bool CmpBFollowsCmpA = false;
+        for (auto It = std::next(CmpA->getIterator()); It != B0FirstTerm; ++It) {
+          if (&*It == CmpB) {
+            CmpBFollowsCmpA = true;
+            break;
+          }
+        }
+        if (!CmpBFollowsCmpA) {
+          std::swap(KeepP, FoldP);
+          FoldCmp = CmpA;
+        }
+        // Verify neither KeepP nor FoldP is read/clobbered between the two
+        // compares or after FoldCmp before B0FirstTerm.
+        MachineInstr *AnchorCmp = (FoldCmp == CmpB) ? CmpA : CmpB;
+        bool CleanInB0 = true;
+        for (auto It = std::next(AnchorCmp->getIterator()); It != B0FirstTerm;
+             ++It) {
+          if (It->isDebugInstr() || It->isMetaInstruction() || &*It == FoldCmp)
+            continue;
+          if (It->isCall() || It->isInlineAsm() ||
+              TII->isPredicateBarrier(*It) || It->readsRegister(KeepP, TRI) ||
+              It->modifiesRegister(KeepP, TRI) ||
+              It->readsRegister(FoldP, TRI) ||
+              It->modifiesRegister(FoldP, TRI)) {
+            CleanInB0 = false;
+            break;
+          }
+        }
+        if (!CleanInB0)
+          break;
+      }
+
+      if (!TII->canFoldToParallelOrAndCm(*FoldCmp, FoldP))
+        break;
+
+      auto CmpBInfo = TII->analyzeComparePredicate(*FoldCmp);
+      auto getLiveSiblingPred = [&](const MachineInstr &MI,
+                                    MCRegister MainP) -> MCRegister {
+        for (const MachineOperand &MO : MI.defs()) {
+          if (!MO.isReg() || !MO.getReg().isPhysical() || MO.isDead())
+            continue;
+          MCRegister R = MO.getReg().asMCReg();
+          if (R == MainP || TRI->isConstantPhysReg(R))
+            continue;
+          if (MO.getReg() == CmpBInfo.TruePred ||
+              MO.getReg() == CmpBInfo.FalsePred)
+            return R;
+        }
+        return MCRegister();
+      };
+      MCRegister FoldPOther = getLiveSiblingPred(*FoldCmp, FoldP);
+
+      // Check liveness on LHit and B2.
+      LivePhysRegs LiveOnLHit(*TRI);
+      LiveOnLHit.addLiveIns(*LHit);
+      LivePhysRegs LiveOnB2(*TRI);
+      LiveOnB2.addLiveIns(*B2);
+
+      if (overlapsLivePhysRegs(KeepP, LiveOnLHit, *TRI) ||
+          overlapsLivePhysRegs(KeepP, LiveOnB2, *TRI))
+        break;
+      if (overlapsLivePhysRegs(FoldP, LiveOnLHit, *TRI) ||
+          overlapsLivePhysRegs(FoldP, LiveOnB2, *TRI))
+        break;
+      if (FoldPOther.isValid() &&
+          (overlapsLivePhysRegs(FoldPOther, LiveOnLHit, *TRI) ||
+           overlapsLivePhysRegs(FoldPOther, LiveOnB2, *TRI)))
+        break;
+
+      // Check if KeepP has a live complement predicate KeepPFalse in B0.
+      MCRegister KeepPFalse = findLiveComplementPred(
+          *B0, CmpBInB0 ? FoldCmp->getIterator() : B0FirstTerm, KeepP, *TII,
+          *TRI);
+      if (KeepPFalse.isValid()) {
+        if (overlapsLivePhysRegs(KeepPFalse, LiveOnLHit, *TRI) ||
+            overlapsLivePhysRegs(KeepPFalse, LiveOnB2, *TRI) ||
+            KeepPFalse == KeepP || KeepPFalse == FoldP)
+          KeepPFalse = MCRegister();
+        else if (CmpBInB0) {
+          for (auto It = std::next(FoldCmp->getIterator()); It != B0FirstTerm;
+               ++It) {
+            if (!It->isDebugInstr() && !It->isMetaInstruction() &&
+                (It->readsRegister(KeepPFalse, TRI) ||
+                 It->modifiesRegister(KeepPFalse, TRI))) {
+              KeepPFalse = MCRegister();
+              break;
+            }
+          }
+        }
+      }
+      if (CmpBInB0 && FoldPOther.isValid()) {
+        bool OtherUsedInB0 = false;
+        for (auto It = std::next(FoldCmp->getIterator()); It != B0FirstTerm;
+             ++It) {
+          if (!It->isDebugInstr() && !It->isMetaInstruction() &&
+              (It->readsRegister(FoldPOther, TRI) ||
+               It->modifiesRegister(FoldPOther, TRI))) {
+            OtherUsedInB0 = true;
+            break;
+          }
+        }
+        if (OtherUsedInB0)
+          break;
+      }
+
+      unsigned BodyOps = 0;
+      bool Safe = true;
+      for (auto It = B1->begin(); It != B1FirstTerm; ++It) {
+        const MachineInstr &MI = *It;
+        if (MI.isDebugInstr() || MI.isMetaInstruction() || MI.isPosition())
+          continue;
+        if (++BodyOps > 6 || !isPureFaultFreeCascadeOp(MI, MF, *TII)) {
+          Safe = false;
+          break;
+        }
+        if (&MI == FoldCmp) {
+          if (MI.readsRegister(KeepP, TRI) ||
+              (KeepPFalse.isValid() && MI.readsRegister(KeepPFalse, TRI))) {
+            Safe = false;
+            break;
+          }
+          continue;
+        }
+        if (MI.readsRegister(KeepP, TRI) || MI.modifiesRegister(KeepP, TRI) ||
+            (KeepPFalse.isValid() && (MI.readsRegister(KeepPFalse, TRI) ||
+                                      MI.modifiesRegister(KeepPFalse, TRI))) ||
+            MI.readsRegister(FoldP, TRI) || MI.modifiesRegister(FoldP, TRI) ||
+            (FoldPOther.isValid() && (MI.readsRegister(FoldPOther, TRI) ||
+                                      MI.modifiesRegister(FoldPOther, TRI)))) {
+          Safe = false;
+          break;
+        }
+        for (const MachineOperand &MO : MI.defs()) {
+          if (!MO.isReg() || !MO.getReg().isPhysical())
+            continue;
+          MCRegister Reg = MO.getReg().asMCReg();
+          if (TRI->isConstantPhysReg(Reg))
+            continue;
+          if (MRI->isReserved(Reg) ||
+              overlapsLivePhysRegs(Reg, LiveOnLHit, *TRI)) {
+            Safe = false;
+            break;
+          }
+        }
+        if (!Safe)
+          break;
+      }
+      if (!Safe)
+        break;
+      if (CmpBInB0 &&
+          (FoldCmp->readsRegister(KeepP, TRI) ||
+           (KeepPFalse.isValid() && FoldCmp->readsRegister(KeepPFalse, TRI))))
+        break;
+
+      // Perform the `.or.andcm` fold!
+      if (!TII->foldToParallelOrAndCm(*FoldCmp, FoldP, KeepP, KeepPFalse,
+                                      MCRegister()))
+        break;
+
+      TII->removeBranch(*B0);
+      TII->removeBranch(*B1);
+
+      // Splice B1's non-terminator ops to the end of B0, then re-emit
+      // `(KeepP) br LHit` (plus `br B2` if needed).
+      B0->splice(B0->end(), B1, B1->begin(), B1->end());
+      mergeCascadeSuccessors(*B0, *B1, *MBPI);
+      Erased.insert(B1);
+      B1->eraseFromParent();
+
+      MachineBasicBlock *NewFBB = (getNextBlock(*B0) == B2) ? nullptr : B2;
+      SmallVector<MachineOperand, 2> NewCond;
+      NewCond.push_back(MachineOperand::CreateReg(KeepP, /*isDef=*/false));
+      if (KeepPFalse.isValid())
+        NewCond.push_back(
+            MachineOperand::CreateReg(KeepPFalse, /*isDef=*/false));
+      TII->insertBranch(*B0, LHit, NewFBB, NewCond, DebugLoc());
+      recomputeLivenessFlags(*B0);
+
+      ++NumParOrAndCmFolds;
+      Changed = true;
+    }
+  }
+
+  return Changed;
+}
+
+bool IfConverterImpl::collapseMultiWayCascades(MachineFunction &MF) {
+  if (!EnableHyperblock || !MRI->tracksLiveness())
+    return false;
+
+  ArrayRef<MCPhysReg> RawPool = TII->getScratchPredicatePool();
+  SmallVector<MCRegister, 16> ScratchPool;
+  for (MCPhysReg R : RawPool) {
+    MCRegister Reg(R);
+    if (!MRI->isReserved(Reg) && !llvm::is_contained(ScratchPool, Reg))
+      ScratchPool.push_back(Reg);
+  }
+
+  const Function &F = MF.getFunction();
+  const bool OptForSize = F.hasMinSize() || F.hasOptSize();
+
+  bool Changed = false;
+  SmallVector<MachineBasicBlock *, 64> Worklist;
+  for (MachineBasicBlock &MBB : MF)
+    Worklist.push_back(&MBB);
+  SmallPtrSet<const MachineBasicBlock *, 16> Erased;
+
+  for (MachineBasicBlock *B0 : Worklist) {
+    if (Erased.contains(B0))
+      continue;
+
+    // Iteratively absorb single-predecessor fallthrough/uncond cascade stages
+    // into B0 (up to 3 total branches -> `.mmi + .bbb` / `.mmi + .mbb`).
+    for (unsigned Iter = 0; Iter < 8; ++Iter) {
+      if (B0->empty() || B0->isEHPad() || B0->hasEHPadSuccessor() ||
+          B0->mayHaveInlineAsmBr())
+        break;
+
+      auto B0FirstTerm = B0->getFirstTerminator();
+      SmallVector<MachineInstr *, 4> B0Terms;
+      for (auto It = B0FirstTerm; It != B0->end(); ++It) {
+        if (!It->isDebugInstr() && !It->isMetaInstruction())
+          B0Terms.push_back(&*It);
+      }
+      if (B0Terms.empty())
+        break;
+
+      // Classify B0's terminators: `1..3` conditional/predicated exits,
+      // optionally followed by a single unconditional direct branch to B1.
+      MachineInstr *B0TrailingUncondBr = nullptr;
+      MachineBasicBlock *B1 = nullptr;
+      SmallVector<MachineInstr *, 4> B0CondTerms;
+      SmallVector<MachineBasicBlock *, 4> B0ExitTargets;
+      SmallVector<MCRegister, 4> B0CondPreds;
+      bool B0HasPredRet = false;
+      bool B0Valid = true;
+
+      for (unsigned I = 0, E = B0Terms.size(); I < E; ++I) {
+        MachineInstr *T = B0Terms[I];
+        MachineBasicBlock *Target = nullptr;
+        MCRegister Pred;
+        if (parseDirectBranchTerm(*T, *TII, Target, Pred)) {
+          if (!Pred.isValid()) {
+            // Unconditional direct branch: valid only as the last terminator.
+            if (I + 1 != E) {
+              B0Valid = false;
+              break;
+            }
+            B0TrailingUncondBr = T;
+            B1 = Target;
+          } else {
+            B0CondTerms.push_back(T);
+            B0ExitTargets.push_back(Target);
+            B0CondPreds.push_back(Pred);
+          }
+          continue;
+        }
+        if (T->isReturn() && TII->isPredicated(*T)) {
+          bool IsInv = false;
+          Register PredR = TII->extractPredicate(*T, IsInv);
+          if (IsInv || !PredR.isValid() || !PredR.isPhysical()) {
+            B0Valid = false;
+            break;
+          }
+          B0CondTerms.push_back(T);
+          B0CondPreds.push_back(PredR.asMCReg());
+          B0HasPredRet = true;
+          continue;
+        }
+        B0Valid = false;
+        break;
+      }
+
+      if (!B0Valid || B0CondTerms.empty() || B0CondTerms.size() > 3)
+        break;
+      if (!B0TrailingUncondBr)
+        B1 = getNextBlock(*B0);
+      if (!B1 || B1 == B0 || !B0->isSuccessor(B1) ||
+          llvm::is_contained(B0ExitTargets, B1))
+        break;
+      if (B1->empty() || B1->pred_size() != 1 || *B1->pred_begin() != B0 ||
+          B1->isEHPad() || B1->hasAddressTaken() ||
+          B1->isInlineAsmBrIndirectTarget() || B1->hasEHPadSuccessor() ||
+          B1->mayHaveInlineAsmBr() || hasFrameFlagInMBB(*B1))
+        break;
+      if (B0->size() + B1->size() > 28)
+        break;
+
+      // Inspect B1's terminators.
+      auto B1FirstTerm = B1->getFirstTerminator();
+      SmallVector<MachineInstr *, 4> B1Terms;
+      bool B1HasReturn = false;
+      bool B1EndsUncond = false;
+      bool B1ValidTerms = true;
+      for (auto It = B1FirstTerm; It != B1->end(); ++It) {
+        if (It->isDebugInstr() || It->isMetaInstruction())
+          continue;
+        if (It->isCall() || It->isInlineAsm() || It->isEHScopeReturn() ||
+            It->getDesc().isTrap()) {
+          B1ValidTerms = false;
+          break;
+        }
+        MachineBasicBlock *Target = nullptr;
+        MCRegister Pred;
+        if (parseDirectBranchTerm(*It, *TII, Target, Pred)) {
+          if (!Pred.isValid()) {
+            if (std::next(It) != B1->end()) {
+              B1ValidTerms = false;
+              break;
+            }
+            B1EndsUncond = true;
+          }
+          B1Terms.push_back(&*It);
+          continue;
+        }
+        if (It->isReturn()) {
+          if (!TII->isPredicated(*It)) {
+            if (std::next(It) != B1->end()) {
+              B1ValidTerms = false;
+              break;
+            }
+            B1EndsUncond = true;
+          }
+          B1HasReturn = true;
+          B1Terms.push_back(&*It);
+          continue;
+        }
+        B1ValidTerms = false;
+        break;
+      }
+      if (!B1ValidTerms || B1Terms.empty())
+        break;
+      if (B1HasReturn && hasFrameFlagInMBB(*B0))
+        break;
+
+      // Determine B1's fallthrough target (if any) and whether splicing B1
+      // into B0 would require an explicit unconditional branch to preserve it.
+      MachineBasicBlock *B1FallThrough = nullptr;
+      if (!B1EndsUncond) {
+        MachineBasicBlock *NextAfterB1 = getNextBlock(*B1);
+        if (NextAfterB1 && B1->isSuccessor(NextAfterB1))
+          B1FallThrough = NextAfterB1;
+      }
+      const bool NeedsRepairBr =
+          (B1FallThrough != nullptr) && (B0TrailingUncondBr != nullptr) &&
+          (getNextBlock(*B0) != B1FallThrough);
+
+      // Compute registers live on ANY early exit of B0: first live-ins of all
+      // B0 exit targets + CSRs if returning (`LiveOnB0ExitTargets`), then plus
+      // operands read by B0's conditional terminators (`LiveOnB0Exits`).
+      auto populateExitTargets = [&](LivePhysRegs &L) {
+        for (MachineBasicBlock *ExitBB : B0ExitTargets)
+          L.addLiveIns(*ExitBB);
+        if (B0HasPredRet) {
+          if (const MCPhysReg *CSRs = TRI->getCalleeSavedRegs(&MF)) {
+            for (const MCPhysReg *R = CSRs; *R; ++R)
+              L.addReg(*R);
+          }
+        }
+      };
+      LivePhysRegs LiveOnB0ExitTargets(*TRI);
+      populateExitTargets(LiveOnB0ExitTargets);
+      LivePhysRegs LiveOnB0Exits(*TRI);
+      populateExitTargets(LiveOnB0Exits);
+      for (MachineInstr *T : B0CondTerms) {
+        for (const MachineOperand &MO : T->uses()) {
+          if (MO.isReg() && !MO.isUndef() && MO.getReg().isPhysical())
+            LiveOnB0Exits.addReg(MO.getReg().asMCReg());
+        }
+      }
+
+      LivePhysRegs LiveOutOfB1(*TRI);
+      LiveOutOfB1.addLiveOuts(*B1);
+      LivePhysRegs LiveInOfB1(*TRI);
+      LiveInOfB1.addLiveIns(*B1);
+
+      // Helper to finish merging B1 into B0 after B1Body / B1Terms have been
+      // prepared in-place.
+      auto commitMerge = [&]() {
+        if (B0TrailingUncondBr)
+          B0TrailingUncondBr->eraseFromParent();
+        auto InsertBodyPt = B0->getFirstTerminator();
+        auto CurB1FirstTerm = B1->getFirstTerminator();
+        B0->splice(InsertBodyPt, B1, B1->begin(), CurB1FirstTerm);
+        B0->splice(B0->end(), B1, CurB1FirstTerm, B1->end());
+        mergeCascadeSuccessors(*B0, *B1, *MBPI);
+        Erased.insert(B1);
+        B1->eraseFromParent();
+        if (B1FallThrough && getNextBlock(*B0) != B1FallThrough)
+          TII->insertBranch(*B0, B1FallThrough, nullptr, {}, DebugLoc());
+        recomputeLivenessFlags(*B0);
+      };
+
+      // =====================================================================
+      // Priority 1: Parallel `.or.andcm` fold when B0's last exit and B1's
+      // first branch target the SAME MBB `LHit` (0 extra B-slots!).
+      // =====================================================================
+      bool Merged = false;
+      {
+        MachineBasicBlock *B0LastTarget = nullptr;
+        MCRegister B0LastPred;
+        MachineBasicBlock *B1FirstTarget = nullptr;
+        MCRegister B1FirstPred;
+        if (parseDirectBranchTerm(*B0CondTerms.back(), *TII, B0LastTarget,
+                                  B0LastPred) &&
+            B0LastPred.isValid() &&
+            parseDirectBranchTerm(*B1Terms.front(), *TII, B1FirstTarget,
+                                  B1FirstPred) &&
+            B1FirstPred.isValid() && B0LastTarget == B1FirstTarget &&
+            B0CondTerms.size() + (B1Terms.size() - 1) +
+                    (NeedsRepairBr ? 1U : 0U) <=
+                3) {
+          MachineInstr *CmpB =
+              findLocalPredDefCmp(*B1, B1FirstTerm, B1FirstPred, *TII, *TRI);
+          if (CmpB && TII->canFoldToParallelOrAndCm(*CmpB, B1FirstPred)) {
+            // Check profitability: fold via `.or.andcm` when it frees a B-slot
+            // under 3+ branch pressure, when B1 computes ALU ops feeding CmpB
+            // (already cycle c+1), or when B0's last pred is already a parallel
+            // compare (co-issues in same cycle!). Keep simple 2-way independent
+            // compares as 1-cycle `.mmi + .mbb`.
+            unsigned B1BodyCount = 0;
+            for (auto It = B1->begin(); It != B1FirstTerm; ++It)
+              if (!It->isDebugInstr() && !It->isMetaInstruction() &&
+                  !It->isPosition())
+                ++B1BodyCount;
+            MachineInstr *B0LastCmp = findLocalPredDefCmp(
+                *B0, B0FirstTerm, B0LastPred, *TII, *TRI);
+            bool B0AlreadyPar =
+                B0LastCmp && TII->isParallelPredicateDef(*B0LastCmp);
+            bool HasFurtherCascade =
+                B1FallThrough && B1FallThrough->pred_size() == 1 &&
+                !B1FallThrough->isEHPad() && !B1FallThrough->hasAddressTaken() &&
+                B1FallThrough->getFirstTerminator() != B1FallThrough->end();
+            bool ProfitableParFold = B0CondTerms.size() >= 2 ||
+                                     B1Terms.size() >= 2 || HasFurtherCascade ||
+                                     B1BodyCount >= 2 || B0AlreadyPar;
+
+            if (ProfitableParFold && B1BodyCount <= 6) {
+              // Ensure B0LastPred is not used by any earlier B0 terminator and
+              // not live-out on LHit or B1's other successors.
+              bool B0PredUsedEarlier = false;
+              for (unsigned K = 0; K + 1 < B0CondTerms.size(); ++K) {
+                if (B0CondTerms[K]->readsRegister(B0LastPred, TRI)) {
+                  B0PredUsedEarlier = true;
+                  break;
+                }
+              }
+              auto CmpBInfo = TII->analyzeComparePredicate(*CmpB);
+              MCRegister P1Other;
+              for (const MachineOperand &MO : CmpB->defs()) {
+                if (!MO.isReg() || !MO.getReg().isPhysical() || MO.isDead())
+                  continue;
+                MCRegister R = MO.getReg().asMCReg();
+                if (R != B1FirstPred && !TRI->isConstantPhysReg(R) &&
+                    (MO.getReg() == CmpBInfo.TruePred ||
+                     MO.getReg() == CmpBInfo.FalsePred)) {
+                  P1Other = R;
+                  break;
+                }
+              }
+
+              MCRegister B0LastComp = findLiveComplementPred(
+                  *B0, B0FirstTerm, B0LastPred, *TII, *TRI);
+              if (B0LastComp.isValid() &&
+                  (overlapsLivePhysRegs(B0LastComp, LiveOnB0Exits, *TRI) ||
+                   overlapsLivePhysRegs(B0LastComp, LiveOutOfB1, *TRI)))
+                B0LastComp = MCRegister();
+
+              bool ParSafe =
+                  !B0PredUsedEarlier &&
+                  !overlapsLivePhysRegs(B0LastPred, LiveOnB0ExitTargets,
+                                        *TRI) &&
+                  !overlapsLivePhysRegs(B0LastPred, LiveOutOfB1, *TRI) &&
+                  !overlapsLivePhysRegs(B1FirstPred, LiveOutOfB1, *TRI) &&
+                  (!P1Other.isValid() ||
+                   !overlapsLivePhysRegs(P1Other, LiveOutOfB1, *TRI));
+              // Also verify B1's remaining terminators do not read B1FirstPred,
+              // P1Other, B0LastPred, or B0LastComp.
+              for (unsigned K = 1; ParSafe && K < B1Terms.size(); ++K) {
+                if (B1Terms[K]->readsRegister(B1FirstPred, TRI) ||
+                    B1Terms[K]->readsRegister(B0LastPred, TRI) ||
+                    (P1Other.isValid() &&
+                     B1Terms[K]->readsRegister(P1Other, TRI)) ||
+                    (B0LastComp.isValid() &&
+                     B1Terms[K]->readsRegister(B0LastComp, TRI)))
+                  ParSafe = false;
+              }
+              for (auto It = B1->begin(); ParSafe && It != B1FirstTerm; ++It) {
+                const MachineInstr &MI = *It;
+                if (MI.isDebugInstr() || MI.isMetaInstruction() ||
+                    MI.isPosition())
+                  continue;
+                if (!isPureFaultFreeCascadeOp(MI, MF, *TII)) {
+                  ParSafe = false;
+                  break;
+                }
+                if (&MI == CmpB) {
+                  if (MI.readsRegister(B0LastPred, TRI) ||
+                      (B0LastComp.isValid() &&
+                       MI.readsRegister(B0LastComp, TRI)))
+                    ParSafe = false;
+                  continue;
+                }
+                if (MI.readsRegister(B0LastPred, TRI) ||
+                    MI.modifiesRegister(B0LastPred, TRI) ||
+                    (B0LastComp.isValid() &&
+                     (MI.readsRegister(B0LastComp, TRI) ||
+                      MI.modifiesRegister(B0LastComp, TRI))) ||
+                    MI.readsRegister(B1FirstPred, TRI) ||
+                    MI.modifiesRegister(B1FirstPred, TRI) ||
+                    (P1Other.isValid() &&
+                     (MI.readsRegister(P1Other, TRI) ||
+                      MI.modifiesRegister(P1Other, TRI)))) {
+                  ParSafe = false;
+                  break;
+                }
+                for (const MachineOperand &MO : MI.defs()) {
+                  if (!MO.isReg() || !MO.getReg().isPhysical())
+                    continue;
+                  MCRegister Reg = MO.getReg().asMCReg();
+                  if (TRI->isConstantPhysReg(Reg))
+                    continue;
+                  if (MRI->isReserved(Reg) ||
+                      overlapsLivePhysRegs(Reg, LiveOnB0Exits, *TRI)) {
+                    ParSafe = false;
+                    break;
+                  }
+                }
+              }
+
+              if (ParSafe &&
+                  TII->foldToParallelOrAndCm(*CmpB, B1FirstPred, B0LastPred,
+                                             B0LastComp, MCRegister())) {
+                B1Terms.front()->eraseFromParent();
+                commitMerge();
+                ++NumParOrAndCmFolds;
+                Changed = true;
+                Merged = true;
+              }
+            }
+          }
+        }
+      }
+      if (Merged)
+        continue;
+
+      // Helper: fold adjacent same-target conditional branches inside B0 into
+      // parallel `.or.andcm` compares when B0 has >= MinTerms terminators,
+      // freeing a B-slot for further cascade collapsing into `.bbb`!
+      auto tryFoldAdjacentInB0 = [&](unsigned MinTerms) -> bool {
+        auto FirstTerm = B0->getFirstTerminator();
+        SmallVector<MachineInstr *, 4> Terms;
+        for (auto It = FirstTerm; It != B0->end(); ++It)
+          if (!It->isDebugInstr() && !It->isMetaInstruction())
+            Terms.push_back(&*It);
+        if (Terms.size() < MinTerms)
+          return false;
+
+        LivePhysRegs LiveOut(*TRI);
+        LiveOut.addLiveOuts(*B0);
+
+        for (unsigned I = 0; I + 1 < Terms.size(); ++I) {
+          MachineBasicBlock *TA = nullptr, *TB = nullptr;
+          MCRegister PA, PB;
+          if (!parseDirectBranchTerm(*Terms[I], *TII, TA, PA) ||
+              !PA.isValid() ||
+              !parseDirectBranchTerm(*Terms[I + 1], *TII, TB, PB) ||
+              !PB.isValid() || TA != TB || PA == PB)
+            continue;
+          if (overlapsLivePhysRegs(PA, LiveOut, *TRI) ||
+              overlapsLivePhysRegs(PB, LiveOut, *TRI))
+            continue;
+
+          bool UsedElsewhere = false;
+          for (unsigned K = 0; K < Terms.size(); ++K) {
+            if (K == I || K == I + 1)
+              continue;
+            if (Terms[K]->readsRegister(PA, TRI) ||
+                Terms[K]->readsRegister(PB, TRI)) {
+              UsedElsewhere = true;
+              break;
+            }
+          }
+          if (UsedElsewhere)
+            continue;
+
+          MachineInstr *CmpA =
+              findLocalPredDefCmp(*B0, FirstTerm, PA, *TII, *TRI);
+          MachineInstr *CmpB =
+              findLocalPredDefCmp(*B0, FirstTerm, PB, *TII, *TRI);
+          if (!CmpA || !CmpB || CmpA == CmpB)
+            continue;
+
+          bool BFollowsA = false;
+          for (auto It = std::next(CmpA->getIterator()); It != FirstTerm;
+               ++It) {
+            if (&*It == CmpB) {
+              BFollowsA = true;
+              break;
+            }
+          }
+          MCRegister KeepP = BFollowsA ? PA : PB;
+          MCRegister FoldP = BFollowsA ? PB : PA;
+          MachineInstr *AnchorCmp = BFollowsA ? CmpA : CmpB;
+          MachineInstr *FoldCmp = BFollowsA ? CmpB : CmpA;
+          if (!TII->canFoldToParallelOrAndCm(*FoldCmp, FoldP))
+            continue;
+
+          auto FoldInfo = TII->analyzeComparePredicate(*FoldCmp);
+          MCRegister FoldOther;
+          for (const MachineOperand &MO : FoldCmp->defs()) {
+            if (!MO.isReg() || !MO.getReg().isPhysical() || MO.isDead())
+              continue;
+            MCRegister R = MO.getReg().asMCReg();
+            if (R != FoldP && !TRI->isConstantPhysReg(R) &&
+                (MO.getReg() == FoldInfo.TruePred ||
+                 MO.getReg() == FoldInfo.FalsePred)) {
+              FoldOther = R;
+              break;
+            }
+          }
+          if (FoldOther.isValid()) {
+            if (overlapsLivePhysRegs(FoldOther, LiveOut, *TRI))
+              continue;
+            bool FoldOtherReadByTerm = false;
+            for (MachineInstr *T : Terms) {
+              if (T->readsRegister(FoldOther, TRI)) {
+                FoldOtherReadByTerm = true;
+                break;
+              }
+            }
+            if (FoldOtherReadByTerm)
+              continue;
+          }
+
+          bool Clean = !FoldCmp->readsRegister(KeepP, TRI);
+          for (auto It = std::next(AnchorCmp->getIterator());
+               Clean && It != FirstTerm; ++It) {
+            if (It->isDebugInstr() || It->isMetaInstruction() ||
+                &*It == FoldCmp)
+              continue;
+            if (It->isCall() || It->isInlineAsm() ||
+                TII->isPredicateBarrier(*It) || It->readsRegister(KeepP, TRI) ||
+                It->modifiesRegister(KeepP, TRI) ||
+                It->readsRegister(FoldP, TRI) ||
+                It->modifiesRegister(FoldP, TRI) ||
+                (FoldOther.isValid() &&
+                 (It->readsRegister(FoldOther, TRI) ||
+                  It->modifiesRegister(FoldOther, TRI))))
+              Clean = false;
+          }
+          if (!Clean)
+            continue;
+
+          if (!TII->foldToParallelOrAndCm(*FoldCmp, FoldP, KeepP, MCRegister(),
+                                          MCRegister()))
+            continue;
+
+          for (MachineOperand &MO : Terms[I]->uses()) {
+            if (MO.isReg() && MO.getReg() == PA) {
+              MO.setReg(KeepP);
+              break;
+            }
+          }
+          Terms[I + 1]->eraseFromParent();
+          recomputeLivenessFlags(*B0);
+          ++NumParOrAndCmFolds;
+          Changed = true;
+          return true;
+        }
+        return false;
+      };
+
+      // Remaining cases require total terminators <= 3 (`.bbb` capacity).
+      const unsigned TotalBranchesAfter =
+          B0CondTerms.size() + B1Terms.size() + (NeedsRepairBr ? 1U : 0U);
+      if (TotalBranchesAfter > 3) {
+        if (B0CondTerms.size() >= 2 && tryFoldAdjacentInB0(/*MinTerms=*/2))
+          continue;
+        break;
+      }
+
+      // Helper to check if a conflicting local scratch predicate in B1 can be
+      // alpha-renamed to a fresh unused scratch predicate in ScratchPool.
+      auto tryPlanPredAlphaRename =
+          [&](SmallVectorImpl<std::pair<MCRegister, MCRegister>> &Renames,
+              const LivePhysRegs &AvoidLive, ArrayRef<MCRegister> ExtraAvoid,
+              bool OnlyCheckUncCmpDefs = false) -> bool {
+        Renames.clear();
+        // Collect all registers read/written anywhere in B1 to avoid collisions.
+        SmallSet<MCRegister, 16> UsedInB1;
+        for (const MachineInstr &MI : *B1) {
+          if (MI.isDebugInstr())
+            continue;
+          for (const MachineOperand &MO : MI.operands()) {
+            if (MO.isReg() && MO.getReg().isPhysical())
+              UsedInB1.insert(MO.getReg().asMCReg());
+          }
+        }
+
+        auto isAvoided = [&](MCRegister Reg) {
+          return overlapsLivePhysRegs(Reg, AvoidLive, *TRI) ||
+                 llvm::is_contained(ExtraAvoid, Reg);
+        };
+
+        // Find all conflicting predicate defs in B1Body and verify each is a
+        // strictly local scratch predicate (not upward-exposed, not live-out,
+        // defined by a full-overwrite compare).
+        SmallVector<MCRegister, 4> ConflictPreds;
+        SmallSet<MCRegister, 8> DefinedSoFar;
+        for (auto It = B1->begin(); It != B1FirstTerm; ++It) {
+          const MachineInstr &MI = *It;
+          if (MI.isDebugInstr() || MI.isMetaInstruction())
+            continue;
+          auto CmpInfo = TII->analyzeComparePredicate(MI);
+          bool IsFullCmpDef =
+              CmpInfo.Kind == TargetInstrInfo::PredicateDefKind::Unconditional ||
+              (CmpInfo.Kind == TargetInstrInfo::PredicateDefKind::Normal &&
+               !CmpInfo.QualPred.isValid());
+          const bool IsUncCmp =
+              MI.isCompare() && TII->isUncondPredicateDef(MI);
+          for (const MachineOperand &MO : MI.defs()) {
+            if (!MO.isReg() || !MO.getReg().isPhysical())
+              continue;
+            MCRegister Reg = MO.getReg().asMCReg();
+            if (TRI->isConstantPhysReg(Reg))
+              continue;
+            bool MustRename = OnlyCheckUncCmpDefs
+                                  ? (llvm::is_contained(ExtraAvoid, Reg) ||
+                                     (IsUncCmp && isAvoided(Reg)))
+                                  : isAvoided(Reg);
+            if (!MustRename) {
+              DefinedSoFar.insert(Reg);
+              continue;
+            }
+            if (!IsFullCmpDef || !llvm::is_contained(ScratchPool, Reg) ||
+                overlapsLivePhysRegs(Reg, LiveInOfB1, *TRI) ||
+                overlapsLivePhysRegs(Reg, LiveOutOfB1, *TRI) ||
+                DefinedSoFar.contains(Reg))
+              return false;
+            if (!llvm::is_contained(ConflictPreds, Reg))
+              ConflictPreds.push_back(Reg);
+            DefinedSoFar.insert(Reg);
+          }
+        }
+
+        // Verify no upward-exposed read (or debug-value read) of any
+        // ConflictPred in B1.
+        SmallSet<MCRegister, 4> SeenDef;
+        for (const MachineInstr &MI : *B1) {
+          if (MI.isDebugInstr()) {
+            for (const MachineOperand &MO : MI.operands()) {
+              if (MO.isReg() && MO.getReg().isPhysical() &&
+                  llvm::is_contained(ConflictPreds, MO.getReg().asMCReg()))
+                return false;
+            }
+            continue;
+          }
+          if (MI.isMetaInstruction())
+            continue;
+          for (const MachineOperand &MO : MI.uses()) {
+            if (MO.isReg() && MO.getReg().isPhysical() && !MO.isUndef()) {
+              MCRegister R = MO.getReg().asMCReg();
+              if (llvm::is_contained(ConflictPreds, R) && !SeenDef.contains(R))
+                return false;
+            }
+          }
+          for (const MachineOperand &MO : MI.defs()) {
+            if (MO.isReg() && MO.getReg().isPhysical())
+              SeenDef.insert(MO.getReg().asMCReg());
+          }
+        }
+
+        SmallSet<MCRegister, 8> Claimed;
+        for (MCRegister OldP : ConflictPreds) {
+          MCRegister FreshP;
+          for (MCRegister Cand : ScratchPool) {
+            if (Claimed.contains(Cand) || UsedInB1.contains(Cand) ||
+                isAvoided(Cand) || overlapsLivePhysRegs(Cand, LiveInOfB1, *TRI) ||
+                overlapsLivePhysRegs(Cand, LiveOutOfB1, *TRI))
+              continue;
+            FreshP = Cand;
+            break;
+          }
+          if (!FreshP.isValid())
+            return false;
+          Claimed.insert(FreshP);
+          Renames.push_back({OldP, FreshP});
+        }
+        return true;
+      };
+
+      auto applyPredRenames =
+          [&](ArrayRef<std::pair<MCRegister, MCRegister>> Renames) {
+            if (Renames.empty())
+              return;
+            for (MachineInstr &MI : *B1) {
+              if (MI.isDebugInstr())
+                continue;
+              for (MachineOperand &MO : MI.operands()) {
+                if (!MO.isReg() || !MO.getReg().isPhysical())
+                  continue;
+                MCRegister R = MO.getReg().asMCReg();
+                for (auto [OldP, NewP] : Renames) {
+                  if (R == OldP) {
+                    MO.setReg(NewP);
+                    break;
+                  }
+                }
+              }
+            }
+          };
+
+      // =====================================================================
+      // Priority 2 — Case A: Unpredicated Cascade (Zero Extra Predication!)
+      // =====================================================================
+      {
+        unsigned BodyOps = 0;
+        bool CaseASafe = true;
+        bool NeedsPredRename = false;
+        for (auto It = B1->begin(); It != B1FirstTerm; ++It) {
+          const MachineInstr &MI = *It;
+          if (MI.isDebugInstr() || MI.isMetaInstruction() || MI.isPosition())
+            continue;
+          if (++BodyOps > 6 || !isPureFaultFreeCascadeOp(MI, MF, *TII)) {
+            CaseASafe = false;
+            break;
+          }
+          for (const MachineOperand &MO : MI.defs()) {
+            if (!MO.isReg() || !MO.getReg().isPhysical())
+              continue;
+            MCRegister Reg = MO.getReg().asMCReg();
+            if (TRI->isConstantPhysReg(Reg))
+              continue;
+            if (MRI->isReserved(Reg)) {
+              CaseASafe = false;
+              break;
+            }
+            if (overlapsLivePhysRegs(Reg, LiveOnB0Exits, *TRI)) {
+              if (llvm::is_contained(ScratchPool, Reg))
+                NeedsPredRename = true;
+              else {
+                CaseASafe = false;
+                break;
+              }
+            }
+          }
+          if (!CaseASafe)
+            break;
+        }
+
+        SmallVector<std::pair<MCRegister, MCRegister>, 4> Renames;
+        if (CaseASafe && NeedsPredRename)
+          CaseASafe = tryPlanPredAlphaRename(Renames, LiveOnB0Exits, {});
+
+        if (CaseASafe) {
+          applyPredRenames(Renames);
+          commitMerge();
+          ++NumCascadeCaseA;
+          Changed = true;
+          Merged = true;
+        }
+      }
+      if (Merged)
+        continue;
+
+      // =====================================================================
+      // Priority 3 — Case B: Predicated Guard-Ladder Cascade (Handles Loads,
+      // chk.s, and Live-on-L1 Defs via B0's live complement predicate!)
+      // =====================================================================
+      if (!OptForSize && B0CondTerms.size() == 1) {
+        MCRegister P0 = B0CondPreds[0];
+        MachineInstr *B0DefCmp = nullptr;
+        MCRegister P0False = findLiveComplementPred(*B0, B0FirstTerm, P0, *TII,
+                                                    *TRI, &B0DefCmp);
+        if (P0False.isValid()) {
+          unsigned BodyOps = 0;
+          bool CaseBSafe = true;
+          bool NeedsPredRename = false;
+          SmallVector<MCRegister, 2> GuardAvoid = {P0, P0False};
+
+          for (auto It = B1->begin(); It != B1FirstTerm; ++It) {
+            const MachineInstr &MI = *It;
+            if (MI.isDebugInstr() || MI.isMetaInstruction() || MI.isPosition())
+              continue;
+            if (++BodyOps > 4) {
+              CaseBSafe = false;
+              break;
+            }
+            if (MI.isTerminator() || MI.isBranch() || MI.isReturn() ||
+                MI.isCall() || MI.isInlineAsm() || MI.isBundle() ||
+                MI.isBarrier() || MI.isConvergent() || MI.mayStore() ||
+                MI.hasOrderedMemoryRef() || MI.getDesc().isTrap() ||
+                TII->isPredicateBarrier(MI) || TII->isPredicated(MI)) {
+              CaseBSafe = false;
+              break;
+            }
+            const bool IsUncCmp =
+                MI.isCompare() && TII->isUncondPredicateDef(MI);
+            if (!IsUncCmp && !TII->isPredicable(MI)) {
+              CaseBSafe = false;
+              break;
+            }
+            if (MI.readsRegister(P0, TRI) || MI.readsRegister(P0False, TRI)) {
+              CaseBSafe = false;
+              break;
+            }
+            for (const MachineOperand &MO : MI.defs()) {
+              if (!MO.isReg() || !MO.getReg().isPhysical())
+                continue;
+              MCRegister Reg = MO.getReg().asMCReg();
+              if (TRI->isConstantPhysReg(Reg))
+                continue;
+              // Unconditional predicate defs (`cmp*.unc`) write 0 even when
+              // predicated false, so their outputs MUST NOT overlap any reg
+              // live on B0's exit (or P0/P0False) unless alpha-renamed first!
+              bool ClashesGuard = (Reg == P0 || Reg == P0False);
+              bool ClashesExitOnUnc =
+                  IsUncCmp && overlapsLivePhysRegs(Reg, LiveOnB0Exits, *TRI);
+              if (ClashesGuard || ClashesExitOnUnc) {
+                if (IsUncCmp && llvm::is_contained(ScratchPool, Reg))
+                  NeedsPredRename = true;
+                else {
+                  CaseBSafe = false;
+                  break;
+                }
+              }
+            }
+            if (!CaseBSafe)
+              break;
+          }
+
+          SmallVector<std::pair<MCRegister, MCRegister>, 4> Renames;
+          if (CaseBSafe && NeedsPredRename) {
+            CaseBSafe = tryPlanPredAlphaRename(Renames, LiveOnB0Exits,
+                                               GuardAvoid,
+                                               /*OnlyCheckUncCmpDefs=*/true);
+          }
+
+          if (CaseBSafe) {
+            applyPredRenames(Renames);
+            clearStaleKillFlags(*B1);
+
+            // Compute exact live registers at B0's first terminator so
+            // UpdatePredRedefs attaches implicit preservation uses whenever a
+            // predicated instruction in B1 redefines a live register.
+            LivePhysRegs LiveAtMerge(*TRI);
+            LiveAtMerge.addLiveOuts(*B0);
+            for (auto RIt = B0->rbegin(), REnd = B0->rend();
+                 RIt != REnd && &*RIt != &*B0FirstTerm; ++RIt) {
+              if (!RIt->isDebugInstr())
+                LiveAtMerge.stepBackward(*RIt);
+            }
+            if (B0FirstTerm != B0->end() && !B0FirstTerm->isDebugInstr())
+              LiveAtMerge.stepBackward(*B0FirstTerm);
+
+            SmallVector<MachineOperand, 2> PredCond;
+            PredCond.push_back(
+                MachineOperand::CreateReg(P0False, /*isDef=*/false));
+            PredCond.push_back(MachineOperand::CreateReg(P0, /*isDef=*/false));
+
+            for (auto It = B1->begin(); It != B1FirstTerm; ++It) {
+              MachineInstr &MI = *It;
+              if (MI.isDebugInstr() || MI.isMetaInstruction() ||
+                  MI.isPosition())
+                continue;
+              if (!TII->PredicateInstruction(MI, PredCond))
+                llvm_unreachable("Case B cascade predication failed!");
+              UpdatePredRedefs(MI, LiveAtMerge, /*Deduplicate=*/true,
+                               /*SkipImplicitUses=*/TII->isUncondPredicateDef(MI));
+            }
+
+            // Ensure P0False is marked non-dead on its defining compare in B0.
+            if (B0DefCmp) {
+              for (MachineOperand &MO : B0DefCmp->defs()) {
+                if (MO.isReg() && MO.getReg() == P0False)
+                  MO.setIsDead(false);
+              }
+            }
+
+            commitMerge();
+            ++NumCascadeCaseB;
+            Changed = true;
+            Merged = true;
+          }
+        }
+      }
+      if (Merged) {
+        // Immediately compact adjacent same-target branches if B0 reached >= 3
+        // terminators so any remaining cascade block can still fit in `.bbb`.
+        while (tryFoldAdjacentInB0(/*MinTerms=*/3)) {
+        }
+        continue;
+      }
+
+      if (B0CondTerms.size() >= 2 && tryFoldAdjacentInB0(/*MinTerms=*/2))
+        continue;
+      break;
+    }
+  }
+
+  return Changed;
 }
 
 FunctionPass *llvm::createIfConverterLegacyPass(

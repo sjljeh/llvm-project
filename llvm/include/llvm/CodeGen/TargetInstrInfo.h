@@ -1925,6 +1925,26 @@ public:
   /// by hyperblock if-conversion profitability modeling.
   virtual unsigned getBranchMispredictPenalty() const { return 6; }
 
+  /// Return true if compare instruction \p CmpMI (whose output \p CondPred
+  /// guards a conditional branch) can be rewritten into a parallel wired-OR /
+  /// AND-complement compare (e.g., IA-64 `cmp*.or.andcm`) accumulating into a
+  /// target predicate pair. Opt-in for hyperblock cascade/compare folding.
+  virtual bool canFoldToParallelOrAndCm(const MachineInstr &CmpMI,
+                                        MCRegister CondPred) const {
+    return false;
+  }
+
+  /// Rewrite \p CmpMI in-place into a parallel wired-OR / AND-complement
+  /// compare updating (\p TargetTruePred, \p TargetFalsePred) under qualifying
+  /// predicate \p QualPred (or unconditional when invalid). Returns true on
+  /// success.
+  virtual bool foldToParallelOrAndCm(MachineInstr &CmpMI, MCRegister CondPred,
+                                     MCRegister TargetTruePred,
+                                     MCRegister TargetFalsePred,
+                                     MCRegister QualPred) const {
+    return false;
+  }
+
   /// Kind of hardware speculative load used by MachineRegionScheduler.
   enum class SpecLoadKind : uint8_t {
     None,
@@ -1992,6 +2012,29 @@ public:
                          MachineBasicBlock::iterator HomePos,
                          MachineInstr &SpecLoadMI, SpecLoadKind Kind,
                          ArrayRef<Register> LiveSliceRegs) const {
+    return {};
+  }
+
+  /// Return true if single-result pure ALU instruction \p AluMI consuming
+  /// \p LoadDstReg (from control-speculative load \p LoadMI) propagates
+  /// deferred-fault tokens (e.g., NaT) unconditionally and can be hoisted above
+  /// the speculation check alongside \p LoadMI with compact recovery replay.
+  virtual bool canSpeculateDependentALU(const MachineInstr &AluMI,
+                                        const MachineInstr &LoadMI,
+                                        Register LoadDstReg) const {
+    return false;
+  }
+
+  /// Materialize an SSA-clean speculation check at \p HomePos in \p HomeBB for
+  /// a hoisted 2-op control-speculative chain (\p SpecLoadMI -> \p SpecAluMI)
+  /// checking \p SpecAluMI's destination register and rewriting its downstream
+  /// uses to the checked result.
+  virtual SpeculativeCheckInfo
+  createSpeculativeChainCheck(MachineBasicBlock &HomeBB,
+                              MachineBasicBlock::iterator HomePos,
+                              MachineInstr &SpecLoadMI,
+                              MachineInstr &SpecAluMI,
+                              SpecLoadKind Kind) const {
     return {};
   }
 

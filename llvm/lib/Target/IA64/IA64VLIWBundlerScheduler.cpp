@@ -293,8 +293,21 @@ bool isSerializationOpc(unsigned Opc) {
 }
 
 bool isChkSPseudoOpc(unsigned Opc) {
-  return Opc == IA64::PSEUDO_CHK_S_GR || Opc == IA64::PSEUDO_CHK_S_M ||
-         Opc == IA64::PSEUDO_CHK_S_I || Opc == IA64::PSEUDO_CHK_S_FR;
+  switch (Opc) {
+  case IA64::PSEUDO_CHK_S_GR:
+  case IA64::PSEUDO_CHK_S_M:
+  case IA64::PSEUDO_CHK_S_I:
+  case IA64::PSEUDO_CHK_S_FR:
+  case IA64::PSEUDO_CHK_S_CHAIN_IMM_GR:
+  case IA64::PSEUDO_CHK_S_CHAIN_IMM_M:
+  case IA64::PSEUDO_CHK_S_CHAIN_IMM_I:
+  case IA64::PSEUDO_CHK_S_CHAIN_REG_GR:
+  case IA64::PSEUDO_CHK_S_CHAIN_REG_M:
+  case IA64::PSEUDO_CHK_S_CHAIN_REG_I:
+    return true;
+  default:
+    return false;
+  }
 }
 
 bool isIndirectBranchOrCall(const MachineInstr &MI) {
@@ -799,6 +812,21 @@ void RegionDAG::build(ArrayRef<MachineInstr *> Insts,
     if (DefN.IsChkS)
       return isLegalPostChkSTailOp(UseN, RegionHasFrameDestroy) ? 0U : 1U;
 
+    // 0-cycle bypass 8: Parallel compare -> same-combiner parallel compare
+    // implicit preservation use (e.g., two cmp.or.andcm targeting the same
+    // predicate pair in one cycle; SDM Vol. 3 Table 5-1 WAW: NONE).
+    if (UseA.IsImplicit && IA64::PRRegClass.contains(UseA.Reg) &&
+        IA64::getParallelCmpKind(DefN.TSFlags) != IA64::ParCmpNone &&
+        IA64::getParallelCmpKind(UseN.TSFlags) != IA64::ParCmpNone) {
+      for (unsigned UOp = 0; UOp < 2 && UOp < UseMI.getNumOperands(); ++UOp) {
+        const MachineOperand &UDO = UseMI.getOperand(UOp);
+        if (UDO.isReg() && UDO.isDef() && UDO.getReg() == UseA.Reg &&
+            areSameParallelCombiner(DefN.TSFlags, DefA.OpIdx, UseN.TSFlags,
+                                    UOp))
+          return 0;
+      }
+    }
+
     // General RAW: query exact TargetSchedModel operand latency.
     unsigned Lat = 0;
     if (!DefA.IsImplicit && !UseA.IsImplicit)
@@ -1148,7 +1176,11 @@ void RegionDAG::build(ArrayRef<MachineInstr *> Insts,
     }
 
     // Update LastDefs / LastUses for MI's register operands.
-    const bool CurIsPred = isPredicatedNonUncond(MI);
+    // Parallel compares (.or.andcm / .and / .or) are partial conditional
+    // updates even when qp == p0, so preserve prior LastDefs entries.
+    const bool CurIsPred =
+        isPredicatedNonUncond(MI) ||
+        IA64::getParallelCmpKind(CurN.TSFlags) != IA64::ParCmpNone;
     for (unsigned OpIdx = 0, E = MI.getNumOperands(); OpIdx < E; ++OpIdx) {
       const MachineOperand &MO = MI.getOperand(OpIdx);
       if (!MO.isReg() || !MO.getReg().isPhysical())
@@ -2356,7 +2388,10 @@ void fixupKillsPredicatedSafe(MachineBasicBlock &MBB,
     const bool PreserveKillFlags =
         MI.isBundle() || MI.isInlineAsm() ||
         (MI.isPseudo() && !isChkSPseudoOpc(MI.getOpcode()));
-    const bool IsPred = !PreserveKillFlags && isPredicatedNonUncond(MI);
+    const bool IsPred =
+        !PreserveKillFlags &&
+        (isPredicatedNonUncond(MI) ||
+         IA64::getParallelCmpKind(MI.getDesc().TSFlags) != IA64::ParCmpNone);
 
     // Step backward across defs and RegMask clobbers (only unconditional defs
     // and unconditional RegMasks terminate incoming live ranges).
@@ -4566,16 +4601,29 @@ bool IA64VLIWBundlerScheduler::scheduleRegion(
           FirstReal = false;
 
           MBB.splice(InsertBefore, &MBB, MI->getIterator());
-          if (MI->getOpcode() == IA64::PSEUDO_CHK_S_GR) {
+          if (MI->getOpcode() == IA64::PSEUDO_CHK_S_GR ||
+              MI->getOpcode() == IA64::PSEUDO_CHK_S_CHAIN_IMM_GR ||
+              MI->getOpcode() == IA64::PSEUDO_CHK_S_CHAIN_REG_GR) {
             IA64::UnitKind SlotUnit =
                 (IsMLX && S == 1) ? IA64::UnitX : TI.SlotUnits[S];
             assert((SlotUnit == IA64::UnitM || SlotUnit == IA64::UnitI) &&
-                   "PSEUDO_CHK_S_GR must land in an M or I slot");
+                   "PSEUDO_CHK_S_*_GR must land in an M or I slot");
+            unsigned Opc = MI->getOpcode();
             if (SlotUnit == IA64::UnitI) {
-              MI->setDesc(TII.get(IA64::PSEUDO_CHK_S_I));
+              unsigned IOpc = (Opc == IA64::PSEUDO_CHK_S_GR)
+                                  ? IA64::PSEUDO_CHK_S_I
+                                  : (Opc == IA64::PSEUDO_CHK_S_CHAIN_IMM_GR
+                                         ? IA64::PSEUDO_CHK_S_CHAIN_IMM_I
+                                         : IA64::PSEUDO_CHK_S_CHAIN_REG_I);
+              MI->setDesc(TII.get(IOpc));
               ++NumChkSIEmitted;
             } else {
-              MI->setDesc(TII.get(IA64::PSEUDO_CHK_S_M));
+              unsigned MOpc = (Opc == IA64::PSEUDO_CHK_S_GR)
+                                  ? IA64::PSEUDO_CHK_S_M
+                                  : (Opc == IA64::PSEUDO_CHK_S_CHAIN_IMM_GR
+                                         ? IA64::PSEUDO_CHK_S_CHAIN_IMM_M
+                                         : IA64::PSEUDO_CHK_S_CHAIN_REG_M);
+              MI->setDesc(TII.get(MOpc));
               ++NumChkSMEmitted;
             }
           } else if (MI->getOpcode() == IA64::PSEUDO_CHK_S_FR) {

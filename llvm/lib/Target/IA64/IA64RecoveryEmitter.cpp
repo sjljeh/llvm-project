@@ -46,8 +46,113 @@
 using namespace llvm;
 
 bool IA64RecoveryEmitter::isChkSPseudoOpc(unsigned Opc) {
-  return Opc == IA64::PSEUDO_CHK_S_M || Opc == IA64::PSEUDO_CHK_S_I ||
-         Opc == IA64::PSEUDO_CHK_S_FR || Opc == IA64::PSEUDO_CHK_S_GR;
+  switch (Opc) {
+  case IA64::PSEUDO_CHK_S_M:
+  case IA64::PSEUDO_CHK_S_I:
+  case IA64::PSEUDO_CHK_S_FR:
+  case IA64::PSEUDO_CHK_S_GR:
+  case IA64::PSEUDO_CHK_S_CHAIN_IMM_GR:
+  case IA64::PSEUDO_CHK_S_CHAIN_IMM_M:
+  case IA64::PSEUDO_CHK_S_CHAIN_IMM_I:
+  case IA64::PSEUDO_CHK_S_CHAIN_REG_GR:
+  case IA64::PSEUDO_CHK_S_CHAIN_REG_M:
+  case IA64::PSEUDO_CHK_S_CHAIN_REG_I:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static bool isChkSChainImmOpc(unsigned Opc) {
+  return Opc == IA64::PSEUDO_CHK_S_CHAIN_IMM_GR ||
+         Opc == IA64::PSEUDO_CHK_S_CHAIN_IMM_M ||
+         Opc == IA64::PSEUDO_CHK_S_CHAIN_IMM_I;
+}
+
+static bool isChkSChainRegOpc(unsigned Opc) {
+  return Opc == IA64::PSEUDO_CHK_S_CHAIN_REG_GR ||
+         Opc == IA64::PSEUDO_CHK_S_CHAIN_REG_M ||
+         Opc == IA64::PSEUDO_CHK_S_CHAIN_REG_I;
+}
+
+static MCInst buildReplayAluImmMCInst(unsigned AluOpc, MCRegister DstReg,
+                                      int64_t Imm1, int64_t Imm2,
+                                      uint8_t &OutUnit) {
+  switch (AluOpc) {
+  case IA64::ADDS:
+  case IA64::ADDP4_IMM:
+  case IA64::SUB_IMM:
+  case IA64::AND_IMM:
+  case IA64::ANDCM_IMM:
+  case IA64::OR_IMM:
+  case IA64::XOR_IMM:
+    OutUnit = IA64::UnitA;
+    return MCInstBuilder(AluOpc)
+        .addReg(DstReg)
+        .addImm(Imm1)
+        .addReg(DstReg)
+        .addReg(IA64::P0);
+  case IA64::EXTR:
+  case IA64::EXTR_U:
+    OutUnit = IA64::UnitI;
+    return MCInstBuilder(AluOpc)
+        .addReg(DstReg)
+        .addReg(DstReg)
+        .addImm(Imm1)
+        .addImm(Imm2)
+        .addReg(IA64::P0);
+  case IA64::ZXT1:
+  case IA64::ZXT2:
+  case IA64::ZXT4:
+  case IA64::SXT1:
+  case IA64::SXT2:
+  case IA64::SXT4:
+    OutUnit = IA64::UnitI;
+    return MCInstBuilder(AluOpc).addReg(DstReg).addReg(DstReg).addReg(IA64::P0);
+  default:
+    llvm_unreachable("Unsupported immediate ALU opcode in PSEUDO_CHK_S_CHAIN");
+  }
+}
+
+static MCInst buildReplayAluRegMCInst(unsigned AluOpc, MCRegister DstReg,
+                                      MCRegister OtherReg, int64_t Imm1,
+                                      int64_t RegPos, uint8_t &OutUnit) {
+  MCRegister R2 = (RegPos == 0) ? DstReg : OtherReg;
+  MCRegister R3 = (RegPos == 0) ? OtherReg : DstReg;
+  switch (AluOpc) {
+  case IA64::ADD:
+  case IA64::SUB:
+  case IA64::ADDP4:
+  case IA64::AND:
+  case IA64::ANDCM:
+  case IA64::OR:
+  case IA64::XOR:
+    OutUnit = IA64::UnitA;
+    return MCInstBuilder(AluOpc)
+        .addReg(DstReg)
+        .addReg(R2)
+        .addReg(R3)
+        .addReg(IA64::P0);
+  case IA64::SHL:
+  case IA64::SHR:
+  case IA64::SHR_U:
+    OutUnit = IA64::UnitI;
+    return MCInstBuilder(AluOpc)
+        .addReg(DstReg)
+        .addReg(R2)
+        .addReg(R3)
+        .addReg(IA64::P0);
+  case IA64::SHLADD:
+    OutUnit = IA64::UnitA;
+    return MCInstBuilder(AluOpc)
+        .addReg(DstReg)
+        .addReg(R2)
+        .addImm(Imm1)
+        .addReg(R3)
+        .addReg(IA64::P0);
+  default:
+    llvm_unreachable("Unsupported register ALU opcode in PSEUDO_CHK_S_CHAIN");
+  }
 }
 
 static std::string formatCSRUnwindName(MCRegister Reg) {
@@ -111,19 +216,52 @@ unsigned IA64RecoveryEmitter::lowerChkSPseudo(
   assert(isChkSPseudoOpc(Opc) && "Expected PSEUDO_CHK_S_* instruction");
   assert(MI.getNumOperands() >= 5 && "Malformed PSEUDO_CHK_S_* operands");
 
+  const bool IsChainImm = isChkSChainImmOpc(Opc);
+  const bool IsChainReg = isChkSChainRegOpc(Opc);
+
   MCRegister DstReg = MI.getOperand(0).getReg().asMCReg();
   MCRegister ValReg = MI.getOperand(1).getReg().asMCReg();
   MCRegister BaseReg = MI.getOperand(2).getReg().asMCReg();
-  unsigned OrigLoadOpc = static_cast<unsigned>(MI.getOperand(3).getImm());
-  MCRegister QPReg = MI.getOperand(4).getReg().asMCReg();
+  unsigned OrigLoadOpc = 0;
+  MCRegister QPReg = IA64::P0;
 
   assert(DstReg == ValReg && "PSEUDO_CHK_S_* dst and val must be tied");
   assert(DstReg != BaseReg &&
          "PSEUDO_CHK_S_* destination must not clobber reload base register");
   (void)ValReg;
 
+  RecoveryStub Stub;
+  if (IsChainImm) {
+    assert(MI.getNumOperands() >= 8 && "Malformed PSEUDO_CHK_S_CHAIN_IMM_*");
+    OrigLoadOpc = static_cast<unsigned>(MI.getOperand(3).getImm());
+    unsigned AluOpc = static_cast<unsigned>(MI.getOperand(4).getImm());
+    int64_t Imm1 = MI.getOperand(5).getImm();
+    int64_t Imm2 = MI.getOperand(6).getImm();
+    QPReg = MI.getOperand(7).getReg().asMCReg();
+    Stub.HasReplayAlu = true;
+    Stub.ReplayAluInst =
+        buildReplayAluImmMCInst(AluOpc, DstReg, Imm1, Imm2, Stub.ReplayAluUnit);
+  } else if (IsChainReg) {
+    assert(MI.getNumOperands() >= 9 && "Malformed PSEUDO_CHK_S_CHAIN_REG_*");
+    MCRegister OtherReg = MI.getOperand(3).getReg().asMCReg();
+    assert(DstReg != OtherReg &&
+           "PSEUDO_CHK_S_CHAIN_REG_* destination must not clobber other reg");
+    OrigLoadOpc = static_cast<unsigned>(MI.getOperand(4).getImm());
+    unsigned AluOpc = static_cast<unsigned>(MI.getOperand(5).getImm());
+    int64_t Imm1 = MI.getOperand(6).getImm();
+    int64_t RegPos = MI.getOperand(7).getImm();
+    QPReg = MI.getOperand(8).getReg().asMCReg();
+    Stub.HasReplayAlu = true;
+    Stub.ReplayAluInst = buildReplayAluRegMCInst(
+        AluOpc, DstReg, OtherReg, Imm1, RegPos, Stub.ReplayAluUnit);
+  } else {
+    OrigLoadOpc = static_cast<unsigned>(MI.getOperand(3).getImm());
+    QPReg = MI.getOperand(4).getReg().asMCReg();
+  }
+
   unsigned HwOpc = IA64::CHK_S_M;
-  if (Opc == IA64::PSEUDO_CHK_S_I)
+  if (Opc == IA64::PSEUDO_CHK_S_I || Opc == IA64::PSEUDO_CHK_S_CHAIN_IMM_I ||
+      Opc == IA64::PSEUDO_CHK_S_CHAIN_REG_I)
     HwOpc = IA64::CHK_S_I;
   else if (Opc == IA64::PSEUDO_CHK_S_FR)
     HwOpc = IA64::CHK_S_FP;
@@ -138,7 +276,6 @@ unsigned IA64RecoveryEmitter::lowerChkSPseudo(
   OutMI.addOperand(MCOperand::createReg(QPReg));
 
   unsigned StubIdx = static_cast<unsigned>(Stubs.size());
-  RecoveryStub Stub;
   Stub.RecSym = RecSym;
   Stub.ResSym = ResSym;
   Stub.ScopeEntry = ScopeEntry;
@@ -238,17 +375,36 @@ void IA64RecoveryEmitter::emitRecoveryStubs(const MachineFunction &MF,
                              .addExpr(MCSymbolRefExpr::create(S.ResSym, Ctx))
                              .addReg(IA64::P0);
 
-      if (S.TailBundles.empty()) {
+      if (!S.HasReplayAlu && S.TailBundles.empty()) {
         // Fast 1-bundle (16-byte) recovery stub:
         //   { .mmb ; ldX DstReg = [BaseReg] ; nop.m 0 ; br.sptk.many ResSym ;; }
         emitBundle3(0x19, LdInst, NopM, BrResInst);
         continue;
       }
 
-      // Reload rD in its own instruction group so replayed post-chk.s tail ops
-      // observe the architectural reloaded value cleanly:
+      // Reload DstReg in its own instruction group so the replayed ALU op
+      // and/or post-chk.s tail ops observe the architectural reloaded value:
       //   { .mmi ; ldX DstReg = [BaseReg] ; nop.m 0 ; nop.i 0 ;; }
       emitBundle3(0x09, LdInst, NopM, NopI);
+
+      if (S.HasReplayAlu) {
+        const auto AluUnit = static_cast<IA64::UnitKind>(S.ReplayAluUnit);
+        if (S.TailBundles.empty()) {
+          // Compact 2-bundle chain recovery stub:
+          //   { .mmb/.mib ; AluOp DstReg = ... ; nop ; br.sptk.many ResSym ;; }
+          if (AluUnit == IA64::UnitI)
+            emitBundle3(0x11, NopM, S.ReplayAluInst, BrResInst); // .mib;;
+          else
+            emitBundle3(0x19, S.ReplayAluInst, NopM, BrResInst); // .mmb;;
+          continue;
+        }
+        // Replay dependent ALU op with a stop bit so post-chk.s tail ops
+        // consume the reconstructed DstReg value cleanly.
+        if (AluUnit == IA64::UnitI)
+          emitBundle3(0x09, NopM, NopM, S.ReplayAluInst); // .mmi;;
+        else
+          emitBundle3(0x09, S.ReplayAluInst, NopM, NopI); // .mmi;;
+      }
 
       // Compact 2-bundle fast path: when a single tail bundle has 1-2 non-NOP
       // ops that fit alongside `br.sptk.many ResSym` in a single `.mmb`/`.mib`/
