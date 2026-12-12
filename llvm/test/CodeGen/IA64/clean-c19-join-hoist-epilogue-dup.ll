@@ -7,6 +7,9 @@
 ; RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=itanium2 -O2 -verify-machineinstrs < %s -o %t.win.s
 ; RUN: llvm-ias -N so -F COFF32_PLUS -X explicit -o %t.win.obj %t.win.s
 ; RUN: llvm-readobj --unwind %t.win.obj | FileCheck %s --check-prefix=UNWIND-WIN
+; RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=itanium2 -O2 -ia64-enable-epilogue-restore-hoist=false -verify-machineinstrs < %s -o %t.win.dup.s
+; RUN: llvm-ias -N so -F COFF32_PLUS -X explicit -o %t.win.dup.obj %t.win.dup.s
+; RUN: llvm-readobj --unwind %t.win.dup.obj | FileCheck %s --check-prefix=UNWIND-WIN-DUP
 ; RUN: llc -mtriple=ia64-unknown-linux-gnu -mcpu=itanium2 -O2 -verify-machineinstrs < %s -o %t.elf.s
 ; RUN: llvm-mc -triple=ia64-unknown-linux-gnu -filetype=obj %t.elf.s -o %t.elf.obj
 ; RUN: llvm-readobj --unwind %t.elf.obj | FileCheck %s --check-prefix=UNWIND-ELF
@@ -16,11 +19,14 @@ declare i64 @ext_fn(i64)
 ; UNWIND-WIN: UnwindInformation [
 ; UNWIND-WIN:   RuntimeFunction {
 ; UNWIND-WIN:     B2: epilogue(
-; UNWIND-WIN:     B2: epilogue(
+
+; UNWIND-WIN-DUP: UnwindInformation [
+; UNWIND-WIN-DUP:   RuntimeFunction {
+; UNWIND-WIN-DUP:     B2: epilogue(
+; UNWIND-WIN-DUP:     B2: epilogue(
 
 ; UNWIND-ELF: UnwindInformation {
 ; UNWIND-ELF:   Entry {
-; UNWIND-ELF:     B2: epilogue(
 ; UNWIND-ELF:     B2: epilogue(
 
 ; ---------------------------------------------------------------------------
@@ -32,8 +38,8 @@ declare i64 @ext_fn(i64)
 define void @tail_dup_post_call_epilogue(ptr %fp_slot, i64 %arg) {
 ; WIN-LABEL: .proc .tail_dup_post_call_epilogue
 ; ELF-LABEL: .proc tail_dup_post_call_epilogue
-; WIN:       .label_state 1
 ; CHECK:     br.call.sptk.many b0 = b6
+; CHECK:     mov.ret.sptk{{[[:space:]]+}}b0 =
 ; CHECK:     adds r12 =
 ; CHECK:     br.ret.sptk.many b0
 entry:
