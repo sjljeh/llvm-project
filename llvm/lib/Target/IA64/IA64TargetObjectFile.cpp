@@ -42,6 +42,14 @@ static unsigned readSmallDataLimit(const Module &M, unsigned DefaultLimit) {
   return DefaultLimit;
 }
 
+static bool hasExplicitSectionAttribute(const GlobalVariable *GV) {
+  AttributeSet Attrs = GV->getAttributes();
+  return Attrs.hasAttribute("bss-section") ||
+         Attrs.hasAttribute("data-section") ||
+         Attrs.hasAttribute("relro-section") ||
+         Attrs.hasAttribute("rodata-section");
+}
+
 static bool isCandidateSmallGlobal(const GlobalObject *GO,
                                    unsigned SSThreshold,
                                    bool AllowExplicitShortSections) {
@@ -49,7 +57,8 @@ static bool isCandidateSmallGlobal(const GlobalObject *GO,
   if (!GV)
     return false;
 
-  if (GV->isThreadLocal() || GV->hasComdat())
+  if (GV->isThreadLocal() || GV->hasComdat() ||
+      hasExplicitSectionAttribute(GV))
     return false;
 
   if (GV->hasSection()) {
@@ -195,8 +204,44 @@ bool IA64WinCOFFTargetObjectFile::isInSmallSection(uint64_t Size) const {
   return !IsLargeCodeModel && Size > 0 && Size <= SSThreshold;
 }
 
+bool IA64WinCOFFTargetObjectFile::isSmallReadOnlyComdat(
+    const GlobalObject *GO) const {
+  if (IsLargeCodeModel || SSThreshold == 0 ||
+      getContext().getTargetTriple().isOSCygMing())
+    return false;
+  const auto *GV = dyn_cast<GlobalVariable>(GO);
+  if (!GV || !GV->hasComdat() || !GV->isConstant() || !GV->hasInitializer() ||
+      GV->hasSection() || hasExplicitSectionAttribute(GV) ||
+      GV->isThreadLocal() || GV->hasDLLImportStorageClass() ||
+      GV->hasExternalWeakLinkage() || GV->hasAvailableExternallyLinkage() ||
+      GV->hasPrivateLinkage())
+    return false;
+  // Standalone SelectionKind::Any COMDATs keyed on this global (such as
+  // mergeable string literals and small inline/ODR read-only constants)
+  // without relocations match the Windows IA-64 small-data ABI convention
+  // (.srdata with IMAGE_SCN_GPREL | IMAGE_SCN_LNK_COMDAT) so they can be
+  // addressed with a single GPREL22 addl instruction.
+  const Comdat *C = GV->getComdat();
+  if (C->getSelectionKind() != Comdat::Any || C->getName() != GV->getName())
+    return false;
+  if (GV->getInitializer()->needsRelocation())
+    return false;
+  Type *Ty = GV->getValueType();
+  if (!Ty->isSized())
+    return false;
+  uint64_t Size = GV->getDataLayout().getTypeAllocSize(Ty);
+  if (Size == 0 || Size > SSThreshold)
+    return false;
+  if (MaybeAlign A = GV->getAlign(); A && A->value() > SSThreshold)
+    return false;
+  return GV->hasInternalLinkage() || GV->hasExternalLinkage() ||
+         GV->hasLinkOnceODRLinkage() || GV->hasWeakODRLinkage();
+}
+
 bool IA64WinCOFFTargetObjectFile::isGlobalInSmallSection(
     const GlobalObject *GO, const TargetMachine &TM) const {
+  if (IsLargeCodeModel)
+    return false;
   return isCandidateSmallGlobal(GO, SSThreshold,
                                 /*AllowExplicitShortSections=*/true);
 }
@@ -253,14 +298,29 @@ MCSection *IA64WinCOFFTargetObjectFile::getExplicitSectionGlobal(
 
 MCSection *IA64WinCOFFTargetObjectFile::SelectSectionForGlobal(
     const GlobalObject *GO, SectionKind Kind, const TargetMachine &TM) const {
-  if (!Kind.isThreadLocal() && !Kind.isMetadata() &&
-      isGlobalInSmallSection(GO, TM)) {
-    if (Kind.isBSS())
-      return SmallBSSSection;
-    if (Kind.isData())
-      return SmallDataSection;
-    if (Kind.isReadOnly() && !Kind.isReadOnlyWithRel())
-      return SmallRODataSection;
+  if (!Kind.isThreadLocal() && !Kind.isMetadata()) {
+    if (Kind.isReadOnly() && !Kind.isReadOnlyWithRel() &&
+        isSmallReadOnlyComdat(GO)) {
+      unsigned Characteristics = COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
+                                 COFF::IMAGE_SCN_MEM_READ |
+                                 COFF::IMAGE_SCN_GPREL |
+                                 COFF::IMAGE_SCN_LNK_COMDAT;
+      unsigned UniqueID = TM.getDataSections() ? NextSmallUniqueID++
+                                               : MCSection::NonUniqueID;
+      MCSymbol *Sym = TM.getSymbol(GO);
+      return getContext().getCOFFSection(".srdata", Characteristics,
+                                         Sym->getName(),
+                                         COFF::IMAGE_COMDAT_SELECT_ANY,
+                                         UniqueID);
+    }
+    if (isGlobalInSmallSection(GO, TM)) {
+      if (Kind.isBSS())
+        return SmallBSSSection;
+      if (Kind.isData())
+        return SmallDataSection;
+      if (Kind.isReadOnly() && !Kind.isReadOnlyWithRel())
+        return SmallRODataSection;
+    }
   }
 
   MCSection *Sec =

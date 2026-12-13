@@ -31,6 +31,8 @@ public:
 
   BitVector getReservedRegs(const MachineFunction &MF) const override;
   BitVector getExternalFixedReservedRegs(const MachineFunction &MF) const;
+  bool isCallerPreservedPhysReg(MCRegister PhysReg,
+                                const MachineFunction &MF) const override;
 
   bool getRegAllocationHints(Register VirtReg, ArrayRef<MCPhysReg> Order,
                              SmallSetVector<MCPhysReg, 16> &Hints,

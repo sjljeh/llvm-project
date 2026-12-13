@@ -191,6 +191,7 @@ public:
   MCInst getNop() const override;
 
   bool isAsCheapAsAMove(const MachineInstr &MI) const override;
+  bool isIgnorableUse(const MachineInstr &MI, unsigned OpIdx) const override;
 
   bool expandPostRAPseudo(MachineInstr &MI) const override;
 

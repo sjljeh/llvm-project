@@ -231,6 +231,41 @@ BitVector IA64RegisterInfo::getExternalFixedReservedRegs(
   return Reserved;
 }
 
+bool IA64RegisterInfo::isCallerPreservedPhysReg(
+    MCRegister PhysReg, const MachineFunction &MF) const {
+  if (PhysReg != IA64::R1)
+    return false;
+
+  const IA64Subtarget &STI = MF.getSubtarget<IA64Subtarget>();
+  const auto *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>();
+  // After IA64ExpandPseudo expands indirect calls into explicit
+  // `ld8 r1 = [fptr] ;; br.call b0 = b6 ;; mov r1 = rSaveGp` sequences, r1 is
+  // temporarily overwritten with the callee's GP and is no longer invariant at
+  // every instruction boundary.
+  if (IA64MFI && IA64MFI->getExpandedPseudos())
+    return false;
+
+  // Under exception handling without +constant-gp (WinEH funclets where
+  // catchpad/cleanuppad entries clobber all registers and resume blocks
+  // restore GP, or ELF landing pads that may enter with clobbered GP), avoid
+  // treating r1 as caller-preserved across the entire function.
+  if (!STI.hasConstantGP() &&
+      (MF.hasEHFunclets() ||
+       (STI.isTargetELF() && MF.getFunction().hasPersonalityFn())))
+    return false;
+
+  // Before IA64ExpandPseudo, PSEUDO_CALL_DIRECT / PSEUDO_CALL_INDIRECT
+  // atomically preserve/restore the caller's GP at every MIR boundary. Any
+  // other definition of r1 (such as inline assembly writing/clobbering r1 or
+  // __setReg modifying r1) makes GP non-invariant.
+  const MachineRegisterInfo &MRI = MF.getRegInfo();
+  for (const MachineInstr &DefMI : MRI.def_instructions(IA64::R1)) {
+    if (DefMI.getOpcode() != IA64::PSEUDO_CALL_INDIRECT)
+      return false;
+  }
+  return true;
+}
+
 bool IA64RegisterInfo::getRegAllocationHints(
     Register VirtReg, ArrayRef<MCPhysReg> Order,
     SmallSetVector<MCPhysReg, 16> &Hints, const MachineFunction &MF,

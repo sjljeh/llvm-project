@@ -62,6 +62,7 @@ class IA64WinCOFFTargetObjectFile : public TargetLoweringObjectFileCOFF {
   MCSection *SmallRODataSection = nullptr;
   unsigned SSThreshold = 8;
   bool IsLargeCodeModel = false;
+  mutable unsigned NextSmallUniqueID = 0;
 
 public:
   unsigned getTextSectionAlignment() const override { return 16; }
@@ -70,6 +71,7 @@ public:
                   const Module &M) override;
 
   bool isInSmallSection(uint64_t Size) const;
+  bool isSmallReadOnlyComdat(const GlobalObject *GO) const;
   bool isGlobalInSmallSection(const GlobalObject *GO,
                               const TargetMachine &TM) const;
 

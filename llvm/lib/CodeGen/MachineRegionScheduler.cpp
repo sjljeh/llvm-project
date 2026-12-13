@@ -1172,7 +1172,8 @@ bool MachineRegionSchedulerImpl::checkStaticOperands(
       continue;
     if (Reg.isPhysical()) {
       MCRegister PhysReg = Reg.asMCReg();
-      if (TRI.isConstantPhysReg(PhysReg))
+      if (TRI.isConstantPhysReg(PhysReg) ||
+          TRI.isCallerPreservedPhysReg(PhysReg, MF))
         continue;
       if (!MRI.isReserved(PhysReg))
         return false;
@@ -2386,7 +2387,8 @@ bool MachineRegionSchedulerImpl::scheduleIntraBlockDataSpec(
         continue;
       if (Reg.isPhysical()) {
         MCRegister PhysReg = Reg.asMCReg();
-        if (TRI.isConstantPhysReg(PhysReg))
+        if (TRI.isConstantPhysReg(PhysReg) ||
+            TRI.isCallerPreservedPhysReg(PhysReg, MF))
           continue;
         if (!MRI.isReserved(PhysReg))
           return false;
