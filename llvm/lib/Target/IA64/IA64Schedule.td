@@ -86,8 +86,9 @@ def WriteLoadFill : SchedWrite; // M1-M3: ld8.fill (2 cyc on Poulson)
 def WriteAdr      : SchedWrite; // Post-increment base writeback (0 uops, 0 res)
 def WriteStore    : SchedWrite; // M4-M5: integer stores (st1/2/4/8, st8.spill, st16)
 def WriteAtomic   : SchedWrite; // M16-M17: cmpxchg, xchg, fetchadd, cmp8xchg16
-def WriteFPLoad   : SchedWrite; // M6-M8, M11-M12: FP loads (bypass L1D -> L2D/MLD)
-def WriteFPLoad2  : SchedWrite; // Secondary FP def of ldfp* pair (0 uops, 0 res)
+def WriteFPLoad     : SchedWrite; // M6-M8: scalar FP loads (bypass L1D -> L2D/MLD)
+def WriteFPLoadPair : SchedWrite; // M11-M12: paired FP loads (M0/M1 on Itanium 2+)
+def WriteFPLoad2    : SchedWrite; // Secondary FP def of ldfp* pair (0 uops, 0 res)
 def WriteFPStore  : SchedWrite; // M9-M10: FP stores (stfs/stfd/stfe/stf8/stf.spill)
 def WriteGetf     : SchedWrite; // M19: getf.{sig,exp,s,d}
 def WriteSetf     : SchedWrite; // M18: setf.{sig,exp,s,d}
@@ -157,8 +158,9 @@ let SchedModel = Itanium1Model in {
   def : WriteRes<WriteAdr,      []>         { let Latency = 1; let NumMicroOps = 0; }
   def : WriteRes<WriteStore,    [It1UnitM]> { let Latency = 1; }
   def : WriteRes<WriteAtomic,   [It1UnitM]> { let Latency = 9; }
-  def : WriteRes<WriteFPLoad,   [It1UnitM]> { let Latency = 9; }
-  def : WriteRes<WriteFPLoad2,  []>         { let Latency = 9; let NumMicroOps = 0; }
+  def : WriteRes<WriteFPLoad,     [It1UnitM]> { let Latency = 9; }
+  def : WriteRes<WriteFPLoadPair, [It1UnitM]> { let Latency = 9; }
+  def : WriteRes<WriteFPLoad2,    []>         { let Latency = 9; let NumMicroOps = 0; }
   def : WriteRes<WriteFPStore,  [It1UnitM]> { let Latency = 1; }
   def : WriteRes<WriteGetf,     [It1UnitM]> { let Latency = 2; }
   def : WriteRes<WriteSetf,     [It1UnitM]> { let Latency = 9; }
@@ -232,8 +234,9 @@ let SchedModel = Itanium2Model in {
   def : WriteRes<WriteAdr,      []>           { let Latency = 1; let NumMicroOps = 0; }
   def : WriteRes<WriteStore,    [It2UnitMSt]> { let Latency = 1; }
   def : WriteRes<WriteAtomic,   [It2UnitMLd]> { let Latency = 5; }
-  def : WriteRes<WriteFPLoad,   [It2UnitM]>   { let Latency = 6; }
-  def : WriteRes<WriteFPLoad2,  []>           { let Latency = 6; let NumMicroOps = 0; }
+  def : WriteRes<WriteFPLoad,     [It2UnitM]>   { let Latency = 6; }
+  def : WriteRes<WriteFPLoadPair, [It2UnitMLd]> { let Latency = 6; }
+  def : WriteRes<WriteFPLoad2,    []>           { let Latency = 6; let NumMicroOps = 0; }
   def : WriteRes<WriteFPStore,  [It2UnitMSt]> { let Latency = 1; }
   def : WriteRes<WriteGetf,     [It2UnitMLd]> { let Latency = 5; }
   def : WriteRes<WriteSetf,     [It2UnitM]>   { let Latency = 6; }
@@ -303,8 +306,9 @@ let SchedModel = MontecitoModel in {
   def : WriteRes<WriteAdr,      []>            { let Latency = 1; let NumMicroOps = 0; }
   def : WriteRes<WriteStore,    [MontUnitMSt]> { let Latency = 1; }
   def : WriteRes<WriteAtomic,   [MontUnitMLd]> { let Latency = 5; }
-  def : WriteRes<WriteFPLoad,   [MontUnitM]>   { let Latency = 6; }
-  def : WriteRes<WriteFPLoad2,  []>            { let Latency = 6; let NumMicroOps = 0; }
+  def : WriteRes<WriteFPLoad,     [MontUnitM]>   { let Latency = 6; }
+  def : WriteRes<WriteFPLoadPair, [MontUnitMLd]> { let Latency = 6; }
+  def : WriteRes<WriteFPLoad2,    []>            { let Latency = 6; let NumMicroOps = 0; }
   def : WriteRes<WriteFPStore,  [MontUnitMSt]> { let Latency = 1; }
   def : WriteRes<WriteGetf,     [MontUnitMLd]> { let Latency = 5; }
   def : WriteRes<WriteSetf,     [MontUnitM]>   { let Latency = 6; }
@@ -372,8 +376,9 @@ let SchedModel = TukwilaModel in {
   def : WriteRes<WriteAdr,      []>           { let Latency = 1; let NumMicroOps = 0; }
   def : WriteRes<WriteStore,    [TukUnitMSt]> { let Latency = 1; }
   def : WriteRes<WriteAtomic,   [TukUnitMLd]> { let Latency = 5; }
-  def : WriteRes<WriteFPLoad,   [TukUnitM]>   { let Latency = 7; }
-  def : WriteRes<WriteFPLoad2,  []>           { let Latency = 7; let NumMicroOps = 0; }
+  def : WriteRes<WriteFPLoad,     [TukUnitM]>   { let Latency = 7; }
+  def : WriteRes<WriteFPLoadPair, [TukUnitMLd]> { let Latency = 7; }
+  def : WriteRes<WriteFPLoad2,    []>           { let Latency = 7; let NumMicroOps = 0; }
   def : WriteRes<WriteFPStore,  [TukUnitMSt]> { let Latency = 1; }
   def : WriteRes<WriteGetf,     [TukUnitMLd]> { let Latency = 5; }
   def : WriteRes<WriteSetf,     [TukUnitM]>   { let Latency = 7; }
@@ -451,8 +456,9 @@ let SchedModel = PoulsonModel in {
   def : WriteRes<WriteAdr,      []>                 { let Latency = 1; let NumMicroOps = 0; }
   def : WriteRes<WriteStore,    [PoulsonUnitM]>     { let Latency = 1; }
   def : WriteRes<WriteAtomic,   [PoulsonUnitM]>     { let Latency = 8; }
-  def : WriteRes<WriteFPLoad,   [PoulsonUnitM]>     { let Latency = 9; }
-  def : WriteRes<WriteFPLoad2,  []>                 { let Latency = 9; let NumMicroOps = 0; }
+  def : WriteRes<WriteFPLoad,     [PoulsonUnitM]>     { let Latency = 9; }
+  def : WriteRes<WriteFPLoadPair, [PoulsonUnitM]>     { let Latency = 9; }
+  def : WriteRes<WriteFPLoad2,    []>                 { let Latency = 9; let NumMicroOps = 0; }
   def : WriteRes<WriteFPStore,  [PoulsonUnitM]>     { let Latency = 1; }
   def : WriteRes<WriteGetf,     [PoulsonUnitM]>     { let Latency = 8; }
   def : WriteRes<WriteSetf,     [PoulsonUnitM]>     { let Latency = 9; }

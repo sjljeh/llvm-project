@@ -805,8 +805,11 @@ class FmtM11<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{19-13} = f2;
   let Inst{12-6}  = f1;
   let mayLoad = 1;
+  let IsFP = 1;
   let IsLdfp = 1;
-  let SchedRW = [WriteFPLoad, WriteFPLoad2];
+  let SlotClass = 2; // SlotM0M1
+  let Itinerary = IIC_MLd;
+  let SchedRW = [WriteFPLoadPair, WriteFPLoad2];
 }
 
 // Format M12: Floating-Point Load Pair with Implicit Post-Inc (op=6, m=1, x=1).
@@ -827,9 +830,12 @@ class FmtM12<bits<6> x6, bits<2> hint, string asmstr>
   let Inst{19-13} = f2;
   let Inst{12-6}  = f1;
   let mayLoad = 1;
+  let IsFP = 1;
   let IsLdfp = 1;
+  let SlotClass = 2; // SlotM0M1
+  let Itinerary = IIC_MLd;
   let PostIncKind = 1; // PostInc_Imm
-  let SchedRW = [WriteFPLoad, WriteFPLoad2, WriteAdr];
+  let SchedRW = [WriteFPLoadPair, WriteFPLoad2, WriteAdr];
 }
 
 // Format M13/M14/M15: Line Prefetch (lfetch) and counted lfetch.count.

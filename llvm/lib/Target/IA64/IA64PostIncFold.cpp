@@ -58,10 +58,12 @@
 #include "llvm/CodeGen/MachineLoopInfo.h"
 #include "llvm/CodeGen/MachineMemOperand.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
+#include "llvm/CodeGen/TargetFrameLowering.h"
 #include "llvm/IR/Function.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/MathExtras.h"
+#include <algorithm>
 #include <cstdint>
 
 #define DEBUG_TYPE "ia64-post-inc-fold"
@@ -76,10 +78,16 @@ STATISTIC(NumTailIVFolded,
           "Number of trailing base-pointer adds folded into stream tail");
 STATISTIC(NumHeadAddsHoisted,
           "Number of sibling head adds hoisted to eliminate two-address copies");
+STATISTIC(NumFPLoadPairsFormed,
+          "Number of contiguous aligned FP load pairs merged into ldfp*");
 
 static cl::opt<bool> EnableIA64PostIncFold(
     "ia64-enable-post-inc-fold", cl::init(true), cl::Hidden,
     cl::desc("Enable IA-64 pre-RA dual-stream post-increment folding"));
+
+static cl::opt<bool> EnableIA64FPLoadPair(
+    "ia64-enable-fp-load-pair", cl::init(true), cl::Hidden,
+    cl::desc("Enable IA-64 pre-RA aligned floating-point load-pair merging"));
 
 static cl::opt<bool> IA64PostIncFoldTwoStores(
     "ia64-post-inc-fold-two-stores", cl::init(false), cl::Hidden,
@@ -159,7 +167,10 @@ struct MemAccess {
   MachineInstr *MI = nullptr;
   unsigned OrderIdx = 0;
   unsigned PostIncOpc = 0;
+  unsigned LdfpIncRealOpc = 0;
+  int64_t FixedPostIncStride = 0;
   bool IsLoad = false;
+  bool IsLdfp = false;
   bool AddrEqualsVal = false;
   BaseKey Base;
   int64_t Offset = 0;
@@ -167,6 +178,69 @@ struct MemAccess {
   MachineInstr *AddrDefMI = nullptr;
   bool AddrDefAllInGroup = false;
 };
+
+static unsigned getAddrOpIdx(const MemAccess &A) {
+  return A.IsLdfp ? 2U : (A.IsLoad ? 1U : 0U);
+}
+
+static bool isLegalStepDelta(const MemAccess &TailA, int64_t Delta) {
+  if (TailA.FixedPostIncStride != 0)
+    return Delta == TailA.FixedPostIncStride;
+  return Delta != 0 && isInt<9>(Delta);
+}
+
+static bool mapToFPLoadPairOpc(unsigned ScalarOpc, unsigned &PairOpc,
+                               unsigned &PairIncOpc, int64_t &ElemSize) {
+  switch (ScalarOpc) {
+  case IA64::LDFS:
+    PairOpc = IA64::LDFPS;
+    PairIncOpc = IA64::LDFPS_INC;
+    ElemSize = 4;
+    return true;
+  case IA64::LDFS_NT1:
+    PairOpc = IA64::LDFPS_NT1;
+    PairIncOpc = IA64::LDFPS_NT1_INC;
+    ElemSize = 4;
+    return true;
+  case IA64::LDFS_NTA:
+    PairOpc = IA64::LDFPS_NTA;
+    PairIncOpc = IA64::LDFPS_NTA_INC;
+    ElemSize = 4;
+    return true;
+  case IA64::LDFD:
+    PairOpc = IA64::LDFPD;
+    PairIncOpc = IA64::LDFPD_INC;
+    ElemSize = 8;
+    return true;
+  case IA64::LDFD_NT1:
+    PairOpc = IA64::LDFPD_NT1;
+    PairIncOpc = IA64::LDFPD_NT1_INC;
+    ElemSize = 8;
+    return true;
+  case IA64::LDFD_NTA:
+    PairOpc = IA64::LDFPD_NTA;
+    PairIncOpc = IA64::LDFPD_NTA_INC;
+    ElemSize = 8;
+    return true;
+  case IA64::LDF8:
+    PairOpc = IA64::LDFP8;
+    PairIncOpc = IA64::LDFP8_INC;
+    ElemSize = 8;
+    return true;
+  case IA64::LDF8_NT1:
+    PairOpc = IA64::LDFP8_NT1;
+    PairIncOpc = IA64::LDFP8_NT1_INC;
+    ElemSize = 8;
+    return true;
+  case IA64::LDF8_NTA:
+    PairOpc = IA64::LDFP8_NTA;
+    PairIncOpc = IA64::LDFP8_NTA_INC;
+    ElemSize = 8;
+    return true;
+  default:
+    return false;
+  }
+}
 
 struct TailAddCand {
   MachineInstr *MI = nullptr;
@@ -481,7 +555,8 @@ static void decomposeAddress(
     Register AddrReg, const MachineBasicBlock &MBB, unsigned SegmentStartOrder,
     const DenseMap<const MachineInstr *, unsigned> &OrderMap,
     const MachineFrameInfo &MFI, const MachineRegisterInfo &MRI,
-    BaseKey &OutBase, int64_t &OutOffset, MachineInstr *&OutImmDef) {
+    bool HasReservedCallFrame, BaseKey &OutBase, int64_t &OutOffset,
+    MachineInstr *&OutImmDef) {
   OutImmDef = nullptr;
   MachineInstr *Def0 = MRI.getUniqueVRegDef(AddrReg);
   BaseKey CurBase;
@@ -489,6 +564,18 @@ static void decomposeAddress(
   StepKind K0 = matchInMBBAddrDef(Def0, MBB, SegmentStartOrder, OrderMap, MRI,
                                   CurBase, CurOff);
   if (K0 == StepKind::None) {
+    // When the function has a reserved call frame (no dynamic allocas / SP
+    // adjustments), a PSEUDO_FI_ADDR defined in a dominating MBB or earlier
+    // segment still identifies the exact (FI, Offset) address. Keep
+    // OutImmDef = nullptr so we never erase or hoist across segment/MBB bounds.
+    if (HasReservedCallFrame && Def0 &&
+        Def0->getOpcode() == IA64::PSEUDO_FI_ADDR &&
+        Def0->getNumOperands() >= 3 && Def0->getOperand(1).isFI() &&
+        Def0->getOperand(2).isImm()) {
+      OutBase = BaseKey::makeFI(Def0->getOperand(1).getIndex());
+      OutOffset = Def0->getOperand(2).getImm();
+      return;
+    }
     OutBase = BaseKey::makeVReg(AddrReg);
     OutOffset = 0;
     return;
@@ -533,25 +620,33 @@ static void decomposeAddress(
     return;
   }
 
-  // Chase up to 2 additional in-MBB ADDS/ADDL/PSEUDO_FI_ADDR steps so nested
-  // constant-offset trees (e.g. `((base + 4) + 2) + 1` from unaligned i64
-  // expansion) unify into a single BaseKey group.
-  for (unsigned Depth = 0; Depth < 2 && CurBase.isVReg(); ++Depth) {
-    MachineInstr *NextDef = MRI.getUniqueVRegDef(CurBase.getVReg());
-    BaseKey NextBase;
-    int64_t NextOff = 0;
-    StepKind NextK = matchInMBBAddrDef(NextDef, MBB, SegmentStartOrder,
-                                       OrderMap, MRI, NextBase, NextOff);
-    if (NextK != StepKind::AddVReg && NextK != StepKind::FrameIdx)
-      break;
-    int64_t TotalOff = 0;
-    if (llvm::AddOverflow(CurOff, NextOff, TotalOff))
-      break;
-    CurBase = NextBase;
-    CurOff = TotalOff;
-    if (NextK == StepKind::FrameIdx)
-      break;
-  }
+    // Chase up to 2 additional in-MBB ADDS/ADDL/PSEUDO_FI_ADDR steps so nested
+    // constant-offset trees (e.g. `((base + 4) + 2) + 1` from unaligned i64
+    // expansion) unify into a single BaseKey group.
+    for (unsigned Depth = 0; Depth < 2 && CurBase.isVReg(); ++Depth) {
+      MachineInstr *NextDef = MRI.getUniqueVRegDef(CurBase.getVReg());
+      BaseKey NextBase;
+      int64_t NextOff = 0;
+      StepKind NextK = matchInMBBAddrDef(NextDef, MBB, SegmentStartOrder,
+                                         OrderMap, MRI, NextBase, NextOff);
+      if (NextK == StepKind::None && HasReservedCallFrame && NextDef &&
+          NextDef->getOpcode() == IA64::PSEUDO_FI_ADDR &&
+          NextDef->getNumOperands() >= 3 && NextDef->getOperand(1).isFI() &&
+          NextDef->getOperand(2).isImm()) {
+        NextBase = BaseKey::makeFI(NextDef->getOperand(1).getIndex());
+        NextOff = NextDef->getOperand(2).getImm();
+        NextK = StepKind::FrameIdx;
+      }
+      if (NextK != StepKind::AddVReg && NextK != StepKind::FrameIdx)
+        break;
+      int64_t TotalOff = 0;
+      if (llvm::AddOverflow(CurOff, NextOff, TotalOff))
+        break;
+      CurBase = NextBase;
+      CurOff = TotalOff;
+      if (NextK == StepKind::FrameIdx)
+        break;
+    }
 
   OutBase = CurBase;
   OutOffset = CurOff;
@@ -628,6 +723,330 @@ static bool isHoistablePureBaseAdd(const MachineInstr &MI, Register HeadReg,
       !MI.getOperand(1).isImm() || !MI.getOperand(2).isReg())
     return false;
   return MI.getOperand(2).getReg() == HeadReg;
+}
+
+static bool eraseDeadAddrDefCascade(
+    SmallVectorImpl<MachineInstr *> &DeadWorklist, const MachineBasicBlock &MBB,
+    unsigned SegmentStartOrder,
+    DenseMap<const MachineInstr *, unsigned> &OrderMap,
+    SmallPtrSetImpl<const MachineInstr *> &ErasedMIs,
+    MachineRegisterInfo &MRI) {
+  bool Changed = false;
+  while (!DeadWorklist.empty()) {
+    MachineInstr *DefMI = DeadWorklist.pop_back_val();
+    if (ErasedMIs.contains(DefMI))
+      continue;
+    Register DstReg = DefMI->getOperand(0).getReg();
+    if (!MRI.use_nodbg_empty(DstReg))
+      continue;
+    Register SrcReg;
+    unsigned DefOpc = DefMI->getOpcode();
+    if ((DefOpc == IA64::ADDS || DefOpc == IA64::ADDL ||
+         DefOpc == IA64::OR_IMM) &&
+        DefMI->getNumOperands() >= 3 && DefMI->getOperand(2).isReg())
+      SrcReg = DefMI->getOperand(2).getReg();
+
+    undefDebugUses(DstReg, MRI);
+    if (MRI.use_empty(DstReg)) {
+      OrderMap.erase(DefMI);
+      ErasedMIs.insert(DefMI);
+      DefMI->eraseFromParent();
+      ++NumAddrDefsErased;
+      Changed = true;
+
+      if (SrcReg.isVirtual() && MRI.use_nodbg_empty(SrcReg)) {
+        if (MachineInstr *SrcDef = MRI.getUniqueVRegDef(SrcReg)) {
+          BaseKey DummyBase;
+          int64_t DummyOff = 0;
+          if (!ErasedMIs.contains(SrcDef) &&
+              matchInMBBAddrDef(SrcDef, MBB, SegmentStartOrder, OrderMap, MRI,
+                                DummyBase, DummyOff) != StepKind::None)
+            DeadWorklist.push_back(SrcDef);
+        }
+      }
+    }
+  }
+  return Changed;
+}
+
+static bool hasInterveningStoreOrBarrier(MachineBasicBlock::iterator FirstIt,
+                                         MachineBasicBlock::iterator SecondIt) {
+  for (auto It = std::next(FirstIt); It != SecondIt; ++It) {
+    if (It->isDebugInstr() || It->isMetaInstruction())
+      continue;
+    if (It->mayStore() || It->hasOrderedMemoryRef() ||
+        It->hasUnmodeledSideEffects() || It->isCall() || It->isInlineAsm() ||
+        It->isTerminator())
+      return true;
+  }
+  return false;
+}
+
+static bool
+isRegDefinedBefore(Register Reg, const MachineBasicBlock &MBB,
+                   unsigned BeforeOrder,
+                   const DenseMap<const MachineInstr *, unsigned> &OrderMap,
+                   const MachineRegisterInfo &MRI) {
+  MachineInstr *DefMI = MRI.getUniqueVRegDef(Reg);
+  if (!DefMI)
+    return false;
+  if (DefMI->getParent() != &MBB)
+    return true;
+  auto It = OrderMap.find(DefMI);
+  return It != OrderMap.end() && It->second < BeforeOrder;
+}
+
+static bool
+hasNonDbgUseAtOrBefore(Register Reg, const MachineBasicBlock &MBB,
+                       unsigned LimitOrder,
+                       const DenseMap<const MachineInstr *, unsigned> &OrderMap,
+                       const MachineRegisterInfo &MRI) {
+  for (const MachineInstr &UseMI : MRI.use_nodbg_instructions(Reg)) {
+    if (UseMI.getParent() != &MBB)
+      continue;
+    auto It = OrderMap.find(&UseMI);
+    if (It == OrderMap.end() || It->second <= LimitOrder)
+      return true;
+  }
+  return false;
+}
+
+/// Merge contiguous, statically aligned scalar FP loads (`ldfs`/`ldfd`/`ldf8`)
+/// sharing `GroupBase` into `PSEUDO_LDFP` (expanded post-RA to hardware
+/// `ldfps`/`ldfpd`/`ldfp8`). Enforces Intel SDM Vol. 3 alignment (8B for
+/// `ldfps`, 16B for `ldfpd`/`ldfp8`) and opposite-parity FR allocation
+/// (`FR_EVEN` / `FR_ODD`).
+static bool pairFPLoadsInSegment(
+    MachineBasicBlock &MBB, const BaseKey &GroupBase,
+    unsigned SegmentStartOrder, SmallVectorImpl<MemAccess> &Accs,
+    DenseMap<const MachineInstr *, unsigned> &OrderMap,
+    SmallPtrSetImpl<const MachineInstr *> &ErasedMIs, MachineFrameInfo &MFI,
+    const TargetInstrInfo &TII, MachineRegisterInfo &MRI,
+    bool CanAllocateEvenOdd, Align StackAlign) {
+  if (!EnableIA64FPLoadPair || !CanAllocateEvenOdd || Accs.size() < 2)
+    return false;
+  if (GroupBase.Kind != BaseKind::VRegLoad &&
+      GroupBase.Kind != BaseKind::FILoad)
+    return false;
+
+  auto isPlainPairableFPLoad = [&](const MemAccess &A, unsigned &PairOpc,
+                                   unsigned &PairIncOpc,
+                                   int64_t &ElemSize) -> bool {
+    if (!A.MI || ErasedMIs.contains(A.MI) || A.IsLdfp)
+      return false;
+    if (!mapToFPLoadPairOpc(A.MI->getOpcode(), PairOpc, PairIncOpc, ElemSize))
+      return false;
+    if (A.MI->memoperands_empty())
+      return false;
+    for (const MachineMemOperand *MMO : A.MI->memoperands()) {
+      if (!MMO->isLoad() || MMO->isStore() || MMO->isVolatile() ||
+          MMO->isAtomic() || !MMO->isUnordered())
+        return false;
+    }
+    const MachineOperand &DstMO = A.MI->getOperand(0);
+    if (!DstMO.isReg() || !DstMO.getReg().isVirtual() || DstMO.isDead() ||
+        DstMO.getSubReg() != 0)
+      return false;
+    return MRI.getRegClass(DstMO.getReg()) == &IA64::FRRegClass;
+  };
+
+  auto checkPairAlignment = [&](const MemAccess &Lo, uint64_t ReqAlign,
+                                bool &NeedsFIUpgrade, int &UpgradeFI) -> bool {
+    NeedsFIUpgrade = false;
+    UpgradeFI = 0;
+
+    // 1. Statically proven MMO alignment on the lower-offset load.
+    Align MinMMOAlign = (*Lo.MI->memoperands_begin())->getAlign();
+    for (const MachineMemOperand *MMO : Lo.MI->memoperands())
+      MinMMOAlign = std::min(MinMMOAlign, MMO->getAlign());
+    if (MinMMOAlign >= Align(ReqAlign))
+      return true;
+
+    // 2. Stack FrameIndex base with aligned offset: either already aligned or
+    //    a non-fixed local slot safely upgradable within StackAlign (16B).
+    if (GroupBase.isFI() && Lo.Offset >= 0 &&
+        (static_cast<uint64_t>(Lo.Offset) % ReqAlign) == 0) {
+      int FI = static_cast<int>(GroupBase.Val);
+      if (MFI.getObjectAlign(FI) >= Align(ReqAlign))
+        return true;
+      if (!MFI.isFixedObjectIndex(FI) && !MFI.isVariableSizedObjectIndex(FI) &&
+          !MFI.isDeadObjectIndex(FI) && !MBB.getParent()->hasEHFunclets() &&
+          Align(ReqAlign) <= StackAlign) {
+        NeedsFIUpgrade = true;
+        UpgradeFI = FI;
+        return true;
+      }
+    }
+    return false;
+  };
+
+  SmallVector<bool, 16> Paired(Accs.size(), false);
+  SmallVector<MemAccess, 8> NewPairAccs;
+  SmallVector<MachineInstr *, 8> DeadAddrWorklist;
+  SmallPtrSet<MachineInstr *, 8> DeadAddrSet;
+  bool Changed = false;
+
+  for (unsigned I = 0, E = Accs.size(); I < E; ++I) {
+    if (Paired[I])
+      continue;
+    unsigned PairOpc = 0;
+    unsigned PairIncOpc = 0;
+    int64_t ElemSize = 0;
+    if (!isPlainPairableFPLoad(Accs[I], PairOpc, PairIncOpc, ElemSize))
+      continue;
+
+    const uint64_t ReqAlign = static_cast<uint64_t>(ElemSize * 2);
+    bool NeedsFIUpgrade = false;
+    int UpgradeFI = 0;
+    if (!checkPairAlignment(Accs[I], ReqAlign, NeedsFIUpgrade, UpgradeFI))
+      continue;
+
+    int64_t TargetHiOff = 0;
+    if (llvm::AddOverflow(Accs[I].Offset, ElemSize, TargetHiOff))
+      continue;
+
+    // Choose the nearest unpaired matching high-half load in program order.
+    int BestJ = -1;
+    unsigned BestDist = ~0U;
+    bool BestPlaceAtEarly = true;
+    for (unsigned J = 0; J < E; ++J) {
+      if (J == I || Paired[J])
+        continue;
+      if (Accs[J].Offset != TargetHiOff)
+        continue;
+      if (Accs[J].MI->getOpcode() != Accs[I].MI->getOpcode())
+        continue;
+      unsigned DummyPair = 0, DummyInc = 0;
+      int64_t DummySize = 0;
+      if (!isPlainPairableFPLoad(Accs[J], DummyPair, DummyInc, DummySize))
+        continue;
+      Register F1Reg = Accs[I].MI->getOperand(0).getReg();
+      Register F2Reg = Accs[J].MI->getOperand(0).getReg();
+      if (F1Reg == F2Reg)
+        continue;
+
+      const bool LoIsEarlier = Accs[I].OrderIdx < Accs[J].OrderIdx;
+      const MemAccess &Early = LoIsEarlier ? Accs[I] : Accs[J];
+      const MemAccess &Late = LoIsEarlier ? Accs[J] : Accs[I];
+      unsigned Dist = Late.OrderIdx - Early.OrderIdx;
+      if (Dist >= BestDist)
+        continue;
+
+      if (hasInterveningStoreOrBarrier(Early.MI->getIterator(),
+                                       Late.MI->getIterator()))
+        continue;
+
+      bool PlaceAtEarly = false;
+      if (LoIsEarlier) {
+        PlaceAtEarly = true;
+      } else if (isRegDefinedBefore(Accs[I].AddrReg, MBB, Early.OrderIdx,
+                                    OrderMap, MRI)) {
+        PlaceAtEarly = true;
+      } else if (!hasNonDbgUseAtOrBefore(F2Reg, MBB, Late.OrderIdx, OrderMap,
+                                         MRI)) {
+        PlaceAtEarly = false;
+      } else {
+        continue;
+      }
+
+      BestJ = static_cast<int>(J);
+      BestDist = Dist;
+      BestPlaceAtEarly = PlaceAtEarly;
+    }
+
+    if (BestJ == -1)
+      continue;
+
+    MemAccess &Lo = Accs[I];
+    MemAccess &Hi = Accs[static_cast<unsigned>(BestJ)];
+    Register F1Reg = Lo.MI->getOperand(0).getReg();
+    Register F2Reg = Hi.MI->getOperand(0).getReg();
+    if (!MRI.constrainRegClass(F1Reg, &IA64::FR_EVENRegClass) ||
+        !MRI.constrainRegClass(F2Reg, &IA64::FR_ODDRegClass))
+      continue;
+
+    if (NeedsFIUpgrade)
+      MFI.setObjectAlignment(
+          UpgradeFI, std::max(MFI.getObjectAlign(UpgradeFI), Align(ReqAlign)));
+
+    const bool LoIsEarlier = Lo.OrderIdx < Hi.OrderIdx;
+    const MemAccess &Early = LoIsEarlier ? Lo : Hi;
+    const MemAccess &Late = LoIsEarlier ? Hi : Lo;
+    MachineInstr *AnchorMI = BestPlaceAtEarly ? Early.MI : Late.MI;
+    unsigned AnchorOrder = BestPlaceAtEarly ? Early.OrderIdx : Late.OrderIdx;
+
+    if (!BestPlaceAtEarly)
+      undefDebugUsesBefore(F2Reg, MBB, AnchorOrder, OrderMap, MRI);
+
+    DebugLoc MergedDL = DebugLoc::getMergedLocation(Lo.MI->getDebugLoc(),
+                                                    Hi.MI->getDebugLoc());
+    MachineInstrBuilder MIB =
+        BuildMI(MBB, AnchorMI->getIterator(), MergedDL,
+                TII.get(IA64::PSEUDO_LDFP))
+            .addReg(F1Reg, RegState::Define)
+            .addReg(F2Reg, RegState::Define)
+            .addReg(Lo.AddrReg)
+            .addImm(PairOpc)
+            .addReg(IA64::P0);
+    MIB.cloneMergedMemRefs({Lo.MI, Hi.MI});
+    MIB.setMIFlags(Lo.MI->mergeFlagsWith(*Hi.MI));
+
+    MachineInstr *NewMI = MIB.getInstr();
+    MRI.clearKillFlags(Lo.AddrReg);
+
+    OrderMap.erase(Lo.MI);
+    OrderMap.erase(Hi.MI);
+    ErasedMIs.insert(Lo.MI);
+    ErasedMIs.insert(Hi.MI);
+    Lo.MI->eraseFromParent();
+    Hi.MI->eraseFromParent();
+
+    ErasedMIs.erase(NewMI);
+    OrderMap[NewMI] = AnchorOrder;
+
+    if (Hi.AddrDefMI && DeadAddrSet.insert(Hi.AddrDefMI).second)
+      DeadAddrWorklist.push_back(Hi.AddrDefMI);
+
+    MemAccess PairAcc;
+    PairAcc.MI = NewMI;
+    PairAcc.OrderIdx = AnchorOrder;
+    PairAcc.PostIncOpc = IA64::PSEUDO_LDFP_INC;
+    PairAcc.LdfpIncRealOpc = PairIncOpc;
+    PairAcc.FixedPostIncStride = ElemSize * 2;
+    PairAcc.IsLoad = true;
+    PairAcc.IsLdfp = true;
+    PairAcc.Base = GroupBase;
+    PairAcc.Offset = Lo.Offset;
+    PairAcc.AddrReg = Lo.AddrReg;
+    PairAcc.AddrDefMI = Lo.AddrDefMI;
+    NewPairAccs.push_back(PairAcc);
+
+    Paired[I] = true;
+    Paired[static_cast<unsigned>(BestJ)] = true;
+    ++NumFPLoadPairsFormed;
+    Changed = true;
+  }
+
+  if (!Changed)
+    return false;
+
+  eraseDeadAddrDefCascade(DeadAddrWorklist, MBB, SegmentStartOrder, OrderMap,
+                          ErasedMIs, MRI);
+
+  SmallVector<MemAccess, 8> Rebuilt;
+  Rebuilt.reserve(Accs.size() - NewPairAccs.size());
+  for (unsigned I = 0, E = Accs.size(); I < E; ++I) {
+    if (!Paired[I])
+      Rebuilt.push_back(Accs[I]);
+  }
+  for (const MemAccess &PA : NewPairAccs)
+    Rebuilt.push_back(PA);
+  std::sort(Rebuilt.begin(), Rebuilt.end(),
+            [](const MemAccess &A, const MemAccess &B) {
+              return A.OrderIdx < B.OrderIdx;
+            });
+  Accs = std::move(Rebuilt);
+  return true;
 }
 
 /// Process a single `BaseKey` group of memory accesses inside one call-free,
@@ -725,7 +1144,7 @@ static bool processBaseGroup(
       int64_t Delta = 0;
       if (llvm::SubOverflow(A.Offset, Streams[S].CurOff, Delta))
         continue;
-      if (Delta != 0 && isInt<9>(Delta)) {
+      if (isLegalStepDelta(TailA, Delta)) {
         ++CompatCount;
         if (BestS == -1 ||
             Streams[S].LastOrderIdx < Streams[BestS].LastOrderIdx)
@@ -733,8 +1152,11 @@ static bool processBaseGroup(
       }
     }
 
+    const bool BestIsFixedStride =
+        (BestS != -1 &&
+         Accs[Streams[BestS].Idxs.back()].FixedPostIncStride != 0);
     if (BestS != -1 &&
-        (CompatCount >= MaxStreamsPerCluster ||
+        (CompatCount >= MaxStreamsPerCluster || BestIsFixedStride ||
          Streams.size() >= MaxTotalStreams)) {
       Streams[BestS].Idxs.push_back(I);
       Streams[BestS].CurOff = A.Offset;
@@ -789,7 +1211,7 @@ static bool processBaseGroup(
           continue;
         int64_t Delta = 0;
         if (llvm::SubOverflow(Cand.Offset, Streams[S].CurOff, Delta) ||
-            Delta == 0 || !isInt<9>(Delta))
+            !isLegalStepDelta(TailA, Delta))
           continue;
 
         // Prefer a stream whose head is an in-MBB single-group address def
@@ -1004,7 +1426,7 @@ static bool processBaseGroup(
       }
 
       if (!HasInc) {
-        unsigned AddrOpIdx = A.IsLoad ? 1U : 0U;
+        unsigned AddrOpIdx = getAddrOpIdx(A);
         MachineOperand &AddrMO = A.MI->getOperand(AddrOpIdx);
         if (AddrMO.getReg() != CurPtr) {
           AddrMO.setReg(CurPtr);
@@ -1015,14 +1437,25 @@ static bool processBaseGroup(
         continue;
       }
 
-      assert(isInt<9>(Delta) && Delta != 0 &&
-             "Post-inc delta must be non-zero signed 9-bit immediate");
+      assert(isLegalStepDelta(A, Delta) &&
+             "Post-inc delta must satisfy instruction immediate constraints");
       Register WbReg = MRI.createVirtualRegister(&IA64::GRRegClass);
       MachineInstr *OldMI = A.MI;
       MachineInstrBuilder MIB =
           BuildMI(MBB, OldMI->getIterator(), MIMetadata(*OldMI),
                   TII.get(A.PostIncOpc));
-      if (A.IsLoad) {
+      if (A.IsLdfp) {
+        const MachineOperand &F1MO = OldMI->getOperand(0);
+        const MachineOperand &F2MO = OldMI->getOperand(1);
+        MIB.addReg(F1MO.getReg(),
+                   RegState::Define | getDeadRegState(F1MO.isDead()))
+            .addReg(F2MO.getReg(),
+                    RegState::Define | getDeadRegState(F2MO.isDead()))
+            .addReg(WbReg, RegState::Define)
+            .addReg(CurPtr)
+            .addImm(A.LdfpIncRealOpc)
+            .addReg(IA64::P0);
+      } else if (A.IsLoad) {
         const MachineOperand &ValMO = OldMI->getOperand(0);
         MIB.addReg(ValMO.getReg(),
                    RegState::Define | getDeadRegState(ValMO.isDead()))
@@ -1080,49 +1513,18 @@ static bool processBaseGroup(
   // (plus any intermediate in-MBB sub-base address defs that cascade dead).
   SmallVector<MachineInstr *, 16> DeadWorklist(CandidateDeadDefs.begin(),
                                                CandidateDeadDefs.end());
-  while (!DeadWorklist.empty()) {
-    MachineInstr *DefMI = DeadWorklist.pop_back_val();
-    if (ErasedMIs.contains(DefMI))
-      continue;
-    Register DstReg = DefMI->getOperand(0).getReg();
-    if (!MRI.use_nodbg_empty(DstReg))
-      continue;
-    Register SrcReg;
-    unsigned DefOpc = DefMI->getOpcode();
-    if ((DefOpc == IA64::ADDS || DefOpc == IA64::ADDL ||
-         DefOpc == IA64::OR_IMM) &&
-        DefMI->getNumOperands() >= 3 && DefMI->getOperand(2).isReg())
-      SrcReg = DefMI->getOperand(2).getReg();
-
-    undefDebugUses(DstReg, MRI);
-    if (MRI.use_empty(DstReg)) {
-      OrderMap.erase(DefMI);
-      ErasedMIs.insert(DefMI);
-      DefMI->eraseFromParent();
-      ++NumAddrDefsErased;
-      Changed = true;
-
-      if (SrcReg.isVirtual() && MRI.use_nodbg_empty(SrcReg)) {
-        if (MachineInstr *SrcDef = MRI.getUniqueVRegDef(SrcReg)) {
-          BaseKey DummyBase;
-          int64_t DummyOff = 0;
-          if (!ErasedMIs.contains(SrcDef) &&
-              matchInMBBAddrDef(SrcDef, MBB, SegmentStartOrder, OrderMap, MRI,
-                                DummyBase, DummyOff) != StepKind::None)
-            DeadWorklist.push_back(SrcDef);
-        }
-      }
-    }
-  }
+  Changed |= eraseDeadAddrDefCascade(DeadWorklist, MBB, SegmentStartOrder,
+                                     OrderMap, ErasedMIs, MRI);
 
   return Changed;
 }
 
-static bool foldPostIncInBlock(MachineBasicBlock &MBB,
-                               const MachineFrameInfo &MFI,
+static bool foldPostIncInBlock(MachineBasicBlock &MBB, MachineFrameInfo &MFI,
                                const TargetInstrInfo &TII,
                                const TargetRegisterInfo *TRI,
-                               MachineRegisterInfo &MRI) {
+                               MachineRegisterInfo &MRI,
+                               bool CanAllocateEvenOdd, Align StackAlign,
+                               bool HasReservedCallFrame) {
   if (MBB.size() < 2)
     return false;
 
@@ -1143,6 +1545,9 @@ static bool foldPostIncInBlock(MachineBasicBlock &MBB,
       auto It = Groups.find(BK);
       if (It == Groups.end())
         continue;
+      Changed |= pairFPLoadsInSegment(MBB, BK, SegmentStartOrder, It->second,
+                                      OrderMap, ErasedMIs, MFI, TII, MRI,
+                                      CanAllocateEvenOdd, StackAlign);
       ArrayRef<TailAddCand> TAdds;
       if (BK.isVReg()) {
         auto TIt = TailAddsByBase.find(BK.withIsLoad(true));
@@ -1202,8 +1607,8 @@ static bool foldPostIncInBlock(MachineBasicBlock &MBB,
     BaseKey BK;
     int64_t Off = 0;
     MachineInstr *ImmDef = nullptr;
-    decomposeAddress(AddrReg, MBB, SegmentStartOrder, OrderMap, MFI, MRI, BK,
-                     Off, ImmDef);
+    decomposeAddress(AddrReg, MBB, SegmentStartOrder, OrderMap, MFI, MRI,
+                     HasReservedCallFrame, BK, Off, ImmDef);
     // Partition load streams and store streams separately so independent loads
     // are never serialized behind data-dependent stores and M0+M1 loads can
     // co-issue with M2+M3 stores in the same cycle.
@@ -1240,11 +1645,27 @@ static bool runIA64PostIncFold(MachineFunction &MF) {
   const TargetInstrInfo &TII = *STI.getInstrInfo();
   const TargetRegisterInfo *TRI = STI.getRegisterInfo();
   MachineRegisterInfo &MRI = MF.getRegInfo();
+  MachineFrameInfo &MFI = MF.getFrameInfo();
+  const Align StackAlign = STI.getFrameLowering()->getStackAlign();
 
-  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  auto countAllocatable = [&](const TargetRegisterClass *RC) -> unsigned {
+    unsigned Cnt = 0;
+    for (MCPhysReg R : RC->getRegisters()) {
+      if (!MRI.isReserved(R))
+        ++Cnt;
+    }
+    return Cnt;
+  };
+  const bool CanAllocateEvenOdd =
+      countAllocatable(&IA64::FR_EVENRegClass) >= 2 &&
+      countAllocatable(&IA64::FR_ODDRegClass) >= 2;
+  const bool HasReservedCallFrame =
+      STI.getFrameLowering()->hasReservedCallFrame(MF);
+
   bool Changed = false;
   for (MachineBasicBlock &MBB : MF)
-    Changed |= foldPostIncInBlock(MBB, MFI, TII, TRI, MRI);
+    Changed |= foldPostIncInBlock(MBB, MFI, TII, TRI, MRI, CanAllocateEvenOdd,
+                                  StackAlign, HasReservedCallFrame);
   return Changed;
 }
 

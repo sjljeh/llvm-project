@@ -2171,6 +2171,45 @@ static bool runIA64ExpandPseudo(MachineFunction &MF) {
         break;
       }
 
+      case IA64::PSEUDO_LDFP:
+      case IA64::PSEUDO_LDFP_INC: {
+        const bool IsInc = (MI.getOpcode() == IA64::PSEUDO_LDFP_INC);
+        const MachineOperand &F1Op = MI.getOperand(0);
+        const MachineOperand &F2Op = MI.getOperand(1);
+        const unsigned BaseIdx = IsInc ? 3U : 2U;
+        const unsigned OpcIdx = IsInc ? 4U : 3U;
+        const unsigned QPIdx = IsInc ? 5U : 4U;
+        MCRegister F1 = F1Op.getReg().asMCReg();
+        MCRegister F2 = F2Op.getReg().asMCReg();
+        unsigned RealOpc = static_cast<unsigned>(MI.getOperand(OpcIdx).getImm());
+
+        assert(F1 >= IA64::F2 && F1 <= IA64::F127 && F2 >= IA64::F2 &&
+               F2 <= IA64::F127 &&
+               "PSEUDO_LDFP destinations must not be hardwired f0/f1");
+        assert((((F1 - IA64::F0) ^ (F2 - IA64::F0)) & 1) == 1 &&
+               "PSEUDO_LDFP destinations must have opposite parity");
+        (void)F1;
+        (void)F2;
+
+        auto NewMI = BuildMI(MBB, MI, DL, TII.get(RealOpc))
+                         .add(F1Op)
+                         .add(F2Op);
+        if (IsInc)
+          NewMI.add(MI.getOperand(2));
+        NewMI.add(MI.getOperand(BaseIdx))
+            .add(MI.getOperand(QPIdx))
+            .setMIFlags(MIFlags);
+        // Preserve any extra implicit operands (e.g., IfConverter preservation
+        // implicit-uses of f1/f2/r3_wb when predicated).
+        for (unsigned I = MI.getDesc().getNumOperands(), E = MI.getNumOperands();
+             I < E; ++I)
+          NewMI.add(MI.getOperand(I));
+        NewMI.cloneMemRefs(MI);
+        MI.eraseFromParent();
+        Changed = true;
+        break;
+      }
+
       case IA64::PSEUDO_CHKSTK:
       case IA64::PSEUDO_CHKSTK_REG: {
         if (MI.getOpcode() == IA64::PSEUDO_CHKSTK) {

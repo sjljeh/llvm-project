@@ -1186,7 +1186,8 @@ bool IA64InstrInfo::isPredicated(const MachineInstr &MI) const {
         Opc == IA64::PSEUDO_CALL_LONG_PRED)
       return MI.getNumOperands() >= 2 && MI.getOperand(1).isReg() &&
              MI.getOperand(1).getReg() != IA64::P0;
-    if (!isChkSPseudoOpc(Opc) && !isLdCPseudoOpc(Opc))
+    if (!isChkSPseudoOpc(Opc) && !isLdCPseudoOpc(Opc) &&
+        Opc != IA64::PSEUDO_LDFP && Opc != IA64::PSEUDO_LDFP_INC)
       return false;
   }
   if (MI.isBundle() || MI.isInlineAsm() || MI.isMetaInstruction() ||
@@ -1799,7 +1800,8 @@ Register IA64InstrInfo::extractPredicate(const MachineInstr &MI,
       Register Reg = MI.getOperand(1).getReg();
       return (Reg.isValid() && Reg != IA64::P0) ? Reg : Register();
     }
-    if (!isChkSPseudoOpc(Opc) && !isLdCPseudoOpc(Opc))
+    if (!isChkSPseudoOpc(Opc) && !isLdCPseudoOpc(Opc) &&
+        Opc != IA64::PSEUDO_LDFP && Opc != IA64::PSEUDO_LDFP_INC)
       return Register();
   }
 
@@ -2004,9 +2006,11 @@ bool IA64InstrInfo::isPredicable(const MachineInstr &MI) const {
     return true;
   }
 
-  // Speculative check pseudos carry an explicit qualifying predicate
-  // (Intel SDM supports predicated `(qp) chk.s.*` and `(qp) ld*.c.clr`).
-  if (isChkSPseudoOpc(Opc) || isLdCPseudoOpc(Opc))
+  // Speculative check pseudos and paired FP load pseudos carry an explicit
+  // qualifying predicate (Intel SDM supports predicated `(qp) chk.s.*`,
+  // `(qp) ld*.c.clr`, and `(qp) ldfp*`).
+  if (isChkSPseudoOpc(Opc) || isLdCPseudoOpc(Opc) ||
+      Opc == IA64::PSEUDO_LDFP || Opc == IA64::PSEUDO_LDFP_INC)
     return !isPredicated(MI);
 
   if (MI.isPseudo() || MI.isBranch())
@@ -2509,6 +2513,8 @@ unsigned IA64InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
     case IA64::PSEUDO_CHK_S_CHAIN_REG_I:
     case IA64::PSEUDO_LD_C_GR:
     case IA64::PSEUDO_LD_C_FR:
+    case IA64::PSEUDO_LDFP:
+    case IA64::PSEUDO_LDFP_INC:
     case IA64::PSEUDO_SET_LC:
     case IA64::PSEUDO_SET_LC_IMM:
       return 16;
