@@ -295,6 +295,12 @@ static bool isHoistableInvariantPseudo(const MachineInstr &MI) {
       MI.getOperand(0).getSubReg() == 0 && MI.getOperand(1).isImm() &&
       MI.getOperand(2).isReg() && MI.getOperand(2).getReg() == IA64::P0)
     return true;
+  if (Opc == IA64::DEP_Z_IMM && MI.getNumOperands() >= 5 &&
+      MI.getOperand(0).isReg() && MI.getOperand(0).getReg().isVirtual() &&
+      MI.getOperand(0).getSubReg() == 0 && MI.getOperand(1).isImm() &&
+      MI.getOperand(2).isImm() && MI.getOperand(3).isImm() &&
+      MI.getOperand(4).isReg() && MI.getOperand(4).getReg() == IA64::P0)
+    return true;
   return false;
 }
 
@@ -369,6 +375,16 @@ static std::optional<int64_t> getConstantRegValue(
   if ((Opc == IA64::MOVL || Opc == IA64::PSEUDO_MOV_IMM64) &&
       Def->getNumOperands() >= 2 && Def->getOperand(1).isImm())
     return Def->getOperand(1).getImm();
+  if (Opc == IA64::DEP_Z_IMM && Def->getNumOperands() >= 4 &&
+      Def->getOperand(1).isImm() && Def->getOperand(2).isImm() &&
+      Def->getOperand(3).isImm()) {
+    int64_t Imm8 = Def->getOperand(1).getImm();
+    int64_t Pos = Def->getOperand(2).getImm();
+    int64_t Len = Def->getOperand(3).getImm();
+    if (isInt<8>(Imm8) && Pos >= 0 && Pos < 64 && Len >= 1 && Len <= 64)
+      return static_cast<int64_t>(IA64::evalDepZImm(
+          Imm8, static_cast<unsigned>(Pos), static_cast<unsigned>(Len)));
+  }
   return std::nullopt;
 }
 

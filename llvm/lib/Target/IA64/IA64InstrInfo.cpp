@@ -114,6 +114,8 @@ static bool isNaTPropagatingReplayALU(unsigned Opc) {
   case IA64::EXTR:
   case IA64::EXTR_U:
   case IA64::DEP_Z:
+  case IA64::DEP_IMM1:
+  case IA64::DEP:
   case IA64::ZXT1:
   case IA64::ZXT2:
   case IA64::ZXT4:

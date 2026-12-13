@@ -26,6 +26,7 @@
 #include "IA64.h"
 #include "IA64InstrInfo.h"
 #include "IA64Subtarget.h"
+#include "MCTargetDesc/IA64BaseInfo.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/CodeGen/MFPropsModifier.h"
@@ -359,7 +360,6 @@ static BitProps computeRegBitProps(Register Reg, const MachineRegisterInfo &MRI,
     }
     return {0, 0};
   case IA64::DEP_Z:
-  case IA64::DEP_Z_IMM:
     if (DefMI->getNumOperands() >= 4 && DefMI->getOperand(2).isImm() &&
         DefMI->getOperand(3).isImm()) {
       int64_t Pos = DefMI->getOperand(2).getImm();
@@ -367,6 +367,19 @@ static BitProps computeRegBitProps(Register Reg, const MachineRegisterInfo &MRI,
       if (Pos >= 0 && Len >= 1 && Pos + Len <= 64) {
         uint8_t Z = static_cast<uint8_t>(64 - (Pos + Len));
         return {Z, Z};
+      }
+    }
+    return {0, 0};
+  case IA64::DEP_Z_IMM:
+    if (DefMI->getNumOperands() >= 4 && DefMI->getOperand(1).isImm() &&
+        DefMI->getOperand(2).isImm() && DefMI->getOperand(3).isImm()) {
+      int64_t Imm8 = DefMI->getOperand(1).getImm();
+      int64_t Pos = DefMI->getOperand(2).getImm();
+      int64_t Len = DefMI->getOperand(3).getImm();
+      if (isInt<8>(Imm8) && Pos >= 0 && Pos < 64 && Len >= 1 && Len <= 64) {
+        uint64_t Val = IA64::evalDepZImm(Imm8, static_cast<unsigned>(Pos),
+                                         static_cast<unsigned>(Len));
+        return propsFromImm(static_cast<int64_t>(Val));
       }
     }
     return {0, 0};
@@ -405,6 +418,8 @@ static BitProps computeRegBitProps(Register Reg, const MachineRegisterInfo &MRI,
           Z = std::min(P3.ZeroBits, AboveField);
         }
         uint8_t S = std::max(Z, std::min(P3.SignBits, AboveField));
+        if (Imm1 == -1 && AboveField == 0)
+          S = std::max(S, static_cast<uint8_t>(Len));
         return {Z, S};
       }
     }
@@ -793,6 +808,34 @@ static uint8_t getOperandDemandedBits(
     break;
   case IA64::SHLADD:
     IsBitPreservingOp = (OpIdx == 1 || OpIdx == 3) && isUnpredicated(UseMI);
+    break;
+  case IA64::DEP:
+    IsBitPreservingOp = (OpIdx == 2) && isUnpredicated(UseMI);
+    break;
+  case IA64::DEP_IMM1:
+    if (OpIdx == 2 && isUnpredicated(UseMI)) {
+      if (UseMI.getNumOperands() >= 5 && UseMI.getOperand(3).isImm() &&
+          UseMI.getOperand(4).isImm()) {
+        int64_t Pos = UseMI.getOperand(3).getImm();
+        int64_t Len = UseMI.getOperand(4).getImm();
+        if (Pos >= 0 && Pos < 64 && Len >= 1 && Len <= 64 && Pos + Len >= 64) {
+          uint8_t Cap = static_cast<uint8_t>(Pos);
+          if (Cap == 0)
+            return 0;
+          const MachineOperand &DstOp = UseMI.getOperand(0);
+          if (DstOp.isReg() && DstOp.isDef() && DstOp.getReg().isVirtual() &&
+              DstOp.getSubReg() == 0 && Visited.insert(&UseMI).second) {
+            --Budget;
+            TouchedMIs.push_back(&UseMI);
+            uint8_t OutD = getRegDemandedBits(DstOp.getReg(), MRI, Visited,
+                                              Depth + 1, Budget, TouchedMIs);
+            return std::min(Cap, OutD);
+          }
+          return Cap;
+        }
+      }
+      IsBitPreservingOp = true;
+    }
     break;
   default:
     break;

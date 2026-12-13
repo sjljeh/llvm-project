@@ -15,6 +15,7 @@
 #ifndef LLVM_LIB_TARGET_IA64_MCTARGETDESC_IA64BASEINFO_H
 #define LLVM_LIB_TARGET_IA64_MCTARGETDESC_IA64BASEINFO_H
 
+#include "llvm/Support/MathExtras.h"
 #include <cstdint>
 
 namespace llvm::IA64 {
@@ -402,6 +403,45 @@ inline void unpackBundle(uint64_t Lo64, uint64_t Hi64, uint8_t &Template,
   S0 = (Lo64 >> 5) & SlotBitMask;
   S1 = ((Lo64 >> 46) | ((Hi64 & 0x7FFFFFULL) << 18)) & SlotBitMask;
   S2 = (Hi64 >> 23) & SlotBitMask;
+}
+
+/// Evaluate IA-64 `dep.z r1 = imm8, pos6, len6` (Format I13, SDM Vol. 3).
+/// Requires Imm8 in [-128, 127], Pos in [0, 63], Len in [1, 64].
+inline uint64_t evalDepZImm(int64_t Imm8, unsigned Pos, unsigned Len) {
+  unsigned EffLen = (Pos + Len > 64u) ? (64u - Pos) : Len;
+  uint64_t FieldMask = (EffLen == 64u) ? ~0ULL : ((1ULL << EffLen) - 1ULL);
+  return (static_cast<uint64_t>(Imm8) & FieldMask) << Pos;
+}
+
+/// Match a 64-bit constant producible by a single 1-slot Format I13 instruction
+/// `dep.z r1 = imm8, pos6, len6` (Imm8 in [-128, 127], Pos in [0, 63],
+/// Len in [1, 64 - Pos]). Covers all contiguous 1-bit runs and all shifted
+/// sign-extended 8-bit immediates.
+inline bool matchDepZImm(uint64_t Val, int64_t &Imm8, unsigned &Pos,
+                         unsigned &Len) {
+  if (Val == 0) {
+    Imm8 = 0;
+    Pos = 0;
+    Len = 1;
+    return true;
+  }
+  unsigned T = static_cast<unsigned>(llvm::countr_zero(Val));
+  uint64_t S = Val >> T;
+  unsigned Width = 64u - static_cast<unsigned>(llvm::countl_zero(S));
+  if (S <= 0x7FULL) {
+    Imm8 = static_cast<int64_t>(S);
+    Pos = T;
+    Len = Width;
+    return true;
+  }
+  uint64_t Hi = S >> 7;
+  if (llvm::isMask_64(Hi)) {
+    Imm8 = static_cast<int64_t>(S & 0x7FULL) - 128;
+    Pos = T;
+    Len = Width;
+    return true;
+  }
+  return false;
 }
 
 /// Relocation expression specifiers for MCSpecifierExpr / IA64MCAsmInfo
