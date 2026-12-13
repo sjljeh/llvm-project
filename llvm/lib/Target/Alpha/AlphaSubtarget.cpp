@@ -17,6 +17,7 @@
 #include "llvm/CodeGen/MachineScheduler.h"
 
 #define GET_SUBTARGETINFO_TARGET_DESC
+#define DEBUG_TYPE "alpha-subtarget"
 #define GET_SUBTARGETINFO_CTOR
 #include "AlphaGenSubtargetInfo.inc"
 

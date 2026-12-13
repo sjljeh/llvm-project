@@ -38,7 +38,7 @@ AlphaTargetELFStreamer::AlphaTargetELFStreamer(MCStreamer &S)
     : AlphaTargetStreamer(S) {}
 
 void AlphaTargetELFStreamer::emitDirectiveUsePV(MCSymbol *Sym, StringRef Kind) {
-  auto *ESym = cast<MCSymbolELF>(Sym);
+  auto *ESym = static_cast<MCSymbolELF *>(Sym);
   unsigned Other = 0;
   if (Kind.equals_insensitive("std"))
     Other = ELF::STO_ALPHA_STD_GPLOAD;
