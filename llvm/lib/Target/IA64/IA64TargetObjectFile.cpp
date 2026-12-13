@@ -183,6 +183,7 @@ void IA64WinCOFFTargetObjectFile::initialize(MCContext &Ctx,
                                              const TargetMachine &TM,
                                              const Module &M) {
   TargetLoweringObjectFileCOFF::initialize(Ctx, TM, M);
+  LocalFunctionSymbols.clear();
 
   SSThreshold = readSmallDataLimit(M, /*DefaultLimit=*/8);
   IsLargeCodeModel = (TM.getCodeModel() == CodeModel::Large);
@@ -198,6 +199,27 @@ void IA64WinCOFFTargetObjectFile::initialize(MCContext &Ctx,
   SmallRODataSection = getContext().getCOFFSection(
       ".srdata", COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
                      COFF::IMAGE_SCN_MEM_READ | COFF::IMAGE_SCN_GPREL);
+}
+
+MCSymbol *IA64WinCOFFTargetObjectFile::getTargetSymbol(
+    const GlobalValue *GV, const TargetMachine &TM) const {
+  // A C static function named data otherwise gets the code-entry symbol .data,
+  // colliding with the COFF section symbol. Internal definitions need no public
+  // spelling: give their descriptors unique private names, and let normal
+  // IA-64 lowering derive the corresponding dot-prefixed code symbols. Keep
+  // explicit COMDAT leaders unchanged so their group keys remain consistent.
+  const auto *F = dyn_cast<Function>(GV);
+  if (F && F->hasInternalLinkage() && !F->hasComdat()) {
+    MCSymbol *&Sym = LocalFunctionSymbols[GV];
+    if (!Sym)
+      // Intern the name: the COFF streamer looks up the descriptor again when
+      // it closes the dot-prefixed procedure. An uninterned temporary would
+      // leave address-taking references bound to a different, undefined symbol.
+      Sym = getContext().createBlockSymbol(
+          "ia64_func" + Twine(LocalFunctionSymbols.size()), /*AlwaysEmit=*/true);
+    return Sym;
+  }
+  return nullptr;
 }
 
 bool IA64WinCOFFTargetObjectFile::isInSmallSection(uint64_t Size) const {
@@ -277,7 +299,7 @@ static MCSection *rekeyIA64FunctionCOMDAT(MCContext &Ctx, MCSection *Sec,
   // `.foo` so the COMDAT leader symbol lives in `.text` and never collides with
   // the `.rdata` Plabel COMDAT `foo`.
   StringRef BaseName = COFFSec->getCOMDATSymbol()->getName();
-  if (isa<Function>(GO) && GO->hasPrivateLinkage())
+  if (isa<Function>(GO) && GO->hasLocalLinkage())
     BaseName = TM.getSymbol(GO)->getName();
   if (IA64MCInstLower::isCodeOnlyDotSymbol(BaseName))
     return Sec;

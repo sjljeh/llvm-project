@@ -18,13 +18,13 @@ int alpha_try_catch() {
   }
 }
 
-// The NT Alpha C++ runtime (__CxxFrameHandler) reads the EH state from
+// The NT Alpha C++ runtime (_CxxFrameHandler) reads the EH state from
 // the { ULONG State; PVOID Rfp; } EH context record at EstablisherFrame +
 // FuncInfo.EHContextDelta and calls funclets with Rfp in $1.
 
 // ASM-LABEL: "?alpha_try_catch@@YAHXZ":
 // ASM: .seh_proc "?alpha_try_catch@@YAHXZ"
-// ASM: .seh_handler __CxxFrameHandler, @unwind, @except
+// ASM: .seh_handler _CxxFrameHandler, @unwind, @except
 // ASM: lda $30,-48($30)
 // ASM-NEXT: stq $15,0($30)
 // ASM-NEXT: stq $26,40($30)
@@ -93,7 +93,7 @@ int alpha_try_catch() {
 // OBJ: Section (6) .pdata {
 // OBJ-NEXT: 0x0 IMAGE_REL_ALPHA_REFLONG .text
 // OBJ-NEXT: 0x4 IMAGE_REL_ALPHA_REFLONG .text
-// OBJ-NEXT: 0x8 IMAGE_REL_ALPHA_REFLONG __CxxFrameHandler
+// OBJ-NEXT: 0x8 IMAGE_REL_ALPHA_REFLONG _CxxFrameHandler
 // OBJ-NEXT: 0xC IMAGE_REL_ALPHA_REFLONG $cppxdata$?alpha_try_catch@@YAHXZ
 // OBJ-NEXT: 0x10 IMAGE_REL_ALPHA_REFLONG .text
 // OBJ-NEXT: 0x14 IMAGE_REL_ALPHA_REFLONG .text
@@ -115,4 +115,4 @@ int alpha_try_catch() {
 // ROUNDTRIP-NEXT: IMAGE_REL_ALPHA_REFLO $ehgcr_0_3
 // ROUNDTRIP: Section (4) .xdata
 // ROUNDTRIP: Section (6) .pdata
-// ROUNDTRIP: IMAGE_REL_ALPHA_REFLONG __CxxFrameHandler
+// ROUNDTRIP: IMAGE_REL_ALPHA_REFLONG _CxxFrameHandler

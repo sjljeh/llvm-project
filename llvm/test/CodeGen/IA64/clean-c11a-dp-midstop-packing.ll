@@ -5,9 +5,9 @@
 ; RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=poulson -O2 -verify-machineinstrs < %s \
 ; RUN:   | FileCheck %s --check-prefixes=POULSON,COMMON
 ; RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=itanium2 -O2 -verify-machineinstrs < %s -o %t.it2.s
-; RUN: llvm-ias -N so %t.it2.s -o %t.it2.obj
+; RUN: llvm-ias -N so -F COFF32_PLUS %t.it2.s -o %t.it2.obj
 ; RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=poulson -O2 -verify-machineinstrs < %s -o %t.poulson.s
-; RUN: llvm-ias -N so %t.poulson.s -o %t.poulson.obj
+; RUN: llvm-ias -N so -F COFF32_PLUS %t.poulson.s -o %t.poulson.obj
 ; RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=itanium2 -O2 -filetype=obj < %s -o %t.direct.obj
 ; RUN: llvm-readobj --unwind %t.direct.obj | FileCheck %s --check-prefix=UNWIND
 

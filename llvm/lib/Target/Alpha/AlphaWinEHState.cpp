@@ -103,7 +103,7 @@ static bool usesLegacyCxxFrameHandler(const Function &F) {
     return false;
   const auto *PerFn =
       dyn_cast<Function>(F.getPersonalityFn()->stripPointerCasts());
-  return PerFn && PerFn->getName() == "__CxxFrameHandler" &&
+  return PerFn && isLegacyMSVCCXXPersonalityName(PerFn->getName()) &&
          classifyEHPersonality(PerFn) == EHPersonality::MSVC_CXX;
 }
 

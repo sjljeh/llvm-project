@@ -43,6 +43,9 @@ const EHPersonality EHPersonality::MSVC_C_specific_handler = {
     "__C_specific_handler", nullptr};
 const EHPersonality EHPersonality::MSVC_CxxFrameHandler = {
     "__CxxFrameHandler", nullptr};
+// NT 4.0 Alpha's msvcrt.dll exports the same handler with one underscore.
+const EHPersonality EHPersonality::MSVC_CxxFrameHandler_Alpha = {
+    "_CxxFrameHandler", nullptr};
 const EHPersonality EHPersonality::MSVC_CxxFrameHandler3 = {
     "__CxxFrameHandler3", nullptr};
 const EHPersonality EHPersonality::MSVC_CxxFrameHandler4 = {
@@ -63,7 +66,8 @@ static const EHPersonality &getCPersonality(const TargetInfo &Target,
     // targets use __CxxFrameHandler3.
     if ((T.isAlpha() || T.isMIPS() || T.isPPC32()) &&
         !T.usesNTRISCTableUnwind())
-      return EHPersonality::MSVC_CxxFrameHandler;
+      return T.isAlpha() ? EHPersonality::MSVC_CxxFrameHandler_Alpha
+                         : EHPersonality::MSVC_CxxFrameHandler;
     bool UseFH4 = CGOpts.MSVCCXXEH4Specified
                       ? CGOpts.MSVCCXXEH4
                       : (T.getArch() == llvm::Triple::x86_64 &&

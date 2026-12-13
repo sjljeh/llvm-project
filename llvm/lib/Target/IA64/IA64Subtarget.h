@@ -29,6 +29,7 @@ namespace llvm {
 class IA64TargetMachine;
 class LibcallLoweringInfo;
 
+/// IA-64 target nodes built with getMemIntrinsicNode carry a memory operand.
 class IA64SelectionDAGInfo final : public SelectionDAGTargetInfo {
 public:
   bool isTargetMemoryOpcode(unsigned Opcode) const override {

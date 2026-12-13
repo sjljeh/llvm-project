@@ -126,6 +126,13 @@ public:
   }
 
   bool LSRWithInstrQueries() const override { return true; }
+  // Relative lookup tables hold 32-bit symbol differences, which IA-64 COFF
+  // cannot relocate (the object writer rejects them).
+  bool shouldBuildRelLookupTables() const override {
+    if (getTLI()->getTargetMachine().getTargetTriple().isOSBinFormatCOFF())
+      return false;
+    return BasicTTIImplBase<IA64TTIImpl>::shouldBuildRelLookupTables();
+  }
   bool isNumRegsMajorCostOfLSR() const override { return false; }
   bool shouldDropLSRSolutionIfLessProfitable() const override { return true; }
 

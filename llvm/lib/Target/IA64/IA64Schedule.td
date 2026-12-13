@@ -101,6 +101,7 @@ def WriteFPMisc   : SchedWrite; // F3 (fselect), F8 (fmin/fmax), F9 (fmerge/flog
 def WriteFPCmp    : SchedWrite; // F4 (fcmp), F5 (fclass) (primary predicate def)
 def WriteFPCmp2   : SchedWrite; // Secondary FP predicate def (0 uops, 0 res)
 def WriteFPRec    : SchedWrite; // F6 (frcpa), F7 (frsqrta) (primary FR def)
+def WriteDivRem2  : SchedWrite; // Secondary integer div/rem result (0 uops)
 
 // Branch, extended-slot, system, and NOP writes.
 def WriteBr       : SchedWrite; // B1-B5, X3-X4: branches, calls, returns
@@ -173,6 +174,7 @@ let SchedModel = Itanium1Model in {
   def : WriteRes<WriteFPCmp,    [It1UnitF]> { let Latency = 2; }
   def : WriteRes<WriteFPCmp2,   []>         { let Latency = 2; let NumMicroOps = 0; }
   def : WriteRes<WriteFPRec,    [It1UnitF]> { let Latency = 5; }
+  def : WriteRes<WriteDivRem2,  []> { let Latency = 5; let NumMicroOps = 0; }
 
   // Branch, X-unit, system, NOP.
   def : WriteRes<WriteBr,       [It1UnitB]> { let Latency = 1; let EndGroup = 1; }
@@ -249,6 +251,7 @@ let SchedModel = Itanium2Model in {
   def : WriteRes<WriteFPCmp,    [It2UnitF]>   { let Latency = 2; }
   def : WriteRes<WriteFPCmp2,   []>           { let Latency = 2; let NumMicroOps = 0; }
   def : WriteRes<WriteFPRec,    [It2UnitF]>   { let Latency = 4; }
+  def : WriteRes<WriteDivRem2,  []> { let Latency = 4; let NumMicroOps = 0; }
 
   // Branch, X-unit, system, NOP.
   def : WriteRes<WriteBr,       [It2UnitB]>   { let Latency = 1; let EndGroup = 1; }
@@ -320,6 +323,7 @@ let SchedModel = MontecitoModel in {
   def : WriteRes<WriteFPCmp,    [MontUnitF]>   { let Latency = 2; }
   def : WriteRes<WriteFPCmp2,   []>            { let Latency = 2; let NumMicroOps = 0; }
   def : WriteRes<WriteFPRec,    [MontUnitF]>   { let Latency = 4; }
+  def : WriteRes<WriteDivRem2,  []> { let Latency = 4; let NumMicroOps = 0; }
 
   def : WriteRes<WriteBr,       [MontUnitB]>   { let Latency = 1; let EndGroup = 1; }
   def : WriteRes<WriteMovl,     [MontUnitI]>   { let Latency = 1; let NumMicroOps = 2; }
@@ -390,6 +394,7 @@ let SchedModel = TukwilaModel in {
   def : WriteRes<WriteFPCmp,    [TukUnitF]>   { let Latency = 2; }
   def : WriteRes<WriteFPCmp2,   []>           { let Latency = 2; let NumMicroOps = 0; }
   def : WriteRes<WriteFPRec,    [TukUnitF]>   { let Latency = 4; }
+  def : WriteRes<WriteDivRem2,  []> { let Latency = 4; let NumMicroOps = 0; }
 
   def : WriteRes<WriteBr,       [TukUnitB]>   { let Latency = 1; let EndGroup = 1; }
   def : WriteRes<WriteMovl,     [TukUnitI]>   { let Latency = 1; let NumMicroOps = 2; }
@@ -471,6 +476,7 @@ let SchedModel = PoulsonModel in {
   def : WriteRes<WriteFPCmp,    [PoulsonUnitF]>     { let Latency = 3; }
   def : WriteRes<WriteFPCmp2,   []>                 { let Latency = 3; let NumMicroOps = 0; }
   def : WriteRes<WriteFPRec,    [PoulsonUnitF]>     { let Latency = 6; }
+  def : WriteRes<WriteDivRem2,  []> { let Latency = 6; let NumMicroOps = 0; }
 
   // Branch, X-unit, system, squashed N-port NOP.
   def : WriteRes<WriteBr,       [PoulsonUnitB]>     { let Latency = 1; let EndGroup = 1; }

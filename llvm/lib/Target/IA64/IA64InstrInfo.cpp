@@ -898,12 +898,12 @@ bool IA64InstrInfo::analyzeBranch(MachineBasicBlock &MBB,
       return true;
 
     if (IsCounted) {
-      if (CondBr)
-        return true; // Multiple conditional branches.
-      // Reject degenerate counted branches targeting the fallthrough block so
-      // generic branch-folding / updateTerminator never elide the ar.lc
-      // decrement.
-      if (MBB.isLayoutSuccessor(Target))
+      // Expose single-block counted loops to MachinePipeliner. Their backedge
+      // cannot become a layout fallthrough, so generic branch folding cannot
+      // discard the ar.lc decrement. Keep other counted branches opaque,
+      // independently of layout: testing isLayoutSuccessor here makes branch
+      // analysis inconsistent when MachineBlockPlacement reorders blocks.
+      if (CondBr || Target != &MBB || MBB.succ_size() != 2)
         return true;
       CondBr = MI;
       TBB = Target;
@@ -928,12 +928,6 @@ bool IA64InstrInfo::analyzeBranch(MachineBasicBlock &MBB,
         MI->eraseFromParent();
         return false;
       }
-
-      // Reject degenerate counted branch whose fallthrough target equals its
-      // taken target so BranchFolding cannot fold away the ar.lc decrement.
-      if (CondBr && Cond.size() == 2 && Cond[0].isImm() && Cond[1].isReg() &&
-          Cond[1].getReg() == IA64::AR65 && Target == TBB)
-        return true;
 
       UncondBr = MI;
       if (CondBr)

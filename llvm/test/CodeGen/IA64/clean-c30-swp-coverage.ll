@@ -9,7 +9,7 @@
 ; RUN: llc -mtriple=ia64-unknown-linux-gnu -mcpu=itanium2 -mattr=+reserve-f32-f127 -O2 -verify-machineinstrs < %s \
 ; RUN:   | FileCheck %s --check-prefix=NOF32
 ; RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=itanium2 -O2 -verify-machineinstrs < %s -o %t.win.s
-; RUN: llvm-ias -N so %t.win.s -o %t.win.obj
+; RUN: llvm-ias -N so -F COFF32_PLUS %t.win.s -o %t.win.obj
 ; RUN: llvm-readobj --unwind %t.win.obj | FileCheck %s --check-prefix=UNWIND-WIN
 ; RUN: llc -mtriple=ia64-unknown-linux-gnu -mcpu=itanium2 -O2 -verify-machineinstrs < %s -o %t.elf.s
 ; RUN: llvm-mc -triple=ia64-unknown-linux-gnu -filetype=obj %t.elf.s -o %t.elf.obj

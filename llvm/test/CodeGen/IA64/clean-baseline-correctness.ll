@@ -11,7 +11,7 @@
 ; RUN: llc -mtriple=ia64-pc-windows-msvc -O2 -enable-new-pm -verify-machineinstrs < %s \
 ; RUN:   | FileCheck %s --check-prefix=WINNPM
 ; RUN: llc -mtriple=ia64-pc-windows-msvc -O2 -verify-machineinstrs < %s -o %t.s
-; RUN: llvm-ias -N so %t.s -o %t.obj
+; RUN: llvm-ias -N so -F COFF32_PLUS %t.s -o %t.obj
 
 ; 1. WinCOFF InternalSymbolPrefix "$L": functions starting with 'L' have `.L*`
 ;    code symbols that must never collide with internal basic-block labels.
@@ -152,7 +152,7 @@ define internal i64 @local_callee() noinline {
 
 define i64 @returning_call_no_sentinel() {
 ; WINCGP-LABEL: .returning_call_no_sentinel:
-; WINCGP:       br.call.sptk.many b0 = .local_callee
+; WINCGP:       br.call.sptk.many b0 = .$Lia64_func{{[0-9]+}}
 ; WINCGP:       br.ret.sptk.many b0
 ; WINCGP-NOT:   break.m 0
 ; WINCGP:       .endp .returning_call_no_sentinel

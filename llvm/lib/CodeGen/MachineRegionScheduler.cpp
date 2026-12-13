@@ -2771,7 +2771,8 @@ bool MachineRegionSchedulerImpl::canMergeSiblingOperands(
   for (unsigned K = 0, E = IA.getNumOperands(); K != E; ++K) {
     const MachineOperand &MOA = IA.getOperand(K);
     const MachineOperand &MOB = IB.getOperand(K);
-    if (MOA.isRegMask() || MOB.isRegMask() || MOA.isTied() || MOB.isTied())
+    if (MOA.isRegMask() || MOB.isRegMask() || (MOA.isReg() && MOA.isTied()) ||
+        (MOB.isReg() && MOB.isTied()))
       return false;
 
     if (MOA.isReg() || MOB.isReg()) {
