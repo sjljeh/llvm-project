@@ -2206,6 +2206,14 @@ static bool runIA64ExpandPseudo(MachineFunction &MF) {
         break;
       }
 
+      case IA64::PSEUDO_PAR_CMP_RR:
+      case IA64::PSEUDO_PAR_CMP_IR:
+      case IA64::PSEUDO_PAR_CMP_Z:
+      case IA64::PSEUDO_PAR_TBIT:
+      case IA64::PSEUDO_PAR_PRED:
+        Changed |= STI.getInstrInfo()->expandParallelCmpPseudo(MI);
+        break;
+
       default:
         // Replace dead or unused secondary compare predicate outputs with p0
         // while preserving IA-64's strict architectural invariant p1 != p2.
@@ -2274,8 +2282,10 @@ static bool runIA64ExpandPseudo(MachineFunction &MF) {
                   MI.removeOperand(Idx);
               }
             };
+            const bool TracksLive = MF.getRegInfo().tracksLiveness();
             if (!isRotPred(P1.getReg()) &&
-                (P1.isDead() || isPredUnusedAfter(P1.getReg().asMCReg()))) {
+                (TracksLive ? isPredUnusedAfter(P1.getReg().asMCReg())
+                            : P1.isDead())) {
               Register OldP1 = P1.getReg();
               P1.setReg(IA64::P0);
               P1.setIsDead(true);
@@ -2283,8 +2293,8 @@ static bool runIA64ExpandPseudo(MachineFunction &MF) {
               dropImplicitPreservationUse(OldP1);
               Changed = true;
             } else if (!isRotPred(P2.getReg()) &&
-                       (P2.isDead() ||
-                        isPredUnusedAfter(P2.getReg().asMCReg()))) {
+                       (TracksLive ? isPredUnusedAfter(P2.getReg().asMCReg())
+                                   : P2.isDead())) {
               Register OldP2 = P2.getReg();
               P2.setReg(IA64::P0);
               P2.setIsDead(true);

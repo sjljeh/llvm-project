@@ -56,6 +56,8 @@ STATISTIC(NumRedundantExtElimDemanded,
           "Number of redundant sxt/zxt/addp4 extensions eliminated via demanded bits");
 STATISTIC(NumComparesNarrowedToCmp4,
           "Number of 64-bit cmp.* instructions narrowed to 32-bit cmp4.*");
+STATISTIC(NumSignBitSxtFoldedToTbit,
+          "Number of sxt1/sxt2/extr sign-bit compares folded to tbit");
 STATISTIC(NumCmp4ExtOperandsBypassed,
           "Number of same-BB 32-bit extension operands bypassed into cmp4.*");
 
@@ -847,6 +849,40 @@ static uint8_t getOperandDemandedBits(
         return static_cast<uint8_t>(Len);
     }
     return 64;
+  case IA64::TBIT_Z:
+  case IA64::TBIT_Z_UNC:
+  case IA64::TBIT_Z_AND:
+  case IA64::TBIT_NZ_AND:
+  case IA64::TBIT_Z_OR:
+  case IA64::TBIT_NZ_OR:
+  case IA64::TBIT_Z_OR_ANDCM:
+  case IA64::TBIT_NZ_OR_ANDCM:
+  case IA64::PSEUDO_PAR_TBIT:
+    if (OpIdx == 2 && UseMI.getNumOperands() >= 4 &&
+        UseMI.getOperand(3).isImm()) {
+      int64_t Pos = UseMI.getOperand(3).getImm();
+      if (Pos >= 0 && Pos < 64)
+        return static_cast<uint8_t>(Pos + 1);
+    }
+    return 64;
+  case IA64::PSEUDO_PAR_CMP_RR:
+    if ((OpIdx == 2 || OpIdx == 3) && UseMI.getNumOperands() >= 5 &&
+        UseMI.getOperand(4).isImm() &&
+        isCmp4Opcode(static_cast<unsigned>(UseMI.getOperand(4).getImm())))
+      return 32;
+    return 64;
+  case IA64::PSEUDO_PAR_CMP_IR:
+    if (OpIdx == 3 && UseMI.getNumOperands() >= 5 &&
+        UseMI.getOperand(4).isImm() &&
+        isCmp4Opcode(static_cast<unsigned>(UseMI.getOperand(4).getImm())))
+      return 32;
+    return 64;
+  case IA64::PSEUDO_PAR_CMP_Z:
+    if (OpIdx == 2 && UseMI.getNumOperands() >= 4 &&
+        UseMI.getOperand(3).isImm() &&
+        isCmp4Opcode(static_cast<unsigned>(UseMI.getOperand(3).getImm())))
+      return 32;
+    return 64;
   default:
     break;
   }
@@ -1082,8 +1118,21 @@ static bool narrowComparesToCmp4(MachineFunction &MF,
 
   for (MachineBasicBlock &MBB : MF) {
     for (MachineInstr &MI : MBB) {
+      unsigned Opc = MI.getOpcode();
+      bool IsParPseudo = (Opc == IA64::PSEUDO_PAR_CMP_RR ||
+                          Opc == IA64::PSEUDO_PAR_CMP_IR ||
+                          Opc == IA64::PSEUDO_PAR_CMP_Z);
+      unsigned QueryOpc = Opc;
+      unsigned PseudoOpcIdx = 0;
+      if (IsParPseudo) {
+        PseudoOpcIdx = (Opc == IA64::PSEUDO_PAR_CMP_Z) ? 3 : 4;
+        if (MI.getNumOperands() <= PseudoOpcIdx ||
+            !MI.getOperand(PseudoOpcIdx).isImm())
+          continue;
+        QueryOpc = static_cast<unsigned>(MI.getOperand(PseudoOpcIdx).getImm());
+      }
       CmpNarrowInfo Info;
-      if (!getCmp64NarrowInfo(MI.getOpcode(), Info))
+      if (!getCmp64NarrowInfo(QueryOpc, Info))
         continue;
 
       BitProps PropsA = {0, 0};
@@ -1151,9 +1200,351 @@ static bool narrowComparesToCmp4(MachineFunction &MF,
       }
 
       if (CanNarrow) {
-        MI.setDesc(TII.get(Info.Cmp4Opc));
+        if (IsParPseudo)
+          MI.getOperand(PseudoOpcIdx).setImm(Info.Cmp4Opc);
+        else
+          MI.setDesc(TII.get(Info.Cmp4Opc));
         ++NumComparesNarrowedToCmp4;
         Changed = true;
+      }
+    }
+  }
+  return Changed;
+}
+
+/// Fold sign-bit comparisons against 0 or -1 on narrow sign-extensions
+/// (`sxt1`, `sxt2`, `extr`) directly into single-cycle `tbit.z`/`tbit.nz` on
+/// the pre-extended source register. NaT propagation is identical (Intel SDM
+/// Vol. 3). `sxt4` is intentionally left for UnitA `cmp4.lt` (4 slots/cycle).
+static bool foldSignBitSxtComparesToTbit(MachineFunction &MF,
+                                         const TargetInstrInfo &TII,
+                                         MachineRegisterInfo &MRI) {
+  struct SignCmpMatch {
+    Register ValReg;
+    unsigned NewOpc = 0; // Hardware TBIT_* opcode (or inner opc for pseudo)
+    bool IsCmp4 = false;
+    bool SwapPredDests = false;
+    bool IsParPseudo = false;
+    bool IsFormatA7 = false;
+  };
+
+  auto isZeroGR = [&](const MachineOperand &MO) -> bool {
+    if (!MO.isReg() || MO.isUndef() || MO.getSubReg() != 0)
+      return false;
+    Register R = MO.getReg();
+    if (R == IA64::R0)
+      return true;
+    if (!R.isVirtual())
+      return false;
+    SmallPtrSet<const MachineInstr *, 16> Vis;
+    unsigned Budget = 16;
+    return computeRegBitProps(R, MRI, Vis, 0, Budget).ZeroBits == 64;
+  };
+
+  auto matchSignBitCmp = [&](const MachineInstr &MI, SignCmpMatch &Out) -> bool {
+    unsigned Opc = MI.getOpcode();
+    switch (Opc) {
+    case IA64::CMP_LT:
+    case IA64::CMP_LT_UNC:
+    case IA64::CMP4_LT:
+    case IA64::CMP4_LT_UNC: {
+      if (MI.getNumOperands() < 5)
+        return false;
+      const MachineOperand &Op2 = MI.getOperand(2);
+      const MachineOperand &Op3 = MI.getOperand(3);
+      if (!Op2.isReg() || Op2.isUndef() || Op2.getSubReg() != 0 ||
+          !Op2.getReg().isVirtual() || !isZeroGR(Op3))
+        return false;
+      // p0 = (r < 0) = (bit == 1), p1 = (r >= 0) = (bit == 0)
+      // => tbit.z[.unc] p1, p0 = src, signBit.
+      Out.ValReg = Op2.getReg();
+      Out.IsCmp4 = (Opc == IA64::CMP4_LT || Opc == IA64::CMP4_LT_UNC);
+      Out.NewOpc = (Opc == IA64::CMP_LT || Opc == IA64::CMP4_LT)
+                       ? IA64::TBIT_Z
+                       : IA64::TBIT_Z_UNC;
+      Out.SwapPredDests = true;
+      return true;
+    }
+    case IA64::CMP_LT_IMM:
+    case IA64::CMP_LT_UNC_IMM:
+    case IA64::CMP4_LT_IMM:
+    case IA64::CMP4_LT_UNC_IMM: {
+      if (MI.getNumOperands() < 5)
+        return false;
+      const MachineOperand &Op2 = MI.getOperand(2);
+      const MachineOperand &Op3 = MI.getOperand(3);
+      if (!Op2.isImm() || Op2.getImm() != -1 || !Op3.isReg() || Op3.isUndef() ||
+          Op3.getSubReg() != 0 || !Op3.getReg().isVirtual())
+        return false;
+      // p0 = (-1 < r) = (r >= 0) = (bit == 0), p1 = (r < 0) = (bit == 1)
+      // => tbit.z[.unc] p0, p1 = src, signBit.
+      Out.ValReg = Op3.getReg();
+      Out.IsCmp4 = (Opc == IA64::CMP4_LT_IMM || Opc == IA64::CMP4_LT_UNC_IMM);
+      Out.NewOpc = (Opc == IA64::CMP_LT_IMM || Opc == IA64::CMP4_LT_IMM)
+                       ? IA64::TBIT_Z
+                       : IA64::TBIT_Z_UNC;
+      Out.SwapPredDests = false;
+      return true;
+    }
+    case IA64::CMP_GT_AND_Z:
+    case IA64::CMP4_GT_AND_Z:
+    case IA64::CMP_LE_AND_Z:
+    case IA64::CMP4_LE_AND_Z:
+    case IA64::CMP_GT_OR_Z:
+    case IA64::CMP4_GT_OR_Z:
+    case IA64::CMP_LE_OR_Z:
+    case IA64::CMP4_LE_OR_Z:
+    case IA64::CMP_GT_OR_ANDCM_Z:
+    case IA64::CMP4_GT_OR_ANDCM_Z:
+    case IA64::CMP_LE_OR_ANDCM_Z:
+    case IA64::CMP4_LE_OR_ANDCM_Z: {
+      if (MI.getNumOperands() < 4)
+        return false;
+      const MachineOperand &Op2 = MI.getOperand(2);
+      if (!Op2.isReg() || Op2.isUndef() || Op2.getSubReg() != 0 ||
+          !Op2.getReg().isVirtual())
+        return false;
+      Out.ValReg = Op2.getReg();
+      Out.IsFormatA7 = true;
+      switch (Opc) {
+      case IA64::CMP_GT_AND_Z:
+        Out.NewOpc = IA64::TBIT_NZ_AND;
+        break;
+      case IA64::CMP4_GT_AND_Z:
+        Out.IsCmp4 = true;
+        Out.NewOpc = IA64::TBIT_NZ_AND;
+        break;
+      case IA64::CMP_LE_AND_Z:
+        Out.NewOpc = IA64::TBIT_Z_AND;
+        break;
+      case IA64::CMP4_LE_AND_Z:
+        Out.IsCmp4 = true;
+        Out.NewOpc = IA64::TBIT_Z_AND;
+        break;
+      case IA64::CMP_GT_OR_Z:
+        Out.NewOpc = IA64::TBIT_NZ_OR;
+        break;
+      case IA64::CMP4_GT_OR_Z:
+        Out.IsCmp4 = true;
+        Out.NewOpc = IA64::TBIT_NZ_OR;
+        break;
+      case IA64::CMP_LE_OR_Z:
+        Out.NewOpc = IA64::TBIT_Z_OR;
+        break;
+      case IA64::CMP4_LE_OR_Z:
+        Out.IsCmp4 = true;
+        Out.NewOpc = IA64::TBIT_Z_OR;
+        break;
+      case IA64::CMP_GT_OR_ANDCM_Z:
+        Out.NewOpc = IA64::TBIT_NZ_OR_ANDCM;
+        break;
+      case IA64::CMP4_GT_OR_ANDCM_Z:
+        Out.IsCmp4 = true;
+        Out.NewOpc = IA64::TBIT_NZ_OR_ANDCM;
+        break;
+      case IA64::CMP_LE_OR_ANDCM_Z:
+        Out.NewOpc = IA64::TBIT_Z_OR_ANDCM;
+        break;
+      case IA64::CMP4_LE_OR_ANDCM_Z:
+        Out.IsCmp4 = true;
+        Out.NewOpc = IA64::TBIT_Z_OR_ANDCM;
+        break;
+      default:
+        return false;
+      }
+      return true;
+    }
+    case IA64::PSEUDO_PAR_CMP_Z: {
+      if (MI.getNumOperands() < 4 || !MI.getOperand(3).isImm())
+        return false;
+      const MachineOperand &Op2 = MI.getOperand(2);
+      if (!Op2.isReg() || Op2.isUndef() || Op2.getSubReg() != 0 ||
+          !Op2.getReg().isVirtual())
+        return false;
+      unsigned InnerOpc = static_cast<unsigned>(MI.getOperand(3).getImm());
+      Out.ValReg = Op2.getReg();
+      Out.IsParPseudo = true;
+      switch (InnerOpc) {
+      case IA64::CMP_GT_AND_Z:
+        Out.NewOpc = IA64::TBIT_NZ_AND;
+        return true;
+      case IA64::CMP4_GT_AND_Z:
+        Out.IsCmp4 = true;
+        Out.NewOpc = IA64::TBIT_NZ_AND;
+        return true;
+      case IA64::CMP_LE_AND_Z:
+        Out.NewOpc = IA64::TBIT_Z_AND;
+        return true;
+      case IA64::CMP4_LE_AND_Z:
+        Out.IsCmp4 = true;
+        Out.NewOpc = IA64::TBIT_Z_AND;
+        return true;
+      case IA64::CMP_GT_OR_Z:
+        Out.NewOpc = IA64::TBIT_NZ_OR;
+        return true;
+      case IA64::CMP4_GT_OR_Z:
+        Out.IsCmp4 = true;
+        Out.NewOpc = IA64::TBIT_NZ_OR;
+        return true;
+      case IA64::CMP_LE_OR_Z:
+        Out.NewOpc = IA64::TBIT_Z_OR;
+        return true;
+      case IA64::CMP4_LE_OR_Z:
+        Out.IsCmp4 = true;
+        Out.NewOpc = IA64::TBIT_Z_OR;
+        return true;
+      default:
+        return false;
+      }
+    }
+    default:
+      return false;
+    }
+  };
+
+  bool Changed = false;
+  for (MachineBasicBlock &MBB : MF) {
+    for (auto It = MBB.begin(), End = MBB.end(); It != End;) {
+      MachineInstr &MI = *It++;
+      SignCmpMatch Match;
+      if (!matchSignBitCmp(MI, Match))
+        continue;
+
+      // Strip intermediate copies to locate an unpredicated SXT1 / SXT2 / EXTR.
+      Register CurReg = Match.ValReg;
+      MachineInstr *DefMI = nullptr;
+      for (unsigned Step = 0; Step < 4 && CurReg.isVirtual(); ++Step) {
+        MachineInstr *Cand = MRI.getUniqueVRegDef(CurReg);
+        if (!Cand)
+          break;
+        if (Cand->isCopy() && Cand->getNumOperands() >= 2 &&
+            Cand->getOperand(0).getSubReg() == 0 &&
+            Cand->getOperand(1).isReg() && !Cand->getOperand(1).isUndef() &&
+            Cand->getOperand(1).getSubReg() == 0 &&
+            Cand->getOperand(1).getReg().isVirtual()) {
+          CurReg = Cand->getOperand(1).getReg();
+          continue;
+        }
+        DefMI = Cand;
+        break;
+      }
+      if (!DefMI || !isUnpredicated(*DefMI))
+        continue;
+
+      unsigned SignBit = 0;
+      uint8_t ExtWidth = 0;
+      unsigned DefOpc = DefMI->getOpcode();
+      if (DefOpc == IA64::SXT1) {
+        SignBit = 7;
+        ExtWidth = 8;
+      } else if (DefOpc == IA64::SXT2) {
+        SignBit = 15;
+        ExtWidth = 16;
+      } else if (DefOpc == IA64::EXTR && DefMI->getNumOperands() >= 4 &&
+                 DefMI->getOperand(2).isImm() && DefMI->getOperand(3).isImm()) {
+        int64_t Pos = DefMI->getOperand(2).getImm();
+        int64_t Len = DefMI->getOperand(3).getImm();
+        if (Pos < 0 || Len < 1 || Pos + Len > 64)
+          continue;
+        unsigned EffLen =
+            Match.IsCmp4 ? std::min<unsigned>(static_cast<unsigned>(Len), 32u)
+                         : static_cast<unsigned>(Len);
+        if (static_cast<unsigned>(Pos) + EffLen > 64u)
+          continue;
+        SignBit = static_cast<unsigned>(Pos) + EffLen - 1u;
+      } else {
+        continue;
+      }
+
+      if (DefMI->getNumOperands() < 2)
+        continue;
+      const MachineOperand &SrcOp = DefMI->getOperand(1);
+      if (!SrcOp.isReg() || SrcOp.isUndef() || SrcOp.getSubReg() != 0)
+        continue;
+      Register SrcReg = SrcOp.getReg();
+      if (!SrcReg.isVirtual() && SrcReg != IA64::R0)
+        continue;
+      if (SrcReg.isVirtual() &&
+          !MRI.constrainRegClass(SrcReg, &IA64::GRRegClass))
+        continue;
+
+      Register DefDstReg = DefMI->getOperand(0).getReg();
+      // Always rewrite within the same BB (breaks 1-cycle RAW stall even if
+      // DefMI has other uses). Across BBs, rewrite only when DefMI will become
+      // dead (either single-use or all non-debug uses are sign-bit compares or
+      // demand <= ExtWidth bits) so we never gratuitously extend live ranges.
+      if (DefMI->getParent() != &MBB) {
+        bool AllUsesFoldable = true;
+        for (const MachineOperand &UMO : MRI.use_nodbg_operands(DefDstReg)) {
+          const MachineInstr &UseMI = *UMO.getParent();
+          if (&UseMI == &MI)
+            continue;
+          SignCmpMatch OtherMatch;
+          if (matchSignBitCmp(UseMI, OtherMatch) &&
+              OtherMatch.ValReg == DefDstReg)
+            continue;
+          if (ExtWidth != 0) {
+            SmallPtrSet<const MachineInstr *, 8> Vis;
+            unsigned Budget = 32;
+            SmallVector<MachineInstr *, 4> Touched;
+            unsigned UIdx = UseMI.getOperandNo(&UMO);
+            if (getOperandDemandedBits(const_cast<MachineInstr &>(UseMI), UIdx,
+                                       MRI, Vis, 0, Budget, Touched) <=
+                ExtWidth)
+              continue;
+          }
+          AllUsesFoldable = false;
+          break;
+        }
+        if (!AllUsesFoldable)
+          continue;
+      }
+
+      DebugLoc DL = MI.getDebugLoc();
+      uint32_t MIFlags = MI.getFlags();
+      if (Match.IsParPseudo) {
+        MachineInstrBuilder MIB =
+            BuildMI(MBB, MI, DL, TII.get(IA64::PSEUDO_PAR_TBIT))
+                .add(MI.getOperand(0))
+                .add(MI.getOperand(1))
+                .addReg(SrcReg)
+                .addImm(SignBit)
+                .addImm(Match.NewOpc)
+                .setMIFlags(MIFlags);
+        (void)MIB;
+      } else {
+        const MachineOperand &P0Op =
+            Match.SwapPredDests ? MI.getOperand(1) : MI.getOperand(0);
+        const MachineOperand &P1Op =
+            Match.SwapPredDests ? MI.getOperand(0) : MI.getOperand(1);
+        unsigned QPIdx = Match.IsFormatA7 ? 3u : 4u;
+        MachineInstrBuilder MIB = BuildMI(MBB, MI, DL, TII.get(Match.NewOpc))
+                                      .add(P0Op)
+                                      .add(P1Op)
+                                      .addReg(SrcReg)
+                                      .addImm(SignBit)
+                                      .add(MI.getOperand(QPIdx))
+                                      .setMIFlags(MIFlags);
+        for (unsigned Extra = QPIdx + 1, E = MI.getNumOperands(); Extra < E;
+             ++Extra)
+          MIB.add(MI.getOperand(Extra));
+      }
+
+      if (SrcReg.isVirtual())
+        MRI.clearKillFlags(SrcReg);
+      MI.eraseFromParent();
+      ++NumSignBitSxtFoldedToTbit;
+      Changed = true;
+
+      if (DefDstReg.isVirtual() && MRI.use_nodbg_empty(DefDstReg)) {
+        for (MachineOperand &DMO :
+             llvm::make_early_inc_range(MRI.use_operands(DefDstReg))) {
+          if (DMO.isDebug())
+            DMO.setReg(Register());
+        }
+        if (It != End && &*It == DefMI)
+          ++It;
+        DefMI->eraseFromParent();
       }
     }
   }
@@ -1233,7 +1624,19 @@ static bool bypassSameBBCmp4Exts(MachineFunction &MF,
   bool Changed = false;
   for (MachineBasicBlock &MBB : MF) {
     for (MachineInstr &MI : MBB) {
-      if (!isCmp4Opcode(MI.getOpcode()))
+      unsigned Opc = MI.getOpcode();
+      bool IsCmp4 = isCmp4Opcode(Opc);
+      if (!IsCmp4) {
+        if ((Opc == IA64::PSEUDO_PAR_CMP_RR || Opc == IA64::PSEUDO_PAR_CMP_IR) &&
+            MI.getNumOperands() >= 5 && MI.getOperand(4).isImm() &&
+            isCmp4Opcode(static_cast<unsigned>(MI.getOperand(4).getImm())))
+          IsCmp4 = true;
+        else if (Opc == IA64::PSEUDO_PAR_CMP_Z && MI.getNumOperands() >= 4 &&
+                 MI.getOperand(3).isImm() &&
+                 isCmp4Opcode(static_cast<unsigned>(MI.getOperand(3).getImm())))
+          IsCmp4 = true;
+      }
+      if (!IsCmp4)
         continue;
       int PIdx = MI.findFirstPredOperandIdx();
       for (unsigned OpIdx = 2, E = MI.getDesc().getNumOperands(); OpIdx < E;
@@ -1289,6 +1692,7 @@ static bool runIA64OptExt(MachineFunction &MF) {
   bool Changed = false;
   Changed |= eliminateForwardRedundantExts(MF, MRI);
   Changed |= narrowComparesToCmp4(MF, TII, MRI);
+  Changed |= foldSignBitSxtComparesToTbit(MF, TII, MRI);
   Changed |= eliminateDemandedDeadExts(MF, MRI);
   Changed |= bypassSameBBCmp4Exts(MF, TII, MRI);
   return Changed;

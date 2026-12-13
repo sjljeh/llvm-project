@@ -605,9 +605,11 @@ IA64TargetLowering::IA64TargetLowering(const TargetMachine &TM,
   // single-precision bitcasts never spill through stack memory.
   setOperationAction(ISD::BITCAST, MVT::i32, Custom);
 
-  // Predicate MVT::i1 operations: promote arithmetic/logical ops to i64.
+  // Predicate MVT::i1 operations: keep AND/OR/XOR legal for native parallel
+  // compare reduction trees and predicate negation, and promote other
+  // arithmetic/shift ops to i64.
   for (unsigned Opc : {ISD::ADD, ISD::SUB, ISD::MUL, ISD::SDIV, ISD::UDIV,
-                       ISD::SREM, ISD::UREM, ISD::AND, ISD::OR, ISD::XOR,
+                       ISD::SREM, ISD::UREM,
                        ISD::SHL, ISD::SRL, ISD::SRA, ISD::ROTL, ISD::ROTR,
                        ISD::SELECT, ISD::CTPOP, ISD::CTLZ, ISD::CTTZ,
                        ISD::CTLZ_ZERO_POISON, ISD::CTTZ_ZERO_POISON,

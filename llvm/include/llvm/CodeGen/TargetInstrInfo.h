@@ -1938,7 +1938,8 @@ public:
   /// AND-complement compare (e.g., IA-64 `cmp*.or.andcm`) accumulating into a
   /// target predicate pair. Opt-in for hyperblock cascade/compare folding.
   virtual bool canFoldToParallelOrAndCm(const MachineInstr &CmpMI,
-                                        MCRegister CondPred) const {
+                                        MCRegister CondPred,
+                                        bool InvertCond = false) const {
     return false;
   }
 

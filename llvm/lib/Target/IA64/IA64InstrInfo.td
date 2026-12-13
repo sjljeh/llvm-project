@@ -2230,6 +2230,31 @@ let isSelect = 1, Constraints = "@earlyclobber $dst" in {
                                     (ins PR_NO0:$pred, FR:$tval, FR:$fval)>;
 }
 
+// SSA-safe single-target parallel compare reduction pseudos.
+// Tied `$p_out = $p_in` preserves SSA before TwoAddressInstructionPass and
+// expands post-RA into native `cmp.*.or` / `cmp.*.and` / `tbit.*.or` /
+// `tbit.*.and` targeting `($p, p0)` with an implicit preservation use of `$p`.
+let isCompare = 1, hasSideEffects = 0, Constraints = "$p_out = $p_in" in {
+  let SchedRW = [WriteCmp] in {
+    def PSEUDO_PAR_CMP_RR : IA64Pseudo<
+        (outs PR_NO0:$p_out),
+        (ins PR_NO0:$p_in, GR:$r2, GR:$r3, i64imm:$opc)>;
+    def PSEUDO_PAR_CMP_IR : IA64Pseudo<
+        (outs PR_NO0:$p_out),
+        (ins PR_NO0:$p_in, simm8:$imm8, GR:$r3, i64imm:$opc)>;
+    def PSEUDO_PAR_CMP_Z : IA64Pseudo<
+        (outs PR_NO0:$p_out),
+        (ins PR_NO0:$p_in, GR:$r3, i64imm:$opc)>;
+    def PSEUDO_PAR_PRED : IA64Pseudo<
+        (outs PR_NO0:$p_out),
+        (ins PR_NO0:$p_in, PR_NO0:$qp, i64imm:$opc)>;
+  }
+  let SchedRW = [WriteCmpI] in
+  def PSEUDO_PAR_TBIT : IA64Pseudo<
+      (outs PR_NO0:$p_out),
+      (ins PR_NO0:$p_in, GR:$r3, uimm6:$pos6, i64imm:$opc)>;
+}
+
 // Windows IA-64 stack probe call (mov r26 = size ;; brl.call b7 = .__chkstk).
 let isCall = 1, hasSideEffects = 1, Uses = [R12],
     Defs = [R26, R27, R28, R29, R30, P6, B7, AR64], SchedRW = [WriteBr] in {
