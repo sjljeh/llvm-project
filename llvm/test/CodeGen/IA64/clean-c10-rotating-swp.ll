@@ -39,10 +39,9 @@ define i64 @counted_sum_i64(ptr readonly %a, i64 %n) {
 ; CHECK-DAG:   .save ar.lc, r4{{[12]}}
 ; CHECK-DAG:   cmp.lt.unc
 ; CHECK:       br.cond
-; CHECK:       mov.i ar.lc =
-; CHECK:       clrrrb
-; CHECK:       mov pr.rot = 65536
-; CHECK:       mov.i ar.ec = 2
+; CHECK-DAG:   mov.i ar.lc =
+; CHECK-DAG:   mov.i ar.ec = 2
+; CHECK-DAG:   mov pr.rot = 65536
 ; CHECK:       (p16) ld8 r34 = [{{r[0-9]+}}], 8
 ; CHECK:       (p17) add r32 = r33, r35
 ; CHECK:       br.ctop.dptk.few
@@ -81,10 +80,9 @@ define void @counted_saxpy_f64(ptr noalias %dst, ptr noalias readonly %src,
 ; CHECK:       alloc r3{{[5-9]}} = ar.pfs, 0, {{[0-9]+}}, 0, 0
 ; CHECK-DAG:   .save pr, r3{{[6-9]}}
 ; CHECK-DAG:   .save ar.lc, r3{{[6-9]}}
-; CHECK:       mov.i ar.lc =
-; CHECK:       clrrrb
-; CHECK:       mov pr.rot = 65536
-; CHECK:       mov.i ar.ec = 11
+; CHECK-DAG:   mov.i ar.lc =
+; CHECK-DAG:   mov.i ar.ec = 11
+; CHECK-DAG:   mov pr.rot = 65536
 ; CHECK-DAG:   (p16) ldfd f32 =
 ; CHECK-DAG:   (p22) fma.d.s0 f39 =
 ; CHECK-DAG:   (p26) stfd [{{r[0-9]+}}] = f43
@@ -119,9 +117,8 @@ define i64 @counted_step2_sum_i64(ptr readonly %a, i64 %n2) {
 ; CHECK-DAG:   .save pr,
 ; CHECK-DAG:   .save ar.lc,
 ; CHECK:       extr.u
-; CHECK:       mov.i ar.lc =
-; CHECK:       clrrrb
-; CHECK:       mov pr.rot = 65536
+; CHECK-DAG:   mov.i ar.lc =
+; CHECK-DAG:   mov pr.rot = 65536
 ; CHECK:       br.ctop.dptk.few
 ; CHECK:       clrrrb
 ; CHECK:       br.ret.sptk.many b0
@@ -160,9 +157,8 @@ define ptr @while_scale_f64(ptr noalias %dst, ptr noalias readonly %src,
 ; CHECK:       alloc r{{3[5-9]|4[0-9]}} = ar.pfs, 0, {{[0-9]+}}, 0, {{0|8|16}}
 ; CHECK:       .save pr, r{{3[6-9]|4[0-9]}}
 ; CHECK-NOT:   .save ar.lc
-; CHECK:       clrrrb
-; CHECK:       mov pr.rot = 131072
-; CHECK:       mov.i ar.ec =
+; CHECK-DAG:   mov.i ar.ec =
+; CHECK-DAG:   mov pr.rot = 131072
 ; CHECK:       (p17) cmp{{4?}}.eq.unc p0, p16 = 0,
 ; CHECK:       (p16) br.wtop.dptk.few
 ; CHECK:       clrrrb

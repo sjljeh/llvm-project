@@ -216,6 +216,106 @@ static DecodedIntCmp decodeIntCmp(unsigned Opc) {
   }
 }
 
+static unsigned getNonPostIncOpcode(unsigned Opc, bool &IsLoad) {
+  switch (Opc) {
+  case IA64::LD1_IMM:        IsLoad = true;  return IA64::LD1;
+  case IA64::LD1_NT1_IMM:    IsLoad = true;  return IA64::LD1_NT1;
+  case IA64::LD1_NTA_IMM:    IsLoad = true;  return IA64::LD1_NTA;
+  case IA64::LD2_IMM:        IsLoad = true;  return IA64::LD2;
+  case IA64::LD2_NT1_IMM:    IsLoad = true;  return IA64::LD2_NT1;
+  case IA64::LD2_NTA_IMM:    IsLoad = true;  return IA64::LD2_NTA;
+  case IA64::LD4_IMM:        IsLoad = true;  return IA64::LD4;
+  case IA64::LD4_NT1_IMM:    IsLoad = true;  return IA64::LD4_NT1;
+  case IA64::LD4_NTA_IMM:    IsLoad = true;  return IA64::LD4_NTA;
+  case IA64::LD8_IMM:        IsLoad = true;  return IA64::LD8;
+  case IA64::LD8_NT1_IMM:    IsLoad = true;  return IA64::LD8_NT1;
+  case IA64::LD8_NTA_IMM:    IsLoad = true;  return IA64::LD8_NTA;
+  case IA64::LDFS_IMM:       IsLoad = true;  return IA64::LDFS;
+  case IA64::LDFS_NT1_IMM:   IsLoad = true;  return IA64::LDFS_NT1;
+  case IA64::LDFS_NTA_IMM:   IsLoad = true;  return IA64::LDFS_NTA;
+  case IA64::LDFD_IMM:       IsLoad = true;  return IA64::LDFD;
+  case IA64::LDFD_NT1_IMM:   IsLoad = true;  return IA64::LDFD_NT1;
+  case IA64::LDFD_NTA_IMM:   IsLoad = true;  return IA64::LDFD_NTA;
+  case IA64::LDFE_IMM:       IsLoad = true;  return IA64::LDFE;
+  case IA64::LDFE_NT1_IMM:   IsLoad = true;  return IA64::LDFE_NT1;
+  case IA64::LDFE_NTA_IMM:   IsLoad = true;  return IA64::LDFE_NTA;
+  case IA64::LDF8_IMM:       IsLoad = true;  return IA64::LDF8;
+  case IA64::LDF8_NT1_IMM:   IsLoad = true;  return IA64::LDF8_NT1;
+  case IA64::LDF8_NTA_IMM:   IsLoad = true;  return IA64::LDF8_NTA;
+  case IA64::ST1_IMM:        IsLoad = false; return IA64::ST1;
+  case IA64::ST1_NTA_IMM:    IsLoad = false; return IA64::ST1_NTA;
+  case IA64::ST2_IMM:        IsLoad = false; return IA64::ST2;
+  case IA64::ST2_NTA_IMM:    IsLoad = false; return IA64::ST2_NTA;
+  case IA64::ST4_IMM:        IsLoad = false; return IA64::ST4;
+  case IA64::ST4_NTA_IMM:    IsLoad = false; return IA64::ST4_NTA;
+  case IA64::ST8_IMM:        IsLoad = false; return IA64::ST8;
+  case IA64::ST8_NTA_IMM:    IsLoad = false; return IA64::ST8_NTA;
+  case IA64::ST8_SPILL_IMM:  IsLoad = false; return IA64::ST8_SPILL;
+  case IA64::ST8_SPILL_NTA_IMM: IsLoad = false; return IA64::ST8_SPILL_NTA;
+  case IA64::STFS_IMM:       IsLoad = false; return IA64::STFS;
+  case IA64::STFS_NTA_IMM:   IsLoad = false; return IA64::STFS_NTA;
+  case IA64::STFD_IMM:       IsLoad = false; return IA64::STFD;
+  case IA64::STFD_NTA_IMM:   IsLoad = false; return IA64::STFD_NTA;
+  case IA64::STFE_IMM:       IsLoad = false; return IA64::STFE;
+  case IA64::STFE_NTA_IMM:   IsLoad = false; return IA64::STFE_NTA;
+  case IA64::STF8_IMM:       IsLoad = false; return IA64::STF8;
+  case IA64::STF8_NTA_IMM:   IsLoad = false; return IA64::STF8_NTA;
+  case IA64::STF_SPILL_IMM:  IsLoad = false; return IA64::STF_SPILL;
+  case IA64::STF_SPILL_NTA_IMM: IsLoad = false; return IA64::STF_SPILL_NTA;
+  default:
+    return 0;
+  }
+}
+
+/// Return true if MI is a pure, non-trapping, loop-invariant address/constant
+/// materialization that can be hoisted cleanly into PreheaderBB during SWP
+/// expansion (since LoopBB has no calls, allocas, or gp/sp/fp writes).
+static bool isHoistableInvariantPseudo(const MachineInstr &MI) {
+  unsigned Opc = MI.getOpcode();
+  if (Opc == IA64::PSEUDO_LOAD_GLOBAL_ADDR)
+    return MI.getNumOperands() >= 2 && MI.getOperand(0).isReg() &&
+           MI.getOperand(0).getReg().isVirtual() &&
+           MI.getOperand(0).getSubReg() == 0;
+  if (Opc == IA64::PSEUDO_MOV_IMM64)
+    return MI.getNumOperands() >= 2 && MI.getOperand(0).isReg() &&
+           MI.getOperand(0).getReg().isVirtual() &&
+           MI.getOperand(0).getSubReg() == 0 && MI.getOperand(1).isImm();
+  if (Opc == IA64::PSEUDO_FI_ADDR)
+    return MI.getNumOperands() >= 3 && MI.getOperand(0).isReg() &&
+           MI.getOperand(0).getReg().isVirtual() &&
+           MI.getOperand(0).getSubReg() == 0 && MI.getOperand(1).isFI();
+  if ((Opc == IA64::ADDS || Opc == IA64::ADDL) && MI.getNumOperands() >= 4 &&
+      MI.getOperand(0).isReg() && MI.getOperand(0).getReg().isVirtual() &&
+      MI.getOperand(0).getSubReg() == 0 && MI.getOperand(1).isImm() &&
+      MI.getOperand(2).isReg() && MI.getOperand(2).getReg() == IA64::R0 &&
+      MI.getOperand(3).isReg() && MI.getOperand(3).getReg() == IA64::P0)
+    return true;
+  if (Opc == IA64::MOVL && MI.getNumOperands() >= 3 &&
+      MI.getOperand(0).isReg() && MI.getOperand(0).getReg().isVirtual() &&
+      MI.getOperand(0).getSubReg() == 0 && MI.getOperand(1).isImm() &&
+      MI.getOperand(2).isReg() && MI.getOperand(2).getReg() == IA64::P0)
+    return true;
+  return false;
+}
+
+static bool is32BitNoOpExt(const MachineInstr &MI, Register &SrcOut) {
+  unsigned Opc = MI.getOpcode();
+  if ((Opc == IA64::ZXT4 || Opc == IA64::SXT4) && MI.getNumOperands() >= 2 &&
+      MI.getOperand(1).isReg() && !MI.getOperand(1).isUndef() &&
+      MI.getOperand(1).getSubReg() == 0) {
+    SrcOut = MI.getOperand(1).getReg();
+    return true;
+  }
+  if (Opc == IA64::ADDP4 && MI.getNumOperands() >= 3 &&
+      MI.getOperand(1).isReg() && !MI.getOperand(1).isUndef() &&
+      MI.getOperand(1).getSubReg() == 0 && MI.getOperand(2).isReg() &&
+      MI.getOperand(2).getReg() == IA64::R0) {
+    SrcOut = MI.getOperand(1).getReg();
+    return true;
+  }
+  return false;
+}
+
 static bool isConstantInvariantPhysReg(MCRegister Reg) {
   return Reg == IA64::R0 || Reg == IA64::R1 || Reg == IA64::R12 ||
          Reg == IA64::R13 || Reg == IA64::F0 || Reg == IA64::F1 ||
@@ -227,7 +327,15 @@ static bool isLoopInvariantReg(Register Reg, const MachineBasicBlock &LoopBB,
   if (Reg.isPhysical())
     return isConstantInvariantPhysReg(Reg.asMCReg());
   MachineInstr *Def = MRI.getUniqueVRegDef(Reg);
-  return Def && Def->getParent() != &LoopBB;
+  return Def && (Def->getParent() != &LoopBB || isHoistableInvariantPseudo(*Def));
+}
+
+static bool isUnpredicatedDef(const MachineInstr &MI) {
+  int PIdx = MI.findFirstPredOperandIdx();
+  if (PIdx == -1)
+    return true;
+  const MachineOperand &PMO = MI.getOperand(PIdx);
+  return PMO.isReg() && PMO.getReg() == IA64::P0;
 }
 
 /// Extract a constant 64-bit integer value if Reg is defined by a simple
@@ -242,14 +350,15 @@ static std::optional<int64_t> getConstantRegValue(
   if (!Reg.isVirtual())
     return std::nullopt;
   const MachineInstr *Def = MRI.getUniqueVRegDef(Reg);
-  if (!Def)
+  if (!Def || !isUnpredicatedDef(*Def))
     return std::nullopt;
   unsigned Opc = Def->getOpcode();
   if (Def->isCopy() && Def->getOperand(1).isReg() &&
-      Def->getOperand(1).getSubReg() == 0)
+      !Def->getOperand(1).isUndef() && Def->getOperand(1).getSubReg() == 0)
     return getConstantRegValue(Def->getOperand(1).getReg(), MRI, Depth + 1);
   if ((Opc == IA64::ADDS || Opc == IA64::ADDL) && Def->getNumOperands() >= 3 &&
-      Def->getOperand(1).isImm() && Def->getOperand(2).isReg()) {
+      Def->getOperand(1).isImm() && Def->getOperand(2).isReg() &&
+      !Def->getOperand(2).isUndef() && Def->getOperand(2).getSubReg() == 0) {
     if (auto Base = getConstantRegValue(Def->getOperand(2).getReg(), MRI,
                                         Depth + 1)) {
       int64_t Sum = 0;
@@ -261,6 +370,69 @@ static std::optional<int64_t> getConstantRegValue(
       Def->getNumOperands() >= 2 && Def->getOperand(1).isImm())
     return Def->getOperand(1).getImm();
   return std::nullopt;
+}
+
+/// Return true if Reg is statically known to have its lowest K bits all zero.
+/// Used to prove `(Bound - Init) % 2^K == 0` for wrap-exact power-of-2 counted
+/// loops (e.g., runtime-unrolled 2x/4x loops whose step dropped nuw/nsw).
+static bool hasKnownLowZeroBits(Register Reg, unsigned K,
+                                const MachineRegisterInfo &MRI,
+                                unsigned Depth = 0) {
+  if (K == 0)
+    return true;
+  if (K > 64 || Depth > 6)
+    return false;
+  if (Reg == IA64::R0)
+    return true;
+  const uint64_t Mask = (K == 64) ? ~0ULL : ((1ULL << K) - 1ULL);
+  if (auto C = getConstantRegValue(Reg, MRI))
+    return (static_cast<uint64_t>(*C) & Mask) == 0;
+  if (!Reg.isVirtual())
+    return false;
+  const MachineInstr *Def = MRI.getUniqueVRegDef(Reg);
+  if (!Def || !isUnpredicatedDef(*Def))
+    return false;
+  auto isCleanRegOp = [](const MachineOperand &MO) {
+    return MO.isReg() && !MO.isUndef() && MO.getSubReg() == 0;
+  };
+  unsigned Opc = Def->getOpcode();
+  if (Def->isCopy() && isCleanRegOp(Def->getOperand(1)))
+    return hasKnownLowZeroBits(Def->getOperand(1).getReg(), K, MRI, Depth + 1);
+  if (Opc == IA64::AND_IMM && Def->getNumOperands() >= 3 &&
+      Def->getOperand(1).isImm() && isCleanRegOp(Def->getOperand(2))) {
+    if ((static_cast<uint64_t>(Def->getOperand(1).getImm()) & Mask) == 0)
+      return true;
+    return hasKnownLowZeroBits(Def->getOperand(2).getReg(), K, MRI, Depth + 1);
+  }
+  if (Opc == IA64::AND && Def->getNumOperands() >= 3 &&
+      isCleanRegOp(Def->getOperand(1)) && isCleanRegOp(Def->getOperand(2))) {
+    return hasKnownLowZeroBits(Def->getOperand(1).getReg(), K, MRI,
+                               Depth + 1) ||
+           hasKnownLowZeroBits(Def->getOperand(2).getReg(), K, MRI, Depth + 1);
+  }
+  if (Opc == IA64::DEP_Z && Def->getNumOperands() >= 4 &&
+      Def->getOperand(2).isImm())
+    return Def->getOperand(2).getImm() >= static_cast<int64_t>(K);
+  if (Opc == IA64::SHLADD && Def->getNumOperands() >= 4 &&
+      Def->getOperand(2).isImm() && isCleanRegOp(Def->getOperand(3))) {
+    return Def->getOperand(2).getImm() >= static_cast<int64_t>(K) &&
+           hasKnownLowZeroBits(Def->getOperand(3).getReg(), K, MRI, Depth + 1);
+  }
+  if ((Opc == IA64::ADD || Opc == IA64::SUB) && Def->getNumOperands() >= 3 &&
+      isCleanRegOp(Def->getOperand(1)) && isCleanRegOp(Def->getOperand(2))) {
+    return hasKnownLowZeroBits(Def->getOperand(1).getReg(), K, MRI,
+                               Depth + 1) &&
+           hasKnownLowZeroBits(Def->getOperand(2).getReg(), K, MRI, Depth + 1);
+  }
+  if ((Opc == IA64::ADDS || Opc == IA64::ADDL) && Def->getNumOperands() >= 3 &&
+      Def->getOperand(1).isImm() && isCleanRegOp(Def->getOperand(2))) {
+    return (static_cast<uint64_t>(Def->getOperand(1).getImm()) & Mask) == 0 &&
+           hasKnownLowZeroBits(Def->getOperand(2).getReg(), K, MRI, Depth + 1);
+  }
+  Register ExtSrc;
+  if (K <= 32 && is32BitNoOpExt(*Def, ExtSrc))
+    return hasKnownLowZeroBits(ExtSrc, K, MRI, Depth + 1);
+  return false;
 }
 
 /// Extract (InitReg, LoopReg) from a 2-incoming-edge PHI in LoopBB.
@@ -400,13 +572,20 @@ computeKnownTripCount(const CountedLoopDesc &Desc,
                            : (L < R);
       if (!Cont)
         return 1ULL;
-      return 1ULL + static_cast<uint64_t>(R - L);
+      uint64_t Rem = static_cast<uint64_t>(R - L);
+      if (Desc.StepShift > 0)
+        return 1ULL + (((Rem - 1ULL) >> Desc.StepShift) + 1ULL);
+      return 1ULL + Rem;
     }
     bool Cont = IsSigned ? (static_cast<int64_t>(LHS) < static_cast<int64_t>(RHS))
                          : (LHS < RHS);
     if (!Cont)
       return 1ULL;
     uint64_t Rem = RHS - LHS;
+    if (Desc.StepShift > 0) {
+      uint64_t Extra = ((Rem - 1ULL) >> Desc.StepShift) + 1ULL;
+      return (Extra == ~0ULL) ? std::nullopt : std::optional<uint64_t>(1ULL + Extra);
+    }
     return (Rem == ~0ULL) ? std::nullopt : std::optional<uint64_t>(Rem + 1);
   };
 
@@ -448,9 +627,9 @@ computeKnownTripCount(const CountedLoopDesc &Desc,
     return (D == Mask) ? std::nullopt : std::optional<uint64_t>(D + 1);
   }
   case CountedLoopDesc::FormulaKind::LtStepPos1:
-    return computeLtTrips(InitU + 1, BoundU);
+    return computeLtTrips(InitU + (1ULL << Desc.StepShift), BoundU);
   case CountedLoopDesc::FormulaKind::GtStepNeg1:
-    return computeLtTrips(BoundU, InitU - 1);
+    return computeLtTrips(BoundU, InitU - (1ULL << Desc.StepShift));
   case CountedLoopDesc::FormulaKind::PreLtStepPos1:
     return computeLtTrips(InitU, BoundU);
   case CountedLoopDesc::FormulaKind::PreGtStepNeg1:
@@ -507,18 +686,39 @@ static CountedLoopDesc analyzeCountedLoop(MachineBasicBlock &LoopBB,
       StepMI = MRI.getUniqueVRegDef(LoopReg);
       if (!StepMI || StepMI->getParent() != &LoopBB)
         return false;
-      if (!matchConstStepInst(*StepMI, LoopReg, PhiMI->getOperand(0).getReg(),
-                              Step))
+      Register UnwrappedLoopReg = LoopReg;
+      if (DC.Is32Bit) {
+        Register ExtSrc;
+        if (is32BitNoOpExt(*StepMI, ExtSrc) && ExtSrc.isVirtual()) {
+          MachineInstr *Inner = MRI.getUniqueVRegDef(ExtSrc);
+          if (Inner && Inner->getParent() == &LoopBB) {
+            StepMI = Inner;
+            UnwrappedLoopReg = ExtSrc;
+          }
+        }
+      }
+      if (!matchConstStepInst(*StepMI, UnwrappedLoopReg,
+                              PhiMI->getOperand(0).getReg(), Step))
         return false;
       IsPostIncCmp = false;
     } else {
       StepMI = Def;
-      // Find the PHI in LoopBB whose backedge operand is CandReg.
+      // Find the PHI in LoopBB whose backedge operand is CandReg (or, for
+      // 32-bit CMP4, a 32-bit-identity SXT4/ZXT4/ADDP4(_,r0) of CandReg).
       for (MachineInstr &Phi : LoopBB.phis()) {
         Register PInit, PLoop;
         if (!getLoopPhiOperands(Phi, &LoopBB, &PreheaderBB, PInit, PLoop))
           continue;
-        if (PLoop == CandReg &&
+        bool MatchesBackedge = (PLoop == CandReg);
+        if (!MatchesBackedge && DC.Is32Bit && PLoop.isVirtual()) {
+          if (const MachineInstr *ExtMI = MRI.getUniqueVRegDef(PLoop)) {
+            Register ExtSrc;
+            if (ExtMI->getParent() == &LoopBB &&
+                is32BitNoOpExt(*ExtMI, ExtSrc) && ExtSrc == CandReg)
+              MatchesBackedge = true;
+          }
+        }
+        if (MatchesBackedge &&
             matchConstStepInst(*StepMI, CandReg, Phi.getOperand(0).getReg(),
                                Step)) {
           PhiMI = &Phi;
@@ -550,24 +750,44 @@ static CountedLoopDesc analyzeCountedLoop(MachineBasicBlock &LoopBB,
         Desc.Formula = IsPostIncCmp
                            ? CountedLoopDesc::FormulaKind::EqStepPos1
                            : CountedLoopDesc::FormulaKind::PreEqStepPos1;
-      } else if (!DC.Is32Bit && Step > 1 &&
-                 isPowerOf2_64(static_cast<uint64_t>(Step))) {
-        if (!StepMI->getFlag(MachineInstr::NoUWrap) &&
-            !StepMI->getFlag(MachineInstr::NoSWrap))
+      } else if (Step > 1 && isPowerOf2_64(static_cast<uint64_t>(Step))) {
+        unsigned Shift =
+            static_cast<unsigned>(llvm::countr_zero(static_cast<uint64_t>(Step)));
+        if (Shift > (DC.Is32Bit ? 30U : 62U))
           return false;
-        Desc.StepShift =
-            static_cast<uint8_t>(llvm::countr_zero(static_cast<uint64_t>(Step)));
+        uint64_t AlignMask = (1ULL << Shift) - 1ULL;
+        bool BoundAligned =
+            OtherIsImm ? ((static_cast<uint64_t>(OtherImm) & AlignMask) == 0)
+                       : hasKnownLowZeroBits(OtherReg, Shift, MRI);
+        bool ProvenAligned =
+            BoundAligned && hasKnownLowZeroBits(InitReg, Shift, MRI);
+        bool HasNoWrap64 = !DC.Is32Bit &&
+                           (StepMI->getFlag(MachineInstr::NoUWrap) ||
+                            StepMI->getFlag(MachineInstr::NoSWrap));
+        if (!ProvenAligned && !HasNoWrap64)
+          return false;
+        Desc.StepShift = static_cast<uint8_t>(Shift);
         Desc.Formula = IsPostIncCmp
                            ? CountedLoopDesc::FormulaKind::EqStepPos1
                            : CountedLoopDesc::FormulaKind::PreEqStepPos1;
-      } else if (!DC.Is32Bit && Step < -1 &&
-                 Step != std::numeric_limits<int64_t>::min() &&
+      } else if (Step < -1 && Step != std::numeric_limits<int64_t>::min() &&
                  isPowerOf2_64(static_cast<uint64_t>(-Step))) {
-        if (!StepMI->getFlag(MachineInstr::NoUWrap) &&
-            !StepMI->getFlag(MachineInstr::NoSWrap))
+        unsigned Shift = static_cast<unsigned>(
+            llvm::countr_zero(static_cast<uint64_t>(-Step)));
+        if (Shift > (DC.Is32Bit ? 30U : 62U))
           return false;
-        Desc.StepShift =
-            static_cast<uint8_t>(llvm::countr_zero(static_cast<uint64_t>(-Step)));
+        uint64_t AlignMask = (1ULL << Shift) - 1ULL;
+        bool BoundAligned =
+            OtherIsImm ? ((static_cast<uint64_t>(OtherImm) & AlignMask) == 0)
+                       : hasKnownLowZeroBits(OtherReg, Shift, MRI);
+        bool ProvenAligned =
+            BoundAligned && hasKnownLowZeroBits(InitReg, Shift, MRI);
+        bool HasNoWrap64 = !DC.Is32Bit &&
+                           (StepMI->getFlag(MachineInstr::NoUWrap) ||
+                            StepMI->getFlag(MachineInstr::NoSWrap));
+        if (!ProvenAligned && !HasNoWrap64)
+          return false;
+        Desc.StepShift = static_cast<uint8_t>(Shift);
         Desc.Formula = IsPostIncCmp
                            ? CountedLoopDesc::FormulaKind::EqStepNeg1
                            : CountedLoopDesc::FormulaKind::PreEqStepNeg1;
@@ -576,8 +796,10 @@ static CountedLoopDesc analyzeCountedLoop(MachineBasicBlock &LoopBB,
       }
     } else {
       // DC.Kind is Lt or Ltu: Cmp tests `LHS < RHS`.
-      //  - ContinueOnTrue && IVOnLHS && Step == +1: continues while `IV < Bound`.
-      //  - ContinueOnTrue && !IVOnLHS && Step == -1: continues while `Bound < IV`.
+      //  - ContinueOnTrue && IVOnLHS && Step == +2^k (k=0 or 64-bit nowrap):
+      //    continues while `IV < Bound`.
+      //  - ContinueOnTrue && !IVOnLHS && Step == -2^k (k=0 or 64-bit signed nsw):
+      //    continues while `Bound < IV`.
       //  - !ContinueOnTrue && !IVOnLHS && OtherIsImm && Step == +1:
       //    Format A8 `!(imm8 < IV)` <=> `IV <= imm8` <=> `IV < (imm8 + 1)`
       //    (for unsigned, exclude imm8 == -1 where imm8 + 1 wraps to 0).
@@ -587,6 +809,33 @@ static CountedLoopDesc analyzeCountedLoop(MachineBasicBlock &LoopBB,
                              ? CountedLoopDesc::FormulaKind::LtStepPos1
                              : CountedLoopDesc::FormulaKind::PreLtStepPos1;
         } else if (!IVOnLHS && Step == -1) {
+          Desc.Formula = IsPostIncCmp
+                             ? CountedLoopDesc::FormulaKind::GtStepNeg1
+                             : CountedLoopDesc::FormulaKind::PreGtStepNeg1;
+        } else if (!DC.Is32Bit && IVOnLHS && Step > 1 &&
+                   isPowerOf2_64(static_cast<uint64_t>(Step))) {
+          unsigned Shift = static_cast<unsigned>(
+              llvm::countr_zero(static_cast<uint64_t>(Step)));
+          bool HasExactNoWrap =
+              (DC.Kind == IntCmpKind::Ltu)
+                  ? StepMI->getFlag(MachineInstr::NoUWrap)
+                  : StepMI->getFlag(MachineInstr::NoSWrap);
+          if (Shift > 12 || !HasExactNoWrap)
+            return false;
+          Desc.StepShift = static_cast<uint8_t>(Shift);
+          Desc.Formula = IsPostIncCmp
+                             ? CountedLoopDesc::FormulaKind::LtStepPos1
+                             : CountedLoopDesc::FormulaKind::PreLtStepPos1;
+        } else if (!DC.Is32Bit && !IVOnLHS && Step < -1 &&
+                   Step != std::numeric_limits<int64_t>::min() &&
+                   isPowerOf2_64(static_cast<uint64_t>(-Step)) &&
+                   DC.Kind == IntCmpKind::Lt &&
+                   StepMI->getFlag(MachineInstr::NoSWrap)) {
+          unsigned Shift = static_cast<unsigned>(
+              llvm::countr_zero(static_cast<uint64_t>(-Step)));
+          if (Shift > 12)
+            return false;
+          Desc.StepShift = static_cast<uint8_t>(Shift);
           Desc.Formula = IsPostIncCmp
                              ? CountedLoopDesc::FormulaKind::GtStepNeg1
                              : CountedLoopDesc::FormulaKind::PreGtStepNeg1;
@@ -675,9 +924,20 @@ static bool isFunctionSafeForRotatingSWP(const MachineFunction &MF) {
   return true;
 }
 
+/// Check if a virtual register defined in LoopBB has any use outside LoopBB.
+static bool isLiveOutOfLoop(Register Reg, const MachineBasicBlock &LoopBB,
+                            const MachineRegisterInfo &MRI) {
+  for (const MachineInstr &UseMI : MRI.use_nodbg_instructions(Reg)) {
+    if (UseMI.getParent() != &LoopBB)
+      return true;
+  }
+  return false;
+}
+
 /// Check if an instruction inside LoopBB can be safely placed inside a
-/// stage-predicated br.ctop / br.wtop kernel.
+/// stage-predicated br.ctop / br.wtop kernel (or hoisted to PreheaderBB).
 static bool isBodyInstSafeForSWP(const MachineInstr &MI,
+                                 const MachineBasicBlock &LoopBB,
                                  const MachineInstr *LoopCmpMI,
                                  const IA64InstrInfo &TII,
                                  const MachineRegisterInfo &MRI) {
@@ -689,6 +949,58 @@ static bool isBodyInstSafeForSWP(const MachineInstr &MI,
       MI.isInlineAsm() || MI.isEHLabel() || MI.getDesc().isTrap() ||
       MI.hasUnmodeledSideEffects() || MI.hasOrderedMemoryRef())
     return false;
+
+  // Allow pure, non-trapping, loop-invariant materialization pseudos that
+  // expandModuloSchedule() hoists cleanly into PreheaderBB.
+  if (isHoistableInvariantPseudo(MI)) {
+    Register Dst = MI.getOperand(0).getReg();
+    return MRI.getRegClass(Dst) == &IA64::GRRegClass;
+  }
+
+  // Allow predicated selects (PSEUDO_SELECT_GR / PSEUDO_SELECT_FR) whose
+  // condition predicate is produced by a non-loop-closing .unc compare inside
+  // LoopBB.
+  unsigned Opc = MI.getOpcode();
+  if (Opc == IA64::PSEUDO_SELECT_GR || Opc == IA64::PSEUDO_SELECT_FR) {
+    bool IsFP = (Opc == IA64::PSEUDO_SELECT_FR);
+    if (MI.getNumOperands() < 4)
+      return false;
+    const MachineOperand &DstMO = MI.getOperand(0);
+    const MachineOperand &PredMO = MI.getOperand(1);
+    const MachineOperand &TrueMO = MI.getOperand(2);
+    const MachineOperand &FalseMO = MI.getOperand(3);
+    if (!DstMO.isReg() || !DstMO.getReg().isVirtual() || DstMO.getSubReg() != 0)
+      return false;
+    const TargetRegisterClass *ExpRC =
+        IsFP ? &IA64::FRRegClass : &IA64::GRRegClass;
+    if (MRI.getRegClass(DstMO.getReg()) != ExpRC)
+      return false;
+    if (!PredMO.isReg() || !PredMO.getReg().isVirtual() || PredMO.isUndef() ||
+        PredMO.getSubReg() != 0)
+      return false;
+    Register PredReg = PredMO.getReg();
+    if (!IA64::PRRegClass.hasSubClassEq(MRI.getRegClass(PredReg)))
+      return false;
+    const MachineInstr *CmpDef = MRI.getUniqueVRegDef(PredReg);
+    if (!CmpDef || CmpDef->getParent() != &LoopBB || CmpDef == LoopCmpMI ||
+        !CmpDef->isCompare() || getUncCompareOpcode(CmpDef->getOpcode()) == 0)
+      return false;
+    if (CmpDef->getNumOperands() < 2 ||
+        (CmpDef->getOperand(0).getReg() != PredReg &&
+         CmpDef->getOperand(1).getReg() != PredReg))
+      return false;
+    auto isValidSelectVal = [&](const MachineOperand &MO) -> bool {
+      if (!MO.isReg() || MO.isUndef() || MO.getSubReg() != 0)
+        return false;
+      Register R = MO.getReg();
+      if (R.isPhysical()) {
+        MCRegister Phys = R.asMCReg();
+        return isConstantInvariantPhysReg(Phys) && ExpRC->contains(Phys);
+      }
+      return MRI.getRegClass(R) == ExpRC;
+    };
+    return isValidSelectVal(TrueMO) && isValidSelectVal(FalseMO);
+  }
 
   // Reject subregister operands, non-invariant physical registers, and narrow
   // GR subclasses (e.g. GR0_3 on ADDL) that cannot hold rotating R32.. registers.
@@ -716,11 +1028,11 @@ static bool isBodyInstSafeForSWP(const MachineInstr &MI,
     } else {
       const TargetRegisterClass *RC = MRI.getRegClass(Reg);
       if (RC != &IA64::GRRegClass && RC != &IA64::FRRegClass &&
-          !(IA64::PRRegClass.hasSubClassEq(RC) && &MI == LoopCmpMI))
+          !(IA64::PRRegClass.hasSubClassEq(RC) && MI.isCompare()))
         return false;
       const TargetRegisterClass *OpRC = TII.getRegClass(MI.getDesc(), OpIdx);
       if (OpRC && OpRC != &IA64::GRRegClass && OpRC != &IA64::FRRegClass &&
-          !(IA64::PRRegClass.hasSubClassEq(OpRC) && &MI == LoopCmpMI))
+          !(IA64::PRRegClass.hasSubClassEq(OpRC) && MI.isCompare()))
         return false;
     }
   }
@@ -747,7 +1059,11 @@ static bool isBodyInstSafeForSWP(const MachineInstr &MI,
 
   uint64_t TS = MI.getDesc().TSFlags;
   // Reject control/data speculation, ALAT non-store ops, checks, ldfp pairs,
-  // and special slot/group-constrained instructions.
+  // and special slot/group-constrained instructions. Allow non-trapping
+  // `nofpexcept` FMA/FMS/FNMA on status field s1 (used by integer ctlz).
+  bool AllowS1FMA =
+      (Opc == IA64::FMA_S1 || Opc == IA64::FMS_S1 || Opc == IA64::FNMA_S1) &&
+      MI.getFlag(MachineInstr::NoFPExcept);
   if (IA64::getSpecKind(TS) != IA64::Spec_None ||
       IA64::getCheckKind(TS) != IA64::Check_None || IA64::isCheckLoad(TS) ||
       IA64::isLdfp(TS) || IA64::isModSchedBranch(TS) ||
@@ -755,7 +1071,7 @@ static bool isBodyInstSafeForSWP(const MachineInstr &MI,
       IA64::isPlaceLast(TS) || IA64::isPlaceSlot2(TS) ||
       (IA64::getPlacementFlags(TS) &
        (IA64::PlaceStopBefore | IA64::PlaceStopAfter)) != 0 ||
-      IA64::getFPSRStatusField(TS) == IA64::FPSR_S1)
+      (IA64::getFPSRStatusField(TS) == IA64::FPSR_S1 && !AllowS1FMA))
     return false;
   IA64::ALATKind AK = IA64::getALATKind(TS);
   if (AK != IA64::ALAT_None && AK != IA64::ALAT_Store)
@@ -769,11 +1085,38 @@ static bool isBodyInstSafeForSWP(const MachineInstr &MI,
       MI.getOperand(PIdx).getReg() != IA64::P0)
     return false;
 
-  // Only allow predicate-defining instructions if it is the loop-closing
-  // compare itself.
-  if (MI.isCompare())
-    return &MI == LoopCmpMI;
-  if (!TII.isPredicable(MI))
+  // Allow the loop-closing compare itself, plus non-loop-closing compares
+  // convertible to `.unc` whose virtual predicate defs are strictly consumed
+  // by in-loop PSEUDO_SELECT_GR / PSEUDO_SELECT_FR instructions.
+  if (MI.isCompare()) {
+    if (&MI == LoopCmpMI)
+      return true;
+    if (getUncCompareOpcode(Opc) == 0 || MI.getNumOperands() < 2)
+      return false;
+    for (unsigned DIdx = 0; DIdx < 2; ++DIdx) {
+      const MachineOperand &DMO = MI.getOperand(DIdx);
+      if (!DMO.isReg() || !DMO.isDef())
+        return false;
+      Register PR = DMO.getReg();
+      if (PR == IA64::P0)
+        continue;
+      if (!PR.isVirtual() || !IA64::PRRegClass.hasSubClassEq(MRI.getRegClass(PR)))
+        return false;
+      if (isLiveOutOfLoop(PR, LoopBB, MRI))
+        return false;
+      for (const MachineInstr &U : MRI.use_nodbg_instructions(PR)) {
+        if (U.getParent() != &LoopBB)
+          return false;
+        unsigned UOpc = U.getOpcode();
+        if (UOpc != IA64::PSEUDO_SELECT_GR && UOpc != IA64::PSEUDO_SELECT_FR)
+          return false;
+        if (U.getOperand(1).getReg() != PR)
+          return false;
+      }
+    }
+    return true;
+  }
+  if (!AllowS1FMA && !TII.isPredicable(MI))
     return false;
 
   return true;
@@ -786,6 +1129,8 @@ static bool isBodyInstSafeForSWP(const MachineInstr &MI,
 enum class ValueKind : uint8_t {
   /// Eliminated dead loop-control instruction (counted loop compare / dead IV).
   Eliminated,
+  /// Pure loop-invariant pseudo hoisted into PreheaderBB before kernel entry.
+  HoistedInvariant,
   /// Same-stage temporary: remains a normal non-rotating SSA virtual register.
   SameStageTemp,
   /// Tied-operand post-increment base PHI: remains a static SSA PHI.
@@ -794,6 +1139,13 @@ enum class ValueKind : uint8_t {
   RotatingTemp,
   /// Loop-carried PHI (and its backedge def): rotating reg slice.
   RotatingPhi,
+};
+
+struct CmpPredSlice {
+  int DefStage = 0;
+  MCRegister BaseTrue;  // P0 if Op0 is unused and not needed for rotating select
+  MCRegister BaseFalse; // P0 if Op1 is unused and not needed for rotating select
+  unsigned Span = 0;
 };
 
 struct RotatingSlice {
@@ -829,7 +1181,11 @@ struct RotatingPlan {
   unsigned NeedRotGR = 0;
   unsigned SorGRs = 0;
   unsigned NeedRotFR = 0;
+  unsigned NextRotPR = 0;
   SmallPtrSet<const MachineInstr *, 4> DeadControlInsts;
+  SmallPtrSet<const MachineInstr *, 8> HoistedInsts;
+  SmallPtrSet<const MachineInstr *, 8> SplitPostIncInsts;
+  DenseMap<const MachineInstr *, CmpPredSlice> CmpPredSlices;
   DenseMap<Register, RotatingSlice> RegToSlice;
   SmallVector<RotatingSlice, 16> AllSlices;
 };
@@ -963,16 +1319,6 @@ static unsigned estimateNonLoopLiveGRs(const MachineFunction &MF,
   return Peak;
 }
 
-/// Check if a virtual register defined in LoopBB has any use outside LoopBB.
-static bool isLiveOutOfLoop(Register Reg, const MachineBasicBlock &LoopBB,
-                            const MachineRegisterInfo &MRI) {
-  for (const MachineInstr &UseMI : MRI.use_nodbg_instructions(Reg)) {
-    if (UseMI.getParent() != &LoopBB)
-      return true;
-  }
-  return false;
-}
-
 //===----------------------------------------------------------------------===//
 // IA64PipelinerLoopInfo — Pluggable Target Hook for Generic MachinePipeliner
 //===----------------------------------------------------------------------===//
@@ -1054,13 +1400,17 @@ class IA64PipelinerLoopInfo final : public TargetInstrInfo::PipelinerLoopInfo {
     for (MachineInstr &Phi : LoopBB.phis()) {
       if (DeadControlInsts.contains(&Phi))
         continue;
+      Register PhiReg = Phi.getOperand(0).getReg();
+      if (IA64::PRRegClass.hasSubClassEq(MRI.getRegClass(PhiReg)))
+        return Plan; // Reject predicate PHIs.
       Register InitReg, LoopReg;
       if (!getLoopPhiOperands(Phi, &LoopBB, &PreheaderBB, InitReg, LoopReg))
         return Plan;
       if (!isLoopInvariantReg(InitReg, LoopBB, MRI) || !LoopReg.isVirtual())
         return Plan;
       MachineInstr *DefMI = MRI.getUniqueVRegDef(LoopReg);
-      if (!DefMI || DefMI->getParent() != &LoopBB || DefMI->isPHI())
+      if (!DefMI || DefMI->getParent() != &LoopBB || DefMI->isPHI() ||
+          isHoistableInvariantPseudo(*DefMI))
         return Plan; // Reject PHI-to-PHI delay lines and invariant PHIs.
       if (LoopValToPhi.count(LoopReg))
         return Plan; // Two PHIs sharing one loop def.
@@ -1132,40 +1482,57 @@ class IA64PipelinerLoopInfo final : public TargetInstrInfo::PipelinerLoopInfo {
         // Sound iff PhiReg is NOT live-out, every loop use of PhiReg is in
         // DefStage at or before NextMI, and every non-PHI loop use of NextReg
         // is in DefStage after NextMI.
-        if (PhiOut)
-          return Plan;
+        bool CanUseStaticTied = !PhiOut;
         int NextCyc = GetModCycle(NextMI);
-        for (const MachineInstr &U : MRI.use_nodbg_instructions(PhiReg)) {
-          if (DeadControlInsts.contains(&U))
-            continue;
-          if (U.getParent() != &LoopBB)
-            return Plan;
-          if (&U == NextMI)
-            continue;
-          if (GetStage(&U) != DefStage || GetModCycle(&U) >= NextCyc)
-            return Plan;
+        if (CanUseStaticTied) {
+          for (const MachineInstr &U : MRI.use_nodbg_instructions(PhiReg)) {
+            if (DeadControlInsts.contains(&U))
+              continue;
+            if (U.getParent() != &LoopBB) {
+              CanUseStaticTied = false;
+              break;
+            }
+            if (&U == NextMI)
+              continue;
+            if (GetStage(&U) != DefStage || GetModCycle(&U) >= NextCyc) {
+              CanUseStaticTied = false;
+              break;
+            }
+          }
         }
-        for (const MachineInstr &U : MRI.use_nodbg_instructions(NextReg)) {
-          if (&U == Phi || DeadControlInsts.contains(&U))
-            continue;
-          if (U.getParent() != &LoopBB)
-            continue; // Live-out of NextReg is valid!
-          if (GetStage(&U) != DefStage || GetModCycle(&U) <= NextCyc)
-            return Plan;
+        if (CanUseStaticTied) {
+          for (const MachineInstr &U : MRI.use_nodbg_instructions(NextReg)) {
+            if (&U == Phi || DeadControlInsts.contains(&U))
+              continue;
+            if (U.getParent() != &LoopBB)
+              continue; // Live-out of NextReg is valid!
+            if (GetStage(&U) != DefStage || GetModCycle(&U) <= NextCyc) {
+              CanUseStaticTied = false;
+              break;
+            }
+          }
         }
-        RotatingSlice S;
-        S.Kind = ValueKind::StaticTiedPhi;
-        S.IsFP = IsFP;
-        S.DefStage = DefStage;
-        S.PhiReg = PhiReg;
-        S.InitReg = InitReg;
-        S.NextReg = NextReg;
-        S.PhiLiveOut = false;
-        S.NextLiveOut = NextOut;
-        Plan.RegToSlice[PhiReg] = S;
-        Plan.RegToSlice[NextReg] = S;
-        Plan.AllSlices.push_back(S);
-        continue;
+        if (CanUseStaticTied) {
+          RotatingSlice S;
+          S.Kind = ValueKind::StaticTiedPhi;
+          S.IsFP = IsFP;
+          S.DefStage = DefStage;
+          S.PhiReg = PhiReg;
+          S.InitReg = InitReg;
+          S.NextReg = NextReg;
+          S.PhiLiveOut = false;
+          S.NextLiveOut = NextOut;
+          Plan.RegToSlice[PhiReg] = S;
+          Plan.RegToSlice[NextReg] = S;
+          Plan.AllSlices.push_back(S);
+          continue;
+        }
+        // Fallback: untie immediate post-increment load/store into plain
+        // load/store + ADDS so this PHI can use a general RotatingPhi slice.
+        bool IsPostLoad = false;
+        if (getNonPostIncOpcode(NextMI->getOpcode(), IsPostLoad) == 0)
+          return Plan;
+        Plan.SplitPostIncInsts.insert(NextMI);
       }
 
       // Category 3b: General loop-carried PHI via rotating register slice.
@@ -1234,6 +1601,18 @@ class IA64PipelinerLoopInfo final : public TargetInstrInfo::PipelinerLoopInfo {
         continue;
       if (IsWhile && &MI == LoopCmpMI)
         continue; // LoopCmpMI writes hardware p16 directly.
+      if (MI.isCompare())
+        continue; // Non-loop-closing compares are assigned rotating PRs in #3.
+
+      if (isHoistableInvariantPseudo(MI)) {
+        Plan.HoistedInsts.insert(&MI);
+        Register DefReg = MI.getOperand(0).getReg();
+        RotatingSlice S;
+        S.Kind = ValueKind::HoistedInvariant;
+        S.NextReg = DefReg;
+        Plan.RegToSlice[DefReg] = S;
+        continue;
+      }
 
       int DefStage = GetStage(&MI);
       if (DefStage < 0)
@@ -1247,10 +1626,15 @@ class IA64PipelinerLoopInfo final : public TargetInstrInfo::PipelinerLoopInfo {
         if (Plan.RegToSlice.count(DefReg))
           continue; // Already classified as PHI loop value.
 
-        // Tied defs outside Category 2 cannot use rotating registers safely.
+        // Tied defs outside Category 2 cannot use rotating registers directly;
+        // untie immediate post-increment loads/stores into plain LD/ST + ADDS.
         unsigned TiedUse = 0;
-        if (MI.isRegTiedToUseOperand(OpIdx, &TiedUse))
-          return Plan;
+        if (MI.isRegTiedToUseOperand(OpIdx, &TiedUse)) {
+          bool IsPostLoad = false;
+          if (getNonPostIncOpcode(MI.getOpcode(), IsPostLoad) == 0)
+            return Plan;
+          Plan.SplitPostIncInsts.insert(&MI);
+        }
 
         bool LiveOut = isLiveOutOfLoop(DefReg, LoopBB, MRI);
         int MaxUseStage = DefStage;
@@ -1296,9 +1680,69 @@ class IA64PipelinerLoopInfo final : public TargetInstrInfo::PipelinerLoopInfo {
       }
     }
 
+    // 3. Allocate rotating predicate slices in p(StagePredBase+NumStages)..p62
+    //    for non-loop-closing compares consumed by PSEUDO_SELECT_GR/FR.
+    //    Never allocate p63 because br.ctop/br.wtop unconditionally writes p63
+    //    (Intel SDM Vol. 3).
+    unsigned NextPR =
+        (IsWhile ? IA64::P17 : IA64::P16) + static_cast<unsigned>(NumStages);
+    for (const MachineInstr &MI : LoopBB) {
+      if (!MI.isCompare() || &MI == LoopCmpMI || DeadControlInsts.contains(&MI))
+        continue;
+      int DefStage = GetStage(&MI);
+      if (DefStage < 0)
+        return Plan;
+      int MaxUseStage = DefStage;
+      bool Op0Used = false;
+      bool Op1Used = false;
+      bool NeedBothPreds = false;
+      for (unsigned DIdx = 0; DIdx < 2; ++DIdx) {
+        Register PR = MI.getOperand(DIdx).getReg();
+        if (!PR.isVirtual())
+          continue;
+        for (const MachineInstr &U : MRI.use_nodbg_instructions(PR)) {
+          if (DeadControlInsts.contains(&U) || U.getParent() != &LoopBB)
+            continue;
+          int UseStage = GetStage(&U);
+          if (UseStage < DefStage)
+            return Plan;
+          MaxUseStage = std::max(MaxUseStage, UseStage);
+          if (DIdx == 0)
+            Op0Used = true;
+          else
+            Op1Used = true;
+          Register SelDst = U.getOperand(0).getReg();
+          auto It = Plan.RegToSlice.find(SelDst);
+          if (It != Plan.RegToSlice.end() &&
+              (It->second.Kind == ValueKind::RotatingTemp ||
+               It->second.Kind == ValueKind::RotatingPhi))
+            NeedBothPreds = true;
+        }
+      }
+      unsigned Span = static_cast<unsigned>(MaxUseStage - DefStage + 1);
+      bool NeedTrue = Op0Used || NeedBothPreds;
+      bool NeedFalse = Op1Used || NeedBothPreds;
+      MCRegister BaseTrue = IA64::P0;
+      MCRegister BaseFalse = IA64::P0;
+      if (NeedTrue) {
+        if (NextPR + Span > IA64::P63)
+          return Plan;
+        BaseTrue = NextPR;
+        NextPR += Span;
+      }
+      if (NeedFalse) {
+        if (NextPR + Span > IA64::P63)
+          return Plan;
+        BaseFalse = NextPR;
+        NextPR += Span;
+      }
+      Plan.CmpPredSlices[&MI] = {DefStage, BaseTrue, BaseFalse, Span};
+    }
+
     Plan.NeedRotGR = NextGR;
     Plan.SorGRs = (NextGR == 0) ? 0U : static_cast<unsigned>(alignTo(NextGR, 8));
     Plan.NeedRotFR = NextFR;
+    Plan.NextRotPR = NextPR;
 
     // br.ctop/br.wtop unconditionally rotates p16..p63 and r32..r(32+sor-1);
     // reject if any register in those rotating windows is externally reserved.
@@ -1323,7 +1767,7 @@ class IA64PipelinerLoopInfo final : public TargetInstrInfo::PipelinerLoopInfo {
         (!HasCalls && NonLoopGRs <= 40) ? 40U : IA64MaxRotGRs.getValue();
     if (EffectiveSor > MaxAllowedSor)
       return Plan;
-    if (EffectiveSor > 0 && EffectiveSor + NonLoopGRs > 72)
+    if (EffectiveSor > 0 && EffectiveSor + NonLoopGRs > 80)
       return Plan;
 
     Plan.Valid = true;
@@ -1338,7 +1782,8 @@ class IA64PipelinerLoopInfo final : public TargetInstrInfo::PipelinerLoopInfo {
     unsigned LiveInsts = 0;
     for (const SUnit &SU : SSD.SUnits) {
       const MachineInstr *MI = SU.getInstr();
-      if (!MI || MI->isPHI() || DeadControlInsts.contains(MI))
+      if (!MI || MI->isPHI() || DeadControlInsts.contains(MI) ||
+          isHoistableInvariantPseudo(*MI))
         continue;
       ++LiveInsts;
       unsigned D = 0;
@@ -1351,7 +1796,8 @@ class IA64PipelinerLoopInfo final : public TargetInstrInfo::PipelinerLoopInfo {
         if (!PredSU || PredSU->isBoundaryNode())
           continue;
         const MachineInstr *PMI = PredSU->getInstr();
-        if (!PMI || PMI->isPHI() || DeadControlInsts.contains(PMI))
+        if (!PMI || PMI->isPHI() || DeadControlInsts.contains(PMI) ||
+            isHoistableInvariantPseudo(*PMI))
           continue;
         D = std::max(D, Depth.lookup(PredSU) + std::max(1U, P.getLatency()));
       }
@@ -1454,36 +1900,51 @@ class IA64PipelinerLoopInfo final : public TargetInstrInfo::PipelinerLoopInfo {
       return Res;
     };
 
-    auto maybeShiftStep = [&](Register R) -> Register {
-      if (Counted.StepShift == 0)
+    auto shiftRightU = [&](Register R, unsigned Shift,
+                           unsigned Width) -> Register {
+      if (Shift == 0)
         return R;
       Register Sh = MRI.createVirtualRegister(&IA64::GRRegClass);
       NewInsts.push_back(BuildMI(MBB, Pos, DL, TII.get(IA64::EXTR_U), Sh)
                              .addReg(R)
-                             .addImm(Counted.StepShift)
-                             .addImm(64 - Counted.StepShift)
+                             .addImm(Shift)
+                             .addImm(Width - Shift)
                              .addReg(IA64::P0));
       return Sh;
     };
 
+    auto emitSubStep = [&](Register Diff, uint8_t Shift) -> Register {
+      int64_t StepVal = 1LL << Shift;
+      if (isInt<14>(-StepVal))
+        return emitAdds(Diff, -StepVal);
+      return emitSub(Diff, emitConstGR(MBB, Pos, DL, StepVal, MRI, NewInsts));
+    };
+
+    const unsigned Width = Counted.Is32Bit ? 32U : 64U;
     Register LCReg;
     switch (Counted.Formula) {
     case CountedLoopDesc::FormulaKind::EqStepNeg1: {
-      Register Diff = maybeShiftStep(emitSub(Counted.InitReg, getBoundGR()));
-      LCReg = maybeZxt4(emitAdds(Diff, -1));
+      Register Diff = emitSub(Counted.InitReg, getBoundGR());
+      Register SubStep = emitSubStep(Diff, Counted.StepShift);
+      LCReg = shiftRightU(maybeZxt4(SubStep), Counted.StepShift, Width);
       break;
     }
     case CountedLoopDesc::FormulaKind::EqStepPos1: {
-      Register Diff = maybeShiftStep(emitSub(getBoundGR(), Counted.InitReg));
-      LCReg = maybeZxt4(emitAdds(Diff, -1));
+      Register Diff = emitSub(getBoundGR(), Counted.InitReg);
+      Register SubStep = emitSubStep(Diff, Counted.StepShift);
+      LCReg = shiftRightU(maybeZxt4(SubStep), Counted.StepShift, Width);
       break;
     }
-    case CountedLoopDesc::FormulaKind::PreEqStepPos1:
-      LCReg = maybeZxt4(maybeShiftStep(emitSub(getBoundGR(), Counted.InitReg)));
+    case CountedLoopDesc::FormulaKind::PreEqStepPos1: {
+      Register Diff = maybeZxt4(emitSub(getBoundGR(), Counted.InitReg));
+      LCReg = shiftRightU(Diff, Counted.StepShift, Width);
       break;
-    case CountedLoopDesc::FormulaKind::PreEqStepNeg1:
-      LCReg = maybeZxt4(maybeShiftStep(emitSub(Counted.InitReg, getBoundGR())));
+    }
+    case CountedLoopDesc::FormulaKind::PreEqStepNeg1: {
+      Register Diff = maybeZxt4(emitSub(Counted.InitReg, getBoundGR()));
+      LCReg = shiftRightU(Diff, Counted.StepShift, Width);
       break;
+    }
     case CountedLoopDesc::FormulaKind::LtStepPos1:
     case CountedLoopDesc::FormulaKind::GtStepNeg1:
     case CountedLoopDesc::FormulaKind::PreLtStepPos1:
@@ -1494,8 +1955,10 @@ class IA64PipelinerLoopInfo final : public TargetInstrInfo::PipelinerLoopInfo {
       bool IsPost =
           (Counted.Formula == CountedLoopDesc::FormulaKind::LtStepPos1 ||
            Counted.Formula == CountedLoopDesc::FormulaKind::GtStepNeg1);
+      int64_t StepVal = 1LL << Counted.StepShift;
       Register IvCheck =
-          IsPost ? emitAdds(Counted.InitReg, IsUp ? 1 : -1) : Counted.InitReg;
+          IsPost ? emitAdds(Counted.InitReg, IsUp ? StepVal : -StepVal)
+                 : Counted.InitReg;
       Register BndReg = getBoundGR();
       Register PCont = MRI.createVirtualRegister(&IA64::PR_NO0RegClass);
       NewInsts.push_back(
@@ -1504,8 +1967,16 @@ class IA64PipelinerLoopInfo final : public TargetInstrInfo::PipelinerLoopInfo {
               .addReg(IsUp ? IvCheck : BndReg)
               .addReg(IsUp ? BndReg : IvCheck)
               .addReg(IA64::P0));
-      Register RawRem =
+      Register RawDiff =
           maybeZxt4(IsUp ? emitSub(BndReg, IvCheck) : emitSub(IvCheck, BndReg));
+      Register RawRem = RawDiff;
+      if (Counted.StepShift > 0) {
+        // ceil(RawDiff / 2^k) = ((RawDiff - 1) >> k) + 1; valid when PCont==1
+        // since RawDiff >= 1 (so RawDiff - 1 never underflows).
+        Register DiffM1 = emitAdds(RawDiff, -1);
+        Register Sh = shiftRightU(DiffM1, Counted.StepShift, Width);
+        RawRem = emitAdds(Sh, 1);
+      }
       // Use PSEUDO_SELECT_GR so SSA form remains 100% pure (zero partial
       // predicated vreg definitions!).
       LCReg = MRI.createVirtualRegister(&IA64::GRRegClass);
@@ -1614,13 +2085,11 @@ public:
     if (!Plan.Valid)
       return false;
 
-    // Require strict throughput improvement over unpipelined critical path.
+    // Require meaningful throughput speedup (>= 20% II reduction, i.e.,
+    // OrigCycles / II >= 1.25) to amortize preheader/exit pr.rot/ar.ec/clrrrb
+    // setup and rotating register pressure.
     unsigned OrigCycles = computeUnpipelinedCycles(SSD);
-    if (II >= OrigCycles)
-      return false;
-    // When allocating rotating GRs (sor >= 8), require meaningful speedup
-    // (>= 20% II reduction or >= 3 stages) to amortize alloc/clrrrb/pr save.
-    if (Plan.SorGRs > 0 && NumStages < 3 && (OrigCycles * 4 < II * 5))
+    if (II >= OrigCycles || OrigCycles * 4 < II * 5)
       return false;
 
     CachedPlan = std::move(Plan);
@@ -1717,8 +2186,15 @@ public:
       for (MachineInstr &ExitPhi : ExitBB.phis()) {
         for (unsigned I = 1, E = ExitPhi.getNumOperands(); I < E; I += 2) {
           if (ExitPhi.getOperand(I + 1).isMBB() &&
-              ExitPhi.getOperand(I + 1).getMBB() == &LoopBB)
+              ExitPhi.getOperand(I + 1).getMBB() == &LoopBB) {
             ExitPhi.getOperand(I + 1).setMBB(SwpExitBB);
+            // Recompute LiveInterval for any virtual register flowing into
+            // ExitPhi along the split edge: its PHI use sits at SwpExitBB's
+            // end, not ExitBB's start, so liveAt(ExitStart) alone would miss it.
+            if (ExitPhi.getOperand(I).isReg() &&
+                ExitPhi.getOperand(I).getReg().isVirtual())
+              ModifiedVRegs.insert(ExitPhi.getOperand(I).getReg());
+          }
         }
       }
       LIS.insertMBBInMaps(SwpExitBB);
@@ -1732,13 +2208,27 @@ public:
     }
 
     // ------------------------------------------------------------------
-    // Step 3: Emit Preheader setup (ar.lc computation, clrrrb, rotating PHI
-    // initializations, mov pr.rot, mov.i ar.ec, mov.i ar.lc).
+    // Step 3: Emit Preheader setup (hoisted invariant pseudos, ar.lc setup,
+    // clrrrb, rotating PHI initializations, mov pr.rot, mov.i ar.ec).
     // ------------------------------------------------------------------
     MachineBasicBlock::iterator PreIns = PreheaderBB.getFirstTerminator();
     DebugLoc PreDL =
         (PreIns != PreheaderBB.end()) ? PreIns->getDebugLoc() : LoopDL;
     SmallVector<MachineInstr *, 16> PreNewInsts;
+
+    // Hoist pure loop-invariant materialization pseudos into PreheaderBB
+    // BEFORE emitLoopCountSetup so any hoisted bound constant is defined first.
+    SmallVector<MachineInstr *, 8> HoistedClones;
+    if (!Plan.HoistedInsts.empty()) {
+      for (const MachineInstr &MI : LoopBB) {
+        if (!Plan.HoistedInsts.contains(&MI))
+          continue;
+        MachineInstr *Hoisted = MF.CloneMachineInstr(&MI);
+        PreheaderBB.insert(PreIns, Hoisted);
+        PreNewInsts.push_back(Hoisted);
+        HoistedClones.push_back(Hoisted);
+      }
+    }
 
     if (!IsWhile) {
       if (Counted.InitReg.isVirtual())
@@ -1748,9 +2238,16 @@ public:
       emitLoopCountSetup(PreheaderBB, PreIns, PreDL, MRI, PreNewInsts);
     }
 
-    // Clear RRB before writing rotating PHI initial values and pr.rot.
+    // Hardware br.call zeroes cfm.rrb.{gr,fr,pr} on function entry, and every
+    // SWP loop's SwpExitBB unconditionally resets cfm.rrb via `clrrrb` before
+    // any subsequent code executes, so cfm.rrb == 0 holds unconditionally on
+    // entry to PreheaderBB (no redundant preheader `clrrrb` needed).
+    // Set epilog count `ar.ec = NumStages` (NumStages in [2..16], fits simm8).
     PreNewInsts.push_back(
-        BuildMI(PreheaderBB, PreIns, PreDL, TII.get(IA64::CLRRRB)));
+        BuildMI(PreheaderBB, PreIns, PreDL, TII.get(IA64::MOV_IMM_TO_AR_I),
+                IA64::AR66)
+            .addImm(NumStages)
+            .addReg(IA64::P0));
 
     // Initialize every rotating loop-carried PHI at `BaseReg + PhiOffset`.
     for (const RotatingSlice &S : Plan.AllSlices) {
@@ -1773,13 +2270,6 @@ public:
     PreNewInsts.push_back(
         BuildMI(PreheaderBB, PreIns, PreDL, TII.get(IA64::MOV_TO_PR_ROT))
             .addImm(IsWhile ? 0x20000LL : 0x10000LL)
-            .addReg(IA64::P0));
-
-    // Epilog count `ar.ec = NumStages` (NumStages in [2..16], fits in simm8).
-    PreNewInsts.push_back(
-        BuildMI(PreheaderBB, PreIns, PreDL, TII.get(IA64::MOV_IMM_TO_AR_I),
-                IA64::AR66)
-            .addImm(NumStages)
             .addReg(IA64::P0));
 
     for (MachineInstr *MI : PreNewInsts) {
@@ -1807,6 +2297,7 @@ public:
         return S.BaseReg + UseStage + S.PhiOffset - 1;
       case ValueKind::SameStageTemp:
       case ValueKind::StaticTiedPhi:
+      case ValueKind::HoistedInvariant:
       case ValueKind::Eliminated:
         return Reg;
       }
@@ -1825,6 +2316,7 @@ public:
         return S.BaseReg + S.DefStage + S.PhiOffset - 1;
       case ValueKind::SameStageTemp:
       case ValueKind::StaticTiedPhi:
+      case ValueKind::HoistedInvariant:
       case ValueKind::Eliminated:
         return Reg;
       }
@@ -1834,7 +2326,8 @@ public:
     SmallVector<MachineInstr *, 32> NewKernelInsts;
     for (MachineInstr *OrigMI : MS.getInstructions()) {
       if (OrigMI->isPHI() || OrigMI->isDebugInstr() ||
-          OrigMI->isMetaInstruction() || Plan.DeadControlInsts.contains(OrigMI))
+          OrigMI->isMetaInstruction() || Plan.DeadControlInsts.contains(OrigMI) ||
+          Plan.HoistedInsts.contains(OrigMI))
         continue;
 
       int Stage = MS.getStage(OrigMI);
@@ -1868,6 +2361,150 @@ public:
         NewCmp->getOperand(PIdx).setReg(StagePred);
         NewCmp->getOperand(PIdx).setIsKill(false);
         NewKernelInsts.push_back(NewCmp);
+        continue;
+      }
+
+      // Special case: non-loop-closing compare -> `.unc` compare writing
+      // rotating predicate slice (BaseTrue, BaseFalse) under StagePred.
+      if (auto CmpIt = Plan.CmpPredSlices.find(OrigMI);
+          CmpIt != Plan.CmpPredSlices.end()) {
+        const CmpPredSlice &CS = CmpIt->second;
+        if (CS.BaseTrue == IA64::P0 && CS.BaseFalse == IA64::P0)
+          continue; // Dead compare.
+        unsigned UncOpc = getUncCompareOpcode(OrigMI->getOpcode());
+        assert(UncOpc != 0 && "Missing .unc opcode for in-loop compare");
+        MachineInstr *NewCmp = MF.CloneMachineInstr(OrigMI);
+        NewCmp->setDesc(TII.get(UncOpc));
+        NewCmp->getOperand(0).setReg(CS.BaseTrue);
+        NewCmp->getOperand(0).setIsDead(CS.BaseTrue == IA64::P0);
+        NewCmp->getOperand(1).setReg(CS.BaseFalse);
+        NewCmp->getOperand(1).setIsDead(CS.BaseFalse == IA64::P0);
+        for (unsigned I = 2, E = NewCmp->getNumOperands(); I < E; ++I) {
+          MachineOperand &MO = NewCmp->getOperand(I);
+          if (!MO.isReg() || !MO.getReg().isVirtual())
+            continue;
+          MO.setReg(mapUseOperand(MO.getReg(), Stage));
+          MO.setIsKill(false);
+        }
+        int PIdx = NewCmp->findFirstPredOperandIdx();
+        assert(PIdx != -1 && "Compare must have qualifying predicate");
+        NewCmp->getOperand(PIdx).setReg(StagePred);
+        NewCmp->getOperand(PIdx).setIsKill(false);
+        NewKernelInsts.push_back(NewCmp);
+        continue;
+      }
+
+      // Special case: PSEUDO_SELECT_GR / PSEUDO_SELECT_FR using rotating
+      // predicates produced by an in-loop `.unc` compare.
+      unsigned OrigOpc = OrigMI->getOpcode();
+      if (OrigOpc == IA64::PSEUDO_SELECT_GR ||
+          OrigOpc == IA64::PSEUDO_SELECT_FR) {
+        bool IsFP = (OrigOpc == IA64::PSEUDO_SELECT_FR);
+        Register DstOrig = OrigMI->getOperand(0).getReg();
+        Register CondPred = OrigMI->getOperand(1).getReg();
+        Register TOrig = OrigMI->getOperand(2).getReg();
+        Register FOrig = OrigMI->getOperand(3).getReg();
+        const MachineInstr *CmpDef = MRI.getUniqueVRegDef(CondPred);
+        assert(CmpDef && Plan.CmpPredSlices.count(CmpDef) &&
+               "Missing CmpPredSlice for PSEUDO_SELECT");
+        const CmpPredSlice &CS = Plan.CmpPredSlices.at(CmpDef);
+        int Delta = Stage - CS.DefStage;
+        assert(Delta >= 0 && static_cast<unsigned>(Delta) < CS.Span &&
+               "Out-of-range predicate rotation delta");
+        bool UseOp0 = (CmpDef->getOperand(0).getReg() == CondPred);
+        MCRegister BaseT = UseOp0 ? CS.BaseTrue : CS.BaseFalse;
+        MCRegister BaseF = UseOp0 ? CS.BaseFalse : CS.BaseTrue;
+        MCRegister PT = BaseT + Delta;
+        Register NewDst = mapDefOperand(DstOrig);
+        Register NewT = TOrig.isVirtual() ? mapUseOperand(TOrig, Stage) : TOrig;
+        Register NewF = FOrig.isVirtual() ? mapUseOperand(FOrig, Stage) : FOrig;
+        if (NewDst.isVirtual()) {
+          // SameStageTemp: keep SSA PSEUDO_SELECT with rotated predicate PT
+          // (all consumers are in Stage predicated on StagePred).
+          MachineInstr *NewSel =
+              BuildMI(MF, DL, TII.get(OrigOpc))
+                  .addReg(NewDst, RegState::Define | RegState::EarlyClobber)
+                  .addReg(PT)
+                  .addReg(NewT)
+                  .addReg(NewF);
+          NewKernelInsts.push_back(NewSel);
+        } else {
+          // RotatingTemp / RotatingPhi physical register: expand to mutually
+          // exclusive (pT) / (pF) hardware moves so inactive stages (pT=pF=0)
+          // never clobber rotating or live-out values.
+          if (NewT == NewF) {
+            NewKernelInsts.push_back(
+                buildPredMove(MF, DL, NewDst, NewT, IsFP, StagePred));
+          } else {
+            assert(BaseT != IA64::P0 && BaseF != IA64::P0 &&
+                   "Rotating select requires both complementary predicates");
+            MCRegister PF = BaseF + Delta;
+            NewKernelInsts.push_back(
+                buildPredMove(MF, DL, NewDst, NewT, IsFP, PT));
+            NewKernelInsts.push_back(
+                buildPredMove(MF, DL, NewDst, NewF, IsFP, PF));
+          }
+        }
+        continue;
+      }
+
+      // Special case: split untied immediate post-increment load/store into
+      // plain load/store + predicated ADDS.
+      if (Plan.SplitPostIncInsts.contains(OrigMI)) {
+        bool IsLoad = false;
+        unsigned PlainOpc = getNonPostIncOpcode(OrigOpc, IsLoad);
+        assert(PlainOpc != 0 && "Expected immediate post-inc load/store");
+        if (IsLoad) {
+          Register ValDef = mapDefOperand(OrigMI->getOperand(0).getReg());
+          Register BaseDef = mapDefOperand(OrigMI->getOperand(1).getReg());
+          Register BaseUse = mapUseOperand(OrigMI->getOperand(2).getReg(), Stage);
+          int64_t Imm = OrigMI->getOperand(3).getImm();
+          MachineInstr *LdMI =
+              BuildMI(MF, DL, TII.get(PlainOpc))
+                  .addReg(ValDef,
+                          RegState::Define |
+                              getDeadRegState(ValDef.isVirtual() &&
+                                              OrigMI->getOperand(0).isDead()))
+                  .addReg(BaseUse)
+                  .addReg(StagePred)
+                  .setMIFlags(OrigMI->getFlags());
+          LdMI->cloneMemRefs(MF, *OrigMI);
+          NewKernelInsts.push_back(LdMI);
+          MachineInstr *AddMI =
+              BuildMI(MF, DL, TII.get(IA64::ADDS))
+                  .addReg(BaseDef,
+                          RegState::Define |
+                              getDeadRegState(BaseDef.isVirtual() &&
+                                              OrigMI->getOperand(1).isDead()))
+                  .addImm(Imm)
+                  .addReg(BaseUse)
+                  .addReg(StagePred);
+          NewKernelInsts.push_back(AddMI);
+        } else {
+          Register BaseDef = mapDefOperand(OrigMI->getOperand(0).getReg());
+          Register BaseUse = mapUseOperand(OrigMI->getOperand(1).getReg(), Stage);
+          Register ValOrig = OrigMI->getOperand(2).getReg();
+          Register ValUse =
+              ValOrig.isVirtual() ? mapUseOperand(ValOrig, Stage) : ValOrig;
+          int64_t Imm = OrigMI->getOperand(3).getImm();
+          MachineInstr *StMI = BuildMI(MF, DL, TII.get(PlainOpc))
+                                   .addReg(BaseUse)
+                                   .addReg(ValUse)
+                                   .addReg(StagePred)
+                                   .setMIFlags(OrigMI->getFlags());
+          StMI->cloneMemRefs(MF, *OrigMI);
+          NewKernelInsts.push_back(StMI);
+          MachineInstr *AddMI =
+              BuildMI(MF, DL, TII.get(IA64::ADDS))
+                  .addReg(BaseDef,
+                          RegState::Define |
+                              getDeadRegState(BaseDef.isVirtual() &&
+                                              OrigMI->getOperand(0).isDead()))
+                  .addImm(Imm)
+                  .addReg(BaseUse)
+                  .addReg(StagePred);
+          NewKernelInsts.push_back(AddMI);
+        }
         continue;
       }
 
@@ -1945,8 +2582,9 @@ public:
                                    IA64::F32 + I, /*isDef=*/true,
                                    /*isImp=*/true, /*isKill=*/false,
                                    /*isDead=*/true));
-    for (unsigned P = IA64::P16;
-         P < StagePredBase + static_cast<unsigned>(NumStages); ++P)
+    unsigned RotPREnd = std::max(
+        Plan.NextRotPR, StagePredBase + static_cast<unsigned>(NumStages));
+    for (unsigned P = IA64::P16; P < RotPREnd; ++P)
       LoopBrMI->addOperand(MF, MachineOperand::CreateReg(
                                    P, /*isDef=*/true,
                                    /*isImp=*/true, /*isKill=*/false,
@@ -1985,7 +2623,8 @@ public:
           auto It = Plan.RegToSlice.find(MO.getReg());
           if (It == Plan.RegToSlice.end() ||
               (It->second.Kind != ValueKind::SameStageTemp &&
-               It->second.Kind != ValueKind::StaticTiedPhi))
+               It->second.Kind != ValueKind::StaticTiedPhi &&
+               It->second.Kind != ValueKind::HoistedInvariant))
             DeadVRegs.insert(MO.getReg());
         }
       }
@@ -2003,13 +2642,23 @@ public:
       recordVRegs(*NewMI, ModifiedVRegs);
     }
 
+    // Prune any hoisted constant materialization that became dead after
+    // DeadControlInsts erasure and KnownConstTripCount folding.
+    for (MachineInstr *Hoisted : HoistedClones) {
+      Register DefReg = Hoisted->getOperand(0).getReg();
+      if (DefReg.isVirtual() && MRI.use_nodbg_empty(DefReg)) {
+        DeadVRegs.insert(DefReg);
+        LIS.RemoveMachineInstrFromMaps(*Hoisted);
+        Hoisted->eraseFromParent();
+      }
+    }
+
     // ------------------------------------------------------------------
     // Step 6: Extract rotating live-out values in SwpExitBB BEFORE `clrrrb`,
     // rewrite all external uses, and reset RRB via `clrrrb`.
     // ------------------------------------------------------------------
     MachineBasicBlock::iterator ExitIns = SwpExitBB->getFirstNonPHI();
-    while (ExitIns != SwpExitBB->end() &&
-           (ExitIns->isDebugInstr() || ExitIns->isPosition()))
+    while (ExitIns != SwpExitBB->end() && ExitIns->isPosition())
       ++ExitIns;
     DebugLoc ExitDL =
         (ExitIns != SwpExitBB->end()) ? ExitIns->getDebugLoc() : LoopDL;
@@ -2121,8 +2770,7 @@ public:
       LIS.removeAllRegUnitsForPhysReg(IA64::R32 + I);
     for (unsigned I = 0; I < Plan.NeedRotFR; ++I)
       LIS.removeAllRegUnitsForPhysReg(IA64::F32 + I);
-    for (unsigned P = IA64::P16;
-         P < StagePredBase + static_cast<unsigned>(NumStages); ++P)
+    for (unsigned P = IA64::P16; P < RotPREnd; ++P)
       LIS.removeAllRegUnitsForPhysReg(P);
     LIS.removeAllRegUnitsForPhysReg(IA64::AR65);
     LIS.removeAllRegUnitsForPhysReg(IA64::AR66);
@@ -2171,7 +2819,7 @@ llvm::createIA64PipelinerLoopInfo(MachineBasicBlock &LoopBB,
     else
       PreheaderBB = Pred;
   }
-  if (!HasSelfPred || !PreheaderBB)
+  if (!HasSelfPred || !PreheaderBB || PreheaderBB->succ_size() != 1)
     return nullptr;
 
   MachineBasicBlock *ExitBB = nullptr;
@@ -2201,13 +2849,13 @@ llvm::createIA64PipelinerLoopInfo(MachineBasicBlock &LoopBB,
       return nullptr;
     unsigned NumBodyInsts = 0;
     for (const MachineInstr &MI : LoopBB) {
-      if (!isBodyInstSafeForSWP(MI, /*LoopCmpMI=*/nullptr, TII, MRI))
+      if (!isBodyInstSafeForSWP(MI, LoopBB, /*LoopCmpMI=*/nullptr, TII, MRI))
         return nullptr;
       if (!MI.isPHI() && !MI.isDebugInstr() && !MI.isMetaInstruction() &&
           !MI.isTerminator())
         ++NumBodyInsts;
     }
-    if (NumBodyInsts < 2 || NumBodyInsts > 64)
+    if (NumBodyInsts < 2 || NumBodyInsts > 96)
       return nullptr;
 
     CountedLoopDesc Counted;
@@ -2293,13 +2941,13 @@ llvm::createIA64PipelinerLoopInfo(MachineBasicBlock &LoopBB,
   // Validate every instruction in LoopBB for hardware rotating-register SWP.
   unsigned NumBodyInsts = 0;
   for (const MachineInstr &MI : LoopBB) {
-    if (!isBodyInstSafeForSWP(MI, LoopCmpMI, TII, MRI))
+    if (!isBodyInstSafeForSWP(MI, LoopBB, LoopCmpMI, TII, MRI))
       return nullptr;
     if (!MI.isPHI() && !MI.isDebugInstr() && !MI.isMetaInstruction() &&
         !MI.isTerminator())
       ++NumBodyInsts;
   }
-  if (NumBodyInsts < 2 || NumBodyInsts > 64)
+  if (NumBodyInsts < 2 || NumBodyInsts > 96)
     return nullptr;
 
   // 1. Try counted loop recognition first (br.ctop).

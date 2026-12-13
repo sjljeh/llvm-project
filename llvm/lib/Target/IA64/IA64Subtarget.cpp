@@ -66,6 +66,9 @@ void IA64Subtarget::overridePipelinerPolicy(
   // overlapped stages in a single compact kernel with zero prolog/epilog
   // code-size expansion (crucial for 6-cycle FP loads + 4-cycle FMACs).
   Policy.MaxStages = 15;
+  // Retry larger IIs if a tight II exceeds the rotating GR budget or stage
+  // span constraints in IA64PipelinerLoopInfo::shouldUseSchedule().
+  Policy.RetryOnTargetReject = true;
 }
 
 void IA64Subtarget::initLibcallLoweringInfo(LibcallLoweringInfo &Info) const {

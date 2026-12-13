@@ -2904,6 +2904,32 @@ bool SwingSchedulerDAG::schedulePipeline(SMSchedule &Schedule) {
         std::make_unique<HighRegisterPressureDetector>(Loop.getHeader(), MF);
     HRPDetector->init(RegClassInfo);
   }
+  // For while-loops whose exit-condition compare must land in Stage 0, collect
+  // the intra-iteration (distance 0) ancestor chain feeding the loop-closing
+  // compare so backward scheduling does not push it to LateStart (= II - 1),
+  // which would force the compare into Stage 1 at every candidate II.
+  SmallPtrSet<SUnit *, 16> WhileCmpChain;
+  if (LoopPipelinerInfo->isWhileLoop()) {
+    SmallVector<SUnit *, 16> Worklist;
+    for (SUnit &SU : SUnits) {
+      if (SU.isInstr() &&
+          LoopPipelinerInfo->shouldIgnoreForPipelining(SU.getInstr()) &&
+          WhileCmpChain.insert(&SU).second)
+        Worklist.push_back(&SU);
+    }
+    while (!Worklist.empty()) {
+      SUnit *Cur = Worklist.pop_back_val();
+      for (const auto &IE : DDG->getInEdges(Cur)) {
+        if (IE.getDistance() != 0)
+          continue;
+        SUnit *Src = IE.getSrc();
+        if (Src && Src->isInstr() && !Src->getInstr()->isPHI() &&
+            WhileCmpChain.insert(Src).second)
+          Worklist.push_back(Src);
+      }
+    }
+  }
+
   // Keep increasing II until a valid schedule is found.
   for (unsigned II = MII; II <= MAX_II && !scheduleFound; ++II) {
     Schedule.reset();
@@ -2934,10 +2960,20 @@ bool SwingSchedulerDAG::schedulePipeline(SMSchedule &Schedule) {
       else if (EarlyStart != INT_MIN && LateStart == INT_MAX)
         scheduleFound =
             Schedule.insert(SU, EarlyStart, EarlyStart + (int)II - 1, II);
-      else if (EarlyStart == INT_MIN && LateStart != INT_MAX)
-        scheduleFound =
-            Schedule.insert(SU, LateStart, LateStart - (int)II + 1, II);
-      else if (EarlyStart != INT_MIN && LateStart != INT_MAX) {
+      else if (EarlyStart == INT_MIN && LateStart != INT_MAX) {
+        if (WhileCmpChain.contains(SU)) {
+          int MinC = LateStart - static_cast<int>(II) + 1;
+          int EarlyC = std::clamp(
+              Schedule.getFirstCycle() + static_cast<int>(getASAP(SU)), MinC,
+              LateStart);
+          scheduleFound = Schedule.insert(SU, EarlyC, LateStart, II);
+          if (!scheduleFound && EarlyC > MinC)
+            scheduleFound = Schedule.insert(SU, EarlyC - 1, MinC, II);
+        } else {
+          scheduleFound =
+              Schedule.insert(SU, LateStart, LateStart - (int)II + 1, II);
+        }
+      } else if (EarlyStart != INT_MIN && LateStart != INT_MAX) {
         LateStart = std::min(LateStart, EarlyStart + (int)II - 1);
         // When scheduling a Phi it is better to start at the late cycle and
         // go backwards. The default order may insert the Phi too far away
@@ -2945,8 +2981,9 @@ bool SwingSchedulerDAG::schedulePipeline(SMSchedule &Schedule) {
         // Also, do backward search when all scheduled predecessors are
         // loop-carried output/order dependencies. Empirically, there are also
         // cases where scheduling becomes possible with backward search.
-        if (SU->getInstr()->isPHI() ||
-            Schedule.onlyHasLoopCarriedOutputOrOrderPreds(SU, this->getDDG()))
+        if (!WhileCmpChain.contains(SU) &&
+            (SU->getInstr()->isPHI() ||
+             Schedule.onlyHasLoopCarriedOutputOrOrderPreds(SU, this->getDDG())))
           scheduleFound = Schedule.insert(SU, LateStart, EarlyStart, II);
         else
           scheduleFound = Schedule.insert(SU, EarlyStart, LateStart, II);
@@ -2988,13 +3025,27 @@ bool SwingSchedulerDAG::schedulePipeline(SMSchedule &Schedule) {
     if (scheduleFound && HRPDetector)
       scheduleFound =
           !HRPDetector->detect(this, Schedule, Schedule.getMaxStageCount());
+
+    // When target policy requests retry-on-reject, evaluate the target filter
+    // inside the II search loop so schedules that exceed rotating-register or
+    // stage-ordering budgets at a tight II can succeed at a slightly larger II.
+    if (scheduleFound && Policy.RetryOnTargetReject) {
+      if (Schedule.getMaxStageCount() == 0) {
+        scheduleFound = false;
+        break;
+      }
+      scheduleFound = LoopPipelinerInfo->shouldUseSchedule(*this, Schedule);
+      if (!scheduleFound)
+        LLVM_DEBUG(dbgs() << "Target rejected schedule at II=" << II
+                          << ", retrying larger II\n");
+    }
   }
 
   LLVM_DEBUG(dbgs() << "Schedule Found? " << scheduleFound
                     << " (II=" << Schedule.getInitiationInterval()
                     << ")\n");
 
-  if (scheduleFound) {
+  if (scheduleFound && !Policy.RetryOnTargetReject) {
     scheduleFound = LoopPipelinerInfo->shouldUseSchedule(*this, Schedule);
     if (!scheduleFound)
       LLVM_DEBUG(dbgs() << "Target rejected schedule\n");

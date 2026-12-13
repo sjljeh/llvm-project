@@ -148,9 +148,16 @@ public:
     return false;
   }
 
-  void addPreRegAlloc() override {
+  bool addILPOpts() override {
     if (getOptLevel() != CodeGenOptLevel::None) {
       addPass(createIA64OptExtPass());
+      return true;
+    }
+    return false;
+  }
+
+  void addPreRegAlloc() override {
+    if (getOptLevel() != CodeGenOptLevel::None) {
       addPass(createMachineRegionSchedulerPass());
       addPass(createIA64PostIncFoldPass());
     }

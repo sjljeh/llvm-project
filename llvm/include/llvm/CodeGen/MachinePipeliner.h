@@ -81,6 +81,11 @@ struct MachinePipelinerPolicy {
   /// hardware rotating registers can raise this without software prolog/epilog
   /// code-size growth; explicitly setting -pipeliner-max-stages always wins.
   int MaxStages = 3;
+
+  /// When true, if TargetInstrInfo::PipelinerLoopInfo::shouldUseSchedule()
+  /// rejects a schedule at II (e.g., due to rotating register budget or stage
+  /// span), continue searching larger IIs up to MAX_II instead of aborting.
+  bool RetryOnTargetReject = false;
 };
 
 class LLVM_ABI MachinePipelinerLegacy : public MachineFunctionPass {

@@ -49,6 +49,7 @@ protected:
   void addIRPasses(PassManagerWrapper &PMW) override;
   void addPreISel(PassManagerWrapper &PMW) override;
   Error addInstSelector(PassManagerWrapper &PMW) override;
+  void addILPOpts(PassManagerWrapper &PMW) override;
   void addPreRegAlloc(PassManagerWrapper &PMW) override;
   void addPreSched2(PassManagerWrapper &PMW) override;
   void addPreEmitPass(PassManagerWrapper &PMW) override;
@@ -75,9 +76,13 @@ Error IA64CodeGenPassBuilder::addInstSelector(PassManagerWrapper &PMW) {
   return Error::success();
 }
 
+void IA64CodeGenPassBuilder::addILPOpts(PassManagerWrapper &PMW) {
+  if (getOptLevel() != CodeGenOptLevel::None)
+    addMachineFunctionPass(IA64OptExtPass(), PMW);
+}
+
 void IA64CodeGenPassBuilder::addPreRegAlloc(PassManagerWrapper &PMW) {
   if (getOptLevel() != CodeGenOptLevel::None) {
-    addMachineFunctionPass(IA64OptExtPass(), PMW);
     addMachineFunctionPass(MachineRegionSchedulerPass(), PMW);
     addMachineFunctionPass(IA64PostIncFoldPass(), PMW);
   }
