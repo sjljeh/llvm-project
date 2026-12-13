@@ -1416,6 +1416,7 @@ class FmtI1<bits<2> x2b, string asmstr>
   let Inst{19-13} = r2;
   let Inst{12-6}  = r1;
   let SlotClass = 3; // SlotI0Only
+  let Itinerary = IIC_I0;
   let SchedRW = [WriteMul];
 }
 
@@ -1439,6 +1440,7 @@ class FmtI3<string asmstr>
   let Inst{19-13} = r2;
   let Inst{12-6}  = r1;
   let SlotClass = 3; // SlotI0Only
+  let Itinerary = IIC_I0;
   let SchedRW = [WriteShiftVar];
 }
 
@@ -1461,6 +1463,7 @@ class FmtI4<string asmstr>
   let Inst{19-13} = r2;
   let Inst{12-6}  = r1;
   let SlotClass = 3; // SlotI0Only
+  let Itinerary = IIC_I0;
   let SchedRW = [WriteShiftVar];
 }
 

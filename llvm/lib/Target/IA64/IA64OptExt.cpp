@@ -459,6 +459,80 @@ static BitProps computeRegBitProps(Register Reg, const MachineRegisterInfo &MRI,
       }
     }
     return {0, 0};
+  case IA64::PMPY2_R:
+    // pmpy2.r r1 = r2, r3 computes:
+    //   r1[31:0]  = sext16(r2[15:0])  * sext16(r3[15:0])
+    //   r1[63:32] = sext16(r2[47:32]) * sext16(r3[47:32])
+    if (DefMI->getNumOperands() >= 3) {
+      BitProps P2 = queryOp(DefMI->getOperand(1));
+      BitProps P3 = queryOp(DefMI->getOperand(2));
+      if (P2.ZeroBits >= 49 && P3.ZeroBits >= 49) {
+        // Both operands are in [0, 32767]: r1[63:32] == 0 and the product fits
+        // in (64 - P2.ZeroBits) + (64 - P3.ZeroBits) <= 30 bits.
+        uint8_t Z = static_cast<uint8_t>(
+            std::min<unsigned>(64u, unsigned(P2.ZeroBits) + P3.ZeroBits - 64u));
+        return {Z, Z};
+      }
+      if (P2.ZeroBits >= 32 || P3.ZeroBits >= 32) {
+        // At least one operand has bits [47:32] == 0, so r1[63:32] == 0.
+        return {32, 32};
+      }
+    }
+    return {0, 0};
+  case IA64::PMPYSHR2_U:
+    // pmpyshr2.u r1 = r2, r3, ct2 multiplies four unsigned 16-bit lanes and
+    // extracts bits [(ct2+15):ct2] of each 32-bit product.
+    if (DefMI->getNumOperands() >= 4 && DefMI->getOperand(3).isImm()) {
+      int64_t Ct2 = DefMI->getOperand(3).getImm();
+      if (Ct2 == 0 || Ct2 == 7 || Ct2 == 15 || Ct2 == 16) {
+        BitProps P2 = queryOp(DefMI->getOperand(1));
+        BitProps P3 = queryOp(DefMI->getOperand(2));
+        if (P2.ZeroBits >= 48 && P3.ZeroBits >= 48) {
+          unsigned Act = (64u - P2.ZeroBits) + (64u - P3.ZeroBits);
+          unsigned Shift = static_cast<unsigned>(Ct2);
+          unsigned ResAct =
+              (Act <= Shift) ? 0u : std::min<unsigned>(16u, Act - Shift);
+          uint8_t Z = static_cast<uint8_t>(64u - ResAct);
+          return {Z, Z};
+        }
+        if (P2.ZeroBits >= 48 || P3.ZeroBits >= 48)
+          return {48, 48};
+      }
+    }
+    return {0, 0};
+  case IA64::PMPYSHR2:
+    // pmpyshr2 r1 = r2, r3, ct2 multiplies four signed 16-bit lanes and
+    // extracts bits [(ct2+15):ct2] of each 32-bit product.
+    if (DefMI->getNumOperands() >= 4 && DefMI->getOperand(3).isImm()) {
+      int64_t Ct2 = DefMI->getOperand(3).getImm();
+      if (Ct2 == 0 || Ct2 == 7 || Ct2 == 15 || Ct2 == 16) {
+        BitProps P2 = queryOp(DefMI->getOperand(1));
+        BitProps P3 = queryOp(DefMI->getOperand(2));
+        if (P2.ZeroBits >= 49 && P3.ZeroBits >= 49) {
+          unsigned Act = (64u - P2.ZeroBits) + (64u - P3.ZeroBits);
+          unsigned Shift = static_cast<unsigned>(Ct2);
+          unsigned ResAct =
+              (Act <= Shift) ? 0u : std::min<unsigned>(16u, Act - Shift);
+          uint8_t Z = static_cast<uint8_t>(64u - ResAct);
+          return {Z, Z};
+        }
+        if (P2.ZeroBits >= 48 || P3.ZeroBits >= 48)
+          return {48, 48};
+        // When both operands are sign-extended i16, lanes 1..3 hold 0 or -1,
+        // so their signed products are 0 or +1; any shift ct2 > 0 yields 0 in
+        // all three upper lanes [63:16].
+        if (Ct2 > 0 && P2.SignBits >= 49 && P3.SignBits >= 49)
+          return {48, 48};
+      }
+    }
+    return {0, 0};
+  case IA64::MUX2:
+    if (DefMI->getNumOperands() >= 3 && DefMI->getOperand(2).isImm()) {
+      BitProps P2 = queryOp(DefMI->getOperand(1));
+      if (P2.ZeroBits == 64)
+        return {64, 64};
+    }
+    return {0, 0};
   case IA64::AND:
     if (DefMI->getNumOperands() >= 3)
       return andBitProps(queryOp(DefMI->getOperand(1)),
@@ -737,6 +811,12 @@ static uint8_t getOperandDemandedBits(
   case IA64::MIX4_R:
     // mix4.r r1 = r2, r3 only inspects bits [31:0] of both r2 and r3.
     return (OpIdx == 1 || OpIdx == 2) ? 32 : 64;
+  case IA64::MUX2:
+    // mux2 r1 = r2, 0 broadcasts lane 0 (r2[15:0]) to all four 16-bit lanes.
+    if (OpIdx == 1 && UseMI.getNumOperands() >= 3 &&
+        UseMI.getOperand(2).isImm() && UseMI.getOperand(2).getImm() == 0)
+      return 16;
+    return 64;
   case IA64::EXTR:
   case IA64::EXTR_U:
     if (OpIdx == 1 && UseMI.getNumOperands() >= 4 &&
@@ -812,6 +892,45 @@ static uint8_t getOperandDemandedBits(
   case IA64::DEP:
     IsBitPreservingOp = (OpIdx == 2) && isUnpredicated(UseMI);
     break;
+  case IA64::PMPY2_R:
+    // pmpy2.r r1[31:0] depends only on r2[15:0] and r3[15:0].
+    if ((OpIdx == 1 || OpIdx == 2) && isUnpredicated(UseMI)) {
+      const MachineOperand &DstOp = UseMI.getOperand(0);
+      if (DstOp.isReg() && DstOp.isDef() && DstOp.getReg().isVirtual() &&
+          DstOp.getSubReg() == 0 && Visited.insert(&UseMI).second) {
+        --Budget;
+        TouchedMIs.push_back(&UseMI);
+        uint8_t OutD = getRegDemandedBits(DstOp.getReg(), MRI, Visited,
+                                          Depth + 1, Budget, TouchedMIs);
+        if (OutD == 0)
+          return 0;
+        if (OutD <= 32)
+          return 16;
+      }
+    }
+    return 64;
+  case IA64::PMPYSHR2:
+  case IA64::PMPYSHR2_U:
+    // Each 16-bit lane i of pmpyshr2{.u} depends only on lane i of r2 and r3.
+    if ((OpIdx == 1 || OpIdx == 2) && isUnpredicated(UseMI)) {
+      const MachineOperand &DstOp = UseMI.getOperand(0);
+      if (DstOp.isReg() && DstOp.isDef() && DstOp.getReg().isVirtual() &&
+          DstOp.getSubReg() == 0 && Visited.insert(&UseMI).second) {
+        --Budget;
+        TouchedMIs.push_back(&UseMI);
+        uint8_t OutD = getRegDemandedBits(DstOp.getReg(), MRI, Visited,
+                                          Depth + 1, Budget, TouchedMIs);
+        if (OutD == 0)
+          return 0;
+        if (OutD <= 16)
+          return 16;
+        if (OutD <= 32)
+          return 32;
+        if (OutD <= 48)
+          return 48;
+      }
+    }
+    return 64;
   case IA64::DEP_IMM1:
     if (OpIdx == 2 && isUnpredicated(UseMI)) {
       if (UseMI.getNumOperands() >= 5 && UseMI.getOperand(3).isImm() &&

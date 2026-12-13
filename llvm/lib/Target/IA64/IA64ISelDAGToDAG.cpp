@@ -95,6 +95,12 @@ private:
                           SDValue &MulRHS, SDValue &Addend) const;
   SDValue emitFRValue(SDValue V, const SDLoc &DL, unsigned Depth = 0);
   void selectIntMul(SDNode *N, unsigned XmaOpc, SDValue LHS, SDValue RHS);
+  unsigned computeMinLeadingZeros(SDValue V) const;
+  unsigned computeMinSignBits(SDValue V) const;
+  unsigned getDemandedLowBits(const SDNode *N, unsigned Depth = 0) const;
+  bool canSelectIntUnitMul(const SDNode *MulNode) const;
+  bool selectIntUnitMul(SDNode *N, SDValue LHS, SDValue RHS);
+  bool selectIntMulShift(SDNode *N, bool MaskedTo16);
   bool selectMulAdd(SDNode *N);
   bool selectIndexedLoad(LoadSDNode *LD);
   bool selectIndexedStore(StoreSDNode *ST);
@@ -666,6 +672,12 @@ bool IA64DAGToDAGISel::selectBitfieldAnd(SDNode *N) {
   if (!MaskCN)
     return false;
   uint64_t Mask = MaskCN->getZExtValue();
+
+  // (and (srl/sra (mul A, B), 7/15/16), 0xFFFF) -> 1-op pmpyshr2{.u}.
+  if (Mask == 0xFFFFULL &&
+      (LHS.getOpcode() == ISD::SRL || LHS.getOpcode() == ISD::SRA) &&
+      selectIntMulShift(N, /*MaskedTo16=*/true))
+    return true;
 
   // (and (srl X, pos), (1 << len) - 1) -> extr.u X, pos, len.
   if (LHS.getOpcode() == ISD::SRL && isMask_64(Mask)) {
@@ -1778,6 +1790,7 @@ bool IA64DAGToDAGISel::matchFusableMulAdd(SDValue V, bool StayingInFR,
   SDValue B = V.getOperand(1);
   for (int Pass = 0; Pass < 2; ++Pass, std::swap(A, B)) {
     if (A.getOpcode() == ISD::MUL && A.hasOneUse() &&
+        (StayingInFR || !canSelectIntUnitMul(A.getNode())) &&
         isEligibleMulAddend(B, A.getOperand(0), A.getOperand(1), StayingInFR)) {
       MulLHS = A.getOperand(0);
       MulRHS = A.getOperand(1);
@@ -1817,6 +1830,574 @@ SDValue IA64DAGToDAGISel::emitFRValue(SDValue V, const SDLoc &DL,
   }
   return SDValue(
       CurDAG->getMachineNode(IA64::SETF_SIG, DL, MVT::f64, V, getP0()), 0);
+}
+
+static bool isCmp4MachineOpcode(unsigned Opc) {
+  switch (Opc) {
+  case IA64::CMP4_EQ:
+  case IA64::CMP4_EQ_UNC:
+  case IA64::CMP4_LT:
+  case IA64::CMP4_LT_UNC:
+  case IA64::CMP4_LTU:
+  case IA64::CMP4_LTU_UNC:
+  case IA64::CMP4_EQ_AND:
+  case IA64::CMP4_NE_AND:
+  case IA64::CMP4_EQ_OR:
+  case IA64::CMP4_NE_OR:
+  case IA64::CMP4_EQ_OR_ANDCM:
+  case IA64::CMP4_NE_OR_ANDCM:
+  case IA64::CMP4_GT_AND_Z:
+  case IA64::CMP4_LE_AND_Z:
+  case IA64::CMP4_GE_AND_Z:
+  case IA64::CMP4_LT_AND_Z:
+  case IA64::CMP4_GT_OR_Z:
+  case IA64::CMP4_LE_OR_Z:
+  case IA64::CMP4_GE_OR_Z:
+  case IA64::CMP4_LT_OR_Z:
+  case IA64::CMP4_GT_OR_ANDCM_Z:
+  case IA64::CMP4_LE_OR_ANDCM_Z:
+  case IA64::CMP4_GE_OR_ANDCM_Z:
+  case IA64::CMP4_LT_OR_ANDCM_Z:
+  case IA64::CMP4_EQ_IMM:
+  case IA64::CMP4_EQ_UNC_IMM:
+  case IA64::CMP4_LT_IMM:
+  case IA64::CMP4_LT_UNC_IMM:
+  case IA64::CMP4_LTU_IMM:
+  case IA64::CMP4_LTU_UNC_IMM:
+  case IA64::CMP4_EQ_AND_IMM:
+  case IA64::CMP4_NE_AND_IMM:
+  case IA64::CMP4_EQ_OR_IMM:
+  case IA64::CMP4_NE_OR_IMM:
+  case IA64::CMP4_EQ_OR_ANDCM_IMM:
+  case IA64::CMP4_NE_OR_ANDCM_IMM:
+    return true;
+  default:
+    return false;
+  }
+}
+
+unsigned IA64DAGToDAGISel::computeMinLeadingZeros(SDValue V) const {
+  unsigned Z = CurDAG->computeKnownBits(V).countMinLeadingZeros();
+  if (isKnownZeroExtended(V, 8))
+    Z = std::max(Z, 56u);
+  else if (isKnownZeroExtended(V, 16))
+    Z = std::max(Z, 48u);
+  else if (isKnownZeroExtended(V, 32))
+    Z = std::max(Z, 32u);
+  return Z;
+}
+
+unsigned IA64DAGToDAGISel::computeMinSignBits(SDValue V) const {
+  unsigned S = CurDAG->ComputeNumSignBits(V);
+  unsigned Z = computeMinLeadingZeros(V);
+  if (Z > S)
+    S = Z;
+  if (V.isMachineOpcode() && V.getResNo() == 0) {
+    switch (V.getMachineOpcode()) {
+    case IA64::SXT1:
+      S = std::max(S, 57u);
+      break;
+    case IA64::SXT2:
+      S = std::max(S, 49u);
+      break;
+    case IA64::SXT4:
+      S = std::max(S, 33u);
+      break;
+    default:
+      break;
+    }
+  }
+  return S;
+}
+
+unsigned IA64DAGToDAGISel::getDemandedLowBits(const SDNode *N,
+                                              unsigned Depth) const {
+  if (!N || N->use_empty() || Depth > 3)
+    return 64u;
+  unsigned MaxBits = 0u;
+  for (const SDUse &Use : N->uses()) {
+    if (Use.getResNo() != 0)
+      continue;
+    const SDNode *U = Use.getUser();
+    unsigned OpNo = Use.getOperandNo();
+    unsigned Need = 64u;
+
+    if (U->isMachineOpcode()) {
+      unsigned Opc = U->getMachineOpcode();
+      switch (Opc) {
+      case IA64::SXT1:
+      case IA64::ZXT1:
+        if (OpNo == 0)
+          Need = 8u;
+        break;
+      case IA64::SXT2:
+      case IA64::ZXT2:
+        if (OpNo == 0)
+          Need = 16u;
+        break;
+      case IA64::SXT4:
+      case IA64::ZXT4:
+        if (OpNo == 0)
+          Need = 32u;
+        break;
+      case IA64::ST1:
+      case IA64::ST1_NTA:
+      case IA64::ST1_REL:
+      case IA64::ST1_IMM:
+      case IA64::ST1_NTA_IMM:
+        if (OpNo == 1)
+          Need = 8u;
+        break;
+      case IA64::ST2:
+      case IA64::ST2_NTA:
+      case IA64::ST2_REL:
+      case IA64::ST2_IMM:
+      case IA64::ST2_NTA_IMM:
+        if (OpNo == 1)
+          Need = 16u;
+        break;
+      case IA64::ST4:
+      case IA64::ST4_NTA:
+      case IA64::ST4_REL:
+      case IA64::ST4_IMM:
+      case IA64::ST4_NTA_IMM:
+        if (OpNo == 1)
+          Need = 32u;
+        break;
+      case IA64::ADDP4:
+      case IA64::SHLADDP4:
+        // r2 only contributes to bits [31:0]; conservatively treat r3 as 64-bit.
+        if (OpNo == 0)
+          Need = 32u;
+        break;
+      case IA64::MIX4_R:
+        if (OpNo == 0 || OpNo == 1)
+          Need = 32u;
+        break;
+      case IA64::MUX2:
+        if (OpNo == 0 && U->getNumOperands() >= 2) {
+          if (auto *CN = dyn_cast<ConstantSDNode>(U->getOperand(1)))
+            if (CN->getZExtValue() == 0)
+              Need = 16u;
+        }
+        break;
+      case IA64::EXTR:
+      case IA64::EXTR_U:
+        if (OpNo == 0 && U->getNumOperands() >= 3) {
+          if (auto *PosC = dyn_cast<ConstantSDNode>(U->getOperand(1))) {
+            if (auto *LenC = dyn_cast<ConstantSDNode>(U->getOperand(2))) {
+              uint64_t Pos = PosC->getZExtValue();
+              uint64_t Len = LenC->getZExtValue();
+              if (Pos < 64 && Len >= 1 && Pos + Len <= 64)
+                Need = static_cast<unsigned>(Pos + Len);
+            }
+          }
+        }
+        break;
+      case IA64::DEP_Z:
+        if (OpNo == 0 && U->getNumOperands() >= 3) {
+          if (auto *PosC = dyn_cast<ConstantSDNode>(U->getOperand(1))) {
+            if (auto *LenC = dyn_cast<ConstantSDNode>(U->getOperand(2))) {
+              uint64_t Pos = PosC->getZExtValue();
+              uint64_t Len = LenC->getZExtValue();
+              if (Pos < 64 && Len >= 1)
+                Need = static_cast<unsigned>(std::min(Len, 64ULL - Pos));
+            }
+          }
+        }
+        break;
+      case IA64::DEP:
+        if (OpNo == 0 && U->getNumOperands() >= 4) {
+          if (auto *LenC = dyn_cast<ConstantSDNode>(U->getOperand(3))) {
+            uint64_t Len = LenC->getZExtValue();
+            if (Len >= 1 && Len <= 16)
+              Need = static_cast<unsigned>(Len);
+          }
+        } else if (OpNo == 1) {
+          Need = getDemandedLowBits(U, Depth + 1);
+        }
+        break;
+      case IA64::AND_IMM:
+        if (OpNo == 1 && U->getNumOperands() >= 2) {
+          if (auto *ImmC = dyn_cast<ConstantSDNode>(U->getOperand(0))) {
+            int64_t Imm = ImmC->getSExtValue();
+            if (isInt<8>(Imm)) {
+              if (Imm >= 0) {
+                uint64_t UImm = static_cast<uint64_t>(Imm);
+                Need = UImm
+                           ? (64u - static_cast<unsigned>(llvm::countl_zero(UImm)))
+                           : 0u;
+              } else {
+                Need = getDemandedLowBits(U, Depth + 1);
+              }
+            }
+          }
+        }
+        break;
+      case IA64::TBIT_Z:
+      case IA64::TBIT_Z_UNC:
+      case IA64::TBIT_Z_AND:
+      case IA64::TBIT_NZ_AND:
+      case IA64::TBIT_Z_OR:
+      case IA64::TBIT_NZ_OR:
+      case IA64::TBIT_Z_OR_ANDCM:
+      case IA64::TBIT_NZ_OR_ANDCM:
+        if (OpNo == 0 && U->getNumOperands() >= 2) {
+          if (auto *PosC = dyn_cast<ConstantSDNode>(U->getOperand(1))) {
+            uint64_t Pos = PosC->getZExtValue();
+            if (Pos < 64)
+              Need = static_cast<unsigned>(Pos + 1);
+          }
+        }
+        break;
+      case IA64::ADD:
+      case IA64::SUB:
+      case IA64::AND:
+      case IA64::ANDCM:
+      case IA64::OR:
+      case IA64::XOR:
+        if (OpNo == 0 || OpNo == 1)
+          Need = getDemandedLowBits(U, Depth + 1);
+        break;
+      case IA64::ADDS:
+      case IA64::ADDL:
+      case IA64::SUB_IMM:
+      case IA64::ANDCM_IMM:
+      case IA64::OR_IMM:
+      case IA64::XOR_IMM:
+        if (OpNo == 1)
+          Need = getDemandedLowBits(U, Depth + 1);
+        break;
+      case IA64::SHLADD:
+        if (OpNo == 0 || OpNo == 2)
+          Need = getDemandedLowBits(U, Depth + 1);
+        break;
+      case IA64::PMPY2_R:
+        if (OpNo == 0 || OpNo == 1) {
+          unsigned UD = getDemandedLowBits(U, Depth + 1);
+          if (UD == 0)
+            Need = 0u;
+          else if (UD <= 32u)
+            Need = 16u;
+        }
+        break;
+      case IA64::PMPYSHR2:
+      case IA64::PMPYSHR2_U:
+        if (OpNo == 0 || OpNo == 1) {
+          unsigned UD = getDemandedLowBits(U, Depth + 1);
+          if (UD == 0)
+            Need = 0u;
+          else if (UD <= 16u)
+            Need = 16u;
+          else if (UD <= 32u)
+            Need = 32u;
+          else if (UD <= 48u)
+            Need = 48u;
+        }
+        break;
+      default:
+        if (isCmp4MachineOpcode(Opc)) {
+          // Format A6 (r2, r3, qp), A7 (r3, qp), A8 (imm8, r3, qp): all
+          // non-predicate GR inputs only inspect bits [31:0].
+          if (U->getOperand(OpNo).getValueType() == MVT::i64)
+            Need = 32u;
+        }
+        break;
+      }
+    } else {
+      switch (U->getOpcode()) {
+      case ISD::STORE:
+        if (auto *ST = dyn_cast<StoreSDNode>(U)) {
+          if (ST->isTruncatingStore() && OpNo == 1)
+            Need = ST->getMemoryVT().getSizeInBits();
+        }
+        break;
+      case ISD::TRUNCATE:
+        if (OpNo == 0)
+          Need = U->getValueType(0).getSizeInBits();
+        break;
+      case ISD::SIGN_EXTEND_INREG:
+        if (OpNo == 0)
+          Need = cast<VTSDNode>(U->getOperand(1))->getVT().getSizeInBits();
+        break;
+      case ISD::AND:
+        if (OpNo == 0 || OpNo == 1) {
+          if (auto *CN = dyn_cast<ConstantSDNode>(U->getOperand(OpNo ^ 1))) {
+            Need = 64u - CN->getAPIntValue().countLeadingZeros();
+          } else {
+            Need = getDemandedLowBits(U, Depth + 1);
+          }
+        }
+        break;
+      case ISD::SHL:
+        if (OpNo == 0) {
+          if (auto *CN = dyn_cast<ConstantSDNode>(U->getOperand(1))) {
+            uint64_t Sh = CN->getZExtValue();
+            if (Sh < 64) {
+              unsigned UD = getDemandedLowBits(U, Depth + 1);
+              Need = (UD > Sh) ? static_cast<unsigned>(UD - Sh) : 0u;
+            }
+          }
+        }
+        break;
+      case ISD::SRL:
+        if (OpNo == 0) {
+          if (auto *CN = dyn_cast<ConstantSDNode>(U->getOperand(1))) {
+            uint64_t Sh = CN->getZExtValue();
+            if (Sh < 64) {
+              unsigned UD = getDemandedLowBits(U, Depth + 1);
+              Need = static_cast<unsigned>(std::min<uint64_t>(64ULL, UD + Sh));
+            }
+          }
+        }
+        break;
+      case ISD::ADD:
+      case ISD::SUB:
+      case ISD::OR:
+      case ISD::XOR:
+      case ISD::MUL:
+        if (OpNo == 0 || OpNo == 1)
+          Need = getDemandedLowBits(U, Depth + 1);
+        break;
+      default:
+        break;
+      }
+    }
+
+    MaxBits = std::max(MaxBits, Need);
+    if (MaxBits >= 64u)
+      return 64u;
+  }
+  return MaxBits;
+}
+
+bool IA64DAGToDAGISel::canSelectIntUnitMul(const SDNode *MulNode) const {
+  if (!MulNode || MulNode->getOpcode() != ISD::MUL ||
+      MulNode->getValueType(0) != MVT::i64)
+    return false;
+  SDValue LHS = MulNode->getOperand(0);
+  SDValue RHS = MulNode->getOperand(1);
+  unsigned Demanded = getDemandedLowBits(MulNode);
+  if (Demanded <= 16u)
+    return true;
+  unsigned Z0 = computeMinLeadingZeros(LHS);
+  unsigned Z1 = computeMinLeadingZeros(RHS);
+  unsigned S0 = computeMinSignBits(LHS);
+  unsigned S1 = computeMinSignBits(RHS);
+  if (S0 >= 49u && S1 >= 49u)
+    return true;
+  if (Z0 >= 48u && Z1 >= 48u)
+    return true;
+  if (Demanded <= 32u && !MF->getFunction().hasOptSize() &&
+      !MF->getFunction().hasMinSize() && (Z0 >= 48u || Z1 >= 48u)) {
+    SDValue Small = (Z0 >= 48u) ? LHS : RHS;
+    if (!isa<ConstantSDNode>(Small))
+      return true;
+  }
+  return false;
+}
+
+bool IA64DAGToDAGISel::selectIntUnitMul(SDNode *N, SDValue LHS, SDValue RHS) {
+  SDLoc DL(N);
+  unsigned Demanded = getDemandedLowBits(N);
+  unsigned Z0 = computeMinLeadingZeros(LHS);
+  unsigned Z1 = computeMinLeadingZeros(RHS);
+  unsigned S0 = computeMinSignBits(LHS);
+  unsigned S1 = computeMinSignBits(RHS);
+
+  // 1. Low-16-bit multiply: pmpyshr2.u r1 = a, b, 0 computes (a*b)[15:0] in
+  //    lane 0 in 2 cycles (and leaves lanes 1..3 zero if either input is u16).
+  if (Demanded <= 16u) {
+    CurDAG->SelectNodeTo(N, IA64::PMPYSHR2_U, MVT::i64,
+                         {LHS, RHS, getI64Imm(0, DL), getP0()});
+    return true;
+  }
+
+  // 2. Signed 16x16 -> 32 multiply: pmpy2.r computes sext16(a)*sext16(b) in
+  //    bits [31:0] (every int16*int16 product fits in int32 without overflow).
+  //    Upper lane [63:32] holds sext16(a[47:32])*sext16(b[47:32]) (0 or +1),
+  //    so append sxt4 when bits [63:32] are demanded unless both inputs are in
+  //    [0, 32767] (where [63:32] == 0 and bit 31 == 0).
+  if (S0 >= 49u && S1 >= 49u) {
+    if (Demanded <= 32u || (Z0 >= 49u && Z1 >= 49u)) {
+      CurDAG->SelectNodeTo(N, IA64::PMPY2_R, MVT::i64, {LHS, RHS, getP0()});
+      return true;
+    }
+    SDNode *Pmpy = CurDAG->getMachineNode(IA64::PMPY2_R, DL, MVT::i64,
+                                          {LHS, RHS, getP0()});
+    CurDAG->SelectNodeTo(N, IA64::SXT4, MVT::i64, {SDValue(Pmpy, 0), getP0()});
+    return true;
+  }
+
+  // 3. Unsigned 16x16 -> 32 multiply: pmpyshr2.u(0) + pmpyshr2.u(16) + dep.
+  //    Lanes 1..3 of both inputs are 0, so lo[63:16] == 0 and dep produces the
+  //    exact 64-bit zero-extended product in 3 ops / 4 cycles.
+  if (Z0 >= 48u && Z1 >= 48u) {
+    SDNode *Lo = CurDAG->getMachineNode(
+        IA64::PMPYSHR2_U, DL, MVT::i64, {LHS, RHS, getI64Imm(0, DL), getP0()});
+    SDNode *Hi = CurDAG->getMachineNode(
+        IA64::PMPYSHR2_U, DL, MVT::i64, {LHS, RHS, getI64Imm(16, DL), getP0()});
+    CurDAG->SelectNodeTo(N, IA64::DEP, MVT::i64,
+                         {SDValue(Hi, 0), SDValue(Lo, 0), getI64Imm(16, DL),
+                          getI64Imm(16, DL), getP0()});
+    return true;
+  }
+
+  // 4. Unsigned 16x32 -> 32 multiply (only when bits [63:32] are not demanded):
+  //    acast = mux2(u16, 0x0)
+  //    p0    = pmpyshr2.u(acast, wide, 0)   -> {..., (u16*wide1)&ffff, (u16*wide0)&ffff}
+  //    c0    = pmpyshr2.u(u16, wide, 16)    -> {0, 0, 0, (u16*wide0)>>16}
+  //    c0sh  = dep.z(c0, 16, 16)            -> ((u16*wide0)>>16) << 16
+  //    res   = add(p0, c0sh)                -> res[31:0] == (u16 * wide)[31:0]
+  if (Demanded <= 32u && !MF->getFunction().hasOptSize() &&
+      !MF->getFunction().hasMinSize() && (Z0 >= 48u || Z1 >= 48u)) {
+    SDValue Small = (Z0 >= 48u) ? LHS : RHS;
+    SDValue Wide = (Z0 >= 48u) ? RHS : LHS;
+    // Skip complex 16-bit constant multipliers (declined by lowerMulConstant):
+    // mux2 + Small would hold two live GRs across loops/blocks, whereas a
+    // single loop-invariant setf.sig + xmpy.l is more compact.
+    if (isa<ConstantSDNode>(Small))
+      return false;
+    SDNode *ACast = CurDAG->getMachineNode(IA64::MUX2, DL, MVT::i64,
+                                           {Small, getI64Imm(0, DL), getP0()});
+    SDNode *P0 = CurDAG->getMachineNode(
+        IA64::PMPYSHR2_U, DL, MVT::i64,
+        {SDValue(ACast, 0), Wide, getI64Imm(0, DL), getP0()});
+    SDNode *C0 = CurDAG->getMachineNode(
+        IA64::PMPYSHR2_U, DL, MVT::i64,
+        {Small, Wide, getI64Imm(16, DL), getP0()});
+    SDNode *C0Sh = CurDAG->getMachineNode(
+        IA64::DEP_Z, DL, MVT::i64,
+        {SDValue(C0, 0), getI64Imm(16, DL), getI64Imm(16, DL), getP0()});
+    CurDAG->SelectNodeTo(N, IA64::ADD, MVT::i64,
+                         {SDValue(P0, 0), SDValue(C0Sh, 0), getP0()});
+    return true;
+  }
+
+  return false;
+}
+
+bool IA64DAGToDAGISel::selectIntMulShift(SDNode *N, bool MaskedTo16) {
+  SDLoc DL(N);
+  SDValue ShiftVal;
+  if (MaskedTo16) {
+    SDValue L = N->getOperand(0);
+    SDValue R = N->getOperand(1);
+    if (isa<ConstantSDNode>(L))
+      std::swap(L, R);
+    auto *MaskCN = dyn_cast<ConstantSDNode>(R);
+    if (!MaskCN || MaskCN->getZExtValue() != 0xFFFFULL || !L.hasOneUse())
+      return false;
+    ShiftVal = L;
+  } else {
+    ShiftVal = SDValue(N, 0);
+  }
+
+  unsigned ShiftOpc = ShiftVal.getOpcode();
+  if (ShiftOpc != ISD::SRL && ShiftOpc != ISD::SRA)
+    return false;
+  auto *ShC = dyn_cast<ConstantSDNode>(ShiftVal.getOperand(1));
+  if (!ShC)
+    return false;
+  uint64_t ShiftAmt = ShC->getZExtValue();
+  if (ShiftAmt != 7 && ShiftAmt != 15 && ShiftAmt != 16)
+    return false;
+
+  SDValue Inner = ShiftVal.getOperand(0);
+  bool HasMask32 = false;
+  bool HasSext32 = false;
+  if (Inner.getOpcode() == ISD::AND && Inner.hasOneUse()) {
+    SDValue X = Inner.getOperand(0);
+    SDValue Y = Inner.getOperand(1);
+    if (isa<ConstantSDNode>(X))
+      std::swap(X, Y);
+    if (auto *M = dyn_cast<ConstantSDNode>(Y)) {
+      uint64_t InnerMask = M->getZExtValue();
+      if (InnerMask == 0xFFFFFFFFULL) {
+        Inner = X;
+        HasMask32 = true;
+      } else if (ShiftOpc == ISD::SRL && (InnerMask >> ShiftAmt) == 0xFFFFULL) {
+        // DAGCombiner's SimplifyDemandedBits shrinks (srl (and X, 0xFFFFFFFF), 16)
+        // into (srl (and X, 0xFFFF0000), 16), which extracts bits [(C+15):C]
+        // zero-extended to 64 bits.
+        Inner = X;
+        MaskedTo16 = true;
+      }
+    }
+  } else if (Inner.getOpcode() == ISD::SIGN_EXTEND_INREG &&
+             Inner.hasOneUse() &&
+             cast<VTSDNode>(Inner.getOperand(1))->getVT() == MVT::i32) {
+    Inner = Inner.getOperand(0);
+    HasSext32 = true;
+  }
+
+  if (Inner.getOpcode() != ISD::MUL || !Inner.hasOneUse())
+    return false;
+
+  SDValue A = Inner.getOperand(0);
+  SDValue B = Inner.getOperand(1);
+  unsigned Demanded = getDemandedLowBits(N);
+  unsigned Z0 = computeMinLeadingZeros(A);
+  unsigned Z1 = computeMinLeadingZeros(B);
+  unsigned S0 = computeMinSignBits(A);
+  unsigned S1 = computeMinSignBits(B);
+
+  // 1. Unsigned 16x16 shifted right by 7/15/16 -> 1-op pmpyshr2.u.
+  //    Lanes 1..3 of A and B are zero, so upper 48 bits of the result are 0.
+  if (Z0 >= 48u && Z1 >= 48u) {
+    if (MaskedTo16 || Demanded <= 16u) {
+      CurDAG->SelectNodeTo(N, IA64::PMPYSHR2_U, MVT::i64,
+                           {A, B, getI64Imm(ShiftAmt, DL), getP0()});
+      return true;
+    }
+    if (!HasSext32 || Z0 + Z1 >= 97u) {
+      bool Fits16 = (ShiftAmt == 16) || (ShiftAmt == 15 && Z0 + Z1 >= 97u) ||
+                    (ShiftAmt == 7 && Z0 + Z1 >= 105u);
+      if (Fits16) {
+        CurDAG->SelectNodeTo(N, IA64::PMPYSHR2_U, MVT::i64,
+                             {A, B, getI64Imm(ShiftAmt, DL), getP0()});
+        return true;
+      }
+    }
+  }
+
+  // 2. Signed 16x16 shifted right by 7/15/16 -> pmpyshr2 (+ sxt2 for full sra).
+  //    For signed 16-bit inputs, lanes 1..3 hold 0 or -1, so their product is
+  //    0 or +1 and any shift > 0 guarantees bits [63:16] == 0.
+  if (S0 >= 49u && S1 >= 49u) {
+    if (MaskedTo16 || Demanded <= 16u) {
+      CurDAG->SelectNodeTo(N, IA64::PMPYSHR2, MVT::i64,
+                           {A, B, getI64Imm(ShiftAmt, DL), getP0()});
+      return true;
+    }
+    if (HasMask32) {
+      if (ShiftAmt == 16) {
+        CurDAG->SelectNodeTo(N, IA64::PMPYSHR2, MVT::i64,
+                             {A, B, getI64Imm(16, DL), getP0()});
+        return true;
+      }
+      return false;
+    }
+    if (ShiftOpc == ISD::SRA) {
+      // -32768 * -32768 >> 15 = +32768 overflows signed i16, so require
+      // proof that at least one operand is strictly inside [-16384, 32767].
+      bool FitsS16 =
+          (ShiftAmt == 16) ||
+          (ShiftAmt == 15 &&
+           (S0 >= 50u || S1 >= 50u || Z0 >= 49u || Z1 >= 49u)) ||
+          (ShiftAmt == 7 && S0 + S1 >= 107u);
+      if (FitsS16) {
+        SDNode *Pmpy = CurDAG->getMachineNode(
+            IA64::PMPYSHR2, DL, MVT::i64,
+            {A, B, getI64Imm(ShiftAmt, DL), getP0()});
+        CurDAG->SelectNodeTo(N, IA64::SXT2, MVT::i64,
+                             {SDValue(Pmpy, 0), getP0()});
+        return true;
+      }
+    }
+  }
+
+  return false;
 }
 
 void IA64DAGToDAGISel::selectIntMul(SDNode *N, unsigned XmaOpc, SDValue LHS,
@@ -1888,6 +2469,8 @@ void IA64DAGToDAGISel::Select(SDNode *N) {
 
   case ISD::MUL:
     if (N->getValueType(0) == MVT::i64) {
+      if (selectIntUnitMul(N, N->getOperand(0), N->getOperand(1)))
+        return;
       selectIntMul(N, IA64::XMA_L, N->getOperand(0), N->getOperand(1));
       return;
     }
@@ -1933,7 +2516,8 @@ void IA64DAGToDAGISel::Select(SDNode *N) {
 
   case ISD::SRL:
   case ISD::SRA:
-    if (N->getValueType(0) == MVT::i64 && selectBitfieldShift(N))
+    if (N->getValueType(0) == MVT::i64 &&
+        (selectIntMulShift(N, /*MaskedTo16=*/false) || selectBitfieldShift(N)))
       return;
     break;
 

@@ -222,7 +222,7 @@ let SchedModel = Itanium2Model in {
   def : WriteRes<WriteCmpI,     [It2UnitI]>   { let Latency = 1; }
   def : WriteRes<WriteShift,    [It2UnitI]>   { let Latency = 1; }
   def : WriteRes<WriteShiftVar, [It2UnitI]>   { let Latency = 2; }
-  def : WriteRes<WriteMul,      [It2UnitI]>   { let Latency = 2; }
+  def : WriteRes<WriteMul,      [It2UnitI]>   { let Latency = 3; }
   def : WriteRes<WriteMovToBr,  [It2UnitI]>   { let Latency = 1; }
   def : WriteRes<WriteMovFromBr,[It2UnitI]>   { let Latency = 2; }
 
@@ -294,7 +294,7 @@ let SchedModel = MontecitoModel in {
   def : WriteRes<WriteCmpI,     [MontUnitI]>   { let Latency = 1; }
   def : WriteRes<WriteShift,    [MontUnitI]>   { let Latency = 1; }
   def : WriteRes<WriteShiftVar, [MontUnitI]>   { let Latency = 2; }
-  def : WriteRes<WriteMul,      [MontUnitI]>   { let Latency = 2; }
+  def : WriteRes<WriteMul,      [MontUnitI]>   { let Latency = 3; }
   def : WriteRes<WriteMovToBr,  [MontUnitI]>   { let Latency = 1; }
   def : WriteRes<WriteMovFromBr,[MontUnitI]>   { let Latency = 2; }
 
@@ -363,7 +363,7 @@ let SchedModel = TukwilaModel in {
   def : WriteRes<WriteCmpI,     [TukUnitI]>   { let Latency = 1; }
   def : WriteRes<WriteShift,    [TukUnitI]>   { let Latency = 1; }
   def : WriteRes<WriteShiftVar, [TukUnitI]>   { let Latency = 2; }
-  def : WriteRes<WriteMul,      [TukUnitI]>   { let Latency = 2; }
+  def : WriteRes<WriteMul,      [TukUnitI]>   { let Latency = 3; }
   def : WriteRes<WriteMovToBr,  [TukUnitI]>   { let Latency = 1; }
   def : WriteRes<WriteMovFromBr,[TukUnitI]>   { let Latency = 2; }
 
