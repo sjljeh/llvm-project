@@ -4,39 +4,66 @@ This is my LLVM fork in which I aim to improve compatibility with Microsoft tool
 Work is happening here on the main branch. I update the patch set when I see fit with upstream LLVM, which often sees fixes trickle in for the same work that happens here. A typical rebase averages 3 merge conflicts per week of upstream work.  
 
 ### Work items done:  
-* New programs llvm-armasm, llvm-armasm64. Aims for compatibility with the Microsoft ARM and ARM64 assemblers.
-* New program llvm-asaxp. Aims for compatibility with the DEC Alpha assembler used by Microsoft (asaxp.exe).  
-* Much improved compatibility in llvm-mc with IBM's PowerPC assembler (pasm.exe).  
-* Much improved compatibility in llvm-ml64 with Microsoft's AMD64 assembler (ml64.exe). Same for IA32 llvm-ml.  
-* Well-featured C++ EH4 / FH4 support in AMD64.  
-* MSVC-flavored PowerPC, MIPS, and Alpha Windows support, including SEH.   
-* GNU-flavored PowerPC, MIPS and Alpha Windows assemblers.
-* Linux / NetBSD / OpenBSD targets for Alpha.  
-* Broad lld-link compatibility fixes.  
-* New program llvm-ms-mc. Aims for compatibility with the Microsoft Message Compiler (mc.exe).  
-* Improved compatibility in llvm-rc against Microsoft's Resource Compiler (rc.exe).  
-* Misc MSVC C/C++ compatibility improvements (pointer-parameter redeclarations, `#pragma function` for target builtins, `__declspec(intrin_type)` vector intrinsics).
+* NEW PROGRAM llvm-armasm - the Microsoft-flavored 32-bit ARMv7 assembler  
+* NEW PROGRAM llvm-armasm64 - the Microsoft-flavored AArch64 assembler  
+* NEW PROGRAM llvm-ms-mc - a tool compatible with the Microsoft Message Compiler (mc.exe)  
+* NEW PROGRAM llvm-midl - a tool compatible with Microsoft's IDL compiler (midl.exe)  
+* llvm-mc gains the ability to understand IBM PowerPC assembly for Windows (pasm.exe)  
+* llvm-ml64 is radically more compatible with Microsoft's ml64 (Microsoft AMD64 assembler)  
+* llvm-ml is radically more compatible with Microsoft's ml (Microsoft IA32 assembler)  
+* NEW ARCHITECTURE: Alpha  
+* NEW PROGRAM llvm-asaxp - the Microsoft-flavored Alpha assembler  
+* NEW ARCHITECTURE: Itanium  
+* NEW PROGRAM llvm-ias - the Microsoft-flavored Itanium assembler  
+* Windows for MIPS support, fully featured SEH and legacy MSVC CLI arguments and intrinsics  
+* Windows for Alpha support, fully featured SEH and legacy MSVC CLI arguments and intrinsics  
+* Windows for PowerPC support, fully featured SEH and legacy MSVC CLI arguments and intrinsics  
+* Windows for Itanium support, legacy MSVC CLI arguments and intrinsics  
+* Linux for Alpha support  
+* OpenBSD for Alpha support  
+* Linux for Itanium support  
+* Alpha 32-bit address truncation support (-mtaso, -taso, -xtaso)  
+* Microsoft's C++ [FH4](https://devblogs.microsoft.com/cppblog/making-cpp-exception-handling-smaller-x64/) support, for x64  
+* Improvements in llvm-mt for Windows Manifests  
+* Dozens of compatibility fixes in lld-link, tested against Microsoft's link.exe  
+* Radically improved Windows driver support, for multiple architectures
+* Radically improved compatibility in llvm-rc, tested against Microsoft's Resource Compiler (rc.exe).  
+* Misc MSVC C/C++ compatibility improvements (pointer-parameter redeclarations, `#pragma function` for target builtins, `__declspec(intrin_type)` vector intrinsics).  
 * Misc improvements with MSVC-like token parsing.  
-* Misc improvements with MSVC-like SEH for ARM32, ARM64, IA32 and AMD64.  
-* A take at hypothetical RISC-V 64-bit Windows support, including SEH. Default target is RVA22.
-* Clang-cl gains many MSVC intrinsics for multiple architectures
+* Radically improved compatibility with Windows C SEH for ARM32, ARM64, IA32 and AMD64.  
+* An implementation of hypothetical RISC-V 64-bit Windows support, including C SEH. Default target is RVA22.  
+* PPC/AXP/MIPS: When the target MSVC version is 7.0 or above, FH3-like C++ unwinding is emitted instead of the respective legacy formats.  
+* Improved CodeView/PDB support  
+* Improved compatibility with ARM64EC/ARM64X PE32+ handling
 
 ### What is tested:
 * Removing all references to Clang in ReactOS and fully pretending to be MSVC and successfully assembling, compiling, linking and running AMD64/IA32 ReactOS and its automated tests, with the full suite of tools (llvm-ms-mc, llvm-rc, llvm-ml/ml64, lld-link, clang-cl, ...)  
 * Compiling and running userspace Windows SDK sample programs from the Alpha and MIPS SDKs and running them on emulated machines  
+* Tons of testing with exceptions, both C++ exceptions and C SEH, on multiple architectures
 
 ### What is NOT tested:  
 * Most things. Expect bugs
+* Itanium
 
 ### Items to be worked on in the future  
-* Improve MIPS support, i.e. assembler, further validate linker support.  
-* Anything else that comes up.
+* Implementation for Microsoft's signtool.exe (dub. llvm-signtool)  
+* Implementation for Apple codesign (dub. llvm-codesign)  
+* Improve compatibility with Apple's lipo in llvm-lipo  
+* Improve Windows MIPS support, i.e. assembler, further validate linker support.  
+* PA-RISC?
+* Anything else that comes to mind.  
 
 ### Prebuilt binaries?
-TBD.  
+Windows only, please see the [releases page](https://github.com/sjljeh/llvm-project/releases/).  
 
-### Disclaimer.
-These improvements are highly assisted by LLM. However I have done my best in ensuring excellent input and testing where possible. My goal here is to leave everyone with a much better fork to work with than nothing at all. Feel free to file bugs or feature requests.
+### AI Disclaimer.
+These improvements are highly assisted by LLM. However I have done my best in ensuring excellent input and testing where possible. My goal here is to leave everyone with a much better fork to work with than nothing at all. Feel free to file bugs or feature requests.  
+
+### Special notes.
+* There has been notable interest from others for putting significant effort in Itanium optimization. I will be working on this on a perpetual basis, albeit likely inconsistent.  
+* I'm not really interested in upstreaming to LLVM as I can't stand by everything line for line myself. Although a good 25% of commits these days upstream seem assisted by Claude Code, let alone other LLM vendors - who knows, maybe I have a chance? In any case, if you are interested in upstreaming, please open an issue to notify me of what you're interested in contributing to upstream and set me as the author.  
+* In need of machines, remote access or otherwise. Especially Itanium boxes. Any Alpha machines able to be provided, and maybe even PA-RISC.  
+* Otherwise open to funding more of this fork, guided by my (limited) expertise, please reach out!  
 
 # The LLVM Compiler Infrastructure
 
