@@ -2515,7 +2515,7 @@ def : Pat<(sext_inreg GR:$r3, i32), (SXT4 GR:$r3)>;
 let AddedComplexity = 5 in {
   def : Pat<(and GR:$r3, 255),        (ZXT1 GR:$r3)>;
   def : Pat<(and GR:$r3, 65535),      (ZXT2 GR:$r3)>;
-  // A-unit addp4 r = x, r0 zero-extends bits 31:0 on any M/I port (r0{63:61}=0).
+  // A-unit addp4 r = x, r0 zero-extends bits 31:0 on any M/I port (r0{31:30}=0).
   def : Pat<(and GR:$r3, 4294967295), (ADDP4 GR:$r3, R0)>;
 }
 def : Pat<(ctpop GR:$r3), (POPCNT GR:$r3)>;

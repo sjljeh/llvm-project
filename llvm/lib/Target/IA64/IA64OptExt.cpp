@@ -96,8 +96,8 @@ static bool getExtInfo(const MachineInstr &MI, ExtInfo &Out) {
     Out = {false, 32};
     return true;
   case IA64::ADDP4:
-    // addp4 r1 = r2, r0 copies r0{63:61}=0 into r1{63:61}, clears r1{60:32},
-    // copies r2{31:0} into r1{31:0}, and preserves NaT(r2): exact zxt4.
+    // addp4 r1 = r2, r0 zero-extends r2{31:0} and copies r0{31:30}=0 into
+    // r1{62:61}, preserving NaT(r2): exact zxt4.
     if (MI.getNumOperands() >= 4 && MI.getOperand(2).isReg() &&
         !MI.getOperand(2).isUndef() && MI.getOperand(2).getSubReg() == 0 &&
         MI.getOperand(2).getReg() == IA64::R0) {
@@ -274,13 +274,14 @@ static BitProps computeRegBitProps(Register Reg, const MachineRegisterInfo &MRI,
     return {0, 0};
   case IA64::ADDP4:
   case IA64::ADDP4_IMM:
-    // r1{63:61} = r3{63:61}, r1{60:32} = 0; when r3{63:61} == 0, upper 32 bits
-    // of the result are guaranteed zero.
-    if (DefMI->getNumOperands() >= 3 && queryOp(DefMI->getOperand(2)).ZeroBits >= 3)
+    // Zero-extends bits {31:0}, then copies r3{31:30} into r1{62:61}; when
+    // r3{63:30} == 0 (ZeroBits >= 34, e.g. r0, ld1/ld2, zxt1/zxt2), upper 32
+    // bits of the result are guaranteed zero.
+    if (DefMI->getNumOperands() >= 3 && queryOp(DefMI->getOperand(2)).ZeroBits >= 34)
       return {32, 32};
     return {0, 0};
   case IA64::SHLADDP4:
-    if (DefMI->getNumOperands() >= 4 && queryOp(DefMI->getOperand(3)).ZeroBits >= 3)
+    if (DefMI->getNumOperands() >= 4 && queryOp(DefMI->getOperand(3)).ZeroBits >= 34)
       return {32, 32};
     return {0, 0};
   case IA64::LD1:
@@ -805,9 +806,12 @@ static uint8_t getOperandDemandedBits(
   case IA64::ZXT4:
     return (OpIdx == 1) ? 32 : 64;
   case IA64::ADDP4:
+    // Both r2 and r3 only contribute bits [31:0] (r1{62:61} copies r3{31:30}).
+    return (OpIdx == 1 || OpIdx == 2) ? 32 : 64;
+  case IA64::ADDP4_IMM:
+    return (OpIdx == 2) ? 32 : 64;
   case IA64::SHLADDP4:
-    // r2 only contributes to bits [31:0]; r3 also supplies bits [63:61].
-    return (OpIdx == 1) ? 32 : 64;
+    return (OpIdx == 1 || OpIdx == 3) ? 32 : 64;
   case IA64::MIX4_R:
     // mix4.r r1 = r2, r3 only inspects bits [31:0] of both r2 and r3.
     return (OpIdx == 1 || OpIdx == 2) ? 32 : 64;
