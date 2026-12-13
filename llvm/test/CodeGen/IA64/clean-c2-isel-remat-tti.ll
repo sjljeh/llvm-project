@@ -163,8 +163,9 @@ define i64 @dep_clear_and_shladdp4(i64 %x, i32 %a, i32 zeroext %b) {
   %clr = and i64 %x, -65281
   %a64 = zext i32 %a to i64
   %b64 = zext i32 %b to i64
+  %b30 = and i64 %b64, 1073741823
   %sh = shl i64 %a64, 2
-  %sum = add i64 %b64, %sh
+  %sum = add i64 %b30, %sh
   %zsum = and i64 %sum, 4294967295
   %cmp = icmp eq i32 %b, -1
   %sel = select i1 %cmp, i64 %clr, i64 %zsum

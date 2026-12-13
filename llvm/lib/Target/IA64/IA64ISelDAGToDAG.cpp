@@ -710,16 +710,18 @@ bool IA64DAGToDAGISel::selectBitfieldAnd(SDNode *N) {
   }
 
   // Fuse 32-bit zero-extending add/shladd into 1-cycle A-unit addp4/shladdp4
-  // whenever r3{63:61} == 0 (Intel SDM Vol. 3). Try fused SHLADDP4 / ADDP4_IMM
-  // across both operand orders before falling back to register ADDP4.
+  // whenever r3{31:30} == 0 (Intel SDM Vol. 3: addp4/shladdp4 zero-extends
+  // bits {31:0} and then copies GR[r3]{31:30} to r1{62:61}). Try fused
+  // SHLADDP4 / ADDP4_IMM across both operand orders before falling back to
+  // register ADDP4.
   if (Mask == 0xFFFFFFFFULL && LHS.getOpcode() == ISD::ADD) {
-    auto top3Zero = [&](SDValue V) {
-      return CurDAG->MaskedValueIsZero(V, APInt(64, 0xE000000000000000ULL));
+    auto bits31_30Zero = [&](SDValue V) {
+      return CurDAG->MaskedValueIsZero(V, APInt(64, 0x00000000C0000000ULL));
     };
     SDValue A = LHS.getOperand(0);
     SDValue B = LHS.getOperand(1);
     for (int Pass = 0; Pass < 2; ++Pass, std::swap(A, B)) {
-      if (A.getOpcode() == ISD::SHL && top3Zero(B)) {
+      if (A.getOpcode() == ISD::SHL && bits31_30Zero(B)) {
         if (auto *Sh = dyn_cast<ConstantSDNode>(A.getOperand(1))) {
           uint64_t Shift = Sh->getZExtValue();
           if (Shift >= 1 && Shift <= 4) {
@@ -731,7 +733,7 @@ bool IA64DAGToDAGISel::selectBitfieldAnd(SDNode *N) {
         }
       }
       if (auto *Imm = dyn_cast<ConstantSDNode>(B)) {
-        if (isInt<14>(Imm->getSExtValue()) && top3Zero(A)) {
+        if (isInt<14>(Imm->getSExtValue()) && bits31_30Zero(A)) {
           CurDAG->SelectNodeTo(N, IA64::ADDP4_IMM, MVT::i64,
                                {getI64Imm(Imm->getSExtValue(), DL), A,
                                 getP0()});
@@ -739,11 +741,11 @@ bool IA64DAGToDAGISel::selectBitfieldAnd(SDNode *N) {
         }
       }
     }
-    if (top3Zero(B)) {
+    if (bits31_30Zero(B)) {
       CurDAG->SelectNodeTo(N, IA64::ADDP4, MVT::i64, {A, B, getP0()});
       return true;
     }
-    if (top3Zero(A)) {
+    if (bits31_30Zero(A)) {
       CurDAG->SelectNodeTo(N, IA64::ADDP4, MVT::i64, {B, A, getP0()});
       return true;
     }
