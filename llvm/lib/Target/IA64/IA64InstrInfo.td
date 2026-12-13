@@ -1997,6 +1997,7 @@ def IA64get_gp           : SDNode<"IA64ISD::GET_GP",
 def IA64br_cond          : SDNode<"IA64ISD::BR_COND", SDT_IA64BrCond,
                                   [SDNPHasChain]>;
 def IA64shrp             : SDNode<"IA64ISD::SHRP", SDT_IA64Shrp>;
+def IA64shl              : SDNode<"IA64ISD::SHL", SDT_IA64IntBinOp>;
 def IA64sdiv32           : SDNode<"IA64ISD::SDIV32", SDT_IA64IntBinOp>;
 def IA64udiv32           : SDNode<"IA64ISD::UDIV32", SDT_IA64IntBinOp>;
 def IA64srem32           : SDNode<"IA64ISD::SREM32", SDT_IA64IntBinOp>;
@@ -2492,6 +2493,7 @@ def : Pat<(xor GR:$r3, simm8_imm:$imm8),         (XOR_IMM simm8_imm:$imm8, GR:$r
 
 // Variable and constant 64-bit shifts (note SHR / SHR_U take $r2=amt, $r3=val).
 def : Pat<(shl GR:$val, GR:$amt), (SHL GR:$val, GR:$amt)>;
+def : Pat<(IA64shl GR:$val, GR:$amt), (SHL GR:$val, GR:$amt)>;
 def : Pat<(srl GR:$val, GR:$amt), (SHR_U GR:$amt, GR:$val)>;
 def : Pat<(sra GR:$val, GR:$amt), (SHR GR:$amt, GR:$val)>;
 // Use A-unit shladd r = x, c, r0 for constant left shifts by 1..4 so shifts

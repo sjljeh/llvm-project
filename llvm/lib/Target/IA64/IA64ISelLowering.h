@@ -119,6 +119,10 @@ enum NodeType : unsigned {
 
   /// Single-cycle 128-bit shift-right-pair (`shrp dst = hi, lo, count6`).
   SHRP,
+
+  /// Variable shift-left (`shl r1 = r2, r3`) with defined architectural
+  /// zero-saturation for unsigned shift counts > 63 (Intel SDM Vol. 3).
+  SHL,
 };
 
 } // end namespace IA64ISD
@@ -214,6 +218,8 @@ public:
   void ReplaceNodeResults(SDNode *N, SmallVectorImpl<SDValue> &Results,
                           SelectionDAG &DAG) const override;
   SDValue PerformDAGCombine(SDNode *N, DAGCombinerInfo &DCI) const override;
+  std::pair<SDValue, SDValue>
+  expandUnalignedLoad(LoadSDNode *LD, SelectionDAG &DAG) const override;
 
   ConstraintType getConstraintType(StringRef Constraint) const override;
   InlineAsm::ConstraintCode

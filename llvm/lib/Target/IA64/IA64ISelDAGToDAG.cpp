@@ -2533,6 +2533,38 @@ void IA64DAGToDAGISel::Select(SDNode *N) {
       return;
     break;
 
+  case ISD::SHL:
+    if (N->getValueType(0) == MVT::i64) {
+      if (auto *Sh = dyn_cast<ConstantSDNode>(N->getOperand(1))) {
+        uint64_t Pos = Sh->getZExtValue();
+        SDValue Inner = N->getOperand(0);
+        if (Pos >= 1 && Pos < 64 && Inner.getOpcode() == ISD::AND &&
+            Inner.hasOneUse()) {
+          SDValue A = Inner.getOperand(0);
+          SDValue B = Inner.getOperand(1);
+          if (isa<ConstantSDNode>(A))
+            std::swap(A, B);
+          if (auto *MaskCN = dyn_cast<ConstantSDNode>(B)) {
+            uint64_t EffMask = MaskCN->getZExtValue() & (~0ULL >> Pos);
+            if (EffMask != 0 && isMask_64(EffMask)) {
+              unsigned Len = static_cast<unsigned>(llvm::popcount(EffMask));
+              if (Len == 64 - Pos && Pos <= 4) {
+                CurDAG->SelectNodeTo(N, IA64::SHLADD, MVT::i64,
+                                     {A, getI64Imm(Pos, DL), getR0(),
+                                      getP0()});
+                return;
+              }
+              CurDAG->SelectNodeTo(N, IA64::DEP_Z, MVT::i64,
+                                   {A, getI64Imm(Pos, DL),
+                                    getI64Imm(Len, DL), getP0()});
+              return;
+            }
+          }
+        }
+      }
+    }
+    break;
+
   case ISD::SRL:
   case ISD::SRA:
     if (N->getValueType(0) == MVT::i64 &&

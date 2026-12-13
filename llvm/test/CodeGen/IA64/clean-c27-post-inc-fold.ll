@@ -12,11 +12,12 @@
 
 declare void @sink_ptr(ptr)
 
-; 1. Unaligned 8-byte load burst (8 x ld1) folds into dual-stream interleaved
-;    post-increment `ld1 r = [p], 2` across two independent pointers, preserving
-;    2 loads/cycle and eliminating 6 `adds` instructions. The hardware `r1 != r3`
-;    constraint is enforced by @earlyclobber and verified by llvm-ias -N so.
-define i64 @unaligned_load_i64(ptr nocapture readonly %p) nounwind {
+; 1. Byte-exact unaligned 8-byte load burst (8 x ld1 under sanitize_address)
+;    folds into dual-stream interleaved post-increment `ld1 r = [p], 2` across
+;    two independent pointers, preserving 2 loads/cycle and eliminating 6 `adds`
+;    instructions. The hardware `r1 != r3` constraint is enforced by
+;    @earlyclobber and verified by llvm-ias -N so.
+define i64 @unaligned_load_i64(ptr nocapture readonly %p) nounwind sanitize_address {
 ; WIN-LABEL: .proc .unaligned_load_i64
 ; ELF-LABEL: .proc unaligned_load_i64
 ; CHECK:     ld1 r{{[0-9]+}} = [r{{[0-9]+}}], 2

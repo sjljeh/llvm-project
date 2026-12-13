@@ -2600,6 +2600,19 @@ DecomposedIA64Addr decomposeIA64Address(Register AddrReg,
       Res.RootReg = Register();
       break;
     }
+    if (Opc == IA64::AND_IMM && DefMI->getNumOperands() >= 3 &&
+        DefMI->getOperand(1).isImm() && DefMI->getOperand(2).isReg()) {
+      int64_t Mask = DefMI->getOperand(1).getImm();
+      if (Mask < 0 && llvm::isPowerOf2_64(static_cast<uint64_t>(-Mask))) {
+        // Alignment rounding (e.g., `and r = -8, base`) stays within the same
+        // underlying base pointer; mark HasComplexIndex so same-base stores
+        // conservatively block futile ALAT speculation.
+        Res.HasComplexIndex = true;
+        Cur = DefMI->getOperand(2).getReg();
+        Res.RootReg = Cur;
+        continue;
+      }
+    }
     if ((Opc == IA64::SHLADD || Opc == IA64::SHLADDP4) &&
         DefMI->getNumOperands() >= 4 && DefMI->getOperand(1).isReg() &&
         DefMI->getOperand(2).isImm() && DefMI->getOperand(3).isReg()) {
