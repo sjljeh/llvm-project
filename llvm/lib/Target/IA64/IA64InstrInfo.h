@@ -16,6 +16,7 @@
 #define LLVM_LIB_TARGET_IA64_IA64INSTRINFO_H
 
 #include "IA64RegisterInfo.h"
+#include "MCTargetDesc/IA64BaseInfo.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
 
 #define GET_INSTRINFO_HEADER
@@ -97,12 +98,27 @@ public:
   ArrayRef<MCPhysReg> getScratchPredicatePool() const override;
   unsigned getBranchMispredictPenalty() const override { return 6; }
   bool canFoldToParallelOrAndCm(const MachineInstr &CmpMI,
-                                MCRegister CondPred) const override;
+                                MCRegister CondPred,
+                                bool InvertCond = false) const override;
   bool foldToParallelOrAndCm(MachineInstr &CmpMI, MCRegister CondPred,
                              MCRegister TargetTruePred,
                              MCRegister TargetFalsePred,
                              MCRegister QualPred,
                              bool InvertCond = false) const override;
+  bool canFoldToParallelCmp(const MachineInstr &CmpMI, MCRegister CondPred,
+                            bool InvertCond = false,
+                            IA64::ParallelCmpKind Kind =
+                                IA64::ParCmpOrAndCm) const;
+  bool foldToParallelCmp(MachineInstr &CmpMI, MCRegister CondPred,
+                         IA64::ParallelCmpKind Kind, MCRegister TargetTruePred,
+                         MCRegister TargetFalsePred, MCRegister QualPred,
+                         bool InvertCond = false) const;
+  static bool isParallelCmpPseudo(unsigned Opc);
+  bool expandParallelCmpPseudo(MachineInstr &MI) const;
+  bool canUpgradeSinglePredParCmpToOrAndCm(const MachineInstr &MI,
+                                           MCRegister MainPred) const;
+  bool upgradeSinglePredParCmpToOrAndCm(MachineInstr &MI, MCRegister MainPred,
+                                        MCRegister CompPred) const;
   bool enableRegionScheduling() const override { return true; }
   bool isSafeMemoryAddress(const MachineInstr &LoadMI,
                            const MachineFunction &MF) const override;

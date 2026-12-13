@@ -970,12 +970,13 @@ bool IA64InstrInfo::analyzeBranch(MachineBasicBlock &MBB,
           continue;
         // Recognize a parallel `.or.andcm` reduction chain updating (PReg,
         // Comp) or (Comp, PReg) anchored by an unpredicated dual-complement
-        // compare: because `.or.andcm` sets Op0=1, Op1=0 when true and leaves
-        // both unchanged when false, {Op0, Op1} remains an exact complement
-        // pair regardless of which output the branch tests.
+        // compare: because `.or.andcm` (even when predicated) sets Op0=1,
+        // Op1=0 when active+true and leaves both unchanged otherwise,
+        // {Op0, Op1} remains an exact complement pair regardless of which
+        // output the branch tests.
         if (IA64::getParallelCmpKind(It->getDesc().TSFlags) ==
                 IA64::ParCmpOrAndCm &&
-            !isPredicated(*It) && It->getNumOperands() >= 2 &&
+            It->getNumOperands() >= 2 &&
             It->getOperand(0).isReg() && It->getOperand(1).isReg() &&
             It->getOperand(0).getReg().isPhysical() &&
             It->getOperand(1).getReg().isPhysical()) {
@@ -983,14 +984,17 @@ bool IA64InstrInfo::analyzeBranch(MachineBasicBlock &MBB,
           MCRegister Op1Reg = It->getOperand(1).getReg().asMCReg();
           MCRegister Comp;
           bool MainDead = false;
+          bool CompDead = false;
           if (Op0Reg == PReg) {
             Comp = Op1Reg;
             MainDead = It->getOperand(0).isDead();
+            CompDead = It->getOperand(1).isDead();
           } else if (Op1Reg == PReg) {
             Comp = Op0Reg;
             MainDead = It->getOperand(1).isDead();
+            CompDead = It->getOperand(0).isDead();
           }
-          if (!MainDead && Comp >= IA64::P1 && Comp <= IA64::P63 &&
+          if (!MainDead && !CompDead && Comp >= IA64::P1 && Comp <= IA64::P63 &&
               Comp != PReg && (!ChainComp || ChainComp == Comp)) {
             ChainComp = Comp;
             ChainParCmps.insert(&*It);
@@ -1102,13 +1106,20 @@ unsigned IA64InstrInfo::insertBranch(MachineBasicBlock &MBB,
         if (It->isDebugInstr() || It->isMetaInstruction())
           continue;
         bool ClearedDef = false;
-        for (MachineOperand &MO : It->defs()) {
-          if (MO.isReg() && MO.getReg() == CondReg) {
+        for (MachineOperand &MO : It->operands()) {
+          if (!MO.isReg() || MO.getReg() != CondReg)
+            continue;
+          if (MO.isDef()) {
             MO.setIsDead(false);
             ClearedDef = true;
+          } else if (MO.isUse() && MO.isKill()) {
+            MO.setIsKill(false);
           }
         }
-        if (ClearedDef || instrClobbersPredReg(*It, CondReg.asMCReg(), &RI))
+        bool IsParUpdate =
+            IA64::getParallelCmpKind(It->getDesc().TSFlags) != IA64::ParCmpNone;
+        if (!IsParUpdate &&
+            (ClearedDef || instrClobbersPredReg(*It, CondReg.asMCReg(), &RI)))
           break;
       }
     }
@@ -1258,9 +1269,14 @@ struct ParOrAndCmSpec {
   SmallVector<MachineOperand, 2> SrcOps;
 };
 
-static bool classifyParallelOrAndCm(const MachineInstr &CmpMI,
-                                    MCRegister CondPred, ParOrAndCmSpec &Out,
+static bool classifyParallelCmpSpec(const MachineInstr &CmpMI,
+                                    MCRegister CondPred,
+                                    IA64::ParallelCmpKind Kind,
+                                    ParOrAndCmSpec &Out,
                                     bool InvertCond = false) {
+  if (Kind != IA64::ParCmpOrAndCm && Kind != IA64::ParCmpOr &&
+      Kind != IA64::ParCmpAnd)
+    return false;
   if (CmpMI.isPseudo() || !CmpMI.isCompare() || CmpMI.getNumOperands() < 4)
     return false;
   if (!CmpMI.getOperand(0).isReg() || !CmpMI.getOperand(1).isReg())
@@ -1276,6 +1292,10 @@ static bool classifyParallelOrAndCm(const MachineInstr &CmpMI,
     return false;
   if (InvertCond)
     BranchOnOp0 = !BranchOnOp0;
+
+  // Map {ParCmpAnd, ParCmpOr, ParCmpOrAndCm} to table column 0/1/2.
+  const unsigned KCol =
+      (Kind == IA64::ParCmpAnd) ? 0u : (Kind == IA64::ParCmpOr ? 1u : 2u);
 
   auto copyCleanOp = [](const MachineOperand &MO) -> MachineOperand {
     if (MO.isReg())
@@ -1294,38 +1314,43 @@ static bool classifyParallelOrAndCm(const MachineInstr &CmpMI,
   switch (Opc) {
   case IA64::CMP_EQ:
   case IA64::CMP_EQ_UNC:
-    if (!CmpMI.getOperand(2).isReg() || !CmpMI.getOperand(3).isReg())
-      return false;
-    Out.NewOpc = BranchOnOp0 ? IA64::CMP_EQ_OR_ANDCM : IA64::CMP_NE_OR_ANDCM;
-    Out.SrcOps.push_back(copyCleanOp(CmpMI.getOperand(2)));
-    Out.SrcOps.push_back(copyCleanOp(CmpMI.getOperand(3)));
-    return true;
   case IA64::CMP4_EQ:
-  case IA64::CMP4_EQ_UNC:
+  case IA64::CMP4_EQ_UNC: {
+    const bool Is32 = (Opc == IA64::CMP4_EQ || Opc == IA64::CMP4_EQ_UNC);
     if (!CmpMI.getOperand(2).isReg() || !CmpMI.getOperand(3).isReg())
       return false;
-    Out.NewOpc = BranchOnOp0 ? IA64::CMP4_EQ_OR_ANDCM : IA64::CMP4_NE_OR_ANDCM;
+    static constexpr unsigned EqRR[2][2][3] = {
+        {{IA64::CMP_NE_AND, IA64::CMP_NE_OR, IA64::CMP_NE_OR_ANDCM},
+         {IA64::CMP_EQ_AND, IA64::CMP_EQ_OR, IA64::CMP_EQ_OR_ANDCM}},
+        {{IA64::CMP4_NE_AND, IA64::CMP4_NE_OR, IA64::CMP4_NE_OR_ANDCM},
+         {IA64::CMP4_EQ_AND, IA64::CMP4_EQ_OR, IA64::CMP4_EQ_OR_ANDCM}},
+    };
+    Out.NewOpc = EqRR[Is32][BranchOnOp0][KCol];
     Out.SrcOps.push_back(copyCleanOp(CmpMI.getOperand(2)));
     Out.SrcOps.push_back(copyCleanOp(CmpMI.getOperand(3)));
     return true;
+  }
   case IA64::CMP_EQ_IMM:
   case IA64::CMP_EQ_UNC_IMM:
-    if (!CmpMI.getOperand(2).isImm() || !CmpMI.getOperand(3).isReg())
-      return false;
-    Out.NewOpc =
-        BranchOnOp0 ? IA64::CMP_EQ_OR_ANDCM_IMM : IA64::CMP_NE_OR_ANDCM_IMM;
-    Out.SrcOps.push_back(copyCleanOp(CmpMI.getOperand(2)));
-    Out.SrcOps.push_back(copyCleanOp(CmpMI.getOperand(3)));
-    return true;
   case IA64::CMP4_EQ_IMM:
-  case IA64::CMP4_EQ_UNC_IMM:
+  case IA64::CMP4_EQ_UNC_IMM: {
+    const bool Is32 =
+        (Opc == IA64::CMP4_EQ_IMM || Opc == IA64::CMP4_EQ_UNC_IMM);
     if (!CmpMI.getOperand(2).isImm() || !CmpMI.getOperand(3).isReg())
       return false;
-    Out.NewOpc =
-        BranchOnOp0 ? IA64::CMP4_EQ_OR_ANDCM_IMM : IA64::CMP4_NE_OR_ANDCM_IMM;
+    static constexpr unsigned EqImm[2][2][3] = {
+        {{IA64::CMP_NE_AND_IMM, IA64::CMP_NE_OR_IMM, IA64::CMP_NE_OR_ANDCM_IMM},
+         {IA64::CMP_EQ_AND_IMM, IA64::CMP_EQ_OR_IMM, IA64::CMP_EQ_OR_ANDCM_IMM}},
+        {{IA64::CMP4_NE_AND_IMM, IA64::CMP4_NE_OR_IMM,
+          IA64::CMP4_NE_OR_ANDCM_IMM},
+         {IA64::CMP4_EQ_AND_IMM, IA64::CMP4_EQ_OR_IMM,
+          IA64::CMP4_EQ_OR_ANDCM_IMM}},
+    };
+    Out.NewOpc = EqImm[Is32][BranchOnOp0][KCol];
     Out.SrcOps.push_back(copyCleanOp(CmpMI.getOperand(2)));
     Out.SrcOps.push_back(copyCleanOp(CmpMI.getOperand(3)));
     return true;
+  }
   case IA64::CMP_LT:
   case IA64::CMP_LT_UNC:
   case IA64::CMP4_LT:
@@ -1333,23 +1358,26 @@ static bool classifyParallelOrAndCm(const MachineInstr &CmpMI,
     const bool Is32 = (Opc == IA64::CMP4_LT || Opc == IA64::CMP4_LT_UNC);
     if (!CmpMI.getOperand(2).isReg() || !CmpMI.getOperand(3).isReg())
       return false;
+    // Rel: 0=LT (0<r), 1=GE (0>=r), 2=GT (0>r), 3=LE (0<=r).
+    static constexpr unsigned ZOpcs[2][4][3] = {
+        {{IA64::CMP_LT_AND_Z, IA64::CMP_LT_OR_Z, IA64::CMP_LT_OR_ANDCM_Z},
+         {IA64::CMP_GE_AND_Z, IA64::CMP_GE_OR_Z, IA64::CMP_GE_OR_ANDCM_Z},
+         {IA64::CMP_GT_AND_Z, IA64::CMP_GT_OR_Z, IA64::CMP_GT_OR_ANDCM_Z},
+         {IA64::CMP_LE_AND_Z, IA64::CMP_LE_OR_Z, IA64::CMP_LE_OR_ANDCM_Z}},
+        {{IA64::CMP4_LT_AND_Z, IA64::CMP4_LT_OR_Z, IA64::CMP4_LT_OR_ANDCM_Z},
+         {IA64::CMP4_GE_AND_Z, IA64::CMP4_GE_OR_Z, IA64::CMP4_GE_OR_ANDCM_Z},
+         {IA64::CMP4_GT_AND_Z, IA64::CMP4_GT_OR_Z, IA64::CMP4_GT_OR_ANDCM_Z},
+         {IA64::CMP4_LE_AND_Z, IA64::CMP4_LE_OR_Z, IA64::CMP4_LE_OR_ANDCM_Z}},
+    };
     if (CmpMI.getOperand(2).getReg() == IA64::R0) {
       // p0 = (0 < r3), p1 = (0 >= r3).
-      Out.NewOpc = BranchOnOp0
-                       ? (Is32 ? IA64::CMP4_LT_OR_ANDCM_Z
-                               : IA64::CMP_LT_OR_ANDCM_Z)
-                       : (Is32 ? IA64::CMP4_GE_OR_ANDCM_Z
-                               : IA64::CMP_GE_OR_ANDCM_Z);
+      Out.NewOpc = ZOpcs[Is32][BranchOnOp0 ? 0 : 1][KCol];
       Out.SrcOps.push_back(copyCleanOp(CmpMI.getOperand(3)));
       return true;
     }
     if (CmpMI.getOperand(3).getReg() == IA64::R0) {
       // p0 = (r2 < 0) = (0 > r2), p1 = (r2 >= 0) = (0 <= r2).
-      Out.NewOpc = BranchOnOp0
-                       ? (Is32 ? IA64::CMP4_GT_OR_ANDCM_Z
-                               : IA64::CMP_GT_OR_ANDCM_Z)
-                       : (Is32 ? IA64::CMP4_LE_OR_ANDCM_Z
-                               : IA64::CMP_LE_OR_ANDCM_Z);
+      Out.NewOpc = ZOpcs[Is32][BranchOnOp0 ? 2 : 3][KCol];
       Out.SrcOps.push_back(copyCleanOp(CmpMI.getOperand(2)));
       return true;
     }
@@ -1363,23 +1391,25 @@ static bool classifyParallelOrAndCm(const MachineInstr &CmpMI,
         (Opc == IA64::CMP4_LT_IMM || Opc == IA64::CMP4_LT_UNC_IMM);
     if (!CmpMI.getOperand(2).isImm() || !CmpMI.getOperand(3).isReg())
       return false;
+    static constexpr unsigned ZOpcs[2][4][3] = {
+        {{IA64::CMP_LT_AND_Z, IA64::CMP_LT_OR_Z, IA64::CMP_LT_OR_ANDCM_Z},
+         {IA64::CMP_GE_AND_Z, IA64::CMP_GE_OR_Z, IA64::CMP_GE_OR_ANDCM_Z},
+         {IA64::CMP_GT_AND_Z, IA64::CMP_GT_OR_Z, IA64::CMP_GT_OR_ANDCM_Z},
+         {IA64::CMP_LE_AND_Z, IA64::CMP_LE_OR_Z, IA64::CMP_LE_OR_ANDCM_Z}},
+        {{IA64::CMP4_LT_AND_Z, IA64::CMP4_LT_OR_Z, IA64::CMP4_LT_OR_ANDCM_Z},
+         {IA64::CMP4_GE_AND_Z, IA64::CMP4_GE_OR_Z, IA64::CMP4_GE_OR_ANDCM_Z},
+         {IA64::CMP4_GT_AND_Z, IA64::CMP4_GT_OR_Z, IA64::CMP4_GT_OR_ANDCM_Z},
+         {IA64::CMP4_LE_AND_Z, IA64::CMP4_LE_OR_Z, IA64::CMP4_LE_OR_ANDCM_Z}},
+    };
     int64_t Imm = CmpMI.getOperand(2).getImm();
     if (Imm == 0) {
-      Out.NewOpc = BranchOnOp0
-                       ? (Is32 ? IA64::CMP4_LT_OR_ANDCM_Z
-                               : IA64::CMP_LT_OR_ANDCM_Z)
-                       : (Is32 ? IA64::CMP4_GE_OR_ANDCM_Z
-                               : IA64::CMP_GE_OR_ANDCM_Z);
+      Out.NewOpc = ZOpcs[Is32][BranchOnOp0 ? 0 : 1][KCol];
       Out.SrcOps.push_back(copyCleanOp(CmpMI.getOperand(3)));
       return true;
     }
     if (Imm == -1) {
       // p0 = (-1 < r3) = (0 <= r3), p1 = (-1 >= r3) = (0 > r3).
-      Out.NewOpc = BranchOnOp0
-                       ? (Is32 ? IA64::CMP4_LE_OR_ANDCM_Z
-                               : IA64::CMP_LE_OR_ANDCM_Z)
-                       : (Is32 ? IA64::CMP4_GT_OR_ANDCM_Z
-                               : IA64::CMP_GT_OR_ANDCM_Z);
+      Out.NewOpc = ZOpcs[Is32][BranchOnOp0 ? 3 : 2][KCol];
       Out.SrcOps.push_back(copyCleanOp(CmpMI.getOperand(3)));
       return true;
     }
@@ -1403,28 +1433,42 @@ static bool classifyParallelOrAndCm(const MachineInstr &CmpMI,
     if (!Op2IsZero || !CmpMI.getOperand(3).isReg())
       return false;
     // 0 <_u r3 <=> r3 != 0; 0 >=_u r3 <=> r3 == 0.
-    Out.NewOpc = BranchOnOp0
-                     ? (Is32 ? IA64::CMP4_NE_OR_ANDCM : IA64::CMP_NE_OR_ANDCM)
-                     : (Is32 ? IA64::CMP4_EQ_OR_ANDCM : IA64::CMP_EQ_OR_ANDCM);
+    static constexpr unsigned EqRR[2][2][3] = {
+        {{IA64::CMP_EQ_AND, IA64::CMP_EQ_OR, IA64::CMP_EQ_OR_ANDCM},
+         {IA64::CMP_NE_AND, IA64::CMP_NE_OR, IA64::CMP_NE_OR_ANDCM}},
+        {{IA64::CMP4_EQ_AND, IA64::CMP4_EQ_OR, IA64::CMP4_EQ_OR_ANDCM},
+         {IA64::CMP4_NE_AND, IA64::CMP4_NE_OR, IA64::CMP4_NE_OR_ANDCM}},
+    };
+    Out.NewOpc = EqRR[Is32][BranchOnOp0][KCol];
     Out.SrcOps.push_back(MachineOperand::CreateReg(IA64::R0, /*isDef=*/false));
     Out.SrcOps.push_back(copyCleanOp(CmpMI.getOperand(3)));
     return true;
   }
   case IA64::TBIT_Z:
-  case IA64::TBIT_Z_UNC:
+  case IA64::TBIT_Z_UNC: {
     if (!CmpMI.getOperand(2).isReg() || !CmpMI.getOperand(3).isImm())
       return false;
-    Out.NewOpc = BranchOnOp0 ? IA64::TBIT_Z_OR_ANDCM : IA64::TBIT_NZ_OR_ANDCM;
+    static constexpr unsigned TBitOpcs[2][3] = {
+        {IA64::TBIT_NZ_AND, IA64::TBIT_NZ_OR, IA64::TBIT_NZ_OR_ANDCM},
+        {IA64::TBIT_Z_AND, IA64::TBIT_Z_OR, IA64::TBIT_Z_OR_ANDCM},
+    };
+    Out.NewOpc = TBitOpcs[BranchOnOp0][KCol];
     Out.SrcOps.push_back(copyCleanOp(CmpMI.getOperand(2)));
     Out.SrcOps.push_back(copyCleanOp(CmpMI.getOperand(3)));
     return true;
+  }
   case IA64::TNAT_Z:
-  case IA64::TNAT_Z_UNC:
+  case IA64::TNAT_Z_UNC: {
     if (!CmpMI.getOperand(2).isReg())
       return false;
-    Out.NewOpc = BranchOnOp0 ? IA64::TNAT_Z_OR_ANDCM : IA64::TNAT_NZ_OR_ANDCM;
+    static constexpr unsigned TNatOpcs[2][3] = {
+        {IA64::TNAT_NZ_AND, IA64::TNAT_NZ_OR, IA64::TNAT_NZ_OR_ANDCM},
+        {IA64::TNAT_Z_AND, IA64::TNAT_Z_OR, IA64::TNAT_Z_OR_ANDCM},
+    };
+    Out.NewOpc = TNatOpcs[BranchOnOp0][KCol];
     Out.SrcOps.push_back(copyCleanOp(CmpMI.getOperand(2)));
     return true;
+  }
   default:
     return false;
   }
@@ -1432,27 +1476,53 @@ static bool classifyParallelOrAndCm(const MachineInstr &CmpMI,
 
 } // end anonymous namespace
 
-bool IA64InstrInfo::canFoldToParallelOrAndCm(const MachineInstr &CmpMI,
-                                             MCRegister CondPred) const {
-  if (isPredicated(CmpMI))
-    return false;
+bool IA64InstrInfo::canFoldToParallelCmp(const MachineInstr &CmpMI,
+                                         MCRegister CondPred, bool InvertCond,
+                                         IA64::ParallelCmpKind Kind) const {
+  if (isPredicated(CmpMI)) {
+    // Predicated `.unc` compares clear both outputs when qp == 0, so
+    // `CondPred == (qp && rel)`. Folding without inversion into
+    // `(qp) cmp.rel.{or,or.andcm}` preserves `pT_new = pT_old || (qp && rel)`.
+    // Both inverted folding (`!(qp && rel) == !qp || !rel`) and `ParCmpAnd`
+    // (no-op on qp == 0 instead of clearing to 0) are unsound and rejected.
+    if (InvertCond || Kind == IA64::ParCmpAnd ||
+        !IA64::isUncondPredWriter(CmpMI.getDesc().TSFlags))
+      return false;
+  }
   if (CondPred < IA64::P1 || CondPred > IA64::P63)
     return false;
   ParOrAndCmSpec Spec;
-  return classifyParallelOrAndCm(CmpMI, CondPred, Spec);
+  return classifyParallelCmpSpec(CmpMI, CondPred, Kind, Spec, InvertCond);
 }
 
-bool IA64InstrInfo::foldToParallelOrAndCm(MachineInstr &CmpMI,
-                                          MCRegister CondPred,
-                                          MCRegister TargetTruePred,
-                                          MCRegister TargetFalsePred,
-                                          MCRegister QualPred,
-                                          bool InvertCond) const {
-  if (isPredicated(CmpMI))
-    return false;
+bool IA64InstrInfo::canFoldToParallelOrAndCm(const MachineInstr &CmpMI,
+                                             MCRegister CondPred,
+                                             bool InvertCond) const {
+  return canFoldToParallelCmp(CmpMI, CondPred, InvertCond, IA64::ParCmpOrAndCm);
+}
+
+bool IA64InstrInfo::foldToParallelCmp(MachineInstr &CmpMI, MCRegister CondPred,
+                                      IA64::ParallelCmpKind Kind,
+                                      MCRegister TargetTruePred,
+                                      MCRegister TargetFalsePred,
+                                      MCRegister QualPred,
+                                      bool InvertCond) const {
+  MCRegister OrigQP = IA64::P0;
+  if (isPredicated(CmpMI)) {
+    if (InvertCond || Kind == IA64::ParCmpAnd ||
+        !IA64::isUncondPredWriter(CmpMI.getDesc().TSFlags) ||
+        (QualPred.isValid() && QualPred != IA64::P0))
+      return false;
+    bool IsInv = false;
+    Register Q = extractPredicate(CmpMI, IsInv);
+    if (IsInv || !Q.isValid() || !Q.isPhysical())
+      return false;
+    OrigQP = Q.asMCReg();
+  }
   MCRegister TrueP = TargetTruePred.isValid() ? TargetTruePred : IA64::P0;
   MCRegister FalseP = TargetFalsePred.isValid() ? TargetFalsePred : IA64::P0;
-  MCRegister QP = QualPred.isValid() ? QualPred : IA64::P0;
+  MCRegister QP =
+      (QualPred.isValid() && QualPred != IA64::P0) ? QualPred : OrigQP;
   auto isWritablePred = [](MCRegister P) {
     return P >= IA64::P1 && P <= IA64::P63;
   };
@@ -1468,7 +1538,7 @@ bool IA64InstrInfo::foldToParallelOrAndCm(MachineInstr &CmpMI,
     return false;
 
   ParOrAndCmSpec Spec;
-  if (!classifyParallelOrAndCm(CmpMI, CondPred, Spec, InvertCond))
+  if (!classifyParallelCmpSpec(CmpMI, CondPred, Kind, Spec, InvertCond))
     return false;
 
   for (unsigned I = CmpMI.getNumOperands(); I > 0; --I)
@@ -1485,14 +1555,227 @@ bool IA64InstrInfo::foldToParallelOrAndCm(MachineInstr &CmpMI,
     CmpMI.addOperand(Src);
   CmpMI.addOperand(MachineOperand::CreateReg(QP, /*isDef=*/false));
   // Record implicit preservation uses of live target predicate(s) so liveness,
-  // MachineVerifier, and MachinePredicateRenamer know `.or.andcm`
-  // conditionally preserves prior predicate values.
-  if (TrueP != IA64::P0)
+  // MachineVerifier, and MachinePredicateRenamer know parallel compares
+  // conditionally preserve prior predicate values.
+  if (TrueP != IA64::P0 && TrueP != QP)
     CmpMI.addOperand(MachineOperand::CreateReg(TrueP, /*isDef=*/false,
                                                /*isImp=*/true));
-  if (FalseP != IA64::P0)
+  if (FalseP != IA64::P0 && FalseP != QP)
     CmpMI.addOperand(MachineOperand::CreateReg(FalseP, /*isDef=*/false,
                                                /*isImp=*/true));
+  return true;
+}
+
+bool IA64InstrInfo::foldToParallelOrAndCm(MachineInstr &CmpMI,
+                                          MCRegister CondPred,
+                                          MCRegister TargetTruePred,
+                                          MCRegister TargetFalsePred,
+                                          MCRegister QualPred,
+                                          bool InvertCond) const {
+  return foldToParallelCmp(CmpMI, CondPred, IA64::ParCmpOrAndCm, TargetTruePred,
+                           TargetFalsePred, QualPred, InvertCond);
+}
+
+bool IA64InstrInfo::isParallelCmpPseudo(unsigned Opc) {
+  return Opc == IA64::PSEUDO_PAR_CMP_RR || Opc == IA64::PSEUDO_PAR_CMP_IR ||
+         Opc == IA64::PSEUDO_PAR_CMP_Z || Opc == IA64::PSEUDO_PAR_TBIT ||
+         Opc == IA64::PSEUDO_PAR_PRED;
+}
+
+bool IA64InstrInfo::expandParallelCmpPseudo(MachineInstr &MI) const {
+  unsigned PseudoOpc = MI.getOpcode();
+  if (!isParallelCmpPseudo(PseudoOpc))
+    return false;
+
+  MachineBasicBlock &MBB = *MI.getParent();
+  DebugLoc DL = MI.getDebugLoc();
+  uint32_t MIFlags = MI.getFlags();
+  const MachineOperand &DstOp = MI.getOperand(0);
+  const MachineOperand &InOp = MI.getOperand(1);
+  Register PReg = DstOp.getReg();
+  assert(PReg.isPhysical() && PReg >= IA64::P1 && PReg <= IA64::P63 &&
+         PReg == InOp.getReg() &&
+         "Expected tied physical writable predicate on PSEUDO_PAR_*");
+
+  RegState DstState = RegState::Define | getDeadRegState(DstOp.isDead()) |
+                      getRenamableRegState(DstOp.isRenamable());
+  RegState PresUseState = RegState::Implicit |
+                          getUndefRegState(InOp.isUndef()) |
+                          getRenamableRegState(InOp.isRenamable());
+
+  auto addUseOp = [](MachineInstrBuilder &MIB, const MachineOperand &MO) {
+    MIB.addReg(MO.getReg(), getKillRegState(MO.isKill()) |
+                                getUndefRegState(MO.isUndef()) |
+                                getRenamableRegState(MO.isRenamable()));
+  };
+
+  switch (PseudoOpc) {
+  case IA64::PSEUDO_PAR_CMP_RR: {
+    unsigned Opc = static_cast<unsigned>(MI.getOperand(4).getImm());
+    MachineInstrBuilder MIB = BuildMI(MBB, MI, DL, get(Opc))
+                                  .addReg(PReg, DstState)
+                                  .addReg(IA64::P0, RegState::Define |
+                                                        RegState::Dead);
+    addUseOp(MIB, MI.getOperand(2));
+    addUseOp(MIB, MI.getOperand(3));
+    MIB.addReg(IA64::P0).addReg(PReg, PresUseState).setMIFlags(MIFlags);
+    break;
+  }
+  case IA64::PSEUDO_PAR_CMP_IR: {
+    unsigned Opc = static_cast<unsigned>(MI.getOperand(4).getImm());
+    MachineInstrBuilder MIB = BuildMI(MBB, MI, DL, get(Opc))
+                                  .addReg(PReg, DstState)
+                                  .addReg(IA64::P0, RegState::Define |
+                                                        RegState::Dead)
+                                  .addImm(MI.getOperand(2).getImm());
+    addUseOp(MIB, MI.getOperand(3));
+    MIB.addReg(IA64::P0).addReg(PReg, PresUseState).setMIFlags(MIFlags);
+    break;
+  }
+  case IA64::PSEUDO_PAR_CMP_Z: {
+    unsigned Opc = static_cast<unsigned>(MI.getOperand(3).getImm());
+    MachineInstrBuilder MIB = BuildMI(MBB, MI, DL, get(Opc))
+                                  .addReg(PReg, DstState)
+                                  .addReg(IA64::P0, RegState::Define |
+                                                        RegState::Dead);
+    addUseOp(MIB, MI.getOperand(2));
+    MIB.addReg(IA64::P0).addReg(PReg, PresUseState).setMIFlags(MIFlags);
+    break;
+  }
+  case IA64::PSEUDO_PAR_TBIT: {
+    unsigned Opc = static_cast<unsigned>(MI.getOperand(4).getImm());
+    MachineInstrBuilder MIB = BuildMI(MBB, MI, DL, get(Opc))
+                                  .addReg(PReg, DstState)
+                                  .addReg(IA64::P0, RegState::Define |
+                                                        RegState::Dead);
+    addUseOp(MIB, MI.getOperand(2));
+    MIB.addImm(MI.getOperand(3).getImm())
+        .addReg(IA64::P0)
+        .addReg(PReg, PresUseState)
+        .setMIFlags(MIFlags);
+    break;
+  }
+  case IA64::PSEUDO_PAR_PRED: {
+    unsigned Opc = static_cast<unsigned>(MI.getOperand(3).getImm());
+    const MachineOperand &QPOp = MI.getOperand(2);
+    MachineInstrBuilder MIB = BuildMI(MBB, MI, DL, get(Opc))
+                                  .addReg(PReg, DstState)
+                                  .addReg(IA64::P0, RegState::Define |
+                                                        RegState::Dead)
+                                  .addReg(IA64::R0)
+                                  .addReg(IA64::R0);
+    addUseOp(MIB, QPOp);
+    if (QPOp.getReg() != PReg)
+      MIB.addReg(PReg, PresUseState);
+    MIB.setMIFlags(MIFlags);
+    break;
+  }
+  default:
+    return false;
+  }
+
+  MI.eraseFromParent();
+  return true;
+}
+
+static bool mapSinglePredParCmpToOrAndCm(unsigned Opc, unsigned &NewOpc,
+                                         bool &SwapDests) {
+  SwapDests = false;
+  switch (Opc) {
+  // ParCmpOr -> same-relation ParCmpOrAndCm (MainPred, CompPred).
+  case IA64::CMP_EQ_OR:         NewOpc = IA64::CMP_EQ_OR_ANDCM; return true;
+  case IA64::CMP_NE_OR:         NewOpc = IA64::CMP_NE_OR_ANDCM; return true;
+  case IA64::CMP4_EQ_OR:        NewOpc = IA64::CMP4_EQ_OR_ANDCM; return true;
+  case IA64::CMP4_NE_OR:        NewOpc = IA64::CMP4_NE_OR_ANDCM; return true;
+  case IA64::CMP_EQ_OR_IMM:     NewOpc = IA64::CMP_EQ_OR_ANDCM_IMM; return true;
+  case IA64::CMP_NE_OR_IMM:     NewOpc = IA64::CMP_NE_OR_ANDCM_IMM; return true;
+  case IA64::CMP4_EQ_OR_IMM:    NewOpc = IA64::CMP4_EQ_OR_ANDCM_IMM; return true;
+  case IA64::CMP4_NE_OR_IMM:    NewOpc = IA64::CMP4_NE_OR_ANDCM_IMM; return true;
+  case IA64::CMP_GT_OR_Z:       NewOpc = IA64::CMP_GT_OR_ANDCM_Z; return true;
+  case IA64::CMP_LE_OR_Z:       NewOpc = IA64::CMP_LE_OR_ANDCM_Z; return true;
+  case IA64::CMP_GE_OR_Z:       NewOpc = IA64::CMP_GE_OR_ANDCM_Z; return true;
+  case IA64::CMP_LT_OR_Z:       NewOpc = IA64::CMP_LT_OR_ANDCM_Z; return true;
+  case IA64::CMP4_GT_OR_Z:      NewOpc = IA64::CMP4_GT_OR_ANDCM_Z; return true;
+  case IA64::CMP4_LE_OR_Z:      NewOpc = IA64::CMP4_LE_OR_ANDCM_Z; return true;
+  case IA64::CMP4_GE_OR_Z:      NewOpc = IA64::CMP4_GE_OR_ANDCM_Z; return true;
+  case IA64::CMP4_LT_OR_Z:      NewOpc = IA64::CMP4_LT_OR_ANDCM_Z; return true;
+  case IA64::TBIT_Z_OR:         NewOpc = IA64::TBIT_Z_OR_ANDCM; return true;
+  case IA64::TBIT_NZ_OR:        NewOpc = IA64::TBIT_NZ_OR_ANDCM; return true;
+  case IA64::TNAT_Z_OR:         NewOpc = IA64::TNAT_Z_OR_ANDCM; return true;
+  case IA64::TNAT_NZ_OR:        NewOpc = IA64::TNAT_NZ_OR_ANDCM; return true;
+  case IA64::TF_Z_OR:           NewOpc = IA64::TF_Z_OR_ANDCM; return true;
+  case IA64::TF_NZ_OR:          NewOpc = IA64::TF_NZ_OR_ANDCM; return true;
+  // ParCmpAnd -> inverted-relation ParCmpOrAndCm (CompPred, MainPred).
+  case IA64::CMP_EQ_AND:        NewOpc = IA64::CMP_NE_OR_ANDCM; SwapDests = true; return true;
+  case IA64::CMP_NE_AND:        NewOpc = IA64::CMP_EQ_OR_ANDCM; SwapDests = true; return true;
+  case IA64::CMP4_EQ_AND:       NewOpc = IA64::CMP4_NE_OR_ANDCM; SwapDests = true; return true;
+  case IA64::CMP4_NE_AND:       NewOpc = IA64::CMP4_EQ_OR_ANDCM; SwapDests = true; return true;
+  case IA64::CMP_EQ_AND_IMM:    NewOpc = IA64::CMP_NE_OR_ANDCM_IMM; SwapDests = true; return true;
+  case IA64::CMP_NE_AND_IMM:    NewOpc = IA64::CMP_EQ_OR_ANDCM_IMM; SwapDests = true; return true;
+  case IA64::CMP4_EQ_AND_IMM:   NewOpc = IA64::CMP4_NE_OR_ANDCM_IMM; SwapDests = true; return true;
+  case IA64::CMP4_NE_AND_IMM:   NewOpc = IA64::CMP4_EQ_OR_ANDCM_IMM; SwapDests = true; return true;
+  case IA64::CMP_GT_AND_Z:      NewOpc = IA64::CMP_LE_OR_ANDCM_Z; SwapDests = true; return true;
+  case IA64::CMP_LE_AND_Z:      NewOpc = IA64::CMP_GT_OR_ANDCM_Z; SwapDests = true; return true;
+  case IA64::CMP_GE_AND_Z:      NewOpc = IA64::CMP_LT_OR_ANDCM_Z; SwapDests = true; return true;
+  case IA64::CMP_LT_AND_Z:      NewOpc = IA64::CMP_GE_OR_ANDCM_Z; SwapDests = true; return true;
+  case IA64::CMP4_GT_AND_Z:     NewOpc = IA64::CMP4_LE_OR_ANDCM_Z; SwapDests = true; return true;
+  case IA64::CMP4_LE_AND_Z:     NewOpc = IA64::CMP4_GT_OR_ANDCM_Z; SwapDests = true; return true;
+  case IA64::CMP4_GE_AND_Z:     NewOpc = IA64::CMP4_LT_OR_ANDCM_Z; SwapDests = true; return true;
+  case IA64::CMP4_LT_AND_Z:     NewOpc = IA64::CMP4_GE_OR_ANDCM_Z; SwapDests = true; return true;
+  case IA64::TBIT_Z_AND:        NewOpc = IA64::TBIT_NZ_OR_ANDCM; SwapDests = true; return true;
+  case IA64::TBIT_NZ_AND:       NewOpc = IA64::TBIT_Z_OR_ANDCM; SwapDests = true; return true;
+  case IA64::TNAT_Z_AND:        NewOpc = IA64::TNAT_NZ_OR_ANDCM; SwapDests = true; return true;
+  case IA64::TNAT_NZ_AND:       NewOpc = IA64::TNAT_Z_OR_ANDCM; SwapDests = true; return true;
+  case IA64::TF_Z_AND:          NewOpc = IA64::TF_NZ_OR_ANDCM; SwapDests = true; return true;
+  case IA64::TF_NZ_AND:         NewOpc = IA64::TF_Z_OR_ANDCM; SwapDests = true; return true;
+  default:
+    return false;
+  }
+}
+
+bool IA64InstrInfo::canUpgradeSinglePredParCmpToOrAndCm(
+    const MachineInstr &MI, MCRegister MainPred) const {
+  if (MI.isPseudo() || !MI.isCompare() || MI.getNumOperands() < 4)
+    return false;
+  if (!MI.getOperand(0).isReg() || !MI.getOperand(1).isReg() ||
+      MI.getOperand(0).getReg() != MainPred ||
+      MI.getOperand(1).getReg() != IA64::P0)
+    return false;
+  unsigned NewOpc = 0;
+  bool SwapDests = false;
+  return mapSinglePredParCmpToOrAndCm(MI.getOpcode(), NewOpc, SwapDests);
+}
+
+bool IA64InstrInfo::upgradeSinglePredParCmpToOrAndCm(MachineInstr &MI,
+                                                     MCRegister MainPred,
+                                                     MCRegister CompPred) const {
+  if (!canUpgradeSinglePredParCmpToOrAndCm(MI, MainPred))
+    return false;
+  if (CompPred < IA64::P1 || CompPred > IA64::P63 || CompPred == MainPred)
+    return false;
+
+  unsigned NewOpc = 0;
+  bool SwapDests = false;
+  if (!mapSinglePredParCmpToOrAndCm(MI.getOpcode(), NewOpc, SwapDests))
+    return false;
+
+  MI.setDesc(get(NewOpc));
+  if (SwapDests) {
+    bool MainDead = MI.getOperand(0).isDead();
+    bool MainRenamable = MI.getOperand(0).isRenamable();
+    MI.getOperand(0).setReg(CompPred);
+    MI.getOperand(0).setIsDead(false);
+    MI.getOperand(0).setIsRenamable(false);
+    MI.getOperand(1).setReg(MainPred);
+    MI.getOperand(1).setIsDead(MainDead);
+    MI.getOperand(1).setIsRenamable(MainRenamable);
+  } else {
+    MI.getOperand(1).setReg(CompPred);
+    MI.getOperand(1).setIsDead(false);
+    MI.getOperand(1).setIsRenamable(false);
+  }
+  MI.addOperand(
+      MachineOperand::CreateReg(CompPred, /*isDef=*/false, /*isImp=*/true));
   return true;
 }
 

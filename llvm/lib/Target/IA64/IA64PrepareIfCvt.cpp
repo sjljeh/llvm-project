@@ -188,6 +188,18 @@ static bool runIA64PrepareIfCvt(MachineFunction &MF) {
       collectSavedCSRPreds(MF, TII);
   bool Changed = false;
 
+  // Step 0: Expand SSA-safe single-target parallel compare pseudos into native
+  // `cmp.*.or` / `cmp.*.and` / `tbit.*.or` / `tbit.*.and` so IfConverter,
+  // MachinePredicateAnalysis, and MachinePredicateRenamer see real hardware
+  // parallel compares.
+  for (MachineBasicBlock &MBB : MF) {
+    for (auto It = MBB.begin(), End = MBB.end(); It != End;) {
+      MachineInstr &MI = *It++;
+      if (IA64InstrInfo::isParallelCmpPseudo(MI.getOpcode()))
+        Changed |= TII.expandParallelCmpPseudo(MI);
+    }
+  }
+
   for (MachineBasicBlock &MBB : MF) {
     if (MBB.empty() || MBB.succ_size() != 2)
       continue;
@@ -226,19 +238,86 @@ static bool runIA64PrepareIfCvt(MachineFunction &MF) {
       continue;
 
     // Scan backwards from CondBr for the defining instruction of PredReg.
+    // Also recognize a pure ParCmpOr / ParCmpAnd chain `(PredReg, p0)` anchored
+    // by a dual-complement compare when MBB has a small diamond/triangle
+    // successor so IfConverter can form dual-predicate diamonds on compound
+    // `&&` / `||` conditions.
     auto DefIt = CondBr->getIterator();
     MachineInstr *DefMI = nullptr;
+    SmallVector<MachineInstr *, 8> ParChain;
+    IA64::ParallelCmpKind ChainKind = IA64::ParCmpNone;
+    auto isSmallDiamondCandidate = [&]() -> bool {
+      for (const MachineBasicBlock *Succ : MBB.successors()) {
+        if (Succ->pred_size() == 1 && Succ->size() <= 16 && !Succ->isEHPad())
+          return true;
+      }
+      return false;
+    };
     while (DefIt != MBB.begin()) {
       --DefIt;
       if (DefIt->isDebugInstr() || DefIt->isMetaInstruction())
         continue;
-      if (IA64InstrInfo::instrClobbersPredReg(*DefIt, PredReg, TRI)) {
-        DefMI = &*DefIt;
-        break;
+      if (!IA64InstrInfo::instrClobbersPredReg(*DefIt, PredReg, TRI))
+        continue;
+      IA64::ParallelCmpKind PK =
+          IA64::getParallelCmpKind(DefIt->getDesc().TSFlags);
+      if ((PK == IA64::ParCmpOr || PK == IA64::ParCmpAnd) &&
+          DefIt->getNumOperands() >= 4 && DefIt->getOperand(0).isReg() &&
+          DefIt->getOperand(1).isReg() &&
+          DefIt->getOperand(0).getReg() == PredReg &&
+          DefIt->getOperand(1).getReg() == IA64::P0 &&
+          (ChainKind == IA64::ParCmpNone || ChainKind == PK)) {
+        if (ChainKind == IA64::ParCmpNone && !isSmallDiamondCandidate())
+          break;
+        ChainKind = PK;
+        ParChain.push_back(&*DefIt);
+        continue;
       }
+      DefMI = &*DefIt;
+      break;
     }
     if (!DefMI || !IA64InstrInfo::isDualComplementCompare(*DefMI))
       continue;
+    if (!ParChain.empty()) {
+      // Ensure every step in the parallel chain can upgrade cleanly to
+      // `.or.andcm` BEFORE any mutation (atomic all-or-nothing), and under
+      // control speculation reject upgrading `ParCmpAnd` ops reading non-r0
+      // GRs because `.and` clears on NaT whereas `.or.andcm` leaves targets
+      // unchanged (Intel SDM Vol. 3 Table 2-15).
+      if (DefMI->getOperand(0).isDead() && DefMI->getOperand(0).getReg() == PredReg)
+        continue;
+      if (DefMI->getOperand(1).isDead() && DefMI->getOperand(1).getReg() == PredReg)
+        continue;
+      const auto *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>();
+      const bool HasSpecGR = IA64MFI && IA64MFI->getHasControlSpecGRLoads();
+      bool CanUpgradeAll = true;
+      for (const MachineInstr *ParMI : ParChain) {
+        if (!TII.canUpgradeSinglePredParCmpToOrAndCm(*ParMI, PredReg)) {
+          CanUpgradeAll = false;
+          break;
+        }
+        if (HasSpecGR && ChainKind == IA64::ParCmpAnd) {
+          unsigned POpc = ParMI->getOpcode();
+          if (POpc != IA64::TNAT_Z_AND && POpc != IA64::TNAT_NZ_AND &&
+              POpc != IA64::TF_Z_AND && POpc != IA64::TF_NZ_AND) {
+            for (unsigned I = 2, E = ParMI->getNumOperands(); I < E; ++I) {
+              const MachineOperand &MO = ParMI->getOperand(I);
+              if (MO.isReg() && !MO.isDef() && !MO.isImplicit() &&
+                  MO.getReg().isPhysical() &&
+                  IA64::GRRegClass.contains(MO.getReg()) &&
+                  MO.getReg() != IA64::R0) {
+                CanUpgradeAll = false;
+                break;
+              }
+            }
+          }
+          if (!CanUpgradeAll)
+            break;
+        }
+      }
+      if (!CanUpgradeAll)
+        continue;
+    }
 
     MachineOperand &Op0 = DefMI->getOperand(0);
     MachineOperand &Op1 = DefMI->getOperand(1);
@@ -263,13 +342,29 @@ static bool runIA64PrepareIfCvt(MachineFunction &MF) {
     MCRegister OtherReg = OtherOp->getReg().asMCReg();
 
     // If the complement output is already a live physical predicate register,
-    // leave it untouched.
+    // leave it untouched (for non-parallel chains; parallel chains cannot share
+    // an already-live complement without upgrading every step).
     if (OtherReg != IA64::P0 && OtherReg != PredReg && !OtherOp->isDead())
       continue;
 
     // Only modify dead or p0 complement outputs so live defs are never altered.
     if (OtherReg != IA64::P0 && !OtherOp->isDead())
       continue;
+
+    auto commitUpgradeParChain = [&](MCRegister Comp) -> bool {
+      if (ParChain.empty())
+        return true;
+      for (const MachineInstr *ParMI : ParChain) {
+        if (!TII.canUpgradeSinglePredParCmpToOrAndCm(*ParMI, PredReg))
+          return false;
+      }
+      for (MachineInstr *ParMI : ParChain) {
+        bool OK = TII.upgradeSinglePredParCmpToOrAndCm(*ParMI, PredReg, Comp);
+        assert(OK && "Pre-validated parallel compare upgrade must succeed");
+        (void)OK;
+      }
+      return true;
+    };
 
     LivePhysRegs LiveOut(*TRI);
     LiveOut.addLiveOuts(MBB);
@@ -295,7 +390,7 @@ static bool runIA64PrepareIfCvt(MachineFunction &MF) {
         ChosenCSR = Cand;
         break;
       }
-      if (ChosenCSR) {
+      if (ChosenCSR && commitUpgradeParChain(ChosenCSR)) {
         OtherOp->setReg(ChosenCSR);
         OtherOp->setIsDead(false);
         OtherOp->setIsRenamable(false);
@@ -310,7 +405,8 @@ static bool runIA64PrepareIfCvt(MachineFunction &MF) {
     if (OtherReg != IA64::P0 && OtherReg != PredReg && OtherOp->isDead() &&
         !MRI.isReserved(OtherReg) && !LiveOut.contains(OtherReg) &&
         isPredCleanAfterDef(MBB, MachineBasicBlock::const_iterator(*DefIt),
-                            OtherReg, TII, TRI)) {
+                            OtherReg, TII, TRI) &&
+        commitUpgradeParChain(OtherReg)) {
       OtherOp->setIsDead(false);
       ++NumDualPredsPreserved;
       Changed = true;
@@ -341,7 +437,7 @@ static bool runIA64PrepareIfCvt(MachineFunction &MF) {
     }
 
     MCRegister Chosen = BestCand ? BestCand : FallbackCand;
-    if (!Chosen)
+    if (!Chosen || !commitUpgradeParChain(Chosen))
       continue;
 
     OtherOp->setReg(Chosen);

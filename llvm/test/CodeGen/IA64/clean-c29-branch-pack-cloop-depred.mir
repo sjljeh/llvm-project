@@ -512,7 +512,7 @@ body:             |
 
     $r15 = LD8_S $r14, $p0
     $r16 = LD8_S $r15, $p0
-    early-clobber $r16 = PSEUDO_CHK_S_GR killed $r16(tied-def 0), $r15, 1328, $p0
+    early-clobber $r16 = PSEUDO_CHK_S_GR killed $r16(tied-def 0), $r15, 1333, $p0
     dead $p0, $p7 = CMP_EQ_UNC_IMM 0, killed $r15, $p0
     BR_COND_DPTK_FEW %bb.2, killed $p7
     BR_UNCOND_SPTK_FEW %bb.4

@@ -9802,10 +9802,13 @@ static bool promoteParallelCompareInits(MachineBasicBlock &MBB,
     MachineInstr &ParMI = *It;
     if (isTransparentMeta(ParMI) || isRegionBreak(ParMI))
       continue;
-    if (IA64::getParallelCmpKind(ParMI.getDesc().TSFlags) !=
-            IA64::ParCmpOrAndCm ||
-        extractInstQP(ParMI) != IA64::P0 || ParMI.getNumOperands() < 2 ||
-        !ParMI.getOperand(0).isReg() || !ParMI.getOperand(1).isReg() ||
+    IA64::ParallelCmpKind ChainKind =
+        IA64::getParallelCmpKind(ParMI.getDesc().TSFlags);
+    if (ChainKind != IA64::ParCmpOrAndCm && ChainKind != IA64::ParCmpOr &&
+        ChainKind != IA64::ParCmpAnd)
+      continue;
+    if (ParMI.getNumOperands() < 2 || !ParMI.getOperand(0).isReg() ||
+        !ParMI.getOperand(1).isReg() ||
         !ParMI.getOperand(0).getReg().isPhysical() ||
         !ParMI.getOperand(1).getReg().isPhysical())
       continue;
@@ -9813,6 +9816,15 @@ static bool promoteParallelCompareInits(MachineBasicBlock &MBB,
     MCRegister PT = ParMI.getOperand(0).getReg().asMCReg();
     MCRegister PF = ParMI.getOperand(1).getReg().asMCReg();
     if (PT == PF || (PT == IA64::P0 && PF == IA64::P0))
+      continue;
+    // Single-target `.or` / `.and` chains write `(PT, p0)`.
+    if ((ChainKind == IA64::ParCmpOr || ChainKind == IA64::ParCmpAnd) &&
+        (PT == IA64::P0 || PF != IA64::P0))
+      continue;
+    MCRegister ParQP = extractInstQP(ParMI);
+    if (ChainKind == IA64::ParCmpOrAndCm && ParQP != IA64::P0)
+      continue;
+    if (ParQP != IA64::P0 && (ParQP == PT || ParQP == PF))
       continue;
 
     // Scan backward within the same scheduling region to locate the anchor
@@ -9834,13 +9846,14 @@ static bool promoteParallelCompareInits(MachineBasicBlock &MBB,
       if (!ModPT && !ModPF && !ReadPT && !ReadPF)
         continue;
 
-      // Another matching `.or.andcm` in the same chain: keep walking back to
-      // the anchor.
-      if (IA64::getParallelCmpKind(Back->getDesc().TSFlags) ==
-              IA64::ParCmpOrAndCm &&
-          extractInstQP(*Back) == IA64::P0 && Back->getNumOperands() >= 2 &&
-          Back->getOperand(0).isReg() && Back->getOperand(1).isReg() &&
-          Back->getOperand(0).getReg() == PT &&
+      // Another matching parallel compare in the same chain: keep walking back
+      // to the anchor.
+      MCRegister BackQP = extractInstQP(*Back);
+      if (IA64::getParallelCmpKind(Back->getDesc().TSFlags) == ChainKind &&
+          (ChainKind != IA64::ParCmpOrAndCm || BackQP == IA64::P0) &&
+          (BackQP == IA64::P0 || (BackQP != PT && BackQP != PF)) &&
+          Back->getNumOperands() >= 2 && Back->getOperand(0).isReg() &&
+          Back->getOperand(1).isReg() && Back->getOperand(0).getReg() == PT &&
           Back->getOperand(1).getReg() == PF)
         continue;
 
@@ -9868,7 +9881,18 @@ static bool promoteParallelCompareInits(MachineBasicBlock &MBB,
     bool InvertCond = false;
     MCRegister DroppedSibling;
 
-    if (PT != IA64::P0 && PF != IA64::P0) {
+    if (ChainKind == IA64::ParCmpOr || ChainKind == IA64::ParCmpAnd) {
+      if (A0 == PT) {
+        FoldPred = PT;
+        DroppedSibling = (A1 != IA64::P0) ? A1 : MCRegister();
+      } else if (A1 == PT) {
+        FoldPred = PT;
+        DroppedSibling = (A0 != IA64::P0) ? A0 : MCRegister();
+      } else {
+        continue;
+      }
+      InvertCond = false;
+    } else if (PT != IA64::P0 && PF != IA64::P0) {
       if ((A0 == PT && A1 == PF) || (A0 == PF && A1 == PT)) {
         FoldPred = PT;
         InvertCond = false;
@@ -9904,7 +9928,7 @@ static bool promoteParallelCompareInits(MachineBasicBlock &MBB,
         !isPredDeadAfter(std::next(AnchorMI->getIterator()), DroppedSibling))
       continue;
 
-    if (!TII.canFoldToParallelOrAndCm(*AnchorMI, FoldPred))
+    if (!TII.canFoldToParallelCmp(*AnchorMI, FoldPred, InvertCond))
       continue;
 
     // Collect explicit non-constant GR sources of AnchorMI.
@@ -9919,10 +9943,10 @@ static bool promoteParallelCompareInits(MachineBasicBlock &MBB,
     if (AnchorSrcGRs.empty())
       continue;
 
-    // On IA-64, normal `cmp.unc` clears both predicates on NaT while
-    // `.or.andcm` leaves both unchanged (preserving `pF = 1` from pre-init).
-    // When MF contains control-speculative GR loads, require every source of
-    // AnchorMI to be locally proven non-NaT.
+    // On IA-64, normal `cmp.unc` clears both predicates on NaT while parallel
+    // compares leave targets unchanged (preserving pre-init values). When MF
+    // contains control-speculative GR loads, require every source of AnchorMI
+    // to be locally proven non-NaT.
     if (HasAnyControlSpecGR) {
       bool AllNonNaT = true;
       for (MCRegister SrcR : AnchorSrcGRs) {
@@ -9938,7 +9962,7 @@ static bool promoteParallelCompareInits(MachineBasicBlock &MBB,
     }
 
     // Walk backward from AnchorMI to find the earliest clean insertion point
-    // for `cmp.eq.unc PF, PT = r0, r0` and confirm AnchorMI has a real >=1
+    // for zero-dependency `cmp.eq.unc` init and confirm AnchorMI has a real >=1
     // cycle local producer in that span so the init hides in an earlier cycle.
     auto InsertPt = AnchorMI->getIterator();
     bool HasLocalProducer = false;
@@ -9969,17 +9993,26 @@ static bool promoteParallelCompareInits(MachineBasicBlock &MBB,
     if (!HasLocalProducer)
       continue;
 
-    // Rewrite AnchorMI into `.or.andcm` and insert the zero-dependency init
-    // `cmp.eq.unc PF, PT = r0, r0` (sets PF=1, PT=0).
+    // Rewrite AnchorMI into the matching parallel compare kind and insert the
+    // zero-dependency `cmp.eq.unc` pre-initializer:
+    //   - ParCmpOrAndCm: `cmp.eq.unc PF, PT = r0, r0` (PF=1, PT=0)
+    //   - ParCmpOr:      `cmp.eq.unc p0, PT = r0, r0` (PT=0)
+    //   - ParCmpAnd:     `cmp.eq.unc PT, p0 = r0, r0` (PT=1)
     MCRegister TargetTrue = (PT != IA64::P0) ? PT : MCRegister();
     MCRegister TargetFalse = (PF != IA64::P0) ? PF : MCRegister();
-    if (!TII.foldToParallelOrAndCm(*AnchorMI, FoldPred, TargetTrue, TargetFalse,
-                                   MCRegister(), InvertCond))
+    if (!TII.foldToParallelCmp(*AnchorMI, FoldPred, ChainKind, TargetTrue,
+                               TargetFalse, MCRegister(), InvertCond))
       continue;
 
+    MCRegister InitOneDest =
+        (ChainKind == IA64::ParCmpAnd) ? PT : PF;
+    MCRegister InitZeroDest =
+        (ChainKind == IA64::ParCmpAnd) ? IA64::P0 : PT;
     BuildMI(MBB, InsertPt, AnchorMI->getDebugLoc(), TII.get(IA64::CMP_EQ_UNC))
-        .addReg(PF, RegState::Define | getDeadRegState(PF == IA64::P0))
-        .addReg(PT, RegState::Define | getDeadRegState(PT == IA64::P0))
+        .addReg(InitOneDest,
+                RegState::Define | getDeadRegState(InitOneDest == IA64::P0))
+        .addReg(InitZeroDest,
+                RegState::Define | getDeadRegState(InitZeroDest == IA64::P0))
         .addReg(IA64::R0)
         .addReg(IA64::R0)
         .addReg(IA64::P0);

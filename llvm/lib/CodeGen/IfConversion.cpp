@@ -3966,8 +3966,17 @@ static MCRegister findLiveComplementPred(MachineBasicBlock &MBB,
         Comp = Info.FalsePred.asMCReg();
       else if (Info.FalsePred == PredReg)
         Comp = Info.TruePred.asMCReg();
-      if (Comp.isValid() && !TRI.isConstantPhysReg(Comp) && Comp != PredReg &&
-          (!ChainComp || ChainComp == Comp)) {
+      bool CompDeadOnPar = false;
+      if (Comp.isValid()) {
+        for (const MachineOperand &MO : It->defs()) {
+          if (MO.isReg() && MO.getReg() == Comp && MO.isDead()) {
+            CompDeadOnPar = true;
+            break;
+          }
+        }
+      }
+      if (!CompDeadOnPar && Comp.isValid() && !TRI.isConstantPhysReg(Comp) &&
+          Comp != PredReg && (!ChainComp || ChainComp == Comp)) {
         ChainComp = Comp;
         ChainParCmps.insert(&*It);
         continue;
@@ -4369,7 +4378,7 @@ bool IfConverterImpl::foldParallelOrAndCmDiamonds(MachineFunction &MF) {
         EffectiveInvert = IsAndMode;
       }
 
-      if (!TII->canFoldToParallelOrAndCm(*FoldCmp, FoldP))
+      if (!TII->canFoldToParallelOrAndCm(*FoldCmp, FoldP, EffectiveInvert))
         break;
 
       MCRegister FoldPOther = getLiveSiblingPred(*FoldCmp, FoldP);
@@ -4591,6 +4600,29 @@ bool IfConverterImpl::foldParallelOrAndCmDiamonds(MachineFunction &MF) {
         NewCond.push_back(MachineOperand::CreateReg(BrComp, /*isDef=*/false));
       TII->insertBranch(*B0, BrTarget, NewFBB, NewCond, DebugLoc());
       recomputeLivenessFlags(*B0);
+      // Preserve live complement predicate liveness along the `.or.andcm`
+      // chain so downstream IfConverter diamond formation and branch reversal
+      // never observe stale `dead`/`killed` flags on BrComp.
+      if (BrComp.isValid()) {
+        for (auto It = B0->getFirstTerminator(); It != B0->begin();) {
+          --It;
+          if (It->isDebugInstr() || It->isMetaInstruction())
+            continue;
+          bool TouchedComp = false;
+          for (MachineOperand &MO : It->operands()) {
+            if (!MO.isReg() || MO.getReg() != BrComp)
+              continue;
+            if (MO.isDef()) {
+              MO.setIsDead(false);
+              TouchedComp = true;
+            } else if (MO.isUse() && MO.isKill()) {
+              MO.setIsKill(false);
+            }
+          }
+          if (TouchedComp && !TII->isParallelPredicateDef(*It))
+            break;
+        }
+      }
 
       ++NumParOrAndCmFolds;
       Changed = true;
@@ -4624,8 +4656,12 @@ bool IfConverterImpl::collapseMultiWayCascades(MachineFunction &MF) {
   // Helper: fold adjacent same-target conditional branches inside a block into
   // parallel `.or.andcm` compares when the block has >= MinTerms terminators,
   // freeing a B-slot for cascade collapsing or denser `.mmb`/`.mib` bundles.
-  auto tryFoldAdjacentInBlock = [&](MachineBasicBlock *BB,
-                                    unsigned MinTerms) -> bool {
+  // When RequireZeroLatencyGain is true, 2-terminator blocks are only folded
+  // when the folded compare is already predicated `.unc` or the anchor is
+  // already a parallel compare (eliminating a branch with zero added latency).
+  auto tryFoldAdjacentInBlock = [&](MachineBasicBlock *BB, unsigned MinTerms,
+                                    bool RequireZeroLatencyGain = false)
+      -> bool {
     auto FirstTerm = BB->getFirstTerminator();
     SmallVector<MachineInstr *, 4> Terms;
     for (auto It = FirstTerm; It != BB->end(); ++It)
@@ -4677,7 +4713,25 @@ bool IfConverterImpl::collapseMultiWayCascades(MachineFunction &MF) {
       MCRegister FoldP = BFollowsA ? PB : PA;
       MachineInstr *AnchorCmp = BFollowsA ? CmpA : CmpB;
       MachineInstr *FoldCmp = BFollowsA ? CmpB : CmpA;
-      if (!TII->canFoldToParallelOrAndCm(*FoldCmp, FoldP))
+      bool SinkFoldAfterAnchor = false;
+
+      if (!TII->canFoldToParallelOrAndCm(*FoldCmp, FoldP)) {
+        // When the later compare is non-parallel (e.g., `cmp.lt rA, rB`) but
+        // the earlier compare is parallel-foldable (e.g., `cmp.lt 0, r` or
+        // `cmp.eq`), try swapping roles by sinking the earlier compare right
+        // after the later compare.
+        if (TII->isPredicated(*AnchorCmp) ||
+            TII->isParallelPredicateDef(*AnchorCmp) ||
+            !TII->canFoldToParallelOrAndCm(*AnchorCmp, KeepP))
+          continue;
+        std::swap(KeepP, FoldP);
+        std::swap(AnchorCmp, FoldCmp);
+        SinkFoldAfterAnchor = true;
+      }
+
+      if (RequireZeroLatencyGain && Terms.size() < 3 &&
+          !TII->isPredicated(*FoldCmp) &&
+          !TII->isParallelPredicateDef(*AnchorCmp))
         continue;
 
       auto FoldInfo = TII->analyzeComparePredicate(*FoldCmp);
@@ -4708,16 +4762,71 @@ bool IfConverterImpl::collapseMultiWayCascades(MachineFunction &MF) {
       }
 
       bool Clean = !FoldCmp->readsRegister(KeepP, TRI);
-      for (auto It = std::next(AnchorCmp->getIterator());
-           Clean && It != FirstTerm; ++It) {
-        if (It->isDebugInstr() || It->isMetaInstruction() || &*It == FoldCmp)
-          continue;
-        if (It->isCall() || It->isInlineAsm() || TII->isPredicateBarrier(*It) ||
-            It->readsRegister(KeepP, TRI) || It->modifiesRegister(KeepP, TRI) ||
-            It->readsRegister(FoldP, TRI) || It->modifiesRegister(FoldP, TRI) ||
-            (FoldOther.isValid() && (It->readsRegister(FoldOther, TRI) ||
-                                     It->modifiesRegister(FoldOther, TRI))))
+      if (SinkFoldAfterAnchor) {
+        // Verify FoldCmp can sink past (FoldCmp, AnchorCmp] without WAR/RAW
+        // hazards, and KeepP/FoldP/FoldOther are untouched in (AnchorCmp,
+        // FirstTerm).
+        SmallVector<MCRegister, 4> FoldSrcRegs;
+        for (const MachineOperand &MO : FoldCmp->uses()) {
+          if (!MO.isReg() || MO.isImplicit() || !MO.getReg().isPhysical())
+            continue;
+          MCRegister R = MO.getReg().asMCReg();
+          if (!TRI->isConstantPhysReg(R))
+            FoldSrcRegs.push_back(R);
+        }
+        bool PassedAnchor = false;
+        for (auto It = std::next(FoldCmp->getIterator());
+             Clean && It != FirstTerm; ++It) {
+          if (It->isDebugInstr() || It->isMetaInstruction())
+            continue;
+          if (It->isCall() || It->isInlineAsm() || TII->isPredicateBarrier(*It)) {
+            Clean = false;
+            break;
+          }
+          if (!PassedAnchor) {
+            for (MCRegister SrcR : FoldSrcRegs) {
+              if (It->modifiesRegister(SrcR, TRI)) {
+                Clean = false;
+                break;
+              }
+            }
+            if (!Clean)
+              break;
+            if (It->readsRegister(FoldP, TRI) ||
+                It->modifiesRegister(FoldP, TRI) ||
+                (FoldOther.isValid() && (It->readsRegister(FoldOther, TRI) ||
+                                         It->modifiesRegister(FoldOther, TRI)))) {
+              Clean = false;
+              break;
+            }
+            if (&*It == AnchorCmp)
+              PassedAnchor = true;
+          } else {
+            if (It->readsRegister(KeepP, TRI) ||
+                It->modifiesRegister(KeepP, TRI) ||
+                It->readsRegister(FoldP, TRI) ||
+                It->modifiesRegister(FoldP, TRI) ||
+                (FoldOther.isValid() && (It->readsRegister(FoldOther, TRI) ||
+                                         It->modifiesRegister(FoldOther, TRI))))
+              Clean = false;
+          }
+        }
+        if (!PassedAnchor)
           Clean = false;
+      } else {
+        for (auto It = std::next(AnchorCmp->getIterator());
+             Clean && It != FirstTerm; ++It) {
+          if (It->isDebugInstr() || It->isMetaInstruction() || &*It == FoldCmp)
+            continue;
+          if (It->isCall() || It->isInlineAsm() ||
+              TII->isPredicateBarrier(*It) || It->readsRegister(KeepP, TRI) ||
+              It->modifiesRegister(KeepP, TRI) ||
+              It->readsRegister(FoldP, TRI) ||
+              It->modifiesRegister(FoldP, TRI) ||
+              (FoldOther.isValid() && (It->readsRegister(FoldOther, TRI) ||
+                                       It->modifiesRegister(FoldOther, TRI))))
+            Clean = false;
+        }
       }
       if (!Clean)
         continue;
@@ -4725,6 +4834,10 @@ bool IfConverterImpl::collapseMultiWayCascades(MachineFunction &MF) {
       if (!TII->foldToParallelOrAndCm(*FoldCmp, FoldP, KeepP, MCRegister(),
                                       MCRegister()))
         continue;
+
+      if (SinkFoldAfterAnchor)
+        BB->splice(std::next(AnchorCmp->getIterator()), BB,
+                   FoldCmp->getIterator());
 
       for (MachineOperand &MO : Terms[I]->uses()) {
         if (MO.isReg() && MO.getReg() == PA) {
@@ -5417,6 +5530,12 @@ bool IfConverterImpl::collapseMultiWayCascades(MachineFunction &MF) {
     if (!Erased.contains(B0) && !B0->empty() && !B0->isEHPad() &&
         !B0->hasEHPadSuccessor() && !B0->mayHaveInlineAsmBr()) {
       while (tryFoldAdjacentInBlock(B0, /*MinTerms=*/3)) {
+      }
+    }
+    if (!Erased.contains(B0) && !B0->empty() && !B0->isEHPad() &&
+        !B0->hasEHPadSuccessor() && !B0->mayHaveInlineAsmBr()) {
+      while (tryFoldAdjacentInBlock(B0, /*MinTerms=*/2,
+                                    /*RequireZeroLatencyGain=*/true)) {
       }
     }
   }

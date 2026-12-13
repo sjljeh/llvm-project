@@ -86,8 +86,12 @@ private:
   SDValue getR0() { return CurDAG->getRegister(IA64::R0, MVT::i64); }
   SDValue getF0() { return CurDAG->getRegister(IA64::F0, MVT::f64); }
 
+  SDValue emitCMPNode(SDNode *N, SDValue QP);
+  SDValue emitFCMPNode(SDNode *N, SDValue QP);
   void selectCMP(SDNode *N);
   void selectFCMP(SDNode *N);
+  void selectPredAndOr(SDNode *N);
+  void selectPredXor(SDNode *N);
   void selectCALL(SDNode *N, unsigned Opcode);
   bool isEligibleMulAddend(SDValue Addend, SDValue MulLHS, SDValue MulRHS,
                            bool StayingInFR) const;
@@ -136,44 +140,203 @@ char IA64DAGToDAGISelLegacy::ID = 0;
 
 INITIALIZE_PASS(IA64DAGToDAGISelLegacy, DEBUG_TYPE, PASS_NAME, false, false)
 
-void IA64DAGToDAGISel::selectCMP(SDNode *N) {
+/// Match single-bit tests on integer comparisons:
+///   1. `(and X, 1<<k) ==/!= 0` (including `(and (srl/sra X, sh), 1) ==/!= 0`).
+///   2. `(and X, 1<<k) ==/!= (1<<k)`.
+///   3. Sign-bit of `(sext_inreg X, i8/i16)` compared against 0 or -1.
+static bool matchSingleBitCmp(SDValue LHS, SDValue RHS, ISD::CondCode CC,
+                              SDValue &OutReg, unsigned &OutBit,
+                              bool &OutTestSet) {
+  auto matchAndMaskZero = [&](SDValue Val, bool TestSet) -> bool {
+    if (Val.getOpcode() != ISD::AND)
+      return false;
+    SDValue A = Val.getOperand(0);
+    SDValue B = Val.getOperand(1);
+    if (isa<ConstantSDNode>(A))
+      std::swap(A, B);
+    auto *CN = dyn_cast<ConstantSDNode>(B);
+    if (!CN)
+      return false;
+    uint64_t Mask = CN->getZExtValue();
+    if (!isPowerOf2_64(Mask))
+      return false;
+    unsigned Bit = llvm::countr_zero(Mask);
+    if (Bit == 0 &&
+        (A.getOpcode() == ISD::SRL || A.getOpcode() == ISD::SRA)) {
+      if (auto *Sh = dyn_cast<ConstantSDNode>(A.getOperand(1))) {
+        if (Sh->getZExtValue() < 64) {
+          Bit = static_cast<unsigned>(Sh->getZExtValue());
+          A = A.getOperand(0);
+        }
+      }
+    }
+    OutReg = A;
+    OutBit = Bit;
+    OutTestSet = TestSet;
+    return true;
+  };
+
+  if (CC == ISD::SETEQ || CC == ISD::SETNE) {
+    SDValue Val =
+        isNullConstant(LHS) ? RHS : (isNullConstant(RHS) ? LHS : SDValue());
+    if (Val && matchAndMaskZero(Val, CC == ISD::SETNE))
+      return true;
+    // Also match `(and X, 1<<k) ==/!= (1<<k)`.
+    SDValue AndNode;
+    const ConstantSDNode *CmpCN = nullptr;
+    if (LHS.getOpcode() == ISD::AND && isa<ConstantSDNode>(RHS)) {
+      AndNode = LHS;
+      CmpCN = cast<ConstantSDNode>(RHS);
+    } else if (RHS.getOpcode() == ISD::AND && isa<ConstantSDNode>(LHS)) {
+      AndNode = RHS;
+      CmpCN = cast<ConstantSDNode>(LHS);
+    }
+    if (AndNode && CmpCN) {
+      uint64_t CmpVal = CmpCN->getZExtValue();
+      if (isPowerOf2_64(CmpVal)) {
+        SDValue A = AndNode.getOperand(0);
+        SDValue B = AndNode.getOperand(1);
+        if (isa<ConstantSDNode>(A))
+          std::swap(A, B);
+        if (auto *MaskCN = dyn_cast<ConstantSDNode>(B)) {
+          if (MaskCN->getZExtValue() == CmpVal) {
+            unsigned Bit = llvm::countr_zero(CmpVal);
+            if (Bit == 0 &&
+                (A.getOpcode() == ISD::SRL || A.getOpcode() == ISD::SRA)) {
+              if (auto *Sh = dyn_cast<ConstantSDNode>(A.getOperand(1))) {
+                if (Sh->getZExtValue() < 64) {
+                  Bit = static_cast<unsigned>(Sh->getZExtValue());
+                  A = A.getOperand(0);
+                }
+              }
+            }
+            OutReg = A;
+            OutBit = Bit;
+            OutTestSet = (CC == ISD::SETEQ);
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  // Sign-bit test on `(sext_inreg X, i8/i16)` compared against 0 or -1.
+  // Note: `i32` sign-bit is already lowered to UnitA `cmp4.lt X, r0` below.
+  if (CC != ISD::SETLT && CC != ISD::SETGE && CC != ISD::SETGT &&
+      CC != ISD::SETLE)
+    return false;
+  auto extractNarrowSext = [](SDValue V, SDValue &Inner,
+                              unsigned &SignBit) -> bool {
+    if (V.getOpcode() != ISD::SIGN_EXTEND_INREG)
+      return false;
+    EVT VT = cast<VTSDNode>(V.getOperand(1))->getVT();
+    if (VT == MVT::i8) {
+      Inner = V.getOperand(0);
+      SignBit = 7;
+      return true;
+    }
+    if (VT == MVT::i16) {
+      Inner = V.getOperand(0);
+      SignBit = 15;
+      return true;
+    }
+    return false;
+  };
+
+  SDValue SextInner;
+  unsigned SignBit = 0;
+  const ConstantSDNode *CN = nullptr;
+  ISD::CondCode NormCC = CC;
+  if (extractNarrowSext(LHS, SextInner, SignBit) && isa<ConstantSDNode>(RHS)) {
+    CN = cast<ConstantSDNode>(RHS);
+  } else if (extractNarrowSext(RHS, SextInner, SignBit) &&
+             isa<ConstantSDNode>(LHS)) {
+    CN = cast<ConstantSDNode>(LHS);
+    NormCC = ISD::getSetCCSwappedOperands(CC);
+  }
+  if (!CN)
+    return false;
+  int64_t CVal = CN->getSExtValue();
+  if (CVal == 0 && (NormCC == ISD::SETLT || NormCC == ISD::SETGE)) {
+    OutReg = SextInner;
+    OutBit = SignBit;
+    OutTestSet = (NormCC == ISD::SETLT);
+    return true;
+  }
+  if (CVal == -1 && (NormCC == ISD::SETLE || NormCC == ISD::SETGT)) {
+    OutReg = SextInner;
+    OutBit = SignBit;
+    OutTestSet = (NormCC == ISD::SETLE);
+    return true;
+  }
+  return false;
+}
+
+/// Match `(trunc (and (srl/sra X, k), odd_mask) to i1)` -> single-bit test on
+/// bit `k` of `X`.
+static void matchTruncBitTest(SDValue Val, SDValue &OutReg, unsigned &OutBit) {
+  SDValue Cur = Val;
+  if (Cur.getOpcode() == ISD::AND) {
+    SDValue A = Cur.getOperand(0);
+    SDValue B = Cur.getOperand(1);
+    if (isa<ConstantSDNode>(A))
+      std::swap(A, B);
+    if (auto *CN = dyn_cast<ConstantSDNode>(B)) {
+      if ((CN->getZExtValue() & 1ULL) != 0)
+        Cur = A;
+    }
+  }
+  unsigned Bit = 0;
+  if (Cur.getOpcode() == ISD::SRL || Cur.getOpcode() == ISD::SRA) {
+    if (auto *Sh = dyn_cast<ConstantSDNode>(Cur.getOperand(1))) {
+      if (Sh->getZExtValue() < 64) {
+        Bit = static_cast<unsigned>(Sh->getZExtValue());
+        Cur = Cur.getOperand(0);
+      }
+    }
+  }
+  if (Cur.getOpcode() == ISD::AND) {
+    SDValue A = Cur.getOperand(0);
+    SDValue B = Cur.getOperand(1);
+    if (isa<ConstantSDNode>(A))
+      std::swap(A, B);
+    if (auto *CN = dyn_cast<ConstantSDNode>(B)) {
+      if (((CN->getZExtValue() >> Bit) & 1ULL) != 0)
+        Cur = A;
+    }
+  }
+  OutReg = Cur;
+  OutBit = Bit;
+}
+
+SDValue IA64DAGToDAGISel::emitCMPNode(SDNode *N, SDValue QP) {
   SDLoc DL(N);
   SDValue LHS = N->getOperand(0);
   SDValue RHS = N->getOperand(1);
   auto CC = static_cast<ISD::CondCode>(
       cast<ConstantSDNode>(N->getOperand(2))->getZExtValue());
 
-  // Single-bit test: (and X, 1<<k) ==/!= 0 -> tbit.z.unc p1, p2 = X, k.
-  if (CC == ISD::SETEQ || CC == ISD::SETNE) {
-    SDValue Val =
-        isNullConstant(LHS) ? RHS : (isNullConstant(RHS) ? LHS : SDValue());
-    if (Val && Val.getOpcode() == ISD::AND) {
-      SDValue A = Val.getOperand(0);
-      SDValue B = Val.getOperand(1);
-      if (isa<ConstantSDNode>(A))
-        std::swap(A, B);
-      if (auto *CN = dyn_cast<ConstantSDNode>(B)) {
-        uint64_t Mask = CN->getZExtValue();
-        if (isPowerOf2_64(Mask)) {
-          unsigned Bit = llvm::countr_zero(Mask);
-          if (Bit == 0 && A.getOpcode() == ISD::SRL) {
-            if (auto *Sh = dyn_cast<ConstantSDNode>(A.getOperand(1))) {
-              if (Sh->getZExtValue() < 64) {
-                Bit = static_cast<unsigned>(Sh->getZExtValue());
-                A = A.getOperand(0);
-              }
-            }
-          }
-          SDNode *TBit = CurDAG->getMachineNode(IA64::TBIT_Z_UNC, DL, MVT::i1,
-                                                MVT::i1, A, getI64Imm(Bit, DL),
-                                                getP0());
-          ReplaceUses(SDValue(N, 0),
-                      SDValue(TBit, CC == ISD::SETEQ ? 0 : 1));
-          CurDAG->RemoveDeadNode(N);
-          return;
-        }
-      }
+  SDValue BitReg;
+  unsigned BitPos = 0;
+  bool TestSet = false;
+  if (matchSingleBitCmp(LHS, RHS, CC, BitReg, BitPos, TestSet)) {
+    // Bit 63 and bit 31 map to UnitA `cmp.lt.unc`/`cmp4.lt.unc` against r0
+    // (4 issue slots/cycle vs UnitI `tbit`'s 2 slots/cycle).
+    if (BitPos == 63) {
+      SDNode *Cmp = CurDAG->getMachineNode(IA64::CMP_LT_UNC, DL, MVT::i1,
+                                           MVT::i1, BitReg, getR0(), QP);
+      return SDValue(Cmp, TestSet ? 0 : 1);
     }
+    if (BitPos == 31) {
+      SDNode *Cmp = CurDAG->getMachineNode(IA64::CMP4_LT_UNC, DL, MVT::i1,
+                                           MVT::i1, BitReg, getR0(), QP);
+      return SDValue(Cmp, TestSet ? 0 : 1);
+    }
+    SDNode *TBit = CurDAG->getMachineNode(IA64::TBIT_Z_UNC, DL, MVT::i1,
+                                          MVT::i1, BitReg,
+                                          getI64Imm(BitPos, DL), QP);
+    return SDValue(TBit, TestSet ? 1 : 0);
   }
 
   // Narrow 32-bit compares to native cmp4.*.unc whenever both operands are
@@ -382,25 +545,29 @@ void IA64DAGToDAGISel::selectCMP(SDNode *N) {
   if (auto *CN = dyn_cast<ConstantSDNode>(LHS)) {
     if (getCmpImm8(CN, Imm))
       Cmp = CurDAG->getMachineNode(ImmOpc, DL, MVT::i1, MVT::i1,
-                                   getI64Imm(Imm, DL), RHS, getP0());
+                                   getI64Imm(Imm, DL), RHS, QP);
   }
   if (!Cmp && !Commutative) {
     if (auto *CN = dyn_cast<ConstantSDNode>(RHS)) {
       if (getCmpRhsImm8(CN, Imm)) {
         Cmp = CurDAG->getMachineNode(ImmOpc, DL, MVT::i1, MVT::i1,
-                                     getI64Imm(Imm, DL), LHS, getP0());
+                                     getI64Imm(Imm, DL), LHS, QP);
         ResIdx ^= 1;
       }
     }
   }
   if (!Cmp)
-    Cmp = CurDAG->getMachineNode(RegOpc, DL, MVT::i1, MVT::i1, LHS, RHS,
-                                 getP0());
-  ReplaceUses(SDValue(N, 0), SDValue(Cmp, ResIdx));
+    Cmp = CurDAG->getMachineNode(RegOpc, DL, MVT::i1, MVT::i1, LHS, RHS, QP);
+  return SDValue(Cmp, ResIdx);
+}
+
+void IA64DAGToDAGISel::selectCMP(SDNode *N) {
+  SDValue Res = emitCMPNode(N, getP0());
+  ReplaceUses(SDValue(N, 0), Res);
   CurDAG->RemoveDeadNode(N);
 }
 
-void IA64DAGToDAGISel::selectFCMP(SDNode *N) {
+SDValue IA64DAGToDAGISel::emitFCMPNode(SDNode *N, SDValue QP) {
   SDLoc DL(N);
   SDValue LHS = N->getOperand(0);
   SDValue RHS = N->getOperand(1);
@@ -472,9 +639,551 @@ void IA64DAGToDAGISel::selectFCMP(SDNode *N) {
     llvm_unreachable("Unexpected FP condition code in IA64ISD::FCMP");
   }
 
-  SDNode *Cmp =
-      CurDAG->getMachineNode(Opc, DL, MVT::i1, MVT::i1, LHS, RHS, getP0());
-  ReplaceUses(SDValue(N, 0), SDValue(Cmp, ResIdx));
+  SDNode *Cmp = CurDAG->getMachineNode(Opc, DL, MVT::i1, MVT::i1, LHS, RHS, QP);
+  return SDValue(Cmp, ResIdx);
+}
+
+void IA64DAGToDAGISel::selectFCMP(SDNode *N) {
+  SDValue Res = emitFCMPNode(N, getP0());
+  ReplaceUses(SDValue(N, 0), Res);
+  CurDAG->RemoveDeadNode(N);
+}
+
+void IA64DAGToDAGISel::selectPredXor(SDNode *N) {
+  SDLoc DL(N);
+  SDValue LHS = N->getOperand(0);
+  SDValue RHS = N->getOperand(1);
+  if (isNullConstant(RHS)) {
+    ReplaceUses(SDValue(N, 0), LHS);
+    CurDAG->RemoveDeadNode(N);
+    return;
+  }
+  if (isNullConstant(LHS)) {
+    ReplaceUses(SDValue(N, 0), RHS);
+    CurDAG->RemoveDeadNode(N);
+    return;
+  }
+  if (isOneConstant(LHS))
+    std::swap(LHS, RHS);
+  if (isOneConstant(RHS)) {
+    if (LHS.getOpcode() == IA64ISD::CMP && LHS.hasOneUse()) {
+      SDValue Res = emitCMPNode(LHS.getNode(), getP0());
+      ReplaceUses(SDValue(N, 0), SDValue(Res.getNode(), 1 - Res.getResNo()));
+      CurDAG->RemoveDeadNode(N);
+      return;
+    }
+    if (LHS.getOpcode() == IA64ISD::FCMP && LHS.hasOneUse()) {
+      SDValue Res = emitFCMPNode(LHS.getNode(), getP0());
+      ReplaceUses(SDValue(N, 0), SDValue(Res.getNode(), 1 - Res.getResNo()));
+      CurDAG->RemoveDeadNode(N);
+      return;
+    }
+    // Compute `!LHS` directly in predicate registers:
+    //   cmp.eq.unc pNot, p0 = r0, r0      (pNot = 1, zero dependency)
+    //   (LHS) cmp.ne.and pNot, p0 = r0, r0 (clears pNot if LHS == 1)
+    SDNode *One = CurDAG->getMachineNode(IA64::CMP_EQ_UNC, DL, MVT::i1, MVT::i1,
+                                         getR0(), getR0(), getP0());
+    CurDAG->SelectNodeTo(N, IA64::PSEUDO_PAR_PRED, MVT::i1, SDValue(One, 0),
+                         LHS, getI64Imm(IA64::CMP_NE_AND, DL));
+    return;
+  }
+  // General `A ^ B` on two arbitrary MVT::i1 predicates: materialize 0/1 in
+  // GRs and compare `rA != rB`.
+  SDValue OneVal(CurDAG->getMachineNode(IA64::ADDS, DL, MVT::i64,
+                                        getI64Imm(1, DL), getR0(), getP0()),
+                 0);
+  SDValue ZeroVal =
+      CurDAG->getCopyFromReg(CurDAG->getEntryNode(), DL, IA64::R0, MVT::i64);
+  SDValue ExtL(CurDAG->getMachineNode(IA64::PSEUDO_SELECT_GR, DL, MVT::i64, LHS,
+                                      OneVal, ZeroVal),
+               0);
+  SDValue ExtR(CurDAG->getMachineNode(IA64::PSEUDO_SELECT_GR, DL, MVT::i64, RHS,
+                                      OneVal, ZeroVal),
+               0);
+  SDNode *Cmp = CurDAG->getMachineNode(IA64::CMP_EQ_UNC, DL, MVT::i1, MVT::i1,
+                                       ExtL, ExtR, getP0());
+  ReplaceUses(SDValue(N, 0), SDValue(Cmp, 1));
+  CurDAG->RemoveDeadNode(N);
+}
+
+void IA64DAGToDAGISel::selectPredAndOr(SDNode *N) {
+  SDLoc DL(N);
+  const unsigned RootOpc = N->getOpcode();
+  const bool IsOr = (RootOpc == ISD::OR);
+
+  // Flatten associative tree of same-opcode MVT::i1 nodes (preserving order,
+  // stopping at multi-use intermediate nodes to avoid duplicating subtrees).
+  SmallVector<SDValue, 16> Leaves;
+  SmallVector<SDValue, 16> Stack;
+  Stack.push_back(N->getOperand(1));
+  Stack.push_back(N->getOperand(0));
+  while (!Stack.empty()) {
+    SDValue Cur = Stack.pop_back_val();
+    if (Cur.getOpcode() == RootOpc && Cur.getValueType() == MVT::i1 &&
+        Cur.hasOneUse() && Leaves.size() + Stack.size() < 16) {
+      Stack.push_back(Cur.getOperand(1));
+      Stack.push_back(Cur.getOperand(0));
+      continue;
+    }
+    if (auto *CN = dyn_cast<ConstantSDNode>(Cur)) {
+      bool Val = CN->getZExtValue() != 0;
+      if (Val == IsOr) {
+        // Short-circuit constant: `... || 1 -> 1`, `... && 0 -> 0`.
+        SDNode *C = CurDAG->getMachineNode(IA64::CMP_EQ_UNC, DL, MVT::i1,
+                                           MVT::i1, getR0(), getR0(), getP0());
+        ReplaceUses(SDValue(N, 0), SDValue(C, Val ? 0 : 1));
+        CurDAG->RemoveDeadNode(N);
+        return;
+      }
+      // Identity constant: `x || 0 -> x`, `x && 1 -> x`.
+      continue;
+    }
+    if (!llvm::is_contained(Leaves, Cur))
+      Leaves.push_back(Cur);
+  }
+
+  if (Leaves.empty()) {
+    // All leaves were identity constants (`0` for OR, `1` for AND).
+    SDNode *C = CurDAG->getMachineNode(IA64::CMP_EQ_UNC, DL, MVT::i1, MVT::i1,
+                                       getR0(), getR0(), getP0());
+    ReplaceUses(SDValue(N, 0), SDValue(C, IsOr ? 1 : 0));
+    CurDAG->RemoveDeadNode(N);
+    return;
+  }
+  if (Leaves.size() == 1) {
+    ReplaceUses(SDValue(N, 0), Leaves[0]);
+    CurDAG->RemoveDeadNode(N);
+    return;
+  }
+
+  enum class LeafKind : uint8_t {
+    CmpRR,
+    CmpImm,
+    CmpZ,
+    TBit,
+    NonParCmp,
+    NonParFCmp,
+    OpaquePred,
+  };
+  struct ClassifiedLeaf {
+    SDValue Orig;
+    LeafKind Kind = LeafKind::OpaquePred;
+    unsigned ParOpc = 0;
+    SDValue OpA;
+    SDValue OpB;
+    int64_t Imm = 0;
+  };
+
+  auto unwrapU32 = [&](SDValue V, bool &Stripped) -> SDValue {
+    if (V.getOpcode() == ISD::AND) {
+      SDValue A = V.getOperand(0);
+      SDValue B = V.getOperand(1);
+      if (isa<ConstantSDNode>(A))
+        std::swap(A, B);
+      if (auto *M = dyn_cast<ConstantSDNode>(B)) {
+        if (M->getZExtValue() == 0xFFFFFFFFULL) {
+          Stripped = true;
+          return A;
+        }
+      }
+    }
+    if (CurDAG->MaskedValueIsZero(V, APInt(64, 0xFFFFFFFF00000000ULL)))
+      return V;
+    return SDValue();
+  };
+  auto unwrapS32 = [&](SDValue V, bool &Stripped) -> SDValue {
+    if (V.getOpcode() == ISD::SIGN_EXTEND_INREG &&
+        cast<VTSDNode>(V.getOperand(1))->getVT() == MVT::i32) {
+      Stripped = true;
+      return V.getOperand(0);
+    }
+    if (CurDAG->ComputeNumSignBits(V) >= 33)
+      return V;
+    return SDValue();
+  };
+
+  auto classifyBitLeaf = [&](SDValue Orig, SDValue BitReg, unsigned BitPos,
+                             bool TestSet) -> ClassifiedLeaf {
+    ClassifiedLeaf CL;
+    CL.Orig = Orig;
+    if (BitPos == 63) {
+      CL.Kind = LeafKind::CmpZ;
+      CL.OpA = BitReg;
+      CL.ParOpc = IsOr ? (TestSet ? IA64::CMP_GT_OR_Z : IA64::CMP_LE_OR_Z)
+                       : (TestSet ? IA64::CMP_GT_AND_Z : IA64::CMP_LE_AND_Z);
+      return CL;
+    }
+    if (BitPos == 31) {
+      CL.Kind = LeafKind::CmpZ;
+      CL.OpA = BitReg;
+      CL.ParOpc = IsOr ? (TestSet ? IA64::CMP4_GT_OR_Z : IA64::CMP4_LE_OR_Z)
+                       : (TestSet ? IA64::CMP4_GT_AND_Z : IA64::CMP4_LE_AND_Z);
+      return CL;
+    }
+    CL.Kind = LeafKind::TBit;
+    CL.OpA = BitReg;
+    CL.Imm = BitPos;
+    CL.ParOpc = IsOr ? (TestSet ? IA64::TBIT_NZ_OR : IA64::TBIT_Z_OR)
+                     : (TestSet ? IA64::TBIT_NZ_AND : IA64::TBIT_Z_AND);
+    return CL;
+  };
+
+  auto classifyLeaf = [&](SDValue L) -> ClassifiedLeaf {
+    ClassifiedLeaf CL;
+    CL.Orig = L;
+
+    if (L.getOpcode() == ISD::TRUNCATE &&
+        L.getOperand(0).getValueType() == MVT::i64) {
+      SDValue BitReg;
+      unsigned BitPos = 0;
+      matchTruncBitTest(L.getOperand(0), BitReg, BitPos);
+      return classifyBitLeaf(L, BitReg, BitPos, /*TestSet=*/true);
+    }
+
+    if (L.getOpcode() == IA64ISD::FCMP) {
+      if (L.hasOneUse())
+        CL.Kind = LeafKind::NonParFCmp;
+      return CL;
+    }
+
+    if (L.getOpcode() != IA64ISD::CMP)
+      return CL;
+
+    SDValue LHS = L.getOperand(0);
+    SDValue RHS = L.getOperand(1);
+    auto CC = static_cast<ISD::CondCode>(
+        cast<ConstantSDNode>(L.getOperand(2))->getZExtValue());
+
+    // Single-bit or narrow sign-bit test -> parallel tbit / cmp*_z.
+    SDValue BitReg;
+    unsigned BitPos = 0;
+    bool TestSet = false;
+    if (matchSingleBitCmp(LHS, RHS, CC, BitReg, BitPos, TestSet))
+      return classifyBitLeaf(L, BitReg, BitPos, TestSet);
+
+    // Narrow 32-bit comparisons identically to emitCMPNode.
+    bool UseCmp4 = false;
+    if (CC == ISD::SETLT || CC == ISD::SETGE || CC == ISD::SETGT ||
+        CC == ISD::SETLE) {
+      bool Stripped = false;
+      SDValue L32 = unwrapS32(LHS, Stripped);
+      SDValue R32 = unwrapS32(RHS, Stripped);
+      if (L32 && R32) {
+        LHS = L32;
+        RHS = R32;
+        UseCmp4 = true;
+      }
+    } else if (CC == ISD::SETULT || CC == ISD::SETUGE || CC == ISD::SETUGT ||
+               CC == ISD::SETULE) {
+      bool Stripped = false;
+      SDValue L32 = unwrapU32(LHS, Stripped);
+      SDValue R32 = unwrapU32(RHS, Stripped);
+      if (L32 && R32) {
+        LHS = L32;
+        RHS = R32;
+        UseCmp4 = true;
+      }
+    } else if (CC == ISD::SETEQ || CC == ISD::SETNE) {
+      bool StrippedU = false;
+      SDValue LU = unwrapU32(LHS, StrippedU);
+      SDValue RU = unwrapU32(RHS, StrippedU);
+      bool StrippedS = false;
+      SDValue LS = unwrapS32(LHS, StrippedS);
+      SDValue RS = unwrapS32(RHS, StrippedS);
+      bool ValidU = static_cast<bool>(LU && RU);
+      bool ValidS = static_cast<bool>(LS && RS);
+      if (ValidU && (!ValidS || (StrippedU && !StrippedS))) {
+        LHS = LU;
+        RHS = RU;
+        UseCmp4 = true;
+      } else if (ValidS) {
+        LHS = LS;
+        RHS = RS;
+        UseCmp4 = true;
+      }
+    }
+
+    auto makeEqPar = [&](bool IsEq, SDValue A, SDValue B) -> ClassifiedLeaf {
+      ClassifiedLeaf Out;
+      Out.Orig = L;
+      auto getImm8 = [&](const ConstantSDNode *CN, int64_t &Val) -> bool {
+        int64_t V = UseCmp4 ? SignExtend64<32>(CN->getZExtValue())
+                            : CN->getSExtValue();
+        if (!isInt<8>(V))
+          return false;
+        Val = V;
+        return true;
+      };
+      int64_t Imm = 0;
+      if (!isa<ConstantSDNode>(A)) {
+        if (auto *CN = dyn_cast<ConstantSDNode>(B)) {
+          if (getImm8(CN, Imm))
+            std::swap(A, B);
+        }
+      }
+      if (auto *CN = dyn_cast<ConstantSDNode>(A)) {
+        if (getImm8(CN, Imm)) {
+          Out.Kind = LeafKind::CmpImm;
+          Out.Imm = Imm;
+          Out.OpA = B;
+          Out.ParOpc =
+              UseCmp4
+                  ? (IsOr ? (IsEq ? IA64::CMP4_EQ_OR_IMM : IA64::CMP4_NE_OR_IMM)
+                          : (IsEq ? IA64::CMP4_EQ_AND_IMM
+                                  : IA64::CMP4_NE_AND_IMM))
+                  : (IsOr ? (IsEq ? IA64::CMP_EQ_OR_IMM : IA64::CMP_NE_OR_IMM)
+                          : (IsEq ? IA64::CMP_EQ_AND_IMM
+                                  : IA64::CMP_NE_AND_IMM));
+          return Out;
+        }
+      }
+      Out.Kind = LeafKind::CmpRR;
+      Out.OpA = A;
+      Out.OpB = B;
+      Out.ParOpc =
+          UseCmp4
+              ? (IsOr ? (IsEq ? IA64::CMP4_EQ_OR : IA64::CMP4_NE_OR)
+                      : (IsEq ? IA64::CMP4_EQ_AND : IA64::CMP4_NE_AND))
+              : (IsOr ? (IsEq ? IA64::CMP_EQ_OR : IA64::CMP_NE_OR)
+                      : (IsEq ? IA64::CMP_EQ_AND : IA64::CMP_NE_AND));
+      return Out;
+    };
+
+    // Equality / inequality: always parallel-eligible (FmtA6 / FmtA8).
+    if (CC == ISD::SETEQ || CC == ISD::SETNE)
+      return makeEqPar(CC == ISD::SETEQ, LHS, RHS);
+
+    // Signed inequality against 0, -1, or 1 -> Format A7 (`r0 <rel> r3`).
+    if (CC == ISD::SETLT || CC == ISD::SETGE || CC == ISD::SETGT ||
+        CC == ISD::SETLE) {
+      SDValue RegOp;
+      const ConstantSDNode *CN = nullptr;
+      ISD::CondCode ZeroRelCC = CC;
+      if (auto *LC = dyn_cast<ConstantSDNode>(LHS)) {
+        CN = LC;
+        RegOp = RHS;
+      } else if (auto *RC = dyn_cast<ConstantSDNode>(RHS)) {
+        CN = RC;
+        RegOp = LHS;
+        ZeroRelCC = ISD::getSetCCSwappedOperands(CC);
+      }
+      if (CN) {
+        int64_t CVal = UseCmp4 ? SignExtend64<32>(CN->getZExtValue())
+                               : CN->getSExtValue();
+        // Normalize `C <ZeroRelCC> RegOp` to `0 <Rel> RegOp`:
+        //   0: GT (r<0), 1: LE (r>=0), 2: GE (r<=0), 3: LT (r>0).
+        int ZeroRel = -1;
+        if (CVal == 0) {
+          switch (ZeroRelCC) {
+          case ISD::SETGT: ZeroRel = 0; break;
+          case ISD::SETLE: ZeroRel = 1; break;
+          case ISD::SETGE: ZeroRel = 2; break;
+          case ISD::SETLT: ZeroRel = 3; break;
+          default: break;
+          }
+        } else if (CVal == -1) {
+          if (ZeroRelCC == ISD::SETGE) ZeroRel = 0;      // -1 >= r <=> 0 > r
+          else if (ZeroRelCC == ISD::SETLT) ZeroRel = 1; // -1 <  r <=> 0 <= r
+        } else if (CVal == 1) {
+          if (ZeroRelCC == ISD::SETGT) ZeroRel = 2;      //  1 >  r <=> 0 >= r
+          else if (ZeroRelCC == ISD::SETLE) ZeroRel = 3; //  1 <= r <=> 0 <  r
+        }
+        if (ZeroRel >= 0) {
+          static constexpr unsigned ZOpcs[2][2][4] = {
+              {{IA64::CMP_GT_AND_Z, IA64::CMP_LE_AND_Z, IA64::CMP_GE_AND_Z,
+                IA64::CMP_LT_AND_Z},
+               {IA64::CMP_GT_OR_Z, IA64::CMP_LE_OR_Z, IA64::CMP_GE_OR_Z,
+                IA64::CMP_LT_OR_Z}},
+              {{IA64::CMP4_GT_AND_Z, IA64::CMP4_LE_AND_Z, IA64::CMP4_GE_AND_Z,
+                IA64::CMP4_LT_AND_Z},
+               {IA64::CMP4_GT_OR_Z, IA64::CMP4_LE_OR_Z, IA64::CMP4_GE_OR_Z,
+                IA64::CMP4_LT_OR_Z}},
+          };
+          CL.Kind = LeafKind::CmpZ;
+          CL.OpA = RegOp;
+          CL.ParOpc = ZOpcs[UseCmp4][IsOr][ZeroRel];
+          return CL;
+        }
+      }
+    }
+
+    // Unsigned inequality against 0 or 1 reduces to eq/ne 0 (FmtA8).
+    if (CC == ISD::SETULT || CC == ISD::SETUGE || CC == ISD::SETUGT ||
+        CC == ISD::SETULE) {
+      SDValue RegOp;
+      const ConstantSDNode *CN = nullptr;
+      ISD::CondCode NormCC = CC;
+      if (auto *LC = dyn_cast<ConstantSDNode>(LHS)) {
+        CN = LC;
+        RegOp = RHS;
+      } else if (auto *RC = dyn_cast<ConstantSDNode>(RHS)) {
+        CN = RC;
+        RegOp = LHS;
+        NormCC = ISD::getSetCCSwappedOperands(CC);
+      }
+      if (CN) {
+        uint64_t UVal = UseCmp4 ? static_cast<uint32_t>(CN->getZExtValue())
+                                : CN->getZExtValue();
+        if (UVal == 0 && (NormCC == ISD::SETULT || NormCC == ISD::SETUGE)) {
+          // 0 <u r <=> r != 0; 0 >=u r <=> r == 0.
+          SDValue Zero = CurDAG->getConstant(0, DL, MVT::i64);
+          return makeEqPar(NormCC == ISD::SETUGE, Zero, RegOp);
+        }
+        if (UVal == 1 && (NormCC == ISD::SETUGT || NormCC == ISD::SETULE)) {
+          // 1 >u r <=> r == 0; 1 <=u r <=> r != 0.
+          SDValue Zero = CurDAG->getConstant(0, DL, MVT::i64);
+          return makeEqPar(NormCC == ISD::SETUGT, Zero, RegOp);
+        }
+      }
+    }
+
+    if (L.hasOneUse())
+      CL.Kind = LeafKind::NonParCmp;
+    return CL;
+  };
+
+  SmallVector<ClassifiedLeaf, 16> Items;
+  Items.reserve(Leaves.size());
+  for (SDValue L : Leaves)
+    Items.push_back(classifyLeaf(L));
+
+  // Pick optimal anchor leaf:
+  //   1) OpaquePred (already computed in a PR, 0 extra ops to anchor)
+  //   2) NonParCmp / NonParFCmp (runs as normal `.unc` anchor so parallel
+  //      leaves combine onto it)
+  //   3) Leaves[0] (emitted as normal `.unc`; IA64VLIWBundlerScheduler's
+  //      promoteParallelCompareInits promotes it when preceded by local work).
+  unsigned AnchorIdx = 0;
+  bool FoundAnchor = false;
+  for (unsigned I = 0; I < Items.size(); ++I) {
+    if (Items[I].Kind == LeafKind::OpaquePred) {
+      AnchorIdx = I;
+      FoundAnchor = true;
+      break;
+    }
+  }
+  if (!FoundAnchor) {
+    for (unsigned I = 0; I < Items.size(); ++I) {
+      if (Items[I].Kind == LeafKind::NonParCmp ||
+          Items[I].Kind == LeafKind::NonParFCmp) {
+        AnchorIdx = I;
+        FoundAnchor = true;
+        break;
+      }
+    }
+  }
+
+  auto emitStandalone = [&](const ClassifiedLeaf &CL, SDValue QP) -> SDValue {
+    SDValue Orig = CL.Orig;
+    if (Orig.getOpcode() == IA64ISD::CMP)
+      return emitCMPNode(Orig.getNode(), QP);
+    if (Orig.getOpcode() == IA64ISD::FCMP)
+      return emitFCMPNode(Orig.getNode(), QP);
+    if (Orig.getOpcode() == ISD::TRUNCATE &&
+        Orig.getOperand(0).getValueType() == MVT::i64) {
+      SDValue BitReg;
+      unsigned BitPos = 0;
+      matchTruncBitTest(Orig.getOperand(0), BitReg, BitPos);
+      if (BitPos == 63) {
+        SDNode *Cmp = CurDAG->getMachineNode(IA64::CMP_LT_UNC, DL, MVT::i1,
+                                             MVT::i1, BitReg, getR0(), QP);
+        return SDValue(Cmp, 0);
+      }
+      if (BitPos == 31) {
+        SDNode *Cmp = CurDAG->getMachineNode(IA64::CMP4_LT_UNC, DL, MVT::i1,
+                                             MVT::i1, BitReg, getR0(), QP);
+        return SDValue(Cmp, 0);
+      }
+      SDNode *TBit = CurDAG->getMachineNode(IA64::TBIT_Z_UNC, DL, MVT::i1,
+                                            MVT::i1, BitReg,
+                                            getI64Imm(BitPos, DL), QP);
+      return SDValue(TBit, 1);
+    }
+    return Orig;
+  };
+
+  SDValue Acc = emitStandalone(Items[AnchorIdx], getP0());
+
+  // In AND mode, chain any additional single-use NonParCmp / NonParFCmp first
+  // via predicated `.unc` (`(Acc) cmp.unc pNext, p0 = ...`) so all trailing
+  // parallel `cmp.*.and` / `tbit.*.and` leaves target the final accumulator
+  // and co-issue in one cycle.
+  if (!IsOr) {
+    for (unsigned I = 0; I < Items.size(); ++I) {
+      if (I == AnchorIdx)
+        continue;
+      if (Items[I].Kind == LeafKind::NonParCmp ||
+          Items[I].Kind == LeafKind::NonParFCmp) {
+        Acc = emitStandalone(Items[I], Acc);
+      }
+    }
+  }
+
+  for (unsigned I = 0; I < Items.size(); ++I) {
+    if (I == AnchorIdx)
+      continue;
+    const ClassifiedLeaf &CL = Items[I];
+    switch (CL.Kind) {
+    case LeafKind::CmpRR:
+      Acc = SDValue(
+          CurDAG->getMachineNode(IA64::PSEUDO_PAR_CMP_RR, DL, MVT::i1,
+                                 {Acc, CL.OpA, CL.OpB,
+                                  getI64Imm(CL.ParOpc, DL)}),
+          0);
+      break;
+    case LeafKind::CmpImm:
+      Acc = SDValue(CurDAG->getMachineNode(
+                        IA64::PSEUDO_PAR_CMP_IR, DL, MVT::i1,
+                        {Acc, getI64Imm(CL.Imm, DL), CL.OpA,
+                         getI64Imm(CL.ParOpc, DL)}),
+                    0);
+      break;
+    case LeafKind::CmpZ:
+      Acc = SDValue(CurDAG->getMachineNode(IA64::PSEUDO_PAR_CMP_Z, DL, MVT::i1,
+                                           Acc, CL.OpA,
+                                           getI64Imm(CL.ParOpc, DL)),
+                    0);
+      break;
+    case LeafKind::TBit:
+      Acc = SDValue(CurDAG->getMachineNode(
+                        IA64::PSEUDO_PAR_TBIT, DL, MVT::i1,
+                        {Acc, CL.OpA, getI64Imm(CL.Imm, DL),
+                         getI64Imm(CL.ParOpc, DL)}),
+                    0);
+      break;
+    case LeafKind::NonParCmp:
+    case LeafKind::NonParFCmp:
+      if (IsOr) {
+        SDValue Q = emitStandalone(CL, getP0());
+        Acc = SDValue(CurDAG->getMachineNode(IA64::PSEUDO_PAR_PRED, DL, MVT::i1,
+                                             Acc, Q,
+                                             getI64Imm(IA64::CMP_EQ_OR, DL)),
+                      0);
+      }
+      break;
+    case LeafKind::OpaquePred:
+      if (IsOr) {
+        Acc = SDValue(CurDAG->getMachineNode(IA64::PSEUDO_PAR_PRED, DL, MVT::i1,
+                                             Acc, CL.Orig,
+                                             getI64Imm(IA64::CMP_EQ_OR, DL)),
+                      0);
+      } else {
+        SDNode *One = CurDAG->getMachineNode(IA64::CMP_EQ_UNC, DL, MVT::i1,
+                                             MVT::i1, getR0(), getR0(), getP0());
+        SDValue NotQ(CurDAG->getMachineNode(IA64::PSEUDO_PAR_PRED, DL, MVT::i1,
+                                            SDValue(One, 0), CL.Orig,
+                                            getI64Imm(IA64::CMP_NE_AND, DL)),
+                     0);
+        Acc = SDValue(CurDAG->getMachineNode(IA64::PSEUDO_PAR_PRED, DL, MVT::i1,
+                                             Acc, NotQ,
+                                             getI64Imm(IA64::CMP_NE_AND, DL)),
+                      0);
+      }
+      break;
+    }
+  }
+
+  ReplaceUses(SDValue(N, 0), Acc);
   CurDAG->RemoveDeadNode(N);
 }
 
@@ -2523,12 +3232,28 @@ void IA64DAGToDAGISel::Select(SDNode *N) {
   }
 
   case ISD::AND:
+    if (N->getValueType(0) == MVT::i1) {
+      selectPredAndOr(N);
+      return;
+    }
     if (N->getValueType(0) == MVT::i64 && selectBitfieldAnd(N))
       return;
     break;
 
   case ISD::OR:
+    if (N->getValueType(0) == MVT::i1) {
+      selectPredAndOr(N);
+      return;
+    }
+    if (N->getValueType(0) == MVT::i64 && selectCombineOp(N))
+      return;
+    break;
+
   case ISD::XOR:
+    if (N->getValueType(0) == MVT::i1) {
+      selectPredXor(N);
+      return;
+    }
     if (N->getValueType(0) == MVT::i64 && selectCombineOp(N))
       return;
     break;
@@ -2653,10 +3378,27 @@ void IA64DAGToDAGISel::Select(SDNode *N) {
   case ISD::TRUNCATE: {
     if (N->getValueType(0) == MVT::i1 &&
         N->getOperand(0).getValueType() == MVT::i64) {
-      // tbit.z.unc p1, p2 = r3, 0 sets p2 = bit 0 of r3.
+      SDValue BitReg;
+      unsigned BitPos = 0;
+      matchTruncBitTest(N->getOperand(0), BitReg, BitPos);
+      if (BitPos == 63) {
+        SDNode *Cmp = CurDAG->getMachineNode(IA64::CMP_LT_UNC, DL, MVT::i1,
+                                             MVT::i1, BitReg, getR0(), getP0());
+        ReplaceUses(SDValue(N, 0), SDValue(Cmp, 0));
+        CurDAG->RemoveDeadNode(N);
+        return;
+      }
+      if (BitPos == 31) {
+        SDNode *Cmp = CurDAG->getMachineNode(IA64::CMP4_LT_UNC, DL, MVT::i1,
+                                             MVT::i1, BitReg, getR0(), getP0());
+        ReplaceUses(SDValue(N, 0), SDValue(Cmp, 0));
+        CurDAG->RemoveDeadNode(N);
+        return;
+      }
+      // tbit.z.unc p1, p2 = r3, pos6 sets p2 = bit pos6 of r3.
       SDNode *TBit = CurDAG->getMachineNode(IA64::TBIT_Z_UNC, DL, MVT::i1,
-                                            MVT::i1, N->getOperand(0),
-                                            getI64Imm(0, DL), getP0());
+                                            MVT::i1, BitReg,
+                                            getI64Imm(BitPos, DL), getP0());
       ReplaceUses(SDValue(N, 0), SDValue(TBit, 1));
       CurDAG->RemoveDeadNode(N);
       return;
