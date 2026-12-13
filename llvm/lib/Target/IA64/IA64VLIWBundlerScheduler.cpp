@@ -8947,7 +8947,7 @@ static bool isGRProvenNonNaTAt(
       return SK != IA64::Spec_Control && SK != IA64::Spec_ControlData &&
              !isLd8FillOpc(BOpc);
     }
-    if (BOpc == IA64::MOVL || BOpc == IA64::ALLOC ||
+    if (BOpc == IA64::MOVL || BOpc == IA64::DEP_Z_IMM || BOpc == IA64::ALLOC ||
         BOpc == IA64::MOV_FROM_BR || BOpc == IA64::MOV_FROM_AR_I ||
         BOpc == IA64::MOV_FROM_AR_M || BOpc == IA64::MOV_FROM_PR)
       return true;
@@ -10731,7 +10731,8 @@ static void recordPredTailOpTiming(PredTailSummary &S, const MachineInstr &MI,
 static void updatePredProvenBaseRegs(PredTailSummary &S,
                                      const MachineInstr &MI) {
   unsigned Opc = MI.getOpcode();
-  if (extractInstQP(MI) == IA64::P0 && Opc == IA64::MOVL) {
+  if (extractInstQP(MI) == IA64::P0 &&
+      (Opc == IA64::MOVL || Opc == IA64::DEP_Z_IMM)) {
     if (MI.getNumOperands() >= 1 && MI.getOperand(0).isReg() &&
         MI.getOperand(0).isDef() && MI.getOperand(0).getReg().isPhysical()) {
       MCRegister Dst = MI.getOperand(0).getReg().asMCReg();

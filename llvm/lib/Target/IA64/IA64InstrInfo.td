@@ -872,6 +872,7 @@ def SHRP      : FmtI10<"shrp $r1 = $r2, $r3, $count6">;
 def EXTR_U    : FmtI11<0, "extr.u $r1 = $r3, $pos6, $len6">;
 def EXTR      : FmtI11<1, "extr $r1 = $r3, $pos6, $len6">;
 def DEP_Z     : FmtI12<"dep.z $r1 = $r2, $pos6, $len6">;
+let isMoveImm = 1, isReMaterializable = 1, isAsCheapAsAMove = 1 in
 def DEP_Z_IMM : FmtI13<"dep.z $r1 = $imm8, $pos6, $len6">;
 def DEP_IMM1  : FmtI14<"dep $r1 = $imm1, $r3, $pos6, $len6">;
 def DEP       : FmtI15<"dep $r1 = $r2, $r3, $pos6, $len4">;

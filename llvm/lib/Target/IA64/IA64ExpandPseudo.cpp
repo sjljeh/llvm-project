@@ -88,6 +88,19 @@ static void emitMovImm64(MachineBasicBlock &MBB,
         .setMIFlags(MIFlags);
     return;
   }
+  int64_t DepImm8 = 0;
+  unsigned DepPos = 0;
+  unsigned DepLen = 0;
+  if (IA64::matchDepZImm(static_cast<uint64_t>(Imm), DepImm8, DepPos, DepLen)) {
+    BuildMI(MBB, MBBI, DL, TII.get(IA64::DEP_Z_IMM))
+        .addReg(DstReg, DefState)
+        .addImm(DepImm8)
+        .addImm(DepPos)
+        .addImm(DepLen)
+        .addReg(IA64::P0)
+        .setMIFlags(MIFlags);
+    return;
+  }
   BuildMI(MBB, MBBI, DL, TII.get(IA64::MOVL))
       .addReg(DstReg, DefState)
       .addImm(Imm)
