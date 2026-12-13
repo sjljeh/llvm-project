@@ -386,14 +386,21 @@ early:
 }
 
 ; ---------------------------------------------------------------------------
-; Test 10 (Negative): Never clobber a reserved outgoing arg register ($out0)
-;                     set up in B1 when collapsing Case A across B0's exits.
+; Test 10: Safe post-RA hoisting of remapped outgoing arg ($out0 -> r37) only
+;          when dead on alternate exits: case1/case2 still materialize r37=r33
+;          before calling sink_a/sink_b without clobbering %y.
 ; ---------------------------------------------------------------------------
 define i64 @neg_no_clobber_live_on_l1(i64 %x, i64 %y) {
 ; WIN-LABEL: .proc .neg_no_clobber_live_on_l1
 ; ELF-LABEL: .proc neg_no_clobber_live_on_l1
-; CHECK-NOT: { .bbb
-; CHECK:     br.call
+; CHECK:     mov{{[ \t]+}}r37 = r32
+; CHECK:     { .bbb
+; CHECK:     br.call.sptk.many b0 = {{.*}}sink_c
+; CHECK:     mov{{[ \t]+}}r37 = r33
+; CHECK:     br.call.sptk.many b0 = {{.*}}sink_a
+; CHECK:     mov{{[ \t]+}}r37 = r33
+; CHECK:     br.call.sptk.many b0 = {{.*}}sink_b
+; CHECK:     br.call.sptk.many b0 = {{.*}}sink_d
 entry:
   %c1 = icmp eq i64 %x, 3
   br i1 %c1, label %case1, label %check2
@@ -421,6 +428,34 @@ case3:
 fallback:
   %r4 = call i64 @sink_d(i64 %x)
   ret i64 %r4
+}
+
+; ---------------------------------------------------------------------------
+; Test 11 (Negative): Do NOT hoist an op that clobbers a register truly live
+;                     on an alternate exit (both exits are real calls so
+;                     if-conversion does not predicate them).
+; ---------------------------------------------------------------------------
+define i64 @neg_no_clobber_truly_live_on_alt_exit(i64 %x, i64 %y, i64 %cond) {
+; WIN-LABEL: .proc .neg_no_clobber_truly_live_on_alt_exit
+; ELF-LABEL: .proc neg_no_clobber_truly_live_on_alt_exit
+; CHECK:     adds [[LIVE:r[0-9]+]] = 5, r32
+; CHECK:     br.cond
+; CHECK:     br.call.sptk.many b0 = {{.*}}sink_b
+; CHECK:     mov{{[ \t]+}}r{{[0-9]+}} = [[LIVE]]
+; CHECK:     br.call.sptk.many b0 = {{.*}}sink_a
+entry:
+  %base = add i64 %x, 5
+  %c = icmp eq i64 %base, %cond
+  br i1 %c, label %early, label %hot, !prof !0
+
+early:
+  %r1 = call i64 @sink_a(i64 %base)
+  ret i64 %r1
+
+hot:
+  %alt = add i64 %y, 99
+  %r2 = call i64 @sink_b(i64 %alt)
+  ret i64 %r2
 }
 
 !0 = !{!"branch_weights", i32 1, i32 99}

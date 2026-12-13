@@ -1,0 +1,202 @@
+# RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=itanium2 -O2 -run-pass=ia64-vliw-bundler-scheduler -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=COALESCE
+# RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=itanium2 -O2 -run-pass=ia64-vliw-bundler-scheduler -ia64-coalesce-22-cycles=false -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=NOCOA
+
+# Verify Commit 35 MIR-level wide-cycle coalescing and branch saturation:
+#  1. balanceCyclesBeforeDP coalesces independent 2+2 cycles into ONE 4-op
+#     2-bundle cycle (0 extra bundles, -1 stop group) when enabled, vs 2 cycles
+#     when -ia64-coalesce-22-cycles=false.
+#  2. Cross-block unconditional fallthrough 2-bundle cycle coalescing merges a
+#     trailing 1-op post-call GP restore with the single-pred successor's 3-op
+#     first bundle into ONE 4-op 2-bundle cycle (0 extra bundles, -1 stop group).
+#  3. Fallthrough 1-op + unconditional branch trampoline hoisting empties the
+#     fallthrough block and folds its branch directly into `.mbb`.
+#  4. Fallthrough predecessor to a shared 2-branch target tail-duplicates at
+#     zero bundle growth into a single `.mbb` bundle.
+
+--- |
+  declare void @ext_fn()
+  define void @coalesce_22_straight() { ret void }
+  define void @cross_block_fallthrough_2bundle_coalesce() { ret void }
+  define void @hoist_and_fold_1op_trampoline() { ret void }
+  define void @fallthrough_dup_shared_branch() { ret void }
+...
+---
+name: coalesce_22_straight
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $f6, $f7, $f8, $r14, $r15, $r16, $r18, $r19, $b0, $ar64
+    ; C0 (issue=0): 2 FMAs (Lat=4), 1 GETF_SIG (Lat=5), 3 ADDS (Lat=1) -> 6 ops.
+    ; C1 (issue=1): 2 ADDS (`adds r22`, `adds r23`, Height=4, 1 bdl) feeding
+    ;   ST8 -> LD8 -> ADD -> BR_RET.
+    ; C2 (issue=4): 2 STFD (`stfd [r18]=f9`, `stfd [r19]=f10`, Height=3 < 4,
+    ;   NodeStall=3 > 2 -> scheduleCyclesOptimized keeps C1 & C2 separate;
+    ;   MaxMStore=2 prevents C3's ST8 at issue=5 from merging into C2).
+    ; OrigBdls = 1 + 1 = 2, Merged = 2 bundles (`BUNDLE 8` + `BUNDLE 10`), 4 ops:
+    ; balanceCyclesBeforeDP Step 0 coalesces 2+2 -> 4 ONLY when
+    ; -ia64-coalesce-22-cycles=true (and DP further fuses the trailing 1-op
+    ; bundle with ST8 via mid-stop template 10 `.m;mi`, saving 16 bytes AND
+    ; 1 stop group: 6 bundles vs 7 bundles!).
+    ; COALESCE-LABEL: name: coalesce_22_straight
+    ; COALESCE:       BUNDLE 12
+    ; COALESCE:       BUNDLE 13
+    ; COALESCE:       BUNDLE 8
+    ; COALESCE-NEXT:    STFD
+    ; COALESCE-NEXT:    STFD
+    ; COALESCE-NEXT:    ADDS
+    ; COALESCE:       BUNDLE 10
+    ; COALESCE-NEXT:    ADDS
+    ; COALESCE-NEXT:    ST8
+    ; COALESCE:       BUNDLE 9
+    ; COALESCE-NEXT:    ST8
+    ; COALESCE-NEXT:    LD8
+    ; COALESCE:       BUNDLE 25
+    ; COALESCE:         BR_RET
+    ; NOCOA-LABEL:    name: coalesce_22_straight
+    ; NOCOA:          BUNDLE 12
+    ; NOCOA:          BUNDLE 13
+    ; NOCOA:          BUNDLE 9
+    ; NOCOA-NEXT:       ADDS
+    ; NOCOA-NEXT:       ADDS
+    ; NOCOA:          BUNDLE 9
+    ; NOCOA-NEXT:       STFD
+    ; NOCOA-NEXT:       STFD
+    ; NOCOA:          BUNDLE 8
+    ; NOCOA-NEXT:       ST8
+    ; NOCOA-NEXT:       ST8
+    ; NOCOA:          BUNDLE 9
+    ; NOCOA-NEXT:       LD8
+    ; NOCOA:          BUNDLE 25
+    ; NOCOA:            BR_RET
+    $f9 = FMA_D_S0 $f6, $f7, $f8, $p0
+    $f10 = FMA_D_S0 $f7, $f8, $f6, $p0
+    $r24 = GETF_SIG $f6, $p0
+    $r26 = ADDS 1, $r14, $p0
+    $r27 = ADDS 2, $r15, $p0
+    $r28 = ADDS 3, $r16, $p0
+    $r22 = ADDS 5, killed $r26, $p0
+    $r23 = ADDS 6, killed $r27, $p0
+    STFD $r18, killed $f9, $p0
+    STFD $r19, killed $f10, $p0
+    ST8 $r24, killed $r22, $p0
+    ST8 $r24, killed $r23, $p0
+    $r20 = LD8 killed $r24, $p0
+    $r8 = ADD killed $r20, killed $r28, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r8
+...
+---
+name: cross_block_fallthrough_2bundle_coalesce
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.1
+    liveins: $r32, $r33, $r36, $b0, $ar64, $r1
+    ; Post-call GP restore (1 op, 1 bundle) unconditionally falling through to
+    ; single-pred bb.1 whose first bundle has 3 independent ops (0 NOP slots)
+    ; ending in a call (not an epilogue). Cross-block 2-bundle coalescing moves
+    ; `mov r1 = r36` to bb.1 Bundle 0 with EndStop cleared (template 8 = .mmi
+    ; without ;;) -> 4-op 2-bundle cycle (0 extra bytes, -1 stop group)!
+    ; COALESCE-LABEL: name: cross_block_fallthrough_2bundle_coalesce
+    ; COALESCE:       bb.0:
+    ; COALESCE:         BR_CALL_SPTK_MANY
+    ; COALESCE-NOT:     $r1 = ADDS 0, $r36
+    ; COALESCE:       bb.1:
+    ; COALESCE:         BUNDLE 8
+    ; COALESCE-NEXT:      $r1 = ADDS 0, $r36
+    ; COALESCE:         BUNDLE 25
+    ; COALESCE:           BR_CALL_SPTK_MANY
+    $b0 = BR_CALL_SPTK_MANY @ext_fn, $p0, implicit-def $ar64, implicit $r1, implicit-def $r8
+    $r1 = ADDS 0, $r36, $p0
+
+  bb.1:
+    liveins: $r1, $r8, $r32, $r33, $r36, $b0, $ar64
+    $r14 = ADDS 4, $r32, $p0
+    $r15 = ADDS 8, $r33, $p0
+    $b0 = BR_CALL_SPTK_MANY @ext_fn, $p0, implicit-def $ar64, implicit $r1, implicit $r14, implicit $r15, implicit-def $r8
+    $r1 = ADDS 0, $r36, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r8
+...
+---
+name: hoist_and_fold_1op_trampoline
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.2, %bb.1
+    liveins: $r14, $r15, $p6, $b0, $ar64
+    ; bb.0 ends in `(p6) br.cond bb.2` and falls through to 1-op trampoline
+    ; bb.1 (`adds r8 = 17, r15; br.cond bb.3`). Hoisting `adds r8` empties bb.1
+    ; and folds `br.cond bb.3` into bb.0's `.mbb` bundle, deleting bb.1!
+    ; COALESCE-LABEL: name: hoist_and_fold_1op_trampoline
+    ; COALESCE:       bb.0:
+    ; COALESCE:         BUNDLE 8
+    ; COALESCE:           $r16 = ADDS 1, killed $r14
+    ; COALESCE:           $r8 = ADDS 17, killed $r15
+    ; COALESCE:         BUNDLE 19
+    ; COALESCE:           BR_COND
+    ; COALESCE-NEXT:      BR_UNCOND
+    ; COALESCE-NOT:   bb.1:
+    $r16 = ADDS 1, $r14, $p0
+    BR_COND_DPNT_FEW %bb.2, $p6
+
+  bb.1:
+    successors: %bb.3
+    liveins: $r15, $b0, $ar64
+    $r8 = ADDS 17, $r15, $p0
+    BR_UNCOND_SPTK_FEW %bb.3
+
+  bb.2:
+    successors: %bb.3
+    liveins: $r16, $b0, $ar64
+    $r8 = ADDS 2, $r16, $p0
+    BR_UNCOND_SPTK_FEW %bb.3
+
+  bb.3:
+    liveins: $r8, $b0, $ar64
+    $r8 = ADDS 9, $r8, $p0
+    $b0 = BR_CALL_SPTK_MANY @ext_fn, $p0, implicit-def $ar64, implicit $r8, implicit-def $r8
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r8
+...
+---
+name: fallthrough_dup_shared_branch
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $r14, $r15, $r16, $p6, $p7, $b0, $ar64
+    BR_COND_DPNT_FEW %bb.2, $p6
+
+  bb.1:
+    successors: %bb.3
+    liveins: $r14, $r15, $r16, $p7, $b0, $ar64
+    ; Fallthrough predecessor with 1 op (`st8 [r14] = r15`) into shared 2-branch
+    ; target bb.3 -> duplicates bb.3 at 0 extra bytes into one `.mbb` bundle!
+    ; COALESCE-LABEL: name: fallthrough_dup_shared_branch
+    ; COALESCE:       bb.1:
+    ; COALESCE:         BUNDLE 19
+    ; COALESCE-NEXT:      ST8 killed $r14, killed $r15
+    ; COALESCE-NEXT:      BR_COND
+    ; COALESCE-NEXT:      BR_UNCOND
+    ST8 $r14, $r15, $p0
+
+  bb.3:
+    successors: %bb.4, %bb.5
+    liveins: $r16, $p7, $b0, $ar64
+    BR_COND_DPTK_FEW %bb.4, $p7
+    BR_UNCOND_SPTK_FEW %bb.5
+
+  bb.2:
+    successors: %bb.3
+    liveins: $r14, $r15, $r16, $p7, $b0, $ar64
+    ST8 $r14, $r16, $p0
+    BR_UNCOND_SPTK_FEW %bb.3
+
+  bb.4:
+    liveins: $r16, $b0, $ar64
+    $r8 = ADDS 1, $r16, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r8
+
+  bb.5:
+    liveins: $r16, $b0, $ar64
+    $r8 = ADDS 2, $r16, $p0
+    BR_RET_SPTK_MANY $b0, $p0, implicit $ar64, implicit $r8
+...

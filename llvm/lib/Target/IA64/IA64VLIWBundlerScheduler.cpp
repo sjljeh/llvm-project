@@ -224,6 +224,9 @@ static cl::opt<bool> EnableCrossBranchCoalesce4Op(
 static cl::opt<bool> EnableCoalesce13Cycles(
     "ia64-coalesce-13-cycles", cl::init(true), cl::Hidden,
     cl::desc("Allow balanceCyclesBeforeDP to coalesce 1+3 and 3+1 into 4-op cycles"));
+static cl::opt<bool> EnableCoalesce22Cycles(
+    "ia64-coalesce-22-cycles", cl::init(true), cl::Hidden,
+    cl::desc("Allow balanceCyclesBeforeDP to coalesce 2+2 into 4-op cycles at zero bundle cost"));
 
 namespace llvm::IA64 {
 
@@ -608,6 +611,13 @@ bool isFullOrderBarrier(const MachineInstr &MI) {
       !isPureRegSideEffectOpc(MI))
     return true;
   return false;
+}
+
+bool isFixedFrameSpRestore(const MachineInstr &MI) {
+  return MI.getFlag(MachineInstr::FrameDestroy) &&
+         MI.getOpcode() == IA64::ADDS && MI.getNumOperands() >= 3 &&
+         MI.getOperand(0).isReg() && MI.getOperand(0).getReg() == IA64::R12 &&
+         MI.getOperand(2).isReg() && MI.getOperand(2).getReg() == IA64::R12;
 }
 
 bool isRegionTerminatingOp(const MachineInstr &MI) {
@@ -1648,9 +1658,14 @@ void RegionDAG::build(ArrayRef<MachineInstr *> Insts,
     // above any preceding stack load/store, ordered op, or CSR fill because
     // IA-64 has no red zone below r12 and SCRA unwind descriptors rely on
     // .restore sp occurring after all frame memory accesses complete.
-    // Non-memory epilogue register restores (mov.ret b0, mov.i ar.pfs,
-    // mov.m ar.unat, mov pr) do not access the stack and can freely co-issue.
+    // For fixed-frame `adds r12 = imm, r12`, ordinary unordered loads/stores
+    // (including CSR fills and final stores) can co-issue in the same cycle
+    // via a 0-cycle ordering edge that forces them into strictly earlier slots
+    // than `.restore sp` (WAR on r12 is WAR: NONE, synchronous faults suppress
+    // later slots, and SCRA records the exact `.restore sp` slot). Ordered
+    // memory ops, barriers, and variable-frame SP restores keep Latency = 1.
     if (CurN.IsFrameDestroy && MI.definesRegister(IA64::R12, &TRI)) {
+      const bool FixedSpRestore = isFixedFrameSpRestore(MI);
       for (unsigned J = 0; J < I; ++J) {
         const MachineInstr &PrevMI = *Insts[J];
         if (Nodes[J].IsChkS) {
@@ -1659,9 +1674,11 @@ void RegionDAG::build(ArrayRef<MachineInstr *> Insts,
           // ordering edge so chk.s strictly precedes `.restore sp` in slot
           // order.
           addEdge(J, I, /*Latency=*/0, /*IsDataDep=*/false);
-        } else if (PrevMI.mayLoadOrStore() || isOrderedMemoryOp(PrevMI, TII) ||
+        } else if (isOrderedMemoryOp(PrevMI, TII) ||
                    isFullOrderBarrier(PrevMI)) {
           addEdge(J, I, /*Latency=*/1, /*IsDataDep=*/false);
+        } else if (PrevMI.mayLoadOrStore()) {
+          addEdge(J, I, FixedSpRestore ? 0U : 1U, /*IsDataDep=*/false);
         }
       }
     }
@@ -4241,6 +4258,11 @@ void IA64VLIWBundlerScheduler::balanceCyclesBeforeDP(
         Brs.push_back(N);
       }
     }
+    if (HasChkS) {
+      for (const DAGNode *N : Ops)
+        if (!N->IsChkS && !isLegalAfterFrontLoadedChkS(*N))
+          return false;
+    }
     IA64MCChecker BaseChk = StartChk;
     if (HasChkS)
       BaseChk.clearPredRelations();
@@ -4379,26 +4401,27 @@ void IA64VLIWBundlerScheduler::balanceCyclesBeforeDP(
 
       // 0. Coalesce two adjacent cycles (K0 + K1 <= 6) into one single cycle
       //    with zero latency regression and <= OrigBdls bundles (including
-      //    2+2 -> 4, 1+3 / 3+1 -> 4, and front-loaded chk.s merges).
-      const bool Eligible0 =
-          (K0 >= 2 && K1 >= 2) ||
-          (EnableCoalesce13Cycles &&
-           ((K0 == 1 && K1 >= 3) || (K0 >= 3 && K1 == 1))) ||
-          (MergedHasChkS && (K0 == 1 || K1 == 1));
-      if (!DidMove && Eligible0 && K0 + K1 <= MaxCycleOps) {
+      //    1+1/1+2/2+1 bundle-saving merges, 2+2 -> 4, 1+3 / 3+1 -> 4, 2+3 -> 5,
+      //    3+3 -> 6, and front-loaded chk.s merges).
+      if (!DidMove && K0 + K1 <= MaxCycleOps) {
         bool AllCanMerge = true;
         bool AnyPRWriterInC0 = false;
-        bool AnyLoadInC0 = false;
+        bool AnyLiveOutLoadInC0 = false;
         const unsigned NextIssue = C1.IssueTime;
         for (const DAGNode *X : C0.Ops) {
-          if (!isMovableOp(X) && !X->IsChkS) {
+          bool MovableNonR12Epi =
+              X->IsFrameDestroy && !X->IsEarlyEpilogueRestore &&
+              !X->MustBeFirst && !X->MustBeLast && !X->MustCloseCycle &&
+              !X->StopAfter && !X->StopBefore && !X->IsRealBranch &&
+              !X->IsMemFence && !X->HasRegMask && !X->TouchesAllPRs &&
+              !X->MI->definesRegister(IA64::R12, &TRI);
+          if (!isMovableOp(X) && !X->IsChkS && !MovableNonR12Epi) {
             AllCanMerge = false;
             break;
           }
           if (X->WritesAnyPR)
             AnyPRWriterInC0 = true;
-          if (X->MI->mayLoad() && !X->IsChkS)
-            AnyLoadInC0 = true;
+          bool HasInRegionPosLatSucc = false;
           for (const DAGNode::Edge &E : X->Succs) {
             unsigned SuccCyc = NodeToCycle[E.Succ];
             if (SuccCyc == K)
@@ -4409,12 +4432,16 @@ void IA64VLIWBundlerScheduler::balanceCyclesBeforeDP(
                 break;
               }
             } else if (SuccCyc > K + 1 && E.Latency > 0) {
+              if (E.IsDataDep)
+                HasInRegionPosLatSucc = true;
               if (Cycles[SuccCyc].IssueTime < NextIssue + E.Latency) {
                 AllCanMerge = false;
                 break;
               }
             }
           }
+          if (X->MI->mayLoad() && !X->IsChkS && !HasInRegionPosLatSucc)
+            AnyLiveOutLoadInC0 = true;
           if (!AllCanMerge)
             break;
         }
@@ -4429,10 +4456,11 @@ void IA64VLIWBundlerScheduler::balanceCyclesBeforeDP(
             bool SavesBundle = MergedPlan.NumBundles < OrigBdls;
             bool Allow4Op =
                 (EnableCrossBranchCoalesce4Op && cycleClosesEarly(C1)) ||
-                (EnableCoalesce13Cycles && (K0 == 1 || K1 == 1));
+                (EnableCoalesce13Cycles && (K0 == 1 || K1 == 1)) ||
+                (EnableCoalesce22Cycles && K0 == 2 && K1 == 2);
             unsigned MinMergeOps = Allow4Op ? 4U : 5U;
             bool SavesCycle = (MergedPlan.NumBundles == OrigBdls) &&
-                              (K0 + K1 >= MinMergeOps) && !AnyLoadInC0;
+                              (K0 + K1 >= MinMergeOps) && !AnyLiveOutLoadInC0;
             if ((SavesBundle || SavesCycle) &&
                 (!(AnyPRWriterInC0 || MergedHasChkS) ||
                  verifySuffix(K + 2, AfterC1Chk))) {
@@ -4453,8 +4481,7 @@ void IA64VLIWBundlerScheduler::balanceCyclesBeforeDP(
       //     when every op in C1 is already latency-ready at C0.IssueTime and
       //     the merged cycle saves a bundle or turns two cycles into one
       //     4..6-op cycle with zero latency regression.
-      if (!DidMove && Eligible0 && K0 + K1 <= MaxCycleOps &&
-          !cycleClosesEarly(C0)) {
+      if (!DidMove && K0 + K1 <= MaxCycleOps && !cycleClosesEarly(C0)) {
         bool AllCanPull = true;
         bool AnyPRWriterInC1 = false;
         const unsigned TargetIssue = C0.IssueTime;
@@ -4496,7 +4523,8 @@ void IA64VLIWBundlerScheduler::balanceCyclesBeforeDP(
             bool SavesBundle = MergedPlan.NumBundles < OrigBdls;
             bool Allow4Op =
                 (EnableCrossBranchCoalesce4Op && cycleClosesEarly(C1)) ||
-                (EnableCoalesce13Cycles && (K0 == 1 || K1 == 1));
+                (EnableCoalesce13Cycles && (K0 == 1 || K1 == 1)) ||
+                (EnableCoalesce22Cycles && K0 == 2 && K1 == 2);
             unsigned MinMergeOps = Allow4Op ? 4U : 5U;
             bool SavesCycle = (MergedPlan.NumBundles == OrigBdls) &&
                               (K0 + K1 >= MinMergeOps);
@@ -5899,7 +5927,7 @@ bool IA64VLIWBundlerScheduler::fillPredecessorNopSlots(
     if (PredTI.SlotUnits[1] == IA64::UnitL || PredTI.MidStopSlot >= 0)
       continue;
 
-    // Require at least one open non-B NOP slot in PredPB.
+    // Helper to count open non-B NOP slots in a bundle.
     auto countOpenNonBNopSlots = [](const PlannedBundle &PB) -> unsigned {
       const IA64::TemplateInfo &TI = IA64::getTemplateInfo(PB.Template);
       unsigned Cnt = 0;
@@ -5908,8 +5936,6 @@ bool IA64VLIWBundlerScheduler::fillPredecessorNopSlots(
           ++Cnt;
       return Cnt;
     };
-    if (countOpenNonBNopSlots(PredPB) == 0)
-      continue;
 
     // Inspect PredPB's existing instructions to determine Case A (unconditional
     // fallthrough / single successor) vs Case B (conditional branch + layout
@@ -6026,7 +6052,7 @@ bool IA64VLIWBundlerScheduler::fillPredecessorNopSlots(
         (Pred == &MF.front() || Pred->isEHPad() || Pred->isEHFuncletEntry() ||
          Pred->isEHScopeEntry() || Pred->hasAddressTaken() ||
          Pred->isInlineAsmBrIndirectTarget() || Pred->isBeginSection() ||
-         PredState.HasLeadingEHLabel);
+         PredState.HasLeadingEHLabel || PredState.HasLeadingBarrier);
     if (!IsSpeculativeCondBr && PredBranchCount == 0 && !PredPrevPB &&
         Pred->isLayoutSuccessor(&B) && !PredSoleBundlePinned) {
       SmallVector<MachineInstr *, 3> PredRealOps;
@@ -6327,12 +6353,18 @@ bool IA64VLIWBundlerScheduler::fillPredecessorNopSlots(
             MachineInstr *PMI = FusedSlots[S];
             if (!PMI)
               continue;
-            if (!isPredicatedNonUncond(*PMI)) {
+            const uint64_t PTS = PMI->getDesc().TSFlags;
+            const bool HasNonZeroQP = (extractInstQP(*PMI) != IA64::P0);
+            if (!isPredicatedNonUncond(*PMI) &&
+                IA64::getParallelCmpKind(PTS) == IA64::ParCmpNone) {
               for (const MachineOperand &MO : PMI->operands()) {
                 if (MO.isReg() && MO.isDef() && MO.getReg().isPhysical()) {
                   MCRegister DReg = MO.getReg().asMCReg();
-                  if (!isConstantHardwiredReg(DReg) && !MRI.isReserved(DReg) &&
-                      B.isLiveIn(DReg))
+                  const bool IsCondFRDef = HasNonZeroQP &&
+                                           IA64::isUncondPredWriter(PTS) &&
+                                           IA64::FRRegClass.contains(DReg);
+                  if (!IsCondFRDef && !isConstantHardwiredReg(DReg) &&
+                      !MRI.isReserved(DReg) && B.isLiveIn(DReg))
                     B.removeLiveIn(DReg);
                 }
               }
@@ -6359,7 +6391,205 @@ bool IA64VLIWBundlerScheduler::fillPredecessorNopSlots(
           continue;
         }
       }
+
+      // Case A (unconditional single-predecessor layout fallthrough) 2-Bundle
+      // Cross-Block Cycle Coalescing: when PredPB (1..3 ops) + B's standalone
+      // FirstPB (1..3 ops) total 4..6 ops, move PredPB to the front of B and
+      // clear its end-stop so both bundles form one 4..6-op cycle at zero
+      // bundle cost (-1 full stop group, 0 extra bytes).
+      if (!PredLastHasMeta && !BState.HasLeadingEHLabel &&
+          !BState.Bundles.empty() && !PredRealOps.empty() &&
+          (PredPB.Template & 1U) != 0 &&
+          !templateHasUnit(PredPB.Template & 0xFE, IA64::UnitB)) {
+        PlannedBundle &FirstPB = BState.Bundles.front();
+        const IA64::TemplateInfo &FirstTI =
+            IA64::getTemplateInfo(FirstPB.Template);
+        bool B0HasTermDebugMeta = false;
+        if (FirstPB.HasTerminator) {
+          for (const RegionEmitRecord &Rec : BState.EmitRecords) {
+            if (Rec.BundleStartIdx == 0 && !Rec.Metas.empty()) {
+              B0HasTermDebugMeta = true;
+              break;
+            }
+          }
+        }
+        if (!B0HasTermDebugMeta && !FirstPB.IsFrameSetup &&
+            FirstPB.NumSlots == 3 && (FirstPB.Template & 1U) != 0 &&
+            FirstTI.SlotUnits[1] != IA64::UnitL && FirstTI.MidStopSlot < 0) {
+          SmallVector<MachineInstr *, 3> FirstRealOps;
+          bool FirstHasNonFixedR12 = false;
+          bool PairSafe = true;
+          for (unsigned BS = 0; BS < 3; ++BS) {
+            if (FirstPB.IsNopSlot[BS])
+              continue;
+            MachineInstr *BMI = FirstPB.Slots[BS];
+            const uint64_t BTS = BMI->getDesc().TSFlags;
+            if (isChkSPseudoOpc(BMI->getOpcode()) || IA64::isPlaceFirst(BTS) ||
+                (BTS & IA64::TSFlagsPlaceStopBefore) != 0 ||
+                isMemFenceOpc(BMI->getOpcode()) ||
+                isSerializationOpc(BMI->getOpcode()) ||
+                BMI->getFlag(MachineInstr::FrameSetup) ||
+                (!BMI->isCall() && isOrderedMemoryOp(*BMI, TII))) {
+              PairSafe = false;
+              break;
+            }
+            if (BMI->getFlag(MachineInstr::FrameDestroy) &&
+                BMI->definesRegister(IA64::R12, &TRI) &&
+                !isFixedFrameSpRestore(*BMI))
+              FirstHasNonFixedR12 = true;
+            FirstRealOps.push_back(BMI);
+          }
+          const unsigned TotalOps =
+              static_cast<unsigned>(PredRealOps.size() + FirstRealOps.size());
+          if (PairSafe && !FirstRealOps.empty() && TotalOps >= 4 &&
+              TotalOps <= MaxCycleOps) {
+            for (const MachineInstr *PMI : PredRealOps) {
+              if (extractInstQP(*PMI) != IA64::P0 ||
+                  (!isSafeFallthroughHoistOp(*PMI) &&
+                   !isPostCallGPRestore(*PMI)) ||
+                  isOrderedMemoryOp(*PMI, TII) || isFullOrderBarrier(*PMI) ||
+                  (FirstHasNonFixedR12 && PMI->mayLoadOrStore())) {
+                PairSafe = false;
+                break;
+              }
+            }
+          } else {
+            PairSafe = false;
+          }
+
+          if (PairSafe) {
+            // Check cross-bundle memory/ALAT ordering rules requiring `;;`.
+            for (const MachineInstr *PMI : PredRealOps) {
+              const IA64::ALATKind PAK =
+                  IA64::getALATKind(PMI->getDesc().TSFlags);
+              for (const MachineInstr *BMI : FirstRealOps) {
+                const IA64::ALATKind BAK =
+                    IA64::getALATKind(BMI->getDesc().TSFlags);
+                if (PMI->mayStore() &&
+                    (BAK == IA64::ALAT_CheckClear || BAK == IA64::ALAT_CheckNC ||
+                     BAK == IA64::ALAT_InvalAll ||
+                     BAK == IA64::ALAT_InvalEntry ||
+                     (BAK == IA64::ALAT_Alloc &&
+                      PMI->mayAlias(BatchAA, *BMI, /*UseTBAA=*/true)))) {
+                  PairSafe = false;
+                  break;
+                }
+                if (PAK == IA64::ALAT_Alloc &&
+                    (BMI->mayStore() || BAK == IA64::ALAT_CheckClear ||
+                     BAK == IA64::ALAT_CheckNC || BAK == IA64::ALAT_InvalAll ||
+                     BAK == IA64::ALAT_InvalEntry)) {
+                  PairSafe = false;
+                  break;
+                }
+                if (PMI->mayStore() && BMI->mayLoad() &&
+                    areSameStackObjectOverlap(*PMI, *BMI)) {
+                  PairSafe = false;
+                  break;
+                }
+              }
+              if (!PairSafe)
+                break;
+            }
+          }
+
+          if (PairSafe) {
+            SmallVector<DAGNode, MaxCycleOps> FullNodes;
+            CyclePlan FullPlan;
+            FullPlan.NumBundles = 2;
+            FullPlan.Templates[0] =
+                static_cast<uint8_t>(PredPB.Template & 0xFE);
+            FullPlan.Templates[1] = FirstPB.Template;
+            FullPlan.NumSlots[0] = 3;
+            FullPlan.NumSlots[1] = 3;
+            for (unsigned S = 0; S < 3; ++S) {
+              if (!PredPB.IsNopSlot[S]) {
+                FullPlan.SlotOpIdx[0][S] = static_cast<int8_t>(FullNodes.size());
+                FullNodes.push_back(makeLightweightNode(*PredPB.Slots[S]));
+              } else {
+                FullPlan.SlotOpIdx[0][S] = -1;
+              }
+            }
+            for (unsigned S = 0; S < 3; ++S) {
+              if (!FirstPB.IsNopSlot[S]) {
+                FullPlan.SlotOpIdx[1][S] = static_cast<int8_t>(FullNodes.size());
+                FullNodes.push_back(makeLightweightNode(*FirstPB.Slots[S]));
+              } else {
+                FullPlan.SlotOpIdx[1][S] = -1;
+              }
+            }
+            SmallVector<const DAGNode *, MaxCycleOps> FullPtrs;
+            for (const DAGNode &N : FullNodes)
+              FullPtrs.push_back(&N);
+
+            IA64MCChecker FreshChk;
+            FreshChk.setItanium1(STI.isItanium1());
+            if (fitsCycleDispersal(FullPtrs, FullPlan, Limits) &&
+                verifyPlanInEmittedSlotOrder(FreshChk, FullPtrs, FullPlan,
+                                             TII)) {
+              // COMMIT: move PredPB to front of B before FirstPB with EndStop
+              // cleared so both bundles issue in one 4..6-op cycle.
+              MachineBasicBlock::instr_iterator BInsertBefore =
+                  FirstPB.Slots[0]->getIterator();
+              for (unsigned PS = 0; PS < 3; ++PS)
+                B.splice(BInsertBefore, Pred, PredPB.Slots[PS]->getIterator());
+
+              PlannedBundle MovedPB = PredPB;
+              MovedPB.Template = static_cast<uint8_t>(PredPB.Template & 0xFE);
+              MovedPB.RegionID = FirstPB.RegionID;
+              MovedPB.HasTerminator = false;
+
+              for (auto &KV : BState.MIToBundleIdx)
+                KV.second += 1;
+              for (RegionEmitRecord &Rec : BState.EmitRecords) {
+                Rec.BundleStartIdx += 1;
+                Rec.BundleEndIdx += 1;
+              }
+              for (MachineInstr *PMI : PredRealOps) {
+                PredState.MIToBundleIdx.erase(PMI);
+                BState.MIToBundleIdx[PMI] = 0;
+              }
+              BState.Bundles.insert(BState.Bundles.begin(), MovedPB);
+              PredState.Bundles.pop_back();
+
+              // Update B's live-ins in reverse slot order across moved ops.
+              for (int PI = static_cast<int>(PredRealOps.size()) - 1; PI >= 0;
+                   --PI) {
+                MachineInstr *PMI = PredRealOps[PI];
+                if (!isPredicatedNonUncond(*PMI) &&
+                    IA64::getParallelCmpKind(PMI->getDesc().TSFlags) ==
+                        IA64::ParCmpNone) {
+                  for (const MachineOperand &MO : PMI->operands()) {
+                    if (MO.isReg() && MO.isDef() && MO.getReg().isPhysical()) {
+                      MCRegister DReg = MO.getReg().asMCReg();
+                      if (!isConstantHardwiredReg(DReg) &&
+                          !MRI.isReserved(DReg) && B.isLiveIn(DReg))
+                        B.removeLiveIn(DReg);
+                    }
+                  }
+                }
+                for (const MachineOperand &MO : PMI->operands()) {
+                  if (MO.isReg() && MO.readsReg() && MO.getReg().isPhysical()) {
+                    MCRegister UReg = MO.getReg().asMCReg();
+                    if (!isConstantHardwiredReg(UReg) &&
+                        !MRI.isReserved(UReg) && !B.isLiveIn(UReg))
+                      B.addLiveIn(UReg);
+                  }
+                }
+              }
+
+              PredState.AnyReordered = true;
+              BState.AnyReordered = true;
+              ++NumPredNopFills;
+              Changed = true;
+              continue;
+            }
+          }
+        }
+      }
     }
+
+    if (countOpenNonBNopSlots(PredPB) == 0)
+      continue;
 
     // Try hoisting up to 2 leading ops from B's first bundle into PredPB.
     bool AnyHoistedFromB = false;
@@ -12218,11 +12448,13 @@ bool IA64VLIWBundlerScheduler::preHoistEpilogueRestores(
       continue;
 
     // Estimate EpiBB's minimum non-I0 cycle count (accounting for RAW/WAW
-    // latencies and the `mayLoadOrStore -> FrameDestroy R12` Lat=1 rule).
+    // latencies and ordered-mem / variable-frame R12 Lat=1 rules).
     DenseMap<MCRegUnit, unsigned> EpiAvail;
     DenseMap<MCRegUnit, unsigned> EpiLastDef;
     unsigned MaxMemCycle = 0;
+    unsigned MaxOrdMemCycle = 0;
     bool SawMemOp = false;
+    bool SawOrdMemOp = false;
     unsigned EpiCritCycle = 0;
     unsigned EpiSlotCost = 0;
     for (const MachineInstr *EMI : EpiOps) {
@@ -12231,8 +12463,12 @@ bool IA64VLIWBundlerScheduler::preHoistEpilogueRestores(
       EpiSlotCost += getPostRAHoistSlotCost(*EMI);
       unsigned Est = 0;
       if (EMI->getFlag(MachineInstr::FrameDestroy) &&
-          EMI->definesRegister(IA64::R12, &TRI) && SawMemOp)
-        Est = std::max(Est, MaxMemCycle + 1U);
+          EMI->definesRegister(IA64::R12, &TRI)) {
+        if (SawOrdMemOp)
+          Est = std::max(Est, MaxOrdMemCycle + 1U);
+        if (!isFixedFrameSpRestore(*EMI) && SawMemOp)
+          Est = std::max(Est, MaxMemCycle + 1U);
+      }
       for (const MachineOperand &MO : EMI->operands()) {
         if (!MO.isReg() || !MO.getReg().isPhysical())
           continue;
@@ -12251,6 +12487,10 @@ bool IA64VLIWBundlerScheduler::preHoistEpilogueRestores(
       }
       if (Est > EpiCritCycle)
         EpiCritCycle = Est;
+      if (isOrderedMemoryOp(*EMI, TII) || isFullOrderBarrier(*EMI)) {
+        SawOrdMemOp = true;
+        MaxOrdMemCycle = std::max(MaxOrdMemCycle, Est);
+      }
       if (EMI->mayLoadOrStore()) {
         SawMemOp = true;
         MaxMemCycle = std::max(MaxMemCycle, Est);
@@ -12723,14 +12963,20 @@ bool IA64VLIWBundlerScheduler::tailDuplicateTinyJumpTargets() {
       if (!collectTrailingTerminators(*PredBB, PredTerms, PredInsertBefore,
                                       PredHasUncondBr, PredHasReturn))
         continue;
-      if (PredTerms.size() != 1 || !PredHasUncondBr || PredHasReturn ||
-          !PredTerms[0]->isBranch() || PredTerms[0]->isIndirectBranch() ||
-          PredTerms[0]->getNumOperands() < 1 ||
-          !PredTerms[0]->getOperand(0).isMBB() ||
-          PredTerms[0]->getOperand(0).getMBB() != &TgtBB)
+      MachineInstr *UncondBr = nullptr;
+      if (PredTerms.empty()) {
+        if (!PredBB->isLayoutSuccessor(&TgtBB))
+          continue;
+      } else if (PredTerms.size() == 1 && PredHasUncondBr && !PredHasReturn &&
+                 PredTerms[0]->isBranch() && !PredTerms[0]->isIndirectBranch() &&
+                 PredTerms[0]->getNumOperands() >= 1 &&
+                 PredTerms[0]->getOperand(0).isMBB() &&
+                 PredTerms[0]->getOperand(0).getMBB() == &TgtBB) {
+        UncondBr = PredTerms[0];
+      } else {
         continue;
+      }
 
-      MachineInstr *UncondBr = PredTerms[0];
       bool HasOtherRef = false;
       for (const MachineInstr &PMI : *PredBB) {
         if (&PMI == UncondBr)
@@ -12794,10 +13040,23 @@ bool IA64VLIWBundlerScheduler::tailDuplicateTinyJumpTargets() {
       const bool PureTrampoline = (TgtInsts.size() == 1);
       const bool SinglePredMerge =
           (TgtBB.pred_size() == 1 && CanEraseTgtIfEmpty);
-      if (!ZeroDepSingleCyclePack && !PureTrampoline && !SinglePredMerge)
-        continue;
+      if (UncondBr) {
+        if (!ZeroDepSingleCyclePack && !PureTrampoline && !SinglePredMerge)
+          continue;
+      } else {
+        // Fallthrough predecessor: require single-pred merge (erases TgtBB) or
+        // strictly zero bundle growth in PredBB (`TailOps + TgtSlotCost <= 3`,
+        // guaranteed to fit inside PredBB's existing final bundle) with zero
+        // cycle split.
+        const bool ZeroBundleGrowthFT =
+            ZeroDepSingleCyclePack && TailOps > 0 &&
+            (TailOps + TgtSlotCost <= 3U);
+        if (!SinglePredMerge && !ZeroBundleGrowthFT)
+          continue;
+      }
 
-      MachineBasicBlock::iterator InsertPos = UncondBr->getIterator();
+      MachineBasicBlock::iterator InsertPos =
+          UncondBr ? UncondBr->getIterator() : PredBB->end();
       for (const MachineInstr *OrigMI : TgtInsts) {
         MachineInstr *Clone = MF.CloneMachineInstr(OrigMI);
         for (MachineOperand &MO : Clone->operands()) {
@@ -12806,7 +13065,8 @@ bool IA64VLIWBundlerScheduler::tailDuplicateTinyJumpTargets() {
         }
         PredBB->insert(InsertPos, Clone);
       }
-      UncondBr->eraseFromParent();
+      if (UncondBr)
+        UncondBr->eraseFromParent();
 
       PredBB->removeSuccessor(&TgtBB);
       for (const auto &[Succ, Prob] : TgtSuccs) {
@@ -12951,13 +13211,17 @@ bool IA64VLIWBundlerScheduler::tailDuplicateTinyEpilogues() {
 
     const unsigned EpiOps = static_cast<unsigned>(EpiInsts.size());
     bool EpiDefinesR12 = false;
+    bool EpiHasNonFixedSpRestore = false;
     unsigned EpiI0Only = 0;
     for (const MachineInstr *EMI : EpiInsts) {
       if (IA64::getSlotClass(EMI->getDesc().TSFlags) == IA64::SlotI0Only)
         ++EpiI0Only;
       if (EMI->getFlag(MachineInstr::FrameDestroy) &&
-          EMI->definesRegister(IA64::R12, &TRI))
+          EMI->definesRegister(IA64::R12, &TRI)) {
         EpiDefinesR12 = true;
+        if (!isFixedFrameSpRestore(*EMI))
+          EpiHasNonFixedSpRestore = true;
+      }
     }
 
     struct EpiPredCand {
@@ -13088,7 +13352,10 @@ bool IA64VLIWBundlerScheduler::tailDuplicateTinyEpilogues() {
             }
           }
           Crit = std::max(Crit, Est);
-          if (TMI->mayLoadOrStore()) {
+          const bool BlocksR12 =
+              isOrderedMemoryOp(*TMI, TII) || isFullOrderBarrier(*TMI) ||
+              (EpiHasNonFixedSpRestore && TMI->mayLoadOrStore());
+          if (BlocksR12) {
             AnyMem = true;
             MaxMemEst = std::max(MaxMemEst, Est);
           }
@@ -13276,6 +13543,75 @@ bool IA64VLIWBundlerScheduler::hoistAcrossBranchesGlobal(
     return false;
   };
 
+  // Detect whether a single-predecessor layout fallthrough SuccBB consists of
+  // <= 2 pure leading ops followed strictly by 1..2 packable UnitB branches
+  // (direct br.cond or br.cloop) that foldEmptyBranchTrampolines /
+  // foldEarlyExitBranchAndCountedLoops will fold into PredBB once the leading
+  // ops are hoisted. Returns the number of trailing branches to reserve (0 if
+  // ineligible).
+  auto countFoldableFallthroughBranches =
+      [&](const MachineBasicBlock &PredBB, const MachineBasicBlock &SuccBB,
+          ArrayRef<MachineInstr *> Terms, bool HasUncondBr,
+          bool HasReturn) -> unsigned {
+    if (!EnableFoldEmptyTrampolines || Terms.empty() || HasUncondBr ||
+        HasReturn || Terms.size() >= Limits.MaxB ||
+        !PredBB.isLayoutSuccessor(&SuccBB) ||
+        PredBB.hasEHPadSuccessor() || SuccBB.hasEHPadSuccessor() ||
+        SuccBB.pred_size() != 1 || SuccBB.hasAddressTaken() ||
+        SuccBB.isInlineAsmBrIndirectTarget() ||
+        SuccBB.getAlignment() > Align(16) ||
+        (MLI && MLI->isLoopHeader(&SuccBB)))
+      return 0;
+    for (const MachineInstr *TMI : Terms) {
+      if (TMI->isBranch() && TMI->getNumOperands() >= 1 &&
+          TMI->getOperand(0).isMBB() &&
+          TMI->getOperand(0).getMBB() == &SuccBB)
+        return 0;
+    }
+    unsigned LeadOps = 0;
+    bool SawBranch = false;
+    bool SawCloop = false;
+    bool SawUncond = false;
+    SmallVector<MachineInstr *, 2> SuccBrs;
+    for (const MachineInstr &MI : SuccBB) {
+      if (MI.isDebugInstr() || MI.isKill())
+        continue;
+      if (MI.isMetaInstruction() || MI.isCFIInstruction() || MI.isPosition() ||
+          MI.isEHLabel() || isHardRegionBarrier(MI) ||
+          MI.getOpcode() == IA64::STOP || MI.getOpcode() == IA64::STOP_TERM ||
+          MI.getFlag(MachineInstr::FrameSetup) ||
+          MI.getFlag(MachineInstr::FrameDestroy) || SawUncond)
+        return 0;
+      if (isPackableCountedLoopBranch(MI)) {
+        if (SawBranch)
+          return 0;
+        SawBranch = true;
+        SawCloop = true;
+        SuccBrs.push_back(const_cast<MachineInstr *>(&MI));
+      } else if (isPackableDirectUnitBBranch(MI)) {
+        bool IsUncond = (extractInstQP(MI) == IA64::P0);
+        if (SawCloop && (!IsUncond || SuccBrs.size() != 1))
+          return 0;
+        SawBranch = true;
+        if (IsUncond)
+          SawUncond = true;
+        SuccBrs.push_back(const_cast<MachineInstr *>(&MI));
+      } else {
+        if (SawBranch || MI.isBranch() || MI.isCall() || MI.isReturn() ||
+            MI.isTerminator() || MI.isPseudo() || MI.mayStore() ||
+            ++LeadOps > 2)
+          return 0;
+      }
+      if (Terms.size() + SuccBrs.size() > Limits.MaxB)
+        return 0;
+    }
+    if (SuccBrs.empty() || LeadOps == 0)
+      return 0;
+    if (!verifyBranchOnlyBlockSuccessors(SuccBB, SuccBrs, SawUncond, MF))
+      return 0;
+    return static_cast<unsigned>(SuccBrs.size());
+  };
+
   DenseMap<const MachineInstr *, unsigned> HoistHops;
   SmallPtrSet<MachineBasicBlock *, 32> ModifiedMBBs;
   const BranchProbability MinSpecProb(CrossBranchMinProbPct, 100);
@@ -13329,16 +13665,20 @@ bool IA64VLIWBundlerScheduler::hoistAcrossBranchesGlobal(
                        return A.second > B.second;
                      });
 
-    // Reserve 1 slot if PredBB's layout fallthrough starts with an eligible
-    // br.call so we don't crowd out `(p) br.cond | br.call` in a 6-op cycle.
+    // Reserve slots if PredBB's layout fallthrough starts with an eligible
+    // br.call or foldable trailing branch trampoline so we don't crowd out
+    // `(p) br.cond | br.call` / `(p) br.cond | br.cond` in a 6-op cycle.
     unsigned ReservedCallSlots = 0;
     for (auto [SuccBB, Prob] : CandSuccs) {
       (void)Prob;
       if (succStartsWithCoIssueCall(*PredBB, *SuccBB, PreviewTerms,
                                     PreviewUncond)) {
-        ReservedCallSlots = 1;
-        break;
+        ReservedCallSlots = std::max(ReservedCallSlots, 1U);
       }
+      unsigned FoldBrs = countFoldableFallthroughBranches(
+          *PredBB, *SuccBB, PreviewTerms, PreviewUncond, PreviewRet);
+      if (FoldBrs > 0)
+        ReservedCallSlots = std::max(ReservedCallSlots, FoldBrs);
     }
 
     PredTailSummary Pred(TRI);
@@ -13370,6 +13710,10 @@ bool IA64VLIWBundlerScheduler::hoistAcrossBranchesGlobal(
       const bool SuccEndsWithCoIssueCall =
           succStartsWithCoIssueCall(*PredBB, *SuccBB, Pred.Terms,
                                     Pred.HasUncondBr);
+      const bool SuccEndsWithFoldableBr =
+          countFoldableFallthroughBranches(*PredBB, *SuccBB, Pred.Terms,
+                                           Pred.HasUncondBr,
+                                           Pred.HasReturn) > 0;
       SmallVector<const MachineInstr *, 16> SuccLeadInsts;
       const MachineInstr *SuccFirstBrOrCall = nullptr;
       for (const MachineInstr &SMI : *SuccBB) {
@@ -13586,7 +13930,8 @@ bool IA64VLIWBundlerScheduler::hoistAcrossBranchesGlobal(
         }
 
         if (SuccFirstBrOrCall && !SuccEndsWithCoIssueCall &&
-            RemainingSuccLeadOps <= 2 && !feedsRealConsumerInSucc(MI)) {
+            !SuccEndsWithFoldableBr && RemainingSuccLeadOps <= 2 &&
+            !feedsRealConsumerInSucc(MI)) {
           recordSkipped(MI);
           continue;
         }
@@ -14540,9 +14885,11 @@ bool IA64VLIWBundlerScheduler::run() {
                                 HasAnyControlSpecFP, AllowHighFRRename))
       Changed = true;
 
-    // Fold fallthrough branch trampolines newly emptied by cross-branch and
-    // join-block hoisting into multi-way .mbb/.bbb branch cycles.
+    // Fold fallthrough branch trampolines and leaf returns newly emptied by
+    // cross-branch and join-block hoisting into multi-way .mbb/.bbb cycles.
     if (foldEmptyBranchTrampolines())
+      Changed = true;
+    if (foldLeafReturns())
       Changed = true;
 
     for (MachineBasicBlock &MBB : MF) {
