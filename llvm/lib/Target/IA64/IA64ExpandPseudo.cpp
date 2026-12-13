@@ -2105,7 +2105,8 @@ static bool runIA64ExpandPseudo(MachineFunction &MF) {
               unsigned FwdOpc = Fwd->getOpcode();
               if (Fwd->isInlineAsm() || FwdOpc == IA64::MOV_FROM_PR ||
                   FwdOpc == IA64::PSEUDO_PR_SAVE ||
-                  FwdOpc == IA64::PSEUDO_GETREG)
+                  FwdOpc == IA64::PSEUDO_GETREG ||
+                  IA64::isModSchedBranch(Fwd->getDesc().TSFlags))
                 return false;
               if (Fwd->readsRegister(PReg, TRI))
                 return false;
@@ -2129,6 +2130,13 @@ static bool runIA64ExpandPseudo(MachineFunction &MF) {
 
           if (P1.getReg().isPhysical() && P2.getReg().isPhysical() &&
               P1.getReg() != IA64::P0 && P2.getReg() != IA64::P0) {
+            // Never rewrite rotating predicate targets (p16..p63) in functions
+            // with rotating SWP kernels: cross-stage consumers read p(k+delta)
+            // after br.ctop/br.wtop rotation, so p(k) has no direct use in MBB.
+            const bool HasRotSWP = IA64MFI->getHasRotatingSWP();
+            auto isRotPred = [&](Register R) {
+              return HasRotSWP && R >= IA64::P16 && R <= IA64::P63;
+            };
             const bool IsParCmp =
                 IA64::getParallelCmpKind(MI.getDesc().TSFlags) !=
                 IA64::ParCmpNone;
@@ -2143,15 +2151,17 @@ static bool runIA64ExpandPseudo(MachineFunction &MF) {
                   MI.removeOperand(Idx);
               }
             };
-            if (P1.isDead() || isPredUnusedAfter(P1.getReg().asMCReg())) {
+            if (!isRotPred(P1.getReg()) &&
+                (P1.isDead() || isPredUnusedAfter(P1.getReg().asMCReg()))) {
               Register OldP1 = P1.getReg();
               P1.setReg(IA64::P0);
               P1.setIsDead(true);
               P1.setIsRenamable(false);
               dropImplicitPreservationUse(OldP1);
               Changed = true;
-            } else if (P2.isDead() ||
-                       isPredUnusedAfter(P2.getReg().asMCReg())) {
+            } else if (!isRotPred(P2.getReg()) &&
+                       (P2.isDead() ||
+                        isPredUnusedAfter(P2.getReg().asMCReg()))) {
               Register OldP2 = P2.getReg();
               P2.setReg(IA64::P0);
               P2.setIsDead(true);

@@ -81,9 +81,7 @@ public:
   bool enablePostRAMachineScheduler() const override { return false; }
   bool enableMachinePipeliner() const override;
   bool enableWindowScheduler() const override { return false; }
-  bool useDFAforSMS() const override {
-    return getInstrItineraryData() && !getInstrItineraryData()->isEmpty();
-  }
+  bool useDFAforSMS() const override { return false; }
   bool useAA() const override { return true; }
 
   void overrideSchedPolicy(MachineSchedPolicy &Policy,
