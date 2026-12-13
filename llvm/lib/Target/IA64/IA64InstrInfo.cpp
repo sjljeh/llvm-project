@@ -2022,17 +2022,6 @@ bool IA64InstrInfo::isReMaterializableImpl(const MachineInstr &MI) const {
 
   const MachineFunction &MF = *MI.getMF();
   const MachineRegisterInfo &MRI = MF.getRegInfo();
-  const auto *IA64MFI = MF.getInfo<IA64MachineFunctionInfo>();
-  auto isGPInvariant = [&]() {
-    if (Subtarget.hasConstantGP())
-      return true;
-    if (IA64MFI && IA64MFI->getExpandedPseudos())
-      return false;
-    // On ELF Itanium C++ EH, an invoke landing pad may enter with clobbered gp.
-    if (Subtarget.isTargetELF() && MF.getFunction().hasPersonalityFn())
-      return false;
-    return MRI.isConstantPhysReg(IA64::R1);
-  };
 
   if (Opc == IA64::PSEUDO_LOAD_GLOBAL_ADDR) {
     if (MI.getNumOperands() < 2)
@@ -2043,7 +2032,7 @@ bool IA64InstrInfo::isReMaterializableImpl(const MachineInstr &MI) const {
         Flags == IA64II::MO_DTPREL)
       return true;
     if (Flags == IA64II::MO_GPREL)
-      return isGPInvariant();
+      return RI.isCallerPreservedPhysReg(IA64::R1, MF);
     return false;
   }
   if (Opc == IA64::PSEUDO_LOAD_FPTR)
@@ -2072,6 +2061,18 @@ bool IA64InstrInfo::isAsCheapAsAMove(const MachineInstr &MI) const {
     return MI.getNumOperands() >= 2 &&
            MI.getOperand(1).getTargetFlags() == IA64II::MO_GPREL;
   return MI.isAsCheapAsAMove();
+}
+
+bool IA64InstrInfo::isIgnorableUse(const MachineInstr &MI,
+                                   unsigned OpIdx) const {
+  const MachineOperand &MO = MI.getOperand(OpIdx);
+  if (!MO.isReg() || !MO.isUse() || MO.getReg() != IA64::R1)
+    return false;
+  unsigned Opc = MI.getOpcode();
+  if (Opc != IA64::PSEUDO_LOAD_GLOBAL_ADDR && Opc != IA64::PSEUDO_LOAD_FPTR)
+    return false;
+  const MachineFunction *MF = MI.getMF();
+  return MF && RI.isCallerPreservedPhysReg(IA64::R1, *MF);
 }
 
 bool IA64InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {

@@ -391,20 +391,33 @@ static bool isSmallCOFFGlobal(const GlobalValue *GV, const TargetMachine &TM) {
     return false;
   const auto *GVar = dyn_cast<GlobalVariable>(GV);
   if (!GVar || GVar->isThreadLocal() || GVar->hasDLLImportStorageClass() ||
-      GVar->hasComdat() || GVar->hasExternalWeakLinkage())
+      GVar->hasExternalWeakLinkage())
     return false;
   if (GVar->hasSection()) {
+    if (GVar->hasComdat())
+      return false;
     StringRef Sec = GVar->getSection();
     return Sec == ".sdata" || Sec == ".srdata" || Sec == ".srodata" ||
            Sec == ".sbss";
   }
-  if (!GVar->hasInitializer() || !GVar->isStrongDefinitionForLinker())
+  AttributeSet Attrs = GVar->getAttributes();
+  if (Attrs.hasAttribute("bss-section") || Attrs.hasAttribute("data-section") ||
+      Attrs.hasAttribute("relro-section") ||
+      Attrs.hasAttribute("rodata-section"))
+    return false;
+  if (!GVar->hasInitializer())
     return false;
   if (GVar->isConstant() && GVar->getInitializer()->needsRelocation())
     return false;
   const auto *TLOF = static_cast<const IA64WinCOFFTargetObjectFile *>(
       TM.getObjFileLowering());
-  return TLOF && TLOF->isGlobalInSmallSection(GVar, TM);
+  if (!TLOF)
+    return false;
+  if (GVar->hasComdat())
+    return TLOF->isSmallReadOnlyComdat(GVar);
+  if (!GVar->isStrongDefinitionForLinker())
+    return false;
+  return TLOF->isGlobalInSmallSection(GVar, TM);
 }
 
 static MCRegister mapInRegToOutReg(MCRegister Reg) {

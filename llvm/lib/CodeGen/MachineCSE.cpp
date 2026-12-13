@@ -812,11 +812,18 @@ bool MachineCSEImpl::isPRECandidate(MachineInstr *MI,
     return false;
 
   for (const MachineOperand &MO : MI->operands()) {
-    if (MO.isReg() && !MO.getReg().isVirtual()) {
+    if (MO.isReg() && MO.getReg() && !MO.getReg().isVirtual()) {
       if (MO.isDef())
         return false;
-      else
-        PhysRefs.insert(MO.getReg());
+      // Do not consult TII->isIgnorableUse here: unlike CSE against an existing
+      // dominating definition or sinking/rematerialization, PRE hoists and
+      // synthesizes a new instruction into a common dominator where an
+      // ignorable physical register (such as AMDGPU $exec) may hold a
+      // different value.
+      MCRegister Reg = MO.getReg().asMCReg();
+      if (!TRI->isCallerPreservedPhysReg(Reg, *MI->getMF()) &&
+          !(MRI->reservedRegsFrozen() && MRI->isConstantPhysReg(Reg)))
+        PhysRefs.insert(Reg);
     }
   }
 
