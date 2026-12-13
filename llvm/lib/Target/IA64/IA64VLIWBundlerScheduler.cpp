@@ -691,6 +691,7 @@ struct DAGNode {
   bool IsIntPredWriter = false;
   bool IsFPPredWriter = false;
   bool IsMovToBR = false;
+  bool IsIndirectBrTargetMov = false;
   bool IsCheckLoad = false;
   bool IsFrameSetup = false;
   bool IsFrameDestroy = false;
@@ -700,6 +701,7 @@ struct DAGNode {
 
   unsigned SchedLatency = 1;
   unsigned Height = 0;
+  unsigned BTargetHeight = 0;
   unsigned MinCycle = 0;
   unsigned LatencyReadyCycle = 0;
   unsigned ScheduledCycle = 0;
@@ -1508,6 +1510,17 @@ void RegionDAG::build(ArrayRef<MachineInstr *> Insts,
     return false;
   };
 
+  auto isInvariantPureLoad = [](const MachineInstr &LoadMI) -> bool {
+    if (!LoadMI.mayLoad() || LoadMI.mayStore() || LoadMI.memoperands_empty())
+      return false;
+    for (const MachineMemOperand *MMO : LoadMI.memoperands()) {
+      if (!MMO->isLoad() || MMO->isStore() || !MMO->isInvariant() ||
+          !MMO->isUnordered() || MMO->isVolatile())
+        return false;
+    }
+    return true;
+  };
+
   for (unsigned I = 0; I < N; ++I) {
     const MachineInstr &MI = *Insts[I];
     const DAGNode &CurN = Nodes[I];
@@ -1535,11 +1548,12 @@ void RegionDAG::build(ArrayRef<MachineInstr *> Insts,
     if (IsALATNonStore) {
       if (HasOrderedMem)
         addEdge(LastOrderedMem, I, 1U, /*IsDataDep=*/false);
+      const bool CurInvLoad = isInvariantPureLoad(MI);
       for (unsigned S : PrevStores) {
         if (canSuppressViaPPG(S, I))
           continue;
         if (CurN.ALAT == IA64::ALAT_Alloc) {
-          if (Insts[S]->mayAlias(BatchAA, MI, /*UseTBAA=*/true))
+          if (!CurInvLoad && Insts[S]->mayAlias(BatchAA, MI, /*UseTBAA=*/true))
             addEdge(S, I, 1U, /*IsDataDep=*/false);
         } else {
           // Hardware ALAT RAW: st -> ld.c / chk.a / invala* always requires ;;.
@@ -1582,7 +1596,7 @@ void RegionDAG::build(ArrayRef<MachineInstr *> Insts,
           addEdge(S, I, /*Latency=*/0, /*IsDataDep=*/false);
       }
       for (unsigned L : PrevLoads) {
-        if (!canSuppressViaPPG(L, I) &&
+        if (!canSuppressViaPPG(L, I) && !isInvariantPureLoad(*Insts[L]) &&
             Insts[L]->mayAlias(BatchAA, MI, /*UseTBAA=*/true))
           addEdge(L, I, /*Latency=*/0, /*IsDataDep=*/false);
       }
@@ -1590,14 +1604,16 @@ void RegionDAG::build(ArrayRef<MachineInstr *> Insts,
     } else if (MI.mayLoad()) {
       if (HasOrderedMem)
         addEdge(LastOrderedMem, I, 1U, /*IsDataDep=*/false);
-      for (unsigned S : PrevStores) {
-        if (!canSuppressViaPPG(S, I) &&
-            Insts[S]->mayAlias(BatchAA, MI, /*UseTBAA=*/true)) {
-          // Exact same-slot stack spill->reload gets a 1-cycle store-forward
-          // separation; conservative may-alias st->ld executes legally in slot
-          // order within the same cycle (SDM Vol. 3 Ch. 5).
-          unsigned Lat = areSameStackObjectOverlap(*Insts[S], MI) ? 1U : 0U;
-          addEdge(S, I, Lat, /*IsDataDep=*/false);
+      if (!isInvariantPureLoad(MI)) {
+        for (unsigned S : PrevStores) {
+          if (!canSuppressViaPPG(S, I) &&
+              Insts[S]->mayAlias(BatchAA, MI, /*UseTBAA=*/true)) {
+            // Exact same-slot stack spill->reload gets a 1-cycle store-forward
+            // separation; conservative may-alias st->ld executes legally in slot
+            // order within the same cycle (SDM Vol. 3 Ch. 5).
+            unsigned Lat = areSameStackObjectOverlap(*Insts[S], MI) ? 1U : 0U;
+            addEdge(S, I, Lat, /*IsDataDep=*/false);
+          }
         }
       }
       PrevLoads.push_back(I);
@@ -1699,15 +1715,34 @@ void RegionDAG::computeHeights() {
     DAGNode &Node = Nodes[I];
     unsigned H = Node.SchedLatency;
     bool FeedsBr = Node.IsRealBranch;
+    bool IsIndBrTgtMov = false;
+    unsigned BTH = 0;
+    const bool IsNonRetMovToBR =
+        Node.IsMovToBR && !isMovRetToBROpc(Node.MI->getOpcode());
     for (const DAGNode::Edge &E : Node.Succs) {
-      unsigned CandH = Nodes[E.Succ].Height + E.Latency;
+      const DAGNode &SuccN = Nodes[E.Succ];
+      unsigned CandH = SuccN.Height + E.Latency;
       if (CandH > H)
         H = CandH;
-      if (E.IsDataDep && Nodes[E.Succ].FeedsBranch)
+      if (E.IsDataDep && SuccN.FeedsBranch)
         FeedsBr = true;
+      if (E.IsDataDep && E.Latency == 0 && IsNonRetMovToBR &&
+          isIndirectBranchOrCall(*SuccN.MI)) {
+        IsIndBrTgtMov = true;
+        // Model Itanium 2 / Montecito / Poulson 6-cycle B-unit target-resteer
+        // lead time as a scheduling priority boost without distorting true
+        // architectural Node.Height (used for RemainingCrit / stall bounds).
+        BTH = std::max(BTH, SuccN.Height + 6U);
+      }
+      if (E.IsDataDep && !Node.IsRealBranch && !Node.IsFrameSetup &&
+          SuccN.BTargetHeight > 0) {
+        BTH = std::max(BTH, SuccN.BTargetHeight + E.Latency);
+      }
     }
     Node.Height = H;
     Node.FeedsBranch = FeedsBr;
+    Node.IsIndirectBrTargetMov = IsIndBrTgtMov;
+    Node.BTargetHeight = BTH;
   }
 }
 
@@ -3642,8 +3677,10 @@ void IA64VLIWBundlerScheduler::scheduleCyclesOptimized(
         bool ClosesB = (NB.IsRealBranch || NB.MustCloseCycle);
         if (ClosesA != ClosesB)
           return !ClosesA;
-        if (NA.Height != NB.Height)
-          return NA.Height > NB.Height;
+        unsigned EffHA = std::max(NA.Height, NA.BTargetHeight);
+        unsigned EffHB = std::max(NB.Height, NB.BTargetHeight);
+        if (EffHA != EffHB)
+          return EffHA > EffHB;
         return NA.Index < NB.Index;
       });
 
@@ -3857,12 +3894,14 @@ void IA64VLIWBundlerScheduler::scheduleCyclesOptimized(
         unsigned RankB = closingRank(NB);
         if (RankA != RankB)
           return RankA < RankB;
-        // 5. Critical-path Height (longest latency path to exit first), with a
-        //    small SlotI0Only epilogue-restore priority nudge for `mov.ret b0`
+        // 5. Critical-path Height (longest latency path to exit first), with
+        //    BTargetHeight hoisting `mov b6` and its producer chain ahead of
+        //    non-critical argument setup to avoid 6-cycle B-unit resteers, and
+        //    a small SlotI0Only epilogue-restore priority nudge for `mov.ret b0`
         //    (Itanium 2 TAR prefetch lead time + avoiding I0 collision with
-        //    `mov.i ar.pfs`) without ever outranking critical-path ops.
+        //    `mov.i ar.pfs`) without ever outranking longer critical-path ops.
         auto effectiveHeight = [](const DAGNode &N) -> unsigned {
-          unsigned H = N.Height;
+          unsigned H = std::max(N.Height, N.BTargetHeight);
           if (N.IsEarlyEpilogueRestore)
             H += N.IsMovToBR ? 2U : 1U;
           return H;
@@ -4361,6 +4400,25 @@ void IA64VLIWBundlerScheduler::balanceCyclesBeforeDP(
     return true;
   };
 
+  auto isIndirectBrTargetFedInNextCycle = [&](const DAGNode *X,
+                                              unsigned K) -> bool {
+    if (!X->IsIndirectBrTargetMov)
+      return false;
+    for (const DAGNode::Edge &E : X->Succs) {
+      if (E.IsDataDep && E.Latency == 0 && NodeToCycle[E.Succ] == K + 1 &&
+          isIndirectBranchOrCall(*DAG.Nodes[E.Succ].MI))
+        return true;
+    }
+    return false;
+  };
+
+  auto wouldCollapseIndirectBrTarget = [&](unsigned K) -> bool {
+    for (const DAGNode *X : Cycles[K].Ops)
+      if (isIndirectBrTargetFedInNextCycle(X, K))
+        return true;
+    return false;
+  };
+
   // Run up to 2 sweeps so cascading 1-op eliminations converge cleanly in O(M).
   for (unsigned Pass = 0; Pass < 2; ++Pass) {
     bool PassChanged = false;
@@ -4461,7 +4519,12 @@ void IA64VLIWBundlerScheduler::balanceCyclesBeforeDP(
             unsigned MinMergeOps = Allow4Op ? 4U : 5U;
             bool SavesCycle = (MergedPlan.NumBundles == OrigBdls) &&
                               (K0 + K1 >= MinMergeOps) && !AnyLiveOutLoadInC0;
-            if ((SavesBundle || SavesCycle) &&
+            // Preserve `mov b6` separation when C1 already sits in a multi-cycle
+            // latency shadow behind C0 (hoisting is free in hardware cycles).
+            bool BlockShadowB6Collapse =
+                C1.IssueTime > C0.IssueTime + 1 &&
+                wouldCollapseIndirectBrTarget(K);
+            if (!BlockShadowB6Collapse && (SavesBundle || SavesCycle) &&
                 (!(AnyPRWriterInC0 || MergedHasChkS) ||
                  verifySuffix(K + 2, AfterC1Chk))) {
               C1.Ops = std::move(MergedOps);
@@ -4528,7 +4591,10 @@ void IA64VLIWBundlerScheduler::balanceCyclesBeforeDP(
             unsigned MinMergeOps = Allow4Op ? 4U : 5U;
             bool SavesCycle = (MergedPlan.NumBundles == OrigBdls) &&
                               (K0 + K1 >= MinMergeOps);
-            if ((SavesBundle || SavesCycle) &&
+            bool BlockShadowB6Collapse =
+                C1.IssueTime > C0.IssueTime + 1 &&
+                wouldCollapseIndirectBrTarget(K);
+            if (!BlockShadowB6Collapse && (SavesBundle || SavesCycle) &&
                 (!(AnyPRWriterInC1 || MergedHasChkS) ||
                  verifySuffix(K + 2, AfterC0Chk))) {
               C0.Ops = std::move(MergedOps);
@@ -4551,7 +4617,9 @@ void IA64VLIWBundlerScheduler::balanceCyclesBeforeDP(
 
       // 1. Eliminate a 1-op C0 completely by deferring its sole op into C1
       //    without increasing C1's bundle count (saves 1 bundle + 1 cycle).
-      if (!DidMove && K0 == 1 && K1 < MaxCycleOps && canDeferOp(K, 0)) {
+      if (!DidMove && K0 == 1 && K1 < MaxCycleOps && canDeferOp(K, 0) &&
+          !(isIndirectBrTargetFedInNextCycle(C0.Ops[0], K) &&
+            C1.IssueTime > C0.IssueTime + 1)) {
         const DAGNode *X = C0.Ops[0];
         SmallVector<const DAGNode *, MaxCycleOps> NewOps1;
         NewOps1.push_back(X);
@@ -4600,7 +4668,8 @@ void IA64VLIWBundlerScheduler::balanceCyclesBeforeDP(
       if (!DidMove && C0.Plan.NumBundles == 2 && K0 >= 2 && K0 <= 4 &&
           K1 < MaxCycleOps) {
         for (unsigned I = 0; I < K0; ++I) {
-          if (!canDeferOp(K, I))
+          if (!canDeferOp(K, I) ||
+              isIndirectBrTargetFedInNextCycle(C0.Ops[I], K))
             continue;
           const DAGNode *X = C0.Ops[I];
           SmallVector<const DAGNode *, MaxCycleOps> NewOps0;
@@ -4632,35 +4701,40 @@ void IA64VLIWBundlerScheduler::balanceCyclesBeforeDP(
 
       // 4. Shrink a 2-bundle C1 (2..4 ops) down to 1 bundle by pulling 1 op up
       //    into C0 without growing C0's bundle count (saves 1 full bundle).
+      //    Try indirect-branch `mov b6` ops first to increase B-unit lead time.
       if (!DidMove && C1.Plan.NumBundles == 2 && K1 >= 2 && K1 <= 4 &&
           K0 < MaxCycleOps) {
-        for (unsigned I = 0; I < K1; ++I) {
-          if (!canPullUpOp(K, I))
-            continue;
-          const DAGNode *Y = C1.Ops[I];
-          SmallVector<const DAGNode *, MaxCycleOps> NewOps0(C0.Ops.begin(),
-                                                            C0.Ops.end());
-          NewOps0.push_back(Y);
-          SmallVector<const DAGNode *, MaxCycleOps> NewOps1;
-          for (unsigned J = 0; J < K1; ++J)
-            if (J != I)
-              NewOps1.push_back(C1.Ops[J]);
-          CyclePlan NewPlan0, NewPlan1;
-          IA64MCChecker AfterC0Chk, AfterC1Chk;
-          if (tryBuildCycle(NewOps0, RunningChk, NewPlan0, AfterC0Chk) &&
-              NewPlan0.NumBundles <= C0.Plan.NumBundles &&
-              tryBuildCycle(NewOps1, AfterC0Chk, NewPlan1, AfterC1Chk) &&
-              NewPlan1.NumBundles == 1 &&
-              (!Y->WritesAnyPR || verifySuffix(K + 2, AfterC1Chk))) {
-            C0.Ops = std::move(NewOps0);
-            C0.Plan = NewPlan0;
-            C1.Ops = std::move(NewOps1);
-            C1.Plan = NewPlan1;
-            NodeToCycle[Y->Index] = K;
-            ++NumCycleBalanceMoves;
-            PassChanged = true;
-            DidMove = true;
-            break;
+        for (unsigned Phase = 0; Phase < 2 && !DidMove; ++Phase) {
+          for (unsigned I = 0; I < K1; ++I) {
+            if ((Phase == 0) != C1.Ops[I]->IsIndirectBrTargetMov)
+              continue;
+            if (!canPullUpOp(K, I))
+              continue;
+            const DAGNode *Y = C1.Ops[I];
+            SmallVector<const DAGNode *, MaxCycleOps> NewOps0(C0.Ops.begin(),
+                                                              C0.Ops.end());
+            NewOps0.push_back(Y);
+            SmallVector<const DAGNode *, MaxCycleOps> NewOps1;
+            for (unsigned J = 0; J < K1; ++J)
+              if (J != I)
+                NewOps1.push_back(C1.Ops[J]);
+            CyclePlan NewPlan0, NewPlan1;
+            IA64MCChecker AfterC0Chk, AfterC1Chk;
+            if (tryBuildCycle(NewOps0, RunningChk, NewPlan0, AfterC0Chk) &&
+                NewPlan0.NumBundles <= C0.Plan.NumBundles &&
+                tryBuildCycle(NewOps1, AfterC0Chk, NewPlan1, AfterC1Chk) &&
+                NewPlan1.NumBundles == 1 &&
+                (!Y->WritesAnyPR || verifySuffix(K + 2, AfterC1Chk))) {
+              C0.Ops = std::move(NewOps0);
+              C0.Plan = NewPlan0;
+              C1.Ops = std::move(NewOps1);
+              C1.Plan = NewPlan1;
+              NodeToCycle[Y->Index] = K;
+              ++NumCycleBalanceMoves;
+              PassChanged = true;
+              DidMove = true;
+              break;
+            }
           }
         }
       }
@@ -4671,10 +4745,12 @@ void IA64VLIWBundlerScheduler::balanceCyclesBeforeDP(
       if (!DidMove && C0.Plan.NumBundles == 2 && C1.Plan.NumBundles == 1 &&
           (K0 == 4 || K0 == 5) && K1 == 1) {
         for (unsigned I = 0; I < K0 && !DidMove; ++I) {
-          if (!canDeferOp(K, I))
+          if (!canDeferOp(K, I) ||
+              isIndirectBrTargetFedInNextCycle(C0.Ops[I], K))
             continue;
           for (unsigned J = I + 1; J < K0; ++J) {
-            if (!canDeferOp(K, J))
+            if (!canDeferOp(K, J) ||
+                isIndirectBrTargetFedInNextCycle(C0.Ops[J], K))
               continue;
             const DAGNode *XI = C0.Ops[I];
             const DAGNode *XJ = C0.Ops[J];

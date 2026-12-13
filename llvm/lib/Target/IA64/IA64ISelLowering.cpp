@@ -21,7 +21,9 @@
 #include "IA64TargetMachine.h"
 #include "IA64TargetObjectFile.h"
 #include "MCTargetDesc/IA64BaseInfo.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/CodeGen/CallingConvLower.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -40,6 +42,7 @@
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicsIA64.h"
+#include "llvm/IR/Operator.h"
 #include "llvm/IR/Type.h"
 #include "llvm/MC/MCExpr.h"
 #include "llvm/Support/Alignment.h"
@@ -64,6 +67,11 @@ static cl::opt<bool> IA64AvoidStraightLinePostIncStore(
     cl::desc("Avoid folding single-stream post-increment stores on straight-line "
              "multi-store bursts so IA64PostIncFold can emit dual-stream "
              "post-increment"));
+
+static cl::opt<unsigned> IA64MinJumpTableEntries(
+    "ia64-min-jump-table-entries", cl::init(6), cl::Hidden,
+    cl::desc("Minimum number of switch cases before IA-64 emits an indirect "
+             "jump table (use this flag to override down to 4 on IA-64)"));
 
 //===----------------------------------------------------------------------===//
 // Intel SCRA Calling Convention Helpers (invoked by IA64GenCallingConv.inc)
@@ -424,6 +432,88 @@ static MCRegister mapInRegToOutReg(MCRegister Reg) {
   if (Reg >= IA64::R32 && Reg <= IA64::R39)
     return IA64::OUT0 + (Reg - IA64::R32);
   return Reg;
+}
+
+/// Return true if every underlying object of \p V is provably immutable in
+/// LLVM IR (a Function or constant GlobalVariable), so loading its 16-byte
+/// `{ EntryVA, CalleeGP }` procedure descriptor is unconditionally invariant.
+static bool isProvablyImmutableDescriptor(const Value *V) {
+  if (!V)
+    return false;
+  SmallVector<const Value *, 4> Objs;
+  getUnderlyingObjects(V, Objs);
+  if (Objs.empty())
+    return false;
+  for (const Value *Obj : Objs) {
+    if (isa<Function>(Obj))
+      continue;
+    if (const auto *GV = dyn_cast<GlobalVariable>(Obj); GV && GV->isConstant())
+      continue;
+    return false;
+  }
+  return true;
+}
+
+/// Return true if \p V (or any of its underlying objects) may refer to a
+/// locally constructed or mutated function descriptor (alloca, call-allocated
+/// trampoline, inttoptr, non-constant global, or any pointer with a write or
+/// data-escape use in IR). Used as a defense-in-depth guard even when
+/// `+invariant-function-descriptors` is enabled.
+static bool mayBeLocallyConstructedDescriptor(const Value *V) {
+  if (!V)
+    return true;
+  SmallVector<const Value *, 4> Objs;
+  getUnderlyingObjects(V, Objs);
+  if (Objs.empty())
+    return true;
+
+  auto hasWriteOrDataEscapeUse = [](const Value *Root) -> bool {
+    SmallVector<const Value *, 8> Worklist{Root};
+    SmallPtrSet<const Value *, 16> Visited{Root};
+    while (!Worklist.empty() && Visited.size() <= 32) {
+      const Value *Cur = Worklist.pop_back_val();
+      for (const Use &U : Cur->uses()) {
+        const User *Usr = U.getUser();
+        if (isa<StoreInst>(Usr) || isa<AtomicRMWInst>(Usr) ||
+            isa<AtomicCmpXchgInst>(Usr) || isa<MemIntrinsic>(Usr) ||
+            isa<PtrToIntOperator>(Usr))
+          return true;
+        if (const auto *CB = dyn_cast<CallBase>(Usr)) {
+          if (!CB->isCallee(&U))
+            return true;
+          continue;
+        }
+        if (isa<GEPOperator>(Usr) || isa<BitCastOperator>(Usr) ||
+            isa<AddrSpaceCastOperator>(Usr) || isa<PHINode>(Usr) ||
+            isa<SelectInst>(Usr)) {
+          if (Visited.insert(Usr).second)
+            Worklist.push_back(Usr);
+        }
+      }
+    }
+    return Visited.size() > 32;
+  };
+
+  if (hasWriteOrDataEscapeUse(V))
+    return true;
+
+  for (const Value *Obj : Objs) {
+    if (isa<Function>(Obj))
+      continue;
+    if (const auto *GV = dyn_cast<GlobalVariable>(Obj)) {
+      if (GV->isConstant())
+        continue;
+      return true;
+    }
+    if (isa<AllocaInst>(Obj) || isa<CallBase>(Obj) ||
+        Operator::getOpcode(Obj) == Instruction::IntToPtr ||
+        isa<GEPOperator>(Obj) || isa<BitCastOperator>(Obj) ||
+        isa<AddrSpaceCastOperator>(Obj) || isa<ConstantExpr>(Obj))
+      return true;
+    if (Obj != V && hasWriteOrDataEscapeUse(Obj))
+      return true;
+  }
+  return false;
 }
 
 //===----------------------------------------------------------------------===//
@@ -1828,6 +1918,7 @@ SDValue IA64TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
 
   // Classify direct vs. indirect call target.
   bool IsDirect = false;
+  bool IsDLLImport = false;
   if (auto *G = dyn_cast<GlobalAddressSDNode>(Callee)) {
     if (G->getOffset() == 0) {
       const GlobalValue *GV = G->getGlobal();
@@ -1838,6 +1929,7 @@ SDValue IA64TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
                                                     IA64II::MO_DLLIMPORT);
         Callee = DAG.getNode(IA64ISD::LOAD_FPTR, DL, MVT::i64, ImpSym);
         IsDirect = false;
+        IsDLLImport = true;
       } else {
         Callee = DAG.getTargetGlobalAddress(GV, DL, MVT::i64, 0,
                                             IA64II::MO_CALL_TARGET);
@@ -1868,8 +1960,29 @@ SDValue IA64TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
     Ops.push_back(InGlue);
 
   SDVTList NodeTys = DAG.getVTList(MVT::Other, MVT::Glue);
-  unsigned CallOpc = IsDirect ? IA64ISD::CALL : IA64ISD::CALL_IND;
-  Chain = DAG.getNode(CallOpc, DL, NodeTys, Ops);
+  if (IsDirect) {
+    Chain = DAG.getNode(IA64ISD::CALL, DL, NodeTys, Ops);
+  } else {
+    // Attach a descriptor-load MachineMemOperand referencing the called value
+    // so post-RA scheduling can hoist `ld8 EntryReg = [Fptr]` + `mov b6` above
+    // unrelated stores in the same block while preserving exact aliasing
+    // against dynamically constructed function descriptors.
+    uint64_t DescBytes =
+        (Subtarget.hasConstantGP() || Subtarget.hasAutoPIC()) ? 8 : 16;
+    const Value *CalledVal = CLI.CB ? CLI.CB->getCalledOperand() : nullptr;
+    MachinePointerInfo DescMPI(CalledVal);
+    MachineMemOperand::Flags DescFlags = MachineMemOperand::MOLoad;
+    if (IsDLLImport || isProvablyImmutableDescriptor(CalledVal)) {
+      DescFlags |= MachineMemOperand::MOInvariant;
+    } else if (Subtarget.hasInvariantFunctionDescriptors() &&
+               !mayBeLocallyConstructedDescriptor(CalledVal)) {
+      DescFlags |= MachineMemOperand::MOInvariant;
+    }
+    MachineMemOperand *DescMMO =
+        MF.getMachineMemOperand(DescMPI, DescFlags, DescBytes, Align(8));
+    Chain = DAG.getMemIntrinsicNode(IA64ISD::CALL_IND, DL, NodeTys, Ops,
+                                    MVT::i64, DescMMO);
+  }
   InGlue = Chain.getValue(1);
 
   Chain = DAG.getCALLSEQ_END(Chain, NumBytes, 0, InGlue, DL);
@@ -2166,6 +2279,20 @@ SDValue IA64TargetLowering::lowerConstantPool(SDValue Op,
     Target = DAG.getTargetConstantPool(N->getConstVal(), MVT::i64,
                                        N->getAlign(), N->getOffset(), Flags);
   return DAG.getNode(IA64ISD::LOAD_GLOBAL_ADDR, DL, MVT::i64, Target);
+}
+
+unsigned IA64TargetLowering::getMinimumJumpTableEntries() const {
+  // On IA-64, switches with < 6 cases lower to compact 2-3 cycle compare-and-
+  // branch cascades that pack into multi-way .mbb/.bbb bundles with zero memory
+  // loads, zero .rdata/.rodata table storage, and zero indirect-branch
+  // target-resteer flushes. Honor explicit -ia64-min-jump-table-entries
+  // overrides (including 4) and non-default generic -min-jump-table-entries.
+  if (IA64MinJumpTableEntries.getNumOccurrences() > 0)
+    return IA64MinJumpTableEntries;
+  unsigned BaseMin = TargetLoweringBase::getMinimumJumpTableEntries();
+  if (BaseMin != 4)
+    return BaseMin;
+  return IA64MinJumpTableEntries;
 }
 
 unsigned IA64TargetLowering::getJumpTableEncoding() const {

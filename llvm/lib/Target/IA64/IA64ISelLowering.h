@@ -231,6 +231,7 @@ public:
   bool hasInlineStackProbe(const MachineFunction &MF) const override;
   unsigned getStackProbeSize(const MachineFunction &MF) const;
 
+  unsigned getMinimumJumpTableEntries() const override;
   unsigned getJumpTableEncoding() const override;
   bool isJumpTableRelative() const override;
   SDValue getPICJumpTableRelocBase(SDValue Table,

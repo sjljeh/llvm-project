@@ -34,6 +34,7 @@
 #include "llvm/Target/TargetMachine.h"
 #include <array>
 #include <cassert>
+#include <limits>
 
 #define DEBUG_TYPE "ia64-expand-pseudo"
 
@@ -1372,44 +1373,153 @@ static bool runIA64ExpandPseudo(MachineFunction &MF) {
         const MachineOperand &FptrOp = MI.getOperand(0);
         Register FptrReg = FptrOp.getReg();
         RegState FptrUndef = getUndefRegState(FptrOp.isUndef());
-        bool KillFptr = FptrOp.isKill();
-        // Pick two distinct volatile non-argument scratch GRs disjoint from
-        // FptrReg so FptrReg is never mutated (even if preserved across loops).
-        MCRegister EntryReg, GpAddrReg;
-        for (MCRegister Cand : {IA64::R14, IA64::R15, IA64::R16}) {
-          if (Register(Cand) == FptrReg)
-            continue;
-          if (!EntryReg)
-            EntryReg = Cand;
-          else if (!GpAddrReg) {
-            GpAddrReg = Cand;
+        const TargetRegisterInfo *TRI = STI.getRegisterInfo();
+        const MachineRegisterInfo &MRI = MF.getRegInfo();
+
+        // Preserve liveness of FptrReg into BR_CALL_IND if it aliases any
+        // implicit call use (e.g., sret in r8, or r1/r12).
+        bool FptrUsedByCall = (FptrReg == IA64::R1 || FptrReg == IA64::R12);
+        for (unsigned OpI = 1, OpE = MI.getNumOperands(); OpI < OpE; ++OpI) {
+          const MachineOperand &MO = MI.getOperand(OpI);
+          if (MO.isReg() && MO.isUse() && !MO.isUndef() &&
+              TRI->regsOverlap(MO.getReg(), FptrReg)) {
+            FptrUsedByCall = true;
             break;
           }
         }
-        assert(EntryReg && GpAddrReg && "Failed to pick indirect call scratch");
+        bool KillFptr = FptrOp.isKill() && !FptrUsedByCall;
+
+        const uint32_t *CallRegMask = nullptr;
+        for (const MachineOperand &MO : MI.operands()) {
+          if (MO.isRegMask()) {
+            CallRegMask = MO.getRegMask();
+            break;
+          }
+        }
+        const bool NeedGpAddrReg = !STI.hasConstantGP() && !STI.hasAutoPIC();
+        MachineMemOperand *EntryMMO = nullptr;
+        MachineMemOperand *GpMMO = nullptr;
+        if (!MI.memoperands_empty()) {
+          MachineMemOperand *DescMMO = *MI.memoperands_begin();
+          EntryMMO = MF.getMachineMemOperand(DescMMO, /*Offset=*/0, /*Size=*/8);
+          if (NeedGpAddrReg)
+            GpMMO = MF.getMachineMemOperand(DescMMO, /*Offset=*/8, /*Size=*/8);
+        }
+
+        // Pick distinct call-clobbered scratch GRs from r14..r31 untouched
+        // (or least recently touched) in the current region before MI so
+        // `ld8 EntryReg = [FptrReg]` + `mov b6 = EntryReg` have zero fake
+        // WAR/WAW anti-dependencies with outgoing argument setup.
+        static constexpr MCRegister VolatileScratchPool[] = {
+            IA64::R14, IA64::R15, IA64::R16, IA64::R17, IA64::R18, IA64::R19,
+            IA64::R20, IA64::R21, IA64::R22, IA64::R23, IA64::R24, IA64::R25,
+            IA64::R26, IA64::R27, IA64::R28, IA64::R29, IA64::R30, IA64::R31};
+        static constexpr MCRegister FallbackScratchPool[] = {
+            IA64::R2, IA64::R3, IA64::R9, IA64::R10, IA64::R11, IA64::R8};
+        constexpr unsigned NumPool =
+            static_cast<unsigned>(std::size(VolatileScratchPool));
+        std::array<unsigned, NumPool> LastSeenDist;
+        LastSeenDist.fill(std::numeric_limits<unsigned>::max());
+        unsigned Dist = 0;
+        for (MachineBasicBlock::reverse_iterator
+                 BackIt = std::next(MI.getReverseIterator()),
+                 BackEnd = MBB.rend();
+             BackIt != BackEnd && Dist < 32; ++BackIt) {
+          const MachineInstr &Prev = *BackIt;
+          if (Prev.isDebugInstr() || Prev.isMetaInstruction())
+            continue;
+          if (Prev.isCall() || Prev.isInlineAsm() || Prev.isBranch() ||
+              Prev.isReturn())
+            break;
+          ++Dist;
+          for (unsigned K = 0; K < NumPool; ++K) {
+            if (LastSeenDist[K] != std::numeric_limits<unsigned>::max())
+              continue;
+            MCRegister Cand = VolatileScratchPool[K];
+            if (Prev.readsRegister(Cand, TRI) ||
+                Prev.modifiesRegister(Cand, TRI))
+              LastSeenDist[K] = Dist;
+          }
+        }
+
+        auto isUsableScratch = [&](MCRegister Cand) -> bool {
+          if (TRI->regsOverlap(Cand, FptrReg) || MRI.isReserved(Cand))
+            return false;
+          if (CallRegMask) {
+            if (!MachineOperand::clobbersPhysReg(CallRegMask, Cand))
+              return false;
+          } else if (Cand != IA64::R14 && Cand != IA64::R15 &&
+                     Cand != IA64::R16) {
+            return false;
+          }
+          return !MI.readsRegister(Cand, TRI);
+        };
+
+        MCRegister EntryReg, GpAddrReg;
+        unsigned BestEntryDist = 0, BestGpDist = 0;
+        for (unsigned K = 0; K < NumPool; ++K) {
+          MCRegister Cand = VolatileScratchPool[K];
+          if (!isUsableScratch(Cand))
+            continue;
+          unsigned D = LastSeenDist[K];
+          if (!EntryReg || D > BestEntryDist) {
+            if (NeedGpAddrReg && EntryReg &&
+                (!GpAddrReg || BestEntryDist > BestGpDist)) {
+              GpAddrReg = EntryReg;
+              BestGpDist = BestEntryDist;
+            }
+            EntryReg = Cand;
+            BestEntryDist = D;
+          } else if (NeedGpAddrReg && (!GpAddrReg || D > BestGpDist)) {
+            GpAddrReg = Cand;
+            BestGpDist = D;
+          }
+        }
+        // Fallback for aggressive -ia64-fixed-range reservations of r14..r31.
+        if (!EntryReg || (NeedGpAddrReg && !GpAddrReg)) {
+          for (MCRegister Cand : FallbackScratchPool) {
+            if (Cand == EntryReg || Cand == GpAddrReg || !isUsableScratch(Cand))
+              continue;
+            if (!EntryReg)
+              EntryReg = Cand;
+            else if (NeedGpAddrReg && !GpAddrReg)
+              GpAddrReg = Cand;
+          }
+        }
+        if (!EntryReg || (NeedGpAddrReg && !GpAddrReg))
+          report_fatal_error(
+              "No available scratch registers for IA-64 indirect call");
+        assert(!NeedGpAddrReg || EntryReg != GpAddrReg);
 
         // Load 16-byte function descriptor { EntryVA, CalleeGP }. Under
         // -mconstant-gp / -mauto-pic, GP (r1) is constant across all callees
         // so skip reloading r1 from plabel[1].
         if (STI.hasConstantGP() || STI.hasAutoPIC()) {
-          BuildMI(MBB, MI, DL, TII.get(IA64::LD8), EntryReg)
-              .addReg(FptrReg, FptrUndef | getKillRegState(KillFptr))
-              .addReg(IA64::P0)
-              .setMIFlags(MIFlags);
+          auto LdEntry =
+              BuildMI(MBB, MI, DL, TII.get(IA64::LD8), EntryReg)
+                  .addReg(FptrReg, FptrUndef | getKillRegState(KillFptr))
+                  .addReg(IA64::P0)
+                  .setMIFlags(MIFlags);
+          if (EntryMMO)
+            LdEntry.addMemOperand(EntryMMO);
         } else {
-          BuildMI(MBB, MI, DL, TII.get(IA64::LD8), EntryReg)
-              .addReg(FptrReg, FptrUndef)
-              .addReg(IA64::P0)
-              .setMIFlags(MIFlags);
+          auto LdEntry = BuildMI(MBB, MI, DL, TII.get(IA64::LD8), EntryReg)
+                             .addReg(FptrReg, FptrUndef)
+                             .addReg(IA64::P0)
+                             .setMIFlags(MIFlags);
+          if (EntryMMO)
+            LdEntry.addMemOperand(EntryMMO);
           BuildMI(MBB, MI, DL, TII.get(IA64::ADDS), GpAddrReg)
               .addImm(8)
               .addReg(FptrReg, FptrUndef | getKillRegState(KillFptr))
               .addReg(IA64::P0)
               .setMIFlags(MIFlags);
-          BuildMI(MBB, MI, DL, TII.get(IA64::LD8), IA64::R1)
-              .addReg(GpAddrReg, RegState::Kill)
-              .addReg(IA64::P0)
-              .setMIFlags(MIFlags);
+          auto LdGp = BuildMI(MBB, MI, DL, TII.get(IA64::LD8), IA64::R1)
+                          .addReg(GpAddrReg, RegState::Kill)
+                          .addReg(IA64::P0)
+                          .setMIFlags(MIFlags);
+          if (GpMMO)
+            LdGp.addMemOperand(GpMMO);
         }
         BuildMI(MBB, MI, DL, TII.get(IA64::MOV_TO_BR), IA64::B6)
             .addReg(EntryReg, RegState::Kill)

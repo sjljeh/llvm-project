@@ -355,13 +355,13 @@ define i64 @pred_nop_fill_spec(i64 %a, i64 %b, i64 %x, i64 %y, ptr %fn) {
 ; IT2GP-DAG:      mov{{[[:space:]]+}}r{{[0-9]+}} = r1
 ; IT2GP-DAG:      cmp.eq.unc p6, p0 = r32, r33
 ; IT2GP-DAG:      adds r14 = 19, r34
-; IT2GP:          adds r15 = 8, r36
+; IT2GP:          adds r{{[0-9]+}} = 8, r36
 ; IT2GP:          (p6) br.cond.dpnt.few
 ; POULSON:      .body
 ; POULSON:      { .mmi
 ; POULSON-DAG:    adds r14 = 19, r34
 ; POULSON-DAG:    cmp.eq.unc p6, p0 = r32, r33
-; POULSON:        adds r15 = 8, r36
+; POULSON:        adds r{{[0-9]+}} = 8, r36
 ; POULSON:        (p6) br.cond.dpnt.few
 ; POULSON:      }
 entry:

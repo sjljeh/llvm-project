@@ -105,6 +105,17 @@ IA64TargetMachine::getSubtargetImpl(const Function &F) const {
   std::string FS =
       FSAttr.isValid() ? FSAttr.getValueAsString().str() : TargetFS;
 
+  // On IA-64 official function descriptor ABIs (Itanium SCRA Section 5.3.6),
+  // function descriptors reside in read-only descriptor tables; enable
+  // invariant descriptor loads at -O1+ (overridable via
+  // -mattr=-invariant-function-descriptors for dynamic trampoline workloads).
+  if (getOptLevel() != CodeGenOptLevel::None) {
+    if (!FS.empty())
+      FS = "+invariant-function-descriptors," + FS;
+    else
+      FS = "+invariant-function-descriptors";
+  }
+
   std::string Key = CPU;
   Key.push_back('\0');
   Key += TuneCPU;
