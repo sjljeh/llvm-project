@@ -54,6 +54,11 @@ def FeatureReserveF32F127
                        "Reserve high floating-point registers f32-f127 "
                        "(-mfixed-range=f32-f127)">;
 
+def FeatureInvariantFunctionDescriptors
+    : SubtargetFeature<"invariant-function-descriptors",
+                       "HasInvariantFunctionDescriptors", "true",
+                       "Assume official function descriptors are invariant">;
+
 //===----------------------------------------------------------------------===//
 // Register File & Instruction Descriptions
 //===----------------------------------------------------------------------===//

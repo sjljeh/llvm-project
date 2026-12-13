@@ -480,6 +480,11 @@ void IA64DAGToDAGISel::selectFCMP(SDNode *N) {
 
 void IA64DAGToDAGISel::selectCALL(SDNode *N, unsigned Opcode) {
   SDLoc DL(N);
+  // Extract any MemSDNode MMO before morphing or replacing N.
+  MachineMemOperand *MMO = nullptr;
+  if (auto *MN = dyn_cast<MemSDNode>(N))
+    MMO = MN->getMemOperand();
+
   SDValue Chain = N->getOperand(0);
   SDValue Target = N->getOperand(1);
   unsigned NumOps = N->getNumOperands();
@@ -497,13 +502,25 @@ void IA64DAGToDAGISel::selectCALL(SDNode *N, unsigned Opcode) {
   if (InGlue)
     Ops.push_back(InGlue);
 
-  if (Opcode == IA64::PSEUDO_TAIL_CALL) {
-    CurDAG->SelectNodeTo(N, Opcode, MVT::Other, Ops);
+  if (MMO) {
+    // Allocate a fresh MachineSDNode rather than morphing MemSDNode in place so
+    // SDNodeBits.IsMemIntrinsic is never left stale on the MachineSDNode.
+    SDVTList VTs = (Opcode == IA64::PSEUDO_TAIL_CALL)
+                       ? CurDAG->getVTList(MVT::Other)
+                       : CurDAG->getVTList(MVT::Other, MVT::Glue);
+    MachineSDNode *Res = CurDAG->getMachineNode(Opcode, DL, VTs, Ops);
+    CurDAG->setNodeMemRefs(Res, {MMO});
+    ReplaceUses(N, Res);
+    CurDAG->RemoveDeadNode(N);
     return;
   }
 
-  CurDAG->SelectNodeTo(N, Opcode, CurDAG->getVTList(MVT::Other, MVT::Glue),
-                       Ops);
+  if (Opcode == IA64::PSEUDO_TAIL_CALL) {
+    CurDAG->SelectNodeTo(N, Opcode, MVT::Other, Ops);
+  } else {
+    CurDAG->SelectNodeTo(N, Opcode, CurDAG->getVTList(MVT::Other, MVT::Glue),
+                         Ops);
+  }
 }
 
 bool IA64DAGToDAGISel::selectIndexedLoad(LoadSDNode *LD) {

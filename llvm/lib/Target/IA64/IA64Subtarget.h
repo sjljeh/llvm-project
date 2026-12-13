@@ -29,6 +29,21 @@ namespace llvm {
 class IA64TargetMachine;
 class LibcallLoweringInfo;
 
+class IA64SelectionDAGInfo final : public SelectionDAGTargetInfo {
+public:
+  bool isTargetMemoryOpcode(unsigned Opcode) const override {
+    switch (Opcode) {
+    case IA64ISD::CALL_IND:
+    case IA64ISD::ST8_SPILL:
+    case IA64ISD::FETCHADD4_ACQ:
+    case IA64ISD::FETCHADD4_REL:
+      return true;
+    default:
+      return false;
+    }
+  }
+};
+
 class IA64Subtarget : public IA64GenSubtargetInfo {
   bool HasBrLong = false;
   bool HasCmp8Xchg16 = false;
@@ -38,11 +53,12 @@ class IA64Subtarget : public IA64GenSubtargetInfo {
   bool HasAutoPIC = false;
   bool HasVolatileAsmStop = false;
   bool ReserveF32F127 = false;
+  bool HasInvariantFunctionDescriptors = false;
 
   IA64InstrInfo InstrInfo;
   IA64FrameLowering FrameLowering;
   IA64TargetLowering TLInfo;
-  SelectionDAGTargetInfo TSInfo;
+  IA64SelectionDAGInfo TSInfo;
   InstrItineraryData InstrItins;
 
   IA64Subtarget &initializeSubtargetDependencies(StringRef CPU,
@@ -66,6 +82,9 @@ public:
   bool hasAutoPIC() const { return HasAutoPIC; }
   bool hasVolatileAsmStop() const { return HasVolatileAsmStop; }
   bool reserveF32F127() const { return ReserveF32F127; }
+  bool hasInvariantFunctionDescriptors() const {
+    return HasInvariantFunctionDescriptors;
+  }
 
   // Microarchitecture tuning helpers (respecting both -mcpu and -mtune).
   bool isItanium1() const { return getSchedModel().LoadLatency >= 2; }

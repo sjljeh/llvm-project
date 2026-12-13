@@ -2043,7 +2043,7 @@ let isCall = 1, Defs = [B0, AR64], Uses = [R1, R12], SchedRW = [WriteBr] in {
       : IA64Pseudo<(outs), (ins brtarget64:$target, qp_op:$qp)>;
 }
 
-let isCall = 1, Defs = [B0, B6, AR64, R1], Uses = [R1, R12],
+let isCall = 1, mayLoad = 1, Defs = [B0, B6, AR64, R1], Uses = [R1, R12],
     SchedRW = [WriteBr] in
 def PSEUDO_CALL_INDIRECT : IA64Pseudo<(outs), (ins GR:$fptr)>;
 
