@@ -2304,6 +2304,12 @@ bool tryMatchTemplateSequence(ArrayRef<const DAGNode *> Ops,
       bool ExactB = (NB->Unit == FS.Unit);
       if (ExactA != ExactB)
         return ExactA;
+      // Prefer SlotI0Only ops for the first I-slot in multi-I cycles to avoid
+      // Itanium 2 I0-only dispersal splits.
+      if (FS.Unit == IA64::UnitI &&
+          (NA->SlotCls == IA64::SlotI0Only) !=
+              (NB->SlotCls == IA64::SlotI0Only))
+        return NA->SlotCls == IA64::SlotI0Only;
       if (FlatIdx != LastActiveSlot && NA->IsRealBranch != NB->IsRealBranch)
         return !NA->IsRealBranch;
       return A < B;

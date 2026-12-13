@@ -857,12 +857,14 @@ def MIX2_L    : FmtI_Op7_RR<0, 0b10, 1, 0b10, 0b10, "mix2.l $r1 = $r2, $r3">;
 def MIX4_R    : FmtI_Op7_RR<1, 0b10, 0, 0b10, 0b00, "mix4.r $r1 = $r2, $r3">;
 def MIX4_L    : FmtI_Op7_RR<1, 0b10, 0, 0b10, 0b10, "mix4.l $r1 = $r2, $r3">;
 
-let SchedRW = [WriteMul] in {
+let isCommutable = 1, SlotClass = 3, Itinerary = IIC_I0, SchedRW = [WriteMul] in {
   def PMPY2_R    : FmtI_Op7_RR<0, 0b10, 1, 0b11, 0b01, "pmpy2.r $r1 = $r2, $r3">;
   def PMPY2_L    : FmtI_Op7_RR<0, 0b10, 1, 0b11, 0b11, "pmpy2.l $r1 = $r2, $r3">;
 }
-def PMPYSHR2_U : FmtI1<0b01, "pmpyshr2.u $r1 = $r2, $r3, $ct2">;
-def PMPYSHR2   : FmtI1<0b11, "pmpyshr2 $r1 = $r2, $r3, $ct2">;
+let isCommutable = 1 in {
+  def PMPYSHR2_U : FmtI1<0b01, "pmpyshr2.u $r1 = $r2, $r3, $ct2">;
+  def PMPYSHR2   : FmtI1<0b11, "pmpyshr2 $r1 = $r2, $r3, $ct2">;
+}
 
 def MUX1      : FmtI3<"mux1 $r1 = $r2, $mbt4">;
 def MUX2      : FmtI4<"mux2 $r1 = $r2, $mht8">;
