@@ -14,9 +14,11 @@
 #include "IA64BaseInfo.h"
 #include "IA64FixupKinds.h"
 #include "IA64MCTargetDesc.h"
+#include "llvm/ADT/Twine.h"
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/MC/MCELFObjectWriter.h"
 #include "llvm/MC/MCFixup.h"
+#include "llvm/MC/MCSymbolELF.h"
 #include "llvm/MC/MCValue.h"
 #include "llvm/TargetParser/Triple.h"
 
