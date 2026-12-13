@@ -874,6 +874,8 @@ const char *IA64TargetLowering::getTargetNodeName(unsigned Opcode) const {
     return "IA64ISD::ST8_SPILL";
   case IA64ISD::SHRP:
     return "IA64ISD::SHRP";
+  case IA64ISD::SHL:
+    return "IA64ISD::SHL";
   }
   return nullptr;
 }
@@ -3084,6 +3086,19 @@ static SDValue combineLoopDecrementBranch(SDNode *N,
 SDValue IA64TargetLowering::PerformDAGCombine(SDNode *N,
                                               DAGCombinerInfo &DCI) const {
   unsigned Opc = N->getOpcode();
+  if (Opc == IA64ISD::SHL) {
+    if (auto *CN = dyn_cast<ConstantSDNode>(N->getOperand(1))) {
+      uint64_t Shift = CN->getZExtValue();
+      SDLoc DL(N);
+      if (Shift >= 64)
+        return DCI.DAG.getConstant(0, DL, MVT::i64);
+      if (Shift == 0)
+        return N->getOperand(0);
+      return DCI.DAG.getNode(ISD::SHL, DL, MVT::i64, N->getOperand(0),
+                             N->getOperand(1));
+    }
+    return SDValue();
+  }
   if (Opc == ISD::INTRINSIC_VOID &&
       N->getConstantOperandVal(1) == Intrinsic::set_loop_iterations) {
     SelectionDAG &DAG = DCI.DAG;
@@ -3212,4 +3227,123 @@ void IA64TargetLowering::ReplaceNodeResults(SDNode *N,
       return;
     }
   }
+}
+
+static SDValue stripMultipleOf8Offset(SDValue Ptr, SelectionDAG &DAG) {
+  APInt Low3 = APInt::getLowBitsSet(64, 3);
+  for (unsigned Depth = 0; Depth < 8; ++Depth) {
+    unsigned Opc = Ptr.getOpcode();
+    if (Opc == ISD::ADD || Opc == ISD::OR) {
+      SDValue A = Ptr.getOperand(0);
+      SDValue B = Ptr.getOperand(1);
+      if (DAG.MaskedValueIsZero(B, Low3)) {
+        Ptr = A;
+        continue;
+      }
+      if (DAG.MaskedValueIsZero(A, Low3)) {
+        Ptr = B;
+        continue;
+      }
+    } else if (Opc == ISD::SUB) {
+      SDValue A = Ptr.getOperand(0);
+      SDValue B = Ptr.getOperand(1);
+      if (DAG.MaskedValueIsZero(B, Low3)) {
+        Ptr = A;
+        continue;
+      }
+    }
+    break;
+  }
+  return Ptr;
+}
+
+std::pair<SDValue, SDValue>
+IA64TargetLowering::expandUnalignedLoad(LoadSDNode *LD,
+                                        SelectionDAG &DAG) const {
+  EVT ValVT = LD->getValueType(0);
+  EVT MemVT = LD->getMemoryVT();
+  const DataLayout &DLData = DAG.getDataLayout();
+  const Function &F = DAG.getMachineFunction().getFunction();
+
+  // Branchless, alignment-fault-free, page-fault-safe aligned-pair ld8 for
+  // little-endian, non-volatile, non-atomic, unindexed unaligned i64 loads
+  // with alignment == 1 (align 2 stays 4x ld2 + mix = 8 ops / 5 cyc; align 4
+  // stays 2x ld4 + mix4.r = 4 ops / 3 cyc).
+  // Disabled under memory/thread/tag sanitizers since aligned reads access
+  // bytes outside [Ptr, Ptr+8) within the containing 8-byte aligned words.
+  bool HasSanitizer = F.hasFnAttribute(Attribute::SanitizeAddress) ||
+                      F.hasFnAttribute(Attribute::SanitizeThread) ||
+                      F.hasFnAttribute(Attribute::SanitizeMemory) ||
+                      F.hasFnAttribute(Attribute::SanitizeHWAddress) ||
+                      F.hasFnAttribute(Attribute::SanitizeMemTag) ||
+                      F.hasFnAttribute(Attribute::SanitizeConcurrency);
+  if (DLData.isLittleEndian() && !HasSanitizer && !LD->isVolatile() &&
+      !LD->isAtomic() && !LD->isIndexed() && LD->getAddressSpace() == 0 &&
+      LD->getExtensionType() == ISD::NON_EXTLOAD && ValVT == MVT::i64 &&
+      MemVT == MVT::i64 && LD->getBasePtr().getValueType() == MVT::i64 &&
+      LD->getAlign() == Align(1)) {
+    SDLoc DL(LD);
+    SDValue Chain = LD->getChain();
+    SDValue Ptr = LD->getBasePtr();
+
+    // Aligned 8-byte word containing byte 0 (same OS page as Ptr) and aligned
+    // 8-byte word containing byte 7 (same OS page as Ptr+7; identical to LoPtr
+    // when Ptr is already 8-byte aligned).
+    SDValue AlignMask =
+        DAG.getConstant(static_cast<uint64_t>(-8LL), DL, MVT::i64);
+    SDValue LoPtr = DAG.getNode(ISD::AND, DL, MVT::i64, Ptr, AlignMask);
+    SDValue LastBytePtr = DAG.getNode(ISD::ADD, DL, MVT::i64, Ptr,
+                                      DAG.getConstant(7, DL, MVT::i64));
+    SDValue HiPtr = DAG.getNode(ISD::AND, DL, MVT::i64, LastBytePtr, AlignMask);
+
+    // Widened aligned loads touch bytes outside [Ptr, Ptr+8): use an unknown
+    // pointer in the same address space with Align(8), empty AAInfo/Ranges,
+    // and omit MOInvariant/MODereferenceable so neither AA nor MachineLICM
+    // can mis-alias stores or hoist across writes to adjacent bytes.
+    MachineMemOperand::Flags MMOFlags = MachineMemOperand::MOLoad;
+    if (LD->isNonTemporal())
+      MMOFlags |= MachineMemOperand::MONonTemporal;
+    MachinePointerInfo WidePI(LD->getAddressSpace());
+
+    // If LoPtr == HiPtr (e.g., constant 8-byte-aligned address or poison/undef),
+    // a single aligned ld8 is exact; short-circuit here so DAG.getLoad CSE
+    // cannot leave mismatched {Res != LD, Chain == LD} with orphaned shift ops.
+    if (LoPtr == HiPtr) {
+      SDValue V0 =
+          DAG.getLoad(MVT::i64, DL, Chain, LoPtr, WidePI, Align(8), MMOFlags);
+      return {V0, V0.getValue(1)};
+    }
+
+    // Bit shift counts:
+    //   S1 = (Ptr & 7) * 8 in {0, 8, 16, 24, 32, 40, 48, 56} -> dep.z Base, 3, 3
+    //   S2 = 64 - S1       in {64, 56, 48, 40, 32, 24, 16, 8} -> sub 64, S1
+    // Stripping multiple-of-8 addends/subtrahends preserves (Ptr & 7) exactly
+    // while enabling CSE across adjacent loads (p, p+8) and MachineLICM
+    // hoisting of dep.z + sub 64 out of stride-8 loops (base + (i << 3)).
+    SDValue ShiftPtr = stripMultipleOf8Offset(Ptr, DAG);
+    SDValue ByteOff = DAG.getNode(ISD::AND, DL, MVT::i64, ShiftPtr,
+                                  DAG.getConstant(7, DL, MVT::i64));
+    SDValue S1 = DAG.getNode(ISD::SHL, DL, MVT::i64, ByteOff,
+                             DAG.getConstant(3, DL, MVT::i64));
+    SDValue S2 = DAG.getNode(ISD::SUB, DL, MVT::i64,
+                             DAG.getConstant(64, DL, MVT::i64), S1);
+
+    SDValue V0 =
+        DAG.getLoad(MVT::i64, DL, Chain, LoPtr, WidePI, Align(8), MMOFlags);
+    SDValue V1 =
+        DAG.getLoad(MVT::i64, DL, Chain, HiPtr, WidePI, Align(8), MMOFlags);
+
+    // S1 is always in [0..56], so generic ISD::SRL is well-defined.
+    // S2 equals 64 when Ptr is 8-byte aligned: use IA64ISD::SHL so
+    // DAGCombiner never treats shift-by-64 as poison/UB (hardware `shl`
+    // returns 0 for any unsigned count > 63).
+    SDValue T0 = DAG.getNode(ISD::SRL, DL, MVT::i64, V0, S1);
+    SDValue T1 = DAG.getNode(IA64ISD::SHL, DL, MVT::i64, V1, S2);
+    SDValue Res = DAG.getNode(ISD::OR, DL, MVT::i64, T0, T1);
+    SDValue TF = DAG.getNode(ISD::TokenFactor, DL, MVT::Other,
+                             V0.getValue(1), V1.getValue(1));
+    return {Res, TF};
+  }
+
+  return TargetLowering::expandUnalignedLoad(LD, DAG);
 }

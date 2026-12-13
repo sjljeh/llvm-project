@@ -76,9 +76,27 @@ define i64 @unaligned_sext_i32_a2(ptr %p) {
   ret i64 %s
 }
 
-; 3. Unaligned i64 loads (align 1, align 2, align 4).
+; 3. Unaligned i64 loads (align 1 uses aligned-pair ld8, align 1 under
+;    sanitize_address stays byte-exact with mix1.r/mix2.r/mix4.r, align 2 and
+;    align 4 stay halfword/word mix trees).
 define i64 @unaligned_i64_a1(ptr %p) {
 ; CHECK-LABEL: unaligned_i64_a1:
+; CHECK-DAG:   adds {{r[0-9]+}} = 7, r32
+; CHECK-DAG:   and {{r[0-9]+}} = -8, r32
+; CHECK-DAG:   dep.z {{r[0-9]+}} = r32, 3, 3
+; CHECK-DAG:   sub {{r[0-9]+}} = 64,
+; CHECK-DAG:   ld8
+; CHECK-DAG:   ld8
+; CHECK-DAG:   shr.u
+; CHECK-DAG:   shl
+; CHECK:       or
+; CHECK-NOT:   mix1.r
+  %v = load i64, ptr %p, align 1
+  ret i64 %v
+}
+
+define i64 @unaligned_i64_a1_asan(ptr %p) sanitize_address {
+; CHECK-LABEL: unaligned_i64_a1_asan:
 ; CHECK:       mix1.r
 ; CHECK:       mix1.r
 ; CHECK:       mix1.r

@@ -6018,8 +6018,8 @@ public:
 
   /// Expands an unaligned load to 2 half-size loads for an integer, and
   /// possibly more for vectors.
-  std::pair<SDValue, SDValue> expandUnalignedLoad(LoadSDNode *LD,
-                                                  SelectionDAG &DAG) const;
+  virtual std::pair<SDValue, SDValue>
+  expandUnalignedLoad(LoadSDNode *LD, SelectionDAG &DAG) const;
 
   /// Expands an unaligned store to 2 half-size stores for integer values, and
   /// possibly more for vectors.
