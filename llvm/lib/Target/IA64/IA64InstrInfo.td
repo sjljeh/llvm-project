@@ -2018,6 +2018,35 @@ def shladd_count : ImmLeaf<i64, [{ return Imm >= 1 && Imm <= 4; }]>;
 def uimm6_nz     : ImmLeaf<i64, [{ return Imm >= 1 && Imm <= 63; }]>;
 def uimm6_timm   : TImmLeaf<i64, [{ return isUInt<6>(Imm); }]>;
 
+def fpimm_pos0_f32 : FPImmLeaf<f32, [{ return Imm.isPosZero(); }]>;
+def fpimm_pos0_f64 : FPImmLeaf<f64, [{ return Imm.isPosZero(); }]>;
+def fpimm_pos0_f80 : FPImmLeaf<f80, [{ return Imm.isPosZero(); }]>;
+def fpimm_neg1_f32 : FPImmLeaf<f32, [{ return Imm.isExactlyValue(-1.0); }]>;
+def fpimm_neg1_f64 : FPImmLeaf<f64, [{ return Imm.isExactlyValue(-1.0); }]>;
+def fpimm_neg1_f80 : FPImmLeaf<f80, [{ return Imm.isExactlyValue(-1.0); }]>;
+
+// Outer fneg folding into fnma(..., f0) is IEEE-754 exact on NaNs only when
+// the inner fmul/fpextend/fpround has a single use (its own NaN sign bit is
+// unobserved) or nnan holds, because IA-64 fnma propagates NaNs without
+// inverting their sign bit (Intel SDM Vol. 3, fnma).
+def ia64_fneg_fmul : PatFrag<(ops node:$a, node:$b),
+                             (fneg (fmul node:$a, node:$b)), [{
+  return N->getOperand(0).hasOneUse() || N->getFlags().hasNoNaNs() ||
+         N->getOperand(0)->getFlags().hasNoNaNs();
+}]>;
+
+def ia64_fneg_fpextend : PatFrag<(ops node:$a),
+                                 (fneg (fpextend node:$a)), [{
+  return N->getOperand(0).hasOneUse() || N->getFlags().hasNoNaNs() ||
+         N->getOperand(0)->getFlags().hasNoNaNs();
+}]>;
+
+def ia64_fneg_fpround : PatFrag<(ops node:$a),
+                                (fneg (fpround node:$a)), [{
+  return N->getOperand(0).hasOneUse() || N->getFlags().hasNoNaNs() ||
+         N->getOperand(0)->getFlags().hasNoNaNs();
+}]>;
+
 def sub64_xform : SDNodeXForm<imm, [{
   return CurDAG->getTargetConstant(64 - N->getZExtValue(), SDLoc(N), MVT::i64);
 }]>;
@@ -2478,6 +2507,24 @@ let mayLoad = 1, hasSideEffects = 1, IsPredicated = 1, IsPredicableTS = 1,
                         qp_op:$qp)>;
 }
 
+// CodeGen-only paired floating-point loads enforcing architectural
+// opposite-parity FR allocation (`f1` in FR_EVEN, `f2` in FR_ODD, excluding
+// hardwired f0/f1 and f1 == f2) across RegisterCoalescer, RAGreedy live-range
+// splitting, and recomputeRegClass. Expanded 1:1 to hardware LDFPS/LDFPD/LDFP8
+// (Formats M11/M12) by IA64ExpandPseudo after RA.
+let mayLoad = 1, IsPredicated = 1, IsPredicableTS = 1, isPredicable = 1,
+    IsFP = 1, IsLdfp = 1, Unit = UnitM, SlotClass = 2 in {
+  let SchedRW = [WriteFPLoadPair, WriteFPLoad2] in
+  def PSEUDO_LDFP
+      : IA64Pseudo<(outs FR_EVEN:$f1, FR_ODD:$f2),
+                   (ins GR:$r3, i32imm:$real_opc, qp_op:$qp)>;
+  let Constraints = "$r3 = $r3_wb", PostIncKind = 1,
+      SchedRW = [WriteFPLoadPair, WriteFPLoad2, WriteAdr] in
+  def PSEUDO_LDFP_INC
+      : IA64Pseudo<(outs FR_EVEN:$f1, FR_ODD:$f2, GR:$r3_wb),
+                   (ins GR:$r3, i32imm:$real_opc, qp_op:$qp)>;
+}
+
 //===----------------------------------------------------------------------===//
 // SelectionDAG Patterns
 //===----------------------------------------------------------------------===//
@@ -2615,6 +2662,103 @@ def : Pat<(f80 (fma (fneg (f80 FR:$a)), (f80 FR:$b), (f80 FR:$c))), (FNMA_S0   F
 def : Pat<(f32 (fma (f32 FR:$a), (fneg (f32 FR:$b)), (f32 FR:$c))), (FNMA_S_S0 FR:$a, FR:$b, FR:$c)>;
 def : Pat<(f64 (fma (f64 FR:$a), (fneg (f64 FR:$b)), (f64 FR:$c))), (FNMA_D_S0 FR:$a, FR:$b, FR:$c)>;
 def : Pat<(f80 (fma (f80 FR:$a), (fneg (f80 FR:$b)), (f80 FR:$c))), (FNMA_S0   FR:$a, FR:$b, FR:$c)>;
+
+// IEEE-754 exact signed-zero guard for +0.0 addends on fma/fnma: IA-64
+// hardware skips fp_add when operand f2 is hardwired f0 (Intel SDM Vol. 3),
+// which would return -0.0 instead of +0.0 for (-0.0) + (+0.0). Materialize
+// +0.0 in a non-f0 FR via `fmerge.s fTmp = f0, f0` so fp_add executes.
+// (Cross-BB COPY $f0 addends are also guarded in IA64OptExt.)
+let AddedComplexity = 10 in {
+  def : Pat<(f32 (fadd (f32 FR:$a), fpimm_pos0_f32)), (FMA_S_S0 FR:$a, (f32 F1), (FMERGE_S (f32 F0), (f32 F0)))>;
+  def : Pat<(f64 (fadd (f64 FR:$a), fpimm_pos0_f64)), (FMA_D_S0 FR:$a, (f64 F1), (FMERGE_S (f64 F0), (f64 F0)))>;
+  def : Pat<(f80 (fadd (f80 FR:$a), fpimm_pos0_f80)), (FMA_S0   FR:$a, (f80 F1), (FMERGE_S (f80 F0), (f80 F0)))>;
+  def : Pat<(f32 (fadd fpimm_pos0_f32, (f32 FR:$a))), (FMA_S_S0 FR:$a, (f32 F1), (FMERGE_S (f32 F0), (f32 F0)))>;
+  def : Pat<(f64 (fadd fpimm_pos0_f64, (f64 FR:$a))), (FMA_D_S0 FR:$a, (f64 F1), (FMERGE_S (f64 F0), (f64 F0)))>;
+  def : Pat<(f80 (fadd fpimm_pos0_f80, (f80 FR:$a))), (FMA_S0   FR:$a, (f80 F1), (FMERGE_S (f80 F0), (f80 F0)))>;
+  def : Pat<(f32 (fma (f32 FR:$a), (f32 FR:$b), fpimm_pos0_f32)), (FMA_S_S0 FR:$a, FR:$b, (FMERGE_S (f32 F0), (f32 F0)))>;
+  def : Pat<(f64 (fma (f64 FR:$a), (f64 FR:$b), fpimm_pos0_f64)), (FMA_D_S0 FR:$a, FR:$b, (FMERGE_S (f64 F0), (f64 F0)))>;
+  def : Pat<(f80 (fma (f80 FR:$a), (f80 FR:$b), fpimm_pos0_f80)), (FMA_S0   FR:$a, FR:$b, (FMERGE_S (f80 F0), (f80 F0)))>;
+  def : Pat<(f32 (fma (fneg (f32 FR:$a)), (f32 FR:$b), fpimm_pos0_f32)), (FNMA_S_S0 FR:$a, FR:$b, (FMERGE_S (f32 F0), (f32 F0)))>;
+  def : Pat<(f64 (fma (fneg (f64 FR:$a)), (f64 FR:$b), fpimm_pos0_f64)), (FNMA_D_S0 FR:$a, FR:$b, (FMERGE_S (f64 F0), (f64 F0)))>;
+  def : Pat<(f80 (fma (fneg (f80 FR:$a)), (f80 FR:$b), fpimm_pos0_f80)), (FNMA_S0   FR:$a, FR:$b, (FMERGE_S (f80 F0), (f80 F0)))>;
+  def : Pat<(f32 (fma (f32 FR:$a), (fneg (f32 FR:$b)), fpimm_pos0_f32)), (FNMA_S_S0 FR:$a, FR:$b, (FMERGE_S (f32 F0), (f32 F0)))>;
+  def : Pat<(f64 (fma (f64 FR:$a), (fneg (f64 FR:$b)), fpimm_pos0_f64)), (FNMA_D_S0 FR:$a, FR:$b, (FMERGE_S (f64 F0), (f64 F0)))>;
+  def : Pat<(f80 (fma (f80 FR:$a), (fneg (f80 FR:$b)), fpimm_pos0_f80)), (FNMA_S0   FR:$a, FR:$b, (FMERGE_S (f80 F0), (f80 F0)))>;
+  def : Pat<(f32 (fma (f32 FR:$a), fpimm_neg1_f32, fpimm_pos0_f32)), (FNMA_S_S0 FR:$a, (f32 F1), (FMERGE_S (f32 F0), (f32 F0)))>;
+  def : Pat<(f64 (fma (f64 FR:$a), fpimm_neg1_f64, fpimm_pos0_f64)), (FNMA_D_S0 FR:$a, (f64 F1), (FMERGE_S (f64 F0), (f64 F0)))>;
+  def : Pat<(f80 (fma (f80 FR:$a), fpimm_neg1_f80, fpimm_pos0_f80)), (FNMA_S0   FR:$a, (f80 F1), (FMERGE_S (f80 F0), (f80 F0)))>;
+  def : Pat<(f32 (fma fpimm_neg1_f32, (f32 FR:$a), fpimm_pos0_f32)), (FNMA_S_S0 FR:$a, (f32 F1), (FMERGE_S (f32 F0), (f32 F0)))>;
+  def : Pat<(f64 (fma fpimm_neg1_f64, (f64 FR:$a), fpimm_pos0_f64)), (FNMA_D_S0 FR:$a, (f64 F1), (FMERGE_S (f64 F0), (f64 F0)))>;
+  def : Pat<(f80 (fma fpimm_neg1_f80, (f80 FR:$a), fpimm_pos0_f80)), (FNMA_S0   FR:$a, (f80 F1), (FMERGE_S (f80 F0), (f80 F0)))>;
+}
+
+// IEEE-754 exact negation and -1.0 folding into fnma/fms/fma.
+// Per Intel SDM Vol. 3, `fnma f1 = f3, f4, f0` (pseudo-op `fnmpy`) skips
+// fp_add and rounds -(f3 * f4) directly, preserving signed-zero and rounding
+// semantics identically to (-f3) * f4 and single-use -(f3 * f4) in RNE.
+let AddedComplexity = 5 in {
+  // Negated multiply -> fnma a, b, f0 (eliminates 4-cycle fmerge.ns).
+  def : Pat<(f32 (fmul (fneg (f32 FR:$a)), (f32 FR:$b))), (FNMA_S_S0 FR:$a, FR:$b, (f32 F0))>;
+  def : Pat<(f64 (fmul (fneg (f64 FR:$a)), (f64 FR:$b))), (FNMA_D_S0 FR:$a, FR:$b, (f64 F0))>;
+  def : Pat<(f80 (fmul (fneg (f80 FR:$a)), (f80 FR:$b))), (FNMA_S0   FR:$a, FR:$b, (f80 F0))>;
+  def : Pat<(f32 (fmul (f32 FR:$a), (fneg (f32 FR:$b)))), (FNMA_S_S0 FR:$a, FR:$b, (f32 F0))>;
+  def : Pat<(f64 (fmul (f64 FR:$a), (fneg (f64 FR:$b)))), (FNMA_D_S0 FR:$a, FR:$b, (f64 F0))>;
+  def : Pat<(f80 (fmul (f80 FR:$a), (fneg (f80 FR:$b)))), (FNMA_S0   FR:$a, FR:$b, (f80 F0))>;
+  def : Pat<(f32 (ia64_fneg_fmul (f32 FR:$a), (f32 FR:$b))), (FNMA_S_S0 FR:$a, FR:$b, (f32 F0))>;
+  def : Pat<(f64 (ia64_fneg_fmul (f64 FR:$a), (f64 FR:$b))), (FNMA_D_S0 FR:$a, FR:$b, (f64 F0))>;
+  def : Pat<(f80 (ia64_fneg_fmul (f80 FR:$a), (f80 FR:$b))), (FNMA_S0   FR:$a, FR:$b, (f80 F0))>;
+  def : Pat<(f32 (fmul (f32 FR:$a), fpimm_neg1_f32)),     (FNMA_S_S0 FR:$a, (f32 F1), (f32 F0))>;
+  def : Pat<(f64 (fmul (f64 FR:$a), fpimm_neg1_f64)),     (FNMA_D_S0 FR:$a, (f64 F1), (f64 F0))>;
+  def : Pat<(f80 (fmul (f80 FR:$a), fpimm_neg1_f80)),     (FNMA_S0   FR:$a, (f80 F1), (f80 F0))>;
+  def : Pat<(f32 (fmul fpimm_neg1_f32, (f32 FR:$a))),     (FNMA_S_S0 FR:$a, (f32 F1), (f32 F0))>;
+  def : Pat<(f64 (fmul fpimm_neg1_f64, (f64 FR:$a))),     (FNMA_D_S0 FR:$a, (f64 F1), (f64 F0))>;
+  def : Pat<(f80 (fmul fpimm_neg1_f80, (f80 FR:$a))),     (FNMA_S0   FR:$a, (f80 F1), (f80 F0))>;
+
+  // Add/sub/fma with negation or -1.0 -> fms / fma / fnma.
+  def : Pat<(f32 (fadd (f32 FR:$a), (fneg (f32 FR:$b)))), (FMS_S_S0 FR:$a, (f32 F1), FR:$b)>;
+  def : Pat<(f64 (fadd (f64 FR:$a), (fneg (f64 FR:$b)))), (FMS_D_S0 FR:$a, (f64 F1), FR:$b)>;
+  def : Pat<(f80 (fadd (f80 FR:$a), (fneg (f80 FR:$b)))), (FMS_S0   FR:$a, (f80 F1), FR:$b)>;
+  def : Pat<(f32 (fadd (fneg (f32 FR:$b)), (f32 FR:$a))), (FMS_S_S0 FR:$a, (f32 F1), FR:$b)>;
+  def : Pat<(f64 (fadd (fneg (f64 FR:$b)), (f64 FR:$a))), (FMS_D_S0 FR:$a, (f64 F1), FR:$b)>;
+  def : Pat<(f80 (fadd (fneg (f80 FR:$b)), (f80 FR:$a))), (FMS_S0   FR:$a, (f80 F1), FR:$b)>;
+  def : Pat<(f32 (fadd (f32 FR:$a), fpimm_neg1_f32)),     (FMS_S_S0 FR:$a, (f32 F1), (f32 F1))>;
+  def : Pat<(f64 (fadd (f64 FR:$a), fpimm_neg1_f64)),     (FMS_D_S0 FR:$a, (f64 F1), (f64 F1))>;
+  def : Pat<(f80 (fadd (f80 FR:$a), fpimm_neg1_f80)),     (FMS_S0   FR:$a, (f80 F1), (f80 F1))>;
+  def : Pat<(f32 (fadd fpimm_neg1_f32, (f32 FR:$a))),     (FMS_S_S0 FR:$a, (f32 F1), (f32 F1))>;
+  def : Pat<(f64 (fadd fpimm_neg1_f64, (f64 FR:$a))),     (FMS_D_S0 FR:$a, (f64 F1), (f64 F1))>;
+  def : Pat<(f80 (fadd fpimm_neg1_f80, (f80 FR:$a))),     (FMS_S0   FR:$a, (f80 F1), (f80 F1))>;
+
+  def : Pat<(f32 (fsub (f32 FR:$a), fpimm_neg1_f32)),     (FMA_S_S0 FR:$a, (f32 F1), (f32 F1))>;
+  def : Pat<(f64 (fsub (f64 FR:$a), fpimm_neg1_f64)),     (FMA_D_S0 FR:$a, (f64 F1), (f64 F1))>;
+  def : Pat<(f80 (fsub (f80 FR:$a), fpimm_neg1_f80)),     (FMA_S0   FR:$a, (f80 F1), (f80 F1))>;
+  def : Pat<(f32 (fsub (f32 FR:$a), (fneg (f32 FR:$b)))), (FMA_S_S0 FR:$a, (f32 F1), FR:$b)>;
+  def : Pat<(f64 (fsub (f64 FR:$a), (fneg (f64 FR:$b)))), (FMA_D_S0 FR:$a, (f64 F1), FR:$b)>;
+  def : Pat<(f80 (fsub (f80 FR:$a), (fneg (f80 FR:$b)))), (FMA_S0   FR:$a, (f80 F1), FR:$b)>;
+
+  def : Pat<(f32 (fma (f32 FR:$a), (f32 FR:$b), fpimm_neg1_f32)), (FMS_S_S0 FR:$a, FR:$b, (f32 F1))>;
+  def : Pat<(f64 (fma (f64 FR:$a), (f64 FR:$b), fpimm_neg1_f64)), (FMS_D_S0 FR:$a, FR:$b, (f64 F1))>;
+  def : Pat<(f80 (fma (f80 FR:$a), (f80 FR:$b), fpimm_neg1_f80)), (FMS_S0   FR:$a, FR:$b, (f80 F1))>;
+  def : Pat<(f32 (fma (f32 FR:$a), fpimm_neg1_f32, (f32 FR:$c))), (FNMA_S_S0 FR:$a, (f32 F1), FR:$c)>;
+  def : Pat<(f64 (fma (f64 FR:$a), fpimm_neg1_f64, (f64 FR:$c))), (FNMA_D_S0 FR:$a, (f64 F1), FR:$c)>;
+  def : Pat<(f80 (fma (f80 FR:$a), fpimm_neg1_f80, (f80 FR:$c))), (FNMA_S0   FR:$a, (f80 F1), FR:$c)>;
+  def : Pat<(f32 (fma fpimm_neg1_f32, (f32 FR:$a), (f32 FR:$c))), (FNMA_S_S0 FR:$a, (f32 F1), FR:$c)>;
+  def : Pat<(f64 (fma fpimm_neg1_f64, (f64 FR:$a), (f64 FR:$c))), (FNMA_D_S0 FR:$a, (f64 F1), FR:$c)>;
+  def : Pat<(f80 (fma fpimm_neg1_f80, (f80 FR:$a), (f80 FR:$c))), (FNMA_S0   FR:$a, (f80 F1), FR:$c)>;
+
+  // Negated precision conversions -> fnma a, f1, f0.
+  def : Pat<(f64 (fpextend (fneg (f32 FR:$a)))),     (FNMA_D_S0 FR:$a, (f64 F1), (f64 F0))>;
+  def : Pat<(f80 (fpextend (fneg (f32 FR:$a)))),     (FNMA_S0   FR:$a, (f80 F1), (f80 F0))>;
+  def : Pat<(f80 (fpextend (fneg (f64 FR:$a)))),     (FNMA_S0   FR:$a, (f80 F1), (f80 F0))>;
+  def : Pat<(f64 (ia64_fneg_fpextend (f32 FR:$a))),  (FNMA_D_S0 FR:$a, (f64 F1), (f64 F0))>;
+  def : Pat<(f80 (ia64_fneg_fpextend (f32 FR:$a))),  (FNMA_S0   FR:$a, (f80 F1), (f80 F0))>;
+  def : Pat<(f80 (ia64_fneg_fpextend (f64 FR:$a))),  (FNMA_S0   FR:$a, (f80 F1), (f80 F0))>;
+  def : Pat<(f32 (fpround  (fneg (f64 FR:$a)))),     (FNMA_S_S0 FR:$a, (f32 F1), (f32 F0))>;
+  def : Pat<(f32 (fpround  (fneg (f80 FR:$a)))),     (FNMA_S_S0 FR:$a, (f32 F1), (f32 F0))>;
+  def : Pat<(f64 (fpround  (fneg (f80 FR:$a)))),     (FNMA_D_S0 FR:$a, (f64 F1), (f64 F0))>;
+  def : Pat<(f32 (ia64_fneg_fpround  (f64 FR:$a))),  (FNMA_S_S0 FR:$a, (f32 F1), (f32 F0))>;
+  def : Pat<(f32 (ia64_fneg_fpround  (f80 FR:$a))),  (FNMA_S_S0 FR:$a, (f32 F1), (f32 F0))>;
+  def : Pat<(f64 (ia64_fneg_fpround  (f80 FR:$a))),  (FNMA_D_S0 FR:$a, (f64 F1), (f64 F0))>;
+}
 
 def : Pat<(f32 (fneg (f32 FR:$a))), (FMERGE_NS FR:$a, FR:$a)>;
 def : Pat<(f64 (fneg (f64 FR:$a))), (FMERGE_NS FR:$a, FR:$a)>;

@@ -1681,6 +1681,65 @@ static bool bypassSameBBCmp4Exts(MachineFunction &MF,
   return Changed;
 }
 
+// Prevent RegisterCoalescer from folding a cross-BB COPY $f0 (+0.0) into the
+// addend operand (f2) of fma/fnma (Intel SDM Vol. 3: f2 == f0 skips fp_add,
+// breaking (-0.0) + (+0.0) -> +0.0). Plain multiplies use physical $f0 directly
+// and are unaffected.
+static bool materializeFmaAddendPosZero(MachineFunction &MF,
+                                        const TargetInstrInfo &TII,
+                                        MachineRegisterInfo &MRI) {
+  auto isFmaOrFnmaS0 = [](unsigned Opc) {
+    switch (Opc) {
+    case IA64::FMA_S0:
+    case IA64::FMA_S_S0:
+    case IA64::FMA_D_S0:
+    case IA64::FNMA_S0:
+    case IA64::FNMA_S_S0:
+    case IA64::FNMA_D_S0:
+      return true;
+    default:
+      return false;
+    }
+  };
+  bool Changed = false;
+  for (MachineBasicBlock &MBB : MF) {
+    for (MachineInstr &MI : MBB) {
+      if (!isFmaOrFnmaS0(MI.getOpcode()) || MI.getNumOperands() < 4)
+        continue;
+      MachineOperand &AddendOp = MI.getOperand(3);
+      if (!AddendOp.isReg() || !AddendOp.getReg().isVirtual() ||
+          AddendOp.isUndef() || AddendOp.getSubReg() != 0)
+        continue;
+      Register Cur = AddendOp.getReg();
+      bool IsCopyFromF0 = false;
+      for (unsigned Step = 0; Step < 8 && Cur.isVirtual(); ++Step) {
+        MachineInstr *DefMI = MRI.getUniqueVRegDef(Cur);
+        if (!DefMI || !DefMI->isCopy() || DefMI->getNumOperands() < 2 ||
+            !DefMI->getOperand(1).isReg() || DefMI->getOperand(1).isUndef() ||
+            DefMI->getOperand(1).getSubReg() != 0)
+          break;
+        Register Src = DefMI->getOperand(1).getReg();
+        if (Src == IA64::F0) {
+          IsCopyFromF0 = true;
+          break;
+        }
+        Cur = Src;
+      }
+      if (!IsCopyFromF0)
+        continue;
+      Register ZeroFR = MRI.createVirtualRegister(&IA64::FRRegClass);
+      BuildMI(MBB, MI, MI.getDebugLoc(), TII.get(IA64::FMERGE_S), ZeroFR)
+          .addReg(IA64::F0)
+          .addReg(IA64::F0)
+          .addReg(IA64::P0);
+      AddendOp.setReg(ZeroFR);
+      AddendOp.setIsKill(false);
+      Changed = true;
+    }
+  }
+  return Changed;
+}
+
 static bool runIA64OptExt(MachineFunction &MF) {
   if (!EnableIA64OptExt || MF.getFunction().hasOptNone())
     return false;
@@ -1695,6 +1754,7 @@ static bool runIA64OptExt(MachineFunction &MF) {
   Changed |= foldSignBitSxtComparesToTbit(MF, TII, MRI);
   Changed |= eliminateDemandedDeadExts(MF, MRI);
   Changed |= bypassSameBBCmp4Exts(MF, TII, MRI);
+  Changed |= materializeFmaAddendPosZero(MF, TII, MRI);
   return Changed;
 }
 

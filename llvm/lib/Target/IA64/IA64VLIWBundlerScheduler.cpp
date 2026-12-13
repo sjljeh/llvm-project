@@ -879,9 +879,10 @@ void RegionDAG::build(ArrayRef<MachineInstr *> Insts,
         (Node.IsRealBranch && !IA64::isModSchedBranch(TS) &&
          !IA64::isCountedBranch(TS) && Node.QP == IA64::P0);
     Node.StopAfter = Node.MustCloseCycle || Node.IsRealBranch;
-    Node.IsIntLoad = (Node.Unit == IA64::UnitM && MI->mayLoad() &&
-                      !MI->mayStore() && !IA64::isFP(TS) &&
-                      !isFPLoadInstr(*MI) && !Node.IsChkS);
+    Node.IsIntLoad =
+        (Node.Unit == IA64::UnitM && MI->mayLoad() && !MI->mayStore() &&
+         !Node.IsChkS &&
+         ((!IA64::isFP(TS) && !isFPLoadInstr(*MI)) || IA64::isLdfp(TS)));
     Node.IsStore = (Node.Unit == IA64::UnitM && MI->mayStore());
     Node.IsA9MMALU = (Node.Unit == IA64::UnitA && IA64::isA9MMALU(TS));
     Node.IsUncondPred = IA64::isUncondPredWriter(TS);
@@ -3054,8 +3055,9 @@ DAGNode makeLightweightNode(MachineInstr &MI) {
       (N.IsRealBranch && !IA64::isModSchedBranch(TS) &&
        !IA64::isCountedBranch(TS) && N.QP == IA64::P0);
   N.StopAfter = N.MustCloseCycle || N.IsRealBranch;
-  N.IsIntLoad = (N.Unit == IA64::UnitM && MI.mayLoad() && !MI.mayStore() &&
-                 !IA64::isFP(TS) && !isFPLoadInstr(MI) && !N.IsChkS);
+  N.IsIntLoad =
+      (N.Unit == IA64::UnitM && MI.mayLoad() && !MI.mayStore() && !N.IsChkS &&
+       ((!IA64::isFP(TS) && !isFPLoadInstr(MI)) || IA64::isLdfp(TS)));
   N.IsStore = (N.Unit == IA64::UnitM && MI.mayStore());
   N.IsA9MMALU = (N.Unit == IA64::UnitA && IA64::isA9MMALU(TS));
   N.IsFrameSetup = MI.getFlag(MachineInstr::FrameSetup);
@@ -14914,7 +14916,7 @@ bool IA64VLIWBundlerScheduler::run() {
         const uint64_t TS = MI.getDesc().TSFlags;
         auto SK = IA64::getSpecKind(TS);
         if (SK == IA64::Spec_Control || SK == IA64::Spec_ControlData) {
-          if (IA64::isFP(TS))
+          if (IA64::isFP(TS) || isFPLoadInstr(MI))
             HasAnyControlSpecFP = true;
           else
             HasAnyControlSpecGR = true;

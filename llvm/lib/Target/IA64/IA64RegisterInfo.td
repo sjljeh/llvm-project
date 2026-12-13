@@ -295,6 +295,25 @@ def FR : RegisterClass<"IA64", [f80, f64, f32], 128,
   let Size = 128;
 }
 
+// Even- and odd-numbered allocatable FR subsets for floating-point load pairs
+// (ldfps/ldfpd/ldfp8, Intel SDM Vol. 3 Formats M11/M12), which architecturally
+// require opposite-parity target registers and forbid hardwired f0/f1.
+def FR_EVEN : RegisterClass<"IA64", [f80, f64, f32], 128,
+                            (add F6, F8, F10, F12, F14,
+                                 (sequence "F%u", 32, 126, 2),
+                                 F2, F4,
+                                 (sequence "F%u", 16, 30, 2))> {
+  let Size = 128;
+}
+
+def FR_ODD : RegisterClass<"IA64", [f80, f64, f32], 128,
+                           (add F7, F9, F11, F13, F15,
+                                (sequence "F%u", 33, 127, 2),
+                                F3, F5,
+                                (sequence "F%u", 17, 31, 2))> {
+  let Size = 128;
+}
+
 // Predicate Registers:
 // Prioritize volatile scratch predicates (P6..P15) ahead of callee-saved
 // predicates (P1..P5, P16..P63); P0 is hardwired 1 and always reserved.
