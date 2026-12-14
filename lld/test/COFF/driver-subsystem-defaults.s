@@ -63,6 +63,7 @@
 # EFI:     Characteristics [
 # EFI:       IMAGE_FILE_DLL
 # EFI:     ]
+# EFI:     ImageBase: 0x180000000
 # EFI:     MajorOperatingSystemVersion: 0
 # EFI:     MinorOperatingSystemVersion: 0
 # EFI:     MajorSubsystemVersion: 1

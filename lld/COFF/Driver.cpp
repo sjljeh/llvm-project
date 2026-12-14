@@ -1116,13 +1116,19 @@ void LinkerDriver::addLibSearchPaths() {
 }
 
 uint64_t LinkerDriver::getDefaultImageBase() {
+  bool isEFI =
+      ctx.config.subsystem == IMAGE_SUBSYSTEM_EFI_APPLICATION ||
+      ctx.config.subsystem == IMAGE_SUBSYSTEM_EFI_BOOT_SERVICE_DRIVER ||
+      ctx.config.subsystem == IMAGE_SUBSYSTEM_EFI_RUNTIME_DRIVER ||
+      ctx.config.subsystem == IMAGE_SUBSYSTEM_EFI_ROM;
   // link.exe puts a 64-bit executable that is not large address aware at the
   // 32-bit default, below 2GB.
-  if (ctx.config.is64() && !ctx.config.dll && !ctx.config.largeAddressAware &&
-      ctx.config.linkExeLayout())
+  if (ctx.config.is64() && !ctx.config.dll && !isEFI &&
+      !ctx.config.largeAddressAware && ctx.config.linkExeLayout())
     return 0x400000;
   if (ctx.config.is64())
-    return ctx.config.dll ? 0x180000000 : 0x140000000;
+    return (ctx.config.dll || (isEFI && !ctx.config.mingw)) ? 0x180000000
+                                                            : 0x140000000;
   return ctx.config.dll ? 0x10000000 : 0x400000;
 }
 
