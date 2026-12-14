@@ -180,6 +180,8 @@ public:
       const InterfaceDecl *Itf = nullptr;
       const CoClassDecl *CoClass = nullptr;
       const ModuleDecl *Mod = nullptr;
+      bool IsEncapsulatedOuter = false;
+      std::string InnerUnionName;
     };
     std::vector<PendingTI> Items;
 
@@ -189,6 +191,20 @@ public:
       uint32_t Idx = static_cast<uint32_t>(Items.size());
       TypeInfoIndex[Item.Name] = Idx;
       Items.push_back(std::move(Item));
+    };
+
+    auto addStruct = [&](const StructDecl &S) {
+      if (S.IsEncapsulatedUnion) {
+        std::string OuterName = S.effectiveName();
+        std::string InnerName = "__MIDL_" + OuterName + "_union";
+        addUnique({TKIND_RECORD, OuterName, nullptr, &S, nullptr, nullptr,
+                   nullptr, nullptr, /*IsEncapsulatedOuter=*/true, InnerName});
+        addUnique({TKIND_UNION, InnerName, nullptr, &S, nullptr, nullptr,
+                   nullptr, nullptr, /*IsEncapsulatedOuter=*/false, ""});
+      } else {
+        addUnique({S.IsUnion ? TKIND_UNION : TKIND_RECORD, S.effectiveName(),
+                   nullptr, &S, nullptr, nullptr, nullptr, nullptr});
+      }
     };
 
     auto kindForInterface = [](const InterfaceDecl &I) -> TKind {
@@ -207,8 +223,7 @@ public:
                    nullptr, nullptr});
     for (const auto &S : Unit.Structs)
       if (!S.IsImported)
-        addUnique({S.IsUnion ? TKIND_UNION : TKIND_RECORD, S.effectiveName(),
-                   nullptr, &S, nullptr, nullptr, nullptr, nullptr});
+        addStruct(S);
     for (const auto &TD : Unit.Typedefs)
       if (!TD.IsImported)
         addUnique({TKIND_ALIAS, TD.Name, nullptr, nullptr, &TD, nullptr, nullptr,
@@ -222,8 +237,7 @@ public:
       addUnique({TKIND_ENUM, E.effectiveName(), &E, nullptr, nullptr, nullptr,
                  nullptr, nullptr});
     for (const auto &S : Lib.Structs)
-      addUnique({S.IsUnion ? TKIND_UNION : TKIND_RECORD, S.effectiveName(),
-                 nullptr, &S, nullptr, nullptr, nullptr, nullptr});
+      addStruct(S);
     for (const auto &TD : Lib.Typedefs)
       addUnique({TKIND_ALIAS, TD.Name, nullptr, nullptr, &TD, nullptr, nullptr,
                  nullptr});
@@ -274,12 +288,18 @@ public:
       } else if (Item.Struct) {
         if (auto G = Item.Struct->Attrs.getUuid())
           GuidOff = addGuid(*G, static_cast<int32_t>(HRefType));
-        CVars = static_cast<uint16_t>(Item.Struct->Fields.size());
         uint32_t ComputedSize = 4;
         uint32_t ComputedAlign = 4;
-        if (CVars > 0)
-          BuiltTIs[Idx].MemberBlob =
-              buildStructMembers(*Item.Struct, ComputedSize, ComputedAlign);
+        if (Item.IsEncapsulatedOuter) {
+          CVars = 2;
+          BuiltTIs[Idx].MemberBlob = buildEncapsulatedUnionMembers(
+              *Item.Struct, Item.InnerUnionName, ComputedSize, ComputedAlign);
+        } else {
+          CVars = static_cast<uint16_t>(Item.Struct->Fields.size());
+          if (CVars > 0)
+            BuiltTIs[Idx].MemberBlob =
+                buildStructMembers(*Item.Struct, ComputedSize, ComputedAlign);
+        }
         SizeInst = ComputedSize;
         TypeAlign = ComputedAlign;
       } else if (Item.Typedef) {
@@ -1025,6 +1045,57 @@ private:
     OutSizeInst =
         static_cast<uint32_t>(alignTo(std::max<uint32_t>(Total, 1u), MaxAlign));
     OutAlign = MaxAlign;
+
+    return finalizeMemberBlob(Records, MemberIds, NameOffs, RecOffs);
+  }
+
+  std::vector<uint8_t>
+  buildEncapsulatedUnionMembers(const StructDecl &SD, StringRef InnerUnionName,
+                                uint32_t &OutSizeInst, uint32_t &OutAlign) {
+    std::vector<uint8_t> Records;
+    std::vector<uint32_t> MemberIds;
+    std::vector<uint32_t> NameOffs;
+    std::vector<uint32_t> RecOffs;
+
+    auto [SwSz, SwAl] = computeTypeSizeAndAlign(SD.SwitchType);
+    SwAl = std::max<uint32_t>(1u, std::min(SwAl, PackAlign));
+
+    uint32_t UnionSize = 1;
+    uint32_t UnionAlign = 1;
+    for (const auto &F : SD.Fields) {
+      auto [FSz, FAl] = computeTypeSizeAndAlign(F.Type);
+      FAl = std::max<uint32_t>(1u, std::min(FAl, PackAlign));
+      UnionAlign = std::max(UnionAlign, FAl);
+      UnionSize = std::max(UnionSize, FSz);
+    }
+    UnionSize = static_cast<uint32_t>(alignTo(UnionSize, UnionAlign));
+
+    uint32_t UnionOff = static_cast<uint32_t>(alignTo(SwSz, UnionAlign));
+    uint32_t MaxAlign = std::max(SwAl, UnionAlign);
+    OutSizeInst =
+        static_cast<uint32_t>(alignTo(UnionOff + UnionSize, MaxAlign));
+    OutAlign = MaxAlign;
+
+    // Field 0: switch discriminator.
+    RecOffs.push_back(static_cast<uint32_t>(Records.size()));
+    MemberIds.push_back(0x40000000u);
+    NameOffs.push_back(
+        addName(SD.SwitchName.empty() ? "tag" : SD.SwitchName, -1));
+    appendVarRecord(Records, 0, encodeType(SD.SwitchType), /*Flags=*/0,
+                    VAR_PERINSTANCE,
+                    static_cast<uint16_t>(0x0024u +
+                                          extraTypeDescBytes(SD.SwitchType)),
+                    0);
+
+    // Field 1: nested union UDT.
+    uint32_t InnerDT =
+        addTypeDesc(VT_USERDEFINED, TypeInfoIndex[InnerUnionName.str()] * 0x64u);
+    RecOffs.push_back(static_cast<uint32_t>(Records.size()));
+    MemberIds.push_back(0x40000001u);
+    NameOffs.push_back(addName(
+        SD.UnionMemberName.empty() ? "tagged_union" : SD.UnionMemberName, -1));
+    appendVarRecord(Records, 1, InnerDT, /*Flags=*/0, VAR_PERINSTANCE,
+                    /*cbSizeVARDESC=*/0x0024u, UnionOff);
 
     return finalizeMemberBlob(Records, MemberIds, NameOffs, RecOffs);
   }
