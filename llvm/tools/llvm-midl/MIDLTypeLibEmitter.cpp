@@ -362,8 +362,8 @@ public:
           CVars = 0;
           SizeVft = static_cast<uint16_t>((BaseSlots + CFuncs) * PtrSize);
           if (CFuncs > 0)
-            BuiltTIs[Idx].MemberBlob =
-                buildInterfaceMembers(VisibleMethods, BaseSlots * PtrSize);
+            BuiltTIs[Idx].MemberBlob = buildInterfaceMembers(
+                VisibleMethods, BaseSlots * PtrSize, InheritDepth);
         }
       } else if (Item.CoClass) {
         const auto &CC = *Item.CoClass;
@@ -1119,18 +1119,19 @@ private:
 
   std::vector<uint8_t>
   buildInterfaceMembers(ArrayRef<const MethodDecl *> Methods,
-                        uint32_t StartOVft) {
+                        uint32_t StartOVft, uint32_t InheritDepth) {
     std::vector<uint8_t> Records;
     std::vector<uint32_t> MemberIds;
     std::vector<uint32_t> NameOffs;
     std::vector<uint32_t> RecOffs;
 
+    uint32_t BaseDispId = 0x60000000u | ((InheritDepth & 0xFFFFu) << 16);
     uint32_t CurOVft = StartOVft;
     for (size_t I = 0; I < Methods.size(); ++I) {
       appendFuncRecord(Records, MemberIds, NameOffs, RecOffs,
                        static_cast<uint16_t>(I), *Methods[I], FUNC_PUREVIRTUAL,
                        static_cast<uint16_t>(CurOVft),
-                       0x60020000u + static_cast<uint32_t>(I));
+                       BaseDispId + static_cast<uint32_t>(I));
       CurOVft += PtrSize;
     }
 
