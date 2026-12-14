@@ -992,3 +992,12 @@ namespace GH144081 {
   template void f<nullptr>();
   // CHECK-LABEL: define{{.*}} void @"??$f@$0A@@GH144081@@YAXXZ"
 } // namespace GH144081
+
+namespace ReturnUnspecifiedMDP {
+  struct Incomplete;
+  // Unspecified-inheritance member data pointers are 12 bytes in the MS ABI
+  // and must be returned indirectly via sret on both x86 and x64.
+  // CHECK-LABEL: define{{.*}} void @"?ret_mdp@ReturnUnspecifiedMDP@@YAPQIncomplete@1@HPQ21@H@Z"(ptr dead_on_unwind noalias writable sret({ i32, i32, i32 }) align {{[0-9]+}} %agg.result,
+  // X64-LABEL: define{{.*}} void @"?ret_mdp@ReturnUnspecifiedMDP@@YAPEQIncomplete@1@HPEQ21@H@Z"(ptr dead_on_unwind noalias writable sret({ i32, i32, i32 }) align {{[0-9]+}} %agg.result,
+  int Incomplete::*ret_mdp(int Incomplete::*p) { return p; }
+} // namespace ReturnUnspecifiedMDP
