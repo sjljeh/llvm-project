@@ -15,14 +15,15 @@ CHECK-DAG: ExportTableRVA: 0x[[#%X,EXPORTS:]]
 CHECK-DAG: ImportTableRVA: 0x[[#%X,IMPORTS:]]
 CHECK-DAG: DelayImportDescriptorRVA: 0x[[#%X,DELAY:]]
 CHECK-DAG: ExceptionTableRVA: 0x[[#%X,PDATA:]]
+CHECK: StartAddress: (0x[[#%X,LATE:]])
+CHECK: StartAddress: (0x[[#%X,DISPATCH:]])
+CHECK: UnwindInfoAddress: (0x[[#%X,UNWIND:]])
 CHECK-DAG: ImportLookupTableRVA: 0x[[#%X,INT:]]
 CHECK-DAG: ImportAddressTableRVA: 0x[[#%X,IAT:]]
 CHECK-DAG: ModuleHandle: 0x[[#%X,HANDLE:]]
 CHECK-DAG: ImportAddressTable: 0x[[#%X,DIAT:]]
 CHECK-DAG: ImportNameTable: 0x[[#%X,DINT:]]
 CHECK-DAG: Address: 0x[[#%X,THUNK:]]
-CHECK-DAG: StartAddress: (0x[[#%X,DISPATCH:]])
-CHECK-DAG: UnwindInfoAddress: (0x[[#%X,UNWIND:]])
 CHECK: Name: exported
 CHECK-NEXT: RVA: 0x[[#%X,EXPORTED:]]
 CHECK: Name: forward
@@ -37,21 +38,23 @@ CHECK-DAG: [[#%.8X,DISPATCH - BASE + 59]] | .text | {{[0-9A-F]+}} | .text | AMD6
 CHECK-DAG: [[#%.8X,IMPORTS]] | .rdata | [[#%.8X,INT]] | .rdata | AMD64_ADDR32NB | 0x0000 | DATA
 CHECK-DAG: [[#%.8X,IMPORTS + 12]] | .rdata | {{[0-9A-F]+}} | .rdata | AMD64_ADDR32NB | 0x0000 | DATA
 CHECK-DAG: [[#%.8X,IMPORTS + 16]] | .rdata | [[#%.8X,IAT]] | .rdata | AMD64_ADDR32NB | 0x0000 | DATA
-CHECK-DAG: [[#%.8X,INT]] | .rdata | [[#%X,HINT:]] | .rdata | AMD64_ADDR32NB | 0x0000 | DATA
-CHECK-DAG: [[#%.8X,IAT]] | .rdata | [[#%.8X,HINT]] | .rdata | AMD64_ADDR32NB | 0x0000 | DATA
+CHECK-DAG: [[#%.8X,INT + 8]] | .rdata | [[#%X,HINT:]] | .rdata | AMD64_ADDR32NB | 0x0000 | DATA
+CHECK-DAG: [[#%.8X,IAT + 8]] | .rdata | [[#%.8X,HINT]] | .rdata | AMD64_ADDR32NB | 0x0000 | DATA
 CHECK-DAG: [[#%.8X,DELAY + 4]] | .rdata | {{[0-9A-F]+}} | .rdata | AMD64_ADDR32NB | 0x0000 | DATA
 CHECK-DAG: [[#%.8X,DELAY + 8]] | .rdata | [[#%.8X,HANDLE]] | .data | AMD64_ADDR32NB | 0x0000 | DATA
 CHECK-DAG: [[#%.8X,DELAY + 12]] | .rdata | [[#%.8X,DIAT]] | .data | AMD64_ADDR32NB | 0x0000 | DATA
 CHECK-DAG: [[#%.8X,DELAY + 16]] | .rdata | [[#%.8X,DINT]] | .rdata | AMD64_ADDR32NB | 0x0000 | DATA
-CHECK-DAG: [[#%.8X,DINT]] | .rdata | {{[0-9A-F]+}} | .rdata | AMD64_ADDR32NB | 0x0000 | DATA
+CHECK-DAG: [[#%.8X,DINT + 8]] | .rdata | {{[0-9A-F]+}} | .rdata | AMD64_ADDR32NB | 0x0000 | DATA
 CHECK-DAG: [[#%.8X,DIAT]] | .data | [[#%.8X,THUNK - BASE]] | .text | AMD64_ADDR64 | 0x8000 | FUNCTION
 CHECK-DAG: [[#%.8X,DIAT + 8]] | .data | {{[0-9A-F]+}} | .text | AMD64_ADDR64 | 0x8000 | FUNCTION
 
-The input .pdata entry starts after the dispatcher, but precedes its synthetic
-entry before sorting. The dispatcher's FIXUPs must move to the first slot.
-CHECK-DAG: [[#%.8X,PDATA]] | .pdata | [[#%.8X,DISPATCH - BASE]] | .text | AMD64_ADDR32NB | 0x0000 | DATA
-CHECK-DAG: [[#%.8X,PDATA + 4]] | .pdata | [[#%.8X,DISPATCH - BASE]] | .text | AMD64_ADDR32NB | 0x0000 | DATA
-CHECK-DAG: [[#%.8X,PDATA + 8]] | .pdata | [[#%.8X,UNWIND - BASE]] | .rdata | AMD64_ADDR32NB | 0x0000 | DATA
+Merged section contributions sort alphabetically by section name (.late before
+.text, matching link.exe), so the synthetic delay-load dispatcher follows .late
+at PDATA + 12.
+CHECK-DAG: [[#%.8X,PDATA]] | .pdata | [[#%.8X,LATE - BASE]] | .text | AMD64_ADDR32NB | 0x4000 | CODE
+CHECK-DAG: [[#%.8X,PDATA + 12]] | .pdata | [[#%.8X,DISPATCH - BASE]] | .text | AMD64_ADDR32NB | 0x0000 | DATA
+CHECK-DAG: [[#%.8X,PDATA + 16]] | .pdata | [[#%.8X,DISPATCH - BASE]] | .text | AMD64_ADDR32NB | 0x0000 | DATA
+CHECK-DAG: [[#%.8X,PDATA + 20]] | .pdata | [[#%.8X,UNWIND - BASE]] | .rdata | AMD64_ADDR32NB | 0x0000 | DATA
 
 CHECK-DAG: [[#%.8X,EXPORTS + 12]] | .rdata | {{[0-9A-F]+}} | .rdata | AMD64_ADDR32NB | 0x0000 | DATA
 CHECK-DAG: [[#%.8X,EXPORTS + 28]] | .rdata | [[#%X,EAT:]] | .rdata | AMD64_ADDR32NB | 0x0000 | DATA

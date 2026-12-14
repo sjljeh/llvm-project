@@ -53,7 +53,8 @@ define void @four() "probe-stack"="inline-asm" {
 
 ; A larger frame is allocated in two steps (callee saves first). The probe
 ; loop runs before the second step and covers the whole frame from the
-; incoming $sp. The pointer step, not the store, fills the delay slot.
+; incoming $sp. On Windows, FrameSetup instructions stay out of branch delay
+; slots to preserve NTUW / reverse-execution unwinding.
 define void @split() "probe-stack"="inline-asm" {
 ; CHECK-LABEL: split:
 ; CHECK:       addiu $sp, $sp, -8
@@ -63,8 +64,9 @@ define void @split() "probe-stack"="inline-asm" {
 ; CHECK-NEXT:  [[LOOP:\.LBB[0-9_]+]]:
 ; CHECK-NEXT:  sw $zero, 0($24)
 ; CHECK-NEXT:  addiu $15, $15, -1
-; CHECK-NEXT:  bnez $15, [[LOOP]]
 ; CHECK-NEXT:  addiu $24, $24, -4096
+; CHECK-NEXT:  bnez $15, [[LOOP]]
+; CHECK-NEXT:  nop
 ; CHECK-NEXT:  # %bb
 ; CHECK-NEXT:  sw $zero, 936($24)
 ; CHECK-NEXT:  lui $1, 0

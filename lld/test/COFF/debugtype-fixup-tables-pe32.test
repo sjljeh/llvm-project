@@ -31,10 +31,10 @@ CHECK-DAG: ImportAddressTableRVA: 0x[[#%X,IAT:]]
 CHECK-DAG: ModuleHandle: 0x[[#%X,HANDLE:]]
 CHECK-DAG: ImportAddressTable: 0x[[#%X,DIAT:]]
 CHECK-DAG: ImportNameTable: 0x[[#%X,DINT:]]
-CHECK: Symbol: DelayNamed
-CHECK-NEXT: Address: 0x[[#%X,NAMEDTHUNK:]]
 CHECK: Symbol: (43)
 CHECK-NEXT: Address: 0x[[#%X,ORDINALTHUNK:]]
+CHECK: Symbol: DelayNamed
+CHECK-NEXT: Address: 0x[[#%X,NAMEDTHUNK:]]
 CHECK: Name: exported
 CHECK-NEXT: RVA: 0x[[#%X,EXPORTED:]]
 CHECK: Name: variable
@@ -44,16 +44,16 @@ CHECK: Fixup Data
 CHECK-DAG: [[#%.8X,IMPORTS]] | .rdata | [[#%.8X,INT]] | .rdata | [[RVA]] | 0x0000 | DATA
 CHECK-DAG: [[#%.8X,IMPORTS + 12]] | .rdata | {{[0-9A-F]+}} | .rdata | [[RVA]] | 0x0000 | DATA
 CHECK-DAG: [[#%.8X,IMPORTS + 16]] | .rdata | [[#%.8X,IAT]] | .rdata | [[RVA]] | 0x0000 | DATA
-CHECK-DAG: [[#%.8X,INT]] | .rdata | [[#%X,HINT:]] | .rdata | [[RVA]] | 0x0000 | DATA
-CHECK-DAG: [[#%.8X,IAT]] | .rdata | [[#%.8X,HINT]] | .rdata | [[RVA]] | 0x0000 | DATA
+CHECK-DAG: [[#%.8X,INT + 4]] | .rdata | [[#%X,HINT:]] | .rdata | [[RVA]] | 0x0000 | DATA
+CHECK-DAG: [[#%.8X,IAT + 4]] | .rdata | [[#%.8X,HINT]] | .rdata | [[RVA]] | 0x0000 | DATA
 
 CHECK-DAG: [[#%.8X,DELAY + 4]] | .rdata | {{[0-9A-F]+}} | .rdata | [[RVA]] | 0x0000 | DATA
 CHECK-DAG: [[#%.8X,DELAY + 8]] | .rdata | [[#%.8X,HANDLE]] | .data | [[RVA]] | 0x0000 | DATA
 CHECK-DAG: [[#%.8X,DELAY + 12]] | .rdata | [[#%.8X,DIAT]] | .data | [[RVA]] | 0x0000 | DATA
 CHECK-DAG: [[#%.8X,DELAY + 16]] | .rdata | [[#%.8X,DINT]] | .rdata | [[RVA]] | 0x0000 | DATA
-CHECK-DAG: [[#%.8X,DINT]] | .rdata | {{[0-9A-F]+}} | .rdata | [[RVA]] | 0x0000 | DATA
-CHECK-DAG: [[#%.8X,DIAT]] | .data | [[#%.8X,NAMEDTHUNK - BASE]] | .text | [[VA]] | 0x8000 | FUNCTION
-CHECK-DAG: [[#%.8X,DIAT + 4]] | .data | [[#%.8X,ORDINALTHUNK - BASE]] | .text | [[VA]] | 0x8000 | FUNCTION
+CHECK-DAG: [[#%.8X,DINT + 4]] | .rdata | {{[0-9A-F]+}} | .rdata | [[RVA]] | 0x0000 | DATA
+CHECK-DAG: [[#%.8X,DIAT]] | .data | [[#%.8X,ORDINALTHUNK - BASE]] | .text | [[VA]] | 0x8000 | FUNCTION
+CHECK-DAG: [[#%.8X,DIAT + 4]] | .data | [[#%.8X,NAMEDTHUNK - BASE]] | .text | [[VA]] | 0x8000 | FUNCTION
 
 The ARM delay IAT and function export carry the Thumb bit in both the image
 and the FIXUP targets. Data exports do not.

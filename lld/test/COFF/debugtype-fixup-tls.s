@@ -6,8 +6,9 @@
 # RUN: llvm-mc -triple x86_64-windows-msvc %s -filetype=obj -o %t.obj
 # RUN: rm -f %t.pdb %t.dll
 # Use /lldmingw to keep .tls as a standalone section (link.exe layout merges
-# writable .tls into .rdata by default).
-# RUN: lld-link /lldmingw /debug /debugtype:cv,fixup /pdb:%t.pdb /dll /out:%t.dll \
+# writable .tls into .rdata by default), with /exclude-all-symbols so MinGW
+# DLL auto-export does not add synthetic export-table fixup records.
+# RUN: lld-link /lldmingw /exclude-all-symbols /debug /debugtype:cv,fixup /pdb:%t.pdb /dll /out:%t.dll \
 # RUN:   /entry:main /nodefaultlib %t.obj
 # RUN: llvm-readobj --section-headers %t.dll > %t.combined
 # RUN: llvm-pdbutil dump --fixups %t.pdb >> %t.combined

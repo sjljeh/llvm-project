@@ -16,45 +16,45 @@ define i32 @scale_and_shift(ptr %a, i32 %n) {
 ; CHECK-NEXT:  // %bb.0: // %entry
 ; CHECK-NEXT:    {
 ; CHECK-NEXT:     r1 = add(r1,#1)
-; CHECK-NEXT:     r4 = add(r0,#4)
+; CHECK-NEXT:     r3 = add(r0,#4)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     r3 = lsr(r1,#1)
+; CHECK-NEXT:     r5 = lsr(r1,#1)
 ; CHECK-NEXT:     p0 = cmp.gt(r1,#0)
 ; CHECK-NEXT:     r1:0 = combine(#0,#0)
-; CHECK-NEXT:     r2 = memw(r4+#-4)
+; CHECK-NEXT:     r4 = memw(r3+#-4)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     r1 += asr(r2,#3)
-; CHECK-NEXT:     if (!p0) r3 = #1
+; CHECK-NEXT:     r1 += asr(r4,#3)
+; CHECK-NEXT:     if (!p0) r5 = #1
+; CHECK-NEXT:     r2 = add(r3,#8)
+; CHECK-NEXT:     r3 = memw(r3+#0)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     p0 = cmp.gtu(r3,#1)
-; CHECK-NEXT:     r4 = add(r4,#8)
-; CHECK-NEXT:     r5 = add(r3,#-1)
-; CHECK-NEXT:     r3 = memw(r4+#0)
+; CHECK-NEXT:     r6 = add(r5,#-1)
+; CHECK-NEXT:     p0 = cmp.gtu(r5,#1)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     loop0(.LBB0_1,r5)
+; CHECK-NEXT:     loop0(.LBB0_1,r6)
 ; CHECK-NEXT:     if (!p0) jump:nt .LBB0_2
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    .p2align 5
 ; CHECK-NEXT:  .LBB0_1: // %loop
 ; CHECK-NEXT:    // =>This Inner Loop Header: Depth=1
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     r0 += mpyi(r2,#7)
+; CHECK-NEXT:     r0 += mpyi(r4,#7)
 ; CHECK-NEXT:     r1 += asr(r3,#3)
-; CHECK-NEXT:     r2 = memw(r4+#-4)
+; CHECK-NEXT:     r4 = memw(r2+#-4)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
 ; CHECK-NEXT:     r0 += mpyi(r3,#7)
-; CHECK-NEXT:     r1 += asr(r2,#3)
-; CHECK-NEXT:     r4 = add(r4,#8)
-; CHECK-NEXT:     r3 = memw(r4+#0)
+; CHECK-NEXT:     r1 += asr(r4,#3)
+; CHECK-NEXT:     r2 = add(r2,#8)
+; CHECK-NEXT:     r3 = memw(r2+#0)
 ; CHECK-NEXT:    } :endloop0
 ; CHECK-NEXT:  .LBB0_2:
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     r0 += mpyi(r2,#7)
+; CHECK-NEXT:     r0 += mpyi(r4,#7)
 ; CHECK-NEXT:     r1 += asr(r3,#3)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
@@ -69,41 +69,41 @@ define i32 @scale_and_shift(ptr %a, i32 %n) {
 ; DISABLED:         .cfi_startproc
 ; DISABLED-NEXT:  // %bb.0: // %entry
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r6 = add(r0,#4)
+; DISABLED-NEXT:     r2 = add(r0,#4)
 ; DISABLED-NEXT:     r0 = #0
-; DISABLED-NEXT:     r2 = add(r1,#1)
+; DISABLED-NEXT:     r1 = add(r1,#1)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r1 = lsr(r2,#1)
-; DISABLED-NEXT:     p0 = cmp.gt(r2,#0)
-; DISABLED-NEXT:     r2 = add(r6,#8)
-; DISABLED-NEXT:     r3 = memw(r6+#-4)
+; DISABLED-NEXT:     r3 = lsr(r1,#1)
+; DISABLED-NEXT:     p0 = cmp.gt(r1,#0)
+; DISABLED-NEXT:     r1 = add(r2,#8)
+; DISABLED-NEXT:     r5 = memw(r2+#-4)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     if (!p0) r1 = #1
+; DISABLED-NEXT:     if (!p0) r3 = #1
+; DISABLED-NEXT:     r2 = memw(r2+#0)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r0 += mpyi(r3,#7)
-; DISABLED-NEXT:     p0 = cmp.gtu(r1,#1)
-; DISABLED-NEXT:     r4 = add(r1,#-1)
-; DISABLED-NEXT:     r1 = memw(r6+#0)
+; DISABLED-NEXT:     r0 += mpyi(r5,#7)
+; DISABLED-NEXT:     r4 = add(r3,#-1)
+; DISABLED-NEXT:     p0 = cmp.gtu(r3,#1)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
 ; DISABLED-NEXT:     loop0(.LBB0_1,r4)
-; DISABLED-NEXT:     r0 += asr(r3,#3)
+; DISABLED-NEXT:     r0 += asr(r5,#3)
 ; DISABLED-NEXT:     if (!p0) jump:nt .LBB0_2
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    .p2align 5
 ; DISABLED-NEXT:  .LBB0_1: // %loop
 ; DISABLED-NEXT:    // =>This Inner Loop Header: Depth=1
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r0 += mpyi(r1,#7)
-; DISABLED-NEXT:     r3 = memw(r2+#-4)
+; DISABLED-NEXT:     r0 += mpyi(r2,#7)
+; DISABLED-NEXT:     r3 = memw(r1+#-4)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r0 += asr(r1,#3)
-; DISABLED-NEXT:     r2 = add(r2,#8)
-; DISABLED-NEXT:     r1 = memw(r2+#0)
+; DISABLED-NEXT:     r0 += asr(r2,#3)
+; DISABLED-NEXT:     r1 = add(r1,#8)
+; DISABLED-NEXT:     r2 = memw(r1+#0)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
 ; DISABLED-NEXT:     r0 += mpyi(r3,#7)
@@ -114,10 +114,10 @@ define i32 @scale_and_shift(ptr %a, i32 %n) {
 ; DISABLED-NEXT:    } :endloop0
 ; DISABLED-NEXT:  .LBB0_2:
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r0 += mpyi(r1,#7)
+; DISABLED-NEXT:     r0 += mpyi(r2,#7)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r0 += asr(r1,#3)
+; DISABLED-NEXT:     r0 += asr(r2,#3)
 ; DISABLED-NEXT:     jumpr r31
 ; DISABLED-NEXT:    }
 entry:
@@ -152,32 +152,30 @@ define i64 @scale_and_shift_i64(ptr %a, i32 %k, i32 %n) {
 ; CHECK:         .cfi_startproc
 ; CHECK-NEXT:  // %bb.0: // %entry
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     r0 = add(r0,#4)
+; CHECK-NEXT:     r6 = add(r0,#4)
 ; CHECK-NEXT:     r2 = add(r2,#1)
 ; CHECK-NEXT:     r5:4 = combine(#0,#0)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     r6 = lsr(r2,#1)
+; CHECK-NEXT:     r7 = lsr(r2,#1)
 ; CHECK-NEXT:     p0 = cmp.gt(r2,#0)
 ; CHECK-NEXT:     r3:2 = combine(#0,#0)
-; CHECK-NEXT:     r8 = memw(r0+#-4)
+; CHECK-NEXT:     r12 = memw(r6+#-4)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     r9 = asr(r8,#31)
-; CHECK-NEXT:     if (!p0) r6 = #1
+; CHECK-NEXT:     r13 = asr(r12,#31)
+; CHECK-NEXT:     if (!p0) r7 = #1
+; CHECK-NEXT:     r0 = add(r6,#8)
+; CHECK-NEXT:     r6 = memw(r6+#0)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     r3:2 += mpy(r8,r1)
-; CHECK-NEXT:     p0 = cmp.gtu(r6,#1)
-; CHECK-NEXT:     r7 = add(r6,#-1)
-; CHECK-NEXT:     r6 = memw(r0+#0)
+; CHECK-NEXT:     r3:2 += mpy(r12,r1)
+; CHECK-NEXT:     r5:4 += asl(r13:12,#3)
+; CHECK-NEXT:     r8 = add(r7,#-1)
+; CHECK-NEXT:     p0 = cmp.gtu(r7,#1)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     loop0(.LBB1_1,r7)
-; CHECK-NEXT:     r5:4 += asl(r9:8,#3)
-; CHECK-NEXT:     r0 = add(r0,#8)
-; CHECK-NEXT:    }
-; CHECK-NEXT:    {
+; CHECK-NEXT:     loop0(.LBB1_1,r8)
 ; CHECK-NEXT:     r7 = asr(r6,#31)
 ; CHECK-NEXT:     if (!p0) jump:nt .LBB1_2
 ; CHECK-NEXT:    }
@@ -213,30 +211,30 @@ define i64 @scale_and_shift_i64(ptr %a, i32 %k, i32 %n) {
 ; DISABLED:         .cfi_startproc
 ; DISABLED-NEXT:  // %bb.0: // %entry
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r3 = add(r0,#4)
+; DISABLED-NEXT:     r4 = add(r0,#4)
 ; DISABLED-NEXT:     r2 = add(r2,#1)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r4 = lsr(r2,#1)
+; DISABLED-NEXT:     r5 = lsr(r2,#1)
 ; DISABLED-NEXT:     p0 = cmp.gt(r2,#0)
 ; DISABLED-NEXT:     r2 = r1
-; DISABLED-NEXT:     r6 = memw(r3+#-4)
+; DISABLED-NEXT:     r8 = memw(r4+#-4)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r7 = asr(r6,#31)
+; DISABLED-NEXT:     r9 = asr(r8,#31)
 ; DISABLED-NEXT:     r1:0 = combine(#0,#0)
-; DISABLED-NEXT:     if (!p0) r4 = #1
+; DISABLED-NEXT:     if (!p0) r5 = #1
+; DISABLED-NEXT:     r3 = add(r4,#8)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r1:0 += mpy(r6,r2)
-; DISABLED-NEXT:     p0 = cmp.gtu(r4,#1)
-; DISABLED-NEXT:     r5 = add(r4,#-1)
-; DISABLED-NEXT:     r4 = memw(r3+#0)
+; DISABLED-NEXT:     r1:0 += mpy(r8,r2)
+; DISABLED-NEXT:     p0 = cmp.gtu(r5,#1)
+; DISABLED-NEXT:     r6 = add(r5,#-1)
+; DISABLED-NEXT:     r4 = memw(r4+#0)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     loop0(.LBB1_1,r5)
-; DISABLED-NEXT:     r1:0 += asl(r7:6,#3)
-; DISABLED-NEXT:     r3 = add(r3,#8)
+; DISABLED-NEXT:     loop0(.LBB1_1,r6)
+; DISABLED-NEXT:     r1:0 += asl(r9:8,#3)
 ; DISABLED-NEXT:     if (!p0) jump:nt .LBB1_2
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    .p2align 4
@@ -305,24 +303,24 @@ define i64 @vmac2(ptr %a, i32 %c0, i32 %c1, i32 %n) {
 ; CHECK:         .cfi_startproc
 ; CHECK-NEXT:  // %bb.0: // %entry
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     r8 = add(r0,#4)
+; CHECK-NEXT:     r3 = add(r0,#4)
 ; CHECK-NEXT:     r4 = add(r3,#1)
 ; CHECK-NEXT:     r7:6 = combine(#0,#0)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     r3 = lsr(r4,#1)
+; CHECK-NEXT:     r8 = lsr(r4,#1)
 ; CHECK-NEXT:     p0 = cmp.gt(r4,#0)
 ; CHECK-NEXT:     r5:4 = combine(#0,#0)
-; CHECK-NEXT:     r0 = memw(r8+#0)
+; CHECK-NEXT:     r0 = add(r3,#8)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     if (!p0) r3 = #1
+; CHECK-NEXT:     if (!p0) r8 = #1
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     r9 = add(r3,#-1)
-; CHECK-NEXT:     p0 = cmp.gtu(r3,#1)
-; CHECK-NEXT:     r8 = add(r8,#8)
-; CHECK-NEXT:     r3 = memw(r8+#-4)
+; CHECK-NEXT:     r9 = add(r8,#-1)
+; CHECK-NEXT:     p0 = cmp.gtu(r8,#1)
+; CHECK-NEXT:     r8 = memw(r3+#-4)
+; CHECK-NEXT:     r3 = memw(r3+#0)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
 ; CHECK-NEXT:     loop0(.LBB2_1,r9)
@@ -332,24 +330,24 @@ define i64 @vmac2(ptr %a, i32 %c0, i32 %c1, i32 %n) {
 ; CHECK-NEXT:  .LBB2_1: // %loop
 ; CHECK-NEXT:    // =>This Inner Loop Header: Depth=1
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     r5:4 += vmpyh(r3,r1)
-; CHECK-NEXT:     r7:6 += vmpyh(r3,r2)
-; CHECK-NEXT:     r3 = memw(r8+#-4)
+; CHECK-NEXT:     r5:4 += vmpyh(r8,r1)
+; CHECK-NEXT:     r7:6 += vmpyh(r8,r2)
+; CHECK-NEXT:     r8 = memw(r0+#-4)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     r5:4 += vmpyh(r0,r1)
-; CHECK-NEXT:     r7:6 += vmpyh(r0,r2)
-; CHECK-NEXT:     r8 = add(r8,#8)
-; CHECK-NEXT:     r0 = memw(r8+#0)
+; CHECK-NEXT:     r5:4 += vmpyh(r3,r1)
+; CHECK-NEXT:     r7:6 += vmpyh(r3,r2)
+; CHECK-NEXT:     r0 = add(r0,#8)
+; CHECK-NEXT:     r3 = memw(r0+#0)
 ; CHECK-NEXT:    } :endloop0
 ; CHECK-NEXT:  .LBB2_2:
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     r5:4 += vmpyh(r3,r1)
-; CHECK-NEXT:     r7:6 += vmpyh(r3,r2)
+; CHECK-NEXT:     r5:4 += vmpyh(r8,r1)
+; CHECK-NEXT:     r7:6 += vmpyh(r8,r2)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     r5:4 += vmpyh(r0,r1)
-; CHECK-NEXT:     r7:6 += vmpyh(r0,r2)
+; CHECK-NEXT:     r5:4 += vmpyh(r3,r1)
+; CHECK-NEXT:     r7:6 += vmpyh(r3,r2)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
 ; CHECK-NEXT:     r1:0 = vaddw(r5:4,r7:6)
@@ -364,38 +362,38 @@ define i64 @vmac2(ptr %a, i32 %c0, i32 %c1, i32 %n) {
 ; DISABLED-NEXT:     r3 = add(r3,#1)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r4 = lsr(r3,#1)
+; DISABLED-NEXT:     r6 = lsr(r3,#1)
 ; DISABLED-NEXT:     p0 = cmp.gt(r3,#0)
 ; DISABLED-NEXT:     r3 = r1
-; DISABLED-NEXT:     r6 = memw(r5+#-4)
+; DISABLED-NEXT:     r8 = memw(r5+#-4)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
+; DISABLED-NEXT:     if (!p0) r6 = #1
+; DISABLED-NEXT:     r4 = add(r5,#8)
 ; DISABLED-NEXT:     r1:0 = combine(#0,#0)
-; DISABLED-NEXT:     if (!p0) r4 = #1
+; DISABLED-NEXT:     r5 = memw(r5+#0)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r1:0 += vmpyh(r6,r3)
-; DISABLED-NEXT:     p0 = cmp.gtu(r4,#1)
-; DISABLED-NEXT:     r7 = add(r4,#-1)
-; DISABLED-NEXT:     r4 = memw(r5+#0)
+; DISABLED-NEXT:     r1:0 += vmpyh(r8,r3)
+; DISABLED-NEXT:     r7 = add(r6,#-1)
+; DISABLED-NEXT:     p0 = cmp.gtu(r6,#1)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
 ; DISABLED-NEXT:     loop0(.LBB2_1,r7)
-; DISABLED-NEXT:     r1:0 += vmpyh(r6,r2)
-; DISABLED-NEXT:     r5 = add(r5,#8)
+; DISABLED-NEXT:     r1:0 += vmpyh(r8,r2)
 ; DISABLED-NEXT:     if (!p0) jump:nt .LBB2_2
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    .p2align 5
 ; DISABLED-NEXT:  .LBB2_1: // %loop
 ; DISABLED-NEXT:    // =>This Inner Loop Header: Depth=1
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r1:0 += vmpyh(r4,r3)
-; DISABLED-NEXT:     r6 = memw(r5+#-4)
+; DISABLED-NEXT:     r1:0 += vmpyh(r5,r3)
+; DISABLED-NEXT:     r6 = memw(r4+#-4)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r1:0 += vmpyh(r4,r2)
-; DISABLED-NEXT:     r5 = add(r5,#8)
-; DISABLED-NEXT:     r4 = memw(r5+#0)
+; DISABLED-NEXT:     r1:0 += vmpyh(r5,r2)
+; DISABLED-NEXT:     r4 = add(r4,#8)
+; DISABLED-NEXT:     r5 = memw(r4+#0)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
 ; DISABLED-NEXT:     r1:0 += vmpyh(r6,r3)
@@ -406,10 +404,10 @@ define i64 @vmac2(ptr %a, i32 %c0, i32 %c1, i32 %n) {
 ; DISABLED-NEXT:    } :endloop0
 ; DISABLED-NEXT:  .LBB2_2:
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r1:0 += vmpyh(r4,r3)
+; DISABLED-NEXT:     r1:0 += vmpyh(r5,r3)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r1:0 += vmpyh(r4,r2)
+; DISABLED-NEXT:     r1:0 += vmpyh(r5,r2)
 ; DISABLED-NEXT:     jumpr r31
 ; DISABLED-NEXT:    }
 entry:
@@ -441,72 +439,72 @@ define float @dot_f32_reassoc(ptr %a, ptr %b, i32 %n) {
 ; CHECK:         .cfi_startproc
 ; CHECK-NEXT:  // %bb.0: // %entry
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     r3 = add(r2,#3)
-; CHECK-NEXT:     r4 = add(r1,#8)
 ; CHECK-NEXT:     r6 = add(r0,#8)
+; CHECK-NEXT:     r4 = add(r1,#8)
+; CHECK-NEXT:     r2 = add(r2,#3)
 ; CHECK-NEXT:     r0 = #0
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     r2 = lsr(r3,#2)
-; CHECK-NEXT:     p0 = cmp.gt(r3,#0)
-; CHECK-NEXT:     r3 = memw(r6+#-8)
-; CHECK-NEXT:     r5 = memw(r4+#-8)
+; CHECK-NEXT:     r5 = lsr(r2,#2)
+; CHECK-NEXT:     p0 = cmp.gt(r2,#0)
+; CHECK-NEXT:     r7 = memw(r6+#-8)
+; CHECK-NEXT:     r9 = memw(r4+#-8)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
 ; CHECK-NEXT:     r1 = ##-2147483648
-; CHECK-NEXT:     if (!p0) r2 = #1
-; CHECK-NEXT:     r7 = memw(r6+#-4)
+; CHECK-NEXT:     if (!p0) r5 = #1
+; CHECK-NEXT:     r12 = memw(r6+#-4)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     p0 = cmp.gtu(r2,#1)
-; CHECK-NEXT:     r8 = add(r2,#-1)
-; CHECK-NEXT:     r9 = memw(r4+#-4)
+; CHECK-NEXT:     r2 = add(r4,#16)
+; CHECK-NEXT:     r3 = add(r6,#16)
+; CHECK-NEXT:     p0 = cmp.gtu(r5,#1)
+; CHECK-NEXT:     r13 = memw(r4+#-4)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     r0 += sfmpy(r3,r5)
-; CHECK-NEXT:     r6 = add(r6,#16)
-; CHECK-NEXT:     r2 = memw(r6+#0)
-; CHECK-NEXT:     r3 = memw(r6+#4)
-; CHECK-NEXT:    }
-; CHECK-NEXT:    {
-; CHECK-NEXT:     r1 += sfmpy(r7,r9)
-; CHECK-NEXT:     r4 = add(r4,#16)
-; CHECK-NEXT:     r5 = memw(r4+#0)
-; CHECK-NEXT:     r7 = memw(r4+#4)
+; CHECK-NEXT:     r0 += sfmpy(r7,r9)
+; CHECK-NEXT:     r8 = add(r5,#-1)
+; CHECK-NEXT:     r5 = memw(r6+#0)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
 ; CHECK-NEXT:     loop0(.LBB3_1,r8)
+; CHECK-NEXT:     r1 += sfmpy(r12,r13)
+; CHECK-NEXT:     r7 = memw(r4+#0)
+; CHECK-NEXT:     r6 = memw(r6+#4)
+; CHECK-NEXT:    }
+; CHECK-NEXT:    {
 ; CHECK-NEXT:     if (!p0) jump:nt .LBB3_2
+; CHECK-NEXT:     r4 = memw(r4+#4)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    .p2align 4
 ; CHECK-NEXT:  .LBB3_1: // %loop
 ; CHECK-NEXT:    // =>This Inner Loop Header: Depth=1
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     r0 += sfmpy(r2,r5)
-; CHECK-NEXT:     r1 += sfmpy(r3,r7)
-; CHECK-NEXT:     r7 = memw(r4+#-8)
-; CHECK-NEXT:     r8 = memw(r6+#-8)
+; CHECK-NEXT:     r0 += sfmpy(r5,r7)
+; CHECK-NEXT:     r1 += sfmpy(r6,r4)
+; CHECK-NEXT:     r4 = memw(r2+#-8)
+; CHECK-NEXT:     r8 = memw(r3+#-8)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     r9 = memw(r4+#-4)
-; CHECK-NEXT:     r12 = memw(r6+#-4)
+; CHECK-NEXT:     r9 = memw(r2+#-4)
+; CHECK-NEXT:     r12 = memw(r3+#-4)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     r0 += sfmpy(r8,r7)
-; CHECK-NEXT:     r6 = add(r6,#16)
-; CHECK-NEXT:     r3 = memw(r6+#4)
-; CHECK-NEXT:     r2 = memw(r6+#0)
+; CHECK-NEXT:     r0 += sfmpy(r8,r4)
+; CHECK-NEXT:     r3 = add(r3,#16)
+; CHECK-NEXT:     r6 = memw(r3+#4)
+; CHECK-NEXT:     r5 = memw(r3+#0)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
 ; CHECK-NEXT:     r1 += sfmpy(r12,r9)
-; CHECK-NEXT:     r4 = add(r4,#16)
-; CHECK-NEXT:     r5 = memw(r4+#0)
-; CHECK-NEXT:     r7 = memw(r4+#4)
+; CHECK-NEXT:     r2 = add(r2,#16)
+; CHECK-NEXT:     r7 = memw(r2+#0)
+; CHECK-NEXT:     r4 = memw(r2+#4)
 ; CHECK-NEXT:    } :endloop0
 ; CHECK-NEXT:  .LBB3_2:
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     r0 += sfmpy(r2,r5)
-; CHECK-NEXT:     r1 += sfmpy(r3,r7)
+; CHECK-NEXT:     r0 += sfmpy(r5,r7)
+; CHECK-NEXT:     r1 += sfmpy(r6,r4)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
 ; CHECK-NEXT:     r0 = sfadd(r0,r1)
@@ -517,66 +515,66 @@ define float @dot_f32_reassoc(ptr %a, ptr %b, i32 %n) {
 ; DISABLED:         .cfi_startproc
 ; DISABLED-NEXT:  // %bb.0: // %entry
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r3 = add(r2,#3)
+; DISABLED-NEXT:     r4 = add(r0,#8)
+; DISABLED-NEXT:     r2 = add(r2,#3)
 ; DISABLED-NEXT:     r1 = add(r1,#8)
-; DISABLED-NEXT:    }
-; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r2 = lsr(r3,#2)
-; DISABLED-NEXT:     p0 = cmp.gt(r3,#0)
-; DISABLED-NEXT:     r3 = add(r0,#8)
-; DISABLED-NEXT:     r5 = memw(r1+#-8)
-; DISABLED-NEXT:    }
-; DISABLED-NEXT:    {
 ; DISABLED-NEXT:     r0 = #0
-; DISABLED-NEXT:     if (!p0) r2 = #1
-; DISABLED-NEXT:     r4 = memw(r3+#-8)
-; DISABLED-NEXT:     r6 = memw(r3+#-4)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     p0 = cmp.gtu(r2,#1)
-; DISABLED-NEXT:     r7 = add(r2,#-1)
-; DISABLED-NEXT:     r8 = memw(r1+#-4)
-; DISABLED-NEXT:     r2 = memw(r3+#4)
+; DISABLED-NEXT:     r5 = lsr(r2,#2)
+; DISABLED-NEXT:     p0 = cmp.gt(r2,#0)
+; DISABLED-NEXT:     r6 = memw(r4+#-8)
+; DISABLED-NEXT:     r8 = memw(r1+#-8)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r0 += sfmpy(r4,r5)
-; DISABLED-NEXT:     r3 = add(r3,#16)
-; DISABLED-NEXT:     r4 = memw(r3+#0)
-; DISABLED-NEXT:     r5 = memw(r1+#0)
+; DISABLED-NEXT:     if (!p0) r5 = #1
+; DISABLED-NEXT:     r3 = add(r1,#16)
+; DISABLED-NEXT:     r2 = add(r4,#16)
+; DISABLED-NEXT:     r9 = memw(r4+#-4)
+; DISABLED-NEXT:    }
+; DISABLED-NEXT:    {
+; DISABLED-NEXT:     r0 += sfmpy(r6,r8)
+; DISABLED-NEXT:     r7 = add(r5,#-1)
+; DISABLED-NEXT:     p0 = cmp.gtu(r5,#1)
+; DISABLED-NEXT:     r6 = memw(r1+#-4)
+; DISABLED-NEXT:    }
+; DISABLED-NEXT:    {
+; DISABLED-NEXT:     r5 = memw(r4+#0)
+; DISABLED-NEXT:     r4 = memw(r4+#4)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
 ; DISABLED-NEXT:     loop0(.LBB3_1,r7)
-; DISABLED-NEXT:     r0 += sfmpy(r6,r8)
-; DISABLED-NEXT:     r6 = add(r1,#16)
+; DISABLED-NEXT:     r0 += sfmpy(r9,r6)
 ; DISABLED-NEXT:     if (!p0) jump:nt .LBB3_2
+; DISABLED-NEXT:     r6 = memw(r1+#0)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    .p2align 4
 ; DISABLED-NEXT:  .LBB3_1: // %loop
 ; DISABLED-NEXT:    // =>This Inner Loop Header: Depth=1
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r0 += sfmpy(r4,r5)
-; DISABLED-NEXT:     r4 = r1
-; DISABLED-NEXT:     r1 = r6
-; DISABLED-NEXT:     r5 = memw(r3+#-8)
+; DISABLED-NEXT:     r0 += sfmpy(r5,r6)
+; DISABLED-NEXT:     r5 = r1
+; DISABLED-NEXT:     r1 = r3
+; DISABLED-NEXT:     r7 = memw(r2+#-4)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r4 = memw(r4+#4)
-; DISABLED-NEXT:     r6 = memw(r6+#-8)
+; DISABLED-NEXT:     r3 = memw(r5+#4)
+; DISABLED-NEXT:     r5 = memw(r2+#-8)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r7 = memw(r3+#-4)
+; DISABLED-NEXT:     r6 = memw(r1+#-8)
 ; DISABLED-NEXT:     r8 = memw(r1+#-4)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r0 += sfmpy(r2,r4)
-; DISABLED-NEXT:     r3 = add(r3,#16)
-; DISABLED-NEXT:     r4 = memw(r3+#0)
-; DISABLED-NEXT:     r2 = memw(r3+#4)
+; DISABLED-NEXT:     r0 += sfmpy(r4,r3)
+; DISABLED-NEXT:     r3 = add(r1,#16)
+; DISABLED-NEXT:     r4 = memw(r2+#4)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
 ; DISABLED-NEXT:     r0 += sfmpy(r5,r6)
-; DISABLED-NEXT:     r6 = add(r1,#16)
-; DISABLED-NEXT:     r5 = memw(r1+#0)
+; DISABLED-NEXT:     r2 = add(r2,#16)
+; DISABLED-NEXT:     r5 = memw(r2+#0)
+; DISABLED-NEXT:     r6 = memw(r1+#0)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
 ; DISABLED-NEXT:     r0 += sfmpy(r7,r8)
@@ -584,11 +582,11 @@ define float @dot_f32_reassoc(ptr %a, ptr %b, i32 %n) {
 ; DISABLED-NEXT:    } :endloop0
 ; DISABLED-NEXT:  .LBB3_2:
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r0 += sfmpy(r4,r5)
+; DISABLED-NEXT:     r0 += sfmpy(r5,r6)
 ; DISABLED-NEXT:     r1 = memw(r1+#4)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r0 += sfmpy(r2,r1)
+; DISABLED-NEXT:     r0 += sfmpy(r4,r1)
 ; DISABLED-NEXT:     jumpr r31
 ; DISABLED-NEXT:    }
 entry:
@@ -638,25 +636,25 @@ define float @dot_f32_contract(ptr %a, ptr %b, i32 %n) {
 ; CHECK-NEXT:  // %bb.0: // %entry
 ; CHECK-NEXT:    {
 ; CHECK-NEXT:     r1 = add(r1,#4)
-; CHECK-NEXT:     r3 = add(r2,#1)
-; CHECK-NEXT:    }
-; CHECK-NEXT:    {
-; CHECK-NEXT:     r2 = lsr(r3,#1)
-; CHECK-NEXT:     p0 = cmp.gt(r3,#0)
-; CHECK-NEXT:     r3 = add(r0,#4)
+; CHECK-NEXT:     r4 = add(r0,#4)
 ; CHECK-NEXT:     r0 = #0
+; CHECK-NEXT:     r2 = add(r2,#1)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     if (!p0) r2 = #1
-; CHECK-NEXT:     r4 = add(r1,#8)
-; CHECK-NEXT:     r5 = memw(r3+#-4)
+; CHECK-NEXT:     r5 = lsr(r2,#1)
+; CHECK-NEXT:     p0 = cmp.gt(r2,#0)
+; CHECK-NEXT:     r3 = add(r1,#8)
+; CHECK-NEXT:     r2 = add(r4,#8)
+; CHECK-NEXT:    }
+; CHECK-NEXT:    {
+; CHECK-NEXT:     if (!p0) r5 = #1
 ; CHECK-NEXT:     r6 = memw(r1+#-4)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     p0 = cmp.gtu(r2,#1)
-; CHECK-NEXT:     r3 = add(r3,#8)
-; CHECK-NEXT:     r7 = add(r2,#-1)
-; CHECK-NEXT:     r2 = memw(r3+#0)
+; CHECK-NEXT:     r7 = add(r5,#-1)
+; CHECK-NEXT:     p0 = cmp.gtu(r5,#1)
+; CHECK-NEXT:     r5 = memw(r4+#-4)
+; CHECK-NEXT:     r4 = memw(r4+#0)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
 ; CHECK-NEXT:     loop0(.LBB4_1,r7)
@@ -667,18 +665,18 @@ define float @dot_f32_contract(ptr %a, ptr %b, i32 %n) {
 ; CHECK-NEXT:    // =>This Inner Loop Header: Depth=1
 ; CHECK-NEXT:    {
 ; CHECK-NEXT:     r0 += sfmpy(r5,r6)
-; CHECK-NEXT:     r4 = add(r4,#8)
-; CHECK-NEXT:     r1 = r4
+; CHECK-NEXT:     r3 = add(r3,#8)
+; CHECK-NEXT:     r1 = r3
 ; CHECK-NEXT:     r7 = memw(r1+#0)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
 ; CHECK-NEXT:     r6 = memw(r1+#-4)
-; CHECK-NEXT:     r5 = memw(r3+#-4)
+; CHECK-NEXT:     r5 = memw(r2+#-4)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     r0 += sfmpy(r2,r7)
-; CHECK-NEXT:     r3 = add(r3,#8)
-; CHECK-NEXT:     r2 = memw(r3+#0)
+; CHECK-NEXT:     r0 += sfmpy(r4,r7)
+; CHECK-NEXT:     r2 = add(r2,#8)
+; CHECK-NEXT:     r4 = memw(r2+#0)
 ; CHECK-NEXT:    } :endloop0
 ; CHECK-NEXT:  .LBB4_2:
 ; CHECK-NEXT:    {
@@ -686,7 +684,7 @@ define float @dot_f32_contract(ptr %a, ptr %b, i32 %n) {
 ; CHECK-NEXT:     r1 = memw(r1+#0)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     r0 += sfmpy(r2,r1)
+; CHECK-NEXT:     r0 += sfmpy(r4,r1)
 ; CHECK-NEXT:     jumpr r31
 ; CHECK-NEXT:    }
 ;
@@ -695,25 +693,25 @@ define float @dot_f32_contract(ptr %a, ptr %b, i32 %n) {
 ; DISABLED-NEXT:  // %bb.0: // %entry
 ; DISABLED-NEXT:    {
 ; DISABLED-NEXT:     r1 = add(r1,#4)
-; DISABLED-NEXT:     r3 = add(r2,#1)
-; DISABLED-NEXT:    }
-; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r2 = lsr(r3,#1)
-; DISABLED-NEXT:     p0 = cmp.gt(r3,#0)
-; DISABLED-NEXT:     r3 = add(r0,#4)
+; DISABLED-NEXT:     r4 = add(r0,#4)
 ; DISABLED-NEXT:     r0 = #0
+; DISABLED-NEXT:     r2 = add(r2,#1)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     if (!p0) r2 = #1
-; DISABLED-NEXT:     r4 = add(r1,#8)
-; DISABLED-NEXT:     r5 = memw(r3+#-4)
+; DISABLED-NEXT:     r5 = lsr(r2,#1)
+; DISABLED-NEXT:     p0 = cmp.gt(r2,#0)
+; DISABLED-NEXT:     r3 = add(r1,#8)
+; DISABLED-NEXT:     r2 = add(r4,#8)
+; DISABLED-NEXT:    }
+; DISABLED-NEXT:    {
+; DISABLED-NEXT:     if (!p0) r5 = #1
 ; DISABLED-NEXT:     r6 = memw(r1+#-4)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     p0 = cmp.gtu(r2,#1)
-; DISABLED-NEXT:     r3 = add(r3,#8)
-; DISABLED-NEXT:     r7 = add(r2,#-1)
-; DISABLED-NEXT:     r2 = memw(r3+#0)
+; DISABLED-NEXT:     r7 = add(r5,#-1)
+; DISABLED-NEXT:     p0 = cmp.gtu(r5,#1)
+; DISABLED-NEXT:     r5 = memw(r4+#-4)
+; DISABLED-NEXT:     r4 = memw(r4+#0)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
 ; DISABLED-NEXT:     loop0(.LBB4_1,r7)
@@ -724,18 +722,18 @@ define float @dot_f32_contract(ptr %a, ptr %b, i32 %n) {
 ; DISABLED-NEXT:    // =>This Inner Loop Header: Depth=1
 ; DISABLED-NEXT:    {
 ; DISABLED-NEXT:     r0 += sfmpy(r5,r6)
-; DISABLED-NEXT:     r4 = add(r4,#8)
-; DISABLED-NEXT:     r1 = r4
+; DISABLED-NEXT:     r3 = add(r3,#8)
+; DISABLED-NEXT:     r1 = r3
 ; DISABLED-NEXT:     r7 = memw(r1+#0)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
 ; DISABLED-NEXT:     r6 = memw(r1+#-4)
-; DISABLED-NEXT:     r5 = memw(r3+#-4)
+; DISABLED-NEXT:     r5 = memw(r2+#-4)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r0 += sfmpy(r2,r7)
-; DISABLED-NEXT:     r3 = add(r3,#8)
-; DISABLED-NEXT:     r2 = memw(r3+#0)
+; DISABLED-NEXT:     r0 += sfmpy(r4,r7)
+; DISABLED-NEXT:     r2 = add(r2,#8)
+; DISABLED-NEXT:     r4 = memw(r2+#0)
 ; DISABLED-NEXT:    } :endloop0
 ; DISABLED-NEXT:  .LBB4_2:
 ; DISABLED-NEXT:    {
@@ -743,7 +741,7 @@ define float @dot_f32_contract(ptr %a, ptr %b, i32 %n) {
 ; DISABLED-NEXT:     r1 = memw(r1+#0)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r0 += sfmpy(r2,r1)
+; DISABLED-NEXT:     r0 += sfmpy(r4,r1)
 ; DISABLED-NEXT:     jumpr r31
 ; DISABLED-NEXT:    }
 entry:
@@ -778,76 +776,77 @@ define i32 @dot_i32_load_bound(ptr %a, ptr %b, i32 %n) {
 ; CHECK:         .cfi_startproc
 ; CHECK-NEXT:  // %bb.0: // %entry
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     r6 = add(r1,#4)
-; CHECK-NEXT:     r7 = add(r0,#4)
+; CHECK-NEXT:     r7 = add(r1,#4)
+; CHECK-NEXT:     r5 = add(r0,#4)
 ; CHECK-NEXT:     r0 = #0
 ; CHECK-NEXT:     r2 = add(r2,#1)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     r5 = lsr(r2,#1)
+; CHECK-NEXT:     r9 = lsr(r2,#1)
 ; CHECK-NEXT:     p0 = cmp.gt(r2,#0)
-; CHECK-NEXT:     r4 = add(r6,#8)
-; CHECK-NEXT:     r1 = memw(r7+#-4)
+; CHECK-NEXT:     r1 = add(r7,#8)
+; CHECK-NEXT:     r8 = add(r5,#8)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     if (!p0) r5 = #1
-; CHECK-NEXT:     r7 = add(r7,#8)
-; CHECK-NEXT:     r2 = memw(r7+#0)
-; CHECK-NEXT:     r3 = memw(r6+#-4)
+; CHECK-NEXT:     if (!p0) r9 = #1
+; CHECK-NEXT:     r4 = add(r1,#8)
+; CHECK-NEXT:     r3 = add(r8,#8)
+; CHECK-NEXT:     r2 = memw(r5+#-4)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     if (p0.new) r9 = add(r5,#-2)
-; CHECK-NEXT:     if (p0.new) r8 = add(r4,#8)
-; CHECK-NEXT:     p0 = cmp.gtu(r5,#1); if (!p0.new) jump:t .LBB5_4
+; CHECK-NEXT:     r12 = add(r9,#-2)
+; CHECK-NEXT:     p0 = cmp.gtu(r9,#1)
+; CHECK-NEXT:     r6 = memw(r7+#-4)
+; CHECK-NEXT:     r5 = memw(r5+#0)
+; CHECK-NEXT:    }
+; CHECK-NEXT:    {
+; CHECK-NEXT:     if (!p0) jump:nt .LBB5_4
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:  // %bb.1: // %loop
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     r0 += mpyi(r1,r3)
-; CHECK-NEXT:     p0 = cmp.gtu(r5,#2)
-; CHECK-NEXT:     r6 = memw(r6+#0)
+; CHECK-NEXT:     r0 += mpyi(r2,r6)
+; CHECK-NEXT:     p0 = cmp.gtu(r9,#2)
+; CHECK-NEXT:     r2 = memw(r8+#-4)
+; CHECK-NEXT:     r7 = memw(r7+#0)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     r7 = add(r7,#8)
-; CHECK-NEXT:     r1 = memw(r7+#-4)
-; CHECK-NEXT:     r5 = memw(r7+#0)
-; CHECK-NEXT:    }
-; CHECK-NEXT:    {
-; CHECK-NEXT:     loop0(.LBB5_2,r9)
+; CHECK-NEXT:     loop0(.LBB5_2,r12)
 ; CHECK-NEXT:     if (!p0) jump:nt .LBB5_3
-; CHECK-NEXT:     r3 = memw(r4+#-4)
+; CHECK-NEXT:     r6 = memw(r1+#-4)
+; CHECK-NEXT:     r8 = memw(r8+#0)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    .p2align 4
 ; CHECK-NEXT:  .LBB5_2: // %loop
 ; CHECK-NEXT:    // =>This Inner Loop Header: Depth=1
 ; CHECK-NEXT:    {
+; CHECK-NEXT:     r0 += mpyi(r5,r7)
+; CHECK-NEXT:     r5 = r8
+; CHECK-NEXT:     r1 = r4
+; CHECK-NEXT:     r7 = memw(r1+#0)
+; CHECK-NEXT:    }
+; CHECK-NEXT:    {
 ; CHECK-NEXT:     r0 += mpyi(r2,r6)
-; CHECK-NEXT:     r4 = r8
-; CHECK-NEXT:     r2 = r5
-; CHECK-NEXT:     r6 = memw(r4+#0)
+; CHECK-NEXT:     r4 = add(r4,#8)
+; CHECK-NEXT:     r8 = memw(r3+#0)
+; CHECK-NEXT:     r2 = memw(r3+#-4)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     r0 += mpyi(r1,r3)
-; CHECK-NEXT:     r8 = add(r8,#8)
-; CHECK-NEXT:     r5 = memw(r7+#0)
-; CHECK-NEXT:     r1 = memw(r7+#-4)
-; CHECK-NEXT:    }
-; CHECK-NEXT:    {
-; CHECK-NEXT:     r7 = add(r7,#8)
-; CHECK-NEXT:     r3 = memw(r4+#-4)
+; CHECK-NEXT:     r3 = add(r3,#8)
+; CHECK-NEXT:     r6 = memw(r1+#-4)
 ; CHECK-NEXT:    } :endloop0
 ; CHECK-NEXT:  .LBB5_3:
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     r0 += mpyi(r2,r6)
-; CHECK-NEXT:     r6 = r4
-; CHECK-NEXT:     r2 = r5
+; CHECK-NEXT:     r0 += mpyi(r5,r7)
+; CHECK-NEXT:     r7 = r1
+; CHECK-NEXT:     r5 = r8
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:  .LBB5_4:
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     r0 += mpyi(r1,r3)
-; CHECK-NEXT:     r4 = memw(r6+#0)
+; CHECK-NEXT:     r0 += mpyi(r2,r6)
+; CHECK-NEXT:     r1 = memw(r7+#0)
 ; CHECK-NEXT:    }
 ; CHECK-NEXT:    {
-; CHECK-NEXT:     r0 += mpyi(r2,r4)
+; CHECK-NEXT:     r0 += mpyi(r5,r1)
 ; CHECK-NEXT:     jumpr r31
 ; CHECK-NEXT:    }
 ;
@@ -855,76 +854,77 @@ define i32 @dot_i32_load_bound(ptr %a, ptr %b, i32 %n) {
 ; DISABLED:         .cfi_startproc
 ; DISABLED-NEXT:  // %bb.0: // %entry
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r6 = add(r1,#4)
-; DISABLED-NEXT:     r7 = add(r0,#4)
+; DISABLED-NEXT:     r7 = add(r1,#4)
+; DISABLED-NEXT:     r5 = add(r0,#4)
 ; DISABLED-NEXT:     r0 = #0
 ; DISABLED-NEXT:     r2 = add(r2,#1)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r5 = lsr(r2,#1)
+; DISABLED-NEXT:     r9 = lsr(r2,#1)
 ; DISABLED-NEXT:     p0 = cmp.gt(r2,#0)
-; DISABLED-NEXT:     r4 = add(r6,#8)
-; DISABLED-NEXT:     r1 = memw(r7+#-4)
+; DISABLED-NEXT:     r1 = add(r7,#8)
+; DISABLED-NEXT:     r8 = add(r5,#8)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     if (!p0) r5 = #1
-; DISABLED-NEXT:     r7 = add(r7,#8)
-; DISABLED-NEXT:     r2 = memw(r7+#0)
-; DISABLED-NEXT:     r3 = memw(r6+#-4)
+; DISABLED-NEXT:     if (!p0) r9 = #1
+; DISABLED-NEXT:     r4 = add(r1,#8)
+; DISABLED-NEXT:     r3 = add(r8,#8)
+; DISABLED-NEXT:     r2 = memw(r5+#-4)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     if (p0.new) r9 = add(r5,#-2)
-; DISABLED-NEXT:     if (p0.new) r8 = add(r4,#8)
-; DISABLED-NEXT:     p0 = cmp.gtu(r5,#1); if (!p0.new) jump:t .LBB5_4
+; DISABLED-NEXT:     r12 = add(r9,#-2)
+; DISABLED-NEXT:     p0 = cmp.gtu(r9,#1)
+; DISABLED-NEXT:     r6 = memw(r7+#-4)
+; DISABLED-NEXT:     r5 = memw(r5+#0)
+; DISABLED-NEXT:    }
+; DISABLED-NEXT:    {
+; DISABLED-NEXT:     if (!p0) jump:nt .LBB5_4
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:  // %bb.1: // %loop
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r0 += mpyi(r1,r3)
-; DISABLED-NEXT:     p0 = cmp.gtu(r5,#2)
-; DISABLED-NEXT:     r6 = memw(r6+#0)
+; DISABLED-NEXT:     r0 += mpyi(r2,r6)
+; DISABLED-NEXT:     p0 = cmp.gtu(r9,#2)
+; DISABLED-NEXT:     r2 = memw(r8+#-4)
+; DISABLED-NEXT:     r7 = memw(r7+#0)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r7 = add(r7,#8)
-; DISABLED-NEXT:     r1 = memw(r7+#-4)
-; DISABLED-NEXT:     r5 = memw(r7+#0)
-; DISABLED-NEXT:    }
-; DISABLED-NEXT:    {
-; DISABLED-NEXT:     loop0(.LBB5_2,r9)
+; DISABLED-NEXT:     loop0(.LBB5_2,r12)
 ; DISABLED-NEXT:     if (!p0) jump:nt .LBB5_3
-; DISABLED-NEXT:     r3 = memw(r4+#-4)
+; DISABLED-NEXT:     r6 = memw(r1+#-4)
+; DISABLED-NEXT:     r8 = memw(r8+#0)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    .p2align 4
 ; DISABLED-NEXT:  .LBB5_2: // %loop
 ; DISABLED-NEXT:    // =>This Inner Loop Header: Depth=1
 ; DISABLED-NEXT:    {
+; DISABLED-NEXT:     r0 += mpyi(r5,r7)
+; DISABLED-NEXT:     r5 = r8
+; DISABLED-NEXT:     r1 = r4
+; DISABLED-NEXT:     r7 = memw(r1+#0)
+; DISABLED-NEXT:    }
+; DISABLED-NEXT:    {
 ; DISABLED-NEXT:     r0 += mpyi(r2,r6)
-; DISABLED-NEXT:     r4 = r8
-; DISABLED-NEXT:     r2 = r5
-; DISABLED-NEXT:     r6 = memw(r4+#0)
+; DISABLED-NEXT:     r4 = add(r4,#8)
+; DISABLED-NEXT:     r8 = memw(r3+#0)
+; DISABLED-NEXT:     r2 = memw(r3+#-4)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r0 += mpyi(r1,r3)
-; DISABLED-NEXT:     r8 = add(r8,#8)
-; DISABLED-NEXT:     r5 = memw(r7+#0)
-; DISABLED-NEXT:     r1 = memw(r7+#-4)
-; DISABLED-NEXT:    }
-; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r7 = add(r7,#8)
-; DISABLED-NEXT:     r3 = memw(r4+#-4)
+; DISABLED-NEXT:     r3 = add(r3,#8)
+; DISABLED-NEXT:     r6 = memw(r1+#-4)
 ; DISABLED-NEXT:    } :endloop0
 ; DISABLED-NEXT:  .LBB5_3:
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r0 += mpyi(r2,r6)
-; DISABLED-NEXT:     r6 = r4
-; DISABLED-NEXT:     r2 = r5
+; DISABLED-NEXT:     r0 += mpyi(r5,r7)
+; DISABLED-NEXT:     r7 = r1
+; DISABLED-NEXT:     r5 = r8
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:  .LBB5_4:
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r0 += mpyi(r1,r3)
-; DISABLED-NEXT:     r4 = memw(r6+#0)
+; DISABLED-NEXT:     r0 += mpyi(r2,r6)
+; DISABLED-NEXT:     r1 = memw(r7+#0)
 ; DISABLED-NEXT:    }
 ; DISABLED-NEXT:    {
-; DISABLED-NEXT:     r0 += mpyi(r2,r4)
+; DISABLED-NEXT:     r0 += mpyi(r5,r1)
 ; DISABLED-NEXT:     jumpr r31
 ; DISABLED-NEXT:    }
 entry:
