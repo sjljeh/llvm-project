@@ -680,7 +680,7 @@ private:
   uint32_t addImportInfo(uint32_t ImpFileOff, TKind Kind, const Guid &G) {
     uint32_t Off = static_cast<uint32_t>(ImpInfoTab.size());
     uint32_t GuidOff = addGuid(G, static_cast<int32_t>(Off | 1u));
-    putU16(ImpInfoTab, 0);      // count
+    putU16(ImpInfoTab, static_cast<uint16_t>(ImpInfoCount)); // slot index
     ImpInfoTab.push_back(0x01); // flags: guid-based import
     ImpInfoTab.push_back(static_cast<uint8_t>(Kind));
     putU32(ImpInfoTab, ImpFileOff);
