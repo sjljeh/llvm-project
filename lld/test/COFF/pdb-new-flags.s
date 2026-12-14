@@ -28,10 +28,11 @@
 # STREAMS-DAG: ({{ *}}0 bytes): [Named Stream "sourcelink$2"]
 # STREAMS-DAG: [Named Stream "/CompressedMapFile"]
 
-# Verify /CompressedMapFile contains the map output.
-# RUN: llvm-pdbutil export -stream='/CompressedMapFile' -out=- app.pdb | FileCheck --check-prefix=MAPSTREAM %s
-# MAPSTREAM: Preferred load address is 0000000240000000
-# MAPSTREAM: main
+# Verify /CompressedMapFile uses MSVC's SLPM + zstd container format.
+# RUN: llvm-pdbutil export -stream='/CompressedMapFile' -out=cmap.bin app.pdb
+# RUN: od -An -tx1 -N 36 cmap.bin | FileCheck --check-prefix=MAPSTREAM %s
+# MAPSTREAM: 53 4c 50 4d 01 00 00 00 01 00 00 00 20 00 00 00
+# MAPSTREAM: 28 b5 2f fd
 
 # Verify missing key in /base:@file,key warns LNK4198 and uses default base.
 # RUN: lld-link /out:bad.exe /entry:main /subsystem:console /nodefaultlib \
