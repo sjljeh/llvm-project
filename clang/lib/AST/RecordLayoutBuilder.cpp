@@ -3079,6 +3079,81 @@ static bool isMSOverlappingEmptyRecord(const ASTContext &Context,
   return true;
 }
 
+static bool recordContainsSubobjectAtOffset(
+    const ASTContext &Context, const CXXRecordDecl *Container,
+    CharUnits ContainerOffset, const CXXRecordDecl *Target,
+    CharUnits TargetOffset) {
+  if (Container == Target && ContainerOffset == TargetOffset)
+    return true;
+  if (ContainerOffset > TargetOffset)
+    return false;
+  const ASTRecordLayout &Layout = Context.getASTRecordLayout(Container);
+  for (const CXXBaseSpecifier &Base : Container->bases()) {
+    if (Base.isVirtual())
+      continue;
+    const CXXRecordDecl *BaseDecl = Base.getType()->getAsCXXRecordDecl();
+    if (recordContainsSubobjectAtOffset(
+            Context, BaseDecl,
+            ContainerOffset + Layout.getBaseClassOffset(BaseDecl), Target,
+            TargetOffset))
+      return true;
+  }
+  unsigned FieldIdx = 0;
+  for (const FieldDecl *Field : Container->fields()) {
+    if (!Field->isBitField()) {
+      if (const CXXRecordDecl *FieldRD =
+              Context.getBaseElementType(Field->getType())
+                  ->getAsCXXRecordDecl()) {
+        CharUnits FieldOff =
+            ContainerOffset +
+            Context.toCharUnitsFromBits(Layout.getFieldOffset(FieldIdx));
+        if (recordContainsSubobjectAtOffset(Context, FieldRD, FieldOff, Target,
+                                            TargetOffset))
+          return true;
+      }
+    }
+    ++FieldIdx;
+  }
+  return false;
+}
+
+template <typename BaseMapT>
+static bool fieldCollidesWithPlacedBases(const ASTContext &Context,
+                                         const BaseMapT &Bases,
+                                         const CXXRecordDecl *FieldClass,
+                                         CharUnits FieldOffset) {
+  for (const auto &[BaseDecl, BaseOffset] : Bases)
+    if (recordContainsSubobjectAtOffset(Context, BaseDecl, BaseOffset,
+                                        FieldClass, FieldOffset))
+      return true;
+  const ASTRecordLayout &Layout = Context.getASTRecordLayout(FieldClass);
+  for (const CXXBaseSpecifier &Base : FieldClass->bases()) {
+    if (Base.isVirtual())
+      continue;
+    const CXXRecordDecl *SubBase = Base.getType()->getAsCXXRecordDecl();
+    if (fieldCollidesWithPlacedBases(
+            Context, Bases, SubBase,
+            FieldOffset + Layout.getBaseClassOffset(SubBase)))
+      return true;
+  }
+  unsigned FieldIdx = 0;
+  for (const FieldDecl *SubField : FieldClass->fields()) {
+    if (!SubField->isBitField()) {
+      if (const CXXRecordDecl *SubRD =
+              Context.getBaseElementType(SubField->getType())
+                  ->getAsCXXRecordDecl()) {
+        CharUnits SubOff =
+            FieldOffset +
+            Context.toCharUnitsFromBits(Layout.getFieldOffset(FieldIdx));
+        if (fieldCollidesWithPlacedBases(Context, Bases, SubRD, SubOff))
+          return true;
+      }
+    }
+    ++FieldIdx;
+  }
+  return false;
+}
+
 void MicrosoftRecordLayoutBuilder::layoutField(const FieldDecl *FD) {
   if (FD->isBitField()) {
     layoutBitField(FD);
@@ -3107,7 +3182,10 @@ void MicrosoftRecordLayoutBuilder::layoutField(const FieldDecl *FD) {
     else
       FieldOffset = EmptyStartOffset;
 
-    while (!EmptySubobjects->CanPlaceFieldAtOffset(FD, FieldOffset)) {
+    while ((IsOverlappingEmptyField && !Bases.empty() &&
+            fieldCollidesWithPlacedBases(Context, Bases, FieldClass,
+                                         FieldOffset)) ||
+           !EmptySubobjects->CanPlaceFieldAtOffset(FD, FieldOffset)) {
       const CXXRecordDecl *ParentClass = cast<CXXRecordDecl>(FD->getParent());
       bool HasBases = ParentClass && (!ParentClass->bases().empty() ||
                                       !ParentClass->vbases().empty());

@@ -207,27 +207,43 @@ namespace Empty {
     ~OversizedEmpty();
     [[msvc::no_unique_address]] A a;
   };
-  static_assert(sizeof(OversizedEmpty) == 1);
+  static_assert(sizeof(OversizedEmpty) == 2);
 
   // CHECK:*** Dumping AST Record Layout
   // CHECK:          0 | struct Empty::OversizedEmpty
   // CHECK-NEXT:     0 |   struct Empty::A (base) (empty)
-  // CHECK-NEXT:     0 |   struct Empty::A a (empty)
-  // CHECK-NEXT:       | [sizeof=1, align=1,
-  // CHECK-NEXT:       |  nvsize=1, nvalign=1]
+  // CHECK-NEXT:     1 |   struct Empty::A a (empty)
+  // CHECK-NEXT:       | [sizeof=2, align=1,
+  // CHECK-NEXT:       |  nvsize=2, nvalign=1]
 
   struct HasOversizedEmpty {
     [[msvc::no_unique_address]] OversizedEmpty m;
   };
-  static_assert(sizeof(HasOversizedEmpty) == 1);
+  static_assert(sizeof(HasOversizedEmpty) == 2);
 
   // CHECK:*** Dumping AST Record Layout
   // CHECK:          0 | struct Empty::HasOversizedEmpty
   // CHECK-NEXT:     0 |   struct Empty::OversizedEmpty m (empty)
   // CHECK-NEXT:     0 |     struct Empty::A (base) (empty)
-  // CHECK-NEXT:     0 |     struct Empty::A a (empty)
-  // CHECK-NEXT:       | [sizeof=1, align=1,
-  // CHECK-NEXT:       |  nvsize=1, nvalign=1]
+  // CHECK-NEXT:     1 |     struct Empty::A a (empty)
+  // CHECK-NEXT:       | [sizeof=2, align=1,
+  // CHECK-NEXT:       |  nvsize=2, nvalign=1]
+
+  struct InheritAfterInt : A {
+    int x;
+    [[msvc::no_unique_address]] A a;
+  };
+  static_assert(sizeof(InheritAfterInt) == 8);
+  static_assert(__builtin_offsetof(InheritAfterInt, x) == 0);
+  static_assert(__builtin_offsetof(InheritAfterInt, a) == 4);
+
+  // CHECK:*** Dumping AST Record Layout
+  // CHECK:          0 | struct Empty::InheritAfterInt
+  // CHECK-NEXT:     0 |   struct Empty::A (base) (empty)
+  // CHECK-NEXT:     0 |   int x
+  // CHECK-NEXT:     4 |   struct Empty::A a (empty)
+  // CHECK-NEXT:       | [sizeof=8, align=4,
+  // CHECK-NEXT:       |  nvsize=8, nvalign=4]
 
   struct EmptyWithNonzeroDSize {
     [[msvc::no_unique_address]] A a;
