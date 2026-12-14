@@ -2749,13 +2749,19 @@ void DelayLoadContents::create() {
             hintOf[s] = c;
           else
             hintNames.push_back(c);
-          // Add a synthetic symbol for this load thunk, using the
-          // "__imp___load" prefix, in case this thunk needs to be added to the
-          // list of valid call targets for Control Flow Guard.
-          StringRef symName = saver().save("__imp___load_" + extName);
-          s->loadThunkSym =
-              cast<DefinedSynthetic>(symtab.addSynthetic(symName, t));
         }
+        // Add a synthetic symbol for this load thunk, using the
+        // "__imp___load" prefix, in case this thunk needs to be added to the
+        // list of valid call targets for Control Flow Guard (including for
+        // ordinal-only NONAME imports).
+        StringRef thunkName = extName;
+        if (thunkName.empty()) {
+          thunkName = s->getName();
+          thunkName.consume_front("__imp_");
+        }
+        StringRef symName = saver().save("__imp___load_" + thunkName);
+        s->loadThunkSym =
+            cast<DefinedSynthetic>(symtab.addSynthetic(symName, t));
 
         if (symtab.isEC()) {
           auto chunk = make<AuxImportChunk>(s->file);
