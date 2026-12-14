@@ -2971,6 +2971,15 @@ void Writer::mergeSection(const std::map<StringRef, StringRef>::value_type &p) {
     if (!(from->header.Characteristics & IMAGE_SCN_MEM_WRITE))
       return;
     if (to && !from->chunks.empty()) {
+      // Align the start of the merged TLS template to the maximum alignment of
+      // its chunks so template-relative (SECREL) offsets preserve every TLS
+      // variable's alignment after the loader copies the template into an
+      // aligned runtime block.
+      uint32_t maxAlign = 1;
+      for (Chunk *c : from->chunks)
+        maxAlign = std::max(maxAlign, c->getAlignment());
+      if (from->chunks.front()->getAlignment() < maxAlign)
+        from->chunks.front()->setAlignment(maxAlign);
       ctx.mergedTlsChunks.insert(from->chunks.begin(), from->chunks.end());
       ctx.tlsTemplateStart = from->chunks.front();
       ctx.tlsTemplateSection =
