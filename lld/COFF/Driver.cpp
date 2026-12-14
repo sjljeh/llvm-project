@@ -2869,20 +2869,21 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
         StringRef spec = arg->getValue();
         if (std::optional<StringRef> resolved = resolveWholeArchive(spec)) {
           if (std::optional<StringRef> path = findFileIfNew(*resolved))
-            enqueuePath(*path, inLib, InputOpt::WholeArchive);
+            enqueuePath(*path, /*lazy=*/false, InputOpt::WholeArchive);
         } else if (!spec.contains('/') && !spec.contains('\\')) {
-          pendingWholeArchives.emplace_back(spec, inLib);
+          pendingWholeArchives.emplace_back(spec, /*inLib=*/false);
         } else {
           if (std::optional<StringRef> path = findFileIfNew(spec))
-            enqueuePath(*path, inLib, InputOpt::WholeArchive);
+            enqueuePath(*path, /*lazy=*/false, InputOpt::WholeArchive);
         }
         break;
       }
       case OPT_INPUT:
-        if (std::optional<StringRef> path = findFileIfNew(arg->getValue()))
-          enqueuePath(*path, inLib,
-                      isWholeArchivePath(*path) ? InputOpt::WholeArchive
-                                                : InputOpt::None);
+        if (std::optional<StringRef> path = findFileIfNew(arg->getValue())) {
+          bool isWA = isWholeArchivePath(*path);
+          enqueuePath(*path, inLib && !isWA,
+                      isWA ? InputOpt::WholeArchive : InputOpt::None);
+        }
         break;
       default:
         // Ignore other options.
