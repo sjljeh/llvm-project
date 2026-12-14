@@ -23,6 +23,21 @@
 # RUN: lld-link /safeseh:no /entry:main /nodefaultlib /out:x86.exe x86.obj
 # RUN: llvm-readobj --coff-tls-directory --hex-dump=.data x86.exe | FileCheck %s --check-prefix=X86
 
+# Explicit /merge:.tls=.data (no spurious .tls=.rdata warning) and
+# /lldmingw /merge:.tls=.rdata must also align the template and rebase SECREL.
+# RUN: lld-link /entry:main /nodefaultlib /merge:.tls=.data /out:x64-data.exe x64.obj 2>&1 | FileCheck %s --allow-empty --check-prefix=NOWARN
+# RUN: llvm-readobj --coff-tls-directory --hex-dump=.data x64-data.exe | FileCheck %s --check-prefix=EXPLICIT
+# RUN: lld-link /lldmingw /entry:main /nodefaultlib /merge:.tls=.rdata /out:x64-mingw.exe x64.obj
+# RUN: llvm-readobj --coff-tls-directory --hex-dump=.data x64-mingw.exe | FileCheck %s --check-prefix=EXPLICIT
+
+# NOWARN-NOT: warning:
+# EXPLICIT:      Hex dump of section '.data':
+# EXPLICIT-NEXT: 0x{{[0-9a-f]+}} 10000000 40000000
+# EXPLICIT:      TLSDirectory {
+# EXPLICIT-NEXT:   StartAddressOfRawData: 0x14000{{[0-9A-F]+[048C]0}}
+# EXPLICIT:        Characteristics [ (0x700000)
+# EXPLICIT-NEXT:     IMAGE_SCN_ALIGN_64BYTES (0x700000)
+
 # X86:      Hex dump of section '.data':
 # X86-NEXT: 0x{{[0-9a-f]+}} 10000000 40000000
 # X86:      TLSDirectory {

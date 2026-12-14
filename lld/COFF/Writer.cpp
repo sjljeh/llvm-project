@@ -2966,9 +2966,13 @@ void Writer::mergeSection(const std::map<StringRef, StringRef>::value_type &p) {
   OutputSection *to = findSection(toSection);
   if (!from)
     return;
-  // link.exe moves only a writable .tls (the usual TLS template) into .rdata.
-  if (ctx.config.linkExeLayout() && p.first == ".tls" && p.second == ".rdata") {
-    if (!(from->header.Characteristics & IMAGE_SCN_MEM_WRITE))
+  // Preserve TLS template alignment and template-relative SECREL base whenever
+  // .tls is merged into another section (implicitly into .rdata in link.exe
+  // layout, or via an explicit /merge:.tls=<dest>).
+  if (p.first == ".tls") {
+    // link.exe's implicit .tls=.rdata merge moves only a writable .tls.
+    if (!ctx.config.userMerges.contains(".tls") &&
+        !(from->header.Characteristics & IMAGE_SCN_MEM_WRITE))
       return;
     if (to && !from->chunks.empty()) {
       // Align the start of the merged TLS template to the maximum alignment of

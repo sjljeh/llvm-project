@@ -2999,8 +2999,9 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
         createResponseFile(args, ArrayRef<StringRef>(searchPaths).slice(1)));
   }
 
-  // link.exe places the TLS template (.tls) in .rdata.
-  if (config->linkExeLayout())
+  // link.exe places the TLS template (.tls) in .rdata unless explicitly merged
+  // elsewhere by the user.
+  if (config->linkExeLayout() && !config->merge.count(".tls"))
     parseMerge(".tls=.rdata");
 
   // Handle /largeaddressaware. link.exe sets it by default for ARM images too.
