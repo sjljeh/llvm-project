@@ -487,7 +487,9 @@ void WinException::beginFunction(const MachineFunction *MF) {
           GlobalValue::dropLLVMManglingEscape(MF->getFunction().getName());
       emitEHRegistrationOffsetLabel(FuncInfo, FLinkageName);
     }
-    shouldEmitLSDA = hasEHFunclets;
+    shouldEmitLSDA = hasEHFunclets ||
+                     (Per == EHPersonality::MSVC_CXX &&
+                      F.hasFnAttribute(MSVCXXEH4NoexceptAttr));
     shouldEmitPersonality = false;
     return;
   }
