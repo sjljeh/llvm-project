@@ -660,6 +660,20 @@ private:
     return addCustDataI4(static_cast<int32_t>(Val));
   }
 
+  uint32_t encodeDefaultValue(StringRef Raw) {
+    StringRef S = Raw.trim();
+    if (S.size() >= 2 && S.front() == '"' && S.back() == '"')
+      return addCustDataBstr(S.slice(1, S.size() - 1));
+    if (S.equals_insensitive("true"))
+      return 0x80000000u | (static_cast<uint32_t>(VT_BOOL) << 26) | 0xFFFFu;
+    if (S.equals_insensitive("false"))
+      return 0x80000000u | (static_cast<uint32_t>(VT_BOOL) << 26);
+    int64_t Val = 0;
+    if (!S.getAsInteger(0, Val))
+      return encodeConstI4(Val);
+    return addCustDataBstr(S);
+  }
+
   uint32_t addImportFile(StringRef Filename, const Guid &G, uint16_t Maj,
                          uint16_t Min) {
     uint32_t Off = static_cast<uint32_t>(ImpFilesTab.size());
@@ -1044,10 +1058,13 @@ private:
       InvKind = 8;
 
     bool HasRetval = false;
+    bool HasDefaultValues = false;
     uint16_t NumOpt = 0;
     for (const auto &P : M.Params) {
       if (P.Attrs.has("retval"))
         HasRetval = true;
+      if (P.Attrs.has("defaultvalue"))
+        HasDefaultValues = true;
       if (P.Attrs.has("optional"))
         ++NumOpt;
     }
@@ -1055,24 +1072,31 @@ private:
     uint16_t NumParams = static_cast<uint16_t>(M.Params.size());
     bool HasEntry = EntryOff.has_value();
     uint16_t HeaderBytes = HasEntry ? 36 : 24;
-    uint16_t RecSize = static_cast<uint16_t>(HeaderBytes + NumParams * 12);
+    uint16_t DefaultBytes = HasDefaultValues ? NumParams * 4 : 0;
+    uint16_t RecSize =
+        static_cast<uint16_t>(HeaderBytes + DefaultBytes + NumParams * 12);
 
     // FKCCIC:
     //   bits 0..2:   funcKind (PUREVIRTUAL=1, STATIC=3, DISPATCH=4)
     //   bits 3..6:   invokeKind (FUNC=1, GET=2, PUT=4, PUTREF=8)
     //   bits 8..11:  callconv (CC_STDCALL=4)
+    //   bit 12:      has default parameter values (0x1000)
     //   bit 13:      oEntry is ordinal (0x2000)
     //   bit 14:      has [retval] parameter (0x4000)
     //   bits 16..31: function index
     uint32_t FKCCIC = (FKind & 0x7u) | (InvKind << 3) | (4u << 8) |
+                      (HasDefaultValues ? 0x1000u : 0u) |
                       (EntryIsOrdinal ? 0x2000u : 0u) |
                       (HasRetval ? 0x4000u : 0u) |
                       (static_cast<uint32_t>(FuncIdx) << 16);
 
     uint32_t CbFuncDesc = 0x34u + static_cast<uint32_t>(NumParams) * 0x10u +
                           extraTypeDescBytes(M.ReturnType);
-    for (const auto &P : M.Params)
+    for (const auto &P : M.Params) {
       CbFuncDesc += extraTypeDescBytes(P.Type);
+      if (P.Attrs.has("defaultvalue"))
+        CbFuncDesc += 0x18u; // sizeof(PARAMDESCEX_32)
+    }
 
     putU16(Records, RecSize);
     putU16(Records, FuncIdx);
@@ -1090,6 +1114,15 @@ private:
       putU32(Records, *EntryOff);   // oEntry (StringTab offset or ordinal)
     }
 
+    if (HasDefaultValues) {
+      for (const auto &P : M.Params) {
+        if (auto DefVal = P.Attrs.getFirstArg("defaultvalue"))
+          putU32(Records, encodeDefaultValue(*DefVal));
+        else
+          putU32(Records, 0xFFFFFFFFu);
+      }
+    }
+
     for (size_t PI = 0; PI < M.Params.size(); ++PI) {
       const auto &P = M.Params[PI];
       uint32_t PFlags = 0;
@@ -1101,6 +1134,8 @@ private:
         PFlags |= 0x08; // PARAMFLAG_FRETVAL
       if (P.Attrs.has("optional"))
         PFlags |= 0x10; // PARAMFLAG_FOPT
+      if (P.Attrs.has("defaultvalue"))
+        PFlags |= 0x30; // PARAMFLAG_FOPT | PARAMFLAG_FHASDEFAULT
       if (PFlags == 0)
         PFlags = 0x01; // Default [in]
 
