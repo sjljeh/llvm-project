@@ -671,7 +671,7 @@ Triple::ArchType Triple::parseArch(StringRef ArchName) {
           .Case("riscv32be", Triple::riscv32be)
           .Case("riscv64be", Triple::riscv64be)
           .Case("hexagon", Triple::hexagon)
-          .Cases({"ia64", "itanium", "itanium64"}, Triple::ia64)
+          .Cases({"ia64", "itanium64"}, Triple::ia64)
           .Cases({"s390x", "systemz"}, Triple::systemz)
           .Cases({"s390", "systemz32"}, Triple::systemz32)
           .Case("sparc", Triple::sparc)
