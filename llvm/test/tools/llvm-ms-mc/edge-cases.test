@@ -75,9 +75,11 @@
 # RUN: llvm-ms-mc -n -m 3 -h %t/maxlen -r %t/maxlen %t/emoji.mc 2>&1 | FileCheck %s --check-prefix=NO_WARN --allow-empty
 # M2: warning: line {{[0-9]+}}: message text length (3) exceeds maximum length (2)
 
-# Missing language translation emits a warning rather than hard-failing.
+# Missing language translation emits a warning rather than hard-failing,
+# reporting the full 32-bit message ID (including severity/facility bits).
 # RUN: llvm-ms-mc -h %t/misslang -r %t/misslang %t/missing_lang.mc 2>&1 | FileCheck %s --check-prefix=MISS_LANG
 # MISS_LANG: warning: line {{[0-9]+}}: message "M2" (0x0002) has no translation for language French (0x040c)
+# MISS_LANG: warning: line {{[0-9]+}}: message "M3" (0xc0020003) has no translation for language French (0x040c)
 
 #--- empty_msg.mc
 MessageId=1
@@ -131,6 +133,8 @@ Language=English
 .
 
 #--- missing_lang.mc
+SeverityNames=(Error=0x3:SEV_ERR)
+FacilityNames=(Runtime=0x2:FAC_RT)
 LanguageNames=(French=0x40C:MSG0040C)
 MessageId=1
 SymbolicName=M1
@@ -144,6 +148,13 @@ MessageId=2
 SymbolicName=M2
 Language=English
 Two
+.
+MessageId=3
+Severity=Error
+Facility=Runtime
+SymbolicName=M3
+Language=English
+Three
 .
 
 #--- jp.mc

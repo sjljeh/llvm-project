@@ -913,10 +913,14 @@ public:
                 .equals_insensitive(Language.Name);
           });
           if (!Present) {
-            std::string MsgDesc = M.Symbol.empty()
-                                      ? ("0x" + utohexstr(messageId(M), false, 8))
-                                      : ("\"" + M.Symbol + "\" (0x" +
-                                         utohexstr(M.Code, false, 4) + ")");
+            uint32_t Id = messageId(M);
+            std::string HexId = utohexstr(Id, /*LowerCase=*/true);
+            if (HexId.size() < 4)
+              HexId.insert(0, 4 - HexId.size(), '0');
+            std::string MsgDesc =
+                M.Symbol.empty()
+                    ? ("0x" + utohexstr(Id, /*LowerCase=*/true, 8))
+                    : ("\"" + M.Symbol + "\" (0x" + HexId + ")");
             reportWarning("line " + Twine(M.LineNumber) + ": message " +
                           MsgDesc + " has no translation for language " +
                           Language.Name + " (0x" +
