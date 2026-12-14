@@ -5,6 +5,23 @@
 # RUN: lld-link /driver /subsystem:native /entry:main /nodefaultlib /out:%t-drv.sys %t.obj
 # RUN: llvm-readobj --file-headers --sections %t-drv.sys | FileCheck %s --check-prefix=DRV
 
+# 1b. /DRIVER + /SECTION:RWE preserves NOT_PAGED unless P is explicitly given.
+# RUN: lld-link /driver /subsystem:native /section:.rdata,RWE /entry:main /nodefaultlib /out:%t-drv-sec.sys %t.obj
+# RUN: llvm-readobj --sections %t-drv-sec.sys | FileCheck %s --check-prefix=DRVSEC
+# RUN: lld-link /driver /subsystem:native /section:.rdata,RWEP /entry:main /nodefaultlib /out:%t-drv-secp.sys %t.obj
+# RUN: llvm-readobj --sections %t-drv-secp.sys | FileCheck %s --check-prefix=DRVSECP
+
+# DRVSEC:      Name: .rdata
+# DRVSEC:        IMAGE_SCN_MEM_EXECUTE
+# DRVSEC:        IMAGE_SCN_MEM_NOT_PAGED
+# DRVSEC:        IMAGE_SCN_MEM_READ
+# DRVSEC:        IMAGE_SCN_MEM_WRITE
+# DRVSECP:     Name: .rdata
+# DRVSECP:       IMAGE_SCN_MEM_EXECUTE
+# DRVSECP-NOT:   IMAGE_SCN_MEM_NOT_PAGED
+# DRVSECP:       IMAGE_SCN_MEM_READ
+# DRVSECP:       IMAGE_SCN_MEM_WRITE
+
 # DRV-NOT: CheckSum: 0x0{{$}}
 # DRV:     CheckSum: 0x{{[0-9A-Fa-f]+}}
 # DRV-NOT: IMAGE_DLL_CHARACTERISTICS_TERMINAL_SERVER_AWARE

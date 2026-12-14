@@ -316,9 +316,13 @@ void LinkerDriver::parseSection(StringRef s) {
     if (!secAttr.hasAttrs) {
       // On the first /section: attribute specification for a section, omitted
       // D/S attributes are disabled and omitted K/P clear the inverse PE flags.
+      // Under /driver, non-PAGE sections default to non-paged unless P is
+      // explicitly specified, so do not implicitly clear NOT_PAGED.
       // Subsequent /section: flags for the same section accumulate.
       secAttr.clear = IMAGE_SCN_MEM_DISCARDABLE | IMAGE_SCN_MEM_NOT_CACHED |
-                      IMAGE_SCN_MEM_NOT_PAGED | IMAGE_SCN_MEM_SHARED;
+                      IMAGE_SCN_MEM_SHARED;
+      if (!ctx.config.driver)
+        secAttr.clear |= IMAGE_SCN_MEM_NOT_PAGED;
       secAttr.set = 0;
       secAttr.hasAttrs = true;
     }
