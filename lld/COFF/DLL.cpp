@@ -276,6 +276,12 @@ public:
                      addressTab->getRVA());
     addTableRVAFixup(ctx, out, rva + offsetof(Entry, DelayImportNameTable),
                      nameTab->getRVA());
+    if (boundTab)
+      addTableRVAFixup(ctx, out, rva + offsetof(Entry, BoundDelayImportTable),
+                       boundTab->getRVA());
+    if (unloadTab)
+      addTableRVAFixup(ctx, out, rva + offsetof(Entry, UnloadDelayImportTable),
+                       unloadTab->getRVA());
   }
 
   Chunk *dllName;
