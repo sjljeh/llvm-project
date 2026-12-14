@@ -34,6 +34,11 @@
 # DRV:     Name: INIT
 # DRV:       IMAGE_SCN_MEM_DISCARDABLE
 
+# 1c. /DRIVER clears TERMINAL_SERVER_AWARE even with /subsystem:console.
+# RUN: lld-link /driver /subsystem:console /entry:main /nodefaultlib /out:%t-drv-con.exe %t.obj
+# RUN: llvm-readobj --file-headers %t-drv-con.exe | FileCheck %s --check-prefix=DRVCON
+# DRVCON-NOT: IMAGE_DLL_CHARACTERISTICS_TERMINAL_SERVER_AWARE
+
 # 2. WDM driver: implies /subsystem:native, OS=1.10, Sub=1.10, no TSAWARE, valid checksum, /align:64 clamps FileAlignment=64 with no LNK4108 warning.
 # RUN: lld-link /driver:wdm /align:64 /entry:main /nodefaultlib /out:%t-wdm.sys %t.obj 2>&1 | count 0
 # RUN: llvm-readobj --file-headers %t-wdm.sys | FileCheck %s --check-prefix=WDM

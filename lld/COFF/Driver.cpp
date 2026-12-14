@@ -3150,8 +3150,7 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
         config->majorOSVersion = 0;
         config->minorOSVersion = 0;
       }
-    } else if (config->subsystem == IMAGE_SUBSYSTEM_NATIVE ||
-               config->driverWdm) {
+    } else if (config->subsystem == IMAGE_SUBSYSTEM_NATIVE || config->driver) {
       if (!args.hasArg(OPT_tsaware, OPT_tsaware_no))
         config->terminalServerAware = false;
     }
