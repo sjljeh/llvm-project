@@ -9,6 +9,15 @@
 # RUN: lld-link /entry:main /out:%t1.exe /appcontainer %t.obj
 # RUN: lld-link /entry:main /out:%t2.exe /appcontainer:no /dynamicbase:no %t.obj
 
+# /APPCONTAINER clamps explicit subsystem versions below 6.02 with LNK4010.
+# RUN: lld-link /entry:main /subsystem:console,6.00 /out:%t3.exe /appcontainer %t.obj 2>&1 | FileCheck --check-prefix=WARN %s
+# RUN: llvm-readobj --file-headers %t3.exe | FileCheck --check-prefix=VER %s
+# WARN: LNK4010
+# VER: MajorOperatingSystemVersion: 6
+# VER: MinorOperatingSystemVersion: 2
+# VER: MajorSubsystemVersion: 6
+# VER: MinorSubsystemVersion: 2
+
 # Verify /driver:wdm and /driver:uponly help texts are not swapped.
 # RUN: lld-link /help | FileCheck --check-prefix=HELP %s
 # HELP-DAG: /driver:wdm{{.*}}IMAGE_DLL_CHARACTERISTICS_WDM_DRIVER

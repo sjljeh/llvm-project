@@ -3019,10 +3019,25 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   }
 
   // link.exe defaults ARM and ARM64 images, and app containers, to OS and
-  // subsystem version 6.02.
+  // subsystem version 6.02, and clamps explicit versions below 6.02 under
+  // /appcontainer with LNK4010.
   if (!config->mingw && !config->subsystemVersionSet &&
       (config->machine == ARMNT || isAnyArm64(config->machine) ||
        (config->appContainer && config->linkExeLayout()))) {
+    config->majorSubsystemVersion = 6;
+    config->minorSubsystemVersion = 2;
+    if (!config->osVersionSet) {
+      config->majorOSVersion = 6;
+      config->minorOSVersion = 2;
+    }
+  } else if (config->appContainer && config->linkExeLayout() &&
+             (config->majorSubsystemVersion < 6 ||
+              (config->majorSubsystemVersion == 6 &&
+               config->minorSubsystemVersion < 2))) {
+    Warn(ctx, 4010) << "invalid subsystem version number "
+                    << config->majorSubsystemVersion << "."
+                    << config->minorSubsystemVersion
+                    << "; default version assumed [LNK4010]";
     config->majorSubsystemVersion = 6;
     config->minorSubsystemVersion = 2;
     if (!config->osVersionSet) {
