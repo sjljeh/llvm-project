@@ -664,6 +664,12 @@ public:
     res->emplace_back(rva + 1, ctx.config.machine);
   }
 
+  void getFixups(const COFFLinkerContext &ctx,
+                 std::vector<pdb::FixupRecord> &out) const override {
+    out.emplace_back(IMAGE_REL_I386_DIR32, 0, rva + 1, imp->getRVA());
+    out.emplace_back(IMAGE_REL_I386_REL32, 0, rva + 6, tailMerge->getRVA());
+  }
+
   Defined *imp = nullptr;
   Chunk *tailMerge = nullptr;
 
@@ -687,6 +693,13 @@ public:
 
   void getBaserels(std::vector<Baserel> *res) override {
     res->emplace_back(rva + 4, ctx.config.machine);
+  }
+
+  void getFixups(const COFFLinkerContext &ctx,
+                 std::vector<pdb::FixupRecord> &out) const override {
+    out.emplace_back(IMAGE_REL_I386_DIR32, 0, rva + 4, desc->getRVA());
+    out.emplace_back(IMAGE_REL_I386_REL32, pdb::FixupRecord::Function, rva + 9,
+                     helper->getRVA());
   }
 
   Chunk *desc = nullptr;
