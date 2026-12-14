@@ -3089,10 +3089,14 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // that from entry point name.  Must happen before /entry handling,
   // and after the early return when just writing an import library.
   if (config->subsystem == IMAGE_SUBSYSTEM_UNKNOWN) {
-    llvm::TimeTraceScope timeScope("Infer subsystem");
-    config->subsystem = ctx.symtab.inferSubsystem();
-    if (config->subsystem == IMAGE_SUBSYSTEM_UNKNOWN)
-      Fatal(ctx) << "subsystem must be defined";
+    if (config->driverWdm) {
+      config->subsystem = IMAGE_SUBSYSTEM_NATIVE;
+    } else {
+      llvm::TimeTraceScope timeScope("Infer subsystem");
+      config->subsystem = ctx.symtab.inferSubsystem();
+      if (config->subsystem == IMAGE_SUBSYSTEM_UNKNOWN)
+        Fatal(ctx) << "subsystem must be defined";
+    }
   }
 
   // link.exe makes a regular executable with /dynamicbase:no fixed unless

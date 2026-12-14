@@ -34,8 +34,8 @@
 # DRV:     Name: INIT
 # DRV:       IMAGE_SCN_MEM_DISCARDABLE
 
-# 2. WDM driver: OS=1.10, Sub=1.10, no TSAWARE, valid checksum, /align:64 clamps FileAlignment=64 with no LNK4108 warning.
-# RUN: lld-link /driver:wdm /subsystem:native /align:64 /entry:main /nodefaultlib /out:%t-wdm.sys %t.obj 2>&1 | count 0
+# 2. WDM driver: implies /subsystem:native, OS=1.10, Sub=1.10, no TSAWARE, valid checksum, /align:64 clamps FileAlignment=64 with no LNK4108 warning.
+# RUN: lld-link /driver:wdm /align:64 /entry:main /nodefaultlib /out:%t-wdm.sys %t.obj 2>&1 | count 0
 # RUN: llvm-readobj --file-headers %t-wdm.sys | FileCheck %s --check-prefix=WDM
 
 # WDM:     SectionAlignment: 64
