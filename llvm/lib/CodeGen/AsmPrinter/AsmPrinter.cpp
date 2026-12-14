@@ -2016,6 +2016,7 @@ void AsmPrinter::emitPCSections(const MachineFunction &MF) {
 static bool needFuncLabels(const MachineFunction &MF, const AsmPrinter &Asm) {
   if (Asm.hasDebugInfo() || !MF.getLandingPads().empty() ||
       MF.hasEHFunclets() ||
+      MF.getFunction().hasFnAttribute(MSVCXXEH4NoexceptAttr) ||
       MF.getFunction().hasMetadata(LLVMContext::MD_pcsections))
     return true;
 

@@ -2019,8 +2019,7 @@ void WinException::emitCXXFrameHandler3Table(
   OS.emitValue(create32bitRef(IPToStateXData), 4);
 
   if (!IsLegacyRISCEH &&
-      (FuncInfo.UnwindHelpFrameIdx != std::numeric_limits<int>::max() ||
-       F.hasFnAttribute(MSVCXXEH4NoexceptAttr)) &&
+      FuncInfo.UnwindHelpFrameIdx != std::numeric_limits<int>::max() &&
       MF->usesWindowsUnwindInfo()) {
     AddComment("UnwindHelp");
     OS.emitInt32(UnwindHelpOffset);

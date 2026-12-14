@@ -4586,14 +4586,19 @@ void X86FrameLowering::processFunctionBeforeFrameFinalized(
     MF.getFrameInfo().ensureMaxAlignment(Align(SlotSize));
 
   // If this function isn't doing Win64-style C++ EH, we don't need to do
-  // anything.
-  if (STI.is64Bit() && MF.hasEHFunclets() &&
+  // anything. Funclet-free noexcept functions under __CxxFrameHandler3 still
+  // emit FuncInfo3 metadata and require an initialized UnwindHelp slot (-2).
+  if (STI.is64Bit() && MF.getFunction().hasPersonalityFn() &&
       classifyEHPersonality(MF.getFunction().getPersonalityFn()) ==
           EHPersonality::MSVC_CXX) {
-    adjustFrameForMsvcCxxEh(
-        MF, !isMSVCXXFrameHandler4(MF.getFunction().getPersonalityFn()));
-    if (isMSVCXXFrameHandler4(MF.getFunction().getPersonalityFn()))
-      MF.getWinEHFuncInfo()->EHScopeMembership = getEHScopeMembership(MF);
+    bool IsFH4 = isMSVCXXFrameHandler4(MF.getFunction().getPersonalityFn());
+    bool NeedsFH3Noexcept =
+        !IsFH4 && MF.getFunction().hasFnAttribute(MSVCXXEH4NoexceptAttr);
+    if (MF.hasEHFunclets() || NeedsFH3Noexcept) {
+      adjustFrameForMsvcCxxEh(MF, !IsFH4);
+      if (IsFH4)
+        MF.getWinEHFuncInfo()->EHScopeMembership = getEHScopeMembership(MF);
+    }
   }
 }
 
@@ -4603,7 +4608,7 @@ void X86FrameLowering::adjustFrameForMsvcCxxEh(MachineFunction &MF,
   // object at a fixed offset relative to RSP after the prologue.
   MachineFrameInfo &MFI = MF.getFrameInfo();
   WinEHFuncInfo &EHInfo = *MF.getWinEHFuncInfo();
-  int64_t MinFixedObjOffset = -SlotSize;
+  int64_t MinFixedObjOffset = -int64_t(SlotSize);
   for (int I = MFI.getObjectIndexBegin(); I < 0; ++I)
     MinFixedObjOffset = std::min(MinFixedObjOffset, MFI.getObjectOffset(I));
 
