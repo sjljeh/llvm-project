@@ -340,17 +340,25 @@ private:
     for (;;) {
       read();
       if (Tok.K == Identifier && Tok.Value[0] == '@') {
+        StringRef OrdStr;
         if (Tok.Value == "@") {
           // "foo @ 10"
           read();
-          Tok.Value.getAsInteger(10, E.Ordinal);
-        } else if (Tok.Value.drop_front().getAsInteger(10, E.Ordinal)) {
-          // "foo \n @bar" - Not an ordinal modifier at all, but the next
-          // export (fastcall decorated) - complete the current one.
-          unget();
-          Info.Exports.push_back(E);
-          return Error::success();
+          OrdStr = Tok.Value;
+        } else {
+          OrdStr = Tok.Value.drop_front();
+          if (OrdStr.empty() || !llvm::all_of(OrdStr, llvm::isDigit)) {
+            // "foo \n @bar" - Not an ordinal modifier at all, but the next
+            // export (fastcall decorated) - complete the current one.
+            unget();
+            Info.Exports.push_back(E);
+            return Error::success();
+          }
         }
+        uint32_t Ord = 0;
+        if (OrdStr.getAsInteger(10, Ord) || Ord == 0 || Ord > 65535)
+          return createError("invalid ordinal: " + OrdStr);
+        E.Ordinal = static_cast<uint16_t>(Ord);
         // "foo @10"
         read();
         if (Tok.K == KwNoname) {
