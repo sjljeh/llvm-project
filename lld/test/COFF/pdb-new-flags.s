@@ -33,10 +33,12 @@
 # MAPSTREAM: Preferred load address is 0000000240000000
 # MAPSTREAM: main
 
-# Verify missing key in /base:@file,key fails cleanly.
-# RUN: env LLD_IN_TEST=1 not lld-link /out:bad.exe /entry:main /subsystem:console /nodefaultlib \
+# Verify missing key in /base:@file,key warns LNK4198 and uses default base.
+# RUN: lld-link /out:bad.exe /entry:main /subsystem:console /nodefaultlib \
 # RUN:   /base:@bases.txt,NoSuchKey main.obj 2>&1 | FileCheck --check-prefix=BADKEY %s
-# BADKEY: /base: key 'NoSuchKey' not found in bases.txt
+# RUN: llvm-readobj --file-headers bad.exe | FileCheck --check-prefix=DEFBASE %s
+# BADKEY: /base: key 'NoSuchKey' not found in bases.txt; using default base address [LNK4198]
+# DEFBASE: ImageBase: 0x140000000
 
 #--- main.s
 .text

@@ -118,7 +118,8 @@ void LinkerDriver::parseBase(StringRef arg) {
       return;
     }
   }
-  Fatal(ctx) << "/base: key '" << key << "' not found in " << filename;
+  Warn(ctx, 4198) << "/base: key '" << key << "' not found in " << filename
+                  << "; using default base address [LNK4198]";
 }
 
 // Parses a string in the form of "<integer>[,<integer>]".
