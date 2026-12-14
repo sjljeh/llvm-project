@@ -859,6 +859,19 @@ private:
     return builtin(VT_I4);
   }
 
+  static uint32_t extraTypeDescBytes(const TypeRef &T) {
+    // Each VT_PTR or VT_SAFEARRAY level requires a nested 8-byte 32-bit
+    // TYPEDESC allocation in oleaut32's GetFuncDesc / GetVarDesc buffer.
+    if (T.IsSafeArray && !T.GenericArgs.empty())
+      return 8u * (1u + static_cast<uint32_t>(T.PointerDepth)) +
+             extraTypeDescBytes(T.GenericArgs[0]);
+    int EffectivePtrs = T.PointerDepth;
+    if ((T.BaseName == "IUnknown" || T.BaseName == "IDispatch") &&
+        EffectivePtrs > 0)
+      --EffectivePtrs;
+    return 8u * static_cast<uint32_t>(std::max(EffectivePtrs, 0));
+  }
+
   uint32_t encodeType(const TypeRef &T) {
     if (T.IsSafeArray && !T.GenericArgs.empty()) {
       uint32_t Elem = encodeType(T.GenericArgs[0]);
@@ -988,7 +1001,9 @@ private:
                                  -1));
 
       appendVarRecord(Records, static_cast<uint16_t>(I), encodeType(F.Type),
-                      /*Flags=*/0, VAR_PERINSTANCE, /*cbSizeVARDESC=*/0x0024,
+                      /*Flags=*/0, VAR_PERINSTANCE,
+                      static_cast<uint16_t>(0x0024u +
+                                            extraTypeDescBytes(F.Type)),
                       FieldOff);
     }
 
@@ -1054,12 +1069,17 @@ private:
                       (HasRetval ? 0x4000u : 0u) |
                       (static_cast<uint32_t>(FuncIdx) << 16);
 
+    uint32_t CbFuncDesc = 0x34u + static_cast<uint32_t>(NumParams) * 0x10u +
+                          extraTypeDescBytes(M.ReturnType);
+    for (const auto &P : M.Params)
+      CbFuncDesc += extraTypeDescBytes(P.Type);
+
     putU16(Records, RecSize);
     putU16(Records, FuncIdx);
     putU32(Records, encodeType(M.ReturnType));
     putU32(Records, 0); // funcFlags
     putU16(Records, OVft);
-    putU16(Records, static_cast<uint16_t>(0x34u + NumParams * 0x10u));
+    putU16(Records, static_cast<uint16_t>(CbFuncDesc));
     putU32(Records, FKCCIC);
     putU16(Records, NumParams);
     putU16(Records, NumOpt);
