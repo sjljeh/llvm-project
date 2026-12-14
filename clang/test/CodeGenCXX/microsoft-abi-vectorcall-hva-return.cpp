@@ -7,6 +7,19 @@ struct HFA4 { float a, b, c, d; };
 struct HVA2 { v4f32 a, b; };
 struct SmallInt { int x; };
 struct HFA5 { float a, b, c, d, e; };
+struct Empty {};
+struct FloatBase { float a; };
+struct EmptyBaseHFA : Empty { float a, b; };
+struct NonEmptyBaseHFA : FloatBase { float b; };
+struct CtorHFA {
+  float a, b;
+  CtorHFA(float x, float y) : a(x), b(y) {}
+};
+struct NuaEmptyHFA {
+  [[msvc::no_unique_address]] Empty e;
+  float a, b;
+};
+
 struct NonTrivialHFA {
   float a, b;
   ~NonTrivialHFA();
@@ -36,8 +49,8 @@ HVA2 __vectorcall S::mem_hva2(HVA2 v, int k) {
 // X64: define dso_local x86_vectorcallcc %struct.HVA2 @"?mem_hva2@S@@{{[^"]*}}"(ptr {{[^,]*}} %this, %struct.HVA2 inreg %v.coerce, i32 noundef %k)
 // X86: define dso_local x86_vectorcallcc %struct.HVA2 @"?mem_hva2@S@@{{[^"]*}}"(ptr inreg {{[^,]*}} %this, %struct.HVA2 inreg %v.coerce, i32 inreg noundef %k)
 
-// Non-HFA trivial structs, oversized HFAs (>4 elements), and non-trivial HFAs
-// are still returned indirectly via sret from C++ instance methods.
+// Non-HFA trivial structs and oversized HFAs (>4 elements) are returned
+// indirectly via sret from C++ instance methods.
 SmallInt __vectorcall S::mem_int(int k) {
   return {base + k};
 }
@@ -50,8 +63,27 @@ HFA5 __vectorcall S::mem_hfa5() {
 // X64: define dso_local x86_vectorcallcc void @"?mem_hfa5@S@@{{[^"]*}}"(ptr {{[^,]*}} %this, ptr {{[^,]*}}sret(%struct.HFA5) {{[^,]*}} %agg.result)
 // X86: define dso_local x86_vectorcallcc void @"?mem_hfa5@S@@{{[^"]*}}"(ptr inreg {{[^,]*}} %this, ptr {{[^,]*}}inreg {{[^,]*}}sret(%struct.HFA5) {{[^,]*}} %agg.result)
 
+// Non-trivial destructor HFA: returned in XMM on x64, indirect sret on x86.
 NonTrivialHFA __vectorcall S::mem_nt() {
   return {1, 2};
 }
-// X64: define dso_local x86_vectorcallcc void @"?mem_nt@S@@{{[^"]*}}"(ptr {{[^,]*}} %this, ptr {{[^,]*}}sret(%struct.NonTrivialHFA) {{[^,]*}} %agg.result)
+// X64: define dso_local x86_vectorcallcc %struct.NonTrivialHFA @"?mem_nt@S@@{{[^"]*}}"(ptr {{[^,]*}} %this)
 // X86: define dso_local x86_vectorcallcc void @"?mem_nt@S@@{{[^"]*}}"(ptr inreg {{[^,]*}} %this, ptr {{[^,]*}}inreg {{[^,]*}}sret(%struct.NonTrivialHFA) {{[^,]*}} %agg.result)
+
+// Empty bases and [[msvc::no_unique_address]] empty members disqualify HVA on
+// both x64 and x86; non-empty float bases and user constructors remain HVAs.
+EmptyBaseHFA __vectorcall free_eb(EmptyBaseHFA x) { return x; }
+// X64: define dso_local x86_vectorcallcc void @"?free_eb@@{{[^"]*}}"(ptr {{[^,]*}}sret(%struct.EmptyBaseHFA) {{[^,]*}} %agg.result, i64 %x.coerce)
+// X86: define dso_local x86_vectorcallcc void @"?free_eb@@{{[^"]*}}"(ptr {{[^,]*}}inreg {{[^,]*}}sret(%struct.EmptyBaseHFA) {{[^,]*}} %agg.result, ptr noundef byval(%struct.EmptyBaseHFA) align 4 %x)
+
+NuaEmptyHFA __vectorcall free_nua(NuaEmptyHFA x) { return x; }
+// X64: define dso_local x86_vectorcallcc i64 @"?free_nua@@{{[^"]*}}"(i64 %x.coerce)
+// X86: define dso_local x86_vectorcallcc i64 @"?free_nua@@{{[^"]*}}"(ptr noundef byval(%struct.NuaEmptyHFA) align 4 %x)
+
+NonEmptyBaseHFA __vectorcall free_noneb(NonEmptyBaseHFA x) { return x; }
+// X64: define dso_local x86_vectorcallcc %struct.NonEmptyBaseHFA @"?free_noneb@@{{[^"]*}}"(%struct.NonEmptyBaseHFA inreg %x.coerce)
+// X86: define dso_local x86_vectorcallcc %struct.NonEmptyBaseHFA @"?free_noneb@@{{[^"]*}}"(%struct.NonEmptyBaseHFA inreg %x.coerce)
+
+CtorHFA __vectorcall free_ctor(CtorHFA x) { return x; }
+// X64: define dso_local x86_vectorcallcc %struct.CtorHFA @"?free_ctor@@{{[^"]*}}"(%struct.CtorHFA inreg %x.coerce)
+// X86: define dso_local x86_vectorcallcc %struct.CtorHFA @"?free_ctor@@{{[^"]*}}"(%struct.CtorHFA inreg %x.coerce)
