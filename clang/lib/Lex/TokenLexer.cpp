@@ -459,7 +459,7 @@ void TokenLexer::ExpandFunctionArguments() {
     bool MSVCEmptyNumericPaste = false;
     if (MSVCPreexpandNumericPaste) {
       const Token *ArgTok = ActualArgs->getUnexpArgument(ArgNo);
-      const Token *ExpTok = ActualArgs->ArgNeedsPreexpansion(ArgTok, PP)
+      const Token *ExpTok = MacroArgs::ArgNeedsPreexpansion(ArgTok)
                                 ? &ActualArgs->getPreExpArgument(ArgNo, PP)[0]
                                 : ArgTok;
       MSVCEmptyNumericPaste = ExpTok->is(tok::eof);

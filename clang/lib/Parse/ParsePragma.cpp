@@ -413,8 +413,7 @@ struct PragmaMSFPContractHandler : public PragmaHandler {
         tok::annot_pragma_fp_contract,
         SourceRange(FirstToken.getLocation(), Tok.getLocation()),
         reinterpret_cast<void *>(static_cast<uintptr_t>(OOS)));
-    PP.EnterTokenStream(Toks, /*DisableMacroExpansion=*/true,
-                        /*IsReinject=*/false);
+    PP.EnterTokenStream(Toks, TokenStreamMode::DisableMacroExpansion);
   }
 };
 
@@ -4063,7 +4062,7 @@ void PragmaMSLoopHintHandler::HandlePragma(Preprocessor &PP,
       SourceRange(Introducer.Loc, Tok.getLocation()),
       static_cast<void *>(Info));
   PP.EnterTokenStream(std::move(TokenArray), 1,
-                      /*DisableMacroExpansion=*/false, /*IsReinject=*/false);
+                      TokenStreamMode::AllowMacroExpansion);
 }
 
 bool Parser::HandlePragmaMSFunction(StringRef PragmaName,

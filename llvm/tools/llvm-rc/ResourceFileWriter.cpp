@@ -476,7 +476,7 @@ static Expected<std::string> processFilename(StringRef Token, int CodePage) {
 
   SmallVector<UTF16, 128> Chars;
   if (Error E = processString(Token, NullHandlingMethod::CutAtNull,
-                              IsLongString, Chars, CodePage))
+                              IsLongString, Chars, CodePage, CodePage))
     return std::move(E);
 
   std::string Path;

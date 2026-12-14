@@ -4517,6 +4517,8 @@ void Writer::sortExceptionTable(const ChunkRange &exceptionTable) {
 void Writer::sortRISCV64ExceptionTable(ChunkRange &exceptionTable) {
   struct EntryRISCV64 {
     ulittle32_t begin, end, unwind;
+
+    auto sortKey() const { return std::tie(begin, end, unwind); }
   };
 
   sortExceptionTable<EntryRISCV64>(exceptionTable);
@@ -4605,9 +4607,17 @@ void Writer::sortExceptionTables() {
   };
   struct EntryRISC {
     ulittle32_t begin, end, exceptionHandler, handlerData, prologEnd;
+
+    auto sortKey() const {
+      return std::tie(begin, end, exceptionHandler, handlerData, prologEnd);
+    }
   };
   struct EntryAlpha64 {
     ulittle64_t begin, end, exceptionHandler, handlerData, prologEnd;
+
+    auto sortKey() const {
+      return std::tie(begin, end, exceptionHandler, handlerData, prologEnd);
+    }
   };
 
   switch (ctx.config.machine) {
