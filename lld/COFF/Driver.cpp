@@ -38,6 +38,7 @@
 #include "llvm/Remarks/HotnessThresholdParser.h"
 #include "llvm/Support/BinaryStreamReader.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/ConvertUTF.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/LEB128.h"
 #include "llvm/Support/MathExtras.h"
@@ -1284,8 +1285,27 @@ void LinkerDriver::parseOrderFile(StringRef arg) {
   // All symbols that were not present in a given order file are
   // considered to have the lowest priority 0 and are placed at
   // end of an output section.
-  for (StringRef arg : args::getLines(mb->getMemBufferRef())) {
-    std::string s(arg);
+  StringRef buf = mb->getBuffer();
+  std::string decoded;
+  if (buf.starts_with("\xEF\xBB\xBF")) {
+    buf = buf.drop_front(3);
+  } else if (hasUTF16ByteOrderMark(ArrayRef<char>(buf.data(), buf.size()))) {
+    if (convertUTF16ToUTF8String(ArrayRef<char>(buf.data(), buf.size()),
+                                 decoded)) {
+      buf = decoded;
+      buf.consume_front("\xEF\xBB\xBF");
+    }
+  }
+  SmallVector<StringRef, 0> lines;
+  buf.split(lines, '\n');
+  int orderIdx = INT_MIN;
+  for (StringRef line : lines) {
+    // Only ';' starts a comment in MSVC /ORDER files; '#' is a valid symbol
+    // prefix (e.g. ARM64EC mangled C functions like '#main').
+    line = line.split(';').first.trim();
+    if (line.empty())
+      continue;
+    std::string s(line);
     if (ctx.config.machine == I386 && !isDecorated(s))
       s = "_" + s;
 
@@ -1293,8 +1313,14 @@ void LinkerDriver::parseOrderFile(StringRef arg) {
       if (ctx.config.warnMissingOrderSymbol)
         Warn(ctx, 4037) << "/order:" << arg << ": missing symbol: " << s
                         << " [LNK4037]";
-    } else
-      ctx.config.order[s] = INT_MIN + ctx.config.order.size();
+    } else {
+      auto [it, inserted] = ctx.config.order.try_emplace(s, orderIdx++);
+      if (!inserted) {
+        Warn(ctx, 4097) << "/order:" << arg << ": duplicate name '" << s
+                        << "' in order file; using last one [LNK4097]";
+        it->second = orderIdx++;
+      }
+    }
   }
 
   // Include in /reproduce: output if applicable.
