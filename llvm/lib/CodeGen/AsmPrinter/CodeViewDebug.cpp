@@ -3127,7 +3127,10 @@ void CodeViewDebug::emitLocalVariable(const FunctionInfo &FI,
       // 32-bit x86 call sequences often use PUSH instructions, which disrupt
       // ESP-relative offsets. Use the virtual frame pointer, VFRAME or $T0,
       // instead. In frames without stack realignment, $T0 will be the CFA.
-      if (RegisterId(Reg) == RegisterId::ESP) {
+      // Guard by x86-32 because RegisterId::ESP (21) numerically collides with
+      // RegisterId::ARM_R11 (21) on ARMNT.
+      if (Asm->TM.getTargetTriple().getArch() == Triple::x86 &&
+          RegisterId(Reg) == RegisterId::ESP) {
         Reg = unsigned(RegisterId::VFRAME);
         Offset += FI.OffsetAdjustment;
       }
