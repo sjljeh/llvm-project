@@ -4622,42 +4622,45 @@ bool MicrosoftCXXABI::isPermittedToBeHomogeneousAggregate(
     return true;
   }
   // All aggregates are permitted to be HFA on other non-ARM platforms.
-  if (!Triple.isAArch64())
+  if (!Triple.isAArch64() && !Triple.isARM() && !Triple.isThumb())
     return true;
-  // MSVC Windows on Arm64 has its own rules for determining if a type is HFA
-  // that are inconsistent with the AAPCS64 ABI. The following are our best
-  // determination of those rules so far, based on observation of MSVC's
-  // behavior.
+  // MSVC Windows on Arm32/Arm64 has its own rules for determining if a type is
+  // HFA that are inconsistent with the AAPCS/AAPCS64 ABI.
   if (RD->isEmpty())
     return false;
   if (RD->isPolymorphic())
     return false;
-  if (RD->hasNonTrivialCopyAssignment())
+  if (RD->hasNonTrivialCopyAssignment() || RD->hasNonTrivialMoveAssignment())
     return false;
   if (RD->hasNonTrivialDestructor())
     return false;
   if (RD->hasNonTrivialDefaultConstructor())
     return false;
-  // These two are somewhat redundant given the caller
-  // (ABIInfo::isHomogeneousAggregate) checks the bases and fields, but that
-  // caller doesn't consider empty bases/fields to be non-homogenous, but it
-  // looks like Microsoft's AArch64 ABI does care about these empty types &
-  // anything containing/derived from one is non-homogeneous.
-  // Instead we could add another CXXABI entry point to query this property and
-  // have ABIInfo::isHomogeneousAggregate use that property.
-  // I don't think any other of the features listed above could be true of a
-  // base/field while not true of the outer struct. For example, if you have a
-  // base/field that has an non-trivial copy assignment/dtor/default ctor, then
-  // the outer struct's corresponding operation must be non-trivial.
+  for (const CXXMethodDecl *MD : RD->methods()) {
+    if (!MD->isDeleted())
+      continue;
+    if (const auto *CD = dyn_cast<CXXConstructorDecl>(MD)) {
+      if (CD->isDefaultConstructor() || CD->isCopyOrMoveConstructor())
+        return false;
+    } else if (MD->isCopyAssignmentOperator() ||
+               MD->isMoveAssignmentOperator()) {
+      return false;
+    }
+  }
   for (const CXXBaseSpecifier &B : RD->bases()) {
     if (const CXXRecordDecl *FRD = B.getType()->getAsCXXRecordDecl()) {
       if (!isPermittedToBeHomogeneousAggregate(FRD))
         return false;
     }
   }
-  // empty fields seem to be caught by the ABIInfo::isHomogeneousAggregate
-  // checking for padding - but maybe there are ways to end up with an empty
-  // field without padding? Not that I know of, so don't check fields here &
-  // rely on the padding check.
+  for (const FieldDecl *FD : RD->fields()) {
+    if ((Triple.isARM() || Triple.isThumb()) && FD->isAnonymousStructOrUnion())
+      return false;
+    if (const CXXRecordDecl *FRD =
+            FD->getType()->getBaseElementTypeUnsafe()->getAsCXXRecordDecl()) {
+      if (!isPermittedToBeHomogeneousAggregate(FRD))
+        return false;
+    }
+  }
   return true;
 }

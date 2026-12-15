@@ -112,6 +112,12 @@ bool ABIInfo::isHomogeneousAggregate(QualType Ty, const Type *&Base,
     }
 
     for (const auto *FD : RD->fields()) {
+      if (getTarget().getTriple().isWindowsMSVCEnvironment() &&
+          (getTarget().getTriple().isARM() ||
+           getTarget().getTriple().isThumb()) &&
+          FD->isAnonymousStructOrUnion())
+        return false;
+
       // Ignore (non-zero arrays of) empty records.
       QualType FT = FD->getType();
       while (const ConstantArrayType *AT =
