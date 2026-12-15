@@ -22776,6 +22776,23 @@ ExprResult Sema::CheckPlaceholderExpr(Expr *E) {
             DRE->getTemplateKeywordLoc(),
             DRE->hasExplicitTemplateArgs() ? &TemplateArgs : nullptr);
       }
+
+      if (getLangOpts().MSVCCompat && isUnevaluatedContext() &&
+          !Context.BuiltinInfo.hasCustomTypechecking(BuiltinID)) {
+        // In unevaluated contexts (e.g., decltype(&__cpuid),
+        // decltype(__cpuid), sizeof(&__cpuid)), allow referencing a builtin
+        // with its concrete C signature, matching MSVC.
+        CXXScopeSpec SS;
+        SS.Adopt(DRE->getQualifierLoc());
+        TemplateArgumentListInfo TemplateArgs;
+        DRE->copyTemplateArgumentsInto(TemplateArgs);
+        ExprValueKind VK = getLangOpts().CPlusPlus ? VK_LValue : VK_PRValue;
+        return BuildDeclRefExpr(
+            FD, FD->getType(), VK, DRE->getNameInfo(),
+            DRE->hasQualifier() ? &SS : nullptr, DRE->getFoundDecl(),
+            DRE->getTemplateKeywordLoc(),
+            DRE->hasExplicitTemplateArgs() ? &TemplateArgs : nullptr);
+      }
     }
 
     Diag(E->getBeginLoc(), diag::err_builtin_fn_use);
