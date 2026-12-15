@@ -1428,14 +1428,28 @@ void SymbolTable::resolveAlternateNames() {
           continue;
       }
 
-      // Check if the destination symbol is defined. If not, skip it.
-      // It may still be resolved later if more input files are added.
+      // Check if the destination symbol is defined, following transitive
+      // /alternatename chains (e.g. a=b, b=c) with cycle detection.
       // Also skip anti-dependency targets, as they can't be chained anyway.
-      Symbol *toSym = find(to);
+      DenseSet<StringRef> visited;
+      visited.insert(from);
+      Symbol *toSym = nullptr;
+      StringRef cur = to;
+      while (true) {
+        toSym = find(cur);
+        if (toSym) {
+          auto *toUndef = dyn_cast<Undefined>(toSym);
+          if (!toUndef || (toUndef->weakAlias && !toUndef->isAntiDep))
+            break;
+        }
+        auto nextIt = alternateNames.find(cur);
+        if (nextIt == alternateNames.end() || !visited.insert(cur).second) {
+          toSym = nullptr;
+          break;
+        }
+        cur = nextIt->second;
+      }
       if (!toSym)
-        continue;
-      auto toUndef = dyn_cast<Undefined>(toSym);
-      if (toUndef && (!toUndef->weakAlias || toUndef->isAntiDep))
         continue;
       toSym->isUsedInRegularObj = true;
       if (toSym->isLazy())
