@@ -106,10 +106,13 @@ static void getSymbols(const COFFLinkerContext &ctx,
         COFFSymbolRef symRef = sym->getCOFFSymbol();
         if (!symRef.isSectionDefinition() &&
             symRef.getStorageClass() != COFF::IMAGE_SYM_CLASS_LABEL) {
-          if (symRef.getStorageClass() == COFF::IMAGE_SYM_CLASS_STATIC)
-            staticSyms.push_back(sym);
-          else
+          if (symRef.getStorageClass() == COFF::IMAGE_SYM_CLASS_STATIC) {
+            if (ctx.config.mapInfoPdata ||
+                !sym->getName().starts_with("$pdata$"))
+              staticSyms.push_back(sym);
+          } else {
             syms.push_back(sym);
+          }
         }
       } else if (auto *sym = dyn_cast<Defined>(b)) {
         syms.push_back(sym);
@@ -199,17 +202,9 @@ getSymbolStrings(const COFFLinkerContext &ctx, ArrayRef<Defined *> syms) {
   return ret;
 }
 
-void lld::coff::writeMapFile(COFFLinkerContext &ctx) {
-  if (ctx.config.mapFile.empty())
-    return;
-
-  llvm::TimeTraceScope timeScope("Map file");
-  std::error_code ec;
-  raw_fd_ostream os(ctx.config.mapFile, ec, sys::fs::OF_None);
-  if (ec)
-    Fatal(ctx) << "cannot open " << ctx.config.mapFile << ": " << ec.message();
-
-  ScopedTimer t1(ctx.totalMapTimer);
+std::string lld::coff::formatMapFile(COFFLinkerContext &ctx) {
+  std::string out;
+  raw_string_ostream os(out);
 
   // Collect symbol info that we want to print out.
   ScopedTimer t2(ctx.symbolGatherTimer);
@@ -319,18 +314,40 @@ void lld::coff::writeMapFile(COFFLinkerContext &ctx) {
     os << staticSymStr[sym] << '\n';
 
   // Print out the exported functions
-  if (ctx.config.mapInfo) {
+  if (ctx.config.mapInfoExports) {
     os << "\n";
     os << " Exports\n";
     os << "\n";
     os << "  ordinal    name\n\n";
-    for (Export &e : ctx.symtab.exports) {
-      os << format("  %7d", e.ordinal) << "    " << e.name << "\n";
-      if (!e.extName.empty() && e.extName != e.name)
-        os << "               exported name: " << e.extName << "\n";
+    std::vector<const Export *> sortedExports;
+    sortedExports.reserve(ctx.symtab.exports.size());
+    for (const Export &e : ctx.symtab.exports)
+      sortedExports.push_back(&e);
+    llvm::stable_sort(sortedExports, [](const Export *a, const Export *b) {
+      return a->ordinal < b->ordinal;
+    });
+    for (const Export *e : sortedExports) {
+      os << format("  %7d", e->ordinal) << "    " << e->name << "\n";
+      if (!e->noname && !e->extName.empty() && e->extName != e->name)
+        os << "               exported name: " << e->extName << "\n";
     }
   }
 
   t4.stop();
+  return out;
+}
+
+void lld::coff::writeMapFile(COFFLinkerContext &ctx) {
+  if (ctx.config.mapFile.empty())
+    return;
+
+  llvm::TimeTraceScope timeScope("Map file");
+  std::error_code ec;
+  raw_fd_ostream os(ctx.config.mapFile, ec, sys::fs::OF_None);
+  if (ec)
+    Fatal(ctx) << "cannot open " << ctx.config.mapFile << ": " << ec.message();
+
+  ScopedTimer t1(ctx.totalMapTimer);
+  os << formatMapFile(ctx);
   t1.stop();
 }

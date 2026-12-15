@@ -9,8 +9,11 @@
 #ifndef LLD_COFF_MAPFILE_H
 #define LLD_COFF_MAPFILE_H
 
+#include <string>
+
 namespace lld::coff {
 class COFFLinkerContext;
+std::string formatMapFile(COFFLinkerContext &ctx);
 void writeMapFile(COFFLinkerContext &ctx);
 }
 
