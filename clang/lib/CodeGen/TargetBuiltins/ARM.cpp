@@ -2334,6 +2334,114 @@ Value *CodeGenFunction::EmitARMBuiltinExpr(unsigned BuiltinID,
     return Builder.CreateCall(IA, {Val});
   }
 
+  if (BuiltinID == clang::ARM::BI__cps) {
+    uint64_t Op =
+        E->getArg(0)->EvaluateKnownConstInt(getContext()).getZExtValue();
+    uint64_t Flags =
+        E->getArg(1)->EvaluateKnownConstInt(getContext()).getZExtValue();
+    uint64_t Mode =
+        E->getArg(2)->EvaluateKnownConstInt(getContext()).getZExtValue();
+    std::string Asm;
+    if ((Op == 1 || Op == 2) && (Flags & 7) != 0) {
+      Asm = (Op == 1) ? "cpsie " : "cpsid ";
+      if (Flags & 4) Asm += 'a';
+      if (Flags & 2) Asm += 'i';
+      if (Flags & 1) Asm += 'f';
+      if (Mode)
+        Asm += ", #" + std::to_string(Mode);
+    } else if (Mode) {
+      Asm = "cps #" + std::to_string(Mode);
+    } else {
+      Asm = "nop";
+    }
+    llvm::FunctionType *FTy = llvm::FunctionType::get(VoidTy, false);
+    llvm::InlineAsm *IA =
+        llvm::InlineAsm::get(FTy, Asm, "", /*hasSideEffects=*/true);
+    return Builder.CreateCall(IA);
+  }
+
+  if (BuiltinID == clang::ARM::BI_ReadBankedReg ||
+      BuiltinID == clang::ARM::BI_WriteBankedReg) {
+    bool IsRead = BuiltinID == clang::ARM::BI_ReadBankedReg;
+    uint64_t RegCode = E->getArg(IsRead ? 0 : 1)
+                           ->EvaluateKnownConstInt(getContext())
+                           .getZExtValue();
+    const char *RegName = nullptr;
+    switch (RegCode) {
+    case 0:  RegName = "r8_usr"; break;
+    case 1:  RegName = "r9_usr"; break;
+    case 2:  RegName = "r10_usr"; break;
+    case 3:  RegName = "r11_usr"; break;
+    case 4:  RegName = "r12_usr"; break;
+    case 5:  RegName = "sp_usr"; break;
+    case 6:  RegName = "lr_usr"; break;
+    case 8:  RegName = "r8_fiq"; break;
+    case 9:  RegName = "r9_fiq"; break;
+    case 10: RegName = "r10_fiq"; break;
+    case 11: RegName = "r11_fiq"; break;
+    case 12: RegName = "r12_fiq"; break;
+    case 13: RegName = "sp_fiq"; break;
+    case 14: RegName = "lr_fiq"; break;
+    case 16: RegName = "lr_irq"; break;
+    case 17: RegName = "sp_irq"; break;
+    case 18: RegName = "lr_svc"; break;
+    case 19: RegName = "sp_svc"; break;
+    case 20: RegName = "lr_abt"; break;
+    case 21: RegName = "sp_abt"; break;
+    case 22: RegName = "lr_und"; break;
+    case 23: RegName = "sp_und"; break;
+    case 28: RegName = "lr_mon"; break;
+    case 29: RegName = "sp_mon"; break;
+    case 30: RegName = "elr_hyp"; break;
+    case 31: RegName = "sp_hyp"; break;
+    case 46: RegName = "spsr_fiq"; break;
+    case 48: RegName = "spsr_irq"; break;
+    case 50: RegName = "spsr_svc"; break;
+    case 52: RegName = "spsr_abt"; break;
+    case 54: RegName = "spsr_und"; break;
+    case 60: RegName = "spsr_mon"; break;
+    case 62: RegName = "spsr_hyp"; break;
+    default: llvm_unreachable("invalid banked register code");
+    }
+    bool HasVirt = getTarget().hasFeatureEnabled(
+        getTarget().getTargetOpts().FeatureMap, "virtualization");
+    std::string AsmStr;
+    const char *Constraint;
+    if (HasVirt) {
+      AsmStr = IsRead ? (std::string("mrs $0, ") + RegName)
+                      : (std::string("msr ") + RegName + ", $0");
+      Constraint = IsRead ? "=r" : "r";
+    } else {
+      uint32_t R = static_cast<uint32_t>((RegCode >> 5) & 1u);
+      uint32_t M1 = static_cast<uint32_t>((RegCode >> 4) & 1u);
+      uint32_t M0 = static_cast<uint32_t>(RegCode & 0xFu);
+      if (getTarget().getTriple().isThumb()) {
+        uint32_t Enc = IsRead
+                           ? (0xF3E08020u | (R << 20) | (M0 << 16) | (M1 << 4))
+                           : (0xF3808020u | (R << 20) | (M0 << 8) | (M1 << 4));
+        AsmStr = ".inst.w " + std::to_string(Enc);
+      } else {
+        uint32_t Enc = IsRead
+                           ? (0xE1000200u | (R << 22) | (M0 << 16) | (M1 << 8))
+                           : (0xE120F200u | (R << 22) | (M0 << 16) | (M1 << 8));
+        AsmStr = ".inst " + std::to_string(Enc);
+      }
+      Constraint = IsRead ? "={r0}" : "{r0}";
+    }
+    if (IsRead) {
+      llvm::FunctionType *FTy = llvm::FunctionType::get(Int32Ty, false);
+      llvm::InlineAsm *IA = llvm::InlineAsm::get(FTy, AsmStr, Constraint,
+                                                 /*hasSideEffects=*/true);
+      return Builder.CreateCall(IA);
+    }
+    Value *Val = EmitScalarExpr(E->getArg(0));
+    llvm::FunctionType *FTy =
+        llvm::FunctionType::get(VoidTy, {Int32Ty}, false);
+    llvm::InlineAsm *IA =
+        llvm::InlineAsm::get(FTy, AsmStr, Constraint, /*hasSideEffects=*/true);
+    return Builder.CreateCall(IA, {Val});
+  }
+
   if (BuiltinID == clang::ARM::BI__prefetchw) {
     Value *Address = EmitScalarExpr(E->getArg(0));
     Value *RW = llvm::ConstantInt::get(Int32Ty, 1);

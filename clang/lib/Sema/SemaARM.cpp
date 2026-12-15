@@ -1234,6 +1234,32 @@ bool SemaARM::CheckARMBuiltinFunctionCall(const TargetInfo &TI,
   case ARM::BI_WriteStatusReg:
     return SemaRef.BuiltinConstantArgRange(TheCall, 1, 0, 1) ||
            SemaRef.BuiltinConstantArgRange(TheCall, 2, 0, 15);
+  case ARM::BI__cps:
+    return SemaRef.BuiltinConstantArgRange(TheCall, 0, 0, 3) ||
+           SemaRef.BuiltinConstantArgRange(TheCall, 1, 0, 7) ||
+           SemaRef.BuiltinConstantArgRange(TheCall, 2, 0, 31);
+  case ARM::BI_ReadBankedReg:
+  case ARM::BI_WriteBankedReg: {
+    unsigned RegArg = BuiltinID == ARM::BI_ReadBankedReg ? 0 : 1;
+    if (SemaRef.BuiltinConstantArgRange(TheCall, RegArg, 0, 63))
+      return true;
+    llvm::APSInt Result;
+    if (SemaRef.BuiltinConstantArg(TheCall, RegArg, Result))
+      return true;
+    switch (Result.getZExtValue()) {
+    case 0:  case 1:  case 2:  case 3:  case 4:  case 5:  case 6:
+    case 8:  case 9:  case 10: case 11: case 12: case 13: case 14:
+    case 16: case 17: case 18: case 19: case 20: case 21: case 22: case 23:
+    case 28: case 29: case 30: case 31:
+    case 46: case 48: case 50: case 52: case 54: case 60: case 62:
+      return false;
+    default:
+      SemaRef.Diag(TheCall->getArg(RegArg)->getBeginLoc(),
+                   diag::err_arm_invalid_specialreg)
+          << TheCall->getArg(RegArg)->getSourceRange();
+      return true;
+    }
+  }
   case ARM::BI__swi:
   case ARM::BI__svc:
   case ARM::BI__trap:
