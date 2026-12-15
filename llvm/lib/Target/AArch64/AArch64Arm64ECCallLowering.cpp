@@ -294,6 +294,40 @@ void AArch64Arm64ECCallLowering::getThunkRetType(
   }
 }
 
+static bool collectHomogeneousFPElements(Type *T, Type *&ElementTy,
+                                         uint64_t &ElementCnt) {
+  if (auto *ArrTy = dyn_cast<ArrayType>(T)) {
+    uint64_t N = ArrTy->getNumElements();
+    if (N == 0)
+      return false;
+    uint64_t SubCnt = 0;
+    if (!collectHomogeneousFPElements(ArrTy->getElementType(), ElementTy,
+                                      SubCnt))
+      return false;
+    if (SubCnt > 4 || N > 4 / SubCnt)
+      return false;
+    ElementCnt += N * SubCnt;
+    return ElementCnt <= 4;
+  }
+  if (auto *StructTy = dyn_cast<StructType>(T)) {
+    if (StructTy->getNumElements() == 0)
+      return false;
+    for (Type *Elem : StructTy->elements()) {
+      if (!collectHomogeneousFPElements(Elem, ElementTy, ElementCnt))
+        return false;
+    }
+    return ElementCnt <= 4;
+  }
+  if (!T->isFloatingPointTy())
+    return false;
+  if (!ElementTy)
+    ElementTy = T;
+  else if (ElementTy != T)
+    return false;
+  ++ElementCnt;
+  return ElementCnt <= 4;
+}
+
 ThunkArgInfo AArch64Arm64ECCallLowering::canonicalizeThunkType(
     Type *T, Align Alignment, bool Ret, uint64_t ArgSizeBytes,
     raw_ostream &Out) {
@@ -351,48 +385,55 @@ ThunkArgInfo AArch64Arm64ECCallLowering::canonicalizeThunkType(
 
   auto &DL = M->getDataLayout();
 
+  if (isa<ArrayType>(T) || isa<StructType>(T)) {
+    Type *ElementTy = nullptr;
+    uint64_t ElementCnt = 0;
+    if (collectHomogeneousFPElements(T, ElementTy, ElementCnt) &&
+        ElementTy != nullptr && ElementCnt >= 1) {
+      uint64_t ElementSizePerBytes = DL.getTypeSizeInBits(ElementTy) / 8;
+      uint64_t TotalSizeBytes = ElementCnt * ElementSizePerBytes;
+      if (TotalSizeBytes == DL.getTypeAllocSize(T)) {
+        if (ElementTy->isHalfTy() || ElementTy->isBFloatTy() ||
+            ElementTy->isFloatTy() || ElementTy->isDoubleTy() ||
+            ElementTy->isFP128Ty()) {
+          if (ElementTy->isHalfTy())
+            // Prefix with `llvm` since MSVC doesn't specify `_Float16`
+            Out << "__llvm_H__";
+          else if (ElementTy->isBFloatTy())
+            // Prefix with `llvm` since MSVC doesn't specify `__bf16`
+            Out << "__llvm_BF16__";
+          else if (ElementTy->isFloatTy())
+            Out << "F";
+          else if (ElementTy->isDoubleTy())
+            Out << "D";
+          else if (ElementTy->isFP128Ty())
+            // Prefix with `llvm` since MSVC doesn't specify `_Float128`
+            Out << "__llvm_Q__";
+          if (!(ElementTy->isFloatTy() && TotalSizeBytes == 4))
+            Out << TotalSizeBytes;
+          if (Alignment.value() >= 16 && !Ret)
+            Out << "a" << Alignment.value();
+          Type *CanonicalArm64Ty = ArrayType::get(ElementTy, ElementCnt);
+          if (TotalSizeBytes <= 8) {
+            // Arm64 returns small structs of float/double in float registers;
+            // X64 uses RAX.
+            return bitcast(CanonicalArm64Ty, TotalSizeBytes);
+          } else {
+            // Struct is passed directly on Arm64, but indirectly on X64.
+            return pointerIndirection(CanonicalArm64Ty);
+          }
+        } else {
+          report_fatal_error(
+              "Only half, bfloat16, float, double, and fp128 are supported "
+              "for ARM64EC thunks");
+        }
+      }
+    }
+  }
+
   if (auto *StructTy = dyn_cast<StructType>(T))
     if (StructTy->getNumElements() == 1)
       T = StructTy->getElementType(0);
-
-  if (T->isArrayTy()) {
-    Type *ElementTy = T->getArrayElementType();
-    uint64_t ElementCnt = T->getArrayNumElements();
-    uint64_t ElementSizePerBytes = DL.getTypeSizeInBits(ElementTy) / 8;
-    uint64_t TotalSizeBytes = ElementCnt * ElementSizePerBytes;
-    if (ElementTy->isHalfTy() || ElementTy->isBFloatTy() ||
-        ElementTy->isFloatTy() || ElementTy->isDoubleTy() ||
-        ElementTy->isFP128Ty()) {
-      if (ElementTy->isHalfTy())
-        // Prefix with `llvm` since MSVC doesn't specify `_Float16`
-        Out << "__llvm_H__";
-      else if (ElementTy->isBFloatTy())
-        // Prefix with `llvm` since MSVC doesn't specify `__bf16`
-        Out << "__llvm_BF16__";
-      else if (ElementTy->isFloatTy())
-        Out << "F";
-      else if (ElementTy->isDoubleTy())
-        Out << "D";
-      else if (ElementTy->isFP128Ty())
-        // Prefix with `llvm` since MSVC doesn't specify `_Float128`
-        Out << "__llvm_Q__";
-      Out << TotalSizeBytes;
-      if (Alignment.value() >= 16 && !Ret)
-        Out << "a" << Alignment.value();
-      if (TotalSizeBytes <= 8) {
-        // Arm64 returns small structs of float/double in float registers;
-        // X64 uses RAX.
-        return bitcast(T, TotalSizeBytes);
-      } else {
-        // Struct is passed directly on Arm64, but indirectly on X64.
-        return pointerIndirection(T);
-      }
-    } else if (ElementTy->isFloatingPointTy()) {
-      report_fatal_error(
-          "Only half, bfloat16, float, double, and fp128 are supported "
-          "for ARM64EC thunks");
-    }
-  }
 
   if ((T->isIntegerTy() || T->isPointerTy()) && DL.getTypeSizeInBits(T) <= 64) {
     Out << "i8";
