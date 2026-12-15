@@ -194,6 +194,13 @@ int main(int Argc, const char **Argv) {
   WindowsResourceCOFFOptions COFFOpts;
   COFFOpts.ReadOnly = InputArgs.hasArg(OPT_READONLY);
   COFFOpts.FoldDups = InputArgs.hasArg(OPT_FOLDDUPS);
+  std::vector<std::string> DefinedSymbols =
+      InputArgs.getAllArgValues(OPT_DEFINE);
+  for (const std::string &Sym : DefinedSymbols) {
+    if (Sym.empty())
+      reportError("Empty symbol name in /DEFINE:.\n");
+  }
+  COFFOpts.DefinedSymbols = DefinedSymbols;
 
   std::unique_ptr<MemoryBuffer> OutputBuffer =
       error(llvm::object::writeWindowsResourceCOFF(MachineType, Parser,

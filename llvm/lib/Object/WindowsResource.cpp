@@ -12,6 +12,7 @@
 
 #include "llvm/Object/WindowsResource.h"
 #include "llvm/ADT/StringMap.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/Object/COFF.h"
 #include "llvm/Object/WindowsMachineFlag.h"
 #include "llvm/Support/FormatVariadic.h"
@@ -629,6 +630,9 @@ private:
   const ArrayRef<std::vector<uint8_t>> Data;
   std::vector<uint32_t> UniqueDataIndices;
   std::vector<uint32_t> DataToUniqueIndex;
+  std::vector<std::string> DefinedSymbols;
+  std::vector<uint32_t> COFFStringTableOffsets;
+  uint32_t COFFStringTableSize = 4;
   uint64_t FileSize;
   uint32_t SymbolTableOffset;
   uint32_t SectionOneSize;
@@ -667,6 +671,12 @@ WindowsResourceCOFFWriter::WindowsResourceCOFFWriter(
     }
   }
 
+  StringSet<> SeenDefined;
+  for (const std::string &Sym : Options.DefinedSymbols) {
+    if (!Sym.empty() && SeenDefined.insert(Sym).second)
+      DefinedSymbols.push_back(Sym);
+  }
+
   performFileLayout();
 
   OutputBuffer = WritableMemoryBuffer::getNewMemBuffer(
@@ -690,7 +700,19 @@ void WindowsResourceCOFFWriter::performFileLayout() {
   FileSize += 4 * COFF::Symbol16Size; // symbol + aux for each section.
   FileSize += UniqueDataIndices.size() *
               COFF::Symbol16Size; // 1 symbol per unique payload.
-  FileSize += 4;                  // four null bytes for the string table.
+  FileSize += DefinedSymbols.size() * COFF::Symbol16Size; // /DEFINE: symbols.
+
+  COFFStringTableSize = 4; // 4-byte length prefix for COFF string table.
+  COFFStringTableOffsets.reserve(DefinedSymbols.size());
+  for (const std::string &Sym : DefinedSymbols) {
+    if (Sym.size() > COFF::NameSize) {
+      COFFStringTableOffsets.push_back(COFFStringTableSize);
+      COFFStringTableSize += static_cast<uint32_t>(Sym.size() + 1);
+    } else {
+      COFFStringTableOffsets.push_back(0);
+    }
+  }
+  FileSize += COFFStringTableSize;
 }
 
 void WindowsResourceCOFFWriter::performSectionOneLayout() {
@@ -760,9 +782,10 @@ void WindowsResourceCOFFWriter::writeCOFFHeader(uint32_t TimeDateStamp) {
   Header->NumberOfSections = 2;
   Header->TimeDateStamp = TimeDateStamp;
   Header->PointerToSymbolTable = SymbolTableOffset;
-  // One symbol for every unique resource payload plus 2 for each section and
-  // 1 for @feat.00.
-  Header->NumberOfSymbols = UniqueDataIndices.size() + 5;
+  // One symbol for every unique resource payload, plus /DEFINE: symbols,
+  // plus 2 for each section and 1 for @feat.00.
+  Header->NumberOfSymbols =
+      UniqueDataIndices.size() + DefinedSymbols.size() + 5;
   Header->SizeOfOptionalHeader = 0;
   // cvtres.exe sets 32BIT_MACHINE even for 64-bit machine types. Match it.
   Header->Characteristics = COFF::IMAGE_FILE_32BIT_MACHINE;
@@ -895,12 +918,44 @@ void WindowsResourceCOFFWriter::writeSymbolTable() {
     Symbol->NumberOfAuxSymbols = 0;
     CurrentOffset += sizeof(coff_symbol16);
   }
+
+  // Write External Absolute symbols specified via /DEFINE:.
+  for (size_t I = 0; I < DefinedSymbols.size(); ++I) {
+    StringRef SymName = DefinedSymbols[I];
+    Symbol = reinterpret_cast<coff_symbol16 *>(BufferStart + CurrentOffset);
+    if (SymName.size() <= COFF::NameSize) {
+      coffnamecpy(Symbol->Name.ShortName, SymName);
+    } else {
+      Symbol->Name.Offset.Zeroes = 0;
+      Symbol->Name.Offset.Offset = COFFStringTableOffsets[I];
+    }
+    Symbol->Value = 0;
+    Symbol->SectionNumber = static_cast<uint16_t>(COFF::IMAGE_SYM_ABSOLUTE);
+    Symbol->Type = COFF::IMAGE_SYM_DTYPE_NULL;
+    Symbol->StorageClass = COFF::IMAGE_SYM_CLASS_EXTERNAL;
+    Symbol->NumberOfAuxSymbols = 0;
+    CurrentOffset += sizeof(coff_symbol16);
+  }
 }
 
 void WindowsResourceCOFFWriter::writeStringTable() {
-  // Just 4 null bytes for the string table.
-  auto COFFStringTable = reinterpret_cast<void *>(BufferStart + CurrentOffset);
-  memset(COFFStringTable, 0, 4);
+  if (COFFStringTableSize == 4) {
+    // Just 4 null bytes for an empty string table.
+    auto COFFStringTable =
+        reinterpret_cast<void *>(BufferStart + CurrentOffset);
+    memset(COFFStringTable, 0, 4);
+    return;
+  }
+
+  support::endian::write32le(BufferStart + CurrentOffset, COFFStringTableSize);
+  CurrentOffset += 4;
+  for (const std::string &Sym : DefinedSymbols) {
+    if (Sym.size() > COFF::NameSize) {
+      memcpy(BufferStart + CurrentOffset, Sym.data(), Sym.size());
+      CurrentOffset += Sym.size();
+      BufferStart[CurrentOffset++] = '\0';
+    }
+  }
 }
 
 void WindowsResourceCOFFWriter::writeDirectoryTree() {

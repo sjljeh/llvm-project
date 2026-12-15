@@ -1,4 +1,4 @@
-# Test /FOLDDUPS and default writable vs /READONLY .rsrc sections.
+# Test /DEFINE, /FOLDDUPS, and default writable vs /READONLY .rsrc sections.
 
 RUN: rm -rf %t && split-file %s %t
 RUN: llvm-rc /fo %t/dups.res %t/dups.rc
@@ -30,8 +30,8 @@ DEFAULT:      Name: $R000000
 DEFAULT:      Name: $R000001
 DEFAULT:      Name: $R000002
 
-# /READONLY + /FOLDDUPS folds identical payloads and emits read-only sections.
-RUN: llvm-cvtres /machine:X64 /READONLY /FOLDDUPS /out:%t/folded.obj %t/dups.res
+# /READONLY + /FOLDDUPS + /DEFINE (both short <=8 and long >8 symbol names).
+RUN: llvm-cvtres /machine:X64 /READONLY /FOLDDUPS /DEFINE:SHORTSYM /DEFINE:MY_LONG_RES_SYM /out:%t/folded.obj %t/dups.res
 RUN: llvm-readobj -S -r --symbols --coff-resources %t/folded.obj | FileCheck %s --check-prefix=FOLDED
 
 FOLDED:      Name: .rsrc$01
@@ -54,6 +54,18 @@ FOLDED-NEXT: ]
 FOLDED:      Name: $R000000
 FOLDED:      Name: $R000001
 FOLDED-NOT:  Name: $R000002
+FOLDED:      Name: SHORTSYM
+FOLDED-NEXT: Value: 0
+FOLDED-NEXT: Section: IMAGE_SYM_ABSOLUTE (-1)
+FOLDED-NEXT: BaseType: Null (0x0)
+FOLDED-NEXT: ComplexType: Null (0x0)
+FOLDED-NEXT: StorageClass: External (0x2)
+FOLDED:      Name: MY_LONG_RES_SYM
+FOLDED-NEXT: Value: 0
+FOLDED-NEXT: Section: IMAGE_SYM_ABSOLUTE (-1)
+FOLDED-NEXT: BaseType: Null (0x0)
+FOLDED-NEXT: ComplexType: Null (0x0)
+FOLDED-NEXT: StorageClass: External (0x2)
 FOLDED:      Total Number of Resources: 3
 
 #--- dups.rc
