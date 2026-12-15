@@ -26,6 +26,7 @@
 #include "llvm/ADT/StringSet.h"
 #include "llvm/BinaryFormat/COFF.h"
 #include "llvm/DebugInfo/PDB/Native/RawTypes.h"
+#include "llvm/IR/Mangler.h"
 #include "llvm/MC/StringTableBuilder.h"
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/FileOutputBuffer.h"
@@ -2638,6 +2639,39 @@ void Writer::createGuardCFTables() {
     for (Export &e : symtab.exports)
       maybeAddAddressTakenFunction(addressTakenSyms, e.sym);
   });
+
+  // On ARM64EC, link.exe also lists the x64 entry thunks of the entry point
+  // and exports, and the import check thunks and their exit thunks, which
+  // may be called indirectly.
+  if (ctx.hybridSymtab) {
+    SymbolTable &ecSymtab = ctx.symtab;
+    auto addExpThunk = [&](Symbol *s) {
+      if (!s)
+        return;
+      StringRef name = s->getName();
+      if (name.starts_with("EXP+")) {
+        if (auto *d = dyn_cast<Defined>(s); d && d->isLive())
+          addSymbolToRVASet(addressTakenSyms, d);
+        return;
+      }
+      std::optional<std::string> mangled = getArm64ECMangledFunctionName(name);
+      Symbol *thunk =
+          ecSymtab.find("EXP+" + (mangled ? StringRef(*mangled) : name).str());
+      if (auto *d = dyn_cast_or_null<Defined>(thunk); d && d->isLive())
+        addSymbolToRVASet(addressTakenSyms, d);
+    };
+    addExpThunk(ecSymtab.entry);
+    for (Export &e : ecSymtab.exports)
+      if (!e.data)
+        addExpThunk(e.sym);
+    for (ImportFile *file : ctx.importFileInstances)
+      if (file->live && file->impchkThunk) {
+        addressTakenSyms.insert({file->impchkThunk, 0});
+        if (auto *exitThunk =
+                dyn_cast_or_null<Defined>(file->impchkThunk->exitThunk))
+          addSymbolToRVASet(addressTakenSyms, exitThunk);
+      }
+  }
 
   // For each entry in the .giats table, check if it has a corresponding load
   // thunk (e.g. because the DLL that defines it will be delay-loaded) and, if
