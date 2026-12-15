@@ -9764,7 +9764,7 @@ def _SLASH_execution_charset : CLCompileJoined<"execution-charset:">,
   HelpText<"Set runtime encoding, supports only UTF-8">,
   Alias<fexec_charset_EQ>;
 def _SLASH_std : CLCompileJoined<"std:">,
-  HelpText<"Set language version (c++14,c++17,c++20,c++23preview,c++26preview,c++latest,c11,c17)">;
+  HelpText<"Set language version (c++14,c++17,c++20,c++23,c++23preview,c++26preview,c++latest,c11,c17,clatest)">;
 def _SLASH_U : CLJoinedOrSeparate<"U">, HelpText<"Undefine macro">,
   MetaVarName<"<macro>">, Alias<U>;
 def _SLASH_validate_charset : CLFlag<"validate-charset">,
@@ -9911,12 +9911,26 @@ def _SLASH_arch : CLCompileJoined<"arch:">,
   HelpText<"Set architecture for code generation">;
 def _SLASH_feature : CLCompileJoined<"feature:">,
   HelpText<"Enable target architecture features (e.g., APX on x64, sme/cssc/faminmax/lse/rcpc/rcpc2 on ARM64)">;
+def _SLASH_templateDepth : CLCompileJoined<"templateDepth:">,
+  HelpText<"Set maximum template instantiation depth">, MetaVarName<"<N>">,
+  Alias<ftemplate_depth_EQ>;
+def _SLASH_limitTemplateNotes : CLCompileJoined<"limitTemplateNotes:">,
+  HelpText<"Set maximum number of template instantiation notes">,
+  MetaVarName<"<N>">, Alias<ftemplate_backtrace_limit_EQ>;
 def _SLASH_forceInterlockedFunctions : CLFlag<"forceInterlockedFunctions">,
   HelpText<"Generate out-of-line atomic helper calls on ARM64">,
   Alias<moutline_atomics>;
 def _SLASH_forceInterlockedFunctions_ : CLFlag<"forceInterlockedFunctions-">,
   HelpText<"Disable out-of-line atomic helper calls on ARM64">,
   Alias<mno_outline_atomics>;
+def _SLASH_fsanitize_coverage_ignorelist
+    : Option<["/"], "fsanitize-coverage-ignorelist=", KIND_JOINED>,
+      Group<cl_Group>, Flags<[NoXarchOption]>, Visibility<[CLOption]>,
+      Alias<fsanitize_coverage_ignorelist>;
+def _SLASH_Zc_cmath : CLFlag<"Zc:cmath">,
+  HelpText<"Enable C++23 constexpr <cmath> support">;
+def _SLASH_Zc_cmath_ : CLFlag<"Zc:cmath-">,
+  HelpText<"Disable C++23 constexpr <cmath> support">;
 def _SLASH_vlen : CLFlag<"vlen">,
   HelpText<"Set default vector length for autovectorization and other optimizations">;
 def _SLASH_vlen_EQ_256 : CLFlag<"vlen=256">,
@@ -10096,11 +10110,20 @@ def _SLASH_cgthreads : CLIgnoredJoined<"cgthreads">;
 def _SLASH_d2FastFail : CLIgnoredFlag<"d2FastFail">;
 def _SLASH_d2Zi_PLUS : CLIgnoredFlag<"d2Zi+">;
 def _SLASH_errorReport : CLIgnoredJoined<"errorReport">;
+def _SLASH_fastfail : CLIgnoredFlag<"fastfail">;
+def _SLASH_fastfail_ : CLIgnoredFlag<"fastfail-">;
 def _SLASH_FC : CLIgnoredFlag<"FC">;
 def _SLASH_Fd : CLIgnoredJoined<"Fd">;
 def _SLASH_FS : CLIgnoredFlag<"FS">;
+def _SLASH_Gu : CLIgnoredFlag<"Gu">;
+def _SLASH_Gu_ : CLIgnoredFlag<"Gu-">;
+def _SLASH_jumptablerdata : CLIgnoredFlag<"jumptablerdata">;
 def _SLASH_kernel_ : CLIgnoredFlag<"kernel-">;
 def _SLASH_nologo : CLIgnoredFlag<"nologo">;
+def _SLASH_presetPadding : CLIgnoredFlag<"presetPadding">;
+def _SLASH_presetPadding_ : CLIgnoredFlag<"presetPadding-">;
+def _SLASH_Qspectre_jmp : CLIgnoredFlag<"Qspectre-jmp">;
+def _SLASH_Qspectre_jmp_ : CLIgnoredFlag<"Qspectre-jmp-">;
 def _SLASH_RTC : CLIgnoredJoined<"RTC">;
 def _SLASH_sdl : CLIgnoredFlag<"sdl">;
 def _SLASH_sdl_ : CLIgnoredFlag<"sdl-">;
@@ -10109,8 +10132,16 @@ def _SLASH_utf8 : CLIgnoredFlag<"utf-8">,
 def _SLASH_w : CLIgnoredJoined<"w">;
 def _SLASH_Wv_ : CLIgnoredJoined<"Wv">;
 def _SLASH_Zc___cplusplus : CLIgnoredFlag<"Zc:__cplusplus">;
+def _SLASH_Zc___if_exists : CLIgnoredFlag<"Zc:__if_exists">;
+def _SLASH_Zc___if_exists_ : CLIgnoredFlag<"Zc:__if_exists-">;
+def _SLASH_Zc___super : CLIgnoredFlag<"Zc:__super">;
+def _SLASH_Zc___super_ : CLIgnoredFlag<"Zc:__super-">;
 def _SLASH_Zc_auto : CLIgnoredFlag<"Zc:auto">;
 def _SLASH_Zc_forScope : CLIgnoredFlag<"Zc:forScope">;
+def _SLASH_Zc_functionToObjectPtr : CLIgnoredFlag<"Zc:functionToObjectPtr">;
+def _SLASH_Zc_functionToObjectPtr_ : CLIgnoredFlag<"Zc:functionToObjectPtr-">;
+def _SLASH_Zc_immediateEscalation : CLIgnoredFlag<"Zc:immediateEscalation">;
+def _SLASH_Zc_immediateEscalation_ : CLIgnoredFlag<"Zc:immediateEscalation-">;
 def _SLASH_Zc_inline : CLIgnoredFlag<"Zc:inline">;
 def _SLASH_Zc_rvalueCast : CLIgnoredFlag<"Zc:rvalueCast">;
 def _SLASH_Zc_ternary : CLIgnoredFlag<"Zc:ternary">;
