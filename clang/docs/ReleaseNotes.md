@@ -326,6 +326,10 @@ features cannot lower the translation-unit ABI level;
   destructor are now passed directly by value (with callee destruction) matching
   MSVC. `-fclang-abi-compat=23` restores the previous indirect passing.
 
+- On native Windows ARM64, `__vectorcall` now preserves `'Q'` calling-convention
+  mangling while lowering to the standard ARM64 C calling convention, matching
+  MSVC. `-fclang-abi-compat=23` restores `'A'` (`__cdecl`) mangling.
+
 
 ### AST Dumping Potentially Breaking Changes
 

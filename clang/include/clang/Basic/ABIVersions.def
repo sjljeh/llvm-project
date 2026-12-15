@@ -202,6 +202,8 @@ ABI_VER_MAJOR(22)
 ///     methods.
 ///   - On Windows ARM32, pass records with a trivial copy constructor and
 ///     non-trivial destructor indirectly rather than directly by value.
+///   - On native Windows ARM64, mangle `__vectorcall` with `'A'` (`__cdecl`)
+///     instead of `'Q'`.
 ABI_VER_MAJOR(23)
 
 /// Conform to the underlying platform's C and C++ ABIs as closely as we can.

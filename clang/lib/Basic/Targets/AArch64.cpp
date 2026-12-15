@@ -1851,9 +1851,7 @@ TargetInfo::CallingConvCheckResult
 WindowsARM64TargetInfo::checkCallingConvention(CallingConv CC) const {
   switch (CC) {
   case CC_X86VectorCall:
-    if (getTriple().isWindowsArm64EC())
-      return CCCR_OK;
-    return CCCR_Ignore;
+    return CCCR_OK;
   case CC_X86StdCall:
   case CC_X86ThisCall:
   case CC_X86FastCall:
