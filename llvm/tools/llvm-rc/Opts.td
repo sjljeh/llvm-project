@@ -14,6 +14,7 @@ class F<string name, string help> : Flag<["/", "-"], name>, HelpText<help>;
 
 class F_nodoc<string name> : Flag<["/", "-"], name>;
 class S_nodoc<string name> : Separate<["/", "-"], name>;
+class JS_nodoc<string name> : JoinedOrSeparate<["/", "-"], name>;
 
 def fileout : JS<"FO", "Change the output file location.">;
 
@@ -21,7 +22,7 @@ def define : JS<"D", "Define a symbol for the C preprocessor.">;
 def undef : JS<"U", "Undefine a symbol for the C preprocessor.">;
 
 def lang_id : JS<"L", "Set the default language identifier.">;
-def lang_name : S<"LN", "Set the default language name.">;
+def lang_name : JS<"LN", "Set the default language name.">;
 
 def includepath : JS<"I", "Add an include path.">;
 def noinclude : F<"X", "Ignore 'include' variable.">;
@@ -60,15 +61,19 @@ def _HASH_HASH_HASH : F_nodoc<"###">;
 
 def nologo : F_nodoc<"NOLOGO">;
 def r : F_nodoc<"R">;
-def sl : F_nodoc<"SL">;
+def sl : JS_nodoc<"SL">;
 
 // (Codepages support.)
 def w : F_nodoc<"W">;
+def utf8_only : F_nodoc<"8">;
+
+// (Font substitution.)
+def font_sub : JS_nodoc<"Z">;
 
 // (Support of MUI and similar.)
 def fm : S_nodoc<"FM">;
 def q : S_nodoc<"Q">;
-def g : F_nodoc<"G">;
-def gn : F_nodoc<"GN">;
+def g : S_nodoc<"G">;
+def gn : JS_nodoc<"GN">;
 def g1 : F_nodoc<"G1">;
-def g2 : F_nodoc<"G2">;
+def g2 : JS_nodoc<"G2">;
