@@ -76,6 +76,13 @@ protected:
 public:
   /// state management
   void reset() override;
+  bool popSection() override {
+    if (!MCStreamer::popSection())
+      return false;
+    if (!CurFrag)
+      FragSpace = 0;
+    return true;
+  }
 
   /// Object streamers require the integrated assembler.
   bool isIntegratedAssemblerRequired() const override { return true; }

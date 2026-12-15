@@ -25,6 +25,7 @@ add_llvm_unittest(MCTests
   DXContainerWriterTest.cpp
   MCInstPrinter.cpp
   MCPseudoProbeTest.cpp
+  MCStreamerTest.cpp
   StringTableBuilderTest.cpp
   TargetRegistry.cpp
   MCDisassemblerTest.cpp
