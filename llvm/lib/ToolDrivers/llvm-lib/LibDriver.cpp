@@ -26,6 +26,7 @@
 #include "llvm/Object/COFFModuleDefinition.h"
 #include "llvm/Object/SymbolicFile.h"
 #include "llvm/Object/WindowsMachineFlag.h"
+#include "llvm/Object/WindowsResource.h"
 #include "llvm/Option/Arg.h"
 #include "llvm/Option/ArgList.h"
 #include "llvm/Option/OptTable.h"
@@ -642,6 +643,24 @@ parseExportOption(StringRef Spec, COFF::MachineTypes Machine) {
   return E;
 }
 
+static Expected<std::unique_ptr<MemoryBuffer>>
+convertResToCOFF(MemoryBufferRef MB, COFF::MachineTypes Machine) {
+  Expected<std::unique_ptr<WindowsResource>> WR =
+      WindowsResource::createWindowsResource(MB);
+  if (!WR)
+    return WR.takeError();
+
+  WindowsResourceParser Parser;
+  std::vector<std::string> Duplicates;
+  if (Error E = Parser.parse(WR->get(), Duplicates))
+    return std::move(E);
+  if (!Duplicates.empty())
+    return createStringError(inconvertibleErrorCode(), "%s",
+                             Duplicates.front().c_str());
+
+  return writeWindowsResourceCOFF(Machine, Parser, /*TimeDateStamp=*/0);
+}
+
 int llvm::libDriverMain(ArrayRef<const char *> ArgsArr) {
   BumpPtrAllocator Alloc;
   StringSaver Saver(Alloc);
@@ -956,6 +975,30 @@ int llvm::libDriverMain(ArrayRef<const char *> ArgsArr) {
 
     // Take the ownership of the file buffer to keep the file open.
     MBs.push_back(std::move(*MOrErr));
+  }
+
+  // Convert any Windows .res inputs to COFF .obj files in memory so they match
+  // lib.exe behavior (after LibMachine has been inferred from any .obj inputs).
+  COFF::MachineTypes ResMachine =
+      LibMachine != COFF::IMAGE_FILE_MACHINE_UNKNOWN
+          ? LibMachine
+          : COFF::IMAGE_FILE_MACHINE_AMD64;
+  for (NewArchiveMember &Member : Members) {
+    if (identify_magic(Member.Buf->getBuffer()) !=
+        file_magic::windows_resource)
+      continue;
+    Expected<std::unique_ptr<MemoryBuffer>> COFFBuf =
+        convertResToCOFF(Member.Buf->getMemBufferRef(), ResMachine);
+    if (!COFFBuf) {
+      handleAllErrors(COFFBuf.takeError(), [&](const ErrorInfoBase &EIB) {
+        llvm::errs() << Member.MemberName << ": " << EIB.message() << "\n";
+      });
+      return 1;
+    }
+    StringRef OrigName = Saver.save(Member.MemberName);
+    Member = NewArchiveMember((*COFFBuf)->getMemBufferRef());
+    Member.MemberName = OrigName;
+    MBs.push_back(std::move(*COFFBuf));
   }
 
   // Handle /REMOVE:membername
