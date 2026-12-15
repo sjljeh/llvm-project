@@ -671,6 +671,8 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
 - Added `[[msvc::musttail]]`, `[[msvc::flatten]]`, and `[[msvc::lifetimebound]]`
   attribute spellings.
 
+- Added `[[msvc::intrinsic]]` attribute spelling for `always_inline`.
+
 ### Improvements to Clang's diagnostics
 
 - Errors for invalid element types during instantiation of an `ext_vector_type`

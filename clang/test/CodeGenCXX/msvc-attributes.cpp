@@ -16,6 +16,16 @@ int test_musttail(int x) {
   return callee(x);
 }
 
+// [[msvc::intrinsic]] forces inlining of test_intrinsic into use_intrinsic even at -O0.
+[[msvc::intrinsic]] inline int test_intrinsic(int x) {
+  return x + 1;
+}
+
+// CHECK-LABEL: define dso_local noundef i32 @"?use_intrinsic@@YAHH@Z"
+// CHECK-NOT: call {{.*}}test_intrinsic
+// CHECK: add {{(nsw )?}}i32 {{.*}}, 1
+int use_intrinsic(int x) { return test_intrinsic(x); }
+
 const int &test_lifetimebound(const int &x [[msvc::lifetimebound]]) {
   return x;
 }
