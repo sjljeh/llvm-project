@@ -64,6 +64,13 @@ public:
   std::vector<ImportFile *> importFileInstances;
   std::int64_t consumedInputsSize = 0;
 
+  // When .tls is merged into another section, section-relative relocations
+  // against TLS data stay relative to the TLS template; tlsTemplateSection
+  // stands in for the .tls section.
+  llvm::DenseSet<Chunk *> mergedTlsChunks;
+  Chunk *tlsTemplateStart = nullptr;
+  OutputSection *tlsTemplateSection = nullptr;
+
   MergeChunk *mergeChunkInstances[Log2MaxSectionAlignment + 1] = {};
 
   /// All sources of type information in the program.
