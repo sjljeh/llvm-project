@@ -10,6 +10,7 @@
 #define LLD_COFF_CONFIG_H
 
 #include "lld/Common/ErrorHandler.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVector.h"
@@ -353,6 +354,8 @@ struct Configuration {
   bool warnStdcallFixup = true;
   bool warnImportedDllMain = true;
   bool warnLargeImage = true;
+  llvm::DenseSet<uint32_t> ignoredWarnings;
+  llvm::DenseSet<uint32_t> fatalWarningCodes;
   bool incremental = true;
   bool integrityCheck = false;
   bool killAt = false;
@@ -409,6 +412,10 @@ COFFSyncStream Msg(COFFLinkerContext &ctx);
 
 // Report a warning. Upgraded to an error if /WX is specified.
 COFFSyncStream Warn(COFFLinkerContext &ctx);
+
+// Report a numbered LNK warning. Suppressed by /IGNORE:<code>, or upgraded to
+// an error if /WX or /WX:<code> is specified.
+COFFSyncStream Warn(COFFLinkerContext &ctx, uint32_t code);
 
 // Report an error that will suppress the output file generation.
 COFFSyncStream Err(COFFLinkerContext &ctx);
