@@ -2999,7 +2999,11 @@ static void ARMEmitUnwindCode(MCStreamer &streamer,
     break;
   case Win64EH::UOP_AllocHuge:
     assert((inst.Offset & 3) == 0);
-    assert(inst.Offset / 4 <= 0xffffff);
+    if (inst.Offset / 4 > 0xffffff) {
+      streamer.getContext().reportError(
+          SMLoc(), "stack allocation size exceeds ARMNT 24-bit unwind limit");
+      return;
+    }
     w = inst.Offset / 4;
     streamer.emitInt8(0xf8);
     streamer.emitInt8((w >> 16) & 0xff);
@@ -3016,7 +3020,11 @@ static void ARMEmitUnwindCode(MCStreamer &streamer,
     break;
   case Win64EH::UOP_WideAllocHuge:
     assert((inst.Offset & 3) == 0);
-    assert(inst.Offset / 4 <= 0xffffff);
+    if (inst.Offset / 4 > 0xffffff) {
+      streamer.getContext().reportError(
+          SMLoc(), "stack allocation size exceeds ARMNT 24-bit unwind limit");
+      return;
+    }
     w = inst.Offset / 4;
     streamer.emitInt8(0xfa);
     streamer.emitInt8((w >> 16) & 0xff);
