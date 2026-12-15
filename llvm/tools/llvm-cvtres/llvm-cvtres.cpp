@@ -193,6 +193,7 @@ int main(int Argc, const char **Argv) {
 
   WindowsResourceCOFFOptions COFFOpts;
   COFFOpts.ReadOnly = InputArgs.hasArg(OPT_READONLY);
+  COFFOpts.FoldDups = InputArgs.hasArg(OPT_FOLDDUPS);
 
   std::unique_ptr<MemoryBuffer> OutputBuffer =
       error(llvm::object::writeWindowsResourceCOFF(MachineType, Parser,

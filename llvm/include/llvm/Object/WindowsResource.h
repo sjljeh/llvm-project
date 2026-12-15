@@ -261,6 +261,7 @@ private:
 
 struct WindowsResourceCOFFOptions {
   bool ReadOnly = false;
+  bool FoldDups = false;
 };
 
 LLVM_ABI Expected<std::unique_ptr<MemoryBuffer>>

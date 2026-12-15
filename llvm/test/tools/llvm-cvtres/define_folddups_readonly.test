@@ -1,11 +1,11 @@
-# Test default writable vs /READONLY .rsrc sections.
+# Test /FOLDDUPS and default writable vs /READONLY .rsrc sections.
 
 RUN: rm -rf %t && split-file %s %t
 RUN: llvm-rc /fo %t/dups.res %t/dups.rc
 
-# Default: .rsrc$01 and .rsrc$02 are writable (0xC0000040).
+# Default: .rsrc$01 and .rsrc$02 are writable (0xC0000040), payloads are not folded.
 RUN: llvm-cvtres /machine:X64 /out:%t/default.obj %t/dups.res
-RUN: llvm-readobj -S %t/default.obj | FileCheck %s --check-prefix=DEFAULT
+RUN: llvm-readobj -S -r --symbols %t/default.obj | FileCheck %s --check-prefix=DEFAULT
 
 DEFAULT:      Name: .rsrc$01
 DEFAULT:      Characteristics [ (0xC0000040)
@@ -19,21 +19,42 @@ DEFAULT-NEXT:   IMAGE_SCN_CNT_INITIALIZED_DATA (0x40)
 DEFAULT-NEXT:   IMAGE_SCN_MEM_READ (0x40000000)
 DEFAULT-NEXT:   IMAGE_SCN_MEM_WRITE (0x80000000)
 DEFAULT-NEXT: ]
+DEFAULT:      Relocations [
+DEFAULT-NEXT:   Section (1) .rsrc$01 {
+DEFAULT-NEXT:     0x{{[0-9A-F]+}} IMAGE_REL_AMD64_ADDR32NB $R000000
+DEFAULT-NEXT:     0x{{[0-9A-F]+}} IMAGE_REL_AMD64_ADDR32NB $R000001
+DEFAULT-NEXT:     0x{{[0-9A-F]+}} IMAGE_REL_AMD64_ADDR32NB $R000002
+DEFAULT-NEXT:   }
+DEFAULT-NEXT: ]
+DEFAULT:      Name: $R000000
+DEFAULT:      Name: $R000001
+DEFAULT:      Name: $R000002
 
-# /READONLY makes .rsrc$01 and .rsrc$02 read-only (0x40000040).
-RUN: llvm-cvtres /machine:X64 /READONLY /out:%t/readonly.obj %t/dups.res
-RUN: llvm-readobj -S %t/readonly.obj | FileCheck %s --check-prefix=READONLY
+# /READONLY + /FOLDDUPS folds identical payloads and emits read-only sections.
+RUN: llvm-cvtres /machine:X64 /READONLY /FOLDDUPS /out:%t/folded.obj %t/dups.res
+RUN: llvm-readobj -S -r --symbols --coff-resources %t/folded.obj | FileCheck %s --check-prefix=FOLDED
 
-READONLY:      Name: .rsrc$01
-READONLY:      Characteristics [ (0x40000040)
-READONLY-NEXT:   IMAGE_SCN_CNT_INITIALIZED_DATA (0x40)
-READONLY-NEXT:   IMAGE_SCN_MEM_READ (0x40000000)
-READONLY-NEXT: ]
-READONLY:      Name: .rsrc$02
-READONLY:      Characteristics [ (0x40000040)
-READONLY-NEXT:   IMAGE_SCN_CNT_INITIALIZED_DATA (0x40)
-READONLY-NEXT:   IMAGE_SCN_MEM_READ (0x40000000)
-READONLY-NEXT: ]
+FOLDED:      Name: .rsrc$01
+FOLDED:      Characteristics [ (0x40000040)
+FOLDED-NEXT:   IMAGE_SCN_CNT_INITIALIZED_DATA (0x40)
+FOLDED-NEXT:   IMAGE_SCN_MEM_READ (0x40000000)
+FOLDED-NEXT: ]
+FOLDED:      Name: .rsrc$02
+FOLDED:      Characteristics [ (0x40000040)
+FOLDED-NEXT:   IMAGE_SCN_CNT_INITIALIZED_DATA (0x40)
+FOLDED-NEXT:   IMAGE_SCN_MEM_READ (0x40000000)
+FOLDED-NEXT: ]
+FOLDED:      Relocations [
+FOLDED-NEXT:   Section (1) .rsrc$01 {
+FOLDED-NEXT:     0x{{[0-9A-F]+}} IMAGE_REL_AMD64_ADDR32NB $R000000
+FOLDED-NEXT:     0x{{[0-9A-F]+}} IMAGE_REL_AMD64_ADDR32NB $R000000
+FOLDED-NEXT:     0x{{[0-9A-F]+}} IMAGE_REL_AMD64_ADDR32NB $R000001
+FOLDED-NEXT:   }
+FOLDED-NEXT: ]
+FOLDED:      Name: $R000000
+FOLDED:      Name: $R000001
+FOLDED-NOT:  Name: $R000002
+FOLDED:      Total Number of Resources: 3
 
 #--- dups.rc
 101 RCDATA { "IDENTICAL_PAYLOAD_DATA" }
