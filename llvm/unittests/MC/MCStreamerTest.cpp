@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/BinaryFormat/COFF.h"
 #include "llvm/MC/MCAsmBackend.h"
 #include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCCodeEmitter.h"
@@ -16,6 +17,7 @@
 #include "llvm/MC/MCObjectStreamer.h"
 #include "llvm/MC/MCObjectWriter.h"
 #include "llvm/MC/MCRegisterInfo.h"
+#include "llvm/MC/MCSectionCOFF.h"
 #include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/MC/MCTargetOptions.h"
 #include "llvm/MC/TargetRegistry.h"
@@ -85,6 +87,33 @@ TEST(MCStreamerTest, PopSectionToEmptyClearsFragmentState) {
   Streamer->emitInt8(0x42);
   Streamer->finish();
   EXPECT_FALSE(Ctx.hadError());
+}
+
+TEST(MCStreamerTest, COFFExecuteSectionIsText) {
+  llvm::InitializeAllTargetInfos();
+  llvm::InitializeAllTargetMCs();
+
+  Triple TT("x86_64-pc-windows-msvc");
+  std::string Error;
+  const Target *TheTarget = TargetRegistry::lookupTarget(TT, Error);
+  if (!TheTarget)
+    GTEST_SKIP();
+
+  MCTargetOptions MCOptions;
+  std::unique_ptr<MCRegisterInfo> MRI(TheTarget->createMCRegInfo(TT));
+  std::unique_ptr<MCAsmInfo> MAI(
+      TheTarget->createMCAsmInfo(*MRI, TT, MCOptions));
+  std::unique_ptr<const MCSubtargetInfo> STI(
+      TheTarget->createMCSubtargetInfo(TT, "", ""));
+
+  MCContext Ctx(TT, *MAI, *MRI, *STI);
+  MCSectionCOFF *ExecOnly = Ctx.getCOFFSection(
+      "EXEC_ONLY", COFF::IMAGE_SCN_MEM_EXECUTE | COFF::IMAGE_SCN_MEM_READ);
+  MCSectionCOFF *DataOnly = Ctx.getCOFFSection(
+      "DATA_ONLY",
+      COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ);
+  EXPECT_TRUE(ExecOnly->isText());
+  EXPECT_FALSE(DataOnly->isText());
 }
 
 } // namespace
