@@ -3,7 +3,7 @@ include "llvm/Option/OptParser.td"
 // All the switches can be preceded by either '/' or '-'.
 
 def DEFINE : Joined<["/", "-"], "DEFINE:">, HelpText<"Not implemented">, MetaVarName<"symbol">;
-def FOLDDUPS : Flag<["/", "-"], "FOLDDUPS:">, HelpText<"Not implemented">;
+def FOLDDUPS : Flag<["/", "-"], "FOLDDUPS">, HelpText<"Fold duplicate resources">;
 def MACHINE : Joined<["/", "-"], "MACHINE:">, HelpText<"Machine architecture">, MetaVarName<"{ARM|ARM64|EBC|IA64|X64|X86}">;
 def NOLOGO : Flag<["/", "-"], "NOLOGO">, HelpText<"Suppress copyright banner">;
 def OUT : Joined<["/", "-"], "OUT:">, HelpText<"Output file">, MetaVarName<"filename">;
