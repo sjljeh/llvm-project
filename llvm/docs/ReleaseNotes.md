@@ -716,6 +716,9 @@ Makes programs 10x faster by doing Special New Thing.
   (matching Microsoft `cvtres.exe`) and supports `/READONLY` to emit read-only
   resource sections.
 
+* `llvm-cvtres` now supports `/FOLDDUPS` to deduplicate identical resource
+  payloads in `.rsrc$02`.
+
 ### Changes to LLDB
 
 * `platform.plugin.wasm.runtime-args` now precede the port argument on the Wasm
