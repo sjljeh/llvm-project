@@ -1969,6 +1969,19 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
       config->sourceLinkFile = arg->getValue();
   }
 
+  // Handle /pdbinject
+  for (auto *arg : args.filtered(OPT_pdbinject)) {
+    StringRef s = arg->getValue();
+    if (s.equals_insensitive("mapfile")) {
+      if (!config->debug)
+        Err(ctx) << "'/PDBINJECT:MAPFILE' requires '/DEBUG' specification";
+      else
+        config->pdbInjectMapFile = true;
+    } else {
+      Err(ctx) << "/pdbinject: unknown option: " << s;
+    }
+  }
+
   // Handle /pdbstripped
   if (args.hasArg(OPT_pdbstripped))
     Warn(ctx) << "ignoring /pdbstripped flag, it is not yet supported";

@@ -69,6 +69,8 @@ from the [LLVM releases web site](https://llvm.org/releases/).
   formatting with `link.exe`.
 * Added support for `/sourcelink:<file>` to embed Source Link JSON files as
   named streams in the output PDB.
+* Added support for `/pdbinject:mapfile` to embed a zstd-compressed map file
+  in the PDB `/CompressedMapFile` stream using the MSVC `SLPM` format.
 
 ### MinGW Improvements
 
