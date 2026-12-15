@@ -148,8 +148,8 @@ template <class T> static void append(std::vector<uint8_t> &B, const T &Data) {
   memcpy(&B[S], &Data, sizeof(T));
 }
 
-static void writeStringTable(std::vector<uint8_t> &B,
-                             ArrayRef<const std::string_view> Strings) {
+void writeCOFFStringTable(std::vector<uint8_t> &B,
+                          ArrayRef<const std::string_view> Strings) {
   // The COFF string table consists of a 4-byte value which is the size of the
   // table, including the length field itself.  This value is followed by the
   // string content itself, which is an array of null-terminated C-style
@@ -159,9 +159,10 @@ static void writeStringTable(std::vector<uint8_t> &B,
   size_t Pos = B.size();
   size_t Offset = B.size();
 
-  // Skip over the length field, we will fill it in later as we will have
-  // computed the length while emitting the string content itself.
+  // Reserve space for the 4-byte length field; even an empty COFF string table
+  // must emit its 4-byte length field (value 4).
   Pos += sizeof(uint32_t);
+  B.resize(Pos);
 
   for (const auto &S : Strings) {
     B.resize(Pos + S.length() + 1);
@@ -397,9 +398,9 @@ ObjectFactory::createImportDescriptor(std::vector<uint8_t> &Buffer) {
   append(Buffer, SymbolTable);
 
   // String Table
-  writeStringTable(Buffer,
-                   {ImportDescriptorSymbolName, NullImportDescriptorSymbolName,
-                    NullThunkSymbolName});
+  writeCOFFStringTable(Buffer,
+                       {ImportDescriptorSymbolName,
+                        NullImportDescriptorSymbolName, NullThunkSymbolName});
 
   StringRef F{reinterpret_cast<const char *>(Buffer.data()), Buffer.size()};
   return {MemoryBufferRef(F, ImportName)};
@@ -460,7 +461,7 @@ ObjectFactory::createNullImportDescriptor(std::vector<uint8_t> &Buffer) {
   append(Buffer, SymbolTable);
 
   // String Table
-  writeStringTable(Buffer, {NullImportDescriptorSymbolName});
+  writeCOFFStringTable(Buffer, {NullImportDescriptorSymbolName});
 
   StringRef F{reinterpret_cast<const char *>(Buffer.data()), Buffer.size()};
   return {MemoryBufferRef(F, ImportName)};
@@ -540,7 +541,7 @@ NewArchiveMember ObjectFactory::createNullThunk(std::vector<uint8_t> &Buffer) {
   append(Buffer, SymbolTable);
 
   // String Table
-  writeStringTable(Buffer, {NullThunkSymbolName});
+  writeCOFFStringTable(Buffer, {NullThunkSymbolName});
 
   StringRef F{reinterpret_cast<const char *>(Buffer.data()), Buffer.size()};
   return {MemoryBufferRef{F, ImportName}};
@@ -653,10 +654,10 @@ NewArchiveMember ObjectFactory::createWeakExternal(StringRef Sym,
   SymbolTable[3].Name.Offset.Offset =
       sizeof(uint32_t) + Sym.size() + Prefix.size() + 1;
   append(Buffer, SymbolTable);
-  writeStringTable(Buffer, {(Prefix + Sym).str(),
-                            (Prefix + Weak).str()});
+  writeCOFFStringTable(Buffer, {(Prefix + Sym).str(),
+                                (Prefix + Weak).str()});
 
-  // Copied here so we can still use writeStringTable
+  // Copied here so we can still use writeCOFFStringTable
   char *Buf = Alloc.Allocate<char>(Buffer.size());
   memcpy(Buf, Buffer.data(), Buffer.size());
   return {MemoryBufferRef(StringRef(Buf, Buffer.size()), ImportName)};

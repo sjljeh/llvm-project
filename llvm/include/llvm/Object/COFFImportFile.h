@@ -24,6 +24,9 @@
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/MemoryBufferRef.h"
 #include "llvm/Support/raw_ostream.h"
+#include <cstdint>
+#include <string_view>
+#include <vector>
 
 namespace llvm {
 namespace object {
@@ -140,6 +143,12 @@ LLVM_ABI Error writeImportLibrary(StringRef ImportName, StringRef Path,
                                   ArrayRef<COFFShortExport> Exports,
                                   COFF::MachineTypes Machine, bool MinGW,
                                   ArrayRef<COFFShortExport> NativeExports = {});
+
+/// Appends a COFF string table (4-byte length prefix including itself,
+/// followed by null-terminated strings) to \p B. Even when \p Strings is empty,
+/// the 4-byte length field (value 4) is emitted.
+LLVM_ABI void writeCOFFStringTable(std::vector<uint8_t> &B,
+                                   ArrayRef<const std::string_view> Strings);
 
 } // namespace object
 } // namespace llvm
