@@ -708,6 +708,10 @@ Makes programs 10x faster by doing Special New Thing.
 * `llvm-rc` now supports `--target` to override the preprocessing target triple
   and undefines `_MSC_VER` when preprocessing in `rc.exe` mode.
 
+* `llvm-rc` now supports `@` response files, UTF-16 `.rc` inputs, `/8` (UTF-8
+  code page), `/LN <locale>`, last-`/FO`-wins precedence, and additional MSVC
+  `rc.exe` CLI option forms.
+
 ### Changes to LLDB
 
 * `platform.plugin.wasm.runtime-args` now precede the port argument on the Wasm
