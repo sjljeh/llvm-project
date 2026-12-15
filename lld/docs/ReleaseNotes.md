@@ -121,6 +121,8 @@ from the [LLVM releases web site](https://llvm.org/releases/).
   `/functionpadmin` padding on x64, ARMNT, and ARM64 matching `link.exe`.
 * Added support for `/emitvolatilemetadata`, `__volatile_metadata`, and
   `.voltbl`/`@vol.md` volatile metadata aggregation in LoadConfig.
+* Added fallback symbol resolution for MSVC function override `_*_$fo$`
+  symbols to `_*_$fo_default$`.
 
 ### MinGW Improvements
 
