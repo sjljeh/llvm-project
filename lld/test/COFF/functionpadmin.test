@@ -27,11 +27,11 @@ RUN: llvm-objdump -s %t.exe | FileCheck %s --check-prefix MULTI-BASE-PADDED
 RUN: lld-link %S/Inputs/precomp-a.obj %S/Inputs/precomp-b.obj %S/Inputs/precomp.obj /out:%t.exe /nodefaultlib /force /functionpadmin:17
 RUN: llvm-objdump -s %t.exe | FileCheck %s --check-prefix MULTI-BASE-PADDED-MORE
 
-// ---- pdb-diff.obj - x86, no hotpatch - No padding is applied
+// ---- pdb-diff.obj - x86, no hotpatch - Padding is still applied on x86 (matching link.exe)
 RUN: lld-link %S/Inputs/pdb-diff.obj /out:%t.exe /nodefaultlib /force /functionpadmin
 RUN: llvm-objdump -s %t.exe | FileCheck %s --check-prefix NO-HOTPATCH
 
-// ---- hello64.obj - MASM, x86_64, no hotpatch - No padding is applied
+// ---- hello64.obj - MASM, x86_64, no hotpatch - Padding is still applied on x64 (matching link.exe)
 RUN: lld-link %S/Inputs/hello64.obj /out:%t.exe /nodefaultlib /force /functionpadmin
 RUN: llvm-objdump -s %t.exe | FileCheck %s --check-prefix HELLO
 
@@ -106,13 +106,15 @@ MULTI-BASE-PADDED-MORE-NEXT:  140004000 20100000 32100000 00200000            ..
 
 
 NO-HOTPATCH: Contents of section .text:
-NO-HOTPATCH-NEXT: 401000 558becb8 2a000000 5dc3               U...*...].
+NO-HOTPATCH-NEXT: 401000 cccccccc cccccccc cccccccc cccccccc  ................
+NO-HOTPATCH-NEXT: 401010 558becb8 2a000000 5dc3               U...*...].
 
 HELLO: Contents of section .text:
-HELLO-NEXT:  140001000 4883ec28 48c7c100 00000048 8d15f40f  H..(H......H....
-HELLO-NEXT:  140001010 00004c8d 05e70f00 0041b900 000000e8  ..L......A......
-HELLO-NEXT:  140001020 dcefffbf b9000000 00e8d2ef ffbfe8cd  ................
-HELLO-NEXT:  140001030 efffbf                               ...
+HELLO-NEXT:  140001000 cccccccc cccccccc cccccccc cccccccc  ................
+HELLO-NEXT:  140001010 4883ec28 48c7c100 00000048 8d15e40f  H..(H......H....
+HELLO-NEXT:  140001020 00004c8d 05d70f00 0041b900 000000e8  ..L......A......
+HELLO-NEXT:  140001030 ccefffbf b9000000 00e8c2ef ffbfe8bd  ................
+HELLO-NEXT:  140001040 efffbf                               ...
 HELLO-NEXT: Contents of section .data:
 HELLO-NEXT:  140002000 48656c6c 6f004865 6c6c6f20 576f726c  Hello.Hello Worl
 HELLO-NEXT:  140002010 642100                               d!.

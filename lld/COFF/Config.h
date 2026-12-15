@@ -357,6 +357,7 @@ struct Configuration {
   bool osVersionSet = false;
   uint32_t timestamp = 0;
   uint32_t functionPadMin = 0;
+  uint32_t exportPadMin = 0;
   uint32_t timeTraceGranularity = 0;
   uint16_t dependentLoadFlags = 0;
   bool dynamicBase = true;

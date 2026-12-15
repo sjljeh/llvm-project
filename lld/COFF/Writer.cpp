@@ -317,6 +317,8 @@ private:
   void prepareLoadConfig(SymbolTable &symtab, T *loadConfig);
 
   void printSummary();
+  uint32_t getChunkFunctionPadding(const OutputSection *sec,
+                                   const Chunk *c) const;
 
   std::unique_ptr<FileOutputBuffer> &buffer;
   std::map<PartialSectionKey, PartialSection *> partialSections;
@@ -341,6 +343,7 @@ private:
 
   // List of Arm64EC export thunks.
   std::vector<std::pair<Chunk *, Defined *>> exportThunks;
+  llvm::DenseSet<const Chunk *> exportedCodeChunks;
 
   uint64_t fileSize;
   uint32_t pointerToSymbolTable = 0;
@@ -830,6 +833,22 @@ void Writer::run() {
     // added.
     createMiscChunks();
     createExportTable();
+    if (ctx.config.exportPadMin) {
+      ctx.forEachActiveSymtab([&](SymbolTable &symtab) {
+        for (const Export &e : symtab.exports) {
+          if (e.data || !e.sym)
+            continue;
+          if (Defined *def = e.sym->getDefined()) {
+            if (Chunk *c = def->getChunk()) {
+              exportedCodeChunks.insert(c);
+              if (auto *thunk = dyn_cast<ECExportThunkChunk>(c))
+                if (thunk->target && thunk->target->getChunk())
+                  exportedCodeChunks.insert(thunk->target->getChunk());
+            }
+          }
+        }
+      });
+    }
     mergeSections();
     setSectionPermissions();
     sortSectionsByRank();
@@ -1936,6 +1955,23 @@ void Writer::sortECChunks() {
   }
 }
 
+uint32_t Writer::getChunkFunctionPadding(const OutputSection *sec,
+                                         const Chunk *c) const {
+  if (!sec->isCodeSection() || c->getSize() == 0)
+    return 0;
+  uint32_t pad = ctx.config.functionPadMin;
+  if (ctx.config.exportPadMin && exportedCodeChunks.contains(c))
+    pad = std::max(pad, ctx.config.exportPadMin);
+  if (!pad)
+    return 0;
+  // Match link.exe by padding code SectionChunks and ImportThunkChunks
+  // unconditionally when requested across all architectures.
+  return (isa<SectionChunk>(c) || isa<ImportThunkChunk>(c) ||
+          c->isHotPatchable())
+             ? pad
+             : 0;
+}
+
 // Visits all sections to assign incremental, non-overlapping RVAs and
 // file offsets.
 void Writer::assignAddresses() {
@@ -1973,9 +2009,6 @@ void Writer::assignAddresses() {
     uint64_t rawSize = 0, virtualSize = 0;
     sec->header.VirtualAddress = rva;
 
-    // If /FUNCTIONPADMIN is used, functions are padded in order to create a
-    // hotpatchable image.
-    uint32_t padding = sec->isCodeSection() ? config->functionPadMin : 0;
     std::optional<chpe_range_type> prevECRange;
 
     for (Chunk *c : sec->chunks) {
@@ -1987,13 +2020,25 @@ void Writer::assignAddresses() {
           prevECRange = rangeType;
         }
       }
-      if (padding && c->isHotPatchable())
+      uint32_t align = c->getAlignment();
+      if (uint32_t padding = getChunkFunctionPadding(sec, c)) {
         virtualSize += padding;
+        // Enforce minimum instruction alignment after function padding so
+        // odd or non-word-aligned padding values never misalign RISC code.
+        if (isAnyArm64(c->getMachine())) {
+          align = std::max<uint32_t>(align, 4);
+        } else if (c->getMachine() == ARMNT) {
+          bool isThumb = !ctx.config.mingw && isa<SectionChunk>(c) &&
+                         (cast<SectionChunk>(c)->header->Characteristics &
+                          IMAGE_SCN_MEM_16BIT);
+          align = std::max<uint32_t>(align, isThumb ? 2 : 4);
+        }
+      }
       // If chunk has EC entry thunk, reserve a space for an offset to the
       // thunk.
       if (c->getEntryThunk())
         virtualSize += sizeof(uint32_t);
-      virtualSize = alignTo(virtualSize, c->getAlignment());
+      virtualSize = alignTo(virtualSize, align);
       c->setRVA(rva + virtualSize);
       virtualSize += c->getSize();
       if (c->hasData)
