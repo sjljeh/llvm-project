@@ -200,6 +200,10 @@ private:
 
     const MCSymbol *Begin = nullptr;
     const MCSymbol *End = nullptr;
+    const MachineInstr *PrologEndMI = nullptr;
+    const MachineInstr *EpilogBeginMI = nullptr;
+    MCSymbol *DbgStart = nullptr;
+    MCSymbol *DbgEnd = nullptr;
     unsigned FuncId = 0;
     unsigned LastFileId = 0;
 

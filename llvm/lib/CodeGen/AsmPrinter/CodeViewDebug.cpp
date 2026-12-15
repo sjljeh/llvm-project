@@ -82,6 +82,95 @@ static cl::opt<bool> UseTagRecord2(
     cl::init(false));
 
 namespace {
+std::pair<const MachineInstr *, const MachineInstr *>
+findPrologEndAndEpilogBegin(const MachineFunction &MF) {
+  if (MF.empty())
+    return {nullptr, nullptr};
+
+  const MachineInstr *PrologEndMI = nullptr;
+  const MachineInstr *EpilogBeginMI = nullptr;
+
+  // Find the last contiguous FrameSetup instruction at the start of the entry
+  // block (including SEH_EndPrologue), stopping at the first non-meta
+  // instruction that is not marked FrameSetup so later FrameSetup instructions
+  // such as dynamic alloca adjustments do not drag DbgStart past user code.
+  const MachineBasicBlock &EntryMBB = MF.front();
+  const MachineInstr *LastFrameSetup = nullptr;
+  bool HasNonMetaBeforeFrameSetup = false;
+  bool SawNonMeta = false;
+  for (const MachineInstr &MI : EntryMBB) {
+    if (MI.getFlag(MachineInstr::FrameSetup)) {
+      if (!MI.isMetaInstruction())
+        SawNonMeta = true;
+      LastFrameSetup = &MI;
+      if (SawNonMeta)
+        HasNonMetaBeforeFrameSetup = true;
+      continue;
+    }
+    if (MI.isMetaInstruction())
+      continue;
+    break;
+  }
+  if (LastFrameSetup && HasNonMetaBeforeFrameSetup) {
+    for (MachineBasicBlock::const_iterator
+             It = std::next(LastFrameSetup->getIterator()),
+             End = EntryMBB.end();
+         It != End; ++It) {
+      if (!It->isMetaInstruction()) {
+        PrologEndMI = &*It;
+        break;
+      }
+    }
+    if (!PrologEndMI) {
+      auto NextMBB = std::next(EntryMBB.getIterator());
+      if (NextMBB != MF.end() && !NextMBB->isBeginSection() &&
+          !NextMBB->isEHFuncletEntry()) {
+        for (const MachineInstr &MI : *NextMBB) {
+          if (!MI.isMetaInstruction()) {
+            PrologEndMI = &MI;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  // Find the epilogue start in the last return block belonging to the main
+  // function section (before any basic block section split or EH funclet).
+  for (const MachineBasicBlock &MBB : MF) {
+    if (&MBB != &EntryMBB && (MBB.isBeginSection() || MBB.isEHFuncletEntry()))
+      break;
+    // Targets such as Windows ARM append SEH_EpilogEnd after the return
+    // instruction, causing MBB.isReturnBlock() to return false.
+    bool IsReturnBlock = MBB.isReturnBlock();
+    if (!IsReturnBlock) {
+      for (const MachineInstr &MI : llvm::reverse(MBB)) {
+        if (MI.isReturn()) {
+          IsReturnBlock = true;
+          break;
+        }
+        if (!MI.isMetaInstruction() && !MI.isPseudo())
+          break;
+      }
+    }
+    if (!IsReturnBlock)
+      continue;
+    const MachineInstr *BlockEpilogBegin = nullptr;
+    for (const MachineInstr &MI : MBB) {
+      if (MI.isMetaInstruction())
+        continue;
+      if (MI.getFlag(MachineInstr::FrameDestroy) || MI.isReturn()) {
+        BlockEpilogBegin = &MI;
+        break;
+      }
+    }
+    if (BlockEpilogBegin)
+      EpilogBeginMI = BlockEpilogBegin;
+  }
+
+  return {PrologEndMI, EpilogBeginMI};
+}
+
 class CVMCAdapter : public CodeViewRecordStreamer {
 public:
   CVMCAdapter(MCStreamer &OS, TypeCollection &TypeTable)
@@ -1310,9 +1399,17 @@ void CodeViewDebug::emitDebugInfoForFunction(const Function *GV,
     OS.AddComment("Code size");
     OS.emitAbsoluteSymbolDiff(FI.End, Fn, 4);
     OS.AddComment("Offset after prologue");
-    OS.emitInt32(0);
+    if (FI.DbgStart)
+      OS.emitAbsoluteSymbolDiff(FI.DbgStart, Fn, 4);
+    else
+      OS.emitInt32(0);
     OS.AddComment("Offset before epilogue");
-    OS.emitInt32(0);
+    if (FI.DbgEnd)
+      OS.emitAbsoluteSymbolDiff(FI.DbgEnd, Fn, 4);
+    else if (FI.DbgStart)
+      OS.emitAbsoluteSymbolDiff(FI.End, Fn, 4);
+    else
+      OS.emitInt32(0);
     OS.AddComment("Function type index");
     OS.emitInt32(getFuncIdForSubprogram(GV->getSubprogram()).getIndex());
     OS.AddComment("Function section relative address");
@@ -1748,6 +1845,9 @@ void CodeViewDebug::beginFunctionImpl(const MachineFunction *MF) {
   bool isThumb = MMI->getModule()->getTargetTriple().getArch() ==
                  llvm::Triple::ArchType::thumb;
   discoverJumpTableBranches(MF, isThumb);
+
+  std::tie(CurFn->PrologEndMI, CurFn->EpilogBeginMI) =
+      findPrologEndAndEpilogBegin(*MF);
 }
 
 static bool shouldEmitUdt(const DIType *T) {
@@ -3295,6 +3395,23 @@ static bool isUsableDebugLoc(DebugLoc DL) {
 
 void CodeViewDebug::beginInstruction(const MachineInstr *MI) {
   DebugHandlerBase::beginInstruction(MI);
+
+  // Record prologue-end / epilogue-begin labels before emitting .cv_loc so
+  // assembly keeps .cv_loc immediately before its instruction.
+  if (Asm && CurFn && !MI->isMetaInstruction()) {
+    if (MI == CurFn->PrologEndMI && !CurFn->DbgStart) {
+      CurFn->DbgStart = MMI->getContext().createTempSymbol("cv_dbg_start");
+      OS.emitLabel(CurFn->DbgStart);
+    }
+    if (MI == CurFn->EpilogBeginMI && !CurFn->DbgEnd) {
+      if (CurFn->PrologEndMI == CurFn->EpilogBeginMI && CurFn->DbgStart) {
+        CurFn->DbgEnd = CurFn->DbgStart;
+      } else {
+        CurFn->DbgEnd = MMI->getContext().createTempSymbol("cv_dbg_end");
+        OS.emitLabel(CurFn->DbgEnd);
+      }
+    }
+  }
 
   // Ignore DBG_VALUE and DBG_LABEL locations and function prologue.
   if (!Asm || !CurFn || MI->isDebugInstr() ||
