@@ -28280,16 +28280,20 @@ SDValue X86TargetLowering::LowerINTRINSIC_WO_CHAIN(SDValue Op,
     // which is used to reference local variables.
     MachineFunction &MF = DAG.getMachineFunction();
     const X86RegisterInfo *RegInfo = Subtarget.getRegisterInfo();
-    Register Reg;
-    if (RegInfo->hasBasePointer(MF))
-      Reg = RegInfo->getBaseRegister();
-    else { // Handles the SP or FP case.
-      bool CantUseFP = RegInfo->hasStackRealignment(MF);
-      if (CantUseFP)
-        Reg = RegInfo->getPtrSizedStackRegister(MF);
-      else
-        Reg = RegInfo->getPtrSizedFrameRegister(MF);
+    if (RegInfo->hasBasePointer(MF)) {
+      MF.getInfo<X86MachineFunctionInfo>()->setHasBasePointerUse(true);
+      return DAG.getNode(X86ISD::READ_BASE_PTR, dl, VT);
     }
+    if (!RegInfo->hasStackRealignment(MF)) {
+      for (const BasicBlock &BB : MF.getFunction())
+        for (const Instruction &I : BB)
+          if (const auto *CB = dyn_cast<CallBase>(&I))
+            if (CB->isInlineAsm())
+              return DAG.getNode(X86ISD::READ_FRAME_PTR, dl, VT);
+    }
+    Register Reg = RegInfo->hasStackRealignment(MF)
+                       ? RegInfo->getPtrSizedStackRegister(MF)
+                       : RegInfo->getPtrSizedFrameRegister(MF);
     return DAG.getCopyFromReg(DAG.getEntryNode(), dl, Reg, VT);
   }
   case Intrinsic::x86_avx512_vp2intersect_q_512:
@@ -29288,7 +29292,23 @@ SDValue X86TargetLowering::LowerFRAMEADDR(SDValue Op, SelectionDAG &DAG) const {
   assert(((FrameReg == X86::RBP && VT == MVT::i64) ||
           (FrameReg == X86::EBP && VT == MVT::i32)) &&
          "Invalid Frame Register!");
-  SDValue FrameAddr = DAG.getCopyFromReg(DAG.getEntryNode(), dl, FrameReg, VT);
+  bool HasInlineAsm = false;
+  for (const BasicBlock &BB : MF.getFunction()) {
+    for (const Instruction &I : BB) {
+      if (const auto *CB = dyn_cast<CallBase>(&I)) {
+        if (CB->isInlineAsm()) {
+          HasInlineAsm = true;
+          break;
+        }
+      }
+    }
+    if (HasInlineAsm)
+      break;
+  }
+  SDValue FrameAddr =
+      HasInlineAsm
+          ? DAG.getNode(X86ISD::READ_FRAME_PTR, dl, VT)
+          : DAG.getCopyFromReg(DAG.getEntryNode(), dl, FrameReg, VT);
   while (Depth--)
     FrameAddr = DAG.getLoad(VT, dl, DAG.getEntryNode(), FrameAddr,
                             MachinePointerInfo());
