@@ -1875,6 +1875,11 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
   a non-error `-Winvalid-token-paste` warning (retaining the default error
   under `-fms-extensions` alone), and `&##ident` is accepted silently to match
   MSVC/WDK macros.
+
+- Under `-fms-compatibility` in C mode, Clang now accepts function
+  redeclarations with pointer parameter pointee type mismatches, emitting a
+  `-Wmicrosoft-incompatible-function-redeclaration` extension warning.
+
 #### LoongArch Support
 
 - `loongarch32-*-none-elf` and `loongarch64-*-none-elf` targets now use the
