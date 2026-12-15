@@ -450,6 +450,19 @@ unsigned __int64 __cdecl _byteswap_uint64(unsigned __int64 val);
 long _MulHigh(long, long);
 unsigned long _MulUnsignedHigh(unsigned long, unsigned long);
 int _ReadStatusReg(int);
+void _WriteStatusReg(int, int, int);
+void __cdecl __prefetchw(const void *);
+unsigned __int64 __rdpmccntr64(void);
+unsigned int __swi(unsigned int, ...);
+unsigned int __svc(unsigned int, ...);
+unsigned int __hvc(unsigned int, ...);
+int __trap(int, ...);
+int _AddSatInt(int, int);
+int _SubSatInt(int, int);
+int _DAddSatInt(int, int);
+int _DSubSatInt(int, int);
+int _isunordered(double, double);
+int _isunorderedf(float, float);
 #endif
 
 /*----------------------------------------------------------------------------*\

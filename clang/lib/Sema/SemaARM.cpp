@@ -1231,6 +1231,44 @@ bool SemaARM::CheckARMBuiltinFunctionCall(const TargetInfo &TI,
     return SemaRef.BuiltinConstantArgRange(TheCall, 1, 1, 32);
   case ARM::BI_ReadStatusReg:
     return SemaRef.BuiltinConstantArgRange(TheCall, 0, 0, 1);
+  case ARM::BI_WriteStatusReg:
+    return SemaRef.BuiltinConstantArgRange(TheCall, 1, 0, 1) ||
+           SemaRef.BuiltinConstantArgRange(TheCall, 2, 0, 15);
+  case ARM::BI__swi:
+  case ARM::BI__svc:
+  case ARM::BI__trap:
+  case ARM::BI__hvc: {
+    unsigned MaxImm = BuiltinID == ARM::BI__hvc ? 65535 : 255;
+    if (SemaRef.BuiltinConstantArgRange(TheCall, 0, 0, MaxImm))
+      return true;
+    if (TheCall->getNumArgs() > 5) {
+      SemaRef.Diag(TheCall->getArg(5)->getBeginLoc(),
+                   diag::err_typecheck_call_too_many_args_at_most)
+          << 0 << 5 << TheCall->getNumArgs() << 0
+          << TheCall->getSourceRange();
+      return true;
+    }
+    for (unsigned I = 1, E = TheCall->getNumArgs(); I < E; ++I) {
+      Expr *Arg = TheCall->getArg(I);
+      QualType ArgTy = Arg->getType();
+      if (!ArgTy->isRealType() && !ArgTy->isPointerType() &&
+          !ArgTy->isNullPtrType()) {
+        SemaRef.Diag(Arg->getBeginLoc(),
+                     diag::err_typecheck_expect_scalar_operand)
+            << ArgTy << Arg->getSourceRange();
+        return true;
+      }
+    }
+    return false;
+  }
+  case ARM::BI_MoveFromCoprocessor64:
+    return SemaRef.BuiltinConstantArgRange(TheCall, 0, 0, 15) ||
+           SemaRef.BuiltinConstantArgRange(TheCall, 1, 0, 15) ||
+           SemaRef.BuiltinConstantArgRange(TheCall, 2, 0, 15);
+  case ARM::BI_MoveToCoprocessor64:
+    return SemaRef.BuiltinConstantArgRange(TheCall, 1, 0, 15) ||
+           SemaRef.BuiltinConstantArgRange(TheCall, 2, 0, 15) ||
+           SemaRef.BuiltinConstantArgRange(TheCall, 3, 0, 15);
   case ARM::BI__builtin_arm_usat:
     return SemaRef.BuiltinConstantArgRange(TheCall, 1, 0, 31);
   case ARM::BI__builtin_arm_ssat16:
