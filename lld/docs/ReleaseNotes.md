@@ -82,6 +82,8 @@ from the [LLVM releases web site](https://llvm.org/releases/).
   fallback when `<key>` is missing.
 * `/pdbaltpath` now expands general `%VAR%` environment variables in addition
   to `%_PDB%` and `%_EXT%`.
+* `/wholearchive:<name>` now matches archives by basename (including
+  `.drectve` `/defaultlib` inputs) and eagerly includes `-start-lib` inputs.
 
 ### MinGW Improvements
 
