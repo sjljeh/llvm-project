@@ -9056,6 +9056,12 @@ static EHFlags parseClangCLEHFlags(const Driver &D, const ArgList &Args,
       case 'c':
         EH.NoUnwindC = maybeConsumeDash(EHVal, I);
         continue;
+      case 'r':
+        // /EHr forces runtime termination checks for noexcept functions.
+        // Clang always emits noexcept termination checks when C++ exceptions
+        // are enabled.
+        maybeConsumeDash(EHVal, I);
+        continue;
       case 's':
         EH.Synch = maybeConsumeDash(EHVal, I);
         if (EH.Synch)
@@ -9139,10 +9145,15 @@ void Clang::AddClangCLArgs(const ArgList &Args, types::ID InputType,
   CmdArgs.push_back("-fno-dllexport-inlines");
  }
 
- if (Args.hasFlag(options::OPT__SLASH_Zc_wchar_t_,
-                  options::OPT__SLASH_Zc_wchar_t, false)) {
-   CmdArgs.push_back("-fno-wchar");
- }
+  if (Args.hasFlag(options::OPT__SLASH_Zc_wchar_t_,
+                   options::OPT__SLASH_Zc_wchar_t, false)) {
+    CmdArgs.push_back("-fno-wchar");
+  }
+
+  if (Args.hasFlag(options::OPT__SLASH_Zc_cmath,
+                   options::OPT__SLASH_Zc_cmath_, false)) {
+    CmdArgs.push_back("-D_MSVC_LIBC_MATH=1");
+  }
 
  if (Args.hasArg(options::OPT__SLASH_kernel)) {
    llvm::Triple::ArchType Arch = getToolChain().getArch();

@@ -1846,6 +1846,10 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
 - Added `clang-cl` support for ARM64 `/guard:signret[-]` and
   `/forceInterlockedFunctions[-]`.
 
+- Added `clang-cl` support for MSVC 14.52/14.53 compatibility flags including
+  `/templateDepth:`, `/limitTemplateNotes:`, `/fsanitize-coverage-ignorelist=`,
+  `/EHr`, and `/Zc:cmath[-]`.
+
 #### LoongArch Support
 
 - `loongarch32-*-none-elf` and `loongarch64-*-none-elf` targets now use the
