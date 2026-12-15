@@ -1,0 +1,72 @@
+# REQUIRES: x86
+
+# Verify Writer::addBaserelBlocks() sorts base relocations before computing the
+# initial page. .data$a pads to offset 0xff8 so .data$b straddles the 4KB page
+# boundary at 0x3000, and .data$b lists its 0x3000 relocation before its 0x2ff8
+# relocation.
+
+# RUN: split-file %s %t.dir
+# RUN: llvm-mc -triple=x86_64-windows-msvc -filetype=obj %t.dir/pad.s -o %t.pad.obj
+# RUN: yaml2obj %t.dir/reloc.yaml -o %t.reloc.obj
+# RUN: lld-link /out:%t.exe /entry:main /subsystem:console /opt:noref %t.pad.obj %t.reloc.obj
+# RUN: llvm-readobj --coff-basereloc %t.exe | FileCheck %s
+
+# CHECK:      BaseReloc [
+# CHECK-NEXT:   Entry {
+# CHECK-NEXT:     Type: DIR64
+# CHECK-NEXT:     Address: 0x2FF8
+# CHECK-NEXT:   }
+# CHECK-NEXT:   Entry {
+# CHECK-NEXT:     Type: ABSOLUTE
+# CHECK-NEXT:     Address: 0x2000
+# CHECK-NEXT:   }
+# CHECK-NEXT:   Entry {
+# CHECK-NEXT:     Type: DIR64
+# CHECK-NEXT:     Address: 0x3000
+# CHECK-NEXT:   }
+# CHECK-NEXT:   Entry {
+# CHECK-NEXT:     Type: ABSOLUTE
+# CHECK-NEXT:     Address: 0x3000
+# CHECK-NEXT:   }
+# CHECK-NEXT: ]
+
+#--- pad.s
+.text
+.globl main
+main:
+  ret
+
+.section .data$a,"dw"
+.space 0xff8
+
+#--- reloc.yaml
+--- !COFF
+header:
+  Machine: IMAGE_FILE_MACHINE_AMD64
+  Characteristics: []
+sections:
+  - Name: .data$b
+    Characteristics: [IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE]
+    Alignment: 8
+    SectionData: 00000000000000000000000000000000
+    Relocations:
+      - VirtualAddress: 0x8
+        SymbolName: main
+        Type: IMAGE_REL_AMD64_ADDR64
+      - VirtualAddress: 0x0
+        SymbolName: main
+        Type: IMAGE_REL_AMD64_ADDR64
+symbols:
+  - Name: .data$b
+    Value: 0
+    SectionNumber: 1
+    SimpleType: IMAGE_SYM_TYPE_NULL
+    ComplexType: IMAGE_SYM_DTYPE_NULL
+    StorageClass: IMAGE_SYM_CLASS_STATIC
+  - Name: main
+    Value: 0
+    SectionNumber: 0
+    SimpleType: IMAGE_SYM_TYPE_NULL
+    ComplexType: IMAGE_SYM_DTYPE_NULL
+    StorageClass: IMAGE_SYM_CLASS_EXTERNAL
+...
