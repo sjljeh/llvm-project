@@ -150,6 +150,10 @@ class ARMFunctionInfo : public MachineFunctionInfo {
   /// con/destructors).
   bool PreservesR0 = false;
 
+  /// Virtual register holding the incoming sret pointer on Windows ARM32 so
+  /// LowerReturn can return it in r0 as required by the MSVC ABI.
+  Register SRetReturnReg;
+
   /// True if the function should sign its return address.
   bool SignReturnAddress = false;
 
@@ -187,6 +191,9 @@ public:
 
   unsigned getReturnRegsCount() const { return ReturnRegsCount; }
   void setReturnRegsCount(unsigned s) { ReturnRegsCount = s; }
+
+  Register getSRetReturnReg() const { return SRetReturnReg; }
+  void setSRetReturnReg(Register Reg) { SRetReturnReg = Reg; }
 
   bool hasStackFrame() const { return HasStackFrame; }
   void setHasStackFrame(bool s) { HasStackFrame = s; }
