@@ -2,7 +2,7 @@
 ; RUN: llc -filetype=obj < %s | llvm-readobj --codeview - | FileCheck %s --check-prefix=OBJ
 
 ; ASM:      .short  4412                    # Record kind: S_COMPILE3
-; ASM-NEXT: .long   17                      # Flags and language
+; ASM-NEXT: .long   16401                   # Flags and language
 
 ; OBJ:       Kind: S_COMPILE3 (0x113C)
 ; OBJ-NEXT:  Language: ObjC (0x11)
