@@ -64,6 +64,9 @@ class MSUInt16_32_64Template :
     Template<["unsigned short", "unsigned int", "uint64_t"],
              ["16",             "",             "64"]>;
 
+class MSInt16_32_64Template : Template<["short", "msint32_t", "int64_t"],
+                                       ["16",    "",          "64"]>;
+
 class MSInt32_64Template : Template<["msint32_t", "int64_t"],
                                     ["",          "64"]>;
 
@@ -2977,25 +2980,25 @@ def MSAssume : MSLangBuiltin {
   let Prototype = "void(bool)";
 }
 
-def Bittest : MSLangBuiltin, MSInt32_64Template {
+def Bittest : MSLangBuiltin, MSInt16_32_64Template {
   let Spellings = ["_bittest"];
   let Attributes = [NoThrow];
   let Prototype = "unsigned char(const T*, T)";
 }
 
-def BittestAndComplement : MSLangBuiltin, MSInt32_64Template {
+def BittestAndComplement : MSLangBuiltin, MSInt16_32_64Template {
   let Spellings = ["_bittestandcomplement"];
   let Attributes = [NoThrow];
   let Prototype = "unsigned char(T*, T)";
 }
 
-def BittestAndReset : MSLangBuiltin, MSInt32_64Template {
+def BittestAndReset : MSLangBuiltin, MSInt16_32_64Template {
   let Spellings = ["_bittestandreset"];
   let Attributes = [NoThrow];
   let Prototype = "unsigned char(T*, T)";
 }
 
-def BittestAndSet : MSLangBuiltin, MSInt32_64Template {
+def BittestAndSet : MSLangBuiltin, MSInt16_32_64Template {
   let Spellings = ["_bittestandset"];
   let Attributes = [NoThrow];
   let Prototype = "unsigned char(T*, T)";
@@ -3112,10 +3115,28 @@ def InterlockedXor : MSLangBuiltin, MSInt8_16_32Template {
   let Prototype = "T(T volatile*, T)";
 }
 
-def InterlockedBittestAndReset : MSLangBuiltin, MSInt32_64Template {
+def InterlockedBittestAndReset : MSLangBuiltin, MSInt16_32_64Template {
   let Spellings = ["_interlockedbittestandreset"];
   let Attributes = [NoThrow];
   let Prototype = "unsigned char(T volatile*, T)";
+}
+
+def InterlockedBittestAndReset16_acq : MSLangBuiltin {
+  let Spellings = ["_interlockedbittestandreset16_acq"];
+  let Attributes = [NoThrow];
+  let Prototype = "unsigned char(short volatile*, short)";
+}
+
+def InterlockedBittestAndReset16_nf : MSLangBuiltin {
+  let Spellings = ["_interlockedbittestandreset16_nf"];
+  let Attributes = [NoThrow];
+  let Prototype = "unsigned char(short volatile*, short)";
+}
+
+def InterlockedBittestAndReset16_rel : MSLangBuiltin {
+  let Spellings = ["_interlockedbittestandreset16_rel"];
+  let Attributes = [NoThrow];
+  let Prototype = "unsigned char(short volatile*, short)";
 }
 
 def InterlockedBittestAndReset_acq : MSLangBuiltin {
@@ -3154,10 +3175,28 @@ def InterlockedBittestAndReset64_rel : MSLangBuiltin {
   let Prototype = "unsigned char(int64_t volatile*, int64_t)";
 }
 
-def InterlockedBittestAndSet : MSLangBuiltin, MSInt32_64Template {
+def InterlockedBittestAndSet : MSLangBuiltin, MSInt16_32_64Template {
   let Spellings = ["_interlockedbittestandset"];
   let Attributes = [NoThrow];
   let Prototype = "unsigned char(T volatile*, T)";
+}
+
+def InterlockedBittestAndSet16_acq : MSLangBuiltin {
+  let Spellings = ["_interlockedbittestandset16_acq"];
+  let Attributes = [NoThrow];
+  let Prototype = "unsigned char(short volatile*, short)";
+}
+
+def InterlockedBittestAndSet16_nf : MSLangBuiltin {
+  let Spellings = ["_interlockedbittestandset16_nf"];
+  let Attributes = [NoThrow];
+  let Prototype = "unsigned char(short volatile*, short)";
+}
+
+def InterlockedBittestAndSet16_rel : MSLangBuiltin {
+  let Spellings = ["_interlockedbittestandset16_rel"];
+  let Attributes = [NoThrow];
+  let Prototype = "unsigned char(short volatile*, short)";
 }
 
 def InterlockedBittestAndSet_acq : MSLangBuiltin {
