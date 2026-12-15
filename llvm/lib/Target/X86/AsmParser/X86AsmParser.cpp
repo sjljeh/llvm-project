@@ -1632,6 +1632,8 @@ public:
   bool parseInstruction(ParseInstructionInfo &Info, StringRef Name,
                         SMLoc NameLoc, OperandVector &Operands) override;
 
+  bool setCodeMode(unsigned Mode) override;
+  unsigned getCodeMode() const override;
   bool ParseDirective(AsmToken DirectiveID) override;
 };
 } // end anonymous namespace
@@ -5427,42 +5429,69 @@ bool X86AsmParser::parseDirectiveEven(SMLoc L) {
   return false;
 }
 
-/// ParseDirectiveCode
-///  ::= .code16 | .code32 | .code64
-bool X86AsmParser::ParseDirectiveCode(StringRef IDVal, SMLoc L) {
-  MCAsmParser &Parser = getParser();
+bool X86AsmParser::setCodeMode(unsigned Mode) {
   Code16GCC = false;
-  if (IDVal == ".code16") {
-    Parser.Lex();
+  switch (Mode) {
+  case 16:
     if (!is16BitMode()) {
       SwitchMode(X86::Is16Bit);
       getTargetStreamer().emitCode16();
     }
-  } else if (IDVal == ".code16gcc") {
-    // .code16gcc parses as if in 32-bit mode, but emits code in 16-bit mode.
-    Parser.Lex();
-    Code16GCC = true;
-    if (!is16BitMode()) {
-      SwitchMode(X86::Is16Bit);
-      getTargetStreamer().emitCode16();
-    }
-  } else if (IDVal == ".code32") {
-    Parser.Lex();
+    return false;
+  case 32:
     if (!is32BitMode()) {
       SwitchMode(X86::Is32Bit);
       getTargetStreamer().emitCode32();
     }
-  } else if (IDVal == ".code64") {
-    Parser.Lex();
+    return false;
+  case 64:
     if (!is64BitMode()) {
       SwitchMode(X86::Is64Bit);
       getTargetStreamer().emitCode64();
     }
+    return false;
+  default:
+    return true;
+  }
+}
+
+unsigned X86AsmParser::getCodeMode() const {
+  if (is16BitMode())
+    return 16;
+  if (is32BitMode())
+    return 32;
+  assert(is64BitMode() && "expected an X86 code mode");
+  return 64;
+}
+
+/// ParseDirectiveCode
+///  ::= .code16 | .code32 | .code64
+bool X86AsmParser::ParseDirectiveCode(StringRef IDVal, SMLoc L) {
+  MCAsmParser &Parser = getParser();
+  unsigned Mode;
+  if (IDVal == ".code16") {
+    Parser.Lex();
+    Mode = 16;
+  } else if (IDVal == ".code16gcc") {
+    // .code16gcc parses as if in 32-bit mode, but emits code in 16-bit mode.
+    Parser.Lex();
+    if (setCodeMode(16))
+      llvm_unreachable("unsupported X86 code mode");
+    Code16GCC = true;
+    return false;
+  } else if (IDVal == ".code32") {
+    Parser.Lex();
+    Mode = 32;
+  } else if (IDVal == ".code64") {
+    Parser.Lex();
+    Mode = 64;
   } else {
     Error(L, "unknown directive " + IDVal);
     return false;
   }
 
+  if (setCodeMode(Mode))
+    llvm_unreachable("unsupported X86 code mode");
   return false;
 }
 
