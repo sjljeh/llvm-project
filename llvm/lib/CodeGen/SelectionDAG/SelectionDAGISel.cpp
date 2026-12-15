@@ -1447,6 +1447,14 @@ bool SelectionDAGISel::PrepareEHLandingPad() {
                 TII->get(TargetOpcode::COPY), VReg)
             .addReg(EHPhysReg, RegState::Kill);
       }
+      if (isAsynchronousEHPersonality(Pers)) {
+        // SEH __except catchpads resume directly in the parent function after
+        // unwinding rather than running as outlined funclets; record any
+        // unwinder-clobbered registers in MRI.
+        const TargetRegisterInfo &TRI = *MF->getSubtarget().getRegisterInfo();
+        if (const uint32_t *RegMask = MBB->getBeginClobberMask(&TRI))
+          MF->getRegInfo().addPhysRegsUsedFromRegMask(RegMask);
+      }
     }
     return true;
   }
