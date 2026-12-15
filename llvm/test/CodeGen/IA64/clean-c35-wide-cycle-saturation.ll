@@ -5,7 +5,7 @@
 ; RUN: llc -mtriple=ia64-unknown-linux-gnu -mcpu=itanium2 -O2 -verify-machineinstrs < %s \
 ; RUN:   | FileCheck %s --check-prefixes=CHECK,ELF
 ; RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=itanium2 -O2 -verify-machineinstrs < %s -o %t.win.s
-; RUN: llvm-ias -N so %t.win.s -o %t.win.obj
+; RUN: llvm-ias -N so -F COFF32_PLUS %t.win.s -o %t.win.obj
 ; RUN: llvm-readobj --unwind %t.win.obj | FileCheck %s --check-prefix=UNWIND-WIN
 
 ; Verify Commit 35 wide-cycle saturation and branch/epilogue coalescing:

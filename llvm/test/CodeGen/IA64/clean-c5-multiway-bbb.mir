@@ -2,7 +2,7 @@
 # RUN:   -verify-machineinstrs %s -o - | FileCheck %s
 # RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=poulson -start-before=ia64-vliw-bundler-scheduler \
 # RUN:   -verify-machineinstrs %s -o %t.poulson.s
-# RUN: llvm-ias -N so %t.poulson.s -o %t.poulson.obj
+# RUN: llvm-ias -N so -F COFF32_PLUS %t.poulson.s -o %t.poulson.obj
 
 # Verify 3-way .bbb branch packing with strict B0 -> B1 -> B2 priority order
 # (Intel SDM Vol. 3: the first taken branch in slot order wins) and 2-bundle

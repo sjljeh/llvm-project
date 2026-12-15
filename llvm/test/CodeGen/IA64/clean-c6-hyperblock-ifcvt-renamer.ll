@@ -3,9 +3,9 @@
 ; RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=itanium2 -O2 -enable-new-pm -verify-machineinstrs < %s \
 ; RUN:   | FileCheck %s
 ; RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=itanium2 -O2 -verify-machineinstrs < %s -o %t.leg.s
-; RUN: llvm-ias -N so %t.leg.s -o %t.leg.obj
+; RUN: llvm-ias -N so -F COFF32_PLUS %t.leg.s -o %t.leg.obj
 ; RUN: llc -mtriple=ia64-pc-windows-msvc -mcpu=itanium2 -O2 -enable-new-pm -verify-machineinstrs < %s -o %t.npm.s
-; RUN: llvm-ias -N so %t.npm.s -o %t.npm.obj
+; RUN: llvm-ias -N so -F COFF32_PLUS %t.npm.s -o %t.npm.obj
 
 ; Verify Commit 6 hyperblock IfConversion, predicated calls (with CSR safety),
 ; and MachinePredicateRenamer under both Legacy PM and LLVM 24 NPM with
