@@ -31,6 +31,7 @@
 #include "clang/CodeGen/ConstantInitBuilder.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSet.h"
+#include "llvm/IR/CallingConv.h"
 #include "llvm/IR/Intrinsics.h"
 
 using namespace clang;
@@ -1219,8 +1220,19 @@ bool MicrosoftCXXABI::classifyReturnType(CGFunctionInfo &FI) const {
   bool isTrivialForABI = RD->canPassInRegisters() &&
                          isTrivialForMSVC(RD, FI.getReturnType(), CGM);
 
-  // MSVC always returns structs indirectly from C++ instance methods.
-  bool isIndirectReturn = !isTrivialForABI || FI.isInstanceMethod();
+  // MSVC always returns structs indirectly from C++ instance methods and for
+  // non-trivial records, except for x86/x64 __vectorcall returning an HFA/HVA
+  // directly in XMM0..3.
+  const Type *Base = nullptr;
+  uint64_t NumElts = 0;
+  bool isVectorCallHVA =
+      !CGM.getLangOpts().isCompatibleWith(LangOptions::ClangABI::Ver23) &&
+      FI.getCallingConvention() == llvm::CallingConv::X86_VectorCall &&
+      CGM.getTarget().getTriple().isX86() &&
+      CGM.getABIInfo().isHomogeneousAggregate(FI.getReturnType(), Base,
+                                              NumElts);
+  bool isIndirectReturn =
+      !isVectorCallHVA && (!isTrivialForABI || FI.isInstanceMethod());
 
   if (isIndirectReturn) {
     CharUnits Align = CGM.getContext().getTypeAlignInChars(FI.getReturnType());
@@ -4581,9 +4593,33 @@ MicrosoftCXXABI::LoadVTablePtr(CodeGenFunction &CGF, Address This,
 
 bool MicrosoftCXXABI::isPermittedToBeHomogeneousAggregate(
     const CXXRecordDecl *RD) const {
-  // All aggregates are permitted to be HFA on non-ARM platforms, which mostly
-  // affects vectorcall on x64/x86.
-  if (!CGM.getTarget().getTriple().isAArch64())
+  const llvm::Triple &Triple = CGM.getTarget().getTriple();
+  if (Triple.isX86() &&
+      !CGM.getLangOpts().isCompatibleWith(LangOptions::ClangABI::Ver23)) {
+    // MSVC's x86/x64 __vectorcall HVA classification disqualifies empty
+    // records and any record containing or inheriting from an empty record
+    // (including empty bases and [[msvc::no_unique_address]] empty members).
+    if (RD->isEmpty() || RD->isPolymorphic())
+      return false;
+    // On 32-bit x86, HVA classification requires a usable trivial copy
+    // constructor (ignoring move constructors) and a trivial destructor.
+    if (Triple.getArch() == llvm::Triple::x86 &&
+        (!hasMSVCVectorCallTrivialCopy(RD) || RD->hasNonTrivialDestructor()))
+      return false;
+    for (const CXXBaseSpecifier &B : RD->bases()) {
+      if (const CXXRecordDecl *BRD = B.getType()->getAsCXXRecordDecl())
+        if (!isPermittedToBeHomogeneousAggregate(BRD))
+          return false;
+    }
+    for (const FieldDecl *FD : RD->fields()) {
+      if (const CXXRecordDecl *FRD = FD->getType()->getAsCXXRecordDecl())
+        if (!isPermittedToBeHomogeneousAggregate(FRD))
+          return false;
+    }
+    return true;
+  }
+  // All aggregates are permitted to be HFA on other non-ARM platforms.
+  if (!Triple.isAArch64())
     return true;
   // MSVC Windows on Arm64 has its own rules for determining if a type is HFA
   // that are inconsistent with the AAPCS64 ABI. The following are our best

@@ -291,6 +291,12 @@ features cannot lower the translation-unit ABI level;
   data pointers are now returned indirectly via `sret`, matching MSVC.
   `-fclang-abi-compat=23` restores the previous direct return.
 
+- On x86/x64 Windows, `__vectorcall` HFAs/HVAs are now returned directly in
+  `XMM0..XMM3` from C++ instance methods (and for x64 non-trivial destructor
+  HVAs), and empty/polymorphic records or empty subobjects disqualify HVA
+  classification, matching MSVC. `-fclang-abi-compat=23` restores the previous
+  behavior.
+
 ### AST Dumping Potentially Breaking Changes
 
 - The AST printer (`-ast-print`) now prints a floating-point literal as the
