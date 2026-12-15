@@ -111,6 +111,9 @@ from the [LLVM releases web site](https://llvm.org/releases/).
   imports exist and warns (`LNK4199`) on unused `/delayload` entries.
 * Added support for `/delay:unload` and `/delay:nobind` (including PDB fixup
   entries for bound and unload delay-load tables).
+* `/guard:ehcont` now diagnoses unsupported x86 and ARMNT targets (`LNK1246`)
+  and objects with live EH handlers not compiled with `/guard:ehcont`
+  (`LNK2047`).
 
 ### MinGW Improvements
 
