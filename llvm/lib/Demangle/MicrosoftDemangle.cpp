@@ -1942,8 +1942,14 @@ Demangler::demangleFunctionType(std::string_view &MangledName,
 FunctionSymbolNode *
 Demangler::demangleFunctionEncoding(std::string_view &MangledName) {
   FuncClass ExtraFlags = FC_None;
-  if (consumeFront(MangledName, "$$J0"))
-    ExtraFlags = FC_ExternC;
+  while (true) {
+    if (consumeFront(MangledName, "$$J0"))
+      ExtraFlags = FuncClass(ExtraFlags | FC_ExternC);
+    else if (consumeFront(MangledName, "$$h"))
+      continue; // ARM64EC hybrid function marker.
+    else
+      break;
+  }
 
   if (MangledName.empty()) {
     Error = true;
