@@ -53,4 +53,39 @@ int read_with_tls_guard() {
   return tl_with_guard.v;
 }
 
+// CHECK: define dso_local noundef i32 @"?test_enable_apx@@YAHHH@Z"{{.*}}#[[APX_EN:[0-9]+]]
+[[msvc::enable(feature:APX)]] int test_enable_apx(int a, int b) {
+  return a + b;
+}
+
+// CHECK: define dso_local noundef i32 @"?test_disable_apx@@YAHHH@Z"{{.*}}#[[APX_DIS:[0-9]+]]
+[[msvc::disable(feature:APX)]] int test_disable_apx(int a, int b) {
+  return a + b;
+}
+
+// Combining [[msvc::enable/disable]] with target(...) in any order preserves
+// both sets of target features.
+// CHECK: define dso_local noundef i32 @"?test_enable_apx_target1@@YAHH@Z"{{.*}}#[[APX_AVX2:[0-9]+]]
+[[msvc::enable(feature:APX)]] __attribute__((target("avx2"))) int test_enable_apx_target1(int a) {
+  return a;
+}
+
+// CHECK: define dso_local noundef i32 @"?test_enable_apx_target2@@YAHH@Z"{{.*}}#[[APX_AVX2]]
+__attribute__((target("avx2"))) [[msvc::enable(feature:APX)]] int test_enable_apx_target2(int a) {
+  return a;
+}
+
+// CHECK: define dso_local noundef i32 @"?test_enable_apx_target3@@YAHH@Z"{{.*}}#[[APX_AVX2]]
+[[msvc::enable(feature:APX), gnu::target("avx2")]] int test_enable_apx_target3(int a) {
+  return a;
+}
+
+// CHECK: define dso_local noundef i32 @"?test_enable_apx_target4@@YAHH@Z"{{.*}}#[[APX_AVX2]]
+[[gnu::target("avx2"), msvc::enable(feature:APX)]] int test_enable_apx_target4(int a) {
+  return a;
+}
+
 // CHECK-DAG: attributes #[[FLATTEN_CALL]] = {{.*}}alwaysinline
+// CHECK-DAG: attributes #[[APX_EN]] = {{.*}}"target-features"="{{.*}}+egpr{{.*}}"
+// CHECK-DAG: attributes #[[APX_DIS]] = {{.*}}"target-features"="{{.*}}-egpr{{.*}}"
+// CHECK-DAG: attributes #[[APX_AVX2]] = {{.*}}"target-features"="{{[^"]*}}+avx2{{[^"]*}}+egpr{{[^"]*}}"

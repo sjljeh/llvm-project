@@ -3820,8 +3820,86 @@ static void handleTargetAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
       S.checkTargetAttr(LiteralLoc, Str))
     return;
 
+  if (const auto *Existing = D->getAttr<TargetAttr>();
+      Existing && Existing->isImplicit() &&
+      D->hasAttr<MSVCEnableDisableAttr>() && Str != "default") {
+    std::string Combined =
+        Str.empty() ? Existing->getFeaturesStr().str()
+                    : (Str + "," + Existing->getFeaturesStr()).str();
+    D->dropAttr<TargetAttr>();
+    D->addAttr(::new (S.Context) TargetAttr(S.Context, AL, Combined));
+    return;
+  }
+
   TargetAttr *NewAttr = ::new (S.Context) TargetAttr(S.Context, AL, Str);
   D->addAttr(NewAttr);
+}
+
+static void handleMSVCEnableDisableAttr(Sema &S, Decl *D,
+                                        const ParsedAttr &AL) {
+  if (!AL.isArgIdent(0) || !AL.isArgIdent(1))
+    return;
+
+  IdentifierLoc *KindLoc = AL.getArgAsIdent(0);
+  IdentifierLoc *FeatLoc = AL.getArgAsIdent(1);
+  IdentifierInfo *KindII = KindLoc->getIdentifierInfo();
+  IdentifierInfo *FeatII = FeatLoc->getIdentifierInfo();
+
+  if (!KindII->getName().equals_insensitive("feature")) {
+    S.Diag(KindLoc->getLoc(), diag::warn_attribute_type_not_supported)
+        << AL << KindII;
+    return;
+  }
+
+  auto *NewAttr =
+      ::new (S.Context) MSVCEnableDisableAttr(S.Context, AL, KindII, FeatII);
+  StringRef FeatName = FeatII->getName();
+  bool Enable = NewAttr->isEnable();
+  std::string TargetFeat;
+  const llvm::Triple &TT = S.Context.getTargetInfo().getTriple();
+  if (TT.getArch() == llvm::Triple::x86_64) {
+    if (FeatName.equals_insensitive("APX"))
+      TargetFeat = Enable ? "apxf" : "no-apxf";
+  } else if (TT.isAArch64()) {
+    std::string Lower = FeatName.lower();
+    if (Lower == "sme" || Lower == "cssc" || Lower == "faminmax" ||
+        Lower == "lse" || Lower == "rcpc") {
+      TargetFeat = Enable ? Lower : ("no-" + Lower);
+    } else if (Lower == "rcpc2") {
+      TargetFeat = Enable ? "rcpc,rcpc-immo" : "no-rcpc-immo";
+    }
+  }
+
+  if (TargetFeat.empty()) {
+    S.Diag(FeatLoc->getLoc(), diag::warn_attribute_type_not_supported)
+        << AL << FeatII;
+    return;
+  }
+
+  D->addAttr(NewAttr);
+
+  auto *FD = dyn_cast<FunctionDecl>(D);
+  if (!FD || FD->hasAttr<TargetVersionAttr>())
+    return;
+
+  if (const auto *Existing = FD->getAttr<TargetAttr>()) {
+    if (Existing->isDefaultVersion())
+      return;
+    std::string Combined =
+        Existing->getFeaturesStr().empty()
+            ? TargetFeat
+            : (Existing->getFeaturesStr() + "," + TargetFeat).str();
+    if (Existing->isImplicit()) {
+      FD->dropAttr<TargetAttr>();
+      FD->addAttr(TargetAttr::CreateImplicit(S.Context, Combined));
+    } else {
+      AttributeCommonInfo Info = *Existing;
+      FD->dropAttr<TargetAttr>();
+      FD->addAttr(::new (S.Context) TargetAttr(S.Context, Info, Combined));
+    }
+  } else {
+    FD->addAttr(TargetAttr::CreateImplicit(S.Context, TargetFeat));
+  }
 }
 
 static void handleTargetClonesAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
@@ -8150,6 +8228,9 @@ ProcessDeclAttribute(Sema &S, Decl *D, const ParsedAttr &AL,
     break;
   case ParsedAttr::AT_Target:
     handleTargetAttr(S, D, AL);
+    break;
+  case ParsedAttr::AT_MSVCEnableDisable:
+    handleMSVCEnableDisableAttr(S, D, AL);
     break;
   case ParsedAttr::AT_TargetVersion:
     handleTargetVersionAttr(S, D, AL);
