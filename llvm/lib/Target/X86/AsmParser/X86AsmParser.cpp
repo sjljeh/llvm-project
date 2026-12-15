@@ -2987,14 +2987,16 @@ bool X86AsmParser::parseIntelOperand(OperandVector &Operands, StringRef Name) {
   bool MaybeDirectBranchDest = true;
 
   if (Parser.isParsingMasm()) {
+    bool HasSymbolRef = SM.getSym() != nullptr;
     if (is64BitMode() &&
-        ((PtrInOperand && !IndexReg) || SM.getElementSize() > 0)) {
+        ((PtrInOperand && !IndexReg && HasSymbolRef) ||
+         SM.getElementSize() > 0)) {
       DefaultBaseReg = X86::RIP;
     }
     if (IsUnconditionalBranch) {
       if (PtrInOperand) {
         MaybeDirectBranchDest = false;
-        if (is64BitMode())
+        if (is64BitMode() && !IndexReg && HasSymbolRef)
           DefaultBaseReg = X86::RIP;
       } else if (!BaseReg && !IndexReg && Disp &&
                  Disp->getKind() == MCExpr::SymbolRef) {
