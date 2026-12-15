@@ -343,7 +343,8 @@ private:
                               ArrayRef<SectionChunk *> symIdxChunks,
                               std::vector<Symbol *> &symbols);
   void maybeAddRVATable(SymbolRVASet tableSymbols, StringRef tableSym,
-                        StringRef countSym, bool hasFlag=false);
+                        StringRef countSym, bool hasFlag = false,
+                        bool setThumbBit = false);
   void setSectionPermissions();
   void populateVolatileMetadata();
   void setECSymbols();
@@ -2632,6 +2633,17 @@ void Writer::markSymbolsWithRelocations(ObjFile *file,
         // Ignore relative relocations on x86. On x86_64 they can't be ignored
         // since they're also used to compute absolute addresses.
         continue;
+      if (ctx.config.machine == ARMNT &&
+          (reloc.Type == COFF::IMAGE_REL_ARM_BLX23T ||
+           reloc.Type == COFF::IMAGE_REL_ARM_BRANCH24T ||
+           reloc.Type == COFF::IMAGE_REL_ARM_BRANCH20T ||
+           reloc.Type == COFF::IMAGE_REL_ARM_BRANCH11 ||
+           reloc.Type == COFF::IMAGE_REL_ARM_BLX11 ||
+           reloc.Type == COFF::IMAGE_REL_ARM_BRANCH24 ||
+           reloc.Type == COFF::IMAGE_REL_ARM_BLX24))
+        // Direct call/branch relocations on ARMNT cannot take a function's
+        // address.
+        continue;
 
       Symbol *ref = sc->file->getSymbol(reloc.SymbolTableIndex);
       maybeAddAddressTakenFunction(usedSymbols, ref);
@@ -2868,8 +2880,10 @@ void Writer::createGuardCFTables() {
     if (c.inputChunk->getAlignment() < 16)
       c.inputChunk->setAlignment(16);
 
+  const bool setThumbBit = config->machine == ARMNT;
+
   maybeAddRVATable(std::move(addressTakenSyms), "__guard_fids_table",
-                   "__guard_fids_count");
+                   "__guard_fids_count", /*hasFlag=*/false, setThumbBit);
 
   // Add the Guard Address Taken IAT Entry Table (.giats).
   maybeAddRVATable(std::move(giatsRVASet), "__guard_iat_table",
@@ -2878,12 +2892,12 @@ void Writer::createGuardCFTables() {
   // Add the longjmp target table unless the user told us not to.
   if (config->guardCF & GuardCFLevel::LongJmp)
     maybeAddRVATable(std::move(longJmpTargets), "__guard_longjmp_table",
-                     "__guard_longjmp_count");
+                     "__guard_longjmp_count", /*hasFlag=*/false, setThumbBit);
 
   // Add the ehcont target table unless the user told us not to.
   if (config->guardCF & GuardCFLevel::EHCont)
     maybeAddRVATable(std::move(ehContTargets), "__guard_eh_cont_table",
-                     "__guard_eh_cont_count");
+                     "__guard_eh_cont_count", /*hasFlag=*/false, setThumbBit);
 
   // Set __guard_flags, which will be used in the load config to indicate that
   // /guard:cf was enabled.
@@ -2962,15 +2976,16 @@ void Writer::markSymbolsForRVATable(ObjFile *file,
 // tableChunk so that we can emit base relocations for it and resolve section
 // relative relocations.
 void Writer::maybeAddRVATable(SymbolRVASet tableSymbols, StringRef tableSym,
-                              StringRef countSym, bool hasFlag) {
+                              StringRef countSym, bool hasFlag,
+                              bool setThumbBit) {
   if (tableSymbols.empty())
     return;
 
   NonSectionChunk *tableChunk;
   if (hasFlag)
-    tableChunk = make<RVAFlagTableChunk>(std::move(tableSymbols));
+    tableChunk = make<RVAFlagTableChunk>(std::move(tableSymbols), setThumbBit);
   else
-    tableChunk = make<RVATableChunk>(std::move(tableSymbols));
+    tableChunk = make<RVATableChunk>(std::move(tableSymbols), setThumbBit);
   rdataSec->addChunk(tableChunk);
 
   ctx.forEachSymtab([&](SymbolTable &symtab) {

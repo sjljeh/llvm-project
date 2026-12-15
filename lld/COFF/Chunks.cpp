@@ -1054,12 +1054,27 @@ uint16_t getAddr32NBRelocType(MachineTypes machine) {
   }
 }
 
+static bool isARMThumbChunk(const Chunk *c) {
+  if (!c)
+    return false;
+  if (const auto *sc = dyn_cast<SectionChunk>(c)) {
+    if (sc->file->symtab.ctx.config.mingw)
+      return sc->header->Characteristics & IMAGE_SCN_MEM_EXECUTE;
+    return sc->header->Characteristics & IMAGE_SCN_MEM_16BIT;
+  }
+  return c->getOutputCharacteristics() & IMAGE_SCN_MEM_EXECUTE;
+}
+
 void RVATableChunk::getFixups(const COFFLinkerContext &ctx,
                               std::vector<pdb::FixupRecord> &out) const {
   std::vector<uint32_t> targets;
   targets.reserve(syms.size());
-  for (const ChunkAndOffset &co : syms)
-    targets.push_back(co.inputChunk->getRVA() + co.offset);
+  for (const ChunkAndOffset &co : syms) {
+    uint32_t rva = co.inputChunk->getRVA() + co.offset;
+    if (setThumbBit && isARMThumbChunk(co.inputChunk))
+      rva |= 1;
+    targets.push_back(rva);
+  }
   llvm::sort(targets);
   uint16_t type = getAddr32NBRelocType(ctx.config.machine);
   uint32_t siteRVA = getRVA();
@@ -1073,8 +1088,12 @@ void RVATableChunk::getFixups(const COFFLinkerContext &ctx,
 void RVATableChunk::writeTo(uint8_t *buf) const {
   ulittle32_t *begin = reinterpret_cast<ulittle32_t *>(buf);
   size_t cnt = 0;
-  for (const ChunkAndOffset &co : syms)
-    begin[cnt++] = co.inputChunk->getRVA() + co.offset;
+  for (const ChunkAndOffset &co : syms) {
+    uint32_t rva = co.inputChunk->getRVA() + co.offset;
+    if (setThumbBit && isARMThumbChunk(co.inputChunk))
+      rva |= 1;
+    begin[cnt++] = rva;
+  }
   llvm::sort(begin, begin + cnt);
   assert(std::unique(begin, begin + cnt) == begin + cnt &&
          "RVA tables should be de-duplicated");
@@ -1090,7 +1109,10 @@ void RVAFlagTableChunk::writeTo(uint8_t *buf) const {
   for (auto t : zip(syms, flags)) {
     const auto &sym = std::get<0>(t);
     auto &flag = std::get<1>(t);
-    flag.rva = sym.inputChunk->getRVA() + sym.offset;
+    uint32_t rva = sym.inputChunk->getRVA() + sym.offset;
+    if (setThumbBit && isARMThumbChunk(sym.inputChunk))
+      rva |= 1;
+    flag.rva = rva;
     flag.flag = 0;
   }
   llvm::sort(flags,
