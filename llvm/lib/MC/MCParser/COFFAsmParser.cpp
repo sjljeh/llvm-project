@@ -176,6 +176,7 @@ bool COFFAsmParser::parseSectionFlags(StringRef SectionName,
   };
 
   bool ReadOnlyRemoved = false;
+  bool ExplicitInitData = false;
   unsigned SecFlags = None;
 
   for (char FlagChar : FlagsString) {
@@ -186,12 +187,13 @@ bool COFFAsmParser::parseSectionFlags(StringRef SectionName,
 
     case 'b': // bss section
       SecFlags |= Alloc;
-      if (SecFlags & InitData)
+      if (ExplicitInitData)
         return TokError("conflicting section flags 'b' and 'd'.");
-      SecFlags &= ~Load;
+      SecFlags &= ~(InitData | Load);
       break;
 
     case 'd': // data section
+      ExplicitInitData = true;
       SecFlags |= InitData;
       if (SecFlags & Alloc)
         return TokError("conflicting section flags 'b' and 'd'.");
@@ -212,9 +214,9 @@ bool COFFAsmParser::parseSectionFlags(StringRef SectionName,
     case 'r': // read-only
       ReadOnlyRemoved = false;
       SecFlags |= NoWrite;
-      if ((SecFlags & Code) == 0)
+      if ((SecFlags & (Code | Alloc)) == 0)
         SecFlags |= InitData;
-      if ((SecFlags & NoLoad) == 0)
+      if ((SecFlags & (NoLoad | Alloc)) == 0)
         SecFlags |= Load;
       break;
 
