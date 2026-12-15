@@ -27314,11 +27314,24 @@ static SDValue recoverFramePointer(SelectionDAG &DAG, const Function *Fn,
   SDValue ParentFrameOffset =
       DAG.getNode(ISD::LOCAL_RECOVER, dl, PtrVT, OffsetSymVal);
 
-  // Return EntryEBP + ParentFrameOffset for x64. This adjusts from RSP after
-  // prologue to RBP in the parent function.
+  // Return (EntryEBP + ParentFrameOffset) & ParentFrameAlignMask for x64.
+  // For unaligned frames this computes EstablisherFrame + SEHFrameOffset (= RBP);
+  // for dynamically realigned frames ParentFrameOffset is 0 and
+  // ParentFrameAlignMask is -MaxAlign, recovering the realigned local base.
   const X86Subtarget &Subtarget = DAG.getSubtarget<X86Subtarget>();
-  if (Subtarget.is64Bit())
-    return DAG.getNode(ISD::ADD, dl, PtrVT, EntryEBP, ParentFrameOffset);
+  if (Subtarget.is64Bit()) {
+    SDValue Recovered =
+        DAG.getNode(ISD::ADD, dl, PtrVT, EntryEBP, ParentFrameOffset);
+    MCContext &Ctx = MF.getContext();
+    MCSymbol *AlignMaskSym = Ctx.getOrCreateSymbol(
+        Ctx.getAsmInfo().getInternalSymbolPrefix() +
+        GlobalValue::dropLLVMManglingEscape(Fn->getName()) +
+        "$parent_frame_align_mask");
+    SDValue AlignMaskSymVal = DAG.getMCSymbol(AlignMaskSym, PtrVT);
+    SDValue AlignMask =
+        DAG.getNode(ISD::LOCAL_RECOVER, dl, PtrVT, AlignMaskSymVal);
+    return DAG.getNode(ISD::AND, dl, PtrVT, Recovered, AlignMask);
+  }
 
   int RegNodeSize = getSEHRegistrationNodeSize(Fn);
   // RegNodeBase = EntryEBP - RegNodeSize

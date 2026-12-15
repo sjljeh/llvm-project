@@ -270,6 +270,7 @@ define dso_local i32 @has_funclet(i32 %x) local_unnamed_addr personality ptr @__
 ; CHECK-NEXT:    .long "?dtor$5@?0?has_funclet@4HA"@IMGREL # FinallyFunclet
 ; CHECK-NEXT:    .long 0 # Null
 ; CHECK-NEXT:  .Llsda_end0:
+; CHECK-NEXT:  .Lhas_funclet$parent_frame_align_mask = -1
 ; CHECK-NEXT:    .text
 ; CHECK-NEXT:    .seh_endproc
 ; CHECK-NEXT:    .def "?dtor$5@?0?has_funclet@4HA";
