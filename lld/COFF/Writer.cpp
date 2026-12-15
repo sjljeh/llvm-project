@@ -991,6 +991,9 @@ void Writer::addSyntheticIdata() {
   // chunks from other linked in object files to be grouped together.
   // See Microsoft PE/COFF spec 5.4 for details.
   auto add = [&](StringRef n, std::vector<Chunk *> &v) {
+    // An empty group would show up as a zero-chunk COFF group in the PDB.
+    if (v.empty())
+      return;
     PartialSection *pSec = createPartialSection(n, rdata);
     pSec->chunks.insert(pSec->chunks.end(), v.begin(), v.end());
   };
