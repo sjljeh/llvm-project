@@ -3206,9 +3206,10 @@ uint32_t Writer::getChunkFunctionPadding(const OutputSection *sec,
   if (!pad)
     return 0;
   // On x86, link.exe only pads chunks compiled with /hotpatch (or import
-  // thunks). On x64 and ARM64, link.exe pads all code SectionChunks and
+  // thunks). On x64, ARMNT, and ARM64, link.exe pads all code SectionChunks and
   // ImportThunkChunks unconditionally when requested.
-  if (c->getMachine() == AMD64 || isAnyArm64(c->getMachine()))
+  if (c->getMachine() == AMD64 || c->getMachine() == ARMNT ||
+      isAnyArm64(c->getMachine()))
     return (isa<SectionChunk>(c) || isa<ImportThunkChunk>(c)) ? pad : 0;
   return c->isHotPatchable() ? pad : 0;
 }
