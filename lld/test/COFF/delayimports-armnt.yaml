@@ -7,6 +7,7 @@
 # RUN: llvm-readobj --coff-basereloc %t.exe | FileCheck -check-prefix=BASEREL %s
 # RUN: llvm-objdump --no-print-imm-hex -d %t.exe | FileCheck --check-prefix=DISASM %s
 # RUN: llvm-readobj --file-headers %t.exe | FileCheck -check-prefix=DIR %s
+# RUN: llvm-readobj --unwind %t.exe | FileCheck --check-prefix=UNWIND %s
 
 # IMPORT:      Format: COFF-ARM
 # IMPORT-NEXT: Arch: thumb
@@ -16,8 +17,8 @@
 # IMPORT-NEXT:   Attributes: 0x1
 # IMPORT-NEXT:   ModuleHandle: 0x3008
 # IMPORT-NEXT:   ImportAddressTable: 0x3010
-# IMPORT-NEXT:   ImportNameTable: 0x2044
-# IMPORT-NEXT:   BoundDelayImportTable: 0x205C
+# IMPORT-NEXT:   ImportNameTable: 0x2054
+# IMPORT-NEXT:   BoundDelayImportTable: 0x206C
 # IMPORT-NEXT:   UnloadDelayImportTable: 0x0
 # IMPORT-NEXT:   Import {
 # IMPORT-NEXT:     Symbol: function (0)
@@ -60,7 +61,7 @@
 # DISASM-NEXT:               f20d 0b10       addw    r11, sp, #16
 # DISASM-NEXT:               ed2d 0b10       vpush   {d0, d1, d2, d3, d4, d5, d6, d7}
 # DISASM-NEXT:               4661            mov     r1, r12
-# DISASM-NEXT:               f242 0004       movw r0, #8196
+# DISASM-NEXT:               f242 0014       movw r0, #8212
 # DISASM-NEXT:               f2c0 0040       movt    r0, #64
 # DISASM-NEXT:               f241 0201       movw r2, #4097
 # DISASM-NEXT:               f2c0 0240       movt    r2, #64
@@ -70,8 +71,34 @@
 # DISASM-NEXT:               e8bd 480f       pop.w   {r0, r1, r2, r3, r11, lr}
 # DISASM-NEXT:               4760            bx      r12
 #
-# DIR:         DelayImportDescriptorRVA: 0x2004
+# DIR:         DelayImportDescriptorRVA: 0x2014
 # DIR-NEXT:    DelayImportDescriptorSize: 0x40
+#
+# UNWIND:      UnwindInformation [
+# UNWIND-NEXT:   RuntimeFunction {
+# UNWIND-NEXT:     Function: 0x401019
+# UNWIND-NEXT:     ExceptionRecord: 0x402004
+# UNWIND-NEXT:     ExceptionData {
+# UNWIND-NEXT:       FunctionLength: 44
+# UNWIND-NEXT:       Version: 0
+# UNWIND-NEXT:       ExceptionData: No
+# UNWIND-NEXT:       EpiloguePacked: Yes
+# UNWIND-NEXT:       Fragment: No
+# UNWIND-NEXT:       EpilogueOffset: 6
+# UNWIND-NEXT:       ByteCodeLength: 12
+# UNWIND-NEXT:       Prologue [
+# UNWIND-NEXT:         0xf5 0x07           ; vpush {d0-d7}
+# UNWIND-NEXT:         0xfc                ; nop.w
+# UNWIND-NEXT:         0xa8 0x0f           ; push.w {r0-r3, r11, lr}
+# UNWIND-NEXT:       ]
+# UNWIND-NEXT:       Epilogue [
+# UNWIND-NEXT:         0xf5 0x07           ; vpop {d0-d7}
+# UNWIND-NEXT:         0xa8 0x0f           ; pop.w {r0-r3, r11, pc}
+# UNWIND-NEXT:         0xfd                ; bx <reg>
+# UNWIND-NEXT:       ]
+# UNWIND-NEXT:     }
+# UNWIND-NEXT:   }
+# UNWIND-NEXT: ]
 
 
 --- !COFF
