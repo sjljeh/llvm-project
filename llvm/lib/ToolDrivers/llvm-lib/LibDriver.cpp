@@ -65,6 +65,30 @@ static std::string getDefaultOutputPath(const NewArchiveMember &FirstMember) {
   return std::string(Val);
 }
 
+static std::string normalizeWarningCode(StringRef Code) {
+  std::string Lower = Code.trim().lower();
+  if (StringRef(Lower).starts_with("lnk"))
+    Lower.erase(0, 3);
+  return Lower;
+}
+
+namespace {
+struct WarningConfig {
+  bool AllAsErrors = false;
+  StringSet<> SpecificAsErrors;
+  StringSet<> Ignored;
+
+  bool isIgnored(StringRef Code) const {
+    return Ignored.contains(normalizeWarningCode(Code));
+  }
+
+  bool isError(StringRef Code) const {
+    return AllAsErrors ||
+           SpecificAsErrors.contains(normalizeWarningCode(Code));
+  }
+};
+} // namespace
+
 static std::vector<StringRef> getSearchPaths(opt::InputArgList *Args,
                                              StringSaver &Saver) {
   std::vector<StringRef> Ret;
@@ -515,10 +539,38 @@ int llvm::libDriverMain(ArrayRef<const char *> ArgsArr) {
     return 0;
   }
 
-  // Parse /ignore:
-  llvm::StringSet<> IgnoredWarnings;
-  for (auto *Arg : Args.filtered(OPT_ignore))
-    IgnoredWarnings.insert(Arg->getValue());
+  // Parse /ignore: and /WX[:NO|:nnnn[,nnnn...]]
+  WarningConfig Warnings;
+  for (auto *Arg : Args.filtered(OPT_ignore)) {
+    SmallVector<StringRef, 4> Parts;
+    StringRef(Arg->getValue())
+        .split(Parts, ',', /*MaxSplit=*/-1, /*KeepEmpty=*/false);
+    for (StringRef Part : Parts)
+      Warnings.Ignored.insert(normalizeWarningCode(Part));
+  }
+  for (auto *Arg : Args.filtered(OPT_WX, OPT_WX_arg)) {
+    if (Arg->getOption().matches(OPT_WX)) {
+      Warnings.AllAsErrors = true;
+      continue;
+    }
+    StringRef Val = Arg->getValue();
+    if (Val.equals_insensitive("no")) {
+      Warnings.AllAsErrors = false;
+      Warnings.SpecificAsErrors.clear();
+      continue;
+    }
+    SmallVector<StringRef, 4> Parts;
+    Val.split(Parts, ',', /*MaxSplit=*/-1, /*KeepEmpty=*/true);
+    for (StringRef Part : Parts) {
+      std::string Norm = normalizeWarningCode(Part);
+      if (Norm.empty() ||
+          (!llvm::all_of(Norm, isDigit) && Norm != "emptyoutput")) {
+        llvm::errs() << "invalid /WX: argument '" << Val << "'\n";
+        return 1;
+      }
+      Warnings.SpecificAsErrors.insert(Norm);
+    }
+  }
 
   // get output library path, if any
   std::string OutputPath;
@@ -619,6 +671,15 @@ int llvm::libDriverMain(ArrayRef<const char *> ArgsArr) {
         return 1;
       }
       Def = std::move(*ParsedDef);
+      for (const std::string &W : Def.Warnings) {
+        if (!Warnings.isIgnored("4017")) {
+          llvm::errs() << "warning: " << W << "\n";
+          if (Warnings.isError("4017")) {
+            llvm::errs() << "treating warning as error due to /WX\n";
+            return 1;
+          }
+        }
+      }
     }
 
     for (auto *Arg : Args.filtered(OPT_export_sym)) {
@@ -657,6 +718,15 @@ int llvm::libDriverMain(ArrayRef<const char *> ArgsArr) {
                      << errorToErrorCode(NativeDef.takeError()).message();
         return 1;
       }
+      for (const std::string &W : NativeDef->Warnings) {
+        if (!Warnings.isIgnored("4017")) {
+          llvm::errs() << "warning: " << W << "\n";
+          if (Warnings.isError("4017")) {
+            llvm::errs() << "treating warning as error due to /WX\n";
+            return 1;
+          }
+        }
+      }
       NativeExports = std::move(NativeDef->Exports);
       applyExportDecorations(NativeExports, Symbols,
                              COFF::IMAGE_FILE_MACHINE_ARM64);
@@ -691,11 +761,11 @@ int llvm::libDriverMain(ArrayRef<const char *> ArgsArr) {
   // If no input files and not told otherwise, silently do nothing to match
   // lib.exe
   if (!Args.hasArgNoClaim(OPT_INPUT) && !Args.hasArg(OPT_llvmlibempty)) {
-    if (!IgnoredWarnings.contains("emptyoutput")) {
+    if (!Warnings.isIgnored("emptyoutput")) {
       llvm::errs() << "warning: no input files, not writing output file\n";
       llvm::errs() << "         pass /llvmlibempty to write empty .lib file,\n";
       llvm::errs() << "         pass /ignore:emptyoutput to suppress warning\n";
-      if (Args.hasFlag(OPT_WX, OPT_WX_no, false)) {
+      if (Warnings.isError("emptyoutput")) {
         llvm::errs() << "treating warning as error due to /WX\n";
         return 1;
       }

@@ -1,0 +1,31 @@
+# Test /WX:NO, /WX:nnnn[,...] warning-as-error filtering, and comma-separated /IGNORE:.
+
+# /WX:4006 does not promote unrelated warnings (emptyoutput) to errors.
+RUN: llvm-lib -out:%t.lib /WX:4006 2>&1 | FileCheck --check-prefix=WARN %s
+WARN: warning: no input files, not writing output file
+WARN-NOT: treating warning as error
+
+# /WX:4006,emptyoutput promotes emptyoutput to an error.
+RUN: not llvm-lib -out:%t.lib /WX:4006,emptyoutput 2>&1 | FileCheck --check-prefix=ERR %s
+ERR: warning: no input files, not writing output file
+ERR: treating warning as error due to /WX
+
+# /WX:NO clears previous /WX:nnnn selections.
+RUN: llvm-lib -out:%t.lib /WX:4006,emptyoutput /WX:NO 2>&1 | FileCheck --check-prefix=WARN %s
+
+# Comma-separated /IGNORE: suppresses matching warning codes.
+RUN: llvm-lib -out:%t.lib /WX /IGNORE:LNK4006,emptyoutput 2>&1 | FileCheck --check-prefix=QUIET --allow-empty %s
+QUIET-NOT: warning:
+
+# Invalid /WX: argument is diagnosed.
+RUN: not llvm-lib -out:%t.lib /WX:bogus 2>&1 | FileCheck --check-prefix=INVALID %s
+INVALID: invalid /WX: argument 'bogus'
+
+# .def DESCRIPTION warnings are emitted by llvm-lib and respect /IGNORE:4017 and /WX:4017.
+RUN: printf "LIBRARY foo.dll\nDESCRIPTION hello world\nEXPORTS\n  bar\n" > %t.desc.def
+RUN: llvm-lib /DEF:%t.desc.def /MACHINE:X64 /OUT:%t.desc.lib 2>&1 | FileCheck --check-prefix=DESCWARN %s
+DESCWARN: warning: DESCRIPTION statement not supported for the target platform; ignored [LNK4017]
+RUN: llvm-lib /DEF:%t.desc.def /MACHINE:X64 /OUT:%t.desc.lib /IGNORE:4017 2>&1 | FileCheck --check-prefix=QUIET --allow-empty %s
+RUN: not llvm-lib /DEF:%t.desc.def /MACHINE:X64 /OUT:%t.desc.lib /WX:4017 2>&1 | FileCheck --check-prefix=DESCERR %s
+DESCERR: warning: DESCRIPTION statement not supported for the target platform; ignored [LNK4017]
+DESCERR: treating warning as error due to /WX
