@@ -2855,9 +2855,11 @@ bool ARMTargetLowering::IsEligibleForTailCallOptimization(
 
   // Also avoid sibcall optimization if either caller or callee uses struct
   // return semantics.
-  bool isCalleeStructRet = Outs.empty() ? false : Outs[0].Flags.isSRet();
+  bool isCalleeStructRet =
+      llvm::any_of(Outs, [](const ISD::OutputArg &O) { return O.Flags.isSRet(); });
   bool isCallerStructRet = MF.getFunction().hasStructRetAttr();
-  if (isCalleeStructRet != isCallerStructRet) {
+  if (isCalleeStructRet != isCallerStructRet ||
+      (Subtarget->isTargetWindows() && isCallerStructRet)) {
     LLVM_DEBUG(dbgs() << "false (struct-ret)\n");
     return false;
   }
@@ -3108,6 +3110,18 @@ ARMTargetLowering::LowerReturn(SDValue Chain, CallingConv::ID CallConv,
     Glue = Chain.getValue(1);
     RetOps.push_back(DAG.getRegister(
         VA.getLocReg(), ReturnF16 ? Arg.getValueType() : VA.getLocVT()));
+  }
+
+  // On Windows ARM32, functions with an sret parameter must return the sret
+  // pointer in r0.
+  if (Subtarget->isTargetWindows()) {
+    if (Register SRetReg = AFI->getSRetReturnReg()) {
+      SDValue Val = DAG.getCopyFromReg(Chain, dl, SRetReg,
+                                       getPointerTy(DAG.getDataLayout()));
+      Chain = DAG.getCopyToReg(Chain, dl, ARM::R0, Val, Glue);
+      Glue = Chain.getValue(1);
+      RetOps.push_back(DAG.getRegister(ARM::R0, MVT::i32));
+    }
   }
   const ARMBaseRegisterInfo *TRI = Subtarget->getRegisterInfo();
   const MCPhysReg *I =
@@ -4407,6 +4421,14 @@ SDValue ARMTargetLowering::LowerFormalArguments(
         // C++ 'structors), record this fact for later use.
         if (VA.getLocReg() == ARM::R0 && Ins[VA.getValNo()].Flags.isReturned()) {
           AFI->setPreservesR0();
+        }
+
+        // On Windows ARM32, functions with an sret parameter must return the
+        // sret pointer in r0.
+        if (Subtarget->isTargetWindows() && Ins[VA.getValNo()].Flags.isSRet()) {
+          Register SRetReg = MF.getRegInfo().createVirtualRegister(RC);
+          Chain = DAG.getCopyToReg(Chain, dl, SRetReg, ArgValue);
+          AFI->setSRetReturnReg(SRetReg);
         }
       }
 
