@@ -226,6 +226,69 @@ struct ChunkRange {
   Chunk *first = nullptr, *last;
 };
 
+// Volatile metadata directory (IMAGE_VOLATILE_METADATA) plus its sorted
+// volatile access RVA table and info range table, as link.exe emits in
+// .rdata$voltmd for x86 and x64.
+class VolatileMetadataChunk : public NonSectionChunk {
+public:
+  struct InfoRange {
+    Chunk *first;
+    Chunk *last;
+  };
+
+  VolatileMetadataChunk() { setAlignment(4); }
+
+  size_t getSize() const override {
+    return 24 + accesses.size() * sizeof(uint32_t) +
+           ranges.size() * 2 * sizeof(uint32_t);
+  }
+
+  void writeTo(uint8_t *buf) const override {
+    memset(buf, 0, getSize());
+    write32le(buf + 0, 24);
+    write16le(buf + 4, minVersion);
+    write16le(buf + 6, maxVersion);
+
+    uint32_t accessOff = 24;
+    uint32_t accessSize = static_cast<uint32_t>(accesses.size() * 4);
+    if (accessSize) {
+      write32le(buf + 8, rva + accessOff);
+      write32le(buf + 12, accessSize);
+      std::vector<uint32_t> rvas;
+      rvas.reserve(accesses.size());
+      for (const ChunkAndOffset &co : accesses)
+        rvas.push_back(co.inputChunk->getRVA() + co.offset);
+      llvm::sort(rvas);
+      for (size_t i = 0; i != rvas.size(); ++i)
+        write32le(buf + accessOff + i * 4, rvas[i]);
+    }
+
+    uint32_t rangeOff = accessOff + accessSize;
+    uint32_t rangeSize = static_cast<uint32_t>(ranges.size() * 8);
+    if (rangeSize) {
+      write32le(buf + 16, rva + rangeOff);
+      write32le(buf + 20, rangeSize);
+      std::vector<std::pair<uint32_t, uint32_t>> rangePairs;
+      rangePairs.reserve(ranges.size());
+      for (const InfoRange &r : ranges) {
+        uint32_t start = r.first->getRVA();
+        uint32_t end = r.last->getRVA() + r.last->getSize();
+        rangePairs.emplace_back(start, end - start);
+      }
+      llvm::sort(rangePairs);
+      for (size_t i = 0; i != rangePairs.size(); ++i) {
+        write32le(buf + rangeOff + i * 8, rangePairs[i].first);
+        write32le(buf + rangeOff + i * 8 + 4, rangePairs[i].second);
+      }
+    }
+  }
+
+  uint16_t minVersion = 0x8000;
+  uint16_t maxVersion = 0x8000;
+  std::vector<ChunkAndOffset> accesses;
+  std::vector<InfoRange> ranges;
+};
+
 // The writer writes a SymbolTable result to a file.
 class Writer {
 public:
@@ -282,6 +345,7 @@ private:
   void maybeAddRVATable(SymbolRVASet tableSymbols, StringRef tableSym,
                         StringRef countSym, bool hasFlag=false);
   void setSectionPermissions();
+  void populateVolatileMetadata();
   void setECSymbols();
   void writeSections();
   void writeBuildId();
@@ -336,6 +400,7 @@ private:
   uint32_t tlsAlignment = 0;
 
   DebugDirectoryChunk *debugDirectory = nullptr;
+  VolatileMetadataChunk *voltmdChunk = nullptr;
   std::vector<std::pair<COFF::DebugType, Chunk *>> debugRecords;
   CVDebugRecordChunk *buildId = nullptr;
   ReproDebugRecordChunk *reproRecord = nullptr;
@@ -857,6 +922,7 @@ void Writer::run() {
     createDynamicRelocs();
     removeUnusedSections();
     layoutSections();
+    populateVolatileMetadata();
     finalizeAddresses();
     removeEmptySections();
     assignOutputSectionIndices();
@@ -1226,6 +1292,30 @@ void Writer::createSections() {
     PartialSection *pSec = createPartialSection(name,
                                                 c->getOutputCharacteristics());
     pSec->chunks.push_back(c);
+  }
+
+  if (!ctx.config.mingw && ctx.config.volatileMetadata &&
+      (ctx.config.machine == I386 || ctx.config.machine == AMD64) &&
+      !ctx.config.discardSection.contains(".rdata")) {
+    bool hasVoltmdRef = false;
+    ctx.forEachSymtab([&](SymbolTable &symtab) {
+      Symbol *s = symtab.findUnderscore("__volatile_metadata");
+      if (s && s->isUsedInRegularObj && isa<DefinedAbsolute>(s))
+        hasVoltmdRef = true;
+    });
+    bool hasObjVoltmd = llvm::any_of(ctx.objFileInstances, [](ObjFile *f) {
+      return f->hasVolatileMetadata() || !f->getVolTblEntries().empty();
+    });
+    if (ctx.config.volatileMetadataExplicit || hasVoltmdRef || hasObjVoltmd) {
+      PartialSection *pSec = createPartialSection(".rdata$voltmd", data | r);
+      voltmdChunk = make<VolatileMetadataChunk>();
+      pSec->chunks.push_back(voltmdChunk);
+      ctx.forEachSymtab([&](SymbolTable &symtab) {
+        Symbol *s = symtab.findUnderscore("__volatile_metadata");
+        if (s && s->isUsedInRegularObj && isa<DefinedAbsolute>(s))
+          replaceSymbol<DefinedSynthetic>(s, s->getName(), voltmdChunk);
+      });
+    }
   }
 
   fixPartialSectionChars(".rsrc", data | r);
@@ -3032,6 +3122,123 @@ void Writer::setSectionPermissions() {
       }
     }
   }
+}
+
+// Aggregate .voltbl associative sections and @vol.md code ranges into
+// .rdata$voltmd before final addresses are assigned.
+void Writer::populateVolatileMetadata() {
+  if (!voltmdChunk)
+    return;
+
+  uint16_t minVer = UINT16_MAX;
+  uint16_t maxVer = 0;
+  bool foundVer = false;
+
+  for (OutputSection *sec : ctx.outputSections) {
+    if (!(sec->header.Characteristics & IMAGE_SCN_MEM_EXECUTE))
+      continue;
+    Chunk *rangeFirst = nullptr;
+    Chunk *rangeLast = nullptr;
+    auto flushRange = [&]() {
+      if (rangeFirst) {
+        voltmdChunk->ranges.push_back({rangeFirst, rangeLast});
+        rangeFirst = rangeLast = nullptr;
+      }
+    };
+    for (Chunk *c : sec->chunks) {
+      if (c->getSize() == 0)
+        continue;
+      auto *sc = dyn_cast<SectionChunk>(c);
+      if (sc && sc->live && sc->file && sc->file->hasVolatileMetadata()) {
+        uint16_t ver = *sc->file->volMdVersion;
+        minVer = std::min(minVer, ver);
+        maxVer = std::max(maxVer, ver);
+        foundVer = true;
+        if (!rangeFirst)
+          rangeFirst = c;
+        rangeLast = c;
+      } else {
+        flushRange();
+      }
+    }
+    flushRange();
+  }
+
+  if (foundVer) {
+    voltmdChunk->minVersion = static_cast<uint16_t>(0x8000u | minVer);
+    voltmdChunk->maxVersion = static_cast<uint16_t>(0x8000u | maxVer);
+  }
+
+  SymbolRVASet accessSet;
+  for (ObjFile *file : ctx.objFileInstances) {
+    for (const ObjFile::VolTblEntry &entry : file->getVolTblEntries()) {
+      SectionChunk *voltbl = entry.voltbl;
+      if (!voltbl)
+        continue;
+      ArrayRef<uint8_t> data = voltbl->getContents();
+      if (!entry.parent) {
+        // Non-associative .voltbl: stream of 32-bit LE records of the form
+        // [0xFFFFFFFF, symIdx, off0, off1, ...], where each offset is relative
+        // to the symbol at COFF symbol table index `symIdx`.
+        if (data.size() % 4 != 0)
+          continue;
+        size_t count = data.size() / 4;
+        SectionChunk *curTarget = nullptr;
+        uint64_t curSymOff = 0;
+        for (size_t i = 0; i < count; ++i) {
+          uint32_t word = read32le(data.data() + i * 4);
+          if (word == 0xFFFFFFFFu) {
+            curTarget = nullptr;
+            if (++i >= count)
+              break;
+            uint32_t symIdx = read32le(data.data() + i * 4);
+            if (symIdx >= file->getSymbols().size())
+              continue;
+            auto *def =
+                dyn_cast_or_null<DefinedRegular>(file->getSymbol(symIdx));
+            if (!def || def->file != file)
+              continue;
+            SectionChunk *sc = def->getChunk();
+            if (!sc || !sc->live || !sc->repl || !sc->repl->live)
+              continue;
+            curTarget = sc->repl;
+            curSymOff = def->getValue();
+            continue;
+          }
+          if (curTarget) {
+            uint64_t off = curSymOff + word;
+            if (off < curTarget->getSize())
+              accessSet.insert({curTarget, static_cast<uint32_t>(off)});
+          }
+        }
+        continue;
+      }
+      SectionChunk *parent = entry.parent;
+      if (!parent->live || !voltbl->live)
+        continue;
+      SectionChunk *target = parent->repl;
+      if (!target || !target->live)
+        continue;
+      uint32_t width = voltbl->getAlignment();
+      if (width != 1 && width != 2 && width != 4)
+        continue;
+      if (data.size() % width != 0)
+        continue;
+      size_t count = data.size() / width;
+      for (size_t i = 0; i != count; ++i) {
+        uint32_t off = 0;
+        if (width == 1)
+          off = data[i];
+        else if (width == 2)
+          off = read16le(data.data() + i * 2);
+        else
+          off = read32le(data.data() + i * 4);
+        if (off < target->getSize())
+          accessSet.insert({target, off});
+      }
+    }
+  }
+  voltmdChunk->accesses.assign(accessSet.begin(), accessSet.end());
 }
 
 // Set symbols used by ARM64EC metadata.
