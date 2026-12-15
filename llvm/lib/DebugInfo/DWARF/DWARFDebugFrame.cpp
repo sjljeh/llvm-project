@@ -114,7 +114,7 @@ void CIE::dump(raw_ostream &OS, DIDumpOptions DumpOpts) const {
                           IsDWARF64 && !DumpOpts.IsEH ? 16 : 8, '0'))
      << " CIE\n"
      << "  Format:                " << FormatString(IsDWARF64) << "\n";
-  if (DumpOpts.IsEH && Version != 1)
+  if (DumpOpts.IsEH && Version != 1 && Version != 3)
     OS << "WARNING: unsupported CIE version\n";
   OS << formatv("  Version:               {0}\n", Version)
      << "  Augmentation:          \"" << Augmentation << "\"\n";
