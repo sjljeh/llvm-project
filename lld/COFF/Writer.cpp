@@ -866,7 +866,9 @@ void Writer::run() {
 
   if (!ctx.config.pdbPath.empty() && ctx.config.debug) {
     assert(buildId);
-    createPDB(ctx, sectionTable, buildId->buildId);
+    createPDB(ctx, sectionTable, buildId->buildId,
+              ArrayRef<uint8_t>(buffer->getBufferStart(),
+                                buffer->getBufferSize()));
   }
   writeBuildId();
 
@@ -1810,6 +1812,8 @@ void Writer::mergeSections() {
       pdata.first = pdataSec->chunks.front();
       pdata.last = pdataSec->chunks.back();
     }
+    ctx.pdataFirst = pdataSec->chunks.front();
+    ctx.pdataLast = pdataSec->chunks.back();
   }
 
   for (auto &p : ctx.config.merge) {

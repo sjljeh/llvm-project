@@ -89,6 +89,10 @@ public:
     return c->osidx == 0 ? nullptr : outputSections[c->osidx - 1];
   }
 
+  // First and last chunks of .pdata before section merging (for PDB [Pdata]).
+  Chunk *pdataFirst = nullptr;
+  Chunk *pdataLast = nullptr;
+
   // Keep one permutation per sorted .pdata range, independent of symbol table.
   struct PdataSortMap {
     uint32_t baseRVA;
