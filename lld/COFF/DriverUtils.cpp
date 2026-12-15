@@ -248,44 +248,106 @@ void LinkerDriver::parsePDBPageSize(StringRef s) {
   ctx.config.pdbPageSize = v;
 }
 
-static uint32_t parseSectionAttributes(COFFLinkerContext &ctx, StringRef s) {
-  uint32_t ret = 0;
-  for (char c : s.lower()) {
+static void parseSectionAttributes(COFFLinkerContext &ctx, StringRef s,
+                                   uint32_t &explicitSet,
+                                   uint32_t &explicitClear) {
+  const uint32_t rwx =
+      IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_EXECUTE;
+  explicitSet = 0;
+  explicitClear = 0;
+
+  bool hasRWX = false;
+  std::string attrs = s.lower();
+  for (size_t i = 0; i != attrs.size(); ++i) {
+    bool negated = attrs[i] == '!';
+    if (negated && (++i == attrs.size() || attrs[i] == '!')) {
+      Fatal(ctx) << "/section: invalid argument: " << s;
+      return;
+    }
+
+    uint32_t mask;
+    bool enable = !negated;
+    char c = attrs[i];
     switch (c) {
     case 'd':
-      ret |= IMAGE_SCN_MEM_DISCARDABLE;
+      mask = IMAGE_SCN_MEM_DISCARDABLE;
       break;
     case 'e':
-      ret |= IMAGE_SCN_MEM_EXECUTE;
+      mask = IMAGE_SCN_MEM_EXECUTE;
+      if (!negated)
+        hasRWX = true;
       break;
     case 'k':
-      ret |= IMAGE_SCN_MEM_NOT_CACHED;
+      mask = IMAGE_SCN_MEM_NOT_CACHED;
+      enable = negated;
       break;
     case 'p':
-      ret |= IMAGE_SCN_MEM_NOT_PAGED;
+      mask = IMAGE_SCN_MEM_NOT_PAGED;
+      enable = negated;
       break;
     case 'r':
-      ret |= IMAGE_SCN_MEM_READ;
+      mask = IMAGE_SCN_MEM_READ;
+      if (!negated)
+        hasRWX = true;
       break;
     case 's':
-      ret |= IMAGE_SCN_MEM_SHARED;
+      mask = IMAGE_SCN_MEM_SHARED;
       break;
     case 'w':
-      ret |= IMAGE_SCN_MEM_WRITE;
+      mask = IMAGE_SCN_MEM_WRITE;
+      if (!negated)
+        hasRWX = true;
       break;
     default:
       Fatal(ctx) << "/section: invalid argument: " << s;
+      return;
+    }
+
+    if (enable) {
+      explicitSet |= mask;
+      explicitClear &= ~mask;
+    } else {
+      explicitClear |= mask;
+      explicitSet &= ~mask;
     }
   }
-  return ret;
+
+  // Specifying any R/W/E attribute opts into replacing that group. Otherwise
+  // link.exe preserves the section's existing R/W/E permissions.
+  if (hasRWX)
+    explicitClear |= rwx & ~explicitSet;
 }
 
-// Parses /section option argument.
+// Parses /section option argument: name,[attrs][,ALIGN=#].
 void LinkerDriver::parseSection(StringRef s) {
-  auto [name, attrs] = s.split(',');
-  if (name.empty() || attrs.empty())
+  auto [name, rest] = s.split(',');
+  if (name.empty() || rest.empty())
     Fatal(ctx) << "/section: invalid argument: " << s;
-  ctx.config.section[name] = parseSectionAttributes(ctx, attrs);
+  auto [attrs, alignPart] = rest.split(',');
+  if (alignPart.empty() && attrs.starts_with_insensitive("align=")) {
+    alignPart = attrs;
+    attrs = "";
+  }
+  if (attrs.empty() && alignPart.empty())
+    Fatal(ctx) << "/section: invalid argument: " << s;
+  auto &secAttr = ctx.config.section[name];
+  if (!attrs.empty()) {
+    uint32_t explicitSet = 0, explicitClear = 0;
+    parseSectionAttributes(ctx, attrs, explicitSet, explicitClear);
+    secAttr.hasAttrs = true;
+    secAttr.set = (secAttr.set & ~explicitClear) | explicitSet;
+    secAttr.clear = (secAttr.clear & ~explicitSet) | explicitClear;
+  }
+  if (!alignPart.empty()) {
+    if (alignPart.contains(',') ||
+        !alignPart.consume_front_insensitive("align="))
+      Fatal(ctx) << "/section: invalid argument: " << s;
+    uint64_t alignVal = 0;
+    if (alignPart.empty() || alignPart.getAsInteger(0, alignVal) ||
+        !isPowerOf2_64(alignVal) || alignVal > 0x10000)
+      Fatal(ctx) << "/section: invalid alignment: " << s;
+    secAttr.align = alignVal;
+  }
 }
 
 // Parses /sectionlayout: option argument.
