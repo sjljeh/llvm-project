@@ -3229,6 +3229,10 @@ void MicrosoftRecordLayoutBuilder::layoutField(const FieldDecl *FD) {
   if (!IsOverlappingEmptyField ||
       (JumpedToDataSize && FirstNonBitfieldOffset != CharUnits::Zero()))
     DataSize = std::max(DataSize, FieldOffset + Info.Size);
+  else if (JumpedToDataSize && DataSize > CharUnits::Zero())
+    DataSize = (FieldOffset + Info.Size).alignTo(Info.Alignment);
+  else
+    DataSize = DataSize.alignTo(Info.Alignment);
 
   Size = std::max(Size, FieldOffset + Info.Size);
   LastFieldWasOverlappingEmpty = IsOverlappingEmptyField;
