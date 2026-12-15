@@ -83,7 +83,7 @@ DEBUGOPT(DebugExplicitImport, 1, 0, Compatible)  ///< Whether or not debug info 
                                                 ///< anonymous namespaces
 
 /// Set debug info source file hashing algorithm.
-ENUM_DEBUGOPT(DebugSrcHash, DebugSrcHashKind, 2, DSH_MD5, Compatible)
+ENUM_DEBUGOPT(DebugSrcHash, DebugSrcHashKind, 3, DSH_MD5, Compatible)
 
 DEBUGOPT(SplitDwarfInlining, 1, 1, Compatible) ///< Whether to include inlining info in the
                                               ///< skeleton CU to allow for symbolication

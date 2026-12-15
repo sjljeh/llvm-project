@@ -618,6 +618,14 @@
 // RUN:     | FileCheck -check-prefix=ZH_SHA256 %s
 // ZH_SHA256: "-gsrc-hash=sha256"
 
+// RUN: %clang_cl /ZH:SHA384 /c -### -- %s 2>&1 \
+// RUN:     | FileCheck -check-prefix=ZH_SHA384 %s
+// ZH_SHA384: "-gsrc-hash=sha384"
+
+// RUN: %clang_cl /ZH:SHA512 /c -### -- %s 2>&1 \
+// RUN:     | FileCheck -check-prefix=ZH_SHA512 %s
+// ZH_SHA512: "-gsrc-hash=sha512"
+
 // RUN: %clang_cl -fmsc-version=1800 -TP -### -- %s 2>&1 | FileCheck -check-prefix=CXX11 %s
 // CXX11: -std=c++11
 

@@ -11,6 +11,12 @@
 // RUN: %clang -emit-llvm -S -g -gcodeview -Xclang -gsrc-hash=sha256 \
 // RUN:     -x c %S/Inputs/debug-info-file-checksum.c -o - \
 // RUN:     | FileCheck --check-prefix=SHA256 %s
+// RUN: %clang -emit-llvm -S -g -gcodeview -Xclang -gsrc-hash=sha384 \
+// RUN:     -x c %S/Inputs/debug-info-file-checksum.c -o - \
+// RUN:     | FileCheck --check-prefix=SHA384 %s
+// RUN: %clang -emit-llvm -S -g -gcodeview -Xclang -gsrc-hash=sha512 \
+// RUN:     -x c %S/Inputs/debug-info-file-checksum.c -o - \
+// RUN:     | FileCheck --check-prefix=SHA512 %s
 // RUN: %clang -emit-llvm -S -g -gcodeview -x c %S/Inputs/debug-info-file-checksum.c -o - | FileCheck %s
 // RUN: %clang -emit-llvm -S -gdwarf-5 -x c %S/Inputs/debug-info-file-checksum.c -o - | FileCheck %s
 // RUN: %clang -emit-llvm -S -gdwarf-5 -Xclang -gsrc-hash=md5 -x c %S/Inputs/debug-info-file-checksum.c -o - | FileCheck %s
@@ -21,6 +27,8 @@
 // CHECK: !DIFile(filename:{{.*}}, directory:{{.*}}, checksumkind: CSK_MD5, checksum: "a3b7d27af071accdeccaa933fc603608")
 // SHA1: !DIFile(filename:{{.*}}, directory:{{.*}}, checksumkind: CSK_SHA1, checksum: "6f6eeaba705ad6db6fbb05c2cbcf3cbb3e374bcd")
 // SHA256: !DIFile(filename:{{.*}}, directory:{{.*}}, checksumkind: CSK_SHA256, checksum: "2d49b53859e57898a0f8c16ff1fa4d99306b8ec28d65cf7577109761f0d56197")
+// SHA384: !DIFile(filename:{{.*}}, directory:{{.*}}, checksumkind: CSK_SHA384, checksum: "929ba7eed54a19856f3d3735c6fc09ce9592869637a48034dcdb3e97bb83769a0ffffc6cf2fbae07a368295a626c238e")
+// SHA512: !DIFile(filename:{{.*}}, directory:{{.*}}, checksumkind: CSK_SHA512, checksum: "6c514f9abe03260f623db40ab652589a46caf92e26892c962a4cc34a9e7b25f886d128ae0f83a441c7a63dd6efe69b25b12592a4ccf9d435387acaca5868b9b2")
 // NONE: !DIFile(filename:{{.*}}, directory:{{.*}})
 
 // Ensure #line directives (in already pre-processed files) do not emit checksums
