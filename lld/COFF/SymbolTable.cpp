@@ -1402,10 +1402,9 @@ void SymbolTable::parseAlternateName(StringRef s) {
   auto [from, to] = s.split('=');
   if (from.empty() || to.empty())
     Fatal(ctx) << "/alternatename: invalid argument: " << s;
-  auto it = alternateNames.find(from);
-  if (it != alternateNames.end() && it->second != to)
-    Fatal(ctx) << "/alternatename: conflicts: " << s;
-  alternateNames.insert(it, std::make_pair(from, to));
+  // Match MSVC link.exe: on conflicting /alternatename definitions for the
+  // same source symbol, silently keep the first target.
+  alternateNames.try_emplace(from, to);
 }
 
 void SymbolTable::resolveAlternateNames() {
