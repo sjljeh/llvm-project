@@ -62,6 +62,8 @@ from the [LLVM releases web site](https://llvm.org/releases/).
 * `lld-link` now emits `[Pdata]` and `[Xdata]` PDB DBI debug streams when
   `/debugtype:pdata` is active (including by default under `/driver`,
   `/driver:wdm`, and `/driver:uponly`).
+* `/Brepro` now emits a 36-byte SHA-256 `IMAGE_DEBUG_TYPE_REPRO` debug
+  directory payload matching `link.exe`.
 
 ### MinGW Improvements
 
