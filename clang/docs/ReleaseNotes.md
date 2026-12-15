@@ -1833,6 +1833,9 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
   defaults to `_MSVC_TRADITIONAL=0` under `/std:c11`, `/std:c17`, and
   `/std:clatest`.
 
+- `clang-cl /kernel` now implies `-fno-threadsafe-statics` by default unless
+  overridden by `/Zc:threadSafeInit`.
+
 #### LoongArch Support
 
 - `loongarch32-*-none-elf` and `loongarch64-*-none-elf` targets now use the
