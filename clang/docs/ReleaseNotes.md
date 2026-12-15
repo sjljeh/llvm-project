@@ -1850,6 +1850,11 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
   `/templateDepth:`, `/limitTemplateNotes:`, `/fsanitize-coverage-ignorelist=`,
   `/EHr`, and `/Zc:cmath[-]`.
 
+- `clang-cl` now maps `/constexpr:depth`, `/constexpr:steps`, and
+  `/constexpr:backtrace` to `-fconstexpr-depth=`, `-fconstexpr-steps=`, and
+  `-fconstexpr-backtrace-limit=`, and accepts additional WDK/MSVC compatibility
+  flags.
+
 #### LoongArch Support
 
 - `loongarch32-*-none-elf` and `loongarch64-*-none-elf` targets now use the
