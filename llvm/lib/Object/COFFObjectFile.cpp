@@ -753,11 +753,29 @@ Error COFFObjectFile::initLoadConfigPtr() {
   if (Error E = checkOffset(Data, IntPtr, DataEntry->Size))
     return E;
 
+  size_t Remaining = static_cast<size_t>(
+      Data.getBufferEnd() - reinterpret_cast<const char *>(IntPtr));
+  for (const SectionRef &S : sections()) {
+    const coff_section *Sec = getCOFFSection(S);
+    if (Sec->VirtualAddress <= DataEntry->RelativeVirtualAddress &&
+        DataEntry->RelativeVirtualAddress - Sec->VirtualAddress <
+            Sec->VirtualSize) {
+      uint32_t Offset = DataEntry->RelativeVirtualAddress - Sec->VirtualAddress;
+      uint32_t SecRawRem =
+          Offset < Sec->SizeOfRawData ? Sec->SizeOfRawData - Offset : 0;
+      Remaining = std::min<size_t>(Remaining, SecRawRem);
+      break;
+    }
+  }
+  if (Remaining < sizeof(ulittle32_t))
+    return errorCodeToError(object_error::unexpected_eof);
+
   LoadConfig = (const void *)IntPtr;
 
   if (is64()) {
     auto Config = getLoadConfig64();
-    if (Config->Size >=
+    size_t EffectiveSize = std::min<size_t>(Config->Size, Remaining);
+    if (EffectiveSize >=
             offsetof(coff_load_configuration64, CHPEMetadataPointer) +
                 sizeof(Config->CHPEMetadataPointer) &&
         Config->CHPEMetadataPointer) {
@@ -801,7 +819,7 @@ Error COFFObjectFile::initLoadConfigPtr() {
       }
     }
 
-    if (Config->Size >=
+    if (EffectiveSize >=
         offsetof(coff_load_configuration64, DynamicValueRelocTableSection) +
             sizeof(Config->DynamicValueRelocTableSection))
       if (Error E = initDynamicRelocPtr(Config->DynamicValueRelocTableSection,
@@ -809,7 +827,8 @@ Error COFFObjectFile::initLoadConfigPtr() {
         return E;
   } else {
     auto Config = getLoadConfig32();
-    if (Config->Size >=
+    size_t EffectiveSize = std::min<size_t>(Config->Size, Remaining);
+    if (EffectiveSize >=
         offsetof(coff_load_configuration32, DynamicValueRelocTableSection) +
             sizeof(Config->DynamicValueRelocTableSection)) {
       if (Error E = initDynamicRelocPtr(Config->DynamicValueRelocTableSection,

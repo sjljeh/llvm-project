@@ -626,8 +626,15 @@ constexpr EnumStringDef<uint32_t> PELoadConfigGuardFlagsDefs[] = {
                                 CF_EXPORT_SUPPRESSION_INFO_PRESENT),
     LLVM_READOBJ_ENUM_CLASS_ENT(COFF::GuardFlags, CF_ENABLE_EXPORT_SUPPRESSION),
     LLVM_READOBJ_ENUM_CLASS_ENT(COFF::GuardFlags, CF_LONGJUMP_TABLE_PRESENT),
+    LLVM_READOBJ_ENUM_CLASS_ENT(COFF::GuardFlags, RF_INSTRUMENTED),
+    LLVM_READOBJ_ENUM_CLASS_ENT(COFF::GuardFlags, RF_ENABLE),
+    LLVM_READOBJ_ENUM_CLASS_ENT(COFF::GuardFlags, RF_STRICT),
+    LLVM_READOBJ_ENUM_CLASS_ENT(COFF::GuardFlags, RETPOLINE_PRESENT),
     LLVM_READOBJ_ENUM_CLASS_ENT(COFF::GuardFlags,
                                 EH_CONTINUATION_TABLE_PRESENT),
+    LLVM_READOBJ_ENUM_CLASS_ENT(COFF::GuardFlags, XFG_ENABLED),
+    LLVM_READOBJ_ENUM_CLASS_ENT(COFF::GuardFlags, CASTGUARD_PRESENT),
+    LLVM_READOBJ_ENUM_CLASS_ENT(COFF::GuardFlags, MEMCPY_PRESENT),
     LLVM_READOBJ_ENUM_CLASS_ENT(COFF::GuardFlags,
                                 CF_FUNCTION_TABLE_SIZE_5BYTES),
     LLVM_READOBJ_ENUM_CLASS_ENT(COFF::GuardFlags,
@@ -1066,16 +1073,45 @@ void COFFDumper::printCOFFLoadConfig(const T *Conf, LoadConfigTables &Tables) {
   if (!Conf)
     return;
 
+  // Bound all field reads against the actual bytes available in the backing
+  // file buffer and containing section so a truncated image with an inflated
+  // Conf->Size cannot read past EOF.
+  StringRef FileData = Obj->getData();
+  const char *ConfPtr = reinterpret_cast<const char *>(Conf);
+  if (ConfPtr < FileData.data() || ConfPtr >= FileData.data() + FileData.size())
+    return;
+  size_t AvailableSize =
+      static_cast<size_t>((FileData.data() + FileData.size()) - ConfPtr);
+  if (const data_directory *DataEntry =
+          Obj->getDataDirectory(COFF::LOAD_CONFIG_TABLE)) {
+    uint32_t RVA = DataEntry->RelativeVirtualAddress;
+    for (const SectionRef &S : Obj->sections()) {
+      const coff_section *Sec = Obj->getCOFFSection(S);
+      if (Sec->VirtualAddress <= RVA &&
+          RVA - Sec->VirtualAddress < Sec->VirtualSize) {
+        uint32_t Offset = RVA - Sec->VirtualAddress;
+        uint32_t SecRawRem =
+            Offset < Sec->SizeOfRawData ? Sec->SizeOfRawData - Offset : 0;
+        AvailableSize = std::min<size_t>(AvailableSize, SecRawRem);
+        break;
+      }
+    }
+  }
+  if (AvailableSize < sizeof(Conf->Size))
+    return;
+
+  size_t EffectiveSize = std::min<size_t>(Conf->Size, AvailableSize);
+
   ListScope LS(W, "LoadConfig");
-  char FormattedTime[20] = {};
-  time_t TDS = Conf->TimeDateStamp;
-  strftime(FormattedTime, 20, "%Y-%m-%d %H:%M:%S", gmtime(&TDS));
   W.printHex("Size", Conf->Size);
 
   // Print everything before SecurityCookie. The vast majority of images today
   // have all these fields.
-  if (Conf->Size < offsetof(T, SEHandlerTable))
+  if (EffectiveSize < offsetof(T, SEHandlerTable))
     return;
+  char FormattedTime[20] = {};
+  time_t TDS = Conf->TimeDateStamp;
+  strftime(FormattedTime, 20, "%Y-%m-%d %H:%M:%S", gmtime(&TDS));
   W.printHex("TimeDateStamp", FormattedTime, TDS);
   W.printHex("MajorVersion", Conf->MajorVersion);
   W.printHex("MinorVersion", Conf->MinorVersion);
@@ -1096,7 +1132,7 @@ void COFFDumper::printCOFFLoadConfig(const T *Conf, LoadConfigTables &Tables) {
   W.printHex("SecurityCookie", Conf->SecurityCookie);
 
   // Print the safe SEH table if present.
-  if (Conf->Size < offsetof(T, GuardCFCheckFunction))
+  if (EffectiveSize < offsetof(T, GuardCFCheckFunction))
     return;
   W.printHex("SEHandlerTable", Conf->SEHandlerTable);
   W.printNumber("SEHandlerCount", Conf->SEHandlerCount);
@@ -1105,7 +1141,7 @@ void COFFDumper::printCOFFLoadConfig(const T *Conf, LoadConfigTables &Tables) {
   Tables.SEHTableCount = Conf->SEHandlerCount;
 
   // Print everything before CodeIntegrity. (2015)
-  if (Conf->Size < offsetof(T, CodeIntegrity))
+  if (EffectiveSize < offsetof(T, CodeIntegrity))
     return;
   W.printHex("GuardCFCheckFunction", Conf->GuardCFCheckFunction);
   W.printHex("GuardCFCheckDispatch", Conf->GuardCFCheckDispatch);
@@ -1120,7 +1156,7 @@ void COFFDumper::printCOFFLoadConfig(const T *Conf, LoadConfigTables &Tables) {
   Tables.GuardFlags = Conf->GuardFlags;
 
   // Print everything before Reserved3. (2017)
-  if (Conf->Size < offsetof(T, Reserved3))
+  if (EffectiveSize < offsetof(T, Reserved3))
     return;
   W.printHex("GuardAddressTakenIatEntryTable",
              Conf->GuardAddressTakenIatEntryTable);
@@ -1147,16 +1183,62 @@ void COFFDumper::printCOFFLoadConfig(const T *Conf, LoadConfigTables &Tables) {
   Tables.GuardLJmpTableVA = Conf->GuardLongJumpTargetTable;
   Tables.GuardLJmpTableCount = Conf->GuardLongJumpTargetCount;
 
-  // Print the rest. (2019)
-  if (Conf->Size < sizeof(T))
+  // Print fields added in MSVC 2019 and later conditionally by EffectiveSize so
+  // older LoadConfig sizes (e.g., 280 bytes / 0x118) are not truncated and
+  // truncated images cannot over-read past EOF.
+  auto HasField = [EffectiveSize](size_t Offset, size_t FieldSize) {
+    return EffectiveSize >= Offset + FieldSize;
+  };
+#define HAS_LOAD_CONFIG_FIELD(Field)                                           \
+  HasField(offsetof(T, Field), sizeof(Conf->Field))
+
+  if (!HAS_LOAD_CONFIG_FIELD(EnclaveConfigurationPointer))
     return;
   W.printHex("EnclaveConfigurationPointer", Conf->EnclaveConfigurationPointer);
-  W.printHex("VolatileMetadataPointer", Conf->VolatileMetadataPointer);
-  W.printHex("GuardEHContinuationTable", Conf->GuardEHContinuationTable);
-  W.printNumber("GuardEHContinuationCount", Conf->GuardEHContinuationCount);
 
+  if (!HAS_LOAD_CONFIG_FIELD(VolatileMetadataPointer))
+    return;
+  W.printHex("VolatileMetadataPointer", Conf->VolatileMetadataPointer);
+
+  if (!HAS_LOAD_CONFIG_FIELD(GuardEHContinuationTable))
+    return;
+  W.printHex("GuardEHContinuationTable", Conf->GuardEHContinuationTable);
+
+  if (!HAS_LOAD_CONFIG_FIELD(GuardEHContinuationCount))
+    return;
+  W.printNumber("GuardEHContinuationCount", Conf->GuardEHContinuationCount);
   Tables.GuardEHContTableVA = Conf->GuardEHContinuationTable;
   Tables.GuardEHContTableCount = Conf->GuardEHContinuationCount;
+
+  if (!HAS_LOAD_CONFIG_FIELD(GuardXFGCheckFunctionPointer))
+    return;
+  W.printHex("GuardXFGCheckFunctionPointer",
+             Conf->GuardXFGCheckFunctionPointer);
+
+  if (!HAS_LOAD_CONFIG_FIELD(GuardXFGDispatchFunctionPointer))
+    return;
+  W.printHex("GuardXFGDispatchFunctionPointer",
+             Conf->GuardXFGDispatchFunctionPointer);
+
+  if (!HAS_LOAD_CONFIG_FIELD(GuardXFGTableDispatchFunctionPointer))
+    return;
+  W.printHex("GuardXFGTableDispatchFunctionPointer",
+             Conf->GuardXFGTableDispatchFunctionPointer);
+
+  if (!HAS_LOAD_CONFIG_FIELD(CastGuardOsDeterminedFailureMode))
+    return;
+  W.printHex("CastGuardOsDeterminedFailureMode",
+             Conf->CastGuardOsDeterminedFailureMode);
+
+  if (!HAS_LOAD_CONFIG_FIELD(GuardMemcpyFunctionPointer))
+    return;
+  W.printHex("GuardMemcpyFunctionPointer", Conf->GuardMemcpyFunctionPointer);
+
+  if (!HAS_LOAD_CONFIG_FIELD(UmaFunctionPointers))
+    return;
+  W.printHex("UmaFunctionPointers", Conf->UmaFunctionPointers);
+
+#undef HAS_LOAD_CONFIG_FIELD
 }
 
 void COFFDumper::printBaseOfDataField(const pe32_header *Hdr) {
