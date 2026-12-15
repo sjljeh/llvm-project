@@ -688,6 +688,10 @@ Makes programs 10x faster by doing Special New Thing.
   trace decoding using the OpenCSD library. The minimum required OpenCSD version
   has been updated from 1.5.4 to 1.8.4.
 
+* `llvm-lib` now supports bare `/DEF`, `/NAME:`, `/EXPORT:`, machine inference
+  from input objects/bitcode when `/MACHINE:` is omitted, and `.def`
+  `LIBRARY`/output path inference matching Microsoft `lib.exe`.
+
 ### Changes to LLDB
 
 * `platform.plugin.wasm.runtime-args` now precede the port argument on the Wasm
