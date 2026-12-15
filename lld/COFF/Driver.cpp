@@ -1055,8 +1055,14 @@ void LinkerDriver::addLibSearchPaths() {
 }
 
 uint64_t LinkerDriver::getDefaultImageBase() {
+  bool isEFI =
+      ctx.config.subsystem == IMAGE_SUBSYSTEM_EFI_APPLICATION ||
+      ctx.config.subsystem == IMAGE_SUBSYSTEM_EFI_BOOT_SERVICE_DRIVER ||
+      ctx.config.subsystem == IMAGE_SUBSYSTEM_EFI_RUNTIME_DRIVER ||
+      ctx.config.subsystem == IMAGE_SUBSYSTEM_EFI_ROM;
   if (ctx.config.is64())
-    return ctx.config.dll ? 0x180000000 : 0x140000000;
+    return (ctx.config.dll || (isEFI && !ctx.config.mingw)) ? 0x180000000
+                                                            : 0x140000000;
   return ctx.config.dll ? 0x10000000 : 0x400000;
 }
 
@@ -2398,7 +2404,7 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     parseNumbers(arg->getValue(), &config->align);
     if (!isPowerOf2_64(config->align))
       Err(ctx) << "/align: not a power of two: " << StringRef(arg->getValue());
-    if (!args.hasArg(OPT_driver))
+    if (!config->driver)
       Warn(ctx, 4108) << "/align specified without /driver; image may not run";
   }
 
@@ -2853,12 +2859,84 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // Windows specific -- if no /subsystem is given, we need to infer
   // that from entry point name.  Must happen before /entry handling,
   // and after the early return when just writing an import library.
-  if (config->subsystem == IMAGE_SUBSYSTEM_UNKNOWN) {
-    llvm::TimeTraceScope timeScope("Infer subsystem");
-    config->subsystem = ctx.symtab.inferSubsystem();
-    if (config->subsystem == IMAGE_SUBSYSTEM_UNKNOWN)
-      Fatal(ctx) << "subsystem must be defined";
+  bool explicitSubsystem = config->subsystem != IMAGE_SUBSYSTEM_UNKNOWN;
+  if (!explicitSubsystem) {
+    if (config->driverWdm) {
+      config->subsystem = IMAGE_SUBSYSTEM_NATIVE;
+    } else {
+      llvm::TimeTraceScope timeScope("Infer subsystem");
+      config->subsystem = ctx.symtab.inferSubsystem();
+      if (config->subsystem == IMAGE_SUBSYSTEM_UNKNOWN)
+        Fatal(ctx) << "subsystem must be defined";
+    }
   }
+
+  bool isEFI = config->subsystem == IMAGE_SUBSYSTEM_EFI_APPLICATION ||
+               config->subsystem == IMAGE_SUBSYSTEM_EFI_BOOT_SERVICE_DRIVER ||
+               config->subsystem == IMAGE_SUBSYSTEM_EFI_RUNTIME_DRIVER ||
+               config->subsystem == IMAGE_SUBSYSTEM_EFI_ROM;
+  bool isBootApp =
+      config->subsystem == IMAGE_SUBSYSTEM_WINDOWS_BOOT_APPLICATION;
+
+  // link.exe automatically computes the PE checksum for explicit
+  // /subsystem:native images, EFI images, and boot applications (but not for
+  // /driver or /driver:wdm alone without /subsystem:native or /release).
+  if ((explicitSubsystem && config->subsystem == IMAGE_SUBSYSTEM_NATIVE) ||
+      isEFI || isBootApp)
+    config->writeCheckSum = true;
+
+  // Apply MSVC subsystem and /DRIVER defaults unless overridden explicitly.
+  if (!config->mingw) {
+    if (isEFI || isBootApp) {
+      if (!args.hasArg(OPT_dynamicbase, OPT_dynamicbase_no))
+        config->dynamicBase = false;
+      if (!args.hasArg(OPT_highentropyva, OPT_highentropyva_no))
+        config->highEntropyVA = false;
+      if (!args.hasArg(OPT_nxcompat, OPT_nxcompat_no))
+        config->nxCompat = false;
+      if (!args.hasArg(OPT_tsaware, OPT_tsaware_no))
+        config->terminalServerAware = false;
+      if (!config->subsystemVersionSet) {
+        config->majorSubsystemVersion = 1;
+        config->minorSubsystemVersion = 0;
+      }
+      if (!config->osVersionSet) {
+        config->majorOSVersion = 0;
+        config->minorOSVersion = 0;
+      }
+      if (config->subsystem == IMAGE_SUBSYSTEM_EFI_ROM &&
+          !args.hasArg(OPT_filealign))
+        config->fileAlign = 16;
+    } else if (config->subsystem == IMAGE_SUBSYSTEM_POSIX_CUI) {
+      if (!args.hasArg(OPT_tsaware, OPT_tsaware_no))
+        config->terminalServerAware = false;
+      if (!config->subsystemVersionSet) {
+        config->majorSubsystemVersion = 19;
+        config->minorSubsystemVersion = 90;
+      }
+      if (!config->osVersionSet) {
+        config->majorOSVersion = 0;
+        config->minorOSVersion = 0;
+      }
+    } else if (config->subsystem == IMAGE_SUBSYSTEM_NATIVE || config->driver) {
+      if (!args.hasArg(OPT_tsaware, OPT_tsaware_no))
+        config->terminalServerAware = false;
+    }
+    if (config->driverWdm) {
+      if (!config->subsystemVersionSet) {
+        config->majorSubsystemVersion = 1;
+        config->minorSubsystemVersion = 10;
+      }
+      if (!config->osVersionSet) {
+        config->majorOSVersion = 1;
+        config->minorOSVersion = 10;
+      }
+    }
+  }
+
+  // PE requires FileAlignment <= SectionAlignment; clamp matching link.exe.
+  if (config->fileAlign > config->align)
+    config->fileAlign = config->align;
 
   // Handle /entry and /dll
   ctx.forEachActiveSymtab([&](SymbolTable &symtab) {
