@@ -191,9 +191,12 @@ int main(int Argc, const char **Argv) {
     Parser.printTree(outs());
   }
 
+  WindowsResourceCOFFOptions COFFOpts;
+  COFFOpts.ReadOnly = InputArgs.hasArg(OPT_READONLY);
+
   std::unique_ptr<MemoryBuffer> OutputBuffer =
       error(llvm::object::writeWindowsResourceCOFF(MachineType, Parser,
-                                                   DateTimeStamp));
+                                                   DateTimeStamp, COFFOpts));
   auto FileOrErr =
       FileOutputBuffer::create(OutputFile, OutputBuffer->getBufferSize());
   if (!FileOrErr)

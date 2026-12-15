@@ -5,9 +5,9 @@ include "llvm/Option/OptParser.td"
 def DEFINE : Joined<["/", "-"], "DEFINE:">, HelpText<"Not implemented">, MetaVarName<"symbol">;
 def FOLDDUPS : Flag<["/", "-"], "FOLDDUPS:">, HelpText<"Not implemented">;
 def MACHINE : Joined<["/", "-"], "MACHINE:">, HelpText<"Machine architecture">, MetaVarName<"{ARM|ARM64|EBC|IA64|X64|X86}">;
-def NOLOGO : Flag<["/", "-"], "NOLOGO">, HelpText<"Not implemented">;
+def NOLOGO : Flag<["/", "-"], "NOLOGO">, HelpText<"Suppress copyright banner">;
 def OUT : Joined<["/", "-"], "OUT:">, HelpText<"Output file">, MetaVarName<"filename">;
-def READONLY : Flag<["/", "-"], "READONLY">, HelpText<"Not implemented">;
+def READONLY : Flag<["/", "-"], "READONLY">, HelpText<"Make resource section read-only">;
 def VERBOSE : Flag<["/", "-"], "VERBOSE">, HelpText<"Use verbose output">;
 def HELP : Flag<["/", "-"], "HELP">, HelpText<"Display available options">;
 def H : Flag<["/", "-"], "H">, Alias<HELP>;

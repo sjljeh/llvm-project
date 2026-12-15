@@ -600,7 +600,9 @@ void WindowsResourceParser::TreeNode::shiftDataIndexDown(uint32_t Index) {
 class WindowsResourceCOFFWriter {
 public:
   WindowsResourceCOFFWriter(COFF::MachineTypes MachineType,
-                            const WindowsResourceParser &Parser, Error &E);
+                            const WindowsResourceParser &Parser,
+                            const WindowsResourceCOFFOptions &Options,
+                            Error &E);
   std::unique_ptr<MemoryBuffer> write(uint32_t TimeDateStamp);
 
 private:
@@ -621,6 +623,7 @@ private:
   char *BufferStart;
   uint64_t CurrentOffset = 0;
   COFF::MachineTypes MachineType;
+  WindowsResourceCOFFOptions Options;
   const WindowsResourceParser::TreeNode &Resources;
   const ArrayRef<std::vector<uint8_t>> Data;
   uint64_t FileSize;
@@ -638,8 +641,8 @@ private:
 
 WindowsResourceCOFFWriter::WindowsResourceCOFFWriter(
     COFF::MachineTypes MachineType, const WindowsResourceParser &Parser,
-    Error &E)
-    : MachineType(MachineType), Resources(Parser.getTree()),
+    const WindowsResourceCOFFOptions &Options, Error &E)
+    : MachineType(MachineType), Options(Options), Resources(Parser.getTree()),
       Data(Parser.getData()), StringTable(Parser.getStringTable()) {
   performFileLayout();
 
@@ -754,8 +757,11 @@ void WindowsResourceCOFFWriter::writeFirstSectionHeader() {
   SectionOneHeader->PointerToLinenumbers = 0;
   SectionOneHeader->NumberOfRelocations = Data.size();
   SectionOneHeader->NumberOfLinenumbers = 0;
-  SectionOneHeader->Characteristics += COFF::IMAGE_SCN_CNT_INITIALIZED_DATA;
-  SectionOneHeader->Characteristics += COFF::IMAGE_SCN_MEM_READ;
+  uint32_t Characteristics =
+      COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ;
+  if (!Options.ReadOnly)
+    Characteristics |= COFF::IMAGE_SCN_MEM_WRITE;
+  SectionOneHeader->Characteristics = Characteristics;
 }
 
 void WindowsResourceCOFFWriter::writeSecondSectionHeader() {
@@ -772,8 +778,11 @@ void WindowsResourceCOFFWriter::writeSecondSectionHeader() {
   SectionTwoHeader->PointerToLinenumbers = 0;
   SectionTwoHeader->NumberOfRelocations = 0;
   SectionTwoHeader->NumberOfLinenumbers = 0;
-  SectionTwoHeader->Characteristics = COFF::IMAGE_SCN_CNT_INITIALIZED_DATA;
-  SectionTwoHeader->Characteristics += COFF::IMAGE_SCN_MEM_READ;
+  uint32_t Characteristics =
+      COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ;
+  if (!Options.ReadOnly)
+    Characteristics |= COFF::IMAGE_SCN_MEM_WRITE;
+  SectionTwoHeader->Characteristics = Characteristics;
 }
 
 void WindowsResourceCOFFWriter::writeFirstSection() {
@@ -1005,9 +1014,10 @@ void WindowsResourceCOFFWriter::writeFirstSectionRelocations() {
 Expected<std::unique_ptr<MemoryBuffer>>
 writeWindowsResourceCOFF(COFF::MachineTypes MachineType,
                          const WindowsResourceParser &Parser,
-                         uint32_t TimeDateStamp) {
+                         uint32_t TimeDateStamp,
+                         const WindowsResourceCOFFOptions &Options) {
   Error E = Error::success();
-  WindowsResourceCOFFWriter Writer(MachineType, Parser, E);
+  WindowsResourceCOFFWriter Writer(MachineType, Parser, Options, E);
   if (E)
     return E;
   return Writer.write(TimeDateStamp);
