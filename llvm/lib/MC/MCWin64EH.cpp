@@ -224,9 +224,8 @@ static void EmitUnwindCode(MCStreamer &streamer, const MCSymbol *begin,
     b2 |= (inst.Register & 0x0F) << 4;
     EmitAbsDifference(streamer, inst.Label, begin);
     streamer.emitInt8(b2);
-    w = inst.Offset >> 3;
-    if (inst.Operation == Win64EH::UOP_SaveXMM128)
-      w >>= 1;
+    w = inst.Operation == Win64EH::UOP_SaveXMM128 ? (inst.Offset >> 4)
+                                                  : (inst.Offset >> 3);
     streamer.emitInt16(w);
     break;
   case Win64EH::UOP_SaveNonVolBig:
