@@ -7,6 +7,11 @@
  *===-----------------------------------------------------------------------===
  */
 
+#if defined(__arm64ec__) && defined(_MSC_VER)
+#if __has_include_next(<nmmintrin.h>)
+#include_next <nmmintrin.h>
+#endif
+#else
 #ifndef __NMMINTRIN_H
 #define __NMMINTRIN_H
 
@@ -18,3 +23,5 @@
    just include it now then.  */
 #include <smmintrin.h>
 #endif /* __NMMINTRIN_H */
+
+#endif /* !(defined(__arm64ec__) && defined(_MSC_VER)) */

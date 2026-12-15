@@ -7,6 +7,11 @@
  *===-----------------------------------------------------------------------===
  */
 
+#if defined(__arm64ec__) && defined(_MSC_VER)
+#if __has_include_next(<pmmintrin.h>)
+#include_next <pmmintrin.h>
+#endif
+#else
 #ifndef __PMMINTRIN_H
 #define __PMMINTRIN_H
 
@@ -300,3 +305,5 @@ _mm_mwait(unsigned __extensions, unsigned __hints)
 #undef __DEFAULT_FN_ATTRS_CONSTEXPR
 
 #endif /* __PMMINTRIN_H */
+
+#endif /* !(defined(__arm64ec__) && defined(_MSC_VER)) */
