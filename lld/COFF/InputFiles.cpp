@@ -1329,6 +1329,8 @@ void ImportFile::parse() {
   StringRef impName = saver().save("__imp_" + name);
   dllName = buf.split('\0').first;
   StringRef extName;
+  // Like link.exe, only strip a leading underscore (the C decoration) on x86.
+  const char *prefixes = hdr->Machine == I386 ? "?@_" : "?@";
   switch (hdr->getNameType()) {
   case IMPORT_ORDINAL:
     extName = "";
@@ -1337,10 +1339,10 @@ void ImportFile::parse() {
     extName = name;
     break;
   case IMPORT_NAME_NOPREFIX:
-    extName = ltrim1(name, "?@_");
+    extName = ltrim1(name, prefixes);
     break;
   case IMPORT_NAME_UNDECORATE:
-    extName = ltrim1(name, "?@_");
+    extName = ltrim1(name, prefixes);
     extName = extName.substr(0, extName.find('@'));
     break;
   case IMPORT_NAME_EXPORTAS:
