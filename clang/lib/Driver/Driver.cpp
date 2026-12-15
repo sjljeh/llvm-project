@@ -667,6 +667,10 @@ static llvm::Triple computeTargetTriple(const Driver &D, StringRef TargetTriple,
     TargetTriple = A->getValue();
 
   llvm::Triple Target(llvm::Triple::normalize(TargetTriple));
+  if (D.IsCLMode() && Args.hasArg(options::OPT__SLASH_arm64EC) &&
+      Target.getArch() == llvm::Triple::aarch64 &&
+      Target.isWindowsMSVCEnvironment())
+    Target.setArch(llvm::Triple::aarch64, llvm::Triple::AArch64SubArch_arm64ec);
 
   // GNU/Hurd's triples should have been -hurd-gnu*, but were historically made
   // -gnu* only, and we can not change this, so we have to detect that case as
@@ -1727,8 +1731,17 @@ Compilation *Driver::BuildCompilation(ArrayRef<const char *> ArgList) {
     }
   }
 
-  if (const Arg *A = Args.getLastArg(options::OPT_target))
+  if (const Arg *A = Args.getLastArg(options::OPT_target)) {
     TargetTriple = A->getValue();
+    if (IsCLMode() && Args.hasArg(options::OPT__SLASH_arm64EC)) {
+      llvm::Triple T(TargetTriple);
+      if (T.getArch() == llvm::Triple::aarch64 &&
+          T.isWindowsMSVCEnvironment()) {
+        T.setArch(llvm::Triple::aarch64, llvm::Triple::AArch64SubArch_arm64ec);
+        TargetTriple = T.str();
+      }
+    }
+  }
   if (const Arg *A = Args.getLastArg(options::OPT_ccc_install_dir))
     Dir = A->getValue();
   for (const Arg *A : Args.filtered(options::OPT_B)) {
