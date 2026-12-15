@@ -13,6 +13,7 @@
 
 #include "llvm/ToolDrivers/llvm-lib/LibDriver.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/BinaryFormat/COFF.h"
 #include "llvm/BinaryFormat/Magic.h"
@@ -301,6 +302,69 @@ static void appendFile(std::vector<NewArchiveMember> &Members,
   Members.emplace_back(MB);
 }
 
+static bool isDecoratedExportName(StringRef Name) {
+  return Name.starts_with("@") || Name.starts_with("?") || Name.contains('@');
+}
+
+static Expected<COFFShortExport>
+parseExportOption(StringRef Spec, COFF::MachineTypes Machine) {
+  COFFShortExport E;
+  auto [NamePart, Rest] = Spec.split(',');
+  if (size_t EqEq = NamePart.find("=="); EqEq != StringRef::npos) {
+    E.Name = NamePart.slice(0, EqEq).str();
+    E.ImportName = NamePart.slice(EqEq + 2, StringRef::npos).str();
+  } else if (size_t Eq = NamePart.find('='); Eq != StringRef::npos) {
+    E.ExtName = NamePart.slice(0, Eq).str();
+    E.Name = NamePart.slice(Eq + 1, StringRef::npos).str();
+  } else {
+    E.Name = NamePart.str();
+  }
+
+  if (E.Name.empty())
+    return createStringError(inconvertibleErrorCode(),
+                             "invalid /export: option '%s'",
+                             Spec.str().c_str());
+
+  if (Machine == COFF::IMAGE_FILE_MACHINE_I386) {
+    if (!isDecoratedExportName(E.Name) &&
+        (E.ExtName.empty() || !StringRef(E.Name).contains('.')))
+      E.Name = "_" + E.Name;
+    if (!E.ExtName.empty() && !isDecoratedExportName(E.ExtName))
+      E.ExtName = "_" + E.ExtName;
+  }
+
+  while (!Rest.empty()) {
+    StringRef Token;
+    std::tie(Token, Rest) = Rest.split(',');
+    if (Token.starts_with("@")) {
+      uint16_t Ord = 0;
+      if (Token.drop_front().getAsInteger(10, Ord) || Ord == 0)
+        return createStringError(inconvertibleErrorCode(),
+                                 "invalid ordinal '%s' in /export:%s",
+                                 Token.str().c_str(), Spec.str().c_str());
+      E.Ordinal = Ord;
+    } else if (Token.equals_insensitive("noname")) {
+      if (E.Ordinal == 0)
+        return createStringError(inconvertibleErrorCode(),
+                                 "NONAME requires an ordinal in /export:%s",
+                                 Spec.str().c_str());
+      E.Noname = true;
+    } else if (Token.equals_insensitive("data")) {
+      E.Data = true;
+    } else if (Token.equals_insensitive("private")) {
+      E.Private = true;
+    } else if (Token.equals_insensitive("constant")) {
+      E.Constant = true;
+    } else {
+      return createStringError(inconvertibleErrorCode(),
+                               "invalid /export: attribute '%s' in /export:%s",
+                               Token.str().c_str(), Spec.str().c_str());
+    }
+  }
+
+  return E;
+}
+
 int llvm::libDriverMain(ArrayRef<const char *> ArgsArr) {
   BumpPtrAllocator Alloc;
   StringSaver Saver(Alloc);
@@ -355,12 +419,37 @@ int llvm::libDriverMain(ArrayRef<const char *> ArgsArr) {
         std::string(" (from '/machine:") + Arg->getValue() + "' flag)";
   }
 
-  // create an import library
-  if (Args.hasArg(OPT_deffile)) {
+  std::vector<StringRef> SearchPaths = getSearchPaths(&Args, Saver);
 
-    if (OutputPath.empty()) {
-      llvm::errs() << "no output path given\n";
-      return 1;
+  // Create an import library when /def[:file] or /export: is specified.
+  if (Args.hasArg(OPT_deffile, OPT_def_flag, OPT_export_sym)) {
+    // Load any input objects to infer machine type (if omitted).
+    std::vector<std::string> InputPaths;
+    for (auto *Arg : Args.filtered(OPT_INPUT)) {
+      std::string Path = findInputFile(Arg->getValue(), SearchPaths);
+      if (Path.empty()) {
+        llvm::errs() << Arg->getValue() << ": no such file or directory\n";
+        return 1;
+      }
+      InputPaths.push_back(Path);
+
+      ErrorOr<std::unique_ptr<MemoryBuffer>> MOrErr = MemoryBuffer::getFile(
+          Path, /*IsText=*/false, /*RequiresNullTerminator=*/false);
+      fatalOpenError(errorCodeToError(MOrErr.getError()), Path);
+      MemoryBufferRef MBRef = (*MOrErr)->getMemBufferRef();
+
+      if (LibMachine == COFF::IMAGE_FILE_MACHINE_UNKNOWN) {
+        file_magic Magic = identify_magic(MBRef.getBuffer());
+        if (Magic == file_magic::coff_object || Magic == file_magic::bitcode) {
+          Expected<COFF::MachineTypes> MaybeMachine =
+              (Magic == file_magic::coff_object) ? getCOFFFileMachine(MBRef)
+                                                 : getBitcodeFileMachine(MBRef);
+          if (MaybeMachine)
+            LibMachine = *MaybeMachine;
+          else
+            consumeError(MaybeMachine.takeError());
+        }
+      }
     }
 
     if (LibMachine == COFF::IMAGE_FILE_MACHINE_UNKNOWN) {
@@ -368,27 +457,60 @@ int llvm::libDriverMain(ArrayRef<const char *> ArgsArr) {
       return 1;
     }
 
-    std::unique_ptr<MemoryBuffer> MB =
-        openFile(Args.getLastArg(OPT_deffile)->getValue());
-    if (!MB)
-      return 1;
-
-    if (!MB->getBufferSize()) {
-      llvm::errs() << "definition file empty\n";
-      return 1;
+    if (OutputPath.empty()) {
+      if (auto *DefArg = Args.getLastArg(OPT_deffile)) {
+        SmallString<128> Val = StringRef(DefArg->getValue());
+        sys::path::replace_extension(Val, ".lib");
+        OutputPath = std::string(Val);
+      } else if (auto *NameArg = Args.getLastArg(OPT_name)) {
+        SmallString<128> Val = StringRef(NameArg->getValue());
+        sys::path::replace_extension(Val, ".lib");
+        OutputPath = std::string(Val);
+      } else if (!InputPaths.empty()) {
+        SmallString<128> Val = StringRef(InputPaths[0]);
+        sys::path::replace_extension(Val, ".lib");
+        OutputPath = std::string(Val);
+      } else {
+        llvm::errs() << "no output path given\n";
+        return 1;
+      }
     }
 
-    Expected<COFFModuleDefinition> Def =
-        parseCOFFModuleDefinition(*MB, LibMachine, /*MingwDef=*/false);
+    COFFModuleDefinition Def;
+    if (auto *DefArg = Args.getLastArg(OPT_deffile)) {
+      std::unique_ptr<MemoryBuffer> MB = openFile(DefArg->getValue());
+      if (!MB)
+        return 1;
 
-    if (!Def) {
-      llvm::errs() << "error parsing definition\n"
-                   << errorToErrorCode(Def.takeError()).message();
-      return 1;
+      if (!MB->getBufferSize()) {
+        llvm::errs() << "definition file empty\n";
+        return 1;
+      }
+
+      Expected<COFFModuleDefinition> ParsedDef =
+          parseCOFFModuleDefinition(*MB, LibMachine, /*MingwDef=*/false);
+      if (!ParsedDef) {
+        llvm::errs() << "error parsing definition\n"
+                     << errorToErrorCode(ParsedDef.takeError()).message();
+        return 1;
+      }
+      Def = std::move(*ParsedDef);
+    }
+
+    for (auto *Arg : Args.filtered(OPT_export_sym)) {
+      Expected<COFFShortExport> Exp =
+          parseExportOption(Arg->getValue(), LibMachine);
+      if (!Exp) {
+        handleAllErrors(Exp.takeError(), [&](const ErrorInfoBase &EI) {
+          llvm::errs() << EI.message() << "\n";
+        });
+        return 1;
+      }
+      Def.Exports.push_back(std::move(*Exp));
     }
 
     std::vector<COFFShortExport> NativeExports;
-    std::string OutputFile = Def->OutputFile;
+    std::string OutputFile = Def.OutputFile;
 
     if (isArm64EC(LibMachine) && Args.hasArg(OPT_nativedeffile)) {
       std::unique_ptr<MemoryBuffer> NativeMB =
@@ -410,11 +532,25 @@ int llvm::libDriverMain(ArrayRef<const char *> ArgsArr) {
         return 1;
       }
       NativeExports = std::move(NativeDef->Exports);
-      OutputFile = std::move(NativeDef->OutputFile);
+      if (!NativeDef->OutputFile.empty())
+        OutputFile = std::move(NativeDef->OutputFile);
+    }
+
+    if (auto *NameArg = Args.getLastArg(OPT_name))
+      OutputFile = NameArg->getValue();
+
+    if (OutputFile.empty()) {
+      SmallString<128> Val;
+      if (auto *DefArg = Args.getLastArg(OPT_deffile))
+        Val = sys::path::filename(DefArg->getValue());
+      else
+        Val = sys::path::filename(OutputPath);
+      sys::path::replace_extension(Val, ".dll");
+      OutputFile = std::string(Val);
     }
 
     if (Error E =
-            writeImportLibrary(OutputFile, OutputPath, Def->Exports, LibMachine,
+            writeImportLibrary(OutputFile, OutputPath, Def.Exports, LibMachine,
                                /*MinGW=*/false, NativeExports)) {
       handleAllErrors(std::move(E), [&](const ErrorInfoBase &EI) {
         llvm::errs() << OutputPath << ": " << EI.message() << "\n";
@@ -443,8 +579,6 @@ int llvm::libDriverMain(ArrayRef<const char *> ArgsArr) {
     doList(Args);
     return 0;
   }
-
-  std::vector<StringRef> SearchPaths = getSearchPaths(&Args, Saver);
 
   std::vector<std::unique_ptr<MemoryBuffer>> MBs;
   StringSet<> Seen;
