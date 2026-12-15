@@ -2070,6 +2070,9 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   config->driver =
       config->driverUponly || config->driverWdm || args.hasArg(OPT_driver);
 
+  // Handle /kernel
+  config->kernel = args.hasArg(OPT_kernel);
+
   // Handle /debugtype
   config->debugTypes = parseDebugTypes(ctx, args);
 
@@ -3233,9 +3236,16 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
         }
 
         // Windows specific -- if __load_config_used can be resolved, resolve
-        // it.
-        if (symtab.findUnderscore("_load_config_used"))
-          symtab.addGCRoot(symtab.mangle("_load_config_used"));
+        // it. Under /kernel, avoid eagerly pulling a lazy _load_config_used
+        // from default user-mode CRT archives (e.g. LIBCMT.lib) unless a
+        // feature requiring LoadConfig (such as /guard:cf) is enabled, matching
+        // link.exe.
+        if (Symbol *s = symtab.findUnderscore("_load_config_used")) {
+          if (!config->kernel || isa<Defined>(s) ||
+              config->guardCF != GuardCFLevel::Off ||
+              config->dependentLoadFlags || config->cetCompat)
+            symtab.addGCRoot(symtab.mangle("_load_config_used"));
+        }
 
         if (args.hasArg(OPT_include_optional)) {
           // Handle /includeoptional
