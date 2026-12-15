@@ -1,0 +1,77 @@
+# Test IMAGE_DEBUG_TYPE_SPGO (18) and full 32-bit ExtendedDLLCharacteristics dumping.
+
+# RUN: yaml2obj %s -o %t.dll
+# RUN: llvm-readobj --coff-debug-directory %t.dll | FileCheck %s
+
+# CHECK:      DebugDirectory [
+# CHECK-NEXT:   DebugEntry {
+# CHECK-NEXT:     Characteristics: 0x0
+# CHECK-NEXT:     TimeDateStamp: 1970-01-01 00:00:00 (0x0)
+# CHECK-NEXT:     MajorVersion: 0x0
+# CHECK-NEXT:     MinorVersion: 0x0
+# CHECK-NEXT:     Type: SPGO (0x12)
+# CHECK-NEXT:     SizeOfData: 0x4
+# CHECK-NEXT:     AddressOfRawData: 0x1038
+# CHECK-NEXT:     PointerToRawData: 0x238
+# CHECK-NEXT:     RawData (
+# CHECK-NEXT:       0000: EFBEADDE                             |....|
+# CHECK-NEXT:     )
+# CHECK-NEXT:   }
+# CHECK-NEXT:   DebugEntry {
+# CHECK-NEXT:     Characteristics: 0x0
+# CHECK-NEXT:     TimeDateStamp: 1970-01-01 00:00:00 (0x0)
+# CHECK-NEXT:     MajorVersion: 0x0
+# CHECK-NEXT:     MinorVersion: 0x0
+# CHECK-NEXT:     Type: ExtendedDLLCharacteristics (0x14)
+# CHECK-NEXT:     SizeOfData: 0x4
+# CHECK-NEXT:     AddressOfRawData: 0x103C
+# CHECK-NEXT:     PointerToRawData: 0x23C
+# CHECK-NEXT:     ExtendedCharacteristics [ (0x12340081)
+# CHECK-NEXT:       IMAGE_DLL_CHARACTERISTICS_EX_CET_COMPAT (0x1)
+# CHECK-NEXT:       IMAGE_DLL_CHARACTERISTICS_EX_HOTPATCH_COMPATIBLE (0x80)
+# CHECK-NEXT:     ]
+# CHECK-NEXT:     RawData (
+# CHECK-NEXT:       0000: 81003412                             |..4.|
+# CHECK-NEXT:     )
+# CHECK-NEXT:   }
+# CHECK-NEXT: ]
+
+--- !COFF
+OptionalHeader:
+  ImageBase:        0x180000000
+  SectionAlignment: 4096
+  FileAlignment:    512
+  DLLCharacteristics: [ ]
+  Debug:
+    RelativeVirtualAddress: 0x1000
+    Size:            0x38
+header:
+  Machine:         IMAGE_FILE_MACHINE_AMD64
+  Characteristics: [ IMAGE_FILE_EXECUTABLE_IMAGE, IMAGE_FILE_LARGE_ADDRESS_AWARE, IMAGE_FILE_DLL ]
+sections:
+  - Name:            .rdata
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ ]
+    VirtualAddress:  0x1000
+    VirtualSize:     0x40
+    StructuredData:
+      # DebugEntry 0: IMAGE_DEBUG_TYPE_SPGO (0x12)
+      - UInt32: 0           # Characteristics
+      - UInt32: 0           # TimeDateStamp
+      - UInt32: 0           # MajorVersion / MinorVersion
+      - UInt32: 0x12        # Type = IMAGE_DEBUG_TYPE_SPGO
+      - UInt32: 4           # SizeOfData
+      - UInt32: 0x1038      # AddressOfRawData
+      - UInt32: 0x238       # PointerToRawData
+      # DebugEntry 1: IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS (0x14)
+      - UInt32: 0           # Characteristics
+      - UInt32: 0           # TimeDateStamp
+      - UInt32: 0           # MajorVersion / MinorVersion
+      - UInt32: 0x14        # Type = IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS
+      - UInt32: 4           # SizeOfData
+      - UInt32: 0x103C      # AddressOfRawData
+      - UInt32: 0x23C       # PointerToRawData
+      # Payloads
+      - UInt32: 0xDEADBEEF  # SPGO raw data
+      - UInt32: 0x12340081  # Full 32-bit ExtendedDLLCharacteristics
+symbols: []
+...
