@@ -435,14 +435,16 @@ ThunkArgInfo AArch64Arm64ECCallLowering::canonicalizeThunkType(
     if (StructTy->getNumElements() == 1)
       T = StructTy->getElementType(0);
 
-  if ((T->isIntegerTy() || T->isPointerTy()) && DL.getTypeSizeInBits(T) <= 64) {
+  if (T->isPointerTy() ||
+      (T->isIntegerTy() && DL.getTypeSizeInBits(T) <= 64 &&
+       llvm::isPowerOf2_64(DL.getTypeStoreSize(T)))) {
     Out << "i8";
     return direct(I64Ty);
   }
 
   unsigned TypeSize = ArgSizeBytes;
   if (TypeSize == 0)
-    TypeSize = DL.getTypeSizeInBits(T) / 8;
+    TypeSize = DL.getTypeStoreSize(T);
   Out << "m";
   if (TypeSize != 4)
     Out << TypeSize;
@@ -511,10 +513,10 @@ Function *AArch64Arm64ECCallLowering::buildExitThunk(FunctionType *FT,
 
   Type *RetTy = Arm64Ty->getReturnType();
   if (RetTy != X64Ty->getReturnType()) {
-    // If the return type is an array or struct, translate it. Values of size
-    // 8 or less go into RAX; bigger values go into memory, and we pass a
-    // pointer.
-    if (DL.getTypeStoreSize(RetTy) > 8) {
+    // If the return type is translated, values of power-of-two size <= 8 go
+    // into RAX; other values (odd sizes like 3/5/6/7 bytes and sizes > 8) go
+    // into memory via a hidden sret pointer.
+    if (X64Ty->getReturnType()->isVoidTy()) {
       Args.push_back(IRB.CreateAlloca(RetTy));
       X64TyOffset++;
     }
@@ -562,7 +564,7 @@ Function *AArch64Arm64ECCallLowering::buildExitThunk(FunctionType *FT,
   if (RetTy != X64Ty->getReturnType()) {
     // If we rewrote the return type earlier, convert the return value to
     // the proper type.
-    if (DL.getTypeStoreSize(RetTy) > 8) {
+    if (X64Ty->getReturnType()->isVoidTy()) {
       RetVal = IRB.CreateLoad(RetTy, Args[1]);
     } else {
       Value *CastAlloca = IRB.CreateAlloca(RetTy);
