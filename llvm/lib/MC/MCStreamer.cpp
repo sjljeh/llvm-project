@@ -900,6 +900,12 @@ void MCStreamer::emitWinCFISplitChained(SMLoc Loc) {
              "middle of a prolog in " +
                  CurFrame->Function->getName());
 
+  if (CurrentWinEpilog)
+    return getContext().reportError(
+        Loc, "can't split into a new chained region (.seh_splitchained) in the "
+             "middle of an epilogue in " +
+                 CurFrame->Function->getName());
+
   MCSymbol *Label = emitCFILabel();
 
   // Complete the current frame before starting a new, chained one.
