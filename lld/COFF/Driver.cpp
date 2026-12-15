@@ -1982,9 +1982,16 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     }
   }
 
-  // Handle /pdbstripped
-  if (args.hasArg(OPT_pdbstripped))
-    Warn(ctx) << "ignoring /pdbstripped flag, it is not yet supported";
+  // Handle /pdbstripped and /pdbstripped:<filename>
+  if (auto *arg = args.getLastArg(OPT_pdbstripped, OPT_pdbstripped_flag)) {
+    if (arg->getOption().getID() == OPT_pdbstripped) {
+      StringRef path = arg->getValue();
+      if (path.empty())
+        Err(ctx) << "/pdbstripped: no argument specified";
+      else
+        config->pdbStrippedPath = path;
+    }
+  }
 
   // Handle /noentry
   if (args.hasArg(OPT_noentry)) {
@@ -2746,6 +2753,42 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
       parsePDBAltPath();
     }
     config->buildIDHash = BuildIDHash::PDB;
+  }
+
+  // Derive default stripped PDB path for bare /pdbstripped if not given.
+  if (auto *arg = args.getLastArg(OPT_pdbstripped, OPT_pdbstripped_flag)) {
+    if (arg->getOption().getID() == OPT_pdbstripped_flag) {
+      SmallString<128> path =
+          !config->pdbPath.empty() ? config->pdbPath
+                                   : SmallString<128>(config->outputFile);
+      if (!path.empty()) {
+        sys::path::replace_extension(path, ".stripped.pdb");
+        config->pdbStrippedPath = path;
+      }
+    }
+  }
+
+  // Reject /pdbstripped pointing to the same file as /pdb so we never
+  // silently overwrite the full PDB with a stripped one (LNK1212).
+  if (config->debug && !config->pdbPath.empty() &&
+      !config->pdbStrippedPath.empty()) {
+    SmallString<128> absPdb(config->pdbPath);
+    SmallString<128> absStripped(config->pdbStrippedPath);
+    sys::fs::make_absolute(absPdb);
+    sys::fs::make_absolute(absStripped);
+    sys::path::remove_dots(absPdb, /*remove_dot_dot=*/true);
+    sys::path::remove_dots(absStripped, /*remove_dot_dot=*/true);
+    sys::path::native(absPdb);
+    sys::path::native(absStripped);
+#ifdef _WIN32
+    bool samePath = StringRef(absPdb).equals_insensitive(absStripped);
+#else
+    bool samePath = absPdb == absStripped;
+#endif
+    if (samePath)
+      Err(ctx) << "/pdbstripped path '" << config->pdbStrippedPath
+               << "' cannot be the same as /pdb path '" << config->pdbPath
+               << "'";
   }
 
   // Set default image base if /base is not given.

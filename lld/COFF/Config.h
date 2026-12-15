@@ -155,6 +155,7 @@ struct Configuration {
   int pdbPageSize = 4096;
   bool pdbInjectMapFile = false;
   llvm::SmallString<128> pdbPath;
+  llvm::SmallString<128> pdbStrippedPath;
   llvm::SmallString<128> pdbSourcePath;
   std::vector<llvm::StringRef> argv;
 
