@@ -30,4 +30,27 @@ const int &test_lifetimebound(const int &x [[msvc::lifetimebound]]) {
   return x;
 }
 
+struct DynInit {
+  DynInit();
+  int v;
+};
+
+[[msvc::no_tls_guard]] thread_local DynInit tl_no_guard;
+thread_local DynInit tl_with_guard;
+
+// CHECK-LABEL: define dso_local noundef i32 @"?read_no_tls_guard@@YAHXZ"
+// CHECK-NOT: __tls_guard
+// CHECK-NOT: __dyn_tls_on_demand_init
+// CHECK: ret i32
+int read_no_tls_guard() {
+  return tl_no_guard.v;
+}
+
+// CHECK-LABEL: define dso_local noundef i32 @"?read_with_tls_guard@@YAHXZ"
+// CHECK: __tls_guard
+// CHECK: __dyn_tls_on_demand_init
+int read_with_tls_guard() {
+  return tl_with_guard.v;
+}
+
 // CHECK-DAG: attributes #[[FLATTEN_CALL]] = {{.*}}alwaysinline
