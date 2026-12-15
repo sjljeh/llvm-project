@@ -1685,8 +1685,11 @@ void MicrosoftCXXNameMangler::mangleIntegerLiteral(
     QualType TemplateArgType) {
   // <integer-literal> ::= $0 <number>
   // <integer-literal> ::= <auto-nttp>
+  // <integer-literal> ::= <enum-nttp>
   //
   // <auto-nttp> ::= $ M <type> 0 <number>
+  // <auto-nttp> ::= $ M <type> D <type> <number>  (under /Zc:enumEncoding)
+  // <enum-nttp> ::= $ D <type> <number>           (under /Zc:enumEncoding)
   Out << "$";
 
   // Since MSVC 2019, add 'M[<type>]' after '$' for auto template parameter when
@@ -1697,6 +1700,16 @@ void MicrosoftCXXNameMangler::mangleIntegerLiteral(
       !TemplateArgType.isNull()) {
     Out << "M";
     mangleType(TemplateArgType, SourceRange(), QMM_Drop);
+  }
+
+  // Under /Zc:enumEncoding (MSVC 14.50+), enum NTTPs (including auto NTTPs
+  // deduced to an enum type) encode the enum type via 'D <type> <number>'.
+  if (getASTContext().getLangOpts().MSVCEnumEncoding &&
+      !TemplateArgType.isNull() && TemplateArgType->isEnumeralType()) {
+    Out << "D";
+    mangleType(TemplateArgType, SourceRange(), QMM_Drop);
+    mangleNumber(Value);
+    return;
   }
 
   Out << "0";

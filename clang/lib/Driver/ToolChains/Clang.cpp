@@ -8004,6 +8004,10 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
                    options::OPT_fno_ms_conforming_preprocessor,
                    DefaultConformingPP))
     CmdArgs.push_back("-fms-conforming-preprocessor");
+
+  if (Args.hasFlag(options::OPT_fms_enum_encoding,
+                   options::OPT_fno_ms_enum_encoding, false))
+    CmdArgs.push_back("-fms-enum-encoding");
   if (!Args.hasFlag(options::OPT_fms_tls_guards, options::OPT_fno_ms_tls_guards,
                     true))
     CmdArgs.push_back("-fno-ms-tls-guards");

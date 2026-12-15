@@ -149,3 +149,9 @@
 // RUN:   /Zc:rvalueCast- \
 // RUN:   -### -- %s 2>&1 | FileCheck -check-prefix=NOTIGNORED %s
 // NOTIGNORED: argument unused during compilation
+// RUN: %clang_cl /c -### /Zc:enumEncoding -- %s 2>&1 | FileCheck --check-prefix=ENUM-ENC %s
+// ENUM-ENC: "-fms-enum-encoding"
+
+// RUN: %clang_cl /c -### /Zc:enumEncoding- -- %s 2>&1 | FileCheck --check-prefix=ENUM-NO-ENC %s
+// ENUM-NO-ENC-NOT: "-fms-enum-encoding"
+// ENUM-NO-ENC-NOT: argument unused
