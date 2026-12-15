@@ -27,6 +27,7 @@
 #include "llvm/Support/Windows/WindowsSupport.h"
 #endif
 
+#include <algorithm>
 #include <limits>
 
 using namespace llvm::support;
@@ -759,6 +760,14 @@ Error ResourceFileWriter::visitClassStmt(const ClassStmt *Stmt) {
 
 Error ResourceFileWriter::visitHTMLResource(const RCResource *Res) {
   return writeResource(Res, &ResourceFileWriter::writeHTMLBody);
+}
+
+Error ResourceFileWriter::visitFontResource(const RCResource *Res) {
+  return writeResource(Res, &ResourceFileWriter::writeFontBody);
+}
+
+Error ResourceFileWriter::visitToolbarResource(const RCResource *Res) {
+  return writeResource(Res, &ResourceFileWriter::writeToolbarBody);
 }
 
 Error ResourceFileWriter::visitMenuResource(const RCResource *Res) {
@@ -1513,6 +1522,114 @@ Error ResourceFileWriter::writeDialogBody(const RCResource *Base) {
 
 Error ResourceFileWriter::writeHTMLBody(const RCResource *Base) {
   return appendFile(cast<HTMLResource>(Base)->HTMLLoc);
+}
+
+// --- FontResource & FONTDIR helpers. --- //
+
+class FontDirResource : public RCResource {
+public:
+  FontDirResource() : RCResource(MfPreload | MfMoveable) {
+    setName(StringRef("FONTDIR"));
+  }
+  IntOrString getResourceType() const override { return RkFontDir; }
+  Twine getResourceTypeName() const override { return "FONTDIR"; }
+};
+
+Error ResourceFileWriter::writeFontBody(const RCResource *Base) {
+  auto *Res = cast<FontResource>(Base);
+  if (!Res->ResName.isInt() || Res->ResName.getInt() == 0)
+    return createError("FONT resource name must be a non-zero integer ordinal");
+  auto File = loadFile(Res->FontLoc);
+  if (!File)
+    return File.takeError();
+
+  StringRef Buffer = (*File)->getBuffer();
+  *FS << Buffer;
+
+  uint16_t Ordinal = static_cast<uint16_t>(Res->ResName.getInt());
+  FontDirEntry Entry;
+  Entry.Ordinal = Ordinal;
+  Entry.Data.assign(Buffer.bytes_begin(), Buffer.bytes_end());
+  Entry.DeclTimeInfo = ObjectData;
+  FontDirEntries.push_back(std::move(Entry));
+  return Error::success();
+}
+
+Error ResourceFileWriter::writeFontDirBody(const RCResource *) {
+  RETURN_IF_ERROR(
+      checkNumberFits<uint16_t>(FontDirEntries.size(), "FONTDIR font count"));
+  writeInt<uint16_t>(static_cast<uint16_t>(FontDirEntries.size()));
+
+  // Packed Win32 FONTDIRENTRY header (dfVersion..dfReserved = 113 bytes),
+  // followed by NUL-terminated szDeviceName and szFaceName strings.
+  constexpr size_t FntHeaderSize = 113;
+  constexpr size_t DfDeviceOffset = 101;
+  constexpr size_t DfFaceOffset = 105;
+
+  auto WriteFntStringAt = [&](ArrayRef<uint8_t> Data, size_t OffsetFieldPos) {
+    if (Data.size() >= OffsetFieldPos + 4) {
+      uint32_t StrOffset = endian::read32le(Data.data() + OffsetFieldPos);
+      if (StrOffset > 0 && StrOffset < Data.size()) {
+        size_t Pos = StrOffset;
+        while (Pos < Data.size() && Data[Pos] != 0)
+          writeInt<uint8_t>(Data[Pos++]);
+        writeInt<uint8_t>(0);
+        return;
+      }
+    }
+    writeInt<uint8_t>(0);
+  };
+
+  for (const auto &Entry : FontDirEntries) {
+    writeInt<uint16_t>(Entry.Ordinal);
+    size_t CopyLen = std::min(FntHeaderSize, Entry.Data.size());
+    if (CopyLen > 0)
+      writeObject(ArrayRef<uint8_t>(Entry.Data.data(), CopyLen));
+    for (size_t I = CopyLen; I < FntHeaderSize; ++I)
+      writeInt<uint8_t>(0);
+    WriteFntStringAt(Entry.Data, DfDeviceOffset);
+    WriteFntStringAt(Entry.Data, DfFaceOffset);
+  }
+  return Error::success();
+}
+
+Error ResourceFileWriter::dumpFontDir() {
+  if (FontDirEntries.empty())
+    return Error::success();
+  ContextKeeper RAII(this);
+  ObjectData = FontDirEntries.front().DeclTimeInfo;
+  FontDirResource Res;
+  return writeResource(&Res, &ResourceFileWriter::writeFontDirBody);
+}
+
+// --- ToolbarResource helpers. --- //
+
+Error ResourceFileWriter::writeToolbarBody(const RCResource *Base) {
+  auto *Res = cast<ToolbarResource>(Base);
+  if (Res->Items.empty())
+    return createError("empty toolbars not allowed");
+  RETURN_IF_ERROR(
+      checkNumberFits<uint16_t>(Res->Width, "TOOLBAR button width"));
+  RETURN_IF_ERROR(
+      checkNumberFits<uint16_t>(Res->Height, "TOOLBAR button height"));
+  RETURN_IF_ERROR(
+      checkNumberFits<uint16_t>(Res->Items.size(), "TOOLBAR item count"));
+
+  writeInt<uint16_t>(1); // wVersion
+  writeInt<uint16_t>(static_cast<uint16_t>(Res->Width));
+  writeInt<uint16_t>(static_cast<uint16_t>(Res->Height));
+  writeInt<uint16_t>(static_cast<uint16_t>(Res->Items.size()));
+
+  size_t CpIdx = 0;
+  for (size_t I = 0; I < Res->Items.size(); ++I) {
+    RETURN_IF_ERROR(applyCodePageChanges(Res->CodePageChanges, CpIdx, I));
+    RETURN_IF_ERROR(
+        checkNumberFits<uint16_t>(Res->Items[I], "TOOLBAR button ID"));
+    writeInt<uint16_t>(static_cast<uint16_t>(Res->Items[I]));
+  }
+  RETURN_IF_ERROR(
+      applyCodePageChanges(Res->CodePageChanges, CpIdx, Res->Items.size()));
+  return Error::success();
 }
 
 // --- MenuResource helpers. --- //
