@@ -28,6 +28,7 @@ add_llvm_unittest(MCTests
   MCStreamerTest.cpp
   StringTableBuilderTest.cpp
   TargetRegistry.cpp
+  WinEH4EncodingTest.cpp
   MCDisassemblerTest.cpp
   WODRoundTripTest.cpp
   )
