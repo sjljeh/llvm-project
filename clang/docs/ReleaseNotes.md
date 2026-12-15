@@ -1800,6 +1800,8 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
   `#pragma function(...)`, and `#pragma function(...)` now emits call-site
   `nobuiltin` attributes to prevent IR passes from rewriting disabled calls.
 
+- Added support for MSVC `#pragma fp_contract(on|off)` under `-fms-extensions`.
+
 #### LoongArch Support
 
 - `loongarch32-*-none-elf` and `loongarch64-*-none-elf` targets now use the
