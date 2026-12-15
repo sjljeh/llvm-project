@@ -226,6 +226,8 @@ void preprocess(StringRef Src, StringRef Dst, const RcOptions &Opts,
   SmallVector<StringRef, 8> Args = {
       Clang, "--driver-mode=gcc", "-target", Opts.Triple, "-E",
       "-xc", "-DRC_INVOKED"};
+  if (!Opts.IsWindres)
+    Args.push_back("-U_MSC_VER");
   std::string PreprocessorExecutable;
   if (Opts.Preprocessor) {
     Args.clear();
@@ -502,7 +504,14 @@ RcOptions parseRcOptions(ArrayRef<const char *> ArgsArr,
   }
 
   Opts.PrintCmdAndExit = InputArgs.hasArg(OPT__HASH_HASH_HASH);
-  Opts.Triple = getClangClTriple();
+  if (InputArgs.hasArg(OPT_target)) {
+    StringRef TargetVal = InputArgs.getLastArgValue(OPT_target);
+    if (TargetVal.empty())
+      fatalError("Empty target triple provided to --target.");
+    Opts.Triple = TargetVal.str();
+  } else {
+    Opts.Triple = getClangClTriple();
+  }
   for (const auto *Arg :
        InputArgs.filtered(OPT_includepath, OPT_define, OPT_undef)) {
     switch (Arg->getOption().getID()) {
