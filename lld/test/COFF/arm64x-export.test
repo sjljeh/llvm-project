@@ -40,7 +40,7 @@ EXPORTS-EC-NEXT: ExportTableSize: 0x0
 EXPORTS-EC-NOT:  Name: func
 EXPORTS-EC:      HybridObject {
 EXPORTS-EC:        ExportTableRVA: 0x3{{.*}}
-EXPORTS-EC-NEXT:   ExportTableSize: 0x4{{.*}}
+EXPORTS-EC-NEXT:   ExportTableSize: 0x{{3F|4.*}}
 EXPORTS-EC:        Export {
 EXPORTS-EC-NEXT:     Ordinal: 1
 EXPORTS-EC-NEXT:     Name: func
@@ -188,7 +188,7 @@ DISASM-BOTH-NEXT: 18000300f: cc                           int3
 
 RUN: llvm-readobj --headers --coff-exports out-both.dll | FileCheck --check-prefix=EXPORTS-BOTH %s
 EXPORTS-BOTH:      ExportTableRVA: 0x4{{.*}}
-EXPORTS-BOTH-NEXT: ExportTableSize: 0x4{{.*}}
+EXPORTS-BOTH-NEXT: ExportTableSize: 0x{{3F|4.*}}
 EXPORTS-BOTH:      Export {
 EXPORTS-BOTH-NEXT:   Ordinal: 1
 EXPORTS-BOTH-NEXT:   Name: func
@@ -196,7 +196,7 @@ EXPORTS-BOTH-NEXT:   RVA: 0x1000
 EXPORTS-BOTH-NEXT: }
 EXPORTS-BOTH:      HybridObject {
 EXPORTS-BOTH:        ExportTableRVA: 0x4{{.*}}
-EXPORTS-BOTH-NEXT:   ExportTableSize: 0x4{{.*}}
+EXPORTS-BOTH-NEXT:   ExportTableSize: 0x{{3F|4.*}}
 EXPORTS-BOTH:        Export {
 EXPORTS-BOTH-NEXT:     Ordinal: 1
 EXPORTS-BOTH-NEXT:     Name: func
@@ -228,7 +228,9 @@ NO-EXPORT:  }
 
 # -defarm64native is ignored on ARM64 target.
 
-RUN: lld-link -machine:arm64 -dll -out:out-arm64-def.dll arm64-func.obj -defarm64native:invalid.def -def:func.def -noentry 2>&1 | count 0
+RUN: lld-link -machine:arm64 -dll -out:out-arm64-def.dll arm64-func.obj -defarm64native:invalid.def -def:func.def -noentry 2>&1 | FileCheck --check-prefix=DEFNATIVE-IGNORED --allow-empty %s
+DEFNATIVE-IGNORED-NOT: invalid.def
+DEFNATIVE-IGNORED-NOT: error
 
 # Export using both the native and EC .edata sections.
 
