@@ -443,6 +443,10 @@ void __cdecl __prefetch(const void *);
 |* MS ARM specific
 \*----------------------------------------------------------------------------*/
 #if defined(__arm__)
+unsigned short __cdecl _byteswap_ushort(unsigned short val);
+unsigned long __cdecl _byteswap_ulong(unsigned long val);
+unsigned __int64 __cdecl _byteswap_uint64(unsigned __int64 val);
+
 long _MulHigh(long, long);
 unsigned long _MulUnsignedHigh(unsigned long, unsigned long);
 int _ReadStatusReg(int);
