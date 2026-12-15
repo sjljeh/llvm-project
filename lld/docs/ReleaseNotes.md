@@ -87,6 +87,9 @@ from the [LLVM releases web site](https://llvm.org/releases/).
 * Improved `/section` attribute handling to support attribute negation (`!`),
   `K`/`P` semantics, multi-flag accumulation, `ALIGN=#`, and discardable
   section ordering.
+* Default OS and subsystem version is now 6.02 for ARM, ARM64, and
+  `/appcontainer` images, and `/appcontainer` with `/dynamicbase:no` is now
+  rejected.
 
 ### MinGW Improvements
 

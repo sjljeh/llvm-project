@@ -35,11 +35,11 @@ HEADER-NEXT:   ImageBase: 0x400000
 HEADER-NEXT:   SectionAlignment: 4096
 HEADER-NEXT:   FileAlignment: 512
 HEADER-NEXT:   MajorOperatingSystemVersion: 6
-HEADER-NEXT:   MinorOperatingSystemVersion: 0
+HEADER-NEXT:   MinorOperatingSystemVersion: 2
 HEADER-NEXT:   MajorImageVersion: 0
 HEADER-NEXT:   MinorImageVersion: 0
 HEADER-NEXT:   MajorSubsystemVersion: 6
-HEADER-NEXT:   MinorSubsystemVersion: 0
+HEADER-NEXT:   MinorSubsystemVersion: 2
 HEADER-NEXT:   SizeOfImage: 20480
 HEADER-NEXT:   SizeOfHeaders: 1024
 HEADER-NEXT:   CheckSum: 0x0
