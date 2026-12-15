@@ -67,6 +67,8 @@ from the [LLVM releases web site](https://llvm.org/releases/).
 * Added support for `/mapinfo:pdata` (including comma-separated `/mapinfo:`
   arguments) and aligned `/mapinfo:exports` ordinal sorting and `NONAME`
   formatting with `link.exe`.
+* Added support for `/sourcelink:<file>` to embed Source Link JSON files as
+  named streams in the output PDB.
 
 ### MinGW Improvements
 
