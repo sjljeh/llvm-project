@@ -97,6 +97,16 @@ bool RCParser::isNextTokenKind(Kind TokenKind) const {
   return !isEof() && look().kind() == TokenKind;
 }
 
+bool RCParser::canStartIntExpr() const {
+  if (isEof())
+    return false;
+  Kind K = look().kind();
+  if (K == Kind::Int || K == Kind::Minus || K == Kind::Tilde ||
+      K == Kind::LeftParen)
+    return true;
+  return K == Kind::Identifier && look().value().equals_insensitive("not");
+}
+
 const RCToken &RCParser::look() const {
   assert(!isEof());
   return *CurLoc;
@@ -290,15 +300,19 @@ Expected<StringRef> RCParser::readIdentifier() {
 }
 
 Expected<IntOrString> RCParser::readIntOrString() {
-  if (!isNextTokenKind(Kind::Int) && !isNextTokenKind(Kind::String))
-    return getExpectedError("int or string");
-  return IntOrString(read());
+  if (isNextTokenKind(Kind::String))
+    return IntOrString(read());
+  if (canStartIntExpr()) {
+    ASSIGN_OR_RETURN(Val, readInt());
+    return IntOrString(*Val);
+  }
+  return getExpectedError("int or string");
 }
 
 Expected<IntOrString> RCParser::readTypeOrName() {
-  // We suggest that the correct resource name or type should be either an
-  // identifier or an integer. The original RC tool is much more liberal.
-  if (!isNextTokenKind(Kind::Identifier) && !isNextTokenKind(Kind::Int))
+  // Resource names and types can be identifiers, integers, or quoted strings.
+  if (!isNextTokenKind(Kind::Identifier) && !isNextTokenKind(Kind::Int) &&
+      !isNextTokenKind(Kind::String))
     return getExpectedError("int or identifier");
   return IntOrString(read());
 }
@@ -993,6 +1007,8 @@ RCParser::ParseOptionType RCParser::parseExStyleStmt() {
 }
 
 RCParser::ParseOptionType RCParser::parseMenuStmt() {
+  if (isNextTokenKind(Kind::Identifier) && !canStartIntExpr())
+    return std::make_unique<MenuStmt>(IntOrString(read()));
   ASSIGN_OR_RETURN(Arg, readIntOrString());
   return std::make_unique<MenuStmt>(*Arg);
 }
