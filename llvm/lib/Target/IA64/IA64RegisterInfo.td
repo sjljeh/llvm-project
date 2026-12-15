@@ -321,12 +321,20 @@ def PR : RegisterClass<"IA64", [i1], 8,
                        (add (sequence "P%u", 6, 15),
                             (sequence "P%u", 1, 5),
                             (sequence "P%u", 16, 63),
-                            P0)>;
+                            P0)> {
+  // An i1 class would get a 1-bit spill size, i.e. a zero-byte stack slot;
+  // PSEUDO_STPR_FI / PSEUDO_LDPR_FI spill a predicate as one byte.
+  let RegInfos = RegInfoByHwMode<[DefaultMode], [RegInfo<1, 8, 8>]>;
+}
 
 def PR_NO0 : RegisterClass<"IA64", [i1], 8,
                            (add (sequence "P%u", 6, 15),
                                 (sequence "P%u", 1, 5),
-                                (sequence "P%u", 16, 63))>;
+                                (sequence "P%u", 16, 63))> {
+  // An i1 class would get a 1-bit spill size, i.e. a zero-byte stack slot;
+  // PSEUDO_STPR_FI / PSEUDO_LDPR_FI spill a predicate as one byte.
+  let RegInfos = RegInfoByHwMode<[DefaultMode], [RegInfo<1, 8, 8>]>;
+}
 
 def PR_WHOLE : RegisterClass<"IA64", [i64], 64, (add PR_REG, PR_ROT)> {
   let isAllocatable = 0;
