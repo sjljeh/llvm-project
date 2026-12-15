@@ -279,10 +279,9 @@ static void addVisualCDefines(const LangOptions &Opts, MacroBuilder &Builder) {
 
   // As of version 19.15 (VS 2017 15.8), MSVC predefines this macro to indicate
   // whether the traditional or standards-conforming preprocessor is in use.
-  // Currently, MSVC compatibility mode only attempts to be compatible with the
-  // traditional preprocessor.
   if (Opts.isCompatibleWithMSVC(LangOptions::MSVC2017_8))
-    Builder.defineMacro("_MSVC_TRADITIONAL", "1");
+    Builder.defineMacro("_MSVC_TRADITIONAL",
+                        Opts.MSVCConformingPreprocessor ? "0" : "1");
 }
 
 void addWindowsDefines(const llvm::Triple &Triple, const LangOptions &Opts,
