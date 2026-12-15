@@ -238,8 +238,10 @@ let Languages = "ALL_MS_LANGUAGES" in {
 	def __ldrexd 				: ARMNoPrefixLangBuiltin<"int64_t (int64_t const volatile *)">;
 	def _MoveFromCoprocessor 	: ARMNoPrefixLangBuiltin<"unsigned int (unsigned _Constant int, unsigned _Constant int, unsigned _Constant int, unsigned _Constant int, unsigned _Constant int)">;
 	def _MoveFromCoprocessor2 	: ARMNoPrefixLangBuiltin<"unsigned int (unsigned _Constant int, unsigned _Constant int, unsigned _Constant int, unsigned _Constant int, unsigned _Constant int)">;
+	def _MoveFromCoprocessor64 	: ARMNoPrefixLangBuiltin<"uint64_t (unsigned _Constant int, unsigned _Constant int, unsigned _Constant int)">;
 	def _MoveToCoprocessor 		: ARMNoPrefixLangBuiltin<"void (unsigned int, unsigned _Constant int, unsigned _Constant int, unsigned _Constant int, unsigned _Constant int, unsigned _Constant int)">;
 	def _MoveToCoprocessor2 	: ARMNoPrefixLangBuiltin<"void (unsigned int, unsigned _Constant int, unsigned _Constant int, unsigned _Constant int, unsigned _Constant int, unsigned _Constant int)">;
+	def _MoveToCoprocessor64 	: ARMNoPrefixLangBuiltin<"void (uint64_t, unsigned _Constant int, unsigned _Constant int, unsigned _Constant int)">;
 }
 
 let Attributes = [NoThrow, RequireDeclaration], Header = "intrin.h", Languages = "ALL_MS_LANGUAGES" in {
@@ -387,6 +389,19 @@ let Attributes = [NoThrow, RequireDeclaration], Header = "intrin.h", Languages =
 	def _InterlockedAdd64_rel: ARMNoPrefixTargetLibBuiltin<"long long int (long long int volatile *, long long int)">;
 
 	def _ReadStatusReg       : ARMNoPrefixTargetLibBuiltin<"int (int)">;
+	def _WriteStatusReg      : ARMNoPrefixTargetLibBuiltin<"void (int, int, int)">;
 	def __prefetch           : ARMNoPrefixTargetLibBuiltin<"void (void const *)">;
+	def __prefetchw          : ARMNoPrefixTargetLibBuiltin<"void (void const *)">;
+	def __rdpmccntr64        : ARMNoPrefixTargetLibBuiltin<"uint64_t ()">;
+	def __swi                : ARMNoPrefixTargetLibBuiltin<"unsigned int (unsigned _Constant int, ...)">;
+	def __svc                : ARMNoPrefixTargetLibBuiltin<"unsigned int (unsigned _Constant int, ...)">;
+	def __hvc                : ARMNoPrefixTargetLibBuiltin<"unsigned int (unsigned _Constant int, ...)">;
+	def __trap               : ARMNoPrefixTargetLibBuiltin<"int (int, ...)">;
+	def _AddSatInt           : ARMNoPrefixTargetLibBuiltin<"int (int, int)">;
+	def _SubSatInt           : ARMNoPrefixTargetLibBuiltin<"int (int, int)">;
+	def _DAddSatInt          : ARMNoPrefixTargetLibBuiltin<"int (int, int)">;
+	def _DSubSatInt          : ARMNoPrefixTargetLibBuiltin<"int (int, int)">;
+	def _isunordered         : ARMNoPrefixTargetLibBuiltin<"int (double, double)">;
+	def _isunorderedf        : ARMNoPrefixTargetLibBuiltin<"int (float, float)">;
 }
 
