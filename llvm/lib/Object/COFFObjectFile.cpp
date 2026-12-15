@@ -2009,25 +2009,69 @@ ObjectFile::createCOFFObjectFile(MemoryBufferRef Object) {
   return COFFObjectFile::create(Object);
 }
 
+static const coff_base_reloc_block_header *
+advanceToValidBaseRelocBlock(const coff_base_reloc_block_header *Header,
+                             const coff_base_reloc_block_header *End) {
+  const auto *Cur = reinterpret_cast<const uint8_t *>(Header);
+  const auto *Limit = reinterpret_cast<const uint8_t *>(End);
+  while (Cur < Limit) {
+    size_t Remaining = static_cast<size_t>(Limit - Cur);
+    if (Remaining < sizeof(coff_base_reloc_block_header))
+      return End;
+    const auto *H = reinterpret_cast<const coff_base_reloc_block_header *>(Cur);
+    uint32_t BlockSize = H->BlockSize;
+    if (BlockSize < sizeof(coff_base_reloc_block_header) ||
+        BlockSize > Remaining ||
+        (BlockSize % sizeof(coff_base_reloc_block_entry)) != 0)
+      return End;
+    if (BlockSize == sizeof(coff_base_reloc_block_header)) {
+      Cur += BlockSize;
+      continue;
+    }
+    return H;
+  }
+  return End;
+}
+
+BaseRelocRef::BaseRelocRef(const coff_base_reloc_block_header *Header,
+                           const COFFObjectFile *Owner)
+    : Header(Header), End(Owner ? Owner->BaseRelocEnd : nullptr), Index(0) {
+  if (End)
+    this->Header = advanceToValidBaseRelocBlock(Header, End);
+}
+
 bool BaseRelocRef::operator==(const BaseRelocRef &Other) const {
   return Header == Other.Header && Index == Other.Index;
 }
 
 void BaseRelocRef::moveNext() {
+  if (!Header || (End && Header >= End)) {
+    Header = End;
+    Index = 0;
+    return;
+  }
+
+  auto *Entry =
+      reinterpret_cast<const coff_base_reloc_block_entry *>(Header + 1);
+  uint32_t Advance =
+      Entry[Index].getType() == COFF::IMAGE_REL_BASED_HIGHADJ ? 2 : 1;
+
   // Header->BlockSize is the size of the current block, including the
   // size of the header itself.
-  uint32_t Size = sizeof(*Header) +
-      sizeof(coff_base_reloc_block_entry) * (Index + 1);
-  if (Size == Header->BlockSize) {
+  uint64_t Size = sizeof(*Header) +
+                  static_cast<uint64_t>(sizeof(coff_base_reloc_block_entry)) *
+                      (Index + Advance);
+  if (Size >= Header->BlockSize) {
     // .reloc contains a list of base relocation blocks. Each block
     // consists of the header followed by entries. The header contains
-    // how many entories will follow. When we reach the end of the
+    // how many entries will follow. When we reach the end of the
     // current block, proceed to the next block.
-    Header = reinterpret_cast<const coff_base_reloc_block_header *>(
-        reinterpret_cast<const uint8_t *>(Header) + Size);
+    const auto *Next = reinterpret_cast<const coff_base_reloc_block_header *>(
+        reinterpret_cast<const uint8_t *>(Header) + Header->BlockSize);
+    Header = End ? advanceToValidBaseRelocBlock(Next, End) : Next;
     Index = 0;
   } else {
-    ++Index;
+    Index += Advance;
   }
 }
 
