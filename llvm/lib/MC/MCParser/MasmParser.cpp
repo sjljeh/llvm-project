@@ -788,6 +788,10 @@ private:
   bool parseScalarInstList(
       unsigned Size, SmallVectorImpl<const MCExpr *> &Values,
       const AsmToken::TokenKind EndToken = AsmToken::EndOfStatement);
+  bool emitScalarInitializer(unsigned Size, unsigned &TotalCount);
+  bool emitScalarInstList(
+      unsigned Size, unsigned &TotalCount,
+      const AsmToken::TokenKind EndToken = AsmToken::EndOfStatement);
   bool emitIntegralValues(unsigned Size, unsigned *Count = nullptr);
   bool addIntegralField(StringRef Name, unsigned Size);
   bool parseDirectiveValue(StringRef IDVal, unsigned Size);
@@ -1396,22 +1400,8 @@ bool MasmParser::parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc,
   case AsmToken::At:
   case AsmToken::Identifier: {
     StringRef Identifier;
-    if (parseIdentifier(Identifier)) {
-      // We may have failed but $ may be a valid token.
-      if (getTok().is(AsmToken::Dollar)) {
-        if (Lexer.getMAI().getDollarIsPC()) {
-          Lex();
-          // This is a '$' reference, which references the current PC.  Emit a
-          // temporary label to the streamer and refer to it.
-          MCSymbol *Sym = Ctx.createTempSymbol();
-          Out.emitLabel(Sym);
-          Res = MCSymbolRefExpr::create(Sym, getContext());
-          EndLoc = FirstTokenLoc;
-          return false;
-        }
-        return Error(FirstTokenLoc, "invalid token in expression");
-      }
-    }
+    if (parseIdentifier(Identifier))
+      return Error(FirstTokenLoc, "invalid token in expression");
     // Parse named bitwise negation.
     if (Identifier.equals_insensitive("not")) {
       if (parsePrimaryExpr(Res, EndLoc, nullptr))
@@ -1429,6 +1419,15 @@ bool MasmParser::parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc,
         return false;
       }
       return Error(FirstTokenLoc, "cannot apply 'imagerel' to this expression");
+    }
+    if (Identifier == "$") {
+      if (checkForValidSection())
+        return true;
+      MCSymbol *Sym = getContext().createTempSymbol();
+      getStreamer().emitLabel(Sym);
+      Res = MCSymbolRefExpr::create(Sym, getContext(), FirstTokenLoc);
+      EndLoc = FirstTokenLoc;
+      return false;
     }
     // Parse directional local label references.
     if (Identifier.equals_insensitive("@b") ||
@@ -1555,6 +1554,8 @@ bool MasmParser::parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc,
     return false;
   }
   case AsmToken::Dot: {
+    if (checkForValidSection())
+      return true;
     // This is a '.' reference, which references the current PC.  Emit a
     // temporary label to the streamer and refer to it.
     MCSymbol *Sym = Ctx.createTempSymbol();
@@ -3276,16 +3277,148 @@ bool MasmParser::parseScalarInstList(unsigned Size,
   return false;
 }
 
+static bool dupBodyContainsDollar(StringRef Rest) {
+  unsigned Depth = 1;
+  bool InSingleQuote = false;
+  bool InDoubleQuote = false;
+  bool InComment = false;
+  for (char C : Rest) {
+    if (InComment) {
+      if (C == '\n' || C == '\r')
+        InComment = false;
+      continue;
+    }
+    if (InSingleQuote) {
+      if (C == '\'')
+        InSingleQuote = false;
+      continue;
+    }
+    if (InDoubleQuote) {
+      if (C == '"')
+        InDoubleQuote = false;
+      continue;
+    }
+    if (C == ';') {
+      InComment = true;
+    } else if (C == '\'') {
+      InSingleQuote = true;
+    } else if (C == '"') {
+      InDoubleQuote = true;
+    } else if (C == '(') {
+      ++Depth;
+    } else if (C == ')') {
+      if (--Depth == 0)
+        return false;
+    } else if (C == '$') {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool MasmParser::emitScalarInitializer(unsigned Size, unsigned &TotalCount) {
+  if (Size == 1 && getTok().is(AsmToken::String)) {
+    std::string Value;
+    if (parseEscapedString(Value))
+      return true;
+    for (const unsigned char CharVal : Value) {
+      if (emitIntValue(MCConstantExpr::create(CharVal, getContext()), Size))
+        return true;
+    }
+    TotalCount += Value.size();
+    return false;
+  }
+
+  const MCExpr *Value;
+  if (parseExpression(Value))
+    return true;
+  if (getTok().is(AsmToken::Identifier) &&
+      getTok().getString().equals_insensitive("dup")) {
+    Lex(); // Eat 'dup'.
+    const MCConstantExpr *MCE = dyn_cast<MCConstantExpr>(Value);
+    if (!MCE)
+      return Error(Value->getLoc(),
+                   "cannot repeat value a non-constant number of times");
+    const int64_t Repetitions = MCE->getValue();
+    if (Repetitions < 0)
+      return Error(Value->getLoc(),
+                   "cannot repeat value a negative number of times");
+
+    if (parseToken(AsmToken::LParen,
+                   "parentheses required for 'dup' contents"))
+      return true;
+
+    unsigned SavedBuf = CurBuffer;
+    SMLoc BodyStart = getTok().getLoc();
+    bool SavedEndAtEOF =
+        EndStatementAtEOFStack.empty() ? true : EndStatementAtEOFStack.back();
+    StringRef BufText = SrcMgr.getMemoryBuffer(SavedBuf)->getBuffer();
+    bool ReevalPerIter = false;
+    if (Repetitions > 0 && BodyStart.isValid() &&
+        BodyStart.getPointer() >= BufText.begin() &&
+        BodyStart.getPointer() <= BufText.end()) {
+      StringRef Rest(BodyStart.getPointer(),
+                     BufText.end() - BodyStart.getPointer());
+      ReevalPerIter = dupBodyContainsDollar(Rest);
+    }
+
+    if (ReevalPerIter) {
+      for (int64_t I = 0; I < Repetitions; ++I) {
+        if (I > 0) {
+          jumpToLoc(BodyStart, SavedBuf, SavedEndAtEOF);
+          Lexer.Lex();
+        }
+        if (emitScalarInstList(Size, TotalCount, AsmToken::RParen) ||
+            parseRParen())
+          return true;
+      }
+      return false;
+    }
+
+    SmallVector<const MCExpr *, 1> DuplicatedValues;
+    if (parseScalarInstList(Size, DuplicatedValues) || parseRParen())
+      return true;
+    for (int64_t I = 0; I < Repetitions; ++I) {
+      for (const auto *V : DuplicatedValues) {
+        if (emitIntValue(V, Size))
+          return true;
+      }
+      TotalCount += DuplicatedValues.size();
+    }
+    return false;
+  }
+
+  if (emitIntValue(Value, Size))
+    return true;
+  ++TotalCount;
+  return false;
+}
+
+bool MasmParser::emitScalarInstList(unsigned Size, unsigned &TotalCount,
+                                    const AsmToken::TokenKind EndToken) {
+  while (getTok().isNot(EndToken) &&
+         (EndToken != AsmToken::Greater ||
+          getTok().isNot(AsmToken::GreaterGreater))) {
+    if (emitScalarInitializer(Size, TotalCount))
+      return true;
+
+    // If we see a comma, continue, and allow line continuation.
+    if (!parseOptionalToken(AsmToken::Comma))
+      break;
+    parseOptionalToken(AsmToken::EndOfStatement);
+  }
+  return false;
+}
+
 bool MasmParser::emitIntegralValues(unsigned Size, unsigned *Count) {
-  SmallVector<const MCExpr *, 1> Values;
-  if (checkForValidSection() || parseScalarInstList(Size, Values))
+  if (checkForValidSection())
     return true;
 
-  for (const auto *Value : Values) {
-    emitIntValue(Value, Size);
-  }
+  unsigned TotalCount = 0;
+  if (emitScalarInstList(Size, TotalCount, AsmToken::EndOfStatement))
+    return true;
   if (Count)
-    *Count = Values.size();
+    *Count = TotalCount;
   return false;
 }
 
