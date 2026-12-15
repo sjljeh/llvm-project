@@ -251,7 +251,7 @@ int except_return(void) {
 // CHECK: br label %[[retbb:[^ ]*]]
 //
 // CHECK: [[end_cont]]:
-// CHECK: {{br label|i32 1, label}} %[[retbb]]
+// CHECK: br label %[[retbb]]
 //
 // CHECK: [[retbb]]:
 // CHECK: %[[r:[^ ]*]] = load i32, ptr %[[rv]]
