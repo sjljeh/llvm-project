@@ -453,11 +453,16 @@ static std::optional<uint16_t> FindInPool(ArrayRef<uint8_t> Haystack,
   return static_cast<uint16_t>(std::distance(Haystack.begin(), It));
 }
 
-/// Compare the relative IP offset arrays of two epilogs.
+/// Compare the relative IP offset arrays and IpOffsetOfLastInstruction of two
+/// epilogs.
 static bool EpilogIpOffsetsMatch(const WinEH::FrameInfo::Epilog &A,
                                  const WinEH::FrameInfo::Epilog &B,
                                  const MCAssembler &Asm) {
   if (A.Instructions.size() != B.Instructions.size())
+    return false;
+  auto LastA = GetOptionalAbsDifference(Asm, A.End, A.Start);
+  auto LastB = GetOptionalAbsDifference(Asm, B.End, B.Start);
+  if (!LastA || !LastB || *LastA != *LastB)
     return false;
   for (unsigned I = 0; I < A.Instructions.size(); ++I) {
     auto OffA = GetOptionalAbsDifference(Asm, A.Instructions[I].Label, A.Start);
