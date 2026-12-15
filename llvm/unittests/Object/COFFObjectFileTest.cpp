@@ -446,3 +446,22 @@ TEST(COFFImportFileTest, ApplyNameTypeUnderscoreOnlyOnX86) {
                            COFF::IMPORT_NAME_UNDECORATE, "_arm64func@8"),
             "_arm64func");
 }
+
+TEST(COFFImportFileTest, WriteStringTableEmptyAndNonEmpty) {
+  // An empty COFF string table must still reserve and write its 4-byte length
+  // prefix (value 4) without writing out of bounds.
+  std::vector<uint8_t> EmptyBuf = {0xAA, 0xBB};
+  writeCOFFStringTable(EmptyBuf, {});
+  ASSERT_EQ(EmptyBuf.size(), 6u);
+  EXPECT_EQ(EmptyBuf[0], 0xAA);
+  EXPECT_EQ(EmptyBuf[1], 0xBB);
+  EXPECT_EQ(support::endian::read32le(&EmptyBuf[2]), 4u);
+
+  // Non-empty string table writes 4 + sum(len + 1) as the little-endian length.
+  std::vector<uint8_t> Buf;
+  writeCOFFStringTable(Buf, {"foo", "barbaz"});
+  ASSERT_EQ(Buf.size(), 4u + 4u + 7u);
+  EXPECT_EQ(support::endian::read32le(&Buf[0]), 15u);
+  EXPECT_EQ(StringRef(reinterpret_cast<const char *>(&Buf[4]), 11),
+            StringRef("foo\0barbaz\0", 11));
+}
