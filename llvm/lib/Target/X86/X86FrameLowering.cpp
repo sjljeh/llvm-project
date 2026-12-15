@@ -19,6 +19,7 @@
 #include "X86Subtarget.h"
 #include "X86TargetMachine.h"
 #include "llvm/ADT/Statistic.h"
+#include "llvm/CodeGen/Analysis.h"
 #include "llvm/CodeGen/LivePhysRegs.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -4098,6 +4099,22 @@ MachineBasicBlock::iterator X86FrameLowering::eliminateCallFramePseudoInstr(
     MachineFunction &MF, MachineBasicBlock &MBB,
     MachineBasicBlock::iterator I) const {
   bool reserveCallFrame = hasReservedCallFrame(MF);
+  if (!reserveCallFrame && MF.usesWindowsUnwindInfo() && MF.hasEHFunclets()) {
+    // Win64 EH funclets never execute dynamic allocas and always pre-allocate
+    // MaxCallFrameSize in their prologue (via getWinEHFuncletFrameSize).
+    // Emitting post-prologue sub/add rsp inside a Win64 EH funclet violates
+    // the Win64 unwind ABI and corrupts EstablisherFrame recovery.
+    if (WinEHFuncInfo *EHInfo = MF.getWinEHFuncInfo()) {
+      auto &Scopes = EHInfo->EHScopeMembership;
+      if (Scopes.empty())
+        Scopes = getEHScopeMembership(MF);
+      auto It = Scopes.find(&MBB);
+      if (It != Scopes.end() && It->second != MF.front().getNumber())
+        reserveCallFrame = true;
+    } else if (MBB.isEHFuncletEntry()) {
+      reserveCallFrame = true;
+    }
+  }
   unsigned Opcode = I->getOpcode();
   bool isDestroy = Opcode == TII.getCallFrameDestroyOpcode();
   DebugLoc DL = I->getDebugLoc(); // copy DebugLoc as I will be erased.
