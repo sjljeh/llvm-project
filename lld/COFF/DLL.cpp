@@ -2724,6 +2724,13 @@ void DelayLoadContents::create() {
                                              UnloadDelayImportTable)),
                 (unloadTabs.size() - unloadBase) * sizeof(uint64_t));
           }
+          if (linkExe && !ctx.config.delayNoBind) {
+            ctx.dynamicRelocs->add(
+                IMAGE_DVRT_ARM64X_FIXUP_TYPE_DELTA, 0,
+                Arm64XRelocVal(dir, offsetof(delay_import_directory_table_entry,
+                                             BoundDelayImportTable)),
+                (addresses.size() - base) * sizeof(uint64_t));
+          }
         } else {
           base = addresses.size();
           unloadBase = unloadTabs.size();

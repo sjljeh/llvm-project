@@ -131,11 +131,9 @@ struct Configuration {
   bool is64() const { return llvm::COFF::is64Bit(machine); }
 
   // Whether to lay out delay-load tables as link.exe does. Unlike the rest of
-  // the link.exe layout this also applies to ARM64EC (but not ARM64X, where
-  // the delay-load tables are shared by the native and EC views).
+  // the link.exe layout this also applies to ARM64EC and ARM64X.
   bool linkExeDelayLoadLayout() const {
-    return linkExeLayout() ||
-           (!mingw && machine == llvm::COFF::IMAGE_FILE_MACHINE_ARM64EC);
+    return linkExeLayout() || (!mingw && llvm::COFF::isArm64EC(machine));
   }
 
   // Whether to lay out the image as current versions of link.exe do (section
