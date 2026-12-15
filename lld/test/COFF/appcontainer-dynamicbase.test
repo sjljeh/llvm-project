@@ -1,0 +1,30 @@
+# REQUIRES: x86, arm, aarch64
+# RUN: yaml2obj %p/Inputs/ret42.yaml -o %t.obj
+
+# /APPCONTAINER is incompatible with /DYNAMICBASE:NO and /FIXED.
+# RUN: not lld-link /entry:main /out:%t.exe /appcontainer /dynamicbase:no %t.obj 2>&1 | FileCheck --check-prefix=ERR %s
+# RUN: not lld-link /entry:main /out:%t.exe /appcontainer /fixed %t.obj 2>&1 | FileCheck --check-prefix=ERR %s
+# ERR: error: '/DYNAMICBASE:NO' not compatible with '/APPCONTAINER'
+
+# /APPCONTAINER defaults OS and subsystem version to 6.02.
+# RUN: lld-link /entry:main /out:%t1.exe /appcontainer %t.obj
+# RUN: llvm-readobj --file-headers %t1.exe | FileCheck --check-prefix=VER %s
+# RUN: lld-link /entry:main /out:%t2.exe /appcontainer:no /dynamicbase:no %t.obj
+
+# /APPCONTAINER clamps explicit subsystem versions below 6.02 with LNK4010.
+# RUN: lld-link /entry:main /subsystem:console,6.00 /out:%t3.exe /appcontainer %t.obj 2>&1 | FileCheck --check-prefix=WARN %s
+# RUN: llvm-readobj --file-headers %t3.exe | FileCheck --check-prefix=VER %s
+# WARN: LNK4010
+# VER: MajorOperatingSystemVersion: 6
+# VER: MinorOperatingSystemVersion: 2
+# VER: MajorSubsystemVersion: 6
+# VER: MinorSubsystemVersion: 2
+
+# ARM and ARM64 images default OS and subsystem version to 6.02.
+# RUN: llvm-mc -triple=thumbv7-windows-msvc -filetype=obj -o %t.arm.obj /dev/null
+# RUN: lld-link /dll /noentry /out:%t.arm.dll %t.arm.obj
+# RUN: llvm-readobj --file-headers %t.arm.dll | FileCheck --check-prefix=VER %s
+
+# RUN: llvm-mc -triple=aarch64-windows-msvc -filetype=obj -o %t.arm64.obj /dev/null
+# RUN: lld-link /dll /noentry /out:%t.arm64.dll %t.arm64.obj
+# RUN: llvm-readobj --file-headers %t.arm64.dll | FileCheck --check-prefix=VER %s
