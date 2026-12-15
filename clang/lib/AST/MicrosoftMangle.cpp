@@ -3752,7 +3752,8 @@ void MicrosoftCXXNameMangler::mangleType(const VectorType *T, Qualifiers Quals,
   // doesn't match the Intel types uses a custom mangling below.
   size_t OutSizeBefore = Out.tell();
   if (!isa<ExtVectorType>(T)) {
-    if (getASTContext().getTargetInfo().getTriple().isX86() && ET) {
+    const llvm::Triple &Triple = getASTContext().getTargetInfo().getTriple();
+    if (Triple.isX86() && ET) {
       if (Width == 64 && ET->getKind() == BuiltinType::LongLong) {
         mangleArtificialTagType(TagTypeKind::Union, "__m64");
       } else if (Width >= 128) {
@@ -3765,6 +3766,85 @@ void MicrosoftCXXNameMangler::mangleType(const VectorType *T, Qualifiers Quals,
         else if (ET->getKind() == BuiltinType::Double)
           mangleArtificialTagType(TagTypeKind::Struct,
                                   "__m" + llvm::utostr(Width) + 'd');
+      }
+    } else if (!getASTContext().getLangOpts().isCompatibleWith(
+                   LangOptions::ClangABI::Ver23) &&
+               (Triple.getArch() == llvm::Triple::aarch64 ||
+                Triple.getArch() == llvm::Triple::aarch64_32) &&
+               ET && (Width == 64 || Width == 128) &&
+               (T->getVectorKind() == VectorKind::Neon ||
+                T->getVectorKind() == VectorKind::NeonPoly)) {
+      StringRef EltName;
+      if (T->getVectorKind() == VectorKind::NeonPoly) {
+        switch (ET->getKind()) {
+        case BuiltinType::UChar:
+          EltName = "Poly8";
+          break;
+        case BuiltinType::UShort:
+          EltName = "Poly16";
+          break;
+        case BuiltinType::ULong:
+        case BuiltinType::ULongLong:
+          EltName = "Poly64";
+          break;
+        default:
+          break;
+        }
+      } else {
+        switch (ET->getKind()) {
+        case BuiltinType::SChar:
+          EltName = "Int8";
+          break;
+        case BuiltinType::Short:
+          EltName = "Int16";
+          break;
+        case BuiltinType::Int:
+        case BuiltinType::Long:
+          EltName = "Int32";
+          break;
+        case BuiltinType::LongLong:
+          EltName = "Int64";
+          break;
+        case BuiltinType::UChar:
+          EltName = "Uint8";
+          break;
+        case BuiltinType::UShort:
+          EltName = "Uint16";
+          break;
+        case BuiltinType::UInt:
+        case BuiltinType::ULong:
+          EltName = "Uint32";
+          break;
+        case BuiltinType::ULongLong:
+          EltName = "Uint64";
+          break;
+        case BuiltinType::Half:
+        case BuiltinType::Float16:
+          EltName = "Float16";
+          break;
+        case BuiltinType::BFloat16:
+          EltName = "Bfloat16";
+          break;
+        case BuiltinType::Float:
+          EltName = "Float32";
+          break;
+        case BuiltinType::Double:
+          EltName = "Float64";
+          break;
+        default:
+          break;
+        }
+      }
+      if (!EltName.empty()) {
+        if (getASTContext().getLangOpts().ARM64AliasedNeonTypes) {
+          mangleArtificialTagType(TagTypeKind::Union,
+                                  Width == 128 ? "__n128" : "__n64");
+        } else {
+          mangleArtificialTagType(
+              TagTypeKind::Union,
+              ("__" + EltName + "x" + llvm::Twine(T->getNumElements()) + "_t")
+                  .str());
+        }
       }
     }
   }

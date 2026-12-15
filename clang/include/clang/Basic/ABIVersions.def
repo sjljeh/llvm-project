@@ -180,6 +180,9 @@ ABI_VER_MAJOR(22)
 ///     fields to overlap same-type base subobjects.
 ///   - On 32-bit Windows ARM, use 8-byte alignment for multi-slot member
 ///     pointer types and parameters instead of 4-byte alignment.
+///   - On Windows ARM64, mangle NEON vector types using Clang's internal
+///     `__clang::__vector` representation instead of MSVC's `__n64`/`__n128`
+///     (or distinct `__*x*_t`) mangling.
 ABI_VER_MAJOR(23)
 
 /// Conform to the underlying platform's C and C++ ABIs as closely as we can.

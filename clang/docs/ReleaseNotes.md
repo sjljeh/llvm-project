@@ -272,6 +272,12 @@ features cannot lower the translation-unit ABI level;
   4-byte alignment while preserving 8-byte alignment for struct fields, matching
   MSVC. `-fclang-abi-compat=23` restores the previous 8-byte alignment.
 
+- On Windows ARM64, NEON vector types now mangle using MSVC's `__n64`/`__n128`
+  representation by default (or distinct `__Int8x8_t`, `__Float32x4_t`, etc.
+  under `/Zc:arm64-aliased-neon-types-` / `-fno-arm64-aliased-neon-types`).
+  `-fclang-abi-compat=23` restores Clang's previous `__clang::__vector`
+  mangling.
+
 ### AST Dumping Potentially Breaking Changes
 
 - The AST printer (`-ast-print`) now prints a floating-point literal as the
