@@ -553,7 +553,11 @@ static Value *EmitISOVolatileLoad(CodeGenFunction &CGF, const CallExpr *E) {
   llvm::Type *ITy =
       llvm::IntegerType::get(CGF.getLLVMContext(), LoadSize.getQuantity() * 8);
   llvm::LoadInst *Load = CGF.Builder.CreateAlignedLoad(ITy, Ptr, LoadSize);
-  Load->setAtomic(llvm::AtomicOrdering::Monotonic);
+  const llvm::Triple &TT = CGF.getTarget().getTriple();
+  // On 32-bit Windows ARM, MSVC lowers __iso_volatile_load64 to plain ldrd
+  // (safe for Device/MMIO memory) rather than an exclusive ldrexd loop.
+  if (!((TT.isARM() || TT.isThumb()) && LoadSize.getQuantity() == 8))
+    Load->setAtomic(llvm::AtomicOrdering::Monotonic);
   Load->setVolatile(true);
   return Load;
 }
@@ -566,7 +570,9 @@ static Value *EmitISOVolatileStore(CodeGenFunction &CGF, const CallExpr *E) {
   CharUnits StoreSize = CGF.getContext().getTypeSizeInChars(ElTy);
   llvm::StoreInst *Store =
       CGF.Builder.CreateAlignedStore(Value, Ptr, StoreSize);
-  Store->setAtomic(llvm::AtomicOrdering::Monotonic);
+  const llvm::Triple &TT = CGF.getTarget().getTriple();
+  if (!((TT.isARM() || TT.isThumb()) && StoreSize.getQuantity() == 8))
+    Store->setAtomic(llvm::AtomicOrdering::Monotonic);
   Store->setVolatile(true);
   return Store;
 }
