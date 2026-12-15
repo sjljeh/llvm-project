@@ -2393,6 +2393,78 @@ void MicrosoftCXXNameMangler::manglePointerCVQualifiers(Qualifiers Quals) {
   }
 }
 
+static QualType canonicalizeAliasedNeonBackRefType(ASTContext &Ctx,
+                                                   QualType T) {
+  const llvm::Triple &Triple = Ctx.getTargetInfo().getTriple();
+  bool AliasedNeon = Triple.isARM() || Triple.isThumb() ||
+                     ((Triple.getArch() == llvm::Triple::aarch64 ||
+                       Triple.getArch() == llvm::Triple::aarch64_32) &&
+                      Ctx.getLangOpts().ARM64AliasedNeonTypes);
+  if (!AliasedNeon)
+    return T.getCanonicalType();
+
+  QualType CanT = T.getCanonicalType();
+  Qualifiers Quals = CanT.getLocalQualifiers();
+  const Type *Ty = CanT.getTypePtr();
+  if (const auto *VT = dyn_cast<VectorType>(Ty)) {
+    if (VT->getVectorKind() == VectorKind::Neon ||
+        VT->getVectorKind() == VectorKind::NeonPoly) {
+      uint64_t Width = Ctx.getTypeSize(VT);
+      if ((Width == 64 || Width == 128) &&
+          isa<BuiltinType>(VT->getElementType().getTypePtr())) {
+        QualType Rep = Ctx.getVectorType(Ctx.UnsignedLongLongTy,
+                                         Width == 128 ? 2 : 1,
+                                         VectorKind::Neon);
+        return Ctx.getQualifiedType(Rep, Quals);
+      }
+    }
+    return CanT;
+  }
+  if (const auto *PT = dyn_cast<PointerType>(Ty)) {
+    QualType OrigP = PT->getPointeeType();
+    QualType NewP = canonicalizeAliasedNeonBackRefType(Ctx, OrigP);
+    if (NewP != OrigP)
+      return Ctx.getQualifiedType(Ctx.getPointerType(NewP), Quals);
+    return CanT;
+  }
+  if (const auto *LRT = dyn_cast<LValueReferenceType>(Ty)) {
+    QualType OrigP = LRT->getPointeeType();
+    QualType NewP = canonicalizeAliasedNeonBackRefType(Ctx, OrigP);
+    if (NewP != OrigP)
+      return Ctx.getLValueReferenceType(NewP);
+    return CanT;
+  }
+  if (const auto *RRT = dyn_cast<RValueReferenceType>(Ty)) {
+    QualType OrigP = RRT->getPointeeType();
+    QualType NewP = canonicalizeAliasedNeonBackRefType(Ctx, OrigP);
+    if (NewP != OrigP)
+      return Ctx.getRValueReferenceType(NewP);
+    return CanT;
+  }
+  if (const auto *IAT = dyn_cast<IncompleteArrayType>(Ty)) {
+    QualType OrigE = IAT->getElementType();
+    QualType NewE = canonicalizeAliasedNeonBackRefType(Ctx, OrigE);
+    if (NewE != OrigE)
+      return Ctx.getQualifiedType(
+          Ctx.getIncompleteArrayType(NewE, IAT->getSizeModifier(),
+                                     IAT->getIndexTypeCVRQualifiers()),
+          Quals);
+    return CanT;
+  }
+  if (const auto *CAT = dyn_cast<ConstantArrayType>(Ty)) {
+    QualType OrigE = CAT->getElementType();
+    QualType NewE = canonicalizeAliasedNeonBackRefType(Ctx, OrigE);
+    if (NewE != OrigE)
+      return Ctx.getQualifiedType(
+          Ctx.getConstantArrayType(NewE, CAT->getSize(), CAT->getSizeExpr(),
+                                   CAT->getSizeModifier(),
+                                   CAT->getIndexTypeCVRQualifiers()),
+          Quals);
+    return CanT;
+  }
+  return CanT;
+}
+
 void MicrosoftCXXNameMangler::mangleFunctionArgumentType(QualType T,
                                                          SourceRange Range) {
   // MSVC will backreference two canonically equivalent types that have slightly
@@ -2412,7 +2484,8 @@ void MicrosoftCXXNameMangler::mangleFunctionArgumentType(QualType T,
           AT->getElementType(), AT->getSizeModifier(),
           AT->getIndexTypeCVRQualifiers());
 
-    TypePtr = OriginalType.getCanonicalType().getAsOpaquePtr();
+    TypePtr = canonicalizeAliasedNeonBackRefType(getASTContext(), OriginalType)
+                  .getAsOpaquePtr();
     // If the original parameter was textually written as an array,
     // instead treat the decayed parameter like it's const.
     //
@@ -2421,7 +2494,8 @@ void MicrosoftCXXNameMangler::mangleFunctionArgumentType(QualType T,
     if (OriginalType->isArrayType())
       T = T.withConst();
   } else {
-    TypePtr = T.getCanonicalType().getAsOpaquePtr();
+    TypePtr = canonicalizeAliasedNeonBackRefType(getASTContext(), T)
+                  .getAsOpaquePtr();
   }
 
   ArgBackRefMap::iterator Found = FunArgBackReferences.find(TypePtr);
