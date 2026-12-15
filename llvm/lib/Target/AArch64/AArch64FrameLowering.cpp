@@ -2862,7 +2862,8 @@ void AArch64FrameLowering::determineCalleeSaves(MachineFunction &MF,
   // The frame record needs to be created by saving the appropriate registers
   uint64_t EstimatedStackSize = MFI.estimateStackSize(MF);
   if (hasFP(MF) ||
-      windowsRequiresStackProbe(MF, EstimatedStackSize + CSStackSize + 16)) {
+      (EstimatedStackSize + CSStackSize > 0 &&
+       windowsRequiresStackProbe(MF, EstimatedStackSize + CSStackSize + 16))) {
     SavedRegs.set(AArch64::FP);
     SavedRegs.set(AArch64::LR);
   }
