@@ -688,11 +688,14 @@ Symbol *SymbolTable::addUndefined(StringRef name, InputFile *f,
                                   bool overrideLazy) {
   auto [s, wasInserted] = insert(name, f);
   if (wasInserted || (s->isLazy() && overrideLazy)) {
+    ctx.hadUnresolvedSymbol = true;
     replaceSymbol<Undefined>(s, name);
     return s;
   }
-  if (s->isLazy())
+  if (s->isLazy()) {
+    ctx.hadUnresolvedSymbol = true;
     forceLazy(s);
+  }
   return s;
 }
 
