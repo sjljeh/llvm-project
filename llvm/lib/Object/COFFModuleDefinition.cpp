@@ -48,6 +48,7 @@ enum Kind {
   KwName,
   KwNoname,
   KwPrivate,
+  KwSections,
   KwStacksize,
   KwVersion,
 };
@@ -149,6 +150,8 @@ public:
                    .Case("NAME", KwName)
                    .Case("NONAME", KwNoname)
                    .Case("PRIVATE", KwPrivate)
+                   .Case("SECTIONS", KwSections)
+                   .Case("SEGMENTS", KwSections)
                    .Case("STACKSIZE", KwStacksize)
                    .Case("VERSION", KwVersion)
                    .Default(Identifier);
@@ -255,11 +258,76 @@ private:
           "ignored [LNK4017]");
       return Error::success();
     }
+    case KwSections:
+      for (;;) {
+        read();
+        if (Tok.K != Identifier) {
+          unget();
+          return Error::success();
+        }
+        if (Error Err = parseSection())
+          return Err;
+      }
     case KwVersion:
       return parseVersion(&Info.MajorImageVersion, &Info.MinorImageVersion);
     default:
       return createError("unknown directive: " + Tok.Value);
     }
+  }
+
+  Error parseSection() {
+    if (Tok.Value.empty())
+      return createError("empty section name");
+    COFFSectionAttribute Sec;
+    Sec.Name = std::string(Tok.Value);
+    const uint32_t RWX =
+        IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE | IMAGE_SCN_MEM_EXECUTE;
+    bool HasRWX = false;
+    for (;;) {
+      read();
+      if (Tok.K == Eof || Tok.NewlineBefore) {
+        unget();
+        break;
+      }
+      if (Tok.K != Identifier)
+        return createError("syntax error in SECTIONS statement: " + Tok.Value);
+      uint32_t SetMask = 0;
+      uint32_t ClearMask = 0;
+      if (Tok.Value.equals_insensitive("READ")) {
+        SetMask = IMAGE_SCN_MEM_READ;
+        HasRWX = true;
+      } else if (Tok.Value.equals_insensitive("WRITE")) {
+        SetMask = IMAGE_SCN_MEM_WRITE;
+        HasRWX = true;
+      } else if (Tok.Value.equals_insensitive("EXECUTE") ||
+                 Tok.Value.equals_insensitive("EXECUTEONLY")) {
+        SetMask = IMAGE_SCN_MEM_EXECUTE;
+        HasRWX = true;
+      } else if (Tok.Value.equals_insensitive("READWRITE")) {
+        SetMask = IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
+        HasRWX = true;
+      } else if (Tok.Value.equals_insensitive("SHARED")) {
+        SetMask = IMAGE_SCN_MEM_SHARED;
+      } else if (Tok.Value.equals_insensitive("NONSHARED")) {
+        ClearMask = IMAGE_SCN_MEM_SHARED;
+      } else if (Tok.Value.equals_insensitive("DISCARDABLE")) {
+        SetMask = IMAGE_SCN_MEM_DISCARDABLE;
+      } else {
+        return createError("unknown section attribute: " + Tok.Value);
+      }
+      if (SetMask) {
+        Sec.Set |= SetMask;
+        Sec.Clear &= ~SetMask;
+      }
+      if (ClearMask) {
+        Sec.Clear |= ClearMask;
+        Sec.Set &= ~ClearMask;
+      }
+    }
+    if (HasRWX)
+      Sec.Clear |= RWX & ~Sec.Set;
+    Info.Sections.push_back(std::move(Sec));
+    return Error::success();
   }
 
   Error parseExport() {
