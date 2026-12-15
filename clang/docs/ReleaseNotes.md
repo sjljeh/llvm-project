@@ -1809,6 +1809,9 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
   and silently ignored MSVC `#pragma check_stack` and `#pragma file_hash` under
   `-fms-extensions`.
 
+- Clang now warns and preserves the `#pragma alloc_text` section when a
+  function is subsequently defined under a conflicting `#pragma code_seg`.
+
 #### LoongArch Support
 
 - `loongarch32-*-none-elf` and `loongarch64-*-none-elf` targets now use the
