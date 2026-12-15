@@ -2540,8 +2540,9 @@ def TRAP : AXI<(outs), (ins), MiscFrm, NoItinerary,
   let Inst = 0xe7ffdefe;
 }
 
-def : Pat<(debugtrap), (BKPT 0)>, Requires<[IsARM, HasV5T]>;
-def : Pat<(debugtrap), (UDF 254)>, Requires<[IsARM, NoV5T]>;
+def : Pat<(debugtrap), (UDF 254)>, Requires<[IsARM, IsWindows]>;
+def : Pat<(debugtrap), (BKPT 0)>, Requires<[IsARM, HasV5T, IsNotWindows]>;
+def : Pat<(debugtrap), (UDF 254)>, Requires<[IsARM, NoV5T, IsNotWindows]>;
 
 // Address computation and loads and stores in PIC mode.
 let isNotDuplicable = 1 in {
