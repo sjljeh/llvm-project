@@ -257,6 +257,10 @@ public:
     e->ModuleHandle = moduleHandle->getRVA();
     e->DelayImportAddressTable = addressTab->getRVA();
     e->DelayImportNameTable = nameTab->getRVA();
+    if (boundTab)
+      e->BoundDelayImportTable = boundTab->getRVA();
+    if (unloadTab)
+      e->UnloadDelayImportTable = unloadTab->getRVA();
   }
 
   void getFixups(const COFFLinkerContext &ctx,
@@ -269,12 +273,20 @@ public:
                      addressTab->getRVA());
     addTableRVAFixup(ctx, out, rva + offsetof(Entry, DelayImportNameTable),
                      nameTab->getRVA());
+    if (boundTab)
+      addTableRVAFixup(ctx, out, rva + offsetof(Entry, BoundDelayImportTable),
+                       boundTab->getRVA());
+    if (unloadTab)
+      addTableRVAFixup(ctx, out, rva + offsetof(Entry, UnloadDelayImportTable),
+                       unloadTab->getRVA());
   }
 
   Chunk *dllName;
   Chunk *moduleHandle;
   Chunk *addressTab;
   Chunk *nameTab;
+  Chunk *boundTab = nullptr;
+  Chunk *unloadTab = nullptr;
 };
 
 // Initial contents for delay-loaded functions.
@@ -1101,6 +1113,8 @@ std::vector<Chunk *> DelayLoadContents::getChunks() {
   v.insert(v.end(), dirs.begin(), dirs.end());
   v.insert(v.end(), names.begin(), names.end());
   v.insert(v.end(), hintNames.begin(), hintNames.end());
+  v.insert(v.end(), boundTabs.begin(), boundTabs.end());
+  v.insert(v.end(), unloadTabs.begin(), unloadTabs.end());
   v.insert(v.end(), dllNames.begin(), dllNames.end());
   return v;
 }
@@ -1126,6 +1140,7 @@ void DelayLoadContents::create() {
     auto *dir = make<DelayDirectoryChunk>(dllNames.back());
 
     size_t base = addresses.size();
+    size_t unloadBase = unloadTabs.size();
     ctx.forEachSymtab([&](SymbolTable &symtab) {
       if (symtab.isEC()) {
         if (ctx.config.machine == ARM64X) {
@@ -1143,8 +1158,23 @@ void DelayLoadContents::create() {
               Arm64XRelocVal(dir, offsetof(delay_import_directory_table_entry,
                                            DelayImportNameTable)),
               (addresses.size() - base) * sizeof(uint64_t));
+          if (ctx.config.delayUnload) {
+            ctx.dynamicRelocs->add(
+                IMAGE_DVRT_ARM64X_FIXUP_TYPE_DELTA, 0,
+                Arm64XRelocVal(dir, offsetof(delay_import_directory_table_entry,
+                                             UnloadDelayImportTable)),
+                (unloadTabs.size() - unloadBase) * sizeof(uint64_t));
+          }
+          if (!ctx.config.mingw && !ctx.config.delayNoBind) {
+            ctx.dynamicRelocs->add(
+                IMAGE_DVRT_ARM64X_FIXUP_TYPE_DELTA, 0,
+                Arm64XRelocVal(dir, offsetof(delay_import_directory_table_entry,
+                                             BoundDelayImportTable)),
+                (addresses.size() - base) * sizeof(uint64_t));
+          }
         } else {
           base = addresses.size();
+          unloadBase = unloadTabs.size();
         }
       }
 
@@ -1165,6 +1195,8 @@ void DelayLoadContents::create() {
         Chunk *t = newThunkChunk(s, tm);
         auto *a = make<DelayAddressChunk>(ctx, t);
         addresses.push_back(a);
+        if (ctx.config.delayUnload)
+          unloadTabs.push_back(make<DelayAddressChunk>(ctx, t));
         s->setLocation(a);
         thunks.push_back(t);
         StringRef extName = s->getExternalName();
@@ -1217,6 +1249,8 @@ void DelayLoadContents::create() {
       // Terminate with null values.
       addresses.push_back(make<NullChunk>(ctx, 8));
       names.push_back(make<NullChunk>(ctx, 8));
+      if (ctx.config.delayUnload)
+        unloadTabs.push_back(make<NullChunk>(ctx, 8));
       if (ctx.symtab.isEC()) {
         auxIat.push_back(make<NullChunk>(ctx, 8));
         auxIatCopy.push_back(make<NullChunk>(ctx, 8));
@@ -1230,6 +1264,13 @@ void DelayLoadContents::create() {
     dir->moduleHandle = mh;
     dir->addressTab = addresses[base];
     dir->nameTab = names[base];
+    if (ctx.config.delayUnload)
+      dir->unloadTab = unloadTabs[unloadBase];
+    if (!ctx.config.mingw && !ctx.config.delayNoBind) {
+      dir->boundTab = make<NullChunk>(
+          (addresses.size() - base) * ctx.config.wordsize, ctx.config.wordsize);
+      boundTabs.push_back(dir->boundTab);
+    }
     dirs.push_back(dir);
   }
 

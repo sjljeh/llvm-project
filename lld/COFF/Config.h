@@ -183,6 +183,8 @@ struct Configuration {
   bool noimplib = false;
   llvm::StringSet<> delayLoads;
   std::vector<StringRef> delayLoadList;
+  bool delayUnload = false;
+  bool delayNoBind = false;
   std::map<std::string, int> dllOrder;
   Symbol *arm64ECIcallHelper = nullptr;
 
