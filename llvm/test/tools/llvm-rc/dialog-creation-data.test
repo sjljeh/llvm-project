@@ -1,0 +1,12 @@
+; Verify that control creation data blocks ({ ... }) are rejected on
+; non-extended DIALOG resources, matching rc.exe.
+
+; RUN: rm -rf %t && split-file %s %t
+; RUN: not llvm-rc -no-preprocess /FO %t/out.res -- %t/dialog.rc 2>&1 | FileCheck %s
+
+; CHECK: Error parsing file: expected control type, END or '}', got {
+
+;--- dialog.rc
+1 DIALOG 0, 0, 100, 100 {
+  CONTROL "A", 1, "Class", 0, 1, 2, 3, 4 { 0x1234 }
+}
