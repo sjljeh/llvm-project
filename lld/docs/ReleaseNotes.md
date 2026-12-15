@@ -54,6 +54,9 @@ from the [LLVM releases web site](https://llvm.org/releases/).
   The stream includes linker-generated import, delay-import, and export
   tables on both 32-bit and 64-bit targets, 64-bit delay-load thunks and
   dispatchers, and x64 delay-dispatcher unwind table references.
+* `lld-link` now discards replaced `IMAGE_COMDAT_SELECT_LARGEST` sections and
+  matches `link.exe` COMDAT duplicate/selection diagnostics (including
+  `LNK1179` for duplicate COMDATs within the same object file).
 
 ### MinGW Improvements
 
