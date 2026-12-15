@@ -57,6 +57,8 @@ from the [LLVM releases web site](https://llvm.org/releases/).
 * `lld-link` now discards replaced `IMAGE_COMDAT_SELECT_LARGEST` sections and
   matches `link.exe` COMDAT duplicate/selection diagnostics (including
   `LNK1179` for duplicate COMDATs within the same object file).
+* `lld-link` now rejects leaderless COMDAT sections with an error matching
+  `link.exe` `LNK1143`.
 
 ### MinGW Improvements
 
