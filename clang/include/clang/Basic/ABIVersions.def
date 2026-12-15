@@ -178,6 +178,8 @@ ABI_VER_MAJOR(22)
 ///     jumping to `DataSize` on consecutive empty-field collisions.
 ///   - Under the Microsoft C++ ABI, allow `[[msvc::no_unique_address]]` empty
 ///     fields to overlap same-type base subobjects.
+///   - On 32-bit Windows ARM, use 8-byte alignment for multi-slot member
+///     pointer types and parameters instead of 4-byte alignment.
 ABI_VER_MAJOR(23)
 
 /// Conform to the underlying platform's C and C++ ABIs as closely as we can.

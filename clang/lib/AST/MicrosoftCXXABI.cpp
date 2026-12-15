@@ -310,9 +310,13 @@ CXXABI::MemberPointerInfo MicrosoftCXXABI::getMemberPointerInfo(
   MPI.Width = Ptrs * PtrSize + Ints * IntSize;
 
   // When MSVC does x86_32 record layout, it aligns aggregate member pointers to
-  // 8 bytes.  However, __alignof usually returns 4 for data memptrs and 8 for
-  // function memptrs.
-  if (Ptrs + Ints > 1 && Target.getTriple().isArch32Bit())
+  // 8 bytes. On 32-bit Windows ARM, multi-slot member pointers have 4-byte
+  // type/parameter alignment (and only align to 8 bytes inside struct fields,
+  // handled by MicrosoftRecordLayoutBuilder).
+  if (Ptrs + Ints > 1 &&
+      (Target.getTriple().getArch() == llvm::Triple::x86 ||
+       (Target.getTriple().isArch32Bit() &&
+        Context.getLangOpts().isCompatibleWith(LangOptions::ClangABI::Ver23))))
     MPI.Align = 64;
   else if (Ptrs)
     MPI.Align = Target.getPointerAlign(LangAS::Default);

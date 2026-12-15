@@ -268,6 +268,10 @@ features cannot lower the translation-unit ABI level;
   longer overlap same-type base subobjects, matching MSVC.
   `-fclang-abi-compat=23` restores the previous behavior.
 
+- On 32-bit Windows ARM, multi-slot member pointer types and parameters now use
+  4-byte alignment while preserving 8-byte alignment for struct fields, matching
+  MSVC. `-fclang-abi-compat=23` restores the previous 8-byte alignment.
+
 ### AST Dumping Potentially Breaking Changes
 
 - The AST printer (`-ast-print`) now prints a floating-point literal as the
