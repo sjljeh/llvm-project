@@ -1828,6 +1828,11 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
 - Clang now predefines `_CONTROL_FLOW_GUARD=1` when Control Flow Guard
   (`/guard:cf` / `-cfguard`) is enabled.
 
+- `clang-cl` now supports `/Zc:preprocessor[-]` (and
+  `-f[no-]ms-conforming-preprocessor`) to control `_MSVC_TRADITIONAL`, and
+  defaults to `_MSVC_TRADITIONAL=0` under `/std:c11`, `/std:c17`, and
+  `/std:clatest`.
+
 #### LoongArch Support
 
 - `loongarch32-*-none-elf` and `loongarch64-*-none-elf` targets now use the

@@ -3716,6 +3716,12 @@ defm ms_volatile : BoolFOption<"ms-volatile",
   PosFlag<SetTrue, [], [ClangOption, CC1Option],
           "Volatile loads and stores have acquire and release semantics">,
   NegFlag<SetFalse>>;
+defm ms_conforming_preprocessor : BoolFOption<"ms-conforming-preprocessor",
+  LangOpts<"MSVCConformingPreprocessor">, DefaultFalse,
+  PosFlag<SetTrue, [], [ClangOption, CC1Option],
+          "Define _MSVC_TRADITIONAL=0 in MSVC compatibility mode">,
+  NegFlag<SetFalse, [], [ClangOption, CC1Option],
+          "Define _MSVC_TRADITIONAL=1 in MSVC compatibility mode">>;
 def fmsc_version : Joined<["-"], "fmsc-version=">, Group<f_Group>,
   Visibility<[ClangOption, CLOption]>,
   HelpText<"Microsoft compiler version number to report in _MSC_VER (0 = don't define it (default))">;
@@ -9838,6 +9844,12 @@ def _SLASH_Zc_wchar_t : CLFlag<"Zc:wchar_t">,
   HelpText<"Enable C++ builtin type wchar_t (default)">;
 def _SLASH_Zc_wchar_t_ : CLFlag<"Zc:wchar_t-">,
   HelpText<"Disable C++ builtin type wchar_t">;
+def _SLASH_Zc_preprocessor : CLFlag<"Zc:preprocessor">,
+  HelpText<"Enable standards-conforming preprocessor (_MSVC_TRADITIONAL=0)">,
+  Alias<fms_conforming_preprocessor>;
+def _SLASH_Zc_preprocessor_ : CLFlag<"Zc:preprocessor-">,
+  HelpText<"Use traditional MSVC preprocessor macro value (_MSVC_TRADITIONAL=1)">,
+  Alias<fno_ms_conforming_preprocessor>;
 def _SLASH_Z7 : CLFlag<"Z7">, Alias<g_Flag>,
   HelpText<"Enable CodeView debug information in object files">;
 def _SLASH_ZH_MD5 : CLFlag<"ZH:MD5">,
