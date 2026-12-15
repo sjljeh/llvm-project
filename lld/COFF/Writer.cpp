@@ -1661,8 +1661,26 @@ void Writer::appendImportThunks() {
       pdataSec->addChunk(c);
     for (Chunk *c : delayIdata.getAuxIatCopy())
       rdataSec->addChunk(c);
-    for (Chunk *c : delayIdata.getCodeUnwindInfo())
-      rdataSec->addChunk(c);
+    if (!delayIdata.getCodeUnwindInfo().empty()) {
+      OutputSection *unwindSec = rdataSec;
+      if (getMergeDestination(".xdata", ".xdata") !=
+          getMergeDestination(".rdata", ".rdata")) {
+        uint32_t chars = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+        unwindSec = nullptr;
+        for (OutputSection *sec : ctx.outputSections) {
+          if (sec->name == ".xdata" && sec->header.Characteristics == chars) {
+            unwindSec = sec;
+            break;
+          }
+        }
+        if (!unwindSec) {
+          unwindSec = make<OutputSection>(".xdata", chars);
+          ctx.outputSections.push_back(unwindSec);
+        }
+      }
+      for (Chunk *c : delayIdata.getCodeUnwindInfo())
+        unwindSec->addChunk(c);
+    }
   }
 }
 

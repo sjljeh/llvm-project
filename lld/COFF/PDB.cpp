@@ -2029,24 +2029,33 @@ void PDBLinker::addPdataXdataSubstreams(ArrayRef<uint8_t> imageBuf) {
     }
   }
 
+  Chunk *tmUnwind1 = ctx.symtab.tailMergeUnwindInfoChunk;
+  Chunk *tmUnwind2 =
+      ctx.hybridSymtab ? ctx.hybridSymtab->tailMergeUnwindInfoChunk : nullptr;
   OutputSection *xdataHost = nullptr;
   uint32_t xdataMinRVA = UINT32_MAX;
   uint32_t xdataMaxEndRVA = 0;
   for (OutputSection *os : ctx.outputSections) {
     for (Chunk *c : os->chunks) {
-      auto *sc = dyn_cast<SectionChunk>(c);
-      if (!sc || !sc->hasData || sc->getSize() == 0)
+      if (c->getSize() == 0)
         continue;
-      StringRef name = sc->getSectionName();
-      if (name != ".xdata" && !name.starts_with(".xdata$"))
+      bool isXdata = (c == tmUnwind1 || c == tmUnwind2);
+      if (!isXdata) {
+        auto *sc = dyn_cast<SectionChunk>(c);
+        if (!sc || !sc->hasData)
+          continue;
+        StringRef name = sc->getSectionName();
+        isXdata = (name == ".xdata" || name.starts_with(".xdata$"));
+      }
+      if (!isXdata)
         continue;
       if (!xdataHost)
         xdataHost = os;
       if (os != xdataHost)
         continue;
-      xdataMinRVA = std::min<uint32_t>(xdataMinRVA, sc->getRVA());
+      xdataMinRVA = std::min<uint32_t>(xdataMinRVA, c->getRVA());
       xdataMaxEndRVA =
-          std::max<uint32_t>(xdataMaxEndRVA, sc->getRVA() + sc->getSize());
+          std::max<uint32_t>(xdataMaxEndRVA, c->getRVA() + c->getSize());
     }
   }
   if (xdataHost && xdataMaxEndRVA > xdataMinRVA) {
