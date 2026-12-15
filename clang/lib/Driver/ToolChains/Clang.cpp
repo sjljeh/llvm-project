@@ -7990,6 +7990,18 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
                         (!IsWindowsMSVC || IsMSVC2015Compatible)))
     CmdArgs.push_back("-fno-threadsafe-statics");
 
+  bool DefaultConformingPP = false;
+  if (ImplyVCPPCVer) {
+    if (const Arg *StdArg = Args.getLastArg(options::OPT__SLASH_std)) {
+      StringRef StdVal = StdArg->getValue();
+      if (StdVal == "c11" || StdVal == "c17" || StdVal == "clatest")
+        DefaultConformingPP = true;
+    }
+  }
+  if (Args.hasFlag(options::OPT_fms_conforming_preprocessor,
+                   options::OPT_fno_ms_conforming_preprocessor,
+                   DefaultConformingPP))
+    CmdArgs.push_back("-fms-conforming-preprocessor");
   if (!Args.hasFlag(options::OPT_fms_tls_guards, options::OPT_fno_ms_tls_guards,
                     true))
     CmdArgs.push_back("-fno-ms-tls-guards");
