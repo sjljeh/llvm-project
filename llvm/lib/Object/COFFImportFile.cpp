@@ -12,6 +12,7 @@
 
 #include "llvm/Object/COFFImportFile.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/Twine.h"
@@ -663,6 +664,32 @@ NewArchiveMember ObjectFactory::createWeakExternal(StringRef Sym,
   return {MemoryBufferRef(StringRef(Buf, Buffer.size()), ImportName)};
 }
 
+static std::string getExportedDllName(const COFFShortExport &E,
+                                      MachineTypes Machine, bool MinGW) {
+  if (!E.ExportAs.empty())
+    return E.ExportAs;
+
+  StringRef Ext = E.ExtName.empty() ? StringRef(E.Name) : StringRef(E.ExtName);
+  // On x86, COFFModuleDefinition adds a leading '_' to undecorated names.
+  // Strip it for the exported DLL name unless it is an MSVC-decorated stdcall
+  // export (e.g. "_Func@4").
+  if (Machine == IMAGE_FILE_MACHINE_I386 && Ext.starts_with("_")) {
+    if (MinGW || !Ext.contains('@'))
+      return std::string(Ext.drop_front());
+  }
+
+  // On ARM64EC, code exports with mangled EC names (e.g. "#func" or
+  // "?foo@@$$h...") are exported under their demangled name unless EXPORTAS
+  // overrides it.
+  if (!E.Data && isArm64EC(Machine)) {
+    if (std::optional<std::string> Demangled =
+            getArm64ECDemangledFunctionName(Ext))
+      return *Demangled;
+  }
+
+  return std::string(Ext);
+}
+
 Error writeImportLibrary(StringRef ImportName, StringRef Path,
                          ArrayRef<COFFShortExport> Exports,
                          MachineTypes Machine, bool MinGW,
@@ -688,6 +715,27 @@ Error writeImportLibrary(StringRef ImportName, StringRef Path,
 
   auto addExports = [&](ArrayRef<COFFShortExport> Exp,
                         MachineTypes M) -> Error {
+    // Build sorted list of named exports matching lib.exe hints (includes
+    // PRIVATE and named @ordinal exports, excludes NONAME).
+    std::vector<std::string> SortedExportNames;
+    if (!MinGW) {
+      SortedExportNames.reserve(Exp.size());
+      for (const COFFShortExport &E : Exp) {
+        if (!E.Noname)
+          SortedExportNames.push_back(getExportedDllName(E, M, MinGW));
+      }
+      llvm::sort(SortedExportNames);
+    }
+
+    auto lookupHint = [&](StringRef ExportName) -> uint16_t {
+      if (SortedExportNames.empty())
+        return 0;
+      auto It = llvm::lower_bound(SortedExportNames, ExportName);
+      if (It != SortedExportNames.end() && *It == ExportName)
+        return static_cast<uint16_t>(It - SortedExportNames.begin());
+      return 0;
+    };
+
     StringMap<std::string> RegularImports;
     struct Deferred {
       std::string Name;
@@ -725,6 +773,8 @@ Error writeImportLibrary(StringRef ImportName, StringRef Path,
       } else if (!E.ExportAs.empty()) {
         NameType = IMPORT_NAME_EXPORTAS;
         ExportName = E.ExportAs;
+      } else if (!MinGW && E.Ordinal > 0) {
+        NameType = IMPORT_ORDINAL;
       } else if (!E.ImportName.empty()) {
         // If we need to import from a specific ImportName, we may need to use
         // a weak alias (which needs another import to point at). But if we can
@@ -759,12 +809,12 @@ Error writeImportLibrary(StringRef ImportName, StringRef Path,
       if (ImportType == IMPORT_CODE && isArm64EC(M)) {
         if (std::optional<std::string> MangledName =
                 getArm64ECMangledFunctionName(Name)) {
-          if (!E.Noname && ExportName.empty()) {
+          if (NameType != IMPORT_ORDINAL && ExportName.empty()) {
             NameType = IMPORT_NAME_EXPORTAS;
             ExportName.swap(Name);
           }
           Name = std::move(*MangledName);
-        } else if (!E.Noname && ExportName.empty()) {
+        } else if (NameType != IMPORT_ORDINAL && ExportName.empty()) {
           std::optional<std::string> DemangledName =
               getArm64ECDemangledFunctionName(Name);
           if (!DemangledName)
@@ -777,9 +827,19 @@ Error writeImportLibrary(StringRef ImportName, StringRef Path,
         }
       }
 
+      uint16_t OrdinalHint = 0;
+      if (NameType == IMPORT_ORDINAL) {
+        OrdinalHint = E.Ordinal;
+      } else if (!MinGW) {
+        if (E.ImportName.empty())
+          OrdinalHint = lookupHint(getExportedDllName(E, M, MinGW));
+        else
+          OrdinalHint = lookupHint(E.ImportName);
+      }
+
       RegularImports[applyNameType(NameType, Name,
                                    M == IMAGE_FILE_MACHINE_I386)] = Name;
-      Members.push_back(OF.createShortImport(Name, E.Ordinal, ImportType,
+      Members.push_back(OF.createShortImport(Name, OrdinalHint, ImportType,
                                              NameType, ExportName, M));
     }
     for (const auto &D : Renames) {
@@ -792,7 +852,10 @@ Error writeImportLibrary(StringRef ImportName, StringRef Path,
           Members.push_back(OF.createWeakExternal(Symbol, D.Name, false, M));
         Members.push_back(OF.createWeakExternal(Symbol, D.Name, true, M));
       } else {
-        Members.push_back(OF.createShortImport(D.Name, D.Export->Ordinal,
+        uint16_t OrdinalHint = D.Export->Ordinal;
+        if (OrdinalHint == 0 && !MinGW)
+          OrdinalHint = lookupHint(D.Export->ImportName);
+        Members.push_back(OF.createShortImport(D.Name, OrdinalHint,
                                                D.ImpType, IMPORT_NAME_EXPORTAS,
                                                D.Export->ImportName, M));
       }

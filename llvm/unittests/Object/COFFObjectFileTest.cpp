@@ -6,9 +6,13 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringMap.h"
+#include "llvm/Object/Archive.h"
 #include "llvm/Object/COFF.h"
 #include "llvm/Object/COFFImportFile.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Testing/Support/Error.h"
@@ -464,4 +468,78 @@ TEST(COFFImportFileTest, WriteStringTableEmptyAndNonEmpty) {
   EXPECT_EQ(support::endian::read32le(&Buf[0]), 15u);
   EXPECT_EQ(StringRef(reinterpret_cast<const char *>(&Buf[4]), 11),
             StringRef("foo\0barbaz\0", 11));
+}
+
+TEST(COFFImportFileTest, SequentialHintsAndOrdinalExports) {
+  SmallString<128> TempPath;
+  ASSERT_FALSE(sys::fs::createTemporaryFile("import-hints", "lib", TempPath));
+  struct TempFileGuard {
+    StringRef Path;
+    ~TempFileGuard() { sys::fs::remove(Path); }
+  } Guard{TempPath};
+
+  // Sorted named exports (including PRIVATE and named @ordinal, excluding
+  // NONAME):
+  //   0: alpha
+  //   1: middle (@10, named, exported as IMPORT_ORDINAL with ordinal 10)
+  //   2: priv   (PRIVATE, omitted from import library but reserves hint slot)
+  //   3: zeta
+  COFFShortExport Zeta;
+  Zeta.Name = "zeta";
+  COFFShortExport Middle;
+  Middle.Name = "middle";
+  Middle.Ordinal = 10;
+  COFFShortExport Priv;
+  Priv.Name = "priv";
+  Priv.Private = true;
+  COFFShortExport Alpha;
+  Alpha.Name = "alpha";
+  COFFShortExport Hidden;
+  Hidden.Name = "hidden";
+  Hidden.Ordinal = 11;
+  Hidden.Noname = true;
+
+  ASSERT_THAT_ERROR(writeImportLibrary("test.dll", TempPath,
+                                       {Zeta, Middle, Priv, Alpha, Hidden},
+                                       COFF::IMAGE_FILE_MACHINE_AMD64,
+                                       /*MinGW=*/false),
+                    Succeeded());
+
+  ErrorOr<std::unique_ptr<MemoryBuffer>> BufOrErr =
+      MemoryBuffer::getFile(TempPath);
+  ASSERT_TRUE(static_cast<bool>(BufOrErr));
+  Expected<std::unique_ptr<Archive>> ArchOrErr =
+      Archive::create((*BufOrErr)->getMemBufferRef());
+  ASSERT_THAT_EXPECTED(ArchOrErr, Succeeded());
+
+  struct ObservedImport {
+    COFF::ImportNameType NameType;
+    uint16_t OrdinalHint;
+  };
+  StringMap<ObservedImport> Imports;
+
+  Error Err = Error::success();
+  for (const Archive::Child &C : (*ArchOrErr)->children(Err)) {
+    Expected<std::unique_ptr<Binary>> BinOrErr = C.getAsBinary();
+    ASSERT_THAT_EXPECTED(BinOrErr, Succeeded());
+    auto *Imp = dyn_cast<COFFImportFile>(BinOrErr->get());
+    if (!Imp)
+      continue;
+    const coff_import_header *H = Imp->getCOFFImportHeader();
+    const char *SymName = reinterpret_cast<const char *>(H + 1);
+    Imports[SymName] = ObservedImport{
+        static_cast<COFF::ImportNameType>(H->getNameType()),
+        static_cast<uint16_t>(H->OrdinalHint)};
+  }
+  ASSERT_THAT_ERROR(std::move(Err), Succeeded());
+
+  ASSERT_EQ(Imports.size(), 4u);
+  EXPECT_EQ(Imports["alpha"].NameType, COFF::IMPORT_NAME);
+  EXPECT_EQ(Imports["alpha"].OrdinalHint, 0u);
+  EXPECT_EQ(Imports["middle"].NameType, COFF::IMPORT_ORDINAL);
+  EXPECT_EQ(Imports["middle"].OrdinalHint, 10u);
+  EXPECT_EQ(Imports["zeta"].NameType, COFF::IMPORT_NAME);
+  EXPECT_EQ(Imports["zeta"].OrdinalHint, 3u);
+  EXPECT_EQ(Imports["hidden"].NameType, COFF::IMPORT_ORDINAL);
+  EXPECT_EQ(Imports["hidden"].OrdinalHint, 11u);
 }
