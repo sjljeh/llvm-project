@@ -77,6 +77,7 @@ from the [LLVM releases web site](https://llvm.org/releases/).
   and suppression behavior for numbered `LNK` warnings.
 * Added support for `/warnunusedlibs` (`LNK4324`) and `/verbose:unusedlibs`.
 * Added support for `/verbose:icf` and `/verbose:ref`.
+* Accepted additional MSVC `link.exe` compatibility flags as no-ops.
 
 ### MinGW Improvements
 
