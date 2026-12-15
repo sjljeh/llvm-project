@@ -8,9 +8,8 @@
 ; CHECK:      LocalSym {
 ; CHECK:        VarName: local_var
 ; CHECK-NEXT: }
-; CHECK-NEXT: DefRangeRegisterRelSym {
-; CHECK-NEXT:   Kind: S_DEFRANGE_REGISTER_REL (0x1145)
-; CHECK-NEXT:   BaseRegister: ARM_R11 (0x15)
+; CHECK-NEXT: DefRangeFramePointerRelSym {
+; CHECK-NEXT:   Kind: S_DEFRANGE_FRAMEPOINTER_REL (0x1142)
 ; CHECK-NOT:    VFRAME
 
 declare void @use(ptr)

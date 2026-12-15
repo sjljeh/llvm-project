@@ -1750,15 +1750,23 @@ void CodeViewDebug::beginFunctionImpl(const MachineFunction *MF) {
       CurFn->EncodedParamFramePtrReg = EncodedFramePtrReg::StackPtr;
     } else {
       CurFn->HasFramePointer = true;
+      EncodedFramePtrReg EncFP = EncodedFramePtrReg::FramePtr;
+      if (TheCPU == CPUType::ARMNT) {
+        EncodedFramePtrReg TargetFP = encodeFramePtrReg(
+            RegisterId(TRI->getCodeViewRegNum(TRI->getFrameRegister(*MF))),
+            TheCPU);
+        if (TargetFP != EncodedFramePtrReg::None)
+          EncFP = TargetFP;
+      }
       // If there is an FP, parameters are always relative to it.
-      CurFn->EncodedParamFramePtrReg = EncodedFramePtrReg::FramePtr;
+      CurFn->EncodedParamFramePtrReg = EncFP;
       if (CurFn->HasStackRealignment) {
         // If the stack needs realignment, locals are relative to SP or VFRAME.
         CurFn->EncodedLocalFramePtrReg = EncodedFramePtrReg::StackPtr;
       } else {
-        // Otherwise, locals are relative to EBP, and we probably have VLAs or
-        // other stack adjustments.
-        CurFn->EncodedLocalFramePtrReg = EncodedFramePtrReg::FramePtr;
+        // Otherwise, locals are relative to the frame pointer, and we probably
+        // have VLAs or other stack adjustments.
+        CurFn->EncodedLocalFramePtrReg = EncFP;
       }
     }
   }
