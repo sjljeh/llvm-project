@@ -254,6 +254,11 @@ features cannot lower the translation-unit ABI level;
   (minimum 1 byte), matching MSVC, while preserving the 4-byte minimum for
   earlier MSVC compatibility versions.
 
+- Under the Microsoft C++ ABI, empty wrapper structs whose fields are all
+  `[[msvc::no_unique_address]]` overlapping empty records at offset 0 are now
+  themselves treated as overlapping empty fields, matching MSVC.
+  `-fclang-abi-compat=23` restores the previous behavior.
+
 ### AST Dumping Potentially Breaking Changes
 
 - The AST printer (`-ast-print`) now prints a floating-point literal as the

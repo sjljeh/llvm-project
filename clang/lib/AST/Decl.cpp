@@ -4928,10 +4928,16 @@ bool FieldDecl::isZeroSize(const ASTContext &Ctx) const {
   if (!Ctx.getTargetInfo().getCXXABI().isMicrosoft())
     return true;
 
-  // MS ABI: has nonzero size if it is a class type with class type fields,
-  // whether or not they have nonzero size
-  return !llvm::any_of(CXXRD->fields(), [](const FieldDecl *Field) {
-    return Field->getType()->isRecordType();
+  // MS ABI: prior to ABI compat v24, treated any class type with record fields
+  // as non-zero-size (matching VS 2019). Modern MSVC (VS 2022+) treats a
+  // potentially-overlapping empty record whose record fields are themselves
+  // zero-size as zero-size.
+  if (Ctx.getLangOpts().isCompatibleWith(LangOptions::ClangABI::Ver23))
+    return !llvm::any_of(CXXRD->fields(), [](const FieldDecl *Field) {
+      return Field->getType()->isRecordType();
+    });
+  return !llvm::any_of(CXXRD->fields(), [&](const FieldDecl *Field) {
+    return Field->getType()->isRecordType() && !Field->isZeroSize(Ctx);
   });
 }
 
