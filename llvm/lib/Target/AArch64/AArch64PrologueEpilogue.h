@@ -141,7 +141,8 @@ private:
 
   void emitWindowsStackProbe(MachineBasicBlock::iterator MBBI,
                              const DebugLoc &DL, int64_t &NumBytes,
-                             int64_t RealignmentPadding) const;
+                             int64_t RealignmentPadding,
+                             bool PreserveLR = false) const;
 
   void emitCalleeSavedGPRLocations(MachineBasicBlock::iterator MBBI) const;
   void emitCalleeSavedSVELocations(MachineBasicBlock::iterator MBBI) const;

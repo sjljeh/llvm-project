@@ -766,8 +766,17 @@ void AArch64PrologueEmitter::emitPrologue() {
     // Stack has been already adjusted.
     NumBytes -= PrologueSaveSize;
   } else if (PrologueSaveSize != 0) {
-    FirstGPRSaveI = convertCalleeSaveRestoreToSPPrePostIncDec(
-        PrologueBeginI, DL, -PrologueSaveSize, EmitAsyncCFI);
+    int64_t RemainingLocals = NumBytes - PrologueSaveSize;
+    if (AFL.windowsRequiresStackProbe(MF, PrologueSaveSize) &&
+        (PrologueSaveSize >= 4096 || RemainingLocals == 0 ||
+         !AFL.windowsRequiresStackProbe(MF, RemainingLocals))) {
+      int64_t SaveBytes = PrologueSaveSize;
+      emitWindowsStackProbe(PrologueBeginI, DL, SaveBytes,
+                            /*RealignmentPadding=*/0, /*PreserveLR=*/true);
+    } else {
+      FirstGPRSaveI = convertCalleeSaveRestoreToSPPrePostIncDec(
+          PrologueBeginI, DL, -PrologueSaveSize, EmitAsyncCFI);
+    }
     NumBytes -= PrologueSaveSize;
   }
   assert(NumBytes >= 0 && "Negative stack allocation size!?");
@@ -1120,7 +1129,7 @@ void AArch64PrologueEmitter::emitDefineCFAWithFP(
 
 void AArch64PrologueEmitter::emitWindowsStackProbe(
     MachineBasicBlock::iterator MBBI, const DebugLoc &DL, int64_t &NumBytes,
-    int64_t RealignmentPadding) const {
+    int64_t RealignmentPadding, bool PreserveLR) const {
   if (AFI->getSVECalleeSavedStackSize())
     report_fatal_error("SVE callee saves not yet supported with stack probing");
 
@@ -1147,6 +1156,28 @@ void AArch64PrologueEmitter::emitWindowsStackProbe(
     if (NeedsWinCFI)
       BuildMI(MBB, MBBI, DL, TII->get(AArch64::SEH_Nop))
           .setMIFlag(MachineInstr::FrameSetup);
+  }
+
+  // If probing before callee-saved registers (including LR) have been spilled,
+  // preserve incoming LR in a scratch register across BL __chkstk.
+  Register LRScratch;
+  if (PreserveLR) {
+    LRScratch = (X15Scratch == AArch64::X9)
+                    ? Register(AArch64::X10)
+                    : AFL.findScratchNonCalleeSaveRegister(&MBB,
+                                                           /*HasCall=*/true);
+    assert(LRScratch.isValid() && LRScratch != X15Scratch &&
+           (LRScratch < AArch64::X15 || LRScratch > AArch64::X17));
+    BuildMI(MBB, MBBI, DL, TII->get(AArch64::ORRXrs), LRScratch)
+        .addReg(AArch64::XZR)
+        .addReg(AArch64::LR)
+        .addImm(0)
+        .setMIFlag(MachineInstr::FrameSetup);
+    if (NeedsWinCFI) {
+      HasWinCFI = true;
+      BuildMI(MBB, MBBI, DL, TII->get(AArch64::SEH_Nop))
+          .setMIFlag(MachineInstr::FrameSetup);
+    }
   }
 
   uint64_t NumWords = (NumBytes + RealignmentPadding) >> 4;
@@ -1242,6 +1273,19 @@ void AArch64PrologueEmitter::emitWindowsStackProbe(
     }
     break;
   }
+  }
+
+  if (LRScratch.isValid()) {
+    BuildMI(MBB, MBBI, DL, TII->get(AArch64::ORRXrs), AArch64::LR)
+        .addReg(AArch64::XZR)
+        .addReg(LRScratch, RegState::Kill)
+        .addImm(0)
+        .setMIFlag(MachineInstr::FrameSetup);
+    if (NeedsWinCFI) {
+      HasWinCFI = true;
+      BuildMI(MBB, MBBI, DL, TII->get(AArch64::SEH_Nop))
+          .setMIFlag(MachineInstr::FrameSetup);
+    }
   }
 
   BuildMI(MBB, MBBI, DL, TII->get(AArch64::SUBXrx64), AArch64::SP)
