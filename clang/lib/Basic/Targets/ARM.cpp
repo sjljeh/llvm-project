@@ -1443,9 +1443,10 @@ void WindowsARMTargetInfo::getVisualStudioDefines(const LangOptions &Opts,
   unsigned Offset = Triple.getArch() == llvm::Triple::arm ? 4 : 6;
   Builder.defineMacro("_M_ARM", Triple.getArchName().substr(Offset));
 
-  // TODO map the complete set of values
-  // 31: VFPv3 40: VFPv4
-  Builder.defineMacro("_M_ARM_FP", "31");
+  // 31: VFPv3, 40: VFPv4
+  Builder.defineMacro("_M_ARM_FP", hasVFP4() ? "40" : "31");
+  if (hasThumbHWDiv())
+    Builder.defineMacro("_M_ARM_ARMV7VE", "1");
 }
 
 TargetInfo::BuiltinVaListKind

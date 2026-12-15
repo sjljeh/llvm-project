@@ -212,6 +212,9 @@ public:
 
   bool hasBitIntType() const override { return true; }
 
+  bool hasVFP4() const { return FPU & VFP4FPU; }
+  bool hasThumbHWDiv() const { return HWDiv & HWDivThumb; }
+
   unsigned getARMLDREXMask() const override { return LDREX; }
 
   const char *getBFloat16Mangling() const override { return "u6__bf16"; };
