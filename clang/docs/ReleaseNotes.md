@@ -1996,6 +1996,9 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
 - Added `clang-cl /Zc:enumEncoding[-]` and `-f[no-]ms-enum-encoding` to support
   MSVC 14.50 `$D` enum non-type template parameter mangling.
 
+- `_setjmpex` is now recognized as a Microsoft language builtin under
+  `-fms-extensions` without requiring a prior declaration.
+
 #### LoongArch Support
 
 - `loongarch32-*-none-elf` and `loongarch64-*-none-elf` targets now use the
