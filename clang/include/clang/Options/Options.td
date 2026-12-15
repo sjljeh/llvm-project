@@ -9911,6 +9911,12 @@ def _SLASH_arch : CLCompileJoined<"arch:">,
   HelpText<"Set architecture for code generation">;
 def _SLASH_feature : CLCompileJoined<"feature:">,
   HelpText<"Enable target architecture features (e.g., APX on x64, sme/cssc/faminmax/lse/rcpc/rcpc2 on ARM64)">;
+def _SLASH_forceInterlockedFunctions : CLFlag<"forceInterlockedFunctions">,
+  HelpText<"Generate out-of-line atomic helper calls on ARM64">,
+  Alias<moutline_atomics>;
+def _SLASH_forceInterlockedFunctions_ : CLFlag<"forceInterlockedFunctions-">,
+  HelpText<"Disable out-of-line atomic helper calls on ARM64">,
+  Alias<mno_outline_atomics>;
 def _SLASH_vlen : CLFlag<"vlen">,
   HelpText<"Set default vector length for autovectorization and other optimizations">;
 def _SLASH_vlen_EQ_256 : CLFlag<"vlen=256">,
@@ -9959,7 +9965,7 @@ def _SLASH_Fo : CLCompileJoined<"Fo">,
 def _SLASH_Fo_COLON : CLCompileJoinedOrSeparate<"Fo:">, Alias<_SLASH_Fo>;
 def _SLASH_guard : CLJoined<"guard:">,
   HelpText<"Enable Control Flow Guard with /guard:cf, or only the table with /guard:cf,nochecks. "
-           "Enable EH Continuation Guard with /guard:ehcont">;
+           "Enable EH Continuation Guard with /guard:ehcont, or ARM64 return signing with /guard:signret">;
 def _SLASH_GX : CLFlag<"GX">,
   HelpText<"Deprecated; use /EHsc">;
 def _SLASH_GX_ : CLFlag<"GX-">,
