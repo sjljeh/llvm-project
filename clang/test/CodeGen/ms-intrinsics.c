@@ -611,7 +611,9 @@ __int64 test_iso_volatile_load64(__int64 volatile *p) { return __iso_volatile_lo
 // CHECK: define{{.*}}i32 @test_iso_volatile_load32(ptr{{.*}}%p)
 // CHECK: = load atomic volatile i32, ptr %p monotonic
 // CHECK: define{{.*}}i64 @test_iso_volatile_load64(ptr{{.*}}%p)
-// CHECK: = load atomic volatile i64, ptr %p monotonic
+// CHECK-INTEL: = load atomic volatile i64, ptr %p monotonic
+// CHECK-ARM: = load volatile i64, ptr %p, align 8
+// CHECK-ARM64: = load atomic volatile i64, ptr %p monotonic
 
 void test_iso_volatile_store8(char volatile *p, char v) { __iso_volatile_store8(p, v); }
 void test_iso_volatile_store16(short volatile *p, short v) { __iso_volatile_store16(p, v); }
@@ -625,7 +627,9 @@ void test_iso_volatile_store64(__int64 volatile *p, __int64 v) { __iso_volatile_
 // CHECK: define{{.*}}void @test_iso_volatile_store32(ptr{{.*}}%p, i32 {{[a-z_ ]*}}%v)
 // CHECK: store atomic volatile i32 %v, ptr %p monotonic
 // CHECK: define{{.*}}void @test_iso_volatile_store64(ptr{{.*}}%p, i64 {{[a-z_ ]*}}%v)
-// CHECK: store atomic volatile i64 %v, ptr %p monotonic
+// CHECK-INTEL: store atomic volatile i64 %v, ptr %p monotonic
+// CHECK-ARM: store volatile i64 %v, ptr %p, align 8
+// CHECK-ARM64: store atomic volatile i64 %v, ptr %p monotonic
 
 
 #if defined(__i386__) || defined(__x86_64__) || defined(__arm__) || defined(__aarch64__)
