@@ -1179,6 +1179,9 @@ void Writer::createSections() {
     if (sc && !sc->live) {
       if (ctx.config.verbose)
         sc->printDiscardedMessage();
+      if (ctx.config.verboseREF && sc->sym && sc == sc->repl)
+        Msg(ctx) << "    Discarded " << sc->sym->getName() << " from "
+                 << toString(sc->file);
       continue;
     }
     if (auto *cc = dyn_cast<CommonChunk>(c)) {

@@ -76,6 +76,7 @@ from the [LLVM releases web site](https://llvm.org/releases/).
 * Added support for `/wx:<codes>` and `/ignore:<codes>` to control warning-as-error
   and suppression behavior for numbered `LNK` warnings.
 * Added support for `/warnunusedlibs` (`LNK4324`) and `/verbose:unusedlibs`.
+* Added support for `/verbose:icf` and `/verbose:ref`.
 
 ### MinGW Improvements
 
