@@ -76,6 +76,13 @@ COFFSyncStream coff::Msg(COFFLinkerContext &ctx) {
 COFFSyncStream coff::Warn(COFFLinkerContext &ctx) {
   return {ctx, DiagLevel::Warn};
 }
+COFFSyncStream coff::Warn(COFFLinkerContext &ctx, uint32_t code) {
+  if (ctx.config.ignoredWarnings.contains(code))
+    return {ctx, DiagLevel::None};
+  if (ctx.config.fatalWarningCodes.contains(code))
+    return {ctx, DiagLevel::Err};
+  return {ctx, DiagLevel::Warn};
+}
 COFFSyncStream coff::Err(COFFLinkerContext &ctx) {
   return {ctx, DiagLevel::Err};
 }
@@ -1266,8 +1273,8 @@ void LinkerDriver::parseOrderFile(StringRef arg) {
 
     if (!set.contains(s)) {
       if (ctx.config.warnMissingOrderSymbol)
-        Warn(ctx) << "/order:" << arg << ": missing symbol: " << s
-                  << " [LNK4037]";
+        Warn(ctx, 4037) << "/order:" << arg << ": missing symbol: " << s
+                        << " [LNK4037]";
     } else
       ctx.config.order[s] = INT_MIN + ctx.config.order.size();
   }
@@ -1845,6 +1852,9 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
         config->warnImportedDllMain = false;
       else if (s == "largeimage")
         config->warnLargeImage = false;
+      uint32_t code = 0;
+      if (!s.empty() && llvm::all_of(s, isDigit) && !s.getAsInteger(10, code))
+        config->ignoredWarnings.insert(code);
       // Other warning numbers are ignored.
     }
   }
@@ -2281,7 +2291,7 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     if (!isPowerOf2_64(config->align))
       Err(ctx) << "/align: not a power of two: " << StringRef(arg->getValue());
     if (!args.hasArg(OPT_driver))
-      Warn(ctx) << "/align specified without /driver; image may not run";
+      Warn(ctx, 4108) << "/align specified without /driver; image may not run";
   }
 
   // Handle /aligncomm
