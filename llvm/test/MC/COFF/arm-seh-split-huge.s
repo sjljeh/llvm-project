@@ -5,11 +5,13 @@
 @ multiple .pdata/.xdata segments with Fragment: true on continuation segments.
 @ CHECK: RuntimeFunction {
 @ CHECK:   Function: huge_fn (0x0)
-@ CHECK:   IsFragment: false
+@ CHECK:   FunctionLength: 524284
+@ CHECK:   Fragment: No
 @ CHECK: }
 @ CHECK: RuntimeFunction {
-@ CHECK:   Function: huge_fn +0x7FFFC
-@ CHECK:   IsFragment: true
+@ CHECK:   Function: huge_fn (0x7FFFC)
+@ CHECK:   FunctionLength: 5724
+@ CHECK:   Fragment: Yes
 @ CHECK: }
 
         .syntax unified
