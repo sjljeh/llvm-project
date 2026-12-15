@@ -194,6 +194,10 @@ def RetCC_ARM_AAPCS : CallingConv<[
   CCIfSwiftError<CCIfType<[i32], CCAssignToReg<[R8]>>>,
 
   CCIfType<[f64, v2f64], CCCustom<"RetCC_ARM_AAPCS_Custom_f64">>,
+  // On Windows ARM32, MSVC returns 1-float HFA structs from variadic functions
+  // in s0 (marked inreg by Clang), while scalar float still returns in r0.
+  CCIf<"State.getMachineFunction().getSubtarget<ARMSubtarget>().isTargetWindows()",
+       CCIfInReg<CCIfType<[f32], CCAssignToReg<[S0]>>>>,
   CCIfType<[f32], CCBitConvertToType<i32>>,
   CCIfType<[f16, bf16], CCCustom<"CC_ARM_AAPCS_Custom_f16">>,
 

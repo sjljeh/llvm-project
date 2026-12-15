@@ -649,8 +649,12 @@ ABIArgInfo ARMABIInfo::classifyReturnType(QualType RetTy, bool isVariadic,
     uint64_t Members = 0;
     if (isHomogeneousAggregate(RetTy, Base, Members) &&
         (IsAAPCS_VFP ||
-         (Members == 1 && Base->isSpecificBuiltinType(BuiltinType::Float))))
-      return classifyHomogeneousAggregate(RetTy, Base, Members);
+         (Members == 1 && Base->isSpecificBuiltinType(BuiltinType::Float)))) {
+      ABIArgInfo Res = classifyHomogeneousAggregate(RetTy, Base, Members);
+      if (!IsAAPCS_VFP)
+        Res.setInReg(true);
+      return Res;
+    }
   }
 
   // Aggregates <= 4 bytes are returned in r0; other aggregates
