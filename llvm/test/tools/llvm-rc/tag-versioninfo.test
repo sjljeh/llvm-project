@@ -61,6 +61,12 @@
 ; STRINT-NEXT: VALUE "FileDescription" cannot contain both strings and integers
 
 
-; RUN: not llvm-rc -no-preprocess /FO %t -- %p/Inputs/tag-versioninfo-word-too-large.rc 2>&1 | FileCheck %s --check-prefix WORD
-; WORD: llvm-rc: Error in VERSIONINFO statement (ID 1):
-; WORD-NEXT: VERSIONINFO integer value (65536) does not fit in 16 bits.
+; Non-long integers larger than 16 bits in VERSIONINFO VALUE are truncated to
+; 16 bits, matching rc.exe (65536 -> 0x0000).
+; RUN: llvm-rc -no-preprocess /FO %t.word -- %p/Inputs/tag-versioninfo-word-too-large.rc
+; RUN: llvm-readobj %t.word | FileCheck %s --check-prefix WORD
+; WORD:      Resource type (int): VERSIONINFO (ID 16)
+; WORD:      00B0: 6D006500 00000000 00800000 2A000200
+; WORD-NEXT: 00C0: 00004600 69006C00 65004400 65007300
+; WORD-NEXT: 00D0: 63007200 69007000 74006900 6F006E00
+; WORD-NEXT: 00E0: 00000000 0000
