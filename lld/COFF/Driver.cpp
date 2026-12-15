@@ -730,8 +730,11 @@ void LinkerDriver::parseDirectives(InputFile *file) {
                      &ctx.config.majorSubsystemVersion,
                      &ctx.config.minorSubsystemVersion, &gotVersion);
       if (gotVersion) {
-        ctx.config.majorOSVersion = ctx.config.majorSubsystemVersion;
-        ctx.config.minorOSVersion = ctx.config.minorSubsystemVersion;
+        if (!ctx.config.osVersionSet) {
+          ctx.config.majorOSVersion = ctx.config.majorSubsystemVersion;
+          ctx.config.minorOSVersion = ctx.config.minorSubsystemVersion;
+        }
+        ctx.config.subsystemVersionSet = true;
       }
       break;
     }
@@ -2139,6 +2142,8 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // Handle /appcontainer
   config->appContainer =
       args.hasFlag(OPT_appcontainer, OPT_appcontainer_no, false);
+  if (config->appContainer && !config->dynamicBase)
+    Err(ctx) << "'/DYNAMICBASE:NO' not compatible with '/APPCONTAINER'";
 
   // Handle /machine
   {
@@ -2194,12 +2199,14 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   if (auto *arg = args.getLastArg(OPT_subsystem))
     parseSubsystem(arg->getValue(), &config->subsystem,
                    &config->majorSubsystemVersion,
-                   &config->minorSubsystemVersion);
+                   &config->minorSubsystemVersion,
+                   &config->subsystemVersionSet);
 
   // Handle /osversion
   if (auto *arg = args.getLastArg(OPT_osversion)) {
     parseVersion(arg->getValue(), &config->majorOSVersion,
                  &config->minorOSVersion);
+    config->osVersionSet = true;
   } else {
     config->majorOSVersion = config->majorSubsystemVersion;
     config->minorOSVersion = config->minorSubsystemVersion;
@@ -2755,6 +2762,34 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // Handle /largeaddressaware
   config->largeAddressAware = args.hasFlag(
       OPT_largeaddressaware, OPT_largeaddressaware_no, config->is64());
+
+  // link.exe defaults ARM and ARM64 images, and app containers, to OS and
+  // subsystem version 6.02, and clamps explicit versions below 6.02 under
+  // /appcontainer with LNK4010.
+  if (!config->mingw && !config->subsystemVersionSet &&
+      (config->machine == ARMNT || isAnyArm64(config->machine) ||
+       config->appContainer)) {
+    config->majorSubsystemVersion = 6;
+    config->minorSubsystemVersion = 2;
+    if (!config->osVersionSet) {
+      config->majorOSVersion = 6;
+      config->minorOSVersion = 2;
+    }
+  } else if (!config->mingw && config->appContainer &&
+             (config->majorSubsystemVersion < 6 ||
+              (config->majorSubsystemVersion == 6 &&
+               config->minorSubsystemVersion < 2))) {
+    Warn(ctx, 4010) << "invalid subsystem version number "
+                    << config->majorSubsystemVersion << "."
+                    << config->minorSubsystemVersion
+                    << "; default version assumed [LNK4010]";
+    config->majorSubsystemVersion = 6;
+    config->minorSubsystemVersion = 2;
+    if (!config->osVersionSet) {
+      config->majorOSVersion = 6;
+      config->minorOSVersion = 2;
+    }
+  }
 
   // Handle /highentropyva
   config->highEntropyVA =
