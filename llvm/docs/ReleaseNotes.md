@@ -722,6 +722,9 @@ Makes programs 10x faster by doing Special New Thing.
 * `llvm-cvtres` now supports `/DEFINE:<symbol>` to emit external absolute
   symbols in the output COFF object.
 
+* `llvm-mt` now supports `@` response files and multiple manifest files
+  following a single `-manifest` option.
+
 ### Changes to LLDB
 
 * `platform.plugin.wasm.runtime-args` now precede the port argument on the Wasm
