@@ -47,6 +47,7 @@ def RSM : I<0xAA, RawFrm, (outs), (ins), "rsm", []>, TB;
 let Uses = [EFLAGS] in
   def INTO : I<0xce, RawFrm, (outs), (ins), "into", []>, Requires<[Not64BitMode]>;
 
+def INT1 : I<0xf1, RawFrm, (outs), (ins), "int1", []>;
 def INT3 : I<0xcc, RawFrm, (outs), (ins), "int3", [(int_x86_int (i8 3))]>;
 
 def UBSAN_UD1 : PseudoI<(outs), (ins i32imm:$kind), [(ubsantrap (i32 timm:$kind))]>;
