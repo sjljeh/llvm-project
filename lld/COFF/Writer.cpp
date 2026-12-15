@@ -223,7 +223,7 @@ public:
 };
 
 struct ChunkRange {
-  Chunk *first = nullptr, *last;
+  Chunk *first = nullptr, *last = nullptr;
 };
 
 // Volatile metadata directory (IMAGE_VOLATILE_METADATA) plus its sorted
@@ -2352,6 +2352,13 @@ template <typename PEHeaderTy> void Writer::writeHeader() {
     dir[EXCEPTION_TABLE].Size = exceptionTable.last->getRVA() +
                                 exceptionTable.last->getSize() -
                                 exceptionTable.first->getRVA();
+  } else if (ctx.config.machine == ARM64EC && pdataSec->getVirtualSize()) {
+    // Match link.exe: point the empty x86_64 EXCEPTION_TABLE directory to the
+    // end of .pdata (Size 0) so tools like dumpbin /UNWINDINFO can inspect
+    // ARM64EC unwind records.
+    dir[EXCEPTION_TABLE].RelativeVirtualAddress =
+        pdataSec->getRVA() + pdataSec->getVirtualSize();
+    dir[EXCEPTION_TABLE].Size = 0;
   }
   size_t relocSize = relocSec->getVirtualSize();
   if (ctx.dynamicRelocs)
@@ -3253,15 +3260,24 @@ void Writer::setECSymbols() {
 
   ChunkRange &chpePdata = ctx.config.machine == ARM64X ? hybridPdata : pdata;
   Symbol *rfeTableSym = ctx.symtab.findUnderscore("__arm64x_extra_rfe_table");
-  replaceSymbol<DefinedSynthetic>(rfeTableSym, "__arm64x_extra_rfe_table",
-                                  chpePdata.first);
-
   if (chpePdata.first) {
+    replaceSymbol<DefinedSynthetic>(rfeTableSym, "__arm64x_extra_rfe_table",
+                                    chpePdata.first);
     Symbol *rfeSizeSym =
         ctx.symtab.findUnderscore("__arm64x_extra_rfe_table_size");
     cast<DefinedAbsolute>(rfeSizeSym)
         ->setVA(chpePdata.last->getRVA() + chpePdata.last->getSize() -
                 chpePdata.first->getRVA());
+  } else if (ctx.config.machine == ARM64X && pdata.first && pdata.last) {
+    // Match link.exe: when an ARM64X image has ARM64/ARM64EC .pdata but no
+    // x86_64 .pdata, point ExtraRFETable to the end of .pdata (Size 0) so
+    // tools like dumpbin /UNWINDINFO can inspect hybrid unwind tables.
+    replaceSymbol<DefinedSynthetic>(
+        rfeTableSym, "__arm64x_extra_rfe_table", pdata.last,
+        static_cast<uint32_t>(pdata.last->getSize()));
+  } else {
+    replaceSymbol<DefinedSynthetic>(rfeTableSym, "__arm64x_extra_rfe_table",
+                                    nullptr);
   }
 
   Symbol *rangesCountSym =
@@ -3707,11 +3723,16 @@ void Writer::createDynamicRelocs() {
   }
 
   if (pdata.first != hybridPdata.first) {
+    Arm64XRelocVal hybridPdataRVA =
+        hybridPdata.first
+            ? Arm64XRelocVal(hybridPdata.first)
+            : Arm64XRelocVal(pdata.last,
+                             static_cast<int32_t>(pdata.last->getSize()));
     ctx.dynamicRelocs->add(IMAGE_DVRT_ARM64X_FIXUP_TYPE_VALUE, sizeof(uint32_t),
                            dataDirOffset64 +
                                EXCEPTION_TABLE * sizeof(data_directory) +
                                offsetof(data_directory, RelativeVirtualAddress),
-                           hybridPdata.first);
+                           hybridPdataRVA);
     // The Size value is assigned after addresses are finalized.
     ctx.dynamicRelocs->add(IMAGE_DVRT_ARM64X_FIXUP_TYPE_VALUE, sizeof(uint32_t),
                            dataDirOffset64 +
