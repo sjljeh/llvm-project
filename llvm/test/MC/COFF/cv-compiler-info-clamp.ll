@@ -32,7 +32,7 @@ attributes #0 = { nounwind sspstrong "correctly-rounded-divide-sqrt-fp-math"="fa
 ; STDOUT-NEXT:  .byte   0                       # Object name
 ; FILE-NEXT:    .asciz	"{{.*}}{{\\\\|/}}cv-compiler-info-clamp.ll.tmp" # Object name
 ; CHECK: 		.short	4412                    # Record kind: S_COMPILE3
-; CHECK-NEXT:   .long	1                       # Flags and language
+; CHECK-NEXT:   .long	8193                    # Flags and language
 ; CHECK-NEXT: 	.short	7                       # CPUType
 ; CHECK-NEXT: 	.short	4                       # Frontend version
 ; CHECK-NEXT: 	.short	0

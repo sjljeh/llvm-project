@@ -53,7 +53,8 @@
 // UEFI-NEXT:     Compile3Sym {
 // UEFI-NEXT:       Kind: S_COMPILE3 (0x113C)
 // UEFI-NEXT:       Language: Cpp (0x1)
-// UEFI-NEXT:       Flags [ (0x0)
+// UEFI-NEXT:       Flags [ (0x4000)
+// UEFI-NEXT:         HotPatch (0x4000)
 // UEFI-NEXT:       ]
 // UEFI-NEXT:       Machine: X64 (0xD0)
 // UEFI-NEXT:       FrontendVersion:
