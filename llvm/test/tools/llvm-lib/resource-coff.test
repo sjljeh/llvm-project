@@ -1,0 +1,25 @@
+# Test that .res inputs passed to llvm-lib are converted to COFF .obj members
+# matching lib.exe behavior.
+
+RUN: rm -rf %t && mkdir -p %t
+RUN: llvm-mc -triple=x86_64-pc-windows-msvc -filetype=obj -o %t/a.obj %S/Inputs/a.s
+
+# Convert .res to COFF using machine inferred from a.obj even when .res appears first.
+RUN: llvm-lib /out:%t/res64.lib %S/Inputs/resource.res %t/a.obj
+RUN: llvm-readobj --file-headers --coff-resources %t/res64.lib | FileCheck %s --check-prefix=RES64
+
+RES64: File: {{.*}}res64.lib({{.*}}resource.res)
+RES64-NEXT: Format: COFF-x86-64
+RES64: Machine: IMAGE_FILE_MACHINE_AMD64 (0x8664)
+RES64: Resources [
+RES64-NEXT: Total Number of Resources: 1
+
+# Explicit /machine:x86 produces an i386 resource COFF object.
+RUN: llvm-lib /machine:x86 /out:%t/res32.lib %S/Inputs/resource.res
+RUN: llvm-readobj --file-headers --coff-resources %t/res32.lib | FileCheck %s --check-prefix=RES32
+
+RES32: File: {{.*}}res32.lib({{.*}}resource.res)
+RES32-NEXT: Format: COFF-i386
+RES32: Machine: IMAGE_FILE_MACHINE_I386 (0x14C)
+RES32: Resources [
+RES32-NEXT: Total Number of Resources: 1
