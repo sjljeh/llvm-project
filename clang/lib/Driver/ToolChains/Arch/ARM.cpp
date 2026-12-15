@@ -735,6 +735,23 @@ llvm::ARM::FPUKind arm::getARMTargetFeatures(const Driver &D,
   Features.insert(std::end(Features),
                   std::begin(ExtensionFeatures), std::end(ExtensionFeatures));
 
+  // Honor MSVC /arch: options on Windows ARM32 (multiple flags accumulate).
+  for (const Arg *MSVCArchArg : Args.filtered(options::OPT__SLASH_arch)) {
+    MSVCArchArg->claim();
+    StringRef ArchVal = MSVCArchArg->getValue();
+    if (ArchVal.equals_insensitive("ARMv7VE")) {
+      Features.push_back("+hwdiv");
+      Features.push_back("+hwdiv-arm");
+      Features.push_back("+virtualization");
+    } else if (ArchVal.equals_insensitive("VFPv4")) {
+      FPUKind = llvm::ARM::FK_NEON_VFPV4;
+      llvm::ARM::getFPUFeatures(FPUKind, Features);
+    } else {
+      D.Diag(clang::diag::warn_drv_unused_argument)
+          << MSVCArchArg->getAsString(Args);
+    }
+  }
+
   // Honor -mhwdiv=. ClangAs gives preference to -Wa,-mhwdiv=.
   const Arg *HDivArg = Args.getLastArg(options::OPT_mhwdiv_EQ);
   if (WaHDiv) {
