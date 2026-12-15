@@ -690,13 +690,33 @@ Symbol *SymbolTable::addUndefined(StringRef name, InputFile *f,
   if (wasInserted || (s->isLazy() && overrideLazy)) {
     ctx.hadUnresolvedSymbol = true;
     replaceSymbol<Undefined>(s, name);
+    if (!ctx.config.mingw && name.ends_with("_$fo$"))
+      addFunctionOverrideDefault(s);
     return s;
   }
   if (s->isLazy()) {
     ctx.hadUnresolvedSymbol = true;
+    // link.exe doesn't search libraries for the "<function>_$fo$" symbols of
+    // MSVC's function overrides unless asked to (/funcoverride, which isn't
+    // supported); the reference resolves to "<function>_$fo_default$".
+    if (!ctx.config.mingw && name.ends_with("_$fo$")) {
+      replaceSymbol<Undefined>(s, name);
+      addFunctionOverrideDefault(s);
+      return s;
+    }
     forceLazy(s);
   }
   return s;
+}
+
+// Resolve an undefined "<function>_$fo$" to "<function>_$fo_default$", as
+// link.exe does without /funcoverride.
+void SymbolTable::addFunctionOverrideDefault(Symbol *s) {
+  StringRef name = s->getName();
+  std::string def = (name.drop_back(strlen("$fo$")) + "$fo_default$").str();
+  // Like an /alternatename, so that the object's own default (which may come
+  // later in its symbol table) is used.
+  alternateNames.try_emplace(name, saver().save(def));
 }
 
 Symbol *SymbolTable::addGCRoot(StringRef name, bool aliasEC) {
@@ -779,6 +799,8 @@ void SymbolTable::addLazyArchive(ArchiveFile *f, const Archive::Symbol &sym) {
   auto *u = dyn_cast<Undefined>(s);
   if (!u || (u->weakAlias && !u->isECAlias(machine)) || s->pendingArchiveLoad)
     return;
+  if (!ctx.config.mingw && name.ends_with("_$fo$"))
+    return;
   s->pendingArchiveLoad = true;
   f->addMember(sym);
 }
@@ -795,6 +817,8 @@ void SymbolTable::addLazyObject(InputFile *f, StringRef n) {
   auto *u = dyn_cast<Undefined>(s);
   if (!u || (u->weakAlias && !u->isECAlias(machine)) || s->pendingArchiveLoad)
     return;
+  if (!ctx.config.mingw && n.ends_with("_$fo$"))
+    return;
   s->pendingArchiveLoad = true;
   f->lazy = false;
   ctx.driver.addFile(f);
@@ -809,6 +833,8 @@ void SymbolTable::addLazyDLLSymbol(DLLFile *f, DLLFile::Symbol *sym,
   }
   auto *u = dyn_cast<Undefined>(s);
   if (!u || (u->weakAlias && !u->isECAlias(machine)) || s->pendingArchiveLoad)
+    return;
+  if (!ctx.config.mingw && n.ends_with("_$fo$"))
     return;
   s->pendingArchiveLoad = true;
   f->makeImport(sym);
