@@ -319,6 +319,7 @@ class MicrosoftCXXNameMangler {
 
   typedef llvm::DenseMap<const void *, unsigned> ArgBackRefMap;
   ArgBackRefMap FunArgBackReferences;
+  SmallVector<std::pair<QualType, unsigned>, 10> FunArgBackRefTypes;
   ArgBackRefMap TemplateArgBackReferences;
 
   typedef llvm::DenseMap<const void *, StringRef> TemplateArgStringMap;
@@ -1656,11 +1657,13 @@ void MicrosoftCXXNameMangler::mangleTemplateInstantiationName(
 
   // Templates have their own context for back references.
   ArgBackRefMap OuterFunArgsContext;
+  SmallVector<std::pair<QualType, unsigned>, 10> OuterFunArgTypesContext;
   ArgBackRefMap OuterTemplateArgsContext;
   BackRefVec OuterTemplateContext;
   PassObjectSizeArgsSet OuterPassObjectSizeArgs;
   NameBackReferences.swap(OuterTemplateContext);
   FunArgBackReferences.swap(OuterFunArgsContext);
+  FunArgBackRefTypes.swap(OuterFunArgTypesContext);
   TemplateArgBackReferences.swap(OuterTemplateArgsContext);
   PassObjectSizeArgs.swap(OuterPassObjectSizeArgs);
 
@@ -1670,6 +1673,7 @@ void MicrosoftCXXNameMangler::mangleTemplateInstantiationName(
   // Restore the previous back reference contexts.
   NameBackReferences.swap(OuterTemplateContext);
   FunArgBackReferences.swap(OuterFunArgsContext);
+  FunArgBackRefTypes.swap(OuterFunArgTypesContext);
   TemplateArgBackReferences.swap(OuterTemplateArgsContext);
   PassObjectSizeArgs.swap(OuterPassObjectSizeArgs);
 }
@@ -2393,6 +2397,195 @@ void MicrosoftCXXNameMangler::manglePointerCVQualifiers(Qualifiers Quals) {
   }
 }
 
+static bool isAliasedNeonBackRefEnabled(const ASTContext &Ctx) {
+  const llvm::Triple &Triple = Ctx.getTargetInfo().getTriple();
+  bool AliasedNeon = Triple.isARM() || Triple.isThumb() ||
+                     ((Triple.getArch() == llvm::Triple::aarch64 ||
+                       Triple.getArch() == llvm::Triple::aarch64_32) &&
+                      Ctx.getLangOpts().ARM64AliasedNeonTypes);
+  return AliasedNeon &&
+         !Ctx.getLangOpts().isCompatibleWith(LangOptions::ClangABI::Ver23);
+}
+
+static bool templateArgsAreAliasedNeonEquivalent(ASTContext &Ctx,
+                                                 const TemplateArgument &A,
+                                                 const TemplateArgument &B);
+
+static bool tagDeclsAreAliasedNeonEquivalent(ASTContext &Ctx, const TagDecl *DA,
+                                             const TagDecl *DB);
+
+static bool declContextsAreAliasedNeonEquivalent(ASTContext &Ctx,
+                                                 const DeclContext *DCA,
+                                                 const DeclContext *DCB) {
+  while (DCA && isa<LinkageSpecDecl>(DCA))
+    DCA = DCA->getParent();
+  while (DCB && isa<LinkageSpecDecl>(DCB))
+    DCB = DCB->getParent();
+  if (!DCA || !DCB)
+    return DCA == DCB;
+  if (DCA->getPrimaryContext() == DCB->getPrimaryContext())
+    return true;
+  if (const auto *TDA = dyn_cast<TagDecl>(DCA)) {
+    if (const auto *TDB = dyn_cast<TagDecl>(DCB))
+      return tagDeclsAreAliasedNeonEquivalent(Ctx, TDA, TDB);
+  }
+  return false;
+}
+
+static bool tagDeclsAreAliasedNeonEquivalent(ASTContext &Ctx, const TagDecl *DA,
+                                             const TagDecl *DB) {
+  DA = DA->getCanonicalDecl();
+  DB = DB->getCanonicalDecl();
+  if (DA == DB)
+    return true;
+  if (DA->getTagKind() != DB->getTagKind() ||
+      DA->getDeclName() != DB->getDeclName() || DA->getDeclName().isEmpty())
+    return false;
+  if (const auto *EA = dyn_cast<EnumDecl>(DA)) {
+    const auto *EB = cast<EnumDecl>(DB);
+    if (EA->getIntegerType().getCanonicalType() !=
+        EB->getIntegerType().getCanonicalType())
+      return false;
+  }
+  if (!declContextsAreAliasedNeonEquivalent(Ctx, DA->getDeclContext(),
+                                            DB->getDeclContext()))
+    return false;
+
+  const auto *CTSA = dyn_cast<ClassTemplateSpecializationDecl>(DA);
+  const auto *CTSB = dyn_cast<ClassTemplateSpecializationDecl>(DB);
+  if ((CTSA != nullptr) != (CTSB != nullptr))
+    return false;
+  if (!CTSA)
+    return true;
+
+  auto GetRootTemplate = [](const ClassTemplateDecl *CTD) {
+    while (const ClassTemplateDecl *From =
+               CTD->getInstantiatedFromMemberTemplate())
+      CTD = From;
+    return CTD->getCanonicalDecl();
+  };
+  if (GetRootTemplate(CTSA->getSpecializedTemplate()) !=
+      GetRootTemplate(CTSB->getSpecializedTemplate()))
+    return false;
+  const TemplateArgumentList &ArgsA = CTSA->getTemplateArgs();
+  const TemplateArgumentList &ArgsB = CTSB->getTemplateArgs();
+  if (ArgsA.size() != ArgsB.size())
+    return false;
+  for (unsigned I = 0, E = ArgsA.size(); I != E; ++I)
+    if (!templateArgsAreAliasedNeonEquivalent(Ctx, ArgsA[I], ArgsB[I]))
+      return false;
+  return true;
+}
+
+static bool typesAreAliasedNeonEquivalent(ASTContext &Ctx, QualType A,
+                                          QualType B) {
+  A = A.getCanonicalType();
+  B = B.getCanonicalType();
+  if (A == B)
+    return true;
+  if (A.getLocalQualifiers() != B.getLocalQualifiers())
+    return false;
+  const Type *TA = A.getTypePtr();
+  const Type *TB = B.getTypePtr();
+  if (TA->getTypeClass() != TB->getTypeClass())
+    return false;
+
+  if (const auto *VA = dyn_cast<VectorType>(TA)) {
+    const auto *VB = cast<VectorType>(TB);
+    auto IsAliasedNeonVec = [&](const VectorType *VT) {
+      if (VT->getVectorKind() != VectorKind::Neon &&
+          VT->getVectorKind() != VectorKind::NeonPoly)
+        return false;
+      uint64_t Width = Ctx.getTypeSize(VT);
+      return (Width == 64 || Width == 128) &&
+             isa<BuiltinType>(VT->getElementType().getTypePtr());
+    };
+    return IsAliasedNeonVec(VA) && IsAliasedNeonVec(VB) &&
+           Ctx.getTypeSize(VA) == Ctx.getTypeSize(VB);
+  }
+  if (const auto *PA = dyn_cast<PointerType>(TA))
+    return typesAreAliasedNeonEquivalent(
+        Ctx, PA->getPointeeType(), cast<PointerType>(TB)->getPointeeType());
+  if (const auto *LA = dyn_cast<LValueReferenceType>(TA))
+    return typesAreAliasedNeonEquivalent(
+        Ctx, LA->getPointeeType(),
+        cast<LValueReferenceType>(TB)->getPointeeType());
+  if (const auto *RA = dyn_cast<RValueReferenceType>(TA))
+    return typesAreAliasedNeonEquivalent(
+        Ctx, RA->getPointeeType(),
+        cast<RValueReferenceType>(TB)->getPointeeType());
+  if (const auto *IA = dyn_cast<IncompleteArrayType>(TA)) {
+    const auto *IB = cast<IncompleteArrayType>(TB);
+    return IA->getSizeModifier() == IB->getSizeModifier() &&
+           IA->getIndexTypeCVRQualifiers() == IB->getIndexTypeCVRQualifiers() &&
+           typesAreAliasedNeonEquivalent(Ctx, IA->getElementType(),
+                                         IB->getElementType());
+  }
+  if (const auto *CA = dyn_cast<ConstantArrayType>(TA)) {
+    const auto *CB = cast<ConstantArrayType>(TB);
+    return CA->getSize() == CB->getSize() &&
+           CA->getSizeModifier() == CB->getSizeModifier() &&
+           CA->getIndexTypeCVRQualifiers() == CB->getIndexTypeCVRQualifiers() &&
+           typesAreAliasedNeonEquivalent(Ctx, CA->getElementType(),
+                                         CB->getElementType());
+  }
+  if (const auto *MA = dyn_cast<MemberPointerType>(TA)) {
+    const auto *MB = cast<MemberPointerType>(TB);
+    const CXXRecordDecl *RDA = MA->getMostRecentCXXRecordDecl();
+    const CXXRecordDecl *RDB = MB->getMostRecentCXXRecordDecl();
+    if (!RDA || !RDB)
+      return false;
+    return typesAreAliasedNeonEquivalent(
+               Ctx, QualType(Ctx.getCanonicalTagType(RDA)),
+               QualType(Ctx.getCanonicalTagType(RDB))) &&
+           typesAreAliasedNeonEquivalent(Ctx, MA->getPointeeType(),
+                                         MB->getPointeeType());
+  }
+  if (const auto *FA = dyn_cast<FunctionProtoType>(TA)) {
+    const auto *FB = cast<FunctionProtoType>(TB);
+    if (FA->getExtInfo() != FB->getExtInfo() ||
+        FA->getMethodQuals() != FB->getMethodQuals() ||
+        FA->getRefQualifier() != FB->getRefQualifier() ||
+        FA->isVariadic() != FB->isVariadic() ||
+        FA->isNothrow() != FB->isNothrow() ||
+        FA->getNumParams() != FB->getNumParams())
+      return false;
+    if (!typesAreAliasedNeonEquivalent(Ctx, FA->getReturnType(),
+                                       FB->getReturnType()))
+      return false;
+    for (unsigned I = 0, E = FA->getNumParams(); I != E; ++I)
+      if (!typesAreAliasedNeonEquivalent(Ctx, FA->getParamType(I),
+                                         FB->getParamType(I)))
+        return false;
+    return true;
+  }
+  if (const auto *TagA = dyn_cast<TagType>(TA))
+    return tagDeclsAreAliasedNeonEquivalent(Ctx, TagA->getDecl(),
+                                            cast<TagType>(TB)->getDecl());
+  return false;
+}
+
+static bool templateArgsAreAliasedNeonEquivalent(ASTContext &Ctx,
+                                                 const TemplateArgument &A,
+                                                 const TemplateArgument &B) {
+  if (A.getKind() != B.getKind())
+    return false;
+  switch (A.getKind()) {
+  case TemplateArgument::Type:
+    return typesAreAliasedNeonEquivalent(Ctx, A.getAsType(), B.getAsType());
+  case TemplateArgument::Pack:
+    if (A.pack_size() != B.pack_size())
+      return false;
+    return std::equal(
+        A.pack_begin(), A.pack_end(), B.pack_begin(),
+        [&](const TemplateArgument &XA, const TemplateArgument &XB) {
+          return templateArgsAreAliasedNeonEquivalent(Ctx, XA, XB);
+        });
+  default:
+    return A.structurallyEquals(B);
+  }
+}
+
 void MicrosoftCXXNameMangler::mangleFunctionArgumentType(QualType T,
                                                          SourceRange Range) {
   // MSVC will backreference two canonically equivalent types that have slightly
@@ -2402,7 +2595,7 @@ void MicrosoftCXXNameMangler::mangleFunctionArgumentType(QualType T,
   //
   // e.g.
   // void (*x)(void) will not form a backreference with void x(void)
-  void *TypePtr;
+  QualType KeyType;
   if (const auto *DT = T->getAs<DecayedType>()) {
     QualType OriginalType = DT->getOriginalType();
     // All decayed ArrayTypes should be treated identically; as-if they were
@@ -2412,7 +2605,7 @@ void MicrosoftCXXNameMangler::mangleFunctionArgumentType(QualType T,
           AT->getElementType(), AT->getSizeModifier(),
           AT->getIndexTypeCVRQualifiers());
 
-    TypePtr = OriginalType.getCanonicalType().getAsOpaquePtr();
+    KeyType = OriginalType.getCanonicalType();
     // If the original parameter was textually written as an array,
     // instead treat the decayed parameter like it's const.
     //
@@ -2421,12 +2614,24 @@ void MicrosoftCXXNameMangler::mangleFunctionArgumentType(QualType T,
     if (OriginalType->isArrayType())
       T = T.withConst();
   } else {
-    TypePtr = T.getCanonicalType().getAsOpaquePtr();
+    KeyType = T.getCanonicalType();
   }
+  void *TypePtr = KeyType.getAsOpaquePtr();
 
   ArgBackRefMap::iterator Found = FunArgBackReferences.find(TypePtr);
+  std::optional<unsigned> BackRefIdx;
+  if (Found != FunArgBackReferences.end()) {
+    BackRefIdx = Found->second;
+  } else if (isAliasedNeonBackRefEnabled(getASTContext())) {
+    for (const auto &[PrevType, Idx] : FunArgBackRefTypes) {
+      if (typesAreAliasedNeonEquivalent(getASTContext(), KeyType, PrevType)) {
+        BackRefIdx = Idx;
+        break;
+      }
+    }
+  }
 
-  if (Found == FunArgBackReferences.end()) {
+  if (!BackRefIdx) {
     size_t OutSizeBefore = Out.tell();
 
     mangleType(T, Range, QMM_Drop);
@@ -2438,9 +2643,11 @@ void MicrosoftCXXNameMangler::mangleFunctionArgumentType(QualType T,
     if (LongerThanOneChar && FunArgBackReferences.size() < 10) {
       size_t Size = FunArgBackReferences.size();
       FunArgBackReferences[TypePtr] = Size;
+      if (isAliasedNeonBackRefEnabled(getASTContext()))
+        FunArgBackRefTypes.emplace_back(KeyType, Size);
     }
   } else {
-    Out << Found->second;
+    Out << *BackRefIdx;
   }
 }
 
@@ -3954,10 +4161,12 @@ void MicrosoftCXXNameMangler::mangleType(const ObjCObjectType *T,
     return mangleType(T->getBaseType(), Range, QMM_Drop);
 
   ArgBackRefMap OuterFunArgsContext;
+  SmallVector<std::pair<QualType, unsigned>, 10> OuterFunArgTypesContext;
   ArgBackRefMap OuterTemplateArgsContext;
   BackRefVec OuterTemplateContext;
 
   FunArgBackReferences.swap(OuterFunArgsContext);
+  FunArgBackRefTypes.swap(OuterFunArgTypesContext);
   TemplateArgBackReferences.swap(OuterTemplateArgsContext);
   NameBackReferences.swap(OuterTemplateContext);
 
@@ -3983,6 +4192,7 @@ void MicrosoftCXXNameMangler::mangleType(const ObjCObjectType *T,
   Out << '@';
 
   FunArgBackReferences.swap(OuterFunArgsContext);
+  FunArgBackRefTypes.swap(OuterFunArgTypesContext);
   TemplateArgBackReferences.swap(OuterTemplateArgsContext);
   NameBackReferences.swap(OuterTemplateContext);
 }
