@@ -2009,6 +2009,11 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
   shift (`__ll_lshift`/`__ll_rshift`/`__ull_rshift`), `__nop`, and 32-bit
   `_InterlockedAddLargeStatistic` builtins.
 
+- Added MSVC 14.53 16-bit bittest and interlocked bittest intrinsics
+  (`_bittest16`, `_bittestand{complement,reset,set}16`,
+  `_interlockedbittestand{reset,set}16` with AArch64 `_acq`/`_rel`/`_nf` and
+  x86-64 `_HLEAcquire`/`_HLERelease` variants).
+
 #### LoongArch Support
 
 - `loongarch32-*-none-elf` and `loongarch64-*-none-elf` targets now use the
