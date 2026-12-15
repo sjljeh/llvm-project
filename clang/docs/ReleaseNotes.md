@@ -1868,6 +1868,9 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
   ARM64/ARM64EC, and `ARM64X_INTRINSICS_FUNCTIONS=1` and `_M_AMD64=1` on
   ARM64EC.
 
+- Under `-fms-compatibility`, token pasting (`##`) now matches MSVC's numeric
+  prefix expansion and punctuation pasting behavior.
+
 #### LoongArch Support
 
 - `loongarch32-*-none-elf` and `loongarch64-*-none-elf` targets now use the
