@@ -1029,6 +1029,7 @@ static std::string createResponseFile(const opt::InputArgList &args,
     case OPT_deffile:
     case OPT_manifestinput:
     case OPT_natvis:
+    case OPT_sourcelink:
       os << arg->getSpelling() << quote(rewritePath(arg->getValue())) << '\n';
       break;
     case OPT_order: {
@@ -1964,6 +1965,8 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
 
     if (auto *arg = args.getLastArg(OPT_pdb_source_path))
       config->pdbSourcePath = arg->getValue();
+    if (auto *arg = args.getLastArg(OPT_sourcelink))
+      config->sourceLinkFile = arg->getValue();
   }
 
   // Handle /pdbstripped
