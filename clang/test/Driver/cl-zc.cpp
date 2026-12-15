@@ -155,3 +155,10 @@
 // RUN: %clang_cl /c -### /Zc:enumEncoding- -- %s 2>&1 | FileCheck --check-prefix=ENUM-NO-ENC %s
 // ENUM-NO-ENC-NOT: "-fms-enum-encoding"
 // ENUM-NO-ENC-NOT: argument unused
+
+// RUN: %clang_cl /c -### /Zc:arm64-aliased-neon-types -- %s 2>&1 | FileCheck --check-prefix=NEON-ALIASED %s
+// NEON-ALIASED-NOT: "-fno-arm64-aliased-neon-types"
+// NEON-ALIASED-NOT: argument unused
+
+// RUN: %clang_cl /c -### /Zc:arm64-aliased-neon-types- -- %s 2>&1 | FileCheck --check-prefix=NEON-DISTINCT %s
+// NEON-DISTINCT: "-fno-arm64-aliased-neon-types"

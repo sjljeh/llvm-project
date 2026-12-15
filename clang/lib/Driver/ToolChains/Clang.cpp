@@ -8008,6 +8008,10 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
   if (Args.hasFlag(options::OPT_fms_enum_encoding,
                    options::OPT_fno_ms_enum_encoding, false))
     CmdArgs.push_back("-fms-enum-encoding");
+
+  if (!Args.hasFlag(options::OPT_farm64_aliased_neon_types,
+                    options::OPT_fno_arm64_aliased_neon_types, true))
+    CmdArgs.push_back("-fno-arm64-aliased-neon-types");
   if (!Args.hasFlag(options::OPT_fms_tls_guards, options::OPT_fno_ms_tls_guards,
                     true))
     CmdArgs.push_back("-fno-ms-tls-guards");
