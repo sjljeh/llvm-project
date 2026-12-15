@@ -100,6 +100,7 @@ public:
   void printCOFFTLSDirectory() override;
   void printCOFFResources() override;
   void printCOFFLoadConfig() override;
+  void printCOFFCLRHeader() override;
   void printCodeViewDebugInfo() override;
   void mergeCodeViewTypes(llvm::codeview::MergingTypeTableBuilder &CVIDs,
                           llvm::codeview::MergingTypeTableBuilder &CVTypes,
@@ -2749,4 +2750,77 @@ void COFFDumper::printCOFFTLSDirectory(
   W.printFlags("Characteristics", TlsTable->Characteristics,
                EnumStrings(ImageSectionCharacteristics),
                COFF::SectionCharacteristics(COFF::IMAGE_SCN_ALIGN_MASK));
+}
+
+namespace {
+
+struct Cor20Header {
+  support::ulittle32_t cb;
+  support::ulittle16_t MajorRuntimeVersion;
+  support::ulittle16_t MinorRuntimeVersion;
+  data_directory MetaData;
+  support::ulittle32_t Flags;
+  support::ulittle32_t EntryPointTokenOrRVA;
+  data_directory Resources;
+  data_directory StrongNameSignature;
+  data_directory CodeManagerTable;
+  data_directory VTableFixups;
+  data_directory ExportAddressTableJumps;
+  data_directory ManagedNativeHeader;
+};
+static_assert(sizeof(Cor20Header) == 72, "IMAGE_COR20_HEADER must be 72 bytes");
+
+constexpr EnumStringDef<uint32_t> Cor20FlagDefs[] = {
+    {{"ILONLY"}, 0x00000001},
+    {{"32BITREQUIRED"}, 0x00000002},
+    {{"IL_LIBRARY"}, 0x00000004},
+    {{"STRONGNAMESIGNED"}, 0x00000008},
+    {{"NATIVE_ENTRYPOINT"}, 0x00000010},
+    {{"TRACKDEBUGDATA"}, 0x00010000},
+    {{"32BITPREFERRED"}, 0x00020000},
+};
+constexpr auto Cor20Flags = BUILD_ENUM_STRINGS(Cor20FlagDefs);
+
+} // namespace
+
+void COFFDumper::printCOFFCLRHeader() {
+  const data_directory *Dir = Obj->getDataDirectory(COFF::CLR_RUNTIME_HEADER);
+  if (!Dir || Dir->RelativeVirtualAddress == 0 || Dir->Size == 0)
+    return;
+
+  ArrayRef<uint8_t> RawData;
+  if (Error E = Obj->getRvaAndSizeAsBytes(Dir->RelativeVirtualAddress,
+                                          Dir->Size, RawData))
+    reportError(std::move(E), Obj->getFileName());
+
+  if (RawData.size() < sizeof(Cor20Header)) {
+    reportUniqueWarning(
+        createStringError("CLR runtime header is truncated (%zu bytes)",
+                          RawData.size()));
+    return;
+  }
+
+  const auto *Hdr = reinterpret_cast<const Cor20Header *>(RawData.data());
+  DictScope D(W, "CLRHeader");
+  W.printHex("cb", Hdr->cb);
+  W.printNumber("MajorRuntimeVersion", Hdr->MajorRuntimeVersion);
+  W.printNumber("MinorRuntimeVersion", Hdr->MinorRuntimeVersion);
+
+  auto printCorDataDir = [&](StringRef Name, const data_directory &DD) {
+    DictScope DS(W, Name);
+    W.printHex("RVA", DD.RelativeVirtualAddress);
+    W.printHex("Size", DD.Size);
+  };
+
+  printCorDataDir("MetaData", Hdr->MetaData);
+  W.printFlags("Flags", static_cast<uint32_t>(Hdr->Flags),
+               EnumStrings(Cor20Flags));
+  W.printHex((Hdr->Flags & 0x00000010u) ? "EntryPointRVA" : "EntryPointToken",
+             Hdr->EntryPointTokenOrRVA);
+  printCorDataDir("Resources", Hdr->Resources);
+  printCorDataDir("StrongNameSignature", Hdr->StrongNameSignature);
+  printCorDataDir("CodeManagerTable", Hdr->CodeManagerTable);
+  printCorDataDir("VTableFixups", Hdr->VTableFixups);
+  printCorDataDir("ExportAddressTableJumps", Hdr->ExportAddressTableJumps);
+  printCorDataDir("ManagedNativeHeader", Hdr->ManagedNativeHeader);
 }

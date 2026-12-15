@@ -329,6 +329,10 @@ Dump raw contents of CodeView debug sections and records.
 Display the .reloc section.
 :::
 
+:::{option} --coff-clr-header
+Display the CLR runtime header (`IMAGE_COR20_HEADER`).
+:::
+
 :::{option} --coff-debug-directory
 Display the debug directory.
 :::
