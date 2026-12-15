@@ -64,6 +64,9 @@ from the [LLVM releases web site](https://llvm.org/releases/).
   `/driver:wdm`, and `/driver:uponly`).
 * `/Brepro` now emits a 36-byte SHA-256 `IMAGE_DEBUG_TYPE_REPRO` debug
   directory payload matching `link.exe`.
+* Added support for `/mapinfo:pdata` (including comma-separated `/mapinfo:`
+  arguments) and aligned `/mapinfo:exports` ordinal sorting and `NONAME`
+  formatting with `link.exe`.
 
 ### MinGW Improvements
 

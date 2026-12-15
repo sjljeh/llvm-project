@@ -262,7 +262,8 @@ struct Configuration {
   std::string mapFile;
 
   // Used for /mapinfo.
-  bool mapInfo = false;
+  bool mapInfoExports = false;
+  bool mapInfoPdata = false;
 
   // Used for /thinlto-index-only:
   llvm::StringRef thinLTOIndexOnlyArg;
