@@ -2837,16 +2837,18 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     Err(ctx) << "/dynamicbase:no is not compatible with "
              << machineToStr(config->machine);
 
+  bool isImportLibOnly = !args.hasArg(OPT_INPUT, OPT_wholearchive_file);
+
   // Handle /def before /export so /def takes precedence on conflicting export
   // specifications, matching link.exe.
   if (auto *arg = args.getLastArg(OPT_deffile)) {
     // parseModuleDefs mutates Config object.
-    ctx.symtab.parseModuleDefs(arg->getValue());
+    ctx.symtab.parseModuleDefs(arg->getValue(), isImportLibOnly);
     if (ctx.config.machine == ARM64X) {
       // MSVC ignores the /defArm64Native argument on non-ARM64X targets.
       // It is also ignored if the /def option is not specified.
       if (auto *arg = args.getLastArg(OPT_defarm64native))
-        ctx.hybridSymtab->parseModuleDefs(arg->getValue());
+        ctx.hybridSymtab->parseModuleDefs(arg->getValue(), isImportLibOnly);
     }
   }
 
@@ -2866,7 +2868,7 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   }
 
   // Handle generation of import library from a def file.
-  if (!args.hasArg(OPT_INPUT, OPT_wholearchive_file)) {
+  if (isImportLibOnly) {
     ctx.forEachSymtab([](SymbolTable &symtab) { symtab.fixupExports(); });
     if (!config->noimplib)
       createImportLibrary(/*asLib=*/true);

@@ -187,7 +187,7 @@ public:
 
   void fixupExports();
   void assignExportOrdinals();
-  void parseModuleDefs(StringRef path);
+  void parseModuleDefs(StringRef path, bool isImportLibOnly = false);
   void parseAlternateName(StringRef);
   void parseAligncomm(StringRef);
 
