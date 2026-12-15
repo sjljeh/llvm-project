@@ -34,3 +34,50 @@ static_assert(__is_empty(A4));
 static_assert(sizeof(WrapWrapNested) == 4);
 static_assert(__builtin_offsetof(WrapWrapNested, i) == 0);
 #endif
+
+struct BitfieldLead {
+  int bf : 1;
+  [[msvc::no_unique_address]] A a;
+};
+
+#ifdef ABI23
+static_assert(__builtin_offsetof(BitfieldLead, a) == 0);
+static_assert(sizeof(BitfieldLead) == 4);
+#else
+static_assert(__builtin_offsetof(BitfieldLead, a) == 4);
+static_assert(sizeof(BitfieldLead) == 8);
+#endif
+
+struct BitfieldLeadInt {
+  int bf : 3;
+  [[msvc::no_unique_address]] A a;
+  int x;
+};
+
+#ifdef ABI23
+static_assert(__builtin_offsetof(BitfieldLeadInt, a) == 0);
+static_assert(__builtin_offsetof(BitfieldLeadInt, x) == 4);
+static_assert(sizeof(BitfieldLeadInt) == 8);
+#else
+static_assert(__builtin_offsetof(BitfieldLeadInt, a) == 4);
+static_assert(__builtin_offsetof(BitfieldLeadInt, x) == 8);
+static_assert(sizeof(BitfieldLeadInt) == 12);
+#endif
+
+struct NonConsecutiveSameEmpty {
+  [[msvc::no_unique_address]] A a;
+  int x;
+  [[msvc::no_unique_address]] A b;
+  int y;
+  [[msvc::no_unique_address]] A c;
+};
+
+#ifdef ABI23
+static_assert(__builtin_offsetof(NonConsecutiveSameEmpty, b) == 1);
+static_assert(__builtin_offsetof(NonConsecutiveSameEmpty, c) == 2);
+static_assert(sizeof(NonConsecutiveSameEmpty) == 8);
+#else
+static_assert(__builtin_offsetof(NonConsecutiveSameEmpty, b) == 4);
+static_assert(__builtin_offsetof(NonConsecutiveSameEmpty, c) == 8);
+static_assert(sizeof(NonConsecutiveSameEmpty) == 12);
+#endif

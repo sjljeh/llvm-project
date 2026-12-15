@@ -276,17 +276,17 @@ namespace Empty {
     int y;
     [[msvc::no_unique_address]] A c;
   };
-  static_assert(sizeof(EmptyWithNonzeroDSize) == 8);
+  static_assert(sizeof(EmptyWithNonzeroDSize) == 12);
 
   // CHECK:*** Dumping AST Record Layout
   // CHECK:          0 | struct Empty::EmptyWithNonzeroDSize
   // CHECK-NEXT:     0 |   struct Empty::A a (empty)
   // CHECK-NEXT:     0 |   int x
-  // CHECK-NEXT:     1 |   struct Empty::A b (empty)
+  // CHECK-NEXT:     4 |   struct Empty::A b (empty)
   // CHECK-NEXT:     4 |   int y
-  // CHECK-NEXT:     2 |   struct Empty::A c (empty)
-  // CHECK-NEXT:       | [sizeof=8,  align=4,
-  // CHECK-NEXT:       |  nvsize=8, nvalign=4]
+  // CHECK-NEXT:     8 |   struct Empty::A c (empty)
+  // CHECK-NEXT:       | [sizeof=12, align=4,
+  // CHECK-NEXT:       |  nvsize=12, nvalign=4]
 
   struct EmptyWithNonzeroDSizeNonPOD {
     ~EmptyWithNonzeroDSizeNonPOD();
@@ -296,17 +296,17 @@ namespace Empty {
     int y;
     [[msvc::no_unique_address]] A c;
   };
-  static_assert(sizeof(EmptyWithNonzeroDSizeNonPOD) == 8);
+  static_assert(sizeof(EmptyWithNonzeroDSizeNonPOD) == 12);
 
   // CHECK:*** Dumping AST Record Layout
   // CHECK:          0 | struct Empty::EmptyWithNonzeroDSizeNonPOD
   // CHECK-NEXT:     0 |   struct Empty::A a (empty)
   // CHECK-NEXT:     0 |   int x
-  // CHECK-NEXT:     1 |   struct Empty::A b (empty)
+  // CHECK-NEXT:     4 |   struct Empty::A b (empty)
   // CHECK-NEXT:     4 |   int y
-  // CHECK-NEXT:     2 |   struct Empty::A c (empty)
-  // CHECK-NEXT:       | [sizeof=8, align=4,
-  // CHECK-NEXT:       |  nvsize=8, nvalign=4]
+  // CHECK-NEXT:     8 |   struct Empty::A c (empty)
+  // CHECK-NEXT:       | [sizeof=12, align=4,
+  // CHECK-NEXT:       |  nvsize=12, nvalign=4]
 }
 
 namespace POD {
@@ -491,4 +491,176 @@ namespace ZeroSize {
   // CHECK:           | [sizeof=4, align=4,
   // CHECK:           |  nvsize=4, nvalign=4]
 
+}
+
+namespace ConsecutiveEmpty {
+  struct EmptyTag {};
+
+  struct SimpleTwoEmpty {
+    int x;
+    [[msvc::no_unique_address]] EmptyTag e1;
+    [[msvc::no_unique_address]] EmptyTag e2;
+    int y;
+  };
+  static_assert(sizeof(SimpleTwoEmpty) == 8);
+  static_assert(__builtin_offsetof(SimpleTwoEmpty, x) == 0);
+  static_assert(__builtin_offsetof(SimpleTwoEmpty, e1) == 0);
+  static_assert(__builtin_offsetof(SimpleTwoEmpty, e2) == 4);
+  static_assert(__builtin_offsetof(SimpleTwoEmpty, y) == 4);
+
+  // CHECK:*** Dumping AST Record Layout
+  // CHECK:         0 | struct ConsecutiveEmpty::SimpleTwoEmpty
+  // CHECK-NEXT:    0 |   int x
+  // CHECK-NEXT:    0 |   struct ConsecutiveEmpty::EmptyTag e1 (empty)
+  // CHECK-NEXT:    4 |   struct ConsecutiveEmpty::EmptyTag e2 (empty)
+  // CHECK-NEXT:    4 |   int y
+  // CHECK-NEXT:      | [sizeof=8, align=4,
+  // CHECK-NEXT:      |  nvsize=8, nvalign=4]
+
+  struct RichStruct {
+    unsigned int a : 5;
+    unsigned int b : 11;
+    unsigned int : 0;
+    unsigned int c : 7;
+    union {
+      int i;
+      float f;
+      struct { unsigned short lo, hi; };
+    };
+    struct Nested { int x; double y; } nested;
+    [[msvc::no_unique_address]] EmptyTag tag1;
+    [[msvc::no_unique_address]] EmptyTag tag2;
+    int tail;
+  };
+  static_assert(sizeof(RichStruct) == 40);
+  static_assert(__builtin_offsetof(RichStruct, nested) == 16);
+  static_assert(__builtin_offsetof(RichStruct, tag1) == 8);
+  static_assert(__builtin_offsetof(RichStruct, tag2) == 32);
+  static_assert(__builtin_offsetof(RichStruct, tail) == 36);
+
+  // CHECK:*** Dumping AST Record Layout
+  // CHECK:         0 | struct ConsecutiveEmpty::RichStruct
+  // CHECK:        16 |   struct ConsecutiveEmpty::RichStruct::Nested nested
+  // CHECK:         8 |   struct ConsecutiveEmpty::EmptyTag tag1 (empty)
+  // CHECK-NEXT:   32 |   struct ConsecutiveEmpty::EmptyTag tag2 (empty)
+  // CHECK-NEXT:   36 |   int tail
+  // CHECK-NEXT:      | [sizeof=40, align=8,
+  // CHECK-NEXT:      |  nvsize=40, nvalign=8]
+
+  struct NonConsecutiveSame {
+    [[msvc::no_unique_address]] EmptyTag a;
+    int x;
+    [[msvc::no_unique_address]] EmptyTag b;
+    [[msvc::no_unique_address]] EmptyTag c;
+    int y;
+  };
+  static_assert(sizeof(NonConsecutiveSame) == 8);
+  static_assert(__builtin_offsetof(NonConsecutiveSame, a) == 0);
+  static_assert(__builtin_offsetof(NonConsecutiveSame, x) == 0);
+  static_assert(__builtin_offsetof(NonConsecutiveSame, b) == 4);
+  static_assert(__builtin_offsetof(NonConsecutiveSame, c) == 5);
+  static_assert(__builtin_offsetof(NonConsecutiveSame, y) == 4);
+
+  // CHECK:*** Dumping AST Record Layout
+  // CHECK:         0 | struct ConsecutiveEmpty::NonConsecutiveSame
+  // CHECK-NEXT:    0 |   struct ConsecutiveEmpty::EmptyTag a (empty)
+  // CHECK-NEXT:    0 |   int x
+  // CHECK-NEXT:    4 |   struct ConsecutiveEmpty::EmptyTag b (empty)
+  // CHECK-NEXT:    5 |   struct ConsecutiveEmpty::EmptyTag c (empty)
+  // CHECK-NEXT:    4 |   int y
+  // CHECK-NEXT:      | [sizeof=8, align=4,
+  // CHECK-NEXT:      |  nvsize=8, nvalign=4]
+
+  struct BitfieldLeadEmpty {
+    int bf : 3;
+    [[msvc::no_unique_address]] EmptyTag a;
+    int x;
+  };
+  static_assert(sizeof(BitfieldLeadEmpty) == 12);
+  static_assert(__builtin_offsetof(BitfieldLeadEmpty, a) == 4);
+  static_assert(__builtin_offsetof(BitfieldLeadEmpty, x) == 8);
+
+  // CHECK:*** Dumping AST Record Layout
+  // CHECK:         0 | struct ConsecutiveEmpty::BitfieldLeadEmpty
+  // CHECK-NEXT:  0:0-2 |   int bf
+  // CHECK-NEXT:    4 |   struct ConsecutiveEmpty::EmptyTag a (empty)
+  // CHECK-NEXT:    8 |   int x
+  // CHECK-NEXT:      | [sizeof=12, align=4,
+  // CHECK-NEXT:      |  nvsize=12, nvalign=4]
+
+  struct BitfieldLeadTwoEmpty {
+    int bf : 3;
+    [[msvc::no_unique_address]] EmptyTag a;
+    [[msvc::no_unique_address]] EmptyTag b;
+    int x;
+  };
+  static_assert(sizeof(BitfieldLeadTwoEmpty) == 12);
+  static_assert(__builtin_offsetof(BitfieldLeadTwoEmpty, a) == 4);
+  static_assert(__builtin_offsetof(BitfieldLeadTwoEmpty, b) == 5);
+  static_assert(__builtin_offsetof(BitfieldLeadTwoEmpty, x) == 8);
+
+  // CHECK:*** Dumping AST Record Layout
+  // CHECK:         0 | struct ConsecutiveEmpty::BitfieldLeadTwoEmpty
+  // CHECK-NEXT:  0:0-2 |   int bf
+  // CHECK-NEXT:    4 |   struct ConsecutiveEmpty::EmptyTag a (empty)
+  // CHECK-NEXT:    5 |   struct ConsecutiveEmpty::EmptyTag b (empty)
+  // CHECK-NEXT:    8 |   int x
+  // CHECK-NEXT:      | [sizeof=12, align=4,
+  // CHECK-NEXT:      |  nvsize=12, nvalign=4]
+
+  struct EmptyWrap {
+    [[msvc::no_unique_address]] EmptyTag e;
+  };
+  struct BitfieldLeadWrap {
+    int bf : 3;
+    [[msvc::no_unique_address]] EmptyWrap a;
+    int x;
+  };
+  static_assert(sizeof(BitfieldLeadWrap) == 12);
+  static_assert(__builtin_offsetof(BitfieldLeadWrap, a) == 4);
+  static_assert(__builtin_offsetof(BitfieldLeadWrap, x) == 8);
+
+  // CHECK:*** Dumping AST Record Layout
+  // CHECK:         0 | struct ConsecutiveEmpty::BitfieldLeadWrap
+  // CHECK-NEXT:  0:0-2 |   int bf
+  // CHECK-NEXT:    4 |   struct ConsecutiveEmpty::EmptyWrap a (empty)
+  // CHECK-NEXT:    4 |     struct ConsecutiveEmpty::EmptyTag e (empty)
+  // CHECK-NEXT:    8 |   int x
+  // CHECK-NEXT:      | [sizeof=12, align=4,
+  // CHECK-NEXT:      |  nvsize=12, nvalign=4]
+
+  struct ZeroWidthBitfieldLead {
+    int : 0;
+    [[msvc::no_unique_address]] EmptyTag e;
+    int b;
+  };
+  static_assert(sizeof(ZeroWidthBitfieldLead) == 8);
+  static_assert(__builtin_offsetof(ZeroWidthBitfieldLead, e) == 0);
+  static_assert(__builtin_offsetof(ZeroWidthBitfieldLead, b) == 4);
+
+  struct EmptyTag2 {};
+  struct AlternatingEmpty {
+    [[msvc::no_unique_address]] EmptyTag a;
+    [[msvc::no_unique_address]] EmptyTag2 b;
+    [[msvc::no_unique_address]] EmptyTag c;
+    [[msvc::no_unique_address]] EmptyTag2 d;
+    int x;
+  };
+  static_assert(sizeof(AlternatingEmpty) == 4);
+  static_assert(__builtin_offsetof(AlternatingEmpty, a) == 0);
+  static_assert(__builtin_offsetof(AlternatingEmpty, b) == 0);
+  static_assert(__builtin_offsetof(AlternatingEmpty, c) == 1);
+  static_assert(__builtin_offsetof(AlternatingEmpty, d) == 2);
+  static_assert(__builtin_offsetof(AlternatingEmpty, x) == 0);
+
+  struct BaseChar {
+    char c;
+  };
+  struct BaseCharIntEmpty : BaseChar {
+    int y;
+    [[msvc::no_unique_address]] EmptyTag e;
+  };
+  static_assert(sizeof(BaseCharIntEmpty) == 8);
+  static_assert(__builtin_offsetof(BaseCharIntEmpty, y) == 4);
+  static_assert(__builtin_offsetof(BaseCharIntEmpty, e) == 4);
 }
