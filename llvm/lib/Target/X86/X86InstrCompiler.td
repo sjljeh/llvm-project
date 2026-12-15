@@ -310,6 +310,27 @@ def MORESTACK_RET: I<0, Pseudo, (outs), (ins), "", []>;
 def MORESTACK_RET_RESTORE_R10 : I<0, Pseudo, (outs), (ins), "", []>;
 }
 
+// Pseudo instructions for reading the architectural base/frame pointer (e.g.
+// from llvm.localaddress / llvm.frameaddress). Keeping these distinct from raw
+// COPY of RBX/ESI/RBP/EBP until X86FrameLowering::spillFPBP prevents
+// MachineCSE, RegisterCoalescer, and spillFPBP from confusing real FP/BP reads
+// with inline-asm definitions of the same physical register.
+def X86readbaseptr  : SDNode<"X86ISD::READ_BASE_PTR",
+                             SDTypeProfile<1, 0, [SDTCisInt<0>]>, []>;
+def X86readframeptr : SDNode<"X86ISD::READ_FRAME_PTR",
+                             SDTypeProfile<1, 0, [SDTCisInt<0>]>, []>;
+let isPseudo = 1, hasSideEffects = 0, isReMaterializable = 0,
+    SchedRW = [WriteMove] in {
+def READ_BASE_PTR32  : I<0, Pseudo, (outs GR32:$dst), (ins), "",
+                         [(set GR32:$dst, (X86readbaseptr))]>;
+def READ_BASE_PTR64  : I<0, Pseudo, (outs GR64:$dst), (ins), "",
+                         [(set GR64:$dst, (X86readbaseptr))]>;
+def READ_FRAME_PTR32 : I<0, Pseudo, (outs GR32:$dst), (ins), "",
+                         [(set GR32:$dst, (X86readframeptr))]>;
+def READ_FRAME_PTR64 : I<0, Pseudo, (outs GR64:$dst), (ins), "",
+                         [(set GR64:$dst, (X86readframeptr))]>;
+}
+
 //===----------------------------------------------------------------------===//
 // Alias Instructions
 //===----------------------------------------------------------------------===//

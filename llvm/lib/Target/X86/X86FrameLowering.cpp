@@ -4752,6 +4752,53 @@ void X86FrameLowering::saveAndRestoreFPBPUsingSP(
   int SPAdjust = computeFPBPAlignmentGap(MF, RC, NumRegs);
 
   spillFPBPUsingSP(MF, BeforeMI, FP, BP, SPAdjust);
+
+  // If any READ_BASE_PTR / READ_FRAME_PTR pseudo was scheduled inside
+  // [BeforeMI, AfterMI] while BP/FP is clobbered, expand it to load the saved
+  // register value from the stack slot pushed by spillFPBPUsingSP.
+  bool ReserveCallFrame = hasReservedCallFrame(MF);
+  int64_t CallFrameOff = 0;
+  Register StackReg = TRI->getStackRegister();
+  if (STI.isTarget64BitILP32())
+    StackReg = Register(getX86SubSuperRegister(StackReg, 64));
+  unsigned BpSlotSize =
+      BP.isValid() ? TRI->getSpillSize(*TRI->getMinimalPhysRegClass(BP)) : 0;
+  for (auto It = BeforeMI, End = std::next(AfterMI); It != End;) {
+    MachineInstr &CurMI = *It++;
+    if (!ReserveCallFrame) {
+      if (TII.isFrameSetup(CurMI)) {
+        uint64_t Amt = alignTo(TII.getFrameSize(CurMI), getStackAlign());
+        uint64_t InternalAmt =
+            TII.getFrameSize(CurMI) ? TII.getFrameAdjustment(CurMI) : 0;
+        CallFrameOff += static_cast<int64_t>(Amt - InternalAmt);
+        continue;
+      }
+      if (CurMI.getOpcode() == TII.getCallFrameDestroyOpcode()) {
+        uint64_t Amt = alignTo(TII.getFrameSize(CurMI), getStackAlign());
+        uint64_t InternalAmt = TII.getFrameAdjustment(CurMI);
+        CallFrameOff -= static_cast<int64_t>(Amt - InternalAmt);
+        continue;
+      }
+    }
+    unsigned Opc = CurMI.getOpcode();
+    bool IsBPRead = Opc == X86::READ_BASE_PTR32 || Opc == X86::READ_BASE_PTR64;
+    bool IsFPRead =
+        Opc == X86::READ_FRAME_PTR32 || Opc == X86::READ_FRAME_PTR64;
+    if ((IsBPRead && SpillBP) || (IsFPRead && SpillFP)) {
+      int64_t Offset = SPAdjust + CallFrameOff + (IsFPRead ? BpSlotSize : 0);
+      unsigned LoadOpc =
+          (Opc == X86::READ_BASE_PTR64 || Opc == X86::READ_FRAME_PTR64)
+              ? X86::MOV64rm
+              : X86::MOV32rm;
+      Register Dst = CurMI.getOperand(0).getReg();
+      MachineBasicBlock *MBB = CurMI.getParent();
+      addRegOffset(
+          BuildMI(*MBB, CurMI, CurMI.getDebugLoc(), TII.get(LoadOpc), Dst),
+          StackReg, Offset);
+      CurMI.eraseFromParent();
+    }
+  }
+
   restoreFPBPUsingSP(MF, AfterMI, FP, BP, SPAdjust);
 }
 
@@ -4774,21 +4821,43 @@ bool X86FrameLowering::skipSpillFPBP(
   return false;
 }
 
-static bool isFPBPAccess(const MachineInstr &MI, Register FP, Register BP,
-                         const TargetRegisterInfo *TRI, bool &AccessFP,
-                         bool &AccessBP) {
-  AccessFP = AccessBP = false;
-  if (FP) {
-    if (MI.findRegisterUseOperandIdx(FP, TRI, false) != -1 ||
-        MI.findRegisterDefOperandIdx(FP, TRI, false, true) != -1)
-      AccessFP = true;
+static bool modifiesFPBPReg(const MachineInstr &MI, Register Reg,
+                            const TargetRegisterInfo *TRI) {
+  return Reg && MI.findRegisterDefOperandIdx(Reg, TRI, /*isDead=*/false,
+                                             /*Overlap=*/true) != -1;
+}
+
+static bool hasLiveFPBPRegDef(const MachineInstr &MI, Register Reg,
+                              const TargetRegisterInfo *TRI) {
+  if (!Reg)
+    return false;
+  for (const MachineOperand &MO : MI.operands()) {
+    if (!MO.isReg() || !MO.isDef() || MO.isDead())
+      continue;
+    Register MOReg = MO.getReg();
+    if (MOReg && TRI->regsOverlap(MOReg, Reg))
+      return true;
   }
-  if (BP) {
-    if (MI.findRegisterUseOperandIdx(BP, TRI, false) != -1 ||
-        MI.findRegisterDefOperandIdx(BP, TRI, false, true) != -1)
-      AccessBP = true;
+  return false;
+}
+
+static bool usesFPBPReg(const MachineInstr &MI, Register Reg,
+                        const TargetRegisterInfo *TRI) {
+  return Reg && MI.findRegisterUseOperandIdx(Reg, TRI, /*isKill=*/false) != -1;
+}
+
+static bool clobbersFPBPRegByMask(const MachineInstr &MI, Register Reg,
+                                  const TargetRegisterInfo *TRI) {
+  if (!Reg)
+    return false;
+  for (const MachineOperand &MO : MI.operands()) {
+    if (!MO.isRegMask())
+      continue;
+    for (MCPhysReg SubReg : TRI->subregs_inclusive(Reg))
+      if (MO.clobbersPhysReg(SubReg))
+        return true;
   }
-  return AccessFP || AccessBP;
+  return false;
 }
 
 // Invoke instruction has been lowered to normal function call. We try to figure
@@ -4877,8 +4946,34 @@ void X86FrameLowering::spillFPBP(MachineFunction &MF) const {
     if (!X86FI->getBPClobberedByCall())
       BP = 0;
   }
-  if (!FP && !BP)
+  auto ExpandRemainingFPBPReads = [&]() {
+    for (MachineBasicBlock &MBB : MF) {
+      for (MachineInstr &MI : llvm::make_early_inc_range(MBB)) {
+        unsigned Opc = MI.getOpcode();
+        Register Src;
+        unsigned MovOpc = 0;
+        if (Opc == X86::READ_BASE_PTR32 || Opc == X86::READ_BASE_PTR64) {
+          Src = TRI->getBaseRegister();
+          MovOpc = Opc == X86::READ_BASE_PTR64 ? X86::MOV64rr : X86::MOV32rr;
+        } else if (Opc == X86::READ_FRAME_PTR32 ||
+                   Opc == X86::READ_FRAME_PTR64) {
+          Src = TRI->getPtrSizedFrameRegister(MF);
+          MovOpc = Opc == X86::READ_FRAME_PTR64 ? X86::MOV64rr : X86::MOV32rr;
+        } else {
+          continue;
+        }
+        Register Dst = MI.getOperand(0).getReg();
+        if (Dst != Src)
+          BuildMI(MBB, MI, MI.getDebugLoc(), TII.get(MovOpc), Dst).addReg(Src);
+        MI.eraseFromParent();
+      }
+    }
+  };
+
+  if (!FP && !BP) {
+    ExpandRemainingFPBPReads();
     return;
+  }
 
   for (MachineBasicBlock &MBB : MF) {
     bool InsideEHLabels = false;
@@ -4887,6 +4982,31 @@ void X86FrameLowering::spillFPBP(MachineFunction &MF) const {
     if (TermMI == MBB.begin())
       continue;
     MI = *(std::prev(TermMI));
+
+    auto IsScanBoundary = [&](const MachineInstr &I) {
+      return I.getFlag(MachineInstr::MIFlag::FrameSetup) ||
+             I.getFlag(MachineInstr::MIFlag::FrameDestroy) ||
+             isInvoke(I, InsideEHLabels) ||
+             I.getOpcode() == X86::LCMPXCHG16B_SAVE_RBX ||
+             I.getOpcode() == TargetOpcode::EH_LABEL;
+    };
+
+    // Return true if FromMI's use of Reg consumes a live (non-dead) definition
+    // earlier in this basic block rather than reading the real FP/BP register.
+    auto HasPrecedingLiveDef = [&](MachineBasicBlock::reverse_iterator FromMI,
+                                   Register Reg) -> bool {
+      if (!Reg)
+        return false;
+      for (auto It = std::next(FromMI); It != ME; ++It) {
+        if (IsScanBoundary(*It))
+          return false;
+        if (modifiesFPBPReg(*It, Reg, TRI))
+          return hasLiveFPBPRegDef(*It, Reg, TRI);
+        if (It->isCall() && clobbersFPBPRegByMask(*It, Reg, TRI))
+          return false;
+      }
+      return false;
+    };
 
     while (MI != ME) {
       // Skip frame setup/destroy instructions.
@@ -4905,9 +5025,16 @@ void X86FrameLowering::spillFPBP(MachineFunction &MF) const {
         continue;
       }
 
-      bool AccessFP, AccessBP;
-      // Check if fp or bp is used in MI.
-      if (!isFPBPAccess(*MI, FP, BP, TRI, AccessFP, AccessBP)) {
+      auto IsSpillRelevant = [&](MachineBasicBlock::reverse_iterator It) {
+        return modifiesFPBPReg(*It, FP, TRI) || modifiesFPBPReg(*It, BP, TRI) ||
+               (usesFPBPReg(*It, FP, TRI) && HasPrecedingLiveDef(It, FP)) ||
+               (usesFPBPReg(*It, BP, TRI) && HasPrecedingLiveDef(It, BP));
+      };
+
+      // Skip instructions that neither modify FP/BP nor consume a live
+      // preceding clobber/def (such as read-only llvm.frameaddress or
+      // llvm.localaddress accesses).
+      if (!IsSpillRelevant(MI)) {
         ++MI;
         continue;
       }
@@ -4918,26 +5045,27 @@ void X86FrameLowering::spillFPBP(MachineFunction &MF) const {
       bool SpillFP = false, SpillBP = false;
       auto DefMI = MI, KillMI = MI;
       do {
-        SpillFP |= AccessFP;
-        SpillBP |= AccessBP;
+        bool CurDefFP = modifiesFPBPReg(*MI, FP, TRI);
+        bool CurDefBP = modifiesFPBPReg(*MI, BP, TRI);
+        SpillFP |= CurDefFP;
+        SpillBP |= CurDefBP;
 
-        // Maintain FPLive and BPLive.
-        if (FPLive && MI->findRegisterDefOperandIdx(FP, TRI, false, true) != -1)
+        // Maintain FPLive and BPLive, only propagating backwards for uses
+        // backed by a preceding live def (never for read-only FP/BP accesses).
+        if (FPLive && CurDefFP)
           FPLive = false;
-        if (FP && MI->findRegisterUseOperandIdx(FP, TRI, false) != -1)
+        if (usesFPBPReg(*MI, FP, TRI) && HasPrecedingLiveDef(MI, FP))
           FPLive = true;
-        if (BPLive && MI->findRegisterDefOperandIdx(BP, TRI, false, true) != -1)
+        if (BPLive && CurDefBP)
           BPLive = false;
-        if (BP && MI->findRegisterUseOperandIdx(BP, TRI, false) != -1)
+        if (usesFPBPReg(*MI, BP, TRI) && HasPrecedingLiveDef(MI, BP))
           BPLive = true;
 
         DefMI = MI++;
-      } while ((MI != ME) &&
-               (FPLive || BPLive ||
-                isFPBPAccess(*MI, FP, BP, TRI, AccessFP, AccessBP)));
+      } while ((MI != ME) && !IsScanBoundary(*MI) &&
+               (FPLive || BPLive || IsSpillRelevant(MI)));
 
-      // Don't need to save/restore if FP is accessed through llvm.frameaddress.
-      if (FPLive && !SpillBP)
+      if (!SpillFP && !SpillBP)
         continue;
 
       // If the bp is clobbered by a call, we should save and restore outside of
@@ -4963,10 +5091,72 @@ void X86FrameLowering::spillFPBP(MachineFunction &MF) const {
         }
       }
 
+      // Ensure [DefMI, KillMI] does not straddle an unbalanced call frame
+      // setup/destroy pair that actually adjusts SP (e.g. when a call-argument
+      // COPY from BP/FP was sunk past ADJCALLSTACKDOWN), which would save and
+      // restore FP/BP at different SP offsets.
+      {
+        auto AdjustsCallFrameSP = [&](const MachineInstr &I) {
+          return TII.getFrameSize(I) != 0 || TII.getFrameAdjustment(I) != 0;
+        };
+        Register StackReg = TRI->getStackRegister();
+        MachineBasicBlock::iterator DefFwd(&*DefMI);
+        MachineBasicBlock::iterator KillFwd(&*KillMI);
+        int FrameDepth = 0;
+        MachineBasicBlock::iterator LastUnmatchedSetup = MBB.end();
+        bool DefInsideCallFrame = false;
+        for (auto It = DefFwd, End = std::next(KillFwd); It != End; ++It) {
+          if (TII.isFrameSetup(*It) && AdjustsCallFrameSP(*It)) {
+            ++FrameDepth;
+            LastUnmatchedSetup = It;
+          } else if (It->getOpcode() == TII.getCallFrameDestroyOpcode() &&
+                     AdjustsCallFrameSP(*It)) {
+            if (FrameDepth > 0)
+              --FrameDepth;
+            else
+              DefInsideCallFrame = true;
+          }
+        }
+        if (DefInsideCallFrame) {
+          while (DefMI != ME && !TII.isFrameSetup(*DefMI))
+            ++DefMI;
+          MI = std::next(DefMI);
+        }
+        if (FrameDepth > 0) {
+          bool CanMoveSetup = FrameDepth == 1 && LastUnmatchedSetup != MBB.end();
+          if (CanMoveSetup) {
+            for (auto It = std::next(LastUnmatchedSetup),
+                      End = std::next(KillFwd);
+                 It != End; ++It) {
+              if (It->isCall() || TII.isFrameInstr(*It) ||
+                  It->readsRegister(StackReg, TRI) ||
+                  It->modifiesRegister(StackReg, TRI)) {
+                CanMoveSetup = false;
+                break;
+              }
+            }
+          }
+          if (CanMoveSetup) {
+            MBB.splice(std::next(KillFwd), &MBB, LastUnmatchedSetup);
+          } else {
+            while (KillMI != MBB.rbegin() && FrameDepth > 0) {
+              --KillMI;
+              if (TII.isFrameSetup(*KillMI) && AdjustsCallFrameSP(*KillMI))
+                ++FrameDepth;
+              else if (KillMI->getOpcode() == TII.getCallFrameDestroyOpcode() &&
+                       AdjustsCallFrameSP(*KillMI))
+                --FrameDepth;
+            }
+          }
+        }
+      }
+
       checkInterferedAccess(MF, DefMI, KillMI, SpillFP, SpillBP);
 
       // Call target function to spill and restore FP and BP registers.
       saveAndRestoreFPBPUsingSP(MF, &(*DefMI), &(*KillMI), SpillFP, SpillBP);
     }
   }
+
+  ExpandRemainingFPBPReads();
 }
