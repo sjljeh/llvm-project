@@ -37,12 +37,9 @@
 ; OBJ-NEXT:   ]
 ; OBJ-NEXT:   VarName: p
 ; OBJ-NEXT: }
-; OBJ-NEXT: DefRangeRegisterRelSym {
-; OBJ-NEXT:   Kind: S_DEFRANGE_REGISTER_REL (0x1145)
-; OBJ-NEXT:   BaseRegister: ARM_SP (0x17)
-; OBJ-NEXT:   HasSpilledUDTMember: No
-; OBJ-NEXT:   OffsetInParent: 0
-; OBJ-NEXT:   BasePointerOffset: 12
+; OBJ-NEXT: DefRangeFramePointerRelSym {
+; OBJ-NEXT:   Kind: S_DEFRANGE_FRAMEPOINTER_REL (0x1142)
+; OBJ-NEXT:   Offset: 12
 ; OBJ-NEXT:   LocalVariableAddrRange {
 ; OBJ-NEXT:     OffsetStart: .text+0x8
 ; OBJ-NEXT:     ISectStart: 0x0
