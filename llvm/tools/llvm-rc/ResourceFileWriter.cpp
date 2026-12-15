@@ -72,12 +72,6 @@ static Error checkNumberFits(uint32_t Number, const Twine &FieldName) {
   return checkNumberFits(Number, sizeof(FitType) * 8, FieldName);
 }
 
-static Error checkRCInt(RCInt Number, const Twine &FieldName) {
-  if (Number.isLong())
-    return Error::success();
-  return checkNumberFits<uint16_t>(Number, FieldName);
-}
-
 static Error checkIntOrString(IntOrString Value, const Twine &FieldName) {
   if (!Value.isInt())
     return Error::success();
@@ -671,7 +665,8 @@ Error ResourceFileWriter::writeDataElements(
 
     const auto &Elem = Data[I];
     if (Elem.isInt()) {
-      RETURN_IF_ERROR(checkRCInt(Elem.getInt(), Twine("Number in ") + Context));
+      // rc.exe truncates non-long integer literals in RCDATA/user data to 16
+      // bits.
       writeRCInt(Elem.getInt());
       continue;
     }
@@ -1788,10 +1783,10 @@ Error ResourceFileWriter::writeVersionInfoValue(const VersionInfoValue &Val) {
   // number of bytes taken by these integers.
   //
   // If strings are to be written: characters are always WORDs.
-  // Moreover, '\0' character is written after the last string, and between
-  // every two strings separated by comma (if strings are not comma-separated,
-  // they're simply concatenated). ValueLength is equal to the number of WORDs
-  // written (that is, half of the bytes written).
+  // Adjacent strings without a separating comma are concatenated; comma-
+  // separated string groups are each NUL-terminated. Empty string groups
+  // ("" or "\0") are omitted completely (wValueLength = 0), matching rc.exe.
+  // ValueLength is equal to the number of WORDs written (half of the bytes).
   //
   // Ref: msdn.microsoft.com/en-us/library/windows/desktop/ms646994.aspx
   bool HasStrings = false, HasInts = false;
@@ -1811,18 +1806,32 @@ Error ResourceFileWriter::writeVersionInfoValue(const VersionInfoValue &Val) {
   padStream(sizeof(uint32_t));
 
   auto DataLoc = tell();
-  for (size_t Id = 0; Id < Val.Values.size(); ++Id) {
-    auto &Item = Val.Values[Id];
-    if (Item.isInt()) {
-      auto Value = Item.getInt();
-      RETURN_IF_ERROR(checkRCInt(Value, "VERSIONINFO integer value"));
-      writeRCInt(Value);
-      continue;
+  if (HasInts) {
+    for (const auto &Item : Val.Values) {
+      // rc.exe truncates non-long integer values in VERSIONINFO to 16 bits.
+      writeRCInt(Item.getInt());
     }
-
-    bool WriteTerminator =
-        Id == Val.Values.size() - 1 || Val.HasPrecedingComma[Id + 1];
-    RETURN_IF_ERROR(writeCString(Item.getString(), WriteTerminator));
+  } else {
+    SmallVector<UTF16, 128> Group;
+    auto FlushGroup = [&]() {
+      if (Group.empty())
+        return;
+      for (UTF16 Ch : Group)
+        writeInt<uint16_t>(Ch);
+      writeInt<uint16_t>(0);
+      Group.clear();
+    };
+    for (size_t Id = 0; Id < Val.Values.size(); ++Id) {
+      if (Id > 0 && Val.HasPrecedingComma[Id])
+        FlushGroup();
+      SmallVector<UTF16, 128> Processed;
+      bool IsLongString;
+      RETURN_IF_ERROR(processString(
+          Val.Values[Id].getString(), NullHandlingMethod::CutAtNull,
+          IsLongString, Processed, ActiveCodePage, Params.EscapeCodePage));
+      Group.append(Processed.begin(), Processed.end());
+    }
+    FlushGroup();
   }
 
   auto CurLoc = tell();
@@ -1880,16 +1889,16 @@ Error ResourceFileWriter::writeVersionInfoBody(const RCResource *Base) {
   };
 
   auto FileVer = GetField(VersionInfoFixed::FtFileVersion);
-  RETURN_IF_ERROR(checkNumberFits<uint16_t>(*llvm::max_element(FileVer),
-                                            "FILEVERSION fields"));
-  FixedInfo.FileVersionMS = (FileVer[0] << 16) | FileVer[1];
-  FixedInfo.FileVersionLS = (FileVer[2] << 16) | FileVer[3];
+  FixedInfo.FileVersionMS =
+      ((FileVer[0] & 0xffff) << 16) | (FileVer[1] & 0xffff);
+  FixedInfo.FileVersionLS =
+      ((FileVer[2] & 0xffff) << 16) | (FileVer[3] & 0xffff);
 
   auto ProdVer = GetField(VersionInfoFixed::FtProductVersion);
-  RETURN_IF_ERROR(checkNumberFits<uint16_t>(*llvm::max_element(ProdVer),
-                                            "PRODUCTVERSION fields"));
-  FixedInfo.ProductVersionMS = (ProdVer[0] << 16) | ProdVer[1];
-  FixedInfo.ProductVersionLS = (ProdVer[2] << 16) | ProdVer[3];
+  FixedInfo.ProductVersionMS =
+      ((ProdVer[0] & 0xffff) << 16) | (ProdVer[1] & 0xffff);
+  FixedInfo.ProductVersionLS =
+      ((ProdVer[2] & 0xffff) << 16) | (ProdVer[3] & 0xffff);
 
   FixedInfo.FileFlagsMask = GetField(VersionInfoFixed::FtFileFlagsMask)[0];
   FixedInfo.FileFlags = GetField(VersionInfoFixed::FtFileFlags)[0];
