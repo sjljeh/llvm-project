@@ -1025,8 +1025,9 @@ void WinCOFFWriter::recordRelocation(const MCFragment &F, const MCFixup &Fixup,
       // by Windows on ARM.  Empirical proof indicates that masm is able to
       // generate the relocations however the rest of the MSVC toolchain is
       // unable to handle it.
-      llvm_unreachable("unsupported relocation");
-      break;
+      --Reloc.Symb->Relocations;
+      getContext().reportError(Fixup.getLoc(), "unsupported relocation");
+      return;
     case COFF::IMAGE_REL_ARM_MOV32T:
       break;
     case COFF::IMAGE_REL_ARM_BRANCH20T:
