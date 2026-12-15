@@ -671,6 +671,8 @@ struct coff_load_configuration32 {
   support::ulittle32_t GuardXFGDispatchFunctionPointer;
   support::ulittle32_t GuardXFGTableDispatchFunctionPointer;
   support::ulittle32_t CastGuardOsDeterminedFailureMode;
+  support::ulittle32_t GuardMemcpyFunctionPointer;
+  support::ulittle32_t UmaFunctionPointers;
 };
 
 /// 64-bit load config (IMAGE_LOAD_CONFIG_DIRECTORY64)
@@ -729,6 +731,8 @@ struct coff_load_configuration64 {
   support::ulittle64_t GuardXFGDispatchFunctionPointer;
   support::ulittle64_t GuardXFGTableDispatchFunctionPointer;
   support::ulittle64_t CastGuardOsDeterminedFailureMode;
+  support::ulittle64_t GuardMemcpyFunctionPointer;
+  support::ulittle64_t UmaFunctionPointers;
 };
 
 struct chpe_metadata {
