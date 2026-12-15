@@ -22,12 +22,13 @@
 #define LLVM_TOOLS_LLVMRC_RESOURCESCRIPTCPPFILTER_H
 
 #include "llvm/ADT/StringRef.h"
+#include "llvm/Support/Error.h"
 
 #include <string>
 
 namespace llvm {
 
-std::string filterCppOutput(StringRef Input);
+Expected<std::string> filterCppOutput(StringRef Input);
 
 } // namespace llvm
 

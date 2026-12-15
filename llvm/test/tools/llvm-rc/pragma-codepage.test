@@ -1,0 +1,187 @@
+; Verify per-region #pragma code_page(...) handling (including 'default', hex
+; radix, inside resource blocks, and inside included .h files), CLI vs pragma
+; escape code page behavior, and pragma syntax validation.
+
+; RUN: rm -rf %t && split-file %s %t
+; RUN: %python -c "import pathlib; p = pathlib.Path(r'%t/multi.rc'); p.write_bytes(p.read_bytes().replace(b'CP1252_EURO_ACUTE', bytes([0x80, 0xe2])).replace(b'CP1252_COPY', bytes([0xa9])))"
+; RUN: llvm-rc -no-preprocess /C 1252 /FO %t/multi.res -- %t/multi.rc
+; RUN: llvm-readobj %t/multi.res | FileCheck %s --check-prefix=MULTI
+
+; MULTI:      Resource type (int): STRINGTABLE (ID 6)
+; MULTI:      Data size: 46
+; MULTI-NEXT: Data: (
+; MULTI-NEXT:   0000: 00000200 11041304 0200AC20 E2000200  |........... ....|
+; MULTI-NEXT:   0010: AC20E200 0100A900 00000000 00000000  |. ..............|
+; MULTI-NEXT:   0020: 00000000 00000000 00000000 0000      |..............|
+; MULTI-NEXT: )
+
+; Without /C, #pragma code_page(65001) decodes literal UTF-8 while narrow
+; escapes still use default CP1252 (\x80 -> U+20AC, \xE2 -> U+00E2).
+; RUN: llvm-rc -no-preprocess /FO %t/pragma-no-cli.res -- %t/pragma-no-cli.rc
+; RUN: llvm-readobj %t/pragma-no-cli.res | FileCheck %s --check-prefix=PRAGMA_NOCLI
+
+; PRAGMA_NOCLI:      Resource type (int): STRINGTABLE (ID 6)
+; PRAGMA_NOCLI:      Data size: 40
+; PRAGMA_NOCLI-NEXT: Data: (
+; PRAGMA_NOCLI-NEXT:   0000: 00000200 11041304 0200AC20 E2000000  |........... ....|
+; PRAGMA_NOCLI-NEXT:   0010: 00000000 00000000 00000000 00000000  |................|
+; PRAGMA_NOCLI-NEXT:   0020: 00000000 00000000                    |........|
+; PRAGMA_NOCLI-NEXT: )
+
+; Without /C, #pragma code_page(default) restores default CpAcp (ASCII-only),
+; while narrow escapes still use default CP1252.
+; RUN: not llvm-rc -no-preprocess /FO %t/multi-default.res -- %t/multi.rc 2>&1 | FileCheck %s --check-prefix=DEFAULT_FAIL
+; DEFAULT_FAIL: can't be interpreted in the current codepage
+
+; With /C 65001, escapes use CLI code page 65001 even inside #pragma code_page(1252).
+; RUN: %python -c "import pathlib; p = pathlib.Path(r'%t/cli65001.rc'); p.write_bytes(p.read_bytes().replace(b'CP1252_EURO_ACUTE', bytes([0x80, 0xe2])))"
+; RUN: llvm-rc -no-preprocess /C 65001 /FO %t/cli65001.res -- %t/cli65001.rc
+; RUN: llvm-readobj %t/cli65001.res | FileCheck %s --check-prefix=CLI65001
+
+; CLI65001:      Resource type (int): STRINGTABLE (ID 6)
+; CLI65001:      Data size: 40
+; CLI65001-NEXT: Data: (
+; CLI65001-NEXT:   0000: 00000200 AC20E200 0200FDFF FDFF0000  |..... ..........|
+; CLI65001-NEXT:   0010: 00000000 00000000 00000000 00000000  |................|
+; CLI65001-NEXT:   0020: 00000000 00000000                    |........|
+; CLI65001-NEXT: )
+
+; #pragma code_page(...) inside DIALOG, MENU, VERSIONINFO, STRINGTABLE blocks,
+; with hex radix (0xfde9), and inside included .h header line markers.
+; RUN: llvm-rc -no-preprocess /FO %t/inblock.res -- %t/inblock.rc
+; RUN: llvm-readobj %t/inblock.res | FileCheck %s --check-prefix=INBLOCK
+
+; INBLOCK:      Resource type (int): DIALOG (ID 5)
+; INBLOCK-NEXT: Resource name (int): 104
+; INBLOCK:      0020: {{.*}} 82006300
+; INBLOCK-NEXT: 0030: 61006600 E9000000 0000
+
+; INBLOCK:      Resource type (int): MENU (ID 4)
+; INBLOCK-NEXT: Resource name (int): 105
+; INBLOCK:      0000: 00000000 80000100 63006100 6600E900
+; INBLOCK-NEXT: 0010: 0000
+
+; INBLOCK:      Resource type (int): VERSIONINFO (ID 16)
+; INBLOCK-NEXT: Resource name (int): 106
+; INBLOCK:      00A0: 00000000 63006100 6600E900 0000
+
+; INBLOCK:      Resource type (int): STRINGTABLE (ID 6)
+; INBLOCK-NEXT: Resource name (int): 1
+; INBLOCK:      0000: 00000400 63006100 6600E900 04006300
+; INBLOCK-NEXT: 0010: 61006600 E9000000
+
+; Malformed #pragma code_page(...) directives are diagnosed.
+; RUN: not llvm-rc -no-preprocess /FO %t/bad-syntax.res -- %t/bad-syntax.rc 2>&1 | FileCheck %s --check-prefix=BAD_SYNTAX
+; BAD_SYNTAX: Invalid #pragma code_page directive
+
+; RUN: not llvm-rc -no-preprocess /FO %t/bad-range.res -- %t/bad-range.rc 2>&1 | FileCheck %s --check-prefix=BAD_RANGE
+; BAD_RANGE: Invalid code page: 70000
+
+; RUN: not llvm-rc -no-preprocess /FO %t/bad-zero.res -- %t/bad-zero.rc 2>&1 | FileCheck %s --check-prefix=BAD_ZERO
+; BAD_ZERO: Invalid code page: 0
+
+; RUN: not llvm-rc -no-preprocess /FO %t/bad-nonexistent.res -- %t/bad-nonexistent.rc 2>&1 | FileCheck %s --check-prefix=BAD_NONEXISTENT
+; BAD_NONEXISTENT: Invalid code page: 12345
+
+; Invalid UTF-8 bytes under /C 65001 substitute U+FFFD instead of dropping strings.
+; RUN: %python -c "open(r'%t/invalid-utf8.rc','wb').write(b'STRINGTABLE { 1 \"caf\xe9\" }\n')"
+; RUN: llvm-rc -no-preprocess /C 65001 /FO %t/invalid-utf8.res -- %t/invalid-utf8.rc
+; RUN: llvm-readobj %t/invalid-utf8.res | FileCheck %s --check-prefix=BAD_UTF8
+; BAD_UTF8:      Resource type (int): STRINGTABLE (ID 6)
+; BAD_UTF8-NEXT: Resource name (int): 1
+; BAD_UTF8:      0000: 00000400 63006100 6600FDFF 00000000
+
+; Non-pragma directives without whitespace after #pragma are ignored, not misparsed.
+; RUN: not llvm-rc -no-preprocess /FO %t/no-space.res -- %t/no-space.rc 2>&1 | FileCheck %s --check-prefix=DEFAULT_FAIL
+
+;--- multi.rc
+#pragma code_page(65001)
+STRINGTABLE {
+  1 "БГ"
+  2 "\x80\xE2"
+}
+#pragma code_page(1252) // western
+STRINGTABLE {
+  3 "CP1252_EURO_ACUTE"
+}
+#pragma code_page(default)
+STRINGTABLE {
+  4 "CP1252_COPY"
+}
+
+;--- pragma-no-cli.rc
+#pragma code_page(65001)
+STRINGTABLE {
+  1 "БГ"
+  2 "\x80\xE2"
+}
+
+;--- cli65001.rc
+#pragma code_page(1252)
+STRINGTABLE {
+  1 "CP1252_EURO_ACUTE"
+  2 "\x80\xE2"
+}
+
+;--- inblock.rc
+104 DIALOG 0, 0, 100, 50
+BEGIN
+#pragma code_page(0xfde9)
+  LTEXT "café", 1, 1, 1, 50, 10
+END
+#pragma code_page(default)
+
+105 MENU
+BEGIN
+#pragma code_page(65001)
+  MENUITEM "café", 1
+END
+#pragma code_page(default)
+
+106 VERSIONINFO
+BEGIN
+#pragma code_page(65001)
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "A", "café"
+    END
+  END
+END
+#pragma code_page(default)
+
+STRINGTABLE
+BEGIN
+#pragma code_page(65001)
+  1 "café"
+END
+#pragma code_page(default)
+
+# 1 "cp.h" 1
+#pragma code_page(65001)
+# 2 "inblock.rc" 2
+STRINGTABLE
+BEGIN
+  2 "café"
+END
+
+;--- bad-syntax.rc
+#pragma code_page(65001garbage)
+STRINGTABLE { 1 "a" }
+
+;--- bad-range.rc
+#pragma code_page(70000)
+STRINGTABLE { 1 "a" }
+
+;--- bad-zero.rc
+#pragma code_page(0)
+101 RCDATA { "abc" }
+
+;--- bad-nonexistent.rc
+#pragma code_page(12345)
+STRINGTABLE { 1 "a" }
+
+;--- no-space.rc
+#pragmacode_page(65001)
+STRINGTABLE { 1 "Б" }
