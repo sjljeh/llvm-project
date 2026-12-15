@@ -3770,19 +3770,23 @@ void MicrosoftCXXNameMangler::mangleType(const VectorType *T, Qualifiers Quals,
     } else if (!getASTContext().getLangOpts().isCompatibleWith(
                    LangOptions::ClangABI::Ver23) &&
                (Triple.getArch() == llvm::Triple::aarch64 ||
-                Triple.getArch() == llvm::Triple::aarch64_32) &&
+                Triple.getArch() == llvm::Triple::aarch64_32 ||
+                Triple.isARM() || Triple.isThumb()) &&
                ET && (Width == 64 || Width == 128) &&
                (T->getVectorKind() == VectorKind::Neon ||
                 T->getVectorKind() == VectorKind::NeonPoly)) {
       StringRef EltName;
       if (T->getVectorKind() == VectorKind::NeonPoly) {
         switch (ET->getKind()) {
+        case BuiltinType::SChar:
         case BuiltinType::UChar:
           EltName = "Poly8";
           break;
+        case BuiltinType::Short:
         case BuiltinType::UShort:
           EltName = "Poly16";
           break;
+        case BuiltinType::LongLong:
         case BuiltinType::ULong:
         case BuiltinType::ULongLong:
           EltName = "Poly64";
@@ -3836,7 +3840,8 @@ void MicrosoftCXXNameMangler::mangleType(const VectorType *T, Qualifiers Quals,
         }
       }
       if (!EltName.empty()) {
-        if (getASTContext().getLangOpts().ARM64AliasedNeonTypes) {
+        if (Triple.isARM() || Triple.isThumb() ||
+            getASTContext().getLangOpts().ARM64AliasedNeonTypes) {
           mangleArtificialTagType(TagTypeKind::Union,
                                   Width == 128 ? "__n128" : "__n64");
         } else {
