@@ -746,6 +746,13 @@ void ObjFile::handleComdatSelection(
     selection = leaderSelection = IMAGE_COMDAT_SELECT_ANY;
   }
 
+  // link.exe rejects an object that defines a COMDAT twice (LNK1179).
+  if (!ctx.config.mingw && leader->file == this) {
+    Err(ctx) << this << ": invalid or corrupt file: duplicate COMDAT '"
+             << leader->getName() << "'";
+    return;
+  }
+
   if ((selection == IMAGE_COMDAT_SELECT_ANY &&
        leaderSelection == IMAGE_COMDAT_SELECT_LARGEST) ||
       (selection == IMAGE_COMDAT_SELECT_LARGEST &&
@@ -766,6 +773,14 @@ void ObjFile::handleComdatSelection(
                             leaderSelection == IMAGE_COMDAT_SELECT_ANY))) {
     leaderSelection = selection = IMAGE_COMDAT_SELECT_SAME_SIZE;
   }
+
+  // link.exe also takes "largest" over any other selection that follows it,
+  // and after anything but "no duplicates".
+  if (!ctx.config.mingw && selection != leaderSelection &&
+      (leaderSelection == IMAGE_COMDAT_SELECT_LARGEST ||
+       (selection == IMAGE_COMDAT_SELECT_LARGEST &&
+        leaderSelection != IMAGE_COMDAT_SELECT_NODUPLICATES)))
+    leaderSelection = selection = IMAGE_COMDAT_SELECT_LARGEST;
 
   // Other than that, comdat selections must match.  This is a bit more
   // strict than link.exe which allows merging "any" and "largest" if "any"
@@ -827,12 +842,14 @@ void ObjFile::handleComdatSelection(
     if (leaderChunk->getSize() < getSection(sym)->SizeOfRawData) {
       // Replace the existing comdat symbol with the new one.
       StringRef name = check(coffObj->getSymbolName(sym));
-      // FIXME: This is incorrect: With /opt:noref, the previous sections
-      // make it into the final executable as well. Correct handling would
-      // be to undo reading of the whole old section that's being replaced,
-      // or doing one pass that determines what the final largest comdat
-      // is for all IMAGE_COMDAT_SELECT_LARGEST comdats and then reading
-      // only the largest one.
+      // Discard the replaced section and its associated sections, so they
+      // don't make it into the output (and their relocations aren't
+      // applied) even with /opt:noref, as with link.exe.
+      if (SectionChunk *old = leader->getChunk()) {
+        old->live = false;
+        for (SectionChunk &child : old->children())
+          child.live = false;
+      }
       replaceSymbol<DefinedRegular>(leader, this, name, /*IsCOMDAT*/ true,
                                     /*IsExternal*/ true, sym.getGeneric(),
                                     nullptr);
