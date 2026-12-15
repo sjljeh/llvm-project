@@ -114,6 +114,9 @@ from the [LLVM releases web site](https://llvm.org/releases/).
 * `/guard:ehcont` now diagnoses unsupported x86 and ARMNT targets (`LNK1246`)
   and objects with live EH handlers not compiled with `/guard:ehcont`
   (`LNK2047`).
+* Under `/guard:cf`, `lld-link` now places the delay-load IAT in a dedicated
+  `.didat` section and sets `PROTECT_DELAYLOAD_IAT` and
+  `DELAYLOAD_IAT_IN_ITS_OWN_SECTION` in `GuardFlags` (including on ARM64X).
 
 ### MinGW Improvements
 
