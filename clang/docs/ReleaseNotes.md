@@ -2019,6 +2019,10 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
 
 - Added missing MSVC Windows ARM64 intrinsics to `<arm64intr.h>`.
 
+- Added MSVC Windows ARM32 builtins (`_Move*Coprocessor64`, `_WriteStatusReg`,
+  `__svc`, `__hvc`, `__trap`, `__prefetchw`, `__rdpmccntr64`, saturating
+  arithmetic builtins, and `_isunordered`).
+
 #### LoongArch Support
 
 - `loongarch32-*-none-elf` and `loongarch64-*-none-elf` targets now use the
