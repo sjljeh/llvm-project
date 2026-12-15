@@ -214,6 +214,11 @@ defm allowbind : B<"allowbind", "Enable DLL binding (default)",
                    "Disable DLL binding">;
 defm allowisolation : B<"allowisolation", "Enable DLL isolation (default)",
                         "Disable DLL isolation">;
+defm emitvolatilemetadata : B<"emitvolatilemetadata",
+    "Emit volatile metadata on x86 and x64 (default)",
+    "Do not emit volatile metadata">;
+def : F<"volatilemetadata">, Alias<emitvolatilemetadata>;
+def : F<"volatilemetadata:no">, Alias<emitvolatilemetadata_no>;
 defm appcontainer : B<"appcontainer",
                       "Image can only be run in an app container",
                       "Image can run outside an app container (default)">;
