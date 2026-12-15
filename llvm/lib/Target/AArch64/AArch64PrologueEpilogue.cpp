@@ -87,6 +87,21 @@ static bool isPartOfSVECalleeSaves(MachineBasicBlock::iterator I) {
   return isPartOfZPRCalleeSaves(I) || isPartOfPPRCalleeSaves(I);
 }
 
+static void initWindowsStackProbeBusyRegs(LivePhysRegs &BusyRegs,
+                                          const MachineFunction &MF,
+                                          const MachineBasicBlock &MBB) {
+  BusyRegs.addLiveIns(MBB);
+  const MCPhysReg *CSRegs = MF.getRegInfo().getCalleeSavedRegs();
+  for (unsigned I = 0; CSRegs[I]; ++I)
+    BusyRegs.addReg(CSRegs[I]);
+  BusyRegs.addReg(AArch64::X15);
+  BusyRegs.addReg(AArch64::X16);
+  BusyRegs.addReg(AArch64::X17);
+  BusyRegs.addReg(AArch64::X18);
+  BusyRegs.addReg(AArch64::FP);
+  BusyRegs.addReg(AArch64::LR);
+}
+
 AArch64PrologueEpilogueCommon::AArch64PrologueEpilogueCommon(
     MachineFunction &MF, MachineBasicBlock &MBB,
     const AArch64FrameLowering &AFL)
@@ -765,8 +780,38 @@ void AArch64PrologueEmitter::emitPrologue() {
     // Stack has been already adjusted.
     NumBytes -= PrologueSaveSize;
   } else if (PrologueSaveSize != 0) {
-    FirstGPRSaveI = convertCalleeSaveRestoreToSPPrePostIncDec(
-        PrologueBeginI, DL, -PrologueSaveSize, EmitAsyncCFI);
+    int64_t RemainingLocals = NumBytes - PrologueSaveSize;
+    bool CanProbeBeforeCSR = false;
+    if (AFL.windowsRequiresStackProbe(MF, PrologueSaveSize) &&
+        (PrologueSaveSize >= 4096 || RemainingLocals == 0 ||
+         !AFL.windowsRequiresStackProbe(MF, RemainingLocals))) {
+      LivePhysRegs BusyRegs(RegInfo);
+      initWindowsStackProbeBusyRegs(BusyRegs, MF, MBB);
+      bool NeedX15Scratch = llvm::any_of(
+          MBB.liveins(),
+          [this](const MachineBasicBlock::RegisterMaskPair &LiveIn) {
+            return RegInfo.isSuperOrSubRegisterEq(AArch64::X15, LiveIn.PhysReg);
+          });
+      unsigned Needed = NeedX15Scratch ? 2 : 1;
+      unsigned Found = 0;
+      const MachineRegisterInfo &MRI = MF.getRegInfo();
+      for (unsigned Reg : AArch64::GPR64RegClass) {
+        if (BusyRegs.available(MRI, Reg)) {
+          BusyRegs.addReg(Reg);
+          if (++Found == Needed)
+            break;
+        }
+      }
+      CanProbeBeforeCSR = (Found == Needed);
+    }
+    if (CanProbeBeforeCSR) {
+      int64_t SaveBytes = PrologueSaveSize;
+      emitWindowsStackProbe(PrologueBeginI, DL, SaveBytes,
+                            /*RealignmentPadding=*/0, /*PreserveLR=*/true);
+    } else {
+      FirstGPRSaveI = convertCalleeSaveRestoreToSPPrePostIncDec(
+          PrologueBeginI, DL, -PrologueSaveSize, EmitAsyncCFI);
+    }
     NumBytes -= PrologueSaveSize;
   }
   assert(NumBytes >= 0 && "Negative stack allocation size!?");
@@ -1101,33 +1146,83 @@ void AArch64PrologueEmitter::emitDefineCFAWithFP(
 
 void AArch64PrologueEmitter::emitWindowsStackProbe(
     MachineBasicBlock::iterator MBBI, const DebugLoc &DL, int64_t &NumBytes,
-    int64_t RealignmentPadding) const {
+    int64_t RealignmentPadding, bool PreserveLR) const {
   if (AFI->getSVECalleeSavedStackSize())
     report_fatal_error("SVE callee saves not yet supported with stack probing");
 
+  // Track registers that must not be clobbered when selecting scratch
+  // registers for saving X15 and/or LR across BL __chkstk.
+  LivePhysRegs BusyRegs(RegInfo);
+  initWindowsStackProbeBusyRegs(BusyRegs, MF, MBB);
+
+  const MachineRegisterInfo &MRI = MF.getRegInfo();
+  auto PickScratchReg = [&]() -> Register {
+    for (unsigned Reg : {AArch64::X9, AArch64::X10, AArch64::X11, AArch64::X12,
+                         AArch64::X13, AArch64::X14}) {
+      if (BusyRegs.available(MRI, Reg)) {
+        BusyRegs.addReg(Reg);
+        return Reg;
+      }
+    }
+    for (unsigned Reg : AArch64::GPR64RegClass) {
+      if (BusyRegs.available(MRI, Reg)) {
+        BusyRegs.addReg(Reg);
+        return Reg;
+      }
+    }
+    return Register();
+  };
+
   // Preserve X15 if it is live at the prologue, for example as a nest
-  // parameter or after shrink-wrapping.
+  // parameter, preserve_most/preserve_all CSR, or after shrink-wrapping.
   Register X15Scratch;
   if (llvm::any_of(MBB.liveins(),
                    [this](const MachineBasicBlock::RegisterMaskPair &LiveIn) {
                      return RegInfo.isSuperOrSubRegisterEq(AArch64::X15,
                                                            LiveIn.PhysReg);
                    })) {
-    X15Scratch = AFL.findScratchNonCalleeSaveRegister(&MBB, /*HasCall=*/true);
+    X15Scratch = PickScratchReg();
+    if (!X15Scratch.isValid())
+      X15Scratch = AFL.findScratchNonCalleeSaveRegister(&MBB, /*HasCall=*/true);
     // FIXME: Handle the case where no scratch register is available.
     assert(X15Scratch.isValid() &&
            (X15Scratch < AArch64::X15 || X15Scratch > AArch64::X17));
 #ifndef NDEBUG
     LiveRegs.removeReg(AArch64::X15); // ignore X15 since we restore it
 #endif
-    BuildMI(MBB, MBBI, DL, TII->get(AArch64::ORRXrr), X15Scratch)
+    BuildMI(MBB, MBBI, DL, TII->get(AArch64::ORRXrs), X15Scratch)
         .addReg(AArch64::XZR)
         .addReg(AArch64::X15, RegState::Undef)
+        .addImm(0)
         .addReg(AArch64::X15, RegState::Implicit)
         .setMIFlag(MachineInstr::FrameSetup);
-    if (NeedsWinCFI)
+    if (NeedsWinCFI) {
+      HasWinCFI = true;
       BuildMI(MBB, MBBI, DL, TII->get(AArch64::SEH_Nop))
           .setMIFlag(MachineInstr::FrameSetup);
+    }
+  }
+
+  // If probing before callee-saved registers (including LR) have been spilled,
+  // preserve incoming LR in a scratch register across BL __chkstk.
+  Register LRScratch;
+  if (PreserveLR) {
+    LRScratch = PickScratchReg();
+    assert(LRScratch.isValid() && LRScratch != X15Scratch &&
+           (LRScratch < AArch64::X15 || LRScratch > AArch64::X17));
+#ifndef NDEBUG
+    LiveRegs.removeReg(AArch64::LR); // ignore LR since we restore it
+#endif
+    BuildMI(MBB, MBBI, DL, TII->get(AArch64::ORRXrs), LRScratch)
+        .addReg(AArch64::XZR)
+        .addReg(AArch64::LR)
+        .addImm(0)
+        .setMIFlag(MachineInstr::FrameSetup);
+    if (NeedsWinCFI) {
+      HasWinCFI = true;
+      BuildMI(MBB, MBBI, DL, TII->get(AArch64::SEH_Nop))
+          .setMIFlag(MachineInstr::FrameSetup);
+    }
   }
 
   uint64_t NumWords = (NumBytes + RealignmentPadding) >> 4;
@@ -1225,6 +1320,19 @@ void AArch64PrologueEmitter::emitWindowsStackProbe(
   }
   }
 
+  if (LRScratch.isValid()) {
+    BuildMI(MBB, MBBI, DL, TII->get(AArch64::ORRXrs), AArch64::LR)
+        .addReg(AArch64::XZR)
+        .addReg(LRScratch, RegState::Kill)
+        .addImm(0)
+        .setMIFlag(MachineInstr::FrameSetup);
+    if (NeedsWinCFI) {
+      HasWinCFI = true;
+      BuildMI(MBB, MBBI, DL, TII->get(AArch64::SEH_Nop))
+          .setMIFlag(MachineInstr::FrameSetup);
+    }
+  }
+
   BuildMI(MBB, MBBI, DL, TII->get(AArch64::SUBXrx64), AArch64::SP)
       .addReg(AArch64::SP, RegState::Kill)
       .addReg(AArch64::X15, RegState::Kill)
@@ -1268,14 +1376,17 @@ void AArch64PrologueEmitter::emitWindowsStackProbe(
     assert(!NeedsWinCFI);
   }
   if (X15Scratch.isValid()) {
-    BuildMI(MBB, MBBI, DL, TII->get(AArch64::ORRXrr), AArch64::X15)
+    BuildMI(MBB, MBBI, DL, TII->get(AArch64::ORRXrs), AArch64::X15)
         .addReg(AArch64::XZR)
         .addReg(X15Scratch, RegState::Undef)
+        .addImm(0)
         .addReg(X15Scratch, RegState::Implicit)
         .setMIFlag(MachineInstr::FrameSetup);
-    if (NeedsWinCFI)
+    if (NeedsWinCFI) {
+      HasWinCFI = true;
       BuildMI(MBB, MBBI, DL, TII->get(AArch64::SEH_Nop))
           .setMIFlag(MachineInstr::FrameSetup);
+    }
   }
 }
 
