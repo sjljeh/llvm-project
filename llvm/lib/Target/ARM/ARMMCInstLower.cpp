@@ -97,8 +97,11 @@ bool ARMAsmPrinter::lowerOperand(const MachineOperand &MO,
     MCOp = MCOperand::createImm(MO.getImm());
     break;
   case MachineOperand::MO_MachineBasicBlock:
-    MCOp = MCOperand::createExpr(MCSymbolRefExpr::create(
-        MO.getMBB()->getSymbol(), OutContext));
+    if (MO.getTargetFlags() != 0)
+      MCOp = GetSymbolRef(MO, MO.getMBB()->getSymbol());
+    else
+      MCOp = MCOperand::createExpr(MCSymbolRefExpr::create(
+          MO.getMBB()->getSymbol(), OutContext));
     break;
   case MachineOperand::MO_MCSymbol:
     MCOp = GetSymbolRef(MO, MO.getMCSymbol());

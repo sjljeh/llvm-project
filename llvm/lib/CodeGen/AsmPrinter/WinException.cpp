@@ -928,9 +928,9 @@ int WinException::getFrameIndexOffset(int FrameIndex,
     // RtlVirtualUnwind (on Alpha, the virtual frame pointer).
     return Asm->MF->getFrameInfo().getObjectOffset(FrameIndex);
 
-  if (usesIA64WindowsEH(*Asm))
-    // Windows IA-64 establishes frames at psp (incoming SP), so CatchObjOffset
-    // and UnwindHelp displacements are signed offsets from psp.
+  if (usesIA64WindowsEH(*Asm) || TT.isARM() || TT.isThumb())
+    // Windows IA-64 and ARM32 establish frames at incoming SP, so
+    // CatchObjOffset and UnwindHelp displacements are signed offsets from SP.
     return Asm->MF->getFrameInfo().getObjectOffset(FrameIndex);
 
   Register UnusedReg;
@@ -1835,6 +1835,8 @@ void WinException::emitCXXFrameHandler3Table(
       OS.emitValue(create32bitRef(HandlerMapXData), 4);
     }
 
+    const bool IsARM32EH = Asm->TM.getTargetTriple().isARM() ||
+                           Asm->TM.getTargetTriple().isThumb();
     // All funclets use the same parent frame offset currently.
     unsigned ParentFrameOffset = 0;
     if (shouldEmitPersonality && usesNTUW(*Asm)) {
@@ -1847,7 +1849,7 @@ void WinException::emitCXXFrameHandler3Table(
                std::numeric_limits<int>::max())
         ParentFrameOffset = static_cast<unsigned>(
             MF->getFrameInfo().getObjectOffset(FuncInfo.FuncletParentFrameIdx));
-    } else if (shouldEmitPersonality && !IsLegacyRISCEH &&
+    } else if (shouldEmitPersonality && !IsLegacyRISCEH && !IsARM32EH &&
                !usesIA64WindowsEH(*Asm)) {
       const TargetFrameLowering *TFI = MF->getSubtarget().getFrameLowering();
       ParentFrameOffset = TFI->getWinEHParentFrameOffset(*MF);
@@ -1899,7 +1901,7 @@ void WinException::emitCXXFrameHandler3Table(
         AddComment("Handler");
         OS.emitValue(create32bitRef(HandlerSym), 4);
 
-        if (!IsLegacyRISCEH && !usesIA64WindowsEH(*Asm) &&
+        if (!IsLegacyRISCEH && !IsARM32EH && !usesIA64WindowsEH(*Asm) &&
             shouldEmitPersonality) {
           AddComment("ParentFrameOffset");
           OS.emitInt32(ParentFrameOffset);
