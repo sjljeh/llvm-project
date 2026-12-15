@@ -1,0 +1,30 @@
+# REQUIRES: x86
+# RUN: llvm-mc -triple=x86_64-windows-msvc -filetype=obj %s -o %t.obj
+
+# /dynamicbase:no implies /fixed for regular executables unless /fixed:no is given.
+# RUN: lld-link /dynamicbase:no /entry:main /subsystem:console /out:%t-fixed.exe %t.obj
+# RUN: llvm-readobj --file-headers %t-fixed.exe | FileCheck %s --check-prefix=FIXED
+# RUN: lld-link /dynamicbase:no /fixed:no /entry:main /subsystem:console /out:%t-reloc.exe %t.obj
+# RUN: llvm-readobj --file-headers --coff-basereloc %t-reloc.exe | FileCheck %s --check-prefix=RELOC
+
+# /dynamicbase:no must NOT force /fixed on /driver, EFI, or boot application images.
+# RUN: lld-link /driver /dynamicbase:no /entry:main /subsystem:native /out:%t-drv.sys %t.obj
+# RUN: llvm-readobj --file-headers --coff-basereloc %t-drv.sys | FileCheck %s --check-prefix=RELOC
+# RUN: lld-link /dynamicbase:no /entry:main /subsystem:efi_application /out:%t-app.efi %t.obj
+# RUN: llvm-readobj --file-headers --coff-basereloc %t-app.efi | FileCheck %s --check-prefix=RELOC
+# RUN: lld-link /dynamicbase:no /entry:main /subsystem:boot_application /out:%t-boot.efi %t.obj
+# RUN: llvm-readobj --file-headers --coff-basereloc %t-boot.efi | FileCheck %s --check-prefix=RELOC
+
+# FIXED:     IMAGE_FILE_RELOCS_STRIPPED
+# RELOC-NOT: IMAGE_FILE_RELOCS_STRIPPED
+# RELOC:     BaseReloc [
+# RELOC:       Type: DIR64
+
+.text
+.globl main
+main:
+  ret
+.data
+.globl ptr
+ptr:
+  .quad main
