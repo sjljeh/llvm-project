@@ -1343,7 +1343,7 @@ void SymbolTable::assignExportOrdinals() {
                << Twine(std::numeric_limits<uint16_t>::max()) << ")";
 }
 
-void SymbolTable::parseModuleDefs(StringRef path) {
+void SymbolTable::parseModuleDefs(StringRef path, bool isImportLibOnly) {
   llvm::TimeTraceScope timeScope("Parse def file");
   std::unique_ptr<MemoryBuffer> mb =
       CHECK(MemoryBuffer::getFile(path, /*IsText=*/false,
@@ -1368,6 +1368,13 @@ void SymbolTable::parseModuleDefs(StringRef path) {
 
   if (ctx.config.outputFile.empty())
     ctx.config.outputFile = std::string(saver().save(m.OutputFile));
+  else if (!isImportLibOnly && !ctx.config.mingw && !m.ImportName.empty() &&
+           !sys::path::filename(ctx.config.outputFile)
+                .equals_insensitive(sys::path::filename(m.OutputFile)))
+    Warn(ctx, 4070) << "/out:" << sys::path::filename(m.OutputFile)
+                    << " directive in .def differs from output filename '"
+                    << sys::path::filename(ctx.config.outputFile)
+                    << "'; the module keeps the .def name in its exports";
   ctx.config.importName = std::string(saver().save(m.ImportName));
   if (m.ImageBase)
     ctx.config.imageBase = m.ImageBase;

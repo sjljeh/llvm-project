@@ -105,6 +105,15 @@ public:
 
   void pullArm64ECIcallHelper();
 
+  // The import name is calculated as follows:
+  //
+  //        | LIBRARY w/ ext |   LIBRARY w/o ext   | no LIBRARY
+  //   -----+----------------+---------------------+------------------
+  //   LINK | {value}        | {value}.{.dll/.exe} | {output name}
+  //    LIB | {value}        | {value}.dll         | {output name}.dll
+  //
+  std::string getImportName(bool asLib);
+
 private:
   // Searches a file from search paths.
   std::optional<StringRef> findFileIfNew(StringRef filename);
@@ -136,15 +145,6 @@ private:
                          llvm::opt::OptSpecifier osFile);
 
   std::string getImplibPath();
-
-  // The import name is calculated as follows:
-  //
-  //        | LIBRARY w/ ext |   LIBRARY w/o ext   | no LIBRARY
-  //   -----+----------------+---------------------+------------------
-  //   LINK | {value}        | {value}.{.dll/.exe} | {output name}
-  //    LIB | {value}        | {value}.dll         | {output name}.dll
-  //
-  std::string getImportName(bool asLib);
 
   // Write fullly resolved path to repro file if /linkreprofullpathrsp
   // is specified.
