@@ -8208,6 +8208,17 @@ also sacrifice runtime performance in order to minimize the size of the generate
   }];
 }
 
+def MSVCEnableDisableDocs : Documentation {
+  let Category = DocCatFunction;
+  let Content = [{
+The ``[[msvc::enable(feature:NAME)]]`` and ``[[msvc::disable(feature:NAME)]]``
+attributes enable or disable a target ISA feature for the annotated function,
+matching MSVC's per-function feature control attributes (such as ``APX`` on
+x86-64 and ``sme``, ``cssc``, ``faminmax``, ``lse``, ``rcpc``, and ``rcpc2`` on
+AArch64).
+  }];
+}
+
 def NoTlsGuardDocs : Documentation {
   let Category = DocCatVariable;
   let Content = [{

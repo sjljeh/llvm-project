@@ -2177,6 +2177,18 @@ def NoTlsGuard : InheritableAttr {
   let SimpleHandler = 1;
 }
 
+def MSVCEnableDisable : InheritableAttr {
+  let Spellings = [CXX11<"msvc", "enable">, C23<"msvc", "enable">,
+                   CXX11<"msvc", "disable">, C23<"msvc", "disable">];
+  let Args = [IdentifierArgument<"Kind">, IdentifierArgument<"Feature">];
+  let Subjects = SubjectList<[Function]>;
+  let Accessors = [Accessor<"isEnable", [CXX11<"msvc", "enable">,
+                                         C23<"msvc", "enable">]>,
+                   Accessor<"isDisable", [CXX11<"msvc", "disable">,
+                                          C23<"msvc", "disable">]>];
+  let Documentation = [MSVCEnableDisableDocs];
+}
+
 def LifetimeCaptureBy : DeclOrTypeAttr {
   let Spellings = [Clang<"lifetime_capture_by">,
                    Clang<"lifetime_capture_by_this">,
