@@ -677,7 +677,9 @@ void LinkerDriver::parseDirectives(InputFile *file) {
       break;
     case OPT_defaultlib:
       if (std::optional<StringRef> path = findLibIfNew(arg->getValue()))
-        enqueuePath(*path, false, InputOpt::DefaultLib);
+        enqueuePath(*path, false,
+                    isWholeArchivePath(*path) ? InputOpt::WholeArchive
+                                              : InputOpt::DefaultLib);
       break;
     case OPT_entry:
       if (!arg->getValue()[0])
@@ -771,6 +773,37 @@ static std::optional<sys::fs::UniqueID> getUniqueID(StringRef path) {
   if (sys::fs::getUniqueID(path, ret))
     return std::nullopt;
   return ret;
+}
+
+static std::string normalizeWholeArchiveKey(StringRef name) {
+  std::string lower =
+      sys::path::filename(name, sys::path::Style::windows).lower();
+  if (!sys::path::has_extension(lower, sys::path::Style::windows))
+    lower += ".lib";
+  return lower;
+}
+
+bool LinkerDriver::isWholeArchivePath(StringRef path) {
+  if (wholeArchiveAll)
+    return true;
+  if (!wholeArchiveIDs.empty())
+    if (std::optional<sys::fs::UniqueID> id = getUniqueID(path))
+      if (wholeArchiveIDs.contains(*id))
+        return true;
+  if (wholeArchiveNames.empty())
+    return false;
+  StringRef base = sys::path::filename(path, sys::path::Style::windows);
+  std::string baseLower = base.lower();
+  std::string normKey = normalizeWholeArchiveKey(base);
+  if (wholeArchiveNames.contains(baseLower)) {
+    matchedWholeArchiveNames.insert(baseLower);
+    return true;
+  }
+  if (wholeArchiveNames.contains(normKey)) {
+    matchedWholeArchiveNames.insert(normKey);
+    return true;
+  }
+  return false;
 }
 
 // Resolves a file path. This never returns the same path
@@ -2519,32 +2552,56 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   if (errCount(ctx))
     return;
 
-  SmallSet<sys::fs::UniqueID, 0> wholeArchives;
-  for (auto *arg : args.filtered(OPT_wholearchive_file))
-    if (std::optional<StringRef> path = findFile(arg->getValue()))
-      if (std::optional<sys::fs::UniqueID> id = getUniqueID(*path))
-        wholeArchives.insert(*id);
+  wholeArchiveAll = args.hasArg(OPT_wholearchive_flag);
 
-  // A predicate returning true if a given path is an argument for
-  // /wholearchive:, or /wholearchive is enabled globally.
-  // This function is a bit tricky because "foo.obj /wholearchive:././foo.obj"
-  // needs to be handled as "/wholearchive:foo.obj foo.obj".
-  auto isWholeArchive = [&](StringRef path) -> bool {
-    if (args.hasArg(OPT_wholearchive_flag))
-      return true;
-    // Without /wholearchive:<file> no path can match, so do not ask the file
-    // system for the file's ID. That is one more round trip per input, and on
-    // Windows it opens the file a second time.
-    if (wholeArchives.empty())
-      return false;
-    if (std::optional<sys::fs::UniqueID> id = getUniqueID(path))
-      return wholeArchives.contains(*id);
-    return false;
+  // Map lowercased basenames and normalized library names of OPT_INPUT args to
+  // their resolved paths so /wholearchive:foo or /wholearchive:foo.lib matches
+  // an input passed with a directory prefix (e.g. sub\foo.lib).
+  StringMap<StringRef> inputByBase;
+  for (auto *arg : args.filtered(OPT_INPUT)) {
+    StringRef resolved = findFile(arg->getValue());
+    StringRef base = sys::path::filename(resolved, sys::path::Style::windows);
+    inputByBase.try_emplace(base.lower(), resolved);
+    inputByBase.try_emplace(normalizeWholeArchiveKey(base), resolved);
+  }
+
+  auto pathExists = [&](StringRef p) -> bool {
+    return sys::fs::exists(p) ||
+           (ctx.config.vfs && static_cast<bool>(ctx.config.vfs->status(p)));
   };
+
+  auto resolveWholeArchive = [&](StringRef spec) -> std::optional<StringRef> {
+    if (!spec.contains('/') && !spec.contains('\\')) {
+      if (auto it = inputByBase.find(spec.lower()); it != inputByBase.end())
+        return it->second;
+      if (auto it = inputByBase.find(normalizeWholeArchiveKey(spec));
+          it != inputByBase.end())
+        return it->second;
+    }
+    StringRef path = findFile(spec);
+    if (pathExists(path))
+      return path;
+    StringRef libPath = findLib(spec);
+    if (pathExists(libPath))
+      return libPath;
+    return std::nullopt;
+  };
+
+  for (auto *arg : args.filtered(OPT_wholearchive_file)) {
+    StringRef spec = arg->getValue();
+    if (std::optional<StringRef> path = resolveWholeArchive(spec))
+      if (std::optional<sys::fs::UniqueID> id = getUniqueID(*path))
+        wholeArchiveIDs.insert(*id);
+    if (!spec.contains('/') && !spec.contains('\\')) {
+      wholeArchiveNames.insert(spec.lower());
+      wholeArchiveNames.insert(normalizeWholeArchiveKey(spec));
+    }
+  }
 
   // Create a list of input files. These can be given as OPT_INPUT options
   // and OPT_wholearchive_file options, and we also need to track OPT_start_lib
   // and OPT_end_lib.
+  std::vector<std::pair<StringRef, bool>> pendingWholeArchives;
   {
     llvm::TimeTraceScope timeScope2("Parse & queue inputs");
     ScopedTimer t(ctx.inputQueueTimer);
@@ -2561,15 +2618,25 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
           Err(ctx) << "nested " << arg->getSpelling();
         inLib = true;
         break;
-      case OPT_wholearchive_file:
-        if (std::optional<StringRef> path = findFileIfNew(arg->getValue()))
-          enqueuePath(*path, inLib, InputOpt::WholeArchive);
+      case OPT_wholearchive_file: {
+        StringRef spec = arg->getValue();
+        if (std::optional<StringRef> resolved = resolveWholeArchive(spec)) {
+          if (std::optional<StringRef> path = findFileIfNew(*resolved))
+            enqueuePath(*path, /*lazy=*/false, InputOpt::WholeArchive);
+        } else if (!spec.contains('/') && !spec.contains('\\')) {
+          pendingWholeArchives.emplace_back(spec, /*inLib=*/false);
+        } else {
+          if (std::optional<StringRef> path = findFileIfNew(spec))
+            enqueuePath(*path, /*lazy=*/false, InputOpt::WholeArchive);
+        }
         break;
+      }
       case OPT_INPUT:
-        if (std::optional<StringRef> path = findFileIfNew(arg->getValue()))
-          enqueuePath(*path, inLib,
-                      isWholeArchive(*path) ? InputOpt::WholeArchive
-                                            : InputOpt::None);
+        if (std::optional<StringRef> path = findFileIfNew(arg->getValue())) {
+          bool isWA = isWholeArchivePath(*path);
+          enqueuePath(*path, inLib && !isWA,
+                      isWA ? InputOpt::WholeArchive : InputOpt::None);
+        }
         break;
       default:
         // Ignore other options.
@@ -2611,7 +2678,29 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     ScopedTimer t(ctx.inputQueueTimer);
     for (auto *arg : args.filtered(OPT_defaultlib))
       if (std::optional<StringRef> path = findLibIfNew(arg->getValue()))
-        enqueuePath(*path, false, InputOpt::DefaultLib);
+        enqueuePath(*path, false,
+                    isWholeArchivePath(*path) ? InputOpt::WholeArchive
+                                              : InputOpt::DefaultLib);
+  }
+  run();
+  if (errorCount())
+    return;
+
+  // Retry any bare /wholearchive:<name> arguments that didn't resolve before
+  // machine inference or match a library pulled in via /defaultlib:/.drectve.
+  {
+    ScopedTimer t(ctx.inputQueueTimer);
+    for (auto [spec, inLib] : pendingWholeArchives) {
+      if (matchedWholeArchiveNames.contains(spec.lower()) ||
+          matchedWholeArchiveNames.contains(normalizeWholeArchiveKey(spec)))
+        continue;
+      if (std::optional<StringRef> resolved = resolveWholeArchive(spec)) {
+        if (std::optional<StringRef> path = findFileIfNew(*resolved))
+          enqueuePath(*path, inLib, InputOpt::WholeArchive);
+      } else if (std::optional<StringRef> path = findFileIfNew(spec)) {
+        enqueuePath(*path, inLib, InputOpt::WholeArchive);
+      }
+    }
   }
   run();
   if (errorCount())
