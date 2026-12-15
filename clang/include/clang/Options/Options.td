@@ -3722,6 +3722,12 @@ defm ms_conforming_preprocessor : BoolFOption<"ms-conforming-preprocessor",
           "Define _MSVC_TRADITIONAL=0 in MSVC compatibility mode">,
   NegFlag<SetFalse, [], [ClangOption, CC1Option],
           "Define _MSVC_TRADITIONAL=1 in MSVC compatibility mode">>;
+defm ms_enum_encoding : BoolFOption<"ms-enum-encoding",
+  LangOpts<"MSVCEnumEncoding">, DefaultFalse,
+  PosFlag<SetTrue, [], [ClangOption, CC1Option],
+          "Use MSVC 14.50 /Zc:enumEncoding ($D) mangling for enum NTTPs">,
+  NegFlag<SetFalse, [], [ClangOption, CC1Option],
+          "Disable MSVC 14.50 /Zc:enumEncoding mangling">>;
 def fmsc_version : Joined<["-"], "fmsc-version=">, Group<f_Group>,
   Visibility<[ClangOption, CLOption]>,
   HelpText<"Microsoft compiler version number to report in _MSC_VER (0 = don't define it (default))">;
@@ -9850,6 +9856,12 @@ def _SLASH_Zc_preprocessor : CLFlag<"Zc:preprocessor">,
 def _SLASH_Zc_preprocessor_ : CLFlag<"Zc:preprocessor-">,
   HelpText<"Use traditional MSVC preprocessor macro value (_MSVC_TRADITIONAL=1)">,
   Alias<fno_ms_conforming_preprocessor>;
+def _SLASH_Zc_enumEncoding : CLFlag<"Zc:enumEncoding">,
+  HelpText<"Enable MSVC 14.50 enum non-type template parameter mangling ($D)">,
+  Alias<fms_enum_encoding>;
+def _SLASH_Zc_enumEncoding_ : CLFlag<"Zc:enumEncoding-">,
+  HelpText<"Disable MSVC 14.50 enum non-type template parameter mangling (default)">,
+  Alias<fno_ms_enum_encoding>;
 def _SLASH_constexpr_depth : CLJoined<"constexpr:depth">,
   HelpText<"Set maximum recursion depth for constexpr evaluation">,
   Alias<fconstexpr_depth_EQ>;
