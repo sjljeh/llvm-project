@@ -90,6 +90,8 @@ from the [LLVM releases web site](https://llvm.org/releases/).
 * Default OS and subsystem version is now 6.02 for ARM, ARM64, and
   `/appcontainer` images, and `/appcontainer` with `/dynamicbase:no` is now
   rejected.
+* Aligned PE header and section defaults with `link.exe` for `/driver`,
+  `/driver:wdm`, EFI, BootApp, and POSIX subsystems.
 
 ### MinGW Improvements
 
