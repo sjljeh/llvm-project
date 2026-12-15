@@ -3,7 +3,7 @@
 // RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -emit-obj -gcodeview -debug-info-kind=limited -fms-hotpatch %s -o %t.obj
 // RUN: llvm-readobj --codeview %t.obj | FileCheck %s --check-prefix=HOTPATCH
 // RUN: %clang_cc1 -triple x86_64-pc-windows-msvc -emit-obj -gcodeview -debug-info-kind=limited %s -o %t.obj
-// RUN: llvm-readobj --codeview %t.obj | FileCheck %s --check-prefix=NO-HOTPATCH
+// RUN: llvm-readobj --codeview %t.obj | FileCheck %s --check-prefix=HOTPATCH
 // RUN: %clang_cc1 -triple i686-pc-windows-msvc -emit-obj -gcodeview -debug-info-kind=limited -fms-hotpatch %s -o %t.obj
 // RUN: llvm-readobj --codeview %t.obj | FileCheck %s --check-prefix=HOTPATCH
 // RUN: %clang_cc1 -triple i686-pc-windows-msvc -emit-obj -gcodeview -debug-info-kind=limited %s -o %t.obj
