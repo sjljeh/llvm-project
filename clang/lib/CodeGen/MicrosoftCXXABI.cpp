@@ -1226,16 +1226,23 @@ bool MicrosoftCXXABI::classifyReturnType(CGFunctionInfo &FI) const {
 
   // MSVC always returns structs indirectly from C++ instance methods and for
   // non-trivial records, except for x86/x64 __vectorcall returning an HFA/HVA
-  // directly in XMM0..3.
+  // directly in XMM0..3, and Windows ARM32 returning non-variadic HFAs/HVAs
+  // directly in VFP registers.
+  const llvm::Triple &Triple = CGM.getTarget().getTriple();
   const Type *Base = nullptr;
   uint64_t NumElts = 0;
   bool isVectorCallHVA =
       FI.getCallingConvention() == llvm::CallingConv::X86_VectorCall &&
-      CGM.getTarget().getTriple().isX86() &&
+      Triple.isX86() &&
       CGM.getABIInfo().isHomogeneousAggregate(FI.getReturnType(), Base,
                                               NumElts);
-  bool isIndirectReturn =
-      !isVectorCallHVA && (!isTrivialForABI || FI.isInstanceMethod());
+  bool isARM32HFAOrHVA =
+      (Triple.isARM() || Triple.isThumb()) && !FI.isVariadic() &&
+      RD->canPassInRegisters() &&
+      CGM.getABIInfo().isHomogeneousAggregate(FI.getReturnType(), Base,
+                                              NumElts);
+  bool isIndirectReturn = !isVectorCallHVA && !isARM32HFAOrHVA &&
+                          (!isTrivialForABI || FI.isInstanceMethod());
 
   if (isIndirectReturn) {
     CharUnits Align = CGM.getContext().getTypeAlignInChars(FI.getReturnType());
