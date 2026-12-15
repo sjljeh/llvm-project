@@ -230,6 +230,31 @@ static BasicBlock *getCleanupRetUnwindDest(const CleanupPadInst *CleanupPad) {
   return nullptr;
 }
 
+static BasicBlock *getCleanupPadUnwindDest(const CleanupPadInst *CleanupPad) {
+  if (BasicBlock *UnwindDest = getCleanupRetUnwindDest(CleanupPad))
+    return UnwindDest;
+  // A noreturn cleanup pad has no cleanupret, so check funclet-bundled invokes
+  // unwinding out of this cleanup pad to an enclosing EH pad.
+  for (const User *U : CleanupPad->users()) {
+    const auto *II = dyn_cast<InvokeInst>(U);
+    if (!II)
+      continue;
+    auto Bundle = II->getOperandBundle(LLVMContext::OB_funclet);
+    if (!Bundle || Bundle->Inputs.front() != CleanupPad)
+      continue;
+    BasicBlock *UnwindDest = II->getUnwindDest();
+    const Instruction *DestPad = &*UnwindDest->getFirstNonPHIIt();
+    Value *DestParent = nullptr;
+    if (const auto *CS = dyn_cast<CatchSwitchInst>(DestPad))
+      DestParent = CS->getParentPad();
+    else if (const auto *CP = dyn_cast<CleanupPadInst>(DestPad))
+      DestParent = CP->getParentPad();
+    if (DestParent && DestParent != CleanupPad)
+      return UnwindDest;
+  }
+  return nullptr;
+}
+
 static void calculateStateNumbersForInvokes(const Function *Fn,
                                             WinEHFuncInfo &FuncInfo) {
   auto *F = const_cast<Function *>(Fn);
@@ -401,12 +426,20 @@ void llvm::calculateSEHStateForAsynchEH(const BasicBlock *BB, int State,
 }
 
 // Given BB which ends in an unwind edge, return the EHPad that this BB belongs
-// to. If the unwind edge came from an invoke, return null.
+// to. An invoke inside a cleanup pad may be its only exit when the cleanup
+// body does not return, so it still contributes a nested unwind state.
 static const BasicBlock *getEHPadFromPredecessor(const BasicBlock *BB,
                                                  Value *ParentPad) {
   const Instruction *TI = BB->getTerminator();
-  if (isa<InvokeInst>(TI))
-    return nullptr;
+  if (const auto *II = dyn_cast<InvokeInst>(TI)) {
+    if (auto Bundle = II->getOperandBundle(LLVMContext::OB_funclet)) {
+      if (const auto *Pad =
+              dyn_cast<CleanupPadInst>(Bundle->Inputs.front()))
+        return Pad->getParentPad() == ParentPad ? Pad->getParent() : nullptr;
+    }
+    const auto *Pad = dyn_cast<CleanupPadInst>(&*BB->getFirstNonPHIIt());
+    return Pad && Pad->getParentPad() == ParentPad ? BB : nullptr;
+  }
   if (auto *CatchSwitch = dyn_cast<CatchSwitchInst>(TI)) {
     if (CatchSwitch->getParentPad() != ParentPad)
       return nullptr;
@@ -468,7 +501,7 @@ static void calculateCXXStateNumbers(WinEHFuncInfo &FuncInfo,
             calculateCXXStateNumbers(FuncInfo, UserI, CatchLow);
         }
         if (auto *InnerCleanupPad = dyn_cast<CleanupPadInst>(UserI)) {
-          BasicBlock *UnwindDest = getCleanupRetUnwindDest(InnerCleanupPad);
+          BasicBlock *UnwindDest = getCleanupPadUnwindDest(InnerCleanupPad);
           // If a nested cleanup pad reports a null unwind destination and the
           // enclosing catch pad doesn't it must be post-dominated by an
           // unreachable instruction.
@@ -588,7 +621,7 @@ static void calculateSEHStateNumbers(WinEHFuncInfo &FuncInfo,
           calculateSEHStateNumbers(FuncInfo, UserI, ParentState);
       }
       if (auto *InnerCleanupPad = dyn_cast<CleanupPadInst>(UserI)) {
-        BasicBlock *UnwindDest = getCleanupRetUnwindDest(InnerCleanupPad);
+        BasicBlock *UnwindDest = getCleanupPadUnwindDest(InnerCleanupPad);
         // If a nested cleanup pad reports a null unwind destination and the
         // enclosing catch pad doesn't it must be post-dominated by an
         // unreachable instruction.
@@ -628,7 +661,7 @@ static bool isTopLevelPadForMSVC(const Instruction *EHPad) {
            CatchSwitch->unwindsToCaller();
   if (auto *CleanupPad = dyn_cast<CleanupPadInst>(EHPad))
     return isa<ConstantTokenNone>(CleanupPad->getParentPad()) &&
-           getCleanupRetUnwindDest(CleanupPad) == nullptr;
+           getCleanupPadUnwindDest(CleanupPad) == nullptr;
   if (isa<CatchPadInst>(EHPad))
     return false;
   llvm_unreachable("unexpected EHPad!");
