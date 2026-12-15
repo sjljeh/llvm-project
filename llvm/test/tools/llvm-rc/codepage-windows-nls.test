@@ -1,0 +1,24 @@
+; REQUIRES: system-windows
+; Verify non-CP1252 / non-UTF-8 codepages (/C 1251 Cyrillic and /C 932 Shift-JIS)
+; using Windows MultiByteToWideChar / WideCharToMultiByte.
+
+; RUN: rm -rf %t && mkdir -p %t
+; RUN: %python -c "import pathlib; pathlib.Path(r'%t/cp1251.rc').write_bytes(b'STRINGTABLE BEGIN 1 \"' + 'Привет'.encode('cp1251') + b'\" END\n')"
+; RUN: llvm-rc -no-preprocess /C 1251 /FO %t/cp1251.res -- %t/cp1251.rc
+; RUN: llvm-readobj %t/cp1251.res | FileCheck %s --check-prefix=CP1251
+
+; "Привет" = U+041F U+0440 U+0438 U+0432 U+0435 U+0442
+; CP1251:      Resource type (int): STRINGTABLE (ID 6)
+; CP1251-NEXT: Resource name (int): 1
+; CP1251:      Data: (
+; CP1251-NEXT:   0000: 00000600 1F044004 38043204 35044204
+
+; RUN: %python -c "import pathlib; pathlib.Path(r'%t/cp932.rc').write_bytes(b'STRINGTABLE BEGIN 1 \"' + '日本'.encode('cp932') + b'\" END\n')"
+; RUN: llvm-rc -no-preprocess /C 932 /FO %t/cp932.res -- %t/cp932.rc
+; RUN: llvm-readobj %t/cp932.res | FileCheck %s --check-prefix=CP932
+
+; "日本" = U+65E5 U+672C
+; CP932:      Resource type (int): STRINGTABLE (ID 6)
+; CP932-NEXT: Resource name (int): 1
+; CP932:      Data: (
+; CP932-NEXT:   0000: 00000200 E5652C67 00000000 00000000
