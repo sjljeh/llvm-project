@@ -238,6 +238,7 @@ class AArch64FunctionInfo final : public MachineFunctionInfo {
   /// True if the function need asynchronous unwind information.
   mutable std::optional<bool> NeedsAsyncDwarfUnwindInfo;
 
+  bool HasStackProbing = false;
   int64_t StackProbeSize = 0;
 
   // Holds a register containing pstate.sm. This is set
@@ -634,7 +635,7 @@ public:
     HasStreamingModeChanges = HasChanges;
   }
 
-  bool hasStackProbing() const { return StackProbeSize != 0; }
+  bool hasStackProbing() const { return HasStackProbing; }
 
   int64_t getStackProbeSize() const { return StackProbeSize; }
 
