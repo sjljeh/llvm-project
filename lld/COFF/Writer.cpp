@@ -237,6 +237,7 @@ private:
   StringRef getMergeDestination(StringRef fromSection, StringRef toSection);
   void mergeSection(const std::map<StringRef, StringRef>::value_type &p);
   void mergeSections();
+  void sortSectionsByRank();
   void sortECChunks();
   void appendECImportTables();
   void removeUnusedSections();
@@ -1243,16 +1244,23 @@ void Writer::createSections() {
   }
 
   // Finally, move some output sections to the end.
+  sortSectionsByRank();
+}
+
+void Writer::sortSectionsByRank() {
   auto sectionOrder = [&](const OutputSection *s) {
     // Move DISCARDABLE (or non-memory-mapped) sections to the end of file
-    // because the loader cannot handle holes. Stripping can remove other
-    // discardable ones than .reloc, which is first of them (created early).
+    // because the loader cannot handle holes. Runtime sections must precede
+    // .reloc so their RVAs are assigned before base relocations are collected.
+    // Keep strippable debug sections after .reloc to avoid leaving holes.
     if (s->header.Characteristics & IMAGE_SCN_MEM_DISCARDABLE) {
+      if (s == relocSec)
+        return 3;
       // Move discardable sections named .debug_ to the end, after other
       // discardable sections. Stripping only removes the sections named
       // .debug_* - thus try to avoid leaving holes after stripping.
       if (s->name.starts_with(".debug_"))
-        return 3;
+        return 4;
       return 2;
     }
     // .rsrc should come at the end of the non-discardable sections because its
@@ -2933,7 +2941,12 @@ void Writer::addBaserels() {
     return;
   std::vector<Baserel> v;
   for (OutputSection *sec : ctx.outputSections) {
-    if (sec->header.Characteristics & IMAGE_SCN_MEM_DISCARDABLE)
+    uint32_t chars = sec->header.Characteristics;
+    // Debug sections can be stripped after linking. Other discardable
+    // sections may contain initialization code or data that needs relocation.
+    if (sec == relocSec ||
+        ((chars & IMAGE_SCN_MEM_DISCARDABLE) &&
+         sec->name.starts_with(".debug")))
       continue;
     llvm::TimeTraceScope timeScope("Base relocations: ", sec->name);
     // Collect all locations for base relocations.
