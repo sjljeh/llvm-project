@@ -181,6 +181,10 @@ class X86MachineFunctionInfo : public MachineFunctionInfo {
 
   MachineInstr *StackPtrSaveMI = nullptr;
 
+  /// True if ISel emitted a direct read of the base pointer register
+  /// (e.g., from llvm.localaddress), preventing later passes from dropping it.
+  bool HasBasePointerUse = false;
+
   std::optional<int> SwiftAsyncContextFrameIdx;
 
   // Preallocated fields are only used during isel.
@@ -324,6 +328,9 @@ public:
 
   void setStackPtrSaveMI(MachineInstr *MI) { StackPtrSaveMI = MI; }
   MachineInstr *getStackPtrSaveMI() const { return StackPtrSaveMI; }
+
+  void setHasBasePointerUse(bool v) { HasBasePointerUse = v; }
+  bool hasBasePointerUse() const { return HasBasePointerUse; }
 
   std::optional<int> getSwiftAsyncContextFrameIdx() const {
     return SwiftAsyncContextFrameIdx;

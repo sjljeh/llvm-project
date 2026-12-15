@@ -2851,10 +2851,32 @@ bool X86FastISel::fastLowerIntrinsicCall(const IntrinsicInst *II) {
 
     // Always make a copy of the frame register to a vreg first, so that we
     // never directly reference the frame register (the TwoAddressInstruction-
-    // Pass doesn't like that).
+    // Pass doesn't like that). If the function contains inline asm, use
+    // READ_FRAME_PTR so spillFPBP does not confuse this read with an inline-asm
+    // definition of the frame register.
+    bool HasInlineAsm = false;
+    for (const BasicBlock &BB : MF->getFunction()) {
+      for (const Instruction &I : BB) {
+        if (const auto *CB = dyn_cast<CallBase>(&I)) {
+          if (CB->isInlineAsm()) {
+            HasInlineAsm = true;
+            break;
+          }
+        }
+      }
+      if (HasInlineAsm)
+        break;
+    }
     Register SrcReg = createResultReg(RC);
-    BuildMI(*FuncInfo.MBB, FuncInfo.InsertPt, MIMD,
-            TII.get(TargetOpcode::COPY), SrcReg).addReg(FrameReg);
+    if (HasInlineAsm) {
+      unsigned ReadOpc =
+          VT == MVT::i64 ? X86::READ_FRAME_PTR64 : X86::READ_FRAME_PTR32;
+      BuildMI(*FuncInfo.MBB, FuncInfo.InsertPt, MIMD, TII.get(ReadOpc), SrcReg);
+    } else {
+      BuildMI(*FuncInfo.MBB, FuncInfo.InsertPt, MIMD,
+              TII.get(TargetOpcode::COPY), SrcReg)
+          .addReg(FrameReg);
+    }
 
     // Now recursively load from the frame address.
     // movq (%rbp), %rax
