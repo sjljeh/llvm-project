@@ -2683,11 +2683,15 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   config->lldmapFile = getMapFile(args, OPT_lldmap, OPT_lldmap_file);
   config->mapFile = getMapFile(args, OPT_map, OPT_map_file);
 
-  if (config->mapFile != "" && args.hasArg(OPT_map_info)) {
-    for (auto *arg : args.filtered(OPT_map_info)) {
-      std::string s = StringRef(arg->getValue()).lower();
+  for (auto *arg : args.filtered(OPT_map_info)) {
+    SmallVector<StringRef, 4> vec;
+    StringRef(arg->getValue()).split(vec, ',');
+    for (StringRef tok : vec) {
+      std::string s = tok.lower();
       if (s == "exports")
-        config->mapInfo = true;
+        config->mapInfoExports = true;
+      else if (s == "pdata")
+        config->mapInfoPdata = true;
       else
         Err(ctx) << "unknown option: /mapinfo:" << s;
     }
