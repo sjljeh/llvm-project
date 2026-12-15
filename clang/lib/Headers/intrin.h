@@ -503,6 +503,11 @@ unsigned int __svc(unsigned int, ...);
 
 void __cdecl __prefetch2(const void *, unsigned char);
 
+#define __emit(__opcode)                                                       \
+  __asm__ __volatile__(".inst %c0"                                             \
+                       :                                                       \
+                       : "i"((unsigned __int64)(unsigned __int32)(__opcode)))
+
 #endif
 
 /*----------------------------------------------------------------------------*\
