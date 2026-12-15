@@ -407,6 +407,9 @@ private:
 
   StringMap<uint64_t> RecordFieldMasks;
   StringMap<unsigned> RecordWidths;
+
+  bool expandTextMacrosInString(StringRef Body, SMLoc Loc,
+                                SmallVectorImpl<char> &OutBuf);
   /// Stack of active struct definitions.
   SmallVector<StructInfo, 1> StructInProgress;
 
@@ -1108,6 +1111,12 @@ bool MasmParser::expandMacros() {
 
   if (!ExpandedValue)
     return true;
+  if (EndStatementAtEOFStack.size() - EndStatementAtEOFStack.count() >=
+      MAI.getAsmMacroMaxNestingDepth()) {
+    Error(Tok.getLoc(), "text macro expansion of '" + Tok.getIdentifier() +
+                            "' exceeds the maximum nesting depth");
+    return true;
+  }
   std::unique_ptr<MemoryBuffer> Instantiation =
       MemoryBuffer::getMemBufferCopy(*ExpandedValue, "<instantiation>");
 
@@ -1124,7 +1133,6 @@ bool MasmParser::expandMacros() {
 const AsmToken &MasmParser::Lex(ExpandKind ExpandNextToken) {
   if (Lexer.getTok().is(AsmToken::Error))
     Error(Lexer.getErrLoc(), Lexer.getErr());
-  bool StartOfStatement = false;
 
   // if it's a end of statement with a comment in it
   if (getTok().is(AsmToken::EndOfStatement)) {
@@ -1132,23 +1140,20 @@ const AsmToken &MasmParser::Lex(ExpandKind ExpandNextToken) {
     if (!getTok().getString().empty() && getTok().getString().front() != '\n' &&
         getTok().getString().front() != '\r' && MAI.preserveAsmComments())
       Out.addExplicitComment(Twine(getTok().getString()));
-    StartOfStatement = true;
   }
 
   const AsmToken *tok = &Lexer.Lex();
 
   while (ExpandNextToken == ExpandMacros && tok->is(AsmToken::Identifier)) {
-    if (StartOfStatement) {
-      AsmToken NextTok;
-      MutableArrayRef<AsmToken> Buf(NextTok);
-      size_t ReadCount = Lexer.peekTokens(Buf);
-      if (ReadCount && NextTok.is(AsmToken::Identifier) &&
-          (NextTok.getString().equals_insensitive("equ") ||
-           NextTok.getString().equals_insensitive("textequ"))) {
-        // This looks like an EQU or TEXTEQU directive; don't expand the
-        // identifier, allowing for redefinitions.
-        break;
-      }
+    AsmToken NextTok;
+    MutableArrayRef<AsmToken> Buf(NextTok);
+    size_t ReadCount = Lexer.peekTokens(Buf);
+    if (ReadCount && NextTok.is(AsmToken::Identifier) &&
+        (NextTok.getString().equals_insensitive("equ") ||
+         NextTok.getString().equals_insensitive("textequ"))) {
+      // This looks like an EQU or TEXTEQU directive; don't expand the
+      // identifier, allowing for redefinitions.
+      break;
     }
     if (expandMacros())
       break;
@@ -1240,7 +1245,9 @@ bool MasmParser::Run(bool NoInitialTextSection, bool NoFinalize) {
     printPendingErrors();
 
     // Skipping to the next line if needed.
-    if (HasError && !getLexer().justConsumedEOL())
+    if (HasError &&
+        (!getLexer().justConsumedEOL() ||
+         (!EndStatementAtEOFStack.empty() && !EndStatementAtEOFStack.back())))
       eatToEndOfStatement();
   }
 
@@ -1324,7 +1331,7 @@ MasmParser::parseStringRefsTo(AsmToken::TokenKind EndTok) {
       EndStatementAtEOFStack.pop_back();
       jumpToLoc(ParentIncludeLoc, 0, EndStatementAtEOFStack.back());
       Lexer.Lex();
-      Start = getTok().getLoc().getPointer();
+      Start = ParentIncludeLoc.getPointer();
     } else {
       Lexer.Lex();
     }
@@ -1862,7 +1869,11 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
 
   // If preceded by an expansion operator, first expand all text macros and
   // macro functions.
-  if (getTok().is(AsmToken::Percent)) {
+  unsigned ExpansionDepth = 0;
+  while (getTok().is(AsmToken::Percent)) {
+    if (ExpansionDepth++ == MAI.getAsmMacroMaxNestingDepth())
+      return Error(getTok().getLoc(),
+                   "statement expansion exceeds the maximum nesting depth");
     SMLoc ExpansionLoc = getTok().getLoc();
     if (parseToken(AsmToken::Percent) || expandStatement(ExpansionLoc))
       return true;
@@ -2573,19 +2584,30 @@ bool MasmParser::expandMacro(raw_svector_ostream &OS, StringRef Body,
         OS << Argument;
       Pos = I;
     } else {
+      bool PrevEndedWithParamChar = false;
       for (const AsmToken &Token : A[Index]) {
-        // In MASM, you can write '%expr'.
-        // The prefix '%' evaluates the expression 'expr'
-        // and uses the result as a string (e.g. replace %(1+2) with the
-        // string "3").
-        // Here, we identify the integer token which is the result of the
-        // absolute expression evaluation and replace it with its string
-        // representation.
-        if (Token.getString().front() == '%' && Token.is(AsmToken::Integer))
-          // Emit an integer value to the buffer.
-          OS << Token.getIntVal();
-        else
-          OS << Token.getString();
+        StringRef TokenText = Token.getString();
+        bool IsPercentInt = !TokenText.empty() && TokenText.front() == '%' &&
+                            Token.is(AsmToken::Integer);
+        std::string EmittedStorage;
+        StringRef EmittedText;
+        if (IsPercentInt) {
+          // In MASM, you can write '%expr'.
+          // The prefix '%' evaluates the expression 'expr'
+          // and uses the result as a string (e.g. replace %(1+2) with the
+          // string "3").
+          EmittedStorage = std::to_string(Token.getIntVal());
+          EmittedText = EmittedStorage;
+        } else {
+          EmittedText = TokenText;
+        }
+        if (PrevEndedWithParamChar && !EmittedText.empty() &&
+            isMacroParameterChar(EmittedText.front()))
+          OS << ' ';
+
+        OS << EmittedText;
+        if (!EmittedText.empty())
+          PrevEndedWithParamChar = isMacroParameterChar(EmittedText.back());
       }
 
       Pos += Argument.size();
@@ -2873,7 +2895,9 @@ bool MasmParser::handleMacroInvocation(const MCAsmMacro *M, SMLoc NameLoc) {
     printPendingErrors();
 
     // Skipping to the next line if needed.
-    if (HasError && !getLexer().justConsumedEOL())
+    if (HasError &&
+        (!getLexer().justConsumedEOL() ||
+         (!EndStatementAtEOFStack.empty() && !EndStatementAtEOFStack.back())))
       eatToEndOfStatement();
   }
 
@@ -2974,9 +2998,19 @@ bool MasmParser::parseDirectiveEquate(StringRef IDVal, StringRef Name,
   }
   case DK_EQU: {
     // equDir: EQU accepts equType ::= immExpr | textLiteral.
-    // Only try textLiteral (angle-bracket syntax) for the text path;
-    // otherwise fall through to expression parsing.
+    // Only try textLiteral (angle-bracket syntax) or % text-expansion for the
+    // text path; otherwise fall through to expression parsing.
     std::string Value;
+    if (getTok().is(AsmToken::Percent)) {
+      SMLoc PercentLoc = getTok().getLoc();
+      Lex(); // Consume '%'.
+      std::string Raw = parseStringTo(AsmToken::EndOfStatement);
+      SmallString<80> Expanded;
+      if (expandTextMacrosInString(Raw, PercentLoc, Expanded))
+        return true;
+      return setTextVariable(Var, Name, StringRef(Expanded).trim(), NameLoc,
+                             Variable::REDEFINABLE);
+    }
     if (!parseAngleBracketString(Value))
       return setTextVariable(Var, Name, Value, NameLoc, Variable::REDEFINABLE);
     break;
@@ -4623,8 +4657,13 @@ bool MasmParser::parseDirectiveMacro(StringRef Name, SMLoc NameLoc) {
   Lexer.Lex();
 
   std::vector<std::string> Locals;
-  if (getTok().is(AsmToken::Identifier) &&
-      getTok().getIdentifier().equals_insensitive("local")) {
+  while (true) {
+    while (getTok().is(AsmToken::EndOfStatement))
+      Lexer.Lex();
+    if (getTok().isNot(AsmToken::Identifier) ||
+        !getTok().getIdentifier().equals_insensitive("local"))
+      break;
+
     Lex(); // Eat the LOCAL directive.
 
     StringRef ID;
@@ -5669,10 +5708,8 @@ MCAsmMacro *MasmParser::parseMacroLikeBody(SMLoc DirectiveLoc) {
   return &MacroLikeBodies.back();
 }
 
-bool MasmParser::expandStatement(SMLoc Loc) {
-  std::string Body = parseStringTo(AsmToken::EndOfStatement);
-  SMLoc EndLoc = getTok().getLoc();
-
+bool MasmParser::expandTextMacrosInString(StringRef Body, SMLoc Loc,
+                                          SmallVectorImpl<char> &OutBuf) {
   MCAsmMacroParameters Parameters;
   MCAsmMacroArguments Arguments;
 
@@ -5710,17 +5747,25 @@ bool MasmParser::expandStatement(SMLoc Loc) {
   MacroLikeBodies.emplace_back(StringRef(), Body, Parameters);
   MCAsmMacro M = MacroLikeBodies.back();
 
+  raw_svector_ostream OS(OutBuf);
+  return expandMacro(OS, M.Body, M.Parameters, Arguments, M.Locals, Loc);
+}
+
+bool MasmParser::expandStatement(SMLoc Loc) {
+  std::string Body = parseStringTo(AsmToken::EndOfStatement);
+  SMLoc EndLoc = getTok().getLoc();
+
   // Expand the statement in a new buffer.
   SmallString<80> Buf;
-  raw_svector_ostream OS(Buf);
-  if (expandMacro(OS, M.Body, M.Parameters, Arguments, M.Locals, EndLoc))
+  if (expandTextMacrosInString(Body, Loc, Buf))
     return true;
   std::unique_ptr<MemoryBuffer> Expansion =
-      MemoryBuffer::getMemBufferCopy(OS.str(), "<expansion>");
+      MemoryBuffer::getMemBufferCopy(Buf.str(), "<expansion>");
 
   // Jump to the expanded statement and prime the lexer.
   CurBuffer = SrcMgr.AddNewSourceBuffer(std::move(Expansion), EndLoc);
-  Lexer.setBuffer(SrcMgr.getMemoryBuffer(CurBuffer)->getBuffer());
+  Lexer.setBuffer(SrcMgr.getMemoryBuffer(CurBuffer)->getBuffer(), nullptr,
+                  /*EndStatementAtEOF=*/false);
   EndStatementAtEOFStack.push_back(false);
   Lex();
   return false;
@@ -6499,8 +6544,10 @@ MasmParser::evaluateBuiltinTextMacro(BuiltinSymbol Symbol, SMLoc StartLoc) {
     return sys::path::stem(SrcMgr.getMemoryBuffer(SrcMgr.getMainFileID())
                                ->getBufferIdentifier())
         .upper();
-  case BI_CURSEG:
-    return getStreamer().getCurrentSectionOnly()->getName().str();
+  case BI_CURSEG: {
+    MCSection *Sec = getStreamer().getCurrentSection().first;
+    return Sec ? Sec->getName().str() : std::string();
+  }
   }
   llvm_unreachable("unhandled built-in symbol");
 }
