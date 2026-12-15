@@ -7,6 +7,11 @@
  *===-----------------------------------------------------------------------===
  */
 
+#if defined(__arm64ec__) && defined(_MSC_VER)
+#if __has_include_next(<immintrin.h>)
+#include_next <immintrin.h>
+#endif
+#else
 #ifndef __IMMINTRIN_H
 #define __IMMINTRIN_H
 
@@ -769,3 +774,5 @@ static __inline__ unsigned __DEFAULT_FN_ATTRS _get_vlen(void) {
 #endif /* defined(_MSC_VER) && (defined(__i386__) || defined(__x86_64__)) && !defined(__arm64ec__) */
 
 #endif /* __IMMINTRIN_H */
+
+#endif /* !(defined(__arm64ec__) && defined(_MSC_VER)) */

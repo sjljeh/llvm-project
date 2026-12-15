@@ -7,6 +7,11 @@
  *===-----------------------------------------------------------------------===
  */
 
+#if defined(__arm64ec__) && defined(_MSC_VER)
+#if __has_include_next(<xmmintrin.h>)
+#include_next <xmmintrin.h>
+#endif
+#else
 #ifndef __XMMINTRIN_H
 #define __XMMINTRIN_H
 
@@ -3153,3 +3158,5 @@ do { \
 #endif
 
 #endif /* __XMMINTRIN_H */
+
+#endif /* !(defined(__arm64ec__) && defined(_MSC_VER)) */

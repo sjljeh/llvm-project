@@ -2014,6 +2014,9 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
   `_interlockedbittestand{reset,set}16` with AArch64 `_acq`/`_rel`/`_nf` and
   x86-64 `_HLEAcquire`/`_HLERelease` variants).
 
+- On Windows ARM64EC, x86 `*intrin.h` headers now forward to MSVC's SDK headers
+  and `<intrin.h>` includes `<softintrin.h>`.
+
 #### LoongArch Support
 
 - `loongarch32-*-none-elf` and `loongarch64-*-none-elf` targets now use the

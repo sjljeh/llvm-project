@@ -7,6 +7,11 @@
  *===-----------------------------------------------------------------------===
  */
 
+#if defined(__arm64ec__) && defined(_MSC_VER)
+#if __has_include_next(<tmmintrin.h>)
+#include_next <tmmintrin.h>
+#endif
+#else
 #ifndef __TMMINTRIN_H
 #define __TMMINTRIN_H
 
@@ -777,3 +782,5 @@ static __inline__ __m64 __DEFAULT_FN_ATTRS_CONSTEXPR _mm_sign_pi32(__m64 __a,
 #undef __DEFAULT_FN_ATTRS_CONSTEXPR
 
 #endif /* __TMMINTRIN_H */
+
+#endif /* !(defined(__arm64ec__) && defined(_MSC_VER)) */
