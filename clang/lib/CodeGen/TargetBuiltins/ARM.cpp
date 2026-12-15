@@ -2315,6 +2315,139 @@ Value *CodeGenFunction::EmitARMBuiltinExpr(unsigned BuiltinID,
     return Builder.CreateCall(F, Metadata);
   }
 
+  if (BuiltinID == clang::ARM::BI_WriteStatusReg) {
+    Value *Val = EmitScalarExpr(E->getArg(0));
+    uint64_t SysReg =
+        E->getArg(1)->EvaluateKnownConstInt(getContext()).getZExtValue();
+    uint64_t Mask =
+        E->getArg(2)->EvaluateKnownConstInt(getContext()).getZExtValue();
+    std::string Spec = SysReg ? "spsr_" : "cpsr_";
+    if (Mask & 1) Spec += 'c';
+    if (Mask & 2) Spec += 'x';
+    if (Mask & 4) Spec += 's';
+    if (Mask & 8) Spec += 'f';
+    if (Spec.back() == '_')
+      Spec += "cxsf";
+    llvm::FunctionType *FTy = llvm::FunctionType::get(VoidTy, {Int32Ty}, false);
+    llvm::InlineAsm *IA = llvm::InlineAsm::get(
+        FTy, "msr " + Spec + ", $0", "r", /*hasSideEffects=*/true);
+    return Builder.CreateCall(IA, {Val});
+  }
+
+  if (BuiltinID == clang::ARM::BI__prefetchw) {
+    Value *Address = EmitScalarExpr(E->getArg(0));
+    Value *RW = llvm::ConstantInt::get(Int32Ty, 1);
+    Value *Locality = llvm::ConstantInt::get(Int32Ty, 3);
+    Value *IsData = llvm::ConstantInt::get(Int32Ty, 1);
+    Function *F = CGM.getIntrinsic(Intrinsic::prefetch, Address->getType());
+    return Builder.CreateCall(F, {Address, RW, Locality, IsData});
+  }
+
+  if (BuiltinID == clang::ARM::BI__rdpmccntr64) {
+    llvm::Type *RetTy = llvm::StructType::get(Int32Ty, Int32Ty);
+    llvm::FunctionType *FTy = llvm::FunctionType::get(RetTy, false);
+    llvm::InlineAsm *IA = llvm::InlineAsm::get(
+        FTy, "udf #250", "={r0},={r1}", /*hasSideEffects=*/true);
+    Value *Pair = Builder.CreateCall(IA);
+    Value *Lo = Builder.CreateZExt(Builder.CreateExtractValue(Pair, 0), Int64Ty);
+    Value *Hi = Builder.CreateZExt(Builder.CreateExtractValue(Pair, 1), Int64Ty);
+    return Builder.CreateOr(Builder.CreateShl(Hi, 32), Lo);
+  }
+
+  if (BuiltinID == clang::ARM::BI__swi || BuiltinID == clang::ARM::BI__svc ||
+      BuiltinID == clang::ARM::BI__hvc || BuiltinID == clang::ARM::BI__trap) {
+    uint64_t Imm =
+        E->getArg(0)->EvaluateKnownConstInt(getContext()).getZExtValue();
+    SmallVector<Value *, 4> Args;
+    SmallVector<llvm::Type *, 4> ArgTys;
+    unsigned NumRegArgs = std::min<unsigned>(E->getNumArgs() - 1, 4);
+    std::string Constraints = "={r0}";
+    for (unsigned I = 1; I < NumRegArgs; ++I)
+      Constraints += ",={r" + std::to_string(I) + "}";
+    for (unsigned I = 0; I < NumRegArgs; ++I) {
+      Value *Arg = EmitScalarExpr(E->getArg(I + 1));
+      llvm::Type *ATy = Arg->getType();
+      if (ATy->isPointerTy())
+        Arg = Builder.CreatePtrToInt(Arg, Int32Ty);
+      else if (ATy->isFloatingPointTy())
+        Arg = Builder.CreateZExtOrTrunc(
+            Builder.CreateBitCast(
+                Arg, Builder.getIntNTy(ATy->getPrimitiveSizeInBits())),
+            Int32Ty);
+      else
+        Arg = Builder.CreateIntCast(
+            Arg, Int32Ty, E->getArg(I + 1)->getType()->isSignedIntegerType());
+      Args.push_back(Arg);
+      ArgTys.push_back(Int32Ty);
+      Constraints += "," + std::to_string(I);
+    }
+    for (unsigned I = std::max(1u, NumRegArgs); I < 4; ++I)
+      Constraints += ",~{r" + std::to_string(I) + "}";
+    Constraints += ",~{r12},~{lr},~{cc},~{memory}";
+
+    std::string AsmStr;
+    if (BuiltinID == clang::ARM::BI__hvc) {
+      if (getTarget().hasFeatureEnabled(getTarget().getTargetOpts().FeatureMap,
+                                        "virtualization")) {
+        AsmStr = "hvc #" + std::to_string(Imm);
+      } else if (getTarget().getTriple().isThumb()) {
+        uint32_t Enc = 0xF7E08000u | (uint32_t(((Imm >> 12) & 0xFu) << 16)) |
+                       uint32_t(Imm & 0xFFFu);
+        AsmStr = ".inst.w " + std::to_string(Enc);
+      } else {
+        uint32_t Enc = 0xE1400070u | (uint32_t((Imm & 0xFFF0u) << 4)) |
+                       uint32_t(Imm & 0xFu);
+        AsmStr = ".inst " + std::to_string(Enc);
+      }
+    } else if (BuiltinID == clang::ARM::BI__trap) {
+      AsmStr = "bkpt #" + std::to_string(Imm);
+    } else {
+      AsmStr = "svc #" + std::to_string(Imm);
+    }
+
+    llvm::Type *RetTy =
+        NumRegArgs > 1
+            ? static_cast<llvm::Type *>(llvm::StructType::get(
+                  getLLVMContext(),
+                  SmallVector<llvm::Type *, 4>(NumRegArgs, Int32Ty)))
+            : static_cast<llvm::Type *>(Int32Ty);
+    llvm::FunctionType *FTy = llvm::FunctionType::get(RetTy, ArgTys, false);
+    llvm::InlineAsm *IA =
+        llvm::InlineAsm::get(FTy, AsmStr, Constraints, /*hasSideEffects=*/true);
+    Value *Res = Builder.CreateCall(IA, Args);
+    return NumRegArgs > 1 ? Builder.CreateExtractValue(Res, 0) : Res;
+  }
+
+  if (BuiltinID == clang::ARM::BI_AddSatInt ||
+      BuiltinID == clang::ARM::BI_SubSatInt) {
+    Intrinsic::ID IID = BuiltinID == clang::ARM::BI_AddSatInt
+                            ? Intrinsic::arm_qadd
+                            : Intrinsic::arm_qsub;
+    return Builder.CreateCall(
+        CGM.getIntrinsic(IID),
+        {EmitScalarExpr(E->getArg(0)), EmitScalarExpr(E->getArg(1))});
+  }
+
+  if (BuiltinID == clang::ARM::BI_DAddSatInt ||
+      BuiltinID == clang::ARM::BI_DSubSatInt) {
+    const char *AsmStr = BuiltinID == clang::ARM::BI_DAddSatInt
+                             ? "qdadd $0, $1, $2"
+                             : "qdsub $0, $1, $2";
+    llvm::FunctionType *FTy =
+        llvm::FunctionType::get(Int32Ty, {Int32Ty, Int32Ty}, false);
+    llvm::InlineAsm *IA =
+        llvm::InlineAsm::get(FTy, AsmStr, "=r,r,r", /*hasSideEffects=*/false);
+    return Builder.CreateCall(
+        IA, {EmitScalarExpr(E->getArg(0)), EmitScalarExpr(E->getArg(1))});
+  }
+
+  if (BuiltinID == clang::ARM::BI_isunordered ||
+      BuiltinID == clang::ARM::BI_isunorderedf) {
+    Value *LHS = EmitScalarExpr(E->getArg(0));
+    Value *RHS = EmitScalarExpr(E->getArg(1));
+    return Builder.CreateZExt(Builder.CreateFCmpUNO(LHS, RHS), Int32Ty);
+  }
+
   if (BuiltinID == clang::ARM::BI__builtin_arm_prefetch) {
     Value *Address = EmitScalarExpr(E->getArg(0));
     Value *RW      = EmitScalarExpr(E->getArg(1));
@@ -2363,12 +2496,14 @@ Value *CodeGenFunction::EmitARMBuiltinExpr(unsigned BuiltinID,
   }
 
   if (BuiltinID == clang::ARM::BI__builtin_arm_mcrr ||
-      BuiltinID == clang::ARM::BI__builtin_arm_mcrr2) {
+      BuiltinID == clang::ARM::BI__builtin_arm_mcrr2 ||
+      BuiltinID == clang::ARM::BI_MoveToCoprocessor64) {
     Function *F;
 
     switch (BuiltinID) {
     default: llvm_unreachable("unexpected builtin");
     case clang::ARM::BI__builtin_arm_mcrr:
+    case clang::ARM::BI_MoveToCoprocessor64:
       F = CGM.getIntrinsic(Intrinsic::arm_mcrr);
       break;
     case clang::ARM::BI__builtin_arm_mcrr2:
@@ -2383,9 +2518,10 @@ Value *CodeGenFunction::EmitARMBuiltinExpr(unsigned BuiltinID,
     // but internally it's represented as 2 32
     // bit integers.
 
-    Value *Coproc = EmitScalarExpr(E->getArg(0));
-    Value *Opc1 = EmitScalarExpr(E->getArg(1));
-    Value *RtAndRt2 = EmitScalarExpr(E->getArg(2));
+    bool IsMS = BuiltinID == clang::ARM::BI_MoveToCoprocessor64;
+    Value *Coproc = EmitScalarExpr(E->getArg(IsMS ? 1 : 0));
+    Value *Opc1 = EmitScalarExpr(E->getArg(IsMS ? 2 : 1));
+    Value *RtAndRt2 = EmitScalarExpr(E->getArg(IsMS ? 0 : 2));
     Value *CRm = EmitScalarExpr(E->getArg(3));
 
     Value *C1 = llvm::ConstantInt::get(Int64Ty, 32);
@@ -2397,12 +2533,14 @@ Value *CodeGenFunction::EmitARMBuiltinExpr(unsigned BuiltinID,
   }
 
   if (BuiltinID == clang::ARM::BI__builtin_arm_mrrc ||
-      BuiltinID == clang::ARM::BI__builtin_arm_mrrc2) {
+      BuiltinID == clang::ARM::BI__builtin_arm_mrrc2 ||
+      BuiltinID == clang::ARM::BI_MoveFromCoprocessor64) {
     Function *F;
 
     switch (BuiltinID) {
     default: llvm_unreachable("unexpected builtin");
     case clang::ARM::BI__builtin_arm_mrrc:
+    case clang::ARM::BI_MoveFromCoprocessor64:
       F = CGM.getIntrinsic(Intrinsic::arm_mrrc);
       break;
     case clang::ARM::BI__builtin_arm_mrrc2:
