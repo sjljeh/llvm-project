@@ -1,0 +1,235 @@
+## Verify BaseRelocRef::moveNext() skips the 16-bit adjustment word following
+## IMAGE_REL_BASED_HIGHADJ and terminates cleanly when a .reloc block ends with
+## a truncated HIGHADJ entry lacking its trailing word.
+
+# RUN: yaml2obj --docnum=1 %s -o %t1.exe
+# RUN: llvm-readobj --coff-basereloc %t1.exe | FileCheck %s --check-prefix=TRUNC
+
+# TRUNC:      BaseReloc [
+# TRUNC-NEXT:   Entry {
+# TRUNC-NEXT:     Type: HIGHADJ
+# TRUNC-NEXT:     Address: 0x1010
+# TRUNC-NEXT:   }
+# TRUNC-NEXT: ]
+
+--- !COFF
+OptionalHeader:
+  AddressOfEntryPoint: 4096
+  ImageBase:       4194304
+  SectionAlignment: 4096
+  FileAlignment:   512
+  MajorOperatingSystemVersion: 6
+  MinorOperatingSystemVersion: 0
+  MajorImageVersion: 0
+  MinorImageVersion: 0
+  MajorSubsystemVersion: 6
+  MinorSubsystemVersion: 0
+  Subsystem:       IMAGE_SUBSYSTEM_WINDOWS_CUI
+  DLLCharacteristics: [ ]
+  SizeOfStackReserve: 1048576
+  SizeOfStackCommit: 4096
+  SizeOfHeapReserve: 1048576
+  SizeOfHeapCommit: 4096
+  BaseRelocationTable:
+    RelativeVirtualAddress: 8192
+    Size:            10
+header:
+  Machine:         IMAGE_FILE_MACHINE_I386
+  Characteristics: [ IMAGE_FILE_EXECUTABLE_IMAGE, IMAGE_FILE_32BIT_MACHINE ]
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    VirtualAddress:  4096
+    VirtualSize:     4
+    SectionData:     C3909090
+  - Name:            .reloc
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_DISCARDABLE ]
+    VirtualAddress:  8192
+    VirtualSize:     10
+    ## PageRVA = 0x1000, BlockSize = 10, single HIGHADJ (4) entry at offset 0x10.
+    SectionData:     001000000A0000001040
+symbols:         []
+...
+
+# RUN: yaml2obj --docnum=2 %s -o %t2.exe
+# RUN: llvm-readobj --coff-basereloc %t2.exe | FileCheck %s --check-prefix=VALID
+
+# VALID:      BaseReloc [
+# VALID-NEXT:   Entry {
+# VALID-NEXT:     Type: HIGHADJ
+# VALID-NEXT:     Address: 0x1010
+# VALID-NEXT:   }
+# VALID-NEXT:   Entry {
+# VALID-NEXT:     Type: HIGHLOW
+# VALID-NEXT:     Address: 0x1024
+# VALID-NEXT:   }
+# VALID-NEXT: ]
+
+--- !COFF
+OptionalHeader:
+  AddressOfEntryPoint: 4096
+  ImageBase:       4194304
+  SectionAlignment: 4096
+  FileAlignment:   512
+  MajorOperatingSystemVersion: 6
+  MinorOperatingSystemVersion: 0
+  MajorImageVersion: 0
+  MinorImageVersion: 0
+  MajorSubsystemVersion: 6
+  MinorSubsystemVersion: 0
+  Subsystem:       IMAGE_SUBSYSTEM_WINDOWS_CUI
+  DLLCharacteristics: [ ]
+  SizeOfStackReserve: 1048576
+  SizeOfStackCommit: 4096
+  SizeOfHeapReserve: 1048576
+  SizeOfHeapCommit: 4096
+  BaseRelocationTable:
+    RelativeVirtualAddress: 8192
+    Size:            14
+header:
+  Machine:         IMAGE_FILE_MACHINE_I386
+  Characteristics: [ IMAGE_FILE_EXECUTABLE_IMAGE, IMAGE_FILE_32BIT_MACHINE ]
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    VirtualAddress:  4096
+    VirtualSize:     4
+    SectionData:     C3909090
+  - Name:            .reloc
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_DISCARDABLE ]
+    VirtualAddress:  8192
+    VirtualSize:     14
+    ## PageRVA = 0x1000, BlockSize = 14:
+    ##   0x4010 = HIGHADJ at offset 0x10
+    ##   0x3020 = 16-bit adjustment word (must be skipped, not decoded as HIGHLOW)
+    ##   0x3024 = HIGHLOW at offset 0x24
+    SectionData:     001000000E000000104020302430
+symbols:         []
+...
+
+## Malformed .reloc blocks (zero BlockSize, BlockSize < sizeof(header),
+## odd BlockSize, and BlockSize exceeding the table end) must terminate cleanly
+## without looping or crashing.
+# RUN: yaml2obj --docnum=3 %s -o %t3.exe
+# RUN: llvm-readobj --coff-basereloc %t3.exe | FileCheck %s --check-prefix=EMPTY
+# RUN: yaml2obj --docnum=4 %s -o %t4.exe
+# RUN: llvm-readobj --coff-basereloc %t4.exe | FileCheck %s --check-prefix=EMPTY
+# RUN: yaml2obj --docnum=5 %s -o %t5.exe
+# RUN: llvm-readobj --coff-basereloc %t5.exe | FileCheck %s --check-prefix=EMPTY
+# RUN: yaml2obj --docnum=6 %s -o %t6.exe
+# RUN: llvm-readobj --coff-basereloc %t6.exe | FileCheck %s --check-prefix=EMPTY
+
+# EMPTY:      BaseReloc [
+# EMPTY-NEXT: ]
+
+--- !COFF
+OptionalHeader:
+  AddressOfEntryPoint: 4096
+  ImageBase:       4194304
+  SectionAlignment: 4096
+  FileAlignment:   512
+  Subsystem:       IMAGE_SUBSYSTEM_WINDOWS_CUI
+  BaseRelocationTable:
+    RelativeVirtualAddress: 8192
+    Size:            12
+header:
+  Machine:         IMAGE_FILE_MACHINE_I386
+  Characteristics: [ IMAGE_FILE_EXECUTABLE_IMAGE, IMAGE_FILE_32BIT_MACHINE ]
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    VirtualAddress:  4096
+    VirtualSize:     4
+    SectionData:     C3909090
+  - Name:            .reloc
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_DISCARDABLE ]
+    VirtualAddress:  8192
+    VirtualSize:     12
+    ## BlockSize = 0
+    SectionData:     001000000000000010300000
+symbols:         []
+...
+
+--- !COFF
+OptionalHeader:
+  AddressOfEntryPoint: 4096
+  ImageBase:       4194304
+  SectionAlignment: 4096
+  FileAlignment:   512
+  Subsystem:       IMAGE_SUBSYSTEM_WINDOWS_CUI
+  BaseRelocationTable:
+    RelativeVirtualAddress: 8192
+    Size:            12
+header:
+  Machine:         IMAGE_FILE_MACHINE_I386
+  Characteristics: [ IMAGE_FILE_EXECUTABLE_IMAGE, IMAGE_FILE_32BIT_MACHINE ]
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    VirtualAddress:  4096
+    VirtualSize:     4
+    SectionData:     C3909090
+  - Name:            .reloc
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_DISCARDABLE ]
+    VirtualAddress:  8192
+    VirtualSize:     12
+    ## BlockSize = 4 (< sizeof(coff_base_reloc_block_header))
+    SectionData:     001000000400000010300000
+symbols:         []
+...
+
+--- !COFF
+OptionalHeader:
+  AddressOfEntryPoint: 4096
+  ImageBase:       4194304
+  SectionAlignment: 4096
+  FileAlignment:   512
+  Subsystem:       IMAGE_SUBSYSTEM_WINDOWS_CUI
+  BaseRelocationTable:
+    RelativeVirtualAddress: 8192
+    Size:            12
+header:
+  Machine:         IMAGE_FILE_MACHINE_I386
+  Characteristics: [ IMAGE_FILE_EXECUTABLE_IMAGE, IMAGE_FILE_32BIT_MACHINE ]
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    VirtualAddress:  4096
+    VirtualSize:     4
+    SectionData:     C3909090
+  - Name:            .reloc
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_DISCARDABLE ]
+    VirtualAddress:  8192
+    VirtualSize:     12
+    ## BlockSize = 11 (odd / misaligned)
+    SectionData:     001000000B00000010300000
+symbols:         []
+...
+
+--- !COFF
+OptionalHeader:
+  AddressOfEntryPoint: 4096
+  ImageBase:       4194304
+  SectionAlignment: 4096
+  FileAlignment:   512
+  Subsystem:       IMAGE_SUBSYSTEM_WINDOWS_CUI
+  BaseRelocationTable:
+    RelativeVirtualAddress: 8192
+    Size:            12
+header:
+  Machine:         IMAGE_FILE_MACHINE_I386
+  Characteristics: [ IMAGE_FILE_EXECUTABLE_IMAGE, IMAGE_FILE_32BIT_MACHINE ]
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    VirtualAddress:  4096
+    VirtualSize:     4
+    SectionData:     C3909090
+  - Name:            .reloc
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_DISCARDABLE ]
+    VirtualAddress:  8192
+    VirtualSize:     12
+    ## BlockSize = 0x100000 (far beyond table end)
+    SectionData:     001000000000100010300000
+symbols:         []
+...
