@@ -16,6 +16,8 @@
 
 #include "llvm/Object/COFFModuleDefinition.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Object/COFFImportFile.h"
@@ -331,12 +333,14 @@ private:
   }
 
   Error parseExport() {
+    if (Tok.Value.empty())
+      return createError("empty export name");
     COFFShortExport E;
     E.Name = std::string(Tok.Value);
     read();
     if (Tok.K == Equal) {
       read();
-      if (Tok.K != Identifier)
+      if (Tok.K != Identifier || Tok.Value.empty())
         return createError("identifier expected, but got " + Tok.Value);
       E.ExtName = E.Name;
       E.Name = std::string(Tok.Value);
@@ -356,18 +360,28 @@ private:
 
     for (;;) {
       read();
-      if (Tok.K == Identifier && Tok.Value[0] == '@') {
+      if (Tok.K == Identifier && !Tok.Value.empty() && Tok.Value[0] == '@') {
+        StringRef OrdStr;
         if (Tok.Value == "@") {
           // "foo @ 10"
           read();
-          Tok.Value.getAsInteger(10, E.Ordinal);
-        } else if (Tok.Value.drop_front().getAsInteger(10, E.Ordinal)) {
-          // "foo \n @bar" - Not an ordinal modifier at all, but the next
-          // export (fastcall decorated) - complete the current one.
-          unget();
-          Info.Exports.push_back(E);
-          return Error::success();
+          OrdStr = Tok.Value;
+        } else {
+          OrdStr = Tok.Value.drop_front();
+          StringRef Digits =
+              OrdStr.starts_with("-") ? OrdStr.drop_front() : OrdStr;
+          if (Digits.empty() || !llvm::all_of(Digits, llvm::isDigit)) {
+            // "foo \n @bar" - Not an ordinal modifier at all, but the next
+            // export (fastcall decorated) - complete the current one.
+            unget();
+            Info.Exports.push_back(E);
+            return Error::success();
+          }
         }
+        uint32_t Ord = 0;
+        if (OrdStr.getAsInteger(10, Ord) || Ord == 0 || Ord > 65535)
+          return createError("invalid ordinal: " + OrdStr);
+        E.Ordinal = static_cast<uint16_t>(Ord);
         // "foo @10"
         read();
         if (Tok.K == KwNoname) {
