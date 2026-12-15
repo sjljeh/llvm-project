@@ -1976,6 +1976,8 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
       std::string low = s.lower();
       if (low == "unusedlibs")
         config->verboseUnusedLibs = true;
+      else if (low == "unuseddelayload")
+        config->verboseUnusedDelayLoad = true;
       else if (low == "icf")
         config->verboseICF = true;
       else if (low == "ref")
@@ -3006,14 +3008,9 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   {
     llvm::TimeTraceScope timeScope("Delay load");
     for (auto *arg : args.filtered(OPT_delayload)) {
-      config->delayLoads.insert(StringRef(arg->getValue()).lower());
-      ctx.forEachActiveSymtab([&](SymbolTable &symtab) {
-        if (symtab.machine == I386) {
-          symtab.delayLoadHelper = symtab.addGCRoot("___delayLoadHelper2@8");
-        } else {
-          symtab.delayLoadHelper = symtab.addGCRoot("__delayLoadHelper2", true);
-        }
-      });
+      StringRef name = arg->getValue();
+      if (config->delayLoads.insert(name.lower()).second)
+        config->delayLoadList.push_back(name);
     }
   }
 
@@ -3201,12 +3198,33 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
         symtab.addUndefined(symtab.mangle("__buildid"));
   });
 
+  // Root __delayLoadHelper2 only if at least one import from a /delayload DLL
+  // has been loaded.
+  auto ensureDelayLoadHelper = [&]() -> bool {
+    if (config->delayLoads.empty() || ctx.symtab.delayLoadHelper)
+      return false;
+    bool hasDelayImport =
+        llvm::any_of(ctx.importFileInstances, [&](ImportFile *f) {
+          return config->delayLoads.contains(StringRef(f->dllName).lower());
+        });
+    if (!hasDelayImport)
+      return false;
+    ctx.forEachActiveSymtab([&](SymbolTable &symtab) {
+      if (symtab.machine == I386)
+        symtab.delayLoadHelper = symtab.addGCRoot("___delayLoadHelper2@8");
+      else
+        symtab.delayLoadHelper = symtab.addGCRoot("__delayLoadHelper2", true);
+    });
+    return true;
+  };
+
   // This code may add new undefined symbols to the link, which may enqueue more
   // symbol resolution tasks, so we need to continue executing tasks until we
   // converge.
   {
     llvm::TimeTraceScope timeScope("Add unresolved symbols");
     do {
+      ensureDelayLoadHelper();
       ctx.forEachSymtab([&](SymbolTable &symtab) {
         // Windows specific -- if entry point is not found,
         // search for its mangled names.
@@ -3357,6 +3375,12 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // If we generated native object files from bitcode files, this resolves
   // references to the symbols we use from them.
   run();
+  if (ensureDelayLoadHelper()) {
+    ctx.forEachActiveSymtab(
+        [](SymbolTable &symtab) { symtab.resolveAlternateNames(); });
+    while (run())
+      ;
+  }
 
   // Apply symbol renames for -wrap.
   ctx.forEachSymtab([](SymbolTable &symtab) {
