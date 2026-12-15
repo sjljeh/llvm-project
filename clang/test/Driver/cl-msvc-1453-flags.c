@@ -1,4 +1,4 @@
-// REQUIRES: x86-registered-target
+// REQUIRES: x86-registered-target, aarch64-registered-target
 
 // === /arch:AVX10.1 & /arch:AVX10.2 with /vlen=* ===
 // RUN: %clang_cl -m64 --target=x86_64-pc-windows-msvc /arch:AVX10.1 -### -- %s 2>&1 | FileCheck --check-prefix=AVX10_1 %s
@@ -64,5 +64,22 @@
 
 // RUN: not %clang_cl --target=i686-pc-windows-msvc /feature:APX -### -- %s 2>&1 | FileCheck --check-prefix=FEAT-APX-X86 %s
 // FEAT-APX-X86: error: unsupported option
+
+// === ARM64 /guard:signret[-] and /forceInterlockedFunctions[-] ===
+// RUN: %clang_cl --target=aarch64-pc-windows-msvc /guard:signret /forceInterlockedFunctions -Werror -### -- %s 2>&1 | FileCheck --check-prefix=ARM64-GUARD %s
+// ARM64-GUARD-NOT: unused during compilation
+// ARM64-GUARD-DAG: "-msign-return-address=non-leaf"
+// ARM64-GUARD-DAG: "-msign-return-address-key=b_key"
+// ARM64-GUARD-DAG: "-target-feature" "+outline-atomics"
+
+// RUN: %clang_cl --target=aarch64-pc-windows-msvc /guard:signret /guard:signret- /forceInterlockedFunctions- -Werror -### -- %s 2>&1 | FileCheck --check-prefix=ARM64-GUARD-OFF %s
+// ARM64-GUARD-OFF-NOT: -msign-return-address=
+// ARM64-GUARD-OFF: "-target-feature" "-outline-atomics"
+
+// RUN: not %clang_cl --target=x86_64-pc-windows-msvc /guard:signret -### -- %s 2>&1 | FileCheck --check-prefix=SIGNRET-X64 %s
+// SIGNRET-X64: error: unsupported option '/guard:signret' for target
+
+// RUN: %clang_cl --target=x86_64-pc-windows-msvc /forceInterlockedFunctions -### -- %s 2>&1 | FileCheck --check-prefix=OUTLINE-X64 %s
+// OUTLINE-X64: warning: 'x86_64' does not support '-moutline-atomics'; flag ignored
 
 void f(void) {}
