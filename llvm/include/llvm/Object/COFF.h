@@ -885,6 +885,7 @@ private:
 
   friend class ImportDirectoryEntryRef;
   friend class ExportDirectoryEntryRef;
+  friend class BaseRelocRef;
   const coff_file_header *COFFHeader;
   const coff_bigobj_file_header *COFFBigObjHeader;
   const pe32_header *PE32Header;
@@ -1344,9 +1345,8 @@ private:
 class BaseRelocRef {
 public:
   BaseRelocRef() = default;
-  BaseRelocRef(const coff_base_reloc_block_header *Header,
-               const COFFObjectFile *Owner)
-      : Header(Header), Index(0) {}
+  LLVM_ABI BaseRelocRef(const coff_base_reloc_block_header *Header,
+                        const COFFObjectFile *Owner);
 
   LLVM_ABI bool operator==(const BaseRelocRef &Other) const;
   LLVM_ABI void moveNext();
@@ -1355,8 +1355,9 @@ public:
   LLVM_ABI Error getRVA(uint32_t &Result) const;
 
 private:
-  const coff_base_reloc_block_header *Header;
-  uint32_t Index;
+  const coff_base_reloc_block_header *Header = nullptr;
+  const coff_base_reloc_block_header *End = nullptr;
+  uint32_t Index = 0;
 };
 
 class DynamicRelocRef {
