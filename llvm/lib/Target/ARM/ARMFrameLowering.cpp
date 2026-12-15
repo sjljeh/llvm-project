@@ -874,6 +874,61 @@ static int getMaxFPOffset(const ARMSubtarget &STI, const ARMFunctionInfo &AFI,
   return -FPCXTSaveSize - AFI.getArgRegsSaveSize() - MaxRegBytes;
 }
 
+static void emitEHRecoverFPSpill(const ARMFrameLowering &AFL,
+                                 MachineFunction &MF, MachineBasicBlock &MBB,
+                                 MachineBasicBlock::iterator MBBI,
+                                 const DebugLoc &dl,
+                                 const ARMBaseInstrInfo &TII,
+                                 const ARMBaseRegisterInfo *RegInfo,
+                                 const ARMFunctionInfo *AFI, bool isARM) {
+  if (MBB.isEHFuncletEntry() || AFI->getEHRecoverFPFrameIndex() < 0)
+    return;
+  int RecoverFPFI = AFI->getEHRecoverFPFrameIndex();
+  Register StoreBase;
+  int64_t StoreOffset =
+      AFL.ResolveFrameIndexReference(MF, RecoverFPFI, StoreBase, 0);
+  Register BaseReg = RegInfo->getBaseRegister();
+  if (StoreBase == BaseReg)
+    StoreBase = ARM::SP;
+  if (isARM) {
+    if (StoreOffset >= -4095 && StoreOffset <= 4095) {
+      BuildMI(MBB, MBBI, dl, TII.get(ARM::STRi12))
+          .addReg(BaseReg)
+          .addReg(StoreBase)
+          .addImm(StoreOffset)
+          .add(predOps(ARMCC::AL));
+    } else {
+      emitRegPlusImmediate(true, MBB, MBBI, dl, TII, ARM::R12, StoreBase,
+                           StoreOffset);
+      BuildMI(MBB, MBBI, dl, TII.get(ARM::STRi12))
+          .addReg(BaseReg)
+          .addReg(ARM::R12, RegState::Kill)
+          .addImm(0)
+          .add(predOps(ARMCC::AL));
+    }
+  } else if (StoreOffset >= 0 && StoreOffset <= 4095) {
+    BuildMI(MBB, MBBI, dl, TII.get(ARM::t2STRi12))
+        .addReg(BaseReg)
+        .addReg(StoreBase)
+        .addImm(StoreOffset)
+        .add(predOps(ARMCC::AL));
+  } else if (StoreOffset >= -255 && StoreOffset < 0) {
+    BuildMI(MBB, MBBI, dl, TII.get(ARM::t2STRi8))
+        .addReg(BaseReg)
+        .addReg(StoreBase)
+        .addImm(StoreOffset)
+        .add(predOps(ARMCC::AL));
+  } else {
+    emitRegPlusImmediate(false, MBB, MBBI, dl, TII, ARM::R12, StoreBase,
+                         StoreOffset);
+    BuildMI(MBB, MBBI, dl, TII.get(ARM::t2STRi12))
+        .addReg(BaseReg)
+        .addReg(ARM::R12, RegState::Kill)
+        .addImm(0)
+        .add(predOps(ARMCC::AL));
+  }
+}
+
 void ARMFrameLowering::emitPrologue(MachineFunction &MF,
                                     MachineBasicBlock &MBB) const {
   MachineBasicBlock::iterator MBBI = MBB.begin();
@@ -932,6 +987,7 @@ void ARMFrameLowering::emitPrologue(MachineFunction &MF,
           .setMIFlag(MachineInstr::FrameSetup);
       MF.setHasWinCFI(true);
     }
+    emitEHRecoverFPSpill(*this, MF, MBB, MBBI, dl, TII, RegInfo, AFI, isARM);
     return;
   }
 
@@ -1364,6 +1420,11 @@ void ARMFrameLowering::emitPrologue(MachineFunction &MF,
 
     AFI->setShouldRestoreSPFromFP(true);
   }
+
+  // If this outlined SEH filter calls llvm.eh.recoverfp, spill the incoming
+  // parent base pointer (r6) into its dedicated stack slot before setting up
+  // our own base pointer (which overwrites r6 with sp).
+  emitEHRecoverFPSpill(*this, MF, MBB, MBBI, dl, TII, RegInfo, AFI, isARM);
 
   // If we need a base pointer, set it up here. It's whatever the value
   // of the stack pointer is at this point. Any variable size objects
