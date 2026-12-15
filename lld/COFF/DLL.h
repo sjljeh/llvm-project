@@ -45,6 +45,8 @@ public:
   void create();
   std::vector<Chunk *> getChunks();
   std::vector<Chunk *> getDataChunks();
+  ArrayRef<Chunk *> getModuleHandles() { return moduleHandles; }
+  ArrayRef<Chunk *> getAddresses() { return addresses; }
   ArrayRef<Chunk *> getCodeChunks() { return thunks; }
   ArrayRef<Chunk *> getCodePData() { return pdata; }
   ArrayRef<Chunk *> getCodeUnwindInfo() { return unwindinfo; }

@@ -18,19 +18,23 @@
 # RUN: llvm-readobj --coff-load-config %t4.exe | FileCheck %s --check-prefix=OFF
 
 # BOTH:      GuardCFFunctionCount: 1
-# BOTH:      GuardFlags [ (0x410500)
+# BOTH:      GuardFlags [ (0x413500)
 # BOTH-NEXT:   CF_FUNCTION_TABLE_PRESENT (0x400)
 # BOTH-NEXT:   CF_INSTRUMENTED (0x100)
 # BOTH-NEXT:   CF_LONGJUMP_TABLE_PRESENT (0x10000)
+# BOTH-NEXT:   DELAYLOAD_IAT_IN_ITS_OWN_SECTION (0x2000)
 # BOTH-NEXT:   EH_CONTINUATION_TABLE_PRESENT (0x400000)
+# BOTH-NEXT:   PROTECT_DELAYLOAD_IAT (0x1000)
 # BOTH-NEXT: ]
 # BOTH:      GuardLongJumpTargetCount: 1
 # BOTH:      GuardEHContinuationCount: 1
 
 # NOLJMP:      GuardCFFunctionCount: 1
-# NOLJMP:      GuardFlags [ (0x500)
+# NOLJMP:      GuardFlags [ (0x3500)
 # NOLJMP-NEXT:   CF_FUNCTION_TABLE_PRESENT (0x400)
 # NOLJMP-NEXT:   CF_INSTRUMENTED (0x100)
+# NOLJMP-NEXT:   DELAYLOAD_IAT_IN_ITS_OWN_SECTION (0x2000)
+# NOLJMP-NEXT:   PROTECT_DELAYLOAD_IAT (0x1000)
 # NOLJMP-NEXT: ]
 # NOLJMP:      GuardLongJumpTargetCount: 0
 # NOLJMP:      GuardEHContinuationCount: 0

@@ -350,6 +350,37 @@ RUN: llvm-readobj --hex-dump=.rdata out-ec.dll | FileCheck --check-prefix=EC-AUX
 EC-AUXIAT:      0x180005000 00000000 00000000 1c200080 01000000
 EC-AUXIAT-NEXT: 0x180005010 00000000 00000000
 
+# Verify -guard:cf places the ARM64X delay-load IAT in a dedicated .didat section
+# and sets PROTECT_DELAYLOAD_IAT / DELAYLOAD_IAT_IN_ITS_OWN_SECTION in both views.
+
+RUN: lld-link -machine:arm64x -dll -noentry -guard:cf -out:out-cf.dll loadconfig-arm64.obj loadconfig-arm64ec.obj \
+RUN:          arm64-helper.obj arm64ec-helper.obj test-arm64.obj test-arm64ec.obj test-arm64.lib test-arm64ec.lib -delayload:test.dll
+RUN: llvm-readobj --sections --coff-load-config --coff-imports out-cf.dll | FileCheck --check-prefix=CF %s
+CF:      Name: .didat
+CF:      VirtualAddress: 0x[[#%X,DIDAT:]]
+CF:      DelayImport {
+CF-NEXT:   Name: test.dll
+CF-NEXT:   Attributes: 0x1
+CF-NEXT:   ModuleHandle:
+CF-NEXT:   ImportAddressTable: 0x[[#%X,DIDAT]]
+CF:        BoundDelayImportTable: 0x[[#%X,BOUND:]]
+CF:      GuardFlags [
+CF-DAG:    DELAYLOAD_IAT_IN_ITS_OWN_SECTION (0x2000)
+CF-DAG:    PROTECT_DELAYLOAD_IAT (0x1000)
+CF:      ]
+CF:      HybridObject {
+CF:        DelayImport {
+CF-NEXT:     Name: test.dll
+CF-NEXT:     Attributes: 0x1
+CF-NEXT:     ModuleHandle:
+CF-NEXT:     ImportAddressTable: 0x[[#%X,DIDAT+0x10]]
+CF:          BoundDelayImportTable: 0x[[#%X,BOUND+0x10]]
+CF:        GuardFlags [
+CF-DAG:      DELAYLOAD_IAT_IN_ITS_OWN_SECTION (0x2000)
+CF-DAG:      PROTECT_DELAYLOAD_IAT (0x1000)
+CF:        ]
+
+
 
 #--- test-arm64ec.s
     .section .test, "rd"
