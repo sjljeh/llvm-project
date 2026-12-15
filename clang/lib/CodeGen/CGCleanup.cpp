@@ -164,11 +164,14 @@ void *EHScopeStack::pushCleanup(CleanupKind Kind, size_t Size) {
 
   // Per C++ [except.terminate], it is implementation-defined whether none,
   // some, or all cleanups are called before std::terminate. Thus, when
-  // terminate (or an FH4 noexcept boundary) is the current EH scope, we may
-  // skip adding any EH cleanup scopes.
+  // terminate (or an FH4/FH3 noexcept boundary without /EHa) is the current EH
+  // scope, we may skip adding any EH cleanup scopes. Under /EHa, asynchronous
+  // SEH faults unwind through noexcept frames instead of calling terminate, so
+  // C++ destructor cleanups must be preserved.
   if ((InnermostEHScope != stable_end() &&
        find(InnermostEHScope)->getKind() == EHScope::Terminate) ||
-      (InnermostEHScope == stable_end() && CGF->MSVCXXEH4Noexcept))
+      (InnermostEHScope == stable_end() && CGF->MSVCXXEH4Noexcept &&
+       !CGF->getLangOpts().EHAsynch))
     IsEHCleanup = false;
 
   EHCleanupScope *Scope =
