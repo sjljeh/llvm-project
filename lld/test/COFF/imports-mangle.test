@@ -5,7 +5,7 @@
 
 # CHECK: Import {
 # CHECK:   Symbol: sym4 (0)
-# CHECK:   Symbol: _sym3 (1)
+# CHECK:   Symbol: __sym3 (1)
 # CHECK:   Symbol: sym1 (2)
 # CHECK:   Symbol:  (2)
 # CHECK: }
