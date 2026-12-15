@@ -81,7 +81,8 @@ int __leave_with___finally_simple(void) {
 // CHECK: [[tryleave]]:
 // CHECK-NEXT: invoke void @llvm.seh.try.end()
 // CHECK: %[[fp:[^ ]*]] = call ptr @llvm.localaddress()
-// CHECK-NEXT: call void @"?fin$0@0@__leave_with___finally_simple@@"(i8 noundef 0, ptr noundef %[[fp]])
+// CHECK: store i32 0, ptr %seh.finally.bailout
+// CHECK-NEXT: invoke void @"?fin$0@0@__leave_with___finally_simple@@"(i8 noundef 0, ptr noundef %[[fp]])
 
 // __finally block doesn't return, __finally.cont doesn't exist.
 int __leave_with___finally_noreturn(void) {
@@ -127,7 +128,8 @@ int __leave_with___finally(void) {
 // CHECK: [[tryleave]]:
 // CHECK-NEXT: invoke void @llvm.seh.try.end()
 // CHECK: %[[fp:[^ ]*]] = call ptr @llvm.localaddress()
-// CHECK-NEXT: call void @"?fin$0@0@__leave_with___finally@@"(i8 noundef 0, ptr noundef %[[fp]])
+// CHECK: store i32 0, ptr %seh.finally.bailout
+// CHECK-NEXT: invoke void @"?fin$0@0@__leave_with___finally@@"(i8 noundef 0, ptr noundef %[[fp]])
 
 
 //////////////////////////////////////////////////////////////////////////////
@@ -158,12 +160,23 @@ int nested___except___finally(void) {
 // CHECK: [[g1_cont1]]:
 // CHECK-NEXT: invoke void @llvm.seh.try.end()
 // CHECK: %[[fp:[^ ]*]] = call ptr @llvm.localaddress()
+// CHECK: store {{(volatile )?}}i32 0, ptr %seh.finally.bailout
 // CHECK-NEXT: invoke void @"?fin$0@0@nested___except___finally@@"(i8 noundef 0, ptr noundef %[[fp]])
-// CHECK-NEXT:       to label %[[fin_cont:.*]] unwind label %[[g2_lpad:.*]]
+// CHECK-NEXT:       to label %[[fin_cont:.*]] unwind label %[[local_lpad:.*]]
 
-// CHECK: [[fin_cont]]:
+// CHECK: [[g1_lpad]]:
+// CHECK-NEXT: cleanuppad
+// CHECK-NEXT: %[[fp:[^ ]*]] = call ptr @llvm.localaddress()
+// CHECK: store {{(volatile )?}}i32 0, ptr %seh.finally.bailout
+// CHECK-NEXT: invoke void @"?fin$0@0@nested___except___finally@@"(i8 noundef 1, ptr noundef %[[fp]])
+// CHECK-NEXT:       to label %[[g1_resume:.*]] unwind label %[[local_lpad]]
+// CHECK: cleanupret {{.*}} unwind label %[[local_lpad]]
+
+// CHECK: [[local_lpad]]:
+// CHECK: catchswitch within none [label %{{.*}}] unwind label %[[g2_lpad:.*]]
+
 // CHECK: store volatile i32 51, ptr %
-// CHECK-NEXT: invoke void @llvm.seh.try.end()
+// CHECK: invoke void @llvm.seh.try.end()
 
 // CHECK: [[g2_lpad]]:
 // CHECK: catchpad {{.*}} [ptr null]
@@ -171,18 +184,12 @@ int nested___except___finally(void) {
 // CHECK: br label %[[trycont:[^ ]*]]
 
 // CHECK: [[trycont]]:
-// CHECK-NEXT: ret i32 1
-
-// CHECK: [[g1_lpad]]:
-// CHECK-NEXT: cleanuppad
-// CHECK-NEXT: %[[fp:[^ ]*]] = call ptr @llvm.localaddress()
-// CHECK-NEXT: invoke void @"?fin$0@0@nested___except___finally@@"(i8 noundef 1, ptr noundef %[[fp]])
-// CHECK-NEXT:       to label %[[g1_resume:.*]] unwind label %[[g2_lpad]]
-// CHECK: cleanupret {{.*}} unwind label %[[g2_lpad]]
+// CHECK: ret i32
 
 // CHECK-LABEL: define internal void @"?fin$0@0@nested___except___finally@@"(i8 noundef %abnormal_termination, ptr noundef %frame_pointer)
 // CHECK: call void @g()
-// CHECK: unreachable
+// CHECK: store i32 1, ptr %{{.+}}
+// CHECK: ret void
 
 int nested___except___except(void) {
   int myres = 0;
@@ -333,33 +340,38 @@ int nested___finally___finally(void) {
 // CHECK: store volatile i32 16, ptr %[[myres:[^ ]*]],
 // CHECK: invoke void @llvm.seh.try.end()
 // CHECK: %[[fp:[^ ]*]] = call ptr @llvm.localaddress()
+// CHECK: store {{(volatile )?}}i32 0, ptr %seh.finally.bailout
 // CHECK-NEXT: invoke void @"?fin$1@0@nested___finally___finally@@"(i8 noundef 0, ptr noundef %[[fp]])
-// CHECK-NEXT:       to label %[[finally_cont:.*]] unwind label %[[g2_lpad:.*]]
+// CHECK-NEXT:       to label %[[finally_cont:.*]] unwind label %[[local_lpad:.*]]
 
-// CHECK: [[finally_cont]]:
+// CHECK: [[g1_lpad]]:
+// CHECK-NEXT: %[[padtoken:[^ ]*]] = cleanuppad within none []
+// CHECK-NEXT: %[[fp:[^ ]*]] = call ptr @llvm.localaddress()
+// CHECK: store {{(volatile )?}}i32 0, ptr %seh.finally.bailout
+// CHECK-NEXT: invoke void @"?fin$1@0@nested___finally___finally@@"(i8 noundef 1, ptr noundef %[[fp]])
+// CHECK-NEXT:       to label %[[finally_cont2:.*]] unwind label %[[local_lpad]]
+// CHECK: [[finally_cont2]]:
+// CHECK: cleanupret from %[[padtoken]] unwind label %[[local_lpad]]
+
+// CHECK: [[local_lpad]]:
+// CHECK: catchswitch within none [label %{{.*}}] unwind label %[[g2_lpad:.*]]
+
 // CHECK: store volatile i32 51, ptr %[[myres]]
 // CHECK: invoke void @llvm.seh.try.end()
 // CHECK: %[[fp:[^ ]*]] = call ptr @llvm.localaddress()
-// CHECK-NEXT: call void @"?fin$0@0@nested___finally___finally@@"(i8 noundef 0, ptr noundef %[[fp]])
-// CHECK-NEXT: ret i32 1
+// CHECK: call void @"?fin$0@0@nested___finally___finally@@"(i8 noundef %{{.*}}, ptr noundef %[[fp]])
 
-// CHECK: [[g1_lpad]]
-// CHECK-NEXT: %[[padtoken:[^ ]*]] = cleanuppad within none []
-// CHECK-NEXT: %[[fp:[^ ]*]] = call ptr @llvm.localaddress()
-// CHECK-NEXT: invoke void @"?fin$1@0@nested___finally___finally@@"(i8 noundef 1, ptr noundef %[[fp]])
-// CHECK-NEXT:       to label %[[finally_cont2:.*]] unwind label %[[g2_lpad]]
-// CHECK: [[finally_cont2]]
-// CHECK: cleanupret from %[[padtoken]] unwind label %[[g2_lpad]]
-
-// CHECK: [[g2_lpad]]
+// CHECK: [[g2_lpad]]:
 // CHECK-NEXT: %[[padtoken:[^ ]*]] = cleanuppad within none []
 // CHECK-NEXT: %[[fp:[^ ]*]] = call ptr @llvm.localaddress()
 // CHECK-NEXT: call void @"?fin$0@0@nested___finally___finally@@"(i8 noundef 1, ptr noundef %[[fp]])
 // CHECK: cleanupret from %[[padtoken]] unwind to caller
+// CHECK: ret i32
 
 // CHECK-LABEL: define internal void @"?fin$0@0@nested___finally___finally@@"(i8 noundef %abnormal_termination, ptr noundef %frame_pointer)
 // CHECK: ret void
 
 // CHECK-LABEL: define internal void @"?fin$1@0@nested___finally___finally@@"(i8 noundef %abnormal_termination, ptr noundef %frame_pointer)
 // CHECK: call void @g()
-// CHECK: unreachable
+// CHECK: store i32 1, ptr %{{.+}}
+// CHECK: ret void

@@ -975,6 +975,12 @@ void CodeGenFunction::PopCleanupBlock(bool FallthroughIsBranchThrough,
       EHStack.popCleanup();
       assert(EHStack.hasNormalCleanups() == HasEnclosingCleanups);
 
+      // Capture the branch-fixup count before EmitCleanup() runs: cleanups
+      // such as PerformSEHFinally may emit forward branches targeting labels
+      // outside this cleanup, appending fixups that belong to enclosing
+      // cleanups and must not be threaded back into NormalEntry.
+      unsigned FixupEnd = EHStack.getNumBranchFixups();
+
       EmitCleanup(*this, Fn, cleanupFlags, NormalActiveFlag);
 
       // Append the prepared cleanup prologue from above.
@@ -983,7 +989,8 @@ void CodeGenFunction::PopCleanupBlock(bool FallthroughIsBranchThrough,
         Inst->insertInto(NormalExit, NormalExit->end());
 
       // Optimistically hope that any fixups will continue falling through.
-      for (unsigned I = FixupDepth, E = EHStack.getNumBranchFixups();
+      for (unsigned I = FixupDepth,
+                    E = std::min(FixupEnd, EHStack.getNumBranchFixups());
            I < E; ++I) {
         BranchFixup &Fixup = EHStack.getBranchFixup(I);
         if (!Fixup.Destination)
@@ -1035,8 +1042,9 @@ void CodeGenFunction::PopCleanupBlock(bool FallthroughIsBranchThrough,
       // If it did invalidate those pointers, and NormalEntry was the same
       // as NormalExit, go back and patch up the fixups.
       if (NewNormalEntry != NormalEntry && NormalEntry == NormalExit)
-        for (unsigned I = FixupDepth, E = EHStack.getNumBranchFixups();
-               I < E; ++I)
+        for (unsigned I = FixupDepth,
+                      E = std::min(FixupEnd, EHStack.getNumBranchFixups());
+             I < E; ++I)
           EHStack.getBranchFixup(I).OptimisticBranchBlock = NewNormalEntry;
     }
   }
