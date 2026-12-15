@@ -9,7 +9,7 @@
 @ CHECK:   Fragment: No
 @ CHECK: }
 @ CHECK: RuntimeFunction {
-@ CHECK:   Function: huge_fn (0x7FFFC)
+@ CHECK:   Function: huge_fn +0x7FFFC (0x7FFFC)
 @ CHECK:   FunctionLength: 5724
 @ CHECK:   Fragment: Yes
 @ CHECK: }
