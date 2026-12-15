@@ -1090,7 +1090,7 @@ static unsigned parseDebugTypes(COFFLinkerContext &ctx,
 
   // Default debug types
   debugTypes = static_cast<unsigned>(DebugType::CV);
-  if (args.hasArg(OPT_driver))
+  if (ctx.config.driver)
     debugTypes |= static_cast<unsigned>(DebugType::PData);
   if (args.hasArg(OPT_profile))
     debugTypes |= static_cast<unsigned>(DebugType::Fixup);
@@ -1930,9 +1930,6 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // Handle /demangle
   config->demangle = args.hasFlag(OPT_demangle, OPT_demangle_no, true);
 
-  // Handle /debugtype
-  config->debugTypes = parseDebugTypes(ctx, args);
-
   // Handle /driver[:uponly|:wdm].
   config->driverUponly = args.hasArg(OPT_driver_uponly) ||
                          args.hasArg(OPT_driver_uponly_wdm) ||
@@ -1942,6 +1939,9 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
                       args.hasArg(OPT_driver_wdm_uponly);
   config->driver =
       config->driverUponly || config->driverWdm || args.hasArg(OPT_driver);
+
+  // Handle /debugtype
+  config->debugTypes = parseDebugTypes(ctx, args);
 
   // Handle /pdb
   if (shouldCreatePDB) {
