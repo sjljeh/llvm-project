@@ -105,6 +105,8 @@ from the [LLVM releases web site](https://llvm.org/releases/).
   `SizeOfUninitializedData` are now computed across all matching sections.
 * Added support for `.def` `SECTIONS` directives, `/def` export precedence over
   `/export`, and `LNK4017`/`LNK4197` warnings.
+* `.edata` now records the `.def` `LIBRARY` name and warns when it differs
+  from `/out`.
 
 ### MinGW Improvements
 

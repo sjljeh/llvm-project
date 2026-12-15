@@ -1300,8 +1300,11 @@ void createEdataChunks(SymbolTable &symtab, std::vector<Chunk *> &chunks) {
   // https://learn.microsoft.com/en-us/cpp/build/reference/export-exports-a-function?view=msvc-170
   assert(baseOrdinal >= 1);
 
-  auto *dllName =
-      make<StringChunk>(sys::path::filename(symtab.ctx.config.outputFile));
+  const Configuration &config = symtab.ctx.config;
+  auto *dllName = make<StringChunk>(
+      !config.mingw && !config.importName.empty()
+          ? saver().save(symtab.ctx.driver.getImportName(/*asLib=*/false))
+          : sys::path::filename(config.outputFile));
   auto *addressTab = make<AddressTableChunk>(symtab, baseOrdinal, maxOrdinal);
   std::vector<Chunk *> names;
   for (Export &e : symtab.exports)
