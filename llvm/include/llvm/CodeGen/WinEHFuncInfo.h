@@ -93,6 +93,7 @@ struct WinEHFuncInfo {
   DenseMap<const InvokeInst *, int> InvokeStateMap;
   DenseMap<MCSymbol *, std::pair<int, MCSymbol *>> LabelToStateMap;
   DenseMap<const BasicBlock *, int> BlockToStateMap; // for AsynchEH
+  DenseMap<const MachineBasicBlock *, int> EHScopeMembership;
   SmallVector<CxxUnwindMapEntry, 4> CxxUnwindMap;
   SmallVector<WinEHTryBlockMapEntry, 4> TryBlockMap;
   SmallVector<SEHUnwindMapEntry, 4> SEHUnwindMap;
