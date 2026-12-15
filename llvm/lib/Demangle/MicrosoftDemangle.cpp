@@ -30,6 +30,26 @@
 using namespace llvm;
 using namespace ms_demangle;
 
+namespace {
+
+struct ThisParamTypeNode : public TypeNode {
+  explicit ThisParamTypeNode(TypeNode *Inner)
+      : TypeNode(NodeKind::IntrinsicType), Inner(Inner) {}
+
+  void outputPre(OutputBuffer &OB, OutputFlags Flags) const override {
+    OB << "this ";
+    Inner->outputPre(OB, Flags);
+  }
+
+  void outputPost(OutputBuffer &OB, OutputFlags Flags) const override {
+    Inner->outputPost(OB, Flags);
+  }
+
+  TypeNode *Inner = nullptr;
+};
+
+} // namespace
+
 static bool startsWithDigit(std::string_view S) {
   return !S.empty() && std::isdigit(S.front());
 }
@@ -2293,11 +2313,15 @@ Demangler::demangleFunctionParameterList(std::string_view &MangledName,
     }
 
     size_t OldSize = MangledName.size();
+    bool IsExplicitThis = consumeFront(MangledName, "_V");
 
     *Current = Arena.alloc<NodeList>();
     TypeNode *TN = demangleType(MangledName, QualifierMangleMode::Drop);
     if (!TN || Error)
       return nullptr;
+
+    if (IsExplicitThis)
+      TN = Arena.alloc<ThisParamTypeNode>(TN);
 
     (*Current)->N = TN;
 
