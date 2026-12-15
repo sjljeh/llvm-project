@@ -1840,6 +1840,9 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
   defined `__AVX10_VER__` under `-fms-extensions`, accepted 64-bit `/arch:SSE2`
   and `/arch:SSE4.2`, and added `/arch:<isa>+APX` and `/feature:APX` on x86-64.
 
+- Added `clang-cl` support for MSVC ARM64 `/arch:armv8.x`, `/arch:armv9.x`
+  (with `+feature` modifiers), and `/feature:*`.
+
 #### LoongArch Support
 
 - `loongarch32-*-none-elf` and `loongarch64-*-none-elf` targets now use the
