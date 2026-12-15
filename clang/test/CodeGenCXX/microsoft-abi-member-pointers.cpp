@@ -1,4 +1,5 @@
 // RUN: %clang_cc1 -std=c++11 -Wno-uninitialized -fno-rtti -emit-llvm %s -o - -triple=i386-pc-win32 -fms-extensions | FileCheck -allow-deprecated-dag-overlap %s
+// RUN: %clang_cc1 -std=c++11 -Wno-uninitialized -fno-rtti -emit-llvm %s -o - -triple=i386-pc-win32 -fms-extensions -fclang-abi-compat=23 | FileCheck %s -check-prefix=X86-ABI23
 // RUN: %clang_cc1 -std=c++11 -Wno-uninitialized -fno-rtti -emit-llvm %s -o - -triple=x86_64-pc-win32 -fms-extensions | FileCheck %s -check-prefix=X64
 // RUN: %clang_cc1 -std=c++17 -Wno-uninitialized -fno-rtti -emit-llvm %s -o - -triple=x86_64-pc-win32 -fms-extensions | FileCheck %s -check-prefix=X64
 // RUN: %clang_cc1 -std=c++11 -Wno-uninitialized -fno-rtti -emit-llvm %s -o - -triple=i386-pc-win32 -DINCOMPLETE_VIRTUAL -fms-extensions -verify
@@ -992,3 +993,13 @@ namespace GH144081 {
   template void f<nullptr>();
   // CHECK-LABEL: define{{.*}} void @"??$f@$0A@@GH144081@@YAXXZ"
 } // namespace GH144081
+
+namespace ReturnUnspecifiedMDP {
+  struct Incomplete;
+  // Unspecified-inheritance member data pointers are 12 bytes in the MS ABI
+  // and must be returned indirectly via sret on both x86 and x64.
+  // CHECK-LABEL: define{{.*}} void @"?ret_mdp@ReturnUnspecifiedMDP@@YAPQIncomplete@1@HPQ21@H@Z"(ptr dead_on_unwind noalias writable sret({ i32, i32, i32 }) align {{[0-9]+}} %agg.result,
+  // X86-ABI23-LABEL: define{{.*}} { i32, i32, i32 } @"?ret_mdp@ReturnUnspecifiedMDP@@YAPQIncomplete@1@HPQ21@H@Z"(
+  // X64-LABEL: define{{.*}} void @"?ret_mdp@ReturnUnspecifiedMDP@@YAPEQIncomplete@1@HPEQ21@H@Z"(ptr dead_on_unwind noalias writable sret({ i32, i32, i32 }) align {{[0-9]+}} %agg.result,
+  int Incomplete::*ret_mdp(int Incomplete::*p) { return p; }
+} // namespace ReturnUnspecifiedMDP
