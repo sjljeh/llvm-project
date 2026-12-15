@@ -1992,7 +1992,8 @@ def NoMerge : DeclOrStmtAttr {
 }
 
 def MustTail : StmtAttr, TargetSpecificAttr<TargetMustTailAvailable> {
-  let Spellings = [Clang<"musttail">];
+  let Spellings = [Clang<"musttail">, CXX11<"msvc", "musttail">,
+                   C23<"msvc", "musttail">];
   let Documentation = [MustTailDocs];
   let Subjects = SubjectList<[ReturnStmt], ErrorDiag, "return statements">;
 }
@@ -2040,7 +2041,8 @@ def EnumExtensibility : InheritableAttr {
 }
 
 def Flatten : InheritableAttr {
-  let Spellings = [GCC<"flatten">];
+  let Spellings = [GCC<"flatten">, CXX11<"msvc", "flatten">,
+                   C23<"msvc", "flatten">];
   let Subjects = SubjectList<[Function], ErrorDiag>;
   let Documentation = [FlattenDocs];
   let SimpleHandler = 1;
@@ -2158,7 +2160,8 @@ def ExplicitInit : InheritableAttr {
 }
 
 def LifetimeBound : DeclOrTypeAttr {
-  let Spellings = [Clang<"lifetimebound", 1>];
+  let Spellings = [Clang<"lifetimebound", 1>, CXX11<"msvc", "lifetimebound">,
+                   C23<"msvc", "lifetimebound">];
   let Subjects = SubjectList<[ParmVar, ImplicitObjectParameter], ErrorDiag>;
   let Documentation = [LifetimeBoundDocs];
   let SimpleHandler = 1;

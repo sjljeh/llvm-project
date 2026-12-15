@@ -668,6 +668,9 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
     member function or a friend, where no capability matches it. The pointer to
     member `&S::mu` in C++ still matches the `mu` of any object.
 
+- Added `[[msvc::musttail]]`, `[[msvc::flatten]]`, and `[[msvc::lifetimebound]]`
+  attribute spellings.
+
 ### Improvements to Clang's diagnostics
 
 - Errors for invalid element types during instantiation of an `ext_vector_type`
