@@ -1898,6 +1898,9 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
   definitions and emitted `IMAGE_SCN_CNT_UNINITIALIZED_DATA` for `PSF_ZeroInit`
   COFF globals.
 
+- Added `clang-cl /Zc:enumEncoding[-]` and `-f[no-]ms-enum-encoding` to support
+  MSVC 14.50 `$D` enum non-type template parameter mangling.
+
 #### LoongArch Support
 
 - `loongarch32-*-none-elf` and `loongarch64-*-none-elf` targets now use the
