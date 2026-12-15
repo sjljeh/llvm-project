@@ -2416,9 +2416,136 @@ void Writer::createGuardCFTables() {
       markSymbolsWithRelocations(file, addressTakenSyms);
     }
     // If the object was compiled with /guard:ehcont, the ehcont targets are in
-    // .gehcont$y sections.
-    if (file->hasGuardEHCont())
+    // .gehcont$y sections. Otherwise, under /guard:ehcont:
+    // - Reject objects with live C++ EH handlers (LNK2047).
+    // - Reject objects whose live code references _local_unwind (LNK2046),
+    //   since _local_unwind continuation targets live only in code and cannot
+    //   be synthesized from .xdata.
+    // - For objects with live table-based SEH handlers (__C_specific_handler,
+    //   __C_specific_handler_noexcept, __GSHandlerCheck_SEH,
+    //   __GSHandlerCheck_SEH_noexcept), synthesize conservative EHCont targets
+    //   from non-zero SCOPE_TABLE JumpTarget entries and warn (LNK4291),
+    //   matching MSVC link.exe.
+    if (file->hasGuardEHCont()) {
       markSymbolsForRVATable(file, file->getGuardEHContChunks(), ehContTargets);
+    } else if ((config->guardCF & GuardCFLevel::EHCont) && !config->mingw) {
+      bool hasCxxEH = false;
+      bool hasLocalUnwind = false;
+      bool hasConservativeSEH = false;
+      bool isEC = isArm64EC(file->getMachineType());
+      auto isLocalUnwindName = [isEC](StringRef name) {
+        if (isEC)
+          name.consume_front("#");
+        if (name.consume_front("__imp_aux_") || name.consume_front("__imp_")) {
+          if (isEC)
+            name.consume_front("#");
+        }
+        return name == "_local_unwind";
+      };
+      for (Chunk *c : file->getChunks()) {
+        auto *sc = dyn_cast<SectionChunk>(c);
+        if (!sc || !sc->live)
+          continue;
+        if (sc->getOutputCharacteristics() & IMAGE_SCN_MEM_EXECUTE) {
+          if (!hasLocalUnwind) {
+            for (const coff_relocation &rel : sc->getRelocs()) {
+              Symbol *sym = file->getSymbol(rel.SymbolTableIndex);
+              if (sym && isLocalUnwindName(sym->getName())) {
+                hasLocalUnwind = true;
+                break;
+              }
+            }
+          }
+          continue;
+        }
+        StringRef secName = sc->getSectionName();
+        if (secName != ".xdata" && !secName.starts_with(".xdata$"))
+          continue;
+        ArrayRef<coff_relocation> relocs = sc->getRelocs();
+        ArrayRef<uint8_t> data = sc->getContents();
+        for (size_t i = 0, e = relocs.size(); i != e; ++i) {
+          const coff_relocation &rel = relocs[i];
+          Symbol *sym = file->getSymbol(rel.SymbolTableIndex);
+          if (!sym)
+            continue;
+          StringRef name = sym->getName();
+          if (isEC)
+            name.consume_front("#");
+          if (name == "__CxxFrameHandler3" || name == "__CxxFrameHandler4" ||
+              name == "__GSHandlerCheck_EH" || name == "__GSHandlerCheck_EH4") {
+            hasCxxEH = true;
+            break;
+          }
+          if (name == "__C_specific_handler" ||
+              name == "__C_specific_handler_noexcept" ||
+              name == "__GSHandlerCheck_SEH" ||
+              name == "__GSHandlerCheck_SEH_noexcept") {
+            uint64_t scopeTableOff = uint64_t(rel.VirtualAddress) + 4;
+            if (scopeTableOff + 4 > data.size()) {
+              hasCxxEH = true;
+              break;
+            }
+            uint32_t count =
+                support::endian::read32le(data.data() + scopeTableOff);
+            uint64_t tableEnd = scopeTableOff + 4 + uint64_t(count) * 16;
+            if (tableEnd > data.size()) {
+              hasCxxEH = true;
+              break;
+            }
+            size_t scan = i + 1;
+            for (uint32_t rec = 0; rec < count; ++rec) {
+              uint32_t jtOff =
+                  static_cast<uint32_t>(scopeTableOff + 4 + rec * 16 + 12);
+              const coff_relocation *jtRel = nullptr;
+              if (scan >= e || relocs[scan].VirtualAddress > jtOff)
+                scan = 0;
+              while (scan < e && relocs[scan].VirtualAddress < jtOff)
+                ++scan;
+              if (scan < e && relocs[scan].VirtualAddress == jtOff)
+                jtRel = &relocs[scan];
+              if (jtRel) {
+                hasConservativeSEH = true;
+                Symbol *jtSym = file->getSymbol(jtRel->SymbolTableIndex);
+                if (auto *def = dyn_cast_or_null<DefinedRegular>(jtSym)) {
+                  SectionChunk *target = def->getChunk();
+                  if (target && target->live) {
+                    target = target->repl;
+                    uint32_t addend =
+                        support::endian::read32le(data.data() + jtOff);
+                    ehContTargets.insert(
+                        {target,
+                         static_cast<uint32_t>(def->getValue() + addend)});
+                  }
+                } else if (auto *def = dyn_cast_or_null<Defined>(jtSym)) {
+                  addSymbolToRVASet(ehContTargets, def);
+                }
+              } else if (support::endian::read32le(data.data() + jtOff) != 0) {
+                hasCxxEH = true;
+                break;
+              }
+            }
+            if (hasCxxEH)
+              break;
+          }
+        }
+        if (hasCxxEH && hasLocalUnwind)
+          break;
+      }
+      if (hasCxxEH)
+        Err(ctx) << file
+                 << ": object file was not compiled with /guard:ehcont "
+                    "[LNK2047]";
+      if (hasLocalUnwind)
+        Err(ctx) << file
+                 << ": module contains _local_unwind but was not compiled with "
+                    "/guard:ehcont [LNK2046]";
+      if (!hasCxxEH && !hasLocalUnwind && hasConservativeSEH)
+        Warn(ctx, 4291) << file
+                        << ": module may contain '__except' (Structured "
+                           "Exception Handling) but was not compiled with "
+                           "/guard:ehcont; generating conservative metadata "
+                           "[LNK4291]";
+    }
   }
 
   // Mark the image entry as address-taken.
