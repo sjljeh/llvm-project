@@ -316,10 +316,10 @@ private:
   void assignAddresses();
   bool isInRange(uint16_t relType, uint64_t s, uint64_t p, int margin,
                  MachineTypes machine);
-  std::pair<Defined *, bool> getThunk(DenseMap<uint64_t, Defined *> &lastThunks,
-                                      Defined *target, uint64_t p,
-                                      uint16_t type, int margin,
-                                      MachineTypes machine);
+  std::pair<Defined *, bool>
+  getThunk(DenseMap<std::pair<uint64_t, int64_t>, Defined *> &lastThunks,
+           Defined *target, int64_t addend, uint64_t p, uint16_t type,
+           int margin, MachineTypes machine);
   bool createThunks(OutputSection *os, int margin);
   bool verifyRanges(const std::vector<Chunk *> chunks);
   void createECCodeMap();
@@ -559,15 +559,16 @@ bool Writer::isInRange(uint16_t relType, uint64_t s, uint64_t p, int margin,
 // Return the last thunk for the given target if it is in range,
 // or create a new one.
 std::pair<Defined *, bool>
-Writer::getThunk(DenseMap<uint64_t, Defined *> &lastThunks, Defined *target,
-                 uint64_t p, uint16_t type, int margin, MachineTypes machine) {
-  Defined *&lastThunk = lastThunks[target->getRVA()];
+Writer::getThunk(DenseMap<std::pair<uint64_t, int64_t>, Defined *> &lastThunks,
+                 Defined *target, int64_t addend, uint64_t p, uint16_t type,
+                 int margin, MachineTypes machine) {
+  Defined *&lastThunk = lastThunks[{target->getRVA(), addend}];
   if (lastThunk && isInRange(type, lastThunk->getRVA(), p, margin, machine))
     return {lastThunk, false};
   Chunk *c;
   switch (getMachineArchType(machine)) {
   case Triple::thumb:
-    c = make<RangeExtensionThunkARM>(ctx, target);
+    c = make<RangeExtensionThunkARM>(ctx, target, addend);
     break;
   case Triple::aarch64:
     c = make<RangeExtensionThunkARM64>(machine, target);
@@ -593,7 +594,7 @@ Writer::getThunk(DenseMap<uint64_t, Defined *> &lastThunks, Defined *target,
 // the previously created thunks) and retry with a wider margin.
 bool Writer::createThunks(OutputSection *os, int margin) {
   bool addressesChanged = false;
-  DenseMap<uint64_t, Defined *> lastThunks;
+  DenseMap<std::pair<uint64_t, int64_t>, Defined *> lastThunks;
   DenseMap<std::pair<ObjFile *, Defined *>, uint32_t> thunkSymtabIndices;
   size_t thunksSize = 0;
   // Append thunks without repeatedly shifting the remaining chunks.
@@ -633,8 +634,17 @@ bool Writer::createThunks(OutputSection *os, int margin) {
       Defined *sym = dyn_cast_or_null<Defined>(relocTarget);
       if (!sym)
         continue;
+      if (machine == ARMNT && isa<DefinedAbsolute>(sym))
+        continue;
 
       uint64_t s = sym->getRVA();
+      int64_t addend = 0;
+      if (machine == ARMNT &&
+          rel.VirtualAddress + 4 <= sc->getContents().size()) {
+        addend = getARMBranchAddend(
+            rel.Type, sc->getContents().data() + rel.VirtualAddress);
+        s = static_cast<uint32_t>(s + addend);
+      }
 
       // A target in the relocation's own chunk needs no margin: thunks are
       // only inserted between chunks, so this distance cannot change.
@@ -649,7 +659,7 @@ bool Writer::createThunks(OutputSection *os, int margin) {
 
       // If the target isn't in range, hook it up to an existing or new thunk.
       auto [thunk, wasNew] =
-          getThunk(lastThunks, sym, p, rel.Type, margin, machine);
+          getThunk(lastThunks, sym, addend, p, rel.Type, margin, machine);
       if (wasNew) {
         Chunk *thunkChunk = thunk->getChunk();
         thunkChunk->setRVA(
@@ -763,9 +773,17 @@ bool Writer::verifyRanges(const std::vector<Chunk *> chunks) {
       Defined *sym = dyn_cast_or_null<Defined>(relocTarget);
       if (!sym)
         continue;
+      if (machine == ARMNT && isa<DefinedAbsolute>(sym))
+        continue;
 
       uint64_t p = sc->getRVA() + rel.VirtualAddress;
       uint64_t s = sym->getRVA();
+      if (machine == ARMNT &&
+          !isa_and_nonnull<RangeExtensionThunkARM>(sym->getChunk()) &&
+          rel.VirtualAddress + 4 <= sc->getContents().size())
+        s = static_cast<uint32_t>(
+            s + getARMBranchAddend(rel.Type, sc->getContents().data() +
+                                                 rel.VirtualAddress));
 
       if (!isInRange(rel.Type, s, p, 0, machine))
         return false;
@@ -2264,10 +2282,10 @@ template <typename PEHeaderTy> void Writer::writeHeader() {
   pe->SizeOfHeaders = sizeOfHeaders;
   if (!config->noEntry) {
     Defined *entry = cast<Defined>(symtab.entry);
-    pe->AddressOfEntryPoint = entry->getRVA();
-    // Pointer to thumb code must have the LSB set, so adjust it.
-    if (config->machine == ARMNT)
-      pe->AddressOfEntryPoint |= 1;
+    // An entry point in Thumb code must have the LSB set.
+    pe->AddressOfEntryPoint = config->machine == ARMNT
+                                  ? getARMTargetRVA(entry)
+                                  : entry->getRVA();
   }
   pe->SizeOfStackReserve = config->stackReserve;
   pe->SizeOfStackCommit = config->stackCommit;

@@ -65,7 +65,8 @@ public:
     SectionECKind,
     OtherKind,
     ImportThunkKind,
-    ECExportThunkKind
+    ECExportThunkKind,
+    RangeExtensionThunkARMKind
   };
   Kind kind() const { return chunkKind; }
 
@@ -288,8 +289,8 @@ public:
                    uint64_t p, uint64_t imageBase) const;
   void applyRelX86(uint8_t *off, uint16_t type, OutputSection *os, uint64_t s,
                    uint64_t p, uint64_t imageBase) const;
-  void applyRelARM(uint8_t *off, uint16_t type, OutputSection *os, uint64_t s,
-                   uint64_t p, uint64_t imageBase) const;
+  void applyRelARM(uint8_t *off, uint16_t type, OutputSection *os, Defined *sym,
+                   uint64_t s, uint64_t p, uint64_t imageBase) const;
   void applyRelARM64(uint8_t *off, uint16_t type, OutputSection *os, uint64_t s,
                      uint64_t p, uint64_t imageBase) const;
   void applyRelMIPS(uint8_t *off, uint16_t type, OutputSection *os, uint64_t s,
@@ -665,15 +666,21 @@ private:
 
 class RangeExtensionThunkARM : public NonSectionCodeChunk {
 public:
-  explicit RangeExtensionThunkARM(COFFLinkerContext &ctx, Defined *t)
-      : target(t), ctx(ctx) {
+  explicit RangeExtensionThunkARM(COFFLinkerContext &ctx, Defined *t,
+                                  int64_t addend = 0)
+      : NonSectionCodeChunk(RangeExtensionThunkARMKind), target(t),
+        addend(addend), ctx(ctx) {
     setAlignment(2);
+  }
+  static bool classof(const Chunk *c) {
+    return c->kind() == RangeExtensionThunkARMKind;
   }
   size_t getSize() const override;
   void writeTo(uint8_t *buf) const override;
   MachineTypes getMachine() const override { return ARMNT; }
 
   Defined *target;
+  int64_t addend;
 
 private:
   COFFLinkerContext &ctx;
@@ -999,7 +1006,10 @@ inline void Chunk::setEntryThunk(Defined *entryThunk) {
 }
 
 void applyMOV32T(uint8_t *off, uint32_t v);
-void applyBranch24T(uint8_t *off, int32_t v);
+void applyBranch24T(uint8_t *off, int64_t v);
+int32_t getARMBranchAddend(uint16_t type, const uint8_t *loc);
+bool isARMThumbTarget(Defined *sym);
+uint64_t getARMTargetRVA(Defined *sym);
 
 void applyArm64Addr(uint8_t *off, uint64_t s, uint64_t p, int shift);
 void applyArm64Imm(uint8_t *off, uint64_t imm, uint32_t rangeLimit);
