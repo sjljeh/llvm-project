@@ -2166,6 +2166,9 @@ bool ARMFastISel::SelectRet(const Instruction *I) {
   if (TLI.supportSplitCSR(FuncInfo.MF))
     return false;
 
+  if (Subtarget->isTargetWindows() && F.hasStructRetAttr())
+    return false;
+
   // Build a list of return value registers.
   SmallVector<Register, 4> RetRegs;
 
