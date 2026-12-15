@@ -390,6 +390,9 @@ let Attributes = [NoThrow, RequireDeclaration], Header = "intrin.h", Languages =
 
 	def _ReadStatusReg       : ARMNoPrefixTargetLibBuiltin<"int (int)">;
 	def _WriteStatusReg      : ARMNoPrefixTargetLibBuiltin<"void (int, int, int)">;
+	def __cps                : ARMNoPrefixTargetLibBuiltin<"void (unsigned int, unsigned int, unsigned int)">;
+	def _ReadBankedReg       : ARMNoPrefixTargetLibBuiltin<"int (int)">;
+	def _WriteBankedReg      : ARMNoPrefixTargetLibBuiltin<"void (int, int)">;
 	def __prefetch           : ARMNoPrefixTargetLibBuiltin<"void (void const *)">;
 	def __prefetchw          : ARMNoPrefixTargetLibBuiltin<"void (void const *)">;
 	def __rdpmccntr64        : ARMNoPrefixTargetLibBuiltin<"uint64_t ()">;
