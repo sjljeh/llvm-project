@@ -4664,7 +4664,8 @@ bool MicrosoftCXXABI::isPermittedToBeHomogeneousAggregate(
     }
   }
   for (const FieldDecl *FD : RD->fields()) {
-    if ((Triple.isARM() || Triple.isThumb()) && FD->isAnonymousStructOrUnion())
+    if ((Triple.isARM() || Triple.isThumb() || Triple.isAArch64()) &&
+        FD->isAnonymousStructOrUnion())
       return false;
     if (const CXXRecordDecl *FRD =
             FD->getType()->getBaseElementTypeUnsafe()->getAsCXXRecordDecl()) {

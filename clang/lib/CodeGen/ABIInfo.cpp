@@ -114,7 +114,8 @@ bool ABIInfo::isHomogeneousAggregate(QualType Ty, const Type *&Base,
     for (const auto *FD : RD->fields()) {
       if (getTarget().getTriple().isWindowsMSVCEnvironment() &&
           (getTarget().getTriple().isARM() ||
-           getTarget().getTriple().isThumb()) &&
+           getTarget().getTriple().isThumb() ||
+           getTarget().getTriple().isAArch64()) &&
           FD->isAnonymousStructOrUnion())
         return false;
 
