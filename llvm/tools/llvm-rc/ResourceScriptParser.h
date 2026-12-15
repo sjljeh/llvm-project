@@ -148,11 +148,13 @@ private:
   ParseType parseBitmapResource();
   ParseType parseCursorResource();
   ParseType parseDialogResource(bool IsExtended);
+  ParseType parseFontResource();
   ParseType parseIconResource();
   ParseType parseHTMLResource();
   ParseType parseMenuResource();
   ParseType parseMenuExResource();
   ParseType parseStringTableResource();
+  ParseType parseToolbarResource();
   ParseType parseUserDefinedResource(IntOrString Type);
   ParseType parseVersionInfoResource();
 

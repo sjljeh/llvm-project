@@ -65,6 +65,10 @@ RCParser::ParseType RCParser::parseSingleResource() {
 
   if (TypeToken->equalsLower("ACCELERATORS"))
     Result = parseAcceleratorsResource();
+  else if (TypeToken->equalsLower("ANICURSOR"))
+    Result = parseUserDefinedResource(RkAniCursor);
+  else if (TypeToken->equalsLower("ANIICON"))
+    Result = parseUserDefinedResource(RkAniIcon);
   else if (TypeToken->equalsLower("BITMAP"))
     Result = parseBitmapResource();
   else if (TypeToken->equalsLower("CURSOR"))
@@ -73,6 +77,12 @@ RCParser::ParseType RCParser::parseSingleResource() {
     Result = parseDialogResource(false);
   else if (TypeToken->equalsLower("DIALOGEX"))
     Result = parseDialogResource(true);
+  else if (TypeToken->equalsLower("DLGINIT"))
+    Result = parseUserDefinedResource(RkDlgInit);
+  else if (TypeToken->equalsLower("FONT"))
+    Result = parseFontResource();
+  else if (TypeToken->equalsLower("FONTDIR"))
+    Result = parseUserDefinedResource(RkFontDir);
   else if (TypeToken->equalsLower("HTML"))
     Result = parseHTMLResource();
   else if (TypeToken->equalsLower("ICON"))
@@ -83,10 +93,16 @@ RCParser::ParseType RCParser::parseSingleResource() {
     Result = parseMenuExResource();
   else if (TypeToken->equalsLower("MESSAGETABLE"))
     Result = parseUserDefinedResource(RkMessageTable);
+  else if (TypeToken->equalsLower("PLUGPLAY"))
+    Result = parseUserDefinedResource(RkPlugPlay);
   else if (TypeToken->equalsLower("RCDATA"))
     Result = parseUserDefinedResource(RkRcData);
+  else if (TypeToken->equalsLower("TOOLBAR"))
+    Result = parseToolbarResource();
   else if (TypeToken->equalsLower("VERSIONINFO"))
     Result = parseVersionInfoResource();
+  else if (TypeToken->equalsLower("VXD"))
+    Result = parseUserDefinedResource(RkVxd);
   else
     Result = parseUserDefinedResource(*TypeToken);
 
@@ -764,6 +780,43 @@ RCParser::ParseType RCParser::parseHTMLResource() {
       parseMemoryFlags(HTMLResource::getDefaultMemoryFlags());
   ASSIGN_OR_RETURN(Arg, readFilename());
   return std::make_unique<HTMLResource>(*Arg, MemoryFlags);
+}
+
+RCParser::ParseType RCParser::parseFontResource() {
+  uint16_t MemoryFlags =
+      parseMemoryFlags(FontResource::getDefaultMemoryFlags());
+  ASSIGN_OR_RETURN(Arg, readFilename());
+  return std::make_unique<FontResource>(*Arg, MemoryFlags);
+}
+
+RCParser::ParseType RCParser::parseToolbarResource() {
+  uint16_t MemoryFlags =
+      parseMemoryFlags(ToolbarResource::getDefaultMemoryFlags());
+  ASSIGN_OR_RETURN(Dims, readIntsWithCommas(2, 2));
+  ASSIGN_OR_RETURN(OptStatements, parseOptionalStatements());
+  RETURN_IF_ERROR(consumeType(Kind::BlockBegin));
+
+  auto Toolbar = std::make_unique<ToolbarResource>(
+      (*Dims)[0], (*Dims)[1], std::move(*OptStatements), MemoryFlags);
+
+  while (!consumeOptionalType(Kind::BlockEnd)) {
+    if (isNextTokenKind(Kind::PragmaCodePage)) {
+      ASSIGN_OR_RETURN(CP, parseCodePageValue());
+      Toolbar->CodePageChanges.emplace_back(Toolbar->Items.size(), *CP);
+      continue;
+    }
+    ASSIGN_OR_RETURN(ItemType, readIdentifier());
+    if (ItemType->equals_insensitive("BUTTON")) {
+      ASSIGN_OR_RETURN(IdResult, readInt());
+      Toolbar->addItem(*IdResult);
+    } else if (ItemType->equals_insensitive("SEPARATOR")) {
+      Toolbar->addItem(0);
+    } else {
+      return getExpectedError("BUTTON, SEPARATOR, END or '}'", true);
+    }
+  }
+
+  return std::move(Toolbar);
 }
 
 RCParser::ParseType RCParser::parseMenuResource() {
