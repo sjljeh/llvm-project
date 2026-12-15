@@ -353,6 +353,56 @@ struct PragmaMSFenvAccessHandler : public PragmaHandler {
   }
 };
 
+// "\#pragma fp_contract(on|off)".
+struct PragmaMSFPContractHandler : public PragmaHandler {
+  PragmaMSFPContractHandler() : PragmaHandler("fp_contract") {}
+  void HandlePragma(Preprocessor &PP, PragmaIntroducer Introducer,
+                    Token &FirstToken) override {
+    StringRef PragmaName = FirstToken.getIdentifierInfo()->getName();
+    Token Tok;
+    PP.Lex(Tok);
+    if (Tok.isNot(tok::l_paren)) {
+      PP.Diag(Tok.getLocation(), diag::warn_pragma_expected_lparen)
+          << PragmaName;
+      return;
+    }
+    PP.Lex(Tok); // Consume '('.
+    const IdentifierInfo *II = Tok.getIdentifierInfoOrNull();
+    tok::OnOffSwitch OOS;
+    if (II && II->isStr("on")) {
+      OOS = tok::OOS_ON;
+      PP.Lex(Tok);
+    } else if (II && II->isStr("off")) {
+      OOS = tok::OOS_OFF;
+      PP.Lex(Tok);
+    } else {
+      PP.Diag(Tok.getLocation(), diag::warn_pragma_invalid_argument)
+          << (Tok.isAnnotation() ? "" : PP.getSpelling(Tok)) << PragmaName
+          << /*Expected=*/true << "'on' or 'off'";
+      return;
+    }
+    if (Tok.isNot(tok::r_paren)) {
+      PP.Diag(Tok.getLocation(), diag::warn_pragma_expected_rparen)
+          << PragmaName;
+      return;
+    }
+    PP.Lex(Tok); // Consume ')'.
+    if (Tok.isNot(tok::eod)) {
+      PP.Diag(Tok.getLocation(), diag::warn_pragma_extra_tokens_at_eol)
+          << PragmaName;
+      return;
+    }
+
+    MutableArrayRef<Token> Toks(
+        PP.getPreprocessorAllocator().Allocate<Token>(1), 1);
+    Toks[0] = Token::createAnnotation(
+        tok::annot_pragma_fp_contract,
+        SourceRange(FirstToken.getLocation(), Tok.getLocation()),
+        reinterpret_cast<void *>(static_cast<uintptr_t>(OOS)));
+    PP.EnterTokenStream(Toks, TokenStreamMode::DisableMacroExpansion);
+  }
+};
+
 struct PragmaForceCUDAHostDeviceHandler : public PragmaHandler {
   PragmaForceCUDAHostDeviceHandler(Sema &Actions)
       : PragmaHandler("force_cuda_host_device"), Actions(Actions) {}
@@ -513,6 +563,8 @@ void Parser::initializePragmaHandlers() {
     PP.AddPragmaHandler(MSIntrinsic.get());
     MSFenvAccess = std::make_unique<PragmaMSFenvAccessHandler>();
     PP.AddPragmaHandler(MSFenvAccess.get());
+    MSFPContract = std::make_unique<PragmaMSFPContractHandler>();
+    PP.AddPragmaHandler(MSFPContract.get());
   }
 
   if (getLangOpts().CUDA) {
@@ -642,6 +694,8 @@ void Parser::resetPragmaHandlers() {
     MSOptimize.reset();
     PP.RemovePragmaHandler(MSFenvAccess.get());
     MSFenvAccess.reset();
+    PP.RemovePragmaHandler(MSFPContract.get());
+    MSFPContract.reset();
   }
 
   if (getLangOpts().CUDA) {
