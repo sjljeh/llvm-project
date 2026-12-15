@@ -287,6 +287,10 @@ features cannot lower the translation-unit ABI level;
   across distinct NEON vector types that alias to `__n64` or `__n128`.
   `-fclang-abi-compat=23` restores the previous behavior.
 
+- On 32-bit x86 Windows, 12-byte Microsoft ABI unspecified-inheritance member
+  data pointers are now returned indirectly via `sret`, matching MSVC.
+  `-fclang-abi-compat=23` restores the previous direct return.
+
 ### AST Dumping Potentially Breaking Changes
 
 - The AST printer (`-ast-print`) now prints a floating-point literal as the
