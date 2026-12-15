@@ -156,14 +156,16 @@ AArch64FunctionInfo::AArch64FunctionInfo(const Function &F,
     ProbeSize = F.getFnAttributeAsParsedInteger("stack-probe-size");
   else if (const auto *PS = mdconst::extract_or_null<ConstantInt>(
                F.getParent()->getModuleFlag("stack-probe-size")))
-    if (PS->getZExtValue())
+    if (PS->getZExtValue() || STI->isTargetWindowsOrUEFI())
       ProbeSize = PS->getZExtValue();
-  assert(int64_t(ProbeSize) > 0 && "Invalid stack probe size");
-
   if (STI->isTargetWindowsOrUEFI()) {
-    if (!F.hasFnAttribute("no-stack-arg-probe"))
+    assert(int64_t(ProbeSize) >= 0 && "Invalid stack probe size");
+    if (!F.hasFnAttribute("no-stack-arg-probe")) {
+      HasStackProbing = true;
       StackProbeSize = ProbeSize;
+    }
   } else {
+    assert(int64_t(ProbeSize) > 0 && "Invalid stack probe size");
     // Round down to the stack alignment.
     uint64_t StackAlign =
         STI->getFrameLowering()->getTransientStackAlign().value();
@@ -177,6 +179,7 @@ AArch64FunctionInfo::AArch64FunctionInfo(const Function &F,
     if (ProbeKind.size()) {
       if (ProbeKind != "inline-asm")
         report_fatal_error("Unsupported stack probing method");
+      HasStackProbing = true;
       StackProbeSize = ProbeSize;
     }
   }
