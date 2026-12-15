@@ -2014,7 +2014,11 @@ template <typename PEHeaderTy> void Writer::writeHeader() {
     coff->Characteristics |= IMAGE_FILE_LARGE_ADDRESS_AWARE;
   if (!config->is64())
     coff->Characteristics |= IMAGE_FILE_32BIT_MACHINE;
-  if (config->dll)
+  bool isEFI = config->subsystem == IMAGE_SUBSYSTEM_EFI_APPLICATION ||
+               config->subsystem == IMAGE_SUBSYSTEM_EFI_BOOT_SERVICE_DRIVER ||
+               config->subsystem == IMAGE_SUBSYSTEM_EFI_RUNTIME_DRIVER ||
+               config->subsystem == IMAGE_SUBSYSTEM_EFI_ROM;
+  if (config->dll || (!config->mingw && isEFI))
     coff->Characteristics |= IMAGE_FILE_DLL;
   if (config->driverUponly)
     coff->Characteristics |= IMAGE_FILE_UP_SYSTEM_ONLY;
@@ -2647,16 +2651,29 @@ void Writer::insertBssDataStartEndSymbols() {
   }
 }
 
-// Handles /section options to allow users to overwrite
-// section attributes.
+// Handles /section options and /driver defaults to set section attributes.
 void Writer::setSectionPermissions() {
   llvm::TimeTraceScope timeScope("Sections permissions");
+  if (ctx.config.subsystem == IMAGE_SUBSYSTEM_NATIVE && rsrcSec)
+    rsrcSec->setPermissions(rsrcSec->getPermissions() |
+                            IMAGE_SCN_MEM_DISCARDABLE);
   for (auto &p : ctx.config.section) {
     StringRef name = p.first;
     const auto &perm = p.second;
     for (OutputSection *sec : ctx.outputSections)
       if (sec->name == name)
         sec->setPermissions(perm.apply(sec->getPermissions()));
+  }
+  if (ctx.config.driver) {
+    for (OutputSection *sec : ctx.outputSections) {
+      if (sec->name == "INIT") {
+        sec->setPermissions(sec->getPermissions() | IMAGE_SCN_MEM_DISCARDABLE);
+      } else if (!sec->name.starts_with("PAGE") && sec != relocSec &&
+                 !sec->name.starts_with(".debug") &&
+                 !(sec->header.Characteristics & IMAGE_SCN_MEM_DISCARDABLE)) {
+        sec->setPermissions(sec->getPermissions() | IMAGE_SCN_MEM_NOT_PAGED);
+      }
+    }
   }
 }
 
