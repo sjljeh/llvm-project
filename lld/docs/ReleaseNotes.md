@@ -92,6 +92,8 @@ from the [LLVM releases web site](https://llvm.org/releases/).
   rejected.
 * Aligned PE header and section defaults with `link.exe` for `/driver`,
   `/driver:wdm`, EFI, BootApp, and POSIX subsystems.
+* `/dynamicbase:no` now implies `/fixed` for regular executables (matching
+  `link.exe`).
 
 ### MinGW Improvements
 
