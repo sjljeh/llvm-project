@@ -7,11 +7,11 @@
 // barriers or emitting ldrexd/strexd loops.
 
 unsigned long long v_ld64(volatile unsigned long long *p) {
-  // MS-LABEL: define dso_local i64 @v_ld64(
+  // MS-LABEL: define dso_local arm_aapcs_vfpcc i64 @v_ld64(
   // MS:         %[[V:.*]] = load volatile i64, ptr %p
   // MS-NEXT:    fence acquire
   // MS-NEXT:    ret i64 %[[V]]
-  // ISO-LABEL: define dso_local i64 @v_ld64(
+  // ISO-LABEL: define dso_local arm_aapcs_vfpcc i64 @v_ld64(
   // ISO:         %[[V:.*]] = load volatile i64, ptr %p
   // ISO-NOT:     fence
   // ISO:         ret i64 %[[V]]
@@ -19,11 +19,11 @@ unsigned long long v_ld64(volatile unsigned long long *p) {
 }
 
 void v_st64(volatile unsigned long long *p, unsigned long long v) {
-  // MS-LABEL: define dso_local void @v_st64(
+  // MS-LABEL: define dso_local arm_aapcs_vfpcc void @v_st64(
   // MS:         fence release
   // MS-NEXT:    store volatile i64 %v, ptr %p
   // MS-NEXT:    ret void
-  // ISO-LABEL: define dso_local void @v_st64(
+  // ISO-LABEL: define dso_local arm_aapcs_vfpcc void @v_st64(
   // ISO-NOT:     fence
   // ISO:         store volatile i64 %v, ptr %p
   *p = v;

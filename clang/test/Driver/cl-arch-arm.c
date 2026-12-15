@@ -1,7 +1,7 @@
 // RUN: %clang_cl --target=thumbv7-pc-windows-msvc /arch:ARMv7VE -### -- %s 2>&1 | FileCheck --check-prefix=ARMV7VE %s
 // RUN: %clang_cl --target=thumbv7-pc-windows-msvc /arch:VFPv4 -### -- %s 2>&1 | FileCheck --check-prefix=VFPV4 %s
-// RUN: %clang_cl --target=thumbv7-pc-windows-msvc /arch:ARMv7VE /EP -dM -P -- %s | FileCheck --check-prefix=DEF-V7VE %s
-// RUN: %clang_cl --target=thumbv7-pc-windows-msvc /arch:VFPv4 /EP -dM -P -- %s | FileCheck --check-prefix=DEF-VFPV4 %s
+// RUN: %clang_cl --target=thumbv7-pc-windows-msvc /arch:ARMv7VE /EP -Xclang -dM -- %s | FileCheck --check-prefix=DEF-V7VE %s
+// RUN: %clang_cl --target=thumbv7-pc-windows-msvc /arch:VFPv4 /EP -Xclang -dM -- %s | FileCheck --check-prefix=DEF-VFPV4 %s
 
 // ARMV7VE-NOT: argument unused during compilation
 // ARMV7VE: "-target-feature" "+hwdiv"
