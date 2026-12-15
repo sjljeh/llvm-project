@@ -2023,6 +2023,9 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
   `__svc`, `__hvc`, `__trap`, `__prefetchw`, `__rdpmccntr64`, saturating
   arithmetic builtins, and `_isunordered`).
 
+- Added MSVC Windows ARM32 `__cps`, `_ReadBankedReg`, and `_WriteBankedReg`
+  builtins and `<armintr.h>` declarations and inline helpers.
+
 #### LoongArch Support
 
 - `loongarch32-*-none-elf` and `loongarch64-*-none-elf` targets now use the
