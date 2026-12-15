@@ -679,6 +679,9 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
 - Added `__declspec(no_sanitize_address)` spelling for `no_sanitize_address` on
   functions and lambdas.
 
+- Added `[[msvc::enable(feature:...)]]` and `[[msvc::disable(feature:...)]]`
+  attributes for per-function target feature control on x86-64 and AArch64.
+
 ### Improvements to Clang's diagnostics
 
 - Errors for invalid element types during instantiation of an `ext_vector_type`
