@@ -3925,12 +3925,15 @@ bool Parser::HandlePragmaMSIntrinsic(StringRef PragmaName,
     return false;
 
   bool SuggestIntrinH = !PP.isMacroDefined("__INTRIN_H");
+  llvm::SmallVector<StringRef> Builtins;
 
   while (Tok.is(tok::identifier)) {
     IdentifierInfo *II = Tok.getIdentifierInfo();
     if (!II->getBuiltinID())
       PP.Diag(Tok.getLocation(), diag::warn_pragma_intrinsic_builtin)
           << II << SuggestIntrinH;
+    else
+      Builtins.emplace_back(II->getName());
     // If the builtin hasn't already been declared, declare it now.
     DeclarationNameInfo NameInfo(II, Tok.getLocation());
     LookupResult Previous(Actions, NameInfo, Sema::LookupOrdinaryName,
@@ -3952,6 +3955,8 @@ bool Parser::HandlePragmaMSIntrinsic(StringRef PragmaName,
   if (ExpectAndConsume(tok::eof, diag::warn_pragma_extra_tokens_at_eol,
                        PragmaName))
     return false;
+
+  Actions.ActOnPragmaMSIntrinsic(PragmaLocation, Builtins);
   return true;
 }
 
