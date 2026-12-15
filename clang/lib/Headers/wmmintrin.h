@@ -7,6 +7,11 @@
  *===-----------------------------------------------------------------------===
  */
 
+#if defined(__arm64ec__) && defined(_MSC_VER)
+#if __has_include_next(<wmmintrin.h>)
+#include_next <wmmintrin.h>
+#endif
+#else
 #ifndef __WMMINTRIN_H
 #define __WMMINTRIN_H
 
@@ -21,3 +26,5 @@
 #include <__wmmintrin_pclmul.h>
 
 #endif /* __WMMINTRIN_H */
+
+#endif /* !(defined(__arm64ec__) && defined(_MSC_VER)) */

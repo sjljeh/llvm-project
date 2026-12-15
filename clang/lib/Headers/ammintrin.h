@@ -7,6 +7,11 @@
  *===-----------------------------------------------------------------------===
  */
 
+#if defined(__arm64ec__) && defined(_MSC_VER)
+#if __has_include_next(<ammintrin.h>)
+#include_next <ammintrin.h>
+#endif
+#else
 #ifndef __AMMINTRIN_H
 #define __AMMINTRIN_H
 
@@ -181,3 +186,5 @@ _mm_stream_ss(void *__p, __m128 __a)
 #undef __DEFAULT_FN_ATTRS
 
 #endif /* __AMMINTRIN_H */
+
+#endif /* !(defined(__arm64ec__) && defined(_MSC_VER)) */

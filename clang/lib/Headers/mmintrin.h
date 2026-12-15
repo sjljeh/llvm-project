@@ -7,6 +7,11 @@
  *===-----------------------------------------------------------------------===
  */
 
+#if defined(__arm64ec__) && defined(_MSC_VER)
+#if __has_include_next(<mmintrin.h>)
+#include_next <mmintrin.h>
+#endif
+#else
 #ifndef __MMINTRIN_H
 #define __MMINTRIN_H
 
@@ -1539,3 +1544,5 @@ _mm_setr_pi8(char __b0, char __b1, char __b2, char __b3, char __b4, char __b5,
 
 #endif /* __MMINTRIN_H */
 
+
+#endif /* !(defined(__arm64ec__) && defined(_MSC_VER)) */

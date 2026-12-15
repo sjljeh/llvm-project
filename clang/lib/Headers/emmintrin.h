@@ -7,6 +7,11 @@
  *===-----------------------------------------------------------------------===
  */
 
+#if defined(__arm64ec__) && defined(_MSC_VER)
+#if __has_include_next(<emmintrin.h>)
+#include_next <emmintrin.h>
+#endif
+#else
 #ifndef __EMMINTRIN_H
 #define __EMMINTRIN_H
 
@@ -4947,3 +4952,5 @@ void _mm_pause(void);
   (_mm_setcsr((_mm_getcsr() & ~_MM_DENORMALS_ZERO_MASK) | (x)))
 
 #endif /* __EMMINTRIN_H */
+
+#endif /* !(defined(__arm64ec__) && defined(_MSC_VER)) */

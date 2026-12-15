@@ -7,6 +7,11 @@
  *===-----------------------------------------------------------------------===
  */
 
+#if defined(__arm64ec__) && defined(_MSC_VER)
+#if __has_include_next(<smmintrin.h>)
+#include_next <smmintrin.h>
+#endif
+#else
 #ifndef __SMMINTRIN_H
 #define __SMMINTRIN_H
 
@@ -2350,3 +2355,5 @@ _mm_cmpgt_epi64(__m128i __V1, __m128i __V2) {
 #include <crc32intrin.h>
 
 #endif /* __SMMINTRIN_H */
+
+#endif /* !(defined(__arm64ec__) && defined(_MSC_VER)) */
