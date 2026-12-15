@@ -1568,6 +1568,9 @@ static void InitializePredefinedMacros(const TargetInfo &TI,
   if (CGOpts.Dwarf2CFIAsm)
     Builder.defineMacro("__GCC_HAVE_DWARF2_CFI_ASM");
 
+  if (CGOpts.ControlFlowGuard || CGOpts.ControlFlowGuardNoChecks)
+    Builder.defineMacro("_CONTROL_FLOW_GUARD", "1");
+
   // Get other target #defines.
   TI.getTargetDefines(LangOpts, Builder);
 }

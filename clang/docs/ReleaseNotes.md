@@ -1825,6 +1825,9 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
 
 - Silently ignored MSVC `#pragma prefast` under `-fms-extensions`.
 
+- Clang now predefines `_CONTROL_FLOW_GUARD=1` when Control Flow Guard
+  (`/guard:cf` / `-cfguard`) is enabled.
+
 #### LoongArch Support
 
 - `loongarch32-*-none-elf` and `loongarch64-*-none-elf` targets now use the

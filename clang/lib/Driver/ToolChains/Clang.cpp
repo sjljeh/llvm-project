@@ -9294,8 +9294,10 @@ void Clang::AddClangCLArgs(const ArgList &Args, types::ID InputType,
     } else if (GuardArgs.equals_insensitive("ehcont")) {
       // Emit EH continuation table.
       CmdArgs.push_back("-ehcontguard");
-    } else if (GuardArgs.equals_insensitive("cf-") ||
-               GuardArgs.equals_insensitive("ehcont-")) {
+    } else if (GuardArgs.equals_insensitive("cf-")) {
+      HasCFGuard = false;
+      HasCFGuardNoChecks = false;
+    } else if (GuardArgs.equals_insensitive("ehcont-")) {
       // Do nothing, but we might want to emit a security warning in future.
     } else {
       D.Diag(diag::err_drv_invalid_value) << A->getSpelling() << GuardArgs;
