@@ -1881,10 +1881,16 @@ MicrosoftARM64TargetInfo::MicrosoftARM64TargetInfo(const llvm::Triple &Triple,
 void MicrosoftARM64TargetInfo::getTargetDefines(const LangOptions &Opts,
                                                 MacroBuilder &Builder) const {
   WindowsARM64TargetInfo::getTargetDefines(Opts, Builder);
+  Builder.defineMacro("_CMMN_INTRIN_FUNC", "1");
+  if (getArchInfo()->Version.getMajor() == 8) {
+    unsigned Minor = getArchInfo()->Version.getMinor().value_or(0);
+    Builder.defineMacro("_M_ARM64_EXTENSION", std::to_string(80 + Minor));
+  }
   if (getTriple().isWindowsArm64EC()) {
     Builder.defineMacro("_M_X64", "100");
-    Builder.defineMacro("_M_AMD64", "100");
+    Builder.defineMacro("_M_AMD64", "1");
     Builder.defineMacro("_M_ARM64EC", "1");
+    Builder.defineMacro("ARM64X_INTRINSICS_FUNCTIONS", "1");
   } else {
     Builder.defineMacro("_M_ARM64", "1");
   }
