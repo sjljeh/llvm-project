@@ -1231,6 +1231,23 @@ bool SemaARM::CheckARMBuiltinFunctionCall(const TargetInfo &TI,
     return SemaRef.BuiltinConstantArgRange(TheCall, 1, 1, 32);
   case ARM::BI_ReadStatusReg:
     return SemaRef.BuiltinConstantArgRange(TheCall, 0, 0, 1);
+  case ARM::BI_WriteStatusReg:
+    return SemaRef.BuiltinConstantArgRange(TheCall, 1, 0, 1) ||
+           SemaRef.BuiltinConstantArgRange(TheCall, 2, 0, 15);
+  case ARM::BI__swi:
+  case ARM::BI__svc:
+  case ARM::BI__trap:
+    return SemaRef.BuiltinConstantArgRange(TheCall, 0, 0, 255);
+  case ARM::BI__hvc:
+    return SemaRef.BuiltinConstantArgRange(TheCall, 0, 0, 65535);
+  case ARM::BI_MoveFromCoprocessor64:
+    return SemaRef.BuiltinConstantArgRange(TheCall, 0, 0, 15) ||
+           SemaRef.BuiltinConstantArgRange(TheCall, 1, 0, 15) ||
+           SemaRef.BuiltinConstantArgRange(TheCall, 2, 0, 15);
+  case ARM::BI_MoveToCoprocessor64:
+    return SemaRef.BuiltinConstantArgRange(TheCall, 1, 0, 15) ||
+           SemaRef.BuiltinConstantArgRange(TheCall, 2, 0, 15) ||
+           SemaRef.BuiltinConstantArgRange(TheCall, 3, 0, 15);
   case ARM::BI__builtin_arm_usat:
     return SemaRef.BuiltinConstantArgRange(TheCall, 1, 0, 31);
   case ARM::BI__builtin_arm_ssat16:
