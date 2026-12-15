@@ -712,6 +712,10 @@ Makes programs 10x faster by doing Special New Thing.
   code page), `/LN <locale>`, last-`/FO`-wins precedence, and additional MSVC
   `rc.exe` CLI option forms.
 
+* `llvm-cvtres` now emits writable `.rsrc$01`/`.rsrc$02` sections by default
+  (matching Microsoft `cvtres.exe`) and supports `/READONLY` to emit read-only
+  resource sections.
+
 ### Changes to LLDB
 
 * `platform.plugin.wasm.runtime-args` now precede the port argument on the Wasm
