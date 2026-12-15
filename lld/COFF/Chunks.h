@@ -1070,7 +1070,8 @@ using SymbolRVASet = llvm::DenseSet<ChunkAndOffset>;
 // Table which contains symbol RVAs. Used for /safeseh and /guard:cf.
 class RVATableChunk : public NonSectionChunk {
 public:
-  explicit RVATableChunk(SymbolRVASet s) : syms(std::move(s)) {
+  explicit RVATableChunk(SymbolRVASet s, bool setThumbBit = false)
+      : syms(std::move(s)), setThumbBit(setThumbBit) {
     setAlignment(4);
   }
   size_t getSize() const override { return syms.size() * 4; }
@@ -1080,12 +1081,14 @@ public:
 
 private:
   SymbolRVASet syms;
+  bool setThumbBit;
 };
 
 // Table which contains symbol RVAs with flags. Used for /guard:ehcont.
 class RVAFlagTableChunk : public NonSectionChunk {
 public:
-  explicit RVAFlagTableChunk(SymbolRVASet s) : syms(std::move(s)) {
+  explicit RVAFlagTableChunk(SymbolRVASet s, bool setThumbBit = false)
+      : syms(std::move(s)), setThumbBit(setThumbBit) {
     setAlignment(4);
   }
   size_t getSize() const override { return syms.size() * 5; }
@@ -1093,6 +1096,7 @@ public:
 
 private:
   SymbolRVASet syms;
+  bool setThumbBit;
 };
 
 // Windows-specific.
