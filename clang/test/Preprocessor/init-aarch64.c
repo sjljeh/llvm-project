@@ -783,7 +783,7 @@
 // RUN: %clang_cc1 -E -dM -fms-compatibility-version=19.33 -ffreestanding -triple=arm64ec-windows-msvc < /dev/null | FileCheck -match-full-lines -check-prefix ARM64EC-MSVC %s
 
 // ARM64EC-MSVC: #define _INTEGRAL_MAX_BITS 64
-// ARM64EC-MSVC: #define _M_AMD64 100
+// ARM64EC-MSVC: #define _M_AMD64 1
 // ARM64EC-MSVC: #define _M_ARM64EC 1
 // ARM64EC-MSVC: #define _M_X64 100
 // ARM64EC-MSVC: #define _WIN32 1
