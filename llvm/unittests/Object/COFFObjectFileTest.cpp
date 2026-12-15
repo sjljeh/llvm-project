@@ -543,3 +543,141 @@ TEST(COFFImportFileTest, SequentialHintsAndOrdinalExports) {
   EXPECT_EQ(Imports["hidden"].NameType, COFF::IMPORT_ORDINAL);
   EXPECT_EQ(Imports["hidden"].OrdinalHint, 11u);
 }
+
+TEST(COFFImportFileTest, WriteExportFile) {
+  SmallString<128> TempPath;
+  ASSERT_FALSE(sys::fs::createTemporaryFile("export-obj", "exp", TempPath));
+  struct TempFileGuard {
+    StringRef Path;
+    ~TempFileGuard() { sys::fs::remove(Path); }
+  } Guard{TempPath};
+
+  // Exercise regular export, explicit ordinal with gap, NONAME export, and
+  // forwarder export, plus .drectve section emission.
+  COFFShortExport Foo;
+  Foo.Name = "foo";
+  Foo.Ordinal = 2;
+  COFFShortExport Bar;
+  Bar.Name = "bar";
+  Bar.Ordinal = 4;
+  Bar.Noname = true;
+  COFFShortExport Fwd;
+  Fwd.ExtName = "fwd";
+  Fwd.Name = "other.target";
+
+  StringRef Directives = "/DLL /OUT:\"sample.dll\"";
+  ASSERT_THAT_ERROR(writeExportFile("sample.dll", TempPath, {Foo, Bar, Fwd},
+                                    COFF::IMAGE_FILE_MACHINE_AMD64,
+                                    /*MinGW=*/false, Directives),
+                    Succeeded());
+
+  ErrorOr<std::unique_ptr<MemoryBuffer>> BufOrErr =
+      MemoryBuffer::getFile(TempPath);
+  ASSERT_TRUE(static_cast<bool>(BufOrErr));
+  Expected<std::unique_ptr<COFFObjectFile>> ObjOrErr =
+      COFFObjectFile::create((*BufOrErr)->getMemBufferRef());
+  ASSERT_THAT_EXPECTED(ObjOrErr, Succeeded());
+  const COFFObjectFile &Obj = **ObjOrErr;
+
+  EXPECT_EQ(Obj.getMachine(), COFF::IMAGE_FILE_MACHINE_AMD64);
+  EXPECT_EQ(Obj.getNumberOfSections(), 2u);
+
+  bool SawEdata = false;
+  bool SawDrectve = false;
+  for (const SectionRef &Sec : Obj.sections()) {
+    Expected<StringRef> NameOrErr = Sec.getName();
+    ASSERT_THAT_EXPECTED(NameOrErr, Succeeded());
+    Expected<StringRef> ContentsOrErr = Sec.getContents();
+    ASSERT_THAT_EXPECTED(ContentsOrErr, Succeeded());
+    if (*NameOrErr == ".edata") {
+      SawEdata = true;
+      ASSERT_GE(ContentsOrErr->size(), sizeof(export_directory_table_entry));
+      const auto *Dir = reinterpret_cast<const export_directory_table_entry *>(
+          ContentsOrErr->data());
+      EXPECT_EQ(Dir->OrdinalBase, 2u);
+      // Ordinals 2 (foo), 3 (fwd), 4 (bar) -> 3 slots in address table.
+      EXPECT_EQ(Dir->AddressTableEntries, 3u);
+      // Named exports: foo and fwd (bar is NONAME).
+      EXPECT_EQ(Dir->NumberOfNamePointers, 2u);
+    } else if (*NameOrErr == ".drectve") {
+      SawDrectve = true;
+      EXPECT_EQ(*ContentsOrErr, Directives);
+    }
+  }
+  EXPECT_TRUE(SawEdata);
+  EXPECT_TRUE(SawDrectve);
+}
+
+TEST(COFFImportFileTest, WriteExportFileDuplicateAndHighOrdinals) {
+  SmallString<128> TempExp;
+  ASSERT_FALSE(sys::fs::createTemporaryFile("export-ord", "exp", TempExp));
+  SmallString<128> TempLib;
+  ASSERT_FALSE(sys::fs::createTemporaryFile("import-ord", "lib", TempLib));
+  struct TempGuard {
+    StringRef P1, P2;
+    ~TempGuard() {
+      sys::fs::remove(P1);
+      sys::fs::remove(P2);
+    }
+  } Guard{TempExp, TempLib};
+
+  // Duplicate explicit ordinals must be rejected in both writeImportLibrary
+  // and writeExportFile.
+  COFFShortExport DupA, DupB;
+  DupA.Name = "a";
+  DupA.Ordinal = 5;
+  DupB.Name = "b";
+  DupB.Ordinal = 5;
+  EXPECT_THAT_ERROR(
+      writeImportLibrary("dup.dll", TempLib, {DupA, DupB},
+                         COFF::IMAGE_FILE_MACHINE_AMD64, /*MinGW=*/false),
+      FailedWithMessage("duplicate ordinal number '5'"));
+  EXPECT_THAT_ERROR(
+      writeExportFile("dup.dll", TempExp, {DupA, DupB},
+                      COFF::IMAGE_FILE_MACHINE_AMD64, /*MinGW=*/false),
+      FailedWithMessage("duplicate ordinal number '5'"));
+
+  // Explicit @65535 combined with unassigned exports must lower OrdinalBase
+  // instead of overflowing past 65535 (matching lib.exe: b=65533, c=65534,
+  // a=65535).
+  COFFShortExport HiA, HiB, HiC;
+  HiA.Name = "a";
+  HiA.Ordinal = 65535;
+  HiB.Name = "b";
+  HiC.Name = "c";
+  ASSERT_THAT_ERROR(
+      writeExportFile("hi.dll", TempExp, {HiA, HiB, HiC},
+                      COFF::IMAGE_FILE_MACHINE_AMD64, /*MinGW=*/false),
+      Succeeded());
+
+  ErrorOr<std::unique_ptr<MemoryBuffer>> BufOrErr =
+      MemoryBuffer::getFile(TempExp);
+  ASSERT_TRUE(static_cast<bool>(BufOrErr));
+  Expected<std::unique_ptr<COFFObjectFile>> ObjOrErr =
+      COFFObjectFile::create((*BufOrErr)->getMemBufferRef());
+  ASSERT_THAT_EXPECTED(ObjOrErr, Succeeded());
+  bool SawEdata = false;
+  for (const SectionRef &Sec : (*ObjOrErr)->sections()) {
+    Expected<StringRef> NameOrErr = Sec.getName();
+    ASSERT_THAT_EXPECTED(NameOrErr, Succeeded());
+    if (*NameOrErr != ".edata")
+      continue;
+    SawEdata = true;
+    Expected<StringRef> ContentsOrErr = Sec.getContents();
+    ASSERT_THAT_EXPECTED(ContentsOrErr, Succeeded());
+    const auto *Dir = reinterpret_cast<const export_directory_table_entry *>(
+        ContentsOrErr->data());
+    EXPECT_EQ(Dir->OrdinalBase, 65533u);
+    EXPECT_EQ(Dir->AddressTableEntries, 3u);
+    EXPECT_EQ(Dir->NumberOfNamePointers, 3u);
+    // NameOrdinalTable follows ExportDirectory (40) + EAT (3*4=12) + NPT (3*4=12)
+    // = offset 64. Sorted names are ["a", "b", "c"], biased ordinals [2, 0, 1].
+    ASSERT_GE(ContentsOrErr->size(), 64u + 6u);
+    const auto *OrdTable = reinterpret_cast<const support::ulittle16_t *>(
+        ContentsOrErr->data() + 64);
+    EXPECT_EQ(OrdTable[0], 2u); // a -> 65535
+    EXPECT_EQ(OrdTable[1], 0u); // b -> 65533
+    EXPECT_EQ(OrdTable[2], 1u); // c -> 65534
+  }
+  EXPECT_TRUE(SawEdata);
+}
