@@ -1234,6 +1234,14 @@ bool SemaARM::CheckARMBuiltinFunctionCall(const TargetInfo &TI,
   case ARM::BI_WriteStatusReg:
     return SemaRef.BuiltinConstantArgRange(TheCall, 1, 0, 1) ||
            SemaRef.BuiltinConstantArgRange(TheCall, 2, 0, 15);
+  case ARM::BI__cps:
+    return SemaRef.BuiltinConstantArgRange(TheCall, 0, 0, 3) ||
+           SemaRef.BuiltinConstantArgRange(TheCall, 1, 0, 7) ||
+           SemaRef.BuiltinConstantArgRange(TheCall, 2, 0, 31);
+  case ARM::BI_ReadBankedReg:
+    return SemaRef.BuiltinConstantArgRange(TheCall, 0, 0, 63);
+  case ARM::BI_WriteBankedReg:
+    return SemaRef.BuiltinConstantArgRange(TheCall, 1, 0, 63);
   case ARM::BI__swi:
   case ARM::BI__svc:
   case ARM::BI__trap:
