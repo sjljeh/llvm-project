@@ -2184,7 +2184,7 @@ void AsmPrinter::emitFunctionBody() {
 
       // Print the assembly for the instruction.
       if (!MI.isPosition() && !MI.isImplicitDef() && !MI.isKill() &&
-          !MI.isDebugInstr()) {
+          !MI.isDebugInstr() && !MI.isMetaInstruction()) {
         HasAnyRealCode = true;
       }
 

@@ -20,3 +20,21 @@ entry:
 ; LINUX-NOT: ud2
 
 }
+
+; Meta instructions (e.g. MEMBARRIER) emit no code and must not suppress the
+; empty-function padding nop on Windows.
+define void @f_meta() {
+entry:
+  fence syncscope("singlethread") seq_cst
+  unreachable
+
+; CHECK-LABEL: f_meta:
+; WIN32: #MEMBARRIER
+; WIN32-NEXT: nop
+; WIN64: #MEMBARRIER
+; WIN64-NEXT: nop
+; LINUX-LABEL: f_meta:
+; LINUX-NOT: {{^[[:space:]]+}}nop
+; LINUX-NOT: ud2
+
+}
