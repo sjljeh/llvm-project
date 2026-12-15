@@ -2324,11 +2324,17 @@ void X86FrameLowering::emitPrologue(MachineFunction &MF,
       assert(!NeedsWinFPO && "this setframe incompatible with FPO data");
       HasWinCFI = true;
       if (isAsynchronousEHPersonality(Personality) || MF.hasEHFunclets()) {
-        if (TRI->hasBasePointer(MF))
-          MF.getWinEHFuncInfo()->SEHSetFrameOffset =
-              getWinEHParentFrameOffset(MF);
-        else
+        if (TRI->hasStackRealignment(MF) || TRI->hasBasePointer(MF)) {
+          // When the stack is dynamically realigned (or a base pointer is
+          // used) after the Win64 prologue, LOCAL_ESCAPE offsets are relative
+          // to EstablisherFrame & -MaxAlign rather than RBP.
+          MF.getWinEHFuncInfo()->SEHSetFrameOffset = 0;
+          MF.getWinEHFuncInfo()->SEHFrameAlignMask =
+              TRI->hasStackRealignment(MF) ? -int64_t(MaxAlign) : -1;
+        } else {
           MF.getWinEHFuncInfo()->SEHSetFrameOffset = SEHFrameOffset;
+          MF.getWinEHFuncInfo()->SEHFrameAlignMask = -1;
+        }
       }
     }
 

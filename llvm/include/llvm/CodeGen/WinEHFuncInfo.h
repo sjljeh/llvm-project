@@ -112,6 +112,7 @@ struct WinEHFuncInfo {
   int EHRegNodeEndOffset = std::numeric_limits<int>::max();
   int EHGuardFrameIndex = std::numeric_limits<int>::max();
   int SEHSetFrameOffset = std::numeric_limits<int>::max();
+  int64_t SEHFrameAlignMask = -1;
 
   LLVM_ABI WinEHFuncInfo();
 };

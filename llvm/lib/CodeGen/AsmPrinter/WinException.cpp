@@ -620,6 +620,17 @@ void WinException::emitCSpecificHandlerTable(const MachineFunction *MF) {
   }
 
   OS.emitLabel(TableEnd);
+
+  if (Asm->TM.getTargetTriple().isX86_64()) {
+    StringRef FLinkageName =
+        GlobalValue::dropLLVMManglingEscape(MF->getFunction().getName());
+    MCSymbol *ParentFrameAlignMask = Ctx.getOrCreateSymbol(
+        Asm->MAI.getInternalSymbolPrefix() + FLinkageName +
+        "$parent_frame_align_mask");
+    Asm->OutStreamer->emitAssignment(
+        ParentFrameAlignMask,
+        MCConstantExpr::create(FuncInfo.SEHFrameAlignMask, Ctx));
+  }
 }
 
 void WinException::emitSEHActionsForRange(const WinEHFuncInfo &FuncInfo,
