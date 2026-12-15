@@ -1249,6 +1249,10 @@ map_from_llvmChecksumKind(LLVMChecksumKind CSKind) {
     return llvm::DIFile::CSK_SHA1;
   case LLVMChecksumKind::CSK_SHA256:
     return llvm::DIFile::CSK_SHA256;
+  case LLVMChecksumKind::CSK_SHA384:
+    return llvm::DIFile::CSK_SHA384;
+  case LLVMChecksumKind::CSK_SHA512:
+    return llvm::DIFile::CSK_SHA512;
   }
   llvm_unreachable("Unhandled Checksum Kind");
 }

@@ -606,7 +606,9 @@ public:
     CSK_MD5 = 1,
     CSK_SHA1 = 2,
     CSK_SHA256 = 3,
-    CSK_Last = CSK_SHA256 // Should be last enumeration.
+    CSK_SHA384 = 4,
+    CSK_SHA512 = 5,
+    CSK_Last = CSK_SHA512 // Should be last enumeration.
   };
 
   /// A single checksum, represented by a \a Kind and a \a Value (a string).
