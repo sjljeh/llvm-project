@@ -23,6 +23,8 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/ADT/Twine.h"
+#include "llvm/MC/MCAsmInfo.h"
+#include "llvm/MC/MCAssembler.h"
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCInst.h"
@@ -37,6 +39,7 @@
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/MC/MCSymbol.h"
+#include "llvm/MC/MCValue.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/MathExtras.h"
@@ -48,6 +51,81 @@
 #include <optional>
 
 using namespace llvm;
+
+namespace {
+
+// MASM symbol-difference expression that enforces both operands reside in the
+// same segment (even when one or both are forward-referenced) instead of
+// lowering cross-section differences to PC-relative COFF relocations.
+class MasmSymDiffExpr final : public MCTargetExpr {
+  const MCExpr *LHS;
+  const MCExpr *RHS;
+  const MCExpr *SubExpr;
+  SMLoc Loc;
+  mutable bool ReportedError = false;
+
+  MasmSymDiffExpr(const MCExpr *LHS, const MCExpr *RHS, const MCExpr *SubExpr,
+                  SMLoc Loc)
+      : LHS(LHS), RHS(RHS), SubExpr(SubExpr), Loc(Loc) {}
+
+public:
+  static const MasmSymDiffExpr *create(const MCExpr *LHS, const MCExpr *RHS,
+                                       SMLoc Loc, MCContext &Ctx) {
+    const MCExpr *Sub = MCBinaryExpr::createSub(LHS, RHS, Ctx);
+    return new (Ctx) MasmSymDiffExpr(LHS, RHS, Sub, Loc);
+  }
+
+  void printImpl(raw_ostream &OS, const MCAsmInfo *MAI) const override {
+    MAI->printExpr(OS, *LHS);
+    OS << '-';
+    MAI->printExpr(OS, *RHS);
+  }
+
+  bool evaluateAsRelocatableImpl(MCValue &Res,
+                                 const MCAssembler *Asm) const override {
+    MCValue ValA, ValB;
+    if (!LHS->evaluateAsRelocatable(ValA, Asm) ||
+        !RHS->evaluateAsRelocatable(ValB, Asm))
+      return false;
+    const MCSymbol *SymA = ValA.getAddSym();
+    const MCSymbol *SymB = ValB.getAddSym();
+    if (SymA && SymB) {
+      bool DifferentSections = SymA->isInSection() && SymB->isInSection() &&
+                               &SymA->getSection() != &SymB->getSection();
+      bool AnyUndefined = SymA->isUndefined() || SymB->isUndefined();
+      if (DifferentSections || AnyUndefined) {
+        if (Asm && Asm->hasFinalLayout()) {
+          if (!ReportedError) {
+            ReportedError = true;
+            if (AnyUndefined) {
+              const MCSymbol *Undef = SymA->isUndefined() ? SymA : SymB;
+              Asm->getContext().reportError(
+                  Loc, "undefined symbol '" + Undef->getName() + "'");
+            } else {
+              Asm->getContext().reportError(Loc,
+                                            "operands must be in same segment");
+            }
+          }
+          Res = MCValue::get(int64_t(0));
+          return true;
+        }
+        return false;
+      }
+    }
+    return SubExpr->evaluateAsRelocatable(Res, Asm);
+  }
+
+  void visitUsedExpr(MCStreamer &Streamer) const override {
+    Streamer.visitUsedExpr(*LHS);
+    Streamer.visitUsedExpr(*RHS);
+  }
+
+  MCFragment *findAssociatedFragment() const override {
+    return SubExpr->findAssociatedFragment();
+  }
+};
+
+} // end anonymous namespace
 
 static bool checkScale(int64_t Scale, StringRef &ErrMsg) {
   if (Scale != 1 && Scale != 2 && Scale != 4 && Scale != 8) {
@@ -451,29 +529,48 @@ private:
     std::optional<unsigned> TmpScale = {};
     int64_t Imm = 0;
     const MCExpr *Sym = nullptr;
+    const MCExpr *SymSubtrahend = nullptr;
     StringRef SymName;
     InfixCalculator IC;
     InlineAsmIdentifierInfo Info;
     short BracCount = 0;
     short ParenCount = 0;
+    short AdditiveParenDepth = 0;
+    short SymParenDepth = -1;
     SMLoc LParenLoc;
     bool MemExpr = false;
     bool BracketUsed = false;
     bool NegativeAdditiveTerm = false;
     SMLoc NegativeAdditiveTermLoc;
+    bool IsBinaryMinus = false;
+    bool LastOperandIsSymSubtrahend = false;
     bool OffsetOperator = false;
     bool AttachToOperandIdx = false;
     bool IsPIC = false;
     AsmTypeInfo CurType;
 
-    bool setSymRef(const MCExpr *Val, StringRef ID, StringRef &ErrMsg) {
+    bool setSymRef(const MCExpr *Val, StringRef ID, StringRef &ErrMsg,
+                   bool IsSymbolDifference = false) {
       if (Sym) {
+        if (IsSymbolDifference && !SymSubtrahend) {
+          SymSubtrahend = Val;
+          return false;
+        }
         ErrMsg = "cannot use more than one symbol in memory operand";
         return true;
       }
       Sym = Val;
       SymName = ID;
+      SymParenDepth = ParenCount;
       return false;
+    }
+
+    bool rejectAfterSymSubtrahend() {
+      if (!LastOperandIsSymSubtrahend)
+        return false;
+      PrevState = State;
+      State = IES_ERROR;
+      return true;
     }
 
   public:
@@ -492,6 +589,7 @@ private:
     MCRegister getIndexReg() const { return IndexReg; }
     unsigned getScale() const { return Scale; }
     const MCExpr *getSym() const { return Sym; }
+    const MCExpr *getSymSubtrahend() const { return SymSubtrahend; }
     StringRef getSymName() const { return SymName; }
     StringRef getType() const { return CurType.Name; }
     unsigned getSize() const { return CurType.Size; }
@@ -536,6 +634,8 @@ private:
     }
 
     void onOr() {
+      if (rejectAfterSymSubtrahend())
+        return;
       IntelExprState CurrState = State;
       switch (State) {
       default:
@@ -551,6 +651,8 @@ private:
       PrevState = CurrState;
     }
     void onXor() {
+      if (rejectAfterSymSubtrahend())
+        return;
       IntelExprState CurrState = State;
       switch (State) {
       default:
@@ -566,6 +668,8 @@ private:
       PrevState = CurrState;
     }
     void onAnd() {
+      if (rejectAfterSymSubtrahend())
+        return;
       IntelExprState CurrState = State;
       switch (State) {
       default:
@@ -581,6 +685,8 @@ private:
       PrevState = CurrState;
     }
     void onEq() {
+      if (rejectAfterSymSubtrahend())
+        return;
       IntelExprState CurrState = State;
       switch (State) {
       default:
@@ -596,6 +702,8 @@ private:
       PrevState = CurrState;
     }
     void onNE() {
+      if (rejectAfterSymSubtrahend())
+        return;
       IntelExprState CurrState = State;
       switch (State) {
       default:
@@ -611,6 +719,8 @@ private:
       PrevState = CurrState;
     }
     void onLT() {
+      if (rejectAfterSymSubtrahend())
+        return;
       IntelExprState CurrState = State;
       switch (State) {
       default:
@@ -626,6 +736,8 @@ private:
       PrevState = CurrState;
     }
     void onLE() {
+      if (rejectAfterSymSubtrahend())
+        return;
       IntelExprState CurrState = State;
       switch (State) {
       default:
@@ -641,6 +753,8 @@ private:
       PrevState = CurrState;
     }
     void onGT() {
+      if (rejectAfterSymSubtrahend())
+        return;
       IntelExprState CurrState = State;
       switch (State) {
       default:
@@ -656,6 +770,8 @@ private:
       PrevState = CurrState;
     }
     void onGE() {
+      if (rejectAfterSymSubtrahend())
+        return;
       IntelExprState CurrState = State;
       switch (State) {
       default:
@@ -671,6 +787,8 @@ private:
       PrevState = CurrState;
     }
     void onLShift() {
+      if (rejectAfterSymSubtrahend())
+        return;
       IntelExprState CurrState = State;
       switch (State) {
       default:
@@ -686,6 +804,8 @@ private:
       PrevState = CurrState;
     }
     void onRShift() {
+      if (rejectAfterSymSubtrahend())
+        return;
       IntelExprState CurrState = State;
       switch (State) {
       default:
@@ -702,6 +822,7 @@ private:
     }
     bool onPlus(StringRef &ErrMsg) {
       IntelExprState CurrState = State;
+      LastOperandIsSymSubtrahend = false;
       switch (State) {
       default:
         State = IES_ERROR;
@@ -744,6 +865,8 @@ private:
     }
     bool onMinus(SMLoc MinusLoc, StringRef &ErrMsg) {
       IntelExprState CurrState = State;
+      LastOperandIsSymSubtrahend = false;
+      IsBinaryMinus = false;
       switch (State) {
       default:
         State = IES_ERROR;
@@ -779,6 +902,7 @@ private:
         if (CurrState == IES_REGISTER || CurrState == IES_RPAREN ||
             CurrState == IES_INTEGER || CurrState == IES_RBRAC ||
             CurrState == IES_OFFSET) {
+          IsBinaryMinus = true;
           IC.pushOperator(IC_MINUS);
           if (TmpReg) {
             // A pending scale forces this to be the IndexReg; otherwise a free
@@ -896,7 +1020,7 @@ private:
     bool onIdentifierExpr(const MCExpr *SymRef, StringRef SymRefName,
                           const InlineAsmIdentifierInfo &IDInfo,
                           const AsmTypeInfo &Type, bool ParsingMSInlineAsm,
-                          StringRef &ErrMsg) {
+                          bool ParsingMasm, StringRef &ErrMsg) {
       // InlineAsm: Treat an enum value as an integer
       if (ParsingMSInlineAsm)
         if (IDInfo.isKind(InlineAsmIdentifierInfo::IK_EnumVal))
@@ -915,23 +1039,36 @@ private:
       case IES_NOT:
       case IES_INIT:
       case IES_LBRAC:
-      case IES_LPAREN:
-        if (setSymRef(SymRef, SymRefName, ErrMsg))
+      case IES_LPAREN: {
+        bool IsSymbolDifference = ParsingMasm && Sym && State == IES_MINUS &&
+                                  !SymSubtrahend && IsBinaryMinus &&
+                                  ParenCount == SymParenDepth &&
+                                  ParenCount <= AdditiveParenDepth;
+        if (setSymRef(SymRef, SymRefName, ErrMsg, IsSymbolDifference))
           return true;
         // Mark TmpScale as invalid, in case of multiplying by register
         TmpScale = 0;
-        MemExpr = true;
+        LastOperandIsSymSubtrahend = IsSymbolDifference;
+        if (IsSymbolDifference) {
+          if (!BracketUsed && !BaseReg && !IndexReg && !TmpReg)
+            MemExpr = false;
+          setTypeInfo(AsmTypeInfo());
+        } else {
+          MemExpr = true;
+          setTypeInfo(Type);
+        }
         State = IES_INTEGER;
         IC.pushOperand(IC_IMM);
         if (ParsingMSInlineAsm)
           Info = IDInfo;
-        setTypeInfo(Type);
         break;
+      }
       }
       return false;
     }
     bool onInteger(int64_t TmpInt, StringRef &ErrMsg) {
       IntelExprState CurrState = State;
+      LastOperandIsSymSubtrahend = false;
       switch (State) {
       default:
         State = IES_ERROR;
@@ -989,6 +1126,8 @@ private:
       return false;
     }
     void onStar() {
+      if (rejectAfterSymSubtrahend())
+        return;
       PrevState = State;
       switch (State) {
       default:
@@ -1013,6 +1152,8 @@ private:
       }
     }
     void onDivide() {
+      if (rejectAfterSymSubtrahend())
+        return;
       PrevState = State;
       switch (State) {
       default:
@@ -1026,6 +1167,8 @@ private:
       }
     }
     void onMod() {
+      if (rejectAfterSymSubtrahend())
+        return;
       PrevState = State;
       switch (State) {
       default:
@@ -1042,6 +1185,7 @@ private:
       if (BracCount)
         return true;
       PrevState = State;
+      LastOperandIsSymSubtrahend = false;
       switch (State) {
       default:
         State = IES_ERROR;
@@ -1071,6 +1215,7 @@ private:
     }
     bool onRBrac(StringRef &ErrMsg) {
       IntelExprState CurrState = State;
+      LastOperandIsSymSubtrahend = false;
       switch (State) {
       default:
         State = IES_ERROR;
@@ -1117,6 +1262,7 @@ private:
     }
     void onLParen(SMLoc Loc) {
       IntelExprState CurrState = State;
+      LastOperandIsSymSubtrahend = false;
       switch (State) {
       default:
         State = IES_ERROR;
@@ -1141,6 +1287,11 @@ private:
       case IES_LPAREN:
       case IES_INIT:
       case IES_LBRAC:
+        if (ParenCount == AdditiveParenDepth &&
+            (CurrState == IES_INIT || CurrState == IES_LBRAC ||
+             CurrState == IES_PLUS || CurrState == IES_LPAREN ||
+             CurrState == IES_CAST))
+          AdditiveParenDepth++;
         ParenCount++;
         LParenLoc = Loc;
         State = IES_LPAREN;
@@ -1151,6 +1302,9 @@ private:
     }
     bool onRParen(StringRef &ErrMsg) {
       IntelExprState CurrState = State;
+      bool PreserveSubtrahend =
+          LastOperandIsSymSubtrahend && ParenCount == SymParenDepth;
+      LastOperandIsSymSubtrahend = false;
       switch (State) {
       default:
         State = IES_ERROR;
@@ -1164,7 +1318,13 @@ private:
           ErrMsg = "unmatched parenthesis";
           return true;
         }
+        if (ParenCount == AdditiveParenDepth)
+          AdditiveParenDepth--;
         ParenCount--;
+        if (PreserveSubtrahend) {
+          LastOperandIsSymSubtrahend = true;
+          SymParenDepth = ParenCount;
+        }
         State = IES_RPAREN;
         IC.pushOperator(IC_RPAREN);
         break;
@@ -1174,17 +1334,40 @@ private:
     }
     bool onOffset(const MCExpr *Val, StringRef ID,
                   const InlineAsmIdentifierInfo &IDInfo,
-                  bool ParsingMSInlineAsm, StringRef &ErrMsg) {
+                  bool ParsingMSInlineAsm, bool ParsingMasm,
+                  StringRef &ErrMsg) {
       PrevState = State;
       switch (State) {
       default:
         ErrMsg = "unexpected offset operator expression";
         return true;
+      case IES_MINUS: {
+        bool IsSymbolDifference = ParsingMasm && Sym && !SymSubtrahend &&
+                                  IsBinaryMinus &&
+                                  ParenCount == SymParenDepth &&
+                                  ParenCount <= AdditiveParenDepth;
+        if (!IsSymbolDifference ||
+            setSymRef(Val, ID, ErrMsg, /*IsSymbolDifference=*/true)) {
+          if (ErrMsg.empty())
+            ErrMsg = "unexpected offset operator expression";
+          return true;
+        }
+        LastOperandIsSymSubtrahend = true;
+        if (!BracketUsed && !BaseReg && !IndexReg && !TmpReg)
+          MemExpr = false;
+        setTypeInfo(AsmTypeInfo());
+        OffsetOperator = true;
+        State = IES_OFFSET;
+        IC.pushOperand(IC_IMM);
+        break;
+      }
       case IES_PLUS:
       case IES_INIT:
       case IES_LBRAC:
+      case IES_LPAREN:
         if (setSymRef(Val, ID, ErrMsg))
           return true;
+        LastOperandIsSymSubtrahend = false;
         OffsetOperator = true;
         State = IES_OFFSET;
         // As we cannot yet resolve the actual value (offset), we retain
@@ -1983,7 +2166,8 @@ bool X86AsmParser::ParseIntelNamedOperator(StringRef Name,
     if (ParseError)
       return true;
     StringRef ErrMsg;
-    ParseError = SM.onOffset(Val, ID, Info, isParsingMSInlineAsm(), ErrMsg);
+    ParseError = SM.onOffset(Val, ID, Info, isParsingMSInlineAsm(),
+                             getParser().isParsingMasm(), ErrMsg);
     if (ParseError)
       return Error(SMLoc::getFromPointer(Name.data()), ErrMsg);
     AlreadyConsumed = true;
@@ -2221,7 +2405,7 @@ bool X86AsmParser::ParseIntelExpression(IntelExprStateMachine &SM, SMLoc &End,
         if (ParseIntelInlineAsmIdentifier(Val, Identifier, Info, false, End))
           return true;
         else if (SM.onIdentifierExpr(Val, Identifier, Info, FieldInfo.Type,
-                                     true, ErrMsg))
+                                     true, false, ErrMsg))
           return Error(SM.getErrorLoc(IdentLoc), ErrMsg);
         break;
       }
@@ -2262,7 +2446,7 @@ bool X86AsmParser::ParseIntelExpression(IntelExprStateMachine &SM, SMLoc &End,
       if (getParser().parsePrimaryExpr(Val, End, &FieldInfo.Type)) {
         return Error(Tok.getLoc(), "Unexpected identifier!");
       } else if (SM.onIdentifierExpr(Val, Identifier, Info, FieldInfo.Type,
-                                     false, ErrMsg)) {
+                                     false, Parser.isParsingMasm(), ErrMsg)) {
         return Error(SM.getErrorLoc(IdentLoc), ErrMsg);
       }
       break;
@@ -2287,7 +2471,8 @@ bool X86AsmParser::ParseIntelExpression(IntelExprStateMachine &SM, SMLoc &End,
           InlineAsmIdentifierInfo Info;
           AsmTypeInfo Type;
           if (SM.onIdentifierExpr(Val, Identifier, Info, Type,
-                                  isParsingMSInlineAsm(), ErrMsg))
+                                  isParsingMSInlineAsm(),
+                                  Parser.isParsingMasm(), ErrMsg))
             return Error(SM.getErrorLoc(Loc), ErrMsg);
           End = consumeToken();
         } else {
@@ -2905,6 +3090,22 @@ bool X86AsmParser::parseIntelOperand(OperandVector &Operands, StringRef Name) {
 
   int64_t Imm = SM.getImm();
   const MCExpr *Disp = SM.getSym();
+  if (const MCExpr *Subtrahend = SM.getSymSubtrahend()) {
+    if (Parser.isParsingMasm()) {
+      MCValue ValA, ValB;
+      if (Disp->evaluateAsRelocatable(ValA, nullptr) &&
+          Subtrahend->evaluateAsRelocatable(ValB, nullptr)) {
+        const MCSymbol *SymA = ValA.getAddSym();
+        const MCSymbol *SymB = ValB.getAddSym();
+        if (SymA && SymB && SymA->isInSection() && SymB->isInSection() &&
+            &SymA->getSection() != &SymB->getSection())
+          return Error(Start, "operands must be in same segment");
+      }
+      Disp = MasmSymDiffExpr::create(Disp, Subtrahend, Start, getContext());
+    } else {
+      Disp = MCBinaryExpr::createSub(Disp, Subtrahend, getContext());
+    }
+  }
   const MCExpr *ImmDisp = MCConstantExpr::create(Imm, getContext());
   if (Disp && Imm)
     Disp = MCBinaryExpr::createAdd(Disp, ImmDisp, getContext());
@@ -2913,7 +3114,8 @@ bool X86AsmParser::parseIntelOperand(OperandVector &Operands, StringRef Name) {
 
   // RegNo != 0 specifies a valid segment register,
   // and we are parsing a segment override
-  if (!SM.isMemExpr() && !RegNo) {
+  if (!SM.isMemExpr() && !RegNo &&
+      !(PtrInOperand && SM.getSymSubtrahend() && !SM.isOffsetOperator())) {
     if (isParsingMSInlineAsm() && SM.isOffsetOperator()) {
       const InlineAsmIdentifierInfo &Info = SM.getIdentifierInfo();
       if (Info.isKind(InlineAsmIdentifierInfo::IK_Var)) {
@@ -2987,10 +3189,9 @@ bool X86AsmParser::parseIntelOperand(OperandVector &Operands, StringRef Name) {
   bool MaybeDirectBranchDest = true;
 
   if (Parser.isParsingMasm()) {
-    bool HasSymbolRef = SM.getSym() != nullptr;
-    if (is64BitMode() &&
-        ((PtrInOperand && !IndexReg && HasSymbolRef) ||
-         SM.getElementSize() > 0)) {
+    bool HasSymbolRef = SM.getSym() && !SM.getSymSubtrahend();
+    if (is64BitMode() && HasSymbolRef &&
+        ((PtrInOperand && !IndexReg) || SM.getElementSize() > 0)) {
       DefaultBaseReg = X86::RIP;
     }
     if (IsUnconditionalBranch) {
