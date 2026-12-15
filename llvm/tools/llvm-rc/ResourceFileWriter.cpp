@@ -1323,7 +1323,7 @@ Error ResourceFileWriter::writeSingleDialogControl(const Control &Ctl,
   // Each control should be aligned to DWORD.
   padStream(sizeof(uint32_t));
 
-  auto TypeInfo = Control::SupportedCtls.lookup(Ctl.Type);
+  auto TypeInfo = Control::SupportedCtls.lookup(Ctl.Type.upper());
   IntWithNotMask CtlStyle(TypeInfo.Style);
   CtlStyle |= Ctl.Style.value_or(RCInt(0));
   uint32_t CtlExtStyle = Ctl.ExtStyle.value_or(0);
@@ -1375,6 +1375,7 @@ Error ResourceFileWriter::writeSingleDialogControl(const Control &Ctl,
             getPredefinedControlClassOrdinal(Class.getString()))
       Class = IntOrString(*ClassOrdinal);
   }
+  RETURN_IF_ERROR(checkIntOrString(Class, "Control class ID"));
   RETURN_IF_ERROR(writeIntOrString(Class));
 
   // Element caption/reference ID. ID is preceded by 0xFFFF.
