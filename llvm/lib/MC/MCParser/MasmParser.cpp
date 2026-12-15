@@ -45,6 +45,7 @@
 #include "llvm/MC/MCTargetOptions.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/MD5.h"
 #include "llvm/Support/MathExtras.h"
@@ -408,6 +409,7 @@ private:
   StringMap<uint64_t> RecordFieldMasks;
   StringMap<unsigned> RecordWidths;
 
+  unsigned findEnclosingSourceBuffer(SMLoc &Loc) const;
   bool expandTextMacrosInString(StringRef Body, SMLoc Loc,
                                 SmallVectorImpl<char> &OutBuf);
   /// Stack of active struct definitions.
@@ -1017,6 +1019,23 @@ MasmParser::~MasmParser() {
   SrcMgr.setDiagHandler(SavedDiagHandler, SavedDiagContext);
 }
 
+unsigned MasmParser::findEnclosingSourceBuffer(SMLoc &Loc) const {
+  if (!ActiveMacros.empty())
+    Loc = ActiveMacros.front()->InstantiationLoc;
+  unsigned Buffer =
+      Loc.isValid() ? SrcMgr.FindBufferContainingLoc(Loc) : CurBuffer;
+  while (Buffer && Buffer != SrcMgr.getMainFileID()) {
+    StringRef BufName = SrcMgr.getMemoryBuffer(Buffer)->getBufferIdentifier();
+    if (!BufName.starts_with("<"))
+      break;
+    SMLoc ParentLoc = SrcMgr.getParentIncludeLoc(Buffer);
+    if (!ParentLoc.isValid())
+      break;
+    Loc = ParentLoc;
+    Buffer = SrcMgr.FindBufferContainingLoc(Loc);
+  }
+  return Buffer;
+}
 void MasmParser::printMacroInstantiations() {
   // Print the active macro instantiation stack.
   for (std::vector<MacroInstantiation *>::const_reverse_iterator
@@ -1054,6 +1073,26 @@ bool MasmParser::enterIncludeFile(const std::string &Filename) {
   std::string IncludedFile;
   unsigned NewBuf =
       SrcMgr.AddIncludeFile(Filename, Lexer.getLoc(), IncludedFile);
+  if (!NewBuf && !sys::path::is_absolute(Filename)) {
+    SMLoc Loc = Lexer.getLoc();
+    unsigned SourceBuf = findEnclosingSourceBuffer(Loc);
+    if (SourceBuf) {
+      StringRef SourceName =
+          SrcMgr.getMemoryBuffer(SourceBuf)->getBufferIdentifier();
+      if (!SourceName.starts_with("<")) {
+        SmallString<128> IncludedPath(SourceName);
+        sys::path::remove_filename(IncludedPath);
+        if (!IncludedPath.empty()) {
+          sys::path::append(IncludedPath, Filename);
+          sys::fs::make_absolute(IncludedPath);
+          sys::path::remove_dots(IncludedPath, /*remove_dot_dot=*/true);
+          if (sys::fs::exists(IncludedPath))
+            NewBuf = SrcMgr.AddIncludeFile(IncludedPath.str().str(),
+                                           Lexer.getLoc(), IncludedFile);
+        }
+      }
+    }
+  }
   if (!NewBuf)
     return true;
 
