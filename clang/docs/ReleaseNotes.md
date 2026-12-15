@@ -278,6 +278,10 @@ features cannot lower the translation-unit ABI level;
   `-fclang-abi-compat=23` restores Clang's previous `__clang::__vector`
   mangling.
 
+- On 32-bit Windows ARM, NEON vector types now mangle as `union __n64` /
+  `union __n128` matching MSVC. `-fclang-abi-compat=23` restores Clang's
+  previous `__clang::__vector` mangling.
+
 ### AST Dumping Potentially Breaking Changes
 
 - The AST printer (`-ast-print`) now prints a floating-point literal as the
