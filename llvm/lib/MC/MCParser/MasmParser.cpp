@@ -728,6 +728,7 @@ private:
     DK_ENDS,
     DK_END,
     DK_PUSHFRAME,
+    DK_POPFRAME,
     DK_PUSHREG,
     DK_PUSH2REGS,
     DK_SAVEREG,
@@ -965,6 +966,9 @@ private:
                                 bool CaseInsensitive);
   // ".erre" or ".errnz", depending on ExpectZero.
   bool parseDirectiveErrorIfe(SMLoc DirectiveLoc, bool ExpectZero);
+
+  // ".popframe"
+  bool parseDirectivePopFrame(SMLoc DirectiveLoc);
 
   // ".radix"
   bool parseDirectiveRadix(SMLoc DirectiveLoc);
@@ -2244,6 +2248,8 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
       return parseDirectiveErrorIfe(IDLoc, true);
     case DK_ERRNZ:
       return parseDirectiveErrorIfe(IDLoc, false);
+    case DK_POPFRAME:
+      return parseDirectivePopFrame(IDLoc);
     case DK_RADIX:
       return parseDirectiveRadix(IDLoc);
     case DK_ECHO:
@@ -5687,6 +5693,7 @@ void MasmParser::initializeDirectiveKindMap() {
   DirectiveKindMap[".erre"] = DK_ERRE;
   DirectiveKindMap[".errnz"] = DK_ERRNZ;
   DirectiveKindMap[".pushframe"] = DK_PUSHFRAME;
+  DirectiveKindMap[".popframe"] = DK_POPFRAME;
   DirectiveKindMap[".pushreg"] = DK_PUSHREG;
   DirectiveKindMap[".push2reg"] = DK_PUSH2REGS;
   DirectiveKindMap[".pop2reg"] = DK_PUSH2REGS;
@@ -6095,6 +6102,23 @@ bool MasmParser::parseDirectiveMSAlign(SMLoc IDLoc, ParseStatementInfo &Info) {
     return Error(ExprLoc, "literal value not a power of two greater then zero");
 
   Info.AsmRewrites->emplace_back(AOK_Align, IDLoc, 5, Log2_64(IntValue));
+  return false;
+}
+
+bool MasmParser::parseDirectivePopFrame(SMLoc DirectiveLoc) {
+  if (!getStreamer().isInEpilogCFI())
+    return Error(DirectiveLoc,
+                 "epilog directive must be used inside an epilog");
+  bool Code = false;
+  if (getLexer().is(AsmToken::Identifier) &&
+      getTok().getString().equals_insensitive("code")) {
+    Lex();
+    Code = true;
+  }
+  if (getLexer().isNot(AsmToken::EndOfStatement))
+    return TokError("expected end of directive");
+  Lex();
+  getStreamer().emitWinCFIPushFrame(Code, DirectiveLoc);
   return false;
 }
 
