@@ -940,8 +940,9 @@ void ARMFrameLowering::emitPrologue(MachineFunction &MF,
   assert(!AFI->isThumb1OnlyFunction() &&
          "This emitPrologue does not support Thumb1!");
   bool isARM = !AFI->isThumbFunction();
+  bool IsFunclet = MBB.isEHFuncletEntry();
   Align Alignment = STI.getFrameLowering()->getStackAlign();
-  unsigned ArgRegsSaveSize = AFI->getArgRegsSaveSize();
+  unsigned ArgRegsSaveSize = IsFunclet ? 0 : AFI->getArgRegsSaveSize();
   unsigned NumBytes = MFI.getStackSize();
   const std::vector<CalleeSavedInfo> &CSI = MFI.getCalleeSavedInfo();
   int FPCXTSaveSize = 0;
@@ -1062,6 +1063,19 @@ void ARMFrameLowering::emitPrologue(MachineFunction &MF,
       BeforeFPPush = false;
   }
 
+  Align DPRAlign = DPRCS1Size ? std::min(Align(8), Alignment) : Align(4);
+  unsigned DPRGapSize = (ArgRegsSaveSize + FPCXTSaveSize + GPRCS1Size +
+                         GPRCS2Size + FPStatusSize) %
+                        DPRAlign.value();
+
+  // EH funclets only allocate space for their own CSR spills and outgoing call
+  // frame, not the parent function's local stack frame or varargs homing area.
+  if (IsFunclet) {
+    unsigned CSSize = FPCXTSaveSize + GPRCS1Size + GPRCS2Size + FPStatusSize +
+                      DPRGapSize + DPRCS1Size + GPRCS3Size;
+    NumBytes = alignTo(CSSize + MFI.getMaxCallFrameSize(), Alignment);
+  }
+
   // Determine starting offsets of spill areas. These offsets are all positive
   // offsets from the bottom of the lowest-addressed callee-save area
   // (excluding DPRCS2, which is th the re-aligned stack region) to the bottom
@@ -1071,14 +1085,9 @@ void ARMFrameLowering::emitPrologue(MachineFunction &MF,
   unsigned GPRCS2Offset = GPRCS1Offset - GPRCS2Size;
   unsigned FPStatusOffset = GPRCS2Offset - FPStatusSize;
 
-  Align DPRAlign = DPRCS1Size ? std::min(Align(8), Alignment) : Align(4);
-  unsigned DPRGapSize = (ArgRegsSaveSize + FPCXTSaveSize + GPRCS1Size +
-                         GPRCS2Size + FPStatusSize) %
-                        DPRAlign.value();
-
   unsigned DPRCS1Offset = FPStatusOffset - DPRGapSize - DPRCS1Size;
 
-  if (HasFP) {
+  if (HasFP && !IsFunclet) {
     // Offset from the CFA to the saved frame pointer, will be negative.
     [[maybe_unused]] int FPOffset = MFI.getObjectOffset(FramePtrSpillFI);
     LLVM_DEBUG(dbgs() << "FramePtrSpillFI: " << FramePtrSpillFI
@@ -1088,9 +1097,11 @@ void ARMFrameLowering::emitPrologue(MachineFunction &MF,
     AFI->setFramePtrSpillOffset(MFI.getObjectOffset(FramePtrSpillFI) +
                                 NumBytes);
   }
-  AFI->setGPRCalleeSavedArea1Offset(GPRCS1Offset);
-  AFI->setGPRCalleeSavedArea2Offset(GPRCS2Offset);
-  AFI->setDPRCalleeSavedArea1Offset(DPRCS1Offset);
+  if (!IsFunclet) {
+    AFI->setGPRCalleeSavedArea1Offset(GPRCS1Offset);
+    AFI->setGPRCalleeSavedArea2Offset(GPRCS2Offset);
+    AFI->setDPRCalleeSavedArea1Offset(DPRCS1Offset);
+  }
 
   // Move past area 2.
   if (GPRCS2Size > 0) {
@@ -1161,7 +1172,7 @@ void ARMFrameLowering::emitPrologue(MachineFunction &MF,
   }
 
   bool NeedsWinCFIStackAlloc = NeedsWinCFI;
-  if (PushPopSplit == ARMSubtarget::SplitR11WindowsSEH && HasFP)
+  if (!IsFunclet && PushPopSplit == ARMSubtarget::SplitR11WindowsSEH && HasFP)
     NeedsWinCFIStackAlloc = false;
 
   if (STI.isTargetWindows() && WindowsRequiresStackProbe(MF, NumBytes)) {
@@ -1265,16 +1276,17 @@ void ARMFrameLowering::emitPrologue(MachineFunction &MF,
   // is in area one and the adjustment needs to take place just after
   // that push.
   MachineBasicBlock::iterator AfterPush;
-  if (HasFP) {
+  if (HasFP && !IsFunclet) {
     MachineBasicBlock::iterator FPPushInst;
     // Offset from SP immediately after the push which saved the FP to the FP
     // save slot.
     int64_t FPOffsetAfterPush;
+    unsigned ParentArgRegsSaveSize = AFI->getArgRegsSaveSize();
     switch (FramePtrSpillArea) {
     case SpillArea::GPRCS1:
       FPPushInst = GPRCS1Push;
       FPOffsetAfterPush = MFI.getObjectOffset(FramePtrSpillFI) +
-                          ArgRegsSaveSize + FPCXTSaveSize +
+                          ParentArgRegsSaveSize + FPCXTSaveSize +
                           sizeOfSPAdjustment(*FPPushInst);
       LLVM_DEBUG(dbgs() << "Frame pointer in GPRCS1, offset "
                         << FPOffsetAfterPush << "  after that push\n");
@@ -1282,7 +1294,7 @@ void ARMFrameLowering::emitPrologue(MachineFunction &MF,
     case SpillArea::GPRCS2:
       FPPushInst = GPRCS2Push;
       FPOffsetAfterPush = MFI.getObjectOffset(FramePtrSpillFI) +
-                          ArgRegsSaveSize + FPCXTSaveSize + GPRCS1Size +
+                          ParentArgRegsSaveSize + FPCXTSaveSize + GPRCS1Size +
                           sizeOfSPAdjustment(*FPPushInst);
       LLVM_DEBUG(dbgs() << "Frame pointer in GPRCS2, offset "
                         << FPOffsetAfterPush << "  after that push\n");
@@ -1290,7 +1302,7 @@ void ARMFrameLowering::emitPrologue(MachineFunction &MF,
     case SpillArea::GPRCS3:
       FPPushInst = GPRCS3Push;
       FPOffsetAfterPush = MFI.getObjectOffset(FramePtrSpillFI) +
-                          ArgRegsSaveSize + FPCXTSaveSize + GPRCS1Size +
+                          ParentArgRegsSaveSize + FPCXTSaveSize + GPRCS1Size +
                           FPStatusSize + GPRCS2Size + DPRCS1Size + DPRGapSize +
                           sizeOfSPAdjustment(*FPPushInst);
       LLVM_DEBUG(dbgs() << "Frame pointer in GPRCS3, offset "
@@ -1324,7 +1336,7 @@ void ARMFrameLowering::emitPrologue(MachineFunction &MF,
   // instructions below don't need to be replayed to unwind the stack.
   if (NeedsWinCFI && MBBI != MBB.begin()) {
     MachineBasicBlock::iterator End = MBBI;
-    if (HasFP && PushPopSplit == ARMSubtarget::SplitR11WindowsSEH)
+    if (!IsFunclet && HasFP && PushPopSplit == ARMSubtarget::SplitR11WindowsSEH)
       End = AfterPush;
     insertSEHRange(MBB, {}, End, TII, MachineInstr::FrameSetup);
     BuildMI(MBB, End, dl, TII.get(ARM::SEH_PrologEnd))
@@ -1382,19 +1394,22 @@ void ARMFrameLowering::emitPrologue(MachineFunction &MF,
     MFI.setOffsetAdjustment(MFI.getOffsetAdjustment() -
                             AFI->getFramePtrSpillOffset());
 
-  AFI->setFPCXTSaveAreaSize(FPCXTSaveSize);
-  AFI->setGPRCalleeSavedArea1Size(GPRCS1Size);
-  AFI->setGPRCalleeSavedArea2Size(GPRCS2Size);
-  AFI->setFPStatusSavesSize(FPStatusSize);
-  AFI->setDPRCalleeSavedGapSize(DPRGapSize);
-  AFI->setDPRCalleeSavedArea1Size(DPRCS1Size);
-  AFI->setGPRCalleeSavedArea3Size(GPRCS3Size);
+  if (!IsFunclet) {
+    AFI->setFPCXTSaveAreaSize(FPCXTSaveSize);
+    AFI->setGPRCalleeSavedArea1Size(GPRCS1Size);
+    AFI->setGPRCalleeSavedArea2Size(GPRCS2Size);
+    AFI->setFPStatusSavesSize(FPStatusSize);
+    AFI->setDPRCalleeSavedGapSize(DPRGapSize);
+    AFI->setDPRCalleeSavedArea1Size(DPRCS1Size);
+    AFI->setGPRCalleeSavedArea3Size(GPRCS3Size);
+  }
 
   // If we need dynamic stack realignment, do it here. Be paranoid and make
   // sure if we also have VLAs, we have a base pointer for frame access.
   // If aligned NEON registers were spilled, the stack has already been
   // realigned.
-  if (!AFI->getNumAlignedDPRCS2Regs() && RegInfo->hasStackRealignment(MF)) {
+  if (!IsFunclet && !AFI->getNumAlignedDPRCS2Regs() &&
+      RegInfo->hasStackRealignment(MF)) {
     Align MaxAlign = MFI.getMaxAlign();
     assert(!AFI->isThumb1OnlyFunction());
     if (!AFI->isThumbFunction()) {
@@ -1446,8 +1461,27 @@ void ARMFrameLowering::emitPrologue(MachineFunction &MF,
   // If the frame has variable sized objects then the epilogue must restore
   // the sp from fp. We can assume there's an FP here since hasFP already
   // checks for hasVarSizedObjects.
-  if (MFI.hasVarSizedObjects())
+  if (!IsFunclet && MFI.hasVarSizedObjects())
     AFI->setShouldRestoreSPFromFP(true);
+}
+
+unsigned
+ARMFrameLowering::getWinEHFuncletFrameSize(const MachineFunction &MF) const {
+  const ARMFunctionInfo *AFI = MF.getInfo<ARMFunctionInfo>();
+  Align Alignment = getStackAlign();
+  Align DPRAlign =
+      AFI->getDPRCalleeSavedArea1Size() ? std::min(Align(8), Alignment) : Align(4);
+  unsigned FuncletDPRGap =
+      (AFI->getFPCXTSaveAreaSize() + AFI->getGPRCalleeSavedArea1Size() +
+       AFI->getGPRCalleeSavedArea2Size() + AFI->getFPStatusSavesSize()) %
+      DPRAlign.value();
+  unsigned CSSize = AFI->getFPCXTSaveAreaSize() +
+                    AFI->getGPRCalleeSavedArea1Size() +
+                    AFI->getGPRCalleeSavedArea2Size() +
+                    AFI->getFPStatusSavesSize() + FuncletDPRGap +
+                    AFI->getDPRCalleeSavedArea1Size() +
+                    AFI->getGPRCalleeSavedArea3Size();
+  return alignTo(CSSize + MF.getFrameInfo().getMaxCallFrameSize(), Alignment);
 }
 
 void ARMFrameLowering::emitEpilogue(MachineFunction &MF,
@@ -1465,14 +1499,23 @@ void ARMFrameLowering::emitEpilogue(MachineFunction &MF,
 
   LLVM_DEBUG(dbgs() << "Emitting epilogue for " << MF.getName() << "\n");
 
+  // First put ourselves on the first (from top) terminator instructions.
+  MachineBasicBlock::iterator MBBI = MBB.getFirstTerminator();
+  DebugLoc dl = MBBI != MBB.end() ? MBBI->getDebugLoc() : DebugLoc();
+  bool IsFunclet = MBBI != MBB.end() &&
+                   (MBBI->getOpcode() == ARM::CATCHRET ||
+                    MBBI->getOpcode() == ARM::CLEANUPRET);
+
   // Amount of stack space we reserved next to incoming args for either
   // varargs registers or stack arguments in tail calls made by this function.
-  unsigned ReservedArgStack = AFI->getArgRegsSaveSize();
+  unsigned ReservedArgStack = IsFunclet ? 0 : AFI->getArgRegsSaveSize();
 
   // How much of the stack used by incoming arguments this function is expected
   // to restore in this particular epilogue.
-  int IncomingArgStackToRestore = getArgumentStackToRestore(MF, MBB);
-  int NumBytes = (int)MFI.getStackSize();
+  int IncomingArgStackToRestore =
+      IsFunclet ? 0 : getArgumentStackToRestore(MF, MBB);
+  int NumBytes = IsFunclet ? (int)getWinEHFuncletFrameSize(MF)
+                           : (int)MFI.getStackSize();
   Register FramePtr = RegInfo->getFrameRegister(MF);
 
   // All calls are tail calls in GHC calling conv, and functions have no
@@ -1480,9 +1523,15 @@ void ARMFrameLowering::emitEpilogue(MachineFunction &MF,
   if (MF.getFunction().getCallingConv() == CallingConv::GHC)
     return;
 
-  // First put ourselves on the first (from top) terminator instructions.
-  MachineBasicBlock::iterator MBBI = MBB.getFirstTerminator();
-  DebugLoc dl = MBBI != MBB.end() ? MBBI->getDebugLoc() : DebugLoc();
+  Align DPRAlign = AFI->getDPRCalleeSavedArea1Size()
+                       ? std::min(Align(8), getStackAlign())
+                       : Align(4);
+  unsigned DPRGapSize =
+      IsFunclet
+          ? ((AFI->getFPCXTSaveAreaSize() + AFI->getGPRCalleeSavedArea1Size() +
+              AFI->getGPRCalleeSavedArea2Size() + AFI->getFPStatusSavesSize()) %
+             DPRAlign.value())
+          : AFI->getDPRCalleeSavedGapSize();
 
   MachineBasicBlock::iterator RangeStart;
   if (!AFI->hasStackFrame()) {
@@ -1517,12 +1566,12 @@ void ARMFrameLowering::emitEpilogue(MachineFunction &MF,
     NumBytes -=
         (ReservedArgStack + AFI->getFPCXTSaveAreaSize() +
          AFI->getGPRCalleeSavedArea1Size() + AFI->getGPRCalleeSavedArea2Size() +
-         AFI->getFPStatusSavesSize() + AFI->getDPRCalleeSavedGapSize() +
+         AFI->getFPStatusSavesSize() + DPRGapSize +
          AFI->getDPRCalleeSavedArea1Size() + AFI->getGPRCalleeSavedArea3Size());
 
     // Reset SP based on frame pointer only if the stack frame extends beyond
     // frame pointer stack slot or target is ELF and the function has FP.
-    if (AFI->shouldRestoreSPFromFP()) {
+    if (!IsFunclet && AFI->shouldRestoreSPFromFP()) {
       NumBytes = AFI->getFramePtrSpillOffset() - NumBytes;
       if (NumBytes) {
         if (isARM)
@@ -1579,10 +1628,10 @@ void ARMFrameLowering::emitEpilogue(MachineFunction &MF,
       while (MBBI != MBB.end() && MBBI->getOpcode() == ARM::VLDMDIA_UPD)
         MBBI++;
     }
-    if (AFI->getDPRCalleeSavedGapSize()) {
-      assert(AFI->getDPRCalleeSavedGapSize() == 4 &&
+    if (DPRGapSize) {
+      assert(DPRGapSize == 4 &&
              "unexpected DPR alignment gap");
-      emitSPUpdate(isARM, MBB, MBBI, dl, TII, AFI->getDPRCalleeSavedGapSize(),
+      emitSPUpdate(isARM, MBB, MBBI, dl, TII, DPRGapSize,
                    MachineInstr::FrameDestroy);
     }
 
@@ -1814,6 +1863,7 @@ void ARMFrameLowering::emitPopInst(MachineBasicBlock &MBB,
   bool isInterrupt = false;
   bool isTrap = false;
   bool isCmseEntry = false;
+  bool isFuncletRet = false;
   ARMSubtarget::PushPopSplitVariation PushPopSplit =
       STI.getPushPopSplitVariation(MF);
   if (MBB.end() != MI) {
@@ -1826,6 +1876,8 @@ void ARMFrameLowering::emitPopInst(MachineBasicBlock &MBB,
         RetOpcode == ARM::SUBS_PC_LR || RetOpcode == ARM::t2SUBS_PC_LR;
     isTrap = RetOpcode == ARM::TRAP || RetOpcode == ARM::tTRAP;
     isCmseEntry = (RetOpcode == ARM::tBXNS || RetOpcode == ARM::tBXNS_RET);
+    isFuncletRet =
+        (RetOpcode == ARM::CATCHRET || RetOpcode == ARM::CLEANUPRET);
   }
 
   SmallVector<unsigned, 4> Regs;
@@ -1840,7 +1892,8 @@ void ARMFrameLowering::emitPopInst(MachineBasicBlock &MBB,
         continue;
 
       if (Reg == ARM::LR && !isTailCall && !isVarArg && !isInterrupt &&
-          !isCmseEntry && !isTrap && AFI->getArgumentStackToRestore() == 0 &&
+          !isCmseEntry && !isTrap && !isFuncletRet &&
+          AFI->getArgumentStackToRestore() == 0 &&
           STI.hasV5TOps() && MBB.succ_empty() && !hasPAC &&
           (PushPopSplit != ARMSubtarget::SplitR11WindowsSEH &&
            PushPopSplit != ARMSubtarget::SplitR11AAPCSSignRA)) {
