@@ -152,7 +152,7 @@ define internal i64 @local_callee() noinline {
 
 define i64 @returning_call_no_sentinel() {
 ; WINCGP-LABEL: .returning_call_no_sentinel:
-; WINCGP:       br.call.sptk.many b0 = .local_callee
+; WINCGP:       br.call.sptk.many b0 = .$Lia64_func{{[0-9]+}}
 ; WINCGP:       br.ret.sptk.many b0
 ; WINCGP-NOT:   break.m 0
 ; WINCGP:       .endp .returning_call_no_sentinel

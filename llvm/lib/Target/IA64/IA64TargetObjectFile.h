@@ -15,6 +15,7 @@
 #ifndef LLVM_LIB_TARGET_IA64_IA64TARGETOBJECTFILE_H
 #define LLVM_LIB_TARGET_IA64_IA64TARGETOBJECTFILE_H
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/CodeGen/TargetLoweringObjectFileImpl.h"
 
 namespace llvm {
@@ -63,12 +64,16 @@ class IA64WinCOFFTargetObjectFile : public TargetLoweringObjectFileCOFF {
   unsigned SSThreshold = 8;
   bool IsLargeCodeModel = false;
   mutable unsigned NextSmallUniqueID = 0;
+  mutable DenseMap<const GlobalValue *, MCSymbol *> LocalFunctionSymbols;
 
 public:
   unsigned getTextSectionAlignment() const override { return 16; }
 
   void initialize(MCContext &Ctx, const TargetMachine &TM,
                   const Module &M) override;
+
+  MCSymbol *getTargetSymbol(const GlobalValue *GV,
+                            const TargetMachine &TM) const override;
 
   bool isInSmallSection(uint64_t Size) const;
   bool isSmallReadOnlyComdat(const GlobalObject *GO) const;
