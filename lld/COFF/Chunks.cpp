@@ -494,6 +494,22 @@ void SectionChunk::applyRelocation(uint8_t *off,
 
   uint64_t s = sym->getRVA();
 
+  // A 32-bit absolute address (which x64 instructions sign-extend) must stay
+  // below 2GB, also after the image is relocated: link.exe rejects it
+  // (LNK2017) in a relocatable large address aware image, or where the
+  // address isn't below 2GB. Without the check it would be truncated.
+  if (rel.Type == IMAGE_REL_AMD64_ADDR32 && getMachine() == AMD64 &&
+      !isa<DefinedAbsolute>(sym) && !ctx.config.mingw) {
+    bool laa = ctx.config.largeAddressAware && ctx.config.relocatable;
+    if (laa || s + ctx.config.imageBase >= 0x80000000) {
+      Err(ctx) << "IMAGE_REL_AMD64_ADDR32 relocation to '" << sym->getName()
+               << "' in " << file
+               << (laa ? " is invalid without /largeaddressaware:no"
+                       : " is out of range");
+      return;
+    }
+  }
+
   // Compute the RVA of the relocation for relative relocations.
   uint64_t p = rva + rel.VirtualAddress;
   uint64_t imageBase = ctx.config.imageBase;
