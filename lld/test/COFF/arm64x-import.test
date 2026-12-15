@@ -102,8 +102,8 @@ IMPORTS-ORD-NEXT: Import {
 IMPORTS-ORD-NEXT:   Name: test.dll
 IMPORTS-ORD-NEXT:   ImportLookupTableRVA: 0x5348
 IMPORTS-ORD-NEXT:   ImportAddressTableRVA: 0x4000
-IMPORTS-ORD-NEXT:   Symbol: func1 (11)
-IMPORTS-ORD-NEXT:   Symbol: func2 (12)
+IMPORTS-ORD-NEXT:   Symbol: (21)
+IMPORTS-ORD-NEXT:   Symbol: (22)
 IMPORTS-ORD-NEXT: }
 IMPORTS-ORD-NEXT: HybridObject {
 IMPORTS-ORD-NEXT:   Format: COFF-ARM64EC
@@ -111,10 +111,10 @@ IMPORTS-ORD-NEXT:   Arch: aarch64
 IMPORTS-ORD-NEXT:   AddressSize: 64bit
 IMPORTS-ORD-NEXT:   Import {
 IMPORTS-ORD-NEXT:     Name: test.dll
-IMPORTS-ORD-NEXT:     ImportLookupTableRVA: 0x5348
-IMPORTS-ORD-NEXT:     ImportAddressTableRVA: 0x4000
-IMPORTS-ORD-NEXT:     Symbol: func1 (11)
-IMPORTS-ORD-NEXT:     Symbol: func2 (12)
+IMPORTS-ORD-NEXT:     ImportLookupTableRVA: 0x5358
+IMPORTS-ORD-NEXT:     ImportAddressTableRVA: 0x4010
+IMPORTS-ORD-NEXT:     Symbol: (11)
+IMPORTS-ORD-NEXT:     Symbol: (12)
 IMPORTS-ORD-NEXT:   }
 IMPORTS-ORD-NEXT: }
 

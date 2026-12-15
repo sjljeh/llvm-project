@@ -814,6 +814,8 @@ Error writeImportLibrary(StringRef ImportName, StringRef Path,
       } else if (!E.ExportAs.empty()) {
         NameType = IMPORT_NAME_EXPORTAS;
         ExportName = E.ExportAs;
+      } else if (!MinGW && E.Ordinal > 0) {
+        NameType = IMPORT_ORDINAL;
       } else if (!E.ImportName.empty()) {
         // If we need to import from a specific ImportName, we may need to use
         // a weak alias (which needs another import to point at). But if we can
@@ -848,12 +850,12 @@ Error writeImportLibrary(StringRef ImportName, StringRef Path,
       if (ImportType == IMPORT_CODE && isArm64EC(M)) {
         if (std::optional<std::string> MangledName =
                 getArm64ECMangledFunctionName(Name)) {
-          if (!E.Noname && ExportName.empty()) {
+          if (NameType != IMPORT_ORDINAL && ExportName.empty()) {
             NameType = IMPORT_NAME_EXPORTAS;
             ExportName.swap(Name);
           }
           Name = std::move(*MangledName);
-        } else if (!E.Noname && ExportName.empty()) {
+        } else if (NameType != IMPORT_ORDINAL && ExportName.empty()) {
           std::optional<std::string> DemangledName =
               getArm64ECDemangledFunctionName(Name);
           if (!DemangledName)
@@ -866,8 +868,10 @@ Error writeImportLibrary(StringRef ImportName, StringRef Path,
         }
       }
 
-      uint16_t OrdinalHint = E.Ordinal;
-      if (OrdinalHint == 0 && !MinGW && NameType != IMPORT_ORDINAL) {
+      uint16_t OrdinalHint = 0;
+      if (NameType == IMPORT_ORDINAL) {
+        OrdinalHint = E.Ordinal;
+      } else if (!MinGW) {
         if (E.ImportName.empty())
           OrdinalHint = lookupHint(getExportedDllName(E, M, MinGW));
         else
