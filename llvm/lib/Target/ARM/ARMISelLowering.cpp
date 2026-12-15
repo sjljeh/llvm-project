@@ -3947,8 +3947,17 @@ ARMTargetLowering::LowerINTRINSIC_WO_CHAIN(SDValue Op, SelectionDAG &DAG,
     MachineBasicBlock &MBB = *MF.begin();
     if (!MBB.isLiveIn(BaseReg))
       MBB.addLiveIn(BaseReg);
+    ARMFunctionInfo *AFI = MF.getInfo<ARMFunctionInfo>();
+    int FI = AFI->getEHRecoverFPFrameIndex();
+    if (FI < 0) {
+      FI = MF.getFrameInfo().CreateStackObject(4, Align(4),
+                                               /*isSpillSlot=*/false);
+      AFI->setEHRecoverFPFrameIndex(FI);
+    }
     EVT PtrVT = getPointerTy(DAG.getDataLayout());
-    return DAG.getCopyFromReg(DAG.getEntryNode(), dl, BaseReg, PtrVT);
+    return DAG.getLoad(PtrVT, dl, DAG.getEntryNode(),
+                       DAG.getFrameIndex(FI, PtrVT),
+                       MachinePointerInfo::getFixedStack(MF, FI));
   }
   case Intrinsic::thread_pointer: {
     EVT PtrVT = getPointerTy(DAG.getDataLayout());
