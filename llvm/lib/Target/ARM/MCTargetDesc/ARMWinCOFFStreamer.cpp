@@ -119,6 +119,11 @@ void ARMTargetWinCOFFStreamer::emitARMWinUnwindCode(unsigned UnwindCode,
 
 void ARMTargetWinCOFFStreamer::emitARMWinCFIAllocStack(unsigned Size,
                                                        bool Wide) {
+  if (Size / 4 > 0xffffff) {
+    getStreamer().getContext().reportError(
+        SMLoc(), "stack allocation size exceeds ARMNT 24-bit unwind limit");
+    return;
+  }
   unsigned Op = Win64EH::UOP_AllocSmall;
   if (!Wide) {
     if (Size / 4 > 0xffff)
