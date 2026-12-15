@@ -139,6 +139,27 @@ enum class NullHandlingMethod {
   CutAtDoubleNull // Terminate string on '\0\0'; strip final '\0'.
 };
 
+static Error decodeCodePageToUTF16(StringRef Str, int CodePage,
+                                   SmallVectorImpl<UTF16> &Chars) {
+  if (CodePage == CpUtf8) {
+    convertUTF8ToUTF16String(Str, Chars);
+    return Error::success();
+  }
+  if (CodePage == CpWin1252) {
+    for (char C : Str)
+      Chars.push_back(cp1252ToUnicode(static_cast<unsigned char>(C)));
+    return Error::success();
+  }
+  // For other, unknown codepages, only allow plain ASCII input.
+  for (char C : Str) {
+    if (static_cast<unsigned char>(C) > 0x7F)
+      return createError("Non-ASCII 8-bit codepoint (" + Twine(C) +
+                         ") can't be interpreted in the current codepage");
+    Chars.push_back(static_cast<unsigned char>(C));
+  }
+  return Error::success();
+}
+
 // Parses an identifier or string and returns a processed version of it:
 //   * Strip the string boundary quotes.
 //   * Convert the input code page characters to UTF16.
@@ -152,20 +173,7 @@ static Error processString(StringRef Str, NullHandlingMethod NullHandler,
   SmallVector<UTF16, 128> Chars;
 
   // Convert the input bytes according to the chosen codepage.
-  if (CodePage == CpUtf8) {
-    convertUTF8ToUTF16String(Str, Chars);
-  } else if (CodePage == CpWin1252) {
-    for (char C : Str)
-      Chars.push_back(cp1252ToUnicode((unsigned char)C));
-  } else {
-    // For other, unknown codepages, only allow plain ASCII input.
-    for (char C : Str) {
-      if ((unsigned char)C > 0x7F)
-        return createError("Non-ASCII 8-bit codepoint (" + Twine(C) +
-                           ") can't be interpreted in the current codepage");
-      Chars.push_back((unsigned char)C);
-    }
-  }
+  RETURN_IF_ERROR(decodeCodePageToUTF16(Str, CodePage, Chars));
 
   if (!IsString) {
     // It's an identifier if it's not a string. Make all characters uppercase.
@@ -419,7 +427,21 @@ Error ResourceFileWriter::writeCString(StringRef Str, bool WriteTerminator) {
 }
 
 Error ResourceFileWriter::writeIdentifier(const IntOrString &Ident) {
-  return writeIntOrString(Ident);
+  if (Ident.isInt())
+    return writeIntOrString(Ident);
+  // Resource names and types are written as uppercased UTF-16 strings with
+  // any surrounding quotes preserved, matching rc.exe.
+  SmallVector<UTF16, 128> Chars;
+  RETURN_IF_ERROR(
+      decodeCodePageToUTF16(Ident.getString(), Params.CodePage, Chars));
+  for (UTF16 &Ch : Chars) {
+    if (Ch <= 0x7F)
+      Ch = toupper(Ch);
+  }
+  for (UTF16 Ch : Chars)
+    writeInt<uint16_t>(Ch);
+  writeInt<uint16_t>(0);
+  return Error::success();
 }
 
 Error ResourceFileWriter::writeIntOrString(const IntOrString &Value) {
