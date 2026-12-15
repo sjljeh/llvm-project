@@ -11,9 +11,10 @@
 # CHECK:   GuardCFCheckDispatch: 0x0
 # CHECK:   GuardCFFunctionTable: 0x14000{{.*}}
 # CHECK:   GuardCFFunctionCount: 1
-# CHECK:   GuardFlags [ (0x400500)
+# CHECK:   GuardFlags [ (0x410500)
 # CHECK:     CF_FUNCTION_TABLE_PRESENT (0x400)
 # CHECK:     CF_INSTRUMENTED (0x100)
+# CHECK:     CF_LONGJUMP_TABLE_PRESENT (0x10000)
 # CHECK:     EH_CONTINUATION_TABLE_PRESENT (0x400000)
 # CHECK:   ]
 # CHECK:   GuardAddressTakenIatEntryTable: 0x0

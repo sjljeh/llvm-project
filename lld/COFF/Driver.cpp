@@ -2199,7 +2199,7 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     parseNumbers(arg->getValue(), &config->stackReserve, &config->stackCommit);
 
   // Handle /guard:cf
-  if (auto *arg = args.getLastArg(OPT_guard))
+  for (auto *arg : args.filtered(OPT_guard))
     parseGuard(arg->getValue());
 
   // Handle /heap
