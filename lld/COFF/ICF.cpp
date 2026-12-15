@@ -149,6 +149,11 @@ bool ICF::assocEquals(const SectionChunk *a, const SectionChunk *b) {
   auto rb = make_filter_range(b->children(), considerForICF);
   return std::equal(ra.begin(), ra.end(), rb.begin(), rb.end(),
                     [&](const SectionChunk &ia, const SectionChunk &ib) {
+                      if (ia.getSectionName() == ".voltbl" ||
+                          ib.getSectionName() == ".voltbl")
+                        return ia.getSectionName() == ib.getSectionName() &&
+                               ia.getAlignment() == ib.getAlignment() &&
+                               ia.getContents() == ib.getContents();
                       return ia.eqClass[cnt % 2] == ib.eqClass[cnt % 2];
                     });
 }
@@ -184,7 +189,9 @@ bool ICF::sectionsEqual(const SectionChunk *a, const SectionChunk *b) {
            a->getSectionName() == b->getSectionName() &&
            a->header->SizeOfRawData == b->header->SizeOfRawData &&
            a->checksum == b->checksum && a->getContents() == b->getContents() &&
-           a->getMachine() == b->getMachine() && assocEquals(a, b);
+           a->getMachine() == b->getMachine() &&
+           a->file->hasVolatileMetadata() == b->file->hasVolatileMetadata() &&
+           assocEquals(a, b);
   } else {
     Symbol *e1 = a->getEntryThunk();
     Symbol *e2 = b->getEntryThunk();
@@ -206,6 +213,7 @@ void ICF::hashRelocs(const SectionChunk &sc, uint64_t &h,
   h = mix(h, sc.header->SizeOfRawData);
   h = mix(h, sc.checksum);
   h = mix(h, sc.getMachine());
+  h = mix(h, sc.file->hasVolatileMetadata());
   auto hashChunk = [&](const SectionChunk *target) {
     if (target->eqClass[0] & (1U << 31))
       edges.push_back(target->eqClass[0] & ~(1U << 31));
@@ -229,9 +237,16 @@ void ICF::hashRelocs(const SectionChunk &sc, uint64_t &h,
     else
       h = mix(h, xxh3_64bits(e->getName()));
   }
-  for (const SectionChunk &c : sc.children())
-    if (considerForICF(c))
+  for (const SectionChunk &c : sc.children()) {
+    if (!considerForICF(c))
+      continue;
+    if (c.getSectionName() == ".voltbl") {
+      h = mix(h, c.getAlignment());
+      h = mix(h, xxh3_64bits(c.getContents()));
+    } else {
       hashChunk(&c);
+    }
+  }
 }
 
 // Find the first Chunk after Begin that has a different class from Begin.

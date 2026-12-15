@@ -2161,6 +2161,14 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   if (config->appContainer && !config->dynamicBase)
     Err(ctx) << "'/DYNAMICBASE:NO' not compatible with '/APPCONTAINER'";
 
+  // Handle /emitvolatilemetadata (and /volatilemetadata alias)
+  if (auto *arg = args.getLastArg(OPT_emitvolatilemetadata,
+                                  OPT_emitvolatilemetadata_no)) {
+    config->volatileMetadata =
+        arg->getOption().getID() == OPT_emitvolatilemetadata;
+    config->volatileMetadataExplicit = config->volatileMetadata;
+  }
+
   // Handle /machine
   {
     llvm::TimeTraceScope timeScope2("Machine arg");
@@ -3186,6 +3194,13 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     // Needed for MSVC 2019 16.8 CRT.
     symtab.addAbsolute(symtab.mangle("__guard_eh_cont_count"), 0);
     symtab.addAbsolute(symtab.mangle("__guard_eh_cont_table"), 0);
+    // Volatile metadata directory pointer referenced by CRT load config.
+    bool voltmdReferenced =
+        symtab.findUnderscore("__volatile_metadata") != nullptr;
+    Symbol *voltmdSym =
+        symtab.addAbsolute(symtab.mangle("__volatile_metadata"), 0);
+    if (!voltmdReferenced)
+      voltmdSym->isUsedInRegularObj = false;
 
     if (symtab.isEC()) {
       symtab.addAbsolute("__arm64x_extra_rfe_table", 0);
