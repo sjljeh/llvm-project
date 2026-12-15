@@ -336,6 +336,11 @@ Error Tokenizer::consumeToken(const Kind TokenKind) {
     advance(2);
     return Error::success();
   }
+  case Kind::PragmaCodePage:
+    while (!streamEof() && Data[Pos] != '\r' && Data[Pos] != '\n')
+      advance();
+    return Error::success();
+
   case Kind::Identifier:
     while (!streamEof() && canContinueIdentifier())
       advance();
@@ -427,6 +432,8 @@ Kind Tokenizer::classifyCurrentToken() const {
     return Kind::StartComment;
   if (canStartLineComment())
     return Kind::LineComment;
+  if (Data[Pos] == '#')
+    return Kind::PragmaCodePage;
 
   if (canStartInt())
     return Kind::Int;

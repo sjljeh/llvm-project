@@ -35,6 +35,12 @@ raw_ostream &LanguageResource::log(raw_ostream &OS) const {
   return OS << "Language: " << Lang << ", Sublanguage: " << SubLang << "\n";
 }
 
+raw_ostream &CodePageResource::log(raw_ostream &OS) const {
+  if (CodePage)
+    return OS << "CodePage: " << *CodePage << "\n";
+  return OS << "CodePage: default\n";
+}
+
 StringRef AcceleratorsResource::Accelerator::OptionsStr
     [AcceleratorsResource::Accelerator::NumFlags] = {
         "ASCII", "VIRTKEY", "NOINVERT", "ALT", "SHIFT", "CONTROL"};

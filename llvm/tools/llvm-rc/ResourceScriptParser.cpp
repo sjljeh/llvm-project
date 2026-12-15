@@ -43,6 +43,9 @@ RCParser::RCParser(std::vector<RCToken> TokenList)
 bool RCParser::isEof() const { return CurLoc == End; }
 
 RCParser::ParseType RCParser::parseSingleResource() {
+  if (isNextTokenKind(Kind::PragmaCodePage))
+    return parseCodePageResource();
+
   // The first thing we read is usually a resource's name. However, in some
   // cases (LANGUAGE and STRINGTABLE) the resources don't have their names
   // and the first token to be read is the type.
@@ -462,6 +465,9 @@ RCParser::parseOptionalStatements(OptStmtType StmtsType) {
 
 Expected<std::unique_ptr<OptionalStmt>>
 RCParser::parseSingleOptionalStatement(OptStmtType StmtsType) {
+  if (isNextTokenKind(Kind::PragmaCodePage))
+    return parseCodePageStmt();
+
   ASSIGN_OR_RETURN(TypeToken, readIdentifier());
   if (TypeToken->equals_insensitive("CHARACTERISTICS"))
     return parseCharacteristicsStmt();
@@ -489,6 +495,28 @@ RCParser::parseSingleOptionalStatement(OptStmtType StmtsType) {
                           /* IsAlreadyRead = */ true);
 }
 
+RCParser::ParseType RCParser::parseCodePageResource() {
+  return parseCodePageStmt();
+}
+
+Expected<std::optional<unsigned>> RCParser::parseCodePageValue() {
+  const RCToken &Tok = read();
+  StringRef Val = Tok.value();
+  if (!Val.consume_front("#pragma code_page(") || !Val.consume_back(")"))
+    return getExpectedError("valid #pragma code_page directive", true);
+  if (Val == "default")
+    return std::optional<unsigned>(std::nullopt);
+  unsigned CodePage = 0;
+  if (Val.getAsInteger(10, CodePage) || CodePage > 0xffff)
+    return getExpectedError("valid code page", true);
+  return std::optional<unsigned>(CodePage);
+}
+
+RCParser::ParseOptionType RCParser::parseCodePageStmt() {
+  ASSIGN_OR_RETURN(CP, parseCodePageValue());
+  return std::make_unique<CodePageResource>(*CP);
+}
+
 RCParser::ParseType RCParser::parseLanguageResource() {
   // Read LANGUAGE as an optional statement. If it's read correctly, we can
   // upcast it to RCResource.
@@ -505,6 +533,11 @@ RCParser::ParseType RCParser::parseAcceleratorsResource() {
       std::move(*OptStatements), MemoryFlags);
 
   while (!consumeOptionalType(Kind::BlockEnd)) {
+    if (isNextTokenKind(Kind::PragmaCodePage)) {
+      ASSIGN_OR_RETURN(CP, parseCodePageValue());
+      Accels->CodePageChanges.emplace_back(Accels->Accelerators.size(), *CP);
+      continue;
+    }
     ASSIGN_OR_RETURN(EventResult, readIntOrString());
     RETURN_IF_ERROR(consumeType(Kind::Comma));
     ASSIGN_OR_RETURN(IDResult, readInt());
@@ -553,6 +586,11 @@ RCParser::ParseType RCParser::parseDialogResource(bool IsExtended) {
       HelpID, std::move(*OptStatements), IsExtended, MemoryFlags);
 
   while (!consumeOptionalType(Kind::BlockEnd)) {
+    if (isNextTokenKind(Kind::PragmaCodePage)) {
+      ASSIGN_OR_RETURN(CP, parseCodePageValue());
+      Dialog->CodePageChanges.emplace_back(Dialog->Controls.size(), *CP);
+      continue;
+    }
     ASSIGN_OR_RETURN(ControlDefResult, parseControl());
     Dialog->addControl(std::move(*ControlDefResult));
   }
@@ -579,8 +617,14 @@ RCParser::ParseType RCParser::parseUserDefinedResource(IntOrString Type) {
 
   RETURN_IF_ERROR(consumeType(Kind::BlockBegin));
   std::vector<IntOrString> Data;
+  CodePageChangeList CPChanges;
 
   while (!consumeOptionalType(Kind::BlockEnd)) {
+    if (isNextTokenKind(Kind::PragmaCodePage)) {
+      ASSIGN_OR_RETURN(CP, parseCodePageValue());
+      CPChanges.emplace_back(Data.size(), *CP);
+      continue;
+    }
     ASSIGN_OR_RETURN(Item, readIntOrString());
     Data.push_back(*Item);
 
@@ -590,17 +634,19 @@ RCParser::ParseType RCParser::parseUserDefinedResource(IntOrString Type) {
     }
   }
 
-  return std::make_unique<UserDefinedResource>(Type, std::move(Data),
-                                               MemoryFlags);
+  return std::make_unique<UserDefinedResource>(
+      Type, std::move(Data), MemoryFlags, std::move(CPChanges));
 }
 
 RCParser::ParseType RCParser::parseVersionInfoResource() {
   uint16_t MemoryFlags =
       parseMemoryFlags(VersionInfoResource::getDefaultMemoryFlags());
-  ASSIGN_OR_RETURN(FixedResult, parseVersionInfoFixed());
+  CodePageChangeList HeaderCPChanges;
+  ASSIGN_OR_RETURN(FixedResult, parseVersionInfoFixed(HeaderCPChanges));
   ASSIGN_OR_RETURN(BlockResult, parseVersionInfoBlockContents(StringRef()));
   return std::make_unique<VersionInfoResource>(
-      std::move(**BlockResult), std::move(*FixedResult), MemoryFlags);
+      std::move(**BlockResult), std::move(*FixedResult), MemoryFlags,
+      std::move(HeaderCPChanges));
 }
 
 Expected<Control> RCParser::parseControl() {
@@ -716,6 +762,11 @@ Expected<MenuDefinitionList> RCParser::parseMenuItemsList() {
   //   MENUITEM caption:String, result:Int [, menu flags]...
   //   POPUP caption:String [, menu flags]... { items... }
   while (!consumeOptionalType(Kind::BlockEnd)) {
+    if (isNextTokenKind(Kind::PragmaCodePage)) {
+      ASSIGN_OR_RETURN(CP, parseCodePageValue());
+      List.CodePageChanges.emplace_back(List.Definitions.size(), *CP);
+      continue;
+    }
     ASSIGN_OR_RETURN(ItemTypeResult, readIdentifier());
 
     bool IsMenuItem = ItemTypeResult->equals_insensitive("MENUITEM");
@@ -774,6 +825,11 @@ Expected<MenuDefinitionList> RCParser::parseMenuExItemsList() {
   //   MENUITEM caption:String [,[id][, [type][, state]]]]
   //   POPUP caption:String [,[id][, [type][, [state][, helpID]]]] { popupBody }
   while (!consumeOptionalType(Kind::BlockEnd)) {
+    if (isNextTokenKind(Kind::PragmaCodePage)) {
+      ASSIGN_OR_RETURN(CP, parseCodePageValue());
+      List.CodePageChanges.emplace_back(List.Definitions.size(), *CP);
+      continue;
+    }
     ASSIGN_OR_RETURN(ItemTypeResult, readIdentifier());
 
     bool IsMenuItem = ItemTypeResult->equals_insensitive("MENUITEM");
@@ -865,6 +921,11 @@ RCParser::ParseType RCParser::parseStringTableResource() {
 
   // Read strings until we reach the end of the block.
   while (!consumeOptionalType(Kind::BlockEnd)) {
+    if (isNextTokenKind(Kind::PragmaCodePage)) {
+      ASSIGN_OR_RETURN(CP, parseCodePageValue());
+      Table->CodePageChanges.emplace_back(Table->Table.size(), *CP);
+      continue;
+    }
     // Each definition consists of string's ID (an integer) and a string.
     // Some examples in documentation suggest that there might be a comma in
     // between, however we strictly adhere to the single statement definition.
@@ -890,6 +951,11 @@ RCParser::parseVersionInfoBlockContents(StringRef BlockName) {
   auto Contents = std::make_unique<VersionInfoBlock>(BlockName);
 
   while (!isNextTokenKind(Kind::BlockEnd)) {
+    if (isNextTokenKind(Kind::PragmaCodePage)) {
+      ASSIGN_OR_RETURN(CP, parseCodePageValue());
+      Contents->CodePageChanges.emplace_back(Contents->Stmts.size(), *CP);
+      continue;
+    }
     ASSIGN_OR_RETURN(Stmt, parseVersionInfoStmt());
     Contents->addStmt(std::move(*Stmt));
   }
@@ -917,7 +983,8 @@ Expected<std::unique_ptr<VersionInfoStmt>> RCParser::parseVersionInfoStmt() {
     BitVector PrecedingCommas;
     RETURN_IF_ERROR(consumeType(Kind::Comma));
     while (!isNextTokenKind(Kind::Identifier) &&
-           !isNextTokenKind(Kind::BlockEnd)) {
+           !isNextTokenKind(Kind::BlockEnd) &&
+           !isNextTokenKind(Kind::PragmaCodePage)) {
       // Try to eat a comma if it's not the first statement.
       bool HadComma = Values.size() > 0 && consumeOptionalType(Kind::Comma);
       ASSIGN_OR_RETURN(ValueResult, readIntOrString());
@@ -932,12 +999,17 @@ Expected<std::unique_ptr<VersionInfoStmt>> RCParser::parseVersionInfoStmt() {
 }
 
 Expected<VersionInfoResource::VersionInfoFixed>
-RCParser::parseVersionInfoFixed() {
+RCParser::parseVersionInfoFixed(CodePageChangeList &CodePageChanges) {
   using RetType = VersionInfoResource::VersionInfoFixed;
   RetType Result;
 
   // Read until the beginning of the block.
   while (!isNextTokenKind(Kind::BlockBegin)) {
+    if (isNextTokenKind(Kind::PragmaCodePage)) {
+      ASSIGN_OR_RETURN(CP, parseCodePageValue());
+      CodePageChanges.emplace_back(0, *CP);
+      continue;
+    }
     ASSIGN_OR_RETURN(TypeResult, readIdentifier());
     auto FixedType = RetType::getFixedType(*TypeResult);
 

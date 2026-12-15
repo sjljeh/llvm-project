@@ -139,10 +139,120 @@ enum class NullHandlingMethod {
   CutAtDoubleNull // Terminate string on '\0\0'; strip final '\0'.
 };
 
+static bool isValidCodePage(unsigned CP) {
+  if (CP == 0 || CP > 0xffff)
+    return false;
+  if (CP == CpUtf8 || CP == CpWin1252)
+    return true;
+#ifdef _WIN32
+  return ::IsValidCodePage(static_cast<UINT>(CP)) != 0;
+#else
+  switch (CP) {
+  case 37:
+  case 437:
+  case 500:
+  case 708:
+  case 720:
+  case 737:
+  case 775:
+  case 850:
+  case 852:
+  case 855:
+  case 857:
+  case 858:
+  case 860:
+  case 861:
+  case 862:
+  case 863:
+  case 864:
+  case 865:
+  case 866:
+  case 869:
+  case 870:
+  case 874:
+  case 875:
+  case 932:
+  case 936:
+  case 949:
+  case 950:
+  case 1026:
+  case 1047:
+  case 1140:
+  case 1141:
+  case 1142:
+  case 1143:
+  case 1144:
+  case 1145:
+  case 1146:
+  case 1147:
+  case 1148:
+  case 1149:
+  case 1200:
+  case 1201:
+  case 1250:
+  case 1251:
+  case 1253:
+  case 1254:
+  case 1255:
+  case 1256:
+  case 1257:
+  case 1258:
+  case 1361:
+  case 10000:
+  case 20127:
+  case 20866:
+  case 21866:
+  case 28591:
+  case 28592:
+  case 28593:
+  case 28594:
+  case 28595:
+  case 28596:
+  case 28597:
+  case 28598:
+  case 28599:
+  case 28603:
+  case 28605:
+  case 50220:
+  case 50221:
+  case 50222:
+  case 50225:
+  case 51932:
+  case 51936:
+  case 51949:
+  case 52936:
+  case 54936:
+  case 65000:
+    return true;
+  default:
+    return false;
+  }
+#endif
+}
+
 static Error decodeCodePageToUTF16(StringRef Str, int CodePage,
                                    SmallVectorImpl<UTF16> &Chars) {
   if (CodePage == CpUtf8) {
-    convertUTF8ToUTF16String(Str, Chars);
+    // Decode UTF-8 substituting U+FFFD for ill-formed byte sequences (matching
+    // rc.exe / MultiByteToWideChar(CP_UTF8, 0, ...)) instead of dropping text.
+    const UTF8 *Src = reinterpret_cast<const UTF8 *>(Str.data());
+    const UTF8 *SrcEnd = Src + Str.size();
+    while (Src < SrcEnd) {
+      size_t OldSize = Chars.size();
+      Chars.resize(OldSize + static_cast<size_t>(SrcEnd - Src));
+      UTF16 *Dst = Chars.data() + OldSize;
+      UTF16 *DstEnd = Chars.data() + Chars.size();
+      ConversionResult CR =
+          ConvertUTF8toUTF16(&Src, SrcEnd, &Dst, DstEnd, lenientConversion);
+      Chars.resize(static_cast<size_t>(Dst - Chars.data()));
+      if (CR == conversionOK)
+        break;
+      if (CR == sourceIllegal || CR == sourceExhausted) {
+        unsigned Skip = findMaximalSubpartOfIllFormedUTF8Sequence(Src, SrcEnd);
+        Src += std::max(1u, Skip);
+        Chars.push_back(UNI_REPLACEMENT_CHAR);
+      }
+    }
     return Error::success();
   }
   if (CodePage == CpWin1252) {
@@ -168,7 +278,7 @@ static Error decodeCodePageToUTF16(StringRef Str, int CodePage,
 // For identifiers, this is no-op.
 static Error processString(StringRef Str, NullHandlingMethod NullHandler,
                            bool &IsLongString, SmallVectorImpl<UTF16> &Result,
-                           int CodePage) {
+                           int CodePage, int EscapeCodePage) {
   bool IsString = stripQuotes(Str, IsLongString);
   SmallVector<UTF16, 128> Chars;
 
@@ -201,25 +311,24 @@ static Error processString(StringRef Str, NullHandlingMethod NullHandler,
     Result.push_back(Char);
     return Error::success();
   };
-  auto AddEscapedChar = [AddRes, IsLongString, CodePage](UTF16 Char) -> Error {
+  auto AddEscapedChar = [AddRes, IsLongString,
+                         EscapeCodePage](UTF16 Char) -> Error {
     if (!IsLongString) {
-      // Escaped chars in narrow strings have to be interpreted according to
-      // the chosen code page.
       if (Char > 0xFF)
         return createError("Non-8-bit escaped char (" + Twine(Char) +
                            ") can't occur in narrow string");
-      if (CodePage == CpUtf8) {
-        if (Char >= 0x80)
-          return createError("Unable to interpret single byte (" + Twine(Char) +
-                             ") as UTF-8");
-      } else if (CodePage == CpWin1252) {
-        Char = cp1252ToUnicode(Char);
-      } else {
+
+      // Narrow escape sequences are interpreted using the CLI/default escape
+      // code page (CP1252 by default, matching rc.exe).
+      if (EscapeCodePage == CpUtf8 && Char > 0x7F) {
+        Char = UNI_REPLACEMENT_CHAR;
+      } else if (EscapeCodePage == CpWin1252) {
+        Char = cp1252ToUnicode(static_cast<unsigned char>(Char));
+      } else if (EscapeCodePage != CpUtf8 && Char > 0x7F) {
         // Unknown/unsupported codepage, only allow ASCII input.
-        if (Char > 0x7F)
-          return createError("Non-ASCII 8-bit codepoint (" + Twine(Char) +
-                             ") can't "
-                             "occur in a non-Unicode string");
+        return createError("Non-ASCII 8-bit codepoint (" + Twine(Char) +
+                           ") can't "
+                           "occur in a non-Unicode string");
       }
     }
 
@@ -398,7 +507,7 @@ static Expected<std::string> processFilename(StringRef Token, int CodePage) {
 
   SmallVector<UTF16, 128> Chars;
   if (Error E = processString(Token, NullHandlingMethod::CutAtNull,
-                              IsLongString, Chars, CodePage))
+                              IsLongString, Chars, CodePage, CodePage))
     return std::move(E);
 
   std::string Path;
@@ -417,8 +526,8 @@ Error ResourceFileWriter::writeCString(StringRef Str, bool WriteTerminator) {
   SmallVector<UTF16, 128> ProcessedString;
   bool IsLongString;
   RETURN_IF_ERROR(processString(Str, NullHandlingMethod::CutAtNull,
-                                IsLongString, ProcessedString,
-                                Params.CodePage));
+                                IsLongString, ProcessedString, ActiveCodePage,
+                                Params.EscapeCodePage));
   for (auto Ch : ProcessedString)
     writeInt<uint16_t>(Ch);
   if (WriteTerminator)
@@ -433,7 +542,7 @@ Error ResourceFileWriter::writeIdentifier(const IntOrString &Ident) {
   // any surrounding quotes preserved, matching rc.exe.
   SmallVector<UTF16, 128> Chars;
   RETURN_IF_ERROR(
-      decodeCodePageToUTF16(Ident.getString(), Params.CodePage, Chars));
+      decodeCodePageToUTF16(Ident.getString(), ActiveCodePage, Chars));
   for (UTF16 &Ch : Chars) {
     if (Ch <= 0x7F)
       Ch = toupper(Ch);
@@ -458,6 +567,53 @@ void ResourceFileWriter::writeRCInt(RCInt Value) {
     writeInt<uint32_t>(Value);
   else
     writeInt<uint16_t>(Value);
+}
+
+Error ResourceFileWriter::applyCodePageChanges(
+    const CodePageChangeList &Changes, size_t &NextIdx, size_t TargetItem) {
+  while (NextIdx < Changes.size() && Changes[NextIdx].first <= TargetItem) {
+    CodePageResource CP(Changes[NextIdx++].second);
+    RETURN_IF_ERROR(visitCodePageStmt(&CP));
+  }
+  return Error::success();
+}
+
+Error ResourceFileWriter::writeDataElements(
+    ArrayRef<IntOrString> Data, StringRef Context,
+    const CodePageChangeList *CodePageChanges) {
+  size_t CpIdx = 0;
+  for (size_t I = 0; I < Data.size(); ++I) {
+    if (CodePageChanges)
+      RETURN_IF_ERROR(applyCodePageChanges(*CodePageChanges, CpIdx, I));
+
+    const auto &Elem = Data[I];
+    if (Elem.isInt()) {
+      RETURN_IF_ERROR(checkRCInt(Elem.getInt(), Twine("Number in ") + Context));
+      writeRCInt(Elem.getInt());
+      continue;
+    }
+
+    SmallVector<UTF16, 128> ProcessedString;
+    bool IsLongString;
+    RETURN_IF_ERROR(processString(
+        Elem.getString(), NullHandlingMethod::UserResource, IsLongString,
+        ProcessedString, ActiveCodePage, Params.EscapeCodePage));
+
+    for (auto Ch : ProcessedString) {
+      if (IsLongString) {
+        writeInt(Ch);
+        continue;
+      }
+
+      RETURN_IF_ERROR(checkNumberFits<uint8_t>(
+          Ch, Twine("Character in narrow string in ") + Context));
+      writeInt<uint8_t>(Ch);
+    }
+  }
+  if (CodePageChanges)
+    RETURN_IF_ERROR(applyCodePageChanges(*CodePageChanges, CpIdx, Data.size()));
+
+  return Error::success();
 }
 
 Error ResourceFileWriter::appendFile(StringRef Filename) {
@@ -539,7 +695,10 @@ Error ResourceFileWriter::visitStringTableResource(const RCResource *Base) {
   ContextKeeper RAII(this);
   RETURN_IF_ERROR(Res->applyStmts(this));
 
-  for (auto &String : Res->Table) {
+  size_t CpIdx = 0;
+  for (size_t I = 0; I < Res->Table.size(); ++I) {
+    RETURN_IF_ERROR(applyCodePageChanges(Res->CodePageChanges, CpIdx, I));
+    const auto &String = Res->Table[I];
     RETURN_IF_ERROR(checkNumberFits<uint16_t>(String.first, "String ID"));
     uint16_t BundleID = String.first >> 4;
     StringTableInfo::BundleKey Key(BundleID, ObjectData.LanguageInfo);
@@ -558,6 +717,8 @@ Error ResourceFileWriter::visitStringTableResource(const RCResource *Base) {
     RETURN_IF_ERROR(
         insertStringIntoBundle(Iter->second, String.first, String.second));
   }
+  RETURN_IF_ERROR(
+      applyCodePageChanges(Res->CodePageChanges, CpIdx, Res->Table.size()));
 
   return Error::success();
 }
@@ -573,6 +734,17 @@ Error ResourceFileWriter::visitVersionInfoResource(const RCResource *Res) {
 Error ResourceFileWriter::visitCharacteristicsStmt(
     const CharacteristicsStmt *Stmt) {
   ObjectData.Characteristics = Stmt->Value;
+  return Error::success();
+}
+
+Error ResourceFileWriter::visitCodePageStmt(const CodePageResource *Stmt) {
+  if (!Stmt->CodePage) {
+    ActiveCodePage = Params.CodePage;
+    return Error::success();
+  }
+  if (!isValidCodePage(*Stmt->CodePage))
+    return createError("Invalid code page: " + Twine(*Stmt->CodePage));
+  ActiveCodePage = static_cast<int>(*Stmt->CodePage);
   return Error::success();
 }
 
@@ -756,12 +928,14 @@ Error ResourceFileWriter::writeSingleAccelerator(
 
 Error ResourceFileWriter::writeAcceleratorsBody(const RCResource *Base) {
   auto *Res = cast<AcceleratorsResource>(Base);
-  size_t AcceleratorId = 0;
-  for (auto &Acc : Res->Accelerators) {
-    ++AcceleratorId;
-    RETURN_IF_ERROR(
-        writeSingleAccelerator(Acc, AcceleratorId == Res->Accelerators.size()));
+  size_t CpIdx = 0;
+  for (size_t I = 0; I < Res->Accelerators.size(); ++I) {
+    RETURN_IF_ERROR(applyCodePageChanges(Res->CodePageChanges, CpIdx, I));
+    RETURN_IF_ERROR(writeSingleAccelerator(
+        Res->Accelerators[I], I + 1 == Res->Accelerators.size()));
   }
+  RETURN_IF_ERROR(applyCodePageChanges(Res->CodePageChanges, CpIdx,
+                                       Res->Accelerators.size()));
   return Error::success();
 }
 
@@ -1243,9 +1417,15 @@ Error ResourceFileWriter::writeDialogBody(const RCResource *Base) {
                       std::move(Err));
   };
 
-  for (auto &Ctl : Res->Controls)
+  size_t CpIdx = 0;
+  for (size_t I = 0; I < Res->Controls.size(); ++I) {
+    RETURN_IF_ERROR(applyCodePageChanges(Res->CodePageChanges, CpIdx, I));
+    const auto &Ctl = Res->Controls[I];
     RETURN_IF_ERROR(
         handleCtlError(writeSingleDialogControl(Ctl, Res->IsExtended), Ctl));
+  }
+  RETURN_IF_ERROR(
+      applyCodePageChanges(Res->CodePageChanges, CpIdx, Res->Controls.size()));
 
   return Error::success();
 }
@@ -1319,29 +1499,39 @@ Error ResourceFileWriter::writeMenuExDefinition(
 
 Error ResourceFileWriter::writeMenuDefinitionList(
     const MenuDefinitionList &List) {
-  for (auto &Def : List.Definitions) {
+  size_t CpIdx = 0;
+  for (size_t I = 0; I < List.Definitions.size(); ++I) {
+    RETURN_IF_ERROR(applyCodePageChanges(List.CodePageChanges, CpIdx, I));
+    const auto &Def = List.Definitions[I];
     uint16_t Flags = Def->getResFlags();
     // Last element receives an additional 0x80 flag.
     const uint16_t LastElementFlag = 0x0080;
-    if (&Def == &List.Definitions.back())
+    if (I + 1 == List.Definitions.size())
       Flags |= LastElementFlag;
 
     RETURN_IF_ERROR(writeMenuDefinition(Def, Flags));
   }
+  RETURN_IF_ERROR(applyCodePageChanges(List.CodePageChanges, CpIdx,
+                                       List.Definitions.size()));
   return Error::success();
 }
 
 Error ResourceFileWriter::writeMenuExDefinitionList(
     const MenuDefinitionList &List) {
-  for (auto &Def : List.Definitions) {
+  size_t CpIdx = 0;
+  for (size_t I = 0; I < List.Definitions.size(); ++I) {
+    RETURN_IF_ERROR(applyCodePageChanges(List.CodePageChanges, CpIdx, I));
+    const auto &Def = List.Definitions[I];
     uint16_t Flags = Def->getResFlags();
     // Last element receives an additional 0x80 flag.
     const uint16_t LastElementFlag = 0x0080;
-    if (&Def == &List.Definitions.back())
+    if (I + 1 == List.Definitions.size())
       Flags |= LastElementFlag;
 
     RETURN_IF_ERROR(writeMenuExDefinition(Def, Flags));
   }
+  RETURN_IF_ERROR(applyCodePageChanges(List.CodePageChanges, CpIdx,
+                                       List.Definitions.size()));
   return Error::success();
 }
 
@@ -1393,7 +1583,8 @@ Error ResourceFileWriter::insertStringIntoBundle(
   if (Bundle.Data[StringLoc])
     return createError("Multiple STRINGTABLE strings located under ID " +
                        Twine(StringID));
-  Bundle.Data[StringLoc] = String;
+  Bundle.Data[StringLoc] =
+      StringTableInfo::Bundle::StringEntry{String, ActiveCodePage};
   return Error::success();
 }
 
@@ -1406,9 +1597,11 @@ Error ResourceFileWriter::writeStringTableBundleBody(const RCResource *Base) {
     SmallVector<UTF16, 128> Data;
     if (Res->Bundle.Data[ID]) {
       bool IsLongString;
-      for (StringRef S : *Res->Bundle.Data[ID])
+      for (StringRef S : Res->Bundle.Data[ID]->Strings)
         RETURN_IF_ERROR(processString(S, NullHandlingMethod::CutAtDoubleNull,
-                                      IsLongString, Data, Params.CodePage));
+                                      IsLongString, Data,
+                                      Res->Bundle.Data[ID]->CodePage,
+                                      Params.EscapeCodePage));
       if (AppendNull)
         Data.push_back('\0');
     }
@@ -1446,33 +1639,8 @@ Error ResourceFileWriter::writeUserDefinedBody(const RCResource *Base) {
   if (Res->IsFileResource)
     return appendFile(Res->FileLoc);
 
-  for (auto &Elem : Res->Contents) {
-    if (Elem.isInt()) {
-      RETURN_IF_ERROR(
-          checkRCInt(Elem.getInt(), "Number in user-defined resource"));
-      writeRCInt(Elem.getInt());
-      continue;
-    }
-
-    SmallVector<UTF16, 128> ProcessedString;
-    bool IsLongString;
-    RETURN_IF_ERROR(
-        processString(Elem.getString(), NullHandlingMethod::UserResource,
-                      IsLongString, ProcessedString, Params.CodePage));
-
-    for (auto Ch : ProcessedString) {
-      if (IsLongString) {
-        writeInt(Ch);
-        continue;
-      }
-
-      RETURN_IF_ERROR(checkNumberFits<uint8_t>(
-          Ch, "Character in narrow string in user-defined resource"));
-      writeInt<uint8_t>(Ch);
-    }
-  }
-
-  return Error::success();
+  return writeDataElements(Res->Contents, "user-defined resource",
+                           &Res->CodePageChanges);
 }
 
 // --- VersionInfoResourceResource helpers. --- //
@@ -1491,8 +1659,10 @@ Error ResourceFileWriter::writeVersionInfoBlock(const VersionInfoBlock &Blk) {
     padStream(sizeof(uint32_t));
   }
 
-  for (const std::unique_ptr<VersionInfoStmt> &Item : Blk.Stmts) {
-    VersionInfoStmt *ItemPtr = Item.get();
+  size_t CpIdx = 0;
+  for (size_t I = 0; I < Blk.Stmts.size(); ++I) {
+    RETURN_IF_ERROR(applyCodePageChanges(Blk.CodePageChanges, CpIdx, I));
+    VersionInfoStmt *ItemPtr = Blk.Stmts[I].get();
 
     if (auto *BlockPtr = dyn_cast<VersionInfoBlock>(ItemPtr)) {
       RETURN_IF_ERROR(writeVersionInfoBlock(*BlockPtr));
@@ -1502,6 +1672,8 @@ Error ResourceFileWriter::writeVersionInfoBlock(const VersionInfoBlock &Blk) {
     auto *ValuePtr = cast<VersionInfoValue>(ItemPtr);
     RETURN_IF_ERROR(writeVersionInfoValue(*ValuePtr));
   }
+  RETURN_IF_ERROR(
+      applyCodePageChanges(Blk.CodePageChanges, CpIdx, Blk.Stmts.size()));
 
   if (OutputHeader) {
     uint64_t CurLoc = tell();
@@ -1582,6 +1754,10 @@ Error ResourceFileWriter::writeVersionInfoValue(const VersionInfoValue &Val) {
 
 Error ResourceFileWriter::writeVersionInfoBody(const RCResource *Base) {
   auto *Res = cast<VersionInfoResource>(Base);
+
+  size_t HeaderCpIdx = 0;
+  RETURN_IF_ERROR(
+      applyCodePageChanges(Res->HeaderCodePageChanges, HeaderCpIdx, 0));
 
   const auto &FixedData = Res->FixedData;
 
