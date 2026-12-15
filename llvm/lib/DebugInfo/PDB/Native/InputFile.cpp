@@ -142,6 +142,8 @@ static std::string formatChecksumKind(FileChecksumKind Kind) {
     RETURN_CASE(FileChecksumKind, MD5, "MD5");
     RETURN_CASE(FileChecksumKind, SHA1, "SHA-1");
     RETURN_CASE(FileChecksumKind, SHA256, "SHA-256");
+    RETURN_CASE(FileChecksumKind, SHA384, "SHA-384");
+    RETURN_CASE(FileChecksumKind, SHA512, "SHA-512");
   }
   return formatUnknownEnum(Kind);
 }

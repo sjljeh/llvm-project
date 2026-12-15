@@ -616,6 +616,9 @@ Makes programs 10x faster by doing Special New Thing.
 
 ### Changes to the Debug Info
 
+* Added `CSK_SHA384` and `CSK_SHA512` `DIFile` checksum kinds (with C API
+  `LLVMChecksumKind` and CodeView/PDB support).
+
 ### Changes to the LLVM tools
 
 * `llvm-mc` now supports `--verify[=<prefixes>]` to check diagnostics against `<prefix>-<kind> {{...}}` comments in the input instead of printing them.

@@ -6855,7 +6855,8 @@ for `file:` fields.
 
 The `checksum:` and `checksumkind:` fields are optional. If one of these
 fields is present, then the other is required to be present as well. Valid
-values for `checksumkind:` field are: {CSK_MD5, CSK_SHA1, CSK_SHA256}
+values for `checksumkind:` field are: {CSK_MD5, CSK_SHA1, CSK_SHA256,
+CSK_SHA384, CSK_SHA512}
 
 (DIBasicType)=
 

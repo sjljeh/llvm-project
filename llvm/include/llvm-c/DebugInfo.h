@@ -222,7 +222,13 @@ typedef unsigned LLVMMetadataKind;
 /**
  * The kind of checksum to emit.
  */
-typedef enum { CSK_MD5, CSK_SHA1, CSK_SHA256 } LLVMChecksumKind;
+typedef enum {
+  CSK_MD5,
+  CSK_SHA1,
+  CSK_SHA256,
+  CSK_SHA384,
+  CSK_SHA512
+} LLVMChecksumKind;
 
 /**
  * An LLVM DWARF type encoding.
