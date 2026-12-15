@@ -888,6 +888,7 @@ bool AArch64FrameLowering::windowsRequiresStackProbe(
   // TODO: When implementing stack protectors, take that into account
   // for the probe threshold.
   return Subtarget.isTargetWindowsOrUEFI() && MFI.hasStackProbing() &&
+         StackSizeInBytes > 0 &&
          StackSizeInBytes >= uint64_t(MFI.getStackProbeSize());
 }
 
