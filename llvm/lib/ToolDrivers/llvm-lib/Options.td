@@ -39,8 +39,8 @@ def llvmlibempty : F<"llvmlibempty">,
 
 def machine: P<"machine", "Specify target platform">;
 
-defm WX : B<"WX", "Treat warnings as errors",
-            "Don't treat warnings as errors (default)">;
+def WX : F<"WX">, HelpText<"Treat warnings as errors">;
+def WX_arg : P<"WX", "Control treating warnings as errors (/WX:NO or /WX:nnnn[,nnnn...])">;
 
 def help : F<"help">;
 

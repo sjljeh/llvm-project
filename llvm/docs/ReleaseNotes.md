@@ -692,6 +692,9 @@ Makes programs 10x faster by doing Special New Thing.
   from input objects/bitcode when `/MACHINE:` is omitted, and `.def`
   `LIBRARY`/output path inference matching Microsoft `lib.exe`.
 
+* `llvm-lib` now supports `/WX:NO`, `/WX:nnnn[,...]` warning-as-error
+  filtering, and comma-separated warning lists in `/IGNORE:`.
+
 ### Changes to LLDB
 
 * `platform.plugin.wasm.runtime-args` now precede the port argument on the Wasm
