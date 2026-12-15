@@ -662,6 +662,10 @@ void LinkerDriver::parseDirectives(InputFile *file) {
     case OPT_alternatename:
       file->symtab.parseAlternateName(arg->getValue());
       break;
+    case OPT_comment:
+      // Legacy MSVC CRT objects use /comment metadata in .drectve. It does not
+      // affect the link.
+      break;
     case OPT_arm64xsameaddress:
       if (file->symtab.isEC())
         parseSameAddress(arg->getValue());
