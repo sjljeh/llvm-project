@@ -25,6 +25,7 @@ class FixedVectorType;
 
 namespace clang {
 class ASTContext;
+class CXXRecordDecl;
 class CodeGenOptions;
 class FunctionDecl;
 class TargetInfo;
@@ -159,6 +160,10 @@ public:
   virtual ABIArgInfo classifyArgForArm64ECVarArg(QualType Ty,
                                                  bool IsNamedArg) const;
 };
+
+/// Return true if \p RD has a usable trivial copy constructor under MSVC's
+/// __vectorcall HVA classification rules (ignoring move constructors).
+bool hasMSVCVectorCallTrivialCopy(const CXXRecordDecl *RD);
 
 /// Target specific hooks for defining how a type should be passed or returned
 /// from functions with one of the Swift calling conventions.
