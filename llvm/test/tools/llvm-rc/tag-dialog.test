@@ -162,6 +162,26 @@
 ; DIALOG-NEXT:   00C0: 81000000 0000                        |......|
 ; DIALOG-NEXT: )
 
+; DIALOG-DAG: Resource type (int): DIALOG (ID 5)
+; DIALOG-NEXT: Resource name (string): CREATIONDATA
+; DIALOG-NEXT: Data version: 0
+; DIALOG-NEXT: Memory flags: 0x1030
+; DIALOG-NEXT: Language ID: 1033
+; DIALOG-NEXT: Version (major): 0
+; DIALOG-NEXT: Version (minor): 0
+; DIALOG-NEXT: Characteristics: 0
+; DIALOG-NEXT: Data size: 126
+; DIALOG-NEXT: Data: (
+; DIALOG-NEXT:   0000: 0100FFFF 00000000 00000000 00008880  |................|
+; DIALOG-NEXT:   0010: 02000100 02000300 04000000 00000000  |................|
+; DIALOG-NEXT:   0020: 00000000 00000000 00000050 01000200  |...........P....|
+; DIALOG-NEXT:   0030: 03000400 01000000 43006C00 61007300  |........C.l.a.s.|
+; DIALOG-NEXT:   0040: 73000000 41000000 06000100 78563412  |s...A.......xV4.|
+; DIALOG-NEXT:   0050: 00000000 00000000 00000050 05000600  |...........P....|
+; DIALOG-NEXT:   0060: 07000800 02000000 43006C00 61007300  |........C.l.a.s.|
+; DIALOG-NEXT:   0070: 73000000 42000000 04000200 0300      |s...B.........|
+; DIALOG-NEXT: )
+
 
 ; RUN: llvm-rc -no-preprocess /FO %t -- %p/Inputs/tag-dialog-headers.rc
 ; RUN: llvm-readobj %t | FileCheck %s --check-prefix=HEADERS
@@ -636,56 +656,102 @@
 ; HEADERS-NEXT: )
 
 
-; RUN: not llvm-rc -no-preprocess /FO %t -- %p/Inputs/tag-dialog-large-coord.rc 2>&1 | FileCheck %s --check-prefix COORD1
+; RUN: llvm-rc -no-preprocess /FO %t.coord -- %p/Inputs/tag-dialog-large-coord.rc
+; RUN: llvm-readobj %t.coord | FileCheck %s --check-prefix COORD1
 
-; COORD1: llvm-rc: Error in DIALOGEX statement (ID 1):
-; COORD1-NEXT: Dialog x-coordinate (50000) does not fit in 16-bit signed integer type.
-
-
-; RUN: not llvm-rc -no-preprocess /FO %t -- %p/Inputs/tag-dialog-large-coord-neg.rc 2>&1 | FileCheck %s --check-prefix COORD2
-
-; COORD2: llvm-rc: Error in DIALOG statement (ID 1):
-; COORD2-NEXT: Dialog y-coordinate (-40000) does not fit in 16-bit signed integer type.
-
-
-; RUN: not llvm-rc -no-preprocess /FO %t -- %p/Inputs/tag-dialog-large-size.rc 2>&1 | FileCheck %s --check-prefix COORD3
-
-; COORD3: llvm-rc: Error in DIALOGEX statement (ID 1):
-; COORD3-NEXT: Dialog height (32768) does not fit in 16-bit signed integer type.
+; COORD1:      Resource type (int): DIALOG (ID 5)
+; COORD1:      Data size: 32
+; COORD1-NEXT: Data: (
+; COORD1-NEXT:   0000: 0100FFFF 00000000 00000000 00008880  |................|
+; COORD1-NEXT:   0010: 000050C3 F1FB6400 64000000 00000000  |..P...d.d.......|
+; COORD1-NEXT: )
 
 
-; RUN: not llvm-rc -no-preprocess /FO %t -- %p/Inputs/tag-dialog-negative-size.rc 2>&1 | FileCheck %s --check-prefix COORD4
+; RUN: llvm-rc -no-preprocess /FO %t.coord-neg -- %p/Inputs/tag-dialog-large-coord-neg.rc
+; RUN: llvm-readobj %t.coord-neg | FileCheck %s --check-prefix COORD2
 
-; COORD4: llvm-rc: Error in DIALOGEX statement (ID 1):
-; COORD4-NEXT: Dialog width (-50) cannot be negative.
-
-
-; RUN: not llvm-rc -no-preprocess /FO %t -- %p/Inputs/tag-dialog-ctl-large-coord.rc 2>&1 | FileCheck %s --check-prefix CTL-COORD1
-
-; CTL-COORD1: llvm-rc: Error in DIALOGEX statement (ID 1):
-; CTL-COORD1-NEXT: Error in LTEXT control (ID 1):
-; CTL-COORD1-NEXT: Dialog control x-coordinate (44444) does not fit in 16-bit signed integer type.
+; COORD2:      Resource type (int): DIALOG (ID 5)
+; COORD2:      Data size: 24
+; COORD2-NEXT: Data: (
+; COORD2-NEXT:   0000: 00008880 00000000 00000100 C0630E00  |.............c..|
+; COORD2-NEXT:   0010: 0F000000 00000000                    |........|
+; COORD2-NEXT: )
 
 
-; RUN: not llvm-rc -no-preprocess /FO %t -- %p/Inputs/tag-dialog-ctl-large-coord-neg.rc 2>&1 | FileCheck %s --check-prefix CTL-COORD2
+; RUN: llvm-rc -no-preprocess /FO %t.size -- %p/Inputs/tag-dialog-large-size.rc
+; RUN: llvm-readobj %t.size | FileCheck %s --check-prefix SIZE1
 
-; CTL-COORD2: llvm-rc: Error in DIALOG statement (ID 1):
-; CTL-COORD2-NEXT: Error in LTEXT control (ID 1):
-; CTL-COORD2-NEXT: Dialog control y-coordinate (-32769) does not fit in 16-bit signed integer type.
-
-
-; RUN: not llvm-rc -no-preprocess /FO %t -- %p/Inputs/tag-dialog-ctl-large-size.rc 2>&1 | FileCheck %s --check-prefix CTL-COORD3
-
-; CTL-COORD3: llvm-rc: Error in DIALOGEX statement (ID 1):
-; CTL-COORD3-NEXT: Error in LTEXT control (ID 1):
-; CTL-COORD3-NEXT: Dialog control width (40000) does not fit in 16-bit signed integer type.
+; SIZE1:      Resource type (int): DIALOG (ID 5)
+; SIZE1:      Data size: 32
+; SIZE1-NEXT: Data: (
+; SIZE1-NEXT:   0000: 0100FFFF 00000000 00000000 00008880  |................|
+; SIZE1-NEXT:   0010: 00006400 64003930 00800000 00000000  |..d.d.90........|
+; SIZE1-NEXT: )
 
 
-; RUN: not llvm-rc -no-preprocess /FO %t -- %p/Inputs/tag-dialog-ctl-negative-size.rc 2>&1 | FileCheck %s --check-prefix CTL-COORD4
+; RUN: llvm-rc -no-preprocess /FO %t.negative-size -- %p/Inputs/tag-dialog-negative-size.rc
+; RUN: llvm-readobj %t.negative-size | FileCheck %s --check-prefix SIZE2
 
-; CTL-COORD4: llvm-rc: Error in DIALOG statement (ID 1):
-; CTL-COORD4-NEXT: Error in LTEXT control (ID 1):
-; CTL-COORD4-NEXT: Dialog control height (-700) cannot be negative.
+; SIZE2:      Resource type (int): DIALOG (ID 5)
+; SIZE2:      Data size: 32
+; SIZE2-NEXT: Data: (
+; SIZE2-NEXT:   0000: 0100FFFF 00000000 00000000 00008880  |................|
+; SIZE2-NEXT:   0010: 00006400 6400CEFF 0D000000 00000000  |..d.d...........|
+; SIZE2-NEXT: )
+
+
+; RUN: llvm-rc -no-preprocess /FO %t.ctl-coord -- %p/Inputs/tag-dialog-ctl-large-coord.rc
+; RUN: llvm-readobj %t.ctl-coord | FileCheck %s --check-prefix CTL-COORD1
+
+; CTL-COORD1:      Resource type (int): DIALOG (ID 5)
+; CTL-COORD1:      Data size: 66
+; CTL-COORD1-NEXT: Data: (
+; CTL-COORD1-NEXT:   0000: 0100FFFF 00000000 00000000 00008880  |................|
+; CTL-COORD1-NEXT:   0010: 01000100 01000100 01000000 00000000  |................|
+; CTL-COORD1-NEXT:   0020: 00000000 00000000 00000250 9CAD0500  |...........P....|
+; CTL-COORD1-NEXT:   0030: 06000700 01000000 FFFF8200 61000000  |............a...|
+; CTL-COORD1-NEXT:   0040: 0000                                 |..|
+; CTL-COORD1-NEXT: )
+
+
+; RUN: llvm-rc -no-preprocess /FO %t.ctl-coord-neg -- %p/Inputs/tag-dialog-ctl-large-coord-neg.rc
+; RUN: llvm-readobj %t.ctl-coord-neg | FileCheck %s --check-prefix CTL-COORD2
+
+; CTL-COORD2:      Resource type (int): DIALOG (ID 5)
+; CTL-COORD2:      Data size: 52
+; CTL-COORD2-NEXT: Data: (
+; CTL-COORD2-NEXT:   0000: 00008880 00000000 01000100 01000100  |................|
+; CTL-COORD2-NEXT:   0010: 01000000 00000000 00000250 00000000  |...........P....|
+; CTL-COORD2-NEXT:   0020: 0500FF7F 05000500 0100FFFF 82007500  |..............u.|
+; CTL-COORD2-NEXT:   0030: 00000000                             |....|
+; CTL-COORD2-NEXT: )
+
+
+; RUN: llvm-rc -no-preprocess /FO %t.ctl-size -- %p/Inputs/tag-dialog-ctl-large-size.rc
+; RUN: llvm-readobj %t.ctl-size | FileCheck %s --check-prefix CTL-SIZE1
+
+; CTL-SIZE1:      Resource type (int): DIALOG (ID 5)
+; CTL-SIZE1:      Data size: 66
+; CTL-SIZE1-NEXT: Data: (
+; CTL-SIZE1-NEXT:   0000: 0100FFFF 00000000 00000000 00008880  |................|
+; CTL-SIZE1-NEXT:   0010: 01000100 02000300 04000000 00000000  |................|
+; CTL-SIZE1-NEXT:   0020: 00000000 00000000 00000250 0F000F00  |...........P....|
+; CTL-SIZE1-NEXT:   0030: 409C0F00 01000000 FFFF8200 4C000000  |@...........L...|
+; CTL-SIZE1-NEXT:   0040: 0000                                 |..|
+; CTL-SIZE1-NEXT: )
+
+
+; RUN: llvm-rc -no-preprocess /FO %t.ctl-negative-size -- %p/Inputs/tag-dialog-ctl-negative-size.rc
+; RUN: llvm-readobj %t.ctl-negative-size | FileCheck %s --check-prefix CTL-SIZE2
+
+; CTL-SIZE2:      Resource type (int): DIALOG (ID 5)
+; CTL-SIZE2:      Data size: 52
+; CTL-SIZE2-NEXT: Data: (
+; CTL-SIZE2-NEXT:   0000: 00008880 00000000 01000100 01000100  |................|
+; CTL-SIZE2-NEXT:   0010: 01000000 00000000 00000250 00000000  |...........P....|
+; CTL-SIZE2-NEXT:   0020: 05000500 050044FD 0100FFFF 82007500  |......D.......u.|
+; CTL-SIZE2-NEXT:   0030: 00000000                             |....|
+; CTL-SIZE2-NEXT: )
 
 
 ; RUN: not llvm-rc -no-preprocess /FO %t -- %p/Inputs/tag-dialog-ctl-large-id.rc 2>&1 | FileCheck %s --check-prefix CTL-ID

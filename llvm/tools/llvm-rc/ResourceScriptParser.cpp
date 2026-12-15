@@ -591,7 +591,7 @@ RCParser::ParseType RCParser::parseDialogResource(bool IsExtended) {
       Dialog->CodePageChanges.emplace_back(Dialog->Controls.size(), *CP);
       continue;
     }
-    ASSIGN_OR_RETURN(ControlDefResult, parseControl());
+    ASSIGN_OR_RETURN(ControlDefResult, parseControl(IsExtended));
     Dialog->addControl(std::move(*ControlDefResult));
   }
 
@@ -615,14 +615,22 @@ RCParser::ParseType RCParser::parseUserDefinedResource(IntOrString Type) {
     break;
   }
 
+  CodePageChangeList CPChanges;
+  ASSIGN_OR_RETURN(Data, parseDataBlock(&CPChanges));
+  return std::make_unique<UserDefinedResource>(
+      Type, std::move(*Data), MemoryFlags, std::move(CPChanges));
+}
+
+Expected<std::vector<IntOrString>>
+RCParser::parseDataBlock(CodePageChangeList *CodePageChanges) {
   RETURN_IF_ERROR(consumeType(Kind::BlockBegin));
   std::vector<IntOrString> Data;
-  CodePageChangeList CPChanges;
 
   while (!consumeOptionalType(Kind::BlockEnd)) {
     if (isNextTokenKind(Kind::PragmaCodePage)) {
       ASSIGN_OR_RETURN(CP, parseCodePageValue());
-      CPChanges.emplace_back(Data.size(), *CP);
+      if (CodePageChanges)
+        CodePageChanges->emplace_back(Data.size(), *CP);
       continue;
     }
     ASSIGN_OR_RETURN(Item, readIntOrString());
@@ -634,8 +642,7 @@ RCParser::ParseType RCParser::parseUserDefinedResource(IntOrString Type) {
     }
   }
 
-  return std::make_unique<UserDefinedResource>(
-      Type, std::move(Data), MemoryFlags, std::move(CPChanges));
+  return Data;
 }
 
 RCParser::ParseType RCParser::parseVersionInfoResource() {
@@ -649,7 +656,7 @@ RCParser::ParseType RCParser::parseVersionInfoResource() {
       std::move(HeaderCPChanges));
 }
 
-Expected<Control> RCParser::parseControl() {
+Expected<Control> RCParser::parseControl(bool IsExtended) {
   // Each control definition (except CONTROL) follows one of the schemes below
   // depending on the control class:
   //  [class] text, id, x, y, width, height [, style] [, exstyle] [, helpID]
@@ -709,8 +716,18 @@ Expected<Control> RCParser::parseControl() {
     HelpID = *Val;
   }
 
+  std::vector<IntOrString> CreationData;
+  CodePageChangeList CreationDataCPChanges;
+  if (isNextTokenKind(Kind::BlockBegin)) {
+    if (!IsExtended)
+      return getExpectedError("control type, END or '}'");
+    ASSIGN_OR_RETURN(Data, parseDataBlock(&CreationDataCPChanges));
+    CreationData = std::move(*Data);
+  }
+
   return Control(*ClassResult, Caption, *ID, (*Args)[0], (*Args)[1], (*Args)[2],
-                 (*Args)[3], Style, ExStyle, HelpID, Class);
+                 (*Args)[3], Style, ExStyle, HelpID, Class,
+                 std::move(CreationData), std::move(CreationDataCPChanges));
 }
 
 RCParser::ParseType RCParser::parseBitmapResource() {

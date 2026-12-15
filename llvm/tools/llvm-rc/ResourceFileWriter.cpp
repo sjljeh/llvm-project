@@ -27,6 +27,8 @@
 #include "llvm/Support/Windows/WindowsSupport.h"
 #endif
 
+#include <limits>
+
 using namespace llvm::support;
 
 // Take an expression returning llvm::Error and forward the error if it exists.
@@ -68,25 +70,6 @@ static Error checkNumberFits(uint32_t Number, size_t MaxBits,
 template <typename FitType>
 static Error checkNumberFits(uint32_t Number, const Twine &FieldName) {
   return checkNumberFits(Number, sizeof(FitType) * 8, FieldName);
-}
-
-// A similar function for signed integers.
-template <typename FitType>
-static Error checkSignedNumberFits(uint32_t Number, const Twine &FieldName,
-                                   bool CanBeNegative) {
-  int32_t SignedNum = Number;
-  if (SignedNum < std::numeric_limits<FitType>::min() ||
-      SignedNum > std::numeric_limits<FitType>::max())
-    return createError(FieldName + " (" + Twine(SignedNum) +
-                           ") does not fit in " + Twine(sizeof(FitType) * 8) +
-                           "-bit signed integer type.",
-                       std::errc::value_too_large);
-
-  if (!CanBeNegative && SignedNum < 0)
-    return createError(FieldName + " (" + Twine(SignedNum) +
-                       ") cannot be negative.");
-
-  return Error::success();
 }
 
 static Error checkRCInt(RCInt Number, const Twine &FieldName) {
@@ -1362,15 +1345,7 @@ Error ResourceFileWriter::writeSingleDialogControl(const Control &Ctl,
     writeObject(Prefix);
   }
 
-  // Common fixed-length part.
-  RETURN_IF_ERROR(checkSignedNumberFits<int16_t>(
-      Ctl.X, "Dialog control x-coordinate", true));
-  RETURN_IF_ERROR(checkSignedNumberFits<int16_t>(
-      Ctl.Y, "Dialog control y-coordinate", true));
-  RETURN_IF_ERROR(
-      checkSignedNumberFits<int16_t>(Ctl.Width, "Dialog control width", false));
-  RETURN_IF_ERROR(checkSignedNumberFits<int16_t>(
-      Ctl.Height, "Dialog control height", false));
+  // Common fixed-length part. rc.exe truncates these values to 16 bits.
   struct {
     ulittle16_t X;
     ulittle16_t Y;
@@ -1406,8 +1381,21 @@ Error ResourceFileWriter::writeSingleDialogControl(const Control &Ctl,
   RETURN_IF_ERROR(checkIntOrString(Ctl.Title, "Control reference ID"));
   RETURN_IF_ERROR(writeIntOrString(Ctl.Title));
 
-  // # bytes of extra creation data count. Don't pass any.
-  writeInt<uint16_t>(0);
+  // The creation data is prefixed by its size in bytes.
+  uint64_t DataSizeLoc = writeInt<uint16_t>(0);
+  uint64_t DataLoc = tell();
+  if (!Ctl.CreationData.empty() || !Ctl.CreationDataCodePageChanges.empty()) {
+    if (!IsExtended)
+      return createError("Control creation data is only supported in DIALOGEX");
+    RETURN_IF_ERROR(writeDataElements(Ctl.CreationData, "control creation data",
+                                      &Ctl.CreationDataCodePageChanges));
+  }
+  uint64_t DataSize = tell() - DataLoc;
+  if (DataSize > std::numeric_limits<uint16_t>::max())
+    return createError("Control creation data size (" + Twine(DataSize) +
+                           ") does not fit in 16 bits.",
+                       std::errc::value_too_large);
+  writeObjectAt(ulittle16_t(DataSize), DataSizeLoc);
 
   return Error::success();
 }
@@ -1470,14 +1458,7 @@ Error ResourceFileWriter::writeDialogBody(const RCResource *Base) {
   // Now, a common part. First, fixed-length fields.
   RETURN_IF_ERROR(checkNumberFits<uint16_t>(Res->Controls.size(),
                                             "Number of dialog controls"));
-  RETURN_IF_ERROR(
-      checkSignedNumberFits<int16_t>(Res->X, "Dialog x-coordinate", true));
-  RETURN_IF_ERROR(
-      checkSignedNumberFits<int16_t>(Res->Y, "Dialog y-coordinate", true));
-  RETURN_IF_ERROR(
-      checkSignedNumberFits<int16_t>(Res->Width, "Dialog width", false));
-  RETURN_IF_ERROR(
-      checkSignedNumberFits<int16_t>(Res->Height, "Dialog height", false));
+  // rc.exe truncates coordinates and dimensions to 16 bits.
   struct {
     ulittle16_t Count;
     ulittle16_t PosX;
