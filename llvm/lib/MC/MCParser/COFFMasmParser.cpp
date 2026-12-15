@@ -223,6 +223,7 @@ class COFFMasmParser : public MCAsmParserExtension {
   /// Stack of active procedure definitions.
   SmallVector<StringRef, 1> CurrentProcedures;
   SmallVector<bool, 1> CurrentProceduresFramed;
+  SmallVector<bool, 1> CurrentProceduresHasHandler;
 
 public:
   COFFMasmParser() = default;
@@ -500,9 +501,13 @@ bool COFFMasmParser::parseDirectiveProc(StringRef Directive, SMLoc Loc) {
   }
 
   bool Framed = false;
+  MCSymbol *Handler = nullptr;
   if (getLexer().is(AsmToken::Identifier) &&
       getTok().getString().equals_insensitive("frame")) {
     Lex();
+    if (parseOptionalToken(AsmToken::Colon) && getParser().parseSymbol(Handler))
+      return Error(getTok().getLoc(),
+                   "expected exception handler after FRAME:");
     Framed = true;
   }
   if (parseEOL())
@@ -514,12 +519,17 @@ bool COFFMasmParser::parseDirectiveProc(StringRef Directive, SMLoc Loc) {
   COFFSym->setType(COFF::IMAGE_SYM_DTYPE_FUNCTION
                    << COFF::SCT_COMPLEX_TYPE_SHIFT);
 
-  if (Framed)
+  if (Framed) {
     getStreamer().emitWinCFIStartProc(Sym, Loc);
+    if (Handler)
+      getStreamer().emitWinEHHandler(Handler, /*Unwind=*/true,
+                                     /*Except=*/true, Loc);
+  }
   getStreamer().emitLabel(Sym, Loc);
 
   CurrentProcedures.push_back(Sym->getName());
   CurrentProceduresFramed.push_back(Framed);
+  CurrentProceduresHasHandler.push_back(Handler != nullptr);
   return false;
 }
 bool COFFMasmParser::parseDirectiveEndProc(StringRef Directive, SMLoc Loc) {
@@ -535,10 +545,20 @@ bool COFFMasmParser::parseDirectiveEndProc(StringRef Directive, SMLoc Loc) {
                                CurrentProcedures.back() + "'");
 
   if (CurrentProceduresFramed.back()) {
+    if (CurrentProceduresHasHandler.back()) {
+      // Match ml64.exe: PROC FRAME:<handler> always appends a 4-byte zero
+      // HandlerData word after the exception handler RVA in .xdata so the
+      // following function's UNWIND_INFO is never aliased as HandlerData.
+      MCSection *TextSec = getStreamer().getCurrentSectionOnly();
+      getStreamer().emitWinEHHandlerData(Loc);
+      getStreamer().emitInt32(0);
+      getStreamer().switchSection(TextSec);
+    }
     getStreamer().emitWinCFIEndProc(Loc);
   }
   CurrentProcedures.pop_back();
   CurrentProceduresFramed.pop_back();
+  CurrentProceduresHasHandler.pop_back();
   if (parseEOL())
     return addErrorSuffix(" in '" + Twine(Directive) + "' directive");
   return false;
