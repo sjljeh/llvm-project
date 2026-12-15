@@ -4159,7 +4159,11 @@ TEST(DataLayoutTest, Alpha) {
       Triple("alpha-unknown-linux-gnu").computeDataLayout(),
       "e-m:e-p:64:64-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f128:128:128-n64-S128");
   EXPECT_EQ(Triple("alpha-pc-windows-msvc").computeDataLayout(),
-            "e-p:64:64-p270:32:32-p271:32:32-p272:64:64-f64:64-n32:64");
+            "e-p:64:64-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-"
+            "f64:64-n32:64");
+  EXPECT_EQ(Triple("alpha-pc-windows-msvc").computeDataLayout("taso"),
+            "e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-"
+            "f64:64-n32:64");
 }
 
 TEST(DataLayoutTest, RISCVWindows) {
