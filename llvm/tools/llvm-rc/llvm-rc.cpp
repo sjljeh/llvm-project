@@ -545,11 +545,13 @@ RcOptions parseWindresOptions(ArrayRef<const char *> ArgsArr,
     Opts.Preprocessor = InputArgs.getLastArgValue(WINDRES_preprocessor);
 
   Opts.Params.CodePage = CpWin1252; // Different default
+  Opts.Params.EscapeCodePage = CpWin1252;
   if (InputArgs.hasArg(WINDRES_codepage)) {
     if (InputArgs.getLastArgValue(WINDRES_codepage)
             .getAsInteger(0, Opts.Params.CodePage))
       fatalError("Invalid code page: " +
                  InputArgs.getLastArgValue(WINDRES_codepage));
+    Opts.Params.EscapeCodePage = Opts.Params.CodePage;
   }
   if (InputArgs.hasArg(WINDRES_language)) {
     StringRef Val = InputArgs.getLastArgValue(WINDRES_language);
@@ -627,9 +629,11 @@ RcOptions parseRcOptions(ArrayRef<const char *> ArgsArr,
           InputArgs.getLastArg(OPT_codepage, OPT_utf8_only)) {
     if (CpArg->getOption().getID() == OPT_utf8_only) {
       Opts.Params.CodePage = CpUtf8;
+      Opts.Params.EscapeCodePage = CpUtf8;
     } else {
       if (StringRef(CpArg->getValue()).getAsInteger(10, Opts.Params.CodePage))
         fatalError("Invalid code page: " + Twine(CpArg->getValue()));
+      Opts.Params.EscapeCodePage = Opts.Params.CodePage;
     }
   }
   Opts.IsDryRun = InputArgs.hasArg(OPT_dry_run);
@@ -740,7 +744,7 @@ void doRc(std::string Src, std::string Dest, RcOptions &Opts,
     Contents = FileContents->getBuffer();
   }
 
-  std::string FilteredContents = filterCppOutput(Contents);
+  std::string FilteredContents = ExitOnErr(filterCppOutput(Contents));
   std::vector<RCToken> Tokens =
       ExitOnErr(tokenizeRC(FilteredContents, Opts.IsWindres));
 
@@ -766,14 +770,15 @@ void doRc(std::string Src, std::string Dest, RcOptions &Opts,
   llvm::sys::fs::make_absolute(InputFile);
   Params.InputFilePath = InputFile;
 
-  switch (Params.CodePage) {
-  case CpAcp:
-  case CpWin1252:
-  case CpUtf8:
-    break;
-  default:
-    fatalError("Unsupported code page, only 0, 1252 and 65001 are supported!");
-  }
+  if (Params.CodePage < 0 || Params.CodePage > 0xffff)
+    fatalError("Invalid code page: " + Twine(Params.CodePage));
+
+  // ResourceFileWriter can process an otherwise unsupported code page when
+  // every token that depends on it is ASCII. This is required for wrappers
+  // around precompiled message-table payloads: the localized bytes are in the
+  // referenced binary files, while the resource script contains only numeric
+  // declarations and ASCII filenames. Keep rejecting non-ASCII input unless
+  // the selected code page has a real conversion implementation.
 
   std::unique_ptr<ResourceFileWriter> Visitor;
 

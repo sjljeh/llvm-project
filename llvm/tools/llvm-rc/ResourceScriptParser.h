@@ -138,6 +138,7 @@ private:
   parseSingleOptionalStatement(OptStmtType StmtsType = OptStmtType::BasicStmt);
 
   // Top-level resource parsers.
+  ParseType parseCodePageResource();
   ParseType parseLanguageResource();
   ParseType parseAcceleratorsResource();
   ParseType parseBitmapResource();
@@ -167,9 +168,15 @@ private:
   // Helper VERSIONINFO parser - read either VALUE or BLOCK statement.
   Expected<std::unique_ptr<VersionInfoStmt>> parseVersionInfoStmt();
   // Helper VERSIONINFO parser - read fixed VERSIONINFO statements.
-  Expected<VersionInfoResource::VersionInfoFixed> parseVersionInfoFixed();
+  Expected<VersionInfoResource::VersionInfoFixed>
+  parseVersionInfoFixed(CodePageChangeList &CodePageChanges);
+
+  // Parse a normalized #pragma code_page(...) token into a code page value
+  // (std::nullopt represents 'default').
+  Expected<std::optional<unsigned>> parseCodePageValue();
 
   // Optional statement parsers.
+  ParseOptionType parseCodePageStmt();
   ParseOptionType parseLanguageStmt();
   ParseOptionType parseCharacteristicsStmt();
   ParseOptionType parseVersionStmt();

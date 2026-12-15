@@ -19,8 +19,17 @@
 #include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/StringMap.h"
 
+#include <optional>
+#include <utility>
+#include <vector>
+
 namespace llvm {
 namespace rc {
+
+// Records #pragma code_page(...) directives occurring inside a resource block
+// as (itemIndex, codePage) pairs, where std::nullopt means "default".
+using CodePageChangeList =
+    std::vector<std::pair<size_t, std::optional<unsigned>>>;
 
 // Integer wrapper that also holds information whether the user declared
 // the integer to be long (by appending L to the end of the integer) or not.
@@ -340,6 +349,20 @@ public:
   Twine getResourceTypeName() const override { return "LANGUAGE"; }
 };
 
+// #pragma code_page(...) directive. Changes the active input code page for
+// subsequent strings until the next #pragma code_page(...). std::nullopt
+// represents #pragma code_page(default), restoring the CLI/default code page.
+class CodePageResource : public OptionalStmt {
+public:
+  std::optional<unsigned> CodePage;
+
+  explicit CodePageResource(std::optional<unsigned> CP) : CodePage(CP) {}
+  raw_ostream &log(raw_ostream &) const override;
+
+  Error visit(Visitor *V) const override { return V->visitCodePageStmt(this); }
+  Twine getResourceTypeName() const override { return "CODE_PAGE"; }
+};
+
 // ACCELERATORS resource. Defines a named table of accelerators for the app.
 //
 // Ref: msdn.microsoft.com/en-us/library/windows/desktop/aa380610(v=vs.85).aspx
@@ -374,6 +397,7 @@ public:
       : OptStatementsRCResource(std::move(List), Flags) {}
 
   std::vector<Accelerator> Accelerators;
+  CodePageChangeList CodePageChanges;
 
   void addAccelerator(IntOrString Event, uint32_t Id, uint16_t Flags) {
     Accelerators.push_back(Accelerator{Event, Id, Flags});
@@ -521,6 +545,7 @@ public:
 class MenuDefinitionList : public MenuDefinition {
 public:
   std::vector<std::unique_ptr<MenuDefinition>> Definitions;
+  CodePageChangeList CodePageChanges;
 
   void addDefinition(std::unique_ptr<MenuDefinition> Def) {
     Definitions.push_back(std::move(Def));
@@ -669,6 +694,7 @@ public:
 class StringTableResource : public OptStatementsRCResource {
 public:
   std::vector<std::pair<uint32_t, std::vector<StringRef>>> Table;
+  CodePageChangeList CodePageChanges;
 
   StringTableResource(OptionalStmtList &&List, uint16_t Flags)
       : OptStatementsRCResource(std::move(List), Flags) {}
@@ -739,6 +765,7 @@ class DialogResource : public OptStatementsRCResource {
 public:
   uint32_t X, Y, Width, Height, HelpID;
   std::vector<Control> Controls;
+  CodePageChangeList CodePageChanges;
   bool IsExtended;
 
   DialogResource(uint32_t PosX, uint32_t PosY, uint32_t DlgWidth,
@@ -776,6 +803,7 @@ public:
   IntOrString Type;
   StringRef FileLoc;
   std::vector<IntOrString> Contents;
+  CodePageChangeList CodePageChanges;
   bool IsFileResource;
 
   UserDefinedResource(IntOrString ResourceType, StringRef FileLocation,
@@ -783,9 +811,9 @@ public:
       : RCResource(Flags), Type(ResourceType), FileLoc(FileLocation),
         IsFileResource(true) {}
   UserDefinedResource(IntOrString ResourceType, std::vector<IntOrString> &&Data,
-                      uint16_t Flags)
+                      uint16_t Flags, CodePageChangeList &&CPChanges = {})
       : RCResource(Flags), Type(ResourceType), Contents(std::move(Data)),
-        IsFileResource(false) {}
+        CodePageChanges(std::move(CPChanges)), IsFileResource(false) {}
 
   raw_ostream &log(raw_ostream &) const override;
   IntOrString getResourceType() const override { return Type; }
@@ -836,6 +864,7 @@ public:
 class VersionInfoBlock : public VersionInfoStmt {
 public:
   std::vector<std::unique_ptr<VersionInfoStmt>> Stmts;
+  CodePageChangeList CodePageChanges;
   StringRef Name;
 
   VersionInfoBlock(StringRef BlockName) : Name(BlockName) {}
@@ -911,11 +940,14 @@ public:
 
   VersionInfoBlock MainBlock;
   VersionInfoFixed FixedData;
+  CodePageChangeList HeaderCodePageChanges;
 
   VersionInfoResource(VersionInfoBlock &&TopLevelBlock,
-                      VersionInfoFixed &&FixedInfo, uint16_t Flags)
+                      VersionInfoFixed &&FixedInfo, uint16_t Flags,
+                      CodePageChangeList &&HeaderCPChanges = {})
       : RCResource(Flags), MainBlock(std::move(TopLevelBlock)),
-        FixedData(std::move(FixedInfo)) {}
+        FixedData(std::move(FixedInfo)),
+        HeaderCodePageChanges(std::move(HeaderCPChanges)) {}
 
   raw_ostream &log(raw_ostream &) const override;
   IntOrString getResourceType() const override { return RkVersionInfo; }
