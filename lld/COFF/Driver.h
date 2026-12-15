@@ -214,6 +214,9 @@ private:
 
   void printHelp(const char *argv0);
 
+  // Parses a string in the form of "<integer>[,<integer>]" or "@<file>,<key>".
+  void parseBase(StringRef arg);
+
   // Parses a string in the form of "<integer>[,<integer>]".
   void parseNumbers(StringRef arg, uint64_t *addr, uint64_t *size = nullptr);
 
