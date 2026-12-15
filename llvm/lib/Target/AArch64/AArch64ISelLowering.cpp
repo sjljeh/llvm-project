@@ -78,6 +78,8 @@
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/IR/Type.h"
+#include "llvm/MC/MCAsmInfo.h"
+#include "llvm/MC/MCContext.h"
 #include "llvm/IR/Use.h"
 #include "llvm/IR/Value.h"
 #include "llvm/Support/AtomicOrdering.h"
@@ -7313,9 +7315,6 @@ SDValue AArch64TargetLowering::LowerINTRINSIC_WO_CHAIN(SDValue Op,
   }
 
   case Intrinsic::eh_recoverfp: {
-    // FIXME: This needs to be implemented to correctly handle highly aligned
-    // stack objects. For now we simply return the incoming FP. Refer D53541
-    // for more details.
     SDValue FnOp = Op.getOperand(1);
     SDValue IncomingFPOp = Op.getOperand(2);
     GlobalAddressSDNode *GSD = dyn_cast<GlobalAddressSDNode>(FnOp);
@@ -7323,7 +7322,30 @@ SDValue AArch64TargetLowering::LowerINTRINSIC_WO_CHAIN(SDValue Op,
     if (!Fn)
       report_fatal_error(
           "llvm.eh.recoverfp must take a function as the first argument");
-    return IncomingFPOp;
+    if (!Fn->hasPersonalityFn())
+      return IncomingFPOp;
+
+    MachineFunction &MF = DAG.getMachineFunction();
+    MCContext &Ctx = MF.getContext();
+    StringRef FLinkageName = GlobalValue::dropLLVMManglingEscape(Fn->getName());
+    MVT PtrVT = IncomingFPOp.getValueType().getSimpleVT();
+
+    // Compute (IncomingFP + ParentFrameOffset) & ParentFrameAlignMask.
+    // For unaligned frames, ParentFrameOffset = 0 and ParentFrameAlignMask = -1
+    // (preserving X1 = parent FP); for dynamically realigned frames this
+    // recovers parent's X19 (BaseRegister) from X1 (parent FP).
+    MCSymbol *OffsetSym = Ctx.getOrCreateParentFrameOffsetSymbol(FLinkageName);
+    SDValue ParentFrameOffset = DAG.getNode(
+        ISD::LOCAL_RECOVER, DL, PtrVT, DAG.getMCSymbol(OffsetSym, PtrVT));
+    SDValue Recovered =
+        DAG.getNode(ISD::ADD, DL, PtrVT, IncomingFPOp, ParentFrameOffset);
+
+    MCSymbol *AlignMaskSym = Ctx.getOrCreateSymbol(
+        Ctx.getAsmInfo().getInternalSymbolPrefix() + FLinkageName +
+        "$parent_frame_align_mask");
+    SDValue AlignMask = DAG.getNode(
+        ISD::LOCAL_RECOVER, DL, PtrVT, DAG.getMCSymbol(AlignMaskSym, PtrVT));
+    return DAG.getNode(ISD::AND, DL, PtrVT, Recovered, AlignMask);
   }
   case Intrinsic::aarch64_neon_vsri:
   case Intrinsic::aarch64_neon_vsli:

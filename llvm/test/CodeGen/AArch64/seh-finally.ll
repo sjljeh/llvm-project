@@ -205,11 +205,11 @@ entry:
 ; CHECK: mov     x1, #-2
 ; CHECK: stur    x1, [x29, #24]
 ; CHECK: .Lvla_and_realign$frame_escape_0 = 32
-; CHECK: str     w0, [x29, #36]
-; CHECK: ldr     w8, [x29, #36]
+; CHECK: str     w0, [x19, #44]
+; CHECK: ldr     w8, [x19, #44]
 ; CHECK: mov     x9, sp
-; CHECK: str     x9, [x29, #16]
-; CHECK: str     x8, [x19, #24]
+; CHECK: str     x9, [x19, #24]
+; CHECK: str     x8, [x19, #16]
 ; CHECK: ldr     w0, [x19, #32]
 ; CHECK: bl      foo
 
