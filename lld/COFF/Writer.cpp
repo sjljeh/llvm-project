@@ -2416,9 +2416,41 @@ void Writer::createGuardCFTables() {
       markSymbolsWithRelocations(file, addressTakenSyms);
     }
     // If the object was compiled with /guard:ehcont, the ehcont targets are in
-    // .gehcont$y sections.
-    if (file->hasGuardEHCont())
+    // .gehcont$y sections. Otherwise, under /guard:ehcont, reject objects that
+    // define live C++/SEH exception handlers without EHCont metadata (LNK2047),
+    // which would otherwise fail at runtime under CET/EHCONT enforcement.
+    if (file->hasGuardEHCont()) {
       markSymbolsForRVATable(file, file->getGuardEHContChunks(), ehContTargets);
+    } else if ((config->guardCF & GuardCFLevel::EHCont) && !config->mingw) {
+      bool hasEHHandler = false;
+      for (Chunk *c : file->getChunks()) {
+        auto *sc = dyn_cast<SectionChunk>(c);
+        if (!sc || !sc->live)
+          continue;
+        StringRef secName = sc->getSectionName();
+        if (secName != ".xdata" && !secName.starts_with(".xdata$"))
+          continue;
+        for (const coff_relocation &rel : sc->getRelocs()) {
+          Symbol *sym = file->getSymbol(rel.SymbolTableIndex);
+          if (!sym)
+            continue;
+          StringRef name = sym->getName();
+          if (name == "__CxxFrameHandler3" || name == "__CxxFrameHandler4" ||
+              name == "__GSHandlerCheck_EH" || name == "__GSHandlerCheck_EH4" ||
+              name == "__C_specific_handler" ||
+              name == "__GSHandlerCheck_SEH") {
+            hasEHHandler = true;
+            break;
+          }
+        }
+        if (hasEHHandler)
+          break;
+      }
+      if (hasEHHandler)
+        Err(ctx) << file
+                 << ": object file was not compiled with /guard:ehcont "
+                    "[LNK2047]";
+    }
   }
 
   // Mark the image entry as address-taken.

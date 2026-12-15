@@ -2839,6 +2839,11 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     Err(ctx) << "/dynamicbase:no is not compatible with "
              << machineToStr(config->machine);
 
+  if ((config->guardCF & GuardCFLevel::EHCont) && !config->mingw &&
+      (config->machine == I386 || config->machine == ARMNT))
+    Err(ctx) << "/guard:ehcont is not supported on "
+             << (config->machine == I386 ? "x86" : "arm") << " [LNK1246]";
+
   bool isImportLibOnly = !args.hasArg(OPT_INPUT, OPT_wholearchive_file);
 
   // Handle /def before /export so /def takes precedence on conflicting export
