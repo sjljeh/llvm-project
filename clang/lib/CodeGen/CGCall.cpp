@@ -91,6 +91,9 @@ unsigned CodeGenTypes::ClangCallConvToLLVMCallConv(CallingConv CC) {
     return llvm::CallingConv::C;
   // TODO: Add support for __vectorcall to LLVM.
   case CC_X86VectorCall:
+    if (CGM.getTarget().getTriple().isAArch64() &&
+        !CGM.getTarget().getTriple().isWindowsArm64EC())
+      return llvm::CallingConv::C;
     return llvm::CallingConv::X86_VectorCall;
   case CC_AArch64VectorCall:
     return llvm::CallingConv::AArch64_VectorCall;

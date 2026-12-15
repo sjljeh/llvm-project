@@ -3636,9 +3636,17 @@ void MicrosoftCXXNameMangler::mangleCallingConvention(CallingConv CC,
     case CC_X86FastCall:
       Out << 'I';
       return;
-    case CC_X86VectorCall:
+    case CC_X86VectorCall: {
+      const llvm::Triple &Triple = getASTContext().getTargetInfo().getTriple();
+      if (Triple.isAArch64() && !Triple.isWindowsArm64EC() &&
+          getASTContext().getLangOpts().isCompatibleWith(
+              LangOptions::ClangABI::Ver23)) {
+        Out << 'A';
+        return;
+      }
       Out << 'Q';
       return;
+    }
     case CC_Swift:
       Out << 'S';
       return;
