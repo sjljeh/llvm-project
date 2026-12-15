@@ -25,6 +25,7 @@
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
 #include "llvm/CodeGen/WinEHFuncInfo.h"
 #include "llvm/IR/DataLayout.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Module.h"
 #include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCContext.h"
@@ -41,7 +42,7 @@ static bool isLegacyMSVCCXXPersonality(const Function &F) {
     return false;
   const auto *PerFn =
       dyn_cast<Function>(F.getPersonalityFn()->stripPointerCasts());
-  return PerFn && PerFn->getName() == "__CxxFrameHandler";
+  return PerFn && isLegacyMSVCCXXPersonalityName(PerFn->getName());
 }
 
 static bool usesMIPSWindowsEH(const AsmPrinter &Asm) {

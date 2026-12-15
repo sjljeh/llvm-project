@@ -119,6 +119,13 @@ inline bool isNoOpWithoutInvoke(EHPersonality Pers) {
   llvm_unreachable("invalid enum");
 }
 
+/// Return true if \p Name is the original MSVC C++ personality used by
+/// Windows NT 4.0 on Alpha, MIPS and PowerPC. MIPS and PowerPC call it
+/// __CxxFrameHandler; Alpha's msvcrt.dll exports it as _CxxFrameHandler.
+inline bool isLegacyMSVCCXXPersonalityName(StringRef Name) {
+  return Name == "__CxxFrameHandler" || Name == "_CxxFrameHandler";
+}
+
 LLVM_ABI bool canSimplifyInvokeNoUnwind(const Function *F);
 
 typedef TinyPtrVector<BasicBlock *> ColorVector;

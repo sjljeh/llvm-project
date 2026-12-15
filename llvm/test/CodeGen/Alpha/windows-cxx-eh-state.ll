@@ -3,7 +3,7 @@
 ; RUN: llc -mtriple=alpha-pc-windows-msvc -target-abi=taso -O2 -filetype=obj < %s -o %t.obj
 ; RUN: llvm-readobj --relocations %t.obj | FileCheck %s --check-prefix=OBJ
 
-; The NT Alpha C++ runtime (__CxxFrameHandler) has no IP-to-state map. It
+; The NT Alpha C++ runtime (_CxxFrameHandler) has no IP-to-state map. It
 ; reads a { ULONG State; PVOID Rfp; } record at EstablisherFrame +
 ; FuncInfo.EHContextDelta, and calls every funclet with Rfp in $1. The
 ; function stores Rfp ($15) once and the state number before each call that
@@ -24,7 +24,7 @@ target triple = "alpha-pc-windows-msvc19.33.0"
 @"??_7type_info@@6B@" = external constant ptr
 @"??_R0H@8" = linkonce_odr global %rtti.TypeDescriptor2 { ptr @"??_7type_info@@6B@", ptr null, [3 x i8] c".H\00" }
 
-define i32 @"?f@@YAHXZ"() personality ptr @__CxxFrameHandler {
+define i32 @"?f@@YAHXZ"() personality ptr @_CxxFrameHandler {
 entry:
   %d = alloca %struct.D, align 1
   %e = alloca ptr, align 4
@@ -65,14 +65,14 @@ return:
 declare ptr @"??0D@@QAA@XZ"(ptr returned)
 declare void @"??1D@@QAA@XZ"(ptr)
 declare void @"?may_throw@@YAXH@Z"(i32)
-declare i32 @__CxxFrameHandler(...)
+declare i32 @_CxxFrameHandler(...)
 
 ; States: 0 = try, 1 = D live in the try, 2 = catch. The EH context record
 ; is the first object below the callee-save area: State at $15+40, Rfp at $15+44 in this
 ; 64-byte frame, so EHContextDelta = 40 - 64.
 
 ; CHECK-LABEL: "?f@@YAHXZ":
-; CHECK:      .seh_handler __CxxFrameHandler, @unwind, @except
+; CHECK:      .seh_handler _CxxFrameHandler, @unwind, @except
 ; CHECK:      lda $30,-64($30)
 ; CHECK:      bis $30,$30,$15
 ; CHECK-NEXT: .seh_endprologue
@@ -175,7 +175,7 @@ declare i32 @__CxxFrameHandler(...)
 ; OBJ:      Section ({{[0-9]+}}) .pdata {
 ; OBJ-NEXT:   0x0 IMAGE_REL_ALPHA_REFLONG .text
 ; OBJ-NEXT:   0x4 IMAGE_REL_ALPHA_REFLONG .text
-; OBJ-NEXT:   0x8 IMAGE_REL_ALPHA_REFLONG __CxxFrameHandler
+; OBJ-NEXT:   0x8 IMAGE_REL_ALPHA_REFLONG _CxxFrameHandler
 ; OBJ-NEXT:   0xC IMAGE_REL_ALPHA_REFLONG $cppxdata$?f@@YAHXZ
 ; OBJ-NEXT:   0x10 IMAGE_REL_ALPHA_REFLONG .text
 ; OBJ-NEXT:   0x14 IMAGE_REL_ALPHA_REFLONG .text
