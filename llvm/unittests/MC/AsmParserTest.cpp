@@ -1,0 +1,93 @@
+//===- AsmParserTest.cpp --------------------------------------------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+#include "llvm/MC/MCAsmInfo.h"
+#include "llvm/MC/MCContext.h"
+#include "llvm/MC/MCInstrInfo.h"
+#include "llvm/MC/MCObjectFileInfo.h"
+#include "llvm/MC/MCParser/MCAsmParser.h"
+#include "llvm/MC/MCParser/MCTargetAsmParser.h"
+#include "llvm/MC/MCRegisterInfo.h"
+#include "llvm/MC/MCStreamer.h"
+#include "llvm/MC/MCSubtargetInfo.h"
+#include "llvm/MC/MCTargetOptions.h"
+#include "llvm/MC/TargetRegistry.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/SourceMgr.h"
+#include "llvm/Support/TargetSelect.h"
+#include "llvm/TargetParser/Triple.h"
+#include "gtest/gtest.h"
+
+#include <memory>
+#include <string>
+#include <vector>
+
+using namespace llvm;
+
+namespace {
+
+TEST(AsmParserTest, SavedDiagHandlerReceivesRemappedLineInfo) {
+  llvm::InitializeAllTargetInfos();
+  llvm::InitializeAllTargetMCs();
+  llvm::InitializeAllAsmParsers();
+
+  Triple TT("x86_64-pc-linux");
+  std::string Error;
+  const Target *TheTarget = TargetRegistry::lookupTarget(TT, Error);
+  if (!TheTarget)
+    GTEST_SKIP();
+
+  MCTargetOptions MCOptions;
+  std::unique_ptr<MCRegisterInfo> MRI(TheTarget->createMCRegInfo(TT));
+  std::unique_ptr<MCAsmInfo> MAI(
+      TheTarget->createMCAsmInfo(*MRI, TT, MCOptions));
+  std::unique_ptr<const MCSubtargetInfo> STI(
+      TheTarget->createMCSubtargetInfo(TT, "", ""));
+  std::unique_ptr<const MCInstrInfo> MII(TheTarget->createMCInstrInfo());
+
+  SourceMgr SrcMgr;
+  struct CapturedDiag {
+    std::string Filename;
+    int LineNo;
+    std::string Message;
+  };
+  std::vector<CapturedDiag> Diags;
+  SrcMgr.setDiagHandler(
+      [](const SMDiagnostic &Diag, void *Context) {
+        auto *Out = static_cast<std::vector<CapturedDiag> *>(Context);
+        Out->push_back({std::string(Diag.getFilename()), Diag.getLineNo(),
+                        std::string(Diag.getMessage())});
+      },
+      &Diags);
+
+  SrcMgr.AddNewSourceBuffer(
+      MemoryBuffer::getMemBuffer("# 100 \"virtual.s\"\n.error \"boom\"\n",
+                                 "real.s"),
+      SMLoc());
+
+  MCContext Ctx(TT, *MAI, *MRI, *STI, &SrcMgr);
+  std::unique_ptr<MCObjectFileInfo> MOFI(
+      TheTarget->createMCObjectFileInfo(Ctx, /*PIC=*/false));
+  Ctx.setObjectFileInfo(MOFI.get());
+
+  std::unique_ptr<MCStreamer> Streamer(createNullStreamer(Ctx));
+  std::unique_ptr<MCAsmParser> Parser(
+      createMCAsmParser(SrcMgr, Ctx, *Streamer, *MAI));
+  std::unique_ptr<MCTargetAsmParser> TAP(
+      TheTarget->createMCAsmParser(*STI, *Parser, *MII));
+  ASSERT_TRUE(TAP);
+  Parser->setTargetParser(*TAP);
+
+  EXPECT_TRUE(Parser->Run(/*NoInitialTextSection=*/false));
+  ASSERT_EQ(Diags.size(), 1u);
+  EXPECT_EQ(Diags[0].Filename, "virtual.s");
+  EXPECT_EQ(Diags[0].LineNo, 100);
+  EXPECT_EQ(Diags[0].Message, "boom");
+}
+
+} // namespace
