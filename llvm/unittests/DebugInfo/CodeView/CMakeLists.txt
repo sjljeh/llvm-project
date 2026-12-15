@@ -6,6 +6,7 @@ add_llvm_unittest(DebugInfoCodeViewTests
   FieldListVisitorTest.cpp
   GUIDFormatTest.cpp
   RandomAccessVisitorTest.cpp
+  SymbolRecordMappingTest.cpp
   TypeHashingTest.cpp
   TypeIndexDiscoveryTest.cpp
   TypeRecordMappingTest.cpp

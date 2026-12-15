@@ -557,6 +557,14 @@ RegisterId codeview::decodeFramePtrReg(EncodedFramePtrReg EncodedReg,
     case EncodedFramePtrReg::BasePtr:  return RegisterId::R13;
     }
     llvm_unreachable("bad encoding");
+  case CPUType::ARMNT:
+    switch (EncodedReg) {
+    case EncodedFramePtrReg::None:     return RegisterId::ARM_NOREG;
+    case EncodedFramePtrReg::StackPtr: return RegisterId::ARM_SP;
+    case EncodedFramePtrReg::FramePtr: return RegisterId::ARM_R7;
+    case EncodedFramePtrReg::BasePtr:  return RegisterId::ARM_R11;
+    }
+    llvm_unreachable("bad encoding");
   }
   return RegisterId::NONE;
 }
@@ -592,6 +600,18 @@ EncodedFramePtrReg codeview::encodeFramePtrReg(RegisterId Reg, CPUType CPU) {
     case RegisterId::RBP:
       return EncodedFramePtrReg::FramePtr;
     case RegisterId::R13:
+      return EncodedFramePtrReg::BasePtr;
+    default:
+      break;
+    }
+    break;
+  case CPUType::ARMNT:
+    switch (Reg) {
+    case RegisterId::ARM_SP:
+      return EncodedFramePtrReg::StackPtr;
+    case RegisterId::ARM_R7:
+      return EncodedFramePtrReg::FramePtr;
+    case RegisterId::ARM_R11:
       return EncodedFramePtrReg::BasePtr;
     default:
       break;
