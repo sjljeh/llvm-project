@@ -194,6 +194,8 @@ ABI_VER_MAJOR(22)
 ///   - On Windows ARM32 and ARM64, omit MSVC HFA/HVA disqualifiers for empty
 ///     fields, anonymous nested structs/unions, deleted special members, and
 ///     non-trivial move assignment (and all MSVC disqualifiers on ARM32).
+///   - On Windows ARM32, return non-variadic HFAs/HVAs indirectly via `sret`
+///     from C++ instance methods and for non-POD aggregates.
 ABI_VER_MAJOR(23)
 
 /// Conform to the underlying platform's C and C++ ABIs as closely as we can.

@@ -309,6 +309,11 @@ features cannot lower the translation-unit ABI level;
   non-trivial move assignment. `-fclang-abi-compat=23` restores the previous
   behavior.
 
+- On Windows ARM32, valid non-variadic HFAs/HVAs are now returned directly in
+  VFP registers from C++ instance methods and for non-POD aggregates that can
+  be passed in registers, matching MSVC. `-fclang-abi-compat=23` restores the
+  previous indirect return.
+
 ### AST Dumping Potentially Breaking Changes
 
 - The AST printer (`-ast-print`) now prints a floating-point literal as the
