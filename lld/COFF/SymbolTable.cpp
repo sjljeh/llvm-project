@@ -1226,14 +1226,6 @@ static int exportSourcePriority(ExportSource s) {
 // It also sets ordinals.
 void SymbolTable::fixupExports() {
   llvm::TimeTraceScope timeScope("Fixup exports");
-  // Symbol ordinals must be unique.
-  std::set<uint16_t> ords;
-  for (Export &e : exports) {
-    if (e.ordinal == 0)
-      continue;
-    if (!ords.insert(e.ordinal).second)
-      Fatal(ctx) << "duplicate export ordinal: " << e.name;
-  }
 
   for (Export &e : exports) {
     if (!e.exportAs.empty()) {
@@ -1322,6 +1314,15 @@ void SymbolTable::fixupExports() {
     }
   }
   exports = std::move(v);
+
+  // Symbol ordinals must be unique across distinct exports.
+  std::set<uint16_t> ords;
+  for (Export &e : exports) {
+    if (e.ordinal == 0)
+      continue;
+    if (!ords.insert(e.ordinal).second)
+      Fatal(ctx) << "duplicate export ordinal: " << e.name;
+  }
 
   // Sort by name.
   llvm::sort(exports, [](const Export &a, const Export &b) {
