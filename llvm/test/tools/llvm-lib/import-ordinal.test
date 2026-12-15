@@ -1,0 +1,45 @@
+Test that MSVC import libraries emit IMPORT_ORDINAL for explicit @ordinal
+exports (even without NONAME) while preserving named imports for non-ordinal
+exports.
+
+RUN: split-file %s %t.dir && cd %t.dir
+RUN: llvm-lib -machine:amd64 -def:test.def -out:test.lib
+RUN: llvm-readobj test.lib | FileCheck %s
+
+CHECK:      File: test.dll
+CHECK-NEXT: Format: COFF-import-file-x86-64
+CHECK-NEXT: Type: code
+CHECK-NEXT: Name type: name
+CHECK-NEXT: Export name: zeta
+CHECK-NEXT: Symbol: __imp_zeta
+CHECK-NEXT: Symbol: zeta
+CHECK-EMPTY:
+CHECK-NEXT: File: test.dll
+CHECK-NEXT: Format: COFF-import-file-x86-64
+CHECK-NEXT: Type: code
+CHECK-NEXT: Name type: ordinal
+CHECK-NEXT: Symbol: __imp_middle
+CHECK-NEXT: Symbol: middle
+CHECK-EMPTY:
+CHECK-NEXT: File: test.dll
+CHECK-NEXT: Format: COFF-import-file-x86-64
+CHECK-NEXT: Type: code
+CHECK-NEXT: Name type: name
+CHECK-NEXT: Export name: alpha
+CHECK-NEXT: Symbol: __imp_alpha
+CHECK-NEXT: Symbol: alpha
+CHECK-EMPTY:
+CHECK-NEXT: File: test.dll
+CHECK-NEXT: Format: COFF-import-file-x86-64
+CHECK-NEXT: Type: code
+CHECK-NEXT: Name type: ordinal
+CHECK-NEXT: Symbol: __imp_hidden
+CHECK-NEXT: Symbol: hidden
+
+#--- test.def
+LIBRARY test.dll
+EXPORTS
+  zeta
+  middle @10
+  alpha
+  hidden @11 NONAME
