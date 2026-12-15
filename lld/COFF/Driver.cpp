@@ -3055,7 +3055,13 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
 
   // Handle /highentropyva
   // link.exe leaves it off by default when the image is not large address
-  // aware.
+  // aware, and warns/rejects explicit /highentropyva on 32-bit ARMNT.
+  if (auto *arg = args.getLastArg(OPT_highentropyva, OPT_highentropyva_no)) {
+    if (arg->getOption().matches(OPT_highentropyva) && !config->mingw &&
+        config->machine == ARMNT)
+      Warn(ctx) << "/highentropyva is not compatible with "
+                << machineToStr(config->machine) << "; ignoring";
+  }
   config->highEntropyVA =
       config->is64() &&
       args.hasFlag(OPT_highentropyva, OPT_highentropyva_no,
@@ -3070,8 +3076,9 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
              << machineToStr(config->machine);
 
   if ((config->guardCF & GuardCFLevel::EHCont) && !config->mingw &&
-      config->machine == I386)
-    Err(ctx) << "/guard:ehcont is not supported on x86 [LNK1246]";
+      (config->machine == I386 || config->machine == ARMNT))
+    Err(ctx) << "/guard:ehcont is not supported on "
+             << (config->machine == I386 ? "x86" : "arm") << " [LNK1246]";
 
   bool isImportLibOnly = !args.hasArg(OPT_INPUT, OPT_wholearchive_file);
 
