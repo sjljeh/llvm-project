@@ -1802,6 +1802,9 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
 
 - Added support for MSVC `#pragma fp_contract(on|off)` under `-fms-extensions`.
 
+- Added support for MSVC `#pragma loop(no_vector | ivdep | hint_parallel)` under
+  `-fms-extensions`.
+
 #### LoongArch Support
 
 - `loongarch32-*-none-elf` and `loongarch64-*-none-elf` targets now use the
