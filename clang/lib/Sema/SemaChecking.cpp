@@ -1785,6 +1785,15 @@ void Sema::checkFortifiedLibcArgument(FunctionDecl *FD, CallExpr *TheCall) {
       << ExtraStr;
 }
 
+static bool isWithinCXXCatchScope(Scope *S) {
+  while (S && !S->isFunctionScope()) {
+    if (S->isCatchScope())
+      return true;
+    S = S->getParent();
+  }
+  return false;
+}
+
 static bool BuiltinSEHScopeCheck(Sema &SemaRef, CallExpr *TheCall,
                                  Scope::ScopeFlags NeededScopeFlags,
                                  unsigned DiagID) {
@@ -3584,6 +3593,15 @@ Sema::CheckBuiltinFunctionCall(FunctionDecl *FDecl, unsigned BuiltinID,
     if (BuiltinPrefetch(TheCall))
       return ExprError();
     break;
+  case Builtin::BIalloca:
+  case Builtin::BI_alloca:
+    if (Context.getTargetInfo().getCXXABI().isMicrosoft() &&
+        getLangOpts().CXXExceptions && isWithinCXXCatchScope(getCurScope())) {
+      Diag(TheCall->getBeginLoc(), diag::err_ms_alloca_in_catch)
+          << TheCall->getDirectCallee();
+      return ExprError();
+    }
+    break;
   case Builtin::BI__builtin_alloca_with_align:
   case Builtin::BI__builtin_alloca_with_align_uninitialized:
     if (BuiltinAllocaWithAlign(TheCall))
@@ -3591,6 +3609,12 @@ Sema::CheckBuiltinFunctionCall(FunctionDecl *FDecl, unsigned BuiltinID,
     [[fallthrough]];
   case Builtin::BI__builtin_alloca:
   case Builtin::BI__builtin_alloca_uninitialized:
+    if (Context.getTargetInfo().getCXXABI().isMicrosoft() &&
+        getLangOpts().CXXExceptions && isWithinCXXCatchScope(getCurScope())) {
+      Diag(TheCall->getBeginLoc(), diag::err_ms_alloca_in_catch)
+          << TheCall->getDirectCallee();
+      return ExprError();
+    }
     Diag(TheCall->getBeginLoc(), diag::warn_alloca)
         << TheCall->getDirectCallee();
     if (getLangOpts().OpenCL) {
