@@ -1335,9 +1335,55 @@ void SymbolTable::assignExportOrdinals() {
   uint32_t max = 0;
   for (Export &e : exports)
     max = std::max(max, (uint32_t)e.ordinal);
-  for (Export &e : exports)
-    if (e.ordinal == 0)
-      e.ordinal = ++max;
+  if (ctx.config.mingw) {
+    for (Export &e : exports)
+      if (e.ordinal == 0)
+        e.ordinal = ++max;
+  } else {
+    // link.exe gives the exports without an ordinal (in name order) the free
+    // ordinals from the lowest one given (or 1) up, filling gaps first.
+    uint32_t base = std::numeric_limits<uint32_t>::max();
+    for (Export &e : exports)
+      if (e.ordinal)
+        base = std::min(base, (uint32_t)e.ordinal);
+    if (base == std::numeric_limits<uint32_t>::max())
+      base = 1;
+    DenseSet<uint32_t> used;
+    for (Export &e : exports)
+      if (e.ordinal)
+        used.insert(e.ordinal);
+    // For ARM64EC, link.exe orders them by the names as given to /export
+    // instead (E in /export:E=N, or else N), so mangled functions ("#func")
+    // come before data.
+    SmallVector<std::pair<StringRef, Export *>, 0> pending;
+    for (Export &e : exports) {
+      if (e.ordinal)
+        continue;
+      StringRef key = e.exportName;
+      if (isEC())
+        key = e.extName.empty() ? e.name : e.extName;
+      pending.emplace_back(key, &e);
+    }
+    if (isEC())
+      llvm::stable_sort(pending,
+                        [](auto &a, auto &b) { return a.first < b.first; });
+    constexpr uint32_t maxOrd = std::numeric_limits<uint16_t>::max();
+    if (base <= maxOrd) {
+      uint32_t rangeLen = maxOrd - base + 1;
+      uint32_t freeInRange = rangeLen > used.size() ? rangeLen - used.size() : 0;
+      if (pending.size() > freeInRange) {
+        uint32_t deficit = pending.size() - freeInRange;
+        base = base > deficit ? base - deficit : 1;
+      }
+    }
+    uint32_t next = base;
+    for (auto &[key, e] : pending) {
+      while (used.contains(next))
+        ++next;
+      max = std::max(max, next);
+      e->ordinal = next++;
+    }
+  }
   if (max > std::numeric_limits<uint16_t>::max())
     Fatal(ctx) << "too many exported symbols (got " << max << ", max "
                << Twine(std::numeric_limits<uint16_t>::max()) << ")";
