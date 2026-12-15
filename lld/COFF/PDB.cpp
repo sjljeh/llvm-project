@@ -12,6 +12,7 @@
 #include "Config.h"
 #include "DebugTypes.h"
 #include "Driver.h"
+#include "MapFile.h"
 #include "SymbolTable.h"
 #include "Symbols.h"
 #include "TypeMerger.h"
@@ -44,6 +45,7 @@
 #include "llvm/Object/COFF.h"
 #include "llvm/Object/CVDebugRecord.h"
 #include "llvm/Support/CRC.h"
+#include "llvm/Support/Compression.h"
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/Path.h"
@@ -1364,6 +1366,29 @@ void PDBLinker::addNamedStreams() {
           exitOnErr(builder.addNamedStream("sourcelink$2", ""));
         ctx.driver.takeBuffer(std::move(data));
       }
+    }
+  }
+
+  if (ctx.config.pdbInjectMapFile &&
+      !ctx.config.namedStreams.count("/CompressedMapFile")) {
+    if (!llvm::compression::zstd::isAvailable()) {
+      Err(ctx) << "/pdbinject:mapfile requires LLVM to be built with zstd";
+    } else {
+      std::string mapContent = formatMapFile(ctx);
+      SmallVector<uint8_t, 0> compressed;
+      llvm::compression::zstd::compress(arrayRefFromStringRef(mapContent),
+                                        compressed);
+      std::string streamData;
+      streamData.resize(32 + compressed.size());
+      uint8_t *hdr = reinterpret_cast<uint8_t *>(streamData.data());
+      memcpy(hdr, "SLPM", 4);
+      support::endian::write32le(hdr + 4, 1);   // version
+      support::endian::write32le(hdr + 8, 1);   // algorithm (zstd)
+      support::endian::write32le(hdr + 12, 32); // header size
+      support::endian::write64le(hdr + 16, compressed.size());
+      support::endian::write64le(hdr + 24, mapContent.size());
+      memcpy(hdr + 32, compressed.data(), compressed.size());
+      exitOnErr(builder.addNamedStream("/CompressedMapFile", streamData));
     }
   }
 }
