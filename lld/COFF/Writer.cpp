@@ -1563,6 +1563,14 @@ void Writer::assignOutputSectionIndices() {
     ++idx;
   }
 
+  // The merged TLS template keeps its own base for section-relative
+  // relocations, within the section it was merged into.
+  if (OutputSection *tls = ctx.tlsTemplateSection) {
+    OutputSection *host = ctx.getOutputSection(ctx.tlsTemplateStart);
+    tls->header.VirtualAddress = ctx.tlsTemplateStart->getRVA();
+    tls->sectionIndex = host ? host->sectionIndex : 0;
+  }
+
   // Merge chunks are containers of chunks, so assign those an output section
   // too.
   for (MergeChunk *mc : ctx.mergeChunkInstances)
@@ -1753,6 +1761,23 @@ void Writer::mergeSection(const std::map<StringRef, StringRef>::value_type &p) {
   OutputSection *to = findSection(toSection);
   if (!from)
     return;
+  // Preserve TLS template alignment and template-relative SECREL base whenever
+  // .tls is merged into another section.
+  if (p.first == ".tls" && to && !from->chunks.empty()) {
+    // Align the start of the merged TLS template to the maximum alignment of
+    // its chunks so template-relative (SECREL) offsets preserve every TLS
+    // variable's alignment after the loader copies the template into an
+    // aligned runtime block.
+    uint32_t maxAlign = 1;
+    for (Chunk *c : from->chunks)
+      maxAlign = std::max(maxAlign, c->getAlignment());
+    if (from->chunks.front()->getAlignment() < maxAlign)
+      from->chunks.front()->setAlignment(maxAlign);
+    ctx.mergedTlsChunks.insert(from->chunks.begin(), from->chunks.end());
+    ctx.tlsTemplateStart = from->chunks.front();
+    ctx.tlsTemplateSection =
+        make<OutputSection>(".tls", from->header.Characteristics);
+  }
   if (!to) {
     from->name = toSection;
     return;
@@ -3098,10 +3123,12 @@ PartialSection *Writer::findPartialSection(StringRef name, uint32_t outChars) {
 void Writer::fixTlsAlignment(SymbolTable &symtab) {
   Defined *tlsSym =
       dyn_cast_or_null<Defined>(symtab.findUnderscore("_tls_used"));
-  if (!tlsSym)
+  if (!tlsSym || !tlsSym->getChunk())
     return;
 
   OutputSection *sec = ctx.getOutputSection(tlsSym->getChunk());
+  if (!sec)
+    return;
   assert(sec && tlsSym->getRVA() >= sec->getRVA() &&
          "no output section for _tls_used");
 
