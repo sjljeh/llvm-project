@@ -4,6 +4,40 @@
 .text
 .seh_unwindversion 3
 
+// Matching ops with different IpOffsetOfLastInstruction must not inherit.
+diff_lastinst:
+    .seh_proc diff_lastinst
+    .seh_pushreg %rbx
+    pushq %rbx
+    .seh_endprologue
+    testl %ecx, %ecx
+    je .Lshort
+    .seh_startepilogue
+    .seh_pushreg %rbx
+    popq %rbx
+    nop
+    nop
+    nop
+    .seh_endepilogue
+    retq
+.Lshort:
+    .seh_startepilogue
+    .seh_pushreg %rbx
+    popq %rbx
+    .seh_endepilogue
+    retq
+    .seh_endproc
+
+// CHECK-LABEL: StartAddress: diff_lastinst
+// CHECK:       Version: 3
+// CHECK:       NumberOfEpilogs: 2
+// CHECK:       Epilog [0] {
+// CHECK:         NumberOfOps: 1
+// CHECK:         IpOffsetOfLastInstruction: 0x1
+// CHECK:       Epilog [1] {
+// CHECK:         NumberOfOps: 1
+// CHECK:         IpOffsetOfLastInstruction: 0x4
+
 // SAVE_XMM128 boundary at 1048560 (0xFFFF0) vs 1048576 (0x100000).
 savexmm_boundary:
     .seh_proc savexmm_boundary
