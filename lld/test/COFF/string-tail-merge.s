@@ -31,7 +31,7 @@ main:
 .8byte "??_C@overaligned_string_literal"
 
 # CHECK: Contents of section .rdata:
-# CHECK-NEXT:  140002000 68656c6c 6f20776f 726c6400 6f826ca4  hello world.o.l.
+# CHECK-NEXT:  140002000 68656c6c 6f20776f 726c6400 6f826c64  hello world.o.ld
 # CHECK-NEXT:  140002010 0068656c 6c6f2077 6f726c64 00006865  .hello world..he
 # CHECK-NEXT:  140002020 6c6c6f20 776f726c 64006800 65006c00  llo world.h.e.l.
 # CHECK-NEXT:  140002030 6c006f00 20007700 6f007200 6c006400  l.o. .w.o.r.l.d.
@@ -42,7 +42,7 @@ main:
 # NOSTM-NEXT:  140002010 64006800 65006c00 6c006f00 20007700  d.h.e.l.l.o. .w.
 # NOSTM-NEXT:  140002020 6f007200 6c006400 00007700 6f007200  o.r.l.d...w.o.r.
 # NOSTM-NEXT:  140002030 6c006400 00006865 6c6c6f20 776f726c  l.d...hello worl
-# NOSTM-NEXT:  140002040 64006f82 6ca40000 68656c6c 6f20776f  d.o.l...hello wo
+# NOSTM-NEXT:  140002040 64006f82 6c640000 68656c6c 6f20776f  d.o.ld..hello wo
 # NOSTM-NEXT:  140002050 726c6400                             rld.
 
 .section .rdata,"dr",discard,"??_C@_0M@LACCCNMM@hello?5world?$AA@"
@@ -96,7 +96,7 @@ main:
 .section .rdata,"dr",discard,"??_C@string_literal_with_relocs"
 .globl "??_C@string_literal_with_relocs"
 "??_C@string_literal_with_relocs":
-.4byte main + 111 + (114 << 8) + (108 << 16) + (100 << 24) # main + "orld"
+.4byte main@IMGREL + 111 + (114 << 8) + (108 << 16) + (100 << 24) # main + "orld"
 .byte 0
 
 .section .rdata,"dr",discard,"??_C@overaligned_string_literal"
