@@ -135,6 +135,7 @@ class LLVM_LIBRARY_VISIBILITY AArch64TargetInfo : public TargetInfo {
 
 protected:
   std::string ABI;
+  const llvm::AArch64::ArchInfo *getArchInfo() const { return ArchInfo; }
 
 public:
   AArch64TargetInfo(const llvm::Triple &Triple, const TargetOptions &Opts);
