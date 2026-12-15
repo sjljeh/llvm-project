@@ -2736,6 +2736,17 @@ MicrosoftRecordLayoutBuilder::getAdjustedElementInfo(
   auto TInfo =
       Context.getTypeInfoInChars(FD->getType()->getUnqualifiedDesugaredType());
   ElementInfo Info{TInfo.Width, TInfo.Align, CharUnits::Zero()};
+  // On 32-bit Windows ARM, multi-slot member pointers have 4-byte type and
+  // parameter alignment, but MSVC aligns fields (and arrays) of multi-slot
+  // member pointers to 8 bytes inside records.
+  if (const auto *MPT = FD->getType()
+                            ->getBaseElementTypeUnsafe()
+                            ->getAs<MemberPointerType>()) {
+    const llvm::Triple &TT = Context.getTargetInfo().getTriple();
+    if (TT.isArch32Bit() && TT.getArch() != llvm::Triple::x86 &&
+        Context.getTypeSize(MPT) > Context.getTargetInfo().getIntWidth())
+      Info.Alignment = std::max(Info.Alignment, CharUnits::fromQuantity(8));
+  }
   // Respect align attributes on the field.
   CharUnits DirectFieldAlignment =
       Context.toCharUnitsFromBits(FD->getMaxAlignment());
