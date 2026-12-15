@@ -3132,19 +3132,31 @@ RValue CIRGenFunction::emitBuiltinExpr(const GlobalDecl &gd, unsigned builtinID,
   case Builtin::BI_InterlockedXor8:
   case Builtin::BI_InterlockedXor16:
   case Builtin::BI_InterlockedXor:
+  case Builtin::BI_bittest16:
   case Builtin::BI_bittest64:
   case Builtin::BI_bittest:
+  case Builtin::BI_bittestandcomplement16:
   case Builtin::BI_bittestandcomplement64:
   case Builtin::BI_bittestandcomplement:
+  case Builtin::BI_bittestandreset16:
   case Builtin::BI_bittestandreset64:
   case Builtin::BI_bittestandreset:
+  case Builtin::BI_bittestandset16:
   case Builtin::BI_bittestandset64:
   case Builtin::BI_bittestandset:
+  case Builtin::BI_interlockedbittestandreset16:
+  case Builtin::BI_interlockedbittestandreset16_acq:
+  case Builtin::BI_interlockedbittestandreset16_rel:
+  case Builtin::BI_interlockedbittestandreset16_nf:
   case Builtin::BI_interlockedbittestandreset:
   case Builtin::BI_interlockedbittestandreset64:
   case Builtin::BI_interlockedbittestandreset64_acq:
   case Builtin::BI_interlockedbittestandreset64_rel:
   case Builtin::BI_interlockedbittestandreset64_nf:
+  case Builtin::BI_interlockedbittestandset16:
+  case Builtin::BI_interlockedbittestandset16_acq:
+  case Builtin::BI_interlockedbittestandset16_rel:
+  case Builtin::BI_interlockedbittestandset16_nf:
   case Builtin::BI_interlockedbittestandset64:
   case Builtin::BI_interlockedbittestandset64_acq:
   case Builtin::BI_interlockedbittestandset64_rel:
