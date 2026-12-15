@@ -308,6 +308,8 @@ private:
   void createDynamicRelocs();
 
   uint32_t getSizeOfInitializedData();
+  uint32_t getSizeOfUninitializedData();
+  uint32_t getSectionSizeForHeader(OutputSection *s);
 
   void prepareLoadConfig();
   template <typename T>
@@ -2121,11 +2123,29 @@ template <typename PEHeaderTy> void Writer::writeHeader() {
   if (config->terminalServerAware)
     pe->DLLCharacteristics |= IMAGE_DLL_CHARACTERISTICS_TERMINAL_SERVER_AWARE;
   pe->NumberOfRvaAndSize = numberOfDataDirectory;
-  if (textSec->getVirtualSize()) {
-    pe->BaseOfCode = textSec->getRVA();
-    pe->SizeOfCode = textSec->getRawSize();
+  // Like link.exe, SizeOfCode covers every code section, BaseOfCode is the
+  // first of them and the PE32 BaseOfData is the first section after code
+  // (or the end of the image if there is none).
+  for (OutputSection *sec : ctx.outputSections) {
+    if (!(sec->header.Characteristics & IMAGE_SCN_CNT_CODE) ||
+        !sec->getVirtualSize())
+      continue;
+    if (!pe->BaseOfCode)
+      pe->BaseOfCode = sec->getRVA();
+    pe->SizeOfCode += getSectionSizeForHeader(sec);
+  }
+  if constexpr (std::is_same_v<PEHeaderTy, pe32_header>) {
+    pe->BaseOfData = sizeOfImage;
+    for (OutputSection *sec : ctx.outputSections) {
+      if (!(sec->header.Characteristics & IMAGE_SCN_CNT_CODE) &&
+          sec->getVirtualSize()) {
+        pe->BaseOfData = sec->getRVA();
+        break;
+      }
+    }
   }
   pe->SizeOfInitializedData = getSizeOfInitializedData();
+  pe->SizeOfUninitializedData = getSizeOfUninitializedData();
 
   // Write data directory
   assert(!ctx.config.is64() ||
@@ -3058,11 +3078,29 @@ OutputSection *Writer::findSection(StringRef name) {
   return nullptr;
 }
 
+// Like link.exe, count each section's virtual size rounded up to the file
+// alignment, so that, e.g., a .data holding only merged .bss counts.
+uint32_t Writer::getSectionSizeForHeader(OutputSection *s) {
+  if (ctx.config.mingw)
+    return s->getRawSize();
+  return alignTo(s->getVirtualSize(), ctx.config.fileAlign);
+}
+
 uint32_t Writer::getSizeOfInitializedData() {
   uint32_t res = 0;
   for (OutputSection *s : ctx.outputSections)
     if (s->header.Characteristics & IMAGE_SCN_CNT_INITIALIZED_DATA)
-      res += s->getRawSize();
+      res += getSectionSizeForHeader(s);
+  return res;
+}
+
+uint32_t Writer::getSizeOfUninitializedData() {
+  uint32_t res = 0;
+  if (ctx.config.mingw)
+    return res;
+  for (OutputSection *s : ctx.outputSections)
+    if (s->header.Characteristics & IMAGE_SCN_CNT_UNINITIALIZED_DATA)
+      res += getSectionSizeForHeader(s);
   return res;
 }
 
