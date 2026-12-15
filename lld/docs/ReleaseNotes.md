@@ -99,6 +99,8 @@ from the [LLVM releases web site](https://llvm.org/releases/).
   relocations.
 * Under `/kernel`, `lld-link` now warns (`LNK4257`) on object files not
   compiled with `/kernel`.
+* `lld-link` now warns (`LNK4078`) when multiple output sections share a name
+  with different attributes.
 
 ### MinGW Improvements
 

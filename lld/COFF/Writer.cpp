@@ -22,6 +22,7 @@
 #include "lld/Common/Timer.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/BinaryFormat/COFF.h"
 #include "llvm/DebugInfo/PDB/Native/RawTypes.h"
@@ -1253,6 +1254,24 @@ void Writer::createSections() {
       sec->addChunk(c);
 
     sec->addContributingPartialSection(pSec);
+  }
+
+  // Like link.exe (LNK4078), point out input sections of the same name that
+  // end up in different output sections because their attributes differ.
+  if (!ctx.config.mingw) {
+    StringMap<OutputSection *> seen;
+    for (OutputSection *sec : ctx.outputSections) {
+      if (sec->chunks.empty())
+        continue;
+      auto [it, inserted] = seen.try_emplace(sec->name, sec);
+      if (!inserted &&
+          it->second->header.Characteristics != sec->header.Characteristics)
+        Warn(ctx, 4078) << "multiple '" << sec->name
+                        << "' sections found with different attributes (0x"
+                        << llvm::utohexstr(sec->header.Characteristics,
+                                           /*LowerCase=*/false)
+                        << ")";
+    }
   }
 
   if (ctx.hybridSymtab) {
