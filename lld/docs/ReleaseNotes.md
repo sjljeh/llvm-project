@@ -103,6 +103,8 @@ from the [LLVM releases web site](https://llvm.org/releases/).
   with different attributes.
 * PE optional header `BaseOfCode`, `SizeOfCode`, `BaseOfData`, and
   `SizeOfUninitializedData` are now computed across all matching sections.
+* Added support for `.def` `SECTIONS` directives, `/def` export precedence over
+  `/export`, and `LNK4017`/`LNK4197` warnings.
 
 ### MinGW Improvements
 

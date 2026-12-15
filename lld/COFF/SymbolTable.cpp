@@ -1284,7 +1284,7 @@ void SymbolTable::fixupExports() {
       continue;
     }
     Export *existing = pair.first->second.first;
-    if (e == *existing || e.name != existing->name)
+    if (e == *existing)
       continue;
     // If the existing export comes from .OBJ directives, we are allowed to
     // overwrite it with /DEF: or /EXPORT without any warning, as MSVC link.exe
@@ -1305,14 +1305,20 @@ void SymbolTable::fixupExports() {
       // without warning.
       continue;
     }
+    // If two exports refer to the same underlying symbol via different names
+    // (e.g. mangled vs unmangled) with matching attributes, ignore silently.
+    if (e.name != existing->name && e.sym && e.sym == existing->sym &&
+        e.ordinal == existing->ordinal && e.noname == existing->noname &&
+        e.data == existing->data && e.isPrivate == existing->isPrivate)
+      continue;
 
     if (existing->source == e.source) {
-      Warn(ctx) << "duplicate " << exportSourceName(existing->source)
-                << " option: " << e.name;
+      Warn(ctx, 4197) << "duplicate " << exportSourceName(existing->source)
+                      << " option: " << e.name;
     } else {
-      Warn(ctx) << "duplicate export: " << e.name << " first seen in "
-                << exportSourceName(existing->source) << ", now in "
-                << exportSourceName(e.source);
+      Warn(ctx, 4197) << "duplicate export: " << e.name << " first seen in "
+                      << exportSourceName(existing->source) << ", now in "
+                      << exportSourceName(e.source);
     }
   }
   exports = std::move(v);
@@ -1348,6 +1354,16 @@ void SymbolTable::parseModuleDefs(StringRef path) {
 
   // Include in /reproduce: output if applicable.
   ctx.driver.takeBuffer(std::move(mb));
+
+  for (const std::string &w : m.Warnings)
+    Warn(ctx, 4017) << w;
+
+  for (const COFFSectionAttribute &sec : m.Sections) {
+    auto &attr = ctx.config.defSection[saver().save(sec.Name)];
+    attr.set = (attr.set & ~sec.Clear) | sec.Set;
+    attr.clear = (attr.clear & ~sec.Set) | sec.Clear;
+    attr.hasAttrs = true;
+  }
 
   if (ctx.config.outputFile.empty())
     ctx.config.outputFile = std::string(saver().save(m.OutputFile));
