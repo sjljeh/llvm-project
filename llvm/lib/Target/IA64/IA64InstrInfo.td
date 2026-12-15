@@ -2198,7 +2198,8 @@ let hasSideEffects = 1, Constraints = "@earlyclobber $dst",
                                  [(set GR:$dst, (IA64urem64 GR:$lhs, GR:$rhs))]>;
 }
 let hasSideEffects = 1, Constraints = "@earlyclobber $dstQ,@earlyclobber $dstR",
-    Defs = [F6, F7, F11, F12, F13, F14, F15, P6, P15], SchedRW = [WriteFPRec] in {
+    Defs = [F6, F7, F11, F12, F13, F14, F15, P6, P15],
+    SchedRW = [WriteFPRec, WriteDivRem2] in {
   def PSEUDO_SDIVREM32 : IA64Pseudo<(outs GR:$dstQ, GR:$dstR),
                                     (ins GR:$lhs, GR:$rhs), "",
                                     [(set GR:$dstQ, GR:$dstR,
@@ -2210,7 +2211,7 @@ let hasSideEffects = 1, Constraints = "@earlyclobber $dstQ,@earlyclobber $dstR",
 }
 let hasSideEffects = 1, Constraints = "@earlyclobber $dstQ,@earlyclobber $dstR",
     Defs = [F6, F7, F10, F11, F12, F13, F14, F15, P6, P15],
-    SchedRW = [WriteFPRec] in {
+    SchedRW = [WriteFPRec, WriteDivRem2] in {
   def PSEUDO_SDIVREM64 : IA64Pseudo<(outs GR:$dstQ, GR:$dstR),
                                     (ins GR:$lhs, GR:$rhs), "",
                                     [(set GR:$dstQ, GR:$dstR,
