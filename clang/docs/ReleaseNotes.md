@@ -249,6 +249,11 @@ features cannot lower the translation-unit ABI level;
   `-Xclang -faddress-space-map-mangling=yes` in the device compilation keeps
   the old names.
 
+- Under `-fms-compatibility-version=19.52` (MSVC 14.52) and later, C
+  flexible-array-only structs now have `sizeof` equal to their alignment
+  (minimum 1 byte), matching MSVC, while preserving the 4-byte minimum for
+  earlier MSVC compatibility versions.
+
 ### AST Dumping Potentially Breaking Changes
 
 - The AST printer (`-ast-print`) now prints a floating-point literal as the
