@@ -1,3 +1,5 @@
 # RUN: lld-link /help | FileCheck %s
 
 CHECK: OVERVIEW: LLVM Linker
+CHECK-DAG: /driver:wdm{{.*}}IMAGE_DLL_CHARACTERISTICS_WDM_DRIVER
+CHECK-DAG: /driver:uponly{{.*}}IMAGE_FILE_UP_SYSTEM_ONLY
