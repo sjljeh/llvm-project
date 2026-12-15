@@ -32,6 +32,7 @@
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/Parallel.h"
 #include "llvm/Support/RandomNumberGenerator.h"
+#include "llvm/Support/SHA256.h"
 #include "llvm/Support/TimeProfiler.h"
 #include "llvm/Support/xxhash.h"
 #include <algorithm>
@@ -88,32 +89,22 @@ namespace {
 class DebugDirectoryChunk : public NonSectionChunk {
 public:
   DebugDirectoryChunk(const COFFLinkerContext &c,
-                      const std::vector<std::pair<COFF::DebugType, Chunk *>> &r,
-                      bool writeRepro)
-      : records(r), writeRepro(writeRepro), ctx(c) {}
+                      const std::vector<std::pair<COFF::DebugType, Chunk *>> &r)
+      : records(r), ctx(c) {}
 
   size_t getSize() const override {
-    return (records.size() + int(writeRepro)) * sizeof(debug_directory);
+    return records.size() * sizeof(debug_directory);
   }
 
   void writeTo(uint8_t *b) const override {
     auto *d = reinterpret_cast<debug_directory *>(b);
 
-    for (const std::pair<COFF::DebugType, Chunk *>& record : records) {
+    for (const std::pair<COFF::DebugType, Chunk *> &record : records) {
       Chunk *c = record.second;
       const OutputSection *os = ctx.getOutputSection(c);
       uint64_t offs = os->getFileOff() + (c->getRVA() - os->getRVA());
       fillEntry(d, record.first, c->getSize(), c->getRVA(), offs);
       ++d;
-    }
-
-    if (writeRepro) {
-      // FIXME: The COFF spec allows either a 0-sized entry to just say
-      // "the timestamp field is really a hash", or a 4-byte size field
-      // followed by that many bytes containing a longer hash (with the
-      // lowest 4 bytes usually being the timestamp in little-endian order).
-      // Consider storing the full 8 bytes computed by xxh3_64bits here.
-      fillEntry(d, COFF::IMAGE_DEBUG_TYPE_REPRO, 0, 0, 0);
     }
   }
 
@@ -155,8 +146,23 @@ private:
 
   mutable std::vector<support::ulittle32_t *> timeDateStamps;
   const std::vector<std::pair<COFF::DebugType, Chunk *>> &records;
-  bool writeRepro;
   const COFFLinkerContext &ctx;
+};
+
+class ReproDebugRecordChunk : public NonSectionChunk {
+public:
+  ReproDebugRecordChunk() { setAlignment(4); }
+
+  size_t getSize() const override { return 36; }
+
+  void writeTo(uint8_t *b) const override {
+    // Zero-initialized prior to hashing; backfilled in Writer::writeBuildId.
+    data = b;
+    memset(b, 0, 36);
+    write32le(b, 32);
+  }
+
+  mutable uint8_t *data = nullptr;
 };
 
 class CVDebugRecordChunk : public NonSectionChunk {
@@ -325,6 +331,7 @@ private:
   DebugDirectoryChunk *debugDirectory = nullptr;
   std::vector<std::pair<COFF::DebugType, Chunk *>> debugRecords;
   CVDebugRecordChunk *buildId = nullptr;
+  ReproDebugRecordChunk *reproRecord = nullptr;
   ArrayRef<uint8_t> sectionTable;
 
   // List of Arm64EC export thunks.
@@ -1312,8 +1319,7 @@ void Writer::createMiscChunks() {
       config->repro || config->cetCompat || config->cetCompatStrict ||
       config->cetCompatIpValidationRelaxed ||
       config->cetCompatDynamicApisInProcOnly || config->hotpatchCompat) {
-    debugDirectory =
-        make<DebugDirectoryChunk>(ctx, debugRecords, config->repro);
+    debugDirectory = make<DebugDirectoryChunk>(ctx, debugRecords);
     debugDirectory->setAlignment(4);
     debugInfoSec->addChunk(debugDirectory);
   }
@@ -1352,6 +1358,11 @@ void Writer::createMiscChunks() {
     debugRecords.emplace_back(
         COFF::IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS,
         make<ExtendedDllCharacteristicsChunk>(ex_characteristics_flags));
+  }
+
+  if (config->repro) {
+    reproRecord = make<ReproDebugRecordChunk>();
+    debugRecords.emplace_back(COFF::IMAGE_DEBUG_TYPE_REPRO, reproRecord);
   }
 
   // Align and add each chunk referenced by the debug data directory.
@@ -2794,15 +2805,45 @@ void Writer::writeBuildId() {
       buffer->getBufferSize());
 
   uint32_t timestamp = config->timestamp;
-  uint64_t hash = 0;
 
-  if (config->repro || generateSyntheticBuildId)
-    hash = xxh3_64bits(outputFileData);
+  if (config->repro) {
+    // Mask PDBAge from the PE reproducibility hash so that incrementing PDBAge
+    // does not alter PE TimeDateStamp or the Repro debug directory payload.
+    uint32_t savedAge = 0;
+    bool maskAge =
+        buildId && buildId->buildId &&
+        buildId->buildId->Signature.CVSignature == OMF::Signature::PDB70;
+    if (maskAge) {
+      savedAge = buildId->buildId->PDB70.Age;
+      buildId->buildId->PDB70.Age = 0;
+    }
 
-  if (config->repro)
-    timestamp = static_cast<uint32_t>(hash);
+    std::array<uint8_t, 32> reproHash = SHA256::hash(
+        ArrayRef<uint8_t>(buffer->getBufferStart(), buffer->getBufferSize()));
 
-  if (generateSyntheticBuildId) {
+    if (maskAge)
+      buildId->buildId->PDB70.Age = savedAge;
+
+    if (generateSyntheticBuildId) {
+      buildId->buildId->PDB70.CVSignature = OMF::Signature::PDB70;
+      buildId->buildId->PDB70.Age = 1;
+      memcpy(buildId->buildId->PDB70.Signature, reproHash.data(), 16);
+    } else if (buildId && buildId->buildId &&
+               buildId->buildId->Signature.CVSignature ==
+                   OMF::Signature::PDB70) {
+      // Match link.exe: bytes [0..15] of the 32-byte Repro hash equal PDBGUID.
+      memcpy(reproHash.data(), buildId->buildId->PDB70.Signature, 16);
+    }
+
+    // Match link.exe: bytes [28..31] equal PE TimeDateStamp (little-endian).
+    timestamp = read32le(&reproHash[28]);
+
+    if (reproRecord && reproRecord->data) {
+      write32le(reproRecord->data, 32);
+      memcpy(reproRecord->data + 4, reproHash.data(), 32);
+    }
+  } else if (generateSyntheticBuildId) {
+    uint64_t hash = xxh3_64bits(outputFileData);
     buildId->buildId->PDB70.CVSignature = OMF::Signature::PDB70;
     buildId->buildId->PDB70.Age = 1;
     memcpy(buildId->buildId->PDB70.Signature, &hash, 8);
