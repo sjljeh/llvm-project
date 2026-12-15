@@ -250,6 +250,8 @@ struct Configuration {
 
   // Used for /section=.name,{DEKPRSW} to set section attributes.
   std::map<StringRef, SectionAttributes> section;
+  // Used for SECTIONS directives in .def files (overrides /section:).
+  std::map<StringRef, SectionAttributes> defSection;
   // Used for /sectionlayout: to layout sections in specified order.
   std::map<std::string, int> sectionOrder;
 

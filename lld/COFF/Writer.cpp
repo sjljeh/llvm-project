@@ -1874,9 +1874,12 @@ void Writer::mergeSections() {
     OutputSection *target = findSection(toSection);
     uint32_t permissions =
         target ? target->getPermissions() : bssSec->getPermissions();
-    auto secIt = ctx.config.section.find(toSection);
-    if (secIt != ctx.config.section.end())
+    if (auto secIt = ctx.config.section.find(toSection);
+        secIt != ctx.config.section.end())
       permissions = secIt->second.apply(permissions);
+    if (auto defSecIt = ctx.config.defSection.find(toSection);
+        defSecIt != ctx.config.defSection.end())
+      permissions = defSecIt->second.apply(permissions);
     if (!(permissions & IMAGE_SCN_MEM_SHARED))
       mergeSection({it->first, toSection});
   }
@@ -2708,6 +2711,13 @@ void Writer::setSectionPermissions() {
     rsrcSec->setPermissions(rsrcSec->getPermissions() |
                             IMAGE_SCN_MEM_DISCARDABLE);
   for (auto &p : ctx.config.section) {
+    StringRef name = p.first;
+    const auto &perm = p.second;
+    for (OutputSection *sec : ctx.outputSections)
+      if (sec->name == name)
+        sec->setPermissions(perm.apply(sec->getPermissions()));
+  }
+  for (auto &p : ctx.config.defSection) {
     StringRef name = p.first;
     const auto &perm = p.second;
     for (OutputSection *sec : ctx.outputSections)
