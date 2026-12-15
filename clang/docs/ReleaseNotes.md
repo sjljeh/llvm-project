@@ -1864,6 +1864,10 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
 - `clang-cl /arm64EC` now upgrades `--target=aarch64-*-windows-msvc` to
   `arm64ec`.
 
+- Clang now predefines `_CMMN_INTRIN_FUNC=1` and `_M_ARM64_EXTENSION` on Windows
+  ARM64/ARM64EC, and `ARM64X_INTRINSICS_FUNCTIONS=1` and `_M_AMD64=1` on
+  ARM64EC.
+
 #### LoongArch Support
 
 - `loongarch32-*-none-elf` and `loongarch64-*-none-elf` targets now use the

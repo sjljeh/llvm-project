@@ -108,22 +108,28 @@
 // RUN: %clang_cc1 -triple aarch64-windows %s -E -dM -o - \
 // RUN:   | FileCheck -match-full-lines %s --check-prefix=CHECK-ARM64-WIN
 
+// CHECK-ARM64-WIN-NOT: #define ARM64X_INTRINSICS_FUNCTIONS 1
 // CHECK-ARM64-WIN-NOT: #define WIN32 1
 // CHECK-ARM64-WIN-NOT: #define WIN64 1
 // CHECK-ARM64-WIN-NOT: #define WINNT 1
+// CHECK-ARM64-WIN: #define _CMMN_INTRIN_FUNC 1
 // CHECK-ARM64-WIN: #define _M_ARM64 1
+// CHECK-ARM64-WIN: #define _M_ARM64_EXTENSION 80
 // CHECK-ARM64-WIN: #define _WIN32 1
 // CHECK-ARM64-WIN: #define _WIN64 1
 
 // RUN: %clang_cc1 -triple arm64ec-windows %s -E -dM -o - \
 // RUN:   | FileCheck -match-full-lines %s --check-prefix=CHECK-ARM64EC-WIN
 
+// CHECK-ARM64EC-WIN: #define ARM64X_INTRINSICS_FUNCTIONS 1
 // CHECK-ARM64EC-WIN-NOT: #define WIN32 1
 // CHECK-ARM64EC-WIN-NOT: #define WIN64 1
 // CHECK-ARM64EC-WIN-NOT: #define WINNT 1
+// CHECK-ARM64EC-WIN: #define _CMMN_INTRIN_FUNC 1
 // CHECK-ARM64EC-WIN-NOT: #define _M_ARM64 1
-// CHECK-ARM64EC-WIN: #define _M_AMD64 100
+// CHECK-ARM64EC-WIN: #define _M_AMD64 1
 // CHECK-ARM64EC-WIN: #define _M_ARM64EC 1
+// CHECK-ARM64EC-WIN: #define _M_ARM64_EXTENSION 80
 // CHECK-ARM64EC-WIN: #define _M_X64 100
 // CHECK-ARM64EC-WIN: #define _WIN32 1
 // CHECK-ARM64EC-WIN: #define _WIN64 1
