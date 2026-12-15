@@ -39,12 +39,70 @@ namespace Empty {
     [[msvc::no_unique_address]] A3 a;
     int i;
   };
-  static_assert(sizeof(D) == 8);
+  static_assert(sizeof(D) == 4);
+  static_assert(__builtin_offsetof(D, i) == 0);
 
   // CHECK:*** Dumping AST Record Layout
   // CHECK:          0 | struct Empty::D
   // CHECK-NEXT:     0 |   struct Empty::A3 a (empty)
   // CHECK-NEXT:     0 |     struct Empty::A a (empty)
+  // CHECK-NEXT:     0 |   int i
+  // CHECK-NEXT:       | [sizeof=4, align=4,
+  // CHECK-NEXT:       |  nvsize=4, nvalign=4]
+
+  struct PlainField { A a; };
+  struct TwoNUA {
+    [[msvc::no_unique_address]] A a1;
+    [[msvc::no_unique_address]] A2 a2;
+  };
+  struct TwoSameNUA {
+    [[msvc::no_unique_address]] A a1;
+    [[msvc::no_unique_address]] A a2;
+  };
+
+  struct WrapPlain {
+    [[msvc::no_unique_address]] PlainField f;
+    int i;
+  };
+  static_assert(sizeof(WrapPlain) == 8);
+  static_assert(__builtin_offsetof(WrapPlain, i) == 4);
+
+  // CHECK:*** Dumping AST Record Layout
+  // CHECK:          0 | struct Empty::WrapPlain
+  // CHECK-NEXT:     0 |   struct Empty::PlainField f
+  // CHECK-NEXT:     0 |     struct Empty::A a (empty)
+  // CHECK-NEXT:     4 |   int i
+  // CHECK-NEXT:       | [sizeof=8, align=4,
+  // CHECK-NEXT:       |  nvsize=8, nvalign=4]
+
+  struct WrapTwoNUA {
+    [[msvc::no_unique_address]] TwoNUA f;
+    int i;
+  };
+  static_assert(sizeof(WrapTwoNUA) == 4);
+  static_assert(__builtin_offsetof(WrapTwoNUA, i) == 0);
+
+  // CHECK:*** Dumping AST Record Layout
+  // CHECK:          0 | struct Empty::WrapTwoNUA
+  // CHECK-NEXT:     0 |   struct Empty::TwoNUA f (empty)
+  // CHECK-NEXT:     0 |     struct Empty::A a1 (empty)
+  // CHECK-NEXT:     0 |     struct Empty::A2 a2 (empty)
+  // CHECK-NEXT:     0 |   int i
+  // CHECK-NEXT:       | [sizeof=4, align=4,
+  // CHECK-NEXT:       |  nvsize=4, nvalign=4]
+
+  struct WrapTwoSameNUA {
+    [[msvc::no_unique_address]] TwoSameNUA f;
+    int i;
+  };
+  static_assert(sizeof(WrapTwoSameNUA) == 8);
+  static_assert(__builtin_offsetof(WrapTwoSameNUA, i) == 4);
+
+  // CHECK:*** Dumping AST Record Layout
+  // CHECK:          0 | struct Empty::WrapTwoSameNUA
+  // CHECK-NEXT:     0 |   struct Empty::TwoSameNUA f (empty)
+  // CHECK-NEXT:     0 |     struct Empty::A a1 (empty)
+  // CHECK-NEXT:     1 |     struct Empty::A a2 (empty)
   // CHECK-NEXT:     4 |   int i
   // CHECK-NEXT:       | [sizeof=8, align=4,
   // CHECK-NEXT:       |  nvsize=8, nvalign=4]
@@ -170,6 +228,46 @@ namespace Empty {
   // CHECK-NEXT:     0 |     struct Empty::A a (empty)
   // CHECK-NEXT:       | [sizeof=1, align=1,
   // CHECK-NEXT:       |  nvsize=1, nvalign=1]
+
+  struct WAlign8 {
+    [[msvc::no_unique_address]] A4 e;
+  };
+  struct OverAlignedWrapperMiddle {
+    int x;
+    [[msvc::no_unique_address]] WAlign8 a;
+    int y;
+  };
+  static_assert(sizeof(OverAlignedWrapperMiddle) == 24);
+  static_assert(alignof(OverAlignedWrapperMiddle) == 8);
+  static_assert(__builtin_offsetof(OverAlignedWrapperMiddle, x) == 0);
+  static_assert(__builtin_offsetof(OverAlignedWrapperMiddle, a) == 8);
+  static_assert(__builtin_offsetof(OverAlignedWrapperMiddle, y) == 16);
+
+  // CHECK:*** Dumping AST Record Layout
+  // CHECK:          0 | struct Empty::OverAlignedWrapperMiddle
+  // CHECK-NEXT:     0 |   int x
+  // CHECK-NEXT:     8 |   struct Empty::WAlign8 a (empty)
+  // CHECK-NEXT:     8 |     struct Empty::A4 e (empty)
+  // CHECK-NEXT:    16 |   int y
+  // CHECK-NEXT:       | [sizeof=24, align=8,
+  // CHECK-NEXT:       |  nvsize=24, nvalign=8]
+
+  struct OverAlignedWrapperLead {
+    [[msvc::no_unique_address]] WAlign8 a;
+    int x;
+  };
+  static_assert(sizeof(OverAlignedWrapperLead) == 16);
+  static_assert(alignof(OverAlignedWrapperLead) == 8);
+  static_assert(__builtin_offsetof(OverAlignedWrapperLead, a) == 0);
+  static_assert(__builtin_offsetof(OverAlignedWrapperLead, x) == 8);
+
+  // CHECK:*** Dumping AST Record Layout
+  // CHECK:          0 | struct Empty::OverAlignedWrapperLead
+  // CHECK-NEXT:     0 |   struct Empty::WAlign8 a (empty)
+  // CHECK-NEXT:     0 |     struct Empty::A4 e (empty)
+  // CHECK-NEXT:     8 |   int x
+  // CHECK-NEXT:       | [sizeof=16, align=8,
+  // CHECK-NEXT:       |  nvsize=16, nvalign=8]
 
   struct EmptyWithNonzeroDSize {
     [[msvc::no_unique_address]] A a;
@@ -359,9 +457,9 @@ namespace ZeroSize {
     [[msvc::no_unique_address]] union_of_empty x;
   };
   static_assert(sizeof(union_of_empty_container) == 1);
+  static_assert(__is_empty(union_of_empty_container));
   // CHECK:*** Dumping AST Record Layout
-  // CHECK:         0 | struct ZeroSize::union_of_empty_container
-  // CHECK-NOT: (empty)
+  // CHECK:         0 | struct ZeroSize::union_of_empty_container (empty)
   // CHECK:         0 |   union ZeroSize::union_of_empty x (empty)
   // CHECK:         0 |     struct ZeroSize::empty x (empty)
   // CHECK:           | [sizeof=1, align=1,
@@ -371,12 +469,26 @@ namespace ZeroSize {
     [[msvc::no_unique_address]] struct_of_empty x;
   }; 
   static_assert(sizeof(struct_of_empty_container) == 1);
+  static_assert(__is_empty(struct_of_empty_container));
   // CHECK:*** Dumping AST Record Layout
-  // CHECK:         0 | struct ZeroSize::struct_of_empty_container
-  // CHECK-NOT: (empty)
+  // CHECK:         0 | struct ZeroSize::struct_of_empty_container (empty)
   // CHECK:         0 |   struct ZeroSize::struct_of_empty x (empty)
   // CHECK:         0 |     struct ZeroSize::empty x (empty)
   // CHECK:           | [sizeof=1, align=1,
   // CHECK:           |  nvsize=1, nvalign=1] 
+
+  struct struct_of_empty_container_int {
+    [[msvc::no_unique_address]] struct_of_empty_container w;
+    int x;
+  };
+  static_assert(sizeof(struct_of_empty_container_int) == 4);
+  // CHECK:*** Dumping AST Record Layout
+  // CHECK:         0 | struct ZeroSize::struct_of_empty_container_int
+  // CHECK:         0 |   struct ZeroSize::struct_of_empty_container w (empty)
+  // CHECK:         0 |     struct ZeroSize::struct_of_empty x (empty)
+  // CHECK:         0 |       struct ZeroSize::empty x (empty)
+  // CHECK:         0 |   int x
+  // CHECK:           | [sizeof=4, align=4,
+  // CHECK:           |  nvsize=4, nvalign=4]
 
 }
