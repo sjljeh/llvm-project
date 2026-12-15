@@ -1,0 +1,59 @@
+; Verify integer suffixes (U/UL/LU/LL/ULL/LLU), quoted resource types/names,
+; digit-prefixed unquoted filenames, and integer expressions in readIntOrString.
+
+; RUN: rm -rf %t && split-file %s %t
+; RUN: %python -c "import pathlib; pathlib.Path(r'%t/16x16.bin').write_bytes(b'\xDE\xAD\xBE\xEF')"
+; RUN: %python -c "import pathlib; pathlib.Path(r'%t/16.bin').write_bytes(b'\xCA\xFE')"
+; RUN: llvm-rc -no-preprocess /FO %t/test.res -- %t/test.rc
+; RUN: llvm-readobj %t/test.res | FileCheck %s
+
+; Suffixes (matching rc.exe): 10U=0A00, 20UL=1400, 30lu=1E000000, 40LL=28000000, 50ULL=3200, 60LLU=3C000000
+; CHECK:      Resource type (int): RCDATA (ID 10)
+; CHECK-NEXT: Resource name (int): 100
+; CHECK:      Data size: 18
+; CHECK-NEXT: Data: (
+; CHECK-NEXT:   0000: 0A001400 1E000000 28000000 32003C00
+; CHECK-NEXT:   0010: 0000
+; CHECK-NEXT: )
+
+; Quoted resource type and name preserve quotes and uppercase ASCII.
+; CHECK:      Resource type (string): "PNG"
+; CHECK-NEXT: Resource name (int): 101
+; CHECK:      Data size: 4
+; CHECK-NEXT: Data:: (01 00 02 00)
+; CHECK:      Resource type (string): "MYMIXEDTYPE"
+; CHECK-NEXT: Resource name (string): "MYMIXEDNAME"
+; CHECK:      Data size: 2
+; CHECK-NEXT: Data:: (03 00)
+
+; Digit-prefixed unquoted filenames
+; CHECK:      Resource type (int): RCDATA (ID 10)
+; CHECK-NEXT: Resource name (int): 102
+; CHECK:      Data size: 4
+; CHECK-NEXT: Data:: (DE AD BE EF)
+; CHECK:      Resource type (int): RCDATA (ID 10)
+; CHECK-NEXT: Resource name (int): 103
+; CHECK:      Data size: 2
+; CHECK-NEXT: Data:: (CA FE)
+
+; Integer expression in RCDATA (readIntOrString) and unquoted MENU identifier
+; CHECK:      Resource type (int): RCDATA (ID 10)
+; CHECK-NEXT: Resource name (int): 104
+; CHECK:      Data size: 4
+; CHECK-NEXT: Data:: (03 00 04 00)
+; CHECK:      Resource type (int): DIALOG (ID 5)
+; CHECK-NEXT: Resource name (int): 105
+; CHECK:      0010: 32004D00 59004D00 45004E00 55004900
+; CHECK-NEXT: 0020: 44000000 00000000
+
+;--- test.rc
+100 RCDATA BEGIN 10U, 20UL, 30lu, 40LL, 50ULL, 60LLU END
+101 "PNG" BEGIN 1, 2 END
+"MyMixedName" "MyMixedType" BEGIN 3 END
+102 RCDATA 16x16.bin
+103 RCDATA 16.bin
+104 RCDATA BEGIN (1 + 2), (2 * 2) END
+105 DIALOG 0, 0, 100, 50
+MENU MyMenuId
+BEGIN
+END

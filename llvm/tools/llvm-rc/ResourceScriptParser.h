@@ -63,6 +63,8 @@ private:
 
   // Checks if the current parser state points to the token of type TokenKind.
   bool isNextTokenKind(Kind TokenKind) const;
+  // Checks if the current token can start an integer expression.
+  bool canStartIntExpr() const;
 
   // These methods assume that the parser is not in EOF state.
 
