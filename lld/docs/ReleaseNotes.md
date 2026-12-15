@@ -107,6 +107,8 @@ from the [LLVM releases web site](https://llvm.org/releases/).
   `/export`, and `LNK4017`/`LNK4197` warnings.
 * `.edata` now records the `.def` `LIBRARY` name and warns when it differs
   from `/out`.
+* `lld-link` now defers `__delayLoadHelper2` rooting until delay-loaded
+  imports exist and warns (`LNK4199`) on unused `/delayload` entries.
 
 ### MinGW Improvements
 

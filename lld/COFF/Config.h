@@ -125,6 +125,7 @@ struct Configuration {
   size_t wordsize;
   bool verbose = false;
   bool verboseUnusedLibs = false;
+  bool verboseUnusedDelayLoad = false;
   bool verboseICF = false;
   bool verboseREF = false;
   bool warnUnusedLibs = false;
@@ -181,6 +182,7 @@ struct Configuration {
   StringRef implib;
   bool noimplib = false;
   llvm::StringSet<> delayLoads;
+  std::vector<StringRef> delayLoadList;
   std::map<std::string, int> dllOrder;
   Symbol *arm64ECIcallHelper = nullptr;
 
