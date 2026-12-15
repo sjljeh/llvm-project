@@ -15,10 +15,12 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Object/COFFModuleDefinition.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Object/COFFImportFile.h"
 #include "llvm/Object/Error.h"
+#include "llvm/Support/ConvertUTF.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/Path.h"
 
@@ -369,7 +371,18 @@ Expected<COFFModuleDefinition> parseCOFFModuleDefinition(MemoryBufferRef MB,
                                                          MachineTypes Machine,
                                                          bool MingwDef,
                                                          bool AddUnderscores) {
-  return Parser(MB.getBuffer(), Machine, MingwDef, AddUnderscores).parse();
+  StringRef Buf = MB.getBuffer();
+  std::string Decoded;
+  if (Buf.starts_with("\xEF\xBB\xBF")) {
+    Buf = Buf.drop_front(3);
+  } else if (hasUTF16ByteOrderMark(ArrayRef<char>(Buf.data(), Buf.size()))) {
+    if (!convertUTF16ToUTF8String(ArrayRef<char>(Buf.data(), Buf.size()),
+                                  Decoded))
+      return createError("invalid UTF-16 module-definition file");
+    Buf = Decoded;
+    Buf.consume_front("\xEF\xBB\xBF");
+  }
+  return Parser(Buf, Machine, MingwDef, AddUnderscores).parse();
 }
 
 } // namespace object
