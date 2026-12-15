@@ -14,12 +14,19 @@
 
 #ifndef __INTRIN_H
 #define __INTRIN_H
+#ifndef __INTRIN_H_
+#define __INTRIN_H_
+#endif
 
 #include <intrin0.h>
 
 /* First include the standard intrinsics. */
 #if defined(__i386__) || (defined(__x86_64__) && !defined(__arm64ec__))
 #include <x86intrin.h>
+#elif defined(__arm64ec__) && !defined(_DISABLE_SOFTINTRIN_)
+#if __has_include(<immintrin.h>)
+#include <immintrin.h>
+#endif
 #endif
 
 #if defined(__arm__)
@@ -65,8 +72,11 @@ void __cdecl __addfsbyte(unsigned long, unsigned char);
 void __cdecl __addfsdword(unsigned long, unsigned long);
 void __cdecl __addfsword(unsigned long, unsigned short);
 void __cdecl __code_seg(const char *);
+#if !defined(__arm64ec__) || defined(_DISABLE_SOFTINTRIN_) ||                    \
+    !__has_include(<softintrin.h>)
 void __cdecl __cpuid(int[4], int);
 void __cdecl __cpuidex(int[4], int, int);
+#endif
 __int64 __cdecl __emul(int, int);
 unsigned __int64 __cdecl __emulu(unsigned int, unsigned int);
 unsigned int __cdecl __getcallerseflags(void);
@@ -85,9 +95,12 @@ void __cdecl __inwordstring(unsigned short, unsigned short *, unsigned long);
 void __cdecl __lidt(void *);
 unsigned __int64 __cdecl __ll_lshift(unsigned __int64, int);
 __int64 __cdecl __ll_rshift(__int64, int);
+#if !defined(__arm64ec__) || defined(_DISABLE_SOFTINTRIN_) ||                    \
+    !__has_include(<softintrin.h>)
 void __cdecl __movsb(unsigned char *, unsigned char const *, size_t);
 void __cdecl __movsd(unsigned long *, unsigned long const *, size_t);
 void __cdecl __movsw(unsigned short *, unsigned short const *, size_t);
+#endif
 void __cdecl __nop(void);
 void __cdecl __nvreg_restore_fence(void);
 void __cdecl __nvreg_save_fence(void);
@@ -113,9 +126,12 @@ unsigned __int64 __cdecl __readmsr(unsigned long);
 unsigned __int64 __cdecl __readpmc(unsigned long);
 unsigned long __cdecl __segmentlimit(unsigned long);
 void __cdecl __sidt(void *);
+#if !defined(__arm64ec__) || defined(_DISABLE_SOFTINTRIN_) ||                    \
+    !__has_include(<softintrin.h>)
 void __cdecl __stosb(unsigned char *, unsigned char, size_t);
 void __cdecl __stosd(unsigned long *, unsigned long, size_t);
 void __cdecl __stosw(unsigned short *, unsigned short, size_t);
+#endif
 void __cdecl __svm_clgi(void);
 void __cdecl __svm_invlpga(void *, int);
 void __cdecl __svm_skinit(int);
@@ -705,6 +721,14 @@ __writecr3(unsigned __IPTRINT_TYPE__ __cr3_val) {
 
 #ifdef __cplusplus
 }
+#endif
+
+#if (defined(__arm64ec__) ||                                                   \
+     (defined(__aarch64__) && defined(USE_SOFT_INTRINSICS))) &&                \
+    !defined(_DISABLE_SOFTINTRIN_)
+#if __has_include(<softintrin.h>)
+#include <softintrin.h>
+#endif
 #endif
 
 #undef __LPTRINT_TYPE__
