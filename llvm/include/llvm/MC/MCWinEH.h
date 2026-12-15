@@ -87,6 +87,9 @@ struct FrameInfo {
     int64_t Length;
     bool HasProlog;
     MCSymbol *Symbol = nullptr;
+    const MCSymbol *BeginSym = nullptr;
+    const MCSymbol *EndSym = nullptr;
+    int64_t EndOffset = 0;
     // Map an Epilog's symbol to its offset within the function.
     MapVector<MCSymbol *, int64_t> Epilogs;
 
@@ -95,6 +98,8 @@ struct FrameInfo {
   };
 
   std::vector<Segment> Segments;
+  const MCSymbol *HandlerDataStart = nullptr;
+  size_t NextSegmentToEmit = 0;
 
   FrameInfo() = default;
   FrameInfo(const MCSymbol *Function, const MCSymbol *BeginFuncEHLabel)
