@@ -225,6 +225,10 @@ void LinkerDriver::parseMerge(StringRef s) {
     Fatal(ctx) << "/merge: cannot merge '.rsrc' with any section";
   if (from == ".reloc" || to == ".reloc")
     Fatal(ctx) << "/merge: cannot merge '.reloc' with any section";
+  if (from == ".didat" || to == ".didat") {
+    Err(ctx) << "/merge: cannot merge '.didat' with any section";
+    return;
+  }
   auto pair = ctx.config.merge.insert(std::make_pair(from, to));
   bool inserted = pair.second;
   if (!inserted) {

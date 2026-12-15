@@ -1217,8 +1217,7 @@ void DelayLoadContents::create() {
           thunkName.consume_front("__imp_");
         }
         StringRef symName = saver().save("__imp___load_" + thunkName);
-        s->loadThunkSym =
-            cast<DefinedSynthetic>(symtab.addSynthetic(symName, t));
+        s->loadThunkSym = make<DefinedSynthetic>(symName, t);
 
         if (symtab.isEC()) {
           auto chunk = make<AuxImportChunk>(s->file);

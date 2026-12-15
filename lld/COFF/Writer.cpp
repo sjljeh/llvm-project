@@ -363,6 +363,9 @@ private:
   OutputSection *idataSec;
   OutputSection *edataSec;
   OutputSection *didatSec;
+  // With /guard:cf, link.exe puts the delay-load IAT in a .didat section of
+  // its own, so the delay-load helper can protect it.
+  OutputSection *delayIatSec = nullptr;
   OutputSection *a64xrmSec;
   OutputSection *rsrcSec;
   OutputSection *relocSec;
@@ -1505,8 +1508,27 @@ void Writer::appendImportThunks() {
     delayIdata.create();
     for (Chunk *c : delayIdata.getChunks())
       didatSec->addChunk(c);
-    for (Chunk *c : delayIdata.getDataChunks())
-      dataSec->addChunk(c);
+    if (!ctx.config.mingw && ctx.config.guardCF != GuardCFLevel::Off) {
+      uint32_t chars = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ |
+                       IMAGE_SCN_MEM_WRITE;
+      for (OutputSection *sec : ctx.outputSections) {
+        if (sec->name == ".didat" && sec->header.Characteristics == chars) {
+          delayIatSec = sec;
+          break;
+        }
+      }
+      if (!delayIatSec) {
+        delayIatSec = make<OutputSection>(".didat", chars);
+        ctx.outputSections.push_back(delayIatSec);
+      }
+      for (Chunk *c : delayIdata.getAddresses())
+        delayIatSec->addChunk(c);
+      for (Chunk *c : delayIdata.getModuleHandles())
+        dataSec->addChunk(c);
+    } else {
+      for (Chunk *c : delayIdata.getDataChunks())
+        dataSec->addChunk(c);
+    }
     for (Chunk *c : delayIdata.getCodeChunks())
       textSec->addChunk(c);
     for (Chunk *c : delayIdata.getCodePData())
@@ -2657,6 +2679,12 @@ void Writer::createGuardCFTables() {
     guardFlags |= uint32_t(GuardFlags::CF_LONGJUMP_TABLE_PRESENT);
   if (config->guardCF & GuardCFLevel::EHCont)
     guardFlags |= uint32_t(GuardFlags::EH_CONTINUATION_TABLE_PRESENT);
+  if (!config->mingw &&
+      ((!config->driver && !config->kernel &&
+        config->subsystem != IMAGE_SUBSYSTEM_NATIVE) ||
+       !delayIdata.empty()))
+    guardFlags |= uint32_t(GuardFlags::PROTECT_DELAYLOAD_IAT) |
+                  uint32_t(GuardFlags::DELAYLOAD_IAT_IN_ITS_OWN_SECTION);
   ctx.forEachSymtab([guardFlags](SymbolTable &symtab) {
     Symbol *flagSym = symtab.findUnderscore("__guard_flags");
     cast<DefinedAbsolute>(flagSym)->setVA(guardFlags);
