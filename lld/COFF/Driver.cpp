@@ -3346,6 +3346,27 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     doICF(ctx);
   }
 
+  // Validate /section:name,...,ALIGN=# values against the final section
+  // alignment (including any /section: directives from input objects).
+  for (const auto &kv : config->section) {
+    uint64_t secAlign = kv.second.align;
+    if (!secAlign)
+      continue;
+    if (secAlign < config->align) {
+      Err(ctx) << "/section:" << kv.first << ": alignment (" << secAlign
+               << ") must be greater than or equal to section alignment ("
+               << config->align << ")";
+    } else {
+      if (!config->driver)
+        Warn(ctx, 4108) << "/section:" << kv.first << ",ALIGN=" << secAlign
+                        << " specified without /driver; image may not run "
+                           "[LNK4108]";
+      if (secAlign > 4096)
+        Warn(ctx, 4226) << "/section:" << kv.first << ",ALIGN=" << secAlign
+                        << " exceeds 4096 [LNK4226]";
+    }
+  }
+
   // Report unused input libraries for /WARNUNUSEDLIBS and /VERBOSE:UNUSEDLIBS.
   if (config->warnUnusedLibs || config->verboseUnusedLibs) {
     std::vector<std::string> unusedLibs;
