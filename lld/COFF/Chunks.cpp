@@ -341,6 +341,15 @@ static void applyArm64Branch14(uint8_t *off, int64_t v) {
 void SectionChunk::applyRelARM64(uint8_t *off, uint16_t type, OutputSection *os,
                                  uint64_t s, uint64_t p,
                                  uint64_t imageBase) const {
+  // A branch can only reach a word-aligned target; link.exe rejects others
+  // (LNK2008) rather than branching beside them.
+  if ((type == IMAGE_REL_ARM64_BRANCH26 || type == IMAGE_REL_ARM64_BRANCH19 ||
+       type == IMAGE_REL_ARM64_BRANCH14) &&
+      ((s - p) & 3)) {
+    error(toString(file) + ": branch relocation target at 0x" +
+          Twine::utohexstr(s) + " is not 4-byte aligned");
+    return;
+  }
   switch (type) {
   case IMAGE_REL_ARM64_PAGEBASE_REL21: applyArm64Addr(off, s, p, 12); break;
   case IMAGE_REL_ARM64_REL21:          applyArm64Addr(off, s, p, 0); break;
@@ -614,6 +623,8 @@ static uint8_t getBaserelType(const coff_relocation &rel,
   case Triple::aarch64:
     if (rel.Type == IMAGE_REL_ARM64_ADDR64)
       return IMAGE_REL_BASED_DIR64;
+    if (rel.Type == IMAGE_REL_ARM64_ADDR32)
+      return IMAGE_REL_BASED_HIGHLOW;
     return IMAGE_REL_BASED_ABSOLUTE;
   case Triple::mipsel:
     return IMAGE_REL_BASED_ABSOLUTE;
