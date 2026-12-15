@@ -479,6 +479,8 @@ void SectionChunk::applyRelocation(uint8_t *off,
   Chunk *c = sym ? sym->getChunk() : nullptr;
   COFFLinkerContext &ctx = file->symtab.ctx;
   OutputSection *os = c ? ctx.getOutputSection(c) : nullptr;
+  if (os && ctx.tlsTemplateSection && ctx.mergedTlsChunks.contains(c))
+    os = ctx.tlsTemplateSection;
 
   // Skip the relocation if it refers to a discarded section, and diagnose it
   // as an error if appropriate. If a symbol was discarded early, it may be
