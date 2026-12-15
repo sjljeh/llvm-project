@@ -40,6 +40,7 @@ enum Kind {
   KwBase,
   KwConstant,
   KwData,
+  KwDescription,
   KwExports,
   KwExportAs,
   KwHeapsize,
@@ -52,9 +53,11 @@ enum Kind {
 };
 
 struct Token {
-  explicit Token(Kind T = Unknown, StringRef S = "") : K(T), Value(S) {}
+  explicit Token(Kind T = Unknown, StringRef S = "", bool NL = false)
+      : K(T), Value(S), NewlineBefore(NL) {}
   Kind K;
   StringRef Value;
+  bool NewlineBefore;
 };
 
 static bool isDecorated(StringRef Sym, bool MingwDef) {
@@ -86,30 +89,50 @@ public:
   Lexer(StringRef S) : Buf(S) {}
 
   Token lex() {
-    Buf = Buf.trim();
+    bool SawNewline = false;
+    for (;;) {
+      while (!Buf.empty() &&
+             (Buf[0] == ' ' || Buf[0] == '\t' || Buf[0] == '\r' ||
+              Buf[0] == '\n' || Buf[0] == '\v' || Buf[0] == '\f')) {
+        if (Buf[0] == '\n')
+          SawNewline = true;
+        Buf = Buf.drop_front();
+      }
+      if (!Buf.empty() && Buf[0] == ';') {
+        size_t End = Buf.find('\n');
+        if (End == Buf.npos) {
+          Buf = "";
+        } else {
+          SawNewline = true;
+          Buf = Buf.drop_front(End + 1);
+        }
+        continue;
+      }
+      break;
+    }
     if (Buf.empty())
-      return Token(Eof);
+      return Token(Eof, "", SawNewline);
 
     switch (Buf[0]) {
     case '\0':
-      return Token(Eof);
-    case ';': {
-      size_t End = Buf.find('\n');
-      Buf = (End == Buf.npos) ? "" : Buf.drop_front(End);
-      return lex();
-    }
+      return Token(Eof, "", SawNewline);
     case '=':
       Buf = Buf.drop_front();
       if (Buf.consume_front("="))
-        return Token(EqualEqual, "==");
-      return Token(Equal, "=");
+        return Token(EqualEqual, "==", SawNewline);
+      return Token(Equal, "=", SawNewline);
     case ',':
       Buf = Buf.drop_front();
-      return Token(Comma, ",");
+      return Token(Comma, ",", SawNewline);
     case '"': {
       StringRef S;
       std::tie(S, Buf) = Buf.substr(1).split('"');
-      return Token(Identifier, S);
+      return Token(Identifier, S, SawNewline);
+    }
+    case '\'': {
+      StringRef S;
+      std::tie(S, Buf) = Buf.substr(1).split('\'');
+      return Token(Identifier, S, SawNewline);
     }
     default: {
       size_t End = Buf.find_first_of("=,;\r\n \t\v");
@@ -118,6 +141,7 @@ public:
                    .Case("BASE", KwBase)
                    .Case("CONSTANT", KwConstant)
                    .Case("DATA", KwData)
+                   .Case("DESCRIPTION", KwDescription)
                    .Case("EXPORTS", KwExports)
                    .Case("EXPORTAS", KwExportAs)
                    .Case("HEAPSIZE", KwHeapsize)
@@ -129,7 +153,7 @@ public:
                    .Case("VERSION", KwVersion)
                    .Default(Identifier);
       Buf = (End == Buf.npos) ? "" : Buf.drop_front(End);
-      return Token(K, Word);
+      return Token(K, Word, SawNewline);
     }
     }
   }
@@ -216,6 +240,19 @@ private:
           Info.OutputFile += IsDll ? ".dll" : ".exe";
       }
 
+      return Error::success();
+    }
+    case KwDescription: {
+      for (;;) {
+        read();
+        if (Tok.K == Eof || Tok.NewlineBefore) {
+          unget();
+          break;
+        }
+      }
+      Info.Warnings.push_back(
+          "DESCRIPTION statement not supported for the target platform; "
+          "ignored [LNK4017]");
       return Error::success();
     }
     case KwVersion:

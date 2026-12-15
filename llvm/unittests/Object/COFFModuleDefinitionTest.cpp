@@ -94,4 +94,21 @@ TEST(COFFModuleDefinitionTest, InvalidUTF16) {
       FailedWithMessage("invalid UTF-16 module-definition file"));
 }
 
+TEST(COFFModuleDefinitionTest, SingleQuotedAndDescriptionWarning) {
+  Expected<COFFModuleDefinition> Res = parseDef("LIBRARY 'my lib.dll'\n"
+                                                "DESCRIPTION 'My Library'\n"
+                                                "DESCRIPTION \"Second desc\"\n"
+                                                "DESCRIPTION hello world\n"
+                                                "EXPORTS\n"
+                                                "  'exported_sym'\n");
+  ASSERT_THAT_EXPECTED(Res, Succeeded());
+  EXPECT_EQ(Res->OutputFile, "my lib.dll");
+  ASSERT_EQ(Res->Exports.size(), 1u);
+  EXPECT_EQ(Res->Exports[0].Name, "exported_sym");
+  ASSERT_EQ(Res->Warnings.size(), 3u);
+  EXPECT_NE(Res->Warnings[0].find("LNK4017"), std::string::npos);
+  EXPECT_NE(Res->Warnings[1].find("LNK4017"), std::string::npos);
+  EXPECT_NE(Res->Warnings[2].find("LNK4017"), std::string::npos);
+}
+
 } // namespace
