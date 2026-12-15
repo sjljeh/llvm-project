@@ -700,8 +700,10 @@ RCParser::ParseType RCParser::parseMenuResource() {
 RCParser::ParseType RCParser::parseMenuExResource() {
   uint16_t MemoryFlags =
       parseMemoryFlags(MenuExResource::getDefaultMemoryFlags());
+  ASSIGN_OR_RETURN(OptStatements, parseOptionalStatements());
   ASSIGN_OR_RETURN(Items, parseMenuExItemsList());
-  return std::make_unique<MenuExResource>(std::move(*Items), MemoryFlags);
+  return std::make_unique<MenuExResource>(std::move(*OptStatements),
+                                          std::move(*Items), MemoryFlags);
 }
 
 Expected<MenuDefinitionList> RCParser::parseMenuItemsList() {
@@ -789,18 +791,18 @@ Expected<MenuDefinitionList> RCParser::parseMenuExItemsList() {
       uint32_t MenuState = 0;
 
       if (consumeOptionalType(Kind::Comma)) {
-        auto IntId = readInt();
-        if (IntId) {
+        if (canStartIntExpr()) {
+          ASSIGN_OR_RETURN(IntId, readInt());
           MenuId = *IntId;
         }
         if (consumeOptionalType(Kind::Comma)) {
-          auto IntType = readInt();
-          if (IntType) {
+          if (canStartIntExpr()) {
+            ASSIGN_OR_RETURN(IntType, readInt());
             MenuType = *IntType;
           }
           if (consumeOptionalType(Kind::Comma)) {
-            auto IntState = readInt();
-            if (IntState) {
+            if (canStartIntExpr()) {
+              ASSIGN_OR_RETURN(IntState, readInt());
               MenuState = *IntState;
             }
           }
@@ -819,23 +821,23 @@ Expected<MenuDefinitionList> RCParser::parseMenuExItemsList() {
     uint32_t PopupHelpID = 0;
 
     if (consumeOptionalType(Kind::Comma)) {
-      auto IntId = readInt();
-      if (IntId) {
+      if (canStartIntExpr()) {
+        ASSIGN_OR_RETURN(IntId, readInt());
         PopupId = *IntId;
       }
       if (consumeOptionalType(Kind::Comma)) {
-        auto IntType = readInt();
-        if (IntType) {
+        if (canStartIntExpr()) {
+          ASSIGN_OR_RETURN(IntType, readInt());
           PopupType = *IntType;
         }
         if (consumeOptionalType(Kind::Comma)) {
-          auto IntState = readInt();
-          if (IntState) {
+          if (canStartIntExpr()) {
+            ASSIGN_OR_RETURN(IntState, readInt());
             PopupState = *IntState;
           }
           if (consumeOptionalType(Kind::Comma)) {
-            auto IntHelpID = readInt();
-            if (IntHelpID) {
+            if (canStartIntExpr()) {
+              ASSIGN_OR_RETURN(IntHelpID, readInt());
               PopupHelpID = *IntHelpID;
             }
           }

@@ -1301,6 +1301,7 @@ Error ResourceFileWriter::writeMenuExDefinition(
     writeInt<uint16_t>(Flags);
     padStream(sizeof(uint16_t));
     RETURN_IF_ERROR(writeCString(MenuItemPtr->Name));
+    padStream(sizeof(uint32_t));
     return Error::success();
   }
 
@@ -1311,6 +1312,7 @@ Error ResourceFileWriter::writeMenuExDefinition(
   writeInt<uint16_t>(Flags);
   padStream(sizeof(uint16_t));
   RETURN_IF_ERROR(writeCString(PopupPtr->Name));
+  padStream(sizeof(uint32_t));
   writeInt<uint32_t>(PopupPtr->HelpId);
   return writeMenuExDefinitionList(PopupPtr->SubItems);
 }

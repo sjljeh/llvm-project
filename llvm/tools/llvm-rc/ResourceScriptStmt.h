@@ -646,8 +646,10 @@ class MenuExResource : public OptStatementsRCResource {
 public:
   MenuDefinitionList Elements;
 
-  MenuExResource(MenuDefinitionList &&Items, uint16_t Flags)
-      : OptStatementsRCResource({}, Flags), Elements(std::move(Items)) {}
+  MenuExResource(OptionalStmtList &&OptStmts, MenuDefinitionList &&Items,
+                 uint16_t Flags)
+      : OptStatementsRCResource(std::move(OptStmts), Flags),
+        Elements(std::move(Items)) {}
   raw_ostream &log(raw_ostream &) const override;
 
   IntOrString getResourceType() const override { return RkMenu; }
