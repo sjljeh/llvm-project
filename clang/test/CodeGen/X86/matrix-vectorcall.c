@@ -1,5 +1,5 @@
 // RUN: %clang_cc1 -triple i386-pc-win32 -fenable-matrix -ffreestanding \
-// RUN:   -emit-llvm -o - %s | FileCheck %s --check-prefixes=CHECK,HFA,X86
+// RUN:   -emit-llvm -o - %s | FileCheck %s --check-prefixes=CHECK,HFA,X86,X86-HFA
 // RUN: %clang_cc1 -triple x86_64-pc-win32 -fenable-matrix -ffreestanding \
 // RUN:   -emit-llvm -o - %s | FileCheck %s --check-prefixes=CHECK,HFA,X64
 // RUN: %clang_cc1 -triple i386-pc-win32 -fenable-matrix -ffreestanding \
@@ -94,7 +94,8 @@ struct DoubleMatrixStruct __vectorcall return_double_matrix_struct(void) {
 
 // Nine floats exceeds the 4-member HVA limit.
 void __vectorcall take_large_matrix_struct(struct LargeMatrixStruct s) {}
-// X86: define{{.*}} x86_vectorcallcc void @"\01take_large_matrix_struct@@36"(ptr noundef byval(%struct.LargeMatrixStruct) align 4 %{{.*}})
+// X86-HFA: define{{.*}} x86_vectorcallcc void @"\01take_large_matrix_struct@@36"(ptr inreg nofreeobj noundef align 4 dead_on_return dereferenceable(36) %{{.*}})
+// X86-COMPAT23: define{{.*}} x86_vectorcallcc void @"\01take_large_matrix_struct@@36"(ptr noundef byval(%struct.LargeMatrixStruct) align 4 %{{.*}})
 // X64: define{{.*}} x86_vectorcallcc void @"\01take_large_matrix_struct@@40"(ptr nofreeobj noundef align 4 dead_on_return dereferenceable(36) %{{.*}})
 
 // int is not an HVA base type.

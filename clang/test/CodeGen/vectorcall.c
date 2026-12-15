@@ -1,4 +1,5 @@
 // RUN: %clang_cc1 -emit-llvm %s -o - -ffreestanding -triple=i386-pc-win32       | FileCheck %s --check-prefix=X86
+// RUN: %clang_cc1 -emit-llvm %s -o - -ffreestanding -triple=i386-pc-win32 -fclang-abi-compat=23 | FileCheck %s --check-prefix=X86-ABI23
 // RUN: %clang_cc1 -emit-llvm %s -o - -ffreestanding -triple=x86_64-pc-win32     | FileCheck %s --check-prefix=X64
 
 void __vectorcall v1(int a, int b) {}
@@ -44,12 +45,25 @@ void __vectorcall hfa3(double a, double b, double c, double d, double e, struct 
 // X86: define dso_local x86_vectorcallcc void @"\01hfa3@@56"(double inreg noundef %a, double inreg noundef %b, double inreg noundef %c, double inreg noundef %d, double inreg noundef %e, ptr inreg nofreeobj noundef align 8 dead_on_return dereferenceable(16) %f)
 // X64: define dso_local x86_vectorcallcc void @"\01hfa3@@56"(double noundef %a, double noundef %b, double noundef %c, double noundef %d, double noundef %e, ptr nofreeobj noundef align 8 dead_on_return dereferenceable(16) %f)
 
-// Aggregates with more than four elements are not HFAs and are passed byval.
-// Because they are not classified as homogeneous, they don't get special
-// handling to ensure alignment.
+// Aggregates with more than four homogeneous FP elements exceed the HFA
+// register limit and are passed indirectly by address (in ECX/EDX on x86).
 void __vectorcall hfa4(struct HFA5 a) {}
-// X86: define dso_local x86_vectorcallcc void @"\01hfa4@@40"(ptr noundef byval(%struct.HFA5) align 4 %0)
+// X86: define dso_local x86_vectorcallcc void @"\01hfa4@@40"(ptr inreg nofreeobj noundef align 8 dead_on_return dereferenceable(40) %a)
+// X86-ABI23: define dso_local x86_vectorcallcc void @"\01hfa4@@40"(ptr noundef byval(%struct.HFA5) align 4 %0)
 // X64: define dso_local x86_vectorcallcc void @"\01hfa4@@40"(ptr nofreeobj noundef align 8 dead_on_return dereferenceable(40) %a)
+
+struct F5 { float a, b, c, d, e; };
+void __vectorcall f5(struct F5 a) {}
+// X86: define dso_local x86_vectorcallcc void @"\01f5@@20"(ptr inreg nofreeobj noundef align 4 dead_on_return dereferenceable(20) %a)
+// X64: define dso_local x86_vectorcallcc void @"\01f5@@24"(ptr nofreeobj noundef align 4 dead_on_return dereferenceable(20) %a)
+
+// Mixed float+int structs are not HFAs and must be passed on the stack on x86,
+// not expanded into separate float arguments that would be put in XMM regs.
+struct MixF { float a, b; int c; };
+void __vectorcall mixf(struct MixF a) {}
+// X86: define dso_local x86_vectorcallcc void @"\01mixf@@12"(ptr noundef byval(%struct.MixF) align 4 %a)
+// X86-ABI23: define dso_local x86_vectorcallcc void @"\01mixf@@12"(float %a.0, float %a.1, i32 %a.2)
+// X64: define dso_local x86_vectorcallcc void @"\01mixf@@16"(ptr nofreeobj noundef align 4 dead_on_return dereferenceable(12) %a)
 
 // Return HFAs of 4 or fewer elements in registers.
 static struct HFA2 g_hfa2;

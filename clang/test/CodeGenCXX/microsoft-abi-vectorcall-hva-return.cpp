@@ -76,7 +76,7 @@ NonTrivialHFA __vectorcall S::mem_nt() {
 // both x64 and x86; non-empty float bases and user constructors remain HVAs.
 EmptyBaseHFA __vectorcall free_eb(EmptyBaseHFA x) { return x; }
 // X64: define dso_local x86_vectorcallcc void @"?free_eb@@{{[^"]*}}"(ptr {{[^,]*}}sret(%struct.EmptyBaseHFA) {{[^,]*}} %agg.result, i64 %x.coerce)
-// X86: define dso_local x86_vectorcallcc void @"?free_eb@@{{[^"]*}}"(ptr {{[^,]*}}inreg {{[^,]*}}sret(%struct.EmptyBaseHFA) {{[^,]*}} %agg.result, float %x.0, float %x.1)
+// X86: define dso_local x86_vectorcallcc void @"?free_eb@@{{[^"]*}}"(ptr {{[^,]*}}inreg {{[^,]*}}sret(%struct.EmptyBaseHFA) {{[^,]*}} %agg.result, ptr noundef byval(%struct.EmptyBaseHFA) align 4 %x)
 
 NuaEmptyHFA __vectorcall free_nua(NuaEmptyHFA x) { return x; }
 // X64: define dso_local x86_vectorcallcc i64 @"?free_nua@@{{[^"]*}}"(i64 %x.coerce)

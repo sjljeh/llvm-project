@@ -297,6 +297,12 @@ features cannot lower the translation-unit ABI level;
   classification, matching MSVC. `-fclang-abi-compat=23` restores the previous
   behavior.
 
+- On 32-bit x86 `__vectorcall`, oversized homogeneous FP aggregates (`>4`
+  elements) are now passed indirectly by address (in `ECX`/`EDX` when available)
+  and non-HFA mixed float+integer structs are passed on the stack rather than
+  expanded into XMM registers, matching MSVC. `-fclang-abi-compat=23` restores
+  the previous behavior.
+
 ### AST Dumping Potentially Breaking Changes
 
 - The AST printer (`-ast-print`) now prints a floating-point literal as the

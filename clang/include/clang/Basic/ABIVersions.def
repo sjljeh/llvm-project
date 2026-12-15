@@ -189,6 +189,8 @@ ABI_VER_MAJOR(22)
 ///   - On x86/x64 Windows, return `__vectorcall` HFAs/HVAs indirectly from C++
 ///     instance methods and omit MSVC empty-subobject/polymorphic HVA
 ///     disqualifiers.
+///   - On 32-bit x86 `__vectorcall`, pass oversized HFAs (`>4` elements) via
+///     `byval` and expand mixed float+integer structs into scalar arguments.
 ABI_VER_MAJOR(23)
 
 /// Conform to the underlying platform's C and C++ ABIs as closely as we can.
