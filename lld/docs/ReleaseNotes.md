@@ -94,6 +94,9 @@ from the [LLVM releases web site](https://llvm.org/releases/).
   `/driver:wdm`, EFI, BootApp, and POSIX subsystems.
 * `/dynamicbase:no` now implies `/fixed` for regular executables (matching
   `link.exe`).
+* Matched `link.exe` defaults and validation for `/largeaddressaware`,
+  `/highentropyva`, default `ImageBase`, and AMD64 `IMAGE_REL_AMD64_ADDR32`
+  relocations.
 
 ### MinGW Improvements
 

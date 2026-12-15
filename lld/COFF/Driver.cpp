@@ -1060,6 +1060,11 @@ uint64_t LinkerDriver::getDefaultImageBase() {
       ctx.config.subsystem == IMAGE_SUBSYSTEM_EFI_BOOT_SERVICE_DRIVER ||
       ctx.config.subsystem == IMAGE_SUBSYSTEM_EFI_RUNTIME_DRIVER ||
       ctx.config.subsystem == IMAGE_SUBSYSTEM_EFI_ROM;
+  // link.exe puts a 64-bit executable that is not large address aware at the
+  // 32-bit default, below 2GB.
+  if (ctx.config.is64() && !ctx.config.dll && !isEFI &&
+      !ctx.config.largeAddressAware && !ctx.config.mingw)
+    return 0x400000;
   if (ctx.config.is64())
     return (ctx.config.dll || (isEFI && !ctx.config.mingw)) ? 0x180000000
                                                             : 0x140000000;
@@ -2765,9 +2770,20 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
         createResponseFile(args, ArrayRef<StringRef>(searchPaths).slice(1)));
   }
 
-  // Handle /largeaddressaware
+  // Handle /largeaddressaware. link.exe sets it by default for ARM images too.
+  bool laaByDefault =
+      config->is64() || (!config->mingw && config->machine == ARMNT);
   config->largeAddressAware = args.hasFlag(
-      OPT_largeaddressaware, OPT_largeaddressaware_no, config->is64());
+      OPT_largeaddressaware, OPT_largeaddressaware_no, laaByDefault);
+  // link.exe ignores /largeaddressaware:no where the image must be large
+  // address aware: DLLs and ARM64/ARM64EC/ARM64X images.
+  if (!config->largeAddressAware && laaByDefault && !config->mingw &&
+      (config->dll || isAnyArm64(config->machine))) {
+    Warn(ctx) << "ignoring /largeaddressaware:no due to "
+              << (config->dll ? "/dll"
+                              : ("/machine:" + machineToStr(config->machine)));
+    config->largeAddressAware = true;
+  }
 
   // link.exe defaults ARM and ARM64 images, and app containers, to OS and
   // subsystem version 6.02, and clamps explicit versions below 6.02 under
@@ -2798,9 +2814,17 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   }
 
   // Handle /highentropyva
+  // link.exe leaves it off by default when the image is not large address
+  // aware, and rejects explicit /highentropyva on 32-bit targets (LNK1246).
+  if (auto *arg = args.getLastArg(OPT_highentropyva, OPT_highentropyva_no)) {
+    if (arg->getOption().matches(OPT_highentropyva) && !config->mingw &&
+        !config->is64())
+      Err(ctx) << "/highentropyva is not compatible with "
+               << machineToStr(config->machine) << " [LNK1246]";
+  }
   config->highEntropyVA =
-      config->is64() &&
-      args.hasFlag(OPT_highentropyva, OPT_highentropyva_no, true);
+      config->is64() && args.hasFlag(OPT_highentropyva, OPT_highentropyva_no,
+                                     config->largeAddressAware);
 
   // Handle /nodbgdirmerge
   config->mergeDebugDirectory = !args.hasArg(OPT_nodbgdirmerge);
@@ -3090,8 +3114,31 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   }
 
   // Set default image base if /base is not given.
-  if (config->imageBase == uint64_t(-1))
+  bool explicitBase = config->imageBase != uint64_t(-1);
+  if (!explicitBase)
     config->imageBase = getDefaultImageBase();
+  // Like link.exe, reject a base that isn't 64KB aligned or doesn't fit a
+  // 32-bit image (LNK1224), rather than writing a truncated one.
+  if (!config->mingw) {
+    if ((config->imageBase & 0xffff) ||
+        (!config->is64() && !isUInt<32>(config->imageBase)) ||
+        (config->machine == AMD64 && !config->largeAddressAware &&
+         config->imageBase >= 0x80000000))
+      Err(ctx) << "invalid image base 0x"
+               << Twine::utohexstr(config->imageBase);
+    else if (isAnyArm64(config->machine) && config->imageBase < 0x100000000)
+      Err(ctx) << "invalid base address 0x"
+               << Twine::utohexstr(config->imageBase)
+               << "; ARM64 image cannot have base address below 4GB";
+    else if (explicitBase && config->machine == AMD64 &&
+             config->largeAddressAware && config->dynamicBase &&
+             config->imageBase < 0x100000000)
+      Warn(ctx, 4281)
+          << "undesirable base address 0x"
+          << Twine::utohexstr(config->imageBase)
+          << " for x64 image; set base address above 4GB for best ASLR "
+             "optimization";
+  }
 
   ctx.forEachSymtab([&](SymbolTable &symtab) {
     symtab.addSynthetic(symtab.mangle("__ImageBase"), nullptr);
