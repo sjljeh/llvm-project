@@ -2164,11 +2164,15 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   for (auto *arg : args.filtered(OPT_incl))
     ctx.symtab.addGCRoot(arg->getValue());
 
-  // Handle /implib
-  if (auto *arg = args.getLastArg(OPT_implib))
-    config->implib = arg->getValue();
-
-  config->noimplib = args.hasArg(OPT_noimplib);
+  // Handle /implib and /noimplib (last flag wins, matching link.exe)
+  if (auto *arg = args.getLastArg(OPT_implib, OPT_noimplib)) {
+    if (arg->getOption().getID() == OPT_noimplib) {
+      config->noimplib = true;
+    } else {
+      config->noimplib = false;
+      config->implib = arg->getValue();
+    }
+  }
 
   if (args.hasArg(OPT_profile))
     doGC = true;

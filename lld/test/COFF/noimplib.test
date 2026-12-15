@@ -18,3 +18,9 @@ Test that it overrides /implib as well. This is how link.exe works
 RUN: rm -f %t-out/nolibrary.lib
 RUN: lld-link -dll -machine:x64 -def:%S/Inputs/named.def -out:%t-out/library.dll %t-out/object.obj -entry:f -subsystem:console /implib:%t-out/nolibrary.lib /noimplib
 RUN: not test -f %t-out/nolibrary.lib
+
+Test last-flag-wins: /noimplib followed by /implib creates the import library.
+
+RUN: rm -f %t-out/yeslibrary.lib
+RUN: lld-link -dll -machine:x64 -def:%S/Inputs/named.def -out:%t-out/library.dll %t-out/object.obj -entry:f -subsystem:console /noimplib /implib:%t-out/yeslibrary.lib
+RUN: test -f %t-out/yeslibrary.lib
