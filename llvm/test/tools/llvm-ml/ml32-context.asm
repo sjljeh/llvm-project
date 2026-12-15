@@ -3,9 +3,11 @@
 
 .386p
 .model flat
+assume fs:nothing, gs:nothing
 TEB_EXCEPTION_LIST equ 0
 
 .code
+.fpo (0, 0, 0, 0, 0, 0)
 mov eax, eax
 target:
 push offset target
@@ -18,6 +20,8 @@ end
 ; CHECK-NOT: 386p
 ; CHECK-NOT: model
 ; CHECK-NOT: flat
+; CHECK-NOT: assume
+; CHECK-NOT: fpo
 ; CHECK: push dword ptr fs:[0]
 ; CHECK: mov dword ptr fs:[0], esp
 ; CHECK: mov esp, dword ptr fs:[0]

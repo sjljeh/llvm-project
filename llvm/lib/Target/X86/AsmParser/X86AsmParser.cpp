@@ -544,6 +544,7 @@ private:
     SMLoc NegativeAdditiveTermLoc;
     bool IsBinaryMinus = false;
     bool LastOperandIsSymSubtrahend = false;
+    bool IsAbsSym = false;
     bool OffsetOperator = false;
     bool AttachToOperandIdx = false;
     bool IsPIC = false;
@@ -585,6 +586,7 @@ private:
     }
     bool isBracketUsed() const { return BracketUsed; }
     bool isOffsetOperator() const { return OffsetOperator; }
+    bool isAbsSym() const { return IsAbsSym; }
     MCRegister getBaseReg() const { return BaseReg; }
     MCRegister getIndexReg() const { return IndexReg; }
     unsigned getScale() const { return Scale; }
@@ -1049,10 +1051,18 @@ private:
         // Mark TmpScale as invalid, in case of multiplying by register
         TmpScale = 0;
         LastOperandIsSymSubtrahend = IsSymbolDifference;
+        bool IsAbsExtern = ParsingMasm && !IsSymbolDifference &&
+                           Type.Name.equals_insensitive("abs");
         if (IsSymbolDifference) {
           if (!BracketUsed && !BaseReg && !IndexReg && !TmpReg)
             MemExpr = false;
+          IsAbsSym = false;
           setTypeInfo(AsmTypeInfo());
+        } else if (IsAbsExtern) {
+          IsAbsSym = true;
+          if (BracketUsed || BaseReg || IndexReg || TmpReg)
+            MemExpr = true;
+          setTypeInfo(Type);
         } else {
           MemExpr = true;
           setTypeInfo(Type);
@@ -3195,7 +3205,7 @@ bool X86AsmParser::parseIntelOperand(OperandVector &Operands, StringRef Name) {
   bool MaybeDirectBranchDest = true;
 
   if (Parser.isParsingMasm()) {
-    bool HasSymbolRef = SM.getSym() && !SM.getSymSubtrahend();
+    bool HasSymbolRef = SM.getSym() && !SM.getSymSubtrahend() && !SM.isAbsSym();
     if (is64BitMode() && HasSymbolRef &&
         ((PtrInOperand && !IndexReg) || SM.getElementSize() > 0)) {
       DefaultBaseReg = X86::RIP;
