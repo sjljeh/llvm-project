@@ -719,6 +719,9 @@ Makes programs 10x faster by doing Special New Thing.
 * `llvm-cvtres` now supports `/FOLDDUPS` to deduplicate identical resource
   payloads in `.rsrc$02`.
 
+* `llvm-cvtres` now supports `/DEFINE:<symbol>` to emit external absolute
+  symbols in the output COFF object.
+
 ### Changes to LLDB
 
 * `platform.plugin.wasm.runtime-args` now precede the port argument on the Wasm
