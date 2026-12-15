@@ -1836,6 +1836,10 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
 - `clang-cl /kernel` now implies `-fno-threadsafe-statics` by default unless
   overridden by `/Zc:threadSafeInit`.
 
+- Fixed `clang-cl /arch:AVX10.1` and `/arch:AVX10.2` combined with `/vlen=*`,
+  defined `__AVX10_VER__` under `-fms-extensions`, accepted 64-bit `/arch:SSE2`
+  and `/arch:SSE4.2`, and added `/arch:<isa>+APX` and `/feature:APX` on x86-64.
+
 #### LoongArch Support
 
 - `loongarch32-*-none-elf` and `loongarch64-*-none-elf` targets now use the

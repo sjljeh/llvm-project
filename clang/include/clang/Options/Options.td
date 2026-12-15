@@ -9909,6 +9909,8 @@ def _SLASH_d1nodatetime_ : CLFlag<"d1nodatetime-">,
 
 def _SLASH_arch : CLCompileJoined<"arch:">,
   HelpText<"Set architecture for code generation">;
+def _SLASH_feature : CLCompileJoined<"feature:">,
+  HelpText<"Enable target architecture features (e.g., APX on x64, sme/cssc/faminmax/lse/rcpc/rcpc2 on ARM64)">;
 def _SLASH_vlen : CLFlag<"vlen">,
   HelpText<"Set default vector length for autovectorization and other optimizations">;
 def _SLASH_vlen_EQ_256 : CLFlag<"vlen=256">,
