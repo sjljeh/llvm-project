@@ -73,6 +73,8 @@ from the [LLVM releases web site](https://llvm.org/releases/).
   in the PDB `/CompressedMapFile` stream using the MSVC `SLPM` format.
 * Implemented `/pdbstripped[:<file>]` to generate stripped public PDB files
   sharing the full PDB's GUID and Age.
+* Added support for `/wx:<codes>` and `/ignore:<codes>` to control warning-as-error
+  and suppression behavior for numbered `LNK` warnings.
 
 ### MinGW Improvements
 

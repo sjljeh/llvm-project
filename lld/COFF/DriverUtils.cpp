@@ -840,8 +840,58 @@ opt::InputArgList ArgParser::parse(ArrayRef<const char *> argv) {
     }
   }
 
-  // Handle /WX early since it converts missing argument warnings to errors.
-  ctx.e.fatalWarnings = args.hasFlag(OPT_WX, OPT_WX_no, false);
+  // Handle /ignore:<codes> early for numeric warning codes (e.g. LNK4044).
+  for (opt::Arg *arg : args.filtered(OPT_ignore)) {
+    StringRef val = arg->getValue();
+    if (val.empty()) {
+      Err(ctx) << "no argument specified with option '"
+               << arg->getAsString(args) << "'";
+      continue;
+    }
+    SmallVector<StringRef, 8> vec;
+    val.split(vec, ',');
+    for (StringRef s : vec) {
+      uint32_t code = 0;
+      if (!s.empty() && llvm::all_of(s, isDigit) && !s.getAsInteger(10, code))
+        ctx.config.ignoredWarnings.insert(code);
+    }
+  }
+
+  // Handle /WX, /WX:NO, and /WX:nnnn[,nnnn...] early since they convert
+  // missing argument and unknown option warnings to errors.
+  for (opt::Arg *arg : args.filtered(OPT_WX, OPT_WX_no, OPT_WX_opt)) {
+    switch (arg->getOption().getID()) {
+    case OPT_WX:
+      ctx.e.fatalWarnings = true;
+      ctx.config.fatalWarningCodes.clear();
+      break;
+    case OPT_WX_no:
+      ctx.e.fatalWarnings = false;
+      ctx.config.fatalWarningCodes.clear();
+      break;
+    case OPT_WX_opt: {
+      StringRef val = arg->getValue();
+      ctx.e.fatalWarnings = false;
+      if (val.equals_insensitive("no")) {
+        ctx.config.fatalWarningCodes.clear();
+        break;
+      }
+      SmallVector<StringRef, 4> codes;
+      val.split(codes, ',');
+      for (StringRef tok : codes) {
+        uint32_t code = 0;
+        if (tok.empty() || !llvm::all_of(tok, isDigit) ||
+            tok.getAsInteger(10, code)) {
+          Err(ctx) << "invalid number specified with option '"
+                   << arg->getAsString(args) << "'";
+          break;
+        }
+        ctx.config.fatalWarningCodes.insert(code);
+      }
+      break;
+    }
+    }
+  }
 
   if (missingCount)
     Fatal(ctx) << args.getArgString(missingIndex) << ": missing argument";
@@ -851,11 +901,11 @@ opt::InputArgList ArgParser::parse(ArrayRef<const char *> argv) {
   for (opt::Arg *arg : args.filtered(OPT_UNKNOWN)) {
     std::string nearest;
     if (ctx.optTable.findNearest(arg->getAsString(args), nearest) > 1)
-      Warn(ctx) << "ignoring unknown argument '" << arg->getAsString(args)
-                << "'";
+      Warn(ctx, 4044) << "ignoring unknown argument '" << arg->getAsString(args)
+                      << "'";
     else
-      Warn(ctx) << "ignoring unknown argument '" << arg->getAsString(args)
-                << "', did you mean '" << nearest << "'";
+      Warn(ctx, 4044) << "ignoring unknown argument '" << arg->getAsString(args)
+                      << "', did you mean '" << nearest << "'";
   }
 
   if (args.hasArg(OPT_link))
