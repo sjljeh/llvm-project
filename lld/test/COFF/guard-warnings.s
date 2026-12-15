@@ -30,6 +30,8 @@
 
 # RUN: llvm-mc -triple x86_64-windows-msvc %t/loadcfg-small244.s -filetype=obj -o %t/loadcfg-small244.obj
 # RUN: lld-link %t/main.obj %t/loadcfg-small244.obj -guard:cf,longjmp,ehcont -out:%t-small244.exe -entry:main %basename_t-exp.lib 2>&1 | FileCheck %s --check-prefix=WARN_SMALL_244
+# RUN: lld-link %t/main.obj %t/loadcfg-small244.obj -guard:ehcont -out:%t-small244-ehonly.exe -entry:main %basename_t-exp.lib 2>&1 | FileCheck %s --check-prefix=WARN_SMALL_244
+# RUN: lld-link %t/main.obj %t/loadcfg-small244.obj -guard:cf,nolongjmp,ehcont -out:%t-small244-nolj.exe -entry:main %basename_t-exp.lib 2>&1 | FileCheck %s --check-prefix=WARN_SMALL_244
 # WARN_SMALL_244: warning: '_load_config_used' structure too small to include GuardEHContinuationCount
 
 # RUN: llvm-mc -triple x86_64-windows-msvc %t/loadcfg-misaligned1.s -filetype=obj -o %t/loadcfg-misaligned1.obj
