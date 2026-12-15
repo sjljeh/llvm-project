@@ -97,6 +97,8 @@ from the [LLVM releases web site](https://llvm.org/releases/).
 * Matched `link.exe` defaults and validation for `/largeaddressaware`,
   `/highentropyva`, default `ImageBase`, and AMD64 `IMAGE_REL_AMD64_ADDR32`
   relocations.
+* Under `/kernel`, `lld-link` now warns (`LNK4257`) on object files not
+  compiled with `/kernel`.
 
 ### MinGW Improvements
 

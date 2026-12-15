@@ -147,6 +147,7 @@ struct Configuration {
   bool driver = false;
   bool driverUponly = false;
   bool driverWdm = false;
+  bool kernel = false;
   bool showTiming = false;
   bool showSummary = false;
   bool printSearchPaths = false;
