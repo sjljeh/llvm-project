@@ -1858,6 +1858,9 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
 - Added `clang-cl` support for `/arch:ARMv7VE` and `/arch:VFPv4` on Windows
   ARM32, predefining `_M_ARM_ARMV7VE` and `_M_ARM_FP=40`.
 
+- `clang-cl` now defaults to `/volatile:ms` (`-fms-volatile`) on Windows
+  ARM64EC unless overridden by `/volatile:iso`.
+
 #### LoongArch Support
 
 - `loongarch32-*-none-elf` and `loongarch64-*-none-elf` targets now use the
