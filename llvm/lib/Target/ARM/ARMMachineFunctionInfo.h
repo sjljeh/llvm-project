@@ -154,6 +154,10 @@ class ARMFunctionInfo : public MachineFunctionInfo {
   /// LowerReturn can return it in r0 as required by the MSVC ABI.
   Register SRetReturnReg;
 
+  /// Stack slot used to spill the incoming parent base pointer (r6) in
+  /// outlined SEH filter functions that call llvm.eh.recoverfp.
+  int EHRecoverFPFI = -1;
+
   /// True if the function should sign its return address.
   bool SignReturnAddress = false;
 
@@ -194,6 +198,9 @@ public:
 
   Register getSRetReturnReg() const { return SRetReturnReg; }
   void setSRetReturnReg(Register Reg) { SRetReturnReg = Reg; }
+
+  int getEHRecoverFPFrameIndex() const { return EHRecoverFPFI; }
+  void setEHRecoverFPFrameIndex(int FI) { EHRecoverFPFI = FI; }
 
   bool hasStackFrame() const { return HasStackFrame; }
   void setHasStackFrame(bool s) { HasStackFrame = s; }
