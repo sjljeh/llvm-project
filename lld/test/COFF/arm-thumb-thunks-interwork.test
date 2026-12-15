@@ -1,0 +1,136 @@
+# REQUIRES: arm
+# Verify ARMNT RangeExtensionThunkARM:
+# 1. Long (>16 MB) Thumb -> ARM calls use an interworking PIC thunk
+#    (movw r12; movt r12; add r12, pc; bx r12) instead of non-interworking add pc, r12.
+# 2. Long (>16 MB) Thumb-2 branches with an embedded addend branch directly to
+#    the thunk (not thunk + addend) and fold the addend into the thunk's target.
+#
+# RUN: rm -rf %t && split-file %s %t
+# RUN: yaml2obj %t/interwork_caller.yaml -o %t/interwork_caller.obj
+# RUN: yaml2obj %t/arm_target.yaml -o %t/arm_target.obj
+# RUN: llvm-mc -triple=thumbv7-windows-msvc -filetype=obj %t/spacer.s -o %t/spacer.obj
+# RUN: lld-link /machine:arm /entry:main /opt:noref /out:%t/interwork.exe \
+# RUN:   %t/interwork_caller.obj %t/spacer.obj %t/arm_target.obj
+# RUN: llvm-objdump -d --start-address=0x401000 --stop-address=0x401014 %t/interwork.exe | FileCheck %s --check-prefix=INTERWORK
+#
+# INTERWORK:      401000: {{.*}} bl 0x401004
+# INTERWORK-NEXT: 401004: {{.*}} movw r12, #{{0x[0-9a-f]+}}
+# INTERWORK-NEXT: 401008: {{.*}} movt r12, #{{0x[0-9a-f]+}}
+# INTERWORK-NEXT: 40100c: 44fc   add r12, pc
+# INTERWORK-NEXT: 40100e: 4760   bx r12
+#
+# RUN: yaml2obj %t/addend_caller.yaml -o %t/addend_caller.obj
+# RUN: yaml2obj %t/thumb_target.yaml -o %t/thumb_target.obj
+# RUN: lld-link /machine:arm /entry:main /opt:noref /out:%t/addend.exe \
+# RUN:   %t/addend_caller.obj %t/spacer.obj %t/thumb_target.obj
+# RUN: llvm-objdump -d --start-address=0x401000 --stop-address=0x401010 %t/addend.exe | FileCheck %s --check-prefix=ADDEND
+#
+# Branch must jump directly to the thunk at 0x401004 (NOT 0x401014), and the
+# thunk's offset must include the +0x10 addend (0x1000010 - 0x4 + 0x10 - 12 = 0x1000010).
+# ADDEND:      401000: f000 b800  b.w 0x401004
+# ADDEND-NEXT: 401004: {{.*}} movw r12, #0x10
+# ADDEND-NEXT: 401008: {{.*}} movt r12, #0x100
+# ADDEND-NEXT: 40100c: 44e7       add pc, r12
+
+#--- spacer.s
+.syntax unified
+.thumb
+.section .text$m,"xr"
+.space 0x1000000
+
+#--- interwork_caller.yaml
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_ARMNT
+  Characteristics: []
+sections:
+  - Name:            '.text$a'
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_16BIT ]
+    Alignment:       4
+    SectionData:     00F000F8
+    Relocations:
+      - VirtualAddress:  0
+        SymbolName:      arm_target
+        Type:            IMAGE_REL_ARM_BLX23T
+symbols:
+  - Name:            main
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            arm_target
+    Value:           0
+    SectionNumber:   0
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...
+
+#--- arm_target.yaml
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_ARMNT
+  Characteristics: []
+sections:
+  - Name:            '.text$z'
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     1EFF2FE1
+symbols:
+  - Name:            arm_target
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...
+
+#--- addend_caller.yaml
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_ARMNT
+  Characteristics: []
+sections:
+  - Name:            '.text$a'
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_16BIT ]
+    Alignment:       4
+    # b.w with embedded addend +0x10 (imm11 = 8 -> 8*2 = 16 = 0x10)
+    SectionData:     00F008B8
+    Relocations:
+      - VirtualAddress:  0
+        SymbolName:      thumb_target
+        Type:            IMAGE_REL_ARM_BRANCH24T
+symbols:
+  - Name:            main
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            thumb_target
+    Value:           0
+    SectionNumber:   0
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...
+
+#--- thumb_target.yaml
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_ARMNT
+  Characteristics: []
+sections:
+  - Name:            '.text$z'
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_16BIT ]
+    Alignment:       4
+    SectionData:     00BF00BF00BF00BF00BF00BF00BF00BF7047
+symbols:
+  - Name:            thumb_target
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...
