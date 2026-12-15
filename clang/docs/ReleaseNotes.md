@@ -1793,6 +1793,9 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
 - The `__interface` tag specifier now implicitly applies `__declspec(novtable)`
   to the declaration, which matches the documented behavior of the keyword. #GH232046
 
+- `clang-cl` now supports `/ZH:SHA384` and `/ZH:SHA512` (and `-gsrc-hash=sha384`
+  and `-gsrc-hash=sha512`) for source file checksums in debug info.
+
 #### LoongArch Support
 
 - `loongarch32-*-none-elf` and `loongarch64-*-none-elf` targets now use the

@@ -157,6 +157,8 @@ public:
     DSH_MD5,
     DSH_SHA1,
     DSH_SHA256,
+    DSH_SHA384,
+    DSH_SHA512,
     DSH_NONE,
   };
 

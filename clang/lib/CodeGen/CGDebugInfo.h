@@ -799,7 +799,7 @@ private:
 
   /// Compute the file checksum debug info for input file ID.
   std::optional<llvm::DIFile::ChecksumKind>
-  computeChecksum(FileID FID, SmallString<64> &Checksum) const;
+  computeChecksum(FileID FID, SmallVectorImpl<char> &Checksum) const;
 
   /// Get the source of the given file ID.
   std::optional<StringRef> getSource(const SourceManager &SM, FileID FID);
