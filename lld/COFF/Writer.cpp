@@ -326,6 +326,7 @@ private:
   uint64_t iatSize = 0;
   DelayLoadContents delayIdata;
   bool setNoSEHCharacteristic = false;
+  bool reportedExtent = false;
   uint32_t tlsAlignment = 0;
 
   DebugDirectoryChunk *debugDirectory = nullptr;
@@ -1950,6 +1951,16 @@ void Writer::assignAddresses() {
     fileSize += alignTo(rawSize, config->fileAlign);
   }
   sizeOfImage = alignTo(rva, config->align);
+  // A 32-bit image must end below 2GB, or 3GB if large address aware
+  // (link.exe: LNK1249).
+  if (!config->is64() && !config->mingw && !reportedExtent &&
+      config->imageBase + sizeOfImage >=
+          (config->largeAddressAware ? 0xC0000000ull : 0x80000000ull)) {
+    reportedExtent = true;
+    Err(ctx) << "image exceeds maximum extent with base address 0x"
+             << Twine::utohexstr(config->imageBase) << " and size 0x"
+             << Twine::utohexstr(sizeOfImage);
+  }
 
   // Assign addresses to sections in MergeChunks.
   for (MergeChunk *mc : ctx.mergeChunkInstances)
