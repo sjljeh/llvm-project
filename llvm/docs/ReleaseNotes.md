@@ -702,6 +702,9 @@ Makes programs 10x faster by doing Special New Thing.
   generated import libraries (including `.a64n.exp` for ARM64EC/ARM64X with
   `/defArm64Native:`).
 
+* `llvm-readobj` now supports `--coff-clr-header` to display the PE CLR runtime
+  header (`IMAGE_COR20_HEADER`).
+
 ### Changes to LLDB
 
 * `platform.plugin.wasm.runtime-args` now precede the port argument on the Wasm
