@@ -54,17 +54,20 @@ StringRef COFFImportFile::getFileFormatName() const {
   }
 }
 
-static StringRef applyNameType(ImportNameType Type, StringRef name) {
+static StringRef applyNameType(ImportNameType Type, StringRef name,
+                               bool isX86) {
   auto ltrim1 = [](StringRef s, StringRef chars) {
     return !s.empty() && chars.contains(s[0]) ? s.substr(1) : s;
   };
+  // Like link.exe, only strip a leading underscore (the C decoration) on x86.
+  StringRef prefixes = isX86 ? "?@_" : "?@";
 
   switch (Type) {
   case IMPORT_NAME_NOPREFIX:
-    name = ltrim1(name, "?@_");
+    name = ltrim1(name, prefixes);
     break;
   case IMPORT_NAME_UNDECORATE:
-    name = ltrim1(name, "?@_");
+    name = ltrim1(name, prefixes);
     name = name.substr(0, name.find('@'));
     break;
   default:
@@ -83,7 +86,8 @@ StringRef COFFImportFile::getExportName() const {
     break;
   case IMPORT_NAME_NOPREFIX:
   case IMPORT_NAME_UNDECORATE:
-    name = applyNameType(static_cast<ImportNameType>(hdr->getNameType()), name);
+    name = applyNameType(static_cast<ImportNameType>(hdr->getNameType()), name,
+                         hdr->Machine == COFF::IMAGE_FILE_MACHINE_I386);
     break;
   case IMPORT_NAME_EXPORTAS: {
     // Skip DLL name
@@ -726,10 +730,12 @@ Error writeImportLibrary(StringRef ImportName, StringRef Path,
         // express ImportName based on the symbol name and a specific NameType,
         // prefer that over an alias.
         if (Machine == IMAGE_FILE_MACHINE_I386 &&
-            applyNameType(IMPORT_NAME_UNDECORATE, Name) == E.ImportName)
+            applyNameType(IMPORT_NAME_UNDECORATE, Name, /*isX86=*/true) ==
+                E.ImportName)
           NameType = IMPORT_NAME_UNDECORATE;
         else if (Machine == IMAGE_FILE_MACHINE_I386 &&
-                 applyNameType(IMPORT_NAME_NOPREFIX, Name) == E.ImportName)
+                 applyNameType(IMPORT_NAME_NOPREFIX, Name, /*isX86=*/true) ==
+                     E.ImportName)
           NameType = IMPORT_NAME_NOPREFIX;
         else if (isArm64EC(M)) {
           NameType = IMPORT_NAME_EXPORTAS;
@@ -770,7 +776,8 @@ Error writeImportLibrary(StringRef ImportName, StringRef Path,
         }
       }
 
-      RegularImports[applyNameType(NameType, Name)] = Name;
+      RegularImports[applyNameType(NameType, Name,
+                                   M == IMAGE_FILE_MACHINE_I386)] = Name;
       Members.push_back(OF.createShortImport(Name, E.Ordinal, ImportType,
                                              NameType, ExportName, M));
     }

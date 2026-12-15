@@ -8,6 +8,7 @@
 
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Object/COFF.h"
+#include "llvm/Object/COFFImportFile.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Testing/Support/Error.h"
@@ -396,4 +397,52 @@ TEST(COFFObjectFileTest, RelocationsOutOfBounds) {
   Expected<const coff_section *> SecOrErr = (*ObjOrErr)->getSection(1);
   ASSERT_THAT_EXPECTED(SecOrErr, Succeeded());
   EXPECT_TRUE((*ObjOrErr)->getRelocations(*SecOrErr).empty());
+}
+
+TEST(COFFImportFileTest, ApplyNameTypeUnderscoreOnlyOnX86) {
+  auto makeExportName = [](COFF::MachineTypes Machine,
+                           COFF::ImportNameType NameType, StringRef SymName) {
+    coff_import_header Hdr = {};
+    Hdr.Sig1 = 0;
+    Hdr.Sig2 = 0xFFFF;
+    Hdr.Machine = Machine;
+    Hdr.TypeInfo = (static_cast<uint16_t>(NameType) << 2) | COFF::IMPORT_CODE;
+
+    std::string Buf;
+    Buf.append(reinterpret_cast<const char *>(&Hdr), sizeof(Hdr));
+    Buf.append(SymName.data(), SymName.size());
+    Buf.push_back('\0');
+    Buf.append("test.dll");
+    Buf.push_back('\0');
+
+    COFFImportFile Import(MemoryBufferRef(Buf, "test.dll"));
+    return Import.getExportName().str();
+  };
+
+  // On x86, leading '_' (as well as '?' and '@') is stripped for NOPREFIX and
+  // UNDECORATE.
+  EXPECT_EQ(makeExportName(COFF::IMAGE_FILE_MACHINE_I386,
+                           COFF::IMPORT_NAME_UNDECORATE, "_foo@4"),
+            "foo");
+  EXPECT_EQ(makeExportName(COFF::IMAGE_FILE_MACHINE_I386,
+                           COFF::IMPORT_NAME_NOPREFIX, "_foo"),
+            "foo");
+  EXPECT_EQ(makeExportName(COFF::IMAGE_FILE_MACHINE_I386,
+                           COFF::IMPORT_NAME_UNDECORATE, "@fast@8"),
+            "fast");
+
+  // On non-x86 (e.g. x64 / ARM64), leading '_' must be preserved, while '?'
+  // and '@' prefixes and '@...' suffixes are still handled.
+  EXPECT_EQ(makeExportName(COFF::IMAGE_FILE_MACHINE_AMD64,
+                           COFF::IMPORT_NAME_UNDECORATE, "_uvfunc@@16"),
+            "_uvfunc");
+  EXPECT_EQ(makeExportName(COFF::IMAGE_FILE_MACHINE_AMD64,
+                           COFF::IMPORT_NAME_NOPREFIX, "_leading"),
+            "_leading");
+  EXPECT_EQ(makeExportName(COFF::IMAGE_FILE_MACHINE_AMD64,
+                           COFF::IMPORT_NAME_UNDECORATE, "?cxx@foo"),
+            "cxx");
+  EXPECT_EQ(makeExportName(COFF::IMAGE_FILE_MACHINE_ARM64,
+                           COFF::IMPORT_NAME_UNDECORATE, "_arm64func@8"),
+            "_arm64func");
 }
