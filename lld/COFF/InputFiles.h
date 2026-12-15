@@ -254,12 +254,14 @@ private:
 
   void readAssociativeDefinition(
       COFFSymbolRef coffSym,
-      const llvm::object::coff_aux_section_definition *def);
+      const llvm::object::coff_aux_section_definition *def,
+      llvm::SmallDenseSet<uint32_t, 4> *badAssocSections = nullptr);
 
   void readAssociativeDefinition(
       COFFSymbolRef coffSym,
       const llvm::object::coff_aux_section_definition *def,
-      uint32_t parentSection);
+      uint32_t parentSection,
+      llvm::SmallDenseSet<uint32_t, 4> *badAssocSections = nullptr);
 
   void recordPrevailingSymbolForMingw(
       COFFSymbolRef coffSym,
