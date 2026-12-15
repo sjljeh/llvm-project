@@ -1861,6 +1861,9 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
 - `clang-cl` now defaults to `/volatile:ms` (`-fms-volatile`) on Windows
   ARM64EC unless overridden by `/volatile:iso`.
 
+- `clang-cl /arm64EC` now upgrades `--target=aarch64-*-windows-msvc` to
+  `arm64ec`.
+
 #### LoongArch Support
 
 - `loongarch32-*-none-elf` and `loongarch64-*-none-elf` targets now use the
