@@ -272,6 +272,19 @@ ABIArgInfo ABIInfo::classifyArgForArm64ECVarArg(QualType Ty,
   llvm_unreachable("Only implemented for x86");
 }
 
+bool clang::CodeGen::hasMSVCVectorCallTrivialCopy(const CXXRecordDecl *RD) {
+  if (RD->hasNonTrivialCopyConstructor())
+    return false;
+  if (RD->needsImplicitCopyConstructor())
+    return !RD->defaultedCopyConstructorIsDeleted() &&
+           RD->hasTrivialCopyConstructor();
+  for (const CXXConstructorDecl *CD : RD->ctors())
+    if (CD->isCopyConstructor() && !CD->isDeleted() &&
+        !CD->isIneligibleOrNotSelected() && CD->isTrivial())
+      return true;
+  return false;
+}
+
 // Pin the vtable to this file.
 SwiftABIInfo::~SwiftABIInfo() = default;
 

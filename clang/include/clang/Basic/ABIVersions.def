@@ -186,6 +186,9 @@ ABI_VER_MAJOR(22)
 ///     argument back-references across aliased NEON vector types.
 ///   - On 32-bit x86 Windows, return 12-byte MS ABI member data pointers
 ///     directly rather than indirectly via `sret`.
+///   - On x86/x64 Windows, return `__vectorcall` HFAs/HVAs indirectly from C++
+///     instance methods and omit MSVC empty-subobject/polymorphic HVA
+///     disqualifiers.
 ABI_VER_MAJOR(23)
 
 /// Conform to the underlying platform's C and C++ ABIs as closely as we can.

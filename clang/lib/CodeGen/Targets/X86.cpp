@@ -875,6 +875,26 @@ ABIArgInfo X86_32ABIInfo::classifyArgumentType(QualType Ty, CCState &State,
   Ty = useFirstFieldIfTransparentUnion(Ty);
   TypeInfo TI = getContext().getTypeInfo(Ty);
 
+  bool Compat23 =
+      getContext().getLangOpts().isCompatibleWith(LangOptions::ClangABI::Ver23);
+  const Type *Base = nullptr;
+  uint64_t NumElts = 0;
+
+  // Under x86-32 __vectorcall, eligible HVAs (which require a usable trivial
+  // copy constructor and trivial destructor, ignoring move constructors) are
+  // passed in XMM registers even if the C++ ABI would otherwise classify a
+  // user-move-constructor record as inalloca.
+  if (IsVectorCall && !Compat23 && !State.IsDelegateCall &&
+      isHomogeneousAggregate(Ty, Base, NumElts)) {
+    if (State.FreeSSERegs >= NumElts) {
+      State.FreeSSERegs -= NumElts;
+      return getDirectX86Hva();
+    }
+    if (Ty->isBuiltinType())
+      return ABIArgInfo::getDirect();
+    return getIndirectResult(Ty, /*ByVal=*/false, State);
+  }
+
   // Check with the C++ ABI first.
   const RecordType *RT = Ty->getAsCanonical<RecordType>();
   if (RT) {
@@ -893,11 +913,9 @@ ABIArgInfo X86_32ABIInfo::classifyArgumentType(QualType Ty, CCState &State,
     }
   }
 
-  // Regcall uses the concept of a homogenous vector aggregate, similar
-  // to other targets.
-  const Type *Base = nullptr;
-  uint64_t NumElts = 0;
-  if ((IsRegCall || IsVectorCall) &&
+  // Regcall and Vectorcall use the concept of a homogeneous vector aggregate,
+  // similar to other targets.
+  if ((IsRegCall || (IsVectorCall && Compat23)) &&
       isHomogeneousAggregate(Ty, Base, NumElts)) {
     if (State.FreeSSERegs >= NumElts) {
       State.FreeSSERegs -= NumElts;
@@ -3598,6 +3616,13 @@ ABIArgInfo WinX86_64ABIInfo::reclassifyHvaArgForVectorCall(
     QualType Ty, unsigned &FreeSSERegs, const ABIArgInfo &current) const {
   const Type *Base = nullptr;
   uint64_t NumElts = 0;
+
+  if (const auto *RD = Ty->getAsCXXRecordDecl()) {
+    if (!getContext().getLangOpts().isCompatibleWith(
+            LangOptions::ClangABI::Ver23) &&
+        !hasMSVCVectorCallTrivialCopy(RD))
+      return current;
+  }
 
   if (!Ty->isBuiltinType() && !Ty->isVectorType() &&
       isHomogeneousAggregate(Ty, Base, NumElts) && FreeSSERegs >= NumElts) {
