@@ -47,6 +47,7 @@
 #include "llvm/Support/BinaryStreamReader.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/ConvertUTF.h"
+#include "llvm/Support/Endian.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/LEB128.h"
 #include "llvm/Support/ScopedPrinter.h"
@@ -562,6 +563,7 @@ constexpr EnumStringDef<COFF::DebugType> ImageDebugTypeDefs[] = {
     {{"ILTCG"}, COFF::IMAGE_DEBUG_TYPE_ILTCG},
     {{"MPX"}, COFF::IMAGE_DEBUG_TYPE_MPX},
     {{"Repro"}, COFF::IMAGE_DEBUG_TYPE_REPRO},
+    {{"SPGO"}, COFF::IMAGE_DEBUG_TYPE_SPGO},
     {{"ExtendedDLLCharacteristics"},
      COFF::IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS},
 };
@@ -851,10 +853,9 @@ void COFFDumper::printCOFFDebugDirectory() {
       if (Error E = Obj->getRvaAndSizeAsBytes(D.AddressOfRawData, D.SizeOfData,
                                               RawData))
         reportError(std::move(E), Obj->getFileName());
-      if (D.Type == COFF::IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS) {
-        // FIXME right now the only possible value would fit in 8 bits,
-        // but that might change in the future
-        uint16_t Characteristics = RawData[0];
+      if (D.Type == COFF::IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS &&
+          RawData.size() >= sizeof(uint32_t)) {
+        uint32_t Characteristics = support::endian::read32le(RawData.data());
         W.printFlags("ExtendedCharacteristics", Characteristics,
                      EnumStrings(PEExtendedDLLCharacteristics));
       }
