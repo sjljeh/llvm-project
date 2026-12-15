@@ -1,7 +1,7 @@
 # Test modern LoadConfig dumping:
 # - Doc 1: 280-byte (0x118) MSVC 2019 LoadConfig is not truncated, prints
 #   EnclaveConfigurationPointer, VolatileMetadataPointer, GuardEHContinuation*,
-#   GuardEHContTable, and modern GuardFlags.
+#   GuardEHContTable, VolatileMetadata, and modern GuardFlags.
 # - Doc 2: 328-byte (0x148) 64-bit LoadConfig prints XFG, CastGuard,
 #   GuardMemcpyFunctionPointer, and UmaFunctionPointers.
 # - Doc 3: 196-byte (0xC4) 32-bit LoadConfig prints all modern 32-bit fields.
@@ -30,6 +30,23 @@
 # LC280:      GuardEHContTable [
 # LC280-NEXT:   0x180001010
 # LC280-NEXT:   0x180001020
+# LC280-NEXT: ]
+# LC280-NEXT: VolatileMetadata [
+# LC280-NEXT:   Size: 0x18
+# LC280-NEXT:   MinVersion: 0x8003
+# LC280-NEXT:   MaxVersion: 0x8003
+# LC280-NEXT:   VolatileAccessTable: 0x3018
+# LC280-NEXT:   VolatileAccessTableSize: 0x8
+# LC280-NEXT:   VolatileInfoRangeTable: 0x3020
+# LC280-NEXT:   VolatileInfoRangeTableSize: 0x10
+# LC280-NEXT:   VolatileAccessTable [
+# LC280-NEXT:     0x180001004
+# LC280-NEXT:     0x180001008
+# LC280-NEXT:   ]
+# LC280-NEXT:   VolatileInfoRangeTable [
+# LC280-NEXT:     0x180001000 - 0x180001050
+# LC280-NEXT:     0x180001100 - 0x180001120
+# LC280-NEXT:   ]
 # LC280-NEXT: ]
 
 --- !COFF
@@ -344,5 +361,55 @@ sections:
     VirtualSize:     0x1000
     StructuredData:
       - Binary: 0000FFFFFFFFFFFFFFFFFFFFFFFFFFFF
+symbols: []
+...
+
+# Doc 7: VolatileMetadataPointer targeting a section with SizeOfRawData == 0 or
+# an out-of-bounds PointerToRawData must not read past EOF or crash.
+# RUN: yaml2obj --docnum=7 %s -o %t7.dll
+# RUN: %python -c "d=bytearray(open(r'%t7.dll','rb').read()); off=d.find(b'.bss\0\0\0\0'); d[off+20:off+24]=b'\x00\x00\x00\x70'; open(r'%t7.dll','wb').write(d)"
+# RUN: llvm-readobj --coff-load-config %t7.dll | FileCheck %s --check-prefix=VMOOB
+
+# VMOOB:      LoadConfig [
+# VMOOB:        VolatileMetadataPointer: 0x140002000
+# VMOOB-NOT:  VolatileMetadata [
+
+--- !COFF
+OptionalHeader:
+  ImageBase:        0x140000000
+  SectionAlignment: 4096
+  FileAlignment:    512
+  DLLCharacteristics: [ ]
+  LoadConfigTable:
+    RelativeVirtualAddress: 0x1000
+    Size:            0x140
+header:
+  Machine:         IMAGE_FILE_MACHINE_AMD64
+  Characteristics: [ IMAGE_FILE_EXECUTABLE_IMAGE, IMAGE_FILE_LARGE_ADDRESS_AWARE, IMAGE_FILE_DLL ]
+sections:
+  - Name:            .rdata
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ ]
+    VirtualAddress:  0x1000
+    VirtualSize:     0x140
+    StructuredData:
+      - UInt32: 0x140       # Size
+      # 252 zero bytes (offsets 0x04..0xFF)
+      - Binary: 0000000000000000000000000000000000000000000000000000000000000000
+      - Binary: 0000000000000000000000000000000000000000000000000000000000000000
+      - Binary: 0000000000000000000000000000000000000000000000000000000000000000
+      - Binary: 0000000000000000000000000000000000000000000000000000000000000000
+      - Binary: 0000000000000000000000000000000000000000000000000000000000000000
+      - Binary: 0000000000000000000000000000000000000000000000000000000000000000
+      - Binary: 0000000000000000000000000000000000000000000000000000000000000000
+      - Binary: 00000000000000000000000000000000000000000000000000000000
+      # 0x100: VolatileMetadataPointer = 0x140002000 (points into .bss)
+      - UInt32: 0x40002000
+      - UInt32: 0x1
+      - Binary: 0000000000000000000000000000000000000000000000000000000000000000
+      - Binary: 00000000000000000000000000000000000000000000000000000000
+  - Name:            .bss
+    Characteristics: [ IMAGE_SCN_CNT_UNINITIALIZED_DATA, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE ]
+    VirtualAddress:  0x2000
+    VirtualSize:     0x1000
 symbols: []
 ...

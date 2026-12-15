@@ -74,6 +74,7 @@ struct LoadConfigTables {
   uint64_t GuardLJmpTableCount = 0;
   uint64_t GuardEHContTableVA = 0;
   uint64_t GuardEHContTableCount = 0;
+  uint64_t VolatileMetadataVA = 0;
 };
 
 class COFFDumper : public ObjDumper {
@@ -1066,6 +1067,73 @@ void COFFDumper::printCOFFLoadConfig() {
       }
     }
   }
+
+  if (Tables.VolatileMetadataVA &&
+      Tables.VolatileMetadataVA >= Obj->getImageBase() &&
+      Tables.VolatileMetadataVA - Obj->getImageBase() <= UINT32_MAX) {
+    uint32_t VMRVA =
+        static_cast<uint32_t>(Tables.VolatileMetadataVA - Obj->getImageBase());
+    ArrayRef<uint8_t> VMBytes;
+    if (Error E = Obj->getRvaAndSizeAsBytes(
+            VMRVA, sizeof(coff_volatile_metadata), VMBytes)) {
+      consumeError(std::move(E));
+    } else {
+      auto *VM =
+          reinterpret_cast<const coff_volatile_metadata *>(VMBytes.data());
+      if (VM->Size >= sizeof(coff_volatile_metadata)) {
+        ListScope LS(W, "VolatileMetadata");
+        W.printHex("Size", VM->Size);
+        W.printHex("MinVersion", VM->MinVersion);
+        W.printHex("MaxVersion", VM->MaxVersion);
+        W.printHex("VolatileAccessTable", VM->VolatileAccessTable);
+        W.printHex("VolatileAccessTableSize", VM->VolatileAccessTableSize);
+        W.printHex("VolatileInfoRangeTable", VM->VolatileInfoRangeTable);
+        W.printHex("VolatileInfoRangeTableSize",
+                   VM->VolatileInfoRangeTableSize);
+
+        if (VM->VolatileAccessTable &&
+            VM->VolatileAccessTableSize >= sizeof(ulittle32_t)) {
+          uint32_t AccessCount =
+              VM->VolatileAccessTableSize /
+              static_cast<uint32_t>(sizeof(ulittle32_t));
+          uint32_t AccessBytes =
+              AccessCount * static_cast<uint32_t>(sizeof(ulittle32_t));
+          ArrayRef<uint8_t> AccessData;
+          if (Error E = Obj->getRvaAndSizeAsBytes(VM->VolatileAccessTable,
+                                                  AccessBytes, AccessData))
+            reportError(std::move(E), Obj->getFileName());
+          ListScope ALS(W, "VolatileAccessTable");
+          auto *Entries =
+              reinterpret_cast<const ulittle32_t *>(AccessData.data());
+          for (uint32_t I = 0; I < AccessCount; ++I)
+            W.startLine() << W.hex(Obj->getImageBase() + Entries[I]) << '\n';
+        }
+
+        if (VM->VolatileInfoRangeTable &&
+            VM->VolatileInfoRangeTableSize >=
+                sizeof(coff_volatile_range_entry)) {
+          uint32_t RangeCount =
+              VM->VolatileInfoRangeTableSize /
+              static_cast<uint32_t>(sizeof(coff_volatile_range_entry));
+          uint32_t RangeBytes =
+              RangeCount *
+              static_cast<uint32_t>(sizeof(coff_volatile_range_entry));
+          ArrayRef<uint8_t> RangeData;
+          if (Error E = Obj->getRvaAndSizeAsBytes(VM->VolatileInfoRangeTable,
+                                                  RangeBytes, RangeData))
+            reportError(std::move(E), Obj->getFileName());
+          ListScope RLS(W, "VolatileInfoRangeTable");
+          auto *Ranges = reinterpret_cast<const coff_volatile_range_entry *>(
+              RangeData.data());
+          for (uint32_t I = 0; I < RangeCount; ++I) {
+            uint64_t Start = Obj->getImageBase() + Ranges[I].RVA;
+            W.startLine() << W.hex(Start) << " - "
+                          << W.hex(Start + Ranges[I].Size) << '\n';
+          }
+        }
+      }
+    }
+  }
 }
 
 template <typename T>
@@ -1199,6 +1267,7 @@ void COFFDumper::printCOFFLoadConfig(const T *Conf, LoadConfigTables &Tables) {
   if (!HAS_LOAD_CONFIG_FIELD(VolatileMetadataPointer))
     return;
   W.printHex("VolatileMetadataPointer", Conf->VolatileMetadataPointer);
+  Tables.VolatileMetadataVA = Conf->VolatileMetadataPointer;
 
   if (!HAS_LOAD_CONFIG_FIELD(GuardEHContinuationTable))
     return;

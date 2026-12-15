@@ -735,6 +735,21 @@ struct coff_load_configuration64 {
   support::ulittle64_t UmaFunctionPointers;
 };
 
+struct coff_volatile_metadata {
+  support::ulittle32_t Size;
+  support::ulittle16_t MinVersion;
+  support::ulittle16_t MaxVersion;
+  support::ulittle32_t VolatileAccessTable;
+  support::ulittle32_t VolatileAccessTableSize;
+  support::ulittle32_t VolatileInfoRangeTable;
+  support::ulittle32_t VolatileInfoRangeTableSize;
+};
+
+struct coff_volatile_range_entry {
+  support::ulittle32_t RVA;
+  support::ulittle32_t Size;
+};
+
 struct chpe_metadata {
   support::ulittle32_t Version;
   support::ulittle32_t CodeMap;

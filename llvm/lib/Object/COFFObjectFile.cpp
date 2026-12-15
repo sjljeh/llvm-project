@@ -516,8 +516,15 @@ Error COFFObjectFile::getRvaAndSizeAsBytes(uint32_t RVA, uint32_t Size,
     uint32_t OffsetIntoSection = RVA - SectionStart;
     if (SectionStart <= RVA && OffsetIntoSection < Section->VirtualSize &&
         Size <= Section->VirtualSize - OffsetIntoSection) {
-      uintptr_t Begin = reinterpret_cast<uintptr_t>(base()) +
-                        Section->PointerToRawData + OffsetIntoSection;
+      if (OffsetIntoSection >= Section->SizeOfRawData ||
+          Size > Section->SizeOfRawData - OffsetIntoSection)
+        return errorCodeToError(object_error::unexpected_eof);
+      uint64_t FileOffset =
+          uint64_t(Section->PointerToRawData) + OffsetIntoSection;
+      if (FileOffset > Data.getBufferSize() ||
+          Size > Data.getBufferSize() - FileOffset)
+        return errorCodeToError(object_error::unexpected_eof);
+      uintptr_t Begin = reinterpret_cast<uintptr_t>(base()) + FileOffset;
       Contents =
           ArrayRef<uint8_t>(reinterpret_cast<const uint8_t *>(Begin), Size);
       return Error::success();
