@@ -42,6 +42,7 @@ def no_color_diagnostics: Flag<["--"], "no-color-diagnostics">,
 def color_diagnostics_eq: Joined<["--"], "color-diagnostics=">,
     HelpText<"Use colors in diagnostics (default: auto)">,
     MetaVarName<"[auto,always,never]">;
+def comment : P_priv<"comment">;
 def defaultlib : P<"defaultlib", "Add the library to the list of input files">;
 def delayload : P<"delayload", "Delay loaded DLL name">;
 def diasdkdir : P<"diasdkdir", "Set the location of the DIA SDK">;
@@ -392,15 +393,17 @@ def summary : F<"summary">;
 // The flags below do nothing. They are defined only for link.exe compatibility.
 //==============================================================================
 
+def d2_fh4 : F<"d2:-FH4-">;
 def ignoreidl : F<"ignoreidl">;
 def ltcg : F<"ltcg">;
 def assemblydebug : F<"assemblydebug">;
 def nologo : F<"nologo">;
 def throwingnew : F<"throwingnew">;
 def editandcontinue : F<"editandcontinue">;
-def fastfail : F<"fastfail">;
+defm fastfail : B_priv<"fastfail">;
 def kernel : F<"kernel">;
 def pdbcompress : F<"pdbcompress">;
+def pdb4gbstreams : F<"pdb4gbstreams">;
 def emitpogophaseinfo : F<"emitpogophaseinfo">;
 defm emittoolversioninfo: B<
     "emittoolversioninfo",
@@ -422,3 +425,32 @@ def tlbid : P_priv<"tlbid">;
 def tlbout : P_priv<"tlbout">;
 def verbose_all : P_priv<"verbose">;
 def guardsym : P_priv<"guardsym">;
+def linkreprotarget : P_priv<"linkreprotarget">;
+def dynamicdeopt : F<"dynamicdeopt">;
+def dynamicdeopt_opt : P_priv<"dynamicdeopt">;
+def dynamicdeopt_allowicf : F<"dynamicdeopt-allowicf">;
+def spd : P_priv<"spd">;
+def spdembed : F<"spdembed">;
+def spdin : P_priv<"spdin">;
+def spgo : F<"spgo">;
+def spgo_opt : P_priv<"spgo">;
+def genprofile : F<"genprofile">;
+def genprofile_opt : P_priv<"genprofile">;
+def fastgenprofile : F<"fastgenprofile">;
+def fastgenprofile_opt : P_priv<"fastgenprofile">;
+def useprofile : F<"useprofile">;
+def useprofile_opt : P_priv<"useprofile">;
+def noassembly : F<"noassembly">;
+defm delaysign : B_priv<"delaysign">;
+def keyfile : P_priv<"keyfile">;
+def keycontainer : P_priv<"keycontainer">;
+def clrimagetype : P_priv<"clrimagetype">;
+def clrloaderoptimization : P_priv<"clrloaderoptimization">;
+def clrsupportlasterror : F<"clrsupportlasterror">;
+def clrsupportlasterror_opt : P_priv<"clrsupportlasterror">;
+def clrthreadattribute : P_priv<"clrthreadattribute">;
+def clrunmanagedcodecheck : F<"clrunmanagedcodecheck">;
+def clrunmanagedcodecheck_opt : P_priv<"clrunmanagedcodecheck">;
+def assemblylinkresource : P_priv<"assemblylinkresource">;
+def assemblymodule : P_priv<"assemblymodule">;
+def assemblyresource : P_priv<"assemblyresource">;
