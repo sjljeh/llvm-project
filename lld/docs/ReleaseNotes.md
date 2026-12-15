@@ -119,6 +119,8 @@ from the [LLVM releases web site](https://llvm.org/releases/).
   `DELAYLOAD_IAT_IN_ITS_OWN_SECTION` in `GuardFlags` (including on ARM64X).
 * Added support for `/exportpadmin[:<N>]` and enabled unconditional
   `/functionpadmin` padding on x64, ARMNT, and ARM64 matching `link.exe`.
+* Added support for `/emitvolatilemetadata`, `__volatile_metadata`, and
+  `.voltbl`/`@vol.md` volatile metadata aggregation in LoadConfig.
 
 ### MinGW Improvements
 

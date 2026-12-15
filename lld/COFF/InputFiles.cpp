@@ -107,7 +107,7 @@ static void checkAndSetWeakAlias(SymbolTable &symtab, InputFile *f,
 }
 
 static bool ignoredSymbolName(StringRef name) {
-  return name == "@feat.00" || name == "@comp.id";
+  return name == "@feat.00" || name == "@comp.id" || name == "@vol.md";
 }
 
 static coff_symbol_generic *cloneSymbol(COFFSymbolRef sym) {
@@ -446,6 +446,21 @@ SectionChunk *ObjFile::readSection(uint32_t sectionNumber,
   if (!symtab.ctx.config.includeDwarfChunks && name.starts_with(".debug_"))
     return nullptr;
 
+  // .voltbl sections have IMAGE_SCN_LNK_REMOVE | IMAGE_SCN_LNK_INFO set and
+  // are either associated with their parent code sections via COMDAT
+  // association (/Gy) or non-COMDAT streams of [0xFFFFFFFF, symIdx, off...]
+  // records (default cl /volatileMetadata without /Gy). Keep them out of
+  // `chunks` so they are never emitted directly, and aggregate them into
+  // .rdata$voltmd in Writer.
+  if (name == ".voltbl") {
+    SectionChunk *c = make<SectionChunk>(this, sec);
+    if (def)
+      c->checksum = def->CheckSum;
+    if (!(sec->Characteristics & llvm::COFF::IMAGE_SCN_LNK_COMDAT))
+      voltblEntries.push_back({nullptr, c});
+    return c;
+  }
+
   if (sec->Characteristics & llvm::COFF::IMAGE_SCN_LNK_REMOVE)
     return nullptr;
   SectionChunk *c;
@@ -536,6 +551,8 @@ void ObjFile::readAssociativeDefinition(
     if (c) {
       c->selection = IMAGE_COMDAT_SELECT_ASSOCIATIVE;
       parent->addAssociative(c);
+      if (c->getSectionName() == ".voltbl")
+        voltblEntries.push_back({parent, c});
     }
   } else {
     sparseChunks[sectionNumber] = nullptr;
@@ -900,6 +917,8 @@ std::optional<Symbol *> ObjFile::createDefined(
 
     if (name == "@feat.00")
       feat00Flags = sym.getValue();
+    if (name == "@vol.md")
+      volMdVersion = static_cast<uint16_t>(sym.getValue());
     // Skip special symbols.
     if (ignoredSymbolName(name))
       return nullptr;
