@@ -1796,6 +1796,10 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
 - `clang-cl` now supports `/ZH:SHA384` and `/ZH:SHA512` (and `-gsrc-hash=sha384`
   and `-gsrc-hash=sha512`) for source file checksums in debug info.
 
+- `#pragma intrinsic(...)` now re-enables builtins previously disabled by
+  `#pragma function(...)`, and `#pragma function(...)` now emits call-site
+  `nobuiltin` attributes to prevent IR passes from rewriting disabled calls.
+
 #### LoongArch Support
 
 - `loongarch32-*-none-elf` and `loongarch64-*-none-elf` targets now use the
