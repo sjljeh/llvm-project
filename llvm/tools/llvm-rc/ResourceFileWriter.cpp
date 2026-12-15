@@ -11,6 +11,7 @@
 //===---------------------------------------------------------------------===//
 
 #include "ResourceFileWriter.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Object/WindowsResource.h"
@@ -21,6 +22,10 @@
 #include "llvm/Support/Path.h"
 #include "llvm/Support/Process.h"
 #include "llvm/Support/raw_ostream.h"
+
+#ifdef _WIN32
+#include "llvm/Support/Windows/WindowsSupport.h"
+#endif
 
 using namespace llvm::support;
 
@@ -138,6 +143,16 @@ enum class NullHandlingMethod {
   CutAtNull,      // Terminate string on '\0'.
   CutAtDoubleNull // Terminate string on '\0\0'; strip final '\0'.
 };
+
+static std::optional<uint8_t> unicodeToCp1252(UTF16 Ch) {
+  if (Ch < 0x80 || (Ch >= 0xA0 && Ch <= 0xFF))
+    return static_cast<uint8_t>(Ch);
+  for (unsigned C = 0x80; C <= 0x9F; ++C) {
+    if (cp1252ToUnicode(static_cast<unsigned char>(C)) == Ch)
+      return static_cast<uint8_t>(C);
+  }
+  return std::nullopt;
+}
 
 static bool isValidCodePage(unsigned CP) {
   if (CP == 0 || CP > 0xffff)
@@ -260,12 +275,98 @@ static Error decodeCodePageToUTF16(StringRef Str, int CodePage,
       Chars.push_back(cp1252ToUnicode(static_cast<unsigned char>(C)));
     return Error::success();
   }
+  bool AllAscii = all_of(
+      Str, [](char C) { return static_cast<unsigned char>(C) <= 0x7F; });
+  if (AllAscii) {
+    for (char C : Str)
+      Chars.push_back(static_cast<unsigned char>(C));
+    return Error::success();
+  }
+#ifdef _WIN32
+  if (CodePage != CpAcp) {
+    int WideLen = ::MultiByteToWideChar(static_cast<UINT>(CodePage), 0,
+                                        Str.data(), static_cast<int>(Str.size()),
+                                        nullptr, 0);
+    if (WideLen > 0) {
+      SmallVector<wchar_t, 128> Wide(WideLen);
+      int Written = ::MultiByteToWideChar(
+          static_cast<UINT>(CodePage), 0, Str.data(),
+          static_cast<int>(Str.size()), Wide.data(), WideLen);
+      if (Written == WideLen) {
+        static_assert(sizeof(wchar_t) == sizeof(UTF16),
+                      "Expected 16-bit wchar_t on Windows");
+        for (wchar_t WC : Wide)
+          Chars.push_back(static_cast<UTF16>(WC));
+        return Error::success();
+      }
+    }
+  }
+#endif
   // For other, unknown codepages, only allow plain ASCII input.
   for (char C : Str) {
     if (static_cast<unsigned char>(C) > 0x7F)
       return createError("Non-ASCII 8-bit codepoint (" + Twine(C) +
                          ") can't be interpreted in the current codepage");
     Chars.push_back(static_cast<unsigned char>(C));
+  }
+  return Error::success();
+}
+
+static Error encodeUTF16ToCodePage(ArrayRef<UTF16> Wide, int CodePage,
+                                   StringRef Context,
+                                   SmallVectorImpl<uint8_t> &Out) {
+  if (Wide.empty())
+    return Error::success();
+  if (CodePage == CpUtf8) {
+    Out.resize(Wide.size() * UNI_MAX_UTF8_BYTES_PER_CODE_POINT);
+    const UTF16 *Src = Wide.data();
+    const UTF16 *SrcEnd = Wide.data() + Wide.size();
+    UTF8 *Dst = Out.data();
+    UTF8 *DstEnd = Out.data() + Out.size();
+    ConversionResult CR =
+        ConvertUTF16toUTF8(&Src, SrcEnd, &Dst, DstEnd, lenientConversion);
+    if (CR != conversionOK)
+      return createError("Failed to encode UTF-8 narrow string in " + Context);
+    Out.resize(static_cast<size_t>(Dst - Out.data()));
+    return Error::success();
+  }
+  if (CodePage == CpWin1252 || CodePage == CpAcp) {
+    Out.reserve(Wide.size());
+    for (UTF16 Ch : Wide) {
+      std::optional<uint8_t> Byte = unicodeToCp1252(Ch);
+      // Match rc.exe (WideCharToMultiByte): substitute '?' for code points not
+      // representable in CP1252.
+      Out.push_back(Byte ? *Byte : static_cast<uint8_t>('?'));
+    }
+    return Error::success();
+  }
+  if (all_of(Wide, [](UTF16 Ch) { return Ch <= 0x7F; })) {
+    Out.reserve(Wide.size());
+    for (UTF16 Ch : Wide)
+      Out.push_back(static_cast<uint8_t>(Ch));
+    return Error::success();
+  }
+#ifdef _WIN32
+  int ByteLen = ::WideCharToMultiByte(
+      static_cast<UINT>(CodePage), 0,
+      reinterpret_cast<const wchar_t *>(Wide.data()),
+      static_cast<int>(Wide.size()), nullptr, 0, nullptr, nullptr);
+  if (ByteLen > 0) {
+    Out.resize(ByteLen);
+    int Written = ::WideCharToMultiByte(
+        static_cast<UINT>(CodePage), 0,
+        reinterpret_cast<const wchar_t *>(Wide.data()),
+        static_cast<int>(Wide.size()), reinterpret_cast<char *>(Out.data()),
+        ByteLen, nullptr, nullptr);
+    if (Written == ByteLen)
+      return Error::success();
+    Out.clear();
+  }
+#endif
+  for (UTF16 Ch : Wide) {
+    RETURN_IF_ERROR(checkNumberFits<uint8_t>(
+        Ch, Twine("Character in narrow string in ") + Context));
+    Out.push_back(static_cast<uint8_t>(Ch));
   }
   return Error::success();
 }
@@ -297,17 +398,7 @@ static Error processString(StringRef Str, NullHandlingMethod NullHandler,
   Result.reserve(Chars.size());
   size_t Pos = 0;
 
-  auto AddRes = [&Result, NullHandler, IsLongString](UTF16 Char) -> Error {
-    if (!IsLongString) {
-      if (NullHandler == NullHandlingMethod::UserResource) {
-        // Narrow strings in user-defined resources are *not* output in
-        // UTF-16 format.
-        if (Char > 0xFF)
-          return createError("Non-8-bit codepoint (" + Twine(Char) +
-                             ") can't occur in a user-defined narrow string");
-      }
-    }
-
+  auto AddRes = [&Result](UTF16 Char) -> Error {
     Result.push_back(Char);
     return Error::success();
   };
@@ -325,7 +416,16 @@ static Error processString(StringRef Str, NullHandlingMethod NullHandler,
       } else if (EscapeCodePage == CpWin1252) {
         Char = cp1252ToUnicode(static_cast<unsigned char>(Char));
       } else if (EscapeCodePage != CpUtf8 && Char > 0x7F) {
-        // Unknown/unsupported codepage, only allow ASCII input.
+#ifdef _WIN32
+        if (EscapeCodePage != CpAcp) {
+          char Byte = static_cast<char>(Char);
+          wchar_t WCh = 0;
+          if (::MultiByteToWideChar(static_cast<UINT>(EscapeCodePage), 0, &Byte,
+                                    1, &WCh, 1) == 1) {
+            return AddRes(static_cast<UTF16>(WCh));
+          }
+        }
+#endif
         return createError("Non-ASCII 8-bit codepoint (" + Twine(Char) +
                            ") can't "
                            "occur in a non-Unicode string");
@@ -599,16 +699,18 @@ Error ResourceFileWriter::writeDataElements(
         Elem.getString(), NullHandlingMethod::UserResource, IsLongString,
         ProcessedString, ActiveCodePage, Params.EscapeCodePage));
 
-    for (auto Ch : ProcessedString) {
-      if (IsLongString) {
+    if (IsLongString) {
+      for (auto Ch : ProcessedString)
         writeInt(Ch);
-        continue;
-      }
-
-      RETURN_IF_ERROR(checkNumberFits<uint8_t>(
-          Ch, Twine("Character in narrow string in ") + Context));
-      writeInt<uint8_t>(Ch);
+      continue;
     }
+
+    SmallVector<uint8_t, 128> Encoded;
+    // Narrow RCDATA strings are encoded using the CLI/default code page
+    // (Params.EscapeCodePage), not #pragma code_page(...), matching rc.exe.
+    RETURN_IF_ERROR(encodeUTF16ToCodePage(
+        ProcessedString, Params.EscapeCodePage, Context, Encoded));
+    writeObject(ArrayRef<uint8_t>(Encoded));
   }
   if (CodePageChanges)
     RETURN_IF_ERROR(applyCodePageChanges(*CodePageChanges, CpIdx, Data.size()));
@@ -1598,10 +1700,20 @@ Error ResourceFileWriter::writeStringTableBundleBody(const RCResource *Base) {
     if (Res->Bundle.Data[ID]) {
       bool IsLongString;
       for (StringRef S : Res->Bundle.Data[ID]->Strings)
-        RETURN_IF_ERROR(processString(S, NullHandlingMethod::CutAtDoubleNull,
+        RETURN_IF_ERROR(processString(S, NullHandlingMethod::UserResource,
                                       IsLongString, Data,
                                       Res->Bundle.Data[ID]->CodePage,
                                       Params.EscapeCodePage));
+      // Apply CutAtDoubleNull after concatenating adjacent string literals,
+      // matching rc.exe.
+      for (size_t Pos = 0; Pos + 1 < Data.size(); ++Pos) {
+        if (Data[Pos] == '\0' && Data[Pos + 1] == '\0') {
+          Data.resize(Pos);
+          break;
+        }
+      }
+      if (!Data.empty() && Data.back() == '\0')
+        Data.pop_back();
       if (AppendNull)
         Data.push_back('\0');
     }
