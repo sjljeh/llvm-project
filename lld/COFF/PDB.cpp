@@ -1713,6 +1713,24 @@ void PDBLinker::addSections(ArrayRef<uint8_t> sectionTable) {
       dbiBuilder.addDbgStream(pdb::DbgHeaderType::SectionHdr, sectionTable));
 }
 
+static bool isSecrelReloc(Triple::ArchType arch, uint16_t type) {
+  switch (arch) {
+  case Triple::x86_64:
+    return type == COFF::IMAGE_REL_AMD64_SECREL;
+  case Triple::x86:
+    return type == COFF::IMAGE_REL_I386_SECREL;
+  case Triple::aarch64:
+    return type == COFF::IMAGE_REL_ARM64_SECREL ||
+           type == COFF::IMAGE_REL_ARM64_SECREL_LOW12A ||
+           type == COFF::IMAGE_REL_ARM64_SECREL_HIGH12A ||
+           type == COFF::IMAGE_REL_ARM64_SECREL_LOW12L;
+  case Triple::thumb:
+    return type == COFF::IMAGE_REL_ARM_SECREL;
+  default:
+    return false;
+  }
+}
+
 static bool relocEmitsFixup(Triple::ArchType arch, uint16_t type) {
   // ABSOLUTE is a no-op, and section-relative and paired helper relocations
   // do not describe independent image address fixups.
@@ -1830,7 +1848,8 @@ void PDBLinker::addFixupSubstream() {
       // regardless of the target's architecture.
       bool isGuest = isArm64EC(ctx.config.machine) && arch == Triple::x86_64;
       for (const coff_relocation &r : sc->getRelocs()) {
-        if (!relocEmitsFixup(arch, r.Type))
+        bool isSecrel = isSecrelReloc(arch, r.Type);
+        if (!isSecrel && !relocEmitsFixup(arch, r.Type))
           continue;
         auto *d =
             dyn_cast_or_null<Defined>(sc->file->getSymbol(r.SymbolTableIndex));
@@ -1841,9 +1860,16 @@ void PDBLinker::addFixupSubstream() {
         if (!targetOS)
           continue;
 
+        bool isTlsTarget =
+            targetOS->name == ".tls" || ctx.mergedTlsChunks.contains(targetChunk);
+        if (isSecrel && !isTlsTarget)
+          continue;
+
         uint32_t targetRVA = static_cast<uint32_t>(d->getRVA());
         uint16_t flags = 0;
-        if (targetOS->header.Characteristics & COFF::IMAGE_SCN_CNT_CODE)
+        if (isSecrel)
+          flags = FixupRecord::TLS;
+        else if (targetOS->header.Characteristics & COFF::IMAGE_SCN_CNT_CODE)
           flags = functionEntryRVAs.contains(targetRVA) ? FixupRecord::Function
                                                         : FixupRecord::Code;
         else if (targetOS->name == ".tls")
