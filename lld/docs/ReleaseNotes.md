@@ -101,6 +101,8 @@ from the [LLVM releases web site](https://llvm.org/releases/).
   compiled with `/kernel`.
 * `lld-link` now warns (`LNK4078`) when multiple output sections share a name
   with different attributes.
+* PE optional header `BaseOfCode`, `SizeOfCode`, `BaseOfData`, and
+  `SizeOfUninitializedData` are now computed across all matching sections.
 
 ### MinGW Improvements
 
