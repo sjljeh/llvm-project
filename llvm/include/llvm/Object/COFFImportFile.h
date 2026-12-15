@@ -150,6 +150,13 @@ LLVM_ABI Error writeImportLibrary(StringRef ImportName, StringRef Path,
 LLVM_ABI void writeCOFFStringTable(std::vector<uint8_t> &B,
                                    ArrayRef<const std::string_view> Strings);
 
+/// Writes a COFF export object file (.exp) containing an .edata section (and
+/// optional .drectve section) describing the Exports array.
+LLVM_ABI Error writeExportFile(StringRef ImportName, StringRef Path,
+                               ArrayRef<COFFShortExport> Exports,
+                               COFF::MachineTypes Machine, bool MinGW = false,
+                               StringRef Directives = "");
+
 } // namespace object
 } // namespace llvm
 
