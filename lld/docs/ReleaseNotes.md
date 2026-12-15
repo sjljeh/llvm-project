@@ -84,6 +84,9 @@ from the [LLVM releases web site](https://llvm.org/releases/).
   to `%_PDB%` and `%_EXT%`.
 * `/wholearchive:<name>` now matches archives by basename (including
   `.drectve` `/defaultlib` inputs) and eagerly includes `-start-lib` inputs.
+* Improved `/section` attribute handling to support attribute negation (`!`),
+  `K`/`P` semantics, multi-flag accumulation, `ALIGN=#`, and discardable
+  section ordering.
 
 ### MinGW Improvements
 
