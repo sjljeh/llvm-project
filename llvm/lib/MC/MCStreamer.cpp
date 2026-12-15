@@ -1598,6 +1598,8 @@ bool MCStreamer::popSection() {
 
   if (NewSec.first && OldSec != NewSec)
     changeSection(NewSec.first, NewSec.second);
+  else if (!NewSec.first)
+    CurFrag = nullptr;
   SectionStack.pop_back();
   return true;
 }

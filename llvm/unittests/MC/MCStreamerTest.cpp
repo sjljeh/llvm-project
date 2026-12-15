@@ -1,0 +1,90 @@
+//===- MCStreamerTest.cpp -------------------------------------------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/MC/MCAsmBackend.h"
+#include "llvm/MC/MCAsmInfo.h"
+#include "llvm/MC/MCCodeEmitter.h"
+#include "llvm/MC/MCContext.h"
+#include "llvm/MC/MCInstrInfo.h"
+#include "llvm/MC/MCObjectFileInfo.h"
+#include "llvm/MC/MCObjectStreamer.h"
+#include "llvm/MC/MCObjectWriter.h"
+#include "llvm/MC/MCRegisterInfo.h"
+#include "llvm/MC/MCSubtargetInfo.h"
+#include "llvm/MC/MCTargetOptions.h"
+#include "llvm/MC/TargetRegistry.h"
+#include "llvm/Support/TargetSelect.h"
+#include "llvm/Support/raw_ostream.h"
+#include "llvm/TargetParser/Triple.h"
+#include "gtest/gtest.h"
+
+#include <memory>
+#include <string>
+
+using namespace llvm;
+
+namespace {
+
+TEST(MCStreamerTest, PopSectionToEmptyClearsFragmentState) {
+  llvm::InitializeAllTargetInfos();
+  llvm::InitializeAllTargetMCs();
+
+  Triple TT("x86_64-pc-windows-msvc");
+  std::string Error;
+  const Target *TheTarget = TargetRegistry::lookupTarget(TT, Error);
+  if (!TheTarget)
+    GTEST_SKIP();
+
+  MCTargetOptions MCOptions;
+  std::unique_ptr<MCRegisterInfo> MRI(TheTarget->createMCRegInfo(TT));
+  std::unique_ptr<MCAsmInfo> MAI(
+      TheTarget->createMCAsmInfo(*MRI, TT, MCOptions));
+  std::unique_ptr<const MCSubtargetInfo> STI(
+      TheTarget->createMCSubtargetInfo(TT, "", ""));
+  std::unique_ptr<const MCInstrInfo> MII(TheTarget->createMCInstrInfo());
+
+  MCContext Ctx(TT, *MAI, *MRI, *STI);
+  std::unique_ptr<MCObjectFileInfo> MOFI(
+      TheTarget->createMCObjectFileInfo(Ctx, /*PIC=*/false));
+  Ctx.setObjectFileInfo(MOFI.get());
+
+  SmallVector<char, 0> ObjBuf;
+  raw_svector_ostream OS(ObjBuf);
+  MCCodeEmitter *MCE = TheTarget->createMCCodeEmitter(*MII, Ctx);
+  MCAsmBackend *MAB =
+      TheTarget->createMCAsmBackend(*STI, *MRI, MCTargetOptions());
+  std::unique_ptr<MCObjectWriter> OW = MAB->createObjectWriter(OS);
+  std::unique_ptr<MCStreamer> Streamer(TheTarget->createMCObjectStreamer(
+      TT, Ctx, std::unique_ptr<MCAsmBackend>(MAB), std::move(OW),
+      std::unique_ptr<MCCodeEmitter>(MCE), *STI));
+
+  // Push before any section is active, switch to .text and emit bytes so
+  // CurFrag and FragSpace are populated, then pop back to the empty section.
+  ASSERT_EQ(Streamer->getCurrentSection().first, nullptr);
+  ASSERT_EQ(Streamer->getCurrentFragment(), nullptr);
+
+  Streamer->pushSection();
+  Streamer->switchSection(MOFI->getTextSection());
+  Streamer->emitInt8(0x90);
+  ASSERT_EQ(Streamer->getCurrentSection().first, MOFI->getTextSection());
+  ASSERT_NE(Streamer->getCurrentFragment(), nullptr);
+
+  ASSERT_TRUE(Streamer->popSection());
+  EXPECT_EQ(Streamer->getCurrentSection().first, nullptr);
+  EXPECT_EQ(Streamer->getCurrentFragment(), nullptr);
+
+  // Switching to another section afterwards should emit cleanly without
+  // writing into stale fragment space from the popped section.
+  Streamer->switchSection(MOFI->getDataSection());
+  Streamer->emitInt8(0x42);
+  Streamer->finish();
+  EXPECT_FALSE(Ctx.hadError());
+}
+
+} // namespace
