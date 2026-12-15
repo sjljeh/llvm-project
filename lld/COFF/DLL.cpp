@@ -370,6 +370,23 @@ static const uint8_t tailMergeARM[] = {
     0x60, 0x47,             // bx      ip
 };
 
+// Unwind data for TailMergeChunkARM: a 44-byte (22-halfword) Thumb-2 function
+// that pushes {r0-r3, r11, lr} and {d0-d7}, and ends in "bx ip".
+static const uint8_t tailMergeUnwindInfoARM[] = {
+    0x16, 0x00, 0x20, 0x33, // FunctionLength=22, E=1, EpilogueStart=6,
+                            // CodeWords=3
+    0xf5, 0x07,             // vpush {d0-d7}
+    0xfc,                   // nop.w
+    0xa8, 0x0f,             // push.w {r0-r3, r11, lr}
+    0xff,                   // end
+    0xf5, 0x07,             // vpop {d0-d7}
+    0xa8, 0x0f,             // pop.w {r0-r3, r11, lr}
+    0xfd,                   // bx <reg>
+    0x00,
+};
+static_assert(sizeof(tailMergeARM) == 22 * 2,
+              "tailMergeUnwindInfoARM describes 22 halfwords");
+
 static const uint8_t thunkARM64[] = {
     0x11, 0x00, 0x00, 0x90, // adrp    x17, #0      __imp_<FUNCNAME>
     0x31, 0x02, 0x00, 0x91, // add     x17, x17, #0 :lo12:__imp_<FUNCNAME>
@@ -407,6 +424,21 @@ static const uint8_t tailMergeARM64[] = {
     0xfd, 0x7b, 0xce, 0xa8, // ldp     x29, x30, [sp], #224
     0x00, 0x02, 0x1f, 0xd6, // br      x16
 };
+
+// See
+// https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling#xdata-records
+static const uint8_t tailMergeUnwindInfoARM64[] = {
+    0x1d, 0x00, 0x40, 0x30, // FunctionLength=29, EpilogCount=1, CodeWords=6
+    0x12, 0x00, 0x00, 0x03, // Epilog at instruction 18, codes at index 12
+    0xe3, 0xe3, 0xe3, 0xe3, // nop x4 (stp q6..q0)
+    0xe3, 0xe3, 0xe3, 0xe3, // nop x4 (str x8, stp x6..x2)
+    0xe3, 0xe1, 0x9b, 0xe4, // nop (stp x0, x1), set_fp, save_fplr_x #224, end
+    0xe3, 0xe3, 0xe3, 0xe3, // nop x4 (ldp q6..q0)
+    0xe3, 0xe3, 0xe3, 0xe3, // nop x4 (ldr x8, ldp x6..x2)
+    0xe3, 0x9b, 0xe4, 0xe3, // nop (ldp x0, x1), save_fplr_x #224, end, padding
+};
+static_assert(sizeof(tailMergeARM64) == 29 * 4,
+              "tailMergeUnwindInfoARM64 describes 29 instructions");
 
 // A chunk for the delay import thunk.
 class ThunkChunkX64 : public NonSectionCodeChunk {
@@ -627,7 +659,8 @@ public:
     memcpy(buf, tailMergeARM, sizeof(tailMergeARM));
     applyMOV32T(buf + 14, desc->getRVA() + ctx.config.imageBase);
     // The helper can be more than 16 MiB away, out of reach of a bl.
-    applyMOV32T(buf + 22, (helper->getRVA() + ctx.config.imageBase) | 1);
+    if (helper)
+      applyMOV32T(buf + 22, getARMTargetRVA(helper) + ctx.config.imageBase);
   }
 
   void getBaserels(std::vector<Baserel> *res) override {
@@ -640,6 +673,42 @@ public:
 
 private:
   const COFFLinkerContext &ctx;
+};
+
+class TailMergeUnwindInfoARM : public NonSectionChunk {
+public:
+  TailMergeUnwindInfoARM() { setAlignment(4); }
+
+  size_t getSize() const override { return sizeof(tailMergeUnwindInfoARM); }
+  MachineTypes getMachine() const override { return ARMNT; }
+
+  void writeTo(uint8_t *buf) const override {
+    memcpy(buf, tailMergeUnwindInfoARM, sizeof(tailMergeUnwindInfoARM));
+  }
+};
+
+class TailMergePDataChunkARM : public NonSectionChunk {
+public:
+  TailMergePDataChunkARM(Chunk *tm, Chunk *unwind) : tm(tm), unwind(unwind) {
+    setAlignment(4);
+  }
+
+  size_t getSize() const override { return 2 * sizeof(uint32_t); }
+  MachineTypes getMachine() const override { return ARMNT; }
+
+  void writeTo(uint8_t *buf) const override {
+    write32le(buf + 0, tm->getRVA() | 1); // Thumb code
+    write32le(buf + 4, unwind->getRVA());
+  }
+
+  void getFixups(const COFFLinkerContext &,
+                 std::vector<pdb::FixupRecord> &out) const override {
+    out.emplace_back(IMAGE_REL_ARM_ADDR32NB, 0, rva, tm->getRVA() | 1);
+    out.emplace_back(IMAGE_REL_ARM_ADDR32NB, 0, rva + 4, unwind->getRVA());
+  }
+
+  Chunk *tm = nullptr;
+  Chunk *unwind = nullptr;
 };
 
 class ThunkChunkARM64 : public NonSectionCodeChunk {
@@ -655,7 +724,7 @@ public:
     memcpy(buf, thunkARM64, sizeof(thunkARM64));
     applyArm64Addr(buf + 0, imp->getRVA(), rva + 0, 12);
     applyArm64Imm(buf + 4, imp->getRVA() & 0xfff, 0);
-    applyArm64Branch26(buf + 8, tailMerge->getRVA() - rva - 8);
+    applyArm64Branch26(buf + 8, int64_t(tailMerge->getRVA()) - rva - 8);
   }
 
   void getFixups(const COFFLinkerContext &,
@@ -708,6 +777,44 @@ public:
 private:
   static constexpr uint32_t descOffset = 48;
   static constexpr uint32_t helperOffset = 56;
+};
+
+class TailMergePDataChunkARM64 : public NonSectionChunk {
+public:
+  TailMergePDataChunkARM64(Chunk *tm, Chunk *unwind) : tm(tm), unwind(unwind) {
+    // See
+    // https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling#pdata-records
+    setAlignment(4);
+  }
+
+  size_t getSize() const override { return 2 * sizeof(uint32_t); }
+  MachineTypes getMachine() const override { return ARM64; }
+
+  void writeTo(uint8_t *buf) const override {
+    write32le(buf + 0, tm->getRVA());     // TailMergeChunk start RVA
+    write32le(buf + 4, unwind->getRVA()); // UnwindInfo RVA
+  }
+
+  void getFixups(const COFFLinkerContext &,
+                 std::vector<pdb::FixupRecord> &out) const override {
+    out.emplace_back(IMAGE_REL_ARM64_ADDR32NB, 0, rva, tm->getRVA());
+    out.emplace_back(IMAGE_REL_ARM64_ADDR32NB, 0, rva + 4, unwind->getRVA());
+  }
+
+  Chunk *tm = nullptr;
+  Chunk *unwind = nullptr;
+};
+
+class TailMergeUnwindInfoARM64 : public NonSectionChunk {
+public:
+  TailMergeUnwindInfoARM64() { setAlignment(4); }
+
+  size_t getSize() const override { return sizeof(tailMergeUnwindInfoARM64); }
+  MachineTypes getMachine() const override { return ARM64; }
+
+  void writeTo(uint8_t *buf) const override {
+    memcpy(buf, tailMergeUnwindInfoARM64, sizeof(tailMergeUnwindInfoARM64));
+  }
 };
 
 // A chunk for the import descriptor table.
@@ -1308,7 +1415,14 @@ Chunk *DelayLoadContents::newTailMergePDataChunk(SymbolTable &symtab,
     if (!symtab.tailMergeUnwindInfoChunk)
       symtab.tailMergeUnwindInfoChunk = make<TailMergeUnwindInfoX64>();
     return make<TailMergePDataChunkX64>(tm, symtab.tailMergeUnwindInfoChunk);
-    // FIXME: Add support for other architectures.
+  case ARM64:
+    if (!symtab.tailMergeUnwindInfoChunk)
+      symtab.tailMergeUnwindInfoChunk = make<TailMergeUnwindInfoARM64>();
+    return make<TailMergePDataChunkARM64>(tm, symtab.tailMergeUnwindInfoChunk);
+  case ARMNT:
+    if (!symtab.tailMergeUnwindInfoChunk)
+      symtab.tailMergeUnwindInfoChunk = make<TailMergeUnwindInfoARM>();
+    return make<TailMergePDataChunkARM>(tm, symtab.tailMergeUnwindInfoChunk);
   default:
     return nullptr; // Just don't generate unwind info.
   }
