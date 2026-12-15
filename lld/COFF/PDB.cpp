@@ -1345,6 +1345,27 @@ void PDBLinker::addNamedStreams() {
     exitOnErr(builder.addNamedStream(stream, data->getBuffer()));
     ctx.driver.takeBuffer(std::move(data));
   }
+
+  if (!ctx.config.sourceLinkFile.empty()) {
+    ErrorOr<std::unique_ptr<MemoryBuffer>> dataOrErr =
+        MemoryBuffer::getFile(ctx.config.sourceLinkFile);
+    if (!dataOrErr) {
+      Err(ctx) << "/sourcelink: could not open '" << ctx.config.sourceLinkFile
+               << "': " << dataOrErr.getError().message();
+    } else {
+      std::unique_ptr<MemoryBuffer> data = std::move(*dataOrErr);
+      if (data->getBuffer().empty()) {
+        Err(ctx) << "/sourcelink: invalid or corrupt file '"
+                 << ctx.config.sourceLinkFile << "' (empty)";
+      } else {
+        if (!ctx.config.namedStreams.count("sourcelink$1"))
+          exitOnErr(builder.addNamedStream("sourcelink$1", data->getBuffer()));
+        if (!ctx.config.namedStreams.count("sourcelink$2"))
+          exitOnErr(builder.addNamedStream("sourcelink$2", ""));
+        ctx.driver.takeBuffer(std::move(data));
+      }
+    }
+  }
 }
 
 static codeview::CPUType toCodeViewMachine(COFF::MachineTypes machine) {

@@ -108,6 +108,7 @@ def pdbstripped : P<"pdbstripped", "Stripped PDB file path">;
 def pdbstream : Joined<["/", "-", "/?", "-?"], "pdbstream:">,
     MetaVarName<"<name>=<file>">,
     HelpText<"Embed the contents of <file> in the PDB as named stream <name>">;
+def sourcelink : P<"sourcelink", "Embed a Source Link JSON file in the PDB">;
 def section : P<"section", "Specify section attributes">;
 def sectionlayout : P<"sectionlayout", "Specifies the layout strategy for output sections">;
 def stack   : P<"stack", "Size of the stack">;
