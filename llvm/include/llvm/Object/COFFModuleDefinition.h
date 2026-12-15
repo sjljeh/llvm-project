@@ -21,12 +21,15 @@
 #include "llvm/BinaryFormat/COFF.h"
 #include "llvm/Object/COFFImportFile.h"
 #include "llvm/Support/Compiler.h"
+#include <string>
+#include <vector>
 
 namespace llvm {
 namespace object {
 
 struct COFFModuleDefinition {
   std::vector<COFFShortExport> Exports;
+  std::vector<std::string> Warnings;
   std::string OutputFile;
   std::string ImportName;
   uint64_t ImageBase = 0;
