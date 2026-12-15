@@ -402,6 +402,7 @@ private:
     std::string TextValue;
   };
   StringMap<Variable> Variables;
+  StringMap<bool> PublicSymbols;
 
   /// Stack of active struct definitions.
   SmallVector<StructInfo, 1> StructInProgress;
@@ -2963,25 +2964,24 @@ bool MasmParser::parseDirectiveEquate(StringRef IDVal, StringRef Name,
   StringRef ExprAsString = StringRef(
       StartLoc.getPointer(), EndLoc.getPointer() - StartLoc.getPointer());
 
-  int64_t Value;
-  if (!Expr->evaluateAsAbsolute(Value, getStreamer().getAssemblerPtr())) {
-    if (DirKind == DK_ASSIGN)
-      return Error(
-          StartLoc,
-          "expected absolute expression; not all symbols have known values",
-          {StartLoc, EndLoc});
-
+  int64_t Value = 0;
+  bool IsAbsolute =
+      Expr->evaluateAsAbsolute(Value, getStreamer().getAssemblerPtr());
+  if (!IsAbsolute && DirKind != DK_ASSIGN) {
     // Not an absolute expression; define as a text replacement.
     return setTextVariable(Var, Name, ExprAsString, NameLoc,
                            Variable::REDEFINABLE);
   }
 
   auto *Sym = static_cast<MCSymbolCOFF *>(getContext().parseSymbol(Var.Name));
+  if (Sym->isDefined() && !Sym->isVariable())
+    return Error(NameLoc, "symbol '" + Name + "' is already defined");
   const MCConstantExpr *PrevValue =
       Sym->isVariable()
           ? dyn_cast_or_null<MCConstantExpr>(Sym->getVariableValue())
           : nullptr;
-  if (Var.IsText || !PrevValue || PrevValue->getValue() != Value) {
+  if (Var.IsText || !PrevValue || !IsAbsolute ||
+      PrevValue->getValue() != Value) {
     switch (Var.Redefinable) {
     case Variable::NOT_REDEFINABLE:
       return Error(getTok().getLoc(), "invalid variable redefinition");
@@ -3001,8 +3001,11 @@ bool MasmParser::parseDirectiveEquate(StringRef IDVal, StringRef Name,
                                            : Variable::NOT_REDEFINABLE;
 
   Sym->setRedefinable(Var.Redefinable != Variable::NOT_REDEFINABLE);
-  Sym->setVariableValue(Expr);
-  Sym->setExternal(false);
+  if (getStreamer().getAssemblerPtr())
+    Out.emitAssignment(Sym, Expr);
+  else
+    Sym->setVariableValue(Expr);
+  Sym->setExternal(PublicSymbols.contains(Var.Name.lower()));
 
   return false;
 }
@@ -4696,6 +4699,8 @@ bool MasmParser::parseDirectiveSymbolAttribute(MCSymbolAttr Attr) {
 
     if (!getStreamer().emitSymbolAttribute(Sym, Attr))
       return Error(Loc, "unable to emit symbol attribute");
+    if (Attr == MCSA_Global)
+      PublicSymbols[Sym->getName().lower()] = true;
     return false;
   };
 
