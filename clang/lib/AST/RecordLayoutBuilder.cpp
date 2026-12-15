@@ -2803,7 +2803,9 @@ MicrosoftRecordLayoutBuilder::getAdjustedElementInfo(
 }
 
 void MicrosoftRecordLayoutBuilder::layout(const RecordDecl *RD) {
-  // For C record layout, zero-sized records always have size 4.
+  // For C record layout, zero-sized records have minimum size 4 (except
+  // flexible-array / zero-length-array-only structs starting in MSVC 19.52,
+  // handled in finalizeLayout).
   MinEmptyStructSize = CharUnits::fromQuantity(4);
   initializeLayout(RD);
   layoutFields(RD);
@@ -3330,8 +3332,14 @@ void MicrosoftRecordLayoutBuilder::finalizeLayout(const RecordDecl *RD) {
       LeadsWithZeroSizedBase = true;
     }
     // Zero-sized structures have size equal to their alignment if a
-    // __declspec(align) came into play.
-    if (RequiredAlignment >= MinEmptyStructSize)
+    // __declspec(align) came into play, or in C mode starting with MSVC 19.52
+    // for structs containing a flexible or zero-length array member (not
+    // zero-width-bitfield-only structs, which remain 4 bytes).
+    if (RequiredAlignment >= MinEmptyStructSize ||
+        (!isa<CXXRecordDecl>(RD) &&
+         Context.getLangOpts().isCompatibleWithMSVC(LangOptions::MSVC2026_2) &&
+         llvm::any_of(RD->fields(),
+                      [](const FieldDecl *FD) { return !FD->isBitField(); })))
       Size = Alignment;
     else
       Size = MinEmptyStructSize;
