@@ -60,7 +60,17 @@ static constexpr std::pair<StringLiteral, StringLiteral> MtNsHrefsPrefixes[] = {
     {"urn:schemas-microsoft-com:asm.v3", "ms_asmv3"},
     {"http://schemas.microsoft.com/SMI/2005/WindowsSettings",
      "ms_windowsSettings"},
-    {"urn:schemas-microsoft-com:compatibility.v1", "ms_compatibilityv1"}};
+    {"urn:schemas-microsoft-com:compatibility.v1", "ms_compatibilityv1"},
+    {"http://schemas.microsoft.com/SMI/2011/WindowsSettings",
+     "ms_windowsSettings2011"},
+    {"http://schemas.microsoft.com/SMI/2016/WindowsSettings",
+     "ms_windowsSettings2016"},
+    {"http://schemas.microsoft.com/SMI/2017/WindowsSettings",
+     "ms_windowsSettings2017"},
+    {"http://schemas.microsoft.com/SMI/2019/WindowsSettings",
+     "ms_windowsSettings2019"},
+    {"http://schemas.microsoft.com/SMI/2020/WindowsSettings",
+     "ms_windowsSettings2020"}};
 
 static bool xmlStringsEqual(const unsigned char *A, const unsigned char *B) {
   // Handle null pointers.  Comparison of 2 null pointers returns true because
@@ -71,9 +81,10 @@ static bool xmlStringsEqual(const unsigned char *A, const unsigned char *B) {
 }
 
 static bool isMergeableElement(const unsigned char *ElementName) {
-  for (StringRef S : {"application", "assembly", "assemblyIdentity",
-                      "compatibility", "noInherit", "requestedExecutionLevel",
-                      "requestedPrivileges", "security", "trustInfo"}) {
+  for (StringRef S :
+       {"application", "assembly", "assemblyIdentity", "compatibility",
+        "noInherit", "requestedExecutionLevel", "requestedPrivileges",
+        "security", "trustInfo", "windowsSettings"}) {
     if (S == FROM_XML_CHAR(ElementName)) {
       return true;
     }
@@ -261,11 +272,13 @@ static Error mergeAttributes(xmlNodePtr OriginalNode,
     // namespace that doesn't use the attribute.
     xmlAttrPtr NewProp =
         xmlNewProp(OriginalNode, Attribute->name, Attribute->children->content);
-    Expected<xmlNsPtr> ExplicitOrError =
-        searchOrDefine(Attribute->ns->href, OriginalNode);
-    if (!ExplicitOrError)
-      return ExplicitOrError.takeError();
-    NewProp->ns = std::move(ExplicitOrError.get());
+    if (Attribute->ns) {
+      Expected<xmlNsPtr> ExplicitOrError =
+          searchOrDefine(Attribute->ns->href, OriginalNode);
+      if (!ExplicitOrError)
+        return ExplicitOrError.takeError();
+      NewProp->ns = std::move(ExplicitOrError.get());
+    }
   }
   return Error::success();
 }
@@ -394,14 +407,15 @@ static Error mergeNamespaces(xmlNodePtr OriginalNode,
       // implicitly inherited.
     } else if (getNamespaceWithPrefix(nullptr, NonDominantNode)) {
       if (DominantNode->parent) {
-        xmlNsPtr ClosestDefault = getClosestDefault(DominantNode->parent);
-        Expected<xmlNsPtr> EC =
-            searchOrDefine(ClosestDefault->href, DominantNode);
-        if (!EC) {
-          return EC.takeError();
+        if (xmlNsPtr ClosestDefault = getClosestDefault(DominantNode->parent)) {
+          Expected<xmlNsPtr> EC =
+              searchOrDefine(ClosestDefault->href, DominantNode);
+          if (!EC) {
+            return EC.takeError();
+          }
+          xmlNsPtr ExplicitDefault = std::move(EC.get());
+          explicateNamespace(ExplicitDefault, DominantNode);
         }
-        xmlNsPtr ExplicitDefault = std::move(EC.get());
-        explicateNamespace(ExplicitDefault, DominantNode);
       }
     }
   } else {
@@ -446,14 +460,15 @@ static Error mergeNamespaces(xmlNodePtr OriginalNode,
         // default definition still applies to all children, so they must be
         // updated to explicitly refer to the namespace they had previously
         // been inheriting implicitly.
-        xmlNsPtr ClosestDefault = getClosestDefault(NonDominantNode);
-        Expected<xmlNsPtr> EC =
-            searchOrDefine(ClosestDefault->href, NonDominantNode);
-        if (!EC) {
-          return EC.takeError();
+        if (xmlNsPtr ClosestDefault = getClosestDefault(NonDominantNode)) {
+          Expected<xmlNsPtr> EC =
+              searchOrDefine(ClosestDefault->href, NonDominantNode);
+          if (!EC) {
+            return EC.takeError();
+          }
+          xmlNsPtr ExplicitDefault = std::move(EC.get());
+          explicateNamespace(ExplicitDefault, NonDominantNode);
         }
-        xmlNsPtr ExplicitDefault = std::move(EC.get());
-        explicateNamespace(ExplicitDefault, NonDominantNode);
       }
     }
   }
@@ -476,7 +491,7 @@ static bool isRecognizedNamespace(const unsigned char *NsHref) {
 }
 
 static bool hasRecognizedNamespace(xmlNodePtr Node) {
-  return isRecognizedNamespace(Node->ns->href);
+  return Node->ns && isRecognizedNamespace(Node->ns->href);
 }
 
 // Ensure a node's inherited namespace is actually defined in the tree it
@@ -501,6 +516,64 @@ static Error reconcileNamespaces(xmlNodePtr Node) {
   return Error::success();
 }
 
+static bool isWindowsSettingsNamespace(const unsigned char *NsHref) {
+  if (!NsHref)
+    return false;
+  StringRef Href = FROM_XML_CHAR(NsHref);
+  return isRecognizedNamespace(NsHref) && Href.ends_with("/WindowsSettings");
+}
+
+static bool elementsIdentical(xmlNodePtr A, xmlNodePtr B) {
+  if (A->type != XML_ELEMENT_NODE || B->type != XML_ELEMENT_NODE)
+    return false;
+  if (!xmlStringsEqual(A->name, B->name))
+    return false;
+  const unsigned char *HrefA = A->ns ? A->ns->href : nullptr;
+  const unsigned char *HrefB = B->ns ? B->ns->href : nullptr;
+  if (!xmlStringsEqual(HrefA, HrefB) &&
+      !(isWindowsSettingsNamespace(HrefA) && isWindowsSettingsNamespace(HrefB)))
+    return false;
+
+  size_t CountA = 0, CountB = 0;
+  for (xmlAttrPtr Attr = A->properties; Attr; Attr = Attr->next)
+    ++CountA;
+  for (xmlAttrPtr Attr = B->properties; Attr; Attr = Attr->next)
+    ++CountB;
+  if (CountA != CountB)
+    return false;
+  for (xmlAttrPtr AttrA = A->properties; AttrA; AttrA = AttrA->next) {
+    xmlAttrPtr AttrB = getAttribute(B, AttrA->name);
+    if (!AttrB)
+      return false;
+    const unsigned char *AttrHrefA = AttrA->ns ? AttrA->ns->href : nullptr;
+    const unsigned char *AttrHrefB = AttrB->ns ? AttrB->ns->href : nullptr;
+    if (!xmlStringsEqual(AttrHrefA, AttrHrefB))
+      return false;
+    const unsigned char *ValA =
+        AttrA->children ? AttrA->children->content : nullptr;
+    const unsigned char *ValB =
+        AttrB->children ? AttrB->children->content : nullptr;
+    if (!xmlStringsEqual(ValA, ValB))
+      return false;
+  }
+
+  xmlNodePtr ChildA = A->children;
+  xmlNodePtr ChildB = B->children;
+  while (ChildA && ChildB) {
+    if (ChildA->type != ChildB->type)
+      return false;
+    if (ChildA->type == XML_ELEMENT_NODE) {
+      if (!elementsIdentical(ChildA, ChildB))
+        return false;
+    } else if (!xmlStringsEqual(ChildA->content, ChildB->content)) {
+      return false;
+    }
+    ChildA = ChildA->next;
+    ChildB = ChildB->next;
+  }
+  return !ChildA && !ChildB;
+}
+
 // Recursively merge the two given manifest trees, depending on which elements
 // are of a mergeable type, and choose namespaces according to which have
 // higher priority.
@@ -509,9 +582,25 @@ static Error treeMerge(xmlNodePtr OriginalRoot, xmlNodePtr AdditionalRoot) {
     return E;
   if (auto E = mergeNamespaces(OriginalRoot, AdditionalRoot))
     return E;
+  bool DeduplicateChildren =
+      xmlStringsEqual(OriginalRoot->name, TO_XML_CHAR("windowsSettings"));
   xmlNodePtr AdditionalFirstChild = AdditionalRoot->children;
   xmlNode StoreNext;
   for (xmlNodePtr Child = AdditionalFirstChild; Child; Child = Child->next) {
+    if (DeduplicateChildren && Child->type == XML_ELEMENT_NODE) {
+      bool AlreadyPresent = false;
+      for (xmlNodePtr OrigChild = OriginalRoot->children; OrigChild;
+           OrigChild = OrigChild->next) {
+        if (elementsIdentical(OrigChild, Child)) {
+          if (auto E = mergeNamespaces(OrigChild, Child))
+            return E;
+          AlreadyPresent = true;
+          break;
+        }
+      }
+      if (AlreadyPresent)
+        continue;
+    }
     xmlNodePtr OriginalChildWithName;
     if (!isMergeableElement(Child->name) ||
         !(OriginalChildWithName =
