@@ -20,6 +20,7 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/MC/MCAsmInfo.h"
@@ -404,6 +405,8 @@ private:
   StringMap<Variable> Variables;
   StringMap<bool> PublicSymbols;
 
+  StringMap<uint64_t> RecordFieldMasks;
+  StringMap<unsigned> RecordWidths;
   /// Stack of active struct definitions.
   SmallVector<StructInfo, 1> StructInProgress;
 
@@ -716,6 +719,7 @@ private:
     DK_ECHO,
     DK_STRUCT,
     DK_UNION,
+    DK_RECORD,
     DK_ENDS,
     DK_END,
     DK_PUSHFRAME,
@@ -881,6 +885,7 @@ private:
 
   bool parseDirectiveStruct(StringRef Directive, DirectiveKind DirKind,
                             StringRef Name, SMLoc NameLoc);
+  bool parseDirectiveRecord(StringRef Name, SMLoc NameLoc);
   bool parseDirectiveNestedStruct(StringRef Directive, DirectiveKind DirKind);
   bool parseDirectiveEnds(StringRef Name, SMLoc NameLoc);
   bool parseDirectiveNestedEnds();
@@ -1420,6 +1425,27 @@ bool MasmParser::parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc,
         return false;
       }
       return Error(FirstTokenLoc, "cannot apply 'imagerel' to this expression");
+    }
+    if (Identifier.equals_insensitive("mask")) {
+      SMLoc FieldLoc = getTok().getLoc();
+      StringRef Field;
+      if (parseIdentifier(Field))
+        return Error(FieldLoc, "expected record or record field after MASK");
+      std::string Key = Field.lower();
+      if (auto Mask = RecordFieldMasks.find(Key);
+          Mask != RecordFieldMasks.end()) {
+        Res = MCConstantExpr::create(Mask->getValue(), getContext());
+      } else if (auto Width = RecordWidths.find(Key);
+                 Width != RecordWidths.end()) {
+        uint64_t RecordMask = Width->getValue() == 64
+                                  ? UINT64_MAX
+                                  : (1ULL << Width->getValue()) - 1;
+        Res = MCConstantExpr::create(RecordMask, getContext());
+      } else {
+        return Error(FieldLoc, "expected record or record field after MASK");
+      }
+      EndLoc = SMLoc::getFromPointer(Field.end());
+      return false;
     }
     if (Identifier == "$") {
       if (checkForValidSection())
@@ -2304,6 +2330,9 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
   case DK_UNION:
     Lex();
     return parseDirectiveStruct(nextVal, DirKind, IDVal, IDLoc);
+  case DK_RECORD:
+    Lex();
+    return parseDirectiveRecord(IDVal, IDLoc);
   case DK_ENDS:
     Lex();
     return parseDirectiveEnds(IDVal, IDLoc);
@@ -4192,6 +4221,98 @@ bool MasmParser::parseDirectiveNamedStructValue(const StructInfo &Structure,
   return false;
 }
 
+/// parseDirectiveRecord
+///   ::= name RECORD field:width[=value] [, field:width[=value]]*
+bool MasmParser::parseDirectiveRecord(StringRef Name, SMLoc NameLoc) {
+  if (RecordWidths.contains(Name.lower()))
+    return Error(NameLoc, "record '" + Name + "' is already defined");
+
+  const unsigned MaxRecordWidth =
+      getContext().getTargetTriple().isArch64Bit() ? 64 : 32;
+
+  struct FieldInfo {
+    StringRef Name;
+    SMLoc Loc;
+    unsigned Width;
+  };
+  SmallVector<FieldInfo, 8> Fields;
+  unsigned TotalWidth = 0;
+
+  while (true) {
+    SMLoc FieldLoc = getTok().getLoc();
+    StringRef FieldName;
+    if (parseIdentifier(FieldName))
+      return Error(FieldLoc, "expected field name in RECORD directive");
+    if (parseToken(AsmToken::Colon, "expected ':' after record field name"))
+      return true;
+
+    int64_t Width;
+    SMLoc WidthLoc = getTok().getLoc();
+    if (parseAbsoluteExpression(Width))
+      return Error(WidthLoc, "expected record field width");
+    if (Width <= 0 || static_cast<uint64_t>(Width) > MaxRecordWidth ||
+        TotalWidth + static_cast<uint64_t>(Width) > MaxRecordWidth)
+      return Error(WidthLoc, "record width must be between 1 and " +
+                                 Twine(MaxRecordWidth) + " bits");
+
+    if (parseOptionalToken(AsmToken::Equal)) {
+      SMLoc InitLoc = getTok().getLoc();
+      int64_t InitialValue;
+      if (parseAbsoluteExpression(InitialValue))
+        return Error(InitLoc, "expected record field value");
+      if (Width < 64) {
+        uint64_t MaxValue = (1ULL << Width) - 1;
+        if (InitialValue < 0 || static_cast<uint64_t>(InitialValue) > MaxValue)
+          return Error(InitLoc, "record field value does not fit its width");
+      }
+    }
+
+    Fields.push_back({FieldName, FieldLoc, static_cast<unsigned>(Width)});
+    TotalWidth += Width;
+
+    if (!parseOptionalToken(AsmToken::Comma))
+      break;
+    while (getTok().is(AsmToken::EndOfStatement))
+      Lex();
+  }
+
+  if (parseEOL())
+    return true;
+
+  // Validate all field names before mutating parser state so a late duplicate
+  // field error does not leave partial definitions behind.
+  StringSet<> SeenFields;
+  for (const FieldInfo &Field : Fields) {
+    std::string Key = Field.Name.lower();
+    if (!SeenFields.insert(Key).second || Variables.contains(Key) ||
+        RecordFieldMasks.contains(Key))
+      return Error(Field.Loc,
+                   "record field '" + Field.Name + "' is already defined");
+  }
+
+  unsigned Offset = TotalWidth;
+  for (const FieldInfo &Field : Fields) {
+    Offset -= Field.Width;
+    std::string Key = Field.Name.lower();
+
+    uint64_t Mask =
+        Field.Width == 64 ? UINT64_MAX : ((1ULL << Field.Width) - 1) << Offset;
+    RecordFieldMasks[Key] = Mask;
+
+    Variable &Var = Variables[Key];
+    Var.Name = Field.Name;
+    Var.Redefinable = Variable::NOT_REDEFINABLE;
+    auto *Sym =
+        static_cast<MCSymbolCOFF *>(getContext().parseSymbol(Field.Name));
+    Sym->setRedefinable(false);
+    Sym->setVariableValue(MCConstantExpr::create(Offset, getContext()));
+    Sym->setExternal(false);
+  }
+
+  RecordWidths[Name.lower()] = TotalWidth;
+  return false;
+}
+
 /// parseDirectiveStruct
 ///  ::= <name> (STRUC | STRUCT | UNION) [fieldAlign] [, NONUNIQUE]
 ///      (dataDir | generalDir | offsetDir | nestedStruct)+
@@ -5394,6 +5515,7 @@ void MasmParser::initializeDirectiveKindMap() {
   DirectiveKindMap["real4"] = DK_REAL4;
   DirectiveKindMap["real8"] = DK_REAL8;
   DirectiveKindMap["real10"] = DK_REAL10;
+  DirectiveKindMap["record"] = DK_RECORD;
   DirectiveKindMap["align"] = DK_ALIGN;
   DirectiveKindMap["even"] = DK_EVEN;
   DirectiveKindMap["org"] = DK_ORG;
