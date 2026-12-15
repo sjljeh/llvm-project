@@ -2651,6 +2651,9 @@ public:
   CharUnits VBPtrOffset;
   /// Minimum record size possible.
   CharUnits MinEmptyStructSize;
+  /// Offset of the end of non-virtual base classes before any fields are laid
+  /// out.
+  CharUnits BaseEndOffset;
   /// Offset of the first non-bitfield field (nonzero when a record starts with
   /// bitfields, which MSVC does not overlap with [[msvc::no_unique_address]]).
   CharUnits FirstNonBitfieldOffset;
@@ -3050,6 +3053,7 @@ void MicrosoftRecordLayoutBuilder::layoutNonVirtualBase(
 
 void MicrosoftRecordLayoutBuilder::layoutFields(const RecordDecl *RD) {
   LastFieldIsNonZeroWidthBitfield = false;
+  BaseEndOffset = Size;
   FirstNonBitfieldOffset = CharUnits::Zero();
   HasNonBitfieldField = false;
   HasLeadingBitfield = false;
@@ -3076,6 +3080,50 @@ static bool isMSOverlappingEmptyRecord(const ASTContext &Context,
     ++FieldIdx;
   }
   return true;
+}
+
+static bool recordContainsSubobject(const CXXRecordDecl *Container,
+                                    const CXXRecordDecl *Target) {
+  if (Container == Target)
+    return true;
+  for (const CXXBaseSpecifier &Base : Container->bases()) {
+    if (Base.isVirtual())
+      continue;
+    if (recordContainsSubobject(Base.getType()->getAsCXXRecordDecl(), Target))
+      return true;
+  }
+  for (const FieldDecl *Field : Container->fields()) {
+    if (!Field->isBitField()) {
+      if (const CXXRecordDecl *FieldRD = Field->getType()->getAsCXXRecordDecl())
+        if (recordContainsSubobject(FieldRD, Target))
+          return true;
+    }
+  }
+  return false;
+}
+
+template <typename BaseMapT>
+static bool fieldSharesTypeWithPlacedBases(const BaseMapT &Bases,
+                                           const CXXRecordDecl *FieldClass) {
+  for (const auto &[BaseDecl, BaseOffset] : Bases)
+    if (recordContainsSubobject(BaseDecl, FieldClass))
+      return true;
+  for (const CXXBaseSpecifier &Base : FieldClass->bases()) {
+    if (Base.isVirtual())
+      continue;
+    if (fieldSharesTypeWithPlacedBases(Bases,
+                                       Base.getType()->getAsCXXRecordDecl()))
+      return true;
+  }
+  for (const FieldDecl *SubField : FieldClass->fields()) {
+    if (!SubField->isBitField()) {
+      if (const CXXRecordDecl *SubRD =
+              SubField->getType()->getAsCXXRecordDecl())
+        if (fieldSharesTypeWithPlacedBases(Bases, SubRD))
+          return true;
+    }
+  }
+  return false;
 }
 
 void MicrosoftRecordLayoutBuilder::layoutField(const FieldDecl *FD) {
@@ -3106,11 +3154,21 @@ void MicrosoftRecordLayoutBuilder::layoutField(const FieldDecl *FD) {
   } else if (EmptySubobjects) {
     CharUnits EmptyStartOffset =
         Compat23 ? CharUnits::Zero()
-                 : FirstNonBitfieldOffset.alignTo(Info.Alignment);
-    if (!IsOverlappingEmptyField)
+                 : std::max(BaseEndOffset, FirstNonBitfieldOffset)
+                       .alignTo(Info.Alignment);
+    if (!IsOverlappingEmptyField) {
       FieldOffset = DataSize.alignTo(Info.Alignment);
-    else
+    } else if (!Compat23 && !Bases.empty() &&
+               fieldSharesTypeWithPlacedBases(Bases, FieldClass)) {
+      // When an empty [[msvc::no_unique_address]] field shares a type with a
+      // placed non-virtual base subobject, MSVC places it after existing bases
+      // and fields rather than at the start offset.
+      FieldOffset = std::max(DataSize, Size).alignTo(Info.Alignment);
+      if (FieldOffset == CharUnits::Zero())
+        FieldOffset = Info.Alignment;
+    } else {
       FieldOffset = EmptyStartOffset;
+    }
 
     while (!EmptySubobjects->CanPlaceFieldAtOffset(FD, FieldOffset)) {
       const CXXRecordDecl *ParentClass = cast<CXXRecordDecl>(FD->getParent());

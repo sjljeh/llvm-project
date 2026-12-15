@@ -207,27 +207,100 @@ namespace Empty {
     ~OversizedEmpty();
     [[msvc::no_unique_address]] A a;
   };
-  static_assert(sizeof(OversizedEmpty) == 1);
+  static_assert(sizeof(OversizedEmpty) == 2);
 
   // CHECK:*** Dumping AST Record Layout
   // CHECK:          0 | struct Empty::OversizedEmpty
   // CHECK-NEXT:     0 |   struct Empty::A (base) (empty)
-  // CHECK-NEXT:     0 |   struct Empty::A a (empty)
-  // CHECK-NEXT:       | [sizeof=1, align=1,
-  // CHECK-NEXT:       |  nvsize=1, nvalign=1]
+  // CHECK-NEXT:     1 |   struct Empty::A a (empty)
+  // CHECK-NEXT:       | [sizeof=2, align=1,
+  // CHECK-NEXT:       |  nvsize=2, nvalign=1]
 
   struct HasOversizedEmpty {
     [[msvc::no_unique_address]] OversizedEmpty m;
   };
-  static_assert(sizeof(HasOversizedEmpty) == 1);
+  static_assert(sizeof(HasOversizedEmpty) == 2);
 
   // CHECK:*** Dumping AST Record Layout
   // CHECK:          0 | struct Empty::HasOversizedEmpty
   // CHECK-NEXT:     0 |   struct Empty::OversizedEmpty m (empty)
   // CHECK-NEXT:     0 |     struct Empty::A (base) (empty)
-  // CHECK-NEXT:     0 |     struct Empty::A a (empty)
-  // CHECK-NEXT:       | [sizeof=1, align=1,
-  // CHECK-NEXT:       |  nvsize=1, nvalign=1]
+  // CHECK-NEXT:     1 |     struct Empty::A a (empty)
+  // CHECK-NEXT:       | [sizeof=2, align=1,
+  // CHECK-NEXT:       |  nvsize=2, nvalign=1]
+
+  struct InheritAfterInt : A {
+    int x;
+    [[msvc::no_unique_address]] A a;
+  };
+  static_assert(sizeof(InheritAfterInt) == 8);
+  static_assert(__builtin_offsetof(InheritAfterInt, x) == 0);
+  static_assert(__builtin_offsetof(InheritAfterInt, a) == 4);
+
+  // CHECK:*** Dumping AST Record Layout
+  // CHECK:          0 | struct Empty::InheritAfterInt
+  // CHECK-NEXT:     0 |   struct Empty::A (base) (empty)
+  // CHECK-NEXT:     0 |   int x
+  // CHECK-NEXT:     4 |   struct Empty::A a (empty)
+  // CHECK-NEXT:       | [sizeof=8, align=4,
+  // CHECK-NEXT:       |  nvsize=8, nvalign=4]
+
+  struct BInt {
+    int b;
+  };
+  struct NonEmptyAndEmptyBases : BInt, A {
+    [[msvc::no_unique_address]] A a;
+    int x;
+  };
+  static_assert(sizeof(NonEmptyAndEmptyBases) == 8);
+  static_assert(__builtin_offsetof(NonEmptyAndEmptyBases, a) == 4);
+  static_assert(__builtin_offsetof(NonEmptyAndEmptyBases, x) == 4);
+
+  // CHECK:*** Dumping AST Record Layout
+  // CHECK:          0 | struct Empty::NonEmptyAndEmptyBases
+  // CHECK-NEXT:     0 |   struct Empty::BInt (base)
+  // CHECK-NEXT:     0 |     int b
+  // CHECK-NEXT:     4 |   struct Empty::A (base) (empty)
+  // CHECK-NEXT:     4 |   struct Empty::A a (empty)
+  // CHECK-NEXT:     4 |   int x
+  // CHECK-NEXT:       | [sizeof=8, align=4,
+  // CHECK-NEXT:       |  nvsize=8, nvalign=4]
+
+  struct MultiEmptyBases : A, A2 {
+    [[msvc::no_unique_address]] A a;
+    [[msvc::no_unique_address]] A2 b;
+    int x;
+  };
+  static_assert(sizeof(MultiEmptyBases) == 8);
+  static_assert(__builtin_offsetof(MultiEmptyBases, a) == 1);
+  static_assert(__builtin_offsetof(MultiEmptyBases, b) == 2);
+  static_assert(__builtin_offsetof(MultiEmptyBases, x) == 4);
+
+  // CHECK:*** Dumping AST Record Layout
+  // CHECK:          0 | struct Empty::MultiEmptyBases
+  // CHECK-NEXT:     0 |   struct Empty::A (base) (empty)
+  // CHECK-NEXT:     1 |   struct Empty::A2 (base) (empty)
+  // CHECK-NEXT:     1 |   struct Empty::A a (empty)
+  // CHECK-NEXT:     2 |   struct Empty::A2 b (empty)
+  // CHECK-NEXT:     4 |   int x
+  // CHECK-NEXT:       | [sizeof=8, align=4,
+  // CHECK-NEXT:       |  nvsize=8, nvalign=4]
+
+  struct OverAlignedLead {
+    [[msvc::no_unique_address]] A4 e;
+    char d;
+  };
+  static_assert(sizeof(OverAlignedLead) == 8);
+  static_assert(alignof(OverAlignedLead) == 8);
+  static_assert(__builtin_offsetof(OverAlignedLead, e) == 0);
+  static_assert(__builtin_offsetof(OverAlignedLead, d) == 0);
+
+  // CHECK:*** Dumping AST Record Layout
+  // CHECK:          0 | struct Empty::OverAlignedLead
+  // CHECK-NEXT:     0 |   struct Empty::A4 e (empty)
+  // CHECK-NEXT:     0 |   char d
+  // CHECK-NEXT:       | [sizeof=8, align=8,
+  // CHECK-NEXT:       |  nvsize=8, nvalign=8]
 
   struct WAlign8 {
     [[msvc::no_unique_address]] A4 e;
