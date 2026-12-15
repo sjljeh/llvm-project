@@ -182,7 +182,8 @@ ABI_VER_MAJOR(22)
 ///     pointer types and parameters instead of 4-byte alignment.
 ///   - On Windows ARM64 and 32-bit Windows ARM, mangle NEON vector types using
 ///     Clang's internal `__clang::__vector` representation instead of MSVC's
-///     `__n64`/`__n128` (or distinct `__*x*_t`) mangling.
+///     `__n64`/`__n128` (or distinct `__*x*_t`) mangling, and do not share
+///     argument back-references across aliased NEON vector types.
 ABI_VER_MAJOR(23)
 
 /// Conform to the underlying platform's C and C++ ABIs as closely as we can.

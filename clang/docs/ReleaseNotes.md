@@ -282,6 +282,11 @@ features cannot lower the translation-unit ABI level;
   `union __n128` matching MSVC. `-fclang-abi-compat=23` restores Clang's
   previous `__clang::__vector` mangling.
 
+- Under the Microsoft C++ ABI on Windows ARM32 and ARM64 (when aliased NEON
+  types are enabled), function argument mangling back-references are now shared
+  across distinct NEON vector types that alias to `__n64` or `__n128`.
+  `-fclang-abi-compat=23` restores the previous behavior.
+
 ### AST Dumping Potentially Breaking Changes
 
 - The AST printer (`-ast-print`) now prints a floating-point literal as the
