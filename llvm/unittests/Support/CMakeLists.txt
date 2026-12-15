@@ -88,6 +88,7 @@ add_llvm_unittest(SupportTests
   ScaledNumberTest.cpp
   ScopedPrinterTest.cpp
   SHA256.cpp
+  SHA512Test.cpp
   SignalsTest.cpp
   SipHashTest.cpp
   SourceMgrTest.cpp
