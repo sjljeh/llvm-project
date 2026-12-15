@@ -333,7 +333,7 @@ InputFile *LinkerDriver::addObjectFile(COFFLinkerContext &ctx,
 }
 
 void LinkerDriver::addBuffer(std::unique_ptr<MemoryBuffer> mb,
-                             bool wholeArchive, bool lazy) {
+                             bool wholeArchive, bool lazy, bool isDefaultLib) {
   StringRef filename = mb->getBufferIdentifier();
 
   MemoryBufferRef mbref = takeBuffer(std::move(mb));
@@ -372,7 +372,10 @@ void LinkerDriver::addBuffer(std::unique_ptr<MemoryBuffer> mb,
 
       return;
     }
-    addFile(make<ArchiveFile>(ctx, mbref, file));
+    auto *archiveFile = make<ArchiveFile>(ctx, mbref, file);
+    archiveFile->isDefaultLib = isDefaultLib;
+    ctx.archiveFileInstances.push_back(archiveFile);
+    addFile(archiveFile);
     break;
   }
   case file_magic::bitcode:
@@ -507,7 +510,7 @@ void LinkerDriver::enqueuePath(StringRef path, bool lazy, InputOpt inputOpt) {
     } else {
       handleReproFile(pathStr, inputOpt);
       ctx.driver.addBuffer(std::move(mb), inputOpt == InputOpt::WholeArchive,
-                           lazy);
+                           lazy, inputOpt == InputOpt::DefaultLib);
     }
   });
 }
@@ -1863,10 +1866,22 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   if (auto *arg = args.getLastArg(OPT_out))
     config->outputFile = arg->getValue();
 
-  // Handle /verbose
+  // Handle /verbose and /verbose:<suboption>
   if (args.hasArg(OPT_verbose))
     config->verbose = true;
+  for (auto *arg : args.filtered(OPT_verbose_all)) {
+    SmallVector<StringRef, 4> vec;
+    StringRef(arg->getValue()).split(vec, ',');
+    for (StringRef s : vec) {
+      std::string low = s.lower();
+      if (low == "unusedlibs")
+        config->verboseUnusedLibs = true;
+    }
+  }
   ctx.e.verbose = config->verbose;
+
+  // Handle /warnunusedlibs
+  config->warnUnusedLibs = args.hasArg(OPT_warnunusedlibs);
 
   // Handle /force or /force:unresolved
   if (args.hasArg(OPT_force, OPT_force_unresolved))
@@ -3162,6 +3177,35 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     findKeepUniqueSections(ctx);
     doICF(ctx);
   }
+
+  // Report unused input libraries for /WARNUNUSEDLIBS and /VERBOSE:UNUSEDLIBS.
+  if (config->warnUnusedLibs || config->verboseUnusedLibs) {
+    std::vector<std::string> unusedLibs;
+    for (ArchiveFile *archive : ctx.archiveFileInstances) {
+      if (archive->isUsed())
+        continue;
+      if (archive->isDefaultLib && !ctx.hadUnresolvedSymbol)
+        continue;
+      SmallString<128> absPath = archive->getName();
+      if (!sys::fs::make_absolute(absPath))
+        sys::path::remove_dots(absPath, true);
+      std::string pathStr = std::string(absPath);
+      unusedLibs.push_back(pathStr);
+      if (config->warnUnusedLibs)
+        Warn(ctx, 4324) << "LNK4324: unused library '" << pathStr << "'";
+    }
+    if (config->verboseUnusedLibs && !unusedLibs.empty()) {
+      SmallString<256> buf;
+      raw_svector_ostream os(buf);
+      os << "\nUnused libraries:\n";
+      for (const std::string &path : unusedLibs)
+        os << "  " << path << "\n";
+      Msg(ctx) << buf;
+    }
+  }
+
+  if (errorCount())
+    return;
 
   // Write the result.
   writeResult(ctx);

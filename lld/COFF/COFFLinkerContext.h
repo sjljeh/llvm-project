@@ -62,6 +62,8 @@ public:
   std::vector<ObjFile *> objFileInstances;
   std::map<std::string, PDBInputFile *> pdbInputFileInstances;
   std::vector<ImportFile *> importFileInstances;
+  std::vector<ArchiveFile *> archiveFileInstances;
+  bool hadUnresolvedSymbol = false;
   std::int64_t consumedInputsSize = 0;
 
   // When .tls is merged into another section, section-relative relocations

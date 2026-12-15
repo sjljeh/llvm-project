@@ -128,6 +128,9 @@ public:
   // which ensures that we don't load the same member more than once.
   void addMember(const Archive::Symbol &sym);
 
+  bool isUsed() const { return !seen.empty(); }
+  bool isDefaultLib = false;
+
 private:
   std::unique_ptr<Archive> file;
   llvm::DenseSet<uint64_t> seen;
