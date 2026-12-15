@@ -41,6 +41,7 @@
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/IntrinsicsIA64.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/IR/Type.h"
@@ -472,6 +473,10 @@ static bool mayBeLocallyConstructedDescriptor(const Value *V) {
     SmallPtrSet<const Value *, 16> Visited{Root};
     while (!Worklist.empty() && Visited.size() <= 32) {
       const Value *Cur = Worklist.pop_back_val();
+      // A nullable select/PHI can expose ConstantData as an underlying object.
+      // Such constants have no use-list; conservatively reject invariance.
+      if (!Cur->hasUseList())
+        return true;
       for (const Use &U : Cur->uses()) {
         const User *Usr = U.getUser();
         if (isa<StoreInst>(Usr) || isa<AtomicRMWInst>(Usr) ||
