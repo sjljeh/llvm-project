@@ -3728,6 +3728,12 @@ defm ms_enum_encoding : BoolFOption<"ms-enum-encoding",
           "Use MSVC 14.50 /Zc:enumEncoding ($D) mangling for enum NTTPs">,
   NegFlag<SetFalse, [], [ClangOption, CC1Option],
           "Disable MSVC 14.50 /Zc:enumEncoding mangling">>;
+defm arm64_aliased_neon_types : BoolFOption<"arm64-aliased-neon-types",
+  LangOpts<"ARM64AliasedNeonTypes">, DefaultTrue,
+  PosFlag<SetTrue, [], [ClangOption, CC1Option],
+          "Use aliased __n64/__n128 mangling for ARM64 NEON vectors under MS ABI">,
+  NegFlag<SetFalse, [], [ClangOption, CC1Option],
+          "Use distinct mangling for ARM64 NEON vectors under MS ABI">>;
 def fmsc_version : Joined<["-"], "fmsc-version=">, Group<f_Group>,
   Visibility<[ClangOption, CLOption]>,
   HelpText<"Microsoft compiler version number to report in _MSC_VER (0 = don't define it (default))">;
@@ -9862,6 +9868,12 @@ def _SLASH_Zc_enumEncoding : CLFlag<"Zc:enumEncoding">,
 def _SLASH_Zc_enumEncoding_ : CLFlag<"Zc:enumEncoding-">,
   HelpText<"Disable MSVC 14.50 enum non-type template parameter mangling (default)">,
   Alias<fno_ms_enum_encoding>;
+def _SLASH_Zc_arm64_aliased_neon_types : CLFlag<"Zc:arm64-aliased-neon-types">,
+  HelpText<"Use aliased __n64/__n128 mangling for ARM64 NEON types (default)">,
+  Alias<farm64_aliased_neon_types>;
+def _SLASH_Zc_arm64_aliased_neon_types_ : CLFlag<"Zc:arm64-aliased-neon-types-">,
+  HelpText<"Use distinct mangling for ARM64 NEON types">,
+  Alias<fno_arm64_aliased_neon_types>;
 def _SLASH_constexpr_depth : CLJoined<"constexpr:depth">,
   HelpText<"Set maximum recursion depth for constexpr evaluation">,
   Alias<fconstexpr_depth_EQ>;
