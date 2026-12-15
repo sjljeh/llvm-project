@@ -585,6 +585,15 @@ ABIArgInfo X86_32ABIInfo::classifyReturnType(QualType RetTy,
     if (EIT->getNumBits() > 64)
       return getIndirectReturnResult(RetTy, State);
 
+  // In the Microsoft x86-32 ABI, unspecified-inheritance member data pointers
+  // are 12-byte aggregates ({ i32, i32, i32 }) returned via hidden sret rather
+  // than in EAX:EDX:ECX.
+  if (!getContext().getLangOpts().isCompatibleWith(
+          LangOptions::ClangABI::Ver23) &&
+      RetTy->isMemberDataPointerType() &&
+      getContext().getTypeSize(RetTy) > 64)
+    return getIndirectReturnResult(RetTy, State);
+
   return shouldExtendReturnType(*this, RetTy) ? ABIArgInfo::getExtend(RetTy)
                                               : ABIArgInfo::getDirect();
 }
