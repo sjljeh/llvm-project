@@ -685,9 +685,20 @@ Expected<Control> RCParser::parseControl(bool IsExtended) {
   if (ClassUpper == "CONTROL") {
     // CONTROL text, id, class, style, x, y, width, height [, exstyle] [,
     // helpID]
-    ASSIGN_OR_RETURN(ClassStr, readString());
+    // class can be a quoted string ("Button", "SysListView32"), an unquoted
+    // predefined class identifier (BUTTON, EDIT, STATIC, LISTBOX, SCROLLBAR,
+    // COMBOBOX), or a numeric ordinal (0x80..0x85).
+    if (isNextTokenKind(Kind::String)) {
+      Class = read().value();
+    } else if (canStartIntExpr()) {
+      ASSIGN_OR_RETURN(ClassInt, readInt());
+      Class = *ClassInt;
+    } else if (isNextTokenKind(Kind::Identifier)) {
+      Class = read().value();
+    } else {
+      return getExpectedError("string");
+    }
     RETURN_IF_ERROR(consumeType(Kind::Comma));
-    Class = *ClassStr;
     ASSIGN_OR_RETURN(StyleVal, parseIntExpr1());
     RETURN_IF_ERROR(consumeType(Kind::Comma));
     Style = *StyleVal;
@@ -700,15 +711,19 @@ Expected<Control> RCParser::parseControl(bool IsExtended) {
 
   if (ClassUpper != "CONTROL") {
     if (consumeOptionalType(Kind::Comma)) {
-      ASSIGN_OR_RETURN(Val, parseIntExpr1());
-      Style = *Val;
+      if (!isNextTokenKind(Kind::Comma)) {
+        ASSIGN_OR_RETURN(Val, parseIntExpr1());
+        Style = *Val;
+      }
     }
   }
 
   std::optional<uint32_t> ExStyle;
   if (consumeOptionalType(Kind::Comma)) {
-    ASSIGN_OR_RETURN(Val, readInt());
-    ExStyle = *Val;
+    if (!isNextTokenKind(Kind::Comma)) {
+      ASSIGN_OR_RETURN(Val, readInt());
+      ExStyle = *Val;
+    }
   }
   std::optional<uint32_t> HelpID;
   if (consumeOptionalType(Kind::Comma)) {
