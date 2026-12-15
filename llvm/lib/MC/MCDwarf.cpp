@@ -1929,7 +1929,15 @@ const MCSymbol &FrameEmitterImpl::EmitCIE(const MCDwarfFrameInfo &Frame) {
   Streamer.emitIntValue(CIE_ID, OffsetSize);
 
   // Version
+  unsigned RAReg = Frame.RAReg;
+  if (RAReg == static_cast<unsigned>(INT_MAX))
+    RAReg = MRI->getDwarfRegNum(MRI->getRARegister(), IsEH);
   uint8_t CIEVersion = getCIEVersion(IsEH, context.getDwarfVersion());
+  // CIE v1 encodes return_address_register in a single byte. When a target or
+  // .cfi_return_column directive uses a register number > 255, select CIE v3
+  // so it can be encoded as ULEB128 even in .eh_frame or DWARF v2.
+  if (CIEVersion == 1 && RAReg > 255)
+    CIEVersion = 3;
   Streamer.emitInt8(CIEVersion);
 
   if (IsEH) {
@@ -1969,10 +1977,6 @@ const MCSymbol &FrameEmitterImpl::EmitCIE(const MCDwarfFrameInfo &Frame) {
   Streamer.emitSLEB128IntValue(getDataAlignmentFactor(Streamer));
 
   // Return Address Register
-  unsigned RAReg = Frame.RAReg;
-  if (RAReg == static_cast<unsigned>(INT_MAX))
-    RAReg = MRI->getDwarfRegNum(MRI->getRARegister(), IsEH);
-
   if (CIEVersion == 1) {
     assert(RAReg <= 255 &&
            "DWARF 2 encodes return_address_register in one byte");
