@@ -1,4 +1,5 @@
 ; RUN: llc -verify-machineinstrs -mtriple=x86_64-pc-windows-msvc < %s | FileCheck %s
+; RUN: llc -verify-machineinstrs -emit-call-site-info -mtriple=x86_64-pc-windows-msvc < %s | FileCheck %s
 ; RUN: llc -verify-machineinstrs -mtriple=x86_64-pc-windows-msvc -filetype=obj < %s -o %t
 ; RUN: llvm-readobj --symbols %t | FileCheck %s --check-prefix=OBJ
 

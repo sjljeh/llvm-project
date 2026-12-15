@@ -109,6 +109,9 @@ static bool removeFH4DirectCleanupFunclets(MachineFunction &MF) {
     }
     while (!Cleanup->succ_empty())
       Cleanup->removeSuccessor(Cleanup->succ_begin());
+    for (const MachineInstr &MI : *Cleanup)
+      if (MI.shouldUpdateAdditionalCallInfo())
+        MF.eraseAdditionalCallInfo(&MI);
     MF.erase(Cleanup);
     Changed = true;
   }
