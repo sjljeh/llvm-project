@@ -1046,6 +1046,17 @@ static std::string createResponseFile(const opt::InputArgList &args,
     case OPT_sourcelink:
       os << arg->getSpelling() << quote(rewritePath(arg->getValue())) << '\n';
       break;
+    case OPT_base: {
+      StringRef val = arg->getValue();
+      if (val.starts_with("@")) {
+        auto [file, key] = val.drop_front().split(',');
+        os << arg->getSpelling() << '@' << quote(rewritePath(file)) << ','
+           << key << '\n';
+      } else {
+        os << toString(*arg) << '\n';
+      }
+      break;
+    }
     case OPT_order: {
       StringRef orderFile = arg->getValue();
       orderFile.consume_front("@");
@@ -2090,7 +2101,7 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
 
   // Handle /base
   if (auto *arg = args.getLastArg(OPT_base))
-    parseNumbers(arg->getValue(), &config->imageBase);
+    parseBase(arg->getValue());
 
   // Handle /filealign
   if (auto *arg = args.getLastArg(OPT_filealign)) {

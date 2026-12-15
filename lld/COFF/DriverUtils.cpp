@@ -27,6 +27,7 @@
 #include "llvm/Option/ArgList.h"
 #include "llvm/Option/Option.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/ConvertUTF.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/Process.h"
 #include "llvm/Support/Program.h"
@@ -74,6 +75,69 @@ private:
 };
 
 } // anonymous namespace
+
+// Parses a string in the form of "<integer>[,<integer>]" or "@<file>,<key>".
+void LinkerDriver::parseBase(StringRef arg) {
+  if (!arg.starts_with("@")) {
+    parseNumbers(arg, &ctx.config.imageBase);
+    return;
+  }
+  auto [filename, key] = arg.drop_front().split(',');
+  filename = filename.trim('"');
+  if (filename.empty() || key.empty()) {
+    Fatal(ctx) << "/base: invalid argument: " << arg;
+    return;
+  }
+  ErrorOr<std::unique_ptr<MemoryBuffer>> mbOrErr =
+      MemoryBuffer::getFile(filename);
+  if (!mbOrErr) {
+    StringRef resolved = findFile(filename);
+    if (resolved != filename)
+      mbOrErr = MemoryBuffer::getFile(resolved);
+  }
+  if (!mbOrErr) {
+    Fatal(ctx) << "/base: could not open '" << filename
+               << "': " << mbOrErr.getError().message();
+    return;
+  }
+  MemoryBufferRef mbref = takeBuffer(std::move(*mbOrErr));
+  StringRef content = mbref.getBuffer();
+  std::string decoded;
+  if (content.starts_with("\xEF\xBB\xBF")) {
+    content = content.drop_front(3);
+  } else if (hasUTF16ByteOrderMark(
+                 ArrayRef<char>(content.data(), content.size()))) {
+    if (convertUTF16ToUTF8String(
+            ArrayRef<char>(content.data(), content.size()), decoded)) {
+      content = decoded;
+      content.consume_front("\xEF\xBB\xBF");
+    }
+  }
+  while (!content.empty()) {
+    auto [line, rest] = content.split('\n');
+    content = rest;
+    line = line.split(';').first.trim();
+    if (line.empty())
+      continue;
+    SmallVector<StringRef, 4> tokens;
+    llvm::SplitString(line, tokens);
+    if (!tokens.empty() && tokens[0].equals_insensitive(key)) {
+      if (tokens.size() < 2)
+        Fatal(ctx) << "/base: missing address for key '" << key << "' in "
+                   << filename;
+      if (tokens[1].getAsInteger(0, ctx.config.imageBase))
+        Fatal(ctx) << "/base: invalid address '" << tokens[1] << "' for key '"
+                   << key << "' in " << filename;
+      uint64_t sizeVal = 0;
+      if (tokens.size() >= 3 && tokens[2].getAsInteger(0, sizeVal))
+        Fatal(ctx) << "/base: invalid size '" << tokens[2] << "' for key '"
+                   << key << "' in " << filename;
+      return;
+    }
+  }
+  Warn(ctx, 4198) << "/base: key '" << key << "' not found in " << filename
+                  << "; using default base address [LNK4198]";
+}
 
 // Parses a string in the form of "<integer>[,<integer>]".
 void LinkerDriver::parseNumbers(StringRef arg, uint64_t *addr, uint64_t *size) {
