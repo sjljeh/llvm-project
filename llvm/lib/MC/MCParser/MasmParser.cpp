@@ -4526,7 +4526,11 @@ bool MasmParser::parseDirectiveExtern() {
     SMLoc TypeLoc = getTok().getLoc();
     if (parseIdentifier(TypeName))
       return Error(TypeLoc, "expected type");
-    if (!TypeName.equals_insensitive("proc")) {
+    if (TypeName.equals_insensitive("abs")) {
+      AsmTypeInfo Type;
+      Type.Name = "abs";
+      KnownType[identifierKey(Sym->getName())] = Type;
+    } else if (!TypeName.equals_insensitive("proc")) {
       AsmTypeInfo Type;
       if (lookUpType(TypeName, Type))
         return Error(TypeLoc, "unrecognized type");
