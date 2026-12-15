@@ -1,0 +1,41 @@
+# Test default writable vs /READONLY .rsrc sections.
+
+RUN: rm -rf %t && split-file %s %t
+RUN: llvm-rc /fo %t/dups.res %t/dups.rc
+
+# Default: .rsrc$01 and .rsrc$02 are writable (0xC0000040).
+RUN: llvm-cvtres /machine:X64 /out:%t/default.obj %t/dups.res
+RUN: llvm-readobj -S %t/default.obj | FileCheck %s --check-prefix=DEFAULT
+
+DEFAULT:      Name: .rsrc$01
+DEFAULT:      Characteristics [ (0xC0000040)
+DEFAULT-NEXT:   IMAGE_SCN_CNT_INITIALIZED_DATA (0x40)
+DEFAULT-NEXT:   IMAGE_SCN_MEM_READ (0x40000000)
+DEFAULT-NEXT:   IMAGE_SCN_MEM_WRITE (0x80000000)
+DEFAULT-NEXT: ]
+DEFAULT:      Name: .rsrc$02
+DEFAULT:      Characteristics [ (0xC0000040)
+DEFAULT-NEXT:   IMAGE_SCN_CNT_INITIALIZED_DATA (0x40)
+DEFAULT-NEXT:   IMAGE_SCN_MEM_READ (0x40000000)
+DEFAULT-NEXT:   IMAGE_SCN_MEM_WRITE (0x80000000)
+DEFAULT-NEXT: ]
+
+# /READONLY makes .rsrc$01 and .rsrc$02 read-only (0x40000040).
+RUN: llvm-cvtres /machine:X64 /READONLY /out:%t/readonly.obj %t/dups.res
+RUN: llvm-readobj -S %t/readonly.obj | FileCheck %s --check-prefix=READONLY
+
+READONLY:      Name: .rsrc$01
+READONLY:      Characteristics [ (0x40000040)
+READONLY-NEXT:   IMAGE_SCN_CNT_INITIALIZED_DATA (0x40)
+READONLY-NEXT:   IMAGE_SCN_MEM_READ (0x40000000)
+READONLY-NEXT: ]
+READONLY:      Name: .rsrc$02
+READONLY:      Characteristics [ (0x40000040)
+READONLY-NEXT:   IMAGE_SCN_CNT_INITIALIZED_DATA (0x40)
+READONLY-NEXT:   IMAGE_SCN_MEM_READ (0x40000000)
+READONLY-NEXT: ]
+
+#--- dups.rc
+101 RCDATA { "IDENTICAL_PAYLOAD_DATA" }
+102 RCDATA { "IDENTICAL_PAYLOAD_DATA" }
+103 RCDATA { "UNIQUE_PAYLOAD" }
