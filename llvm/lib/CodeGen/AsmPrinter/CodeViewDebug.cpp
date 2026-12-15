@@ -152,7 +152,20 @@ findPrologEndAndEpilogBegin(const MachineFunction &MF) {
   for (const MachineBasicBlock &MBB : MF) {
     if (&MBB != &EntryMBB && (MBB.isBeginSection() || MBB.isEHFuncletEntry()))
       break;
-    if (!MBB.isReturnBlock())
+    // Targets such as Windows ARM append SEH_EpilogEnd after the return
+    // instruction, causing MBB.isReturnBlock() to return false.
+    bool IsReturnBlock = MBB.isReturnBlock();
+    if (!IsReturnBlock) {
+      for (const MachineInstr &MI : llvm::reverse(MBB)) {
+        if (MI.isReturn()) {
+          IsReturnBlock = true;
+          break;
+        }
+        if (!MI.isMetaInstruction() && !MI.isPseudo())
+          break;
+      }
+    }
+    if (!IsReturnBlock)
       continue;
     const MachineInstr *BlockEpilogBegin = nullptr;
     for (const MachineInstr &MI : MBB) {
