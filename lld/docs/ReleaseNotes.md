@@ -117,6 +117,8 @@ from the [LLVM releases web site](https://llvm.org/releases/).
 * Under `/guard:cf`, `lld-link` now places the delay-load IAT in a dedicated
   `.didat` section and sets `PROTECT_DELAYLOAD_IAT` and
   `DELAYLOAD_IAT_IN_ITS_OWN_SECTION` in `GuardFlags` (including on ARM64X).
+* Added support for `/exportpadmin[:<N>]` and enabled unconditional
+  `/functionpadmin` padding on x64, ARMNT, and ARM64 matching `link.exe`.
 
 ### MinGW Improvements
 

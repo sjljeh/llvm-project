@@ -249,6 +249,7 @@ private:
 
   // Parses a string in the form of "[:<integer>]"
   void parseFunctionPadMin(llvm::opt::Arg *a);
+  void parseExportPadMin(llvm::opt::Arg *a);
 
   // Parses a string in the form of "[:<integer>]"
   void parseDependentLoadFlags(llvm::opt::Arg *a);

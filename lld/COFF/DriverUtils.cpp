@@ -408,11 +408,14 @@ void LinkerDriver::parseFunctionPadMin(llvm::opt::Arg *a) {
   StringRef arg = a->getNumValues() ? a->getValue() : "";
   if (!arg.empty()) {
     // Optional padding in bytes is given.
-    if (arg.getAsInteger(0, ctx.config.functionPadMin))
+    if (arg.getAsInteger(0, ctx.config.functionPadMin)) {
       Err(ctx) << "/functionpadmin: invalid argument: " << arg;
-    return;
+      return;
+    }
+    if (ctx.config.functionPadMin != 0)
+      return;
   }
-  // No optional argument given.
+  // No optional argument (or :0) given.
   // Set default padding based on machine, similar to link.exe.
   // There is no default padding for ARM platforms.
   if (ctx.config.machine == I386) {
@@ -421,6 +424,26 @@ void LinkerDriver::parseFunctionPadMin(llvm::opt::Arg *a) {
     ctx.config.functionPadMin = 6;
   } else {
     Err(ctx) << "/functionpadmin: invalid argument for this machine: " << arg;
+  }
+}
+
+// Parses /exportpadmin option argument.
+void LinkerDriver::parseExportPadMin(llvm::opt::Arg *a) {
+  StringRef arg = a->getNumValues() ? a->getValue() : "";
+  if (!arg.empty()) {
+    if (arg.getAsInteger(0, ctx.config.exportPadMin)) {
+      Err(ctx) << "/exportpadmin: invalid argument: " << arg;
+      return;
+    }
+    if (ctx.config.exportPadMin != 0)
+      return;
+  }
+  if (ctx.config.machine == I386) {
+    ctx.config.exportPadMin = 5;
+  } else if (ctx.config.machine == AMD64) {
+    ctx.config.exportPadMin = 6;
+  } else {
+    Err(ctx) << "/exportpadmin: invalid argument for this machine: " << arg;
   }
 }
 
