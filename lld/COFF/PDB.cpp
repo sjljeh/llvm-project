@@ -1223,7 +1223,7 @@ void PDBLinker::addPublicsToPDB() {
       // results in bloated PDB files. These symbols generally are not helpful
       // for debugging, so suppress them.
       StringRef name = def->getName();
-      if (name.data()[0] == '_' && name.data()[1] == '_') {
+      if (name.size() >= 2 && name.data()[0] == '_' && name.data()[1] == '_') {
         // Drop the '_' prefix for x86.
         if (ctx.config.machine == I386)
           name = name.drop_front(1);
