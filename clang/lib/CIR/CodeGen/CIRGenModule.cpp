@@ -3515,6 +3515,9 @@ void CIRGenModule::setTLSMode(mlir::Operation *op, const VarDecl &d,
   if (const auto *attr = d.getAttr<TLSModelAttr>())
     tlm = getCIRTLSModel(attr->getModel());
 
+  if (d.hasAttr<NoTlsGuardAttr>())
+    errorNYI(d.getSourceRange(), "msvc::no_tls_guard");
+
   auto global = cast<cir::GlobalOp>(op);
   global.setTlsModel(tlm);
 
