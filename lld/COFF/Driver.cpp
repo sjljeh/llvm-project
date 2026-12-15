@@ -3004,9 +3004,21 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     }
   });
 
-  // Handle /delayload
+  // Handle /delay and /delayload
   {
     llvm::TimeTraceScope timeScope("Delay load");
+    for (auto *arg : args.filtered(OPT_delay)) {
+      SmallVector<StringRef, 2> vec;
+      StringRef(arg->getValue()).split(vec, ',');
+      for (StringRef s : vec) {
+        if (s.equals_insensitive("unload"))
+          config->delayUnload = true;
+        else if (s.equals_insensitive("nobind"))
+          config->delayNoBind = true;
+        else
+          Err(ctx) << "/delay: unknown option: " << s;
+      }
+    }
     for (auto *arg : args.filtered(OPT_delayload)) {
       StringRef name = arg->getValue();
       if (config->delayLoads.insert(name.lower()).second)

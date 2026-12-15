@@ -17,7 +17,7 @@
 # IMPORT-NEXT:   ModuleHandle: 0x3008
 # IMPORT-NEXT:   ImportAddressTable: 0x3010
 # IMPORT-NEXT:   ImportNameTable: 0x2044
-# IMPORT-NEXT:   BoundDelayImportTable: 0x0
+# IMPORT-NEXT:   BoundDelayImportTable: 0x205C
 # IMPORT-NEXT:   UnloadDelayImportTable: 0x0
 # IMPORT-NEXT:   Import {
 # IMPORT-NEXT:     Symbol: function (0)
