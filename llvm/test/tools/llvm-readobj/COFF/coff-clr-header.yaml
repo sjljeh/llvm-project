@@ -1,0 +1,257 @@
+## Test llvm-readobj --coff-clr-header for IMAGE_COR20_HEADER dumping:
+## - Doc 1: Managed assembly (EntryPointToken + ILONLY/STRONGNAMESIGNED/TRACKDEBUGDATA/32BITPREFERRED)
+## - Doc 2: Mixed-mode native entry point (EntryPointRVA + NATIVE_ENTRYPOINT/32BITREQUIRED/IL_LIBRARY)
+## - Doc 3: Truncated CLR header emits a warning
+## - Doc 4: PE without CLR runtime header emits no CLRHeader block
+
+# RUN: yaml2obj --docnum=1 %s -o %t1.dll
+# RUN: llvm-readobj --coff-clr-header %t1.dll | FileCheck %s --check-prefix=MANAGED
+
+# MANAGED:      CLRHeader {
+# MANAGED-NEXT:   cb: 0x48
+# MANAGED-NEXT:   MajorRuntimeVersion: 2
+# MANAGED-NEXT:   MinorRuntimeVersion: 5
+# MANAGED-NEXT:   MetaData {
+# MANAGED-NEXT:     RVA: 0x2048
+# MANAGED-NEXT:     Size: 0x100
+# MANAGED-NEXT:   }
+# MANAGED-NEXT:   Flags [ (0x30009)
+# MANAGED-NEXT:     32BITPREFERRED (0x20000)
+# MANAGED-NEXT:     ILONLY (0x1)
+# MANAGED-NEXT:     STRONGNAMESIGNED (0x8)
+# MANAGED-NEXT:     TRACKDEBUGDATA (0x10000)
+# MANAGED-NEXT:   ]
+# MANAGED-NEXT:   EntryPointToken: 0x6000001
+# MANAGED-NEXT:   Resources {
+# MANAGED-NEXT:     RVA: 0x2200
+# MANAGED-NEXT:     Size: 0x40
+# MANAGED-NEXT:   }
+# MANAGED-NEXT:   StrongNameSignature {
+# MANAGED-NEXT:     RVA: 0x2240
+# MANAGED-NEXT:     Size: 0x80
+# MANAGED-NEXT:   }
+# MANAGED-NEXT:   CodeManagerTable {
+# MANAGED-NEXT:     RVA: 0x0
+# MANAGED-NEXT:     Size: 0x0
+# MANAGED-NEXT:   }
+# MANAGED-NEXT:   VTableFixups {
+# MANAGED-NEXT:     RVA: 0x22C0
+# MANAGED-NEXT:     Size: 0x10
+# MANAGED-NEXT:   }
+# MANAGED-NEXT:   ExportAddressTableJumps {
+# MANAGED-NEXT:     RVA: 0x0
+# MANAGED-NEXT:     Size: 0x0
+# MANAGED-NEXT:   }
+# MANAGED-NEXT:   ManagedNativeHeader {
+# MANAGED-NEXT:     RVA: 0x0
+# MANAGED-NEXT:     Size: 0x0
+# MANAGED-NEXT:   }
+# MANAGED-NEXT: }
+
+--- !COFF
+OptionalHeader:
+  ImageBase:        0x180000000
+  SectionAlignment: 4096
+  FileAlignment:    512
+  DLLCharacteristics: [ ]
+  ClrRuntimeHeader:
+    RelativeVirtualAddress: 0x2000
+    Size:            0x48
+header:
+  Machine:         IMAGE_FILE_MACHINE_AMD64
+  Characteristics: [ IMAGE_FILE_EXECUTABLE_IMAGE, IMAGE_FILE_LARGE_ADDRESS_AWARE, IMAGE_FILE_DLL ]
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    VirtualAddress:  0x2000
+    VirtualSize:     0x48
+    StructuredData:
+      - UInt32: 0x48         # cb
+      - UInt32: 0x00050002   # MajorRuntimeVersion=2, MinorRuntimeVersion=5
+      - UInt32: 0x2048       # MetaData.RVA
+      - UInt32: 0x100        # MetaData.Size
+      - UInt32: 0x00030009   # Flags (ILONLY | STRONGNAMESIGNED | TRACKDEBUGDATA | 32BITPREFERRED)
+      - UInt32: 0x06000001   # EntryPointToken
+      - UInt32: 0x2200       # Resources.RVA
+      - UInt32: 0x40         # Resources.Size
+      - UInt32: 0x2240       # StrongNameSignature.RVA
+      - UInt32: 0x80         # StrongNameSignature.Size
+      - UInt32: 0            # CodeManagerTable.RVA
+      - UInt32: 0            # CodeManagerTable.Size
+      - UInt32: 0x22C0       # VTableFixups.RVA
+      - UInt32: 0x10         # VTableFixups.Size
+      - UInt32: 0            # ExportAddressTableJumps.RVA
+      - UInt32: 0            # ExportAddressTableJumps.Size
+      - UInt32: 0            # ManagedNativeHeader.RVA
+      - UInt32: 0            # ManagedNativeHeader.Size
+symbols: []
+...
+
+# RUN: yaml2obj --docnum=2 %s -o %t2.dll
+# RUN: llvm-readobj --coff-clr-header %t2.dll | FileCheck %s --check-prefix=NATIVE
+
+# NATIVE:      CLRHeader {
+# NATIVE-NEXT:   cb: 0x48
+# NATIVE-NEXT:   MajorRuntimeVersion: 2
+# NATIVE-NEXT:   MinorRuntimeVersion: 0
+# NATIVE-NEXT:   MetaData {
+# NATIVE-NEXT:     RVA: 0x2048
+# NATIVE-NEXT:     Size: 0x80
+# NATIVE-NEXT:   }
+# NATIVE-NEXT:   Flags [ (0x16)
+# NATIVE-NEXT:     32BITREQUIRED (0x2)
+# NATIVE-NEXT:     IL_LIBRARY (0x4)
+# NATIVE-NEXT:     NATIVE_ENTRYPOINT (0x10)
+# NATIVE-NEXT:   ]
+# NATIVE-NEXT:   EntryPointRVA: 0x1000
+# NATIVE:      }
+
+--- !COFF
+OptionalHeader:
+  ImageBase:        0x10000000
+  SectionAlignment: 4096
+  FileAlignment:    512
+  DLLCharacteristics: [ ]
+  ClrRuntimeHeader:
+    RelativeVirtualAddress: 0x2000
+    Size:            0x48
+header:
+  Machine:         IMAGE_FILE_MACHINE_I386
+  Characteristics: [ IMAGE_FILE_EXECUTABLE_IMAGE, IMAGE_FILE_32BIT_MACHINE, IMAGE_FILE_DLL ]
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    VirtualAddress:  0x2000
+    VirtualSize:     0x48
+    StructuredData:
+      - UInt32: 0x48         # cb
+      - UInt32: 0x00000002   # MajorRuntimeVersion=2, MinorRuntimeVersion=0
+      - UInt32: 0x2048       # MetaData.RVA
+      - UInt32: 0x80         # MetaData.Size
+      - UInt32: 0x00000016   # Flags (32BITREQUIRED | IL_LIBRARY | NATIVE_ENTRYPOINT)
+      - UInt32: 0x1000       # EntryPointRVA
+      - UInt32: 0            # Resources.RVA
+      - UInt32: 0            # Resources.Size
+      - UInt32: 0            # StrongNameSignature.RVA
+      - UInt32: 0            # StrongNameSignature.Size
+      - UInt32: 0            # CodeManagerTable.RVA
+      - UInt32: 0            # CodeManagerTable.Size
+      - UInt32: 0            # VTableFixups.RVA
+      - UInt32: 0            # VTableFixups.Size
+      - UInt32: 0            # ExportAddressTableJumps.RVA
+      - UInt32: 0            # ExportAddressTableJumps.Size
+      - UInt32: 0            # ManagedNativeHeader.RVA
+      - UInt32: 0            # ManagedNativeHeader.Size
+symbols: []
+...
+
+# RUN: yaml2obj --docnum=3 %s -o %t3.dll
+# RUN: llvm-readobj --coff-clr-header %t3.dll 2>&1 | FileCheck %s --check-prefix=TRUNC
+
+# TRUNC: warning: '{{.*}}': CLR runtime header is truncated (16 bytes)
+# TRUNC-NOT: CLRHeader
+
+--- !COFF
+OptionalHeader:
+  ImageBase:        0x180000000
+  SectionAlignment: 4096
+  FileAlignment:    512
+  DLLCharacteristics: [ ]
+  ClrRuntimeHeader:
+    RelativeVirtualAddress: 0x2000
+    Size:            0x10
+header:
+  Machine:         IMAGE_FILE_MACHINE_AMD64
+  Characteristics: [ IMAGE_FILE_EXECUTABLE_IMAGE, IMAGE_FILE_LARGE_ADDRESS_AWARE, IMAGE_FILE_DLL ]
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    VirtualAddress:  0x2000
+    VirtualSize:     0x10
+    StructuredData:
+      - UInt32: 0x48
+      - UInt32: 0x00050002
+      - UInt32: 0
+      - UInt32: 0
+symbols: []
+...
+
+# RUN: yaml2obj --docnum=4 %s -o %t4.dll
+# RUN: llvm-readobj --coff-clr-header %t4.dll | FileCheck %s --check-prefix=NONE
+
+# NONE: File:
+# NONE-NOT: CLRHeader
+
+--- !COFF
+OptionalHeader:
+  ImageBase:        0x180000000
+  SectionAlignment: 4096
+  FileAlignment:    512
+  DLLCharacteristics: [ ]
+header:
+  Machine:         IMAGE_FILE_MACHINE_AMD64
+  Characteristics: [ IMAGE_FILE_EXECUTABLE_IMAGE, IMAGE_FILE_LARGE_ADDRESS_AWARE, IMAGE_FILE_DLL ]
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    VirtualAddress:  0x2000
+    VirtualSize:     0x4
+    SectionData:     C3909090
+symbols: []
+...
+
+# Doc 5: CLR runtime header in an uninitialized (.bss, SizeOfRawData == 0)
+# section must fail with unexpected EOF instead of reading past EOF.
+# RUN: yaml2obj --docnum=5 %s -o %t5.dll
+# RUN: not llvm-readobj --coff-clr-header %t5.dll 2>&1 | FileCheck %s --check-prefix=BSSOOB
+
+# BSSOOB: error: '{{.*}}': The end of the file was unexpectedly encountered
+
+--- !COFF
+OptionalHeader:
+  ImageBase:        0x140000000
+  SectionAlignment: 4096
+  FileAlignment:    512
+  DLLCharacteristics: [ ]
+  ClrRuntimeHeader:
+    RelativeVirtualAddress: 0x1000
+    Size:            0x48
+header:
+  Machine:         IMAGE_FILE_MACHINE_AMD64
+  Characteristics: [ IMAGE_FILE_EXECUTABLE_IMAGE, IMAGE_FILE_LARGE_ADDRESS_AWARE, IMAGE_FILE_DLL ]
+sections:
+  - Name:            .bss
+    Characteristics: [ IMAGE_SCN_CNT_UNINITIALIZED_DATA, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE ]
+    VirtualAddress:  0x1000
+    VirtualSize:     0x10000
+symbols: []
+...
+
+# Doc 6: CLR runtime header in a section whose PointerToRawData exceeds EOF
+# must fail with unexpected EOF instead of crashing.
+# RUN: yaml2obj --docnum=6 %s -o %t6.dll
+# RUN: %python -c "d=bytearray(open(r'%t6.dll','rb').read()); off=d.find(b'.text\0\0\0'); d[off+20:off+24]=b'\x00\x00\x00\x70'; open(r'%t6.dll','wb').write(d)"
+# RUN: not llvm-readobj --coff-clr-header %t6.dll 2>&1 | FileCheck %s --check-prefix=HUGEPTR
+
+# HUGEPTR: error: '{{.*}}': The end of the file was unexpectedly encountered
+
+--- !COFF
+OptionalHeader:
+  ImageBase:        0x140000000
+  SectionAlignment: 4096
+  FileAlignment:    512
+  DLLCharacteristics: [ ]
+  ClrRuntimeHeader:
+    RelativeVirtualAddress: 0x1000
+    Size:            0x48
+header:
+  Machine:         IMAGE_FILE_MACHINE_AMD64
+  Characteristics: [ IMAGE_FILE_EXECUTABLE_IMAGE, IMAGE_FILE_LARGE_ADDRESS_AWARE, IMAGE_FILE_DLL ]
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    VirtualAddress:  0x1000
+    VirtualSize:     0x1000
+    SectionData:     000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+symbols: []
+...
