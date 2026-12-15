@@ -866,7 +866,9 @@ void Writer::run() {
 
   if (!ctx.config.pdbPath.empty() && ctx.config.debug) {
     assert(buildId);
-    createPDB(ctx, sectionTable, buildId->buildId);
+    createPDB(ctx, sectionTable, buildId->buildId,
+              ArrayRef<uint8_t>(buffer->getBufferStart(),
+                                buffer->getBufferSize()));
   }
   writeBuildId();
 
