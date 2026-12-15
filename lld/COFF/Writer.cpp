@@ -634,6 +634,15 @@ bool Writer::createThunks(OutputSection *os, int margin) {
         continue;
 
       uint64_t s = sym->getRVA();
+      if (isAnyArm64(machine) &&
+          (rel.Type == IMAGE_REL_ARM64_BRANCH26 ||
+           rel.Type == IMAGE_REL_ARM64_BRANCH19 ||
+           rel.Type == IMAGE_REL_ARM64_BRANCH14)) {
+        // Never hide a misaligned ARM64 branch target behind a 4-byte-aligned
+        // range-extension thunk; let applyRelARM64 report LNK2008.
+        if ((s - (sc->getRVA() + rel.VirtualAddress)) & 3)
+          continue;
+      }
 
       // A target in the relocation's own chunk needs no margin: thunks are
       // only inserted between chunks, so this distance cannot change.
@@ -765,6 +774,13 @@ bool Writer::verifyRanges(const std::vector<Chunk *> chunks) {
 
       uint64_t p = sc->getRVA() + rel.VirtualAddress;
       uint64_t s = sym->getRVA();
+      if (isAnyArm64(machine) &&
+          (rel.Type == IMAGE_REL_ARM64_BRANCH26 ||
+           rel.Type == IMAGE_REL_ARM64_BRANCH19 ||
+           rel.Type == IMAGE_REL_ARM64_BRANCH14)) {
+        if ((s - p) & 3)
+          continue;
+      }
 
       if (!isInRange(rel.Type, s, p, 0, machine))
         return false;
