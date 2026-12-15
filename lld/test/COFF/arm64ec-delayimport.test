@@ -86,7 +86,7 @@ IMPORTS-NEXT:   Attributes: 0x1
 IMPORTS-NEXT:   ModuleHandle: 0x7080
 IMPORTS-NEXT:   ImportAddressTable: 0x7088
 IMPORTS-NEXT:   ImportNameTable: 0x4238
-IMPORTS-NEXT:   BoundDelayImportTable: 0x0
+IMPORTS-NEXT:   BoundDelayImportTable: 0x4260
 IMPORTS-NEXT:   UnloadDelayImportTable: 0x0
 IMPORTS-NEXT:   Import {
 IMPORTS-NEXT:     Symbol: func (0)

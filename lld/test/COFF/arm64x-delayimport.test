@@ -22,7 +22,7 @@ IMPORTS-NEXT:   Attributes: 0x1
 IMPORTS-NEXT:   ModuleHandle: 0x6080
 IMPORTS-NEXT:   ImportAddressTable: 0x6088
 IMPORTS-NEXT:   ImportNameTable: 0x4388
-IMPORTS-NEXT:   BoundDelayImportTable: 0x0
+IMPORTS-NEXT:   BoundDelayImportTable: 0x43B8
 IMPORTS-NEXT:   UnloadDelayImportTable: 0x0
 IMPORTS-NEXT:   Import {
 IMPORTS-NEXT:     Symbol: func (0)
@@ -36,7 +36,7 @@ IMPORTS-NEXT:     Attributes: 0x1
 IMPORTS-NEXT:     ModuleHandle: 0x6080
 IMPORTS-NEXT:     ImportAddressTable: 0x6098
 IMPORTS-NEXT:     ImportNameTable: 0x4398
-IMPORTS-NEXT:     BoundDelayImportTable: 0x0
+IMPORTS-NEXT:     BoundDelayImportTable: 0x43C8
 IMPORTS-NEXT:     UnloadDelayImportTable: 0x0
 IMPORTS-NEXT:     Import {
 IMPORTS-NEXT:       Symbol: func (0)
@@ -185,7 +185,7 @@ NATIVE-IMPORTS-NEXT:   Attributes: 0x1
 NATIVE-IMPORTS-NEXT:   ModuleHandle: 0x5080
 NATIVE-IMPORTS-NEXT:   ImportAddressTable: 0x5088
 NATIVE-IMPORTS-NEXT:   ImportNameTable: 0x3370
-NATIVE-IMPORTS-NEXT:   BoundDelayImportTable: 0x0
+NATIVE-IMPORTS-NEXT:   BoundDelayImportTable: 0x3390
 NATIVE-IMPORTS-NEXT:   UnloadDelayImportTable: 0x0
 NATIVE-IMPORTS-NEXT:   Import {
 NATIVE-IMPORTS-NEXT:     Symbol: func (0)
@@ -202,7 +202,7 @@ NATIVE-IMPORTS-NEXT:     Attributes: 0x1
 NATIVE-IMPORTS-NEXT:     ModuleHandle: 0x5080
 NATIVE-IMPORTS-NEXT:     ImportAddressTable: 0x5098
 NATIVE-IMPORTS-NEXT:     ImportNameTable: 0x3380
-NATIVE-IMPORTS-NEXT:     BoundDelayImportTable: 0x0
+NATIVE-IMPORTS-NEXT:     BoundDelayImportTable: 0x33A0
 NATIVE-IMPORTS-NEXT:     UnloadDelayImportTable: 0x0
 NATIVE-IMPORTS-NEXT:   }
 NATIVE-IMPORTS-NEXT: }
@@ -271,7 +271,7 @@ EC-IMPORTS-NEXT:   Attributes: 0x1
 EC-IMPORTS-NEXT:   ModuleHandle: 0x6080
 EC-IMPORTS-NEXT:   ImportAddressTable: 0x6088
 EC-IMPORTS-NEXT:   ImportNameTable: 0x4380
-EC-IMPORTS-NEXT:   BoundDelayImportTable: 0x0
+EC-IMPORTS-NEXT:   BoundDelayImportTable: 0x43A0
 EC-IMPORTS-NEXT:   UnloadDelayImportTable: 0x0
 EC-IMPORTS-NEXT: }
 EC-IMPORTS-NEXT: HybridObject {
@@ -284,7 +284,7 @@ EC-IMPORTS-NEXT:     Attributes: 0x1
 EC-IMPORTS-NEXT:     ModuleHandle: 0x6080
 EC-IMPORTS-NEXT:     ImportAddressTable: 0x6090
 EC-IMPORTS-NEXT:     ImportNameTable: 0x4388
-EC-IMPORTS-NEXT:     BoundDelayImportTable: 0x0
+EC-IMPORTS-NEXT:     BoundDelayImportTable: 0x43A8
 EC-IMPORTS-NEXT:     UnloadDelayImportTable: 0x0
 EC-IMPORTS-NEXT:     Import {
 EC-IMPORTS-NEXT:       Symbol: func (0)

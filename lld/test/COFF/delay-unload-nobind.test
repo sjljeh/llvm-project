@@ -1,0 +1,64 @@
+# Verify /delay:unload emits the unload IAT with base relocations and
+# /delay:nobind suppresses the bound delay-load IAT.
+# RUN: lld-link /out:%t-unload.exe /entry:main /subsystem:console \
+# RUN:   %p/Inputs/hello64.obj %p/Inputs/std64.lib /delayload:STD64.DLL \
+# RUN:   /delay:unload /alternatename:__delayLoadHelper2=main
+# RUN: llvm-readobj --coff-imports --coff-basereloc %t-unload.exe | FileCheck %s --check-prefix=UNLOAD
+
+# RUN: lld-link /out:%t-nobind.exe /entry:main /subsystem:console \
+# RUN:   %p/Inputs/hello64.obj %p/Inputs/std64.lib /delayload:STD64.DLL \
+# RUN:   /delay:nobind /alternatename:__delayLoadHelper2=main
+# RUN: llvm-readobj --coff-imports %t-nobind.exe | FileCheck %s --check-prefix=NOBIND
+
+# RUN: lld-link /out:%t-both.exe /entry:main /subsystem:console \
+# RUN:   %p/Inputs/hello64.obj %p/Inputs/std64.lib /delayload:STD64.DLL \
+# RUN:   /delay:unload /delay:nobind /alternatename:__delayLoadHelper2=main
+# RUN: llvm-readobj --coff-imports %t-both.exe | FileCheck %s --check-prefix=BOTH
+
+# Invalid /delay: suboption is rejected (LNK1117).
+# RUN: not lld-link /out:%t-bad.exe /entry:main /subsystem:console \
+# RUN:   %p/Inputs/hello64.obj %p/Inputs/std64.lib /delay:invalid 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=BAD
+# BAD: error: /delay: unknown option: invalid
+
+# UNLOAD:      DelayImport {
+# UNLOAD-NEXT:   Name: std64.dll
+# UNLOAD-NEXT:   Attributes: 0x1
+# UNLOAD-NEXT:   ModuleHandle: 0x[[#%X,MH:]]
+# UNLOAD-NEXT:   ImportAddressTable: 0x[[#%X,IAT:]]
+# UNLOAD-NEXT:   ImportNameTable: 0x[[#%X,INT:]]
+# UNLOAD-NEXT:   BoundDelayImportTable: 0x[[#%X,BOUND:]]
+# UNLOAD-NEXT:   UnloadDelayImportTable: 0x[[#%X,UNLOAD:]]
+# UNLOAD:      BaseReloc [
+# UNLOAD-NEXT:   Entry {
+# UNLOAD-NEXT:     Type: DIR64
+# UNLOAD-NEXT:     Address: 0x[[#%X,UNLOAD]]
+# UNLOAD-NEXT:   }
+# UNLOAD-NEXT:   Entry {
+# UNLOAD-NEXT:     Type: DIR64
+# UNLOAD-NEXT:     Address: 0x[[#%X,UNLOAD + 8]]
+# UNLOAD-NEXT:   }
+# UNLOAD-NEXT:   Entry {
+# UNLOAD-NEXT:     Type: DIR64
+# UNLOAD-NEXT:     Address: 0x[[#%X,UNLOAD + 16]]
+# UNLOAD-NEXT:   }
+# UNLOAD:        Type: DIR64
+# UNLOAD-NEXT:   Address: 0x[[#%X,IAT]]
+
+# NOBIND:      DelayImport {
+# NOBIND-NEXT:   Name: std64.dll
+# NOBIND-NEXT:   Attributes: 0x1
+# NOBIND-NEXT:   ModuleHandle:
+# NOBIND-NEXT:   ImportAddressTable:
+# NOBIND-NEXT:   ImportNameTable:
+# NOBIND-NEXT:   BoundDelayImportTable: 0x0
+# NOBIND-NEXT:   UnloadDelayImportTable: 0x0
+
+# BOTH:        DelayImport {
+# BOTH-NEXT:     Name: std64.dll
+# BOTH-NEXT:     Attributes: 0x1
+# BOTH-NEXT:     ModuleHandle:
+# BOTH-NEXT:     ImportAddressTable:
+# BOTH-NEXT:     ImportNameTable:
+# BOTH-NEXT:     BoundDelayImportTable: 0x0
+# BOTH-NEXT:     UnloadDelayImportTable: 0x{{[1-9A-F][0-9A-F]*}}

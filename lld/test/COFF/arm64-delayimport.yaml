@@ -47,7 +47,7 @@
 # IMPORTS:   ModuleHandle: 0x3000
 # IMPORTS:   ImportAddressTable: 0x3008
 # IMPORTS:   ImportNameTable: 0x2040
-# IMPORTS:   BoundDelayImportTable: 0x0
+# IMPORTS:   BoundDelayImportTable: 0x2060
 # IMPORTS:   UnloadDelayImportTable: 0x0
 # IMPORTS:   Import {
 # IMPORTS:     Symbol: function (0)

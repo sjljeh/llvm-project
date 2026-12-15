@@ -11,7 +11,7 @@ IMPORT-NEXT:   Attributes: 0x1
 IMPORT-NEXT:   ModuleHandle: 0x3018
 IMPORT-NEXT:   ImportAddressTable: 0x3020
 IMPORT-NEXT:   ImportNameTable: 0x2048
-IMPORT-NEXT:   BoundDelayImportTable: 0x0
+IMPORT-NEXT:   BoundDelayImportTable: 0x2088
 IMPORT-NEXT:   UnloadDelayImportTable: 0x0
 IMPORT-NEXT:   Import {
 IMPORT-NEXT:     Symbol: ExitProcess (0)

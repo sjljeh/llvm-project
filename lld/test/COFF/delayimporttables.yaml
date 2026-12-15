@@ -16,7 +16,7 @@
 # CHECK-NEXT:   ModuleHandle: 0x3000
 # CHECK-NEXT:   ImportAddressTable: 0x3010
 # CHECK-NEXT:   ImportNameTable: 0x2068
-# CHECK-NEXT:   BoundDelayImportTable: 0x0
+# CHECK-NEXT:   BoundDelayImportTable: 0x20B8
 # CHECK-NEXT:   UnloadDelayImportTable: 0x0
 # CHECK-NEXT:   Import {
 # CHECK-NEXT:     Symbol: one (0)
@@ -33,7 +33,7 @@
 # CHECK-NEXT:   ModuleHandle: 0x3008
 # CHECK-NEXT:   ImportAddressTable: 0x3028
 # CHECK-NEXT:   ImportNameTable: 0x2080
-# CHECK-NEXT:   BoundDelayImportTable: 0x0
+# CHECK-NEXT:   BoundDelayImportTable: 0x20D0
 # CHECK-NEXT:   UnloadDelayImportTable: 0x0
 # CHECK-NEXT:   Import {
 # CHECK-NEXT:     Symbol: left (0)
