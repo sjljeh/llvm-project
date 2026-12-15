@@ -1,0 +1,30 @@
+REQUIRES: aarch64
+
+# Verify ARM64EC PDBs (both full and stripped) record Arm64X as the DBI machine
+# type, while native ARM64 PDBs record Arm64.
+RUN: split-file %s %t.dir && cd %t.dir
+
+RUN: llvm-mc -filetype=obj -triple=arm64ec-windows test.s -o test-ec.obj
+RUN: llvm-mc -filetype=obj -triple=arm64ec-windows %S/Inputs/loadconfig-arm64ec.s -o loadconfig-ec.obj
+RUN: lld-link -dll -noentry -machine:arm64ec -debug -Brepro -pdb:out-ec.pdb -pdbstripped:out-ec-stripped.pdb \
+RUN:          -out:out-ec.dll test-ec.obj loadconfig-ec.obj
+RUN: llvm-pdbutil pdb2yaml -dbi-stream out-ec.pdb | FileCheck --check-prefix=ARM64X %s
+RUN: llvm-pdbutil pdb2yaml -dbi-stream out-ec-stripped.pdb | FileCheck --check-prefix=ARM64X %s
+
+RUN: llvm-mc -filetype=obj -triple=aarch64-windows test.s -o test-arm64.obj
+RUN: lld-link -dll -noentry -machine:arm64 -debug -Brepro -pdb:out-arm64.pdb -pdbstripped:out-arm64-stripped.pdb \
+RUN:          -out:out-arm64.dll test-arm64.obj
+RUN: llvm-pdbutil pdb2yaml -dbi-stream out-arm64.pdb | FileCheck --check-prefix=ARM64 %s
+RUN: llvm-pdbutil pdb2yaml -dbi-stream out-arm64-stripped.pdb | FileCheck --check-prefix=ARM64 %s
+
+ARM64X:      DbiStream:
+ARM64X:        MachineType:     Arm64X
+
+ARM64:       DbiStream:
+ARM64:         MachineType:     Arm64
+
+#--- test.s
+    .text
+    .globl f
+f:
+    ret

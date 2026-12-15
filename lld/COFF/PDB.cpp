@@ -1752,7 +1752,9 @@ void PDBLinker::initialize(llvm::codeview::DebugInfo *buildId) {
   pdb::DbiStreamBuilder &dbiBuilder = builder.getDbiBuilder();
   dbiBuilder.setAge(buildId->PDB70.Age);
   dbiBuilder.setVersionHeader(pdb::PdbDbiV70);
-  dbiBuilder.setMachineType(ctx.config.machine);
+  // MSVC uses ARM64X (0xA64E) as the DBI machine type for ARM64EC PDBs.
+  dbiBuilder.setMachineType(
+      isArm64EC(ctx.config.machine) ? ARM64X : ctx.config.machine);
   // Technically we are not link.exe 14.11, but there are known cases where
   // debugging tools on Windows expect Microsoft-specific version numbers or
   // they fail to work at all.  Since we know we produce PDBs that are
@@ -2099,7 +2101,9 @@ void PDBLinker::writeStrippedPDB(ArrayRef<uint8_t> sectionTable,
   pdb::DbiStreamBuilder &dbiBuilder = strippedBuilder.getDbiBuilder();
   dbiBuilder.setAge(buildId->PDB70.Age);
   dbiBuilder.setVersionHeader(pdb::PdbDbiV70);
-  dbiBuilder.setMachineType(ctx.config.machine);
+  // MSVC uses ARM64X (0xA64E) as the DBI machine type for ARM64EC PDBs.
+  dbiBuilder.setMachineType(
+      isArm64EC(ctx.config.machine) ? ARM64X : ctx.config.machine);
   dbiBuilder.setBuildNumber(14, 11);
   dbiBuilder.setFlags(pdb::DbiFlags::FlagStrippedMask);
 
