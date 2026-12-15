@@ -698,6 +698,10 @@ Makes programs 10x faster by doing Special New Thing.
 * `llvm-lib` now supports `/LIST:<file>`, `/EXTRACT:`, and `/REMOVE:` archive
   maintenance commands.
 
+* `llvm-lib` now emits companion COFF `.exp` export object files alongside
+  generated import libraries (including `.a64n.exp` for ARM64EC/ARM64X with
+  `/defArm64Native:`).
+
 ### Changes to LLDB
 
 * `platform.plugin.wasm.runtime-args` now precede the port argument on the Wasm
