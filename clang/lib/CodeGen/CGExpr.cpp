@@ -2234,6 +2234,11 @@ llvm::Value *CodeGenFunction::EmitLoadOfScalar(Address Addr, bool Volatile,
       Addr.withElementType(convertTypeForLoadStore(Ty, Addr.getElementType()));
 
   llvm::LoadInst *Load = Builder.CreateLoad(Addr, Volatile);
+  if (Volatile && CGM.getLangOpts().MSVolatile &&
+      getTarget().getTriple().isOSWindows() &&
+      (getTarget().getTriple().isARM() || getTarget().getTriple().isThumb()) &&
+      getContext().getTypeSize(Ty) == 64)
+    Builder.CreateFence(llvm::AtomicOrdering::Acquire);
   if (Addr.isInvariant())
     Load->setMetadata(llvm::LLVMContext::MD_invariant_load,
                       llvm::MDNode::get(Load->getContext(), {}));
@@ -2472,6 +2477,12 @@ void CodeGenFunction::EmitStoreOfScalar(llvm::Value *Value, Address Addr,
     return;
   }
 
+  if (!isInit && Volatile && CGM.getLangOpts().MSVolatile &&
+      getTarget().getTriple().isOSWindows() &&
+      (getTarget().getTriple().isARM() || getTarget().getTriple().isThumb()) &&
+      getContext().getTypeSize(Ty) == 64)
+    Builder.CreateFence(llvm::AtomicOrdering::Release);
+
   llvm::StoreInst *Store = Builder.CreateStore(Value, Addr, Volatile);
   addInstToCurrentSourceAtom(Store, Value);
 
@@ -2672,6 +2683,11 @@ RValue CodeGenFunction::EmitLoadOfBitfieldLValue(LValue LV,
   const unsigned Offset = UseVolatile ? Info.VolatileOffset : Info.Offset;
   const unsigned StorageSize =
       UseVolatile ? Info.VolatileStorageSize : Info.StorageSize;
+  if (LV.isVolatileQualified() && CGM.getLangOpts().MSVolatile &&
+      getTarget().getTriple().isOSWindows() &&
+      (getTarget().getTriple().isARM() || getTarget().getTriple().isThumb()) &&
+      StorageSize == 64)
+    Builder.CreateFence(llvm::AtomicOrdering::Acquire);
   if (Info.IsSigned) {
     assert(static_cast<unsigned>(Offset + Info.Size) <= StorageSize);
     unsigned HighBits = StorageSize - Offset - Info.Size;
@@ -3074,12 +3090,19 @@ void CodeGenFunction::EmitStoreThroughBitfieldLValue(RValue Src, LValue Dst,
   const unsigned StorageSize =
       UseVolatile ? Info.VolatileStorageSize : Info.StorageSize;
   const unsigned Offset = UseVolatile ? Info.VolatileOffset : Info.Offset;
+  const bool NeedsARMMSVolatile64Fence =
+      Dst.isVolatileQualified() && CGM.getLangOpts().MSVolatile &&
+      getTarget().getTriple().isOSWindows() &&
+      (getTarget().getTriple().isARM() || getTarget().getTriple().isThumb()) &&
+      StorageSize == 64;
   // See if there are other bits in the bitfield's storage we'll need to load
   // and mask together with source before storing.
   if (StorageSize != Info.Size) {
     assert(StorageSize > Info.Size && "Invalid bitfield size.");
     llvm::Value *Val =
         Builder.CreateLoad(Ptr, Dst.isVolatileQualified(), "bf.load");
+    if (NeedsARMMSVolatile64Fence)
+      Builder.CreateFence(llvm::AtomicOrdering::Acquire);
 
     // Mask the source value as needed.
     if (!Dst.getType()->hasBooleanRepresentation())
@@ -3105,9 +3128,15 @@ void CodeGenFunction::EmitStoreThroughBitfieldLValue(RValue Src, LValue Dst,
     // and written exactly once using the access width appropriate to the type
     // of the container. The two accesses are not atomic.
     if (Dst.isVolatileQualified() && CodeGenUtils::isAAPCS(CGM.getTarget()) &&
-        CGM.getCodeGenOpts().ForceAAPCSBitfieldLoad)
+        CGM.getCodeGenOpts().ForceAAPCSBitfieldLoad) {
       Builder.CreateLoad(Ptr, true, "bf.load");
+      if (NeedsARMMSVolatile64Fence)
+        Builder.CreateFence(llvm::AtomicOrdering::Acquire);
+    }
   }
+
+  if (NeedsARMMSVolatile64Fence)
+    Builder.CreateFence(llvm::AtomicOrdering::Release);
 
   // Write the new value back out.
   auto *I = Builder.CreateStore(SrcVal, Ptr, Dst.isVolatileQualified());
