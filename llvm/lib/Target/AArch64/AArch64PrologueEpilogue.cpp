@@ -15,6 +15,7 @@
 #include "llvm/ADT/Statistic.h"
 #include "llvm/BinaryFormat/Dwarf.h"
 #include "llvm/CodeGen/CFIInstBuilder.h"
+#include "llvm/CodeGen/WinEHFuncInfo.h"
 #include "llvm/MC/MCContext.h"
 
 #define DEBUG_TYPE "frame-info"
@@ -888,6 +889,24 @@ void AArch64PrologueEmitter::emitPrologue() {
       HasWinCFI = true;
       BuildMI(MBB, AfterSVESavesI, DL, TII->get(AArch64::SEH_Nop))
           .setMIFlag(MachineInstr::FrameSetup);
+    }
+  }
+
+  // Record the relation between parent FP (passed to SEH filters in X1) and
+  // the local address register (X19 when realigned, SP otherwise) so that
+  // llvm.eh.recoverfp computes (X1 + SEHSetFrameOffset) & SEHFrameAlignMask.
+  if (!IsFunclet && MF.getWinEHFuncInfo()) {
+    WinEHFuncInfo *EHInfo = MF.getWinEHFuncInfo();
+    unsigned LocalAddrReg = RegInfo.getLocalAddressRegister(MF);
+    if (HasFP && LocalAddrReg != AArch64::FP) {
+      int64_t FPToLocalBase = AFI->getCalleeSaveBaseToFrameRecordOffset() +
+                              static_cast<int64_t>(AFI->getLocalStackSize());
+      EHInfo->SEHSetFrameOffset = static_cast<int>(-FPToLocalBase);
+      EHInfo->SEHFrameAlignMask =
+          NeedsRealignment ? -int64_t(MFI.getMaxAlign().value()) : -1;
+    } else {
+      EHInfo->SEHSetFrameOffset = 0;
+      EHInfo->SEHFrameAlignMask = -1;
     }
   }
 

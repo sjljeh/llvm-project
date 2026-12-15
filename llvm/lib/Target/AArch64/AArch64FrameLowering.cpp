@@ -3209,6 +3209,15 @@ bool AArch64FrameLowering::enableStackSlotScavenging(
   // into the wrong place.
   if (AFI->hasStackHazardSlotIndex())
     return false;
+  // Do not scavenge CSR free slots into the FP-addressed area when stack
+  // realignment is active with SEH, because escaped locals must stay in the
+  // BP-addressed local area for consistent LOCAL_ESCAPE offsets.
+  const AArch64RegisterInfo *RegInfo =
+      MF.getSubtarget<AArch64Subtarget>().getRegisterInfo();
+  if (RegInfo->hasStackRealignment(MF) && MF.getFunction().hasPersonalityFn() &&
+      isAsynchronousEHPersonality(
+          classifyEHPersonality(MF.getFunction().getPersonalityFn())))
+    return false;
   if (AFI->hasWinEHCatchObjsBelowCSR())
     return false;
   return AFI->hasCalleeSaveStackFreeSpace();

@@ -567,9 +567,9 @@ void WinException::emitCSpecificHandlerTable(const MachineFunction *MF) {
       OS.AddComment(Comment);
   };
 
-  if (!isAArch64) {
-    // Emit a label assignment with the SEH frame offset so we can use it for
-    // llvm.eh.recoverfp.
+  // Emit a label assignment with the SEH frame offset so we can use it for
+  // llvm.eh.recoverfp.
+  {
     StringRef FLinkageName =
         GlobalValue::dropLLVMManglingEscape(MF->getFunction().getName());
     MCSymbol *ParentFrameOffset =
@@ -621,7 +621,7 @@ void WinException::emitCSpecificHandlerTable(const MachineFunction *MF) {
 
   OS.emitLabel(TableEnd);
 
-  if (Asm->TM.getTargetTriple().isX86_64()) {
+  if (Asm->TM.getTargetTriple().isX86_64() || isAArch64) {
     StringRef FLinkageName =
         GlobalValue::dropLLVMManglingEscape(MF->getFunction().getName());
     MCSymbol *ParentFrameAlignMask = Ctx.getOrCreateSymbol(
