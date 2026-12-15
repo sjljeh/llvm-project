@@ -1452,9 +1452,7 @@ static void findKeepUniqueSections(COFFLinkerContext &ctx) {
 // link.exe replaces each %foo% in altPath with the contents of environment
 // variable foo, and adds the two magic env vars _PDB (expands to the basename
 // of pdb's output path) and _EXT (expands to the extension of the output
-// binary).
-// lld only supports %_PDB% and %_EXT% and warns on references to all other env
-// vars.
+// binary). Undefined variables are kept verbatim.
 void LinkerDriver::parsePDBAltPath() {
   SmallString<128> buf;
   StringRef pdbBasename =
@@ -1492,9 +1490,12 @@ void LinkerDriver::parsePDBAltPath() {
     else if (var.equals_insensitive("%_ext%"))
       buf.append(binaryExtension);
     else {
-      Warn(ctx) << "only %_PDB% and %_EXT% supported in /pdbaltpath:, keeping "
-                << var << " as literal";
-      buf.append(var);
+      StringRef envName = var.slice(1, var.size() - 1);
+      if (std::optional<std::string> envVal =
+              !envName.empty() ? Process::GetEnv(envName) : std::nullopt)
+        buf.append(*envVal);
+      else
+        buf.append(var);
     }
 
     cursor = secondMark + 1;

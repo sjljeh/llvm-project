@@ -80,6 +80,8 @@ from the [LLVM releases web site](https://llvm.org/releases/).
 * Accepted additional MSVC `link.exe` compatibility flags as no-ops.
 * Added support for `/base:@<file>,<key>` base address files with `LNK4198`
   fallback when `<key>` is missing.
+* `/pdbaltpath` now expands general `%VAR%` environment variables in addition
+  to `%_PDB%` and `%_EXT%`.
 
 ### MinGW Improvements
 
