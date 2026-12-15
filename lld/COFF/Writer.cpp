@@ -1424,6 +1424,7 @@ void Writer::createMiscChunks() {
 // so we just let it create chunks and add them to the section.
 void Writer::createImportTables() {
   llvm::TimeTraceScope timeScope("Import tables");
+  llvm::StringSet<> usedDelayLoads;
   // Initialize DLLOrder so that import entries are ordered in
   // the same order as in the command line. (That affects DLL
   // initialization order, and this ordering is MSVC-compatible.)
@@ -1437,14 +1438,34 @@ void Writer::createImportTables() {
     if (file->impSym && !isa<DefinedImportData>(file->impSym))
       Fatal(ctx) << file->symtab.printSymbol(file->impSym) << " was replaced";
     DefinedImportData *impSym = cast_or_null<DefinedImportData>(file->impSym);
-    if (ctx.config.delayLoads.contains(StringRef(file->dllName).lower())) {
+    if (ctx.config.delayLoads.contains(dll)) {
       if (!file->thunkSym)
         Fatal(ctx) << "cannot delay-load " << toString(file)
                    << " due to import of data: "
                    << file->symtab.printSymbol(impSym);
+      usedDelayLoads.insert(dll);
       delayIdata.add(impSym);
     } else {
       idata.add(impSym);
+    }
+  }
+
+  if (!ctx.config.delayLoadList.empty()) {
+    SmallVector<StringRef, 4> unusedDelayLoads;
+    for (StringRef dllName : ctx.config.delayLoadList) {
+      if (!usedDelayLoads.contains(dllName.lower())) {
+        Warn(ctx, 4199) << "LNK4199: /DELAYLOAD:" << dllName
+                        << " ignored; no imports found from " << dllName;
+        unusedDelayLoads.push_back(dllName);
+      }
+    }
+    if (ctx.config.verboseUnusedDelayLoad && !unusedDelayLoads.empty()) {
+      SmallString<256> buf;
+      raw_svector_ostream os(buf);
+      os << "\nUnused delay load specifications:\n";
+      for (StringRef dllName : unusedDelayLoads)
+        os << "  " << dllName << "\n";
+      Msg(ctx) << buf;
     }
   }
 }
