@@ -42,8 +42,8 @@
 ; CHECK-NEXT:        OptimizedForSpeed (0x100000)
 ; CHECK-NEXT:        SafeBuffers (0x2000)
 ; CHECK-NEXT:      ]
-; CHECK-NEXT:      LocalFramePtrReg: ARM64_NOREG (0x0)
-; CHECK-NEXT:      ParamFramePtrReg: ARM64_NOREG (0x0)
+; CHECK-NEXT:      LocalFramePtrReg: ARM64_SP (0x51)
+; CHECK-NEXT:      ParamFramePtrReg: ARM64_SP (0x51)
 ; CHECK-NEXT:    }
 
 ; Emit the symbols for the local variables.
@@ -65,12 +65,9 @@
 ; CHECK-NEXT:      ]
 ; CHECK-NEXT:      VarName: aaa
 ; CHECK-NEXT:    }
-; CHECK-NEXT:    DefRangeRegisterRelSym {
-; CHECK-NEXT:      Kind: S_DEFRANGE_REGISTER_REL (0x1145)
-; CHECK-NEXT:      BaseRegister: ARM64_SP (0x51)
-; CHECK-NEXT:      HasSpilledUDTMember: No
-; CHECK-NEXT:      OffsetInParent: 0
-; CHECK-NEXT:      BasePointerOffset: 0
+; CHECK-NEXT:    DefRangeFramePointerRelSym {
+; CHECK-NEXT:      Kind: S_DEFRANGE_FRAMEPOINTER_REL (0x1142)
+; CHECK-NEXT:      Offset: 0
 ; CHECK-NEXT:      LocalVariableAddrRange {
 ; CHECK-NEXT:        OffsetStart: .text+0x58
 ; CHECK-NEXT:        ISectStart: 0x0
