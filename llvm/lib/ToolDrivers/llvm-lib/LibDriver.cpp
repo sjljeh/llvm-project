@@ -31,6 +31,7 @@
 #include "llvm/Option/OptTable.h"
 #include "llvm/Option/Option.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/Process.h"
 #include "llvm/Support/StringSaver.h"
@@ -60,7 +61,7 @@ public:
 } // namespace
 
 static std::string getDefaultOutputPath(const NewArchiveMember &FirstMember) {
-  SmallString<128> Val = StringRef(FirstMember.Buf->getBufferIdentifier());
+  SmallString<128> Val = FirstMember.MemberName;
   sys::path::replace_extension(Val, ".lib");
   return std::string(Val);
 }
@@ -88,6 +89,28 @@ struct WarningConfig {
   }
 };
 } // namespace
+
+static std::string normalizeMemberPath(StringRef Path) {
+  std::string S = Path.lower();
+  llvm::replace(S, '\\', '/');
+  while (StringRef(S).starts_with("./"))
+    S.erase(0, 2);
+  return S;
+}
+
+static bool memberNameMatches(StringRef MemberName, StringRef Target) {
+  std::string NormMember = normalizeMemberPath(MemberName);
+  std::string NormTarget = normalizeMemberPath(Target);
+  if (NormMember == NormTarget)
+    return true;
+  if (!StringRef(NormTarget).contains('/')) {
+    StringRef MemberFile =
+        sys::path::filename(NormMember, sys::path::Style::posix);
+    if (MemberFile == NormTarget)
+      return true;
+  }
+  return false;
+}
 
 static std::vector<StringRef> getSearchPaths(opt::InputArgList *Args,
                                              StringSaver &Saver) {
@@ -144,14 +167,17 @@ static void fatalOpenError(llvm::Error E, Twine File) {
   });
 }
 
-static void doList(opt::InputArgList &Args) {
+static void doList(opt::InputArgList &Args, ArrayRef<StringRef> SearchPaths) {
   // lib.exe prints the contents of the first archive file.
   std::unique_ptr<MemoryBuffer> B;
   for (auto *Arg : Args.filtered(OPT_INPUT)) {
+    std::string Path = findInputFile(Arg->getValue(), SearchPaths);
+    if (Path.empty())
+      Path = Arg->getValue();
     // Create or open the archive object.
     ErrorOr<std::unique_ptr<MemoryBuffer>> MaybeBuf = MemoryBuffer::getFile(
-        Arg->getValue(), /*IsText=*/false, /*RequiresNullTerminator=*/false);
-    fatalOpenError(errorCodeToError(MaybeBuf.getError()), Arg->getValue());
+        Path, /*IsText=*/false, /*RequiresNullTerminator=*/false);
+    fatalOpenError(errorCodeToError(MaybeBuf.getError()), Path);
 
     if (identify_magic(MaybeBuf.get()->getBuffer()) == file_magic::archive) {
       B = std::move(MaybeBuf.get());
@@ -173,9 +199,117 @@ static void doList(opt::InputArgList &Args) {
     fatalOpenError(NameOrErr.takeError(), B->getBufferIdentifier());
     Names.push_back(NameOrErr.get());
   }
-  for (auto Name : reverse(Names))
-    llvm::outs() << Name << '\n';
   fatalOpenError(std::move(Err), B->getBufferIdentifier());
+
+  std::unique_ptr<raw_fd_ostream> FileOS;
+  raw_ostream *OS = &llvm::outs();
+  if (auto *ListArg = Args.getLastArg(OPT_lst, OPT_lst_file)) {
+    if (ListArg->getOption().matches(OPT_lst_file) &&
+        !StringRef(ListArg->getValue()).empty()) {
+      std::error_code EC;
+      FileOS = std::make_unique<raw_fd_ostream>(ListArg->getValue(), EC,
+                                                sys::fs::OF_Text);
+      if (EC) {
+        llvm::errs() << "cannot open file " << ListArg->getValue() << ": "
+                     << EC.message() << "\n";
+        exit(1);
+      }
+      OS = FileOS.get();
+    }
+  }
+
+  for (auto Name : reverse(Names))
+    *OS << Name << '\n';
+}
+
+static int doExtract(opt::InputArgList &Args, ArrayRef<StringRef> SearchPaths,
+                     StringRef OutputPath) {
+  StringRef Target = Args.getLastArgValue(OPT_extract);
+  if (Target.empty()) {
+    llvm::errs() << "missing member name for /extract:\n";
+    return 1;
+  }
+
+  std::unique_ptr<MemoryBuffer> B;
+  for (auto *Arg : Args.filtered(OPT_INPUT)) {
+    std::string Path = findInputFile(Arg->getValue(), SearchPaths);
+    if (Path.empty())
+      Path = Arg->getValue();
+    ErrorOr<std::unique_ptr<MemoryBuffer>> MaybeBuf = MemoryBuffer::getFile(
+        Path, /*IsText=*/false, /*RequiresNullTerminator=*/false);
+    fatalOpenError(errorCodeToError(MaybeBuf.getError()), Path);
+
+    if (identify_magic(MaybeBuf.get()->getBuffer()) == file_magic::archive) {
+      B = std::move(MaybeBuf.get());
+      break;
+    }
+  }
+
+  if (!B) {
+    llvm::errs() << "no archive input file specified for /extract:\n";
+    return 1;
+  }
+
+  Error Err = Error::success();
+  object::Archive Archive(B->getMemBufferRef(), Err);
+  fatalOpenError(std::move(Err), B->getBufferIdentifier());
+
+  std::string NormTarget = normalizeMemberPath(Target);
+  std::optional<StringRef> ExactData;
+  std::string ExactName;
+  std::optional<StringRef> FallbackData;
+  std::string FallbackName;
+
+  for (auto &C : Archive.children(Err)) {
+    Expected<StringRef> NameOrErr = C.getName();
+    fatalOpenError(NameOrErr.takeError(), B->getBufferIdentifier());
+    StringRef Name = *NameOrErr;
+    if (!memberNameMatches(Name, Target))
+      continue;
+    Expected<StringRef> BufOrErr = C.getBuffer();
+    fatalOpenError(BufOrErr.takeError(), B->getBufferIdentifier());
+    if (normalizeMemberPath(Name) == NormTarget) {
+      ExactData = *BufOrErr;
+      ExactName = Name.str();
+      break;
+    }
+    if (!FallbackData) {
+      FallbackData = *BufOrErr;
+      FallbackName = Name.str();
+    }
+  }
+  fatalOpenError(std::move(Err), B->getBufferIdentifier());
+
+  if (!ExactData && !FallbackData) {
+    llvm::errs() << "member '" << Target << "' not found in '"
+                 << B->getBufferIdentifier() << "'\n";
+    return 1;
+  }
+
+  StringRef MemberData = ExactData ? *ExactData : *FallbackData;
+  StringRef MatchedName =
+      ExactData ? StringRef(ExactName) : StringRef(FallbackName);
+  std::string Dest =
+      OutputPath.empty()
+          ? std::string(
+                sys::path::filename(MatchedName, sys::path::Style::windows))
+          : std::string(OutputPath);
+
+  std::error_code EC;
+  raw_fd_ostream OS(Dest, EC, sys::fs::OF_None);
+  if (EC) {
+    llvm::errs() << "cannot open file " << Dest << ": " << EC.message() << "\n";
+    return 1;
+  }
+  OS.write(MemberData.data(), MemberData.size());
+  OS.close();
+  if (OS.has_error()) {
+    llvm::errs() << "error writing file " << Dest << ": "
+                 << OS.error().message() << "\n";
+    OS.clear_error();
+    return 1;
+  }
+  return 0;
 }
 
 static Expected<COFF::MachineTypes> getCOFFFileMachine(MemoryBufferRef MB) {
@@ -773,14 +907,18 @@ int llvm::libDriverMain(ArrayRef<const char *> ArgsArr) {
     return 0;
   }
 
-  if (Args.hasArg(OPT_lst)) {
-    doList(Args);
+  if (Args.hasArg(OPT_lst, OPT_lst_file)) {
+    doList(Args, SearchPaths);
     return 0;
   }
+
+  if (Args.hasArg(OPT_extract))
+    return doExtract(Args, SearchPaths, OutputPath);
 
   std::vector<std::unique_ptr<MemoryBuffer>> MBs;
   StringSet<> Seen;
   std::vector<NewArchiveMember> Members;
+  std::string FirstArchiveInput;
 
   // Create a NewArchiveMember for each input file.
   for (auto *Arg : Args.filtered(OPT_INPUT)) {
@@ -801,17 +939,44 @@ int llvm::libDriverMain(ArrayRef<const char *> ArgsArr) {
     if (!Seen.insert(Path).second)
       continue;
 
-    // Open a file.
+    // Open a file. Use IsVolatile when /REMOVE: is active so in-place archive
+    // updates on Windows do not hit sharing violations from memory mappings.
     ErrorOr<std::unique_ptr<MemoryBuffer>> MOrErr = MemoryBuffer::getFile(
-        Path, /*IsText=*/false, /*RequiresNullTerminator=*/false);
+        Path, /*IsText=*/false, /*RequiresNullTerminator=*/false,
+        /*IsVolatile=*/Args.hasArg(OPT_remove));
     fatalOpenError(errorCodeToError(MOrErr.getError()), Path);
     MemoryBufferRef MBRef = (*MOrErr)->getMemBufferRef();
+
+    if (FirstArchiveInput.empty() &&
+        identify_magic(MBRef.getBuffer()) == file_magic::archive)
+      FirstArchiveInput = Path;
 
     // Append a file.
     appendFile(Members, LibMachine, LibMachineSource, MBRef);
 
     // Take the ownership of the file buffer to keep the file open.
     MBs.push_back(std::move(*MOrErr));
+  }
+
+  // Handle /REMOVE:membername
+  if (Args.hasArg(OPT_remove)) {
+    for (auto *Arg : Args.filtered(OPT_remove)) {
+      StringRef Target = Arg->getValue();
+      size_t Before = Members.size();
+      llvm::erase_if(Members, [&](const NewArchiveMember &M) {
+        return memberNameMatches(M.MemberName, Target);
+      });
+      if (Members.size() == Before && !Warnings.isIgnored("4014")) {
+        llvm::errs() << "warning LNK4014: cannot find member object " << Target
+                     << "\n";
+        if (Warnings.isError("4014")) {
+          llvm::errs() << "treating warning as error due to /WX\n";
+          return 1;
+        }
+      }
+    }
+    if (OutputPath.empty() && !FirstArchiveInput.empty())
+      OutputPath = FirstArchiveInput;
   }
 
   // Create an archive file.
