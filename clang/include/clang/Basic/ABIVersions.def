@@ -173,6 +173,9 @@ ABI_VER_MAJOR(22)
 ///     types other than `float` and `double`, complex types, and unions.
 ///   - Under the Microsoft C++ ABI, treat nested empty wrapper structs with
 ///     `[[msvc::no_unique_address]]` fields as non-overlapping.
+///   - Under the Microsoft C++ ABI, allow `[[msvc::no_unique_address]]` empty
+///     fields to overlap leading bitfields and step by alignment rather than
+///     jumping to `DataSize` on consecutive empty-field collisions.
 ABI_VER_MAJOR(23)
 
 /// Conform to the underlying platform's C and C++ ABIs as closely as we can.

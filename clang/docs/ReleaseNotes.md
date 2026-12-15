@@ -259,6 +259,11 @@ features cannot lower the translation-unit ABI level;
   themselves treated as overlapping empty fields, matching MSVC.
   `-fclang-abi-compat=23` restores the previous behavior.
 
+- Under the Microsoft C++ ABI, `[[msvc::no_unique_address]]` empty fields no
+  longer overlap leading bitfield allocations, and consecutive same-type empty
+  fields jump to `DataSize` on collision, matching MSVC.
+  `-fclang-abi-compat=23` restores the previous behavior.
+
 ### AST Dumping Potentially Breaking Changes
 
 - The AST printer (`-ast-print`) now prints a floating-point literal as the
