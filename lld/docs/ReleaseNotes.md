@@ -78,6 +78,8 @@ from the [LLVM releases web site](https://llvm.org/releases/).
 * Added support for `/warnunusedlibs` (`LNK4324`) and `/verbose:unusedlibs`.
 * Added support for `/verbose:icf` and `/verbose:ref`.
 * Accepted additional MSVC `link.exe` compatibility flags as no-ops.
+* Added support for `/base:@<file>,<key>` base address files with `LNK4198`
+  fallback when `<key>` is missing.
 
 ### MinGW Improvements
 
