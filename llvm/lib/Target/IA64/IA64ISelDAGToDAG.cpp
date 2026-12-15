@@ -2729,7 +2729,7 @@ unsigned IA64DAGToDAGISel::getDemandedLowBits(const SDNode *N,
               uint64_t Pos = PosC->getZExtValue();
               uint64_t Len = LenC->getZExtValue();
               if (Pos < 64 && Len >= 1)
-                Need = static_cast<unsigned>(std::min(Len, 64ULL - Pos));
+                Need = static_cast<unsigned>(std::min<uint64_t>(Len, 64 - Pos));
             }
           }
         }
