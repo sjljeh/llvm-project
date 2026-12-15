@@ -9305,10 +9305,11 @@ void Clang::AddClangCLArgs(const ArgList &Args, types::ID InputType,
   // args since there are /d2 args that can modify the behavior of /guard:cf.
   bool HasCFGuard = false;
   bool HasCFGuardNoChecks = false;
+  bool HasSignRet = false;
   for (const Arg *A : Args.filtered(options::OPT__SLASH_guard)) {
     StringRef GuardArgs = A->getValue();
-    // The only valid options are "cf", "cf,nochecks", "cf-", "ehcont" and
-    // "ehcont-".
+    // Valid options are "cf", "cf,nochecks", "cf-", "ehcont", "ehcont-",
+    // "signret", and "signret-".
     if (GuardArgs.equals_insensitive("cf")) {
       // Emit CFG instrumentation and the table of address-taken functions.
       HasCFGuard = true;
@@ -9320,6 +9321,10 @@ void Clang::AddClangCLArgs(const ArgList &Args, types::ID InputType,
     } else if (GuardArgs.equals_insensitive("ehcont")) {
       // Emit EH continuation table.
       CmdArgs.push_back("-ehcontguard");
+    } else if (GuardArgs.equals_insensitive("signret")) {
+      HasSignRet = true;
+    } else if (GuardArgs.equals_insensitive("signret-")) {
+      HasSignRet = false;
     } else if (GuardArgs.equals_insensitive("cf-")) {
       HasCFGuard = false;
       HasCFGuardNoChecks = false;
@@ -9329,6 +9334,19 @@ void Clang::AddClangCLArgs(const ArgList &Args, types::ID InputType,
       D.Diag(diag::err_drv_invalid_value) << A->getSpelling() << GuardArgs;
     }
     A->claim();
+  }
+
+  if (HasSignRet) {
+    if (getToolChain().getTriple().isAArch64()) {
+      if (!Args.hasArgNoClaim(options::OPT_mbranch_protection_EQ,
+                              options::OPT_msign_return_address_EQ)) {
+        CmdArgs.push_back("-msign-return-address=non-leaf");
+        CmdArgs.push_back("-msign-return-address-key=b_key");
+      }
+    } else {
+      D.Diag(diag::err_drv_unsupported_opt_for_target)
+          << "/guard:signret" << getToolChain().getTriple().str();
+    }
   }
 
   // /d2guardnochecks downgrades /guard:cf to /guard:cf,nochecks (table only).

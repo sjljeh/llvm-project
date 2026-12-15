@@ -1843,6 +1843,9 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
 - Added `clang-cl` support for MSVC ARM64 `/arch:armv8.x`, `/arch:armv9.x`
   (with `+feature` modifiers), and `/feature:*`.
 
+- Added `clang-cl` support for ARM64 `/guard:signret[-]` and
+  `/forceInterlockedFunctions[-]`.
+
 #### LoongArch Support
 
 - `loongarch32-*-none-elf` and `loongarch64-*-none-elf` targets now use the
