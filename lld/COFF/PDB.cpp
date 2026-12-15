@@ -135,6 +135,7 @@ public:
   void addSections(ArrayRef<uint8_t> sectionTable);
 
   void addFixupSubstream();
+  void addPdataXdataSubstreams(ArrayRef<uint8_t> imageBuf);
 
   /// Write the PDB to disk and store the Guid generated for it in *Guid.
   void commit(codeview::GUID *guid);
@@ -1604,7 +1605,8 @@ void PDBLinker::addImportFilesToPDB() {
 // Creates a PDB file.
 void lld::coff::createPDB(COFFLinkerContext &ctx,
                           ArrayRef<uint8_t> sectionTable,
-                          llvm::codeview::DebugInfo *buildId) {
+                          llvm::codeview::DebugInfo *buildId,
+                          ArrayRef<uint8_t> imageBuf) {
   llvm::TimeTraceScope timeScope("PDB file");
   ScopedTimer t1(ctx.totalPdbLinkTimer);
   {
@@ -1618,6 +1620,7 @@ void lld::coff::createPDB(COFFLinkerContext &ctx,
     pdb.addImportFilesToPDB();
     pdb.addSections(sectionTable);
     pdb.addFixupSubstream();
+    pdb.addPdataXdataSubstreams(imageBuf);
     pdb.addNatvisFiles();
     pdb.addNamedStreams();
     pdb.addPublicsToPDB();
@@ -1899,6 +1902,67 @@ void PDBLinker::addFixupSubstream() {
   ExitOnError exitOnErr;
   exitOnErr(
       builder.getDbiBuilder().addDbgStream(pdb::DbgHeaderType::Fixup, data));
+}
+
+void PDBLinker::addPdataXdataSubstreams(ArrayRef<uint8_t> imageBuf) {
+  if (!(ctx.config.debugTypes & static_cast<unsigned>(DebugType::PData)))
+    return;
+
+  auto emitUnwindStream = [&](pdb::DbgHeaderType kind, uint32_t dataRVA,
+                              ArrayRef<uint8_t> payload) {
+    size_t totalSize = 32 + payload.size();
+    uint8_t *buf = bAlloc().Allocate<uint8_t>(totalSize);
+    support::endian::write32le(buf + 0, 1);  // version
+    support::endian::write32le(buf + 4, 32); // header size
+    support::endian::write32le(buf + 8, static_cast<uint32_t>(payload.size()));
+    support::endian::write32le(buf + 12, dataRVA);
+    support::endian::write64le(buf + 16, ctx.config.imageBase);
+    support::endian::write64le(buf + 24, 0);
+    if (!payload.empty())
+      memcpy(buf + 32, payload.data(), payload.size());
+    ExitOnError exitOnErr;
+    exitOnErr(builder.getDbiBuilder().addDbgStream(
+        kind, ArrayRef<uint8_t>(buf, totalSize)));
+  };
+
+  for (OutputSection *os : ctx.outputSections) {
+    if (os->name != ".pdata")
+      continue;
+    uint32_t size = os->getVirtualSize();
+    uint64_t off = os->getFileOff();
+    if (size > 0 && off + size <= imageBuf.size())
+      emitUnwindStream(pdb::DbgHeaderType::Pdata, os->getRVA(),
+                       imageBuf.slice(off, size));
+    break;
+  }
+
+  OutputSection *xdataHost = nullptr;
+  uint32_t xdataMinRVA = UINT32_MAX;
+  uint32_t xdataMaxEndRVA = 0;
+  for (OutputSection *os : ctx.outputSections) {
+    for (Chunk *c : os->chunks) {
+      auto *sc = dyn_cast<SectionChunk>(c);
+      if (!sc || !sc->hasData || sc->getSize() == 0)
+        continue;
+      StringRef name = sc->getSectionName();
+      if (name != ".xdata" && !name.starts_with(".xdata$"))
+        continue;
+      if (!xdataHost)
+        xdataHost = os;
+      if (os != xdataHost)
+        continue;
+      xdataMinRVA = std::min<uint32_t>(xdataMinRVA, sc->getRVA());
+      xdataMaxEndRVA =
+          std::max<uint32_t>(xdataMaxEndRVA, sc->getRVA() + sc->getSize());
+    }
+  }
+  if (xdataHost && xdataMaxEndRVA > xdataMinRVA) {
+    uint64_t off = xdataHost->getFileOff() + (xdataMinRVA - xdataHost->getRVA());
+    uint32_t size = xdataMaxEndRVA - xdataMinRVA;
+    if (off + size <= imageBuf.size())
+      emitUnwindStream(pdb::DbgHeaderType::Xdata, xdataMinRVA,
+                       imageBuf.slice(off, size));
+  }
 }
 
 void PDBLinker::commit(codeview::GUID *guid) {

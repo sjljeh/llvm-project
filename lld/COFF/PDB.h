@@ -25,7 +25,8 @@ class SectionChunk;
 class COFFLinkerContext;
 
 void createPDB(COFFLinkerContext &ctx, llvm::ArrayRef<uint8_t> sectionTable,
-               llvm::codeview::DebugInfo *buildId);
+               llvm::codeview::DebugInfo *buildId,
+               llvm::ArrayRef<uint8_t> imageBuf);
 
 std::optional<std::pair<llvm::StringRef, uint32_t>>
 getFileLineCodeView(const SectionChunk *c, uint32_t addr);

@@ -59,6 +59,9 @@ from the [LLVM releases web site](https://llvm.org/releases/).
   `LNK1179` for duplicate COMDATs within the same object file).
 * `lld-link` now rejects leaderless COMDAT sections with an error matching
   `link.exe` `LNK1143`.
+* `lld-link` now emits `[Pdata]` and `[Xdata]` PDB DBI debug streams when
+  `/debugtype:pdata` is active (including by default under `/driver`,
+  `/driver:wdm`, and `/driver:uponly`).
 
 ### MinGW Improvements
 
