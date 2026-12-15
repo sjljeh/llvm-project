@@ -490,7 +490,7 @@ AArch64FrameLowering::getFixedObjectSize(const MachineFunction &MF,
     // Var args are stored here in the primary function.
     FixedObjectSize += AFI->getVarArgsGPRSize();
 
-    if (MF.hasEHFunclets()) {
+    if (!AFI->hasWinEHCatchObjsBelowCSR() && MF.hasEHFunclets()) {
       // Catch objects are stored here in the primary function.
       const MachineFrameInfo &MFI = MF.getFrameInfo();
       const WinEHFuncInfo &EHInfo = *MF.getWinEHFuncInfo();
@@ -2862,7 +2862,8 @@ void AArch64FrameLowering::determineCalleeSaves(MachineFunction &MF,
   // The frame record needs to be created by saving the appropriate registers
   uint64_t EstimatedStackSize = MFI.estimateStackSize(MF);
   if (hasFP(MF) ||
-      windowsRequiresStackProbe(MF, EstimatedStackSize + CSStackSize + 16)) {
+      (EstimatedStackSize + CSStackSize > 0 &&
+       windowsRequiresStackProbe(MF, EstimatedStackSize + CSStackSize + 16))) {
     SavedRegs.set(AArch64::FP);
     SavedRegs.set(AArch64::LR);
   }
@@ -3114,6 +3115,34 @@ bool AArch64FrameLowering::assignCalleeSavedSpillSlots(
   }
 
   const AArch64Subtarget &Subtarget = MF.getSubtarget<AArch64Subtarget>();
+  const Function &F = MF.getFunction();
+  bool IsWin64 = Subtarget.isCallingConvWin64(F.getCallingConv(), F.isVarArg());
+  if (IsWindows && IsWin64 && MF.hasEHFunclets() &&
+      !AFI->getSVECalleeSavedStackSize() &&
+      !AFI->isStackHazardIncludedInCalleeSaveArea() &&
+      !AFI->hasSwiftAsyncContext()) {
+    unsigned WinEHFixedSize =
+        getFixedObjectSize(MF, AFI, /*IsWin64=*/true, /*IsFunclet=*/false);
+    unsigned BaseFixed = alignTo(
+        AFI->getTailCallReservedStack() + AFI->getVarArgsGPRSize(), 16);
+    if (WinEHFixedSize > BaseFixed &&
+        windowsRequiresStackProbe(
+            MF, WinEHFixedSize + AFI->getCalleeSavedStackSize())) {
+      AFI->setWinEHCatchObjsBelowCSR(true);
+      int64_t Offset = BaseFixed;
+      for (auto &CS : CSI) {
+        MCRegister Reg = CS.getReg();
+        const TargetRegisterClass *RC = RegInfo->getMinimalPhysRegClass(Reg);
+        unsigned Size = RegInfo->getSpillSize(*RC);
+        Align Alignment(RegInfo->getSpillAlign(*RC));
+        Offset = alignTo(Offset, Alignment.value()) + Size;
+        int FrameIdx = MFI.CreateFixedSpillStackObject(Size, -Offset);
+        CS.setFrameIdx(FrameIdx);
+      }
+      return true;
+    }
+  }
+
   if (!IsWindows && enableMultiVectorSpillFill(Subtarget, MF))
     // The Windows stack layout is not supported by this reordering function
     // yet.
@@ -3178,6 +3207,8 @@ bool AArch64FrameLowering::enableStackSlotScavenging(
   // Don't allow register salvaging with hazard slots, in case it moves objects
   // into the wrong place.
   if (AFI->hasStackHazardSlotIndex())
+    return false;
+  if (AFI->hasWinEHCatchObjsBelowCSR())
     return false;
   return AFI->hasCalleeSaveStackFreeSpace();
 }
@@ -3317,10 +3348,15 @@ void AArch64FrameLowering::processFunctionBeforeFrameFinalized(
   auto *AFI = MF.getInfo<AArch64FunctionInfo>();
 
   // Win64 C++ EH needs to allocate space for the catch objects in the fixed
-  // object area right next to the UnwindHelp object.
+  // object area right next to the UnwindHelp object. When catch objects are
+  // large enough to require stack probing, place them below CSRs (and above
+  // dynamic stack realignment) so x29/x30 are saved before calling __chkstk.
   WinEHFuncInfo &EHInfo = *MF.getWinEHFuncInfo();
   int64_t CurrentOffset =
       AFI->getVarArgsGPRSize() + AFI->getTailCallReservedStack();
+  if (AFI->hasWinEHCatchObjsBelowCSR())
+    CurrentOffset =
+        alignTo(CurrentOffset, 16) + AFI->getCalleeSavedStackSize();
   for (WinEHTryBlockMapEntry &TBME : EHInfo.TryBlockMap) {
     for (WinEHHandlerType &H : TBME.HandlerArray) {
       int FrameIndex = H.CatchObj.FrameIndex;
@@ -3336,8 +3372,9 @@ void AArch64FrameLowering::processFunctionBeforeFrameFinalized(
   // Create an UnwindHelp object.
   // The UnwindHelp object is allocated at the start of the fixed object area
   int64_t UnwindHelpOffset = alignTo(CurrentOffset + 8, Align(16));
-  assert(UnwindHelpOffset == getFixedObjectSize(MF, AFI, /*IsWin64*/ true,
-                                                /*IsFunclet*/ false) &&
+  assert((AFI->hasWinEHCatchObjsBelowCSR() ||
+          UnwindHelpOffset == getFixedObjectSize(MF, AFI, /*IsWin64*/ true,
+                                                 /*IsFunclet*/ false)) &&
          "UnwindHelpOffset must be at the start of the fixed object area");
   int UnwindHelpFI = MFI.CreateFixedObject(/*Size*/ 8, -UnwindHelpOffset,
                                            /*IsImmutable=*/false);

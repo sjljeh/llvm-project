@@ -133,6 +133,10 @@ class AArch64FunctionInfo final : public MachineFunctionInfo {
   /// other stack allocations.
   bool CalleeSaveStackHasFreeSpace = false;
 
+  /// True when Windows C++ EH catch objects and UnwindHelp are placed below
+  /// callee-saved registers so LR is saved before __chkstk probes the frame.
+  bool WinEHCatchObjsBelowCSR = false;
+
   /// SRetReturnReg - sret lowering includes returning the value of the
   /// returned struct in a register. This field holds the virtual register into
   /// which the sret argument is passed.
@@ -339,6 +343,8 @@ public:
   void setCalleeSaveStackHasFreeSpace(bool s) {
     CalleeSaveStackHasFreeSpace = s;
   }
+  bool hasWinEHCatchObjsBelowCSR() const { return WinEHCatchObjsBelowCSR; }
+  void setWinEHCatchObjsBelowCSR(bool s) { WinEHCatchObjsBelowCSR = s; }
   bool isSplitCSR() const { return IsSplitCSR; }
   void setIsSplitCSR(bool s) { IsSplitCSR = s; }
 
