@@ -8208,6 +8208,15 @@ also sacrifice runtime performance in order to minimize the size of the generate
   }];
 }
 
+def NoTlsGuardDocs : Documentation {
+  let Category = DocCatVariable;
+  let Content = [{
+The ``[[msvc::no_tls_guard]]`` attribute disables on-demand dynamic TLS
+initialization guard checks (``__tls_guard`` / ``__dyn_tls_on_demand_init``)
+when accessing a ``thread_local`` variable under the Microsoft C++ ABI.
+  }];
+}
+
 def MSAllocatorDocs : Documentation {
   let Category = DocCatFunction;
   let Content = [{

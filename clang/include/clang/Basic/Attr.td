@@ -2170,6 +2170,13 @@ def LifetimeBound : DeclOrTypeAttr {
   let SimpleHandler = 1;
 }
 
+def NoTlsGuard : InheritableAttr {
+  let Spellings = [CXX11<"msvc", "no_tls_guard">, C23<"msvc", "no_tls_guard">];
+  let Subjects = SubjectList<[Var]>;
+  let Documentation = [NoTlsGuardDocs];
+  let SimpleHandler = 1;
+}
+
 def LifetimeCaptureBy : DeclOrTypeAttr {
   let Spellings = [Clang<"lifetime_capture_by">,
                    Clang<"lifetime_capture_by_this">,

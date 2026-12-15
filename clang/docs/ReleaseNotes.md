@@ -673,6 +673,9 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
 
 - Added `[[msvc::intrinsic]]` attribute spelling for `always_inline`.
 
+- Added the `[[msvc::no_tls_guard]]` attribute to disable on-demand dynamic
+  TLS initialization guards under the Microsoft C++ ABI.
+
 ### Improvements to Clang's diagnostics
 
 - Errors for invalid element types during instantiation of an `ext_vector_type`
