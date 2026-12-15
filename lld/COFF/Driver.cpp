@@ -1876,6 +1876,10 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
       std::string low = s.lower();
       if (low == "unusedlibs")
         config->verboseUnusedLibs = true;
+      else if (low == "icf")
+        config->verboseICF = true;
+      else if (low == "ref")
+        config->verboseREF = true;
     }
   }
   ctx.e.verbose = config->verbose;
