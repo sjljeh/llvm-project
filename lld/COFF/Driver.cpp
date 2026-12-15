@@ -2837,6 +2837,19 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     Err(ctx) << "/dynamicbase:no is not compatible with "
              << machineToStr(config->machine);
 
+  // Handle /def before /export so /def takes precedence on conflicting export
+  // specifications, matching link.exe.
+  if (auto *arg = args.getLastArg(OPT_deffile)) {
+    // parseModuleDefs mutates Config object.
+    ctx.symtab.parseModuleDefs(arg->getValue());
+    if (ctx.config.machine == ARM64X) {
+      // MSVC ignores the /defArm64Native argument on non-ARM64X targets.
+      // It is also ignored if the /def option is not specified.
+      if (auto *arg = args.getLastArg(OPT_defarm64native))
+        ctx.hybridSymtab->parseModuleDefs(arg->getValue());
+    }
+  }
+
   // Handle /export
   {
     llvm::TimeTraceScope timeScope("Parse /export");
@@ -2849,18 +2862,6 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
           e.extName = saver().save("_" + e.extName);
       }
       ctx.symtab.exports.push_back(e);
-    }
-  }
-
-  // Handle /def
-  if (auto *arg = args.getLastArg(OPT_deffile)) {
-    // parseModuleDefs mutates Config object.
-    ctx.symtab.parseModuleDefs(arg->getValue());
-    if (ctx.config.machine == ARM64X) {
-      // MSVC ignores the /defArm64Native argument on non-ARM64X targets.
-      // It is also ignored if the /def option is not specified.
-      if (auto *arg = args.getLastArg(OPT_defarm64native))
-        ctx.hybridSymtab->parseModuleDefs(arg->getValue());
     }
   }
 
