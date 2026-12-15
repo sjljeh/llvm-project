@@ -3141,6 +3141,12 @@ bool X86AsmParser::parseIntelOperand(OperandVector &Operands, StringRef Name) {
   if (!PtrInOperand)
     Size = SM.getElementSize() << 3;
 
+  // Record implicit MASM symbol sizes in FrontendSize so
+  // matchAndEmitIntelInstruction can infer packed vector memory widths for
+  // both loads and stores once all operands have been parsed, without
+  // relaxing scalar SIMD size mismatches.
+  unsigned FrontendSize = (!PtrInOperand && Parser.isParsingMasm()) ? Size : 0;
+
   if (Scale == 0 && BaseReg != X86::ESP && BaseReg != X86::RSP &&
       (IndexReg == X86::ESP || IndexReg == X86::RSP))
     std::swap(BaseReg, IndexReg);
@@ -3228,11 +3234,11 @@ bool X86AsmParser::parseIntelOperand(OperandVector &Operands, StringRef Name) {
     Operands.push_back(X86Operand::CreateMem(
         getPointerWidth(), RegNo, Disp, BaseReg, IndexReg, Scale, Start, End,
         Size, DefaultBaseReg, /*SymName=*/StringRef(), /*OpDecl=*/nullptr,
-        /*FrontendSize=*/0, /*UseUpRegs=*/false, MaybeDirectBranchDest));
+        FrontendSize, /*UseUpRegs=*/false, MaybeDirectBranchDest));
   else
     Operands.push_back(X86Operand::CreateMem(
         getPointerWidth(), Disp, Start, End, Size, /*SymName=*/StringRef(),
-        /*OpDecl=*/nullptr, /*FrontendSize=*/0, /*UseUpRegs=*/false,
+        /*OpDecl=*/nullptr, FrontendSize, /*UseUpRegs=*/false,
         MaybeDirectBranchDest));
   return false;
 }
@@ -5107,6 +5113,53 @@ bool X86AsmParser::matchAndEmitIntelInstruction(
 
   unsigned NumSuccessfulMatches = llvm::count(Match, Match_Success);
 
+  // In MASM, a data symbol's implicit element size (e.g. QWORD for a double
+  // array) may be narrower than a packed vector instruction's memory operand
+  // (128/256/512 bits). Now that all operands are parsed (supporting both
+  // loads and stores), retry packed vector widths only, keeping scalar SIMD
+  // size mismatches (such as movsd xmm0, DWORD) rejected.
+  if (NumSuccessfulMatches == 0 && getParser().isParsingMasm()) {
+    X86Operand *ImplicitMemOp = nullptr;
+    bool HasVectorReg = false;
+    for (const auto &Operand : Operands) {
+      auto *X86Op = static_cast<X86Operand *>(Operand.get());
+      if (X86Op->isVectorReg())
+        HasVectorReg = true;
+      else if (X86Op->isMem() && X86Op->getMemFrontendSize() &&
+               X86Op->Mem.Size == X86Op->getMemFrontendSize())
+        ImplicitMemOp = X86Op;
+    }
+    if (HasVectorReg && ImplicitMemOp) {
+      unsigned OrigSize = ImplicitMemOp->Mem.Size;
+      MCInst VecInst;
+      unsigned VecSuccesses = 0;
+      static const unsigned VecMopSizes[] = {128, 256, 512};
+      for (unsigned VecSize : VecMopSizes) {
+        ImplicitMemOp->Mem.Size = VecSize;
+        uint64_t ErrorInfoIgnore;
+        MCInst CandidateInst;
+        unsigned M = MatchInstruction(Operands, CandidateInst, ErrorInfoIgnore,
+                                      MissingFeatures, MatchingInlineAsm,
+                                      isParsingIntelSyntax());
+        if (M == Match_Success) {
+          VecInst = CandidateInst;
+          ++VecSuccesses;
+        }
+      }
+      ImplicitMemOp->Mem.Size = OrigSize;
+      if (VecSuccesses == 1) {
+        Inst = VecInst;
+        NumSuccessfulMatches = 1;
+      } else if (VecSuccesses > 1) {
+        RestoreMode();
+        return Error(ImplicitMemOp->getStartLoc(),
+                     "ambiguous operand size for instruction '" + Mnemonic +
+                         "'",
+                     ImplicitMemOp->getLocRange());
+      }
+    }
+  }
+
   // If matching was ambiguous and we had size information from the frontend,
   // try again with that. This handles cases like "movxz eax, m8/m16".
   if (UnsizedMemOp && NumSuccessfulMatches > 1 &&
@@ -5120,9 +5173,10 @@ bool X86AsmParser::matchAndEmitIntelInstruction(
 
     // Add a rewrite that encodes the size information we used from the
     // frontend.
-    InstInfo->AsmRewrites->emplace_back(
-        AOK_SizeDirective, UnsizedMemOp->getStartLoc(),
-        /*Len=*/0, UnsizedMemOp->getMemFrontendSize());
+    if (MatchingInlineAsm && InstInfo && InstInfo->AsmRewrites)
+      InstInfo->AsmRewrites->emplace_back(
+          AOK_SizeDirective, UnsizedMemOp->getStartLoc(),
+          /*Len=*/0, UnsizedMemOp->getMemFrontendSize());
   }
 
   // Matching is done, so drop back to 16-bit before anything is emitted.
