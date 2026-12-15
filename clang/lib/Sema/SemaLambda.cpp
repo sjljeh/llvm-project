@@ -1501,8 +1501,9 @@ void Sema::ActOnStartOfLambdaDefinition(LambdaIntroducer &Intro,
   ProcessDeclAttributes(CurScope, Method, ParamInfo);
 
   // This represents the function body for the lambda function, check if we
-  // have to apply optnone due to a pragma.
+  // have to apply optnone or #pragma function no-builtin attrs due to a pragma.
   AddRangeBasedOptnone(Method);
+  AddImplicitMSFunctionNoBuiltinAttr(Method);
 
   if (Context.getTargetInfo().getTriple().isAArch64())
     ARM().CheckSMEFunctionDefAttributes(Method);
