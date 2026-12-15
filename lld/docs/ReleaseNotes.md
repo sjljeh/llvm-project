@@ -109,6 +109,8 @@ from the [LLVM releases web site](https://llvm.org/releases/).
   from `/out`.
 * `lld-link` now defers `__delayLoadHelper2` rooting until delay-loaded
   imports exist and warns (`LNK4199`) on unused `/delayload` entries.
+* Added support for `/delay:unload` and `/delay:nobind` (including PDB fixup
+  entries for bound and unload delay-load tables).
 
 ### MinGW Improvements
 
