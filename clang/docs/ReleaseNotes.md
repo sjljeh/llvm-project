@@ -1812,6 +1812,8 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
 - Clang now warns and preserves the `#pragma alloc_text` section when a
   function is subsequently defined under a conflicting `#pragma code_seg`.
 
+- Silently ignored MSVC `#pragma prefast` under `-fms-extensions`.
+
 #### LoongArch Support
 
 - `loongarch32-*-none-elf` and `loongarch64-*-none-elf` targets now use the
