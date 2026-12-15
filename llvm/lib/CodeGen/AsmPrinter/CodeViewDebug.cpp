@@ -1016,13 +1016,18 @@ void CodeViewDebug::emitCompilerInformation() {
   }
   using ArchType = llvm::Triple::ArchType;
   const Module *M = MMI->getModule();
+  if (llvm::any_of(*M, [](const Function &F) {
+        return !F.isDeclaration() && F.hasStackProtectorFnAttr();
+      })) {
+    Flags |= static_cast<uint32_t>(CompileSym3Flags::SecurityChecks);
+  }
   ArchType Arch = M->getTargetTriple().getArch();
   // The module flag survives LTO, and is reset to 0 if any merged module lacks
-  // it.
+  // it. On x86_64, ARM64, and Thumb, MSVC always emits HotPatch.
   auto *HotpatchFlag =
       mdconst::extract_or_null<ConstantInt>(M->getModuleFlag("ms-hotpatch"));
   if ((HotpatchFlag && HotpatchFlag->isOne()) || Arch == ArchType::thumb ||
-      Arch == ArchType::aarch64) {
+      Arch == ArchType::aarch64 || Arch == ArchType::x86_64) {
     Flags |= static_cast<uint32_t>(CompileSym3Flags::HotPatch);
   }
 

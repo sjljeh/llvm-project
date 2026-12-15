@@ -1,9 +1,20 @@
 ; RUN: llc -mtriple=x86_64-pc-windows-msvc -filetype=obj < %s | llvm-readobj --codeview - | FileCheck %s
 
 ; Verify:
-; S_GPROC32_ID emits non-zero DbgStart (after prologue) and DbgEnd (before
-; epilogue) for functions with a prologue, and DbgStart=0 / DbgEnd=ret_off
-; for leaf functions without a prologue.
+; 1. S_COMPILE3 sets both SecurityChecks (0x2000) and HotPatch (0x4000) on x64
+;    when any defined function in the module uses stack protector.
+; 2. S_GPROC32_ID emits non-zero DbgStart (after prologue) and DbgEnd (before
+;    epilogue) for functions with a prologue, and DbgStart=0 / DbgEnd=ret_off
+;    for leaf functions without a prologue.
+
+; CHECK:      Compile3Sym {
+; CHECK-NEXT:   Kind: S_COMPILE3 (0x113C)
+; CHECK-NEXT:   Language: Cpp (0x1)
+; CHECK-NEXT:   Flags [ (0x6000)
+; CHECK-NEXT:     HotPatch (0x4000)
+; CHECK-NEXT:     SecurityChecks (0x2000)
+; CHECK-NEXT:   ]
+; CHECK-NEXT:   Machine: X64 (0xD0)
 
 ; CHECK:      GlobalProcIdSym {
 ; CHECK-NEXT:   Kind: S_GPROC32_ID (0x1147)
