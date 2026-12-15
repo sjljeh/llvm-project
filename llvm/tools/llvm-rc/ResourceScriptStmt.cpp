@@ -167,6 +167,7 @@ const StringMap<Control::CtlInfo> Control::SupportedCtls = {
     {"RADIOBUTTON", CtlInfo{0x50000004, ClsButton, true}},
     {"STATE3", CtlInfo{0x50010005, ClsButton, true}},
     {"PUSHBOX", CtlInfo{0x5001000A, ClsButton, true}},
+    {"USERBUTTON", CtlInfo{0x50010008, ClsButton, true}},
     {"EDITTEXT", CtlInfo{0x50810000, ClsEdit, false}},
     {"COMBOBOX", CtlInfo{0x50000000, ClsComboBox, false}},
     {"LISTBOX", CtlInfo{0x50800001, ClsListBox, false}},
