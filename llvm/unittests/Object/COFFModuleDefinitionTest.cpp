@@ -111,4 +111,61 @@ TEST(COFFModuleDefinitionTest, SingleQuotedAndDescriptionWarning) {
   EXPECT_NE(Res->Warnings[2].find("LNK4017"), std::string::npos);
 }
 
+TEST(COFFModuleDefinitionTest, SectionsAndSegments) {
+  Expected<COFFModuleDefinition> Res =
+      parseDef("SECTIONS\n"
+               "  .shared READ WRITE SHARED\n"
+               "  .code execute discardable\n"
+               "  .flags SHARED NONSHARED\n"
+               "  .rw READWRITE\n"
+               "SEGMENTS\n"
+               "  .seg SHARED\n"
+               "EXPORTS\n"
+               "  foo\n");
+  ASSERT_THAT_EXPECTED(Res, Succeeded());
+  ASSERT_EQ(Res->Exports.size(), 1u);
+  EXPECT_EQ(Res->Exports[0].Name, "foo");
+  ASSERT_EQ(Res->Sections.size(), 5u);
+
+  EXPECT_EQ(Res->Sections[0].Name, ".shared");
+  EXPECT_EQ(Res->Sections[0].Set, COFF::IMAGE_SCN_MEM_READ |
+                                      COFF::IMAGE_SCN_MEM_WRITE |
+                                      COFF::IMAGE_SCN_MEM_SHARED);
+  EXPECT_EQ(Res->Sections[0].Clear, COFF::IMAGE_SCN_MEM_EXECUTE);
+
+  EXPECT_EQ(Res->Sections[1].Name, ".code");
+  EXPECT_EQ(Res->Sections[1].Set,
+            COFF::IMAGE_SCN_MEM_EXECUTE | COFF::IMAGE_SCN_MEM_DISCARDABLE);
+  EXPECT_EQ(Res->Sections[1].Clear,
+            COFF::IMAGE_SCN_MEM_READ | COFF::IMAGE_SCN_MEM_WRITE);
+
+  EXPECT_EQ(Res->Sections[2].Name, ".flags");
+  EXPECT_EQ(Res->Sections[2].Set, 0u);
+  EXPECT_EQ(Res->Sections[2].Clear, COFF::IMAGE_SCN_MEM_SHARED);
+
+  EXPECT_EQ(Res->Sections[3].Name, ".rw");
+  EXPECT_EQ(Res->Sections[3].Set,
+            COFF::IMAGE_SCN_MEM_READ | COFF::IMAGE_SCN_MEM_WRITE);
+  EXPECT_EQ(Res->Sections[3].Clear, COFF::IMAGE_SCN_MEM_EXECUTE);
+
+  // Non-RWX attributes must not clear RWX bits.
+  EXPECT_EQ(Res->Sections[4].Name, ".seg");
+  EXPECT_EQ(Res->Sections[4].Set, COFF::IMAGE_SCN_MEM_SHARED);
+  EXPECT_EQ(Res->Sections[4].Clear, 0u);
+
+  // Unknown and non-MSVC section attributes on the same line must be rejected.
+  EXPECT_THAT_EXPECTED(
+      parseDef("SECTIONS\n  .mysec READ BOGUS\nEXPORTS\n  bar\n"),
+      FailedWithMessage("unknown section attribute: BOGUS"));
+  for (StringRef BadAttr :
+       {"NOT_PAGED", "NOPAGE", "PAGED", "PAGE", "NOCACHE", "NOT_CACHED",
+        "CACHE"}) {
+    std::string Def =
+        ("SECTIONS\n  .mysec " + BadAttr + "\nEXPORTS\n  bar\n").str();
+    EXPECT_THAT_EXPECTED(
+        parseDef(Def),
+        FailedWithMessage(("unknown section attribute: " + BadAttr).str()));
+  }
+}
+
 } // namespace
