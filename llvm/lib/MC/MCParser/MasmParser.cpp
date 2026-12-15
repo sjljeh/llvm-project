@@ -40,6 +40,7 @@
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/MC/MCSymbolCOFF.h"
+#include "llvm/MC/MCValue.h"
 #include "llvm/MC/MCTargetOptions.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -3223,6 +3224,14 @@ bool MasmParser::emitIntValue(const MCExpr *Value, unsigned Size) {
       // ? initializer; treat as 0.
       getStreamer().emitIntValue(0, Size);
     } else {
+      MCValue Val;
+      if (Value->evaluateAsRelocatable(Val, nullptr)) {
+        const MCSymbol *SymA = Val.getAddSym();
+        const MCSymbol *SymB = Val.getSubSym();
+        if (SymA && SymB && SymA->isInSection() && SymB->isInSection() &&
+            &SymA->getSection() != &SymB->getSection())
+          return Error(Value->getLoc(), "operands must be in same segment");
+      }
       getStreamer().emitValue(Value, Size, Value->getLoc());
     }
   }
