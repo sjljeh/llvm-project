@@ -705,6 +705,9 @@ Makes programs 10x faster by doing Special New Thing.
 * `llvm-readobj` now supports `--coff-clr-header` to display the PE CLR runtime
   header (`IMAGE_COR20_HEADER`).
 
+* `llvm-rc` now supports `--target` to override the preprocessing target triple
+  and undefines `_MSC_VER` when preprocessing in `rc.exe` mode.
+
 ### Changes to LLDB
 
 * `platform.plugin.wasm.runtime-args` now precede the port argument on the Wasm
