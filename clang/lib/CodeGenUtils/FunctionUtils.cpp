@@ -12,6 +12,7 @@
 #include "clang/AST/Expr.h"
 #include "clang/Basic/Builtins.h"
 #include "clang/Basic/DiagnosticFrontend.h"
+#include "clang/Basic/SourceManager.h"
 #include "clang/Basic/TargetBuiltins.h"
 #include "clang/Basic/TargetInfo.h"
 #include "llvm/ADT/StringMap.h"
@@ -106,9 +107,25 @@ void checkTargetFeatures(ASTContext &Ctx, DiagnosticsEngine &Diags,
       if (F.getValue())
         ReqFeatures.push_back(F.getKey());
     }
+    bool AllowMSVCARM64RuntimeDispatch =
+        IsAlwaysInline &&
+        Ctx.getTargetInfo().getTriple().isWindowsMSVCEnvironment() &&
+        Ctx.getTargetInfo().getTriple().isAArch64() &&
+        Ctx.getSourceManager().isInSystemHeader(TargetDecl->getLocation());
+    auto IsRuntimeDispatchableARM64Feature = [](StringRef F) {
+      return F == "crc" || F == "aes" || F == "sha2" || F == "sha3" ||
+             F == "sm4" || F == "dotprod" || F == "fullfp16" || F == "fp16" ||
+             F == "fp16fml" || F == "i8mm" || F == "bf16" || F == "rcpc" ||
+             F == "lse" || F == "lse2" || F == "rdm" || F == "rand" ||
+             F == "sb" || F == "pauth" || F == "flagm" || F == "jscvt" ||
+             F == "complxnum" || F == "dit" || F == "ssbs" || F == "bti";
+    };
     if (!llvm::all_of(ReqFeatures,
                       [&](StringRef Feature) {
                         if (!CallerFeatureMap.lookup(Feature)) {
+                          if (AllowMSVCARM64RuntimeDispatch &&
+                              IsRuntimeDispatchableARM64Feature(Feature))
+                            return true;
                           MissingFeature = Feature.str();
                           return false;
                         }
