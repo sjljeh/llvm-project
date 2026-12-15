@@ -82,4 +82,25 @@
 // RUN: %clang_cl --target=x86_64-pc-windows-msvc /forceInterlockedFunctions -### -- %s 2>&1 | FileCheck --check-prefix=OUTLINE-X64 %s
 // OUTLINE-X64: warning: 'x86_64' does not support '-moutline-atomics'; flag ignored
 
+// === MSVC 14.52 / 14.53 compatibility flags ===
+// RUN: %clang_cl --target=x86_64-pc-windows-msvc /TP /std:c++23preview /templateDepth:256 /limitTemplateNotes:10 /jumptablerdata /EHscr /Gu /fastfail /fastfail- /presetPadding /Qspectre-jmp /Qspectre-jmp- /Zc:__super /Zc:__super- /Zc:__if_exists /Zc:__if_exists- /Zc:functionToObjectPtr /Zc:functionToObjectPtr- /Zc:immediateEscalation /Zc:immediateEscalation- /Zc:cmath -Werror -### -- %s 2>&1 | FileCheck --check-prefix=VS18-FLAGS %s
+// VS18-FLAGS-NOT: unused during compilation
+// VS18-FLAGS-NOT: -fno-merge-all-constants
+// VS18-FLAGS-NOT: -ftrivial-auto-var-init
+// VS18-FLAGS-DAG: "-std=c++23"
+// VS18-FLAGS-DAG: "-ftemplate-depth=256"
+// VS18-FLAGS-DAG: "-ftemplate-backtrace-limit=10"
+// VS18-FLAGS-DAG: "-fcxx-exceptions"
+// VS18-FLAGS-DAG: "-fexceptions"
+// VS18-FLAGS-DAG: "-fexternc-nounwind"
+// VS18-FLAGS-DAG: "-D_MSVC_LIBC_MATH=1"
+
+// RUN: %clang_cl --target=x86_64-pc-windows-msvc /presetPadding /presetPadding- /Zc:cmath /Zc:cmath- /Gu- /EHr -Werror -### -- %s 2>&1 | FileCheck --check-prefix=VS18-NEG %s
+// VS18-NEG-NOT: unused during compilation
+// VS18-NEG-NOT: -D_MSVC_LIBC_MATH=1
+// VS18-NEG-NOT: -ftrivial-auto-var-init
+
+// RUN: %clang_cl --target=x86_64-pc-windows-msvc /fsanitize-coverage-ignorelist=%s -### -- %s 2>&1 | FileCheck --check-prefix=COV-IGN %s
+// COV-IGN-NOT: no such file or directory
+
 void f(void) {}
