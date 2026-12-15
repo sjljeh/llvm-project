@@ -354,8 +354,8 @@ static std::unique_ptr<MachineFunction> cloneMF(MachineFunction *SrcMF,
       DstMBB->addLiveIn(LI);
 
     // Make sure MRI knows about registers clobbered by unwinder.
-    if (DstMBB->isEHPad()) {
-      if (auto *RegMask = TRI->getCustomEHPadPreservedMask(*DstMF))
+    if (DstMBB->isEHPad() && !DstMBB->isEHFuncletEntry()) {
+      if (auto *RegMask = DstMBB->getBeginClobberMask(TRI))
         DstMRI->addPhysRegsUsedFromRegMask(RegMask);
     }
   }

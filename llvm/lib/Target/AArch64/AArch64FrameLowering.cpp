@@ -1506,8 +1506,9 @@ StackOffset AArch64FrameLowering::resolveFrameOffsetReference(
         // via the frame pointer, so we have to use the FP in the parent
         // function.
         (void) Subtarget;
-        assert(Subtarget.isCallingConvWin64(MF.getFunction().getCallingConv(),
-                                            MF.getFunction().isVarArg()) &&
+        assert((Subtarget.isTargetWindows() ||
+                Subtarget.isCallingConvWin64(MF.getFunction().getCallingConv(),
+                                             MF.getFunction().isVarArg())) &&
                "Funclets should only be present on Win64");
         UseFP = true;
       } else {
