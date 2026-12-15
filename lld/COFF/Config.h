@@ -125,6 +125,8 @@ struct Configuration {
   size_t wordsize;
   bool verbose = false;
   bool verboseUnusedLibs = false;
+  bool verboseICF = false;
+  bool verboseREF = false;
   bool warnUnusedLibs = false;
   WindowsSubsystem subsystem = llvm::COFF::IMAGE_SUBSYSTEM_UNKNOWN;
   bool noEntry = false;
