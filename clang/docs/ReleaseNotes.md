@@ -1805,6 +1805,10 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
 - Added support for MSVC `#pragma loop(no_vector | ivdep | hint_parallel)` under
   `-fms-extensions`.
 
+- Added support for single-argument `#pragma execution_character_set("utf-8")`
+  and silently ignored MSVC `#pragma check_stack` and `#pragma file_hash` under
+  `-fms-extensions`.
+
 #### LoongArch Support
 
 - `loongarch32-*-none-elf` and `loongarch64-*-none-elf` targets now use the
