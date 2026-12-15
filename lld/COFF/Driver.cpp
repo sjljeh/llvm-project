@@ -2938,6 +2938,13 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   if (config->fileAlign > config->align)
     config->fileAlign = config->align;
 
+  // link.exe makes a regular executable with /dynamicbase:no fixed unless
+  // /fixed:no is given, while keeping kernel drivers and EFI images relocatable.
+  if (!config->dll && !config->driver && !config->mingw &&
+      !config->dynamicBase && !isEFI && !isBootApp &&
+      !args.hasArg(OPT_fixed, OPT_fixed_no))
+    config->relocatable = false;
+
   // Handle /entry and /dll
   ctx.forEachActiveSymtab([&](SymbolTable &symtab) {
     llvm::TimeTraceScope timeScope("Entry point");
