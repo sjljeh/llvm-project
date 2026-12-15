@@ -55,6 +55,11 @@ $vftable = comdat largest
 @some_name = private unnamed_addr constant [2 x ptr] zeroinitializer, comdat($vftable)
 @vftable = alias ptr, getelementptr([2 x ptr], ptr @some_name, i32 0, i32 1)
 
+$vftable_explicit = comdat largest
+
+@some_explicit_name = private unnamed_addr constant [2 x ptr] zeroinitializer, section ".myrdata", comdat($vftable_explicit)
+@vftable_explicit = alias ptr, getelementptr([2 x ptr], ptr @some_explicit_name, i32 0, i32 1)
+
 ; CHECK: .section        .text,"xr",discard,_f1
 ; CHECK: .globl  _f1
 ; CHECK: .section        .text,"xr",same_contents,_f2
@@ -88,5 +93,8 @@ $vftable = comdat largest
 ; CHECK: .section        .bss,"bw",same_size,_f6
 ; CHECK: .globl  _f6
 ; CHECK: .section        .rdata,"dr",largest,_vftable
+; CHECK: .section        .myrdata,"dr",largest,_vftable_explicit
 ; CHECK: .globl  _vftable
 ; CHECK: _vftable = L_some_name+4
+; CHECK: .globl  _vftable_explicit
+; CHECK: _vftable_explicit = L_some_explicit_name+4
