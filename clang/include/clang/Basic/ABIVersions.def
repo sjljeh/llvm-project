@@ -198,6 +198,8 @@ ABI_VER_MAJOR(22)
 ///     from C++ instance methods and for non-POD aggregates.
 ///   - On Windows ARM32, return 1-float HFA structs from variadic functions in
 ///     `r0` rather than `s0` (`inreg`).
+///   - On Windows ARM64, return HVAs indirectly via `sret` from C++ instance
+///     methods.
 ABI_VER_MAJOR(23)
 
 /// Conform to the underlying platform's C and C++ ABIs as closely as we can.
