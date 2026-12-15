@@ -22,6 +22,7 @@
 #include "clang/AST/StmtObjC.h"
 #include "clang/AST/StmtVisitor.h"
 #include "clang/Basic/DiagnosticSema.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Intrinsics.h"
@@ -1692,6 +1693,72 @@ void CodeGenFunction::VolatilizeTryBlocks(
 }
 
 namespace {
+static llvm::BasicBlock *
+emitSEHFinallyBailoutDispatch(CodeGenFunction &CGF,
+                              CodeGenFunction::SEHFinallyBailoutInfo &Info,
+                              bool CheckForBailout) {
+  llvm::BasicBlock *Continue = nullptr;
+  llvm::BasicBlock *DispatchBlock = CGF.Builder.GetInsertBlock();
+  llvm::Value *Destination = nullptr;
+  if (CheckForBailout) {
+    Destination =
+        CGF.Builder.CreateLoad(Info.DestinationSlot, "seh.finally.bailout");
+    llvm::Value *HasBailout =
+        CGF.Builder.CreateICmpNE(Destination, CGF.Builder.getInt32(0));
+    llvm::BasicBlock *Dispatch =
+        CGF.createBasicBlock("seh.finally.bailout.dispatch");
+    Info.DispatchBlock = Dispatch;
+    DispatchBlock = Dispatch;
+    Continue = CGF.createBasicBlock("seh.finally.bailout.cont");
+    CGF.Builder.CreateCondBr(HasBailout, Dispatch, Continue);
+    CGF.EmitBlock(Dispatch);
+    // On x86-32, catchret from __except.localunwind also targets Dispatch, so
+    // the pre-branch load does not dominate Dispatch.
+    if (CGF.CGM.getTarget().getTriple().getArch() == llvm::Triple::x86)
+      Destination = nullptr;
+  }
+
+  if (!Destination)
+    Destination =
+        CGF.Builder.CreateLoad(Info.DestinationSlot, "seh.finally.bailout");
+  llvm::BasicBlock *Invalid =
+      CGF.createBasicBlock("seh.finally.bailout.invalid");
+  llvm::SwitchInst *Switch =
+      llvm::SwitchInst::Create(Destination, Invalid, Info.Statements.size(),
+                               CGF.Builder.GetInsertBlock());
+
+  for (auto [Index, S] : llvm::enumerate(Info.Statements)) {
+    llvm::BasicBlock *Case = CGF.createBasicBlock("seh.finally.bailout.case");
+    Switch->addCase(CGF.Builder.getInt32(Index + 1), Case);
+    CGF.EmitBlock(Case);
+
+    if (const auto *G = dyn_cast<GotoStmt>(S)) {
+      if (!CGF.EmitSEHFinallyBailout(*G))
+        CGF.EmitBranchThroughCleanup(CGF.getJumpDestForLabel(G->getLabel()));
+    } else if (const auto *LC = dyn_cast<LoopControlStmt>(S)) {
+      if (const auto *Dest = CGF.TryGetDestForLoopControlStmt(*LC)) {
+        CGF.EmitBranchThroughCleanup(isa<BreakStmt>(LC) ? Dest->BreakBlock
+                                                        : Dest->ContinueBlock);
+      } else if (!CGF.EmitSEHFinallyBailout(*LC)) {
+        CGF.Builder.CreateUnreachable();
+        CGF.Builder.ClearInsertionPoint();
+      }
+    } else if (const auto *R = dyn_cast<ReturnStmt>(S)) {
+      if (!CGF.EmitSEHFinallyBailout(*R))
+        CGF.EmitBranchThroughCleanup(CGF.ReturnBlock);
+    } else {
+      llvm_unreachable("unexpected SEH finally bailout");
+    }
+  }
+
+  CGF.EmitBlock(Invalid);
+  CGF.Builder.CreateUnreachable();
+  CGF.Builder.ClearInsertionPoint();
+  if (Continue)
+    CGF.EmitBlock(Continue);
+  return DispatchBlock;
+}
+
 struct PerformSEHFinally final : EHScopeStack::Cleanup {
   llvm::Function *OutlinedFinally;
   PerformSEHFinally(llvm::Function *OutlinedFinally)
@@ -1738,8 +1805,114 @@ struct PerformSEHFinally final : EHScopeStack::Cleanup {
         CGM.getTypes().arrangeBuiltinFunctionCall(Context.VoidTy, Args);
 
     auto Callee = CGCallee::forDirect(OutlinedFinally);
+
+    auto BailoutIt = CGF.SEHFinallyBailouts.find(OutlinedFinally);
+    bool HasBailouts = BailoutIt != CGF.SEHFinallyBailouts.end() &&
+                       BailoutIt->second.DestinationSlot.isValid();
+    if (HasBailouts)
+      CGF.Builder.CreateStore(CGF.Builder.getInt32(0),
+                              BailoutIt->second.DestinationSlot);
+
     CGF.EmitCall(FnInfo, Callee, ReturnValueSlot(), Args);
+
+    // A jump out of an outlined finally cannot directly target a block in the
+    // parent function. Dispatch it after the helper returns instead.
+    if (HasBailouts && !F.isForEHCleanup() && CGF.HaveInsertPoint())
+      emitSEHFinallyBailoutDispatch(CGF, BailoutIt->second,
+                                    /*CheckForBailout=*/true);
+
+    if (HasBailouts && F.isForEHCleanup() && CGF.HaveInsertPoint()) {
+      llvm::Value *Destination = CGF.Builder.CreateLoad(
+          BailoutIt->second.DestinationSlot, "seh.finally.bailout");
+      llvm::Value *HasBailout =
+          CGF.Builder.CreateICmpNE(Destination, CGF.Builder.getInt32(0));
+      llvm::BasicBlock *Continue =
+          CGF.createBasicBlock("seh.finally.bailout.cont");
+      llvm::BasicBlock *LocalUnwind =
+          CGF.createBasicBlock("seh.finally.localunwind");
+      CGF.Builder.CreateCondBr(HasBailout, LocalUnwind, Continue);
+      CGF.EmitBlock(LocalUnwind);
+      CGF.EmitSEHLocalUnwind();
+      CGF.Builder.CreateUnreachable();
+      CGF.Builder.ClearInsertionPoint();
+      CGF.EmitBlock(Continue);
+    }
   }
+};
+} // end anonymous namespace
+
+namespace {
+static bool isOutlinedStmtBody(const Stmt *S) {
+  return isa<LambdaExpr, BlockExpr, CapturedStmt>(S);
+}
+
+struct SEHFinallyLocalFinder : ConstStmtVisitor<SEHFinallyLocalFinder> {
+  llvm::DenseSet<const LabelDecl *> Labels;
+  llvm::DenseSet<const Stmt *> BreakContinueTargets;
+
+  void Visit(const Stmt *S) {
+    if (!S || isOutlinedStmtBody(S))
+      return;
+    if (const auto *LS = dyn_cast<LabelStmt>(S))
+      Labels.insert(LS->getDecl());
+    if (isa<WhileStmt, DoStmt, ForStmt, CXXForRangeStmt, ObjCForCollectionStmt,
+            SwitchStmt>(S))
+      BreakContinueTargets.insert(S);
+    for (const Stmt *Child : S->children())
+      Visit(Child);
+  }
+};
+
+struct SEHFinallyBailoutFinder : ConstStmtVisitor<SEHFinallyBailoutFinder> {
+  const SEHFinallyLocalFinder &Locals;
+  llvm::SmallVector<const Stmt *, 4> Statements;
+  unsigned LoopDepth = 0;
+  unsigned BreakDepth = 0;
+
+  explicit SEHFinallyBailoutFinder(const SEHFinallyLocalFinder &Locals)
+      : Locals(Locals) {}
+
+  void Visit(const Stmt *S) {
+    if (!S || isOutlinedStmtBody(S))
+      return;
+
+    bool IsLoop =
+        isa<WhileStmt, DoStmt, ForStmt, CXXForRangeStmt, ObjCForCollectionStmt>(
+            S);
+    bool IsBreakTarget = IsLoop || isa<SwitchStmt>(S);
+    LoopDepth += IsLoop;
+    BreakDepth += IsBreakTarget;
+    ConstStmtVisitor<SEHFinallyBailoutFinder>::Visit(S);
+    for (const Stmt *Child : S->children())
+      Visit(Child);
+    BreakDepth -= IsBreakTarget;
+    LoopDepth -= IsLoop;
+  }
+
+  void VisitGotoStmt(const GotoStmt *S) {
+    if (!Locals.Labels.contains(S->getLabel()))
+      Statements.push_back(S);
+  }
+
+  void VisitBreakStmt(const BreakStmt *S) {
+    bool IsLocal =
+        S->isNamed()
+            ? Locals.BreakContinueTargets.contains(S->getNamedLoopOrSwitch())
+            : BreakDepth != 0;
+    if (!IsLocal)
+      Statements.push_back(S);
+  }
+
+  void VisitContinueStmt(const ContinueStmt *S) {
+    bool IsLocal =
+        S->isNamed()
+            ? Locals.BreakContinueTargets.contains(S->getNamedLoopOrSwitch())
+            : LoopDepth != 0;
+    if (!IsLocal)
+      Statements.push_back(S);
+  }
+
+  void VisitReturnStmt(const ReturnStmt *S) { Statements.push_back(S); }
 };
 } // end anonymous namespace
 
@@ -1800,6 +1973,31 @@ struct CaptureFinder : ConstStmtVisitor<CaptureFinder> {
 };
 } // end anonymous namespace
 
+Address CodeGenFunction::getOrCreateSEHReturnValuePtrSlot() {
+  assert(!IsOutlinedSEHHelper &&
+         "SEH return value spill slot must be created on root host");
+  assert(ReturnValue.isValid() &&
+         !isa<llvm::AllocaInst>(ReturnValue.getBasePointer()));
+  if (SEHFinallyReturnValuePtrSlot.isValid())
+    return SEHFinallyReturnValuePtrSlot;
+  if (ReturnValuePointer.isValid() &&
+      isa<llvm::AllocaInst>(ReturnValuePointer.getBasePointer())) {
+    SEHFinallyReturnValuePtrSlot = ReturnValuePointer;
+    return SEHFinallyReturnValuePtrSlot;
+  }
+  RawAddress Spill = CreateDefaultAlignTempAlloca(ReturnValue.getType(),
+                                                  "retval.ptr.spill");
+  llvm::Value *RetPtr = ReturnValue.getBasePointer();
+  llvm::Instruction *InsertAfter = dyn_cast<llvm::Instruction>(RetPtr);
+  if (!InsertAfter)
+    InsertAfter = AllocaInsertPt;
+  llvm::IRBuilder<> EntryBuilder(std::next(InsertAfter->getIterator()));
+  EntryBuilder.CreateAlignedStore(RetPtr, Spill.getPointer(),
+                                  Spill.getAlignment().getAsAlign());
+  SEHFinallyReturnValuePtrSlot = Spill;
+  return SEHFinallyReturnValuePtrSlot;
+}
+
 Address CodeGenFunction::recoverAddrOfEscapedLocal(CodeGenFunction &ParentCGF,
                                                    Address ParentVar,
                                                    llvm::Value *ParentFP) {
@@ -1841,15 +2039,25 @@ Address CodeGenFunction::recoverAddrOfEscapedLocal(CodeGenFunction &ParentCGF,
   } else {
     // If the parent didn't have an alloca, we're doing some nested outlining.
     // Just clone the existing localrecover call, but tweak the FP argument to
-    // use our FP value. All other arguments are constants.
+    // use our FP value. All other arguments are constants. If the parent loaded
+    // an indirect argument pointer from a localrecover slot, clone the
+    // underlying localrecover and reload it here.
+    llvm::Value *ParentPtr =
+        ParentVar.emitRawPointer(*this)->stripPointerCasts();
+    auto *ParentLoad = dyn_cast<llvm::LoadInst>(ParentPtr);
     auto *ParentRecover = cast<llvm::IntrinsicInst>(
-        ParentVar.emitRawPointer(*this)->stripPointerCasts());
+        ParentLoad ? ParentLoad->getPointerOperand()->stripPointerCasts()
+                   : ParentPtr);
     assert(ParentRecover->getIntrinsicID() == llvm::Intrinsic::localrecover &&
            "expected alloca or localrecover in parent LocalDeclMap");
     RecoverCall = ParentRecover->clone();
     cast<llvm::CallInst>(RecoverCall)->setArgOperand(1, ParentFP);
     cast<llvm::CallInst>(RecoverCall)
         ->insertBefore(AllocaInsertPt->getIterator());
+    if (ParentLoad)
+      RecoverCall = Builder.CreateLoad(Address(
+          RecoverCall, ParentLoad->getType(),
+          CharUnits::fromQuantity(ParentLoad->getAlign().value())));
   }
 
   // Bitcast the variable, rename it, and insert it in the local decl map.
@@ -1865,10 +2073,11 @@ void CodeGenFunction::EmitCapturedLocals(CodeGenFunction &ParentCGF,
   // Find all captures in the Stmt.
   CaptureFinder Finder(ParentCGF, ParentCGF.CXXABIThisDecl);
   Finder.Visit(OutlinedStmt);
+  bool HasBailoutSlot = SEHFinallyBailoutParentAlloca.isValid();
 
   // We can exit early on x86_64 when there are no captures. We just have to
   // save the exception code in filters so that __exception_code() works.
-  if (!Finder.foundCaptures() &&
+  if (!Finder.foundCaptures() && !HasBailoutSlot &&
       CGM.getTarget().getTriple().getArch() != llvm::Triple::x86) {
     if (IsFilter)
       EmitSEHExceptionCodeSave(ParentCGF, nullptr, nullptr);
@@ -1964,8 +2173,20 @@ void CodeGenFunction::EmitCapturedLocals(CodeGenFunction &ParentCGF,
       continue;
 
     Address ParentVar = I->second;
-    Address Recovered =
-        recoverAddrOfEscapedLocal(ParentCGF, ParentVar, ParentFP);
+    Address Recovered = Address::invalid();
+    CodeGenFunction &RootCGF = getSEHRootCGF();
+    if (RootCGF.ReturnValue.isValid() &&
+        !isa<llvm::AllocaInst>(RootCGF.ReturnValue.getBasePointer()) &&
+        ParentVar.getBasePointer() == RootCGF.ReturnValue.getBasePointer()) {
+      Address PtrSlot = RootCGF.getOrCreateSEHReturnValuePtrSlot();
+      Address RecoveredSlot =
+          recoverAddrOfEscapedLocal(RootCGF, PtrSlot, ParentFP);
+      llvm::Value *RetPtr =
+          Builder.CreateLoad(RecoveredSlot, ParentVar.getName());
+      Recovered = ParentVar.withPointer(RetPtr, KnownNonNull);
+    } else {
+      Recovered = recoverAddrOfEscapedLocal(ParentCGF, ParentVar, ParentFP);
+    }
     setAddrOfLocalVar(VD, Recovered);
 
     if (isa<ImplicitParamDecl>(VD)) {
@@ -1997,6 +2218,36 @@ void CodeGenFunction::EmitCapturedLocals(CodeGenFunction &ParentCGF,
 
   if (IsFilter)
     EmitSEHExceptionCodeSave(ParentCGF, ParentFP, EntryFP);
+
+  if (HasBailoutSlot)
+    SEHFinallyBailoutParent = recoverAddrOfEscapedLocal(
+        ParentCGF, SEHFinallyBailoutParentAlloca, ParentFP);
+
+  if (SEHFinallyReturnValueParentAlloca.isValid()) {
+    CodeGenFunction &RootCGF = getSEHRootCGF();
+    Address Recovered = recoverAddrOfEscapedLocal(
+        RootCGF, SEHFinallyReturnValueParentAlloca, ParentFP);
+    if (SEHFinallyReturnValueIsIndirect) {
+      llvm::Value *RetPtr = Builder.CreateLoad(Recovered, "agg.result");
+      SEHFinallyReturnValueParent =
+          Address(RetPtr, SEHFinallyReturnValueElementType,
+                  SEHFinallyReturnValueAlignment, KnownNonNull);
+    } else {
+      SEHFinallyReturnValueParent = Recovered;
+    }
+  }
+
+  for (const VarDecl *NRVOCand : SEHFinallyNRVOCandidates) {
+    CodeGenFunction &RootCGF = getSEHRootCGF();
+    if (llvm::Value *ParentFlag = RootCGF.NRVOFlags.lookup(NRVOCand)) {
+      Address FlagAddr(ParentFlag,
+                       cast<llvm::AllocaInst>(ParentFlag)->getAllocatedType(),
+                       CharUnits::One());
+      Address RecoveredFlag =
+          recoverAddrOfEscapedLocal(RootCGF, FlagAddr, ParentFP);
+      NRVOFlags[NRVOCand] = RecoveredFlag.emitRawPointer(*this);
+    }
+  }
 }
 
 /// Arrange a function prototype that can be called by Windows exception
@@ -2094,6 +2345,45 @@ CodeGenFunction::GenerateSEHFinallyFunction(CodeGenFunction &ParentCGF,
   return CurFn;
 }
 
+llvm::Function *CodeGenFunction::GenerateSEHLocalUnwindFunction() {
+  constexpr llvm::StringLiteral FilterName = "__clang_seh_local_unwind_filter";
+  if (llvm::Function *F = CGM.getModule().getFunction(FilterName))
+    return F;
+
+  FunctionArgList Args;
+  if (CGM.getTarget().getTriple().getArch() != llvm::Triple::x86) {
+    Args.push_back(ImplicitParamDecl::Create(
+        getContext(), /*DC=*/nullptr, SourceLocation(),
+        &getContext().Idents.get("exception_pointers"),
+        getContext().VoidPtrTy, ImplicitParamKind::Other));
+    Args.push_back(ImplicitParamDecl::Create(
+        getContext(), /*DC=*/nullptr, SourceLocation(),
+        &getContext().Idents.get("frame_pointer"), getContext().VoidPtrTy,
+        ImplicitParamKind::Other));
+  }
+  const CGFunctionInfo &FnInfo = CGM.getTypes().arrangeBuiltinFunctionDeclaration(
+      getContext().LongTy, Args);
+  llvm::FunctionType *FTy = CGM.getTypes().GetFunctionType(FnInfo);
+  auto *F = llvm::Function::Create(FTy, llvm::GlobalValue::LinkOnceODRLinkage,
+                                   FilterName, &CGM.getModule());
+  CGM.SetLLVMFunctionAttributes(GlobalDecl(), FnInfo, F, /*IsThunk=*/false);
+  CGM.SetLLVMFunctionAttributesForDefinition(GlobalDecl(), F);
+  F->setDSOLocal(true);
+  F->setDoesNotThrow();
+  if (CGM.supportsCOMDAT())
+    F->setComdat(CGM.getModule().getOrInsertComdat(F->getName()));
+
+  llvm::BasicBlock *Entry =
+      llvm::BasicBlock::Create(getLLVMContext(), "entry", F);
+  llvm::IRBuilder<> EntryBuilder(Entry);
+  EntryBuilder.CreateRet(llvm::ConstantInt::get(FTy->getReturnType(), 0));
+  return F;
+}
+
+void CodeGenFunction::EmitSEHLocalUnwind() {
+  EmitRuntimeCallOrInvoke(CGM.getIntrinsic(llvm::Intrinsic::seh_localunwind));
+}
+
 void CodeGenFunction::EmitSEHExceptionCodeSave(CodeGenFunction &ParentCGF,
                                                llvm::Value *ParentFP,
                                                llvm::Value *EntryFP) {
@@ -2162,9 +2452,76 @@ void CodeGenFunction::EnterSEHTryStmt(const SEHTryStmt &S) {
   CodeGenFunction HelperCGF(CGM, /*suppressNewContext=*/true);
   HelperCGF.ParentCGF = this;
   if (const SEHFinallyStmt *Finally = S.getFinallyHandler()) {
+    SEHFinallyLocalFinder Locals;
+    Locals.Visit(Finally->getBlock());
+    SEHFinallyBailoutFinder Bailouts(Locals);
+    Bailouts.Visit(Finally->getBlock());
+
+    Address BailoutSlot = Address::invalid();
+    if (!Bailouts.Statements.empty()) {
+      CodeGenFunction &RootCGF = getSEHRootCGF();
+      BailoutSlot = RootCGF.CreateTempAlloca(Int32Ty, getIntAlign(),
+                                             "seh.finally.bailout");
+      if (this != &RootCGF) {
+        // Nested __finally helpers always receive the root host function's
+        // frame pointer, so allocate and recover the bailout slot in RootCGF.
+        assert(CurFn->arg_size() >= 2 && "expected host FP parameter");
+        llvm::Value *RootFP = &CurFn->arg_begin()[1];
+        BailoutSlot = recoverAddrOfEscapedLocal(RootCGF, BailoutSlot, RootFP);
+      }
+      HelperCGF.SEHFinallyBailoutParentAlloca = BailoutSlot;
+      for (auto [Index, Bailout] : llvm::enumerate(Bailouts.Statements))
+        HelperCGF.SEHFinallyBailoutStmtToCode[Bailout] = Index + 1;
+    }
+
+    bool HasReturn = llvm::any_of(
+        Bailouts.Statements, [](const Stmt *S) { return isa<ReturnStmt>(S); });
+    if (HasReturn) {
+      CodeGenFunction &RootCGF = getSEHRootCGF();
+      HelperCGF.SEHFinallyParentReturnType = RootCGF.FnRetTy;
+      HelperCGF.SEHFinallyParentFnInfo = RootCGF.CurFnInfo;
+      if (RootCGF.ReturnValue.isValid()) {
+        if (isa<llvm::AllocaInst>(RootCGF.ReturnValue.getBasePointer())) {
+          HelperCGF.SEHFinallyReturnValueParentAlloca = RootCGF.ReturnValue;
+          HelperCGF.SEHFinallyReturnValueIsIndirect = false;
+        } else {
+          HelperCGF.SEHFinallyReturnValueParentAlloca =
+              RootCGF.getOrCreateSEHReturnValuePtrSlot();
+          HelperCGF.SEHFinallyReturnValueIsIndirect = true;
+          HelperCGF.SEHFinallyReturnValueElementType =
+              RootCGF.ReturnValue.getElementType();
+          HelperCGF.SEHFinallyReturnValueAlignment =
+              RootCGF.ReturnValue.getAlignment();
+        }
+      }
+      HelperCGF.SEHFinallyNonNRVOLocals = SEHFinallyNonNRVOLocals;
+      for (const Stmt *Bailout : Bailouts.Statements) {
+        if (const auto *R = dyn_cast<ReturnStmt>(Bailout)) {
+          if (const VarDecl *NRVOCand = R->getNRVOCandidate()) {
+            if (RootCGF.NRVOFlags.contains(NRVOCand) &&
+                !llvm::is_contained(HelperCGF.SEHFinallyNRVOCandidates,
+                                    NRVOCand))
+              HelperCGF.SEHFinallyNRVOCandidates.push_back(NRVOCand);
+          }
+        }
+      }
+    }
+
     // Outline the finally block.
     llvm::Function *FinallyFunc =
         HelperCGF.GenerateSEHFinallyFunction(*this, *Finally);
+
+    if (BailoutSlot.isValid()) {
+      SEHFinallyBailoutInfo &Info = SEHFinallyBailouts[FinallyFunc];
+      Info.DestinationSlot = BailoutSlot;
+      Info.Statements = std::move(Bailouts.Statements);
+
+      EHCatchScope *CatchScope = EHStack.pushCatch(1);
+      llvm::Function *Filter = GenerateSEHLocalUnwindFunction();
+      CatchScope->setHandler(0, Filter,
+                             createBasicBlock("__except.localunwind"));
+      SEHFinallyLocalUnwindScopes[&S] = FinallyFunc;
+    }
 
     // Push a cleanup for __finally blocks.
     EHStack.pushCleanup<PerformSEHFinally>(NormalAndEHSEHFinallyCleanup,
@@ -2206,6 +2563,51 @@ void CodeGenFunction::ExitSEHTryStmt(const SEHTryStmt &S) {
   // Just pop the cleanup if it's a __finally block.
   if (S.getFinallyHandler()) {
     PopCleanupBlock();
+
+    auto LocalUnwindIt = SEHFinallyLocalUnwindScopes.find(&S);
+    if (LocalUnwindIt == SEHFinallyLocalUnwindScopes.end())
+      return;
+
+    EHCatchScope &CatchScope = cast<EHCatchScope>(*EHStack.begin());
+    if (!CatchScope.hasEHBranches()) {
+      CatchScope.clearHandlerBlocks();
+      EHStack.popCatch();
+      SEHFinallyLocalUnwindScopes.erase(LocalUnwindIt);
+      return;
+    }
+
+    auto BailoutIt = SEHFinallyBailouts.find(LocalUnwindIt->second);
+    assert(BailoutIt != SEHFinallyBailouts.end());
+    bool IsX86 = CGM.getTarget().getTriple().getArch() == llvm::Triple::x86;
+    if (IsX86 && !BailoutIt->second.DispatchBlock) {
+      EmitBlock(createBasicBlock("seh.finally.bailout.dispatch"));
+      BailoutIt->second.DispatchBlock = emitSEHFinallyBailoutDispatch(
+          *this, BailoutIt->second, /*CheckForBailout=*/false);
+    }
+
+    llvm::BasicBlock *Continue = createBasicBlock("__finally.cont");
+    if (HaveInsertPoint())
+      Builder.CreateBr(Continue);
+
+    emitCatchDispatchBlock(*this, CatchScope);
+    llvm::BasicBlock *CatchPadBB = CatchScope.getHandler(0).Block;
+    EHStack.popCatch();
+
+    EmitBlockAfterUses(CatchPadBB);
+    llvm::CatchPadInst *CPI =
+        cast<llvm::CatchPadInst>(CatchPadBB->getFirstNonPHIIt());
+    if (IsX86) {
+      Builder.CreateCatchRet(CPI, BailoutIt->second.DispatchBlock);
+    } else {
+      llvm::BasicBlock *Resume =
+          createBasicBlock("seh.finally.localunwind.resume");
+      Builder.CreateCatchRet(CPI, Resume);
+      EmitBlock(Resume);
+      emitSEHFinallyBailoutDispatch(*this, BailoutIt->second,
+                                    /*CheckForBailout=*/false);
+    }
+    EmitBlock(Continue);
+    SEHFinallyLocalUnwindScopes.erase(LocalUnwindIt);
     return;
   }
 
