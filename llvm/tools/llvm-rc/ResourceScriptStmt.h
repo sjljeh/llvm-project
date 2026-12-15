@@ -212,13 +212,21 @@ enum ResourceKind {
   RkMenu = 4,
   RkDialog = 5,
   RkStringTableBundle = 6,
+  RkFontDir = 7,
+  RkFont = 8,
   RkAccelerators = 9,
   RkRcData = 10,
   RkMessageTable = 11,
   RkCursorGroup = 12,
   RkIconGroup = 14,
   RkVersionInfo = 16,
+  RkPlugPlay = 19,
+  RkVxd = 20,
+  RkAniCursor = 21,
+  RkAniIcon = 22,
   RkHTML = 23,
+  RkDlgInit = 240,
+  RkToolbar = 241,
 
   // These kinds don't have assigned type IDs (they might be the resources
   // of invalid kind, expand to many resource structures in .res files,
@@ -505,6 +513,55 @@ public:
   ResourceKind getKind() const override { return RkHTML; }
   static bool classof(const RCResource *Res) {
     return Res->getKind() == RkHTML;
+  }
+};
+
+// FONT resource. Represents a font (".fnt") file; also causes an RT_FONTDIR
+// directory resource to be synthesized.
+class FontResource : public RCResource {
+public:
+  StringRef FontLoc;
+
+  FontResource(StringRef Location, uint16_t Flags)
+      : RCResource(Flags), FontLoc(Location) {}
+  raw_ostream &log(raw_ostream &) const override;
+
+  Error visit(Visitor *V) const override { return V->visitFontResource(this); }
+  static uint16_t getDefaultMemoryFlags() {
+    return RCResource::getDefaultMemoryFlags();
+  }
+  IntOrString getResourceType() const override { return RkFont; }
+  Twine getResourceTypeName() const override { return "FONT"; }
+  ResourceKind getKind() const override { return RkFont; }
+  static bool classof(const RCResource *Res) {
+    return Res->getKind() == RkFont;
+  }
+};
+
+// TOOLBAR resource (RT_TOOLBAR = 241). Defines button width, height, and
+// button/separator item IDs.
+class ToolbarResource : public OptStatementsRCResource {
+public:
+  uint32_t Width, Height;
+  std::vector<uint32_t> Items;
+  CodePageChangeList CodePageChanges;
+
+  ToolbarResource(uint32_t ButtonWidth, uint32_t ButtonHeight,
+                  OptionalStmtList &&List, uint16_t Flags)
+      : OptStatementsRCResource(std::move(List), Flags), Width(ButtonWidth),
+        Height(ButtonHeight) {}
+  void addItem(uint32_t ItemId) { Items.push_back(ItemId); }
+  raw_ostream &log(raw_ostream &) const override;
+
+  IntOrString getResourceType() const override { return RkToolbar; }
+  static uint16_t getDefaultMemoryFlags() { return MfPure | MfMoveable; }
+  Twine getResourceTypeName() const override { return "TOOLBAR"; }
+  Error visit(Visitor *V) const override {
+    return V->visitToolbarResource(this);
+  }
+  ResourceKind getKind() const override { return RkToolbar; }
+  static bool classof(const RCResource *Res) {
+    return Res->getKind() == RkToolbar;
   }
 };
 

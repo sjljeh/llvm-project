@@ -807,9 +807,11 @@ void doRc(std::string Src, std::string Dest, RcOptions &Opts,
       ExitOnErr(Resource->visit(Visitor.get()));
   }
 
-  // STRINGTABLE resources come at the very end.
-  if (!Opts.IsDryRun)
+  // Synthesized FONTDIR and STRINGTABLE resources come at the end.
+  if (!Opts.IsDryRun) {
+    ExitOnErr(Visitor->dumpFontDir());
     ExitOnErr(Visitor->dumpAllStringTables());
+  }
 }
 
 void doCvtres(std::string Src, std::string Dest, std::string TargetTriple) {
