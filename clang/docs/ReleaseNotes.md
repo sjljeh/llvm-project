@@ -318,6 +318,11 @@ features cannot lower the translation-unit ABI level;
   the return value `inreg` so it is returned in `s0` matching MSVC.
   `-fclang-abi-compat=23` restores returning it in `r0`.
 
+- On Windows ARM64, trivial Homogeneous Vector Aggregates (HVAs) are now
+  returned directly in SIMD registers from C++ instance methods, matching MSVC.
+  `-fclang-abi-compat=23` restores the previous indirect return.
+
+
 ### AST Dumping Potentially Breaking Changes
 
 - The AST printer (`-ast-print`) now prints a floating-point literal as the
