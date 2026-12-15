@@ -4126,7 +4126,9 @@ void AsmParser::initializeCVDefRangeTypeMap() {
 bool AsmParser::parseDirectiveCVDefRange() {
   SMLoc Loc;
   std::vector<std::pair<const MCSymbol *, const MCSymbol *>> Ranges;
-  while (getLexer().is(AsmToken::Identifier)) {
+  while (getLexer().isNot(AsmToken::Comma) &&
+         getLexer().isNot(AsmToken::EndOfStatement) &&
+         getLexer().isNot(AsmToken::Eof)) {
     Loc = getLexer().getLoc();
     MCSymbol *GapStartSym;
     if (parseSymbol(GapStartSym))
