@@ -11,10 +11,13 @@
 //
 //===---------------------------------------------------------------------===//
 
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/Config/llvm-config.h" // for LLVM_ON_UNIX
 #include "llvm/Option/Arg.h"
 #include "llvm/Option/ArgList.h"
 #include "llvm/Option/Option.h"
+#include "llvm/Support/Allocator.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Driver.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/FileOutputBuffer.h"
@@ -23,6 +26,7 @@
 #include "llvm/Support/PrettyStackTrace.h"
 #include "llvm/Support/Process.h"
 #include "llvm/Support/Signals.h"
+#include "llvm/Support/StringSaver.h"
 #include "llvm/Support/WithColor.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/WindowsManifest/WindowsManifestMerger.h"
@@ -44,9 +48,9 @@ using namespace llvm::opt;
 #define OPTTABLE_CODE
 #include "Opts.inc"
 
-class CvtResOptTable : public opt::OptTable {
+class MtOptTable : public opt::OptTable {
 public:
-  CvtResOptTable() : opt::OptTable(optionTables(), true) {}
+  MtOptTable() : opt::OptTable(optionTables(), true) {}
 };
 } // namespace
 
@@ -66,26 +70,54 @@ static void error(Error EC) {
     });
 }
 
+[[noreturn]] static void reportInvalidOption(const MtOptTable &T,
+                                             StringRef ArgString) {
+  std::string Diag;
+  raw_string_ostream OS(Diag);
+  OS << "invalid option '" << ArgString << "'";
+
+  std::string Nearest;
+  if (T.findNearest(ArgString, Nearest) < 2)
+    OS << ", did you mean '" << Nearest << "'?";
+
+  reportError(OS.str());
+}
+
 int llvm_mt_main(int Argc, char **Argv, const llvm::ToolContext &) {
-  CvtResOptTable T;
+  BumpPtrAllocator Alloc;
+  StringSaver Saver(Alloc);
+
+  SmallVector<const char *, 20> ExpandedArgs(Argv + 1, Argv + Argc);
+  cl::ExpandResponseFiles(Saver, cl::TokenizeWindowsCommandLine, ExpandedArgs);
+
+  MtOptTable T;
   unsigned MAI, MAC;
-  ArrayRef<const char *> ArgsArr = ArrayRef(Argv + 1, Argc - 1);
-  opt::InputArgList InputArgs = T.ParseArgs(ArgsArr, MAI, MAC);
+  opt::InputArgList InputArgs = T.ParseArgs(ExpandedArgs, MAI, MAC);
+  if (MAC)
+    reportError(Twine("missing argument for '") +
+                InputArgs.getArgString(MAI) + "'");
 
-  for (auto *Arg : InputArgs.filtered(OPT_INPUT)) {
-    auto ArgString = Arg->getAsString(InputArgs);
-    std::string Diag;
-    raw_string_ostream OS(Diag);
-    OS << "invalid option '" << ArgString << "'";
+  std::vector<std::string> InputFiles;
+  bool InManifestList = false;
 
-    std::string Nearest;
-    if (T.findNearest(ArgString, Nearest) < 2)
-      OS << ", did you mean '" << Nearest << "'?";
+  for (auto *Arg : InputArgs) {
+    if (Arg->getOption().matches(OPT_manifest)) {
+      InputFiles.emplace_back(Arg->getValue());
+      InManifestList = true;
+      continue;
+    }
+    if (Arg->getOption().matches(OPT_INPUT)) {
+      if (InManifestList) {
+        InputFiles.emplace_back(Arg->getValue());
+        continue;
+      }
+      reportInvalidOption(T, Arg->getAsString(InputArgs));
+    }
+    if (Arg->getOption().matches(OPT_UNKNOWN))
+      reportInvalidOption(T, Arg->getAsString(InputArgs));
 
-    reportError(OS.str());
-  }
+    InManifestList = false;
 
-  for (auto &Arg : InputArgs) {
     if (Arg->getOption().matches(OPT_unsupported)) {
       outs() << "llvm-mt: ignoring unsupported '" << Arg->getOption().getName()
              << "' option\n";
@@ -97,9 +129,7 @@ int llvm_mt_main(int Argc, char **Argv, const llvm::ToolContext &) {
     return 0;
   }
 
-  std::vector<std::string> InputFiles = InputArgs.getAllArgValues(OPT_manifest);
-
-  if (InputFiles.size() == 0) {
+  if (InputFiles.empty()) {
     reportError("no input file specified");
   }
 
