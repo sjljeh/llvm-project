@@ -2750,6 +2750,10 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   for (auto *arg : args.filtered(OPT_functionpadmin, OPT_functionpadmin_opt))
     parseFunctionPadMin(arg);
 
+  // Handle /exportpadmin
+  for (auto *arg : args.filtered(OPT_exportpadmin, OPT_exportpadmin_opt))
+    parseExportPadMin(arg);
+
   // MS link.exe compatibility, at least 6 bytes of function padding is
   // required if hotpatchable
   if (config->hotpatchCompat && config->functionPadMin < 6)
