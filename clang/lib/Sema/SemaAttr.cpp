@@ -1448,8 +1448,22 @@ void Sema::AddSectionMSAllocText(FunctionDecl *FD) {
     SourceLocation Loc;
     std::tie(Section, Loc) = It->second;
 
-    if (!FD->hasAttr<SectionAttr>())
-      FD->addAttr(SectionAttr::CreateImplicit(Context, Section));
+    // Explicit __declspec(code_seg(...)) takes precedence over both
+    // #pragma code_seg and #pragma alloc_text.
+    if (FD->hasAttr<CodeSegAttr>())
+      return;
+
+    if (const auto *SA = FD->getAttr<SectionAttr>()) {
+      if (SA->isImplicit() && SA->getName() != Section) {
+        Diag(FD->getLocation(), diag::warn_pragma_alloc_text_code_seg_conflict)
+            << FD << Section << SA->getName();
+        Diag(Loc, diag::note_pragma_entered_here);
+        FD->dropAttr<SectionAttr>();
+        FD->addAttr(SectionAttr::CreateImplicit(Context, Section, Loc));
+      }
+    } else {
+      FD->addAttr(SectionAttr::CreateImplicit(Context, Section, Loc));
+    }
   }
 }
 
