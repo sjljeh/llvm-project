@@ -400,13 +400,14 @@ static void printCOFFSymbolAddress(raw_ostream &Out,
                                    const std::vector<RelocationRef> &Rels,
                                    uint64_t Offset, uint32_t Disp) {
   StringRef Sym;
-  if (!resolveSymbolName(Rels, Offset, Sym)) {
-    Out << Sym;
-    if (Disp > 0)
-      Out << format(" + 0x%04x", Disp);
-  } else {
+  if (Error E = resolveSymbolName(Rels, Offset, Sym)) {
+    consumeError(std::move(E));
     Out << format("0x%04x", Disp);
+    return;
   }
+  Out << Sym;
+  if (Disp > 0)
+    Out << format(" + 0x%04x", Disp);
 }
 
 static void
