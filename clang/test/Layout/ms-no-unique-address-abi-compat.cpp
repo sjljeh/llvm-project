@@ -1,5 +1,5 @@
-// RUN: %clang_cc1 -triple x86_64-windows-msvc -std=c++20 -fsyntax-only -verify %s
-// RUN: %clang_cc1 -triple x86_64-windows-msvc -std=c++20 -fclang-abi-compat=23 -DABI23 -fsyntax-only -verify %s
+// RUN: %clang_cc1 -triple x86_64-windows-msvc -std=c++20 -Wno-invalid-offsetof -fsyntax-only -verify %s
+// RUN: %clang_cc1 -triple x86_64-windows-msvc -std=c++20 -Wno-invalid-offsetof -fclang-abi-compat=23 -DABI23 -fsyntax-only -verify %s
 // expected-no-diagnostics
 
 struct A {};
@@ -80,4 +80,18 @@ static_assert(sizeof(NonConsecutiveSameEmpty) == 8);
 static_assert(__builtin_offsetof(NonConsecutiveSameEmpty, b) == 4);
 static_assert(__builtin_offsetof(NonConsecutiveSameEmpty, c) == 8);
 static_assert(sizeof(NonConsecutiveSameEmpty) == 12);
+#endif
+
+struct BaseA {
+  [[msvc::no_unique_address]] A a;
+  int x;
+};
+struct DerivedSameEmpty : BaseA {
+  [[msvc::no_unique_address]] A a2;
+};
+
+#ifdef ABI23
+static_assert(__builtin_offsetof(DerivedSameEmpty, a2) == 0);
+#else
+static_assert(__builtin_offsetof(DerivedSameEmpty, a2) == 4);
 #endif
