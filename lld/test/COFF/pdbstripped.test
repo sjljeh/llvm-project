@@ -1,7 +1,58 @@
 # RUN: yaml2obj %p/Inputs/pdb1.yaml -o %t1.obj
 # RUN: yaml2obj %p/Inputs/pdb2.yaml -o %t2.obj
-# RUN: rm -f %t.dll %t.pdb
-# RUN: lld-link /debug /pdb:%t.pdb /pdbstripped:%t2.pdb /pdbaltpath:test.pdb /dll /out:%t.dll \
-# RUN:   /entry:main /nodefaultlib %t1.obj %t2.obj 2>&1 | FileCheck %s
+# RUN: rm -f %t.dll %t.pdb %t2.pdb %t.stripped.pdb
+# RUN: lld-link /debug /Brepro /pdb:%t.pdb /pdbstripped:%t2.pdb /pdbaltpath:test.pdb /dll /out:%t.dll \
+# RUN:   /entry:main /nodefaultlib %t1.obj %t2.obj 2>&1 | count 0
+# RUN: llvm-pdbutil dump -summary %t.pdb > %t.summary.txt
+# RUN: llvm-pdbutil dump -summary %t2.pdb >> %t.summary.txt
+# RUN: FileCheck --check-prefix=SUMMARY %s < %t.summary.txt
+# RUN: llvm-pdbutil dump -types -ids -publics -modules -section-headers %t2.pdb | FileCheck --check-prefix=STRIPPED %s
 
-CHECK: warning: ignoring /pdbstripped flag, it is not yet supported
+# Bare /pdbstripped derives <pdb>.stripped.pdb.
+# RUN: lld-link /debug /Brepro /pdb:%t.pdb /pdbstripped /pdbaltpath:test.pdb /dll /out:%t.dll \
+# RUN:   /entry:main /nodefaultlib %t1.obj %t2.obj 2>&1 | count 0
+# RUN: llvm-pdbutil dump -summary %t.stripped.pdb | FileCheck --check-prefix=BARE %s
+
+# /debugtype:cv,pdata includes [Pdata] and [Xdata] streams in the stripped PDB.
+# RUN: lld-link /debug /Brepro /debugtype:cv,pdata /pdb:%t.pdata.pdb \
+# RUN:   /pdbstripped:%t.pdata.stripped.pdb /dll /out:%t.pdata.dll \
+# RUN:   /entry:main /nodefaultlib %t1.obj %t2.obj 2>&1 | count 0
+# RUN: llvm-pdbutil dump -streams %t.pdata.stripped.pdb | FileCheck --check-prefix=PDATA %s
+# PDATA-DAG: [Pdata]
+# PDATA-DAG: [Xdata]
+
+# Reject /pdbstripped pointing to the same path as /pdb.
+# RUN: not lld-link /debug /pdb:%t.same.pdb /pdbstripped:%t.same.pdb /dll /out:%t.same.dll \
+# RUN:   /entry:main /nodefaultlib %t1.obj %t2.obj 2>&1 | FileCheck --check-prefix=SAME %s
+# SAME: error: /pdbstripped path '{{.*}}' cannot be the same as /pdb path '{{.*}}'
+
+# Reject empty /pdbstripped: argument.
+# RUN: not lld-link /debug /pdb:%t.empty.pdb /pdbstripped: /dll /out:%t.empty.dll \
+# RUN:   /entry:main /nodefaultlib %t1.obj %t2.obj 2>&1 | FileCheck --check-prefix=EMPTY %s
+# EMPTY: error: /pdbstripped: no argument specified
+
+# SUMMARY:      Summary
+# SUMMARY:        Signature: [[SIG:[0-9]+]]
+# SUMMARY-NEXT:   Age: 1
+# SUMMARY-NEXT:   GUID: [[GUID:\{[0-9A-F-]+\}]]
+# SUMMARY:        Is stripped: false
+# SUMMARY:      Summary
+# SUMMARY:        Signature: [[SIG]]
+# SUMMARY-NEXT:   Age: 1
+# SUMMARY-NEXT:   GUID: [[GUID]]
+# SUMMARY:        Is stripped: true
+
+# STRIPPED:       Modules
+# STRIPPED-NOT:   Mod 0000
+# STRIPPED:       Types (TPI Stream)
+# STRIPPED:         Showing 0 records
+# STRIPPED:       Types (IPI Stream)
+# STRIPPED:         Showing 0 records
+# STRIPPED:       Public Symbols
+# STRIPPED:         S_PUB32 {{.*}} `main`
+# STRIPPED:         S_PUB32 {{.*}} `foo`
+# STRIPPED:       Section Headers
+# STRIPPED:         SECTION HEADER #1
+# STRIPPED-NEXT:    .text name
+
+# BARE:         Is stripped: true

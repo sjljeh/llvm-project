@@ -105,6 +105,8 @@ def pdb : P<"pdb", "PDB file path">;
 def pdbaltpath : P<"pdbaltpath", "PDB file path to embed in the image">;
 def pdbinject : P<"pdbinject", "Inject additional data into the PDB">;
 def pdbpagesize : P<"pdbpagesize", "PDB page size">;
+def pdbstripped_flag : F<"pdbstripped">,
+    HelpText<"Create a stripped PDB file">;
 def pdbstripped : P<"pdbstripped", "Stripped PDB file path">;
 def pdbstream : Joined<["/", "-", "/?", "-?"], "pdbstream:">,
     MetaVarName<"<name>=<file>">,

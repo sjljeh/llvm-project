@@ -75,6 +75,7 @@ public:
     // as the first "valid" string in the string table, so we do the same in
     // order to maintain as much byte-for-byte compatibility as possible.
     pdbStrTab.insert("");
+    strippedStrTab.insert("");
 
     // Call current_path() just once instead of once per file for perf reasons.
     if (std::error_code ec = sys::fs::current_path(cwd))
@@ -95,6 +96,7 @@ public:
 
   /// Add every live, defined public symbol to the PDB.
   void addPublicsToPDB();
+  std::vector<pdb::BulkPublic> collectPublics();
 
   /// Link info for each import file in the symbol table into the PDB.
   void addImportFilesToPDB();
@@ -142,6 +144,11 @@ public:
   /// Write the PDB to disk and store the Guid generated for it in *Guid.
   void commit(codeview::GUID *guid);
 
+  /// Write the stripped public PDB (/PDBSTRIPPED) sharing the same GUID & Age.
+  void writeStrippedPDB(ArrayRef<uint8_t> sectionTable,
+                        const llvm::codeview::DebugInfo *buildId,
+                        const codeview::GUID &guid);
+
   // Collect some statistics regarding the final PDB
   void collectStats();
 
@@ -161,6 +168,14 @@ private:
   /// PDBs use a single global string table for filenames in the file checksum
   /// table.
   DebugStringTableSubsection pdbStrTab;
+
+  /// Separate string table and FPO/unwind records retained for /PDBSTRIPPED so
+  /// no private source file paths leak into the stripped PDB's /names stream.
+  DebugStringTableSubsection strippedStrTab;
+  std::vector<codeview::FrameData> strippedNewFpoData;
+  std::vector<object::FpoData> strippedOldFpoData;
+  ArrayRef<uint8_t> pdataStreamData;
+  ArrayRef<uint8_t> xdataStreamData;
 
   llvm::SmallString<128> nativePath;
 
@@ -971,6 +986,12 @@ void DebugSHandler::finish() {
     exitOnErr(fds.initialize(reader));
     for (codeview::FrameData fd : fds) {
       fd.RvaStart += rvaStart;
+      if (!ctx.config.pdbStrippedPath.empty()) {
+        codeview::FrameData strippedFd = fd;
+        strippedFd.FrameFunc = translateStringTableIndex(
+            ctx, strippedFd.FrameFunc, cvStrTab, linker.strippedStrTab);
+        linker.strippedNewFpoData.push_back(strippedFd);
+      }
       fd.FrameFunc = translateStringTableIndex(ctx, fd.FrameFunc, cvStrTab,
                                                linker.pdbStrTab);
       dbiBuilder.addNewFpoData(fd);
@@ -1061,8 +1082,11 @@ void PDBLinker::addDebugSymbols(TpiSource *source) {
 
       // These are already relocated and don't refer to the string table, so we
       // can just copy it.
-      for (const object::FpoData &fd : fpoRecords)
+      for (const object::FpoData &fd : fpoRecords) {
         dbiBuilder.addOldFpoData(fd);
+        if (!ctx.config.pdbStrippedPath.empty())
+          strippedOldFpoData.push_back(fd);
+      }
     }
   }
 
@@ -1208,11 +1232,7 @@ void PDBLinker::addObjectsToPDB() {
   }
 }
 
-void PDBLinker::addPublicsToPDB() {
-  llvm::TimeTraceScope timeScope("Publics layout");
-  ScopedTimer t3(ctx.publicsLayoutTimer);
-  // Compute the public symbols.
-  auto &gsiBuilder = builder.getGsiBuilder();
+std::vector<pdb::BulkPublic> PDBLinker::collectPublics() {
   std::vector<pdb::BulkPublic> publics;
   ctx.symtab.forEachSymbol([&publics, this](Symbol *s) {
     // Only emit external, defined, live symbols that have a chunk. Static,
@@ -1238,6 +1258,15 @@ void PDBLinker::addPublicsToPDB() {
       publics.push_back(createPublic(ctx, def));
     }
   });
+  return publics;
+}
+
+void PDBLinker::addPublicsToPDB() {
+  llvm::TimeTraceScope timeScope("Publics layout");
+  ScopedTimer t3(ctx.publicsLayoutTimer);
+  // Compute the public symbols.
+  auto &gsiBuilder = builder.getGsiBuilder();
+  std::vector<pdb::BulkPublic> publics = collectPublics();
 
   if (ctx.pdbStats.has_value())
     ctx.pdbStats->publicSymbols = publics.size();
@@ -1684,6 +1713,8 @@ void lld::coff::createPDB(COFFLinkerContext &ctx,
       codeview::GUID guid;
       pdb.commit(&guid);
       memcpy(&buildId->PDB70.Signature, &guid, 16);
+      if (!ctx.config.pdbStrippedPath.empty() && !errCount(ctx))
+        pdb.writeStrippedPDB(sectionTable, buildId, guid);
     }
 
     pdb.collectStats();
@@ -1973,9 +2004,13 @@ void PDBLinker::addPdataXdataSubstreams(ArrayRef<uint8_t> imageBuf) {
     support::endian::write64le(buf + 24, 0);
     if (!payload.empty())
       memcpy(buf + 32, payload.data(), payload.size());
+    ArrayRef<uint8_t> streamData(buf, totalSize);
+    if (kind == pdb::DbgHeaderType::Pdata)
+      pdataStreamData = streamData;
+    else if (kind == pdb::DbgHeaderType::Xdata)
+      xdataStreamData = streamData;
     ExitOnError exitOnErr;
-    exitOnErr(builder.getDbiBuilder().addDbgStream(
-        kind, ArrayRef<uint8_t>(buf, totalSize)));
+    exitOnErr(builder.getDbiBuilder().addDbgStream(kind, streamData));
   };
 
   for (OutputSection *os : ctx.outputSections) {
@@ -2030,6 +2065,80 @@ void PDBLinker::commit(codeview::GUID *guid) {
     });
     checkError(std::move(e));
     Err(ctx) << "failed to write PDB file " << Twine(ctx.config.pdbPath);
+  }
+}
+
+void PDBLinker::writeStrippedPDB(ArrayRef<uint8_t> sectionTable,
+                                 const llvm::codeview::DebugInfo *buildId,
+                                 const codeview::GUID &guid) {
+  llvm::TimeTraceScope timeScope("Write stripped PDB");
+  ExitOnError exitOnErr;
+  pdb::PDBFileBuilder strippedBuilder(bAlloc());
+  exitOnErr(strippedBuilder.initialize(ctx.config.pdbPageSize));
+
+  for (int i = 0; i < (int)pdb::kSpecialStreamCount; ++i)
+    exitOnErr(strippedBuilder.getMsfBuilder().addStream(0));
+
+  // Share the exact GUID, Signature, and Age of the full PDB so debuggers
+  // match the stripped PDB to the PE's RSDS debug directory.
+  auto &infoBuilder = strippedBuilder.getInfoBuilder();
+  infoBuilder.setVersion(pdb::PdbRaw_ImplVer::PdbImplVC70);
+  infoBuilder.setHashPDBContentsToGUID(false);
+  infoBuilder.setGuid(guid);
+  infoBuilder.setSignature(support::endian::read32le(guid.Guid));
+  infoBuilder.setAge(buildId->PDB70.Age);
+  infoBuilder.addFeature(pdb::PdbRaw_FeatureSig::VC140);
+
+  // Configure empty TPI and IPI streams (header only, no private types/IDs).
+  strippedBuilder.getTpiBuilder().setVersionHeader(pdb::PdbTpiV80);
+  strippedBuilder.getIpiBuilder().setVersionHeader(pdb::PdbTpiV80);
+
+  // Configure DBI stream marked as stripped, retaining section headers,
+  // section map, and FPO/NewFPO unwind streams, without private modules,
+  // local symbols, line tables, or source file info.
+  pdb::DbiStreamBuilder &dbiBuilder = strippedBuilder.getDbiBuilder();
+  dbiBuilder.setAge(buildId->PDB70.Age);
+  dbiBuilder.setVersionHeader(pdb::PdbDbiV70);
+  dbiBuilder.setMachineType(ctx.config.machine);
+  dbiBuilder.setBuildNumber(14, 11);
+  dbiBuilder.setFlags(pdb::DbiFlags::FlagStrippedMask);
+
+  ArrayRef<object::coff_section> sections = {
+      (const object::coff_section *)sectionTable.data(),
+      sectionTable.size() / sizeof(object::coff_section)};
+  dbiBuilder.createSectionMap(sections);
+  exitOnErr(
+      dbiBuilder.addDbgStream(pdb::DbgHeaderType::SectionHdr, sectionTable));
+
+  if (!strippedNewFpoData.empty()) {
+    for (const codeview::FrameData &fd : strippedNewFpoData)
+      dbiBuilder.addNewFpoData(fd);
+    strippedBuilder.getStringTableBuilder().setStrings(strippedStrTab);
+  }
+  for (const object::FpoData &fd : strippedOldFpoData)
+    dbiBuilder.addOldFpoData(fd);
+  if (!pdataStreamData.empty())
+    exitOnErr(
+        dbiBuilder.addDbgStream(pdb::DbgHeaderType::Pdata, pdataStreamData));
+  if (!xdataStreamData.empty())
+    exitOnErr(
+        dbiBuilder.addDbgStream(pdb::DbgHeaderType::Xdata, xdataStreamData));
+
+  // Populate the public symbol stream (with an empty globals stream).
+  auto &gsiBuilder = strippedBuilder.getGsiBuilder();
+  std::vector<pdb::BulkPublic> publics = collectPublics();
+  if (!publics.empty())
+    gsiBuilder.addPublicSymbols(std::move(publics));
+
+  if (Error e = strippedBuilder.commit(ctx.config.pdbStrippedPath, nullptr)) {
+    e = handleErrors(std::move(e), [&](const llvm::msf::MSFError &me) {
+      Err(ctx) << me.message();
+      if (me.isPageOverflow())
+        Err(ctx) << "try setting a larger /pdbpagesize";
+    });
+    checkError(std::move(e));
+    Err(ctx) << "failed to write stripped PDB file "
+             << Twine(ctx.config.pdbStrippedPath);
   }
 }
 
