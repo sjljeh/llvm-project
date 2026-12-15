@@ -7405,6 +7405,30 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
       IntrinsicID = Intrinsic::getIntrinsicForMSBuiltin(Prefix.data(), Name);
   }
 
+  // MSVC AArch64 FEAT_XS nXS barriers (__dsb(_ARM64_BARRIER_*NXS), 0x10..0x13)
+  // are intercepted before the generic llvm.aarch64.dsb intrinsic dispatch,
+  // which only accepts 4-bit barrier immediates [0, 15].
+  if (Prefix == "aarch64" && Name == "__dsb") {
+    Expr::EvalResult Result;
+    if (E->getArg(0)->EvaluateAsInt(Result, CGM.getContext())) {
+      uint64_t Val = Result.Val.getInt().getZExtValue();
+      if (Val >= 0x10 && Val <= 0x13) {
+        static constexpr const char *const NXSInsts[4] = {
+            ".inst 0xd503323f",
+            ".inst 0xd503363f",
+            ".inst 0xd5033a3f",
+            ".inst 0xd5033e3f",
+        };
+        llvm::FunctionType *FTy = llvm::FunctionType::get(VoidTy, false);
+        llvm::InlineAsm *IA =
+            llvm::InlineAsm::get(FTy, NXSInsts[Val - 0x10], "~{memory}",
+                                 /*hasSideEffects=*/true);
+        Builder.CreateCall(IA);
+        return RValue::get(nullptr);
+      }
+    }
+  }
+
   if (IntrinsicID != Intrinsic::not_intrinsic) {
     SmallVector<Value*, 16> Args;
 
