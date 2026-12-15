@@ -18,7 +18,8 @@ LOADCFG:      ExtraRFETable: 0x4000
 LOADCFG-NEXT: ExtraRFETableSize: 0x8
 
 RUN: llvm-readobj --headers test1.dll | FileCheck -check-prefix=NODIR %s
-NODIR: ExceptionTableSize: 0x0
+NODIR:      ExceptionTableRVA: 0x4008
+NODIR-NEXT: ExceptionTableSize: 0x0
 
 RUN: llvm-objdump -s --section=.pdata test1.dll | FileCheck -check-prefix=DATA %s
 DATA: 180004000 00100000 11000001
@@ -97,12 +98,12 @@ DIR4-NEXT:     ExceptionTableSize: 0x10
 DIR4:        }
 DIR4:      }
 DIR4:      CHPEMetadata [
-DIR4:        ExtraRFETable: 0x0
+DIR4:        ExtraRFETable: 0x5010
 DIR4-NEXT:   ExtraRFETableSize: 0x0
 DIR4:      ]
 DIR4:      HybridObject {
 DIR4:        ImageOptionalHeader {
-DIR4:          ExceptionTableRVA: 0x0
+DIR4:          ExceptionTableRVA: 0x5010
 DIR4-NEXT:     ExceptionTableSize: 0x0
 DIR4:        }
 DIR4:        CHPEMetadata [
