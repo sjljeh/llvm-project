@@ -168,4 +168,41 @@ TEST(COFFModuleDefinitionTest, SectionsAndSegments) {
   }
 }
 
+TEST(COFFModuleDefinitionTest, EmptyQuotedExportRejected) {
+  EXPECT_THAT_EXPECTED(parseDef("LIBRARY foo.dll\nEXPORTS\n  bar ''\n"),
+                       FailedWithMessage("empty export name"));
+  EXPECT_THAT_EXPECTED(parseDef("LIBRARY foo.dll\nEXPORTS\n  bar \"\"\n"),
+                       FailedWithMessage("empty export name"));
+  EXPECT_THAT_EXPECTED(parseDef("LIBRARY foo.dll\nEXPORTS\n  ''\n"),
+                       FailedWithMessage("empty export name"));
+}
+
+TEST(COFFModuleDefinitionTest, OrdinalRangeValidation) {
+  EXPECT_THAT_EXPECTED(parseDef("EXPORTS\n  foo @0\n"),
+                       FailedWithMessage("invalid ordinal: 0"));
+  EXPECT_THAT_EXPECTED(parseDef("EXPORTS\n  foo @ 0\n"),
+                       FailedWithMessage("invalid ordinal: 0"));
+  EXPECT_THAT_EXPECTED(parseDef("EXPORTS\n  foo @-1\n"),
+                       FailedWithMessage("invalid ordinal: -1"));
+  EXPECT_THAT_EXPECTED(parseDef("EXPORTS\n  foo @ -1\n"),
+                       FailedWithMessage("invalid ordinal: -1"));
+  EXPECT_THAT_EXPECTED(parseDef("EXPORTS\n  foo @65536\n"),
+                       FailedWithMessage("invalid ordinal: 65536"));
+  EXPECT_THAT_EXPECTED(parseDef("EXPORTS\n  foo @ 65536\n"),
+                       FailedWithMessage("invalid ordinal: 65536"));
+
+  // Valid boundary ordinals and following fastcall symbol (@bar@4).
+  Expected<COFFModuleDefinition> Res = parseDef("EXPORTS\n"
+                                                "  foo @1\n"
+                                                "  bar @ 65535\n"
+                                                "  baz\n"
+                                                "  @fast@4\n");
+  ASSERT_THAT_EXPECTED(Res, Succeeded());
+  ASSERT_EQ(Res->Exports.size(), 4u);
+  EXPECT_EQ(Res->Exports[0].Ordinal, 1u);
+  EXPECT_EQ(Res->Exports[1].Ordinal, 65535u);
+  EXPECT_EQ(Res->Exports[2].Name, "baz");
+  EXPECT_EQ(Res->Exports[3].Name, "@fast@4");
+}
+
 } // namespace
