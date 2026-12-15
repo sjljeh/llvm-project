@@ -54,7 +54,7 @@ void f(const Y &y) {
 
 void g(const int *const *y) {
   // CHECK-LABEL: @"?g@@YAXPBQBH@Z"
-  // CHECK: call void @_CxxThrowException(ptr %{{.*}}, ptr @_TIC2PAPBH)
+  // CHECK: call void @_CxxThrowException(ptr %{{.*}}, ptr @_TI2CPAPBH)
   throw y;
 }
 
