@@ -869,6 +869,10 @@ public:
   /// Value returned by __exception_info intrinsic.
   llvm::Value *SEHInfo = nullptr;
 
+  /// Recovered abnormal_termination slot when outlining an __except filter
+  /// nested inside a __finally block.
+  Address SEHAbnormalTerminationSlot = Address::invalid();
+
   /// Emits a landing pad for the current EH stack.
   llvm::BasicBlock *EmitLandingPad();
 

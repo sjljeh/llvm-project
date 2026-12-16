@@ -1957,15 +1957,18 @@ struct CaptureFinder : ConstStmtVisitor<CaptureFinder> {
   const VarDecl *ParentThis;
   bool IsFilter;
   unsigned NestedExceptDepth = 0;
+  unsigned NestedFinallyDepth = 0;
   llvm::SmallSetVector<const VarDecl *, 4> Captures;
   Address SEHCodeSlot = Address::invalid();
+  bool NeedsAbnormalTermination = false;
   CaptureFinder(CodeGenFunction &ParentCGF, const VarDecl *ParentThis,
                 bool IsFilter)
       : ParentCGF(ParentCGF), ParentThis(ParentThis), IsFilter(IsFilter) {}
 
   // Return true if we need to do any capturing work.
   bool foundCaptures() {
-    return !Captures.empty() || SEHCodeSlot.isValid();
+    return !Captures.empty() || SEHCodeSlot.isValid() ||
+           NeedsAbnormalTermination;
   }
 
   void Visit(const Stmt *S) {
@@ -1983,9 +1986,13 @@ struct CaptureFinder : ConstStmtVisitor<CaptureFinder> {
     ConstStmtVisitor<CaptureFinder>::Visit(S);
     if (isa<SEHExceptStmt>(S))
       ++NestedExceptDepth;
+    if (isa<SEHFinallyStmt>(S))
+      ++NestedFinallyDepth;
     for (const Stmt *Child : S->children())
       if (Child)
         Visit(Child);
+    if (isa<SEHFinallyStmt>(S))
+      --NestedFinallyDepth;
     if (isa<SEHExceptStmt>(S))
       --NestedExceptDepth;
   }
@@ -2005,18 +2012,26 @@ struct CaptureFinder : ConstStmtVisitor<CaptureFinder> {
   }
 
   void VisitCallExpr(const CallExpr *E) {
-    // Filter helpers save their own exception code via
-    // EmitSEHExceptionCodeSave, and calls inside a nested __except belong to
-    // that inner __except rather than ParentCGF.
-    if (IsFilter || NestedExceptDepth > 0)
-      return;
-
     unsigned ID = E->getBuiltinCallee();
     switch (ID) {
     case Builtin::BI__exception_code:
     case Builtin::BI_exception_code:
-      if (!SEHCodeSlot.isValid() && !ParentCGF.SEHCodeSlotStack.empty())
+      // Filter helpers save their own exception code via
+      // EmitSEHExceptionCodeSave, and calls inside a nested __except belong to
+      // that inner __except rather than ParentCGF.
+      if (!IsFilter && NestedExceptDepth == 0 && !SEHCodeSlot.isValid() &&
+          !ParentCGF.SEHCodeSlotStack.empty())
         SEHCodeSlot = ParentCGF.SEHCodeSlotStack.back();
+      break;
+    case Builtin::BI__abnormal_termination:
+    case Builtin::BI_abnormal_termination:
+      // An __except filter nested inside a __finally block does not receive
+      // abnormal_termination as an argument; capture it from ParentCGF's frame
+      // unless this call belongs to a nested __finally inside the filter.
+      if (IsFilter && NestedFinallyDepth == 0 &&
+          (ParentCGF.IsOutlinedSEHFinally ||
+           ParentCGF.SEHAbnormalTerminationSlot.isValid()))
+        NeedsAbnormalTermination = true;
       break;
     }
   }
@@ -2336,6 +2351,25 @@ void CodeGenFunction::EmitCapturedLocals(CodeGenFunction &ParentCGF,
         ParentCGF, Finder.SEHCodeSlot, getFPForParentVar(Finder.SEHCodeSlot)));
   }
 
+  if (Finder.NeedsAbnormalTermination) {
+    Address AbnSlot = ParentCGF.SEHAbnormalTerminationSlot;
+    if (!AbnSlot.isValid()) {
+      for (auto &I : ParentCGF.LocalDeclMap) {
+        const auto *D = cast<VarDecl>(I.first);
+        if (isa<ImplicitParamDecl>(D) &&
+            D->getType() == getContext().UnsignedCharTy &&
+            D->getName().starts_with("abnormal_termination")) {
+          AbnSlot = I.second;
+          break;
+        }
+      }
+    }
+    assert(AbnSlot.isValid() &&
+           "expected spilled abnormal_termination in parent __finally");
+    SEHAbnormalTerminationSlot =
+        recoverAddrOfEscapedLocal(ParentCGF, AbnSlot, getFPForParentVar(AbnSlot));
+  }
+
   if (IsFilter)
     EmitSEHExceptionCodeSave(ParentCGF, ImmediateParentFP, EntryFP);
 
@@ -2565,6 +2599,10 @@ llvm::Value *CodeGenFunction::EmitSEHExceptionCode() {
 }
 
 llvm::Value *CodeGenFunction::EmitSEHAbnormalTermination() {
+  if (SEHAbnormalTerminationSlot.isValid()) {
+    llvm::Value *Val = Builder.CreateLoad(SEHAbnormalTerminationSlot);
+    return Builder.CreateZExt(Val, Int32Ty);
+  }
   // Abnormal termination is just the first parameter to the outlined finally
   // helper.
   auto AI = CurFn->arg_begin();
