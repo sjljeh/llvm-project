@@ -274,6 +274,7 @@ tools.extend(
         "llvm-dwarfutil",
         "llvm-dwp",
         "llvm-dlltool",
+        "llvm-editbin",
         "llvm-exegesis",
         "llvm-extract",
         "llvm-extract-bundle-entry",
