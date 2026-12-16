@@ -43,8 +43,15 @@ _Static_assert(_Alignof(_Atomic(enum alignedenum)) == 8, "");
 struct S3 { char c[3]; };
 typedef struct S3 __attribute__((aligned(16))) alignedS3;
 _Static_assert(sizeof(alignedS3) == 3, "");
+#if defined(_WIN32) && !defined(__MINGW32__) && !defined(__CYGWIN__)
+// On Windows MSVC, non-lock-free _Atomic(T) embeds a 4-byte spinlock at offset
+// 0 and places T at offset max(4, alignof(T)).
+_Static_assert(sizeof(_Atomic(alignedS3)) == 32, "");
+_Static_assert(_Alignof(_Atomic(alignedS3)) == 16, "");
+#else
 _Static_assert(sizeof(_Atomic(alignedS3)) == sizeof(_Atomic(struct S3)), "");
 _Static_assert(_Alignof(_Atomic(alignedS3)) == 16, "");
+#endif
 
 struct Wrap { char c; _Atomic(alignedint) a; };
 _Static_assert(__builtin_offsetof(struct Wrap, a) == 8, "");
@@ -55,7 +62,11 @@ _Static_assert(_Alignof(struct Wrap) == 8, "");
 _Static_assert(sizeof(_Atomic(char)) == 1 && _Alignof(_Atomic(char)) == 1, "");
 _Static_assert(sizeof(_Atomic(int)) == sizeof(int) && _Alignof(_Atomic(int)) == sizeof(int), "");
 _Static_assert(sizeof(_Atomic(long long)) == 8 && _Alignof(_Atomic(long long)) == 8, "");
+#if defined(_WIN32) && !defined(__MINGW32__) && !defined(__CYGWIN__)
+_Static_assert(sizeof(_Atomic(struct S3)) == 8 && _Alignof(_Atomic(struct S3)) == 4, "");
+#else
 _Static_assert(sizeof(_Atomic(struct S3)) == 4 && _Alignof(_Atomic(struct S3)) == 4, "");
+#endif
 typedef __attribute__((aligned(1))) int underalignedint;
 _Static_assert(_Alignof(underalignedint) == 1, "");
 _Static_assert(_Alignof(_Atomic(underalignedint)) == _Alignof(_Atomic(int)), "");
