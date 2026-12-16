@@ -1,0 +1,40 @@
+; REQUIRES: libxml2
+; RUN: rm -rf %t && split-file %s %t
+
+; Standalone -identity:
+; RUN: llvm-mt -nologo "-identity:MyApp, type=win32, version=1.2.3.4, publicKeyToken=6595b64144ccf1df, processorArchitecture=amd64" -out:%t/id1.manifest
+; RUN: FileCheck %s --check-prefix=ID1 < %t/id1.manifest
+
+; language= normalized to culture=
+; RUN: llvm-mt -nologo "-identity:MyApp, language=fr-FR, type=win32, version=1.0.0.0" -out:%t/id_lang.manifest
+; RUN: FileCheck %s --check-prefix=ID-LANG < %t/id_lang.manifest
+
+; Merged with an existing manifest
+; RUN: llvm-mt -nologo -manifest %t/base.manifest "-identity:MyApp3, culture=en-us, type=win32, version=2.0.0.0, processorArchitecture=amd64" -out:%t/merged.manifest
+; RUN: FileCheck %s --check-prefix=MERGED < %t/merged.manifest
+
+; Reject name= as first token
+; RUN: not llvm-mt -nologo "-identity:name=Bad, type=win32" -out:%t/bad1.manifest 2>&1 | FileCheck %s --check-prefix=BAD-FIRST
+
+; Reject unrecognized attribute key
+; RUN: not llvm-mt -nologo "-identity:MyApp, bogus=1" -out:%t/bad2.manifest 2>&1 | FileCheck %s --check-prefix=BAD-KEY
+
+; ID1: <assembly xmlns="urn:schemas-microsoft-com:asm.v1">
+; ID1-NEXT: <assemblyIdentity name="MyApp" type="win32" version="1.2.3.4" publicKeyToken="6595b64144ccf1df" processorArchitecture="amd64"/>
+; ID1-NEXT: </assembly>
+
+; ID-LANG: <assemblyIdentity name="MyApp" culture="fr-FR" type="win32" version="1.0.0.0"/>
+
+; MERGED: <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+; MERGED-NEXT: <assemblyIdentity name="MyApp3" culture="en-us" type="win32" version="2.0.0.0" processorArchitecture="amd64"/>
+; MERGED-NEXT: <file name="a.dll"/>
+; MERGED-NEXT: </assembly>
+
+; BAD-FIRST: first token must be bare assembly name
+; BAD-KEY: unrecognized attribute 'bogus' in '-identity:'
+
+;--- base.manifest
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <file name="a.dll"/>
+</assembly>
