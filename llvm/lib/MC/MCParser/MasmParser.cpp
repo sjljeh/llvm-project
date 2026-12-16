@@ -10,6 +10,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "COFFAsmCodeView.h"
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/ArrayRef.h"
@@ -23,6 +24,9 @@
 #include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/ADT/Twine.h"
+#include "llvm/BinaryFormat/COFF.h"
+#include "llvm/Config/llvm-config.h"
+#include "llvm/DebugInfo/CodeView/CodeView.h"
 #include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCCodeView.h"
 #include "llvm/MC/MCContext.h"
@@ -31,6 +35,7 @@
 #include "llvm/MC/MCInstPrinter.h"
 #include "llvm/MC/MCInstrDesc.h"
 #include "llvm/MC/MCInstrInfo.h"
+#include "llvm/MC/MCObjectFileInfo.h"
 #include "llvm/MC/MCParser/AsmCond.h"
 #include "llvm/MC/MCParser/AsmLexer.h"
 #include "llvm/MC/MCParser/MCAsmParser.h"
@@ -52,6 +57,7 @@
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/SHA256.h"
 #include "llvm/Support/SMLoc.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/raw_ostream.h"
@@ -477,6 +483,35 @@ private:
 
   bool CaseSensitiveIdentifiers = false;
   bool DotName = false;
+
+  MasmDebugInfoKind CodeViewKind = MasmDebugInfoKind::Disabled;
+  std::string CodeViewObjectFilename;
+  std::string CodeViewToolName;
+  bool CodeViewUseMD5 = false;
+
+  struct CodeViewSectionInfo {
+    MCSection *Section;
+    MCSymbol *Begin;
+    MCSymbol *End;
+    unsigned FunctionId;
+  };
+  SmallVector<CodeViewSectionInfo, 2> CodeViewSections;
+  SmallVector<std::pair<unsigned, unsigned>, 4> CodeViewFiles;
+  StringMap<unsigned> CodeViewFileNumbers;
+  unsigned NextCodeViewFileNumber = 1;
+
+  struct CodeViewProcedureInfo {
+    MCSymbol *Begin;
+    MCSymbol *End;
+    MCSection *Section;
+    std::string DisplayName;
+  };
+  SmallVector<CodeViewProcedureInfo, 4> CodeViewProcedures;
+  SmallVector<unsigned, 1> ActiveCodeViewProcedures;
+
+  unsigned getCodeViewFileNumber(unsigned Buffer);
+  void recordCodeViewLine(SMLoc Loc);
+  void emitCodeViewDebugInfo();
 
   std::string identifierKey(StringRef Name) const {
     return CaseSensitiveIdentifiers ? Name.str() : Name.lower();
@@ -1030,7 +1065,11 @@ MasmParser::MasmParser(SourceMgr &SM, MCContext &Ctx, MCStreamer &Out,
                        const MCAsmInfo &MAI, struct tm TM,
                        const MasmParserOptions &Options, unsigned CB)
     : MCMasmParser(Ctx, Out, SM, MAI), CurBuffer(CB ? CB : SM.getMainFileID()),
-      TM(TM), CaseSensitiveIdentifiers(Options.CaseSensitiveIdentifiers) {
+      TM(TM), CaseSensitiveIdentifiers(Options.CaseSensitiveIdentifiers),
+      CodeViewKind(Options.DebugInfo),
+      CodeViewObjectFilename(Options.ObjectFilename.str()),
+      CodeViewToolName(Options.ToolName.str()),
+      CodeViewUseMD5(Options.UseMD5) {
   HadError = false;
   // Save the old handler.
   SavedDiagHandler = SrcMgr.getDiagHandler();
@@ -1055,6 +1094,10 @@ MasmParser::MasmParser(SourceMgr &SM, MCContext &Ctx, MCStreamer &Out,
   initializeBuiltinSymbolMaps();
 
   NumOfMacroInstantiations = 0;
+
+  if (CodeViewKind == MasmDebugInfoKind::LineTablesOnly ||
+      CodeViewKind == MasmDebugInfoKind::Full)
+    (void)getCodeViewFileNumber(SrcMgr.getMainFileID());
 }
 
 MasmParser::~MasmParser() {
@@ -1148,10 +1191,36 @@ MCSymbol *MasmParser::getProcedureSymbol(StringRef Name, bool IsDefinition) {
 void MasmParser::enterProcedure(MCSymbol *Symbol, StringRef DisplayName,
                                 SMLoc Loc) {
   ProcedureContexts.emplace_back();
+  if (CodeViewKind == MasmDebugInfoKind::Disabled ||
+      CodeViewKind == MasmDebugInfoKind::None)
+    return;
+
+  recordCodeViewLine(Loc);
+  if (CodeViewKind != MasmDebugInfoKind::Full)
+    return;
+
+  MCSymbol *End = getContext().createTempSymbol("masm_proc_end");
+  ActiveCodeViewProcedures.push_back(CodeViewProcedures.size());
+  CodeViewProcedures.push_back(
+      {Symbol, End, getStreamer().getCurrentSectionOnly(), DisplayName.str()});
 }
 
 void MasmParser::exitProcedure() {
   assert(!ProcedureContexts.empty() && "exiting procedure outside PROC block");
+  if (CodeViewKind == MasmDebugInfoKind::Full) {
+    assert(!ActiveCodeViewProcedures.empty() &&
+           "missing CodeView procedure state");
+    CodeViewProcedureInfo &Proc =
+        CodeViewProcedures[ActiveCodeViewProcedures.pop_back_val()];
+    if (Proc.Section && getStreamer().getCurrentSectionOnly() != Proc.Section) {
+      getStreamer().pushSection();
+      getStreamer().switchSection(Proc.Section);
+      getStreamer().emitLabel(Proc.End);
+      getStreamer().popSection();
+    } else {
+      getStreamer().emitLabel(Proc.End);
+    }
+  }
   ProcedureContext Closing = std::move(ProcedureContexts.back());
   ProcedureContexts.pop_back();
   for (const std::string &Key : Closing.SymbolOrder) {
@@ -1207,6 +1276,171 @@ void MasmParser::resolvePendingGlobalLabels() {
   }
   PendingGlobalLabels.clear();
 }
+
+unsigned MasmParser::getCodeViewFileNumber(unsigned Buffer) {
+  for (auto [ExistingBuffer, FileNumber] : CodeViewFiles)
+    if (ExistingBuffer == Buffer)
+      return FileNumber;
+
+  const MemoryBuffer *Source = SrcMgr.getMemoryBuffer(Buffer);
+  SmallString<256> Filename(Source->getBufferIdentifier());
+  if (!Filename.starts_with("<") && !sys::path::is_absolute(Filename)) {
+    SmallString<256> Absolute(getContext().getCompilationDir());
+    sys::path::append(Absolute, Filename);
+    Filename = Absolute;
+  }
+  sys::path::remove_dots(Filename, /*remove_dot_dot=*/true);
+
+  if (auto Existing = CodeViewFileNumbers.find(Filename);
+      Existing != CodeViewFileNumbers.end()) {
+    CodeViewFiles.emplace_back(Buffer, Existing->second);
+    return Existing->second;
+  }
+
+  StringRef Contents = Source->getBuffer();
+  ArrayRef<uint8_t> Bytes(reinterpret_cast<const uint8_t *>(Contents.data()),
+                          Contents.size());
+  SmallVector<uint8_t, 32> Checksum;
+  unsigned ChecksumKind;
+  if (CodeViewUseMD5) {
+    MD5::MD5Result Result = MD5::hash(Bytes);
+    Checksum.append(Result.begin(), Result.end());
+    ChecksumKind = static_cast<unsigned>(codeview::FileChecksumKind::MD5);
+  } else {
+    std::array<uint8_t, 32> Result = SHA256::hash(Bytes);
+    Checksum.append(Result.begin(), Result.end());
+    ChecksumKind = static_cast<unsigned>(codeview::FileChecksumKind::SHA256);
+  }
+
+  void *ChecksumMemory = getContext().allocate(Checksum.size(), 1);
+  llvm::copy(Checksum, static_cast<uint8_t *>(ChecksumMemory));
+  ArrayRef<uint8_t> StoredChecksum(static_cast<uint8_t *>(ChecksumMemory),
+                                   Checksum.size());
+
+  unsigned FileNumber = NextCodeViewFileNumber++;
+  if (!getStreamer().emitCVFileDirective(FileNumber, Filename, StoredChecksum,
+                                         ChecksumKind))
+    llvm_unreachable("duplicate CodeView file number");
+  CodeViewFileNumbers[Filename] = FileNumber;
+  CodeViewFiles.emplace_back(Buffer, FileNumber);
+  return FileNumber;
+}
+
+void MasmParser::recordCodeViewLine(SMLoc Loc) {
+  if (CodeViewKind == MasmDebugInfoKind::Disabled ||
+      CodeViewKind == MasmDebugInfoKind::None)
+    return;
+
+  MCSection *Section = getStreamer().getCurrentSectionOnly();
+  if (!Section)
+    return;
+
+  SMLoc ResolvedLoc = Loc;
+  unsigned Buffer = findEnclosingSourceBuffer(ResolvedLoc);
+  if (!ResolvedLoc.isValid() || !Buffer)
+    return;
+
+  auto SectionIt = llvm::find_if(CodeViewSections, [Section](const auto &Info) {
+    return Info.Section == Section;
+  });
+  if (SectionIt == CodeViewSections.end()) {
+    unsigned FunctionId = CodeViewSections.size();
+    unsigned Suffix = FunctionId;
+    MCSymbol *Begin = nullptr;
+    while (!Begin) {
+      SmallString<16> BeginName;
+      raw_svector_ostream(BeginName) << "$$" << format("%06u", Suffix++);
+      if (!getContext().lookupSymbol(BeginName))
+        Begin = getContext().getOrCreateSymbol(BeginName);
+    }
+    MCSymbol *End = getContext().createTempSymbol("masm_code_end");
+    getStreamer().emitLabel(Begin, ResolvedLoc);
+    if (!getStreamer().emitCVFuncIdDirective(FunctionId))
+      llvm_unreachable("duplicate CodeView function id");
+    CodeViewSections.push_back({Section, Begin, End, FunctionId});
+    SectionIt = std::prev(CodeViewSections.end());
+  }
+
+  unsigned FileNumber = getCodeViewFileNumber(Buffer);
+  unsigned Line = SrcMgr.FindLineNumber(ResolvedLoc, Buffer);
+  getStreamer().emitCVLocDirective(SectionIt->FunctionId, FileNumber, Line,
+                                   /*Column=*/0, /*PrologueEnd=*/false,
+                                   /*IsStmt=*/true, StringRef(), ResolvedLoc);
+}
+
+void MasmParser::emitCodeViewDebugInfo() {
+  using namespace codeview;
+
+  for (CodeViewSectionInfo &Section : CodeViewSections) {
+    getStreamer().switchSection(Section.Section);
+    getStreamer().emitLabel(Section.End);
+  }
+
+  MCStreamer &OS = getStreamer();
+  MCSection *DebugSymbolsSection =
+      getContext().getObjectFileInfo()->getCOFFDebugSymbolsSection();
+  OS.switchSection(DebugSymbolsSection);
+  OS.emitInt32(COFF::DEBUG_SECTION_MAGIC);
+
+  if (CodeViewKind == MasmDebugInfoKind::LineTablesOnly ||
+      CodeViewKind == MasmDebugInfoKind::Full) {
+    OS.emitCVStringTableDirective();
+    OS.emitCVFileChecksumsDirective();
+    for (const CodeViewSectionInfo &Section : CodeViewSections)
+      OS.emitCVLinetableDirective(Section.FunctionId, Section.Begin,
+                                  Section.End);
+  }
+
+  MCSymbol *SymbolsEnd = COFFAsmCodeView::beginSubsection(
+      Ctx, OS, DebugSubsectionKind::Symbols);
+  COFFAsmCodeView::emitObjNameRecord(Ctx, OS, CodeViewObjectFilename);
+
+  uint32_t Flags = static_cast<uint32_t>(SourceLanguage::Masm);
+  if (CodeViewKind != MasmDebugInfoKind::Full)
+    Flags |= static_cast<uint32_t>(CompileSym3Flags::NoDbgInfo);
+  CPUType CPU = getContext().getTargetTriple().isArch64Bit()
+                    ? CPUType::X64
+                    : CPUType::Intel80386;
+  COFFAsmCodeView::emitCompile3Record(
+      Ctx, OS, CPU, Flags, "LLVM MASM Assembler " LLVM_VERSION_STRING);
+
+  bool HasValidProcedures = false;
+  if (CodeViewKind == MasmDebugInfoKind::Full) {
+    MCSymbol *RecordEnd =
+        COFFAsmCodeView::beginSymbolRecord(Ctx, OS, SymbolKind::S_ENVBLOCK);
+    OS.emitInt8(0);
+    COFFAsmCodeView::emitCString(OS, "cwd");
+    COFFAsmCodeView::emitCString(OS, getContext().getCompilationDir());
+    COFFAsmCodeView::emitCString(OS, "exe");
+    COFFAsmCodeView::emitCString(OS, CodeViewToolName);
+    COFFAsmCodeView::emitCString(OS, "src");
+    std::string SourceFilename = COFFAsmCodeView::normalizeAbsolutePath(
+        SrcMgr.getMemoryBuffer(SrcMgr.getMainFileID())->getBufferIdentifier(),
+        getContext().getCompilationDir());
+    COFFAsmCodeView::emitCString(OS, SourceFilename);
+    OS.emitInt8(0);
+    COFFAsmCodeView::endSymbolRecord(OS, RecordEnd);
+
+    for (const CodeViewProcedureInfo &Procedure : CodeViewProcedures) {
+      if (!Procedure.Begin || !Procedure.End || !Procedure.Begin->isInSection() ||
+          !Procedure.End->isInSection() ||
+          &Procedure.Begin->getSection() != &Procedure.End->getSection())
+        continue;
+      bool IsExternal = isCOFFSymbolExternal(Ctx, Procedure.Begin);
+      COFFAsmCodeView::emitProcRecord(Ctx, OS, Procedure.Begin, Procedure.End,
+                                      Procedure.DisplayName, IsExternal);
+      HasValidProcedures = true;
+    }
+  }
+  COFFAsmCodeView::endSubsection(OS, SymbolsEnd);
+  // Preserve 1-byte section alignment on .debug$S (matching ml/ml64) despite
+  // internal 4-byte subsection padding.
+  DebugSymbolsSection->setAlignment(Align(1));
+
+  if (CodeViewKind == MasmDebugInfoKind::Full && HasValidProcedures)
+    COFFAsmCodeView::emitVoidProcDebugTypes(Ctx, OS);
+}
+
 void MasmParser::printMacroInstantiations() {
   // Print the active macro instantiation stack.
   for (std::vector<MacroInstantiation *>::const_reverse_iterator
@@ -1496,8 +1730,11 @@ bool MasmParser::Run(bool NoInitialTextSection, bool NoFinalize) {
 
   // Finalize the output stream if there are no errors and if the client wants
   // us to.
-  if (!HadError && !NoFinalize)
+  if (!HadError && !NoFinalize) {
+    if (CodeViewKind != MasmDebugInfoKind::Disabled)
+      emitCodeViewDebugInfo();
     Out.finish(Lexer.getLoc());
+  }
 
   return HadError || getContext().hadError();
 }
@@ -2643,6 +2880,11 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
   // Fail even if ParseInstruction erroneously returns false.
   if (hasPendingError() || ParseHadError)
     return true;
+
+  // Record the source location before emitting the instruction so the line
+  // table points at its first byte.
+  if (!ParseHadError)
+    recordCodeViewLine(IDLoc);
 
   // If parsing succeeded, match the instruction.
   if (!ParseHadError) {

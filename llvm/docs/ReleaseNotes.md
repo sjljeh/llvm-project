@@ -735,6 +735,9 @@ Makes programs 10x faster by doing Special New Thing.
 
 * `llvm-ml` now supports `/Cp` to preserve identifier case sensitivity.
 
+* `llvm-ml` now supports CodeView debug information emission via `/Zi`, `/Zd`,
+  `/ZH:MD5`, and `/ZH:SHA_256`.
+
 ### Changes to LLDB
 
 * `platform.plugin.wasm.runtime-args` now precede the port argument on the Wasm
