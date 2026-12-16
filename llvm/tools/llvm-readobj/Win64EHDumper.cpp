@@ -9,6 +9,7 @@
 #include "Win64EHDumper.h"
 #include "llvm-readobj.h"
 #include "llvm/ADT/Enum.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/Object/COFF.h"
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -61,6 +62,17 @@ constexpr EnumStringDef<unsigned> GSHandlerFlagDefs[] = {
   {{"HasAlignment"}, 0x4}
 };
 constexpr auto GSHandlerFlags = BUILD_ENUM_STRINGS(GSHandlerFlagDefs);
+
+constexpr EnumStringDef<unsigned> FuncInfo4FlagDefs[] = {
+  {{"isCatch"},     0x01},
+  {{"isSeparated"}, 0x02},
+  {{"BBT"},         0x04},
+  {{"UnwindMap"},   0x08},
+  {{"TryBlockMap"}, 0x10},
+  {{"EHs"},         0x20},
+  {{"NoExcept"},    0x40}
+};
+constexpr auto FuncInfo4Flags = BUILD_ENUM_STRINGS(FuncInfo4FlagDefs);
 
 constexpr EnumStringDef<unsigned> FuncInfo3FlagDefs[] = {
   {{"EHs"},      0x1},
@@ -267,6 +279,56 @@ getSectionContaining(const COFFObjectFile &COFF, uint64_t VA) {
   return nullptr;
 }
 
+static bool decodeWinEH4Unsigned(ArrayRef<uint8_t> Data, uint64_t &Offset,
+                                 uint32_t &Value) {
+  if (Offset >= Data.size())
+    return false;
+  uint8_t B0 = Data[Offset];
+  if ((B0 & 0x01) == 0) {
+    Value = B0 >> 1;
+    Offset += 1;
+    return true;
+  }
+  if ((B0 & 0x03) == 1) {
+    if (Offset + 2 > Data.size())
+      return false;
+    Value = (B0 >> 2) | (static_cast<uint32_t>(Data[Offset + 1]) << 6);
+    Offset += 2;
+    return true;
+  }
+  if ((B0 & 0x07) == 3) {
+    if (Offset + 3 > Data.size())
+      return false;
+    Value = (B0 >> 3) | (static_cast<uint32_t>(Data[Offset + 1]) << 5) |
+            (static_cast<uint32_t>(Data[Offset + 2]) << 13);
+    Offset += 3;
+    return true;
+  }
+  if ((B0 & 0x0F) == 7) {
+    if (Offset + 4 > Data.size())
+      return false;
+    Value = (B0 >> 4) | (static_cast<uint32_t>(Data[Offset + 1]) << 4) |
+            (static_cast<uint32_t>(Data[Offset + 2]) << 12) |
+            (static_cast<uint32_t>(Data[Offset + 3]) << 20);
+    Offset += 4;
+    return true;
+  }
+  if ((B0 & 0x0F) == 0x0F) {
+    if (Offset + 5 > Data.size())
+      return false;
+    Value = support::endian::read32le(Data.data() + Offset + 1);
+    Offset += 5;
+    return true;
+  }
+  return false;
+}
+
+static StringRef getFH4UnwindActionName(uint32_t Type) {
+  static constexpr StringRef Names[4] = {"NoUW", "DtorWithObj",
+                                         "DtorWithPtrToObj", "Cleanup"};
+  return Names[Type & 0x3u];
+}
+
 static StringRef resolveHandlerName(const Dumper::Context &Ctx,
                                     const coff_section *Section,
                                     uint64_t Offset, uint32_t HandlerRVA) {
@@ -441,6 +503,271 @@ void Dumper::printGSHandlerData(ArrayRef<uint8_t> SectionContents,
   }
 }
 
+void Dumper::printFuncInfo4(const Context &Ctx, const coff_section *Section,
+                            ArrayRef<uint8_t> SectionContents,
+                            uint64_t Offset) {
+  if (Offset >= SectionContents.size())
+    return;
+  DictScope FI4(SW, "FuncInfo4");
+  uint64_t Pos = Offset;
+  uint8_t Header = SectionContents[Pos++];
+  SW.printFlags("Header", Header, EnumStrings(FuncInfo4Flags));
+
+  if (Header & 0x04) {
+    uint32_t BBTFlags = 0;
+    if (!decodeWinEH4Unsigned(SectionContents, Pos, BBTFlags))
+      return;
+    SW.printHex("BBTFlags", BBTFlags);
+  }
+
+  bool HasUnwindMap = (Header & 0x08) != 0;
+  uint64_t UnwindMapSlot = 0;
+  uint32_t UnwindMapRVA = 0;
+  if (HasUnwindMap) {
+    if (Pos + 4 > SectionContents.size())
+      return;
+    UnwindMapSlot = Pos;
+    UnwindMapRVA = support::endian::read32le(SectionContents.data() + Pos);
+    Pos += 4;
+    SW.printString("UnwindMap",
+                   formatOptionalRVASymbol(Ctx, Section, UnwindMapSlot,
+                                           UnwindMapRVA));
+  }
+
+  bool HasTryBlockMap = (Header & 0x10) != 0;
+  uint64_t TryBlockMapSlot = 0;
+  uint32_t TryBlockMapRVA = 0;
+  if (HasTryBlockMap) {
+    if (Pos + 4 > SectionContents.size())
+      return;
+    TryBlockMapSlot = Pos;
+    TryBlockMapRVA = support::endian::read32le(SectionContents.data() + Pos);
+    Pos += 4;
+    SW.printString("TryBlockMap",
+                   formatOptionalRVASymbol(Ctx, Section, TryBlockMapSlot,
+                                           TryBlockMapRVA));
+  }
+
+  if (Pos + 4 > SectionContents.size())
+    return;
+  uint64_t IPToStateSlot = Pos;
+  uint32_t IPToStateRVA =
+      support::endian::read32le(SectionContents.data() + Pos);
+  Pos += 4;
+  SW.printString("IPToStateMap",
+                 formatOptionalRVASymbol(Ctx, Section, IPToStateSlot,
+                                         IPToStateRVA));
+
+  if (Header & 0x01) {
+    uint32_t DispFrame = 0;
+    if (decodeWinEH4Unsigned(SectionContents, Pos, DispFrame))
+      SW.printHex("DispFrame", DispFrame);
+  }
+
+  if (HasUnwindMap) {
+    const coff_section *UMSec = nullptr;
+    uint64_t UMPos = 0;
+    ArrayRef<uint8_t> UMContents;
+    if (resolveTargetData(Ctx, Section, UnwindMapSlot, UnwindMapRVA, UMSec,
+                          UMPos, UMContents)) {
+      uint32_t Count = 0;
+      if (decodeWinEH4Unsigned(UMContents, UMPos, Count)) {
+        uint64_t EntriesStart = UMPos;
+        SmallVector<uint64_t, 8> EntryOffsets;
+        ListScope UMS(SW, "UnwindMapEntries");
+        for (uint32_t I = 0; I < Count && UMPos < UMContents.size(); ++I) {
+          uint64_t EntryOff = UMPos - EntriesStart;
+          EntryOffsets.push_back(EntryOff);
+          uint32_t Encoded = 0;
+          if (!decodeWinEH4Unsigned(UMContents, UMPos, Encoded))
+            break;
+          uint32_t Type = Encoded & 0x3u;
+          uint32_t NextOff = Encoded >> 2;
+          int32_t ToState = -1;
+          if (NextOff != 0 && NextOff <= EntryOff) {
+            uint64_t TargetOff = EntryOff - NextOff;
+            for (uint32_t J = 0; J < I; ++J) {
+              if (EntryOffsets[J] == TargetOff) {
+                ToState = static_cast<int32_t>(J);
+                break;
+              }
+            }
+          }
+          DictScope E(SW, "Entry");
+          SW.printNumber("State", I);
+          SW.printNumber("ToState", ToState);
+          SW.printString("Type", getFH4UnwindActionName(Type));
+          if (Type == 1 || Type == 2) {
+            if (UMPos + 4 > UMContents.size())
+              break;
+            uint32_t ActionRVA =
+                support::endian::read32le(UMContents.data() + UMPos);
+            SW.printString("Action",
+                           formatOptionalRVASymbol(Ctx, UMSec, UMPos,
+                                                   ActionRVA));
+            UMPos += 4;
+            uint32_t ObjOff = 0;
+            if (!decodeWinEH4Unsigned(UMContents, UMPos, ObjOff))
+              break;
+            SW.printHex("ObjectOffset", ObjOff);
+          } else if (Type == 3) {
+            if (UMPos + 4 > UMContents.size())
+              break;
+            uint32_t ActionRVA =
+                support::endian::read32le(UMContents.data() + UMPos);
+            SW.printString("Action",
+                           formatOptionalRVASymbol(Ctx, UMSec, UMPos,
+                                                   ActionRVA));
+            UMPos += 4;
+          }
+        }
+      }
+    }
+  }
+
+  if (HasTryBlockMap) {
+    const coff_section *TMSec = nullptr;
+    uint64_t TMPos = 0;
+    ArrayRef<uint8_t> TMContents;
+    if (resolveTargetData(Ctx, Section, TryBlockMapSlot, TryBlockMapRVA, TMSec,
+                          TMPos, TMContents)) {
+      uint32_t Count = 0;
+      if (decodeWinEH4Unsigned(TMContents, TMPos, Count)) {
+        ListScope TBS(SW, "TryBlockMapEntries");
+        for (uint32_t I = 0; I < Count && TMPos < TMContents.size(); ++I) {
+          uint32_t TryLow = 0, TryHigh = 0, CatchHigh = 0;
+          if (!decodeWinEH4Unsigned(TMContents, TMPos, TryLow) ||
+              !decodeWinEH4Unsigned(TMContents, TMPos, TryHigh) ||
+              !decodeWinEH4Unsigned(TMContents, TMPos, CatchHigh) ||
+              TMPos + 4 > TMContents.size())
+            break;
+          uint64_t HMSlot = TMPos;
+          uint32_t HandlerMapRVA =
+              support::endian::read32le(TMContents.data() + TMPos);
+          TMPos += 4;
+          DictScope TB(SW, "TryBlock");
+          SW.printNumber("TryLow", TryLow);
+          SW.printNumber("TryHigh", TryHigh);
+          SW.printNumber("CatchHigh", CatchHigh);
+          SW.printString("HandlerMap",
+                         formatOptionalRVASymbol(Ctx, TMSec, HMSlot,
+                                                 HandlerMapRVA));
+
+          const coff_section *HMSec = nullptr;
+          uint64_t HMPos = 0;
+          ArrayRef<uint8_t> HMContents;
+          if (resolveTargetData(Ctx, TMSec, HMSlot, HandlerMapRVA, HMSec, HMPos,
+                                HMContents)) {
+            uint32_t NumHandlers = 0;
+            if (decodeWinEH4Unsigned(HMContents, HMPos, NumHandlers)) {
+              ListScope HS(SW, "Handlers");
+              for (uint32_t J = 0; J < NumHandlers && HMPos < HMContents.size();
+                   ++J) {
+                uint8_t Hdr = HMContents[HMPos++];
+                DictScope H(SW, "Handler");
+                if (Hdr & 0x01) {
+                  uint32_t Adj = 0;
+                  if (!decodeWinEH4Unsigned(HMContents, HMPos, Adj))
+                    break;
+                  SW.printHex("Adjectives", Adj);
+                }
+                if (Hdr & 0x02) {
+                  if (HMPos + 4 > HMContents.size())
+                    break;
+                  uint32_t TypeRVA =
+                      support::endian::read32le(HMContents.data() + HMPos);
+                  SW.printString("Type",
+                                 formatOptionalRVASymbol(Ctx, HMSec, HMPos,
+                                                         TypeRVA));
+                  HMPos += 4;
+                }
+                if (Hdr & 0x04) {
+                  uint32_t CatchObjOff = 0;
+                  if (!decodeWinEH4Unsigned(HMContents, HMPos, CatchObjOff))
+                    break;
+                  SW.printHex("CatchObjOffset", CatchObjOff);
+                }
+                if (HMPos + 4 > HMContents.size())
+                  break;
+                uint32_t HandlerRVA =
+                    support::endian::read32le(HMContents.data() + HMPos);
+                SW.printString("Handler",
+                               formatOptionalRVASymbol(Ctx, HMSec, HMPos,
+                                                       HandlerRVA));
+                HMPos += 4;
+                unsigned ContCount = (Hdr >> 4) & 0x3u;
+                bool ContIsRVA = (Hdr & 0x08) != 0;
+                if (ContCount > 0) {
+                  ListScope CS(SW, "Continuations");
+                  for (unsigned K = 0; K < ContCount && HMPos < HMContents.size();
+                       ++K) {
+                    if (ContIsRVA) {
+                      if (HMPos + 4 > HMContents.size())
+                        break;
+                      uint32_t ContRVA =
+                          support::endian::read32le(HMContents.data() + HMPos);
+                      SW.printString("Continuation",
+                                     formatOptionalRVASymbol(Ctx, HMSec, HMPos,
+                                                             ContRVA));
+                      HMPos += 4;
+                    } else {
+                      uint32_t ContOff = 0;
+                      if (!decodeWinEH4Unsigned(HMContents, HMPos, ContOff))
+                        break;
+                      SW.printHex("ContinuationOffset", ContOff);
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const coff_section *IPSec = nullptr;
+  uint64_t IPPos = 0;
+  ArrayRef<uint8_t> IPContents;
+  if (resolveTargetData(Ctx, Section, IPToStateSlot, IPToStateRVA, IPSec, IPPos,
+                        IPContents)) {
+    uint32_t Count = 0;
+    if (decodeWinEH4Unsigned(IPContents, IPPos, Count)) {
+      if (Header & 0x02) {
+        ListScope SS(SW, "SeparatedIPToStateMap");
+        for (uint32_t I = 0; I < Count && IPPos + 8 <= IPContents.size(); ++I) {
+          uint32_t FuncStartRVA =
+              support::endian::read32le(IPContents.data() + IPPos);
+          uint32_t SubMapRVA =
+              support::endian::read32le(IPContents.data() + IPPos + 4);
+          DictScope E(SW, "Segment");
+          SW.printString("FuncStart",
+                         formatOptionalRVASymbol(Ctx, IPSec, IPPos,
+                                                 FuncStartRVA));
+          SW.printString("IPToStateMap",
+                         formatOptionalRVASymbol(Ctx, IPSec, IPPos + 4,
+                                                 SubMapRVA));
+          IPPos += 8;
+        }
+      } else {
+        ListScope IPS(SW, "IPToStateEntries");
+        uint32_t CumulativeIP = 0;
+        for (uint32_t I = 0; I < Count && IPPos < IPContents.size(); ++I) {
+          uint32_t DeltaIP = 0, EncodedState = 0;
+          if (!decodeWinEH4Unsigned(IPContents, IPPos, DeltaIP) ||
+              !decodeWinEH4Unsigned(IPContents, IPPos, EncodedState))
+            break;
+          CumulativeIP += DeltaIP;
+          int32_t State = static_cast<int32_t>(EncodedState) - 1;
+          DictScope E(SW, "Entry");
+          SW.printHex("IPOffset", CumulativeIP);
+          SW.printNumber("State", State);
+        }
+      }
+    }
+  }
+}
+
 void Dumper::printFuncInfo3(const Context &Ctx, const coff_section *Section,
                             ArrayRef<uint8_t> SectionContents,
                             uint64_t Offset) {
@@ -602,10 +929,13 @@ void Dumper::printHandlerData(const Context &Ctx, const coff_section *Section,
     return;
   }
 
+  bool IsFH4 = (HandlerName == "__CxxFrameHandler4" ||
+                HandlerName == "__GSHandlerCheck_EH4");
   bool IsFH3 = (HandlerName == "__CxxFrameHandler3" ||
                 HandlerName == "__GSHandlerCheck_EH");
-  bool HasGS = (HandlerName == "__GSHandlerCheck_EH");
-  if (!IsFH3)
+  bool HasGS = (HandlerName == "__GSHandlerCheck_EH4" ||
+                HandlerName == "__GSHandlerCheck_EH");
+  if (!IsFH4 && !IsFH3)
     return;
 
   if (DataOffset + 4 > SectionContents.size())
@@ -621,7 +951,10 @@ void Dumper::printHandlerData(const Context &Ctx, const coff_section *Section,
   ArrayRef<uint8_t> TargetContents;
   if (resolveTargetData(Ctx, Section, DataOffset, FuncInfoRVA, TargetSec,
                         TargetOffset, TargetContents)) {
-    printFuncInfo3(Ctx, TargetSec, TargetContents, TargetOffset);
+    if (IsFH4)
+      printFuncInfo4(Ctx, TargetSec, TargetContents, TargetOffset);
+    else
+      printFuncInfo3(Ctx, TargetSec, TargetContents, TargetOffset);
   }
 
   if (HasGS)
