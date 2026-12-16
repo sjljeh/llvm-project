@@ -49,11 +49,88 @@ enum ThunkArgTranslation : uint8_t {
   PointerIndirection,
 };
 
+struct ThunkArgTranslationInfo {
+  ThunkArgTranslation Kind;
+  uint64_t SizeBytes = 0;
+};
+
 struct ThunkArgInfo {
   Type *Arm64Ty;
   Type *X64Ty;
   ThunkArgTranslation Translation;
 };
+
+static uint64_t getArm64ECArgSizeBytes(Attribute Attr) {
+  if (!Attr.isStringAttribute())
+    return 0;
+  uint64_t Val = 0;
+  if (!Attr.getValueAsString().getAsInteger(10, Val))
+    return Val;
+  return 0;
+}
+
+static Value *emitExactSizedLoad(IRBuilder<> &IRB, const DataLayout &DL,
+                                 Type *TargetTy, Value *SrcPtr,
+                                 uint64_t SizeBytes) {
+  uint64_t StoreSize = DL.getTypeStoreSize(TargetTy);
+  if (SizeBytes == 0 || SizeBytes >= StoreSize)
+    return IRB.CreateLoad(TargetTy, SrcPtr);
+
+  Type *I64Ty = IRB.getInt64Ty();
+  if (SizeBytes > 8 && SizeBytes < 16 &&
+      (TargetTy == ArrayType::get(I64Ty, 2) || TargetTy->isIntegerTy(128))) {
+    Value *Lo = IRB.CreateAlignedLoad(I64Ty, SrcPtr, Align(1));
+    Value *HiPtr = IRB.CreatePtrAddWithUnsignedOffset(SrcPtr, 8);
+    Type *TailTy = IRB.getIntNTy((SizeBytes - 8) * 8);
+    Value *HiSmall = IRB.CreateAlignedLoad(TailTy, HiPtr, Align(1));
+    Value *Hi = IRB.CreateZExt(HiSmall, I64Ty);
+    if (TargetTy->isArrayTy()) {
+      Value *V = PoisonValue::get(TargetTy);
+      V = IRB.CreateInsertValue(V, Lo, 0);
+      return IRB.CreateInsertValue(V, Hi, 1);
+    }
+    Value *Lo128 = IRB.CreateZExt(Lo, TargetTy);
+    Value *Hi128 = IRB.CreateShl(IRB.CreateZExt(Hi, TargetTy), 64);
+    return IRB.CreateOr(Lo128, Hi128);
+  }
+
+  Value *Tmp = IRB.CreateAlloca(TargetTy);
+  IRB.CreateMemSet(Tmp, IRB.getInt8(0), StoreSize, Align(1));
+  IRB.CreateMemCpy(Tmp, Align(1), SrcPtr, Align(1), SizeBytes);
+  return IRB.CreateLoad(TargetTy, Tmp);
+}
+
+static void emitExactSizedStore(IRBuilder<> &IRB, const DataLayout &DL,
+                                Value *Val, Value *DstPtr, uint64_t SizeBytes) {
+  Type *ValTy = Val->getType();
+  uint64_t StoreSize = DL.getTypeStoreSize(ValTy);
+  if (SizeBytes == 0 || SizeBytes >= StoreSize) {
+    IRB.CreateStore(Val, DstPtr);
+    return;
+  }
+
+  Type *I64Ty = IRB.getInt64Ty();
+  if (SizeBytes > 8 && SizeBytes < 16 &&
+      (ValTy == ArrayType::get(I64Ty, 2) || ValTy->isIntegerTy(128))) {
+    Value *Lo, *Hi;
+    if (ValTy->isArrayTy()) {
+      Lo = IRB.CreateExtractValue(Val, 0);
+      Hi = IRB.CreateExtractValue(Val, 1);
+    } else {
+      Lo = IRB.CreateTrunc(Val, I64Ty);
+      Hi = IRB.CreateTrunc(IRB.CreateLShr(Val, 64), I64Ty);
+    }
+    IRB.CreateAlignedStore(Lo, DstPtr, Align(1));
+    Value *HiPtr = IRB.CreatePtrAddWithUnsignedOffset(DstPtr, 8);
+    Type *TailTy = IRB.getIntNTy((SizeBytes - 8) * 8);
+    IRB.CreateAlignedStore(IRB.CreateTrunc(Hi, TailTy), HiPtr, Align(1));
+    return;
+  }
+
+  Value *Tmp = IRB.CreateAlloca(ValTy);
+  IRB.CreateStore(Val, Tmp);
+  IRB.CreateMemCpy(DstPtr, Align(1), Tmp, Align(1), SizeBytes);
+}
 
 class AArch64Arm64ECCallLowering : public ModulePass {
 public:
@@ -87,18 +164,19 @@ private:
   void getThunkType(FunctionType *FT, AttributeList AttrList,
                     Arm64ECThunkType TT, raw_ostream &Out,
                     FunctionType *&Arm64Ty, FunctionType *&X64Ty,
-                    SmallVector<ThunkArgTranslation> &ArgTranslations);
+                    SmallVector<ThunkArgTranslationInfo> &ArgTranslations,
+                    uint64_t &RetSizeBytes);
   void getThunkRetType(FunctionType *FT, AttributeList AttrList,
                        raw_ostream &Out, Type *&Arm64RetTy, Type *&X64RetTy,
                        SmallVectorImpl<Type *> &Arm64ArgTypes,
                        SmallVectorImpl<Type *> &X64ArgTypes,
-                       SmallVector<ThunkArgTranslation> &ArgTranslations,
-                       bool &HasSretPtr);
+                       SmallVector<ThunkArgTranslationInfo> &ArgTranslations,
+                       bool &HasSretPtr, uint64_t &RetSizeBytes);
   void getThunkArgTypes(FunctionType *FT, AttributeList AttrList,
                         Arm64ECThunkType TT, raw_ostream &Out,
                         SmallVectorImpl<Type *> &Arm64ArgTypes,
                         SmallVectorImpl<Type *> &X64ArgTypes,
-                        SmallVectorImpl<ThunkArgTranslation> &ArgTranslations,
+                        SmallVectorImpl<ThunkArgTranslationInfo> &ArgTranslations,
                         bool HasSretPtr);
   ThunkArgInfo canonicalizeThunkType(Type *T, Align Alignment, bool Ret,
                                      uint64_t ArgSizeBytes, raw_ostream &Out);
@@ -109,7 +187,8 @@ private:
 void AArch64Arm64ECCallLowering::getThunkType(
     FunctionType *FT, AttributeList AttrList, Arm64ECThunkType TT,
     raw_ostream &Out, FunctionType *&Arm64Ty, FunctionType *&X64Ty,
-    SmallVector<ThunkArgTranslation> &ArgTranslations) {
+    SmallVector<ThunkArgTranslationInfo> &ArgTranslations,
+    uint64_t &RetSizeBytes) {
   Out << (TT == Arm64ECThunkType::Entry ? "$ientry_thunk$cdecl$"
                                         : "$iexit_thunk$cdecl$");
 
@@ -127,8 +206,9 @@ void AArch64Arm64ECCallLowering::getThunkType(
   X64ArgTypes.push_back(PtrTy);
 
   bool HasSretPtr = false;
+  RetSizeBytes = 0;
   getThunkRetType(FT, AttrList, Out, Arm64RetTy, X64RetTy, Arm64ArgTypes,
-                  X64ArgTypes, ArgTranslations, HasSretPtr);
+                  X64ArgTypes, ArgTranslations, HasSretPtr, RetSizeBytes);
 
   getThunkArgTypes(FT, AttrList, TT, Out, Arm64ArgTypes, X64ArgTypes,
                    ArgTranslations, HasSretPtr);
@@ -142,7 +222,8 @@ void AArch64Arm64ECCallLowering::getThunkArgTypes(
     FunctionType *FT, AttributeList AttrList, Arm64ECThunkType TT,
     raw_ostream &Out, SmallVectorImpl<Type *> &Arm64ArgTypes,
     SmallVectorImpl<Type *> &X64ArgTypes,
-    SmallVectorImpl<ThunkArgTranslation> &ArgTranslations, bool HasSretPtr) {
+    SmallVectorImpl<ThunkArgTranslationInfo> &ArgTranslations,
+    bool HasSretPtr) {
 
   Out << "$";
   if (FT->isVarArg()) {
@@ -171,20 +252,20 @@ void AArch64Arm64ECCallLowering::getThunkArgTypes(
     for (int i = HasSretPtr ? 1 : 0; i < 4; i++) {
       Arm64ArgTypes.push_back(I64Ty);
       X64ArgTypes.push_back(I64Ty);
-      ArgTranslations.push_back(ThunkArgTranslation::Direct);
+      ArgTranslations.push_back({ThunkArgTranslation::Direct, 0});
     }
 
     // x4
     Arm64ArgTypes.push_back(PtrTy);
     X64ArgTypes.push_back(PtrTy);
-    ArgTranslations.push_back(ThunkArgTranslation::Direct);
+    ArgTranslations.push_back({ThunkArgTranslation::Direct, 0});
     // x5
     Arm64ArgTypes.push_back(I64Ty);
     if (TT != Arm64ECThunkType::Entry) {
       // FIXME: x5 isn't actually used by the x64 side; revisit once we
       // have proper isel for varargs
       X64ArgTypes.push_back(I64Ty);
-      ArgTranslations.push_back(ThunkArgTranslation::Direct);
+      ArgTranslations.push_back({ThunkArgTranslation::Direct, 0});
     }
     return;
   }
@@ -199,21 +280,15 @@ void AArch64Arm64ECCallLowering::getThunkArgTypes(
   }
 
   for (unsigned E = FT->getNumParams(); I != E; ++I) {
-#if 0
-    // FIXME: Need more information about argument size; see
-    // https://reviews.llvm.org/D132926
-    uint64_t ArgSizeBytes = AttrList.getParamArm64ECArgSizeBytes(I);
-    Align ParamAlign = AttrList.getParamAlignment(I).valueOrOne();
-#else
-    uint64_t ArgSizeBytes = 0;
+    uint64_t ArgSizeBytes =
+        getArm64ECArgSizeBytes(AttrList.getParamAttr(I, "arm64ec-arg-size"));
     Align ParamAlign = M->getDataLayout().getABITypeAlign(FT->getParamType(I));
-#endif
     auto [Arm64Ty, X64Ty, ArgTranslation] =
         canonicalizeThunkType(FT->getParamType(I), ParamAlign,
                               /*Ret*/ false, ArgSizeBytes, Out);
     Arm64ArgTypes.push_back(Arm64Ty);
     X64ArgTypes.push_back(X64Ty);
-    ArgTranslations.push_back(ArgTranslation);
+    ArgTranslations.push_back({ArgTranslation, ArgSizeBytes});
   }
 }
 
@@ -221,15 +296,12 @@ void AArch64Arm64ECCallLowering::getThunkRetType(
     FunctionType *FT, AttributeList AttrList, raw_ostream &Out,
     Type *&Arm64RetTy, Type *&X64RetTy, SmallVectorImpl<Type *> &Arm64ArgTypes,
     SmallVectorImpl<Type *> &X64ArgTypes,
-    SmallVector<ThunkArgTranslation> &ArgTranslations, bool &HasSretPtr) {
+    SmallVector<ThunkArgTranslationInfo> &ArgTranslations, bool &HasSretPtr,
+    uint64_t &RetSizeBytes) {
   Type *T = FT->getReturnType();
-#if 0
-  // FIXME: Need more information about argument size; see
-  // https://reviews.llvm.org/D132926
-  uint64_t ArgSizeBytes = AttrList.getRetArm64ECArgSizeBytes();
-#else
-  int64_t ArgSizeBytes = 0;
-#endif
+  uint64_t ArgSizeBytes = getArm64ECArgSizeBytes(
+      AttrList.getRetAttrs().getAttribute("arm64ec-arg-size"));
+  RetSizeBytes = ArgSizeBytes;
   if (T->isVoidTy()) {
     if (FT->getNumParams()) {
       Attribute SRetAttr0 = AttrList.getParamAttr(0, Attribute::StructRet);
@@ -269,7 +341,7 @@ void AArch64Arm64ECCallLowering::getThunkRetType(
         X64RetTy = VoidTy;
         Arm64ArgTypes.push_back(FT->getParamType(0));
         X64ArgTypes.push_back(FT->getParamType(0));
-        ArgTranslations.push_back(ThunkArgTranslation::Direct);
+        ArgTranslations.push_back({ThunkArgTranslation::Direct, 0});
         HasSretPtr = true;
         return;
       }
@@ -467,9 +539,10 @@ Function *AArch64Arm64ECCallLowering::buildExitThunk(FunctionType *FT,
   SmallString<256> ExitThunkName;
   llvm::raw_svector_ostream ExitThunkStream(ExitThunkName);
   FunctionType *Arm64Ty, *X64Ty;
-  SmallVector<ThunkArgTranslation> ArgTranslations;
+  SmallVector<ThunkArgTranslationInfo> ArgTranslations;
+  uint64_t RetSizeBytes = 0;
   getThunkType(FT, Attrs, Arm64ECThunkType::Exit, ExitThunkStream, Arm64Ty,
-               X64Ty, ArgTranslations);
+               X64Ty, ArgTranslations, RetSizeBytes);
   if (Function *F = M->getFunction(ExitThunkName))
     return F;
 
@@ -540,14 +613,15 @@ Function *AArch64Arm64ECCallLowering::buildExitThunk(FunctionType *FT,
     // with an attribute.)
     //
     // The first argument is the called function, stored in x9.
-    if (ArgTranslation != ThunkArgTranslation::Direct) {
+    if (ArgTranslation.Kind != ThunkArgTranslation::Direct) {
       Value *Mem = IRB.CreateAlloca(Arg.getType());
-      IRB.CreateStore(&Arg, Mem);
-      if (ArgTranslation == ThunkArgTranslation::Bitcast) {
+      if (ArgTranslation.Kind == ThunkArgTranslation::Bitcast) {
+        IRB.CreateStore(&Arg, Mem);
         Type *IntTy = IRB.getIntNTy(DL.getTypeStoreSizeInBits(Arg.getType()));
         Args.push_back(IRB.CreateLoad(IntTy, Mem));
       } else {
-        assert(ArgTranslation == ThunkArgTranslation::PointerIndirection);
+        assert(ArgTranslation.Kind == ThunkArgTranslation::PointerIndirection);
+        emitExactSizedStore(IRB, DL, &Arg, Mem, ArgTranslation.SizeBytes);
         Args.push_back(Mem);
       }
     } else {
@@ -565,7 +639,7 @@ Function *AArch64Arm64ECCallLowering::buildExitThunk(FunctionType *FT,
     // If we rewrote the return type earlier, convert the return value to
     // the proper type.
     if (X64Ty->getReturnType()->isVoidTy()) {
-      RetVal = IRB.CreateLoad(RetTy, Args[1]);
+      RetVal = emitExactSizedLoad(IRB, DL, RetTy, Args[1], RetSizeBytes);
     } else {
       Value *CastAlloca = IRB.CreateAlloca(RetTy);
       IRB.CreateStore(Call, CastAlloca);
@@ -586,10 +660,11 @@ Function *AArch64Arm64ECCallLowering::buildEntryThunk(Function *F) {
   SmallString<256> EntryThunkName;
   llvm::raw_svector_ostream EntryThunkStream(EntryThunkName);
   FunctionType *Arm64Ty, *X64Ty;
-  SmallVector<ThunkArgTranslation> ArgTranslations;
+  SmallVector<ThunkArgTranslationInfo> ArgTranslations;
+  uint64_t RetSizeBytes = 0;
   getThunkType(F->getFunctionType(), F->getAttributes(),
                Arm64ECThunkType::Entry, EntryThunkStream, Arm64Ty, X64Ty,
-               ArgTranslations);
+               ArgTranslations, RetSizeBytes);
   if (Function *F = M->getFunction(EntryThunkName))
     return F;
 
@@ -614,20 +689,21 @@ Function *AArch64Arm64ECCallLowering::buildEntryThunk(Function *F) {
   assert(ArgTranslations.size() == PassthroughArgSize + F->isVarArg());
 
   // Translate arguments to call.
+  auto &DL = M->getDataLayout();
   SmallVector<Value *> Args;
   for (unsigned i = 0; i != PassthroughArgSize; ++i) {
     Value *Arg = Thunk->getArg(i + ThunkArgOffset);
     Type *ArgTy = Arm64Ty->getParamType(i);
-    ThunkArgTranslation ArgTranslation = ArgTranslations[i];
-    if (ArgTranslation != ThunkArgTranslation::Direct) {
+    ThunkArgTranslationInfo ArgTranslation = ArgTranslations[i];
+    if (ArgTranslation.Kind != ThunkArgTranslation::Direct) {
       // Translate array/struct arguments to the expected type.
-      if (ArgTranslation == ThunkArgTranslation::Bitcast) {
+      if (ArgTranslation.Kind == ThunkArgTranslation::Bitcast) {
         Value *CastAlloca = IRB.CreateAlloca(ArgTy);
         IRB.CreateStore(Arg, CastAlloca);
         Arg = IRB.CreateLoad(ArgTy, CastAlloca);
       } else {
-        assert(ArgTranslation == ThunkArgTranslation::PointerIndirection);
-        Arg = IRB.CreateLoad(ArgTy, Arg);
+        assert(ArgTranslation.Kind == ThunkArgTranslation::PointerIndirection);
+        Arg = emitExactSizedLoad(IRB, DL, ArgTy, Arg, ArgTranslation.SizeBytes);
       }
     }
     assert(Arg->getType() == ArgTy);
@@ -669,9 +745,12 @@ Function *AArch64Arm64ECCallLowering::buildEntryThunk(Function *F) {
     // The x64 side returns this value indirectly via a hidden pointer (sret).
     // Mark the thunk's pointer arg with sret so that ISel saves it and copies
     // it into x8 (RAX) on return, matching the x64 calling convention.
+    Type *SRetTy = (RetSizeBytes && RetSizeBytes < DL.getTypeStoreSize(RetTy))
+                       ? ArrayType::get(IRB.getInt8Ty(), RetSizeBytes)
+                       : RetTy;
     Thunk->addParamAttr(
-        1, Attribute::getWithStructRetType(M->getContext(), RetTy));
-    IRB.CreateStore(RetVal, Thunk->getArg(1));
+        1, Attribute::getWithStructRetType(M->getContext(), SRetTy));
+    emitExactSizedStore(IRB, DL, RetVal, Thunk->getArg(1), RetSizeBytes);
   } else if (X64RetType != RetTy) {
     Value *CastAlloca = IRB.CreateAlloca(X64RetType);
     IRB.CreateStore(Call, CastAlloca);
@@ -705,10 +784,11 @@ std::optional<std::string> getArm64ECMangledFunctionName(GlobalValue &GV) {
 Function *AArch64Arm64ECCallLowering::buildGuestExitThunk(Function *F) {
   llvm::raw_null_ostream NullThunkName;
   FunctionType *Arm64Ty, *X64Ty;
-  SmallVector<ThunkArgTranslation> ArgTranslations;
+  SmallVector<ThunkArgTranslationInfo> ArgTranslations;
+  uint64_t RetSizeBytes = 0;
   getThunkType(F->getFunctionType(), F->getAttributes(),
                Arm64ECThunkType::GuestExit, NullThunkName, Arm64Ty, X64Ty,
-               ArgTranslations);
+               ArgTranslations, RetSizeBytes);
   auto MangledName = getArm64ECMangledFunctionName(*F);
   assert(MangledName && "Can't guest exit to function that's already native");
   std::string ThunkName = *MangledName;
@@ -772,10 +852,11 @@ AArch64Arm64ECCallLowering::buildPatchableThunk(GlobalAlias *UnmangledAlias,
   llvm::raw_null_ostream NullThunkName;
   FunctionType *Arm64Ty, *X64Ty;
   Function *F = cast<Function>(MangledAlias->getAliasee());
-  SmallVector<ThunkArgTranslation> ArgTranslations;
+  SmallVector<ThunkArgTranslationInfo> ArgTranslations;
+  uint64_t RetSizeBytes = 0;
   getThunkType(F->getFunctionType(), F->getAttributes(),
                Arm64ECThunkType::GuestExit, NullThunkName, Arm64Ty, X64Ty,
-               ArgTranslations);
+               ArgTranslations, RetSizeBytes);
   std::string ThunkName(MangledAlias->getName());
   if (ThunkName[0] == '?' && ThunkName.find("@") != std::string::npos) {
     ThunkName.insert(ThunkName.find("@"), "$hybpatch_thunk");
