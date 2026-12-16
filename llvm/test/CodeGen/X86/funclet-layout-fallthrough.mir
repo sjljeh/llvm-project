@@ -1,0 +1,46 @@
+# RUN: llc -mtriple=x86_64-windows-msvc -run-pass=funclet-layout -o - %s | FileCheck %s
+
+# Verify that FuncletLayout materializes an explicit branch when sorting EH
+# funclets separates a non-return block from its original fallthrough successor
+# (such as a funclet falling through to a parent-scope non-funclet EH pad).
+
+--- |
+  declare i32 @__C_specific_handler(...)
+  define void @fallthrough_to_ehpad() personality ptr @__C_specific_handler {
+    ret void
+  }
+...
+---
+name: fallthrough_to_ehpad
+hasEHScopes: true
+hasEHFunclets: true
+tracksRegLiveness: false
+body: |
+  bb.0:
+    successors: %bb.1, %bb.3
+    JMP_1 %bb.3
+
+  bb.1 (ehscope-entry, ehfunclet-entry, landing-pad):
+    successors: %bb.2
+    ; Falls through to non-funclet EH pad bb.2, which belongs to parent scope 0
+    ; and will be sorted before funclet bb.1.
+    NOOP
+
+  bb.2 (landing-pad):
+    successors: %bb.3
+    NOOP
+
+  bb.3:
+    RET 0
+...
+
+# CHECK-LABEL: name: fallthrough_to_ehpad
+# CHECK:       bb.0:
+# CHECK:         JMP_1 %bb.3
+# CHECK:       bb.2 (landing-pad):
+# CHECK:         NOOP
+# CHECK:       bb.3:
+# CHECK:         RET 0
+# CHECK:       bb.1 (landing-pad, ehfunclet-entry, ehscope-entry):
+# CHECK:         NOOP
+# CHECK-NEXT:    JMP_1 %bb.2
