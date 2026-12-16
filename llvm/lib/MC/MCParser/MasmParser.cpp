@@ -414,6 +414,19 @@ private:
   StringMap<uint64_t> RecordFieldMasks;
   StringMap<unsigned> RecordWidths;
 
+  struct ProcedureSymbol {
+    std::string Name;
+    MCSymbol *Symbol;
+  };
+  struct ProcedureContext {
+    StringMap<ProcedureSymbol> Symbols;
+    SmallVector<std::string, 4> SymbolOrder;
+  };
+  SmallVector<ProcedureContext, 1> ProcedureContexts;
+  SmallVector<ProcedureSymbol, 8> PendingGlobalLabels;
+
+  MCSymbol *getProcedureSymbol(StringRef Name, bool IsDefinition);
+  void resolvePendingGlobalLabels();
   MCSymbol *lookupSymbolCaseAware(StringRef Name);
   unsigned findEnclosingSourceBuffer(SMLoc &Loc) const;
   bool expandTextMacrosInString(StringRef Body, SMLoc Loc,
@@ -532,6 +545,11 @@ public:
   bool isCaseSensitiveIdentifiers() const override {
     return CaseSensitiveIdentifiers;
   }
+
+  void enterProcedure(MCSymbol *Symbol, StringRef DisplayName,
+                      SMLoc Loc) override;
+
+  void exitProcedure() override;
 
   bool defineMacro(StringRef Name, StringRef Value) override;
 
@@ -1084,6 +1102,111 @@ unsigned MasmParser::findEnclosingSourceBuffer(SMLoc &Loc) const {
   }
   return Buffer;
 }
+
+MCSymbol *MasmParser::getProcedureSymbol(StringRef Name, bool IsDefinition) {
+  if (ProcedureContexts.empty()) {
+    if (!IsDefinition) {
+      if (MCSymbol *Global = lookupSymbolCaseAware(Name))
+        return Global;
+    }
+    return getContext().parseSymbol(Name);
+  }
+
+  ProcedureContext &Procedure = ProcedureContexts.back();
+  std::string Key = identifierKey(Name);
+  auto Local = Procedure.Symbols.find(Key);
+  if (Local != Procedure.Symbols.end())
+    return Local->getValue().Symbol;
+
+  if (!IsDefinition) {
+    // Check enclosing procedures from innermost to outermost before global
+    // scope so nested PROCs resolve labels in their enclosing PROC.
+    for (size_t I = ProcedureContexts.size() - 1; I > 0; --I) {
+      auto Enclosing = ProcedureContexts[I - 1].Symbols.find(Key);
+      if (Enclosing != ProcedureContexts[I - 1].Symbols.end())
+        return Enclosing->getValue().Symbol;
+    }
+    if (MCSymbol *Global = lookupSymbolCaseAware(Name)) {
+      if (Global->isDefined() || Global->isVariable() ||
+          isCOFFSymbolExternal(Ctx, Global))
+        return Global;
+    }
+  }
+
+  // When emitting an object file, procedure-local labels must be temporary so
+  // they are not emitted into the COFF symbol table (matching ml/ml64 and
+  // avoiding malformed undefined STATIC symbols when aliased at ENDP).
+  MCSymbol *Symbol = getStreamer().getAssemblerPtr()
+                         ? getContext().createTempSymbol()
+                         : getContext().createLocalSymbol(Name);
+  if (Procedure.Symbols.try_emplace(Key, ProcedureSymbol{Name.str(), Symbol})
+          .second)
+    Procedure.SymbolOrder.push_back(Key);
+  return Symbol;
+}
+
+void MasmParser::enterProcedure(MCSymbol *Symbol, StringRef DisplayName,
+                                SMLoc Loc) {
+  ProcedureContexts.emplace_back();
+}
+
+void MasmParser::exitProcedure() {
+  assert(!ProcedureContexts.empty() && "exiting procedure outside PROC block");
+  ProcedureContext Closing = std::move(ProcedureContexts.back());
+  ProcedureContexts.pop_back();
+  for (const std::string &Key : Closing.SymbolOrder) {
+    auto EntryIt = Closing.Symbols.find(Key);
+    if (EntryIt == Closing.Symbols.end())
+      continue;
+    ProcedureSymbol &Local = EntryIt->getValue();
+    if (!Local.Symbol->isUndefined())
+      continue;
+
+    if (!ProcedureContexts.empty()) {
+      ProcedureContext &Parent = ProcedureContexts.back();
+      auto [ParentIt, Inserted] =
+          Parent.Symbols.try_emplace(Key, std::move(Local));
+      if (Inserted) {
+        Parent.SymbolOrder.push_back(Key);
+      } else {
+        const MCExpr *Target =
+            MCSymbolRefExpr::create(ParentIt->getValue().Symbol, getContext());
+        if (getStreamer().getAssemblerPtr())
+          Out.emitAssignment(Local.Symbol, Target);
+        else
+          Local.Symbol->setVariableValue(Target);
+      }
+      continue;
+    }
+
+    if (MCSymbol *Global = lookupSymbolCaseAware(Local.Name)) {
+      if (Global->isDefined() || Global->isVariable() ||
+          isCOFFSymbolExternal(Ctx, Global)) {
+        const MCExpr *Target = MCSymbolRefExpr::create(Global, getContext());
+        if (getStreamer().getAssemblerPtr())
+          Out.emitAssignment(Local.Symbol, Target);
+        else
+          Local.Symbol->setVariableValue(Target);
+        continue;
+      }
+    }
+    PendingGlobalLabels.push_back(std::move(Local));
+  }
+}
+
+void MasmParser::resolvePendingGlobalLabels() {
+  for (const ProcedureSymbol &Pending : PendingGlobalLabels) {
+    MCSymbol *Global = lookupSymbolCaseAware(Pending.Name);
+    if (!Global)
+      Global = getContext().parseSymbol(Pending.Name);
+    const MCExpr *Target = MCSymbolRefExpr::create(Global, getContext());
+    if (getStreamer().getAssemblerPtr())
+      Out.emitAssignment(Pending.Symbol, Target);
+    else
+      Pending.Symbol->setVariableValue(Target);
+  }
+  PendingGlobalLabels.clear();
+}
 void MasmParser::printMacroInstantiations() {
   // Print the active macro instantiation stack.
   for (std::vector<MacroInstantiation *>::const_reverse_iterator
@@ -1348,6 +1471,12 @@ bool MasmParser::Run(bool NoInitialTextSection, bool NoFinalize) {
       TheCondState.Ignore != StartingCondState.Ignore)
     printError(getTok().getLoc(), "unmatched .ifs or .elses");
 
+  // Close any open PROC contexts before finalizing so unresolved
+  // procedure-local references bind to globals.
+  while (!ProcedureContexts.empty())
+    exitProcedure();
+  resolvePendingGlobalLabels();
+
   // Check to see that all assembler local symbols were actually defined.
   // Targets that don't do subsections via symbols may not want this, though,
   // so conservatively exclude them. Only do this if we're finalizing, though,
@@ -1610,7 +1739,10 @@ bool MasmParser::parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc,
       auto VarIt = Variables.find(identifierKey(SymbolName));
       if (VarIt != Variables.end())
         SymbolName = VarIt->second.Name;
-      Sym = getContext().parseSymbol(SymbolName);
+      if (VarIt != Variables.end())
+        Sym = getContext().parseSymbol(SymbolName);
+      else
+        Sym = getProcedureSymbol(SymbolName, /*IsDefinition=*/false);
     }
 
     // If this is an absolute variable reference, substitute it now to preserve
@@ -2070,13 +2202,19 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
 
   // Check for a label.
   //   ::= identifier ':'
+  //   ::= identifier '::'
   //   ::= number ':'
   if (Lexer.is(AsmToken::Colon) && getTargetParser().isLabel(ID)) {
     if (checkForValidSection())
       return true;
 
-    // identifier ':'   -> Label.
+    bool IsGlobal = peekTok(false).is(AsmToken::Colon);
+
+    // identifier ':'   -> procedure-local label.
+    // identifier '::'  -> global label.
     Lex();
+    if (IsGlobal)
+      Lex();
 
     // Diagnose attempt to use '.' as a label.
     if (IDVal == ".")
@@ -2100,8 +2238,33 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
     // Handle directional local labels
     if (IDVal == "@@") {
       Sym = Ctx.createDirectionalLocalSymbol(0);
+    } else if (IsGlobal) {
+      if (!ProcedureContexts.empty()) {
+        auto LocalIt =
+            ProcedureContexts.back().Symbols.find(identifierKey(IDVal));
+        if (LocalIt != ProcedureContexts.back().Symbols.end() &&
+            LocalIt->getValue().Symbol->isDefined())
+          return Error(IDLoc, "symbol '" + IDVal + "' is already defined");
+      }
+      if (MCSymbol *Existing = lookupSymbolCaseAware(IDVal)) {
+        if (Existing->isDefined() || Existing->isVariable() ||
+            isCOFFSymbolExternal(Ctx, Existing))
+          return Error(IDLoc, "symbol '" + IDVal + "' is already defined");
+        Sym = Existing;
+      } else {
+        Sym = getContext().parseSymbol(IDVal);
+      }
     } else {
-      Sym = getContext().parseSymbol(IDVal);
+      if (!ProcedureContexts.empty()) {
+        if (MCSymbol *Global = lookupSymbolCaseAware(IDVal)) {
+          if (Global->isDefined() || Global->isVariable() ||
+              isCOFFSymbolExternal(Ctx, Global))
+            return Error(IDLoc, "symbol '" + IDVal + "' is already defined");
+        }
+      }
+      Sym = getProcedureSymbol(IDVal, /*IsDefinition=*/true);
+      if (Sym->isDefined())
+        return Error(IDLoc, "symbol '" + IDVal + "' is already defined");
     }
 
     // End of Labels should be treated as end of line for lexing
