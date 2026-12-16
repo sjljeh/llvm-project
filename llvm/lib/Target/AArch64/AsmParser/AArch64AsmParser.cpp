@@ -32,6 +32,7 @@
 #include "llvm/MC/MCInst.h"
 #include "llvm/MC/MCLinkerOptimizationHint.h"
 #include "llvm/MC/MCObjectFileInfo.h"
+#include "llvm/MC/MCParser/ArmAsmParser.h"
 #include "llvm/MC/MCParser/AsmLexer.h"
 #include "llvm/MC/MCParser/MCAsmParser.h"
 #include "llvm/MC/MCParser/MCAsmParserExtension.h"
@@ -2983,12 +2984,12 @@ MCRegister AArch64AsmParser::matchRegisterNameAlias(StringRef Name,
     // That's more consistent since register names are case insensitive, and
     // it's how the original entry was passed in from MC/MCParser/AsmParser.
     auto Entry = RegisterReqs.find(Name.lower());
-    if (Entry == RegisterReqs.end())
-      return MCRegister();
-
-    // set Reg if the match is the right kind of register
-    if (Kind == Entry->getValue().first)
-      Reg = Entry->getValue().second;
+    if (Entry != RegisterReqs.end()) {
+      // set Reg if the match is the right kind of register
+      if (Kind == Entry->getValue().first)
+        Reg = Entry->getValue().second;
+      return Reg;
+    }
   }
   return Reg;
 }
@@ -3017,8 +3018,21 @@ ParseStatus AArch64AsmParser::tryParseScalarRegister(MCRegister &RegNum) {
   if (Tok.isNot(AsmToken::Identifier))
     return ParseStatus::NoMatch;
 
-  std::string lowerCase = Tok.getString().lower();
-  MCRegister Reg = matchRegisterNameAlias(lowerCase, RegKind::Scalar);
+  MCRegister Reg;
+  // In ARMASM mode, check case-sensitive SN/DN/QN aliases before built-in
+  // names so `d0 DN d15` shadows `d0` while leaving `D0` as built-in `d0`.
+  if (const auto *ArmP = dyn_cast<MCArmAsmParser>(&getParser())) {
+    if (auto Alias = ArmP->lookUpRegisterAlias(Tok.getString())) {
+      if (Alias->Class == 's' || Alias->Class == 'd' || Alias->Class == 'q') {
+        std::string RegStr;
+        RegStr.push_back(Alias->Class);
+        RegStr += utostr(Alias->Number);
+        Reg = MatchRegisterName(RegStr);
+      }
+    }
+  }
+  if (!Reg)
+    Reg = matchRegisterNameAlias(Tok.getString().lower(), RegKind::Scalar);
   if (!Reg)
     return ParseStatus::NoMatch;
 
@@ -4309,7 +4323,20 @@ ParseStatus AArch64AsmParser::tryParseVectorRegister(MCRegister &Reg,
   // a '.'.
   size_t Start = 0, Next = Name.find('.');
   StringRef Head = Name.slice(Start, Next);
-  MCRegister RegNum = matchRegisterNameAlias(Head, MatchKind);
+  MCRegister RegNum;
+  if (const auto *ArmP = dyn_cast<MCArmAsmParser>(&getParser())) {
+    if (auto Alias = ArmP->lookUpRegisterAlias(Head)) {
+      if (MatchKind == RegKind::NeonVector &&
+          (Alias->Class == 'v' ||
+           (Next != StringRef::npos &&
+            (Alias->Class == 'q' || Alias->Class == 'd' ||
+             Alias->Class == 's')))) {
+        RegNum = MatchNeonVectorRegName("v" + utostr(Alias->Number));
+      }
+    }
+  }
+  if (!RegNum)
+    RegNum = matchRegisterNameAlias(Head, MatchKind);
 
   if (RegNum) {
     if (Next != StringRef::npos) {
@@ -4318,6 +4345,18 @@ ParseStatus AArch64AsmParser::tryParseVectorRegister(MCRegister &Reg,
         return TokError("invalid vector kind qualifier");
     }
     Lex(); // Eat the register token.
+
+    // In ARMASM mode, bar-quoted vector aliases like `|myv|.4s` lex as `|myv|`
+    // followed by a separate `.4s` identifier token.
+    if (Next == StringRef::npos && getParser().isParsingArmAsm() &&
+        getTok().is(AsmToken::Identifier) &&
+        getTok().getString().starts_with('.')) {
+      StringRef Suffix = getTok().getString();
+      if (!isValidVectorKind(Suffix, MatchKind))
+        return TokError("invalid vector kind qualifier");
+      Kind = Suffix;
+      Lex();
+    }
 
     Reg = RegNum;
     return ParseStatus::Success;
@@ -4418,7 +4457,7 @@ bool AArch64AsmParser::parseSymbolicImmVal(const MCExpr *&ImmVal) {
   bool HasELFModifier = false;
   AArch64::Specifier RefKind;
   SMLoc Loc = getLexer().getLoc();
-  if (parseOptionalToken(AsmToken::Colon)) {
+  if (!getParser().isParsingArmAsm() && parseOptionalToken(AsmToken::Colon)) {
     HasELFModifier = true;
 
     if (getTok().isNot(AsmToken::Identifier))
@@ -5001,6 +5040,17 @@ bool AArch64AsmParser::parseOperand(OperandVector &Operands, bool isCondCode,
     return parseOperand(Operands, false, false);
   }
   case AsmToken::LCurly: {
+    if (getParser().isParsingArmAsm() &&
+        getLexer().peekTok().is(AsmToken::Identifier) &&
+        getLexer().peekTok().getString().equals_insensitive("PC")) {
+      S = getLoc();
+      const MCExpr *Expr;
+      if (getParser().parseExpression(Expr))
+        return true;
+      E = SMLoc::getFromPointer(getLoc().getPointer() - 1);
+      Operands.push_back(AArch64Operand::CreateImm(Expr, S, E, getContext()));
+      return false;
+    }
     if (!parseNeonVectorList(Operands))
       return false;
 
@@ -5044,6 +5094,30 @@ bool AArch64AsmParser::parseOperand(OperandVector &Operands, bool isCondCode,
       return false;
     }
 
+    // Check Microsoft ARMASM register-based MAP/FIELD memory operands.
+    if (const auto *ArmP = dyn_cast<MCArmAsmParser>(&getParser())) {
+      if (auto Field = ArmP->lookUpBasedField(getTok().getString())) {
+        MCRegister BaseReg =
+            matchRegisterNameAlias(Field->BaseRegister.lower(), RegKind::Scalar);
+        if (BaseReg) {
+          SMLoc Loc = getLoc();
+          SMLoc End = getTok().getEndLoc();
+          Lex(); // Eat field identifier.
+          Operands.push_back(
+              AArch64Operand::CreateToken("[", Loc, getContext()));
+          Operands.push_back(AArch64Operand::CreateReg(
+              BaseReg, RegKind::Scalar, Loc, End, getContext()));
+          if (Field->Offset != 0)
+            Operands.push_back(AArch64Operand::CreateImm(
+                MCConstantExpr::create(Field->Offset, getContext()), Loc, End,
+                getContext()));
+          Operands.push_back(
+              AArch64Operand::CreateToken("]", End, getContext()));
+          return false;
+        }
+      }
+    }
+
     // See if this is a "mul vl" decoration or "mul #<int>" operand used
     // by SVE instructions.
     if (!parseOptionalMulOperand(Operands))
@@ -5074,6 +5148,28 @@ bool AArch64AsmParser::parseOperand(OperandVector &Operands, bool isCondCode,
       if (getParser().parsePrimaryExpr(Term, E))
         return true;
       IdVal = MCBinaryExpr::create(*Opcode, IdVal, Term, getContext());
+    }
+    // In Microsoft ARMASM, bare symbolic offsets on add/sub or inside `[base,
+    // sym]` implicitly select a PAGEOFFSET_12A/12L (:lo12:) relocation.
+    if (getParser().isParsingArmAsm() && !isa<MCConstantExpr>(IdVal) &&
+        !isa<MCSpecifierExpr>(IdVal)) {
+      int BracDepth = 0;
+      for (const auto &OpPtr : Operands) {
+        auto &AO = static_cast<const AArch64Operand &>(*OpPtr);
+        if (AO.isToken()) {
+          if (AO.getToken() == "[")
+            ++BracDepth;
+          else if (AO.getToken() == "]")
+            --BracDepth;
+        }
+      }
+      bool IsAddSubImmPos =
+          Operands.size() == 3 &&
+          (Mnemonic == "add" || Mnemonic == "adds" || Mnemonic == "sub" ||
+           Mnemonic == "subs");
+      if (BracDepth > 0 || IsAddSubImmPos)
+        IdVal =
+            MCSpecifierExpr::create(IdVal, AArch64::S_LO12, getContext());
     }
     Operands.push_back(AArch64Operand::CreateImm(IdVal, S, E, getContext()));
 
@@ -5514,23 +5610,44 @@ bool AArch64AsmParser::validateInstruction(MCInst &Inst, SMLoc &IDLoc,
   // On ARM64EC, only valid registers may be used. Warn against using
   // explicitly disallowed registers.
   if (IsWindowsArm64EC) {
+    auto *ArmP = dyn_cast<MCArmAsmParser>(&getParser());
     for (unsigned i = 0; i < Inst.getNumOperands(); ++i) {
       if (Inst.getOperand(i).isReg()) {
         MCRegister Reg = Inst.getOperand(i).getReg();
-        // At this point, vector registers are matched to their
-        // appropriately sized alias.
-        if ((Reg == AArch64::W13 || Reg == AArch64::X13) ||
+        if (!Reg)
+          continue;
+        // At this point, vector registers are matched to their appropriately
+        // sized alias or multi-register tuple (e.g. Q15_Q16 for LD1/ST1).
+        bool IsDisallowedGPR =
+            (Reg == AArch64::W13 || Reg == AArch64::X13) ||
             (Reg == AArch64::W14 || Reg == AArch64::X14) ||
             (Reg == AArch64::W23 || Reg == AArch64::X23) ||
             (Reg == AArch64::W24 || Reg == AArch64::X24) ||
-            (Reg == AArch64::W28 || Reg == AArch64::X28) ||
-            (Reg >= AArch64::Q16 && Reg <= AArch64::Q31) ||
-            (Reg >= AArch64::D16 && Reg <= AArch64::D31) ||
-            (Reg >= AArch64::S16 && Reg <= AArch64::S31) ||
-            (Reg >= AArch64::H16 && Reg <= AArch64::H31) ||
-            (Reg >= AArch64::B16 && Reg <= AArch64::B31)) {
-          Warning(IDLoc, "register " + Twine(RI->getName(Reg)) +
-                             " is disallowed on ARM64EC.");
+            (Reg == AArch64::W28 || Reg == AArch64::X28);
+        MCRegister DisallowedNeonReg;
+        if (!IsDisallowedGPR) {
+          for (MCPhysReg SubReg : RI->subregs_inclusive(Reg)) {
+            if ((SubReg >= AArch64::Q16 && SubReg <= AArch64::Q31) ||
+                (SubReg >= AArch64::D16 && SubReg <= AArch64::D31) ||
+                (SubReg >= AArch64::S16 && SubReg <= AArch64::S31) ||
+                (SubReg >= AArch64::H16 && SubReg <= AArch64::H31) ||
+                (SubReg >= AArch64::B16 && SubReg <= AArch64::B31)) {
+              DisallowedNeonReg = SubReg;
+              break;
+            }
+          }
+        }
+        if (IsDisallowedGPR || DisallowedNeonReg) {
+          MCRegister WarnReg = IsDisallowedGPR ? Reg : DisallowedNeonReg;
+          if (ArmP) {
+            ArmP->emitArmWarning(
+                IsDisallowedGPR ? 4253 : 4265,
+                "register " + Twine(RI->getName(WarnReg)) +
+                    " is disallowed on ARM64EC");
+          } else {
+            Warning(IDLoc, "register " + Twine(RI->getName(WarnReg)) +
+                               " is disallowed on ARM64EC.");
+          }
         }
       }
     }
@@ -6500,6 +6617,40 @@ bool AArch64AsmParser::matchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
 
   StringRef Tok = Op.getToken();
   unsigned NumOperands = Operands.size();
+
+  // Lower ARMASM `ADRL Xd, sym` cleanly to `ADRP Xd, sym` + `ADD Xd, Xd,
+  // :lo12:sym` without any cross-statement parser state.
+  if (getParser().isParsingArmAsm() && Tok == "adrl" && NumOperands == 3) {
+    auto &RegOp = static_cast<AArch64Operand &>(*Operands[1]);
+    auto &SymOp = static_cast<AArch64Operand &>(*Operands[2]);
+    if (!RegOp.isScalarReg() ||
+        !getAArch64MCRegisterClass(AArch64::GPR64RegClassID)
+             .contains(RegOp.getReg()) ||
+        !SymOp.isImm())
+      return Error(IDLoc, "invalid operands for ADRL");
+
+    MCRegister DstReg = RegOp.getReg();
+    const MCExpr *TargetExpr = SymOp.getImm();
+
+    MCInst AdrpInst;
+    AdrpInst.setOpcode(AArch64::ADRP);
+    AdrpInst.addOperand(MCOperand::createReg(DstReg));
+    AdrpInst.addOperand(MCOperand::createExpr(TargetExpr));
+    SmallVector<SMLoc, 4> Locs = {RegOp.getStartLoc(), SymOp.getStartLoc()};
+    if (validateInstruction(AdrpInst, IDLoc, Locs))
+      return true;
+    Out.emitInstruction(AdrpInst, getSTI());
+
+    MCInst AddInst;
+    AddInst.setOpcode(AArch64::ADDXri);
+    AddInst.addOperand(MCOperand::createReg(DstReg));
+    AddInst.addOperand(MCOperand::createReg(DstReg));
+    AddInst.addOperand(MCOperand::createExpr(
+        MCSpecifierExpr::create(TargetExpr, AArch64::S_LO12, getContext())));
+    AddInst.addOperand(MCOperand::createImm(0));
+    Out.emitInstruction(AddInst, getSTI());
+    return false;
+  }
 
   if (NumOperands == 4 && Tok == "lsl") {
     AArch64Operand &Op2 = static_cast<AArch64Operand &>(*Operands[2]);

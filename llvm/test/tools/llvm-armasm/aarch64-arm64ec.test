@@ -1,0 +1,35 @@
+; RUN: split-file %s %t
+; RUN: llvm-armasm64 -machine arm64ec -guard:ehcont -funcOverride:my_func %t/ec.asm -o %t/ec.obj 2>&1 | FileCheck %s --check-prefix=WARN
+; RUN: llvm-readobj --file-header --coff-directives --symbols %t/ec.obj | FileCheck %s --check-prefix=OBJ
+; RUN: llvm-armasm64 -machine arm64ec -ignore 4253 -ignore 4265 %t/ec.asm -o %t/ec2.obj 2>&1 | count 0
+
+;--- ec.asm
+    AREA |.text|, CODE, READONLY
+    EXPORT |#ec_fn|
+|#ec_fn| PROC
+    mov x23, x0
+    mov x24, x1
+    mov x28, x2
+    fadd v16.4s, v0.4s, v1.4s
+    ld1 {v15.16b, v16.16b}, [x0]
+    ld1 {v16.16b, v17.16b}, [x0]
+    ld1 {v31.16b, v0.16b}, [x0]
+    ret
+    ENDP
+    END
+
+; WARN: warning A4253: register X23 is disallowed on ARM64EC
+; WARN: warning A4253: register X24 is disallowed on ARM64EC
+; WARN: warning A4253: register X28 is disallowed on ARM64EC
+; WARN: warning A4265: register Q16 is disallowed on ARM64EC
+; WARN: warning A4265: register Q16 is disallowed on ARM64EC
+; WARN: warning A4265: register Q16 is disallowed on ARM64EC
+; WARN: warning A4265: register Q31 is disallowed on ARM64EC
+
+; OBJ:      Machine: IMAGE_FILE_MACHINE_ARM64EC (0xA641)
+; OBJ:      Name: @feat.00
+; OBJ-NEXT: Value: 16400
+; OBJ:      Name: my_func_$fo_default$
+; OBJ:      Name: my_func_$fo$
+; OBJ:      Name: #ec_fn
+; OBJ:      Directive(s):  /ALTERNATENAME:my_func_$fo$=my_func_$fo_default$
