@@ -21,8 +21,10 @@
 #include "llvm/Demangle/StringViewExtras.h"
 #include "llvm/Demangle/Utility.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstring>
 #include <optional>
 #include <string_view>
 #include <tuple>
@@ -46,6 +48,30 @@ struct ThisParamTypeNode : public TypeNode {
   }
 
   TypeNode *Inner = nullptr;
+};
+
+struct FloatLiteralNode : public Node {
+  explicit FloatLiteralNode(double Value)
+      : Node(NodeKind::Unknown), Value(Value) {}
+
+  void output(OutputBuffer &OB, OutputFlags) const override {
+    // Match MSVC undname's "%f" fixed-point formatting (6 fractional digits).
+    // The buffer exceeds the worst-case IEEE-754 double width (~318 bytes:
+    // sign + 309 integer digits + '.' + 6 fractional digits + NUL); normalize
+    // any locale-specific decimal comma to '.'.
+    char Buf[512];
+    int Len = std::snprintf(Buf, sizeof(Buf), "%f", Value);
+    if (Len > 0) {
+      size_t CopyLen = std::min(static_cast<size_t>(Len), sizeof(Buf) - 1);
+      for (size_t I = 0; I < CopyLen; ++I) {
+        if (Buf[I] == ',')
+          Buf[I] = '.';
+      }
+      OB << std::string_view(Buf, CopyLen);
+    }
+  }
+
+  double Value = 0.0;
 };
 
 } // namespace
@@ -2356,55 +2382,22 @@ Demangler::demangleFunctionParameterList(std::string_view &MangledName,
 
 NodeArrayNode *
 Demangler::demangleTemplateParameterList(std::string_view &MangledName) {
-  NodeList *Head = nullptr;
-  NodeList **Current = &Head;
-  size_t Count = 0;
-
-  while (!llvm::itanium_demangle::starts_with(MangledName, '@')) {
-    if (consumeFront(MangledName, "$S") || consumeFront(MangledName, "$$V") ||
-        consumeFront(MangledName, "$$$V") || consumeFront(MangledName, "$$Z")) {
-      // parameter pack separator
-      continue;
+  constexpr unsigned MaxNTTPDepth = 256;
+  auto ParseNTTP = [&](auto &Self, bool HasDollar, unsigned Depth) -> Node * {
+    if (Depth >= MaxNTTPDepth || MangledName.empty()) {
+      Error = true;
+      return nullptr;
     }
 
-    ++Count;
-
-    // Template parameter lists don't participate in back-referencing.
-    *Current = Arena.alloc<NodeList>();
-
-    NodeList &TP = **Current;
-
-    // <auto-nttp> ::= $ M <type> <nttp>
-    const bool IsAutoNTTP = consumeFront(MangledName, "$M");
-    if (IsAutoNTTP) {
-      // The deduced type of the auto NTTP parameter isn't printed so
-      // we want to ignore the AST created from demangling the type.
-      //
-      // TODO: Avoid the extra allocations to the bump allocator in this case.
-      (void)demangleType(MangledName, QualifierMangleMode::Drop);
-      if (Error)
-        return nullptr;
-    }
-
-    TemplateParameterReferenceNode *TPRN = nullptr;
-    if (consumeFront(MangledName, "$$Y")) {
-      // Template alias
-      TP.N = demangleFullyQualifiedTypeName(MangledName);
-    } else if (consumeFront(MangledName, "$$B")) {
-      // Array
-      TP.N = demangleType(MangledName, QualifierMangleMode::Drop);
-    } else if (consumeFront(MangledName, "$$C")) {
-      // Type has qualifiers.
-      TP.N = demangleType(MangledName, QualifierMangleMode::Mangle);
-    } else if (startsWith(MangledName, "$1", "1", !IsAutoNTTP) ||
-               startsWith(MangledName, "$H", "H", !IsAutoNTTP) ||
-               startsWith(MangledName, "$I", "I", !IsAutoNTTP) ||
-               startsWith(MangledName, "$J", "J", !IsAutoNTTP)) {
-      // Pointer to member
-      TP.N = TPRN = Arena.alloc<TemplateParameterReferenceNode>();
+    if (startsWith(MangledName, "$1", "1", HasDollar) ||
+        startsWith(MangledName, "$H", "H", HasDollar) ||
+        startsWith(MangledName, "$I", "I", HasDollar) ||
+        startsWith(MangledName, "$J", "J", HasDollar)) {
+      // Pointer to member or symbol
+      auto *TPRN = Arena.alloc<TemplateParameterReferenceNode>();
       TPRN->IsMemberPointer = true;
 
-      if (!IsAutoNTTP)
+      if (HasDollar)
         MangledName.remove_prefix(1); // Remove leading '$'
 
       // 1 - single inheritance       <name>
@@ -2441,20 +2434,30 @@ Demangler::demangleTemplateParameterList(std::string_view &MangledName) {
       default:
         DEMANGLE_UNREACHABLE;
       }
+      if (Error)
+        return nullptr;
       TPRN->Affinity = PointerAffinity::Pointer;
       TPRN->Symbol = S;
-    } else if (llvm::itanium_demangle::starts_with(MangledName, "$E?")) {
-      consumeFront(MangledName, "$E");
+      return TPRN;
+    }
+
+    if (startsWith(MangledName, "$E?", "E?", HasDollar)) {
+      consumeFront(MangledName, "$E", "E", HasDollar);
       // Reference to symbol
-      TP.N = TPRN = Arena.alloc<TemplateParameterReferenceNode>();
+      auto *TPRN = Arena.alloc<TemplateParameterReferenceNode>();
       TPRN->Symbol = parse(MangledName);
+      if (Error)
+        return nullptr;
       TPRN->Affinity = PointerAffinity::Reference;
-    } else if (startsWith(MangledName, "$F", "F", !IsAutoNTTP) ||
-               startsWith(MangledName, "$G", "G", !IsAutoNTTP)) {
-      TP.N = TPRN = Arena.alloc<TemplateParameterReferenceNode>();
+      return TPRN;
+    }
+
+    if (startsWith(MangledName, "$F", "F", HasDollar) ||
+        startsWith(MangledName, "$G", "G", HasDollar)) {
+      auto *TPRN = Arena.alloc<TemplateParameterReferenceNode>();
 
       // Data member pointer.
-      if (!IsAutoNTTP)
+      if (HasDollar)
         MangledName.remove_prefix(1); // Remove leading '$'
       char InheritanceSpecifier = MangledName.front();
       MangledName.remove_prefix(1);
@@ -2473,16 +2476,102 @@ Demangler::demangleTemplateParameterList(std::string_view &MangledName) {
       default:
         DEMANGLE_UNREACHABLE;
       }
+      if (Error)
+        return nullptr;
       TPRN->IsMemberPointer = true;
+      return TPRN;
+    }
 
-    } else if (consumeFront(MangledName, "$0", "0", !IsAutoNTTP)) {
+    if (consumeFront(MangledName, "$0", "0", HasDollar)) {
       // Integral non-type template parameter
       bool IsNegative = false;
       uint64_t Value = 0;
       std::tie(Value, IsNegative) = demangleNumber(MangledName);
+      if (Error)
+        return nullptr;
+      return Arena.alloc<IntegerLiteralNode>(Value, IsNegative);
+    }
 
-      TP.N = Arena.alloc<IntegerLiteralNode>(Value, IsNegative);
-    } else {
+    if (consumeFront(MangledName, "$A", "A", HasDollar)) {
+      // C++20 float non-type template parameter (32-bit IEEE-754 bits)
+      uint64_t Bits = demangleUnsigned(MangledName);
+      if (Error || Bits > UINT32_MAX) {
+        Error = true;
+        return nullptr;
+      }
+      uint32_t Bits32 = static_cast<uint32_t>(Bits);
+      float Val = 0.0f;
+      std::memcpy(&Val, &Bits32, sizeof(Val));
+      return Arena.alloc<FloatLiteralNode>(static_cast<double>(Val));
+    }
+
+    if (consumeFront(MangledName, "$B", "B", HasDollar)) {
+      // C++20 double non-type template parameter (64-bit IEEE-754 bits)
+      uint64_t Bits = demangleUnsigned(MangledName);
+      if (Error)
+        return nullptr;
+      double Val = 0.0;
+      std::memcpy(&Val, &Bits, sizeof(Val));
+      return Arena.alloc<FloatLiteralNode>(Val);
+    }
+
+    return nullptr;
+  };
+
+  NodeList *Head = nullptr;
+  NodeList **Current = &Head;
+  size_t Count = 0;
+
+  while (!llvm::itanium_demangle::starts_with(MangledName, '@')) {
+    if (MangledName.empty()) {
+      Error = true;
+      return nullptr;
+    }
+    if (consumeFront(MangledName, "$S") || consumeFront(MangledName, "$$V") ||
+        consumeFront(MangledName, "$$$V") || consumeFront(MangledName, "$$Z")) {
+      // parameter pack separator
+      continue;
+    }
+
+    ++Count;
+
+    // Template parameter lists don't participate in back-referencing.
+    *Current = Arena.alloc<NodeList>();
+
+    NodeList &TP = **Current;
+
+    // <auto-nttp> ::= $ M <type> <nttp>
+    const bool IsAutoNTTP = consumeFront(MangledName, "$M");
+    if (IsAutoNTTP) {
+      // The deduced type of the auto NTTP parameter isn't printed so
+      // we want to ignore the AST created from demangling the type.
+      //
+      // TODO: Avoid the extra allocations to the bump allocator in this case.
+      if (consumeFront(MangledName, "$$C"))
+        (void)demangleType(MangledName, QualifierMangleMode::Mangle);
+      else
+        (void)demangleType(MangledName, QualifierMangleMode::Drop);
+      if (Error)
+        return nullptr;
+    }
+
+    if (IsAutoNTTP) {
+      TP.N = ParseNTTP(ParseNTTP, /*HasDollar=*/false, /*Depth=*/0);
+      if (!TP.N)
+        Error = true;
+    } else if (consumeFront(MangledName, "$$Y")) {
+      // Template alias
+      TP.N = demangleFullyQualifiedTypeName(MangledName);
+    } else if (consumeFront(MangledName, "$$B")) {
+      // Array
+      TP.N = demangleType(MangledName, QualifierMangleMode::Drop);
+    } else if (consumeFront(MangledName, "$$C")) {
+      // Type has qualifiers.
+      TP.N = demangleType(MangledName, QualifierMangleMode::Mangle);
+    } else if (Node *NTTP =
+                   ParseNTTP(ParseNTTP, /*HasDollar=*/true, /*Depth=*/0)) {
+      TP.N = NTTP;
+    } else if (!Error) {
       TP.N = demangleType(MangledName, QualifierMangleMode::Drop);
     }
     if (Error)
