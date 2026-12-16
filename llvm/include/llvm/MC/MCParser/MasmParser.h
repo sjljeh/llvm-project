@@ -51,7 +51,9 @@ struct MasmFrameVar {
 
 /// Options controlling MASM parser behavior.
 struct MasmParserOptions {
-  bool CaseSensitiveIdentifiers = false;
+  MasmCaseMap CaseMap = MasmCaseMap::NotPublic;
+  MasmCallingConv DefaultCallingConv = MasmCallingConv::None;
+  unsigned StructPacking = 1;
   MasmDebugInfoKind DebugInfo = MasmDebugInfoKind::Disabled;
   StringRef ObjectFilename;
   StringRef ToolName;

@@ -145,8 +145,40 @@ static int AssembleInput(StringRef ProgName, StringRef ToolName,
   }
 
   MasmParserOptions MasmOpts;
-  MasmOpts.CaseSensitiveIdentifiers =
-      InputArgs.hasArg(OPT_preserve_identifier_case);
+  if (const Arg *CaseArg = InputArgs.getLastArg(OPT_preserve_identifier_case,
+                                                OPT_uppercase_identifiers,
+                                                OPT_preserve_extern_case)) {
+    if (CaseArg->getOption().matches(OPT_preserve_identifier_case)) {
+      MasmOpts.CaseMap = MasmCaseMap::None;
+    } else if (CaseArg->getOption().matches(OPT_uppercase_identifiers)) {
+      MasmOpts.CaseMap = MasmCaseMap::All;
+    } else {
+      MasmOpts.CaseMap = MasmCaseMap::NotPublic;
+    }
+  }
+  if (const Arg *CCArg = InputArgs.getLastArg(
+          OPT_c_conventions, OPT_pascal_conventions, OPT_stdcall_conventions)) {
+    if (CCArg->getOption().matches(OPT_c_conventions))
+      MasmOpts.DefaultCallingConv = MasmCallingConv::C;
+    else if (CCArg->getOption().matches(OPT_pascal_conventions))
+      MasmOpts.DefaultCallingConv = MasmCallingConv::Pascal;
+    else
+      MasmOpts.DefaultCallingConv = MasmCallingConv::Stdcall;
+  }
+  if (const Arg *PackArg = InputArgs.getLastArg(OPT_structure_packing)) {
+    StringRef Val = PackArg->getValue();
+    unsigned Pack = 1;
+    if (!Val.empty()) {
+      if (Val.getAsInteger(10, Pack) ||
+          (Pack != 1 && Pack != 2 && Pack != 4 && Pack != 8 && Pack != 16)) {
+        WithColor::error(errs(), ProgName)
+            << "invalid /Zp packing alignment '" << Val
+            << "'; expected 1, 2, 4, 8, or 16\n";
+        return 1;
+      }
+    }
+    MasmOpts.StructPacking = Pack;
+  }
   if (InputArgs.getLastArgValue(OPT_filetype, "obj") == "obj") {
     MasmOpts.DebugInfo = MasmDebugInfoKind::None;
     if (InputArgs.hasArg(OPT_codeview_info))
