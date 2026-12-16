@@ -53,6 +53,9 @@
 ??$f@$2US@@PEAH1?g@@3HA@@@YAHXZ
 ; CHECK: int __cdecl f<struct S{int *:&int g}>(void)
 
+??$f@$2US@@PEAH61?g_obj@@3UObj@@Am@@@@@YAHXZ
+; CHECK: int __cdecl f<struct S{int *:&struct Obj g_obj.m}>(void)
+
 ; Array NTTPs inside struct ($3)
 ??$nttp_str@$2U?$Str@$05@@3D0GI@@0GF@@0GM@@0GM@@0GP@@0A@@@@@@YAHXZ
 ; CHECK: int __cdecl nttp_str<struct Str<6>{char{104, 101, 108, 108, 111, 0}}>(void)
@@ -69,6 +72,36 @@
 
 ??$nttp_union_nested@$7TU@@s@2UPoint@@H00@@@@YAHXZ
 ; CHECK: int __cdecl nttp_union_nested<union U{s:struct Point{int:1}}>(void)
+
+; Subobject pointer/reference NTTPs ($6 member, $C array element)
+??$nttp_ptr@$61?g_obj@@3UObj@@Am@@@@YAHXZ
+; CHECK: int __cdecl nttp_ptr<&struct Obj g_obj.m>(void)
+
+??$nttp_ptr_nested@$661?g_obj@@3UObj@@Aa@@b@@@@YAHXZ
+; CHECK: int __cdecl nttp_ptr_nested<&struct Obj g_obj.a.b>(void)
+
+??$nttp_ref_subobj@$6E?g_obj@@3UObj@@Am@@@@YAHXZ
+; CHECK: int __cdecl nttp_ref_subobj<struct Obj g_obj.m>(void)
+
+??$nttp_arr_elem@$C1?g_arr@@3PAHA00@@@YAHXZ
+; CHECK: int __cdecl nttp_arr_elem<&int *g_arr[1]>(void)
+
+; Address-of object/subobject NTTPs ($5 / 5)
+??$ta@$MUWrapPtr@@2U1@PEBH56E?g_sub@@3USub@@Ab@@@@@@YAHXZ
+; CHECK: int __cdecl ta<struct WrapPtr{int const *:&struct Sub g_sub.b}>(void)
+
+??$ta@$MUWrapBasePtr@@2U1@PEBUBase@@5E?g_sub@@3USub@@A@@@@YAHXZ
+; CHECK: int __cdecl ta<struct WrapBasePtr{struct Base const *:&struct Sub g_sub}>(void)
+
+; Template parameter object symbols (??__N2...)
+??__N2UPoint@@H00NBEAAEAAAAAAAAAAAA@@@
+; CHECK: struct Point{int:1, double:2.500000}
+
+??__N2V<lambda_1_>@@@@
+; CHECK: class <lambda_1_>{}
+
+??__N2U?$Str@$05@@3D0GI@@0GF@@0GM@@0GM@@0GP@@0A@@@@@
+; CHECK: struct Str<6>{char{104, 101, 108, 108, 111, 0}}
 
 ; Pointer-to-data-member (8) and nullptr (N) inside C++20 struct NTTPs
 ??$g_pm@$2UHasPM@@PEQInner@@H82@a@@@@@YAHXZ
