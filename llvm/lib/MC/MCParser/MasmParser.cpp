@@ -852,6 +852,7 @@ private:
     DK_STRUCT,
     DK_UNION,
     DK_RECORD,
+    DK_LABEL,
     DK_ENDS,
     DK_END,
     DK_PUSHFRAME,
@@ -1019,6 +1020,7 @@ private:
   bool parseDirectiveStruct(StringRef Directive, DirectiveKind DirKind,
                             StringRef Name, SMLoc NameLoc);
   bool parseDirectiveRecord(StringRef Name, SMLoc NameLoc);
+  bool parseDirectiveLabel(StringRef Name, SMLoc NameLoc);
   bool parseDirectiveNestedStruct(StringRef Directive, DirectiveKind DirKind);
   bool parseDirectiveEnds(StringRef Name, SMLoc NameLoc);
   bool parseDirectiveNestedEnds();
@@ -3185,6 +3187,9 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
   case DK_RECORD:
     Lex();
     return parseDirectiveRecord(IDVal, IDLoc);
+  case DK_LABEL:
+    Lex();
+    return parseDirectiveLabel(IDVal, IDLoc);
   case DK_ENDS:
     Lex();
     return parseDirectiveEnds(IDVal, IDLoc);
@@ -5140,6 +5145,82 @@ bool MasmParser::parseDirectiveNamedStructValue(const StructInfo &Structure,
   return false;
 }
 
+/// parseDirectiveLabel
+///   ::= name LABEL type
+bool MasmParser::parseDirectiveLabel(StringRef Name, SMLoc NameLoc) {
+  if (checkForValidSection())
+    return addErrorSuffix(" in 'label' directive");
+
+  StringRef TypeName;
+  SMLoc TypeLoc = getTok().getLoc();
+  if (parseIdentifier(TypeName))
+    return Error(TypeLoc, "expected type in 'label' directive");
+
+  AsmTypeInfo Type;
+  bool HasDataType = false;
+  bool IsNearOrFar = TypeName.equals_insensitive("near") ||
+                     TypeName.equals_insensitive("far") ||
+                     TypeName.equals_insensitive("near16") ||
+                     TypeName.equals_insensitive("near32") ||
+                     TypeName.equals_insensitive("far16") ||
+                     TypeName.equals_insensitive("far32") ||
+                     TypeName.equals_insensitive("proc");
+  if (IsNearOrFar && getTok().is(AsmToken::Identifier) &&
+      getTok().getIdentifier().equals_insensitive("ptr")) {
+    Lex();
+    if (getTok().is(AsmToken::Identifier))
+      Lex();
+    unsigned PtrSize = Ctx.getTargetTriple().isArch64Bit() ? 8 : 4;
+    Type.Name = PtrSize == 8 ? "qword" : "dword";
+    Type.Size = PtrSize;
+    Type.ElementSize = PtrSize;
+    Type.Length = 1;
+    HasDataType = true;
+  } else if (TypeName.equals_insensitive("ptr")) {
+    if (getTok().is(AsmToken::Identifier))
+      Lex();
+    unsigned PtrSize = Ctx.getTargetTriple().isArch64Bit() ? 8 : 4;
+    Type.Name = PtrSize == 8 ? "qword" : "dword";
+    Type.Size = PtrSize;
+    Type.ElementSize = PtrSize;
+    Type.Length = 1;
+    HasDataType = true;
+  } else if (IsNearOrFar) {
+    Type.Name = TypeName;
+  } else if (!lookUpType(TypeName, Type)) {
+    HasDataType = true;
+  } else if (unsigned ExtraSize = StringSwitch<unsigned>(TypeName)
+                                      .CaseLower("tbyte", 10)
+                                      .CaseLower("mmword", 8)
+                                      .CasesLower({"oword", "xmmword"}, 16)
+                                      .CaseLower("ymmword", 32)
+                                      .CaseLower("zmmword", 64)
+                                      .Default(0)) {
+    Type.Name = TypeName;
+    Type.Size = ExtraSize;
+    Type.ElementSize = ExtraSize;
+    Type.Length = 1;
+    HasDataType = true;
+  } else {
+    return Error(TypeLoc, "unrecognized type in 'label' directive");
+  }
+
+  if (parseEOL())
+    return addErrorSuffix(" in 'label' directive");
+
+  MCSymbol *Sym;
+  if (!ProcedureContexts.empty() &&
+      !PendingPublics.contains(identifierKey(Name)))
+    Sym = getProcedureSymbol(Name, /*IsDefinition=*/true);
+  else
+    Sym = defineDataOrLabelSymbol(Name);
+  Out.emitLabel(Sym, NameLoc);
+
+  if (HasDataType)
+    KnownType[identifierKey(Name)] = Type;
+  return false;
+}
+
 /// parseDirectiveRecord
 ///   ::= name RECORD field:width[=value] [, field:width[=value]]*
 bool MasmParser::parseDirectiveRecord(StringRef Name, SMLoc NameLoc) {
@@ -6554,6 +6635,7 @@ void MasmParser::initializeDirectiveKindMap() {
   DirectiveKindMap["real8"] = DK_REAL8;
   DirectiveKindMap["real10"] = DK_REAL10;
   DirectiveKindMap["record"] = DK_RECORD;
+  DirectiveKindMap["label"] = DK_LABEL;
   DirectiveKindMap["align"] = DK_ALIGN;
   DirectiveKindMap["even"] = DK_EVEN;
   DirectiveKindMap["org"] = DK_ORG;
