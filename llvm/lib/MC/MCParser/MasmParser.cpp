@@ -915,6 +915,7 @@ private:
     DK_EXITM,
     DK_ENDM,
     DK_PURGE,
+    DK_GOTO,
     DK_ERR,
     DK_ERRB,
     DK_ERRNB,
@@ -1095,6 +1096,7 @@ private:
 
   // macro directives
   bool parseDirectivePurgeMacro(SMLoc DirectiveLoc);
+  bool parseDirectiveGoto(SMLoc DirectiveLoc);
   bool parseDirectiveExitMacro(SMLoc DirectiveLoc, StringRef Directive,
                                std::string &Value);
   bool parseDirectiveEndMacro(StringRef Directive);
@@ -2905,6 +2907,17 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
   StringRef IDVal;
   if (Lexer.is(AsmToken::HashDirective))
     return parseCppHashLineFilenameComment(IDLoc);
+  if (Lexer.is(AsmToken::Colon) && isInsideMacroInstantiation()) {
+    if (TheCondState.Ignore) {
+      eatToEndOfStatement();
+      return false;
+    }
+    Lex(DoNotExpandMacros); // consume ':'
+    StringRef LabelName;
+    if (parseIdentifier(LabelName) || parseEOL())
+      return TokError("expected macro label name after ':'");
+    return false;
+  }
   if (Lexer.is(AsmToken::Dot)) {
     // Treat '.' as a valid identifier in this context.
     Lex();
@@ -3247,6 +3260,8 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
       return parseDirectiveEndMacro(IDVal);
     case DK_PURGE:
       return parseDirectivePurgeMacro(IDLoc);
+    case DK_GOTO:
+      return parseDirectiveGoto(IDLoc);
     case DK_END:
       return parseDirectiveEnd(IDLoc);
     case DK_ERR:
@@ -6221,6 +6236,65 @@ bool MasmParser::parseDirectivePurgeMacro(SMLoc DirectiveLoc) {
   return false;
 }
 
+/// parseDirectiveGoto
+/// ::= goto identifier
+bool MasmParser::parseDirectiveGoto(SMLoc DirectiveLoc) {
+  if (!isInsideMacroInstantiation())
+    return Error(DirectiveLoc, "GOTO directive is only valid inside a macro");
+
+  StringRef Target;
+  SMLoc TargetLoc = getTok().getLoc();
+  if (parseIdentifier(Target) || parseEOL())
+    return Error(TargetLoc, "expected label identifier in 'goto' directive");
+
+  StringRef CurBuf = SrcMgr.getMemoryBuffer(CurBuffer)->getBuffer();
+  const char *P = CurBuf.begin();
+  const char *End = CurBuf.end();
+  const char *FoundAfterLine = nullptr;
+
+  while (P < End) {
+    const char *LineStart = P;
+    while (P < End && *P != '\r' && *P != '\n')
+      ++P;
+    const char *LineEnd = P;
+    if (P < End && *P == '\r')
+      ++P;
+    if (P < End && *P == '\n')
+      ++P;
+
+    StringRef Line(LineStart, LineEnd - LineStart);
+    Line = Line.ltrim(" \t");
+    if (!Line.starts_with(":"))
+      continue;
+    Line = Line.drop_front(1).ltrim(" \t");
+    size_t IdentLen = 0;
+    while (IdentLen < Line.size() &&
+           (isAlnum(Line[IdentLen]) || Line[IdentLen] == '_' ||
+            Line[IdentLen] == '@' || Line[IdentLen] == '$' ||
+            Line[IdentLen] == '?'))
+      ++IdentLen;
+    StringRef Label = Line.take_front(IdentLen);
+    if (identifiersEqual(Label, Target)) {
+      FoundAfterLine = P;
+      break;
+    }
+  }
+
+  if (!FoundAfterLine)
+    return Error(TargetLoc, "macro label '" + Target + "' not found");
+
+  // Unwind conditional state opened inside the current macro instantiation.
+  while (TheCondStack.size() > ActiveMacros.back()->CondStackDepth) {
+    TheCondState = TheCondStack.back();
+    TheCondStack.pop_back();
+  }
+
+  jumpToLoc(SMLoc::getFromPointer(FoundAfterLine), CurBuffer,
+            EndStatementAtEOFStack.back());
+  Lexer.Lex();
+  return false;
+}
+
 bool MasmParser::parseMasmTypeSpec(AsmTypeInfo &Type, bool &HasDataType,
                                    bool AllowAbs) {
   HasDataType = false;
@@ -7348,6 +7422,7 @@ void MasmParser::initializeDirectiveKindMap() {
   DirectiveKindMap["exitm"] = DK_EXITM;
   DirectiveKindMap["endm"] = DK_ENDM;
   DirectiveKindMap["purge"] = DK_PURGE;
+  DirectiveKindMap["goto"] = DK_GOTO;
   DirectiveKindMap[".err"] = DK_ERR;
   DirectiveKindMap[".errb"] = DK_ERRB;
   DirectiveKindMap[".errnb"] = DK_ERRNB;
