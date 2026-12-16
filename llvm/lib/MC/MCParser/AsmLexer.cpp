@@ -241,7 +241,9 @@ AsmToken AsmLexer::LexIdentifier() {
       return LexFloatLiteral();
   }
 
-  while (isIdentifierChar(*CurPtr, AllowAtInIdentifier, AllowHashInIdentifier))
+  while (isIdentifierChar(*CurPtr, AllowAtInIdentifier,
+                          AllowHashInIdentifier) &&
+         (!LexArmAsm || *CurPtr != '$'))
     ++CurPtr;
 
   // Handle . as a special case.
@@ -255,7 +257,7 @@ AsmToken AsmLexer::LexIdentifier() {
 ///           C-Style Comment: /* ... */
 ///           C-style Comment: // ...
 AsmToken AsmLexer::LexSlash() {
-  if (!MAI.shouldAllowAdditionalComments()) {
+  if (LexArmAsm || !MAI.shouldAllowAdditionalComments()) {
     IsAtStartOfStatement = false;
     return AsmToken(AsmToken::Slash, StringRef(TokStart, 1));
   }
@@ -401,6 +403,72 @@ static std::string radixName(unsigned Radix) {
 ///   Hex integer: 0x[0-9a-fA-F]+ or [0x]?[0-9][0-9a-fA-F]*[hH]
 ///   Decimal integer: [1-9][0-9]*
 AsmToken AsmLexer::LexDigit() {
+  if (LexArmAsm) {
+    // Hexadecimal integer or hex float: 0x[0-9a-fA-F]+
+    if (CurPtr[-1] == '0' && (*CurPtr == 'x' || *CurPtr == 'X')) {
+      ++CurPtr;
+      const char *NumStart = CurPtr;
+      while (isHexDigit(*CurPtr))
+        ++CurPtr;
+
+      if (*CurPtr == '.' || *CurPtr == 'p' || *CurPtr == 'P')
+        return LexHexFloatLiteral(NumStart == CurPtr);
+
+      if (CurPtr == NumStart)
+        return ReturnError(TokStart, "invalid hexadecimal number");
+
+      APInt Result(128, 0);
+      if (StringRef(NumStart, CurPtr - NumStart).getAsInteger(16, Result))
+        return ReturnError(TokStart, "invalid hexadecimal number");
+
+      return intToken(StringRef(TokStart, CurPtr - TokStart), Result);
+    }
+
+    // Check for base-N literals: <base>_<digits> where base is 2..9.
+    const char *DigitEnd = CurPtr;
+    while (isDigit(*DigitEnd))
+      ++DigitEnd;
+
+    if (*DigitEnd == '_') {
+      if (DigitEnd == TokStart + 1 && TokStart[0] >= '2' &&
+          TokStart[0] <= '9') {
+        unsigned Radix = TokStart[0] - '0';
+        CurPtr = DigitEnd + 1;
+        const char *NumStart = CurPtr;
+        while (isAlnum(*CurPtr))
+          ++CurPtr;
+
+        if (CurPtr == NumStart)
+          return ReturnError(TokStart, "invalid " + radixName(Radix) + " number");
+
+        APInt Value(128, 0);
+        if (StringRef(NumStart, CurPtr - NumStart).getAsInteger(Radix, Value))
+          return ReturnError(TokStart, "invalid " + radixName(Radix) + " number");
+
+        return intToken(StringRef(TokStart, CurPtr - TokStart), Value);
+      }
+
+      CurPtr = DigitEnd + 1;
+      while (isAlnum(*CurPtr))
+        ++CurPtr;
+      return ReturnError(TokStart, "invalid base literal");
+    }
+
+    // Decimal integer (including leading zeros such as 010 == 10) or float.
+    CurPtr = DigitEnd;
+    if (*CurPtr == '.' || *CurPtr == 'e' || *CurPtr == 'E') {
+      if (*CurPtr == '.')
+        ++CurPtr;
+      return LexFloatLiteral();
+    }
+
+    StringRef Result(TokStart, CurPtr - TokStart);
+    APInt Value(128, 0);
+    if (Result.getAsInteger(10, Value))
+      return ReturnError(TokStart, "invalid decimal number");
+    return intToken(Result, Value);
+  }
+
   // MASM-flavor binary integer: [01]+[yY] (if DefaultRadix < 16, [bByY])
   // MASM-flavor octal integer: [0-7]+[oOqQ]
   // MASM-flavor decimal integer: [0-9]+[tT] (if DefaultRadix < 16, [dDtT])
@@ -787,6 +855,9 @@ size_t AsmLexer::peekTokens(MutableArrayRef<AsmToken> Buf,
 }
 
 bool AsmLexer::isAtStartOfComment(const char *Ptr) {
+  if (LexArmAsm)
+    return Ptr[0] == ';';
+
   if (MAI.isHLASM() && !IsAtStartOfStatement)
     return false;
 
@@ -803,6 +874,8 @@ bool AsmLexer::isAtStartOfComment(const char *Ptr) {
 }
 
 bool AsmLexer::isAtStatementSeparator(const char *Ptr) {
+  if (LexArmAsm)
+    return false;
   return strncmp(Ptr, MAI.getSeparatorString(),
                  strlen(MAI.getSeparatorString())) == 0;
 }
@@ -812,7 +885,7 @@ AsmToken AsmLexer::LexToken() {
   // This always consumes at least one character.
   int CurChar = getNextChar();
 
-  if (!IsPeeking && CurChar == '#' && IsAtStartOfStatement) {
+  if (!LexArmAsm && !IsPeeking && CurChar == '#' && IsAtStartOfStatement) {
     // If this starts with a '#', this may be a cpp
     // hash directive and otherwise a line comment.
     AsmToken TokenBuf[2];
@@ -833,13 +906,15 @@ AsmToken AsmLexer::LexToken() {
   }
 
   if (isAtStartOfComment(TokStart)) {
-    StringRef CommentString = MAI.getCommentString();
-    // For multi-char comment strings, advance CurPtr only if we matched the
-    // full string. This stops us from accidentally eating the newline if the
-    // current line ends in a single comment char.
-    if (CommentString.size() > 1 &&
-        StringRef(TokStart, CommentString.size()) == CommentString) {
-      CurPtr += CommentString.size() - 1;
+    if (!LexArmAsm) {
+      StringRef CommentString = MAI.getCommentString();
+      // For multi-char comment strings, advance CurPtr only if we matched the
+      // full string. This stops us from accidentally eating the newline if the
+      // current line ends in a single comment char.
+      if (CommentString.size() > 1 &&
+          StringRef(TokStart, CommentString.size()) == CommentString) {
+        CurPtr += CommentString.size() - 1;
+      }
     }
     return LexLineComment();
   }
@@ -907,7 +982,18 @@ AsmToken AsmLexer::LexToken() {
     IsAtStartOfLine = true;
     IsAtStartOfStatement = true;
     return AsmToken(AsmToken::EndOfStatement, StringRef(TokStart, 1));
-  case ':': return AsmToken(AsmToken::Colon, StringRef(TokStart, 1));
+  case ':':
+    if (LexArmAsm && isAlpha(*CurPtr)) {
+      const char *End = CurPtr;
+      while (isAlnum(*End) || *End == '_')
+        ++End;
+      if (*End == ':') {
+        CurPtr = End + 1;
+        return AsmToken(AsmToken::Identifier,
+                        StringRef(TokStart, CurPtr - TokStart));
+      }
+    }
+    return AsmToken(AsmToken::Colon, StringRef(TokStart, 1));
   case '+': return AsmToken(AsmToken::Plus, StringRef(TokStart, 1));
   case '~': return AsmToken(AsmToken::Tilde, StringRef(TokStart, 1));
   case '(': return AsmToken(AsmToken::LParen, StringRef(TokStart, 1));
@@ -919,6 +1005,8 @@ AsmToken AsmLexer::LexToken() {
   case '*': return AsmToken(AsmToken::Star, StringRef(TokStart, 1));
   case ',': return AsmToken(AsmToken::Comma, StringRef(TokStart, 1));
   case '$': {
+    if (LexArmAsm)
+      return AsmToken(AsmToken::Dollar, StringRef(TokStart, 1));
     if (LexMotorolaIntegers && isHexDigit(*CurPtr))
       return LexDigit();
     if (MAI.doesAllowDollarAtStartOfIdentifier())
@@ -976,12 +1064,31 @@ AsmToken AsmLexer::LexToken() {
       ++CurPtr;
       return AsmToken(AsmToken::PipePipe, StringRef(TokStart, 2));
     }
+    if (LexArmAsm) {
+      const char *End = CurPtr;
+      while (End != CurBuf.end() && *End != '\n' && *End != '\r' && *End != '|')
+        ++End;
+      if (End != CurBuf.end() && *End == '|') {
+        CurPtr = End + 1;
+        return AsmToken(AsmToken::Identifier,
+                        StringRef(TokStart, CurPtr - TokStart));
+      }
+    }
     return AsmToken(AsmToken::Pipe, StringRef(TokStart, 1));
   case '^': return AsmToken(AsmToken::Caret, StringRef(TokStart, 1));
   case '&':
     if (*CurPtr == '&') {
       ++CurPtr;
       return AsmToken(AsmToken::AmpAmp, StringRef(TokStart, 2));
+    }
+    if (LexArmAsm && isHexDigit(*CurPtr)) {
+      const char *NumStart = CurPtr;
+      while (isHexDigit(*CurPtr))
+        ++CurPtr;
+      APInt Result(128, 0);
+      if (StringRef(NumStart, CurPtr - NumStart).getAsInteger(16, Result))
+        return ReturnError(TokStart, "invalid hexadecimal number");
+      return intToken(StringRef(TokStart, CurPtr - TokStart), Result);
     }
     return AsmToken(AsmToken::Amp, StringRef(TokStart, 1));
   case '!':
