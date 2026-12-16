@@ -435,6 +435,14 @@ private:
   /// Active default calling convention from .MODEL / CLI.
   MasmCallingConv DefaultCallingConv = MasmCallingConv::None;
 
+  /// Active OPTION state.
+  MasmCaseMap CaseMap = MasmCaseMap::NotPublic;
+  bool ScopedLabels = true;
+  bool DefaultProcPublic = true;
+  bool PrologueEnabled = true;
+  bool EpilogueEnabled = true;
+  StringSet<> DisabledKeywords;
+
   /// Maps canonical MASM identifier keys to their decorated MCSymbols.
   StringMap<MCSymbol *> DecoratedSymbols;
 
@@ -452,7 +460,7 @@ private:
   /// materialized as EXTERN if referenced, omitted if neither.
   StringMap<PendingPublicInfo> PendingExternDefs;
 
-  static std::optional<MasmCallingConv> parseCallingConvKeyword(StringRef Word);
+  std::optional<MasmCallingConv> parseCallingConvKeyword(StringRef Word) const;
   bool parseMasmTypeSpec(AsmTypeInfo &Type, bool &HasDataType, bool AllowAbs);
   MCSymbol *defineDataOrLabelSymbol(StringRef Name);
   void flushPendingPublics();
@@ -550,6 +558,22 @@ private:
     return CaseSensitiveIdentifiers ? LHS == RHS : LHS.equals_insensitive(RHS);
   }
 
+  const StructInfo *findStruct(StringRef Name) const {
+    auto It = Structs.find(identifierKey(Name));
+    if (It != Structs.end())
+      return &It->second;
+    if (isCaseSensitiveIdentifiers()) {
+      It = Structs.find(Name.lower());
+      if (It != Structs.end() && !It->second.CaseSensitiveIdentifiers)
+        return &It->second;
+    } else {
+      for (const auto &Entry : Structs)
+        if (Entry.first().equals_insensitive(Name))
+          return &Entry.second;
+    }
+    return nullptr;
+  }
+
   // Number of locals defined.
   uint16_t LocalCounter = 0;
 
@@ -636,6 +660,28 @@ public:
   MCSymbol *resolveIdentifierSymbol(StringRef Name) override;
   bool consumePendingPublic(StringRef Name, MasmCallingConv *OutCC = nullptr,
                             bool *HasExplicitCC = nullptr) override;
+
+  void setCaseMap(MasmCaseMap Map) override {
+    CaseMap = Map;
+    CaseSensitiveIdentifiers = (Map == MasmCaseMap::None);
+  }
+  MasmCaseMap getCaseMap() const override { return CaseMap; }
+  void setScopedLabels(bool Scoped) override { ScopedLabels = Scoped; }
+  bool isScopedLabels() const override { return ScopedLabels; }
+  void setDefaultProcPublic(bool Public) override {
+    DefaultProcPublic = Public;
+  }
+  bool isDefaultProcPublic() const override { return DefaultProcPublic; }
+  void setPrologueEnabled(bool Enable) override { PrologueEnabled = Enable; }
+  bool isPrologueEnabled() const override { return PrologueEnabled; }
+  void setEpilogueEnabled(bool Enable) override { EpilogueEnabled = Enable; }
+  bool isEpilogueEnabled() const override { return EpilogueEnabled; }
+  void disableKeyword(StringRef Keyword) override {
+    DisabledKeywords.insert(Keyword.lower());
+  }
+  bool isKeywordDisabled(StringRef Keyword) const override {
+    return DisabledKeywords.contains(Keyword.lower());
+  }
 
   bool defineMacro(StringRef Name, StringRef Value) override;
 
@@ -1166,7 +1212,9 @@ MasmParser::~MasmParser() {
 }
 
 std::optional<MasmCallingConv>
-MasmParser::parseCallingConvKeyword(StringRef Word) {
+MasmParser::parseCallingConvKeyword(StringRef Word) const {
+  if (isKeywordDisabled(Word))
+    return std::nullopt;
   return StringSwitch<std::optional<MasmCallingConv>>(Word)
       .CaseLower("c", MasmCallingConv::C)
       .CaseLower("syscall", MasmCallingConv::Syscall)
@@ -1181,28 +1229,29 @@ MasmParser::parseCallingConvKeyword(StringRef Word) {
 std::string
 MasmParser::decorateSymbolName(StringRef Name, MasmCallingConv CC,
                                std::optional<unsigned> ParamBytes) const {
+  std::string Base = (CaseMap == MasmCaseMap::All) ? Name.upper() : Name.str();
   if (!Ctx.getTargetTriple().isArch32Bit())
-    return Name.str();
+    return Base;
   switch (CC) {
   case MasmCallingConv::None:
   case MasmCallingConv::Syscall:
-    return Name.str();
+    return Base;
   case MasmCallingConv::C:
-    return ("_" + Name).str();
+    return "_" + Base;
   case MasmCallingConv::Stdcall:
     if (ParamBytes)
-      return ("_" + Name + "@" + Twine(*ParamBytes)).str();
-    return ("_" + Name).str();
+      return ("_" + Base + "@" + Twine(*ParamBytes)).str();
+    return "_" + Base;
   case MasmCallingConv::Fastcall:
     if (ParamBytes)
-      return ("@" + Name + "@" + Twine(*ParamBytes)).str();
-    return ("@" + Name).str();
+      return ("@" + Base + "@" + Twine(*ParamBytes)).str();
+    return "@" + Base;
   case MasmCallingConv::Pascal:
   case MasmCallingConv::Fortran:
   case MasmCallingConv::Basic:
     return Name.upper();
   }
-  return Name.str();
+  return Base;
 }
 
 MCSymbol *MasmParser::getOrCreateDecoratedSymbol(
@@ -2071,10 +2120,11 @@ bool MasmParser::parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc,
     StringRef Identifier;
     if (parseIdentifier(Identifier))
       return Error(FirstTokenLoc, "invalid token in expression");
+    bool AllowKeyword = !isKeywordDisabled(Identifier);
     // Parse named bitwise negation. In MASM, NOT has lower precedence than
     // relational operators (EQ..GE), addition/subtraction, and multiplicative/
     // shift operators, but higher precedence than AND/OR/XOR.
-    if (Identifier.equals_insensitive("not")) {
+    if (AllowKeyword && Identifier.equals_insensitive("not")) {
       if (parsePrimaryExpr(Res, EndLoc, nullptr) ||
           parseBinOpRHS(6, Res, EndLoc))
         return true;
@@ -2082,7 +2132,7 @@ bool MasmParser::parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc,
       return false;
     }
     // Parse IMAGEREL and SECTIONREL operators.
-    if (Identifier.equals_insensitive("imagerel")) {
+    if (AllowKeyword && Identifier.equals_insensitive("imagerel")) {
       if (parsePrimaryExpr(Res, EndLoc, nullptr))
         return true;
       if (const MCExpr *ModifiedRes =
@@ -2092,7 +2142,7 @@ bool MasmParser::parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc,
       }
       return Error(FirstTokenLoc, "cannot apply 'imagerel' to this expression");
     }
-    if (Identifier.equals_insensitive("sectionrel")) {
+    if (AllowKeyword && Identifier.equals_insensitive("sectionrel")) {
       if (parsePrimaryExpr(Res, EndLoc, nullptr))
         return true;
       if (std::optional<uint32_t> Spec = MAI.getSpecifierForName("SECREL32")) {
@@ -2104,13 +2154,13 @@ bool MasmParser::parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc,
       return Error(FirstTokenLoc,
                    "cannot apply 'sectionrel' to this expression");
     }
-    if (Identifier.equals_insensitive("offset")) {
+    if (AllowKeyword && Identifier.equals_insensitive("offset")) {
       if (parsePrimaryExpr(Res, EndLoc, nullptr))
         return true;
       return false;
     }
-    if (Identifier.equals_insensitive("mask") ||
-        Identifier.equals_insensitive("width")) {
+    if (AllowKeyword && (Identifier.equals_insensitive("mask") ||
+                         Identifier.equals_insensitive("width"))) {
       bool IsMask = Identifier.equals_insensitive("mask");
       bool HasParen = parseOptionalToken(AsmToken::LParen);
       SMLoc FieldLoc = getTok().getLoc();
@@ -2149,11 +2199,11 @@ bool MasmParser::parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc,
       return false;
     }
     // Parse SIZEOF/SIZE, LENGTHOF/LENGTH, and TYPE operators.
-    if (Identifier.equals_insensitive("sizeof") ||
-        Identifier.equals_insensitive("size") ||
-        Identifier.equals_insensitive("lengthof") ||
-        Identifier.equals_insensitive("length") ||
-        Identifier.equals_insensitive("type")) {
+    if (AllowKeyword && (Identifier.equals_insensitive("sizeof") ||
+                         Identifier.equals_insensitive("size") ||
+                         Identifier.equals_insensitive("lengthof") ||
+                         Identifier.equals_insensitive("length") ||
+                         Identifier.equals_insensitive("type"))) {
       bool IsDefinedSym = Variables.contains(identifierKey(Identifier)) ||
                           KnownType.contains(identifierKey(Identifier));
       bool FollowedByOperand =
@@ -2210,12 +2260,12 @@ bool MasmParser::parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc,
       }
     }
     // Parse LOW/HIGH/LOWWORD/HIGHWORD/LOW32/HIGH32 extraction operators.
-    if (Identifier.equals_insensitive("low") ||
-        Identifier.equals_insensitive("high") ||
-        Identifier.equals_insensitive("lowword") ||
-        Identifier.equals_insensitive("highword") ||
-        Identifier.equals_insensitive("low32") ||
-        Identifier.equals_insensitive("high32")) {
+    if (AllowKeyword && (Identifier.equals_insensitive("low") ||
+                         Identifier.equals_insensitive("high") ||
+                         Identifier.equals_insensitive("lowword") ||
+                         Identifier.equals_insensitive("highword") ||
+                         Identifier.equals_insensitive("low32") ||
+                         Identifier.equals_insensitive("high32"))) {
       bool IsDefinedSym = Variables.contains(identifierKey(Identifier)) ||
                           KnownType.contains(identifierKey(Identifier));
       auto CanStartOperand = [&](bool AllowSign) {
@@ -2821,11 +2871,13 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
 
     bool IsGlobal = peekTok(false).is(AsmToken::Colon);
 
-    // identifier ':'   -> procedure-local label.
+    // identifier ':'   -> procedure-local label (or global under OPTION NOSCOPED).
     // identifier '::'  -> global label.
     Lex();
     if (IsGlobal)
       Lex();
+    if (!ScopedLabels)
+      IsGlobal = true;
 
     // Diagnose attempt to use '.' as a label.
     if (IDVal == ".")
@@ -7552,13 +7604,12 @@ bool MasmParser::lookUpField(StringRef Base, StringRef Member,
   if (BaseDot != StringRef::npos && !lookUpField(Base, BaseInfo))
     Base = BaseInfo.Type.Name;
 
-  auto StructIt = Structs.find(identifierKey(Base));
+  const StructInfo *StructPtr = findStruct(Base);
   auto TypeIt = KnownType.find(identifierKey(Base));
-  if (TypeIt != KnownType.end()) {
-    StructIt = Structs.find(identifierKey(TypeIt->second.Name));
-  }
-  if (StructIt != Structs.end())
-    return lookUpField(StructIt->second, Member, Info);
+  if (TypeIt != KnownType.end())
+    StructPtr = findStruct(TypeIt->second.Name);
+  if (StructPtr)
+    return lookUpField(*StructPtr, Member, Info);
 
   return true;
 }
@@ -7576,11 +7627,23 @@ bool MasmParser::lookUpField(const StructInfo &Structure, StringRef Member,
   std::pair<StringRef, StringRef> Split = Member.split('.');
   const StringRef FieldName = Split.first, FieldMember = Split.second;
 
-  auto StructIt = Structs.find(identifierKey(FieldName));
-  if (StructIt != Structs.end())
-    return lookUpField(StructIt->second, FieldMember, Info);
+  if (const StructInfo *StructPtr = findStruct(FieldName))
+    return lookUpField(*StructPtr, FieldMember, Info);
 
-  auto FieldIt = Structure.FieldsByName.find(identifierKey(FieldName));
+  std::string FieldKey =
+      Structure.CaseSensitiveIdentifiers ? FieldName.str() : FieldName.lower();
+  auto FieldIt = Structure.FieldsByName.find(FieldKey);
+  if (FieldIt == Structure.FieldsByName.end() &&
+      Structure.CaseSensitiveIdentifiers && !isCaseSensitiveIdentifiers()) {
+    for (auto It = Structure.FieldsByName.begin(),
+              End = Structure.FieldsByName.end();
+         It != End; ++It) {
+      if (It->first().equals_insensitive(FieldName)) {
+        FieldIt = It;
+        break;
+      }
+    }
+  }
   if (FieldIt == Structure.FieldsByName.end())
     return true;
 
@@ -7627,9 +7690,8 @@ bool MasmParser::lookUpType(StringRef Name, AsmTypeInfo &Info) const {
     return false;
   }
 
-  auto StructIt = Structs.find(identifierKey(Name));
-  if (StructIt != Structs.end()) {
-    const StructInfo &Structure = StructIt->second;
+  if (const StructInfo *StructPtr = findStruct(Name)) {
+    const StructInfo &Structure = *StructPtr;
     Info.Name = Name;
     Info.ElementSize = Structure.Size;
     Info.Length = 1;
