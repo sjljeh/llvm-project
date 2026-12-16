@@ -366,6 +366,7 @@ let Attributes = [NoThrow, RequireDeclaration], Languages = "ALL_MS_LANGUAGES", 
 
 let Attributes = [NoThrow, RequireDeclaration], Languages = "ALL_MS_LANGUAGES", Header = "intrin.h" in {
 	def __break : AArch64NoPrefixTargetLibBuiltin<"void (int)">;
+	def _Arm64XGenerateThunk : AArch64NoPrefixTargetLibBuiltin<"void (unsigned int)">;
 }
 
 let Attributes = [NoThrow, RequireDeclaration], Languages = "ALL_MS_LANGUAGES", Header = "intrin.h" in {
