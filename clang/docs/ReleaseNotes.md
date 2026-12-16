@@ -1901,6 +1901,10 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
   `"coff-section-flags"` IR attribute) and kept `const` globals allocated into
   writable `#pragma section(".data")` non-constant.
 
+- Applied `#pragma bss_seg` and `#pragma const_seg` immediately to C tentative
+  definitions and emitted `IMAGE_SCN_CNT_UNINITIALIZED_DATA` for `PSF_ZeroInit`
+  COFF globals.
+
 #### LoongArch Support
 
 - `loongarch32-*-none-elf` and `loongarch64-*-none-elf` targets now use the
