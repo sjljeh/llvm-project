@@ -733,6 +733,8 @@ Makes programs 10x faster by doing Special New Thing.
   resources in PE images (preserving existing language IDs and supporting
   `-notify_update`).
 
+* `llvm-ml` now supports `/Cp` to preserve identifier case sensitivity.
+
 ### Changes to LLDB
 
 * `platform.plugin.wasm.runtime-args` now precede the port argument on the Wasm

@@ -25,8 +25,17 @@ MyProc PROC
   ret
 MyProc ENDP
 
+IFDEF NoSuchSymbol
+  mov eax, 1
+ELSEIFDEF MyProc
+  mov eax, 2
+ENDIF
+
+.ERRNDEF MyProc, should be defined
+
 ; CHECK-LABEL: MyProc:
 ; CHECK: mov eax, 4
 ; CHECK: ret
+; CHECK: mov eax, 2
 
 END

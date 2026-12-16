@@ -11,8 +11,15 @@
 
 #include "llvm/MC/MCParser/MCAsmParser.h"
 #include "llvm/Support/Casting.h"
+#include "llvm/Support/Compiler.h"
+#include <ctime>
 
 namespace llvm {
+
+/// Options controlling MASM parser behavior.
+struct MasmParserOptions {
+  bool CaseSensitiveIdentifiers = false;
+};
 
 /// MASM-specific assembly parser interface extending MCAsmParser.
 class MCMasmParser : public MCAsmParser {
@@ -29,7 +36,17 @@ public:
 
   /// Return whether OPTION DOTNAME is enabled.
   virtual bool isDotName() const = 0;
+
+  /// Return whether identifiers are case-sensitive (/Cp).
+  virtual bool isCaseSensitiveIdentifiers() const = 0;
 };
+
+/// Create an MCMasmParser instance for parsing Microsoft MASM-style assembly.
+LLVM_ABI MCMasmParser *createMCMasmParser(SourceMgr &, MCContext &,
+                                          MCStreamer &, const MCAsmInfo &,
+                                          struct tm,
+                                          const MasmParserOptions &Options,
+                                          unsigned CB = 0);
 
 } // end namespace llvm
 
