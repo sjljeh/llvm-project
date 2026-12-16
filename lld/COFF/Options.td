@@ -129,6 +129,19 @@ def vctoolsversion : P<"vctoolsversion",
 def version : P<"version", "Specify a version number in the PE header">;
 def wholearchive_file : P<"wholearchive",
     "Include all object files from this library">;
+def winmd : F<"winmd">,
+    HelpText<"Generate Windows Metadata (.winmd) file">;
+def winmd_opt : P<"winmd",
+    "Control Windows Metadata generation (NO or ONLY)">;
+def winmdfile : P<"winmdfile",
+    "Output path for Windows Metadata (.winmd) file">;
+defm winmddelaysign : B<"winmddelaysign",
+    "Partially sign the Windows Metadata file",
+    "Do not delay-sign the Windows Metadata file (default)">;
+def winmdkeyfile : P<"winmdkeyfile",
+    "Key file for strong-name signing the Windows Metadata file">;
+def winmdkeycontainer : P<"winmdkeycontainer",
+    "Key container for strong-name signing the Windows Metadata file">;
 def winsdkdir : P<"winsdkdir", "Set the location of the Windows SDK">;
 def winsdkversion : P<"winsdkversion", "Specify which SDK version to use">;
 def winsysroot : P<"winsysroot",

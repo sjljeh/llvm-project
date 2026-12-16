@@ -429,6 +429,18 @@ SectionChunk *ObjFile::readSection(uint32_t sectionNumber,
     return nullptr;
   }
 
+  if (name == ".cormeta") {
+    ArrayRef<uint8_t> data;
+    if (Error e = coffObj->getSectionContents(sec, data)) {
+      Err(symtab.ctx) << getName() << ": failed to read .cormeta section: "
+                      << std::move(e);
+      return nullptr;
+    }
+    if (!data.empty())
+      symtab.ctx.cormetaBlobs.push_back(data);
+    return nullptr;
+  }
+
   if (symtab.ctx.config.discardSection.contains(name))
     return nullptr;
 
