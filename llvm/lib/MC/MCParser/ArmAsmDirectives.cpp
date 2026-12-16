@@ -202,6 +202,7 @@ bool handleArea(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
   }
 
   // Re-entering an already-created AREA reuses its exact MCSectionCOFF.
+  P.LastEmitSym = nullptr;
   P.CurLocalScopeID++;
   P.CurRoutineName.clear();
   auto ExistingIt = P.Areas.find(CanonicalKey);
@@ -592,6 +593,120 @@ bool handleDcb(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
   return false;
 }
 
+bool splitSymbolPlusAddend(const MCExpr *Expr, MCSymbol *&BaseSym,
+                           int64_t &Addend) {
+  if (auto *SRE = dyn_cast<MCSymbolRefExpr>(Expr)) {
+    BaseSym = const_cast<MCSymbol *>(&SRE->getSymbol());
+    Addend = 0;
+    return true;
+  }
+  if (auto *Bin = dyn_cast<MCBinaryExpr>(Expr)) {
+    int64_t Const = 0;
+    if (Bin->getOpcode() == MCBinaryExpr::Add) {
+      if (splitSymbolPlusAddend(Bin->getLHS(), BaseSym, Addend) &&
+          Bin->getRHS()->evaluateAsAbsolute(Const)) {
+        Addend += Const;
+        return true;
+      }
+      if (splitSymbolPlusAddend(Bin->getRHS(), BaseSym, Addend) &&
+          Bin->getLHS()->evaluateAsAbsolute(Const)) {
+        Addend += Const;
+        return true;
+      }
+    } else if (Bin->getOpcode() == MCBinaryExpr::Sub) {
+      if (splitSymbolPlusAddend(Bin->getLHS(), BaseSym, Addend) &&
+          Bin->getRHS()->evaluateAsAbsolute(Const)) {
+        Addend -= Const;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+StringRef getCOFFRelocName(bool Is64Bit, uint64_t Type) {
+  if (Is64Bit) {
+    switch (Type) {
+    case COFF::IMAGE_REL_ARM64_ABSOLUTE:
+      return "IMAGE_REL_ARM64_ABSOLUTE";
+    case COFF::IMAGE_REL_ARM64_ADDR32:
+      return "IMAGE_REL_ARM64_ADDR32";
+    case COFF::IMAGE_REL_ARM64_ADDR32NB:
+      return "IMAGE_REL_ARM64_ADDR32NB";
+    case COFF::IMAGE_REL_ARM64_BRANCH26:
+      return "IMAGE_REL_ARM64_BRANCH26";
+    case COFF::IMAGE_REL_ARM64_PAGEBASE_REL21:
+      return "IMAGE_REL_ARM64_PAGEBASE_REL21";
+    case COFF::IMAGE_REL_ARM64_REL21:
+      return "IMAGE_REL_ARM64_REL21";
+    case COFF::IMAGE_REL_ARM64_PAGEOFFSET_12A:
+      return "IMAGE_REL_ARM64_PAGEOFFSET_12A";
+    case COFF::IMAGE_REL_ARM64_PAGEOFFSET_12L:
+      return "IMAGE_REL_ARM64_PAGEOFFSET_12L";
+    case COFF::IMAGE_REL_ARM64_SECREL:
+      return "IMAGE_REL_ARM64_SECREL";
+    case COFF::IMAGE_REL_ARM64_SECREL_LOW12A:
+      return "IMAGE_REL_ARM64_SECREL_LOW12A";
+    case COFF::IMAGE_REL_ARM64_SECREL_HIGH12A:
+      return "IMAGE_REL_ARM64_SECREL_HIGH12A";
+    case COFF::IMAGE_REL_ARM64_SECREL_LOW12L:
+      return "IMAGE_REL_ARM64_SECREL_LOW12L";
+    case COFF::IMAGE_REL_ARM64_TOKEN:
+      return "IMAGE_REL_ARM64_TOKEN";
+    case COFF::IMAGE_REL_ARM64_SECTION:
+      return "IMAGE_REL_ARM64_SECTION";
+    case COFF::IMAGE_REL_ARM64_ADDR64:
+      return "IMAGE_REL_ARM64_ADDR64";
+    case COFF::IMAGE_REL_ARM64_BRANCH19:
+      return "IMAGE_REL_ARM64_BRANCH19";
+    case COFF::IMAGE_REL_ARM64_BRANCH14:
+      return "IMAGE_REL_ARM64_BRANCH14";
+    case COFF::IMAGE_REL_ARM64_REL32:
+      return "IMAGE_REL_ARM64_REL32";
+    default:
+      return "";
+    }
+  }
+  switch (Type) {
+  case COFF::IMAGE_REL_ARM_ABSOLUTE:
+    return "IMAGE_REL_ARM_ABSOLUTE";
+  case COFF::IMAGE_REL_ARM_ADDR32:
+    return "IMAGE_REL_ARM_ADDR32";
+  case COFF::IMAGE_REL_ARM_ADDR32NB:
+    return "IMAGE_REL_ARM_ADDR32NB";
+  case COFF::IMAGE_REL_ARM_BRANCH24:
+    return "IMAGE_REL_ARM_BRANCH24";
+  case COFF::IMAGE_REL_ARM_BRANCH11:
+    return "IMAGE_REL_ARM_BRANCH11";
+  case COFF::IMAGE_REL_ARM_TOKEN:
+    return "IMAGE_REL_ARM_TOKEN";
+  case COFF::IMAGE_REL_ARM_BLX24:
+    return "IMAGE_REL_ARM_BLX24";
+  case COFF::IMAGE_REL_ARM_BLX11:
+    return "IMAGE_REL_ARM_BLX11";
+  case COFF::IMAGE_REL_ARM_REL32:
+    return "IMAGE_REL_ARM_REL32";
+  case COFF::IMAGE_REL_ARM_SECTION:
+    return "IMAGE_REL_ARM_SECTION";
+  case COFF::IMAGE_REL_ARM_SECREL:
+    return "IMAGE_REL_ARM_SECREL";
+  case COFF::IMAGE_REL_ARM_MOV32A:
+    return "IMAGE_REL_ARM_MOV32A";
+  case COFF::IMAGE_REL_ARM_MOV32T:
+    return "IMAGE_REL_ARM_MOV32T";
+  case COFF::IMAGE_REL_ARM_BRANCH20T:
+    return "IMAGE_REL_ARM_BRANCH20T";
+  case COFF::IMAGE_REL_ARM_BRANCH24T:
+    return "IMAGE_REL_ARM_BRANCH24T";
+  case COFF::IMAGE_REL_ARM_BLX23T:
+    return "IMAGE_REL_ARM_BLX23T";
+  case COFF::IMAGE_REL_ARM_PAIR:
+    return "IMAGE_REL_ARM_PAIR";
+  default:
+    return "";
+  }
+}
+
 bool handleDcInt(ArmAsmParserImpl &P, StringRef Label, StringRef Args,
                  unsigned Width, bool Aligned) {
   emitAlignedDataHeader(P, Label, Width, Aligned);
@@ -601,21 +716,96 @@ bool handleDcInt(ArmAsmParserImpl &P, StringRef Label, StringRef Args,
 
   int64_t TotalBytes = 0;
   for (StringRef Item : Items) {
+    P.flushPendingData();
     const MCExpr *Expr = nullptr;
     std::optional<int64_t> ConstVal;
     if (!evalDataExpr(P, Item, Expr, ConstVal))
       return true;
     TotalBytes += Width;
     if (!P.IsPass1) {
-      if (ConstVal)
+      MCSymbol *AtSym = P.getContext().createTempSymbol();
+      P.getStreamer().emitLabel(AtSym);
+      P.LastEmitSym = AtSym;
+      if (ConstVal) {
         P.getStreamer().emitIntValue(static_cast<uint64_t>(*ConstVal), Width);
-      else
-        P.getStreamer().emitValue(Expr, Width);
+      } else {
+        MCSymbol *BaseSym = nullptr;
+        int64_t Addend = 0;
+        splitSymbolPlusAddend(Expr, BaseSym, Addend);
+        P.PendingData = {Width, Expr, BaseSym, Addend, AtSym};
+      }
     }
   }
 
   if (!Label.empty())
     P.SymbolSizes[unquoteArmAsmIdentifier(Label)] = TotalBytes;
+  return false;
+}
+
+bool handleReloc(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
+  if (!Label.empty())
+    return P.emitArmError(
+        2078, "RELOC directive cannot define a starting line symbol");
+
+  auto Parts = splitArmAsmOperands(Args);
+  if (Parts.empty() || Parts.size() > 2)
+    return P.emitArmError(2075, "usage: RELOC reloc-type [, symbol]");
+
+  int64_t RelocType = 0;
+  if (!evalConstInt(P, Parts[0], RelocType) || RelocType < 0)
+    return P.emitArmError(2209, "invalid RELOC type");
+
+  StringRef RelocName =
+      getCOFFRelocName(P.Opts.Is64Bit, static_cast<uint64_t>(RelocType));
+  if (RelocName.empty())
+    return P.emitArmError(2209,
+                          "unsupported COFF relocation type: " + Twine(RelocType));
+
+  if (P.IsPass1)
+    return false;
+
+  MCContext &Ctx = P.getContext();
+  MCSymbol *ExplicitSym = nullptr;
+  if (Parts.size() == 2) {
+    bool LocalErr = false;
+    std::string Rewritten =
+        P.rewriteLocalLabelRefsInOperands(Parts[1].trim(), LocalErr);
+    if (LocalErr)
+      return true;
+    StringRef SymName = unquoteArmAsmIdentifier(StringRef(Rewritten).trim());
+    if (SymName.empty())
+      return P.emitArmError(2075, "expected symbol name in RELOC directive");
+    ExplicitSym = Ctx.getOrCreateSymbol(SymName);
+  }
+
+  if (P.PendingData) {
+    auto PD = *P.PendingData;
+    P.PendingData.reset();
+    MCSymbol *TargetSym = ExplicitSym ? ExplicitSym : PD.BaseSym;
+    if (!TargetSym)
+      return P.emitArmError(
+          2075, "preceding expression has no single symbol for RELOC");
+    P.getStreamer().emitIntValue(static_cast<uint64_t>(PD.Addend), PD.Width);
+    const MCExpr *OffsetExpr = MCSymbolRefExpr::create(PD.AtSym, Ctx);
+    const MCExpr *TargetExpr = MCSymbolRefExpr::create(TargetSym, Ctx);
+    P.getStreamer().emitRelocDirective(*OffsetExpr, RelocName, TargetExpr,
+                                       SMLoc());
+    return false;
+  }
+
+  if (!P.LastEmitSym)
+    return P.emitArmError(
+        2075, "RELOC directive must follow an instruction or data directive");
+
+  const MCExpr *OffsetExpr = MCSymbolRefExpr::create(P.LastEmitSym, Ctx);
+  const MCExpr *TargetExpr =
+      ExplicitSym ? MCSymbolRefExpr::create(ExplicitSym, Ctx) : nullptr;
+  if (!TargetExpr && RelocType != 0)
+    return P.emitArmError(
+        2075, "RELOC requires a target symbol when preceding item has none");
+
+  P.getStreamer().emitRelocDirective(*OffsetExpr, RelocName, TargetExpr,
+                                     SMLoc());
   return false;
 }
 
@@ -1041,6 +1231,8 @@ std::optional<bool> ArmAsmParserImpl::tryParseDirective(StringRef Label,
     return handleFill(*this, Label, Args);
   if (U == "ALIGN")
     return handleAlign(*this, Label, Args);
+  if (U == "RELOC")
+    return handleReloc(*this, Label, Args);
   if (U == "INCBIN")
     return handleIncbin(*this, Label, Args);
 
