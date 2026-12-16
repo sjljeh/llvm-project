@@ -1880,6 +1880,11 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
   redeclarations with pointer parameter pointee type mismatches, emitting a
   `-Wmicrosoft-incompatible-function-redeclaration` extension warning.
 
+- Under `-fms-compatibility` in C mode, Clang now accepts implicit conversions
+  from `T **` to `void **` (and `const void **`) when `T` is an object or
+  incomplete type and inner qualifiers are preserved, emitting a
+  `-Wmicrosoft-cast` extension warning.
+
 #### LoongArch Support
 
 - `loongarch32-*-none-elf` and `loongarch64-*-none-elf` targets now use the
