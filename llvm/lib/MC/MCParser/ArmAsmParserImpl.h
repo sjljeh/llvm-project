@@ -1,0 +1,155 @@
+//===- ArmAsmParserImpl.h - Internal ARMASM Parser State --------*- C++ -*-===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef LLVM_LIB_MC_MCPARSER_ARMASMPARSERIMPL_H
+#define LLVM_LIB_MC_MCPARSER_ARMASMPARSERIMPL_H
+
+#include "ArmAsmExpr.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringMap.h"
+#include "llvm/ADT/StringRef.h"
+#include "llvm/MC/MCParser/ArmAsmParser.h"
+#include "llvm/Support/raw_ostream.h"
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace llvm {
+
+class MCSection;
+class MCSymbol;
+
+/// Source location metadata for a logical ARMASM source line (including #line
+/// overrides and macro expansion call stacks).
+struct ArmAsmSourceLoc {
+  std::string Filename;
+  unsigned LineNo = 1;
+  SMLoc Loc;
+  std::string RawLine;
+};
+
+/// Macro call-site frame for MSBuild-compatible diagnostic stack traces.
+struct ArmAsmMacroFrame {
+  std::string Filename;
+  unsigned LineNo = 1;
+  std::string InvocationText;
+};
+
+/// Concrete implementation of MCArmAsmParser.
+/// Directive handling and control flow are split across ArmAsmDirectives.cpp
+/// and ArmAsmControl.cpp to keep each translation unit focused and modular.
+class ArmAsmParserImpl : public MCArmAsmParser {
+public:
+  ArmAsmParserOptions Opts;
+  ArmAsmVarTable Vars;
+
+  // Diagnostic state.
+  DenseSet<unsigned> IgnoredWarningSet;
+  std::unique_ptr<raw_fd_ostream> ErrorFileOS;
+  SmallVector<ArmAsmMacroFrame, 8> MacroCallStack;
+  unsigned ErrorCount = 0;
+  unsigned WarningCount = 0;
+  bool ReachedEnd = false;
+  bool IsPass1 = false;
+  bool ParsingMSInlineAsm = false;
+
+  // Current logical source position (updated per line & #line directive).
+  ArmAsmSourceLoc CurLoc;
+
+  // Current section / mode state.
+  MCSection *CurSection = nullptr;
+  std::string CurAreaName;
+  bool CurAreaIsCode = true;
+  bool CurThumbMode = false;
+
+  // Symbol tables for constants, register aliases, and based MAP/FIELD symbols.
+  StringMap<ArmAsmValue> Symbols;
+  StringMap<ArmAsmRegisterAlias> RegisterAliases;
+  struct OwnedBasedField {
+    std::string BaseRegister;
+    int64_t Offset = 0;
+  };
+  StringMap<OwnedBasedField> BasedFields;
+  StringMap<int64_t> SymbolSizes;
+
+  // Currently lexed instruction/expression buffer (null-terminated storage).
+  std::string ActiveLexerStorage;
+
+  ArmAsmParserImpl(SourceMgr &SM, MCContext &Ctx, MCStreamer &Out,
+                   const MCAsmInfo &MAI, const ArmAsmParserOptions &Options);
+  ~ArmAsmParserImpl() override;
+
+  // MCArmAsmParser overrides.
+  const ArmAsmParserOptions &getOptions() const override { return Opts; }
+  std::optional<ArmAsmRegisterAlias>
+  lookUpRegisterAlias(StringRef Name) const override;
+  std::optional<ArmAsmBasedField>
+  lookUpBasedField(StringRef Name) const override;
+
+  // MCAsmParser overrides.
+  void addDirectiveHandler(StringRef Directive,
+                           ExtensionDirectiveHandler Handler) override {}
+  void addAliasForDirective(StringRef Directive, StringRef Alias) override {}
+  bool Run(bool NoInitialTextSection, bool NoFinalize = false) override;
+  void setParsingMSInlineAsm(bool V) override { ParsingMSInlineAsm = V; }
+  bool isParsingMSInlineAsm() override { return ParsingMSInlineAsm; }
+  bool parseMSInlineAsm(std::string &AsmString, unsigned &NumOutputs,
+                        unsigned &NumInputs,
+                        SmallVectorImpl<std::pair<void *, bool>> &OpDecls,
+                        SmallVectorImpl<std::string> &Constraints,
+                        SmallVectorImpl<std::string> &Clobbers,
+                        const MCInstrInfo *MII, MCInstPrinter *IP,
+                        MCAsmParserSemaCallback &SI) override {
+    return true;
+  }
+
+  void Note(SMLoc L, const Twine &Msg, SMRange Range = {}) override;
+  bool Warning(SMLoc L, const Twine &Msg, SMRange Range = {}) override;
+  bool printError(SMLoc L, const Twine &Msg, SMRange Range = {}) override;
+
+  const AsmToken &Lex() override;
+  bool parseIdentifier(StringRef &Res) override;
+  StringRef parseStringToEndOfStatement() override;
+  bool parseEscapedString(std::string &Data) override;
+  bool parseAngleBracketString(std::string &Data) override;
+  void eatToEndOfStatement() override;
+  bool parseExpression(const MCExpr *&Res, SMLoc &EndLoc) override;
+  bool parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc,
+                        AsmTypeInfo *TypeInfo = nullptr) override;
+  bool parseParenExpression(const MCExpr *&Res, SMLoc &EndLoc) override;
+  bool parseAbsoluteExpression(int64_t &Res) override;
+  bool checkForValidSection() override;
+
+  // MSBuild-compatible diagnostics: file(line) : error/warning Axxxx: msg
+  bool emitArmError(unsigned Code, const Twine &Msg);
+  bool emitArmWarning(unsigned Code, const Twine &Msg);
+  void emitArmInfo(unsigned Level, const Twine &Msg);
+
+  // Build an ArmAsmExprContext bound to current parser state.
+  ArmAsmExprContext makeExprContext(bool AllowSymbolic = false);
+
+  // Process a single expanded source line in the current pass.
+  bool processLine(StringRef Line);
+
+  // Parse and emit a target machine instruction line.
+  bool parseTargetInstruction(StringRef Label, StringRef Mnemonic,
+                              StringRef Operands);
+
+  // Emit CLI-driven COFF metadata (@feat.00, -funcOverride:).
+  void emitCommandLineMetadata();
+
+private:
+  raw_ostream &diagStream();
+  void printCallStack(raw_ostream &OS);
+};
+
+} // end namespace llvm
+
+#endif // LLVM_LIB_MC_MCPARSER_ARMASMPARSERIMPL_H

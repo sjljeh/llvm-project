@@ -192,6 +192,7 @@ public:
   virtual bool discardLTOSymbol(StringRef) const { return false; }
 
   virtual bool isParsingMasm() const { return false; }
+  virtual bool isParsingArmAsm() const { return false; }
 
   virtual bool defineMacro(StringRef Name, StringRef Value) { return true; }
 
