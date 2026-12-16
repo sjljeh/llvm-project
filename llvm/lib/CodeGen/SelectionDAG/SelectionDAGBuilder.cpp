@@ -3562,6 +3562,115 @@ void SelectionDAGBuilder::visitInvoke(const InvokeInst &I) {
           // so dtor-funclet not removed by opts
           EHPadMBB->setMachineBlockAddressTaken();
       break;
+    case Intrinsic::seh_localunwind: {
+      auto *CatchSwitch = dyn_cast<CatchSwitchInst>(EHPadBB->getTerminator());
+      if (!CatchSwitch || CatchSwitch->getNumHandlers() == 0)
+        report_fatal_error("local unwind must target a catchswitch");
+
+      const TargetLowering &TLI = DAG.getTargetLoweringInfo();
+      Type *PtrTy = PointerType::getUnqual(*DAG.getContext());
+      EVT PtrVT = TLI.getPointerTy(DAG.getDataLayout());
+
+      BasicBlock *HandlerBB =
+          const_cast<BasicBlock *>(*CatchSwitch->handler_begin());
+      if (DAG.getMachineFunction().getTarget().getTargetTriple().getArch() ==
+          Triple::x86) {
+        MachineFunction &MF = DAG.getMachineFunction();
+        WinEHFuncInfo *EHInfo = MF.getWinEHFuncInfo();
+        if (!EHInfo ||
+            EHInfo->EHRegNodeFrameIndex == std::numeric_limits<int>::max())
+          report_fatal_error("local unwind requires an SEH registration node");
+        SDLoc DL = getCurSDLoc();
+        unsigned PtrSize = DAG.getDataLayout().getPointerSize();
+        SDValue RegNode = DAG.getFrameIndex(EHInfo->EHRegNodeFrameIndex, PtrVT);
+        // Unlink the SEH registration nodes pushed below this frame by
+        // RtlUnwind / _local_unwind2 before leaving the funclet, so fs:[0]
+        // never points below ESP. SubRecord starts at offset +8 (after SavedESP
+        // and ExceptionPointers).
+        SDValue SubRecord =
+            DAG.getNode(ISD::ADD, DL, PtrVT, RegNode,
+                        DAG.getConstant(2 * PtrSize, DL, PtrVT));
+        SDValue Chain = DAG.getStore(
+            getControlRoot(), DL, SubRecord, DAG.getConstant(0, DL, PtrVT),
+            MachinePointerInfo(/*AddressSpace=*/257u), Align(PtrSize),
+            MachineMemOperand::MOVolatile);
+
+        // Transfer through the local-unwind catchpad EHPad block so live
+        // parent CSRs (EBX/ESI/EDI) respect the x86-32 SEH clobber boundary
+        // and the parent resume block does not leak into the funclet EH scope.
+        // X86FrameLowering::restoreWinEHStackPointersInParent prepends
+        // restoreWin32EHStackPointers to every non-funclet EHPad, expecting
+        // EBP == &RegNode + EHRegSize and restoring ESP (and EBP/ESI) from it.
+        uint64_t EHRegSize =
+            MF.getFrameInfo().getObjectSize(EHInfo->EHRegNodeFrameIndex);
+        SDValue RegNodeEnd =
+            DAG.getNode(ISD::ADD, DL, PtrVT, RegNode,
+                        DAG.getConstant(EHRegSize, DL, PtrVT));
+        Register FP =
+            MF.getSubtarget().getRegisterInfo()->getFrameRegister(MF);
+        DAG.setRoot(DAG.getCopyToReg(Chain, DL, FP, RegNodeEnd));
+
+        MachineBasicBlock *HandlerMBB = FuncInfo.getMBB(HandlerBB);
+        HandlerMBB->setIsEHPad();
+        Return = HandlerMBB;
+      } else {
+        MachineBasicBlock *HandlerMBB = FuncInfo.getMBB(HandlerBB);
+        HandlerMBB->setMachineBlockAddressTaken();
+        HandlerMBB->setAddressTakenIRBlock(HandlerBB);
+        SDValue Destination =
+            DAG.getBlockAddress(BlockAddress::get(HandlerBB), PtrVT);
+        const Triple &TT =
+            DAG.getMachineFunction().getTarget().getTargetTriple();
+        SDValue Frame;
+        const char *CalleeName;
+        if (TT.isAArch64()) {
+          // On Windows ARM64/ARM64EC, _local_unwind / #_local_unwind takes the
+          // parent's EstablisherFrame (entry SP / CFA), not parent FP (x29) and
+          // not the current funclet's SP. Allocate a fixed frame object at
+          // offset 0 directly rather than via ISD::SPONENTRY.
+          int FI = DAG.getMachineFunction().getFrameInfo().CreateFixedObject(
+              4, 0, false);
+          Frame = DAG.getFrameIndex(FI, PtrVT);
+          CalleeName =
+              TT.isWindowsArm64EC() ? "#_local_unwind" : "_local_unwind";
+        } else if (TT.isARM() || TT.isThumb()) {
+          // On Windows ARM32, the CRT local-unwind helper is __jump_unwind and
+          // takes the parent's EstablisherFrame (entry SP), not r11 and not the
+          // current funclet's SP.
+          int FI = DAG.getMachineFunction().getFrameInfo().CreateFixedObject(
+              4, 0, false);
+          Frame = DAG.getFrameIndex(FI, PtrVT);
+          CalleeName = "__jump_unwind";
+        } else if (TT.isX86()) {
+          // On Win64 x86_64, _local_unwind takes the parent function's
+          // EstablisherFrame, not the current funclet's RSP. Pass a non-zero
+          // second operand so X86 LowerFRAMEADDR allocates a parent-frame index
+          // rather than a funclet-local frameaddress index.
+          Frame = DAG.getNode(ISD::FRAMEADDR, getCurSDLoc(), PtrVT,
+                              DAG.getIntPtrConstant(0, getCurSDLoc()),
+                              DAG.getIntPtrConstant(1, getCurSDLoc()));
+          CalleeName = "_local_unwind";
+        } else {
+          Frame = DAG.getNode(ISD::FRAMEADDR, getCurSDLoc(), PtrVT,
+                              DAG.getIntPtrConstant(0, getCurSDLoc()));
+          CalleeName = "_local_unwind";
+        }
+
+        TargetLowering::ArgListTy Args;
+        Args.emplace_back(Frame, PtrTy);
+        Args.emplace_back(Destination, PtrTy);
+        SDValue Callee = DAG.getExternalSymbol(CalleeName, PtrVT);
+        TargetLowering::CallLoweringInfo CLI(DAG);
+        CLI.setDebugLoc(getCurSDLoc())
+            .setChain(getControlRoot())
+            .setCallee(CallingConv::C, Type::getVoidTy(*DAG.getContext()),
+                       Callee, std::move(Args))
+            .setNoReturn();
+        CLI.CB = &I;
+        lowerInvokable(CLI, EHPadBB);
+      }
+      break;
+    }
     case Intrinsic::experimental_patchpoint_void:
     case Intrinsic::experimental_patchpoint:
       visitPatchpoint(I, EHPadBB);
@@ -3640,7 +3749,8 @@ void SelectionDAGBuilder::visitInvoke(const InvokeInst &I) {
   addSuccessorWithProb(InvokeMBB, Return);
   for (auto &UnwindDest : UnwindDests) {
     UnwindDest.first->setIsEHPad();
-    addSuccessorWithProb(InvokeMBB, UnwindDest.first, UnwindDest.second);
+    if (!InvokeMBB->isSuccessor(UnwindDest.first))
+      addSuccessorWithProb(InvokeMBB, UnwindDest.first, UnwindDest.second);
   }
   InvokeMBB->normalizeSuccProbs();
 

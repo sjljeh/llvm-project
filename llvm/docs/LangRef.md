@@ -15637,6 +15637,36 @@ and `llvm.seh.scope.end` are modeled with write-memory and `willreturn`
 semantics (`IntrWriteMem, IntrWillReturn`) so memory optimizations do not hoist
 or sink potentially faulting memory accesses across EH scope boundaries.
 
+#### '`llvm.seh.localunwind`' Intrinsic
+
+##### Syntax:
+
+```
+declare void @llvm.seh.localunwind() noreturn
+```
+
+##### Overview:
+
+The '`llvm.seh.localunwind`' intrinsic performs a Windows SEH local unwind from
+an outlined `__finally` cleanup funclet to a bailout continuation block in the
+enclosing parent frame.
+
+##### Semantics:
+
+`llvm.seh.localunwind` is always `noreturn` and is invoked inside an SEH
+`cleanuppad` funclet with an unwind edge targeting a `catchswitch`/`catchpad`
+carrying a filter function that returns `0` (`EXCEPTION_CONTINUE_SEARCH`). On
+table-based SEH targets, it lowers to a CRT local-unwind helper call passing
+the parent's `EstablisherFrame` and target continuation address
+(`_local_unwind` on x86-64 and AArch64, `#_local_unwind` on ARM64EC, and
+`__jump_unwind` on ARM/Thumb) that unwinds the active exception frame and
+resumes execution at the target block in the parent function; when nested
+inside an enclosing SEH scope, the `catchpad` emits a barrier `ScopeTable` entry
+using that 0-returning filter so the local unwind stops before executing
+enclosing `__finally` handlers twice. On 32-bit x86, it unlinks the SEH
+registration record from `fs:[0]`, restores `EBP`, and transfers control directly
+to the target pad.
+
 (int_read_register)=
 (int_read_volatile_register)=
 (int_write_register)=
