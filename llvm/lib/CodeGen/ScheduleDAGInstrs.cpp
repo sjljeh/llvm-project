@@ -40,6 +40,7 @@
 #include "llvm/CodeGen/TargetRegisterInfo.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
 #include "llvm/Config/llvm-config.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Type.h"
 #include "llvm/IR/Value.h"
@@ -939,6 +940,7 @@ void ScheduleDAGDependencyBuilder::updateSequencingStore(
 
 void ScheduleDAGDependencyBuilder::buildDeps() {
   const TargetSubtargetInfo &ST = DAG.MF.getSubtarget();
+  const bool IsAsyncEH = usesAsynchronousEH(DAG.MF.getFunction());
 
   // We build scheduling units by walking a block's instruction list
   // from bottom to top.
@@ -1044,8 +1046,15 @@ void ScheduleDAGDependencyBuilder::buildDeps() {
     // actual addresses).
 
     const TargetInstrInfo *TII = ST.getInstrInfo();
+    // Under asynchronous exceptions (/EHa or explicit SEH __try), do not
+    // reorder potentially faulting operations (loads, stores, FP traps, div)
+    // across earlier or later stores/faulting ops even when AA proves no-alias.
+    bool IsAsyncEHBarrier =
+        IsAsyncEH && (MI.mayLoadOrStore() || MI.mayRaiseFPException() ||
+                      (!MI.isCall() && !MI.isTerminator() &&
+                       MI.hasUnmodeledSideEffects()));
     // This is a barrier event that acts as a pivotal node in the DAG.
-    if (TII->isGlobalMemoryObject(&MI)) {
+    if (TII->isGlobalMemoryObject(&MI) || IsAsyncEHBarrier) {
 
       // Become the barrier chain.
       if (BarrierChain)

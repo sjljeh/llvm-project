@@ -25,6 +25,7 @@
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
 #include "llvm/CodeGen/WinEHFuncInfo.h"
 #include "llvm/IR/DataLayout.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Module.h"
 #include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCContext.h"
@@ -781,20 +782,63 @@ private:
   MachineFunction::const_iterator MFE;
   MachineBasicBlock::const_iterator MBBI;
   InvokeStateChange LastStateChange;
-  bool VisitingInvoke = false;
+  // Stack of currently open (State, EndLabel) EH ranges, outermost to
+  // innermost. Async-EH block ranges can enclose inner synchronous invoke
+  // ranges with a different state, so we split the enclosing range on entry
+  // and resume it on exit rather than tracking a single scalar end label.
+  SmallVector<std::pair<int, const MCSymbol *>, 4> ActiveRanges;
+  // True while LastStateChange.NewState corresponds to an unclosed active
+  // range; false after its range has closed at CurrentEndLabel.
+  bool InOpenRange = false;
   int BaseState;
 };
+
+/// Return true if no real instruction appears between \p MBBI and a subsequent
+/// EH label in the same block that opens a new range (or, when \p CheckEnd is
+/// non-null, closes \p CheckEnd). Used to avoid emitting zero-byte transitions
+/// when nested EH labels sit at the exact same PC.
+static bool isFollowedImmediatelyByEHLabel(
+    MachineBasicBlock::const_iterator MBBI,
+    MachineBasicBlock::const_iterator MBBE, const WinEHFuncInfo &EHInfo,
+    const MCSymbol *CheckEnd = nullptr) {
+  for (auto It = std::next(MBBI); It != MBBE; ++It) {
+    if (It->isEHLabel()) {
+      const MCSymbol *NextLbl = It->getOperand(0).getMCSymbol();
+      if (EHInfo.LabelToStateMap.contains(NextLbl) ||
+          (CheckEnd && NextLbl == CheckEnd))
+        return true;
+      continue;
+    }
+    if (It->isMetaInstruction())
+      continue;
+    return false;
+  }
+  return false;
+}
 
 } // end anonymous namespace
 
 InvokeStateChangeIterator &InvokeStateChangeIterator::scan() {
   bool IsNewBlock = false;
   for (; MFI != MFE; ++MFI, IsNewBlock = true) {
-    if (IsNewBlock)
+    if (IsNewBlock) {
       MBBI = MFI->begin();
+      if (ActiveRanges.empty() && LastStateChange.NewState != BaseState &&
+          MFI->hasAsyncEHState() && MFI->getAsyncEHState() == BaseState) {
+        // This block belongs to BaseState and carries no EH_LABELs of its own.
+        // Close out the preceding non-BaseState range at CurrentEndLabel so
+        // hardware faults in this block are not erroneously covered by it.
+        LastStateChange.PreviousEndLabel = CurrentEndLabel;
+        LastStateChange.NewStartLabel = nullptr;
+        LastStateChange.NewState = BaseState;
+        CurrentEndLabel = nullptr;
+        InOpenRange = false;
+        return *this;
+      }
+    }
     for (auto MBBE = MFI->end(); MBBI != MBBE; ++MBBI) {
       const MachineInstr &MI = *MBBI;
-      if (!VisitingInvoke && LastStateChange.NewState != BaseState &&
+      if (ActiveRanges.empty() && LastStateChange.NewState != BaseState &&
           MI.isCall() && !EHStreamer::callToNoUnwindFunction(&MI)) {
         // Indicate a change of state to the null state.  We don't have
         // start/end EH labels handy but the caller won't expect them for
@@ -803,6 +847,7 @@ InvokeStateChangeIterator &InvokeStateChangeIterator::scan() {
         LastStateChange.NewStartLabel = nullptr;
         LastStateChange.NewState = BaseState;
         CurrentEndLabel = nullptr;
+        InOpenRange = false;
         // Don't re-visit this instr on the next scan
         ++MBBI;
         return *this;
@@ -812,37 +857,96 @@ InvokeStateChangeIterator &InvokeStateChangeIterator::scan() {
       if (!MI.isEHLabel())
         continue;
       MCSymbol *Label = MI.getOperand(0).getMCSymbol();
-      if (Label == CurrentEndLabel) {
-        VisitingInvoke = false;
-        continue;
+
+      // Check whether this label closes an active EH range (innermost first).
+      if (!ActiveRanges.empty()) {
+        auto RevIt = llvm::find_if(
+            llvm::reverse(ActiveRanges),
+            [&](const std::pair<int, const MCSymbol *> &R) {
+              return R.second == Label;
+            });
+        if (RevIt != ActiveRanges.rend()) {
+          bool WasTop = (RevIt == ActiveRanges.rbegin());
+          ActiveRanges.erase(std::next(RevIt).base());
+          if (!WasTop) {
+            if (CurrentEndLabel == Label && !ActiveRanges.empty())
+              CurrentEndLabel = ActiveRanges.back().second;
+            continue;
+          }
+          if (ActiveRanges.empty()) {
+            InOpenRange = false;
+            continue;
+          }
+          int OuterState = ActiveRanges.back().first;
+          const MCSymbol *OuterEnd = ActiveRanges.back().second;
+          if (OuterState == LastStateChange.NewState) {
+            // Still inside an enclosing range of the same state.
+            CurrentEndLabel = OuterEnd;
+            InOpenRange = true;
+            continue;
+          }
+          // The inner range ended at Label while an enclosing range with a
+          // different state remains active. Record the inner end and resume the
+          // enclosing state unless another EH label sits at the exact same PC.
+          const MCSymbol *PrevEnd = InOpenRange ? Label : CurrentEndLabel;
+          InOpenRange = false;
+          CurrentEndLabel = PrevEnd;
+          if (isFollowedImmediatelyByEHLabel(MBBI, MBBE, EHInfo, OuterEnd))
+            continue;
+          LastStateChange.PreviousEndLabel = PrevEnd;
+          LastStateChange.NewStartLabel = Label;
+          LastStateChange.NewState = OuterState;
+          CurrentEndLabel = OuterEnd;
+          InOpenRange = true;
+          ++MBBI;
+          return *this;
+        }
       }
+
       auto InvokeMapIter = EHInfo.LabelToStateMap.find(Label);
       // Ignore EH labels that aren't the ones inserted before an invoke
       if (InvokeMapIter == EHInfo.LabelToStateMap.end())
         continue;
       auto &StateAndEnd = InvokeMapIter->second;
       int NewState = StateAndEnd.first;
-      // Keep track of the fact that we're between EH start/end labels so
-      // we know not to treat the inoke we'll see as unwinding to caller.
-      VisitingInvoke = true;
+      const MCSymbol *NewEnd = StateAndEnd.second;
+      ActiveRanges.push_back({NewState, NewEnd});
+
+      // If another EH range begins at this exact PC (e.g., an inner invoke
+      // immediately inside a block-level async-EH label) or this range closes
+      // immediately with zero instructions between its start and end labels,
+      // defer reporting so we do not emit a degenerate zero-byte transition.
+      if (isFollowedImmediatelyByEHLabel(MBBI, MBBE, EHInfo, NewEnd))
+        continue;
+
       if (NewState == LastStateChange.NewState) {
-        // The state isn't actually changing here.  Record the new end and
-        // keep going.
-        CurrentEndLabel = StateAndEnd.second;
+        // The state isn't actually changing here. Only update CurrentEndLabel
+        // when starting a new (non-nested) range; if we are already inside an
+        // enclosing range for the same state, keep the outer end label so
+        // instructions after an inner invoke remain covered.
+        if (!InOpenRange) {
+          CurrentEndLabel = NewEnd;
+          InOpenRange = true;
+        }
         continue;
       }
-      // Found a state change to report
-      LastStateChange.PreviousEndLabel = CurrentEndLabel;
+
+      // Found a state change to report. If we are splitting an currently open
+      // enclosing range, close the preceding state at Label (not the enclosing
+      // range's end label) so ranges stay strictly disjoint and ordered.
+      LastStateChange.PreviousEndLabel = InOpenRange ? Label : CurrentEndLabel;
       LastStateChange.NewStartLabel = Label;
       LastStateChange.NewState = NewState;
-      // Start keeping track of the new current end
-      CurrentEndLabel = StateAndEnd.second;
+      CurrentEndLabel = NewEnd;
+      InOpenRange = true;
       // Don't re-visit this instr on the next scan
       ++MBBI;
       return *this;
     }
   }
   // Iteration hit the end of the block range.
+  ActiveRanges.clear();
+  InOpenRange = false;
   if (LastStateChange.NewState != BaseState) {
     // Report the end of the last new state
     LastStateChange.PreviousEndLabel = CurrentEndLabel;
@@ -1051,7 +1155,7 @@ void WinException::emitCXXFrameHandler4Table(const MachineFunction *MF) {
       FI.LocalState[FI.States[State]] = State;
   }
 
-  const bool IsEHa = MMI->getModule()->getModuleFlag("eh-asynch");
+  const bool IsEHa = usesAsynchronousEH(F);
   const bool IsNoExcept = F.hasFnAttribute(MSVCXXNoexceptAttr);
   const TargetFrameLowering *TFI = MF->getSubtarget().getFrameLowering();
 
@@ -1453,7 +1557,7 @@ void WinException::emitCXXFrameHandler3Table(const MachineFunction *MF) {
   OS.emitInt32(0);
 
   AddComment("EHFlags");
-  int EHFlags = MMI->getModule()->getModuleFlag("eh-asynch") ? 0 : 1;
+  int EHFlags = usesAsynchronousEH(F) ? 0 : 1;
   if (F.hasFnAttribute(MSVCXXNoexceptAttr))
     EHFlags |= 4;
   OS.emitInt32(EHFlags);

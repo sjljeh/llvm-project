@@ -1301,8 +1301,12 @@ void IfConverterImpl::AnalyzeBlock(
     bool Enqueued = false;
 
     BranchProbability Prediction = MBPI->getEdgeProbability(BB, TrueBBI.BB);
+    bool TrueSameAsyncEH =
+        TrueBBI.BB->getAsyncEHState() == BB->getAsyncEHState();
+    bool FalseSameAsyncEH =
+        FalseBBI.BB->getAsyncEHState() == BB->getAsyncEHState();
 
-    if (CanRevCond) {
+    if (CanRevCond && TrueSameAsyncEH && FalseSameAsyncEH) {
       BBInfo TrueBBICalc, FalseBBICalc;
       auto feasibleDiamond = [&](bool Forked) {
         bool MeetsSize = MeetIfcvtSizeLimit(TrueBBICalc, FalseBBICalc, *BB,
@@ -1353,48 +1357,53 @@ void IfConverterImpl::AnalyzeBlock(
       }
     }
 
-    if (ValidTriangle(TrueBBI, FalseBBI, false, Dups, Prediction) &&
-        MeetIfcvtSizeLimit(*TrueBBI.BB, TrueBBI.NonPredSize + TrueBBI.ExtraCost,
-                           TrueBBI.ExtraCost2, Prediction) &&
-        FeasibilityAnalysis(TrueBBI, BBI.BrCond, true)) {
-      // Triangle:
-      //   EBB
-      //   | \_
-      //   |  |
-      //   | TBB
-      //   |  /
-      //   FBB
-      Tokens.push_back(
-          std::make_unique<IfcvtToken>(BBI, ICTriangle, TNeedSub, Dups));
-      Enqueued = true;
+    if (TrueSameAsyncEH) {
+      if (ValidTriangle(TrueBBI, FalseBBI, false, Dups, Prediction) &&
+          MeetIfcvtSizeLimit(*TrueBBI.BB,
+                             TrueBBI.NonPredSize + TrueBBI.ExtraCost,
+                             TrueBBI.ExtraCost2, Prediction) &&
+          FeasibilityAnalysis(TrueBBI, BBI.BrCond, true)) {
+        // Triangle:
+        //   EBB
+        //   | \_
+        //   |  |
+        //   | TBB
+        //   |  /
+        //   FBB
+        Tokens.push_back(
+            std::make_unique<IfcvtToken>(BBI, ICTriangle, TNeedSub, Dups));
+        Enqueued = true;
+      }
+
+      if (ValidTriangle(TrueBBI, FalseBBI, true, Dups, Prediction) &&
+          MeetIfcvtSizeLimit(*TrueBBI.BB,
+                             TrueBBI.NonPredSize + TrueBBI.ExtraCost,
+                             TrueBBI.ExtraCost2, Prediction) &&
+          FeasibilityAnalysis(TrueBBI, BBI.BrCond, true, true)) {
+        Tokens.push_back(
+            std::make_unique<IfcvtToken>(BBI, ICTriangleRev, TNeedSub, Dups));
+        Enqueued = true;
+      }
+
+      if (ValidSimple(TrueBBI, Dups, Prediction) &&
+          MeetIfcvtSizeLimit(*TrueBBI.BB,
+                             TrueBBI.NonPredSize + TrueBBI.ExtraCost,
+                             TrueBBI.ExtraCost2, Prediction) &&
+          FeasibilityAnalysis(TrueBBI, BBI.BrCond)) {
+        // Simple (split, no rejoin):
+        //   EBB
+        //   | \_
+        //   |  |
+        //   | TBB---> exit
+        //   |
+        //   FBB
+        Tokens.push_back(
+            std::make_unique<IfcvtToken>(BBI, ICSimple, TNeedSub, Dups));
+        Enqueued = true;
+      }
     }
 
-    if (ValidTriangle(TrueBBI, FalseBBI, true, Dups, Prediction) &&
-        MeetIfcvtSizeLimit(*TrueBBI.BB, TrueBBI.NonPredSize + TrueBBI.ExtraCost,
-                           TrueBBI.ExtraCost2, Prediction) &&
-        FeasibilityAnalysis(TrueBBI, BBI.BrCond, true, true)) {
-      Tokens.push_back(
-          std::make_unique<IfcvtToken>(BBI, ICTriangleRev, TNeedSub, Dups));
-      Enqueued = true;
-    }
-
-    if (ValidSimple(TrueBBI, Dups, Prediction) &&
-        MeetIfcvtSizeLimit(*TrueBBI.BB, TrueBBI.NonPredSize + TrueBBI.ExtraCost,
-                           TrueBBI.ExtraCost2, Prediction) &&
-        FeasibilityAnalysis(TrueBBI, BBI.BrCond)) {
-      // Simple (split, no rejoin):
-      //   EBB
-      //   | \_
-      //   |  |
-      //   | TBB---> exit
-      //   |
-      //   FBB
-      Tokens.push_back(
-          std::make_unique<IfcvtToken>(BBI, ICSimple, TNeedSub, Dups));
-      Enqueued = true;
-    }
-
-    if (CanRevCond) {
+    if (CanRevCond && FalseSameAsyncEH) {
       // Try the other path...
       if (ValidTriangle(FalseBBI, TrueBBI, false, Dups,
                         Prediction.getCompl()) &&

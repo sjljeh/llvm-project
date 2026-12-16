@@ -28,6 +28,7 @@
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Dominators.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instruction.h"
@@ -1218,6 +1219,13 @@ void SelectOptimizeImpl::getExclBackwardsSlice(Instruction *I,
     // Avoid sinking other select instructions (should be handled separetely).
     if (ForSinking && (II->isTerminator() || II->mayHaveSideEffects() ||
                        isa<SelectInst>(II) || isa<PHINode>(II)))
+      continue;
+
+    // Under asynchronous exceptions (/EHa or explicit SEH __try), never sink a
+    // potentially faulting instruction across blocks or into a conditional
+    // select-sink branch.
+    if (ForSinking && usesAsynchronousEH(*II->getFunction()) &&
+        mayFaultUnderAsyncEH(*II))
       continue;
 
     // Select-like members of the group are replaced separately, and their

@@ -432,24 +432,30 @@ void llvm::calculateCXXStateForAsynchEH(const BasicBlock *BB, int State,
       State = EHInfo.EHPadStateMap[&*It];
     StateIt->second = State; // Record state, also flag visiting
 
-    if ((isa<CleanupReturnInst>(TI) || isa<CatchReturnInst>(TI)) && State > 0) {
-      // Retrive the new State
-      State = EHInfo.CxxUnwindMap[State].ToState; // Retrive next State
-    } else if (isa<InvokeInst>(TI)) {
-      auto *Call = cast<CallBase>(TI);
-      const Function *Fn = Call->getCalledFunction();
+    if ((isa<CleanupReturnInst>(TI) || isa<CatchReturnInst>(TI)) &&
+        State >= 0 && State < static_cast<int>(EHInfo.CxxUnwindMap.size())) {
+      // Retrieve the new State
+      State = EHInfo.CxxUnwindMap[State].ToState; // Retrieve next State
+    } else if (const auto *II = dyn_cast<InvokeInst>(TI)) {
+      const Function *Fn = II->getCalledFunction();
       if (Fn && Fn->isIntrinsic() &&
           (Fn->getIntrinsicID() == Intrinsic::seh_scope_begin ||
-           Fn->getIntrinsicID() == Intrinsic::seh_try_begin))
-        // Retrive the new State from seh_scope_begin
-        State = EHInfo.InvokeStateMap[cast<InvokeInst>(TI)];
-      else if (Fn && Fn->isIntrinsic() &&
-               (Fn->getIntrinsicID() == Intrinsic::seh_scope_end ||
-                Fn->getIntrinsicID() == Intrinsic::seh_try_end)) {
-        // In case of conditional ctor, let's retrieve State from Invoke
-        State = EHInfo.InvokeStateMap[cast<InvokeInst>(TI)];
-        // end of current state, retrive new state from UnwindMap
-        State = EHInfo.CxxUnwindMap[State].ToState;
+           Fn->getIntrinsicID() == Intrinsic::seh_try_begin)) {
+        // Retrieve the new State from seh_scope_begin / seh_try_begin
+        if (auto InvokeIt = EHInfo.InvokeStateMap.find(II);
+            InvokeIt != EHInfo.InvokeStateMap.end())
+          State = InvokeIt->second;
+      } else if (Fn && Fn->isIntrinsic() &&
+                 (Fn->getIntrinsicID() == Intrinsic::seh_scope_end ||
+                  Fn->getIntrinsicID() == Intrinsic::seh_try_end)) {
+        // In case of conditional ctor, retrieve State from Invoke if present.
+        auto InvokeIt = EHInfo.InvokeStateMap.find(II);
+        int EndState =
+            InvokeIt != EHInfo.InvokeStateMap.end() ? InvokeIt->second : State;
+        // End of current state, retrieve new state from UnwindMap
+        if (EndState >= 0 &&
+            EndState < static_cast<int>(EHInfo.CxxUnwindMap.size()))
+          State = EHInfo.CxxUnwindMap[EndState].ToState;
       }
     }
     // Continue push successors into worklist
@@ -504,20 +510,31 @@ void llvm::calculateSEHStateForAsynchEH(const BasicBlock *BB, int State,
       if (!Filter || !Filter->getName().starts_with("__IsLocalUnwind"))
         State = EHInfo.SEHUnwindMap[State].ToState; // Retrive next State
     } else if ((isa<CleanupReturnInst>(TI) || isa<CatchReturnInst>(TI)) &&
-               State > 0) {
+               State >= 0) {
       // Retrive the new State.
       State = EHInfo.SEHUnwindMap[State].ToState; // Retrive next State
     } else if (isa<InvokeInst>(TI)) {
       auto *Call = cast<CallBase>(TI);
       const Function *Fn = Call->getCalledFunction();
       if (Fn && Fn->isIntrinsic() &&
-          Fn->getIntrinsicID() == Intrinsic::seh_try_begin)
-        // Retrive the new State from seh_try_begin
-        State = EHInfo.InvokeStateMap[cast<InvokeInst>(TI)];
-      else if (Fn && Fn->isIntrinsic() &&
-               Fn->getIntrinsicID() == Intrinsic::seh_try_end)
-        // end of current state, retrive new state from UnwindMap
-        State = EHInfo.SEHUnwindMap[State].ToState;
+          (Fn->getIntrinsicID() == Intrinsic::seh_try_begin ||
+           Fn->getIntrinsicID() == Intrinsic::seh_scope_begin)) {
+        // Retrieve the new State from seh_try_begin / seh_scope_begin.
+        if (auto InvokeIt = EHInfo.InvokeStateMap.find(cast<InvokeInst>(TI));
+            InvokeIt != EHInfo.InvokeStateMap.end())
+          State = InvokeIt->second;
+      } else if (Fn && Fn->isIntrinsic() &&
+                 (Fn->getIntrinsicID() == Intrinsic::seh_try_end ||
+                  Fn->getIntrinsicID() == Intrinsic::seh_scope_end)) {
+        // End the try/cleanup scope represented by seh_try_end / seh_scope_end
+        // and retrieve its parent from the unwind map.
+        auto InvokeIt = EHInfo.InvokeStateMap.find(cast<InvokeInst>(TI));
+        int EndState =
+            InvokeIt != EHInfo.InvokeStateMap.end() ? InvokeIt->second : State;
+        if (EndState >= 0 &&
+            EndState < static_cast<int>(EHInfo.SEHUnwindMap.size()))
+          State = EHInfo.SEHUnwindMap[EndState].ToState;
+      }
     }
     // Continue push successors into worklist
     for (auto *SuccBB : successors(BB)) {
@@ -791,8 +808,7 @@ void llvm::calculateSEHStateNumbers(const Function *Fn,
 
   calculateStateNumbersForInvokes(Fn, FuncInfo);
 
-  bool IsEHa = Fn->getParent()->getModuleFlag("eh-asynch");
-  if (IsEHa) {
+  if (usesAsynchronousEH(*Fn)) {
     const BasicBlock *EntryBB = &(Fn->getEntryBlock());
     calculateSEHStateForAsynchEH(EntryBB, -1, FuncInfo);
   }
@@ -815,8 +831,7 @@ void llvm::calculateWinCXXEHStateNumbers(const Function *Fn,
 
   calculateStateNumbersForInvokes(Fn, FuncInfo);
 
-  bool IsEHa = Fn->getParent()->getModuleFlag("eh-asynch");
-  if (IsEHa) {
+  if (usesAsynchronousEH(*Fn)) {
     const BasicBlock *EntryBB = &(Fn->getEntryBlock());
     calculateCXXStateForAsynchEH(EntryBB, -1, FuncInfo);
   }
@@ -1589,8 +1604,25 @@ void WinEHPrepareImpl::insertPHIStore(
     return;
   }
 
-  // Otherwise, insert the store at the end of the basic block.
-  new StoreInst(PredVal, SpillSlot, PredBlock->getTerminator()->getIterator());
+  // Under asynchronous exceptions (/EHa), a potentially faulting instruction in
+  // PredBlock may unwind to an EH handler before reaching the terminator. Place
+  // the spill store as early as possible (immediately after PredVal if defined
+  // in PredBlock, or at the first insertion point of PredBlock) so the handler
+  // observes the updated value even if a later instruction in PredBlock faults.
+  BasicBlock::iterator InsertPt = PredBlock->getTerminator()->getIterator();
+  if (usesAsynchronousEH(*PredBlock->getParent())) {
+    if (auto *DefI = dyn_cast<Instruction>(PredVal);
+        DefI && DefI->getParent() == PredBlock) {
+      if (isa<PHINode>(DefI) || DefI->isEHPad())
+        InsertPt = PredBlock->getFirstInsertionPt();
+      else if (!DefI->isTerminator())
+        InsertPt = std::next(DefI->getIterator());
+    } else {
+      InsertPt = PredBlock->getFirstInsertionPt();
+    }
+  }
+
+  new StoreInst(PredVal, SpillSlot, InsertPt);
 }
 
 void WinEHPrepareImpl::replaceUseWithLoad(
