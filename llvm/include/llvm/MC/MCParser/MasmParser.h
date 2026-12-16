@@ -15,6 +15,8 @@
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/SMLoc.h"
 #include <ctime>
+#include <optional>
+#include <string>
 
 namespace llvm {
 
@@ -22,6 +24,18 @@ class MCSymbol;
 
 /// CodeView debug information level emitted by the MASM parser.
 enum class MasmDebugInfoKind { Disabled, None, LineTablesOnly, Full };
+
+/// MASM calling convention / language type (.MODEL, PUBLIC, EXTERN, PROC).
+enum class MasmCallingConv {
+  None,
+  C,
+  Syscall,
+  Stdcall,
+  Pascal,
+  Fortran,
+  Basic,
+  Fastcall,
+};
 
 /// Options controlling MASM parser behavior.
 struct MasmParserOptions {
@@ -64,6 +78,32 @@ public:
   /// Record the active memory model (@Model) and language interface
   /// (@Interface) from .MODEL.
   virtual void setMemoryModel(unsigned Model, unsigned Interface) = 0;
+
+  /// Return the active default calling convention from .MODEL / CLI.
+  virtual MasmCallingConv getDefaultCallingConv() const = 0;
+
+  /// Set the active default calling convention.
+  virtual void setDefaultCallingConv(MasmCallingConv CC) = 0;
+
+  /// Decorate a MASM symbol name according to calling convention rules.
+  virtual std::string
+  decorateSymbolName(StringRef Name, MasmCallingConv CC,
+                     std::optional<unsigned> ParamBytes = std::nullopt)
+      const = 0;
+
+  /// Create or retrieve the decorated MCSymbol for a MASM identifier and
+  /// register it for subsequent identifier lookups.
+  virtual MCSymbol *
+  getOrCreateDecoratedSymbol(StringRef Name, MasmCallingConv CC,
+                             std::optional<unsigned> ParamBytes = std::nullopt) = 0;
+
+  /// Resolve a MASM identifier to its decorated MCSymbol if one exists.
+  virtual MCSymbol *resolveIdentifierSymbol(StringRef Name) = 0;
+
+  /// Consume a pending PUBLIC declaration for Name, returning true if present.
+  virtual bool consumePendingPublic(StringRef Name,
+                                    MasmCallingConv *OutCC = nullptr,
+                                    bool *HasExplicitCC = nullptr) = 0;
 };
 
 /// Create an MCMasmParser instance for parsing Microsoft MASM-style assembly.

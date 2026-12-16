@@ -494,6 +494,7 @@ bool COFFMasmParser::parseDirectiveCpu(StringRef Directive, SMLoc Loc) {
 bool COFFMasmParser::parseDirectiveModel(StringRef Directive, SMLoc Loc) {
   unsigned Model = 7;
   unsigned Interface = 0;
+  MasmCallingConv CC = MasmCallingConv::None;
   if (getTok().is(AsmToken::Identifier)) {
     StringRef ModelStr = getTok().getIdentifier();
     Model = StringSwitch<unsigned>(ModelStr)
@@ -518,12 +519,24 @@ bool COFFMasmParser::parseDirectiveModel(StringRef Directive, SMLoc Loc) {
                           .CaseLower("fortran", 5)
                           .CaseLower("basic", 6)
                           .Default(0);
-      if (Lang != 0)
+      if (Lang != 0) {
         Interface = Lang;
+        CC = StringSwitch<MasmCallingConv>(Opt)
+                 .CaseLower("c", MasmCallingConv::C)
+                 .CaseLower("syscall", MasmCallingConv::Syscall)
+                 .CaseLower("stdcall", MasmCallingConv::Stdcall)
+                 .CaseLower("pascal", MasmCallingConv::Pascal)
+                 .CaseLower("fortran", MasmCallingConv::Fortran)
+                 .CaseLower("basic", MasmCallingConv::Basic)
+                 .Default(MasmCallingConv::None);
+      }
       Lex();
     }
   }
-  cast<MCMasmParser>(getParser()).setMemoryModel(Model, Interface);
+  auto &MasmP = cast<MCMasmParser>(getParser());
+  MasmP.setMemoryModel(Model, Interface);
+  if (Interface != 0)
+    MasmP.setDefaultCallingConv(CC);
   return IgnoreDirective(Directive, Loc);
 }
 
@@ -581,14 +594,14 @@ bool COFFMasmParser::parseDirectiveProc(StringRef Directive, SMLoc Loc) {
   if (!getStreamer().getCurrentFragment())
     return Error(getTok().getLoc(), "expected section directive");
 
+  auto &MasmP = cast<MCMasmParser>(getParser());
   StringRef DisplayName = getTok().getString();
-  if (!cast<MCMasmParser>(getParser()).isDotName() &&
-      DisplayName.starts_with("."))
+  if (!MasmP.isDotName() && DisplayName.starts_with("."))
     return Error(getTok().getLoc(),
                  "leading '.' in identifier '" + DisplayName +
                      "' requires OPTION DOTNAME");
-  MCSymbol *Sym;
-  if (getParser().parseSymbol(Sym))
+  StringRef ProcName;
+  if (getParser().parseIdentifier(ProcName))
     return Error(Loc, "expected identifier for procedure");
   if (getLexer().is(AsmToken::Identifier)) {
     StringRef nextVal = getTok().getString();
@@ -599,6 +612,27 @@ bool COFFMasmParser::parseDirectiveProc(StringRef Directive, SMLoc Loc) {
       return Error(nextLoc, "far procedure definitions not yet supported");
     }
     if (nextVal.equals_insensitive("near")) {
+      Lex();
+    }
+  }
+
+  MasmCallingConv ExplicitCC = MasmCallingConv::None;
+  bool HasExplicitCC = false;
+  if (getLexer().is(AsmToken::Identifier)) {
+    StringRef nextVal = getTok().getString();
+    MasmCallingConv ParsedCC =
+        StringSwitch<MasmCallingConv>(nextVal)
+            .CaseLower("c", MasmCallingConv::C)
+            .CaseLower("syscall", MasmCallingConv::Syscall)
+            .CaseLower("stdcall", MasmCallingConv::Stdcall)
+            .CaseLower("pascal", MasmCallingConv::Pascal)
+            .CaseLower("fortran", MasmCallingConv::Fortran)
+            .CaseLower("basic", MasmCallingConv::Basic)
+            .CaseLower("fastcall", MasmCallingConv::Fastcall)
+            .Default(MasmCallingConv::None);
+    if (ParsedCC != MasmCallingConv::None) {
+      ExplicitCC = ParsedCC;
+      HasExplicitCC = true;
       Lex();
     }
   }
@@ -633,6 +667,26 @@ bool COFFMasmParser::parseDirectiveProc(StringRef Directive, SMLoc Loc) {
   if (parseEOL())
     return addErrorSuffix(" in '" + Twine(Directive) + "' directive");
 
+  MasmCallingConv PendingCC = MasmCallingConv::None;
+  bool PendingHasExplicitCC = false;
+  bool WasPendingPublic =
+      MasmP.consumePendingPublic(ProcName, &PendingCC, &PendingHasExplicitCC);
+  if (WasPendingPublic)
+    External = true;
+
+  MasmCallingConv EffectiveCC =
+      HasExplicitCC ? ExplicitCC
+                    : (WasPendingPublic && PendingHasExplicitCC
+                           ? PendingCC
+                           : MasmP.getDefaultCallingConv());
+  std::optional<unsigned> ParamBytes;
+  if (EffectiveCC == MasmCallingConv::Stdcall ||
+      EffectiveCC == MasmCallingConv::Fastcall)
+    ParamBytes = 0;
+
+  MCSymbol *Sym =
+      MasmP.getOrCreateDecoratedSymbol(ProcName, EffectiveCC, ParamBytes);
+
   // Define symbol as simple function
   auto *COFFSym = static_cast<MCSymbolCOFF *>(Sym);
   COFFSym->setExternal(COFFSym->isExternal() || External);
@@ -647,10 +701,10 @@ bool COFFMasmParser::parseDirectiveProc(StringRef Directive, SMLoc Loc) {
   }
   getStreamer().emitLabel(Sym, Loc);
 
-  CurrentProcedures.push_back(Sym->getName());
+  CurrentProcedures.push_back(ProcName);
   CurrentProceduresFramed.push_back(Framed);
   CurrentProceduresHasV2Epilog.push_back(false);
-  cast<MCMasmParser>(getParser()).enterProcedure(Sym, DisplayName, Loc);
+  MasmP.enterProcedure(Sym, DisplayName, Loc);
   return false;
 }
 bool COFFMasmParser::parseDirectiveEndProc(StringRef Directive, SMLoc Loc) {
@@ -703,11 +757,13 @@ bool COFFMasmParser::parseDirectiveAlias(StringRef Directive, SMLoc Loc) {
 }
 
 bool COFFMasmParser::parseDirectiveSafeSEH(StringRef Directive, SMLoc Loc) {
-  MCSymbol *Symbol;
-  if (getParser().parseSymbol(Symbol))
+  StringRef Name;
+  if (getParser().parseIdentifier(Name))
     return TokError("expected identifier in directive");
   if (parseEOL())
     return addErrorSuffix(" in '" + Twine(Directive) + "' directive");
+  MCSymbol *Symbol =
+      cast<MCMasmParser>(getParser()).resolveIdentifierSymbol(Name);
   getStreamer().emitCOFFSafeSEH(Symbol);
   return false;
 }
