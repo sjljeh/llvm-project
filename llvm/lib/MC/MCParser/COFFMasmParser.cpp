@@ -521,14 +521,9 @@ bool COFFMasmParser::parseDirectiveModel(StringRef Directive, SMLoc Loc) {
                           .Default(0);
       if (Lang != 0) {
         Interface = Lang;
-        CC = StringSwitch<MasmCallingConv>(Opt)
-                 .CaseLower("c", MasmCallingConv::C)
-                 .CaseLower("syscall", MasmCallingConv::Syscall)
-                 .CaseLower("stdcall", MasmCallingConv::Stdcall)
-                 .CaseLower("pascal", MasmCallingConv::Pascal)
-                 .CaseLower("fortran", MasmCallingConv::Fortran)
-                 .CaseLower("basic", MasmCallingConv::Basic)
-                 .Default(MasmCallingConv::None);
+        if (auto ParsedCC =
+                cast<MCMasmParser>(getParser()).parseCallingConvKeyword(Opt))
+          CC = *ParsedCC;
       }
       Lex();
     }
@@ -731,21 +726,9 @@ bool COFFMasmParser::parseDirectiveProc(StringRef Directive, SMLoc Loc) {
 
   MasmCallingConv ExplicitCC = MasmCallingConv::None;
   bool HasExplicitCC = false;
-  if (getLexer().is(AsmToken::Identifier) &&
-      !MasmP.isKeywordDisabled(getTok().getString())) {
-    StringRef nextVal = getTok().getString();
-    MasmCallingConv ParsedCC =
-        StringSwitch<MasmCallingConv>(nextVal)
-            .CaseLower("c", MasmCallingConv::C)
-            .CaseLower("syscall", MasmCallingConv::Syscall)
-            .CaseLower("stdcall", MasmCallingConv::Stdcall)
-            .CaseLower("pascal", MasmCallingConv::Pascal)
-            .CaseLower("fortran", MasmCallingConv::Fortran)
-            .CaseLower("basic", MasmCallingConv::Basic)
-            .CaseLower("fastcall", MasmCallingConv::Fastcall)
-            .Default(MasmCallingConv::None);
-    if (ParsedCC != MasmCallingConv::None) {
-      ExplicitCC = ParsedCC;
+  if (getLexer().is(AsmToken::Identifier)) {
+    if (auto ParsedCC = MasmP.parseCallingConvKeyword(getTok().getString())) {
+      ExplicitCC = *ParsedCC;
       HasExplicitCC = true;
       Lex();
     }
@@ -778,6 +761,101 @@ bool COFFMasmParser::parseDirectiveProc(StringRef Directive, SMLoc Loc) {
                    "expected exception handler after FRAME:");
     Framed = true;
   }
+
+  // Optional USES reg1 [reg2 ...]
+  SmallVector<MCRegister, 4> UsesRegs;
+  if (getLexer().is(AsmToken::Identifier) &&
+      getTok().getString().equals_insensitive("uses")) {
+    Lex();
+    bool Is64Bit = getContext().getTargetTriple().isArch64Bit();
+    auto isPushableGPR = [Is64Bit](StringRef Name) {
+      bool Is16 = StringSwitch<bool>(Name)
+                      .CasesLower({"ax", "bx", "cx", "dx", "si", "di", "bp",
+                                   "sp"},
+                                  true)
+                      .Default(false);
+      if (Is16)
+        return true;
+      if (Is64Bit)
+        return StringSwitch<bool>(Name)
+            .CasesLower({"rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp",
+                         "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+                         "r8w", "r9w", "r10w", "r11w", "r12w", "r13w", "r14w",
+                         "r15w"},
+                        true)
+            .Default(false);
+      return StringSwitch<bool>(Name)
+          .CasesLower({"eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp"},
+                      true)
+          .Default(false);
+    };
+    while (getLexer().is(AsmToken::Identifier)) {
+      // Stop if this identifier starts a typed parameter ("name:type").
+      if (getParser().getLexer().peekTok().is(AsmToken::Colon))
+        break;
+      SMLoc RegTokLoc = getTok().getLoc();
+      StringRef RegName = getTok().getString();
+      MCRegister Reg;
+      SMLoc RegStart, RegEnd;
+      if (!getParser().getTargetParser().tryParseRegister(Reg, RegStart, RegEnd)
+               .isSuccess())
+        return Error(RegTokLoc, "expected register in USES list");
+      if (!isPushableGPR(RegName))
+        return Error(RegTokLoc,
+                     "invalid register '" + RegName + "' in USES list");
+      UsesRegs.push_back(Reg);
+    }
+  }
+
+  // Optional parameter list: [, ] name[:type] [, name[:type]]*
+  struct ParsedParam {
+    std::string Name;
+    AsmTypeInfo Type;
+    bool IsVararg = false;
+  };
+  SmallVector<ParsedParam, 8> Params;
+  bool HasParamComma = parseOptionalToken(AsmToken::Comma);
+  if (HasParamComma ||
+      (getLexer().is(AsmToken::Identifier) &&
+       getParser().getLexer().peekTok().is(AsmToken::Colon))) {
+    unsigned WordSize = getContext().getTargetTriple().isArch64Bit() ? 8 : 4;
+    while (true) {
+      StringRef ParamName;
+      SMLoc ParamLoc = getTok().getLoc();
+      if (getParser().parseIdentifier(ParamName))
+        return Error(ParamLoc, "expected parameter name in PROC directive");
+
+      AsmTypeInfo ParamType;
+      ParamType.Name = (WordSize == 8) ? "qword" : "dword";
+      ParamType.Size = WordSize;
+      ParamType.ElementSize = WordSize;
+      ParamType.Length = 1;
+      bool IsVararg = false;
+
+      if (parseOptionalToken(AsmToken::Colon)) {
+        if (getTok().is(AsmToken::Identifier) &&
+            getTok().getIdentifier().equals_insensitive("vararg")) {
+          Lex();
+          IsVararg = true;
+        } else {
+          bool HasDataType = false;
+          if (MasmP.parseTypeSpecifier(ParamType, HasDataType,
+                                       /*AllowAbs=*/false))
+            return addErrorSuffix(" in PROC parameter list");
+          if (!HasDataType || ParamType.Size == 0) {
+            ParamType.Size = WordSize;
+            ParamType.ElementSize = WordSize;
+            ParamType.Length = 1;
+          }
+        }
+      }
+
+      Params.push_back(ParsedParam{ParamName.str(), ParamType, IsVararg});
+      if (!parseOptionalToken(AsmToken::Comma))
+        break;
+    }
+  }
+
   if (parseEOL())
     return addErrorSuffix(" in '" + Twine(Directive) + "' directive");
 
@@ -793,13 +871,24 @@ bool COFFMasmParser::parseDirectiveProc(StringRef Directive, SMLoc Loc) {
                     : (WasPendingPublic && PendingHasExplicitCC
                            ? PendingCC
                            : MasmP.getDefaultCallingConv());
-  std::optional<unsigned> ParamBytes;
+
+  unsigned WordSize = getContext().getTargetTriple().isArch64Bit() ? 8 : 4;
+  unsigned ParamBytes = 0;
+  SmallVector<unsigned, 8> SlotSizes;
+  for (const ParsedParam &P : Params) {
+    unsigned Slot =
+        P.IsVararg ? 0 : std::max<unsigned>(WordSize, alignTo(P.Type.Size, WordSize));
+    SlotSizes.push_back(Slot);
+    ParamBytes += Slot;
+  }
+
+  std::optional<unsigned> DecorateBytes;
   if (EffectiveCC == MasmCallingConv::Stdcall ||
       EffectiveCC == MasmCallingConv::Fastcall)
-    ParamBytes = 0;
+    DecorateBytes = ParamBytes;
 
   MCSymbol *Sym =
-      MasmP.getOrCreateDecoratedSymbol(ProcName, EffectiveCC, ParamBytes);
+      MasmP.getOrCreateDecoratedSymbol(ProcName, EffectiveCC, DecorateBytes);
 
   // Define symbol as simple function
   auto *COFFSym = static_cast<MCSymbolCOFF *>(Sym);
@@ -819,6 +908,25 @@ bool COFFMasmParser::parseDirectiveProc(StringRef Directive, SMLoc Loc) {
   CurrentProceduresFramed.push_back(Framed);
   CurrentProceduresHasV2Epilog.push_back(false);
   MasmP.enterProcedure(Sym, DisplayName, Loc);
+  MasmP.setProcedureFrame(EffectiveCC, ParamBytes, !Params.empty(), UsesRegs);
+
+  int64_t BaseParamOffset = WordSize * 2; // [ebp+8] on x86, [rbp+16] on x64
+  bool ReverseArgs = (EffectiveCC == MasmCallingConv::Pascal ||
+                      EffectiveCC == MasmCallingConv::Basic ||
+                      EffectiveCC == MasmCallingConv::Fortran);
+  if (ReverseArgs) {
+    int64_t CurOffset = BaseParamOffset;
+    for (size_t I = Params.size(); I > 0; --I) {
+      MasmP.addProcedureParam(Params[I - 1].Name, Params[I - 1].Type, CurOffset);
+      CurOffset += SlotSizes[I - 1];
+    }
+  } else {
+    int64_t CurOffset = BaseParamOffset;
+    for (size_t I = 0; I < Params.size(); ++I) {
+      MasmP.addProcedureParam(Params[I].Name, Params[I].Type, CurOffset);
+      CurOffset += SlotSizes[I];
+    }
+  }
   return false;
 }
 bool COFFMasmParser::parseDirectiveEndProc(StringRef Directive, SMLoc Loc) {
