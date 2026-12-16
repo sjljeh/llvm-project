@@ -2602,3 +2602,36 @@ ResourceSectionRef::getContents(const coff_resource_data_entry &Entry) {
                              "address not found in image");
   }
 }
+
+uint32_t llvm::object::computePEChecksum(ArrayRef<uint8_t> Data,
+                                         size_t CheckSumFieldOffset) {
+  uint64_t Sum = 0;
+  size_t Size = Data.size();
+  size_t I = 0;
+  // Process 16-bit little-endian words, skipping the 4-byte CheckSum field.
+  while (I + 1 < Size) {
+    if (CheckSumFieldOffset <= Size && I >= CheckSumFieldOffset &&
+        I < CheckSumFieldOffset + 4) {
+      // Handle rare unaligned CheckSumFieldOffset byte-by-byte if needed.
+      uint16_t Word = 0;
+      if (I < CheckSumFieldOffset)
+        Word |= Data[I];
+      if (I + 1 >= CheckSumFieldOffset + 4)
+        Word |= static_cast<uint16_t>(Data[I + 1]) << 8;
+      Sum += Word;
+    } else if (CheckSumFieldOffset <= Size && I + 1 == CheckSumFieldOffset) {
+      Sum += Data[I];
+    } else {
+      Sum += support::endian::read16le(Data.data() + I);
+    }
+    I += 2;
+  }
+  if (I < Size) {
+    if (!(CheckSumFieldOffset <= Size && I >= CheckSumFieldOffset &&
+          I < CheckSumFieldOffset + 4))
+      Sum += Data[I];
+  }
+  while (Sum >> 16)
+    Sum = (Sum & 0xFFFFu) + (Sum >> 16);
+  return static_cast<uint32_t>((Sum & 0xFFFFu) + Size);
+}
