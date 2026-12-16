@@ -24,3 +24,28 @@
 ; CHECK-EMPTY:
 ; CHECK-NEXT: ??$f@$B?EAAJBOLIFBOLIFBP@@@YANXZ
 ; CHECK-NEXT: error: Invalid mangled name
+
+??$f@$2UPoint@@H
+; CHECK-EMPTY:
+; CHECK-NEXT: ??$f@$2UPoint@@H
+; CHECK-NEXT: error: Invalid mangled name
+
+??$f@$3H00
+; CHECK-EMPTY:
+; CHECK-NEXT: ??$f@$3H00
+; CHECK-NEXT: error: Invalid mangled name
+
+??$f@$7TU@@i@
+; CHECK-EMPTY:
+; CHECK-NEXT: ??$f@$7TU@@i@
+; CHECK-NEXT: error: Invalid mangled name
+
+??$g_pm@$2UHasPM@@PEQInner@@H82@@@@@YAHXZ
+; CHECK-EMPTY:
+; CHECK-NEXT: ??$g_pm@$2UHasPM@@PEQInner@@H82@@@@@YAHXZ
+; CHECK-NEXT: error: Invalid mangled name
+
+??$g_pm@$2UHasPM@@PEQInner@@H82@a@@@YAHXZ
+; CHECK-EMPTY:
+; CHECK-NEXT: ??$g_pm@$2UHasPM@@PEQInner@@H82@a@@@YAHXZ
+; CHECK-NEXT: error: Invalid mangled name
