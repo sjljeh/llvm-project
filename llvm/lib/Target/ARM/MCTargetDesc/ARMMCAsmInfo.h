@@ -52,6 +52,8 @@ enum {
       MCSymbolRefExpr::FirstTargetSpecifier, // The R_ARM_MOVT_ABS relocation
                                              // (:upper16: in the .s file)
   S_LO16, // The R_ARM_MOVW_ABS_NC relocation (:lower16: in the .s file)
+  S_ADRL_LO, // Low half of an ARM-mode ADRL PC-relative pair.
+  S_ADRL_HI, // High half of an ARM/Thumb-2 ADRL PC-relative pair.
 
   S_HI_8_15, // The R_ARM_THM_ALU_ABS_G3    relocation (:upper8_15: in
              // the .s file)
