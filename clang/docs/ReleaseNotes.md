@@ -2026,6 +2026,10 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
 - Added MSVC Windows ARM32 `__cps`, `_ReadBankedReg`, and `_WriteBankedReg`
   builtins and `<armintr.h>` declarations and inline helpers.
 
+- Under `/volatile:ms` on Windows ARM32, 64-bit volatile loads and stores now
+  emit acquire/release fences around plain volatile accesses, matching MSVC
+  ordering without generating atomic `ldrexd`/`strexd` loops.
+
 #### LoongArch Support
 
 - `loongarch32-*-none-elf` and `loongarch64-*-none-elf` targets now use the
