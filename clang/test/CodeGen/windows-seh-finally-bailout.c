@@ -130,20 +130,22 @@ void nested_break_from_finally(int value) {
   }
 }
 
-// The inner helper propagates the same statement through the outer helper,
-// recovering its bailout slot from the root host function's frame.
+// The inner helper propagates the bailout through the immediate outer helper's
+// bailout slot, and chains frame pointers to recover host variables.
 // CHECK-LABEL: define dso_local void @nested_break_from_finally(
-// CHECK: call void (...) @llvm.localescape(ptr %{{.+}}, ptr %{{.+}}, ptr %{{.+}})
+// CHECK: call void (...) @llvm.localescape(ptr %{{.+}}, ptr %{{.+}})
 // CHECK-LABEL: define internal void @"?fin$0@0@nested_break_from_finally@@"(
-// CHECK-NOT: @llvm.localrecover(ptr @"?fin$0
 // CHECK: call ptr @llvm.localrecover(ptr @nested_break_from_finally, ptr %frame_pointer, i32 1)
-// CHECK: call ptr @llvm.localrecover(ptr @nested_break_from_finally, ptr %frame_pointer, i32 2)
-// CHECK: invoke void @"?fin$1@0@nested_break_from_finally@@"(
+// CHECK: call void (...) @llvm.localescape(ptr %frame_pointer.addr, ptr %seh.finally.bailout{{.*}})
+// CHECK: %[[FIN0_FP:.*]] = call ptr @llvm.localaddress()
+// CHECK: invoke void @"?fin$1@0@nested_break_from_finally@@"(i8 noundef 0, ptr noundef %[[FIN0_FP]])
 // CHECK: store i32 1, ptr %{{.+}}
 // CHECK: ret void
 // CHECK-LABEL: define internal void @"?fin$1@0@nested_break_from_finally@@"(
-// CHECK-NOT: @llvm.localrecover(ptr @"?fin$0
-// CHECK: call ptr @llvm.localrecover(ptr @nested_break_from_finally, ptr %frame_pointer, i32 2)
+// CHECK: %[[FP_SLOT:.*]] = call ptr @llvm.localrecover(ptr @"?fin$0@0@nested_break_from_finally@@", ptr %frame_pointer, i32 0)
+// CHECK: %[[HOST_FP:.*]] = load ptr, ptr %[[FP_SLOT]]
+// CHECK: call ptr @llvm.localrecover(ptr @nested_break_from_finally, ptr %[[HOST_FP]], i32 0)
+// CHECK: call ptr @llvm.localrecover(ptr @"?fin$0@0@nested_break_from_finally@@", ptr %frame_pointer, i32 1)
 // CHECK: store i32 1, ptr %{{.+}}
 // CHECK: ret void
 
@@ -193,20 +195,22 @@ int nested_return_from_finally(int value) {
   return 5;
 }
 
-// The return value and destination propagate through both helpers using the
-// root host function's frame.
+// The return value uses the root host function's frame (recovered via the
+// frame pointer chain), while each bailout slot lives in its immediate parent.
 // CHECK-LABEL: define internal void @"?fin$0@0@nested_return_from_finally@@"(
-// CHECK-NOT: @llvm.localrecover(ptr @"?fin$0
 // CHECK: call ptr @llvm.localrecover(ptr @nested_return_from_finally, ptr %frame_pointer, i32 1)
 // CHECK: call ptr @llvm.localrecover(ptr @nested_return_from_finally, ptr %frame_pointer, i32 2)
-// CHECK: call ptr @llvm.localrecover(ptr @nested_return_from_finally, ptr %frame_pointer, i32 3)
-// CHECK: invoke void @"?fin$1@0@nested_return_from_finally@@"(
+// CHECK: call void (...) @llvm.localescape(ptr %frame_pointer.addr, ptr %seh.finally.bailout{{.*}})
+// CHECK: %[[RET_FP0:.*]] = call ptr @llvm.localaddress()
+// CHECK: invoke void @"?fin$1@0@nested_return_from_finally@@"(i8 noundef 0, ptr noundef %[[RET_FP0]])
 // CHECK: store i32 1, ptr %{{.+}}
 // CHECK: ret void
 // CHECK-LABEL: define internal void @"?fin$1@0@nested_return_from_finally@@"(
-// CHECK-NOT: @llvm.localrecover(ptr @"?fin$0
-// CHECK: call ptr @llvm.localrecover(ptr @nested_return_from_finally, ptr %frame_pointer, i32 3)
-// CHECK: call ptr @llvm.localrecover(ptr @nested_return_from_finally, ptr %frame_pointer, i32 2)
+// CHECK: %[[RET_FP_SLOT:.*]] = call ptr @llvm.localrecover(ptr @"?fin$0@0@nested_return_from_finally@@", ptr %frame_pointer, i32 0)
+// CHECK: %[[RET_HOST_FP:.*]] = load ptr, ptr %[[RET_FP_SLOT]]
+// CHECK: call ptr @llvm.localrecover(ptr @nested_return_from_finally, ptr %[[RET_HOST_FP]], i32 0)
+// CHECK: call ptr @llvm.localrecover(ptr @"?fin$0@0@nested_return_from_finally@@", ptr %frame_pointer, i32 1)
+// CHECK: call ptr @llvm.localrecover(ptr @nested_return_from_finally, ptr %[[RET_HOST_FP]], i32 2)
 // CHECK: store i32 11, ptr %{{.+}}
 // CHECK: store i32 1, ptr %{{.+}}
 // CHECK: ret void
@@ -254,13 +258,13 @@ struct Big nested_sret_return_from_finally(int value) {
 
 // CHECK-LABEL: define dso_local void @nested_sret_return_from_finally(
 // CHECK-LABEL: define internal void @"?fin$0@0@nested_sret_return_from_finally@@"(
-// CHECK-NOT: @llvm.localrecover(ptr @"?fin$0
 // CHECK: call ptr @llvm.localrecover(ptr @nested_sret_return_from_finally, ptr %frame_pointer,
 // CHECK: load ptr, ptr %{{.+}}
 // CHECK: invoke void @"?fin$1@0@nested_sret_return_from_finally@@"(
 // CHECK-LABEL: define internal void @"?fin$1@0@nested_sret_return_from_finally@@"(
-// CHECK-NOT: @llvm.localrecover(ptr @"?fin$0
-// CHECK: call ptr @llvm.localrecover(ptr @nested_sret_return_from_finally, ptr %frame_pointer,
+// CHECK: %[[SRET_FP_SLOT:.*]] = call ptr @llvm.localrecover(ptr @"?fin$0@0@nested_sret_return_from_finally@@", ptr %frame_pointer, i32 0)
+// CHECK: %[[SRET_HOST_FP:.*]] = load ptr, ptr %[[SRET_FP_SLOT]]
+// CHECK: call ptr @llvm.localrecover(ptr @nested_sret_return_from_finally, ptr %[[SRET_HOST_FP]],
 // CHECK: load ptr, ptr %{{.+}}
 // CHECK: call void @llvm.memcpy
 // CHECK: store i32 1, ptr %{{.+}}
