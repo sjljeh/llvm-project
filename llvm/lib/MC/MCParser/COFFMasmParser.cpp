@@ -51,6 +51,7 @@ class COFFMasmParser : public MCAsmParserExtension {
   bool parseDirectiveModel(StringRef, SMLoc);
 
   bool parseDirectiveAlias(StringRef, SMLoc);
+  bool parseDirectiveSafeSEH(StringRef, SMLoc);
 
   bool parseSEHDirectiveAllocStack(StringRef, SMLoc);
   bool parseSEHDirectiveFreeStack(StringRef, SMLoc);
@@ -150,7 +151,7 @@ class COFFMasmParser : public MCAsmParserExtension {
     addDirectiveHandler<&COFFMasmParser::parseDirectiveOption>("option");
     // popcontext
     // pushcontext
-    // .safeseh
+    addDirectiveHandler<&COFFMasmParser::parseDirectiveSafeSEH>(".safeseh");
 
     // Procedure directives
     addDirectiveHandler<&COFFMasmParser::parseDirectiveEndProc>("endp");
@@ -698,6 +699,16 @@ bool COFFMasmParser::parseDirectiveAlias(StringRef Directive, SMLoc Loc) {
 
   getStreamer().emitWeakReference(Alias, Actual);
 
+  return false;
+}
+
+bool COFFMasmParser::parseDirectiveSafeSEH(StringRef Directive, SMLoc Loc) {
+  MCSymbol *Symbol;
+  if (getParser().parseSymbol(Symbol))
+    return TokError("expected identifier in directive");
+  if (parseEOL())
+    return addErrorSuffix(" in '" + Twine(Directive) + "' directive");
+  getStreamer().emitCOFFSafeSEH(Symbol);
   return false;
 }
 
