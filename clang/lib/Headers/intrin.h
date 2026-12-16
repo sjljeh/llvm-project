@@ -510,6 +510,10 @@ unsigned __int64 __umulh(unsigned __int64 __a, unsigned __int64 __b);
 
 void __break(int);
 
+#if defined(__arm64ec__)
+void _Arm64XGenerateThunk(unsigned int);
+#endif
+
 void __writex18byte(unsigned long offset, unsigned char data);
 void __writex18word(unsigned long offset, unsigned short data);
 void __writex18dword(unsigned long offset, unsigned long data);

@@ -1418,6 +1418,12 @@ bool SemaARM::CheckAArch64BuiltinFunctionCall(const TargetInfo &TI,
   if (BuiltinID == AArch64::BI__break)
     return SemaRef.BuiltinConstantArgRange(TheCall, 0, 0, 0xffff);
 
+  if (BuiltinID == AArch64::BI_Arm64XGenerateThunk) {
+    if (getASTContext().getTargetInfo().getTriple().isWindowsArm64EC())
+      return SemaRef.BuiltinConstantArgRange(TheCall, 0, 1, 2);
+    return false;
+  }
+
   if (BuiltinID == AArch64::BI__hlt)
     return SemaRef.BuiltinConstantArgRange(TheCall, 0, 0, 0xffff);
 
