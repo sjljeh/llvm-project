@@ -212,7 +212,9 @@ bool WinEHStateFnPassImpl::runOnFunction(Function &F) {
       break;
     }
   }
-  if (!HasPads)
+  bool HasMSVCNoexcept = Personality == EHPersonality::MSVC_CXX &&
+                         F.hasFnAttribute(MSVCXXNoexceptAttr);
+  if (!HasPads && !HasMSVCNoexcept)
     return false;
 
   Type *Int8PtrType = PointerType::getUnqual(TheModule->getContext());
