@@ -63,6 +63,7 @@
 #include "llvm/IR/Constant.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
@@ -30102,6 +30103,7 @@ void BoUpSLP::BlockScheduling::initScheduleData(Instruction *FromI,
                                                 Instruction *ToI,
                                                 ScheduleData *PrevLoadStore,
                                                 ScheduleData *NextLoadStore) {
+  const bool IsAsyncEH = usesAsynchronousEH(*BB->getParent());
   ScheduleData *CurrentLoadStore = PrevLoadStore;
   for (Instruction *I = FromI; I != ToI; I = I->getNextNode()) {
     // No need to allocate data for non-schedulable instructions.
@@ -30147,7 +30149,8 @@ void BoUpSLP::BlockScheduling::initScheduleData(Instruction *FromI,
         (match(I, m_Intrinsic<Intrinsic::stacksave>()) ||
          match(I, m_Intrinsic<Intrinsic::stackrestore>())))
       RegionHasStackSave = true;
-    if (!RegionHasMayThrow && I->mayThrow())
+    if (!RegionHasMayThrow &&
+        (I->mayThrow() || (IsAsyncEH && mayFaultUnderAsyncEH(*I))))
       RegionHasMayThrow = true;
   }
   if (NextLoadStore) {
@@ -30319,11 +30322,12 @@ void BoUpSLP::BlockScheduling::calculateDependencies(
     }
 
     // A write visible after unwinding must precede the next instruction that
-    // may throw.
+    // may throw (or hardware-fault under asynchronous EH).
     if (isWriteVisibleOnUnwind(BundleMember->getInst())) {
+      const bool IsAsyncEH = usesAsynchronousEH(*BB->getParent());
       for (Instruction *I = BundleMember->getInst()->getNextNode();
            I != ScheduleEnd; I = I->getNextNode()) {
-        if (!I->mayThrow())
+        if (!I->mayThrow() && !(IsAsyncEH && mayFaultUnderAsyncEH(*I)))
           continue;
 
         // Add the dependency

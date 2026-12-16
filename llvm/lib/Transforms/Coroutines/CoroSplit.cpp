@@ -47,6 +47,7 @@
 #include "llvm/IR/DebugInfo.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Dominators.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/InstIterator.h"
@@ -432,6 +433,56 @@ static void replaceUnwindCoroEnd(AnyCoroEndInst *End, const coro::Shape &Shape,
     auto *CleanupRet = Builder.CreateCleanupRet(FromPad, nullptr);
     End->getParent()->splitBasicBlock(End);
     CleanupRet->getParent()->getTerminator()->eraseFromParent();
+
+    // Unwinding out of FromPad now exits directly to the caller of the split
+    // function rather than continuing into ramp-only outer cleanups. Update
+    // any other unwind edges exiting FromPad (for example, an
+    // invoke @llvm.seh.scope.end() emitted before coro.end under /EHa) so all
+    // unwind edges out of the funclet pad agree.
+    auto getParentPad = [](Instruction *Pad) -> Value * {
+      if (auto *FPI = dyn_cast<FuncletPadInst>(Pad))
+        return FPI->getParentPad();
+      if (auto *CSI = dyn_cast<CatchSwitchInst>(Pad))
+        return CSI->getParentPad();
+      return nullptr;
+    };
+    auto ExitsFromPad = [FromPad, &getParentPad](BasicBlock *UnwindDest) {
+      if (!UnwindDest)
+        return false;
+      Value *Cur = &*UnwindDest->getFirstNonPHIIt();
+      while (auto *I = dyn_cast_or_null<Instruction>(Cur)) {
+        Value *Parent = getParentPad(I);
+        if (!Parent)
+          break;
+        if (Parent == FromPad)
+          return false;
+        Cur = Parent;
+      }
+      return true;
+    };
+    SmallVector<Value *, 4> Worklist{FromPad};
+    SmallPtrSet<Value *, 4> Visited{FromPad};
+    while (!Worklist.empty()) {
+      Value *Pad = Worklist.pop_back_val();
+      for (User *U : llvm::make_early_inc_range(Pad->users())) {
+        if (auto *II = dyn_cast<InvokeInst>(U)) {
+          if (ExitsFromPad(II->getUnwindDest()))
+            removeUnwindEdge(II->getParent());
+        } else if (auto *CRI = dyn_cast<CleanupReturnInst>(U)) {
+          if (CRI != CleanupRet && ExitsFromPad(CRI->getUnwindDest()))
+            removeUnwindEdge(CRI->getParent());
+        } else if (auto *CSI = dyn_cast<CatchSwitchInst>(U)) {
+          Value *NextPad = CSI;
+          if (ExitsFromPad(CSI->getUnwindDest()))
+            NextPad = removeUnwindEdge(CSI->getParent());
+          if (Visited.insert(NextPad).second)
+            Worklist.push_back(NextPad);
+        } else if (auto *FPI = dyn_cast<FuncletPadInst>(U)) {
+          if (Visited.insert(FPI).second)
+            Worklist.push_back(FPI);
+        }
+      }
+    }
   }
 }
 
@@ -1532,10 +1583,84 @@ struct SwitchCoroutineSplitter {
   }
 
 private:
+  static DenseMap<const BasicBlock *, const InvokeInst *>
+  computeActiveAsyncEHScopes(const Function &F) {
+    DenseMap<const BasicBlock *, const InvokeInst *> ActiveScope;
+    if (!usesAsynchronousEH(F))
+      return ActiveScope;
+
+    using ScopeStack = SmallVector<const InvokeInst *, 4>;
+    DenseMap<const BasicBlock *, ScopeStack> BlockStacks;
+    SmallVector<const BasicBlock *, 16> Worklist;
+
+    const BasicBlock *Entry = &F.getEntryBlock();
+    BlockStacks[Entry] = {};
+    Worklist.push_back(Entry);
+
+    while (!Worklist.empty()) {
+      const BasicBlock *BB = Worklist.pop_back_val();
+      ScopeStack CurStack = BlockStacks[BB];
+      const Instruction *TI = BB->getTerminator();
+
+      if (const auto *II = dyn_cast<InvokeInst>(TI)) {
+        const Function *Callee = II->getCalledFunction();
+        if (Callee && Callee->isIntrinsic() &&
+            !II->getOperandBundle(LLVMContext::OB_funclet)) {
+          Intrinsic::ID ID = Callee->getIntrinsicID();
+          if (ID == Intrinsic::seh_try_begin ||
+              ID == Intrinsic::seh_scope_begin) {
+            CurStack.push_back(II);
+          } else if (ID == Intrinsic::seh_try_end ||
+                     ID == Intrinsic::seh_scope_end) {
+            BasicBlock *EndDest = II->getUnwindDest();
+            auto MatchIt = llvm::find_if(
+                llvm::reverse(CurStack), [EndDest](const InvokeInst *Begin) {
+                  return Begin->getUnwindDest() == EndDest;
+                });
+            if (MatchIt != CurStack.rend())
+              CurStack.erase(std::prev(MatchIt.base()), CurStack.end());
+          }
+        }
+        const BasicBlock *NormalDest = II->getNormalDest();
+        if (!NormalDest->isEHPad()) {
+          auto [It, Inserted] = BlockStacks.try_emplace(NormalDest, CurStack);
+          if (Inserted || CurStack.size() < It->second.size()) {
+            if (!Inserted)
+              It->second = CurStack;
+            Worklist.push_back(NormalDest);
+          }
+        }
+        continue;
+      }
+
+      if (isa<CatchReturnInst>(TI) || isa<CleanupReturnInst>(TI) ||
+          isa<CatchSwitchInst>(TI))
+        continue;
+
+      for (const BasicBlock *Succ : successors(BB)) {
+        if (Succ->isEHPad())
+          continue;
+        auto [It, Inserted] = BlockStacks.try_emplace(Succ, CurStack);
+        if (Inserted || CurStack.size() < It->second.size()) {
+          if (!Inserted)
+            It->second = CurStack;
+          Worklist.push_back(Succ);
+        }
+      }
+    }
+
+    for (const auto &[BB, Stack] : BlockStacks)
+      if (!Stack.empty())
+        ActiveScope[BB] = Stack.back();
+    return ActiveScope;
+  }
+
   // Create an entry block for a resume function with a switch that will jump to
   // suspend points.
   static void createResumeEntryBlock(Function &F, coro::Shape &Shape) {
     LLVMContext &C = F.getContext();
+    DenseMap<const BasicBlock *, const InvokeInst *> ActiveAsyncEHScopes =
+        computeActiveAsyncEHScopes(F);
 
     DIBuilder DBuilder(*F.getParent(), /*AllowUnresolved*/ false);
     DISubprogram *DIS = F.getSubprogram();
@@ -1618,10 +1743,14 @@ private:
       //                                    i8 1, label %cleanup]
 
       auto *SuspendBB = S->getParent();
+      const InvokeInst *ActiveAsyncBegin =
+          ActiveAsyncEHScopes.lookup(SuspendBB);
       auto *ResumeBB =
           SuspendBB->splitBasicBlock(S, "resume." + Twine(SuspendIndex));
       auto *LandingBB = ResumeBB->splitBasicBlock(
           S->getNextNode(), ResumeBB->getName() + Twine(".landing"));
+      if (ActiveAsyncBegin)
+        ActiveAsyncEHScopes[LandingBB] = ActiveAsyncBegin;
       Switch->addCase(IndexVal, ResumeBB);
 
       // Get pre-split frequency for this suspend point
@@ -1633,6 +1762,19 @@ private:
       SwitchWeights64.push_back(Weight);
 
       cast<UncondBrInst>(SuspendBB->getTerminator())->setSuccessor(LandingBB);
+      if (ActiveAsyncBegin) {
+        // Under /EHa, jumping directly from resume.entry into a suspend point
+        // bypasses the dominating seh.try.begin/seh.scope.begin invoke. Re-enter
+        // the active scope on the resume edge so WinEHPrepare assigns the
+        // resumed blocks their enclosing async-EH state.
+        BasicBlock *UnwindDest = ActiveAsyncBegin->getUnwindDest();
+        Instruction *OldTerm = ResumeBB->getTerminator();
+        InvokeInst::Create(ActiveAsyncBegin->getCalledFunction(), LandingBB,
+                           UnwindDest, {}, "", OldTerm->getIterator());
+        OldTerm->eraseFromParent();
+        for (PHINode &Phi : UnwindDest->phis())
+          Phi.addIncoming(PoisonValue::get(Phi.getType()), ResumeBB);
+      }
       auto *PN = PHINode::Create(Builder.getInt8Ty(), 2, "");
       PN->insertBefore(LandingBB->begin());
       S->replaceAllUsesWith(PN);
