@@ -18,6 +18,7 @@
 #include "X86MachineFunctionInfo.h"
 #include "X86Subtarget.h"
 #include "X86TargetMachine.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/CodeGen/Analysis.h"
 #include "llvm/CodeGen/LivePhysRegs.h"
@@ -3395,6 +3396,46 @@ void X86FrameLowering::emitCatchRetReturnValue(MachineBasicBlock &MBB,
   const DebugLoc &DL = CatchRet->getDebugLoc();
   MachineBasicBlock *CatchRetTarget = CatchRet->getOperand(0).getMBB();
 
+  const Function &F = MBB.getParent()->getFunction();
+  if (STI.is64Bit() && isMSVCXXFrameHandler4(F.getPersonalityFn())) {
+    if (const WinEHFuncInfo *EHInfo = MBB.getParent()->getWinEHFuncInfo()) {
+      auto ScopeIt = EHInfo->EHScopeMembership.find(&MBB);
+      if (ScopeIt != EHInfo->EHScopeMembership.end()) {
+        const WinEHHandlerType *OwningHandler = nullptr;
+        for (const WinEHTryBlockMapEntry &TBME : EHInfo->TryBlockMap) {
+          for (const WinEHHandlerType &Handler : TBME.HandlerArray) {
+            auto *HandlerMBB =
+                dyn_cast_if_present<MachineBasicBlock *>(Handler.Handler);
+            if (!HandlerMBB || HandlerMBB->getNumber() != ScopeIt->second)
+              continue;
+            OwningHandler = &Handler;
+            break;
+          }
+          if (OwningHandler)
+            break;
+        }
+
+        if (OwningHandler && OwningHandler->Continuations.size() <= 2) {
+          auto It = llvm::find(OwningHandler->Continuations, CatchRetTarget);
+          if (It != OwningHandler->Continuations.end()) {
+            unsigned ContinuationIndex =
+                It - OwningHandler->Continuations.begin();
+            if (ContinuationIndex == 0)
+              BuildMI(MBB, MBBI, DL, TII.get(X86::XOR32rr), X86::EAX)
+                  .addReg(X86::EAX, RegState::Undef)
+                  .addReg(X86::EAX, RegState::Undef);
+            else
+              BuildMI(MBB, MBBI, DL, TII.get(X86::MOV32ri), X86::EAX)
+                  .addImm(ContinuationIndex);
+
+            CatchRetTarget->setMachineBlockAddressTaken();
+            return;
+          }
+        }
+      }
+    }
+  }
+
   // Fill EAX/RAX with the address of the target block.
   if (STI.is64Bit()) {
     // LEA64r CatchRetTarget(%rip), %rax
@@ -4552,22 +4593,25 @@ void X86FrameLowering::processFunctionBeforeFrameFinalized(
 
   // If this function isn't doing Win64-style C++ EH, we don't need to do
   // anything.
-  if (STI.is64Bit() && MF.hasEHFunclets() &&
+  if (STI.is64Bit() && MF.getFunction().hasPersonalityFn() &&
       classifyEHPersonality(MF.getFunction().getPersonalityFn()) ==
           EHPersonality::MSVC_CXX) {
-    adjustFrameForMsvcCxxEh(MF);
+    bool IsFH4 = isMSVCXXFrameHandler4(MF.getFunction().getPersonalityFn());
+    if (MF.hasEHFunclets()) {
+      adjustFrameForMsvcCxxEh(MF, !IsFH4);
+      if (IsFH4)
+        MF.getWinEHFuncInfo()->EHScopeMembership = getEHScopeMembership(MF);
+    }
   }
 }
 
-void X86FrameLowering::adjustFrameForMsvcCxxEh(MachineFunction &MF) const {
-  // Win64 C++ EH needs to allocate the UnwindHelp object at some fixed offset
-  // relative to RSP after the prologue.  Find the offset of the last fixed
-  // object, so that we can allocate a slot immediately following it. If there
-  // were no fixed objects, use offset -SlotSize, which is immediately after the
-  // return address. Fixed objects have negative frame indices.
+void X86FrameLowering::adjustFrameForMsvcCxxEh(MachineFunction &MF,
+                                               bool NeedsUnwindHelp) const {
+  // Catch objects need fixed offsets. FrameHandler3 also needs an UnwindHelp
+  // object at a fixed offset relative to RSP after the prologue.
   MachineFrameInfo &MFI = MF.getFrameInfo();
   WinEHFuncInfo &EHInfo = *MF.getWinEHFuncInfo();
-  int64_t MinFixedObjOffset = -SlotSize;
+  int64_t MinFixedObjOffset = -int64_t(SlotSize);
   for (int I = MFI.getObjectIndexBegin(); I < 0; ++I)
     MinFixedObjOffset = std::min(MinFixedObjOffset, MFI.getObjectOffset(I));
 
@@ -4583,6 +4627,9 @@ void X86FrameLowering::adjustFrameForMsvcCxxEh(MachineFunction &MF) const {
       }
     }
   }
+
+  if (!NeedsUnwindHelp)
+    return;
 
   // Ensure alignment.
   MinFixedObjOffset -= std::abs(MinFixedObjOffset) % 8;

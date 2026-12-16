@@ -30,6 +30,7 @@
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCStreamer.h"
+#include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Target/TargetLoweringObjectFile.h"
 #include "llvm/Target/TargetMachine.h"
@@ -107,6 +108,18 @@ WinException::getWin64X86GSCookieOffset(const MachineFunction &MF) {
 /// frames keep only the epilogue check.
 std::optional<int>
 WinException::getWin64AArch64GSCookieOffset(const MachineFunction &MF) {
+  const Function &F = MF.getFunction();
+  if (F.hasPersonalityFn()) {
+    EHPersonality Per =
+        classifyEHPersonality(F.getPersonalityFn()->stripPointerCasts());
+    // Native ARM64 MSVC CRT provides __GSHandlerCheck_EH (FH3) and
+    // __GSHandlerCheck_SEH, not __GSHandlerCheck_EH4. ARM64EC additionally
+    // provides #__GSHandlerCheck_EH4.
+    if (Per == EHPersonality::MSVC_CXX &&
+        isMSVCXXFrameHandler4(F.getPersonalityFn()) &&
+        !Asm->TM.getTargetTriple().isWindowsArm64EC())
+      return std::nullopt;
+  }
   if (MF.getSubtarget().getRegisterInfo()->hasStackRealignment(MF))
     return std::nullopt;
   const MachineFrameInfo &MFI = MF.getFrameInfo();
@@ -152,9 +165,15 @@ const MCSymbol *WinException::getWin64GSHandlerSymbol(StringRef Name) {
   return Asm->OutContext.getOrCreateSymbol(Name);
 }
 
+/// Return true if \p F carries the MSVC C++ EH noexcept metadata attribute.
+static bool hasMSVCXXNoexceptAttr(const Function &F) {
+  return F.hasFnAttribute(MSVCXXNoexceptAttr);
+}
+
 /// Return the /GS-checking variant of the function's language handler:
-/// __GSHandlerCheck, __GSHandlerCheck_SEH (__C_specific_handler), or
-/// __GSHandlerCheck_EH (__CxxFrameHandler3).
+/// __GSHandlerCheck, __GSHandlerCheck_SEH (__C_specific_handler),
+/// __GSHandlerCheck_EH (__CxxFrameHandler3), or
+/// __GSHandlerCheck_EH4 (__CxxFrameHandler4).
 const MCSymbol *WinException::getWin64GSHandler(const Function &F) {
   StringRef Name = "__GSHandlerCheck";
   if (F.hasPersonalityFn()) {
@@ -162,6 +181,9 @@ const MCSymbol *WinException::getWin64GSHandler(const Function &F) {
         classifyEHPersonality(F.getPersonalityFn()->stripPointerCasts());
     if (Per == EHPersonality::MSVC_TableSEH)
       Name = "__GSHandlerCheck_SEH";
+    else if (Per == EHPersonality::MSVC_CXX &&
+             isMSVCXXFrameHandler4(F.getPersonalityFn()))
+      Name = "__GSHandlerCheck_EH4";
     else
       Name = "__GSHandlerCheck_EH";
   }
@@ -171,7 +193,7 @@ const MCSymbol *WinException::getWin64GSHandler(const Function &F) {
 /// Emit Win64 GSHandlerData after the wrapped handler's own data:
 /// 4-byte GSUnwindInfo = CookieOffset | Flags, where bits 0..1 carry
 /// UNW_FLAG_EHANDLER (0x1) / UNW_FLAG_UHANDLER (0x2) for the wrapped handler
-/// (__C_specific_handler / __CxxFrameHandler3).
+/// (__C_specific_handler / __CxxFrameHandler3 / __CxxFrameHandler4).
 /// On Win64 x86-64 realigned frames, bit 2 (GS_HAS_ALIGN = 0x4) is set and
 /// followed by int32_t AlignedBaseOffset (0, since LLVM aligns RSP directly
 /// from EstablisherFrame) and uint32_t Alignment.
@@ -179,13 +201,21 @@ void WinException::emitWin64GSHandlerData() {
   auto &OS = *Asm->OutStreamer;
   const MachineFunction &MF = *Asm->MF;
   uint32_t GSFlags = 0;
-  if (shouldEmitPersonality) {
+  bool HasActivePersonality =
+      CurrentFuncletUsesPersonality ||
+      (CurrentFuncletEntry == nullptr && shouldEmitPersonality);
+  if (HasActivePersonality) {
     const Function &F = MF.getFunction();
     EHPersonality Per =
         classifyEHPersonality(F.getPersonalityFn()->stripPointerCasts());
     if (Per == EHPersonality::MSVC_CXX) {
       const WinEHFuncInfo &FuncInfo = *MF.getWinEHFuncInfo();
-      bool IsExceptionHandler = !FuncInfo.TryBlockMap.empty();
+      bool IsExceptionHandler =
+          hasMSVCXXNoexceptAttr(F) ||
+          llvm::any_of(FuncInfo.TryBlockMap,
+                       [](const WinEHTryBlockMapEntry &Entry) {
+                         return Entry.Owner == nullptr;
+                       });
       GSFlags = (IsExceptionHandler ? 0x1u : 0u) | 0x2u;
     } else if (Per == EHPersonality::MSVC_TableSEH) {
       if (const WinEHFuncInfo *FuncInfo = MF.getWinEHFuncInfo()) {
@@ -238,9 +268,24 @@ void WinException::beginFunction(const MachineFunction *MF) {
     Per = classifyEHPersonality(PerFn);
   }
 
-  bool forceEmitPersonality = F.hasPersonalityFn() &&
-                              !isNoOpWithoutInvoke(Per) &&
-                              F.needsUnwindTableEntry();
+  // A noexcept function using MSVC C++ EH metadata enforces termination even
+  // when it has no invokes or funclets, so force the personality whenever a
+  // potentially throwing call survives (even without uwtable). Call sites
+  // inside a noexcept (nounwind) function may carry a call-site nounwind
+  // attribute even when the callee can throw, so inspect the callee.
+  bool IsCXXNoexcept =
+      F.hasPersonalityFn() && hasMSVCXXNoexceptAttr(F) &&
+      isMSVCXXFrameHandler4(F.getPersonalityFn()) &&
+      llvm::any_of(F, [](const BasicBlock &BB) {
+        return llvm::any_of(BB, [](const Instruction &I) {
+          const auto *CB = dyn_cast<CallBase>(&I);
+          return CB && mayThrowInMSVCXXNoexcept(*CB);
+        });
+      });
+  bool forceEmitPersonality =
+      F.hasPersonalityFn() &&
+      (IsCXXNoexcept ||
+       (F.needsUnwindTableEntry() && !isNoOpWithoutInvoke(Per)));
 
   // A personality that is not a function, such as a null pointer, leaves PerFn
   // empty. Nothing downstream can emit a symbol for it, so gate both cases on
@@ -320,9 +365,12 @@ void WinException::endFunction(const MachineFunction *MF) {
         emitWin64GSHandlerData();
     } else if (Per == EHPersonality::MSVC_X86SEH)
       emitExceptHandlerTable(MF);
-    else if (Per == EHPersonality::MSVC_CXX)
-      emitCXXFrameHandler3Table(MF);
-    else if (Per == EHPersonality::CoreCLR)
+    else if (Per == EHPersonality::MSVC_CXX) {
+      if (isMSVCXXFrameHandler4(F.getPersonalityFn()))
+        emitCXXFrameHandler4Table(MF);
+      else
+        emitCXXFrameHandler3Table(MF);
+    } else if (Per == EHPersonality::CoreCLR)
       emitCLRExceptionTable(MF);
     else
       emitExceptionTable();
@@ -351,8 +399,47 @@ static MCSymbol *getMCSymbolForMBB(AsmPrinter *Asm,
                                FuncLinkageName + "@4HA");
 }
 
-void WinException::beginFunclet(const MachineBasicBlock &MBB,
-                                MCSymbol *Sym) {
+static const FuncletPadInst *getFuncletPad(const MachineBasicBlock &MBB) {
+  if (!MBB.isEHFuncletEntry() || !MBB.getBasicBlock())
+    return nullptr;
+  return dyn_cast<FuncletPadInst>(MBB.getBasicBlock()->getFirstNonPHIIt());
+}
+
+bool WinException::funcletNeedsCXXFrameHandler4Personality(
+    const MachineBasicBlock &MBB) const {
+  const FuncletPadInst *Owner = getFuncletPad(MBB);
+  if (!Owner)
+    return !MBB.isEHFuncletEntry();
+  if (!isa<CatchPadInst>(Owner))
+    return false;
+
+  const WinEHFuncInfo &FuncInfo = *Asm->MF->getWinEHFuncInfo();
+  return llvm::any_of(FuncInfo.CxxUnwindMap,
+                      [Owner](const CxxUnwindMapEntry &Entry) {
+                        return Entry.Owner == Owner;
+                      }) ||
+         llvm::any_of(FuncInfo.TryBlockMap,
+                      [Owner](const WinEHTryBlockMapEntry &Entry) {
+                        return Entry.Owner == Owner;
+                      });
+}
+
+MCSymbol *
+WinException::getCXXFuncInfoSymbol(const MachineBasicBlock &MBB) const {
+  const Function &F = Asm->MF->getFunction();
+  if (!MBB.isEHFuncletEntry()) {
+    StringRef FuncLinkageName =
+        GlobalValue::dropLLVMManglingEscape(F.getName());
+    return Asm->OutContext.getOrCreateSymbol(
+        Twine("$cppxdata$", FuncLinkageName));
+  }
+
+  MCSymbol *FuncletSym = getMCSymbolForMBB(Asm, &MBB);
+  return Asm->OutContext.getOrCreateSymbol(
+      Twine("$cppxdata$", FuncletSym->getName()));
+}
+
+void WinException::beginFunclet(const MachineBasicBlock &MBB, MCSymbol *Sym) {
   CurrentFuncletEntry = &MBB;
 
   const Function &F = Asm->MF->getFunction();
@@ -384,7 +471,25 @@ void WinException::beginFunclet(const MachineBasicBlock &MBB,
       Asm->OutStreamer->emitWinCFIStartProc(Sym);
   }
 
-  if (shouldEmitPersonality) {
+  CurrentFuncletUsesPersonality = shouldEmitPersonality;
+  bool IsExceptionHandler = true;
+  if (CurrentFuncletUsesPersonality &&
+      isMSVCXXFrameHandler4(F.getPersonalityFn())) {
+    CurrentFuncletUsesPersonality =
+        funcletNeedsCXXFrameHandler4Personality(MBB);
+    if (CurrentFuncletUsesPersonality) {
+      const WinEHFuncInfo &FuncInfo = *Asm->MF->getWinEHFuncInfo();
+      const FuncletPadInst *Owner = getFuncletPad(MBB);
+      IsExceptionHandler =
+          (!Owner && F.hasFnAttribute(MSVCXXNoexceptAttr)) ||
+          llvm::any_of(FuncInfo.TryBlockMap,
+                       [Owner](const WinEHTryBlockMapEntry &Entry) {
+                         return Entry.Owner == Owner;
+                       });
+    }
+  }
+
+  if (CurrentFuncletUsesPersonality) {
     const TargetLoweringObjectFile &TLOF = Asm->getObjFileLowering();
     const Function *PerFn = nullptr;
 
@@ -401,8 +506,10 @@ void WinException::beginFunclet(const MachineBasicBlock &MBB,
     // Clang doesn't produce EH constructs inside cleanup funclets and LLVM's
     // inliner doesn't allow inlining them, this isn't a major problem in
     // practice.
+    bool HandlerExcept =
+        IsExceptionHandler || (GSCookieOffset && !MBB.isEHFuncletEntry());
     if (!CurrentFuncletEntry->isCleanupFuncletEntry())
-      Asm->OutStreamer->emitWinEHHandler(PersHandlerSym, true, true);
+      Asm->OutStreamer->emitWinEHHandler(PersHandlerSym, true, HandlerExcept);
   } else if (GSCookieOffset && !MBB.isEHFuncletEntry()) {
     // A function with no active EH handler (including one whose EH pads were
     // optimized away) checks its cookie with __GSHandlerCheck while unwound.
@@ -432,16 +539,22 @@ void WinException::endFuncletImpl() {
     if (F.hasPersonalityFn())
       Per = classifyEHPersonality(F.getPersonalityFn()->stripPointerCasts());
 
-    if (Per == EHPersonality::MSVC_CXX && shouldEmitPersonality &&
+    if (Per == EHPersonality::MSVC_CXX && CurrentFuncletUsesPersonality &&
         !CurrentFuncletEntry->isCleanupFuncletEntry()) {
       // Emit an UNWIND_INFO struct describing the prologue.
       Asm->OutStreamer->emitWinEHHandlerData();
 
       // If this is a C++ catch funclet (or the parent function),
       // emit a reference to the LSDA for the parent function.
-      StringRef FuncLinkageName = GlobalValue::dropLLVMManglingEscape(F.getName());
-      MCSymbol *FuncInfoXData = Asm->OutContext.getOrCreateSymbol(
-          Twine("$cppxdata$", FuncLinkageName));
+      MCSymbol *FuncInfoXData;
+      if (isMSVCXXFrameHandler4(F.getPersonalityFn())) {
+        FuncInfoXData = getCXXFuncInfoSymbol(*CurrentFuncletEntry);
+      } else {
+        StringRef FuncLinkageName =
+            GlobalValue::dropLLVMManglingEscape(F.getName());
+        FuncInfoXData = Asm->OutContext.getOrCreateSymbol(
+            Twine("$cppxdata$", FuncLinkageName));
+      }
       Asm->OutStreamer->emitValue(create32bitRef(FuncInfoXData), 4);
       if (GSCookieOffset && !CurrentFuncletEntry->isEHFuncletEntry())
         emitWin64GSHandlerData();
@@ -455,7 +568,7 @@ void WinException::endFuncletImpl() {
       emitCSpecificHandlerTable(MF);
       if (GSCookieOffset)
         emitWin64GSHandlerData();
-    } else if (GSCookieOffset && !shouldEmitPersonality &&
+    } else if (GSCookieOffset && !CurrentFuncletUsesPersonality &&
                !CurrentFuncletEntry->isEHFuncletEntry()) {
       Asm->OutStreamer->emitWinEHHandlerData();
       emitWin64GSHandlerData();
@@ -481,6 +594,7 @@ void WinException::endFuncletImpl() {
 
   // Let's make sure we don't try to end the same funclet twice.
   CurrentFuncletEntry = nullptr;
+  CurrentFuncletUsesPersonality = false;
 }
 
 const MCExpr *WinException::create32bitRef(const MCSymbol *Value) {
@@ -853,6 +967,305 @@ void WinException::emitSEHActionsForRange(const WinEHFuncInfo &FuncInfo,
 
     assert(UME.ToState < State && "states should decrease");
     State = UME.ToState;
+  }
+}
+
+void WinException::emitCXXFrameHandler4Table(const MachineFunction *MF) {
+  if (Asm->TM.getTargetTriple().getArch() != Triple::x86_64)
+    report_fatal_error("__CxxFrameHandler4 is only supported on x86_64");
+
+  const Function &F = MF->getFunction();
+  MCStreamer &OS = *Asm->OutStreamer;
+  const WinEHFuncInfo &FuncInfo = *MF->getWinEHFuncInfo();
+
+  struct FuncletInfo {
+    const FuncletPadInst *Owner = nullptr;
+    const MachineBasicBlock *Entry = nullptr;
+    SmallVector<int, 4> States;
+    DenseMap<int, unsigned> LocalState;
+    SmallVector<const WinEHTryBlockMapEntry *, 2> TryBlocks;
+  };
+
+  SmallVector<FuncletInfo, 2> Funclets;
+  Funclets.emplace_back();
+  Funclets.back().Entry = &MF->front();
+  for (const MachineBasicBlock &MBB : *MF) {
+    const FuncletPadInst *Owner = getFuncletPad(MBB);
+    if (!Owner || !isa<CatchPadInst>(Owner) ||
+        !funcletNeedsCXXFrameHandler4Personality(MBB))
+      continue;
+    Funclets.emplace_back();
+    Funclets.back().Owner = Owner;
+    Funclets.back().Entry = &MBB;
+  }
+
+  for (FuncletInfo &FI : Funclets) {
+    if (FI.Owner) {
+      auto It = FuncInfo.FuncletBaseStateMap.find(FI.Owner);
+      assert(It != FuncInfo.FuncletBaseStateMap.end() &&
+             "missing catch funclet base state");
+      FI.States.push_back(It->second);
+    }
+    for (unsigned State = 0; State != FuncInfo.CxxUnwindMap.size(); ++State)
+      if (FuncInfo.CxxUnwindMap[State].Owner == FI.Owner)
+        FI.States.push_back(State);
+    for (const WinEHTryBlockMapEntry &TryBlock : FuncInfo.TryBlockMap)
+      if (TryBlock.Owner == FI.Owner)
+        FI.TryBlocks.push_back(&TryBlock);
+    for (unsigned State = 0; State != FI.States.size(); ++State)
+      FI.LocalState[FI.States[State]] = State;
+  }
+
+  const bool IsEHa = MMI->getModule()->getModuleFlag("eh-asynch");
+  const bool IsNoExcept = F.hasFnAttribute(MSVCXXNoexceptAttr);
+  const TargetFrameLowering *TFI = MF->getSubtarget().getFrameLowering();
+
+  DenseMap<const MachineBasicBlock *, unsigned> MBBLayoutIndex;
+  unsigned LayoutIdx = 0;
+  for (const MachineBasicBlock &MBB : *MF)
+    MBBLayoutIndex[&MBB] = LayoutIdx++;
+
+  for (const FuncletInfo &FI : Funclets) {
+    MCSymbol *FuncInfoXData = getCXXFuncInfoSymbol(*FI.Entry);
+    MCSymbol *FuncletSym =
+        FI.Owner ? getMCSymbolForMBB(Asm, FI.Entry) : nullptr;
+    StringRef FuncLinkageName =
+        GlobalValue::dropLLVMManglingEscape(F.getName());
+    StringRef Suffix = FI.Owner ? FuncletSym->getName() : FuncLinkageName;
+
+    MCSymbol *UnwindMapXData = nullptr;
+    MCSymbol *TryBlockMapXData = nullptr;
+    if (!FI.States.empty())
+      UnwindMapXData =
+          Asm->OutContext.getOrCreateSymbol(Twine("$stateUnwindMap$", Suffix));
+    if (!FI.TryBlocks.empty())
+      TryBlockMapXData =
+          Asm->OutContext.getOrCreateSymbol(Twine("$tryMap$", Suffix));
+    MCSymbol *IPToStateXData =
+        Asm->OutContext.getOrCreateSymbol(Twine("$ip2state$", Suffix));
+
+    SmallVector<std::pair<const MCExpr *, int>, 4> IPToStateTable;
+    for (MachineFunction::const_iterator FuncletStart = MF->begin(),
+                                         FuncletEnd = MF->begin(),
+                                         End = MF->end();
+         FuncletStart != End; FuncletStart = FuncletEnd) {
+      while (++FuncletEnd != End && !FuncletEnd->isEHFuncletEntry())
+        ;
+
+      const FuncletPadInst *ThisOwner = getFuncletPad(*FuncletStart);
+      if (ThisOwner != FI.Owner)
+        continue;
+
+      int BaseState = NullState;
+      const MCSymbol *PreviousLabel = Asm->getFunctionBegin();
+      if (FI.Owner) {
+        BaseState = FuncInfo.FuncletBaseStateMap.find(FI.Owner)->second;
+        PreviousLabel = getMCSymbolForMBB(Asm, &*FuncletStart);
+      }
+
+      for (const InvokeStateChange &StateChange :
+           InvokeStateChangeIterator::range(FuncInfo, FuncletStart, FuncletEnd,
+                                            BaseState)) {
+        const MCSymbol *ChangeLabel = StateChange.NewStartLabel;
+        if (!ChangeLabel)
+          ChangeLabel = StateChange.PreviousEndLabel;
+        assert(ChangeLabel && "FH4 state change has no location");
+
+        int LocalState = NullState;
+        if (auto It = FI.LocalState.find(StateChange.NewState);
+            It != FI.LocalState.end())
+          LocalState = It->second;
+        IPToStateTable.emplace_back(getOffset(ChangeLabel, PreviousLabel),
+                                    LocalState);
+        PreviousLabel = ChangeLabel;
+      }
+      break;
+    }
+
+    uint8_t Header = 0;
+    if (FI.Owner)
+      Header |= 1 << 0;
+    if (UnwindMapXData)
+      Header |= 1 << 3;
+    if (TryBlockMapXData)
+      Header |= 1 << 4;
+    if (!IsEHa)
+      Header |= 1 << 5;
+    if (!FI.Owner && IsNoExcept)
+      Header |= 1 << 6;
+
+    OS.emitValueToAlignment(Align(4));
+    OS.emitLabel(FuncInfoXData);
+    OS.emitInt8(Header);
+    if (UnwindMapXData)
+      OS.emitValue(create32bitRef(UnwindMapXData), 4);
+    if (TryBlockMapXData)
+      OS.emitValue(create32bitRef(TryBlockMapXData), 4);
+    OS.emitValue(create32bitRef(IPToStateXData), 4);
+    if (FI.Owner)
+      OS.emitWinEH4IntValue(TFI->getWinEHParentFrameOffset(*MF));
+
+    if (UnwindMapXData) {
+      OS.emitLabel(UnwindMapXData);
+      OS.emitWinEH4IntValue(FI.States.size());
+
+      SmallVector<unsigned, 4> EntryOffsets;
+      unsigned EntryOffset = 0;
+      for (int GlobalState : FI.States) {
+        EntryOffsets.push_back(EntryOffset);
+        const CxxUnwindMapEntry &UME = FuncInfo.CxxUnwindMap[GlobalState];
+
+        int ToState = NullState;
+        if (auto It = FI.LocalState.find(UME.ToState);
+            It != FI.LocalState.end())
+          ToState = It->second;
+        assert(ToState < int(EntryOffsets.size()) - 1 &&
+               "FH4 unwind states must point backwards");
+
+        int TargetOffset = ToState == NullState ? -1 : EntryOffsets[ToState];
+        unsigned NextOffset = EntryOffset - TargetOffset;
+        uint32_t Type = unsigned(UME.Type);
+        uint32_t Encoded = (NextOffset << 2) | Type;
+        EntryOffset += OS.emitWinEH4IntValue(Encoded);
+        if (UME.Type == CxxUnwindMapEntry::ActionType::Cleanup) {
+          MCSymbol *CleanupSym = getMCSymbolForMBB(
+              Asm, dyn_cast_if_present<MachineBasicBlock *>(UME.Cleanup));
+          assert(CleanupSym && "FH4 cleanup action has no funclet");
+          OS.emitValue(create32bitRef(CleanupSym), 4);
+          EntryOffset += 4;
+        } else if (UME.Type != CxxUnwindMapEntry::ActionType::NoUW) {
+          assert(UME.Action && "FH4 direct action has no destructor");
+          assert(!MF->getSubtarget().getRegisterInfo()->hasStackRealignment(
+                     *MF) &&
+                 "FH4 direct destructor action is invalid with stack "
+                 "realignment");
+          OS.emitValue(create32bitRef(UME.Action), 4);
+          EntryOffset += 4;
+          int ObjectOffset =
+              getFrameIndexOffset(UME.Object.FrameIndex, FuncInfo);
+          assert(ObjectOffset >= 0 && "negative FH4 destructor object offset");
+          EntryOffset += OS.emitWinEH4IntValue(ObjectOffset);
+        }
+      }
+    }
+
+    SmallVector<MCSymbol *, 2> HandlerMaps;
+    if (TryBlockMapXData) {
+      OS.emitLabel(TryBlockMapXData);
+      OS.emitWinEH4IntValue(FI.TryBlocks.size());
+      for (unsigned I = 0; I != FI.TryBlocks.size(); ++I) {
+        const WinEHTryBlockMapEntry &TBME = *FI.TryBlocks[I];
+        MCSymbol *HandlerMapXData = Asm->OutContext.getOrCreateSymbol(
+            Twine("$handlerMap$") + Twine(I) + "$" + Suffix);
+        HandlerMaps.push_back(HandlerMapXData);
+
+        auto Localize = [&](int State) {
+          auto It = FI.LocalState.find(State);
+          assert(It != FI.LocalState.end() && "FH4 state has wrong owner");
+          return It->second;
+        };
+        auto LocalizeHigh = [&](int State) -> unsigned {
+          // TBME.TryHigh may belong to a nested catch funclet allocated inside
+          // this try block. Map it to the highest local state owned by FI.Owner
+          // that does not exceed TBME.TryHigh.
+          auto It = llvm::upper_bound(FI.States, State);
+          assert(It != FI.States.begin() &&
+                 "FH4 try high precedes owner's states");
+          return unsigned(std::prev(It) - FI.States.begin());
+        };
+        assert(!TBME.HandlerArray.empty() && "try block has no handlers");
+        const WinEHHandlerType &FirstHandler = TBME.HandlerArray.front();
+        const BasicBlock *HandlerBB;
+        if (auto *HandlerMBB =
+                dyn_cast<MachineBasicBlock *>(FirstHandler.Handler))
+          HandlerBB = HandlerMBB->getBasicBlock();
+        else
+          HandlerBB = cast<const BasicBlock *>(FirstHandler.Handler);
+        auto *CatchPad = cast<CatchPadInst>(HandlerBB->getFirstNonPHIIt());
+        auto CatchStateIt = FuncInfo.FuncletBaseStateMap.find(CatchPad);
+        assert(CatchStateIt != FuncInfo.FuncletBaseStateMap.end() &&
+               "missing FH4 catch state");
+        int CatchState = CatchStateIt->second;
+
+        unsigned LocalTryLow = Localize(TBME.TryLow);
+        unsigned LocalTryHigh = LocalizeHigh(TBME.TryHigh);
+        assert(LocalTryLow <= LocalTryHigh && "FH4 try range inverted");
+        OS.emitWinEH4IntValue(LocalTryLow);
+        OS.emitWinEH4IntValue(LocalTryHigh);
+        OS.emitWinEH4IntValue(Localize(CatchState));
+        OS.emitValue(create32bitRef(HandlerMapXData), 4);
+      }
+
+      for (unsigned I = 0; I != FI.TryBlocks.size(); ++I) {
+        const WinEHTryBlockMapEntry &TBME = *FI.TryBlocks[I];
+        OS.emitLabel(HandlerMaps[I]);
+        OS.emitWinEH4IntValue(TBME.HandlerArray.size());
+        for (const WinEHHandlerType &HT : TBME.HandlerArray) {
+          bool EncodeContinuations = HT.Continuations.size() <= 2;
+          bool ContinuationsAreRVA =
+              EncodeContinuations &&
+              llvm::any_of(
+                  HT.Continuations, [&](const MBBOrBasicBlock &Continuation) {
+                    const MachineBasicBlock *ContMBB =
+                        cast<MachineBasicBlock *>(Continuation);
+                    if (ContMBB->getSectionID() != FI.Entry->getSectionID())
+                      return true;
+                    return MBBLayoutIndex.lookup(ContMBB) <
+                           MBBLayoutIndex.lookup(FI.Entry);
+                  });
+          unsigned ContinuationCount =
+              EncodeContinuations ? HT.Continuations.size() : 0;
+          int CatchObjOffset = 0;
+          if (HT.CatchObj.FrameIndex != INT_MAX) {
+            CatchObjOffset =
+                getFrameIndexOffset(HT.CatchObj.FrameIndex, FuncInfo);
+            assert(CatchObjOffset != 0 && "illegal FH4 catch object offset");
+          }
+          assert(CatchObjOffset >= 0 && "negative FH4 catch object offset");
+
+          uint8_t HandlerHeader = 0;
+          if (HT.Adjectives)
+            HandlerHeader |= 1 << 0;
+          if (HT.TypeDescriptor)
+            HandlerHeader |= 1 << 1;
+          if (CatchObjOffset)
+            HandlerHeader |= 1 << 2;
+          if (ContinuationsAreRVA)
+            HandlerHeader |= 1 << 3;
+          HandlerHeader |= ContinuationCount << 4;
+          OS.emitInt8(HandlerHeader);
+          if (HT.Adjectives)
+            OS.emitWinEH4IntValue(HT.Adjectives);
+          if (HT.TypeDescriptor)
+            OS.emitValue(create32bitRef(HT.TypeDescriptor), 4);
+          if (CatchObjOffset)
+            OS.emitWinEH4IntValue(CatchObjOffset);
+
+          MCSymbol *HandlerSym = getMCSymbolForMBB(
+              Asm, dyn_cast_if_present<MachineBasicBlock *>(HT.Handler));
+          OS.emitValue(create32bitRef(HandlerSym), 4);
+          const MCSymbol *RecordStart =
+              FI.Owner ? FuncletSym : Asm->getFunctionBegin();
+          for (const MBBOrBasicBlock &Continuation :
+               ArrayRef(HT.Continuations).take_front(ContinuationCount)) {
+            const MachineBasicBlock *ContinuationMBB =
+                cast<MachineBasicBlock *>(Continuation);
+            if (ContinuationsAreRVA)
+              OS.emitValue(create32bitRef(ContinuationMBB->getSymbol()), 4);
+            else
+              OS.emitWinEH4Value(
+                  getOffset(ContinuationMBB->getSymbol(), RecordStart));
+          }
+        }
+      }
+    }
+
+    OS.emitLabel(IPToStateXData);
+    OS.emitWinEH4IntValue(IPToStateTable.size());
+    for (const auto &[IP, State] : IPToStateTable) {
+      OS.emitWinEH4Value(IP);
+      OS.emitWinEH4IntValue(State + 1);
+    }
   }
 }
 

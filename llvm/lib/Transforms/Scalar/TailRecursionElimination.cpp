@@ -71,6 +71,7 @@
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/Dominators.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
@@ -331,10 +332,13 @@ static bool markTails(const ScalarOptions &Opts, Function &F,
       // "kcfi".
       bool DisableForCold =
           shouldDisableTailCallsForCold(Opts, CI, &F, PSI, BFI);
-      bool IsNoTail = CI->isNoTailCall() || DisableForCold ||
-                      CI->hasOperandBundlesOtherThan(
-                          {LLVMContext::OB_clang_arc_attachedcall,
-                           LLVMContext::OB_ptrauth, LLVMContext::OB_kcfi});
+      bool IsNoTail =
+          CI->isNoTailCall() || DisableForCold ||
+          (F.hasFnAttribute(MSVCXXNoexceptAttr) &&
+           mayThrowInMSVCXXNoexcept(*CI)) ||
+          CI->hasOperandBundlesOtherThan(
+              {LLVMContext::OB_clang_arc_attachedcall,
+               LLVMContext::OB_ptrauth, LLVMContext::OB_kcfi});
       if (!CI->isNoTailCall() && DisableForCold)
         ++NumTREPreventedCold;
 
