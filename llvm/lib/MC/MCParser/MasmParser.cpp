@@ -432,6 +432,27 @@ private:
   SmallVector<ProcedureContext, 1> ProcedureContexts;
   SmallVector<ProcedureSymbol, 8> PendingGlobalLabels;
 
+  /// Active default calling convention from .MODEL / CLI.
+  MasmCallingConv DefaultCallingConv = MasmCallingConv::None;
+
+  /// Maps canonical MASM identifier keys to their decorated MCSymbols.
+  StringMap<MCSymbol *> DecoratedSymbols;
+
+  /// Pending PUBLIC declarations deferred until symbol definition/reference.
+  struct PendingPublicInfo {
+    std::string Name;
+    MasmCallingConv CC = MasmCallingConv::None;
+    bool HasExplicitCC = false;
+    SMLoc Loc;
+  };
+  StringMap<PendingPublicInfo> PendingPublics;
+  SmallVector<std::string, 8> PendingPublicOrder;
+  SmallVector<std::string, 4> PendingSafeSEHSymbols;
+
+  static std::optional<MasmCallingConv> parseCallingConvKeyword(StringRef Word);
+  MCSymbol *defineDataOrLabelSymbol(StringRef Name);
+  void flushPendingPublics();
+
   MCSymbol *getProcedureSymbol(StringRef Name, bool IsDefinition);
   void resolvePendingGlobalLabels();
   MCSymbol *lookupSymbolCaseAware(StringRef Name);
@@ -594,6 +615,26 @@ public:
     MemoryModel = Model;
     InterfaceType = Interface;
   }
+
+  MasmCallingConv getDefaultCallingConv() const override {
+    return DefaultCallingConv;
+  }
+  void setDefaultCallingConv(MasmCallingConv CC) override {
+    DefaultCallingConv = CC;
+  }
+  std::string
+  decorateSymbolName(StringRef Name, MasmCallingConv CC,
+                     std::optional<unsigned> ParamBytes = std::nullopt)
+      const override;
+  MCSymbol *getOrCreateDecoratedSymbol(
+      StringRef Name, MasmCallingConv CC,
+      std::optional<unsigned> ParamBytes = std::nullopt) override;
+  MCSymbol *resolveIdentifierSymbol(StringRef Name) override;
+  void addPendingSafeSEHSymbol(StringRef Name) override {
+    PendingSafeSEHSymbols.push_back(Name.str());
+  }
+  bool consumePendingPublic(StringRef Name, MasmCallingConv *OutCC = nullptr,
+                            bool *HasExplicitCC = nullptr) override;
 
   bool defineMacro(StringRef Name, StringRef Value) override;
 
@@ -1118,11 +1159,126 @@ MasmParser::~MasmParser() {
   SrcMgr.setDiagHandler(SavedDiagHandler, SavedDiagContext);
 }
 
+std::optional<MasmCallingConv>
+MasmParser::parseCallingConvKeyword(StringRef Word) {
+  return StringSwitch<std::optional<MasmCallingConv>>(Word)
+      .CaseLower("c", MasmCallingConv::C)
+      .CaseLower("syscall", MasmCallingConv::Syscall)
+      .CaseLower("stdcall", MasmCallingConv::Stdcall)
+      .CaseLower("pascal", MasmCallingConv::Pascal)
+      .CaseLower("fortran", MasmCallingConv::Fortran)
+      .CaseLower("basic", MasmCallingConv::Basic)
+      .CaseLower("fastcall", MasmCallingConv::Fastcall)
+      .Default(std::nullopt);
+}
+
+std::string
+MasmParser::decorateSymbolName(StringRef Name, MasmCallingConv CC,
+                               std::optional<unsigned> ParamBytes) const {
+  if (!Ctx.getTargetTriple().isArch32Bit())
+    return Name.str();
+  switch (CC) {
+  case MasmCallingConv::None:
+  case MasmCallingConv::Syscall:
+    return Name.str();
+  case MasmCallingConv::C:
+    return ("_" + Name).str();
+  case MasmCallingConv::Stdcall:
+    if (ParamBytes)
+      return ("_" + Name + "@" + Twine(*ParamBytes)).str();
+    return ("_" + Name).str();
+  case MasmCallingConv::Fastcall:
+    if (ParamBytes)
+      return ("@" + Name + "@" + Twine(*ParamBytes)).str();
+    return ("@" + Name).str();
+  case MasmCallingConv::Pascal:
+  case MasmCallingConv::Fortran:
+  case MasmCallingConv::Basic:
+    return Name.upper();
+  }
+  return Name.str();
+}
+
+MCSymbol *MasmParser::getOrCreateDecoratedSymbol(
+    StringRef Name, MasmCallingConv CC, std::optional<unsigned> ParamBytes) {
+  std::string Decorated = decorateSymbolName(Name, CC, ParamBytes);
+  MCSymbol *Sym = getContext().parseSymbol(Decorated);
+  DecoratedSymbols[identifierKey(Name)] = Sym;
+  return Sym;
+}
+
+bool MasmParser::consumePendingPublic(StringRef Name, MasmCallingConv *OutCC,
+                                      bool *HasExplicitCC) {
+  std::string Key = identifierKey(Name);
+  auto It = PendingPublics.find(Key);
+  if (It == PendingPublics.end())
+    return false;
+  if (OutCC)
+    *OutCC = It->second.CC;
+  if (HasExplicitCC)
+    *HasExplicitCC = It->second.HasExplicitCC;
+  PendingPublics.erase(It);
+  return true;
+}
+
+MCSymbol *MasmParser::resolveIdentifierSymbol(StringRef Name) {
+  if (MCSymbol *Sym = lookupSymbolCaseAware(Name))
+    return Sym;
+  return getContext().parseSymbol(Name);
+}
+
+MCSymbol *MasmParser::defineDataOrLabelSymbol(StringRef Name) {
+  std::string Key = identifierKey(Name);
+  MasmCallingConv PendingCC = MasmCallingConv::None;
+  bool HasExplicitCC = false;
+  if (consumePendingPublic(Name, &PendingCC, &HasExplicitCC)) {
+    MasmCallingConv CC = HasExplicitCC ? PendingCC : DefaultCallingConv;
+    MCSymbol *Sym = getOrCreateDecoratedSymbol(Name, CC);
+    getStreamer().emitSymbolAttribute(Sym, MCSA_Global);
+    return Sym;
+  }
+  auto It = DecoratedSymbols.find(Key);
+  if (It != DecoratedSymbols.end())
+    return It->second;
+  return getContext().parseSymbol(Name);
+}
+
+void MasmParser::flushPendingPublics() {
+  for (const std::string &Key : PendingPublicOrder) {
+    auto It = PendingPublics.find(Key);
+    if (It == PendingPublics.end())
+      continue;
+    PendingPublicInfo Info = std::move(It->second);
+    PendingPublics.erase(It);
+    MasmCallingConv CC =
+        Info.HasExplicitCC ? Info.CC : DefaultCallingConv;
+    MCSymbol *Sym = getOrCreateDecoratedSymbol(Info.Name, CC);
+    if (!Sym->isTemporary())
+      getStreamer().emitSymbolAttribute(Sym, MCSA_Global);
+  }
+  PendingPublicOrder.clear();
+}
+
 MCSymbol *MasmParser::lookupSymbolCaseAware(StringRef Name) {
+  std::string Key = identifierKey(Name);
+  auto DecIt = DecoratedSymbols.find(Key);
+  if (DecIt != DecoratedSymbols.end())
+    return DecIt->second;
+  auto PubIt = PendingPublics.find(Key);
+  if (PubIt != PendingPublics.end()) {
+    PendingPublicInfo Info = std::move(PubIt->second);
+    PendingPublics.erase(PubIt);
+    MasmCallingConv CC =
+        Info.HasExplicitCC ? Info.CC : DefaultCallingConv;
+    MCSymbol *Sym = getOrCreateDecoratedSymbol(Info.Name, CC);
+    if (!Sym->isTemporary())
+      getStreamer().emitSymbolAttribute(Sym, MCSA_Global);
+    return Sym;
+  }
   if (MCSymbol *Sym = getContext().lookupSymbol(Name))
     return Sym;
   if (!CaseSensitiveIdentifiers) {
-    if (MCSymbol *Sym = getContext().lookupSymbol(identifierKey(Name)))
+    if (MCSymbol *Sym = getContext().lookupSymbol(Key))
       return Sym;
     for (const auto &Entry : getContext().getSymbols()) {
       if (Entry.first().equals_insensitive(Name) && Entry.second.Symbol)
@@ -1157,10 +1313,10 @@ unsigned MasmParser::findEnclosingSourceBuffer(SMLoc &Loc) const {
 
 MCSymbol *MasmParser::getProcedureSymbol(StringRef Name, bool IsDefinition) {
   if (ProcedureContexts.empty()) {
-    if (!IsDefinition) {
-      if (MCSymbol *Global = lookupSymbolCaseAware(Name))
-        return Global;
-    }
+    if (IsDefinition)
+      return defineDataOrLabelSymbol(Name);
+    if (MCSymbol *Global = lookupSymbolCaseAware(Name))
+      return Global;
     return getContext().parseSymbol(Name);
   }
 
@@ -1273,6 +1429,12 @@ void MasmParser::exitProcedure() {
 }
 
 void MasmParser::resolvePendingGlobalLabels() {
+  flushPendingPublics();
+  for (const std::string &SafeSEHName : PendingSafeSEHSymbols) {
+    MCSymbol *Sym = resolveIdentifierSymbol(SafeSEHName);
+    Out.emitCOFFSafeSEH(Sym);
+  }
+  PendingSafeSEHSymbols.clear();
   for (const ProcedureSymbol &Pending : PendingGlobalLabels) {
     MCSymbol *Global = lookupSymbolCaseAware(Pending.Name);
     if (!Global)
@@ -2671,7 +2833,15 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
             LocalIt->getValue().Symbol->isDefined())
           return Error(IDLoc, "symbol '" + IDVal + "' is already defined");
       }
-      if (MCSymbol *Existing = lookupSymbolCaseAware(IDVal)) {
+      MasmCallingConv PendingCC = MasmCallingConv::None;
+      bool HasExplicitCC = false;
+      if (consumePendingPublic(IDVal, &PendingCC, &HasExplicitCC)) {
+        MasmCallingConv CC = HasExplicitCC ? PendingCC : DefaultCallingConv;
+        Sym = getOrCreateDecoratedSymbol(IDVal, CC);
+        if (Sym->isDefined())
+          return Error(IDLoc, "symbol '" + IDVal + "' is already defined");
+        getStreamer().emitSymbolAttribute(Sym, MCSA_Global);
+      } else if (MCSymbol *Existing = lookupSymbolCaseAware(IDVal)) {
         if (Existing->isDefined() || Existing->isVariable() ||
             isCOFFSymbolExternal(Ctx, Existing))
           return Error(IDLoc, "symbol '" + IDVal + "' is already defined");
@@ -4261,7 +4431,7 @@ bool MasmParser::parseDirectiveNamedValue(StringRef TypeName, unsigned Size,
     if (checkForValidSection())
       return addErrorSuffix(" in '" + Twine(TypeName) + "' directive");
     // Initialize named data value.
-    MCSymbol *Sym = getContext().parseSymbol(Name);
+    MCSymbol *Sym = defineDataOrLabelSymbol(Name);
     getStreamer().emitLabel(Sym);
     unsigned Count;
     if (emitIntegralValues(Size, &Count))
@@ -4454,7 +4624,7 @@ bool MasmParser::parseDirectiveNamedRealValue(StringRef TypeName,
     if (checkForValidSection())
       return addErrorSuffix(" in '" + TypeName + "' directive");
     // Initialize named data value.
-    MCSymbol *Sym = getContext().parseSymbol(Name);
+    MCSymbol *Sym = defineDataOrLabelSymbol(Name);
     getStreamer().emitLabel(Sym);
     unsigned Count;
     if (emitRealValues(Semantics, &Count))
@@ -4952,7 +5122,7 @@ bool MasmParser::parseDirectiveNamedStructValue(const StructInfo &Structure,
     if (checkForValidSection())
       return addErrorSuffix(" in '" + Twine(Directive) + "' directive");
     // Initialize named data value.
-    MCSymbol *Sym = getContext().parseSymbol(Name);
+    MCSymbol *Sym = defineDataOrLabelSymbol(Name);
     getStreamer().emitLabel(Sym);
     unsigned Count;
     if (emitStructValues(Structure, &Count))
@@ -5586,9 +5756,20 @@ bool MasmParser::parseDirectivePurgeMacro(SMLoc DirectiveLoc) {
 bool MasmParser::parseDirectiveExtern() {
   // .extern is the default - but we still need to take any provided type info.
   auto parseOp = [&]() -> bool {
-    MCSymbol *Sym;
+    MasmCallingConv CC = DefaultCallingConv;
+    if (getTok().is(AsmToken::Identifier)) {
+      if (auto ParsedCC = parseCallingConvKeyword(getTok().getIdentifier())) {
+        const AsmToken &Next = Lexer.peekTok();
+        if (Next.is(AsmToken::Identifier)) {
+          CC = *ParsedCC;
+          Lex();
+        }
+      }
+    }
+
+    StringRef Name;
     SMLoc NameLoc = getTok().getLoc();
-    if (parseSymbol(Sym))
+    if (parseIdentifier(Name))
       return Error(NameLoc, "expected name");
     if (parseToken(AsmToken::Colon))
       return true;
@@ -5597,17 +5778,26 @@ bool MasmParser::parseDirectiveExtern() {
     SMLoc TypeLoc = getTok().getLoc();
     if (parseIdentifier(TypeName))
       return Error(TypeLoc, "expected type");
+
+    std::string Key = identifierKey(Name);
     if (TypeName.equals_insensitive("abs")) {
       AsmTypeInfo Type;
       Type.Name = "abs";
-      KnownType[identifierKey(Sym->getName())] = Type;
-    } else if (!TypeName.equals_insensitive("proc")) {
+      KnownType[Key] = Type;
+    } else if (!TypeName.equals_insensitive("proc") &&
+               !TypeName.equals_insensitive("near") &&
+               !TypeName.equals_insensitive("far") &&
+               !TypeName.equals_insensitive("near16") &&
+               !TypeName.equals_insensitive("near32") &&
+               !TypeName.equals_insensitive("far16") &&
+               !TypeName.equals_insensitive("far32")) {
       AsmTypeInfo Type;
       if (lookUpType(TypeName, Type))
         return Error(TypeLoc, "unrecognized type");
-      KnownType[identifierKey(Sym->getName())] = Type;
+      KnownType[Key] = Type;
     }
 
+    MCSymbol *Sym = getOrCreateDecoratedSymbol(Name, CC);
     static_cast<MCSymbolCOFF *>(Sym)->setExternal(true);
     getStreamer().emitSymbolAttribute(Sym, MCSA_Extern);
 
@@ -5624,6 +5814,53 @@ bool MasmParser::parseDirectiveExtern() {
 bool MasmParser::parseDirectiveSymbolAttribute(MCSymbolAttr Attr) {
   auto parseOp = [&]() -> bool {
     SMLoc Loc = getTok().getLoc();
+    if (Attr == MCSA_Global) {
+      MasmCallingConv ExplicitCC = MasmCallingConv::None;
+      bool HasExplicitCC = false;
+      if (getTok().is(AsmToken::Identifier)) {
+        if (auto ParsedCC = parseCallingConvKeyword(getTok().getIdentifier())) {
+          const AsmToken &Next = Lexer.peekTok();
+          if (Next.is(AsmToken::Identifier)) {
+            ExplicitCC = *ParsedCC;
+            HasExplicitCC = true;
+            Lex();
+            Loc = getTok().getLoc();
+          }
+        }
+      }
+      StringRef Name;
+      if (parseIdentifier(Name))
+        return Error(Loc, "expected identifier");
+      std::string Key = identifierKey(Name);
+      PublicSymbols[Key] = true;
+      auto DecIt = DecoratedSymbols.find(Key);
+      if (DecIt != DecoratedSymbols.end()) {
+        MCSymbol *Sym = DecIt->second;
+        if (Sym->isTemporary())
+          return Error(Loc, "non-local symbol required");
+        if (!getStreamer().emitSymbolAttribute(Sym, Attr))
+          return Error(Loc, "unable to emit symbol attribute");
+        return false;
+      }
+      if (MCSymbol *Existing = getContext().lookupSymbol(Name);
+          Existing && Existing->isDefined()) {
+        if (Existing->isTemporary())
+          return Error(Loc, "non-local symbol required");
+        if (!getStreamer().emitSymbolAttribute(Existing, Attr))
+          return Error(Loc, "unable to emit symbol attribute");
+        return false;
+      }
+      auto [It, Inserted] = PendingPublics.try_emplace(
+          Key, PendingPublicInfo{Name.str(), ExplicitCC, HasExplicitCC, Loc});
+      if (Inserted) {
+        PendingPublicOrder.push_back(Key);
+      } else if (HasExplicitCC) {
+        It->second.CC = ExplicitCC;
+        It->second.HasExplicitCC = true;
+      }
+      return false;
+    }
+
     MCSymbol *Sym;
     if (parseSymbol(Sym))
       return Error(Loc, "expected identifier");
@@ -5634,8 +5871,6 @@ bool MasmParser::parseDirectiveSymbolAttribute(MCSymbolAttr Attr) {
 
     if (!getStreamer().emitSymbolAttribute(Sym, Attr))
       return Error(Loc, "unable to emit symbol attribute");
-    if (Attr == MCSA_Global)
-      PublicSymbols[identifierKey(Sym->getName())] = true;
     return false;
   };
 
