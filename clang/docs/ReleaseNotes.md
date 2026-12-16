@@ -1999,6 +1999,11 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
 - `_setjmpex` is now recognized as a Microsoft language builtin under
   `-fms-extensions` without requiring a prior declaration.
 
+- Added MSVC x86/x86-64 privileged system builtins (`_disable`, `_enable`,
+  `__halt`, `__wbinvd`, `__invlpg`, `__lidt`, `__sidt`, `__readcr*`/`__writecr*`,
+  `__readdr`/`__writedr`, `__readeflags`/`__writeeflags`, and
+  `__readmsr`/`__writemsr`).
+
 #### LoongArch Support
 
 - `loongarch32-*-none-elf` and `loongarch64-*-none-elf` targets now use the

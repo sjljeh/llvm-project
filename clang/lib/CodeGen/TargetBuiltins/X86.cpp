@@ -2980,6 +2980,186 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
     return Builder.CreateCall(F, Ops);
   }
 
+  case X86::BI_disable:
+  case X86::BI_enable:
+  case X86::BI__halt:
+  case X86::BI__wbinvd: {
+    llvm::FunctionType *FTy = llvm::FunctionType::get(VoidTy, false);
+    StringRef Asm;
+    switch (BuiltinID) {
+    case X86::BI_disable:
+      Asm = "cli";
+      break;
+    case X86::BI_enable:
+      Asm = "sti";
+      break;
+    case X86::BI__halt:
+      Asm = "hlt";
+      break;
+    case X86::BI__wbinvd:
+      Asm = "wbinvd";
+      break;
+    default:
+      llvm_unreachable("Unexpected privileged builtin");
+    }
+    llvm::InlineAsm *IA = llvm::InlineAsm::get(
+        FTy, Asm, "~{memory},~{dirflag},~{fpsr},~{flags}",
+        /*hasSideEffects=*/true);
+    return Builder.CreateCall(IA);
+  }
+  case X86::BI__lidt:
+  case X86::BI__sidt: {
+    llvm::FunctionType *FTy =
+        llvm::FunctionType::get(VoidTy, {Ops[0]->getType()}, false);
+    StringRef Asm = BuiltinID == X86::BI__lidt ? "lidt ($0)" : "sidt ($0)";
+    llvm::InlineAsm *IA = llvm::InlineAsm::get(
+        FTy, Asm, "r,~{memory},~{dirflag},~{fpsr},~{flags}",
+        /*hasSideEffects=*/true);
+    return Builder.CreateCall(IA, Ops[0]);
+  }
+  case X86::BI__invlpg: {
+    llvm::FunctionType *FTy =
+        llvm::FunctionType::get(VoidTy, {Ops[0]->getType()}, false);
+    llvm::InlineAsm *IA = llvm::InlineAsm::get(
+        FTy, "invlpg ($0)", "r,~{memory},~{dirflag},~{fpsr},~{flags}",
+        /*hasSideEffects=*/true);
+    return Builder.CreateCall(IA, Ops[0]);
+  }
+  case X86::BI__readmsr: {
+    llvm::StructType *ResultTy = llvm::StructType::get(Int32Ty, Int32Ty);
+    llvm::FunctionType *FTy =
+        llvm::FunctionType::get(ResultTy, {Int32Ty}, false);
+    Value *Reg = Builder.CreateZExtOrTrunc(Ops[0], Int32Ty);
+    llvm::InlineAsm *IA = llvm::InlineAsm::get(
+        FTy, "rdmsr",
+        "={ax},={dx},{cx},~{memory},~{dirflag},~{fpsr},~{flags}",
+        /*hasSideEffects=*/true);
+    Value *Call = Builder.CreateCall(IA, Reg);
+    Value *Low =
+        Builder.CreateZExt(Builder.CreateExtractValue(Call, 0), Int64Ty);
+    Value *High =
+        Builder.CreateZExt(Builder.CreateExtractValue(Call, 1), Int64Ty);
+    return Builder.CreateOr(Low, Builder.CreateShl(High, 32));
+  }
+  case X86::BI__readcr0:
+  case X86::BI__readcr2:
+  case X86::BI__readcr3:
+  case X86::BI__readcr4: {
+    llvm::Type *ResultTy = ConvertType(E->getType());
+    llvm::FunctionType *FTy = llvm::FunctionType::get(ResultTy, false);
+    StringRef Asm;
+    switch (BuiltinID) {
+    case X86::BI__readcr0:
+      Asm = "mov %cr0, $0";
+      break;
+    case X86::BI__readcr2:
+      Asm = "mov %cr2, $0";
+      break;
+    case X86::BI__readcr3:
+      Asm = "mov %cr3, $0";
+      break;
+    case X86::BI__readcr4:
+      Asm = "mov %cr4, $0";
+      break;
+    default:
+      llvm_unreachable("Unexpected readcr builtin");
+    }
+    llvm::InlineAsm *IA = llvm::InlineAsm::get(
+        FTy, Asm, "=r,~{memory},~{dirflag},~{fpsr},~{flags}",
+        /*hasSideEffects=*/true);
+    return Builder.CreateCall(IA);
+  }
+  case X86::BI__readcr8: {
+    llvm::FunctionType *FTy = llvm::FunctionType::get(Int64Ty, false);
+    llvm::InlineAsm *IA = llvm::InlineAsm::get(
+        FTy, "mov %cr8, $0", "=r,~{memory},~{dirflag},~{fpsr},~{flags}",
+        /*hasSideEffects=*/true);
+    return Builder.CreateCall(IA);
+  }
+  case X86::BI__readdr: {
+    llvm::Type *ResultTy = ConvertType(E->getType());
+    llvm::FunctionType *FTy = llvm::FunctionType::get(ResultTy, false);
+    unsigned Reg =
+        E->getArg(0)->EvaluateKnownConstInt(getContext()).getZExtValue();
+    std::string Asm = ("mov %dr" + Twine(Reg) + ", $0").str();
+    llvm::InlineAsm *IA = llvm::InlineAsm::get(
+        FTy, Asm, "=r,~{memory},~{dirflag},~{fpsr},~{flags}",
+        /*hasSideEffects=*/true);
+    return Builder.CreateCall(IA);
+  }
+  case X86::BI__readeflags: {
+    bool Is64Bit = getTarget().getTriple().getArch() == llvm::Triple::x86_64;
+    Intrinsic::ID IID = Is64Bit ? Intrinsic::x86_flags_read_u64
+                                : Intrinsic::x86_flags_read_u32;
+    return Builder.CreateCall(CGM.getIntrinsic(IID));
+  }
+  case X86::BI__writecr0:
+  case X86::BI__writecr2:
+  case X86::BI__writecr3:
+  case X86::BI__writecr4: {
+    llvm::FunctionType *FTy =
+        llvm::FunctionType::get(VoidTy, {Ops[0]->getType()}, false);
+    StringRef Asm;
+    switch (BuiltinID) {
+    case X86::BI__writecr0:
+      Asm = "mov $0, %cr0";
+      break;
+    case X86::BI__writecr2:
+      Asm = "mov $0, %cr2";
+      break;
+    case X86::BI__writecr3:
+      Asm = "mov $0, %cr3";
+      break;
+    case X86::BI__writecr4:
+      Asm = "mov $0, %cr4";
+      break;
+    default:
+      llvm_unreachable("Unexpected writecr builtin");
+    }
+    llvm::InlineAsm *IA = llvm::InlineAsm::get(
+        FTy, Asm, "r,~{memory},~{dirflag},~{fpsr},~{flags}",
+        /*hasSideEffects=*/true);
+    return Builder.CreateCall(IA, Ops[0]);
+  }
+  case X86::BI__writecr8: {
+    llvm::FunctionType *FTy =
+        llvm::FunctionType::get(VoidTy, {Int64Ty}, false);
+    llvm::InlineAsm *IA = llvm::InlineAsm::get(
+        FTy, "mov $0, %cr8", "r,~{memory},~{dirflag},~{fpsr},~{flags}",
+        /*hasSideEffects=*/true);
+    return Builder.CreateCall(IA, Ops[0]);
+  }
+  case X86::BI__writedr: {
+    unsigned Reg =
+        E->getArg(0)->EvaluateKnownConstInt(getContext()).getZExtValue();
+    std::string Asm = ("mov $0, %dr" + Twine(Reg)).str();
+    llvm::FunctionType *FTy =
+        llvm::FunctionType::get(VoidTy, {Ops[1]->getType()}, false);
+    llvm::InlineAsm *IA = llvm::InlineAsm::get(
+        FTy, Asm, "r,~{memory},~{dirflag},~{fpsr},~{flags}",
+        /*hasSideEffects=*/true);
+    return Builder.CreateCall(IA, Ops[1]);
+  }
+  case X86::BI__writeeflags: {
+    bool Is64Bit = getTarget().getTriple().getArch() == llvm::Triple::x86_64;
+    Intrinsic::ID IID = Is64Bit ? Intrinsic::x86_flags_write_u64
+                                : Intrinsic::x86_flags_write_u32;
+    return Builder.CreateCall(CGM.getIntrinsic(IID), Ops[0]);
+  }
+  case X86::BI__writemsr: {
+    Value *Reg = Builder.CreateZExtOrTrunc(Ops[0], Int32Ty);
+    Value *Val = Builder.CreateZExtOrTrunc(Ops[1], Int64Ty);
+    Value *Low = Builder.CreateTrunc(Val, Int32Ty);
+    Value *High = Builder.CreateTrunc(Builder.CreateLShr(Val, 32), Int32Ty);
+    llvm::FunctionType *FTy = llvm::FunctionType::get(
+        VoidTy, {Int32Ty, Int32Ty, Int32Ty}, false);
+    llvm::InlineAsm *IA = llvm::InlineAsm::get(
+        FTy, "wrmsr",
+        "{cx},{ax},{dx},~{memory},~{dirflag},~{fpsr},~{flags}",
+        /*hasSideEffects=*/true);
+    return Builder.CreateCall(IA, {Reg, Low, High});
+  }
+
   case X86::BI_AddressOfReturnAddress: {
     Function *F =
         CGM.getIntrinsic(Intrinsic::addressofreturnaddress, AllocaInt8PtrTy);
