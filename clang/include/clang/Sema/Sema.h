@@ -1347,6 +1347,21 @@ public:
 
   std::unique_ptr<APINotesSelectorDiagnosticState> APINotesSelectorDiagnostics;
 
+  /// A RAII object to track entry/exit of a C++ catch handler body.
+  class CXXCatchHandlerScopeRAII {
+  public:
+    explicit CXXCatchHandlerScopeRAII(Sema &S) : S(S) {
+      S.ActOnStartOfCXXCatchHandler();
+    }
+    ~CXXCatchHandlerScopeRAII() { S.ActOnFinishOfCXXCatchHandler(); }
+    CXXCatchHandlerScopeRAII(const CXXCatchHandlerScopeRAII &) = delete;
+    CXXCatchHandlerScopeRAII &
+    operator=(const CXXCatchHandlerScopeRAII &) = delete;
+
+  private:
+    Sema &S;
+  };
+
   /// A RAII object to enter scope of a compound statement.
   class CompoundScopeRAII {
   public:
@@ -11537,6 +11552,10 @@ public:
   StmtResult ActOnCapScopeReturnStmt(SourceLocation ReturnLoc, Expr *RetValExp,
                                      NamedReturnInfo &NRInfo,
                                      bool SupressSimplerImplicitMoves);
+
+  /// Track entry into and exit from a C++ catch handler body.
+  void ActOnStartOfCXXCatchHandler();
+  void ActOnFinishOfCXXCatchHandler();
 
   /// ActOnCXXCatchBlock - Takes an exception declaration and a handler block
   /// and creates a proper catch handler from them.
