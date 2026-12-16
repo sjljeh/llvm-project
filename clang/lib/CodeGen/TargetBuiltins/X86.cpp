@@ -3407,6 +3407,31 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
     return Builder.CreateBitCast(Res, Ops[0]->getType());
   }
 
+  case X86::BI__builtin_ia32_sqrtps:
+  case X86::BI__builtin_ia32_sqrtpd: {
+    CodeGenFunction::CGFPOptionsRAII FPOptsRAII(*this, E);
+    if (Builder.getIsFPConstrained()) {
+      Function *F = CGM.getIntrinsic(Intrinsic::experimental_constrained_sqrt,
+                                     Ops[0]->getType());
+      return Builder.CreateConstrainedFPCall(F, Ops[0]);
+    }
+    return Builder.CreateUnaryIntrinsic(Intrinsic::sqrt, Ops[0]);
+  }
+
+  case X86::BI__builtin_ia32_sqrtss:
+  case X86::BI__builtin_ia32_sqrtsd: {
+    CodeGenFunction::CGFPOptionsRAII FPOptsRAII(*this, E);
+    Value *A = Builder.CreateExtractElement(Ops[0], Builder.getInt32(0));
+    if (Builder.getIsFPConstrained()) {
+      Function *F = CGM.getIntrinsic(Intrinsic::experimental_constrained_sqrt,
+                                     A->getType());
+      A = Builder.CreateConstrainedFPCall(F, A);
+    } else {
+      A = Builder.CreateUnaryIntrinsic(Intrinsic::sqrt, A);
+    }
+    return Builder.CreateInsertElement(Ops[0], A, Builder.getInt32(0));
+  }
+
   case X86::BI__builtin_ia32_sqrtsh_round_mask:
   case X86::BI__builtin_ia32_sqrtsd_round_mask:
   case X86::BI__builtin_ia32_sqrtss_round_mask: {
