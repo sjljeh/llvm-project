@@ -1628,8 +1628,12 @@ const AsmToken &MasmParser::Lex(ExpandKind ExpandNextToken) {
       jumpToLoc(ParentIncludeLoc, 0, EndStatementAtEOFStack.back());
       return Lex();
     }
-    EndStatementAtEOFStack.pop_back();
-    assert(EndStatementAtEOFStack.empty());
+    if (!ActiveMacros.empty()) {
+      handleMacroExit();
+      return getTok();
+    }
+    if (!EndStatementAtEOFStack.empty())
+      EndStatementAtEOFStack.pop_back();
   }
 
   return *tok;
@@ -1650,8 +1654,7 @@ const AsmToken MasmParser::peekTok(bool ShouldSkipSpace) {
       jumpToLoc(ParentIncludeLoc, 0, EndStatementAtEOFStack.back());
       return peekTok(ShouldSkipSpace);
     }
-    EndStatementAtEOFStack.pop_back();
-    assert(EndStatementAtEOFStack.empty());
+    return AsmToken(AsmToken::Eof, StringRef());
   }
 
   assert(ReadCount == 1);
@@ -3388,7 +3391,8 @@ bool MasmParser::handleMacroInvocation(const MCAsmMacro *M, SMLoc NameLoc) {
   // Parse all statements in the macro, retrieving the exit value when it ends.
   std::string ExitValue;
   SmallVector<AsmRewrite, 4> AsmStrRewrites;
-  while (Lexer.isNot(AsmToken::Eof)) {
+  const size_t SavedMacroDepth = ActiveMacros.size() - 1;
+  while (Lexer.isNot(AsmToken::Eof) && ActiveMacros.size() > SavedMacroDepth) {
     ParseStatementInfo Info(&AsmStrRewrites);
     bool HasError = parseStatement(Info, nullptr);
 
@@ -5218,28 +5222,28 @@ bool MasmParser::parseDirectiveMacro(StringRef Name, SMLoc NameLoc) {
 
     // Otherwise, check whether we have reached the 'endm'... and determine if
     // this is a macro function.
-    if (getLexer().is(AsmToken::Identifier)) {
-      if (getTok().getIdentifier().equals_insensitive("endm")) {
-        if (MacroDepth == 0) { // Outermost macro.
-          EndToken = getTok();
-          Lexer.Lex();
-          if (getLexer().isNot(AsmToken::EndOfStatement))
-            return TokError("unexpected token in '" + EndToken.getIdentifier() +
-                            "' directive");
-          break;
-        } else {
-          // Otherwise we just found the end of an inner macro.
-          --MacroDepth;
-        }
-      } else if (getTok().getIdentifier().equals_insensitive("exitm")) {
-        if (MacroDepth == 0 && peekTok().isNot(AsmToken::EndOfStatement)) {
-          IsMacroFunction = true;
-        }
-      } else if (isMacroLikeDirective()) {
-        // We allow nested macros. Those aren't instantiated until the
-        // outermost macro is expanded so just ignore them for now.
-        ++MacroDepth;
+    if (getLexer().is(AsmToken::Identifier) &&
+        getTok().getIdentifier().equals_insensitive("endm")) {
+      if (MacroDepth == 0) { // Outermost macro.
+        EndToken = getTok();
+        Lexer.Lex();
+        if (getLexer().isNot(AsmToken::EndOfStatement))
+          return TokError("unexpected token in '" + EndToken.getIdentifier() +
+                          "' directive");
+        break;
+      } else {
+        // Otherwise we just found the end of an inner macro.
+        --MacroDepth;
       }
+    } else if (getLexer().is(AsmToken::Identifier) &&
+               getTok().getIdentifier().equals_insensitive("exitm")) {
+      if (MacroDepth == 0 && peekTok().isNot(AsmToken::EndOfStatement)) {
+        IsMacroFunction = true;
+      }
+    } else if (isMacroLikeDirective()) {
+      // We allow nested macros. Those aren't instantiated until the
+      // outermost macro is expanded so just ignore them for now.
+      ++MacroDepth;
     }
 
     // Otherwise, scan til the end of the statement.
@@ -6189,19 +6193,66 @@ void MasmParser::initializeDirectiveKindMap() {
 }
 
 bool MasmParser::isMacroLikeDirective() {
-  if (getLexer().is(AsmToken::Identifier)) {
-    bool IsMacroLike = StringSwitch<bool>(getTok().getIdentifier())
-                           .CasesLower({"repeat", "rept"}, true)
-                           .CaseLower("while", true)
-                           .CasesLower({"for", "irp"}, true)
-                           .CasesLower({"forc", "irpc"}, true)
-                           .Default(false);
-    if (IsMacroLike)
+  SmallVector<AsmToken, 32> Toks;
+  Toks.push_back(getTok());
+  AsmToken PeekBuf[31];
+  size_t PeekCount = Lexer.peekTokens(PeekBuf);
+  for (size_t I = 0; I < PeekCount; ++I) {
+    if (PeekBuf[I].is(AsmToken::EndOfStatement) || PeekBuf[I].is(AsmToken::Eof))
+      break;
+    Toks.push_back(PeekBuf[I]);
+  }
+
+  size_t Idx = 0;
+  bool HasPercent = false;
+  if (Idx < Toks.size() && Toks[Idx].is(AsmToken::Percent)) {
+    HasPercent = true;
+    ++Idx;
+  }
+  if (Idx >= Toks.size())
+    return false;
+
+  if (Toks[Idx].is(AsmToken::Identifier)) {
+    bool IsLoop = StringSwitch<bool>(Toks[Idx].getIdentifier())
+                      .CasesLower({"repeat", "rept"}, true)
+                      .CaseLower("while", true)
+                      .CasesLower({"for", "irp"}, true)
+                      .CasesLower({"forc", "irpc"}, true)
+                      .Default(false);
+    if (IsLoop)
       return true;
   }
-  if (peekTok().is(AsmToken::Identifier) &&
-      peekTok().getIdentifier().equals_insensitive("macro"))
-    return true;
+
+  // Match nested MACRO headers, including names built with '&' concatenation
+  // (e.g. "global&suffix macro") or '%' expansion (e.g. "%@CatStr(...) macro").
+  bool SawNameToken = false;
+  unsigned ParenDepth = 0;
+  while (Idx < Toks.size()) {
+    const AsmToken &T = Toks[Idx];
+    if (ParenDepth > 0) {
+      if (T.is(AsmToken::LParen))
+        ++ParenDepth;
+      else if (T.is(AsmToken::RParen))
+        --ParenDepth;
+      ++Idx;
+      continue;
+    }
+    if (SawNameToken && T.is(AsmToken::Identifier) &&
+        T.getIdentifier().equals_insensitive("macro"))
+      return true;
+    if (T.is(AsmToken::Identifier) || T.is(AsmToken::Amp) ||
+        T.is(AsmToken::Dot)) {
+      SawNameToken = true;
+      ++Idx;
+      continue;
+    }
+    if (HasPercent && SawNameToken && T.is(AsmToken::LParen)) {
+      ParenDepth = 1;
+      ++Idx;
+      continue;
+    }
+    break;
+  }
 
   return false;
 }
