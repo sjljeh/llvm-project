@@ -62,12 +62,33 @@ void WinException::endModule() {
   }
 }
 
-/// Return the /GS cookie slot offset for a Win64 x86-64 function when its
-/// unwind handler can validate the cookie.
+/// Compute the effective stack realignment used by X86FrameLowering for a
+/// Win64 x86-64 function (matching X86FrameLowering::calculateMaxStackAlign).
+static Align getWin64X86StackAlignment(const MachineFunction &MF) {
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  const TargetFrameLowering &TFI = *MF.getSubtarget().getFrameLowering();
+  Align MaxAlign = MFI.getMaxAlign();
+  if (MF.getFunction().hasFnAttribute("stackrealign")) {
+    if (MFI.hasCalls())
+      MaxAlign = std::max(MaxAlign, TFI.getStackAlign());
+    else if (MaxAlign < Align(8))
+      MaxAlign = Align(8);
+  }
+  return MaxAlign;
+}
+
+/// Return the /GS cookie slot offset for a Win64 x86-64 function (relative to
+/// the establisher frame, or to the realigned stack base when GS_HAS_ALIGN is
+/// set) when its unwind handler can validate the cookie.
 std::optional<int>
 WinException::getWin64X86GSCookieOffset(const MachineFunction &MF) {
-  if (MF.getSubtarget().getRegisterInfo()->hasStackRealignment(MF))
-    return std::nullopt;
+  if (MF.getSubtarget().getRegisterInfo()->hasStackRealignment(MF)) {
+    uint64_t Alignment = getWin64X86StackAlignment(MF).value();
+    // __GSHandlerCheckCommon negates Alignment as a 32-bit int and
+    // sign-extends it to a 64-bit mask, requiring a power of 2 <= 2^30.
+    if (Alignment == 0 || Alignment > 0x40000000ULL)
+      return std::nullopt;
+  }
   const MachineFrameInfo &MFI = MF.getFrameInfo();
   const TargetFrameLowering &TFI = *MF.getSubtarget().getFrameLowering();
   int FI = MFI.getStackProtectorIndex();
@@ -128,6 +149,9 @@ const MCSymbol *WinException::getWin64GSHandler(const Function &F) {
 /// 4-byte GSUnwindInfo = CookieOffset | Flags, where bits 0..1 carry
 /// UNW_FLAG_EHANDLER (0x1) / UNW_FLAG_UHANDLER (0x2) for the wrapped handler
 /// (__C_specific_handler / __CxxFrameHandler3).
+/// On Win64 x86-64 realigned frames, bit 2 (GS_HAS_ALIGN = 0x4) is set and
+/// followed by int32_t AlignedBaseOffset (0, since LLVM aligns RSP directly
+/// from EstablisherFrame) and uint32_t Alignment.
 void WinException::emitWin64GSHandlerData() {
   auto &OS = *Asm->OutStreamer;
   const MachineFunction &MF = *Asm->MF;
@@ -149,9 +173,23 @@ void WinException::emitWin64GSHandlerData() {
       GSFlags = 0x3u;
     }
   }
+  const bool HasWin64X86Align =
+      Asm->TM.getTargetTriple().isX86_64() &&
+      MF.getSubtarget().getRegisterInfo()->hasStackRealignment(MF);
+  if (HasWin64X86Align)
+    GSFlags |= 0x4u; // GS_HAS_ALIGN
+
   if (OS.isVerboseAsm())
     OS.AddComment("GS handler data (cookie offset | flags)");
   OS.emitInt32(static_cast<uint32_t>(*GSCookieOffset) | GSFlags);
+  if (HasWin64X86Align) {
+    if (OS.isVerboseAsm())
+      OS.AddComment("GS aligned base offset");
+    OS.emitInt32(0);
+    if (OS.isVerboseAsm())
+      OS.AddComment("GS stack alignment");
+    OS.emitInt32(static_cast<uint32_t>(getWin64X86StackAlignment(MF).value()));
+  }
 }
 
 void WinException::beginFunction(const MachineFunction *MF) {
