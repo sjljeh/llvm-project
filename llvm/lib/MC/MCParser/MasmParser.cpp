@@ -2034,6 +2034,29 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
     if (ID.isNot(AsmToken::Identifier))
       return false;
 
+    // V3 WOD_SET_FPREG and WOD_SAVE_XMM128 only have 4-bit register fields,
+    // so r16-r31 and xmm16-xmm31 cannot be encoded even under /unwindv3.
+    if ((DirKind == DK_SETFRAME || DirKind == DK_SAVEXMM128) &&
+        getStreamer().getDefaultWinCFIUnwindVersion() >= 3 &&
+        getTok().is(AsmToken::Identifier)) {
+      StringRef RegStr = getTok().getIdentifier();
+      auto ParseHighReg = [](StringRef Name, StringRef Prefix) {
+        if (!Name.starts_with_insensitive(Prefix))
+          return false;
+        unsigned RegNum = 0;
+        return !Name.drop_front(Prefix.size()).getAsInteger(10, RegNum) &&
+               RegNum >= 16 && RegNum <= 31;
+      };
+      if (DirKind == DK_SETFRAME && ParseHighReg(RegStr, "r"))
+        return Error(
+            getTok().getLoc(),
+            "frame register must fit in 4 bits (r16-r31 unsupported)");
+      if (DirKind == DK_SAVEXMM128 && ParseHighReg(RegStr, "xmm"))
+        return Error(
+            getTok().getLoc(),
+            "saved XMM register must fit in 4 bits (xmm16-xmm31 unsupported)");
+    }
+
     ParseStatus TPDirectiveReturn = getTargetParser().parseDirective(ID);
     assert(TPDirectiveReturn.isFailure() == hasPendingError() &&
            "Should only return Failure iff there was an error");

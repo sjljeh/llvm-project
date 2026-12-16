@@ -493,6 +493,36 @@ static std::optional<uint16_t> FindInPool(ArrayRef<uint8_t> Haystack,
   return static_cast<uint16_t>(std::distance(Haystack.begin(), It));
 }
 
+/// Validate that a WinEH::Instruction can be encoded in V3 WOD format,
+/// emitting a recoverable diagnostic instead of crashing on invalid operands.
+static bool ValidateV3Instruction(MCContext &Context, SMLoc Loc,
+                                  const WinEH::Instruction &Inst) {
+  auto Op = static_cast<Win64EH::UnwindOpcodes>(Inst.Operation);
+  if (Op == Win64EH::UOP_SetFPReg) {
+    if (Inst.Register > 0x0F) {
+      Context.reportError(Loc,
+                          "SET_FPREG frame register does not fit in 4 bits "
+                          "(R16-R31 unsupported)");
+      return false;
+    }
+  } else if (Op == Win64EH::UOP_SaveXMM128 ||
+             Op == Win64EH::UOP_SaveXMM128Big) {
+    if (Inst.Register > 0x0F) {
+      Context.reportError(Loc,
+                          "SAVE_XMM128 register does not fit in 4 bits "
+                          "(XMM16-XMM31 unsupported)");
+      return false;
+    }
+  } else if (Op == Win64EH::UOP_AllocSmall) {
+    if (Inst.Offset < 8 || Inst.Offset > 128 || Inst.Offset % 8 != 0) {
+      Context.reportError(
+          Loc, "UOP_AllocSmall outside expected range or alignment");
+      return false;
+    }
+  }
+  return true;
+}
+
 /// Compare the relative IP offset arrays and IpOffsetOfLastInstruction of two
 /// epilogs.
 static bool EpilogIpOffsetsMatch(const WinEH::FrameInfo::Epilog &A,
@@ -877,14 +907,29 @@ static MCSymbol *EmitUnwindInfoV3Fragment(
 static void EmitUnwindInfoV3(MCStreamer &Streamer, WinEH::FrameInfo *Info) {
   assert(!Info->Symbol && "UNWIND_INFO already has a symbol");
 
+  MCContext &Context = Streamer.getContext();
   MCObjectStreamer *OS = static_cast<MCObjectStreamer *>(&Streamer);
   const MCAssembler &Asm = OS->getAssembler();
 
+  // Validate all prolog and epilog instructions up front so invalid 5-bit
+  // registers in 4-bit WOD fields produce clean diagnostics instead of
+  // crashing inside EncodeWOD.
+  bool Valid = true;
+  for (const auto &Inst : Info->Instructions)
+    Valid &= ValidateV3Instruction(Context, Info->FunctionLoc, Inst);
   SmallVector<const WinEH::FrameInfo::Epilog *, 8> AllEpilogs;
   for (const auto &[EpilogSym, Epilog] : Info->EpilogMap) {
     if (Epilog.Instructions.empty())
       continue;
+    for (const auto &Inst : Epilog.Instructions)
+      Valid &= ValidateV3Instruction(Context, Epilog.Loc, Inst);
     AllEpilogs.push_back(&Epilog);
+  }
+  if (!Valid) {
+    MCSymbol *Sym = Context.createTempSymbol();
+    Streamer.emitLabel(Sym);
+    Info->Symbol = Sym;
+    return;
   }
 
   V3PreparedFragment Prep =
