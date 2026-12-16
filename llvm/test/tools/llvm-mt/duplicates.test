@@ -1,0 +1,141 @@
+; REQUIRES: libxml2
+; RUN: rm -rf %t && split-file %s %t
+
+; Clean manifest passes in read-only mode without -out:.
+; RUN: cp %t/clean.manifest %t/clean_orig.manifest
+; RUN: llvm-mt -nologo -manifest %t/clean.manifest -check_for_duplicates
+; RUN: cmp %t/clean.manifest %t/clean_orig.manifest
+
+; Same CLSID across different <file> elements is allowed (matching mt.exe).
+; RUN: llvm-mt -nologo -manifest %t/cross_file_clsid.manifest -check_for_duplicates
+
+; Duplicate progid across different CLSIDs is allowed (matching mt.exe).
+; RUN: llvm-mt -nologo -manifest %t/dup_progid.manifest -check_for_duplicates
+
+; All disallowed duplicate cases fail:
+; RUN: not llvm-mt -nologo -manifest %t/dup_asmid.manifest -check_for_duplicates 2>&1 | FileCheck %s --check-prefix=DUP-ASMID
+; RUN: not llvm-mt -nologo -manifest %t/dup_file.manifest -check_for_duplicates 2>&1 | FileCheck %s --check-prefix=DUP-FILE
+; RUN: not llvm-mt -nologo -manifest %t/dup_comclass.manifest -check_for_duplicates 2>&1 | FileCheck %s --check-prefix=DUP-COMCLASS
+; RUN: not llvm-mt -nologo -manifest %t/dup_typelib.manifest -check_for_duplicates 2>&1 | FileCheck %s --check-prefix=DUP-TYPELIB
+; RUN: not llvm-mt -nologo -manifest %t/dup_ps.manifest -check_for_duplicates 2>&1 | FileCheck %s --check-prefix=DUP-PS
+; RUN: not llvm-mt -nologo -manifest %t/dup_extps.manifest -check_for_duplicates 2>&1 | FileCheck %s --check-prefix=DUP-EXTPS
+; RUN: not llvm-mt -nologo -manifest %t/dup_wnd.manifest -check_for_duplicates 2>&1 | FileCheck %s --check-prefix=DUP-WND
+; RUN: not llvm-mt -nologo -manifest %t/dup_dep.manifest -check_for_duplicates 2>&1 | FileCheck %s --check-prefix=DUP-DEP
+; RUN: not llvm-mt -nologo -manifest %t/dup_clr.manifest -check_for_duplicates 2>&1 | FileCheck %s --check-prefix=DUP-CLR
+
+; DUP-ASMID: duplicate <assemblyIdentity>
+; DUP-FILE: duplicate <file>
+; DUP-COMCLASS: duplicate <comClass>
+; DUP-TYPELIB: duplicate <typelib>
+; DUP-PS: duplicate <comInterfaceProxyStub>
+; DUP-EXTPS: duplicate <comInterfaceExternalProxyStub>
+; DUP-WND: duplicate <windowClass>
+; DUP-DEP: duplicate <dependency>
+; DUP-CLR: duplicate <clrSurrogate>
+
+;--- clean.manifest
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity name="Clean" version="1.0.0.0" type="win32"/>
+  <file name="a.dll">
+    <comClass clsid="{11111111-1111-1111-1111-111111111111}"/>
+    <comClass clsid="{22222222-2222-2222-2222-222222222222}"/>
+  </file>
+</assembly>
+
+;--- cross_file_clsid.manifest
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity name="Cross" version="1.0.0.0" type="win32"/>
+  <file name="a.dll"><comClass clsid="{11111111-1111-1111-1111-111111111111}"/></file>
+  <file name="b.dll"><comClass clsid="{11111111-1111-1111-1111-111111111111}"/></file>
+</assembly>
+
+;--- dup_progid.manifest
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity name="Prog" version="1.0.0.0" type="win32"/>
+  <file name="a.dll">
+    <comClass clsid="{11111111-1111-1111-1111-111111111111}" progid="A.B"/>
+    <comClass clsid="{22222222-2222-2222-2222-222222222222}" progid="A.B"/>
+  </file>
+</assembly>
+
+;--- dup_asmid.manifest
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity name="Dup" version="1.0.0.0" type="win32"/>
+  <assemblyIdentity name="Dup" version="1.0.0.0" type="win32"/>
+</assembly>
+
+;--- dup_file.manifest
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity name="Dup" version="1.0.0.0" type="win32"/>
+  <file name="dup.dll"/>
+  <file name="DUP.DLL"/>
+</assembly>
+
+;--- dup_comclass.manifest
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity name="Dup" version="1.0.0.0" type="win32"/>
+  <file name="a.dll">
+    <comClass clsid="{11111111-1111-1111-1111-111111111111}"/>
+    <comClass clsid="{11111111-1111-1111-1111-111111111111}"/>
+  </file>
+</assembly>
+
+;--- dup_typelib.manifest
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity name="Dup" version="1.0.0.0" type="win32"/>
+  <file name="a.dll">
+    <typelib tlbid="{11111111-1111-1111-1111-111111111111}" version="1.0" helpdir=""/>
+    <typelib tlbid="{11111111-1111-1111-1111-111111111111}" version="1.0" helpdir=""/>
+  </file>
+</assembly>
+
+;--- dup_ps.manifest
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity name="Dup" version="1.0.0.0" type="win32"/>
+  <file name="a.dll">
+    <comInterfaceProxyStub name="IFoo" iid="{11111111-1111-1111-1111-111111111111}"/>
+    <comInterfaceProxyStub name="IFoo" iid="{11111111-1111-1111-1111-111111111111}"/>
+  </file>
+</assembly>
+
+;--- dup_extps.manifest
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity name="Dup" version="1.0.0.0" type="win32"/>
+  <comInterfaceExternalProxyStub name="IFoo" iid="{11111111-1111-1111-1111-111111111111}"/>
+  <comInterfaceExternalProxyStub name="IFoo" iid="{11111111-1111-1111-1111-111111111111}"/>
+</assembly>
+
+;--- dup_wnd.manifest
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity name="Dup" version="1.0.0.0" type="win32"/>
+  <file name="a.dll">
+    <windowClass>MyWnd</windowClass>
+    <windowClass>MyWnd</windowClass>
+  </file>
+</assembly>
+
+;--- dup_dep.manifest
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity name="Dup" version="1.0.0.0" type="win32"/>
+  <dependency><dependentAssembly><assemblyIdentity name="Dep" version="1.0.0.0" type="win32"/></dependentAssembly></dependency>
+  <dependency><dependentAssembly><assemblyIdentity name="Dep" version="1.0.0.0" type="win32"/></dependentAssembly></dependency>
+</assembly>
+
+;--- dup_clr.manifest
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity name="Dup" version="1.0.0.0" type="win32"/>
+  <clrClass clsid="{11111111-1111-1111-1111-111111111111}" name="A.B"/>
+  <clrSurrogate clsid="{11111111-1111-1111-1111-111111111111}" name="A.C"/>
+</assembly>

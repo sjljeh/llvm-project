@@ -1,0 +1,56 @@
+; RUN: rm -rf %t && split-file %s %t
+; RUN: llvm-midl /no_cpp /nologo /winrt /nomidl /ns_prefix /enum_class /out %t/rt /winmd %t/rt/MtDemo.winmd %t/demo.idl
+; RUN: llvm-mt -nologo -winmd:%t/rt/MtDemo.winmd -dll:MtDemo.dll -out:%t/gen.manifest
+; RUN: FileCheck %s --check-prefix=GEN < %t/gen.manifest
+; RUN: llvm-mt -nologo -winmd:%t/rt/MtDemo.winmd -dll:MtDemo.dll -manifest %t/extra.manifest -out:%t/merged.manifest
+; RUN: FileCheck %s --check-prefix=MERGED < %t/merged.manifest
+; RUN: not llvm-mt -nologo -winmd:%t/rt/MtDemo.winmd -out:%t/fail.manifest 2>&1 | FileCheck %s --check-prefix=NODLL
+
+; GEN: <file name="MtDemo.dll" hashalg="SHA1">
+; GEN-DAG: activatableClass{{.*}}name="MtDemo.DefaultClass" threadingModel="both"
+; GEN-DAG: activatableClass{{.*}}name="MtDemo.StaClass" threadingModel="sta"
+; GEN-DAG: activatableClass{{.*}}name="MtDemo.MtaClass" threadingModel="mta"
+; GEN-DAG: activatableClass{{.*}}name="MtDemo.StaticOnly" threadingModel="both"
+; GEN-NOT: NonActivatable
+; GEN-NOT: IFoo
+
+; MERGED: <file name="MtDemo.dll" hashalg="SHA1">
+; MERGED: MtDemo.DefaultClass
+; MERGED: requestedExecutionLevel level="asInvoker"
+
+; NODLL: '-winmd:' requires '-dll:'
+
+;--- demo.idl
+namespace MtDemo {
+    interface IFoo {
+        Int32 GetVal();
+    };
+    runtimeclass DefaultClass : [default] IFoo {
+        DefaultClass();
+    };
+    [threading(sta)]
+    runtimeclass StaClass : [default] IFoo {
+        StaClass();
+    };
+    [threading(mta)]
+    runtimeclass MtaClass : [default] IFoo {
+        MtaClass();
+    };
+    runtimeclass StaticOnly : [default] IFoo {
+        static Int32 Count { get; };
+    };
+    runtimeclass NonActivatable : [default] IFoo {
+    };
+}
+
+;--- extra.manifest
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+</assembly>
