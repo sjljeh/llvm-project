@@ -1872,9 +1872,12 @@ bool MasmParser::parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc,
     StringRef Identifier;
     if (parseIdentifier(Identifier))
       return Error(FirstTokenLoc, "invalid token in expression");
-    // Parse named bitwise negation.
+    // Parse named bitwise negation. In MASM, NOT has lower precedence than
+    // relational operators (EQ..GE), addition/subtraction, and multiplicative/
+    // shift operators, but higher precedence than AND/OR/XOR.
     if (Identifier.equals_insensitive("not")) {
-      if (parsePrimaryExpr(Res, EndLoc, nullptr))
+      if (parsePrimaryExpr(Res, EndLoc, nullptr) ||
+          parseBinOpRHS(6, Res, EndLoc))
         return true;
       Res = MCUnaryExpr::createNot(Res, getContext(), FirstTokenLoc);
       return false;
@@ -2188,90 +2191,113 @@ bool MasmParser::parseAbsoluteExpression(int64_t &Res) {
   return false;
 }
 
-static unsigned getGNUBinOpPrecedence(AsmToken::TokenKind K,
-                                      MCBinaryExpr::Opcode &Kind,
-                                      bool ShouldUseLogicalShr,
-                                      bool EndExpressionAtGreater) {
+static AsmToken::TokenKind mapMasmBinOpToken(const AsmToken &Tok) {
+  AsmToken::TokenKind TokKind = Tok.getKind();
+  if (TokKind == AsmToken::Identifier) {
+    TokKind = StringSwitch<AsmToken::TokenKind>(Tok.getString())
+                  .CaseLower("mod", AsmToken::Percent)
+                  .CaseLower("and", AsmToken::Amp)
+                  .CaseLower("or", AsmToken::Pipe)
+                  .CaseLower("xor", AsmToken::Caret)
+                  .CaseLower("shl", AsmToken::LessLess)
+                  .CaseLower("shr", AsmToken::GreaterGreater)
+                  .CaseLower("eq", AsmToken::EqualEqual)
+                  .CaseLower("ne", AsmToken::ExclaimEqual)
+                  .CaseLower("lt", AsmToken::Less)
+                  .CaseLower("le", AsmToken::LessEqual)
+                  .CaseLower("gt", AsmToken::Greater)
+                  .CaseLower("ge", AsmToken::GreaterEqual)
+                  .Default(TokKind);
+  }
+  return TokKind;
+}
+
+static unsigned getMasmBinOpPrecedence(AsmToken::TokenKind K,
+                                       MCBinaryExpr::Opcode &Kind,
+                                       bool ShouldUseLogicalShr,
+                                       bool EndExpressionAtGreater) {
   switch (K) {
   default:
     return 0; // not a binop.
 
-  // Lowest Precedence: &&, ||
-  case AsmToken::AmpAmp:
-    Kind = MCBinaryExpr::LAnd;
-    return 2;
+  // Lowest Precedence: ||, &&
   case AsmToken::PipePipe:
     Kind = MCBinaryExpr::LOr;
     return 1;
+  case AsmToken::AmpAmp:
+    Kind = MCBinaryExpr::LAnd;
+    return 2;
 
-  // Low Precedence: ==, !=, <>, <, <=, >, >=
+  // Bitwise OR / XOR (below AND in MASM).
+  case AsmToken::Pipe:
+    Kind = MCBinaryExpr::Or;
+    return 3;
+  case AsmToken::Caret:
+    Kind = MCBinaryExpr::Xor;
+    return 3;
+
+  // Bitwise AND (above OR/XOR, below unary NOT (5) in MASM).
+  case AsmToken::Amp:
+    Kind = MCBinaryExpr::And;
+    return 4;
+
+  // Relational operators: EQ, NE, LT, LE, GT, GE (above NOT in MASM).
   case AsmToken::EqualEqual:
     Kind = MCBinaryExpr::EQ;
-    return 3;
+    return 6;
   case AsmToken::ExclaimEqual:
   case AsmToken::LessGreater:
     Kind = MCBinaryExpr::NE;
-    return 3;
+    return 6;
   case AsmToken::Less:
     Kind = MCBinaryExpr::LT;
-    return 3;
+    return 6;
   case AsmToken::LessEqual:
     Kind = MCBinaryExpr::LTE;
-    return 3;
+    return 6;
   case AsmToken::Greater:
     if (EndExpressionAtGreater)
       return 0;
     Kind = MCBinaryExpr::GT;
-    return 3;
+    return 6;
   case AsmToken::GreaterEqual:
     Kind = MCBinaryExpr::GTE;
-    return 3;
+    return 6;
 
-  // Low Intermediate Precedence: +, -
+  // Additive operators: +, -
   case AsmToken::Plus:
     Kind = MCBinaryExpr::Add;
-    return 4;
+    return 7;
   case AsmToken::Minus:
     Kind = MCBinaryExpr::Sub;
-    return 4;
+    return 7;
 
-  // High Intermediate Precedence: |, &, ^
-  case AsmToken::Pipe:
-    Kind = MCBinaryExpr::Or;
-    return 5;
-  case AsmToken::Caret:
-    Kind = MCBinaryExpr::Xor;
-    return 5;
-  case AsmToken::Amp:
-    Kind = MCBinaryExpr::And;
-    return 5;
-
-  // Highest Precedence: *, /, %, <<, >>
+  // Multiplicative and shift operators: *, /, MOD, SHL, SHR
   case AsmToken::Star:
     Kind = MCBinaryExpr::Mul;
-    return 6;
+    return 8;
   case AsmToken::Slash:
     Kind = MCBinaryExpr::Div;
-    return 6;
+    return 8;
   case AsmToken::Percent:
     Kind = MCBinaryExpr::Mod;
-    return 6;
+    return 8;
   case AsmToken::LessLess:
     Kind = MCBinaryExpr::Shl;
-    return 6;
+    return 8;
   case AsmToken::GreaterGreater:
     if (EndExpressionAtGreater)
       return 0;
     Kind = ShouldUseLogicalShr ? MCBinaryExpr::LShr : MCBinaryExpr::AShr;
-    return 6;
+    return 8;
   }
 }
 
 unsigned MasmParser::getBinOpPrecedence(AsmToken::TokenKind K,
                                         MCBinaryExpr::Opcode &Kind) {
   bool ShouldUseLogicalShr = MAI.shouldUseLogicalShr();
-  return getGNUBinOpPrecedence(K, Kind, ShouldUseLogicalShr,
-                               AngleBracketDepth > 0);
+  return getMasmBinOpPrecedence(K, Kind, ShouldUseLogicalShr,
+                                AngleBracketDepth > 0);
 }
 
 /// Parse all binary operators with precedence >= 'Precedence'.
@@ -2280,23 +2306,7 @@ bool MasmParser::parseBinOpRHS(unsigned Precedence, const MCExpr *&Res,
                                SMLoc &EndLoc) {
   SMLoc StartLoc = Lexer.getLoc();
   while (true) {
-    AsmToken::TokenKind TokKind = Lexer.getKind();
-    if (Lexer.getKind() == AsmToken::Identifier) {
-      TokKind = StringSwitch<AsmToken::TokenKind>(Lexer.getTok().getString())
-                    .CaseLower("and", AsmToken::Amp)
-                    .CaseLower("not", AsmToken::Exclaim)
-                    .CaseLower("or", AsmToken::Pipe)
-                    .CaseLower("xor", AsmToken::Caret)
-                    .CaseLower("shl", AsmToken::LessLess)
-                    .CaseLower("shr", AsmToken::GreaterGreater)
-                    .CaseLower("eq", AsmToken::EqualEqual)
-                    .CaseLower("ne", AsmToken::ExclaimEqual)
-                    .CaseLower("lt", AsmToken::Less)
-                    .CaseLower("le", AsmToken::LessEqual)
-                    .CaseLower("gt", AsmToken::Greater)
-                    .CaseLower("ge", AsmToken::GreaterEqual)
-                    .Default(TokKind);
-    }
+    AsmToken::TokenKind TokKind = mapMasmBinOpToken(Lexer.getTok());
     MCBinaryExpr::Opcode Kind = MCBinaryExpr::Add;
     unsigned TokPrec = getBinOpPrecedence(TokKind, Kind);
 
@@ -2315,7 +2325,8 @@ bool MasmParser::parseBinOpRHS(unsigned Precedence, const MCExpr *&Res,
     // If BinOp binds less tightly with RHS than the operator after RHS, let
     // the pending operator take RHS as its LHS.
     MCBinaryExpr::Opcode Dummy;
-    unsigned NextTokPrec = getBinOpPrecedence(Lexer.getKind(), Dummy);
+    unsigned NextTokPrec =
+        getBinOpPrecedence(mapMasmBinOpToken(Lexer.getTok()), Dummy);
     if (TokPrec < NextTokPrec && parseBinOpRHS(TokPrec + 1, RHS, EndLoc))
       return true;
 
