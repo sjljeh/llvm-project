@@ -3664,10 +3664,17 @@ bool MasmParser::parseIdentifier(StringRef &Res,
   // lexical expansion of the next token.
   ExpandKind ExpandNextToken = ExpandMacros;
   if (Position == StartOfStatement &&
-      StringSwitch<bool>(Res)
-          .CaseLower("echo", true)
-          .CasesLower({"ifdef", "ifndef", "elseifdef", "elseifndef"}, true)
-          .Default(false)) {
+      (TheCondState.Ignore ||
+       StringSwitch<bool>(Res)
+           .CaseLower("echo", true)
+           .CasesLower({"ifdef", "ifndef", "elseifdef", "elseifndef"}, true)
+           .CasesLower({"ifb", "ifnb", "elseifb", "elseifnb"}, true)
+           .CasesLower({"ifdif", "ifdifi", "ifidn", "ifidni"}, true)
+           .CasesLower({"elseifdif", "elseifdifi", "elseifidn", "elseifidni"},
+                       true)
+           .CasesLower({".errb", ".errnb", ".errdef", ".errndef"}, true)
+           .CasesLower({".errdif", ".errdifi", ".erridn", ".erridni"}, true)
+           .Default(false))) {
     ExpandNextToken = DoNotExpandMacros;
   }
   Lex(ExpandNextToken);
@@ -3835,6 +3842,7 @@ bool MasmParser::parseTextItem(std::string &Data) {
   case AsmToken::LessLess:
   case AsmToken::LessGreater:
     return parseAngleBracketString(Data);
+  case AsmToken::At:
   case AsmToken::Identifier: {
     // This must be a text macro; we need to expand it accordingly.
     StringRef ID;
@@ -5769,36 +5777,45 @@ bool MasmParser::parseDirectiveIfb(SMLoc DirectiveLoc, bool ExpectBlank) {
 ///   ::= ifidn textitem, textitem
 bool MasmParser::parseDirectiveIfidn(SMLoc DirectiveLoc, bool ExpectEqual,
                                      bool CaseInsensitive) {
-  std::string String1, String2;
-
-  if (parseTextItem(String1)) {
-    if (ExpectEqual)
-      return TokError("expected text item parameter for 'ifidn' directive");
-    return TokError("expected text item parameter for 'ifdif' directive");
-  }
-
-  if (Lexer.isNot(AsmToken::Comma)) {
-    if (ExpectEqual)
-      return TokError(
-          "expected comma after first string for 'ifidn' directive");
-    return TokError("expected comma after first string for 'ifdif' directive");
-  }
-  Lex();
-
-  if (parseTextItem(String2)) {
-    if (ExpectEqual)
-      return TokError("expected text item parameter for 'ifidn' directive");
-    return TokError("expected text item parameter for 'ifdif' directive");
-  }
-
   TheCondStack.push_back(TheCondState);
   TheCondState.TheCond = AsmCond::IfCond;
-  if (CaseInsensitive)
-    TheCondState.CondMet =
-        ExpectEqual == (StringRef(String1).equals_insensitive(String2));
-  else
-    TheCondState.CondMet = ExpectEqual == (String1 == String2);
-  TheCondState.Ignore = !TheCondState.CondMet;
+
+  if (TheCondState.Ignore) {
+    eatToEndOfStatement();
+  } else {
+    std::string String1, String2;
+
+    if (parseTextItem(String1)) {
+      if (ExpectEqual)
+        return TokError("expected text item parameter for 'ifidn' directive");
+      return TokError("expected text item parameter for 'ifdif' directive");
+    }
+
+    if (Lexer.isNot(AsmToken::Comma)) {
+      if (ExpectEqual)
+        return TokError(
+            "expected comma after first string for 'ifidn' directive");
+      return TokError(
+          "expected comma after first string for 'ifdif' directive");
+    }
+    Lex(DoNotExpandMacros);
+
+    if (parseTextItem(String2)) {
+      if (ExpectEqual)
+        return TokError("expected text item parameter for 'ifidn' directive");
+      return TokError("expected text item parameter for 'ifdif' directive");
+    }
+
+    if (parseEOL())
+      return true;
+
+    if (CaseInsensitive)
+      TheCondState.CondMet =
+          ExpectEqual == (StringRef(String1).equals_insensitive(String2));
+    else
+      TheCondState.CondMet = ExpectEqual == (String1 == String2);
+    TheCondState.Ignore = !TheCondState.CondMet;
+  }
 
   return false;
 }
@@ -5997,7 +6014,7 @@ bool MasmParser::parseDirectiveElseIfidn(SMLoc DirectiveLoc, bool ExpectEqual,
       return TokError(
           "expected comma after first string for 'elseifdif' directive");
     }
-    Lex();
+    Lex(DoNotExpandMacros);
 
     if (parseTextItem(String2)) {
       if (ExpectEqual)
@@ -6005,6 +6022,9 @@ bool MasmParser::parseDirectiveElseIfidn(SMLoc DirectiveLoc, bool ExpectEqual,
             "expected text item parameter for 'elseifidn' directive");
       return TokError("expected text item parameter for 'elseifdif' directive");
     }
+
+    if (parseEOL())
+      return true;
 
     if (CaseInsensitive)
       TheCondState.CondMet =
@@ -6159,7 +6179,7 @@ bool MasmParser::parseDirectiveErrorIfidn(SMLoc DirectiveLoc, bool ExpectEqual,
     return TokError(
         "expected comma after first string for '.errdif' directive");
   }
-  Lex();
+  Lex(DoNotExpandMacros);
 
   if (parseTextItem(String2)) {
     if (ExpectEqual)
@@ -6275,10 +6295,15 @@ void MasmParser::initializeDirectiveKindMap() {
   DirectiveKindMap["ifidn"] = DK_IFIDN;
   DirectiveKindMap["ifidni"] = DK_IFIDNI;
   DirectiveKindMap["elseif"] = DK_ELSEIF;
+  DirectiveKindMap["elseife"] = DK_ELSEIFE;
+  DirectiveKindMap["elseifb"] = DK_ELSEIFB;
+  DirectiveKindMap["elseifnb"] = DK_ELSEIFNB;
   DirectiveKindMap["elseifdef"] = DK_ELSEIFDEF;
   DirectiveKindMap["elseifndef"] = DK_ELSEIFNDEF;
   DirectiveKindMap["elseifdif"] = DK_ELSEIFDIF;
+  DirectiveKindMap["elseifdifi"] = DK_ELSEIFDIFI;
   DirectiveKindMap["elseifidn"] = DK_ELSEIFIDN;
+  DirectiveKindMap["elseifidni"] = DK_ELSEIFIDNI;
   DirectiveKindMap["else"] = DK_ELSE;
   DirectiveKindMap["end"] = DK_END;
   DirectiveKindMap["endif"] = DK_ENDIF;
