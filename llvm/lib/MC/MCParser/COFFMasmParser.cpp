@@ -47,6 +47,8 @@ class COFFMasmParser : public MCAsmParserExtension {
   bool parseDirectiveSegmentEnd(StringRef, SMLoc);
   bool parseDirectiveIncludelib(StringRef, SMLoc);
   bool parseDirectiveOption(StringRef, SMLoc);
+  bool parseDirectiveCpu(StringRef, SMLoc);
+  bool parseDirectiveModel(StringRef, SMLoc);
 
   bool parseDirectiveAlias(StringRef, SMLoc);
 
@@ -147,16 +149,16 @@ class COFFMasmParser : public MCAsmParserExtension {
     addDirectiveHandler<&COFFMasmParser::parseDirectiveProc>("proc");
     // proto
 
-    // Processor directives; all ignored
-    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".386");
-    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".386p");
+    // Processor directives
+    addDirectiveHandler<&COFFMasmParser::parseDirectiveCpu>(".386");
+    addDirectiveHandler<&COFFMasmParser::parseDirectiveCpu>(".386p");
     addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".387");
-    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".486");
-    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".486p");
-    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".586");
-    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".586p");
-    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".686");
-    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".686p");
+    addDirectiveHandler<&COFFMasmParser::parseDirectiveCpu>(".486");
+    addDirectiveHandler<&COFFMasmParser::parseDirectiveCpu>(".486p");
+    addDirectiveHandler<&COFFMasmParser::parseDirectiveCpu>(".586");
+    addDirectiveHandler<&COFFMasmParser::parseDirectiveCpu>(".586p");
+    addDirectiveHandler<&COFFMasmParser::parseDirectiveCpu>(".686");
+    addDirectiveHandler<&COFFMasmParser::parseDirectiveCpu>(".686p");
     addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".k3d");
     addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".mmx");
     addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".xmm");
@@ -184,7 +186,7 @@ class COFFMasmParser : public MCAsmParserExtension {
     // .exit
     // .fardata
     // .fardata?
-    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".model");
+    addDirectiveHandler<&COFFMasmParser::parseDirectiveModel>(".model");
     // .stack
     // .startup
 
@@ -464,6 +466,57 @@ bool COFFMasmParser::parseDirectiveIncludelib(StringRef Directive, SMLoc Loc) {
 
 /// parseDirectiveOption
 ///  ::= "option" option-list
+bool COFFMasmParser::parseDirectiveCpu(StringRef Directive, SMLoc Loc) {
+  unsigned Flags = StringSwitch<unsigned>(Directive)
+                       .CaseLower(".386", 0x0D0F)
+                       .CaseLower(".386p", 0x0D8F)
+                       .CaseLower(".486", 0x0D1F)
+                       .CaseLower(".486p", 0x0D9F)
+                       .CaseLower(".586", 0x0D3F)
+                       .CaseLower(".586p", 0x0DBF)
+                       .CaseLower(".686", 0x0D5F)
+                       .CaseLower(".686p", 0x0DDF)
+                       .Default(0x0D0F);
+  cast<MCMasmParser>(getParser()).setCpuFlags(Flags);
+  return IgnoreDirective(Directive, Loc);
+}
+
+bool COFFMasmParser::parseDirectiveModel(StringRef Directive, SMLoc Loc) {
+  unsigned Model = 7;
+  unsigned Interface = 0;
+  if (getTok().is(AsmToken::Identifier)) {
+    StringRef ModelStr = getTok().getIdentifier();
+    Model = StringSwitch<unsigned>(ModelStr)
+                .CaseLower("tiny", 1)
+                .CaseLower("small", 2)
+                .CaseLower("compact", 3)
+                .CaseLower("medium", 4)
+                .CaseLower("large", 5)
+                .CaseLower("huge", 6)
+                .CaseLower("flat", 7)
+                .Default(7);
+    Lex();
+    while (parseOptionalToken(AsmToken::Comma)) {
+      if (!getTok().is(AsmToken::Identifier))
+        break;
+      StringRef Opt = getTok().getIdentifier();
+      unsigned Lang = StringSwitch<unsigned>(Opt)
+                          .CaseLower("c", 1)
+                          .CaseLower("syscall", 2)
+                          .CaseLower("stdcall", 3)
+                          .CaseLower("pascal", 4)
+                          .CaseLower("fortran", 5)
+                          .CaseLower("basic", 6)
+                          .Default(0);
+      if (Lang != 0)
+        Interface = Lang;
+      Lex();
+    }
+  }
+  cast<MCMasmParser>(getParser()).setMemoryModel(Model, Interface);
+  return IgnoreDirective(Directive, Loc);
+}
+
 bool COFFMasmParser::parseDirectiveOption(StringRef Directive, SMLoc Loc) {
   auto parseOption = [&]() -> bool {
     StringRef Option;
