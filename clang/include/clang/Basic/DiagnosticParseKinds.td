@@ -1166,6 +1166,9 @@ def warn_pragma_unsupported_action : Warning<
 def warn_pragma_invalid_specific_action : Warning<
   "unknown action '%1' for '#pragma %0' - ignored">,
   InGroup<IgnoredPragmas>;
+def warn_pragma_section_write_ignored_with_execute : Warning<
+  "attribute 'write' for '#pragma section' ignored when 'execute' is specified">,
+  InGroup<IgnoredPragmas>;
 def warn_pragma_expected_action_or_r_paren : Warning<
   "expected action or ')' in '#pragma %0' - ignored">,
   InGroup<IgnoredPragmas>;
