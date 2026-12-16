@@ -18,7 +18,7 @@
 ??$nttp_double@$BA@@@YANXZ
 ; CHECK: double __cdecl nttp_double<0.000000>(void)
 
-; Auto NTTPs ($M) with float, double, and reference
+; Auto NTTPs ($M) with float, double, reference, lambda, and union
 ??$nttp_auto_f@$MMADPMAAAAA@@@YAMXZ
 ; CHECK: float __cdecl nttp_auto_f<1.500000>(void)
 
@@ -27,3 +27,58 @@
 
 ??$nttp_auto_ref@$MAEAHE?g@@3HA@@YAHXZ
 ; CHECK: int __cdecl nttp_auto_ref<int g>(void)
+
+??$default_lambda_nttp@$MV<lambda_1_>@@2V1@@@@YAHXZ
+; CHECK: int __cdecl default_lambda_nttp<class <lambda_1_>{}>(void)
+
+??$nttp_auto_union@$MTU@@7T1@i@06@@@YAHXZ
+; CHECK: int __cdecl nttp_auto_union<union U{i:7}>(void)
+
+; Class/struct NTTPs ($2)
+??$nttp_struct@$2UPoint@@H00NBEAAEAAAAAAAAAAAA@@@@YAHXZ
+; CHECK: int __cdecl nttp_struct<struct Point{int:1, double:2.500000}>(void)
+
+??$f@$2US@@2UInner@@H00@@@@YAHXZ
+; CHECK: int __cdecl f<struct S{struct Inner{int:1}}>(void)
+
+??$f@$2US@@H002UInner@@H01@@@@YAHXZ
+; CHECK: int __cdecl f<struct S{int:1, struct Inner{int:2}}>(void)
+
+??$f@$2US@@7TU@@i@06@@@@YAHXZ
+; CHECK: int __cdecl f<struct S{union U{i:7}}>(void)
+
+??$f@$2US@@$$CBH00@@@YAHXZ
+; CHECK: int __cdecl f<struct S{int const:1}>(void)
+
+??$f@$2US@@PEAH1?g@@3HA@@@YAHXZ
+; CHECK: int __cdecl f<struct S{int *:&int g}>(void)
+
+; Array NTTPs inside struct ($3)
+??$nttp_str@$2U?$Str@$05@@3D0GI@@0GF@@0GM@@0GM@@0GP@@0A@@@@@@YAHXZ
+; CHECK: int __cdecl nttp_str<struct Str<6>{char{104, 101, 108, 108, 111, 0}}>(void)
+
+??$f@$2US@@3UInner@@2UInner@@H00@@2UInner@@H01@@@@@@YAHXZ
+; CHECK: int __cdecl f<struct S{struct Inner{struct Inner{int:1}, struct Inner{int:2}}}>(void)
+
+; Union NTTPs ($7)
+??$nttp_union@$7TU@@i@06@@@YAHXZ
+; CHECK: int __cdecl nttp_union<union U{i:7}>(void)
+
+??$nttp_union_empty@$7TU@@@@@YAHXZ
+; CHECK: int __cdecl nttp_union_empty<union U{}>(void)
+
+??$nttp_union_nested@$7TU@@s@2UPoint@@H00@@@@YAHXZ
+; CHECK: int __cdecl nttp_union_nested<union U{s:struct Point{int:1}}>(void)
+
+; Pointer-to-data-member (8) and nullptr (N) inside C++20 struct NTTPs
+??$g_pm@$2UHasPM@@PEQInner@@H82@a@@@@@YAHXZ
+; CHECK: int __cdecl g_pm<struct HasPM{int Inner::*:&Inner::a}>(void)
+
+??$f_ns@$2UOuter@@PEQInner@ns@@H823@a@@@@@YAHXZ
+; CHECK: int __cdecl f_ns<struct Outer{int ns::Inner::*:&ns::Inner::a}>(void)
+
+??$f_base@$2UHasBasePM@@PEQD@@H8B@@b@@@@@YAHXZ
+; CHECK: int __cdecl f_base<struct HasBasePM{int D::*:&B::b}>(void)
+
+??$f_plain@$2UHasPlain@@PEQPlain@@HN@@@YAHXZ
+; CHECK: int __cdecl f_plain<struct HasPlain{int Plain::*:nullptr}>(void)

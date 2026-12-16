@@ -74,6 +74,79 @@ struct FloatLiteralNode : public Node {
   double Value = 0.0;
 };
 
+struct TypedFieldNTTPNode : public Node {
+  TypedFieldNTTPNode(TypeNode *Type, Node *Value)
+      : Node(NodeKind::Unknown), Type(Type), Value(Value) {}
+
+  void output(OutputBuffer &OB, OutputFlags Flags) const override {
+    Type->output(OB, Flags);
+    OB << ":";
+    Value->output(OB, Flags);
+  }
+
+  TypeNode *Type = nullptr;
+  Node *Value = nullptr;
+};
+
+struct AggregateNTTPNode : public Node {
+  AggregateNTTPNode(TypeNode *Type, NodeArrayNode *Elements)
+      : Node(NodeKind::Unknown), Type(Type), Elements(Elements) {}
+
+  void output(OutputBuffer &OB, OutputFlags Flags) const override {
+    Type->output(OB, Flags);
+    OB << "{";
+    if (Elements) {
+      std::string_view Sep = (Flags & OF_CompactTemplateLists) ? "," : ", ";
+      Elements->output(OB, Flags, Sep);
+    }
+    OB << "}";
+  }
+
+  TypeNode *Type = nullptr;
+  NodeArrayNode *Elements = nullptr;
+};
+
+struct UnionNTTPNode : public Node {
+  UnionNTTPNode(TypeNode *Type, std::string_view Member, Node *Value)
+      : Node(NodeKind::Unknown), Type(Type), Member(Member), Value(Value) {}
+
+  void output(OutputBuffer &OB, OutputFlags Flags) const override {
+    Type->output(OB, Flags);
+    OB << "{";
+    if (Value) {
+      OB << Member << ":";
+      Value->output(OB, Flags);
+    }
+    OB << "}";
+  }
+
+  TypeNode *Type = nullptr;
+  std::string_view Member;
+  Node *Value = nullptr;
+};
+
+struct MemberPointerNTTPNode : public Node {
+  MemberPointerNTTPNode(QualifiedNameNode *ClassName, std::string_view Member)
+      : Node(NodeKind::Unknown), ClassName(ClassName), Member(Member) {}
+
+  void output(OutputBuffer &OB, OutputFlags Flags) const override {
+    OB << "&";
+    ClassName->output(OB, Flags);
+    OB << "::" << Member;
+  }
+
+  QualifiedNameNode *ClassName = nullptr;
+  std::string_view Member;
+};
+
+struct NullptrNTTPNode : public Node {
+  NullptrNTTPNode() : Node(NodeKind::Unknown) {}
+
+  void output(OutputBuffer &OB, OutputFlags Flags) const override {
+    OB << "nullptr";
+  }
+};
+
 } // namespace
 
 static bool startsWithDigit(std::string_view S) {
@@ -2513,6 +2586,137 @@ Demangler::demangleTemplateParameterList(std::string_view &MangledName) {
       double Val = 0.0;
       std::memcpy(&Val, &Bits, sizeof(Val));
       return Arena.alloc<FloatLiteralNode>(Val);
+    }
+
+    if (consumeFront(MangledName, "$2", "2", HasDollar)) {
+      // C++20 class/struct non-type template parameter:
+      //   2 <class-type> (<nested-aggregate> | <field-type> <nttp>)* @
+      TypeNode *ClassTy = demangleType(MangledName, QualifierMangleMode::Drop);
+      if (Error || !ClassTy) {
+        Error = true;
+        return nullptr;
+      }
+      NodeList *FieldHead = nullptr;
+      NodeList **FieldCur = &FieldHead;
+      size_t FieldCount = 0;
+      while (!consumeFront(MangledName, '@')) {
+        if (MangledName.empty()) {
+          Error = true;
+          return nullptr;
+        }
+        Node *FieldNode = nullptr;
+        char Next = MangledName.front();
+        if (Next == '2' || Next == '3' || Next == '7') {
+          FieldNode = Self(Self, /*HasDollar=*/false, Depth + 1);
+        } else {
+          TypeNode *FieldTy =
+              consumeFront(MangledName, "$$C")
+                  ? demangleType(MangledName, QualifierMangleMode::Mangle)
+                  : demangleType(MangledName, QualifierMangleMode::Drop);
+          if (Error || !FieldTy) {
+            Error = true;
+            return nullptr;
+          }
+          Node *FieldVal = Self(Self, /*HasDollar=*/false, Depth + 1);
+          if (Error || !FieldVal) {
+            Error = true;
+            return nullptr;
+          }
+          FieldNode = Arena.alloc<TypedFieldNTTPNode>(FieldTy, FieldVal);
+        }
+        if (Error || !FieldNode) {
+          Error = true;
+          return nullptr;
+        }
+        *FieldCur = Arena.alloc<NodeList>();
+        (*FieldCur)->N = FieldNode;
+        FieldCur = &(*FieldCur)->Next;
+        ++FieldCount;
+      }
+      NodeArrayNode *Fields =
+          FieldCount > 0 ? nodeListToNodeArray(Arena, FieldHead, FieldCount)
+                         : nullptr;
+      return Arena.alloc<AggregateNTTPNode>(ClassTy, Fields);
+    }
+
+    if (consumeFront(MangledName, "$3", "3", HasDollar)) {
+      // C++20 array non-type template parameter:
+      //   3 <elem-type> (<nttp> @)* @
+      TypeNode *ElemTy =
+          consumeFront(MangledName, "$$C")
+              ? demangleType(MangledName, QualifierMangleMode::Mangle)
+              : demangleType(MangledName, QualifierMangleMode::Drop);
+      if (Error || !ElemTy) {
+        Error = true;
+        return nullptr;
+      }
+      NodeList *ElemHead = nullptr;
+      NodeList **ElemCur = &ElemHead;
+      size_t ElemCount = 0;
+      while (!consumeFront(MangledName, '@')) {
+        if (MangledName.empty()) {
+          Error = true;
+          return nullptr;
+        }
+        Node *ElemVal = Self(Self, /*HasDollar=*/false, Depth + 1);
+        if (Error || !ElemVal || !consumeFront(MangledName, '@')) {
+          Error = true;
+          return nullptr;
+        }
+        *ElemCur = Arena.alloc<NodeList>();
+        (*ElemCur)->N = ElemVal;
+        ElemCur = &(*ElemCur)->Next;
+        ++ElemCount;
+      }
+      NodeArrayNode *Elems =
+          ElemCount > 0 ? nodeListToNodeArray(Arena, ElemHead, ElemCount)
+                        : nullptr;
+      return Arena.alloc<AggregateNTTPNode>(ElemTy, Elems);
+    }
+
+    if (consumeFront(MangledName, "$7", "7", HasDollar)) {
+      // C++20 union non-type template parameter:
+      //   7 <union-type> (@ | <member-name>@ <nttp> @)
+      TypeNode *UnionTy = demangleType(MangledName, QualifierMangleMode::Drop);
+      if (Error || !UnionTy) {
+        Error = true;
+        return nullptr;
+      }
+      if (consumeFront(MangledName, '@'))
+        return Arena.alloc<UnionNTTPNode>(UnionTy, std::string_view{}, nullptr);
+      std::string_view Member =
+          demangleSimpleString(MangledName, /*Memorize=*/false);
+      if (Error)
+        return nullptr;
+      Node *Val = Self(Self, /*HasDollar=*/false, Depth + 1);
+      if (Error || !Val || !consumeFront(MangledName, '@')) {
+        Error = true;
+        return nullptr;
+      }
+      return Arena.alloc<UnionNTTPNode>(UnionTy, Member, Val);
+    }
+
+    if (consumeFront(MangledName, "$8", "8", HasDollar)) {
+      // C++20 pointer-to-data-member non-type template parameter:
+      //   8 <class-qualified-name> <member-name>@ @
+      QualifiedNameNode *ClassName =
+          demangleFullyQualifiedTypeName(MangledName);
+      if (Error || !ClassName) {
+        Error = true;
+        return nullptr;
+      }
+      std::string_view Member =
+          demangleSimpleString(MangledName, /*Memorize=*/false);
+      if (Error || Member.empty() || !consumeFront(MangledName, '@')) {
+        Error = true;
+        return nullptr;
+      }
+      return Arena.alloc<MemberPointerNTTPNode>(ClassName, Member);
+    }
+
+    if (!HasDollar && consumeFront(MangledName, 'N')) {
+      // Null pointer-to-member inside C++20 aggregate NTTP.
+      return Arena.alloc<NullptrNTTPNode>();
     }
 
     return nullptr;
