@@ -1896,6 +1896,11 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
   inside C++ `catch` blocks on Windows EH targets (including within template
   instantiations), matching MSVC.
 
+- Extended MSVC `#pragma section` to support `shared`, `nopage`, `nocache`,
+  `discard`, and `remove` COFF section flags (forwarded via the
+  `"coff-section-flags"` IR attribute) and kept `const` globals allocated into
+  writable `#pragma section(".data")` non-constant.
+
 #### LoongArch Support
 
 - `loongarch32-*-none-elf` and `loongarch64-*-none-elf` targets now use the
