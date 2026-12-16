@@ -1955,10 +1955,13 @@ namespace {
 struct CaptureFinder : ConstStmtVisitor<CaptureFinder> {
   CodeGenFunction &ParentCGF;
   const VarDecl *ParentThis;
+  bool IsFilter;
+  unsigned NestedExceptDepth = 0;
   llvm::SmallSetVector<const VarDecl *, 4> Captures;
   Address SEHCodeSlot = Address::invalid();
-  CaptureFinder(CodeGenFunction &ParentCGF, const VarDecl *ParentThis)
-      : ParentCGF(ParentCGF), ParentThis(ParentThis) {}
+  CaptureFinder(CodeGenFunction &ParentCGF, const VarDecl *ParentThis,
+                bool IsFilter)
+      : ParentCGF(ParentCGF), ParentThis(ParentThis), IsFilter(IsFilter) {}
 
   // Return true if we need to do any capturing work.
   bool foundCaptures() {
@@ -1978,9 +1981,13 @@ struct CaptureFinder : ConstStmtVisitor<CaptureFinder> {
     }
     // See if this is a capture, then recurse.
     ConstStmtVisitor<CaptureFinder>::Visit(S);
+    if (isa<SEHExceptStmt>(S))
+      ++NestedExceptDepth;
     for (const Stmt *Child : S->children())
       if (Child)
         Visit(Child);
+    if (isa<SEHExceptStmt>(S))
+      --NestedExceptDepth;
   }
 
   void VisitDeclRefExpr(const DeclRefExpr *E) {
@@ -1998,18 +2005,17 @@ struct CaptureFinder : ConstStmtVisitor<CaptureFinder> {
   }
 
   void VisitCallExpr(const CallExpr *E) {
-    // We only need to add parent frame allocations for these builtins in x86.
-    if (ParentCGF.getTarget().getTriple().getArch() != llvm::Triple::x86)
+    // Filter helpers save their own exception code via
+    // EmitSEHExceptionCodeSave, and calls inside a nested __except belong to
+    // that inner __except rather than ParentCGF.
+    if (IsFilter || NestedExceptDepth > 0)
       return;
 
     unsigned ID = E->getBuiltinCallee();
     switch (ID) {
     case Builtin::BI__exception_code:
     case Builtin::BI_exception_code:
-      // This is the simple case where we are the outermost finally. All we
-      // have to do here is make sure we escape this and recover it in the
-      // outlined handler.
-      if (!SEHCodeSlot.isValid())
+      if (!SEHCodeSlot.isValid() && !ParentCGF.SEHCodeSlotStack.empty())
         SEHCodeSlot = ParentCGF.SEHCodeSlotStack.back();
       break;
     }
@@ -2175,7 +2181,7 @@ void CodeGenFunction::EmitCapturedLocals(CodeGenFunction &ParentCGF,
                                          const Stmt *OutlinedStmt,
                                          bool IsFilter) {
   // Find all captures in the Stmt.
-  CaptureFinder Finder(ParentCGF, ParentCGF.CXXABIThisDecl);
+  CaptureFinder Finder(ParentCGF, ParentCGF.CXXABIThisDecl, IsFilter);
   Finder.Visit(OutlinedStmt);
   bool HasBailoutSlot = SEHFinallyBailoutParentAlloca.isValid();
 
