@@ -3113,6 +3113,19 @@ void CodeGenModule::ConstructAttributeList(StringRef Name,
       RetAttrs.addNoFPClassAttr(
           CodeGenUtils::getNoFPClassTestMask(getLangOpts()));
 
+    // On ARM64EC, aggregates of 9..15 bytes are coerced to [2 x i64] (16 bytes)
+    // for AArch64 register passing, losing their true byte size needed for
+    // exact thunk mangling ($m9..$m15) and exact-size x64 sret stores.
+    if (getTriple().isWindowsArm64EC() && RetAI.getKind() == ABIArgInfo::Direct &&
+        RetAI.getCoerceToType() && !RetTy->isVoidType() &&
+        !RetTy->isIncompleteType() && RetTy->isConstantSizeType()) {
+      uint64_t TrueBytes = getContext().getTypeSizeInChars(RetTy).getQuantity();
+      llvm::TypeSize CoercedSize = DL.getTypeStoreSize(RetAI.getCoerceToType());
+      if (!CoercedSize.isScalable() && TrueBytes > 8 &&
+          TrueBytes < CoercedSize.getFixedValue())
+        RetAttrs.addAttribute("arm64ec-arg-size", llvm::utostr(TrueBytes));
+    }
+
     break;
   case ABIArgInfo::Ignore:
     break;
@@ -3289,6 +3302,17 @@ void CodeGenModule::ConstructAttributeList(StringRef Name,
       if (canApplyNoFPClass(AI, ParamType, false))
         Attrs.addNoFPClassAttr(
             CodeGenUtils::getNoFPClassTestMask(getLangOpts()));
+
+      if (getTriple().isWindowsArm64EC() && AI.getKind() == ABIArgInfo::Direct &&
+          AI.getCoerceToType() && !ParamType->isIncompleteType() &&
+          ParamType->isConstantSizeType()) {
+        uint64_t TrueBytes =
+            getContext().getTypeSizeInChars(ParamType).getQuantity();
+        llvm::TypeSize CoercedSize = DL.getTypeStoreSize(AI.getCoerceToType());
+        if (!CoercedSize.isScalable() && TrueBytes > 8 &&
+            TrueBytes < CoercedSize.getFixedValue())
+          Attrs.addAttribute("arm64ec-arg-size", llvm::utostr(TrueBytes));
+      }
       break;
     case ABIArgInfo::Indirect: {
       assert(!ParamType->isIncompleteType() &&
