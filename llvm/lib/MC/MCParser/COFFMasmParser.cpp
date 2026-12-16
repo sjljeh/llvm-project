@@ -66,7 +66,8 @@ class COFFMasmParser : public MCAsmParserExtension {
   bool ensureInEpilog(SMLoc Loc);
 
   bool IgnoreDirective(StringRef, SMLoc) {
-    while (!getLexer().is(AsmToken::EndOfStatement)) {
+    while (!getLexer().is(AsmToken::EndOfStatement) &&
+           !getLexer().is(AsmToken::Eof)) {
       Lex();
     }
     return false;
@@ -115,6 +116,8 @@ class COFFMasmParser : public MCAsmParserExtension {
 
     // Listing control directives
     addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".cref");
+    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".lall");
+    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".lfcond");
     addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".list");
     addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".listall");
     addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".listif");
@@ -125,9 +128,15 @@ class COFFMasmParser : public MCAsmParserExtension {
     addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".nolistif");
     addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".nolistmacro");
     addDirectiveHandler<&COFFMasmParser::IgnoreDirective>("page");
+    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".sall");
+    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".sfcond");
     addDirectiveHandler<&COFFMasmParser::IgnoreDirective>("subtitle");
+    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>("subttl");
     addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".tfcond");
     addDirectiveHandler<&COFFMasmParser::IgnoreDirective>("title");
+    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".xall");
+    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".xcref");
+    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".xlist");
 
     // Macro directives
     // goto
