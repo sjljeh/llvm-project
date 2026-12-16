@@ -1179,27 +1179,33 @@ bool Parser::HandlePragmaMSSection(StringRef PragmaName,
       .Case("read", ASTContext::PSF_Read)
       .Case("write", ASTContext::PSF_Write)
       .Case("execute", ASTContext::PSF_Execute)
-      .Case("shared", ASTContext::PSF_Invalid)
-      .Case("nopage", ASTContext::PSF_Invalid)
-      .Case("nocache", ASTContext::PSF_Invalid)
-      .Case("discard", ASTContext::PSF_Invalid)
-      .Case("remove", ASTContext::PSF_Invalid)
+      .Case("shared", ASTContext::PSF_Shared)
+      .Case("nopage", ASTContext::PSF_NoPage)
+      .Case("nocache", ASTContext::PSF_NoCache)
+      .Case("discard", ASTContext::PSF_Discard)
+      .Case("remove", ASTContext::PSF_Remove)
       .Default(ASTContext::PSF_None);
-    if (Flag == ASTContext::PSF_None || Flag == ASTContext::PSF_Invalid) {
-      PP.Diag(PragmaLocation, Flag == ASTContext::PSF_None
-                                  ? diag::warn_pragma_invalid_specific_action
-                                  : diag::warn_pragma_unsupported_action)
+    if (Flag == ASTContext::PSF_None) {
+      PP.Diag(PragmaLocation, diag::warn_pragma_invalid_specific_action)
           << PragmaName << Tok.getIdentifierInfo()->getName();
       return false;
     }
     SectionFlags |= Flag;
-    SectionFlagsAreDefault = false;
+    if (Flag == ASTContext::PSF_Read || Flag == ASTContext::PSF_Write ||
+        Flag == ASTContext::PSF_Execute)
+      SectionFlagsAreDefault = false;
     PP.Lex(Tok); // Identifier
   }
   // If no section attributes are specified, the section will be marked as
   // read/write.
   if (SectionFlagsAreDefault)
     SectionFlags |= ASTContext::PSF_Write;
+  // Match MSVC (C4330): when 'execute' is specified, 'write' is ignored.
+  if ((SectionFlags & ASTContext::PSF_Execute) &&
+      (SectionFlags & ASTContext::PSF_Write)) {
+    PP.Diag(PragmaLocation, diag::warn_pragma_section_write_ignored_with_execute);
+    SectionFlags &= ~ASTContext::PSF_Write;
+  }
   if (Tok.isNot(tok::r_paren)) {
     PP.Diag(PragmaLocation, diag::warn_pragma_expected_rparen) << PragmaName;
     return false;
