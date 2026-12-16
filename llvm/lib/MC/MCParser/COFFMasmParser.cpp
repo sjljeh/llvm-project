@@ -51,6 +51,7 @@ class COFFMasmParser : public MCAsmParserExtension {
   bool parseDirectiveModel(StringRef, SMLoc);
 
   bool parseDirectiveAlias(StringRef, SMLoc);
+  bool parseDirectiveAssume(StringRef, SMLoc);
   bool parseDirectiveSafeSEH(StringRef, SMLoc);
 
   bool parseSEHDirectiveAllocStack(StringRef, SMLoc);
@@ -144,7 +145,7 @@ class COFFMasmParser : public MCAsmParserExtension {
 
     // Miscellaneous directives
     addDirectiveHandler<&COFFMasmParser::parseDirectiveAlias>("alias");
-    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>("assume");
+    addDirectiveHandler<&COFFMasmParser::parseDirectiveAssume>("assume");
     addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".fpo");
     addDirectiveHandler<&COFFMasmParser::parseDirectiveIncludelib>(
         "includelib");
@@ -997,6 +998,77 @@ bool COFFMasmParser::parseDirectiveAlias(StringRef Directive, SMLoc Loc) {
   getStreamer().emitWeakReference(Alias, Actual);
 
   return false;
+}
+
+bool COFFMasmParser::parseDirectiveAssume(StringRef Directive, SMLoc Loc) {
+  auto &MasmP = cast<MCMasmParser>(getParser());
+  if (getTok().is(AsmToken::Identifier) &&
+      getTok().getIdentifier().equals_insensitive("nothing")) {
+    Lex();
+    MasmP.clearAssumedRegTypes();
+    return IgnoreDirective(Directive, Loc);
+  }
+
+  while (!getLexer().is(AsmToken::EndOfStatement) &&
+         !getLexer().is(AsmToken::Eof)) {
+    MCRegister Reg;
+    SMLoc RegStart, RegEnd;
+    bool IsReg = getParser()
+                     .getTargetParser()
+                     .tryParseRegister(Reg, RegStart, RegEnd)
+                     .isSuccess();
+    if (!IsReg) {
+      // Skip non-register assume items (e.g., segment:FLAT, NOTHING).
+      while (!getLexer().is(AsmToken::Comma) &&
+             !getLexer().is(AsmToken::EndOfStatement) &&
+             !getLexer().is(AsmToken::Eof))
+        Lex();
+      parseOptionalToken(AsmToken::Comma);
+      continue;
+    }
+
+    if (!parseOptionalToken(AsmToken::Colon)) {
+      while (!getLexer().is(AsmToken::Comma) &&
+             !getLexer().is(AsmToken::EndOfStatement) &&
+             !getLexer().is(AsmToken::Eof))
+        Lex();
+      parseOptionalToken(AsmToken::Comma);
+      continue;
+    }
+
+    if (getTok().is(AsmToken::Identifier)) {
+      StringRef TypeTok = getTok().getIdentifier();
+      Lex();
+      if (TypeTok.equals_insensitive("nothing") ||
+          TypeTok.equals_insensitive("error") ||
+          TypeTok.equals_insensitive("flat")) {
+        MasmP.setAssumedRegType(Reg, "");
+      } else if (TypeTok.equals_insensitive("ptr")) {
+        if (getTok().is(AsmToken::Identifier)) {
+          MasmP.setAssumedRegType(Reg, getTok().getIdentifier());
+          Lex();
+        }
+      } else if ((TypeTok.equals_insensitive("near") ||
+                  TypeTok.equals_insensitive("far")) &&
+                 getTok().is(AsmToken::Identifier) &&
+                 getTok().getIdentifier().equals_insensitive("ptr")) {
+        Lex();
+        if (getTok().is(AsmToken::Identifier)) {
+          MasmP.setAssumedRegType(Reg, getTok().getIdentifier());
+          Lex();
+        }
+      } else {
+        MasmP.setAssumedRegType(Reg, TypeTok);
+      }
+    }
+
+    while (!getLexer().is(AsmToken::Comma) &&
+           !getLexer().is(AsmToken::EndOfStatement) &&
+           !getLexer().is(AsmToken::Eof))
+      Lex();
+    parseOptionalToken(AsmToken::Comma);
+  }
+  return IgnoreDirective(Directive, Loc);
 }
 
 bool COFFMasmParser::parseDirectiveSafeSEH(StringRef Directive, SMLoc Loc) {
