@@ -429,6 +429,14 @@ void AggExprEmitter::EmitCopy(QualType type, const AggValueSlot &dest,
   // the two sides.
   LValue DestLV = CGF.MakeAddrLValue(dest.getAddress(), type);
   LValue SrcLV = CGF.MakeAddrLValue(src.getAddress(), type);
+  if (dest.isVolatile())
+    DestLV.getQuals().addVolatile();
+  else
+    DestLV.getQuals().removeVolatile();
+  if (src.isVolatile())
+    SrcLV.getQuals().addVolatile();
+  else
+    SrcLV.getQuals().removeVolatile();
   CGF.EmitAggregateCopy(DestLV, SrcLV, type, dest.mayOverlap(),
                         dest.isVolatile() || src.isVolatile());
 }
@@ -2207,9 +2215,22 @@ void CodeGenFunction::EmitAggregateCopy(LValue Dest, LValue Src, QualType Ty,
     }
   }
 
+  bool NeedsARMMSVolatile64Fence =
+      isVolatile && CGM.getLangOpts().MSVolatile &&
+      getTarget().getTriple().isOSWindows() &&
+      (getTarget().getTriple().isARM() || getTarget().getTriple().isThumb()) &&
+      TypeInfo.Width.getQuantity() == 8;
+  bool DestVol = Dest.isVolatile() || (!Src.isVolatile() && isVolatile);
+  bool SrcVol = Src.isVolatile() || (!Dest.isVolatile() && isVolatile);
+  if (NeedsARMMSVolatile64Fence && DestVol)
+    Builder.CreateFence(llvm::AtomicOrdering::Release);
+
   auto *Inst = Builder.CreateMemCpy(DestPtr, SrcPtr, SizeVal, isVolatile);
   addInstToCurrentSourceAtom(Inst, nullptr);
   emitPFPPostCopyUpdates(DestPtr, SrcPtr, Ty);
+
+  if (NeedsARMMSVolatile64Fence && SrcVol)
+    Builder.CreateFence(llvm::AtomicOrdering::Acquire);
 
   // Determine the metadata to describe the position of any padding in this
   // memcpy, as well as the TBAA tags for the members of the struct, in case
