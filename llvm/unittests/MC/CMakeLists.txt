@@ -17,6 +17,7 @@ set(LLVM_LINK_COMPONENTS
   )
 
 add_llvm_unittest(MCTests
+  ArmAsmExprTest.cpp
   AsmLexerArmAsmTest.cpp
   AsmParserTest.cpp
   Disassembler.cpp
@@ -33,4 +34,6 @@ add_llvm_unittest(MCTests
   WODRoundTripTest.cpp
   WinEH4EncodingTest.cpp
   )
+
+target_include_directories(MCTests PRIVATE ${LLVM_MAIN_SRC_DIR}/lib/MC/MCParser)
 
