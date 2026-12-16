@@ -1,0 +1,80 @@
+# RUN: rm -rf %t && split-file %s %t
+# RUN: mkdir -p %t/in %t/combined_in
+
+# Compile 3 separate MIDL 3.0 .idl files where Contoso.Core and Contoso.Core.Sub
+# have a parent/child namespace relationship and reference disjoint external deps.
+# RUN: llvm-midl /winrt /no_cpp /nologo /nomidl /out %t/in /winmd %t/in/dep_p.winmd %t/dep_p.idl
+# RUN: llvm-midl /winrt /no_cpp /nologo /nomidl /out %t/in /winmd %t/in/dep_c.winmd %t/dep_c.idl
+# RUN: llvm-midl /winrt /no_cpp /nologo /nomidl /I %t /out %t/in /winmd %t/in/parent.winmd %t/parent.idl
+# RUN: llvm-midl /winrt /no_cpp /nologo /nomidl /I %t /out %t/in /winmd %t/in/child.winmd %t/child.idl
+
+# First merge parent + child into a single multi-namespace .winmd (simulating an
+# SDK contract winmd with multiple namespaces and mixed TypeRefs/AssemblyRefs).
+# RUN: llvm-mdmerge -i %t/in/parent.winmd -i %t/in/child.winmd -o %t/combined_in -n:1
+
+# 1. Default depth (no -n): exact partition filtering must NOT duplicate
+#    Contoso.Core.Sub types inside Contoso.Core.winmd, AND demand-driven
+#    emission must prune unreferenced TypeRefs/AssemblyRefs from each partition!
+# RUN: llvm-mdmerge -i %t/combined_in/Contoso.winmd -o %t/out_def
+# RUN: %python -c "import pathlib; p=pathlib.Path(r'%t/out_def/Contoso.Core.winmd').read_bytes(); c=pathlib.Path(r'%t/out_def/Contoso.Core.Sub.winmd').read_bytes(); print(b'ParentWidget' in p, b'ChildWidget' in p, b'ParentDep' in p, b'ChildDep' in p, b'ChildWidget' in c, b'ParentWidget' in c, b'ChildDep' in c, b'ParentDep' in c)" | FileCheck %s --check-prefix=DEF
+# DEF: True False True False True False True False
+
+# Re-merging the default-depth partitions with -rejectDuplicateTypes must pass
+# with zero duplicate TypeDefs!
+# RUN: llvm-mdmerge -rejectDuplicateTypes -i %t/out_def -o %t/out_remerged -n:1
+
+# 2. -mdv:<version> sets the BSJB metadata version string verbatim.
+# RUN: llvm-mdmerge -mdv:1.3 -i %t/in/parent.winmd -o %t/out_mdv1 -n:1
+# RUN: llvm-mdmerge /mdv "WindowsRuntime 1.3" -i %t/in/parent.winmd -o %t/out_mdv2 -n:1
+# RUN: %python -c "import pathlib; d1=pathlib.Path(r'%t/out_mdv1/Contoso.winmd').read_bytes(); d2=pathlib.Path(r'%t/out_mdv2/Contoso.winmd').read_bytes(); i1=d1.find(b'BSJB'); i2=d2.find(b'BSJB'); print(d1[i1+16:i1+20], d2[i2+16:i2+34])" | FileCheck %s --check-prefix=MDV
+# MDV: b'1.3\x00' b'WindowsRuntime 1.3'
+
+# 3. -keepOnlyInternal keeps ONLY [internal] types and strips public types.
+# RUN: llvm-mdmerge -keepOnlyInternal -i %t/in/parent.winmd -o %t/out_int -n:1
+# RUN: %python -c "import pathlib; d=pathlib.Path(r'%t/out_int/Contoso.winmd').read_bytes(); print(b'SecretWidget' in d, b'ParentWidget' in d)" | FileCheck %s --check-prefix=ONLYINT
+# ONLYINT: True False
+
+# 4. -removeInternal + -keepOnlyInternal together is rejected cleanly.
+# RUN: not llvm-mdmerge -removeInternal -keepOnlyInternal -i %t/in/parent.winmd -o %t/out_err -n:1 2>&1 | FileCheck %s --check-prefix=CONFLICT
+# CONFLICT: cannot specify both -removeInternal and -keepOnlyInternal
+
+#--- dep_p.idl
+namespace Contoso.OnlyParentDep
+{
+    struct ParentDep { Int32 V; };
+}
+
+#--- dep_c.idl
+namespace Contoso.OnlyChildDep
+{
+    struct ChildDep { Int32 V; };
+}
+
+#--- parent.idl
+import "dep_p.idl";
+namespace Contoso.Core
+{
+    runtimeclass ParentWidget
+    {
+        ParentWidget();
+        Contoso.OnlyParentDep.ParentDep GetParentDep();
+    };
+
+    [internal]
+    runtimeclass SecretWidget
+    {
+        SecretWidget();
+        Int32 SecretValue();
+    };
+}
+
+#--- child.idl
+import "dep_c.idl";
+namespace Contoso.Core.Sub
+{
+    runtimeclass ChildWidget
+    {
+        ChildWidget();
+        Contoso.OnlyChildDep.ChildDep GetChildDep();
+    };
+}
