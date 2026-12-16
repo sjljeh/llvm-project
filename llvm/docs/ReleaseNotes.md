@@ -728,6 +728,11 @@ Makes programs 10x faster by doing Special New Thing.
 * `llvm-mt` now supports cross-platform `-inputresource:<file>[;[#]id]` to
   extract `RT_MANIFEST` resources from PE/COFF files.
 
+* `llvm-mt` now supports `-outputresource:<file>[;[#]id]` and
+  `-updateresource:<file>[;[#]id]` on Windows to embed and update `RT_MANIFEST`
+  resources in PE images (preserving existing language IDs and supporting
+  `-notify_update`).
+
 ### Changes to LLDB
 
 * `platform.plugin.wasm.runtime-args` now precede the port argument on the Wasm

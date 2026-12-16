@@ -37,6 +37,12 @@ UNSUP-DAG: llvm-mt: ignoring unsupported 'canonicalize' option
 UNSUP-DAG: llvm-mt: ignoring unsupported 'check_for_duplicates' option
 UNSUP-DAG: llvm-mt: ignoring unsupported 'makecdfs' option
 
+# -outputresource: on a missing PE fails and must NOT overwrite the input manifest.
+RUN: cp %t/m1.manifest %t/m1_orig.manifest
+RUN: not llvm-mt -nologo -manifest %t/m1.manifest "-outputresource:%t/missing.exe;#1" 2>&1 | FileCheck %s --check-prefix=MISSING
+MISSING: llvm-mt: error: {{.*}}missing.exe
+RUN: cmp %t/m1.manifest %t/m1_orig.manifest
+
 #--- m1.manifest
 <?xml version="1.0" encoding="UTF-8"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
