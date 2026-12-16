@@ -127,7 +127,7 @@ static bool useMSVCXXNoexceptMetadata(CodeGenFunction &CGF) {
     return true;
   if (&Personality == &EHPersonality::MSVC_CxxFrameHandler3) {
     const llvm::Triple &TT = CGF.getTarget().getTriple();
-    if (!TT.isX86() && !TT.isAArch64())
+    if (!TT.isX86() && !TT.isAArch64() && !TT.isARM() && !TT.isThumb())
       return false;
     // FH3 FuncInfo3::EHFlags bit 2 (FI_EHNOEXCEPT_FLAG = 0x4) is supported by
     // vcruntime140 (MSVC 2017 / 19.10+); preserve legacy terminate cleanuppads
