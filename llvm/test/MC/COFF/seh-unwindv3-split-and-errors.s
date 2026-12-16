@@ -1,6 +1,9 @@
-// RUN: llvm-mc -triple x86_64-pc-win32 -filetype=obj %s -o %t.obj
-// RUN: llvm-readobj --unwind %t.obj | FileCheck %s
+// RUN: rm -rf %t && split-file %s %t
+// RUN: llvm-mc -triple x86_64-pc-win32 -filetype=obj %t/ok.s -o %t/ok.obj
+// RUN: llvm-readobj --unwind %t/ok.obj | FileCheck %s --check-prefix=OK
+// RUN: not llvm-mc -triple x86_64-pc-win32 -filetype=obj %t/err.s -o /dev/null 2>&1 | FileCheck %s --check-prefix=ERR
 
+//--- ok.s
 .text
 .seh_unwindversion 3
 
@@ -28,15 +31,15 @@ diff_lastinst:
     retq
     .seh_endproc
 
-// CHECK-LABEL: StartAddress: diff_lastinst
-// CHECK:       Version: 3
-// CHECK:       NumberOfEpilogs: 2
-// CHECK:       Epilog [0] {
-// CHECK:         NumberOfOps: 1
-// CHECK:         IpOffsetOfLastInstruction: 0x1
-// CHECK:       Epilog [1] {
-// CHECK:         NumberOfOps: 1
-// CHECK:         IpOffsetOfLastInstruction: 0x4
+// OK-LABEL: StartAddress: diff_lastinst
+// OK:       Version: 3
+// OK:       NumberOfEpilogs: 2
+// OK:       Epilog [0] {
+// OK:         NumberOfOps: 1
+// OK:         IpOffsetOfLastInstruction: 0x1
+// OK:       Epilog [1] {
+// OK:         NumberOfOps: 1
+// OK:         IpOffsetOfLastInstruction: 0x4
 
 // SAVE_XMM128 boundary at 1048560 (0xFFFF0) vs 1048576 (0x100000).
 savexmm_boundary:
@@ -50,8 +53,27 @@ savexmm_boundary:
     retq
     .seh_endproc
 
-// CHECK-LABEL: StartAddress: savexmm_boundary
-// CHECK:       Prolog [3 ops]:
-// CHECK-NEXT:    [0] IP +0x0007: SAVE_XMM128_FAR Reg=XMM9, Disp=0x100000
-// CHECK-NEXT:    [1] IP +0x0007: SAVE_XMM128 Reg=XMM8, Disp=0xFFFF0
-// CHECK-NEXT:    [2] IP +0x0000: ALLOC_HUGE Size=0x100000
+// OK-LABEL: StartAddress: savexmm_boundary
+// OK:       Prolog [3 ops]:
+// OK-NEXT:    [0] IP +0x0007: SAVE_XMM128_FAR Reg=XMM9, Disp=0x100000
+// OK-NEXT:    [1] IP +0x0007: SAVE_XMM128 Reg=XMM8, Disp=0xFFFF0
+// OK-NEXT:    [2] IP +0x0000: ALLOC_HUGE Size=0x100000
+
+//--- err.s
+.text
+.seh_unwindversion 3
+
+bad_v3_regs:
+    .seh_proc bad_v3_regs
+    .seh_stackalloc 32
+    subq $32, %rsp
+    .seh_setframe %r16, 0
+    .seh_savexmm %xmm16, 0
+    .seh_endprologue
+    addq $32, %rsp
+    retq
+    .seh_endproc
+
+// ERR: error: SET_FPREG frame register does not fit in 4 bits (R16-R31 unsupported)
+// ERR: error: SAVE_XMM128 register does not fit in 4 bits (XMM16-XMM31 unsupported)
+// ERR-NOT: assembler label '' can not be undefined
