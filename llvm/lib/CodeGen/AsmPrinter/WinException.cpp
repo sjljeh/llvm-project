@@ -308,7 +308,7 @@ void WinException::beginFunction(const MachineFunction *MF) {
   // attribute even when the callee can throw, so inspect the callee.
   bool IsCXXNoexcept =
       F.hasPersonalityFn() && hasMSVCXXNoexceptAttr(F) &&
-      isMSVCXXFrameHandler4(F.getPersonalityFn()) &&
+      Per == EHPersonality::MSVC_CXX &&
       llvm::any_of(F, [](const BasicBlock &BB) {
         return llvm::any_of(BB, [](const Instruction &I) {
           const auto *CB = dyn_cast<CallBase>(&I);
@@ -344,7 +344,9 @@ void WinException::beginFunction(const MachineFunction *MF) {
           GlobalValue::dropLLVMManglingEscape(MF->getFunction().getName());
       emitEHRegistrationOffsetLabel(FuncInfo, FLinkageName);
     }
-    shouldEmitLSDA = hasEHFunclets;
+    shouldEmitLSDA = hasEHFunclets ||
+                     (Per == EHPersonality::MSVC_CXX &&
+                      F.hasFnAttribute(MSVCXXNoexceptAttr));
     shouldEmitPersonality = false;
     return;
   }
@@ -1451,11 +1453,10 @@ void WinException::emitCXXFrameHandler3Table(const MachineFunction *MF) {
   OS.emitInt32(0);
 
   AddComment("EHFlags");
-  if (MMI->getModule()->getModuleFlag("eh-asynch")) {
-    OS.emitInt32(0);
-  } else {
-    OS.emitInt32(1);
-  }
+  int EHFlags = MMI->getModule()->getModuleFlag("eh-asynch") ? 0 : 1;
+  if (F.hasFnAttribute(MSVCXXNoexceptAttr))
+    EHFlags |= 4;
+  OS.emitInt32(EHFlags);
 
   // UnwindMapEntry {
   //   int32_t ToState;

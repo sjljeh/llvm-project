@@ -246,6 +246,7 @@
 #include "llvm/IR/CallingConv.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DebugLoc.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Module.h"
 #include "llvm/MC/MCAsmInfo.h"
@@ -491,7 +492,14 @@ AArch64FrameLowering::getFixedObjectSize(const MachineFunction &MF,
     // Var args are stored here in the primary function.
     FixedObjectSize += AFI->getVarArgsGPRSize();
 
-    if (!AFI->hasWinEHCatchObjsBelowCSR() && MF.hasEHFunclets()) {
+    const Function &F = MF.getFunction();
+    bool NeedsFH3Noexcept =
+        F.hasFnAttribute(MSVCXXNoexceptAttr) && F.hasPersonalityFn() &&
+        classifyEHPersonality(F.getPersonalityFn()) ==
+            EHPersonality::MSVC_CXX &&
+        !isMSVCXXFrameHandler4(F.getPersonalityFn());
+    if (!AFI->hasWinEHCatchObjsBelowCSR() &&
+        (MF.hasEHFunclets() || NeedsFH3Noexcept)) {
       // Catch objects are stored here in the primary function.
       const MachineFrameInfo &MFI = MF.getFrameInfo();
       const WinEHFuncInfo &EHInfo = *MF.getWinEHFuncInfo();
@@ -507,7 +515,8 @@ AArch64FrameLowering::getFixedObjectSize(const MachineFunction &MF,
           }
         }
       }
-      // To support EH funclets we allocate an UnwindHelp object
+      // To support EH funclets (or funclet-free FH3 noexcept functions) we
+      // allocate an UnwindHelp object.
       FixedObjectSize += 8;
     }
     return alignTo(FixedObjectSize, 16);
@@ -3128,7 +3137,11 @@ bool AArch64FrameLowering::assignCalleeSavedSpillSlots(
   const AArch64Subtarget &Subtarget = MF.getSubtarget<AArch64Subtarget>();
   const Function &F = MF.getFunction();
   bool IsWin64 = Subtarget.isCallingConvWin64(F.getCallingConv(), F.isVarArg());
-  if (IsWindows && IsWin64 && MF.hasEHFunclets() &&
+  bool NeedsFH3Noexcept =
+      F.hasFnAttribute(MSVCXXNoexceptAttr) && F.hasPersonalityFn() &&
+      classifyEHPersonality(F.getPersonalityFn()) == EHPersonality::MSVC_CXX &&
+      !isMSVCXXFrameHandler4(F.getPersonalityFn());
+  if (IsWindows && IsWin64 && (MF.hasEHFunclets() || NeedsFH3Noexcept) &&
       !AFI->getSVECalleeSavedStackSize() &&
       !AFI->isStackHazardIncludedInCalleeSaveArea() &&
       !AFI->hasSwiftAsyncContext()) {
@@ -3360,8 +3373,14 @@ void AArch64FrameLowering::processFunctionBeforeFrameFinalized(
   (void)determineSVEStackSizes(MF, AssignObjectOffsets::Yes);
 
   // If this function isn't doing Win64-style C++ EH, we don't need to do
-  // anything.
-  if (!MF.hasEHFunclets())
+  // anything. Funclet-free noexcept functions under __CxxFrameHandler3 still
+  // emit FuncInfo3 metadata and require an initialized UnwindHelp slot (-2).
+  const Function &F = MF.getFunction();
+  bool NeedsFH3Noexcept =
+      F.hasFnAttribute(MSVCXXNoexceptAttr) && F.hasPersonalityFn() &&
+      classifyEHPersonality(F.getPersonalityFn()) == EHPersonality::MSVC_CXX &&
+      !isMSVCXXFrameHandler4(F.getPersonalityFn());
+  if (!MF.hasEHFunclets() && !NeedsFH3Noexcept)
     return;
 
   MachineFrameInfo &MFI = MF.getFrameInfo();
