@@ -2998,8 +2998,11 @@ static bool mergeDeclAttribute(Sema &S, NamedDecl *D,
     NewAttr = S.mergeModularFormatAttr(
         D, *MFA, MFA->getModularImplFn(), MFA->getImplName(),
         MutableArrayRef<StringRef>{MFA->aspects_begin(), MFA->aspects_size()});
-  else if (const auto *SA = dyn_cast<SectionAttr>(Attr))
+  else if (const auto *SA = dyn_cast<SectionAttr>(Attr)) {
     NewAttr = S.mergeSectionAttr(D, *SA, SA->getName());
+    if (NewAttr && SA->isImplicit())
+      NewAttr->setImplicit(true);
+  }
   else if (const auto *CSA = dyn_cast<CodeSegAttr>(Attr))
     NewAttr = S.mergeCodeSegAttr(D, *CSA, CSA->getName());
   else if (const auto *IA = dyn_cast<MSInheritanceAttr>(Attr))
@@ -14995,8 +14998,36 @@ void Sema::ActOnUninitializedDecl(Decl *RealDecl) {
       }
 
       // Record the tentative definition; we're done.
-      if (!Var->isInvalidDecl())
+      if (!Var->isInvalidDecl()) {
+        // Apply active #pragma bss_seg / const_seg immediately before later
+        // pragmas pop the stack prior to end-of-TU finalization.
+        if (!Var->hasAttr<SectionAttr>()) {
+          if (Var->getType().isConstQualified()) {
+            if (ConstSegStack.CurrentValue) {
+              auto SectionName = ConstSegStack.CurrentValue->getString();
+              Var->addAttr(SectionAttr::CreateImplicit(
+                  Context, SectionName, ConstSegStack.CurrentPragmaLocation,
+                  SectionAttr::Declspec_allocate));
+              if (UnifySection(SectionName,
+                               ASTContext::PSF_Read | ASTContext::PSF_Implicit,
+                               Var))
+                Var->dropAttr<SectionAttr>();
+            }
+          } else if (BSSSegStack.CurrentValue) {
+            auto SectionName = BSSSegStack.CurrentValue->getString();
+            Var->addAttr(SectionAttr::CreateImplicit(
+                Context, SectionName, BSSSegStack.CurrentPragmaLocation,
+                SectionAttr::Declspec_allocate));
+            if (UnifySection(SectionName,
+                             ASTContext::PSF_Read | ASTContext::PSF_Write |
+                                 ASTContext::PSF_Implicit |
+                                 ASTContext::PSF_ZeroInit,
+                             Var))
+              Var->dropAttr<SectionAttr>();
+          }
+        }
         TentativeDefinitions.push_back(Var);
+      }
       return;
     }
 
@@ -15529,9 +15560,26 @@ void Sema::CheckCompleteVariableDeclaration(VarDecl *var) {
       SectionFlags |= ASTContext::PSF_Write;
       Stack = var->hasInit() && HasConstInit ? &DataSegStack : &BSSSegStack;
     }
+    // If a C tentative definition received an implicit #pragma bss_seg or
+    // #pragma const_seg section and a subsequent redeclaration provides an
+    // initializer, drop the tentative implicit section so the active segment
+    // pragma (or default .data / .rdata / .bss) at the defining declaration
+    // governs without a self-conflict.
+    if (const SectionAttr *SA = var->getAttr<SectionAttr>();
+        SA && SA->isImplicit() && var->hasInit() && var->getPreviousDecl()) {
+      var->dropAttr<SectionAttr>();
+      for (VarDecl *Prev = var->getPreviousDecl(); Prev;
+           Prev = Prev->getPreviousDecl()) {
+        if (const SectionAttr *PrevSA = Prev->getAttr<SectionAttr>();
+            PrevSA && PrevSA->isImplicit())
+          Prev->dropAttr<SectionAttr>();
+      }
+    }
     if (const SectionAttr *SA = var->getAttr<SectionAttr>()) {
       if (SA->getSyntax() == AttributeCommonInfo::AS_Declspec)
         SectionFlags |= ASTContext::PSF_Implicit;
+      if (SA->isImplicit() && Stack == &BSSSegStack)
+        SectionFlags |= ASTContext::PSF_ZeroInit;
       UnifySection(SA->getName(), SectionFlags, var);
     } else if (Stack->CurrentValue) {
       if (Stack != &ConstSegStack && MSVCEnv &&
@@ -15546,6 +15594,8 @@ void Sema::CheckCompleteVariableDeclaration(VarDecl *var) {
             : *Reason);
       }
       SectionFlags |= ASTContext::PSF_Implicit;
+      if (Stack == &BSSSegStack)
+        SectionFlags |= ASTContext::PSF_ZeroInit;
       auto SectionName = Stack->CurrentValue->getString();
       var->addAttr(SectionAttr::CreateImplicit(Context, SectionName,
                                                Stack->CurrentPragmaLocation,
