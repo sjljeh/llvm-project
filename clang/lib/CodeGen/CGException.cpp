@@ -1785,15 +1785,12 @@ struct PerformSEHFinally final : EHScopeStack::Cleanup {
 
     // Compute the two argument values.
     QualType ArgTys[2] = {Context.UnsignedCharTy, Context.VoidPtrTy};
-    llvm::Value *FP = nullptr;
-    // If CFG.IsOutlinedSEHHelper is true, then we are within a finally block.
-    if (CGF.IsOutlinedSEHHelper) {
-      FP = &CGF.CurFn->arg_begin()[1];
-    } else {
-      llvm::Function *LocalAddrFn =
-          CGM.getIntrinsic(llvm::Intrinsic::localaddress);
-      FP = CGF.Builder.CreateCall(LocalAddrFn);
-    }
+    // Always pass the immediate enclosing function's frame pointer so nested
+    // SEH helpers can recover both immediate-parent locals and, via the
+    // spilled frame_pointer chain, locals from any outer ancestor.
+    llvm::Function *LocalAddrFn =
+        CGM.getIntrinsic(llvm::Intrinsic::localaddress);
+    llvm::Value *FP = CGF.Builder.CreateCall(LocalAddrFn);
 
     llvm::Value *IsForEH =
         llvm::ConstantInt::get(CGF.ConvertType(ArgTys[0]), F.isForEHCleanup());
@@ -2114,6 +2111,66 @@ Address CodeGenFunction::recoverAddrOfEscapedLocal(CodeGenFunction &ParentCGF,
   return ParentVar.withPointer(ChildVar, KnownNonNull);
 }
 
+llvm::Value *
+CodeGenFunction::emitSEHFilterEntryFP(CGBuilderTy &EntryBuilder) {
+  const llvm::Triple &Triple = CGM.getTarget().getTriple();
+  if (Triple.getArch() == llvm::Triple::x86) {
+    // 32-bit SEH filters need to be careful about FP recovery.  The end of the
+    // EH registration is passed in as the EBP physical register.  We can
+    // recover that with llvm.frameaddress(1).
+    return EntryBuilder.CreateCall(
+        CGM.getIntrinsic(llvm::Intrinsic::frameaddress, AllocaInt8PtrTy),
+        {EntryBuilder.getInt32(1)});
+  }
+  auto AI = CurFn->arg_begin();
+  ++AI;
+  return &*AI;
+}
+
+llvm::AllocaInst *CodeGenFunction::getOrCreateSEHParentFPSlot() {
+  assert(IsOutlinedSEHHelper && "not an outlined SEH helper");
+  if (SEHParentFPSlot)
+    return SEHParentFPSlot;
+
+  if (IsOutlinedSEHFinally) {
+    for (auto &I : LocalDeclMap) {
+      const auto *D = cast<VarDecl>(I.first);
+      if (isa<ImplicitParamDecl>(D) &&
+          D->getType() == getContext().VoidPtrTy &&
+          D->getName().starts_with("frame_pointer")) {
+        SEHParentFPSlot = cast<llvm::AllocaInst>(I.second.getBasePointer());
+        return SEHParentFPSlot;
+      }
+    }
+    llvm_unreachable("expected spilled frame_pointer in parent SEH finally");
+  }
+
+  // For an __except filter, spill the recovered ImmediateParentFP (the result
+  // of llvm.eh.recoverfp(ParentCGF.CurFn, EntryFP)), NOT the raw
+  // EstablisherFrame parameter (which does not exist on x86-32 and differs
+  // from the local-escape base on large/realigned x64, ARM64, and ARM32
+  // frames).
+  CGBuilderTy EntryBuilder(CGM, AllocaInsertPt);
+  llvm::Value *ParentFP = SEHParentFP;
+  if (!ParentFP) {
+    assert(ParentCGF && "expected parent CGF for outlined SEH filter");
+    llvm::Value *EntryFP = emitSEHFilterEntryFP(EntryBuilder);
+    llvm::Function *RecoverFPIntrin =
+        CGM.getIntrinsic(llvm::Intrinsic::eh_recoverfp);
+    ParentFP = EntryBuilder.CreateCall(RecoverFPIntrin,
+                                       {ParentCGF->CurFn, EntryFP});
+    SEHParentFP = ParentFP;
+  }
+  RawAddress Spill =
+      CreateTempAlloca(CGM.VoidPtrTy, getPointerAlign(), "seh.parent.fp");
+  // Both ParentFP and Spill precede AllocaInsertPt, so inserting the store at
+  // AllocaInsertPt guarantees proper dominance before any nested SEH scope.
+  CGBuilderTy StoreBuilder(CGM, AllocaInsertPt);
+  StoreBuilder.CreateStore(ParentFP, Spill);
+  SEHParentFPSlot = cast<llvm::AllocaInst>(Spill.getPointer());
+  return SEHParentFPSlot;
+}
+
 void CodeGenFunction::EmitCapturedLocals(CodeGenFunction &ParentCGF,
                                          const Stmt *OutlinedStmt,
                                          bool IsFilter) {
@@ -2133,70 +2190,78 @@ void CodeGenFunction::EmitCapturedLocals(CodeGenFunction &ParentCGF,
 
   llvm::Value *EntryFP = nullptr;
   CGBuilderTy Builder(CGM, AllocaInsertPt);
-  if (IsFilter && CGM.getTarget().getTriple().getArch() == llvm::Triple::x86) {
-    // 32-bit SEH filters need to be careful about FP recovery.  The end of the
-    // EH registration is passed in as the EBP physical register.  We can
-    // recover that with llvm.frameaddress(1).
-    EntryFP = Builder.CreateCall(
-        CGM.getIntrinsic(llvm::Intrinsic::frameaddress, AllocaInt8PtrTy),
-        {Builder.getInt32(1)});
+  if (IsFilter) {
+    EntryFP = emitSEHFilterEntryFP(Builder);
   } else {
-    // Otherwise, for x64 and 32-bit finally functions, the parent FP is the
-    // second parameter.
+    // For all SEH finally functions, the immediate parent FP is the second
+    // parameter.
     auto AI = CurFn->arg_begin();
     ++AI;
     EntryFP = &*AI;
   }
 
-  llvm::Value *ParentFP = EntryFP;
+  llvm::Value *ImmediateParentFP = EntryFP;
   if (IsFilter) {
     // Given whatever FP the runtime provided us in EntryFP, recover the true
-    // frame pointer of the parent function. We only need to do this in filters,
-    // since finally funclets recover the parent FP for us.
+    // frame pointer of the immediate parent function. We only need to do this
+    // in filters, since finally helpers already receive their immediate parent
+    // function's llvm.localaddress().
     llvm::Function *RecoverFPIntrin =
         CGM.getIntrinsic(llvm::Intrinsic::eh_recoverfp);
-    ParentFP = Builder.CreateCall(RecoverFPIntrin, {ParentCGF.CurFn, EntryFP});
-
-    // if the parent is a _finally, the passed-in ParentFP is the FP
-    // of parent _finally, not Establisher's FP (FP of outermost function).
-    // Establkisher FP is 2nd paramenter passed into parent _finally.
-    // Fortunately, it's always saved in parent's frame. The following
-    // code retrieves it, and escapes it so that spill instruction won't be
-    // optimized away.
-    if (ParentCGF.ParentCGF != nullptr) {
-      // Locate and escape Parent's frame_pointer.addr alloca
-      // Depending on target, should be 1st/2nd one in LocalDeclMap.
-      // Let's just scan for ImplicitParamDecl with VoidPtrTy.
-      llvm::AllocaInst *FramePtrAddrAlloca = nullptr;
-      for (auto &I : ParentCGF.LocalDeclMap) {
-        const VarDecl *D = cast<VarDecl>(I.first);
-        if (isa<ImplicitParamDecl>(D) &&
-            D->getType() == getContext().VoidPtrTy) {
-          assert(D->getName().starts_with("frame_pointer"));
-          FramePtrAddrAlloca =
-              cast<llvm::AllocaInst>(I.second.getBasePointer());
-          break;
-        }
-      }
-      assert(FramePtrAddrAlloca);
-      auto InsertPair = ParentCGF.EscapedLocals.insert(
-          std::make_pair(FramePtrAddrAlloca, ParentCGF.EscapedLocals.size()));
-      int FrameEscapeIdx = InsertPair.first->second;
-
-      // an example of a filter's prolog::
-      // %0 = call ptr @llvm.eh.recoverfp(@"?fin$0@0@main@@",..)
-      // %1 = call ptr @llvm.localrecover(@"?fin$0@0@main@@",..)
-      // %2 = load ptr, ptr %1, align 8
-      //   ==> %2 is the frame-pointer of outermost host function
-      llvm::Function *FrameRecoverFn = llvm::Intrinsic::getOrInsertDeclaration(
-          &CGM.getModule(), llvm::Intrinsic::localrecover);
-      ParentFP = Builder.CreateCall(
-          FrameRecoverFn, {ParentCGF.CurFn, ParentFP,
-                           llvm::ConstantInt::get(Int32Ty, FrameEscapeIdx)});
-      ParentFP = Builder.CreateLoad(
-          Address(ParentFP, CGM.VoidPtrTy, getPointerAlign()));
-    }
+    ImmediateParentFP =
+        Builder.CreateCall(RecoverFPIntrin, {ParentCGF.CurFn, EntryFP});
   }
+  SEHParentFP = ImmediateParentFP;
+
+  // Lazily walk the spilled parent FP chain up to any ancestor CGF.
+  llvm::DenseMap<CodeGenFunction *, llvm::Value *> AncestorFPs;
+  AncestorFPs[&ParentCGF] = ImmediateParentFP;
+  auto getFPForAncestor = [&](CodeGenFunction &TargetCGF) -> llvm::Value * {
+    if (llvm::Value *Cached = AncestorFPs.lookup(&TargetCGF))
+      return Cached;
+    CodeGenFunction *Cur = &ParentCGF;
+    while (Cur != &TargetCGF) {
+      assert(Cur->ParentCGF && "TargetCGF is not an ancestor of ParentCGF");
+      CodeGenFunction *Next = Cur->ParentCGF;
+      if (!AncestorFPs.contains(Next)) {
+        llvm::Value *CurFP = AncestorFPs[Cur];
+        llvm::AllocaInst *FramePtrAddrAlloca = Cur->getOrCreateSEHParentFPSlot();
+        auto InsertPair = Cur->EscapedLocals.insert(
+            std::make_pair(FramePtrAddrAlloca, Cur->EscapedLocals.size()));
+        int FrameEscapeIdx = InsertPair.first->second;
+        llvm::Function *FrameRecoverFn = llvm::Intrinsic::getOrInsertDeclaration(
+            &CGM.getModule(), llvm::Intrinsic::localrecover);
+        llvm::Value *RecoveredSlot = Builder.CreateCall(
+            FrameRecoverFn,
+            {Cur->CurFn, CurFP, llvm::ConstantInt::get(Int32Ty, FrameEscapeIdx)});
+        AncestorFPs[Next] = Builder.CreateLoad(
+            Address(RecoveredSlot, CGM.VoidPtrTy, getPointerAlign()));
+      }
+      Cur = Next;
+    }
+    return AncestorFPs[&TargetCGF];
+  };
+
+  auto getFPForParentVar = [&](Address ParentVar) -> llvm::Value * {
+    llvm::Value *BasePtr = ParentVar.getBasePointer();
+    if (isa_and_nonnull<llvm::AllocaInst>(BasePtr) ||
+        isa_and_nonnull<llvm::Argument>(BasePtr))
+      return ImmediateParentFP;
+    llvm::Value *ParentPtr =
+        ParentVar.emitRawPointer(*this)->stripPointerCasts();
+    if (auto *ParentLoad = dyn_cast<llvm::LoadInst>(ParentPtr))
+      ParentPtr = ParentLoad->getPointerOperand()->stripPointerCasts();
+    auto *ParentRecover = cast<llvm::IntrinsicInst>(ParentPtr);
+    assert(ParentRecover->getIntrinsicID() == llvm::Intrinsic::localrecover &&
+           "expected alloca, argument, or localrecover in parent LocalDeclMap");
+    auto *OwnerFn = cast<llvm::Function>(
+        ParentRecover->getArgOperand(0)->stripPointerCasts());
+    CodeGenFunction *OwnerCGF = &ParentCGF;
+    while (OwnerCGF && OwnerCGF->CurFn != OwnerFn)
+      OwnerCGF = OwnerCGF->ParentCGF;
+    assert(OwnerCGF && "expected localrecover owner in ancestor CGF chain");
+    return getFPForAncestor(*OwnerCGF);
+  };
 
   // Create llvm.localrecover calls for all captures.
   for (const VarDecl *VD : Finder.Captures) {
@@ -2226,13 +2291,14 @@ void CodeGenFunction::EmitCapturedLocals(CodeGenFunction &ParentCGF,
         !isa<llvm::AllocaInst>(RootCGF.ReturnValue.getBasePointer()) &&
         ParentVar.getBasePointer() == RootCGF.ReturnValue.getBasePointer()) {
       Address PtrSlot = RootCGF.getOrCreateSEHReturnValuePtrSlot();
-      Address RecoveredSlot =
-          recoverAddrOfEscapedLocal(RootCGF, PtrSlot, ParentFP);
+      Address RecoveredSlot = recoverAddrOfEscapedLocal(
+          RootCGF, PtrSlot, getFPForAncestor(RootCGF));
       llvm::Value *RetPtr =
           Builder.CreateLoad(RecoveredSlot, ParentVar.getName());
       Recovered = ParentVar.withPointer(RetPtr, KnownNonNull);
     } else {
-      Recovered = recoverAddrOfEscapedLocal(ParentCGF, ParentVar, ParentFP);
+      Recovered = recoverAddrOfEscapedLocal(ParentCGF, ParentVar,
+                                            getFPForParentVar(ParentVar));
     }
     setAddrOfLocalVar(VD, Recovered);
 
@@ -2260,21 +2326,21 @@ void CodeGenFunction::EmitCapturedLocals(CodeGenFunction &ParentCGF,
   }
 
   if (Finder.SEHCodeSlot.isValid()) {
-    SEHCodeSlotStack.push_back(
-        recoverAddrOfEscapedLocal(ParentCGF, Finder.SEHCodeSlot, ParentFP));
+    SEHCodeSlotStack.push_back(recoverAddrOfEscapedLocal(
+        ParentCGF, Finder.SEHCodeSlot, getFPForParentVar(Finder.SEHCodeSlot)));
   }
 
   if (IsFilter)
-    EmitSEHExceptionCodeSave(ParentCGF, ParentFP, EntryFP);
+    EmitSEHExceptionCodeSave(ParentCGF, ImmediateParentFP, EntryFP);
 
   if (HasBailoutSlot)
     SEHFinallyBailoutParent = recoverAddrOfEscapedLocal(
-        ParentCGF, SEHFinallyBailoutParentAlloca, ParentFP);
+        ParentCGF, SEHFinallyBailoutParentAlloca, ImmediateParentFP);
 
   if (SEHFinallyReturnValueParentAlloca.isValid()) {
     CodeGenFunction &RootCGF = getSEHRootCGF();
     Address Recovered = recoverAddrOfEscapedLocal(
-        RootCGF, SEHFinallyReturnValueParentAlloca, ParentFP);
+        RootCGF, SEHFinallyReturnValueParentAlloca, getFPForAncestor(RootCGF));
     if (SEHFinallyReturnValueIsIndirect) {
       llvm::Value *RetPtr = Builder.CreateLoad(Recovered, "agg.result");
       SEHFinallyReturnValueParent =
@@ -2291,8 +2357,8 @@ void CodeGenFunction::EmitCapturedLocals(CodeGenFunction &ParentCGF,
       Address FlagAddr(ParentFlag,
                        cast<llvm::AllocaInst>(ParentFlag)->getAllocatedType(),
                        CharUnits::One());
-      Address RecoveredFlag =
-          recoverAddrOfEscapedLocal(RootCGF, FlagAddr, ParentFP);
+      Address RecoveredFlag = recoverAddrOfEscapedLocal(
+          RootCGF, FlagAddr, getFPForAncestor(RootCGF));
       NRVOFlags[NRVOCand] = RecoveredFlag.emitRawPointer(*this);
     }
   }
@@ -2350,6 +2416,7 @@ void CodeGenFunction::startOutlinedSEHHelper(CodeGenFunction &ParentCGF,
       FnTy, llvm::GlobalValue::InternalLinkage, Name.str(), &CGM.getModule());
 
   IsOutlinedSEHHelper = true;
+  IsOutlinedSEHFinally = !IsFilter;
 
   StartFunction(GlobalDecl(), RetTy, Fn, FnInfo, Args,
                 OutlinedStmt->getBeginLoc(), OutlinedStmt->getBeginLoc());
@@ -2513,16 +2580,8 @@ void CodeGenFunction::EnterSEHTryStmt(const SEHTryStmt &S) {
 
     Address BailoutSlot = Address::invalid();
     if (!Bailouts.Statements.empty()) {
-      CodeGenFunction &RootCGF = getSEHRootCGF();
-      BailoutSlot = RootCGF.CreateTempAlloca(Int32Ty, getIntAlign(),
-                                             "seh.finally.bailout");
-      if (this != &RootCGF) {
-        // Nested __finally helpers always receive the root host function's
-        // frame pointer, so allocate and recover the bailout slot in RootCGF.
-        assert(CurFn->arg_size() >= 2 && "expected host FP parameter");
-        llvm::Value *RootFP = &CurFn->arg_begin()[1];
-        BailoutSlot = recoverAddrOfEscapedLocal(RootCGF, BailoutSlot, RootFP);
-      }
+      BailoutSlot =
+          CreateTempAlloca(Int32Ty, getIntAlign(), "seh.finally.bailout");
       HelperCGF.SEHFinallyBailoutParentAlloca = BailoutSlot;
       for (auto [Index, Bailout] : llvm::enumerate(Bailouts.Statements))
         HelperCGF.SEHFinallyBailoutStmtToCode[Bailout] = Index + 1;

@@ -631,6 +631,10 @@ public:
   /// finally block or filter expression.
   bool IsOutlinedSEHHelper = false;
 
+  /// True if the current function is an outlined SEH __finally helper (as
+  /// opposed to an __except filter expression).
+  bool IsOutlinedSEHFinally = false;
+
   /// True if CodeGen currently emits code inside presereved access index
   /// region.
   bool IsInPreservedAIRegion = false;
@@ -787,6 +791,8 @@ public:
   llvm::SmallPtrSet<const VarDecl *, 2> SEHFinallyNonNRVOLocals;
   QualType SEHFinallyParentReturnType;
   const CGFunctionInfo *SEHFinallyParentFnInfo = nullptr;
+  llvm::Value *SEHParentFP = nullptr;
+  llvm::AllocaInst *SEHParentFPSlot = nullptr;
 
   llvm::Instruction *CurrentFuncletPad = nullptr;
 
@@ -3916,6 +3922,13 @@ public:
   /// block holding the indirect ReturnValue pointer for sret/inalloca returns
   /// from outlined __finally helpers.
   Address getOrCreateSEHReturnValuePtrSlot();
+
+  /// Returns (creating if needed) an alloca in this outlined SEH helper holding
+  /// the immediate parent function's recovered local-escape frame pointer.
+  llvm::AllocaInst *getOrCreateSEHParentFPSlot();
+
+  /// Emit the raw incoming parent frame pointer for an outlined SEH filter.
+  llvm::Value *emitSEHFilterEntryFP(CGBuilderTy &EntryBuilder);
 
   /// Recovers the address of a local in a parent function. ParentVar is the
   /// address of the variable used in the immediate parent function. It can
