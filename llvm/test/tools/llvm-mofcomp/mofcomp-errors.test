@@ -1,0 +1,92 @@
+# RUN: rm -rf %t && split-file %s %t
+#
+# Missing input / bad CLI options
+# RUN: not llvm-mofcomp 2>&1 | FileCheck %s --check-prefix=NO-INPUT
+# RUN: not llvm-mofcomp -unknownflag %t/missing_semi.mof 2>&1 | FileCheck %s --check-prefix=UNKNOWN-OPT
+# RUN: not llvm-mofcomp -class:bogus %t/missing_semi.mof 2>&1 | FileCheck %s --check-prefix=BAD-CLASS-MODE
+#
+# Syntax & lexer errors
+# RUN: not llvm-mofcomp -check %t/missing_semi.mof 2>&1 | FileCheck %s --check-prefix=MISSING-SEMI
+# RUN: not llvm-mofcomp -check %t/unterm_str.mof 2>&1 | FileCheck %s --check-prefix=UNTERM-STR
+# RUN: not llvm-mofcomp -check %t/unterm_cmt.mof 2>&1 | FileCheck %s --check-prefix=UNTERM-CMT
+# RUN: not llvm-mofcomp -check %t/bad_flavor.mof 2>&1 | FileCheck %s --check-prefix=BAD-FLAVOR
+# RUN: not llvm-mofcomp -check %t/missing_inc.mof 2>&1 | FileCheck %s --check-prefix=MISSING-INC
+#
+# WMI validation (-WMI) errors
+# RUN: not llvm-mofcomp -WMI %t/no_guid.mof 2>&1 | FileCheck %s --check-prefix=NO-GUID
+# RUN: not llvm-mofcomp -WMI %t/bad_guid.mof 2>&1 | FileCheck %s --check-prefix=BAD-GUID
+# RUN: not llvm-mofcomp -WMI %t/dup_data_id.mof 2>&1 | FileCheck %s --check-prefix=DUP-DATA-ID
+# RUN: not llvm-mofcomp -WMI %t/bad_sizeis.mof 2>&1 | FileCheck %s --check-prefix=BAD-SIZEIS
+# RUN: not llvm-mofcomp -WMI %t/dup_method_id.mof 2>&1 | FileCheck %s --check-prefix=DUP-METHOD-ID
+
+# NO-INPUT: error: no input .mof file specified
+# UNKNOWN-OPT: error: unknown argument '-unknownflag'
+# BAD-CLASS-MODE: error: invalid -class: mode 'bogus'
+# MISSING-SEMI: error: expected ';'
+# UNTERM-STR: error: unterminated string literal
+# UNTERM-CMT: error: unterminated block comment
+# BAD-FLAVOR: error: unknown qualifier flavor 'NotAFlavor'
+# MISSING-INC: error: cannot locate #pragma include file 'does_not_exist.mof'
+# NO-GUID: error: WMI class 'NoGuid' is missing required guid(...) qualifier
+# BAD-GUID: error: WMI class 'BadGuid' has malformed guid 'not-a-guid'
+# DUP-DATA-ID: error: duplicate WmiDataId(1) in class 'DupDataId'
+# BAD-SIZEIS: error: WmiSizeIs references unknown property 'MissingCount' in class 'BadSizeIs'
+# DUP-METHOD-ID: error: duplicate WmiMethodId(2) in class 'DupMethodId'
+
+#--- missing_semi.mof
+class MissingSemi
+{
+    uint32 X
+};
+
+#--- unterm_str.mof
+[Description("unterminated)]
+class UntermStr {};
+
+#--- unterm_cmt.mof
+/* never closed
+class UntermCmt {};
+
+#--- bad_flavor.mof
+[Description("x") : NotAFlavor]
+class BadFlavor {};
+
+#--- missing_inc.mof
+#pragma include("does_not_exist.mof")
+
+#--- no_guid.mof
+[WMI]
+class NoGuid
+{
+    [WmiDataId(1)] uint32 A;
+};
+
+#--- bad_guid.mof
+[WMI, guid("not-a-guid")]
+class BadGuid
+{
+    [WmiDataId(1)] uint32 A;
+};
+
+#--- dup_data_id.mof
+[WMI, guid("{11111111-2222-3333-4444-555555555555}")]
+class DupDataId
+{
+    [WmiDataId(1)] uint32 A;
+    [WmiDataId(1)] uint32 B;
+};
+
+#--- bad_sizeis.mof
+[WMI, guid("{11111111-2222-3333-4444-555555555556}")]
+class BadSizeIs
+{
+    [WmiDataId(1), WmiSizeIs("MissingCount")] uint32 Items[];
+};
+
+#--- dup_method_id.mof
+[WMI, guid("{11111111-2222-3333-4444-555555555557}")]
+class DupMethodId
+{
+    [WmiMethodId(2), Implemented] void M1();
+    [WmiMethodId(2), Implemented] void M2();
+};

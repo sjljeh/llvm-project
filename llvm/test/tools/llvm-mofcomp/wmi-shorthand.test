@@ -1,0 +1,16 @@
+# RUN: rm -rf %t && split-file %s %t
+# RUN: llvm-mofcomp -check %t/os_wmi.mof
+
+#--- os_wmi.mof
+#pragma autorecover
+#pragma classflags("forceupdate")
+
+Qualifier Description : ToSubClass Amended;
+Qualifier DisplayName : Amended;
+
+Instance of __InstanceProviderRegistration
+{
+  Name = "SampleProv";
+  QuerySupportLevels;
+  UnloadTimeout;
+};
