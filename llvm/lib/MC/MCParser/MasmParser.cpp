@@ -3779,7 +3779,7 @@ bool MasmParser::parseMacroArgument(const MCAsmMacroParameter *MP,
 
     // Append the token to the current argument list.
     MA.push_back(getTok());
-    Lex();
+    Lex(DoNotExpandMacros);
   }
 
   if (ParenLevel != 0)
@@ -3906,7 +3906,7 @@ bool MasmParser::parseMacroArguments(const MCAsmMacro *M,
     }
 
     if (Lexer.is(AsmToken::Comma))
-      Lex();
+      Lex(DoNotExpandMacros);
   }
 
   return TokError("too many positional arguments");
@@ -4072,6 +4072,7 @@ bool MasmParser::parseIdentifier(StringRef &Res,
   ExpandKind ExpandNextToken = ExpandMacros;
   if (Position == StartOfStatement &&
       (TheCondState.Ignore ||
+       getContext().lookupMacro(identifierKey(Res)) ||
        StringSwitch<bool>(Res)
            .CaseLower("echo", true)
            .CasesLower({"ifdef", "ifndef", "elseifdef", "elseifndef"}, true)
@@ -5933,7 +5934,24 @@ bool MasmParser::parseDirectiveAlign() {
                    "align directive with no operand is ignored") &&
            parseEOL();
   }
-  if (parseAbsoluteExpression(Alignment) || parseEOL())
+  unsigned TypeAlign = 0;
+  if (getTok().is(AsmToken::Identifier)) {
+    TypeAlign = StringSwitch<unsigned>(getTok().getIdentifier())
+                    .CaseLower("byte", 1)
+                    .CaseLower("word", 2)
+                    .CaseLower("dword", 4)
+                    .CaseLower("qword", 8)
+                    .CasesLower({"oword", "xmmword", "para"}, 16)
+                    .CaseLower("ymmword", 32)
+                    .CaseLower("zmmword", 64)
+                    .Default(0);
+  }
+  if (TypeAlign != 0) {
+    Alignment = TypeAlign;
+    Lex();
+    if (parseEOL())
+      return addErrorSuffix(" in align directive");
+  } else if (parseAbsoluteExpression(Alignment) || parseEOL())
     return addErrorSuffix(" in align directive");
 
   // Always emit an alignment here even if we throw an error.
