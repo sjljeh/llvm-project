@@ -168,6 +168,8 @@ public:
   bool parseAbsoluteExpression(int64_t &Res) override;
   bool checkForValidSection() override;
 
+  bool hadError() const { return HadError; }
+
   // MSBuild-compatible diagnostics: file(line) : error/warning Axxxx: msg
   bool emitArmError(unsigned Code, const Twine &Msg);
   bool emitArmWarning(unsigned Code, const Twine &Msg);
@@ -176,8 +178,8 @@ public:
   // Build an ArmAsmExprContext bound to current parser state.
   ArmAsmExprContext makeExprContext(bool AllowSymbolic = false);
 
-  // Process a single expanded source line in the current pass.
-  bool processLine(StringRef Line);
+  // Process a single pre-expanded line (label, opcode, args) in current pass.
+  bool processExpandedLine(StringRef Label, StringRef Op, StringRef Args);
 
   // Dispatch a recognized ARMASM directive. Returns std::nullopt if Op is not
   // a directive (so caller should treat it as a target machine instruction);

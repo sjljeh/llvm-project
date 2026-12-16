@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "ArmAsmParserImpl.h"
+#include "ArmAsmControl.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/BinaryFormat/COFF.h"
@@ -640,50 +641,16 @@ bool ArmAsmParserImpl::parseTargetInstruction(StringRef Label,
   return false;
 }
 
-bool ArmAsmParserImpl::processLine(StringRef RawLine) {
-  StringRef Code = stripArmAsmComment(RawLine);
-  StringRef Trimmed = Code.trim();
-  if (Trimmed.empty())
-    return false;
-
-  // Column-0 sensitivity: no leading whitespace -> label in column 0.
-  StringRef Label;
-  StringRef Rest = Code;
-  if (!Code.empty() && Code[0] != ' ' && Code[0] != '\t') {
-    if (Code[0] == '|') {
-      size_t EndBar = Code.find('|', 1);
-      if (EndBar == StringRef::npos)
-        return emitArmError(2003, "unterminated bar-quoted identifier");
-      Label = Code.slice(0, EndBar + 1);
-      Rest = Code.substr(EndBar + 1);
-    } else {
-      size_t Space = Code.find_first_of(" \t");
-      if (Space == StringRef::npos) {
-        Label = Code;
-        Rest = "";
-      } else {
-        Label = Code.slice(0, Space);
-        Rest = Code.substr(Space);
-      }
-    }
-    if (Label.ends_with(':') && !Label.starts_with('|'))
-      Label = Label.drop_back();
-  }
-
-  Rest = Rest.ltrim(" \t");
+bool ArmAsmParserImpl::processExpandedLine(StringRef Label, StringRef Op,
+                                           StringRef Args) {
   ++CurEventSeq;
-  if (Rest.empty()) {
+  if (Op.empty()) {
     if (!Label.empty()) {
       checkForValidSection();
       emitLabelIfPresent(Label);
     }
     return false;
   }
-
-  size_t OpEnd = Rest.find_first_of(" \t");
-  StringRef Op = (OpEnd == StringRef::npos) ? Rest : Rest.slice(0, OpEnd);
-  StringRef Args = (OpEnd == StringRef::npos) ? StringRef()
-                                              : Rest.substr(OpEnd).trim();
 
   if (auto DirRes = tryParseDirective(Label, Op, Args))
     return *DirRes;
@@ -696,13 +663,19 @@ bool ArmAsmParserImpl::Run(bool NoInitialTextSection, bool NoFinalize) {
   if (!MainBuf)
     return emitArmError(2001, "missing main input buffer");
 
-  CurLoc.Filename = Opts.InputFilename.empty()
-                        ? MainBuf->getBufferIdentifier().str()
-                        : Opts.InputFilename;
+  std::string MainFile = Opts.InputFilename.empty()
+                             ? MainBuf->getBufferIdentifier().str()
+                             : Opts.InputFilename;
+  CurLoc.Filename = MainFile;
+
+  ArmAsmControlEngine Control(*this);
 
   auto RunSinglePass = [&](bool Pass1) {
     IsPass1 = Pass1;
     ReachedEnd = false;
+    Vars.clear();
+    Control.clearMacros();
+    MacroCallStack.clear();
     CurSection = nullptr;
     CurAreaName.clear();
     CurAreaIsCode = true;
@@ -721,29 +694,18 @@ bool ArmAsmParserImpl::Run(bool NoInitialTextSection, bool NoFinalize) {
     if (!Pass1)
       emitCommandLineMetadata();
 
-    StringRef Content = MainBuf->getBuffer();
-    unsigned LineNo = 0;
-    while (!Content.empty() && !ReachedEnd) {
-      ++LineNo;
-      size_t NL = Content.find('\n');
-      StringRef Line =
-          (NL == StringRef::npos) ? Content : Content.slice(0, NL);
-      Content = (NL == StringRef::npos) ? StringRef() : Content.substr(NL + 1);
-      if (Line.ends_with('\r'))
-        Line = Line.drop_back();
+    if (Control.executePredefines())
+      return;
 
-      CurLoc.LineNo = LineNo;
-      CurLoc.RawLine = Line.str();
-      processLine(Line);
-    }
+    Control.executeMainBuffer(MainBuf->getBuffer(), MainFile);
   };
 
-  // Pass 1: collect forward definitions (EQU, MAP/FIELD, EXPORT, local labels).
+  // Pass 1: execute control flow and collect forward definitions & local labels.
   RunSinglePass(/*Pass1=*/true);
   if (HadError)
     return true;
 
-  // Pass 2: emit sections, symbols, data, and instructions to MCStreamer.
+  // Pass 2: execute control flow and emit to MCStreamer.
   RunSinglePass(/*Pass1=*/false);
 
   if (!ReachedEnd && !HadError)
