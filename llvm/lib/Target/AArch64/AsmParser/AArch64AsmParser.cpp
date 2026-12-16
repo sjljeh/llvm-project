@@ -4664,8 +4664,33 @@ template <RegKind VectorKind>
 ParseStatus AArch64AsmParser::tryParseVectorList(OperandVector &Operands,
                                                  bool ExpectMatch) {
   MCAsmParser &Parser = getParser();
-  if (!getTok().is(AsmToken::LCurly))
+  if (!getTok().is(AsmToken::LCurly)) {
+    // Microsoft armasm64 allows a single unbraced vector register for LD1/ST1
+    // (e.g. `st1 v0.16b, [x8]`).
+    if (VectorKind == RegKind::NeonVector && getParser().isParsingArmAsm() &&
+        getTok().is(AsmToken::Identifier) &&
+        (Mnemonic == "st1" || Mnemonic == "ld1" || Mnemonic == "ld1r")) {
+      SMLoc S = getLoc();
+      MCRegister FirstReg;
+      StringRef Kind;
+      auto ParseRes = tryParseVectorRegister(FirstReg, Kind, VectorKind);
+      if (ParseRes.isSuccess()) {
+        unsigned NumElements = 0;
+        unsigned ElementWidth = 0;
+        if (!Kind.empty()) {
+          if (const auto &VK = parseVectorKind(Kind, VectorKind))
+            std::tie(NumElements, ElementWidth) = *VK;
+        }
+        Operands.push_back(AArch64Operand::CreateVectorList(
+            FirstReg, /*Count=*/1, /*Stride=*/1, NumElements, ElementWidth,
+            VectorKind, S, getLoc(), getContext()));
+        if (getTok().is(AsmToken::LBrac))
+          return tryParseVectorIndex(Operands);
+        return ParseStatus::Success;
+      }
+    }
     return ParseStatus::NoMatch;
+  }
 
   // Wrapper around parse function
   auto ParseVector = [this](MCRegister &Reg, StringRef &Kind, SMLoc Loc,
@@ -4994,6 +5019,20 @@ bool AArch64AsmParser::parseKeywordOperand(OperandVector &Operands) {
 bool AArch64AsmParser::parseOperand(OperandVector &Operands, bool isCondCode,
                                   bool invertCondCode) {
   MCAsmParser &Parser = getParser();
+
+  // Microsoft armasm64 allows an unbraced single vector register for LD1/ST1
+  // (e.g. `st1 v0.16b, [x8]`). Match it as a 1-element vector list before
+  // MatchOperandParserImpl greedily parses it as a plain vector register.
+  if (Parser.isParsingArmAsm() && Operands.size() == 1 &&
+      getTok().is(AsmToken::Identifier) &&
+      (Mnemonic == "st1" || Mnemonic == "ld1" || Mnemonic == "ld1r")) {
+    ParseStatus Res =
+        tryParseVectorList<RegKind::NeonVector>(Operands, /*ExpectMatch=*/false);
+    if (Res.isSuccess())
+      return false;
+    if (Res.isFailure())
+      return true;
+  }
 
   ParseStatus ResTy =
       MatchOperandParserImpl(Operands, Mnemonic, /*ParseForAllFeatures=*/true);
@@ -5390,6 +5429,29 @@ bool AArch64AsmParser::parseInstruction(ParseInstructionInfo &Info,
              .Case("bnv", "b.nv")
              .Default(Name);
 
+  // Microsoft armasm64 accepts conditional-suffix mnemonics such as `csello`,
+  // `cseteq`, `ccmpeq`, `fcselle`, etc. Split any valid 2-letter condition
+  // suffix and append it as the trailing condition operand.
+  std::optional<AArch64CC::CondCode> ArmAsmSuffixCC;
+  if (getParser().isParsingArmAsm() && !Name.contains('.')) {
+    static constexpr StringRef CondBaseNames[] = {
+        "fccmpe", "fccmp", "fcsel", "csinc", "csinv", "csneg", "csetm",
+        "csel",   "cset",  "cinc",  "cinv",  "cneg",  "ccmp",  "ccmn",
+    };
+    for (StringRef Base : CondBaseNames) {
+      if (Name.size() == Base.size() + 2 && Name.starts_with(Base)) {
+        std::string DummySugg;
+        AArch64CC::CondCode CC =
+            parseCondCodeString(Name.substr(Base.size()), DummySugg);
+        if (CC != AArch64CC::Invalid) {
+          Name = Base;
+          ArmAsmSuffixCC = CC;
+          break;
+        }
+      }
+    }
+  }
+
   // First check for the AArch64-specific .req directive.
   if (getTok().is(AsmToken::Identifier) &&
       getTok().getIdentifier().lower() == ".req") {
@@ -5515,6 +5577,14 @@ bool AArch64AsmParser::parseInstruction(ParseInstructionInfo &Info,
 
   if (parseToken(AsmToken::EndOfStatement, "unexpected token in argument list"))
     return true;
+
+  if (ArmAsmSuffixCC) {
+    AArch64CC::CondCode CC = *ArmAsmSuffixCC;
+    if (condCodeSecondOperand || condCodeThirdOperand)
+      CC = AArch64CC::getInvertedCondCode(CC);
+    Operands.push_back(
+        AArch64Operand::CreateCondCode(CC, NameLoc, NameLoc, getContext()));
+  }
 
   return false;
 }

@@ -408,18 +408,21 @@ int llvm_armasm_main(int Argc, char **Argv, const llvm::ToolContext &) {
   case ArmAsmMachine::ARM:
     TripleStr = ParserOpts.UseArmMode ? "armv7-pc-windows-msvc"
                                       : "thumbv7-pc-windows-msvc";
-    Features = "+v7,+neon,+vfp3";
+    Features = ParserOpts.CoffThumb2Only ? "+v7,+neon,+vfp3,+noarm"
+                                         : "+v7,+neon,+vfp3,-noarm";
     break;
   case ArmAsmMachine::THUMB:
     TripleStr = ParserOpts.UseArmMode ? "armv7-pc-windows-msvc"
                                       : "thumbv7-pc-windows-msvc";
-    Features = "+v7,+neon,+vfp3";
+    Features = ParserOpts.CoffThumb2Only ? "+v7,+neon,+vfp3,+noarm"
+                                         : "+v7,+neon,+vfp3,-noarm";
     COFFMachineOverride = COFF::IMAGE_FILE_MACHINE_THUMB;
     break;
   case ArmAsmMachine::ARMCE:
     TripleStr = ParserOpts.UseArmMode ? "armv7-pc-windows-msvc"
                                       : "thumbv7-pc-windows-msvc";
-    Features = "+v7,+neon,+vfp3";
+    Features = ParserOpts.CoffThumb2Only ? "+v7,+neon,+vfp3,+noarm"
+                                         : "+v7,+neon,+vfp3,-noarm";
     COFFMachineOverride = COFF::IMAGE_FILE_MACHINE_ARM;
     break;
   }

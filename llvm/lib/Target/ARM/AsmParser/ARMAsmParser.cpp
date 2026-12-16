@@ -6471,6 +6471,16 @@ bool ARMAsmParser::parseOperand(OperandVector &Operands, StringRef Mnemonic) {
 
     if (Parser.getTok().isNot(AsmToken::Colon) ||
         getParser().isParsingArmAsm()) {
+      if (getParser().isParsingArmAsm() && Parser.getTok().is(AsmToken::Real)) {
+        APFloat RealVal(APFloat::IEEEdouble(), Parser.getTok().getString());
+        if (RealVal.isPosZero()) {
+          E = Parser.getTok().getEndLoc();
+          Parser.Lex();
+          Operands.push_back(ARMOperand::CreateImm(
+              MCConstantExpr::create(0, getContext()), S, E, *this));
+          return false;
+        }
+      }
       bool IsNegative = Parser.getTok().is(AsmToken::Minus);
       const MCExpr *ImmVal;
       if (getParser().parseExpression(ImmVal))
