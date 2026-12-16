@@ -62,6 +62,7 @@ private:
   Value *emitEHLSDA(IRBuilder<> &Builder, Function *F);
 
   Function *generateLSDAInEAXThunk(Function *ParentFunc);
+  Function *getOrCreateSEHLongjmpUnwindWrapper();
 
   bool isStateStoreNeeded(EHPersonality Personality, CallBase &Call);
   void rewriteSetJmpCall(IRBuilder<> &Builder, Function &F, CallBase &Call,
@@ -454,6 +455,51 @@ Function *WinEHStateFnPassImpl::generateLSDAInEAXThunk(Function *ParentFunc) {
   return Trampoline;
 }
 
+/// Generate a stdcall wrapper around _seh_longjmp_unwind /
+/// _seh_longjmp_unwind4 that adjusts jmp_buf->Ebp to point to the end of
+/// SEHExceptionRegistration (jmp_buf->Registration + 16) for the duration of
+/// the unwind. VCRuntime's _seh_longjmp_unwind(4) loads EBP directly from
+/// jmp_buf->Ebp (real EBP), whereas LLVM's win32 SEH funclets expect EBP to
+/// point to the end of SEHExceptionRegistration (below saved CSRs, or relative
+/// to the realigned base pointer), matching _except_handler3/_except_handler4.
+Function *WinEHStateFnPassImpl::getOrCreateSEHLongjmpUnwindWrapper() {
+  StringRef WrapperName = UseStackGuard ? "__llvm_seh_longjmp_unwind4"
+                                        : "__llvm_seh_longjmp_unwind";
+  if (Function *Existing = TheModule->getFunction(WrapperName))
+    return Existing;
+
+  LLVMContext &Context = TheModule->getContext();
+  Type *Int8Ty = Type::getInt8Ty(Context);
+  Type *Int32Ty = Type::getInt32Ty(Context);
+  Type *PtrTy = PointerType::getUnqual(Context);
+  FunctionType *FnTy = FunctionType::get(Type::getVoidTy(Context), PtrTy,
+                                         /*isVarArg=*/false);
+  Function *Wrapper = Function::Create(FnTy, GlobalValue::InternalLinkage,
+                                       WrapperName, TheModule);
+  Wrapper->setCallingConv(CallingConv::X86_StdCall);
+
+  BasicBlock *EntryBB = BasicBlock::Create(Context, "entry", Wrapper);
+  IRBuilder<> Builder(EntryBB);
+  Value *JB = Wrapper->getArg(0);
+
+  // Save jmp_buf->Ebp (offset 0) so longjmp restores the caller's true EBP.
+  Value *SavedEBP = Builder.CreateLoad(Int32Ty, JB, "saved_ebp");
+  // Load jmp_buf->Registration (offset 24), which points to
+  // SEHExceptionRegistration.SubRecord (8 bytes into the 24-byte record).
+  Value *RegPtr =
+      Builder.CreateConstInBoundsGEP1_32(Int8Ty, JB, 24, "reg_ptr");
+  Value *Reg = Builder.CreateLoad(Int32Ty, RegPtr, "reg");
+  Value *AdjEBP = Builder.CreateAdd(Reg, Builder.getInt32(16), "adj_ebp");
+  Builder.CreateStore(AdjEBP, JB);
+
+  CallInst *Call = Builder.CreateCall(SehLongjmpUnwind, JB);
+  Call->setCallingConv(CallingConv::X86_StdCall);
+
+  Builder.CreateStore(SavedEBP, JB);
+  Builder.CreateRetVoid();
+  return Wrapper;
+}
+
 void WinEHStateFnPassImpl::linkExceptionRegistration(IRBuilder<> &Builder,
                                                      Function *Handler) {
   // Emit the .safeseh directive for this function.
@@ -507,7 +553,7 @@ void WinEHStateFnPassImpl::rewriteSetJmpCall(IRBuilder<> &Builder, Function &F,
     OptionalArgs.push_back(State);
     OptionalArgs.push_back(emitEHLSDA(Builder, &F));
   } else if (Personality == EHPersonality::MSVC_X86SEH) {
-    OptionalArgs.push_back(SehLongjmpUnwind.getCallee());
+    OptionalArgs.push_back(getOrCreateSEHLongjmpUnwindWrapper());
     OptionalArgs.push_back(State);
     if (UseStackGuard)
       OptionalArgs.push_back(Cookie);
