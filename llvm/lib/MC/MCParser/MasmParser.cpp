@@ -3950,6 +3950,41 @@ bool MasmParser::parseDirectiveEquate(StringRef IDVal, StringRef Name,
     }
     if (!parseAngleBracketString(Value))
       return setTextVariable(Var, Name, Value, NameLoc, Variable::REDEFINABLE);
+
+    // If the RHS contains tokens that cannot appear in a constant expression
+    // (such as segment overrides, brackets, commas, or PTR), treat the
+    // remainder of the line as a text macro, matching ml/ml64.
+    {
+      auto IsNonExprTok = [](const AsmToken &T) {
+        if (T.is(AsmToken::Colon) || T.is(AsmToken::LBrac) ||
+            T.is(AsmToken::RBrac) || T.is(AsmToken::Comma))
+          return true;
+        if (T.is(AsmToken::Identifier) &&
+            (T.getIdentifier().equals_insensitive("ptr") ||
+             T.getIdentifier().equals_insensitive("short")))
+          return true;
+        return false;
+      };
+      bool HasNonExpr = IsNonExprTok(getTok());
+      if (!HasNonExpr) {
+        AsmToken PeekBuf[32];
+        size_t N = Lexer.peekTokens(PeekBuf);
+        for (size_t I = 0; I < N; ++I) {
+          if (PeekBuf[I].is(AsmToken::EndOfStatement) ||
+              PeekBuf[I].is(AsmToken::Eof))
+            break;
+          if (IsNonExprTok(PeekBuf[I])) {
+            HasNonExpr = true;
+            break;
+          }
+        }
+      }
+      if (HasNonExpr) {
+        std::string Raw = parseStringTo(AsmToken::EndOfStatement);
+        return setTextVariable(Var, Name, StringRef(Raw).trim(), NameLoc,
+                               Variable::REDEFINABLE);
+      }
+    }
     break;
   }
   default:
@@ -3963,6 +3998,14 @@ bool MasmParser::parseDirectiveEquate(StringRef IDVal, StringRef Name,
     return addErrorSuffix(" in '" + Twine(IDVal) + "' directive");
   StringRef ExprAsString = StringRef(
       StartLoc.getPointer(), EndLoc.getPointer() - StartLoc.getPointer());
+
+  if (DirKind == DK_EQU && getTok().isNot(AsmToken::EndOfStatement) &&
+      getTok().isNot(AsmToken::Eof)) {
+    std::string Tail = parseStringTo(AsmToken::EndOfStatement);
+    std::string Full = (ExprAsString + " " + Tail).str();
+    return setTextVariable(Var, Name, StringRef(Full).trim(), NameLoc,
+                           Variable::REDEFINABLE);
+  }
 
   int64_t Value = 0;
   bool IsAbsolute =
