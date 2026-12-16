@@ -2110,15 +2110,24 @@ static bool isAngleBracketString(SMLoc &StrLoc, SMLoc &EndLoc) {
   assert((StrLoc.getPointer() != nullptr) &&
          "Argument to the function cannot be a NULL value");
   const char *CharPtr = StrLoc.getPointer();
-  while ((*CharPtr != '>') && (*CharPtr != '\n') && (*CharPtr != '\r') &&
-         (*CharPtr != '\0')) {
-    if (*CharPtr == '!')
+  if (*CharPtr != '<')
+    return false;
+  unsigned Depth = 1;
+  CharPtr++;
+  while ((*CharPtr != '\n') && (*CharPtr != '\r') && (*CharPtr != '\0')) {
+    if (*CharPtr == '!') {
       CharPtr++;
+      if ((*CharPtr == '\n') || (*CharPtr == '\r') || (*CharPtr == '\0'))
+        break;
+    } else if (*CharPtr == '<') {
+      Depth++;
+    } else if (*CharPtr == '>') {
+      if (--Depth == 0) {
+        EndLoc = StrLoc.getFromPointer(CharPtr + 1);
+        return true;
+      }
+    }
     CharPtr++;
-  }
-  if (*CharPtr == '>') {
-    EndLoc = StrLoc.getFromPointer(CharPtr + 1);
-    return true;
   }
   return false;
 }
@@ -2126,8 +2135,9 @@ static bool isAngleBracketString(SMLoc &StrLoc, SMLoc &EndLoc) {
 /// creating a string without the escape characters '!'.
 static std::string angleBracketString(StringRef BracketContents) {
   std::string Res;
+  Res.reserve(BracketContents.size());
   for (size_t Pos = 0; Pos < BracketContents.size(); Pos++) {
-    if (BracketContents[Pos] == '!')
+    if (BracketContents[Pos] == '!' && Pos + 1 < BracketContents.size())
       Pos++;
     Res += BracketContents[Pos];
   }
@@ -3151,13 +3161,24 @@ bool MasmParser::parseMacroArgument(const MCAsmMacroParameter *MP,
   }
 
   SMLoc StrLoc = Lexer.getLoc(), EndLoc;
-  if (Lexer.is(AsmToken::Less) && isAngleBracketString(StrLoc, EndLoc)) {
+  if ((Lexer.is(AsmToken::Less) || Lexer.is(AsmToken::LessGreater) ||
+       Lexer.is(AsmToken::LessEqual) || Lexer.is(AsmToken::LessLess)) &&
+      isAngleBracketString(StrLoc, EndLoc)) {
     const char *StrChar = StrLoc.getPointer() + 1;
     const char *EndChar = EndLoc.getPointer() - 1;
     jumpToLoc(EndLoc, CurBuffer, EndStatementAtEOFStack.back());
     /// Eat from '<' to '>'.
     Lex();
-    MA.emplace_back(AsmToken::String, StringRef(StrChar, EndChar - StrChar));
+    StringRef Raw(StrChar, EndChar - StrChar);
+    if (Raw.contains('!')) {
+      std::string Unescaped = angleBracketString(Raw);
+      char *Buf =
+          static_cast<char *>(getContext().allocate(Unescaped.size(), 1));
+      memcpy(Buf, Unescaped.data(), Unescaped.size());
+      MA.emplace_back(AsmToken::String, StringRef(Buf, Unescaped.size()));
+    } else {
+      MA.emplace_back(AsmToken::String, Raw);
+    }
     return false;
   }
 
