@@ -203,7 +203,8 @@ ArmAsmExprContext ArmAsmParserImpl::makeExprContext(bool AllowSymbolic) {
   };
   EC.IsDefined = [this](StringRef Name) -> bool {
     if (Symbols.contains(Name) || RegisterAliases.contains(Name) ||
-        BasedFields.contains(Name))
+        BasedFields.contains(Name) || ExportedSymbols.contains(Name) ||
+        ImportedSymbols.contains(Name))
       return true;
     if (MCSymbol *Sym = Ctx.lookupSymbol(Name))
       return Sym->isDefined() || Sym->isRegistered();
@@ -473,10 +474,8 @@ bool ArmAsmParserImpl::processLine(StringRef RawLine) {
   StringRef Args = (OpEnd == StringRef::npos) ? StringRef()
                                               : Rest.substr(OpEnd).trim();
 
-  if (Op.equals_insensitive("END")) {
-    ReachedEnd = true;
-    return false;
-  }
+  if (auto DirRes = tryParseDirective(Label, Op, Args))
+    return *DirRes;
 
   return parseTargetInstruction(Label, Op, Args);
 }

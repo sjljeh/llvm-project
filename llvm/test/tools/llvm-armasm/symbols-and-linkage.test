@@ -1,0 +1,67 @@
+; RUN: split-file %s %t
+; RUN: llvm-armasm64 -nologo %t/ok.asm -o %t/ok.obj 2>&1 | FileCheck %s --check-prefix=WARN
+; RUN: llvm-readobj --symbols %t/ok.obj | FileCheck %s --check-prefix=SYMS
+; RUN: not llvm-armasm64 -nologo -filetype=null %t/bad.asm 2>&1 | FileCheck %s --check-prefix=ERR
+
+; WARN: warning A4080: improper line syntax; missing weak alias; symbol defined as external
+; WARN: warning A4039: [ attribute does not pertain to a relocatable module; ignored
+; WARN: warning A4039: [ attribute does not pertain to a relocatable module; ignored
+
+; SYMS:      Name: my_proc
+; SYMS-NEXT: Value: 0
+; SYMS-NEXT: Section: .text
+; SYMS-NEXT: BaseType: Null
+; SYMS-NEXT: ComplexType: Function (0x2)
+; SYMS-NEXT: StorageClass: External (0x2)
+
+; SYMS:      Name: exported_equ
+; SYMS-NEXT: Value: 42
+; SYMS-NEXT: Section: IMAGE_SYM_ABSOLUTE (-1)
+
+; SYMS:      Name: ext_weak_fb
+; SYMS:      StorageClass: WeakExternal (0x69)
+
+; SYMS:      Name: my_common
+; SYMS-NEXT: Value: 16
+; SYMS-NEXT: Section: IMAGE_SYM_UNDEFINED (0)
+
+; SYMS:      Name: my_proc_alias
+; SYMS-NEXT: Value: 0
+; SYMS-NEXT: Section: .text
+
+; ERR: error A2078: improper line syntax; ALIAS directive can not define a starting line symbol
+; ERR: error A2041: unknown section flag: DISCARDABLE
+
+;--- ok.asm
+    AREA |.text|, CODE, READONLY
+    EXPORT my_proc
+    EXPORT exported_equ [DATA]
+    IMPORT ext_plain
+    IMPORT ext_weak_fb, WEAK fallback_fn
+    IMPORT ext_bare_weak, WEAK
+    IMPORT ext_brack_weak [WEAK]
+    IMPORT ext_brack_data [DATA]
+    COMMON my_common, 16, 4
+
+exported_equ EQU 40 + 2
+const_mul * 6 * 7
+
+my_proc PROC
+    ret
+    ENDP
+
+    ALIAS my_proc, my_proc_alias
+
+fallback_fn FUNCTION
+    ret
+    ENDFUNC
+
+    AREA |.data|, DATA, READWRITE
+    DCD const_mul
+    END
+
+;--- bad.asm
+    AREA |.text|, CODE, READONLY
+bad_lbl ALIAS foo, bar
+    AREA |.init|, CODE, READONLY, DISCARDABLE
+    END
