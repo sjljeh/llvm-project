@@ -17,6 +17,7 @@ add_llvm_unittest(ObjectTests
   ELFTest.cpp
   GOFFObjectFileTest.cpp
   MinidumpTest.cpp
+  MsftTypeLibTest.cpp
   ObjectFileTest.cpp
   OffloadingTest.cpp
   OffloadingBundleTest.cpp
