@@ -4037,6 +4037,8 @@ bool MasmParser::parseDirectiveValue(StringRef IDVal, unsigned Size) {
 bool MasmParser::parseDirectiveNamedValue(StringRef TypeName, unsigned Size,
                                           StringRef Name, SMLoc NameLoc) {
   if (StructInProgress.empty()) {
+    if (checkForValidSection())
+      return addErrorSuffix(" in '" + Twine(TypeName) + "' directive");
     // Initialize named data value.
     MCSymbol *Sym = getContext().parseSymbol(Name);
     getStreamer().emitLabel(Sym);
@@ -4228,6 +4230,8 @@ bool MasmParser::parseDirectiveNamedRealValue(StringRef TypeName,
                                               unsigned Size, StringRef Name,
                                               SMLoc NameLoc) {
   if (StructInProgress.empty()) {
+    if (checkForValidSection())
+      return addErrorSuffix(" in '" + TypeName + "' directive");
     // Initialize named data value.
     MCSymbol *Sym = getContext().parseSymbol(Name);
     getStreamer().emitLabel(Sym);
@@ -4662,6 +4666,8 @@ bool MasmParser::emitStructInitializer(const StructInfo &Structure,
 // Set data values from initializers.
 bool MasmParser::emitStructValues(const StructInfo &Structure,
                                   unsigned *Count) {
+  if (checkForValidSection())
+    return true;
   std::vector<StructInitializer> Initializers;
   if (parseStructInstList(Structure, Initializers))
     return true;
@@ -4722,6 +4728,8 @@ bool MasmParser::parseDirectiveNamedStructValue(const StructInfo &Structure,
                                                 StringRef Directive,
                                                 SMLoc DirLoc, StringRef Name) {
   if (StructInProgress.empty()) {
+    if (checkForValidSection())
+      return addErrorSuffix(" in '" + Twine(Directive) + "' directive");
     // Initialize named data value.
     MCSymbol *Sym = getContext().parseSymbol(Name);
     getStreamer().emitLabel(Sym);
