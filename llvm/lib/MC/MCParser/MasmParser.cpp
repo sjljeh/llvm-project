@@ -444,6 +444,7 @@ private:
 
   /// Active OPTION state.
   MasmCaseMap CaseMap = MasmCaseMap::NotPublic;
+  unsigned DefaultStructPacking = 1;
   bool ScopedLabels = true;
   bool DefaultProcPublic = true;
   bool PrologueEnabled = true;
@@ -523,7 +524,6 @@ private:
   // Current <...> expression depth.
   unsigned AngleBracketDepth = 0U;
 
-  bool CaseSensitiveIdentifiers = false;
   bool DotName = false;
   unsigned CpuFlags = 0x0D0F;
   unsigned MemoryModel = 7;
@@ -559,11 +559,12 @@ private:
   void emitCodeViewDebugInfo();
 
   std::string identifierKey(StringRef Name) const {
-    return CaseSensitiveIdentifiers ? Name.str() : Name.lower();
+    return isCaseSensitiveIdentifiers() ? Name.str() : Name.lower();
   }
 
   bool identifiersEqual(StringRef LHS, StringRef RHS) const {
-    return CaseSensitiveIdentifiers ? LHS == RHS : LHS.equals_insensitive(RHS);
+    return isCaseSensitiveIdentifiers() ? LHS == RHS
+                                        : LHS.equals_insensitive(RHS);
   }
 
   const StructInfo *findStruct(StringRef Name) const {
@@ -639,7 +640,7 @@ public:
   bool isDotName() const override { return DotName; }
 
   bool isCaseSensitiveIdentifiers() const override {
-    return CaseSensitiveIdentifiers;
+    return CaseMap == MasmCaseMap::None;
   }
 
   void enterProcedure(MCSymbol *Symbol, StringRef DisplayName,
@@ -669,10 +670,7 @@ public:
   bool consumePendingPublic(StringRef Name, MasmCallingConv *OutCC = nullptr,
                             bool *HasExplicitCC = nullptr) override;
 
-  void setCaseMap(MasmCaseMap Map) override {
-    CaseMap = Map;
-    CaseSensitiveIdentifiers = (Map == MasmCaseMap::None);
-  }
+  void setCaseMap(MasmCaseMap Map) override { CaseMap = Map; }
   MasmCaseMap getCaseMap() const override { return CaseMap; }
   void setScopedLabels(bool Scoped) override { ScopedLabels = Scoped; }
   bool isScopedLabels() const override { return ScopedLabels; }
@@ -1200,11 +1198,14 @@ MasmParser::MasmParser(SourceMgr &SM, MCContext &Ctx, MCStreamer &Out,
                        const MCAsmInfo &MAI, struct tm TM,
                        const MasmParserOptions &Options, unsigned CB)
     : MCMasmParser(Ctx, Out, SM, MAI), CurBuffer(CB ? CB : SM.getMainFileID()),
-      TM(TM), CaseSensitiveIdentifiers(Options.CaseSensitiveIdentifiers),
+      TM(TM),
+      CaseMap(Options.CaseMap),
       CodeViewKind(Options.DebugInfo),
       CodeViewObjectFilename(Options.ObjectFilename.str()),
       CodeViewToolName(Options.ToolName.str()),
       CodeViewUseMD5(Options.UseMD5) {
+  DefaultCallingConv = Options.DefaultCallingConv;
+  DefaultStructPacking = Options.StructPacking ? Options.StructPacking : 1;
   HadError = false;
   // Save the old handler.
   SavedDiagHandler = SrcMgr.getDiagHandler();
@@ -1388,7 +1389,7 @@ MCSymbol *MasmParser::lookupSymbolCaseAware(StringRef Name) {
   }
   if (MCSymbol *Sym = getContext().lookupSymbol(Name))
     return Sym;
-  if (!CaseSensitiveIdentifiers) {
+  if (!isCaseSensitiveIdentifiers()) {
     if (MCSymbol *Sym = getContext().lookupSymbol(Key))
       return Sym;
     for (const auto &Entry : getContext().getSymbols()) {
@@ -5681,7 +5682,7 @@ bool MasmParser::parseDirectiveStruct(StringRef Directive,
   // We ignore NONUNIQUE; we do not support OPTION M510 or OPTION OLDSTRUCTS
   // anyway, so all field accesses must be qualified.
   AsmToken NextTok = getTok();
-  int64_t AlignmentValue = 1;
+  int64_t AlignmentValue = DefaultStructPacking;
   if (NextTok.isNot(AsmToken::Comma) &&
       NextTok.isNot(AsmToken::EndOfStatement) &&
       parseAbsoluteExpression(AlignmentValue)) {
@@ -5709,7 +5710,7 @@ bool MasmParser::parseDirectiveStruct(StringRef Directive,
     return addErrorSuffix(" in '" + Twine(Directive) + "' directive");
 
   StructInProgress.emplace_back(Name, DirKind == DK_UNION, AlignmentValue,
-                                CaseSensitiveIdentifiers);
+                                isCaseSensitiveIdentifiers());
   return false;
 }
 
@@ -5736,7 +5737,7 @@ bool MasmParser::parseDirectiveNestedStruct(StringRef Directive,
   StructInProgress.reserve(StructInProgress.size() + 1);
   StructInProgress.emplace_back(Name, DirKind == DK_UNION,
                                 StructInProgress.back().Alignment,
-                                CaseSensitiveIdentifiers);
+                                isCaseSensitiveIdentifiers());
   return false;
 }
 
