@@ -1,0 +1,209 @@
+# Test OS .mof compatibility features (backslash-newline continuations,
+# #include with raw backslashes and %ENVVAR% expansion) and real -ER: PE
+# MOFDATA resource extraction + DS001/MRCF decompression.
+
+# RUN: rm -rf %t && split-file %s %t
+#
+# 1. Backslash-newline line continuations (both outside and inside strings)
+# RUN: llvm-mofcomp -check %t/continuation.mof
+# RUN: llvm-mofcomp -B:%t/cont.bmf %t/continuation.mof
+# RUN: %python %t/check_cont.py %t/cont.bmf | FileCheck %s --check-prefix=CONT
+#
+# 2. #include ("...") with raw single backslashes, \\ collapsing, and %ENVVAR%
+# RUN: env MOF_TEST_ROOT=%t/sub llvm-mofcomp -check %t/inc_env.mof
+#
+# 3. -ER:<ResourceName> PE extraction + DS001/MRCF decompression (literal + LZ77)
+# RUN: %python %t/make_pe.py %t/cont.bmf %t/driver.sys %t/no_mofdata.sys
+# RUN: llvm-mofcomp -ER:MofResource -check %t/driver.sys
+# RUN: llvm-mofcomp -ER:mofresource -L:0x409 -B:%t/extracted.bmf %t/driver.sys
+# RUN: cmp %t/cont.bmf %t/extracted.bmf
+# RUN: llvm-mofcomp -ER:LzMof -check %t/driver.sys
+#
+# 4. -ER: error handling
+# RUN: not llvm-mofcomp -ER:MissingRes -check %t/driver.sys 2>&1 | FileCheck %s --check-prefix=ERR-NAME
+# RUN: not llvm-mofcomp -ER:MofResource -check %t/no_mofdata.sys 2>&1 | FileCheck %s --check-prefix=ERR-TYPE
+# RUN: not llvm-mofcomp -ER:MofResource -check %t/continuation.mof 2>&1 | FileCheck %s --check-prefix=ERR-NONPE
+
+# CONT: OK: Joined line text
+
+# ERR-NAME: error: MOFDATA resource 'MissingRes' not found
+# ERR-TYPE: error: PE image does not contain a 'MOFDATA' resource type
+# ERR-NONPE: error: not a valid PE/COFF image
+
+#--- continuation.mof
+[WMI, \
+ Description("Joined \
+line text") : amended, \
+ guid("{11111111-2222-3333-4444-555555555558}")]
+class ContClass
+{
+    [WmiDataId(1), read] uint32 Value;
+};
+
+#--- sub/sub_dir/child.mof
+class IncludedChild
+{
+    uint32 X;
+};
+
+#--- inc_env.mof
+#include ("%MOF_TEST_ROOT%\sub_dir\child.mof")
+#pragma include ("%MOF_TEST_ROOT%\\sub_dir\\child.mof")
+class ParentClass
+{
+    uint32 Y;
+};
+
+#--- check_cont.py
+import struct, sys
+
+raw = open(sys.argv[1], "rb").read()
+assert raw[:4] == b"FOMB"
+# Simple literal DS001 scan for UTF-16LE "Joined line text"
+sig, ct, cl, ul = struct.unpack_from("<4sIII", raw, 0)
+assert ct == 1 and raw[16:20] == b"DS\x00\x01"
+src = raw[20:]
+bp = 0
+def gb(n):
+    global bp
+    v = 0
+    for i in range(n):
+        if (src[bp >> 3] >> (bp & 7)) & 1:
+            v |= (1 << i)
+        bp += 1
+    return v
+out = bytearray()
+while len(out) < ul:
+    b0, b1 = gb(1), gb(1)
+    if b0 == 0 and b1 == 1:
+        out.append(gb(7))
+    elif b0 == 1 and b1 == 0:
+        out.append(0x80 | gb(7))
+    else:
+        assert b0 == 1 and b1 == 1 and gb(1) == 1 and gb(12) == 0xFFF
+needle = "Joined line text".encode("utf-16-le")
+assert needle in out
+print("OK: Joined line text")
+
+#--- make_pe.py
+import struct, sys
+
+bmf_path, out_pe, out_nomof = sys.argv[1], sys.argv[2], sys.argv[3]
+bmf_data = open(bmf_path, "rb").read()
+
+# Also synthesize a DS001/MRCF stream that uses an LZ77 backreference match!
+# Inner BMOF: 20-byte header with MainLength=20, Version=1, Flags=1, NumObjects=0
+# plus 16 zero bytes to test a backreference match.
+inner = struct.pack("<4sIIII", b"FOMB", 20, 1, 1, 0) + b"\x00" * 16
+bits = []
+def put_bits(v, n):
+    for i in range(n):
+        bits.append((v >> i) & 1)
+def put_lit(b):
+    if b < 0x80:
+        put_bits(0, 1); put_bits(1, 1); put_bits(b, 7)
+    else:
+        put_bits(1, 1); put_bits(0, 1); put_bits(b & 0x7F, 7)
+# Emit first 21 bytes literally, then match offset=1, length=15 (k=3: 0001 + 3 bits = 6 -> 1+8+6=15)
+for b in inner[:21]:
+    put_lit(b)
+# 6-bit offset=1: prefix 00 + 6 bits(1)
+put_bits(0, 1); put_bits(0, 1); put_bits(1, 6)
+# length=15: 1 + (1<<3) + 6 -> k=3 (three 0s then 1, then 3-bit rem=6)
+put_bits(0, 3); put_bits(1, 1); put_bits(6, 3)
+# End-of-stream marker: 111 + 0xFFF(12)
+put_bits(1, 1); put_bits(1, 1); put_bits(1, 1); put_bits(0xFFF, 12)
+comp = bytearray(b"DS\x00\x01")
+for i in range(0, len(bits), 8):
+    byte = 0
+    for j, bit in enumerate(bits[i:i+8]):
+        byte |= bit << j
+    comp.append(byte)
+lz_bmf = struct.pack("<4sIII", b"FOMB", 1, len(comp), len(inner)) + bytes(comp)
+
+def build_pe_with_rsrc(type_name, named_payloads):
+    rsrc_rva = 0x1000
+    # Build .rsrc section:
+    # Level 1 dir (16B + 8B) -> Level 2 dir (16B + N*8B) -> N Level 3 dirs (16B + 8B)
+    # -> N data entries (16B each) -> strings -> payloads
+    n = len(named_payloads)
+    off = 0
+    l1_off = off; off += 16 + 8
+    l2_off = off; off += 16 + n * 8
+    l3_offs = []
+    for _ in range(n):
+        l3_offs.append(off); off += 16 + 8
+    data_entry_offs = []
+    for _ in range(n):
+        data_entry_offs.append(off); off += 16
+    str_offs = {}
+    def add_str(s):
+        nonlocal off
+        if off % 2: off += 1
+        str_offs[s] = off
+        off += 2 + len(s) * 2
+    add_str(type_name)
+    for name, _ in named_payloads:
+        add_str(name)
+    payload_offs = []
+    for _, payload in named_payloads:
+        off = (off + 3) & ~3
+        payload_offs.append(off)
+        off += len(payload)
+
+    rsrc = bytearray(off)
+    # Level 1 directory: 1 name entry
+    struct.pack_into("<IIHHHH", rsrc, l1_off, 0, 0, 0, 0, 1, 0)
+    struct.pack_into("<II", rsrc, l1_off + 16, 0x80000000 | str_offs[type_name], 0x80000000 | l2_off)
+    # Level 2 directory: n name entries
+    struct.pack_into("<IIHHHH", rsrc, l2_off, 0, 0, 0, 0, n, 0)
+    for i, (name, _) in enumerate(named_payloads):
+        struct.pack_into("<II", rsrc, l2_off + 16 + i * 8,
+                         0x80000000 | str_offs[name], 0x80000000 | l3_offs[i])
+    # Level 3 directories: 1 ID entry (0x0409)
+    for i in range(n):
+        struct.pack_into("<IIHHHH", rsrc, l3_offs[i], 0, 0, 0, 0, 0, 1)
+        struct.pack_into("<II", rsrc, l3_offs[i] + 16, 0x0409, data_entry_offs[i])
+    # Data entries
+    for i, (_, payload) in enumerate(named_payloads):
+        struct.pack_into("<IIII", rsrc, data_entry_offs[i],
+                         rsrc_rva + payload_offs[i], len(payload), 0, 0)
+    # Strings
+    for s, soff in str_offs.items():
+        struct.pack_into("<H", rsrc, soff, len(s))
+        enc = s.encode("utf-16-le")
+        rsrc[soff + 2 : soff + 2 + len(enc)] = enc
+    # Payloads
+    for i, (_, payload) in enumerate(named_payloads):
+        p = payload_offs[i]
+        rsrc[p : p + len(payload)] = payload
+
+    rsrc_vsize = len(rsrc)
+    rsrc_rawsize = (rsrc_vsize + 511) & ~511
+    rsrc_padded = bytes(rsrc) + b"\x00" * (rsrc_rawsize - rsrc_vsize)
+    img_size = 0x1000 + ((rsrc_vsize + 0xFFF) & ~0xFFF)
+
+    hdr = bytearray(512)
+    hdr[0:2] = b"MZ"
+    pe_off = 0x80
+    struct.pack_into("<I", hdr, 0x3C, pe_off)
+    hdr[pe_off:pe_off + 4] = b"PE\x00\x00"
+    # COFF header (20 bytes): AMD64, 1 section, OptHdr=240, Executable
+    struct.pack_into("<HHIIIHH", hdr, pe_off + 4, 0x8664, 1, 0, 0, 0, 240, 0x0022)
+    opt_off = pe_off + 24
+    # PE32+ Optional header (112 bytes fixed + 16*8 = 128 bytes data dirs = 240)
+    struct.pack_into("<HBBIIIII", hdr, opt_off, 0x20B, 14, 0, 0, rsrc_rawsize, 0, 0, 0x1000)
+    struct.pack_into("<QIIHHHHHHIIIIHHQQQQII", hdr, opt_off + 24,
+                     0x140000000, 0x1000, 0x200, 6, 0, 0, 0, 6, 0, 0,
+                     img_size, 0x200, 0, 1, 0, 0x100000, 0x1000, 0x100000, 0x1000, 0, 16)
+    # DataDirectory[2] = RESOURCE_TABLE
+    struct.pack_into("<II", hdr, opt_off + 112 + 2 * 8, rsrc_rva, rsrc_vsize)
+    # Section header (.rsrc)
+    sec_off = opt_off + 240
+    hdr[sec_off:sec_off + 5] = b".rsrc"
+    struct.pack_into("<IIIIIIHHI", hdr, sec_off + 8,
+                     rsrc_vsize, rsrc_rva, rsrc_rawsize, 0x200, 0, 0, 0, 0, 0x40000040)
+    return bytes(hdr) + rsrc_padded
+
+open(out_pe, "wb").write(build_pe_with_rsrc("MOFDATA", [("MOFRESOURCE", bmf_data), ("LZMO" + "F", lz_bmf)]))
+open(out_nomof, "wb").write(build_pe_with_rsrc("OTHERDATA", [("ITEM", b"hello")]))
