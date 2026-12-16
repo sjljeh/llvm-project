@@ -120,6 +120,18 @@ public:
   StringMap<OwnedBasedField> BasedFields;
   StringMap<int64_t> SymbolSizes;
 
+  // Pending symbolic data item (held briefly so an immediately following RELOC
+  // directive can override its relocation type) and last emitted item anchor.
+  struct PendingSymbolicData {
+    unsigned Width = 0;
+    const MCExpr *Expr = nullptr;
+    MCSymbol *BaseSym = nullptr;
+    int64_t Addend = 0;
+    MCSymbol *AtSym = nullptr;
+  };
+  std::optional<PendingSymbolicData> PendingData;
+  MCSymbol *LastEmitSym = nullptr;
+
   // Currently lexed instruction/expression buffer (null-terminated storage).
   std::string ActiveLexerStorage;
 
@@ -207,6 +219,9 @@ public:
 
   // Emit CLI-driven COFF metadata (@feat.00, -funcOverride:).
   void emitCommandLineMetadata();
+
+  // Flush any pending symbolic data item not overridden by a RELOC directive.
+  void flushPendingData();
 
 private:
   raw_ostream &diagStream();
