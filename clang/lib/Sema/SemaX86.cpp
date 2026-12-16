@@ -651,6 +651,7 @@ static bool isX86_32Builtin(unsigned BuiltinID) {
   switch (BuiltinID) {
   case X86::BI__builtin_ia32_readeflags_u32:
   case X86::BI__builtin_ia32_writeeflags_u32:
+  case X86::BI_InterlockedAddLargeStatistic:
     return true;
   }
 

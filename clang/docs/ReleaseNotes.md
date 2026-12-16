@@ -2004,6 +2004,11 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
   `__readdr`/`__writedr`, `__readeflags`/`__writeeflags`, and
   `__readmsr`/`__writemsr`).
 
+- Added MSVC x86/x86-64 port/string I/O (`__in*`/`__out*`), string move/store
+  (`__movs*`/`__stos*`), segment write (`__writefs*`/`__addgsdword`), 64-bit
+  shift (`__ll_lshift`/`__ll_rshift`/`__ull_rshift`), `__nop`, and 32-bit
+  `_InterlockedAddLargeStatistic` builtins.
+
 #### LoongArch Support
 
 - `loongarch32-*-none-elf` and `loongarch64-*-none-elf` targets now use the
