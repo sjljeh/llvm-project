@@ -2110,6 +2110,11 @@ TEST_F(AArch64TargetInfoTest, ClassifyArgumentMicrosoftCXXHFA) {
   const ABIType *IndirectEmptyBase =
       makeRecord({}, 128, llvm::Align(8), /*UnadjustedAlign=*/llvm::Align(8),
                  CXXFlags(RecordFlags::None), {FieldInfo(EmptyBase, 0)});
+  // struct NoUniqueAddressEmpty { [[msvc::no_unique_address]] Empty e; double a, b; };
+  const ABIType *EmptyField =
+      makeRecord({FieldInfo(Empty, 0), FieldInfo(F64, 0), FieldInfo(F64, 64)},
+                 128, llvm::Align(8), /*UnadjustedAlign=*/llvm::Align(8),
+                 CXXFlags(RecordFlags::None));
 
   // struct ZeroLength { int arr[0]; };
   // struct ZeroLengthBase : ZeroLength { double a, b; };
@@ -2135,7 +2140,8 @@ TEST_F(AArch64TargetInfoTest, ClassifyArgumentMicrosoftCXXHFA) {
   const ABIType *HFAs[] = {CRecord, Pod, ZeroLengthBase, NonEmptyBase};
   const ABIType *MSVCNonHFAs[] = {Polymorphic,    NonTrivialCopyAssign,
                                   NonTrivialDtor, NonTrivialDefaultCtor,
-                                  EmptyBase,      IndirectEmptyBase};
+                                  EmptyBase,      IndirectEmptyBase,
+                                  EmptyField};
 
   auto Classify = [&](const ABIType *Ty, bool IsMicrosoftCXXABI) {
     AArch64ABIOptions Opts(AArch64ABIKind::Win64);
