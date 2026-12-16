@@ -12,6 +12,7 @@
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCObjectStreamer.h"
+#include "llvm/MC/MCSection.h"
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/MC/MCSymbol.h"
 #include "llvm/MC/MCValue.h"
@@ -543,6 +544,98 @@ static bool EpilogIpOffsetsMatch(const WinEH::FrameInfo::Epilog &A,
   return true;
 }
 
+/// Estimate an upper bound on `(EndSym + EndAdjust) - StartSym` prior to
+/// MCAssembler layout. Uses the exact difference when available and falls back
+/// to summing conservative per-fragment upper bounds along the section's
+/// fragment list.
+static int64_t EstimateV3UpperBoundDistance(const MCAssembler &Asm,
+                                            const MCSymbol *StartSym,
+                                            const MCSymbol *EndSym,
+                                            int64_t EndAdjust) {
+  if (auto Exact = GetOptionalAbsDifference(Asm, EndSym, StartSym))
+    return *Exact + EndAdjust;
+
+  const MCFragment *StartFrag = StartSym ? StartSym->getFragment() : nullptr;
+  const MCFragment *EndFrag = EndSym ? EndSym->getFragment() : nullptr;
+  if (!StartFrag || !EndFrag || StartFrag->getParent() != EndFrag->getParent())
+    return INT64_MAX / 4;
+
+  int64_t Bound = -static_cast<int64_t>(StartSym->getOffset());
+  for (const MCFragment *F = StartFrag; F; F = F->getNext()) {
+    if (F == EndFrag) {
+      Bound += static_cast<int64_t>(EndSym->getOffset()) + EndAdjust;
+      return Bound;
+    }
+    MCFragment::FragmentType Kind = F->getKind();
+    if (Kind == MCFragment::FT_Data) {
+      Bound += static_cast<int64_t>(F->getSize());
+    } else if (Kind == MCFragment::FT_Relaxable) {
+      Bound += static_cast<int64_t>(F->getFixedSize()) +
+               static_cast<int64_t>(std::max<size_t>(F->getVarSize(), 15));
+    } else if (Kind == MCFragment::FT_Align) {
+      Bound += static_cast<int64_t>(F->getFixedSize()) +
+               static_cast<int64_t>(F->getAlignment().value());
+    } else if (Kind == MCFragment::FT_PrefAlign) {
+      Bound += static_cast<int64_t>(F->getFixedSize()) +
+               static_cast<int64_t>(F->getPrefAlignPreferred().value());
+    } else if (Kind == MCFragment::FT_Fill) {
+      const auto &FF = cast<MCFillFragment>(*F);
+      int64_t Count = 0;
+      if (!FF.getNumValues().evaluateAsAbsolute(Count, Asm) || Count < 0)
+        return INT64_MAX / 4;
+      Bound += static_cast<int64_t>(FF.getFixedSize()) +
+               Count * static_cast<int64_t>(FF.getValueSize());
+    } else if (Kind == MCFragment::FT_Nops) {
+      const auto &NF = cast<MCNopsFragment>(*F);
+      Bound += static_cast<int64_t>(NF.getFixedSize()) + NF.getNumBytes();
+    } else if (Kind == MCFragment::FT_LEB) {
+      Bound += static_cast<int64_t>(F->getFixedSize()) + 10;
+    } else {
+      return INT64_MAX / 4;
+    }
+  }
+  return INT64_MAX / 4;
+}
+
+/// Estimate a lower bound on the byte distance between StartSym and EndSym in
+/// the same section prior to layout.
+static int64_t EstimateV3LowerBoundDistance(const MCAssembler &Asm,
+                                            const MCSymbol *StartSym,
+                                            const MCSymbol *EndSym) {
+  if (auto Exact = GetOptionalAbsDifference(Asm, EndSym, StartSym))
+    return *Exact;
+
+  const MCFragment *StartFrag = StartSym ? StartSym->getFragment() : nullptr;
+  const MCFragment *EndFrag = EndSym ? EndSym->getFragment() : nullptr;
+  if (!StartFrag || !EndFrag || StartFrag->getParent() != EndFrag->getParent())
+    return 0;
+
+  int64_t Bound = -static_cast<int64_t>(StartSym->getOffset());
+  for (const MCFragment *F = StartFrag; F; F = F->getNext()) {
+    if (F == EndFrag) {
+      Bound += static_cast<int64_t>(EndSym->getOffset());
+      return std::max<int64_t>(Bound, 0);
+    }
+    MCFragment::FragmentType Kind = F->getKind();
+    Bound += static_cast<int64_t>(F->getFixedSize());
+    if (Kind == MCFragment::FT_Relaxable) {
+      Bound += static_cast<int64_t>(F->getVarSize());
+    } else if (Kind == MCFragment::FT_Fill) {
+      const auto &FF = cast<MCFillFragment>(*F);
+      int64_t Count = 0;
+      if (FF.getNumValues().evaluateAsAbsolute(Count, Asm) && Count > 0)
+        Bound += Count * static_cast<int64_t>(FF.getValueSize());
+    } else if (Kind == MCFragment::FT_Nops) {
+      const auto &NF = cast<MCNopsFragment>(*F);
+      if (NF.getNumBytes() > 0)
+        Bound += NF.getNumBytes();
+    } else if (Kind == MCFragment::FT_LEB) {
+      Bound += 1;
+    }
+  }
+  return 0;
+}
+
 namespace {
 struct V3EpilogEmitInfo {
   const WinEH::FrameInfo::Epilog *Epilog = nullptr;
@@ -903,8 +996,16 @@ static MCSymbol *EmitUnwindInfoV3Fragment(
   return Label;
 }
 
-/// Emit V3 UNWIND_INFO for a single frame.
-static void EmitUnwindInfoV3(MCStreamer &Streamer, WinEH::FrameInfo *Info) {
+/// Emit V3 UNWIND_INFO for a single frame. When SplitOut is non-null and the
+/// frame has >7 epilogs, epilog offsets exceeding signed 16-bit range (>32 KB),
+/// or >510 payload bytes, automatically partitions the frame into chained
+/// RUNTIME_FUNCTION fragments (matching ml64 /unwindv3). Note that frames with
+/// .seh_handlerdata are emitted eagerly in EmitUnwindInfo and do not
+/// auto-split.
+static void EmitUnwindInfoV3(
+    MCStreamer &Streamer, WinEH::FrameInfo *Info,
+    SmallVectorImpl<V3FragmentRange> *SplitOut = nullptr,
+    const V3FragmentRange *ParentChainedRange = nullptr) {
   assert(!Info->Symbol && "UNWIND_INFO already has a symbol");
 
   MCContext &Context = Streamer.getContext();
@@ -932,11 +1033,147 @@ static void EmitUnwindInfoV3(MCStreamer &Streamer, WinEH::FrameInfo *Info) {
     return;
   }
 
-  V3PreparedFragment Prep =
-      PrepareV3FragmentPayload(Info, Asm, /*HasProlog=*/true, AllEpilogs);
-  Info->Symbol = EmitUnwindInfoV3Fragment(
-      Streamer, Info, Prep, /*HasProlog=*/true, /*FragEndSym=*/nullptr,
-      /*FragEndAdjust=*/0, /*ChainedRange=*/nullptr);
+  constexpr int64_t MaxEpilogDelta = 32768; // -INT16_MIN
+  constexpr unsigned MaxPayloadBytes = 255 * 2;
+  constexpr size_t MaxEpilogsPerFragment = 7;
+
+  // Check whether the whole frame fits into a single V3 fragment.
+  bool CanEmitSingle =
+      !SplitOut || !Info->Begin || !Info->End || AllEpilogs.empty();
+  if (!CanEmitSingle) {
+    bool FitsCountAndRange = AllEpilogs.size() <= MaxEpilogsPerFragment;
+    if (FitsCountAndRange && !AllEpilogs.empty()) {
+      if (EstimateV3UpperBoundDistance(Asm, AllEpilogs.back()->Start,
+                                       Info->End, 0) > MaxEpilogDelta)
+        FitsCountAndRange = false;
+      for (size_t I = 0; FitsCountAndRange && I + 1 < AllEpilogs.size(); ++I) {
+        if (EstimateV3UpperBoundDistance(Asm, AllEpilogs[I]->Start,
+                                         AllEpilogs[I + 1]->Start, 0) >
+            MaxEpilogDelta)
+          FitsCountAndRange = false;
+      }
+    }
+    if (FitsCountAndRange) {
+      V3PreparedFragment Prep =
+          PrepareV3FragmentPayload(Info, Asm, /*HasProlog=*/true, AllEpilogs);
+      if (Prep.TotalPayloadBytes <= MaxPayloadBytes) {
+        Info->Symbol = EmitUnwindInfoV3Fragment(
+            Streamer, Info, Prep, /*HasProlog=*/true, /*FragEndSym=*/nullptr,
+            /*FragEndAdjust=*/0, ParentChainedRange);
+        return;
+      }
+    }
+  } else {
+    V3PreparedFragment Prep =
+        PrepareV3FragmentPayload(Info, Asm, /*HasProlog=*/true, AllEpilogs);
+    Info->Symbol = EmitUnwindInfoV3Fragment(
+        Streamer, Info, Prep, /*HasProlog=*/true, /*FragEndSym=*/nullptr,
+        /*FragEndAdjust=*/0, ParentChainedRange);
+    return;
+  }
+
+  // Automatic chained fragment splitting: partition AllEpilogs into contiguous
+  // fragments, with Fragment 0 carrying the prolog (and exception handler, if
+  // any) and subsequent fragments chaining to Fragment 0 via UNW_ChainInfo.
+  const MCSymbol *CurBeginSym = Info->Begin;
+  int64_t CurBeginAdjust = 0;
+  size_t Idx = 0;
+
+  while (Idx < AllEpilogs.size()) {
+    bool IsFirst = SplitOut->empty();
+    size_t MaxTake = std::min(AllEpilogs.size() - Idx, MaxEpilogsPerFragment);
+    size_t Take = 0;
+    V3PreparedFragment BestPrep;
+
+    for (size_t Count = 1; Count <= MaxTake; ++Count) {
+      if (Count > 1) {
+        const auto *PrevEp = AllEpilogs[Idx + Count - 2];
+        const auto *CurrEp = AllEpilogs[Idx + Count - 1];
+        if (EstimateV3UpperBoundDistance(Asm, PrevEp->Start, CurrEp->Start, 0) >
+            MaxEpilogDelta)
+          break;
+      }
+      ArrayRef<const WinEH::FrameInfo::Epilog *> Slice(AllEpilogs.data() + Idx,
+                                                       Count);
+      V3PreparedFragment Cand =
+          PrepareV3FragmentPayload(Info, Asm, /*HasProlog=*/IsFirst, Slice);
+      if (Cand.TotalPayloadBytes > MaxPayloadBytes)
+        break;
+      BestPrep = std::move(Cand);
+      Take = Count;
+    }
+
+    const V3FragmentRange *ChainTarget =
+        IsFirst ? ParentChainedRange : &SplitOut->front();
+
+    if (Take == 0) {
+      if (!IsFirst) {
+        reportFatalUsageError("Too much unwind info for V3 encoding. Maximum "
+                              "is 510 bytes.");
+      }
+      // Prolog alone + first epilog exceeded 510 bytes: emit Fragment 0 with
+      // the prolog and 0 epilogs ending at the start of AllEpilogs[0].
+      V3PreparedFragment PrologOnly =
+          PrepareV3FragmentPayload(Info, Asm, /*HasProlog=*/true, {});
+      const MCSymbol *FragEndSym = AllEpilogs[0]->Start;
+      MCSymbol *XDataSym = EmitUnwindInfoV3Fragment(
+          Streamer, Info, PrologOnly, /*HasProlog=*/true, FragEndSym, 0,
+          ChainTarget);
+      SplitOut->push_back(
+          {Info->Begin, CurBeginSym, CurBeginAdjust, FragEndSym, 0, XDataSym});
+      Info->Symbol = XDataSym;
+      CurBeginSym = FragEndSym;
+      CurBeginAdjust = 0;
+      continue;
+    }
+
+    size_t EndIdx = Idx + Take;
+    const WinEH::FrameInfo::Epilog *LastEp = AllEpilogs[EndIdx - 1];
+    const MCSymbol *FragEndSym = nullptr;
+    int64_t FragEndAdjust = 0;
+
+    if (EndIdx == AllEpilogs.size() &&
+        EstimateV3UpperBoundDistance(Asm, LastEp->Start, Info->End, 0) <=
+            MaxEpilogDelta) {
+      FragEndSym = Info->End;
+      FragEndAdjust = 0;
+    } else {
+      FragEndSym = LastEp->End;
+      const MCSymbol *NextBound =
+          EndIdx < AllEpilogs.size() ? AllEpilogs[EndIdx]->Start : Info->End;
+      FragEndAdjust =
+          EstimateV3LowerBoundDistance(Asm, LastEp->End, NextBound) >= 1 ? 1
+                                                                         : 0;
+    }
+
+    MCSymbol *XDataSym = EmitUnwindInfoV3Fragment(
+        Streamer, Info, BestPrep, /*HasProlog=*/IsFirst, FragEndSym,
+        FragEndAdjust, ChainTarget);
+    SplitOut->push_back({Info->Begin, CurBeginSym, CurBeginAdjust, FragEndSym,
+                         FragEndAdjust, XDataSym});
+    if (IsFirst)
+      Info->Symbol = XDataSym;
+
+    CurBeginSym = FragEndSym;
+    CurBeginAdjust = FragEndAdjust;
+    Idx = EndIdx;
+  }
+
+  // If the last epilog ended >32 KB before Info->End, emit a final trailing
+  // chained fragment covering [CurBegin, Info->End) with 0 epilogs.
+  if (CurBeginSym != Info->End || CurBeginAdjust != 0) {
+    V3PreparedFragment EmptyPrep =
+        PrepareV3FragmentPayload(Info, Asm, /*HasProlog=*/false, {});
+    const V3FragmentRange *ChainTarget =
+        SplitOut->empty() ? ParentChainedRange : &SplitOut->front();
+    MCSymbol *XDataSym = EmitUnwindInfoV3Fragment(
+        Streamer, Info, EmptyPrep, /*HasProlog=*/false, Info->End, 0,
+        ChainTarget);
+    SplitOut->push_back(
+        {Info->Begin, CurBeginSym, CurBeginAdjust, Info->End, 0, XDataSym});
+    if (!Info->Symbol)
+      Info->Symbol = XDataSym;
+  }
 }
 
 static void EmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info) {
@@ -1201,24 +1438,52 @@ bool MCUnwindV3EpilogOffsetTargetExpr::evaluateAsRelocatableImpl(
 }
 
 void llvm::Win64EH::UnwindEmitter::Emit(MCStreamer &Streamer) const {
+  DenseMap<const WinEH::FrameInfo *, SmallVector<V3FragmentRange, 4>>
+      SplitFragments;
+
   // Emit the unwind info structs first.
   for (const auto &CFI : Streamer.getWinFrameInfos()) {
     MCSection *XData = Streamer.getAssociatedXDataSection(CFI->TextSection);
     Streamer.switchSection(XData);
-    ::EmitUnwindInfo(Streamer, CFI.get());
+    if (CFI->Version == 3 && !CFI->Symbol) {
+      SmallVector<V3FragmentRange, 4> Frags;
+      const V3FragmentRange *ParentRange = nullptr;
+      if (CFI->ChainedParent) {
+        auto It = SplitFragments.find(CFI->ChainedParent);
+        if (It != SplitFragments.end() && !It->second.empty())
+          ParentRange = &It->second.front();
+      }
+      EmitUnwindInfoV3(Streamer, CFI.get(), &Frags, ParentRange);
+      if (!Frags.empty())
+        SplitFragments[CFI.get()] = std::move(Frags);
+    } else {
+      ::EmitUnwindInfo(Streamer, CFI.get());
+    }
   }
 
   // Now emit RUNTIME_FUNCTION entries.
   for (const auto &CFI : Streamer.getWinFrameInfos()) {
     MCSection *PData = Streamer.getAssociatedPDataSection(CFI->TextSection);
     Streamer.switchSection(PData);
-    EmitRuntimeFunction(Streamer, CFI.get());
+    auto It = SplitFragments.find(CFI.get());
+    if (It != SplitFragments.end()) {
+      for (const auto &Range : It->second)
+        EmitV3FragmentRuntimeFunction(Streamer, Range);
+    } else {
+      EmitRuntimeFunction(Streamer, CFI.get());
+    }
   }
 }
 
 void llvm::Win64EH::UnwindEmitter::EmitUnwindInfo(MCStreamer &Streamer,
                                                   WinEH::FrameInfo *info,
                                                   bool HandlerData) const {
+  // Defer V3 emission without handler data to Emit() so frames exceeding
+  // single-fragment limits (>7 epilogs, >32KB offset, >510B payload) can be
+  // automatically split into chained RUNTIME_FUNCTION fragments.
+  if (info->Version == 3 && !HandlerData)
+    return;
+
   // Switch sections (the static function above is meant to be called from
   // here and from Emit().
   MCSection *XData = Streamer.getAssociatedXDataSection(info->TextSection);

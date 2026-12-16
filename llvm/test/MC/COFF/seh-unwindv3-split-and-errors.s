@@ -41,6 +41,40 @@ diff_lastinst:
 // OK:         NumberOfOps: 1
 // OK:         IpOffsetOfLastInstruction: 0x4
 
+// >7 epilogs automatically split into chained RUNTIME_FUNCTIONs.
+ep9:
+    .seh_proc ep9
+    .seh_pushreg %rbx
+    pushq %rbx
+    .seh_endprologue
+    .rept 8
+    .seh_startepilogue
+    .seh_pushreg %rbx
+    popq %rbx
+    .seh_endepilogue
+    retq
+    .endr
+    .seh_startepilogue
+    .seh_pushreg %rbx
+    popq %rbx
+    .seh_endepilogue
+    retq
+    .seh_endproc
+
+// OK-LABEL: StartAddress: ep9
+// OK:       Version: 3
+// OK:       Flags [ (0x0)
+// OK:       NumberOfEpilogs: 7
+// OK:       RuntimeFunction {
+// OK:         StartAddress: ep9 +0x
+// OK:         Version: 3
+// OK:         Flags [ (0x4)
+// OK:           ChainInfo (0x4)
+// OK:         ]
+// OK:         NumberOfEpilogs: 2
+// OK:         Chained {
+// OK:           StartAddress: ep9
+
 // SAVE_XMM128 boundary at 1048560 (0xFFFF0) vs 1048576 (0x100000).
 savexmm_boundary:
     .seh_proc savexmm_boundary
@@ -58,6 +92,35 @@ savexmm_boundary:
 // OK-NEXT:    [0] IP +0x0007: SAVE_XMM128_FAR Reg=XMM9, Disp=0x100000
 // OK-NEXT:    [1] IP +0x0007: SAVE_XMM128 Reg=XMM8, Disp=0xFFFF0
 // OK-NEXT:    [2] IP +0x0000: ALLOC_HUGE Size=0x100000
+
+// Splitting across a zero-padding .p2align must not overlap the next epilog.
+.p2align 1
+split_align_no_overlap:
+    .seh_proc split_align_no_overlap
+    .seh_pushreg %rbx
+    pushq %rbx
+    .seh_endprologue
+    .rept 7
+    .seh_startepilogue
+    .seh_pushreg %rbx
+    popq %rbx
+    .seh_endepilogue
+    .endr
+    .p2align 1
+    .seh_startepilogue
+    .seh_pushreg %rbx
+    popq %rbx
+    .seh_endepilogue
+    retq
+    .seh_endproc
+
+// OK-LABEL: StartAddress: split_align_no_overlap
+// OK-NEXT:  EndAddress: split_align_no_overlap +0x8
+// OK:       RuntimeFunction {
+// OK-NEXT:    StartAddress: split_align_no_overlap +0x8
+// OK-NEXT:    EndAddress: split_align_no_overlap +0xA
+// OK:         NumberOfEpilogs: 1
+// OK:         EpilogOffset: -0x2
 
 //--- err.s
 .text
