@@ -25,8 +25,13 @@
 #ifndef LLVM_WINDOWSMANIFEST_WINDOWSMANIFESTMERGER_H
 #define LLVM_WINDOWSMANIFEST_WINDOWSMANIFESTMERGER_H
 
+#include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/Error.h"
+
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace llvm {
 
@@ -54,14 +59,28 @@ public:
   LLVM_ABI ~WindowsManifestMerger();
   LLVM_ABI Error merge(MemoryBufferRef Manifest);
 
-  // Returns vector containing merged xml manifest, or uninitialized vector for
-  // empty manifest.
+  // Returns buffer containing merged xml manifest, or nullptr for empty
+  // manifest.
   LLVM_ABI std::unique_ptr<MemoryBuffer> getMergedManifest();
+  LLVM_ABI std::unique_ptr<MemoryBuffer> getMergedManifest(bool Canonicalize);
+  LLVM_ABI Expected<std::unique_ptr<MemoryBuffer>>
+  getMergedManifestCanonicalized();
+
+  // Post-merge validation, duplicate detection, and file hashing helpers.
+  LLVM_ABI Error updateFileHashes(StringRef SearchDir);
+  LLVM_ABI Error validateFileHashes(StringRef SearchDir) const;
+  LLVM_ABI Error validateManifest() const;
+  LLVM_ABI Error checkForDuplicates() const;
 
 private:
   class WindowsManifestMergerImpl;
   std::unique_ptr<WindowsManifestMergerImpl> Impl;
 };
+
+/// Parse a -replacements:<xml> file containing <Replacement Name="..."
+/// Value="..."/> elements under any root element.
+LLVM_ABI Expected<std::vector<std::pair<std::string, std::string>>>
+parseReplacementsXML(MemoryBufferRef XML);
 
 } // namespace windows_manifest
 } // namespace llvm
