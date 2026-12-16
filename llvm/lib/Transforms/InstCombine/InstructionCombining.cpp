@@ -5601,6 +5601,30 @@ bool InstCombinerImpl::tryToSinkInstruction(Instruction *I,
       return false;
   }
 
+  // Do not sink potentially trapping instructions (e.g. load, store, atomic,
+  // integer div/rem, trapping FP) across asynchronous SEH scope/try boundaries,
+  // because moving a faulting instruction past seh.scope/try begin/end changes
+  // the active EH state and can skip destructors or catch handlers under /EHa.
+  if (mayFaultUnderAsyncEH(*I) ||
+      !isSafeToSpeculativelyExecute(I, nullptr, &AC, &DT)) {
+    // O(1) fast-path gate: non-WinEH functions and modules without /EHa or
+    // explicit SEH __try boundaries exit immediately without scanning SrcBlock.
+    const Function *F = SrcBlock->getParent();
+    bool MayHaveSEHBoundaries =
+        F->hasPersonalityFn() &&
+        isFuncletEHPersonality(classifyEHPersonality(F->getPersonalityFn())) &&
+        usesAsynchronousEH(*F);
+    if (MayHaveSEHBoundaries) {
+      if (DestBlock->getUniquePredecessor() != SrcBlock)
+        return false;
+      for (BasicBlock::iterator Scan = std::next(I->getIterator()),
+                                E = SrcBlock->end();
+           Scan != E; ++Scan)
+        if (isSEHScopeBoundary(*Scan))
+          return false;
+    }
+  }
+
   // Unless we can prove that the memory write isn't visibile except on the
   // path we're sinking to, we must bail.
   if (I->mayWriteToMemory()) {

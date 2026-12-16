@@ -31,6 +31,7 @@
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Dominators.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/InstrTypes.h"
 #include "llvm/IR/Instruction.h"
@@ -591,6 +592,8 @@ public:
 
   /// This is the current generation of the memory value.
   unsigned CurrentGeneration = 0;
+  bool IsAsyncEH = false;
+  SmallPtrSet<const BasicBlock *, 16> AsyncEHReachable;
 
   /// Set up the EarlyCSE runner for a particular function.
   EarlyCSE(const ScalarOptions &Opts, const DataLayout &DL,
@@ -998,6 +1001,10 @@ bool EarlyCSE::isSameMemGeneration(unsigned EarlierGeneration,
                                    Instruction *EarlierInst,
                                    Instruction *LaterInst) {
   // Check the simple memory generation tracking first.
+  if (IsAsyncEH && AsyncEHReachable.contains(LaterInst->getParent()) &&
+      EarlierInst->getParent() != LaterInst->getParent())
+    return false;
+
   if (EarlierGeneration == LaterGeneration)
     return true;
 
@@ -1362,6 +1369,19 @@ bool EarlyCSE::processNode(DomTreeNode *Node) {
       continue;
     }
 
+    // Under asynchronous EH (/EHa / SEH), an EHPad can be entered from any
+    // faulting instruction in the protected scope, invalidating memory
+    // generations; and any non-store trapping instruction (load, sdiv, fdiv,
+    // atomic, call) acts as a barrier against intra-block DSE of LastStore.
+    if (IsAsyncEH) {
+      if (Inst.isEHPad()) {
+        ++CurrentGeneration;
+        LastStore = nullptr;
+      } else if (!isa<StoreInst>(&Inst) && mayFaultUnderAsyncEH(Inst)) {
+        LastStore = nullptr;
+      }
+    }
+
     if (isGuard(&Inst)) {
       if (auto *CondI =
               dyn_cast<Instruction>(cast<CallInst>(Inst).getArgOperand(0))) {
@@ -1686,6 +1706,14 @@ bool EarlyCSE::processNode(DomTreeNode *Node) {
 }
 
 bool EarlyCSE::run() {
+  if (DomTreeNode *Root = DT.getRootNode()) {
+    if (const Function *F = Root->getBlock()->getParent()) {
+      IsAsyncEH = usesAsynchronousEH(*F);
+      AsyncEHReachable.clear();
+      if (IsAsyncEH && F->hasPersonalityFn())
+        collectAsyncEHObservableBlocks(*F, AsyncEHReachable);
+    }
+  }
   // Note, deque is being used here because there is significant performance
   // gains over vector when the container becomes very large due to the
   // specific access patterns. For more information see the mailing list

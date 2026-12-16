@@ -68,6 +68,7 @@
 #include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Dominators.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
@@ -1461,6 +1462,19 @@ static bool isSafeToExecuteUnconditionally(
     const Loop *CurLoop, const LoopSafetyInfo *SafetyInfo,
     OptimizationRemarkEmitter *ORE, const Instruction *CtxI,
     AssumptionCache *AC, bool AllowSpeculation) {
+  if (const Function *F = Inst.getFunction()) {
+    if (usesAsynchronousEH(*F) && mayFaultUnderAsyncEH(Inst)) {
+      // Under asynchronous EH (/EHa / SEH), never speculatively hoist trapping
+      // ops, and never hoist a trapping op out of a loop if doing so crosses
+      // an SEH scope/try boundary or the function has EH handlers.
+      AllowSpeculation = false;
+      if (const BasicBlock *Preheader = CurLoop->getLoopPreheader()) {
+        if (isSEHScopeBoundary(*Preheader->getTerminator()) ||
+            F->hasPersonalityFn())
+          return false;
+      }
+    }
+  }
   if (AllowSpeculation &&
       isSafeToSpeculativelyExecute(&Inst, CtxI, AC, DT, TLI))
     return true;
