@@ -484,6 +484,9 @@ private:
 
   bool CaseSensitiveIdentifiers = false;
   bool DotName = false;
+  unsigned CpuFlags = 0x0D0F;
+  unsigned MemoryModel = 7;
+  unsigned InterfaceType = 0;
 
   MasmDebugInfoKind CodeViewKind = MasmDebugInfoKind::Disabled;
   std::string CodeViewObjectFilename;
@@ -586,6 +589,11 @@ public:
                       SMLoc Loc) override;
 
   void exitProcedure() override;
+  void setCpuFlags(unsigned Flags) override { CpuFlags = Flags; }
+  void setMemoryModel(unsigned Model, unsigned Interface) override {
+    MemoryModel = Model;
+    InterfaceType = Interface;
+  }
 
   bool defineMacro(StringRef Name, StringRef Value) override;
 
@@ -7278,16 +7286,16 @@ void MasmParser::initializeBuiltinSymbolMaps() {
   if (getContext().getSubtargetInfo()->getTargetTriple().getArch() ==
       Triple::x86) {
     // Numeric built-ins
-    // BuiltinSymbolMap["@cpu"] = BI_CPU;
-    // BuiltinSymbolMap["@interface"] = BI_INTERFACE;
-    // BuiltinSymbolMap["@wordsize"] = BI_WORDSIZE;
-    // BuiltinSymbolMap["@codesize"] = BI_CODESIZE;
-    // BuiltinSymbolMap["@datasize"] = BI_DATASIZE;
-    // BuiltinSymbolMap["@model"] = BI_MODEL;
+    BuiltinSymbolMap["@cpu"] = BI_CPU;
+    BuiltinSymbolMap["@interface"] = BI_INTERFACE;
+    BuiltinSymbolMap["@wordsize"] = BI_WORDSIZE;
+    BuiltinSymbolMap["@codesize"] = BI_CODESIZE;
+    BuiltinSymbolMap["@datasize"] = BI_DATASIZE;
+    BuiltinSymbolMap["@model"] = BI_MODEL;
 
     // Text built-ins
-    // BuiltinSymbolMap["@code"] = BI_CODE;
-    // BuiltinSymbolMap["@data"] = BI_DATA;
+    BuiltinSymbolMap["@code"] = BI_CODE;
+    BuiltinSymbolMap["@data"] = BI_DATA;
     // BuiltinSymbolMap["@fardata?"] = BI_FARDATA;
     // BuiltinSymbolMap["@stack"] = BI_STACK;
   }
@@ -7313,6 +7321,25 @@ const MCExpr *MasmParser::evaluateBuiltinValue(BuiltinSymbol Symbol,
   case BI_UNWINDVERSION:
     return MCConstantExpr::create(getStreamer().getDefaultWinCFIUnwindVersion(),
                                   getContext());
+  case BI_CPU:
+    return MCConstantExpr::create(CpuFlags, getContext());
+  case BI_INTERFACE:
+    return MCConstantExpr::create(InterfaceType, getContext());
+  case BI_WORDSIZE:
+    return MCConstantExpr::create(4, getContext());
+  case BI_CODESIZE: {
+    // 0 for TINY(1)/SMALL(2)/COMPACT(3)/FLAT(7), 1 for MEDIUM(4)/LARGE(5)/HUGE(6).
+    int64_t Val = (MemoryModel >= 4 && MemoryModel <= 6) ? 1 : 0;
+    return MCConstantExpr::create(Val, getContext());
+  }
+  case BI_DATASIZE: {
+    // 0 for TINY/SMALL/MEDIUM/FLAT, 1 for COMPACT(3)/LARGE(5), 2 for HUGE(6).
+    int64_t Val =
+        MemoryModel == 6 ? 2 : ((MemoryModel == 3 || MemoryModel == 5) ? 1 : 0);
+    return MCConstantExpr::create(Val, getContext());
+  }
+  case BI_MODEL:
+    return MCConstantExpr::create(MemoryModel, getContext());
   }
   llvm_unreachable("unhandled built-in symbol");
 }
@@ -7322,6 +7349,10 @@ MasmParser::evaluateBuiltinTextMacro(BuiltinSymbol Symbol, SMLoc StartLoc) {
   switch (Symbol) {
   default:
     return {};
+  case BI_CODE:
+    return std::string("_TEXT");
+  case BI_DATA:
+    return std::string("_DATA");
   case BI_DATE: {
     // Current local date, formatted MM/DD/YY
     char TmpBuffer[sizeof("mm/dd/yy")];

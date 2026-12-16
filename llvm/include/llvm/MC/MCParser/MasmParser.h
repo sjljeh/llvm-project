@@ -57,6 +57,13 @@ public:
 
   /// Exit the current MASM PROC scope.
   virtual void exitProcedure() = 0;
+
+  /// Record the active x86 processor feature bitmask for @Cpu.
+  virtual void setCpuFlags(unsigned Flags) = 0;
+
+  /// Record the active memory model (@Model) and language interface
+  /// (@Interface) from .MODEL.
+  virtual void setMemoryModel(unsigned Model, unsigned Interface) = 0;
 };
 
 /// Create an MCMasmParser instance for parsing Microsoft MASM-style assembly.
