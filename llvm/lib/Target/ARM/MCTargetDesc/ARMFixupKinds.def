@@ -43,6 +43,11 @@ ARM_FIXUP_KIND(thumb_adr_pcrel_10,, 0, 8, 8)
 ARM_FIXUP_KIND(arm_adr_pcrel_12,, 0, 0, 32)
 // 12-bit PC relative relocation for the ADR instruction.
 ARM_FIXUP_KIND(t2_adr_pcrel_12,, 0, 0, 32)
+// High PC-relative modified-immediate half of a Thumb-2 ADRL pair.
+ARM_FIXUP_KIND(t2_adrl_pcrel_hi,, 0, 0, 32)
+// Low and high PC-relative rotated-immediate halves of an ARM-mode ADRL pair.
+ARM_FIXUP_KIND(arm_adrl_pcrel_lo,, 0, 8, 24)
+ARM_FIXUP_KIND(arm_adrl_pcrel_hi,, 0, 8, 24)
 // 24-bit PC relative relocation for conditional branch instructions.
 ARM_FIXUP_KIND(arm_condbranch,, 0, 8, 24)
 // 24-bit PC relative relocation for branch instructions. (unconditional)
