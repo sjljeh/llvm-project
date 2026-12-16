@@ -1400,8 +1400,10 @@ private:
       case IES_PLUS:
       case IES_INIT:
       case IES_LBRAC:
+      case IES_LPAREN:
         if (setSymRef(Val, ID, ErrMsg))
           return true;
+        LastOperandIsSymSubtrahend = false;
         State = IES_OFFSET;
         IC.pushOperand(IC_IMM);
         return false;
