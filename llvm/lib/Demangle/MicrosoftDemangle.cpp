@@ -125,6 +125,46 @@ struct UnionNTTPNode : public Node {
   Node *Value = nullptr;
 };
 
+struct AddressOfNTTPNode : public Node {
+  explicit AddressOfNTTPNode(Node *Inner)
+      : Node(NodeKind::Unknown), Inner(Inner) {}
+
+  void output(OutputBuffer &OB, OutputFlags Flags) const override {
+    OB << "&";
+    Inner->output(OB, Flags);
+  }
+
+  Node *Inner = nullptr;
+};
+
+struct MemberSubobjectNTTPNode : public Node {
+  MemberSubobjectNTTPNode(Node *Base, std::string_view Member)
+      : Node(NodeKind::Unknown), Base(Base), Member(Member) {}
+
+  void output(OutputBuffer &OB, OutputFlags Flags) const override {
+    Base->output(OB, Flags);
+    OB << "." << Member;
+  }
+
+  Node *Base = nullptr;
+  std::string_view Member;
+};
+
+struct ArraySubobjectNTTPNode : public Node {
+  ArraySubobjectNTTPNode(Node *Base, Node *Index)
+      : Node(NodeKind::Unknown), Base(Base), Index(Index) {}
+
+  void output(OutputBuffer &OB, OutputFlags Flags) const override {
+    Base->output(OB, Flags);
+    OB << "[";
+    Index->output(OB, Flags);
+    OB << "]";
+  }
+
+  Node *Base = nullptr;
+  Node *Index = nullptr;
+};
+
 struct MemberPointerNTTPNode : public Node {
   MemberPointerNTTPNode(QualifiedNameNode *ClassName, std::string_view Member)
       : Node(NodeKind::Unknown), ClassName(ClassName), Member(Member) {}
@@ -145,6 +185,16 @@ struct NullptrNTTPNode : public Node {
   void output(OutputBuffer &OB, OutputFlags Flags) const override {
     OB << "nullptr";
   }
+};
+
+struct TemplateParamObjectIdentifierNode : public NamedIdentifierNode {
+  explicit TemplateParamObjectIdentifierNode(Node *Value) : Value(Value) {}
+
+  void output(OutputBuffer &OB, OutputFlags Flags) const override {
+    Value->output(OB, Flags);
+  }
+
+  Node *Value = nullptr;
 };
 
 } // namespace
@@ -620,6 +670,32 @@ Demangler::demangleInitFiniStub(std::string_view &MangledName,
 }
 
 SymbolNode *Demangler::demangleSpecialIntrinsic(std::string_view &MangledName) {
+  if (consumeFront(MangledName, "?__N")) {
+    // C++20 template parameter object: ??__N<unprefixed-nttp>@
+    if (MangledName.empty() ||
+        (MangledName.front() != '2' && MangledName.front() != '3' &&
+         MangledName.front() != '7')) {
+      Error = true;
+      return nullptr;
+    }
+    char *Buf = Arena.allocUnalignedBuffer(MangledName.size() + 1);
+    Buf[0] = '$';
+    std::memcpy(Buf + 1, MangledName.data(), MangledName.size());
+    std::string_view SV(Buf, MangledName.size() + 1);
+    NodeArrayNode *Arr = demangleTemplateParameterList(SV);
+    if (Error || !Arr || Arr->Count != 1) {
+      Error = true;
+      return nullptr;
+    }
+    size_t Consumed = static_cast<size_t>(SV.data() - (Buf + 1));
+    MangledName.remove_prefix(Consumed);
+
+    auto *Id = Arena.alloc<TemplateParamObjectIdentifierNode>(Arr->Nodes[0]);
+    VariableSymbolNode *VSN = Arena.alloc<VariableSymbolNode>();
+    VSN->Name = synthesizeQualifiedName(Arena, Id);
+    return VSN;
+  }
+
   SpecialIntrinsicKind SIK = consumeSpecialIntrinsicKind(MangledName);
 
   switch (SIK) {
@@ -2586,6 +2662,47 @@ Demangler::demangleTemplateParameterList(std::string_view &MangledName) {
       double Val = 0.0;
       std::memcpy(&Val, &Bits, sizeof(Val));
       return Arena.alloc<FloatLiteralNode>(Val);
+    }
+
+    if (consumeFront(MangledName, "$5", "5", HasDollar)) {
+      // C++20 address-of object/subobject NTTP: 5 <nttp> @
+      Node *Inner = Self(Self, /*HasDollar=*/false, Depth + 1);
+      if (Error || !Inner || !consumeFront(MangledName, '@')) {
+        Error = true;
+        return nullptr;
+      }
+      return Arena.alloc<AddressOfNTTPNode>(Inner);
+    }
+
+    if (consumeFront(MangledName, "$6", "6", HasDollar)) {
+      // C++20 member subobject pointer/reference: 6 <base> <member>@ @
+      Node *Base = Self(Self, /*HasDollar=*/false, Depth + 1);
+      if (Error || !Base) {
+        Error = true;
+        return nullptr;
+      }
+      std::string_view Member =
+          demangleSimpleString(MangledName, /*Memorize=*/false);
+      if (Error || !consumeFront(MangledName, '@')) {
+        Error = true;
+        return nullptr;
+      }
+      return Arena.alloc<MemberSubobjectNTTPNode>(Base, Member);
+    }
+
+    if (consumeFront(MangledName, "$C", "C", HasDollar)) {
+      // C++20 array element subobject pointer/reference: C <base> <index> @
+      Node *Base = Self(Self, /*HasDollar=*/false, Depth + 1);
+      if (Error || !Base) {
+        Error = true;
+        return nullptr;
+      }
+      Node *Index = Self(Self, /*HasDollar=*/false, Depth + 1);
+      if (Error || !Index || !consumeFront(MangledName, '@')) {
+        Error = true;
+        return nullptr;
+      }
+      return Arena.alloc<ArraySubobjectNTTPNode>(Base, Index);
     }
 
     if (consumeFront(MangledName, "$2", "2", HasDollar)) {
