@@ -46,14 +46,14 @@ entry:
 ; CHECK: store i32 -1, ptr %[[gep]]
 ; CHECK: %[[gep:.*]] = getelementptr inbounds nuw i8, ptr %[[eh_reg]], i32 20
 ; CHECK: store i32 0, ptr %[[gep]]
-; CHECK: invoke i32 (ptr, i32, ...) @_setjmp3(ptr @jb, i32 2, ptr @_seh_longjmp_unwind, i32 0)
+; CHECK: invoke i32 (ptr, i32, ...) @_setjmp3(ptr @jb, i32 2, ptr @__llvm_seh_longjmp_unwind, i32 0)
   %inv = invoke i32 (ptr, i32, ...) @_setjmp3(ptr @jb, i32 0) #2
           to label %invoke.cont unwind label %ehcleanup
 
 invoke.cont:
 ; CHECK: %[[gep:.*]] = getelementptr inbounds nuw i8, ptr %[[eh_reg]], i32 20
 ; CHECK: store i32 -1, ptr %[[gep]]
-; CHECK: call i32 (ptr, i32, ...) @_setjmp3(ptr @jb, i32 2, ptr @_seh_longjmp_unwind, i32 -1)
+; CHECK: call i32 (ptr, i32, ...) @_setjmp3(ptr @jb, i32 2, ptr @__llvm_seh_longjmp_unwind, i32 -1)
   call i32 (ptr, i32, ...) @_setjmp3(ptr @jb, i32 0)
   call void @cleanup()
   ret i32 %inv
@@ -64,12 +64,55 @@ ehcleanup:
   cleanupret from %cp unwind to caller
 }
 
+define i32 @test3() personality ptr @_except_handler4 {
+entry:
+; CHECK-LABEL: define i32 @test3(
+; CHECK: invoke i32 (ptr, i32, ...) @_setjmp3(ptr @jb, i32 3, ptr @__llvm_seh_longjmp_unwind4, i32 0, ptr @__security_cookie)
+  %inv = invoke i32 (ptr, i32, ...) @_setjmp3(ptr @jb, i32 0) #2
+          to label %invoke.cont unwind label %ehcleanup
+
+invoke.cont:
+; CHECK: call i32 (ptr, i32, ...) @_setjmp3(ptr @jb, i32 3, ptr @__llvm_seh_longjmp_unwind4, i32 -2, ptr @__security_cookie)
+  call i32 (ptr, i32, ...) @_setjmp3(ptr @jb, i32 0)
+  call void @cleanup()
+  ret i32 %inv
+
+ehcleanup:
+  %cp = cleanuppad within none []
+  call void @cleanup() [ "funclet"(token %cp) ]
+  cleanupret from %cp unwind to caller
+}
+
+; CHECK-LABEL: define internal x86_stdcallcc void @__llvm_seh_longjmp_unwind(ptr %0)
+; CHECK-NEXT: entry:
+; CHECK-NEXT:   %saved_ebp = load i32, ptr %0, align 4
+; CHECK-NEXT:   %reg_ptr = getelementptr inbounds i8, ptr %0, i32 24
+; CHECK-NEXT:   %reg = load i32, ptr %reg_ptr, align 4
+; CHECK-NEXT:   %adj_ebp = add i32 %reg, 16
+; CHECK-NEXT:   store i32 %adj_ebp, ptr %0, align 4
+; CHECK-NEXT:   call x86_stdcallcc void @_seh_longjmp_unwind(ptr %0)
+; CHECK-NEXT:   store i32 %saved_ebp, ptr %0, align 4
+; CHECK-NEXT:   ret void
+
+; CHECK-LABEL: define internal x86_stdcallcc void @__llvm_seh_longjmp_unwind4(ptr %0)
+; CHECK-NEXT: entry:
+; CHECK-NEXT:   %saved_ebp = load i32, ptr %0, align 4
+; CHECK-NEXT:   %reg_ptr = getelementptr inbounds i8, ptr %0, i32 24
+; CHECK-NEXT:   %reg = load i32, ptr %reg_ptr, align 4
+; CHECK-NEXT:   %adj_ebp = add i32 %reg, 16
+; CHECK-NEXT:   store i32 %adj_ebp, ptr %0, align 4
+; CHECK-NEXT:   call x86_stdcallcc void @_seh_longjmp_unwind4(ptr %0)
+; CHECK-NEXT:   store i32 %saved_ebp, ptr %0, align 4
+; CHECK-NEXT:   ret void
+
 ; Function Attrs: returns_twice
 declare i32 @_setjmp3(ptr, i32, ...) #2
 
 declare i32 @__CxxFrameHandler3(...)
 
 declare i32 @_except_handler3(...)
+
+declare i32 @_except_handler4(...)
 
 declare void @cleanup()
 
