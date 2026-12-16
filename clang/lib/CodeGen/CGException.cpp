@@ -127,7 +127,7 @@ static bool useMSVCXXNoexceptMetadata(CodeGenFunction &CGF) {
     return true;
   if (&Personality == &EHPersonality::MSVC_CxxFrameHandler3) {
     const llvm::Triple &TT = CGF.getTarget().getTriple();
-    if (!TT.isX86_64() && !TT.isAArch64() &&
+    if (!TT.isX86_64() && !TT.isAArch64() && !TT.isARM() && !TT.isThumb() &&
         !(TT.isX86() && CGF.getLangOpts().EHAsynch))
       return false;
     // FH3 FuncInfo3::EHFlags bit 2 (FI_EHNOEXCEPT_FLAG = 0x4) is supported by
