@@ -10,14 +10,17 @@
 #define LLVM_IR_EHPERSONALITIES_H
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/TinyPtrVector.h"
 #include "llvm/Support/Compiler.h"
 
 namespace llvm {
+class AllocaInst;
 class BasicBlock;
 class CallBase;
 class Function;
+class Instruction;
 class Triple;
 class Value;
 
@@ -56,6 +59,38 @@ LLVM_ABI bool isMSVCXXFrameHandler4(const Value *Pers);
 LLVM_ABI StringRef getEHPersonalityName(EHPersonality Pers);
 
 LLVM_ABI EHPersonality getDefaultEHPersonality(const Triple &T);
+
+/// Returns true if asynchronous exception ranges must be emitted for \p F.
+LLVM_ABI bool usesAsynchronousEH(const Function &F);
+
+/// Returns true if \p I is an SEH asynchronous scope boundary intrinsic
+/// (llvm.seh.{try,scope}.{begin,end}).
+LLVM_ABI bool isSEHScopeBoundary(const Instruction &I);
+
+/// Returns true if \p I may raise a hardware/asynchronous exception under
+/// /EHa / SEH (memory accesses, atomics, integer division/remainder, trapping
+/// floating-point operations, or calls other than non-faulting intrinsics).
+LLVM_ABI bool mayFaultUnderAsyncEH(const Instruction &I);
+
+/// Collect all basic blocks in \p F that are EHPads or reachable from an
+/// EHPad (catch handlers, cleanup handlers, and post-catch continuations).
+LLVM_ABI void
+collectAsyncEHObservableBlocks(const Function &F,
+                               SmallPtrSetImpl<const BasicBlock *> &Out);
+
+/// Returns true if \p AI is modified in its parent function and has any use
+/// (direct or through derived pointers) in a block in \p EHReachable (or,
+/// when \p EHReachable is nullptr, any block reachable from an EHPad in the
+/// parent function). Such allocas must stay in memory under asynchronous EH
+/// so handlers observe up-to-date values at any faulting instruction.
+LLVM_ABI bool isAllocaObservableInAsyncEH(
+    const AllocaInst &AI,
+    const SmallPtrSetImpl<const BasicBlock *> *EHReachable = nullptr);
+inline bool isAllocaObservableInAsyncEH(
+    const AllocaInst &AI,
+    const SmallPtrSetImpl<const BasicBlock *> &EHReachable) {
+  return isAllocaObservableInAsyncEH(AI, &EHReachable);
+}
 
 /// Returns true if this personality function catches asynchronous
 /// exceptions.

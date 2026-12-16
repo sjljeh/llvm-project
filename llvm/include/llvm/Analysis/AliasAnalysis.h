@@ -38,6 +38,7 @@
 #define LLVM_ANALYSIS_ALIASANALYSIS_H
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/CaptureTracking.h"
 #include "llvm/Analysis/MemoryLocation.h"
@@ -939,8 +940,12 @@ LLVM_ABI bool isEscapeSource(const Value *V);
 /// value on unwind. If the RequiresNoCaptureBeforeUnwind out parameter is set
 /// to true, then the memory is only not visible if the object has not been
 /// captured prior to the unwind. Otherwise it is not visible even if captured.
-LLVM_ABI bool isNotVisibleOnUnwind(const Value *Object,
-                                   bool &RequiresNoCaptureBeforeUnwind);
+/// When \p AsyncEHReachable is non-null, callers that have already computed
+/// collectAsyncEHObservableBlocks() can pass it to avoid redundant per-query
+/// async-EH CFG traversals.
+LLVM_ABI bool isNotVisibleOnUnwind(
+    const Value *Object, bool &RequiresNoCaptureBeforeUnwind,
+    const SmallPtrSetImpl<const BasicBlock *> *AsyncEHReachable = nullptr);
 
 /// Return true if the Object is writable, in the sense that any location based
 /// on this pointer that can be loaded can also be stored to without trapping.

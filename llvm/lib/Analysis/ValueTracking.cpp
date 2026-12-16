@@ -6050,6 +6050,14 @@ bool llvm::isSafeToSpeculativelyExecuteWithOpcode(
   }
 #endif
 
+  // Under asynchronous exceptions (/EHa or explicit SEH __try), instructions
+  // that can hardware-fault (memory accesses, integer division, FP ops, calls)
+  // are never safe to speculatively execute.
+  if (const BasicBlock *BB = Inst->getParent())
+    if (const Function *F = BB->getParent())
+      if (usesAsynchronousEH(*F) && mayFaultUnderAsyncEH(*Inst))
+        return false;
+
   switch (Opcode) {
   default:
     return true;
@@ -6869,6 +6877,14 @@ bool llvm::isGuaranteedToTransferExecutionToSuccessor(const Instruction *I) {
       return true;
     }
   }
+
+  // Under asynchronous exceptions (/EHa or explicit SEH __try), potentially
+  // faulting instructions can unwind asynchronously and are not guaranteed to
+  // transfer execution to the next instruction.
+  if (const BasicBlock *BB = I->getParent())
+    if (const Function *F = BB->getParent())
+      if (usesAsynchronousEH(*F) && mayFaultUnderAsyncEH(*I))
+        return false;
 
   // An instruction that returns without throwing must transfer control flow
   // to a successor.
