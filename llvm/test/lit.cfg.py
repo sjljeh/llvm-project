@@ -293,6 +293,7 @@ tools.extend(
         "llvm-mdmerge",
         "llvm-midl",
         "llvm-modextract",
+        "llvm-mofcomp",
         "llvm-ms-mc",
         "llvm-nm",
         "llvm-objcopy",
