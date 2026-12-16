@@ -14,6 +14,7 @@
 #include "llvm/MC/MCParser/AsmLexer.h"
 #include "llvm/MC/MCParser/MCAsmParserExtension.h"
 #include "llvm/MC/MCParser/MCTargetAsmParser.h"
+#include "llvm/MC/MCParser/MasmParser.h"
 #include "llvm/MC/MCSectionCOFF.h"
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/MC/MCSymbolCOFF.h"
@@ -483,6 +484,14 @@ bool COFFMasmParser::parseDirectiveOption(StringRef Directive, SMLoc Loc) {
       }
       return TokError("OPTION EPILOGUE is currently unsupported");
     }
+    if (Option.equals_insensitive("dotname")) {
+      cast<MCMasmParser>(getParser()).setDotName(true);
+      return false;
+    }
+    if (Option.equals_insensitive("nodotname")) {
+      cast<MCMasmParser>(getParser()).setDotName(false);
+      return false;
+    }
     return TokError("OPTION '" + Option + "' is currently unsupported");
   };
 
@@ -502,6 +511,12 @@ bool COFFMasmParser::parseDirectiveProc(StringRef Directive, SMLoc Loc) {
   if (!getStreamer().getCurrentFragment())
     return Error(getTok().getLoc(), "expected section directive");
 
+  StringRef DisplayName = getTok().getString();
+  if (!cast<MCMasmParser>(getParser()).isDotName() &&
+      DisplayName.starts_with("."))
+    return Error(getTok().getLoc(),
+                 "leading '.' in identifier '" + DisplayName +
+                     "' requires OPTION DOTNAME");
   MCSymbol *Sym;
   if (getParser().parseSymbol(Sym))
     return Error(Loc, "expected identifier for procedure");

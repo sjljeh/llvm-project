@@ -37,6 +37,7 @@
 #include "llvm/MC/MCParser/MCAsmParserExtension.h"
 #include "llvm/MC/MCParser/MCParsedAsmOperand.h"
 #include "llvm/MC/MCParser/MCTargetAsmParser.h"
+#include "llvm/MC/MCParser/MasmParser.h"
 #include "llvm/MC/MCSection.h"
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/MC/MCSubtargetInfo.h"
@@ -371,7 +372,7 @@ FieldInitializer &FieldInitializer::operator=(FieldInitializer &&Initializer) {
 /// The concrete assembly parser instance.
 // Note that this is a full MCAsmParser, not an MCAsmParserExtension!
 // It's a peer of AsmParser, not of COFFAsmParser, WasmAsmParser, etc.
-class MasmParser : public MCAsmParser {
+class MasmParser : public MCMasmParser {
 private:
   SourceMgr::DiagHandlerTy SavedDiagHandler;
   void *SavedDiagContext;
@@ -456,6 +457,8 @@ private:
   // Current <...> expression depth.
   unsigned AngleBracketDepth = 0U;
 
+  bool DotName = false;
+
   // Number of locals defined.
   uint16_t LocalCounter = 0;
 
@@ -507,7 +510,9 @@ public:
   }
   bool isParsingMSInlineAsm() override { return ParsingMSInlineAsm; }
 
-  bool isParsingMasm() const override { return true; }
+  void setDotName(bool Value) override { DotName = Value; }
+
+  bool isDotName() const override { return DotName; }
 
   bool defineMacro(StringRef Name, StringRef Value) override;
 
@@ -986,7 +991,7 @@ enum { DEFAULT_ADDRSPACE = 0 };
 
 MasmParser::MasmParser(SourceMgr &SM, MCContext &Ctx, MCStreamer &Out,
                        const MCAsmInfo &MAI, struct tm TM, unsigned CB)
-    : MCAsmParser(Ctx, Out, SM, MAI), CurBuffer(CB ? CB : SM.getMainFileID()),
+    : MCMasmParser(Ctx, Out, SM, MAI), CurBuffer(CB ? CB : SM.getMainFileID()),
       TM(TM) {
   HadError = false;
   // Save the old handler.
@@ -1526,18 +1531,22 @@ bool MasmParser::parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc,
 
     // Find the field offset if used.
     AsmFieldInfo Info;
-    auto Split = SymbolName.split('.');
-    if (Split.second.empty()) {
-    } else {
-      SymbolName = Split.first;
-      if (lookUpField(SymbolName, Split.second, Info)) {
-        std::pair<StringRef, StringRef> BaseMember = Split.second.split('.');
-        StringRef Base = BaseMember.first, Member = BaseMember.second;
-        lookUpField(Base, Member, Info);
-      } else if (Structs.count(SymbolName.lower())) {
-        // This is actually a reference to a field offset.
-        Res = MCConstantExpr::create(Info.Offset, getContext());
-        return false;
+    size_t DotPos =
+        SymbolName.find('.', (DotName && SymbolName.starts_with(".")) ? 1 : 0);
+    if (DotPos != StringRef::npos) {
+      StringRef BaseSym = SymbolName.slice(0, DotPos);
+      StringRef FieldPart = SymbolName.substr(DotPos + 1);
+      if (!FieldPart.empty()) {
+        SymbolName = BaseSym;
+        if (lookUpField(SymbolName, FieldPart, Info)) {
+          std::pair<StringRef, StringRef> BaseMember = FieldPart.split('.');
+          StringRef Base = BaseMember.first, Member = BaseMember.second;
+          lookUpField(Base, Member, Info);
+        } else if (Structs.count(SymbolName.lower())) {
+          // This is actually a reference to a field offset.
+          Res = MCConstantExpr::create(Info.Offset, getContext());
+          return false;
+        }
       }
     }
 
@@ -2085,6 +2094,12 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
     return handleMacroEntry(M, IDLoc, ArgumentEndTok);
   }
 
+  if (DotName && IDVal.starts_with(".") && getTok().is(AsmToken::Identifier) &&
+      getTok().getIdentifier().equals_insensitive("macro")) {
+    Lex();
+    return parseDirectiveMacro(IDVal, IDLoc);
+  }
+
   // Otherwise, we have a normal instruction or directive.
 
   if (DirKind != DK_NO_DIRECTIVE) {
@@ -2393,6 +2408,10 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
     Lex();
     return parseDirectiveEnds(IDVal, IDLoc);
   case DK_MACRO:
+    if (!DotName && IDVal.starts_with("."))
+      return Error(IDLoc,
+                   "leading '.' in identifier '" + IDVal +
+                       "' requires OPTION DOTNAME");
     Lex();
     return parseDirectiveMacro(IDVal, IDLoc);
   }
@@ -6181,8 +6200,11 @@ bool MasmParser::defineMacro(StringRef Name, StringRef Value) {
 }
 
 bool MasmParser::lookUpField(StringRef Name, AsmFieldInfo &Info) const {
-  const std::pair<StringRef, StringRef> BaseMember = Name.split('.');
-  const StringRef Base = BaseMember.first, Member = BaseMember.second;
+  size_t DotPos = Name.find('.', (DotName && Name.starts_with(".")) ? 1 : 0);
+  if (DotPos == StringRef::npos)
+    return lookUpField(Name, StringRef(), Info);
+  const StringRef Base = Name.slice(0, DotPos);
+  const StringRef Member = Name.substr(DotPos + 1);
   return lookUpField(Base, Member, Info);
 }
 
@@ -6192,7 +6214,8 @@ bool MasmParser::lookUpField(StringRef Base, StringRef Member,
     return true;
 
   AsmFieldInfo BaseInfo;
-  if (Base.contains('.') && !lookUpField(Base, BaseInfo))
+  size_t BaseDot = Base.find('.', (DotName && Base.starts_with(".")) ? 1 : 0);
+  if (BaseDot != StringRef::npos && !lookUpField(Base, BaseInfo))
     Base = BaseInfo.Type.Name;
 
   auto StructIt = Structs.find(Base.lower());

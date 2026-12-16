@@ -33,6 +33,7 @@
 #include "llvm/MC/MCParser/MCAsmParser.h"
 #include "llvm/MC/MCParser/MCParsedAsmOperand.h"
 #include "llvm/MC/MCParser/MCTargetAsmParser.h"
+#include "llvm/MC/MCParser/MasmParser.h"
 #include "llvm/MC/MCRegister.h"
 #include "llvm/MC/MCRegisterInfo.h"
 #include "llvm/MC/MCSection.h"
@@ -2310,7 +2311,8 @@ bool X86AsmParser::ParseIntelExpression(IntelExprStateMachine &SM, SMLoc &End,
       UpdateLocLex = false;
       if (Parser.isParsingMasm()) {
         size_t DotOffset = Identifier.find_first_of('.');
-        if (DotOffset != StringRef::npos) {
+        if (DotOffset != StringRef::npos &&
+            !(cast<MCMasmParser>(Parser).isDotName() && DotOffset == 0)) {
           consumeToken();
           StringRef LHS = Identifier.slice(0, DotOffset);
           StringRef Dot = Identifier.substr(DotOffset, 1);
