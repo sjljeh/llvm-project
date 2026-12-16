@@ -1,14 +1,16 @@
 ; RUN: llvm-ml -filetype=s -output-att-asm %s /Fo - | FileCheck %s
 
+option dotname
+
 .code
 
-text16 SEGMENT use16 PUBLIC 'CODE'
+.text SEGMENT use16 PUBLIC 'CODE'
 base:
 mov word ptr cs:[target - base], ax
 mov si, offset target - base
 mov di, offset target - offset base
 target:
-text16 ENDS
+.text ENDS
 
 mov eax, eax
 
