@@ -20,9 +20,16 @@ namespace llvm {
 
 class MCSymbol;
 
+/// CodeView debug information level emitted by the MASM parser.
+enum class MasmDebugInfoKind { Disabled, None, LineTablesOnly, Full };
+
 /// Options controlling MASM parser behavior.
 struct MasmParserOptions {
   bool CaseSensitiveIdentifiers = false;
+  MasmDebugInfoKind DebugInfo = MasmDebugInfoKind::Disabled;
+  StringRef ObjectFilename;
+  StringRef ToolName;
+  bool UseMD5 = false;
 };
 
 /// MASM-specific assembly parser interface extending MCAsmParser.
