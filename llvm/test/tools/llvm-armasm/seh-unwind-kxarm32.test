@@ -1,0 +1,172 @@
+; RUN: llvm-armasm %s -o %t.obj
+; RUN: llvm-readobj --unwind %t.obj | FileCheck %s
+
+; Self-contained reproduction of Windows SDK kxarm.h / kxarmunw.h Thumb-2
+; unwind macro patterns: comma-split `{r4-r6, lr}` macro params, `?label`
+; 16-bit (0xFB) vs 32-bit (0xFC) PROLOG_NOP sizing, RELOC 2, and symbolic
+; `.xdata` header expressions.
+
+        GBLA    __RunIdx
+        GBLS    __RunLbl
+        GBLS    __PrologCodes
+        GBLS    __EpilogCodes
+        GBLS    __FuncStart
+        GBLS    __FuncEnd
+        GBLS    __FuncXData
+        GBLS    __FuncXDataProlog
+        GBLS    __FuncXDataEpilog
+        GBLS    __FuncXDataEnd
+        GBLS    __FuncEpilogStart
+        GBLS    __FuncHandler
+
+        MACRO
+        __EmitInst $O1, $O2, $O3
+__RunIdx SETA __RunIdx + 1
+__RunLbl SETS "|Temp.$__RunIdx|"
+        IF "$O3" != ""
+$__RunLbl $O1 $O2, $O3
+        ELSE
+$__RunLbl $O1 $O2
+        ENDIF
+        MEND
+
+        MACRO
+        NESTED_ENTRY32 $Name, $Handler
+__FuncStart       SETS "|$Name|"
+__FuncEnd         SETS "|$Name._end|"
+__FuncXData       SETS "|$Name._xdata|"
+__FuncXDataProlog SETS "|$Name._xdata_prolog|"
+__FuncXDataEpilog SETS "|$Name._xdata_epilog|"
+__FuncXDataEnd    SETS "|$Name._xdata_end|"
+__FuncEpilogStart SETS "|$Name._epilog_start|"
+__FuncHandler     SETS "|$Handler|"
+__PrologCodes     SETS ""
+__EpilogCodes     SETS ""
+        AREA    |.text|, CODE, READONLY, ALIGN=2
+        EXPORT  $__FuncStart
+$__FuncStart PROC
+        MEND
+
+        MACRO
+        PROLOG_PUSH $R1, $R2
+        ; Verify macro splitting of `{r4-r6, lr}` splits on `,` inside `{...}`.
+        LCLS    First
+        LCLS    Second
+First   SETS    "$R1"
+Second  SETS    "$R2"
+        ASSERT  First:LEFT:1 == "{"
+        ASSERT  Second:RIGHT:1 == "}"
+        push    $R1, $R2
+__PrologCodes SETS "0xD6,":CC:__PrologCodes
+        MEND
+
+        MACRO
+        PROLOG_STACK_ALLOC $Bytes
+        sub     sp, sp, #$Bytes
+        LCLA    Enc
+Enc     SETA    $Bytes / 4
+__PrologCodes SETS ("0x":CC:((:STR:Enc):RIGHT:2)):CC:(",":CC:__PrologCodes)
+        MEND
+
+        MACRO
+        PROLOG_NOP $O1, $O2, $O3
+        __EmitInst $O1, $O2, $O3
+        IF ?$__RunLbl == 2
+__PrologCodes SETS "0xFB,":CC:__PrologCodes
+        ELSE
+__PrologCodes SETS "0xFC,":CC:__PrologCodes
+        ENDIF
+        MEND
+
+        MACRO
+        EPILOG_STACK_FREE $Bytes
+$__FuncEpilogStart
+        add     sp, sp, #$Bytes
+        LCLA    Enc
+Enc     SETA    $Bytes / 4
+__EpilogCodes SETS "0x":CC:((:STR:Enc):RIGHT:2)
+        MEND
+
+        MACRO
+        EPILOG_POP $R1, $R2
+        pop     $R1, $R2
+__EpilogCodes SETS __EpilogCodes:CC:",0xD6"
+        MEND
+
+        MACRO
+        NESTED_END32
+$__FuncEnd
+        LTORG
+        ENDP
+
+        AREA    |.pdata|, PDATA, ALIGN=2
+        DCD     $__FuncStart
+        RELOC   2
+        DCD     $__FuncXData
+        RELOC   2
+
+        AREA    |.xdata|, DATA, READONLY, ALIGN=2
+$__FuncXData
+        DCD     ((($__FuncXDataEnd - $__FuncXDataProlog) / 4) :SHL: 28) :OR: (1 :SHL: 23) :OR: (1 :SHL: 20) :OR: (($__FuncEnd - $__FuncStart) / 2)
+        DCD     (($__FuncXDataEpilog - $__FuncXDataProlog) :SHL: 24) :OR: (14 :SHL: 20) :OR: (($__FuncEpilogStart - $__FuncStart) / 2)
+$__FuncXDataProlog
+        DCB     $__PrologCodes.0xFF
+$__FuncXDataEpilog
+        DCB     $__EpilogCodes, 0xFF
+        ALIGN   4
+$__FuncXDataEnd
+        DCD     $__FuncHandler
+        RELOC   2
+        DCD     0
+        MEND
+
+        IMPORT  MyHandler32
+
+        NESTED_ENTRY32 SampleNested32, "MyHandler32"
+        PROLOG_PUSH {r4-r6, lr}
+        PROLOG_STACK_ALLOC 16
+        PROLOG_NOP movs, r0, #1
+        PROLOG_NOP mov.w, r1, #2
+        adds    r0, r0, r1
+        EPILOG_STACK_FREE 16
+        EPILOG_POP {r4-r6, pc}
+        NESTED_END32
+
+        END
+
+; CHECK:      UnwindInformation [
+; CHECK-NEXT:   RuntimeFunction {
+; CHECK-NEXT:     Function: SampleNested32 (0x0)
+; CHECK-NEXT:     ExceptionRecord: SampleNested32_xdata (0x0)
+; CHECK-NEXT:     ExceptionData {
+; CHECK-NEXT:       FunctionLength: 16
+; CHECK-NEXT:       Version: 0
+; CHECK-NEXT:       ExceptionData: Yes
+; CHECK-NEXT:       EpiloguePacked: No
+; CHECK-NEXT:       Fragment: No
+; CHECK-NEXT:       EpilogueScopes: 1
+; CHECK-NEXT:       ByteCodeLength: 8
+; CHECK-NEXT:       Prologue [
+; CHECK-NEXT:         0xfc ; nop.w
+; CHECK-NEXT:         0xfb ; nop
+; CHECK-NEXT:         0x04 ; sub sp, #(4 * 4)
+; CHECK-NEXT:         0xd6 ; push {r4-r6, lr}
+; CHECK-NEXT:       ]
+; CHECK-NEXT:       EpilogueScopes [
+; CHECK-NEXT:         EpilogueScope {
+; CHECK-NEXT:           StartOffset: 6
+; CHECK-NEXT:           Condition: 14
+; CHECK-NEXT:           EpilogueStartIndex: 5
+; CHECK-NEXT:           Opcodes [
+; CHECK-NEXT:             0x04 ; add sp, #(4 * 4)
+; CHECK-NEXT:             0xd6 ; pop {r4-r6, pc}
+; CHECK-NEXT:           ]
+; CHECK-NEXT:         }
+; CHECK-NEXT:       ]
+; CHECK-NEXT:       ExceptionHandler [
+; CHECK-NEXT:         Routine: MyHandler32 (0x0)
+; CHECK-NEXT:         Parameter: 0x0
+; CHECK-NEXT:       ]
+; CHECK-NEXT:     }
+; CHECK-NEXT:   }
+; CHECK-NEXT: ]

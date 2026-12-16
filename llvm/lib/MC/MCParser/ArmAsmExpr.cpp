@@ -1327,9 +1327,29 @@ class ArmAsmExprParser {
       if (!parseUnary(RHS))
         return false;
 
-      if (!Out.isArithmetic() || !RHS.isArithmetic())
+      if (!Out.isArithmetic() || !RHS.isArithmetic()) {
+        if (Ctx.MCCtx &&
+            (Out.isSymbolic() || Out.isArithmetic()) &&
+            (RHS.isSymbolic() || RHS.isArithmetic())) {
+          const MCExpr *LE =
+              Out.isSymbolic()
+                  ? Out.getExpr()
+                  : MCConstantExpr::create(Out.getArithmetic(), *Ctx.MCCtx);
+          const MCExpr *RE =
+              RHS.isSymbolic()
+                  ? RHS.getExpr()
+                  : MCConstantExpr::create(RHS.getArithmetic(), *Ctx.MCCtx);
+          MCBinaryExpr::Opcode BinOp =
+              Op == MulOp::Mul
+                  ? MCBinaryExpr::Mul
+                  : (Op == MulOp::Div ? MCBinaryExpr::Div : MCBinaryExpr::Mod);
+          Out = ArmAsmValue::makeSymbolic(
+              MCBinaryExpr::create(BinOp, LE, RE, *Ctx.MCCtx));
+          continue;
+        }
         return setError(2007, "wrong operand type for multiplicative operator",
                         OpPos);
+      }
 
       int64_t L = Out.getArithmetic();
       int64_t R = RHS.getArithmetic();
@@ -1409,8 +1429,26 @@ class ArmAsmExprParser {
       switch (Op) {
       case OpKind::Shl:
       case OpKind::Shr: {
-        if (!Out.isArithmetic() || !RHS.isArithmetic())
+        if (!Out.isArithmetic() || !RHS.isArithmetic()) {
+          if (Ctx.MCCtx &&
+              (Out.isSymbolic() || Out.isArithmetic()) &&
+              (RHS.isSymbolic() || RHS.isArithmetic())) {
+            const MCExpr *LE =
+                Out.isSymbolic()
+                    ? Out.getExpr()
+                    : MCConstantExpr::create(Out.getArithmetic(), *Ctx.MCCtx);
+            const MCExpr *RE =
+                RHS.isSymbolic()
+                    ? RHS.getExpr()
+                    : MCConstantExpr::create(RHS.getArithmetic(), *Ctx.MCCtx);
+            MCBinaryExpr::Opcode BinOp =
+                Op == OpKind::Shl ? MCBinaryExpr::Shl : MCBinaryExpr::LShr;
+            Out = ArmAsmValue::makeSymbolic(
+                MCBinaryExpr::create(BinOp, LE, RE, *Ctx.MCCtx));
+            break;
+          }
           return setError(2007, "wrong operand type for shift operator", OpPos);
+        }
         uint64_t L = static_cast<uint64_t>(Out.getArithmetic());
         int64_t Shift = RHS.getArithmetic();
         uint64_t Res = 0;
@@ -1599,9 +1637,29 @@ class ArmAsmExprParser {
           return setError(2007, "wrong operand type for '-'", OpPos);
         }
       } else {
-        if (!Out.isArithmetic() || !RHS.isArithmetic())
+        if (!Out.isArithmetic() || !RHS.isArithmetic()) {
+          if (Ctx.MCCtx &&
+              (Out.isSymbolic() || Out.isArithmetic()) &&
+              (RHS.isSymbolic() || RHS.isArithmetic())) {
+            const MCExpr *LE =
+                Out.isSymbolic()
+                    ? Out.getExpr()
+                    : MCConstantExpr::create(Out.getArithmetic(), *Ctx.MCCtx);
+            const MCExpr *RE =
+                RHS.isSymbolic()
+                    ? RHS.getExpr()
+                    : MCConstantExpr::create(RHS.getArithmetic(), *Ctx.MCCtx);
+            MCBinaryExpr::Opcode BinOp =
+                Op == OpKind::And
+                    ? MCBinaryExpr::And
+                    : (Op == OpKind::Or ? MCBinaryExpr::Or : MCBinaryExpr::Xor);
+            Out = ArmAsmValue::makeSymbolic(
+                MCBinaryExpr::create(BinOp, LE, RE, *Ctx.MCCtx));
+            continue;
+          }
           return setError(2007, "wrong operand type for bitwise operator",
                           OpPos);
+        }
         uint64_t L = static_cast<uint64_t>(Out.getArithmetic());
         uint64_t R = static_cast<uint64_t>(RHS.getArithmetic());
         if (Op == OpKind::And)
