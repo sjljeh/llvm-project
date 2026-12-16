@@ -1,0 +1,66 @@
+; REQUIRES: libxml2
+; RUN: rm -rf %t && split-file %s %t
+; RUN: llvm-midl /no_cpp /nologo /tlb %t/sample.tlb %t/sample.idl
+; RUN: llvm-mt -nologo -tlb:%t/sample.tlb -dll:sample.dll -out:%t/tlb.manifest
+; RUN: FileCheck %s --check-prefix=TLB < %t/tlb.manifest
+; RUN: not llvm-mt -nologo -tlb:%t/sample.tlb -out:%t/fail.manifest 2>&1 | FileCheck %s --check-prefix=NODLL
+; RUN: not llvm-mt -nologo -tlb:%t/sample.idl -dll:sample.dll -out:%t/fail2.manifest 2>&1 | FileCheck %s --check-prefix=BADTLB
+
+; TLB: <file name="sample.dll" hashalg="SHA1">
+; TLB-NEXT: <comClass clsid="{A0000006-1234-5678-9ABC-DEF012345678}" tlbid="{A0000001-1234-5678-9ABC-DEF012345678}" description="Normal CoClass"/>
+; TLB-NEXT: <comClass clsid="{A0000007-1234-5678-9ABC-DEF012345678}" tlbid="{A0000001-1234-5678-9ABC-DEF012345678}"/>
+; TLB-NEXT: <typelib tlbid="{A0000001-1234-5678-9ABC-DEF012345678}" version="12.34" helpdir="" flags="HASDISKIMAGE"/>
+; TLB-NEXT: </file>
+; TLB-NEXT: <comInterfaceExternalProxyStub name="IPlain" iid="{A0000002-1234-5678-9ABC-DEF012345678}" tlbid="{A0000001-1234-5678-9ABC-DEF012345678}" proxyStubClsid32="{A0000002-1234-5678-9ABC-DEF012345678}"/>
+; TLB-NEXT: <comInterfaceExternalProxyStub name="IOleAuto" iid="{A0000003-1234-5678-9ABC-DEF012345678}" tlbid="{A0000001-1234-5678-9ABC-DEF012345678}" proxyStubClsid32="{00020424-0000-0000-C000-000000000046}"/>
+; TLB-NEXT: <comInterfaceExternalProxyStub name="IMyDual" iid="{A0000004-1234-5678-9ABC-DEF012345678}" tlbid="{A0000001-1234-5678-9ABC-DEF012345678}" proxyStubClsid32="{00020424-0000-0000-C000-000000000046}"/>
+; TLB-NEXT: <comInterfaceExternalProxyStub name="DEvents" iid="{A0000005-1234-5678-9ABC-DEF012345678}" tlbid="{A0000001-1234-5678-9ABC-DEF012345678}" proxyStubClsid32="{00020420-0000-0000-C000-000000000046}"/>
+
+; NODLL: '-tlb:' requires '-dll:'
+; BADTLB: not a valid MSFT v2 type library
+
+;--- sample.idl
+[
+    uuid(A0000001-1234-5678-9ABC-DEF012345678),
+    version(12.34)
+]
+library SampleLib
+{
+    [object, uuid(A0000002-1234-5678-9ABC-DEF012345678)]
+    interface IPlain : IUnknown
+    {
+        HRESULT Ping([in] long x);
+    };
+
+    [object, uuid(A0000003-1234-5678-9ABC-DEF012345678), oleautomation]
+    interface IOleAuto : IUnknown
+    {
+        HRESULT Echo([in] long x);
+    };
+
+    [object, uuid(A0000004-1234-5678-9ABC-DEF012345678), dual, oleautomation]
+    interface IMyDual : IDispatch
+    {
+        [id(1)] HRESULT Compute([in] long a, [out, retval] long *b);
+    };
+
+    [uuid(A0000005-1234-5678-9ABC-DEF012345678)]
+    dispinterface DEvents
+    {
+        properties:
+        methods:
+            [id(1)] void OnEvent([in] long code);
+    };
+
+    [uuid(A0000006-1234-5678-9ABC-DEF012345678), helpstring("Normal CoClass")]
+    coclass NormalObj
+    {
+        [default] interface IMyDual;
+    };
+
+    [uuid(A0000007-1234-5678-9ABC-DEF012345678), noncreatable]
+    coclass NoDescObj
+    {
+        [default] interface IOleAuto;
+    };
+};

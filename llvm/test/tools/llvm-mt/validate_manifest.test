@@ -1,0 +1,85 @@
+; REQUIRES: libxml2
+; RUN: rm -rf %t && split-file %s %t
+
+; Valid manifest in read-only mode (no -out: needed) + -verbose.
+; RUN: llvm-mt -nologo -verbose -manifest %t/valid.manifest -validate_manifest | FileCheck %s --check-prefix=OK
+
+; Unknown extension element allowed (matching mt.exe).
+; RUN: llvm-mt -nologo -manifest %t/ext.manifest -validate_manifest | FileCheck %s --check-prefix=OK-SIMPLE
+
+; Invalid manifests fail with clear diagnostics:
+; RUN: not llvm-mt -nologo -manifest %t/bad_mver.manifest -validate_manifest 2>&1 | FileCheck %s --check-prefix=BAD-MVER
+; RUN: not llvm-mt -nologo -manifest %t/missing_id.manifest -validate_manifest 2>&1 | FileCheck %s --check-prefix=NO-ID
+; RUN: not llvm-mt -nologo -manifest %t/bad_ver.manifest -validate_manifest 2>&1 | FileCheck %s --check-prefix=BAD-VER
+; RUN: not llvm-mt -nologo -manifest %t/bad_pkt.manifest -validate_manifest 2>&1 | FileCheck %s --check-prefix=BAD-PKT
+; RUN: not llvm-mt -nologo -manifest %t/bad_arch.manifest -validate_manifest 2>&1 | FileCheck %s --check-prefix=BAD-ARCH
+; RUN: not llvm-mt -nologo -manifest %t/bad_guid.manifest -validate_manifest 2>&1 | FileCheck %s --check-prefix=BAD-GUID
+; RUN: not llvm-mt -nologo -manifest %t/bad_xml.manifest -validate_manifest 2>&1 | FileCheck %s --check-prefix=BAD-XML
+
+; OK: llvm-mt: validating manifest
+; OK-NEXT: Parsing of manifest successful.
+; OK-SIMPLE: Parsing of manifest successful.
+; BAD-MVER: invalid manifestVersion '2.0'
+; NO-ID: missing required <assemblyIdentity>
+; BAD-VER: invalid <assemblyIdentity> version '1.2.3'
+; BAD-PKT: invalid <assemblyIdentity> publicKeyToken 'nothex'
+; BAD-ARCH: invalid <assemblyIdentity> processorArchitecture 'sparc'
+; BAD-GUID: invalid GUID 'not-a-guid' in <comClass> 'clsid'
+; BAD-XML: invalid xml document
+
+;--- valid.manifest
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity name="ValidApp" version="1.2.3.4" publicKeyToken="6595b64144ccf1df" processorArchitecture="amd64" type="win32"/>
+  <file name="a.dll">
+    <comClass clsid="{11111111-2222-3333-4444-555555555555}"/>
+  </file>
+</assembly>
+
+;--- ext.manifest
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity name="ExtApp" version="1.0.0.0" type="win32"/>
+  <customExtension foo="bar"/>
+</assembly>
+
+;--- bad_mver.manifest
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="2.0">
+  <assemblyIdentity name="BadMVer" version="1.0.0.0" type="win32"/>
+</assembly>
+
+;--- missing_id.manifest
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <file name="a.dll"/>
+</assembly>
+
+;--- bad_ver.manifest
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity name="BadVer" version="1.2.3" type="win32"/>
+</assembly>
+
+;--- bad_pkt.manifest
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity name="BadPkt" version="1.0.0.0" publicKeyToken="nothex" type="win32"/>
+</assembly>
+
+;--- bad_arch.manifest
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity name="BadArch" version="1.0.0.0" processorArchitecture="sparc" type="win32"/>
+</assembly>
+
+;--- bad_guid.manifest
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity name="BadGuid" version="1.0.0.0" type="win32"/>
+  <file name="a.dll"><comClass clsid="not-a-guid"/></file>
+</assembly>
+
+;--- bad_xml.manifest
+<?xml version="1.0" encoding="UTF-8"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1"><unclosed></assembly>
