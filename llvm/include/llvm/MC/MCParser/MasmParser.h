@@ -176,6 +176,11 @@ public:
   virtual bool getEpilogueInfo(bool &HasFrame,
                                SmallVectorImpl<MCRegister> &UsesRegs,
                                unsigned &StdcallRetBytes) const = 0;
+
+  /// Track ASSUME reg:PTR StructName register type assumptions.
+  virtual void setAssumedRegType(MCRegister Reg, StringRef TypeName) = 0;
+  virtual void clearAssumedRegTypes() = 0;
+  virtual StringRef getAssumedRegType(MCRegister Reg) const = 0;
 };
 
 /// Create an MCMasmParser instance for parsing Microsoft MASM-style assembly.
