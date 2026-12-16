@@ -1,0 +1,16 @@
+; RUN: split-file %s %t
+; RUN: cd %t && llvm-armasm64 -via flags.via -o out.obj
+; RUN: llvm-readobj --file-headers %t/out.obj | FileCheck %s
+
+; CHECK: Machine: IMAGE_FILE_MACHINE_ARM64EC (0xA641)
+
+;--- flags.via
+; Comment line in response file
+# Hash comment line in response file
+-nologo
+-machine ARM64EC
+input.asm
+
+;--- input.asm
+    nop
+    END
