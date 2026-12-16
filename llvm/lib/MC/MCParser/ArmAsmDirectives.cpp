@@ -210,7 +210,12 @@ bool handleArea(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
   P.CurRoutineName.clear();
   auto ExistingIt = P.Areas.find(CanonicalKey);
   if (ExistingIt != P.Areas.end()) {
-    const auto &Rec = ExistingIt->second;
+    auto &Rec = ExistingIt->second;
+    if (HasAlign && AlignLog2 > Rec.AlignLog2) {
+      Rec.AlignLog2 = AlignLog2;
+      if (Rec.Section)
+        Rec.Section->setAlignment(Align(1ULL << AlignLog2));
+    }
     P.CurSection = Rec.Section;
     P.CurAreaName = SecName;
     P.CurAreaIsCode = Rec.IsCode;

@@ -1,0 +1,101 @@
+; RUN: split-file %s %t
+; RUN: llvm-armasm64 %t/cond64.asm -o %t/cond64.obj
+; RUN: llvm-objdump -d %t/cond64.obj | FileCheck %s --check-prefix=COND64
+; RUN: llvm-armasm64 %t/st1-unbraced.asm -o %t/st1.obj 2>&1 | count 0
+; RUN: llvm-objdump -d %t/st1.obj | FileCheck %s --check-prefix=ST1
+; RUN: llvm-armasm %t/arm32-crt.asm -o %t/arm32.obj
+; RUN: llvm-objdump -d %t/arm32.obj | FileCheck %s --check-prefix=ARM32
+; RUN: not llvm-armasm64 %t/bad-inst.asm -o %t/bad.obj 2>&1 | FileCheck %s --check-prefix=ERR-INST
+
+;--- cond64.asm
+    AREA |.text|, CODE, READONLY
+    EXPORT cond_aliases
+cond_aliases PROC
+    csello   x0, xzr, x1
+    csinceq  x0, x1, x2
+    csinvne  x0, x1, x2
+    csneggt  x0, x1, x2
+    cseteq   x0
+    csetmne  x0
+    cincgt   x0, x1
+    cinvlt   x0, x1
+    cnegge   x0, x1
+    fcselle  d0, d1, d2
+    ccmpeq   x0, x1, #0
+    ccmnhi   x0, #1, #2
+    fccmplt  d0, d1, #0
+    fccmpege d0, d1, #4
+    ret
+    ENDP
+    END
+
+; COND64:      <cond_aliases>:
+; COND64-NEXT:   0: 9a8133e0 csel x0, xzr, x1, lo
+; COND64-NEXT:   4: 9a820420 csinc x0, x1, x2, eq
+; COND64-NEXT:   8: da821020 csinv x0, x1, x2, ne
+; COND64-NEXT:   c: da82c420 csneg x0, x1, x2, gt
+; COND64-NEXT:  10: 9a9f17e0 cset x0, eq
+; COND64-NEXT:  14: da9f03e0 csetm x0, ne
+; COND64-NEXT:  18: 9a81d420 cinc x0, x1, gt
+; COND64-NEXT:  1c: da81a020 cinv x0, x1, lt
+; COND64-NEXT:  20: da81b420 cneg x0, x1, ge
+; COND64-NEXT:  24: 1e62dc20 fcsel d0, d1, d2, le
+; COND64-NEXT:  28: fa410000 ccmp x0, x1, #0x0, eq
+; COND64-NEXT:  2c: ba418802 ccmn x0, #0x1, #0x2, hi
+; COND64-NEXT:  30: 1e61b400 fccmp d0, d1, #0x0, lt
+; COND64-NEXT:  34: 1e61a414 fccmpe d0, d1, #0x4, ge
+; COND64-NEXT:  38: d65f03c0 ret
+
+;--- st1-unbraced.asm
+    AREA |.text$mn$21|, CODE, READONLY
+    AREA |.text$mn$21|, ALIGN=5, CODE, READONLY
+    EXPORT unbraced_vec
+    ALIGN 32
+unbraced_vec PROC
+    st1  v0.16b, [x0]
+    ld1  v1.16b, [x1]
+    ld1r v2.16b, [x2]
+    ret
+    ENDP
+    END
+
+; ST1:      <unbraced_vec>:
+; ST1-NEXT:   0: {{.*}} st1 { v0.16b }, [x0]
+; ST1-NEXT:   4: {{.*}} ld1 { v1.16b }, [x1]
+; ST1-NEXT:   8: {{.*}} ld1r { v2.16b }, [x2]
+; ST1-NEXT:   c: {{.*}} ret
+
+;--- arm32-crt.asm
+    AREA |.text|, CODE, READONLY
+    EXPORT fp_and_tbb
+fp_and_tbb PROC
+    vcmp.f64 d0, #0.0
+    vcmpe.f32 s0, #0.0
+    tbb [pc, r0]
+JTbl
+    dcb (Case0 - JTbl) / 2
+    dcb (Case1 - JTbl) / 2
+    ALIGN 2
+Case0
+    movs r0, #1
+    bx lr
+Case1
+    movs r0, #2
+    bx lr
+    ENDP
+    END
+
+; ARM32:      <fp_and_tbb>:
+; ARM32-NEXT:   0: eeb5 0b40 vcmp.f64 d0, #0
+; ARM32-NEXT:   4: eeb5 0ac0 vcmpe.f32 s0, #0
+; ARM32-NEXT:   8: e8df f000 tbb [pc, r0]
+
+;--- bad-inst.asm
+    AREA |.text|, CODE, READONLY
+fn  PROC
+    not_a_real_opcode x0, x1
+    ret
+    ENDP
+    END
+
+; ERR-INST: error A2034: unrecognized instruction mnemonic

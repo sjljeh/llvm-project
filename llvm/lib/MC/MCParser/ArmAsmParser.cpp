@@ -705,6 +705,7 @@ int64_t ArmAsmParserImpl::measureInstructionSize(StringRef Mnemonic,
     }
 
     SuppressDiagnostics = SavedSuppress;
+    clearPendingErrors();
     HadError = SavedHadError;
     ErrorCount = SavedErrors;
     WarningCount = SavedWarnings;
@@ -762,17 +763,21 @@ bool ArmAsmParserImpl::parseTargetInstruction(StringRef Label,
   if (DebugInfo)
     DebugInfo->recordLine(CurSection, CurLoc.Filename, CurLoc.LineNo);
 
-  if (getTargetParser().parseInstruction(Info, Name, IDLoc, ParsedOperands))
+  if (getTargetParser().parseInstruction(Info, Name, IDLoc, ParsedOperands)) {
+    printPendingErrors();
     return true;
+  }
 
   unsigned Opcode = 0;
   uint64_t ErrorInfo = 0;
   if (getTargetParser().matchAndEmitInstruction(IDLoc, Opcode, ParsedOperands,
                                                 Out, ErrorInfo,
-                                                /*MatchingInlineAsm=*/false))
+                                                /*MatchingInlineAsm=*/false)) {
+    printPendingErrors();
     return true;
+  }
 
-  return false;
+  return printPendingErrors();
 }
 
 bool ArmAsmParserImpl::processExpandedLine(StringRef Label, StringRef Op,
