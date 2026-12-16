@@ -283,6 +283,13 @@ struct Configuration {
   std::string winmdKeyFile;
   std::string winmdKeyContainer;
 
+  // Used for /midl, /ignoreidl, /idlout, /tlbout, /tlbid
+  bool ignoreIDL = false;
+  std::string idlOut;
+  std::string tlbOut;
+  uint16_t tlbID = 1;
+  std::vector<std::string> midlArgs;
+
   // used for /arm64xsameaddress
   std::vector<std::pair<Symbol *, Symbol *>> sameAddresses;
 
