@@ -847,6 +847,10 @@ private:
     DK_ASSIGN,
     DK_EQU,
     DK_TEXTEQU,
+    DK_CATSTR,
+    DK_SUBSTR,
+    DK_INSTR,
+    DK_SIZESTR,
     DK_ASCII,
     DK_ASCIZ,
     DK_STRING,
@@ -979,6 +983,9 @@ private:
   enum BuiltinFunction {
     BI_NO_FUNCTION, // Placeholder
     BI_CATSTR,
+    BI_SUBSTR,
+    BI_INSTR,
+    BI_SIZESTR,
   };
 
   /// Maps builtin name --> BuiltinFunction enum, for builtins handled by this
@@ -986,7 +993,8 @@ private:
   StringMap<BuiltinFunction> BuiltinFunctionMap;
 
   bool evaluateBuiltinMacroFunction(BuiltinFunction Function, StringRef Name,
-                                    std::string &Res);
+                                    std::string &Res,
+                                    SMLoc *AfterLoc = nullptr);
 
   // ".ascii", ".asciz", ".string"
   bool parseDirectiveAscii(StringRef IDVal, bool ZeroTerminated);
@@ -1869,6 +1877,7 @@ bool MasmParser::expandMacros() {
   }
 
   std::optional<std::string> ExpandedValue;
+  SMLoc ResumeLoc = Tok.getEndLoc();
 
   if (auto BuiltinIt = BuiltinSymbolMap.find(IDLower);
       BuiltinIt != BuiltinSymbolMap.end()) {
@@ -1881,7 +1890,8 @@ bool MasmParser::expandMacros() {
       return true;
     }
     std::string Res;
-    if (evaluateBuiltinMacroFunction(BuiltinFuncIt->getValue(), Name, Res)) {
+    if (evaluateBuiltinMacroFunction(BuiltinFuncIt->getValue(), Name, Res,
+                                     &ResumeLoc)) {
       return true;
     }
     ExpandedValue = Res;
@@ -1903,7 +1913,7 @@ bool MasmParser::expandMacros() {
 
   // Jump to the macro instantiation and prime the lexer.
   CurBuffer =
-      SrcMgr.AddNewSourceBuffer(std::move(Instantiation), Tok.getEndLoc());
+      SrcMgr.AddNewSourceBuffer(std::move(Instantiation), ResumeLoc);
   Lexer.setBuffer(SrcMgr.getMemoryBuffer(CurBuffer)->getBuffer(), nullptr,
                   /*EndStatementAtEOF=*/false);
   EndStatementAtEOFStack.push_back(false);
@@ -1931,7 +1941,11 @@ const AsmToken &MasmParser::Lex(ExpandKind ExpandNextToken) {
     size_t ReadCount = Lexer.peekTokens(Buf);
     if (ReadCount && NextTok.is(AsmToken::Identifier) &&
         (NextTok.getString().equals_insensitive("equ") ||
-         NextTok.getString().equals_insensitive("textequ"))) {
+         NextTok.getString().equals_insensitive("textequ") ||
+         NextTok.getString().equals_insensitive("catstr") ||
+         NextTok.getString().equals_insensitive("substr") ||
+         NextTok.getString().equals_insensitive("instr") ||
+         NextTok.getString().equals_insensitive("sizestr"))) {
       // This looks like an EQU or TEXTEQU directive; don't expand the
       // identifier, allowing for redefinitions.
       break;
@@ -3318,6 +3332,10 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
     Lex();
     return parseDirectiveEquate(nextVal, IDVal, DirKind, IDLoc);
   case DK_TEXTEQU:
+  case DK_CATSTR:
+  case DK_SUBSTR:
+  case DK_INSTR:
+  case DK_SIZESTR:
     Lex(DoNotExpandMacros);
     return parseDirectiveEquate(nextVal, IDVal, DirKind, IDLoc);
   case DK_BYTE:
@@ -4098,13 +4116,100 @@ bool MasmParser::parseDirectiveEquate(StringRef IDVal, StringRef Name,
 
   SMLoc StartLoc = Lexer.getLoc();
 
+  auto setIntVariable = [&](int64_t Val) {
+    MCSymbol *Sym = getContext().parseSymbol(Var.Name);
+    Var.IsText = false;
+    Var.TextValue.clear();
+    Var.Redefinable = Variable::REDEFINABLE;
+    Sym->setRedefinable(true);
+    const MCExpr *ValExpr = MCConstantExpr::create(Val, getContext());
+    if (getStreamer().getAssemblerPtr())
+      Out.emitAssignment(Sym, ValExpr);
+    else
+      Sym->setVariableValue(ValExpr);
+    return false;
+  };
+
   switch (DirKind) {
-  case DK_TEXTEQU: {
+  case DK_TEXTEQU:
+  case DK_CATSTR: {
     // textMacroDir: TEXTEQU/CATSTR accept a textList.
     std::string Value;
     if (!parseTextList(Value, IDVal))
       return setTextVariable(Var, Name, Value, NameLoc, Variable::REDEFINABLE);
     return TokError("expected <text> in '" + Twine(IDVal) + "' directive");
+  }
+  case DK_SIZESTR: {
+    std::string Item;
+    if (parseTextItem(Item))
+      return TokError("expected text item in 'sizestr' directive");
+    if (parseEOL())
+      return addErrorSuffix(" in 'sizestr' directive");
+    return setIntVariable(static_cast<int64_t>(Item.size()));
+  }
+  case DK_SUBSTR: {
+    std::string Item;
+    if (parseTextItem(Item))
+      return TokError("expected text item in 'substr' directive");
+    if (parseToken(AsmToken::Comma))
+      return addErrorSuffix(" in 'substr' directive");
+    int64_t Pos = 1;
+    if (parseAbsoluteExpression(Pos))
+      return addErrorSuffix(" in 'substr' directive");
+    int64_t Len = -1;
+    if (parseOptionalToken(AsmToken::Comma)) {
+      if (parseAbsoluteExpression(Len))
+        return addErrorSuffix(" in 'substr' directive");
+    }
+    if (parseEOL())
+      return addErrorSuffix(" in 'substr' directive");
+    std::string Sub;
+    if (Pos >= 1 && static_cast<size_t>(Pos - 1) < Item.size()) {
+      size_t StartIdx = static_cast<size_t>(Pos - 1);
+      size_t Count = (Len < 0) ? StringRef::npos : static_cast<size_t>(Len);
+      Sub = StringRef(Item).substr(StartIdx, Count).str();
+    }
+    return setTextVariable(Var, Name, Sub, NameLoc, Variable::REDEFINABLE);
+  }
+  case DK_INSTR: {
+    int64_t StartPos = 1;
+    std::string Haystack, Needle;
+    // INSTR [pos,] textitem, subitem
+    bool HasStartPos = false;
+    if (getTok().isNot(AsmToken::Less) && getTok().isNot(AsmToken::LessLess) &&
+        getTok().isNot(AsmToken::LessEqual) &&
+        getTok().isNot(AsmToken::LessGreater)) {
+      // Distinguish numeric start position from a text macro identifier.
+      if (getTok().is(AsmToken::Integer) || getTok().is(AsmToken::LParen) ||
+          getTok().is(AsmToken::Plus) || getTok().is(AsmToken::Minus)) {
+        HasStartPos = true;
+      } else if (getTok().is(AsmToken::Identifier)) {
+        auto VarIt = Variables.find(identifierKey(getTok().getIdentifier()));
+        if (VarIt == Variables.end() || !VarIt->second.IsText)
+          HasStartPos = true;
+      }
+    }
+    if (HasStartPos) {
+      if (parseAbsoluteExpression(StartPos))
+        return addErrorSuffix(" in 'instr' directive");
+      if (getTok().isNot(AsmToken::Comma))
+        return TokError("expected ',' in 'instr' directive");
+      Lex(DoNotExpandMacros);
+    }
+    if (parseTextItem(Haystack))
+      return addErrorSuffix(" in 'instr' directive");
+    if (getTok().isNot(AsmToken::Comma))
+      return TokError("expected ',' in 'instr' directive");
+    Lex(DoNotExpandMacros);
+    if (parseTextItem(Needle) || parseEOL())
+      return addErrorSuffix(" in 'instr' directive");
+    int64_t FoundPos = 0;
+    if (StartPos >= 1 && static_cast<size_t>(StartPos - 1) <= Haystack.size()) {
+      size_t Pos = Haystack.find(Needle, static_cast<size_t>(StartPos - 1));
+      if (Pos != std::string::npos)
+        FoundPos = static_cast<int64_t>(Pos + 1);
+    }
+    return setIntVariable(FoundPos);
   }
   case DK_EQU: {
     // equDir: EQU accepts equType ::= immExpr | textLiteral.
@@ -7100,6 +7205,10 @@ void MasmParser::initializeDirectiveKindMap() {
   DirectiveKindMap["="] = DK_ASSIGN;
   DirectiveKindMap["equ"] = DK_EQU;
   DirectiveKindMap["textequ"] = DK_TEXTEQU;
+  DirectiveKindMap["catstr"] = DK_CATSTR;
+  DirectiveKindMap["substr"] = DK_SUBSTR;
+  DirectiveKindMap["instr"] = DK_INSTR;
+  DirectiveKindMap["sizestr"] = DK_SIZESTR;
   // DirectiveKindMap[".ascii"] = DK_ASCII;
   // DirectiveKindMap[".asciz"] = DK_ASCIZ;
   // DirectiveKindMap[".string"] = DK_STRING;
@@ -8145,6 +8254,9 @@ void MasmParser::initializeBuiltinSymbolMaps() {
 
   // Function built-ins (supported in all versions)
   BuiltinFunctionMap["@catstr"] = BI_CATSTR;
+  BuiltinFunctionMap["@substr"] = BI_SUBSTR;
+  BuiltinFunctionMap["@instr"] = BI_INSTR;
+  BuiltinFunctionMap["@sizestr"] = BI_SIZESTR;
 
   // Some built-ins exist only for MASM32 (32-bit x86)
   if (getContext().getSubtargetInfo()->getTargetTriple().getArch() ==
@@ -8249,7 +8361,8 @@ MasmParser::evaluateBuiltinTextMacro(BuiltinSymbol Symbol, SMLoc StartLoc) {
 
 bool MasmParser::evaluateBuiltinMacroFunction(BuiltinFunction Function,
                                               StringRef Name,
-                                              std::string &Res) {
+                                              std::string &Res,
+                                              SMLoc *AfterLoc) {
   if (parseToken(AsmToken::LParen, "invoking macro function '" + Name +
                                        "' requires arguments in parentheses")) {
     return true;
@@ -8260,28 +8373,91 @@ bool MasmParser::evaluateBuiltinMacroFunction(BuiltinFunction Function,
   default:
     return true;
   case BI_CATSTR:
+  case BI_SUBSTR:
+  case BI_INSTR:
+  case BI_SIZESTR:
     break;
   }
   MCAsmMacro M(Name, "", P, {}, true);
 
   MCAsmMacroArguments A;
-  if (parseMacroArguments(&M, A, AsmToken::RParen) || parseRParen()) {
+  if (parseMacroArguments(&M, A, AsmToken::RParen)) {
     return true;
   }
+  if (AfterLoc)
+    *AfterLoc = getTok().getEndLoc();
+  if (parseRParen()) {
+    return true;
+  }
+
+  auto ArgToString = [](const MCAsmMacroArgument &Arg) -> std::string {
+    std::string Out;
+    for (const AsmToken &Tok : Arg)
+      Out.append(Tok.getString());
+    return Out;
+  };
+  auto ArgToInt = [&](const MCAsmMacroArgument &Arg, int64_t Default) -> int64_t {
+    std::string S = StringRef(ArgToString(Arg)).trim().str();
+    if (S.empty())
+      return Default;
+    int64_t V = 0;
+    if (!StringRef(S).getAsInteger(10, V))
+      return V;
+    if (MCSymbol *Sym = lookupSymbolCaseAware(S); Sym && Sym->isVariable()) {
+      if (const MCExpr *E = Sym->getVariableValue()) {
+        if (E->evaluateAsAbsolute(V, getStreamer().getAssemblerPtr()))
+          return V;
+      }
+    }
+    return Default;
+  };
 
   switch (Function) {
   default:
     llvm_unreachable("unhandled built-in function");
   case BI_CATSTR: {
-    for (const MCAsmMacroArgument &Arg : A) {
-      for (const AsmToken &Tok : Arg) {
-        if (Tok.is(AsmToken::String)) {
-          Res.append(Tok.getStringContents());
-        } else {
-          Res.append(Tok.getString());
-        }
-      }
+    for (const MCAsmMacroArgument &Arg : A)
+      Res.append(ArgToString(Arg));
+    return false;
+  }
+  case BI_SIZESTR: {
+    std::string S = A.empty() ? std::string() : ArgToString(A[0]);
+    Res = std::to_string(S.size());
+    return false;
+  }
+  case BI_SUBSTR: {
+    if (A.size() < 2)
+      return Error(getTok().getLoc(), "@SubStr requires at least 2 arguments");
+    std::string S = ArgToString(A[0]);
+    int64_t Pos = ArgToInt(A[1], 1);
+    int64_t Len = (A.size() >= 3) ? ArgToInt(A[2], -1) : -1;
+    if (Pos >= 1 && static_cast<size_t>(Pos - 1) < S.size()) {
+      size_t StartIdx = static_cast<size_t>(Pos - 1);
+      size_t Count = (Len < 0) ? StringRef::npos : static_cast<size_t>(Len);
+      Res = StringRef(S).substr(StartIdx, Count).str();
     }
+    return false;
+  }
+  case BI_INSTR: {
+    if (A.size() < 2)
+      return Error(getTok().getLoc(), "@InStr requires at least 2 arguments");
+    int64_t Pos = 1;
+    std::string Haystack, Needle;
+    if (A.size() >= 3) {
+      Pos = ArgToInt(A[0], 1);
+      Haystack = ArgToString(A[1]);
+      Needle = ArgToString(A[2]);
+    } else {
+      Haystack = ArgToString(A[0]);
+      Needle = ArgToString(A[1]);
+    }
+    int64_t Found = 0;
+    if (Pos >= 1 && static_cast<size_t>(Pos - 1) <= Haystack.size()) {
+      size_t Idx = Haystack.find(Needle, static_cast<size_t>(Pos - 1));
+      if (Idx != std::string::npos)
+        Found = static_cast<int64_t>(Idx + 1);
+    }
+    Res = std::to_string(Found);
     return false;
   }
   }
