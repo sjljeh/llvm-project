@@ -3213,9 +3213,13 @@ bool X86AsmParser::parseIntelOperand(OperandVector &Operands, StringRef Name) {
   bool MaybeDirectBranchDest = true;
 
   if (Parser.isParsingMasm()) {
-    bool HasSymbolRef = SM.getSym() && !SM.getSymSubtrahend() && !SM.isAbsSym();
-    if (is64BitMode() && HasSymbolRef &&
-        ((PtrInOperand && !IndexReg) || SM.getElementSize() > 0)) {
+    auto *SymRef = dyn_cast_or_null<MCSymbolRefExpr>(SM.getSym());
+    bool IsNonPlainSpecifier = SymRef && SymRef->getSpecifier() != 0;
+    bool HasSymbolRef = SM.getSym() && !SM.getSymSubtrahend() &&
+                        !SM.isAbsSym() && !IsNonPlainSpecifier;
+    if (is64BitMode() && HasSymbolRef && !BaseReg && !IndexReg &&
+        (PtrInOperand || SM.getElementSize() > 0 ||
+         Name.equals_insensitive("lea"))) {
       DefaultBaseReg = X86::RIP;
     }
     if (IsUnconditionalBranch) {
