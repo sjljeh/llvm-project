@@ -1,0 +1,29 @@
+; RUN: llvm-undname < %s | FileCheck %s
+
+; CHECK-NOT: Invalid mangled name
+
+; Floating-point NTTPs ($A = float, $B = double)
+??$nttp_float@$ADPMAAAAA@@@YAMXZ
+; CHECK: float __cdecl nttp_float<1.500000>(void)
+
+??$nttp_float@$AA@@@YAMXZ
+; CHECK: float __cdecl nttp_float<0.000000>(void)
+
+??$nttp_float@$ALPMAAAAA@@@YAMXZ
+; CHECK: float __cdecl nttp_float<-1.500000>(void)
+
+??$nttp_double@$BEAAJBOLIFBOLIFBP@@@YANXZ
+; CHECK: double __cdecl nttp_double<3.140000>(void)
+
+??$nttp_double@$BA@@@YANXZ
+; CHECK: double __cdecl nttp_double<0.000000>(void)
+
+; Auto NTTPs ($M) with float, double, and reference
+??$nttp_auto_f@$MMADPMAAAAA@@@YAMXZ
+; CHECK: float __cdecl nttp_auto_f<1.500000>(void)
+
+??$nttp_auto_d@$MNBEAAJBOLIFBOLIFBP@@@YANXZ
+; CHECK: double __cdecl nttp_auto_d<3.140000>(void)
+
+??$nttp_auto_ref@$MAEAHE?g@@3HA@@YAHXZ
+; CHECK: int __cdecl nttp_auto_ref<int g>(void)
