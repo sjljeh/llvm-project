@@ -6,6 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "ManifestCompiler.h"
 #include "McUtils.h"
 
 #include "llvm/ADT/DenseMap.h"
@@ -1091,6 +1092,29 @@ int llvm_ms_mc_main(int Argc, char **Argv, const ToolContext &) {
                                     OPT_wd_encoding, OPT_wd_insert)) {
     reportWarning("option '" + A->getSpelling() +
                   "' is not implemented and will be ignored");
+  }
+
+  if (msmc::isManifestInput(FirstInputPath, (*InputBuffer)->getBuffer())) {
+    msmc::ManifestOptions MOpts;
+    MOpts.InputFiles = std::move(Inputs);
+    MOpts.HeaderDir = Args.getLastArgValue(OPT_header_dir, ".").str();
+    MOpts.ResourceDir = Args.getLastArgValue(OPT_resource_dir, ".").str();
+    MOpts.Basename = Args.getLastArgValue(OPT_basename, "").str();
+    MOpts.HeaderExtension = Args.getLastArgValue(OPT_header_extension, "h").str();
+    MOpts.Encoding = Args.getLastArgValue(OPT_codepage, "ansi").str();
+    MOpts.FuncPrefix = Args.getLastArgValue(OPT_func_prefix, "").str();
+    MOpts.RemovePrefix = Args.getLastArgValue(OPT_remove_prefix, "").str();
+    MOpts.ContextSuffix =
+        Args.getLastArgValue(OPT_context_suffix, "ForContext").str();
+    if (Arg *A = Args.getLastArg(OPT_user_mode, OPT_kernel_mode))
+      MOpts.KernelMode = A->getOption().matches(OPT_kernel_mode);
+    MOpts.Callout = Args.hasArg(OPT_callout);
+    MOpts.IncludeBasenameInBin =
+        Args.hasArg(OPT_binary_name) || Args.hasArg(OPT_basename);
+    MOpts.NullTerminate = Args.hasArg(OPT_null_terminate);
+    MOpts.UnicodeInput = UnicodeInput;
+    MOpts.Verbose = Args.hasArg(OPT_verbose);
+    return msmc::compileManifests(MOpts);
   }
 
   if (Inputs.size() != 1)

@@ -1,0 +1,78 @@
+# Regression tests for ETW XML parser safety and edge cases:
+# - Truncated start tag at EOF (no OOB read)
+# - Excessive XML nesting depth (> 256)
+# - Invalid surrogate / NUL character references
+# - Channel value > 255 validation
+# - Multi-whitespace keywords splitting + 64-bit ULL keyword #define
+
+# RUN: rm -rf %t && split-file %s %t
+# RUN: mkdir -p %t/ok
+
+# 1. Truncated start tag at EOF
+# RUN: not llvm-ms-mc -um -h %t -r %t %t/trunc_tag.man 2>&1 | FileCheck %s --check-prefix=ERR-TRUNC
+# ERR-TRUNC: error: {{.*}}unterminated start tag '<instrumentationManifest>'
+
+# 2. Excessive XML nesting depth (> 256)
+# RUN: %python -c "import sys; d = 260; open(sys.argv[1], 'w').write('<a>' * d + '</a>' * d)" %t/deep.man
+# RUN: not llvm-ms-mc -um -h %t -r %t %t/deep.man 2>&1 | FileCheck %s --check-prefix=ERR-DEEP
+# ERR-DEEP: error: {{.*}}XML nesting depth exceeds maximum
+
+# 3. Surrogate and NUL character references rejected
+# RUN: not llvm-ms-mc -um -h %t -r %t %t/surrogate.man 2>&1 | FileCheck %s --check-prefix=ERR-SURR
+# ERR-SURR: error: {{.*}}invalid XML numeric character reference
+# RUN: not llvm-ms-mc -um -h %t -r %t %t/nul_ref.man 2>&1 | FileCheck %s --check-prefix=ERR-NUL
+# ERR-NUL: error: {{.*}}invalid XML numeric character reference
+
+# 4. Channel value > 255 rejected
+# RUN: not llvm-ms-mc -um -h %t -r %t %t/bad_chan.man 2>&1 | FileCheck %s --check-prefix=ERR-CHAN
+# ERR-CHAN: error: {{.*}}invalid channel value '300' for channel 'Test/Op' (must be 0..255)
+
+# 5. Tab/newline-separated keywords & ULL suffix on keyword #define
+# RUN: llvm-ms-mc -um -h %t/ok -r %t/ok %t/kw_ws.man
+# RUN: FileCheck %s --check-prefix=HDR-KW < %t/ok/kw_ws.h
+# HDR-KW: #define KW_NET 0x100000000ULL
+# HDR-KW: #define KW_DISK 0x200000000ULL
+# HDR-KW: const EVENT_DESCRIPTOR EV_BOTH = {0x1, 0x0, 0x0, 0x4, 0x0, 0x0, 0x300000000ULL};
+
+#--- trunc_tag.man
+<instrumentationManifest   
+#--- surrogate.man
+<instrumentationManifest xmlns="http://schemas.microsoft.com/win/2004/08/events">
+  <localization><resources culture="en-US"><stringTable>
+    <string id="S1" value="bad &#xD800; char"/>
+  </stringTable></resources></localization>
+</instrumentationManifest>
+
+#--- nul_ref.man
+<instrumentationManifest xmlns="http://schemas.microsoft.com/win/2004/08/events">
+  <localization><resources culture="en-US"><stringTable>
+    <string id="S1" value="bad &#0; char"/>
+  </stringTable></resources></localization>
+</instrumentationManifest>
+
+#--- bad_chan.man
+<instrumentationManifest xmlns="http://schemas.microsoft.com/win/2004/08/events">
+  <instrumentation><events>
+    <provider name="Test-Prov" guid="{12345678-1234-5678-9ABC-DEF012345678}" symbol="TEST_PROV" resourceFileName="a.exe" messageFileName="a.exe">
+      <channels>
+        <channel name="Test/Op" type="Operational" value="300"/>
+      </channels>
+    </provider>
+  </events></instrumentation>
+</instrumentationManifest>
+
+#--- kw_ws.man
+<instrumentationManifest xmlns="http://schemas.microsoft.com/win/2004/08/events" xmlns:win="http://manifests.microsoft.com/win/2004/08/windows/events">
+  <instrumentation><events>
+    <provider name="Kw-Prov" guid="{12345678-1234-5678-9ABC-DEF012345678}" symbol="KW_PROV" resourceFileName="a.exe" messageFileName="a.exe">
+      <keywords>
+        <keyword name="Net" symbol="KW_NET" mask="0x100000000"/>
+        <keyword name="Disk" symbol="KW_DISK" mask="0x200000000"/>
+      </keywords>
+      <events>
+        <event value="1" symbol="EV_BOTH" level="win:Informational" keywords="Net&#9;
+          Disk"/>
+      </events>
+    </provider>
+  </events></instrumentation>
+</instrumentationManifest>
