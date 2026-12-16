@@ -66,6 +66,8 @@ public:
   bool hadUnresolvedSymbol = false;
   // Raw .cormeta metadata payloads collected for /WINMD merging.
   std::vector<llvm::ArrayRef<uint8_t>> cormetaBlobs;
+  // Raw .idlsym embedded IDL payloads collected for /MIDL processing.
+  std::vector<llvm::ArrayRef<uint8_t>> idlsymBlobs;
   std::int64_t consumedInputsSize = 0;
 
   // When .tls is merged into another section, section-relative relocations

@@ -1,0 +1,74 @@
+# REQUIRES: x86
+# RUN: split-file %s %t.dir && cd %t.dir
+# RUN: llvm-mc -triple=x86_64-windows-msvc -filetype=obj -o plain.obj plain.s
+# RUN: llvm-mc -triple=x86_64-windows-msvc -filetype=obj -o emb.obj emb.s
+
+# 1. /MIDL, /IDLOUT, /TLBOUT, /TLBID on plain object without .idlsym succeed without invoking MIDL.
+# RUN: rm -f plain.dll plain.idl plain.tlb
+# RUN: lld-link /dll /noentry /nodefaultlib /out:plain.dll \
+# RUN:   /midl:@midl.rsp /idlout:plain.idl /tlbout:plain.tlb /tlbid:3 plain.obj
+# RUN: test -f plain.dll
+# RUN: not test -f plain.idl
+# RUN: not test -f plain.tlb
+
+# 2. /TLBID:0 emits LNK4220 warning and defaults to ID 1 (respects /IGNORE:4220 and /WX:4220).
+# RUN: lld-link /dll /noentry /nodefaultlib /out:tlb0.dll /tlbid:0 plain.obj 2>&1 | \
+# RUN:   FileCheck --check-prefix=TLB0-WARN %s
+# TLB0-WARN: warning: LNK4220: /TLBID:0 is invalid; assuming 1
+
+# RUN: lld-link /dll /noentry /nodefaultlib /out:tlb0_ign.dll /tlbid:0 /ignore:4220 plain.obj 2>&1 | \
+# RUN:   FileCheck --allow-empty --check-prefix=TLB0-IGN %s
+# TLB0-IGN-NOT: LNK4220
+
+# RUN: not lld-link /dll /noentry /nodefaultlib /out:tlb0_wx.dll /tlbid:0 /wx:4220 plain.obj 2>&1 | \
+# RUN:   FileCheck --check-prefix=TLB0-ERR %s
+# TLB0-ERR: error: LNK4220: /TLBID:0 is invalid; assuming 1
+
+# 3. /IGNOREIDL skips .idlsym processing, generates no .idl/.tlb, and embeds no TYPELIB resource.
+# RUN: rm -f ign.dll ign.idl ign.tlb
+# RUN: lld-link /dll /noentry /nodefaultlib /out:ign.dll /ignoreidl \
+# RUN:   /idlout:ign.idl /tlbout:ign.tlb emb.obj
+# RUN: test -f ign.dll
+# RUN: not test -f ign.idl
+# RUN: not test -f ign.tlb
+# RUN: llvm-readobj --coff-resources ign.dll | FileCheck --check-prefix=NO-RSRC %s
+# NO-RSRC-NOT: TYPELIB
+
+# 4. Embedded .idlsym -> extracted to /IDLOUT -> compiled by llvm-midl (/MIDL:@midl.rsp) ->
+#    .tlb written to /TLBOUT and embedded into .rsrc as TYPELIB with ID /TLBID:7.
+# RUN: rm -f emb.dll gen.idl gen.tlb
+# RUN: lld-link /dll /noentry /nodefaultlib /out:emb.dll \
+# RUN:   /midl:@midl.rsp /idlout:gen.idl /tlbout:gen.tlb /tlbid:7 emb.obj
+# RUN: test -f gen.idl
+# RUN: test -f gen.tlb
+# RUN: FileCheck --check-prefix=GEN-IDL %s < gen.idl
+# RUN: llvm-readobj --coff-resources emb.dll | FileCheck --check-prefix=RSRC %s
+
+# GEN-IDL: library EmbeddedLib
+# RSRC: Type: TYPELIB [
+# RSRC:   Name: (ID 7) [
+# RSRC:     Language: (ID 1033) [
+
+#--- midl.rsp
+/no_cpp
+
+#--- plain.s
+.text
+.globl fn
+fn:
+  ret
+
+#--- emb.s
+.text
+.globl fn
+fn:
+  ret
+
+.section .idlsym,"ni"
+.ascii "[uuid(99999999-aaaa-bbbb-cccc-dddddddddddd), version(1.0)]\n"
+.ascii "library EmbeddedLib {\n"
+.ascii "  [object, uuid(88888888-9999-aaaa-bbbb-cccccccccccc)]\n"
+.ascii "  interface IEmbedded : IUnknown {\n"
+.ascii "    HRESULT Ping([in] long x);\n"
+.ascii "  };\n"
+.ascii "};\n"
