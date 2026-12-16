@@ -7046,9 +7046,13 @@ static bool canPassInRegisters(Sema &S, CXXRecordDecl *D,
     // how we pass large POD types.
 
     // Note: This permits small classes with nontrivial destructors to be
-    // passed in registers, which is non-conforming.
-    bool isAArch64 = S.Context.getTargetInfo().getTriple().isAArch64();
-    uint64_t TypeSize = isAArch64 ? 128 : 64;
+    // passed in registers, which is non-conforming. On Windows ARM32, MSVC
+    // passes any record with a trivial copy constructor by value (in r0..r3
+    // and/or stack) regardless of size, with the callee destroying it.
+    const llvm::Triple &TT = S.Context.getTargetInfo().getTriple();
+    if (CopyCtorIsTrivial && (TT.isARM() || TT.isThumb()))
+      return true;
+    uint64_t TypeSize = TT.isAArch64() ? 128 : 64;
 
     if (CopyCtorIsTrivial && S.getASTContext().getTypeSize(
                                  S.Context.getCanonicalTagType(D)) <= TypeSize)
@@ -7464,6 +7468,10 @@ void Sema::CheckCompletedCXXClass(Scope *S, CXXRecordDecl *Record) {
       Context.getLangOpts().isCompatibleWith(LangOptions::ClangABI::Ver4);
   TargetInfo::CallingConvKind CCK =
       Context.getTargetInfo().getCallingConvKind(ClangABICompat4);
+  const llvm::Triple &TT = Context.getTargetInfo().getTriple();
+  if (CCK == TargetInfo::CCK_MicrosoftWin64 && (TT.isARM() || TT.isThumb()) &&
+      Context.getLangOpts().isCompatibleWith(LangOptions::ClangABI::Ver23))
+    CCK = TargetInfo::CCK_Default;
   bool CanPass = canPassInRegisters(*this, Record, CCK);
 
   // Do not change ArgPassingRestrictions if it has already been set to

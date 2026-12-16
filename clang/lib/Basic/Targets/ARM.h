@@ -271,6 +271,10 @@ public:
   MicrosoftARMleTargetInfo(const llvm::Triple &Triple,
                            const TargetOptions &Opts);
 
+  CallingConvKind getCallingConvKind(bool ClangABICompat4) const override {
+    return ClangABICompat4 ? CCK_Default : CCK_MicrosoftWin64;
+  }
+
   void getTargetDefines(const LangOptions &Opts,
                         MacroBuilder &Builder) const override;
 };
