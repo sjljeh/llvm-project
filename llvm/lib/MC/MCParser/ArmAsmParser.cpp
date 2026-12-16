@@ -194,6 +194,7 @@ ArmAsmExprContext ArmAsmParserImpl::makeExprContext(bool AllowSymbolic) {
       MacroCallStack.empty() ? CurLoc.LineNo : MacroCallStack.back().LineNo;
   EC.LineNumUpper =
       MacroCallStack.empty() ? CurLoc.LineNo : MacroCallStack.front().LineNo;
+  EC.VarCounter = StorageMapCounter;
 
   EC.LookupSymbol = [this](StringRef Name) -> std::optional<ArmAsmValue> {
     auto It = Symbols.find(Name);
@@ -216,7 +217,212 @@ ArmAsmExprContext ArmAsmParserImpl::makeExprContext(bool AllowSymbolic) {
       return It->second;
     return std::nullopt;
   };
+  EC.LookupLocalLabel = [this](StringRef Ref) -> std::optional<ArmAsmValue> {
+    if (IsPass1)
+      return ArmAsmValue::makeArithmetic(0);
+    std::string Err;
+    auto SymName = resolveNumericLocalLabel(Ref, &Err);
+    if (!SymName)
+      return std::nullopt;
+    MCSymbol *Sym = Ctx.getOrCreateSymbol(*SymName);
+    return ArmAsmValue::makeSymbolic(MCSymbolRefExpr::create(Sym, Ctx));
+  };
   return EC;
+}
+
+bool ArmAsmParserImpl::parseNumericLocalLabelDef(StringRef Label,
+                                                 unsigned &NumOut,
+                                                 StringRef &RoutNameOut) {
+  if (Label.empty() || !isDigit(static_cast<unsigned char>(Label[0])))
+    return false;
+  size_t Pos = 0;
+  while (Pos < Label.size() && isDigit(static_cast<unsigned char>(Label[Pos])))
+    ++Pos;
+  unsigned Num = 0;
+  if (Label.substr(0, Pos).getAsInteger(10, Num) || Num > 99)
+    return false;
+  NumOut = Num;
+  RoutNameOut = Label.substr(Pos);
+  return true;
+}
+
+std::optional<std::string>
+ArmAsmParserImpl::resolveNumericLocalLabel(StringRef Ref,
+                                           std::string *ErrOut) const {
+  if (!Ref.starts_with('%') || Ref.size() < 2)
+    return std::nullopt;
+  size_t Pos = 1;
+  enum class Dir { Both, Forward, Backward };
+  Dir SearchDir = Dir::Both;
+  if (Ref[Pos] == 'F' || Ref[Pos] == 'f') {
+    SearchDir = Dir::Forward;
+    ++Pos;
+  } else if (Ref[Pos] == 'B' || Ref[Pos] == 'b') {
+    SearchDir = Dir::Backward;
+    ++Pos;
+  }
+
+  enum class Level { Default, ThisOnly, AllOutward };
+  Level SearchLevel = Level::Default;
+  if (Pos < Ref.size() && (Ref[Pos] == 'T' || Ref[Pos] == 't')) {
+    SearchLevel = Level::ThisOnly;
+    ++Pos;
+  } else if (Pos < Ref.size() && (Ref[Pos] == 'A' || Ref[Pos] == 'a')) {
+    SearchLevel = Level::AllOutward;
+    ++Pos;
+  }
+
+  size_t NumStart = Pos;
+  while (Pos < Ref.size() && isDigit(static_cast<unsigned char>(Ref[Pos])))
+    ++Pos;
+  if (Pos == NumStart)
+    return std::nullopt;
+
+  unsigned Num = 0;
+  if (Ref.slice(NumStart, Pos).getAsInteger(10, Num) || Num > 99) {
+    if (ErrOut)
+      *ErrOut = "numeric local label must be in range 0..99";
+    return std::nullopt;
+  }
+  StringRef RoutName = Ref.substr(Pos);
+
+  auto MatchesRout = [&](const LocalLabelDef &D) {
+    if (RoutName.empty())
+      return true;
+    if (!D.RoutineName.empty())
+      return D.RoutineName == RoutName;
+    return CurRoutineName == RoutName;
+  };
+
+  auto SearchAtDepth = [&](unsigned Depth) -> std::optional<std::string> {
+    if (SearchDir == Dir::Forward) {
+      for (const auto &D : LocalLabelDefs) {
+        if (D.ScopeID == CurLocalScopeID && D.MacroDepth == Depth &&
+            D.Number == Num && D.EventSeq > CurEventSeq && MatchesRout(D))
+          return D.InternalSymName;
+      }
+      return std::nullopt;
+    }
+    if (SearchDir == Dir::Backward) {
+      for (auto It = LocalLabelDefs.rbegin(), E = LocalLabelDefs.rend();
+           It != E; ++It) {
+        if (It->ScopeID == CurLocalScopeID && It->MacroDepth == Depth &&
+            It->Number == Num && It->EventSeq <= CurEventSeq &&
+            MatchesRout(*It))
+          return It->InternalSymName;
+      }
+      return std::nullopt;
+    }
+    // Dir::Both: backward first, then forward.
+    for (auto It = LocalLabelDefs.rbegin(), E = LocalLabelDefs.rend(); It != E;
+         ++It) {
+      if (It->ScopeID == CurLocalScopeID && It->MacroDepth == Depth &&
+          It->Number == Num && It->EventSeq <= CurEventSeq && MatchesRout(*It))
+        return It->InternalSymName;
+    }
+    for (const auto &D : LocalLabelDefs) {
+      if (D.ScopeID == CurLocalScopeID && D.MacroDepth == Depth &&
+          D.Number == Num && D.EventSeq > CurEventSeq && MatchesRout(D))
+        return D.InternalSymName;
+    }
+    return std::nullopt;
+  };
+
+  if (SearchLevel == Level::ThisOnly)
+    return SearchAtDepth(CurMacroDepth);
+
+  // Search current macro level first, then enclosing levels outward.
+  for (int Depth = static_cast<int>(CurMacroDepth); Depth >= 0; --Depth) {
+    if (auto Found = SearchAtDepth(static_cast<unsigned>(Depth)))
+      return Found;
+  }
+  if (ErrOut)
+    *ErrOut = "undefined local label '" + Ref.str() + "'";
+  return std::nullopt;
+}
+
+std::string ArmAsmParserImpl::rewriteLocalLabelRefsInOperands(
+    StringRef Operands, bool &HadErr) {
+  HadErr = false;
+  std::string Out;
+  Out.reserve(Operands.size());
+  bool InDouble = false;
+  bool InSingle = false;
+  bool InBars = false;
+
+  for (size_t I = 0, E = Operands.size(); I < E;) {
+    char C = Operands[I];
+    if (InDouble) {
+      Out.push_back(C);
+      ++I;
+      if (!Opts.NoEsc && C == '\\' && I < E)
+        Out.push_back(Operands[I++]);
+      else if (C == '"')
+        InDouble = false;
+      continue;
+    }
+    if (InSingle) {
+      Out.push_back(C);
+      ++I;
+      if (!Opts.NoEsc && C == '\\' && I < E)
+        Out.push_back(Operands[I++]);
+      else if (C == '\'')
+        InSingle = false;
+      continue;
+    }
+    if (InBars) {
+      Out.push_back(C);
+      ++I;
+      if (C == '|')
+        InBars = false;
+      continue;
+    }
+    if (C == '"') {
+      InDouble = true;
+      Out.push_back(C);
+      ++I;
+      continue;
+    }
+    if (C == '\'') {
+      InSingle = true;
+      Out.push_back(C);
+      ++I;
+      continue;
+    }
+    if (C == '|' && I + 1 < E && Operands[I + 1] != '|' &&
+        Operands.find('|', I + 1) != StringRef::npos) {
+      InBars = true;
+      Out.push_back(C);
+      ++I;
+      continue;
+    }
+
+    if (C == '%' && I + 1 < E) {
+      char Next = Operands[I + 1];
+      if (Next == 'F' || Next == 'f' || Next == 'B' || Next == 'b' ||
+          isDigit(static_cast<unsigned char>(Next))) {
+        size_t Start = I++;
+        while (I < E &&
+               (isAlnum(static_cast<unsigned char>(Operands[I])) ||
+                Operands[I] == '_'))
+          ++I;
+        StringRef Ref = Operands.slice(Start, I);
+        std::string Err;
+        if (auto Sym = resolveNumericLocalLabel(Ref, &Err)) {
+          Out.append(*Sym);
+          continue;
+        }
+        emitArmError(2023, Err.empty() ? ("undefined local label: " + Ref.str())
+                                       : Err);
+        HadErr = true;
+        return Out;
+      }
+    }
+
+    Out.push_back(C);
+    ++I;
+  }
+  return Out;
 }
 
 bool ArmAsmParserImpl::parseExpression(const MCExpr *&Res, SMLoc &EndLoc) {
@@ -344,7 +550,8 @@ bool ArmAsmParserImpl::checkForValidSection() {
           COFF::IMAGE_SCN_MEM_READ);
   CurAreaName = ".text";
   CurAreaIsCode = true;
-  Out.switchSection(CurSection);
+  if (!IsPass1)
+    Out.switchSection(CurSection);
   return false;
 }
 
@@ -389,18 +596,22 @@ bool ArmAsmParserImpl::parseTargetInstruction(StringRef Label,
                                               StringRef Operands) {
   if (!Label.empty()) {
     checkForValidSection();
-    MCSymbol *Sym = Ctx.getOrCreateSymbol(unquoteArmAsmIdentifier(Label));
-    Out.emitLabel(Sym);
+    emitLabelIfPresent(Label);
   }
-  if (Mnemonic.empty())
+  if (Mnemonic.empty() || IsPass1)
     return false;
 
   checkForValidSection();
 
+  bool LocalErr = false;
+  std::string RewrittenOps = rewriteLocalLabelRefsInOperands(Operands, LocalErr);
+  if (LocalErr)
+    return true;
+
   ActiveLexerStorage = Mnemonic.str();
-  if (!Operands.empty()) {
+  if (!RewrittenOps.empty()) {
     ActiveLexerStorage.push_back(' ');
-    ActiveLexerStorage.append(Operands.data(), Operands.size());
+    ActiveLexerStorage.append(RewrittenOps);
   }
   ActiveLexerStorage.push_back('\n');
 
@@ -460,11 +671,11 @@ bool ArmAsmParserImpl::processLine(StringRef RawLine) {
   }
 
   Rest = Rest.ltrim(" \t");
+  ++CurEventSeq;
   if (Rest.empty()) {
     if (!Label.empty()) {
       checkForValidSection();
-      MCSymbol *Sym = Ctx.getOrCreateSymbol(unquoteArmAsmIdentifier(Label));
-      Out.emitLabel(Sym);
+      emitLabelIfPresent(Label);
     }
     return false;
   }
@@ -489,22 +700,51 @@ bool ArmAsmParserImpl::Run(bool NoInitialTextSection, bool NoFinalize) {
                         ? MainBuf->getBufferIdentifier().str()
                         : Opts.InputFilename;
 
-  emitCommandLineMetadata();
+  auto RunSinglePass = [&](bool Pass1) {
+    IsPass1 = Pass1;
+    ReachedEnd = false;
+    CurSection = nullptr;
+    CurAreaName.clear();
+    CurAreaIsCode = true;
+    CurAreaNoInit = false;
+    CurAreaAlignLog2 = Opts.Is64Bit ? 3 : 2;
+    CurLocalScopeID = 1;
+    CurRoutineName.clear();
+    CurMacroDepth = 0;
+    CurEventSeq = 0;
+    StorageMapCounter = 0;
+    StorageMapBaseReg.clear();
+    StorageMapBaseRegNum = -1;
+    InProc = false;
+    CurProcName.clear();
 
-  StringRef Content = MainBuf->getBuffer();
-  unsigned LineNo = 0;
-  while (!Content.empty() && !ReachedEnd) {
-    ++LineNo;
-    size_t NL = Content.find('\n');
-    StringRef Line = (NL == StringRef::npos) ? Content : Content.slice(0, NL);
-    Content = (NL == StringRef::npos) ? StringRef() : Content.substr(NL + 1);
-    if (Line.ends_with('\r'))
-      Line = Line.drop_back();
+    if (!Pass1)
+      emitCommandLineMetadata();
 
-    CurLoc.LineNo = LineNo;
-    CurLoc.RawLine = Line.str();
-    processLine(Line);
-  }
+    StringRef Content = MainBuf->getBuffer();
+    unsigned LineNo = 0;
+    while (!Content.empty() && !ReachedEnd) {
+      ++LineNo;
+      size_t NL = Content.find('\n');
+      StringRef Line =
+          (NL == StringRef::npos) ? Content : Content.slice(0, NL);
+      Content = (NL == StringRef::npos) ? StringRef() : Content.substr(NL + 1);
+      if (Line.ends_with('\r'))
+        Line = Line.drop_back();
+
+      CurLoc.LineNo = LineNo;
+      CurLoc.RawLine = Line.str();
+      processLine(Line);
+    }
+  };
+
+  // Pass 1: collect forward definitions (EQU, MAP/FIELD, EXPORT, local labels).
+  RunSinglePass(/*Pass1=*/true);
+  if (HadError)
+    return true;
+
+  // Pass 2: emit sections, symbols, data, and instructions to MCStreamer.
+  RunSinglePass(/*Pass1=*/false);
 
   if (!ReachedEnd && !HadError)
     emitArmWarning(4002, "missing END directive at end of file");
