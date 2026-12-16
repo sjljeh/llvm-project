@@ -418,6 +418,7 @@ private:
   StringMap<bool> PublicSymbols;
 
   StringMap<uint64_t> RecordFieldMasks;
+  StringMap<unsigned> RecordFieldWidths;
   StringMap<unsigned> RecordWidths;
 
   struct ProcedureSymbol {
@@ -1882,7 +1883,7 @@ bool MasmParser::parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc,
       Res = MCUnaryExpr::createNot(Res, getContext(), FirstTokenLoc);
       return false;
     }
-    // Parse IMAGEREL operator.
+    // Parse IMAGEREL and SECTIONREL operators.
     if (Identifier.equals_insensitive("imagerel")) {
       if (parsePrimaryExpr(Res, EndLoc, nullptr))
         return true;
@@ -1893,26 +1894,174 @@ bool MasmParser::parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc,
       }
       return Error(FirstTokenLoc, "cannot apply 'imagerel' to this expression");
     }
-    if (Identifier.equals_insensitive("mask")) {
+    if (Identifier.equals_insensitive("sectionrel")) {
+      if (parsePrimaryExpr(Res, EndLoc, nullptr))
+        return true;
+      if (std::optional<uint32_t> Spec = MAI.getSpecifierForName("SECREL32")) {
+        if (const MCExpr *ModifiedRes = applySpecifier(Res, *Spec)) {
+          Res = ModifiedRes;
+          return false;
+        }
+      }
+      return Error(FirstTokenLoc,
+                   "cannot apply 'sectionrel' to this expression");
+    }
+    if (Identifier.equals_insensitive("offset")) {
+      if (parsePrimaryExpr(Res, EndLoc, nullptr))
+        return true;
+      return false;
+    }
+    if (Identifier.equals_insensitive("mask") ||
+        Identifier.equals_insensitive("width")) {
+      bool IsMask = Identifier.equals_insensitive("mask");
+      bool HasParen = parseOptionalToken(AsmToken::LParen);
       SMLoc FieldLoc = getTok().getLoc();
       StringRef Field;
       if (parseIdentifier(Field))
-        return Error(FieldLoc, "expected record or record field after MASK");
+        return Error(FieldLoc,
+                     Twine("expected record or record field after ") +
+                         (IsMask ? "MASK" : "WIDTH"));
+      if (HasParen && parseRParen())
+        return true;
       std::string Key = identifierKey(Field);
-      if (auto Mask = RecordFieldMasks.find(Key);
-          Mask != RecordFieldMasks.end()) {
-        Res = MCConstantExpr::create(Mask->getValue(), getContext());
-      } else if (auto Width = RecordWidths.find(Key);
-                 Width != RecordWidths.end()) {
-        uint64_t RecordMask = Width->getValue() == 64
-                                  ? UINT64_MAX
-                                  : (1ULL << Width->getValue()) - 1;
-        Res = MCConstantExpr::create(RecordMask, getContext());
+      if (IsMask) {
+        if (auto Mask = RecordFieldMasks.find(Key);
+            Mask != RecordFieldMasks.end()) {
+          Res = MCConstantExpr::create(Mask->getValue(), getContext());
+        } else if (auto Width = RecordWidths.find(Key);
+                   Width != RecordWidths.end()) {
+          uint64_t RecordMask = Width->getValue() == 64
+                                    ? UINT64_MAX
+                                    : (1ULL << Width->getValue()) - 1;
+          Res = MCConstantExpr::create(RecordMask, getContext());
+        } else {
+          return Error(FieldLoc, "expected record or record field after MASK");
+        }
       } else {
-        return Error(FieldLoc, "expected record or record field after MASK");
+        if (auto W = RecordFieldWidths.find(Key);
+            W != RecordFieldWidths.end()) {
+          Res = MCConstantExpr::create(W->getValue(), getContext());
+        } else if (auto W = RecordWidths.find(Key); W != RecordWidths.end()) {
+          Res = MCConstantExpr::create(W->getValue(), getContext());
+        } else {
+          return Error(FieldLoc, "expected record or record field after WIDTH");
+        }
       }
       EndLoc = SMLoc::getFromPointer(Field.end());
       return false;
+    }
+    // Parse SIZEOF/SIZE, LENGTHOF/LENGTH, and TYPE operators.
+    if (Identifier.equals_insensitive("sizeof") ||
+        Identifier.equals_insensitive("size") ||
+        Identifier.equals_insensitive("lengthof") ||
+        Identifier.equals_insensitive("length") ||
+        Identifier.equals_insensitive("type")) {
+      bool IsDefinedSym = Variables.contains(identifierKey(Identifier)) ||
+                          KnownType.contains(identifierKey(Identifier));
+      bool FollowedByOperand =
+          getTok().is(AsmToken::Identifier) || getTok().is(AsmToken::LParen);
+      if (!IsDefinedSym || FollowedByOperand) {
+        bool HasParen = parseOptionalToken(AsmToken::LParen);
+        SMLoc TargetLoc = getTok().getLoc();
+        StringRef TargetName;
+        if (parseIdentifier(TargetName))
+          return Error(TargetLoc,
+                       "expected type or symbol after '" + Identifier + "'");
+        if (HasParen && parseRParen())
+          return true;
+
+        AsmTypeInfo TypeInfo;
+        bool IsDataOrField = false;
+        bool Found = false;
+        if (auto It = KnownType.find(identifierKey(TargetName));
+            It != KnownType.end()) {
+          TypeInfo = It->second;
+          IsDataOrField = true;
+          Found = true;
+        } else {
+          AsmFieldInfo FieldInfo;
+          size_t DotPos = TargetName.find(
+              '.', (DotName && TargetName.starts_with(".")) ? 1 : 0);
+          if (DotPos != StringRef::npos && !lookUpField(TargetName, FieldInfo)) {
+            TypeInfo = FieldInfo.Type;
+            IsDataOrField = true;
+            Found = true;
+          } else if (!lookUpType(TargetName, TypeInfo)) {
+            Found = true;
+          }
+        }
+        if (!Found)
+          return Error(TargetLoc, "unknown type or symbol '" + TargetName +
+                                      "' in '" + Identifier + "'");
+
+        uint64_t Val = 0;
+        if (Identifier.equals_insensitive("sizeof") ||
+            Identifier.equals_insensitive("size")) {
+          Val = TypeInfo.Size;
+        } else if (Identifier.equals_insensitive("lengthof") ||
+                   Identifier.equals_insensitive("length")) {
+          if (!IsDataOrField)
+            return Error(TargetLoc, "expected data label or struct field");
+          Val = TypeInfo.Length;
+        } else {
+          Val = TypeInfo.ElementSize;
+        }
+        Res = MCConstantExpr::create(static_cast<int64_t>(Val), getContext());
+        EndLoc = SMLoc::getFromPointer(TargetName.end());
+        return false;
+      }
+    }
+    // Parse LOW/HIGH/LOWWORD/HIGHWORD/LOW32/HIGH32 extraction operators.
+    if (Identifier.equals_insensitive("low") ||
+        Identifier.equals_insensitive("high") ||
+        Identifier.equals_insensitive("lowword") ||
+        Identifier.equals_insensitive("highword") ||
+        Identifier.equals_insensitive("low32") ||
+        Identifier.equals_insensitive("high32")) {
+      bool IsDefinedSym = Variables.contains(identifierKey(Identifier)) ||
+                          KnownType.contains(identifierKey(Identifier));
+      auto CanStartOperand = [&](bool AllowSign) {
+        switch (getTok().getKind()) {
+        case AsmToken::Identifier:
+        case AsmToken::Integer:
+        case AsmToken::LParen:
+        case AsmToken::String:
+        case AsmToken::Dollar:
+        case AsmToken::At:
+          return true;
+        case AsmToken::Plus:
+        case AsmToken::Minus:
+        case AsmToken::Exclaim:
+          return AllowSign;
+        default:
+          return false;
+        }
+      };
+      if (CanStartOperand(/*AllowSign=*/!IsDefinedSym)) {
+        const MCExpr *Operand = nullptr;
+        if (parsePrimaryExpr(Operand, EndLoc, nullptr))
+          return true;
+        int64_t Val = 0;
+        if (!Operand->evaluateAsAbsolute(Val, getStreamer().getAssemblerPtr()))
+          return Error(FirstTokenLoc, "expected constant expression");
+        uint64_t UVal = static_cast<uint64_t>(Val);
+        uint64_t Result = 0;
+        if (Identifier.equals_insensitive("low"))
+          Result = UVal & 0xFF;
+        else if (Identifier.equals_insensitive("high"))
+          Result = (UVal >> 8) & 0xFF;
+        else if (Identifier.equals_insensitive("lowword"))
+          Result = UVal & 0xFFFF;
+        else if (Identifier.equals_insensitive("highword"))
+          Result = (UVal >> 16) & 0xFFFF;
+        else if (Identifier.equals_insensitive("low32"))
+          Result = UVal & 0xFFFFFFFFULL;
+        else
+          Result = (UVal >> 32) & 0xFFFFFFFFULL;
+        Res =
+            MCConstantExpr::create(static_cast<int64_t>(Result), getContext());
+        return false;
+      }
     }
     if (Identifier == "$") {
       if (checkForValidSection())
@@ -4865,6 +5014,7 @@ bool MasmParser::parseDirectiveRecord(StringRef Name, SMLoc NameLoc) {
     uint64_t Mask =
         Field.Width == 64 ? UINT64_MAX : ((1ULL << Field.Width) - 1) << Offset;
     RecordFieldMasks[Key] = Mask;
+    RecordFieldWidths[Key] = Field.Width;
 
     Variable &Var = Variables[Key];
     Var.Name = Field.Name;
