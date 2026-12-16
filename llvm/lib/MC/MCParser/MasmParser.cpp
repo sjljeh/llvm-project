@@ -1717,6 +1717,10 @@ bool MasmParser::Run(bool NoInitialTextSection, bool NoFinalize) {
       TheCondState.Ignore != StartingCondState.Ignore)
     printError(getTok().getLoc(), "unmatched .ifs or .elses");
 
+  if (!StructInProgress.empty())
+    printError(getTok().getLoc(), "unclosed struct or union definition '" +
+                                      StructInProgress.back().Name + "'");
+
   // Close any open PROC contexts before finalizing so unresolved
   // procedure-local references bind to globals.
   while (!ProcedureContexts.empty())
@@ -2898,16 +2902,22 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
     return Error(IDLoc, "unknown directive");
   }
 
-  // We also check if this is allocating memory with user-defined type.
-  auto IDIt = Structs.find(identifierKey(IDVal));
-  if (IDIt != Structs.end())
-    return parseDirectiveStructValue(/*Structure=*/IDIt->getValue(), IDVal,
-                                     IDLoc);
-
   // Non-conditional Microsoft directives sometimes follow their first argument.
   const AsmToken nextTok = getTok();
   const StringRef nextVal = nextTok.getString();
   const SMLoc nextLoc = nextTok.getLoc();
+
+  // We also check if this is allocating memory with user-defined type, unless
+  // this statement is redefining or closing the struct/union itself.
+  if (!nextVal.equals_insensitive("struct") &&
+      !nextVal.equals_insensitive("struc") &&
+      !nextVal.equals_insensitive("union") &&
+      !nextVal.equals_insensitive("ends")) {
+    auto IDIt = Structs.find(identifierKey(IDVal));
+    if (IDIt != Structs.end())
+      return parseDirectiveStructValue(/*Structure=*/IDIt->getValue(), IDVal,
+                                       IDLoc);
+  }
 
   const AsmToken afterNextTok = peekTok();
 
@@ -5140,6 +5150,31 @@ bool MasmParser::parseDirectiveNestedStruct(StringRef Directive,
   return false;
 }
 
+static bool structsMatch(const StructInfo &A, const StructInfo &B) {
+  if (A.IsUnion != B.IsUnion || A.Size != B.Size ||
+      A.Alignment != B.Alignment || A.Fields.size() != B.Fields.size() ||
+      A.FieldsByName.size() != B.FieldsByName.size())
+    return false;
+  for (const auto &Entry : A.FieldsByName) {
+    auto It = B.FieldsByName.find(Entry.getKey());
+    if (It == B.FieldsByName.end() || It->second != Entry.second)
+      return false;
+  }
+  for (size_t I = 0; I < A.Fields.size(); ++I) {
+    const FieldInfo &FA = A.Fields[I];
+    const FieldInfo &FB = B.Fields[I];
+    if (FA.Offset != FB.Offset || FA.SizeOf != FB.SizeOf ||
+        FA.LengthOf != FB.LengthOf || FA.Type != FB.Type ||
+        FA.Contents.FT != FB.Contents.FT)
+      return false;
+    if (FA.Contents.FT == FT_STRUCT &&
+        !structsMatch(FA.Contents.StructInfo.Structure,
+                      FB.Contents.StructInfo.Structure))
+      return false;
+  }
+  return true;
+}
+
 bool MasmParser::parseDirectiveEnds(StringRef Name, SMLoc NameLoc) {
   if (StructInProgress.empty())
     return Error(NameLoc, "ENDS directive without matching STRUC/STRUCT/UNION");
@@ -5153,7 +5188,16 @@ bool MasmParser::parseDirectiveEnds(StringRef Name, SMLoc NameLoc) {
   // and the size of its largest field.
   Structure.Size = llvm::alignTo(
       Structure.Size, std::min(Structure.Alignment, Structure.AlignmentSize));
-  Structs[identifierKey(Name)] = std::move(Structure);
+
+  std::string Key = identifierKey(Name);
+  auto Existing = Structs.find(Key);
+  if (Existing != Structs.end()) {
+    if (!structsMatch(Existing->second, Structure))
+      return Error(NameLoc,
+                   "redefinition of '" + Name + "' with different layout");
+  } else {
+    Structs[Key] = std::move(Structure);
+  }
 
   if (parseEOL())
     return addErrorSuffix(" in ENDS directive");
