@@ -1,0 +1,77 @@
+# RUN: rm -rf %t && split-file %s %t
+# RUN: mkdir -p %t/in %t/dup_in %t/bad_in
+
+# Compile 3 separate MIDL 3.0 .idl files into separate .winmd files.
+# RUN: llvm-midl /winrt /no_cpp /nologo /nomidl /out %t/in /winmd %t/in/a.winmd %t/a.idl
+# RUN: llvm-midl /winrt /no_cpp /nologo /nomidl /I %t /out %t/in /winmd %t/in/b.winmd %t/b.idl
+# RUN: llvm-midl /winrt /no_cpp /nologo /nomidl /I %t /out %t/in /winmd %t/in/c.winmd %t/c.idl
+
+# 1. Merge with -n:1 -> single Contoso.winmd, validating all references with -v.
+# RUN: llvm-mdmerge -v -partial -i %t/in -o %t/out_n1 -n:1
+# RUN: %python -c "import pathlib; d=pathlib.Path(r'%t/out_n1/Contoso.winmd').read_bytes(); print(b'TokenInfo' in d, b'PublicService' in d, b'BadgeView' in d, b'InternalHelper' in d)" | FileCheck %s --check-prefix=N1
+# N1: True True True True
+
+# 2. Merge with /n 2 (slash prefix + space-separated) -> Contoso.Core.winmd + Contoso.UI.winmd.
+# RUN: llvm-mdmerge /v /partial /i:%t/in /o:%t/out_n2 /n 2
+# RUN: %python -c "import pathlib; c=pathlib.Path(r'%t/out_n2/Contoso.Core.winmd').read_bytes(); u=pathlib.Path(r'%t/out_n2/Contoso.UI.winmd').read_bytes(); print(b'TokenInfo' in c, b'PublicService' in c, b'BadgeView' in c, b'BadgeView' in u, b'Contoso.Core' in u)" | FileCheck %s --check-prefix=N2
+# N2: True True False True True
+
+# 3. Merge with -removeInternal -> strips InternalHelper.
+# RUN: llvm-mdmerge -v -partial -removeInternal -i %t/in -o %t/out_noint -n:1
+# RUN: %python -c "import pathlib; d=pathlib.Path(r'%t/out_noint/Contoso.winmd').read_bytes(); print(b'TokenInfo' in d, b'PublicService' in d, b'InternalHelper' in d)" | FileCheck %s --check-prefix=NOINT
+# NOINT: True True False
+
+# 4. Reject duplicate types.
+# RUN: cp %t/in/a.winmd %t/dup_in/a1.winmd
+# RUN: cp %t/in/a.winmd %t/dup_in/a2.winmd
+# RUN: not llvm-mdmerge -rejectDuplicateTypes -i %t/dup_in -o %t/out_dup -n:1 2>&1 | FileCheck %s --check-prefix=DUP
+# DUP: duplicate type definition
+
+# 5. Validation fails when a referenced type is missing (and passes with -metadata_dir).
+# RUN: cp %t/in/c.winmd %t/bad_in/c.winmd
+# RUN: not llvm-mdmerge -v -i %t/bad_in -o %t/out_bad -n:2 2>&1 | FileCheck %s --check-prefix=UNRES
+# UNRES: unresolved type 'Contoso.Core.TokenInfo'
+# RUN: llvm-mdmerge -v -partial -i %t/bad_in -o %t/out_good -metadata_dir:%t/out_n2 -n:2
+
+# 6. Help flag exits 0.
+# RUN: llvm-mdmerge -h | FileCheck %s --check-prefix=HELP
+# HELP: llvm-mdmerge
+
+#--- a.idl
+namespace Contoso.Core
+{
+    struct TokenInfo
+    {
+        Int32 Id;
+        String Label;
+    };
+
+    [internal]
+    runtimeclass InternalHelper
+    {
+        InternalHelper();
+        Int32 Secret();
+    };
+}
+
+#--- b.idl
+import "a.idl";
+namespace Contoso.Core
+{
+    runtimeclass PublicService
+    {
+        PublicService();
+        TokenInfo GetToken();
+    };
+}
+
+#--- c.idl
+import "a.idl";
+namespace Contoso.UI
+{
+    runtimeclass BadgeView
+    {
+        BadgeView();
+        Contoso.Core.TokenInfo CurrentToken { get; set; };
+    };
+}
