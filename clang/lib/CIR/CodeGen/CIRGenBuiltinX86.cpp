@@ -3170,6 +3170,29 @@ CIRGenFunction::emitX86BuiltinExpr(unsigned builtinID, const CallExpr *expr) {
   case X86::BI__stosb:
   case X86::BI__ud2:
   case X86::BI__int2c:
+  case X86::BI_disable:
+  case X86::BI_enable:
+  case X86::BI__halt:
+  case X86::BI__wbinvd:
+  case X86::BI__invlpg:
+  case X86::BI__lidt:
+  case X86::BI__sidt:
+  case X86::BI__readcr0:
+  case X86::BI__readcr2:
+  case X86::BI__readcr3:
+  case X86::BI__readcr4:
+  case X86::BI__readcr8:
+  case X86::BI__writecr0:
+  case X86::BI__writecr2:
+  case X86::BI__writecr3:
+  case X86::BI__writecr4:
+  case X86::BI__writecr8:
+  case X86::BI__readdr:
+  case X86::BI__writedr:
+  case X86::BI__readeflags:
+  case X86::BI__writeeflags:
+  case X86::BI__readmsr:
+  case X86::BI__writemsr:
   case X86::BI__readfsbyte:
   case X86::BI__readfsword:
   case X86::BI__readfsdword:

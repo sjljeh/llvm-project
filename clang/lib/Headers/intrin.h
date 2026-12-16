@@ -337,9 +337,11 @@ static __inline__ void __DEFAULT_FN_ATTRS __stosq(unsigned __int64 *__dst,
 |* Misc
 \*----------------------------------------------------------------------------*/
 #if defined(__i386__) || (defined(__x86_64__) && !defined(__arm64ec__))
+#if !__has_builtin(__halt)
 static __inline__ void __DEFAULT_FN_ATTRS __halt(void) {
   __asm__ volatile("hlt");
 }
+#endif
 
 static __inline__ unsigned char __inbyte(unsigned short port) {
   unsigned char ret;
@@ -637,6 +639,7 @@ _sat_sub_u64(unsigned __int64 __a, unsigned __int64 __b) {
 |* Privileged intrinsics
 \*----------------------------------------------------------------------------*/
 #if defined(__i386__) || (defined(__x86_64__) && !defined(__arm64ec__))
+#if !__has_builtin(__readmsr)
 static __inline__ unsigned __int64 __DEFAULT_FN_ATTRS
 __readmsr(unsigned long __register) {
   // Loads the contents of a 64-bit model specific register (MSR) specified in
@@ -665,6 +668,7 @@ static __inline__ void __DEFAULT_FN_ATTRS
 __writecr3(unsigned __IPTRINT_TYPE__ __cr3_val) {
   __asm__ ("mov {%0, %%cr3|cr3, %0}" : : "r"(__cr3_val) : "memory");
 }
+#endif
 #endif
 
 #ifdef __cplusplus

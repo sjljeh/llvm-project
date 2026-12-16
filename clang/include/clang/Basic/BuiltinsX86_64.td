@@ -28,6 +28,11 @@ let Header = "intrin.h", Languages = "ALL_MS_LANGUAGES", Attributes = [NoThrow, 
   def __faststorefence : X86LibBuiltin<"void()">;
 }
 
+let Header = "intrin.h", Languages = "ALL_MS_LANGUAGES", Attributes = [RequireDeclaration] in {
+  def __readcr8 : X86LibBuiltin<"unsigned long long int()">;
+  def __writecr8 : X86LibBuiltin<"void(unsigned long long int)">;
+}
+
 let Header = "intrin.h", Languages = "ALL_MS_LANGUAGES", Attributes = [NoThrow, Const, RequireDeclaration] in {
   def __shiftleft128 : X86LibBuiltin<"unsigned long long int(unsigned long long int, unsigned long long int, unsigned char)">;
   def __shiftright128 : X86LibBuiltin<"unsigned long long int(unsigned long long int, unsigned long long int, unsigned char)">;

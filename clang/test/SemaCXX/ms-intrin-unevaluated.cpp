@@ -4,6 +4,15 @@
 typedef __SIZE_TYPE__ size_t;
 #include <intrin.h>
 
+#ifdef _M_X64
+static_assert(__is_same(decltype(&__writecr0), void (*)(unsigned __int64)), "");
+static_assert(__is_same(decltype(__writecr0), void(unsigned __int64)), "");
+#else
+static_assert(__is_same(decltype(&__writecr0), void (*)(unsigned int)), "");
+static_assert(__is_same(decltype(__writecr0), void(unsigned int)), "");
+#endif
+
+static_assert(sizeof(&__writecr0) == sizeof(void *), "");
 static_assert(sizeof(&__cpuid) == sizeof(void *), "");
 static_assert(__is_same(decltype(&__cpuid), void (*)(int *, int) noexcept), "");
 static_assert(__is_same(decltype(__cpuid), void(int *, int) noexcept), "");
@@ -13,8 +22,9 @@ static_assert(__is_same(decltype(&_BitScanForward),
 static_assert(__is_same(decltype(&_InterlockedIncrement),
                         long (*)(long volatile *) noexcept),
               "");
+static_assert(__is_same(decltype(&_disable), void (*)()), "");
 
 void evaluated_address_rejected() {
-  auto p = &__cpuid; // expected-error {{builtin functions must be directly called}}
+  auto p = &__writecr0; // expected-error {{builtin functions must be directly called}}
   (void)p;
 }
