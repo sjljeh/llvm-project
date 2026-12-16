@@ -5018,6 +5018,19 @@ bool X86AsmParser::matchAndEmitIntelInstruction(
     MCStreamer &Out, uint64_t &ErrorInfo, bool MatchingInlineAsm) {
   X86Operand &Op = static_cast<X86Operand &>(*Operands[0]);
   SMRange EmptyRange;
+  // In MASM, 'ret 0' / 'retn 0' / 'retf 0' encode as 1-byte 'ret' (0xC3) /
+  // 'retf' (0xCB), matching ml.exe and ml64.exe.
+  if (getParser().isParsingMasm() && Operands.size() == 2 && Op.isToken() &&
+      (Op.getToken().equals_insensitive("ret") ||
+       Op.getToken().equals_insensitive("retn") ||
+       Op.getToken().equals_insensitive("retf"))) {
+    const auto &ImmOp = static_cast<const X86Operand &>(*Operands[1]);
+    if (ImmOp.isImm()) {
+      if (const auto *CE = dyn_cast<MCConstantExpr>(ImmOp.getImm());
+          CE && CE->getValue() == 0)
+        Operands.pop_back();
+    }
+  }
   // In 16-bit mode, if data32 is specified, temporarily switch to 32-bit mode
   // when matching the instruction. The mode must be restored before the
   // instruction is emitted, or the 32-bit form loses its 0x66 prefix.
