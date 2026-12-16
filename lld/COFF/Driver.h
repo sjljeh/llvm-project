@@ -174,6 +174,9 @@ private:
   // Merge collected .cormeta/.winmdobj metadata into a .winmd file (/WINMD).
   void emitWinMD(const llvm::opt::InputArgList &args);
 
+  // Extract embedded IDL (.idlsym), invoke MIDL, and embed TYPELIB resource.
+  void processEmbeddedIDL(StringRef argv0);
+
   void convertResources();
 
   void maybeExportMinGWSymbols(const llvm::opt::InputArgList &args);

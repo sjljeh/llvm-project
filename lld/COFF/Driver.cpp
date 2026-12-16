@@ -1115,6 +1115,15 @@ static std::string createResponseFile(const opt::InputArgList &args,
     case OPT_winmdkeyfile:
       os << arg->getSpelling() << quote(rewritePath(arg->getValue())) << '\n';
       break;
+    case OPT_midl: {
+      StringRef val = arg->getValue();
+      if (val.starts_with("@"))
+        os << arg->getSpelling() << '@' << quote(rewritePath(val.drop_front()))
+           << '\n';
+      else
+        os << toString(*arg) << '\n';
+      break;
+    }
     case OPT_base: {
       StringRef val = arg->getValue();
       if (val.starts_with("@")) {
@@ -1139,11 +1148,13 @@ static std::string createResponseFile(const opt::InputArgList &args,
          << quote(rewritePath(nameFile.second)) << '\n';
       break;
     }
+    case OPT_idlout:
     case OPT_implib:
     case OPT_manifestfile:
     case OPT_pdb:
     case OPT_pdbstripped:
     case OPT_out:
+    case OPT_tlbout:
     case OPT_winmdfile:
       os << arg->getSpelling() << sys::path::filename(arg->getValue()) << "\n";
       break;
@@ -2306,6 +2317,27 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     config->winmdKeyFile = arg->getValue();
   if (auto *arg = args.getLastArg(OPT_winmdkeycontainer))
     config->winmdKeyContainer = arg->getValue();
+
+  // Handle /ignoreidl, /idlout, /tlbout, /tlbid, /midl.
+  config->ignoreIDL = args.hasArg(OPT_ignoreidl);
+  if (auto *arg = args.getLastArg(OPT_idlout))
+    config->idlOut = arg->getValue();
+  if (auto *arg = args.getLastArg(OPT_tlbout))
+    config->tlbOut = arg->getValue();
+  if (auto *arg = args.getLastArg(OPT_tlbid)) {
+    StringRef s = arg->getValue();
+    uint32_t id = 0;
+    if (s.getAsInteger(0, id) || id > 65535) {
+      Err(ctx) << "/tlbid: invalid argument: " << s;
+    } else if (id == 0) {
+      Warn(ctx, 4220) << "LNK4220: /TLBID:0 is invalid; assuming 1";
+      config->tlbID = 1;
+    } else {
+      config->tlbID = static_cast<uint16_t>(id);
+    }
+  }
+  for (auto *arg : args.filtered(OPT_midl))
+    config->midlArgs.push_back(arg->getValue());
 
   // Handle /machine
   {
@@ -3736,6 +3768,9 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // Handle /print-symbol-order.
   if (auto *arg = args.getLastArg(OPT_print_symbol_order))
     config->printSymbolOrder = arg->getValue();
+
+  // Process attribute-generated embedded IDL (.idlsym) unless /ignoreidl.
+  processEmbeddedIDL(argsArr[0]);
 
   // Needs to happen after the last call to addFile().
   convertResources();
