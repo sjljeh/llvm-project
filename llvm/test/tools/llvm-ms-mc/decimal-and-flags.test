@@ -1,0 +1,132 @@
+# RUN: rm -rf %t && split-file %s %t && mkdir -p %t/d %t/ob10 %t/d_ob16 %t/d_td %t/z %t/comb %t/cu8 %t/upper
+
+# -d sets default OutputBase=10 and formats high-bit-set IDs as signed int32_t.
+# RUN: llvm-ms-mc -d -h %t/d -r %t/d %t/dec.mc
+# RUN: FileCheck %s --check-prefix=D_ONLY --input-file=%t/d/dec.h
+
+# D_ONLY: #define FAC_MY                           16
+# D_ONLY: #define SEV_OK                           0
+# D_ONLY: #define SEV_ERR                          3
+# D_ONLY: #define M_OK                             1048577L
+# D_ONLY: #define M_ERR                            -1072693246L
+
+# OutputBase=10 without -d uses hex for facility/severity and signed decimal for IDs.
+# RUN: llvm-ms-mc -h %t/ob10 -r %t/ob10 %t/ob10.mc
+# RUN: FileCheck %s --check-prefix=OB10 --input-file=%t/ob10/ob10.h
+
+# OB10: #define FAC_MY                           0x10
+# OB10: #define M_OK                             1048577L
+# OB10: #define M_ERR                            -1072693246L
+
+# OutputBase=16 overrides -d for message IDs while keeping decimal facility defines.
+# RUN: llvm-ms-mc -d -h %t/d_ob16 -r %t/d_ob16 %t/ob16.mc
+# RUN: FileCheck %s --check-prefix=D_OB16 --input-file=%t/d_ob16/ob16.h
+
+# D_OB16: #define FAC_MY                           16
+# D_OB16: #define M_ERR                            0xC0100002L
+
+# MessageIdTypedef + -d formats negative decimal inside the cast.
+# RUN: llvm-ms-mc -d -h %t/d_td -r %t/d_td %t/td.mc
+# RUN: FileCheck %s --check-prefix=D_TD --input-file=%t/d_td/td.h
+
+# D_TD: #define M1                               ((DWORD)-1073741823L)
+
+# -z <basename> implies -b for .bin filenames and .rc references.
+# RUN: llvm-ms-mc -z custom -h %t/z -r %t/z %t/simple.mc
+# RUN: FileCheck %s --check-prefix=Z_RC --input-file=%t/z/custom.rc
+# RUN: %python -c "import pathlib; assert (pathlib.Path(r'%t/z/custom_MSG00001.bin')).exists(); assert not (pathlib.Path(r'%t/z/MSG00001.bin')).exists()"
+
+# Z_RC:      LANGUAGE 0x9,0x1
+# Z_RC-NEXT: 1 11 "custom_MSG00001.bin"
+
+# Combined short flags (-cn, -do, /cn) and combined -cU8.
+# RUN: llvm-ms-mc -do -cn -h %t/comb -r %t/comb %t/simple.mc
+# RUN: FileCheck %s --check-prefix=COMB_H --input-file=%t/comb/simple.h
+# RUN: %python -c "import pathlib; print(pathlib.Path(r'%t/comb/MSG00001.bin').read_bytes().hex())" | FileCheck %s --check-prefix=COMB_BIN
+
+# COMB_H: |S|R|C|N|r|    Facility         |               Code            |
+# COMB_H: #define M1                               536870913L
+# COMB_BIN: 010000000100002001000020100000000c0001004800690000000000
+
+# RUN: llvm-ms-mc -cU8n -h %t/cu8 -r %t/cu8 %t/simple.mc
+# RUN: FileCheck %s --check-prefix=CU8_H --input-file=%t/cu8/simple.h
+# RUN: %python -c "import pathlib; print(pathlib.Path(r'%t/cu8/MSG00001.bin').read_bytes().hex())" | FileCheck %s --check-prefix=CU8_BIN
+
+# CU8_H: #define M1                               0x20000001L
+# CU8_BIN: 010000000100002001000020100000000800020048690000
+
+# Case-insensitive switches (-C, -D, -B, -N, -O, -V, -H, -R, -Z, -E, -M, -X, -CP).
+# RUN: llvm-ms-mc -C -D -B -N -O -V -H %t/upper -R %t/upper -X %t/upper -Z upbase -E hpp -M 10 -CP utf-16 %t/simple.mc | FileCheck %s --check-prefix=UPPER_V
+# RUN: %python -c "import pathlib; bom = bytes([0xff, 0xfe]); h = pathlib.Path(r'%t/upper/upbase.hpp').read_bytes(); d = pathlib.Path(r'%t/upper/upbase.dbg').read_bytes(); r = pathlib.Path(r'%t/upper/upbase.rc').read_bytes(); assert h.startswith(bom) and d.startswith(bom) and r.startswith(bom); assert (pathlib.Path(r'%t/upper/upbase_MSG00001.bin')).exists()"
+
+# UPPER_V: MC: Compiling
+
+#--- dec.mc
+FacilityNames=(
+    MyFac=0x10:FAC_MY
+)
+SeverityNames=(
+    Success=0x0:SEV_OK
+    Error=0x3:SEV_ERR
+)
+MessageId=1
+Facility=MyFac
+Severity=Success
+SymbolicName=M_OK
+Language=English
+OK
+.
+MessageId=2
+Severity=Error
+SymbolicName=M_ERR
+Language=English
+ERR
+.
+
+#--- ob10.mc
+OutputBase=10
+FacilityNames=(
+    MyFac=0x10:FAC_MY
+)
+MessageId=1
+Facility=MyFac
+Severity=Success
+SymbolicName=M_OK
+Language=English
+OK
+.
+MessageId=2
+Severity=Error
+SymbolicName=M_ERR
+Language=English
+ERR
+.
+
+#--- ob16.mc
+OutputBase=16
+FacilityNames=(
+    MyFac=0x10:FAC_MY
+)
+MessageId=2
+Facility=MyFac
+Severity=Error
+SymbolicName=M_ERR
+Language=English
+ERR
+.
+
+#--- td.mc
+MessageIdTypedef=DWORD
+MessageId=1
+Severity=Error
+SymbolicName=M1
+Language=English
+Hi
+.
+
+#--- simple.mc
+MessageId=1
+SymbolicName=M1
+Language=English
+Hi
+.
