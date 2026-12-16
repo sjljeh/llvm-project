@@ -95,6 +95,10 @@ public:
   virtual std::optional<ArmAsmBasedField>
   lookUpBasedField(StringRef Name) const = 0;
 
+  /// Emit a numbered Microsoft ARMASM warning (Axxxx), respecting -nowarn,
+  /// -ignore, and warnings-as-errors.
+  virtual bool emitArmWarning(unsigned Code, const Twine &Msg) = 0;
+
   /// Strip outer vertical-bar quoting (`|foo|` -> `foo`) if present.
   LLVM_ABI static StringRef unquoteIdentifier(StringRef Name);
 };

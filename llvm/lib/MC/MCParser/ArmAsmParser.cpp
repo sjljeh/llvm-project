@@ -235,6 +235,14 @@ ArmAsmExprContext ArmAsmParserImpl::makeExprContext(bool AllowSymbolic) {
       return static_cast<int64_t>(It->second.Number);
     return std::nullopt;
   };
+  EC.LookupPC = [this]() -> std::optional<ArmAsmValue> {
+    if (IsPass1)
+      return ArmAsmValue::makeArithmetic(0);
+    if (LastEmitSym)
+      return ArmAsmValue::makeSymbolic(
+          MCSymbolRefExpr::create(LastEmitSym, Ctx));
+    return std::nullopt;
+  };
   EC.LookupLocalLabel = [this](StringRef Ref) -> std::optional<ArmAsmValue> {
     if (IsPass1)
       return ArmAsmValue::makeArithmetic(0);
@@ -457,6 +465,7 @@ bool ArmAsmParserImpl::parseExpression(const MCExpr *&Res, SMLoc &EndLoc) {
   // Stop at top-level comma, closing bracket/paren/brace, or comment.
   size_t ExprEnd = 0;
   int ParenDepth = 0;
+  int BraceDepth = 0;
   bool InDouble = false;
   bool InSingle = false;
   bool InBars = false;
@@ -500,9 +509,14 @@ bool ArmAsmParserImpl::parseExpression(const MCExpr *&Res, SMLoc &EndLoc) {
       if (ParenDepth == 0)
         break;
       --ParenDepth;
-    } else if (ParenDepth == 0 &&
-               (C == ',' || C == ']' || C == '}' || C == ';' || C == '\n' ||
-                C == '\r')) {
+    } else if (C == '{') {
+      ++BraceDepth;
+    } else if (C == '}') {
+      if (BraceDepth == 0)
+        break;
+      --BraceDepth;
+    } else if (ParenDepth == 0 && BraceDepth == 0 &&
+               (C == ',' || C == ']' || C == ';' || C == '\n' || C == '\r')) {
       break;
     }
   }
@@ -659,7 +673,7 @@ int64_t ArmAsmParserImpl::measureInstructionSize(StringRef Mnemonic,
     unsigned SavedWarnings = WarningCount;
     SuppressDiagnostics = true;
 
-    ActiveLexerStorage = Mnemonic.str();
+    ActiveLexerStorage = Mnemonic.lower();
     if (!Operands.empty()) {
       ActiveLexerStorage.push_back(' ');
       ActiveLexerStorage.append(Operands.data(), Operands.size());
@@ -721,7 +735,7 @@ bool ArmAsmParserImpl::parseTargetInstruction(StringRef Label,
   if (LocalErr)
     return true;
 
-  ActiveLexerStorage = Mnemonic.str();
+  ActiveLexerStorage = Mnemonic.lower();
   if (!RewrittenOps.empty()) {
     ActiveLexerStorage.push_back(' ');
     ActiveLexerStorage.append(RewrittenOps);
@@ -740,13 +754,14 @@ bool ArmAsmParserImpl::parseTargetInstruction(StringRef Label,
   if (parseIdentifier(Name))
     return emitArmError(2034, "unknown opcode: " + Mnemonic);
 
+  LastEmitSym = Ctx.createTempSymbol();
+  Out.emitLabel(LastEmitSym);
+
   if (getTargetParser().parseInstruction(Info, Name, IDLoc, ParsedOperands))
     return true;
 
   unsigned Opcode = 0;
   uint64_t ErrorInfo = 0;
-  LastEmitSym = Ctx.createTempSymbol();
-  Out.emitLabel(LastEmitSym);
   if (getTargetParser().matchAndEmitInstruction(IDLoc, Opcode, ParsedOperands,
                                                 Out, ErrorInfo,
                                                 /*MatchingInlineAsm=*/false))
