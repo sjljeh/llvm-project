@@ -1,0 +1,24 @@
+; REQUIRES: libxml2
+; RUN: rm -rf %t && split-file %s %t
+; RUN: llvm-mt -nologo -manifest %t/in.manifest -canonicalize -out:%t/out.manifest
+; RUN: FileCheck %s < %t/out.manifest
+
+; CHECK:      <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+; CHECK-NEXT: <assembly xmlns="urn:schemas-microsoft-com:asm.v1" xmlns:asmv2="urn:schemas-microsoft-com:asm.v2" manifestVersion="1.0"><assemblyIdentity name="CanonTest" type="win32" version="1.0.0.0"></assemblyIdentity><file hash="0a0a9f2a6772942557ab5355d76af442f8f65e01" hashalg="SHA1" name="foo.bin"><asmv2:hash xmlns:dsig="http://www.w3.org/2000/09/xmldsig#"><dsig:Transforms><dsig:Transform Algorithm="urn:schemas-microsoft-com:HashTransforms.Identity"></dsig:Transform></dsig:Transforms><dsig:DigestMethod Algorithm="http://www.w3.org/2000/09/xmldsig#sha1"></dsig:DigestMethod><dsig:DigestValue>CgqfKmdylCVXq1NV12r0Qvj2XgE=</dsig:DigestValue></asmv2:hash></file></assembly>
+
+;--- in.manifest
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!-- top comment should be stripped -->
+<assembly manifestVersion="1.0" xmlns:asmv2="urn:schemas-microsoft-com:asm.v2" xmlns="urn:schemas-microsoft-com:asm.v1">
+  <!-- inner comment -->
+  <assemblyIdentity version="1.0.0.0" type="win32" name="CanonTest"/>
+  <file name="foo.bin" hashalg="SHA1" hash="0a0a9f2a6772942557ab5355d76af442f8f65e01">
+    <asmv2:hash xmlns:dsig="http://www.w3.org/2000/09/xmldsig#">
+      <dsig:Transforms>
+        <dsig:Transform Algorithm="urn:schemas-microsoft-com:HashTransforms.Identity"/>
+      </dsig:Transforms>
+      <dsig:DigestMethod Algorithm="http://www.w3.org/2000/09/xmldsig#sha1"/>
+      <dsig:DigestValue>CgqfKmdylCVXq1NV12r0Qvj2XgE=</dsig:DigestValue>
+    </asmv2:hash>
+  </file>
+</assembly>

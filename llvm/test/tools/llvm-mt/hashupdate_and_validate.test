@@ -1,0 +1,93 @@
+; REQUIRES: libxml2
+; RUN: rm -rf %t && split-file %s %t
+; RUN: mkdir -p %t/files
+; RUN: %python -c "import sys; open(sys.argv[1], 'wb').write(b'hello world')" %t/files/a.bin
+
+; 1. -hashupdate:<dir> computes SHA1 hex + <asmv2:hash> base64 and overwrites hashalg="SHA256" to "SHA1".
+; RUN: llvm-mt -nologo -manifest %t/in.manifest -hashupdate:%t/files -makecdfs -out:%t/hashed.manifest
+; RUN: FileCheck %s --check-prefix=HASHED < %t/hashed.manifest
+; RUN: FileCheck %s --check-prefix=CDF < %t/hashed.manifest.cdf
+
+; 2. -hashupdate (no dir) defaults to parent directory of -out:.
+; RUN: llvm-mt -nologo -manifest %t/in.manifest -hashupdate -out:%t/files/default_dir.manifest
+; RUN: FileCheck %s --check-prefix=HASHED < %t/files/default_dir.manifest
+
+; 3. -validate_file_hashes:<dir> succeeds in read-only mode (no -out: needed) and does not modify file.
+; RUN: cp %t/hashed.manifest %t/hashed_orig.manifest
+; RUN: llvm-mt -nologo -manifest %t/hashed.manifest -validate_file_hashes:%t/files | FileCheck %s --check-prefix=VAL-OK
+; RUN: cmp %t/hashed.manifest %t/hashed_orig.manifest
+
+; 4. Negative validation cases: bad hash, uppercase hex, unknown alg, tampered DigestValue, missing file.
+; RUN: not llvm-mt -nologo -manifest %t/bad_hash.manifest -validate_file_hashes:%t/files 2>&1 | FileCheck %s --check-prefix=ERR-MISMATCH
+; RUN: not llvm-mt -nologo -manifest %t/upper_hash.manifest -validate_file_hashes:%t/files 2>&1 | FileCheck %s --check-prefix=ERR-FMT
+; RUN: not llvm-mt -nologo -manifest %t/sha256_alg.manifest -validate_file_hashes:%t/files 2>&1 | FileCheck %s --check-prefix=ERR-ALG
+; RUN: not llvm-mt -nologo -manifest %t/bad_dsig.manifest -validate_file_hashes:%t/files 2>&1 | FileCheck %s --check-prefix=ERR-DSIG
+; RUN: not llvm-mt -nologo -manifest %t/missing_file.manifest -hashupdate:%t/files -out:%t/never.manifest 2>&1 | FileCheck %s --check-prefix=ERR-MISS
+
+; SHA1("hello world") = 2aae6c35c94fcfb415dbe95f408b9ce91ee846ed, base64 = Kq5sNclPz7QV2+lfQIuc6R7oRu0=
+; HASHED: <file name="a.bin" hashalg="SHA1" hash="2aae6c35c94fcfb415dbe95f408b9ce91ee846ed">
+; HASHED: <asmv2:hash xmlns:asmv2="urn:schemas-microsoft-com:asm.v2" xmlns:dsig="http://www.w3.org/2000/09/xmldsig#">
+; HASHED: <dsig:Transform Algorithm="urn:schemas-microsoft-com:HashTransforms.Identity"/>
+; HASHED: <dsig:DigestMethod Algorithm="http://www.w3.org/2000/09/xmldsig#sha1"/>
+; HASHED: <dsig:DigestValue>Kq5sNclPz7QV2+lfQIuc6R7oRu0=</dsig:DigestValue>
+
+; CDF: [CatalogHeader]
+; CDF-NEXT: Name=hashed.cat
+; CDF-NEXT: ResultDir=
+; CDF: [CatalogFiles]
+; CDF-NEXT: <HASH>hashed.manifest=hashed.manifest
+; CDF-NEXT: hashed.manifest=hashed.manifest
+
+; VAL-OK: All hashes of <file> elements verified to be valid.
+; ERR-MISMATCH: hash mismatch for <file> name="a.bin"
+; ERR-FMT: invalid SHA1 hash format for <file> name="a.bin"
+; ERR-ALG: Unknown Hash Algorithm 'SHA256' for <file> name="a.bin"
+; ERR-DSIG: XMLDSig DigestValue mismatch for <file> name="a.bin"
+; ERR-MISS: Failed to hash file "nope.bin"
+
+;--- in.manifest
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity name="HashTest" version="1.0.0.0" type="win32"/>
+  <file name="a.bin" hashalg="SHA256"/>
+</assembly>
+
+;--- bad_hash.manifest
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity name="HashTest" version="1.0.0.0" type="win32"/>
+  <file name="a.bin" hashalg="SHA1" hash="0000000000000000000000000000000000000000"/>
+</assembly>
+
+;--- upper_hash.manifest
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity name="HashTest" version="1.0.0.0" type="win32"/>
+  <file name="a.bin" hashalg="SHA1" hash="2AAE6C35C94FCFB415DBE95F408B9CE91EE846ED"/>
+</assembly>
+
+;--- sha256_alg.manifest
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity name="HashTest" version="1.0.0.0" type="win32"/>
+  <file name="a.bin" hashalg="SHA256" hash="2aae6c35c94fcfb415dbe95f408b9ce91ee846ed"/>
+</assembly>
+
+;--- bad_dsig.manifest
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity name="HashTest" version="1.0.0.0" type="win32"/>
+  <file name="a.bin" hashalg="SHA1" hash="2aae6c35c94fcfb415dbe95f408b9ce91ee846ed">
+    <asmv2:hash xmlns:asmv2="urn:schemas-microsoft-com:asm.v2" xmlns:dsig="http://www.w3.org/2000/09/xmldsig#">
+      <dsig:DigestMethod Algorithm="http://www.w3.org/2000/09/xmldsig#sha1"/>
+      <dsig:DigestValue>AAAAAAAAAAAAAAAAAAAAAAAAAAA=</dsig:DigestValue>
+    </asmv2:hash>
+  </file>
+</assembly>
+
+;--- missing_file.manifest
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity name="HashTest" version="1.0.0.0" type="win32"/>
+  <file name="nope.bin"/>
+</assembly>

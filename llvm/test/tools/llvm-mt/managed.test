@@ -1,0 +1,236 @@
+; REQUIRES: libxml2
+; RUN: rm -rf %t && split-file %s %t
+; RUN: %python %t/make_asm.py %t/DemoAsm.dll
+
+; Default: emits assemblyIdentity (with publicKeyToken & msil), clrClass, clrSurrogate, file, and dependency.
+; RUN: llvm-mt -nologo -managedassemblyname:%t/DemoAsm.dll -out:%t/default.manifest 2>%t/warn.txt
+; RUN: FileCheck %s --check-prefix=DEF < %t/default.manifest
+; RUN: FileCheck %s --check-prefix=WARN < %t/warn.txt
+
+; -nodependency omits <dependency>.
+; RUN: llvm-mt -nologo -managedassemblyname:%t/DemoAsm.dll -nodependency -out:%t/nodep.manifest 2>/dev/null
+; RUN: FileCheck %s --check-prefix=NODEP < %t/nodep.manifest
+
+; -category emits Microsoft.COM.ProgId, Microsoft.CLR.Class, and Microsoft.CLR.Surrogate category blocks.
+; RUN: llvm-mt -nologo -managedassemblyname:%t/DemoAsm.dll -category -out:%t/cat.manifest 2>/dev/null
+; RUN: FileCheck %s --check-prefix=CAT < %t/cat.manifest
+
+; DEF: <assemblyIdentity name="DemoAsm" version="1.2.3.4" publicKeyToken="{{([0-9a-f]{16})}}" processorArchitecture="msil"/>
+; DEF: <clrClass clsid="{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}" progid="Demo.CustomProgId" threadingModel="Both" name="Demo.ExplicitClass" runtimeVersion="v4.0.30319"/>
+; DEF: <clrClass clsid="{{(\{[0-9A-F]{8}-[0-9A-F]{4}-3[0-9A-F]{3}-[89AB][0-9A-F]{3}-[0-9A-F]{12}\})}}" progid="Demo.ExplicitClass+NestedPub" threadingModel="Both" name="Demo.ExplicitClass+NestedPub" runtimeVersion="v4.0.30319"/>
+; DEF: <clrSurrogate clsid="{{(\{[0-9A-F]{8}-[0-9A-F]{4}-3[0-9A-F]{3}-[89AB][0-9A-F]{3}-[0-9A-F]{12}\})}}" name="Demo.MyStruct"/>
+; DEF-NOT: HiddenClass
+; DEF-NOT: AbstractClass
+; DEF-NOT: IMyIface
+; DEF: <file name="DemoAsm.dll" hashalg="SHA1"/>
+; DEF: <dependency>
+; DEF: <assemblyIdentity name="mscorlib" version="4.0.0.0" publicKeyToken="b77a5c561934e089"/>
+
+; WARN: Explicit guid not defined for type 'Demo.ExplicitClass+NestedPub'
+; WARN: Explicit guid not defined for type 'Demo.MyStruct'
+
+; NODEP: <assemblyIdentity name="DemoAsm"
+; NODEP: <file name="DemoAsm.dll" hashalg="SHA1"/>
+; NODEP-NOT: <dependency>
+
+; CAT: <clrClass clsid="{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}" progid="Demo.CustomProgId" threadingModel="Both" name="Demo.ExplicitClass" runtimeVersion="v4.0.30319"/>
+; CAT: <category identity="Microsoft.COM.ProgId,version=1.0.0.0" subcategory="Demo.CustomProgId">
+; CAT: <progidData clsid="{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}"/>
+; CAT: <category identity="Microsoft.CLR.Class,version=1.0.0.0" subcategory="{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}">
+; CAT: <clrClassData clsid="{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}" progid="Demo.CustomProgId" threadingModel="Both" name="Demo.ExplicitClass" runtimeVersion="v4.0.30319"/>
+; CAT: <clrClassData{{.*}}progid="Demo.ExplicitClass+NestedPub"{{.*}}name="NestedPub"
+; CAT: <category identity="Microsoft.CLR.Surrogate,version=1.0.0.0"
+; CAT: <clrSurrogateData name="Demo.MyStruct"/>
+
+;--- make_asm.py
+import struct, sys
+
+# Minimal ECMA-335 PE32 container with BSJB metadata testing Assembly, AssemblyRef,
+# TypeDef, NestedClass, TypeRef, MemberRef, and CustomAttribute tables.
+class StrHeap:
+    def __init__(self):
+        self.buf = bytearray(b'\x00')
+        self.map = {'': 0}
+    def add(self, s):
+        if s in self.map:
+            return self.map[s]
+        off = len(self.buf)
+        self.buf += s.encode('utf-8') + b'\x00'
+        self.map[s] = off
+        return off
+
+class BlobHeap:
+    def __init__(self):
+        self.buf = bytearray(b'\x00')
+    def add(self, data):
+        off = len(self.buf)
+        n = len(data)
+        assert n < 0x80
+        self.buf.append(n)
+        self.buf += data
+        return off
+
+def ser_string_blob(s):
+    b = s.encode('utf-8')
+    return struct.pack('<HB', 0x0001, len(b)) + b + struct.pack('<H', 0)
+
+def bool_blob(v):
+    return struct.pack('<HBH', 0x0001, 1 if v else 0, 0)
+
+sh = StrHeap()
+bh = BlobHeap()
+gh = bytearray(16)
+
+# Coded index encoders (small tables, 16-bit indices)
+def tdor(tbl, row): return (row << 2) | {0x02: 0, 0x01: 1}[tbl]
+def res_scope(tbl, row): return (row << 2) | {0x23: 2}[tbl]
+def mrp(tbl, row): return (row << 3) | {0x01: 1}[tbl]
+def hca(tbl, row): return (row << 5) | {0x02: 3, 0x20: 14}[tbl]
+def cat(tbl, row): return (row << 3) | {0x0A: 3}[tbl]
+
+# Table 0x00: Module (1 row)
+mod_rows = [struct.pack('<HHHHH', 0, sh.add('DemoAsm.dll'), 1, 0, 0)]
+
+# Table 0x23: AssemblyRef (1 row: mscorlib 4.0.0.0 pkt=b77a5c561934e089)
+pkt_mscorlib = bh.add(bytes.fromhex('b77a5c561934e089'))
+asmref_rows = [struct.pack('<HHHHIHHHH', 4, 0, 0, 0, 0, pkt_mscorlib, sh.add('mscorlib'), sh.add(''), 0)]
+
+# Table 0x01: TypeRef
+# 1: System.Object
+# 2: System.ValueType
+# 3: System.Runtime.InteropServices.GuidAttribute
+# 4: System.Runtime.InteropServices.ProgIdAttribute
+# 5: System.Runtime.InteropServices.ComVisibleAttribute
+scope_mscorlib = res_scope(0x23, 1)
+typeref_rows = [
+    struct.pack('<HHH', scope_mscorlib, sh.add('Object'), sh.add('System')),
+    struct.pack('<HHH', scope_mscorlib, sh.add('ValueType'), sh.add('System')),
+    struct.pack('<HHH', scope_mscorlib, sh.add('GuidAttribute'), sh.add('System.Runtime.InteropServices')),
+    struct.pack('<HHH', scope_mscorlib, sh.add('ProgIdAttribute'), sh.add('System.Runtime.InteropServices')),
+    struct.pack('<HHH', scope_mscorlib, sh.add('ComVisibleAttribute'), sh.add('System.Runtime.InteropServices')),
+]
+
+# Table 0x0A: MemberRef (.ctor for GuidAttribute, ProgIdAttribute, ComVisibleAttribute)
+sig_ctor = bh.add(b'\x20\x00\x01')
+memberref_rows = [
+    struct.pack('<HHH', mrp(0x01, 3), sh.add('.ctor'), sig_ctor), # 1: GuidAttribute..ctor
+    struct.pack('<HHH', mrp(0x01, 4), sh.add('.ctor'), sig_ctor), # 2: ProgIdAttribute..ctor
+    struct.pack('<HHH', mrp(0x01, 5), sh.add('.ctor'), sig_ctor), # 3: ComVisibleAttribute..ctor
+]
+
+# Table 0x02: TypeDef
+# 1: <Module>
+# 2: Demo.ExplicitClass (public class, Guid + ProgId)
+# 3: NestedPub (nested public inside ExplicitClass, auto-GUID)
+# 4: Demo.MyStruct (public struct extends System.ValueType, auto-GUID)
+# 5: Demo.HiddenClass (public class, ComVisible(false))
+# 6: Demo.AbstractClass (public abstract class)
+# 7: Demo.IMyIface (public interface)
+ext_obj = tdor(0x01, 1)
+ext_vt = tdor(0x01, 2)
+typedef_rows = [
+    struct.pack('<IHHHHH', 0x00000000, sh.add('<Module>'), sh.add(''), 0, 1, 1),
+    struct.pack('<IHHHHH', 0x00000001, sh.add('ExplicitClass'), sh.add('Demo'), ext_obj, 1, 1),
+    struct.pack('<IHHHHH', 0x00000002, sh.add('NestedPub'), sh.add(''), ext_obj, 1, 1),
+    struct.pack('<IHHHHH', 0x00000101, sh.add('MyStruct'), sh.add('Demo'), ext_vt, 1, 1),
+    struct.pack('<IHHHHH', 0x00000001, sh.add('HiddenClass'), sh.add('Demo'), ext_obj, 1, 1),
+    struct.pack('<IHHHHH', 0x00000081, sh.add('AbstractClass'), sh.add('Demo'), ext_obj, 1, 1),
+    struct.pack('<IHHHHH', 0x000000A1, sh.add('IMyIface'), sh.add('Demo'), 0, 1, 1),
+]
+
+# Table 0x20: Assembly (DemoAsm 1.2.3.4 with synthetic 16-byte public key)
+pk_blob = bh.add(b'\x00\x24\x00\x00\x04\x80\x00\x00\x04\x00\x00\x00\x01\x02\x03\x04')
+asm_rows = [struct.pack('<IHHHHIHHH', 0x8004, 1, 2, 3, 4, 1, pk_blob, sh.add('DemoAsm'), sh.add(''))]
+
+# Table 0x29: NestedClass (TypeDef 3 nested in TypeDef 2)
+nested_rows = [struct.pack('<HH', 3, 2)]
+
+# Table 0x0C: CustomAttribute
+ca_rows = [
+    struct.pack('<HHH', hca(0x02, 2), cat(0x0A, 1), bh.add(ser_string_blob('aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'))),
+    struct.pack('<HHH', hca(0x02, 2), cat(0x0A, 2), bh.add(ser_string_blob('Demo.CustomProgId'))),
+    struct.pack('<HHH', hca(0x02, 5), cat(0x0A, 3), bh.add(bool_blob(False))),
+]
+
+# Build #~ stream
+tables = [
+    (0x00, mod_rows),
+    (0x01, typeref_rows),
+    (0x02, typedef_rows),
+    (0x0A, memberref_rows),
+    (0x0C, ca_rows),
+    (0x20, asm_rows),
+    (0x23, asmref_rows),
+    (0x29, nested_rows),
+]
+valid_mask = 0
+for tid, _ in tables:
+    valid_mask |= (1 << tid)
+tilde = bytearray(struct.pack('<IBBBBQQ', 0, 2, 0, 0, 1, valid_mask, 0))
+for _, rows in tables:
+    tilde += struct.pack('<I', len(rows))
+for _, rows in tables:
+    for r in rows:
+        tilde += r
+while len(tilde) % 4:
+    tilde.append(0)
+while len(sh.buf) % 4:
+    sh.buf.append(0)
+while len(bh.buf) % 4:
+    bh.buf.append(0)
+
+# Build BSJB root
+ver = b'v4.0.30319\x00\x00'
+streams = [(b'#~', bytes(tilde)), (b'#Strings', bytes(sh.buf)), (b'#GUID', bytes(gh)), (b'#Blob', bytes(bh.buf))]
+hdr_size = 16 + len(ver) + 4
+for name, _ in streams:
+    name_pad = name + b'\x00'
+    while len(name_pad) % 4:
+        name_pad += b'\x00'
+    hdr_size += 8 + len(name_pad)
+
+bsjb = bytearray(struct.pack('<IHHII', 0x424A5342, 1, 1, 0, len(ver))) + ver + struct.pack('<HH', 0, len(streams))
+off = hdr_size
+for name, data in streams:
+    name_pad = name + b'\x00'
+    while len(name_pad) % 4:
+        name_pad += b'\x00'
+    bsjb += struct.pack('<II', off, len(data)) + name_pad
+    off += len(data)
+for _, data in streams:
+    bsjb += data
+
+# Wrap in minimal PE32 with IMAGE_COR20_HEADER (ILONLY -> msil)
+dos = bytearray(0x80)
+dos[0:2] = b'MZ'
+struct.pack_into('<I', dos, 0x3C, 0x80)
+# PE header at 0x80: sig(4) + COFF(20) + OptHdr32(224) + 1 SectionHeader(40) = 288 bytes -> ends at 0x1A0, pad to 0x200
+pe_sig = b'PE\x00\x00'
+coff = struct.pack('<HHIIIHH', 0x014C, 1, 0, 0, 0, 224, 0x2102)
+opt = bytearray(224)
+struct.pack_into('<H', opt, 0, 0x010B)   # PE32
+struct.pack_into('<I', opt, 28, 0x10000000) # ImageBase
+struct.pack_into('<I', opt, 32, 0x2000)  # SectionAlignment
+struct.pack_into('<I', opt, 36, 0x200)   # FileAlignment
+struct.pack_into('<I', opt, 56, 0x4000)  # SizeOfImage
+struct.pack_into('<I', opt, 60, 0x200)   # SizeOfHeaders
+struct.pack_into('<I', opt, 92, 16)      # NumberOfRvaAndSizes
+# DataDirectory[14] (COM_DESCRIPTOR) at opt offset 96 + 14*8 = 208
+struct.pack_into('<II', opt, 208, 0x2000, 72)
+
+cor20 = bytearray(72)
+struct.pack_into('<I', cor20, 0, 72)     # cb
+struct.pack_into('<HH', cor20, 4, 2, 5)  # Major/MinorRuntimeVersion
+struct.pack_into('<II', cor20, 8, 0x2000 + 72, len(bsjb)) # MetaData RVA/Size
+struct.pack_into('<I', cor20, 16, 0x00000001) # COMIMAGE_FLAGS_ILONLY
+
+text = cor20 + bsjb
+raw_size = (len(text) + 0x1FF) & ~0x1FF
+text += bytearray(raw_size - len(text))
+
+sec = struct.pack('<8sIIIIIIHHI', b'.text\x00\x00\x00', len(cor20) + len(bsjb), 0x2000, raw_size, 0x200, 0, 0, 0, 0, 0x60000020)
+headers = dos + pe_sig + coff + opt + sec
+headers += bytearray(0x200 - len(headers))
+
+with open(sys.argv[1], 'wb') as f:
+    f.write(headers + text)

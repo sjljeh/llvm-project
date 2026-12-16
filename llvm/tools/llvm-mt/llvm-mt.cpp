@@ -11,10 +11,13 @@
 //
 //===---------------------------------------------------------------------===//
 
+#include "MtGenerators.h"
+
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/BinaryFormat/COFF.h"
 #include "llvm/Config/llvm-config.h" // for LLVM_ON_UNIX
 #include "llvm/Object/COFF.h"
+#include "llvm/Object/WinMD.h"
 #include "llvm/Option/Arg.h"
 #include "llvm/Option/ArgList.h"
 #include "llvm/Option/Option.h"
@@ -131,6 +134,87 @@ static ResourceSpec parseResourceSpec(StringRef SpecStr, StringRef FlagName) {
     Spec.File = SpecStr.str();
   }
   return Spec;
+}
+
+static Expected<std::unique_ptr<MemoryBuffer>>
+generateManifestFromWinMD(StringRef WinMDPath, StringRef DllName) {
+  ErrorOr<std::unique_ptr<MemoryBuffer>> BufOrErr =
+      MemoryBuffer::getFile(WinMDPath);
+  if (!BufOrErr)
+    return createStringError(BufOrErr.getError(), "%s: %s",
+                             WinMDPath.str().c_str(),
+                             BufOrErr.getError().message().c_str());
+
+  auto Bytes = arrayRefFromStringRef((*BufOrErr)->getBuffer());
+  Expected<object::winmd::WinMDFile> MDOrErr =
+      object::winmd::parseWinMD(Bytes);
+  if (!MDOrErr)
+    return createStringError(inconvertibleErrorCode(), "%s: %s",
+                             WinMDPath.str().c_str(),
+                             toString(MDOrErr.takeError()).c_str());
+  const object::winmd::WinMDFile &MD = *MDOrErr;
+
+  struct ClassInfo {
+    bool Activatable = false;
+    StringRef Threading = "both";
+  };
+  std::vector<ClassInfo> Classes(MD.Tables.TypeDefs.size());
+
+  for (const auto &CA : MD.Tables.CustomAttributes) {
+    using namespace object::winmd;
+    auto [ParentTbl, ParentRow] =
+        decodeCodedIndex(CodedIndexKind::HasCustomAttribute, CA.Parent);
+    if (ParentTbl != TableId::TypeDef || ParentRow == 0 ||
+        ParentRow > MD.Tables.TypeDefs.size())
+      continue;
+    auto AttrInfo = MD.resolveCustomAttributeType(CA.Type);
+    if (!AttrInfo)
+      continue;
+    StringRef AttrName = AttrInfo->Name;
+    if (AttrName == "ActivatableAttribute" || AttrName == "StaticAttribute" ||
+        AttrName == "ComposableAttribute") {
+      Classes[ParentRow - 1].Activatable = true;
+    } else if (AttrName == "ThreadingAttribute") {
+      ArrayRef<uint8_t> Blob = MD.getBlob(CA.Value);
+      // ECMA-335 CustomAttrib blob: uint16 prolog (0x0001) + int32 ThreadingModel
+      if (Blob.size() >= 6 &&
+          support::endian::read16le(Blob.data()) == 0x0001u) {
+        int32_t Model =
+            static_cast<int32_t>(support::endian::read32le(Blob.data() + 2));
+        if (Model == 1)
+          Classes[ParentRow - 1].Threading = "sta";
+        else if (Model == 2)
+          Classes[ParentRow - 1].Threading = "mta";
+        else if (Model == 3)
+          Classes[ParentRow - 1].Threading = "both";
+      }
+    }
+  }
+
+  std::string XML;
+  raw_string_ostream OS(XML);
+  OS << "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+     << "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" "
+        "manifestVersion=\"1.0\">"
+     << "<file name=\"" << mt::xmlEscapeAttr(DllName) << "\" hashalg=\"SHA1\">";
+  for (size_t I = 0; I < MD.Tables.TypeDefs.size(); ++I) {
+    const auto &TD = MD.Tables.TypeDefs[I];
+    // Skip <Module>, interfaces (0x20), and non-public types.
+    if ((TD.Flags & 0x20u) != 0 || (TD.Flags & 0x7u) != 0x1u)
+      continue;
+    if (!Classes[I].Activatable)
+      continue;
+    StringRef NS = MD.getString(TD.TypeNamespace);
+    StringRef Name = MD.getString(TD.TypeName);
+    if (Name.empty() || Name == "<Module>")
+      continue;
+    std::string FullName = NS.empty() ? Name.str() : (NS + "." + Name).str();
+    OS << "<activatableClass name=\"" << mt::xmlEscapeAttr(FullName)
+       << "\" threadingModel=\"" << Classes[I].Threading
+       << "\" xmlns=\"urn:schemas-microsoft-com:winrt.v1\"></activatableClass>";
+  }
+  OS << "</file></assembly>\n";
+  return MemoryBuffer::getMemBufferCopy(OS.str(), WinMDPath);
 }
 
 static bool convertUTF16LEToUTF8(ArrayRef<UTF16> Src, std::string &Out) {
@@ -456,11 +540,6 @@ int llvm_mt_main(int Argc, char **Argv, const llvm::ToolContext &) {
       Inputs.push_back(std::move(Item));
       continue;
     }
-
-    if (Arg->getOption().matches(OPT_unsupported)) {
-      outs() << "llvm-mt: ignoring unsupported '" << Arg->getOption().getName()
-             << "' option\n";
-    }
   }
 
   if (InputArgs.hasArg(OPT_help)) {
@@ -468,6 +547,7 @@ int llvm_mt_main(int Argc, char **Argv, const llvm::ToolContext &) {
     return 0;
   }
 
+  bool Verbose = InputArgs.hasArg(OPT_verbose);
   bool HasOutputResource = InputArgs.hasArg(OPT_output_resource);
   bool HasUpdateResource = InputArgs.hasArg(OPT_update_resource);
   if (HasOutputResource && HasUpdateResource)
@@ -486,15 +566,65 @@ int llvm_mt_main(int Argc, char **Argv, const llvm::ToolContext &) {
     OutputResSpec = parseResourceSpec(SpecVal, Arg->getOption().getName());
   }
 
-  if (Inputs.empty() && !HasUpdateResource)
+  std::vector<std::string> WinMDInputs;
+  for (auto *Arg : InputArgs.filtered(OPT_winmd))
+    WinMDInputs.push_back(Arg->getValue());
+  std::vector<std::string> TlbInputs;
+  for (auto *Arg : InputArgs.filtered(OPT_tlb))
+    TlbInputs.push_back(Arg->getValue());
+  std::vector<std::string> RgsInputs;
+  for (auto *Arg : InputArgs.filtered(OPT_rgs))
+    RgsInputs.push_back(Arg->getValue());
+
+  StringRef ReplacementsPath = InputArgs.getLastArgValue(OPT_replacements);
+  StringRef ManagedAssemblyPath =
+      InputArgs.getLastArgValue(OPT_managed_assembly_name);
+  bool NoDependency = InputArgs.hasArg(OPT_no_dependency);
+  bool Category = InputArgs.hasArg(OPT_category);
+  bool HasIdentity = InputArgs.hasArg(OPT_identity);
+  StringRef IdentityStr = InputArgs.getLastArgValue(OPT_identity);
+
+  StringRef DllName = InputArgs.getLastArgValue(OPT_dll);
+  if (!WinMDInputs.empty() && DllName.empty())
+    reportError("'-winmd:' requires '-dll:'");
+  if (!TlbInputs.empty() && DllName.empty())
+    reportError("'-tlb:' requires '-dll:'");
+  if (!RgsInputs.empty() && DllName.empty())
+    reportError("'-rgs:' requires '-dll:'");
+
+  bool HasHashUpdate = InputArgs.hasArg(OPT_hash_update);
+  StringRef HashUpdateDir;
+  if (opt::Arg *Arg = InputArgs.getLastArg(OPT_hash_update)) {
+    if (Arg->getNumValues() > 0)
+      HashUpdateDir = Arg->getValue();
+  }
+  bool ValidateManifest = InputArgs.hasArg(OPT_validate_manifest);
+  bool HasValidateFileHashes = InputArgs.hasArg(OPT_validate_file_hashes);
+  StringRef ValidateFileHashesDir =
+      InputArgs.getLastArgValue(OPT_validate_file_hashes);
+  bool Canonicalize = InputArgs.hasArg(OPT_canonicalize);
+  bool CheckForDuplicates = InputArgs.hasArg(OPT_check_for_duplicates);
+  bool MakeCdfs = InputArgs.hasArg(OPT_make_cdfs);
+
+  bool HasGeneratedInput = !WinMDInputs.empty() || !TlbInputs.empty() ||
+                           !RgsInputs.empty() || !ManagedAssemblyPath.empty() ||
+                           HasIdentity;
+  if (Inputs.empty() && !HasGeneratedInput && !HasUpdateResource)
     reportError("no input file specified");
 
   bool HasOutFile = InputArgs.hasArg(OPT_out);
   StringRef OutputFile;
+  bool HasReadOnlyCheck =
+      ValidateManifest || HasValidateFileHashes || CheckForDuplicates;
+  bool ReadOnlyMode = false;
   if (HasOutFile) {
     OutputFile = InputArgs.getLastArgValue(OPT_out);
   } else if (!OutputResSpec) {
-    if (Inputs.size() == 1 && !Inputs[0].IsResource) {
+    if (HasReadOnlyCheck && !HasHashUpdate && !Canonicalize && !MakeCdfs &&
+        !HasGeneratedInput) {
+      ReadOnlyMode = true;
+    } else if (Inputs.size() == 1 && !Inputs[0].IsResource &&
+               !HasGeneratedInput) {
       HasOutFile = true;
       OutputFile = SingleManifestFile;
     } else {
@@ -502,13 +632,59 @@ int llvm_mt_main(int Argc, char **Argv, const llvm::ToolContext &) {
     }
   }
 
+  if (MakeCdfs && !HasOutFile)
+    reportError("'-makecdfs' requires '-out:'");
+
   windows_manifest::WindowsManifestMerger Merger;
   size_t MergedCount = 0;
   std::optional<ExtractedManifest> ExistingResManifest;
 
+  if (HasIdentity) {
+    if (Verbose)
+      outs() << "llvm-mt: generating <assemblyIdentity> from '-identity:'\n";
+    auto GenOrErr = mt::generateManifestFromIdentity(IdentityStr);
+    if (!GenOrErr)
+      error(GenOrErr.takeError());
+    error(Merger.merge(*GenOrErr->get()));
+    ++MergedCount;
+  }
+
+  if (!TlbInputs.empty() || !RgsInputs.empty()) {
+    if (Verbose)
+      outs() << "llvm-mt: generating COM manifest for '" << DllName << "'\n";
+    auto GenOrErr = mt::generateManifestFromComInputs(
+        TlbInputs, RgsInputs, ReplacementsPath, DllName);
+    if (!GenOrErr)
+      error(GenOrErr.takeError());
+    error(Merger.merge(*GenOrErr->get()));
+    ++MergedCount;
+  }
+
+  for (const std::string &WinMDPath : WinMDInputs) {
+    if (Verbose)
+      outs() << "llvm-mt: processing WinMD '" << WinMDPath << "'\n";
+    auto GenOrErr = generateManifestFromWinMD(WinMDPath, DllName);
+    if (!GenOrErr)
+      error(GenOrErr.takeError());
+    error(Merger.merge(*GenOrErr->get()));
+    ++MergedCount;
+  }
+
+  if (!ManagedAssemblyPath.empty()) {
+    if (Verbose)
+      outs() << "llvm-mt: processing managed assembly '" << ManagedAssemblyPath
+             << "'\n";
+    auto GenOrErr = mt::generateManifestFromManagedAssembly(
+        ManagedAssemblyPath, NoDependency, Category, errs());
+    if (!GenOrErr)
+      error(GenOrErr.takeError());
+    error(Merger.merge(*GenOrErr->get()));
+    ++MergedCount;
+  }
+
   if (HasUpdateResource) {
-    auto ExtractedOrErr =
-        extractManifestFromPE(*OutputResSpec, /*AllowMissing=*/!Inputs.empty());
+    auto ExtractedOrErr = extractManifestFromPE(
+        *OutputResSpec, /*AllowMissing=*/!Inputs.empty() || HasGeneratedInput);
     if (!ExtractedOrErr)
       error(ExtractedOrErr.takeError());
     ExistingResManifest = std::move(*ExtractedOrErr);
@@ -520,6 +696,8 @@ int llvm_mt_main(int Argc, char **Argv, const llvm::ToolContext &) {
 
   for (const InputItem &Item : Inputs) {
     if (!Item.IsResource) {
+      if (Verbose)
+        outs() << "llvm-mt: merging manifest '" << Item.FilePath << "'\n";
       ErrorOr<std::unique_ptr<MemoryBuffer>> ManifestOrErr =
           MemoryBuffer::getFile(Item.FilePath);
       if (!ManifestOrErr)
@@ -527,6 +705,9 @@ int llvm_mt_main(int Argc, char **Argv, const llvm::ToolContext &) {
       error(Merger.merge(*ManifestOrErr.get()));
       ++MergedCount;
     } else {
+      if (Verbose)
+        outs() << "llvm-mt: extracting manifest resource from '"
+               << Item.ResSpec.File << "'\n";
       auto ExtractedOrErr =
           extractManifestFromPE(Item.ResSpec, /*AllowMissing=*/false);
       if (!ExtractedOrErr)
@@ -539,7 +720,47 @@ int llvm_mt_main(int Argc, char **Argv, const llvm::ToolContext &) {
   if (MergedCount == 0)
     reportError("no input file specified");
 
-  std::unique_ptr<MemoryBuffer> OutputBuffer = Merger.getMergedManifest();
+  if (CheckForDuplicates) {
+    if (Verbose)
+      outs() << "llvm-mt: checking manifest for duplicates\n";
+    error(Merger.checkForDuplicates());
+  }
+
+  if (ValidateManifest) {
+    if (Verbose)
+      outs() << "llvm-mt: validating manifest\n";
+    error(Merger.validateManifest());
+    outs() << "Parsing of manifest successful.\n";
+  }
+
+  if (HasHashUpdate) {
+    StringRef SearchDir = HashUpdateDir;
+    if (SearchDir.empty() && HasOutFile)
+      SearchDir = sys::path::parent_path(OutputFile);
+    if (Verbose)
+      outs() << "llvm-mt: updating file hashes\n";
+    error(Merger.updateFileHashes(SearchDir));
+  }
+
+  if (HasValidateFileHashes) {
+    if (Verbose)
+      outs() << "llvm-mt: validating file hashes\n";
+    error(Merger.validateFileHashes(ValidateFileHashesDir));
+    outs() << "All hashes of <file> elements verified to be valid.\n";
+  }
+
+  if (ReadOnlyMode)
+    return 0;
+
+  std::unique_ptr<MemoryBuffer> OutputBuffer;
+  if (Canonicalize) {
+    auto BufOrErr = Merger.getMergedManifestCanonicalized();
+    if (!BufOrErr)
+      error(BufOrErr.takeError());
+    OutputBuffer = std::move(*BufOrErr);
+  } else {
+    OutputBuffer = Merger.getMergedManifest();
+  }
   if (!OutputBuffer)
     reportError("empty manifest not written");
 
@@ -581,6 +802,8 @@ int llvm_mt_main(int Argc, char **Argv, const llvm::ToolContext &) {
   }
 
   if (HasOutFile) {
+    if (Verbose)
+      outs() << "llvm-mt: writing output manifest '" << OutputFile << "'\n";
     Expected<std::unique_ptr<FileOutputBuffer>> FileOrErr =
         FileOutputBuffer::create(OutputFile, OutputBuffer->getBufferSize());
     if (!FileOrErr)
@@ -589,6 +812,13 @@ int llvm_mt_main(int Argc, char **Argv, const llvm::ToolContext &) {
     std::copy(OutputBuffer->getBufferStart(), OutputBuffer->getBufferEnd(),
               FileBuffer->getBufferStart());
     error(FileBuffer->commit());
+
+    if (MakeCdfs) {
+      if (Verbose)
+        outs() << "llvm-mt: writing catalog definition file '" << OutputFile
+               << ".cdf'\n";
+      error(mt::writeCatalogDefinitionFile(OutputFile));
+    }
   }
 
   if (OutputResSpec) {

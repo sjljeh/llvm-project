@@ -31,11 +31,17 @@ MERGED-NEXT: </assembly>
 RUN: not llvm-mt -bogusflag -manifest %t/m1.manifest -out:%t/unused.manifest 2>&1 | FileCheck %s --check-prefix=UNKNOWN
 UNKNOWN: llvm-mt: error: invalid option '-bogusflag'
 
-# Flags without bogus trailing colons are accepted as unsupported.
-RUN: llvm-mt -canonicalize -check_for_duplicates -makecdfs -manifest %t/m1.manifest -out:%t/flags.manifest | FileCheck %s --check-prefix=UNSUP
-UNSUP-DAG: llvm-mt: ignoring unsupported 'canonicalize' option
-UNSUP-DAG: llvm-mt: ignoring unsupported 'check_for_duplicates' option
-UNSUP-DAG: llvm-mt: ignoring unsupported 'makecdfs' option
+# Flags without bogus trailing colons are accepted and executed cleanly.
+RUN: llvm-mt -canonicalize -check_for_duplicates -makecdfs -manifest %t/m1.manifest -out:%t/flags.manifest
+RUN: FileCheck %s --check-prefix=FLAGS --input-file=%t/flags.manifest
+RUN: FileCheck %s --check-prefix=FLAGS-CDF --input-file=%t/flags.manifest.cdf
+FLAGS: <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+FLAGS-NEXT: <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"><trustInfo><security><requestedPrivileges><requestedExecutionLevel level="asInvoker" uiAccess="false"></requestedExecutionLevel></requestedPrivileges></security></trustInfo></assembly>
+FLAGS-CDF: [CatalogHeader]
+FLAGS-CDF-NEXT: Name=flags.cat
+FLAGS-CDF: [CatalogFiles]
+FLAGS-CDF-NEXT: <HASH>flags.manifest=flags.manifest
+FLAGS-CDF-NEXT: flags.manifest=flags.manifest
 
 # -outputresource: on a missing PE fails and must NOT overwrite the input manifest.
 RUN: cp %t/m1.manifest %t/m1_orig.manifest
