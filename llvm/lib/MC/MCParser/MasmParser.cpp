@@ -1932,8 +1932,11 @@ bool MasmParser::parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc,
 
     // This is a symbol reference.
     StringRef SymbolName = Identifier;
-    if (SymbolName.empty())
-      return Error(getLexer().getLoc(), "expected a symbol reference");
+    if (SymbolName.empty() || SymbolName == ".")
+      return Error(FirstTokenLoc, "expected a symbol reference");
+    if (!DotName && SymbolName.starts_with("."))
+      return Error(FirstTokenLoc,
+                   "unexpected leading '.' in symbol '" + SymbolName + "'");
 
     // Find the field offset if used.
     AsmFieldInfo Info;
