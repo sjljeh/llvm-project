@@ -483,6 +483,9 @@ private:
   /// Stack of active struct definitions.
   SmallVector<StructInfo, 1> StructInProgress;
 
+  /// Maps registers to assumed struct type names from ASSUME reg:PTR Struct.
+  DenseMap<unsigned, std::string> AssumedRegTypes;
+
   /// Maps struct tags to struct definitions.
   StringMap<StructInfo> Structs;
 
@@ -706,6 +709,18 @@ public:
                            SmallVectorImpl<MCRegister> &UsesRegs) override;
   bool getEpilogueInfo(bool &HasFrame, SmallVectorImpl<MCRegister> &UsesRegs,
                        unsigned &StdcallRetBytes) const override;
+
+  void setAssumedRegType(MCRegister Reg, StringRef TypeName) override {
+    if (TypeName.empty())
+      AssumedRegTypes.erase(Reg.id());
+    else
+      AssumedRegTypes[Reg.id()] = TypeName.str();
+  }
+  void clearAssumedRegTypes() override { AssumedRegTypes.clear(); }
+  StringRef getAssumedRegType(MCRegister Reg) const override {
+    auto It = AssumedRegTypes.find(Reg.id());
+    return It == AssumedRegTypes.end() ? StringRef() : StringRef(It->second);
+  }
 
   bool defineMacro(StringRef Name, StringRef Value) override;
 

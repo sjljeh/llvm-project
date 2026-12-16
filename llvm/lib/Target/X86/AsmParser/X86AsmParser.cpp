@@ -2864,7 +2864,17 @@ bool X86AsmParser::ParseIntelDotOperator(IntelExprStateMachine &SM,
     TrailingDot = DotDispStr.consume_back(".");
     const std::pair<StringRef, StringRef> BaseMember = DotDispStr.split('.');
     const StringRef Base = BaseMember.first, Member = BaseMember.second;
-    if (getParser().lookUpField(SM.getType(), DotDispStr, Info) &&
+    StringRef AssumedType;
+    if (getParser().isParsingMasm() && SM.getType().empty()) {
+      MCRegister Reg = SM.getBaseReg();
+      if (!Reg)
+        Reg = SM.getIndexReg();
+      if (Reg)
+        AssumedType = cast<MCMasmParser>(getParser()).getAssumedRegType(Reg);
+    }
+    if ((AssumedType.empty() ||
+         getParser().lookUpField(AssumedType, DotDispStr, Info)) &&
+        getParser().lookUpField(SM.getType(), DotDispStr, Info) &&
         getParser().lookUpField(SM.getSymName(), DotDispStr, Info) &&
         getParser().lookUpField(DotDispStr, Info) &&
         (!SemaCallback ||
