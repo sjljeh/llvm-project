@@ -1,0 +1,86 @@
+; RUN: split-file %s %t
+; RUN: llvm-armasm64 %t/arm64.asm -o %t/arm64.obj
+; RUN: llvm-readobj --sections --section-data --relocations %t/arm64.obj | FileCheck %s --check-prefix=ARM64
+; RUN: llvm-armasm %t/arm32.asm -o %t/arm32.obj
+; RUN: llvm-readobj --sections --section-data --relocations %t/arm32.obj | FileCheck %s --check-prefix=ARM32
+; RUN: llvm-armasm64 %t/arm64.asm -filetype=asm -o - | FileCheck %s --check-prefix=ASM64
+; RUN: not llvm-armasm64 %t/bad.asm -o %t/bad.obj 2>&1 | FileCheck %s --check-prefix=ERR
+
+;--- arm64.asm
+    AREA |.text|, CODE, READONLY
+    IMPORT extfn
+    EXPORT myfn
+myfn PROC
+    nop
+    RELOC 3, extfn
+    ret
+    ENDP
+
+    AREA |.pdata|, PDATA
+    DCD myfn
+    RELOC 2
+    DCD myfn + 8
+    RELOC 2
+    DCD 0
+    RELOC 2, myfn
+    DCD 4
+    RELOC 2, myfn
+    END
+
+; ARM64:      Name: .pdata
+; ARM64:      SectionData (
+; ARM64-NEXT:   0000: 00000000 08000000 00000000 04000000
+; ARM64-NEXT: )
+; ARM64:      Relocations [
+; ARM64-NEXT:   Section ({{[0-9]+}}) .text {
+; ARM64-NEXT:     0x0 IMAGE_REL_ARM64_BRANCH26 extfn
+; ARM64-NEXT:   }
+; ARM64-NEXT:   Section ({{[0-9]+}}) .pdata {
+; ARM64-NEXT:     0x0 IMAGE_REL_ARM64_ADDR32NB myfn
+; ARM64-NEXT:     0x4 IMAGE_REL_ARM64_ADDR32NB myfn
+; ARM64-NEXT:     0x8 IMAGE_REL_ARM64_ADDR32NB myfn
+; ARM64-NEXT:     0xC IMAGE_REL_ARM64_ADDR32NB myfn
+; ARM64-NEXT:   }
+; ARM64-NEXT: ]
+
+; ASM64: .reloc {{.*}}, IMAGE_REL_ARM64_BRANCH26, extfn
+; ASM64: .reloc {{.*}}, IMAGE_REL_ARM64_ADDR32NB, myfn
+
+;--- arm32.asm
+    AREA |.text|, CODE, READONLY
+    EXPORT myfn
+myfn PROC
+    nop
+    bx lr
+    ENDP
+
+    AREA |.pdata|, PDATA
+    DCD myfn
+    RELOC 2
+    DCD myfn + 8
+    RELOC 2
+    DCD 0
+    RELOC 2, myfn
+    DCD 4
+    RELOC 2, myfn
+    END
+
+; ARM32:      Name: .pdata
+; ARM32:      SectionData (
+; ARM32-NEXT:   0000: 00000000 08000000 00000000 04000000
+; ARM32-NEXT: )
+; ARM32:      Relocations [
+; ARM32-NEXT:   Section ({{[0-9]+}}) .pdata {
+; ARM32-NEXT:     0x0 IMAGE_REL_ARM_ADDR32NB myfn
+; ARM32-NEXT:     0x4 IMAGE_REL_ARM_ADDR32NB myfn
+; ARM32-NEXT:     0x8 IMAGE_REL_ARM_ADDR32NB myfn
+; ARM32-NEXT:     0xC IMAGE_REL_ARM_ADDR32NB myfn
+; ARM32-NEXT:   }
+; ARM32-NEXT: ]
+
+;--- bad.asm
+    AREA |.pdata|, PDATA
+    RELOC 99, foo
+    END
+
+; ERR: error A2209: unsupported COFF relocation type: 99

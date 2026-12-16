@@ -47,6 +47,8 @@ unsigned ARMWinCOFFObjectWriter::getRelocType(MCContext &Ctx,
                                               const MCAsmBackend &MAB) const {
   auto Spec = Target.getSpecifier();
   unsigned FixupKind = Fixup.getKind();
+  if (mc::isRelocRelocation(FixupKind))
+    return FixupKind - FirstLiteralRelocationKind;
   bool PCRel = false;
   if (IsCrossSection) {
     if (PCRel || FixupKind != FK_Data_4) {

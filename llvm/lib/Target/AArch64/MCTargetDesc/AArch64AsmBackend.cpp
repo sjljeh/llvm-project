@@ -11,6 +11,7 @@
 #include "MCTargetDesc/AArch64MCTargetDesc.h"
 #include "Utils/AArch64BaseInfo.h"
 #include "llvm/ADT/Enum.h"
+#include "llvm/BinaryFormat/COFF.h"
 #include "llvm/BinaryFormat/MachO.h"
 #include "llvm/MC/MCAsmBackend.h"
 #include "llvm/MC/MCAssembler.h"
@@ -49,8 +50,38 @@ public:
     };
     static constexpr auto RelocKinds = BUILD_ENUM_STRINGS(RelocKindDefs);
 
+    constexpr EnumStringDef<uint16_t> COFFRelocKindDefs[] = {
+        {{"IMAGE_REL_ARM64_ABSOLUTE"}, COFF::IMAGE_REL_ARM64_ABSOLUTE},
+        {{"IMAGE_REL_ARM64_ADDR32"}, COFF::IMAGE_REL_ARM64_ADDR32},
+        {{"IMAGE_REL_ARM64_ADDR32NB"}, COFF::IMAGE_REL_ARM64_ADDR32NB},
+        {{"IMAGE_REL_ARM64_BRANCH26"}, COFF::IMAGE_REL_ARM64_BRANCH26},
+        {{"IMAGE_REL_ARM64_PAGEBASE_REL21"},
+         COFF::IMAGE_REL_ARM64_PAGEBASE_REL21},
+        {{"IMAGE_REL_ARM64_REL21"}, COFF::IMAGE_REL_ARM64_REL21},
+        {{"IMAGE_REL_ARM64_PAGEOFFSET_12A"},
+         COFF::IMAGE_REL_ARM64_PAGEOFFSET_12A},
+        {{"IMAGE_REL_ARM64_PAGEOFFSET_12L"},
+         COFF::IMAGE_REL_ARM64_PAGEOFFSET_12L},
+        {{"IMAGE_REL_ARM64_SECREL"}, COFF::IMAGE_REL_ARM64_SECREL},
+        {{"IMAGE_REL_ARM64_SECREL_LOW12A"},
+         COFF::IMAGE_REL_ARM64_SECREL_LOW12A},
+        {{"IMAGE_REL_ARM64_SECREL_HIGH12A"},
+         COFF::IMAGE_REL_ARM64_SECREL_HIGH12A},
+        {{"IMAGE_REL_ARM64_SECREL_LOW12L"},
+         COFF::IMAGE_REL_ARM64_SECREL_LOW12L},
+        {{"IMAGE_REL_ARM64_TOKEN"}, COFF::IMAGE_REL_ARM64_TOKEN},
+        {{"IMAGE_REL_ARM64_SECTION"}, COFF::IMAGE_REL_ARM64_SECTION},
+        {{"IMAGE_REL_ARM64_ADDR64"}, COFF::IMAGE_REL_ARM64_ADDR64},
+        {{"IMAGE_REL_ARM64_BRANCH19"}, COFF::IMAGE_REL_ARM64_BRANCH19},
+        {{"IMAGE_REL_ARM64_BRANCH14"}, COFF::IMAGE_REL_ARM64_BRANCH14},
+        {{"IMAGE_REL_ARM64_REL32"}, COFF::IMAGE_REL_ARM64_REL32},
+    };
+    static constexpr auto COFFRelocKinds = BUILD_ENUM_STRINGS(COFFRelocKindDefs);
+
     if (TT.isOSBinFormatELF())
       TargetRelocKinds = RelocKinds;
+    else if (TT.isOSBinFormatCOFF())
+      TargetRelocKinds = COFFRelocKinds;
   }
 
   MCFixupKindInfo getFixupKindInfo(MCFixupKind Kind) const override {

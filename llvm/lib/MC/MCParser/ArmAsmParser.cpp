@@ -592,6 +592,15 @@ void ArmAsmParserImpl::emitCommandLineMetadata() {
   }
 }
 
+void ArmAsmParserImpl::flushPendingData() {
+  if (!PendingData)
+    return;
+  PendingSymbolicData PD = *PendingData;
+  PendingData.reset();
+  if (!IsPass1)
+    Out.emitValue(PD.Expr, PD.Width);
+}
+
 bool ArmAsmParserImpl::parseTargetInstruction(StringRef Label,
                                               StringRef Mnemonic,
                                               StringRef Operands) {
@@ -633,6 +642,8 @@ bool ArmAsmParserImpl::parseTargetInstruction(StringRef Label,
 
   unsigned Opcode = 0;
   uint64_t ErrorInfo = 0;
+  LastEmitSym = Ctx.createTempSymbol();
+  Out.emitLabel(LastEmitSym);
   if (getTargetParser().matchAndEmitInstruction(IDLoc, Opcode, ParsedOperands,
                                                 Out, ErrorInfo,
                                                 /*MatchingInlineAsm=*/false))
@@ -644,6 +655,8 @@ bool ArmAsmParserImpl::parseTargetInstruction(StringRef Label,
 bool ArmAsmParserImpl::processExpandedLine(StringRef Label, StringRef Op,
                                            StringRef Args) {
   ++CurEventSeq;
+  if (!Label.empty() || !Op.equals_insensitive("RELOC"))
+    flushPendingData();
   if (Op.empty()) {
     if (!Label.empty()) {
       checkForValidSection();
@@ -690,6 +703,8 @@ bool ArmAsmParserImpl::Run(bool NoInitialTextSection, bool NoFinalize) {
     StorageMapBaseRegNum = -1;
     InProc = false;
     CurProcName.clear();
+    PendingData.reset();
+    LastEmitSym = nullptr;
 
     if (!Pass1)
       emitCommandLineMetadata();
@@ -698,6 +713,7 @@ bool ArmAsmParserImpl::Run(bool NoInitialTextSection, bool NoFinalize) {
       return;
 
     Control.executeMainBuffer(MainBuf->getBuffer(), MainFile);
+    flushPendingData();
   };
 
   // Pass 1: execute control flow and collect forward definitions & local labels.

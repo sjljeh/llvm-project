@@ -15,6 +15,7 @@
 #include "MCTargetDesc/ARMMCAsmInfo.h"
 #include "MCTargetDesc/ARMMCTargetDesc.h"
 #include "llvm/ADT/StringSwitch.h"
+#include "llvm/BinaryFormat/COFF.h"
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/BinaryFormat/MachO.h"
 #include "llvm/MC/MCAsmBackend.h"
@@ -55,6 +56,31 @@ ARMAsmBackendELF::ARMAsmBackendELF(const Target &T, uint8_t OSABI,
       {{"BFD_RELOC_8"}, ELF::R_ARM_ABS8},
       {{"BFD_RELOC_16"}, ELF::R_ARM_ABS16},
       {{"BFD_RELOC_32"}, ELF::R_ARM_ABS32},
+  };
+  static constexpr auto RelocKinds = BUILD_ENUM_STRINGS(RelocKindDefs);
+  TargetRelocKinds = RelocKinds;
+}
+
+ARMAsmBackendWinCOFF::ARMAsmBackendWinCOFF(const Target &T)
+    : ARMAsmBackend(T, llvm::endianness::little) {
+  constexpr EnumStringDef<uint16_t> RelocKindDefs[] = {
+      {{"IMAGE_REL_ARM_ABSOLUTE"}, COFF::IMAGE_REL_ARM_ABSOLUTE},
+      {{"IMAGE_REL_ARM_ADDR32"}, COFF::IMAGE_REL_ARM_ADDR32},
+      {{"IMAGE_REL_ARM_ADDR32NB"}, COFF::IMAGE_REL_ARM_ADDR32NB},
+      {{"IMAGE_REL_ARM_BRANCH24"}, COFF::IMAGE_REL_ARM_BRANCH24},
+      {{"IMAGE_REL_ARM_BRANCH11"}, COFF::IMAGE_REL_ARM_BRANCH11},
+      {{"IMAGE_REL_ARM_TOKEN"}, COFF::IMAGE_REL_ARM_TOKEN},
+      {{"IMAGE_REL_ARM_BLX24"}, COFF::IMAGE_REL_ARM_BLX24},
+      {{"IMAGE_REL_ARM_BLX11"}, COFF::IMAGE_REL_ARM_BLX11},
+      {{"IMAGE_REL_ARM_REL32"}, COFF::IMAGE_REL_ARM_REL32},
+      {{"IMAGE_REL_ARM_SECTION"}, COFF::IMAGE_REL_ARM_SECTION},
+      {{"IMAGE_REL_ARM_SECREL"}, COFF::IMAGE_REL_ARM_SECREL},
+      {{"IMAGE_REL_ARM_MOV32A"}, COFF::IMAGE_REL_ARM_MOV32A},
+      {{"IMAGE_REL_ARM_MOV32T"}, COFF::IMAGE_REL_ARM_MOV32T},
+      {{"IMAGE_REL_ARM_BRANCH20T"}, COFF::IMAGE_REL_ARM_BRANCH20T},
+      {{"IMAGE_REL_ARM_BRANCH24T"}, COFF::IMAGE_REL_ARM_BRANCH24T},
+      {{"IMAGE_REL_ARM_BLX23T"}, COFF::IMAGE_REL_ARM_BLX23T},
+      {{"IMAGE_REL_ARM_PAIR"}, COFF::IMAGE_REL_ARM_PAIR},
   };
   static constexpr auto RelocKinds = BUILD_ENUM_STRINGS(RelocKindDefs);
   TargetRelocKinds = RelocKinds;
