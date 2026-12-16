@@ -1502,37 +1502,87 @@ void SelectionDAGISel::reportIPToStateForBlocks(MachineFunction *MF) {
   llvm::WinEHFuncInfo *EHInfo = MF->getWinEHFuncInfo();
   if (!EHInfo)
     return;
+
+  // 32-bit x86 WinEH uses explicit TryLevel stack stores (X86WinEHState) rather
+  // than IP-to-state tables, so we still record AsyncEHState on MBBs for
+  // Machine passes (MachineSink/MachineLICM/BranchFolding/TailDuplicator) but
+  // skip emitting block-level EH_LABEL ranges.
+  const bool IsX86_32 = MF->getTarget().getTargetTriple().isX86_32();
+
+  const Function &F = MF->getFunction();
+  EHPersonality Personality =
+      classifyEHPersonality(F.hasPersonalityFn() ? F.getPersonalityFn()
+                                                 : nullptr);
+  bool IsCXX = isFuncletEHPersonality(Personality) &&
+               !isAsynchronousEHPersonality(Personality);
+
+  DenseMap<const BasicBlock *, int> BBBaseState;
+  DenseSet<const BasicBlock *> CleanupFuncletBBs;
+  if (IsCXX) {
+    DenseMap<BasicBlock *, ColorVector> BlockColors =
+        colorEHFunclets(const_cast<Function &>(F));
+    for (const auto &[BB, Colors] : BlockColors) {
+      if (Colors.empty())
+        continue;
+      const BasicBlock *EntryBB = Colors.front();
+      if (EntryBB == &F.getEntryBlock()) {
+        BBBaseState[BB] = -1;
+      } else if (isa<CleanupPadInst>(EntryBB->getFirstNonPHIIt())) {
+        CleanupFuncletBBs.insert(BB);
+      } else if (const auto *CatchPad =
+                     dyn_cast<CatchPadInst>(EntryBB->getFirstNonPHIIt())) {
+        auto It = EHInfo->FuncletBaseStateMap.find(CatchPad);
+        BBBaseState[BB] =
+            It != EHInfo->FuncletBaseStateMap.end() ? It->second : -1;
+      }
+    }
+  }
+
   for (MachineBasicBlock &MBB : *MF) {
     const BasicBlock *BB = MBB.getBasicBlock();
-    int State = EHInfo->BlockToStateMap[BB];
-    if (BB->getFirstMayFaultInst()) {
-      // Report IP range only for blocks with Faulty inst
-      auto MBBb = MBB.getFirstNonPHI();
+    if (!BB)
+      continue;
+    if (IsCXX && CleanupFuncletBBs.contains(BB))
+      continue;
 
-      if (MBBb == MBB.end())
-        continue;
+    int BaseState = -1;
+    if (auto BaseIt = BBBaseState.find(BB); BaseIt != BBBaseState.end())
+      BaseState = BaseIt->second;
 
-      MachineInstr *MIb = &*MBBb;
-      if (MIb->isTerminator())
-        continue;
+    int State = BaseState;
+    if (auto StateIt = EHInfo->BlockToStateMap.find(BB);
+        StateIt != EHInfo->BlockToStateMap.end())
+      State = StateIt->second;
 
-      // Insert EH Labels
-      MCSymbol *BeginLabel = MF->getContext().createTempSymbol();
-      MCSymbol *EndLabel = MF->getContext().createTempSymbol();
-      EHInfo->addIPToStateRange(State, BeginLabel, EndLabel);
-      BuildMI(MBB, MBBb, SDB->getCurDebugLoc(),
-              TII->get(TargetOpcode::EH_LABEL))
-          .addSym(BeginLabel);
-      auto MBBe = MBB.instr_end();
-      MachineInstr *MIe = &*(--MBBe);
-      // insert before (possible multiple) terminators
-      while (MIe->isTerminator())
-        MIe = &*(--MBBe);
-      ++MBBe;
-      BuildMI(MBB, MBBe, SDB->getCurDebugLoc(),
-              TII->get(TargetOpcode::EH_LABEL))
-          .addSym(EndLabel);
-    }
+    MBB.setAsyncEHState(State);
+
+    if (IsX86_32)
+      continue;
+
+    // Blocks in the funclet's BaseState do not need explicit EH_LABEL ranges:
+    // InvokeStateChangeIterator checks MBB.getAsyncEHState() to close any prior
+    // non-BaseState range when a BaseState block is laid out after it.
+    if (State == BaseState)
+      continue;
+
+    auto MBBb = MBB.getFirstNonPHI();
+    if (MBBb == MBB.end())
+      continue;
+
+    auto MBBe = MBB.getFirstTerminator();
+    if (MBBb == MBBe)
+      continue;
+
+    // Insert EH Labels covering all non-PHI, non-terminator instructions in the
+    // block. Relying on BB->getFirstMayFaultInst() misses trapping operations
+    // like atomics, fp ops, or lowered memory accesses.
+    MCSymbol *BeginLabel = MF->getContext().createTempSymbol();
+    MCSymbol *EndLabel = MF->getContext().createTempSymbol();
+    EHInfo->addIPToStateRange(State, BeginLabel, EndLabel);
+    BuildMI(MBB, MBBb, SDB->getCurDebugLoc(), TII->get(TargetOpcode::EH_LABEL))
+        .addSym(BeginLabel);
+    BuildMI(MBB, MBBe, SDB->getCurDebugLoc(), TII->get(TargetOpcode::EH_LABEL))
+        .addSym(EndLabel);
   }
 }
 
@@ -1957,8 +2007,8 @@ void SelectionDAGISel::SelectAllBasicBlocks(const Function &Fn) {
     ElidedArgCopyInstrs.clear();
   }
 
-  // AsynchEH: Report Block State under -AsynchEH
-  if (Fn.getParent()->getModuleFlag("eh-asynch"))
+  // AsynchEH: report the state of potentially faulting blocks.
+  if (MF->getWinEHFuncInfo() && usesAsynchronousEH(Fn))
     reportIPToStateForBlocks(MF);
 
   SP->copyToMachineFrameInfo(MF->getFrameInfo());

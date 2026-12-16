@@ -48,6 +48,7 @@
 #include "llvm/CodeGen/TargetLowering.h"
 #include "llvm/CodeGen/TargetRegisterInfo.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/CodeGen/ValueTypes.h"
 #include "llvm/CodeGenTypes/MachineValueType.h"
 #include "llvm/IR/Attributes.h"
@@ -33112,7 +33113,8 @@ void DAGCombiner::GatherAllAliases(SDNode *N, SDValue OriginalChain,
 /// Walk up chain skipping non-aliasing memory nodes, looking for a better chain
 /// (aliasing node.)
 SDValue DAGCombiner::FindBetterChain(SDNode *N, SDValue OldChain) {
-  if (OptLevel == CodeGenOptLevel::None)
+  if (OptLevel == CodeGenOptLevel::None ||
+      usesAsynchronousEH(DAG.getMachineFunction().getFunction()))
     return OldChain;
 
   // Ops for replacing token factor.
@@ -33147,6 +33149,8 @@ SDValue DAGCombiner::FindBetterChain(SDNode *N, SDValue OldChain) {
 // fully-merged state.
 
 bool DAGCombiner::parallelizeChainedStores(StoreSDNode *St) {
+  if (usesAsynchronousEH(DAG.getMachineFunction().getFunction()))
+    return false;
   SmallVector<StoreSDNode *, 8> ChainedStores;
   StoreSDNode *STChain = St;
   // Intervals records which offsets from BaseIndex have been covered. In

@@ -456,6 +456,12 @@ bool SSAIfConv::canConvertIf(MachineBasicBlock *MBB, bool Predicate) {
 
   Tail = Succ0->succ_begin()[0];
 
+  // Never merge blocks with differing asynchronous EH states into Head.
+  if (Succ0->getAsyncEHState() != Head->getAsyncEHState())
+    return false;
+  if (Tail != Succ1 && Succ1->getAsyncEHState() != Head->getAsyncEHState())
+    return false;
+
   // This is not a triangle.
   if (Tail != Succ1) {
     // Check for a diamond. We won't deal with any critical edges.

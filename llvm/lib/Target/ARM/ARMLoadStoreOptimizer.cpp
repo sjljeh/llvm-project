@@ -49,6 +49,7 @@
 #include "llvm/CodeGen/TargetRegisterInfo.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
 #include "llvm/IR/DebugLoc.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Type.h"
 #include "llvm/InitializePasses.h"
@@ -2106,6 +2107,11 @@ bool ARMLoadStoreOpt::CombineMovBx(MachineBasicBlock &MBB) {
 
 bool ARMLoadStoreOpt::runOnMachineFunction(
     MachineFunction &Fn, const RegisterClassInfo &RegClassInfo) {
+  // Merging loads/stores into LDM/STM/LDRD/STRD can reorder faulting memory
+  // accesses across observable stores or widen accesses across guard pages.
+  if (usesAsynchronousEH(Fn.getFunction()))
+    return false;
+
   STI = &Fn.getSubtarget<ARMSubtarget>();
   TL = STI->getTargetLowering();
   AFI = Fn.getInfo<ARMFunctionInfo>();
@@ -2211,7 +2217,8 @@ INITIALIZE_PASS_END(ARMPreAllocLoadStoreOptLegacy, "arm-prera-ldst-opt",
 bool ARMPreAllocLoadStoreOpt::runOnMachineFunction(MachineFunction &Fn,
                                                    AliasAnalysis *AAIn,
                                                    MachineDominatorTree *DTIn) {
-  if (Fn.getSubtarget<ARMSubtarget>().getCLOpts().assume_misaligned_load_store)
+  if (Fn.getSubtarget<ARMSubtarget>().getCLOpts().assume_misaligned_load_store ||
+      usesAsynchronousEH(Fn.getFunction()))
     return false;
 
   AA = AAIn;

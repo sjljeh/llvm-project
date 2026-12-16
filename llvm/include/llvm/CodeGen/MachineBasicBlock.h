@@ -147,6 +147,13 @@ private:
   /// call frame pseudos.
   unsigned CallFrameSize = 0;
 
+  /// Under asynchronous exceptions (/EHa or explicit SEH __try), records the
+  /// WinEH state number assigned to this basic block so Machine passes (e.g.,
+  /// MachineSink, MachineLICM, BranchFolding, TailDuplicator) and WinException
+  /// IP-to-state emission preserve exact async-EH state boundaries.
+  static constexpr int InvalidAsyncEHState = std::numeric_limits<int>::min();
+  int AsyncEHState = InvalidAsyncEHState;
+
   MachineFunction *xParent;
   Instructions Insts;
 
@@ -468,6 +475,11 @@ public:
   inline iterator_range<const_succ_iterator> successors() const {
     return make_range(succ_begin(), succ_end());
   }
+
+  /// Asynchronous EH (/EHa / explicit SEH __try) state tracking.
+  bool hasAsyncEHState() const { return AsyncEHState != InvalidAsyncEHState; }
+  int getAsyncEHState() const { return AsyncEHState; }
+  void setAsyncEHState(int State) { AsyncEHState = State; }
 
   // LiveIn management methods.
 

@@ -1076,6 +1076,17 @@ bool MachineLICMImpl::IsLICMCandidate(MachineInstr &I, MachineLoop *CurLoop) {
     return false;
   }
 
+  // Under asynchronous exceptions (/EHa or explicit SEH __try), do not hoist
+  // potentially trapping instructions across an async-EH state boundary.
+  if (I.mayLoadOrStore() || I.mayRaiseFPException() ||
+      I.hasUnmodeledSideEffects()) {
+    const MachineBasicBlock *MBB = I.getParent();
+    const MachineBasicBlock *Preheader = CurLoop->getLoopPreheader();
+    if (MBB->hasAsyncEHState() &&
+        (!Preheader || Preheader->getAsyncEHState() != MBB->getAsyncEHState()))
+      return false;
+  }
+
   // If it is a load then check if it is guaranteed to execute by making sure
   // that it dominates all exiting blocks. If it doesn't, then there is a path
   // out of the loop which does not execute this load, so we can't hoist it.
@@ -1606,6 +1617,10 @@ unsigned MachineLICMImpl::Hoist(MachineInstr *MI, MachineBasicBlock *Preheader,
   bool HasExtractHoistableLoad = false;
   if (!IsLoopInvariantInst(*MI, CurLoop) ||
       !IsProfitableToHoist(*MI, CurLoop)) {
+    // Do not unfold and hoist a load across an async-EH state boundary.
+    if (SrcBlock->hasAsyncEHState() &&
+        Preheader->getAsyncEHState() != SrcBlock->getAsyncEHState())
+      return HoistResult::NotHoisted;
     // If not, try unfolding a hoistable load.
     MI = ExtractHoistableLoad(MI, CurLoop);
     if (!MI)

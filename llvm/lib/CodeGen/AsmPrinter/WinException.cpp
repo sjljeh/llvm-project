@@ -25,6 +25,7 @@
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
 #include "llvm/CodeGen/WinEHFuncInfo.h"
 #include "llvm/IR/DataLayout.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Module.h"
 #include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCContext.h"
@@ -757,8 +758,20 @@ private:
 InvokeStateChangeIterator &InvokeStateChangeIterator::scan() {
   bool IsNewBlock = false;
   for (; MFI != MFE; ++MFI, IsNewBlock = true) {
-    if (IsNewBlock)
+    if (IsNewBlock) {
       MBBI = MFI->begin();
+      if (!VisitingInvoke && LastStateChange.NewState != BaseState &&
+          MFI->hasAsyncEHState() && MFI->getAsyncEHState() == BaseState) {
+        // This block belongs to BaseState and carries no EH_LABELs of its own.
+        // Close out the preceding non-BaseState range at CurrentEndLabel so
+        // hardware faults in this block are not erroneously covered by it.
+        LastStateChange.PreviousEndLabel = CurrentEndLabel;
+        LastStateChange.NewStartLabel = nullptr;
+        LastStateChange.NewState = BaseState;
+        CurrentEndLabel = nullptr;
+        return *this;
+      }
+    }
     for (auto MBBE = MFI->end(); MBBI != MBBE; ++MBBI) {
       const MachineInstr &MI = *MBBI;
       if (!VisitingInvoke && LastStateChange.NewState != BaseState &&
@@ -790,12 +803,16 @@ InvokeStateChangeIterator &InvokeStateChangeIterator::scan() {
       auto &StateAndEnd = InvokeMapIter->second;
       int NewState = StateAndEnd.first;
       // Keep track of the fact that we're between EH start/end labels so
-      // we know not to treat the inoke we'll see as unwinding to caller.
+      // we know not to treat the invoke we'll see as unwinding to caller.
+      bool WasVisitingInvoke = VisitingInvoke;
       VisitingInvoke = true;
       if (NewState == LastStateChange.NewState) {
-        // The state isn't actually changing here.  Record the new end and
-        // keep going.
-        CurrentEndLabel = StateAndEnd.second;
+        // The state isn't actually changing here. Only update CurrentEndLabel
+        // when starting a new (non-nested) range; if we are already inside an
+        // enclosing block-level EH range for the same state, keep the outer
+        // end label so instructions after an inner invoke remain covered.
+        if (!WasVisitingInvoke)
+          CurrentEndLabel = StateAndEnd.second;
         continue;
       }
       // Found a state change to report
@@ -1018,7 +1035,7 @@ void WinException::emitCXXFrameHandler4Table(const MachineFunction *MF) {
       FI.LocalState[FI.States[State]] = State;
   }
 
-  const bool IsEHa = MMI->getModule()->getModuleFlag("eh-asynch");
+  const bool IsEHa = usesAsynchronousEH(F);
   const bool IsNoExcept = F.hasFnAttribute(MSVCXXNoexceptAttr);
   const TargetFrameLowering *TFI = MF->getSubtarget().getFrameLowering();
 
@@ -1368,7 +1385,7 @@ void WinException::emitCXXFrameHandler3Table(const MachineFunction *MF) {
   OS.emitInt32(0);
 
   AddComment("EHFlags");
-  int EHFlags = MMI->getModule()->getModuleFlag("eh-asynch") ? 0 : 1;
+  int EHFlags = usesAsynchronousEH(F) ? 0 : 1;
   if (F.hasFnAttribute(MSVCXXNoexceptAttr))
     EHFlags |= 4;
   OS.emitInt32(EHFlags);
