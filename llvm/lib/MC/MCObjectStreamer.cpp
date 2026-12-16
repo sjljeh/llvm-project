@@ -430,22 +430,23 @@ void MCObjectStreamer::emitInstruction(const MCInst &Inst,
       emitInstToFragment(relaxToFixpoint(Inst), STI);
     else
       emitInstToFragment(Inst, STI);
-    return;
-  }
-
-  if (!(Backend.mayNeedRelaxation(Inst.getOpcode(), Inst.getOperands(), STI) ||
-        Backend.allowEnhancedRelaxation())) {
+  } else if (!(Backend.mayNeedRelaxation(Inst.getOpcode(), Inst.getOperands(),
+                                         STI) ||
+               Backend.allowEnhancedRelaxation())) {
     emitInstToData(Inst, STI);
-    return;
-  }
-
-  // Otherwise, relax and emit it as data if RelaxAll is specified.
-  if (Assembler.getRelaxAll()) {
+  } else if (Assembler.getRelaxAll()) {
+    // Otherwise, relax and emit it as data if RelaxAll is specified.
     emitInstToData(relaxToFixpoint(Inst), STI);
-    return;
+  } else {
+    emitInstToFragment(Inst, STI);
   }
 
-  emitInstToFragment(Inst, STI);
+  if (PendingWinEpilogAfterTerm) {
+    WinEH::FrameInfo *CurFrame = getCurrentWinFrameInfo();
+    if (CurFrame && Sec == CurFrame->TextSection)
+      PendingWinEpilogAfterTerm->AfterTerminator = emitCFILabel();
+    PendingWinEpilogAfterTerm = nullptr;
+  }
 }
 
 void MCObjectStreamer::emitInstToData(const MCInst &Inst,

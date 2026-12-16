@@ -71,6 +71,7 @@ struct FrameInfo {
     unsigned Condition;
     const MCSymbol *Start = nullptr;
     const MCSymbol *End = nullptr;
+    const MCSymbol *AfterTerminator = nullptr;
     const MCSymbol *UnwindV2Start = nullptr;
     SMLoc Loc;
   };

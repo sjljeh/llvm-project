@@ -266,6 +266,8 @@ protected:
 
   // Symbol of the current epilog for which we are processing SEH directives.
   WinEH::FrameInfo::Epilog *CurrentWinEpilog = nullptr;
+  // Epilog awaiting a post-terminator label for Unwind V3 fragment splitting.
+  WinEH::FrameInfo::Epilog *PendingWinEpilogAfterTerm = nullptr;
 
   MCFragment *CurFrag = nullptr;
 

@@ -104,6 +104,8 @@ void MCStreamer::setLFIRewriter(std::unique_ptr<MCLFIRewriter> Rewriter) {
 void MCStreamer::reset() {
   DwarfFrameInfos.clear();
   CurrentWinFrameInfo = nullptr;
+  CurrentWinEpilog = nullptr;
+  PendingWinEpilogAfterTerm = nullptr;
   WinFrameInfos.clear();
   SectionStack.clear();
   SectionStack.push_back(std::pair<MCSectionSubPair, MCSectionSubPair>());
@@ -854,6 +856,7 @@ void MCStreamer::emitWinCFIEndProc(SMLoc Loc) {
   if (!CurFrame)
     return;
   CurrentWinFrameInfo = nullptr;
+  PendingWinEpilogAfterTerm = nullptr;
 
   MCSymbol *Label = emitCFILabel();
   CurFrame->End = Label;
@@ -881,6 +884,7 @@ void MCStreamer::emitWinCFIFuncletOrFuncEnd(SMLoc Loc) {
   WinEH::FrameInfo *CurFrame = EnsureValidWinFrameInfo(Loc);
   if (!CurFrame)
     return;
+  PendingWinEpilogAfterTerm = nullptr;
 
   MCSymbol *Label = emitCFILabel();
   const MCSymbol **FuncletOrFuncEndPtr =
@@ -906,6 +910,7 @@ void MCStreamer::emitWinCFISplitChained(SMLoc Loc) {
              "middle of an epilogue in " +
                  CurFrame->Function->getName());
 
+  PendingWinEpilogAfterTerm = nullptr;
   MCSymbol *Label = emitCFILabel();
 
   // Complete the current frame before starting a new, chained one.
@@ -940,6 +945,7 @@ void MCStreamer::emitWinEHHandler(const MCSymbol *Sym, bool Unwind, bool Except,
 }
 
 void MCStreamer::emitWinEHHandlerData(SMLoc Loc) {
+  PendingWinEpilogAfterTerm = nullptr;
   WinEH::FrameInfo *CurFrame = EnsureValidWinFrameInfo(Loc);
   if (!CurFrame)
     return;
@@ -1216,6 +1222,7 @@ void MCStreamer::emitWinCFIBeginEpilogue(SMLoc Loc) {
              "(.seh_endprologue) in " +
                  CurFrame->Function->getName());
   }
+  PendingWinEpilogAfterTerm = nullptr;
   CurrentWinEpilog =
       &CurFrame->EpilogMap.insert_or_assign(Label, WinEH::FrameInfo::Epilog())
            .first->second;
@@ -1240,6 +1247,8 @@ void MCStreamer::emitWinCFIEndEpilogue(SMLoc Loc) {
   }
 
   CurrentWinEpilog->End = emitCFILabel();
+  PendingWinEpilogAfterTerm =
+      CurFrame->Version >= 3 ? CurrentWinEpilog : nullptr;
   CurrentWinEpilog = nullptr;
 }
 
