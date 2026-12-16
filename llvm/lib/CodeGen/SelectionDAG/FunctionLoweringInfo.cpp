@@ -107,6 +107,7 @@ void FunctionLoweringInfo::set(const Function &fn, MachineFunction &mf,
 
   // If this personality uses funclets, we need to do a bit more work.
   DenseMap<const AllocaInst *, TinyPtrVector<int *>> CatchObjects;
+  DenseMap<const AllocaInst *, TinyPtrVector<int *>> FH4UnwindObjects;
   EHPersonality Personality = classifyEHPersonality(
       Fn->hasPersonalityFn() ? Fn->getPersonalityFn() : nullptr);
   if (isFuncletEHPersonality(Personality)) {
@@ -128,6 +129,13 @@ void FunctionLoweringInfo::set(const Function &fn, MachineFunction &mf,
           H.CatchObj.FrameIndex = INT_MAX;
       }
     }
+    for (CxxUnwindMapEntry &UME : EHInfo.CxxUnwindMap)
+      if (UME.Type == CxxUnwindMapEntry::ActionType::DtorWithObj ||
+          UME.Type == CxxUnwindMapEntry::ActionType::DtorWithPtrToObj) {
+        const AllocaInst *AI = UME.Object.Alloca;
+        UME.Object.FrameIndex = INT_MAX;
+        FH4UnwindObjects[AI].push_back(&UME.Object.FrameIndex);
+      }
   }
 
   // Initialize the mapping of values to registers.  This is only set up for
@@ -173,6 +181,10 @@ void FunctionLoweringInfo::set(const Function &fn, MachineFunction &mf,
             for (int *CatchObjPtr : Iter->second)
               *CatchObjPtr = FrameIndex;
           }
+          if (auto UnwindIter = FH4UnwindObjects.find(AI);
+              UnwindIter != FH4UnwindObjects.end())
+            for (int *UnwindObjPtr : UnwindIter->second)
+              *UnwindObjPtr = FrameIndex;
         } else {
           // FIXME: Overaligned static allocas should be grouped into
           // a single dynamic allocation instead of using a separate
@@ -322,11 +334,65 @@ void FunctionLoweringInfo::set(const Function &fn, MachineFunction &mf,
   if (isFuncletEHPersonality(Personality)) {
     WinEHFuncInfo &EHInfo = *MF->getWinEHFuncInfo();
 
+    // Direct FH4 destructors address non-fixed stack slots from
+    // RtlVirtualUnwind's pre-alignment EstablisherFrame without applying a
+    // dynamic realignment mask, and require a static frame index. Fall back to
+    // the outlined cleanup funclet when the slot could not be statically
+    // assigned or the function may dynamically realign its stack.
+    if (!FH4UnwindObjects.empty()) {
+      const TargetRegisterInfo *TRI = MF->getSubtarget().getRegisterInfo();
+      const DataLayout &DL = MF->getDataLayout();
+      bool MayRealignStack = TRI->hasStackRealignment(*MF);
+      if (!MayRealignStack && TRI->canRealignStack(*MF)) {
+        auto NeedsOverAlignedSpill = [&](Type *Ty) {
+          return Ty && Ty->isSized() && DL.getABITypeAlign(Ty) > StackAlign;
+        };
+        for (const Argument &Arg : Fn->args())
+          if (NeedsOverAlignedSpill(Arg.getType())) {
+            MayRealignStack = true;
+            break;
+          }
+        for (const BasicBlock &BB : *Fn) {
+          if (MayRealignStack)
+            break;
+          for (const Instruction &I : BB) {
+            if (NeedsOverAlignedSpill(I.getType())) {
+              MayRealignStack = true;
+              break;
+            }
+            for (const Value *Op : I.operands()) {
+              if (NeedsOverAlignedSpill(Op->getType())) {
+                MayRealignStack = true;
+                break;
+              }
+            }
+            if (MayRealignStack)
+              break;
+          }
+        }
+      }
+      for (CxxUnwindMapEntry &UME : EHInfo.CxxUnwindMap) {
+        if ((UME.Type == CxxUnwindMapEntry::ActionType::DtorWithObj ||
+             UME.Type == CxxUnwindMapEntry::ActionType::DtorWithPtrToObj) &&
+            (UME.Object.FrameIndex == INT_MAX || MayRealignStack)) {
+          UME.Type = CxxUnwindMapEntry::ActionType::Cleanup;
+          UME.Action = nullptr;
+          UME.Object.FrameIndex = INT_MAX;
+        }
+      }
+    }
+
     // Map all BB references in the WinEH data to MBBs.
     for (WinEHTryBlockMapEntry &TBME : EHInfo.TryBlockMap) {
       for (WinEHHandlerType &H : TBME.HandlerArray) {
         if (H.Handler)
           H.Handler = getMBB(cast<const BasicBlock *>(H.Handler));
+        for (MBBOrBasicBlock &Continuation : H.Continuations) {
+          MachineBasicBlock *ContMBB =
+              getMBB(cast<const BasicBlock *>(Continuation));
+          ContMBB->setMachineBlockAddressTaken();
+          Continuation = ContMBB;
+        }
       }
     }
     for (CxxUnwindMapEntry &UME : EHInfo.CxxUnwindMap)

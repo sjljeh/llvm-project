@@ -19,6 +19,7 @@
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DerivedTypes.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
@@ -749,6 +750,12 @@ bool llvm::isInTailCallPosition(const CallBase &Call, const TargetMachine &TM,
   }
 
   const Function *F = ExitBB->getParent();
+  // An MSVC C++ noexcept function relies on its frame remaining on the stack
+  // so __CxxFrameHandler{3,4} can intercept escaping exceptions and call
+  // std::terminate(). Do not tail-call potentially throwing callees.
+  if (!Call.isMustTailCall() && F->hasFnAttribute(MSVCXXNoexceptAttr) &&
+      mayThrowInMSVCXXNoexcept(Call))
+    return false;
   return returnTypeIsEligibleForTailCall(
       F, &Call, Ret, *TM.getSubtargetImpl(*F)->getTargetLowering(),
       ReturnsFirstArg);

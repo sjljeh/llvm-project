@@ -10,14 +10,21 @@
 #define LLVM_IR_EHPERSONALITIES_H
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/TinyPtrVector.h"
 #include "llvm/Support/Compiler.h"
 
 namespace llvm {
 class BasicBlock;
+class CallBase;
 class Function;
 class Triple;
 class Value;
+
+/// Marks a function whose noexcept contract is enforced by MSVC C++ EH
+/// metadata (__CxxFrameHandler3 / __CxxFrameHandler4). This is distinct from
+/// generic nounwind, which optimizations can infer.
+inline constexpr StringLiteral MSVCXXNoexceptAttr = "msvc-cxx-eh-noexcept";
 
 enum class EHPersonality {
   Unknown,
@@ -42,6 +49,9 @@ enum class EHPersonality {
 /// that we understand.  If so, return a description of it; otherwise return
 /// Unknown.
 LLVM_ABI EHPersonality classifyEHPersonality(const Value *Pers);
+
+/// Returns true if \p Pers is the compact x64 Microsoft C++ personality.
+LLVM_ABI bool isMSVCXXFrameHandler4(const Value *Pers);
 
 LLVM_ABI StringRef getEHPersonalityName(EHPersonality Pers);
 
@@ -106,6 +116,12 @@ inline bool isNoOpWithoutInvoke(EHPersonality Pers) {
   }
   llvm_unreachable("invalid enum");
 }
+
+/// Return true if \p CB may throw a C++ exception that must be intercepted by
+/// an enclosing function's MSVC C++ EH noexcept metadata. Call sites inside a
+/// noexcept (nounwind) function may carry a call-site nounwind attribute even
+/// when the callee can throw, so this inspects the callee as well.
+LLVM_ABI bool mayThrowInMSVCXXNoexcept(const CallBase &CB);
 
 LLVM_ABI bool canSimplifyInvokeNoUnwind(const Function *F);
 

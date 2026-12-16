@@ -46,6 +46,7 @@ EHPersonality llvm::classifyEHPersonality(const Value *Pers) {
       .Case("_except_handler4", EHPersonality::MSVC_X86SEH)
       .Case("__C_specific_handler", EHPersonality::MSVC_TableSEH)
       .Case("__CxxFrameHandler3", EHPersonality::MSVC_CXX)
+      .Case("__CxxFrameHandler4", EHPersonality::MSVC_CXX)
       .Case("ProcessCLRException", EHPersonality::CoreCLR)
       // Rust mangles its personality function, so we can't test exact equality.
       .EndsWith("rust_eh_personality", EHPersonality::Rust)
@@ -54,6 +55,27 @@ EHPersonality llvm::classifyEHPersonality(const Value *Pers) {
       .Case("__zos_cxx_personality_v2", EHPersonality::ZOS_CXX)
       .Case("_d_eh_personality_wasm", EHPersonality::Wasm_D)
       .Default(EHPersonality::Unknown);
+}
+
+bool llvm::isMSVCXXFrameHandler4(const Value *Pers) {
+  const GlobalValue *F =
+      Pers ? dyn_cast<GlobalValue>(Pers->stripPointerCasts()) : nullptr;
+  if (!F || !F->getValueType() || !F->getValueType()->isFunctionTy())
+    return false;
+
+  StringRef Name = F->getName();
+  if (F->getParent()->getTargetTriple().isWindowsArm64EC())
+    Name.consume_front("#");
+  return Name == "__CxxFrameHandler4";
+}
+
+bool llvm::mayThrowInMSVCXXNoexcept(const CallBase &CB) {
+  if (!CB.doesNotThrow())
+    return true;
+  if (CB.isInlineAsm())
+    return false;
+  const Function *Callee = CB.getCalledFunction();
+  return !Callee || (!Callee->isIntrinsic() && !Callee->doesNotThrow());
 }
 
 StringRef llvm::getEHPersonalityName(EHPersonality Pers) {

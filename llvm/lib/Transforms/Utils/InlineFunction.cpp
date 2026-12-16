@@ -2662,6 +2662,45 @@ llvm::InlineResult llvm::CanInlineCallSite(const CallBase &CB,
       return InlineResult::failure("incompatible GC");
   }
 
+  // MSVC C++ EH represents noexcept as a function-wide flag. It cannot be
+  // preserved when a marked callee is inlined into an unmarked caller, or when
+  // an exception escaping the callee would be caught or unwound locally instead
+  // of terminating.
+  auto HasMSVCXXNoexceptBoundary = [&]() {
+    for (const BasicBlock &CalledBB : *CalledFunc) {
+      for (const Instruction &I : CalledBB) {
+        if (const auto *CI = dyn_cast<CallInst>(&I))
+          if (mayThrowInMSVCXXNoexcept(*CI))
+            return true;
+      }
+      const Instruction *Term = CalledBB.getTerminator();
+      if (const auto *CRI = dyn_cast<CleanupReturnInst>(Term)) {
+        if (CRI->unwindsToCaller())
+          return true;
+      } else if (const auto *CSI = dyn_cast<CatchSwitchInst>(Term)) {
+        if (CSI->unwindsToCaller())
+          return true;
+      }
+    }
+    return false;
+  };
+  if (CalledFunc->hasFnAttribute(MSVCXXNoexceptAttr)) {
+    if (!Caller->hasFnAttribute(MSVCXXNoexceptAttr))
+      return InlineResult::failure("incompatible Microsoft C++ EH noexcept");
+    if (HasMSVCXXNoexceptBoundary()) {
+      if (isa<InvokeInst>(CB))
+        return InlineResult::failure(
+            "Microsoft C++ EH noexcept callee at invoke");
+      // Under asynchronous EH (/EHa), a CallInst inside an active try/cleanup
+      // scope inherits that enclosing EH state rather than resetting to the
+      // function's base state.
+      if (usesAsynchronousEH(*Caller) &&
+          any_of(*Caller, [](const BasicBlock &BB) { return BB.isEHPad(); }))
+        return InlineResult::failure(
+            "Microsoft C++ EH noexcept callee in asynchronous EH caller");
+    }
+  }
+
   // Get the personality function from the callee if it contains a landing pad.
   Constant *CalledPersonality =
       CalledFunc->hasPersonalityFn()
@@ -2698,6 +2737,22 @@ llvm::InlineResult llvm::CanInlineCallSite(const CallBase &CB,
 
       if (IFI.CallSiteEHPad) {
         if (Personality == EHPersonality::MSVC_CXX) {
+          // An exception escaping a noexcept callee must terminate rather than
+          // unwind to an enclosing try/catch or cleanup in the caller. Inside a
+          // locally-unwinding funclet (such as a catch inside an outer try or
+          // cleanup), VCRuntime propagates exceptions out of the funclet to the
+          // enclosing handler instead of terminating, and the generic inliner
+          // would also replace escaping cleanuprets with unreachable.
+          if (CalledFunc->hasFnAttribute(MSVCXXNoexceptAttr) &&
+              HasMSVCXXNoexceptBoundary()) {
+            UnwindDestMemoTy FuncletUnwindMap;
+            Value *UnwindDest =
+                getUnwindDestToken(IFI.CallSiteEHPad, FuncletUnwindMap);
+            if (UnwindDest && !isa<ConstantTokenNone>(UnwindDest))
+              return InlineResult::failure(
+                  "Microsoft C++ EH noexcept callee in local-unwind funclet");
+          }
+
           // The MSVC personality cannot tolerate catches getting inlined into
           // cleanup funclets.
           if (isa<CleanupPadInst>(IFI.CallSiteEHPad)) {
@@ -3067,7 +3122,13 @@ void llvm::InlineFunctionImpl(CallBase &CB, InlineFunctionInfo &IFI,
 
   // If the call to the callee cannot throw, set the 'nounwind' flag on any
   // calls that we inline.
-  bool MarkNoUnwind = CB.doesNotThrow();
+  // An MSVC C++ noexcept function is marked nounwind because its personality
+  // handler turns escaping exceptions into std::terminate(), not because calls
+  // inside it cannot throw. Marking cloned throwing calls nounwind would allow
+  // enclosing try/catch blocks in the caller to merge across them or middle-end
+  // passes to remove them.
+  bool MarkNoUnwind =
+      CB.doesNotThrow() && !CalledFunc->hasFnAttribute(MSVCXXNoexceptAttr);
 
   SmallVector<Value*,4> VarArgsToForward;
   SmallVector<AttributeSet, 4> VarArgsAttrs;
@@ -3145,10 +3206,16 @@ void llvm::InlineFunctionImpl(CallBase &CB, InlineFunctionInfo &IFI,
         //    f ->          g -> musttail f  ==>  f ->          f
         //    f ->          g ->     tail f  ==>  f ->          f
         //
-        // Inlined notail calls should remain notail calls.
+        // Inlined notail calls should remain notail calls. When inlining into
+        // an MSVC C++ noexcept caller, any potentially throwing cloned call
+        // must also be marked notail so tail-call elimination cannot pop the
+        // frame and bypass std::terminate().
         CallInst::TailCallKind ChildTCK = CI->getTailCallKind();
         if (ChildTCK != CallInst::TCK_NoTail)
           ChildTCK = std::min(CallSiteTailKind, ChildTCK);
+        if (Caller->hasFnAttribute(MSVCXXNoexceptAttr) &&
+            ChildTCK != CallInst::TCK_MustTail && mayThrowInMSVCXXNoexcept(*CI))
+          ChildTCK = CallInst::TCK_NoTail;
         CI->setTailCallKind(ChildTCK);
         InlinedMustTailCalls |= CI->isMustTailCall();
 
@@ -3158,6 +3225,11 @@ void llvm::InlineFunctionImpl(CallBase &CB, InlineFunctionInfo &IFI,
         // inlining, commonly when the callee is an intrinsic.
         if (MarkNoUnwind && !CI->doesNotThrow())
           CI->setDoesNotThrow();
+        else if (CalledFunc->hasFnAttribute(MSVCXXNoexceptAttr) &&
+                 CI->getAttributes().hasFnAttr(Attribute::NoUnwind) &&
+                 mayThrowInMSVCXXNoexcept(*CI)) {
+          CI->removeFnAttr(Attribute::NoUnwind);
+        }
       }
     }
   }
