@@ -30,6 +30,7 @@
 #include "llvm/Option/Arg.h"
 #include "llvm/Option/ArgList.h"
 #include "llvm/Option/Option.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Compression.h"
 #include "llvm/Support/Driver.h"
 #include "llvm/Support/FormatVariadic.h"
@@ -38,6 +39,7 @@
 #include "llvm/Support/Path.h"
 #include "llvm/Support/Process.h"
 #include "llvm/Support/SourceMgr.h"
+#include "llvm/Support/StringSaver.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/ToolOutputFile.h"
 #include "llvm/Support/VirtualFileSystem.h"
@@ -202,9 +204,12 @@ int llvm_ml_main(int Argc, char **Argv, const llvm::ToolContext &) {
 
   MLOptTable T;
   unsigned MissingArgIndex, MissingArgCount;
-  ArrayRef<const char *> ArgsArr = ArrayRef(Argv + 1, Argc - 1);
+  BumpPtrAllocator Alloc;
+  StringSaver Saver(Alloc);
+  SmallVector<const char *, 16> ExpandedArgs(Argv + 1, Argv + Argc);
+  cl::ExpandResponseFiles(Saver, cl::TokenizeWindowsCommandLine, ExpandedArgs);
   opt::InputArgList InputArgs =
-      T.ParseArgs(ArgsArr, MissingArgIndex, MissingArgCount);
+      T.ParseArgs(ExpandedArgs, MissingArgIndex, MissingArgCount);
 
   std::string InputFilename;
   for (auto *Arg : InputArgs.filtered(OPT_INPUT)) {
@@ -355,15 +360,25 @@ int llvm_ml_main(int Argc, char **Argv, const llvm::ToolContext &) {
   Ctx.setMainFileName(InputFilename);
 
   StringRef FileType = InputArgs.getLastArgValue(OPT_filetype, "obj");
+  auto makeStemOutputName = [&](StringRef InFile) {
+    SmallString<255> Base(sys::path::filename(InFile));
+    sys::path::replace_extension(Base, FileType);
+    return Base;
+  };
   SmallString<255> DefaultOutputFilename;
-  if (InputArgs.hasArg(OPT_as_lex)) {
+  if (InputArgs.hasArg(OPT_as_lex) || InputFilename == "-") {
     DefaultOutputFilename = "-";
   } else {
-    DefaultOutputFilename = InputFilename;
-    sys::path::replace_extension(DefaultOutputFilename, FileType);
+    DefaultOutputFilename = makeStemOutputName(InputFilename);
   }
-  const StringRef OutputFilename =
-      InputArgs.getLastArgValue(OPT_output_file, DefaultOutputFilename);
+  SmallString<255> ResolvedOutput(
+      InputArgs.getLastArgValue(OPT_output_file, DefaultOutputFilename));
+  if (ResolvedOutput != "-" &&
+      (ResolvedOutput.ends_with("\\") || ResolvedOutput.ends_with("/") ||
+       sys::fs::is_directory(ResolvedOutput))) {
+    sys::path::append(ResolvedOutput, makeStemOutputName(InputFilename));
+  }
+  const StringRef OutputFilename = ResolvedOutput;
   SmallString<255> ObjectFilenameForDebug(OutputFilename);
   if (ObjectFilenameForDebug != "-" &&
       !sys::path::is_absolute(ObjectFilenameForDebug))
