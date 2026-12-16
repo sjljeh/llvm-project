@@ -11,11 +11,23 @@
 //===---------------------------------------------------------------------===//
 
 #include "llvm/WindowsManifest/WindowsManifestMerger.h"
+#include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/Config/config.h"
+#include "llvm/Support/Base64.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Path.h"
+#include "llvm/Support/SHA1.h"
+#include "llvm/Support/WindowsGUID.h"
+
+#include <optional>
 
 #if LLVM_ENABLE_LIBXML2
 #include <libxml/xmlreader.h>
+#if defined(LIBXML_C14N_ENABLED)
+#include <libxml/c14n.h>
+#endif
 #endif
 
 #define TO_XML_CHAR(X) reinterpret_cast<const unsigned char *>(X)
@@ -33,7 +45,11 @@ void WindowsManifestError::log(raw_ostream &OS) const { OS << Msg; }
 class WindowsManifestMerger::WindowsManifestMergerImpl {
 public:
   Error merge(MemoryBufferRef Manifest);
-  std::unique_ptr<MemoryBuffer> getMergedManifest();
+  Expected<std::unique_ptr<MemoryBuffer>> getMergedManifest(bool Canonicalize);
+  Error updateFileHashes(StringRef SearchDir);
+  Error validateFileHashes(StringRef SearchDir) const;
+  Error validateManifest() const;
+  Error checkForDuplicates() const;
 
 private:
   static void errorCallback(void *Ctx, const char *Format, ...);
@@ -48,6 +64,7 @@ private:
   bool Merged = false;
   int BufferSize = 0;
   std::unique_ptr<xmlChar, XmlDeleter> Buffer;
+  std::string CanonicalBuffer;
 #endif
   bool ParseErrorOccurred = false;
 };
@@ -70,7 +87,8 @@ static constexpr std::pair<StringLiteral, StringLiteral> MtNsHrefsPrefixes[] = {
     {"http://schemas.microsoft.com/SMI/2019/WindowsSettings",
      "ms_windowsSettings2019"},
     {"http://schemas.microsoft.com/SMI/2020/WindowsSettings",
-     "ms_windowsSettings2020"}};
+     "ms_windowsSettings2020"},
+    {"urn:schemas-microsoft-com:winrt.v1", "ms_winrtv1"}};
 
 static bool xmlStringsEqual(const unsigned char *A, const unsigned char *B) {
   // Handle null pointers.  Comparison of 2 null pointers returns true because
@@ -715,7 +733,11 @@ Error WindowsManifestMerger::WindowsManifestMergerImpl::merge(
   xmlSetGenericErrorFunc(nullptr, nullptr);
   if (auto E = getParseError())
     return E;
+  if (!ManifestXML)
+    return make_error<WindowsManifestError>("invalid xml document");
   xmlNodePtr AdditionalRoot = xmlDocGetRootElement(ManifestXML.get());
+  if (!AdditionalRoot)
+    return make_error<WindowsManifestError>("invalid xml document");
   stripComments(AdditionalRoot);
   setAttributeNamespaces(AdditionalRoot);
   if (CombinedDoc == nullptr) {
@@ -735,8 +757,519 @@ Error WindowsManifestMerger::WindowsManifestMergerImpl::merge(
   return Error::success();
 }
 
-std::unique_ptr<MemoryBuffer>
-WindowsManifestMerger::WindowsManifestMergerImpl::getMergedManifest() {
+static std::optional<StringRef> getAttrValue(xmlNodePtr Node,
+                                             StringRef AttrName) {
+  for (xmlAttrPtr Attr = Node->properties; Attr; Attr = Attr->next) {
+    if (StringRef(FROM_XML_CHAR(Attr->name)) == AttrName) {
+      if (Attr->children && Attr->children->content)
+        return StringRef(FROM_XML_CHAR(Attr->children->content));
+      return StringRef("");
+    }
+  }
+  return std::nullopt;
+}
+
+static std::string getNodeText(xmlNodePtr Node) {
+  xmlChar *Raw = xmlNodeGetContent(Node);
+  if (!Raw)
+    return "";
+  std::string Result(FROM_XML_CHAR(Raw));
+  xmlFree(Raw);
+  return Result;
+}
+
+static bool isValidFourPartVersion(StringRef S) {
+  SmallVector<StringRef, 4> Parts;
+  S.split(Parts, '.');
+  if (Parts.size() != 4)
+    return false;
+  for (StringRef P : Parts) {
+    if (P.empty())
+      return false;
+    for (char C : P)
+      if (!isDigit(C))
+        return false;
+    uint16_t Val = 0;
+    if (P.getAsInteger(10, Val))
+      return false;
+  }
+  return true;
+}
+
+static bool isValidPublicKeyToken(StringRef S) {
+  if (S == "*")
+    return true;
+  if (S.size() != 16)
+    return false;
+  return llvm::all_of(S, [](char C) { return isHexDigit(C); });
+}
+
+static bool isValidProcessorArchitecture(StringRef S) {
+  for (StringRef Valid :
+       {"x86", "amd64", "ia64", "arm", "arm64", "msil", "*"}) {
+    if (S == Valid)
+      return true;
+  }
+  return false;
+}
+
+// Real mt.exe strictly requires 40-char lowercase hex SHA-1 digests.
+static bool isLowerHex40(StringRef S) {
+  if (S.size() != 40)
+    return false;
+  return llvm::all_of(
+      S, [](char C) { return (C >= '0' && C <= '9') || (C >= 'a' && C <= 'f'); });
+}
+
+static std::string resolveFilePath(StringRef SearchDir, StringRef FileName) {
+  if (SearchDir.empty() || sys::path::is_absolute(FileName))
+    return FileName.str();
+  SmallString<256> Path(SearchDir);
+  sys::path::append(Path, FileName);
+  return std::string(Path);
+}
+
+#if defined(LIBXML_C14N_ENABLED)
+static void clearDefaultAttrNamespaces(xmlNodePtr Node) {
+  if (!Node)
+    return;
+  for (xmlAttrPtr Attr = Node->properties; Attr; Attr = Attr->next) {
+    if (Attr->ns && Attr->ns->prefix == nullptr)
+      Attr->ns = nullptr;
+  }
+  for (xmlNodePtr Child = Node->children; Child; Child = Child->next)
+    clearDefaultAttrNamespaces(Child);
+}
+#endif
+
+Error WindowsManifestMerger::WindowsManifestMergerImpl::updateFileHashes(
+    StringRef SearchDir) {
+  if (Merged)
+    return make_error<WindowsManifestError>(
+        "updateFileHashes after getMergedManifest is not supported");
+  if (!CombinedDoc)
+    return Error::success();
+  xmlNodePtr Root = xmlDocGetRootElement(CombinedDoc);
+  if (!Root)
+    return Error::success();
+
+  for (xmlNodePtr Child = Root->children; Child; Child = Child->next) {
+    if (Child->type != XML_ELEMENT_NODE ||
+        !xmlStringsEqual(Child->name, TO_XML_CHAR("file")))
+      continue;
+
+    auto NameAttr = getAttrValue(Child, "name");
+    if (!NameAttr || NameAttr->empty())
+      return make_error<WindowsManifestError>(
+          "<file> element is missing required 'name' attribute");
+
+    std::string FullPath = resolveFilePath(SearchDir, *NameAttr);
+    ErrorOr<std::unique_ptr<MemoryBuffer>> BufOrErr =
+        MemoryBuffer::getFile(FullPath);
+    if (!BufOrErr)
+      return make_error<WindowsManifestError>(
+          Twine("Failed to hash file \"") + *NameAttr +
+          "\": " + BufOrErr.getError().message());
+
+    std::array<uint8_t, 20> Digest =
+        SHA1::hash(arrayRefFromStringRef((*BufOrErr)->getBuffer()));
+    std::string HexHash = toHex(Digest, /*LowerCase=*/true);
+    std::string B64Hash = encodeBase64(Digest);
+
+    if (xmlAttrPtr OldAlg = getAttribute(Child, TO_XML_CHAR("hashalg")))
+      xmlRemoveProp(OldAlg);
+    if (xmlAttrPtr OldHash = getAttribute(Child, TO_XML_CHAR("hash")))
+      xmlRemoveProp(OldHash);
+    xmlSetProp(Child, TO_XML_CHAR("hashalg"), TO_XML_CHAR("SHA1"));
+    xmlSetProp(Child, TO_XML_CHAR("hash"), TO_XML_CHAR(HexHash.c_str()));
+
+    // Remove any existing <asmv2:hash> child before adding the updated one.
+    xmlNodePtr Sub = Child->children;
+    while (Sub) {
+      xmlNodePtr Next = Sub->next;
+      if (Sub->type == XML_ELEMENT_NODE &&
+          xmlStringsEqual(Sub->name, TO_XML_CHAR("hash"))) {
+        xmlUnlinkNode(Sub);
+        xmlFreeNode(Sub);
+      }
+      Sub = Next;
+    }
+
+    xmlNodePtr HashNode = xmlNewNode(nullptr, TO_XML_CHAR("hash"));
+    xmlNsPtr AsmV2Ns =
+        xmlNewNs(HashNode, TO_XML_CHAR("urn:schemas-microsoft-com:asm.v2"),
+                 TO_XML_CHAR("asmv2"));
+    xmlNsPtr DsigNs =
+        xmlNewNs(HashNode, TO_XML_CHAR("http://www.w3.org/2000/09/xmldsig#"),
+                 TO_XML_CHAR("dsig"));
+    xmlSetNs(HashNode, AsmV2Ns);
+
+    xmlNodePtr Transforms =
+        xmlNewChild(HashNode, DsigNs, TO_XML_CHAR("Transforms"), nullptr);
+    xmlNodePtr Transform =
+        xmlNewChild(Transforms, DsigNs, TO_XML_CHAR("Transform"), nullptr);
+    xmlNewProp(Transform, TO_XML_CHAR("Algorithm"),
+               TO_XML_CHAR("urn:schemas-microsoft-com:HashTransforms.Identity"));
+    xmlNodePtr DigestMethod =
+        xmlNewChild(HashNode, DsigNs, TO_XML_CHAR("DigestMethod"), nullptr);
+    xmlNewProp(DigestMethod, TO_XML_CHAR("Algorithm"),
+               TO_XML_CHAR("http://www.w3.org/2000/09/xmldsig#sha1"));
+    xmlNewTextChild(HashNode, DsigNs, TO_XML_CHAR("DigestValue"),
+                    TO_XML_CHAR(B64Hash.c_str()));
+    xmlAddChild(Child, HashNode);
+  }
+  return Error::success();
+}
+
+Error WindowsManifestMerger::WindowsManifestMergerImpl::validateFileHashes(
+    StringRef SearchDir) const {
+  if (Merged)
+    return make_error<WindowsManifestError>(
+        "validateFileHashes after getMergedManifest is not supported");
+  if (!CombinedDoc)
+    return Error::success();
+  xmlNodePtr Root = xmlDocGetRootElement(CombinedDoc);
+  if (!Root)
+    return Error::success();
+
+  for (xmlNodePtr Child = Root->children; Child; Child = Child->next) {
+    if (Child->type != XML_ELEMENT_NODE ||
+        !xmlStringsEqual(Child->name, TO_XML_CHAR("file")))
+      continue;
+
+    auto NameAttr = getAttrValue(Child, "name");
+    if (!NameAttr || NameAttr->empty())
+      return make_error<WindowsManifestError>(
+          "<file> element is missing required 'name' attribute");
+
+    auto HashAlgAttr = getAttrValue(Child, "hashalg");
+    if (!HashAlgAttr || HashAlgAttr->empty())
+      return make_error<WindowsManifestError>(
+          Twine("<file> name=\"") + *NameAttr +
+          "\" is missing 'hashalg' attribute");
+    if (*HashAlgAttr != "SHA1")
+      return make_error<WindowsManifestError>(
+          Twine("Unknown Hash Algorithm '") + *HashAlgAttr +
+          "' for <file> name=\"" + *NameAttr + "\"");
+
+    auto HashAttr = getAttrValue(Child, "hash");
+    if (!HashAttr || HashAttr->empty())
+      return make_error<WindowsManifestError>(
+          Twine("<file> name=\"") + *NameAttr +
+          "\" is missing 'hash' attribute");
+    if (!isLowerHex40(*HashAttr))
+      return make_error<WindowsManifestError>(
+          Twine("invalid SHA1 hash format for <file> name=\"") + *NameAttr +
+          "\"");
+
+    std::string FullPath = resolveFilePath(SearchDir, *NameAttr);
+    ErrorOr<std::unique_ptr<MemoryBuffer>> BufOrErr =
+        MemoryBuffer::getFile(FullPath);
+    if (!BufOrErr)
+      return make_error<WindowsManifestError>(
+          Twine("Failed to read <file> name=\"") + *NameAttr +
+          "\": " + BufOrErr.getError().message());
+
+    std::array<uint8_t, 20> Digest =
+        SHA1::hash(arrayRefFromStringRef((*BufOrErr)->getBuffer()));
+    std::string ExpectedHex = toHex(Digest, /*LowerCase=*/true);
+    std::string ExpectedB64 = encodeBase64(Digest);
+
+    if (*HashAttr != ExpectedHex)
+      return make_error<WindowsManifestError>(
+          Twine("hash mismatch for <file> name=\"") + *NameAttr + "\"");
+
+    for (xmlNodePtr Sub = Child->children; Sub; Sub = Sub->next) {
+      if (Sub->type != XML_ELEMENT_NODE ||
+          !xmlStringsEqual(Sub->name, TO_XML_CHAR("hash")))
+        continue;
+      for (xmlNodePtr HChild = Sub->children; HChild; HChild = HChild->next) {
+        if (HChild->type != XML_ELEMENT_NODE)
+          continue;
+        if (xmlStringsEqual(HChild->name, TO_XML_CHAR("DigestMethod"))) {
+          if (auto Alg = getAttrValue(HChild, "Algorithm")) {
+            if (*Alg != "http://www.w3.org/2000/09/xmldsig#sha1")
+              return make_error<WindowsManifestError>(
+                  Twine("Unknown Hash Algorithm '") + *Alg +
+                  "' in <dsig:DigestMethod> for <file> name=\"" + *NameAttr +
+                  "\"");
+          }
+        } else if (xmlStringsEqual(HChild->name, TO_XML_CHAR("DigestValue"))) {
+          std::string Val = StringRef(getNodeText(HChild)).trim().str();
+          if (Val != ExpectedB64)
+            return make_error<WindowsManifestError>(
+                Twine("XMLDSig DigestValue mismatch for <file> name=\"") +
+                *NameAttr + "\"");
+        }
+      }
+    }
+  }
+  return Error::success();
+}
+
+static Error validateAssemblyIdentityNode(xmlNodePtr IdNode) {
+  auto Name = getAttrValue(IdNode, "name");
+  if (!Name || Name->empty())
+    return make_error<WindowsManifestError>(
+        "<assemblyIdentity> is missing required 'name' attribute");
+
+  if (auto Ver = getAttrValue(IdNode, "version")) {
+    if (!isValidFourPartVersion(*Ver))
+      return make_error<WindowsManifestError>(
+          Twine("invalid <assemblyIdentity> version '") + *Ver + "'");
+  }
+  if (auto Pkt = getAttrValue(IdNode, "publicKeyToken")) {
+    if (!isValidPublicKeyToken(*Pkt))
+      return make_error<WindowsManifestError>(
+          Twine("invalid <assemblyIdentity> publicKeyToken '") + *Pkt + "'");
+  }
+  if (auto Arch = getAttrValue(IdNode, "processorArchitecture")) {
+    if (!isValidProcessorArchitecture(*Arch))
+      return make_error<WindowsManifestError>(
+          Twine("invalid <assemblyIdentity> processorArchitecture '") + *Arch +
+          "'");
+  }
+  return Error::success();
+}
+
+static Error validateGuidAttr(xmlNodePtr Node, StringRef ElemName,
+                              StringRef AttrName, bool Required) {
+  auto Val = getAttrValue(Node, AttrName);
+  if (!Val) {
+    if (Required)
+      return make_error<WindowsManifestError>(Twine("<") + ElemName +
+                                              "> is missing required '" +
+                                              AttrName + "' attribute");
+    return Error::success();
+  }
+  if (!WindowsGUID::isValid(*Val, /*RequireBraces=*/true))
+    return make_error<WindowsManifestError>(
+        Twine("invalid GUID '") + *Val + "' in <" + ElemName + "> '" +
+        AttrName + "' attribute");
+  return Error::success();
+}
+
+Error WindowsManifestMerger::WindowsManifestMergerImpl::validateManifest()
+    const {
+  if (Merged)
+    return make_error<WindowsManifestError>(
+        "validateManifest after getMergedManifest is not supported");
+  if (!CombinedDoc)
+    return make_error<WindowsManifestError>("manifest document is empty");
+  xmlNodePtr Root = xmlDocGetRootElement(CombinedDoc);
+  if (!Root || !xmlStringsEqual(Root->name, TO_XML_CHAR("assembly")))
+    return make_error<WindowsManifestError>(
+        "root element must be <assembly>");
+  if (!Root->ns ||
+      !xmlStringsEqual(Root->ns->href,
+                       TO_XML_CHAR("urn:schemas-microsoft-com:asm.v1")))
+    return make_error<WindowsManifestError>(
+        "root <assembly> must be in namespace 'urn:schemas-microsoft-com:asm.v1'");
+
+  if (auto MVer = getAttrValue(Root, "manifestVersion")) {
+    if (*MVer != "1.0")
+      return make_error<WindowsManifestError>(
+          Twine("invalid manifestVersion '") + *MVer + "' (expected '1.0')");
+  }
+
+  bool HasDefIdentity = false;
+  for (xmlNodePtr Child = Root->children; Child; Child = Child->next) {
+    if (Child->type != XML_ELEMENT_NODE)
+      continue;
+    StringRef Name = FROM_XML_CHAR(Child->name);
+    if (Name == "assemblyIdentity") {
+      HasDefIdentity = true;
+      if (Error E = validateAssemblyIdentityNode(Child))
+        return E;
+    } else if (Name == "dependency") {
+      for (xmlNodePtr Dep = Child->children; Dep; Dep = Dep->next) {
+        if (Dep->type != XML_ELEMENT_NODE ||
+            !xmlStringsEqual(Dep->name, TO_XML_CHAR("dependentAssembly")))
+          continue;
+        for (xmlNodePtr Sub = Dep->children; Sub; Sub = Sub->next) {
+          if (Sub->type == XML_ELEMENT_NODE &&
+              xmlStringsEqual(Sub->name, TO_XML_CHAR("assemblyIdentity"))) {
+            if (Error E = validateAssemblyIdentityNode(Sub))
+              return E;
+          }
+        }
+      }
+    } else if (Name == "file") {
+      for (xmlNodePtr Sub = Child->children; Sub; Sub = Sub->next) {
+        if (Sub->type != XML_ELEMENT_NODE)
+          continue;
+        StringRef SubName = FROM_XML_CHAR(Sub->name);
+        if (SubName == "comClass") {
+          if (Error E = validateGuidAttr(Sub, "comClass", "clsid", true))
+            return E;
+          if (Error E = validateGuidAttr(Sub, "comClass", "tlbid", false))
+            return E;
+        } else if (SubName == "typelib") {
+          if (Error E = validateGuidAttr(Sub, "typelib", "tlbid", true))
+            return E;
+        } else if (SubName == "comInterfaceProxyStub") {
+          if (Error E =
+                  validateGuidAttr(Sub, "comInterfaceProxyStub", "iid", true))
+            return E;
+          if (Error E = validateGuidAttr(Sub, "comInterfaceProxyStub", "tlbid",
+                                         false))
+            return E;
+          if (Error E = validateGuidAttr(Sub, "comInterfaceProxyStub",
+                                         "proxyStubClsid32", false))
+            return E;
+          if (Error E = validateGuidAttr(Sub, "comInterfaceProxyStub",
+                                         "baseInterface", false))
+            return E;
+        }
+      }
+    } else if (Name == "comInterfaceExternalProxyStub") {
+      if (Error E = validateGuidAttr(Child, "comInterfaceExternalProxyStub",
+                                     "iid", true))
+        return E;
+      if (Error E = validateGuidAttr(Child, "comInterfaceExternalProxyStub",
+                                     "tlbid", false))
+        return E;
+      if (Error E = validateGuidAttr(Child, "comInterfaceExternalProxyStub",
+                                     "proxyStubClsid32", false))
+        return E;
+      if (Error E = validateGuidAttr(Child, "comInterfaceExternalProxyStub",
+                                     "baseInterface", false))
+        return E;
+    } else if (Name == "clrClass" || Name == "clrSurrogate") {
+      if (Error E = validateGuidAttr(Child, Name, "clsid", true))
+        return E;
+    }
+  }
+
+  if (!HasDefIdentity)
+    return make_error<WindowsManifestError>(
+        "manifest is missing required <assemblyIdentity> element");
+
+  return Error::success();
+}
+
+Error WindowsManifestMerger::WindowsManifestMergerImpl::checkForDuplicates()
+    const {
+  if (Merged)
+    return make_error<WindowsManifestError>(
+        "checkForDuplicates after getMergedManifest is not supported");
+  if (!CombinedDoc)
+    return Error::success();
+  xmlNodePtr Root = xmlDocGetRootElement(CombinedDoc);
+  if (!Root)
+    return Error::success();
+
+  unsigned IdentityCount = 0;
+  StringSet<> SeenFiles;
+  StringSet<> SeenExtProxyStubs;
+  StringSet<> SeenClrClsids;
+  StringSet<> SeenDeps;
+
+  for (xmlNodePtr Child = Root->children; Child; Child = Child->next) {
+    if (Child->type != XML_ELEMENT_NODE)
+      continue;
+    StringRef Name = FROM_XML_CHAR(Child->name);
+    if (Name == "assemblyIdentity") {
+      if (++IdentityCount > 1)
+        return make_error<WindowsManifestError>(
+            "manifest contains duplicate <assemblyIdentity> elements");
+    } else if (Name == "file") {
+      if (auto FileName = getAttrValue(Child, "name")) {
+        if (!SeenFiles.insert(FileName->lower()).second)
+          return make_error<WindowsManifestError>(
+              Twine("manifest contains duplicate <file> elements for '") +
+              *FileName + "'");
+      }
+
+      // Scoped per <file>: real mt.exe permits the same CLSID across distinct
+      // <file> elements while rejecting duplicates within the same <file>.
+      StringSet<> SeenComClsids;
+      StringSet<> SeenTypelibs;
+      StringSet<> SeenProxyStubs;
+      StringSet<> SeenWindowClasses;
+      for (xmlNodePtr Sub = Child->children; Sub; Sub = Sub->next) {
+        if (Sub->type != XML_ELEMENT_NODE)
+          continue;
+        StringRef SubName = FROM_XML_CHAR(Sub->name);
+        if (SubName == "comClass") {
+          if (auto Clsid = getAttrValue(Sub, "clsid")) {
+            if (!SeenComClsids.insert(Clsid->lower()).second)
+              return make_error<WindowsManifestError>(
+                  Twine("manifest contains duplicate <comClass> elements for '") +
+                  *Clsid + "'");
+          }
+        } else if (SubName == "typelib") {
+          if (auto Tlbid = getAttrValue(Sub, "tlbid")) {
+            if (!SeenTypelibs.insert(Tlbid->lower()).second)
+              return make_error<WindowsManifestError>(
+                  Twine("manifest contains duplicate <typelib> elements for '") +
+                  *Tlbid + "'");
+          }
+        } else if (SubName == "comInterfaceProxyStub") {
+          if (auto Iid = getAttrValue(Sub, "iid")) {
+            if (!SeenProxyStubs.insert(Iid->lower()).second)
+              return make_error<WindowsManifestError>(
+                  Twine("manifest contains duplicate <comInterfaceProxyStub> "
+                        "elements for '") +
+                  *Iid + "'");
+          }
+        } else if (SubName == "windowClass") {
+          std::string Wnd = StringRef(getNodeText(Sub)).trim().lower();
+          if (!Wnd.empty() && !SeenWindowClasses.insert(Wnd).second)
+            return make_error<WindowsManifestError>(
+                Twine("manifest contains duplicate <windowClass> elements for "
+                      "'") +
+                Wnd + "'");
+        }
+      }
+    } else if (Name == "comInterfaceExternalProxyStub") {
+      if (auto Iid = getAttrValue(Child, "iid")) {
+        if (!SeenExtProxyStubs.insert(Iid->lower()).second)
+          return make_error<WindowsManifestError>(
+              Twine("manifest contains duplicate "
+                    "<comInterfaceExternalProxyStub> elements for '") +
+              *Iid + "'");
+      }
+    } else if (Name == "clrClass" || Name == "clrSurrogate") {
+      if (auto Clsid = getAttrValue(Child, "clsid")) {
+        if (!SeenClrClsids.insert(Clsid->lower()).second)
+          return make_error<WindowsManifestError>(
+              Twine("manifest contains duplicate <") + Name +
+              "> elements for '" + *Clsid + "'");
+      }
+    } else if (Name == "dependency") {
+      for (xmlNodePtr Dep = Child->children; Dep; Dep = Dep->next) {
+        if (Dep->type != XML_ELEMENT_NODE ||
+            !xmlStringsEqual(Dep->name, TO_XML_CHAR("dependentAssembly")))
+          continue;
+        for (xmlNodePtr Sub = Dep->children; Sub; Sub = Sub->next) {
+          if (Sub->type != XML_ELEMENT_NODE ||
+              !xmlStringsEqual(Sub->name, TO_XML_CHAR("assemblyIdentity")))
+            continue;
+          auto GetLower = [&](StringRef Attr) -> std::string {
+            auto V = getAttrValue(Sub, Attr);
+            return V ? V->lower() : "";
+          };
+          std::string Lang = GetLower("language");
+          if (Lang.empty())
+            Lang = GetLower("culture");
+          std::string Key = GetLower("name") + "|" + GetLower("version") + "|" +
+                            GetLower("processorArchitecture") + "|" +
+                            GetLower("publicKeyToken") + "|" + Lang;
+          if (!SeenDeps.insert(Key).second)
+            return make_error<WindowsManifestError>(
+                Twine("manifest contains duplicate <dependency> elements for '") +
+                GetLower("name") + "'");
+        }
+      }
+    }
+  }
+  return Error::success();
+}
+
+Expected<std::unique_ptr<MemoryBuffer>>
+WindowsManifestMerger::WindowsManifestMergerImpl::getMergedManifest(
+    bool Canonicalize) {
   if (!Merged) {
     Merged = true;
 
@@ -744,21 +1277,91 @@ WindowsManifestMerger::WindowsManifestMergerImpl::getMergedManifest() {
       return nullptr;
 
     xmlNodePtr CombinedRoot = xmlDocGetRootElement(CombinedDoc);
-    std::vector<xmlNsPtr> RequiredPrefixes;
-    checkAndStripPrefixes(CombinedRoot, RequiredPrefixes);
+    if (!Canonicalize || MergedDocs.size() > 1) {
+      std::vector<xmlNsPtr> RequiredPrefixes;
+      checkAndStripPrefixes(CombinedRoot, RequiredPrefixes);
+    }
+
     std::unique_ptr<xmlDoc, XmlDeleter> OutputDoc(
         xmlNewDoc((const unsigned char *)"1.0"));
     xmlDocSetRootElement(OutputDoc.get(), CombinedRoot);
     assert(nullptr == xmlDocGetRootElement(CombinedDoc));
+
+    if (Canonicalize) {
+#if defined(LIBXML_C14N_ENABLED)
+      clearDefaultAttrNamespaces(CombinedRoot);
+      xmlChar *C14NBuf = nullptr;
+      int C14NLen = xmlC14NDocDumpMemory(OutputDoc.get(), nullptr, XML_C14N_1_0,
+                                         nullptr, /*with_comments=*/0, &C14NBuf);
+      if (C14NLen < 0 || !C14NBuf) {
+        if (C14NBuf)
+          xmlFree(C14NBuf);
+        return make_error<WindowsManifestError>(
+            "XML C14N canonicalization failed");
+      }
+      CanonicalBuffer = "<?xml version=\"1.0\" encoding=\"UTF-8\" "
+                        "standalone=\"yes\"?>\n";
+      CanonicalBuffer.append(FROM_XML_CHAR(C14NBuf),
+                             static_cast<size_t>(C14NLen));
+      xmlFree(C14NBuf);
+      return MemoryBuffer::getMemBufferCopy(CanonicalBuffer);
+#else
+      return make_error<WindowsManifestError>(
+          "XML C14N canonicalization is not enabled in this libxml2 build");
+#endif
+    }
 
     xmlChar *Buff = nullptr;
     xmlDocDumpFormatMemoryEnc(OutputDoc.get(), &Buff, &BufferSize, "UTF-8", 1);
     Buffer.reset(Buff);
   }
 
+  if (!CanonicalBuffer.empty())
+    return MemoryBuffer::getMemBufferCopy(CanonicalBuffer);
   return BufferSize ? MemoryBuffer::getMemBufferCopy(StringRef(
                           FROM_XML_CHAR(Buffer.get()), (size_t)BufferSize))
                     : nullptr;
+}
+
+static void replacementsErrorCallback(void *Ctx, const char *, ...) {
+  *static_cast<bool *>(Ctx) = true;
+}
+
+Expected<std::vector<std::pair<std::string, std::string>>>
+windows_manifest::parseReplacementsXML(MemoryBufferRef XML) {
+  if (XML.getBufferSize() == 0)
+    return make_error<WindowsManifestError>(
+        "Windows was unable to parse the requested XML data");
+
+  bool HadError = false;
+  xmlSetGenericErrorFunc(&HadError, replacementsErrorCallback);
+  xmlDocPtr Doc = xmlReadMemory(XML.getBufferStart(), XML.getBufferSize(),
+                                "replacements.xml", nullptr,
+                                XML_PARSE_NOBLANKS | XML_PARSE_NODICT);
+  xmlSetGenericErrorFunc(nullptr, nullptr);
+  if (HadError || !Doc) {
+    if (Doc)
+      xmlFreeDoc(Doc);
+    return make_error<WindowsManifestError>(
+        "Windows was unable to parse the requested XML data");
+  }
+
+  std::vector<std::pair<std::string, std::string>> Result;
+  xmlNodePtr Root = xmlDocGetRootElement(Doc);
+  if (Root) {
+    for (xmlNodePtr Child = Root->children; Child; Child = Child->next) {
+      if (Child->type != XML_ELEMENT_NODE)
+        continue;
+      if (StringRef(FROM_XML_CHAR(Child->name)) != "Replacement")
+        continue;
+      auto Name = getAttrValue(Child, "Name");
+      auto Value = getAttrValue(Child, "Value");
+      if (Name && !Name->empty() && Value)
+        Result.emplace_back(Name->str(), Value->str());
+    }
+  }
+  xmlFreeDoc(Doc);
+  return Result;
 }
 
 bool windows_manifest::isAvailable() { return true; }
@@ -770,9 +1373,40 @@ Error WindowsManifestMerger::WindowsManifestMergerImpl::merge(
   return make_error<WindowsManifestError>("no libxml2");
 }
 
-std::unique_ptr<MemoryBuffer>
-WindowsManifestMerger::WindowsManifestMergerImpl::getMergedManifest() {
+Expected<std::unique_ptr<MemoryBuffer>>
+WindowsManifestMerger::WindowsManifestMergerImpl::getMergedManifest(
+    bool Canonicalize) {
+  if (Canonicalize)
+    return make_error<WindowsManifestError>("no libxml2");
   return nullptr;
+}
+
+Error WindowsManifestMerger::WindowsManifestMergerImpl::updateFileHashes(
+    StringRef SearchDir) {
+  (void)SearchDir;
+  return make_error<WindowsManifestError>("no libxml2");
+}
+
+Error WindowsManifestMerger::WindowsManifestMergerImpl::validateFileHashes(
+    StringRef SearchDir) const {
+  (void)SearchDir;
+  return make_error<WindowsManifestError>("no libxml2");
+}
+
+Error WindowsManifestMerger::WindowsManifestMergerImpl::validateManifest()
+    const {
+  return make_error<WindowsManifestError>("no libxml2");
+}
+
+Error WindowsManifestMerger::WindowsManifestMergerImpl::checkForDuplicates()
+    const {
+  return make_error<WindowsManifestError>("no libxml2");
+}
+
+Expected<std::vector<std::pair<std::string, std::string>>>
+windows_manifest::parseReplacementsXML(MemoryBufferRef XML) {
+  (void)XML;
+  return make_error<WindowsManifestError>("no libxml2");
 }
 
 bool windows_manifest::isAvailable() { return false; }
@@ -789,7 +1423,43 @@ Error WindowsManifestMerger::merge(MemoryBufferRef Manifest) {
 }
 
 std::unique_ptr<MemoryBuffer> WindowsManifestMerger::getMergedManifest() {
-  return Impl->getMergedManifest();
+  auto BufOrErr = Impl->getMergedManifest(/*Canonicalize=*/false);
+  if (!BufOrErr) {
+    consumeError(BufOrErr.takeError());
+    return nullptr;
+  }
+  return std::move(*BufOrErr);
+}
+
+std::unique_ptr<MemoryBuffer>
+WindowsManifestMerger::getMergedManifest(bool Canonicalize) {
+  auto BufOrErr = Impl->getMergedManifest(Canonicalize);
+  if (!BufOrErr) {
+    consumeError(BufOrErr.takeError());
+    return nullptr;
+  }
+  return std::move(*BufOrErr);
+}
+
+Expected<std::unique_ptr<MemoryBuffer>>
+WindowsManifestMerger::getMergedManifestCanonicalized() {
+  return Impl->getMergedManifest(/*Canonicalize=*/true);
+}
+
+Error WindowsManifestMerger::updateFileHashes(StringRef SearchDir) {
+  return Impl->updateFileHashes(SearchDir);
+}
+
+Error WindowsManifestMerger::validateFileHashes(StringRef SearchDir) const {
+  return Impl->validateFileHashes(SearchDir);
+}
+
+Error WindowsManifestMerger::validateManifest() const {
+  return Impl->validateManifest();
+}
+
+Error WindowsManifestMerger::checkForDuplicates() const {
+  return Impl->checkForDuplicates();
 }
 
 void WindowsManifestMerger::WindowsManifestMergerImpl::errorCallback(
