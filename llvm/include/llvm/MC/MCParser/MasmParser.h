@@ -9,12 +9,16 @@
 #ifndef LLVM_MC_MCPARSER_MASMPARSER_H
 #define LLVM_MC_MCPARSER_MASMPARSER_H
 
+#include "llvm/ADT/StringRef.h"
 #include "llvm/MC/MCParser/MCAsmParser.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/Compiler.h"
+#include "llvm/Support/SMLoc.h"
 #include <ctime>
 
 namespace llvm {
+
+class MCSymbol;
 
 /// Options controlling MASM parser behavior.
 struct MasmParserOptions {
@@ -39,6 +43,13 @@ public:
 
   /// Return whether identifiers are case-sensitive (/Cp).
   virtual bool isCaseSensitiveIdentifiers() const = 0;
+
+  /// Enter a MASM PROC scope.
+  virtual void enterProcedure(MCSymbol *Symbol, StringRef DisplayName,
+                              SMLoc Loc) = 0;
+
+  /// Exit the current MASM PROC scope.
+  virtual void exitProcedure() = 0;
 };
 
 /// Create an MCMasmParser instance for parsing Microsoft MASM-style assembly.
