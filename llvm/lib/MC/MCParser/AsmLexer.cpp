@@ -873,6 +873,11 @@ AsmToken AsmLexer::LexToken() {
 
     // Unknown character, emit an error.
     return ReturnError(TokStart, "invalid character in input");
+  case '\x1a':
+    if (!LexMasmStrings)
+      return ReturnError(TokStart, "invalid character in input");
+    CurPtr = CurBuf.end();
+    [[fallthrough]];
   case EOF:
     if (EndStatementAtEOF) {
       IsAtStartOfLine = true;
