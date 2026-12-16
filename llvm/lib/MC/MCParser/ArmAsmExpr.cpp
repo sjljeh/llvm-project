@@ -755,10 +755,13 @@ class ArmAsmExprParser {
       WasBarQuoted = true;
       return true;
     }
-    if (!isIdentStart(Input[Pos]))
+    if (!isIdentStart(Input[Pos]) &&
+        !(Input[Pos] == '.' && Pos + 1 < Input.size() &&
+          isIdentContinue(Input[Pos + 1])))
       return false;
     size_t Start = Pos++;
-    while (Pos < Input.size() && isIdentContinue(Input[Pos]))
+    while (Pos < Input.size() &&
+           (isIdentContinue(Input[Pos]) || Input[Pos] == '.'))
       ++Pos;
     NameOut = Input.slice(Start, Pos);
     return true;
@@ -1002,7 +1005,8 @@ class ArmAsmExprParser {
     if (C == '\'')
       return parseCharLiteral(Out);
 
-    if (C == '.') {
+    if (C == '.' &&
+        (Pos + 1 >= Input.size() || !isIdentContinue(Input[Pos + 1]))) {
       // '.' is a synonym for {PC}.
       size_t Start = Pos++;
       if (Ctx.LookupPC) {

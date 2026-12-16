@@ -10,6 +10,7 @@
 #define LLVM_LIB_MC_MCPARSER_ARMASMPARSERIMPL_H
 
 #include "ArmAsmExpr.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringMap.h"
@@ -88,6 +89,27 @@ public:
   StringMap<bool> ExportedSymbols;
   StringMap<bool> ImportedSymbols;
 
+  // Storage map (MAP/^ and FIELD/#) state.
+  int64_t StorageMapCounter = 0;
+  std::string StorageMapBaseReg;
+  int64_t StorageMapBaseRegNum = -1;
+
+  // Numeric local labels (0-99) and ROUT scope state.
+  unsigned CurLocalScopeID = 1;
+  std::string CurRoutineName;
+  unsigned CurMacroDepth = 0;
+  unsigned CurEventSeq = 0;
+  struct LocalLabelDef {
+    unsigned ScopeID = 0;
+    unsigned MacroDepth = 0;
+    unsigned EventSeq = 0;
+    unsigned Number = 0;
+    std::string RoutineName;
+    std::string InternalSymName;
+  };
+  std::vector<LocalLabelDef> LocalLabelDefs;
+  DenseMap<unsigned, std::string> LocalLabelByEvent;
+
   // Symbol tables for constants, register aliases, and based MAP/FIELD symbols.
   StringMap<ArmAsmValue> Symbols;
   StringMap<ArmAsmRegisterAlias> RegisterAliases;
@@ -163,7 +185,15 @@ public:
   std::optional<bool> tryParseDirective(StringRef Label, StringRef Op,
                                         StringRef Args);
 
-  // Emit a label in the current section (if non-empty and not in Pass 1).
+  // Numeric local label helpers.
+  static bool parseNumericLocalLabelDef(StringRef Label, unsigned &NumOut,
+                                        StringRef &RoutNameOut);
+  std::optional<std::string>
+  resolveNumericLocalLabel(StringRef Ref, std::string *ErrOut = nullptr) const;
+  std::string rewriteLocalLabelRefsInOperands(StringRef Operands,
+                                              bool &HadErr);
+
+  // Emit a label (or numeric local label) in the current section.
   MCSymbol *emitLabelIfPresent(StringRef Label);
 
   // Resolve a file path relative to current file, CWD, and -I include dirs.

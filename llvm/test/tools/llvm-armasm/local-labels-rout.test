@@ -1,0 +1,68 @@
+; RUN: split-file %s %t
+; RUN: llvm-armasm64 -nologo %t/ok64.asm -o %t/ok64.obj
+; RUN: llvm-objdump -d %t/ok64.obj | FileCheck %s --check-prefix=ASM64
+; RUN: llvm-armasm -nologo %t/ok32.asm -o %t/ok32.obj
+; RUN: llvm-objdump -d %t/ok32.obj | FileCheck %s --check-prefix=ASM32
+; RUN: not llvm-armasm64 -nologo -filetype=null %t/bad_scope.asm 2>&1 | FileCheck %s --check-prefix=BAD
+
+; ASM64:      0: 14000001 b 0x4
+; ASM64:      4: d503201f nop
+; ASM64:      8: 17ffffff b 0x4
+; ASM64:      c: 14000001 b 0x10
+; ASM64:     10: d503201f nop
+; ASM64:     14: 17ffffff b 0x10
+; ASM64:     18: 14000001 b 0x1c
+; ASM64:     1c: d503201f nop
+; ASM64:     20: 17ffffff b 0x1c
+; ASM64:     24: 0000000c
+; ASM64:     28: d65f03c0 ret
+
+; ASM32:      b
+; ASM32:      nop
+; ASM32:      b
+; ASM32:      bx lr
+
+; BAD: error A2023: undefined local label
+
+;--- ok64.asm
+    AREA |.text|, CODE, READONLY
+    EXPORT test_fn
+test_fn PROC
+    b %F1
+1
+    nop
+    b %B1
+    b %FT2
+2
+    nop
+    b %BT2
+myrout ROUT
+    b %F1myrout
+1myrout
+    nop
+    b %B1myrout
+    DCD %F9 - %B1myrout
+9
+    ret
+    ENDP
+    END
+
+;--- ok32.asm
+    AREA |.text|, CODE, READONLY, THUMB
+    EXPORT fn32
+fn32 PROC
+    b %F1
+1
+    nop
+    b %B1
+    bx lr
+    ENDP
+    END
+
+;--- bad_scope.asm
+    AREA |.text|, CODE, READONLY
+1
+    nop
+    ROUT
+    b %B1
+    END

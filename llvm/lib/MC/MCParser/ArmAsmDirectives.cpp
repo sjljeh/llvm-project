@@ -202,6 +202,8 @@ bool handleArea(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
   }
 
   // Re-entering an already-created AREA reuses its exact MCSectionCOFF.
+  P.CurLocalScopeID++;
+  P.CurRoutineName.clear();
   auto ExistingIt = P.Areas.find(CanonicalKey);
   if (ExistingIt != P.Areas.end()) {
     const auto &Rec = ExistingIt->second;
@@ -210,8 +212,21 @@ bool handleArea(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
     P.CurAreaIsCode = Rec.IsCode;
     P.CurAreaNoInit = Rec.NoInit;
     P.CurAreaAlignLog2 = Rec.AlignLog2;
-    if (!P.IsPass1 && Rec.Section)
+    if (!P.IsPass1 && Rec.Section) {
       P.getStreamer().switchSection(Rec.Section);
+      if (!P.Opts.Is64Bit && (HasThumb || HasArm)) {
+        bool WantThumb = HasThumb;
+        if (WantThumb != P.CurThumbMode) {
+          P.CurThumbMode = WantThumb;
+          P.ActiveLexerStorage = "\n";
+          P.getLexer().setBuffer(StringRef(P.ActiveLexerStorage), nullptr,
+                                 true);
+          P.getLexer().Lex();
+          P.getTargetParser().parseDirective(
+              AsmToken(AsmToken::Identifier, WantThumb ? ".thumb" : ".arm"));
+        }
+      }
+    }
     return false;
   }
 
@@ -807,11 +822,114 @@ bool handleModeSwitch(ArmAsmParserImpl &P, StringRef Label, bool WantThumb) {
   return false;
 }
 
+bool handleMap(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
+  if (!Label.empty())
+    return P.emitArmError(2078,
+                          "MAP directive cannot define a starting line symbol");
+
+  auto Parts = splitArmAsmOperands(Args);
+  if (Parts.empty() || Parts.size() > 2)
+    return P.emitArmError(2075, "usage: MAP expr [, base-register]");
+
+  int64_t StartOffset = 0;
+  if (!evalConstInt(P, Parts[0], StartOffset))
+    return true;
+
+  P.StorageMapCounter = StartOffset;
+  P.StorageMapBaseReg.clear();
+  P.StorageMapBaseRegNum = -1;
+
+  if (Parts.size() == 2) {
+    StringRef RegName = unquoteArmAsmIdentifier(Parts[1].trim());
+    if (RegName.empty())
+      return P.emitArmError(2005, "expected base register in MAP directive");
+    // Resolve register alias if present.
+    if (auto Alias = P.lookUpRegisterAlias(RegName)) {
+      P.StorageMapBaseReg =
+          (Twine(Alias->Class) + Twine(Alias->Number)).str();
+      P.StorageMapBaseRegNum = Alias->Number;
+    } else if (auto RegNum =
+                   lookupArmAsmBuiltinRegConst(RegName, P.Opts.Is64Bit)) {
+      P.StorageMapBaseReg = RegName.str();
+      P.StorageMapBaseRegNum = *RegNum;
+    } else {
+      return P.emitArmError(2005, "invalid base register in MAP: " + RegName);
+    }
+  }
+  return false;
+}
+
+bool handleField(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
+  int64_t Size = 0;
+  if (!evalConstInt(P, Args, Size) || Size < 0)
+    return P.emitArmError(2209, "invalid FIELD size");
+
+  if (!Label.empty()) {
+    StringRef Name = unquoteArmAsmIdentifier(Label);
+    if (P.StorageMapBaseReg.empty()) {
+      P.Symbols[Name] = ArmAsmValue::makeArithmetic(P.StorageMapCounter);
+      P.BasedFields.erase(Name);
+    } else {
+      P.Symbols[Name] = ArmAsmValue::makeRegisterRelative(
+          P.StorageMapBaseReg, P.StorageMapCounter, P.StorageMapBaseRegNum);
+      P.BasedFields[Name] = {P.StorageMapBaseReg, P.StorageMapCounter};
+    }
+  }
+
+  P.StorageMapCounter += Size;
+  return false;
+}
+
+bool handleRout(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
+  if (!Args.trim().empty())
+    return P.emitArmError(2075, "ROUT directive does not take operands");
+
+  P.CurLocalScopeID++;
+  if (!Label.empty()) {
+    StringRef Name = unquoteArmAsmIdentifier(Label);
+    P.CurRoutineName = Name.str();
+    P.checkForValidSection();
+    P.emitLabelIfPresent(Label);
+  } else {
+    P.CurRoutineName.clear();
+  }
+  return false;
+}
+
 } // namespace
 
 MCSymbol *ArmAsmParserImpl::emitLabelIfPresent(StringRef Label) {
   if (Label.empty())
     return nullptr;
+
+  unsigned LocalNum = 0;
+  StringRef RoutName;
+  if (parseNumericLocalLabelDef(Label, LocalNum, RoutName)) {
+    if (!RoutName.empty() && !CurRoutineName.empty() &&
+        RoutName != CurRoutineName) {
+      emitArmError(2052, "local label routine name '" + RoutName +
+                             "' does not match active ROUT '" +
+                             CurRoutineName + "'");
+      return nullptr;
+    }
+    if (IsPass1) {
+      std::string InternalName =
+          (".Larmasm_local_" + Twine(CurLocalScopeID) + "_" +
+           Twine(LocalLabelDefs.size()))
+              .str();
+      LocalLabelDefs.push_back({CurLocalScopeID, CurMacroDepth, CurEventSeq,
+                                LocalNum, RoutName.str(), InternalName});
+      LocalLabelByEvent[CurEventSeq] = InternalName;
+      return nullptr;
+    }
+    auto It = LocalLabelByEvent.find(CurEventSeq);
+    if (It == LocalLabelByEvent.end())
+      return nullptr;
+    MCSymbol *Sym = Ctx.getOrCreateSymbol(It->second);
+    Out.emitLabel(Sym);
+    return Sym;
+  }
+
   StringRef Name = unquoteArmAsmIdentifier(Label);
   MCSymbol *Sym = Ctx.getOrCreateSymbol(Name);
   if (!IsPass1)
@@ -875,6 +993,12 @@ std::optional<bool> ArmAsmParserImpl::tryParseDirective(StringRef Label,
     return handleCommon(*this, Label, Args);
   if (U == "EQU" || U == "*")
     return handleEqu(*this, Label, Args);
+  if (U == "MAP" || U == "^")
+    return handleMap(*this, Label, Args);
+  if (U == "FIELD" || U == "#")
+    return handleField(*this, Label, Args);
+  if (U == "ROUT")
+    return handleRout(*this, Label, Args);
 
   if (U == "DCB" || U == "=")
     return handleDcb(*this, Label, Args);
