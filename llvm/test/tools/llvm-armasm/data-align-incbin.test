@@ -1,0 +1,54 @@
+; RUN: split-file %s %t
+; RUN: llvm-armasm64 -nologo -I %t/inc %t/data64.asm -o %t/data64.obj 2>&1 | FileCheck %s --check-prefix=WARN64
+; RUN: llvm-readobj --sections --section-data %t/data64.obj | FileCheck %s --check-prefix=DATA64
+; RUN: llvm-armasm -nologo %t/mode32.asm -o %t/thumb.obj
+; RUN: llvm-objdump -d %t/thumb.obj | FileCheck %s --check-prefix=THUMB32
+; RUN: llvm-armasm -nologo -32 %t/mode32_arm.asm -o %t/arm.obj
+; RUN: llvm-objdump -d --triple=armv7-pc-windows-msvc %t/arm.obj | FileCheck %s --check-prefix=ARM32
+
+; WARN64: warning A4228: Alignment value exceeds AREA alignment
+
+; DATA64: Name: .data
+; DATA64: SectionData (
+; DATA64-NEXT: 0000: 01414200 34120000 78563412 00000000
+; DATA64-NEXT: 0010: 88776655 44332211 0000C03F 00000000
+; DATA64-NEXT: 0020: 00000000 00000440 AAAAAAAA 00000000
+; DATA64-NEXT: 0030: 42494E21 0A000000 05000000 EFBEADDE
+
+; THUMB32: bf00 nop
+; ARM32: e320f000 nop
+
+;--- inc/blob.bin
+BIN!
+;--- data64.asm
+    TTL Test Data Directives
+    SUBT Subheading
+    OPT 2
+    PRESERVE8
+    REQUIRE8
+    AREA |.data|, DATA, READWRITE, ALIGN=3
+    DCB 1, "AB", 0
+    DCW 0x1234
+    DCD 0x12345678
+    DCQ 0x1122334455667788
+    DCFS 1.5
+    DCFD 2.5
+    FILL 4, 0xAA, 1
+    SPACE 4
+bin_lbl INCBIN "blob.bin"
+    DCD ?bin_lbl
+    DCDU 0xDEADBEEF
+    ALIGN 16
+    END
+
+;--- mode32.asm
+    AREA |.text|, CODE, READONLY, THUMB
+    THUMB
+    nop
+    END
+
+;--- mode32_arm.asm
+    AREA |.text|, CODE, READONLY, ARM
+    ARM
+    nop
+    END
