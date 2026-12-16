@@ -72,6 +72,7 @@ class AsmLexer {
   unsigned DefaultRadix = 10;
   bool LexHLASMIntegers = false;
   bool LexHLASMStrings = false;
+  bool LexArmAsm = false;
   AsmCommentConsumer *CommentConsumer = nullptr;
 
   LLVM_ABI AsmToken LexToken();
@@ -191,6 +192,12 @@ public:
   /// setting this option to true, will disable lexing for character and string
   /// literals.
   void setLexHLASMStrings(bool V) { LexHLASMStrings = V; }
+
+  /// Set whether to lex Microsoft ARMASM syntax (';' comments, '|...|' quoted
+  /// identifiers, ':OP:' named operator tokens, '&hex' and '2_..9_' base
+  /// literals, leading-zero decimal integers, and '$' token boundaries).
+  void setLexArmAsm(bool V) { LexArmAsm = V; }
+  bool getLexArmAsm() const { return LexArmAsm; }
 
   /// Set buffer to be lexed.
   /// `Buf` must be NULL-terminated. NULL terminator must reside at `Buf.end()`.

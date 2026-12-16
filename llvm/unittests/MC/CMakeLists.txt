@@ -17,6 +17,7 @@ set(LLVM_LINK_COMPONENTS
   )
 
 add_llvm_unittest(MCTests
+  AsmLexerArmAsmTest.cpp
   AsmParserTest.cpp
   Disassembler.cpp
   DwarfDebugFrameCIE.cpp
