@@ -522,6 +522,15 @@ void CodeGenFunction::EmitEndEHSpec(const Decl *D) {
   }
 }
 
+namespace {
+struct EmitSEHTryScopeEnd final : EHScopeStack::Cleanup {
+  void Emit(CodeGenFunction &CGF, Flags F) override {
+    if (CGF.HaveInsertPoint() && CGF.getInvokeDest())
+      CGF.EmitSehTryScopeEnd();
+  }
+};
+} // end anonymous namespace
+
 void CodeGenFunction::EmitCXXTryStmt(const CXXTryStmt &S) {
   const llvm::Triple &T = Target.getTriple();
   // If we encounter a try statement on in an OpenMP target region offloaded to
@@ -579,11 +588,17 @@ void CodeGenFunction::EnterCXXTryStmt(const CXXTryStmt &S, bool IsFnTryBlock) {
     } else {
       // No exception decl indicates '...', a catch-all.
       CatchScope->setHandler(I, CGM.getCXXABI().getCatchAllTypeInfo(), Handler);
-      // Under async exceptions, catch(...) need to catch HW exception too
-      // Mark scope with SehTryBegin as a SEH __try scope
-      if (getLangOpts().EHAsynch)
-        EmitSehTryScopeBegin();
     }
+  }
+  // Under async exceptions (/EHa), any C++ try block — whether catch(...) or a
+  // typed catch (reachable via _set_se_translator) — can catch hardware faults.
+  // Mark the scope with seh.try.begin and push a normal-only cleanup so every
+  // normal exit edge leaving the try (fallthrough, goto, break, continue,
+  // return) emits llvm.seh.try.end() before popping the catch scope.
+  if (getLangOpts().EHAsynch) {
+    if (HaveInsertPoint())
+      EmitSehTryScopeBegin();
+    EHStack.pushCleanup<EmitSEHTryScopeEnd>(NormalCleanup);
   }
 }
 
@@ -1139,6 +1154,11 @@ void CodeGenFunction::WasmEmitFallthroughRethrow(
 
 void CodeGenFunction::ExitCXXTryStmt(const CXXTryStmt &S, bool IsFnTryBlock) {
   unsigned NumHandlers = S.getNumHandlers();
+  if (getLangOpts().EHAsynch) {
+    // Emit llvm.seh.try.end() on every normal exit edge leaving the try body
+    // before popping the catch scope.
+    PopCleanupBlock();
+  }
   EHCatchScope &CatchScope = cast<EHCatchScope>(*EHStack.begin());
   assert(CatchScope.getNumHandlers() == NumHandlers);
   llvm::BasicBlock *DispatchBlock = CatchScope.getCachedEHDispatchBlock();
@@ -1604,21 +1624,26 @@ void CodeGenFunction::EmitSEHTryStmt(const SEHTryStmt &S) {
 
     SEHTryEpilogueStack.push_back(&TryExit);
 
-    llvm::BasicBlock *TryBB = nullptr;
-    // IsEHa: emit an invoke to _seh_try_begin() runtime for -EHa
-    if (getLangOpts().EHAsynch) {
+    if (HaveInsertPoint())
       EmitCallOrInvoke(CGM.getIntrinsic(llvm::Intrinsic::seh_try_begin), {});
-      if (SEHTryEpilogueStack.size() == 1) // outermost only
-        TryBB = Builder.GetInsertBlock();
+    llvm::BasicBlock *TryBB = nullptr;
+    llvm::SmallPtrSet<llvm::BasicBlock *, 10> Visited;
+    if (SEHTryEpilogueStack.size() == 1) { // outermost only
+      TryBB = Builder.GetInsertBlock();
+      if (TryBB) {
+        // Pre-mark blocks that existed before entering __try so backward
+        // branches leaving __try cannot volatilize instructions outside it.
+        for (llvm::BasicBlock &BB : *CurFn)
+          if (&BB != TryBB)
+            Visited.insert(&BB);
+      }
     }
 
     EmitStmt(S.getTryBlock());
 
     // Volatilize all blocks in Try, till current insert point
-    if (TryBB) {
-      llvm::SmallPtrSet<llvm::BasicBlock *, 10> Visited;
+    if (TryBB)
       VolatilizeTryBlocks(TryBB, Visited);
-    }
 
     SEHTryEpilogueStack.pop_back();
 
@@ -1639,14 +1664,25 @@ void CodeGenFunction::VolatilizeTryBlocks(
       !BB->getParent() /* not emitted */ || BB->empty())
     return;
 
-  if (!BB->isEHPad()) {
+  // Emission of the try body may end in a conditional-expression merge that
+  // contains only PHIs. isEHPad() requires a non-PHI instruction; this block
+  // has no memory operations or successors to visit yet.
+  auto FirstNonPHI = BB->getFirstNonPHIIt();
+  if (FirstNonPHI == BB->end())
+    return;
+
+  if (!FirstNonPHI->isEHPad()) {
+    llvm::Value *CleanupDestPtr =
+        NormalCleanupDest.isValid() ? NormalCleanupDest.getPointer() : nullptr;
     for (llvm::BasicBlock::iterator J = BB->begin(), JE = BB->end(); J != JE;
          ++J) {
-      if (auto LI = dyn_cast<llvm::LoadInst>(J)) {
-        LI->setVolatile(true);
-      } else if (auto SI = dyn_cast<llvm::StoreInst>(J)) {
-        SI->setVolatile(true);
-      } else if (auto* MCI = dyn_cast<llvm::MemIntrinsic>(J)) {
+      if (auto *LI = dyn_cast<llvm::LoadInst>(J)) {
+        if (getLangOpts().EHAsynch || LI->getPointerOperand() != CleanupDestPtr)
+          LI->setVolatile(true);
+      } else if (auto *SI = dyn_cast<llvm::StoreInst>(J)) {
+        if (getLangOpts().EHAsynch || SI->getPointerOperand() != CleanupDestPtr)
+          SI->setVolatile(true);
+      } else if (auto *MCI = dyn_cast<llvm::MemIntrinsic>(J)) {
         MCI->setVolatile(llvm::ConstantInt::get(Builder.getInt1Ty(), 1));
       }
     }
@@ -2155,14 +2191,18 @@ void CodeGenFunction::EnterSEHTryStmt(const SEHTryStmt &S) {
   if (CGM.getTarget().getTriple().getArch() != llvm::Triple::x86 && C &&
       C->isOneValue()) {
     CatchScope->setCatchAllHandler(0, createBasicBlock("__except"));
-    return;
+  } else {
+    // In general, we have to emit an outlined filter function. Use the function
+    // in place of the RTTI typeinfo global that C++ EH uses.
+    llvm::Function *FilterFunc =
+        HelperCGF.GenerateSEHFilterFunction(*this, *Except);
+    CatchScope->setHandler(0, FilterFunc, createBasicBlock("__except.ret"));
   }
 
-  // In general, we have to emit an outlined filter function. Use the function
-  // in place of the RTTI typeinfo global that C++ EH uses.
-  llvm::Function *FilterFunc =
-      HelperCGF.GenerateSEHFilterFunction(*this, *Except);
-  CatchScope->setHandler(0, FilterFunc, createBasicBlock("__except.ret"));
+  // Push a lightweight normal-only cleanup so every normal exit edge leaving
+  // __try (fallthrough, __leave, goto, break, continue, return) emits
+  // llvm.seh.try.end() before transferring control outside the scope.
+  EHStack.pushCleanup<EmitSEHTryScopeEnd>(NormalCleanup);
 }
 
 void CodeGenFunction::ExitSEHTryStmt(const SEHTryStmt &S) {
@@ -2172,19 +2212,15 @@ void CodeGenFunction::ExitSEHTryStmt(const SEHTryStmt &S) {
     return;
   }
 
-  // IsEHa: emit an invoke _seh_try_end() to mark end of FT flow
-  if (getLangOpts().EHAsynch && Builder.GetInsertBlock()) {
-    EmitCallOrInvoke(CGM.getIntrinsic(llvm::Intrinsic::seh_try_end), {});
-  }
+  // Emit llvm.seh.try.end() on every normal exit edge leaving the __try body.
+  PopCleanupBlock();
 
   // Otherwise, we must have an __except block.
   const SEHExceptStmt *Except = S.getExceptHandler();
   assert(Except && "__try must have __finally xor __except");
   EHCatchScope &CatchScope = cast<EHCatchScope>(*EHStack.begin());
 
-  // Don't emit the __except block if the __try block lacked invokes.
-  // TODO: Model unwind edges from instructions, either with iload / istore or
-  // a try body function.
+  // Don't emit the __except block if the __try block is unreachable.
   if (!CatchScope.hasEHBranches()) {
     // Even though we skip emitting the __except body, diagnose variables
     // with non-trivial destructors that would normally be caught by
