@@ -16,6 +16,7 @@
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/Dominators.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Support/Debug.h"
@@ -69,14 +70,27 @@ static bool isSafeToMove(Instruction *Inst, AliasAnalysis &AA,
 
 /// IsAcceptableTarget - Return true if it is possible to sink the instruction
 /// in the specified basic block.
-static bool IsAcceptableTarget(Instruction *Inst, BasicBlock *SuccToSinkTo,
-                               DominatorTree &DT, LoopInfo &LI) {
+static bool
+IsAcceptableTarget(Instruction *Inst, BasicBlock *SuccToSinkTo,
+                   DominatorTree &DT, LoopInfo &LI,
+                   const DenseMap<BasicBlock *, ColorVector> &BlockColors) {
   assert(Inst && "Instruction to be sunk is null");
   assert(SuccToSinkTo && "Candidate sink target is null");
 
   // It's never legal to sink an instruction into an EH-pad block.
   if (SuccToSinkTo->isEHPad())
     return false;
+
+  // Do not sink call sites across EH funclet boundaries without updating
+  // funclet operand bundles.
+  if (isa<CallBase>(Inst) && !BlockColors.empty()) {
+    auto SrcIt = BlockColors.find(Inst->getParent());
+    auto DstIt = BlockColors.find(SuccToSinkTo);
+    if (SrcIt == BlockColors.end() || DstIt == BlockColors.end() ||
+        SrcIt->second.size() != 1 || DstIt->second.size() != 1 ||
+        SrcIt->second.front() != DstIt->second.front())
+      return false;
+  }
 
   // If the block has multiple predecessors, this would introduce computation
   // on different code paths.  We could split the critical edge, but for now we
@@ -101,9 +115,10 @@ static bool IsAcceptableTarget(Instruction *Inst, BasicBlock *SuccToSinkTo,
 
 /// SinkInstruction - Determine whether it is safe to sink the specified machine
 /// instruction out of its current block into a successor.
-static bool SinkInstruction(Instruction *Inst,
-                            SmallPtrSetImpl<Instruction *> &Stores,
-                            DominatorTree &DT, LoopInfo &LI, AAResults &AA) {
+static bool
+SinkInstruction(Instruction *Inst, SmallPtrSetImpl<Instruction *> &Stores,
+                DominatorTree &DT, LoopInfo &LI, AAResults &AA,
+                const DenseMap<BasicBlock *, ColorVector> &BlockColors) {
 
   // Check if it's safe to move the instruction.
   if (!isSafeToMove(Inst, AA, Stores))
@@ -146,7 +161,7 @@ static bool SinkInstruction(Instruction *Inst,
     // The nearest common dominator may be in a parent loop of BB, which may not
     // be beneficial. Find an ancestor.
     while (SuccToSinkTo != BB &&
-           !IsAcceptableTarget(Inst, SuccToSinkTo, DT, LI))
+           !IsAcceptableTarget(Inst, SuccToSinkTo, DT, LI, BlockColors))
       SuccToSinkTo = DT.getNode(SuccToSinkTo)->getIDom()->getBlock();
     if (SuccToSinkTo == BB)
       SuccToSinkTo = nullptr;
@@ -171,8 +186,9 @@ static bool SinkInstruction(Instruction *Inst,
   return true;
 }
 
-static bool ProcessBlock(BasicBlock &BB, DominatorTree &DT, LoopInfo &LI,
-                         AAResults &AA) {
+static bool
+ProcessBlock(BasicBlock &BB, DominatorTree &DT, LoopInfo &LI, AAResults &AA,
+             const DenseMap<BasicBlock *, ColorVector> &BlockColors) {
   // Don't bother sinking code out of unreachable blocks. In addition to being
   // unprofitable, it can also lead to infinite looping, because in an
   // unreachable loop there may be nowhere to stop.
@@ -197,7 +213,7 @@ static bool ProcessBlock(BasicBlock &BB, DominatorTree &DT, LoopInfo &LI,
     if (isa<PseudoProbeInst>(Inst))
       continue;
 
-    if (SinkInstruction(Inst, Stores, DT, LI, AA)) {
+    if (SinkInstruction(Inst, Stores, DT, LI, AA, BlockColors)) {
       ++NumSunk;
       MadeChange = true;
     }
@@ -210,6 +226,11 @@ static bool ProcessBlock(BasicBlock &BB, DominatorTree &DT, LoopInfo &LI,
 
 static bool iterativelySinkInstructions(Function &F, DominatorTree &DT,
                                         LoopInfo &LI, AAResults &AA) {
+  DenseMap<BasicBlock *, ColorVector> BlockColors;
+  if (F.hasPersonalityFn() &&
+      isFuncletEHPersonality(classifyEHPersonality(F.getPersonalityFn())))
+    BlockColors = colorEHFunclets(F);
+
   bool MadeChange, EverMadeChange = false;
 
   do {
@@ -217,7 +238,7 @@ static bool iterativelySinkInstructions(Function &F, DominatorTree &DT,
     LLVM_DEBUG(dbgs() << "Sinking iteration " << NumSinkIter << "\n");
     // Process all basic blocks.
     for (BasicBlock &I : F)
-      MadeChange |= ProcessBlock(I, DT, LI, AA);
+      MadeChange |= ProcessBlock(I, DT, LI, AA, BlockColors);
     EverMadeChange |= MadeChange;
     NumSinkIter++;
   } while (MadeChange);

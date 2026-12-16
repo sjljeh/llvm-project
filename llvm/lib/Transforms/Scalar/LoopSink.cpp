@@ -41,6 +41,7 @@
 #include "llvm/Analysis/MemorySSAUpdater.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/IR/Dominators.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/Support/BranchProbability.h"
 #include "llvm/Transforms/Scalar.h"
@@ -182,7 +183,8 @@ sinkInstruction(const ScalarOptions &Opts, Loop &L, Instruction &I,
                 const SmallVectorImpl<BasicBlock *> &ColdLoopBBs,
                 const SmallDenseMap<BasicBlock *, int, 16> &LoopBlockNumber,
                 LoopInfo &LI, const SinkAndHoistDependencies &Deps,
-                BlockFrequencyInfo &BFI) {
+                BlockFrequencyInfo &BFI,
+                const DenseMap<BasicBlock *, ColorVector> &BlockColors) {
   // Compute the set of blocks in loop L which contain a use of I.
   SmallPtrSet<BasicBlock *, 2> BBs;
   for (auto &U : I.uses()) {
@@ -226,6 +228,21 @@ sinkInstruction(const ScalarOptions &Opts, Loop &L, Instruction &I,
   if (BBsToSinkInto.size() > 1 &&
       !llvm::set_is_subset(BBsToSinkInto, LoopBlockNumber))
     return false;
+
+  // Do not sink call sites across EH funclet boundaries without updating
+  // funclet operand bundles.
+  if (isa<CallBase>(I) && !BlockColors.empty()) {
+    auto SrcIt = BlockColors.find(I.getParent());
+    if (SrcIt == BlockColors.end() || SrcIt->second.size() != 1)
+      return false;
+    BasicBlock *SrcColor = SrcIt->second.front();
+    for (BasicBlock *SinkBB : BBsToSinkInto) {
+      auto DstIt = BlockColors.find(SinkBB);
+      if (DstIt == BlockColors.end() || DstIt->second.size() != 1 ||
+          DstIt->second.front() != SrcColor)
+        return false;
+    }
+  }
 
   // Copy the final BBs into a vector and sort them using the total ordering
   // of the loop block numbers as iterating the set doesn't give a useful
@@ -321,13 +338,20 @@ static bool sinkLoopInvariantInstructions(Loop &L,
   SmallDenseMap<BasicBlock *, int, 16> LoopBlockNumber;
   int i = 0;
   for (BasicBlock *B : L.blocks())
-    if (BFI.getBlockFreq(B) < BFI.getBlockFreq(L.getLoopPreheader())) {
+    if (!B->isEHPad() &&
+        BFI.getBlockFreq(B) < BFI.getBlockFreq(L.getLoopPreheader())) {
       ColdLoopBBs.push_back(B);
       LoopBlockNumber[B] = ++i;
     }
   llvm::stable_sort(ColdLoopBBs, [&](BasicBlock *A, BasicBlock *B) {
     return BFI.getBlockFreq(A) < BFI.getBlockFreq(B);
   });
+
+  Function &F = *Preheader->getParent();
+  bool HasFuncletEH =
+      F.hasPersonalityFn() &&
+      isFuncletEHPersonality(classifyEHPersonality(F.getPersonalityFn()));
+  DenseMap<BasicBlock *, ColorVector> BlockColors;
 
   // Traverse preheader's instructions in reverse order because if A depends
   // on B (A appears after B), A needs to be sunk first before B can be
@@ -340,8 +364,10 @@ static bool sinkLoopInvariantInstructions(Loop &L,
            "Insts in a loop's preheader should have loop invariant operands!");
     if (!canSinkOrHoistInst(I, Deps, &L, false, LICMFlags))
       continue;
-    if (sinkInstruction(Opts, L, I, ColdLoopBBs, LoopBlockNumber, LI, Deps,
-                        BFI)) {
+    if (HasFuncletEH && isa<CallBase>(I) && BlockColors.empty())
+      BlockColors = colorEHFunclets(F);
+    if (sinkInstruction(Opts, L, I, ColdLoopBBs, LoopBlockNumber, LI, Deps, BFI,
+                        BlockColors)) {
       Changed = true;
       if (SE)
         SE->forgetBlockAndLoopDispositions(&I);
