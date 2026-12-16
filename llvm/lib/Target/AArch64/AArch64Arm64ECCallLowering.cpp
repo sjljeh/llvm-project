@@ -138,7 +138,7 @@ public:
   AArch64Arm64ECCallLowering() : ModulePass(ID) {}
 
   Function *buildExitThunk(FunctionType *FnTy, AttributeList Attrs);
-  Function *buildEntryThunk(Function *F);
+  Function *buildEntryThunk(Function *F, StringRef CustomName = "");
   void lowerCall(CallBase *CB);
   Function *buildGuestExitThunk(Function *F);
   Function *buildPatchableThunk(GlobalAlias *UnmangledAlias,
@@ -656,7 +656,8 @@ Function *AArch64Arm64ECCallLowering::buildExitThunk(FunctionType *FT,
 
 // This function builds the "entry thunk", a function which translates
 // arguments and return values when calling AArch64 code from x64 code.
-Function *AArch64Arm64ECCallLowering::buildEntryThunk(Function *F) {
+Function *AArch64Arm64ECCallLowering::buildEntryThunk(Function *F,
+                                                      StringRef CustomName) {
   SmallString<256> EntryThunkName;
   llvm::raw_svector_ostream EntryThunkStream(EntryThunkName);
   FunctionType *Arm64Ty, *X64Ty;
@@ -665,11 +666,16 @@ Function *AArch64Arm64ECCallLowering::buildEntryThunk(Function *F) {
   getThunkType(F->getFunctionType(), F->getAttributes(),
                Arm64ECThunkType::Entry, EntryThunkStream, Arm64Ty, X64Ty,
                ArgTranslations, RetSizeBytes);
-  if (Function *F = M->getFunction(EntryThunkName))
-    return F;
+  if (!CustomName.empty())
+    EntryThunkName = CustomName;
+  if (Function *Existing = M->getFunction(EntryThunkName))
+    return Existing;
 
-  Function *Thunk = Function::Create(X64Ty, GlobalValue::LinkOnceODRLinkage, 0,
-                                     EntryThunkName, M);
+  GlobalValue::LinkageTypes Linkage = CustomName.empty()
+                                          ? GlobalValue::LinkOnceODRLinkage
+                                          : GlobalValue::WeakODRLinkage;
+  Function *Thunk =
+      Function::Create(X64Ty, Linkage, 0, EntryThunkName, M);
   Thunk->setCallingConv(CallingConv::ARM64EC_Thunk_X64);
   Thunk->setSection(".wowthk$aa");
   Thunk->setComdat(M->getOrInsertComdat(EntryThunkName));
@@ -777,6 +783,16 @@ std::optional<std::string> getArm64ECMangledFunctionName(GlobalValue &GV) {
   return llvm::getArm64ECMangledFunctionName(GV.getName());
 }
 
+static std::string getArm64ECThunkName(StringRef MangledName,
+                                       StringRef Suffix) {
+  std::string ThunkName(MangledName);
+  if (ThunkName[0] == '?' && ThunkName.find('@') != std::string::npos)
+    ThunkName.insert(ThunkName.find('@'), Suffix);
+  else
+    ThunkName.append(Suffix);
+  return ThunkName;
+}
+
 // Builds the "guest exit thunk", a helper to call a function which may or may
 // not be an exit thunk. (We optimistically assume non-dllimport function
 // declarations refer to functions defined in AArch64 code; if the linker
@@ -791,12 +807,9 @@ Function *AArch64Arm64ECCallLowering::buildGuestExitThunk(Function *F) {
                ArgTranslations, RetSizeBytes);
   auto MangledName = getArm64ECMangledFunctionName(*F);
   assert(MangledName && "Can't guest exit to function that's already native");
-  std::string ThunkName = *MangledName;
-  if (ThunkName[0] == '?' && ThunkName.find("@") != std::string::npos) {
-    ThunkName.insert(ThunkName.find("@"), "$exit_thunk");
-  } else {
-    ThunkName.append("$exit_thunk");
-  }
+  std::string ThunkName = getArm64ECThunkName(*MangledName, "$exit_thunk");
+  if (Function *Existing = M->getFunction(ThunkName))
+    return Existing;
   Function *GuestExit =
       Function::Create(Arm64Ty, GlobalValue::WeakODRLinkage, 0, ThunkName, M);
   GuestExit->setComdat(M->getOrInsertComdat(ThunkName));
@@ -857,12 +870,8 @@ AArch64Arm64ECCallLowering::buildPatchableThunk(GlobalAlias *UnmangledAlias,
   getThunkType(F->getFunctionType(), F->getAttributes(),
                Arm64ECThunkType::GuestExit, NullThunkName, Arm64Ty, X64Ty,
                ArgTranslations, RetSizeBytes);
-  std::string ThunkName(MangledAlias->getName());
-  if (ThunkName[0] == '?' && ThunkName.find("@") != std::string::npos) {
-    ThunkName.insert(ThunkName.find("@"), "$hybpatch_thunk");
-  } else {
-    ThunkName.append("$hybpatch_thunk");
-  }
+  std::string ThunkName =
+      getArm64ECThunkName(MangledAlias->getName(), "$hybpatch_thunk");
 
   Function *GuestExit =
       Function::Create(Arm64Ty, GlobalValue::WeakODRLinkage, 0, ThunkName, M);
@@ -1000,6 +1009,39 @@ bool AArch64Arm64ECCallLowering::runOnModule(Module &Mod) {
     }
   }
 
+  // Handle functions containing _Arm64XGenerateThunk(1|2): strip their
+  // placeholder body into an unmangled external declaration before scanning
+  // personality functions, hybrid_patchable, or callers so that callers in the
+  // same TU route through the external symbol and only the requested exit or
+  // entry thunk is synthesized below.
+  SmallVector<Function *> ExplicitExitThunks;
+  SmallPtrSet<Function *, 4> DLLExportExitThunks;
+  SmallVector<std::pair<Function *, bool>> ExplicitEntryThunks;
+  for (Function &F : Mod) {
+    if (F.isDeclarationForLinker() ||
+        !F.hasFnAttribute("arm64ec-generate-thunk") ||
+        !getArm64ECMangledFunctionName(F))
+      continue;
+    StringRef Kind =
+        F.getFnAttribute("arm64ec-generate-thunk").getValueAsString();
+    bool IsDLLExport = F.hasDLLExportStorageClass();
+    F.setDLLStorageClass(GlobalValue::DefaultStorageClass);
+    F.setComdat(nullptr);
+    F.setPersonalityFn(nullptr);
+    F.setPrefixData(nullptr);
+    F.setPrologueData(nullptr);
+    F.setSubprogram(nullptr);
+    F.deleteBody();
+    F.setLinkage(GlobalValue::ExternalLinkage);
+    if (Kind == "exit") {
+      ExplicitExitThunks.push_back(&F);
+      if (IsDLLExport)
+        DLLExportExitThunks.insert(&F);
+    } else if (Kind == "entry") {
+      ExplicitEntryThunks.push_back({&F, IsDLLExport});
+    }
+  }
+
   DenseMap<GlobalAlias *, GlobalAlias *> FnsMap;
   SetVector<GlobalAlias *> PatchableFns;
 
@@ -1064,6 +1106,9 @@ bool AArch64Arm64ECCallLowering::runOnModule(Module &Mod) {
         F.getCallingConv() != CallingConv::ARM64EC_Thunk_X64)
       processFunction(F, DirectCalledFns, FnsMap);
 
+  for (Function *F : ExplicitExitThunks)
+    DirectCalledFns.insert(F);
+
   struct ThunkInfo {
     Constant *Src;
     Constant *Dst;
@@ -1087,9 +1132,36 @@ bool AArch64Arm64ECCallLowering::runOnModule(Module &Mod) {
     ThunkMapping.push_back(
         {O, buildExitThunk(F->getFunctionType(), F->getAttributes()),
          Arm64ECThunkType::Exit});
-    if (!GA && !F->hasDLLImportStorageClass())
+    if (!GA && !F->hasDLLImportStorageClass()) {
+      Function *GuestExit = buildGuestExitThunk(F);
+      if (DLLExportExitThunks.contains(F))
+        GuestExit->setDLLStorageClass(GlobalValue::DLLExportStorageClass);
       ThunkMapping.push_back(
-          {buildGuestExitThunk(F), F, Arm64ECThunkType::GuestExit});
+          {GuestExit, F, Arm64ECThunkType::GuestExit});
+    }
+  }
+  for (auto [F, IsDLLExport] : ExplicitEntryThunks) {
+    std::optional<std::string> MangledName = getArm64ECMangledFunctionName(*F);
+    if (!MangledName)
+      continue;
+    std::string EntryThunkName =
+        getArm64ECThunkName(*MangledName, "$entry_thunk");
+    Function *EntryThunk = buildEntryThunk(F, EntryThunkName);
+    if (IsDLLExport)
+      EntryThunk->setDLLStorageClass(GlobalValue::DLLExportStorageClass);
+    if (!F->hasMetadata("arm64ec_hasguestexit")) {
+      MDNode *NameMD = MDNode::get(
+          M->getContext(), MDString::get(M->getContext(), F->getName()));
+      EntryThunk->addMetadata("arm64ec_unmangled_name", *NameMD);
+      EntryThunk->setMetadata("arm64ec_mutual_antidep", NameMD);
+    }
+    Constant *MangledDecl = M->getNamedValue(*MangledName);
+    if (!MangledDecl)
+      MangledDecl = Function::Create(
+          F->getFunctionType(), GlobalValue::ExternalLinkage, 0, *MangledName,
+          M);
+    ThunkMapping.push_back(
+        {MangledDecl, EntryThunk, Arm64ECThunkType::Entry});
   }
   for (GlobalAlias *A : PatchableFns) {
     Function *Thunk = buildPatchableThunk(A, FnsMap[A]);
