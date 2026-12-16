@@ -5220,6 +5220,30 @@ Value *CodeGenFunction::EmitAArch64BuiltinExpr(unsigned BuiltinID,
     return Builder.CreateCall(F, {EmitScalarExpr(E->getArg(0))});
   }
 
+  if (BuiltinID == clang::AArch64::BI_Arm64XGenerateThunk) {
+    if (!getTarget().getTriple().isWindowsArm64EC()) {
+      llvm::Value *Arg = EmitScalarExpr(E->getArg(0));
+      auto *FTy = llvm::FunctionType::get(VoidTy, {Arg->getType()}, false);
+      llvm::FunctionCallee Callee(
+          FTy, CGM.GetAddrOfFunction(E->getDirectCallee(), FTy));
+      return Builder.CreateCall(Callee, {Arg});
+    }
+    uint64_t Kind =
+        E->getArg(0)->EvaluateKnownConstInt(getContext()).getZExtValue();
+    CurFn->addFnAttr("arm64ec-generate-thunk", Kind == 1 ? "exit" : "entry");
+    CurFn->removeFnAttr(llvm::Attribute::AlwaysInline);
+    CurFn->addFnAttr(llvm::Attribute::NoInline);
+    // Prevent interprocedural passes (IPSCCP, DeadArgElim, Inliner) from
+    // folding calls to the placeholder body or altering the prototype before
+    // AArch64Arm64ECCallLowering replaces it with the standalone thunk, while
+    // keeping unreferenced static thunk stubs discardable.
+    if (CurFn->hasLocalLinkage())
+      CurFn->setLinkage(llvm::GlobalValue::LinkOnceODRLinkage);
+    else if (CurFn->hasExternalLinkage())
+      CurFn->setLinkage(llvm::GlobalValue::WeakODRLinkage);
+    return Builder.CreateCall(CGM.getIntrinsic(Intrinsic::donothing));
+  }
+
   if (BuiltinID == clang::AArch64::BI__builtin_arm_clrex) {
     Function *F = CGM.getIntrinsic(Intrinsic::aarch64_clrex);
     return Builder.CreateCall(F);
