@@ -204,6 +204,8 @@ ABI_VER_MAJOR(22)
 ///     non-trivial destructor indirectly rather than directly by value.
 ///   - On native Windows ARM64, mangle `__vectorcall` with `'A'` (`__cdecl`)
 ///     instead of `'Q'`.
+///   - On Windows MSVC, preserve the legacy `_Atomic(T)` layout and lowering
+///     without the embedded 4-byte spinlock / VCRuntime lock-and-* helpers.
 ABI_VER_MAJOR(23)
 
 /// Conform to the underlying platform's C and C++ ABIs as closely as we can.

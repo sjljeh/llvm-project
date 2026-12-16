@@ -934,19 +934,22 @@ void AggExprEmitter::VisitCastExpr(CastExpr *E) {
       return Visit(op);
     }
 
+    const AtomicType *AT = atomicType->castAs<AtomicType>();
+    unsigned ValueIdx = CGF.CGM.getTypes().getAtomicValueFieldIndex(AT);
+
     // If we're converting an r-value of non-atomic type to an r-value
     // of atomic type, just emit directly into the relevant sub-object.
     if (isToAtomic) {
       AggValueSlot valueDest = Dest;
       if (!valueDest.isIgnored() && CGF.CGM.isPaddedAtomicType(atomicType)) {
         // Zero-initialize.  (Strictly speaking, we only need to initialize
-        // the padding at the end, but this is simpler.)
+        // the spinlock/padding, but this is simpler.)
         if (!Dest.isZeroed())
           CGF.EmitNullInitialization(Dest.getAddress(), atomicType);
 
         // Build a GEP to refer to the subobject.
         Address valueAddr =
-            CGF.Builder.CreateStructGEP(valueDest.getAddress(), 0);
+            CGF.Builder.CreateStructGEP(valueDest.getAddress(), ValueIdx);
         valueDest = AggValueSlot::forAddr(
             valueAddr, valueDest.getQualifiers(),
             valueDest.isExternallyDestructed(), valueDest.requiresGCollection(),
@@ -964,7 +967,7 @@ void AggExprEmitter::VisitCastExpr(CastExpr *E) {
         CGF.CreateAggTemp(atomicType, "atomic-to-nonatomic.temp");
     CGF.EmitAggExpr(E->getSubExpr(), atomicSlot);
 
-    Address valueAddr = Builder.CreateStructGEP(atomicSlot.getAddress(), 0);
+    Address valueAddr = Builder.CreateStructGEP(atomicSlot.getAddress(), ValueIdx);
     RValue rvalue = RValue::getAggregate(valueAddr, atomicSlot.isVolatile());
     return EmitFinalDestCopy(valueType, rvalue);
   }
@@ -1312,6 +1315,22 @@ void AggExprEmitter::VisitBinAssign(const BinaryOperator *E) {
   // This is pretty semantically fragile.
   if (CodeGenUtils::isBlockVarRef(E->getLHS()) &&
       E->getRHS()->HasSideEffects(CGF.getContext())) {
+    if (const auto *AT = E->getLHS()->getType()->getAs<AtomicType>();
+        AT && CGF.CGM.isPaddedAtomicType(AT) && !Dest.isIgnored()) {
+      AggValueSlot TempSlot =
+          CGF.CreateAggTemp(E->getRHS()->getType(), "atomic-assign.temp");
+      CGF.EmitAggExpr(E->getRHS(), TempSlot);
+      LValue LHS =
+          CGF.EmitCheckedLValue(E->getLHS(), CodeGenFunction::TCK_Store);
+      CGF.EmitAtomicStore(TempSlot.asRValue(), LHS, /*isInit*/ false);
+      unsigned ValueIdx = CGF.CGM.getTypes().getAtomicValueFieldIndex(AT);
+      Address ValueAddr =
+          Builder.CreateStructGEP(TempSlot.getAddress(), ValueIdx);
+      EmitFinalDestCopy(E->getType(),
+                        RValue::getAggregate(ValueAddr, TempSlot.isVolatile()));
+      return;
+    }
+
     // Ensure that we have a destination, and evaluate the RHS into that.
     EnsureDest(E->getRHS()->getType());
     Visit(E->getRHS());
@@ -1341,6 +1360,22 @@ void AggExprEmitter::VisitBinAssign(const BinaryOperator *E) {
   // do an atomic copy.
   if (LHS.getType()->isAtomicType() ||
       CGF.LValueIsSuitableForInlineAtomic(LHS)) {
+    if (const auto *AT = LHS.getType()->getAs<AtomicType>();
+        AT && CGF.CGM.isPaddedAtomicType(AT) && !Dest.isIgnored()) {
+      // Dest has the non-atomic assignment result type (T), whereas E->getRHS()
+      // has the padded _Atomic(T) type. Evaluate the RHS into a properly sized
+      // atomic temporary, store it atomically, and copy out the payload field.
+      AggValueSlot TempSlot =
+          CGF.CreateAggTemp(E->getRHS()->getType(), "atomic-assign.temp");
+      CGF.EmitAggExpr(E->getRHS(), TempSlot);
+      CGF.EmitAtomicStore(TempSlot.asRValue(), LHS, /*isInit*/ false);
+      unsigned ValueIdx = CGF.CGM.getTypes().getAtomicValueFieldIndex(AT);
+      Address ValueAddr =
+          Builder.CreateStructGEP(TempSlot.getAddress(), ValueIdx);
+      EmitFinalDestCopy(E->getType(),
+                        RValue::getAggregate(ValueAddr, TempSlot.isVolatile()));
+      return;
+    }
     EnsureDest(E->getRHS()->getType());
     Visit(E->getRHS());
     CGF.EmitAtomicStore(Dest.asRValue(), LHS, /*isInit*/ false);
