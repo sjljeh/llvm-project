@@ -517,6 +517,12 @@ const MCExpr *WinException::getOffsetPlusOne(const MCSymbol *OffsetOf,
 
 int WinException::getFrameIndexOffset(int FrameIndex,
                                       const WinEHFuncInfo &FuncInfo) {
+  const Triple &TT = Asm->TM.getTargetTriple();
+  if (TT.isARM() || TT.isThumb())
+    // Windows ARM32 establishes frames at incoming SP, so CatchObjOffset and
+    // UnwindHelp displacements are signed offsets from incoming SP.
+    return Asm->MF->getFrameInfo().getObjectOffset(FrameIndex);
+
   const TargetFrameLowering &TFI = *Asm->MF->getSubtarget().getFrameLowering();
   Register UnusedReg;
   if (Asm->MF->usesWindowsUnwindInfo()) {
@@ -1015,9 +1021,11 @@ void WinException::emitCXXFrameHandler3Table(const MachineFunction *MF) {
       OS.emitValue(create32bitRef(HandlerMapXData), 4);
     }
 
+    const bool IsARM32EH = Asm->TM.getTargetTriple().isARM() ||
+                           Asm->TM.getTargetTriple().isThumb();
     // All funclets use the same parent frame offset currently.
     unsigned ParentFrameOffset = 0;
-    if (shouldEmitPersonality) {
+    if (shouldEmitPersonality && !IsARM32EH) {
       const TargetFrameLowering *TFI = MF->getSubtarget().getFrameLowering();
       ParentFrameOffset = TFI->getWinEHParentFrameOffset(*MF);
     }
@@ -1063,7 +1071,7 @@ void WinException::emitCXXFrameHandler3Table(const MachineFunction *MF) {
         AddComment("Handler");
         OS.emitValue(create32bitRef(HandlerSym), 4);
 
-        if (shouldEmitPersonality) {
+        if (shouldEmitPersonality && !IsARM32EH) {
           AddComment("ParentFrameOffset");
           OS.emitInt32(ParentFrameOffset);
         }

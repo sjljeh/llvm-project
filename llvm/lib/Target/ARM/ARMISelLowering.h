@@ -420,6 +420,8 @@ class VectorType;
       return (MemVT.getSizeInBits() <= 32);
     }
 
+    bool needsFixedCatchObjects() const override;
+
     bool isCheapToSpeculateCttz(Type *Ty) const override;
     bool isCheapToSpeculateCtlz(Type *Ty) const override;
 
