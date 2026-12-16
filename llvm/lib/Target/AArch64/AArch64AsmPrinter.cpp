@@ -1543,6 +1543,15 @@ void AArch64AsmPrinter::emitFunctionEntryLabel() {
     if (MCSymbol *ECMangledSym =
             getSymbolFromMetadata("arm64ec_ecmangled_name"))
       emitFunctionAlias(ECMangledSym, CurrentFnSym);
+    if (MCSymbol *UnmangledSym =
+            getSymbolFromMetadata("arm64ec_mutual_antidep")) {
+      if (std::optional<std::string> MangledName =
+              getArm64ECMangledFunctionName(UnmangledSym->getName())) {
+        MCSymbol *ECMangledSym =
+            MMI->getContext().getOrCreateSymbol(*MangledName);
+        emitFunctionAlias(ECMangledSym, UnmangledSym);
+      }
+    }
   }
 }
 
