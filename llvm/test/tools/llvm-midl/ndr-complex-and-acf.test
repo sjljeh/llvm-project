@@ -1,0 +1,214 @@
+# RUN: rm -rf %t && split-file %s %t
+
+# 1. COM proxy/stub with /protocol all /env x64 (NDR20 + NDR64 + proxy bug fixes)
+# RUN: llvm-midl /no_cpp /nologo /protocol all /env x64 /out %t/com64 %t/com_complex.idl
+# RUN: FileCheck %s --check-prefix=COMH64 --input-file=%t/com64/com_complex.h
+# RUN: FileCheck %s --check-prefix=COMP64 --input-file=%t/com64/com_complex_p.c
+
+# 2. Verify NDR64 is NEVER emitted on /env win32 even with /protocol all,
+#    and verify FC_PSTRUCT (0x16) on 32-bit simple pointer struct.
+# RUN: llvm-midl /no_cpp /nologo /protocol all /env win32 /out %t/com32 %t/com_complex.idl
+# RUN: FileCheck %s --check-prefix=COMP32 --input-file=%t/com32/com_complex_p.c
+
+# 3. RPC client & server stubs with /protocol all /env x64 + auto-discovered sibling .acf
+# RUN: llvm-midl /no_cpp /nologo /protocol all /env x64 /out %t/rpc64 %t/rpc_complex.idl
+# RUN: FileCheck %s --check-prefix=RPCH --input-file=%t/rpc64/rpc_complex.h
+# RUN: FileCheck %s --check-prefix=RPCC --input-file=%t/rpc64/rpc_complex_c.c
+# RUN: FileCheck %s --check-prefix=RPCS --input-file=%t/rpc64/rpc_complex_s.c
+
+# 4. Verify explicit /acf with [implicit_handle] and /no_acf suppression
+# RUN: llvm-midl /no_cpp /nologo /protocol all /env x64 /acf %t/custom.acf /out %t/rpc_imp %t/rpc_imp.idl
+# RUN: FileCheck %s --check-prefix=IMPH --input-file=%t/rpc_imp/rpc_imp.h
+# RUN: FileCheck %s --check-prefix=IMPC --input-file=%t/rpc_imp/rpc_imp_c.c
+# RUN: llvm-midl /no_cpp /nologo /protocol dce /env x64 /no_acf /out %t/rpc_noacf %t/rpc_complex.idl
+# RUN: FileCheck %s --check-prefix=NOACF --input-file=%t/rpc_noacf/rpc_complex_c.c
+
+# COMH64: BSTR_UserSize(
+# COMH64: BSTR_UserSize64(
+
+# COMP64: static const RPC_SYNTAX_IDENTIFIER _RpcTransferSyntax_2_0
+# COMP64: static const RPC_SYNTAX_IDENTIFIER _NDR64_RpcTransferSyntax_1_0
+# COMP64: #include "ndr64types.h"
+# COMP64: #include "pshpack8.h"
+# COMP64-DAG: struct _NDR64_STRUCTURE_HEADER_FORMAT
+# COMP64-DAG: struct _NDR64_ENCAPSULATED_UNION
+# COMP64-DAG: struct _NDR64_CONFORMANT_STRING_FORMAT
+# COMP64-DAG: struct _NDR64_EXPR_OPERATOR
+# COMP64-DAG: struct _NDR64_EXPR_VAR
+# COMP64-DAG: struct _NDR64_CONF_VAR_ARRAY_HEADER_FORMAT
+# COMP64-DAG: struct _NDR64_USER_MARSHAL_FORMAT
+# COMP64-DAG: struct _NDR64_CONSTANT_IID_FORMAT
+# COMP64-DAG: struct _NDR64_IID_FORMAT
+# COMP64-DAG: struct _NDR64_PROC_FORMAT
+# COMP64-DAG: struct _NDR64_PARAM_FORMAT
+# COMP64: #include "poppack.h"
+
+# Verify FormatStringOffsetTable starts at slot 3 (NO off-by-3 shift!)
+# COMP64: static const unsigned short IComplex_FormatStringOffsetTable[] =
+# COMP64-NEXT: {
+# COMP64-NEXT:     0
+# COMP64-NEXT: };
+# COMP64: static const FormatInfoRef IComplex_Ndr64ProcTable[] =
+# COMP64: static const MIDL_SYNTAX_INFO IComplex_SyntaxInfo[2] =
+# COMP64: CInterfaceStubVtbl _IComplexStubVtbl =
+# COMP64:     0, /* pure interpreted */
+# COMP64:     CStdStubBuffer_METHODS
+
+# Delegated IDispatch-derived interface has 4 (-1) slots for IDispatch [3..6]
+# COMP64: static const unsigned short IDualDerived_FormatStringOffsetTable[] =
+# COMP64-NEXT: {
+# COMP64-NEXT:     (unsigned short) -1,
+# COMP64-NEXT:     (unsigned short) -1,
+# COMP64-NEXT:     (unsigned short) -1,
+# COMP64-NEXT:     (unsigned short) -1,
+# COMP64: CInterfaceStubVtbl _IDualDerivedStubVtbl =
+# COMP64:     0, /* pure interpreted */
+# COMP64:     CStdStubBuffer_DELEGATING_METHODS
+
+# COMP64: static const USER_MARSHAL_ROUTINE_QUADRUPLE UserMarshalRoutines[
+# COMP64: static const USER_MARSHAL_ROUTINE_QUADRUPLE NDR64_UserMarshalRoutines[
+# COMP64:     0x60000, /* Ndr library version */
+# COMP64:     0x2000001, /* MIDL flag */
+# COMP64: #define _com_complex_CHECK_IID(n) IID_GENERIC_CHECK_IID( _com_complex, pIID, n )
+# COMP64: int __stdcall _com_complex_IID_Lookup( const IID * pIID, int * pIndex )
+# COMP64: EXTERN_C const ExtendedProxyFileInfo com_complex_ProxyFileInfo =
+# COMP64:     & _com_complex_IID_Lookup,
+# COMP64-NEXT:     2,
+# COMP64-NEXT:     2,
+# COMP64-NEXT:     0, /* table of [async_uuid] interfaces */
+
+# Verify win32 never emits NDR64 and emits FC_PSTRUCT (0x16)
+# COMP32: #if defined(_M_IX86)
+# COMP32-NOT: ndr64types.h
+# COMP32-NOT: _NDR64_RpcTransferSyntax_1_0
+# COMP32:     0x50002, /* Ndr library version */
+# COMP32: 0x16,
+
+# Verify RPC header, client, and server with ACF + context handle + comm/fault + NDR64
+# RPCH: void __RPC_USER MY_CTX_rundown( MY_CTX );
+# RPCC: #include "ndr64types.h"
+# RPCC: struct _NDR64_CONTEXT_HANDLE_FORMAT
+# RPCC: struct _NDR64_NON_ENCAPSULATED_UNION
+# RPCC:     0x02000000
+# RPCC: NdrClientCall3(
+# RPCC: static const COMM_FAULT_OFFSETS TortureRpc_CommFaultOffsets[] =
+# RPCC-NEXT: {
+# RPCC-NEXT:     { -1, -1 },
+# RPCC-NEXT:     { -2, -2 },
+# RPCC-NEXT:     { -2, -2 }
+# RPCC: static const MIDL_SYNTAX_INFO TortureRpc_SyntaxInfo[2] =
+# RPCC:     0x60000,
+# RPCC:     TortureRpc_CommFaultOffsets,
+# RPCC:     0x2000001,
+
+# RPCS: static const NDR_RUNDOWN RundownRoutines[] =
+# RPCS-NEXT: {
+# RPCS-NEXT:     MY_CTX_rundown
+# RPCS:     0x06000000
+# RPCS:     RundownRoutines,
+# RPCS:     NdrServerCallAll,
+# RPCS: static const MIDL_SYNTAX_INFO TortureRpc_SyntaxInfo[2] =
+
+# Verify [implicit_handle(handle_t g_Bind)] from explicit /acf
+# IMPH: extern handle_t g_Bind;
+# IMPC:     &g_Bind,
+
+# Verify /no_acf suppresses TortureRpc_CommFaultOffsets
+# NOACF-NOT: TortureRpc_CommFaultOffsets
+
+#--- com_complex.idl
+typedef struct _SimplePtr32 {
+    long tag;
+    long *pVal;
+} SimplePtr32;
+
+typedef struct _BigArr {
+    long smallArr[4];
+    byte bigArr[70000];
+} BigArr;
+
+typedef union _EncapU switch (long disc) u {
+    case 1: long lVal;
+    case 2: double dVal;
+    default: ;
+} EncapU;
+
+[
+    object,
+    uuid(11111111-1111-1111-1111-111111110001),
+    pointer_default(unique)
+]
+interface IComplex : IUnknown
+{
+    HRESULT TestAll(
+        [in] SimplePtr32 *sp,
+        [in] BigArr *ba,
+        [in] EncapU *eu,
+        [in, string] const char *ansiStr,
+        [in, string] const wchar_t *wideStr,
+        [in, out] unsigned long *pLen,
+        [in, out, size_is(*pLen), length_is(*pLen)] byte *buf,
+        [in] BSTR text,
+        [in] IUnknown *unk,
+        [in] REFIID riid,
+        [out, iid_is(riid)] void **ppv);
+};
+
+[
+    object,
+    uuid(11111111-1111-1111-1111-111111110002),
+    dual,
+    oleautomation
+]
+interface IDualDerived : IDispatch
+{
+    [id(1)] HRESULT Echo([in] long x, [out, retval] long *y);
+};
+
+#--- rpc_complex.idl
+[
+    uuid(22222222-2222-2222-2222-222222220001),
+    version(1.0),
+    pointer_default(unique)
+]
+interface TortureRpc
+{
+    typedef [context_handle] void *MY_CTX;
+
+    typedef struct _RpcBuf {
+        unsigned long len;
+        [size_is(len)] unsigned char *data;
+    } RpcBuf;
+
+    typedef [switch_type(long)] union _RpcUnion {
+        [case(1)] long iVal;
+        [case(2)] [string] wchar_t *strVal;
+        [default] ;
+    } RpcUnion;
+
+    error_status_t OpenCtx([in] handle_t h, [in, string] const wchar_t *name, [out] MY_CTX *ctx);
+    long Process([in] MY_CTX ctx, [in] RpcBuf *buf, [in] long tag, [in, switch_is(tag)] RpcUnion *u, [out] long *outLen);
+    void CloseCtx([in, out] MY_CTX *ctx);
+}
+
+#--- rpc_complex.acf
+interface TortureRpc
+{
+    [comm_status, fault_status] OpenCtx();
+}
+
+#--- rpc_imp.idl
+[
+    uuid(33333333-3333-3333-3333-333333330001),
+    version(1.0)
+]
+interface ImpRpc
+{
+    long Ping([in] long v);
+}
+
+#--- custom.acf
+[implicit_handle(handle_t g_Bind)]
+interface ImpRpc
+{
+}
