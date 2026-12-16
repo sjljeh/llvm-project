@@ -369,6 +369,12 @@ public:
 
   bool isInEpilogCFI() const { return CurrentWinEpilog; }
 
+  /// Returns true if the current WinCFI epilog has at least one unwind
+  /// directive recorded inside it.
+  bool hasCurrentWinEpilogInstructions() const {
+    return CurrentWinEpilog && !CurrentWinEpilog->Instructions.empty();
+  }
+
   /// Returns true if a WinCFI prolog has been completed (.seh_endprologue)
   /// in the current frame.
   bool isWinCFIPrologEnded() const {

@@ -39,4 +39,16 @@ t3 PROC FRAME
   ret
 t3 ENDP
 
+; An empty .beginepilog ... .endepilog block (with no unwind directive) is rejected.
+t4 PROC FRAME
+  push r10
+  .pushreg r10
+  .endprolog
+  .beginepilog
+  pop r10
+; CHECK: :[[#@LINE+1]]:3: error: there must be at least one epilog directive in between .beginepilog and .endepilog
+  .endepilog
+  ret
+t4 ENDP
+
 END

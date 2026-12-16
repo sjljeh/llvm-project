@@ -3082,6 +3082,13 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
 
   // If parsing succeeded, match the instruction.
   if (!ParseHadError) {
+    // For Win64 Unwind V2 (.beginepilog without /unwindv3), automatically close
+    // the active epilog immediately before the epilog terminator instruction.
+    if (Out.isInEpilogCFI() && Out.getDefaultWinCFIUnwindVersion() < 3 &&
+        (OpcodeStr == "ret" || OpcodeStr == "retn" || OpcodeStr == "retf" ||
+         OpcodeStr == "iret" || OpcodeStr == "iretq" || OpcodeStr == "jmp"))
+      Out.emitWinCFIEndEpilogue(IDLoc);
+
     uint64_t ErrorInfo;
     if (getTargetParser().matchAndEmitInstruction(
             IDLoc, Info.Opcode, Info.ParsedOperands, Out, ErrorInfo,
