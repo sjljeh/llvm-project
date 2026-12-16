@@ -3060,7 +3060,17 @@ fn -> other_fn -> other_fn ; fn is norecurse
     - `fixed`: The call has a C ISO 18037 fixed-point argument.
     - `float`: The call has a floating point argument
 
-
+`"msvc-cxx-eh-noexcept"`
+:   On Windows MSVC targets using Microsoft C++ exception handling
+    (`__CxxFrameHandler4` or `__CxxFrameHandler3`), this function attribute
+    indicates that the function enforces a C++ `noexcept` termination contract
+    via runtime `FuncInfo` metadata (`isNoExcept` / `FI_EHNOEXCEPT_FLAG`)
+    rather than explicit terminate cleanup funclets. Unlike `nounwind`, which
+    optimizers may infer, `"msvc-cxx-eh-noexcept"` represents a semantic
+    termination boundary: the inliner must preserve termination semantics when
+    inlining into a throwing caller, must not mark potentially throwing calls
+    cloned from the callee as `nounwind`, and the backend emits the personality
+    and `FuncInfo` noexcept flag whenever a potentially throwing call survives.
 
 ### Call Site Attributes
 

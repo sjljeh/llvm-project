@@ -18,6 +18,7 @@
 #include "X86MachineFunctionInfo.h"
 #include "X86Subtarget.h"
 #include "X86TargetMachine.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/CodeGen/Analysis.h"
 #include "llvm/CodeGen/LivePhysRegs.h"
@@ -3448,6 +3449,46 @@ void X86FrameLowering::emitCatchRetReturnValue(MachineBasicBlock &MBB,
   const DebugLoc &DL = CatchRet->getDebugLoc();
   MachineBasicBlock *CatchRetTarget = CatchRet->getOperand(0).getMBB();
 
+  const Function &F = MBB.getParent()->getFunction();
+  if (STI.is64Bit() && isMSVCXXFrameHandler4(F.getPersonalityFn())) {
+    if (const WinEHFuncInfo *EHInfo = MBB.getParent()->getWinEHFuncInfo()) {
+      auto ScopeIt = EHInfo->EHScopeMembership.find(&MBB);
+      if (ScopeIt != EHInfo->EHScopeMembership.end()) {
+        const WinEHHandlerType *OwningHandler = nullptr;
+        for (const WinEHTryBlockMapEntry &TBME : EHInfo->TryBlockMap) {
+          for (const WinEHHandlerType &Handler : TBME.HandlerArray) {
+            auto *HandlerMBB =
+                dyn_cast_if_present<MachineBasicBlock *>(Handler.Handler);
+            if (!HandlerMBB || HandlerMBB->getNumber() != ScopeIt->second)
+              continue;
+            OwningHandler = &Handler;
+            break;
+          }
+          if (OwningHandler)
+            break;
+        }
+
+        if (OwningHandler && OwningHandler->Continuations.size() <= 2) {
+          auto It = llvm::find(OwningHandler->Continuations, CatchRetTarget);
+          if (It != OwningHandler->Continuations.end()) {
+            unsigned ContinuationIndex =
+                It - OwningHandler->Continuations.begin();
+            if (ContinuationIndex == 0)
+              BuildMI(MBB, MBBI, DL, TII.get(X86::XOR32rr), X86::EAX)
+                  .addReg(X86::EAX, RegState::Undef)
+                  .addReg(X86::EAX, RegState::Undef);
+            else
+              BuildMI(MBB, MBBI, DL, TII.get(X86::MOV32ri), X86::EAX)
+                  .addImm(ContinuationIndex);
+
+            CatchRetTarget->setMachineBlockAddressTaken();
+            return;
+          }
+        }
+      }
+    }
+  }
+
   // Fill EAX/RAX with the address of the target block.
   if (STI.is64Bit()) {
     // LEA64r CatchRetTarget(%rip), %rax
@@ -4596,38 +4637,59 @@ void X86FrameLowering::processFunctionBeforeFrameFinalized(
 
   // If this function isn't doing Win64-style C++ EH, we don't need to do
   // anything.
-  if (STI.is64Bit() && MF.hasEHFunclets() &&
+  if (STI.is64Bit() && MF.getFunction().hasPersonalityFn() &&
       classifyEHPersonality(MF.getFunction().getPersonalityFn()) ==
           EHPersonality::MSVC_CXX) {
-    adjustFrameForMsvcCxxEh(MF);
+    bool IsFH4 = isMSVCXXFrameHandler4(MF.getFunction().getPersonalityFn());
+    if (MF.hasEHFunclets()) {
+      adjustFrameForMsvcCxxEh(MF, !IsFH4);
+      if (IsFH4)
+        MF.getWinEHFuncInfo()->EHScopeMembership = getEHScopeMembership(MF);
+    }
   }
 }
 
-void X86FrameLowering::adjustFrameForMsvcCxxEh(MachineFunction &MF) const {
-  // Win64 C++ EH needs to allocate the UnwindHelp object at some fixed offset
-  // relative to RSP after the prologue.  Find the offset of the last fixed
-  // object, so that we can allocate a slot immediately following it. If there
-  // were no fixed objects, use offset -SlotSize, which is immediately after the
-  // return address. Fixed objects have negative frame indices.
+void X86FrameLowering::adjustFrameForMsvcCxxEh(MachineFunction &MF,
+                                               bool NeedsUnwindHelp) const {
+  // Catch objects need fixed offsets. FrameHandler3 also needs an UnwindHelp
+  // object at a fixed offset relative to RSP after the prologue.
   MachineFrameInfo &MFI = MF.getFrameInfo();
   WinEHFuncInfo &EHInfo = *MF.getWinEHFuncInfo();
-  int64_t MinFixedObjOffset = -SlotSize;
+  int64_t MinFixedObjOffset = -int64_t(SlotSize);
   for (int I = MFI.getObjectIndexBegin(); I < 0; ++I)
     MinFixedObjOffset = std::min(MinFixedObjOffset, MFI.getObjectOffset(I));
 
+  bool HasCatchObj = false;
   for (WinEHTryBlockMapEntry &TBME : EHInfo.TryBlockMap) {
     for (WinEHHandlerType &H : TBME.HandlerArray) {
       int FrameIndex = H.CatchObj.FrameIndex;
-      if ((FrameIndex != INT_MAX) && MFI.getObjectOffset(FrameIndex) == 0) {
-        // Ensure alignment without overlapping prior fixed objects.
-        uint64_t ObjAlign =
-            std::min(MFI.getObjectAlign(FrameIndex), getStackAlign()).value();
-        MinFixedObjOffset -= MFI.getObjectSize(FrameIndex);
-        MinFixedObjOffset =
-            -int64_t(alignTo(uint64_t(-MinFixedObjOffset), ObjAlign));
-        MFI.setObjectOffset(FrameIndex, MinFixedObjOffset);
+      if (FrameIndex != INT_MAX) {
+        HasCatchObj = true;
+        if (MFI.getObjectOffset(FrameIndex) == 0) {
+          // Ensure alignment without overlapping prior fixed objects.
+          uint64_t ObjAlign =
+              std::min(MFI.getObjectAlign(FrameIndex), getStackAlign()).value();
+          MinFixedObjOffset -= MFI.getObjectSize(FrameIndex);
+          MinFixedObjOffset =
+              -int64_t(alignTo(uint64_t(-MinFixedObjOffset), ObjAlign));
+          MFI.setObjectOffset(FrameIndex, MinFixedObjOffset);
+        }
       }
     }
+  }
+
+  if (!NeedsUnwindHelp) {
+    // Under FrameHandler4, dispCatchObj == 0 means no catch object. When no
+    // UnwindHelp slot, CSR save, or local sits below the catch objects, the
+    // lowest catch object can land at offset 0 from EstablisherFrame
+    // (post-prologue RSP). Reserve an 8-byte padding slot below all catch
+    // objects so every CatchObjOffset is strictly positive.
+    if (HasCatchObj) {
+      MinFixedObjOffset -= SlotSize;
+      int64_t PadOffset = -int64_t(alignTo(uint64_t(-MinFixedObjOffset), 8));
+      MFI.CreateFixedObject(SlotSize, PadOffset, /*IsImmutable=*/false);
+    }
+    return;
   }
 
   // Ensure 8-byte alignment for UnwindHelp.
