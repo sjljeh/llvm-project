@@ -3174,6 +3174,17 @@ are grouped into a single {ref}`attribute group <attrgrp>`.
     applied to global variables that are dynamically initialized according to
     C++ rules.
 
+`"coff-section-flags"="<mask>"`
+:   This attribute may be attached to a global variable or function with an
+    explicit COFF section name. Its value is an unsigned integer bitmask of
+    additional COFF ``IMAGE_SCN_*`` section characteristics flags (such as
+    ``IMAGE_SCN_MEM_SHARED``, ``IMAGE_SCN_MEM_NOT_PAGED``,
+    ``IMAGE_SCN_MEM_NOT_CACHED``, ``IMAGE_SCN_MEM_DISCARDABLE``,
+    ``IMAGE_SCN_LNK_REMOVE``, or ``IMAGE_SCN_CNT_UNINITIALIZED_DATA``) to be
+    ORed into the explicit COFF section's characteristics when lowered by the
+    COFF backend. When ``IMAGE_SCN_CNT_UNINITIALIZED_DATA`` is set in the mask,
+    ``IMAGE_SCN_CNT_INITIALIZED_DATA`` is cleared.
+
 (opbundles)=
 
 ### Operand Bundles
