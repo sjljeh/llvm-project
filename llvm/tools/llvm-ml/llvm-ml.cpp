@@ -243,19 +243,18 @@ int llvm_ml_main(int Argc, char **Argv, const llvm::ToolContext &) {
   opt::InputArgList InputArgs =
       T.ParseArgs(ExpandedArgs, MissingArgIndex, MissingArgCount);
 
-  std::string InputFilename;
-  for (auto *Arg : InputArgs.filtered(OPT_INPUT)) {
+  SmallVector<std::string, 4> InputFilenames;
+  for (auto *Arg : InputArgs.filtered(OPT_INPUT, OPT_assembly_file)) {
+    if (Arg->getOption().matches(OPT_assembly_file)) {
+      InputFilenames.push_back(Arg->getValue());
+      continue;
+    }
     std::string ArgString = Arg->getAsString(InputArgs);
     bool IsFile = false;
     std::error_code IsFileEC =
         llvm::sys::fs::is_regular_file(ArgString, IsFile);
     if (ArgString == "-" || IsFile) {
-      if (!InputFilename.empty()) {
-        WithColor::warning(errs(), ProgName)
-            << "does not support multiple assembly files in one command; "
-            << "ignoring '" << InputFilename << "'\n";
-      }
-      InputFilename = ArgString;
+      InputFilenames.push_back(std::move(ArgString));
     } else {
       std::string Diag;
       raw_string_ostream OS(Diag);
@@ -268,14 +267,6 @@ int llvm_ml_main(int Argc, char **Argv, const llvm::ToolContext &) {
       WithColor::error(errs(), ProgName) << OS.str() << '\n';
       exit(1);
     }
-  }
-  for (auto *Arg : InputArgs.filtered(OPT_assembly_file)) {
-    if (!InputFilename.empty()) {
-      WithColor::warning(errs(), ProgName)
-          << "does not support multiple assembly files in one command; "
-          << "ignoring '" << InputFilename << "'\n";
-    }
-    InputFilename = Arg->getValue();
   }
 
   for (auto *Arg : InputArgs.filtered(OPT_unsupported_Group)) {
@@ -296,7 +287,7 @@ int llvm_ml_main(int Argc, char **Argv, const llvm::ToolContext &) {
     T.printHelp(outs(), Usage.c_str(), "LLVM MASM Assembler",
                 /*ShowHidden=*/false);
     return 0;
-  } else if (InputFilename.empty()) {
+  } else if (InputFilenames.empty()) {
     outs() << "USAGE: " << ProgName << " [ /options ] file\n"
            << "Run \"" << ProgName << " /?\" or \"" << ProgName
            << " /help\" for more info.\n";
@@ -350,21 +341,6 @@ int llvm_ml_main(int Argc, char **Argv, const llvm::ToolContext &) {
     UnwindV3 = false;
   }
 
-  ErrorOr<std::unique_ptr<MemoryBuffer>> BufferPtr =
-      MemoryBuffer::getFileOrSTDIN(InputFilename);
-  if (std::error_code EC = BufferPtr.getError()) {
-    WithColor::error(errs(), ProgName)
-        << InputFilename << ": " << EC.message() << '\n';
-    return 1;
-  }
-
-  SourceMgr SrcMgr;
-
-  // Tell SrcMgr about this buffer, which is what the parser will pick up.
-  SrcMgr.AddNewSourceBuffer(std::move(*BufferPtr), SMLoc());
-
-  // Record the location of the include directories so that the lexer can find
-  // included files later.
   std::vector<std::string> IncludeDirs =
       InputArgs.getAllArgValues(OPT_include_path);
   if (!InputArgs.hasArg(OPT_ignore_include_envvar)) {
@@ -378,8 +354,6 @@ int llvm_ml_main(int Argc, char **Argv, const llvm::ToolContext &) {
         IncludeDirs.push_back(Dir.str());
     }
   }
-  SrcMgr.setIncludeDirs(IncludeDirs);
-  SrcMgr.setVirtualFileSystem(vfs::getRealFileSystem());
 
   std::unique_ptr<MCRegisterInfo> MRI(TheTarget->createMCRegInfo(TheTriple));
   assert(MRI && "Unable to create target register info!");
@@ -397,18 +371,14 @@ int llvm_ml_main(int Argc, char **Argv, const llvm::ToolContext &) {
     exit(1);
   }
 
-  // FIXME: This is not pretty. MCContext has a ptr to MCObjectFileInfo and
-  // MCObjectFileInfo needs a MCContext reference in order to initialize itself.
-  MCContext Ctx(TheTriple, *MAI, *MRI, *STI, &SrcMgr);
-  std::unique_ptr<MCObjectFileInfo> MOFI(TheTarget->createMCObjectFileInfo(
-      Ctx, /*PIC=*/false, /*LargeCodeModel=*/true));
-  Ctx.setObjectFileInfo(MOFI.get());
+  std::unique_ptr<MCInstrInfo> MCII(TheTarget->createMCInstrInfo());
+  assert(MCII && "Unable to create instruction info!");
 
-  // Set compilation information.
   SmallString<128> CWD;
-  if (!sys::fs::current_path(CWD))
-    Ctx.setCompilationDir(CWD);
-  Ctx.setMainFileName(InputFilename);
+  bool HasCWD = !sys::fs::current_path(CWD);
+  SmallString<255> ToolNameForDebug(Argv[0]);
+  if (!sys::path::is_absolute(ToolNameForDebug))
+    (void)sys::fs::make_absolute(ToolNameForDebug);
 
   StringRef FileType = InputArgs.getLastArgValue(OPT_filetype, "obj");
   auto makeStemOutputName = [&](StringRef InFile) {
@@ -416,117 +386,139 @@ int llvm_ml_main(int Argc, char **Argv, const llvm::ToolContext &) {
     sys::path::replace_extension(Base, FileType);
     return Base;
   };
-  SmallString<255> DefaultOutputFilename;
-  if (InputArgs.hasArg(OPT_as_lex) || InputFilename == "-") {
-    DefaultOutputFilename = "-";
-  } else {
-    DefaultOutputFilename = makeStemOutputName(InputFilename);
+
+  if (InputFilenames.size() > 1) {
+    if (const Arg *OutArg = InputArgs.getLastArg(OPT_output_file)) {
+      StringRef OutVal = OutArg->getValue();
+      if (OutVal != "-" && !OutVal.ends_with("\\") && !OutVal.ends_with("/") &&
+          !sys::fs::is_directory(OutVal)) {
+        WithColor::error(errs(), ProgName)
+            << "cannot specify single output file '" << OutVal
+            << "' with multiple input files\n";
+        return 1;
+      }
+    }
   }
-  SmallString<255> ResolvedOutput(
-      InputArgs.getLastArgValue(OPT_output_file, DefaultOutputFilename));
-  if (ResolvedOutput != "-" &&
-      (ResolvedOutput.ends_with("\\") || ResolvedOutput.ends_with("/") ||
-       sys::fs::is_directory(ResolvedOutput))) {
-    sys::path::append(ResolvedOutput, makeStemOutputName(InputFilename));
-  }
-  const StringRef OutputFilename = ResolvedOutput;
-  SmallString<255> ObjectFilenameForDebug(OutputFilename);
-  if (ObjectFilenameForDebug != "-" &&
-      !sys::path::is_absolute(ObjectFilenameForDebug))
-    (void)sys::fs::make_absolute(ObjectFilenameForDebug);
-  SmallString<255> ToolNameForDebug(Argv[0]);
-  if (!sys::path::is_absolute(ToolNameForDebug))
-    (void)sys::fs::make_absolute(ToolNameForDebug);
-  std::unique_ptr<ToolOutputFile> Out = GetOutputStream(OutputFilename);
-  if (!Out)
-    return 1;
 
-  std::unique_ptr<buffer_ostream> BOS;
-  raw_pwrite_stream *OS = &Out->os();
-  std::unique_ptr<MCStreamer> Str;
-
-  std::unique_ptr<MCInstrInfo> MCII(TheTarget->createMCInstrInfo());
-  assert(MCII && "Unable to create instruction info!");
-
-  if (FileType == "s") {
-    const bool OutputATTAsm = InputArgs.hasArg(OPT_output_att_asm);
-    const unsigned OutputAsmVariant = OutputATTAsm ? 0U   // ATT dialect
-                                                   : 1U;  // Intel dialect
-    std::unique_ptr<MCInstPrinter> IP(TheTarget->createMCInstPrinter(
-        TheTriple, OutputAsmVariant, *MAI, *MCII, *MRI));
-
-    if (!IP) {
-      WithColor::error()
-          << "unable to create instruction printer for target triple '"
-          << TheTriple.normalize() << "' with "
-          << (OutputATTAsm ? "ATT" : "Intel") << " assembly variant.\n";
+  for (const std::string &InputFilename : InputFilenames) {
+    ErrorOr<std::unique_ptr<MemoryBuffer>> BufferPtr =
+        MemoryBuffer::getFileOrSTDIN(InputFilename);
+    if (std::error_code EC = BufferPtr.getError()) {
+      WithColor::error(errs(), ProgName)
+          << InputFilename << ": " << EC.message() << '\n';
       return 1;
     }
 
-    // Set the display preference for hex vs. decimal immediates.
-    IP->setPrintImmHex(InputArgs.hasArg(OPT_print_imm_hex));
+    SourceMgr SrcMgr;
+    SrcMgr.AddNewSourceBuffer(std::move(*BufferPtr), SMLoc());
+    SrcMgr.setIncludeDirs(IncludeDirs);
+    SrcMgr.setVirtualFileSystem(vfs::getRealFileSystem());
 
-    // Set up the AsmStreamer.
-    std::unique_ptr<MCCodeEmitter> CE;
-    if (InputArgs.hasArg(OPT_show_encoding))
-      CE.reset(TheTarget->createMCCodeEmitter(*MCII, Ctx));
+    MCContext Ctx(TheTriple, *MAI, *MRI, *STI, &SrcMgr);
+    std::unique_ptr<MCObjectFileInfo> MOFI(TheTarget->createMCObjectFileInfo(
+        Ctx, /*PIC=*/false, /*LargeCodeModel=*/true));
+    Ctx.setObjectFileInfo(MOFI.get());
 
-    std::unique_ptr<MCAsmBackend> MAB(
-        TheTarget->createMCAsmBackend(*STI, *MRI, MCOptions));
-    auto FOut = std::make_unique<formatted_raw_ostream>(*OS);
-    Str.reset(TheTarget->createAsmStreamer(Ctx, std::move(FOut), std::move(IP),
-                                           std::move(CE), std::move(MAB)));
+    if (HasCWD)
+      Ctx.setCompilationDir(CWD);
+    Ctx.setMainFileName(InputFilename);
 
-  } else if (FileType == "null") {
-    Str.reset(TheTarget->createNullStreamer(Ctx));
-  } else if (FileType == "obj") {
-    if (!Out->os().supportsSeeking()) {
-      BOS = std::make_unique<buffer_ostream>(Out->os());
-      OS = BOS.get();
+    SmallString<255> DefaultOutputFilename;
+    if (InputArgs.hasArg(OPT_as_lex) || InputFilename == "-") {
+      DefaultOutputFilename = "-";
+    } else {
+      DefaultOutputFilename = makeStemOutputName(InputFilename);
+    }
+    SmallString<255> ResolvedOutput(
+        InputArgs.getLastArgValue(OPT_output_file, DefaultOutputFilename));
+    if (ResolvedOutput != "-" &&
+        (ResolvedOutput.ends_with("\\") || ResolvedOutput.ends_with("/") ||
+         sys::fs::is_directory(ResolvedOutput))) {
+      sys::path::append(ResolvedOutput, makeStemOutputName(InputFilename));
+    }
+    const StringRef OutputFilename = ResolvedOutput;
+    SmallString<255> ObjectFilenameForDebug(OutputFilename);
+    if (ObjectFilenameForDebug != "-" &&
+        !sys::path::is_absolute(ObjectFilenameForDebug))
+      (void)sys::fs::make_absolute(ObjectFilenameForDebug);
+
+    std::unique_ptr<ToolOutputFile> Out = GetOutputStream(OutputFilename);
+    if (!Out)
+      return 1;
+
+    std::unique_ptr<buffer_ostream> BOS;
+    raw_pwrite_stream *OS = &Out->os();
+    std::unique_ptr<MCStreamer> Str;
+
+    if (FileType == "s") {
+      const bool OutputATTAsm = InputArgs.hasArg(OPT_output_att_asm);
+      const unsigned OutputAsmVariant = OutputATTAsm ? 0U   // ATT dialect
+                                                     : 1U;  // Intel dialect
+      std::unique_ptr<MCInstPrinter> IP(TheTarget->createMCInstPrinter(
+          TheTriple, OutputAsmVariant, *MAI, *MCII, *MRI));
+
+      if (!IP) {
+        WithColor::error()
+            << "unable to create instruction printer for target triple '"
+            << TheTriple.normalize() << "' with "
+            << (OutputATTAsm ? "ATT" : "Intel") << " assembly variant.\n";
+        return 1;
+      }
+
+      IP->setPrintImmHex(InputArgs.hasArg(OPT_print_imm_hex));
+
+      std::unique_ptr<MCCodeEmitter> CE;
+      if (InputArgs.hasArg(OPT_show_encoding))
+        CE.reset(TheTarget->createMCCodeEmitter(*MCII, Ctx));
+
+      std::unique_ptr<MCAsmBackend> MAB(
+          TheTarget->createMCAsmBackend(*STI, *MRI, MCOptions));
+      auto FOut = std::make_unique<formatted_raw_ostream>(*OS);
+      Str.reset(TheTarget->createAsmStreamer(Ctx, std::move(FOut), std::move(IP),
+                                             std::move(CE), std::move(MAB)));
+    } else if (FileType == "null") {
+      Str.reset(TheTarget->createNullStreamer(Ctx));
+    } else if (FileType == "obj") {
+      if (!Out->os().supportsSeeking()) {
+        BOS = std::make_unique<buffer_ostream>(Out->os());
+        OS = BOS.get();
+      }
+
+      MCCodeEmitter *CE = TheTarget->createMCCodeEmitter(*MCII, Ctx);
+      MCAsmBackend *MAB = TheTarget->createMCAsmBackend(*STI, *MRI, MCOptions);
+      Str.reset(TheTarget->createMCObjectStreamer(
+          TheTriple, Ctx, std::unique_ptr<MCAsmBackend>(MAB),
+          MAB->createObjectWriter(*OS), std::unique_ptr<MCCodeEmitter>(CE),
+          *STI));
+    } else {
+      llvm_unreachable("Invalid file type!");
     }
 
-    MCCodeEmitter *CE = TheTarget->createMCCodeEmitter(*MCII, Ctx);
-    MCAsmBackend *MAB = TheTarget->createMCAsmBackend(*STI, *MRI, MCOptions);
-    Str.reset(TheTarget->createMCObjectStreamer(
-        TheTriple, Ctx, std::unique_ptr<MCAsmBackend>(MAB),
-        MAB->createObjectWriter(*OS), std::unique_ptr<MCCodeEmitter>(CE),
-        *STI));
-  } else {
-    llvm_unreachable("Invalid file type!");
-  }
-
-  if (TheTriple.isOSBinFormatCOFF()) {
-    // Emit an absolute @feat.00 symbol. This is a features bitfield read by
-    // link.exe.
-    int64_t Feat00Flags = 0x2;
-    if (SafeSEH) {
-      // According to the PE-COFF spec, the LSB of this value marks the object
-      // for "registered SEH".  This means that all SEH handler entry points
-      // must be registered in .sxdata.  Use of any unregistered handlers will
-      // cause the process to terminate immediately.
-      Feat00Flags |= 0x1;
+    if (TheTriple.isOSBinFormatCOFF()) {
+      int64_t Feat00Flags = 0x2;
+      if (SafeSEH)
+        Feat00Flags |= 0x1;
+      MCSymbol *Feat00Sym = Ctx.getOrCreateSymbol("@feat.00");
+      Feat00Sym->setRedefinable(true);
+      Str->emitSymbolAttribute(Feat00Sym, MCSA_Global);
+      Str->emitAssignment(Feat00Sym, MCConstantExpr::create(Feat00Flags, Ctx));
     }
-    MCSymbol *Feat00Sym = Ctx.getOrCreateSymbol("@feat.00");
-    Feat00Sym->setRedefinable(true);
-    Str->emitSymbolAttribute(Feat00Sym, MCSA_Global);
-    Str->emitAssignment(Feat00Sym, MCConstantExpr::create(Feat00Flags, Ctx));
-  }
 
-  if (UnwindV3)
-    Str->setDefaultWinCFIUnwindVersion(3);
+    if (UnwindV3)
+      Str->setDefaultWinCFIUnwindVersion(3);
 
-  int Res = 1;
-  if (InputArgs.hasArg(OPT_as_lex)) {
-    // -as-lex; Lex only, and output a stream of tokens
-    Res = AsLexInput(SrcMgr, *MAI, Out->os());
-  } else {
-    Res = AssembleInput(ProgName, ToolNameForDebug, ObjectFilenameForDebug,
-                        TheTarget, SrcMgr, Ctx, *Str, *MAI, *STI, *MCII,
-                        MCOptions, InputArgs);
-  }
+    int Res = 1;
+    if (InputArgs.hasArg(OPT_as_lex)) {
+      Res = AsLexInput(SrcMgr, *MAI, Out->os());
+    } else {
+      Res = AssembleInput(ProgName, ToolNameForDebug, ObjectFilenameForDebug,
+                          TheTarget, SrcMgr, Ctx, *Str, *MAI, *STI, *MCII,
+                          MCOptions, InputArgs);
+    }
 
-  // Keep output if no errors.
-  if (Res == 0)
+    if (Res != 0)
+      return Res;
     Out->keep();
-  return Res;
+  }
+  return 0;
 }
