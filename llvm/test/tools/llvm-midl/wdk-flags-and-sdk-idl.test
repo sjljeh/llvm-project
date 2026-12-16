@@ -1,0 +1,116 @@
+# RUN: rm -rf %t && split-file %s %t
+# RUN: llvm-midl /no_cpp /nologo /no_stamp -sal /sal_local /robust /Oicf \
+# RUN:   /ms_ext /c_ext /ms_union /oldnames /no_default_epv /use_epv \
+# RUN:   /no_format_opt /no_settings_comment /prefix all pfx_ /lcid 1033 \
+# RUN:   /char unsigned /Zp8 /W3 /WX /error all /protocol all \
+# RUN:   /target NT100 /env amd64 /I %t/inc /out %t/out %t/wdk_sample.idl
+# RUN: FileCheck %s --check-prefix=HDR --input-file=%t/out/wdk_sample.h
+# RUN: FileCheck %s --check-prefix=IID --input-file=%t/out/wdk_sample_i.c
+# RUN: FileCheck %s --check-prefix=PROXY --input-file=%t/out/wdk_sample_p.c
+
+# Verify /no_sal and /env arm64 with /Zs syntax-check mode.
+# RUN: llvm-midl /no_cpp /no_stamp /no_sal /env arm64 /Zs /I %t/inc %t/wdk_sample.idl
+
+# HDR: #include "sdk_base.h"
+# HDR-NOT: ISdkLockBytes : public
+# HDR: typedef struct _WdkBits
+# HDR:     unsigned long flags : 1;
+# HDR:     unsigned long  : 3;
+# HDR:     long double ldVal;
+# HDR: } WdkBits;
+# HDR: #define APO_VERSION ( 2 )
+# HDR: IWdkApo : public IUnknown
+# HDR:     virtual HRESULT STDMETHODCALLTYPE Process(
+# HDR:         /* [in] */ const byte * inBuf,
+# HDR:         /* [out] */ byte * outBuf) = 0;
+# HDR:     virtual const WAVEFORMATEX * STDMETHODCALLTYPE GetCurrentFormat( void) = 0;
+
+# IID: MIDL_DEFINE_GUID(IID, IID_IWdkApo,0x3865b91a,0x096e,0x4aca,0xbf,0x56,0xb1,0x7d,0x49,0xc7,0x74,0x06);
+# PROXY: CINTERFACE_PROXY_VTABLE(5) _IWdkApoProxyVtbl
+
+#--- inc/sdk_base.idl
+midl_pragma warning( disable: 2480 )
+extern "C" {
+    typedef unsigned long SDK_ULONG;
+}
+extern const FMTID FMTID_SummaryInformation;
+typedef void (_stdcall *PFN_SDK_CB)(long ctx);
+typedef [wire_marshal(wireBSTR)] OLECHAR * BSTR;
+
+[
+    object,
+    uuid(0000000a-0000-0000-C000-000000000046),
+    pointer_default(unique)
+]
+interface ISdkLockBytes : IUnknown
+{
+    [local]
+    HRESULT ReadAt(
+        [in] ULARGE_INTEGER ulOffset,
+        [out, size_is(cb), length_is(*pcbRead), annotation("_Out_writes_bytes_to_(cb, *pcbRead)")]
+        void *pv,
+        [in] ULONG cb,
+        [out, annotation("_Out_opt_")] ULONG *pcbRead);
+
+    [call_as(ReadAt)]
+    HRESULT _stdcall RemoteReadAt(
+        [in] ULARGE_INTEGER ulOffset,
+        [out, size_is(cb), length_is(*pcbRead)]
+        byte *pv,
+        [in] ULONG cb,
+        [out] ULONG *pcbRead);
+
+    [local]
+    HRESULT WriteAt(
+        [in] ULARGE_INTEGER ulOffset,
+        [in, size_is(cb), annotation("_In_reads_bytes_(cb)")] void const *pv,
+        [in] ULONG cb,
+        [out, annotation("_Out_opt_")] ULONG *pcbWritten);
+
+    [call_as(WriteAt)]
+    HRESULT __stdcall RemoteWriteAt(
+        [in] ULARGE_INTEGER ulOffset,
+        [in, size_is(cb)] byte const *pv,
+        [in] ULONG cb,
+        [out] ULONG *pcbWritten);
+};
+
+[
+    object,
+    uuid(4E997F73-B71F-4798-873B-ED7DFCF15B4D),
+    local
+]
+interface ISdkAudioMediaType : IUnknown
+{
+    const WAVEFORMATEX* GetAudioFormat();
+    HRESULT WINAPI CheckFormat([in] const WAVEFORMATEX *pFmt);
+    HRESULT NTAPI QueryMode([out] long *pMode);
+};
+
+#--- wdk_sample.idl
+import "sdk_base.idl";
+
+typedef struct _WdkBits
+{
+    unsigned long flags : 1;
+    unsigned long : 3;
+    long double ldVal;
+} WdkBits;
+
+typedef enum _WdkMask
+{
+    MASK_HI = 0x80000000ui64
+} WdkMask;
+
+[
+    object,
+    uuid(3865B91A-096E-4ACA-BF56-B17D49C77406),
+    pointer_default(unique)
+]
+interface IWdkApo : IUnknown
+{
+    const long APO_VERSION = 2;
+    extern handle_t gApoBinding;
+    HRESULT _stdcall Process([in] const byte *inBuf, [out] byte *outBuf);
+    const WAVEFORMATEX *GetCurrentFormat();
+};

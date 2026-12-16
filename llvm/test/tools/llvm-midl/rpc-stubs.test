@@ -1,0 +1,41 @@
+# RUN: rm -rf %t && split-file %s %t
+# RUN: llvm-midl /no_cpp /nologo /env x64 /out %t/x64 %t/rpc_calc.idl
+# RUN: FileCheck %s --check-prefix=HDR --input-file=%t/x64/rpc_calc.h
+# RUN: FileCheck %s --check-prefix=CSTUB --input-file=%t/x64/rpc_calc_c.c
+# RUN: FileCheck %s --check-prefix=SSTUB --input-file=%t/x64/rpc_calc_s.c
+# RUN: %python -c "import os; print(os.path.exists(r'%t/x64/rpc_calc_i.c'), os.path.exists(r'%t/x64/rpc_calc_p.c'))" | FileCheck %s --check-prefix=NOCOM
+
+# RUN: llvm-midl /no_cpp /nologo /arm64 /server none /out %t/arm64 %t/rpc_calc.idl
+# RUN: FileCheck %s --check-prefix=ARM64 --input-file=%t/arm64/rpc_calc_c.c
+# RUN: %python -c "import os; print(os.path.exists(r'%t/arm64/rpc_calc_s.c'))" | FileCheck %s --check-prefix=NOSRV
+
+# HDR: long RpcAdd(
+# HDR: void RpcShutdown(
+# HDR: extern RPC_IF_HANDLE IRpcCalc_v1_0_c_ifspec;
+# HDR: extern RPC_IF_HANDLE IRpcCalc_v1_0_s_ifspec;
+
+# CSTUB: #if defined(_M_AMD64)
+# CSTUB: RPC_CLIENT_INTERFACE IRpcCalc___RpcClientInterface
+# CSTUB: RPC_IF_HANDLE IRpcCalc_v1_0_c_ifspec
+# CSTUB: NdrClientCall2(
+
+# SSTUB: #if defined(_M_AMD64)
+# SSTUB: RPC_SERVER_INTERFACE IRpcCalc___RpcServerInterface
+# SSTUB: RPC_IF_HANDLE IRpcCalc_v1_0_s_ifspec
+# SSTUB: NdrServerCall2
+# SSTUB: RPC_DISPATCH_TABLE IRpcCalc_v1_0_DispatchTable
+
+# NOCOM: False False
+# ARM64: #if defined(_M_ARM64)
+# NOSRV: False
+
+#--- rpc_calc.idl
+[
+    uuid(66666666-7777-8888-9999-aaaaaaaaaaaa),
+    version(1.0)
+]
+interface IRpcCalc
+{
+    long RpcAdd([in] handle_t hBinding, [in] long a, [in] long b);
+    void RpcShutdown([in] handle_t hBinding);
+}
