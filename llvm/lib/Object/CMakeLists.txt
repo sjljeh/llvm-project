@@ -37,6 +37,7 @@ add_llvm_component_library(LLVMObject
   WasmObjectFile.cpp
   WindowsMachineFlag.cpp
   WindowsResource.cpp
+  WinMD.cpp
   XCOFFObjectFile.cpp
 
   ADDITIONAL_HEADER_DIRS
