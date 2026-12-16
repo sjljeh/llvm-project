@@ -6,6 +6,10 @@
 // RUN:   -fms-compatibility-version=19.33 -fcxx-exceptions -fexceptions \
 // RUN:   -emit-llvm -o - %s \
 // RUN:   | FileCheck %s --check-prefix=FH3-IR
+// RUN: %clang_cc1 -triple thumbv7-pc-windows-msvc -fms-extensions \
+// RUN:   -fms-compatibility-version=19.33 -fcxx-exceptions -fexceptions \
+// RUN:   -emit-llvm -o - %s \
+// RUN:   | FileCheck %s --check-prefix=ARM-FH3
 // RUN: %clang_cc1 -triple i686-pc-windows-msvc -fms-extensions \
 // RUN:   -fms-compatibility-version=19.33 -fcxx-exceptions -fexceptions \
 // RUN:   -emit-llvm -o - %s \
@@ -77,3 +81,13 @@ void noexcept_try_raii() noexcept {
 // LEGACY: cleanuppad within none []
 // LEGACY: call void @__std_terminate()
 // LEGACY-NOT: "msvc-cxx-eh-noexcept"
+
+// Windows ARM32 FH3 also uses "msvc-cxx-eh-noexcept" metadata.
+// ARM-FH3-LABEL: define dso_local arm_aapcs_vfpcc void @"?pure_noexcept@@YAXXZ"()
+// ARM-FH3-SAME: #[[ARM_NOEXCEPT:[0-9]+]] personality ptr @__CxxFrameHandler3
+// ARM-FH3-NOT: invoke
+// ARM-FH3-NOT: cleanuppad
+// ARM-FH3: notail call arm_aapcs_vfpcc void @"?may_throw@@YAXXZ"()
+// ARM-FH3-NOT: __std_terminate
+// ARM-FH3: ret void
+// ARM-FH3: attributes #[[ARM_NOEXCEPT]] = { {{.*}}nounwind{{.*}}"msvc-cxx-eh-noexcept"
