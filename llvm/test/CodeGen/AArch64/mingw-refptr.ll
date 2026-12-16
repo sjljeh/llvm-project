@@ -91,15 +91,15 @@ define dso_local void @sspFunc() #0 {
 ; CHECK-SD-NEXT:    add x0, sp, #7
 ; CHECK-SD-NEXT:    ldr x8, [x8, :lo12:.refptr.__stack_chk_guard]
 ; CHECK-SD-NEXT:    ldr x8, [x8]
-; CHECK-SD-NEXT:    sub x8, x29, x8
+; CHECK-SD-NEXT:    sub x8, sp, x8
 ; CHECK-SD-NEXT:    str x8, [sp, #8]
 ; CHECK-SD-NEXT:    bl ptrUser
-; CHECK-SD-NEXT:    adrp x8, .refptr.__stack_chk_guard
-; CHECK-SD-NEXT:    ldr x8, [x8, :lo12:.refptr.__stack_chk_guard]
-; CHECK-SD-NEXT:    ldr x9, [sp, #8]
-; CHECK-SD-NEXT:    ldr x8, [x8]
-; CHECK-SD-NEXT:    sub x9, x29, x9
-; CHECK-SD-NEXT:    cmp x8, x9
+; CHECK-SD-NEXT:    adrp x9, .refptr.__stack_chk_guard
+; CHECK-SD-NEXT:    ldr x8, [sp, #8]
+; CHECK-SD-NEXT:    ldr x9, [x9, :lo12:.refptr.__stack_chk_guard]
+; CHECK-SD-NEXT:    sub x8, sp, x8
+; CHECK-SD-NEXT:    ldr x9, [x9]
+; CHECK-SD-NEXT:    cmp x9, x8
 ; CHECK-SD-NEXT:    b.ne .LBB6_2
 ; CHECK-SD-NEXT:  // %bb.1: // %entry
 ; CHECK-SD-NEXT:    .seh_startepilogue
@@ -129,14 +129,14 @@ define dso_local void @sspFunc() #0 {
 ; CHECK-GI-NEXT:    add x0, sp, #7
 ; CHECK-GI-NEXT:    ldr x8, [x8, :lo12:.refptr.__stack_chk_guard]
 ; CHECK-GI-NEXT:    ldr x8, [x8]
-; CHECK-GI-NEXT:    sub x8, x29, x8
+; CHECK-GI-NEXT:    sub x8, sp, x8
 ; CHECK-GI-NEXT:    str x8, [sp, #8]
 ; CHECK-GI-NEXT:    bl ptrUser
 ; CHECK-GI-NEXT:    adrp x8, .refptr.__stack_chk_guard
 ; CHECK-GI-NEXT:    ldr x8, [x8, :lo12:.refptr.__stack_chk_guard]
 ; CHECK-GI-NEXT:    ldr x9, [sp, #8]
 ; CHECK-GI-NEXT:    ldr x8, [x8]
-; CHECK-GI-NEXT:    sub x8, x29, x8
+; CHECK-GI-NEXT:    sub x8, sp, x8
 ; CHECK-GI-NEXT:    cmp x8, x9
 ; CHECK-GI-NEXT:    b.ne .LBB6_2
 ; CHECK-GI-NEXT:  // %bb.1: // %entry

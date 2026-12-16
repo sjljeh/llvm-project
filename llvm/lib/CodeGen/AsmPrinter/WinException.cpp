@@ -12,6 +12,7 @@
 
 #include "WinException.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/BinaryFormat/COFF.h"
 #include "llvm/BinaryFormat/Dwarf.h"
@@ -101,6 +102,24 @@ WinException::getWin64X86GSCookieOffset(const MachineFunction &MF) {
   return static_cast<int>(Off.getFixed());
 }
 
+/// Return the /GS cookie slot offset for a Win64 AArch64 / ARM64EC function
+/// when its unwind handler can validate the cookie. Realigned frames and SVE
+/// frames keep only the epilogue check.
+std::optional<int>
+WinException::getWin64AArch64GSCookieOffset(const MachineFunction &MF) {
+  if (MF.getSubtarget().getRegisterInfo()->hasStackRealignment(MF))
+    return std::nullopt;
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  const TargetFrameLowering &TFI = *MF.getSubtarget().getFrameLowering();
+  int FI = MFI.getStackProtectorIndex();
+  // Reject SVE frames whose scalable allocations shift fixed offsets from CFA.
+  StackOffset Off = TFI.getFrameIndexReferenceFromSP(MF, FI);
+  if (Off.getScalable() || !isInt<32>(Off.getFixed()) ||
+      (Off.getFixed() & 7) != 0)
+    return std::nullopt;
+  return static_cast<int>(Off.getFixed());
+}
+
 /// Return the /GS cookie slot offset from the establisher frame when the
 /// function's unwind handler can validate the cookie.
 std::optional<int>
@@ -122,10 +141,17 @@ WinException::getWin64GSCookieOffset(const MachineFunction &MF) {
   }
   if (TT.isX86_64())
     return getWin64X86GSCookieOffset(MF);
+  if (TT.isAArch64())
+    return getWin64AArch64GSCookieOffset(MF);
   return std::nullopt;
 }
 
 const MCSymbol *WinException::getWin64GSHandlerSymbol(StringRef Name) {
+  if (Asm->TM.getTargetTriple().isWindowsArm64EC()) {
+    SmallString<32> ECName("#");
+    ECName += Name;
+    return Asm->OutContext.getOrCreateSymbol(ECName);
+  }
   return Asm->OutContext.getOrCreateSymbol(Name);
 }
 

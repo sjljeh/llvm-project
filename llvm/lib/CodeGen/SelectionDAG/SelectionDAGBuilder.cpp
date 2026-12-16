@@ -3236,11 +3236,10 @@ void SelectionDAGBuilder::visitSPDescriptorParent(StackProtectorDescriptor &SPD,
       MachineMemOperand::MOVolatile);
 
   // If cookie mixing is enabled, unmix the stored GuardVal to get back the
-  // original cookie for comparison. The prologue stored (FP - Cookie) or
-  // (FP XOR Cookie), so we apply the same operation again to unmix:
-  // FP - (FP - Cookie) = Cookie, or (FP XOR Cookie) XOR FP = Cookie.
+  // original cookie for comparison. The prologue stored (CookieAddr - 8 - Cookie)
+  // or (FP XOR Cookie), so we apply the same operation again to unmix.
   if (TLI.useStackGuardMixFP())
-    GuardVal = TLI.emitStackGuardMixFP(DAG, GuardVal, dl);
+    GuardVal = TLI.emitStackGuardMix(DAG, GuardVal, StackSlotPtr, dl);
 
   // If we're using function-based instrumentation, call the guard check
   // function
@@ -3275,11 +3274,11 @@ void SelectionDAGBuilder::visitSPDescriptorParent(StackProtectorDescriptor &SPD,
   }
 
   // Load the fresh guard value for comparison.
-  // For targets that mix the cookie in LOAD_STACK_GUARD expansion, we need to
-  // load directly without using LOAD_STACK_GUARD to avoid unwanted mixing.
+  // For targets that mix the cookie, load the fresh cookie directly rather than
+  // via LOAD_STACK_GUARD to prevent CSE from sharing the prologue load.
   SDValue Chain = DAG.getEntryNode();
   if (TLI.useStackGuardMixFP()) {
-    // Mixing targets: load cookie directly to avoid mixing in LOAD_STACK_GUARD
+    // Mixing targets: load fresh cookie directly.
     if (const Value *IRGuard = TLI.getSDagStackGuard(M, DAG.getLibcalls())) {
       SDValue GuardPtr = getValue(IRGuard);
       Guard = DAG.getLoad(PtrMemTy, dl, Chain, GuardPtr,
@@ -3368,7 +3367,7 @@ void SelectionDAGBuilder::visitSPDescriptorFailure(
         MachineMemOperand::MOVolatile);
 
     if (TLI.useStackGuardMixFP())
-      GuardVal = TLI.emitStackGuardMixFP(DAG, GuardVal, dl);
+      GuardVal = TLI.emitStackGuardMix(DAG, GuardVal, StackSlotPtr, dl);
 
     // The target provides a guard check function to validate the guard value.
     // Generate a call to that function with the content of the guard slot as
@@ -7917,11 +7916,11 @@ void SelectionDAGBuilder::visitIntrinsicCall(const CallInst &I,
                         MachinePointerInfo(Global, 0), Align,
                         MachineMemOperand::MOVolatile);
     }
-    // Mix the cookie with FP if enabled. Skip if using LOAD_STACK_GUARD
-    // with post-RA mixing (AArch64 MSVCRT), as the mixing will be done during
-    // post-RA expansion of LOAD_STACK_GUARD.
+    // Mix the cookie if enabled. Skip when using LOAD_STACK_GUARD (AArch64),
+    // which performs post-RA mixing during LOAD_STACK_GUARD expansion so
+    // SelectionDAG and GlobalISel stay consistent.
     if (TLI.useStackGuardMixFP() && !TLI.useLoadStackGuardNode(M))
-      Res = TLI.emitStackGuardMixFP(DAG, Res, sdl);
+      Res = TLI.emitStackGuardMix(DAG, Res, SDValue(), sdl);
     DAG.setRoot(Chain);
     setValue(&I, Res);
     return;
