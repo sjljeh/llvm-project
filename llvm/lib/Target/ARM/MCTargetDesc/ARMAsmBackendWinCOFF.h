@@ -15,8 +15,7 @@
 namespace llvm {
 class ARMAsmBackendWinCOFF : public ARMAsmBackend {
 public:
-  ARMAsmBackendWinCOFF(const Target &T)
-      : ARMAsmBackend(T, llvm::endianness::little) {}
+  ARMAsmBackendWinCOFF(const Target &T);
   std::unique_ptr<MCObjectTargetWriter>
   createObjectTargetWriter() const override {
     return createARMWinCOFFObjectWriter();
