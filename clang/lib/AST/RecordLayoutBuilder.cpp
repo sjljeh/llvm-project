@@ -2778,11 +2778,16 @@ MicrosoftRecordLayoutBuilder::getAdjustedElementInfo(
         std::max(Info.Alignment,
                  std::max(DirectFieldAlignment, FieldTypeRequiredAlignment));
   else {
-    if (const auto *RT = FD->getType()
-                             ->getBaseElementTypeUnsafe()
-                             ->getAsCanonical<RecordType>()) {
+    const Type *BaseTy = FD->getType()->getBaseElementTypeUnsafe();
+    bool IsAtomic = false;
+    if (const auto *AT = BaseTy->getAs<AtomicType>()) {
+      IsAtomic = true;
+      BaseTy = AT->getValueType()->getBaseElementTypeUnsafe();
+    }
+    if (const auto *RT = BaseTy->getAsCanonical<RecordType>()) {
       auto const &Layout = Context.getASTRecordLayout(RT->getDecl());
-      EndsWithZeroSizedObject = Layout.endsWithZeroSizedObject();
+      if (!IsAtomic)
+        EndsWithZeroSizedObject = Layout.endsWithZeroSizedObject();
       FieldTypeRequiredAlignment =
           std::max(FieldTypeRequiredAlignment, Layout.getRequiredAlignment());
       // Propagate pragma-pack-resistant alignment from nested records.

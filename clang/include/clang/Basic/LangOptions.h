@@ -183,6 +183,7 @@ public:
     MSVC2019_5 = 1925,
     MSVC2019_8 = 1928,
     MSVC2022_3 = 1933,
+    MSVC2022_5 = 1935,
     MSVC2022_9 = 1939,
     MSVC2026_2 = 1952,
   };
@@ -695,6 +696,13 @@ public:
 
   bool isCompatibleWithMSVC(MSVCMajorVersion MajorVersion) const {
     return MSCompatibilityVersion >= MajorVersion * 100000U;
+  }
+
+  /// Returns true if C11/C23 _Atomic(T) should use the MSVC 17.5+ (19.35)
+  /// inline-spinlock ABI and VCRuntime _Atomic_lock_and_* lowering.
+  bool useMSVCAtomicABI() const {
+    return !isCompatibleWith(ClangABI::Ver23) &&
+           (!MSCompatibilityVersion || isCompatibleWithMSVC(MSVC2022_5));
   }
 
   bool isOverflowPatternExcluded(OverflowPatternExclusionKind Kind) const {

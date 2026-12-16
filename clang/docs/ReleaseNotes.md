@@ -330,6 +330,12 @@ features cannot lower the translation-unit ABI level;
   mangling while lowering to the standard ARM64 C calling convention, matching
   MSVC. `-fclang-abi-compat=23` restores `'A'` (`__cdecl`) mangling.
 
+- On Windows MSVC targets, C11/C23 `_Atomic(T)` now matches the MSVC ABI:
+  sizes 1, 2, 4, and 8 bytes are lock-free while all other sizes embed a
+  4-byte spinlock at offset 0 (payload at `max(4, alignof(T))`) and lower to
+  VCRuntime `_Atomic_lock_and_*` helpers. `-fclang-abi-compat=23` restores the
+  previous `_Atomic(T)` layout and lowering.
+
 
 ### AST Dumping Potentially Breaking Changes
 

@@ -87,7 +87,20 @@ void atomic_signal_fence(memory_order);
 
 /* 7.17.5 Lock-free property */
 
+#ifdef _MSC_VER
+/* Probe whether the MSVC inline-spinlock _Atomic(T) ABI is active (sizeof == 8
+   for a 3-byte struct rather than 4) so -fclang-abi-compat=23 and older
+   -fms-compatibility-version settings keep using sizeof(*(obj)) without
+   requiring a separate predefined macro. */
+typedef struct { char __v[3]; } __clang_atomic_probe3_t;
+#define atomic_is_lock_free(obj)                                               \
+  __c11_atomic_is_lock_free(                                                   \
+      sizeof(_Atomic(__clang_atomic_probe3_t)) == 8                            \
+          ? sizeof(__typeof_unqual__(*(obj)))                                  \
+          : sizeof(*(obj)))
+#else
 #define atomic_is_lock_free(obj) __c11_atomic_is_lock_free(sizeof(*(obj)))
+#endif
 
 /* 7.17.6 Atomic integer types */
 

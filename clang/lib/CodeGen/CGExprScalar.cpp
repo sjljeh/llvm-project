@@ -3371,10 +3371,12 @@ ScalarExprEmitter::EmitScalarPrePostIncDec(const UnaryOperator *E, LValue LV,
           llvm::AtomicRMWInst::Xchg, LV.getAddress(), True,
           llvm::AtomicOrdering::SequentiallyConsistent);
     }
+    bool IsMSVCLocked = CGF.CGM.getTypes().isMSVCLockedAtomicType(atomicTy);
     // Special case for atomic increment / decrement on integers, emit
     // atomicrmw instructions.  We skip this if we want to be doing overflow
     // checking, and fall into the slow path with the atomic cmpxchg loop.
-    if (!type->hasBooleanConversionSemantics() && type->isIntegerType() &&
+    if (!IsMSVCLocked && !type->hasBooleanConversionSemantics() &&
+        type->isIntegerType() &&
         !(type->isUnsignedIntegerType() &&
           CGF.SanOpts.has(SanitizerKind::UnsignedIntegerOverflow)) &&
         CGF.getLangOpts().getSignedOverflowBehavior() !=
@@ -3392,7 +3394,7 @@ ScalarExprEmitter::EmitScalarPrePostIncDec(const UnaryOperator *E, LValue LV,
     }
     // Special case for atomic increment/decrement on floats.
     // Bail out non-power-of-2-sized floating point types (e.g., x86_fp80).
-    if (type->isFloatingType()) {
+    if (!IsMSVCLocked && type->isFloatingType()) {
       llvm::Type *Ty = ConvertType(type);
       if (llvm::has_single_bit(Ty->getScalarSizeInBits())) {
         llvm::AtomicRMWInst::BinOp aop =
@@ -4110,8 +4112,9 @@ LValue ScalarExprEmitter::EmitCompoundAssignLValue(
     // the loaded integer to double, performing FP arithmetics, and truncation
     // back as a single atomic operation. Integer promotion is still
     // semantically safe.
-    bool CanEmitAtomicRMW;
-    if (AtomicValueTy->isFloatingType()) {
+    bool CanEmitAtomicRMW =
+        !CGF.CGM.getTypes().isMSVCLockedAtomicType(LHSTy->castAs<AtomicType>());
+    if (CanEmitAtomicRMW && AtomicValueTy->isFloatingType()) {
       llvm::Type *IRTy = CGF.ConvertType(AtomicValueTy);
       uint64_t StoreBits = CGF.CGM.getDataLayout().getTypeStoreSizeInBits(IRTy);
       // Floating atomicrmw operations cannot model constrained FP semantics.
@@ -4119,7 +4122,7 @@ LValue ScalarExprEmitter::EmitCompoundAssignLValue(
           !OpInfo.FPFeatures.isFPConstrained() &&
           CGF.getContext().hasSameUnqualifiedType(AtomicValueTy, ResultTy) &&
           llvm::isPowerOf2_64(StoreBits);
-    } else {
+    } else if (CanEmitAtomicRMW) {
       CanEmitAtomicRMW =
           !AtomicValueTy->hasBooleanConversionSemantics() &&
           AtomicValueTy->isIntegerType() && ResultTy->isIntegerType() &&
