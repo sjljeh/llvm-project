@@ -2190,6 +2190,7 @@ void CodeGenFunction::EmitCapturedLocals(CodeGenFunction &ParentCGF,
     setAddrOfLocalVar(VD, Recovered);
 
     if (isa<ImplicitParamDecl>(VD)) {
+      CXXABIThisDecl = ParentCGF.CXXABIThisDecl;
       CXXABIThisAlignment = ParentCGF.CXXABIThisAlignment;
       CXXThisAlignment = ParentCGF.CXXThisAlignment;
       CXXABIThisValue = Builder.CreateLoad(Recovered, "this");
