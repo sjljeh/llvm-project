@@ -1403,6 +1403,17 @@ void MasmParser::flushPendingPublics() {
   PendingPublicOrder.clear();
 }
 
+static bool isCOFFSymbolExternal(const MCContext &Ctx, const MCSymbol *Sym) {
+  return Sym && Ctx.getObjectFileType() == MCContext::IsCOFF &&
+         static_cast<const MCSymbolCOFF *>(Sym)->isExternal();
+}
+
+static void setCOFFSymbolExternal(const MCContext &Ctx, MCSymbol *Sym,
+                                  bool Value) {
+  if (Sym && Ctx.getObjectFileType() == MCContext::IsCOFF)
+    static_cast<MCSymbolCOFF *>(Sym)->setExternal(Value);
+}
+
 MCSymbol *MasmParser::lookupSymbolCaseAware(StringRef Name) {
   std::string Key = identifierKey(Name);
   auto DecIt = DecoratedSymbols.find(Key);
@@ -1427,7 +1438,7 @@ MCSymbol *MasmParser::lookupSymbolCaseAware(StringRef Name) {
     MasmCallingConv CC =
         Info.HasExplicitCC ? Info.CC : DefaultCallingConv;
     MCSymbol *Sym = getOrCreateDecoratedSymbol(Info.Name, CC, Info.ParamBytes);
-    static_cast<MCSymbolCOFF *>(Sym)->setExternal(true);
+    setCOFFSymbolExternal(getContext(), Sym, true);
     getStreamer().emitSymbolAttribute(Sym, MCSA_Extern);
     return Sym;
   }
@@ -1442,11 +1453,6 @@ MCSymbol *MasmParser::lookupSymbolCaseAware(StringRef Name) {
     }
   }
   return nullptr;
-}
-
-static bool isCOFFSymbolExternal(const MCContext &Ctx, const MCSymbol *Sym) {
-  return Sym && Ctx.getObjectFileType() == MCContext::IsCOFF &&
-         static_cast<const MCSymbolCOFF *>(Sym)->isExternal();
 }
 
 unsigned MasmParser::findEnclosingSourceBuffer(SMLoc &Loc) const {
@@ -4476,7 +4482,7 @@ bool MasmParser::parseDirectiveEquate(StringRef IDVal, StringRef Name,
                            Variable::REDEFINABLE);
   }
 
-  auto *Sym = static_cast<MCSymbolCOFF *>(getContext().parseSymbol(Var.Name));
+  MCSymbol *Sym = getContext().parseSymbol(Var.Name);
   if (Sym->isDefined() && !Sym->isVariable())
     return Error(NameLoc, "symbol '" + Name + "' is already defined");
   const MCConstantExpr *PrevValue =
@@ -4508,7 +4514,8 @@ bool MasmParser::parseDirectiveEquate(StringRef IDVal, StringRef Name,
     Out.emitAssignment(Sym, Expr);
   else
     Sym->setVariableValue(Expr);
-  Sym->setExternal(PublicSymbols.contains(identifierKey(Var.Name)));
+  setCOFFSymbolExternal(getContext(), Sym,
+                        PublicSymbols.contains(identifierKey(Var.Name)));
 
   return false;
 }
@@ -5885,11 +5892,10 @@ bool MasmParser::parseDirectiveRecord(StringRef Name, SMLoc NameLoc) {
     Variable &Var = Variables[Key];
     Var.Name = Field.Name;
     Var.Redefinable = Variable::NOT_REDEFINABLE;
-    auto *Sym =
-        static_cast<MCSymbolCOFF *>(getContext().parseSymbol(Field.Name));
+    MCSymbol *Sym = getContext().parseSymbol(Field.Name);
     Sym->setRedefinable(false);
     Sym->setVariableValue(MCConstantExpr::create(Offset, getContext()));
-    Sym->setExternal(false);
+    setCOFFSymbolExternal(getContext(), Sym, false);
   }
 
   RecordWidths[identifierKey(Name)] = TotalWidth;
@@ -6559,7 +6565,7 @@ bool MasmParser::parseDirectiveExtern() {
       KnownType[Key] = Type;
 
     MCSymbol *Sym = getOrCreateDecoratedSymbol(Name, CC);
-    static_cast<MCSymbolCOFF *>(Sym)->setExternal(true);
+    setCOFFSymbolExternal(getContext(), Sym, true);
     getStreamer().emitSymbolAttribute(Sym, MCSA_Extern);
 
     return false;
