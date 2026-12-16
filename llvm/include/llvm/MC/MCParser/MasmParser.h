@@ -49,6 +49,15 @@ struct MasmFrameVar {
   AsmTypeInfo Type;
 };
 
+/// Procedure prototype metadata (PROTO / PROC) used by INVOKE.
+struct MasmProtoInfo {
+  std::string Name;
+  MasmCallingConv CallingConv = MasmCallingConv::None;
+  unsigned ParamBytes = 0;
+  bool IsVararg = false;
+  SmallVector<unsigned, 8> ParamSizes;
+};
+
 /// Options controlling MASM parser behavior.
 struct MasmParserOptions {
   MasmCaseMap CaseMap = MasmCaseMap::NotPublic;
@@ -177,6 +186,16 @@ public:
   virtual void setAssumedRegType(MCRegister Reg, StringRef TypeName) = 0;
   virtual void clearAssumedRegTypes() = 0;
   virtual StringRef getAssumedRegType(MCRegister Reg) const = 0;
+
+  /// Register / query procedure prototypes (PROTO / PROC) for INVOKE.
+  virtual void registerPrototype(const MasmProtoInfo &Proto,
+                                 bool RegisterExternDef) = 0;
+  virtual bool lookupPrototype(StringRef Name, MasmProtoInfo &Out) const = 0;
+
+  /// Inject synthetic MASM source text to be parsed immediately, resuming at
+  /// ResumeLoc when the injected buffer reaches EOF.
+  virtual void injectGeneratedSource(StringRef Text, SMLoc ResumeLoc,
+                                     StringRef BufName = "<masm>") = 0;
 };
 
 /// Create an MCMasmParser instance for parsing Microsoft MASM-style assembly.
