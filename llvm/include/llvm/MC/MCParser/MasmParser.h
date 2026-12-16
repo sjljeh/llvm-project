@@ -9,6 +9,8 @@
 #ifndef LLVM_MC_MCPARSER_MASMPARSER_H
 #define LLVM_MC_MCPARSER_MASMPARSER_H
 
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/MC/MCParser/MCAsmParser.h"
 #include "llvm/Support/Casting.h"
@@ -38,6 +40,13 @@ enum class MasmCallingConv {
   Fortran,
   Basic,
   Fastcall,
+};
+
+/// Frame-relative procedure parameter or LOCAL variable descriptor.
+struct MasmFrameVar {
+  std::string Name;
+  int64_t FrameOffset = 0;
+  AsmTypeInfo Type;
 };
 
 /// Options controlling MASM parser behavior.
@@ -129,6 +138,38 @@ public:
   /// Record / query keywords disabled via OPTION NOKEYWORD:<...>.
   virtual void disableKeyword(StringRef Keyword) = 0;
   virtual bool isKeywordDisabled(StringRef Keyword) const = 0;
+
+  /// Parse a MASM calling convention keyword (respecting OPTION NOKEYWORD).
+  virtual std::optional<MasmCallingConv>
+  parseCallingConvKeyword(StringRef Word) const = 0;
+
+  /// Parse a MASM type specifier (scalar, SIMD, PTR, struct, NEAR/FAR/PROC).
+  virtual bool parseTypeSpecifier(AsmTypeInfo &Type, bool &HasDataType,
+                                  bool AllowAbs = false) = 0;
+
+  /// Configure stack frame metadata for the active PROC.
+  virtual void setProcedureFrame(MasmCallingConv CC, unsigned ParamBytes,
+                                 bool HasParams,
+                                 ArrayRef<MCRegister> UsesRegs) = 0;
+
+  /// Register a parameter on the active PROC frame.
+  virtual void addProcedureParam(StringRef Name, const AsmTypeInfo &Type,
+                                 int64_t FrameOffset) = 0;
+
+  /// Look up a frame-relative parameter or LOCAL variable in the active PROC.
+  virtual bool lookupFrameVar(StringRef Name, MasmFrameVar &Out) const = 0;
+
+  /// If the active PROC has an unemitted prologue, mark it emitted and
+  /// populate prologue details (returns true if prologue instructions should
+  /// be emitted).
+  virtual bool takePendingPrologue(bool &HasFrame, unsigned &LocalBytes,
+                                   SmallVectorImpl<MCRegister> &UsesRegs) = 0;
+
+  /// Query epilogue details for the active PROC (returns true if epilogue
+  /// instructions or stdcall RET adjustment should be emitted).
+  virtual bool getEpilogueInfo(bool &HasFrame,
+                               SmallVectorImpl<MCRegister> &UsesRegs,
+                               unsigned &StdcallRetBytes) const = 0;
 };
 
 /// Create an MCMasmParser instance for parsing Microsoft MASM-style assembly.
