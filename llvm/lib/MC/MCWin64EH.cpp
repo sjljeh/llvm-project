@@ -3741,8 +3741,127 @@ static bool tryARMPackedUnwind(MCStreamer &streamer, WinEH::FrameInfo *info,
 
 // Populate the .xdata section.  The format of .xdata on ARM is documented at
 // https://docs.microsoft.com/en-us/cpp/build/arm-exception-handling
+static void ARMEmitSplitSegment(MCStreamer &streamer, WinEH::FrameInfo *info,
+                                size_t SI, MCSymbol *FirstSegLabel) {
+  MCContext &context = streamer.getContext();
+  auto &Seg = info->Segments[SI];
+  MCSymbol *SegLabel = SI == 0 ? FirstSegLabel : context.createTempSymbol();
+  Seg.Symbol = SegLabel;
+  if (SI != 0) {
+    streamer.emitValueToAlignment(Align(4));
+    streamer.emitLabel(SegLabel);
+  }
+
+  uint32_t SegPrologBytes = ARMCountOfUnwindCodes(info->Instructions);
+  uint32_t SegTotalBytes = SegPrologBytes;
+  MapVector<MCSymbol *, uint32_t> SegEpilogIdx;
+  SmallVector<MCSymbol *, 4> SegUniqueEpilogs;
+  for (auto &EP : Seg.Epilogs) {
+    SegEpilogIdx[EP.first] = SegTotalBytes;
+    SegTotalBytes +=
+        ARMCountOfUnwindCodes(info->EpilogMap[EP.first].Instructions);
+    SegUniqueEpilogs.push_back(EP.first);
+  }
+
+  uint32_t SegCodeWords = (SegTotalBytes + 3) / 4;
+  uint32_t SegEpilogCount = Seg.Epilogs.size();
+  bool SegExtWord = SegEpilogCount > 31 || SegCodeWords > 15;
+  uint32_t SegRow1Flags = 0;
+  if (!SegExtWord) {
+    SegRow1Flags |= (SegEpilogCount & 0x1F) << 23;
+    SegRow1Flags |= (SegCodeWords & 0x0F) << 28;
+  }
+  if (info->HandlesExceptions)
+    SegRow1Flags |= 1 << 20;
+  if (info->Fragment || !Seg.HasProlog) // F (Fragment)
+    SegRow1Flags |= 1 << 22;
+
+  if (Seg.EndSym && Seg.BeginSym && Seg.EndSym != Seg.BeginSym) {
+    const MCExpr *Diff = MCBinaryExpr::createSub(
+        MCSymbolRefExpr::create(Seg.EndSym, context),
+        MCSymbolRefExpr::create(Seg.BeginSym, context), context);
+    int64_t Adj = Seg.EndOffset - Seg.Offset;
+    if (Adj != 0)
+      Diff = MCBinaryExpr::createAdd(
+          Diff, MCConstantExpr::create(Adj, context), context);
+    const MCExpr *LenExpr =
+        MCBinaryExpr::createDiv(Diff, MCConstantExpr::create(2, context),
+                                context);
+    streamer.emitValue(
+        MCBinaryExpr::createOr(
+            LenExpr, MCConstantExpr::create(SegRow1Flags, context), context),
+        4);
+  } else {
+    int64_t ByteLen = Seg.EndSym ? (Seg.EndOffset - Seg.Offset) : Seg.Length;
+    uint32_t SegRow1 = (((uint32_t)(ByteLen / 2)) & 0x3FFFF) | SegRow1Flags;
+    streamer.emitInt32(SegRow1);
+  }
+
+  if (SegExtWord) {
+    uint32_t SegRow2 =
+        ((SegCodeWords & 0xFF) << 16) | (SegEpilogCount & 0xFFFF);
+    streamer.emitInt32(SegRow2);
+  }
+
+  for (auto &EP : Seg.Epilogs) {
+    unsigned Cond = info->EpilogMap[EP.first].Condition;
+    uint32_t EpIdx = SegEpilogIdx[EP.first];
+    uint32_t EpFlags = ((Cond & 0xF) << 20) | ((EpIdx & 0x3FF) << 24);
+    if (Seg.BeginSym) {
+      const MCExpr *Diff = MCBinaryExpr::createSub(
+          MCSymbolRefExpr::create(EP.first, context),
+          MCSymbolRefExpr::create(Seg.BeginSym, context), context);
+      if (Seg.Offset != 0)
+        Diff = MCBinaryExpr::createSub(
+            Diff, MCConstantExpr::create(Seg.Offset, context), context);
+      const MCExpr *OffExpr =
+          MCBinaryExpr::createDiv(Diff, MCConstantExpr::create(2, context),
+                                  context);
+      streamer.emitValue(
+          MCBinaryExpr::createOr(
+              OffExpr, MCConstantExpr::create(EpFlags, context), context),
+          4);
+    } else {
+      uint32_t RelOff = (uint32_t)((EP.second - Seg.Offset) / 2);
+      streamer.emitInt32((RelOff & 0x3FFFF) | EpFlags);
+    }
+  }
+
+  for (const WinEH::Instruction &Inst : llvm::reverse(info->Instructions))
+    ARMEmitUnwindCode(streamer, Inst);
+  for (MCSymbol *EpSym : SegUniqueEpilogs)
+    for (const WinEH::Instruction &Inst :
+         info->EpilogMap[EpSym].Instructions)
+      ARMEmitUnwindCode(streamer, Inst);
+
+  int32_t SegPad = (int32_t)(SegCodeWords * 4 - SegTotalBytes);
+  for (int i = 0; i < SegPad; ++i)
+    streamer.emitInt8(0xFB);
+
+  if (info->HandlesExceptions)
+    streamer.emitValue(
+        MCSymbolRefExpr::create(info->ExceptionHandler,
+                                MCSymbolRefExpr::VK_COFF_IMGREL32, context),
+        4);
+}
+
 static void ARMEmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info,
-                              bool TryPacked = true) {
+                              bool TryPacked = true,
+                              bool HandlerData = false) {
+  // Complete any pending continuation segments after .seh_handlerdata payload.
+  if (info->HandlerDataStart) {
+    WinEHCapturedHandlerData Captured =
+        WinEHCaptureHandlerData(streamer, info->HandlerDataStart);
+    for (size_t SI = info->NextSegmentToEmit; SI < info->Segments.size();
+         ++SI) {
+      ARMEmitSplitSegment(streamer, info, SI, nullptr);
+      WinEHReplayHandlerData(streamer, Captured);
+    }
+    info->HandlerDataStart = nullptr;
+    info->NextSegmentToEmit = info->Segments.size();
+    info->Instructions.clear();
+    return;
+  }
   // If this UNWIND_INFO already has a symbol, it's already been emitted.
   if (info->Symbol)
     return;
@@ -3818,8 +3937,201 @@ static void ARMEmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info,
   uint32_t FuncLength = 0;
   if (RawFuncLength)
     FuncLength = (uint32_t)*RawFuncLength / 2;
-  if (FuncLength > 0x3FFFF)
-    report_fatal_error("SEH unwind data splitting not yet implemented");
+
+  // Split functions exceeding the 18-bit ARMNT halfword length limit
+  // (0x3FFFF * 2 = 524,286 bytes) into multiple .pdata/.xdata segments,
+  // marking continuation segments with F=1 (Fragment).
+  bool NeedsSplit = RawFuncLength && FuncLength > 0x3FFFF;
+  if (!RawFuncLength) {
+    auto *OS = static_cast<MCObjectStreamer *>(&streamer);
+    int64_t UpperBound = EstimateV3UpperBoundDistance(
+        OS->getAssembler(), info->Begin, info->FuncletOrFuncEnd, 0);
+    if (UpperBound > 0x7FFFE)
+      NeedsSplit = true;
+  }
+  if (NeedsSplit) {
+    if (RawFuncLength) {
+      struct EpilogRange {
+        MCSymbol *Start;
+        int64_t Offset;
+        int64_t End;
+      };
+      SmallVector<EpilogRange, 4> Epilogs;
+      for (auto &I : info->EpilogMap) {
+        int64_t EpOff = GetAbsDifference(streamer, I.first, info->Begin);
+        int64_t EpEnd = GetAbsDifference(streamer, I.second.End, info->Begin);
+        Epilogs.push_back({I.first, EpOff, EpEnd});
+      }
+      llvm::sort(Epilogs, [](const EpilogRange &A, const EpilogRange &B) {
+        return A.Offset < B.Offset;
+      });
+
+      constexpr int64_t SegLimit = 0x7FFFC; // <= 0x3FFFF * 2, 4-byte aligned
+      int64_t SegOffset = 0;
+      size_t E = 0;
+      while (*RawFuncLength - SegOffset > SegLimit) {
+        int64_t SegLength = SegLimit;
+        int64_t SegEnd = SegOffset + SegLength;
+        MapVector<MCSymbol *, int64_t> EpilogsInSeg;
+        while (E < Epilogs.size() && Epilogs[E].End <= SegEnd) {
+          EpilogsInSeg[Epilogs[E].Start] = Epilogs[E].Offset;
+          ++E;
+        }
+        if (E < Epilogs.size() && Epilogs[E].Offset < SegEnd)
+          SegLength = Epilogs[E].Offset - SegOffset;
+        WinEH::FrameInfo::Segment Seg(SegOffset, SegLength, SegOffset == 0);
+        Seg.Epilogs = std::move(EpilogsInSeg);
+        info->Segments.push_back(std::move(Seg));
+        SegOffset += SegLength;
+      }
+      WinEH::FrameInfo::Segment LastSeg(SegOffset, *RawFuncLength - SegOffset,
+                                        SegOffset == 0);
+      for (; E < Epilogs.size(); ++E)
+        LastSeg.Epilogs[Epilogs[E].Start] = Epilogs[E].Offset;
+      info->Segments.push_back(std::move(LastSeg));
+    } else {
+      auto *OS = static_cast<MCObjectStreamer *>(&streamer);
+      MCAssembler &Asm = OS->getAssembler();
+      constexpr int64_t SegLimit = 0x7F000; // conservative <= 0x7FFFC
+      auto makeFragSym = [&](MCFragment *F, uint64_t FragOff) -> MCSymbol * {
+        MCSymbol *Sym = context.createTempSymbol();
+        Sym->setFragment(F);
+        Sym->setOffset(FragOff);
+        Asm.registerSymbol(*Sym);
+        return Sym;
+      };
+      auto fragUpperBound = [&](const MCFragment *F) -> int64_t {
+        MCFragment::FragmentType Kind = F->getKind();
+        if (Kind == MCFragment::FT_Data)
+          return static_cast<int64_t>(F->getSize());
+        if (Kind == MCFragment::FT_Relaxable)
+          return static_cast<int64_t>(F->getFixedSize()) +
+                 static_cast<int64_t>(std::max<size_t>(F->getVarSize(), 4));
+        if (Kind == MCFragment::FT_Align)
+          return static_cast<int64_t>(F->getFixedSize()) +
+                 static_cast<int64_t>(F->getAlignment().value());
+        if (Kind == MCFragment::FT_PrefAlign)
+          return static_cast<int64_t>(F->getFixedSize()) +
+                 static_cast<int64_t>(F->getPrefAlignPreferred().value());
+        if (Kind == MCFragment::FT_Fill) {
+          const auto &FF = cast<MCFillFragment>(*F);
+          int64_t Count = 0;
+          if (FF.getNumValues().evaluateAsAbsolute(Count, Asm) && Count >= 0)
+            return static_cast<int64_t>(FF.getFixedSize()) +
+                   Count * static_cast<int64_t>(FF.getValueSize());
+          return SegLimit + 1;
+        }
+        if (Kind == MCFragment::FT_Nops) {
+          const auto &NF = cast<MCNopsFragment>(*F);
+          return static_cast<int64_t>(NF.getFixedSize()) + NF.getNumBytes();
+        }
+        return 16;
+      };
+
+      DenseMap<const MCFragment *, SmallVector<MCSymbol *, 2>> EpStartsByFrag;
+      DenseMap<const MCFragment *, unsigned> EpEndsInFrag;
+      for (auto &I : info->EpilogMap) {
+        EpStartsByFrag[I.first->getFragment()].push_back(I.first);
+        if (I.second.End)
+          EpEndsInFrag[I.second.End->getFragment()]++;
+      }
+      for (auto &KV : EpStartsByFrag) {
+        llvm::sort(KV.second, [](MCSymbol *A, MCSymbol *B) {
+          return A->getOffset() < B->getOffset();
+        });
+      }
+
+      MCFragment *StartFrag = info->Begin->getFragment();
+      MCFragment *EndFrag = info->FuncletOrFuncEnd->getFragment();
+      const MCSymbol *CurBeginSym = info->Begin;
+      int64_t CurBeginOff = 0;
+      int64_t CurBound = 0;
+      MapVector<MCSymbol *, int64_t> CurEpilogs;
+      unsigned ActiveEpilogs = 0;
+
+      for (MCFragment *F = StartFrag; F; F = F->getNext()) {
+        int64_t FStart = (F == StartFrag) ? info->Begin->getOffset() : 0;
+        int64_t FEnd = (F == EndFrag) ? info->FuncletOrFuncEnd->getOffset()
+                                      : fragUpperBound(F);
+        int64_t FSize = std::max<int64_t>(0, FEnd - FStart);
+
+        if (CurBound > 0 && CurBound + FSize > SegLimit && ActiveEpilogs == 0) {
+          MCSymbol *Boundary = makeFragSym(F, 0);
+          WinEH::FrameInfo::Segment Seg(CurBeginOff, 0,
+                                        info->Segments.empty());
+          Seg.BeginSym = CurBeginSym;
+          Seg.EndSym = Boundary;
+          Seg.EndOffset = 0;
+          Seg.Epilogs = std::move(CurEpilogs);
+          info->Segments.push_back(std::move(Seg));
+          CurBeginSym = Boundary;
+          CurBeginOff = 0;
+          CurBound = 0;
+          CurEpilogs.clear();
+        }
+
+        auto EpIt = EpStartsByFrag.find(F);
+        if (EpIt != EpStartsByFrag.end()) {
+          for (MCSymbol *EpSym : EpIt->second) {
+            CurEpilogs[EpSym] = 0;
+            ++ActiveEpilogs;
+          }
+        }
+        auto EndIt = EpEndsInFrag.find(F);
+        if (EndIt != EpEndsInFrag.end()) {
+          assert(ActiveEpilogs >= EndIt->second);
+          ActiveEpilogs -= EndIt->second;
+        }
+
+        if (FSize > SegLimit && CurEpilogs.empty() && ActiveEpilogs == 0) {
+          const MCSymbol *FragBaseSym =
+              (F == StartFrag && FStart == 0) ? info->Begin
+                                              : makeFragSym(F, FStart);
+          int64_t ChunkOff = 0;
+          while (FSize - ChunkOff > SegLimit) {
+            WinEH::FrameInfo::Segment Seg(ChunkOff, SegLimit,
+                                          info->Segments.empty());
+            Seg.BeginSym = FragBaseSym;
+            Seg.EndSym = FragBaseSym;
+            Seg.EndOffset = ChunkOff + SegLimit;
+            info->Segments.push_back(std::move(Seg));
+            ChunkOff += SegLimit;
+          }
+          CurBeginSym = FragBaseSym;
+          CurBeginOff = ChunkOff;
+          CurBound = FSize - ChunkOff;
+        } else {
+          CurBound += FSize;
+        }
+
+        if (F == EndFrag)
+          break;
+      }
+
+      WinEH::FrameInfo::Segment LastSeg(CurBeginOff, 0,
+                                        info->Segments.empty());
+      LastSeg.BeginSym = CurBeginSym;
+      LastSeg.EndSym = info->FuncletOrFuncEnd;
+      LastSeg.EndOffset = 0;
+      LastSeg.Epilogs = std::move(CurEpilogs);
+      info->Segments.push_back(std::move(LastSeg));
+    }
+
+    if (info->HandlesExceptions && HandlerData && info->Segments.size() > 1) {
+      ARMEmitSplitSegment(streamer, info, 0, Label);
+      info->NextSegmentToEmit = 1;
+      MCSymbol *HDStart = context.createTempSymbol();
+      streamer.emitLabel(HDStart);
+      info->HandlerDataStart = HDStart;
+      return;
+    }
+
+    for (size_t SI = 0; SI < info->Segments.size(); ++SI)
+      ARMEmitSplitSegment(streamer, info, SI, Label);
+    info->NextSegmentToEmit = info->Segments.size();
+    info->Instructions.clear();
+    return;
+  }
   uint32_t PrologCodeBytes = ARMCountOfUnwindCodes(info->Instructions);
   uint32_t TotalCodeBytes = PrologCodeBytes;
 
@@ -4002,6 +4314,20 @@ static void ARMEmitRuntimeFunction(MCStreamer &streamer,
   MCContext &context = streamer.getContext();
 
   streamer.emitValueToAlignment(Align(4));
+  if (!info->Segments.empty()) {
+    for (const auto &S : info->Segments) {
+      if (S.BeginSym)
+        EmitSymbolRefWithOfsAndAdjust(streamer, info->Begin, S.BeginSym,
+                                      S.Offset);
+      else
+        EmitSymbolRefWithOfs(streamer, info->Begin, S.Offset);
+      streamer.emitValue(
+          MCSymbolRefExpr::create(S.Symbol, MCSymbolRefExpr::VK_COFF_IMGREL32,
+                                  context),
+          4);
+    }
+    return;
+  }
   EmitSymbolRefWithOfs(streamer, info->Begin, info->Begin);
   if (info->PackedInfo)
     streamer.emitInt32(info->PackedInfo);
@@ -4100,5 +4426,6 @@ void llvm::Win64EH::ARMUnwindEmitter::EmitUnwindInfo(MCStreamer &Streamer,
   // here and from Emit().
   MCSection *XData = Streamer.getAssociatedXDataSection(info->TextSection);
   Streamer.switchSection(XData);
-  ARMEmitUnwindInfo(Streamer, info, /* TryPacked = */ !HandlerData);
+  ARMEmitUnwindInfo(Streamer, info, /* TryPacked = */ !HandlerData,
+                    HandlerData);
 }
