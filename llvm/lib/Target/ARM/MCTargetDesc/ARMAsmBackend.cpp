@@ -61,8 +61,8 @@ ARMAsmBackendELF::ARMAsmBackendELF(const Target &T, uint8_t OSABI,
   TargetRelocKinds = RelocKinds;
 }
 
-ARMAsmBackendWinCOFF::ARMAsmBackendWinCOFF(const Target &T)
-    : ARMAsmBackend(T, llvm::endianness::little) {
+ARMAsmBackendWinCOFF::ARMAsmBackendWinCOFF(const Target &T, uint16_t Machine)
+    : ARMAsmBackend(T, llvm::endianness::little), Machine(Machine) {
   constexpr EnumStringDef<uint16_t> RelocKindDefs[] = {
       {{"IMAGE_REL_ARM_ABSOLUTE"}, COFF::IMAGE_REL_ARM_ABSOLUTE},
       {{"IMAGE_REL_ARM_ADDR32"}, COFF::IMAGE_REL_ARM_ADDR32},
@@ -350,6 +350,21 @@ static uint32_t joinHalfWords(uint32_t FirstHalf, uint32_t SecondHalf,
   return Value;
 }
 
+static bool splitARMADRLImm(uint64_t Mag, uint32_t &First, uint32_t &Second) {
+  if (Mag > UINT32_MAX)
+    return false;
+  uint32_t M = static_cast<uint32_t>(Mag);
+  if (M == 0) {
+    First = 0;
+    Second = 0;
+    return true;
+  }
+  unsigned Tz = llvm::countr_zero(M) & ~1u;
+  First = M & (0xFFu << Tz);
+  Second = M - First;
+  return ARM_AM::getSOImmVal(First) >= 0 && ARM_AM::getSOImmVal(Second) >= 0;
+}
+
 unsigned ARMAsmBackend::adjustFixupValue(const MCAssembler &Asm,
                                          const MCFixup &Fixup,
                                          const MCValue &Target, uint64_t Value,
@@ -493,6 +508,46 @@ unsigned ARMAsmBackend::adjustFixupValue(const MCAssembler &Asm,
     out |= (Value & 0x700) << 4;
     out |= (Value & 0x0FF);
 
+    return swapHalfWords(out, Endian == llvm::endianness::little);
+  }
+  case ARM::fixup_arm_adrl_pcrel_lo:
+  case ARM::fixup_arm_adrl_pcrel_hi: {
+    // Inst 1 (ADR) is at Addr with PC = Addr + 8; Inst 2 (ADDri) is at
+    // Addr + 4, so Target - (Addr + 8) equals (Value - 8) for Inst 1 and
+    // (Value - 4) for Inst 2.
+    int64_t Disp =
+        static_cast<int64_t>(Value) -
+        (Kind == ARM::fixup_arm_adrl_pcrel_lo ? 8 : 4);
+    bool IsNeg = Disp < 0;
+    uint64_t Mag =
+        IsNeg ? static_cast<uint64_t>(-Disp) : static_cast<uint64_t>(Disp);
+    uint32_t First = 0, Second = 0;
+    if (!splitARMADRLImm(Mag, First, Second)) {
+      if (Kind == ARM::fixup_arm_adrl_pcrel_lo)
+        Ctx.reportError(Fixup.getLoc(), "out of range ADRL pc-relative target");
+      return 0;
+    }
+    unsigned Opc = IsNeg ? 2u : 4u; // SUB (0b0010) or ADD (0b0100)
+    uint32_t Part = (Kind == ARM::fixup_arm_adrl_pcrel_lo) ? First : Second;
+    return static_cast<uint32_t>(ARM_AM::getSOImmVal(Part)) | (Opc << 21);
+  }
+  case ARM::fixup_t2_adrl_pcrel_hi: {
+    int64_t Disp = static_cast<int64_t>(Value);
+    bool IsNeg = Disp < 0;
+    uint64_t Mag =
+        IsNeg ? static_cast<uint64_t>(-Disp) : static_cast<uint64_t>(Disp);
+    uint64_t High = Mag & ~uint64_t(0xFFF);
+    int SOImm = ARM_AM::getT2SOImmVal(High);
+    if (SOImm < 0) {
+      Ctx.reportError(Fixup.getLoc(), "out of range ADRL pc-relative target");
+      return 0;
+    }
+    // Base instruction is t2ADDri (0xF1000000); OR 0x00A00000 to select
+    // t2SUBri (0xF1A00000) when displacement is negative.
+    uint32_t out = IsNeg ? 0x00A00000u : 0u;
+    out |= (static_cast<uint32_t>(SOImm) & 0x800u) << 15;
+    out |= (static_cast<uint32_t>(SOImm) & 0x700u) << 4;
+    out |= (static_cast<uint32_t>(SOImm) & 0x0FFu);
     return swapHalfWords(out, Endian == llvm::endianness::little);
   }
 
@@ -914,6 +969,8 @@ static unsigned getFixupKindNumBytes(unsigned Kind) {
   case ARM::fixup_arm_pcrel_9:
   case ARM::fixup_arm_ldst_abs_12:
   case ARM::fixup_arm_adr_pcrel_12:
+  case ARM::fixup_arm_adrl_pcrel_lo:
+  case ARM::fixup_arm_adrl_pcrel_hi:
   case ARM::fixup_arm_uncondbl:
   case ARM::fixup_arm_condbl:
   case ARM::fixup_arm_blx:
@@ -928,6 +985,7 @@ static unsigned getFixupKindNumBytes(unsigned Kind) {
   case ARM::fixup_t2_pcrel_10:
   case ARM::fixup_t2_pcrel_9:
   case ARM::fixup_t2_adr_pcrel_12:
+  case ARM::fixup_t2_adrl_pcrel_hi:
   case ARM::fixup_arm_thumb_bl:
   case ARM::fixup_arm_thumb_blx:
   case ARM::fixup_arm_movt_hi16:
@@ -982,6 +1040,8 @@ static unsigned getFixupKindContainerSizeBytes(unsigned Kind) {
   case ARM::fixup_arm_pcrel_10:
   case ARM::fixup_arm_pcrel_9:
   case ARM::fixup_arm_adr_pcrel_12:
+  case ARM::fixup_arm_adrl_pcrel_lo:
+  case ARM::fixup_arm_adrl_pcrel_hi:
   case ARM::fixup_arm_uncondbl:
   case ARM::fixup_arm_condbl:
   case ARM::fixup_arm_blx:
@@ -993,6 +1053,7 @@ static unsigned getFixupKindContainerSizeBytes(unsigned Kind) {
   case ARM::fixup_t2_pcrel_10:
   case ARM::fixup_t2_pcrel_9:
   case ARM::fixup_t2_adr_pcrel_12:
+  case ARM::fixup_t2_adrl_pcrel_hi:
   case ARM::fixup_arm_thumb_bl:
   case ARM::fixup_arm_thumb_blx:
   case ARM::fixup_arm_movt_hi16:
@@ -1025,6 +1086,7 @@ std::optional<bool> ARMAsmBackend::evaluateFixup(const MCFragment &F,
   case ARM::fixup_t2_pcrel_10:
   case ARM::fixup_t2_pcrel_9:
   case ARM::fixup_t2_adr_pcrel_12:
+  case ARM::fixup_t2_adrl_pcrel_hi:
   case ARM::fixup_arm_thumb_blx:
     // These Thumb2/BLX fixups are not on relaxable fragments, so Stretch
     // (which is only nonzero during relaxation) must be zero here.
@@ -1067,6 +1129,13 @@ void ARMAsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
     assert(Fixup.getOffset() + FullSizeBytes <= F.getSize() &&
            "Invalid fixup size!");
     assert(NumBytes <= FullSizeBytes && "Invalid fixup size!");
+  }
+
+  // ARM-mode ADRL high instruction starts as ADDri (opcode 0b0100); clear
+  // opcode bits 23..21 so adjustFixupValue can select either ADD or SUB.
+  if (Kind == ARM::fixup_arm_adrl_pcrel_hi) {
+    unsigned OpcByte = Endian == llvm::endianness::little ? 2 : 1;
+    Data[OpcByte] &= ~0xE0;
   }
 
   // For each byte of the fragment that the fixup touches, mask in the bits from
@@ -1318,9 +1387,14 @@ static MCAsmBackend *createARMAsmBackend(const Target &T,
     llvm_unreachable("unsupported object format");
   case Triple::MachO:
     return new ARMAsmBackendDarwin(T, STI, MRI);
-  case Triple::COFF:
+  case Triple::COFF: {
     assert(TheTriple.isOSWindows() && "non-Windows ARM COFF is not supported");
-    return new ARMAsmBackendWinCOFF(T);
+    uint16_t Machine =
+        Options.COFFMachine
+            ? Options.COFFMachine
+            : static_cast<uint16_t>(COFF::IMAGE_FILE_MACHINE_ARMNT);
+    return new ARMAsmBackendWinCOFF(T, Machine);
+  }
   case Triple::ELF:
     assert(TheTriple.isOSBinFormatELF() && "using ELF for non-ELF target");
     uint8_t OSABI = Options.FDPIC

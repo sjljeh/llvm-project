@@ -202,6 +202,8 @@ bool handleArea(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
   }
 
   // Re-entering an already-created AREA reuses its exact MCSectionCOFF.
+  if (!P.IsPass1)
+    P.getTargetParser().flushPendingInstructions(P.getStreamer());
   P.LastEmitSym = nullptr;
   P.CurLocalScopeID++;
   P.CurRoutineName.clear();
@@ -945,6 +947,7 @@ bool handleAlign(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
   }
 
   if (!P.IsPass1) {
+    P.getTargetParser().flushPendingInstructions(P.getStreamer());
     Align A(static_cast<uint64_t>(Alignment));
     if (P.CurAreaIsCode && !HasExplicitPad && Offset == 0) {
       P.getStreamer().emitCodeAlignment(A, *P.getContext().getSubtargetInfo());
@@ -1003,6 +1006,7 @@ bool handleModeSwitch(ArmAsmParserImpl &P, StringRef Label, bool WantThumb) {
 
   P.CurThumbMode = WantThumb;
   if (!P.IsPass1) {
+    P.getTargetParser().flushPendingInstructions(P.getStreamer());
     P.ActiveLexerStorage = "\n";
     P.getLexer().setBuffer(StringRef(P.ActiveLexerStorage), nullptr, true);
     P.getLexer().Lex();
@@ -1078,6 +1082,7 @@ bool handleLtorg(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
   P.emitLabelIfPresent(Label);
 
   if (!P.IsPass1) {
+    P.getTargetParser().flushPendingInstructions(P.getStreamer());
     P.ActiveLexerStorage = "\n";
     P.getLexer().setBuffer(StringRef(P.ActiveLexerStorage), nullptr, true);
     P.getLexer().Lex();
@@ -1191,6 +1196,9 @@ bool handleRout(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
 MCSymbol *ArmAsmParserImpl::emitLabelIfPresent(StringRef Label) {
   if (Label.empty())
     return nullptr;
+
+  if (!IsPass1)
+    getTargetParser().flushPendingInstructions(Out);
 
   unsigned LocalNum = 0;
   StringRef RoutName;

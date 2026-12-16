@@ -697,8 +697,10 @@ int64_t ArmAsmParserImpl::measureInstructionSize(StringRef Mnemonic,
       uint64_t ErrorInfo = 0;
       if (!getTargetParser().matchAndEmitInstruction(
               IDLoc, Opcode, ParsedOperands, Probe, ErrorInfo,
-              /*MatchingInlineAsm=*/false))
+              /*MatchingInlineAsm=*/false)) {
+        getTargetParser().flushPendingInstructions(Probe);
         Measured = Probe.TotalBytes;
+      }
     }
 
     SuppressDiagnostics = SavedSuppress;
@@ -834,6 +836,8 @@ bool ArmAsmParserImpl::Run(bool NoInitialTextSection, bool NoFinalize) {
 
     Control.executeMainBuffer(MainBuf->getBuffer(), MainFile);
     flushPendingData();
+    if (!Pass1)
+      getTargetParser().onEndOfFile();
   };
 
   // Pass 1: execute control flow and collect forward definitions & local labels.

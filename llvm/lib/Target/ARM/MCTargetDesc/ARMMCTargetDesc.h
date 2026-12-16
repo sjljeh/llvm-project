@@ -103,9 +103,10 @@ std::unique_ptr<MCObjectTargetWriter>
 createARMMachObjectWriter(bool Is64Bit, uint32_t CPUType,
                           uint32_t CPUSubtype);
 
-/// Construct an ARM PE/COFF object writer.
+/// Construct an ARM PE/COFF object writer. A Machine value of 0 defaults to
+/// COFF::IMAGE_FILE_MACHINE_ARMNT.
 std::unique_ptr<MCObjectTargetWriter>
-createARMWinCOFFObjectWriter();
+createARMWinCOFFObjectWriter(uint16_t Machine = 0);
 
 /// Construct ARM Mach-O relocation info.
 MCRelocationInfo *createARMMachORelocationInfo(MCContext &Ctx);

@@ -439,7 +439,10 @@ static void addFixup(SmallVectorImpl<MCFixup> &Fixups, uint32_t Offset,
   case ARM::fixup_t2_pcrel_9:
   case ARM::fixup_thumb_adr_pcrel_10:
   case ARM::fixup_arm_adr_pcrel_12:
+  case ARM::fixup_arm_adrl_pcrel_lo:
+  case ARM::fixup_arm_adrl_pcrel_hi:
   case ARM::fixup_t2_adr_pcrel_12:
+  case ARM::fixup_t2_adrl_pcrel_hi:
   case ARM::fixup_arm_condbranch:
   case ARM::fixup_arm_uncondbranch:
   case ARM::fixup_t2_condbranch:
@@ -814,9 +817,16 @@ getAdrLabelOpValue(const MCInst &MI, unsigned OpIdx,
                    SmallVectorImpl<MCFixup> &Fixups,
                    const MCSubtargetInfo &STI) const {
   const MCOperand MO = MI.getOperand(OpIdx);
-  if (MO.isExpr())
+  if (MO.isExpr()) {
+    if (const auto *SE = dyn_cast<MCSpecifierExpr>(MO.getExpr())) {
+      if (SE->getSpecifier() == ARM::S_ADRL_LO) {
+        addFixup(Fixups, 0, SE->getSubExpr(), ARM::fixup_arm_adrl_pcrel_lo);
+        return 0;
+      }
+    }
     return ::getBranchTargetOpValue(MI, OpIdx, ARM::fixup_arm_adr_pcrel_12,
                                     Fixups, STI);
+  }
   int64_t offset = MO.getImm();
   uint32_t Val = 0x2000;
 
@@ -1521,6 +1531,12 @@ unsigned ARMMCCodeEmitter::getModImmOpValue(const MCInst &MI, unsigned Op,
   // Support for fixups (MCFixup)
   if (MO.isExpr()) {
     const MCExpr *Expr = MO.getExpr();
+    if (const auto *SE = dyn_cast<MCSpecifierExpr>(Expr)) {
+      if (SE->getSpecifier() == ARM::S_ADRL_HI) {
+        addFixup(Fixups, 0, SE->getSubExpr(), ARM::fixup_arm_adrl_pcrel_hi);
+        return 0;
+      }
+    }
     // Fixups resolve to plain values that need to be encoded.
     MCFixupKind Kind = ARM::fixup_arm_mod_imm;
     addFixup(Fixups, 0, Expr, Kind);
@@ -1539,6 +1555,12 @@ unsigned ARMMCCodeEmitter::getT2SOImmOpValue(const MCInst &MI, unsigned Op,
   // Support for fixups (MCFixup)
   if (MO.isExpr()) {
     const MCExpr *Expr = MO.getExpr();
+    if (const auto *SE = dyn_cast<MCSpecifierExpr>(Expr)) {
+      if (SE->getSpecifier() == ARM::S_ADRL_HI) {
+        addFixup(Fixups, 0, SE->getSubExpr(), ARM::fixup_t2_adrl_pcrel_hi);
+        return 0;
+      }
+    }
     // Fixups resolve to plain values that need to be encoded.
     MCFixupKind Kind = ARM::fixup_t2_so_imm;
     addFixup(Fixups, 0, Expr, Kind);

@@ -25,9 +25,8 @@ namespace {
 
 class ARMWinCOFFObjectWriter : public MCWinCOFFObjectTargetWriter {
 public:
-  ARMWinCOFFObjectWriter()
-    : MCWinCOFFObjectTargetWriter(COFF::IMAGE_FILE_MACHINE_ARMNT) {
-  }
+  ARMWinCOFFObjectWriter(uint16_t Machine = COFF::IMAGE_FILE_MACHINE_ARMNT)
+      : MCWinCOFFObjectTargetWriter(Machine) {}
 
   ~ARMWinCOFFObjectWriter() override = default;
 
@@ -87,6 +86,16 @@ unsigned ARMWinCOFFObjectWriter::getRelocType(MCContext &Ctx,
     return COFF::IMAGE_REL_ARM_BRANCH24T;
   case ARM::fixup_arm_thumb_blx:
     return COFF::IMAGE_REL_ARM_BLX23T;
+  case ARM::fixup_arm_uncondbl:
+  case ARM::fixup_arm_condbl:
+  case ARM::fixup_arm_uncondbranch:
+  case ARM::fixup_arm_condbranch:
+    return COFF::IMAGE_REL_ARM_BRANCH24;
+  case ARM::fixup_arm_blx:
+    return COFF::IMAGE_REL_ARM_BLX24;
+  case ARM::fixup_arm_movw_lo16:
+  case ARM::fixup_arm_movt_hi16:
+    return COFF::IMAGE_REL_ARM_MOV32A;
   case ARM::fixup_t2_movw_lo16:
   case ARM::fixup_t2_movt_hi16:
     return COFF::IMAGE_REL_ARM_MOV32T;
@@ -94,14 +103,17 @@ unsigned ARMWinCOFFObjectWriter::getRelocType(MCContext &Ctx,
 }
 
 bool ARMWinCOFFObjectWriter::recordRelocation(const MCFixup &Fixup) const {
-  return static_cast<unsigned>(Fixup.getKind()) != ARM::fixup_t2_movt_hi16;
+  unsigned Kind = static_cast<unsigned>(Fixup.getKind());
+  return Kind != ARM::fixup_t2_movt_hi16 && Kind != ARM::fixup_arm_movt_hi16;
 }
 
 namespace llvm {
 
 std::unique_ptr<MCObjectTargetWriter>
-createARMWinCOFFObjectWriter() {
-  return std::make_unique<ARMWinCOFFObjectWriter>();
+createARMWinCOFFObjectWriter(uint16_t Machine) {
+  return std::make_unique<ARMWinCOFFObjectWriter>(
+      Machine ? Machine
+              : static_cast<uint16_t>(COFF::IMAGE_FILE_MACHINE_ARMNT));
 }
 
 } // end namespace llvm

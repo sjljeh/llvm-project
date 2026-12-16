@@ -15,6 +15,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/BinaryFormat/COFF.h"
 #include "llvm/MC/MCAsmBackend.h"
 #include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCCodeEmitter.h"
@@ -391,9 +392,10 @@ int llvm_armasm_main(int Argc, char **Argv, const llvm::ToolContext &) {
     ParserOpts.CommandLine = std::move(CmdLine);
   }
 
-  // Select LLVM triple and default target features cleanly.
+  // Select LLVM triple, target features, and COFF machine type cleanly.
   std::string TripleStr;
   std::string Features;
+  uint16_t COFFMachineOverride = 0;
   switch (ParserOpts.Machine) {
   case ArmAsmMachine::ARM64:
     TripleStr = "aarch64-pc-windows-msvc";
@@ -402,15 +404,21 @@ int llvm_armasm_main(int Argc, char **Argv, const llvm::ToolContext &) {
     TripleStr = "arm64ec-pc-windows-msvc";
     break;
   case ArmAsmMachine::ARM:
+    TripleStr = ParserOpts.UseArmMode ? "armv7-pc-windows-msvc"
+                                      : "thumbv7-pc-windows-msvc";
+    Features = "+v7,+neon,+vfp3";
+    break;
   case ArmAsmMachine::THUMB:
     TripleStr = ParserOpts.UseArmMode ? "armv7-pc-windows-msvc"
                                       : "thumbv7-pc-windows-msvc";
     Features = "+v7,+neon,+vfp3";
+    COFFMachineOverride = COFF::IMAGE_FILE_MACHINE_THUMB;
     break;
   case ArmAsmMachine::ARMCE:
     TripleStr = ParserOpts.UseArmMode ? "armv7-pc-windows-msvc"
                                       : "thumbv7-pc-windows-msvc";
     Features = "+v7,+neon,+vfp3";
+    COFFMachineOverride = COFF::IMAGE_FILE_MACHINE_ARM;
     break;
   }
 
@@ -440,6 +448,7 @@ int llvm_armasm_main(int Argc, char **Argv, const llvm::ToolContext &) {
   MCTargetOptions MCOptions;
   MCOptions.MCFatalWarnings = ParserOpts.WarningsAsErrors;
   MCOptions.AsmVerbose = true;
+  MCOptions.COFFMachine = COFFMachineOverride;
 
   std::unique_ptr<MCRegisterInfo> MRI(TheTarget->createMCRegInfo(TheTriple));
   std::unique_ptr<MCAsmInfo> MAI(
