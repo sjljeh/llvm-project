@@ -13387,6 +13387,15 @@ static QualType DecodeTypeFromStr(const char *&Str, const ASTContext &Context,
       Type = Context.HLSLResourceTy;
       break;
     }
+    case 'p': {
+      const TargetInfo &TI = Context.getTargetInfo();
+      if (TI.getPointerWidth(LangAS::Default) == 64)
+        Type = TI.getLongWidth() == 64 ? Context.UnsignedLongTy
+                                       : Context.UnsignedLongLongTy;
+      else
+        Type = Context.UnsignedLongTy;
+      break;
+    }
     default:
       llvm_unreachable("Unexpected target builtin type");
     }

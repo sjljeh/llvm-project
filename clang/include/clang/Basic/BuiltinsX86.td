@@ -4209,6 +4209,30 @@ let Header = "intrin.h", Languages = "ALL_MS_LANGUAGES", Attributes = [NoThrow, 
   def __emulu : X86LibBuiltin<"unsigned long long int(unsigned int, unsigned int)">;
 }
 
+let Header = "intrin.h", Languages = "ALL_MS_LANGUAGES", Attributes = [RequireDeclaration] in {
+  def _disable : X86LibBuiltin<"void()">;
+  def _enable : X86LibBuiltin<"void()">;
+  def __halt : X86LibBuiltin<"void()">;
+  def __wbinvd : X86LibBuiltin<"void()">;
+  def __invlpg : X86LibBuiltin<"void(void *)">;
+  def __lidt : X86LibBuiltin<"void(void *)">;
+  def __readcr0 : X86LibBuiltin<"lptrint_t()">;
+  def __readcr2 : X86LibBuiltin<"lptrint_t()">;
+  def __readcr3 : X86LibBuiltin<"lptrint_t()">;
+  def __readcr4 : X86LibBuiltin<"lptrint_t()">;
+  def __readdr : X86LibBuiltin<"size_t(_Constant unsigned int)">;
+  def __readeflags : X86LibBuiltin<"size_t()">;
+  def __readmsr : X86LibBuiltin<"unsigned long long int(msuint32_t)">;
+  def __sidt : X86LibBuiltin<"void(void *)">;
+  def __writecr0 : X86LibBuiltin<"void(size_t)">;
+  def __writecr2 : X86LibBuiltin<"void(size_t)">;
+  def __writecr3 : X86LibBuiltin<"void(size_t)">;
+  def __writecr4 : X86LibBuiltin<"void(size_t)">;
+  def __writedr : X86LibBuiltin<"void(_Constant unsigned int, size_t)">;
+  def __writeeflags : X86LibBuiltin<"void(size_t)">;
+  def __writemsr : X86LibBuiltin<"void(msuint32_t, unsigned long long int)">;
+}
+
 let Header = "intrin.h", Languages = "ALL_MS_LANGUAGES", Attributes = [NoThrow, RequireDeclaration] in {
   def _AddressOfReturnAddress : X86LibBuiltin<"void *()">;
   def __stosb : X86LibBuiltin<"void(unsigned char *, unsigned char, size_t)">;
