@@ -164,10 +164,11 @@ void *EHScopeStack::pushCleanup(CleanupKind Kind, size_t Size) {
 
   // Per C++ [except.terminate], it is implementation-defined whether none,
   // some, or all cleanups are called before std::terminate. Thus, when
-  // terminate is the current EH scope, we may skip adding any EH cleanup
-  // scopes.
-  if (InnermostEHScope != stable_end() &&
-      find(InnermostEHScope)->getKind() == EHScope::Terminate)
+  // terminate (or an MSVC C++ EH noexcept boundary) is the current EH scope, we
+  // may skip adding any EH cleanup scopes.
+  if ((InnermostEHScope != stable_end() &&
+       find(InnermostEHScope)->getKind() == EHScope::Terminate) ||
+      (InnermostEHScope == stable_end() && CGF->MSVCXXNoexcept))
     IsEHCleanup = false;
 
   EHCleanupScope *Scope =
