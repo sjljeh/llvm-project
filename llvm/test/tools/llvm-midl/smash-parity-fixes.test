@@ -1,0 +1,190 @@
+; Regression test covering Windows SDK 10.0.28000.0, Wine, dotnet-runtime, and
+; oleaut32 LoadTypeLibEx differential parity fixes in llvm-midl.
+; RUN: rm -rf %t && split-file %s %t
+; RUN: llvm-midl /no_cpp /nologo /env x64 /out %t/out %t/sdk_grammar.idl
+; RUN: FileCheck %s --check-prefix=HDR < %t/out/sdk_grammar.h
+; RUN: llvm-midl /no_cpp /nologo /env x64 /out %t/tlbout %t/tlb_parity.idl
+; RUN: %python %t/check_tlb.py %t/tlbout/tlb_parity.tlb
+; RUN: llvm-midl /no_cpp /nologo /winrt /nomidl /ns_prefix /enum_class /out %t/rtout /winmd %t/rtout/VpnTest.winmd %t/winrt_verbatim.idl
+; RUN: llvm-readobj --coff-winmd %t/rtout/VpnTest.winmd | FileCheck %s --check-prefix=WINMD
+
+; HDR: EXTERN_GUID( CLSID_SampleDevice, 0x12d3e372, 0x874b, 0x457d, 0x9f, 0xdf, 0x73, 0x97, 0x77, 0x78, 0x68, 0x6c );
+; HDR: #define wszPROP_NAME ( L"Name" )
+; HDR: const void * WINAPI SomeConstRetApi (int a);
+; HDR: HRESULT CreateSyncObject (int flags);
+; HDR: struct _NodeWithEnum
+; HDR: enum
+; HDR: ElementType = 0,
+; HDR: TextType = 1
+; HDR: } Type;
+; HDR: virtual void STDMETHODCALLTYPE LogFmt(
+; HDR: const wchar_t * fmt,
+; HDR: ...) = 0;
+; HDR: void ( STDMETHODCALLTYPE *LogFmt )(
+; HDR: ILogger * This,
+; HDR: const wchar_t * fmt,
+; HDR: ...);
+
+; WINMD: Name: IVpnTest
+; WINMD: Name: ProcessEvent
+
+;--- sdk_grammar.idl
+declare_guid(CLSID_SampleDevice, 12D3E372-874B-457D-9FDF-73977778686C);
+
+const wchar_t wszPROP_NAME[] = L"Name";
+static const void * g_dummy = 0;
+const void * WINAPI SomeConstRetApi(int a);
+HRESULT CreateSyncObject([in] int flags);
+
+struct _NodeWithEnum {
+    enum {
+        ElementType,
+        TextType
+    } Type;
+    long Payload;
+};
+
+[
+    object,
+    uuid(1b8efec4-3019-4c27-964e-367202156906),
+    helpstring("Multi-line helpstring
+                spanning two lines"),
+    local
+]
+interface ILogger : IUnknown {
+    void LogFmt([in] const wchar_t *fmt, ...);
+};
+
+;--- tlb_parity.idl
+typedef [uuid(11111111-1111-1111-1111-111111111102)]
+struct PointArr {
+    long x;
+    long y;
+    double weights[4];
+} PointArr;
+
+typedef [uuid(11111111-1111-1111-1111-111111111103)]
+union EncapU switch (long tag) u {
+    case 0: long iVal;
+    default: double dVal;
+} EncapU;
+
+[
+    object,
+    uuid(11111111-1111-1111-1111-111111111110),
+    dual,
+    oleautomation
+]
+interface IParityDual : IDispatch {
+    [id(1)]
+    HRESULT Compute(
+        [in, defaultvalue(-7)] short c,
+        [in, defaultvalue(3.5)] double d,
+        [in] CY money,
+        [in] DATE when,
+        [in] DECIMAL dec,
+        [out, retval] long *res);
+
+    [id(-4), propget, restricted]
+    HRESULT _NewEnum([out, retval] IUnknown **ppEnum);
+};
+
+[
+    uuid(11111111-1111-1111-1111-111111111120),
+    version(1.0)
+]
+library ParityLib {
+    coclass ForwardObj;
+
+    struct PointArr;
+    union EncapU;
+    interface IParityDual;
+
+    [uuid(11111111-1111-1111-1111-111111111121)]
+    dispinterface _IEvents {
+        properties:
+            [id(1)] long EventCount;
+        methods:
+            [id(2)] void OnPing([in] long code);
+    };
+
+    [dllname("parity.dll")]
+    module ParityMod {
+        const long MAGIC = 42;
+        [entry("Add")] long Add([in] long a, [in] long b);
+    };
+
+    [uuid(11111111-1111-1111-1111-111111111122)]
+    coclass ForwardObj {
+        [default] interface IParityDual;
+        [default, source] dispinterface _IEvents;
+    };
+};
+
+;--- winrt_verbatim.idl
+namespace VpnTest {
+    [uuid(88EB062D-E818-4FFD-98A6-363E3736C95D)]
+    interface IVpnTest : IInspectable {
+        HRESULT ProcessEvent([in] IInspectable* @event);
+    };
+}
+
+;--- check_tlb.py
+import struct, sys
+
+data = open(sys.argv[1], "rb").read()
+assert data[:4] == b"MSFT", "bad magic"
+nti = struct.unpack_from("<I", data, 0x20)[0]
+seg_base = 0x54 + nti * 4
+
+def get_seg(idx):
+    off, length, _, _ = struct.unpack_from("<IIII", data, seg_base + idx * 16)
+    return data[off:off + length] if length else b""
+
+ti_tab = get_seg(0)
+arr_tab = get_seg(10)
+cust_tab = get_seg(11)
+
+# Verify Segment 10 (ARRAYDESC) contains double weights[4]: VT_R8, cDims=1, cElements=4.
+assert len(arr_tab) >= 16, f"missing ArrayDesc: {len(arr_tab)}"
+elem_dt, cdims, flags, celem, lbound = struct.unpack_from("<IHHII", arr_tab, 0)
+assert (elem_dt & 0xFFFF) == 5, f"expected VT_R8 (5), got {elem_dt:#x}"
+assert cdims == 1 and celem == 4 and lbound == 0, (cdims, celem, lbound)
+
+# Verify Segment 11 (CustData) contains VT_R8 3.5 (not VT_BSTR).
+found_r8 = False
+for off in range(0, len(cust_tab) - 10, 4):
+    vt = struct.unpack_from("<H", cust_tab, off)[0]
+    if vt == 5:
+        val = struct.unpack_from("<d", cust_tab, off + 2)[0]
+        if abs(val - 3.5) < 1e-9:
+            found_r8 = True
+assert found_r8, "expected VT_R8 3.5 in CustData"
+
+# Verify TypeInfo sizes & member records (no duplicate GUID on inner union,
+# PointArr cbSize == 40, dispinterface/module VarIdx starts at cFuncs).
+seen_guids = set()
+for i in range(nti):
+    w = struct.unpack_from("<25I", ti_tab, i * 0x64)
+    tkind = w[0] & 0xF
+    mem_off = w[1]
+    cfuncs = w[5] & 0xFFFF
+    cvars = w[5] >> 16
+    size_inst = w[10]
+    guid_off = w[11]
+    if guid_off != 0xFFFFFFFF:
+        assert guid_off not in seen_guids, f"duplicate guid_off {guid_off:#x}"
+        seen_guids.add(guid_off)
+    if tkind == 1 and cvars == 3:  # PointArr
+        assert size_inst == 40, f"expected PointArr cbSize 40, got {size_inst}"
+    if cfuncs > 0 and cvars > 0:
+        rec_size = struct.unpack_from("<I", data, mem_off)[0]
+        pos = mem_off + 4
+        # Skip cfuncs records
+        for _ in range(cfuncs):
+            rsz = struct.unpack_from("<H", data, pos)[0]
+            pos += rsz
+        # First var record must have varIndex == cfuncs (not 0)
+        v_rsz, v_idx = struct.unpack_from("<HH", data, pos)
+        assert v_idx == cfuncs, f"expected varIndex={cfuncs}, got {v_idx}"
+print("ALL TLB BINARY INVARIANTS VERIFIED")

@@ -1,0 +1,118 @@
+# RUN: rm -rf %t && split-file %s %t
+
+# 1. Duplicate [id(N)] same invoke kind -> MIDL2021; propget + propput + propputref sharing ID -> OK!
+# RUN: not llvm-midl /no_cpp /Zs %t/dup_id.idl 2>&1 | FileCheck %s --check-prefix=DUPID
+# DUPID: error MIDL2021:
+# RUN: not llvm-midl /no_cpp /Zs %t/dup_disp.idl 2>&1 | FileCheck %s --check-prefix=DUPDISP
+# DUPDISP: error MIDL2021:
+# RUN: llvm-midl /no_cpp /Zs %t/valid_props.idl
+
+# 2. [id]/[propget]/[retval] on library -> MIDL2072
+# RUN: not llvm-midl /no_cpp /Zs %t/bad_lib.idl 2>&1 | FileCheck %s --check-prefix=BADLIB
+# BADLIB: error MIDL2072:
+
+# 3. [retval] not last OR missing [out] -> MIDL2281
+# RUN: not llvm-midl /no_cpp /Zs %t/retval_pos.idl 2>&1 | FileCheck %s --check-prefix=RETPOS
+# RETPOS: error MIDL2281:
+# RUN: not llvm-midl /no_cpp /Zs %t/retval_noout.idl 2>&1 | FileCheck %s --check-prefix=RETNOOUT
+# RETNOOUT: error MIDL2281:
+
+# 4. [out] on definite non-pointer primitive/struct/enum -> MIDL2042
+# RUN: not llvm-midl /no_cpp /Zs %t/out_val.idl 2>&1 | FileCheck %s --check-prefix=OUTVAL
+# OUTVAL: error MIDL2042:
+# RUN: not llvm-midl /no_cpp /Zs %t/out_struct.idl 2>&1 | FileCheck %s --check-prefix=OUTST
+# OUTST: error MIDL2042:
+
+# 5. Missing [uuid] on non-[local] [object] interface -> MIDL2079 ([local] -> OK)
+# RUN: not llvm-midl /no_cpp /Zs %t/no_uuid.idl 2>&1 | FileCheck %s --check-prefix=NOUUID
+# NOUUID: error MIDL2079:
+# RUN: llvm-midl /no_cpp /Zs %t/local_no_uuid.idl
+
+# 6. Malformed [uuid(...)] -> MIDL2025
+# RUN: not llvm-midl /no_cpp /Zs %t/bad_uuid.idl 2>&1 | FileCheck %s --check-prefix=BADUUID
+# BADUUID: error MIDL2025:
+
+# 7. Method-only attribute on parameter -> warning MIDL2461 (error under /WX)
+# RUN: llvm-midl /no_cpp /Zs %t/param_prop.idl 2>&1 | FileCheck %s --check-prefix=WARNPARAM
+# WARNPARAM: warning MIDL2461:
+# RUN: not llvm-midl /no_cpp /Zs /WX %t/param_prop.idl 2>&1 | FileCheck %s --check-prefix=WARNPARAM
+
+#--- dup_id.idl
+[object, uuid(11111111-1111-1111-1111-111111111101), dual]
+interface IDup : IDispatch {
+    [id(1)] HRESULT A();
+    [id(1)] HRESULT B();
+};
+
+#--- dup_disp.idl
+[uuid(11111111-1111-1111-1111-111111111100), version(1.0)]
+library L {
+    [uuid(11111111-1111-1111-1111-111111111102)]
+    dispinterface DDup {
+        properties:
+            [id(5)] long X;
+        methods:
+            [id(5)] void Foo();
+    };
+};
+
+#--- valid_props.idl
+[object, uuid(11111111-1111-1111-1111-111111111103), dual]
+interface IPropOk : IDispatch {
+    [id(1), propget] HRESULT Val([out, retval] IDispatch **p);
+    [id(1), propput] HRESULT Val([in] IDispatch *p);
+    [id(1), propputref] HRESULT Val([in] IDispatch *p);
+};
+
+#--- bad_lib.idl
+[uuid(11111111-1111-1111-1111-111111111104), version(1.0), id(1)]
+library BadLib {};
+
+#--- retval_pos.idl
+[object, uuid(11111111-1111-1111-1111-111111111105)]
+interface IRetPos : IUnknown {
+    HRESULT F([out, retval] long *r, [in] long x);
+};
+
+#--- retval_noout.idl
+[object, uuid(11111111-1111-1111-1111-111111111106)]
+interface IRetNoOut : IUnknown {
+    HRESULT F([in, retval] long *r);
+};
+
+#--- out_val.idl
+[object, uuid(11111111-1111-1111-1111-111111111107)]
+interface IOutVal : IUnknown {
+    HRESULT F([out] long x);
+};
+
+#--- out_struct.idl
+typedef struct MyPt { long x; long y; } MyPt;
+[object, uuid(11111111-1111-1111-1111-111111111108)]
+interface IOutStruct : IUnknown {
+    HRESULT F([out] MyPt p);
+};
+
+#--- no_uuid.idl
+[object]
+interface INoUuid : IUnknown {
+    HRESULT F();
+};
+
+#--- local_no_uuid.idl
+[object, local]
+interface ILocalOk : IUnknown {
+    HRESULT F();
+};
+
+#--- bad_uuid.idl
+[object, uuid(not-a-valid-guid)]
+interface IBadUuid : IUnknown {
+    HRESULT F();
+};
+
+#--- param_prop.idl
+[object, uuid(11111111-1111-1111-1111-111111111109)]
+interface IWarnParam : IUnknown {
+    HRESULT F([in, propget] long x);
+};

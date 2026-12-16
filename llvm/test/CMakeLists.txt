@@ -130,6 +130,7 @@ set(LLVM_TEST_DEPENDS
   llvm-lto2
   llvm-mc
   llvm-mca
+  llvm-midl
   llvm-ml
   llvm-ml64
   llvm-modextract

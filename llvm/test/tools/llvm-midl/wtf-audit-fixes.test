@@ -1,0 +1,401 @@
+# RUN: rm -rf %t && split-file %s %t
+
+# ---------------------------------------------------------------------------
+# 1. H2 + H3 + H6 + H8 + M4: Self-referential structs, encapsulated union
+#    explicit case/default labels, NDR64 bogus struct / fixed array element
+#    info / max_is OP_PLUS / default arm / HasBigByVal at slot >= 8 / clang++
+#    guard / custom wire_marshal struct MemSz / max_is(*pMax) ExprEval.
+# ---------------------------------------------------------------------------
+# RUN: llvm-midl /no_cpp /nologo /protocol all /env x64 /out %t/com64 %t/ndr64_fixes.idl
+# RUN: FileCheck %s --check-prefix=NDR64COM --input-file=%t/com64/ndr64_fixes_p.c
+
+# H6 #1: FC64_BOGUS_STRUCT + MEMPAD + EMBEDDED_COMPLEX for struct with BSTR / nested pointer struct
+# NDR64COM-DAG: struct _NDR64_BOGUS_STRUCTURE_HEADER_FORMAT
+# NDR64COM-DAG: struct _NDR64_MEMPAD_FORMAT
+# NDR64COM-DAG: struct _NDR64_EMBEDDED_COMPLEX_FORMAT
+# H6 #7: clang C++ guard
+# NDR64COM-DAG: #if defined(__clang__) && !defined(__cplusplus)
+
+# H6 #2: Fixed array of complex struct emits NDR64_ARRAY_ELEMENT_INFO (HasElementInfo = 1)
+# NDR64COM-DAG: struct _NDR64_FIX_ARRAY_HEADER_FORMAT frag1;
+# NDR64COM-DAG: struct _NDR64_ARRAY_ELEMENT_INFO frag2;
+
+# H3 + H6 #4: Encapsulated union preserves explicit case 10, case 20, and default arm (PNDR64_FORMAT)
+# NDR64COM-DAG: struct _NDR64_ENCAPSULATED_UNION frag1;
+# NDR64COM-DAG: PNDR64_FORMAT frag5;
+
+# H6 #3 + M4: [max_is] emits OP_PLUS (0x0e) + CONST64 (1), and [max_is(*pMax)]
+# emits ExprEvalRoutines in NDR20 and OP_PLUS + OP_UNARY_INDIRECTION (0x05) in NDR64.
+# NDR64COM-DAG: { 4, 0x0e, 0, 0 },
+# NDR64COM-DAG: { 4, 0x05,
+# NDR64COM-DAG: (NDR64_INT64) 1 }
+# NDR64COM-DAG: (NDR64_INT64) 10,
+# NDR64COM-DAG: (NDR64_INT64) 20,
+
+# H8: Custom [wire_marshal] MyRect (4 x long = 16 bytes) emits MemSz = 16 in NDR64 (NOT 8!)
+# NDR64COM-DAG: (NDR64_UINT32) 16,
+
+# H6 #5: HasBigByVal (0x02000000) set for >8B struct at parameter slot >= 8
+# NDR64COM-DAG: (NDR64_UINT32) 0x20c0143,
+# NDR64COM-DAG: static void __RPC_USER __midl_expr_eval_0( PMIDL_STUB_MESSAGE pStubMsg )
+# NDR64COM-DAG: static const EXPR_EVAL ExprEvalRoutines[] =
+
+# ---------------------------------------------------------------------------
+# 2. H6 #6 + M4: Interface-level [comm_status]/[fault_status] in NDR64,
+#    incrementing context handle ordinals (0, 1), non-basetype RPC return.
+# ---------------------------------------------------------------------------
+# RUN: llvm-midl /no_cpp /nologo /protocol all /env x64 /out %t/rpc64 %t/rpc_fixes.idl
+# RUN: FileCheck %s --check-prefix=NDR64RPC --input-file=%t/rpc64/rpc_fixes_c.c
+
+# Anchor inside the NDR64 fragment definitions:
+# NDR64RPC: static const __midl_frag1_t __midl_frag1 =
+# Context handle ordinals increment: 0 then 1 (0x70 = FC64_BIND_CONTEXT)
+# NDR64RPC: 0x70,
+# NDR64RPC: (NDR64_UINT8) 0
+# NDR64RPC: 0x70,
+# NDR64RPC: (NDR64_UINT8) 1
+# Interface-level [comm_status] on scalar return -> FC64_ERROR_STATUS_T (0x13)
+# NDR64RPC: 0x13;
+# Non-basetype return (HCTX): IsOut=1, IsReturn=1, IsBasetype=0!
+# NDR64RPC: { 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+
+# ---------------------------------------------------------------------------
+# 3. H1: Deterministic WinRT C-ABI generic forward declaration order.
+# ---------------------------------------------------------------------------
+# RUN: llvm-midl /no_cpp /nologo /winrt /nomd /nomidl /out %t/winrt1 %t/winrt_det.idl
+# RUN: FileCheck %s --check-prefix=WINRTH --input-file=%t/winrt1/winrt_det.h
+
+# Encounter order: IVector<Int32>, then IMap<HSTRING, Double>, then IVectorView<UInt8>
+# WINRTH: #else /* !defined(__cplusplus) || defined(CINTERFACE) */
+# WINRTH: typedef interface __FIVector_1_int __FIVector_1_int;
+# WINRTH: typedef interface __FIMap_2_HSTRING_DOUBLE __FIMap_2_HSTRING_DOUBLE;
+# WINRTH: typedef interface __FIVectorView_1_BYTE __FIVectorView_1_BYTE;
+
+# ---------------------------------------------------------------------------
+# 4. H5 + M6: TypeLib shared layout (array of structs + encapsulated union),
+#    /lcid CLI option, case-insensitive NameCache, [custom] order, Guid dedup.
+# ---------------------------------------------------------------------------
+# RUN: llvm-midl /no_cpp /nologo /env x64 /lcid 0x040c /out %t/tlb %t/tlb_fixes.idl
+# RUN: %python %t/check_tlb.py %t/tlb/tlb_fixes.tlb
+
+# ---------------------------------------------------------------------------
+# 5. H7: Constant expression division-by-zero & out-of-range shift rejection.
+# ---------------------------------------------------------------------------
+# RUN: not llvm-midl /no_cpp /nologo /syntax_check %t/div_zero.idl 2>&1 | FileCheck %s --check-prefix=DIVZERO
+# DIVZERO: division by zero in constant expression
+# RUN: not llvm-midl /no_cpp /nologo /syntax_check %t/bad_shift.idl 2>&1 | FileCheck %s --check-prefix=BADSHIFT
+# BADSHIFT: shift count out of range in constant expression
+
+# ---------------------------------------------------------------------------
+# 6. H9 + M8: Strict GUID validation rejects 0x / + prefixes on uuid,
+#    async_uuid, and custom; typedef-unwrapped MIDL2042; classic typedef ref.
+# ---------------------------------------------------------------------------
+# RUN: not llvm-midl /no_cpp /nologo /syntax_check %t/bad_guid_0x.idl 2>&1 | FileCheck %s --check-prefix=BADGUID
+# BADGUID: MIDL2025
+# RUN: not llvm-midl /no_cpp /nologo /syntax_check %t/bad_async_custom.idl 2>&1 | FileCheck %s --check-prefix=BADAC
+# BADAC: MIDL2025
+# BADAC: MIDL2025
+# RUN: not llvm-midl /no_cpp /nologo /syntax_check %t/typedef_out.idl 2>&1 | FileCheck %s --check-prefix=TDOUT
+# TDOUT: MIDL2042
+# RUN: llvm-midl /no_cpp /nologo /syntax_check %t/classic_ref_typedef.idl
+
+# ---------------------------------------------------------------------------
+# 7. M7: Last-flag-wins /win32 /x64 & /x64 /win32; /WX prints all warnings.
+# ---------------------------------------------------------------------------
+# RUN: llvm-midl /no_cpp /nologo /x64 /win32 /out %t/env32 %t/classic_ref_typedef.idl
+# RUN: FileCheck %s --check-prefix=ENV32 --input-file=%t/env32/classic_ref_typedef_p.c
+# ENV32: #if defined(_M_IX86)
+# RUN: llvm-midl /no_cpp /nologo /win32 /x64 /out %t/env64 %t/classic_ref_typedef.idl
+# RUN: FileCheck %s --check-prefix=ENV64 --input-file=%t/env64/classic_ref_typedef_p.c
+# ENV64: #if defined(_M_AMD64)
+# RUN: not llvm-midl /no_cpp /nologo /WX /syntax_check %t/multi_warn.idl 2>&1 | FileCheck %s --check-prefix=MULTIWX
+# MULTIWX: MIDL2461
+# MULTIWX: MIDL2461
+
+# ---------------------------------------------------------------------------
+# 8. M5: WinMD [in, out] param flags, [exclusive_to], static events.
+# ---------------------------------------------------------------------------
+# RUN: llvm-midl /no_cpp /nologo /winrt /nomidl /out %t/winmd %t/winmd_fixes.idl
+# RUN: %python %t/check_winmd.py %t/winmd/Contoso.Fixes.winmd
+
+#--- ndr64_fixes.idl
+typedef struct _Inner {
+    long a;
+    [string] wchar_t *name;
+} Inner;
+
+typedef union _EncU switch (long disc) u {
+    case 10:
+    case 20:
+        long lVal;
+    default:
+        double dVal;
+} EncU;
+
+typedef struct _Outer {
+    short tag;
+    Inner sub;
+    BSTR label;
+    EncU payload;
+    long *pExtra;
+} Outer;
+
+typedef struct _Node {
+    long val;
+    struct _Node *next;
+} Node;
+
+typedef struct _MutB MutB;
+typedef struct _MutA {
+    long a;
+    struct _MutB *b;
+} MutA;
+typedef struct _MutB {
+    long b;
+    struct _MutA *a;
+} MutB;
+
+typedef struct _Big16 {
+    long a;
+    long b;
+    long c;
+    long d;
+} Big16;
+
+typedef struct _MyRect {
+    long x;
+    long y;
+    long w;
+    long h;
+} MyRect;
+
+typedef [wire_marshal(long)] MyRect WIRE_RECT;
+
+[
+    object,
+    uuid(11111111-2222-3333-4444-555555555555),
+    pointer_default(unique)
+]
+interface INdr64Fixes : IUnknown {
+    HRESULT UseOuter([in] Outer *pO);
+    HRESULT UseFixedArr([in] Inner arr[4]);
+    HRESULT UseMaxIs([in] long maxIdx, [in, max_is(maxIdx)] long *pBuf);
+    HRESULT UseMaxIsDeref([in] long *pMax, [in, max_is(*pMax)] long *pBuf);
+    HRESULT UseUnion([in] EncU u);
+    HRESULT UseList([in] Node *head, [in] MutA *mutHead);
+    HRESULT UseWireRect([in] WIRE_RECT r);
+    HRESULT UseBigSlot9([in] long a1, [in] long a2, [in] long a3, [in] long a4,
+                        [in] long a5, [in] long a6, [in] long a7, [in] long a8,
+                        [in] Big16 big);
+};
+
+#--- rpc_fixes.idl
+[
+    uuid(aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee),
+    version(1.0),
+    comm_status
+]
+interface RpcFixes {
+    typedef [context_handle] void *HCTX;
+
+    long OpenTwo([in] handle_t h, [out] HCTX *ctx1, [out] HCTX *ctx2);
+    HCTX CreateCtx([in] handle_t h);
+}
+
+#--- winrt_det.idl
+namespace Contoso.Det {
+    [uuid(22222222-3333-4444-5555-666666666666)]
+    interface IDet : IInspectable {
+        HRESULT A([in] Windows.Foundation.Collections.IVector<Int32> *v);
+        HRESULT B([in] Windows.Foundation.Collections.IMap<HSTRING, Double> *m);
+        HRESULT C([in] Windows.Foundation.Collections.IVectorView<UInt8> *vv);
+    }
+}
+
+#--- tlb_fixes.idl
+[
+    uuid(33333333-4444-5555-6666-777777777777),
+    version(1.0),
+    custom(44444444-5555-6666-7777-888888888888, "first"),
+    custom(44444444-5555-6666-7777-888888888888, "second")
+]
+library TlbFixesLib {
+    typedef struct _Pair {
+        long x;
+        long y;
+    } Pair;
+
+    typedef struct _WithPairArray {
+        Pair items[3];
+    } WithPairArray;
+
+    typedef union _EncSize switch (long tag) u {
+        case 1:
+            long a;
+        case 2:
+            double b;
+    } EncSize;
+
+    typedef struct _WithEnc {
+        EncSize u;
+    } WithEnc;
+
+    [uuid(55555555-6666-7777-8888-999999999999)]
+    interface ICaseTest : IUnknown {
+        HRESULT Foo([in] long Value, [in] long VALUE);
+    };
+};
+
+#--- check_tlb.py
+import struct, sys
+
+data = open(sys.argv[1], "rb").read()
+magic, ver, lib_guid_off, lcid, lcid2, varflags, libver, libflags, nti = struct.unpack_from("<9I", data, 0)
+assert magic == 0x5446534D
+assert lcid == 0x040c and lcid2 == 0x040c, (hex(lcid), hex(lcid2))
+
+cust_off = struct.unpack_from("<I", data, 0x40)[0]
+seg_base = 0x54 + nti * 4
+segs = [struct.unpack_from("<4I", data, seg_base + i * 16) for i in range(15)]
+
+# Check Seg 0 TypeInfo sizes for WithPairArray (3 * 8 = 24B) and WithEnc (16B)
+name_off_base = segs[7][0]
+def read_name(off):
+    length = data[name_off_base + off + 8]
+    return data[name_off_base + off + 12 : name_off_base + off + 12 + length].decode("ascii")
+
+sizes = {}
+for i in range(nti):
+    rec = segs[0][0] + i * 0x64
+    name_off = struct.unpack_from("<I", data, rec + 13 * 4)[0]
+    size_inst = struct.unpack_from("<I", data, rec + 20 * 4)[0]
+    sizes[read_name(name_off)] = size_inst
+
+assert sizes["WithPairArray"] == 24, sizes
+assert sizes["WithEnc"] == 16, sizes
+
+# Check [custom] insertion order ("first" then "second") and GuidTab dedup
+cguid_base = segs[12][0]
+cdata_base = segs[11][0]
+def read_cust_bstr(val_off):
+    vt, slen = struct.unpack_from("<HI", data, cdata_base + val_off)
+    assert vt == 8
+    return data[cdata_base + val_off + 6 : cdata_base + val_off + 6 + slen].decode("ascii")
+
+g1, v1, nxt1 = struct.unpack_from("<3I", data, cguid_base + cust_off)
+g2, v2, nxt2 = struct.unpack_from("<3I", data, cguid_base + nxt1)
+assert read_cust_bstr(v1) == "first", read_cust_bstr(v1)
+assert read_cust_bstr(v2) == "second", read_cust_bstr(v2)
+assert g1 == g2, ("expected GuidTab dedup", g1, g2)
+assert nxt2 == 0xFFFFFFFF
+
+# Check case-insensitive NameCache: "Value" and "VALUE" share one NameTab entry
+name_count = struct.unpack_from("<I", data, 0x30)[0]
+names = []
+p = 0
+while p < segs[7][1]:
+    ln = data[name_off_base + p + 8]
+    names.append(data[name_off_base + p + 12 : name_off_base + p + 12 + ln].decode("ascii"))
+    p += 12 + ln
+    p = (p + 3) & ~3
+assert sum(1 for n in names if n.lower() == "value") == 1, names
+
+#--- div_zero.idl
+enum E { A = 10 / 0 };
+
+#--- bad_shift.idl
+enum E { A = 1 << 64 };
+
+#--- bad_guid_0x.idl
+[object, uuid(0x123456-2222-3333-4444-555555555555)]
+interface IBadGuid : IUnknown { HRESULT F(); };
+
+#--- bad_async_custom.idl
+[
+    object,
+    uuid(11111111-2222-3333-4444-555555555555),
+    async_uuid(+1234567-2222-3333-4444-555555555555),
+    custom(0x111111-2222-3333-4444-555555555555, "v")
+]
+interface IBadAC : IUnknown { HRESULT F(); };
+
+#--- typedef_out.idl
+typedef long MyLong;
+[object, uuid(11111111-2222-3333-4444-555555555555)]
+interface ITdOut : IUnknown {
+    HRESULT F([out] MyLong x);
+};
+
+#--- classic_ref_typedef.idl
+typedef long *ref;
+[object, uuid(11111111-2222-3333-4444-555555555555)]
+interface IClassicRef : IUnknown {
+    HRESULT F([in] ref p);
+};
+
+#--- multi_warn.idl
+[object, uuid(11111111-2222-3333-4444-555555555555)]
+interface IMultiWarn : IUnknown {
+    HRESULT F([in, propget] long a, [in, propput] long b);
+};
+
+#--- winmd_fixes.idl
+namespace Contoso.Fixes {
+    delegate void PingHandler(Int32 code);
+
+    [exclusive_to(Contoso.Fixes.Widget)]
+    [uuid(66666666-7777-8888-9999-aaaaaaaaaaaa)]
+    interface IWidgetExcl : IInspectable {
+        HRESULT Update([in, out] Int32 *val);
+    }
+
+    runtimeclass Widget : [default] IWidgetExcl {
+        static event PingHandler StaticPing;
+    }
+}
+
+#--- check_winmd.py
+import struct, sys
+
+data = open(sys.argv[1], "rb").read()
+# Verify ExclusiveToAttribute string, StaticPing event name, and Param flags pdIn|pdOut (0x0003)
+assert b"ExclusiveToAttribute" in data
+assert b"Contoso.Fixes.Widget" in data
+assert b"StaticPing" in data
+# Locate BSJB metadata root and check Param table has Flags == 3 (pdIn | pdOut)
+bsjb = data.index(b"BSJB")
+ver_len = struct.unpack_from("<I", data, bsjb + 12)[0]
+ver_len = (ver_len + 3) & ~3
+nstreams = struct.unpack_from("<H", data, bsjb + 16 + ver_len + 2)[0]
+pos = bsjb + 16 + ver_len + 4
+streams = {}
+for _ in range(nstreams):
+    off, sz = struct.unpack_from("<II", data, pos)
+    pos += 8
+    end = data.index(b"\0", pos)
+    name = data[pos:end].decode("ascii")
+    pos = (end + 4) & ~3
+    streams[name] = (bsjb + off, sz)
+
+t_off, _ = streams["#~"]
+s_off, _ = streams["#Strings"]
+heap_sizes = data[t_off + 6]
+valid_mask = struct.unpack_from("<Q", data, t_off + 8)[0]
+row_counts = {}
+p = t_off + 24
+for tbl in range(64):
+    if (valid_mask >> tbl) & 1:
+        row_counts[tbl] = struct.unpack_from("<I", data, p)[0]
+        p += 4
+
+# Verify EventMap (0x12) and Event (0x14) tables exist for static event!
+assert row_counts.get(0x12, 0) >= 1, row_counts
+assert row_counts.get(0x14, 0) >= 1, row_counts
+
+# Verify Param table (0x08) contains a row with Flags == 3 (pdIn | pdOut)
+str_idx_sz = 4 if (heap_sizes & 1) else 2
+# Skip tables 0x00..0x07 to find Param table offset? Simply scan #Strings for "val" and match Param row!
+val_str_off = data.index(b"\0val\0", s_off) + 1 - s_off
+# Param row is <HH + str_idx_sz: Flags=3, Sequence=1, Name=val_str_off
+needle = struct.pack("<HH" + ("I" if str_idx_sz == 4 else "H"), 3, 1, val_str_off)
+assert needle in data[t_off:], "expected [in, out] Param row with pdIn|pdOut (0x0003)"

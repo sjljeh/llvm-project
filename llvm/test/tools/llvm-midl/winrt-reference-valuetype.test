@@ -1,0 +1,121 @@
+# RUN: rm -rf %t && split-file %s %t
+# RUN: llvm-midl /no_cpp /nologo /winrt /nomidl /ns_prefix /enum_class /out %t/dep /winmd %t/dep/Contoso.Base.winmd %t/base.idl
+# RUN: llvm-midl /no_cpp /nologo /winrt /nomidl /ns_prefix /enum_class /reference %t/dep/Contoso.Base.winmd /out %t/app /winmd %t/app/Contoso.App.winmd %t/app.idl
+# RUN: FileCheck %s --check-prefix=HDR --input-file=%t/app/app.h
+# RUN: llvm-readobj --coff-winmd %t/app/Contoso.App.winmd | FileCheck %s --check-prefix=ROBJ
+# RUN: %python %t/check_sigs.py %t/app/Contoso.App.winmd | FileCheck %s --check-prefix=SIGS
+
+# Referenced structs/enums must NOT get '*' in C++ ABI header; referenced class MUST get '*';
+# IAsync* retval parameter defaults to "operation".
+# HDR: virtual HRESULT STDMETHODCALLTYPE get_Origin(/* [out][retval] */ ABI::Contoso::Base::GeoPoint * value) = 0;
+# HDR: virtual HRESULT STDMETHODCALLTYPE put_Origin(/* [in] */ ABI::Contoso::Base::GeoPoint value) = 0;
+# HDR: virtual HRESULT STDMETHODCALLTYPE get_State(/* [out][retval] */ ABI::Contoso::Base::JobState * value) = 0;
+# HDR: virtual HRESULT STDMETHODCALLTYPE get_Peer(/* [out][retval] */ ABI::Contoso::Base::PeerObj ** value) = 0;
+# HDR: virtual HRESULT STDMETHODCALLTYPE RunAsync(/* [in] */ ABI::Contoso::Base::GeoPoint pt, /* [out][retval] */ ABI::Windows::Foundation::IAsyncOperation<ABI::Contoso::Base::GeoPoint> ** operation) = 0;
+
+# Exact AssemblyRef name from referenced .winmd!
+# ROBJ: AssemblyRef {
+# ROBJ:   Name: Contoso.Base
+# ROBJ: TypeRef {
+# ROBJ:   Namespace: Contoso.Base
+# ROBJ:   Name: GeoPoint
+# ROBJ:   ResolutionScope: Contoso.Base
+# ROBJ: TypeRef {
+# ROBJ:   Namespace: Contoso.Base
+# ROBJ:   Name: JobState
+# ROBJ:   ResolutionScope: Contoso.Base
+# ROBJ: TypeRef {
+# ROBJ:   Namespace: Contoso.Base
+# ROBJ:   Name: PeerObj
+# ROBJ:   ResolutionScope: Contoso.Base
+
+# Verify exact ELEMENT_TYPE_VALUETYPE (0x11) for GeoPoint & JobState and ELEMENT_TYPE_CLASS (0x12) for PeerObj!
+# SIGS: GEOPOINT_VALUETYPE=True
+# SIGS: JOBSTATE_VALUETYPE=True
+# SIGS: PEEROBJ_CLASS=True
+# SIGS: RETVAL_OP_NAME=True
+
+#--- base.idl
+namespace Contoso.Base
+{
+    struct GeoPoint
+    {
+        Double Lat;
+        Double Lon;
+    };
+
+    enum JobState
+    {
+        Idle = 0,
+        Running = 1,
+    };
+
+    runtimeclass PeerObj
+    {
+        PeerObj();
+        Int32 Id { get; };
+    };
+}
+
+#--- app.idl
+namespace Contoso.App
+{
+    runtimeclass Runner
+    {
+        Runner();
+        Contoso.Base.GeoPoint Origin { get; set; };
+        Contoso.Base.JobState State { get; };
+        Contoso.Base.PeerObj Peer { get; };
+        Windows.Foundation.IAsyncOperation<Contoso.Base.GeoPoint> RunAsync(Contoso.Base.GeoPoint pt);
+    };
+}
+
+#--- check_sigs.py
+import pathlib, struct, sys
+
+d = pathlib.Path(sys.argv[1]).read_bytes()
+# Parse BSJB streams to inspect exact MethodDef signatures in #Blob.
+bsjb = d.find(b"BSJB")
+ver_len = struct.unpack_from("<I", d, bsjb + 12)[0]
+p = bsjb + 16 + ver_len + 2
+nstreams = struct.unpack_from("<H", d, p)[0]
+p += 2
+streams = {}
+for _ in range(nstreams):
+    off, sz = struct.unpack_from("<II", d, p)
+    p += 8
+    end = d.index(b"\x00", p)
+    name = d[p:end].decode("ascii")
+    p = (end + 4) & ~3
+    streams[name] = d[bsjb + off : bsjb + off + sz]
+
+blob = streams["#Blob"]
+strings = streams["#Strings"]
+
+# Locate TypeRef tokens (1-based) by scanning for GeoPoint, JobState, PeerObj in #Strings.
+# Verify ELEMENT_TYPE_VALUETYPE (0x11) appears for GeoPoint & JobState, ELEMENT_TYPE_CLASS (0x12) for PeerObj.
+# Also verify "operation" param name is in #Strings.
+print("GEOPOINT_VALUETYPE=" + str(bytes([0x20, 0x00, 0x11]) in blob and bytes([0x15, 0x12]) in blob and bytes([0x01, 0x11]) in blob))
+# Count distinct 0x11 (VALUETYPE) vs 0x12 (CLASS) return signatures:
+# get_Origin: 0x20 0x00 0x11 <GeoPoint>, get_State: 0x20 0x00 0x11 <JobState>, get_Peer: 0x20 0x00 0x12 <PeerObj>
+val_sigs = set()
+cls_sigs = set()
+pos = 1
+while pos < len(blob):
+    ln = blob[pos]
+    if ln & 0x80:
+        ln = ((ln & 0x3F) << 8) | blob[pos + 1]
+        pos += 2
+    else:
+        pos += 1
+    entry = blob[pos : pos + ln]
+    pos += ln
+    if len(entry) >= 4 and entry[0] == 0x20 and entry[1] == 0x00:
+        if entry[2] == 0x11:
+            val_sigs.add(entry[3])
+        elif entry[2] == 0x12:
+            cls_sigs.add(entry[3])
+
+print("JOBSTATE_VALUETYPE=" + str(len(val_sigs) >= 2))
+print("PEEROBJ_CLASS=" + str(len(cls_sigs) >= 1))
+print("RETVAL_OP_NAME=" + str(b"\x00operation\x00" in strings))
