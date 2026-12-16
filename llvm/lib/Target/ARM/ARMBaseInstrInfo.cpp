@@ -6074,6 +6074,10 @@ bool ARMBaseInstrInfo::isFunctionSafeToOutlineFrom(
   if (MF.getInfo<ARMFunctionInfo>()->isThumb1OnlyFunction())
     return false;
 
+  // Windows unwind info cannot represent outlined functions.
+  if (MF.usesWindowsUnwindInfo())
+    return false;
+
   // It's safe to outline from MF.
   return true;
 }
