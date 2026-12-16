@@ -832,6 +832,7 @@ private:
         break;
       case IES_INTEGER:
       case IES_RPAREN:
+      case IES_RBRAC:
       case IES_REGISTER:
       case IES_OFFSET:
         State = IES_PLUS;
@@ -1211,6 +1212,7 @@ private:
         break;
       case IES_INIT:
       case IES_CAST:
+      case IES_LPAREN:
         assert(!BracCount && "BracCount should be zero on parsing's start");
         State = IES_LBRAC;
         break;
@@ -1277,6 +1279,15 @@ private:
       switch (State) {
       default:
         State = IES_ERROR;
+        break;
+      case IES_RBRAC:
+        IC.pushOperator(IC_PLUS);
+        if (ParenCount == AdditiveParenDepth)
+          AdditiveParenDepth++;
+        ParenCount++;
+        LParenLoc = Loc;
+        State = IES_LPAREN;
+        IC.pushOperator(IC_LPAREN);
         break;
       case IES_PLUS:
       case IES_MINUS:
