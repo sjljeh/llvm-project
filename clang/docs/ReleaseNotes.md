@@ -1885,6 +1885,10 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
   incomplete type and inner qualifiers are preserved, emitting a
   `-Wmicrosoft-cast` extension warning.
 
+- Under `-fms-compatibility`, Clang now accepts unscoped `int`-underlying enum
+  redeclarations mixing fixed and non-fixed underlying type specifications,
+  emitting a `-Wmicrosoft-fixed-enum` extension warning.
+
 #### LoongArch Support
 
 - `loongarch32-*-none-elf` and `loongarch64-*-none-elf` targets now use the

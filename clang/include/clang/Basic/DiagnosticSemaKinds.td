@@ -2987,6 +2987,10 @@ def err_enum_redeclare_type_mismatch : Error<
   "enumeration redeclared with different underlying type %0 (was %1)">;
 def err_enum_redeclare_fixed_mismatch : Error<
   "enumeration previously declared with %select{non|}0fixed underlying type">;
+def ext_ms_enum_redeclare_fixed_mismatch : ExtWarn<
+  "enumeration previously declared with %select{non|}0fixed underlying type "
+  "is a Microsoft extension">,
+  InGroup<MicrosoftFixedEnum>;
 def err_enum_redeclare_scoped_mismatch : Error<
   "enumeration previously declared as %select{un|}0scoped">;
 def err_only_enums_have_underlying_types : Error<
