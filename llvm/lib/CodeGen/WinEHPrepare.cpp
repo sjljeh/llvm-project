@@ -45,6 +45,20 @@ using namespace llvm;
 
 #define DEBUG_TYPE "win-eh-prepare"
 
+/// Return true if \p CatchSwitch is the unwind target of an
+/// llvm.seh.localunwind() invoke.
+static bool isLocalUnwindCatchSwitch(const CatchSwitchInst *CatchSwitch) {
+  for (const BasicBlock *Pred : predecessors(CatchSwitch->getParent())) {
+    if (const auto *II = dyn_cast<InvokeInst>(Pred->getTerminator())) {
+      if (const Function *Callee = II->getCalledFunction()) {
+        if (Callee->getIntrinsicID() == Intrinsic::seh_localunwind)
+          return true;
+      }
+    }
+  }
+  return false;
+}
+
 static bool isMalformedCatchpad(const CatchPadInst *CPI,
                                 EHPersonality Personality) {
   switch (Personality) {
@@ -500,17 +514,16 @@ void llvm::calculateSEHStateForAsynchEH(const BasicBlock *BB, int State,
       State = EHInfo.EHPadStateMap[&*It];
     EHInfo.BlockToStateMap[BB] = State; // Record state
 
-    if (isa<CatchPadInst>(It) && isa<CatchReturnInst>(TI)) {
-      assert(!isMalformedCatchpad(cast<CatchPadInst>(It),
-                                  EHPersonality::MSVC_X86SEH) &&
+    if (const auto *CRI = dyn_cast<CatchReturnInst>(TI)) {
+      const CatchPadInst *CPI = CRI->getCatchPad();
+      assert(!isMalformedCatchpad(CPI, EHPersonality::MSVC_X86SEH) &&
              "Malformed CatchPadInst not caught by win-eh-prepare");
-      const Constant *FilterOrNull = cast<Constant>(
-          cast<CatchPadInst>(It)->getArgOperand(0)->stripPointerCasts());
-      const Function *Filter = dyn_cast<Function>(FilterOrNull);
-      if (!Filter || !Filter->getName().starts_with("__IsLocalUnwind"))
+      const bool IsLocalUnwind = isLocalUnwindCatchSwitch(CPI->getCatchSwitch());
+      if (State >= 0 &&
+          (!IsLocalUnwind ||
+           EHInfo.SEHUnwindMap[State].Handler == CPI->getParent()))
         State = EHInfo.SEHUnwindMap[State].ToState; // Retrive next State
-    } else if ((isa<CleanupReturnInst>(TI) || isa<CatchReturnInst>(TI)) &&
-               State >= 0) {
+    } else if (isa<CleanupReturnInst>(TI) && State >= 0) {
       // Retrive the new State.
       State = EHInfo.SEHUnwindMap[State].ToState; // Retrive next State
     } else if (isa<InvokeInst>(TI)) {
@@ -718,6 +731,24 @@ static void calculateSEHStateNumbers(WinEHFuncInfo &FuncInfo,
     const Function *Filter = dyn_cast<Function>(FilterOrNull);
     assert((Filter || FilterOrNull->isNullValue()) &&
            "unexpected filter value");
+    bool IsLocalUnwind = isLocalUnwindCatchSwitch(CatchSwitch);
+    if (IsLocalUnwind) {
+      // On table-based SEH targets, when nested inside an enclosing SEH scope
+      // (ParentState != -1), keep a barrier ScopeTable entry whose JumpTarget
+      // is CatchPadBB and whose filter returns EXCEPTION_CONTINUE_SEARCH (0) so
+      // _local_unwind stops before executing enclosing __finally handlers twice.
+      const Triple &TT = BB->getParent()->getParent()->getTargetTriple();
+      if (ParentState == -1 || TT.getArch() == Triple::x86) {
+        FuncInfo.EHPadStateMap[CatchSwitch] = ParentState;
+        FuncInfo.EHPadStateMap[CatchPad] = ParentState;
+        for (const BasicBlock *PredBlock : predecessors(BB))
+          if ((PredBlock = getEHPadFromPredecessor(PredBlock,
+                                                   CatchSwitch->getParentPad())))
+            calculateSEHStateNumbers(FuncInfo, &*PredBlock->getFirstNonPHIIt(),
+                                     ParentState);
+        return;
+      }
+    }
     int TryState = addSEHExcept(FuncInfo, ParentState, Filter, CatchPadBB);
 
     // Everything in the __try block uses TryState as its parent state.

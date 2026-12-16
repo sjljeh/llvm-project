@@ -3562,6 +3562,81 @@ void SelectionDAGBuilder::visitInvoke(const InvokeInst &I) {
           // so dtor-funclet not removed by opts
           EHPadMBB->setMachineBlockAddressTaken();
       break;
+    case Intrinsic::seh_localunwind: {
+      auto *CatchSwitch = dyn_cast<CatchSwitchInst>(EHPadBB->getTerminator());
+      if (!CatchSwitch || CatchSwitch->getNumHandlers() == 0)
+        report_fatal_error("local unwind must target a catchswitch");
+
+      const TargetLowering &TLI = DAG.getTargetLoweringInfo();
+      Type *PtrTy = PointerType::getUnqual(*DAG.getContext());
+      EVT PtrVT = TLI.getPointerTy(DAG.getDataLayout());
+
+      BasicBlock *HandlerBB =
+          const_cast<BasicBlock *>(*CatchSwitch->handler_begin());
+      if (DAG.getMachineFunction().getTarget().getTargetTriple().getArch() ==
+          Triple::x86) {
+        MachineFunction &MF = DAG.getMachineFunction();
+        WinEHFuncInfo *EHInfo = MF.getWinEHFuncInfo();
+        if (!EHInfo ||
+            EHInfo->EHRegNodeFrameIndex == std::numeric_limits<int>::max())
+          report_fatal_error("local unwind requires an SEH registration node");
+        SDLoc DL = getCurSDLoc();
+        unsigned PtrSize = DAG.getDataLayout().getPointerSize();
+        SDValue RegNode = DAG.getFrameIndex(EHInfo->EHRegNodeFrameIndex, PtrVT);
+        // Unlink the SEH registration nodes pushed below this frame by
+        // RtlUnwind / _local_unwind2 before leaving the funclet, so fs:[0]
+        // never points below ESP. SubRecord starts at offset +8 (after SavedESP
+        // and ExceptionPointers).
+        SDValue SubRecord =
+            DAG.getNode(ISD::ADD, DL, PtrVT, RegNode,
+                        DAG.getConstant(2 * PtrSize, DL, PtrVT));
+        SDValue Chain = DAG.getStore(
+            getControlRoot(), DL, SubRecord, DAG.getConstant(0, DL, PtrVT),
+            MachinePointerInfo(/*AddressSpace=*/257u), Align(PtrSize),
+            MachineMemOperand::MOVolatile);
+
+        // Transfer through the local-unwind catchpad EHPad block so live
+        // parent CSRs (EBX/ESI/EDI) respect the x86-32 SEH clobber boundary
+        // and the parent resume block does not leak into the funclet EH scope.
+        // X86FrameLowering::restoreWinEHStackPointersInParent prepends
+        // restoreWin32EHStackPointers to every non-funclet EHPad, expecting
+        // EBP == &RegNode + EHRegSize and restoring ESP (and EBP/ESI) from it.
+        uint64_t EHRegSize =
+            MF.getFrameInfo().getObjectSize(EHInfo->EHRegNodeFrameIndex);
+        SDValue RegNodeEnd =
+            DAG.getNode(ISD::ADD, DL, PtrVT, RegNode,
+                        DAG.getConstant(EHRegSize, DL, PtrVT));
+        Register FP =
+            MF.getSubtarget().getRegisterInfo()->getFrameRegister(MF);
+        DAG.setRoot(DAG.getCopyToReg(Chain, DL, FP, RegNodeEnd));
+
+        MachineBasicBlock *HandlerMBB = FuncInfo.getMBB(HandlerBB);
+        HandlerMBB->setIsEHPad();
+        Return = HandlerMBB;
+      } else {
+        MachineBasicBlock *HandlerMBB = FuncInfo.getMBB(HandlerBB);
+        HandlerMBB->setMachineBlockAddressTaken();
+        HandlerMBB->setAddressTakenIRBlock(HandlerBB);
+        SDValue Destination =
+            DAG.getBlockAddress(BlockAddress::get(HandlerBB), PtrVT);
+        SDValue Frame = DAG.getNode(ISD::FRAMEADDR, getCurSDLoc(), PtrVT,
+                                    DAG.getIntPtrConstant(0, getCurSDLoc()));
+
+        TargetLowering::ArgListTy Args;
+        Args.emplace_back(Frame, PtrTy);
+        Args.emplace_back(Destination, PtrTy);
+        SDValue Callee = DAG.getExternalSymbol("_local_unwind", PtrVT);
+        TargetLowering::CallLoweringInfo CLI(DAG);
+        CLI.setDebugLoc(getCurSDLoc())
+            .setChain(getControlRoot())
+            .setCallee(CallingConv::C, Type::getVoidTy(*DAG.getContext()),
+                       Callee, std::move(Args))
+            .setNoReturn();
+        CLI.CB = &I;
+        lowerInvokable(CLI, EHPadBB);
+      }
+      break;
+    }
     case Intrinsic::experimental_patchpoint_void:
     case Intrinsic::experimental_patchpoint:
       visitPatchpoint(I, EHPadBB);
@@ -3640,7 +3715,8 @@ void SelectionDAGBuilder::visitInvoke(const InvokeInst &I) {
   addSuccessorWithProb(InvokeMBB, Return);
   for (auto &UnwindDest : UnwindDests) {
     UnwindDest.first->setIsEHPad();
-    addSuccessorWithProb(InvokeMBB, UnwindDest.first, UnwindDest.second);
+    if (!InvokeMBB->isSuccessor(UnwindDest.first))
+      addSuccessorWithProb(InvokeMBB, UnwindDest.first, UnwindDest.second);
   }
   InvokeMBB->normalizeSuccProbs();
 
