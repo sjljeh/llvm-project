@@ -65,13 +65,8 @@ void test_cleanup() {
 
 
 // CHECK-LABEL: define {{.*}} void @"??1Cleanup@@QAE@XZ"(
-// CHECK:   invoke noundef i32 @"?f@@YAHH@Z"(i32 noundef -1)
-// CHECK:           to label %[[LEAVE_FUNC:.*]] unwind label %[[TERMINATE:.*]]
-
-// CHECK: [[LEAVE_FUNC]]
+// CHECK-SAME: #[[NOEXCEPT:[0-9]+]] {{.*}}personality ptr @__CxxFrameHandler3
+// CHECK:   notail call noundef i32 @"?f@@YAHH@Z"(i32 noundef -1)
 // CHECK:   ret void
-
-// CHECK: [[TERMINATE]]
-// CHECK:   %[[CLEANUPPAD:.*]] = cleanuppad within none []
-// CHECK-NEXT:   call void @"?terminate@@YAXXZ"() {{.*}} [ "funclet"(token %[[CLEANUPPAD]]) ]
+// CHECK: attributes #[[NOEXCEPT]] = { {{.*}}nounwind{{.*}}"msvc-cxx-eh-noexcept"
 

@@ -39,17 +39,17 @@ void HasEHCleanupNoexcept() noexcept {
   TakesTwo(getA(), getA());
 }
 
-// With exceptions, we need to clean up at least one of these temporaries.
-// WIN32-LABEL: define dso_local void @"?HasEHCleanupNoexcept@@YAXXZ"() {{.*}} {
+// On MSVC 19.10+ (including x86-32), noexcept enforces termination via
+// FuncInfo3::EHFlags |= FI_EHNOEXCEPT_FLAG ("msvc-cxx-eh-noexcept") without
+// emitting terminate cleanuppads or unreachable EH destructors.
+// WIN32-LABEL: define dso_local void @"?HasEHCleanupNoexcept@@YAXXZ"() {{.*}} personality ptr @__CxxFrameHandler3 {
 // WIN32:   %[[base:.*]] = call ptr @llvm.stacksave.p0()
-// WIN32:   invoke void @"?getA@@YA?AUA@@XZ"(ptr dead_on_unwind writable sret(%struct.A) align 4 %{{.*}})
-// WIN32:   invoke void @"?getA@@YA?AUA@@XZ"(ptr dead_on_unwind writable sret(%struct.A) align 4 %{{.*}})
-// WIN32:   invoke noundef i32 @"?TakesTwo@@YAHUA@@0@Z"
+// WIN32:   notail call void @"?getA@@YA?AUA@@XZ"(ptr dead_on_unwind writable sret(%struct.A) align 4 %{{.*}})
+// WIN32:   notail call void @"?getA@@YA?AUA@@XZ"(ptr dead_on_unwind writable sret(%struct.A) align 4 %{{.*}})
+// WIN32:   notail call noundef i32 @"?TakesTwo@@YAHUA@@0@Z"
 // WIN32:   call void @llvm.stackrestore
 // WIN32:   ret void
-//
-//    Since all the calls terminate, there should be no dtors on the unwind
-// WIN32:   cleanuppad
+// WIN32-NOT: cleanuppad
 // WIN32-NOT: @"??1A@@QAE@XZ"
 // WIN32: }
 
