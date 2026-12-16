@@ -12,7 +12,7 @@ def no_dependency : Flag<["/", "-"], "nodependency">, HelpText<"Not supported">,
 def category : Flag<["/", "-"], "category">, HelpText<"Not supported">, Group<unsupported>;
 def no_logo : Flag<["/", "-"], "nologo">, HelpText<"No effect as this tool never writes copyright data.  Included for parity">;
 def out : Joined<["/", "-"], "out:">, HelpText<"Name of the output manifest.  If this is skipped and only one manifest is being operated upon by the tool, that manifest is modified in place">, MetaVarName<"manifest">;
-def input_resource : Joined<["/", "-"], "inputresource:">, HelpText<"Not supported">, MetaVarName<"file">, Group<unsupported>;
+def input_resource : Joined<["/", "-"], "inputresource:">, HelpText<"Extract manifest from a PE resource (file[;[#]id])">, MetaVarName<"file[;[#]id]">;
 def output_resource : Joined<["/", "-"], "outputresource:">, HelpText<"Not supported">, MetaVarName<"file">, Group<unsupported>;
 def output_resource_flag : Flag<["/", "-"], "outputresource">, Alias<output_resource>, HelpText<"Not supported">, Group<unsupported>;
 def update_resource : Joined<["/", "-"], "updateresource:">, HelpText<"Not supported">, MetaVarName<"file">, Group<unsupported>;
