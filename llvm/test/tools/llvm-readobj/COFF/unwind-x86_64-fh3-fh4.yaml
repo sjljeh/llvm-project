@@ -1,10 +1,68 @@
 # RUN: yaml2obj %s -o %t.obj
 # RUN: llvm-readobj --unwind %t.obj | FileCheck %s
 
-## Test decoding of Win64 /GS exception handler metadata:
-##   __GSHandlerCheck with HasAlignment (BaseRegOffset + Alignment)
+## Test decoding of Win64 C++ EH3 and /GS handler data:
+##   1. __GSHandlerCheck_EH (FuncInfo3 + UnwindMap3 + TryBlockMap3 + HandlerType3 + IPToState3 + GSHandlerData)
+##   2. __GSHandlerCheck with HasAlignment (BaseRegOffset + Alignment)
 
 # CHECK-LABEL: UnwindInformation [
+
+# CHECK:        StartAddress: fn_fh3_gs
+# CHECK:        Handler: __GSHandlerCheck_EH (0x70)
+# CHECK-NEXT:   HandlerData: $cppxdata$fn_fh3_gs (0x74)
+# CHECK-NEXT:   FuncInfo3 {
+# CHECK-NEXT:     MagicNumber: 0x19930522
+# CHECK-NEXT:     MaxState: 1
+# CHECK-NEXT:     UnwindMap: $stateUnwindMap$fn_fh3_gs (0x84)
+# CHECK-NEXT:     NumTryBlocks: 1
+# CHECK-NEXT:     TryBlockMap: $tryMap$fn_fh3_gs (0x8C)
+# CHECK-NEXT:     IPMapEntries: 1
+# CHECK-NEXT:     IPToStateMap: $ip2state$fn_fh3_gs (0x94)
+# CHECK-NEXT:     UnwindHelp: 56
+# CHECK-NEXT:     ESTypeList: 0x0
+# CHECK-NEXT:     EHFlags [ (0x5)
+# CHECK-NEXT:       EHs (0x1)
+# CHECK-NEXT:       NoExcept (0x4)
+# CHECK-NEXT:     ]
+# CHECK-NEXT:     UnwindMapEntries [
+# CHECK-NEXT:       Entry {
+# CHECK-NEXT:         State: 0
+# CHECK-NEXT:         ToState: -1
+# CHECK-NEXT:         Action: dtor_S (0xA8)
+# CHECK-NEXT:       }
+# CHECK-NEXT:     ]
+# CHECK-NEXT:     TryBlockMapEntries [
+# CHECK-NEXT:       TryBlock {
+# CHECK-NEXT:         TryLow: 0
+# CHECK-NEXT:         TryHigh: 0
+# CHECK-NEXT:         CatchHigh: 1
+# CHECK-NEXT:         NumCatches: 1
+# CHECK-NEXT:         HandlerArray: $handlerMap$fn_fh3_gs (0xBC)
+# CHECK-NEXT:         Handlers [
+# CHECK-NEXT:           Handler {
+# CHECK-NEXT:             Adjectives: 0x0
+# CHECK-NEXT:             Type: type_int (0xC4)
+# CHECK-NEXT:             CatchObjOffset: 0x28
+# CHECK-NEXT:             Handler: catch_fn_fh3_gs (0xCC)
+# CHECK-NEXT:             ParentFrameOffset: 0x38
+# CHECK-NEXT:           }
+# CHECK-NEXT:         ]
+# CHECK-NEXT:       }
+# CHECK-NEXT:     ]
+# CHECK-NEXT:     IPToStateEntries [
+# CHECK-NEXT:       Entry {
+# CHECK-NEXT:         IP: fn_fh3_gs +0x10 (0xD4)
+# CHECK-NEXT:         State: 0
+# CHECK-NEXT:       }
+# CHECK-NEXT:     ]
+# CHECK-NEXT:   }
+# CHECK-NEXT:   GSHandlerData {
+# CHECK-NEXT:     GSCookieOffset: 0xC0
+# CHECK-NEXT:     Flags [ (0x3)
+# CHECK-NEXT:       HasEHA (0x1)
+# CHECK-NEXT:       HasEHU (0x2)
+# CHECK-NEXT:     ]
+# CHECK-NEXT:   }
 
 # CHECK:        StartAddress: fn_gs_only
 # CHECK:        Handler: __GSHandlerCheck (0xE4)

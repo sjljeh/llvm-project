@@ -54,6 +54,8 @@ private:
                          ArrayRef<uint8_t> Data,
                          ArrayRef<uint8_t> SectionContents);
   void printGSHandlerData(ArrayRef<uint8_t> SectionContents, uint64_t Offset);
+  void printFuncInfo3(const Context &Ctx, const object::coff_section *Section,
+                      ArrayRef<uint8_t> SectionContents, uint64_t Offset);
   void printHandlerData(const Context &Ctx, const object::coff_section *Section,
                         ArrayRef<uint8_t> SectionContents, uint64_t LSDAOffset,
                         uint32_t HandlerRVA);
