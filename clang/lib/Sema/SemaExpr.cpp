@@ -9830,6 +9830,21 @@ static AssignConvertType checkPointerTypesForAssignment(Sema &S,
       return AssignConvertType::IncompatiblePointerSign;
     }
 
+    // Under MSVC compatibility in C mode, allow implicit conversion from
+    // 'T **' to 'void **' when 'T' is an object or incomplete type and inner
+    // pointee qualifiers are preserved (common in WDK out-parameter APIs).
+    if (S.getLangOpts().MSVCCompat && !S.getLangOpts().CPlusPlus &&
+        isa<PointerType>(lhptee) && isa<PointerType>(rhptee)) {
+      QualType LInner = cast<PointerType>(lhptee)->getPointeeType();
+      QualType RInner = cast<PointerType>(rhptee)->getPointeeType();
+      if (LInner->isVoidType() && RInner->isIncompleteOrObjectType() &&
+          LInner.getQualifiers().compatiblyIncludes(RInner.getQualifiers(),
+                                                    S.getASTContext()))
+        return ConvTy == AssignConvertType::Compatible
+                   ? AssignConvertType::MSCompatibleVoidPtrPtr
+                   : ConvTy;
+    }
+
     // If we are a multi-level pointer, it's possible that our issue is simply
     // one of qualification - e.g. char ** -> const char ** is not allowed. If
     // the eventual target type is the same and the pointers have the same
@@ -18289,6 +18304,9 @@ bool Sema::DiagnoseAssignmentResult(AssignConvertType ConvTy,
     }
     ConvHints.tryToFixConversion(SrcExpr, SrcType, DstType, *this);
     MayHaveConvFixit = true;
+    break;
+  case AssignConvertType::MSCompatibleVoidPtrPtr:
+    DiagKind = diag::ext_ms_typecheck_convert_pointer_to_void_pointer;
     break;
   case AssignConvertType::IncompatiblePointer:
     if (Action == AssignmentAction::Passing_CFAudited) {

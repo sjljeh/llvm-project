@@ -705,6 +705,11 @@ enum class AssignConvertType {
   /// are not compatible, but we accept them as an extension.
   IncompatiblePointer,
 
+  /// MSCompatibleVoidPtrPtr - Under -fms-compatibility in C mode, the
+  /// assignment converts T** to void** (or const void**) as a Microsoft
+  /// extension.
+  MSCompatibleVoidPtrPtr,
+
   /// IncompatibleFunctionPointer - The assignment is between two function
   /// pointers types that are not compatible, but we accept them as an
   /// extension.
