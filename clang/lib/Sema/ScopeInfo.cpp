@@ -39,6 +39,7 @@ void FunctionScopeInfo::Clear() {
   FirstCXXOrObjCTryLoc = SourceLocation();
   FirstSEHTryLoc = SourceLocation();
   FirstVLALoc = SourceLocation();
+  CXXCatchHandlerDepth = 0;
   FoundImmediateEscalatingExpression = false;
 
   // Coroutine state

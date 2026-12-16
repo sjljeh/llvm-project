@@ -4437,6 +4437,18 @@ StmtResult Sema::BuildReturnStmt(SourceLocation ReturnLoc, Expr *RetValExp,
   return Result;
 }
 
+void Sema::ActOnStartOfCXXCatchHandler() {
+  if (auto *FSI = getCurFunction())
+    ++FSI->CXXCatchHandlerDepth;
+}
+
+void Sema::ActOnFinishOfCXXCatchHandler() {
+  if (auto *FSI = getCurFunction()) {
+    assert(FSI->CXXCatchHandlerDepth > 0 && "unbalanced catch handler depth");
+    --FSI->CXXCatchHandlerDepth;
+  }
+}
+
 StmtResult
 Sema::ActOnCXXCatchBlock(SourceLocation CatchLoc, Decl *ExDecl,
                          Stmt *HandlerBlock) {
