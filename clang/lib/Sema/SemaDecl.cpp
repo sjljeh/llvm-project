@@ -18069,6 +18069,31 @@ bool Sema::CheckEnumRedeclaration(SourceLocation EnumLoc, bool IsScoped,
       return true;
     }
   } else if (IsFixed != Prev->isFixed()) {
+    // Under MSVC compatibility, accept an unscoped enum redeclaration/definition
+    // that omits the fixed underlying type when the prior declaration specified
+    // 'int' (used by Windows WDK headers such as wdfrequest.h), as well as the
+    // reverse redeclaration (`enum E { A = 1 }; enum E : int;`) when the
+    // underlying type matches 'int'.
+    if (getLangOpts().MSVCCompat && !IsScoped) {
+      bool IsIntFixedCompat =
+          (!IsFixed && Prev->isFixed() &&
+           !Prev->getIntegerType()->isDependentType() &&
+           Context.hasSameUnqualifiedType(Prev->getIntegerType(),
+                                          Context.IntTy)) ||
+          (IsFixed && !Prev->isFixed() && !EnumUnderlyingTy.isNull() &&
+           !EnumUnderlyingTy->isDependentType() &&
+           Context.hasSameUnqualifiedType(EnumUnderlyingTy, Context.IntTy) &&
+           (Prev->getIntegerType().isNull() ||
+            (!Prev->getIntegerType()->isDependentType() &&
+             Context.hasSameUnqualifiedType(Prev->getIntegerType(),
+                                            Context.IntTy))));
+      if (IsIntFixedCompat) {
+        Diag(EnumLoc, diag::ext_ms_enum_redeclare_fixed_mismatch)
+            << Prev->isFixed();
+        Diag(Prev->getLocation(), diag::note_previous_declaration);
+        return false;
+      }
+    }
     Diag(EnumLoc, diag::err_enum_redeclare_fixed_mismatch)
       << Prev->isFixed();
     Diag(Prev->getLocation(), diag::note_previous_declaration);
@@ -18902,6 +18927,14 @@ Sema::ActOnTag(Scope *S, unsigned TagSpec, TagUseKind TUK, SourceLocation KWLoc,
                                      ScopedEnum, EnumUnderlyingTy,
                                      IsFixed, PrevEnum))
             return TUK == TagUseKind::Declaration ? PrevTagDecl : nullptr;
+          if (getLangOpts().MSVCCompat && !ScopedEnum && !IsFixed &&
+              PrevEnum->isFixed() &&
+              !PrevEnum->getIntegerType()->isDependentType() &&
+              Context.hasSameUnqualifiedType(PrevEnum->getIntegerType(),
+                                             Context.IntTy)) {
+            IsFixed = true;
+            EnumUnderlying = Context.IntTy.getTypePtr();
+          }
         }
 
         // C++11 [class.mem]p1:
