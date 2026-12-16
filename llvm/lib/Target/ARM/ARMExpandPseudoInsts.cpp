@@ -991,6 +991,8 @@ static MachineOperand getMovOperand(const MachineOperand &MO,
     return MachineOperand::CreateMCSymbol(MO.getMCSymbol(), TF);
   case MachineOperand::MO_JumpTableIndex:
     return MachineOperand::CreateJTI(MO.getIndex(), TF);
+  case MachineOperand::MO_MachineBasicBlock:
+    return MachineOperand::CreateMBB(MO.getMBB(), TF);
   default:
     return MachineOperand::CreateGA(MO.getGlobal(), MO.getOffset(), TF);
   }
@@ -2260,8 +2262,7 @@ bool ARMExpandPseudo::ExpandMI(MachineBasicBlock &MBB,
       return true;
     }
 
-    case ARM::CLEANUPRET:
-    case ARM::CATCHRET: {
+    case ARM::CLEANUPRET: {
       unsigned RetOpcode = STI->isThumb() ? ARM::tBX_RET : ARM::BX_RET;
       BuildMI(MBB, MBBI, MI.getDebugLoc(), TII->get(RetOpcode))
           .add(predOps(ARMCC::AL));

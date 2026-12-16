@@ -50,6 +50,12 @@ class ARMFunctionInfo : public MachineFunctionInfo {
   ///
   unsigned ArgRegsSaveSize = 0;
 
+  /// WinEHFixedObjectSize - Size of fixed Windows C++ EH slots (catch objects
+  /// and UnwindHelp) allocated immediately below incoming SP / ArgRegsSaveSize
+  /// so their displacements remain constant from EstablisherFrame even when
+  /// the stack is dynamically realigned.
+  unsigned WinEHFixedObjectSize = 0;
+
   /// ReturnRegsCount - Number of registers used up in the return.
   unsigned ReturnRegsCount = 0;
 
@@ -192,6 +198,9 @@ public:
 
   unsigned getArgRegsSaveSize() const { return ArgRegsSaveSize; }
   void setArgRegsSaveSize(unsigned s) { ArgRegsSaveSize = s; }
+
+  unsigned getWinEHFixedObjectSize() const { return WinEHFixedObjectSize; }
+  void setWinEHFixedObjectSize(unsigned s) { WinEHFixedObjectSize = s; }
 
   unsigned getReturnRegsCount() const { return ReturnRegsCount; }
   void setReturnRegsCount(unsigned s) { ReturnRegsCount = s; }

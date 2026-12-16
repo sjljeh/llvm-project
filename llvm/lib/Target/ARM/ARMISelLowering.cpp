@@ -12027,6 +12027,21 @@ ARMTargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
     llvm_unreachable("Unexpected instr type to insert");
   }
 
+  case ARM::CATCHRET: {
+    // Windows ARM32 __CxxFrameHandler3 expects the catch funclet to return the
+    // continuation address in r0. Materialize it before PEI inserts the
+    // epilogue and keep r0 live through CATCHRET.
+    MachineBasicBlock *TargetMBB = MI.getOperand(0).getMBB();
+    TargetMBB->setMachineBlockAddressTaken();
+    unsigned MovOpc = isThumb2 ? ARM::t2MOVi32imm : ARM::MOVi32imm;
+    BuildMI(*BB, MI, dl, TII->get(MovOpc), ARM::R0)
+        .addMBB(TargetMBB)
+        .add(predOps(ARMCC::AL));
+    MI.addOperand(MachineOperand::CreateReg(ARM::R0, /*IsDef=*/false,
+                                            /*IsImplicit=*/true));
+    return BB;
+  }
+
   // Thumb1 post-indexed loads are really just single-register LDMs.
   case ARM::tLDR_postidx: {
     MachineOperand Def(MI.getOperand(1));
@@ -22245,6 +22260,10 @@ bool ARMTargetLowering::canCreateUndefOrPoisonForTargetNode(
   }
   return TargetLowering::canCreateUndefOrPoisonForTargetNode(
       Op, DemandedElts, DAG, Kind, ConsiderFlags, Depth);
+}
+
+bool ARMTargetLowering::needsFixedCatchObjects() const {
+  return Subtarget->isTargetWindows();
 }
 
 bool ARMTargetLowering::isCheapToSpeculateCttz(Type *Ty) const {

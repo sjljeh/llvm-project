@@ -914,8 +914,11 @@ static void collectEHScopeMembers(
     }
 
     // Returns are boundaries where scope transfer can occur, don't follow
-    // successors.
-    if (Visiting->isEHScopeReturnBlock())
+    // successors. Check all terminators because Windows ARM32 places trailing
+    // SEH epilogue metadata pseudos after CATCHRET/CLEANUPRET.
+    if (Visiting->isEHScopeReturnBlock() ||
+        any_of(Visiting->terminators(),
+               [](const MachineInstr &MI) { return MI.isEHScopeReturn(); }))
       continue;
 
     append_range(Worklist, Visiting->successors());

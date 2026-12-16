@@ -135,9 +135,11 @@
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/CodeGen/TargetRegisterInfo.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
+#include "llvm/CodeGen/WinEHFuncInfo.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/CallingConv.h"
 #include "llvm/IR/DebugLoc.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Module.h"
 #include "llvm/MC/MCAsmInfo.h"
@@ -435,6 +437,7 @@ static MachineBasicBlock::iterator insertSEH(MachineBasicBlock::iterator MBBI,
   case ARM::t2ADDri:   // add.w r11, sp, #xx
   case ARM::t2ADDri12: // add.w r11, sp, #xx
   case ARM::t2MOVTi16: // movt  r4, #xx
+  case ARM::t2LDRi12:  // ldr.w r12, [sp] (pre-CSR stack probe)
   case ARM::tBL:       // bl __chkstk
     // These are harmless if used for just setting up a frame pointer,
     // but that frame pointer can't be relied upon for unwinding, unless
@@ -871,7 +874,40 @@ static int getMaxFPOffset(const ARMSubtarget &STI, const ARMFunctionInfo &AFI,
   }
   int FPCXTSaveSize =
       (STI.hasV8_1MMainlineOps() && AFI.isCmseNSEntryFunction()) ? 4 : 0;
-  return -FPCXTSaveSize - AFI.getArgRegsSaveSize() - MaxRegBytes;
+  return -FPCXTSaveSize - AFI.getArgRegsSaveSize() -
+         AFI.getWinEHFixedObjectSize() - MaxRegBytes;
+}
+
+static void emitWinCXXUnwindHelpInit(const ARMSubtarget &STI,
+                                     MachineFunction &MF,
+                                     MachineBasicBlock &MBB,
+                                     MachineBasicBlock::iterator MBBI,
+                                     const DebugLoc &dl,
+                                     const ARMBaseInstrInfo &TII,
+                                     bool IsFunclet, bool isARM) {
+  if (IsFunclet || !STI.isTargetWindows())
+    return;
+  if (WinEHFuncInfo *EHInfo = MF.getWinEHFuncInfo()) {
+    int UnwindHelpFI = EHInfo->UnwindHelpFrameIdx;
+    if (UnwindHelpFI != std::numeric_limits<int>::max()) {
+      unsigned MvnOpc = isARM ? ARM::MVNi : ARM::t2MVNi;
+      unsigned StrOpc = isARM ? ARM::STRi12 : ARM::t2STRi12;
+      BuildMI(MBB, MBBI, dl, TII.get(MvnOpc), ARM::R12)
+          .addImm(1)
+          .add(predOps(ARMCC::AL))
+          .add(condCodeOp());
+      BuildMI(MBB, MBBI, dl, TII.get(StrOpc))
+          .addReg(ARM::R12)
+          .addFrameIndex(UnwindHelpFI)
+          .addImm(0)
+          .add(predOps(ARMCC::AL));
+      BuildMI(MBB, MBBI, dl, TII.get(StrOpc))
+          .addReg(ARM::R12, RegState::Kill)
+          .addFrameIndex(UnwindHelpFI)
+          .addImm(4)
+          .add(predOps(ARMCC::AL));
+    }
+  }
 }
 
 static void emitEHRecoverFPSpill(const ARMFrameLowering &AFL,
@@ -942,7 +978,9 @@ void ARMFrameLowering::emitPrologue(MachineFunction &MF,
   bool isARM = !AFI->isThumbFunction();
   bool IsFunclet = MBB.isEHFuncletEntry();
   Align Alignment = STI.getFrameLowering()->getStackAlign();
-  unsigned ArgRegsSaveSize = IsFunclet ? 0 : AFI->getArgRegsSaveSize();
+  unsigned ArgRegsSaveSize =
+      IsFunclet ? 0
+                : (AFI->getArgRegsSaveSize() + AFI->getWinEHFixedObjectSize());
   unsigned NumBytes = MFI.getStackSize();
   const std::vector<CalleeSavedInfo> &CSI = MFI.getCalleeSavedInfo();
   int FPCXTSaveSize = 0;
@@ -989,6 +1027,7 @@ void ARMFrameLowering::emitPrologue(MachineFunction &MF,
       MF.setHasWinCFI(true);
     }
     emitEHRecoverFPSpill(*this, MF, MBB, MBBI, dl, TII, RegInfo, AFI, isARM);
+    emitWinCXXUnwindHelpInit(STI, MF, MBB, MBBI, dl, TII, IsFunclet, isARM);
     return;
   }
 
@@ -1047,12 +1086,35 @@ void ARMFrameLowering::emitPrologue(MachineFunction &MF,
     DefCFAOffsetCandidates.addInst(LastPush, FPCXTSaveSize, BeforeFPPush);
   }
 
-  // Allocate the vararg register save area.
+  // Allocate the vararg register save area and any fixed Windows C++ EH slots.
   if (ArgRegsSaveSize) {
-    emitSPUpdate(isARM, MBB, MBBI, dl, TII, -ArgRegsSaveSize,
-                 MachineInstr::FrameSetup);
-    LastPush = std::prev(MBBI);
-    DefCFAOffsetCandidates.addInst(LastPush, ArgRegsSaveSize, BeforeFPPush);
+    if (STI.isTargetWindows() && WindowsRequiresStackProbe(MF, ArgRegsSaveSize)) {
+      unsigned Remaining = ArgRegsSaveSize;
+      while (Remaining > 4092) {
+        emitSPUpdate(isARM, MBB, MBBI, dl, TII, -4092,
+                     MachineInstr::FrameSetup);
+        LastPush = std::prev(MBBI);
+        DefCFAOffsetCandidates.addInst(LastPush, 4092, BeforeFPPush);
+        BuildMI(MBB, MBBI, dl, TII.get(isARM ? ARM::LDRi12 : ARM::t2LDRi12),
+                ARM::R12)
+            .addReg(ARM::SP)
+            .addImm(0)
+            .add(predOps(ARMCC::AL))
+            .setMIFlag(MachineInstr::FrameSetup);
+        Remaining -= 4092;
+      }
+      if (Remaining) {
+        emitSPUpdate(isARM, MBB, MBBI, dl, TII, -(int)Remaining,
+                     MachineInstr::FrameSetup);
+        LastPush = std::prev(MBBI);
+        DefCFAOffsetCandidates.addInst(LastPush, Remaining, BeforeFPPush);
+      }
+    } else {
+      emitSPUpdate(isARM, MBB, MBBI, dl, TII, -ArgRegsSaveSize,
+                   MachineInstr::FrameSetup);
+      LastPush = std::prev(MBBI);
+      DefCFAOffsetCandidates.addInst(LastPush, ArgRegsSaveSize, BeforeFPPush);
+    }
   }
 
   // Move past area 1.
@@ -1281,7 +1343,8 @@ void ARMFrameLowering::emitPrologue(MachineFunction &MF,
     // Offset from SP immediately after the push which saved the FP to the FP
     // save slot.
     int64_t FPOffsetAfterPush;
-    unsigned ParentArgRegsSaveSize = AFI->getArgRegsSaveSize();
+    unsigned ParentArgRegsSaveSize =
+        AFI->getArgRegsSaveSize() + AFI->getWinEHFixedObjectSize();
     switch (FramePtrSpillArea) {
     case SpillArea::GPRCS1:
       FPPushInst = GPRCS1Push;
@@ -1463,6 +1526,10 @@ void ARMFrameLowering::emitPrologue(MachineFunction &MF,
   // checks for hasVarSizedObjects.
   if (!IsFunclet && MFI.hasVarSizedObjects())
     AFI->setShouldRestoreSPFromFP(true);
+
+  // Initialize the 8-byte __CxxFrameHandler3 UnwindHelp slot to -2 (-2, -2)
+  // in the parent function after frame setup completes.
+  emitWinCXXUnwindHelpInit(STI, MF, MBB, MBBI, dl, TII, IsFunclet, isARM);
 }
 
 unsigned
@@ -1508,7 +1575,9 @@ void ARMFrameLowering::emitEpilogue(MachineFunction &MF,
 
   // Amount of stack space we reserved next to incoming args for either
   // varargs registers or stack arguments in tail calls made by this function.
-  unsigned ReservedArgStack = IsFunclet ? 0 : AFI->getArgRegsSaveSize();
+  unsigned ReservedArgStack =
+      IsFunclet ? 0
+                : (AFI->getArgRegsSaveSize() + AFI->getWinEHFixedObjectSize());
 
   // How much of the stack used by incoming arguments this function is expected
   // to restore in this particular epilogue.
@@ -1717,9 +1786,9 @@ int ARMFrameLowering::ResolveFrameIndexReference(const MachineFunction &MF,
     if (isFixed) {
       FrameReg = RegInfo->getFrameRegister(MF);
       Offset = FPOffset;
-    } else if (hasMovingSP) {
+    } else if (hasMovingSP || MF.hasEHFunclets()) {
       assert(RegInfo->hasBasePointer(MF) &&
-             "VLAs and dynamic stack alignment, but missing base pointer!");
+             "VLAs/funclets and dynamic stack alignment, but missing base pointer!");
       FrameReg = RegInfo->getBaseRegister();
       Offset -= SPAdj;
     }
@@ -1744,7 +1813,7 @@ int ARMFrameLowering::ResolveFrameIndexReference(const MachineFunction &MF,
           return FPOffset;
         }
       }
-    } else if (AFI->isThumbFunction()) {
+    } else if (!MF.hasEHFunclets() && AFI->isThumbFunction()) {
       // Prefer SP to base pointer, if the offset is suitably aligned and in
       // range as the effective range of the immediate offset is bigger when
       // basing off SP.
@@ -1758,7 +1827,8 @@ int ARMFrameLowering::ResolveFrameIndexReference(const MachineFunction &MF,
         FrameReg = RegInfo->getFrameRegister(MF);
         return FPOffset;
       }
-    } else if (Offset > (FPOffset < 0 ? -FPOffset : FPOffset)) {
+    } else if (!MF.hasEHFunclets() &&
+               Offset > (FPOffset < 0 ? -FPOffset : FPOffset)) {
       // Otherwise, use SP or FP, whichever is closer to the stack slot.
       FrameReg = RegInfo->getFrameRegister(MF);
       return FPOffset;
@@ -2405,7 +2475,12 @@ bool ARMFrameLowering::restoreCalleeSavedRegisters(
   ARMFunctionInfo *AFI = MF.getInfo<ARMFunctionInfo>();
   const ARMBaseRegisterInfo *RegInfo = STI.getRegisterInfo();
 
-  bool isVarArg = AFI->getArgRegsSaveSize() > 0;
+  bool isWinCXXEH =
+      STI.isTargetWindows() && MF.getFunction().hasPersonalityFn() &&
+      classifyEHPersonality(MF.getFunction().getPersonalityFn()) ==
+          EHPersonality::MSVC_CXX;
+  bool isVarArg = AFI->getArgRegsSaveSize() > 0 ||
+                  AFI->getWinEHFixedObjectSize() > 0 || isWinCXXEH;
   unsigned NumAlignedDPRCS2Regs = AFI->getNumAlignedDPRCS2Regs();
   ARMSubtarget::PushPopSplitVariation PushPopSplit =
       STI.getPushPopSplitVariation(MF);
@@ -3428,6 +3503,43 @@ void ARMFrameLowering::processFunctionBeforeFrameFinalized(
     MachineFunction &MF, RegScavenger *RS) const {
   TargetFrameLowering::processFunctionBeforeFrameFinalized(MF, RS);
   updateLRRestored(MF);
+
+  // Allocate fixed catch object slots and the 8-byte UnwindHelp slot required
+  // by __CxxFrameHandler3 on Windows ARM32 (including funclet-free noexcept
+  // functions) immediately below ArgRegsSaveSize so their offsets from
+  // EstablisherFrame (entry SP) remain constant even under stack realignment.
+  if (STI.isTargetWindows() && MF.getFunction().hasPersonalityFn() &&
+      classifyEHPersonality(MF.getFunction().getPersonalityFn()) ==
+          EHPersonality::MSVC_CXX) {
+    if (WinEHFuncInfo *EHInfo = MF.getWinEHFuncInfo()) {
+      ARMFunctionInfo *AFI = MF.getInfo<ARMFunctionInfo>();
+      MachineFrameInfo &MFI = MF.getFrameInfo();
+      int64_t BaseOffset = AFI->getArgRegsSaveSize();
+      int64_t CurrentOffset = BaseOffset;
+      for (WinEHTryBlockMapEntry &TBME : EHInfo->TryBlockMap) {
+        for (WinEHHandlerType &H : TBME.HandlerArray) {
+          int FrameIndex = H.CatchObj.FrameIndex;
+          if (FrameIndex != INT_MAX && MFI.getObjectOffset(FrameIndex) == 0) {
+            Align ObjAlign = std::min(MFI.getObjectAlign(FrameIndex), Align(8));
+            MFI.setObjectAlignment(FrameIndex, ObjAlign);
+            CurrentOffset = alignTo(CurrentOffset, ObjAlign.value());
+            CurrentOffset += MFI.getObjectSize(FrameIndex);
+            MFI.setObjectOffset(FrameIndex, -CurrentOffset);
+          }
+        }
+      }
+      if (EHInfo->UnwindHelpFrameIdx == std::numeric_limits<int>::max()) {
+        CurrentOffset = alignTo(CurrentOffset, 8);
+        CurrentOffset += 8;
+        int UnwindHelpFI =
+            MFI.CreateFixedObject(8, -CurrentOffset, /*IsImmutable=*/false);
+        MFI.setObjectAlignment(UnwindHelpFI, Align(8));
+        EHInfo->UnwindHelpFrameIdx = UnwindHelpFI;
+      }
+      CurrentOffset = alignTo(CurrentOffset, 8);
+      AFI->setWinEHFixedObjectSize(CurrentOffset - BaseOffset);
+    }
+  }
 }
 
 void ARMFrameLowering::getCalleeSaves(const MachineFunction &MF,
