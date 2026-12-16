@@ -171,6 +171,9 @@ private:
 
   // Convert resource files and potentially merge input resource object
   // trees into one resource tree.
+  // Merge collected .cormeta/.winmdobj metadata into a .winmd file (/WINMD).
+  void emitWinMD(const llvm::opt::InputArgList &args);
+
   void convertResources();
 
   void maybeExportMinGWSymbols(const llvm::opt::InputArgList &args);

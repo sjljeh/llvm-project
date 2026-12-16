@@ -1,0 +1,316 @@
+# RUN: split-file %s %t.dir && cd %t.dir
+# RUN: yaml2obj a.yaml -o a.obj
+# RUN: yaml2obj b.yaml -o b.obj
+# RUN: yaml2obj undef.yaml -o undef.obj
+# RUN: yaml2obj plain.yaml -o plain.obj
+# RUN: %python decode_keys.py
+# RUN: echo "not-a-valid-snk-key" > corrupt.snk
+
+# 1. Default (no /WINMD): does NOT emit a .winmd even with .cormeta and /WINMDFILE.
+# RUN: rm -f default.dll default.winmd noemit.winmd
+# RUN: lld-link /dll /noentry /nodefaultlib /out:default.dll /winmdfile:noemit.winmd a.obj b.obj
+# RUN: test -f default.dll
+# RUN: not test -f default.winmd
+# RUN: not test -f noemit.winmd
+
+# 2. /WINMD:NO suppresses .winmd output (and overrides earlier /WINMD).
+# RUN: rm -f nowinmd.dll nowinmd.winmd
+# RUN: lld-link /dll /noentry /nodefaultlib /out:nowinmd.dll /winmd /winmd:no a.obj b.obj
+# RUN: test -f nowinmd.dll
+# RUN: not test -f nowinmd.winmd
+
+# 3. /WINMD links native DLL AND merges both #- (v4.0.30319) and #~ (WindowsRuntime 1.4)
+#    .cormeta sections into canonical compressed #~ WindowsRuntime 1.4 PE32 <out_stem>.winmd.
+# RUN: rm -f merged.dll merged.winmd
+# RUN: lld-link /dll /noentry /nodefaultlib /out:merged.dll /winmd a.obj b.obj
+# RUN: test -f merged.dll
+# RUN: test -f merged.winmd
+# RUN: llvm-readobj --file-headers --sections merged.winmd | FileCheck --check-prefix=WINMD-HDR %s
+# RUN: %python -c "import pathlib; d=pathlib.Path('merged.winmd').read_bytes(); print(b'BSJB' in d, b'WindowsRuntime 1.4' in d, b'#~\x00\x00' in d, b'Greeter' in d, b'Multiplier' in d, b'merged' in d)" | FileCheck --check-prefix=WINMD-BODY %s
+
+# WINMD-HDR: Format: COFF-i386
+# WINMD-HDR: Machine: IMAGE_FILE_MACHINE_I386
+# WINMD-HDR: CLRRuntimeHeaderRVA: 0x1000
+# WINMD-HDR: CLRRuntimeHeaderSize: 0x48
+# WINMD-HDR: Name: .text
+
+# WINMD-BODY: True True True True True True
+
+# 4. /WINMD:ONLY skips native PE/DLL linking (ignores unresolved native symbols & missing entry)
+#    and writes only the merged .winmd to /WINMDFILE.
+# RUN: rm -f notcreated.dll only.winmd
+# RUN: lld-link /out:notcreated.dll /winmd:only /winmdfile:only.winmd undef.obj b.obj
+# RUN: not test -f notcreated.dll
+# RUN: test -f only.winmd
+# RUN: llvm-readobj --file-headers only.winmd | FileCheck --check-prefix=WINMD-ONLY %s
+# WINMD-ONLY: Machine: IMAGE_FILE_MACHINE_I386
+# WINMD-ONLY: CLRRuntimeHeaderRVA: 0x1000
+
+# 5. Strong-name signing with real 1024-bit and 2048-bit RSA keys, plus
+#    /WINMDDELAYSIGN with a public-key-only blob.
+# RUN: rm -f signed1024.dll signed1024.winmd signed2048.dll signed2048.winmd delay1024.dll delay1024.winmd
+# RUN: lld-link /dll /noentry /nodefaultlib /out:signed1024.dll /winmd /winmdfile:signed1024.winmd \
+# RUN:   /winmdkeyfile:key1024.snk a.obj
+# RUN: lld-link /dll /noentry /nodefaultlib /out:signed2048.dll /winmd /winmdfile:signed2048.winmd \
+# RUN:   /winmdkeyfile:key2048.snk a.obj
+# RUN: lld-link /dll /noentry /nodefaultlib /out:delay1024.dll /winmd /winmdfile:delay1024.winmd \
+# RUN:   /winmddelaysign /winmdkeyfile:pub1024.snk a.obj
+# RUN: %python verify_sn.py signed1024.winmd pub1024.snk key1024.snk 128 1 | FileCheck --check-prefix=SN1024 %s
+# RUN: %python verify_sn.py signed2048.winmd pub2048.snk key2048.snk 256 1 | FileCheck --check-prefix=SN2048 %s
+# RUN: %python verify_sn.py delay1024.winmd pub1024.snk key1024.snk 128 0 | FileCheck --check-prefix=DELAY1024 %s
+# SN1024: OK flags=0x9 sig_len=128 pub_embedded=True priv_leaked=False rsa_valid=True checksum_nonzero=True
+# SN2048: OK flags=0x9 sig_len=256 pub_embedded=True priv_leaked=False rsa_valid=True checksum_nonzero=True
+# DELAY1024: OK flags=0x1 sig_len=128 pub_embedded=True priv_leaked=False rsa_valid=False checksum_nonzero=False
+
+# 6. Plain native object without .cormeta + /WINMD succeeds without creating a .winmd.
+# RUN: rm -f plain.dll plain.winmd
+# RUN: lld-link /dll /noentry /nodefaultlib /out:plain.dll /winmd plain.obj
+# RUN: test -f plain.dll
+# RUN: not test -f plain.winmd
+
+# 7. Missing /WINMDKEYFILE, corrupt key, pubkey-only without /WINMDDELAYSIGN,
+#    /WINMDKEYCONTAINER, and invalid /WINMD:<arg> error cleanly.
+# RUN: not lld-link /dll /noentry /nodefaultlib /out:err1.dll /winmd /winmdkeyfile:missing.snk a.obj 2>&1 | \
+# RUN:   FileCheck --check-prefix=NOKEY %s
+# NOKEY: error: cannot open key file 'missing.snk'{{.*}}[LNK1256]
+
+# RUN: not lld-link /dll /noentry /nodefaultlib /out:err2.dll /winmd /winmdkeyfile:corrupt.snk a.obj 2>&1 | \
+# RUN:   FileCheck --check-prefix=BADKEY %s
+# BADKEY: error: LNK1256: Key file 'corrupt.snk' is invalid or corrupt
+
+# RUN: not lld-link /dll /noentry /nodefaultlib /out:err3.dll /winmd /winmdkeyfile:pub1024.snk a.obj 2>&1 | \
+# RUN:   FileCheck --check-prefix=PUBONLY %s
+# PUBONLY: error: LNK1256: Key file 'pub1024.snk' is missing the private key needed for signing
+
+# RUN: not lld-link /dll /noentry /nodefaultlib /out:err4.dll /winmd /winmdkeycontainer:TestCont a.obj 2>&1 | \
+# RUN:   FileCheck --check-prefix=KEYCONT %s
+# KEYCONT: error: /WINMDKEYCONTAINER is not supported; use /WINMDKEYFILE instead
+
+# RUN: not lld-link /dll /noentry /nodefaultlib /out:err5.dll /winmd:bogus a.obj 2>&1 | \
+# RUN:   FileCheck --check-prefix=BADARG %s
+# BADARG: error: /winmd: invalid argument: bogus
+
+#--- a.yaml
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_AMD64
+  Characteristics: []
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     C3
+  - Name:            .cormeta
+    Characteristics: [ IMAGE_SCN_LNK_INFO ]
+    Alignment:       1
+    SectionData:     42534A4201000100000000000C00000076342E302E33303331390000000005006C00000060000000232D0000CC0000002400000023537472696E677300000000F00000000400000023555300F4000000100000002347554944000000040100000400000023426C6F62000000000000000200000105000000010000000000000000000000010000000200000001000000000001000100000000000000000009000000000001000100014100001A00120000000100010004800000FF00FF00FF00FF000002000000000700000000612E6F626A0041003C4D6F64756C653E00436F6E746F736F0047726565746572000000000000000102030405060708090A0B0C0D0E0F1000000000
+symbols:
+  - Name:            fn_a
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...
+
+#--- b.yaml
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_AMD64
+  Characteristics: []
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     C3
+  - Name:            .cormeta
+    Characteristics: [ IMAGE_SCN_LNK_INFO ]
+    Alignment:       1
+    SectionData:     42534A4201000100000000001400000057696E646F777352756E74696D6520312E340000000005007400000060000000237E0000D40000002800000023537472696E677300000000FC000000040000002355530000010000100000002347554944000000100100000400000023426C6F62000000000000000200000105000000010000000500000001000000010000000200000001000000000001000100000000000000000009000000000001000100014100001A00120000000100010004800000FF00FF00FF00FF000002000000000700000000622E6F626A0042003C4D6F64756C653E00436F6E746F736F004D756C7469706C69657200000000000000000102030405060708090A0B0C0D0E0F1000000000
+symbols:
+  - Name:            fn_b
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...
+
+#--- undef.yaml
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_AMD64
+  Characteristics: []
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     E800000000C3
+    Relocations:
+      - VirtualAddress:  1
+        SymbolName:      undef_native_fn
+        Type:            IMAGE_REL_AMD64_REL32
+  - Name:            .cormeta
+    Characteristics: [ IMAGE_SCN_LNK_INFO ]
+    Alignment:       1
+    SectionData:     42534A4201000100000000000C00000076342E302E33303331390000000005006C00000060000000232D0000CC0000002400000023537472696E677300000000F00000000400000023555300F4000000100000002347554944000000040100000400000023426C6F62000000000000000200000105000000010000000000000000000000010000000200000001000000000001000100000000000000000009000000000001000100014100001A00120000000100010004800000FF00FF00FF00FF000002000000000700000000612E6F626A0041003C4D6F64756C653E00436F6E746F736F0047726565746572000000000000000102030405060708090A0B0C0D0E0F1000000000
+symbols:
+  - Name:            fn_u
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            undef_native_fn
+    Value:           0
+    SectionNumber:   0
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...
+
+#--- plain.yaml
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_AMD64
+  Characteristics: []
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     C3
+symbols:
+  - Name:            fn_plain
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...
+
+#--- decode_keys.py
+import base64, pathlib
+
+KEYS = {
+    "key1024.snk": (
+        "BwIAAAAkAABSU0EyAAQAAAEAAQDtLIn5x+qZjd5eoZTpOhL4LxPu6K6n0EpUS5JQi5SyLGRF"
+        "T6pr+XGVN3SqVh5Y4CUw5K3J9TTYRbtDrsQLZPuGJDEoi0+ZU3POnyHHjdKZ7c6+nB0GNJaM"
+        "HgRIoWNosU2j9OgEtOiu8MZlXk6MjS56cFa/dvjery5gjMU5on94se/4ruOzFy+OLYnDEiOK"
+        "eBbeO8LfYn/Mb6u3R4SrinGdX0ehqZ02MIuILdmpFROpxma1tKKUXZTfcCuptBJaCs/jn5rn"
+        "pom4vSdaYYbXZ1ObZqdFtzjj09bEvbgZttcsAl8jYJJX2qfrJNwuVllXXFepEYLZ5YK6Wda+"
+        "SHHYE3DbxZOF5TNg737N1Wx8GY49jLoYq3CjBs1VxOd6cvs2pv97Goyu2prSVH3iNhLF2Nxe"
+        "1yhIqlxL4//qqvdS+pMmE3NKeB6cFd6Z8Jhej1ve4prmbGELr8CWZDPpfzOxmJZTDuO5i9RT"
+        "grdT47XkkMoquwiOt6uDfCeMnRQoWW7+P89iBPdRlCaTeNMU9i6JYfRyD0JxsF/sjV/wge82"
+        "kzWzdOkGMS2s4Y6mHbyBqYmYQAn7bcNr/JBNsH8nxYppdeUMAVWBEC0RBccWPTT17Qrt+9e0"
+        "vfgNHqM1QfgrON4RxJ9jLVITVrHpEbfKV9i49uFwimzRkOqQKUB+n0TrUxqb7yLiyR2KjY9q"
+        "kF+FF7dLaKgjtplCWPYSvn1ZWh9AqpKSUS2Wqc2gXCJQ+HS0puqTucduJizW31sN4FrLyZd3"
+        "h3o="
+    ),
+    "pub1024.snk": (
+        "ACQAAASAAACUAAAABgIAAAAkAABSU0ExAAQAAAEAAQDtLIn5x+qZjd5eoZTpOhL4LxPu6K6n"
+        "0EpUS5JQi5SyLGRFT6pr+XGVN3SqVh5Y4CUw5K3J9TTYRbtDrsQLZPuGJDEoi0+ZU3POnyHH"
+        "jdKZ7c6+nB0GNJaMHgRIoWNosU2j9OgEtOiu8MZlXk6MjS56cFa/dvjery5gjMU5on94sQ=="
+    ),
+    "key2048.snk": (
+        "BwIAAAAkAABSU0EyAAgAAAEAAQCF1M1DXI7yLpHwYOE+J/T/19JYWwDKwReJzY4csCkmEnzn"
+        "jRQOSmAtTFilLIdS9ity64R8rm3b06LJvm35PUh9a4+lFvZimJ8mNEp3iAA7Vl5gEmgDWP4a"
+        "HvTfOkZvPOKtmXMQKzXm9N22EjC9d1DadSNQSjELiueiyXHy7oGml4l1IUIvKx/S1pP7C4b9"
+        "xbS3TITnunXvftiOnyIsziDMmLrrXBov32CZ0XAkjzjDZAr1Pt8bLlxgFO1B3xUB3pbJNLEb"
+        "/CMepTUtO9lmAiBWzArd4swfTPCPvH9L+Ogwh0kd9ntcSF2KYimgkWR+5Hh0qR01KSG0ViLt"
+        "ivZ1N6bR1xFlvm4JIHQG8aREwM1lZS9H4BWs2sQrIs4DDNH1I3cRIjIMlXzsho2QaZRRqBcX"
+        "5Z5DIC93Zf2o22sRUr3ys1TY86v3X4k1NvUQNU3SfZbCc8VExzBA1JXSp5TuI0aqXmvgvnOM"
+        "7Macef+tH32zhzL+9r3bVZw2vSkUKSM7FvYDeVDQMgA+2YW2mfiluh297T6Bl1uHrCx8kHkT"
+        "SvYmeO7oZ7AbQdyNh813NMik4pB1yxmeJmYypNhCPLYUZ0akdCVKWMCJoV+UCsk8DOBo26n8"
+        "CZdz23DpmQZX7HY/u6zfrqoaLwS9EDt2AM0pObh7+ZNuOccUTT6KLlrYOzkY2t2QmATBfyHG"
+        "qY8sJA4XvaArr44W6XsxLCQqgyxO3Ri027RVZTqvNEBZ6oe8TumL3H5gchl+9MOITk4OGzVa"
+        "xSnu5BvaR875g/BwLLao7U5BtxmckzQ2Q5yZtqWHMVGySSSoXYkqzhCpxdkxMMMC9rQri9fz"
+        "TRf6Vf38TEWAj+p4wRT3U1Oc/qaS2TxqZu1dcUW8UYRKcf72Rt8aK4U7rYX9qd0EiSHzf8E6"
+        "bZAYndNlMjsBIA/CwIg2suLT8huxPs3OK17/6AG+QGPbFRo8/unWjLuZtlTC4gaz7YXBFcaE"
+        "1LGnT2LR9+gQMazYEkkb4PFSixZbvtq341VKgDYA/kwD4DeDVGGX0gicUnYwijvLsfWUzjLf"
+        "q2DtChZi1itIsOyhLYN5XJ1g7ChX1ITpItHQEb7xco2vBQyoATFinhUAXzMF9XLwnBHpMhP0"
+        "9XIQJ1OjDbibKq/4G/qkkpP2rkwyujONLR/hCw9Po1mNZB20sR+VgzkJxhjCMbx07HShQ43y"
+        "AIOE5i43GMtqTyvPijzMXP3qbIMA70peZtsRdUhe+mEMuybREJmD0Sr1QE526Pt1K/WYsBgA"
+        "TKYfTy7u9WWPWiu/7GSxQFXqRyAdxoDy8ZBw6wWGmiiZQoQJ0ATcBNXoGDTgfx5/suicHAR/"
+        "bYzaDASXj4CGSa6QLe4Xt4IkehpOff2JGNuONA1aPPcHRTE2qtue2Fmrhb5sLctf0Kz+6k14"
+        "kZMiEnpHU9UKaYJHirc7ouw9URz9dOjSTGxTtUOUriMCyU/jo8Pt5M3usG771pGDASqNZwPE"
+        "7dBNZVD/Tbf/YhRsu76Fk/I3yzd3g20B9kGHMgdb/f0mhWk26c4="
+    ),
+    "pub2048.snk": (
+        "ACQAAASAAAAUAQAABgIAAAAkAABSU0ExAAgAAAEAAQCF1M1DXI7yLpHwYOE+J/T/19JYWwDK"
+        "wReJzY4csCkmEnznjRQOSmAtTFilLIdS9ity64R8rm3b06LJvm35PUh9a4+lFvZimJ8mNEp3"
+        "iAA7Vl5gEmgDWP4aHvTfOkZvPOKtmXMQKzXm9N22EjC9d1DadSNQSjELiueiyXHy7oGml4l1"
+        "IUIvKx/S1pP7C4b9xbS3TITnunXvftiOnyIsziDMmLrrXBov32CZ0XAkjzjDZAr1Pt8bLlxg"
+        "FO1B3xUB3pbJNLEb/CMepTUtO9lmAiBWzArd4swfTPCPvH9L+Ogwh0kd9ntcSF2KYimgkWR+"
+        "5Hh0qR01KSG0ViLtivZ1N6bR"
+    ),
+}
+for name, b64 in KEYS.items():
+    pathlib.Path(name).write_bytes(base64.b64decode(b64))
+
+#--- verify_sn.py
+import hashlib, pathlib, struct, sys
+
+pe_path, pub_path, priv_path, exp_sig_len, exp_signed = (
+    sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
+)
+pe = pathlib.Path(pe_path).read_bytes()
+pub = pathlib.Path(pub_path).read_bytes()
+priv = pathlib.Path(priv_path).read_bytes()
+
+pe_off = struct.unpack_from("<I", pe, 0x3C)[0]
+coff_off = pe_off + 4
+num_sec = struct.unpack_from("<H", pe, coff_off + 2)[0]
+opt_sz = struct.unpack_from("<H", pe, coff_off + 16)[0]
+opt_off = coff_off + 20
+checksum = struct.unpack_from("<I", pe, opt_off + 64)[0]
+sec_table_off = opt_off + opt_sz
+sec_table_end = sec_table_off + num_sec * 40
+cor_rva = struct.unpack_from("<I", pe, opt_off + 96 + 14 * 8)[0]
+
+def rva_to_off(rva):
+    for s in range(num_sec):
+        h = sec_table_off + s * 40
+        vsz, va, rsz, rp = struct.unpack_from("<IIII", pe, h + 8)
+        if va <= rva < va + max(vsz, rsz):
+            return rp + (rva - va)
+    raise RuntimeError("unmapped RVA")
+
+cor_off = rva_to_off(cor_rva)
+cor_flags = struct.unpack_from("<I", pe, cor_off + 16)[0]
+sn_rva, sn_size = struct.unpack_from("<II", pe, cor_off + 32)
+sn_off = rva_to_off(sn_rva)
+
+# Check PublicKeyBlob embedded and PrivateKey (Prime1) NOT leaked!
+pub_embedded = pub in pe
+priv_leaked = priv[20 + exp_sig_len : 20 + exp_sig_len + 32] in pe
+
+# Compute ECMA-335 II.25.3.3.2 PE SHA-1 hash and verify s^e mod n == EM.
+hdr = bytearray(pe[:sec_table_end])
+hdr[opt_off + 64 : opt_off + 68] = b"\x00" * 4
+hdr[opt_off + 96 + 4 * 8 : opt_off + 96 + 4 * 8 + 8] = b"\x00" * 8
+h = hashlib.sha1(hdr)
+for s in range(num_sec):
+    sh = sec_table_off + s * 40
+    rsz, rp = struct.unpack_from("<II", pe, sh + 16)
+    beg, end = rp, rp + rsz
+    if sn_off + sn_size <= beg or sn_off >= end:
+        h.update(pe[beg:end])
+    else:
+        if sn_off > beg:
+            h.update(pe[beg:sn_off])
+        if sn_off + sn_size < end:
+            h.update(pe[sn_off + sn_size : end])
+digest = h.digest()
+asn1 = bytes([0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2B, 0x0E, 0x03, 0x02, 0x1A, 0x05, 0x00, 0x04, 0x14])
+em = b"\x00\x01" + b"\xff" * (exp_sig_len - 38) + b"\x00" + asn1 + digest
+
+pub_exp = struct.unpack_from("<I", pub, 28)[0]
+mod = int.from_bytes(pub[32 : 32 + exp_sig_len], "little")
+sig = int.from_bytes(pe[sn_off : sn_off + sn_size], "little")
+recovered = pow(sig, pub_exp, mod).to_bytes(exp_sig_len, "big")
+rsa_valid = (recovered == em)
+
+print(
+    f"OK flags={hex(cor_flags)} sig_len={sn_size} pub_embedded={pub_embedded} "
+    f"priv_leaked={priv_leaked} rsa_valid={rsa_valid} checksum_nonzero={checksum != 0}"
+)

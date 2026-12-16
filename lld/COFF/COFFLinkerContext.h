@@ -64,6 +64,8 @@ public:
   std::vector<ImportFile *> importFileInstances;
   std::vector<ArchiveFile *> archiveFileInstances;
   bool hadUnresolvedSymbol = false;
+  // Raw .cormeta metadata payloads collected for /WINMD merging.
+  std::vector<llvm::ArrayRef<uint8_t>> cormetaBlobs;
   std::int64_t consumedInputsSize = 0;
 
   // When .tls is merged into another section, section-relative relocations
