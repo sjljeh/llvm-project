@@ -123,12 +123,27 @@ bool evalDataExpr(ArmAsmParserImpl &P, StringRef ExprStr,
   return false;
 }
 
+bool isValueInWidthRange(int64_t Val, unsigned Width) {
+  if (Width >= 8)
+    return true;
+  unsigned Bits = Width * 8;
+  return isIntN(Bits, Val) || isUIntN(Bits, static_cast<uint64_t>(Val));
+}
+
 bool emitAlignedDataHeader(ArmAsmParserImpl &P, StringRef Label,
                            unsigned AlignBytes, bool Aligned) {
-  P.checkForValidSection();
-  if (Aligned && AlignBytes > 1 && !P.IsPass1)
-    P.getStreamer().emitValueToAlignment(Align(AlignBytes), 0);
+  P.ensureSectionEmitted();
+  if (Aligned && AlignBytes > 1) {
+    uint64_t &Off = P.AreaOffsets[P.CurAreaCanonicalKey];
+    Off = alignTo(Off, AlignBytes);
+    if (!P.IsPass1)
+      P.getStreamer().emitValueToAlignment(Align(AlignBytes), 0);
+  }
   P.emitLabelIfPresent(Label);
+  if (!P.IsPass1) {
+    P.CurLinePCSym = P.getContext().createTempSymbol();
+    P.getStreamer().emitLabel(P.CurLinePCSym);
+  }
   return false;
 }
 
@@ -151,9 +166,6 @@ bool handleArea(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
   bool HasReadOnly = false;
   bool HasReadWrite = false;
   bool HasNoInit = false;
-  bool HasPData = false;
-  bool HasThumb = false;
-  bool HasArm = false;
   bool HasAlign = false;
   unsigned AlignLog2 = P.Opts.Is64Bit ? 3 : 2;
   std::string AssocSpec;
@@ -176,14 +188,11 @@ bool handleArea(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
     } else if (U == "NOINIT") {
       HasNoInit = true;
     } else if (U == "PDATA") {
-      HasPData = true;
       HasData = true;
       HasReadOnly = true;
     } else if (U == "THUMB") {
-      HasThumb = true;
       HasCode = true;
     } else if (U == "ARM") {
-      HasArm = true;
       HasCode = true;
     } else if (U == "CODEALIGN" || U == "ZEROALIGN" || U == "COMDEF" ||
                U == "COMMON" || U == "ENTRY" || U == "NOALLOC") {
@@ -203,9 +212,11 @@ bool handleArea(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
   }
 
   // Re-entering an already-created AREA reuses its exact MCSectionCOFF.
-  if (!P.IsPass1)
+  if (!P.IsPass1 && P.CurSectionSwitched)
     P.getTargetParser().flushPendingInstructions(P.getStreamer());
   P.LastEmitSym = nullptr;
+  P.LastEmitSize = 0;
+  P.CurLinePCSym = nullptr;
   P.CurLocalScopeID++;
   P.CurRoutineName.clear();
   auto ExistingIt = P.Areas.find(CanonicalKey);
@@ -218,42 +229,23 @@ bool handleArea(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
     }
     P.CurSection = Rec.Section;
     P.CurAreaName = SecName;
+    P.CurAreaCanonicalKey = CanonicalKey;
     P.CurAreaIsCode = Rec.IsCode;
     P.CurAreaNoInit = Rec.NoInit;
     P.CurAreaAlignLog2 = Rec.AlignLog2;
-    if (!P.IsPass1 && Rec.Section) {
-      P.getStreamer().switchSection(Rec.Section);
-      if (!P.Opts.Is64Bit && (HasThumb || HasArm)) {
-        bool WantThumb = HasThumb;
-        if (WantThumb != P.CurThumbMode) {
-          P.CurThumbMode = WantThumb;
-          P.ActiveLexerStorage = "\n";
-          P.getLexer().setBuffer(StringRef(P.ActiveLexerStorage), nullptr,
-                                 true);
-          P.getLexer().Lex();
-          P.getTargetParser().parseDirective(
-              AsmToken(AsmToken::Identifier, WantThumb ? ".thumb" : ".arm"));
-        }
-      }
-    }
+    P.CurSectionSwitched = false;
     return false;
   }
 
   // Default AREA type if neither CODE nor DATA was given.
-  if (!HasCode && !HasData) {
-    if (HasPData || !AssocSpec.empty())
-      HasData = true;
-    else
-      HasData = true;
-  }
+  if (!HasCode && !HasData)
+    HasData = true;
   if (!HasReadOnly && !HasReadWrite) {
     if (HasCode)
       HasReadOnly = true;
     else
       HasReadWrite = true;
   }
-  if (!HasAlign && HasCode)
-    AlignLog2 = P.Opts.Is64Bit ? 2 : 2;
 
   unsigned Chars = COFF::IMAGE_SCN_MEM_READ;
   if (HasCode) {
@@ -266,28 +258,33 @@ bool handleArea(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
   if (HasReadWrite && !HasReadOnly)
     Chars |= COFF::IMAGE_SCN_MEM_WRITE;
 
-  MCSectionCOFF *Sec = nullptr;
+  std::string AssocComdat;
   if (!AssocSpec.empty()) {
-    std::string AssocSecName, AssocComdat, AssocKey;
+    std::string AssocSecName, AssocKey;
     if (!parseAreaSpec(AssocSpec, AssocSecName, AssocComdat, AssocKey) ||
         AssocComdat.empty())
       return P.emitArmError(
           2084, "improper line syntax; usage: <section_name>{<Comdat_Symbol>}");
-
     Chars |= COFF::IMAGE_SCN_LNK_COMDAT;
-    unsigned UID = P.NextAreaUniqueID++;
-    Sec = P.getContext().getCOFFSection(
-        SecName, Chars, AssocComdat, COFF::IMAGE_COMDAT_SELECT_ASSOCIATIVE,
-        UID);
   } else if (!ComdatKey.empty()) {
     Chars |= COFF::IMAGE_SCN_LNK_COMDAT;
-    Sec = P.getContext().getCOFFSection(
-        SecName, Chars, ComdatKey, COFF::IMAGE_COMDAT_SELECT_NODUPLICATES);
-  } else {
-    Sec = P.getContext().getCOFFSection(SecName, Chars);
   }
 
-  Sec->setAlignment(Align(1ULL << AlignLog2));
+  MCSectionCOFF *Sec = nullptr;
+  if (!P.IsPass1) {
+    if (!AssocComdat.empty()) {
+      unsigned UID = P.NextAreaUniqueID++;
+      Sec = P.getContext().getCOFFSection(
+          SecName, Chars, AssocComdat, COFF::IMAGE_COMDAT_SELECT_ASSOCIATIVE,
+          UID);
+    } else if (!ComdatKey.empty()) {
+      Sec = P.getContext().getCOFFSection(
+          SecName, Chars, ComdatKey, COFF::IMAGE_COMDAT_SELECT_NODUPLICATES);
+    } else {
+      Sec = P.getContext().getCOFFSection(SecName, Chars);
+    }
+    Sec->setAlignment(Align(1ULL << AlignLog2));
+  }
 
   ArmAsmParserImpl::AreaRecord Rec;
   Rec.Section = Sec;
@@ -299,24 +296,11 @@ bool handleArea(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
 
   P.CurSection = Sec;
   P.CurAreaName = SecName;
+  P.CurAreaCanonicalKey = CanonicalKey;
   P.CurAreaIsCode = HasCode;
   P.CurAreaNoInit = HasNoInit;
   P.CurAreaAlignLog2 = AlignLog2;
-
-  if (!P.IsPass1) {
-    P.getStreamer().switchSection(Sec);
-    if (!P.Opts.Is64Bit && (HasThumb || HasArm)) {
-      bool WantThumb = HasThumb;
-      if (WantThumb != P.CurThumbMode) {
-        P.CurThumbMode = WantThumb;
-        P.ActiveLexerStorage = "\n";
-        P.getLexer().setBuffer(StringRef(P.ActiveLexerStorage), nullptr, true);
-        P.getLexer().Lex();
-        P.getTargetParser().parseDirective(
-            AsmToken(AsmToken::Identifier, WantThumb ? ".thumb" : ".arm"));
-      }
-    }
-  }
+  P.CurSectionSwitched = false;
   return false;
 }
 
@@ -324,15 +308,22 @@ bool handleProc(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
   if (Label.empty())
     return P.emitArmError(2075, "PROC directive requires a label");
 
-  P.checkForValidSection();
+  P.ensureSectionEmitted();
   StringRef Name = unquoteArmAsmIdentifier(Label);
+  if (Name.empty())
+    return P.emitArmError(2075, "PROC directive requires a non-empty label");
   P.InProc = true;
   P.CurProcName = Name.str();
-
-  if (!P.IsPass1) {
+  P.DefinedLabels[Name] = true;
+  P.SymbolSizes.try_emplace(Name, 0);
+  if (P.IsPass1) {
+    P.Pass1LabelLocations[Name] = {P.CurAreaCanonicalKey,
+                                   P.AreaOffsets[P.CurAreaCanonicalKey]};
+  } else {
     MCSymbol *Sym = P.getContext().getOrCreateSymbol(Name);
+    bool IsGlobal =
+        P.ExportedSymbols.contains(Name) || P.Pass1ExportedSymbols.contains(Name);
     if (P.getContext().getTargetTriple().isOSBinFormatCOFF()) {
-      bool IsGlobal = P.ExportedSymbols.contains(Name);
       P.getStreamer().beginCOFFSymbolDef(Sym);
       P.getStreamer().emitCOFFSymbolStorageClass(
           IsGlobal ? COFF::IMAGE_SYM_CLASS_EXTERNAL
@@ -343,13 +334,13 @@ bool handleProc(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
     }
     P.getStreamer().emitLabel(Sym);
     if (P.DebugInfo)
-      P.DebugInfo->onProcBegin(Sym, Name, P.ExportedSymbols.contains(Name));
+      P.DebugInfo->onProcBegin(Sym, Name, IsGlobal);
   }
   return false;
 }
 
 bool handleEndp(ArmAsmParserImpl &P, StringRef Label) {
-  if (!Label.empty())
+  if (!Label.empty() && unquoteArmAsmIdentifier(Label) != P.CurProcName)
     P.emitLabelIfPresent(Label);
   if (!P.IsPass1 && P.DebugInfo)
     P.DebugInfo->onProcEnd();
@@ -386,6 +377,8 @@ bool handleExport(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
   }
 
   StringRef SymName = unquoteArmAsmIdentifier(SymToken);
+  if (SymName.empty())
+    return P.emitArmError(2075, "expected symbol name in EXPORT directive");
   bool IsWeak = false;
   if (!Attrs.empty()) {
     if (Attrs.starts_with('[')) {
@@ -393,6 +386,10 @@ bool handleExport(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
       if (Close == StringRef::npos)
         return P.emitArmError(2075, "improper line syntax; expected: ']'");
       StringRef Inner = Attrs.slice(1, Close).trim();
+      StringRef Trailing = Attrs.substr(Close + 1).trim();
+      if (!Trailing.empty())
+        return P.emitArmError(2075, "unexpected trailing tokens in EXPORT: " +
+                                        Trailing);
       auto AttrList = splitArmAsmOperands(Inner);
       for (StringRef A : AttrList) {
         if (A.equals_insensitive("WEAK"))
@@ -408,10 +405,22 @@ bool handleExport(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
       StringRef AfterComma = Attrs.drop_front().trim();
       if (AfterComma.equals_insensitive("WEAK"))
         IsWeak = true;
+      else if (AfterComma.equals_insensitive("DYNAMIC") ||
+               AfterComma.equals_insensitive("DATA") ||
+               AfterComma.equals_insensitive("FUNC")) {
+        // Accepted attributes.
+      } else {
+        return P.emitArmError(2039, "unknown EXPORT attribute: " + AfterComma);
+      }
+    } else {
+      return P.emitArmError(2075,
+                            "unexpected token in EXPORT directive: " + Attrs);
     }
   }
 
   P.ExportedSymbols[SymName] = true;
+  if (P.IsPass1)
+    P.Pass1ExportedSymbols[SymName] = true;
   if (!P.IsPass1) {
     MCSymbol *Sym = P.getContext().getOrCreateSymbol(SymName);
     P.getStreamer().emitSymbolAttribute(Sym,
@@ -447,10 +456,19 @@ bool handleImport(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
   }
 
   StringRef SymName = unquoteArmAsmIdentifier(SymToken);
+  if (SymName.empty())
+    return P.emitArmError(2075, "expected symbol name in IMPORT directive");
   std::string WeakFallback;
 
   if (!Attrs.empty()) {
     if (Attrs.starts_with('[')) {
+      size_t Close = Attrs.find(']');
+      if (Close == StringRef::npos)
+        return P.emitArmError(2075, "improper line syntax; expected: ']'");
+      StringRef Trailing = Attrs.substr(Close + 1).trim();
+      if (!Trailing.empty())
+        return P.emitArmError(2075, "unexpected trailing tokens in IMPORT: " +
+                                        Trailing);
       // Matches real MS armasm/armasm64 warning A4039.
       if (!P.IsPass1)
         P.emitArmWarning(
@@ -458,7 +476,9 @@ bool handleImport(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
             "[ attribute does not pertain to a relocatable module; ignored");
     } else if (Attrs.starts_with(',')) {
       StringRef AfterComma = Attrs.drop_front().trim();
-      if (AfterComma.starts_with_insensitive("WEAK")) {
+      if (AfterComma.starts_with_insensitive("WEAK") &&
+          (AfterComma.size() == 4 || AfterComma[4] == ' ' ||
+           AfterComma[4] == '\t' || AfterComma[4] == ',')) {
         StringRef Tail = AfterComma.drop_front(4).trim();
         if (Tail.empty()) {
           // Matches real MS armasm/armasm64 warning A4080.
@@ -468,8 +488,17 @@ bool handleImport(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
                 "improper line syntax; missing weak alias; symbol defined as external");
         } else {
           WeakFallback = unquoteArmAsmIdentifier(Tail).str();
+          if (WeakFallback.empty())
+            return P.emitArmError(2075, "expected weak alias symbol in IMPORT");
         }
+      } else if (AfterComma.equals_insensitive("DYNAMIC")) {
+        // Accepted attribute.
+      } else {
+        return P.emitArmError(2039, "unknown IMPORT attribute: " + AfterComma);
       }
+    } else {
+      return P.emitArmError(2075,
+                            "unexpected token in IMPORT directive: " + Attrs);
     }
   }
 
@@ -512,27 +541,34 @@ bool handleAlias(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
 
 bool handleCommon(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
   auto Parts = splitArmAsmOperands(Args);
-  if (Parts.size() < 2 || Parts.size() > 3)
-    return P.emitArmError(2075, "usage: COMMON symbol, size [, align]");
+  if (Parts.empty() || Parts.size() > 3)
+    return P.emitArmError(2075, "usage: COMMON symbol [, size [, align]]");
 
   StringRef SymName = unquoteArmAsmIdentifier(Parts[0].trim());
+  if (SymName.empty())
+    return P.emitArmError(2075, "expected symbol name in COMMON directive");
   int64_t Size = 0;
-  if (!evalConstInt(P, Parts[1], Size) || Size < 0)
+  if (Parts.size() >= 2 && (!evalConstInt(P, Parts[1], Size) || Size < 0))
     return P.emitArmError(2209, "invalid COMMON size");
 
   uint64_t Alignment = 4;
   if (Parts.size() == 3) {
     int64_t A = 0;
-    if (!evalConstInt(P, Parts[2], A) || A <= 0 || !isPowerOf2_64(A))
-      return P.emitArmError(2209, "COMMON alignment must be a power of two");
+    if (!evalConstInt(P, Parts[2], A) || A <= 0 || !isPowerOf2_64(A) ||
+        A > 8192)
+      return P.emitArmError(
+          2209, "COMMON alignment must be a power of two (1..8192)");
     Alignment = static_cast<uint64_t>(A);
   }
 
   P.SymbolSizes[SymName] = Size;
   if (!P.IsPass1) {
     MCSymbol *Sym = P.getContext().getOrCreateSymbol(SymName);
-    P.getStreamer().emitCommonSymbol(Sym, static_cast<uint64_t>(Size),
-                                     Align(Alignment));
+    if (Size == 0)
+      P.getStreamer().emitSymbolAttribute(Sym, MCSA_Global);
+    else
+      P.getStreamer().emitCommonSymbol(Sym, static_cast<uint64_t>(Size),
+                                       Align(Alignment));
   }
   return false;
 }
@@ -554,7 +590,11 @@ bool handleEqu(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
   }
 
   StringRef Name = unquoteArmAsmIdentifier(Label);
+  if (Name.empty())
+    return P.emitArmError(2075, "EQU directive requires a non-empty label");
   P.Symbols[Name] = Val;
+  if (P.IsPass1 && !Val.isSymbolic())
+    P.Pass1Symbols[Name] = Val;
 
   if (!P.IsPass1 && P.ExportedSymbols.contains(Name)) {
     MCSymbol *Sym = P.getContext().getOrCreateSymbol(Name);
@@ -569,6 +609,8 @@ bool handleEqu(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
 }
 
 bool handleDcb(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
+  if (P.CurAreaNoInit)
+    return P.emitArmError(2085, "cannot emit initialized data in NOINIT area");
   emitAlignedDataHeader(P, Label, 1, /*Aligned=*/false);
   auto Items = splitArmAsmOperands(Args);
   if (Items.empty())
@@ -584,22 +626,43 @@ bool handleDcb(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
       return true;
     }
     if (Val.isString()) {
-      TotalBytes += static_cast<int64_t>(Val.getString().size());
-      if (!P.IsPass1)
+      unsigned Len = static_cast<unsigned>(Val.getString().size());
+      TotalBytes += static_cast<int64_t>(Len);
+      if (!P.IsPass1) {
+        MCSymbol *AtSym = P.getContext().createTempSymbol();
+        P.getStreamer().emitLabel(AtSym);
+        P.LastEmitSym = AtSym;
+        P.LastEmitSize = Len;
         P.getStreamer().emitBytes(Val.getString());
+      }
     } else if (Val.isArithmetic()) {
+      if (!isValueInWidthRange(Val.getArithmetic(), 1))
+        return P.emitArmError(2209, "Immediate value " +
+                                        Twine(Val.getArithmetic()) +
+                                        " out of range");
       TotalBytes += 1;
-      if (!P.IsPass1)
+      if (!P.IsPass1) {
+        MCSymbol *AtSym = P.getContext().createTempSymbol();
+        P.getStreamer().emitLabel(AtSym);
+        P.LastEmitSym = AtSym;
+        P.LastEmitSize = 1;
         P.getStreamer().emitInt8(static_cast<uint8_t>(Val.getArithmetic()));
+      }
     } else if (Val.isSymbolic()) {
       TotalBytes += 1;
-      if (!P.IsPass1)
-        P.getStreamer().emitValue(Val.getExpr(), 1);
+      if (!P.IsPass1) {
+        MCSymbol *AtSym = P.getContext().createTempSymbol();
+        P.getStreamer().emitLabel(AtSym);
+        P.LastEmitSym = AtSym;
+        P.LastEmitSize = 1;
+        P.getStreamer().emitValue(Val.getExpr(), 1, P.CurLoc.Loc);
+      }
     } else {
       return P.emitArmError(2007, "invalid operand type for DCB");
     }
   }
 
+  P.AreaOffsets[P.CurAreaCanonicalKey] += static_cast<uint64_t>(TotalBytes);
   if (!Label.empty())
     P.SymbolSizes[unquoteArmAsmIdentifier(Label)] = TotalBytes;
   return false;
@@ -721,7 +784,10 @@ StringRef getCOFFRelocName(bool Is64Bit, uint64_t Type) {
 
 bool handleDcInt(ArmAsmParserImpl &P, StringRef Label, StringRef Args,
                  unsigned Width, bool Aligned) {
-  emitAlignedDataHeader(P, Label, Width, Aligned);
+  if (P.CurAreaNoInit)
+    return P.emitArmError(2085, "cannot emit initialized data in NOINIT area");
+  // Microsoft armasm and armasm64 cap natural alignment of DCQ to 4 bytes.
+  emitAlignedDataHeader(P, Label, std::min(Width, 4u), Aligned);
   auto Items = splitArmAsmOperands(Args);
   if (Items.empty())
     return P.emitArmError(2075, "expected operand(s) for data directive");
@@ -733,22 +799,30 @@ bool handleDcInt(ArmAsmParserImpl &P, StringRef Label, StringRef Args,
     std::optional<int64_t> ConstVal;
     if (!evalDataExpr(P, Item, Expr, ConstVal))
       return true;
+    if (ConstVal && !isValueInWidthRange(*ConstVal, Width))
+      return P.emitArmError(2209, "Immediate value " + Twine(*ConstVal) +
+                                      " out of range");
     TotalBytes += Width;
     if (!P.IsPass1) {
       MCSymbol *AtSym = P.getContext().createTempSymbol();
       P.getStreamer().emitLabel(AtSym);
       P.LastEmitSym = AtSym;
+      P.LastEmitSize = Width;
       if (ConstVal) {
-        P.getStreamer().emitIntValue(static_cast<uint64_t>(*ConstVal), Width);
+        uint64_t Raw = static_cast<uint64_t>(*ConstVal);
+        if (Width < 8)
+          Raw &= maskTrailingOnes<uint64_t>(Width * 8);
+        P.getStreamer().emitIntValue(Raw, Width);
       } else {
         MCSymbol *BaseSym = nullptr;
         int64_t Addend = 0;
         splitSymbolPlusAddend(Expr, BaseSym, Addend);
-        P.PendingData = {Width, Expr, BaseSym, Addend, AtSym};
+        P.PendingData = {Width, Expr, BaseSym, Addend, AtSym, P.CurLoc.Loc};
       }
     }
   }
 
+  P.AreaOffsets[P.CurAreaCanonicalKey] += static_cast<uint64_t>(TotalBytes);
   if (!Label.empty())
     P.SymbolSizes[unquoteArmAsmIdentifier(Label)] = TotalBytes;
   return false;
@@ -801,13 +875,29 @@ bool handleReloc(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
     const MCExpr *OffsetExpr = MCSymbolRefExpr::create(PD.AtSym, Ctx);
     const MCExpr *TargetExpr = MCSymbolRefExpr::create(TargetSym, Ctx);
     P.getStreamer().emitRelocDirective(*OffsetExpr, RelocName, TargetExpr,
-                                       SMLoc());
+                                       P.CurLoc.Loc);
     return false;
   }
 
   if (!P.LastEmitSym)
     return P.emitArmError(
         2075, "RELOC directive must follow an instruction or data directive");
+
+  if (P.LastEmitSize > 0) {
+    unsigned NeededSize = 0;
+    if (RelocName.ends_with("_ADDR64"))
+      NeededSize = 8;
+    else if (RelocName.ends_with("_SECTION"))
+      NeededSize = 2;
+    else if (RelocName.ends_with("_ADDR32") ||
+             RelocName.ends_with("_ADDR32NB") ||
+             RelocName.ends_with("_SECREL") || RelocName.ends_with("_REL32"))
+      NeededSize = 4;
+    if (NeededSize > P.LastEmitSize)
+      P.emitArmWarning(4205,
+                       "Previous data definition too small for requested "
+                       "relocation; emitting anyway");
+  }
 
   const MCExpr *OffsetExpr = MCSymbolRefExpr::create(P.LastEmitSym, Ctx);
   const MCExpr *TargetExpr =
@@ -817,14 +907,17 @@ bool handleReloc(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
         2075, "RELOC requires a target symbol when preceding item has none");
 
   P.getStreamer().emitRelocDirective(*OffsetExpr, RelocName, TargetExpr,
-                                     SMLoc());
+                                     P.CurLoc.Loc);
   return false;
 }
 
 bool handleDcFloat(ArmAsmParserImpl &P, StringRef Label, StringRef Args,
                    bool IsDouble, bool Aligned) {
+  if (P.CurAreaNoInit)
+    return P.emitArmError(2085, "cannot emit initialized data in NOINIT area");
   unsigned Width = IsDouble ? 8 : 4;
-  emitAlignedDataHeader(P, Label, Width, Aligned);
+  // Microsoft armasm and armasm64 cap natural alignment of DCFD to 4 bytes.
+  emitAlignedDataHeader(P, Label, std::min(Width, 4u), Aligned);
   auto Items = splitArmAsmOperands(Args);
   if (Items.empty())
     return P.emitArmError(2075, "expected floating-point operand(s)");
@@ -854,19 +947,21 @@ bool handleDcFloat(ArmAsmParserImpl &P, StringRef Label, StringRef Args,
     }
   }
 
+  P.AreaOffsets[P.CurAreaCanonicalKey] += static_cast<uint64_t>(TotalBytes);
   if (!Label.empty())
     P.SymbolSizes[unquoteArmAsmIdentifier(Label)] = TotalBytes;
   return false;
 }
 
 bool handleSpace(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
-  P.checkForValidSection();
+  P.ensureSectionEmitted();
   P.emitLabelIfPresent(Label);
 
   int64_t Count = 0;
   if (!evalConstInt(P, Args, Count) || Count < 0)
     return P.emitArmError(2209, "invalid SPACE size");
 
+  P.AreaOffsets[P.CurAreaCanonicalKey] += static_cast<uint64_t>(Count);
   if (!Label.empty())
     P.SymbolSizes[unquoteArmAsmIdentifier(Label)] = Count;
   if (!P.IsPass1 && Count > 0)
@@ -875,7 +970,7 @@ bool handleSpace(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
 }
 
 bool handleFill(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
-  P.checkForValidSection();
+  P.ensureSectionEmitted();
   P.emitLabelIfPresent(Label);
 
   auto Parts = splitArmAsmOperands(Args);
@@ -897,30 +992,38 @@ bool handleFill(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
       return P.emitArmError(2209, "FILL valuesize must be 1, 2, or 4");
   }
 
+  if (P.CurAreaNoInit && Value != 0)
+    return P.emitArmError(2085, "cannot emit non-zero FILL in NOINIT area");
+
+  if (NumBytes % ValueSize != 0)
+    return P.emitArmError(2219, "Fill size must be a multiple of value size");
+
+  if (Value < 0 || !isUIntN(static_cast<unsigned>(ValueSize * 8),
+                            static_cast<uint64_t>(Value)))
+    return P.emitArmError(2209, "Immediate value " + Twine(Value) +
+                                    " out of range");
+
+  P.AreaOffsets[P.CurAreaCanonicalKey] += static_cast<uint64_t>(NumBytes);
   if (!Label.empty())
     P.SymbolSizes[unquoteArmAsmIdentifier(Label)] = NumBytes;
 
   if (!P.IsPass1 && NumBytes > 0) {
-    if (ValueSize == 1) {
+    if (P.CurAreaNoInit) {
+      P.getStreamer().emitZeros(static_cast<uint64_t>(NumBytes));
+    } else if (ValueSize == 1) {
       P.getStreamer().emitFill(static_cast<uint64_t>(NumBytes),
                                static_cast<uint8_t>(Value));
     } else {
-      uint64_t Remaining = static_cast<uint64_t>(NumBytes);
-      while (Remaining >= static_cast<uint64_t>(ValueSize)) {
-        P.getStreamer().emitIntValue(static_cast<uint64_t>(Value),
-                                     static_cast<unsigned>(ValueSize));
-        Remaining -= static_cast<uint64_t>(ValueSize);
-      }
-      if (Remaining > 0)
-        P.getStreamer().emitIntValue(static_cast<uint64_t>(Value),
-                                     static_cast<unsigned>(Remaining));
+      const MCExpr *CountExpr =
+          MCConstantExpr::create(NumBytes / ValueSize, P.getContext());
+      P.getStreamer().emitFill(*CountExpr, ValueSize, Value, P.CurLoc.Loc);
     }
   }
   return false;
 }
 
 bool handleAlign(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
-  P.checkForValidSection();
+  P.ensureSectionEmitted();
   auto Parts = splitArmAsmOperands(Args);
 
   int64_t Alignment = 4;
@@ -931,8 +1034,9 @@ bool handleAlign(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
 
   if (Parts.size() >= 1 && !Parts[0].empty()) {
     if (!evalConstInt(P, Parts[0], Alignment) || Alignment <= 0 ||
-        !isPowerOf2_64(static_cast<uint64_t>(Alignment)))
-      return P.emitArmError(2209, "ALIGN value must be a power of two");
+        !isPowerOf2_64(static_cast<uint64_t>(Alignment)) || Alignment > 8192)
+      return P.emitArmError(2209,
+                            "ALIGN value must be a power of two (1..8192)");
   }
   if (Parts.size() >= 2 && !Parts[1].empty()) {
     if (!evalConstInt(P, Parts[1], Offset))
@@ -948,29 +1052,66 @@ bool handleAlign(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
         (PadSize != 1 && PadSize != 2 && PadSize != 4))
       return P.emitArmError(2209, "ALIGN padsize must be 1, 2, or 4");
   }
+  if (HasExplicitPad &&
+      !isValueInWidthRange(Pad, static_cast<unsigned>(PadSize)))
+    return P.emitArmError(2209, "Immediate value " + Twine(Pad) +
+                                    " out of range");
 
+  uint64_t AlignU = static_cast<uint64_t>(Alignment);
   uint64_t AreaAlignBytes = 1ULL << P.CurAreaAlignLog2;
-  if (!P.IsPass1 && static_cast<uint64_t>(Alignment) > AreaAlignBytes) {
+  if (!P.IsPass1 && AlignU > AreaAlignBytes) {
     P.emitArmWarning(
         4228,
         "Alignment value exceeds AREA alignment; alignment not guaranteed");
   }
 
+  uint64_t TargetRem = 0;
+  if (Offset < 0 || static_cast<uint64_t>(Offset) >= AlignU) {
+    if (!P.IsPass1) {
+      P.emitArmWarning(
+          4071,
+          "improper alignment value " + Twine(Offset) +
+              "; alignment offset should be positive and smaller than "
+              "alignment; truncated");
+    }
+    TargetRem = (Offset < 0) ? 0 : (static_cast<uint64_t>(Offset) % AlignU);
+  } else {
+    TargetRem = static_cast<uint64_t>(Offset);
+  }
+
+  uint64_t &CurPos = P.AreaOffsets[P.CurAreaCanonicalKey];
+  uint64_t Rem = CurPos % AlignU;
+  uint64_t Need =
+      (TargetRem >= Rem) ? (TargetRem - Rem) : (AlignU - Rem + TargetRem);
+
+  if (HasExplicitPad && PadSize > 1 &&
+      (Need % static_cast<uint64_t>(PadSize)) != 0)
+    return P.emitArmError(
+        2226,
+        "The given alignment pad doesn't evenly divide the number of padding "
+        "bytes");
+
+  CurPos += Need;
+
   if (!P.IsPass1) {
     P.getTargetParser().flushPendingInstructions(P.getStreamer());
-    Align A(static_cast<uint64_t>(Alignment));
-    if (P.CurAreaIsCode && !HasExplicitPad && Offset == 0) {
-      P.getStreamer().emitCodeAlignment(A, *P.getContext().getSubtargetInfo());
-    } else {
-      P.getStreamer().emitValueToAlignment(A, Pad,
-                                           static_cast<uint8_t>(PadSize));
-      if (Offset > 0) {
-        if (P.CurAreaIsCode && !HasExplicitPad) {
-          P.getStreamer().emitZeros(static_cast<uint64_t>(Offset));
-        } else {
-          P.getStreamer().emitFill(static_cast<uint64_t>(Offset),
-                                   static_cast<uint8_t>(Pad));
-        }
+    if (TargetRem == 0) {
+      Align A(AlignU);
+      if (P.CurAreaIsCode && !HasExplicitPad) {
+        P.getStreamer().emitCodeAlignment(A, *P.getContext().getSubtargetInfo());
+      } else {
+        P.getStreamer().emitValueToAlignment(A, Pad,
+                                             static_cast<uint8_t>(PadSize));
+      }
+    } else if (Need > 0) {
+      if (!HasExplicitPad) {
+        P.getStreamer().emitZeros(Need);
+      } else if (PadSize == 1) {
+        P.getStreamer().emitFill(Need, static_cast<uint8_t>(Pad));
+      } else {
+        const MCExpr *CountExpr =
+            MCConstantExpr::create(Need / PadSize, P.getContext());
+        P.getStreamer().emitFill(*CountExpr, PadSize, Pad, P.CurLoc.Loc);
       }
     }
   }
@@ -980,10 +1121,16 @@ bool handleAlign(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
 }
 
 bool handleIncbin(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
-  P.checkForValidSection();
+  if (P.CurAreaNoInit)
+    return P.emitArmError(2085, "cannot emit INCBIN data in NOINIT area");
+  P.ensureSectionEmitted();
   P.emitLabelIfPresent(Label);
 
-  StringRef Raw = Args.trim();
+  auto Parts = splitArmAsmOperands(Args);
+  if (Parts.empty() || Parts.size() > 3)
+    return P.emitArmError(2075, "usage: INCBIN filename [, offset [, length]]");
+
+  StringRef Raw = Parts[0].trim();
   if (Raw.empty())
     return P.emitArmError(2075, "INCBIN requires a filename");
   if (Raw.size() >= 2 && Raw.front() == '"' && Raw.back() == '"')
@@ -998,6 +1145,26 @@ bool handleIncbin(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
     return P.emitArmError(2029, "cannot read INCBIN file: " + *Resolved);
 
   StringRef Bytes = (*Buf)->getBuffer();
+  uint64_t Offset = 0;
+  uint64_t Length = Bytes.size();
+  if (Parts.size() >= 2 && !Parts[1].empty()) {
+    int64_t OffVal = 0;
+    if (!evalConstInt(P, Parts[1], OffVal) || OffVal < 0 ||
+        static_cast<uint64_t>(OffVal) > Bytes.size())
+      return P.emitArmError(2209, "INCBIN offset out of range");
+    Offset = static_cast<uint64_t>(OffVal);
+    Length = Bytes.size() - Offset;
+  }
+  if (Parts.size() == 3 && !Parts[2].empty()) {
+    int64_t LenVal = 0;
+    if (!evalConstInt(P, Parts[2], LenVal) || LenVal < 0 ||
+        static_cast<uint64_t>(LenVal) > Bytes.size() - Offset)
+      return P.emitArmError(2209, "INCBIN length out of range");
+    Length = static_cast<uint64_t>(LenVal);
+  }
+  Bytes = Bytes.slice(Offset, Offset + Length);
+
+  P.AreaOffsets[P.CurAreaCanonicalKey] += Bytes.size();
   if (!Label.empty())
     P.SymbolSizes[unquoteArmAsmIdentifier(Label)] =
         static_cast<int64_t>(Bytes.size());
@@ -1016,9 +1183,11 @@ bool handleModeSwitch(ArmAsmParserImpl &P, StringRef Label, bool WantThumb) {
 
   P.CurThumbMode = WantThumb;
   if (!P.IsPass1) {
+    P.ensureSectionEmitted();
     P.getTargetParser().flushPendingInstructions(P.getStreamer());
     P.ActiveLexerStorage = "\n";
-    P.getLexer().setBuffer(StringRef(P.ActiveLexerStorage), nullptr, true);
+    P.ActiveLexerBuf = StringRef(P.ActiveLexerStorage);
+    P.getLexer().setBuffer(P.ActiveLexerBuf, nullptr, true);
     P.getLexer().Lex();
     P.getTargetParser().parseDirective(
         AsmToken(AsmToken::Identifier, WantThumb ? ".thumb" : ".arm"));
@@ -1070,12 +1239,20 @@ bool handleField(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
 
   if (!Label.empty()) {
     StringRef Name = unquoteArmAsmIdentifier(Label);
+    if (Name.empty())
+      return P.emitArmError(2075, "FIELD directive requires a non-empty label");
     if (P.StorageMapBaseReg.empty()) {
-      P.Symbols[Name] = ArmAsmValue::makeArithmetic(P.StorageMapCounter);
+      ArmAsmValue Val = ArmAsmValue::makeArithmetic(P.StorageMapCounter);
+      P.Symbols[Name] = Val;
+      if (P.IsPass1)
+        P.Pass1Symbols[Name] = Val;
       P.BasedFields.erase(Name);
     } else {
-      P.Symbols[Name] = ArmAsmValue::makeRegisterRelative(
+      ArmAsmValue Val = ArmAsmValue::makeRegisterRelative(
           P.StorageMapBaseReg, P.StorageMapCounter, P.StorageMapBaseRegNum);
+      P.Symbols[Name] = Val;
+      if (P.IsPass1)
+        P.Pass1Symbols[Name] = Val;
       P.BasedFields[Name] = {P.StorageMapBaseReg, P.StorageMapCounter};
     }
   }
@@ -1088,34 +1265,17 @@ bool handleLtorg(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
   if (!Args.trim().empty())
     return P.emitArmError(2075, "LTORG directive does not take operands");
 
-  P.checkForValidSection();
+  P.ensureSectionEmitted();
   P.emitLabelIfPresent(Label);
 
   if (!P.IsPass1) {
     P.getTargetParser().flushPendingInstructions(P.getStreamer());
     P.ActiveLexerStorage = "\n";
-    P.getLexer().setBuffer(StringRef(P.ActiveLexerStorage), nullptr, true);
+    P.ActiveLexerBuf = StringRef(P.ActiveLexerStorage);
+    P.getLexer().setBuffer(P.ActiveLexerBuf, nullptr, true);
     P.getLexer().Lex();
     P.getTargetParser().parseDirective(
         AsmToken(AsmToken::Identifier, ".ltorg"));
-  }
-  return false;
-}
-
-bool isBuiltinRegName(StringRef Name, bool Is64Bit) {
-  if (lookupArmAsmBuiltinRegConst(Name, Is64Bit))
-    return true;
-  std::string Lower = Name.lower();
-  StringRef R(Lower);
-  if (Is64Bit && R.size() >= 2 && R[0] == 'v') {
-    unsigned Num = 0;
-    if (!R.drop_front().getAsInteger(10, Num) && Num <= 31)
-      return true;
-  }
-  if (!Is64Bit && R.size() >= 2 && R[0] == 'p') {
-    unsigned Num = 0;
-    if (!R.drop_front().getAsInteger(10, Num) && Num <= 15)
-      return true;
   }
   return false;
 }
@@ -1128,11 +1288,6 @@ bool handleRegAlias(ArmAsmParserImpl &P, StringRef Label, StringRef Op,
   StringRef AliasName = unquoteArmAsmIdentifier(Label);
   if (AliasName.empty())
     return P.emitArmError(2075, Op + " directive requires a label");
-
-  if (isBuiltinRegName(AliasName, P.Opts.Is64Bit))
-    return P.emitArmError(2026,
-                          "cannot redefine built-in register name: " +
-                              AliasName);
 
   StringRef Rhs = Args.trim();
   if (Rhs.empty())
@@ -1181,7 +1336,10 @@ bool handleRegAlias(ArmAsmParserImpl &P, StringRef Label, StringRef Op,
     RegNum = static_cast<unsigned>(Val);
   }
 
-  P.RegisterAliases[AliasName] = {RegClass, *RegNum};
+  ArmAsmRegisterAlias Alias = {RegClass, *RegNum};
+  P.RegisterAliases[AliasName] = Alias;
+  if (P.IsPass1)
+    P.Pass1RegisterAliases[AliasName] = Alias;
   return false;
 }
 
@@ -1192,8 +1350,10 @@ bool handleRout(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
   P.CurLocalScopeID++;
   if (!Label.empty()) {
     StringRef Name = unquoteArmAsmIdentifier(Label);
+    if (Name.empty())
+      return P.emitArmError(2075, "ROUT directive requires a non-empty label");
     P.CurRoutineName = Name.str();
-    P.checkForValidSection();
+    P.ensureSectionEmitted();
     P.emitLabelIfPresent(Label);
   } else {
     P.CurRoutineName.clear();
@@ -1207,6 +1367,7 @@ MCSymbol *ArmAsmParserImpl::emitLabelIfPresent(StringRef Label) {
   if (Label.empty())
     return nullptr;
 
+  ensureSectionEmitted();
   if (!IsPass1)
     getTargetParser().flushPendingInstructions(Out);
 
@@ -1228,6 +1389,8 @@ MCSymbol *ArmAsmParserImpl::emitLabelIfPresent(StringRef Label) {
       LocalLabelDefs.push_back({CurLocalScopeID, CurMacroDepth, CurEventSeq,
                                 LocalNum, RoutName.str(), InternalName});
       LocalLabelByEvent[CurEventSeq] = InternalName;
+      Pass1LabelLocations[InternalName] = {CurAreaCanonicalKey,
+                                           AreaOffsets[CurAreaCanonicalKey]};
       return nullptr;
     }
     auto It = LocalLabelByEvent.find(CurEventSeq);
@@ -1239,9 +1402,18 @@ MCSymbol *ArmAsmParserImpl::emitLabelIfPresent(StringRef Label) {
   }
 
   StringRef Name = unquoteArmAsmIdentifier(Label);
+  if (Name.empty()) {
+    emitArmError(2075, "empty symbol name");
+    return nullptr;
+  }
+  DefinedLabels[Name] = true;
+  if (IsPass1) {
+    Pass1LabelLocations[Name] = {CurAreaCanonicalKey,
+                                 AreaOffsets[CurAreaCanonicalKey]};
+    return nullptr;
+  }
   MCSymbol *Sym = Ctx.getOrCreateSymbol(Name);
-  if (!IsPass1)
-    Out.emitLabel(Sym);
+  Out.emitLabel(Sym);
   return Sym;
 }
 

@@ -71,9 +71,11 @@ public:
   // Current section / mode state.
   MCSection *CurSection = nullptr;
   std::string CurAreaName;
+  std::string CurAreaCanonicalKey;
   bool CurAreaIsCode = true;
   bool CurAreaNoInit = false;
   unsigned CurAreaAlignLog2 = 2;
+  bool CurSectionSwitched = false;
   bool CurThumbMode = false;
   unsigned NextAreaUniqueID = 1;
 
@@ -85,12 +87,30 @@ public:
     bool NoInit = false;
   };
   StringMap<AreaRecord> Areas;
+  StringMap<uint64_t> AreaOffsets;
   bool InProc = false;
   std::string CurProcName;
 
-  // Exported / imported symbol tracking.
+  // Exported / imported / defined-label symbol tracking.
   StringMap<bool> ExportedSymbols;
+  StringMap<bool> Pass1ExportedSymbols;
   StringMap<bool> ImportedSymbols;
+  StringMap<bool> DefinedLabels;
+
+  // Pass-1 label offset tracking for accurate Thumb-2 branch relaxation sizing.
+  struct Pass1LabelLoc {
+    std::string AreaKey;
+    uint64_t Offset = 0;
+  };
+  StringMap<Pass1LabelLoc> Pass1LabelLocations;
+  struct Pass1BranchInfo {
+    std::string LabelName;
+    std::string TargetName;
+    std::string AreaKey;
+    uint64_t Offset = 0;
+    bool IsCond = false;
+  };
+  std::vector<Pass1BranchInfo> Pass1PendingBranches;
 
   // Storage map (MAP/^ and FIELD/#) state.
   int64_t StorageMapCounter = 0;
@@ -115,7 +135,9 @@ public:
 
   // Symbol tables for constants, register aliases, and based MAP/FIELD symbols.
   StringMap<ArmAsmValue> Symbols;
+  StringMap<ArmAsmValue> Pass1Symbols;
   StringMap<ArmAsmRegisterAlias> RegisterAliases;
+  StringMap<ArmAsmRegisterAlias> Pass1RegisterAliases;
   struct OwnedBasedField {
     std::string BaseRegister;
     int64_t Offset = 0;
@@ -131,15 +153,20 @@ public:
     MCSymbol *BaseSym = nullptr;
     int64_t Addend = 0;
     MCSymbol *AtSym = nullptr;
+    SMLoc Loc;
   };
   std::optional<PendingSymbolicData> PendingData;
   MCSymbol *LastEmitSym = nullptr;
+  unsigned LastEmitSize = 0;
+  MCSymbol *CurLinePCSym = nullptr;
 
   // Optional CodeView debug info emitter (-g).
   std::unique_ptr<ArmAsmDebugInfo> DebugInfo;
 
-  // Currently lexed instruction/expression buffer (null-terminated storage).
+  // Currently lexed instruction/expression buffer (ActiveLexerBuf points to
+  // either a SourceMgr-owned buffer or ActiveLexerStorage).
   std::string ActiveLexerStorage;
+  StringRef ActiveLexerBuf;
 
   ArmAsmParserImpl(SourceMgr &SM, MCContext &Ctx, MCStreamer &Out,
                    const MCAsmInfo &MAI, const ArmAsmParserOptions &Options,
@@ -214,6 +241,9 @@ public:
   std::string rewriteLocalLabelRefsInOperands(StringRef Operands,
                                               bool &HadErr);
 
+  // Ensure an active section exists and has been switched into MCStreamer.
+  void ensureSectionEmitted();
+
   // Emit a label (or numeric local label) in the current section.
   MCSymbol *emitLabelIfPresent(StringRef Label);
 
@@ -225,7 +255,8 @@ public:
                               StringRef Operands);
 
   // Measure encoded byte width of an instruction for `?label` queries.
-  int64_t measureInstructionSize(StringRef Mnemonic, StringRef Operands);
+  int64_t measureInstructionSize(StringRef Mnemonic, StringRef Operands,
+                                 StringRef LabelForPass1 = "");
 
   // Emit CLI-driven COFF metadata (@feat.00, -funcOverride:).
   void emitCommandLineMetadata();

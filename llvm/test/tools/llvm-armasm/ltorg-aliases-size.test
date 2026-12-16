@@ -6,6 +6,8 @@
 ; RUN: not llvm-armasm64 %t/bad-rn64.asm -o %t/bad1.obj 2>&1 | FileCheck %s --check-prefix=ERR-RN64
 ; RUN: not llvm-armasm64 %t/bad-xn64.asm -o %t/bad2.obj 2>&1 | FileCheck %s --check-prefix=ERR-XN64
 ; RUN: not llvm-armasm %t/bad-vn32.asm -o %t/bad3.obj 2>&1 | FileCheck %s --check-prefix=ERR-VN32
+; RUN: llvm-armasm %t/branch-size.asm -o %t/branch-size.obj
+; RUN: llvm-readobj --sections --section-data %t/branch-size.obj | FileCheck %s --check-prefix=BRSIZE
 
 ;--- arm64.asm
     AREA |.text|, CODE, READONLY
@@ -120,3 +122,33 @@ foo XN x0
 foo VN v0
     END
 ; ERR-VN32: error A2034: VN directive is only valid on ARM64
+
+;--- branch-size.asm
+    IMPORT ext_target
+    AREA |.rdata|, DATA, READONLY
+    ; Forward ?label reference resolved in Pass 2
+    DCD ?fwd_inst
+    AREA |.text|, CODE, READONLY
+near_lbl
+    nop
+l_near_bcc bne near_lbl
+l_ext_bcc  bne ext_target
+l_fwd_far  bne far_lbl
+    SPACE 300
+l_far_bcc  bne near_lbl
+l_mid_b    b near_lbl
+    IF ?l_far_bcc == 4
+    ; Confirm ?l_far_bcc is 4 inside conditional (matching SEH EPILOG_NOP)
+    ENDIF
+far_lbl
+fwd_inst movs r0, #1
+    bx lr
+    AREA |.rdata|, DATA, READONLY
+    DCD ?l_near_bcc, ?l_ext_bcc, ?l_fwd_far, ?l_far_bcc, ?l_mid_b
+    END
+
+; BRSIZE:      Name: .rdata
+; BRSIZE:      SectionData (
+; BRSIZE-NEXT:   0000: 02000000 02000000 04000000 04000000
+; BRSIZE-NEXT:   0010: 04000000 02000000
+; BRSIZE-NEXT: )

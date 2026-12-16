@@ -81,6 +81,8 @@ protected:
   using MCAsmParser::MCAsmParser;
 
 public:
+  LLVM_ABI ~MCArmAsmParser() override;
+
   bool isParsingArmAsm() const override { return true; }
 
   static bool classof(const MCAsmParser *P) { return P->isParsingArmAsm(); }
@@ -108,7 +110,7 @@ public:
 LLVM_ABI MCArmAsmParser *
 createMCArmAsmParser(SourceMgr &SM, MCContext &Ctx, MCStreamer &Out,
                      const MCAsmInfo &MAI, const ArmAsmParserOptions &Opts,
-                     unsigned CB = 0, const MCInstrInfo *MCII = nullptr);
+                     const MCInstrInfo *MCII = nullptr);
 
 } // end namespace llvm
 

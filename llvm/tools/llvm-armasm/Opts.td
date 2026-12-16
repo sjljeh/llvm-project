@@ -21,7 +21,7 @@ def help_long : ArmAsmFlag<"help">, Alias<help>;
 def help_q : ArmAsmFlag<"?">, Alias<help>;
 def help_dashdash : LLVMFlag<"help">, Alias<help>;
 
-def output_file : ArmAsmSeparate<"o">, MetaVarName<"<file>">,
+def output_file : ArmAsmJoinedOrSeparate<"o">, MetaVarName<"<file>">,
                   HelpText<"Specify the output object file">;
 def output_fo : ArmAsmJoinedOrSeparate<"Fo">, Alias<output_file>;
 

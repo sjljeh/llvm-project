@@ -7,6 +7,7 @@
 ; RUN: llvm-readobj --codeview %t/out32.obj | FileCheck %s --check-prefix=CV32
 ; RUN: llvm-armasm64 -machine arm64ec -g %t/src64.asm -o %t/outec.obj
 ; RUN: llvm-readobj --codeview %t/outec.obj | FileCheck %s --check-prefix=CVEC
+; RUN: not llvm-armasm64 -g -sourcelink:%t/missing.json %t/src64.asm -o %t/bad_sl.obj 2>&1 | FileCheck %s --check-prefix=ERR-SL
 
 ;--- sl.json
 {"documents":{"C:\\src\\*":"https://example.com/*"}}
@@ -74,3 +75,4 @@ fn32 PROC
 ; CV32:          LineNumberStart: 5
 
 ; CVEC:      Machine: ARM64EC (0xF8)
+; ERR-SL:    cannot open sourcelink file

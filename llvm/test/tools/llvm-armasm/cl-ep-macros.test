@@ -5,7 +5,7 @@
 ; RUN: llvm-armasm -nologo %t/preprocessed32.asm -o %t/out32.obj
 ; RUN: llvm-objdump -d %t/out32.obj | FileCheck %s --check-prefix=DIS32
 
-; DIAG64: kxarm64_mock.h(202) : warning A4058: defining |#my_ec_func| in |.text$mn|
+; DIAG64: kxarm64_mock.h(204) : warning A4058: defining |#my_ec_func| in |.text$mn|
 
 ; OBJ64: Name: .text$mn
 ; OBJ64: IMAGE_SCN_LNK_COMDAT
@@ -27,8 +27,10 @@
 #line 200 "C:\\sdk\\inc\\kxarm64_mock.h"
     MACRO
     MOCK_LEAF_ENTRY $Name, $Area
-    INFO 0, "defining $Name in $Area"
-    AREA $Area{$Name}, CODE, READONLY, ALIGN=4
+    LCLS __Area
+__Area SETS "$Area"
+    INFO 0, "defining $Name in $__Area"
+    AREA $__Area{$Name}, CODE, READONLY, ALIGN=4
     EXPORT $Name
 $Name PROC
     MEND
@@ -39,9 +41,7 @@ $Name PROC
     MEND
 
 #line 10 "user_code.asm"
-    GBLS TargetArea
-TargetArea SETS "|.text$$mn|"
-    MOCK_LEAF_ENTRY |#my_ec_func|, $TargetArea
+    MOCK_LEAF_ENTRY |#my_ec_func|, |.text$$mn|
     b %F1
 1
     nop

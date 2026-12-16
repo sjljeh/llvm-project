@@ -154,7 +154,7 @@ void ArmAsmDebugInfo::onProcEnd() {
 }
 
 void ArmAsmDebugInfo::emit(
-    std::function<void(unsigned, const Twine &)> EmitWarning) {
+    std::function<void(unsigned, const Twine &)> EmitError) {
   // Close any unclosed PROC and emit end labels for tracked code sections.
   onProcEnd();
   for (CodeSectionInfo &Sec : CodeSections) {
@@ -171,9 +171,20 @@ void ArmAsmDebugInfo::emit(
   if (!Opts.SourceLinkFile.empty()) {
     auto SLBuf = MemoryBuffer::getFile(Opts.SourceLinkFile);
     if (SLBuf) {
-      SourceLinkData = (*SLBuf)->getBuffer().str();
-    } else if (EmitWarning) {
-      EmitWarning(4000, "cannot open sourcelink file: " + Opts.SourceLinkFile);
+      StringRef Payload = (*SLBuf)->getBuffer();
+      size_t UnpaddedLen = 2 + 4 + Payload.size() + 1;
+      size_t Pad = (4 - ((2 + UnpaddedLen) % 4)) % 4;
+      if (UnpaddedLen + Pad > 0xFFFF) {
+        if (EmitError)
+          EmitError(2209, "sourcelink file exceeds CodeView record size limit: " +
+                              Opts.SourceLinkFile);
+        return;
+      }
+      SourceLinkData = Payload.str();
+    } else {
+      if (EmitError)
+        EmitError(2027, "can't open file: " + Opts.SourceLinkFile);
+      return;
     }
   }
 

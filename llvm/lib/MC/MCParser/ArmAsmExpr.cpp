@@ -135,9 +135,6 @@ bool decodeCEscape(StringRef S, size_t &Pos, char &OutChar, ArmAsmDiag &Diag,
 //===----------------------------------------------------------------------===//
 
 bool ArmAsmVarTable::declareGlobal(StringRef Name, ArmAsmValue::Kind K) {
-  auto It = Globals.find(Name);
-  if (It != Globals.end() && It->second.getKind() != K)
-    return false;
   Globals[Name] = makeDefaultValue(K);
   return true;
 }
@@ -842,15 +839,33 @@ class ArmAsmExprParser {
       return true;
     }
     if (Name == "OPT") {
-      Out = ArmAsmValue::makeArithmetic(0);
+      Out = ArmAsmValue::makeArithmetic(1);
       return true;
     }
     if (Name == "ARCHITECTURE") {
-      Out = ArmAsmValue::makeString(Ctx.Is64Bit ? "AArch64" : "ARM");
+      Out = ArmAsmValue::makeString("not specified");
+      return true;
+    }
+    if (Name == "CPU") {
+      Out = ArmAsmValue::makeString("\"-arch 4t\"");
+      return true;
+    }
+    if (Name == "FPU") {
+      Out = ArmAsmValue::makeString("vfpv3");
       return true;
     }
     return setError(2173, "unknown built-in variable '{" + RawName.str() + "}'",
                     Start);
+  }
+
+  static bool isKnownBuiltinName(StringRef UpperName) {
+    return StringSwitch<bool>(UpperName)
+        .Cases({"TRUE", "FALSE", "PC", "ARMASM_VERSION", "CODESIZE", "CONFIG",
+                "AREANAME", "COMMANDLINE", "INPUTFILE", "LINENUM", "LINENUMUP",
+                "LINENUMUPPER", "VAR", "ENDIAN", "OPT", "ARCHITECTURE", "CPU",
+                "FPU"},
+               true)
+        .Default(false);
   }
 
   bool parseStringLiteral(ArmAsmValue &Out) {
@@ -1174,6 +1189,15 @@ class ArmAsmExprParser {
 
       if (Op == ":DEF:") {
         skipSpaces();
+        if (Pos < Input.size() && Input[Pos] == '{') {
+          size_t End = Input.find('}', Pos + 1);
+          if (End == StringRef::npos)
+            return setError(2173, "unterminated built-in variable", Pos);
+          StringRef RawName = Input.slice(Pos + 1, End).trim();
+          Pos = End + 1;
+          Out = ArmAsmValue::makeLogical(isKnownBuiltinName(RawName.upper()));
+          return true;
+        }
         StringRef SymName;
         bool WasBar = false;
         if (!parseIdentifierOrBar(SymName, WasBar))

@@ -11,25 +11,32 @@
 #include "ArmAsmParserImpl.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/SourceMgr.h"
 
 using namespace llvm;
 
 namespace {
 
+enum class BarQuoteStatus { Ok, Unterminated, Empty };
+
 /// Split a comment-stripped ARMASM line into column-0 label, opcode, and args.
 void splitLineFields(StringRef Code, StringRef &Label, StringRef &Op,
-                     StringRef &Args, bool &UnterminatedBar) {
+                     StringRef &Args, BarQuoteStatus &BarStatus) {
   Label = "";
   Op = "";
   Args = "";
-  UnterminatedBar = false;
+  BarStatus = BarQuoteStatus::Ok;
 
   StringRef Rest = Code;
   if (!Code.empty() && Code[0] != ' ' && Code[0] != '\t') {
     if (Code[0] == '|') {
       size_t EndBar = Code.find('|', 1);
       if (EndBar == StringRef::npos) {
-        UnterminatedBar = true;
+        BarStatus = BarQuoteStatus::Unterminated;
+        return;
+      }
+      if (EndBar == 1) {
+        BarStatus = BarQuoteStatus::Empty;
         return;
       }
       Label = Code.slice(0, EndBar + 1);
@@ -148,9 +155,9 @@ std::optional<size_t> findMatchingWend(ArrayRef<ArmAsmSourceLine> Lines,
   for (size_t I = WhileIdx + 1; I < Lines.size(); ++I) {
     StringRef Code = stripArmAsmComment(Lines[I].Text);
     StringRef Lbl, Op, Args;
-    bool BadBar = false;
-    splitLineFields(Code, Lbl, Op, Args, BadBar);
-    if (BadBar || Op.empty())
+    BarQuoteStatus BarStatus = BarQuoteStatus::Ok;
+    splitLineFields(Code, Lbl, Op, Args, BarStatus);
+    if (BarStatus != BarQuoteStatus::Ok || Op.empty())
       continue;
     if (Op.equals_insensitive("MACRO")) {
       ++MacroDepth;
@@ -172,7 +179,8 @@ std::optional<size_t> findMatchingWend(ArrayRef<ArmAsmSourceLine> Lines,
 } // namespace
 
 std::vector<ArmAsmSourceLine>
-ArmAsmControlEngine::splitBufferToLines(StringRef Buffer, StringRef Filename) {
+ArmAsmControlEngine::splitBufferToLines(StringRef Buffer, StringRef Filename,
+                                        bool OwnedBySrcMgr) {
   std::vector<ArmAsmSourceLine> Result;
   StringRef Cur = Buffer;
   std::string CurFile = Filename.str();
@@ -182,6 +190,8 @@ ArmAsmControlEngine::splitBufferToLines(StringRef Buffer, StringRef Filename) {
     ++CurLineNo;
     size_t NL = Cur.find('\n');
     StringRef Line = (NL == StringRef::npos) ? Cur : Cur.slice(0, NL);
+    SMLoc LineLoc =
+        OwnedBySrcMgr ? SMLoc::getFromPointer(Line.data()) : SMLoc();
     Cur = (NL == StringRef::npos) ? StringRef() : Cur.substr(NL + 1);
     if (Line.ends_with('\r'))
       Line = Line.drop_back();
@@ -217,7 +227,7 @@ ArmAsmControlEngine::splitBufferToLines(StringRef Buffer, StringRef Filename) {
       Combined.append(NextLine.data(), NextLine.size());
     }
 
-    Result.push_back({std::move(Combined), CurFile, StartLineNo});
+    Result.push_back({std::move(Combined), CurFile, StartLineNo, LineLoc});
   }
   return Result;
 }
@@ -267,7 +277,8 @@ bool ArmAsmControlEngine::executePredefines() {
 
 bool ArmAsmControlEngine::executeMainBuffer(StringRef Buffer,
                                             StringRef Filename) {
-  auto Lines = splitBufferToLines(Buffer, Filename);
+  auto Lines =
+      splitBufferToLines(Buffer, Filename, /*OwnedBySrcMgr=*/true);
   bool DummyExited = false;
   return executeBlock(Lines, /*MacroParams=*/nullptr, /*IsMacroBody=*/false,
                       /*IsInclude=*/false, DummyExited);
@@ -286,9 +297,17 @@ bool ArmAsmControlEngine::handleMacroDefinition(
 
   StringRef ProtoCode = stripArmAsmComment(Lines[Idx].Text);
   StringRef LabelTok, NameTok, ParamsStr;
-  bool BadBar = false;
-  splitLineFields(ProtoCode, LabelTok, NameTok, ParamsStr, BadBar);
-  if (BadBar || NameTok.empty())
+  BarQuoteStatus BarStatus = BarQuoteStatus::Ok;
+  splitLineFields(ProtoCode, LabelTok, NameTok, ParamsStr, BarStatus);
+  if (BarStatus != BarQuoteStatus::Ok)
+    return Parser.emitArmError(2075, "invalid macro prototype line");
+  // A parameterless macro prototype without a label parameter may start in
+  // column 0 (e.g. `MACRO_NAME`).
+  if (NameTok.empty() && !LabelTok.empty() && !LabelTok.starts_with('$')) {
+    NameTok = LabelTok;
+    LabelTok = StringRef();
+  }
+  if (NameTok.empty())
     return Parser.emitArmError(2075, "invalid macro prototype line");
 
   ArmAsmMacroDef Def;
@@ -332,12 +351,12 @@ bool ArmAsmControlEngine::handleMacroDefinition(
   while (++Idx < Lines.size()) {
     StringRef Code = stripArmAsmComment(Lines[Idx].Text);
     StringRef Lbl, Op, Args;
-    bool B = false;
+    BarQuoteStatus B = BarQuoteStatus::Ok;
     splitLineFields(Code, Lbl, Op, Args, B);
-    if (!B && Op.equals_insensitive("MACRO")) {
+    if (B == BarQuoteStatus::Ok && Op.equals_insensitive("MACRO")) {
       ++NestedMacros;
       Def.Body.push_back(Lines[Idx]);
-    } else if (!B && Op.equals_insensitive("MEND")) {
+    } else if (B == BarQuoteStatus::Ok && Op.equals_insensitive("MEND")) {
       if (NestedMacros == 0) {
         FoundMend = true;
         break;
@@ -356,13 +375,13 @@ bool ArmAsmControlEngine::handleMacroDefinition(
   return false;
 }
 
-static SmallVector<std::string, 8> splitMacroInvocationArgs(StringRef Text,
-                                                            bool NoEsc) {
-  SmallVector<std::string, 8> Args;
+static SmallVector<std::pair<std::string, bool>, 8>
+splitMacroInvocationArgs(StringRef Text, bool NoEsc) {
+  SmallVector<std::pair<std::string, bool>, 8> Args;
   if (Text.trim().empty())
     return Args;
 
-  auto UnquoteArg = [](StringRef Raw) -> std::string {
+  auto UnquoteArg = [](StringRef Raw) -> std::pair<std::string, bool> {
     Raw = Raw.trim();
     if (Raw.size() >= 2 && Raw.front() == '"' && Raw.back() == '"') {
       StringRef Inner = Raw.slice(1, Raw.size() - 1);
@@ -376,9 +395,9 @@ static SmallVector<std::string, 8> splitMacroInvocationArgs(StringRef Text,
           Out.push_back(Inner[I]);
         }
       }
-      return Out;
+      return {std::move(Out), true};
     }
-    return Raw.str();
+    return {Raw.str(), false};
   };
 
   size_t Start = 0;
@@ -418,9 +437,12 @@ static SmallVector<std::string, 8> splitMacroInvocationArgs(StringRef Text,
       InDouble = true;
     else if (C == '\'')
       InSingle = true;
-    else if (C == '|')
-      InBars = true;
-    else if (C == '(')
+    else if (C == '|') {
+      if (I + 1 < E && Text[I + 1] == '|')
+        ++I;
+      else if (Text.find('|', I + 1) != StringRef::npos)
+        InBars = true;
+    } else if (C == '(')
       ++ParenDepth;
     else if (C == ')' && ParenDepth > 0)
       --ParenDepth;
@@ -439,7 +461,7 @@ bool ArmAsmControlEngine::invokeMacro(const ArmAsmMacroDef &Def,
     return Parser.emitArmError(2194, "macro recursion depth limit exceeded");
 
   if (Def.LabelParam.empty() && !Label.empty()) {
-    Parser.checkForValidSection();
+    Parser.ensureSectionEmitted();
     Parser.emitLabelIfPresent(Label);
   }
 
@@ -449,8 +471,11 @@ bool ArmAsmControlEngine::invokeMacro(const ArmAsmMacroDef &Def,
 
   auto Actuals = splitMacroInvocationArgs(Args, Parser.Opts.NoEsc);
   for (size_t I = 0; I < Def.Params.size(); ++I) {
-    if (I < Actuals.size() && !Actuals[I].empty())
-      BoundParams[Def.Params[I].Name] = Actuals[I];
+    bool UseDefault = I >= Actuals.size() ||
+                      (!Actuals[I].second &&
+                       (Actuals[I].first.empty() || Actuals[I].first == "|"));
+    if (!UseDefault)
+      BoundParams[Def.Params[I].Name] = Actuals[I].first;
     else
       BoundParams[Def.Params[I].Name] = Def.Params[I].DefaultValue;
   }
@@ -492,7 +517,11 @@ bool ArmAsmControlEngine::handleIncludeFile(StringRef Args) {
   if (!Buf)
     return Parser.emitArmError(2029, "cannot read included file: " + *Resolved);
 
-  auto Lines = splitBufferToLines((*Buf)->getBuffer(), *Resolved);
+  unsigned IncBufID = Parser.getSourceManager().AddNewSourceBuffer(
+      std::move(*Buf), Parser.CurLoc.Loc);
+  StringRef IncBuf =
+      Parser.getSourceManager().getMemoryBuffer(IncBufID)->getBuffer();
+  auto Lines = splitBufferToLines(IncBuf, *Resolved, /*OwnedBySrcMgr=*/true);
 
   bool SavedReachedEnd = Parser.ReachedEnd;
   ArmAsmSourceLoc SavedLoc = Parser.CurLoc;
@@ -571,8 +600,11 @@ bool ArmAsmControlEngine::handleSetDirective(StringRef Label, StringRef Op,
 bool ArmAsmControlEngine::handleAssert(StringRef Args) {
   if (Parser.IsPass1)
     return false;
+  auto Parts = splitArmAsmOperands(Args);
+  if (Parts.empty() || Parts.size() > 2)
+    return Parser.emitArmError(2075, "usage: ASSERT logical-expr [, message]");
   bool Cond = false;
-  if (!evalLogicalCond(Parser, Args, Cond))
+  if (!evalLogicalCond(Parser, Parts[0], Cond))
     return true;
   if (!Cond)
     return Parser.emitArmError(2170, "assertion failed");
@@ -631,16 +663,17 @@ bool ArmAsmControlEngine::executeBlock(
 
     Parser.CurLoc.Filename = EffFile;
     Parser.CurLoc.LineNo = EffLine;
+    Parser.CurLoc.Loc = Src.Loc;
     Parser.CurLoc.RawLine = Src.Text;
 
     StringRef RawCode = stripArmAsmComment(Src.Text);
     StringRef RawLbl, RawOp, RawArgs;
-    bool RawBadBar = false;
-    splitLineFields(RawCode, RawLbl, RawOp, RawArgs, RawBadBar);
+    BarQuoteStatus RawBarStatus = BarQuoteStatus::Ok;
+    splitLineFields(RawCode, RawLbl, RawOp, RawArgs, RawBarStatus);
 
     // Step B: Handle skipped conditional branches without evaluating/expanding.
     if (!IsActive()) {
-      if (RawBadBar || RawOp.empty())
+      if (RawBarStatus != BarQuoteStatus::Ok || RawOp.empty())
         continue;
       if (RawOp.equals_insensitive("MACRO")) {
         ++SkippedMacroDepth;
@@ -693,14 +726,16 @@ bool ArmAsmControlEngine::executeBlock(
     }
 
     // Step C: Active MACRO definition (do NOT expand $var in prototype/body).
-    if (!RawBadBar && RawOp.equals_insensitive("MACRO")) {
+    if (RawBarStatus == BarQuoteStatus::Ok &&
+        RawOp.equals_insensitive("MACRO")) {
       if (handleMacroDefinition(Lines, Idx))
         return true;
       continue;
     }
 
     // Active WHILE loop: find matching WEND and loop cleanly.
-    if (!RawBadBar && RawOp.equals_insensitive("WHILE")) {
+    if (RawBarStatus == BarQuoteStatus::Ok &&
+        RawOp.equals_insensitive("WHILE")) {
       auto WendIdx = findMatchingWend(Lines, Idx);
       if (!WendIdx)
         return Parser.emitArmError(2075, "unterminated WHILE (missing WEND)");
@@ -750,18 +785,24 @@ bool ArmAsmControlEngine::executeBlock(
       continue;
 
     StringRef Label, Op, Args;
-    bool BadBar = false;
-    splitLineFields(Code, Label, Op, Args, BadBar);
-    if (BadBar) {
+    BarQuoteStatus BarStatus = BarQuoteStatus::Ok;
+    splitLineFields(Code, Label, Op, Args, BarStatus);
+    if (BarStatus == BarQuoteStatus::Unterminated) {
       Parser.emitArmError(2003, "unterminated bar-quoted identifier");
+      continue;
+    }
+    if (BarStatus == BarQuoteStatus::Empty) {
+      Parser.emitArmError(2075, "empty bar-quoted identifier");
       continue;
     }
 
     // Control-flow directives.
     if (isIfOp(Op)) {
       bool Cond = false;
-      if (!evalLogicalCond(Parser, Args, Cond))
+      if (!evalLogicalCond(Parser, Args, Cond)) {
+        CondStack.push_back({true, true, false, false});
         continue;
+      }
       CondStack.push_back({true, Cond, Cond, false});
       continue;
     }
