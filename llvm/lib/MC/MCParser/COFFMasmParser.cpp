@@ -542,6 +542,7 @@ bool COFFMasmParser::parseDirectiveModel(StringRef Directive, SMLoc Loc) {
 }
 
 bool COFFMasmParser::parseDirectiveOption(StringRef Directive, SMLoc Loc) {
+  auto &MasmP = cast<MCMasmParser>(getParser());
   auto parseOption = [&]() -> bool {
     StringRef Option;
     if (getParser().parseIdentifier(Option))
@@ -551,8 +552,11 @@ bool COFFMasmParser::parseDirectiveOption(StringRef Directive, SMLoc Loc) {
       if (parseToken(AsmToken::Colon) || getParser().parseIdentifier(MacroId))
         return TokError("expected :macroId after OPTION PROLOGUE");
       if (MacroId.equals_insensitive("none")) {
-        // Since we currently don't implement prologues/epilogues, NONE is our
-        // default.
+        MasmP.setPrologueEnabled(false);
+        return false;
+      }
+      if (MacroId.equals_insensitive("prologuedef")) {
+        MasmP.setPrologueEnabled(true);
         return false;
       }
       return TokError("OPTION PROLOGUE is currently unsupported");
@@ -562,19 +566,128 @@ bool COFFMasmParser::parseDirectiveOption(StringRef Directive, SMLoc Loc) {
       if (parseToken(AsmToken::Colon) || getParser().parseIdentifier(MacroId))
         return TokError("expected :macroId after OPTION EPILOGUE");
       if (MacroId.equals_insensitive("none")) {
-        // Since we currently don't implement prologues/epilogues, NONE is our
-        // default.
+        MasmP.setEpilogueEnabled(false);
+        return false;
+      }
+      if (MacroId.equals_insensitive("epiloguedef")) {
+        MasmP.setEpilogueEnabled(true);
         return false;
       }
       return TokError("OPTION EPILOGUE is currently unsupported");
     }
     if (Option.equals_insensitive("dotname")) {
-      cast<MCMasmParser>(getParser()).setDotName(true);
+      MasmP.setDotName(true);
       return false;
     }
     if (Option.equals_insensitive("nodotname")) {
-      cast<MCMasmParser>(getParser()).setDotName(false);
+      MasmP.setDotName(false);
       return false;
+    }
+    if (Option.equals_insensitive("scoped")) {
+      MasmP.setScopedLabels(true);
+      return false;
+    }
+    if (Option.equals_insensitive("noscoped")) {
+      MasmP.setScopedLabels(false);
+      return false;
+    }
+    if (Option.equals_insensitive("casemap")) {
+      StringRef Mode;
+      if (parseToken(AsmToken::Colon) || getParser().parseIdentifier(Mode))
+        return TokError("expected :mode after OPTION CASEMAP");
+      if (Mode.equals_insensitive("none")) {
+        MasmP.setCaseMap(MasmCaseMap::None);
+        return false;
+      }
+      if (Mode.equals_insensitive("all")) {
+        MasmP.setCaseMap(MasmCaseMap::All);
+        return false;
+      }
+      if (Mode.equals_insensitive("notpublic")) {
+        MasmP.setCaseMap(MasmCaseMap::NotPublic);
+        return false;
+      }
+      return TokError("invalid OPTION CASEMAP mode '" + Mode + "'");
+    }
+    if (Option.equals_insensitive("proc")) {
+      StringRef Vis;
+      if (parseToken(AsmToken::Colon) || getParser().parseIdentifier(Vis))
+        return TokError("expected :visibility after OPTION PROC");
+      if (Vis.equals_insensitive("public") || Vis.equals_insensitive("export")) {
+        MasmP.setDefaultProcPublic(true);
+        return false;
+      }
+      if (Vis.equals_insensitive("private")) {
+        MasmP.setDefaultProcPublic(false);
+        return false;
+      }
+      return TokError("invalid OPTION PROC visibility '" + Vis + "'");
+    }
+    if (Option.equals_insensitive("nokeyword")) {
+      if (parseToken(AsmToken::Colon))
+        return TokError("expected :<keywords> after OPTION NOKEYWORD");
+      std::string Keywords;
+      if (getTok().isNot(AsmToken::Less) ||
+          getParser().parseAngleBracketString(Keywords))
+        return TokError("expected <keywords> after OPTION NOKEYWORD:");
+      StringRef Remaining(Keywords);
+      while (!Remaining.empty()) {
+        Remaining = Remaining.ltrim(" \t,");
+        if (Remaining.empty())
+          break;
+        size_t End = Remaining.find_first_of(" \t,");
+        StringRef KW = Remaining.slice(0, End);
+        MasmP.disableKeyword(KW);
+        Remaining = (End == StringRef::npos) ? StringRef() : Remaining.substr(End);
+      }
+      return false;
+    }
+    if (Option.equals_insensitive("language")) {
+      StringRef Lang;
+      if (parseToken(AsmToken::Colon) || getParser().parseIdentifier(Lang))
+        return TokError("expected :language after OPTION LANGUAGE");
+      MasmCallingConv CC =
+          StringSwitch<MasmCallingConv>(Lang)
+              .CaseLower("c", MasmCallingConv::C)
+              .CaseLower("syscall", MasmCallingConv::Syscall)
+              .CaseLower("stdcall", MasmCallingConv::Stdcall)
+              .CaseLower("pascal", MasmCallingConv::Pascal)
+              .CaseLower("fortran", MasmCallingConv::Fortran)
+              .CaseLower("basic", MasmCallingConv::Basic)
+              .CaseLower("fastcall", MasmCallingConv::Fastcall)
+              .Default(MasmCallingConv::None);
+      if (CC == MasmCallingConv::None)
+        return TokError("invalid OPTION LANGUAGE '" + Lang + "'");
+      MasmP.setDefaultCallingConv(CC);
+      return false;
+    }
+    if (Option.equals_insensitive("oldstructs") ||
+        Option.equals_insensitive("nooldstructs") ||
+        Option.equals_insensitive("oldmacros") ||
+        Option.equals_insensitive("nooldmacros") ||
+        Option.equals_insensitive("expr32") ||
+        Option.equals_insensitive("expr16") ||
+        Option.equals_insensitive("ljmp") ||
+        Option.equals_insensitive("noljmp") ||
+        Option.equals_insensitive("m510") ||
+        Option.equals_insensitive("nom510") ||
+        Option.equals_insensitive("readonly") ||
+        Option.equals_insensitive("noreadonly") ||
+        Option.equals_insensitive("emulator") ||
+        Option.equals_insensitive("noemulator") ||
+        Option.equals_insensitive("nosignextend")) {
+      return false;
+    }
+    if (Option.equals_insensitive("offset") ||
+        Option.equals_insensitive("segment") ||
+        Option.equals_insensitive("setif2")) {
+      if (parseToken(AsmToken::Colon))
+        return TokError("expected :value after OPTION " + Option);
+      if (getTok().is(AsmToken::Identifier) || getTok().is(AsmToken::Integer)) {
+        Lex();
+        return false;
+      }
+      return TokError("expected value after OPTION " + Option + ":");
     }
     return TokError("OPTION '" + Option + "' is currently unsupported");
   };
@@ -619,7 +732,8 @@ bool COFFMasmParser::parseDirectiveProc(StringRef Directive, SMLoc Loc) {
 
   MasmCallingConv ExplicitCC = MasmCallingConv::None;
   bool HasExplicitCC = false;
-  if (getLexer().is(AsmToken::Identifier)) {
+  if (getLexer().is(AsmToken::Identifier) &&
+      !MasmP.isKeywordDisabled(getTok().getString())) {
     StringRef nextVal = getTok().getString();
     MasmCallingConv ParsedCC =
         StringSwitch<MasmCallingConv>(nextVal)
@@ -638,7 +752,7 @@ bool COFFMasmParser::parseDirectiveProc(StringRef Directive, SMLoc Loc) {
     }
   }
 
-  bool External = true;
+  bool External = MasmP.isDefaultProcPublic();
   if (getLexer().is(AsmToken::Identifier)) {
     StringRef nextVal = getTok().getString();
     SMLoc nextLoc = getTok().getLoc();

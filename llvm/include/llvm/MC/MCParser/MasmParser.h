@@ -25,6 +25,9 @@ class MCSymbol;
 /// CodeView debug information level emitted by the MASM parser.
 enum class MasmDebugInfoKind { Disabled, None, LineTablesOnly, Full };
 
+/// MASM identifier case mapping mode (OPTION CASEMAP / /Cp / /Cu / /Cx).
+enum class MasmCaseMap { NotPublic, None, All };
+
 /// MASM calling convention / language type (.MODEL, PUBLIC, EXTERN, PROC).
 enum class MasmCallingConv {
   None,
@@ -108,6 +111,28 @@ public:
   virtual bool consumePendingPublic(StringRef Name,
                                     MasmCallingConv *OutCC = nullptr,
                                     bool *HasExplicitCC = nullptr) = 0;
+
+  /// Set / get OPTION CASEMAP mode.
+  virtual void setCaseMap(MasmCaseMap Map) = 0;
+  virtual MasmCaseMap getCaseMap() const = 0;
+
+  /// Set / get OPTION SCOPED / NOSCOPED label visibility inside PROC.
+  virtual void setScopedLabels(bool Scoped) = 0;
+  virtual bool isScopedLabels() const = 0;
+
+  /// Set / get OPTION PROC:PUBLIC|PRIVATE default procedure visibility.
+  virtual void setDefaultProcPublic(bool Public) = 0;
+  virtual bool isDefaultProcPublic() const = 0;
+
+  /// Set / get OPTION PROLOGUE / EPILOGUE enable state.
+  virtual void setPrologueEnabled(bool Enable) = 0;
+  virtual bool isPrologueEnabled() const = 0;
+  virtual void setEpilogueEnabled(bool Enable) = 0;
+  virtual bool isEpilogueEnabled() const = 0;
+
+  /// Record / query keywords disabled via OPTION NOKEYWORD:<...>.
+  virtual void disableKeyword(StringRef Keyword) = 0;
+  virtual bool isKeywordDisabled(StringRef Keyword) const = 0;
 };
 
 /// Create an MCMasmParser instance for parsing Microsoft MASM-style assembly.
