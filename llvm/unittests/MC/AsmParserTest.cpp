@@ -12,6 +12,8 @@
 #include "llvm/MC/MCObjectFileInfo.h"
 #include "llvm/MC/MCParser/MCAsmParser.h"
 #include "llvm/MC/MCParser/MCTargetAsmParser.h"
+#include "llvm/MC/MCParser/MasmParser.h"
+#include "llvm/MC/MCSymbolCOFF.h"
 #include "llvm/MC/MCRegisterInfo.h"
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/MC/MCSubtargetInfo.h"
@@ -88,6 +90,69 @@ TEST(AsmParserTest, SavedDiagHandlerReceivesRemappedLineInfo) {
   EXPECT_EQ(Diags[0].Filename, "virtual.s");
   EXPECT_EQ(Diags[0].LineNo, 100);
   EXPECT_EQ(Diags[0].Message, "boom");
+}
+
+TEST(AsmParserTest, MasmParserCOFFSymbolVisibility) {
+  llvm::InitializeAllTargetInfos();
+  llvm::InitializeAllTargetMCs();
+  llvm::InitializeAllAsmParsers();
+
+  Triple TT("x86_64-pc-windows-msvc");
+  std::string Error;
+  const Target *TheTarget = TargetRegistry::lookupTarget(TT, Error);
+  if (!TheTarget)
+    GTEST_SKIP();
+
+  MCTargetOptions MCOptions;
+  MCOptions.AssemblyLanguage = "masm";
+  std::unique_ptr<MCRegisterInfo> MRI(TheTarget->createMCRegInfo(TT));
+  std::unique_ptr<MCAsmInfo> MAI(
+      TheTarget->createMCAsmInfo(*MRI, TT, MCOptions));
+  std::unique_ptr<const MCSubtargetInfo> STI(
+      TheTarget->createMCSubtargetInfo(TT, "", ""));
+  std::unique_ptr<const MCInstrInfo> MII(TheTarget->createMCInstrInfo());
+
+  SourceMgr SrcMgr;
+  SrcMgr.AddNewSourceBuffer(
+      MemoryBuffer::getMemBuffer(
+          "EXTERN ext_sym:QWORD\n"
+          "EXTERNDEF extdef_sym:QWORD\n"
+          "MYREC RECORD f1:4, f2:4\n"
+          "VAL1 EQU 42\n"
+          "VAL2 = 7\n"
+          "LEN SIZESTR <hello>\n"
+          "POS INSTR <hello>, <ll>\n"
+          ".data\n"
+          "DQ extdef_sym\n"
+          "END\n",
+          "coff_vis.asm"),
+      SMLoc());
+
+  MCContext Ctx(TT, *MAI, *MRI, *STI, &SrcMgr);
+  std::unique_ptr<MCObjectFileInfo> MOFI(
+      TheTarget->createMCObjectFileInfo(Ctx, /*PIC=*/false));
+  Ctx.setObjectFileInfo(MOFI.get());
+
+  std::unique_ptr<MCStreamer> Streamer(createNullStreamer(Ctx));
+  struct tm TM = {};
+  std::unique_ptr<MCAsmParser> Parser(
+      createMCMasmParser(SrcMgr, Ctx, *Streamer, *MAI, TM));
+  std::unique_ptr<MCTargetAsmParser> TAP(
+      TheTarget->createMCAsmParser(*STI, *Parser, *MII));
+  ASSERT_TRUE(TAP);
+  Parser->setTargetParser(*TAP);
+
+  EXPECT_FALSE(Parser->Run(/*NoInitialTextSection=*/true));
+  ASSERT_EQ(Ctx.getObjectFileType(), MCContext::IsCOFF);
+  auto *ExtSym = static_cast<MCSymbolCOFF *>(Ctx.lookupSymbol("ext_sym"));
+  auto *ExtDefSym = static_cast<MCSymbolCOFF *>(Ctx.lookupSymbol("extdef_sym"));
+  auto *RecField = static_cast<MCSymbolCOFF *>(Ctx.lookupSymbol("f1"));
+  auto *Val1 = static_cast<MCSymbolCOFF *>(Ctx.lookupSymbol("VAL1"));
+  ASSERT_TRUE(ExtSym && ExtDefSym && RecField && Val1);
+  EXPECT_TRUE(ExtSym->isExternal());
+  EXPECT_TRUE(ExtDefSym->isExternal());
+  EXPECT_FALSE(RecField->isExternal());
+  EXPECT_FALSE(Val1->isExternal());
 }
 
 } // namespace
