@@ -3142,7 +3142,11 @@ bool X86AsmParser::parseIntelOperand(OperandVector &Operands, StringRef Name) {
       }
     }
 
-    Operands.push_back(X86Operand::CreateImm(Disp, Start, End));
+    auto ImmOp = X86Operand::CreateImm(Disp, Start, End);
+    if (Parser.isParsingMasm() && is64BitMode() && SM.isOffsetOperator() &&
+        !SM.isAbsSym() && !SM.getSymSubtrahend() && !isa<MCConstantExpr>(Disp))
+      ImmOp->setIs64BitSymOffset();
+    Operands.push_back(std::move(ImmOp));
     return false;
   }
 
