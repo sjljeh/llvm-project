@@ -74,6 +74,177 @@ large_mismatch ENDP
 ; CHECK:         NumberOfOps: 1
 ; CHECK:         IpOffsetOfLastInstruction: 0x1
 
+; Function with 10 epilogs (>7) is automatically split into chained
+; RUNTIME_FUNCTION fragments.
+ep10 PROC FRAME
+    push rbx
+    .pushreg rbx
+    .endprolog
+    test ecx, ecx
+    jz ep0
+    .beginepilog
+    pop rbx
+    .popreg rbx
+    .endepilog
+    ret
+ep0:
+    test ecx, ecx
+    jz ep1
+    .beginepilog
+    pop rbx
+    .popreg rbx
+    .endepilog
+    ret
+ep1:
+    test ecx, ecx
+    jz ep2
+    .beginepilog
+    pop rbx
+    .popreg rbx
+    .endepilog
+    ret
+ep2:
+    test ecx, ecx
+    jz ep3
+    .beginepilog
+    pop rbx
+    .popreg rbx
+    .endepilog
+    ret
+ep3:
+    test ecx, ecx
+    jz ep4
+    .beginepilog
+    pop rbx
+    .popreg rbx
+    .endepilog
+    ret
+ep4:
+    test ecx, ecx
+    jz ep5
+    .beginepilog
+    pop rbx
+    .popreg rbx
+    .endepilog
+    ret
+ep5:
+    test ecx, ecx
+    jz ep6
+    .beginepilog
+    pop rbx
+    .popreg rbx
+    .endepilog
+    ret
+ep6:
+    test ecx, ecx
+    jz ep7
+    .beginepilog
+    pop rbx
+    .popreg rbx
+    .endepilog
+    ret
+ep7:
+    test ecx, ecx
+    jz ep8
+    .beginepilog
+    pop rbx
+    .popreg rbx
+    .endepilog
+    ret
+ep8:
+    .beginepilog
+    pop rbx
+    .popreg rbx
+    .endepilog
+    ret
+ep10 ENDP
+
+; CHECK-LABEL: StartAddress: ep10
+; CHECK:       Version: 3
+; CHECK:       Flags [ (0x0)
+; CHECK:       NumberOfOps: 1
+; CHECK:       NumberOfEpilogs: 7
+; CHECK:       RuntimeFunction {
+; CHECK:         StartAddress: ep10 +0x
+; CHECK:         Version: 3
+; CHECK:         Flags [ (0x4)
+; CHECK:           ChainInfo (0x4)
+; CHECK:         ]
+; CHECK:         NumberOfOps: 0
+; CHECK:         NumberOfEpilogs: 3
+; CHECK:         Chained {
+; CHECK:           StartAddress: ep10
+
+; 40 KB function with early epilog + late epilog splits into chained
+; fragments so signed 16-bit EpilogOffset does not overflow.
+bigfunc_early_late PROC FRAME
+    push rbx
+    .pushreg rbx
+    .endprolog
+    test ecx, ecx
+    jnz late_lbl
+    .beginepilog
+    pop rbx
+    .popreg rbx
+    .endepilog
+    ret
+late_lbl:
+    db 40000 dup (90h)
+    .beginepilog
+    pop rbx
+    .popreg rbx
+    .endepilog
+    ret
+bigfunc_early_late ENDP
+
+; CHECK-LABEL: StartAddress: bigfunc_early_late
+; CHECK:       Version: 3
+; CHECK:       Flags [ (0x0)
+; CHECK:       NumberOfOps: 1
+; CHECK:       NumberOfEpilogs: 1
+; CHECK:       RuntimeFunction {
+; CHECK:         StartAddress: bigfunc_early_late +0x
+; CHECK:         Version: 3
+; CHECK:         Flags [ (0x4)
+; CHECK:           ChainInfo (0x4)
+; CHECK:         ]
+; CHECK:         NumberOfOps: 0
+; CHECK:         NumberOfEpilogs: 1
+; CHECK:         Chained {
+; CHECK:           StartAddress: bigfunc_early_late
+
+; 40 KB function with only a single early epilog emits a trailing
+; 0-epilog chained fragment.
+bigfunc_only_early PROC FRAME
+    push rbx
+    .pushreg rbx
+    .endprolog
+    test ecx, ecx
+    jnz tail_pad
+    .beginepilog
+    pop rbx
+    .popreg rbx
+    .endepilog
+    ret
+tail_pad:
+    db 40000 dup (90h)
+    int3
+bigfunc_only_early ENDP
+
+; CHECK-LABEL: StartAddress: bigfunc_only_early
+; CHECK:       Version: 3
+; CHECK:       Flags [ (0x0)
+; CHECK:       NumberOfEpilogs: 1
+; CHECK:       RuntimeFunction {
+; CHECK:         StartAddress: bigfunc_only_early +0x
+; CHECK:         Version: 3
+; CHECK:         Flags [ (0x4)
+; CHECK:           ChainInfo (0x4)
+; CHECK:         ]
+; CHECK:         NumberOfEpilogs: 0
+; CHECK:         Chained {
+; CHECK:           StartAddress: bigfunc_only_early
+
 ; SAVE_XMM128 uses 16-byte scaling up to 1048560 (0xFFFF0) and only
 ; switches to SAVE_XMM128_FAR at 1048576 (0x100000).
 savexmm_bounds PROC FRAME
