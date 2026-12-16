@@ -872,33 +872,14 @@ void Writer::writePEChecksum() {
   llvm::TimeTraceScope timeScope("PE checksum");
 
   // https://docs.microsoft.com/en-us/windows/win32/debug/pe-format#checksum
-  uint32_t *buf = (uint32_t *)buffer->getBufferStart();
-  uint32_t size = (uint32_t)(buffer->getBufferSize());
-
-  pe32_header *peHeader = (pe32_header *)((uint8_t *)buf + coffHeaderOffset +
-                                          sizeof(coff_file_header));
-
-  uint64_t sum = 0;
-  uint32_t count = size;
-  ulittle16_t *addr = (ulittle16_t *)buf;
-
-  // The PE checksum algorithm, implemented as suggested in RFC1071
-  while (count > 1) {
-    sum += *addr++;
-    count -= 2;
-  }
-
-  // Add left-over byte, if any
-  if (count > 0)
-    sum += *(unsigned char *)addr;
-
-  // Fold 32-bit sum to 16 bits
-  while (sum >> 16) {
-    sum = (sum & 0xffff) + (sum >> 16);
-  }
-
-  sum += size;
-  peHeader->CheckSum = sum;
+  uint8_t *buf = buffer->getBufferStart();
+  size_t size = buffer->getBufferSize();
+  pe32_header *peHeader = reinterpret_cast<pe32_header *>(
+      buf + coffHeaderOffset + sizeof(coff_file_header));
+  size_t checkSumOffset =
+      static_cast<size_t>(reinterpret_cast<uint8_t *>(&peHeader->CheckSum) - buf);
+  peHeader->CheckSum =
+      object::computePEChecksum(ArrayRef<uint8_t>(buf, size), checkSumOffset);
 }
 
 // The main function of the writer.
