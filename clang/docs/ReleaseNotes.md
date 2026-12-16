@@ -303,6 +303,12 @@ features cannot lower the translation-unit ABI level;
   expanded into XMM registers, matching MSVC. `-fclang-abi-compat=23` restores
   the previous behavior.
 
+- On Windows ARM32 and ARM64, MSVC HFA/HVA disqualifiers now uniformly reject
+  empty bases and fields (including `[[msvc::no_unique_address]]` empty fields),
+  anonymous nested structs/unions, deleted special member functions, and
+  non-trivial move assignment. `-fclang-abi-compat=23` restores the previous
+  behavior.
+
 ### AST Dumping Potentially Breaking Changes
 
 - The AST printer (`-ast-print`) now prints a floating-point literal as the

@@ -131,14 +131,14 @@ union EmptyBaseUnionMember {
 void arg_empty_base_union_member(EmptyBaseUnionMember s) {}
 // CHECK: define{{.*}} void @arg_empty_base_union_member([2 x i64] %{{.*}})
 
-// Fields are not checked against the MSVC rules. An empty field that occupies
-// no storage adds no padding, so the record is an HFA.
+// An empty [[msvc::no_unique_address]] field still disqualifies the record
+// from HFA on Windows ARM64 (matching MSVC).
 struct NoUniqueAddressEmpty {
   [[msvc::no_unique_address]] Empty e;
   double a, b;
 };
 void arg_no_unique_address_empty(NoUniqueAddressEmpty s) {}
-// CHECK: define{{.*}} void @arg_no_unique_address_empty([2 x double] %{{.*}})
+// CHECK: define{{.*}} void @arg_no_unique_address_empty([2 x i64] %{{.*}})
 
 // A record whose only member is a zero-length array is not empty in the
 // std::is_empty sense, so it does not disqualify a derived record.

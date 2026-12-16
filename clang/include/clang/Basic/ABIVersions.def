@@ -191,6 +191,9 @@ ABI_VER_MAJOR(22)
 ///     disqualifiers.
 ///   - On 32-bit x86 `__vectorcall`, pass oversized HFAs (`>4` elements) via
 ///     `byval` and expand mixed float+integer structs into scalar arguments.
+///   - On Windows ARM32 and ARM64, omit MSVC HFA/HVA disqualifiers for empty
+///     fields, anonymous nested structs/unions, deleted special members, and
+///     non-trivial move assignment (and all MSVC disqualifiers on ARM32).
 ABI_VER_MAJOR(23)
 
 /// Conform to the underlying platform's C and C++ ABIs as closely as we can.
