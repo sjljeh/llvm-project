@@ -1871,6 +1871,10 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
 - Under `-fms-compatibility`, token pasting (`##`) now matches MSVC's numeric
   prefix expansion and punctuation pasting behavior.
 
+- Under `-fms-compatibility`, invalid preprocessor `##` token pastes now emit
+  a non-error `-Winvalid-token-paste` warning (retaining the default error
+  under `-fms-extensions` alone), and `&##ident` is accepted silently to match
+  MSVC/WDK macros.
 #### LoongArch Support
 
 - `loongarch32-*-none-elf` and `loongarch64-*-none-elf` targets now use the

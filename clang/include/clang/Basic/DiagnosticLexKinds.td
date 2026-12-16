@@ -805,7 +805,10 @@ def err_pp_bad_paste : Error<
   "pasting formed '%0', an invalid preprocessing token">;
 def ext_pp_bad_paste_ms : ExtWarn<
   "pasting formed '%0', an invalid preprocessing token">, DefaultError,
-  InGroup<DiagGroup<"invalid-token-paste">>;
+  InGroup<InvalidTokenPaste>;
+def ext_pp_bad_paste_ms_compat : ExtWarn<
+  "pasting formed '%0', an invalid preprocessing token">,
+  InGroup<InvalidTokenPaste>;
 def err_pp_operator_used_as_macro_name : Error<
   "C++ operator %0 (aka %1) used as a macro name">;
 def ext_pp_operator_used_as_macro_name : Extension<
