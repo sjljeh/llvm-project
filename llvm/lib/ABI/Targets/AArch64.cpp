@@ -691,12 +691,17 @@ static bool isMSVCPermittedHomogeneousAggregate(const RecordType *RT) {
       RT->hasNonTrivialDefaultConstructor())
     return false;
 
-  auto IsPermittedBase = [](const FieldInfo &Base) {
-    const auto *BaseRT = dyn_cast<RecordType>(Base.FieldType);
-    return !BaseRT || isMSVCPermittedHomogeneousAggregate(BaseRT);
+  auto IsPermittedField = [](const FieldInfo &Field) {
+    const Type *FT = Field.FieldType;
+    while (const auto *AT = dyn_cast<ArrayType>(FT))
+      FT = AT->getElementType();
+    const auto *FieldRT = dyn_cast<RecordType>(FT);
+    return !FieldRT || !FieldRT->isCXXRecord() ||
+           isMSVCPermittedHomogeneousAggregate(FieldRT);
   };
-  return all_of(RT->getBaseClasses(), IsPermittedBase) &&
-         all_of(RT->getVirtualBaseClasses(), IsPermittedBase);
+  return all_of(RT->getBaseClasses(), IsPermittedField) &&
+         all_of(RT->getVirtualBaseClasses(), IsPermittedField) &&
+         all_of(RT->getFields(), IsPermittedField);
 }
 
 bool AArch64TargetInfo::isPermittedToBeHomogeneousAggregate(
