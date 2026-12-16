@@ -486,6 +486,9 @@ private:
   /// Maps struct tags to struct definitions.
   StringMap<StructInfo> Structs;
 
+  /// Maps typedef names to underlying type descriptors.
+  StringMap<AsmTypeInfo> Typedefs;
+
   /// Maps data location names to types.
   StringMap<AsmTypeInfo> KnownType;
 
@@ -866,6 +869,12 @@ private:
     DK_DF,
     DK_DQ,
     DK_DW,
+    DK_MMWORD,
+    DK_TBYTE,
+    DK_DT,
+    DK_OWORD,
+    DK_YMMWORD,
+    DK_ZMMWORD,
     DK_REAL4,
     DK_REAL8,
     DK_REAL10,
@@ -928,6 +937,7 @@ private:
     DK_RECORD,
     DK_LABEL,
     DK_LOCAL,
+    DK_TYPEDEF,
     DK_ENDS,
     DK_END,
     DK_PUSHFRAME,
@@ -1101,6 +1111,7 @@ private:
                             StringRef Name, SMLoc NameLoc);
   bool parseDirectiveRecord(StringRef Name, SMLoc NameLoc);
   bool parseDirectiveLabel(StringRef Name, SMLoc NameLoc);
+  bool parseDirectiveTypedef(StringRef Name, SMLoc NameLoc);
   bool parseDirectiveNestedStruct(StringRef Directive, DirectiveKind DirKind);
   bool parseDirectiveEnds(StringRef Name, SMLoc NameLoc);
   bool parseDirectiveNestedEnds();
@@ -3198,7 +3209,17 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
     case DK_QWORD:
     case DK_SQWORD:
     case DK_DQ:
+    case DK_MMWORD:
       return parseDirectiveValue(IDVal, 8);
+    case DK_TBYTE:
+    case DK_DT:
+      return parseDirectiveValue(IDVal, 10);
+    case DK_OWORD:
+      return parseDirectiveValue(IDVal, 16);
+    case DK_YMMWORD:
+      return parseDirectiveValue(IDVal, 32);
+    case DK_ZMMWORD:
+      return parseDirectiveValue(IDVal, 64);
     case DK_REAL4:
       return parseDirectiveRealValue(IDVal, APFloat::IEEEsingle(), 4);
     case DK_REAL8:
@@ -3297,11 +3318,27 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
   if (!nextVal.equals_insensitive("struct") &&
       !nextVal.equals_insensitive("struc") &&
       !nextVal.equals_insensitive("union") &&
-      !nextVal.equals_insensitive("ends")) {
+      !nextVal.equals_insensitive("ends") &&
+      !nextVal.equals_insensitive("typedef")) {
     auto IDIt = Structs.find(identifierKey(IDVal));
     if (IDIt != Structs.end())
       return parseDirectiveStructValue(/*Structure=*/IDIt->getValue(), IDVal,
                                        IDLoc);
+    auto TDIt = Typedefs.find(identifierKey(IDVal));
+    if (TDIt != Typedefs.end()) {
+      const AsmTypeInfo &T = TDIt->second;
+      auto SIt = Structs.find(identifierKey(T.Name));
+      if (SIt != Structs.end())
+        return parseDirectiveStructValue(SIt->second, IDVal, IDLoc);
+      if (T.Name.equals_insensitive("real4"))
+        return parseDirectiveRealValue(IDVal, APFloat::IEEEsingle(), 4);
+      if (T.Name.equals_insensitive("real8"))
+        return parseDirectiveRealValue(IDVal, APFloat::IEEEdouble(), 8);
+      if (T.Name.equals_insensitive("real10"))
+        return parseDirectiveRealValue(IDVal, APFloat::x87DoubleExtended(), 10);
+      if (T.Size > 0)
+        return parseDirectiveValue(IDVal, T.Size);
+    }
   }
 
   const AsmToken afterNextTok = peekTok();
@@ -3408,6 +3445,38 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
   case DK_DQ:
     Lex();
     return parseDirectiveNamedValue(nextVal, 8, IDVal, IDLoc);
+  case DK_MMWORD:
+    if (afterNextTok.is(AsmToken::Identifier) &&
+        afterNextTok.getString().equals_insensitive("ptr"))
+      break;
+    Lex();
+    return parseDirectiveNamedValue(nextVal, 8, IDVal, IDLoc);
+  case DK_TBYTE:
+    if (afterNextTok.is(AsmToken::Identifier) &&
+        afterNextTok.getString().equals_insensitive("ptr"))
+      break;
+    [[fallthrough]];
+  case DK_DT:
+    Lex();
+    return parseDirectiveNamedValue(nextVal, 10, IDVal, IDLoc);
+  case DK_OWORD:
+    if (afterNextTok.is(AsmToken::Identifier) &&
+        afterNextTok.getString().equals_insensitive("ptr"))
+      break;
+    Lex();
+    return parseDirectiveNamedValue(nextVal, 16, IDVal, IDLoc);
+  case DK_YMMWORD:
+    if (afterNextTok.is(AsmToken::Identifier) &&
+        afterNextTok.getString().equals_insensitive("ptr"))
+      break;
+    Lex();
+    return parseDirectiveNamedValue(nextVal, 32, IDVal, IDLoc);
+  case DK_ZMMWORD:
+    if (afterNextTok.is(AsmToken::Identifier) &&
+        afterNextTok.getString().equals_insensitive("ptr"))
+      break;
+    Lex();
+    return parseDirectiveNamedValue(nextVal, 64, IDVal, IDLoc);
   case DK_REAL4:
     Lex();
     return parseDirectiveNamedRealValue(nextVal, APFloat::IEEEsingle(), 4,
@@ -3430,6 +3499,9 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
   case DK_LABEL:
     Lex();
     return parseDirectiveLabel(IDVal, IDLoc);
+  case DK_TYPEDEF:
+    Lex();
+    return parseDirectiveTypedef(IDVal, IDLoc);
   case DK_ENDS:
     Lex();
     return parseDirectiveEnds(IDVal, IDLoc);
@@ -3448,6 +3520,29 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
     Lex();
     return parseDirectiveNamedStructValue(/*Structure=*/NextIt->getValue(),
                                           nextVal, nextLoc, IDVal);
+  }
+  if (!(afterNextTok.is(AsmToken::Identifier) &&
+        afterNextTok.getString().equals_insensitive("ptr"))) {
+    auto TDNextIt = Typedefs.find(identifierKey(nextVal));
+    if (TDNextIt != Typedefs.end()) {
+      const AsmTypeInfo T = TDNextIt->second;
+      Lex();
+      auto SIt = Structs.find(identifierKey(T.Name));
+      if (SIt != Structs.end())
+        return parseDirectiveNamedStructValue(SIt->second, nextVal, nextLoc,
+                                              IDVal);
+      if (T.Name.equals_insensitive("real4"))
+        return parseDirectiveNamedRealValue(nextVal, APFloat::IEEEsingle(), 4,
+                                            IDVal, IDLoc);
+      if (T.Name.equals_insensitive("real8"))
+        return parseDirectiveNamedRealValue(nextVal, APFloat::IEEEdouble(), 8,
+                                            IDVal, IDLoc);
+      if (T.Name.equals_insensitive("real10"))
+        return parseDirectiveNamedRealValue(
+            nextVal, APFloat::x87DoubleExtended(), 10, IDVal, IDLoc);
+      if (T.Size > 0)
+        return parseDirectiveNamedValue(nextVal, T.Size, IDVal, IDLoc);
+    }
   }
 
   // __asm _emit or __asm __emit
@@ -4533,8 +4628,13 @@ bool MasmParser::parseDirectiveAscii(StringRef IDVal, bool ZeroTerminated) {
 bool MasmParser::emitIntValue(const MCExpr *Value, unsigned Size) {
   // Special case constant expressions to match code generator.
   if (const MCConstantExpr *MCE = dyn_cast<MCConstantExpr>(Value)) {
-    assert(Size <= 8 && "Invalid size");
     int64_t IntValue = MCE->getValue();
+    if (Size > 8) {
+      getStreamer().emitIntValue(IntValue, 8);
+      uint8_t Fill = IntValue < 0 ? 0xFF : 0x00;
+      getStreamer().emitFill(Size - 8, Fill);
+      return false;
+    }
     if (!isUIntN(8 * Size, IntValue) && !isIntN(8 * Size, IntValue))
       return Error(MCE->getLoc(), "out of range literal value");
     getStreamer().emitIntValue(IntValue, Size);
@@ -4542,7 +4642,10 @@ bool MasmParser::emitIntValue(const MCExpr *Value, unsigned Size) {
     const MCSymbolRefExpr *MSE = dyn_cast<MCSymbolRefExpr>(Value);
     if (MSE && MSE->getSymbol().getName() == "?") {
       // ? initializer; treat as 0.
-      getStreamer().emitIntValue(0, Size);
+      if (Size > 8)
+        getStreamer().emitZeros(Size);
+      else
+        getStreamer().emitIntValue(0, Size);
     } else {
       MCValue Val;
       if (Value->evaluateAsRelocatable(Val, nullptr)) {
@@ -4671,6 +4774,15 @@ bool MasmParser::emitScalarInitializer(unsigned Size, unsigned &TotalCount) {
     return false;
   }
 
+  if (Size > 8 && getTok().is(AsmToken::BigNum)) {
+    APInt Val = getTok().getAPIntVal();
+    Lex();
+    APInt Extended = Val.zextOrTrunc(Size * 8);
+    for (unsigned B = 0; B < Size; ++B)
+      getStreamer().emitInt8(Extended.extractBitsAsZExtValue(8, B * 8));
+    ++TotalCount;
+    return false;
+  }
   const MCExpr *Value;
   if (parseExpression(Value))
     return true;
@@ -5409,6 +5521,22 @@ bool MasmParser::emitStructInitializer(const StructInfo &Structure,
                  "cannot initialize a value of type '" + Structure.Name +
                      "'; 'org' was used in the type's declaration");
   size_t Index = 0, Offset = 0;
+  if (Structure.IsUnion) {
+    if (!Structure.Fields.empty()) {
+      const auto &Field = Structure.Fields[0];
+      if (!Initializer.FieldInitializers.empty()) {
+        if (emitFieldInitializer(Field, Initializer.FieldInitializers[0]))
+          return true;
+      } else {
+        if (emitFieldValue(Field))
+          return true;
+      }
+      Offset = Field.SizeOf;
+    }
+    if (Offset < Structure.Size)
+      getStreamer().emitZeros(Structure.Size - Offset);
+    return false;
+  }
   for (const auto &Init : Initializer.FieldInitializers) {
     const auto &Field = Structure.Fields[Index++];
     getStreamer().emitZeros(Field.Offset - Offset);
@@ -5589,6 +5717,19 @@ bool MasmParser::parseDirectiveLabel(StringRef Name, SMLoc NameLoc) {
 
   if (HasDataType)
     KnownType[identifierKey(Name)] = Type;
+  return false;
+}
+
+/// parseDirectiveTypedef
+///   ::= name TYPEDEF type
+bool MasmParser::parseDirectiveTypedef(StringRef Name, SMLoc NameLoc) {
+  AsmTypeInfo Type;
+  bool HasDataType = false;
+  if (parseMasmTypeSpec(Type, HasDataType, /*AllowAbs=*/false))
+    return addErrorSuffix(" in 'typedef' directive");
+  if (parseEOL())
+    return addErrorSuffix(" in 'typedef' directive");
+  Typedefs[identifierKey(Name)] = Type;
   return false;
 }
 
@@ -5825,41 +5966,11 @@ bool MasmParser::parseDirectiveNestedEnds() {
   Structure.Size = llvm::alignTo(Structure.Size, Structure.Alignment);
 
   StructInfo &ParentStruct = StructInProgress.back();
-  if (Structure.Name.empty()) {
-    // Anonymous substructures' fields are addressed as if they belong to the
-    // parent structure - so we transfer them to the parent here.
-    const size_t OldFields = ParentStruct.Fields.size();
-    ParentStruct.Fields.insert(
-        ParentStruct.Fields.end(),
-        std::make_move_iterator(Structure.Fields.begin()),
-        std::make_move_iterator(Structure.Fields.end()));
-    for (const auto &FieldByName : Structure.FieldsByName) {
-      ParentStruct.FieldsByName[FieldByName.getKey()] =
-          FieldByName.getValue() + OldFields;
-    }
-
-    unsigned FirstFieldOffset = 0;
-    if (!Structure.Fields.empty() && !ParentStruct.IsUnion) {
-      FirstFieldOffset = llvm::alignTo(
-          ParentStruct.NextOffset,
-          std::min(ParentStruct.Alignment, Structure.AlignmentSize));
-    }
-
-    if (ParentStruct.IsUnion) {
-      ParentStruct.Size = std::max(ParentStruct.Size, Structure.Size);
-    } else {
-      for (auto &Field : llvm::drop_begin(ParentStruct.Fields, OldFields))
-        Field.Offset += FirstFieldOffset;
-
-      const unsigned StructureEnd = FirstFieldOffset + Structure.Size;
-      if (!ParentStruct.IsUnion) {
-        ParentStruct.NextOffset = StructureEnd;
-      }
-      ParentStruct.Size = std::max(ParentStruct.Size, StructureEnd);
-    }
-  } else {
+  {
+    unsigned AlignSz =
+        Structure.AlignmentSize ? Structure.AlignmentSize : 1;
     FieldInfo &Field = ParentStruct.addField(Structure.Name, FT_STRUCT,
-                                             Structure.AlignmentSize);
+                                             AlignSz);
     StructFieldInfo &StructInfo = Field.Contents.StructInfo;
     Field.Type = Structure.Size;
     Field.LengthOf = 1;
@@ -7314,11 +7425,19 @@ void MasmParser::initializeDirectiveKindMap() {
   DirectiveKindMap["fword"] = DK_FWORD;
   DirectiveKindMap["qword"] = DK_QWORD;
   DirectiveKindMap["sqword"] = DK_SQWORD;
+  DirectiveKindMap["mmword"] = DK_MMWORD;
+  DirectiveKindMap["tbyte"] = DK_TBYTE;
+  DirectiveKindMap["dt"] = DK_DT;
+  DirectiveKindMap["oword"] = DK_OWORD;
+  DirectiveKindMap["xmmword"] = DK_OWORD;
+  DirectiveKindMap["ymmword"] = DK_YMMWORD;
+  DirectiveKindMap["zmmword"] = DK_ZMMWORD;
   DirectiveKindMap["real4"] = DK_REAL4;
   DirectiveKindMap["real8"] = DK_REAL8;
   DirectiveKindMap["real10"] = DK_REAL10;
   DirectiveKindMap["record"] = DK_RECORD;
   DirectiveKindMap["label"] = DK_LABEL;
+  DirectiveKindMap["typedef"] = DK_TYPEDEF;
   DirectiveKindMap["align"] = DK_ALIGN;
   DirectiveKindMap["even"] = DK_EVEN;
   DirectiveKindMap["org"] = DK_ORG;
@@ -8014,8 +8133,20 @@ bool MasmParser::lookUpField(const StructInfo &Structure, StringRef Member,
       }
     }
   }
-  if (FieldIt == Structure.FieldsByName.end())
+  if (FieldIt == Structure.FieldsByName.end()) {
+    for (const FieldInfo &Sub : Structure.Fields) {
+      if (Sub.Contents.FT == FT_STRUCT &&
+          Sub.Contents.StructInfo.Structure.Name.empty()) {
+        AsmFieldInfo SubInfo;
+        if (!lookUpField(Sub.Contents.StructInfo.Structure, Member, SubInfo)) {
+          Info.Offset += Sub.Offset + SubInfo.Offset;
+          Info.Type = SubInfo.Type;
+          return false;
+        }
+      }
+    }
     return true;
+  }
 
   const FieldInfo &Field = Structure.Fields[FieldIt->second];
   if (FieldMember.empty()) {
@@ -8047,7 +8178,11 @@ bool MasmParser::lookUpType(StringRef Name, AsmTypeInfo &Info) const {
                       .CasesLower({"word", "dw", "sword"}, 2)
                       .CasesLower({"dword", "dd", "sdword"}, 4)
                       .CasesLower({"fword", "df"}, 6)
-                      .CasesLower({"qword", "dq", "sqword"}, 8)
+                      .CasesLower({"qword", "dq", "sqword", "mmword"}, 8)
+                      .CasesLower({"tbyte", "dt"}, 10)
+                      .CasesLower({"oword", "xmmword"}, 16)
+                      .CaseLower("ymmword", 32)
+                      .CaseLower("zmmword", 64)
                       .CaseLower("real4", 4)
                       .CaseLower("real8", 8)
                       .CaseLower("real10", 10)
@@ -8057,6 +8192,12 @@ bool MasmParser::lookUpType(StringRef Name, AsmTypeInfo &Info) const {
     Info.ElementSize = Size;
     Info.Length = 1;
     Info.Size = Size;
+    return false;
+  }
+
+  auto TDIt = Typedefs.find(identifierKey(Name));
+  if (TDIt != Typedefs.end()) {
+    Info = TDIt->second;
     return false;
   }
 
