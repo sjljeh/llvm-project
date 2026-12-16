@@ -227,6 +227,7 @@ entry:
 define void @stackprotector() sspreq "sign-return-address"="all" "sign-return-address-harden"="load-return-address" "sign-return-address-key"="b_key" {
 ; WINCFI-NO-PAUTH-LABEL: stackprotector:
 ; WINCFI-NO-PAUTH:       .seh_proc stackprotector
+; WINCFI-NO-PAUTH-NEXT:    .seh_handler __GSHandlerCheck, @unwind, @except
 ; WINCFI-NO-PAUTH-NEXT:  // %bb.0:
 ; WINCFI-NO-PAUTH-NEXT:    hint #27
 ; WINCFI-NO-PAUTH-NEXT:    .seh_pac_sign_lr
@@ -240,11 +241,11 @@ define void @stackprotector() sspreq "sign-return-address"="all" "sign-return-ad
 ; WINCFI-NO-PAUTH-NEXT:    adrp x8, __security_cookie
 ; WINCFI-NO-PAUTH-NEXT:    adrp x9, __security_cookie
 ; WINCFI-NO-PAUTH-NEXT:    ldr x8, [x8, :lo12:__security_cookie]
-; WINCFI-NO-PAUTH-NEXT:    sub x8, x29, x8
+; WINCFI-NO-PAUTH-NEXT:    sub x8, sp, x8
 ; WINCFI-NO-PAUTH-NEXT:    str x8, [sp, #8]
 ; WINCFI-NO-PAUTH-NEXT:    ldr x8, [sp, #8]
 ; WINCFI-NO-PAUTH-NEXT:    ldr x9, [x9, :lo12:__security_cookie]
-; WINCFI-NO-PAUTH-NEXT:    sub x8, x29, x8
+; WINCFI-NO-PAUTH-NEXT:    sub x8, sp, x8
 ; WINCFI-NO-PAUTH-NEXT:    cmp x9, x8
 ; WINCFI-NO-PAUTH-NEXT:    b.ne .LBB5_2
 ; WINCFI-NO-PAUTH-NEXT:  // %bb.1:
@@ -265,14 +266,18 @@ define void @stackprotector() sspreq "sign-return-address"="all" "sign-return-ad
 ; WINCFI-NO-PAUTH-NEXT:    ret x8
 ; WINCFI-NO-PAUTH-NEXT:  .LBB5_2:
 ; WINCFI-NO-PAUTH-NEXT:    ldr x8, [sp, #8]
-; WINCFI-NO-PAUTH-NEXT:    sub x0, x29, x8
+; WINCFI-NO-PAUTH-NEXT:    sub x0, sp, x8
 ; WINCFI-NO-PAUTH-NEXT:    bl __security_check_cookie
 ; WINCFI-NO-PAUTH-NEXT:    brk #0x1
 ; WINCFI-NO-PAUTH-NEXT:    .seh_endfunclet
+; WINCFI-NO-PAUTH-NEXT:    .seh_handlerdata
+; WINCFI-NO-PAUTH-NEXT:    .word 4294967272 // GS handler data (cookie offset | flags)
+; WINCFI-NO-PAUTH-NEXT:    .text
 ; WINCFI-NO-PAUTH-NEXT:    .seh_endproc
 ;
 ; WINCFI-PAUTH-LABEL: stackprotector:
 ; WINCFI-PAUTH:       .seh_proc stackprotector
+; WINCFI-PAUTH-NEXT:    .seh_handler __GSHandlerCheck, @unwind, @except
 ; WINCFI-PAUTH-NEXT:  // %bb.0:
 ; WINCFI-PAUTH-NEXT:    pacibsp
 ; WINCFI-PAUTH-NEXT:    .seh_pac_sign_lr
@@ -286,11 +291,11 @@ define void @stackprotector() sspreq "sign-return-address"="all" "sign-return-ad
 ; WINCFI-PAUTH-NEXT:    adrp x8, __security_cookie
 ; WINCFI-PAUTH-NEXT:    adrp x9, __security_cookie
 ; WINCFI-PAUTH-NEXT:    ldr x8, [x8, :lo12:__security_cookie]
-; WINCFI-PAUTH-NEXT:    sub x8, x29, x8
+; WINCFI-PAUTH-NEXT:    sub x8, sp, x8
 ; WINCFI-PAUTH-NEXT:    str x8, [sp, #8]
 ; WINCFI-PAUTH-NEXT:    ldr x8, [sp, #8]
 ; WINCFI-PAUTH-NEXT:    ldr x9, [x9, :lo12:__security_cookie]
-; WINCFI-PAUTH-NEXT:    sub x8, x29, x8
+; WINCFI-PAUTH-NEXT:    sub x8, sp, x8
 ; WINCFI-PAUTH-NEXT:    cmp x9, x8
 ; WINCFI-PAUTH-NEXT:    b.ne .LBB5_2
 ; WINCFI-PAUTH-NEXT:  // %bb.1:
@@ -311,10 +316,13 @@ define void @stackprotector() sspreq "sign-return-address"="all" "sign-return-ad
 ; WINCFI-PAUTH-NEXT:    ret
 ; WINCFI-PAUTH-NEXT:  .LBB5_2:
 ; WINCFI-PAUTH-NEXT:    ldr x8, [sp, #8]
-; WINCFI-PAUTH-NEXT:    sub x0, x29, x8
+; WINCFI-PAUTH-NEXT:    sub x0, sp, x8
 ; WINCFI-PAUTH-NEXT:    bl __security_check_cookie
 ; WINCFI-PAUTH-NEXT:    brk #0x1
 ; WINCFI-PAUTH-NEXT:    .seh_endfunclet
+; WINCFI-PAUTH-NEXT:    .seh_handlerdata
+; WINCFI-PAUTH-NEXT:    .word 4294967272 // GS handler data (cookie offset | flags)
+; WINCFI-PAUTH-NEXT:    .text
 ; WINCFI-PAUTH-NEXT:    .seh_endproc
   ret void
 }

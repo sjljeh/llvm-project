@@ -6234,6 +6234,14 @@ public:
     llvm_unreachable("not implemented for this target");
   }
 
+  /// Mix (or unmix) the stack guard value \p Val with the frame/slot address
+  /// \p SlotPtr. By default delegates to emitStackGuardMixFP for targets that
+  /// mix directly with the frame pointer.
+  virtual SDValue emitStackGuardMix(SelectionDAG &DAG, SDValue Val,
+                                    SDValue SlotPtr, const SDLoc &DL) const {
+    return emitStackGuardMixFP(DAG, Val, DL);
+  }
+
   /// Lower TLS global address SDNode for target independent emulated TLS model.
   virtual SDValue LowerToTLSEmulatedModel(const GlobalAddressSDNode *GA,
                                           SelectionDAG &DAG) const;
