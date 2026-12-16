@@ -278,6 +278,25 @@ int llvm_ml_main(int Argc, char **Argv, const llvm::ToolContext &) {
   MCOptions.ShowMCInst = InputArgs.hasArg(OPT_show_inst);
   MCOptions.AsmVerbose = true;
 
+  for (const Arg *WarnArg :
+       InputArgs.filtered(OPT_warning_level, OPT_extra_warnings)) {
+    if (WarnArg->getOption().matches(OPT_extra_warnings)) {
+      MCOptions.MCNoWarn = true;
+    } else {
+      StringRef Level = WarnArg->getValue();
+      if (Level == "0") {
+        MCOptions.MCNoWarn = true;
+      } else if (Level == "1" || Level == "2" || Level == "3") {
+        MCOptions.MCNoWarn = false;
+      } else {
+        WithColor::error(errs(), ProgName)
+            << "invalid warning level '" << Level
+            << "' for /W (expected 0-3)\n";
+        return 1;
+      }
+    }
+  }
+
   Triple TheTriple = GetTriple(ProgName, InputArgs);
   std::string Error;
   const Target *TheTarget = TargetRegistry::lookupTarget("", TheTriple, Error);

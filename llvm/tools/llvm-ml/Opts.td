@@ -94,6 +94,10 @@ def ignore_include_envvar : MLFlag<"X">,
                             HelpText<"Ignore the INCLUDE environment variable">;
 def preserve_identifier_case : MLFlag<"Cp">,
                                HelpText<"Preserve identifier case">;
+def preserve_extern_case : MLFlag<"Cx">,
+                           HelpText<"Preserve case in public, extern symbols">;
+def warning_level : MLJoined<"W">, HelpText<"Set warning level (0-3)">;
+def extra_warnings : MLFlag<"w">, HelpText<"Disable warnings">;
 def line_number_info : MLFlag<"Zd">,
                        HelpText<"Add line number debug information">;
 def codeview_info : MLFlag<"Zi">,
@@ -108,11 +112,11 @@ def tiny_model_support : UnsupportedFlag<"AT">, HelpText<"">;
 def alternate_linker : UnsupportedJoined<"Bl">, HelpText<"">;
 def coff_object_file : UnsupportedFlag<"coff">, HelpText<"">;
 def uppercase_identifiers : UnsupportedFlag<"Cu">, HelpText<"">;
-def preserve_extern_case : UnsupportedFlag<"Cx">, HelpText<"">;
 def output_preprocessed : UnsupportedFlag<"EP">, HelpText<"">;
-def errorreport : UnsupportedJoined<"ERRORREPORT">, HelpText<"">;
-def stacksize : UnsupportedSeparate<"F">, HelpText<"">;
-def executable_file : UnsupportedSeparate<"Fe">, HelpText<"">;
+def errorreport : UnsupportedJoined<"errorReport:">, HelpText<"">;
+def errorreport_upper : UnsupportedJoined<"ERRORREPORT:">, Alias<errorreport>;
+def stacksize : UnsupportedJoinedOrSeparate<"F">, HelpText<"">;
+def executable_file : UnsupportedJoinedOrSeparate<"Fe">, HelpText<"">;
 def code_listing_file : UnsupportedJoined<"Fl">, HelpText<"">;
 def linker_map_file : UnsupportedJoined<"Fm">, HelpText<"">;
 def fp_emulator_fixups : UnsupportedFlag<"FPi">, HelpText<"">;
@@ -122,19 +126,17 @@ def pascal_conventions : UnsupportedFlag<"Gc">, HelpText<"">;
 def c_conventions : UnsupportedFlag<"Gd">, HelpText<"">;
 def function_level_linking : UnsupportedFlag<"Gy">, HelpText<"">;
 def no_function_level_linking : UnsupportedFlag<"Gy-">, HelpText<"">;
-def stdcall_conventions : UnsupportedFlag<"GZ">, HelpText<"">;
-def extern_name_limit : UnsupportedSeparate<"H">, HelpText<"">;
+def stdcall_conventions : UnsupportedFlag<"Gz">, HelpText<"">;
+def extern_name_limit : UnsupportedJoinedOrSeparate<"H">, HelpText<"">;
 def omf_object_file : UnsupportedFlag<"omf">, HelpText<"">;
 def full_listing : UnsupportedFlag<"Sa">, HelpText<"">;
 def first_pass_listing : UnsupportedFlag<"Sf">, HelpText<"">;
-def listing_width : UnsupportedSeparate<"Sl">, HelpText<"">;
+def listing_width : UnsupportedJoinedOrSeparate<"Sl">, HelpText<"">;
 def listing_without_symbols : UnsupportedFlag<"Sn">, HelpText<"">;
-def listing_page_length : UnsupportedSeparate<"Sp">, HelpText<"">;
-def listing_subtitle : UnsupportedSeparate<"Ss">, HelpText<"">;
-def listing_title : UnsupportedSeparate<"St">, HelpText<"">;
+def listing_page_length : UnsupportedJoinedOrSeparate<"Sp">, HelpText<"">;
+def listing_subtitle : UnsupportedJoinedOrSeparate<"Ss">, HelpText<"">;
+def listing_title : UnsupportedJoinedOrSeparate<"St">, HelpText<"">;
 def listing_false_conditionals : UnsupportedFlag<"Sx">, HelpText<"">;
-def extra_warnings : UnsupportedFlag<"w">, HelpText<"">;
-def warning_level : UnsupportedJoined<"W">, HelpText<"">;
 def export_all_symbols : UnsupportedFlag<"Zf">, HelpText<"">;
 def debug_hash_sha384 : UnsupportedFlag<"ZH:SHA384">, HelpText<"">;
 def debug_hash_sha512 : UnsupportedFlag<"ZH:SHA512">, HelpText<"">;
