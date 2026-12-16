@@ -57,6 +57,7 @@ struct X86Operand final : public MCParsedAsmOperand {
   struct ImmOp {
     const MCExpr *Val;
     bool LocalRef;
+    bool Is64BitSymOffset;
   };
 
   struct MemOp {
@@ -266,6 +267,9 @@ struct X86Operand final : public MCParsedAsmOperand {
   }
   bool isImmSExti64i32() const {
     if (!isImm())
+      return false;
+
+    if (Imm.Is64BitSymOffset)
       return false;
 
     // If this isn't a constant expr, just assume it fits and let relaxation
@@ -685,6 +689,11 @@ struct X86Operand final : public MCParsedAsmOperand {
     Inst.addOperand(MCOperand::createReg(getMemSegReg()));
   }
 
+  void setIs64BitSymOffset() {
+    assert(isImm() && "Invalid access!");
+    Imm.Is64BitSymOffset = true;
+  }
+
   static std::unique_ptr<X86Operand> CreateToken(StringRef Str, SMLoc Loc) {
     SMLoc EndLoc = SMLoc::getFromPointer(Loc.getPointer() + Str.size());
     auto Res = std::make_unique<X86Operand>(Token, Loc, EndLoc);
@@ -726,6 +735,7 @@ struct X86Operand final : public MCParsedAsmOperand {
     auto Res = std::make_unique<X86Operand>(Immediate, StartLoc, EndLoc);
     Res->Imm.Val      = Val;
     Res->Imm.LocalRef = !GlobalRef;
+    Res->Imm.Is64BitSymOffset = false;
     Res->SymName      = SymName;
     Res->OpDecl       = OpDecl;
     Res->AddressOf    = true;
