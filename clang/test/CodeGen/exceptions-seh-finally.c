@@ -25,7 +25,7 @@ void basic_finally(void) {
 // CHECK: call {{.*}}void @"?fin$0@0@basic_finally@@"({{i8 noundef( zeroext)?}} 0, ptr noundef %[[fp]])
 // CHECK-NEXT: ret void
 //
-// CHECK: [[lpad]]
+// CHECK: [[lpad]]:
 // CHECK-NEXT: %[[pad:[^ ]*]] = cleanuppad
 // CHECK: %[[fp:[^ ]*]] = call ptr @llvm.localaddress()
 // CHECK: call {{.*}}void @"?fin$0@0@basic_finally@@"({{i8 noundef( zeroext)?}} 1, ptr noundef %[[fp]])
@@ -34,6 +34,20 @@ void basic_finally(void) {
 // CHECK: define internal {{.*}}void @"?fin$0@0@basic_finally@@"({{.*}})
 // CHECK-SAME: [[finally_attrs:#[0-9]+]]
 // CHECK: call {{.*}}void @cleanup()
+
+void load_finally(int *p) {
+  __try {
+    *p = 1;
+  } __finally {
+    cleanup();
+  }
+}
+
+// CHECK-LABEL: define dso_local {{.*}}void @load_finally(
+// CHECK: invoke void @llvm.seh.try.begin()
+// CHECK: store volatile i32 1
+// CHECK: invoke void @llvm.seh.try.end()
+// CHECK: call {{.*}}void @"?fin$0@0@load_finally@@"(
 
 // Mostly check that we don't double emit 'r' which would crash.
 void decl_in_finally(void) {
@@ -93,7 +107,7 @@ void use_abnormal_termination(void) {
 // CHECK: call {{.*}}void @"?fin$0@0@use_abnormal_termination@@"({{i8 noundef( zeroext)?}} 0, ptr noundef %[[fp]])
 // CHECK: ret void
 //
-// CHECK: [[lpad]]
+// CHECK: [[lpad]]:
 // CHECK-NEXT: %[[pad:[^ ]*]] = cleanuppad
 // CHECK: %[[fp:[^ ]*]] = call ptr @llvm.localaddress()
 // CHECK: call {{.*}}void @"?fin$0@0@use_abnormal_termination@@"({{i8 noundef( zeroext)?}} 1, ptr noundef %[[fp]])
@@ -138,7 +152,7 @@ void noreturn_finally(void) {
 // CHECK: call {{.*}}void @"?fin$0@0@noreturn_finally@@"({{.*}})
 // CHECK: ret void
 //
-// CHECK: [[lpad]]
+// CHECK: [[lpad]]:
 // CHECK-NEXT: %[[pad:[^ ]*]] = cleanuppad
 // CHECK: call {{.*}}void @"?fin$0@0@noreturn_finally@@"({{.*}})
 // CHECK-NEXT: cleanupret from %[[pad]] unwind to caller
@@ -187,7 +201,7 @@ int nested___finally___finally(void) {
 // CHECK: call {{.*}}void @"?fin$0@0@nested___finally___finally@@"({{.*}})
 // CHECK-NEXT: ret i32 0
 //
-// CHECK: [[lpad]]
+// CHECK: [[lpad]]:
 // CHECK-NEXT: %[[pad:[^ ]*]] = cleanuppad
 // CHECK: call {{.*}}void @"?fin$0@0@nested___finally___finally@@"({{.*}})
 // CHECK-NEXT: cleanupret from %[[pad]] unwind to caller
@@ -234,7 +248,7 @@ int nested___finally___finally_with_eh_edge(void) {
 // CHECK: [[innercleanupretbb]]
 // CHECK-NEXT: cleanupret from %[[innerpad]] unwind label %[[lpad2]]
 //
-// CHECK: [[lpad2]]
+// CHECK: [[lpad2]]:
 // CHECK-NEXT: %[[outerpad:[^ ]*]] = cleanuppad
 // CHECK: call {{.*}}void @"?fin$0@0@nested___finally___finally_with_eh_edge@@"({{.*}})
 // CHECK-NEXT: cleanupret from %[[outerpad]] unwind to caller
