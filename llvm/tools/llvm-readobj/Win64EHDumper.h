@@ -47,10 +47,16 @@ private:
   void printUnwindCode(const UnwindInfo &UI, ArrayRef<UnwindCode> UC,
                        bool &SeenFirstEpilog);
   void printUnwindInfo(const Context &Ctx, const object::coff_section *Section,
-                       uint64_t Offset, const UnwindInfo &UI);
+                       uint64_t Offset, const UnwindInfo &UI,
+                       ArrayRef<uint8_t> SectionContents);
   void printUnwindInfoV3(const Context &Ctx,
                          const object::coff_section *Section, uint64_t Offset,
-                         ArrayRef<uint8_t> Data);
+                         ArrayRef<uint8_t> Data,
+                         ArrayRef<uint8_t> SectionContents);
+  void printGSHandlerData(ArrayRef<uint8_t> SectionContents, uint64_t Offset);
+  void printHandlerData(const Context &Ctx, const object::coff_section *Section,
+                        ArrayRef<uint8_t> SectionContents, uint64_t LSDAOffset,
+                        uint32_t HandlerRVA);
   void printRuntimeFunction(const Context &Ctx,
                             const object::coff_section *Section,
                             uint64_t SectionOffset, const RuntimeFunction &RF);
