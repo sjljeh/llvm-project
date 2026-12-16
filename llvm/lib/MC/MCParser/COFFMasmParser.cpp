@@ -43,6 +43,8 @@ class COFFMasmParser : public MCAsmParserExtension {
 
   bool parseDirectiveProc(StringRef, SMLoc);
   bool parseDirectiveEndProc(StringRef, SMLoc);
+  bool parseDirectiveProto(StringRef, SMLoc);
+  bool parseDirectiveInvoke(StringRef, SMLoc);
   bool parseDirectiveSegment(StringRef, SMLoc);
   bool parseDirectiveSegmentEnd(StringRef, SMLoc);
   bool parseDirectiveIncludelib(StringRef, SMLoc);
@@ -156,9 +158,9 @@ class COFFMasmParser : public MCAsmParserExtension {
 
     // Procedure directives
     addDirectiveHandler<&COFFMasmParser::parseDirectiveEndProc>("endp");
-    // invoke (32-bit only)
+    addDirectiveHandler<&COFFMasmParser::parseDirectiveInvoke>("invoke");
     addDirectiveHandler<&COFFMasmParser::parseDirectiveProc>("proc");
-    // proto
+    addDirectiveHandler<&COFFMasmParser::parseDirectiveProto>("proto");
 
     // Processor directives
     addDirectiveHandler<&COFFMasmParser::parseDirectiveCpu>(".386");
@@ -917,6 +919,18 @@ bool COFFMasmParser::parseDirectiveProc(StringRef Directive, SMLoc Loc) {
   MasmP.setProcedureFrame(EffectiveCC, ParamBytes, !Params.empty(), UsesRegs,
                           Framed);
 
+  MasmProtoInfo ProcProto;
+  ProcProto.Name = ProcName.str();
+  ProcProto.CallingConv = EffectiveCC;
+  ProcProto.ParamBytes = ParamBytes;
+  for (size_t I = 0; I < Params.size(); ++I) {
+    if (Params[I].IsVararg)
+      ProcProto.IsVararg = true;
+    else
+      ProcProto.ParamSizes.push_back(SlotSizes[I]);
+  }
+  MasmP.registerPrototype(ProcProto, /*RegisterExternDef=*/false);
+
   int64_t BaseParamOffset = WordSize * 2; // [ebp+8] on x86, [rbp+16] on x64
   bool ReverseArgs = (EffectiveCC == MasmCallingConv::Pascal ||
                       EffectiveCC == MasmCallingConv::Basic ||
@@ -978,6 +992,269 @@ bool COFFMasmParser::parseDirectiveEndProc(StringRef Directive, SMLoc Loc) {
     return Error(Loc, "Missing .ENDPROLOG");
   if (parseEOL())
     return addErrorSuffix(" in '" + Twine(Directive) + "' directive");
+  return false;
+}
+
+bool COFFMasmParser::parseDirectiveProto(StringRef Directive, SMLoc Loc) {
+  auto &MasmP = cast<MCMasmParser>(getParser());
+  StringRef ProtoName;
+  if (getParser().parseIdentifier(ProtoName))
+    return Error(Loc, "expected identifier for PROTO");
+
+  // Optional NEAR / FAR distance.
+  if (getLexer().is(AsmToken::Identifier)) {
+    StringRef TokStr = getTok().getString();
+    if (TokStr.equals_insensitive("near") || TokStr.equals_insensitive("far") ||
+        TokStr.equals_insensitive("near16") ||
+        TokStr.equals_insensitive("near32") ||
+        TokStr.equals_insensitive("far16") ||
+        TokStr.equals_insensitive("far32"))
+      Lex();
+  }
+
+  // Optional calling convention.
+  MasmCallingConv EffectiveCC = MasmP.getDefaultCallingConv();
+  if (getLexer().is(AsmToken::Identifier)) {
+    if (auto ParsedCC = MasmP.parseCallingConvKeyword(getTok().getString())) {
+      EffectiveCC = *ParsedCC;
+      Lex();
+    }
+  }
+
+  // Optional parameter list: [, ] [name]:type [, [name]:type]*
+  parseOptionalToken(AsmToken::Comma);
+  unsigned WordSize = getContext().getTargetTriple().isArch64Bit() ? 8 : 4;
+  MasmProtoInfo Proto;
+  Proto.Name = ProtoName.str();
+  Proto.CallingConv = EffectiveCC;
+
+  while (!getLexer().is(AsmToken::EndOfStatement) &&
+         !getLexer().is(AsmToken::Eof)) {
+    // Optional parameter name before ':'.
+    if (getLexer().is(AsmToken::Identifier) &&
+        getParser().getLexer().peekTok().is(AsmToken::Colon))
+      Lex();
+    if (parseToken(AsmToken::Colon))
+      return addErrorSuffix(" in PROTO parameter list");
+
+    if (getLexer().is(AsmToken::Identifier) &&
+        getTok().getIdentifier().equals_insensitive("vararg")) {
+      Lex();
+      Proto.IsVararg = true;
+    } else {
+      AsmTypeInfo ParamType;
+      bool HasDataType = false;
+      if (MasmP.parseTypeSpecifier(ParamType, HasDataType, /*AllowAbs=*/false))
+        return addErrorSuffix(" in PROTO parameter list");
+      unsigned Sz = (HasDataType && ParamType.Size > 0) ? ParamType.Size
+                                                        : WordSize;
+      unsigned Slot = std::max<unsigned>(WordSize, alignTo(Sz, WordSize));
+      Proto.ParamSizes.push_back(Slot);
+      Proto.ParamBytes += Slot;
+    }
+    if (!parseOptionalToken(AsmToken::Comma))
+      break;
+  }
+
+  if (parseEOL())
+    return addErrorSuffix(" in '" + Twine(Directive) + "' directive");
+
+  MasmP.registerPrototype(Proto, /*RegisterExternDef=*/true);
+  return false;
+}
+
+static void appendMasmToken(std::string &Out, const AsmToken &Tok,
+                            bool &NeedSpace) {
+  StringRef S = Tok.getString();
+  bool NoSpaceBefore = Tok.is(AsmToken::RParen) || Tok.is(AsmToken::RBrac) ||
+                       Tok.is(AsmToken::Dot) || Tok.is(AsmToken::Colon);
+  if (NeedSpace && !NoSpaceBefore)
+    Out.push_back(' ');
+  Out.append(S.data(), S.size());
+  NeedSpace = !(Tok.is(AsmToken::LParen) || Tok.is(AsmToken::LBrac) ||
+                Tok.is(AsmToken::Dot) || Tok.is(AsmToken::Colon));
+}
+
+static bool stripAddrPrefix(StringRef Expr, StringRef &Inner) {
+  if (Expr.size() > 5 && Expr.take_front(5).equals_insensitive("addr ")) {
+    Inner = Expr.drop_front(5).trim();
+    return true;
+  }
+  return false;
+}
+
+static bool exprMentionsAnyReg(StringRef Expr, ArrayRef<StringRef> Regs) {
+  auto isIdentChar = [](char C) {
+    return isAlnum(C) || C == '_' || C == '$' || C == '@' || C == '?';
+  };
+  size_t I = 0;
+  while (I < Expr.size()) {
+    if (!isIdentChar(Expr[I])) {
+      ++I;
+      continue;
+    }
+    size_t Start = I;
+    while (I < Expr.size() && isIdentChar(Expr[I]))
+      ++I;
+    StringRef Word = Expr.slice(Start, I);
+    for (StringRef Reg : Regs)
+      if (Word.equals_insensitive(Reg))
+        return true;
+  }
+  return false;
+}
+
+bool COFFMasmParser::parseDirectiveInvoke(StringRef Directive, SMLoc Loc) {
+  if (getContext().getTargetTriple().isArch64Bit())
+    return Error(Loc, "INVOKE directive is not supported in 64-bit mode");
+
+  auto &MasmP = cast<MCMasmParser>(getParser());
+
+  // Collect comma-separated arguments (arg 0 is the call target).
+  SmallVector<std::string, 8> RawArgs;
+  std::string Current;
+  unsigned ParenDepth = 0;
+  unsigned BrackDepth = 0;
+  bool NeedSpace = false;
+
+  while (!getLexer().is(AsmToken::EndOfStatement) &&
+         !getLexer().is(AsmToken::Eof)) {
+    const AsmToken &Tok = getTok();
+    if (ParenDepth == 0 && BrackDepth == 0 && Tok.is(AsmToken::Comma)) {
+      RawArgs.push_back(StringRef(Current).trim().str());
+      Current.clear();
+      NeedSpace = false;
+      Lex();
+      continue;
+    }
+    if (Tok.is(AsmToken::LParen))
+      ++ParenDepth;
+    else if (Tok.is(AsmToken::RParen) && ParenDepth > 0)
+      --ParenDepth;
+    else if (Tok.is(AsmToken::LBrac))
+      ++BrackDepth;
+    else if (Tok.is(AsmToken::RBrac) && BrackDepth > 0)
+      --BrackDepth;
+
+    appendMasmToken(Current, Tok, NeedSpace);
+    Lex();
+  }
+  if (!StringRef(Current).trim().empty())
+    RawArgs.push_back(StringRef(Current).trim().str());
+
+  if (RawArgs.empty())
+    return Error(Loc, "expected target procedure in INVOKE directive");
+
+  SMLoc ResumeLoc = getTok().getLoc();
+  StringRef Target = RawArgs[0];
+  ArrayRef<std::string> CallArgs(RawArgs.data() + 1, RawArgs.size() - 1);
+
+  MasmProtoInfo Proto;
+  bool HasProto = MasmP.lookupPrototype(Target, Proto);
+  MasmCallingConv CC =
+      HasProto ? Proto.CallingConv : MasmP.getDefaultCallingConv();
+  bool IsVararg = HasProto && Proto.IsVararg;
+
+  bool PushLeftToRight = (CC == MasmCallingConv::Pascal ||
+                          CC == MasmCallingConv::Basic ||
+                          CC == MasmCallingConv::Fortran);
+  bool IsFastcall = (CC == MasmCallingConv::Fastcall);
+  bool CallerCleanup =
+      IsVararg || CC == MasmCallingConv::C || CC == MasmCallingConv::Syscall ||
+      CC == MasmCallingConv::None;
+
+  auto IsFrameOrBracketAddr = [&](StringRef Expr) {
+    if (Expr.contains('['))
+      return true;
+    size_t End = Expr.find_first_of(".[+- \t");
+    StringRef Base = Expr.slice(0, End);
+    MasmFrameVar FVar;
+    return MasmP.lookupFrameVar(Base, FVar);
+  };
+
+  std::string Gen;
+  raw_string_ostream OS(Gen);
+  unsigned PushedBytes = 0;
+
+  auto EmitPushArg = [&](StringRef Arg) {
+    StringRef Trimmed = Arg.trim();
+    StringRef Inner;
+    if (stripAddrPrefix(Trimmed, Inner)) {
+      if (IsFrameOrBracketAddr(Inner)) {
+        OS << "lea eax, " << Inner << "\n";
+        OS << "push eax\n";
+      } else {
+        OS << "push OFFSET " << Inner << "\n";
+      }
+      PushedBytes += 4;
+      return;
+    }
+    OS << "push " << Trimmed << "\n";
+    PushedBytes += 4;
+  };
+
+  auto EmitRegArg = [&](StringRef RegName, StringRef Arg) {
+    StringRef Trimmed = Arg.trim();
+    StringRef Inner;
+    if (stripAddrPrefix(Trimmed, Inner)) {
+      if (IsFrameOrBracketAddr(Inner))
+        OS << "lea " << RegName << ", " << Inner << "\n";
+      else
+        OS << "mov " << RegName << ", OFFSET " << Inner << "\n";
+      return;
+    }
+    if (!Trimmed.equals_insensitive(RegName))
+      OS << "mov " << RegName << ", " << Trimmed << "\n";
+  };
+
+  if (IsFastcall) {
+    // Push arguments 2..N-1 right-to-left, then load arg 0 -> ecx, arg 1 -> edx
+    // without clobbering a register still referenced by the other argument.
+    for (size_t I = CallArgs.size(); I > 2; --I)
+      EmitPushArg(CallArgs[I - 1]);
+    if (CallArgs.size() >= 2) {
+      StringRef A0 = StringRef(CallArgs[0]).trim();
+      StringRef A1 = StringRef(CallArgs[1]).trim();
+      static const StringRef EdxRegs[] = {"edx", "dx", "dl", "dh"};
+      static const StringRef EcxRegs[] = {"ecx", "cx", "cl", "ch"};
+      static const StringRef EaxRegs[] = {"eax", "ax", "al", "ah"};
+      bool A0UsesEdx = exprMentionsAnyReg(A0, EdxRegs);
+      bool A1UsesEcx = exprMentionsAnyReg(A1, EcxRegs);
+      if (!A0UsesEdx) {
+        EmitRegArg("edx", A1);
+        EmitRegArg("ecx", A0);
+      } else if (!A1UsesEcx) {
+        EmitRegArg("ecx", A0);
+        EmitRegArg("edx", A1);
+      } else if (A0.equals_insensitive("edx") && A1.equals_insensitive("ecx")) {
+        OS << "xchg ecx, edx\n";
+      } else if (!exprMentionsAnyReg(A1, EaxRegs)) {
+        EmitRegArg("eax", A0);
+        EmitRegArg("edx", A1);
+        OS << "mov ecx, eax\n";
+      } else {
+        OS << "push eax\n";
+        EmitRegArg("eax", A0);
+        OS << "xchg eax, [esp]\n";
+        EmitRegArg("edx", A1);
+        OS << "pop ecx\n";
+      }
+    } else if (CallArgs.size() == 1) {
+      EmitRegArg("ecx", CallArgs[0]);
+    }
+  } else if (PushLeftToRight) {
+    for (size_t I = 0; I < CallArgs.size(); ++I)
+      EmitPushArg(CallArgs[I]);
+  } else {
+    for (size_t I = CallArgs.size(); I > 0; --I)
+      EmitPushArg(CallArgs[I - 1]);
+  }
+
+  OS << "call " << Target << "\n";
+  if (CallerCleanup && PushedBytes > 0)
+    OS << "add esp, " << PushedBytes << "\n";
+
+  MasmP.injectGeneratedSource(Gen, ResumeLoc, "<invoke>");
   return false;
 }
 

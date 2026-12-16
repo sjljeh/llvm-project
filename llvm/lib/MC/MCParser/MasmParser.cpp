@@ -468,7 +468,14 @@ private:
 
   /// Pending EXTERNDEF declarations: promoted to PUBLIC if defined,
   /// materialized as EXTERN if referenced, omitted if neither.
-  StringMap<PendingPublicInfo> PendingExternDefs;
+  struct PendingExternDefInfo {
+    std::string Name;
+    MasmCallingConv CC = MasmCallingConv::None;
+    bool HasExplicitCC = false;
+    std::optional<unsigned> ParamBytes;
+    SMLoc Loc;
+  };
+  StringMap<PendingExternDefInfo> PendingExternDefs;
 
   std::optional<MasmCallingConv>
   parseCallingConvKeyword(StringRef Word) const override;
@@ -487,6 +494,9 @@ private:
 
   /// Maps registers to assumed struct type names from ASSUME reg:PTR Struct.
   DenseMap<unsigned, std::string> AssumedRegTypes;
+
+  /// Maps canonical procedure names to PROTO/PROC metadata for INVOKE.
+  StringMap<MasmProtoInfo> Prototypes;
 
   /// Maps struct tags to struct definitions.
   StringMap<StructInfo> Structs;
@@ -726,6 +736,12 @@ public:
     auto It = AssumedRegTypes.find(Reg.id());
     return It == AssumedRegTypes.end() ? StringRef() : StringRef(It->second);
   }
+
+  void registerPrototype(const MasmProtoInfo &Proto,
+                         bool RegisterExternDef) override;
+  bool lookupPrototype(StringRef Name, MasmProtoInfo &Out) const override;
+  void injectGeneratedSource(StringRef Text, SMLoc ResumeLoc,
+                             StringRef BufName = "<masm>") override;
 
   bool defineMacro(StringRef Name, StringRef Value) override;
 
@@ -1411,11 +1427,11 @@ MCSymbol *MasmParser::lookupSymbolCaseAware(StringRef Name) {
   }
   auto ExtIt = PendingExternDefs.find(Key);
   if (ExtIt != PendingExternDefs.end()) {
-    PendingPublicInfo Info = std::move(ExtIt->second);
+    PendingExternDefInfo Info = std::move(ExtIt->second);
     PendingExternDefs.erase(ExtIt);
     MasmCallingConv CC =
         Info.HasExplicitCC ? Info.CC : DefaultCallingConv;
-    MCSymbol *Sym = getOrCreateDecoratedSymbol(Info.Name, CC);
+    MCSymbol *Sym = getOrCreateDecoratedSymbol(Info.Name, CC, Info.ParamBytes);
     static_cast<MCSymbolCOFF *>(Sym)->setExternal(true);
     getStreamer().emitSymbolAttribute(Sym, MCSA_Extern);
     return Sym;
@@ -1454,6 +1470,45 @@ unsigned MasmParser::findEnclosingSourceBuffer(SMLoc &Loc) const {
     Buffer = SrcMgr.FindBufferContainingLoc(Loc);
   }
   return Buffer;
+}
+
+void MasmParser::registerPrototype(const MasmProtoInfo &Proto,
+                                   bool RegisterExternDef) {
+  std::string Key = identifierKey(Proto.Name);
+  Prototypes[Key] = Proto;
+  if (!RegisterExternDef)
+    return;
+  if (DecoratedSymbols.contains(Key))
+    return;
+  if (MCSymbol *Existing = getContext().lookupSymbol(Proto.Name);
+      Existing && Existing->isDefined())
+    return;
+  std::optional<unsigned> ParamBytes;
+  if (Proto.CallingConv == MasmCallingConv::Stdcall ||
+      Proto.CallingConv == MasmCallingConv::Fastcall)
+    ParamBytes = Proto.ParamBytes;
+  PendingExternDefs[Key] = PendingExternDefInfo{
+      Proto.Name, Proto.CallingConv,
+      Proto.CallingConv != MasmCallingConv::None, ParamBytes, SMLoc()};
+}
+
+bool MasmParser::lookupPrototype(StringRef Name, MasmProtoInfo &Out) const {
+  auto It = Prototypes.find(identifierKey(Name));
+  if (It == Prototypes.end())
+    return false;
+  Out = It->second;
+  return true;
+}
+
+void MasmParser::injectGeneratedSource(StringRef Text, SMLoc ResumeLoc,
+                                       StringRef BufName) {
+  std::unique_ptr<MemoryBuffer> MemBuf =
+      MemoryBuffer::getMemBufferCopy(Text, BufName);
+  CurBuffer = SrcMgr.AddNewSourceBuffer(std::move(MemBuf), ResumeLoc);
+  Lexer.setBuffer(SrcMgr.getMemoryBuffer(CurBuffer)->getBuffer(), nullptr,
+                  /*EndStatementAtEOF=*/false);
+  EndStatementAtEOFStack.push_back(false);
+  Lex();
 }
 
 void MasmParser::setProcedureFrame(MasmCallingConv CC, unsigned ParamBytes,
@@ -6551,7 +6606,8 @@ bool MasmParser::parseDirectiveExternDef() {
     }
 
     PendingExternDefs.try_emplace(
-        Key, PendingPublicInfo{Name.str(), ExplicitCC, HasExplicitCC, NameLoc});
+        Key, PendingExternDefInfo{Name.str(), ExplicitCC, HasExplicitCC,
+                                  std::nullopt, NameLoc});
     return false;
   };
 
