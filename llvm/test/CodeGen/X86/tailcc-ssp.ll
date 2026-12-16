@@ -31,6 +31,9 @@ define tailcc void @tailcall_frame(ptr %0, i64 %1) sspreq {
 ; WINDOWS-NEXT:    xorq %rsp, %rcx
 ; WINDOWS-NEXT:    callq __security_check_cookie
 ; WINDOWS-NEXT:    int3
+; WINDOWS-NEXT:    .seh_handlerdata
+; WINDOWS-NEXT:    .long {{[0-9]+}}
+; WINDOWS-NEXT:    .text
 ; WINDOWS-NEXT:    .seh_endproc
 ;
 ; LINUX-LABEL: tailcall_frame:
@@ -82,6 +85,9 @@ define void @tailcall_unrelated_frame() sspreq {
 ; WINDOWS-NEXT:    xorq %rsp, %rcx
 ; WINDOWS-NEXT:    callq __security_check_cookie
 ; WINDOWS-NEXT:    int3
+; WINDOWS-NEXT:    .seh_handlerdata
+; WINDOWS-NEXT:    .long {{[0-9]+}}
+; WINDOWS-NEXT:    .text
 ; WINDOWS-NEXT:    .seh_endproc
 ;
 ; LINUX-LABEL: tailcall_unrelated_frame:
@@ -135,6 +141,9 @@ define void @caller() sspreq {
 ; WINDOWS-NEXT:    xorq %rsp, %rcx
 ; WINDOWS-NEXT:    callq __security_check_cookie
 ; WINDOWS-NEXT:    int3
+; WINDOWS-NEXT:    .seh_handlerdata
+; WINDOWS-NEXT:    .long {{[0-9]+}}
+; WINDOWS-NEXT:    .text
 ; WINDOWS-NEXT:    .seh_endproc
 ;
 ; LINUX-LABEL: caller:

@@ -14,6 +14,8 @@
 #define LLVM_LIB_CODEGEN_ASMPRINTER_WIN64EXCEPTION_H
 
 #include "EHStreamer.h"
+#include "llvm/IR/Function.h"
+#include <optional>
 #include <vector>
 
 namespace llvm {
@@ -39,6 +41,10 @@ class LLVM_LIBRARY_VISIBILITY WinException : public EHStreamer {
   /// True if we are generating exception handling on Windows for ARM64.
   bool isAArch64 = false;
 
+  /// The establisher-relative offset of the /GS cookie slot when the function's
+  /// unwind handler checks the cookie (__GSHandlerCheck*).
+  std::optional<int> GSCookieOffset;
+
   /// True when explicit pseudos control this function's SEH range boundaries.
   bool HasExplicitWinCFIRanges = false;
 
@@ -52,6 +58,13 @@ class LLVM_LIBRARY_VISIBILITY WinException : public EHStreamer {
   std::vector<const MCSymbol *> EHContTargets;
 
   void emitCSpecificHandlerTable(const MachineFunction *MF);
+
+  /// Win64 /GS unwind handler support.
+  std::optional<int> getWin64X86GSCookieOffset(const MachineFunction &MF);
+  std::optional<int> getWin64GSCookieOffset(const MachineFunction &MF);
+  const MCSymbol *getWin64GSHandlerSymbol(StringRef Name);
+  const MCSymbol *getWin64GSHandler(const Function &F);
+  void emitWin64GSHandlerData();
 
   void emitSEHActionsForRange(const WinEHFuncInfo &FuncInfo,
                               const MCSymbol *BeginLabel,
