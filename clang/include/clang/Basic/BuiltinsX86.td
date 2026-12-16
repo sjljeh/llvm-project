@@ -739,6 +739,10 @@ let Features = "xsave", Attributes = [NoThrow] in {
 }
 
 let Header = "immintrin.h", Languages = "ALL_MS_LANGUAGES", Attributes = [NoThrow, RequireDeclaration] in {
+  def _rdrand16_step : X86LibBuiltin<"int(unsigned short *)">;
+  def _rdrand32_step : X86LibBuiltin<"int(unsigned int *)">;
+  def _rdseed16_step : X86LibBuiltin<"int(unsigned short *)">;
+  def _rdseed32_step : X86LibBuiltin<"int(unsigned int *)">;
   def _xgetbv : X86LibBuiltin<"unsigned long long int(unsigned int)">;
 }
 
@@ -764,6 +768,17 @@ let Features = "xsavec", Attributes = [NoThrow] in {
 
 let Features = "xsaves", Attributes = [NoThrow] in {
   def xsaves : X86Builtin<"void(void *, unsigned long long int)">;
+}
+
+let Header = "immintrin.h", Languages = "ALL_MS_LANGUAGES", Attributes = [NoThrow, RequireDeclaration] in {
+  def _fxrstor : X86LibBuiltin<"void(void const *)">;
+  def _fxsave : X86LibBuiltin<"void(void *)">;
+  def _xrstor : X86LibBuiltin<"void(void const *, unsigned long long int)">;
+  def _xsave : X86LibBuiltin<"void(void *, unsigned long long int)">;
+  def _xsavec : X86LibBuiltin<"void(void *, unsigned long long int)">;
+  def _xsaveopt : X86LibBuiltin<"void(void *, unsigned long long int)">;
+  def _xrstors : X86LibBuiltin<"void(void const *, unsigned long long int)">;
+  def _xsaves : X86LibBuiltin<"void(void *, unsigned long long int)">;
 }
 
 let Features = "shstk", Attributes = [NoThrow] in {

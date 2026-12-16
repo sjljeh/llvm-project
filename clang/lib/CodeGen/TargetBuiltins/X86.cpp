@@ -13,6 +13,7 @@
 #include "CGBuiltin.h"
 #include "clang/Basic/TargetBuiltins.h"
 #include "clang/CodeGenUtils/TargetUtils.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/IntrinsicsX86.h"
 #include "llvm/TargetParser/X86TargetParser.h"
@@ -757,11 +758,269 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
   if (BuiltinID == Builtin::BI__builtin_cpu_init)
     return EmitX86CpuInit();
 
+  auto HasCurFnFeature = [&](StringRef Feature) -> bool {
+    llvm::Attribute Attr = CurFn->getFnAttribute("target-features");
+    if (!Attr.isValid())
+      return getTarget().hasFeature(Feature);
+
+    bool HasSSE = false;
+    bool HasSSE2 = false;
+    bool HasAVX = false;
+    bool HasAVX2 = false;
+    bool HasDirect = false;
+    SmallVector<StringRef, 16> Features;
+    Attr.getValueAsString().split(Features, ',');
+    for (StringRef F : Features) {
+      if (F.empty())
+        continue;
+      bool Enable = F.front() == '+';
+      if (!Enable && F.front() != '-')
+        continue;
+      StringRef Name = F.drop_front();
+      if (Name == Feature)
+        HasDirect = Enable;
+      if (Name == "sse") {
+        HasSSE = Enable;
+        if (!Enable)
+          HasSSE2 = HasAVX = HasAVX2 = false;
+      } else if (Name == "sse2") {
+        HasSSE2 = Enable;
+        if (Enable)
+          HasSSE = true;
+        else
+          HasAVX = HasAVX2 = false;
+      } else if (Name == "avx") {
+        HasAVX = Enable;
+        if (Enable)
+          HasSSE = HasSSE2 = true;
+        else
+          HasAVX2 = false;
+      } else if (Name == "avx2") {
+        HasAVX2 = Enable;
+        if (Enable)
+          HasSSE = HasSSE2 = HasAVX = true;
+      }
+    }
+    if (Feature == "sse")
+      return HasSSE;
+    if (Feature == "sse2")
+      return HasSSE2;
+    if (Feature == "avx")
+      return HasAVX;
+    if (Feature == "avx2")
+      return HasAVX2;
+    return HasDirect;
+  };
+
+  auto BuildMSVCThunkFeatures = [&](StringRef RequiredFeature) -> std::string {
+    SmallVector<StringRef, 4> Needed;
+    if (RequiredFeature == "sse")
+      Needed = {"sse"};
+    else if (RequiredFeature == "sse2")
+      Needed = {"sse", "sse2"};
+    else if (RequiredFeature == "avx")
+      Needed = {"sse", "sse2", "avx"};
+    else if (RequiredFeature == "avx2")
+      Needed = {"sse", "sse2", "avx", "avx2"};
+    else if (RequiredFeature == "xsaveopt" || RequiredFeature == "xsavec" ||
+             RequiredFeature == "xsaves")
+      Needed = {"xsave", RequiredFeature};
+    else
+      Needed = {RequiredFeature};
+
+    SmallVector<StringRef, 16> OldFeatures;
+    llvm::Attribute Attr = CurFn->getFnAttribute("target-features");
+    if (Attr.isValid())
+      Attr.getValueAsString().split(OldFeatures, ',');
+
+    SmallVector<std::string, 16> NewFeatures;
+    SmallVector<bool, 4> Present(Needed.size(), false);
+    for (StringRef F : OldFeatures) {
+      if (F.empty())
+        continue;
+      bool Skip = false;
+      for (size_t I = 0; I != Needed.size(); ++I) {
+        if (F.size() == Needed[I].size() + 1 && F.drop_front() == Needed[I]) {
+          if (F.front() == '-') {
+            Skip = true;
+            break;
+          }
+          if (F.front() == '+')
+            Present[I] = true;
+        }
+      }
+      if (!Skip)
+        NewFeatures.push_back(F.str());
+    }
+    for (size_t I = 0; I != Needed.size(); ++I) {
+      if (!Present[I])
+        NewFeatures.push_back(("+" + Needed[I]).str());
+    }
+    return llvm::join(NewFeatures, ",");
+  };
+
+  auto GetOrCreateMSVCThunk =
+      [&](StringRef BaseName, StringRef RequiredFeature, unsigned MinVecWidth,
+          llvm::FunctionType *ThunkFTy, bool IsFP,
+          llvm::function_ref<void(llvm::IRBuilder<> &, llvm::Function *)>
+              EmitBody) -> llvm::Function * {
+    std::string ThunkFeatures = BuildMSVCThunkFeatures(RequiredFeature);
+    llvm::Attribute TargetCPUAttr = CurFn->getFnAttribute("target-cpu");
+    StringRef TargetCPU =
+        TargetCPUAttr.isValid() ? TargetCPUAttr.getValueAsString() : "";
+
+    std::string SigBuf;
+    {
+      llvm::raw_string_ostream OS(SigBuf);
+      OS << getTarget().getTriple().getArchName() << '|' << TargetCPU << '|'
+         << ThunkFeatures << '|' << MinVecWidth << '|';
+      ThunkFTy->print(OS);
+    }
+    uint64_t SigHash = llvm::xxh3_64bits(SigBuf);
+
+    std::string Name =
+        ("__clang_msvc_intrin_thunk_" + BaseName + "_" + RequiredFeature + "_" +
+         llvm::utohexstr(SigHash, /*LowerCase=*/true))
+            .str();
+    if (IsFP) {
+      if (Builder.getIsFPConstrained()) {
+        Name += "_strictfp_";
+        Name += std::to_string(
+            static_cast<unsigned>(Builder.getDefaultConstrainedExcept()));
+        Name += "_";
+        Name += std::to_string(
+            static_cast<unsigned>(Builder.getDefaultConstrainedRounding()));
+      }
+      llvm::FastMathFlags FMF = Builder.getFastMathFlags();
+      if (FMF.any()) {
+        unsigned Bits = (FMF.allowReassoc() ? 1u : 0u) |
+                        (FMF.noNaNs() ? 2u : 0u) |
+                        (FMF.noInfs() ? 4u : 0u) |
+                        (FMF.noSignedZeros() ? 8u : 0u) |
+                        (FMF.allowReciprocal() ? 16u : 0u) |
+                        (FMF.allowContract() ? 32u : 0u) |
+                        (FMF.approxFunc() ? 64u : 0u);
+        Name += "_fmf" + std::to_string(Bits);
+      }
+    }
+
+    auto MatchesThunk = [&](llvm::Function *F) -> bool {
+      if (F->getFunctionType() != ThunkFTy || !F->hasLinkOnceODRLinkage() ||
+          !F->hasFnAttribute(llvm::Attribute::NoInline))
+        return false;
+      llvm::Attribute FCPU = F->getFnAttribute("target-cpu");
+      StringRef FCPUStr = FCPU.isValid() ? FCPU.getValueAsString() : "";
+      if (FCPUStr != TargetCPU)
+        return false;
+      llvm::Attribute FFeat = F->getFnAttribute("target-features");
+      StringRef FFeatStr = FFeat.isValid() ? FFeat.getValueAsString() : "";
+      if (FFeatStr != ThunkFeatures)
+        return false;
+      bool NeedStrict = IsFP && Builder.getIsFPConstrained();
+      if (F->hasFnAttribute(llvm::Attribute::StrictFP) != NeedStrict)
+        return false;
+      return true;
+    };
+
+    llvm::Module &M = CGM.getModule();
+    std::string CandidateName = Name;
+    for (unsigned Suffix = 1;; ++Suffix) {
+      if (llvm::Function *Existing = M.getFunction(CandidateName)) {
+        if (MatchesThunk(Existing))
+          return Existing;
+        CandidateName = Name + "_" + std::to_string(Suffix);
+        continue;
+      }
+      break;
+    }
+
+    // Use LinkOnceODRLinkage (with COMDAT when supported) rather than
+    // InternalLinkage so IPO passes like ArgumentPromotion and GlobalOpt cannot
+    // change the ABI or calling convention across the target-feature boundary.
+    llvm::Function *Thunk = llvm::Function::Create(
+        ThunkFTy, llvm::GlobalValue::LinkOnceODRLinkage, CandidateName, &M);
+    Thunk->setDSOLocal(true);
+    if (!getTarget().getTriple().isOSBinFormatCOFF())
+      Thunk->setVisibility(llvm::GlobalValue::HiddenVisibility);
+    if (CGM.supportsCOMDAT())
+      Thunk->setComdat(M.getOrInsertComdat(Thunk->getName()));
+    Thunk->setCallingConv(llvm::CallingConv::C);
+    Thunk->addFnAttr(llvm::Attribute::NoInline);
+    Thunk->addFnAttr(llvm::Attribute::NoUnwind);
+    if (!TargetCPU.empty())
+      Thunk->addFnAttr("target-cpu", TargetCPU);
+    if (!ThunkFeatures.empty())
+      Thunk->addFnAttr("target-features", ThunkFeatures);
+    if (MinVecWidth)
+      Thunk->addFnAttr("min-legal-vector-width", std::to_string(MinVecWidth));
+    if (IsFP && Builder.getIsFPConstrained())
+      Thunk->addFnAttr(llvm::Attribute::StrictFP);
+
+    llvm::BasicBlock *EntryBB =
+        llvm::BasicBlock::Create(getLLVMContext(), "entry", Thunk);
+    llvm::IRBuilder<> TB(EntryBB);
+    if (IsFP) {
+      TB.setFastMathFlags(Builder.getFastMathFlags());
+      if (Builder.getIsFPConstrained()) {
+        TB.setIsFPConstrained(true);
+        TB.setDefaultConstrainedExcept(Builder.getDefaultConstrainedExcept());
+        TB.setDefaultConstrainedRounding(
+            Builder.getDefaultConstrainedRounding());
+      }
+    }
+    EmitBody(TB, Thunk);
+    return Thunk;
+  };
+
+  auto CallMSVCThunk = [&](llvm::Function *Thunk,
+                           ArrayRef<Value *> Args) -> llvm::CallInst * {
+    llvm::CallInst *CI = EmitNounwindRuntimeCall(Thunk, Args);
+    CI->setCallingConv(llvm::CallingConv::C);
+    if (CurFn->hasFnAttribute(llvm::Attribute::StrictFP))
+      CI->addFnAttr(llvm::Attribute::StrictFP);
+    return CI;
+  };
+
+  llvm::PointerType *UnqualPtrTy =
+      llvm::PointerType::getUnqual(getLLVMContext());
+
   // Handle MSVC intrinsics before argument evaluation to prevent double
   // evaluation.
   if (std::optional<CodeGenUtils::MSVCIntrin> MsvcIntId =
-          CodeGenUtils::translateX86ToMsvcIntrin(BuiltinID))
+          CodeGenUtils::translateX86ToMsvcIntrin(BuiltinID)) {
+    if (*MsvcIntId == MSVCIntrin::_InterlockedCompareExchange128 &&
+        !HasCurFnFeature("cx16")) {
+      Value *DestPtr = EmitScalarExpr(E->getArg(0));
+      Value *ExchangeHigh = EmitScalarExpr(E->getArg(1));
+      Value *ExchangeLow = EmitScalarExpr(E->getArg(2));
+      Value *ComparandPtr = EmitScalarExpr(E->getArg(3));
+      auto *FTy = llvm::FunctionType::get(
+          Int8Ty, {UnqualPtrTy, Int64Ty, Int64Ty, UnqualPtrTy}, false);
+      llvm::Function *Thunk = GetOrCreateMSVCThunk(
+          "InterlockedCompareExchange128", "cx16", 0, FTy, /*IsFP=*/false,
+          [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+            llvm::Type *Int128Ty =
+                llvm::IntegerType::get(getLLVMContext(), 128);
+            Value *Hi = TB.CreateShl(TB.CreateZExt(F->getArg(1), Int128Ty),
+                                     ConstantInt::get(Int128Ty, 64));
+            Value *Lo = TB.CreateZExt(F->getArg(2), Int128Ty);
+            Value *Exchange = TB.CreateOr(Hi, Lo);
+            Value *Comparand =
+                TB.CreateAlignedLoad(Int128Ty, F->getArg(3), Align(8));
+            auto *CXI = TB.CreateAtomicCmpXchg(
+                F->getArg(0), Comparand, Exchange, Align(16),
+                AtomicOrdering::SequentiallyConsistent,
+                AtomicOrdering::SequentiallyConsistent);
+            CXI->setVolatile(true);
+            TB.CreateAlignedStore(TB.CreateExtractValue(CXI, 0), F->getArg(3),
+                                  Align(8));
+            TB.CreateRet(TB.CreateZExt(TB.CreateExtractValue(CXI, 1), Int8Ty));
+          });
+      return CallMSVCThunk(Thunk,
+                           {DestPtr, ExchangeHigh, ExchangeLow, ComparandPtr});
+    }
     return EmitMSVCBuiltinExpr(*MsvcIntId, E);
+  }
 
   SmallVector<Value*, 4> Ops;
   bool IsMaskFCmp = false;
@@ -995,6 +1254,43 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
                        Tmp.getPointer());
     return Builder.CreateLoad(Tmp, "stmxcsr");
   }
+  case X86::BI_fxsave:
+  case X86::BI_fxsave64:
+  case X86::BI_fxrstor:
+  case X86::BI_fxrstor64: {
+    Intrinsic::ID ID;
+    StringRef ThunkName;
+    switch (BuiltinID) {
+    default:
+      llvm_unreachable("Unsupported FXSTATE intrinsic");
+    case X86::BI_fxsave:
+      ID = Intrinsic::x86_fxsave;
+      ThunkName = "fxsave";
+      break;
+    case X86::BI_fxsave64:
+      ID = Intrinsic::x86_fxsave64;
+      ThunkName = "fxsave64";
+      break;
+    case X86::BI_fxrstor:
+      ID = Intrinsic::x86_fxrstor;
+      ThunkName = "fxrstor";
+      break;
+    case X86::BI_fxrstor64:
+      ID = Intrinsic::x86_fxrstor64;
+      ThunkName = "fxrstor64";
+      break;
+    }
+    if (HasCurFnFeature("fxsr"))
+      return Builder.CreateCall(CGM.getIntrinsic(ID), Ops);
+    auto *FTy = llvm::FunctionType::get(VoidTy, {UnqualPtrTy}, false);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        ThunkName, "fxsr", 0, FTy, /*IsFP=*/false,
+        [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+          TB.CreateCall(CGM.getIntrinsic(ID), {F->getArg(0)});
+          TB.CreateRetVoid();
+        });
+    return CallMSVCThunk(Thunk, Ops);
+  }
   case X86::BI__builtin_ia32_xsave:
   case X86::BI__builtin_ia32_xsave64:
   case X86::BI__builtin_ia32_xrstor:
@@ -1008,8 +1304,22 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
   case X86::BI__builtin_ia32_xsaves:
   case X86::BI__builtin_ia32_xsaves64:
   case X86::BI__builtin_ia32_xsetbv:
+  case X86::BI_xsave:
+  case X86::BI_xsave64:
+  case X86::BI_xrstor:
+  case X86::BI_xrstor64:
+  case X86::BI_xsaveopt:
+  case X86::BI_xsaveopt64:
+  case X86::BI_xrstors:
+  case X86::BI_xrstors64:
+  case X86::BI_xsavec:
+  case X86::BI_xsavec64:
+  case X86::BI_xsaves:
+  case X86::BI_xsaves64:
   case X86::BI_xsetbv: {
     Intrinsic::ID ID;
+    StringRef MSFeature;
+    StringRef ThunkName;
 #define INTRINSIC_X86_XSAVE_ID(NAME) \
     case X86::BI__builtin_ia32_##NAME: \
       ID = Intrinsic::x86_##NAME; \
@@ -1029,7 +1339,69 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
     INTRINSIC_X86_XSAVE_ID(xsaves);
     INTRINSIC_X86_XSAVE_ID(xsaves64);
     INTRINSIC_X86_XSAVE_ID(xsetbv);
+    case X86::BI_xsave:
+      MSFeature = "xsave";
+      ThunkName = "xsave";
+      ID = Intrinsic::x86_xsave;
+      break;
+    case X86::BI_xsave64:
+      MSFeature = "xsave";
+      ThunkName = "xsave64";
+      ID = Intrinsic::x86_xsave64;
+      break;
+    case X86::BI_xrstor:
+      MSFeature = "xsave";
+      ThunkName = "xrstor";
+      ID = Intrinsic::x86_xrstor;
+      break;
+    case X86::BI_xrstor64:
+      MSFeature = "xsave";
+      ThunkName = "xrstor64";
+      ID = Intrinsic::x86_xrstor64;
+      break;
+    case X86::BI_xsaveopt:
+      MSFeature = "xsaveopt";
+      ThunkName = "xsaveopt";
+      ID = Intrinsic::x86_xsaveopt;
+      break;
+    case X86::BI_xsaveopt64:
+      MSFeature = "xsaveopt";
+      ThunkName = "xsaveopt64";
+      ID = Intrinsic::x86_xsaveopt64;
+      break;
+    case X86::BI_xrstors:
+      MSFeature = "xsaves";
+      ThunkName = "xrstors";
+      ID = Intrinsic::x86_xrstors;
+      break;
+    case X86::BI_xrstors64:
+      MSFeature = "xsaves";
+      ThunkName = "xrstors64";
+      ID = Intrinsic::x86_xrstors64;
+      break;
+    case X86::BI_xsavec:
+      MSFeature = "xsavec";
+      ThunkName = "xsavec";
+      ID = Intrinsic::x86_xsavec;
+      break;
+    case X86::BI_xsavec64:
+      MSFeature = "xsavec";
+      ThunkName = "xsavec64";
+      ID = Intrinsic::x86_xsavec64;
+      break;
+    case X86::BI_xsaves:
+      MSFeature = "xsaves";
+      ThunkName = "xsaves";
+      ID = Intrinsic::x86_xsaves;
+      break;
+    case X86::BI_xsaves64:
+      MSFeature = "xsaves";
+      ThunkName = "xsaves64";
+      ID = Intrinsic::x86_xsaves64;
+      break;
     case X86::BI_xsetbv:
+      MSFeature = "xsave";
+      ThunkName = "xsetbv";
       ID = Intrinsic::x86_xsetbv;
       break;
     }
@@ -1039,11 +1411,34 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
     Value *Mlo = Builder.CreateTrunc(Ops[1], Int32Ty);
     Ops[1] = Mhi;
     Ops.push_back(Mlo);
+    if (!MSFeature.empty() && !HasCurFnFeature(MSFeature)) {
+      auto *FTy = llvm::FunctionType::get(
+          VoidTy, {Ops[0]->getType(), Int32Ty, Int32Ty}, false);
+      llvm::Function *Thunk = GetOrCreateMSVCThunk(
+          ThunkName, MSFeature, 0, FTy, /*IsFP=*/false,
+          [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+            TB.CreateCall(CGM.getIntrinsic(ID),
+                          {F->getArg(0), F->getArg(1), F->getArg(2)});
+            TB.CreateRetVoid();
+          });
+      return CallMSVCThunk(Thunk, Ops);
+    }
     return Builder.CreateCall(CGM.getIntrinsic(ID), Ops);
   }
   case X86::BI__builtin_ia32_xgetbv:
-  case X86::BI_xgetbv:
     return Builder.CreateCall(CGM.getIntrinsic(Intrinsic::x86_xgetbv), Ops);
+  case X86::BI_xgetbv: {
+    if (HasCurFnFeature("xsave"))
+      return Builder.CreateCall(CGM.getIntrinsic(Intrinsic::x86_xgetbv), Ops);
+    auto *FTy = llvm::FunctionType::get(Int64Ty, {Int32Ty}, false);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        "xgetbv", "xsave", 0, FTy, /*IsFP=*/false,
+        [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+          TB.CreateRet(TB.CreateCall(CGM.getIntrinsic(Intrinsic::x86_xgetbv),
+                                     {F->getArg(0)}));
+        });
+    return CallMSVCThunk(Thunk, Ops);
+  }
   case X86::BI__builtin_ia32_storedqudi128_mask:
   case X86::BI__builtin_ia32_storedqusi128_mask:
   case X86::BI__builtin_ia32_storedquhi128_mask:
@@ -2442,30 +2837,88 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
   case X86::BI__builtin_ia32_rdrand16_step:
   case X86::BI__builtin_ia32_rdrand32_step:
   case X86::BI__builtin_ia32_rdrand64_step:
+  case X86::BI_rdrand16_step:
+  case X86::BI_rdrand32_step:
+  case X86::BI_rdrand64_step:
   case X86::BI__builtin_ia32_rdseed16_step:
   case X86::BI__builtin_ia32_rdseed32_step:
-  case X86::BI__builtin_ia32_rdseed64_step: {
+  case X86::BI__builtin_ia32_rdseed64_step:
+  case X86::BI_rdseed16_step:
+  case X86::BI_rdseed32_step:
+  case X86::BI_rdseed64_step: {
     Intrinsic::ID ID;
+    StringRef MSFeature;
+    StringRef ThunkName;
+    Align StoreAlign(4);
     switch (BuiltinID) {
     default: llvm_unreachable("Unsupported intrinsic!");
     case X86::BI__builtin_ia32_rdrand16_step:
       ID = Intrinsic::x86_rdrand_16;
       break;
+    case X86::BI_rdrand16_step:
+      MSFeature = "rdrnd";
+      ThunkName = "rdrand16_step";
+      StoreAlign = Align(2);
+      ID = Intrinsic::x86_rdrand_16;
+      break;
     case X86::BI__builtin_ia32_rdrand32_step:
+      ID = Intrinsic::x86_rdrand_32;
+      break;
+    case X86::BI_rdrand32_step:
+      MSFeature = "rdrnd";
+      ThunkName = "rdrand32_step";
+      StoreAlign = Align(4);
       ID = Intrinsic::x86_rdrand_32;
       break;
     case X86::BI__builtin_ia32_rdrand64_step:
       ID = Intrinsic::x86_rdrand_64;
       break;
+    case X86::BI_rdrand64_step:
+      MSFeature = "rdrnd";
+      ThunkName = "rdrand64_step";
+      StoreAlign = Align(8);
+      ID = Intrinsic::x86_rdrand_64;
+      break;
     case X86::BI__builtin_ia32_rdseed16_step:
+      ID = Intrinsic::x86_rdseed_16;
+      break;
+    case X86::BI_rdseed16_step:
+      MSFeature = "rdseed";
+      ThunkName = "rdseed16_step";
+      StoreAlign = Align(2);
       ID = Intrinsic::x86_rdseed_16;
       break;
     case X86::BI__builtin_ia32_rdseed32_step:
       ID = Intrinsic::x86_rdseed_32;
       break;
+    case X86::BI_rdseed32_step:
+      MSFeature = "rdseed";
+      ThunkName = "rdseed32_step";
+      StoreAlign = Align(4);
+      ID = Intrinsic::x86_rdseed_32;
+      break;
     case X86::BI__builtin_ia32_rdseed64_step:
       ID = Intrinsic::x86_rdseed_64;
       break;
+    case X86::BI_rdseed64_step:
+      MSFeature = "rdseed";
+      ThunkName = "rdseed64_step";
+      StoreAlign = Align(8);
+      ID = Intrinsic::x86_rdseed_64;
+      break;
+    }
+
+    if (!MSFeature.empty() && !HasCurFnFeature(MSFeature)) {
+      auto *FTy = llvm::FunctionType::get(Int32Ty, {UnqualPtrTy}, false);
+      llvm::Function *Thunk = GetOrCreateMSVCThunk(
+          ThunkName, MSFeature, 0, FTy, /*IsFP=*/false,
+          [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+            Value *Call = TB.CreateCall(CGM.getIntrinsic(ID));
+            TB.CreateAlignedStore(TB.CreateExtractValue(Call, 0), F->getArg(0),
+                                  StoreAlign);
+            TB.CreateRet(TB.CreateExtractValue(Call, 1));
+          });
+      return CallMSVCThunk(Thunk, {Ops[0]});
     }
 
     Value *Call = Builder.CreateCall(CGM.getIntrinsic(ID));

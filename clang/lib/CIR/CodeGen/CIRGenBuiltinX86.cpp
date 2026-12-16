@@ -3229,7 +3229,29 @@ CIRGenFunction::emitX86BuiltinExpr(unsigned builtinID, const CallExpr *expr) {
   case X86::BI__readgsbyte:
   case X86::BI__readgsword:
   case X86::BI__readgsdword:
-  case X86::BI__readgsqword: {
+  case X86::BI__readgsqword:
+  case X86::BI_fxrstor:
+  case X86::BI_fxrstor64:
+  case X86::BI_fxsave:
+  case X86::BI_fxsave64:
+  case X86::BI_rdrand16_step:
+  case X86::BI_rdrand32_step:
+  case X86::BI_rdrand64_step:
+  case X86::BI_rdseed16_step:
+  case X86::BI_rdseed32_step:
+  case X86::BI_rdseed64_step:
+  case X86::BI_xrstor:
+  case X86::BI_xrstor64:
+  case X86::BI_xsave:
+  case X86::BI_xsave64:
+  case X86::BI_xsavec:
+  case X86::BI_xsavec64:
+  case X86::BI_xsaveopt:
+  case X86::BI_xsaveopt64:
+  case X86::BI_xrstors:
+  case X86::BI_xrstors64:
+  case X86::BI_xsaves:
+  case X86::BI_xsaves64: {
     cgm.errorNYI(expr->getSourceRange(),
                  std::string("unimplemented X86 builtin call: ") +
                      getContext().BuiltinInfo.getName(builtinID));
