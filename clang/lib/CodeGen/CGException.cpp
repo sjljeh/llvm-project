@@ -122,8 +122,21 @@ static llvm::Constant *getOpaquePersonalityFn(CodeGenModule &CGM,
 }
 
 static bool useMSVCXXNoexceptMetadata(CodeGenFunction &CGF) {
-  return !CGF.getLangOpts().EHAsynch &&
-         &getEHPersonality(CGF) == &EHPersonality::MSVC_CxxFrameHandler4;
+  const EHPersonality &Personality = getEHPersonality(CGF);
+  if (&Personality == &EHPersonality::MSVC_CxxFrameHandler4)
+    return true;
+  if (&Personality == &EHPersonality::MSVC_CxxFrameHandler3) {
+    const llvm::Triple &TT = CGF.getTarget().getTriple();
+    if (!TT.isX86_64() && !TT.isAArch64() &&
+        !(TT.isX86() && CGF.getLangOpts().EHAsynch))
+      return false;
+    // FH3 FuncInfo3::EHFlags bit 2 (FI_EHNOEXCEPT_FLAG = 0x4) is supported by
+    // vcruntime140 (MSVC 2017 / 19.10+); preserve legacy terminate cleanuppads
+    // when explicitly targeting MSVC 2013/2015 (18.00 / 19.00).
+    return !CGF.getLangOpts().isCompatibleWithMSVC() ||
+           CGF.getLangOpts().isCompatibleWithMSVC(LangOptions::MSVC2017);
+  }
+  return false;
 }
 
 static void beginNoexceptScope(CodeGenFunction &CGF,
@@ -410,8 +423,12 @@ void CodeGenFunction::EmitStartEHSpec(const Decl *D) {
       Filter->setFilter(I, EHType);
     }
   } else if (Proto->canThrow() == CT_Cannot) {
-    // noexcept functions are simple terminate scopes.
-    if (!getLangOpts().EHAsynch) // -EHa: HW exception still can occur
+    // noexcept functions are simple terminate scopes. Under -EHa, a terminate
+    // cleanuppad would wrongly intercept asynchronous hardware faults, so only
+    // enforce noexcept via FuncInfo3/FuncInfo4 NoExcept metadata (which only
+    // terminates on C++ exceptions and lets SEH faults unwind to outer frames).
+    if (!getLangOpts().EHAsynch ||
+        (EST != EST_NoThrow && useMSVCXXNoexceptMetadata(*this)))
       beginNoexceptScope(*this, EST == EST_NoThrow);
   }
 }

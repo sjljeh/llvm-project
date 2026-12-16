@@ -21,7 +21,14 @@ void foo1() { throw 1; }
 
 
 void bar();
+#ifdef _MSC_VER
+// On Win64 MSVC 19.10+, noexcept(true) uses FuncInfo NoExcept metadata instead
+// of emitting a terminate cleanuppad; use __declspec(nothrow) to exercise
+// __std_terminate emission and verify it is not marked dllimport.
+__declspec(nothrow) void foo2() { bar(); }
+#else
 void foo2() noexcept(true) { bar(); }
+#endif
 // __std_terminate should not be marked dllimport.
 // MSVC-LABEL: define dso_local void @"?foo2@@YAXXZ"
 // MSVC: call void @__std_terminate()
