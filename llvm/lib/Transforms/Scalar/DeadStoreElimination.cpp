@@ -63,6 +63,7 @@
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DebugInfo.h"
 #include "llvm/IR/Dominators.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
@@ -908,6 +909,12 @@ struct DSEState {
   DenseMap<const Value *, uint64_t> InvisibleToCallerAfterRetBounded;
   // Keep track of blocks with throwing instructions not modeled in MemorySSA.
   SmallPtrSet<BasicBlock *, 16> ThrowingBlocks;
+  bool IsAsyncEH = false;
+  SmallPtrSet<const BasicBlock *, 16> AsyncEHReachable;
+
+  bool mayThrowOrFaultAsync(const Instruction *I) const {
+    return I->mayThrow() || (IsAsyncEH && mayFaultUnderAsyncEH(*I));
+  }
   // Keep track of blocks containing fallthrough `@llvm.coro.end.*` intrinsics.
   // These blocks should be treated as though they return.
   SmallPtrSet<BasicBlock *, 16> CoroEndBlocks;
@@ -1116,12 +1123,15 @@ DSEState::DSEState(const ScalarOptions &Opts, Function &F, AliasAnalysis &AA,
       MSSA(MSSA), DT(DT), PDT(PDT), TLI(TLI), DL(F.getDataLayout()), CI(CI) {
   // Collect blocks with throwing instructions not modeled in MemorySSA and
   // alloc-like objects.
+  IsAsyncEH = usesAsynchronousEH(F);
+  if (IsAsyncEH && F.hasPersonalityFn())
+    collectAsyncEHObservableBlocks(F, AsyncEHReachable);
   unsigned PO = 0;
   for (BasicBlock *BB : post_order(&F)) {
     PostOrderNumbers[BB] = PO++;
     for (Instruction &I : *BB) {
       MemoryAccess *MA = MSSA.getMemoryAccess(&I);
-      if (I.mayThrow() && !MA)
+      if (mayThrowOrFaultAsync(&I) && !MA)
         ThrowingBlocks.insert(I.getParent());
       if (AnyCoroEndInst *CEI = dyn_cast<AnyCoroEndInst>(&I)) {
         if (CEI->isFallthrough())
@@ -1361,7 +1371,8 @@ bool DSEState::isInvisibleToCallerAfterRet(const Value *V, const Value *Ptr,
 
 bool DSEState::isInvisibleToCallerOnUnwind(const Value *V) {
   bool RequiresNoCaptureBeforeUnwind;
-  if (!isNotVisibleOnUnwind(V, RequiresNoCaptureBeforeUnwind))
+  if (!isNotVisibleOnUnwind(V, RequiresNoCaptureBeforeUnwind,
+                            IsAsyncEH ? &AsyncEHReachable : nullptr))
     return false;
   if (!RequiresNoCaptureBeforeUnwind)
     return true;
@@ -1816,7 +1827,8 @@ std::optional<MemoryAccess *> DSEState::getDomMemoryDef(
       continue;
     }
 
-    if (UseInst->mayThrow() && !isInvisibleToCallerOnUnwind(KillingUndObj)) {
+    if (mayThrowOrFaultAsync(UseInst) &&
+        !isInvisibleToCallerOnUnwind(KillingUndObj)) {
       LLVM_DEBUG(dbgs() << "  ... found throwing instruction\n");
       return std::nullopt;
     }
@@ -2042,7 +2054,8 @@ bool DSEState::mayThrowBetween(Instruction *KillingI, Instruction *DeadI,
 bool DSEState::isDSEBarrier(const Value *KillingUndObj, Instruction *DeadI) {
   // If DeadI may throw it acts as a barrier, unless we are to an
   // alloca/alloca like object that does not escape.
-  if (DeadI->mayThrow() && !isInvisibleToCallerOnUnwind(KillingUndObj))
+  if (mayThrowOrFaultAsync(DeadI) &&
+      !isInvisibleToCallerOnUnwind(KillingUndObj))
     return true;
 
   // If DeadI is an atomic load/store stronger than monotonic, do not try to

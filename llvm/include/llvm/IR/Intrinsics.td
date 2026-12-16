@@ -1059,8 +1059,8 @@ def int_eh_recoverfp : DefaultAttrsIntrinsic<[llvm_ptr_ty],
 //   after EH tables are generated
 def int_seh_try_begin : Intrinsic<[], [], [IntrWriteMem, IntrWillReturn]>;
 def int_seh_try_end : Intrinsic<[], [], [IntrWriteMem, IntrWillReturn]>;
-def int_seh_scope_begin : Intrinsic<[], [], [IntrNoMem]>;
-def int_seh_scope_end : Intrinsic<[], [], [IntrNoMem]>;
+def int_seh_scope_begin : Intrinsic<[], [], [IntrWriteMem, IntrWillReturn]>;
+def int_seh_scope_end : Intrinsic<[], [], [IntrWriteMem, IntrWillReturn]>;
 
 // Note: we treat stacksave/stackrestore as writemem because we don't otherwise
 // model their dependencies on allocas.

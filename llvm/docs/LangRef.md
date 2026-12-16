@@ -15632,6 +15632,11 @@ within the region.  `llvm.seh.scope.end` is used to mark when the scope ends
 and the EH cleanup is no longer required (e.g., because the destructor is being
 called).
 
+Like `llvm.seh.try.begin` and `llvm.seh.try.end`, both `llvm.seh.scope.begin`
+and `llvm.seh.scope.end` are modeled with write-memory and `willreturn`
+semantics (`IntrWriteMem, IntrWillReturn`) so memory optimizations do not hoist
+or sink potentially faulting memory accesses across EH scope boundaries.
+
 (int_read_register)=
 (int_read_volatile_register)=
 (int_write_register)=

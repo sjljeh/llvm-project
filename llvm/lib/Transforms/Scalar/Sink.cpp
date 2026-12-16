@@ -64,6 +64,14 @@ static bool isSafeToMove(Instruction *Inst, AliasAnalysis &AA,
       Inst->mayThrow() || !Inst->willReturn())
     return false;
 
+  // Under asynchronous EH (/EHa / SEH), do not sink trapping instructions
+  // across blocks, since moving them across SEH scope/try boundaries alters
+  // their active EH state.
+  if (const Function *F = Inst->getFunction())
+    if (F->hasPersonalityFn() && usesAsynchronousEH(*F) &&
+        mayFaultUnderAsyncEH(*Inst))
+      return false;
+
   if (auto *Call = dyn_cast<CallBase>(Inst)) {
     // Convergent operations cannot be made control-dependent on additional
     // values.
