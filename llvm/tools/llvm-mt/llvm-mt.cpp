@@ -35,6 +35,11 @@
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/WindowsManifest/WindowsManifestMerger.h"
 
+#ifdef _WIN32
+#include "llvm/Support/Windows/WindowsSupport.h"
+#include "llvm/Support/WindowsError.h"
+#endif
+
 #include <optional>
 #include <system_error>
 
@@ -316,6 +321,73 @@ extractManifestFromPE(const ResourceSpec &Spec, bool AllowMissing) {
   return NotFound();
 }
 
+static Error updateResourceInPE(const ResourceSpec &Spec,
+                                StringRef ManifestBytes,
+                                std::optional<uint16_t> ExistingLangID) {
+#ifdef _WIN32
+  SmallVector<wchar_t, 128> WidePath;
+  if (std::error_code EC = sys::windows::widenPath(Spec.File, WidePath))
+    return createStringError(EC, "failed to convert path '%s'",
+                             Spec.File.c_str());
+  if (WidePath.empty() || WidePath.back() != L'\0')
+    WidePath.push_back(L'\0');
+
+  HANDLE Handle = BeginUpdateResourceW(WidePath.data(),
+                                       /*bDeleteExistingResources=*/FALSE);
+  if (!Handle)
+    return createStringError(mapWindowsError(::GetLastError()),
+                             "BeginUpdateResourceW failed for '%s'",
+                             Spec.File.c_str());
+
+  std::wstring WideResName;
+  LPCWSTR ResName = nullptr;
+  if (Spec.IsNumericID) {
+    ResName = MAKEINTRESOURCEW(Spec.ID);
+  } else {
+    SmallVector<UTF16, 32> UTF16Name;
+    if (!convertUTF8ToUTF16String(Spec.Name, UTF16Name)) {
+      EndUpdateResourceW(Handle, /*fDiscard=*/TRUE);
+      return createStringError(inconvertibleErrorCode(),
+                               "invalid UTF-8 resource name '%s'",
+                               Spec.Name.c_str());
+    }
+    if (!UTF16Name.empty() && UTF16Name.back() == 0)
+      UTF16Name.pop_back();
+    WideResName.assign(UTF16Name.begin(), UTF16Name.end());
+    ResName = WideResName.c_str();
+  }
+
+  WORD LangID =
+      ExistingLangID.value_or(MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US));
+  BOOL Updated = UpdateResourceW(
+      Handle, MAKEINTRESOURCEW(24), ResName, LangID,
+      const_cast<char *>(ManifestBytes.data()),
+      static_cast<DWORD>(ManifestBytes.size()));
+  if (!Updated) {
+    DWORD Err = ::GetLastError();
+    EndUpdateResourceW(Handle, /*fDiscard=*/TRUE);
+    return createStringError(mapWindowsError(Err),
+                             "UpdateResourceW failed for '%s'",
+                             Spec.File.c_str());
+  }
+
+  if (!EndUpdateResourceW(Handle, /*fDiscard=*/FALSE))
+    return createStringError(mapWindowsError(::GetLastError()),
+                             "EndUpdateResourceW failed for '%s'",
+                             Spec.File.c_str());
+
+  return Error::success();
+#else
+  (void)Spec;
+  (void)ManifestBytes;
+  (void)ExistingLangID;
+  return createStringError(
+      inconvertibleErrorCode(),
+      "updating PE resources ('-outputresource:'/'-updateresource:') is only "
+      "supported on Windows");
+#endif
+}
+
 [[noreturn]] static void reportInvalidOption(const MtOptTable &T,
                                              StringRef ArgString) {
   std::string Diag;
@@ -396,19 +468,55 @@ int llvm_mt_main(int Argc, char **Argv, const llvm::ToolContext &) {
     return 0;
   }
 
-  if (Inputs.empty())
+  bool HasOutputResource = InputArgs.hasArg(OPT_output_resource);
+  bool HasUpdateResource = InputArgs.hasArg(OPT_update_resource);
+  if (HasOutputResource && HasUpdateResource)
+    reportError("cannot specify both '-outputresource:' and '-updateresource:'");
+
+  std::optional<ResourceSpec> OutputResSpec;
+  if (HasOutputResource) {
+    opt::Arg *Arg = InputArgs.getLastArg(OPT_output_resource);
+    StringRef SpecVal =
+        Arg->getNumValues() > 0 ? StringRef(Arg->getValue()) : StringRef();
+    OutputResSpec = parseResourceSpec(SpecVal, Arg->getOption().getName());
+  } else if (HasUpdateResource) {
+    opt::Arg *Arg = InputArgs.getLastArg(OPT_update_resource);
+    StringRef SpecVal =
+        Arg->getNumValues() > 0 ? StringRef(Arg->getValue()) : StringRef();
+    OutputResSpec = parseResourceSpec(SpecVal, Arg->getOption().getName());
+  }
+
+  if (Inputs.empty() && !HasUpdateResource)
     reportError("no input file specified");
 
+  bool HasOutFile = InputArgs.hasArg(OPT_out);
   StringRef OutputFile;
-  if (InputArgs.hasArg(OPT_out)) {
+  if (HasOutFile) {
     OutputFile = InputArgs.getLastArgValue(OPT_out);
-  } else if (Inputs.size() == 1 && !Inputs[0].IsResource) {
-    OutputFile = SingleManifestFile;
-  } else {
-    reportError("no output file specified");
+  } else if (!OutputResSpec) {
+    if (Inputs.size() == 1 && !Inputs[0].IsResource) {
+      HasOutFile = true;
+      OutputFile = SingleManifestFile;
+    } else {
+      reportError("no output file specified");
+    }
   }
 
   windows_manifest::WindowsManifestMerger Merger;
+  size_t MergedCount = 0;
+  std::optional<ExtractedManifest> ExistingResManifest;
+
+  if (HasUpdateResource) {
+    auto ExtractedOrErr =
+        extractManifestFromPE(*OutputResSpec, /*AllowMissing=*/!Inputs.empty());
+    if (!ExtractedOrErr)
+      error(ExtractedOrErr.takeError());
+    ExistingResManifest = std::move(*ExtractedOrErr);
+    if (ExistingResManifest) {
+      error(Merger.merge(*ExistingResManifest->Buffer));
+      ++MergedCount;
+    }
+  }
 
   for (const InputItem &Item : Inputs) {
     if (!Item.IsResource) {
@@ -417,42 +525,86 @@ int llvm_mt_main(int Argc, char **Argv, const llvm::ToolContext &) {
       if (!ManifestOrErr)
         reportError(Item.FilePath, ManifestOrErr.getError());
       error(Merger.merge(*ManifestOrErr.get()));
+      ++MergedCount;
     } else {
       auto ExtractedOrErr =
           extractManifestFromPE(Item.ResSpec, /*AllowMissing=*/false);
       if (!ExtractedOrErr)
         error(ExtractedOrErr.takeError());
       error(Merger.merge(*(*ExtractedOrErr)->Buffer));
+      ++MergedCount;
     }
   }
+
+  if (MergedCount == 0)
+    reportError("no input file specified");
 
   std::unique_ptr<MemoryBuffer> OutputBuffer = Merger.getMergedManifest();
   if (!OutputBuffer)
     reportError("empty manifest not written");
 
-  bool Changed = false;
-  if (InputArgs.hasArg(OPT_notify_update)) {
-    ErrorOr<std::unique_ptr<MemoryBuffer>> OutBuffOrErr =
-        MemoryBuffer::getFile(OutputFile);
-    bool Same = false;
-    if (OutBuffOrErr) {
-      const std::unique_ptr<MemoryBuffer> &FileBuffer = *OutBuffOrErr;
-      Same = std::equal(
-          OutputBuffer->getBufferStart(), OutputBuffer->getBufferEnd(),
-          FileBuffer->getBufferStart(), FileBuffer->getBufferEnd());
-    }
-    if (!Same)
-      Changed = true;
+  // If targeting a PE resource via -outputresource:, inspect any existing
+  // manifest resource so we can preserve its language ID and support
+  // -notify_update comparisons.
+  if (HasOutputResource) {
+    auto ExtractedOrErr =
+        extractManifestFromPE(*OutputResSpec, /*AllowMissing=*/true);
+    if (!ExtractedOrErr)
+      error(ExtractedOrErr.takeError());
+    ExistingResManifest = std::move(*ExtractedOrErr);
   }
 
-  Expected<std::unique_ptr<FileOutputBuffer>> FileOrErr =
-      FileOutputBuffer::create(OutputFile, OutputBuffer->getBufferSize());
-  if (!FileOrErr)
-    reportError(OutputFile, errorToErrorCode(FileOrErr.takeError()));
-  std::unique_ptr<FileOutputBuffer> FileBuffer = std::move(*FileOrErr);
-  std::copy(OutputBuffer->getBufferStart(), OutputBuffer->getBufferEnd(),
-            FileBuffer->getBufferStart());
-  error(FileBuffer->commit());
+  bool Changed = false;
+  if (InputArgs.hasArg(OPT_notify_update)) {
+    if (HasOutFile) {
+      ErrorOr<std::unique_ptr<MemoryBuffer>> OutBuffOrErr =
+          MemoryBuffer::getFile(OutputFile);
+      bool Same = false;
+      if (OutBuffOrErr) {
+        const std::unique_ptr<MemoryBuffer> &FileBuffer = *OutBuffOrErr;
+        Same = std::equal(
+            OutputBuffer->getBufferStart(), OutputBuffer->getBufferEnd(),
+            FileBuffer->getBufferStart(), FileBuffer->getBufferEnd());
+      }
+      if (!Same)
+        Changed = true;
+    }
+    if (OutputResSpec) {
+      bool Same = false;
+      if (ExistingResManifest) {
+        Same = ExistingResManifest->Buffer->getBuffer() ==
+               OutputBuffer->getBuffer();
+      }
+      if (!Same)
+        Changed = true;
+    }
+  }
+
+  if (HasOutFile) {
+    Expected<std::unique_ptr<FileOutputBuffer>> FileOrErr =
+        FileOutputBuffer::create(OutputFile, OutputBuffer->getBufferSize());
+    if (!FileOrErr)
+      reportError(OutputFile, errorToErrorCode(FileOrErr.takeError()));
+    std::unique_ptr<FileOutputBuffer> FileBuffer = std::move(*FileOrErr);
+    std::copy(OutputBuffer->getBufferStart(), OutputBuffer->getBufferEnd(),
+              FileBuffer->getBufferStart());
+    error(FileBuffer->commit());
+  }
+
+  if (OutputResSpec) {
+#ifdef _WIN32
+    if (!InputArgs.hasArg(OPT_notify_update) || Changed) {
+      std::optional<uint16_t> ExistingLangID;
+      if (ExistingResManifest)
+        ExistingLangID = ExistingResManifest->LangID;
+      error(updateResourceInPE(*OutputResSpec, OutputBuffer->getBuffer(),
+                               ExistingLangID));
+    }
+#else
+    error(updateResourceInPE(*OutputResSpec, OutputBuffer->getBuffer(),
+                             std::nullopt));
+#endif
+  }
 
   int ExitCode = 0;
   if (InputArgs.hasArg(OPT_notify_update) && Changed) {
