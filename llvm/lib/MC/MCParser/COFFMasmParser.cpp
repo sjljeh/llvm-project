@@ -45,6 +45,38 @@ class COFFMasmParser : public MCAsmParserExtension {
   bool parseDirectiveEndProc(StringRef, SMLoc);
   bool parseDirectiveProto(StringRef, SMLoc);
   bool parseDirectiveInvoke(StringRef, SMLoc);
+
+  // High-level control flow directives (32-bit x86).
+  bool parseHllDirectiveIf(StringRef, SMLoc);
+  bool parseHllDirectiveElseIf(StringRef, SMLoc);
+  bool parseHllDirectiveElse(StringRef, SMLoc);
+  bool parseHllDirectiveEndIf(StringRef, SMLoc);
+  bool parseHllDirectiveWhile(StringRef, SMLoc);
+  bool parseHllDirectiveEndW(StringRef, SMLoc);
+  bool parseHllDirectiveRepeat(StringRef, SMLoc);
+  bool parseHllDirectiveUntil(StringRef, SMLoc);
+  bool parseHllDirectiveUntilCxz(StringRef, SMLoc);
+  bool parseHllDirectiveBreak(StringRef, SMLoc);
+  bool parseHllDirectiveContinue(StringRef, SMLoc);
+
+  struct HllBlock {
+    enum Kind { HK_IF, HK_WHILE, HK_REPEAT } BlockKind;
+    std::string StartLabel;
+    std::string NextLabel;
+    std::string EndLabel;
+    bool HasElse = false;
+  };
+  SmallVector<HllBlock, 8> HllStack;
+  unsigned HllLabelCounter = 0;
+
+  std::string nextHllLabel() {
+    return ("__masm_hll_" + Twine(HllLabelCounter++)).str();
+  }
+  bool collectHllConditionTokens(SmallVectorImpl<AsmToken> &Toks,
+                                 SMLoc &ResumeLoc);
+  bool emitHllCondition(ArrayRef<AsmToken> Toks, SMLoc ErrLoc,
+                        StringRef TargetLabel, bool BranchOnTrue,
+                        raw_ostream &OS);
   bool parseDirectiveSegment(StringRef, SMLoc);
   bool parseDirectiveSegmentEnd(StringRef, SMLoc);
   bool parseDirectiveIncludelib(StringRef, SMLoc);
@@ -98,17 +130,19 @@ class COFFMasmParser : public MCAsmParserExtension {
     // org
 
     // Conditional control flow directives
-    // .break
-    // .continue
-    // .else
-    // .elseif
-    // .endif
-    // .endw
-    // .if
-    // .repeat
-    // .until
-    // .untilcxz
-    // .while
+    addDirectiveHandler<&COFFMasmParser::parseHllDirectiveBreak>(".break");
+    addDirectiveHandler<&COFFMasmParser::parseHllDirectiveContinue>(
+        ".continue");
+    addDirectiveHandler<&COFFMasmParser::parseHllDirectiveElse>(".else");
+    addDirectiveHandler<&COFFMasmParser::parseHllDirectiveElseIf>(".elseif");
+    addDirectiveHandler<&COFFMasmParser::parseHllDirectiveEndIf>(".endif");
+    addDirectiveHandler<&COFFMasmParser::parseHllDirectiveEndW>(".endw");
+    addDirectiveHandler<&COFFMasmParser::parseHllDirectiveIf>(".if");
+    addDirectiveHandler<&COFFMasmParser::parseHllDirectiveRepeat>(".repeat");
+    addDirectiveHandler<&COFFMasmParser::parseHllDirectiveUntil>(".until");
+    addDirectiveHandler<&COFFMasmParser::parseHllDirectiveUntilCxz>(
+        ".untilcxz");
+    addDirectiveHandler<&COFFMasmParser::parseHllDirectiveWhile>(".while");
 
     // Data allocation directives
     // align
@@ -1234,6 +1268,727 @@ bool COFFMasmParser::parseDirectiveInvoke(StringRef Directive, SMLoc Loc) {
     OS << "add esp, " << PushedBytes << "\n";
 
   MasmP.injectGeneratedSource(Gen, ResumeLoc, "<invoke>");
+  return false;
+}
+
+bool COFFMasmParser::collectHllConditionTokens(SmallVectorImpl<AsmToken> &Toks,
+                                               SMLoc &ResumeLoc) {
+  while (!getLexer().is(AsmToken::EndOfStatement) &&
+         !getLexer().is(AsmToken::Eof)) {
+    Toks.push_back(getTok());
+    Lex();
+  }
+  ResumeLoc = getTok().getLoc();
+  return false;
+}
+
+bool COFFMasmParser::emitHllCondition(ArrayRef<AsmToken> Toks, SMLoc ErrLoc,
+                                      StringRef TargetLabel, bool BranchOnTrue,
+                                      raw_ostream &OS) {
+  auto &MasmP = cast<MCMasmParser>(getParser());
+
+  struct CondParser {
+    COFFMasmParser &Self;
+    MCMasmParser &MasmP;
+    ArrayRef<AsmToken> Toks;
+    size_t Pos = 0;
+    SMLoc ErrLoc;
+
+    bool atEnd() const { return Pos >= Toks.size(); }
+    const AsmToken &cur() const { return Toks[Pos]; }
+
+    static bool isFlagIdent(StringRef S, StringRef &TrueJmp,
+                            StringRef &FalseJmp) {
+      if (S.equals_insensitive("carry?") || S.equals_insensitive("carry")) {
+        TrueJmp = "jc";
+        FalseJmp = "jnc";
+        return true;
+      }
+      if (S.equals_insensitive("zero?") || S.equals_insensitive("zero")) {
+        TrueJmp = "jz";
+        FalseJmp = "jnz";
+        return true;
+      }
+      if (S.equals_insensitive("sign?") || S.equals_insensitive("sign")) {
+        TrueJmp = "js";
+        FalseJmp = "jns";
+        return true;
+      }
+      if (S.equals_insensitive("overflow?") ||
+          S.equals_insensitive("overflow")) {
+        TrueJmp = "jo";
+        FalseJmp = "jno";
+        return true;
+      }
+      if (S.equals_insensitive("parity?") || S.equals_insensitive("parity")) {
+        TrueJmp = "jp";
+        FalseJmp = "jnp";
+        return true;
+      }
+      return false;
+    }
+
+    static bool isCmpOp(AsmToken::TokenKind K) {
+      switch (K) {
+      case AsmToken::EqualEqual:
+      case AsmToken::ExclaimEqual:
+      case AsmToken::Less:
+      case AsmToken::LessEqual:
+      case AsmToken::Greater:
+      case AsmToken::GreaterEqual:
+      case AsmToken::Amp:
+        return true;
+      default:
+        return false;
+      }
+    }
+
+    // Check if an upcoming '(' starts a grouped boolean sub-expression rather
+    // than an arithmetic/cast operand.
+    bool isBoolGroupLParen(size_t StartIdx) const {
+      if (StartIdx >= Toks.size() || !Toks[StartIdx].is(AsmToken::LParen))
+        return false;
+      unsigned Depth = 0;
+      for (size_t I = StartIdx; I < Toks.size(); ++I) {
+        if (Toks[I].is(AsmToken::LParen))
+          ++Depth;
+        else if (Toks[I].is(AsmToken::RParen)) {
+          if (--Depth == 0)
+            return false;
+        } else if (Depth == 1) {
+          if (Toks[I].is(AsmToken::AmpAmp) || Toks[I].is(AsmToken::PipePipe) ||
+              Toks[I].is(AsmToken::Exclaim) || isCmpOp(Toks[I].getKind()))
+            return true;
+          if (Toks[I].is(AsmToken::Identifier)) {
+            StringRef TJ, FJ;
+            StringRef Str = Toks[I].getString();
+            if (Str.ends_with("?") && isFlagIdent(Str, TJ, FJ))
+              return true;
+            if (I + 1 < Toks.size() && Toks[I + 1].is(AsmToken::Question) &&
+                isFlagIdent(Str, TJ, FJ))
+              return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    std::string formatOperand(ArrayRef<AsmToken> Slice, bool &IsSigned,
+                              bool &IsSingleReg) {
+      IsSingleReg = false;
+      size_t Start = 0;
+      std::string CastPrefix;
+      // Handle leading signed cast: SBYTE PTR / SWORD PTR / SDWORD PTR.
+      if (Slice.size() >= 2 && Slice[0].is(AsmToken::Identifier) &&
+          Slice[1].is(AsmToken::Identifier) &&
+          Slice[1].getString().equals_insensitive("ptr")) {
+        StringRef Ty = Slice[0].getString();
+        if (Ty.equals_insensitive("sbyte")) {
+          IsSigned = true;
+          CastPrefix = "BYTE PTR ";
+          Start = 2;
+        } else if (Ty.equals_insensitive("sword")) {
+          IsSigned = true;
+          CastPrefix = "WORD PTR ";
+          Start = 2;
+        } else if (Ty.equals_insensitive("sdword")) {
+          IsSigned = true;
+          CastPrefix = "DWORD PTR ";
+          Start = 2;
+        }
+      }
+
+      // Build operand string from Slice[Start..].
+      std::string Out;
+      bool NeedSpace = false;
+      for (size_t I = Start; I < Slice.size(); ++I)
+        appendMasmToken(Out, Slice[I], NeedSpace);
+
+      // Check if remaining operand is a single GP register.
+      if (Slice.size() - Start == 1 && Slice[Start].is(AsmToken::Identifier)) {
+        StringRef R = Slice[Start].getString();
+        if (StringSwitch<bool>(R)
+                .CasesLower({"al", "ah", "bl", "bh", "cl", "ch", "dl", "dh",
+                             "ax", "bx", "cx", "dx", "si", "di", "bp", "sp",
+                             "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp",
+                             "esp"},
+                            true)
+                .Default(false)) {
+          IsSingleReg = true;
+          // Strip "DWORD PTR " from a bare register operand ("SDWORD PTR eax").
+          return Out;
+        }
+        // Check if this identifier is a signed frame variable.
+        MasmFrameVar FVar;
+        if (MasmP.lookupFrameVar(R, FVar) &&
+            (FVar.Type.Name.equals_insensitive("sbyte") ||
+             FVar.Type.Name.equals_insensitive("sword") ||
+             FVar.Type.Name.equals_insensitive("sdword")))
+          IsSigned = true;
+      }
+
+      return CastPrefix + Out;
+    }
+
+    bool parseOr(StringRef Target, bool BranchOnTrue, raw_ostream &OS) {
+      size_t Start = Pos;
+      // Peek if there is a top-level '||'.
+      SmallVector<size_t, 4> OrPositions;
+      unsigned Depth = 0;
+      for (size_t I = Start; I < Toks.size(); ++I) {
+        if (Toks[I].is(AsmToken::LParen))
+          ++Depth;
+        else if (Toks[I].is(AsmToken::RParen)) {
+          if (Depth == 0)
+            break;
+          --Depth;
+        } else if (Depth == 0 && Toks[I].is(AsmToken::PipePipe)) {
+          OrPositions.push_back(I);
+        }
+      }
+      if (OrPositions.empty())
+        return parseAnd(Target, BranchOnTrue, OS);
+
+      std::string Fallthrough;
+      if (!BranchOnTrue)
+        Fallthrough = Self.nextHllLabel();
+
+      for (size_t Idx = 0; Idx <= OrPositions.size(); ++Idx) {
+        bool IsLast = (Idx == OrPositions.size());
+        if (BranchOnTrue) {
+          if (parseAnd(Target, true, OS))
+            return true;
+        } else {
+          if (!IsLast) {
+            if (parseAnd(Fallthrough, true, OS))
+              return true;
+          } else {
+            if (parseAnd(Target, false, OS))
+              return true;
+          }
+        }
+        if (!IsLast) {
+          if (atEnd() || !cur().is(AsmToken::PipePipe))
+            return Self.Error(ErrLoc, "expected '||' in HLL condition");
+          ++Pos;
+        }
+      }
+      if (!BranchOnTrue)
+        OS << Fallthrough << ":\n";
+      return false;
+    }
+
+    bool parseAnd(StringRef Target, bool BranchOnTrue, raw_ostream &OS) {
+      size_t Start = Pos;
+      SmallVector<size_t, 4> AndPositions;
+      unsigned Depth = 0;
+      for (size_t I = Start; I < Toks.size(); ++I) {
+        if (Toks[I].is(AsmToken::LParen))
+          ++Depth;
+        else if (Toks[I].is(AsmToken::RParen)) {
+          if (Depth == 0)
+            break;
+          --Depth;
+        } else if (Depth == 0 && Toks[I].is(AsmToken::PipePipe)) {
+          break;
+        } else if (Depth == 0 && Toks[I].is(AsmToken::AmpAmp)) {
+          AndPositions.push_back(I);
+        }
+      }
+      if (AndPositions.empty())
+        return parseNot(Target, BranchOnTrue, OS);
+
+      std::string Fallthrough;
+      if (BranchOnTrue)
+        Fallthrough = Self.nextHllLabel();
+
+      for (size_t Idx = 0; Idx <= AndPositions.size(); ++Idx) {
+        bool IsLast = (Idx == AndPositions.size());
+        if (!BranchOnTrue) {
+          if (parseNot(Target, false, OS))
+            return true;
+        } else {
+          if (!IsLast) {
+            if (parseNot(Fallthrough, false, OS))
+              return true;
+          } else {
+            if (parseNot(Target, true, OS))
+              return true;
+          }
+        }
+        if (!IsLast) {
+          if (atEnd() || !cur().is(AsmToken::AmpAmp))
+            return Self.Error(ErrLoc, "expected '&&' in HLL condition");
+          ++Pos;
+        }
+      }
+      if (BranchOnTrue)
+        OS << Fallthrough << ":\n";
+      return false;
+    }
+
+    bool parseNot(StringRef Target, bool BranchOnTrue, raw_ostream &OS) {
+      if (!atEnd() && cur().is(AsmToken::Exclaim)) {
+        ++Pos;
+        return parseNot(Target, !BranchOnTrue, OS);
+      }
+      if (!atEnd() && isBoolGroupLParen(Pos)) {
+        ++Pos; // consume '('
+        if (parseOr(Target, BranchOnTrue, OS))
+          return true;
+        if (atEnd() || !cur().is(AsmToken::RParen))
+          return Self.Error(ErrLoc, "expected ')' in HLL condition");
+        ++Pos;
+        return false;
+      }
+      return parseAtom(Target, BranchOnTrue, OS);
+    }
+
+    bool parseAtom(StringRef Target, bool BranchOnTrue, raw_ostream &OS) {
+      if (atEnd())
+        return Self.Error(ErrLoc, "expected condition expression");
+
+      // Flag predicates: CARRY?, ZERO?, SIGN?, OVERFLOW?, PARITY?
+      if (cur().is(AsmToken::Identifier)) {
+        StringRef S = cur().getString();
+        StringRef TrueJmp, FalseJmp;
+        if (S.ends_with("?") && isFlagIdent(S, TrueJmp, FalseJmp)) {
+          ++Pos;
+          OS << (BranchOnTrue ? TrueJmp : FalseJmp) << " " << Target << "\n";
+          return false;
+        }
+        if (Pos + 1 < Toks.size() && Toks[Pos + 1].is(AsmToken::Question) &&
+            isFlagIdent(S, TrueJmp, FalseJmp)) {
+          Pos += 2;
+          OS << (BranchOnTrue ? TrueJmp : FalseJmp) << " " << Target << "\n";
+          return false;
+        }
+      }
+
+      // Scan operand tokens until comparison op, '&&', '||', unmatched ')', or end.
+      size_t LhsStart = Pos;
+      unsigned Depth = 0;
+      AsmToken::TokenKind OpKind = AsmToken::Eof;
+      while (Pos < Toks.size()) {
+        const AsmToken &T = Toks[Pos];
+        if (T.is(AsmToken::LParen) || T.is(AsmToken::LBrac))
+          ++Depth;
+        else if (T.is(AsmToken::RParen) || T.is(AsmToken::RBrac)) {
+          if (Depth == 0)
+            break;
+          --Depth;
+        } else if (Depth == 0) {
+          if (T.is(AsmToken::AmpAmp) || T.is(AsmToken::PipePipe))
+            break;
+          if (isCmpOp(T.getKind())) {
+            OpKind = T.getKind();
+            break;
+          }
+        }
+        ++Pos;
+      }
+      ArrayRef<AsmToken> LhsSlice = Toks.slice(LhsStart, Pos - LhsStart);
+      if (LhsSlice.empty())
+        return Self.Error(ErrLoc, "expected operand in HLL condition");
+
+      if (OpKind == AsmToken::Eof) {
+        // Bare truthiness test (e.g. ".IF eax", ".WHILE 1", ".IF 0").
+        if (LhsSlice.size() == 1 && LhsSlice[0].is(AsmToken::Integer)) {
+          bool NonZero = LhsSlice[0].getIntVal() != 0;
+          if (NonZero == BranchOnTrue)
+            OS << "jmp " << Target << "\n";
+          return false;
+        }
+        bool IsSigned = false, IsReg = false;
+        std::string Lhs = formatOperand(LhsSlice, IsSigned, IsReg);
+        if (IsReg)
+          OS << "test " << Lhs << ", " << Lhs << "\n";
+        else
+          OS << "cmp " << Lhs << ", 0\n";
+        OS << (BranchOnTrue ? "jnz " : "jz ") << Target << "\n";
+        return false;
+      }
+
+      ++Pos; // consume comparison operator
+      size_t RhsStart = Pos;
+      Depth = 0;
+      while (Pos < Toks.size()) {
+        const AsmToken &T = Toks[Pos];
+        if (T.is(AsmToken::LParen) || T.is(AsmToken::LBrac))
+          ++Depth;
+        else if (T.is(AsmToken::RParen) || T.is(AsmToken::RBrac)) {
+          if (Depth == 0)
+            break;
+          --Depth;
+        } else if (Depth == 0 &&
+                   (T.is(AsmToken::AmpAmp) || T.is(AsmToken::PipePipe))) {
+          break;
+        }
+        ++Pos;
+      }
+      ArrayRef<AsmToken> RhsSlice = Toks.slice(RhsStart, Pos - RhsStart);
+      if (RhsSlice.empty())
+        return Self.Error(ErrLoc, "expected right-hand operand in HLL condition");
+
+      bool IsSigned = false;
+      bool LhsIsReg = false, RhsIsReg = false;
+      std::string Lhs = formatOperand(LhsSlice, IsSigned, LhsIsReg);
+      std::string Rhs = formatOperand(RhsSlice, IsSigned, RhsIsReg);
+
+      if (OpKind == AsmToken::Amp) {
+        OS << "test " << Lhs << ", " << Rhs << "\n";
+        OS << (BranchOnTrue ? "jnz " : "jz ") << Target << "\n";
+        return false;
+      }
+
+      OS << "cmp " << Lhs << ", " << Rhs << "\n";
+      StringRef TrueJmp, FalseJmp;
+      switch (OpKind) {
+      case AsmToken::EqualEqual:
+        TrueJmp = "je";
+        FalseJmp = "jne";
+        break;
+      case AsmToken::ExclaimEqual:
+        TrueJmp = "jne";
+        FalseJmp = "je";
+        break;
+      case AsmToken::Less:
+        TrueJmp = IsSigned ? "jl" : "jb";
+        FalseJmp = IsSigned ? "jge" : "jae";
+        break;
+      case AsmToken::LessEqual:
+        TrueJmp = IsSigned ? "jle" : "jbe";
+        FalseJmp = IsSigned ? "jg" : "ja";
+        break;
+      case AsmToken::Greater:
+        TrueJmp = IsSigned ? "jg" : "ja";
+        FalseJmp = IsSigned ? "jle" : "jbe";
+        break;
+      case AsmToken::GreaterEqual:
+        TrueJmp = IsSigned ? "jge" : "jae";
+        FalseJmp = IsSigned ? "jl" : "jb";
+        break;
+      default:
+        return Self.Error(ErrLoc, "unsupported HLL comparison operator");
+      }
+      OS << (BranchOnTrue ? TrueJmp : FalseJmp) << " " << Target << "\n";
+      return false;
+    }
+  };
+
+  CondParser CP{*this, MasmP, Toks, 0, ErrLoc};
+  if (CP.parseOr(TargetLabel, BranchOnTrue, OS))
+    return true;
+  if (!CP.atEnd())
+    return Error(ErrLoc, "unexpected trailing token in HLL condition");
+  return false;
+}
+
+bool COFFMasmParser::parseHllDirectiveIf(StringRef Directive, SMLoc Loc) {
+  if (getContext().getTargetTriple().isArch64Bit())
+    return Error(Loc, "'.IF' directive is not supported in 64-bit mode");
+
+  SmallVector<AsmToken, 16> Toks;
+  SMLoc ResumeLoc;
+  collectHllConditionTokens(Toks, ResumeLoc);
+
+  HllBlock Block;
+  Block.BlockKind = HllBlock::HK_IF;
+  Block.NextLabel = nextHllLabel();
+  Block.EndLabel = nextHllLabel();
+
+  std::string Gen;
+  raw_string_ostream OS(Gen);
+  if (emitHllCondition(Toks, Loc, Block.NextLabel, /*BranchOnTrue=*/false, OS))
+    return true;
+
+  HllStack.push_back(std::move(Block));
+  cast<MCMasmParser>(getParser()).injectGeneratedSource(Gen, ResumeLoc, "<hll>");
+  return false;
+}
+
+bool COFFMasmParser::parseHllDirectiveElseIf(StringRef Directive, SMLoc Loc) {
+  if (HllStack.empty() || HllStack.back().BlockKind != HllBlock::HK_IF ||
+      HllStack.back().HasElse)
+    return Error(Loc, "'.ELSEIF' without matching '.IF'");
+
+  SmallVector<AsmToken, 16> Toks;
+  SMLoc ResumeLoc;
+  collectHllConditionTokens(Toks, ResumeLoc);
+
+  HllBlock &Block = HllStack.back();
+  std::string OldNext = Block.NextLabel;
+  Block.NextLabel = nextHllLabel();
+
+  std::string Gen;
+  raw_string_ostream OS(Gen);
+  OS << "jmp " << Block.EndLabel << "\n";
+  OS << OldNext << ":\n";
+  if (emitHllCondition(Toks, Loc, Block.NextLabel, /*BranchOnTrue=*/false, OS))
+    return true;
+
+  cast<MCMasmParser>(getParser()).injectGeneratedSource(Gen, ResumeLoc, "<hll>");
+  return false;
+}
+
+bool COFFMasmParser::parseHllDirectiveElse(StringRef Directive, SMLoc Loc) {
+  if (HllStack.empty() || HllStack.back().BlockKind != HllBlock::HK_IF ||
+      HllStack.back().HasElse)
+    return Error(Loc, "'.ELSE' without matching '.IF'");
+
+  SMLoc ResumeLoc = getTok().getLoc();
+  if (getLexer().isNot(AsmToken::EndOfStatement) &&
+      getLexer().isNot(AsmToken::Eof))
+    return Error(Loc, "unexpected token after '.ELSE'");
+
+  HllBlock &Block = HllStack.back();
+  Block.HasElse = true;
+
+  std::string Gen;
+  raw_string_ostream OS(Gen);
+  OS << "jmp " << Block.EndLabel << "\n";
+  OS << Block.NextLabel << ":\n";
+
+  cast<MCMasmParser>(getParser()).injectGeneratedSource(Gen, ResumeLoc, "<hll>");
+  return false;
+}
+
+bool COFFMasmParser::parseHllDirectiveEndIf(StringRef Directive, SMLoc Loc) {
+  if (HllStack.empty() || HllStack.back().BlockKind != HllBlock::HK_IF)
+    return Error(Loc, "'.ENDIF' without matching '.IF'");
+
+  SMLoc ResumeLoc = getTok().getLoc();
+  if (getLexer().isNot(AsmToken::EndOfStatement) &&
+      getLexer().isNot(AsmToken::Eof))
+    return Error(Loc, "unexpected token after '.ENDIF'");
+
+  HllBlock Block = HllStack.pop_back_val();
+  std::string Gen;
+  raw_string_ostream OS(Gen);
+  if (!Block.HasElse)
+    OS << Block.NextLabel << ":\n";
+  OS << Block.EndLabel << ":\n";
+
+  cast<MCMasmParser>(getParser()).injectGeneratedSource(Gen, ResumeLoc, "<hll>");
+  return false;
+}
+
+bool COFFMasmParser::parseHllDirectiveWhile(StringRef Directive, SMLoc Loc) {
+  if (getContext().getTargetTriple().isArch64Bit())
+    return Error(Loc, "'.WHILE' directive is not supported in 64-bit mode");
+
+  SmallVector<AsmToken, 16> Toks;
+  SMLoc ResumeLoc;
+  collectHllConditionTokens(Toks, ResumeLoc);
+
+  HllBlock Block;
+  Block.BlockKind = HllBlock::HK_WHILE;
+  Block.StartLabel = nextHllLabel();
+  Block.NextLabel = Block.StartLabel;
+  Block.EndLabel = nextHllLabel();
+
+  std::string Gen;
+  raw_string_ostream OS(Gen);
+  OS << Block.StartLabel << ":\n";
+  if (emitHllCondition(Toks, Loc, Block.EndLabel, /*BranchOnTrue=*/false, OS))
+    return true;
+
+  HllStack.push_back(std::move(Block));
+  cast<MCMasmParser>(getParser()).injectGeneratedSource(Gen, ResumeLoc, "<hll>");
+  return false;
+}
+
+bool COFFMasmParser::parseHllDirectiveEndW(StringRef Directive, SMLoc Loc) {
+  if (HllStack.empty() || HllStack.back().BlockKind != HllBlock::HK_WHILE)
+    return Error(Loc, "'.ENDW' without matching '.WHILE'");
+
+  SMLoc ResumeLoc = getTok().getLoc();
+  if (getLexer().isNot(AsmToken::EndOfStatement) &&
+      getLexer().isNot(AsmToken::Eof))
+    return Error(Loc, "unexpected token after '.ENDW'");
+
+  HllBlock Block = HllStack.pop_back_val();
+  std::string Gen;
+  raw_string_ostream OS(Gen);
+  OS << "jmp " << Block.StartLabel << "\n";
+  OS << Block.EndLabel << ":\n";
+
+  cast<MCMasmParser>(getParser()).injectGeneratedSource(Gen, ResumeLoc, "<hll>");
+  return false;
+}
+
+bool COFFMasmParser::parseHllDirectiveRepeat(StringRef Directive, SMLoc Loc) {
+  if (getContext().getTargetTriple().isArch64Bit())
+    return Error(Loc, "'.REPEAT' directive is not supported in 64-bit mode");
+
+  SMLoc ResumeLoc = getTok().getLoc();
+  if (getLexer().isNot(AsmToken::EndOfStatement) &&
+      getLexer().isNot(AsmToken::Eof))
+    return Error(Loc, "unexpected token after '.REPEAT'");
+
+  HllBlock Block;
+  Block.BlockKind = HllBlock::HK_REPEAT;
+  Block.StartLabel = nextHllLabel();
+  Block.NextLabel = nextHllLabel();
+  Block.EndLabel = nextHllLabel();
+
+  std::string Gen = Block.StartLabel + ":\n";
+  HllStack.push_back(std::move(Block));
+  cast<MCMasmParser>(getParser()).injectGeneratedSource(Gen, ResumeLoc, "<hll>");
+  return false;
+}
+
+bool COFFMasmParser::parseHllDirectiveUntil(StringRef Directive, SMLoc Loc) {
+  if (HllStack.empty() || HllStack.back().BlockKind != HllBlock::HK_REPEAT)
+    return Error(Loc, "'.UNTIL' without matching '.REPEAT'");
+
+  SmallVector<AsmToken, 16> Toks;
+  SMLoc ResumeLoc;
+  collectHllConditionTokens(Toks, ResumeLoc);
+
+  HllBlock Block = HllStack.pop_back_val();
+  std::string Gen;
+  raw_string_ostream OS(Gen);
+  OS << Block.NextLabel << ":\n";
+  if (emitHllCondition(Toks, Loc, Block.StartLabel, /*BranchOnTrue=*/false, OS))
+    return true;
+  OS << Block.EndLabel << ":\n";
+
+  cast<MCMasmParser>(getParser()).injectGeneratedSource(Gen, ResumeLoc, "<hll>");
+  return false;
+}
+
+bool COFFMasmParser::parseHllDirectiveUntilCxz(StringRef Directive, SMLoc Loc) {
+  if (HllStack.empty() || HllStack.back().BlockKind != HllBlock::HK_REPEAT)
+    return Error(Loc, "'.UNTILCXZ' without matching '.REPEAT'");
+
+  SmallVector<AsmToken, 16> Toks;
+  SMLoc ResumeLoc;
+  collectHllConditionTokens(Toks, ResumeLoc);
+
+  HllBlock Block = HllStack.pop_back_val();
+  std::string Gen;
+  raw_string_ostream OS(Gen);
+  OS << Block.NextLabel << ":\n";
+  if (Toks.empty()) {
+    OS << "loop " << Block.StartLabel << "\n";
+  } else {
+    // Support optional ZERO? / !ZERO? / == / != condition with LOOPE / LOOPNE.
+    bool Negated = false;
+    size_t Idx = 0;
+    if (Toks[Idx].is(AsmToken::Exclaim)) {
+      Negated = true;
+      ++Idx;
+    }
+    bool IsEqual = false;
+    bool EmitCmp = true;
+    if (Idx < Toks.size() && Toks[Idx].is(AsmToken::Identifier) &&
+        (Toks[Idx].getString().equals_insensitive("zero?") ||
+         Toks[Idx].getString().equals_insensitive("zero"))) {
+      IsEqual = !Negated;
+      EmitCmp = false;
+    } else {
+      // Split on '==' or '!='.
+      size_t OpPos = Toks.size();
+      for (size_t I = Idx; I < Toks.size(); ++I) {
+        if (Toks[I].is(AsmToken::EqualEqual) ||
+            Toks[I].is(AsmToken::ExclaimEqual)) {
+          OpPos = I;
+          IsEqual = Toks[I].is(AsmToken::EqualEqual);
+          break;
+        }
+      }
+      if (OpPos == Toks.size())
+        return Error(Loc, "invalid condition in '.UNTILCXZ'");
+      if (Negated)
+        IsEqual = !IsEqual;
+      std::string Lhs, Rhs;
+      for (size_t I = Idx; I < OpPos; ++I) {
+        if (I > Idx)
+          Lhs.push_back(' ');
+        Lhs.append(Toks[I].getString());
+      }
+      for (size_t I = OpPos + 1; I < Toks.size(); ++I) {
+        if (I > OpPos + 1)
+          Rhs.push_back(' ');
+        Rhs.append(Toks[I].getString());
+      }
+      OS << "cmp " << Lhs << ", " << Rhs << "\n";
+    }
+    (void)EmitCmp;
+    // Loop while condition is FALSE (until condition is TRUE):
+    // if condition is '==', continue looping while '!=' (loopne).
+    OS << (IsEqual ? "loopne " : "loope ") << Block.StartLabel << "\n";
+  }
+  OS << Block.EndLabel << ":\n";
+
+  cast<MCMasmParser>(getParser()).injectGeneratedSource(Gen, ResumeLoc, "<hll>");
+  return false;
+}
+
+bool COFFMasmParser::parseHllDirectiveBreak(StringRef Directive, SMLoc Loc) {
+  const HllBlock *Loop = nullptr;
+  for (const HllBlock &B : llvm::reverse(HllStack)) {
+    if (B.BlockKind == HllBlock::HK_WHILE ||
+        B.BlockKind == HllBlock::HK_REPEAT) {
+      Loop = &B;
+      break;
+    }
+  }
+  if (!Loop)
+    return Error(Loc, "'.BREAK' outside of '.WHILE' or '.REPEAT' loop");
+
+  std::string Gen;
+  raw_string_ostream OS(Gen);
+  SMLoc ResumeLoc;
+  if (getLexer().is(AsmToken::Identifier) &&
+      getTok().getString().equals_insensitive(".if")) {
+    Lex();
+    SmallVector<AsmToken, 16> Toks;
+    collectHllConditionTokens(Toks, ResumeLoc);
+    if (emitHllCondition(Toks, Loc, Loop->EndLabel, /*BranchOnTrue=*/true, OS))
+      return true;
+  } else {
+    ResumeLoc = getTok().getLoc();
+    if (getLexer().isNot(AsmToken::EndOfStatement) &&
+        getLexer().isNot(AsmToken::Eof))
+      return Error(Loc, "unexpected token after '.BREAK'");
+    OS << "jmp " << Loop->EndLabel << "\n";
+  }
+  cast<MCMasmParser>(getParser()).injectGeneratedSource(Gen, ResumeLoc, "<hll>");
+  return false;
+}
+
+bool COFFMasmParser::parseHllDirectiveContinue(StringRef Directive, SMLoc Loc) {
+  const HllBlock *Loop = nullptr;
+  for (const HllBlock &B : llvm::reverse(HllStack)) {
+    if (B.BlockKind == HllBlock::HK_WHILE ||
+        B.BlockKind == HllBlock::HK_REPEAT) {
+      Loop = &B;
+      break;
+    }
+  }
+  if (!Loop)
+    return Error(Loc, "'.CONTINUE' outside of '.WHILE' or '.REPEAT' loop");
+
+  std::string Gen;
+  raw_string_ostream OS(Gen);
+  SMLoc ResumeLoc;
+  if (getLexer().is(AsmToken::Identifier) &&
+      getTok().getString().equals_insensitive(".if")) {
+    Lex();
+    SmallVector<AsmToken, 16> Toks;
+    collectHllConditionTokens(Toks, ResumeLoc);
+    if (emitHllCondition(Toks, Loc, Loop->NextLabel, /*BranchOnTrue=*/true, OS))
+      return true;
+  } else {
+    ResumeLoc = getTok().getLoc();
+    if (getLexer().isNot(AsmToken::EndOfStatement) &&
+        getLexer().isNot(AsmToken::Eof))
+      return Error(Loc, "unexpected token after '.CONTINUE'");
+    OS << "jmp " << Loop->NextLabel << "\n";
+  }
+  cast<MCMasmParser>(getParser()).injectGeneratedSource(Gen, ResumeLoc, "<hll>");
   return false;
 }
 
