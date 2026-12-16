@@ -2153,6 +2153,9 @@ bool X86AsmParser::ParseIntelNamedOperator(StringRef Name,
                                            bool &ParseError, SMLoc &End) {
   // A named operator should be either lower or upper case, but not a mix...
   // except in MASM, which uses full case-insensitivity.
+  if (getParser().isParsingMasm() &&
+      cast<MCMasmParser>(getParser()).isKeywordDisabled(Name))
+    return false;
   if (Name != Name.lower() && Name != Name.upper() &&
       !getParser().isParsingMasm())
     return false;
@@ -2208,6 +2211,9 @@ bool X86AsmParser::ParseIntelNamedOperator(StringRef Name,
 bool X86AsmParser::ParseMasmNamedOperator(StringRef Name,
                                           IntelExprStateMachine &SM,
                                           bool &ParseError, SMLoc &End) {
+  if (getParser().isParsingMasm() &&
+      cast<MCMasmParser>(getParser()).isKeywordDisabled(Name))
+    return false;
   if (Name.equals_insensitive("eq")) {
     SM.onEq();
   } else if (Name.equals_insensitive("ne")) {
@@ -2910,6 +2916,9 @@ unsigned X86AsmParser::ParseIntelInlineAsmOperator(unsigned OpKind) {
 // Query a candidate string for being an Intel assembly operator
 // Report back its kind, or IOK_INVALID if does not evaluated as a known one
 unsigned X86AsmParser::IdentifyMasmOperator(StringRef Name) {
+  if (getParser().isParsingMasm() &&
+      cast<MCMasmParser>(getParser()).isKeywordDisabled(Name))
+    return MOK_INVALID;
   return StringSwitch<unsigned>(Name.lower())
       .Case("type", MOK_TYPE)
       .Cases({"size", "sizeof"}, MOK_SIZEOF)
