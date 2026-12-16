@@ -937,7 +937,28 @@ AsmToken AsmLexer::LexToken() {
     if (MAI.doesAllowQuestionAtStartOfIdentifier())
       return LexIdentifier();
     return AsmToken(AsmToken::Question, StringRef(TokStart, 1));
-  case '\\': return AsmToken(AsmToken::BackSlash, StringRef(TokStart, 1));
+  case '\\':
+    if (LexMasmStrings) {
+      // MASM line continuation: '\' followed by optional spaces/tabs and
+      // optional ';' comment before a line break splices the next line.
+      const char *P = CurPtr;
+      while (P < CurBuf.end() && (*P == ' ' || *P == '\t'))
+        ++P;
+      if (P < CurBuf.end() && *P == ';') {
+        while (P < CurBuf.end() && *P != '\r' && *P != '\n')
+          ++P;
+      }
+      if (P < CurBuf.end() && (*P == '\r' || *P == '\n')) {
+        if (*P == '\r' && P + 1 < CurBuf.end() && P[1] == '\n')
+          P += 2;
+        else
+          ++P;
+        CurPtr = P;
+        IsAtStartOfStatement = OldIsAtStartOfStatement;
+        return LexToken();
+      }
+    }
+    return AsmToken(AsmToken::BackSlash, StringRef(TokStart, 1));
   case '=':
     if (*CurPtr == '=') {
       ++CurPtr;
