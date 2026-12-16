@@ -3717,6 +3717,9 @@ static void setCOFFSectionFlagsAttribute(const ASTContext &Context,
   if (SectionFlags & ASTContext::PSF_Remove)
     COFFFlags |= llvm::COFF::IMAGE_SCN_LNK_REMOVE;
   if (auto *GV = dyn_cast<llvm::GlobalVariable>(GO)) {
+    if ((SectionFlags & ASTContext::PSF_ZeroInit) && !GV->isConstant() &&
+        GV->hasInitializer() && GV->getInitializer()->isNullValue())
+      COFFFlags |= llvm::COFF::IMAGE_SCN_CNT_UNINITIALIZED_DATA;
     if (COFFFlags)
       GV->addAttribute("coff-section-flags", llvm::utostr(COFFFlags));
   } else if (auto *F = dyn_cast<llvm::Function>(GO)) {
