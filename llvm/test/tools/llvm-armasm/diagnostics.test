@@ -1,0 +1,13 @@
+; RUN: split-file %s %t
+; RUN: llvm-armasm64 -nologo -filetype=null %t/noend.asm 2>&1 | FileCheck %s --check-prefix=WARN
+; RUN: llvm-armasm64 -nologo -nowarn -filetype=null %t/noend.asm 2>&1 | count 0
+; RUN: llvm-armasm64 -nologo -ignore 4002 -filetype=null %t/noend.asm 2>&1 | count 0
+; RUN: not llvm-armasm64 -nologo -WX -filetype=null %t/noend.asm 2>&1 | FileCheck %s --check-prefix=WX
+; RUN: llvm-armasm64 -nologo -errors %t/diags.txt -filetype=null %t/noend.asm
+; RUN: FileCheck %s --check-prefix=WARN --input-file=%t/diags.txt
+
+; WARN: noend.asm(1) : warning A4002: missing END directive at end of file
+; WX: noend.asm(1) : error A4002: missing END directive at end of file
+
+;--- noend.asm
+    nop
