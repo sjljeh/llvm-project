@@ -314,6 +314,10 @@ features cannot lower the translation-unit ABI level;
   be passed in registers, matching MSVC. `-fclang-abi-compat=23` restores the
   previous indirect return.
 
+- On Windows ARM32, variadic functions returning a 1-float HFA struct now mark
+  the return value `inreg` so it is returned in `s0` matching MSVC.
+  `-fclang-abi-compat=23` restores returning it in `r0`.
+
 ### AST Dumping Potentially Breaking Changes
 
 - The AST printer (`-ast-print`) now prints a floating-point literal as the
