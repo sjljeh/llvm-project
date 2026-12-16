@@ -1,0 +1,51 @@
+# RUN: rm -rf %t && split-file %s %t
+# RUN: llvm-midl /winrt /no_cpp /nologo /ns_prefix /enum_class /nomidl /out %t/out1 /winmd %t/out1/Contoso.Demo3.winmd %t/winrt_midl3.idl
+# RUN: FileCheck %s --check-prefix=HDR --input-file=%t/out1/winrt_midl3.h
+# RUN: %python -c "import pathlib, struct; d=pathlib.Path(r'%t/out1/Contoso.Demo3.winmd').read_bytes(); pe=struct.unpack_from('<I',d,0x3c)[0]; mach=struct.unpack_from('<H',d,pe+4)[0]; print(d[:2], hex(mach), b'BSJB' in d, b'WindowsRuntime 1.4' in d, b'#~' in d, b'Calculator' in d, b'ICalculator' in d, b'Color3' in d)" | FileCheck %s --check-prefix=WINMD
+
+# Verify deterministic UUIDv5 across runs and WinMD /reference parsing round-trip.
+# RUN: llvm-midl /winrt /no_cpp /nologo /ns_prefix /enum_class /nomidl /reference %t/out1/Contoso.Demo3.winmd /out %t/out2 /winmd %t/out2/Contoso.Demo3.winmd %t/winrt_midl3.idl
+# RUN: %python -c "import pathlib; print(pathlib.Path(r'%t/out1/winrt_midl3.h').read_text() == pathlib.Path(r'%t/out2/winrt_midl3.h').read_text())" | FileCheck %s --check-prefix=DET
+
+# HDR: #define CHECK_NS_PREFIX_STATE "always"
+# HDR: namespace ABI {
+# HDR: namespace Contoso {
+# HDR: namespace Demo3 {
+# HDR: enum class Color3 : int
+# HDR: struct Vec2
+# HDR: extern const __declspec(selectany) WCHAR InterfaceName_Contoso_Demo3_ICalculator[] = L"Contoso.Demo3.ICalculator";
+# HDR: MIDL_INTERFACE("{{[0-9a-f]+-[0-9a-f]+-5[0-9a-f]+-[89ab][0-9a-f]+-[0-9a-f]+}}")
+# HDR: ICalculator : public IInspectable
+# HDR: virtual HRESULT STDMETHODCALLTYPE Add(
+# HDR: virtual HRESULT STDMETHODCALLTYPE get_Label(
+# HDR: virtual HRESULT STDMETHODCALLTYPE put_Label(
+# HDR: virtual HRESULT STDMETHODCALLTYPE get_Origin(
+# HDR: extern const __declspec(selectany) WCHAR RuntimeClass_Contoso_Demo3_Calculator[] = L"Contoso.Demo3.Calculator";
+
+# WINMD: b'MZ' 0x14c True True True True True True
+# DET: True
+
+#--- winrt_midl3.idl
+namespace Contoso.Demo3
+{
+    enum Color3
+    {
+        Red = 0,
+        Green = 1,
+        Blue = 2
+    };
+
+    struct Vec2
+    {
+        Single X;
+        Single Y;
+    };
+
+    runtimeclass Calculator
+    {
+        Calculator();
+        Int32 Add(Int32 a, Int32 b);
+        String Label;
+        Vec2 Origin { get; };
+    }
+}
