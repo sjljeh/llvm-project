@@ -1971,6 +1971,15 @@ Currently, only the following parameter attributes are defined:
 
     For vector-typed parameters, the range is applied element-wise.
 
+`"arm64ec-arg-size"="<size>"`
+:   On Windows ARM64EC targets, this attribute may be attached to a parameter or
+    return value (on function definitions/declarations and call sites) whose
+    source-level aggregate type was coerced to a wider register-sized IR type
+    (such as `[2 x i64]` for a 9--15 byte aggregate). Its decimal integer value
+    `<size>` specifies the true aggregate byte size used by ARM64EC entry and
+    exit thunk lowering for exact `$m<size>` thunk mangling and exact-sized
+    memory accesses across the x64/ARM64EC ABI boundary.
+
 (gc)=
 
 ### Garbage Collector Strategy Names
