@@ -16,8 +16,9 @@ FwdC PROC
     ret
 FwdC ENDP
 
-FwdStd PROC STDCALL
-    mov eax, 2
+FwdStd PROC STDCALL a:DWORD, b:DWORD
+    mov eax, a
+    add eax, b
     ret
 FwdStd ENDP
 ELSE
@@ -54,7 +55,7 @@ END
 ; CHECK:   ComplexType: Function
 
 ; Forward-referenced .SAFESEH under .model flat, C must resolve to the
-; decorated PROC symbols (_FwdC, _FwdStd@0), never leaving undecorated
+; decorated PROC symbols (_FwdC, _FwdStd@8), never leaving undecorated
 ; undefined symbols behind.
 ; CHECK-FWD: Name: .sxdata
 ; CHECK-FWD: RawDataSize: 0x8
@@ -68,5 +69,5 @@ END
 ; CHECK-FWD:   Name: _FwdC
 ; CHECK-FWD-NEXT: Value: 0
 ; CHECK-FWD-NEXT: Section: .text
-; CHECK-FWD:   Name: _FwdStd@0
-; CHECK-FWD-NEXT: Section: .text
+; CHECK-FWD:   Name: _FwdStd@8
+; CHECK-FWD:   Section: .text
