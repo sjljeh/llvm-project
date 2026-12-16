@@ -9492,6 +9492,7 @@ StmtResult TreeTransform<Derived>::TransformCXXCatchStmt(CXXCatchStmt *S) {
   }
 
   // Transform the actual exception handler.
+  Sema::CXXCatchHandlerScopeRAII CatchHandlerScope(getSema());
   StmtResult Handler = getDerived().TransformStmt(S->getHandlerBlock());
   if (Handler.isInvalid())
     return StmtError();

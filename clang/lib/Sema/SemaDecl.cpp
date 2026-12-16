@@ -9353,6 +9353,16 @@ void Sema::CheckVariableDeclarationType(VarDecl *NewVD) {
     NewVD->setTypeSourceInfo(FixedTInfo);
   }
 
+  if (NewVD->hasLocalStorage() && T->isArrayType() &&
+      T->isVariablyModifiedType() &&
+      Context.getTargetInfo().getCXXABI().isMicrosoft() &&
+      getLangOpts().CXXExceptions && getCurFunction() &&
+      getCurFunction()->CXXCatchHandlerDepth > 0) {
+    Diag(NewVD->getLocation(), diag::err_ms_vla_in_catch);
+    NewVD->setInvalidDecl();
+    return;
+  }
+
   if (T->isVoidType()) {
     // C++98 [dcl.stc]p5: The extern specifier can be applied only to the names
     //                    of objects and functions.
