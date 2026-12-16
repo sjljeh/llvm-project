@@ -1,0 +1,76 @@
+; RUN: split-file %s %t
+; RUN: llvm-armasm64 -g %t/src64.asm -o %t/out64.obj
+; RUN: llvm-readobj --codeview %t/out64.obj | FileCheck %s --check-prefix=CV64
+; RUN: llvm-armasm64 -g -gh:SHA1 -sourcelink:%t/sl.json %t/src64.asm -o %t/out64_sl.obj
+; RUN: llvm-readobj --codeview %t/out64_sl.obj | FileCheck %s --check-prefix=CV64-SL
+; RUN: llvm-armasm -g -gh:MD5 %t/src32.asm -o %t/out32.obj
+; RUN: llvm-readobj --codeview %t/out32.obj | FileCheck %s --check-prefix=CV32
+; RUN: llvm-armasm64 -machine arm64ec -g %t/src64.asm -o %t/outec.obj
+; RUN: llvm-readobj --codeview %t/outec.obj | FileCheck %s --check-prefix=CVEC
+
+;--- sl.json
+{"documents":{"C:\\src\\*":"https://example.com/*"}}
+
+;--- src64.asm
+    AREA |.text|, CODE, READONLY
+    EXPORT global_fn
+local_fn PROC
+    add x0, x0, #1
+    ret
+    ENDP
+
+#line 100 "virtual_header.inc"
+global_fn PROC
+    mov x0, #42
+    bl local_fn
+    ret
+    ENDP
+    END
+
+; CV64:      CodeViewTypes [
+; CV64:        TypeLeafKind: LF_ARGLIST (0x1201)
+; CV64:        TypeLeafKind: LF_PROCEDURE (0x1008)
+; CV64:      CodeViewDebugInfo [
+; CV64:        Kind: S_OBJNAME (0x1101)
+; CV64:        Kind: S_COMPILE3 (0x113C)
+; CV64:        Language: Masm (0x3)
+; CV64:        Machine: ARM64 (0xF6)
+; CV64:        ChecksumKind: SHA256 (0x3)
+; CV64:        Kind: S_LPROC32 (0x110F)
+; CV64:        DisplayName: local_fn
+; CV64:        Kind: S_GPROC32 (0x1110)
+; CV64:        DisplayName: global_fn
+; CV64:      FunctionLineTable [
+; CV64:        LinkageName: .text
+; CV64:        LineNumberStart: 4
+; CV64:        LineNumberStart: 5
+; CV64:        Filename: {{.*}}virtual_header.inc
+; CV64:        LineNumberStart: 101
+; CV64:        LineNumberStart: 102
+; CV64:        LineNumberStart: 103
+
+; CV64-SL:   TypeLeafKind: LF_STRING_ID (0x1605)
+; CV64-SL:   StringData: {"documents":{"C:\\src\\*":"https://example.com/*"}}
+; CV64-SL:   Kind: S_SOURCELINK (0x117E)
+; CV64-SL:   ChecksumKind: SHA1 (0x2)
+
+;--- src32.asm
+    AREA |.text|, CODE, READONLY
+    EXPORT fn32
+fn32 PROC
+    movs r0, #1
+    bx lr
+    ENDP
+    END
+
+; CV32:      Machine: ARMNT (0xF4)
+; CV32:      ChecksumKind: MD5 (0x1)
+; CV32:      Kind: S_GPROC32 (0x1110)
+; CV32:      DisplayName: fn32
+; CV32:      FunctionLineTable [
+; CV32:        +0x0 [
+; CV32:          LineNumberStart: 4
+; CV32:        +0x2 [
+; CV32:          LineNumberStart: 5
+
+; CVEC:      Machine: ARM64EC (0xF8)
