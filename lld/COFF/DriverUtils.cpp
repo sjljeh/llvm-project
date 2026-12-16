@@ -28,7 +28,9 @@
 #include "llvm/Option/Option.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ConvertUTF.h"
+#include "llvm/Support/Endian.h"
 #include "llvm/Support/MathExtras.h"
+#include "llvm/Support/Path.h"
 #include "llvm/Support/Process.h"
 #include "llvm/Support/Program.h"
 #include "llvm/Support/raw_ostream.h"
@@ -751,6 +753,324 @@ std::unique_ptr<MemoryBuffer> LinkerDriver::createManifestRes() {
   // Copy the manifest data into the .res file.
   std::copy(manifest.begin(), manifest.end(), buf);
   return std::move(res);
+}
+
+static std::string extractEmbeddedIDL(ArrayRef<ArrayRef<uint8_t>> blobs) {
+  std::vector<std::string> imports;
+  StringSet<> seenImports;
+  std::string topBlocks;
+  std::string libName;
+  std::string libAttrs;
+  std::string libBlocks;
+  std::string rawText;
+
+  auto readU32 = [](ArrayRef<uint8_t> d, size_t &pos, uint32_t &out) -> bool {
+    if (pos + 4 > d.size())
+      return false;
+    out = support::endian::read32le(d.data() + pos);
+    pos += 4;
+    return true;
+  };
+  auto readLenStr = [&](ArrayRef<uint8_t> d, size_t &pos,
+                        StringRef &out) -> bool {
+    uint32_t len = 0;
+    if (!readU32(d, pos, len) || pos + len > d.size())
+      return false;
+    StringRef s(reinterpret_cast<const char *>(d.data() + pos), len);
+    pos += len;
+    while (!s.empty() && s.back() == '\0')
+      s = s.drop_back();
+    out = s;
+    return true;
+  };
+
+  for (ArrayRef<uint8_t> blob : blobs) {
+    if (blob.size() >= 9 && blob[0] == '>' && blob[1] == '\n' &&
+        blob[2] == '1' && blob[3] == 0x01) {
+      size_t pos = 5; // 4-byte magic + 1-byte flags/version
+      uint32_t numImports = 0;
+      if (!readU32(blob, pos, numImports))
+        continue;
+      bool ok = true;
+      for (uint32_t i = 0; i < numImports; ++i) {
+        if (pos >= blob.size()) {
+          ok = false;
+          break;
+        }
+        ++pos; // import kind byte
+        StringRef imp;
+        if (!readLenStr(blob, pos, imp)) {
+          ok = false;
+          break;
+        }
+        if (!imp.empty() && seenImports.insert(imp).second)
+          imports.push_back(imp.str());
+      }
+      if (!ok)
+        continue;
+
+      uint32_t numBlocks = 0;
+      if (!readU32(blob, pos, numBlocks))
+        continue;
+      for (uint32_t i = 0; i < numBlocks; ++i) {
+        if (pos >= blob.size()) {
+          ok = false;
+          break;
+        }
+        ++pos; // block kind byte
+        StringRef blk;
+        if (!readLenStr(blob, pos, blk)) {
+          ok = false;
+          break;
+        }
+        topBlocks += blk;
+        if (!blk.ends_with("\n"))
+          topBlocks += '\n';
+      }
+      if (!ok)
+        continue;
+
+      StringRef curLibName, curLibAttrs;
+      if (readLenStr(blob, pos, curLibName)) {
+        if (!curLibName.empty() && libName.empty())
+          libName = curLibName.str();
+        if (readLenStr(blob, pos, curLibAttrs)) {
+          if (!curLibAttrs.empty() && libAttrs.empty())
+            libAttrs = curLibAttrs.str();
+          uint32_t numLibBlocks = 0;
+          if (readU32(blob, pos, numLibBlocks)) {
+            for (uint32_t i = 0; i < numLibBlocks; ++i) {
+              if (pos < blob.size())
+                ++pos; // kind byte
+              StringRef lb;
+              if (!readLenStr(blob, pos, lb))
+                break;
+              libBlocks += lb;
+              if (!lb.ends_with("\n"))
+                libBlocks += '\n';
+            }
+          }
+        }
+      }
+    } else {
+      StringRef s(reinterpret_cast<const char *>(blob.data()), blob.size());
+      while (!s.empty() && s.back() == '\0')
+        s = s.drop_back();
+      if (!s.empty()) {
+        rawText += s;
+        if (!s.ends_with("\n"))
+          rawText += '\n';
+      }
+    }
+  }
+
+  std::string result;
+  for (const std::string &imp : imports)
+    result += "import \"" + imp + "\";\n";
+  if (!imports.empty())
+    result += '\n';
+  result += topBlocks;
+  if (!libName.empty()) {
+    if (!libAttrs.empty()) {
+      result += libAttrs;
+      if (!StringRef(libAttrs).ends_with("\n"))
+        result += '\n';
+    }
+    result += "library " + libName + "\n{\n\timportlib(\"stdole2.tlb\");\n";
+    result += libBlocks;
+    result += "}\n";
+  }
+  result += rawText;
+  return result;
+}
+
+static std::unique_ptr<MemoryBuffer>
+createTypeLibRes(COFFLinkerContext &ctx, ArrayRef<uint8_t> tlbData,
+                 uint16_t tlbID) {
+  static constexpr uint16_t typeLibName[] = {'T', 'Y', 'P', 'E',
+                                             'L', 'I', 'B', 0};
+  const size_t typeBytes = sizeof(typeLibName); // 16 bytes (UTF-16LE + NUL)
+  const size_t nameBytes = 4;                   // 0xFFFF + uint16_t(tlbID)
+  const size_t headerSize =
+      alignTo(sizeof(object::WinResHeaderPrefix) + typeBytes + nameBytes,
+              object::WIN_RES_HEADER_ALIGNMENT) +
+      sizeof(object::WinResHeaderSuffix);
+  const size_t totalSize =
+      alignTo(object::WIN_RES_MAGIC_SIZE + object::WIN_RES_NULL_ENTRY_SIZE +
+                  headerSize + tlbData.size(),
+              object::WIN_RES_DATA_ALIGNMENT);
+
+  auto res = WritableMemoryBuffer::getNewMemBuffer(
+      totalSize, ctx.config.outputFile + ".tlb.res");
+  char *buf = res->getBufferStart();
+  memset(buf, 0, totalSize);
+
+  writeResFileHeader(buf);
+
+  auto *prefix = reinterpret_cast<object::WinResHeaderPrefix *>(buf);
+  prefix->DataSize = static_cast<uint32_t>(tlbData.size());
+  prefix->HeaderSize = static_cast<uint32_t>(headerSize);
+  buf += sizeof(object::WinResHeaderPrefix);
+
+  for (uint16_t ch : typeLibName) {
+    support::endian::write16le(buf, ch);
+    buf += 2;
+  }
+
+  support::endian::write16le(buf, 0xFFFF);
+  buf += 2;
+  support::endian::write16le(buf, tlbID);
+  buf += 2;
+
+  auto *suffix = reinterpret_cast<object::WinResHeaderSuffix *>(buf);
+  suffix->DataVersion = 0;
+  suffix->MemoryFlags = object::WIN_RES_PURE_MOVEABLE;
+  suffix->Language = SUBLANG_ENGLISH_US;
+  suffix->Version = 0;
+  suffix->Characteristics = 0;
+  buf += sizeof(object::WinResHeaderSuffix);
+
+  memcpy(buf, tlbData.data(), tlbData.size());
+  return std::move(res);
+}
+
+void LinkerDriver::processEmbeddedIDL(StringRef argv0) {
+  if (ctx.config.ignoreIDL || ctx.idlsymBlobs.empty())
+    return;
+
+  std::string idlText = extractEmbeddedIDL(ctx.idlsymBlobs);
+  if (idlText.empty())
+    return;
+
+  std::optional<TemporaryFile> tmpIdl;
+  std::string idlPath;
+  if (!ctx.config.idlOut.empty()) {
+    idlPath = ctx.config.idlOut;
+    std::error_code ec;
+    raw_fd_ostream os(idlPath, ec, sys::fs::OF_None);
+    if (ec) {
+      Err(ctx) << "cannot open " << idlPath << ": " << ec.message();
+      return;
+    }
+    os << idlText;
+    os.flush();
+    if (os.has_error()) {
+      Err(ctx) << "failed to write " << idlPath << ": " << os.error().message();
+      os.clear_error();
+      return;
+    }
+  } else {
+    tmpIdl.emplace(ctx, "embedded", "idl", idlText);
+    idlPath = tmpIdl->path;
+  }
+
+  std::optional<TemporaryFile> tmpTlb;
+  std::string tlbPath;
+  if (!ctx.config.tlbOut.empty()) {
+    tlbPath = ctx.config.tlbOut;
+  } else {
+    tmpTlb.emplace(ctx, "embedded", "tlb");
+    tlbPath = tmpTlb->path;
+  }
+
+  // Locate llvm-midl (prefer sibling binary directory, then PATH), falling back
+  // to midl.exe.
+  std::string midlExe;
+  std::string lldPath = sys::fs::getMainExecutable(
+      std::string(argv0).c_str(), (void *)(intptr_t)createTypeLibRes);
+  if (!lldPath.empty()) {
+    StringRef binDir = sys::path::parent_path(lldPath);
+    if (ErrorOr<std::string> found =
+            sys::findProgramByName("llvm-midl", {binDir}))
+      midlExe = *found;
+  }
+  if (midlExe.empty()) {
+    if (ErrorOr<std::string> found = sys::findProgramByName("llvm-midl"))
+      midlExe = *found;
+  }
+  if (midlExe.empty()) {
+    if (ErrorOr<std::string> found = sys::findProgramByName("midl"))
+      midlExe = *found;
+  }
+  if (midlExe.empty()) {
+    Err(ctx) << "cannot find llvm-midl or midl to process embedded IDL "
+                "[LNK1158]";
+    return;
+  }
+
+  SmallVector<StringRef, 16> cmdArgs;
+  cmdArgs.push_back(midlExe);
+  cmdArgs.push_back("/nologo");
+  switch (ctx.config.machine) {
+  case I386:
+    cmdArgs.push_back("/env");
+    cmdArgs.push_back("win32");
+    break;
+  case AMD64:
+    cmdArgs.push_back("/env");
+    cmdArgs.push_back("x64");
+    break;
+  case ARMNT:
+    cmdArgs.push_back("/env");
+    cmdArgs.push_back("arm32");
+    break;
+  case ARM64:
+  case ARM64EC:
+  case ARM64X:
+    cmdArgs.push_back("/env");
+    cmdArgs.push_back("arm64");
+    break;
+  default:
+    break;
+  }
+  cmdArgs.push_back("/tlb");
+  cmdArgs.push_back(tlbPath);
+  cmdArgs.push_back("/h");
+  cmdArgs.push_back("NUL");
+  cmdArgs.push_back("/iid");
+  cmdArgs.push_back("NUL");
+  cmdArgs.push_back("/proxy");
+  cmdArgs.push_back("NUL");
+  cmdArgs.push_back("/dlldata");
+  cmdArgs.push_back("NUL");
+
+  for (const std::string &arg : ctx.config.midlArgs) {
+    cmdArgs.push_back(arg);
+    if (tar && StringRef(arg).starts_with("@")) {
+      StringRef rspPath = StringRef(arg).drop_front();
+      if (auto mbOrErr = MemoryBuffer::getFile(rspPath))
+        takeBuffer(std::move(*mbOrErr));
+    }
+  }
+  cmdArgs.push_back(idlPath);
+
+  std::string errMsg;
+  int ret = sys::ExecuteAndWait(midlExe, cmdArgs, std::nullopt, {}, 0, 0,
+                                &errMsg);
+  if (ret != 0) {
+    Err(ctx) << "MIDL failed while processing embedded IDL (exit code " << ret
+             << ")" << (errMsg.empty() ? "" : ": " + errMsg) << " [LNK1158]";
+    return;
+  }
+
+  if (!sys::fs::exists(tlbPath))
+    return;
+
+  ErrorOr<std::unique_ptr<MemoryBuffer>> tlbOrErr = MemoryBuffer::getFile(
+      tlbPath, /*IsText=*/false, /*RequiresNullTerminator=*/false,
+      /*IsVolatile=*/true);
+  if (!tlbOrErr) {
+    Err(ctx) << "could not open generated type library '" << tlbPath
+             << "': " << tlbOrErr.getError().message();
+    return;
+  }
+  if ((*tlbOrErr)->getBufferSize() == 0)
+    return;
+
+  ArrayRef<uint8_t> tlbBytes(
+      reinterpret_cast<const uint8_t *>((*tlbOrErr)->getBufferStart()),
+      (*tlbOrErr)->getBufferSize());
+  addBuffer(createTypeLibRes(ctx, tlbBytes, ctx.config.tlbID), false, false);
 }
 
 void LinkerDriver::createSideBySideManifest() {

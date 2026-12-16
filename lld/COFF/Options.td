@@ -71,6 +71,9 @@ def dependentloadflag_opt : P<"dependentloadflag",
 def guard   : P<"guard", "Control flow guard">;
 def heap    : P<"heap", "Size of the heap">;
 def ignore : P<"ignore", "Specify warning codes to ignore">;
+def ignoreidl : F<"ignoreidl">,
+    HelpText<"Do not process attribute-generated IDL">;
+def idlout : P<"idlout", "Specify .idl output file name">;
 def implib  : P<"implib", "Import library name">;
 def noimplib : F<"noimplib">,
     HelpText<"Don't output an import lib">;
@@ -98,6 +101,7 @@ def lldsavetemps_colon : Joined<["/", "-", "/?", "-?"], "lldsavetemps:">,
 def lto_sample_profile: P<"lto-sample-profile", "Sample profile file path">;
 def machine : P<"machine", "Specify target platform">;
 def merge   : P<"merge", "Combine sections">;
+def midl    : P<"midl", "Specify MIDL command line options file">;
 def mllvm   : P<"mllvm", "Options to pass to LLVM">;
 def nodefaultlib : P<"nodefaultlib", "Remove a default library">;
 def nodbgdirmerge : F<"nodbgdirmerge">,
@@ -123,6 +127,8 @@ def stack   : P<"stack", "Size of the stack">;
 def stub    : P<"stub", "Specify DOS stub file">;
 def subsystem : P<"subsystem", "Specify subsystem">;
 def timestamp : P<"timestamp", "Specify the PE header timestamp">;
+def tlbid : P<"tlbid", "Specify resource ID for linker-generated type library">;
+def tlbout : P<"tlbout", "Specify .tlb output file name">;
 def vctoolsdir : P<"vctoolsdir", "Set the location of the VC tools">;
 def vctoolsversion : P<"vctoolsversion",
     "Specify which VC tools version to use">;
@@ -416,7 +422,6 @@ def summary : F<"summary">;
 //==============================================================================
 
 def d2_fh4 : F<"d2:-FH4-">;
-def ignoreidl : F<"ignoreidl">;
 def ltcg : F<"ltcg">;
 def assemblydebug : F<"assemblydebug">;
 def nologo : F<"nologo">;
@@ -436,14 +441,11 @@ def noexp : F<"noexp">;
 def novcfeature: F<"novcfeature">;
 
 def errorreport : P_priv<"errorreport">;
-def idlout : P_priv<"idlout">;
 def ilk : P_priv<"ilk">;
 def ltcg_opt : P_priv<"ltcg">;
 def assemblydebug_opt : P_priv<"assemblydebug">;
 def ltcgout : P_priv<"ltcgout">;
 def maxilksize : P_priv<"maxilksize">;
-def tlbid : P_priv<"tlbid">;
-def tlbout : P_priv<"tlbout">;
 def verbose_all : P_priv<"verbose">;
 def guardsym : P_priv<"guardsym">;
 def linkreprotarget : P_priv<"linkreprotarget">;
