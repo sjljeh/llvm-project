@@ -373,11 +373,25 @@ int llvm_armasm_main(int Argc, char **Argv, const llvm::ToolContext &) {
   for (auto *Arg : InputArgs.filtered(OPT_predefine))
     ParserOpts.Predefines.push_back(Arg->getValue());
 
-  for (auto *Arg : InputArgs.filtered(OPT_func_override))
-    ParserOpts.FuncOverrides.push_back(Arg->getValue());
+  for (auto *Arg : InputArgs.filtered(OPT_func_override)) {
+    StringRef Fn = Arg->getValue();
+    if (Fn.empty()) {
+      WithColor::error(errs(), ProgName)
+          << "argument to '-funcOverride:' cannot be empty\n";
+      return 1;
+    }
+    ParserOpts.FuncOverrides.push_back(Fn.str());
+  }
 
-  if (const Arg *SL = InputArgs.getLastArg(OPT_sourcelink))
-    ParserOpts.SourceLinkFile = SL->getValue();
+  if (const Arg *SL = InputArgs.getLastArg(OPT_sourcelink)) {
+    StringRef SLPath = SL->getValue();
+    if (SLPath.empty() || !sys::fs::exists(SLPath)) {
+      WithColor::error(errs(), ProgName)
+          << "cannot open sourcelink file '" << SLPath << "'\n";
+      return 1;
+    }
+    ParserOpts.SourceLinkFile = SLPath.str();
+  }
 
   if (const Arg *EF = InputArgs.getLastArg(OPT_errors_file))
     ParserOpts.ErrorFile = EF->getValue();
@@ -401,9 +415,11 @@ int llvm_armasm_main(int Argc, char **Argv, const llvm::ToolContext &) {
   switch (ParserOpts.Machine) {
   case ArmAsmMachine::ARM64:
     TripleStr = "aarch64-pc-windows-msvc";
+    Features = "+v8.2a,+fullfp16,+dotprod,+crc,+crypto,+lse,+rdm,+rcpc,+sve,+sve2";
     break;
   case ArmAsmMachine::ARM64EC:
     TripleStr = "arm64ec-pc-windows-msvc";
+    Features = "+v8.2a,+fullfp16,+dotprod,+crc,+crypto,+lse,+rdm,+rcpc,+sve,+sve2";
     break;
   case ArmAsmMachine::ARM:
     TripleStr = ParserOpts.UseArmMode ? "armv7-pc-windows-msvc"
@@ -516,8 +532,8 @@ int llvm_armasm_main(int Argc, char **Argv, const llvm::ToolContext &) {
         TheTriple, Ctx, std::move(MAB), std::move(OW), std::move(CE), *STI));
   }
 
-  std::unique_ptr<MCArmAsmParser> Parser(createMCArmAsmParser(
-      SrcMgr, Ctx, *Str, *MAI, ParserOpts, /*CB=*/0, MCII.get()));
+  std::unique_ptr<MCArmAsmParser> Parser(
+      createMCArmAsmParser(SrcMgr, Ctx, *Str, *MAI, ParserOpts, MCII.get()));
   std::unique_ptr<MCTargetAsmParser> TAP(
       TheTarget->createMCAsmParser(*STI, *Parser, *MCII));
   if (!TAP) {

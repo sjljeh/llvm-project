@@ -6471,7 +6471,8 @@ bool ARMAsmParser::parseOperand(OperandVector &Operands, StringRef Mnemonic) {
 
     if (Parser.getTok().isNot(AsmToken::Colon) ||
         getParser().isParsingArmAsm()) {
-      if (getParser().isParsingArmAsm() && Parser.getTok().is(AsmToken::Real)) {
+      if (getParser().isParsingArmAsm() && Parser.getTok().is(AsmToken::Real) &&
+          (Mnemonic.starts_with("v") || Mnemonic.starts_with("f"))) {
         APFloat RealVal(APFloat::IEEEdouble(), Parser.getTok().getString());
         if (RealVal.isPosZero()) {
           E = Parser.getTok().getEndLoc();
