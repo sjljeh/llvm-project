@@ -2486,8 +2486,10 @@ static void getTrivialDefaultFunctionAttributes(
                                  CodeGenOpts.getFramePointer()));
     }
 
-    if (CodeGenOpts.NullPointerIsValid)
+    if (CodeGenOpts.NullPointerIsValid || LangOpts.EHAsynch)
       FuncAttrs.addAttribute(llvm::Attribute::NullPointerIsValid);
+    if (LangOpts.EHAsynch)
+      FuncAttrs.addAttribute("async-exceptions");
 
     if (LangOpts.getDefaultExceptionMode() == LangOptions::FPE_Ignore)
       FuncAttrs.addAttribute("no-trapping-math", "true");
@@ -2917,7 +2919,7 @@ void CodeGenModule::ConstructAttributeList(StringRef Name,
         RA && RA->getDeallocator() == nullptr)
       RetAttrs.addAttribute(llvm::Attribute::NoAlias);
     if (TargetDecl->hasAttr<ReturnsNonNullAttr>() &&
-        !CodeGenOpts.NullPointerIsValid)
+        !CodeGenOpts.NullPointerIsValid && !LangOpts.EHAsynch)
       RetAttrs.addAttribute(llvm::Attribute::NonNull);
     if (TargetDecl->hasAttr<AnyX86NoCallerSavedRegistersAttr>())
       FuncAttrs.addAttribute("no_caller_saved_registers");
@@ -3149,12 +3151,14 @@ void CodeGenModule::ConstructAttributeList(StringRef Name,
     // FIXME: fix this properly, https://reviews.llvm.org/D100388
     if (const auto *RefTy = RetTy->getAs<ReferenceType>()) {
       QualType PTy = RefTy->getPointeeType();
-      if (!PTy->isIncompleteType() && PTy->isConstantSizeType())
-        RetAttrs.addDereferenceableAttr(
-            getMinimumObjectSize(PTy).getQuantity());
-      if (getTypes().getTargetAddressSpace(PTy) == 0 &&
-          !CodeGenOpts.NullPointerIsValid)
-        RetAttrs.addAttribute(llvm::Attribute::NonNull);
+      if (!LangOpts.EHAsynch) {
+        if (!PTy->isIncompleteType() && PTy->isConstantSizeType())
+          RetAttrs.addDereferenceableAttr(
+              getMinimumObjectSize(PTy).getQuantity());
+        if (getTypes().getTargetAddressSpace(PTy) == 0 &&
+            !CodeGenOpts.NullPointerIsValid)
+          RetAttrs.addAttribute(llvm::Attribute::NonNull);
+      }
       if (PTy->isObjectType()) {
         llvm::Align Alignment =
             getNaturalPointeeTypeAlignment(RetTy).getAsAlign();
@@ -3202,16 +3206,18 @@ void CodeGenModule::ConstructAttributeList(StringRef Name,
     QualType ThisTy = FI.arg_begin()->type.getTypePtr()->getPointeeType();
     int64_t ThisSz = getMinimumObjectSize(ThisTy).getQuantity();
 
-    if (!CodeGenOpts.NullPointerIsValid &&
-        getTypes().getTargetAddressSpace(FI.arg_begin()->type) == 0) {
-      Attrs.addAttribute(llvm::Attribute::NonNull);
-      Attrs.addDereferenceableAttr(ThisSz);
-    } else {
-      // FIXME dereferenceable should be correct here, regardless of
-      // NullPointerIsValid. However, dereferenceable currently does not always
-      // respect NullPointerIsValid and may imply nonnull and break the program.
-      // See https://reviews.llvm.org/D66618 for discussions.
-      Attrs.addDereferenceableOrNullAttr(ThisSz);
+    if (!LangOpts.EHAsynch) {
+      if (!CodeGenOpts.NullPointerIsValid &&
+          getTypes().getTargetAddressSpace(FI.arg_begin()->type) == 0) {
+        Attrs.addAttribute(llvm::Attribute::NonNull);
+        Attrs.addDereferenceableAttr(ThisSz);
+      } else {
+        // FIXME dereferenceable should be correct here, regardless of
+        // NullPointerIsValid. However, dereferenceable currently does not
+        // always respect NullPointerIsValid and may imply nonnull and break the
+        // program. See https://reviews.llvm.org/D66618 for discussions.
+        Attrs.addDereferenceableOrNullAttr(ThisSz);
+      }
     }
 
     llvm::Align Alignment =
@@ -3407,11 +3413,13 @@ void CodeGenModule::ConstructAttributeList(StringRef Name,
 
     if (const auto *RefTy = ParamType->getAs<ReferenceType>()) {
       QualType PTy = RefTy->getPointeeType();
-      if (!PTy->isIncompleteType() && PTy->isConstantSizeType())
-        Attrs.addDereferenceableAttr(getMinimumObjectSize(PTy).getQuantity());
-      if (getTypes().getTargetAddressSpace(PTy) == 0 &&
-          !CodeGenOpts.NullPointerIsValid)
-        Attrs.addAttribute(llvm::Attribute::NonNull);
+      if (!LangOpts.EHAsynch) {
+        if (!PTy->isIncompleteType() && PTy->isConstantSizeType())
+          Attrs.addDereferenceableAttr(getMinimumObjectSize(PTy).getQuantity());
+        if (getTypes().getTargetAddressSpace(PTy) == 0 &&
+            !CodeGenOpts.NullPointerIsValid)
+          Attrs.addAttribute(llvm::Attribute::NonNull);
+      }
       if (PTy->isObjectType()) {
         llvm::Align Alignment =
             getNaturalPointeeTypeAlignment(ParamType).getAsAlign();
@@ -3737,7 +3745,8 @@ void CodeGenFunction::EmitFunctionProlog(const CGFunctionInfo &FI,
           // Set `nonnull` attribute if any.
           if (getNonNullAttr(CurCodeDecl, PVD, PVD->getType(),
                              PVD->getFunctionScopeIndex()) &&
-              !CGM.getCodeGenOpts().NullPointerIsValid)
+              !CGM.getCodeGenOpts().NullPointerIsValid &&
+              !getLangOpts().EHAsynch)
             AI->addAttr(llvm::Attribute::NonNull);
 
           QualType OTy = PVD->getOriginalType();
@@ -3752,18 +3761,20 @@ void CodeGenFunction::EmitFunctionProlog(const CGFunctionInfo &FI,
                   CGM.getNaturalTypeAlignment(ETy).getAsAlign();
               AI->addAttrs(llvm::AttrBuilder(getLLVMContext())
                                .addAlignmentAttr(Alignment));
-              uint64_t ArrSize = ArrTy->getZExtSize();
-              if (!ETy->isIncompleteType() && ETy->isConstantSizeType() &&
-                  ArrSize) {
-                llvm::AttrBuilder Attrs(getLLVMContext());
-                Attrs.addDereferenceableAttr(
-                    getContext().getTypeSizeInChars(ETy).getQuantity() *
-                    ArrSize);
-                AI->addAttrs(Attrs);
-              } else if (getContext().getTargetInfo().getNullPointerValue(
-                             ETy.getAddressSpace()) == 0 &&
-                         !CGM.getCodeGenOpts().NullPointerIsValid) {
-                AI->addAttr(llvm::Attribute::NonNull);
+              if (!getLangOpts().EHAsynch) {
+                uint64_t ArrSize = ArrTy->getZExtSize();
+                if (!ETy->isIncompleteType() && ETy->isConstantSizeType() &&
+                    ArrSize) {
+                  llvm::AttrBuilder Attrs(getLLVMContext());
+                  Attrs.addDereferenceableAttr(
+                      getContext().getTypeSizeInChars(ETy).getQuantity() *
+                      ArrSize);
+                  AI->addAttrs(Attrs);
+                } else if (getContext().getTargetInfo().getNullPointerValue(
+                               ETy.getAddressSpace()) == 0 &&
+                           !CGM.getCodeGenOpts().NullPointerIsValid) {
+                  AI->addAttr(llvm::Attribute::NonNull);
+                }
               }
             }
           } else if (const auto *ArrTy =
@@ -3778,7 +3789,8 @@ void CodeGenFunction::EmitFunctionProlog(const CGFunctionInfo &FI,
               AI->addAttrs(llvm::AttrBuilder(getLLVMContext())
                                .addAlignmentAttr(Alignment));
               if (!getTypes().getTargetAddressSpace(ETy) &&
-                  !CGM.getCodeGenOpts().NullPointerIsValid)
+                  !CGM.getCodeGenOpts().NullPointerIsValid &&
+                  !getLangOpts().EHAsynch)
                 AI->addAttr(llvm::Attribute::NonNull);
             }
           }

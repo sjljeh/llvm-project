@@ -3446,7 +3446,8 @@ CodeGenFunction::EmitLoadOfReference(LValue RefLVal,
     llvm::MDBuilder MDB(Ctx);
     // Emit !nonnull metadata
     if (CGM.getTypes().getTargetAddressSpace(PTy) == 0 &&
-        !CGM.getCodeGenOpts().NullPointerIsValid)
+        !CGM.getCodeGenOpts().NullPointerIsValid &&
+        !CGM.getLangOpts().EHAsynch)
       Load->setMetadata(llvm::LLVMContext::MD_nonnull,
                         llvm::MDNode::get(Ctx, {}));
     // Emit !align metadata
