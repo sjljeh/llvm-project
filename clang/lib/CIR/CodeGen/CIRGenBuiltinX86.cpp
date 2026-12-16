@@ -3251,7 +3251,43 @@ CIRGenFunction::emitX86BuiltinExpr(unsigned builtinID, const CallExpr *expr) {
   case X86::BI_xrstors:
   case X86::BI_xrstors64:
   case X86::BI_xsaves:
-  case X86::BI_xsaves64: {
+  case X86::BI_xsaves64:
+  case X86::BI__builtin_msvc_mm_cvtss_f32:
+  case X86::BI__builtin_msvc_mm_div_ps:
+  case X86::BI__builtin_msvc_mm_load_ss:
+  case X86::BI__builtin_msvc_mm_set_ps1:
+  case X86::BI__builtin_msvc_mm_set_ss:
+  case X86::BI__builtin_msvc_mm_sqrt_ss:
+  case X86::BI__builtin_msvc_mm_store_ss:
+  case X86::BI__builtin_msvc_mm_cmpeq_epi16:
+  case X86::BI__builtin_msvc_mm_cmpeq_epi8:
+  case X86::BI__builtin_msvc_mm_cvtpd_ps:
+  case X86::BI__builtin_msvc_mm_cvtsd_f64:
+  case X86::BI__builtin_msvc_mm_cvtss_sd:
+  case X86::BI__builtin_msvc_mm_cvtsi32_si128:
+  case X86::BI__builtin_msvc_mm_load_sd:
+  case X86::BI__builtin_msvc_mm_loadu_si128:
+  case X86::BI__builtin_msvc_mm_movemask_epi8:
+  case X86::BI__builtin_msvc_mm_or_si128:
+  case X86::BI__builtin_msvc_mm_set_sd:
+  case X86::BI__builtin_msvc_mm_setzero_pd:
+  case X86::BI__builtin_msvc_mm_setzero_si128:
+  case X86::BI__builtin_msvc_mm_shuffle_epi32:
+  case X86::BI__builtin_msvc_mm_slli_si128:
+  case X86::BI__builtin_msvc_mm_sqrt_sd:
+  case X86::BI__builtin_msvc_mm_srli_si128:
+  case X86::BI__builtin_msvc_mm_store_sd:
+  case X86::BI__builtin_msvc_mm_storeu_si128:
+  case X86::BI__builtin_msvc_mm_unpackhi_epi16:
+  case X86::BI__builtin_msvc_mm_unpackhi_epi8:
+  case X86::BI__builtin_msvc_mm_unpacklo_epi16:
+  case X86::BI__builtin_msvc_mm_unpacklo_epi8:
+  case X86::BI__builtin_msvc_mm_xor_si128:
+  case X86::BI__builtin_msvc_mm256_cmpeq_epi16:
+  case X86::BI__builtin_msvc_mm256_cmpeq_epi8:
+  case X86::BI__builtin_msvc_mm256_movemask_epi8:
+  case X86::BI__builtin_msvc_mm256_setzero_si256:
+  case X86::BI__builtin_msvc_mm256_zeroupper: {
     cgm.errorNYI(expr->getSourceRange(),
                  std::string("unimplemented X86 builtin call: ") +
                      getContext().BuiltinInfo.getName(builtinID));
