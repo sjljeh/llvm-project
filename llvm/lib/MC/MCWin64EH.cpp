@@ -2535,6 +2535,151 @@ static void ARM64FindSegmentsInFunction(MCStreamer &streamer,
   info->Segments.push_back(LastSeg);
 }
 
+struct WinEHCapturedHandlerData {
+  struct Piece {
+    enum Kind { Data, Fill, Align, LEB, WinEH4 } K = Data;
+    SmallVector<char, 64> Bytes;
+    SmallVector<MCFixup, 8> Fixups;
+    uint64_t FillValue = 0;
+    uint8_t FillValueSize = 0;
+    const MCExpr *FillCount = nullptr;
+    SMLoc Loc;
+    llvm::Align Alignment;
+    int64_t AlignFill = 0;
+    uint8_t AlignFillLen = 0;
+    unsigned AlignMaxBytes = 0;
+    bool AlignEmitNops = false;
+    const MCSubtargetInfo *STI = nullptr;
+    bool IsSigned = false;
+    const MCExpr *Expr = nullptr;
+  };
+  SmallVector<Piece, 4> Pieces;
+};
+
+static WinEHCapturedHandlerData
+WinEHCaptureHandlerData(MCStreamer &streamer,
+                        const MCSymbol *HandlerDataStart) {
+  WinEHCapturedHandlerData Captured;
+  auto *OS = static_cast<MCObjectStreamer *>(&streamer);
+  if (!HandlerDataStart)
+    return Captured;
+  MCFragment *StartFrag = HandlerDataStart->getFragment();
+  MCFragment *EndFrag = OS->getCurrentFragment();
+  if (!StartFrag || !EndFrag)
+    return Captured;
+  size_t StartOff = HandlerDataStart->getOffset();
+  size_t EndOff = EndFrag->getContents().size();
+  for (MCFragment *F = StartFrag; F; F = F->getNext()) {
+    size_t Begin = (F == StartFrag) ? StartOff : 0;
+    ArrayRef<char> Contents = F->getContents();
+    size_t End = (F == EndFrag) ? EndOff : Contents.size();
+    if (End > Begin) {
+      WinEHCapturedHandlerData::Piece P;
+      P.K = WinEHCapturedHandlerData::Piece::Data;
+      P.Bytes.append(Contents.begin() + Begin, Contents.begin() + End);
+      for (const MCFixup &Fix : F->getFixups()) {
+        if (Fix.getOffset() >= Begin && Fix.getOffset() < End) {
+          MCFixup Copy = Fix;
+          Copy.setOffset(Fix.getOffset() - Begin);
+          P.Fixups.push_back(Copy);
+        }
+      }
+      Captured.Pieces.push_back(std::move(P));
+    }
+    switch (F->getKind()) {
+    case MCFragment::FT_Data:
+      break;
+    case MCFragment::FT_Fill: {
+      const auto &FF = cast<MCFillFragment>(*F);
+      WinEHCapturedHandlerData::Piece P;
+      P.K = WinEHCapturedHandlerData::Piece::Fill;
+      P.FillValue = FF.getValue();
+      P.FillValueSize = FF.getValueSize();
+      P.FillCount = &FF.getNumValues();
+      P.Loc = FF.getLoc();
+      Captured.Pieces.push_back(std::move(P));
+      break;
+    }
+    case MCFragment::FT_Align: {
+      WinEHCapturedHandlerData::Piece P;
+      P.K = WinEHCapturedHandlerData::Piece::Align;
+      P.Alignment = F->getAlignment();
+      P.AlignFill = F->getAlignFill();
+      P.AlignFillLen = F->getAlignFillLen();
+      P.AlignMaxBytes = F->getAlignMaxBytesToEmit();
+      P.AlignEmitNops = F->hasAlignEmitNops();
+      if (P.AlignEmitNops)
+        P.STI = F->getSubtargetInfo();
+      Captured.Pieces.push_back(std::move(P));
+      break;
+    }
+    case MCFragment::FT_LEB: {
+      WinEHCapturedHandlerData::Piece P;
+      P.K = WinEHCapturedHandlerData::Piece::LEB;
+      P.IsSigned = F->isLEBSigned();
+      P.Expr = &F->getLEBValue();
+      Captured.Pieces.push_back(std::move(P));
+      break;
+    }
+    case MCFragment::FT_WinEH4: {
+      WinEHCapturedHandlerData::Piece P;
+      P.K = WinEHCapturedHandlerData::Piece::WinEH4;
+      P.Expr = &F->getWinEH4Value();
+      Captured.Pieces.push_back(std::move(P));
+      break;
+    }
+    default:
+      streamer.getContext().reportError(
+          SMLoc(), "unsupported fragment kind in replicated .seh_handlerdata");
+      break;
+    }
+    if (F == EndFrag)
+      break;
+  }
+  return Captured;
+}
+
+static void WinEHReplayHandlerData(MCStreamer &streamer,
+                                   const WinEHCapturedHandlerData &Captured) {
+  auto *OS = static_cast<MCObjectStreamer *>(&streamer);
+  for (const auto &P : Captured.Pieces) {
+    switch (P.K) {
+    case WinEHCapturedHandlerData::Piece::Data: {
+      OS->ensureHeadroom(P.Bytes.size());
+      MCFragment *DestFrag = OS->getCurrentFragment();
+      size_t BaseOff = DestFrag->getContents().size();
+      OS->appendContents(P.Bytes);
+      for (const MCFixup &Fix : P.Fixups) {
+        MCFixup Copy = Fix;
+        Copy.setOffset(BaseOff + Fix.getOffset());
+        DestFrag->addFixup(Copy);
+      }
+      break;
+    }
+    case WinEHCapturedHandlerData::Piece::Fill:
+      OS->emitFill(*P.FillCount, P.FillValueSize,
+                   static_cast<int64_t>(P.FillValue), P.Loc);
+      break;
+    case WinEHCapturedHandlerData::Piece::Align:
+      if (P.AlignEmitNops && P.STI)
+        OS->emitCodeAlignment(P.Alignment, *P.STI, P.AlignMaxBytes);
+      else
+        OS->emitValueToAlignment(P.Alignment, P.AlignFill, P.AlignFillLen,
+                                 P.AlignMaxBytes);
+      break;
+    case WinEHCapturedHandlerData::Piece::LEB:
+      if (P.IsSigned)
+        OS->emitSLEB128Value(P.Expr);
+      else
+        OS->emitULEB128Value(P.Expr);
+      break;
+    case WinEHCapturedHandlerData::Piece::WinEH4:
+      OS->emitWinEH4Value(P.Expr);
+      break;
+    }
+  }
+}
+
 static void ARM64EmitUnwindInfoForSegment(MCStreamer &streamer,
                                           WinEH::FrameInfo *info,
                                           WinEH::FrameInfo::Segment &Seg,
@@ -2585,16 +2730,6 @@ static void ARM64EmitUnwindInfoForSegment(MCStreamer &streamer,
     // info has been generated already.
     if (tryARM64PackedUnwind(info, SegLength, PackedEpilogOffset))
       return;
-  }
-
-  if (!HasProlog && !HasEpilogs) {
-    // If a segment has neither prolog nor epilog, "With full .xdata record,
-    // Epilog Count = 1. Epilog Start Index points to end_c."
-    // https://docs.microsoft.com/en-us/cpp/build/arm64-exception-handling#function-fragments
-    // TODO: We can remove this if testing shows zero epilog scope is ok with
-    //       MS unwinder.
-    // Pack the fake epilog into phantom prolog.
-    PackedEpilogOffset = 0;
   }
 
   uint32_t TotalCodeBytes = PrologCodeBytes;
@@ -2685,7 +2820,23 @@ static void ARM64EmitUnwindInfoForSegment(MCStreamer &streamer,
 // Populate the .xdata section.  The format of .xdata on ARM64 is documented at
 // https://docs.microsoft.com/en-us/cpp/build/arm64-exception-handling
 static void ARM64EmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info,
-                                bool TryPacked = true) {
+                                bool TryPacked = true,
+                                bool HandlerData = false) {
+  // Complete any pending continuation segments after .seh_handlerdata payload.
+  if (info->HandlerDataStart) {
+    WinEHCapturedHandlerData Captured =
+        WinEHCaptureHandlerData(streamer, info->HandlerDataStart);
+    for (size_t SI = info->NextSegmentToEmit; SI < info->Segments.size();
+         ++SI) {
+      ARM64EmitUnwindInfoForSegment(streamer, info, info->Segments[SI],
+                                    /*TryPacked=*/false);
+      WinEHReplayHandlerData(streamer, Captured);
+    }
+    info->HandlerDataStart = nullptr;
+    info->NextSegmentToEmit = info->Segments.size();
+    info->Instructions.clear();
+    return;
+  }
   // If this UNWIND_INFO already has a symbol, it's already been emitted.
   if (info->Symbol)
     return;
@@ -2755,6 +2906,14 @@ static void ARM64EmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info,
   ARM64FindSegmentsInFunction(streamer, info, RawFuncLength);
 
   info->PrologCodeBytes = ARM64CountOfUnwindCodes(info->Instructions);
+  if (info->HandlesExceptions && HandlerData && info->Segments.size() > 1) {
+    ARM64EmitUnwindInfoForSegment(streamer, info, info->Segments[0], TryPacked);
+    info->NextSegmentToEmit = 1;
+    MCSymbol *HDStart = streamer.getContext().createTempSymbol();
+    streamer.emitLabel(HDStart);
+    info->HandlerDataStart = HDStart;
+    return;
+  }
   for (auto &S : info->Segments)
     ARM64EmitUnwindInfoForSegment(streamer, info, S, TryPacked);
 
@@ -3929,7 +4088,8 @@ void llvm::Win64EH::ARM64UnwindEmitter::EmitUnwindInfo(MCStreamer &Streamer,
   // here and from Emit().
   MCSection *XData = Streamer.getAssociatedXDataSection(info->TextSection);
   Streamer.switchSection(XData);
-  ARM64EmitUnwindInfo(Streamer, info, /* TryPacked = */ !HandlerData);
+  ARM64EmitUnwindInfo(Streamer, info, /* TryPacked = */ !HandlerData,
+                      HandlerData);
 }
 
 void llvm::Win64EH::ARMUnwindEmitter::Emit(MCStreamer &Streamer) const {

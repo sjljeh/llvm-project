@@ -91,6 +91,8 @@ struct FrameInfo {
   };
 
   std::vector<Segment> Segments;
+  const MCSymbol *HandlerDataStart = nullptr;
+  size_t NextSegmentToEmit = 0;
 
   FrameInfo() = default;
   FrameInfo(const MCSymbol *Function, const MCSymbol *BeginFuncEHLabel)

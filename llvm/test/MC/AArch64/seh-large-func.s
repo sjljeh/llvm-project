@@ -123,8 +123,8 @@
 // CHECK-NEXT:       FunctionLength: 1048572
 // CHECK-NEXT:       Version: 0
 // CHECK-NEXT:       ExceptionData: No
-// CHECK-NEXT:       EpiloguePacked: Yes
-// CHECK-NEXT:       EpilogueOffset: 0
+// CHECK-NEXT:       EpiloguePacked: No
+// CHECK-NEXT:       EpilogueScopes: 0
 // CHECK-NEXT:       ByteCodeLength: 8
 // CHECK-NEXT:       Prologue [
 // CHECK-NEXT:         0xe5                ; end_c
@@ -132,6 +132,8 @@
 // CHECK-NEXT:         0xc81e              ; stp x19, x20, [sp, #240]
 // CHECK-NEXT:         0x9f                ; stp x29, x30, [sp, #-256]!
 // CHECK-NEXT:         0xe4                ; end
+// CHECK-NEXT:       ]
+// CHECK-NEXT:       EpilogueScopes [
 // CHECK-NEXT:       ]
 // CHECK-NEXT:     }
 // CHECK-NEXT:   }

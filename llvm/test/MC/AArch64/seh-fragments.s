@@ -157,8 +157,8 @@ chained_epilogues:
 // CHECK-NEXT: ]
 // CHECK: Function: {{.*}} (0x[[#FRAGMENT + 0xFFFFC]])
 // CHECK: FunctionLength: 1048572
-// CHECK: EpiloguePacked: Yes
-// CHECK-NEXT: EpilogueOffset: 0
+// CHECK: EpiloguePacked: No
+// CHECK-NEXT: EpilogueScopes: 0
 // CHECK-NEXT: ByteCodeLength: 8
 // CHECK-NEXT: Prologue [
 // CHECK-NEXT: 0xe5                ; end_c
