@@ -135,9 +135,11 @@
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/CodeGen/TargetRegisterInfo.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
+#include "llvm/CodeGen/WinEHFuncInfo.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/CallingConv.h"
 #include "llvm/IR/DebugLoc.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Module.h"
 #include "llvm/MC/MCAsmInfo.h"
@@ -874,6 +876,38 @@ static int getMaxFPOffset(const ARMSubtarget &STI, const ARMFunctionInfo &AFI,
   return -FPCXTSaveSize - AFI.getArgRegsSaveSize() - MaxRegBytes;
 }
 
+static void emitWinCXXUnwindHelpInit(const ARMSubtarget &STI,
+                                     MachineFunction &MF,
+                                     MachineBasicBlock &MBB,
+                                     MachineBasicBlock::iterator MBBI,
+                                     const DebugLoc &dl,
+                                     const ARMBaseInstrInfo &TII,
+                                     bool IsFunclet, bool isARM) {
+  if (IsFunclet || !STI.isTargetWindows())
+    return;
+  if (WinEHFuncInfo *EHInfo = MF.getWinEHFuncInfo()) {
+    int UnwindHelpFI = EHInfo->UnwindHelpFrameIdx;
+    if (UnwindHelpFI != std::numeric_limits<int>::max()) {
+      unsigned MvnOpc = isARM ? ARM::MVNi : ARM::t2MVNi;
+      unsigned StrOpc = isARM ? ARM::STRi12 : ARM::t2STRi12;
+      BuildMI(MBB, MBBI, dl, TII.get(MvnOpc), ARM::R12)
+          .addImm(1)
+          .add(predOps(ARMCC::AL))
+          .add(condCodeOp());
+      BuildMI(MBB, MBBI, dl, TII.get(StrOpc))
+          .addReg(ARM::R12)
+          .addFrameIndex(UnwindHelpFI)
+          .addImm(0)
+          .add(predOps(ARMCC::AL));
+      BuildMI(MBB, MBBI, dl, TII.get(StrOpc))
+          .addReg(ARM::R12, RegState::Kill)
+          .addFrameIndex(UnwindHelpFI)
+          .addImm(4)
+          .add(predOps(ARMCC::AL));
+    }
+  }
+}
+
 static void emitEHRecoverFPSpill(const ARMFrameLowering &AFL,
                                  MachineFunction &MF, MachineBasicBlock &MBB,
                                  MachineBasicBlock::iterator MBBI,
@@ -989,6 +1023,7 @@ void ARMFrameLowering::emitPrologue(MachineFunction &MF,
       MF.setHasWinCFI(true);
     }
     emitEHRecoverFPSpill(*this, MF, MBB, MBBI, dl, TII, RegInfo, AFI, isARM);
+    emitWinCXXUnwindHelpInit(STI, MF, MBB, MBBI, dl, TII, IsFunclet, isARM);
     return;
   }
 
@@ -1463,6 +1498,26 @@ void ARMFrameLowering::emitPrologue(MachineFunction &MF,
   // checks for hasVarSizedObjects.
   if (!IsFunclet && MFI.hasVarSizedObjects())
     AFI->setShouldRestoreSPFromFP(true);
+
+  // Initialize the 8-byte __CxxFrameHandler3 UnwindHelp slot to -2 (-2, -2)
+  // in the parent function after frame setup completes.
+  emitWinCXXUnwindHelpInit(STI, MF, MBB, MBBI, dl, TII, IsFunclet, isARM);
+
+  // On Windows ARM32, __C_ExecuteTerminationHandler sets r11 to its own frame
+  // pointer and passes the parent's EstablisherFrame (entry SP) in r1. When
+  // the parent dynamically realigns the stack, fixed objects (such as incoming
+  // stack parameters and SP-on-entry for __jump_unwind) are addressed via r11,
+  // so reconstruct the parent's r11 from r1 right after .seh_endprologue.
+  if (IsFunclet && HasFP && STI.isTargetWindows() &&
+      RegInfo->hasStackRealignment(MF) && MF.getFunction().hasPersonalityFn()) {
+    EHPersonality Per = classifyEHPersonality(MF.getFunction().getPersonalityFn());
+    if (isAsynchronousEHPersonality(Per)) {
+      int FPDepth = -MFI.getObjectOffset(FramePtrSpillFI);
+      emitRegPlusImmediate(!AFI->isThumbFunction(), MBB, MBBI, dl, TII,
+                           FramePtr, ARM::R1, -FPDepth);
+      MBB.addLiveIn(ARM::R1);
+    }
+  }
 }
 
 unsigned
@@ -1717,9 +1772,9 @@ int ARMFrameLowering::ResolveFrameIndexReference(const MachineFunction &MF,
     if (isFixed) {
       FrameReg = RegInfo->getFrameRegister(MF);
       Offset = FPOffset;
-    } else if (hasMovingSP) {
+    } else if (hasMovingSP || MF.hasEHFunclets()) {
       assert(RegInfo->hasBasePointer(MF) &&
-             "VLAs and dynamic stack alignment, but missing base pointer!");
+             "VLAs/funclets and dynamic stack alignment, but missing base pointer!");
       FrameReg = RegInfo->getBaseRegister();
       Offset -= SPAdj;
     }
@@ -1727,7 +1782,10 @@ int ARMFrameLowering::ResolveFrameIndexReference(const MachineFunction &MF,
   }
 
   // If there is a frame pointer, use it when we can.
-  if (hasFP(MF) && AFI->hasStackFrame()) {
+  // When EH funclets are present on a non-realigned frame, avoid r11 because
+  // Windows ARM32 __C_ExecuteTerminationHandler does not restore parent r11
+  // (only r4-r10); use the preserved base pointer (r6) for all frame objects.
+  if (hasFP(MF) && AFI->hasStackFrame() && !MF.hasEHFunclets()) {
     // Use frame pointer to reference fixed objects. Use it for locals if
     // there are VLAs (and thus the SP isn't reliable as a base).
     if (isFixed || (hasMovingSP && !RegInfo->hasBasePointer(MF))) {
@@ -3428,6 +3486,45 @@ void ARMFrameLowering::processFunctionBeforeFrameFinalized(
     MachineFunction &MF, RegScavenger *RS) const {
   TargetFrameLowering::processFunctionBeforeFrameFinalized(MF, RS);
   updateLRRestored(MF);
+
+  // Allocate fixed catch object slots and the 8-byte UnwindHelp slot required
+  // by __CxxFrameHandler3 on Windows ARM32 (including funclet-free noexcept
+  // functions) immediately below callee-saved registers (and above any dynamic
+  // stack realignment) so CSRs are saved before __chkstk and offsets from
+  // EstablisherFrame (entry SP) remain constant even under stack realignment.
+  if (STI.isTargetWindows() && MF.getFunction().hasPersonalityFn() &&
+      classifyEHPersonality(MF.getFunction().getPersonalityFn()) ==
+          EHPersonality::MSVC_CXX) {
+    if (WinEHFuncInfo *EHInfo = MF.getWinEHFuncInfo()) {
+      ARMFunctionInfo *AFI = MF.getInfo<ARMFunctionInfo>();
+      MachineFrameInfo &MFI = MF.getFrameInfo();
+      int64_t CurrentOffset = AFI->getArgRegsSaveSize();
+      for (int I = MFI.getObjectIndexBegin(); I < 0; ++I) {
+        if (MFI.getObjectOffset(I) < 0)
+          CurrentOffset = std::max(CurrentOffset, -MFI.getObjectOffset(I));
+      }
+      for (WinEHTryBlockMapEntry &TBME : EHInfo->TryBlockMap) {
+        for (WinEHHandlerType &H : TBME.HandlerArray) {
+          int FrameIndex = H.CatchObj.FrameIndex;
+          if (FrameIndex != INT_MAX && MFI.getObjectOffset(FrameIndex) == 0) {
+            Align ObjAlign = std::min(MFI.getObjectAlign(FrameIndex), Align(8));
+            MFI.setObjectAlignment(FrameIndex, ObjAlign);
+            CurrentOffset = alignTo(CurrentOffset, ObjAlign.value());
+            CurrentOffset += MFI.getObjectSize(FrameIndex);
+            MFI.setObjectOffset(FrameIndex, -CurrentOffset);
+          }
+        }
+      }
+      if (EHInfo->UnwindHelpFrameIdx == std::numeric_limits<int>::max()) {
+        CurrentOffset = alignTo(CurrentOffset, 8);
+        CurrentOffset += 8;
+        int UnwindHelpFI =
+            MFI.CreateFixedObject(8, -CurrentOffset, /*IsImmutable=*/false);
+        MFI.setObjectAlignment(UnwindHelpFI, Align(8));
+        EHInfo->UnwindHelpFrameIdx = UnwindHelpFI;
+      }
+    }
+  }
 }
 
 void ARMFrameLowering::getCalleeSaves(const MachineFunction &MF,
@@ -3493,6 +3590,29 @@ bool ARMFrameLowering::assignCalleeSavedSpillSlots(
     default:
       llvm_unreachable("Unexpected CSR split with return address signing");
     }
+  }
+
+  // On Windows ARM32 C++ EH, assign callee-saved registers to fixed spill slots
+  // immediately below ArgRegsSaveSize so WinEH catch objects and UnwindHelp can
+  // be placed below CSRs (and allocated via __chkstk after pushing LR/CSRs).
+  if (STI.isTargetWindows() && MF.getFunction().hasPersonalityFn() &&
+      classifyEHPersonality(MF.getFunction().getPersonalityFn()) ==
+          EHPersonality::MSVC_CXX &&
+      !CSI.empty()) {
+    MachineFrameInfo &MFI = MF.getFrameInfo();
+    int64_t Offset = AFI.getArgRegsSaveSize();
+    for (auto &CS : CSI) {
+      if (CS.isSpilledToReg())
+        continue;
+      MCRegister Reg = CS.getReg();
+      const TargetRegisterClass *RC = TRI->getMinimalPhysRegClass(Reg);
+      unsigned Size = TRI->getSpillSize(*RC);
+      Align Alignment = std::min(TRI->getSpillAlign(*RC), getStackAlign());
+      Offset = alignTo(Offset, Alignment.value()) + Size;
+      int FrameIdx = MFI.CreateFixedSpillStackObject(Size, -Offset);
+      CS.setFrameIdx(FrameIdx);
+    }
+    return true;
   }
 
   return false;

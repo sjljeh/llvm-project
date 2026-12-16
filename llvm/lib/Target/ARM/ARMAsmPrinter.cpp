@@ -2960,6 +2960,20 @@ void ARMAsmPrinter::emitInstruction(const MachineInstr *MI) {
   case ARM::SEH_EpilogEnd:
     ATS.emitARMWinCFIEpilogEnd();
     return;
+
+  case ARM::CATCHRET: {
+    MCInst RetInst;
+    if (AFI->isThumbFunction()) {
+      RetInst.setOpcode(ARM::tBX);
+      RetInst.addOperand(MCOperand::createReg(ARM::LR));
+    } else {
+      RetInst.setOpcode(ARM::BX_RET);
+    }
+    RetInst.addOperand(MCOperand::createImm(ARMCC::AL));
+    RetInst.addOperand(MCOperand::createReg(0));
+    EmitToStreamer(*OutStreamer, RetInst);
+    return;
+  }
   }
 
   MCInst TmpInst;

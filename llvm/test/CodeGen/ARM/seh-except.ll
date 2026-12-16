@@ -116,9 +116,11 @@ define internal arm_aapcs_vfpcc i32 @"?filt$0@0@simple_except@@"(ptr noundef %ex
 ; CHECK-LABEL: "?filt$0@0@simple_except@@":
 ; CHECK: push.w {r11, lr}
 ; CHECK: sub sp, #16
+; CHECK: str r6, [sp]
+; CHECK: ldr r[[FP:[0-9]+]], [sp]
 ; CHECK: movw r[[OFFSET:[0-9]+]], :lower16:{{.*}}frame_escape_0
 ; CHECK-NEXT: movt r[[OFFSET]], :upper16:{{.*}}frame_escape_0
-; CHECK: ldr r0, [r6, r[[OFFSET]]]
+; CHECK: ldr r0, [r[[FP]], r[[OFFSET]]]
 ; CHECK: bl foo
 entry:
   %frame_pointer.addr = alloca ptr, align 4
@@ -163,7 +165,7 @@ define dso_local arm_aapcs_vfpcc void @stack_realign() #0 personality ptr @__C_s
 ; CHECK: bfc {{r[0-9]+}}, #0, #5
 ; CHECK: mov r6, sp
 ; CHECK: $Mstack_realign$frame_escape_0 = 32
-; CHECK: ldr r0, [sp, #32]
+; CHECK: ldr r0, [r6, #32]
 ; CHECK: bl foo
 entry:
   %o = alloca %struct.S, align 32
@@ -183,7 +185,7 @@ __except.ret:                                     ; preds = %catch.dispatch
   catchret from %2 to label %__except
 
 __except:                                         ; preds = %__except.ret
-; CHECK: ldr r0, [sp, #32]
+; CHECK: ldr r0, [r6, #32]
 ; CHECK: bl foo
   %3 = call i32 @llvm.eh.exceptioncode(token %2)
   store i32 %3, ptr %__exception_code, align 4
@@ -208,9 +210,11 @@ ehcleanup:                                        ; preds = %catch.dispatch
 ; Function Attrs: nounwind
 define internal arm_aapcs_vfpcc i32 @"?filt$0@0@stack_realign@@"(ptr noundef %exception_pointers, ptr noundef %frame_pointer) #0 {
 ; CHECK-LABEL: "?filt$0@0@stack_realign@@":
+; CHECK: str r6, [sp]
+; CHECK: ldr r[[FP:[0-9]+]], [sp]
 ; CHECK: movw r[[OFFSET:[0-9]+]], :lower16:{{.*}}frame_escape_0
 ; CHECK-NEXT: movt r[[OFFSET]], :upper16:{{.*}}frame_escape_0
-; CHECK: ldr r0, [r6, r[[OFFSET]]]
+; CHECK: ldr r0, [r[[FP]], r[[OFFSET]]]
 ; CHECK: bl foo
 entry:
   %frame_pointer.addr = alloca ptr, align 4
@@ -284,9 +288,11 @@ declare ptr @llvm.stacksave.p0() #5
 ; Function Attrs: nounwind
 define internal arm_aapcs_vfpcc i32 @"?filt$0@0@vla_present@@"(ptr noundef %exception_pointers, ptr noundef %frame_pointer) #0 {
 ; CHECK-LABEL: "?filt$0@0@vla_present@@":
+; CHECK: str r6, [sp]
+; CHECK: ldr r[[FP:[0-9]+]], [sp]
 ; CHECK: movw r[[OFFSET:[0-9]+]], :lower16:{{.*}}frame_escape_0
 ; CHECK-NEXT: movt r[[OFFSET]], :upper16:{{.*}}frame_escape_0
-; CHECK: ldr r0, [r6, r[[OFFSET]]]
+; CHECK: ldr r0, [r[[FP]], r[[OFFSET]]]
 ; CHECK: bl foo
 entry:
   %frame_pointer.addr = alloca ptr, align 4
@@ -317,7 +323,7 @@ define dso_local arm_aapcs_vfpcc void @vla_and_realign(i32 noundef %n) #0 person
 ; CHECK: bfc {{r[0-9]+}}, #0, #5
 ; CHECK: mov r6, sp
 ; CHECK: $Mvla_and_realign$frame_escape_0 = 32
-; CHECK: ldr r0, [sp, #32]
+; CHECK: ldr r0, [r6, #32]
 ; CHECK: bl foo
 entry:
   %n.addr = alloca i32, align 4
@@ -346,7 +352,7 @@ __except.ret:                                     ; preds = %catch.dispatch
   catchret from %4 to label %__except
 
 __except:                                         ; preds = %__except.ret
-; CHECK: ldr r0, [sp, #32]
+; CHECK: ldr r0, [r6, #32]
 ; CHECK: bl foo
   %5 = call i32 @llvm.eh.exceptioncode(token %4)
   store i32 %5, ptr %__exception_code, align 4
@@ -373,9 +379,11 @@ ehcleanup:                                        ; preds = %catch.dispatch
 ; Function Attrs: nounwind
 define internal arm_aapcs_vfpcc i32 @"?filt$0@0@vla_and_realign@@"(ptr noundef %exception_pointers, ptr noundef %frame_pointer) #0 {
 ; CHECK-LABEL: "?filt$0@0@vla_and_realign@@":
+; CHECK: str r6, [sp]
+; CHECK: ldr r[[FP:[0-9]+]], [sp]
 ; CHECK: movw r[[OFFSET:[0-9]+]], :lower16:{{.*}}frame_escape_0
 ; CHECK-NEXT: movt r[[OFFSET]], :upper16:{{.*}}frame_escape_0
-; CHECK: ldr r0, [r6, r[[OFFSET]]]
+; CHECK: ldr r0, [r[[FP]], r[[OFFSET]]]
 ; CHECK: bl foo
 entry:
   %frame_pointer.addr = alloca ptr, align 4
@@ -442,9 +450,11 @@ define internal arm_aapcs_vfpcc i32 @"?filt$0@0@stack_realign_filter@@"(ptr noun
 ; CHECK: mov r11, sp
 ; CHECK: bfc r4, #0, #5
 ; CHECK-NOT: mov r6, sp
+; CHECK: str r6, [sp, #[[SLOT:[0-9]+]]]
+; CHECK: ldr r[[FP:[0-9]+]], [sp, #[[SLOT]]]
 ; CHECK: ldr r0, [sp, #{{[0-9]+}}]
 ; CHECK-NEXT: bl foo
-; CHECK: ldr r0, [r6, r{{.*}}]
+; CHECK: ldr r0, [r[[FP]], r{{.*}}]
 ; CHECK-NEXT: bl foo
 entry:
   %this.addr.i = alloca ptr, align 4
