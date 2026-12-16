@@ -449,7 +449,12 @@ private:
   SmallVector<std::string, 8> PendingPublicOrder;
   SmallVector<std::string, 4> PendingSafeSEHSymbols;
 
+  /// Pending EXTERNDEF declarations: promoted to PUBLIC if defined,
+  /// materialized as EXTERN if referenced, omitted if neither.
+  StringMap<PendingPublicInfo> PendingExternDefs;
+
   static std::optional<MasmCallingConv> parseCallingConvKeyword(StringRef Word);
+  bool parseMasmTypeSpec(AsmTypeInfo &Type, bool &HasDataType, bool AllowAbs);
   MCSymbol *defineDataOrLabelSymbol(StringRef Name);
   void flushPendingPublics();
 
@@ -802,6 +807,7 @@ private:
     DK_ORG,
     DK_ENDR,
     DK_EXTERN,
+    DK_EXTERNDEF,
     DK_PUBLIC,
     DK_COMM,
     DK_COMMENT,
@@ -1026,6 +1032,8 @@ private:
   bool parseDirectiveNestedEnds();
 
   bool parseDirectiveExtern();
+  bool parseDirectiveExternDef();
+  bool parseDirectiveMasmComm();
 
   /// Parse a directive like ".globl" which accepts a single symbol (which
   /// should be a label or an external).
@@ -1213,14 +1221,25 @@ bool MasmParser::consumePendingPublic(StringRef Name, MasmCallingConv *OutCC,
                                       bool *HasExplicitCC) {
   std::string Key = identifierKey(Name);
   auto It = PendingPublics.find(Key);
-  if (It == PendingPublics.end())
-    return false;
-  if (OutCC)
-    *OutCC = It->second.CC;
-  if (HasExplicitCC)
-    *HasExplicitCC = It->second.HasExplicitCC;
-  PendingPublics.erase(It);
-  return true;
+  if (It != PendingPublics.end()) {
+    if (OutCC)
+      *OutCC = It->second.CC;
+    if (HasExplicitCC)
+      *HasExplicitCC = It->second.HasExplicitCC;
+    PendingPublics.erase(It);
+    PendingExternDefs.erase(Key);
+    return true;
+  }
+  auto ExtIt = PendingExternDefs.find(Key);
+  if (ExtIt != PendingExternDefs.end()) {
+    if (OutCC)
+      *OutCC = ExtIt->second.CC;
+    if (HasExplicitCC)
+      *HasExplicitCC = ExtIt->second.HasExplicitCC;
+    PendingExternDefs.erase(ExtIt);
+    return true;
+  }
+  return false;
 }
 
 MCSymbol *MasmParser::resolveIdentifierSymbol(StringRef Name) {
@@ -1270,11 +1289,23 @@ MCSymbol *MasmParser::lookupSymbolCaseAware(StringRef Name) {
   if (PubIt != PendingPublics.end()) {
     PendingPublicInfo Info = std::move(PubIt->second);
     PendingPublics.erase(PubIt);
+    PendingExternDefs.erase(Key);
     MasmCallingConv CC =
         Info.HasExplicitCC ? Info.CC : DefaultCallingConv;
     MCSymbol *Sym = getOrCreateDecoratedSymbol(Info.Name, CC);
     if (!Sym->isTemporary())
       getStreamer().emitSymbolAttribute(Sym, MCSA_Global);
+    return Sym;
+  }
+  auto ExtIt = PendingExternDefs.find(Key);
+  if (ExtIt != PendingExternDefs.end()) {
+    PendingPublicInfo Info = std::move(ExtIt->second);
+    PendingExternDefs.erase(ExtIt);
+    MasmCallingConv CC =
+        Info.HasExplicitCC ? Info.CC : DefaultCallingConv;
+    MCSymbol *Sym = getOrCreateDecoratedSymbol(Info.Name, CC);
+    static_cast<MCSymbolCOFF *>(Sym)->setExternal(true);
+    getStreamer().emitSymbolAttribute(Sym, MCSA_Extern);
     return Sym;
   }
   if (MCSymbol *Sym = getContext().lookupSymbol(Name))
@@ -3011,10 +3042,12 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
       return parseDirectiveOrg();
     case DK_EXTERN:
       return parseDirectiveExtern();
+    case DK_EXTERNDEF:
+      return parseDirectiveExternDef();
     case DK_PUBLIC:
       return parseDirectiveSymbolAttribute(MCSA_Global);
     case DK_COMM:
-      return parseDirectiveComm(/*IsLocal=*/false);
+      return parseDirectiveMasmComm();
     case DK_COMMENT:
       return parseDirectiveComment(IDLoc);
     case DK_INCLUDE:
@@ -5857,6 +5890,66 @@ bool MasmParser::parseDirectivePurgeMacro(SMLoc DirectiveLoc) {
   return false;
 }
 
+bool MasmParser::parseMasmTypeSpec(AsmTypeInfo &Type, bool &HasDataType,
+                                   bool AllowAbs) {
+  HasDataType = false;
+  StringRef TypeName;
+  SMLoc TypeLoc = getTok().getLoc();
+  if (parseIdentifier(TypeName))
+    return Error(TypeLoc, "expected type");
+
+  bool IsNearOrFar = TypeName.equals_insensitive("near") ||
+                     TypeName.equals_insensitive("far") ||
+                     TypeName.equals_insensitive("near16") ||
+                     TypeName.equals_insensitive("near32") ||
+                     TypeName.equals_insensitive("far16") ||
+                     TypeName.equals_insensitive("far32") ||
+                     TypeName.equals_insensitive("proc");
+  if (AllowAbs && TypeName.equals_insensitive("abs")) {
+    Type.Name = "abs";
+    HasDataType = true;
+    return false;
+  }
+  if ((IsNearOrFar && getTok().is(AsmToken::Identifier) &&
+       getTok().getIdentifier().equals_insensitive("ptr")) ||
+      TypeName.equals_insensitive("ptr")) {
+    if (IsNearOrFar)
+      Lex(); // consume 'ptr'
+    if (getTok().is(AsmToken::Identifier))
+      Lex(); // optional target type
+    unsigned PtrSize = Ctx.getTargetTriple().isArch64Bit() ? 8 : 4;
+    Type.Name = PtrSize == 8 ? "qword" : "dword";
+    Type.Size = PtrSize;
+    Type.ElementSize = PtrSize;
+    Type.Length = 1;
+    HasDataType = true;
+    return false;
+  }
+  if (IsNearOrFar) {
+    Type.Name = TypeName;
+    return false;
+  }
+  if (!lookUpType(TypeName, Type)) {
+    HasDataType = true;
+    return false;
+  }
+  if (unsigned ExtraSize = StringSwitch<unsigned>(TypeName)
+                               .CaseLower("tbyte", 10)
+                               .CaseLower("mmword", 8)
+                               .CasesLower({"oword", "xmmword"}, 16)
+                               .CaseLower("ymmword", 32)
+                               .CaseLower("zmmword", 64)
+                               .Default(0)) {
+    Type.Name = TypeName;
+    Type.Size = ExtraSize;
+    Type.ElementSize = ExtraSize;
+    Type.Length = 1;
+    HasDataType = true;
+    return false;
+  }
+  return Error(TypeLoc, "unrecognized type");
+}
+
 bool MasmParser::parseDirectiveExtern() {
   // .extern is the default - but we still need to take any provided type info.
   auto parseOp = [&]() -> bool {
@@ -5875,31 +5968,23 @@ bool MasmParser::parseDirectiveExtern() {
     SMLoc NameLoc = getTok().getLoc();
     if (parseIdentifier(Name))
       return Error(NameLoc, "expected name");
+    // Optional alternate identifier: EXTERN name (altid) : type
+    if (parseOptionalToken(AsmToken::LParen)) {
+      StringRef AltId;
+      if (parseIdentifier(AltId) || parseToken(AsmToken::RParen))
+        return Error(getTok().getLoc(), "expected alternate identifier");
+    }
     if (parseToken(AsmToken::Colon))
       return true;
 
-    StringRef TypeName;
-    SMLoc TypeLoc = getTok().getLoc();
-    if (parseIdentifier(TypeName))
-      return Error(TypeLoc, "expected type");
+    AsmTypeInfo Type;
+    bool HasDataType = false;
+    if (parseMasmTypeSpec(Type, HasDataType, /*AllowAbs=*/true))
+      return true;
 
     std::string Key = identifierKey(Name);
-    if (TypeName.equals_insensitive("abs")) {
-      AsmTypeInfo Type;
-      Type.Name = "abs";
+    if (HasDataType)
       KnownType[Key] = Type;
-    } else if (!TypeName.equals_insensitive("proc") &&
-               !TypeName.equals_insensitive("near") &&
-               !TypeName.equals_insensitive("far") &&
-               !TypeName.equals_insensitive("near16") &&
-               !TypeName.equals_insensitive("near32") &&
-               !TypeName.equals_insensitive("far16") &&
-               !TypeName.equals_insensitive("far32")) {
-      AsmTypeInfo Type;
-      if (lookUpType(TypeName, Type))
-        return Error(TypeLoc, "unrecognized type");
-      KnownType[Key] = Type;
-    }
 
     MCSymbol *Sym = getOrCreateDecoratedSymbol(Name, CC);
     static_cast<MCSymbolCOFF *>(Sym)->setExternal(true);
@@ -5910,6 +5995,127 @@ bool MasmParser::parseDirectiveExtern() {
 
   if (parseMany(parseOp))
     return addErrorSuffix(" in directive 'extern'");
+  return false;
+}
+
+bool MasmParser::parseDirectiveExternDef() {
+  auto parseOp = [&]() -> bool {
+    MasmCallingConv ExplicitCC = MasmCallingConv::None;
+    bool HasExplicitCC = false;
+    if (getTok().is(AsmToken::Identifier)) {
+      if (auto ParsedCC = parseCallingConvKeyword(getTok().getIdentifier())) {
+        const AsmToken &Next = Lexer.peekTok();
+        if (Next.is(AsmToken::Identifier)) {
+          ExplicitCC = *ParsedCC;
+          HasExplicitCC = true;
+          Lex();
+        }
+      }
+    }
+
+    StringRef Name;
+    SMLoc NameLoc = getTok().getLoc();
+    if (parseIdentifier(Name))
+      return Error(NameLoc, "expected name");
+    if (parseToken(AsmToken::Colon))
+      return true;
+
+    AsmTypeInfo Type;
+    bool HasDataType = false;
+    if (parseMasmTypeSpec(Type, HasDataType, /*AllowAbs=*/true))
+      return true;
+
+    std::string Key = identifierKey(Name);
+    if (HasDataType)
+      KnownType[Key] = Type;
+
+    auto DecIt = DecoratedSymbols.find(Key);
+    if (DecIt != DecoratedSymbols.end()) {
+      MCSymbol *Sym = DecIt->second;
+      if (Sym->isDefined())
+        getStreamer().emitSymbolAttribute(Sym, MCSA_Global);
+      return false;
+    }
+    if (MCSymbol *Existing = getContext().lookupSymbol(Name);
+        Existing && Existing->isDefined()) {
+      getStreamer().emitSymbolAttribute(Existing, MCSA_Global);
+      return false;
+    }
+
+    PendingExternDefs.try_emplace(
+        Key, PendingPublicInfo{Name.str(), ExplicitCC, HasExplicitCC, NameLoc});
+    return false;
+  };
+
+  if (parseMany(parseOp))
+    return addErrorSuffix(" in directive 'externdef'");
+  return false;
+}
+
+bool MasmParser::parseDirectiveMasmComm() {
+  auto parseOp = [&]() -> bool {
+    // Optional NEAR / FAR distance.
+    if (getTok().is(AsmToken::Identifier) &&
+        (getTok().getIdentifier().equals_insensitive("near") ||
+         getTok().getIdentifier().equals_insensitive("far"))) {
+      if (Lexer.peekTok().is(AsmToken::Identifier))
+        Lex();
+    }
+    // Optional language type.
+    MasmCallingConv CC = DefaultCallingConv;
+    if (getTok().is(AsmToken::Identifier)) {
+      if (auto ParsedCC = parseCallingConvKeyword(getTok().getIdentifier())) {
+        if (Lexer.peekTok().is(AsmToken::Identifier)) {
+          CC = *ParsedCC;
+          Lex();
+        }
+      }
+    }
+
+    StringRef Name;
+    SMLoc NameLoc = getTok().getLoc();
+    if (parseIdentifier(Name))
+      return Error(NameLoc, "expected name");
+    if (parseToken(AsmToken::Colon))
+      return true;
+
+    AsmTypeInfo Type;
+    int64_t ElemSize = 0;
+    if (getTok().is(AsmToken::Identifier)) {
+      bool HasDataType = false;
+      if (parseMasmTypeSpec(Type, HasDataType, /*AllowAbs=*/false))
+        return true;
+      if (!HasDataType || Type.Size == 0)
+        return Error(getTok().getLoc(), "expected sized type in 'comm'");
+      ElemSize = Type.Size;
+    } else {
+      SMLoc SizeLoc = getTok().getLoc();
+      if (parseAbsoluteExpression(ElemSize) || ElemSize <= 0)
+        return Error(SizeLoc, "expected positive size in 'comm'");
+      Type.Size = ElemSize;
+      Type.ElementSize = ElemSize;
+      Type.Length = 1;
+    }
+
+    int64_t Count = 1;
+    if (parseOptionalToken(AsmToken::Colon)) {
+      SMLoc CountLoc = getTok().getLoc();
+      if (parseAbsoluteExpression(Count) || Count <= 0)
+        return Error(CountLoc, "expected positive count in 'comm'");
+    }
+
+    uint64_t TotalSize = static_cast<uint64_t>(ElemSize) * Count;
+    Type.Length = Count;
+    Type.Size = TotalSize;
+    KnownType[identifierKey(Name)] = Type;
+
+    MCSymbol *Sym = getOrCreateDecoratedSymbol(Name, CC);
+    getStreamer().emitCommonSymbol(Sym, TotalSize, Align(1));
+    return false;
+  };
+
+  if (parseMany(parseOp))
+    return addErrorSuffix(" in directive 'comm'");
   return false;
 }
 
@@ -6664,6 +6870,8 @@ void MasmParser::initializeDirectiveKindMap() {
   DirectiveKindMap["org"] = DK_ORG;
   DirectiveKindMap["extern"] = DK_EXTERN;
   DirectiveKindMap["extrn"] = DK_EXTERN;
+  DirectiveKindMap["externdef"] = DK_EXTERNDEF;
+  DirectiveKindMap["comm"] = DK_COMM;
   DirectiveKindMap["public"] = DK_PUBLIC;
   // DirectiveKindMap[".comm"] = DK_COMM;
   DirectiveKindMap["comment"] = DK_COMMENT;
