@@ -19,6 +19,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/Support/SMLoc.h"
 #include <string>
 #include <vector>
 
@@ -31,6 +32,7 @@ struct ArmAsmSourceLine {
   std::string Text;
   std::string Filename;
   unsigned LineNo = 1;
+  SMLoc Loc;
 };
 
 /// Formal parameter of an ARMASM MACRO definition.
@@ -63,8 +65,9 @@ public:
   void clearMacros() { Macros.clear(); }
 
   /// Split a raw text buffer into logical lines (honoring '\' continuations).
-  static std::vector<ArmAsmSourceLine> splitBufferToLines(StringRef Buffer,
-                                                          StringRef Filename);
+  static std::vector<ArmAsmSourceLine>
+  splitBufferToLines(StringRef Buffer, StringRef Filename,
+                     bool OwnedBySrcMgr = false);
 
   /// Execute CLI `-predefine` statements (e.g. `FOO SETA 1`).
   bool executePredefines();

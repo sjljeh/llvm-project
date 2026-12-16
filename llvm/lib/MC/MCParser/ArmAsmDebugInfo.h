@@ -70,7 +70,7 @@ public:
   void onProcEnd();
 
   /// Emit CodeView .debug$S and .debug$T sections at the end of Pass 2.
-  void emit(std::function<void(unsigned, const Twine &)> EmitWarning);
+  void emit(std::function<void(unsigned, const Twine &)> EmitError);
 };
 
 } // end namespace llvm

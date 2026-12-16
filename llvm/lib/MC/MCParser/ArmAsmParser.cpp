@@ -31,6 +31,8 @@
 
 using namespace llvm;
 
+MCArmAsmParser::~MCArmAsmParser() = default;
+
 StringRef MCArmAsmParser::unquoteIdentifier(StringRef Name) {
   return unquoteArmAsmIdentifier(Name);
 }
@@ -48,8 +50,10 @@ ArmAsmParserImpl::ArmAsmParserImpl(SourceMgr &SM, MCContext &Ctx,
     std::error_code EC;
     ErrorFileOS =
         std::make_unique<raw_fd_ostream>(Opts.ErrorFile, EC, sys::fs::OF_Text);
-    if (EC)
+    if (EC) {
       ErrorFileOS.reset();
+      emitArmError(2027, "cannot open error output file: " + Opts.ErrorFile);
+    }
   }
 
   Lexer.setLexArmAsm(true);
@@ -132,9 +136,15 @@ bool ArmAsmParserImpl::printError(SMLoc L, const Twine &Msg, SMRange Range) {
 
 std::optional<ArmAsmRegisterAlias>
 ArmAsmParserImpl::lookUpRegisterAlias(StringRef Name) const {
-  auto It = RegisterAliases.find(unquoteArmAsmIdentifier(Name));
+  StringRef Key = unquoteArmAsmIdentifier(Name);
+  auto It = RegisterAliases.find(Key);
   if (It != RegisterAliases.end())
     return It->second;
+  if (!IsPass1) {
+    auto P1It = Pass1RegisterAliases.find(Key);
+    if (P1It != Pass1RegisterAliases.end())
+      return P1It->second;
+  }
   return std::nullopt;
 }
 
@@ -212,21 +222,24 @@ ArmAsmExprContext ArmAsmParserImpl::makeExprContext(bool AllowSymbolic) {
     auto It = Symbols.find(Name);
     if (It != Symbols.end())
       return It->second;
+    if (!IsPass1) {
+      auto P1It = Pass1Symbols.find(Name);
+      if (P1It != Pass1Symbols.end())
+        return P1It->second;
+    }
     return std::nullopt;
   };
   EC.IsDefined = [this](StringRef Name) -> bool {
-    if (Symbols.contains(Name) || RegisterAliases.contains(Name) ||
-        BasedFields.contains(Name) || ExportedSymbols.contains(Name) ||
-        ImportedSymbols.contains(Name))
-      return true;
-    if (MCSymbol *Sym = Ctx.lookupSymbol(Name))
-      return Sym->isDefined() || Sym->isRegistered();
-    return false;
+    return Symbols.contains(Name) || RegisterAliases.contains(Name) ||
+           BasedFields.contains(Name) || ExportedSymbols.contains(Name) ||
+           ImportedSymbols.contains(Name) || DefinedLabels.contains(Name);
   };
   EC.LookupSymbolSize = [this](StringRef Name) -> std::optional<int64_t> {
     auto It = SymbolSizes.find(Name);
     if (It != SymbolSizes.end())
       return It->second;
+    if (IsPass1)
+      return 0;
     return std::nullopt;
   };
   EC.LookupRegConst = [this](StringRef Name) -> std::optional<int64_t> {
@@ -239,10 +252,17 @@ ArmAsmExprContext ArmAsmParserImpl::makeExprContext(bool AllowSymbolic) {
   EC.LookupPC = [this]() -> std::optional<ArmAsmValue> {
     if (IsPass1)
       return ArmAsmValue::makeArithmetic(0);
-    if (LastEmitSym)
-      return ArmAsmValue::makeSymbolic(
-          MCSymbolRefExpr::create(LastEmitSym, Ctx));
-    return std::nullopt;
+    if (!CurLinePCSym) {
+      ensureSectionEmitted();
+      CurLinePCSym = Ctx.createTempSymbol();
+      Out.emitLabel(CurLinePCSym);
+    }
+    return ArmAsmValue::makeSymbolic(
+        MCSymbolRefExpr::create(CurLinePCSym, Ctx));
+  };
+  EC.EmitWarning = [this](unsigned Code, StringRef Msg) {
+    if (!IsPass1)
+      emitArmWarning(Code, Msg);
   };
   EC.LookupLocalLabel = [this](StringRef Ref) -> std::optional<ArmAsmValue> {
     if (IsPass1)
@@ -458,9 +478,10 @@ bool ArmAsmParserImpl::parseExpression(const MCExpr *&Res, SMLoc &EndLoc) {
     return TokError("expected expression");
 
   const char *StartPtr = StartTok.getLoc().getPointer();
-  const char *BufEnd = ActiveLexerStorage.data() + ActiveLexerStorage.size();
-  if (StartPtr < ActiveLexerStorage.data() || StartPtr > BufEnd)
-    return parsePrimaryExpr(Res, EndLoc);
+  const char *BufBegin = ActiveLexerBuf.data();
+  const char *BufEnd = ActiveLexerBuf.data() + ActiveLexerBuf.size();
+  if (!BufBegin || StartPtr < BufBegin || StartPtr > BufEnd)
+    return TokError("expected expression");
 
   StringRef Remaining(StartPtr, BufEnd - StartPtr);
   // Stop at top-level comma, closing bracket/paren/brace, or comment.
@@ -543,8 +564,7 @@ bool ArmAsmParserImpl::parseExpression(const MCExpr *&Res, SMLoc &EndLoc) {
 
   const char *AfterPtr = StartPtr + Consumed;
   EndLoc = SMLoc::getFromPointer(AfterPtr);
-  Lexer.setBuffer(StringRef(ActiveLexerStorage), AfterPtr,
-                  /*EndStatementAtEOF=*/true);
+  Lexer.setBuffer(ActiveLexerBuf, AfterPtr, /*EndStatementAtEOF=*/true);
   Lexer.Lex();
   return false;
 }
@@ -575,17 +595,36 @@ bool ArmAsmParserImpl::parseAbsoluteExpression(int64_t &Res) {
 }
 
 bool ArmAsmParserImpl::checkForValidSection() {
-  if (CurSection)
+  if (CurSection || !CurAreaCanonicalKey.empty())
     return false;
-  CurSection = Ctx.getCOFFSection(
-      ".text",
-      COFF::IMAGE_SCN_CNT_CODE | COFF::IMAGE_SCN_MEM_EXECUTE |
-          COFF::IMAGE_SCN_MEM_READ);
   CurAreaName = ".text";
+  CurAreaCanonicalKey = ".text";
   CurAreaIsCode = true;
-  if (!IsPass1)
-    Out.switchSection(CurSection);
+  CurAreaNoInit = false;
+  CurAreaAlignLog2 = Opts.Is64Bit ? 3 : 2;
+  CurSectionSwitched = false;
+  if (!IsPass1) {
+    MCSectionCOFF *Sec = Ctx.getCOFFSection(
+        ".text", COFF::IMAGE_SCN_CNT_CODE | COFF::IMAGE_SCN_MEM_EXECUTE |
+                     COFF::IMAGE_SCN_MEM_READ);
+    Sec->setAlignment(Align(1ULL << CurAreaAlignLog2));
+    CurSection = Sec;
+    AreaRecord Rec;
+    Rec.Section = Sec;
+    Rec.AlignLog2 = CurAreaAlignLog2;
+    Rec.IsCode = true;
+    Rec.NoInit = false;
+    Areas[CurAreaCanonicalKey] = Rec;
+  }
   return false;
+}
+
+void ArmAsmParserImpl::ensureSectionEmitted() {
+  checkForValidSection();
+  if (IsPass1 || !CurSection || CurSectionSwitched)
+    return;
+  Out.switchSection(CurSection);
+  CurSectionSwitched = true;
 }
 
 void ArmAsmParserImpl::emitCommandLineMetadata() {
@@ -630,7 +669,7 @@ void ArmAsmParserImpl::flushPendingData() {
   PendingSymbolicData PD = *PendingData;
   PendingData.reset();
   if (!IsPass1)
-    Out.emitValue(PD.Expr, PD.Width);
+    Out.emitValue(PD.Expr, PD.Width, PD.Loc);
 }
 
 namespace {
@@ -642,6 +681,9 @@ class InstSizeProbeStreamer final : public MCStreamer {
 
 public:
   int64_t TotalBytes = 0;
+  unsigned EmittedCount = 0;
+  unsigned SingleOpcode = 0;
+  std::string BranchTargetSym;
 
   InstSizeProbeStreamer(MCContext &Ctx, const MCInstrInfo &MCII)
       : MCStreamer(Ctx), MCII(MCII) {}
@@ -650,13 +692,27 @@ public:
   void emitCommonSymbol(MCSymbol *, uint64_t, Align) override {}
   void emitZerofill(MCSection *, MCSymbol *, uint64_t, Align, SMLoc) override {}
   void emitInstruction(const MCInst &Inst, const MCSubtargetInfo &) override {
-    TotalBytes += MCII.get(Inst.getOpcode()).getSize();
+    const MCInstrDesc &Desc = MCII.get(Inst.getOpcode());
+    TotalBytes += Desc.getSize();
+    ++EmittedCount;
+    if (EmittedCount == 1) {
+      SingleOpcode = Inst.getOpcode();
+      for (const MCOperand &MO : Inst) {
+        if (MO.isExpr()) {
+          if (const auto *SRE = dyn_cast<MCSymbolRefExpr>(MO.getExpr())) {
+            BranchTargetSym = SRE->getSymbol().getName().str();
+            break;
+          }
+        }
+      }
+    }
   }
 };
 } // namespace
 
 int64_t ArmAsmParserImpl::measureInstructionSize(StringRef Mnemonic,
-                                                 StringRef Operands) {
+                                                 StringRef Operands,
+                                                 StringRef LabelForPass1) {
   if (Mnemonic.equals_insensitive("ADRL") ||
       (!Opts.Is64Bit && Mnemonic.equals_insensitive("MOV32")))
     return 8;
@@ -668,6 +724,7 @@ int64_t ArmAsmParserImpl::measureInstructionSize(StringRef Mnemonic,
   // (e.g. kxarmunw.h PROLOG_NOP checks `IF ?$__RunningLabel == 2`).
   if (MCII && !Operands.contains('=')) {
     std::string SavedBuf = ActiveLexerStorage;
+    StringRef SavedActiveBuf = ActiveLexerBuf;
     bool SavedSuppress = SuppressDiagnostics;
     bool SavedHadError = HadError;
     unsigned SavedErrors = ErrorCount;
@@ -680,8 +737,9 @@ int64_t ArmAsmParserImpl::measureInstructionSize(StringRef Mnemonic,
       ActiveLexerStorage.append(Operands.data(), Operands.size());
     }
     ActiveLexerStorage.push_back('\n');
+    ActiveLexerBuf = StringRef(ActiveLexerStorage);
 
-    Lexer.setBuffer(StringRef(ActiveLexerStorage), nullptr,
+    Lexer.setBuffer(ActiveLexerBuf, nullptr,
                     /*EndStatementAtEOF=*/true);
     Lexer.Lex();
 
@@ -690,6 +748,9 @@ int64_t ArmAsmParserImpl::measureInstructionSize(StringRef Mnemonic,
     SmallVector<std::unique_ptr<MCParsedAsmOperand>, 8> ParsedOperands;
     StringRef Name;
     int64_t Measured = 0;
+    unsigned SingleOpcode = 0;
+    unsigned EmittedCount = 0;
+    std::string BranchTarget;
     if (!parseIdentifier(Name) &&
         !getTargetParser().parseInstruction(Info, Name, IDLoc,
                                             ParsedOperands)) {
@@ -701,6 +762,9 @@ int64_t ArmAsmParserImpl::measureInstructionSize(StringRef Mnemonic,
               /*MatchingInlineAsm=*/false)) {
         getTargetParser().flushPendingInstructions(Probe);
         Measured = Probe.TotalBytes;
+        SingleOpcode = Probe.SingleOpcode;
+        EmittedCount = Probe.EmittedCount;
+        BranchTarget = std::move(Probe.BranchTargetSym);
       }
     }
 
@@ -710,6 +774,53 @@ int64_t ArmAsmParserImpl::measureInstructionSize(StringRef Mnemonic,
     ErrorCount = SavedErrors;
     WarningCount = SavedWarnings;
     ActiveLexerStorage = std::move(SavedBuf);
+    ActiveLexerBuf = SavedActiveBuf;
+
+    // Account for MCAssembler Thumb-2 branch relaxation (tBcc -> t2Bcc,
+    // tB -> t2B) when the branch target is outside narrow encoding range, in
+    // another section, external, or globally exported.
+    if (Measured == 2 && EmittedCount == 1 && !BranchTarget.empty() &&
+        !Mnemonic.ends_with_insensitive(".n")) {
+      StringRef OpName = MCII->getName(SingleOpcode);
+      bool IsCond = (OpName == "tBcc");
+      bool IsUncond = (OpName == "tB");
+      if (IsCond || IsUncond) {
+        int64_t MinDisp = IsCond ? -256 : -2048;
+        int64_t MaxDisp = IsCond ? 254 : 2046;
+        uint64_t CurOff = AreaOffsets[CurAreaCanonicalKey];
+        if (!IsPass1 && !LabelForPass1.empty()) {
+          auto SelfIt = Pass1LabelLocations.find(LabelForPass1);
+          if (SelfIt != Pass1LabelLocations.end() &&
+              SelfIt->second.AreaKey == CurAreaCanonicalKey)
+            CurOff = SelfIt->second.Offset;
+        }
+        auto TgtIt = Pass1LabelLocations.find(BranchTarget);
+        if (TgtIt != Pass1LabelLocations.end()) {
+          bool IsGlobal = ExportedSymbols.contains(BranchTarget) ||
+                          Pass1ExportedSymbols.contains(BranchTarget);
+          if (IsGlobal || TgtIt->second.AreaKey != CurAreaCanonicalKey) {
+            Measured = 4;
+          } else {
+            int64_t Disp = static_cast<int64_t>(TgtIt->second.Offset) -
+                           static_cast<int64_t>(CurOff) - 4;
+            if (Disp < MinDisp || Disp > MaxDisp)
+              Measured = 4;
+          }
+        } else if (IsPass1) {
+          if (ImportedSymbols.contains(BranchTarget)) {
+            Measured = 4;
+          } else if (!LabelForPass1.empty()) {
+            Pass1PendingBranches.push_back({LabelForPass1.str(), BranchTarget,
+                                            CurAreaCanonicalKey, CurOff,
+                                            IsCond});
+          }
+        } else {
+          // Pass 2 has complete Pass1LabelLocations; missing means external.
+          Measured = 4;
+        }
+      }
+    }
+
     if (Measured > 0)
       return Measured;
   }
@@ -723,34 +834,61 @@ bool ArmAsmParserImpl::parseTargetInstruction(StringRef Label,
                                               StringRef Mnemonic,
                                               StringRef Operands) {
   if (!Label.empty()) {
-    checkForValidSection();
+    ensureSectionEmitted();
     emitLabelIfPresent(Label);
-    if (!Mnemonic.empty())
-      SymbolSizes[unquoteArmAsmIdentifier(Label)] =
-          measureInstructionSize(Mnemonic, Operands);
   }
-  if (Mnemonic.empty() || IsPass1)
+  if (Mnemonic.empty())
     return false;
 
-  checkForValidSection();
+  if (IsPass1) {
+    checkForValidSection();
+    StringRef UnquotedLbl =
+        Label.empty() ? StringRef() : unquoteArmAsmIdentifier(Label);
+    int64_t InstSz = measureInstructionSize(Mnemonic, Operands, UnquotedLbl);
+    if (!UnquotedLbl.empty())
+      SymbolSizes[UnquotedLbl] = InstSz;
+    AreaOffsets[CurAreaCanonicalKey] += static_cast<uint64_t>(InstSz);
+    return false;
+  }
+
+  ensureSectionEmitted();
 
   bool LocalErr = false;
   std::string RewrittenOps = rewriteLocalLabelRefsInOperands(Operands, LocalErr);
   if (LocalErr)
     return true;
 
-  ActiveLexerStorage = Mnemonic.lower();
-  if (!RewrittenOps.empty()) {
-    ActiveLexerStorage.push_back(' ');
-    ActiveLexerStorage.append(RewrittenOps);
+  if (!Label.empty()) {
+    StringRef UnquotedLbl = unquoteArmAsmIdentifier(Label);
+    int64_t InstSz = measureInstructionSize(Mnemonic, RewrittenOps, UnquotedLbl);
+    SymbolSizes[UnquotedLbl] = InstSz;
+    AreaOffsets[CurAreaCanonicalKey] += static_cast<uint64_t>(InstSz);
+  } else if (Opts.Is64Bit || !CurThumbMode) {
+    AreaOffsets[CurAreaCanonicalKey] +=
+        (Mnemonic.equals_insensitive("ADRL") ||
+         (!Opts.Is64Bit && Mnemonic.equals_insensitive("MOV32")))
+            ? 8
+            : 4;
   }
-  ActiveLexerStorage.push_back('\n');
 
-  Lexer.setBuffer(StringRef(ActiveLexerStorage), nullptr,
-                  /*EndStatementAtEOF=*/true);
+  std::string InstText = Mnemonic.lower();
+  if (!RewrittenOps.empty()) {
+    InstText.push_back(' ');
+    InstText.append(RewrittenOps);
+  }
+  InstText.push_back('\n');
+
+  // Register the expanded instruction line in SourceMgr so every SMLoc passed
+  // into MCTargetAsmParser, MCInst, ConstantPools, and MCFixup remains valid
+  // through MCAssembler layout and WinCOFFObjectWriter error reporting.
+  unsigned InstBufID = SrcMgr.AddNewSourceBuffer(
+      MemoryBuffer::getMemBufferCopy(InstText, CurLoc.Filename), CurLoc.Loc);
+  ActiveLexerBuf = SrcMgr.getMemoryBuffer(InstBufID)->getBuffer();
+
+  Lexer.setBuffer(ActiveLexerBuf, nullptr, /*EndStatementAtEOF=*/true);
   Lexer.Lex();
 
-  SMLoc IDLoc = getTok().getLoc();
+  SMLoc IDLoc = CurLoc.Loc.isValid() ? CurLoc.Loc : getTok().getLoc();
   ParseInstructionInfo Info;
   SmallVector<std::unique_ptr<MCParsedAsmOperand>, 8> ParsedOperands;
 
@@ -759,7 +897,9 @@ bool ArmAsmParserImpl::parseTargetInstruction(StringRef Label,
     return emitArmError(2034, "unknown opcode: " + Mnemonic);
 
   LastEmitSym = Ctx.createTempSymbol();
+  LastEmitSize = 0;
   Out.emitLabel(LastEmitSym);
+  CurLinePCSym = LastEmitSym;
   if (DebugInfo)
     DebugInfo->recordLine(CurSection, CurLoc.Filename, CurLoc.LineNo);
 
@@ -783,6 +923,7 @@ bool ArmAsmParserImpl::parseTargetInstruction(StringRef Label,
 bool ArmAsmParserImpl::processExpandedLine(StringRef Label, StringRef Op,
                                            StringRef Args) {
   ++CurEventSeq;
+  CurLinePCSym = nullptr;
   if (!Label.empty() || !Op.equals_insensitive("RELOC"))
     flushPendingData();
   if (Op.empty()) {
@@ -801,6 +942,9 @@ bool ArmAsmParserImpl::processExpandedLine(StringRef Label, StringRef Op,
 }
 
 bool ArmAsmParserImpl::Run(bool NoInitialTextSection, bool NoFinalize) {
+  if (HadError)
+    return true;
+
   const MemoryBuffer *MainBuf = SrcMgr.getMemoryBuffer(SrcMgr.getMainFileID());
   if (!MainBuf)
     return emitArmError(2001, "missing main input buffer");
@@ -818,11 +962,22 @@ bool ArmAsmParserImpl::Run(bool NoInitialTextSection, bool NoFinalize) {
     Vars.clear();
     Control.clearMacros();
     MacroCallStack.clear();
+    Symbols.clear();
+    RegisterAliases.clear();
+    BasedFields.clear();
+    ExportedSymbols.clear();
+    ImportedSymbols.clear();
+    DefinedLabels.clear();
+    Areas.clear();
+    AreaOffsets.clear();
+    NextAreaUniqueID = 1;
     CurSection = nullptr;
     CurAreaName.clear();
+    CurAreaCanonicalKey.clear();
     CurAreaIsCode = true;
     CurAreaNoInit = false;
     CurAreaAlignLog2 = Opts.Is64Bit ? 3 : 2;
+    CurSectionSwitched = false;
     CurThumbMode = !Opts.Is64Bit && !Opts.UseArmMode;
     CurLocalScopeID = 1;
     CurRoutineName.clear();
@@ -835,6 +990,8 @@ bool ArmAsmParserImpl::Run(bool NoInitialTextSection, bool NoFinalize) {
     CurProcName.clear();
     PendingData.reset();
     LastEmitSym = nullptr;
+    LastEmitSize = 0;
+    CurLinePCSym = nullptr;
     DebugInfo.reset();
 
     if (!Pass1) {
@@ -848,11 +1005,30 @@ bool ArmAsmParserImpl::Run(bool NoInitialTextSection, bool NoFinalize) {
 
     Control.executeMainBuffer(MainBuf->getBuffer(), MainFile);
     flushPendingData();
-    if (!Pass1) {
+    if (Pass1) {
+      // Refine forward Thumb-2 branch sizes now that Pass1LabelLocations is
+      // complete for the entire translation unit.
+      for (const Pass1BranchInfo &B : Pass1PendingBranches) {
+        int64_t MinDisp = B.IsCond ? -256 : -2048;
+        int64_t MaxDisp = B.IsCond ? 254 : 2046;
+        auto TgtIt = Pass1LabelLocations.find(B.TargetName);
+        if (TgtIt == Pass1LabelLocations.end() ||
+            TgtIt->second.AreaKey != B.AreaKey ||
+            Pass1ExportedSymbols.contains(B.TargetName)) {
+          SymbolSizes[B.LabelName] = 4;
+        } else {
+          int64_t Disp = static_cast<int64_t>(TgtIt->second.Offset) -
+                         static_cast<int64_t>(B.Offset) - 4;
+          SymbolSizes[B.LabelName] = (Disp < MinDisp || Disp > MaxDisp) ? 4 : 2;
+        }
+      }
+    } else {
       getTargetParser().onEndOfFile();
+      if (MCTargetStreamer *TS = Out.getTargetStreamer())
+        TS->emitConstantPools();
       if (DebugInfo && !HadError)
         DebugInfo->emit([this](unsigned Code, const Twine &Msg) {
-          emitArmWarning(Code, Msg);
+          emitArmError(Code, Msg);
         });
     }
   };
@@ -865,20 +1041,19 @@ bool ArmAsmParserImpl::Run(bool NoInitialTextSection, bool NoFinalize) {
   // Pass 2: execute control flow and emit to MCStreamer.
   RunSinglePass(/*Pass1=*/false);
 
-  if (!ReachedEnd && !HadError)
+  if (!ReachedEnd && !HadError && !Ctx.hadError())
     emitArmWarning(4002, "missing END directive at end of file");
 
-  if (!NoFinalize && !HadError)
+  if (!NoFinalize && !HadError && !Ctx.hadError())
     Out.finish();
 
-  return HadError;
+  return HadError || Ctx.hadError();
 }
 
 MCArmAsmParser *llvm::createMCArmAsmParser(SourceMgr &SM, MCContext &Ctx,
                                            MCStreamer &Out,
                                            const MCAsmInfo &MAI,
                                            const ArmAsmParserOptions &Opts,
-                                           unsigned CB,
                                            const MCInstrInfo *MCII) {
   return new ArmAsmParserImpl(SM, Ctx, Out, MAI, Opts, MCII);
 }
