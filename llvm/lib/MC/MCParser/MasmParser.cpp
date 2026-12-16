@@ -6679,7 +6679,10 @@ bool MasmParser::parseDirectiveElseIfidn(SMLoc DirectiveLoc, bool ExpectEqual,
 /// parseDirectiveElse
 /// ::= else
 bool MasmParser::parseDirectiveElse(SMLoc DirectiveLoc) {
-  if (parseEOL())
+  bool LastIgnoreState = !TheCondStack.empty() && TheCondStack.back().Ignore;
+  if (LastIgnoreState)
+    eatToEndOfStatement();
+  else if (parseEOL())
     return true;
 
   if (TheCondState.TheCond != AsmCond::IfCond &&
@@ -6687,9 +6690,6 @@ bool MasmParser::parseDirectiveElse(SMLoc DirectiveLoc) {
     return Error(DirectiveLoc, "Encountered an else that doesn't follow an if"
                                " or an elseif");
   TheCondState.TheCond = AsmCond::ElseCond;
-  bool LastIgnoreState = false;
-  if (!TheCondStack.empty())
-    LastIgnoreState = TheCondStack.back().Ignore;
   if (LastIgnoreState || TheCondState.CondMet)
     TheCondState.Ignore = true;
   else
@@ -6873,16 +6873,16 @@ bool MasmParser::parseDirectiveErrorIfe(SMLoc DirectiveLoc, bool ExpectZero) {
 /// parseDirectiveEndIf
 /// ::= .endif
 bool MasmParser::parseDirectiveEndIf(SMLoc DirectiveLoc) {
-  if (parseEOL())
-    return true;
-
   if ((TheCondState.TheCond == AsmCond::NoCond) || TheCondStack.empty())
     return Error(DirectiveLoc, "Encountered a .endif that doesn't follow "
                                "an .if or .else");
-  if (!TheCondStack.empty()) {
-    TheCondState = TheCondStack.back();
-    TheCondStack.pop_back();
-  }
+  if (TheCondState.Ignore)
+    eatToEndOfStatement();
+  else if (parseEOL())
+    return true;
+
+  TheCondState = TheCondStack.back();
+  TheCondStack.pop_back();
 
   return false;
 }
