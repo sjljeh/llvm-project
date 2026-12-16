@@ -30,6 +30,7 @@
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Dominators.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/InstrTypes.h"
 #include "llvm/IR/Instruction.h"
@@ -390,6 +391,9 @@ MemDepResult MemoryDependenceResults::getSimplePointerDependencyFrom(
     return I->mayReadOrWriteMemory();
   };
 
+  const bool IsAsyncEH =
+      BB->getParent()->hasPersonalityFn() && usesAsynchronousEH(*BB->getParent());
+
   // Walk backwards through the basic block, looking for dependencies.
   while (ScanIt != BB->begin()) {
     Instruction *Inst = &*--ScanIt;
@@ -399,6 +403,12 @@ MemDepResult MemoryDependenceResults::getSimplePointerDependencyFrom(
     --*Limit;
     if (!*Limit)
       return MemDepResult::getUnknown();
+
+    // Under asynchronous EH (/EHa / SEH), control can transfer into an EHPad
+    // from any faulting instruction in the protected region, so treat EHPads
+    // as memory clobbers to prevent forwarding pre-try stores into handlers.
+    if (IsAsyncEH && Inst->isEHPad())
+      return MemDepResult::getClobber(Inst);
 
     if (IntrinsicInst *II = dyn_cast<IntrinsicInst>(Inst)) {
       // If we reach a lifetime begin or end marker, then the query ends here

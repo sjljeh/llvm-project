@@ -7,11 +7,14 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/IR/EHPersonalities.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/raw_ostream.h"
@@ -125,6 +128,200 @@ EHPersonality llvm::getDefaultEHPersonality(const Triple &T) {
     return EHPersonality::GNU_C;
 }
 
+bool llvm::usesAsynchronousEH(const Function &F) {
+  if (F.hasFnAttribute("async-exceptions"))
+    return true;
+  const Module *M = F.getParent();
+  if (M->getModuleFlag("eh-asynch"))
+    return true;
+
+  if (!M->getFunction("llvm.seh.try.begin") &&
+      !M->getFunction("llvm.seh.try.end"))
+    return false;
+
+  for (const BasicBlock &BB : F) {
+    for (const Instruction &I : BB) {
+      const auto *CB = dyn_cast<CallBase>(&I);
+      const Function *Callee = CB ? CB->getCalledFunction() : nullptr;
+      if (Callee &&
+          (Callee->getIntrinsicID() == Intrinsic::seh_try_begin ||
+           Callee->getIntrinsicID() == Intrinsic::seh_try_end))
+        return true;
+    }
+  }
+  return false;
+}
+
+bool llvm::isSEHScopeBoundary(const Instruction &I) {
+  if (const auto *CB = dyn_cast<CallBase>(&I)) {
+    Intrinsic::ID ID = CB->getIntrinsicID();
+    return ID == Intrinsic::seh_scope_begin || ID == Intrinsic::seh_scope_end ||
+           ID == Intrinsic::seh_try_begin || ID == Intrinsic::seh_try_end;
+  }
+  return false;
+}
+
+bool llvm::mayFaultUnderAsyncEH(const Instruction &I) {
+  if (isa<LoadInst>(I) || isa<StoreInst>(I) || isa<AtomicRMWInst>(I) ||
+      isa<AtomicCmpXchgInst>(I))
+    return true;
+
+  switch (I.getOpcode()) {
+  case Instruction::SDiv:
+  case Instruction::UDiv:
+  case Instruction::SRem:
+  case Instruction::URem:
+  case Instruction::FDiv:
+  case Instruction::FRem:
+  case Instruction::FAdd:
+  case Instruction::FSub:
+  case Instruction::FMul:
+  case Instruction::FPToSI:
+  case Instruction::FPToUI:
+  case Instruction::FPTrunc:
+  case Instruction::FPExt:
+    return true;
+  default:
+    break;
+  }
+
+  if (const auto *CB = dyn_cast<CallBase>(&I)) {
+    if (const auto *II = dyn_cast<IntrinsicInst>(CB)) {
+      if (II->isAssumeLikeIntrinsic() || II->isLifetimeStartOrEnd())
+        return false;
+      switch (II->getIntrinsicID()) {
+      case Intrinsic::seh_try_begin:
+      case Intrinsic::seh_try_end:
+      case Intrinsic::seh_scope_begin:
+      case Intrinsic::seh_scope_end:
+      case Intrinsic::eh_typeid_for:
+      case Intrinsic::eh_recoverfp:
+      case Intrinsic::localaddress:
+      case Intrinsic::localrecover:
+      case Intrinsic::localescape:
+      case Intrinsic::invariant_start:
+      case Intrinsic::invariant_end:
+      case Intrinsic::annotation:
+      case Intrinsic::ptr_annotation:
+      case Intrinsic::var_annotation:
+      case Intrinsic::fake_use:
+      case Intrinsic::experimental_noalias_scope_decl:
+      case Intrinsic::donothing:
+        return false;
+      default:
+        break;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+void llvm::collectAsyncEHObservableBlocks(
+    const Function &F, SmallPtrSetImpl<const BasicBlock *> &Out) {
+  SmallVector<const BasicBlock *, 16> Worklist;
+  for (const BasicBlock &BB : F) {
+    if (BB.isEHPad() && Out.insert(&BB).second)
+      Worklist.push_back(&BB);
+  }
+  while (!Worklist.empty()) {
+    const BasicBlock *Cur = Worklist.pop_back_val();
+    for (const BasicBlock *Succ : successors(Cur)) {
+      if (Out.insert(Succ).second)
+        Worklist.push_back(Succ);
+    }
+  }
+}
+
+bool llvm::isAllocaObservableInAsyncEH(
+    const AllocaInst &AI,
+    const SmallPtrSetImpl<const BasicBlock *> &EHReachable) {
+  if (EHReachable.empty())
+    return false;
+
+  SmallVector<const Value *, 8> Worklist;
+  SmallPtrSet<const Value *, 16> Visited;
+  Worklist.push_back(&AI);
+  Visited.insert(&AI);
+
+  bool UsedInEHReachable = false;
+  unsigned NumWrites = 0;
+  const Instruction *OnlyWrite = nullptr;
+
+  while (!Worklist.empty()) {
+    const Value *V = Worklist.pop_back_val();
+    for (const Use &U : V->uses()) {
+      const auto *UI = dyn_cast<Instruction>(U.getUser());
+      if (!UI)
+        continue;
+      if (const auto *II = dyn_cast<IntrinsicInst>(UI)) {
+        if (II->isLifetimeStartOrEnd() || II->isAssumeLikeIntrinsic() ||
+            II->getIntrinsicID() == Intrinsic::fake_use)
+          continue;
+      }
+
+      if (EHReachable.contains(UI->getParent()))
+        UsedInEHReachable = true;
+
+      if (const auto *SI = dyn_cast<StoreInst>(UI)) {
+        if (SI->getPointerOperand() == V) {
+          ++NumWrites;
+          OnlyWrite = SI;
+        } else {
+          // Address stored into memory (escaped): an indirect load in
+          // EHReachable can observe modifications to this alloca.
+          return true;
+        }
+      } else if (isa<LoadInst>(UI)) {
+        // Pure read; does not modify or escape.
+      } else if (isa<GetElementPtrInst>(UI) || isa<BitCastInst>(UI) ||
+                 isa<AddrSpaceCastInst>(UI) || isa<PHINode>(UI) ||
+                 isa<SelectInst>(UI)) {
+        if (Visited.insert(UI).second)
+          Worklist.push_back(UI);
+      } else if (const auto *MI = dyn_cast<MemIntrinsic>(UI)) {
+        if (MI->getRawDest() == V) {
+          ++NumWrites;
+          OnlyWrite = MI;
+        }
+      } else if (isa<AtomicRMWInst>(UI) || isa<AtomicCmpXchgInst>(UI)) {
+        if (U.getOperandNo() == 0) {
+          ++NumWrites;
+          OnlyWrite = UI;
+        } else {
+          return true;
+        }
+      } else if (const auto *CB = dyn_cast<CallBase>(UI)) {
+        // If the call can capture the address, EHReachable may observe it
+        // indirectly. Even if nocapture, a non-readonly call can modify it.
+        if (!CB->isDataOperand(&U) ||
+            !CB->doesNotCapture(CB->getDataOperandNo(&U)))
+          return true;
+        if (!CB->onlyReadsMemory(CB->getDataOperandNo(&U))) {
+          ++NumWrites;
+          OnlyWrite = CB;
+        }
+      } else {
+        // ptrtoint, etc.: conservatively treat as escaping into EHReachable.
+        return true;
+      }
+    }
+  }
+
+  if (!UsedInEHReachable || NumWrites == 0)
+    return false;
+
+  // A non-escaping alloca written only once by a simple store in the entry
+  // block (e.g. an unpromoted parameter spill) has a single invariant value
+  // before any in-function EH scope can begin, so it can safely be promoted.
+  if (NumWrites == 1 && OnlyWrite && isa<StoreInst>(OnlyWrite) &&
+      OnlyWrite->getParent() == &AI.getFunction()->getEntryBlock() &&
+      !EHReachable.contains(OnlyWrite->getParent()))
+    return false;
+
+  return true;
+}
+
 bool llvm::canSimplifyInvokeNoUnwind(const Function *F) {
   EHPersonality Personality = classifyEHPersonality(F->getPersonalityFn());
   // We can't simplify any invokes to nounwind functions if the personality
@@ -132,9 +329,7 @@ bool llvm::canSimplifyInvokeNoUnwind(const Function *F) {
   // implies that the function does not throw synchronous exceptions.
 
   // Cannot simplify CXX Personality under AsynchEH
-  const llvm::Module *M = (const llvm::Module *)F->getParent();
-  bool EHa = M->getModuleFlag("eh-asynch");
-  return !EHa && !isAsynchronousEHPersonality(Personality);
+  return !usesAsynchronousEH(*F) && !isAsynchronousEHPersonality(Personality);
 }
 
 DenseMap<BasicBlock *, ColorVector> llvm::colorEHFunclets(Function &F) {
