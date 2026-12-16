@@ -725,6 +725,9 @@ Makes programs 10x faster by doing Special New Thing.
 * `llvm-mt` now supports `@` response files and multiple manifest files
   following a single `-manifest` option.
 
+* `llvm-mt` now supports cross-platform `-inputresource:<file>[;[#]id]` to
+  extract `RT_MANIFEST` resources from PE/COFF files.
+
 ### Changes to LLDB
 
 * `platform.plugin.wasm.runtime-args` now precede the port argument on the Wasm
