@@ -5465,18 +5465,32 @@ bool MasmParser::parseDirectiveComm(bool IsLocal) {
 ///              [[text]]
 ///              [[text]] delimiter [[text]]
 bool MasmParser::parseDirectiveComment(SMLoc DirectiveLoc) {
-  std::string FirstLine = parseStringTo(AsmToken::EndOfStatement);
-  size_t DelimiterEnd = FirstLine.find_first_of("\b\t\v\f\r\x1A ");
-  assert(DelimiterEnd != std::string::npos);
-  StringRef Delimiter = StringRef(FirstLine).take_front(DelimiterEnd);
-  if (Delimiter.empty())
+  StringRef CurBuf = SrcMgr.getMemoryBuffer(CurBuffer)->getBuffer();
+  const char *Ptr = getTok().getLoc().getPointer();
+  if (Ptr < CurBuf.begin() || Ptr >= CurBuf.end())
     return Error(DirectiveLoc, "no delimiter in 'comment' directive");
-  do {
-    if (getTok().is(AsmToken::Eof))
-      return Error(DirectiveLoc, "unmatched delimiter in 'comment' directive");
-    Lex();  // eat end of statement
-  } while (
-      !StringRef(parseStringTo(AsmToken::EndOfStatement)).contains(Delimiter));
+
+  while (Ptr < CurBuf.end() && (*Ptr == ' ' || *Ptr == '\t'))
+    ++Ptr;
+  if (Ptr >= CurBuf.end() || *Ptr == '\n' || *Ptr == '\r' || *Ptr == '\0')
+    return Error(DirectiveLoc, "no delimiter in 'comment' directive");
+
+  const char Delimiter = *Ptr++;
+  while (Ptr < CurBuf.end() && *Ptr != Delimiter)
+    ++Ptr;
+  if (Ptr >= CurBuf.end())
+    return Error(DirectiveLoc, "unmatched delimiter in 'comment' directive");
+
+  // Consume the closing delimiter and any remaining text on the closing line.
+  ++Ptr;
+  while (Ptr < CurBuf.end() && *Ptr != '\n' && *Ptr != '\r')
+    ++Ptr;
+
+  jumpToLoc(SMLoc::getFromPointer(Ptr), CurBuffer,
+            EndStatementAtEOFStack.back());
+  Lexer.Lex();
+  if (getTok().is(AsmToken::Eof))
+    return false;
   return parseEOL();
 }
 
