@@ -3193,6 +3193,35 @@ CIRGenFunction::emitX86BuiltinExpr(unsigned builtinID, const CallExpr *expr) {
   case X86::BI__writeeflags:
   case X86::BI__readmsr:
   case X86::BI__writemsr:
+  case X86::BI_InterlockedAddLargeStatistic:
+  case X86::BI__nop:
+  case X86::BI__ll_lshift:
+  case X86::BI__ll_rshift:
+  case X86::BI__ull_rshift:
+  case X86::BI__inbyte:
+  case X86::BI__inword:
+  case X86::BI__indword:
+  case X86::BI__inbytestring:
+  case X86::BI__inwordstring:
+  case X86::BI__indwordstring:
+  case X86::BI__outbyte:
+  case X86::BI__outword:
+  case X86::BI__outdword:
+  case X86::BI__outbytestring:
+  case X86::BI__outwordstring:
+  case X86::BI__outdwordstring:
+  case X86::BI__movsb:
+  case X86::BI__movsw:
+  case X86::BI__movsd:
+  case X86::BI__movsq:
+  case X86::BI__stosw:
+  case X86::BI__stosd:
+  case X86::BI__stosq:
+  case X86::BI__addgsdword:
+  case X86::BI__writefsbyte:
+  case X86::BI__writefsword:
+  case X86::BI__writefsdword:
+  case X86::BI__writefsqword:
   case X86::BI__readfsbyte:
   case X86::BI__readfsword:
   case X86::BI__readfsdword:

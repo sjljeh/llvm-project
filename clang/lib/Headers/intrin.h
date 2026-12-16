@@ -146,8 +146,10 @@ unsigned char __cdecl _bittestandreset(long *, long);
 unsigned char __cdecl _bittestandset(long *, long);
 void __cdecl _disable(void);
 void __cdecl _enable(void);
+#ifdef __i386__
 long __cdecl _InterlockedAddLargeStatistic(__int64 volatile *_Addend,
                                            long _Value);
+#endif
 unsigned char __cdecl _interlockedbittestandreset(long volatile *, long);
 unsigned char __cdecl _interlockedbittestandset(long volatile *, long);
 void *__cdecl _InterlockedCompareExchangePointer_HLEAcquire(void *volatile *,
@@ -249,6 +251,7 @@ __int64 __cdecl _mul128(__int64, __int64, __int64 *);
 \*----------------------------------------------------------------------------*/
 
 #if defined(__i386__) || (defined(__x86_64__) && !defined(__arm64ec__))
+#if !__has_builtin(__movsb)
 static __inline__ void __DEFAULT_FN_ATTRS __movsb(unsigned char *__dst,
                                                   unsigned char const *__src,
                                                   size_t __n) {
@@ -317,7 +320,9 @@ static __inline__ void __DEFAULT_FN_ATTRS __stosw(unsigned short *__dst,
                        : "memory");
 }
 #endif
+#endif
 #if defined(__x86_64__) && !defined(__arm64ec__)
+#if !__has_builtin(__movsq)
 static __inline__ void __DEFAULT_FN_ATTRS __movsq(
     unsigned long long *__dst, unsigned long long const *__src, size_t __n) {
   __asm__ __volatile__("rep movsq"
@@ -332,6 +337,7 @@ static __inline__ void __DEFAULT_FN_ATTRS __stosq(unsigned __int64 *__dst,
                        : "memory");
 }
 #endif
+#endif
 
 /*----------------------------------------------------------------------------*\
 |* Misc
@@ -343,6 +349,7 @@ static __inline__ void __DEFAULT_FN_ATTRS __halt(void) {
 }
 #endif
 
+#if !__has_builtin(__inbyte)
 static __inline__ unsigned char __inbyte(unsigned short port) {
   unsigned char ret;
   __asm__ __volatile__("inb %w1, %b0" : "=a"(ret) : "Nd"(port));
@@ -373,8 +380,10 @@ static __inline__ void __outdword(unsigned short port, unsigned long data) {
   __asm__ __volatile__("outl %k0, %w1" : : "a"(data), "Nd"(port));
 }
 #endif
+#endif
 
-#if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__)
+#if (defined(__i386__) || defined(__x86_64__) || defined(__aarch64__)) &&      \
+    (!__has_builtin(__nop))
 static __inline__ void __DEFAULT_FN_ATTRS __nop(void) {
   __asm__ volatile("nop");
 }
