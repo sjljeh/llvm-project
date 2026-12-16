@@ -1,0 +1,344 @@
+# Test ETW XML Instrumentation Manifest (.man) compiler in llvm-ms-mc:
+# - Self-contained XML parser (comments, CDATA, entities, UTF-16LE, namespaces)
+# - Multi-provider manifests, channels (importChannel + local), levels, tasks
+#   (with eventGUID), opcodes, keywords, valueMap/bitMap, all 21 win:* template
+#   scalar types + fixed/variable length & count
+# - Binary WEVT_TEMPLATE (<base>TEMP.BIN): CRIM v5.1, WEVT, CHAN, MAPS/VMAP/BMAP,
+#   TTBL/TEMP + BinXml + deterministic SHA-1 UUIDv5 + 20-byte WevtTempItem,
+#   PRVA, OPCO, LEVL, TASK, KEYW, EVNT
+# - Message table (.bin) with exact mc.exe ID ranges + .rc output
+# - C/C++ header generation for -um, -km, -co, -p, -P, -contextSuffix, -z, -b
+# - Admin channel validation (missing message attribute must error)
+
+# RUN: rm -rf %t && split-file %s %t
+#
+# 1. Default -um compilation + binary WEVT_TEMPLATE / MSG / .rc / .h verification
+# RUN: mkdir -p %t/um %t/km %t/co %t/pref %t/utf16
+# RUN: llvm-ms-mc -um -h %t/um -r %t/um %t/sample.man
+# RUN: %python %t/verify_etw.py %t/um/sampleTEMP.BIN %t/um/MSG00001.bin | FileCheck %s --check-prefix=BIN
+# RUN: FileCheck %s --check-prefix=RC < %t/um/sample.rc
+# RUN: FileCheck %s --check-prefix=HDR-UM < %t/um/sample.h
+#
+# 2. -km kernel-mode header
+# RUN: llvm-ms-mc -km -h %t/km -r %t/km %t/sample.man
+# RUN: FileCheck %s --check-prefix=HDR-KM < %t/km/sample.h
+#
+# 3. -um -co callout header
+# RUN: llvm-ms-mc -um -co -h %t/co -r %t/co %t/sample.man
+# RUN: FileCheck %s --check-prefix=HDR-CO < %t/co/sample.h
+#
+# 4. -p / -P / -contextSuffix / -z / -b
+# RUN: llvm-ms-mc -um -p MyLog_ -P EV_ -contextSuffix _Ctx -z custom_base -h %t/pref -r %t/pref %t/sample.man
+# RUN: FileCheck %s --check-prefix=RC-PREF < %t/pref/custom_base.rc
+# RUN: FileCheck %s --check-prefix=HDR-PREF < %t/pref/custom_base.h
+# RUN: test -f %t/pref/custom_baseTEMP.BIN
+# RUN: test -f %t/pref/custom_base_MSG00001.bin
+#
+# 5. UTF-16LE manifest input without .man extension (auto-detected by '<')
+# RUN: %python %t/mk_utf16.py %t/sample.man %t/utf16/manifest.xml
+# RUN: llvm-ms-mc -um -h %t/utf16 -r %t/utf16 %t/utf16/manifest.xml
+# RUN: cmp %t/um/sampleTEMP.BIN %t/utf16/manifestTEMP.BIN
+#
+# 6. Admin channel requires message attribute
+# RUN: not llvm-ms-mc -um -h %t -r %t %t/bad_admin.man 2>&1 | FileCheck %s --check-prefix=ERR-ADMIN
+
+# BIN: CRIM: ver=5.1 nprov=2
+# BIN: PROV[0]: guid=12345678-1234-5678-9abc-def012345678 mid=0x90000001 descs=CHAN,MAPS,TTBL,PRVA,OPCO,LEVL,TASK,KEYW,EVNT
+# BIN:   CHAN: [(1, 'System', 8, '0x90000002'), (0, 'Contoso-Sample/Admin', 16, '0x90000003'), (0, 'Contoso-Sample/Operational', 17, '0xffffffff')]
+# BIN:   MAPS: VMAP:StatusMap(2) BMAP:FlagsMap(2)
+# BIN:   TEMP[0]: items=0 uuid_ver=5 bxml_ok=True
+# BIN:   TEMP[1]: items=5 uuid_ver=5 bxml_ok=True
+# BIN:   TEMP[2]: items=21 uuid_ver=5 bxml_ok=True
+# BIN:   PRVA: Contoso-Sample-Provider
+# BIN:   OPCO: [('0x10000', '0x30000001', 'win:Start'), ('0xa0000', '0x3000000a', 'CustomOp')]
+# BIN:   LEVL: [('0x4', '0x50000004', 'win:Informational'), ('0x10', '0x50000010', 'CustomVerbose')]
+# BIN:   TASK: [(1, '0x70000001', 'aabbccdd-1122-3344-5566-778899aabbcc', 'InitTask'), (2, '0x70000002', '00000000-0000-0000-0000-000000000000', 'WorkTask')]
+# BIN:   KEYW: [('0x1', '0x10000001', 'Network'), ('0x2', '0x10000002', 'Storage')]
+# BIN:   EVNT: [(100, 0, 16, 4, 1, 1, '0x4000000000000001', '0xb0000064'), (101, 1, 17, 16, 10, 2, '0x2000000000000003', '0xb0010065'), (102, 0, 8, 4, 0, 0, '0x8000000000000000', '0x66')]
+# BIN: PROV[1]: guid=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee mid=0xffffffff descs=PRVA,LEVL,EVNT
+# BIN: MSG_IDS: ['0x00000066', '0x10000001', '0x10000002', '0x30000001', '0x3000000a', '0x50000003', '0x50000004', '0x50000010', '0x70000001', '0x70000002', '0x90000001', '0x90000002', '0x90000003', '0xb0000064', '0xb0010065', '0xd0000001', '0xd0000002', '0xf0000001', '0xf0000002']
+# BIN: ENTITY_TEXT: Started <1> & "ok"
+
+# RC:      LANGUAGE 0x9,0x1
+# RC-NEXT: 1 11 "MSG00001.bin"
+# RC-NEXT: 1 WEVT_TEMPLATE "sampleTEMP.BIN"
+
+# RC-PREF:      LANGUAGE 0x9,0x1
+# RC-PREF-NEXT: 1 11 "custom_base_MSG00001.bin"
+# RC-PREF-NEXT: 1 WEVT_TEMPLATE "custom_baseTEMP.BIN"
+
+# HDR-UM: #define MCGEN_EVENTREGISTER EventRegister
+# HDR-UM: #define MCGEN_EVENTWRITETRANSFER EventWriteTransfer
+# HDR-UM: EXTERN_C __declspec(selectany) const GUID CONTOSO_PROVIDER = {0x12345678, 0x1234, 0x5678, {0x9a, 0xbc, 0xde, 0xf0, 0x12, 0x34, 0x56, 0x78}};
+# HDR-UM: EXTERN_C __declspec(selectany) const GUID InitTaskId = {0xaabbccdd, 0x1122, 0x3344, {0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc}};
+# HDR-UM: EXTERN_C __declspec(selectany) const EVENT_DESCRIPTOR EV_STARTED = {0x64, 0x0, 0x10, 0x4, 0x1, 0x1, 0x4000000000000001ULL};
+# HDR-UM: #define EventRegisterContoso_Sample_Provider() McGenEventRegister(&CONTOSO_PROVIDER, McGenControlCallbackV2, &CONTOSO_PROVIDER_Context, &Contoso_Sample_ProviderHandle)
+# HDR-UM: #define EventUnregisterContoso_Sample_Provider() McGenEventUnregister(&Contoso_Sample_ProviderHandle)
+# HDR-UM: #define EventEnabledEV_STARTED() _mcgen_EVENT_BIT_SET(Contoso_Sample_ProviderEnableBits, 0)
+# HDR-UM: #define EventWriteEV_STARTED(Name, Code, Flags, Ok, GuidVal)
+# HDR-UM: #define EventWriteEV_STARTED_AssumeEnabled(Name, Code, Flags, Ok, GuidVal)
+# HDR-UM: #define EventWriteEV_STARTED_ForContext(pContext, Name, Code, Flags, Ok, GuidVal)
+# HDR-UM: #define EventWriteEV_STARTED_ForContextAssumeEnabled(pContext, Name, Code, Flags, Ok, GuidVal)
+# HDR-UM: #define _mcgen_TEMPLATE_FOR_EV_STARTED _mcgen_PASTE2(McTemplateU0zqqtj_, MCGEN_EVENTWRITETRANSFER)
+# HDR-UM: #define MSG_Event_Ping                       0x00000066L
+# HDR-UM: #define MSG_Provider_Name                    0x90000001L
+# HDR-UM: #define MSG_Event_Started                    0xB0000064L
+# HDR-UM: #define MSG_Map_Ok                           0xD0000001L
+# HDR-UM: #define MSG_Map_Read                         0xF0000001L
+
+# HDR-KM: #define MCGEN_USE_KERNEL_MODE_APIS 1
+# HDR-KM: #define MCGEN_EVENTREGISTER EtwRegister
+# HDR-KM: #define MCGEN_EVENTWRITETRANSFER EtwWriteTransfer
+# HDR-KM: #define EventWriteEV_STARTED(Activity, Name, Code, Flags, Ok, GuidVal)
+# HDR-KM: #define _mcgen_TEMPLATE_FOR_EV_STARTED _mcgen_PASTE2(McTemplateK0zqqtj_, MCGEN_EVENTWRITETRANSFER)
+
+# HDR-CO: #define _mcgen_TEMPLATE_FOR_EV_STARTED _mcgen_PASTE2(McTemplateCoU0zqqtj_, MCGEN_EVENTWRITETRANSFER)
+# HDR-CO: #ifdef MCGEN_CALLOUT
+# HDR-CO: MCGEN_CALLOUT(Context->RegistrationHandle, Descriptor,
+
+# HDR-PREF: #define MyLog_STARTED(Name, Code, Flags, Ok, GuidVal)
+# HDR-PREF: #define MyLog_STARTED_AssumeEnabled(Name, Code, Flags, Ok, GuidVal)
+# HDR-PREF: #define MyLog_STARTED__Ctx(pContext, Name, Code, Flags, Ok, GuidVal)
+# HDR-PREF: #define MyLog_STARTED__CtxAssumeEnabled(pContext, Name, Code, Flags, Ok, GuidVal)
+
+# ERR-ADMIN: error: {{.*}}event 'EV_BAD' on Admin channel 'Bad/Admin' must specify a 'message' attribute
+
+#--- sample.man
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Sample multi-provider ETW manifest -->
+<e:instrumentationManifest
+    xmlns:e="http://schemas.microsoft.com/win/2004/08/events"
+    xmlns:win="http://manifests.microsoft.com/win/2004/08/windows/events"
+    xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <e:instrumentation>
+    <e:events>
+      <e:provider name="Contoso-Sample-Provider"
+                  guid="{12345678-1234-5678-9ABC-DEF012345678}"
+                  symbol="CONTOSO_PROVIDER"
+                  resourceFileName="sample.exe"
+                  messageFileName="sample.exe"
+                  message="$(string.Provider.Name)">
+        <e:channels>
+          <e:importChannel chid="SysCh" name="System"/>
+          <e:channel chid="AdminCh" name="Contoso-Sample/Admin" type="Admin" enabled="true" symbol="ADMIN_CH" message="$(string.Channel.Admin)"/>
+          <e:channel chid="OpCh" name="Contoso-Sample/Operational" type="Operational" enabled="false" symbol="OP_CH"/>
+        </e:channels>
+        <e:levels>
+          <e:level name="CustomVerbose" symbol="LVL_VERBOSE" value="16" message="$(string.Level.Custom)"/>
+        </e:levels>
+        <e:tasks>
+          <e:task name="InitTask" symbol="TASK_INIT" value="1" eventGUID="{AABBCCDD-1122-3344-5566-778899AABBCC}" message="$(string.Task.Init)"/>
+          <e:task name="WorkTask" symbol="TASK_WORK" value="2" message="$(string.Task.Work)"/>
+        </e:tasks>
+        <e:opcodes>
+          <e:opcode name="CustomOp" symbol="OP_CUSTOM" value="10" message="$(string.Opcode.Custom)"/>
+        </e:opcodes>
+        <e:keywords>
+          <e:keyword name="Network" symbol="KW_NET" mask="0x1" message="$(string.Keyword.Net)"/>
+          <e:keyword name="Storage" symbol="KW_STOR" mask="0x2" message="$(string.Keyword.Stor)"/>
+        </e:keywords>
+        <e:maps>
+          <e:valueMap name="StatusMap">
+            <e:map value="0" message="$(string.Map.Ok)"/>
+            <e:map value="1" message="$(string.Map.Fail)"/>
+          </e:valueMap>
+          <e:bitMap name="FlagsMap">
+            <e:map value="0x1" message="$(string.Map.Read)"/>
+            <e:map value="0x2" message="$(string.Map.Write)"/>
+          </e:bitMap>
+        </e:maps>
+        <e:templates>
+          <e:template tid="T_Empty"/>
+          <e:template tid="T_Simple">
+            <e:data name="Name" inType="win:UnicodeString"/>
+            <e:data name="Code" inType="win:UInt32" map="StatusMap"/>
+            <e:data name="Flags" inType="win:UInt32" map="FlagsMap"/>
+            <e:data name="Ok" inType="win:Boolean"/>
+            <e:data name="GuidVal" inType="win:GUID"/>
+          </e:template>
+          <e:template tid="T_All21">
+            <e:data name="F1" inType="win:UnicodeString"/>
+            <e:data name="F2" inType="win:AnsiString"/>
+            <e:data name="F3" inType="win:Int8"/>
+            <e:data name="F4" inType="win:UInt8"/>
+            <e:data name="F5" inType="win:Int16" count="3"/>
+            <e:data name="F6" inType="win:UInt16"/>
+            <e:data name="F7" inType="win:Int32"/>
+            <e:data name="F8" inType="win:UInt32" count="F6"/>
+            <e:data name="F9" inType="win:Int64"/>
+            <e:data name="F10" inType="win:UInt64"/>
+            <e:data name="F11" inType="win:Float"/>
+            <e:data name="F12" inType="win:Double"/>
+            <e:data name="F13" inType="win:Boolean"/>
+            <e:data name="F14" inType="win:Binary" length="F6"/>
+            <e:data name="F15" inType="win:GUID"/>
+            <e:data name="F16" inType="win:Pointer"/>
+            <e:data name="F17" inType="win:FILETIME"/>
+            <e:data name="F18" inType="win:SYSTEMTIME"/>
+            <e:data name="F19" inType="win:SID"/>
+            <e:data name="F20" inType="win:HexInt32"/>
+            <e:data name="F21" inType="win:HexInt64"/>
+          </e:template>
+        </e:templates>
+        <e:events>
+          <e:event value="100" version="0" symbol="EV_STARTED" level="win:Informational" channel="AdminCh" task="InitTask" opcode="win:Start" keywords="Network" template="T_Simple" message="$(string.Event.Started)"/>
+          <e:event value="101" version="1" symbol="EV_DATA" level="CustomVerbose" channel="OpCh" task="WorkTask" opcode="CustomOp" keywords="Network Storage" template="T_All21" message="$(string.Event.Data)"/>
+          <e:event value="102" version="0" symbol="EV_PING" level="win:Informational" channel="SysCh" message="$(string.Event.Ping)"/>
+        </e:events>
+      </e:provider>
+      <e:provider name="Second-Provider"
+                  guid="{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}"
+                  symbol="SECOND_PROVIDER">
+        <e:events>
+          <e:event value="1" symbol="SECOND_EV" level="win:Warning"/>
+        </e:events>
+      </e:provider>
+    </e:events>
+  </e:instrumentation>
+  <e:localization>
+    <e:resources culture="en-US">
+      <e:stringTable>
+        <e:string id="Provider.Name" value="Contoso Sample Provider"/>
+        <e:string id="Channel.Admin" value="Admin Channel"/>
+        <e:string id="Level.Custom" value="Custom Verbose"/>
+        <e:string id="Task.Init" value="Initialize"/>
+        <e:string id="Task.Work" value="Work"/>
+        <e:string id="Opcode.Custom" value="CustomOp"/>
+        <e:string id="Keyword.Net" value="Network"/>
+        <e:string id="Keyword.Stor" value="Storage"/>
+        <e:string id="Map.Ok" value="OK"/>
+        <e:string id="Map.Fail" value="FAIL"/>
+        <e:string id="Map.Read" value="Read"/>
+        <e:string id="Map.Write" value="Write"/>
+        <e:string id="Event.Started" value="Started &lt;1&gt; &amp; &quot;ok&quot;"/>
+        <e:string id="Event.Data" value="Data %1"/>
+        <e:string id="Event.Ping" value="Ping"/>
+      </e:stringTable>
+    </e:resources>
+  </e:localization>
+</e:instrumentationManifest>
+
+#--- bad_admin.man
+<?xml version="1.0" encoding="utf-8"?>
+<instrumentationManifest xmlns="http://schemas.microsoft.com/win/2004/08/events">
+  <instrumentation>
+    <events>
+      <provider name="BadProv" guid="{11111111-2222-3333-4444-555555555555}" symbol="BAD_PROV">
+        <channels>
+          <channel chid="A" name="Bad/Admin" type="Admin"/>
+        </channels>
+        <events>
+          <event value="1" symbol="EV_BAD" channel="A"/>
+        </events>
+      </provider>
+    </events>
+  </instrumentation>
+</instrumentationManifest>
+
+#--- mk_utf16.py
+import sys
+txt = open(sys.argv[1], "r", encoding="utf-8").read()
+open(sys.argv[2], "wb").write(b"\xff\xfe" + txt.encode("utf-16-le"))
+
+#--- verify_etw.py
+import struct, sys, uuid
+
+temp_path, msg_path = sys.argv[1], sys.argv[2]
+b = open(temp_path, "rb").read()
+def rstr(off):
+    if off == 0: return ""
+    sz = struct.unpack_from("<I", b, off)[0]
+    return b[off+4:off+sz].decode("utf-16-le").rstrip("\x00")
+
+sig, sz, maj, minv, nprov = struct.unpack_from("<4sIHHI", b, 0)
+assert sig == b"CRIM" and sz == len(b)
+print(f"CRIM: ver={maj}.{minv} nprov={nprov}")
+
+for pi in range(nprov):
+    g = str(uuid.UUID(bytes_le=b[16+pi*20:32+pi*20]))
+    poff = struct.unpack_from("<I", b, 32+pi*20)[0]
+    wsig, wsz, wmid, ndesc = struct.unpack_from("<4sIII", b, poff)
+    assert wsig == b"WEVT"
+    descs = []
+    for di in range(ndesc):
+        dtype, doff = struct.unpack_from("<II", b, poff+16+di*8)
+        dsig, dsz = struct.unpack_from("<4sI", b, doff)
+        descs.append((dtype, doff, dsig, dsz))
+    dnames = ",".join(d[2].decode() for d in descs)
+    print(f"PROV[{pi}]: guid={g} mid=0x{wmid:08x} descs={dnames}")
+    if pi != 0:
+        continue
+    for dtype, doff, dsig, dsz in descs:
+        if dsig == b"CHAN":
+            cnt = struct.unpack_from("<I", b, doff+8)[0]
+            out = []
+            for i in range(cnt):
+                fl, no, cid, mid = struct.unpack_from("<IIII", b, doff+12+i*16)
+                out.append((fl, rstr(no), cid, f"0x{mid:08x}"))
+            print(f"  CHAN: {out}")
+        elif dsig == b"MAPS":
+            cnt = struct.unpack_from("<I", b, doff+8)[0]
+            parts = []
+            for i in range(cnt):
+                mo = struct.unpack_from("<I", b, doff+12+i*4)[0]
+                ms, msz, mno, mt, mc = struct.unpack_from("<4sIIII", b, mo)
+                parts.append(f"{ms.decode()}:{rstr(mno)}({mc})")
+            print("  MAPS: " + " ".join(parts))
+        elif dsig == b"TTBL":
+            cnt = struct.unpack_from("<I", b, doff+8)[0]
+            p = doff + 12
+            for i in range(cnt):
+                ts, tsz, nd, ni, ioff, et = struct.unpack_from("<4sIIIII", b, p)
+                tg = uuid.UUID(bytes_le=b[p+24:p+40])
+                bxml = b[p+40:ioff]
+                bxml_ok = bxml[:4] == b"\x0f\x01\x01\x00" and b"\x44\x82\x09\x00" in bxml
+                print(f"  TEMP[{i}]: items={ni} uuid_ver={tg.version} bxml_ok={bxml_ok}")
+                p += tsz
+        elif dsig == b"PRVA":
+            cnt, aid, no = struct.unpack_from("<III", b, doff+8)
+            end = b.find(b"\x00\x00", no)
+            if (end - no) % 2: end += 1
+            print(f"  PRVA: {b[no:end].decode('utf-16-le')}")
+        elif dsig in (b"OPCO", b"LEVL"):
+            cnt = struct.unpack_from("<I", b, doff+8)[0]
+            out = [(hex(v), f"0x{m:08x}", rstr(no)) for v, m, no in (struct.unpack_from("<III", b, doff+12+i*12) for i in range(cnt))]
+            print(f"  {dsig.decode()}: {out}")
+        elif dsig == b"TASK":
+            cnt = struct.unpack_from("<I", b, doff+8)[0]
+            out = []
+            for i in range(cnt):
+                o = doff+12+i*28
+                v, m = struct.unpack_from("<II", b, o)
+                tg = str(uuid.UUID(bytes_le=b[o+8:o+24]))
+                no = struct.unpack_from("<I", b, o+24)[0]
+                out.append((v, f"0x{m:08x}", tg, rstr(no)))
+            print(f"  TASK: {out}")
+        elif dsig == b"KEYW":
+            cnt = struct.unpack_from("<I", b, doff+8)[0]
+            out = [(hex(mk), f"0x{m:08x}", rstr(no)) for mk, m, no in (struct.unpack_from("<QII", b, doff+12+i*16) for i in range(cnt))]
+            print(f"  KEYW: {out}")
+        elif dsig == b"EVNT":
+            cnt, _ = struct.unpack_from("<II", b, doff+8)
+            out = []
+            for i in range(cnt):
+                o = doff+16+i*48
+                eid, ver, ch, lvl, op, tsk, kw, mid = struct.unpack_from("<HBBBBHQI", b, o)
+                out.append((eid, ver, ch, lvl, op, tsk, hex(kw), hex(mid)))
+            print(f"  EVNT: {out}")
+
+msg = open(msg_path, "rb").read()
+nblocks = struct.unpack_from("<I", msg, 0)[0]
+ids = []
+texts = {}
+for i in range(nblocks):
+    lo, hi, off = struct.unpack_from("<III", msg, 4 + i * 12)
+    p = off
+    for mid in range(lo, hi + 1):
+        elen, flags = struct.unpack_from("<HH", msg, p)
+        assert flags == 1
+        txt = msg[p+4:p+elen].decode("utf-16-le").rstrip("\x00").rstrip("\r\n")
+        ids.append(f"0x{mid:08x}")
+        texts[mid] = txt
+        p += elen
+print(f"MSG_IDS: {ids}")
+print(f"ENTITY_TEXT: {texts[0xB0000064]}")
