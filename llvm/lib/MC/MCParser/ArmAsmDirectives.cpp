@@ -1070,6 +1070,106 @@ bool handleField(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
   return false;
 }
 
+bool handleLtorg(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
+  if (!Args.trim().empty())
+    return P.emitArmError(2075, "LTORG directive does not take operands");
+
+  P.checkForValidSection();
+  P.emitLabelIfPresent(Label);
+
+  if (!P.IsPass1) {
+    P.ActiveLexerStorage = "\n";
+    P.getLexer().setBuffer(StringRef(P.ActiveLexerStorage), nullptr, true);
+    P.getLexer().Lex();
+    P.getTargetParser().parseDirective(
+        AsmToken(AsmToken::Identifier, ".ltorg"));
+  }
+  return false;
+}
+
+bool isBuiltinRegName(StringRef Name, bool Is64Bit) {
+  if (lookupArmAsmBuiltinRegConst(Name, Is64Bit))
+    return true;
+  std::string Lower = Name.lower();
+  StringRef R(Lower);
+  if (Is64Bit && R.size() >= 2 && R[0] == 'v') {
+    unsigned Num = 0;
+    if (!R.drop_front().getAsInteger(10, Num) && Num <= 31)
+      return true;
+  }
+  if (!Is64Bit && R.size() >= 2 && R[0] == 'p') {
+    unsigned Num = 0;
+    if (!R.drop_front().getAsInteger(10, Num) && Num <= 15)
+      return true;
+  }
+  return false;
+}
+
+bool handleRegAlias(ArmAsmParserImpl &P, StringRef Label, StringRef Op,
+                    StringRef Args, char RegClass, unsigned MaxNum) {
+  if (Label.empty())
+    return P.emitArmError(2075, Op + " directive requires a label");
+
+  StringRef AliasName = unquoteArmAsmIdentifier(Label);
+  if (AliasName.empty())
+    return P.emitArmError(2075, Op + " directive requires a label");
+
+  if (isBuiltinRegName(AliasName, P.Opts.Is64Bit))
+    return P.emitArmError(2026,
+                          "cannot redefine built-in register name: " +
+                              AliasName);
+
+  StringRef Rhs = Args.trim();
+  if (Rhs.empty())
+    return P.emitArmError(2075, "expected register or register number after " +
+                                    Op);
+
+  std::optional<unsigned> RegNum;
+  StringRef UnquotedRhs = unquoteArmAsmIdentifier(Rhs);
+  std::string LowerRhs = UnquotedRhs.lower();
+  StringRef LR(LowerRhs);
+
+  // 1. Check an existing register alias of the same register class.
+  if (auto Existing = P.lookUpRegisterAlias(UnquotedRhs)) {
+    if (Existing->Class != RegClass)
+      return P.emitArmError(2005, "register class mismatch for " + Op + ": " +
+                                      UnquotedRhs);
+    RegNum = Existing->Number;
+  }
+
+  // 2. Check a built-in register name matching this directive's class.
+  if (!RegNum) {
+    if (RegClass == 'r' && !P.Opts.Is64Bit) {
+      bool IsNonGprPrefix =
+          LR.size() >= 2 && isDigit(static_cast<unsigned char>(LR[1])) &&
+          (LR[0] == 's' || LR[0] == 'd' || LR[0] == 'q' || LR[0] == 'c');
+      if (!IsNonGprPrefix) {
+        if (auto N = lookupArmAsmBuiltinRegConst(LR, /*Is64Bit=*/false))
+          RegNum = static_cast<unsigned>(*N);
+      }
+    } else if (LR.size() >= 2 && LR[0] == RegClass) {
+      unsigned N = 0;
+      if (!LR.drop_front().getAsInteger(10, N) && N <= MaxNum)
+        RegNum = N;
+    }
+  }
+
+  // 3. Fall back to a constant arithmetic expression in [0, MaxNum].
+  if (!RegNum) {
+    int64_t Val = 0;
+    if (!evalConstInt(P, Rhs, Val))
+      return true;
+    if (Val < 0 || static_cast<uint64_t>(Val) > MaxNum)
+      return P.emitArmError(2209,
+                            "register number out of range for " + Op + ": " +
+                                Twine(Val));
+    RegNum = static_cast<unsigned>(Val);
+  }
+
+  P.RegisterAliases[AliasName] = {RegClass, *RegNum};
+  return false;
+}
+
 bool handleRout(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
   if (!Args.trim().empty())
     return P.emitArmError(2075, "ROUT directive does not take operands");
@@ -1189,6 +1289,38 @@ std::optional<bool> ArmAsmParserImpl::tryParseDirective(StringRef Label,
     return handleField(*this, Label, Args);
   if (U == "ROUT")
     return handleRout(*this, Label, Args);
+  if (U == "LTORG")
+    return handleLtorg(*this, Label, Args);
+
+  if (U == "RN") {
+    if (Opts.Is64Bit)
+      return emitArmError(2034, "RN directive is not valid on ARM64");
+    return handleRegAlias(*this, Label, Op, Args, 'r', 15);
+  }
+  if (U == "XN" || U == "WN") {
+    return emitArmError(2034, "unknown opcode: " + Op);
+  }
+  if (U == "SN")
+    return handleRegAlias(*this, Label, Op, Args, 's', 31);
+  if (U == "DN")
+    return handleRegAlias(*this, Label, Op, Args, 'd', 31);
+  if (U == "QN")
+    return handleRegAlias(*this, Label, Op, Args, 'q', Opts.Is64Bit ? 31 : 15);
+  if (U == "VN") {
+    if (!Opts.Is64Bit)
+      return emitArmError(2034, "VN directive is only valid on ARM64");
+    return handleRegAlias(*this, Label, Op, Args, 'v', 31);
+  }
+  if (U == "CN") {
+    if (Opts.Is64Bit)
+      return emitArmError(2034, "CN directive is not valid on ARM64");
+    return handleRegAlias(*this, Label, Op, Args, 'c', 15);
+  }
+  if (U == "CP") {
+    if (Opts.Is64Bit)
+      return emitArmError(2034, "CP directive is not valid on ARM64");
+    return handleRegAlias(*this, Label, Op, Args, 'p', 15);
+  }
 
   if (U == "DCB" || U == "=")
     return handleDcb(*this, Label, Args);

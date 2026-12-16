@@ -502,8 +502,8 @@ int llvm_armasm_main(int Argc, char **Argv, const llvm::ToolContext &) {
         TheTriple, Ctx, std::move(MAB), std::move(OW), std::move(CE), *STI));
   }
 
-  std::unique_ptr<MCArmAsmParser> Parser(
-      createMCArmAsmParser(SrcMgr, Ctx, *Str, *MAI, ParserOpts));
+  std::unique_ptr<MCArmAsmParser> Parser(createMCArmAsmParser(
+      SrcMgr, Ctx, *Str, *MAI, ParserOpts, /*CB=*/0, MCII.get()));
   std::unique_ptr<MCTargetAsmParser> TAP(
       TheTarget->createMCAsmParser(*STI, *Parser, *MCII));
   if (!TAP) {

@@ -1,0 +1,122 @@
+; RUN: split-file %s %t
+; RUN: llvm-armasm64 %t/arm64.asm -o %t/arm64.obj
+; RUN: llvm-readobj --sections --section-data %t/arm64.obj | FileCheck %s --check-prefix=ARM64
+; RUN: llvm-armasm %t/arm32.asm -o %t/arm32.obj
+; RUN: llvm-readobj --sections --section-data %t/arm32.obj | FileCheck %s --check-prefix=ARM32
+; RUN: not llvm-armasm64 %t/bad-rn64.asm -o %t/bad1.obj 2>&1 | FileCheck %s --check-prefix=ERR-RN64
+; RUN: not llvm-armasm64 %t/bad-xn64.asm -o %t/bad2.obj 2>&1 | FileCheck %s --check-prefix=ERR-XN64
+; RUN: not llvm-armasm %t/bad-vn32.asm -o %t/bad3.obj 2>&1 | FileCheck %s --check-prefix=ERR-VN32
+
+;--- arm64.asm
+    AREA |.text|, CODE, READONLY
+myv  VN v0
+myv2 VN 3
+mys  SN s1
+mys2 SN 5
+myd  DN d2
+myd2 DN 6
+myq  QN q4
+myq2 QN 7
+
+    EXPORT fn64
+fn64 PROC
+lbl_solo
+lbl_nop nop
+    ldr x0, =0x123456789ABCDEF0
+    ret
+    LTORG
+    ENDP
+
+    AREA |.rdata|, DATA, READONLY
+bdata DCB 1, 2, 3
+wdata DCW 10, 20
+    DCD ?lbl_solo
+    DCD ?lbl_nop
+    DCD ?bdata
+    DCD ?wdata
+    DCD :RCONST: mys2
+    DCD :RCONST: myd2
+    DCD :RCONST: myq2
+    END
+
+; ARM64:      Name: .text
+; ARM64:      SectionData (
+; ARM64:        F0DEBC9A 78563412
+; ARM64:      Name: .rdata
+; ARM64:      SectionData (
+; ARM64-NEXT:   0000: 01020300 0A001400 00000000 04000000
+; ARM64-NEXT:   0010: 03000000 04000000 05000000 06000000
+; ARM64-NEXT:   0020: 07000000
+; ARM64-NEXT: )
+
+;--- arm32.asm
+    AREA |.text|, CODE, READONLY
+myr  RN sp
+myr2 RN 4
+mys  SN s1
+myd  DN d2
+myq  QN q3
+myc  CN c5
+mycp CP p15
+
+    EXPORT fn32
+fn32 PROC
+lbl_t16   nop
+lbl_t32   nop.w
+lbl_mov   mov.w r0, #1
+lbl_mov16 movs r0, #1
+    ldr r0, =0x12345678
+    bx lr
+    LTORG
+    ENDP
+
+    AREA |.rdata|, DATA, READONLY
+    IF ?lbl_t16 == 2
+    DCD 0xAA
+    ELSE
+    DCD 0xBAD
+    ENDIF
+    IF ?lbl_t32 == 4
+    DCD 0xBB
+    ELSE
+    DCD 0xBAD
+    ENDIF
+    DCD ?lbl_t16
+    DCD ?lbl_t32
+    DCD ?lbl_mov
+    DCD ?lbl_mov16
+    DCD :RCONST: myr
+    DCD :RCONST: myr2
+    DCD :RCONST: myc
+    DCD :RCONST: mys
+    DCD :RCONST: myd
+    DCD :RCONST: myq
+    END
+
+; ARM32:      Name: .text
+; ARM32:      SectionData (
+; ARM32:        78563412
+; ARM32:      Name: .rdata
+; ARM32:      SectionData (
+; ARM32-NEXT:   0000: AA000000 BB000000 02000000 04000000
+; ARM32-NEXT:   0010: 04000000 02000000 0D000000 04000000
+; ARM32-NEXT:   0020: 05000000 01000000 02000000 03000000
+; ARM32-NEXT: )
+
+;--- bad-rn64.asm
+    AREA |.text|, CODE, READONLY
+foo RN x0
+    END
+; ERR-RN64: error A2034: RN directive is not valid on ARM64
+
+;--- bad-xn64.asm
+    AREA |.text|, CODE, READONLY
+foo XN x0
+    END
+; ERR-XN64: error A2034: unknown opcode: XN
+
+;--- bad-vn32.asm
+    AREA |.text|, CODE, READONLY
+foo VN v0
+    END
+; ERR-VN32: error A2034: VN directive is only valid on ARM64

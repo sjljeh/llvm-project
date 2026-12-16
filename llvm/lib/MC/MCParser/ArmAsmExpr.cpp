@@ -660,10 +660,11 @@ std::optional<int64_t> llvm::lookupArmAsmBuiltinRegConst(StringRef RegName,
   if (R == "pc")
     return 15;
   if (R.size() >= 2 &&
-      (R[0] == 'r' || R[0] == 's' || R[0] == 'd' || R[0] == 'q')) {
+      (R[0] == 'r' || R[0] == 's' || R[0] == 'd' || R[0] == 'q' ||
+       R[0] == 'c')) {
     unsigned Num = 0;
     if (!R.drop_front().getAsInteger(10, Num)) {
-      if (R[0] == 'r' && Num <= 15)
+      if ((R[0] == 'r' || R[0] == 'c') && Num <= 15)
         return static_cast<int64_t>(Num);
       if ((R[0] == 's' || R[0] == 'd') && Num <= 31)
         return static_cast<int64_t>(Num);

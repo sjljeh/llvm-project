@@ -14,6 +14,9 @@
 #include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCExpr.h"
+#include "llvm/MC/MCInst.h"
+#include "llvm/MC/MCInstrDesc.h"
+#include "llvm/MC/MCInstrInfo.h"
 #include "llvm/MC/MCParser/AsmLexer.h"
 #include "llvm/MC/MCParser/MCTargetAsmParser.h"
 #include "llvm/MC/MCSectionCOFF.h"
@@ -33,8 +36,9 @@ StringRef MCArmAsmParser::unquoteIdentifier(StringRef Name) {
 
 ArmAsmParserImpl::ArmAsmParserImpl(SourceMgr &SM, MCContext &Ctx,
                                    MCStreamer &Out, const MCAsmInfo &MAI,
-                                   const ArmAsmParserOptions &Options)
-    : MCArmAsmParser(Ctx, Out, SM, MAI), Opts(Options) {
+                                   const ArmAsmParserOptions &Options,
+                                   const MCInstrInfo *MCII)
+    : MCArmAsmParser(Ctx, Out, SM, MAI), Opts(Options), MCII(MCII) {
   CurThumbMode = !Opts.Is64Bit && !Opts.UseArmMode;
   for (unsigned W : Opts.IgnoredWarnings)
     IgnoredWarningSet.insert(W);
@@ -66,6 +70,8 @@ void ArmAsmParserImpl::printCallStack(raw_ostream &OS) {
 }
 
 bool ArmAsmParserImpl::emitArmError(unsigned Code, const Twine &Msg) {
+  if (SuppressDiagnostics)
+    return true;
   HadError = true;
   ++ErrorCount;
   raw_ostream &OS = diagStream();
@@ -80,6 +86,8 @@ bool ArmAsmParserImpl::emitArmError(unsigned Code, const Twine &Msg) {
 }
 
 bool ArmAsmParserImpl::emitArmWarning(unsigned Code, const Twine &Msg) {
+  if (SuppressDiagnostics)
+    return false;
   if (Opts.NoWarn || IgnoredWarningSet.contains(Code))
     return false;
   if (Opts.WarningsAsErrors)
@@ -105,6 +113,8 @@ void ArmAsmParserImpl::emitArmInfo(unsigned Level, const Twine &Msg) {
 }
 
 void ArmAsmParserImpl::Note(SMLoc L, const Twine &Msg, SMRange Range) {
+  if (SuppressDiagnostics)
+    return;
   raw_ostream &OS = diagStream();
   StringRef File = CurLoc.Filename.empty() ? StringRef(Opts.InputFilename)
                                            : StringRef(CurLoc.Filename);
@@ -216,6 +226,13 @@ ArmAsmExprContext ArmAsmParserImpl::makeExprContext(bool AllowSymbolic) {
     auto It = SymbolSizes.find(Name);
     if (It != SymbolSizes.end())
       return It->second;
+    return std::nullopt;
+  };
+  EC.LookupRegConst = [this](StringRef Name) -> std::optional<int64_t> {
+    auto It = RegisterAliases.find(unquoteArmAsmIdentifier(Name));
+    if (It != RegisterAliases.end() && It->second.Class != 'v' &&
+        It->second.Class != 'p')
+      return static_cast<int64_t>(It->second.Number);
     return std::nullopt;
   };
   EC.LookupLocalLabel = [this](StringRef Ref) -> std::optional<ArmAsmValue> {
@@ -601,12 +618,98 @@ void ArmAsmParserImpl::flushPendingData() {
     Out.emitValue(PD.Expr, PD.Width);
 }
 
+namespace {
+/// Lightweight MCStreamer used solely to sum encoded Thumb-2 instruction byte
+/// widths during Pass 1 `?label` evaluation without emitting into the real
+/// output streamer.
+class InstSizeProbeStreamer final : public MCStreamer {
+  const MCInstrInfo &MCII;
+
+public:
+  int64_t TotalBytes = 0;
+
+  InstSizeProbeStreamer(MCContext &Ctx, const MCInstrInfo &MCII)
+      : MCStreamer(Ctx), MCII(MCII) {}
+
+  bool emitSymbolAttribute(MCSymbol *, MCSymbolAttr) override { return true; }
+  void emitCommonSymbol(MCSymbol *, uint64_t, Align) override {}
+  void emitZerofill(MCSection *, MCSymbol *, uint64_t, Align, SMLoc) override {}
+  void emitInstruction(const MCInst &Inst, const MCSubtargetInfo &) override {
+    TotalBytes += MCII.get(Inst.getOpcode()).getSize();
+  }
+};
+} // namespace
+
+int64_t ArmAsmParserImpl::measureInstructionSize(StringRef Mnemonic,
+                                                 StringRef Operands) {
+  if (Mnemonic.equals_insensitive("ADRL") ||
+      (!Opts.Is64Bit && Mnemonic.equals_insensitive("MOV32")))
+    return 8;
+  if (Opts.Is64Bit || !CurThumbMode)
+    return 4;
+
+  // Thumb-2 mode: measure using MCInstrDesc::getSize() via a lightweight probe
+  // streamer so `?label` matches exact 16-bit vs 32-bit instruction widths
+  // (e.g. kxarmunw.h PROLOG_NOP checks `IF ?$__RunningLabel == 2`).
+  if (MCII && !Operands.contains('=')) {
+    std::string SavedBuf = ActiveLexerStorage;
+    bool SavedSuppress = SuppressDiagnostics;
+    bool SavedHadError = HadError;
+    unsigned SavedErrors = ErrorCount;
+    unsigned SavedWarnings = WarningCount;
+    SuppressDiagnostics = true;
+
+    ActiveLexerStorage = Mnemonic.str();
+    if (!Operands.empty()) {
+      ActiveLexerStorage.push_back(' ');
+      ActiveLexerStorage.append(Operands.data(), Operands.size());
+    }
+    ActiveLexerStorage.push_back('\n');
+
+    Lexer.setBuffer(StringRef(ActiveLexerStorage), nullptr,
+                    /*EndStatementAtEOF=*/true);
+    Lexer.Lex();
+
+    SMLoc IDLoc = getTok().getLoc();
+    ParseInstructionInfo Info;
+    SmallVector<std::unique_ptr<MCParsedAsmOperand>, 8> ParsedOperands;
+    StringRef Name;
+    int64_t Measured = 0;
+    if (!parseIdentifier(Name) &&
+        !getTargetParser().parseInstruction(Info, Name, IDLoc,
+                                            ParsedOperands)) {
+      InstSizeProbeStreamer Probe(Ctx, *MCII);
+      unsigned Opcode = 0;
+      uint64_t ErrorInfo = 0;
+      if (!getTargetParser().matchAndEmitInstruction(
+              IDLoc, Opcode, ParsedOperands, Probe, ErrorInfo,
+              /*MatchingInlineAsm=*/false))
+        Measured = Probe.TotalBytes;
+    }
+
+    SuppressDiagnostics = SavedSuppress;
+    HadError = SavedHadError;
+    ErrorCount = SavedErrors;
+    WarningCount = SavedWarnings;
+    ActiveLexerStorage = std::move(SavedBuf);
+    if (Measured > 0)
+      return Measured;
+  }
+
+  if (Mnemonic.ends_with_insensitive(".n"))
+    return 2;
+  return 4;
+}
+
 bool ArmAsmParserImpl::parseTargetInstruction(StringRef Label,
                                               StringRef Mnemonic,
                                               StringRef Operands) {
   if (!Label.empty()) {
     checkForValidSection();
     emitLabelIfPresent(Label);
+    if (!Mnemonic.empty())
+      SymbolSizes[unquoteArmAsmIdentifier(Label)] =
+          measureInstructionSize(Mnemonic, Operands);
   }
   if (Mnemonic.empty() || IsPass1)
     return false;
@@ -661,6 +764,7 @@ bool ArmAsmParserImpl::processExpandedLine(StringRef Label, StringRef Op,
     if (!Label.empty()) {
       checkForValidSection();
       emitLabelIfPresent(Label);
+      SymbolSizes.try_emplace(unquoteArmAsmIdentifier(Label), 0);
     }
     return false;
   }
@@ -694,6 +798,7 @@ bool ArmAsmParserImpl::Run(bool NoInitialTextSection, bool NoFinalize) {
     CurAreaIsCode = true;
     CurAreaNoInit = false;
     CurAreaAlignLog2 = Opts.Is64Bit ? 3 : 2;
+    CurThumbMode = !Opts.Is64Bit && !Opts.UseArmMode;
     CurLocalScopeID = 1;
     CurRoutineName.clear();
     CurMacroDepth = 0;
@@ -737,6 +842,7 @@ MCArmAsmParser *llvm::createMCArmAsmParser(SourceMgr &SM, MCContext &Ctx,
                                            MCStreamer &Out,
                                            const MCAsmInfo &MAI,
                                            const ArmAsmParserOptions &Opts,
-                                           unsigned CB) {
-  return new ArmAsmParserImpl(SM, Ctx, Out, MAI, Opts);
+                                           unsigned CB,
+                                           const MCInstrInfo *MCII) {
+  return new ArmAsmParserImpl(SM, Ctx, Out, MAI, Opts, MCII);
 }

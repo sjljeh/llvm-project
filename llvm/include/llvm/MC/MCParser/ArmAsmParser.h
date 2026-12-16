@@ -20,6 +20,8 @@
 
 namespace llvm {
 
+class MCInstrInfo;
+
 /// Target COFF machine selected for Microsoft ARMASM assembly.
 enum class ArmAsmMachine {
   ARM,
@@ -98,11 +100,10 @@ public:
 };
 
 /// Create an MCArmAsmParser instance for parsing Microsoft armasm/armasm64.
-LLVM_ABI MCArmAsmParser *createMCArmAsmParser(SourceMgr &SM, MCContext &Ctx,
-                                              MCStreamer &Out,
-                                              const MCAsmInfo &MAI,
-                                              const ArmAsmParserOptions &Opts,
-                                              unsigned CB = 0);
+LLVM_ABI MCArmAsmParser *
+createMCArmAsmParser(SourceMgr &SM, MCContext &Ctx, MCStreamer &Out,
+                     const MCAsmInfo &MAI, const ArmAsmParserOptions &Opts,
+                     unsigned CB = 0, const MCInstrInfo *MCII = nullptr);
 
 } // end namespace llvm
 
