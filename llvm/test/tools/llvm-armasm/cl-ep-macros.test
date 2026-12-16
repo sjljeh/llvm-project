@@ -1,0 +1,68 @@
+; RUN: split-file %s %t
+; RUN: llvm-armasm64 -nologo %t/preprocessed64.asm -o %t/out64.obj 2>&1 | FileCheck %s --check-prefix=DIAG64
+; RUN: llvm-readobj --sections --symbols %t/out64.obj | FileCheck %s --check-prefix=OBJ64
+; RUN: llvm-objdump -d %t/out64.obj | FileCheck %s --check-prefix=DIS64
+; RUN: llvm-armasm -nologo %t/preprocessed32.asm -o %t/out32.obj
+; RUN: llvm-objdump -d %t/out32.obj | FileCheck %s --check-prefix=DIS32
+
+; DIAG64: kxarm64_mock.h(202) : warning A4058: defining |#my_ec_func| in |.text$mn|
+
+; OBJ64: Name: .text$mn
+; OBJ64: IMAGE_SCN_LNK_COMDAT
+; OBJ64: Name: #my_ec_func
+; OBJ64: ComplexType: Function (0x2)
+; OBJ64: StorageClass: External (0x2)
+
+; DIS64: Disassembly of section .text$mn:
+; DIS64: 14000001 b 0x4
+; DIS64: d503201f nop
+; DIS64: d65f03c0 ret
+
+; DIS32: <my_arm_func>:
+; DIS32: b
+; DIS32: nop
+; DIS32: bx lr
+
+;--- preprocessed64.asm
+#line 200 "C:\\sdk\\inc\\kxarm64_mock.h"
+    MACRO
+    MOCK_LEAF_ENTRY $Name, $Area
+    INFO 0, "defining $Name in $Area"
+    AREA $Area{$Name}, CODE, READONLY, ALIGN=4
+    EXPORT $Name
+$Name PROC
+    MEND
+
+    MACRO
+    MOCK_LEAF_END
+    ENDP
+    MEND
+
+#line 10 "user_code.asm"
+    GBLS TargetArea
+TargetArea SETS "|.text$$mn|"
+    MOCK_LEAF_ENTRY |#my_ec_func|, $TargetArea
+    b %F1
+1
+    nop
+    ret
+    MOCK_LEAF_END
+    END
+
+;--- preprocessed32.asm
+#line 50 "kxarm_mock.h"
+    MACRO
+    MOCK_ARM_ENTRY $Name
+    AREA |.text|, CODE, READONLY, THUMB
+    EXPORT $Name
+$Name PROC
+    MEND
+
+#line 1 "user32.asm"
+    MOCK_ARM_ENTRY my_arm_func
+    b %F1
+1
+    nop
+    bx lr
+    ENDP
+    END
