@@ -114,6 +114,13 @@ enum class BuildIDHash {
   Binary,
 };
 
+enum class WinMDMode {
+  Default,
+  Yes,
+  No,
+  Only,
+};
+
 // Global configuration.
 struct Configuration {
   enum ManifestKind { Default, SideBySide, Embed, No };
@@ -269,6 +276,13 @@ struct Configuration {
   StringRef manifestLevel = "'asInvoker'";
   StringRef manifestUIAccess = "'false'";
   StringRef manifestFile;
+
+  // Used for /winmd*
+  WinMDMode winmdMode = WinMDMode::Default;
+  std::string winmdFile;
+  bool winmdDelaySign = false;
+  std::string winmdKeyFile;
+  std::string winmdKeyContainer;
 
   // used for /arm64xsameaddress
   std::vector<std::pair<Symbol *, Symbol *>> sameAddresses;

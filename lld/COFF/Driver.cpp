@@ -32,6 +32,7 @@
 #include "llvm/LTO/LTO.h"
 #include "llvm/Object/COFFImportFile.h"
 #include "llvm/Object/IRObjectFile.h"
+#include "llvm/Object/WinMD.h"
 #include "llvm/Option/Arg.h"
 #include "llvm/Option/ArgList.h"
 #include "llvm/Option/Option.h"
@@ -413,6 +414,14 @@ void LinkerDriver::addBuffer(std::unique_ptr<MemoryBuffer> mb,
       }
       auto machine = static_cast<MachineTypes>(obj->getMachine());
       addFile(make<DLLFile>(ctx.getSymtab(machine), obj));
+      break;
+    }
+    if (!ctx.config.mingw &&
+        (filename.ends_with_insensitive(".winmdobj") ||
+         filename.ends_with_insensitive(".winmd"))) {
+      ctx.cormetaBlobs.emplace_back(
+          reinterpret_cast<const uint8_t *>(mbref.getBufferStart()),
+          mbref.getBufferSize());
       break;
     }
     if (filename.ends_with_insensitive(".dll")) {
@@ -1103,6 +1112,7 @@ static std::string createResponseFile(const opt::InputArgList &args,
     case OPT_manifestinput:
     case OPT_natvis:
     case OPT_sourcelink:
+    case OPT_winmdkeyfile:
       os << arg->getSpelling() << quote(rewritePath(arg->getValue())) << '\n';
       break;
     case OPT_base: {
@@ -1134,6 +1144,7 @@ static std::string createResponseFile(const opt::InputArgList &args,
     case OPT_pdb:
     case OPT_pdbstripped:
     case OPT_out:
+    case OPT_winmdfile:
       os << arg->getSpelling() << sys::path::filename(arg->getValue()) << "\n";
       break;
     default:
@@ -1596,6 +1607,109 @@ void LinkerDriver::convertResources() {
       ObjFile::create(ctx, convertResToCOFF(resources, resourceObjFiles));
   addFile(f);
   f->includeResourceChunks();
+}
+
+void LinkerDriver::emitWinMD(const opt::InputArgList &args) {
+  Configuration *config = &ctx.config;
+  if (config->winmdMode != WinMDMode::Yes &&
+      config->winmdMode != WinMDMode::Only)
+    return;
+
+  if (!config->winmdKeyContainer.empty()) {
+    Err(ctx) << "/WINMDKEYCONTAINER is not supported; use /WINMDKEYFILE instead";
+    return;
+  }
+
+  std::optional<llvm::object::winmd::StrongNameKey> signingKey;
+  if (!config->winmdKeyFile.empty()) {
+    ErrorOr<std::unique_ptr<MemoryBuffer>> keyOrErr =
+        MemoryBuffer::getFile(config->winmdKeyFile);
+    if (!keyOrErr) {
+      Err(ctx) << "cannot open key file '" << config->winmdKeyFile
+               << "': " << keyOrErr.getError().message() << " [LNK1256]";
+      return;
+    }
+    MemoryBufferRef keyRef = takeBuffer(std::move(*keyOrErr));
+    ArrayRef<uint8_t> keyBytes(
+        reinterpret_cast<const uint8_t *>(keyRef.getBufferStart()),
+        keyRef.getBufferSize());
+    Expected<llvm::object::winmd::StrongNameKey> parsedKey =
+        llvm::object::winmd::parseStrongNameKey(keyBytes);
+    if (!parsedKey) {
+      Err(ctx) << "LNK1256: Key file '" << config->winmdKeyFile
+               << "' is invalid or corrupt: "
+               << toString(parsedKey.takeError());
+      return;
+    }
+    if (!config->winmdDelaySign && !parsedKey->HasPrivateKey) {
+      Err(ctx) << "LNK1256: Key file '" << config->winmdKeyFile
+               << "' is missing the private key needed for signing";
+      return;
+    }
+    signingKey = std::move(*parsedKey);
+  }
+
+  if (ctx.cormetaBlobs.empty()) {
+    if (config->winmdMode == WinMDMode::Only)
+      Warn(ctx) << "/WINMD:ONLY specified but no input files contain Windows "
+                   "Metadata (.cormeta/.winmd); no .winmd file emitted";
+    return;
+  }
+
+  SmallString<128> outPath;
+  if (!config->winmdFile.empty()) {
+    outPath = config->winmdFile;
+  } else if (!config->outputFile.empty()) {
+    outPath = config->outputFile;
+    sys::path::replace_extension(outPath, ".winmd");
+  } else if (auto range = args.filtered(OPT_INPUT, OPT_wholearchive_file);
+             range.begin() != range.end()) {
+    outPath = sys::path::stem((*range.begin())->getValue());
+    outPath += ".winmd";
+  } else {
+    outPath = "a.winmd";
+  }
+
+  llvm::object::winmd::MergeOptions opts;
+  opts.AssemblyName = std::string(sys::path::stem(outPath));
+  opts.WriteOpts.DelaySign = config->winmdDelaySign;
+  opts.WriteOpts.Timestamp = config->repro ? 0 : config->timestamp;
+  if (signingKey) {
+    opts.PublicKey = signingKey->PublicKeyBlob;
+    opts.AssemblyFlags |= llvm::object::winmd::afPublicKey;
+    opts.WriteOpts.StrongNameSigSize = signingKey->BitLen / 8;
+  }
+
+  Expected<std::vector<uint8_t>> mergedOrErr =
+      llvm::object::winmd::mergeWinMD(ctx.cormetaBlobs, opts);
+  if (!mergedOrErr) {
+    Err(ctx) << "failed to merge Windows Metadata: "
+             << toString(mergedOrErr.takeError());
+    return;
+  }
+
+  if (signingKey && !config->winmdDelaySign) {
+    if (Error err =
+            llvm::object::winmd::signWinMDPE(*mergedOrErr, *signingKey)) {
+      Err(ctx) << "failed to strong-name sign Windows Metadata: "
+               << toString(std::move(err));
+      return;
+    }
+  }
+
+  std::error_code ec;
+  raw_fd_ostream os(outPath, ec, sys::fs::OF_None);
+  if (ec) {
+    Err(ctx) << "cannot open " << outPath << ": " << ec.message();
+    return;
+  }
+  os.write(reinterpret_cast<const char *>(mergedOrErr->data()),
+           mergedOrErr->size());
+  os.close();
+  if (os.has_error()) {
+    Err(ctx) << "failed to write " << outPath << ": " << os.error().message();
+    os.clear_error();
+  }
 }
 
 void LinkerDriver::maybeCreateECExportThunk(StringRef name, Symbol *&sym) {
@@ -2169,6 +2283,30 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     config->volatileMetadataExplicit = config->volatileMetadata;
   }
 
+  // Handle /winmd, /winmd:no, /winmd:only, /winmdfile, /winmddelaysign,
+  // /winmdkeyfile, /winmdkeycontainer.
+  for (auto *arg : args.filtered(OPT_winmd, OPT_winmd_opt)) {
+    if (arg->getOption().getID() == OPT_winmd) {
+      config->winmdMode = WinMDMode::Yes;
+    } else {
+      StringRef s = arg->getValue();
+      if (s.equals_insensitive("no"))
+        config->winmdMode = WinMDMode::No;
+      else if (s.equals_insensitive("only"))
+        config->winmdMode = WinMDMode::Only;
+      else
+        Err(ctx) << "/winmd: invalid argument: " << s;
+    }
+  }
+  if (auto *arg = args.getLastArg(OPT_winmdfile))
+    config->winmdFile = arg->getValue();
+  config->winmdDelaySign =
+      args.hasFlag(OPT_winmddelaysign, OPT_winmddelaysign_no, false);
+  if (auto *arg = args.getLastArg(OPT_winmdkeyfile))
+    config->winmdKeyFile = arg->getValue();
+  if (auto *arg = args.getLastArg(OPT_winmdkeycontainer))
+    config->winmdKeyContainer = arg->getValue();
+
   // Handle /machine
   {
     llvm::TimeTraceScope timeScope2("Machine arg");
@@ -2683,6 +2821,12 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   run();
   if (errorCount())
     return;
+
+  // Under /WINMD:ONLY, skip native PE/DLL linking and emit only the .winmd.
+  if (config->winmdMode == WinMDMode::Only) {
+    emitWinMD(args);
+    return;
+  }
 
   // We should have inferred a machine type by now from the input files, but if
   // not we assume x64.
@@ -3651,6 +3795,12 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
 
   if (errorCount())
     return;
+
+  if (config->winmdMode == WinMDMode::Yes) {
+    emitWinMD(args);
+    if (errorCount())
+      return;
+  }
 
   // Write the result.
   writeResult(ctx);
