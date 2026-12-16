@@ -187,7 +187,7 @@ public:
 
   // MSBuild-compatible diagnostics: file(line) : error/warning Axxxx: msg
   bool emitArmError(unsigned Code, const Twine &Msg);
-  bool emitArmWarning(unsigned Code, const Twine &Msg);
+  bool emitArmWarning(unsigned Code, const Twine &Msg) override;
   void emitArmInfo(unsigned Level, const Twine &Msg);
 
   // Build an ArmAsmExprContext bound to current parser state.
