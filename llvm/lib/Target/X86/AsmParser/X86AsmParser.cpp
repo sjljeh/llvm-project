@@ -3129,7 +3129,9 @@ bool X86AsmParser::parseIntelOperand(OperandVector &Operands, StringRef Name) {
   // RegNo != 0 specifies a valid segment register,
   // and we are parsing a segment override
   if (!SM.isMemExpr() && !RegNo &&
-      !(PtrInOperand && SM.getSymSubtrahend() && !SM.isOffsetOperator())) {
+      !(PtrInOperand && SM.getSymSubtrahend() && !SM.isOffsetOperator()) &&
+      !(Parser.isParsingMasm() && Name.equals_insensitive("lea") &&
+        SM.isOffsetOperator())) {
     if (isParsingMSInlineAsm() && SM.isOffsetOperator()) {
       const InlineAsmIdentifierInfo &Info = SM.getIdentifierInfo();
       if (Info.isKind(InlineAsmIdentifierInfo::IK_Var)) {
