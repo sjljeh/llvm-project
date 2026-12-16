@@ -79,20 +79,26 @@ class MCUnwindV3EpilogOffsetTargetExpr final : public MCTargetExpr {
   const WinEH::FrameInfo &FrameInfo;
   const MCSymbol *EpilogStart;
   const MCSymbol *PrevEpilogStart;
+  const MCSymbol *FragEnd;
+  int64_t FragEndAdjust;
   SMLoc Loc;
 
   MCUnwindV3EpilogOffsetTargetExpr(const WinEH::FrameInfo &FrameInfo,
                                    const MCSymbol *EpilogStart,
-                                   const MCSymbol *PrevEpilogStart, SMLoc Loc)
+                                   const MCSymbol *PrevEpilogStart,
+                                   const MCSymbol *FragEnd,
+                                   int64_t FragEndAdjust, SMLoc Loc)
       : FrameInfo(FrameInfo), EpilogStart(EpilogStart),
-        PrevEpilogStart(PrevEpilogStart), Loc(Loc) {}
+        PrevEpilogStart(PrevEpilogStart), FragEnd(FragEnd),
+        FragEndAdjust(FragEndAdjust), Loc(Loc) {}
 
 public:
   static MCUnwindV3EpilogOffsetTargetExpr *
   create(const WinEH::FrameInfo &FrameInfo, const MCSymbol *EpilogStart,
-         const MCSymbol *PrevEpilogStart, SMLoc Loc, MCContext &Ctx) {
-    return new (Ctx) MCUnwindV3EpilogOffsetTargetExpr(FrameInfo, EpilogStart,
-                                                      PrevEpilogStart, Loc);
+         const MCSymbol *PrevEpilogStart, const MCSymbol *FragEnd,
+         int64_t FragEndAdjust, SMLoc Loc, MCContext &Ctx) {
+    return new (Ctx) MCUnwindV3EpilogOffsetTargetExpr(
+        FrameInfo, EpilogStart, PrevEpilogStart, FragEnd, FragEndAdjust, Loc);
   }
 
   void printImpl(raw_ostream &OS, const MCAsmInfo *MAI) const override {
@@ -261,17 +267,51 @@ static void EmitSymbolRefWithOfs(MCStreamer &streamer,
   streamer.emitValue(MCBinaryExpr::createAdd(BaseRefRel, OffExpr, Context), 4);
 }
 
-static void EmitSymbolRefWithOfs(MCStreamer &streamer,
-                                 const MCSymbol *Base,
-                                 const MCSymbol *Other) {
+static void EmitSymbolRefWithOfsAndAdjust(MCStreamer &streamer,
+                                          const MCSymbol *Base,
+                                          const MCSymbol *Other,
+                                          int64_t ExtraOffset) {
   MCContext &Context = streamer.getContext();
   const MCSymbolRefExpr *BaseRef = MCSymbolRefExpr::create(Base, Context);
   const MCSymbolRefExpr *OtherRef = MCSymbolRefExpr::create(Other, Context);
   const MCExpr *Ofs = MCBinaryExpr::createSub(OtherRef, BaseRef, Context);
-  const MCSymbolRefExpr *BaseRefRel = MCSymbolRefExpr::create(Base,
-                                              MCSymbolRefExpr::VK_COFF_IMGREL32,
-                                              Context);
+  if (ExtraOffset != 0)
+    Ofs = MCBinaryExpr::createAdd(
+        Ofs, MCConstantExpr::create(ExtraOffset, Context), Context);
+  const MCSymbolRefExpr *BaseRefRel = MCSymbolRefExpr::create(
+      Base, MCSymbolRefExpr::VK_COFF_IMGREL32, Context);
   streamer.emitValue(MCBinaryExpr::createAdd(BaseRefRel, Ofs, Context), 4);
+}
+
+static void EmitSymbolRefWithOfs(MCStreamer &streamer,
+                                 const MCSymbol *Base,
+                                 const MCSymbol *Other) {
+  EmitSymbolRefWithOfsAndAdjust(streamer, Base, Other, 0);
+}
+
+namespace {
+struct V3FragmentRange {
+  const MCSymbol *Base = nullptr;
+  const MCSymbol *BeginSym = nullptr;
+  int64_t BeginAdjust = 0;
+  const MCSymbol *EndSym = nullptr;
+  int64_t EndAdjust = 0;
+  const MCSymbol *XDataSym = nullptr;
+};
+} // namespace
+
+static void EmitV3FragmentRuntimeFunction(MCStreamer &Streamer,
+                                          const V3FragmentRange &Range) {
+  MCContext &Context = Streamer.getContext();
+  Streamer.emitValueToAlignment(Align(4));
+  EmitSymbolRefWithOfsAndAdjust(Streamer, Range.Base, Range.BeginSym,
+                                Range.BeginAdjust);
+  EmitSymbolRefWithOfsAndAdjust(Streamer, Range.Base, Range.EndSym,
+                                Range.EndAdjust);
+  Streamer.emitValue(MCSymbolRefExpr::create(Range.XDataSym,
+                                             MCSymbolRefExpr::VK_COFF_IMGREL32,
+                                             Context),
+                     4);
 }
 
 static void EmitRuntimeFunction(MCStreamer &streamer,
@@ -473,107 +513,95 @@ static bool EpilogIpOffsetsMatch(const WinEH::FrameInfo::Epilog &A,
   return true;
 }
 
-/// Emit V3 UNWIND_INFO for a single frame.
-static void EmitUnwindInfoV3(MCStreamer &Streamer, WinEH::FrameInfo *Info) {
-  // Should have been checked by our caller.
-  assert(!Info->Symbol && "UNWIND_INFO already has a symbol");
+namespace {
+struct V3EpilogEmitInfo {
+  const WinEH::FrameInfo::Epilog *Epilog = nullptr;
+  SmallVector<uint8_t, 32> WODBytes;
+  uint16_t FirstOp = 0;
+  uint8_t NumberOfOps = 0;
+  bool Inherited = false;
+  bool NeedsLarge = false; // EPILOG_INFO_LARGE needed for this epilog
+};
 
-  MCContext &Context = Streamer.getContext();
-  MCObjectStreamer *OS = static_cast<MCObjectStreamer *>(&Streamer);
-  const MCAssembler &Asm = OS->getAssembler();
-
-  MCSymbol *Label = Context.createTempSymbol();
-  Streamer.emitValueToAlignment(Align(4));
-  Streamer.emitLabel(Label);
-  Info->Symbol = Label;
-
-  // ===================================================================
-  // Phase 1: Data preparation — compute all metadata before emitting.
-  // ===================================================================
-
-  // --- Build prolog WOD pool (body-to-entry order) ---
+struct V3PreparedFragment {
   SmallVector<uint8_t, 64> WODPool;
-  for (auto It = Info->Instructions.rbegin(); It != Info->Instructions.rend();
-       ++It)
-    Win64EH::EncodeWOD(*It, WODPool);
-
-  // --- Build prolog IP offset label pairs (body-to-entry order) ---
   SmallVector<std::pair<const MCSymbol *, const MCSymbol *>, 16> PrologIpLabels;
-  unsigned PrologOpCount = Info->Instructions.size();
-  if (PrologOpCount > 31) {
-    reportFatalUsageError(
-        "Too many prolog unwind codes for V3 encoding. Maximum "
-        "is 31. This function has " +
-        Twine(PrologOpCount));
-  }
-  for (auto It = Info->Instructions.rbegin(); It != Info->Instructions.rend();
-       ++It)
-    PrologIpLabels.push_back({It->Label, Info->Begin});
-
-  // --- Determine if UNW_FLAG_LARGE is needed for the prolog ---
-  // Conservative: if we KNOW a value exceeds 255 or can't measure, use LARGE.
-  // Reject evaluatable values that are negative or exceed the 16-bit unsigned
-  // range supported by LARGE, since those would be silently truncated.
+  SmallVector<V3EpilogEmitInfo, 8> EpilogInfos;
+  unsigned PrologOpCount = 0;
   bool NeedsLargeProlog = false;
-  if (Info->PrologEnd) {
-    auto MaybePrologSize =
-        GetOptionalAbsDifference(Asm, Info->PrologEnd, Info->Begin);
-    if (MaybePrologSize) {
-      if (*MaybePrologSize < 0)
-        reportFatalUsageError("Negative SizeOfProlog in V3 unwind info");
-      if (*MaybePrologSize > UINT16_MAX)
-        reportFatalUsageError(
-            "SizeOfProlog exceeds 16-bit range for V3 unwind info");
-      NeedsLargeProlog = (*MaybePrologSize > 255);
-    } else {
-      NeedsLargeProlog = true; // Can't measure -> be conservative
+  unsigned TotalPayloadBytes = 0;
+};
+} // namespace
+
+/// Prepare all V3 UNWIND_INFO metadata (WOD pool, prolog/epilog IP offsets,
+/// inheritance, and payload size) for one fragment without emitting bytes.
+static V3PreparedFragment PrepareV3FragmentPayload(
+    const WinEH::FrameInfo *Info, const MCAssembler &Asm, bool HasProlog,
+    ArrayRef<const WinEH::FrameInfo::Epilog *> Epilogs) {
+  V3PreparedFragment Prep;
+
+  // --- Build prolog WOD pool and IP offset label pairs (body-to-entry) ---
+  if (HasProlog) {
+    for (auto It = Info->Instructions.rbegin(); It != Info->Instructions.rend();
+         ++It)
+      Win64EH::EncodeWOD(*It, Prep.WODPool);
+
+    Prep.PrologOpCount = Info->Instructions.size();
+    if (Prep.PrologOpCount > 31) {
+      reportFatalUsageError(
+          "Too many prolog unwind codes for V3 encoding. Maximum "
+          "is 31. This function has " +
+          Twine(Prep.PrologOpCount));
     }
-  }
-  for (auto &[InstLabel, BeginLabel] : PrologIpLabels) {
-    if (NeedsLargeProlog)
-      break;
-    auto MaybeOffset = GetOptionalAbsDifference(Asm, InstLabel, BeginLabel);
-    if (MaybeOffset) {
-      if (*MaybeOffset < 0)
-        reportFatalUsageError("Negative prolog IP offset in V3 unwind info");
-      if (*MaybeOffset > UINT16_MAX)
-        reportFatalUsageError(
-            "Prolog IP offset exceeds 16-bit range for V3 unwind info");
-      NeedsLargeProlog = (*MaybeOffset > 255);
-    } else {
-      NeedsLargeProlog = true; // Can't measure -> be conservative
+    for (auto It = Info->Instructions.rbegin(); It != Info->Instructions.rend();
+         ++It)
+      Prep.PrologIpLabels.push_back({It->Label, Info->Begin});
+
+    // --- Determine if UNW_FLAG_LARGE is needed for the prolog ---
+    if (Info->PrologEnd) {
+      auto MaybePrologSize =
+          GetOptionalAbsDifference(Asm, Info->PrologEnd, Info->Begin);
+      if (MaybePrologSize) {
+        if (*MaybePrologSize < 0)
+          reportFatalUsageError("Negative SizeOfProlog in V3 unwind info");
+        if (*MaybePrologSize > UINT16_MAX)
+          reportFatalUsageError(
+              "SizeOfProlog exceeds 16-bit range for V3 unwind info");
+        Prep.NeedsLargeProlog = (*MaybePrologSize > 255);
+      } else {
+        Prep.NeedsLargeProlog = true; // Can't measure -> be conservative
+      }
+    }
+    for (auto &[InstLabel, BeginLabel] : Prep.PrologIpLabels) {
+      if (Prep.NeedsLargeProlog)
+        break;
+      auto MaybeOffset = GetOptionalAbsDifference(Asm, InstLabel, BeginLabel);
+      if (MaybeOffset) {
+        if (*MaybeOffset < 0)
+          reportFatalUsageError("Negative prolog IP offset in V3 unwind info");
+        if (*MaybeOffset > UINT16_MAX)
+          reportFatalUsageError(
+              "Prolog IP offset exceeds 16-bit range for V3 unwind info");
+        Prep.NeedsLargeProlog = (*MaybeOffset > 255);
+      } else {
+        Prep.NeedsLargeProlog = true; // Can't measure -> be conservative
+      }
     }
   }
 
   // --- Per-epilog data preparation ---
-  struct EpilogEmitInfo {
-    const WinEH::FrameInfo::Epilog *Epilog;
-    SmallVector<uint8_t, 32> WODBytes;
-    uint16_t FirstOp;
-    uint8_t NumberOfOps;
-    bool Inherited;
-    bool NeedsLarge; // EPILOG_INFO_LARGE needed for this epilog
-  };
-
-  SmallVector<EpilogEmitInfo, 8> EpilogInfos;
-  for (const auto &[EpilogSym, Epilog] : Info->EpilogMap) {
-    if (Epilog.Instructions.empty())
-      continue;
-
-    EpilogEmitInfo EI;
-    EI.Epilog = &Epilog;
+  for (const WinEH::FrameInfo::Epilog *EpilogPtr : Epilogs) {
+    const auto &Epilog = *EpilogPtr;
+    V3EpilogEmitInfo EI;
+    EI.Epilog = EpilogPtr;
     EI.NumberOfOps = Epilog.Instructions.size();
     if (EI.NumberOfOps > 31)
       reportFatalUsageError(
           "Too many epilog unwind codes for V3 encoding. Maximum "
           "is 31. This epilog has " +
           Twine(EI.NumberOfOps));
-    EI.Inherited = false;
-    EI.NeedsLarge = false;
 
     // Determine if EPILOG_INFO_LARGE is needed.
-    // Check IpOffsetOfLastInstruction (EpilogEnd - EpilogStart).
-    // Reject negative or out-of-range evaluatable values.
     auto MaybeLastInstOfs =
         GetOptionalAbsDifference(Asm, Epilog.End, Epilog.Start);
     if (MaybeLastInstOfs) {
@@ -589,7 +617,6 @@ static void EmitUnwindInfoV3(MCStreamer &Streamer, WinEH::FrameInfo *Info) {
       EI.NeedsLarge = true; // Can't measure -> be conservative
     }
 
-    // Check each epilog IP offset.
     for (const auto &EpiInst : Epilog.Instructions) {
       if (EI.NeedsLarge)
         break;
@@ -613,58 +640,45 @@ static void EmitUnwindInfoV3(MCStreamer &Streamer, WinEH::FrameInfo *Info) {
 
     // Pool sharing: try to re-use existing bytes in the pool rather than
     // appending.
-    if (auto Offset = FindInPool(WODPool, EI.WODBytes)) {
+    if (auto Offset = FindInPool(Prep.WODPool, EI.WODBytes)) {
       EI.FirstOp = *Offset;
     } else {
-      EI.FirstOp = WODPool.size();
-      WODPool.append(EI.WODBytes.begin(), EI.WODBytes.end());
+      EI.FirstOp = Prep.WODPool.size();
+      Prep.WODPool.append(EI.WODBytes.begin(), EI.WODBytes.end());
     }
 
-    EpilogInfos.push_back(std::move(EI));
+    Prep.EpilogInfos.push_back(std::move(EI));
   }
-  if (EpilogInfos.size() > 7)
-    reportFatalUsageError("Too many epilogs for V3 encoding. Maximum is 7."
-                          " This function has " +
-                          Twine(EpilogInfos.size()));
 
-  // V3 epilog offsets are always encoded tail-relative: the first descriptor
-  // holds a negative byte offset from the fragment end, and each subsequent
-  // descriptor a (negative) delta from the previous epilog's start. The spec
-  // requires every descriptor in a fragment to use the same sign, so the
-  // descriptors must be listed in descending address order ("descending from
-  // tail"). EpilogMap is in ascending address order, so reverse it here before
-  // computing inheritance and emitting descriptors.
-  std::reverse(EpilogInfos.begin(), EpilogInfos.end());
+  // V3 epilog offsets are always encoded tail-relative in descending address
+  // order ("descending from tail").
+  std::reverse(Prep.EpilogInfos.begin(), Prep.EpilogInfos.end());
 
   // --- Inheritance decisions ---
   // Per the V3 spec, an epilog descriptor with NumberOfOps == 0 inherits its
   // effective NumberOfOps, FirstOp, IpOffsetOfLastInstruction, and IP offset
   // array from the first preceding descriptor with NumberOfOps != 0 (the
-  // "base"), not necessarily the immediately preceding descriptor. An epilog
-  // can therefore use the inherited (3-byte) descriptor when FirstOp,
-  // NumberOfOps, and relative IP offsets all match that base. NeedsLarge is a
-  // deterministic function of those fields (it is set when an IP offset exceeds
-  // the 1-byte range), so a matching FirstOp/NumberOfOps and IP offsets imply a
-  // matching NeedsLarge; we assert that invariant rather than test it.
-  for (unsigned I = 1, Base = 0; I < EpilogInfos.size(); ++I) {
-    auto &BaseEI = EpilogInfos[Base];
-    auto &Curr = EpilogInfos[I];
+  // "base"). EpilogIpOffsetsMatch checks both IpOffsetOfLastInstruction and
+  // every relative IP offset, which guarantees NeedsLarge matches too.
+  for (unsigned I = 1, Base = 0; I < Prep.EpilogInfos.size(); ++I) {
+    auto &BaseEI = Prep.EpilogInfos[Base];
+    auto &Curr = Prep.EpilogInfos[I];
     if (Curr.FirstOp == BaseEI.FirstOp &&
         Curr.NumberOfOps == BaseEI.NumberOfOps &&
-        EpilogIpOffsetsMatch(*Curr.Epilog, *BaseEI.Epilog,
-                             OS->getAssembler())) {
+        EpilogIpOffsetsMatch(*Curr.Epilog, *BaseEI.Epilog, Asm)) {
       assert(Curr.NeedsLarge == BaseEI.NeedsLarge &&
-             "NeedsLarge must follow from matching FirstOp, NumberOfOps, and "
-             "IP offsets");
+             "NeedsLarge must follow from matching FirstOp, NumberOfOps, "
+             "IpOffsetOfLastInstruction, and IP offsets");
       Curr.Inherited = true;
-    } else
+    } else {
       Base = I; // Curr is a full descriptor; it becomes the new base.
+    }
   }
 
   // --- Compute payload sizes ---
-  unsigned PrologIpEntrySize = NeedsLargeProlog ? 2 : 1;
+  unsigned PrologIpEntrySize = Prep.NeedsLargeProlog ? 2 : 1;
   unsigned EpilogDescBytes = 0;
-  for (const auto &EI : EpilogInfos) {
+  for (const auto &EI : Prep.EpilogInfos) {
     if (EI.Inherited) {
       EpilogDescBytes += 3;
     } else if (EI.NeedsLarge) {
@@ -676,54 +690,64 @@ static void EmitUnwindInfoV3(MCStreamer &Streamer, WinEH::FrameInfo *Info) {
     }
   }
 
-  unsigned PrologIpBytes = PrologOpCount * PrologIpEntrySize;
-  unsigned WODPoolBytes = WODPool.size();
-  // When UNW_FLAG_LARGE is set, the SizeOfPrologHighByte sits at the start
-  // of the payload (immediately after the 4-byte fixed header) and is
-  // counted in PayloadWords. See decodeUnwindInfoV3 / the V3 spec:
-  //   handler_offset = ALIGN_UP(sizeof(UNWIND_INFO_V3) + PayloadWords * 2, 4)
-  unsigned LargeHeaderBytes = NeedsLargeProlog ? 1 : 0;
-  unsigned TotalPayloadBytes =
+  unsigned PrologIpBytes = Prep.PrologOpCount * PrologIpEntrySize;
+  unsigned WODPoolBytes = Prep.WODPool.size();
+  unsigned LargeHeaderBytes = Prep.NeedsLargeProlog ? 1 : 0;
+  Prep.TotalPayloadBytes =
       LargeHeaderBytes + PrologIpBytes + EpilogDescBytes + WODPoolBytes;
-  if (TotalPayloadBytes > 255 * 2) {
+  return Prep;
+}
+
+/// Emit one prepared V3 UNWIND_INFO fragment and return its .xdata symbol.
+static MCSymbol *EmitUnwindInfoV3Fragment(
+    MCStreamer &Streamer, const WinEH::FrameInfo *Info,
+    const V3PreparedFragment &Prep, bool HasProlog, const MCSymbol *FragEndSym,
+    int64_t FragEndAdjust, const V3FragmentRange *ChainedRange) {
+  MCContext &Context = Streamer.getContext();
+  MCObjectStreamer *OS = static_cast<MCObjectStreamer *>(&Streamer);
+  const MCAssembler &Asm = OS->getAssembler();
+
+  if (Prep.EpilogInfos.size() > 7)
+    reportFatalUsageError("Too many epilogs for V3 encoding. Maximum is 7."
+                          " This function has " +
+                          Twine(Prep.EpilogInfos.size()));
+  if (Prep.TotalPayloadBytes > 255 * 2) {
     reportFatalUsageError("Too much unwind info for V3 encoding. Maximum is "
                           "510 bytes. This function has " +
-                          Twine(TotalPayloadBytes));
+                          Twine(Prep.TotalPayloadBytes));
   }
-  uint8_t PayloadWords = (TotalPayloadBytes + 1) / 2;
+  uint8_t PayloadWords = (Prep.TotalPayloadBytes + 1) / 2;
 
-  // ===================================================================
-  // Phase 2: Emission — emit header, payload, and trailer.
-  // ===================================================================
+  MCSymbol *Label = Context.createTempSymbol();
+  Streamer.emitValueToAlignment(Align(4));
+  Streamer.emitLabel(Label);
 
   // --- Emit header (4 bytes, or 5 when UNW_FLAG_LARGE) ---
   uint8_t Flags = 0;
-  if (Info->ChainedParent)
+  bool HasChained = (ChainedRange != nullptr) ||
+                    (HasProlog && Info->ChainedParent != nullptr);
+  if (HasChained) {
     Flags |= Win64EH::UNW_ChainInfo;
-  else {
+  } else if (HasProlog) {
     if (Info->HandlesUnwind)
       Flags |= Win64EH::UNW_TerminateHandler;
     if (Info->HandlesExceptions)
       Flags |= Win64EH::UNW_ExceptionHandler;
   }
-  if (NeedsLargeProlog)
+  if (Prep.NeedsLargeProlog)
     Flags |= Win64EH::UNW_FlagLarge;
 
   // Byte 0: (Flags << 3) | Version(3)
   Streamer.emitInt8((Flags << 3) | 3);
 
   // Byte 1: SizeOfProlog (low byte, or full 8-bit value when not LARGE)
-  if (Info->PrologEnd) {
-    if (NeedsLargeProlog) {
-      // Emit low byte as a fixup; we'll emit the high byte after Byte 3.
-      // Use a 2-byte value at a temp symbol and extract bytes, OR just emit
-      // the known value if evaluable.
+  if (HasProlog && Info->PrologEnd) {
+    if (Prep.NeedsLargeProlog) {
       auto MaybePrologSize =
           GetOptionalAbsDifference(Asm, Info->PrologEnd, Info->Begin);
       if (MaybePrologSize) {
         Streamer.emitInt8(*MaybePrologSize & 0xFF);
       } else {
-        // Emit as 1-byte fixup for the low byte.
         EmitAbsDifference(Streamer, Info->PrologEnd, Info->Begin);
       }
     } else {
@@ -737,19 +761,17 @@ static void EmitUnwindInfoV3(MCStreamer &Streamer, WinEH::FrameInfo *Info) {
   Streamer.emitInt8(PayloadWords);
 
   // Byte 3: (NumberOfEpilogs << 5) | NumberOfPrologOps
-  uint8_t NumberOfEpilogs = EpilogInfos.size();
-  Streamer.emitInt8((NumberOfEpilogs << 5) | (PrologOpCount & 0x1F));
+  uint8_t NumberOfEpilogs = Prep.EpilogInfos.size();
+  Streamer.emitInt8((NumberOfEpilogs << 5) | (Prep.PrologOpCount & 0x1F));
 
   // Byte 4 (LARGE only): SizeOfPrologHighByte
-  if (NeedsLargeProlog) {
-    if (Info->PrologEnd) {
+  if (Prep.NeedsLargeProlog) {
+    if (HasProlog && Info->PrologEnd) {
       auto MaybePrologSize =
           GetOptionalAbsDifference(Asm, Info->PrologEnd, Info->Begin);
       if (MaybePrologSize) {
         Streamer.emitInt8((*MaybePrologSize >> 8) & 0xFF);
       } else {
-        // Can't evaluate at this point — emit a fixup that shifts the
-        // difference right by 8 to extract the high byte.
         const MCExpr *Diff = MCBinaryExpr::createSub(
             MCSymbolRefExpr::create(Info->PrologEnd, Context),
             MCSymbolRefExpr::create(Info->Begin, Context), Context);
@@ -763,8 +785,8 @@ static void EmitUnwindInfoV3(MCStreamer &Streamer, WinEH::FrameInfo *Info) {
   }
 
   // --- Emit prolog IP offsets (8-bit or 16-bit) ---
-  for (auto &[InstLabel, BeginLabel] : PrologIpLabels) {
-    if (NeedsLargeProlog)
+  for (auto &[InstLabel, BeginLabel] : Prep.PrologIpLabels) {
+    if (Prep.NeedsLargeProlog)
       EmitAbsDifference16(Streamer, InstLabel, BeginLabel);
     else
       EmitAbsDifference(Streamer, InstLabel, BeginLabel);
@@ -773,22 +795,12 @@ static void EmitUnwindInfoV3(MCStreamer &Streamer, WinEH::FrameInfo *Info) {
   // --- Emit epilog descriptors ---
   const MCSymbol *PrevEpilogStart = nullptr;
   [[maybe_unused]] uint8_t BaseEpiFlags = 0;
-  for (const auto &EI : EpilogInfos) {
+  for (const auto &EI : Prep.EpilogInfos) {
     const auto &Epilog = *EI.Epilog;
 
-    // FlagsAndNumOps: bits [2:0] = flags, bits [7:3] = NumberOfOps.
-    // For inherited descriptors, NumberOfOps = 0.
-    //
-    // Per the V3 spec, Flags bits 0 and 1 are NOT inherited by a descriptor
-    // with NumberOfOps == 0; the producer must replicate them so they have the
-    // same value as the base descriptor's. Since inheritance requires a
-    // matching NeedsLarge value, EI.NeedsLarge already equals the base's, so we
-    // emit EPILOG_INFO_LARGE for inherited descriptors too.
     uint8_t EpiFlags = 0;
     if (EI.NeedsLarge)
       EpiFlags |= Win64EH::EPILOG_INFO_LARGE;
-    // An inherited descriptor must replicate the base descriptor's flags bits
-    // 0 and 1; verify we are about to emit a byte consistent with the base.
     assert((!EI.Inherited || (EpiFlags & 0x03) == (BaseEpiFlags & 0x03)) &&
            "inherited epilog must replicate base descriptor's flags bits 0-1");
     if (!EI.Inherited)
@@ -796,29 +808,21 @@ static void EmitUnwindInfoV3(MCStreamer &Streamer, WinEH::FrameInfo *Info) {
     uint8_t EpiNumOps = EI.Inherited ? 0 : EI.NumberOfOps;
     Streamer.emitInt8((EpiNumOps << 3) | EpiFlags);
 
-    // EpilogOffset: signed 16-bit, always tail-relative (see
-    // MCUnwindV3EpilogOffsetTargetExpr). The first descriptor holds the
-    // negative byte offset from the fragment end; each subsequent descriptor
-    // holds the delta from the previous epilog's start. Emitted in descending
-    // address order, every offset is non-positive, satisfying the V3
-    // "all epilogs use the same sign" rule.
+    // EpilogOffset: signed 16-bit, always tail-relative.
     {
       const MCExpr *EpilogOffsetExpr = MCUnwindV3EpilogOffsetTargetExpr::create(
-          *Info, Epilog.Start, PrevEpilogStart, Epilog.Loc, Context);
+          *Info, Epilog.Start, PrevEpilogStart, FragEndSym, FragEndAdjust,
+          Epilog.Loc, Context);
       OS->ensureHeadroom(2);
       OS->addFixup(EpilogOffsetExpr, FK_Data_2);
       OS->appendContents(2, 0);
     }
     PrevEpilogStart = Epilog.Start;
 
-    // Full descriptor fields (only for non-inherited epilogs).
     if (!EI.Inherited) {
-      // FirstOp: byte offset into WOD pool (2 bytes LE).
       Streamer.emitInt8(EI.FirstOp & 0xFF);
       Streamer.emitInt8((EI.FirstOp >> 8) & 0xFF);
 
-      // IpOffsetOfLastInstruction: 8-bit or 16-bit depending on
-      // EPILOG_INFO_LARGE.
       {
         const MCExpr *LastInstOffsetExpr = MCBinaryExpr::createSub(
             MCSymbolRefExpr::create(Epilog.End, Context),
@@ -829,7 +833,6 @@ static void EmitUnwindInfoV3(MCStreamer &Streamer, WinEH::FrameInfo *Info) {
         OS->appendContents(FixupSize, 0);
       }
 
-      // Epilog IP offsets (forward order: body-to-terminator).
       for (const auto &EpiInst : Epilog.Instructions) {
         if (EI.NeedsLarge)
           EmitAbsDifference16(Streamer, EpiInst.Label, Epilog.Start);
@@ -840,25 +843,21 @@ static void EmitUnwindInfoV3(MCStreamer &Streamer, WinEH::FrameInfo *Info) {
   }
 
   // --- Emit WOD pool ---
-  for (uint8_t B : WODPool)
+  for (uint8_t B : Prep.WODPool)
     Streamer.emitInt8(B);
 
   // --- Pad to PayloadWords * 2 bytes ---
-  // PayloadWords = (TotalPayloadBytes + 1) / 2, so at most 1 byte of padding.
-  if (TotalPayloadBytes % 2 != 0)
+  if (Prep.TotalPayloadBytes % 2 != 0)
     Streamer.emitInt8(0);
 
   // --- Pad to 4-byte boundary before handler/chain info ---
-  // Per the V3 spec, the handler RVA / chained RUNTIME_FUNCTION begins at
-  //   handler_offset = ALIGN_UP(sizeof(UNWIND_INFO_V3) + PayloadWords * 2, 4)
-  // The unwind info structure itself is 4-byte aligned, so when PayloadWords
-  // is odd, the natural end of the payload sits at +2 mod 4 and requires 2
-  // additional zero bytes of padding before the handler/chain.
   if (PayloadWords % 2 != 0)
     Streamer.emitInt16(0);
 
   // --- Emit handler/chained info (same position as V1/V2) ---
-  if (Flags & Win64EH::UNW_ChainInfo)
+  if (ChainedRange)
+    EmitV3FragmentRuntimeFunction(Streamer, *ChainedRange);
+  else if (Flags & Win64EH::UNW_ChainInfo)
     EmitRuntimeFunction(Streamer, Info->ChainedParent);
   else if (Flags &
            (Win64EH::UNW_TerminateHandler | Win64EH::UNW_ExceptionHandler))
@@ -870,6 +869,29 @@ static void EmitUnwindInfoV3(MCStreamer &Streamer, WinEH::FrameInfo *Info) {
     // Minimum size: pad to 8 bytes total.
     Streamer.emitInt32(0);
   }
+
+  return Label;
+}
+
+/// Emit V3 UNWIND_INFO for a single frame.
+static void EmitUnwindInfoV3(MCStreamer &Streamer, WinEH::FrameInfo *Info) {
+  assert(!Info->Symbol && "UNWIND_INFO already has a symbol");
+
+  MCObjectStreamer *OS = static_cast<MCObjectStreamer *>(&Streamer);
+  const MCAssembler &Asm = OS->getAssembler();
+
+  SmallVector<const WinEH::FrameInfo::Epilog *, 8> AllEpilogs;
+  for (const auto &[EpilogSym, Epilog] : Info->EpilogMap) {
+    if (Epilog.Instructions.empty())
+      continue;
+    AllEpilogs.push_back(&Epilog);
+  }
+
+  V3PreparedFragment Prep =
+      PrepareV3FragmentPayload(Info, Asm, /*HasProlog=*/true, AllEpilogs);
+  Info->Symbol = EmitUnwindInfoV3Fragment(
+      Streamer, Info, Prep, /*HasProlog=*/true, /*FragEndSym=*/nullptr,
+      /*FragEndAdjust=*/0, /*ChainedRange=*/nullptr);
 }
 
 static void EmitUnwindInfo(MCStreamer &streamer, WinEH::FrameInfo *info) {
@@ -1102,7 +1124,10 @@ bool MCUnwindV3EpilogOffsetTargetExpr::evaluateAsRelocatableImpl(
   // first byte past the end of the fragment); subsequent descriptors are
   // encoded relative to the previous epilog's start. Both bases yield a
   // non-positive offset, as required by the V3 "same sign" rule.
-  const MCSymbol *Base = PrevEpilogStart ? PrevEpilogStart : FrameInfo.End;
+  const MCSymbol *Base = PrevEpilogStart
+                             ? PrevEpilogStart
+                             : (FragEnd ? FragEnd : FrameInfo.End);
+  int64_t BaseAdjust = PrevEpilogStart ? 0 : FragEndAdjust;
   if (!Base) {
     Asm->getContext().reportError(
         Loc, "Missing fragment end for V3 epilog offset in " +
@@ -1117,15 +1142,16 @@ bool MCUnwindV3EpilogOffsetTargetExpr::evaluateAsRelocatableImpl(
                  FrameInfo.Function->getName());
     return false;
   }
-  if (*Offset < INT16_MIN || *Offset > INT16_MAX) {
+  int64_t AdjustedOffset = *Offset - BaseAdjust;
+  if (AdjustedOffset < INT16_MIN || AdjustedOffset > INT16_MAX) {
     Asm->getContext().reportError(
-        Loc, "Epilog offset " + Twine(*Offset) +
+        Loc, "Epilog offset " + Twine(AdjustedOffset) +
                  " out of signed 16-bit range for V3 encoding in " +
                  FrameInfo.Function->getName());
     return false;
   }
 
-  Res = MCValue::get(*Offset);
+  Res = MCValue::get(AdjustedOffset);
   return true;
 }
 
