@@ -330,12 +330,14 @@ int llvm_armasm_main(int Argc, char **Argv, const llvm::ToolContext &) {
     StringRef H = GH->getValue();
     if (H.equals_insensitive("SHA1"))
       ParserOpts.DebugHash = ArmAsmDebugHash::SHA1;
-    else if (H.equals_insensitive("SHA_256"))
+    else if (H.equals_insensitive("SHA_256") || H.equals_insensitive("SHA256"))
       ParserOpts.DebugHash = ArmAsmDebugHash::SHA256;
+    else if (H.equals_insensitive("MD5"))
+      ParserOpts.DebugHash = ArmAsmDebugHash::MD5;
     else {
       WithColor::error(errs(), ProgName)
           << "invalid -gh: hash algorithm '" << H
-          << "' (expected SHA1 or SHA_256)\n";
+          << "' (expected SHA_256, SHA1, or MD5)\n";
       return 1;
     }
   }

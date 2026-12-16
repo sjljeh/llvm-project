@@ -24,6 +24,7 @@
 
 namespace llvm {
 
+class ArmAsmDebugInfo;
 class MCSection;
 class MCSectionCOFF;
 class MCSymbol;
@@ -133,6 +134,9 @@ public:
   };
   std::optional<PendingSymbolicData> PendingData;
   MCSymbol *LastEmitSym = nullptr;
+
+  // Optional CodeView debug info emitter (-g).
+  std::unique_ptr<ArmAsmDebugInfo> DebugInfo;
 
   // Currently lexed instruction/expression buffer (null-terminated storage).
   std::string ActiveLexerStorage;

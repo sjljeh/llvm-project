@@ -35,6 +35,7 @@ enum class ArmAsmMachine {
 enum class ArmAsmDebugHash {
   SHA256,
   SHA1,
+  MD5,
 };
 
 /// Options controlling Microsoft ARMASM parser behavior.

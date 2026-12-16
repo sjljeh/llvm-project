@@ -1,5 +1,6 @@
 add_llvm_component_library(LLVMMCParser
   ArmAsmControl.cpp
+  ArmAsmDebugInfo.cpp
   ArmAsmDirectives.cpp
   ArmAsmExpr.cpp
   ArmAsmParser.cpp
