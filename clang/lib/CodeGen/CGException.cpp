@@ -22,6 +22,7 @@
 #include "clang/AST/StmtObjC.h"
 #include "clang/AST/StmtVisitor.h"
 #include "clang/Basic/DiagnosticSema.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/IntrinsicsWebAssembly.h"
@@ -118,6 +119,31 @@ static llvm::Constant *getOpaquePersonalityFn(CodeGenModule &CGM,
                                         const EHPersonality &Personality) {
   llvm::FunctionCallee Fn = getPersonalityFn(CGM, Personality);
   return cast<llvm::Constant>(Fn.getCallee());
+}
+
+static bool useMSVCXXNoexceptMetadata(CodeGenFunction &CGF) {
+  return !CGF.getLangOpts().EHAsynch &&
+         &getEHPersonality(CGF) == &EHPersonality::MSVC_CxxFrameHandler4;
+}
+
+static void beginNoexceptScope(CodeGenFunction &CGF) {
+  if (!useMSVCXXNoexceptMetadata(CGF)) {
+    CGF.EHStack.pushTerminate();
+    return;
+  }
+  CGF.MSVCXXNoexcept = true;
+}
+
+void CodeGenFunction::activateMSVCXXNoexcept() {
+  assert(MSVCXXNoexcept && "activating an inactive MSVC C++ EH noexcept scope");
+  // MSVC C++ EH enforces noexcept directly from FuncInfo metadata. Install the
+  // personality only when an operation can throw, so true leaf functions remain
+  // handler-free.
+  if (!CurFn->hasPersonalityFn()) {
+    const EHPersonality &Personality = getEHPersonality(*this);
+    CurFn->setPersonalityFn(getOpaquePersonalityFn(CGM, Personality));
+  }
+  CurFn->addFnAttr(llvm::MSVCXXNoexceptAttr);
 }
 
 /// Check whether a landingpad instruction only uses C++ features.
@@ -327,7 +353,7 @@ void CodeGenFunction::EmitStartEHSpec(const Decl *D) {
     // Check if CapturedDecl is nothrow and create terminate scope for it.
     if (const CapturedDecl* CD = dyn_cast_or_null<CapturedDecl>(D)) {
       if (CD->isNothrow())
-        EHStack.pushTerminate();
+        beginNoexceptScope(*this);
     }
     return;
   }
@@ -383,9 +409,13 @@ void CodeGenFunction::EmitStartEHSpec(const Decl *D) {
       Filter->setFilter(I, EHType);
     }
   } else if (Proto->canThrow() == CT_Cannot) {
+    // On Microsoft ABI, __declspec(nothrow) (EST_NoThrow) is an optimization
+    // hint rather than a runtime std::terminate boundary (matching MSVC).
+    if (EST == EST_NoThrow && getTarget().getCXXABI().isMicrosoft())
+      return;
     // noexcept functions are simple terminate scopes.
     if (!getLangOpts().EHAsynch) // -EHa: HW exception still can occur
-      EHStack.pushTerminate();
+      beginNoexceptScope(*this);
   }
 }
 
@@ -435,8 +465,12 @@ void CodeGenFunction::EmitEndEHSpec(const Decl *D) {
   if (!FD) {
     // Check if CapturedDecl is nothrow and pop terminate scope for it.
     if (const CapturedDecl* CD = dyn_cast_or_null<CapturedDecl>(D)) {
-      if (CD->isNothrow() && !EHStack.empty())
-        EHStack.popTerminate();
+      if (CD->isNothrow()) {
+        if (useMSVCXXNoexceptMetadata(*this))
+          MSVCXXNoexcept = false;
+        else if (!EHStack.empty())
+          EHStack.popTerminate();
+      }
     }
     return;
   }
@@ -462,10 +496,14 @@ void CodeGenFunction::EmitEndEHSpec(const Decl *D) {
     EHFilterScope &filterScope = cast<EHFilterScope>(*EHStack.begin());
     emitFilterDispatchBlock(*this, filterScope);
     EHStack.popFilter();
-  } else if (Proto->canThrow() == CT_Cannot &&
-              /* possible empty when under async exceptions */
-             !EHStack.empty()) {
-    EHStack.popTerminate();
+  } else if (Proto->canThrow() == CT_Cannot) {
+    if (EST == EST_NoThrow && getTarget().getCXXABI().isMicrosoft())
+      return;
+    if (useMSVCXXNoexceptMetadata(*this))
+      MSVCXXNoexcept = false;
+    else if (!EHStack.empty())
+      // The stack can be empty under asynchronous exceptions.
+      EHStack.popTerminate();
   }
 }
 

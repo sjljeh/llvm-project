@@ -711,6 +711,10 @@ public:
   llvm::DenseMap<const VarDecl *, llvm::Value *> NRVOFlags;
 
   EHScopeStack EHStack;
+  /// A function-level noexcept specification enforced by MSVC C++ EH metadata.
+  /// The personality is installed lazily when a potentially throwing call
+  /// appears.
+  bool MSVCXXNoexcept = false;
   llvm::SmallVector<char, 256> LifetimeExtendedCleanupStack;
 
   // A stack of cleanups which were added to EHStack but have to be deactivated
@@ -830,6 +834,8 @@ public:
   llvm::BasicBlock *EmitLandingPad();
 
   llvm::BasicBlock *getInvokeDestImpl();
+
+  void activateMSVCXXNoexcept();
 
   /// Parent loop-based directive for scan directive.
   const OMPExecutableDirective *OMPParentLoopDirectiveForScan = nullptr;
@@ -2315,6 +2321,8 @@ public:
   }
 
   llvm::BasicBlock *getInvokeDest() {
+    if (MSVCXXNoexcept)
+      activateMSVCXXNoexcept();
     if (!EHStack.requiresLandingPad())
       return nullptr;
     return getInvokeDestImpl();

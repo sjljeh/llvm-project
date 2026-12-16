@@ -5687,6 +5687,8 @@ void CodeGenFunction::EmitNoreturnRuntimeCallOrInvoke(
     llvm::CallInst *call = Builder.CreateCall(callee, args, BundleList);
     call->setDoesNotReturn();
     call->setCallingConv(getRuntimeCC());
+    if (MSVCXXNoexcept && !call->doesNotThrow())
+      call->setTailCallKind(llvm::CallInst::TCK_NoTail);
     Builder.CreateUnreachable();
   }
 }
@@ -5718,9 +5720,12 @@ llvm::CallBase *CodeGenFunction::EmitCallOrInvoke(llvm::FunctionCallee Callee,
       getBundlesForFunclet(Callee.getCallee());
 
   llvm::CallBase *Inst;
-  if (!InvokeDest)
-    Inst = Builder.CreateCall(Callee, Args, BundleList, Name);
-  else {
+  if (!InvokeDest) {
+    llvm::CallInst *Call = Builder.CreateCall(Callee, Args, BundleList, Name);
+    if (MSVCXXNoexcept && !Call->doesNotThrow())
+      Call->setTailCallKind(llvm::CallInst::TCK_NoTail);
+    Inst = Call;
+  } else {
     llvm::BasicBlock *ContBB = createBasicBlock("invoke.cont");
     Inst = Builder.CreateInvoke(Callee, ContBB, InvokeDest, Args, BundleList,
                                 Name);
@@ -6746,7 +6751,9 @@ RValue CodeGenFunction::EmitCall(const CGFunctionInfo &CallInfo,
       HasMips16 = llvm::is_contained(TargetOpts.Features, "+mips16");
   }
   if (llvm::CallInst *Call = dyn_cast<llvm::CallInst>(CI)) {
-    if (TargetDecl && TargetDecl->hasAttr<NotTailCalledAttr>())
+    if (MSVCXXNoexcept && !CI->doesNotThrow() && !IsMustTail)
+      Call->setTailCallKind(llvm::CallInst::TCK_NoTail);
+    else if (TargetDecl && TargetDecl->hasAttr<NotTailCalledAttr>())
       Call->setTailCallKind(llvm::CallInst::TCK_NoTail);
     else if (IsMustTail) {
       if (IsPPC) {
@@ -6855,6 +6862,9 @@ RValue CodeGenFunction::EmitCall(const CGFunctionInfo &CallInfo,
   // If this is a musttail call, return immediately. We do not branch to the
   // epilogue in this case.
   if (IsMustTail) {
+    if (MSVCXXNoexcept && !CI->doesNotThrow())
+      CGM.getDiags().Report(MustTailCall->getBeginLoc(),
+                            diag::err_musttail_noexcept_mismatch);
     for (auto it = EHStack.find(CurrentCleanupScopeDepth); it != EHStack.end();
          ++it) {
       // A noexcept caller pushes an EHTerminateScope to call std::terminate()
