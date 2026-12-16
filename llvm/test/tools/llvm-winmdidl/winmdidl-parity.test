@@ -1,0 +1,401 @@
+# RUN: rm -rf %t && split-file %s %t
+# RUN: mkdir -p %t/out1 %t/out2
+
+# 1. Build a synthetic WinMD exercising:
+#    - [overload("OrigName")] HRESULT AbiName(...)
+#    - Windows.Foundation.HResult -> HRESULT (and omitted from forward decls)
+#    - [experimental], [webhosthidden], [remote_async], [dualapipartition(version=0x06020000)]
+#      across TypeDef, InterfaceImpl, MethodDef, and enum Field
+#    - Enum field CustomAttributes ([contract(...)], [experimental])
+#    - declare { interface ...; } with blank-line separators (even for generic
+#      delegates like TypedEventHandler), skipping primitive Windows.Foundation.*
+#    - External forward-decl alphabetical ordering by ShortName & <NS>.idl order
+#    - Non-Foundation open generic emission preserved
+# RUN: %python %t/make_parity_winmd.py %t/parity.winmd
+# RUN: llvm-winmdidl /nologo /outdir:%t/out1 %t/parity.winmd
+# RUN: FileCheck %s --check-prefix=PARITY --input-file=%t/out1/Contoso.Demo.idl
+
+# PARITY: import "Contoso.Ext.Sub.idl";
+# PARITY-NEXT: import "Contoso.Ext.idl";
+# PARITY: // Forward Declare
+# PARITY-NEXT: namespace Contoso
+# PARITY-NEXT: {
+# PARITY-NEXT:     namespace Ext
+# PARITY-NEXT:     {
+# PARITY-NEXT:         namespace Sub
+# PARITY-NEXT:         {
+# PARITY-NEXT:             runtimeclass SubItem;
+# PARITY-NEXT:         }
+# PARITY-NEXT:     }
+# PARITY-NEXT: }
+# PARITY-NEXT: namespace Contoso
+# PARITY-NEXT: {
+# PARITY-NEXT:     namespace Ext
+# PARITY-NEXT:     {
+# PARITY-NEXT:         runtimeclass AlphaItem;
+# PARITY:              typedef struct BetaStruct BetaStruct;
+# PARITY:              apicontract ExtContract;
+# PARITY:              interface IGamma;
+# PARITY-NEXT:     }
+# PARITY-NEXT: }
+# PARITY-NOT: HResult
+
+# PARITY: // Generic instantiations
+# PARITY:         declare
+# PARITY-NEXT:         {
+# PARITY-NEXT:             interface Windows.Foundation.Collections.IVector<Contoso.Demo.DemoClass*>;
+# PARITY-EMPTY:
+# PARITY-NEXT:             interface Windows.Foundation.TypedEventHandler<Contoso.Demo.DemoClass*, IInspectable*>;
+# PARITY-NEXT:         }
+# PARITY-NOT: IVector<HSTRING>
+
+# PARITY: // Type definition
+# PARITY:         [experimental]
+# PARITY-NEXT:         enum DemoEnum
+# PARITY-NEXT:         {
+# PARITY-NEXT:             Base    = 0,
+# PARITY-NEXT:             [contract(Contoso.Ext.ExtContract, 2.0)]
+# PARITY-NEXT:             [experimental]
+# PARITY-NEXT:             Preview = 1
+# PARITY-NEXT:         };
+
+# PARITY:         [experimental]
+# PARITY-NEXT:         [webhosthidden]
+# PARITY-NEXT:         interface IDemo : IInspectable
+# PARITY-NEXT:         {
+# PARITY-NEXT:             [experimental] [overload("Compute")] [remote_async] HRESULT ComputeWithCode([in] HRESULT hr, [in] Contoso.Ext.AlphaItem* a, [in] Contoso.Ext.BetaStruct b, [in] Contoso.Ext.IGamma* g, [in] Contoso.Ext.Sub.SubItem* s, [out] [retval] Windows.Foundation.Collections.IVector<HSTRING>** result);
+# PARITY-NEXT:             [webhosthidden] HRESULT GetDemos([out] [retval] Windows.Foundation.Collections.IVector<Contoso.Demo.DemoClass*>** result);
+# PARITY-NEXT:             [eventadd] HRESULT Changed([in] Windows.Foundation.TypedEventHandler<Contoso.Demo.DemoClass*, IInspectable*>* handler, [out] [retval] EventRegistrationToken* token);
+# PARITY-NEXT:         }
+
+# PARITY:         [webhosthidden]
+# PARITY-NEXT:         interface IGenericBox<T> : IInspectable
+# PARITY-NEXT:         {
+# PARITY-NEXT:             HRESULT Unbox([out] [retval] T* result);
+# PARITY-NEXT:         }
+
+# PARITY:         [dualapipartition(version=0x06020000)]
+# PARITY-NEXT:         [experimental]
+# PARITY-NEXT:         [webhosthidden]
+# PARITY-NEXT:         runtimeclass DemoClass
+# PARITY-NEXT:         {
+# PARITY-NEXT:             [default] [experimental] [webhosthidden] interface Contoso.Demo.IDemo;
+# PARITY-NEXT:         }
+
+# 2. Build a synthetic Foundation-like WinMD exercising built-in skipping,
+#    Collections folding into Windows.Foundation.idl, IVectorChangedEventArgs.idl
+#    import, and unqualified `requires IAsyncInfo`.
+# RUN: %python %t/make_foundation_winmd.py %t/foundation.winmd
+# RUN: llvm-winmdidl /nologo /outdir:%t/out2 %t/foundation.winmd
+# RUN: not test -f %t/out2/Windows.Foundation.Collections.idl
+# RUN: FileCheck %s --check-prefix=FOUND --input-file=%t/out2/Windows.Foundation.idl
+# RUN: FileCheck %s --check-prefix=FMETA --input-file=%t/out2/Windows.Foundation.Metadata.idl
+
+# FOUND: import "IVectorChangedEventArgs.idl";
+# FOUND-NOT: AsyncStatus
+# FOUND-NOT: EventRegistrationToken
+# FOUND-NOT: HResult
+# FOUND-NOT: FoundationContract
+# FOUND-NOT: CollectionChange
+# FOUND-NOT: IAsyncOperation
+# FOUND: // Forward Declare
+# FOUND:         namespace Collections
+# FOUND-NEXT:         {
+# FOUND-NEXT:             interface IPropertySet;
+# FOUND-NEXT:         }
+# FOUND:         interface IAsyncAction;
+# FOUND:         namespace Collections
+# FOUND-NEXT:         {
+# FOUND-NEXT:             runtimeclass PropertySet;
+# FOUND-NEXT:         }
+# FOUND: // Type definition
+# FOUND:         namespace Collections
+# FOUND-NEXT:         {
+# FOUND-NEXT:             interface IPropertySet : IInspectable
+# FOUND-NEXT:             {
+# FOUND-NEXT:             }
+# FOUND-NEXT:         }
+# FOUND:         interface IAsyncAction : IInspectable
+# FOUND-NEXT:             requires
+# FOUND-NEXT:                 IAsyncInfo
+# FOUND-NEXT:         {
+# FOUND-NEXT:             HRESULT GetResults();
+# FOUND-NEXT:         }
+# FOUND:         namespace Collections
+# FOUND-NEXT:         {
+# FOUND-NEXT:             runtimeclass PropertySet
+# FOUND-NEXT:             {
+# FOUND-NEXT:                 [default] interface Windows.Foundation.Collections.IPropertySet;
+# FOUND-NEXT:             }
+# FOUND-NEXT:         }
+
+# FMETA-NOT: MarshalingType
+# FMETA-NOT: ThreadingModel
+# FMETA: typedef enum GCPressureAmount GCPressureAmount;
+# FMETA: enum GCPressureAmount
+
+#--- make_parity_winmd.py
+import struct, sys, pathlib
+
+def comp_uint(v):
+    if v <= 0x7F: return bytes([v])
+    if v <= 0x3FFF: return bytes([(v >> 8) | 0x80, v & 0xFF])
+    return bytes([((v >> 24) & 0x1F) | 0xC0, (v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF])
+
+def ser_str(s):
+    b = s.encode("utf-8")
+    return comp_uint(len(b)) + b
+
+class MiniMD:
+    def __init__(self, asm_name):
+        self.strings = bytearray(b"\x00")
+        self.str_map = {"": 0}
+        self.blobs = bytearray(b"\x00")
+        self.blob_map = {b"": 0}
+        self.tables = {i: [] for i in range(45)}
+        self.add_row(0x00, struct.pack("<HHHHH", 0, self.s(asm_name + ".winmd"), 1, 0, 0))
+        self.add_row(0x20, struct.pack("<IHHHHIHHH", 0x8004, 255, 255, 255, 255, 0x200, 0, self.s(asm_name), 0))
+        self.add_row(0x02, struct.pack("<IHHHHH", 0, self.s("<Module>"), 0, 0, 1, 1))
+
+    def s(self, txt):
+        if txt in self.str_map: return self.str_map[txt]
+        off = len(self.strings)
+        self.strings += txt.encode("utf-8") + b"\x00"
+        self.str_map[txt] = off
+        return off
+
+    def b(self, data):
+        data = bytes(data)
+        if data in self.blob_map: return self.blob_map[data]
+        off = len(self.blobs)
+        self.blobs += comp_uint(len(data)) + data
+        self.blob_map[data] = off
+        return off
+
+    def add_row(self, tid, raw):
+        self.tables[tid].append(raw)
+        return len(self.tables[tid])
+
+    def add_ar(self, name, flags=0x200):
+        return self.add_row(0x23, struct.pack("<HHHHIHHHH", 255, 255, 255, 255, flags, 0, self.s(name), 0, 0))
+
+    def add_tr(self, ar_idx, ns, name):
+        scope = (ar_idx << 2) | 2 # ResolutionScope: AssemblyRef = tag 2
+        return self.add_row(0x01, struct.pack("<HHH", scope, self.s(name), self.s(ns)))
+
+    def add_td(self, flags, ns, name, ext_tdr):
+        fl = len(self.tables[0x04]) + 1
+        ml = len(self.tables[0x06]) + 1
+        return self.add_row(0x02, struct.pack("<IHHHHH", flags, self.s(name), self.s(ns), ext_tdr, fl, ml))
+
+    def add_field(self, flags, name, sig):
+        return self.add_row(0x04, struct.pack("<HHH", flags, self.s(name), self.b(sig)))
+
+    def add_method(self, name, sig, flags=0x05C6, impl=0):
+        pl = len(self.tables[0x08]) + 1
+        return self.add_row(0x06, struct.pack("<IHHHHH", 0, impl, flags, self.s(name), self.b(sig), pl))
+
+    def add_param(self, seq, name, flags=1):
+        return self.add_row(0x08, struct.pack("<HHH", flags, seq, self.s(name)))
+
+    def add_ii(self, cls_td, itf_tdr):
+        return self.add_row(0x09, struct.pack("<HH", cls_td, itf_tdr))
+
+    def add_mr(self, tr_idx, name, sig):
+        parent = (tr_idx << 3) | 1 # MemberRefParent: TypeRef = tag 1
+        return self.add_row(0x0A, struct.pack("<HHH", parent, self.s(name), self.b(sig)))
+
+    def add_const(self, etype, field_idx, val_bytes):
+        parent = (field_idx << 2) | 0 # HasConstant: Field = tag 0
+        return self.add_row(0x0B, struct.pack("<BBHH", etype, 0, parent, self.b(val_bytes)))
+
+    def add_ca(self, hca_tbl_tag, row, mr_idx, val_bytes):
+        parent = (row << 5) | hca_tbl_tag
+        ctype = (mr_idx << 3) | 3 # CustomAttributeType: MemberRef = tag 3
+        return self.add_row(0x0C, struct.pack("<HHH", parent, ctype, self.b(val_bytes)))
+
+    def add_gp(self, num, td_idx, name):
+        owner = (td_idx << 1) | 0 # TypeOrMethodDef: TypeDef = tag 0
+        return self.add_row(0x2A, struct.pack("<HHHH", num, 0, owner, self.s(name)))
+
+    def serialize(self):
+        valid = 0
+        counts = bytearray()
+        body = bytearray()
+        for tid in range(45):
+            rows = self.tables[tid]
+            if rows:
+                valid |= (1 << tid)
+                counts += struct.pack("<I", len(rows))
+                for r in rows:
+                    body += r
+        tbl_stream = bytearray(struct.pack("<IBBBBQQ", 0, 2, 0, 0, 1, valid, 0)) + counts + body
+        def pad4(x):
+            while len(x) % 4: x.append(0)
+            return bytes(x)
+        streams = [
+            (b"#~\x00\x00", pad4(tbl_stream)),
+            (b"#Strings\x00\x00\x00\x00", pad4(self.strings)),
+            (b"#US\x00", b"\x00\x00\x00\x00"),
+            (b"#GUID\x00\x00\x00", bytes(16)),
+            (b"#Blob\x00\x00\x00", pad4(self.blobs)),
+        ]
+        ver = b"WindowsRuntime 1.4\x00\x00"
+        hdr = bytearray(b"BSJB" + struct.pack("<HHI", 1, 1, 0) + struct.pack("<I", len(ver)) + ver + struct.pack("<HH", 0, len(streams)))
+        off = len(hdr) + sum(8 + len(n) for n, _ in streams)
+        for n, d in streams:
+            hdr += struct.pack("<II", off, len(d)) + n
+            off += len(d)
+        for _, d in streams:
+            hdr += d
+        return bytes(hdr)
+
+def tdr_td(r): return (r << 2) | 0
+def tdr_tr(r): return (r << 2) | 1
+
+if __name__ == "__main__":
+    md = MiniMD("Contoso.Demo")
+    ar_ms = md.add_ar("mscorlib", 0)
+    ar_wf = md.add_ar("Windows.Foundation")
+    ar_ext = md.add_ar("Contoso.Ext")
+    ar_sub = md.add_ar("Contoso.Ext.Sub")
+
+    tr_obj = md.add_tr(ar_ms, "System", "Object")
+    tr_enum = md.add_tr(ar_ms, "System", "Enum")
+    tr_type = md.add_tr(ar_ms, "System", "Type")
+    tr_hr = md.add_tr(ar_wf, "Windows.Foundation", "HResult")
+    tr_tok = md.add_tr(ar_wf, "Windows.Foundation", "EventRegistrationToken")
+    tr_vec = md.add_tr(ar_wf, "Windows.Foundation.Collections", "IVector`1")
+    tr_teh = md.add_tr(ar_wf, "Windows.Foundation", "TypedEventHandler`2")
+    tr_exp = md.add_tr(ar_wf, "Windows.Foundation.Metadata", "ExperimentalAttribute")
+    tr_whh = md.add_tr(ar_wf, "Windows.Foundation.Metadata", "WebHostHiddenAttribute")
+    tr_rem = md.add_tr(ar_wf, "Windows.Foundation.Metadata", "RemoteAsyncAttribute")
+    tr_dap = md.add_tr(ar_wf, "Windows.Foundation.Metadata", "DualApiPartitionAttribute")
+    tr_ovl = md.add_tr(ar_wf, "Windows.Foundation.Metadata", "OverloadAttribute")
+    tr_def = md.add_tr(ar_wf, "Windows.Foundation.Metadata", "DefaultAttribute")
+    tr_cv = md.add_tr(ar_wf, "Windows.Foundation.Metadata", "ContractVersionAttribute")
+
+    tr_alpha = md.add_tr(ar_ext, "Contoso.Ext", "AlphaItem")
+    tr_beta = md.add_tr(ar_ext, "Contoso.Ext", "BetaStruct")
+    tr_gamma = md.add_tr(ar_ext, "Contoso.Ext", "IGamma")
+    tr_subitem = md.add_tr(ar_sub, "Contoso.Ext.Sub", "SubItem")
+
+    sig_ctor0 = bytes([0x20, 0, 0x01])
+    sig_ctor_s = bytes([0x20, 1, 0x01, 0x0E])
+    sig_ctor_type_u4 = bytes([0x20, 2, 0x01, 0x12]) + comp_uint(tdr_tr(tr_type)) + bytes([0x09])
+
+    mr_exp = md.add_mr(tr_exp, ".ctor", sig_ctor0)
+    mr_whh = md.add_mr(tr_whh, ".ctor", sig_ctor0)
+    mr_rem = md.add_mr(tr_rem, ".ctor", sig_ctor0)
+    mr_dap = md.add_mr(tr_dap, ".ctor", sig_ctor0)
+    mr_ovl = md.add_mr(tr_ovl, ".ctor", sig_ctor_s)
+    mr_def = md.add_mr(tr_def, ".ctor", sig_ctor0)
+    mr_cv = md.add_mr(tr_cv, ".ctor", sig_ctor_type_u4)
+
+    # TypeDef 2: enum DemoEnum
+    td_enum = md.add_td(0x4101, "Contoso.Demo", "DemoEnum", tdr_tr(tr_enum))
+    md.add_field(0x0606, "value__", bytes([0x06, 0x08]))
+    f_base = md.add_field(0x8056, "Base", bytes([0x06, 0x08]))
+    md.add_const(0x08, f_base, struct.pack("<i", 0))
+    f_prev = md.add_field(0x8056, "Preview", bytes([0x06, 0x08]))
+    md.add_const(0x08, f_prev, struct.pack("<i", 1))
+    md.add_ca(3, td_enum, mr_exp, b"\x01\x00\x00\x00")
+    md.add_ca(1, f_prev, mr_exp, b"\x01\x00\x00\x00")
+    md.add_ca(1, f_prev, mr_cv, b"\x01\x00" + ser_str("Contoso.Ext.ExtContract") + struct.pack("<IH", 0x00020000, 0))
+
+    # TypeDef 3: open generic interface IGenericBox`1
+    td_gbox = md.add_td(0x40A1, "Contoso.Demo", "IGenericBox`1", 0)
+    md.add_gp(0, td_gbox, "T")
+    md.add_method("Unbox", bytes([0x20, 0, 0x13, 0])) # returns VAR 0
+    md.add_ca(3, td_gbox, mr_whh, b"\x01\x00\x00\x00")
+
+    # TypeDef 4: interface IDemo
+    td_idemo = md.add_td(0x40A1, "Contoso.Demo", "IDemo", 0)
+    # TypeDef 5 will be DemoClass (pre-known index = 5!)
+    td_cls_num = 5
+    vec_str = bytes([0x15, 0x12]) + comp_uint(tdr_tr(tr_vec)) + bytes([1, 0x0E])
+    vec_cls = bytes([0x15, 0x12]) + comp_uint(tdr_tr(tr_vec)) + bytes([1, 0x12]) + comp_uint(tdr_td(td_cls_num))
+    teh_cls = bytes([0x15, 0x12]) + comp_uint(tdr_tr(tr_teh)) + bytes([2, 0x12]) + comp_uint(tdr_td(td_cls_num)) + bytes([0x1C])
+
+    sig_compute = (
+        bytes([0x20, 5]) + vec_str
+        + bytes([0x11]) + comp_uint(tdr_tr(tr_hr))
+        + bytes([0x12]) + comp_uint(tdr_tr(tr_alpha))
+        + bytes([0x11]) + comp_uint(tdr_tr(tr_beta))
+        + bytes([0x12]) + comp_uint(tdr_tr(tr_gamma))
+        + bytes([0x12]) + comp_uint(tdr_tr(tr_subitem))
+    )
+    m_comp = md.add_method("Compute", sig_compute)
+    md.add_param(1, "hr"); md.add_param(2, "a"); md.add_param(3, "b"); md.add_param(4, "g"); md.add_param(5, "s")
+    md.add_ca(0, m_comp, mr_ovl, b"\x01\x00" + ser_str("ComputeWithCode") + b"\x00\x00")
+    md.add_ca(0, m_comp, mr_exp, b"\x01\x00\x00\x00")
+    md.add_ca(0, m_comp, mr_rem, b"\x01\x00\x00\x00")
+
+    m_get = md.add_method("GetDemos", bytes([0x20, 0]) + vec_cls)
+    md.add_ca(0, m_get, mr_whh, b"\x01\x00\x00\x00")
+
+    m_ev = md.add_method("add_Changed", bytes([0x20, 1, 0x11]) + comp_uint(tdr_tr(tr_tok)) + teh_cls, flags=0x0DC6)
+    md.add_param(1, "handler")
+
+    md.add_ca(3, td_idemo, mr_exp, b"\x01\x00\x00\x00")
+    md.add_ca(3, td_idemo, mr_whh, b"\x01\x00\x00\x00")
+
+    # TypeDef 5: runtimeclass DemoClass
+    td_cls = md.add_td(0x4101, "Contoso.Demo", "DemoClass", tdr_tr(tr_obj))
+    assert td_cls == td_cls_num
+    ii_row = md.add_ii(td_cls, tdr_td(td_idemo))
+    md.add_ca(5, ii_row, mr_def, b"\x01\x00\x00\x00")
+    md.add_ca(5, ii_row, mr_exp, b"\x01\x00\x00\x00")
+    md.add_ca(5, ii_row, mr_whh, b"\x01\x00\x00\x00")
+    # DualApiPartitionAttribute with named field `version = 0x06020000`
+    dap_blob = b"\x01\x00" + struct.pack("<HBB", 1, 0x53, 0x09) + ser_str("version") + struct.pack("<I", 0x06020000)
+    md.add_ca(3, td_cls, mr_dap, dap_blob)
+    md.add_ca(3, td_cls, mr_exp, b"\x01\x00\x00\x00")
+    md.add_ca(3, td_cls, mr_whh, b"\x01\x00\x00\x00")
+
+    pathlib.Path(sys.argv[1]).write_bytes(md.serialize())
+
+#--- make_foundation_winmd.py
+import pathlib, struct, sys
+sys.path.insert(0, str(pathlib.Path(__file__).parent))
+from make_parity_winmd import MiniMD, tdr_td, tdr_tr
+
+md = MiniMD("Windows.Foundation.FoundationContract")
+ar_ms = md.add_ar("mscorlib", 0)
+tr_obj = md.add_tr(ar_ms, "System", "Object")
+tr_val = md.add_tr(ar_ms, "System", "ValueType")
+tr_enum = md.add_tr(ar_ms, "System", "Enum")
+tr_def = md.add_tr(ar_ms, "Windows.Foundation.Metadata", "DefaultAttribute")
+mr_def = md.add_mr(tr_def, ".ctor", bytes([0x20, 0, 0x01]))
+
+# Built-in Windows.Foundation types that MUST be skipped:
+md.add_td(0x4101, "Windows.Foundation", "AsyncStatus", tdr_tr(tr_enum))
+td_iasyncinfo = md.add_td(0x40A1, "Windows.Foundation", "IAsyncInfo", 0)
+md.add_td(0x4101, "Windows.Foundation", "EventRegistrationToken", tdr_tr(tr_val))
+md.add_td(0x4101, "Windows.Foundation", "HResult", tdr_tr(tr_val))
+md.add_td(0x4101, "Windows.Foundation", "FoundationContract", tdr_tr(tr_val))
+md.add_td(0x40A1, "Windows.Foundation", "IAsyncOperation`1", 0)
+
+# Concrete Windows.Foundation type kept (requires IAsyncInfo -> unqualified!):
+td_iaa = md.add_td(0x40A1, "Windows.Foundation", "IAsyncAction", 0)
+md.add_method("GetResults", bytes([0x20, 0, 0x01]))
+md.add_ii(td_iaa, tdr_td(td_iasyncinfo))
+
+# Windows.Foundation.Collections built-ins skipped + concrete folded:
+md.add_td(0x4101, "Windows.Foundation.Collections", "CollectionChange", tdr_tr(tr_enum))
+md.add_td(0x40A1, "Windows.Foundation.Collections", "IVectorChangedEventArgs", 0)
+md.add_td(0x40A1, "Windows.Foundation.Collections", "IVector`1", 0)
+td_ipset = md.add_td(0x40A1, "Windows.Foundation.Collections", "IPropertySet", 0)
+td_pset = md.add_td(0x4101, "Windows.Foundation.Collections", "PropertySet", tdr_tr(tr_obj))
+ii_pset = md.add_ii(td_pset, tdr_td(td_ipset))
+md.add_ca(5, ii_pset, mr_def, b"\x01\x00\x00\x00")
+
+# Windows.Foundation.Metadata attribute enums skipped + GCPressureAmount kept:
+md.add_td(0x4101, "Windows.Foundation.Metadata", "MarshalingType", tdr_tr(tr_enum))
+md.add_td(0x4101, "Windows.Foundation.Metadata", "ThreadingModel", tdr_tr(tr_enum))
+td_gc = md.add_td(0x4101, "Windows.Foundation.Metadata", "GCPressureAmount", tdr_tr(tr_enum))
+md.add_field(0x0606, "value__", bytes([0x06, 0x08]))
+f_low = md.add_field(0x8056, "Low", bytes([0x06, 0x08]))
+md.add_const(0x08, f_low, struct.pack("<i", 0))
+
+pathlib.Path(sys.argv[1]).write_bytes(md.serialize())
