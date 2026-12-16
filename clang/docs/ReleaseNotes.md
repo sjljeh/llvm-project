@@ -1889,6 +1889,10 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
   redeclarations mixing fixed and non-fixed underlying type specifications,
   emitting a `-Wmicrosoft-fixed-enum` extension warning.
 
+- Clang now rejects calls to `alloca`, `_alloca`, and `__builtin_alloca*`
+  inside C++ `catch` blocks on Windows EH targets (including within template
+  instantiations), matching MSVC.
+
 #### LoongArch Support
 
 - `loongarch32-*-none-elf` and `loongarch64-*-none-elf` targets now use the

@@ -2795,6 +2795,7 @@ StmtResult Parser::ParseCXXCatchBlock(bool FnCatch) {
     return StmtError(Diag(Tok, diag::err_expected) << tok::l_brace);
 
   // FIXME: Possible draft standard bug: attribute-specifier should be allowed?
+  Sema::CXXCatchHandlerScopeRAII CatchHandlerScope(Actions);
   StmtResult Block(ParseCompoundStatement());
   if (Block.isInvalid())
     return Block;

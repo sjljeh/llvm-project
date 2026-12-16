@@ -196,6 +196,9 @@ public:
   /// First use of a VLA within the current function.
   SourceLocation FirstVLALoc;
 
+  /// Nesting depth of active C++ catch handler blocks within this function.
+  unsigned CXXCatchHandlerDepth = 0;
+
 private:
   /// Used to determine if errors occurred in this function or block.
   DiagnosticErrorTrap ErrorTrap;

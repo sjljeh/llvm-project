@@ -3880,6 +3880,9 @@ def warn_alloca : Warning<
   "failure may still occur, resulting in a possibly exploitable security vulnerability">,
   InGroup<DiagGroup<"alloca">>, DefaultIgnore;
 
+def err_ms_alloca_in_catch : Error<
+  "%0 cannot be called from within a catch block">;
+
 def warn_alloca_align_alignof : Warning<
   "second argument to __builtin_alloca_with_align is supposed to be in bits">,
   InGroup<DiagGroup<"alloca-with-align-alignof">>;
