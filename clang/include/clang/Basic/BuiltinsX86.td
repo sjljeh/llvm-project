@@ -143,6 +143,22 @@ let Features = "sse", Attributes = [NoThrow] in {
   def sfence : X86Builtin<"void()">;
 }
 
+class X86NoPrefixLangBuiltin<string prototype, string languages = "">
+    : LangBuiltin<languages> {
+  let Spellings = [NAME];
+  let Prototype = prototype;
+}
+
+let Languages = "ALL_MS_LANGUAGES", Attributes = [NoThrow, RequiredVectorWidth<128>] in {
+  def __builtin_msvc_mm_cvtss_f32 : X86NoPrefixLangBuiltin<"float(_Vector<4, float>)">;
+  def __builtin_msvc_mm_div_ps : X86NoPrefixLangBuiltin<"_Vector<4, float>(_Vector<4, float>, _Vector<4, float>)">;
+  def __builtin_msvc_mm_load_ss : X86NoPrefixLangBuiltin<"_Vector<4, float>(float const *)">;
+  def __builtin_msvc_mm_set_ps1 : X86NoPrefixLangBuiltin<"_Vector<4, float>(float)">;
+  def __builtin_msvc_mm_set_ss : X86NoPrefixLangBuiltin<"_Vector<4, float>(float)">;
+  def __builtin_msvc_mm_sqrt_ss : X86NoPrefixLangBuiltin<"_Vector<4, float>(_Vector<4, float>)">;
+  def __builtin_msvc_mm_store_ss : X86NoPrefixLangBuiltin<"void(float *, _Vector<4, float>)">;
+}
+
 let Features = "sse", Header = "xmmintrin.h", Attributes = [NoThrow, RequireDeclaration] in {
   def _mm_sfence : X86LibBuiltin<"void()">;
 }
@@ -194,6 +210,44 @@ let Features = "sse2", Attributes = [NoThrow] in {
 
 let Features = "sse2", Header = "emmintrin.h", Attributes = [NoThrow, RequireDeclaration] in {
   def _mm_clflush : X86LibBuiltin<"void(void const *)">;
+}
+
+let Languages = "ALL_MS_LANGUAGES", Attributes = [NoThrow, RequiredVectorWidth<128>] in {
+  def __builtin_msvc_mm_cmpeq_epi16 : X86NoPrefixLangBuiltin<"_Vector<8, short>(_Vector<8, short>, _Vector<8, short>)">;
+  def __builtin_msvc_mm_cmpeq_epi8 : X86NoPrefixLangBuiltin<"_Vector<16, char>(_Vector<16, char>, _Vector<16, char>)">;
+  def __builtin_msvc_mm_cvtpd_ps : X86NoPrefixLangBuiltin<"_Vector<4, float>(_Vector<2, double>)">;
+  def __builtin_msvc_mm_cvtsd_f64 : X86NoPrefixLangBuiltin<"double(_Vector<2, double>)">;
+  def __builtin_msvc_mm_cvtss_sd : X86NoPrefixLangBuiltin<"_Vector<2, double>(_Vector<2, double>, _Vector<4, float>)">;
+  def __builtin_msvc_mm_cvtsi32_si128 : X86NoPrefixLangBuiltin<"_Vector<4, int>(int)">;
+  def __builtin_msvc_mm_load_sd : X86NoPrefixLangBuiltin<"_Vector<2, double>(double const *)">;
+  def __builtin_msvc_mm_loadu_si128 : X86NoPrefixLangBuiltin<"_Vector<2, long long int>(void const *)">;
+  def __builtin_msvc_mm_movemask_epi8 : X86NoPrefixLangBuiltin<"int(_Vector<16, char>)">;
+  def __builtin_msvc_mm_or_si128 : X86NoPrefixLangBuiltin<"_Vector<2, long long int>(_Vector<2, long long int>, _Vector<2, long long int>)">;
+  def __builtin_msvc_mm_set_sd : X86NoPrefixLangBuiltin<"_Vector<2, double>(double)">;
+  def __builtin_msvc_mm_setzero_pd : X86NoPrefixLangBuiltin<"_Vector<2, double>()">;
+  def __builtin_msvc_mm_setzero_si128 : X86NoPrefixLangBuiltin<"_Vector<2, long long int>()">;
+  def __builtin_msvc_mm_shuffle_epi32 : X86NoPrefixLangBuiltin<"_Vector<4, int>(_Vector<4, int>, _Constant int)">;
+  def __builtin_msvc_mm_slli_si128 : X86NoPrefixLangBuiltin<"_Vector<2, long long int>(_Vector<2, long long int>, _Constant int)">;
+  def __builtin_msvc_mm_sqrt_sd : X86NoPrefixLangBuiltin<"_Vector<2, double>(_Vector<2, double>, _Vector<2, double>)">;
+  def __builtin_msvc_mm_srli_si128 : X86NoPrefixLangBuiltin<"_Vector<2, long long int>(_Vector<2, long long int>, _Constant int)">;
+  def __builtin_msvc_mm_store_sd : X86NoPrefixLangBuiltin<"void(double *, _Vector<2, double>)">;
+  def __builtin_msvc_mm_storeu_si128 : X86NoPrefixLangBuiltin<"void(void *, _Vector<2, long long int>)">;
+  def __builtin_msvc_mm_unpackhi_epi16 : X86NoPrefixLangBuiltin<"_Vector<8, short>(_Vector<8, short>, _Vector<8, short>)">;
+  def __builtin_msvc_mm_unpackhi_epi8 : X86NoPrefixLangBuiltin<"_Vector<16, char>(_Vector<16, char>, _Vector<16, char>)">;
+  def __builtin_msvc_mm_unpacklo_epi16 : X86NoPrefixLangBuiltin<"_Vector<8, short>(_Vector<8, short>, _Vector<8, short>)">;
+  def __builtin_msvc_mm_unpacklo_epi8 : X86NoPrefixLangBuiltin<"_Vector<16, char>(_Vector<16, char>, _Vector<16, char>)">;
+  def __builtin_msvc_mm_xor_si128 : X86NoPrefixLangBuiltin<"_Vector<2, long long int>(_Vector<2, long long int>, _Vector<2, long long int>)">;
+}
+
+let Languages = "ALL_MS_LANGUAGES", Attributes = [NoThrow, RequiredVectorWidth<256>] in {
+  def __builtin_msvc_mm256_cmpeq_epi16 : X86NoPrefixLangBuiltin<"_Vector<16, short>(_Vector<16, short>, _Vector<16, short>)">;
+  def __builtin_msvc_mm256_cmpeq_epi8 : X86NoPrefixLangBuiltin<"_Vector<32, char>(_Vector<32, char>, _Vector<32, char>)">;
+  def __builtin_msvc_mm256_movemask_epi8 : X86NoPrefixLangBuiltin<"int(_Vector<32, char>)">;
+  def __builtin_msvc_mm256_setzero_si256 : X86NoPrefixLangBuiltin<"_Vector<4, long long int>()">;
+}
+
+let Languages = "ALL_MS_LANGUAGES", Attributes = [NoThrow] in {
+  def __builtin_msvc_mm256_zeroupper : X86NoPrefixLangBuiltin<"void()">;
 }
 
 let Features = "sse2", Attributes = [NoThrow] in {

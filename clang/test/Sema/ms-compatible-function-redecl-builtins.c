@@ -14,3 +14,22 @@ void addr_space_diff_pointee(float __attribute__((address_space(1))) *); // expe
 
 void same_addr_space(int __attribute__((address_space(1))) *); // expected-note {{previous declaration is here}}
 void same_addr_space(float __attribute__((address_space(1))) *); // expected-warning {{parameter 1 of 'same_addr_space' has a different pointer type in a redeclaration; this is a Microsoft compatibility extension}}
+
+// File-scope static C declarations of MSVC intrin_type vector helpers must not
+// get BuiltinAttr attached (allowing a subsequent static definition).
+typedef union __declspec(intrin_type) __declspec(align(16)) __m128 {
+  float m128_f32[4];
+} __m128;
+
+static __m128 _mm_div_ps(__m128, __m128);
+static __m128 _mm_div_ps(__m128 a, __m128 b) {
+  return a;
+}
+
+static __m128 _mm_set_ps1(float);
+__m128 _mm_set_ps1(float);
+static __m128 _mm_set_ps1(float x) {
+  __m128 r;
+  r.m128_f32[0] = x;
+  return r;
+}

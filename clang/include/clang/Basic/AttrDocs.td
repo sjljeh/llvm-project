@@ -8228,6 +8228,17 @@ when accessing a ``thread_local`` variable under the Microsoft C++ ABI.
   }];
 }
 
+def MSIntrinsicTypeDocs : Documentation {
+  let Category = DocCatDecl;
+  let Content = [{
+The ``__declspec(intrin_type)`` attribute marks a struct or union type (such as
+MSVC's ``__m128``, ``__m128d``, ``__m128i``, and ``__m256i`` vector types) as a
+compiler intrinsic type under ``-fms-extensions``. Clang recognizes this
+attribute to identify MSVC-style vector intrinsic declarations in Microsoft SDK
+and STL headers.
+  }];
+}
+
 def MSAllocatorDocs : Documentation {
   let Category = DocCatFunction;
   let Content = [{

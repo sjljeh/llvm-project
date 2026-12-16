@@ -16,6 +16,7 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/IntrinsicsX86.h"
+#include "llvm/Support/xxhash.h"
 #include "llvm/TargetParser/X86TargetParser.h"
 
 using namespace clang;
@@ -750,13 +751,58 @@ Value *CodeGenFunction::EmitX86CpuInit() {
 
 
 Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
-                                           const CallExpr *E) {
+                                           const CallExpr *E,
+                                           ReturnValueSlot ReturnValue) {
   if (BuiltinID == Builtin::BI__builtin_cpu_is)
     return EmitX86CpuIs(E);
   if (BuiltinID == Builtin::BI__builtin_cpu_supports)
     return EmitX86CpuSupports(E);
   if (BuiltinID == Builtin::BI__builtin_cpu_init)
     return EmitX86CpuInit();
+
+  auto StoreMSVectorResult = [&](Value *V) -> Value * {
+    if (!ReturnValue.isNull())
+      Builder.CreateStore(
+          V, ReturnValue.getAddress().withElementType(V->getType()),
+          ReturnValue.isVolatile());
+    return V;
+  };
+
+  auto LoadMSVectorArg = [&](unsigned ArgNo, llvm::Type *Ty) -> Value * {
+    RValue RV = EmitAnyExprToTemp(E->getArg(ArgNo));
+    if (RV.isScalar())
+      return Builder.CreateBitCast(RV.getScalarVal(), Ty);
+    Address Addr = RV.getAggregateAddress().withElementType(Ty);
+    return Builder.CreateLoad(Addr, /*IsVolatile=*/false);
+  };
+
+  auto EmitMSVectorArgPtr = [&](unsigned ArgNo, llvm::Type *Ty) -> Value * {
+    RValue RV = EmitAnyExprToTemp(E->getArg(ArgNo));
+    if (RV.isScalar()) {
+      RawAddress Tmp = CreateDefaultAlignTempAlloca(Ty, "msvec.arg");
+      Builder.CreateStore(Builder.CreateBitCast(RV.getScalarVal(), Ty), Tmp);
+      return Tmp.getPointer();
+    }
+    return RV.getAggregateAddress().emitRawPointer(*this);
+  };
+
+  auto EmitMSScalarArgPtr = [&](unsigned ArgNo) -> Value * {
+    Value *V = EmitScalarExpr(E->getArg(ArgNo));
+    RawAddress Tmp = CreateDefaultAlignTempAlloca(V->getType(), "msscalar.arg");
+    Builder.CreateStore(V, Tmp);
+    return Tmp.getPointer();
+  };
+
+  auto LoadMSPointerArg = [&](unsigned ArgNo) -> Value * {
+    return EmitScalarExpr(E->getArg(ArgNo));
+  };
+
+  auto GetConstantIntArg = [&](unsigned ArgNo) -> uint64_t {
+    std::optional<llvm::APSInt> Result =
+        E->getArg(ArgNo)->getIntegerConstantExpr(getContext());
+    assert(Result && "Expected constant immediate argument");
+    return Result->getZExtValue();
+  };
 
   auto HasCurFnFeature = [&](StringRef Feature) -> bool {
     llvm::Attribute Attr = CurFn->getFnAttribute("target-features");
@@ -981,6 +1027,49 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
     return CI;
   };
 
+  auto CallMSVCVectorOutThunk =
+      [&](llvm::Function *Thunk, llvm::Type *VecTy,
+          ArrayRef<Value *> ExtraArgs) -> Value * {
+    SmallVector<Value *, 4> CallArgs;
+    if (!ReturnValue.isNull() && !ReturnValue.isVolatile()) {
+      CallArgs.push_back(ReturnValue.getAddress().emitRawPointer(*this));
+      CallArgs.append(ExtraArgs.begin(), ExtraArgs.end());
+      return CallMSVCThunk(Thunk, CallArgs);
+    }
+    RawAddress TmpOut = CreateDefaultAlignTempAlloca(VecTy, "msvec.out");
+    CallArgs.push_back(TmpOut.getPointer());
+    CallArgs.append(ExtraArgs.begin(), ExtraArgs.end());
+    CallMSVCThunk(Thunk, CallArgs);
+    Value *Res = Builder.CreateLoad(TmpOut);
+    return StoreMSVectorResult(Res);
+  };
+
+  auto CallMSVCScalarOutThunk = [&](llvm::Function *Thunk, llvm::Type *ScalarTy,
+                                    ArrayRef<Value *> ExtraArgs) -> Value * {
+    RawAddress TmpOut = CreateDefaultAlignTempAlloca(ScalarTy, "msscalar.out");
+    SmallVector<Value *, 4> CallArgs;
+    CallArgs.push_back(TmpOut.getPointer());
+    CallArgs.append(ExtraArgs.begin(), ExtraArgs.end());
+    CallMSVCThunk(Thunk, CallArgs);
+    return Builder.CreateLoad(TmpOut);
+  };
+
+  auto EmitScalarSqrt = [&](llvm::IRBuilderBase &B, Value *V,
+                            const Twine &Name) -> Value * {
+    if (B.getIsFPConstrained()) {
+      Function *F = CGM.getIntrinsic(Intrinsic::experimental_constrained_sqrt,
+                                     V->getType());
+      return B.CreateConstrainedFPCall(F, V, Name);
+    }
+    return B.CreateUnaryIntrinsic(Intrinsic::sqrt, V, nullptr, Name);
+  };
+
+  auto ShuffleWithZero = [](llvm::IRBuilderBase &B, Value *V,
+                            ArrayRef<int> Indices) -> Value * {
+    return B.CreateShuffleVector(
+        V, llvm::Constant::getNullValue(V->getType()), Indices);
+  };
+
   llvm::PointerType *UnqualPtrTy =
       llvm::PointerType::getUnqual(getLLVMContext());
 
@@ -1020,6 +1109,673 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
                            {DestPtr, ExchangeHigh, ExchangeLow, ComparandPtr});
     }
     return EmitMSVCBuiltinExpr(*MsvcIntId, E);
+  }
+
+  switch (BuiltinID) {
+  default:
+    break;
+  case X86::BI__builtin_msvc_mm_cvtss_f32: {
+    auto *V4F = llvm::FixedVectorType::get(Builder.getFloatTy(), 4);
+    if (HasCurFnFeature("sse"))
+      return Builder.CreateExtractElement(LoadMSVectorArg(0, V4F), (uint64_t)0);
+    Value *Arg0 = EmitMSVectorArgPtr(0, V4F);
+    auto *FTy = llvm::FunctionType::get(VoidTy, {UnqualPtrTy, UnqualPtrTy},
+                                        false);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        "mm_cvtss_f32", "sse", 128, FTy, /*IsFP=*/false,
+        [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+          Value *V = TB.CreateAlignedLoad(V4F, F->getArg(1), Align(1));
+          Value *S = TB.CreateExtractElement(V, (uint64_t)0);
+          TB.CreateAlignedStore(TB.CreateBitCast(S, Int32Ty), F->getArg(0),
+                                Align(1));
+          TB.CreateRetVoid();
+        });
+    return CallMSVCScalarOutThunk(Thunk, Builder.getFloatTy(), {Arg0});
+  }
+  case X86::BI__builtin_msvc_mm_div_ps: {
+    CodeGenFunction::CGFPOptionsRAII FPOptsRAII(*this, E);
+    auto *V4F = llvm::FixedVectorType::get(Builder.getFloatTy(), 4);
+    if (HasCurFnFeature("sse")) {
+      Value *A = LoadMSVectorArg(0, V4F);
+      Value *B = LoadMSVectorArg(1, V4F);
+      return StoreMSVectorResult(Builder.CreateFDiv(A, B, "divps"));
+    }
+    Value *Arg0 = EmitMSVectorArgPtr(0, V4F);
+    Value *Arg1 = EmitMSVectorArgPtr(1, V4F);
+    auto *FTy = llvm::FunctionType::get(
+        VoidTy, {UnqualPtrTy, UnqualPtrTy, UnqualPtrTy}, false);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        "mm_div_ps", "sse", 128, FTy, /*IsFP=*/true,
+        [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+          Value *A = TB.CreateAlignedLoad(V4F, F->getArg(1), Align(1));
+          Value *B = TB.CreateAlignedLoad(V4F, F->getArg(2), Align(1));
+          TB.CreateAlignedStore(TB.CreateFDiv(A, B, "divps"), F->getArg(0),
+                                Align(1));
+          TB.CreateRetVoid();
+        });
+    return CallMSVCVectorOutThunk(Thunk, V4F, {Arg0, Arg1});
+  }
+  case X86::BI__builtin_msvc_mm_set_ss: {
+    auto *V4F = llvm::FixedVectorType::get(Builder.getFloatTy(), 4);
+    if (HasCurFnFeature("sse")) {
+      Value *V = llvm::Constant::getNullValue(V4F);
+      return StoreMSVectorResult(Builder.CreateInsertElement(
+          V, EmitScalarExpr(E->getArg(0)), (uint64_t)0));
+    }
+    Value *Arg0 = EmitMSScalarArgPtr(0);
+    auto *FTy = llvm::FunctionType::get(VoidTy, {UnqualPtrTy, UnqualPtrTy},
+                                        false);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        "mm_set_ss", "sse", 128, FTy, /*IsFP=*/false,
+        [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+          Value *Bits = TB.CreateAlignedLoad(Int32Ty, F->getArg(1), Align(1));
+          Value *S = TB.CreateBitCast(Bits, Builder.getFloatTy());
+          Value *V = llvm::Constant::getNullValue(V4F);
+          TB.CreateAlignedStore(TB.CreateInsertElement(V, S, (uint64_t)0),
+                                F->getArg(0), Align(1));
+          TB.CreateRetVoid();
+        });
+    return CallMSVCVectorOutThunk(Thunk, V4F, {Arg0});
+  }
+  case X86::BI__builtin_msvc_mm_set_ps1: {
+    auto *V4F = llvm::FixedVectorType::get(Builder.getFloatTy(), 4);
+    if (HasCurFnFeature("sse"))
+      return StoreMSVectorResult(
+          Builder.CreateVectorSplat(4, EmitScalarExpr(E->getArg(0))));
+    Value *Arg0 = EmitMSScalarArgPtr(0);
+    auto *FTy = llvm::FunctionType::get(VoidTy, {UnqualPtrTy, UnqualPtrTy},
+                                        false);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        "mm_set_ps1", "sse", 128, FTy, /*IsFP=*/false,
+        [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+          Value *Bits = TB.CreateAlignedLoad(Int32Ty, F->getArg(1), Align(1));
+          Value *S = TB.CreateBitCast(Bits, Builder.getFloatTy());
+          TB.CreateAlignedStore(TB.CreateVectorSplat(4, S), F->getArg(0),
+                                Align(1));
+          TB.CreateRetVoid();
+        });
+    return CallMSVCVectorOutThunk(Thunk, V4F, {Arg0});
+  }
+  case X86::BI__builtin_msvc_mm_load_ss: {
+    auto *V4F = llvm::FixedVectorType::get(Builder.getFloatTy(), 4);
+    if (HasCurFnFeature("sse")) {
+      Value *Scalar = Builder.CreateLoad(Address(
+          LoadMSPointerArg(0), Builder.getFloatTy(), CharUnits::fromQuantity(1)));
+      Value *V = llvm::Constant::getNullValue(V4F);
+      return StoreMSVectorResult(
+          Builder.CreateInsertElement(V, Scalar, (uint64_t)0));
+    }
+    Value *Src = LoadMSPointerArg(0);
+    auto *FTy = llvm::FunctionType::get(VoidTy, {UnqualPtrTy, UnqualPtrTy},
+                                        false);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        "mm_load_ss", "sse", 128, FTy, /*IsFP=*/false,
+        [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+          Value *Bits = TB.CreateAlignedLoad(Int32Ty, F->getArg(1), Align(1));
+          Value *S = TB.CreateBitCast(Bits, Builder.getFloatTy());
+          Value *V = llvm::Constant::getNullValue(V4F);
+          TB.CreateAlignedStore(TB.CreateInsertElement(V, S, (uint64_t)0),
+                                F->getArg(0), Align(1));
+          TB.CreateRetVoid();
+        });
+    return CallMSVCVectorOutThunk(Thunk, V4F, {Src});
+  }
+  case X86::BI__builtin_msvc_mm_store_ss: {
+    auto *V4F = llvm::FixedVectorType::get(Builder.getFloatTy(), 4);
+    if (HasCurFnFeature("sse")) {
+      Value *V = LoadMSVectorArg(1, V4F);
+      Value *Scalar = Builder.CreateExtractElement(V, (uint64_t)0);
+      return Builder.CreateStore(
+          Scalar, Address(LoadMSPointerArg(0), Builder.getFloatTy(),
+                          CharUnits::fromQuantity(1)));
+    }
+    Value *Dst = LoadMSPointerArg(0);
+    Value *Arg1 = EmitMSVectorArgPtr(1, V4F);
+    auto *FTy = llvm::FunctionType::get(VoidTy, {UnqualPtrTy, UnqualPtrTy},
+                                        false);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        "mm_store_ss", "sse", 128, FTy, /*IsFP=*/false,
+        [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+          Value *V = TB.CreateAlignedLoad(V4F, F->getArg(1), Align(1));
+          Value *S = TB.CreateExtractElement(V, (uint64_t)0);
+          TB.CreateAlignedStore(TB.CreateBitCast(S, Int32Ty), F->getArg(0),
+                                Align(1));
+          TB.CreateRetVoid();
+        });
+    return CallMSVCThunk(Thunk, {Dst, Arg1});
+  }
+  case X86::BI__builtin_msvc_mm_sqrt_ss: {
+    CodeGenFunction::CGFPOptionsRAII FPOptsRAII(*this, E);
+    auto *V4F = llvm::FixedVectorType::get(Builder.getFloatTy(), 4);
+    if (HasCurFnFeature("sse")) {
+      Value *V = LoadMSVectorArg(0, V4F);
+      Value *Scalar = Builder.CreateExtractElement(V, (uint64_t)0);
+      Value *Sqrt = EmitScalarSqrt(Builder, Scalar, "sqrtss");
+      return StoreMSVectorResult(
+          Builder.CreateInsertElement(V, Sqrt, (uint64_t)0));
+    }
+    Value *Arg0 = EmitMSVectorArgPtr(0, V4F);
+    auto *FTy = llvm::FunctionType::get(VoidTy, {UnqualPtrTy, UnqualPtrTy},
+                                        false);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        "mm_sqrt_ss", "sse", 128, FTy, /*IsFP=*/true,
+        [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+          Value *V = TB.CreateAlignedLoad(V4F, F->getArg(1), Align(1));
+          Value *Scalar = TB.CreateExtractElement(V, (uint64_t)0);
+          Value *Sqrt = EmitScalarSqrt(TB, Scalar, "sqrtss");
+          TB.CreateAlignedStore(TB.CreateInsertElement(V, Sqrt, (uint64_t)0),
+                                F->getArg(0), Align(1));
+          TB.CreateRetVoid();
+        });
+    return CallMSVCVectorOutThunk(Thunk, V4F, {Arg0});
+  }
+  case X86::BI__builtin_msvc_mm_cvtpd_ps: {
+    CodeGenFunction::CGFPOptionsRAII FPOptsRAII(*this, E);
+    auto *V2D = llvm::FixedVectorType::get(Builder.getDoubleTy(), 2);
+    auto *V4F = llvm::FixedVectorType::get(Builder.getFloatTy(), 4);
+    if (HasCurFnFeature("sse2")) {
+      Value *V = LoadMSVectorArg(0, V2D);
+      return StoreMSVectorResult(Builder.CreateCall(
+          CGM.getIntrinsic(Intrinsic::x86_sse2_cvtpd2ps), V));
+    }
+    Value *Arg0 = EmitMSVectorArgPtr(0, V2D);
+    auto *FTy = llvm::FunctionType::get(VoidTy, {UnqualPtrTy, UnqualPtrTy},
+                                        false);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        "mm_cvtpd_ps", "sse2", 128, FTy, /*IsFP=*/true,
+        [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+          Value *V = TB.CreateAlignedLoad(V2D, F->getArg(1), Align(1));
+          Value *Res = TB.CreateCall(
+              CGM.getIntrinsic(Intrinsic::x86_sse2_cvtpd2ps), V);
+          TB.CreateAlignedStore(Res, F->getArg(0), Align(1));
+          TB.CreateRetVoid();
+        });
+    return CallMSVCVectorOutThunk(Thunk, V4F, {Arg0});
+  }
+  case X86::BI__builtin_msvc_mm_cvtsd_f64: {
+    auto *V2D = llvm::FixedVectorType::get(Builder.getDoubleTy(), 2);
+    if (HasCurFnFeature("sse2"))
+      return Builder.CreateExtractElement(LoadMSVectorArg(0, V2D), (uint64_t)0);
+    Value *Arg0 = EmitMSVectorArgPtr(0, V2D);
+    auto *FTy = llvm::FunctionType::get(VoidTy, {UnqualPtrTy, UnqualPtrTy},
+                                        false);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        "mm_cvtsd_f64", "sse2", 128, FTy, /*IsFP=*/false,
+        [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+          Value *V = TB.CreateAlignedLoad(V2D, F->getArg(1), Align(1));
+          Value *S = TB.CreateExtractElement(V, (uint64_t)0);
+          TB.CreateAlignedStore(TB.CreateBitCast(S, Int64Ty), F->getArg(0),
+                                Align(1));
+          TB.CreateRetVoid();
+        });
+    return CallMSVCScalarOutThunk(Thunk, Builder.getDoubleTy(), {Arg0});
+  }
+  case X86::BI__builtin_msvc_mm_cvtss_sd: {
+    CodeGenFunction::CGFPOptionsRAII FPOptsRAII(*this, E);
+    auto *V2D = llvm::FixedVectorType::get(Builder.getDoubleTy(), 2);
+    auto *V4F = llvm::FixedVectorType::get(Builder.getFloatTy(), 4);
+    if (HasCurFnFeature("sse2")) {
+      Value *A = LoadMSVectorArg(0, V2D);
+      Value *B = LoadMSVectorArg(1, V4F);
+      Value *Scalar = Builder.CreateFPExt(
+          Builder.CreateExtractElement(B, (uint64_t)0), Builder.getDoubleTy());
+      return StoreMSVectorResult(
+          Builder.CreateInsertElement(A, Scalar, (uint64_t)0));
+    }
+    Value *Arg0 = EmitMSVectorArgPtr(0, V2D);
+    Value *Arg1 = EmitMSVectorArgPtr(1, V4F);
+    auto *FTy = llvm::FunctionType::get(
+        VoidTy, {UnqualPtrTy, UnqualPtrTy, UnqualPtrTy}, false);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        "mm_cvtss_sd", "sse2", 128, FTy, /*IsFP=*/true,
+        [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+          Value *A = TB.CreateAlignedLoad(V2D, F->getArg(1), Align(1));
+          Value *B = TB.CreateAlignedLoad(V4F, F->getArg(2), Align(1));
+          Value *Scalar = TB.CreateFPExt(
+              TB.CreateExtractElement(B, (uint64_t)0), Builder.getDoubleTy());
+          TB.CreateAlignedStore(TB.CreateInsertElement(A, Scalar, (uint64_t)0),
+                                F->getArg(0), Align(1));
+          TB.CreateRetVoid();
+        });
+    return CallMSVCVectorOutThunk(Thunk, V2D, {Arg0, Arg1});
+  }
+  case X86::BI__builtin_msvc_mm_set_sd: {
+    auto *V2D = llvm::FixedVectorType::get(Builder.getDoubleTy(), 2);
+    if (HasCurFnFeature("sse2")) {
+      Value *V = llvm::Constant::getNullValue(V2D);
+      return StoreMSVectorResult(Builder.CreateInsertElement(
+          V, EmitScalarExpr(E->getArg(0)), (uint64_t)0));
+    }
+    Value *Arg0 = EmitMSScalarArgPtr(0);
+    auto *FTy = llvm::FunctionType::get(VoidTy, {UnqualPtrTy, UnqualPtrTy},
+                                        false);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        "mm_set_sd", "sse2", 128, FTy, /*IsFP=*/false,
+        [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+          Value *Bits = TB.CreateAlignedLoad(Int64Ty, F->getArg(1), Align(1));
+          Value *S = TB.CreateBitCast(Bits, Builder.getDoubleTy());
+          Value *V = llvm::Constant::getNullValue(V2D);
+          TB.CreateAlignedStore(TB.CreateInsertElement(V, S, (uint64_t)0),
+                                F->getArg(0), Align(1));
+          TB.CreateRetVoid();
+        });
+    return CallMSVCVectorOutThunk(Thunk, V2D, {Arg0});
+  }
+  case X86::BI__builtin_msvc_mm_load_sd: {
+    auto *V2D = llvm::FixedVectorType::get(Builder.getDoubleTy(), 2);
+    if (HasCurFnFeature("sse2")) {
+      Value *Scalar = Builder.CreateLoad(Address(LoadMSPointerArg(0),
+                                                 Builder.getDoubleTy(),
+                                                 CharUnits::fromQuantity(1)));
+      Value *V = llvm::Constant::getNullValue(V2D);
+      return StoreMSVectorResult(
+          Builder.CreateInsertElement(V, Scalar, (uint64_t)0));
+    }
+    Value *Src = LoadMSPointerArg(0);
+    auto *FTy = llvm::FunctionType::get(VoidTy, {UnqualPtrTy, UnqualPtrTy},
+                                        false);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        "mm_load_sd", "sse2", 128, FTy, /*IsFP=*/false,
+        [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+          Value *Bits = TB.CreateAlignedLoad(Int64Ty, F->getArg(1), Align(1));
+          Value *S = TB.CreateBitCast(Bits, Builder.getDoubleTy());
+          Value *V = llvm::Constant::getNullValue(V2D);
+          TB.CreateAlignedStore(TB.CreateInsertElement(V, S, (uint64_t)0),
+                                F->getArg(0), Align(1));
+          TB.CreateRetVoid();
+        });
+    return CallMSVCVectorOutThunk(Thunk, V2D, {Src});
+  }
+  case X86::BI__builtin_msvc_mm_store_sd: {
+    auto *V2D = llvm::FixedVectorType::get(Builder.getDoubleTy(), 2);
+    if (HasCurFnFeature("sse2")) {
+      Value *V = LoadMSVectorArg(1, V2D);
+      Value *Scalar = Builder.CreateExtractElement(V, (uint64_t)0);
+      return Builder.CreateStore(
+          Scalar, Address(LoadMSPointerArg(0), Builder.getDoubleTy(),
+                          CharUnits::fromQuantity(1)));
+    }
+    Value *Dst = LoadMSPointerArg(0);
+    Value *Arg1 = EmitMSVectorArgPtr(1, V2D);
+    auto *FTy = llvm::FunctionType::get(VoidTy, {UnqualPtrTy, UnqualPtrTy},
+                                        false);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        "mm_store_sd", "sse2", 128, FTy, /*IsFP=*/false,
+        [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+          Value *V = TB.CreateAlignedLoad(V2D, F->getArg(1), Align(1));
+          Value *S = TB.CreateExtractElement(V, (uint64_t)0);
+          TB.CreateAlignedStore(TB.CreateBitCast(S, Int64Ty), F->getArg(0),
+                                Align(1));
+          TB.CreateRetVoid();
+        });
+    return CallMSVCThunk(Thunk, {Dst, Arg1});
+  }
+  case X86::BI__builtin_msvc_mm_sqrt_sd: {
+    CodeGenFunction::CGFPOptionsRAII FPOptsRAII(*this, E);
+    auto *V2D = llvm::FixedVectorType::get(Builder.getDoubleTy(), 2);
+    if (HasCurFnFeature("sse2")) {
+      Value *A = LoadMSVectorArg(0, V2D);
+      Value *B = LoadMSVectorArg(1, V2D);
+      Value *Scalar = Builder.CreateExtractElement(B, (uint64_t)0);
+      Value *Sqrt = EmitScalarSqrt(Builder, Scalar, "sqrtsd");
+      return StoreMSVectorResult(
+          Builder.CreateInsertElement(A, Sqrt, (uint64_t)0));
+    }
+    Value *Arg0 = EmitMSVectorArgPtr(0, V2D);
+    Value *Arg1 = EmitMSVectorArgPtr(1, V2D);
+    auto *FTy = llvm::FunctionType::get(
+        VoidTy, {UnqualPtrTy, UnqualPtrTy, UnqualPtrTy}, false);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        "mm_sqrt_sd", "sse2", 128, FTy, /*IsFP=*/true,
+        [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+          Value *A = TB.CreateAlignedLoad(V2D, F->getArg(1), Align(1));
+          Value *B = TB.CreateAlignedLoad(V2D, F->getArg(2), Align(1));
+          Value *Scalar = TB.CreateExtractElement(B, (uint64_t)0);
+          Value *Sqrt = EmitScalarSqrt(TB, Scalar, "sqrtsd");
+          TB.CreateAlignedStore(TB.CreateInsertElement(A, Sqrt, (uint64_t)0),
+                                F->getArg(0), Align(1));
+          TB.CreateRetVoid();
+        });
+    return CallMSVCVectorOutThunk(Thunk, V2D, {Arg0, Arg1});
+  }
+  case X86::BI__builtin_msvc_mm_setzero_pd: {
+    auto *V2D = llvm::FixedVectorType::get(Builder.getDoubleTy(), 2);
+    if (HasCurFnFeature("sse2"))
+      return StoreMSVectorResult(llvm::Constant::getNullValue(V2D));
+    auto *FTy = llvm::FunctionType::get(VoidTy, {UnqualPtrTy}, false);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        "mm_setzero_pd", "sse2", 128, FTy, /*IsFP=*/false,
+        [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+          TB.CreateAlignedStore(llvm::Constant::getNullValue(V2D), F->getArg(0),
+                                Align(1));
+          TB.CreateRetVoid();
+        });
+    return CallMSVCVectorOutThunk(Thunk, V2D, {});
+  }
+  case X86::BI__builtin_msvc_mm_loadu_si128: {
+    auto *V2I64 = llvm::FixedVectorType::get(Int64Ty, 2);
+    if (HasCurFnFeature("sse2")) {
+      Address Addr(LoadMSPointerArg(0), V2I64, CharUnits::fromQuantity(1));
+      return StoreMSVectorResult(Builder.CreateLoad(Addr));
+    }
+    Value *Src = LoadMSPointerArg(0);
+    auto *FTy = llvm::FunctionType::get(VoidTy, {UnqualPtrTy, UnqualPtrTy},
+                                        false);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        "mm_loadu_si128", "sse2", 128, FTy, /*IsFP=*/false,
+        [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+          Value *V = TB.CreateAlignedLoad(V2I64, F->getArg(1), Align(1));
+          TB.CreateAlignedStore(V, F->getArg(0), Align(1));
+          TB.CreateRetVoid();
+        });
+    return CallMSVCVectorOutThunk(Thunk, V2I64, {Src});
+  }
+  case X86::BI__builtin_msvc_mm_storeu_si128: {
+    auto *V2I64 = llvm::FixedVectorType::get(Int64Ty, 2);
+    if (HasCurFnFeature("sse2")) {
+      Address Addr(LoadMSPointerArg(0), V2I64, CharUnits::fromQuantity(1));
+      return Builder.CreateStore(LoadMSVectorArg(1, V2I64), Addr);
+    }
+    Value *Dst = LoadMSPointerArg(0);
+    Value *Arg1 = EmitMSVectorArgPtr(1, V2I64);
+    auto *FTy = llvm::FunctionType::get(VoidTy, {UnqualPtrTy, UnqualPtrTy},
+                                        false);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        "mm_storeu_si128", "sse2", 128, FTy, /*IsFP=*/false,
+        [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+          Value *V = TB.CreateAlignedLoad(V2I64, F->getArg(1), Align(1));
+          TB.CreateAlignedStore(V, F->getArg(0), Align(1));
+          TB.CreateRetVoid();
+        });
+    return CallMSVCThunk(Thunk, {Dst, Arg1});
+  }
+  case X86::BI__builtin_msvc_mm_setzero_si128: {
+    auto *V2I64 = llvm::FixedVectorType::get(Int64Ty, 2);
+    if (HasCurFnFeature("sse2"))
+      return StoreMSVectorResult(llvm::Constant::getNullValue(V2I64));
+    auto *FTy = llvm::FunctionType::get(VoidTy, {UnqualPtrTy}, false);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        "mm_setzero_si128", "sse2", 128, FTy, /*IsFP=*/false,
+        [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+          TB.CreateAlignedStore(llvm::Constant::getNullValue(V2I64),
+                                F->getArg(0), Align(1));
+          TB.CreateRetVoid();
+        });
+    return CallMSVCVectorOutThunk(Thunk, V2I64, {});
+  }
+  case X86::BI__builtin_msvc_mm_xor_si128:
+  case X86::BI__builtin_msvc_mm_or_si128: {
+    auto *V2I64 = llvm::FixedVectorType::get(Int64Ty, 2);
+    bool IsXor = BuiltinID == X86::BI__builtin_msvc_mm_xor_si128;
+    if (HasCurFnFeature("sse2")) {
+      Value *A = LoadMSVectorArg(0, V2I64);
+      Value *B = LoadMSVectorArg(1, V2I64);
+      return StoreMSVectorResult(IsXor ? Builder.CreateXor(A, B)
+                                       : Builder.CreateOr(A, B));
+    }
+    Value *Arg0 = EmitMSVectorArgPtr(0, V2I64);
+    Value *Arg1 = EmitMSVectorArgPtr(1, V2I64);
+    auto *FTy = llvm::FunctionType::get(
+        VoidTy, {UnqualPtrTy, UnqualPtrTy, UnqualPtrTy}, false);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        IsXor ? "mm_xor_si128" : "mm_or_si128", "sse2", 128, FTy,
+        /*IsFP=*/false, [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+          Value *A = TB.CreateAlignedLoad(V2I64, F->getArg(1), Align(1));
+          Value *B = TB.CreateAlignedLoad(V2I64, F->getArg(2), Align(1));
+          Value *Res = IsXor ? TB.CreateXor(A, B) : TB.CreateOr(A, B);
+          TB.CreateAlignedStore(Res, F->getArg(0), Align(1));
+          TB.CreateRetVoid();
+        });
+    return CallMSVCVectorOutThunk(Thunk, V2I64, {Arg0, Arg1});
+  }
+  case X86::BI__builtin_msvc_mm_slli_si128:
+  case X86::BI__builtin_msvc_mm_srli_si128: {
+    auto *V16I8 = llvm::FixedVectorType::get(Int8Ty, 16);
+    bool IsLeft = BuiltinID == X86::BI__builtin_msvc_mm_slli_si128;
+    unsigned Shift = std::min<uint64_t>(GetConstantIntArg(1) & 0xff, 16);
+    int Mask[16];
+    for (int I = 0; I != 16; ++I) {
+      bool IsZero = IsLeft ? I < static_cast<int>(Shift)
+                           : I + static_cast<int>(Shift) >= 16;
+      Mask[I] = IsZero ? 16
+                       : (IsLeft ? I - static_cast<int>(Shift)
+                                 : I + static_cast<int>(Shift));
+    }
+    if (HasCurFnFeature("sse2")) {
+      Value *V = LoadMSVectorArg(0, V16I8);
+      return StoreMSVectorResult(ShuffleWithZero(Builder, V, Mask));
+    }
+    Value *Arg0 = EmitMSVectorArgPtr(0, V16I8);
+    auto *FTy = llvm::FunctionType::get(VoidTy, {UnqualPtrTy, UnqualPtrTy},
+                                        false);
+    std::string ThunkBase =
+        (IsLeft ? "mm_slli_si128_imm" : "mm_srli_si128_imm") +
+        std::to_string(Shift);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        ThunkBase, "sse2", 128, FTy, /*IsFP=*/false,
+        [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+          Value *V = TB.CreateAlignedLoad(V16I8, F->getArg(1), Align(1));
+          TB.CreateAlignedStore(ShuffleWithZero(TB, V, Mask), F->getArg(0),
+                                Align(1));
+          TB.CreateRetVoid();
+        });
+    return CallMSVCVectorOutThunk(Thunk, V16I8, {Arg0});
+  }
+  case X86::BI__builtin_msvc_mm_cmpeq_epi8:
+  case X86::BI__builtin_msvc_mm_cmpeq_epi16: {
+    bool IsI8 = BuiltinID == X86::BI__builtin_msvc_mm_cmpeq_epi8;
+    auto *Ty = IsI8 ? llvm::FixedVectorType::get(Int8Ty, 16)
+                    : llvm::FixedVectorType::get(Builder.getInt16Ty(), 8);
+    if (HasCurFnFeature("sse2")) {
+      Value *Cmp = Builder.CreateICmpEQ(LoadMSVectorArg(0, Ty),
+                                        LoadMSVectorArg(1, Ty));
+      return StoreMSVectorResult(Builder.CreateSExt(Cmp, Ty));
+    }
+    Value *Arg0 = EmitMSVectorArgPtr(0, Ty);
+    Value *Arg1 = EmitMSVectorArgPtr(1, Ty);
+    auto *FTy = llvm::FunctionType::get(
+        VoidTy, {UnqualPtrTy, UnqualPtrTy, UnqualPtrTy}, false);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        IsI8 ? "mm_cmpeq_epi8" : "mm_cmpeq_epi16", "sse2", 128, FTy,
+        /*IsFP=*/false, [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+          Value *A = TB.CreateAlignedLoad(Ty, F->getArg(1), Align(1));
+          Value *B = TB.CreateAlignedLoad(Ty, F->getArg(2), Align(1));
+          Value *Res = TB.CreateSExt(TB.CreateICmpEQ(A, B), Ty);
+          TB.CreateAlignedStore(Res, F->getArg(0), Align(1));
+          TB.CreateRetVoid();
+        });
+    return CallMSVCVectorOutThunk(Thunk, Ty, {Arg0, Arg1});
+  }
+  case X86::BI__builtin_msvc_mm_movemask_epi8: {
+    auto *V16I8 = llvm::FixedVectorType::get(Int8Ty, 16);
+    if (HasCurFnFeature("sse2"))
+      return Builder.CreateCall(
+          CGM.getIntrinsic(Intrinsic::x86_sse2_pmovmskb_128),
+          LoadMSVectorArg(0, V16I8));
+    Value *Arg0 = EmitMSVectorArgPtr(0, V16I8);
+    auto *FTy = llvm::FunctionType::get(Int32Ty, {UnqualPtrTy}, false);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        "mm_movemask_epi8", "sse2", 128, FTy, /*IsFP=*/false,
+        [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+          Value *V = TB.CreateAlignedLoad(V16I8, F->getArg(0), Align(1));
+          TB.CreateRet(TB.CreateCall(
+              CGM.getIntrinsic(Intrinsic::x86_sse2_pmovmskb_128), V));
+        });
+    return CallMSVCThunk(Thunk, {Arg0});
+  }
+  case X86::BI__builtin_msvc_mm_cvtsi32_si128: {
+    auto *V4I32 = llvm::FixedVectorType::get(Int32Ty, 4);
+    if (HasCurFnFeature("sse2")) {
+      Value *V = llvm::Constant::getNullValue(V4I32);
+      return StoreMSVectorResult(Builder.CreateInsertElement(
+          V, EmitScalarExpr(E->getArg(0)), (uint64_t)0));
+    }
+    Value *Val = EmitScalarExpr(E->getArg(0));
+    auto *FTy =
+        llvm::FunctionType::get(VoidTy, {UnqualPtrTy, Int32Ty}, false);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        "mm_cvtsi32_si128", "sse2", 128, FTy, /*IsFP=*/false,
+        [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+          Value *V = llvm::Constant::getNullValue(V4I32);
+          TB.CreateAlignedStore(
+              TB.CreateInsertElement(V, F->getArg(1), (uint64_t)0),
+              F->getArg(0), Align(1));
+          TB.CreateRetVoid();
+        });
+    return CallMSVCVectorOutThunk(Thunk, V4I32, {Val});
+  }
+  case X86::BI__builtin_msvc_mm_unpacklo_epi8:
+  case X86::BI__builtin_msvc_mm_unpackhi_epi8: {
+    auto *V16I8 = llvm::FixedVectorType::get(Int8Ty, 16);
+    bool IsLo = BuiltinID == X86::BI__builtin_msvc_mm_unpacklo_epi8;
+    int Mask[16];
+    int Base = IsLo ? 0 : 8;
+    for (int I = 0; I != 8; ++I) {
+      Mask[2 * I] = Base + I;
+      Mask[2 * I + 1] = 16 + Base + I;
+    }
+    if (HasCurFnFeature("sse2")) {
+      Value *A = LoadMSVectorArg(0, V16I8);
+      Value *B = LoadMSVectorArg(1, V16I8);
+      return StoreMSVectorResult(Builder.CreateShuffleVector(A, B, Mask));
+    }
+    Value *Arg0 = EmitMSVectorArgPtr(0, V16I8);
+    Value *Arg1 = EmitMSVectorArgPtr(1, V16I8);
+    auto *FTy = llvm::FunctionType::get(
+        VoidTy, {UnqualPtrTy, UnqualPtrTy, UnqualPtrTy}, false);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        IsLo ? "mm_unpacklo_epi8" : "mm_unpackhi_epi8", "sse2", 128, FTy,
+        /*IsFP=*/false, [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+          Value *A = TB.CreateAlignedLoad(V16I8, F->getArg(1), Align(1));
+          Value *B = TB.CreateAlignedLoad(V16I8, F->getArg(2), Align(1));
+          TB.CreateAlignedStore(TB.CreateShuffleVector(A, B, Mask),
+                                F->getArg(0), Align(1));
+          TB.CreateRetVoid();
+        });
+    return CallMSVCVectorOutThunk(Thunk, V16I8, {Arg0, Arg1});
+  }
+  case X86::BI__builtin_msvc_mm_unpacklo_epi16:
+  case X86::BI__builtin_msvc_mm_unpackhi_epi16: {
+    auto *V8I16 = llvm::FixedVectorType::get(Builder.getInt16Ty(), 8);
+    bool IsLo = BuiltinID == X86::BI__builtin_msvc_mm_unpacklo_epi16;
+    int Mask[8];
+    int Base = IsLo ? 0 : 4;
+    for (int I = 0; I != 4; ++I) {
+      Mask[2 * I] = Base + I;
+      Mask[2 * I + 1] = 8 + Base + I;
+    }
+    if (HasCurFnFeature("sse2")) {
+      Value *A = LoadMSVectorArg(0, V8I16);
+      Value *B = LoadMSVectorArg(1, V8I16);
+      return StoreMSVectorResult(Builder.CreateShuffleVector(A, B, Mask));
+    }
+    Value *Arg0 = EmitMSVectorArgPtr(0, V8I16);
+    Value *Arg1 = EmitMSVectorArgPtr(1, V8I16);
+    auto *FTy = llvm::FunctionType::get(
+        VoidTy, {UnqualPtrTy, UnqualPtrTy, UnqualPtrTy}, false);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        IsLo ? "mm_unpacklo_epi16" : "mm_unpackhi_epi16", "sse2", 128, FTy,
+        /*IsFP=*/false, [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+          Value *A = TB.CreateAlignedLoad(V8I16, F->getArg(1), Align(1));
+          Value *B = TB.CreateAlignedLoad(V8I16, F->getArg(2), Align(1));
+          TB.CreateAlignedStore(TB.CreateShuffleVector(A, B, Mask),
+                                F->getArg(0), Align(1));
+          TB.CreateRetVoid();
+        });
+    return CallMSVCVectorOutThunk(Thunk, V8I16, {Arg0, Arg1});
+  }
+  case X86::BI__builtin_msvc_mm_shuffle_epi32: {
+    auto *V4I32 = llvm::FixedVectorType::get(Int32Ty, 4);
+    uint64_t Imm = GetConstantIntArg(1) & 0xff;
+    int Mask[4] = {static_cast<int>(Imm & 3),
+                   static_cast<int>((Imm >> 2) & 3),
+                   static_cast<int>((Imm >> 4) & 3),
+                   static_cast<int>((Imm >> 6) & 3)};
+    if (HasCurFnFeature("sse2")) {
+      Value *A = LoadMSVectorArg(0, V4I32);
+      return StoreMSVectorResult(Builder.CreateShuffleVector(A, Mask));
+    }
+    Value *Arg0 = EmitMSVectorArgPtr(0, V4I32);
+    auto *FTy = llvm::FunctionType::get(VoidTy, {UnqualPtrTy, UnqualPtrTy},
+                                        false);
+    std::string ThunkBase = "mm_shuffle_epi32_imm" + std::to_string(Imm);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        ThunkBase, "sse2", 128, FTy, /*IsFP=*/false,
+        [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+          Value *A = TB.CreateAlignedLoad(V4I32, F->getArg(1), Align(1));
+          TB.CreateAlignedStore(TB.CreateShuffleVector(A, Mask), F->getArg(0),
+                                Align(1));
+          TB.CreateRetVoid();
+        });
+    return CallMSVCVectorOutThunk(Thunk, V4I32, {Arg0});
+  }
+  case X86::BI__builtin_msvc_mm256_setzero_si256: {
+    auto *V4I64 = llvm::FixedVectorType::get(Int64Ty, 4);
+    if (HasCurFnFeature("avx"))
+      return StoreMSVectorResult(llvm::Constant::getNullValue(V4I64));
+    auto *FTy = llvm::FunctionType::get(VoidTy, {UnqualPtrTy}, false);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        "mm256_setzero_si256", "avx", 256, FTy, /*IsFP=*/false,
+        [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+          TB.CreateAlignedStore(llvm::Constant::getNullValue(V4I64),
+                                F->getArg(0), Align(1));
+          TB.CreateRetVoid();
+        });
+    return CallMSVCVectorOutThunk(Thunk, V4I64, {});
+  }
+  case X86::BI__builtin_msvc_mm256_cmpeq_epi8:
+  case X86::BI__builtin_msvc_mm256_cmpeq_epi16: {
+    bool IsI8 = BuiltinID == X86::BI__builtin_msvc_mm256_cmpeq_epi8;
+    auto *Ty = IsI8 ? llvm::FixedVectorType::get(Int8Ty, 32)
+                    : llvm::FixedVectorType::get(Builder.getInt16Ty(), 16);
+    if (HasCurFnFeature("avx2")) {
+      Value *Cmp = Builder.CreateICmpEQ(LoadMSVectorArg(0, Ty),
+                                        LoadMSVectorArg(1, Ty));
+      return StoreMSVectorResult(Builder.CreateSExt(Cmp, Ty));
+    }
+    Value *Arg0 = EmitMSVectorArgPtr(0, Ty);
+    Value *Arg1 = EmitMSVectorArgPtr(1, Ty);
+    auto *FTy = llvm::FunctionType::get(
+        VoidTy, {UnqualPtrTy, UnqualPtrTy, UnqualPtrTy}, false);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        IsI8 ? "mm256_cmpeq_epi8" : "mm256_cmpeq_epi16", "avx2", 256, FTy,
+        /*IsFP=*/false, [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+          Value *A = TB.CreateAlignedLoad(Ty, F->getArg(1), Align(1));
+          Value *B = TB.CreateAlignedLoad(Ty, F->getArg(2), Align(1));
+          Value *Res = TB.CreateSExt(TB.CreateICmpEQ(A, B), Ty);
+          TB.CreateAlignedStore(Res, F->getArg(0), Align(1));
+          TB.CreateRetVoid();
+        });
+    return CallMSVCVectorOutThunk(Thunk, Ty, {Arg0, Arg1});
+  }
+  case X86::BI__builtin_msvc_mm256_movemask_epi8: {
+    auto *V32I8 = llvm::FixedVectorType::get(Int8Ty, 32);
+    if (HasCurFnFeature("avx2"))
+      return Builder.CreateCall(CGM.getIntrinsic(Intrinsic::x86_avx2_pmovmskb),
+                                LoadMSVectorArg(0, V32I8));
+    Value *Arg0 = EmitMSVectorArgPtr(0, V32I8);
+    auto *FTy = llvm::FunctionType::get(Int32Ty, {UnqualPtrTy}, false);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        "mm256_movemask_epi8", "avx2", 256, FTy, /*IsFP=*/false,
+        [&](llvm::IRBuilder<> &TB, llvm::Function *F) {
+          Value *V = TB.CreateAlignedLoad(V32I8, F->getArg(0), Align(1));
+          TB.CreateRet(
+              TB.CreateCall(CGM.getIntrinsic(Intrinsic::x86_avx2_pmovmskb), V));
+        });
+    return CallMSVCThunk(Thunk, {Arg0});
+  }
+  case X86::BI__builtin_msvc_mm256_zeroupper: {
+    if (HasCurFnFeature("avx"))
+      return Builder.CreateCall(CGM.getIntrinsic(Intrinsic::x86_avx_vzeroupper));
+    auto *FTy = llvm::FunctionType::get(VoidTy, false);
+    llvm::Function *Thunk = GetOrCreateMSVCThunk(
+        "mm256_zeroupper", "avx", 0, FTy, /*IsFP=*/false,
+        [&](llvm::IRBuilder<> &TB, llvm::Function *) {
+          TB.CreateCall(CGM.getIntrinsic(Intrinsic::x86_avx_vzeroupper));
+          TB.CreateRetVoid();
+        });
+    return CallMSVCThunk(Thunk, ArrayRef<Value *>());
+  }
   }
 
   SmallVector<Value*, 4> Ops;
