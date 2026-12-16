@@ -1114,6 +1114,7 @@ MachineBasicBlock *MachineBasicBlock::splitAt(MachineInstr &MI,
   }
 
   MachineBasicBlock *SplitBB = MF->CreateMachineBasicBlock(getBasicBlock());
+  SplitBB->setAsyncEHState(getAsyncEHState());
 
   MF->insert(++MachineFunction::iterator(this), SplitBB);
   SplitBB->splice(SplitBB->begin(), this, SplitPoint, end());
@@ -1238,6 +1239,7 @@ MachineBasicBlock::SplitCriticalEdge(MachineBasicBlock *Succ,
 
   MachineBasicBlock *NMBB = MF->CreateMachineBasicBlock();
   NMBB->setCallFrameSize(Succ->getCallFrameSize());
+  NMBB->setAsyncEHState(getAsyncEHState());
 
   // Is there an indirect jump with jump table?
   bool ChangedIndirectJump = false;

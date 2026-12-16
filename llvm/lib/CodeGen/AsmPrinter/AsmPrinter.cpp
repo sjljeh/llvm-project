@@ -65,6 +65,7 @@
 #include "llvm/CodeGen/TargetOpcodes.h"
 #include "llvm/CodeGen/TargetRegisterInfo.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
+#include "llvm/CodeGen/WinEHFuncInfo.h"
 #include "llvm/Config/config.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Comdat.h"
@@ -2134,10 +2135,14 @@ void AsmPrinter::emitFunctionBody() {
   // Print out code for the function.
   bool HasAnyRealCode = false;
   int NumInstsInFunction = 0;
-  // Only x86 needs this padding; the Arm unwinders back the PC up themselves.
+  // Only x86_64 needs this padding: Arm unwinders back the PC up themselves,
+  // and 32-bit x86 uses explicit TryLevel stack stores rather than ip2state.
   const Module *M = MMI->getModule();
-  bool NeedsEHaNops =
-      M->getTargetTriple().isX86() && M->getModuleFlag("eh-asynch");
+  const Function &Fn = MF->getFunction();
+  bool NeedsEHaNops = M->getTargetTriple().isX86_64() &&
+                      (M->getModuleFlag("eh-asynch") ||
+                       (Fn.hasPersonalityFn() && usesAsynchronousEH(Fn)));
+  const WinEHFuncInfo *WinEHInfo = NeedsEHaNops ? MF->getWinEHFuncInfo() : nullptr;
 
   const MCSubtargetInfo *STI = nullptr;
   if (this->MF)
@@ -2220,19 +2225,30 @@ void AsmPrinter::emitFunctionBody() {
         break;
       case TargetOpcode::EH_LABEL:
         OutStreamer->AddComment("EH_LABEL");
-        OutStreamer->emitLabel(MI.getOperand(0).getMCSymbol());
-        // For AsynchEH, insert a Nop if followed by a trap inst
-        //   Or the exception won't be caught.
-        //   (see MCConstantExpr::create(1,..) in WinException.cpp)
-        //  Ignore SDiv/UDiv because a DIV with Const-0 divisor
-        //    must have being turned into an UndefValue.
-        //  Div with variable opnds won't be the first instruction in
-        //  an EH region as it must be led by at least a Load
         {
-          auto MI2 = std::next(MI.getIterator());
-          if (NeedsEHaNops && MI2 != MBB.end() &&
-              (MI2->mayLoadOrStore() || MI2->mayRaiseFPException()))
-            emitNops(1);
+          MCSymbol *LabelSym = MI.getOperand(0).getMCSymbol();
+          OutStreamer->emitLabel(LabelSym);
+          // For AsynchEH on x86_64, insert a Nop after a range-opening EH_LABEL
+          // if the next real machine instruction can hardware-fault (skipping
+          // debug/meta/empty-inlineasm pseudo-instructions) so the faulting
+          // instruction does not share an address with a preceding call's
+          // return address.
+          if (NeedsEHaNops &&
+              (!WinEHInfo || WinEHInfo->LabelToStateMap.count(LabelSym))) {
+            auto MI2 = std::next(MI.getIterator());
+            while (MI2 != MBB.end() &&
+                   (MI2->isDebugInstr() || MI2->isMetaInstruction() ||
+                    MI2->isPosition() || MI2->isImplicitDef() ||
+                    MI2->isKill() ||
+                    (MI2->isInlineAsm() &&
+                     MI2->getOperand(0).getSymbolName()[0] == '\0')))
+              ++MI2;
+            if (MI2 != MBB.end() &&
+                (MI2->mayLoadOrStore() || MI2->mayRaiseFPException() ||
+                 (!MI2->isCall() && !MI2->isTerminator() &&
+                  MI2->hasUnmodeledSideEffects())))
+              emitNops(1);
+          }
         }
         break;
       case TargetOpcode::INLINEASM:

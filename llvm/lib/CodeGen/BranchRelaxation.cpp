@@ -281,6 +281,7 @@ BranchRelaxation::createNewBlockAfter(MachineBasicBlock &OrigMBB,
   NewBB->setSectionID(OrigMBB.getSectionID());
   NewBB->setIsEndSection(OrigMBB.isEndSection());
   OrigMBB.setIsEndSection(false);
+  NewBB->setAsyncEHState(OrigMBB.getAsyncEHState());
 
   // Insert an entry into BlockInfo to align it properly with the block numbers.
   BlockInfo.insert(BlockInfo.begin() + NewBB->getNumber(), BasicBlockInfo());
@@ -310,6 +311,7 @@ BranchRelaxation::splitBlockBeforeInstr(MachineInstr &MI,
   NewBB->setSectionID(OrigBB->getSectionID());
   NewBB->setIsEndSection(OrigBB->isEndSection());
   OrigBB->setIsEndSection(false);
+  NewBB->setAsyncEHState(OrigBB->getAsyncEHState());
 
   // Splice the instructions starting with MI over to NewBB.
   NewBB->splice(NewBB->end(), OrigBB, MI.getIterator(), OrigBB->end());

@@ -53,7 +53,9 @@
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/DebugInfoMetadata.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/Module.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/BranchProbability.h"
@@ -155,6 +157,7 @@ class MachineSinking {
       CachedRegisterPressure;
 
   bool EnableSinkAndFold;
+  bool UsesAsynchEH = false;
 
 public:
   MachineSinking(const CodeGenOptions &Opts, bool EnableSinkAndFold,
@@ -778,6 +781,7 @@ bool MachineSinking::run(MachineFunction &MF) {
   TII = STI->getInstrInfo();
   TRI = STI->getRegisterInfo();
   MRI = &MF.getRegInfo();
+  UsesAsynchEH = usesAsynchronousEH(MF.getFunction());
 
   bool EverMadeChange = false;
 
@@ -1800,6 +1804,14 @@ bool MachineSinking::SinkInstruction(MachineInstr &MI, bool &SawStore,
 
   // If there are no outputs, it must have side-effects.
   if (!SuccToSinkTo)
+    return false;
+
+  // Under asynchronous exceptions (/EHa or explicit SEH __try), potentially
+  // trapping instructions (e.g. loads, stores, integer divisions) must remain
+  // in their original EH state. Do not sink instructions across an async-EH
+  // state boundary.
+  if (UsesAsynchEH &&
+      ParentBlock->getAsyncEHState() != SuccToSinkTo->getAsyncEHState())
     return false;
 
   // If the instruction to move defines a dead physical register which is live

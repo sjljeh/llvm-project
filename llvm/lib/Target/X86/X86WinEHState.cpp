@@ -616,8 +616,16 @@ static bool isSehScopeEnd(const CallBase &Call) {
   return isIntrinsic(Call, Intrinsic::seh_scope_end);
 }
 
+static bool isSehTryEnd(const CallBase &Call) {
+  return isIntrinsic(Call, Intrinsic::seh_try_end);
+}
+
 static bool isSehScopeBegin(const CallBase &Call) {
   return isIntrinsic(Call, Intrinsic::seh_scope_begin);
+}
+
+static bool isSehTryBegin(const CallBase &Call) {
+  return isIntrinsic(Call, Intrinsic::seh_try_begin);
 }
 
 // Calculate the state a call-site is in.
@@ -625,7 +633,10 @@ int WinEHStateFnPassImpl::getStateForCall(
     DenseMap<BasicBlock *, ColorVector> &BlockColors, WinEHFuncInfo &FuncInfo,
     CallBase &Call) {
   if (auto *II = dyn_cast<InvokeInst>(&Call)) {
-    if (isSehScopeEnd(*II)) {
+    if (isSehTryEnd(*II) || isSehScopeEnd(*II)) {
+      auto It = FuncInfo.BlockToStateMap.find(II->getNormalDest());
+      if (It != FuncInfo.BlockToStateMap.end() && It->second >= 0)
+        return It->second;
       return getBaseStateForBB(BlockColors, FuncInfo, II->getNormalDest());
     }
 
@@ -633,8 +644,25 @@ int WinEHStateFnPassImpl::getStateForCall(
     assert(FuncInfo.InvokeStateMap.count(II) && "invoke has no state!");
     return FuncInfo.InvokeStateMap[II];
   }
+
+  // Nounwind calls (such as memory intrinsics) and inline asm cannot unwind
+  // via IR edges, but can still hardware-fault under asynchronous SEH or C++
+  // /EHa. Preserve the active explicit EH scope state for them, translating
+  // the generic -1 base state to this personality's base state (e.g. -2 for
+  // _except_handler4).
+  bool IsAsynchEH = isAsynchronousEHPersonality(Personality) ||
+                    usesAsynchronousEH(*Call.getFunction());
+  if (IsAsynchEH && (Call.doesNotThrow() || Call.isInlineAsm())) {
+    if (auto It = FuncInfo.BlockToStateMap.find(Call.getParent());
+        It != FuncInfo.BlockToStateMap.end())
+      return It->second < 0
+                 ? getBaseStateForBB(BlockColors, FuncInfo, Call.getParent())
+                 : It->second;
+  }
+
   // Possibly throwing call instructions have no actions to take after
-  // an unwind. Ensure they are in the -1 state.
+  // an unwind. Ensure they are in the base state (-1, or -2 for
+  // _except_handler4).
   return getBaseStateForBB(BlockColors, FuncInfo, Call.getParent());
 }
 
@@ -717,13 +745,16 @@ static int getSuccState(DenseMap<BasicBlock *, int> &InitialStates, Function &F,
 
 bool WinEHStateFnPassImpl::isStateStoreNeeded(EHPersonality Personality,
                                               CallBase &Call) {
-  if (isSehScopeBegin(Call) || isSehScopeEnd(Call)) {
+  if (isSehScopeBegin(Call) || isSehScopeEnd(Call) || isSehTryBegin(Call) ||
+      isSehTryEnd(Call)) {
     return true;
   }
 
-  // If the function touches memory, it needs a state store.
-  if (isAsynchronousEHPersonality(Personality))
-    return !Call.doesNotAccessMemory();
+  // Under asynchronous EH (/EHa or explicit SEH __try), any call that can
+  // hardware-fault needs a state store.
+  if (isAsynchronousEHPersonality(Personality) ||
+      usesAsynchronousEH(*Call.getFunction()))
+    return mayFaultUnderAsyncEH(Call);
 
   // If the function throws, it needs a state store.
   return !Call.doesNotThrow();
@@ -888,7 +919,11 @@ void WinEHStateFnPassImpl::insertStateNumberStore(Instruction *IP, int State) {
   IRBuilder<> Builder(IP);
   Value *StateField =
       Builder.CreateStructGEP(RegNodeTy, RegNode, StateFieldIndex);
-  Builder.CreateStore(Builder.getInt32(State), StateField);
+  // Under asynchronous EH (/EHa or explicit SEH __try), mark TryLevel updates
+  // volatile so SelectionDAG/MachineScheduler cannot reorder a faulting
+  // operation past a TryLevel transition.
+  bool IsVolatile = usesAsynchronousEH(*IP->getFunction());
+  Builder.CreateStore(Builder.getInt32(State), StateField, IsVolatile);
 }
 
 void WinEHStateFnPassImpl::updateEspForInAllocas(Function &F) {
