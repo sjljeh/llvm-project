@@ -1,0 +1,326 @@
+# RUN: yaml2obj %s -o %t.obj
+# RUN: llvm-readobj --unwind %t.obj | FileCheck %s
+
+## Test decoding of Win64 /GS exception handler metadata:
+##   __GSHandlerCheck with HasAlignment (BaseRegOffset + Alignment)
+
+# CHECK-LABEL: UnwindInformation [
+
+# CHECK:        StartAddress: fn_gs_only
+# CHECK:        Handler: __GSHandlerCheck (0xE4)
+# CHECK-NEXT:   GSHandlerData {
+# CHECK-NEXT:     GSCookieOffset: 0xA0
+# CHECK-NEXT:     Flags [ (0x4)
+# CHECK-NEXT:       HasAlignment (0x4)
+# CHECK-NEXT:     ]
+# CHECK-NEXT:     BaseRegOffset: -32
+# CHECK-NEXT:     Alignment: 0x20
+# CHECK-NEXT:   }
+
+
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_AMD64
+  Characteristics: [  ]
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       16
+    SectionData:     'C3909090909090909090909090909090C3909090909090909090909090909090C3909090909090909090909090909090C3909090909090909090909090909090'
+  - Name:            .xdata
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     '19040100044200000000000000000000B300000038000000000000000000000000000000060A00000000403038000000020202040000000002160000000050000000005E0452043E000000001904010004420000000000000000000021000000007000000000000019040100044200000000000000000000C300000022059319010000000000000001000000000000000100000000000000380000000000000005000000FFFFFFFF00000000000000000000000001000000010000000000000000000000000000002800000000000000380000001000000000000000190401000442000000000000A4000000E0FFFFFF20000000'
+    Relocations:
+      - VirtualAddress:  0x08
+        SymbolName:      __GSHandlerCheck_EH4
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  0x0C
+        SymbolName:      $cppxdata$fn_fh4_gs
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  0x15
+        SymbolName:      $stateUnwindMap$fn_fh4_gs
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  0x19
+        SymbolName:      $tryMap$fn_fh4_gs
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  0x1D
+        SymbolName:      $ip2state$fn_fh4_gs
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  0x26
+        SymbolName:      dtor_S
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  0x34
+        SymbolName:      $handlerMap$fn_fh4_gs
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  0x3A
+        SymbolName:      type_int
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  0x3F
+        SymbolName:      catch_fn_fh4_gs
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  0x54
+        SymbolName:      __CxxFrameHandler4
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  0x58
+        SymbolName:      $cppxdata$fn_fh4_catch
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  0x5D
+        SymbolName:      $ip2state$fn_fh4_catch
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  0x70
+        SymbolName:      __GSHandlerCheck_EH
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  0x74
+        SymbolName:      $cppxdata$fn_fh3_gs
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  0x84
+        SymbolName:      $stateUnwindMap$fn_fh3_gs
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  0x8C
+        SymbolName:      $tryMap$fn_fh3_gs
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  0x94
+        SymbolName:      $ip2state$fn_fh3_gs
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  0xA8
+        SymbolName:      dtor_S
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  0xBC
+        SymbolName:      $handlerMap$fn_fh3_gs
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  0xC4
+        SymbolName:      type_int
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  0xCC
+        SymbolName:      catch_fn_fh3_gs
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  0xD4
+        SymbolName:      fn_fh3_gs
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  0xE4
+        SymbolName:      __GSHandlerCheck
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+  - Name:            .pdata
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     '00000000100000000000000000000000100000004C0000000000000010000000680000000000000010000000DC000000'
+    Relocations:
+      - VirtualAddress:  0x00
+        SymbolName:      fn_fh4_gs
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  0x04
+        SymbolName:      fn_fh4_gs
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  0x08
+        SymbolName:      .xdata
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  0x0C
+        SymbolName:      fn_fh4_catch
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  0x10
+        SymbolName:      fn_fh4_catch
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  0x14
+        SymbolName:      .xdata
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  0x18
+        SymbolName:      fn_fh3_gs
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  0x1C
+        SymbolName:      fn_fh3_gs
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  0x20
+        SymbolName:      .xdata
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  0x24
+        SymbolName:      fn_gs_only
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  0x28
+        SymbolName:      fn_gs_only
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+      - VirtualAddress:  0x2C
+        SymbolName:      .xdata
+        Type:            IMAGE_REL_AMD64_ADDR32NB
+symbols:
+  - Name:            .text
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+    SectionDefinition:
+      Length:          64
+      NumberOfRelocations: 0
+      NumberOfLinenumbers: 0
+      CheckSum:        0
+      Number:          0
+  - Name:            .xdata
+    Value:           0
+    SectionNumber:   2
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+    SectionDefinition:
+      Length:          244
+      NumberOfRelocations: 23
+      NumberOfLinenumbers: 0
+      CheckSum:        0
+      Number:          0
+  - Name:            .pdata
+    Value:           0
+    SectionNumber:   3
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+    SectionDefinition:
+      Length:          48
+      NumberOfRelocations: 12
+      NumberOfLinenumbers: 0
+      CheckSum:        0
+      Number:          0
+  - Name:            fn_fh4_gs
+    Value:           0x00
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            fn_fh4_catch
+    Value:           0x10
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            fn_fh3_gs
+    Value:           0x20
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            fn_gs_only
+    Value:           0x30
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            $cppxdata$fn_fh4_gs
+    Value:           0x14
+    SectionNumber:   2
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+  - Name:            $stateUnwindMap$fn_fh4_gs
+    Value:           0x24
+    SectionNumber:   2
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+  - Name:            $tryMap$fn_fh4_gs
+    Value:           0x30
+    SectionNumber:   2
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+  - Name:            $handlerMap$fn_fh4_gs
+    Value:           0x38
+    SectionNumber:   2
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+  - Name:            $ip2state$fn_fh4_gs
+    Value:           0x44
+    SectionNumber:   2
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+  - Name:            $cppxdata$fn_fh4_catch
+    Value:           0x5C
+    SectionNumber:   2
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+  - Name:            $ip2state$fn_fh4_catch
+    Value:           0x64
+    SectionNumber:   2
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+  - Name:            $cppxdata$fn_fh3_gs
+    Value:           0x7C
+    SectionNumber:   2
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+  - Name:            $stateUnwindMap$fn_fh3_gs
+    Value:           0xA4
+    SectionNumber:   2
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+  - Name:            $tryMap$fn_fh3_gs
+    Value:           0xAC
+    SectionNumber:   2
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+  - Name:            $handlerMap$fn_fh3_gs
+    Value:           0xC0
+    SectionNumber:   2
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+  - Name:            $ip2state$fn_fh3_gs
+    Value:           0xD4
+    SectionNumber:   2
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+  - Name:            __GSHandlerCheck_EH4
+    Value:           0
+    SectionNumber:   0
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            __CxxFrameHandler4
+    Value:           0
+    SectionNumber:   0
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            __GSHandlerCheck_EH
+    Value:           0
+    SectionNumber:   0
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            __GSHandlerCheck
+    Value:           0
+    SectionNumber:   0
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            dtor_S
+    Value:           0
+    SectionNumber:   0
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            type_int
+    Value:           0
+    SectionNumber:   0
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            catch_fn_fh4_gs
+    Value:           0
+    SectionNumber:   0
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            catch_fn_fh3_gs
+    Value:           0
+    SectionNumber:   0
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...

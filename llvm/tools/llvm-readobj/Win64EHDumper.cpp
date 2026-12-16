@@ -10,6 +10,7 @@
 #include "llvm-readobj.h"
 #include "llvm/ADT/Enum.h"
 #include "llvm/Object/COFF.h"
+#include "llvm/Support/Endian.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/FormatVariadic.h"
@@ -53,6 +54,13 @@ constexpr EnumStringDef<unsigned> UnwindOpInfoDefs[] = {
   {{"R15"}, 15}
 };
 constexpr auto UnwindOpInfo = BUILD_ENUM_STRINGS(UnwindOpInfoDefs);
+
+constexpr EnumStringDef<unsigned> GSHandlerFlagDefs[] = {
+  {{"HasEHA"},       0x1},
+  {{"HasEHU"},       0x2},
+  {{"HasAlignment"}, 0x4}
+};
+constexpr auto GSHandlerFlags = BUILD_ENUM_STRINGS(GSHandlerFlagDefs);
 // clang-format on
 
 static uint64_t getOffsetOfLSDA(const UnwindInfo& UI) {
@@ -253,6 +261,20 @@ getSectionContaining(const COFFObjectFile &COFF, uint64_t VA) {
   return nullptr;
 }
 
+static StringRef resolveHandlerName(const Dumper::Context &Ctx,
+                                    const coff_section *Section,
+                                    uint64_t Offset, uint32_t HandlerRVA) {
+  SymbolRef Symbol;
+  if (!Ctx.ResolveSymbol(Section, Offset, Symbol, Ctx.UserData) ||
+      !getSymbol(Ctx.COFF, Ctx.COFF.getImageBase() + HandlerRVA, Symbol)) {
+    Expected<StringRef> Name = Symbol.getName();
+    if (Name)
+      return *Name;
+    consumeError(Name.takeError());
+  }
+  return StringRef();
+}
+
 namespace llvm {
 namespace Win64EH {
 void Dumper::printRuntimeFunctionEntry(const Context &Ctx,
@@ -346,8 +368,44 @@ void Dumper::printUnwindCode(const UnwindInfo &UI, ArrayRef<UnwindCode> UC,
   OS << "\n";
 }
 
+void Dumper::printGSHandlerData(ArrayRef<uint8_t> SectionContents,
+                                uint64_t Offset) {
+  if (Offset + 4 > SectionContents.size())
+    return;
+  DictScope GS(SW, "GSHandlerData");
+  uint32_t Raw = support::endian::read32le(SectionContents.data() + Offset);
+  uint32_t CookieOffset = Raw & ~0x7u;
+  uint32_t Flags = Raw & 0x7u;
+  SW.printHex("GSCookieOffset", CookieOffset);
+  SW.printFlags("Flags", Flags, EnumStrings(GSHandlerFlags));
+  if ((Flags & 0x4u) && Offset + 12 <= SectionContents.size()) {
+    int32_t BaseRegOffset = static_cast<int32_t>(
+        support::endian::read32le(SectionContents.data() + Offset + 4));
+    uint32_t Alignment =
+        support::endian::read32le(SectionContents.data() + Offset + 8);
+    SW.printNumber("BaseRegOffset", BaseRegOffset);
+    SW.printHex("Alignment", Alignment);
+  }
+}
+
+void Dumper::printHandlerData(const Context &Ctx, const coff_section *Section,
+                              ArrayRef<uint8_t> SectionContents,
+                              uint64_t LSDAOffset, uint32_t HandlerRVA) {
+  StringRef HandlerName =
+      resolveHandlerName(Ctx, Section, LSDAOffset, HandlerRVA);
+  if (HandlerName.empty())
+    return;
+
+  uint64_t DataOffset = LSDAOffset + 4;
+  if (HandlerName == "__GSHandlerCheck") {
+    printGSHandlerData(SectionContents, DataOffset);
+    return;
+  }
+}
+
 void Dumper::printUnwindInfo(const Context &Ctx, const coff_section *Section,
-                             uint64_t Offset, const UnwindInfo &UI) {
+                             uint64_t Offset, const UnwindInfo &UI,
+                             ArrayRef<uint8_t> SectionContents) {
   DictScope UIS(SW, "UnwindInfo");
   SW.printNumber("Version", UI.getVersion());
   SW.printFlags("Flags", UI.getFlags(), EnumStrings(UnwindFlags));
@@ -380,9 +438,10 @@ void Dumper::printUnwindInfo(const Context &Ctx, const coff_section *Section,
 
   uint64_t LSDAOffset = Offset + getOffsetOfLSDA(UI);
   if (UI.getFlags() & (UNW_ExceptionHandler | UNW_TerminateHandler)) {
+    uint32_t HandlerRVA = UI.getLanguageSpecificHandlerOffset();
     SW.printString("Handler",
-                   formatSymbol(Ctx, Section, LSDAOffset,
-                                UI.getLanguageSpecificHandlerOffset()));
+                   formatSymbol(Ctx, Section, LSDAOffset, HandlerRVA));
+    printHandlerData(Ctx, Section, SectionContents, LSDAOffset, HandlerRVA);
   } else if (UI.getFlags() & UNW_ChainInfo) {
     if (const RuntimeFunction *Chained = UI.getChainedFunctionEntry()) {
       DictScope CS(SW, "Chained");
@@ -428,11 +487,11 @@ void Dumper::printRuntimeFunction(const Context &Ctx,
 
   if (Version == 3) {
     ArrayRef<uint8_t> RawData = Contents.slice(Offset);
-    printUnwindInfoV3(Ctx, XData, Offset, RawData);
+    printUnwindInfoV3(Ctx, XData, Offset, RawData, Contents);
   } else {
     const auto UI =
         reinterpret_cast<const UnwindInfo *>(Contents.data() + Offset);
-    printUnwindInfo(Ctx, XData, Offset, *UI);
+    printUnwindInfo(Ctx, XData, Offset, *UI, Contents);
   }
 }
 
@@ -511,7 +570,8 @@ static void printWODSequence(ScopedPrinter &SW, raw_ostream &OS,
 
 void Dumper::printUnwindInfoV3(const Context &Ctx,
                                const object::coff_section *Section,
-                               uint64_t Offset, ArrayRef<uint8_t> Data) {
+                               uint64_t Offset, ArrayRef<uint8_t> Data,
+                               ArrayRef<uint8_t> SectionContents) {
   DictScope UIS(SW, "UnwindInfo");
 
   Expected<DecodedUnwindInfoV3> InfoOrErr = decodeUnwindInfoV3(Data);
@@ -648,6 +708,7 @@ void Dumper::printUnwindInfoV3(const Context &Ctx,
       uint32_t HandlerRVA = support::endian::read32le(&Data[Info.PayloadSize]);
       SW.printString("Handler",
                      formatSymbol(Ctx, Section, LSDAOffset, HandlerRVA));
+      printHandlerData(Ctx, Section, SectionContents, LSDAOffset, HandlerRVA);
     }
   } else if (Info.Flags & UNW_ChainInfo) {
     if (LSDAOffset + sizeof(RuntimeFunction) <= Data.size() + Offset) {
