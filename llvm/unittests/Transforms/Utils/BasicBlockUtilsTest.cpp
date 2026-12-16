@@ -951,3 +951,64 @@ bb0:
   OS << printBasicBlock(nullptr);
   EXPECT_EQ(OS.str(), "<nullptr>");
 }
+
+TEST(BasicBlockUtils, SplitEdgeCatchRet) {
+  LLVMContext C;
+  std::unique_ptr<Module> M = parseIR(C, R"IR(
+declare i32 @__CxxFrameHandler3(...)
+declare void @may_throw()
+
+define i32 @multi_pred() personality ptr @__CxxFrameHandler3 {
+entry:
+  invoke void @may_throw()
+          to label %try.cont unwind label %catch.dispatch
+
+catch.dispatch:
+  %cs = catchswitch within none [label %catch] unwind to caller
+
+catch:
+  %cp = catchpad within %cs [ptr null, i32 64, ptr null]
+  catchret from %cp to label %try.cont
+
+try.cont:
+  %p = phi i32 [ 0, %entry ], [ 1, %catch ]
+  ret i32 %p
+}
+
+define i32 @single_pred() personality ptr @__CxxFrameHandler3 {
+entry:
+  invoke void @may_throw()
+          to label %unreach unwind label %catch.dispatch
+
+unreach:
+  unreachable
+
+catch.dispatch:
+  %cs = catchswitch within none [label %catch] unwind to caller
+
+catch:
+  %cp = catchpad within %cs [ptr null, i32 64, ptr null]
+  catchret from %cp to label %try.cont
+
+try.cont:
+  %p = phi i32 [ 1, %catch ]
+  ret i32 %p
+}
+)IR");
+
+  for (const char *FnName : {"multi_pred", "single_pred"}) {
+    Function *F = M->getFunction(FnName);
+    DominatorTree DT(*F);
+    BasicBlock *CatchBB = getBasicBlockByName(*F, "catch");
+    BasicBlock *ContBB = getBasicBlockByName(*F, "try.cont");
+    BasicBlock *NewBB = SplitEdge(CatchBB, ContBB, &DT);
+    ASSERT_NE(NewBB, nullptr);
+    auto *CR = dyn_cast<CatchReturnInst>(CatchBB->getTerminator());
+    ASSERT_NE(CR, nullptr);
+    EXPECT_EQ(CR->getSuccessor(), NewBB);
+    auto *BI = dyn_cast<UncondBrInst>(NewBB->getTerminator());
+    ASSERT_NE(BI, nullptr);
+    EXPECT_EQ(BI->getSuccessor(), ContBB);
+    EXPECT_TRUE(DT.verify());
+  }
+}

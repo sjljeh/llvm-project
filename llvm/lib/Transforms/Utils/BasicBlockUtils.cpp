@@ -691,8 +691,11 @@ BasicBlock *llvm::SplitEdge(BasicBlock *BB, BasicBlock *Succ, DominatorTree *DT,
   CriticalEdgeSplittingOptions Options =
       CriticalEdgeSplittingOptions(DT, LI, MSSAU).setPreserveLCSSA();
 
-  if ((isCriticalEdge(LatchTerm, SuccNum, Options.MergeIdenticalEdges))) {
-    // If this is a critical edge, let SplitKnownCriticalEdge do it.
+  if (isCriticalEdge(LatchTerm, SuccNum, Options.MergeIdenticalEdges) ||
+      isa<CatchReturnInst>(LatchTerm)) {
+    // If this is a critical edge, or if LatchTerm is a catchret (which exits a
+    // catchpad funclet so splitting before LatchTerm would place NewBB inside
+    // the catchpad), let SplitKnownCriticalEdge create NewBB after LatchTerm.
     return SplitKnownCriticalEdge(LatchTerm, SuccNum, Options, BBName);
   }
 
