@@ -60,7 +60,9 @@ public:
   unsigned WarningCount = 0;
   bool ReachedEnd = false;
   bool IsPass1 = false;
+  bool SuppressDiagnostics = false;
   bool ParsingMSInlineAsm = false;
+  const MCInstrInfo *MCII = nullptr;
 
   // Current logical source position (updated per line & #line directive).
   ArmAsmSourceLoc CurLoc;
@@ -136,7 +138,8 @@ public:
   std::string ActiveLexerStorage;
 
   ArmAsmParserImpl(SourceMgr &SM, MCContext &Ctx, MCStreamer &Out,
-                   const MCAsmInfo &MAI, const ArmAsmParserOptions &Options);
+                   const MCAsmInfo &MAI, const ArmAsmParserOptions &Options,
+                   const MCInstrInfo *MCII = nullptr);
   ~ArmAsmParserImpl() override;
 
   // MCArmAsmParser overrides.
@@ -216,6 +219,9 @@ public:
   // Parse and emit a target machine instruction line.
   bool parseTargetInstruction(StringRef Label, StringRef Mnemonic,
                               StringRef Operands);
+
+  // Measure encoded byte width of an instruction for `?label` queries.
+  int64_t measureInstructionSize(StringRef Mnemonic, StringRef Operands);
 
   // Emit CLI-driven COFF metadata (@feat.00, -funcOverride:).
   void emitCommandLineMetadata();
