@@ -1,0 +1,153 @@
+; RUN: split-file %s %t
+; RUN: llvm-armasm %t/hooks.asm -o %t/hooks.obj
+; RUN: llvm-objdump -d -r %t/hooks.obj | FileCheck %s --check-prefix=DEF
+; RUN: llvm-armasm -oldit %t/hooks.asm -o %t/oldit.obj
+; RUN: llvm-objdump -d %t/oldit.obj | FileCheck %s --check-prefix=OLDIT
+; RUN: llvm-armasm %t/adrl-far.asm -o %t/adrl-far.obj
+; RUN: llvm-objdump -d %t/adrl-far.obj | FileCheck %s --check-prefix=ADRL-FAR
+; RUN: llvm-armasm -32 %t/arm-mode.asm -o %t/arm32.obj
+; RUN: llvm-readobj --sections --section-data %t/arm32.obj | FileCheck %s --check-prefix=ARM32-BYTES
+; RUN: llvm-armasm -machine ARMCE %t/arm-mode.asm -o %t/armce.obj
+; RUN: llvm-armasm -machine THUMB %t/arm-mode.asm -o %t/thumb.obj
+; RUN: %python -c "import struct,sys; print(hex(struct.unpack('<H', open(sys.argv[1],'rb').read(2))[0]), hex(struct.unpack('<H', open(sys.argv[2],'rb').read(2))[0]))" %t/armce.obj %t/thumb.obj | FileCheck %s --check-prefix=MACH
+; RUN: not llvm-armasm -coff_thumb2_only %t/arm-switch.asm -o %t/bad.obj 2>&1 | FileCheck %s --check-prefix=ERR-T2
+; RUN: llvm-armasm -32 %t/arm32-adrl-mov32.asm -o %t/arm32-adrl.obj
+; RUN: llvm-objdump -d -r --triple=armv7-pc-windows-msvc %t/arm32-adrl.obj | FileCheck %s --check-prefix=ARM32-ADRL
+
+;--- hooks.asm
+    AREA |.text|, CODE, READONLY
+    IMPORT ext_sym
+    EXPORT test32
+
+MyR  RN r4
+MyS  SN s2
+MyD  DN d3
+MyQ  QN q1
+MyC  CN c0
+MyCP CP p15
+
+    MAP 0, sp
+f_a FIELD 4
+f_b FIELD 8
+
+test32 PROC
+    MOV32 r0, ext_sym
+    MOV32 r1, 0x12345678
+    ADRL  r2, local_tbl
+    LDR   r3, =0xDEADBEEF
+    LDR   r3, =ext_sym
+    LDR   MyR, f_b
+    STR   MyR, f_a
+    VADD.F32 MyS, MyS, s0
+    VADD.F64 MyD, MyD, d0
+    VADD.I32 MyQ, MyQ, q0
+    MRC   MyCP, 0, r0, MyC, c0, 0
+    CMP   r0, #0
+    MOVEQ r0, #1
+    ADDEQ r0, r0, #2
+    BL    ext_sym
+    BX    lr
+    LTORG
+local_tbl
+    DCD 0xCAFEBABE
+    ENDP
+    END
+
+; DEF:      <test32>:
+; DEF:        movw r0, #0x0
+; DEF-NEXT:   IMAGE_REL_ARM_MOV32T ext_sym
+; DEF-NEXT:   movt r0, #0x0
+; DEF-NEXT:   movw r1, #0x5678
+; DEF-NEXT:   movt r1, #0x1234
+; DEF-NEXT:   adr.w r2, #
+; DEF-NEXT:   add.w r2, r2, #0x0
+; DEF:        ldr r4, [sp, #0x4]
+; DEF-NEXT:   str r4, [sp]
+; DEF-NEXT:   vadd.f32 s2, s2, s0
+; DEF-NEXT:   vadd.f64 d3, d3, d0
+; DEF-NEXT:   vadd.i32 q1, q1, q0
+; DEF-NEXT:   mrc p15, #0x0, r0, c0, c0, #0x0
+; DEF-NEXT:   cmp r0, #0x0
+; DEF-NEXT:   bf08 it eq
+; DEF-NEXT:   moveq r0, #0x1
+; DEF-NEXT:   bf08 it eq
+; DEF-NEXT:   addeq r0, r0, #0x2
+; DEF:        IMAGE_REL_ARM_ADDR32 ext_sym
+
+; OLDIT:      cmp r0, #0x0
+; OLDIT-NEXT: bf04 itt eq
+; OLDIT-NEXT: moveq r0, #0x1
+; OLDIT-NEXT: addeq r0, r0, #0x2
+
+;--- adrl-far.asm
+    AREA |.text|, CODE, READONLY
+    EXPORT fn_adrl
+far_bwd
+    SPACE 5000
+fn_adrl PROC
+    adrl r0, far_bwd
+    adrl r1, far_fwd
+    bx lr
+    ENDP
+    SPACE 5000
+far_fwd
+    DCD 0x12345678
+    END
+
+; ADRL-FAR:      <fn_adrl>:
+; ADRL-FAR-NEXT:   1388: f2af 308c adr.w r0, #-908
+; ADRL-FAR-NEXT:   138c: f5a0 5080 sub.w r0, r0, #0x1000
+; ADRL-FAR-NEXT:   1390: f20f 318e adr.w r1, #910
+; ADRL-FAR-NEXT:   1394: f501 5180 add.w r1, r1, #0x1000
+; ADRL-FAR-NEXT:   1398: 4770 bx lr
+
+;--- arm-mode.asm
+    AREA |.text|, CODE, READONLY
+    EXPORT fn_arm
+fn_arm PROC
+    mov r0, #1
+    bx lr
+    ENDP
+    END
+
+; ARM32-BYTES:      Name: .text
+; ARM32-BYTES:      SectionData (
+; ARM32-BYTES-NEXT:   0000: 0100A0E3 1EFF2FE1
+; ARM32-BYTES-NEXT: )
+
+; MACH: 0x1c0 0x1c2
+
+;--- arm-switch.asm
+    AREA |.text|, CODE, READONLY
+    ARM
+    END
+
+; ERR-T2: error A2034: ARM mode disallowed under -coff_thumb2_only
+
+;--- arm32-adrl-mov32.asm
+    IMPORT ext_arm_sym
+    AREA |.text|, CODE, READONLY
+    ARM
+arm_bwd
+    SPACE 5000
+    EXPORT fn_arm_adrl
+fn_arm_adrl PROC
+    adrl r0, arm_bwd
+    adrl r1, arm_fwd
+    mov32 r2, ext_arm_sym
+    bx lr
+    ENDP
+    SPACE 5000
+arm_fwd
+    DCD 0xCAFEBABE
+    END
+
+; ARM32-ADRL:      <fn_arm_adrl>:
+; ARM32-ADRL-NEXT:   1388: e24f0e39 sub r0, pc, #912
+; ARM32-ADRL-NEXT:   138c: e2400a01 sub r0, r0, #4096
+; ARM32-ADRL-NEXT:   1390: e28f1fe5 add r1, pc, #916
+; ARM32-ADRL-NEXT:   1394: e2811a01 add r1, r1, #4096
+; ARM32-ADRL-NEXT:   1398: e3002000 movw r2, #0x0
+; ARM32-ADRL-NEXT:   IMAGE_REL_ARM_MOV32A ext_arm_sym
+; ARM32-ADRL-NEXT:   139c: e3402000 movt r2, #0x0
+; ARM32-ADRL-NEXT:   13a0: e12fff1e bx lr

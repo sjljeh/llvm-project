@@ -14,11 +14,13 @@
 
 namespace llvm {
 class ARMAsmBackendWinCOFF : public ARMAsmBackend {
+  uint16_t Machine;
+
 public:
-  ARMAsmBackendWinCOFF(const Target &T);
+  ARMAsmBackendWinCOFF(const Target &T, uint16_t Machine);
   std::unique_ptr<MCObjectTargetWriter>
   createObjectTargetWriter() const override {
-    return createARMWinCOFFObjectWriter();
+    return createARMWinCOFFObjectWriter(Machine);
   }
 };
 } // namespace llvm

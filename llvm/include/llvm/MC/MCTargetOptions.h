@@ -86,6 +86,10 @@ public:
 
   std::optional<unsigned> OutputAsmVariant;
 
+  /// Optional COFF machine override (e.g. IMAGE_FILE_MACHINE_ARM or
+  /// IMAGE_FILE_MACHINE_THUMB). Zero selects the target's default COFF machine.
+  uint16_t COFFMachine = 0;
+
   EmitDwarfUnwindType EmitDwarfUnwind;
 
   int DwarfVersion = 0;
