@@ -1,0 +1,87 @@
+## Test editing PE32+ headers, 64-bit stack/heap, /HIGHENTROPYVA, /RELEASE,
+## multi-file editing, and /APPCONTAINER compatibility warnings.
+
+# RUN: yaml2obj %s -o %t1.exe
+# RUN: yaml2obj %s -o %t2.exe
+
+## /RELEASE alone recomputes non-zero CheckSum while preserving headers.
+# RUN: llvm-editbin /NOLOGO /RELEASE %t1.exe
+# RUN: llvm-readobj --file-headers %t1.exe | FileCheck %s --check-prefix=REL
+# RUN: %python -c "import pathlib, struct; d=bytearray(pathlib.Path(r'%t1.exe').read_bytes()); p=struct.unpack_from('<I',d,0x3c)[0]; o=p+4+20+64; st=struct.unpack_from('<I',d,o)[0]; struct.pack_into('<I',d,o,0); s=sum(struct.unpack_from('<'+'H'*(len(d)//2),d))+(d[-1] if len(d)&1 else 0); s=(s&0xffff)+(s>>16); s=(s&0xffff)+(s>>16); exp=(s+len(d))&0xffffffff; assert st!=0 and st==exp; print('CHECKSUM_OK')" | FileCheck %s --check-prefix=CSUM
+
+# REL:  Magic: 0x20B
+# REL:  CheckSum: 0x{{[1-9A-F][0-9A-F]*}}
+# CSUM: CHECKSUM_OK
+
+## Edit multiple PE32+ files at once with 64-bit stack/heap and /HIGHENTROPYVA.
+# RUN: llvm-editbin /NOLOGO \
+# RUN:   /HIGHENTROPYVA \
+# RUN:   /STACK:0x100000000,0x10000 \
+# RUN:   /HEAP:0x200000000,0x20000 \
+# RUN:   /SUBSYSTEM:NATIVE,10.0 \
+# RUN:   /VERSION:4.00 \
+# RUN:   %t1.exe %t2.exe
+# RUN: llvm-readobj --file-headers %t1.exe | FileCheck %s --check-prefix=PE64
+# RUN: llvm-readobj --file-headers %t2.exe | FileCheck %s --check-prefix=PE64
+
+# PE64:      ImageOptionalHeader {
+# PE64-NEXT:   Magic: 0x20B
+# PE64:        MajorOperatingSystemVersion: 6
+# PE64-NEXT:   MinorOperatingSystemVersion: 0
+# PE64-NEXT:   MajorImageVersion: 4
+# PE64-NEXT:   MinorImageVersion: 0
+# PE64-NEXT:   MajorSubsystemVersion: 10
+# PE64-NEXT:   MinorSubsystemVersion: 0
+# PE64:        CheckSum: 0x{{[1-9A-F][0-9A-F]*}}
+# PE64-NEXT:   Subsystem: IMAGE_SUBSYSTEM_NATIVE (0x1)
+# PE64-NEXT:   Characteristics [ (0x8160)
+# PE64-NEXT:     IMAGE_DLL_CHARACTERISTICS_DYNAMIC_BASE (0x40)
+# PE64-NEXT:     IMAGE_DLL_CHARACTERISTICS_HIGH_ENTROPY_VA (0x20)
+# PE64-NEXT:     IMAGE_DLL_CHARACTERISTICS_NX_COMPAT (0x100)
+# PE64-NEXT:     IMAGE_DLL_CHARACTERISTICS_TERMINAL_SERVER_AWARE (0x8000)
+# PE64-NEXT:   ]
+# PE64-NEXT:   SizeOfStackReserve: 4294967296
+# PE64-NEXT:   SizeOfStackCommit: 65536
+# PE64-NEXT:   SizeOfHeapReserve: 8589934592
+# PE64-NEXT:   SizeOfHeapCommit: 131072
+
+## Clear /HIGHENTROPYVA and verify /APPCONTAINER warning with /DYNAMICBASE:NO /NXCOMPAT:NO.
+# RUN: llvm-editbin -nologo -highentropyva:no -appcontainer -dynamicbase:no -nxcompat:no %t1.exe 2>&1 | FileCheck %s --check-prefix=WARN
+# RUN: llvm-readobj --file-headers %t1.exe | FileCheck %s --check-prefix=CLEARED
+
+# WARN: warning: '/APPCONTAINER' is incompatible with '/DYNAMICBASE:NO'
+# WARN: warning: '/APPCONTAINER' is incompatible with '/NXCOMPAT:NO'
+# CLEARED:      Characteristics [ (0x9000)
+# CLEARED-NEXT:   IMAGE_DLL_CHARACTERISTICS_APPCONTAINER (0x1000)
+# CLEARED-NEXT:   IMAGE_DLL_CHARACTERISTICS_TERMINAL_SERVER_AWARE (0x8000)
+# CLEARED-NEXT: ]
+
+--- !COFF
+OptionalHeader:
+  AddressOfEntryPoint: 4096
+  ImageBase:       5368709120
+  SectionAlignment: 4096
+  FileAlignment:   512
+  MajorOperatingSystemVersion: 6
+  MinorOperatingSystemVersion: 0
+  MajorImageVersion: 0
+  MinorImageVersion: 0
+  MajorSubsystemVersion: 6
+  MinorSubsystemVersion: 0
+  Subsystem:       IMAGE_SUBSYSTEM_WINDOWS_CUI
+  DLLCharacteristics: [ IMAGE_DLL_CHARACTERISTICS_DYNAMIC_BASE, IMAGE_DLL_CHARACTERISTICS_NX_COMPAT, IMAGE_DLL_CHARACTERISTICS_TERMINAL_SERVER_AWARE ]
+  SizeOfStackReserve: 1048576
+  SizeOfStackCommit: 4096
+  SizeOfHeapReserve: 1048576
+  SizeOfHeapCommit: 4096
+header:
+  Machine:         IMAGE_FILE_MACHINE_AMD64
+  Characteristics: [ IMAGE_FILE_EXECUTABLE_IMAGE, IMAGE_FILE_LARGE_ADDRESS_AWARE ]
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    VirtualAddress:  4096
+    VirtualSize:     4
+    SectionData:     C3909090
+symbols:         []
+...
