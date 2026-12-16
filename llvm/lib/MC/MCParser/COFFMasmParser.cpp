@@ -423,7 +423,13 @@ bool COFFMasmParser::parseDirectiveSegmentEnd(StringRef Directive, SMLoc Loc) {
 
   if (CurrentSegments.empty())
     return Error(Loc, "ENDS directive without matching SEGMENT");
-  if (!SegmentName.equals_insensitive(CurrentSegments.back().first))
+  bool CaseSensitive =
+      cast<MCMasmParser>(getParser()).isCaseSensitiveIdentifiers();
+  bool Matches =
+      CaseSensitive
+          ? SegmentName == CurrentSegments.back().first
+          : SegmentName.equals_insensitive(CurrentSegments.back().first);
+  if (!Matches)
     return Error(Loc, "mismatched SEGMENT and ENDS directives");
 
   unsigned PreviousCodeMode = CurrentSegments.back().second;
@@ -589,7 +595,13 @@ bool COFFMasmParser::parseDirectiveEndProc(StringRef Directive, SMLoc Loc) {
 
   if (CurrentProcedures.empty())
     return Error(Loc, "endp outside of procedure block");
-  else if (!CurrentProcedures.back().equals_insensitive(Label))
+  bool CaseSensitive =
+      cast<MCMasmParser>(getParser()).isCaseSensitiveIdentifiers();
+  bool Matches =
+      CaseSensitive
+          ? CurrentProcedures.back() == Label
+          : CurrentProcedures.back().equals_insensitive(Label);
+  if (!Matches)
     return Error(LabelLoc, "endp does not match current procedure '" +
                                CurrentProcedures.back() + "'");
 

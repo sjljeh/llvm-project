@@ -21,6 +21,7 @@
 #include "llvm/MC/MCObjectWriter.h"
 #include "llvm/MC/MCParser/AsmLexer.h"
 #include "llvm/MC/MCParser/MCTargetAsmParser.h"
+#include "llvm/MC/MCParser/MasmParser.h"
 #include "llvm/MC/MCRegisterInfo.h"
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/MC/MCSubtargetInfo.h"
@@ -140,8 +141,11 @@ static int AssembleInput(StringRef ProgName, const Target *TheTarget,
     TM = *localtime(&Timestamp);
   }
 
-  std::unique_ptr<MCAsmParser> Parser(
-      createMCMasmParser(SrcMgr, Ctx, Str, MAI, TM, 0));
+  MasmParserOptions MasmOpts;
+  MasmOpts.CaseSensitiveIdentifiers =
+      InputArgs.hasArg(OPT_preserve_identifier_case);
+  std::unique_ptr<MCMasmParser> Parser(
+      createMCMasmParser(SrcMgr, Ctx, Str, MAI, TM, MasmOpts, 0));
   std::unique_ptr<MCTargetAsmParser> TAP(
       TheTarget->createMCAsmParser(STI, *Parser, MCII));
 
