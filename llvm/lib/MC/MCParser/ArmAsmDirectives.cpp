@@ -12,6 +12,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "ArmAsmParserImpl.h"
+#include "ArmAsmDebugInfo.h"
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringExtras.h"
@@ -336,6 +337,8 @@ bool handleProc(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
       P.getStreamer().endCOFFSymbolDef();
     }
     P.getStreamer().emitLabel(Sym);
+    if (P.DebugInfo)
+      P.DebugInfo->onProcBegin(Sym, Name, P.ExportedSymbols.contains(Name));
   }
   return false;
 }
@@ -343,6 +346,8 @@ bool handleProc(ArmAsmParserImpl &P, StringRef Label, StringRef Args) {
 bool handleEndp(ArmAsmParserImpl &P, StringRef Label) {
   if (!Label.empty())
     P.emitLabelIfPresent(Label);
+  if (!P.IsPass1 && P.DebugInfo)
+    P.DebugInfo->onProcEnd();
   P.InProc = false;
   P.CurProcName.clear();
   return false;
