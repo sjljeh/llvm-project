@@ -374,14 +374,14 @@ typedef struct {
   int a, b, c;
 } ThreeInts;
 void arg_three_ints(ThreeInts s) {}
-// GPR64: define{{.*}} void @arg_three_ints([2 x i64] %{{.*}})
+// GPR64: define{{.*}} void @arg_three_ints([2 x i64]{{.*}} %{{.*}})
 // ILP32: define{{.*}} void @arg_three_ints([3 x i32] %{{.*}})
 
 typedef struct {
   int a[3];
 } IntArray3;
 void arg_int_array3(IntArray3 s) {}
-// GPR64: define{{.*}} void @arg_int_array3([2 x i64] %{{.*}})
+// GPR64: define{{.*}} void @arg_int_array3([2 x i64]{{.*}} %{{.*}})
 // ILP32: define{{.*}} void @arg_int_array3([3 x i32] %{{.*}})
 
 typedef struct {
@@ -494,7 +494,7 @@ typedef struct {
 } ThreeLongs;
 void arg_three_longs(ThreeLongs s) {}
 // LONG64: define{{.*}} void @arg_three_longs(ptr nofreeobj noundef align 8 dead_on_return dereferenceable(24) %{{.*}})
-// WIN64: define{{.*}} void @arg_three_longs([2 x i64] %{{.*}})
+// WIN64: define{{.*}} void @arg_three_longs([2 x i64]{{.*}} %{{.*}})
 // ILP32: define{{.*}} void @arg_three_longs([3 x i32] %{{.*}})
 
 typedef struct {
