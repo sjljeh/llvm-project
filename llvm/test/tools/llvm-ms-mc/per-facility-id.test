@@ -1,0 +1,150 @@
+# RUN: rm -rf %t && split-file %s %t && mkdir -p %t/scope %t/relfirst %t/zeros
+
+# Per-facility LastCode scoping (resolved against Facility= even when Facility=
+# appears after MessageId=, and allowing MessageId=+0 on a fresh facility).
+# RUN: llvm-ms-mc -h %t/scope -r %t/scope %t/scoping.mc
+# RUN: FileCheck %s --check-prefix=SCOPE --input-file=%t/scope/scoping.h
+
+# SCOPE: #define A_10                             0x00010010L
+# SCOPE: #define A_AFTER_SEV_CHANGE               0xC0010011L
+# SCOPE: #define B_FIRST                          0xC0020001L
+# SCOPE: #define A_BACK                           0xC0010012L
+# SCOPE: #define B_PLUS5                          0xC0020006L
+# SCOPE: #define C_PLUS0                          0xC0030000L
+
+# Relative MessageId=+N on the very first message starts from 0.
+# RUN: llvm-ms-mc -h %t/relfirst -r %t/relfirst %t/relfirst.mc
+# RUN: FileCheck %s --check-prefix=RELFIRST --input-file=%t/relfirst/relfirst.h
+
+# RELFIRST: #define FIRST_PLUS5                      0x00000005L
+# RELFIRST: #define NEXT_AUTO                        0x00000006L
+
+# Leading-zero integers must parse as decimal (not octal), while 0x/0X is hex.
+# RUN: llvm-ms-mc -h %t/zeros -r %t/zeros %t/zeros.mc
+# RUN: FileCheck %s --check-prefix=ZEROS_H --input-file=%t/zeros/zeros.h
+# RUN: FileCheck %s --check-prefix=ZEROS_RC --input-file=%t/zeros/zeros.rc
+
+# ZEROS_H: #define FAC_8                            0x8
+# ZEROS_H: #define FAC_10                           0xA
+# ZEROS_H: #define SEV_0                            0x0
+# ZEROS_H: #define SEV_3                            0x3
+# ZEROS_H: #define M_ZERO                           0x00000000L
+# ZEROS_H: #define M_ONE                            0x00000001L
+# ZEROS_H: #define M_0008                           0xC00A0008L
+# ZEROS_H: #define M_0010                           0xC00A000AL
+# ZEROS_H: #define M_PLUS_0010                      0xC00A0014L
+# ZEROS_H: #define M_UPPER_HEX                      0xC0080020L
+
+# ZEROS_RC: LANGUAGE 0x9,0x1
+# ZEROS_RC-NEXT: 1 11 "MSG00409.bin"
+
+#--- scoping.mc
+FacilityNames=(FacA=0x1:FAC_A FacB=0x2:FAC_B FacC=0x3:FAC_C)
+
+MessageId=0x10
+Facility=FacA
+SymbolicName=A_10
+Language=English
+A10
+.
+
+MessageId=
+Facility=FacA
+Severity=Error
+SymbolicName=A_AFTER_SEV_CHANGE
+Language=English
+A after sev change
+.
+
+MessageId=
+Facility=FacB
+SymbolicName=B_FIRST
+Language=English
+B first
+.
+
+MessageId=
+Facility=FacA
+SymbolicName=A_BACK
+Language=English
+A back
+.
+
+MessageId=+5
+Facility=FacB
+SymbolicName=B_PLUS5
+Language=English
+B plus 5
+.
+
+MessageId=+0
+Facility=FacC
+SymbolicName=C_PLUS0
+Language=English
+C plus 0
+.
+
+#--- relfirst.mc
+MessageId=+5
+SymbolicName=FIRST_PLUS5
+Language=English
+Five
+.
+
+MessageId=
+SymbolicName=NEXT_AUTO
+Language=English
+Six
+.
+
+#--- zeros.mc
+FacilityNames=(
+    FacEight=008:FAC_8
+    FacTen=010:FAC_10
+)
+SeverityNames=(
+    Success=00:SEV_0
+    Error=03:SEV_3
+)
+LanguageNames=(
+    English=01033:MSG00409
+)
+
+MessageId=0
+SymbolicName=M_ZERO
+Language=English
+Zero
+.
+
+MessageId=
+SymbolicName=M_ONE
+Language=English
+One
+.
+
+MessageId=0008
+Facility=FacTen
+Severity=Error
+SymbolicName=M_0008
+Language=English
+Eight
+.
+
+MessageId=0010
+SymbolicName=M_0010
+Language=English
+Ten
+.
+
+MessageId=+0010
+SymbolicName=M_PLUS_0010
+Language=English
+Twenty
+.
+
+MessageId=0X20
+Facility=FacEight
+SymbolicName=M_UPPER_HEX
+Language=English
+Hex
+.
