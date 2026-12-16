@@ -639,11 +639,24 @@ ABIArgInfo ARMABIInfo::classifyReturnType(QualType RetTy, bool isVariadic,
     return ABIArgInfo::getIgnore();
 
   // Check for homogeneous aggregates with AAPCS-VFP.
-  if (IsAAPCS_VFP) {
+  // On Windows ARM32, MSVC also returns a 1-float HFA in s0 from variadic
+  // functions.
+  if (IsAAPCS_VFP ||
+      (getTarget().getTriple().isWindowsMSVCEnvironment() &&
+       !getContext().getLangOpts().isCompatibleWith(
+           LangOptions::ClangABI::Ver23) &&
+       isEffectivelyAAPCS_VFP(functionCallConv, /*AAPCS16*/ true) &&
+       getContext().getTypeSize(RetTy) == 32)) {
     const Type *Base = nullptr;
     uint64_t Members = 0;
-    if (isHomogeneousAggregate(RetTy, Base, Members))
-      return classifyHomogeneousAggregate(RetTy, Base, Members);
+    if (isHomogeneousAggregate(RetTy, Base, Members) &&
+        (IsAAPCS_VFP ||
+         (Members == 1 && Base->isSpecificBuiltinType(BuiltinType::Float)))) {
+      ABIArgInfo Res = classifyHomogeneousAggregate(RetTy, Base, Members);
+      if (!IsAAPCS_VFP)
+        Res.setInReg(true);
+      return Res;
+    }
   }
 
   // Aggregates <= 4 bytes are returned in r0; other aggregates
