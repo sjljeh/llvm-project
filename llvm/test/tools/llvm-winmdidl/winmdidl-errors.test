@@ -1,0 +1,28 @@
+# RUN: rm -rf %t && split-file %s %t
+
+# 1. Missing input file argument.
+# RUN: not llvm-winmdidl /nologo 2>&1 | FileCheck %s --check-prefix=NOINPUT
+# NOINPUT: error: no input .winmd file specified
+
+# 2. Non-existent input .winmd file.
+# RUN: not llvm-winmdidl /nologo %t/does_not_exist.winmd 2>&1 | FileCheck %s --check-prefix=MISSING
+# MISSING: error: cannot open input file '{{.*}}does_not_exist.winmd'
+
+# 3. Corrupt / non-WinMD input file.
+# RUN: not llvm-winmdidl /nologo %t/corrupt.winmd 2>&1 | FileCheck %s --check-prefix=CORRUPT
+# CORRUPT: error: invalid WinMD file '{{.*}}corrupt.winmd'
+
+# 4. Unknown option flag.
+# RUN: not llvm-winmdidl /nologo /not_a_real_flag %t/corrupt.winmd 2>&1 | FileCheck %s --check-prefix=UNK
+# UNK: error: unknown argument '/not_a_real_flag'
+
+# 5. Missing /emptyNamespaceFile path.
+# RUN: not llvm-winmdidl /nologo /emptyNamespaceFile:%t/no_such_empty.txt 2>&1 | FileCheck %s --check-prefix=BADEMPTY
+# BADEMPTY: error W1018: Unable to open empty namespace file
+
+# 6. Missing /metadata_dir path.
+# RUN: not llvm-winmdidl /nologo /metadata_dir:%t/no_such_dir %t/corrupt.winmd 2>&1 | FileCheck %s --check-prefix=BADMDIR
+# BADMDIR: error: metadata directory does not exist
+
+#--- corrupt.winmd
+this is definitely not a valid PE32 or ECMA-335 BSJB WinMD file
