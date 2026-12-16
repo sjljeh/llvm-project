@@ -24,6 +24,7 @@
 namespace llvm {
 
 class MCSection;
+class MCSectionCOFF;
 class MCSymbol;
 
 /// Source location metadata for a logical ARMASM source line (including #line
@@ -67,7 +68,25 @@ public:
   MCSection *CurSection = nullptr;
   std::string CurAreaName;
   bool CurAreaIsCode = true;
+  bool CurAreaNoInit = false;
+  unsigned CurAreaAlignLog2 = 2;
   bool CurThumbMode = false;
+  unsigned NextAreaUniqueID = 1;
+
+  struct AreaRecord {
+    MCSectionCOFF *Section = nullptr;
+    std::string ComdatKey;
+    unsigned AlignLog2 = 2;
+    bool IsCode = true;
+    bool NoInit = false;
+  };
+  StringMap<AreaRecord> Areas;
+  bool InProc = false;
+  std::string CurProcName;
+
+  // Exported / imported symbol tracking.
+  StringMap<bool> ExportedSymbols;
+  StringMap<bool> ImportedSymbols;
 
   // Symbol tables for constants, register aliases, and based MAP/FIELD symbols.
   StringMap<ArmAsmValue> Symbols;
@@ -137,6 +156,18 @@ public:
 
   // Process a single expanded source line in the current pass.
   bool processLine(StringRef Line);
+
+  // Dispatch a recognized ARMASM directive. Returns std::nullopt if Op is not
+  // a directive (so caller should treat it as a target machine instruction);
+  // otherwise returns true on error, false on success.
+  std::optional<bool> tryParseDirective(StringRef Label, StringRef Op,
+                                        StringRef Args);
+
+  // Emit a label in the current section (if non-empty and not in Pass 1).
+  MCSymbol *emitLabelIfPresent(StringRef Label);
+
+  // Resolve a file path relative to current file, CWD, and -I include dirs.
+  std::optional<std::string> resolveIncludePath(StringRef Filename) const;
 
   // Parse and emit a target machine instruction line.
   bool parseTargetInstruction(StringRef Label, StringRef Mnemonic,
