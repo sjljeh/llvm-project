@@ -1,0 +1,270 @@
+; RUN: llvm-armasm64 %s -o %t.obj
+; RUN: llvm-readobj --sections --unwind %t.obj | FileCheck %s
+
+; Self-contained reproduction of Windows SDK kxarm64.h / kxarm64unw.h
+; macro patterns (NESTED_ENTRY, NESTED_ENTRY_COMDAT, ALTERNATE_ENTRY,
+; PROLOG_SAVE_REG_PAIR, PROLOG_STACK_ALLOC, PROLOG_NOP, EPILOG_*,
+; associative COMDAT .pdata/.xdata, RELOC 2, and symbolic .xdata headers).
+
+        GBLS    __FuncName
+        GBLS    __FuncArea
+        GBLS    __FuncPDataArea
+        GBLS    __FuncXDataArea
+        GBLS    __FuncComdat
+        GBLS    __FuncStart
+        GBLS    __FuncEnd
+        GBLS    __FuncXData
+        GBLS    __FuncXDataProlog
+        GBLS    __FuncXDataEpilog
+        GBLS    __FuncXDataEnd
+        GBLS    __FuncEpilogStart
+        GBLS    __FuncHandler
+        GBLS    __PrologCodes
+        GBLS    __EpilogCodes
+        GBLA    __HasEpilog
+
+        MACRO
+        NESTED_ENTRY $Name, $Area, $Handler
+__FuncName      SETS "$Name"
+__FuncComdat    SETS ""
+        IF "$Area" != ""
+__FuncArea      SETS "$Area"
+        ELSE
+__FuncArea      SETS "|.text|"
+        ENDIF
+__FuncPDataArea SETS "|.pdata|"
+__FuncXDataArea SETS "|.xdata|"
+__FuncStart     SETS "|$Name|"
+__FuncEnd       SETS "|$Name._end|"
+__FuncXData     SETS "|$Name._xdata|"
+__FuncXDataProlog SETS "|$Name._xdata_prolog|"
+__FuncXDataEpilog SETS "|$Name._xdata_epilog|"
+__FuncXDataEnd  SETS "|$Name._xdata_end|"
+__FuncEpilogStart SETS "|$Name._epilog_start|"
+__FuncHandler   SETS "|$Handler|"
+__PrologCodes   SETS ""
+__EpilogCodes   SETS ""
+__HasEpilog     SETA 0
+        AREA    $__FuncArea, CODE, READONLY, ALIGN=2
+        EXPORT  $__FuncStart
+$__FuncStart PROC
+        MEND
+
+        MACRO
+        NESTED_ENTRY_COMDAT $Name
+__FuncName      SETS "$Name"
+__FuncComdat    SETS "$Name"
+__FuncArea      SETS "|.text|{$Name}"
+__FuncPDataArea SETS "|.pdata|{$Name}"
+__FuncXDataArea SETS "|.xdata|{$Name}"
+__FuncStart     SETS "|$Name|"
+__FuncEnd       SETS "|$Name._end|"
+__FuncXData     SETS "|$Name._xdata|"
+__FuncXDataProlog SETS "|$Name._xdata_prolog|"
+__FuncXDataEpilog SETS "|$Name._xdata_epilog|"
+__FuncXDataEnd  SETS "|$Name._xdata_end|"
+__FuncEpilogStart SETS "|$Name._epilog_start|"
+__FuncHandler   SETS ""
+__PrologCodes   SETS ""
+__EpilogCodes   SETS ""
+__HasEpilog     SETA 0
+        AREA    $__FuncArea, CODE, READONLY, ALIGN=2
+        EXPORT  $__FuncStart
+$__FuncStart PROC
+        MEND
+
+        MACRO
+        ALTERNATE_ENTRY $Name
+        EXPORT  |$Name|
+|$Name|
+        MEND
+
+        MACRO
+        PROLOG_SAVE_FP_LR $NegOff
+        stp     fp, lr, [sp, #-$NegOff]!
+        mov     fp, sp
+        LCLA    Enc
+Enc     SETA    0x80 + ($NegOff / 8) - 1
+__PrologCodes SETS "0xE1,0x":CC:((:STR:Enc):RIGHT:2):CC:(",":CC:__PrologCodes)
+        MEND
+
+        MACRO
+        PROLOG_STACK_ALLOC $Bytes
+        sub     sp, sp, #$Bytes
+        LCLA    Enc
+Enc     SETA    $Bytes / 16
+__PrologCodes SETS ("0x":CC:((:STR:Enc):RIGHT:2)):CC:(",":CC:__PrologCodes)
+        MEND
+
+        MACRO
+        PROLOG_NOP $O1, $O2, $O3
+        $O1 $O2, $O3
+__PrologCodes SETS "0xE3,":CC:__PrologCodes
+        MEND
+
+        MACRO
+        EPILOG_STACK_FREE $Bytes
+        IF __HasEpilog == 0
+__HasEpilog SETA 1
+$__FuncEpilogStart
+        ENDIF
+        add     sp, sp, #$Bytes
+        LCLA    Enc
+Enc     SETA    $Bytes / 16
+__EpilogCodes SETS __EpilogCodes:CC:",0x":CC:((:STR:Enc):RIGHT:2)
+        MEND
+
+        MACRO
+        EPILOG_RESTORE_FP_LR $PosOff
+        IF __HasEpilog == 0
+__HasEpilog SETA 1
+$__FuncEpilogStart
+        ENDIF
+        ldp     fp, lr, [sp], #$PosOff
+        LCLA    Enc
+Enc     SETA    0x80 + ($PosOff / 8) - 1
+__EpilogCodes SETS __EpilogCodes:CC:",0x":CC:((:STR:Enc):RIGHT:2)
+        MEND
+
+        MACRO
+        EPILOG_RETURN
+        ret
+        MEND
+
+        MACRO
+        NESTED_END
+$__FuncEnd
+        LTORG
+        ENDP
+
+        IF "$__FuncComdat" != ""
+        AREA    $__FuncPDataArea, ALIGN=2, READONLY, ASSOC=$__FuncArea
+        ELSE
+        AREA    $__FuncPDataArea, ALIGN=2, READONLY
+        ENDIF
+        DCD     $__FuncStart
+        RELOC   2
+        DCD     $__FuncXData
+        RELOC   2
+
+        IF "$__FuncComdat" != ""
+        AREA    $__FuncXDataArea, ALIGN=2, READONLY, ASSOC=$__FuncArea
+        ELSE
+        AREA    $__FuncXDataArea, ALIGN=2, READONLY
+        ENDIF
+        LCLA    XBit
+XBit    SETA    0
+        IF "$__FuncHandler" != "||" && "$__FuncHandler" != ""
+XBit    SETA    1 :SHL: 20
+        ENDIF
+$__FuncXData
+        DCD     ((($__FuncXDataEnd - $__FuncXDataProlog) / 4) :SHL: 27) :OR: (__HasEpilog :SHL: 22) :OR: XBit :OR: (($__FuncEnd - $__FuncStart) / 4)
+        IF __HasEpilog != 0
+        DCD     (($__FuncXDataEpilog - $__FuncXDataProlog) :SHL: 22) :OR: (($__FuncEpilogStart - $__FuncStart) / 4)
+        ENDIF
+$__FuncXDataProlog
+        DCB     $__PrologCodes.0xE4
+        IF __HasEpilog != 0
+$__FuncXDataEpilog
+        LCLS    ETail
+ETail   SETS    __EpilogCodes:RIGHT:(:LEN:__EpilogCodes - 1)
+        DCB     $ETail, 0xE4
+        ENDIF
+        ALIGN   4
+$__FuncXDataEnd
+        IF "$__FuncHandler" != "||" && "$__FuncHandler" != ""
+        DCD     $__FuncHandler
+        RELOC   2
+        DCD     0
+        ENDIF
+        MEND
+
+        IMPORT  MyHandler64
+
+        NESTED_ENTRY SampleNested64, "|.text|", "MyHandler64"
+        PROLOG_SAVE_FP_LR 16
+        PROLOG_STACK_ALLOC 48
+        PROLOG_NOP mov, x0, #1
+        ALTERNATE_ENTRY SampleAlt64
+        add     x0, x0, x1
+        EPILOG_STACK_FREE 48
+        EPILOG_RESTORE_FP_LR 16
+        EPILOG_RETURN
+        NESTED_END
+
+        NESTED_ENTRY_COMDAT SampleComdat64
+        PROLOG_SAVE_FP_LR 16
+        mov     x0, #7
+        EPILOG_RESTORE_FP_LR 16
+        EPILOG_RETURN
+        NESTED_END
+
+        END
+
+; CHECK:      Name: .pdata
+; CHECK:      IMAGE_SCN_LNK_COMDAT
+; CHECK:      Name: .xdata
+; CHECK:      IMAGE_SCN_LNK_COMDAT
+; CHECK:      UnwindInformation [
+; CHECK-NEXT:   RuntimeFunction {
+; CHECK-NEXT:     Function: SampleNested64 (0x0)
+; CHECK-NEXT:     ExceptionRecord: SampleNested64_xdata (0x0)
+; CHECK-NEXT:     ExceptionData {
+; CHECK-NEXT:       FunctionLength: 32
+; CHECK-NEXT:       Version: 0
+; CHECK-NEXT:       ExceptionData: Yes
+; CHECK-NEXT:       EpiloguePacked: No
+; CHECK-NEXT:       EpilogueScopes: 1
+; CHECK-NEXT:       ByteCodeLength: 8
+; CHECK-NEXT:       Prologue [
+; CHECK-NEXT:         0xe3 ; nop
+; CHECK-NEXT:         0x03 ; sub sp, #48
+; CHECK-NEXT:         0xe1 ; mov fp, sp
+; CHECK-NEXT:         0x81 ; stp x29, x30, [sp, #-16]!
+; CHECK-NEXT:         0xe4 ; end
+; CHECK-NEXT:       ]
+; CHECK-NEXT:       EpilogueScopes [
+; CHECK-NEXT:         EpilogueScope {
+; CHECK-NEXT:           StartOffset: 5
+; CHECK-NEXT:           EpilogueStartIndex: 5
+; CHECK-NEXT:           Opcodes [
+; CHECK-NEXT:             0x03 ; add sp, #48
+; CHECK-NEXT:             0x81 ; ldp x29, x30, [sp], #16
+; CHECK-NEXT:             0xe4 ; end
+; CHECK-NEXT:           ]
+; CHECK-NEXT:         }
+; CHECK-NEXT:       ]
+; CHECK-NEXT:       ExceptionHandler [
+; CHECK-NEXT:         Routine: MyHandler64 (0x0)
+; CHECK-NEXT:         Parameter: 0x0
+; CHECK-NEXT:       ]
+; CHECK-NEXT:     }
+; CHECK-NEXT:   }
+; CHECK-NEXT:   RuntimeFunction {
+; CHECK-NEXT:     Function: SampleComdat64 (0x0)
+; CHECK-NEXT:     ExceptionRecord: SampleComdat64_xdata (0x0)
+; CHECK-NEXT:     ExceptionData {
+; CHECK-NEXT:       FunctionLength: 20
+; CHECK-NEXT:       Version: 0
+; CHECK-NEXT:       ExceptionData: No
+; CHECK-NEXT:       EpiloguePacked: No
+; CHECK-NEXT:       EpilogueScopes: 1
+; CHECK-NEXT:       ByteCodeLength: 8
+; CHECK-NEXT:       Prologue [
+; CHECK-NEXT:         0xe1 ; mov fp, sp
+; CHECK-NEXT:         0x81 ; stp x29, x30, [sp, #-16]!
+; CHECK-NEXT:         0xe4 ; end
+; CHECK-NEXT:       ]
+; CHECK-NEXT:       EpilogueScopes [
+; CHECK-NEXT:         EpilogueScope {
+; CHECK-NEXT:           StartOffset: 3
+; CHECK-NEXT:           EpilogueStartIndex: 3
+; CHECK-NEXT:           Opcodes [
+; CHECK-NEXT:             0x81 ; ldp x29, x30, [sp], #16
+; CHECK-NEXT:             0xe4 ; end
+; CHECK-NEXT:           ]
+; CHECK-NEXT:         }
+; CHECK-NEXT:       ]
+; CHECK-NEXT:     }
+; CHECK-NEXT:   }
+; CHECK-NEXT: ]

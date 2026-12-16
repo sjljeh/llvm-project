@@ -356,6 +356,83 @@ bool ArmAsmControlEngine::handleMacroDefinition(
   return false;
 }
 
+static SmallVector<std::string, 8> splitMacroInvocationArgs(StringRef Text,
+                                                            bool NoEsc) {
+  SmallVector<std::string, 8> Args;
+  if (Text.trim().empty())
+    return Args;
+
+  auto UnquoteArg = [](StringRef Raw) -> std::string {
+    Raw = Raw.trim();
+    if (Raw.size() >= 2 && Raw.front() == '"' && Raw.back() == '"') {
+      StringRef Inner = Raw.slice(1, Raw.size() - 1);
+      std::string Out;
+      Out.reserve(Inner.size());
+      for (size_t I = 0; I < Inner.size(); ++I) {
+        if (Inner[I] == '"' && I + 1 < Inner.size() && Inner[I + 1] == '"') {
+          Out.push_back('"');
+          ++I;
+        } else {
+          Out.push_back(Inner[I]);
+        }
+      }
+      return Out;
+    }
+    return Raw.str();
+  };
+
+  size_t Start = 0;
+  int ParenDepth = 0;
+  bool InDouble = false;
+  bool InSingle = false;
+  bool InBars = false;
+  // Note: Do NOT treat `{...}` as grouping in macro invocations because
+  // Windows SDK kxarm.h passes register lists like `PROLOG_PUSH {r4-r6, lr}`
+  // expecting commas inside `{...}` to split into separate parameters.
+  for (size_t I = 0, E = Text.size(); I < E; ++I) {
+    char C = Text[I];
+    if (InDouble) {
+      if (!NoEsc && C == '\\' && I + 1 < E)
+        ++I;
+      else if (C == '"') {
+        if (I + 1 < E && Text[I + 1] == '"')
+          ++I;
+        else
+          InDouble = false;
+      }
+      continue;
+    }
+    if (InSingle) {
+      if (!NoEsc && C == '\\' && I + 1 < E)
+        ++I;
+      else if (C == '\'')
+        InSingle = false;
+      continue;
+    }
+    if (InBars) {
+      if (C == '|')
+        InBars = false;
+      continue;
+    }
+    if (C == '"')
+      InDouble = true;
+    else if (C == '\'')
+      InSingle = true;
+    else if (C == '|')
+      InBars = true;
+    else if (C == '(')
+      ++ParenDepth;
+    else if (C == ')' && ParenDepth > 0)
+      --ParenDepth;
+    else if (C == ',' && ParenDepth == 0) {
+      Args.push_back(UnquoteArg(Text.slice(Start, I)));
+      Start = I + 1;
+    }
+  }
+  Args.push_back(UnquoteArg(Text.substr(Start)));
+  return Args;
+}
+
 bool ArmAsmControlEngine::invokeMacro(const ArmAsmMacroDef &Def,
                                       StringRef Label, StringRef Args) {
   if (Parser.CurMacroDepth >= MaxMacroDepth)
@@ -370,10 +447,10 @@ bool ArmAsmControlEngine::invokeMacro(const ArmAsmMacroDef &Def,
   if (!Def.LabelParam.empty())
     BoundParams[Def.LabelParam] = Label.str();
 
-  auto Actuals = splitArmAsmOperands(Args);
+  auto Actuals = splitMacroInvocationArgs(Args, Parser.Opts.NoEsc);
   for (size_t I = 0; I < Def.Params.size(); ++I) {
     if (I < Actuals.size() && !Actuals[I].empty())
-      BoundParams[Def.Params[I].Name] = Actuals[I].str();
+      BoundParams[Def.Params[I].Name] = Actuals[I];
     else
       BoundParams[Def.Params[I].Name] = Def.Params[I].DefaultValue;
   }
