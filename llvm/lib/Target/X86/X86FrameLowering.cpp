@@ -4592,12 +4592,15 @@ void X86FrameLowering::processFunctionBeforeFrameFinalized(
     MF.getFrameInfo().ensureMaxAlignment(Align(SlotSize));
 
   // If this function isn't doing Win64-style C++ EH, we don't need to do
-  // anything.
+  // anything. Funclet-free noexcept functions under __CxxFrameHandler3 still
+  // emit FuncInfo3 metadata and require an initialized UnwindHelp slot (-2).
   if (STI.is64Bit() && MF.getFunction().hasPersonalityFn() &&
       classifyEHPersonality(MF.getFunction().getPersonalityFn()) ==
           EHPersonality::MSVC_CXX) {
     bool IsFH4 = isMSVCXXFrameHandler4(MF.getFunction().getPersonalityFn());
-    if (MF.hasEHFunclets()) {
+    bool NeedsFH3Noexcept =
+        !IsFH4 && MF.getFunction().hasFnAttribute(MSVCXXNoexceptAttr);
+    if (MF.hasEHFunclets() || NeedsFH3Noexcept) {
       adjustFrameForMsvcCxxEh(MF, !IsFH4);
       if (IsFH4)
         MF.getWinEHFuncInfo()->EHScopeMembership = getEHScopeMembership(MF);
