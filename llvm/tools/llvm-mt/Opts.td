@@ -13,9 +13,9 @@ def category : Flag<["/", "-"], "category">, HelpText<"Not supported">, Group<un
 def no_logo : Flag<["/", "-"], "nologo">, HelpText<"No effect as this tool never writes copyright data.  Included for parity">;
 def out : Joined<["/", "-"], "out:">, HelpText<"Name of the output manifest.  If this is skipped and only one manifest is being operated upon by the tool, that manifest is modified in place">, MetaVarName<"manifest">;
 def input_resource : Joined<["/", "-"], "inputresource:">, HelpText<"Extract manifest from a PE resource (file[;[#]id])">, MetaVarName<"file[;[#]id]">;
-def output_resource : Joined<["/", "-"], "outputresource:">, HelpText<"Not supported">, MetaVarName<"file">, Group<unsupported>;
-def output_resource_flag : Flag<["/", "-"], "outputresource">, Alias<output_resource>, HelpText<"Not supported">, Group<unsupported>;
-def update_resource : Joined<["/", "-"], "updateresource:">, HelpText<"Not supported">, MetaVarName<"file">, Group<unsupported>;
+def output_resource : Joined<["/", "-"], "outputresource:">, HelpText<"Embed manifest into a PE resource (file[;[#]id])">, MetaVarName<"file[;[#]id]">;
+def output_resource_flag : Flag<["/", "-"], "outputresource">, Alias<output_resource>, HelpText<"Embed manifest into a PE resource">;
+def update_resource : Joined<["/", "-"], "updateresource:">, HelpText<"Update manifest in a PE resource (file[;[#]id])">, MetaVarName<"file[;[#]id]">;
 def hash_update : Joined<["/", "-"], "hashupdate:">, HelpText<"Not supported">, MetaVarName<"file">, Group<unsupported>;
 def hash_update_flag : Flag<["/", "-"], "hashupdate">, Alias<hash_update>, HelpText<"Not supported">, Group<unsupported>;
 def validate_manifest : Flag<["/", "-"], "validate_manifest">, HelpText<"Not supported">, Group<unsupported>;
