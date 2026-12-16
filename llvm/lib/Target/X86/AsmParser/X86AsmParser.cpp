@@ -1425,6 +1425,34 @@ private:
       }
     }
     void setTypeInfo(AsmTypeInfo Type) { CurType = Type; }
+    bool onFrameVar(MCRegister FrameReg, int64_t Offset,
+                    const AsmTypeInfo &Type, StringRef &ErrMsg) {
+      PrevState = State;
+      switch (State) {
+      default:
+        State = IES_ERROR;
+        ErrMsg = "unexpected frame variable in expression";
+        return true;
+      case IES_CAST:
+      case IES_PLUS:
+      case IES_MINUS:
+      case IES_INIT:
+      case IES_LBRAC:
+      case IES_LPAREN:
+        if (BaseReg) {
+          if (IndexReg)
+            return regsUseUpError(ErrMsg);
+          IndexReg = FrameReg;
+        } else {
+          BaseReg = FrameReg;
+        }
+        MemExpr = true;
+        setTypeInfo(Type);
+        State = IES_INTEGER;
+        IC.pushOperand(IC_IMM, Offset);
+        return false;
+      }
+    }
   };
 
   bool Error(SMLoc L, const Twine &Msg, SMRange Range = {},
@@ -2437,6 +2465,33 @@ bool X86AsmParser::ParseIntelExpression(IntelExprStateMachine &SM, SMLoc &End,
           if (ParseMasmOperator(OpKind, Val))
             return true;
           if (SM.onInteger(Val, ErrMsg))
+            return Error(SM.getErrorLoc(IdentLoc), ErrMsg);
+          break;
+        }
+        MasmFrameVar FVar;
+        if (cast<MCMasmParser>(Parser).lookupFrameVar(Identifier, FVar)) {
+          End = consumeToken();
+          int64_t FieldOff = FVar.FrameOffset;
+          AsmTypeInfo VarType = FVar.Type;
+          bool EndDot = parseOptionalToken(AsmToken::Dot);
+          while (EndDot || (getTok().is(AsmToken::Identifier) &&
+                            getTok().getString().starts_with("."))) {
+            StringRef FieldName;
+            getParser().parseIdentifier(FieldName);
+            if (!EndDot)
+              FieldName.consume_front(".");
+            EndDot = FieldName.consume_back(".");
+            AsmFieldInfo SubField;
+            if (getParser().lookUpField(VarType.Name, FieldName, SubField)) {
+              return Error(IdentLoc, "Unable to lookup field reference!");
+            }
+            FieldOff += SubField.Offset;
+            VarType = SubField.Type;
+            if (!EndDot)
+              EndDot = parseOptionalToken(AsmToken::Dot);
+          }
+          MCRegister FrameReg = is64BitMode() ? X86::RBP : X86::EBP;
+          if (SM.onFrameVar(FrameReg, FieldOff, VarType, ErrMsg))
             return Error(SM.getErrorLoc(IdentLoc), ErrMsg);
           break;
         }
@@ -5031,6 +5086,117 @@ bool X86AsmParser::matchAndEmitIntelInstruction(
     MCStreamer &Out, uint64_t &ErrorInfo, bool MatchingInlineAsm) {
   X86Operand &Op = static_cast<X86Operand &>(*Operands[0]);
   SMRange EmptyRange;
+
+  // Emit deferred MASM PROC prologue before the first instruction in a PROC,
+  // and emit MASM PROC epilogue before RET/RETN when enabled.
+  if (getParser().isParsingMasm() && !MatchingInlineAsm) {
+    auto &MasmP = cast<MCMasmParser>(getParser());
+    bool HasFrame = false;
+    unsigned LocalBytes = 0;
+    SmallVector<MCRegister, 4> UsesRegs;
+    if (MasmP.takePendingPrologue(HasFrame, LocalBytes, UsesRegs)) {
+      auto EmitSynInst = [&](MCInst &I) {
+        I.setLoc(IDLoc);
+        Out.emitInstruction(I, getSTI());
+      };
+      if (HasFrame) {
+        if (is64BitMode()) {
+          MCInst PushRbp;
+          PushRbp.setOpcode(X86::PUSH64r);
+          PushRbp.addOperand(MCOperand::createReg(X86::RBP));
+          EmitSynInst(PushRbp);
+
+          MCInst MovRbpRsp;
+          MovRbpRsp.setOpcode(X86::MOV64rr);
+          MovRbpRsp.addOperand(MCOperand::createReg(X86::RBP));
+          MovRbpRsp.addOperand(MCOperand::createReg(X86::RSP));
+          EmitSynInst(MovRbpRsp);
+
+          if (LocalBytes > 0) {
+            MCInst SubRsp;
+            SubRsp.setOpcode(LocalBytes <= 127 ? X86::SUB64ri8
+                                               : X86::SUB64ri32);
+            SubRsp.addOperand(MCOperand::createReg(X86::RSP));
+            SubRsp.addOperand(MCOperand::createReg(X86::RSP));
+            SubRsp.addOperand(MCOperand::createImm(LocalBytes));
+            EmitSynInst(SubRsp);
+          }
+        } else {
+          MCInst PushEbp;
+          PushEbp.setOpcode(X86::PUSH32r);
+          PushEbp.addOperand(MCOperand::createReg(X86::EBP));
+          EmitSynInst(PushEbp);
+
+          MCInst MovEbpEsp;
+          MovEbpEsp.setOpcode(X86::MOV32rr);
+          MovEbpEsp.addOperand(MCOperand::createReg(X86::EBP));
+          MovEbpEsp.addOperand(MCOperand::createReg(X86::ESP));
+          EmitSynInst(MovEbpEsp);
+
+          if (LocalBytes > 0) {
+            MCInst SubEsp;
+            SubEsp.setOpcode(LocalBytes <= 127 ? X86::SUB32ri8
+                                               : X86::SUB32ri);
+            SubEsp.addOperand(MCOperand::createReg(X86::ESP));
+            SubEsp.addOperand(MCOperand::createReg(X86::ESP));
+            SubEsp.addOperand(MCOperand::createImm(LocalBytes));
+            EmitSynInst(SubEsp);
+          }
+        }
+      }
+      for (MCRegister Reg : UsesRegs) {
+        MCInst PushReg;
+        if (getX86MCRegisterClass(X86::GR64RegClassID).contains(Reg))
+          PushReg.setOpcode(X86::PUSH64r);
+        else if (getX86MCRegisterClass(X86::GR32RegClassID).contains(Reg))
+          PushReg.setOpcode(X86::PUSH32r);
+        else if (getX86MCRegisterClass(X86::GR16RegClassID).contains(Reg))
+          PushReg.setOpcode(X86::PUSH16r);
+        else
+          return Error(IDLoc, "invalid register in PROC USES list");
+        PushReg.addOperand(MCOperand::createReg(Reg));
+        EmitSynInst(PushReg);
+      }
+    }
+
+    if (Op.isToken() && (Op.getToken().equals_insensitive("ret") ||
+                         Op.getToken().equals_insensitive("retn"))) {
+      bool EpHasFrame = false;
+      SmallVector<MCRegister, 4> EpUsesRegs;
+      unsigned StdcallRetBytes = 0;
+      if (MasmP.getEpilogueInfo(EpHasFrame, EpUsesRegs, StdcallRetBytes)) {
+        auto EmitSynInst = [&](MCInst &I) {
+          I.setLoc(IDLoc);
+          Out.emitInstruction(I, getSTI());
+        };
+        for (MCRegister Reg : llvm::reverse(EpUsesRegs)) {
+          MCInst PopReg;
+          if (getX86MCRegisterClass(X86::GR64RegClassID).contains(Reg))
+            PopReg.setOpcode(X86::POP64r);
+          else if (getX86MCRegisterClass(X86::GR32RegClassID).contains(Reg))
+            PopReg.setOpcode(X86::POP32r);
+          else if (getX86MCRegisterClass(X86::GR16RegClassID)
+                       .contains(Reg))
+            PopReg.setOpcode(X86::POP16r);
+          else
+            return Error(IDLoc, "invalid register in PROC USES list");
+          PopReg.addOperand(MCOperand::createReg(Reg));
+          EmitSynInst(PopReg);
+        }
+        if (EpHasFrame) {
+          MCInst LeaveInst;
+          LeaveInst.setOpcode(is64BitMode() ? X86::LEAVE64 : X86::LEAVE);
+          EmitSynInst(LeaveInst);
+        }
+        if (Operands.size() == 1 && StdcallRetBytes > 0) {
+          const MCExpr *RetImm =
+              MCConstantExpr::create(StdcallRetBytes, getContext());
+          Operands.push_back(X86Operand::CreateImm(RetImm, IDLoc, IDLoc));
+        }
+      }
+    }
+  }
+
   // In MASM, 'ret 0' / 'retn 0' / 'retf 0' encode as 1-byte 'ret' (0xC3) /
   // 'retf' (0xCB), matching ml.exe and ml64.exe.
   if (getParser().isParsingMasm() && Operands.size() == 2 && Op.isToken() &&
