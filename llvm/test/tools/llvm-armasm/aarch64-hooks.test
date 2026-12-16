@@ -1,0 +1,81 @@
+; RUN: split-file %s %t
+; RUN: llvm-armasm64 %t/hooks.asm -o %t/hooks.obj
+; RUN: llvm-objdump -d -r %t/hooks.obj | FileCheck %s --check-prefix=OBJ
+; RUN: llvm-armasm64 %t/hooks.asm -filetype=asm -o - | FileCheck %s --check-prefix=ASM
+; RUN: not llvm-armasm64 %t/reject-lo12.asm -o %t/bad.obj 2>&1 | FileCheck %s --check-prefix=ERR-LO12
+
+;--- hooks.asm
+    AREA |.text|, CODE, READONLY
+    IMPORT ext_sym
+    EXPORT test64
+
+MyVec VN v2
+MyS   SN s3
+MyD   DN d4
+MyQ   QN q5
+
+    MAP 0, sp
+f_a FIELD 8
+f_b FIELD 16
+
+test64 PROC
+    ADRL x0, ext_sym
+    ADRP x1, ext_sym
+    ADD  x1, x1, ext_sym
+    LDR  x2, [x1, ext_sym]
+    STR  x2, [x1, ext_sym]
+    LDR  x3, =0x123456789ABCDEF0
+    LDR  x4, =ext_sym
+    LDR  x5, f_b
+    STR  x5, f_a
+    FADD MyS, MyS, s0
+    FADD MyD, MyD, d0
+    ADD  MyVec.4s, |MyVec|.4s, v0.4s
+    LD1  {MyVec.16b}, [x0]
+    ADR  x6, {PC} + 8
+    RET
+    LTORG
+    ENDP
+    END
+
+; OBJ:      <test64>:
+; OBJ-NEXT:   0: {{.*}} adrp x0, 0x0 <test64>
+; OBJ-NEXT:      0000000000000000: IMAGE_REL_ARM64_PAGEBASE_REL21 ext_sym
+; OBJ-NEXT:   4: {{.*}} add x0, x0, #0x0
+; OBJ-NEXT:      0000000000000004: IMAGE_REL_ARM64_PAGEOFFSET_12A ext_sym
+; OBJ-NEXT:   8: {{.*}} adrp x1, 0x0 <test64>
+; OBJ-NEXT:      0000000000000008: IMAGE_REL_ARM64_PAGEBASE_REL21 ext_sym
+; OBJ-NEXT:   c: {{.*}} add x1, x1, #0x0
+; OBJ-NEXT:      000000000000000c: IMAGE_REL_ARM64_PAGEOFFSET_12A ext_sym
+; OBJ-NEXT:  10: {{.*}} ldr x2, [x1]
+; OBJ-NEXT:      0000000000000010: IMAGE_REL_ARM64_PAGEOFFSET_12L ext_sym
+; OBJ-NEXT:  14: {{.*}} str x2, [x1]
+; OBJ-NEXT:      0000000000000014: IMAGE_REL_ARM64_PAGEOFFSET_12L ext_sym
+; OBJ-NEXT:  18: {{.*}} ldr x3,
+; OBJ-NEXT:  1c: {{.*}} ldr x4,
+; OBJ-NEXT:  20: {{.*}} ldr x5, [sp, #0x8]
+; OBJ-NEXT:  24: {{.*}} str x5, [sp]
+; OBJ-NEXT:  28: {{.*}} fadd s3, s3, s0
+; OBJ-NEXT:  2c: {{.*}} fadd d4, d4, d0
+; OBJ-NEXT:  30: {{.*}} add v2.4s, v2.4s, v0.4s
+; OBJ-NEXT:  34: {{.*}} ld1 { v2.16b }, [x0]
+; OBJ-NEXT:  38: {{.*}} adr x6, 0x40
+; OBJ-NEXT:  3c: {{.*}} ret
+; OBJ:      IMAGE_REL_ARM64_ADDR64 ext_sym
+
+; ASM: adrp x0, ext_sym
+; ASM: add x0, x0, :lo12:ext_sym
+; ASM: ldr x5, [sp, #8]
+; ASM: str x5, [sp]
+; ASM: add v2.4s, v2.4s, v0.4s
+
+;--- reject-lo12.asm
+    AREA |.text|, CODE, READONLY
+    IMPORT ext_sym
+fn  PROC
+    add x0, x0, :lo12:ext_sym
+    ret
+    ENDP
+    END
+
+; ERR-LO12: error A2173:
