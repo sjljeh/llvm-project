@@ -322,6 +322,10 @@ features cannot lower the translation-unit ABI level;
   returned directly in SIMD registers from C++ instance methods, matching MSVC.
   `-fclang-abi-compat=23` restores the previous indirect return.
 
+- On Windows ARM32, records with a trivial copy constructor and non-trivial
+  destructor are now passed directly by value (with callee destruction) matching
+  MSVC. `-fclang-abi-compat=23` restores the previous indirect passing.
+
 
 ### AST Dumping Potentially Breaking Changes
 

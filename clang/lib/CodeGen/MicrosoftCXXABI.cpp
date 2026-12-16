@@ -901,12 +901,6 @@ MicrosoftCXXABI::getRecordArgABI(const CXXRecordDecl *RD) const {
     // FIXME: Implement for other architectures.
     return RAA_Indirect;
 
-  case llvm::Triple::thumb:
-    // Pass things indirectly for now because it is simple.
-    // FIXME: This is incompatible with MSVC for arguments with a dtor and no
-    // copy ctor.
-    return RAA_Indirect;
-
   case llvm::Triple::x86: {
     // If the argument has *required* alignment greater than four bytes, pass
     // it indirectly. Prior to MSVC version 19.14, passing overaligned
@@ -922,6 +916,8 @@ MicrosoftCXXABI::getRecordArgABI(const CXXRecordDecl *RD) const {
     return RAA_DirectInMemory;
   }
 
+  case llvm::Triple::arm:
+  case llvm::Triple::thumb:
   case llvm::Triple::x86_64:
   case llvm::Triple::aarch64:
     return RAA_Indirect;

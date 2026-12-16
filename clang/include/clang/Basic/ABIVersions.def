@@ -200,6 +200,8 @@ ABI_VER_MAJOR(22)
 ///     `r0` rather than `s0` (`inreg`).
 ///   - On Windows ARM64, return HVAs indirectly via `sret` from C++ instance
 ///     methods.
+///   - On Windows ARM32, pass records with a trivial copy constructor and
+///     non-trivial destructor indirectly rather than directly by value.
 ABI_VER_MAJOR(23)
 
 /// Conform to the underlying platform's C and C++ ABIs as closely as we can.
