@@ -1,0 +1,121 @@
+# RUN: rm -rf %t && split-file %s %t && mkdir -p %t/ole %t/olec %t/dbg1 %t/dbg2
+
+# Test -o (OLE2 HRESULT header comment layout + MessageIdTypedef=HRESULT).
+# RUN: llvm-ms-mc -o -h %t/ole -r %t/ole %t/ole.mc
+# RUN: FileCheck %s --check-prefix=OLE --input-file=%t/ole/ole.h
+
+# OLE:      //  +-+-+-+-+-+---------------------+-------------------------------+
+# OLE-NEXT: //  |S|R|C|N|r|    Facility         |               Code            |
+# OLE-NEXT: //  +-+-+-+-+-+---------------------+-------------------------------+
+# OLE:      //      S - Severity - indicates success/fail
+# OLE:      //          0 - Success
+# OLE-NEXT: //          1 - Fail (COERROR)
+# OLE:      #define FAC_MY                           0x12
+# OLE:      #define SEV_OK                           0x0
+# OLE:      #define SEV_ERR                          0x2
+# OLE:      #define E_FAIL_1                         ((HRESULT)0x80120001L)
+# OLE:      #define S_OK_2                           ((HRESULT)0x00120002L)
+
+# Test -o -c (customer bit combined with OLE2 header).
+# RUN: llvm-ms-mc -o -c -h %t/olec -r %t/olec %t/olec.mc
+# RUN: FileCheck %s --check-prefix=OLEC --input-file=%t/olec/olec.h
+
+# OLEC: //  |S|R|C|N|r|    Facility         |               Code            |
+# OLEC: #define E_ERR                            0xE0120001L
+
+# Test -x <dir> with default DWORD typedef.
+# RUN: llvm-ms-mc -x %t/dbg1 -h %t/dbg1 -r %t/dbg1 %t/dbg1.mc
+# RUN: FileCheck %s --check-prefix=DBG1 --input-file=%t/dbg1/dbg1.dbg
+
+# DBG1:      //
+# DBG1-NEXT: // This file maps message Id values in to a text string that contains
+# DBG1-NEXT: // the symbolic name used for the message Id.  Useful for debugging
+# DBG1-NEXT: // output.
+# DBG1-NEXT: //
+# DBG1:      struct {
+# DBG1-NEXT:     DWORD MessageId;
+# DBG1-NEXT:     char *SymbolicName;
+# DBG1-NEXT: } dbg1SymbolicNames[] = {
+# DBG1-NEXT:  (DWORD) MSG_ONE, (char*) "MSG_ONE",
+# DBG1-NEXT:  (DWORD) MSG_ERR, (char*) "MSG_ERR",
+# DBG1-NEXT:  (DWORD) 0xFFFFFFFF, NULL
+# DBG1-NEXT: };
+
+# Test -x <dir> with MessageIdTypedef=NTSTATUS, unnamed message skipped, -z, and -cp utf-8.
+# RUN: llvm-ms-mc -x %t/dbg2 -z mybase -cp utf-8 -h %t/dbg2 -r %t/dbg2 %t/dbg2.mc
+# RUN: FileCheck %s --check-prefix=DBG2 --input-file=%t/dbg2/mybase.dbg
+# RUN: %python -c "import pathlib; assert pathlib.Path(r'%t/dbg2/mybase.dbg').read_bytes().startswith(bytes([0xef, 0xbb, 0xbf]))"
+
+# DBG2:      struct {
+# DBG2-NEXT:     NTSTATUS MessageId;
+# DBG2-NEXT:     char *SymbolicName;
+# DBG2-NEXT: } mybaseSymbolicNames[] = {
+# DBG2-NEXT:  (NTSTATUS) SYM_ONE, (char*) "SYM_ONE",
+# DBG2-NEXT:  (NTSTATUS) SYM_THREE, (char*) "SYM_THREE",
+# DBG2-NEXT:  (NTSTATUS) 0xFFFFFFFF, NULL
+# DBG2-NEXT: };
+
+#--- ole.mc
+MessageIdTypedef=HRESULT
+FacilityNames=(
+    MyFac=0x12:FAC_MY
+)
+SeverityNames=(
+    Success=0x0:SEV_OK
+    CoError=0x2:SEV_ERR
+)
+MessageId=1
+Facility=MyFac
+Severity=CoError
+SymbolicName=E_FAIL_1
+Language=English
+Failed
+.
+MessageId=2
+Severity=Success
+SymbolicName=S_OK_2
+Language=English
+OK
+.
+
+#--- olec.mc
+FacilityNames=(
+    MyFac=0x12:FAC_MY
+)
+MessageId=1
+Facility=MyFac
+Severity=Error
+SymbolicName=E_ERR
+Language=English
+Err
+.
+
+#--- dbg1.mc
+MessageId=1
+SymbolicName=MSG_ONE
+Language=English
+One
+.
+MessageId=0x20
+Severity=Error
+SymbolicName=MSG_ERR
+Language=English
+Err
+.
+
+#--- dbg2.mc
+MessageIdTypedef=NTSTATUS
+MessageId=1
+SymbolicName=SYM_ONE
+Language=English
+One
+.
+MessageId=2
+Language=English
+Unnamed
+.
+MessageId=3
+SymbolicName=SYM_THREE
+Language=English
+Three
+.
