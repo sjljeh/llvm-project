@@ -67,10 +67,10 @@ def int_aarch64_sys  : DefaultAttrsIntrinsic<[], [llvm_i32_ty, llvm_i32_ty,
 def int_aarch64_hint : DefaultAttrsIntrinsic<[], [llvm_i32_ty]>;
 
 def int_aarch64_break : Intrinsic<[], [llvm_i32_ty],
-    [IntrNoMem, IntrHasSideEffects, IntrNoReturn, IntrCold, ImmArg<ArgIndex<0>>]>;
+    [IntrNoMem, IntrHasSideEffects, ImmArg<ArgIndex<0>>]>;
 
 def int_aarch64_hlt : Intrinsic<[], [llvm_i32_ty],
-    [IntrNoMem, IntrHasSideEffects, IntrNoReturn, IntrCold, ImmArg<ArgIndex<0>>]>;
+    [IntrNoMem, IntrHasSideEffects, ImmArg<ArgIndex<0>>]>;
 
 // The first operand is the 16-bit instruction immediate.  The remaining four
 // operands are the values passed in X0-X3 following the Microsoft __hvc calling
