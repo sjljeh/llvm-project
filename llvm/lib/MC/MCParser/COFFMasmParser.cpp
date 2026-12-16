@@ -239,6 +239,7 @@ class COFFMasmParser : public MCAsmParserExtension {
   /// Stack of active procedure definitions.
   SmallVector<StringRef, 1> CurrentProcedures;
   SmallVector<bool, 1> CurrentProceduresFramed;
+  SmallVector<bool, 1> CurrentProceduresHasV2Epilog;
 
   /// Segment names and the code modes to restore when they end.
   SmallVector<std::pair<StringRef, unsigned>, 1> CurrentSegments;
@@ -647,6 +648,7 @@ bool COFFMasmParser::parseDirectiveProc(StringRef Directive, SMLoc Loc) {
 
   CurrentProcedures.push_back(Sym->getName());
   CurrentProceduresFramed.push_back(Framed);
+  CurrentProceduresHasV2Epilog.push_back(false);
   cast<MCMasmParser>(getParser()).enterProcedure(Sym, DisplayName, Loc);
   return false;
 }
@@ -674,6 +676,7 @@ bool COFFMasmParser::parseDirectiveEndProc(StringRef Directive, SMLoc Loc) {
   cast<MCMasmParser>(getParser()).exitProcedure();
   CurrentProcedures.pop_back();
   CurrentProceduresFramed.pop_back();
+  CurrentProceduresHasV2Epilog.pop_back();
   if (parseEOL())
     return addErrorSuffix(" in '" + Twine(Directive) + "' directive");
   return false;
@@ -769,9 +772,19 @@ bool COFFMasmParser::parseSEHDirectiveBeginEpilog(StringRef /*Directive*/,
   if (ensureInsideFrame(Loc))
     return true;
   // .beginepilog is only valid after the prolog has ended (.endprolog) and
-  // when not already inside an epilog (i.e. after a prior .endepilog).
+  // when not already inside an epilog (i.e. after a prior .endepilog or V2
+  // epilog terminator).
   if (!getStreamer().isWinCFIPrologEnded() || getStreamer().isInEpilogCFI()) {
     return Error(Loc, ".beginepilog must come after .endprolog or .endepilog");
+  }
+  if (getStreamer().getDefaultWinCFIUnwindVersion() < 3) {
+    if (!CurrentProceduresHasV2Epilog.back()) {
+      CurrentProceduresHasV2Epilog.back() = true;
+      getStreamer().emitWinCFIUnwindVersion(2, Loc);
+    }
+    getStreamer().emitWinCFIBeginEpilogue(Loc);
+    getStreamer().emitWinCFIUnwindV2Start(Loc);
+    return false;
   }
   getStreamer().emitWinCFIBeginEpilogue(Loc);
   return false;
@@ -779,6 +792,8 @@ bool COFFMasmParser::parseSEHDirectiveBeginEpilog(StringRef /*Directive*/,
 
 bool COFFMasmParser::parseSEHDirectiveEndEpilog(StringRef /*Directive*/,
                                                 SMLoc Loc) {
+  if (getStreamer().getDefaultWinCFIUnwindVersion() < 3)
+    return Error(Loc, "directive '.endepilog' requires /unwindv3");
   if (ensureInEpilog(Loc))
     return true;
   getStreamer().emitWinCFIEndEpilogue(Loc);
