@@ -2030,6 +2030,10 @@ documentation](CIR/index.md) for more information regarding ClangIR's status and
   emit acquire/release fences around plain volatile accesses, matching MSVC
   ordering without generating atomic `ldrexd`/`strexd` loops.
 
+- Added opt-in support for Microsoft compact C++ exception handling
+  (`__CxxFrameHandler4` / FH4) on x86-64 Windows MSVC via `-fms-cxx-eh4` /
+  `-fno-ms-cxx-eh4` (and `clang-cl` flags `/d2FH4` and `/d2FH4-`).
+
 #### LoongArch Support
 
 - `loongarch32-*-none-elf` and `loongarch64-*-none-elf` targets now use the
