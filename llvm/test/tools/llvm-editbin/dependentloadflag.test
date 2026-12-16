@@ -1,0 +1,136 @@
+## Test /DEPENDENTLOADFLAG on PE32 and PE32+ images with LoadConfigTable,
+## and error handling when LoadConfigTable is absent.
+
+# RUN: yaml2obj %s --docnum=1 -o %t32.exe
+# RUN: yaml2obj %s --docnum=2 -o %t64.exe
+# RUN: yaml2obj %s --docnum=3 -o %t_nolc.exe
+
+# RUN: llvm-editbin /NOLOGO /DEPENDENTLOADFLAG:0x800 %t32.exe
+# RUN: llvm-readobj --file-headers --coff-load-config %t32.exe | FileCheck %s --check-prefix=LC32
+
+# LC32: Magic: 0x10B
+# LC32: CheckSum: 0x{{[1-9A-F][0-9A-F]*}}
+# LC32: LoadConfig [
+# LC32:   Size: 0x48
+# LC32:   DependentLoadFlags: 0x800
+
+# RUN: llvm-editbin -nologo -dependentloadflag:2048 %t64.exe
+# RUN: llvm-readobj --file-headers --coff-load-config %t64.exe | FileCheck %s --check-prefix=LC64
+
+# LC64: Magic: 0x20B
+# LC64: CheckSum: 0x{{[1-9A-F][0-9A-F]*}}
+# LC64: LoadConfig [
+# LC64:   Size: 0x70
+# LC64:   DependentLoadFlags: 0x800
+
+## Image without LoadConfig directory fails cleanly without corrupting file.
+# RUN: cp %t_nolc.exe %t_nolc.orig.exe
+# RUN: not llvm-editbin /DEPENDENTLOADFLAG:0x800 %t_nolc.exe 2>&1 | FileCheck %s --check-prefix=NOLC
+# RUN: cmp %t_nolc.exe %t_nolc.orig.exe
+# NOLC: error: {{.*}}: cannot set /DEPENDENTLOADFLAG: image has no load configuration directory
+
+--- !COFF
+OptionalHeader:
+  AddressOfEntryPoint: 4096
+  ImageBase:       4194304
+  SectionAlignment: 4096
+  FileAlignment:   512
+  MajorOperatingSystemVersion: 6
+  MinorOperatingSystemVersion: 0
+  MajorImageVersion: 0
+  MinorImageVersion: 0
+  MajorSubsystemVersion: 6
+  MinorSubsystemVersion: 0
+  Subsystem:       IMAGE_SUBSYSTEM_WINDOWS_CUI
+  DLLCharacteristics: [ ]
+  SizeOfStackReserve: 1048576
+  SizeOfStackCommit: 4096
+  SizeOfHeapReserve: 1048576
+  SizeOfHeapCommit: 4096
+  LoadConfigTable:
+    RelativeVirtualAddress: 8192
+    Size:            72
+header:
+  Machine:         IMAGE_FILE_MACHINE_I386
+  Characteristics: [ IMAGE_FILE_EXECUTABLE_IMAGE, IMAGE_FILE_32BIT_MACHINE ]
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    VirtualAddress:  4096
+    VirtualSize:     4
+    SectionData:     C3909090
+  - Name:            .rdata
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ ]
+    VirtualAddress:  8192
+    VirtualSize:     72
+    ## IMAGE_LOAD_CONFIG_DIRECTORY32 with Size = 0x48 (72 bytes)
+    SectionData:     480000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+symbols:         []
+...
+--- !COFF
+OptionalHeader:
+  AddressOfEntryPoint: 4096
+  ImageBase:       5368709120
+  SectionAlignment: 4096
+  FileAlignment:   512
+  MajorOperatingSystemVersion: 6
+  MinorOperatingSystemVersion: 0
+  MajorImageVersion: 0
+  MinorImageVersion: 0
+  MajorSubsystemVersion: 6
+  MinorSubsystemVersion: 0
+  Subsystem:       IMAGE_SUBSYSTEM_WINDOWS_CUI
+  DLLCharacteristics: [ ]
+  SizeOfStackReserve: 1048576
+  SizeOfStackCommit: 4096
+  SizeOfHeapReserve: 1048576
+  SizeOfHeapCommit: 4096
+  LoadConfigTable:
+    RelativeVirtualAddress: 8192
+    Size:            112
+header:
+  Machine:         IMAGE_FILE_MACHINE_AMD64
+  Characteristics: [ IMAGE_FILE_EXECUTABLE_IMAGE, IMAGE_FILE_LARGE_ADDRESS_AWARE ]
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    VirtualAddress:  4096
+    VirtualSize:     4
+    SectionData:     C3909090
+  - Name:            .rdata
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ ]
+    VirtualAddress:  8192
+    VirtualSize:     112
+    ## IMAGE_LOAD_CONFIG_DIRECTORY64 with Size = 0x70 (112 bytes)
+    SectionData:     70000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+symbols:         []
+...
+--- !COFF
+OptionalHeader:
+  AddressOfEntryPoint: 4096
+  ImageBase:       5368709120
+  SectionAlignment: 4096
+  FileAlignment:   512
+  MajorOperatingSystemVersion: 6
+  MinorOperatingSystemVersion: 0
+  MajorImageVersion: 0
+  MinorImageVersion: 0
+  MajorSubsystemVersion: 6
+  MinorSubsystemVersion: 0
+  Subsystem:       IMAGE_SUBSYSTEM_WINDOWS_CUI
+  DLLCharacteristics: [ ]
+  SizeOfStackReserve: 1048576
+  SizeOfStackCommit: 4096
+  SizeOfHeapReserve: 1048576
+  SizeOfHeapCommit: 4096
+header:
+  Machine:         IMAGE_FILE_MACHINE_AMD64
+  Characteristics: [ IMAGE_FILE_EXECUTABLE_IMAGE, IMAGE_FILE_LARGE_ADDRESS_AWARE ]
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    VirtualAddress:  4096
+    VirtualSize:     4
+    SectionData:     C3909090
+symbols:         []
+...
