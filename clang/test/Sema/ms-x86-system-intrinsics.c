@@ -51,3 +51,14 @@ void test_debug_registers(unsigned reg, size_t value) {
   (void)__readdr(8);      // expected-error {{must be between 0 and 7}}
   __writedr(8, value);    // expected-error {{must be between 0 and 7}}
 }
+
+#ifdef __x86_64__
+long _InterlockedAddLargeStatistic(__int64 volatile *, long);
+long test_interlocked_add_large_statistic(__int64 volatile *p, long v) {
+  return _InterlockedAddLargeStatistic(p, v); // expected-error {{this builtin is only available on 32-bit targets}}
+}
+#else
+long test_interlocked_add_large_statistic(__int64 volatile *p, long v) {
+  return _InterlockedAddLargeStatistic(p, v);
+}
+#endif

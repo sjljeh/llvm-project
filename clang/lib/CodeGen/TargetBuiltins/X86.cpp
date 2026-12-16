@@ -2926,6 +2926,19 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
     return Store;
   }
 
+  case X86::BI_InterlockedAddLargeStatistic: {
+    llvm::FunctionType *FTy = llvm::FunctionType::get(
+        VoidTy, {Ops[0]->getType(), Ops[1]->getType()}, false);
+    StringRef Asm = "lock addl $1, ($0)\n"
+                    "jae ${:private}interlocked_add_large_statistic${:uid}\n"
+                    "lock adcl $$0, 4($0)\n"
+                    "${:private}interlocked_add_large_statistic${:uid}:";
+    llvm::InlineAsm *IA = llvm::InlineAsm::get(
+        FTy, Asm, "r,ir,~{memory},~{dirflag},~{fpsr},~{flags}",
+        /*hasSideEffects=*/true);
+    Builder.CreateCall(IA, Ops);
+    return Ops[1];
+  }
   case X86::BI__emul:
   case X86::BI__emulu: {
     llvm::Type *Int64Ty = llvm::IntegerType::get(getLLVMContext(), 64);
@@ -2933,6 +2946,108 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
     Value *LHS = Builder.CreateIntCast(Ops[0], Int64Ty, isSigned);
     Value *RHS = Builder.CreateIntCast(Ops[1], Int64Ty, isSigned);
     return Builder.CreateMul(LHS, RHS, "", !isSigned, isSigned);
+  }
+  case X86::BI__ll_lshift:
+  case X86::BI__ll_rshift:
+  case X86::BI__ull_rshift: {
+    Value *Shift = Builder.CreateZExtOrTrunc(Ops[1], Int64Ty);
+    Shift = Builder.CreateAnd(Shift, llvm::ConstantInt::get(Int64Ty, 63));
+    if (BuiltinID == X86::BI__ll_lshift)
+      return Builder.CreateShl(Ops[0], Shift);
+    if (BuiltinID == X86::BI__ll_rshift)
+      return Builder.CreateAShr(Ops[0], Shift);
+    return Builder.CreateLShr(Ops[0], Shift);
+  }
+  case X86::BI__inbyte:
+  case X86::BI__inword:
+  case X86::BI__indword: {
+    llvm::Type *ResultTy = ConvertType(E->getType());
+    llvm::FunctionType *FTy =
+        llvm::FunctionType::get(ResultTy, {Ops[0]->getType()}, false);
+    StringRef Asm;
+    if (BuiltinID == X86::BI__inbyte)
+      Asm = "inb ${1:w}, ${0:b}";
+    else if (BuiltinID == X86::BI__inword)
+      Asm = "inw ${1:w}, ${0:w}";
+    else
+      Asm = "inl ${1:w}, ${0:k}";
+    llvm::InlineAsm *IA = llvm::InlineAsm::get(
+        FTy, Asm, "={ax},N{dx},~{memory},~{dirflag},~{fpsr},~{flags}",
+        /*hasSideEffects=*/true);
+    return Builder.CreateCall(IA, Ops[0]);
+  }
+  case X86::BI__outbyte:
+  case X86::BI__outword:
+  case X86::BI__outdword: {
+    llvm::FunctionType *FTy = llvm::FunctionType::get(
+        VoidTy, {Ops[1]->getType(), Ops[0]->getType()}, false);
+    StringRef Asm;
+    if (BuiltinID == X86::BI__outbyte)
+      Asm = "outb ${0:b}, ${1:w}";
+    else if (BuiltinID == X86::BI__outword)
+      Asm = "outw ${0:w}, ${1:w}";
+    else
+      Asm = "outl ${0:k}, ${1:w}";
+    llvm::InlineAsm *IA = llvm::InlineAsm::get(
+        FTy, Asm, "{ax},N{dx},~{memory},~{dirflag},~{fpsr},~{flags}",
+        /*hasSideEffects=*/true);
+    return Builder.CreateCall(IA, {Ops[1], Ops[0]});
+  }
+  case X86::BI__inbytestring:
+  case X86::BI__inwordstring:
+  case X86::BI__indwordstring:
+  case X86::BI__outbytestring:
+  case X86::BI__outwordstring:
+  case X86::BI__outdwordstring: {
+    Value *Count = Builder.CreateZExtOrTrunc(Ops[2], IntPtrTy);
+    llvm::StructType *ResultTy =
+        llvm::StructType::get(Ops[1]->getType(), Count->getType());
+    llvm::FunctionType *FTy = llvm::FunctionType::get(
+        ResultTy, {Ops[0]->getType(), Ops[1]->getType(), Count->getType()},
+        false);
+    bool IsOut = BuiltinID == X86::BI__outbytestring ||
+                 BuiltinID == X86::BI__outwordstring ||
+                 BuiltinID == X86::BI__outdwordstring;
+    StringRef Asm;
+    switch (BuiltinID) {
+    case X86::BI__inbytestring:
+      Asm = "rep insb";
+      break;
+    case X86::BI__inwordstring:
+      Asm = "rep insw";
+      break;
+    case X86::BI__indwordstring:
+      Asm = "rep insl";
+      break;
+    case X86::BI__outbytestring:
+      Asm = "rep outsb";
+      break;
+    case X86::BI__outwordstring:
+      Asm = "rep outsw";
+      break;
+    case X86::BI__outdwordstring:
+      Asm = "rep outsl";
+      break;
+    default:
+      llvm_unreachable("Unexpected string I/O builtin");
+    }
+    bool Is64Bit = getTarget().getTriple().getArch() == llvm::Triple::x86_64;
+    std::string FullAsm;
+    StringRef Constraints;
+    if (IsOut && !Is64Bit) {
+      FullAsm = ("xchg $(%esi, $0$|$0, esi$)\n" + Asm +
+                 "\nxchg $(%esi, $0$|$0, esi$)")
+                    .str();
+      Constraints = "=r,={cx},{dx},0,1,~{memory},~{dirflag},~{fpsr},~{flags}";
+    } else {
+      FullAsm = Asm.str();
+      Constraints =
+          IsOut ? "={si},={cx},{dx},0,1,~{memory},~{dirflag},~{fpsr},~{flags}"
+                : "={di},={cx},{dx},0,1,~{memory},~{dirflag},~{fpsr},~{flags}";
+    }
+    llvm::InlineAsm *IA = llvm::InlineAsm::get(
+        FTy, FullAsm, Constraints, /*hasSideEffects=*/true);
+    return Builder.CreateCall(IA, {Ops[0], Ops[1], Count});
   }
   case X86::BI__mulh:
   case X86::BI__umulh:
@@ -3160,6 +3275,76 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
     return Builder.CreateCall(IA, {Reg, Low, High});
   }
 
+  case X86::BI__movsb:
+  case X86::BI__movsw:
+  case X86::BI__movsd:
+  case X86::BI__movsq: {
+    llvm::StructType *ResultTy = llvm::StructType::get(
+        Ops[0]->getType(), Ops[1]->getType(), Ops[2]->getType());
+    llvm::FunctionType *FTy = llvm::FunctionType::get(
+        ResultTy,
+        {Ops[0]->getType(), Ops[1]->getType(), Ops[2]->getType()}, false);
+    StringRef Instruction;
+    switch (BuiltinID) {
+    case X86::BI__movsb:
+      Instruction = "rep movsb";
+      break;
+    case X86::BI__movsw:
+      Instruction = "rep movsw";
+      break;
+    case X86::BI__movsd:
+      Instruction = "rep movs$(l$|d$)";
+      break;
+    case X86::BI__movsq:
+      Instruction = "rep movsq";
+      break;
+    default:
+      llvm_unreachable("Unexpected movs builtin");
+    }
+
+    bool Is64Bit = getTarget().getTriple().getArch() == llvm::Triple::x86_64;
+    std::string Asm;
+    StringRef Constraints;
+    if (Is64Bit) {
+      Asm = Instruction.str();
+      Constraints =
+          "={di},={si},={cx},0,1,2,~{memory},~{dirflag},~{fpsr},~{flags}";
+    } else {
+      // On 32-bit x86, %esi may be reserved as the base pointer (e.g. under
+      // dynamic stack realignment with SEH or VLAs), so swap %esi around
+      // rep movs* instead of constraining the source pointer to {si}.
+      Asm = ("xchg $(%esi, $1$|$1, esi$)\n" + Instruction +
+             "\nxchg $(%esi, $1$|$1, esi$)")
+                .str();
+      Constraints =
+          "={di},=r,={cx},0,1,2,~{memory},~{dirflag},~{fpsr},~{flags}";
+    }
+    llvm::InlineAsm *IA =
+        llvm::InlineAsm::get(FTy, Asm, Constraints, /*hasSideEffects=*/true);
+    return Builder.CreateCall(IA, Ops);
+  }
+  case X86::BI__stosw:
+  case X86::BI__stosd:
+  case X86::BI__stosq: {
+    llvm::StructType *ResultTy =
+        llvm::StructType::get(Ops[0]->getType(), Ops[2]->getType());
+    llvm::FunctionType *FTy = llvm::FunctionType::get(
+        ResultTy,
+        {Ops[1]->getType(), Ops[0]->getType(), Ops[2]->getType()}, false);
+    StringRef Asm;
+    if (BuiltinID == X86::BI__stosw)
+      Asm = "rep stosw";
+    else if (BuiltinID == X86::BI__stosd)
+      Asm = "rep stos$(l$|d$)";
+    else
+      Asm = "rep stosq";
+    llvm::InlineAsm *IA = llvm::InlineAsm::get(
+        FTy, Asm,
+        "={di},={cx},{ax},0,1,~{memory},~{dirflag},~{fpsr},~{flags}",
+        /*hasSideEffects=*/true);
+    return Builder.CreateCall(IA, {Ops[1], Ops[0], Ops[2]});
+  }
+
   case X86::BI_AddressOfReturnAddress: {
     Function *F =
         CGM.getIntrinsic(Intrinsic::addressofreturnaddress, AllocaInt8PtrTy);
@@ -3185,6 +3370,23 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
     CI->setAttributes(NoReturnAttr);
     return CI;
   }
+  case X86::BI__nop: {
+    llvm::FunctionType *FTy = llvm::FunctionType::get(VoidTy, false);
+    llvm::InlineAsm *IA =
+        llvm::InlineAsm::get(FTy, "nop", "", /*hasSideEffects=*/true);
+    return Builder.CreateCall(IA);
+  }
+  case X86::BI__addgsdword: {
+    Value *Offset = Builder.CreateZExtOrTrunc(Ops[0], Int64Ty);
+    Value *Data = Builder.CreateZExtOrTrunc(Ops[1], Int32Ty);
+    llvm::FunctionType *FTy =
+        llvm::FunctionType::get(VoidTy, {Int64Ty, Int32Ty}, false);
+    llvm::InlineAsm *IA = llvm::InlineAsm::get(
+        FTy, "addl ${1:k}, %gs:($0)",
+        "r,r,~{memory},~{dirflag},~{fpsr},~{flags}",
+        /*hasSideEffects=*/true);
+    return Builder.CreateCall(IA, {Offset, Data});
+  }
   case X86::BI__readfsbyte:
   case X86::BI__readfsword:
   case X86::BI__readfsdword:
@@ -3196,6 +3398,18 @@ Value *CodeGenFunction::EmitX86BuiltinExpr(unsigned BuiltinID,
         IntTy, Ptr, getContext().getTypeAlignInChars(E->getType()));
     Load->setVolatile(true);
     return Load;
+  }
+  case X86::BI__writefsbyte:
+  case X86::BI__writefsword:
+  case X86::BI__writefsdword:
+  case X86::BI__writefsqword: {
+    Value *Ptr = Builder.CreateIntToPtr(
+        Ops[0], llvm::PointerType::get(getLLVMContext(), 257));
+    StoreInst *Store = Builder.CreateAlignedStore(
+        Ops[1], Ptr,
+        getContext().getTypeAlignInChars(E->getArg(1)->getType()));
+    Store->setVolatile(true);
+    return Store;
   }
   case X86::BI__readgsbyte:
   case X86::BI__readgsword:

@@ -43,7 +43,41 @@ long long test__readfsqword(unsigned long Offset) {
 // CHECK-I386:   [[PTR:%[0-9]+]] = inttoptr i32 %inc to ptr addrspace(257)
 // CHECK-I386:   [[VALUE:%[0-9]+]] = load volatile i64, ptr addrspace(257) [[PTR]], align 8
 // CHECK-I386:   ret i64 [[VALUE:%[0-9]+]]
+
+void test__writefsbyte(unsigned long Offset, unsigned char Data) {
+  __writefsbyte(Offset, Data);
+}
+// CHECK-I386-LABEL: define dso_local void @test__writefsbyte
+// CHECK-I386:   [[PTR:%[0-9]+]] = inttoptr i32 %Offset to ptr addrspace(257)
+// CHECK-I386:   store volatile i8 %Data, ptr addrspace(257) [[PTR]], align 1
+
+void test__writefsword(unsigned long Offset, unsigned short Data) {
+  __writefsword(Offset, Data);
+}
+// CHECK-I386-LABEL: define dso_local void @test__writefsword
+// CHECK-I386:   [[PTR:%[0-9]+]] = inttoptr i32 %Offset to ptr addrspace(257)
+// CHECK-I386:   store volatile i16 %Data, ptr addrspace(257) [[PTR]], align 2
+
+void test__writefsdword(unsigned long Offset, unsigned long Data) {
+  __writefsdword(Offset, Data);
+}
+// CHECK-I386-LABEL: define dso_local void @test__writefsdword
+// CHECK-I386:   [[PTR:%[0-9]+]] = inttoptr i32 %Offset to ptr addrspace(257)
+// CHECK-I386:   store volatile i32 %Data, ptr addrspace(257) [[PTR]], align 4
+
+void test__writefsqword(unsigned long Offset, unsigned long long Data) {
+  __writefsqword(Offset, Data);
+}
+// CHECK-I386-LABEL: define dso_local void @test__writefsqword
+// CHECK-I386:   [[PTR:%[0-9]+]] = inttoptr i32 %Offset to ptr addrspace(257)
+// CHECK-I386:   store volatile i64 %Data, ptr addrspace(257) [[PTR]], align 8
 #endif
+
+void test__nop(void) {
+  __nop();
+}
+// CHECK-LABEL: define dso_local void @test__nop
+// CHECK:   call void asm sideeffect "nop", ""()
 
 __int64 test__emul(int a, int b) {
   return __emul(a, b);
@@ -69,7 +103,7 @@ unsigned char test_inbyte(unsigned short port) {
 }
 // CHECK-LABEL: i8 @test_inbyte(i16 noundef
 // CHECK-SAME:  [[PORT:%.*]])
-// CHECK:       [[TMP0:%.*]] = tail call i8 asm sideeffect "inb ${1:w}, ${0:b}", "={ax},N{dx},~{dirflag},~{fpsr},~{flags}"(i16 [[PORT]])
+// CHECK:       [[TMP0:%.*]] = tail call i8 asm sideeffect "inb ${1:w}, ${0:b}", "={ax},N{dx},~{memory},~{dirflag},~{fpsr},~{flags}"(i16 [[PORT]])
 // CHECK-NEXT:  ret i8 [[TMP0]]
 
 unsigned short test_inword(unsigned short port) {
@@ -77,7 +111,7 @@ unsigned short test_inword(unsigned short port) {
 }
 // CHECK-LABEL: i16 @test_inword(i16 noundef
 // CHECK-SAME:  [[PORT:%.*]])
-// CHECK:       [[TMP0:%.*]] = tail call i16 asm sideeffect "inw ${1:w}, ${0:w}", "={ax},N{dx},~{dirflag},~{fpsr},~{flags}"(i16 [[PORT]])
+// CHECK:       [[TMP0:%.*]] = tail call i16 asm sideeffect "inw ${1:w}, ${0:w}", "={ax},N{dx},~{memory},~{dirflag},~{fpsr},~{flags}"(i16 [[PORT]])
 // CHECK-NEXT:  ret i16 [[TMP0]]
 
 unsigned long test_indword(unsigned short port) {
@@ -85,7 +119,7 @@ unsigned long test_indword(unsigned short port) {
 }
 // CHECK-LABEL: i32 @test_indword(i16 noundef
 // CHECK-SAME:  [[PORT:%.*]])
-// CHECK:       [[TMP0:%.*]] = tail call i32 asm sideeffect "inl ${1:w}, ${0:k}", "={ax},N{dx},~{dirflag},~{fpsr},~{flags}"(i16 [[PORT]])
+// CHECK:       [[TMP0:%.*]] = tail call i32 asm sideeffect "inl ${1:w}, ${0:k}", "={ax},N{dx},~{memory},~{dirflag},~{fpsr},~{flags}"(i16 [[PORT]])
 // CHECK-NEXT:  ret i32 [[TMP0]]
 
 void test_outbyte(unsigned short port, unsigned char data) {
@@ -94,7 +128,7 @@ void test_outbyte(unsigned short port, unsigned char data) {
 // CHECK-LABEL: void @test_outbyte(
 // CHECK-SAME:  [[PORT:%.*]],
 // CHECK-SAME:  [[DATA:%.*]])
-// CHECK:       tail call void asm sideeffect "outb ${0:b}, ${1:w}", "{ax},N{dx},~{dirflag},~{fpsr},~{flags}"(i8 [[DATA]], i16 [[PORT]])
+// CHECK:       tail call void asm sideeffect "outb ${0:b}, ${1:w}", "{ax},N{dx},~{memory},~{dirflag},~{fpsr},~{flags}"(i8 [[DATA]], i16 [[PORT]])
 
 void test_outword(unsigned short port, unsigned short data) {
     return __outword(port, data);
@@ -102,7 +136,7 @@ void test_outword(unsigned short port, unsigned short data) {
 // CHECK-LABEL: void @test_outword(
 // CHECK-SAME:  [[PORT:%.*]],
 // CHECK-SAME:  [[DATA:%.*]])
-// CHECK:       tail call void asm sideeffect "outw ${0:w}, ${1:w}", "{ax},N{dx},~{dirflag},~{fpsr},~{flags}"(i16 [[DATA]], i16 [[PORT]])
+// CHECK:       tail call void asm sideeffect "outw ${0:w}, ${1:w}", "{ax},N{dx},~{memory},~{dirflag},~{fpsr},~{flags}"(i16 [[DATA]], i16 [[PORT]])
 
 void test_outdword(unsigned short port, unsigned long data) {
     return __outdword(port, data);
@@ -110,7 +144,7 @@ void test_outdword(unsigned short port, unsigned long data) {
 // CHECK-LABEL: void @test_outdword(
 // CHECK-SAME:  [[PORT:%.*]],
 // CHECK-SAME:  [[DATA:%.*]])
-// CHECK:       tail call void asm sideeffect "outl ${0:k}, ${1:w}", "{ax},N{dx},~{dirflag},~{fpsr},~{flags}"(i32 [[DATA]], i16 [[PORT]])
+// CHECK:       tail call void asm sideeffect "outl ${0:k}, ${1:w}", "{ax},N{dx},~{memory},~{dirflag},~{fpsr},~{flags}"(i32 [[DATA]], i16 [[PORT]])
 
 #if defined(__x86_64__)
 
