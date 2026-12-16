@@ -56,6 +56,8 @@ int div_in_try(int x) {
 // seh.try.begin/end so _set_se_translator callbacks can translate hardware
 // faults into typed C++ exceptions.
 // CHECK-LABEL: define dso_local noundef i32 @"?typed_catch_only@@YAHPEAH@Z"(
+// CHECK-NOT: nonnull
+// CHECK-NOT: dereferenceable
 // CHECK: invoke void @llvm.seh.try.begin()
 // CHECK: load i32, ptr
 // CHECK: invoke void @llvm.seh.try.end()
@@ -67,6 +69,18 @@ int typed_catch_only(int *p) {
     return e;
   }
 }
+
+// Under /EHa, reference and `this` parameters must not receive `nonnull` or
+// `dereferenceable` attributes so null/bad-pointer dereferences are not
+// speculated out of loops or folded to UB.
+// CHECK-LABEL: define dso_local noundef i32 @"?ref_param@@YAHAEBH@Z"(ptr noundef align 4 %r)
+struct RefObj {
+  int val;
+  int read() const;
+};
+int ref_param(const int &r) { return r; }
+// CHECK-LABEL: define dso_local noundef i32 @"?read@RefObj@@QEBAHXZ"(ptr noundef align 4 %this)
+int RefObj::read() const { return val; }
 
 // CHECK: attributes #[[ASM_ATTR]] = { nounwind }
 // X86: attributes #[[X86_ASM_ATTR]] = { nounwind }

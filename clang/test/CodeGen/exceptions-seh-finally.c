@@ -216,7 +216,7 @@ int nested___finally___finally(void) {
 // CHECK: ret void
 
 // CHECK-LABEL: define internal {{.*}}void @"?fin$1@0@nested___finally___finally@@"({{.*}})
-// CHECK-SAME: [[finally_attrs]]
+// CHECK-SAME: [[nested_finally_attrs:#[0-9]+]]
 // CHECK: %[[BAILOUT:[^ ]*]] = call ptr @llvm.localrecover(ptr @nested___finally___finally, ptr %frame_pointer, i32 0)
 // CHECK: %[[RETVAL:[^ ]*]] = call ptr @llvm.localrecover(ptr @nested___finally___finally, ptr %frame_pointer, i32 1)
 // CHECK: store i32 1, ptr %[[RETVAL]]
@@ -270,7 +270,7 @@ int nested___finally___finally_with_eh_edge(void) {
 // CHECK: ret void
 
 // CHECK-LABEL: define internal {{.*}}void @"?fin$1@0@nested___finally___finally_with_eh_edge@@"({{.*}})
-// CHECK-SAME: [[finally_attrs]]
+// CHECK-SAME: [[nested_finally_attrs]]
 // CHECK: %[[BAILOUT:[^ ]*]] = call ptr @llvm.localrecover(ptr @nested___finally___finally_with_eh_edge, ptr %frame_pointer, i32 0)
 // CHECK: %[[RETVAL:[^ ]*]] = call ptr @llvm.localrecover(ptr @nested___finally___finally_with_eh_edge, ptr %frame_pointer, i32 1)
 // CHECK: store i32 899, ptr %[[RETVAL]]

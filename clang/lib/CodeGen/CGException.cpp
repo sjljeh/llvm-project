@@ -2345,6 +2345,12 @@ void CodeGenFunction::startOutlinedSEHHelper(CodeGenFunction &ParentCGF,
   CurSEHParent = ParentCGF.CurSEHParent;
 
   CGM.SetInternalFunctionAttributes(GlobalDecl(), CurFn, FnInfo);
+  for (const CodeGenFunction *P = &ParentCGF; P; P = P->ParentCGF) {
+    if (P->isSEHTryScope()) {
+      CurFn->addFnAttr(llvm::Attribute::NullPointerIsValid);
+      break;
+    }
+  }
   EmitCapturedLocals(ParentCGF, OutlinedStmt, IsFilter);
 }
 
