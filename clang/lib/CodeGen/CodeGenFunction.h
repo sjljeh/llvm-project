@@ -631,6 +631,10 @@ public:
   /// finally block or filter expression.
   bool IsOutlinedSEHHelper = false;
 
+  /// True if the current function is an outlined SEH __finally helper (as
+  /// opposed to an __except filter expression).
+  bool IsOutlinedSEHFinally = false;
+
   /// True if CodeGen currently emits code inside presereved access index
   /// region.
   bool IsInPreservedAIRegion = false;
@@ -854,6 +858,10 @@ public:
 
   /// Value returned by __exception_info intrinsic.
   llvm::Value *SEHInfo = nullptr;
+
+  /// Recovered abnormal_termination slot when outlining an __except filter
+  /// nested inside a __finally block.
+  Address SEHAbnormalTerminationSlot = Address::invalid();
 
   /// Emits a landing pad for the current EH stack.
   llvm::BasicBlock *EmitLandingPad();
