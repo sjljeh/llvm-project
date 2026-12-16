@@ -1,6 +1,7 @@
 add_llvm_component_library(LLVMMCParser
   AsmLexer.cpp
   AsmParser.cpp
+  COFFAsmCodeView.cpp
   COFFAsmParser.cpp
   COFFMasmParser.cpp
   GOFFAsmParser.cpp
