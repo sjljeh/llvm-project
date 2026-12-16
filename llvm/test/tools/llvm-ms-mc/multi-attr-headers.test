@@ -1,0 +1,86 @@
+# RUN: rm -rf %t && split-file %s %t && mkdir -p %t/out %t/nonl
+# RUN: llvm-ms-mc -h %t/out -r %t/out %t/wdk_multi.mc
+# RUN: FileCheck %s --check-prefix=HEADER --input-file=%t/out/wdk_multi.h
+# RUN: FileCheck %s --check-prefix=RC --input-file=%t/out/wdk_multi.rc
+
+# Verify trailing ';' comment without a final newline matches mc.exe (no extra CRLF).
+# RUN: %python -c "import pathlib; pathlib.Path(r'%t/nonl.mc').write_bytes(b'MessageId=1\nSymbolicName=M1\nLanguage=English\nHi\n.\n;#endif /* END */')"
+# RUN: llvm-ms-mc -h %t/nonl -r %t/nonl %t/nonl.mc
+# RUN: %python -c "import pathlib; b = pathlib.Path(r'%t/nonl/nonl.h').read_bytes(); assert b.endswith(b'#endif /* END */'), repr(b[-30:])"
+
+# Directives after Language= on the same line are rejected cleanly.
+# RUN: not llvm-ms-mc -h %t/out -r %t/out %t/bad_lang_tail.mc 2>&1 | FileCheck %s --check-prefix=ERR_LANG
+
+# HEADER: #define FACILITY_SERIAL_ERROR_CODE       0x6
+# HEADER: #define FACILITY_SCARD                   0x10
+# HEADER: #define STATUS_SEVERITY_SUCCESS          0x0
+# HEADER: #define STATUS_SEVERITY_INFORMATIONAL    0x1
+# HEADER: #define STATUS_SEVERITY_WARNING          0x2
+# HEADER: #define STATUS_SEVERITY_ERROR            0x3
+# HEADER: #define SERIAL_KERNEL_DEBUGGER_ACTIVE    ((NTSTATUS)0x40060001L)
+# HEADER: #define SERIAL_NO_SYMLINK                ((NTSTATUS)0x80060002L)
+# HEADER: #define SERIAL_AUTO_INC                  ((NTSTATUS)0x80060003L)
+# HEADER: #define SCARD_FAIL                       ((NTSTATUS)0xC0100007L)
+# HEADER: #define MSG_USAGE                        ((NTSTATUS)0x0000EA60L)
+# HEADER: #define MSG_USAGE_PLUS2                  ((NTSTATUS)0x0000EA62L)
+# HEADER: #define MSG_DEC                          ((unsigned long)100L)
+
+# RC: LANGUAGE 0x9,0x1
+# RC-NEXT: 1 11 "MSG00001.bin"
+
+# ERR_LANG: error: line 1: unexpected directive 'SymbolicName' after Language
+
+#--- wdk_multi.mc
+MessageIdTypedef=NTSTATUS
+
+SeverityNames=(Success=0x0:STATUS_SEVERITY_SUCCESS
+               Informational=0x1:STATUS_SEVERITY_INFORMATIONAL
+               Warning=0x2:STATUS_SEVERITY_WARNING
+               Error=0x3:STATUS_SEVERITY_ERROR
+              )
+
+FacilityNames=(System=0x0
+               Serial=0x6:FACILITY_SERIAL_ERROR_CODE
+               Smartcard=0x10:FACILITY_SCARD
+              )
+
+MessageId=0x0001 Facility=Serial Severity=Informational SymbolicName=SERIAL_KERNEL_DEBUGGER_ACTIVE
+Language=English
+The kernel debugger is already using %2.
+.
+
+MessageId=+1 Facility=Serial Severity=Warning SymbolicName=SERIAL_NO_SYMLINK
+Language=English
+Unable to create the symbolic link for %2.
+.
+
+MessageId= SymbolicName=SERIAL_AUTO_INC ; inline comment Ignored=Value
+Language=English
+Auto incremented serial message.
+.
+
+MessageId = 0x0007  Facility = Smartcard  Severity = Error  SymbolicName = SCARD_FAIL
+Language=English
+Smartcard error.
+.
+
+MessageId=60000 Facility=System Severity=Success SymbolicName=MSG_USAGE
+Language=English
+%1 Usage: %1 help
+.
+
+MessageId = + 2 SymbolicName = MSG_USAGE_PLUS2
+Language=English
+Relative +2 message.
+.
+
+OutputBase=10 MessageIdTypedef=unsigned long
+MessageId=100 SymbolicName=MSG_DEC
+Language=English
+Decimal message.
+.
+
+#--- bad_lang_tail.mc
+MessageId=1 Language=English SymbolicName=BAD
+Hello
+.
