@@ -1506,6 +1506,12 @@ public:
 LLVM_ABI StringRef getCOFFRelocationTypeName(Triple::ArchType Arch,
                                              uint16_t Type);
 
+/// Compute the PE Optional Header CheckSum (RFC 1071 16-bit carry-folded sum
+/// plus file size). If \p CheckSumFieldOffset is within \p Data, the 4-byte
+/// CheckSum field at that offset is treated as zero during summation.
+LLVM_ABI uint32_t computePEChecksum(ArrayRef<uint8_t> Data,
+                                    size_t CheckSumFieldOffset = SIZE_MAX);
+
 } // end namespace object
 
 } // end namespace llvm
