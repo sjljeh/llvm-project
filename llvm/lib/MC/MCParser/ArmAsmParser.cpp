@@ -8,6 +8,7 @@
 
 #include "ArmAsmParserImpl.h"
 #include "ArmAsmControl.h"
+#include "ArmAsmDebugInfo.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/BinaryFormat/COFF.h"
@@ -758,6 +759,8 @@ bool ArmAsmParserImpl::parseTargetInstruction(StringRef Label,
 
   LastEmitSym = Ctx.createTempSymbol();
   Out.emitLabel(LastEmitSym);
+  if (DebugInfo)
+    DebugInfo->recordLine(CurSection, CurLoc.Filename, CurLoc.LineNo);
 
   if (getTargetParser().parseInstruction(Info, Name, IDLoc, ParsedOperands))
     return true;
@@ -827,17 +830,26 @@ bool ArmAsmParserImpl::Run(bool NoInitialTextSection, bool NoFinalize) {
     CurProcName.clear();
     PendingData.reset();
     LastEmitSym = nullptr;
+    DebugInfo.reset();
 
-    if (!Pass1)
+    if (!Pass1) {
       emitCommandLineMetadata();
+      if (Opts.DebugInfo && Ctx.getTargetTriple().isOSBinFormatCOFF())
+        DebugInfo = std::make_unique<ArmAsmDebugInfo>(Ctx, Out, SrcMgr, Opts);
+    }
 
     if (Control.executePredefines())
       return;
 
     Control.executeMainBuffer(MainBuf->getBuffer(), MainFile);
     flushPendingData();
-    if (!Pass1)
+    if (!Pass1) {
       getTargetParser().onEndOfFile();
+      if (DebugInfo && !HadError)
+        DebugInfo->emit([this](unsigned Code, const Twine &Msg) {
+          emitArmWarning(Code, Msg);
+        });
+    }
   };
 
   // Pass 1: execute control flow and collect forward definitions & local labels.
