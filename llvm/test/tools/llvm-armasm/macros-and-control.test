@@ -1,0 +1,97 @@
+; RUN: split-file %s %t
+; RUN: llvm-armasm64 -nologo -I %t/inc -predefine "PRE_NUM SETA 7" -predefine "PRE_FLAG SETL {TRUE}" -predefine "PRE_STR SETS \"ok\"" %t/main.asm -o %t/main.obj 2>&1 | FileCheck %s --check-prefix=INFO-OUT
+; RUN: llvm-readobj --sections --section-data %t/main.obj | FileCheck %s --check-prefix=DATA
+; RUN: not llvm-armasm64 -nologo -filetype=null %t/errors.asm 2>&1 | FileCheck %s --check-prefix=ERR
+
+; INFO-OUT: warning A4058: pre=00000007_ok_T
+; INFO-OUT: warning A4058: from_inc=00000063
+; INFO-OUT: warning A4058: nested_inner_sees_outer=F
+
+; DATA: Name: .data
+; DATA: SectionData (
+; DATA-NEXT: 0000: 0A000000 2A000000 14000000 1E000000
+; DATA-NEXT: 0010: 01000000 02000000 03000000 01000000
+; DATA-NEXT: 0020: 02000000 4D000000
+
+; ERR: error A2170: assertion failed
+; ERR: error A2073: fatal info
+; ERR:   at {{.*}}errors.asm(
+
+;--- inc/defs.inc
+    GBLA from_inc
+from_inc SETA 99
+    END
+    ; Everything after END in included file is ignored
+    ASSERT {FALSE}
+
+;--- main.asm
+    AREA |.data|, DATA, READWRITE, ALIGN=3
+    INFO 0, "pre=$PRE_NUM._$PRE_STR._$PRE_FLAG"
+    GET "defs.inc"
+    INFO 0, "from_inc=$from_inc"
+
+    ; IF / ELIF / ELSE / ENDIF and [ / | / ] shorthand
+    IF PRE_NUM = 5
+    DCD 999
+    ELIF PRE_NUM = 7
+    [ PRE_FLAG
+    DCD 10
+    |
+    DCD 888
+    ]
+    ELSE
+    DCD 777
+    ENDIF
+
+    ; MACRO with $label, default parameter, nested macro, LCL isolation
+    MACRO
+    InnerCheck
+    INFO 0, "nested_inner_sees_outer=" :CC: :STR: (:DEF: outer_local)
+    MEND
+
+    MACRO
+$lbl EmitPair $a, $b="42"
+    LCLA outer_local
+outer_local SETA 123
+    InnerCheck
+$lbl DCD $a, $b
+    MEND
+
+    ; First call uses default $b=42 (0x2A), overrides $a=20 (0x14), second overrides both
+    DCD 42
+p1  EmitPair 20, 30
+
+    ; WHILE / WEND + MEXIT inside MACRO
+    MACRO
+    EmitRange $limit
+    LCLA i
+i   SETA 1
+    WHILE i <= 10
+    DCD i
+    IF i = $limit
+    MEXIT
+    ENDIF
+i   SETA i + 1
+    WEND
+    DCD 0xFF
+    MEND
+
+    EmitRange 3
+
+    ; Forward EQU resolved in Pass 2 + ASSERT verification
+    DCD 1, 2, FWD_CONST
+    ASSERT FWD_CONST = 77
+    ASSERT :DEF: PRE_NUM :LAND: :DEF: p1
+
+FWD_CONST EQU 77
+    END
+
+;--- errors.asm
+    AREA |.text|, CODE, READONLY
+    MACRO
+    FailMac
+    ASSERT 1 = 2
+    INFO 1, "fatal info"
+    MEND
+    FailMac
+    END
