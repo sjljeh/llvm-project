@@ -1552,6 +1552,175 @@ public:
   Chunk *tm;
 };
 
+static void writePPCHaLo(uint8_t *buf, uint32_t va) {
+  write16le(buf, (va + 0x8000) >> 16);
+  write16le(buf + 4, va & 0xffff);
+}
+
+static void addPPCHaLoBaserels(std::vector<Baserel> *res, uint32_t rva,
+                               uint32_t va) {
+  res->emplace_back(rva, IMAGE_REL_BASED_HIGHADJ, va & 0xffff);
+  res->emplace_back(rva + 4, IMAGE_REL_BASED_LOW);
+}
+
+static uint32_t getPPCTocVA(COFFLinkerContext &ctx) {
+  if (auto *d = dyn_cast_or_null<Defined>(ctx.symtab.find(".toc")))
+    return d->getRVA() + ctx.config.imageBase;
+  return 0;
+}
+
+class ThunkChunkPPC : public NonSectionCodeChunk {
+public:
+  ThunkChunkPPC(COFFLinkerContext &ctx, Defined *i, Chunk *tm)
+      : imp(i), tailMerge(tm), ctx(ctx) {
+    setAlignment(4);
+  }
+  size_t getSize() const override { return 20; }
+  MachineTypes getMachine() const override {
+    return IMAGE_FILE_MACHINE_POWERPC;
+  }
+
+  void writeTo(uint8_t *buf) const override {
+    uint32_t base = ctx.config.imageBase;
+    write32le(buf, rva + 8 + base);
+    write32le(buf + 4, getPPCTocVA(ctx));
+    write32le(buf + 8, 0x3d800000);  // lis   r12, __imp_x@ha
+    write32le(buf + 12, 0x398c0000); // addi  r12, r12, __imp_x@l
+    writePPCHaLo(buf + 8, imp->getRVA() + base);
+    int32_t disp = int32_t(tailMerge->getRVA()) - int32_t(rva + 16);
+    if (!isInt<26>(disp))
+      error("PowerPC delay-load tail merge is out of branch range");
+    write32le(buf + 16, 0x48000000 | (disp & 0x03fffffc)); // b tailMerge
+  }
+
+  void getBaserels(std::vector<Baserel> *res) override {
+    res->emplace_back(rva, IMAGE_REL_BASED_HIGHLOW);
+    if (getPPCTocVA(ctx) != 0)
+      res->emplace_back(rva + 4, IMAGE_REL_BASED_HIGHLOW);
+    addPPCHaLoBaserels(res, rva + 8, imp->getRVA() + ctx.config.imageBase);
+  }
+
+  Defined *imp = nullptr;
+  Chunk *tailMerge = nullptr;
+  COFFLinkerContext &ctx;
+};
+
+class TailMergeChunkPPC : public NonSectionCodeChunk {
+public:
+  static constexpr uint32_t frameSize = 200;
+  static constexpr uint32_t gprSave = 56;
+  static constexpr uint32_t fprSave = 88;
+  static constexpr uint32_t lrSave = 196; // -4 below incoming r1
+  static constexpr uint32_t prologSize = 12;
+  static constexpr uint32_t totalSize = 64 * 4;
+
+  TailMergeChunkPPC(COFFLinkerContext &ctx, Chunk *d, Defined *h)
+      : desc(d), helper(h), ctx(ctx) {
+    setAlignment(4);
+  }
+  MachineTypes getMachine() const override {
+    return IMAGE_FILE_MACHINE_POWERPC;
+  }
+  size_t getSize() const override { return totalSize; }
+
+  std::vector<uint32_t> getCode() const {
+    std::vector<uint32_t> code;
+    code.push_back(0x7c0802a6); // mflr  r0
+    code.push_back(0x9001fffc); // stw   r0, -4(r1)
+    code.push_back(0x94210000 | (-frameSize & 0xffff)); // stwu r1, -frameSize(r1)
+    for (uint32_t r = 3; r <= 10; ++r)
+      code.push_back(0x90010000 | r << 21 | (gprSave + (r - 3) * 4));
+    for (uint32_t f = 1; f <= 13; ++f)
+      code.push_back(0xd8010000 | f << 21 | (fprSave + (f - 1) * 8));
+    code.push_back(0x7d846378); // mr    r4, r12
+    code.push_back(0x3c600000); // lis   r3, desc@ha
+    code.push_back(0x38630000); // addi  r3, r3, desc@l
+    code.push_back(0x3d600000); // lis   r11, helper@ha
+    code.push_back(0x396b0000); // addi  r11, r11, helper@l
+    code.push_back(0x90410004); // stw   r2, 4(r1)
+    code.push_back(0x800b0000); // lwz   r0, 0(r11)
+    code.push_back(0x804b0004); // lwz   r2, 4(r11)
+    code.push_back(0x7c0903a6); // mtctr r0
+    code.push_back(0x4e800421); // bctrl
+    code.push_back(0x80410004); // lwz   r2, 4(r1)
+    code.push_back(0x7c6b1b78); // mr    r11, r3
+    for (uint32_t r = 3; r <= 10; ++r)
+      code.push_back(0x80010000 | r << 21 | (gprSave + (r - 3) * 4));
+    for (uint32_t f = 1; f <= 13; ++f)
+      code.push_back(0xc8010000 | f << 21 | (fprSave + (f - 1) * 8));
+    code.push_back(0x80010000 | lrSave);    // lwz   r0, lrSave(r1)
+    code.push_back(0x7c0803a6);             // mtlr  r0
+    code.push_back(0x38210000 | frameSize); // addi  r1, r1, frameSize
+    code.push_back(0x800b0000);             // lwz   r0, 0(r11)
+    code.push_back(0x804b0004);             // lwz   r2, 4(r11)
+    code.push_back(0x7c0903a6);             // mtctr r0
+    code.push_back(0x4e800420);             // bctr
+    assert(code.size() * 4 == totalSize);
+    return code;
+  }
+
+  static constexpr uint32_t descOffset = (3 + 8 + 13 + 1) * 4;
+
+  void writeTo(uint8_t *buf) const override {
+    std::vector<uint32_t> code = getCode();
+    for (size_t i = 0; i != code.size(); ++i)
+      write32le(buf + i * 4, code[i]);
+    writePPCHaLo(buf + descOffset, desc->getRVA() + ctx.config.imageBase);
+    if (helper)
+      writePPCHaLo(buf + descOffset + 8,
+                   helper->getRVA() + ctx.config.imageBase);
+  }
+
+  void getBaserels(std::vector<Baserel> *res) override {
+    addPPCHaLoBaserels(res, rva + descOffset,
+                       desc->getRVA() + ctx.config.imageBase);
+    if (helper)
+      addPPCHaLoBaserels(res, rva + descOffset + 8,
+                         helper->getRVA() + ctx.config.imageBase);
+  }
+
+  Chunk *desc = nullptr;
+  Defined *helper = nullptr;
+  COFFLinkerContext &ctx;
+};
+
+// Windows NT PowerPC 20-byte RUNTIME_FUNCTION entry for TailMergeChunkPPC.
+class TailMergePDataChunkPPC : public NonSectionChunk {
+public:
+  TailMergePDataChunkPPC(COFFLinkerContext &ctx, Chunk *tm)
+      : ctx(ctx), tm(tm) {
+    setAlignment(4);
+  }
+  size_t getSize() const override { return 20; }
+  MachineTypes getMachine() const override {
+    return IMAGE_FILE_MACHINE_POWERPC;
+  }
+
+  std::optional<uint64_t>
+  getAbsolutePdataBegin(uint64_t imageBase) const override {
+    return tm->getRVA() + imageBase;
+  }
+
+  void writeTo(uint8_t *buf) const override {
+    uint32_t base = static_cast<uint32_t>(ctx.config.imageBase);
+    uint32_t begin = tm->getRVA() + base;
+    write32le(buf + 0, begin);
+    write32le(buf + 4, begin + static_cast<uint32_t>(tm->getSize()));
+    write32le(buf + 8, 0);
+    write32le(buf + 12, 0);
+    write32le(buf + 16, begin + TailMergeChunkPPC::prologSize);
+  }
+
+  void getBaserels(std::vector<Baserel> *res) override {
+    res->emplace_back(rva + 0, IMAGE_REL_BASED_HIGHLOW);
+    res->emplace_back(rva + 4, IMAGE_REL_BASED_HIGHLOW);
+    res->emplace_back(rva + 16, IMAGE_REL_BASED_HIGHLOW);
+  }
+
+  COFFLinkerContext &ctx;
+  Chunk *tm;
+};
+
 Chunk *DelayLoadContents::newTailMergeChunk(SymbolTable &symtab, Chunk *dir) {
   auto helper = cast_or_null<Defined>(symtab.delayLoadHelper);
   switch (symtab.machine) {
@@ -1566,6 +1735,8 @@ Chunk *DelayLoadContents::newTailMergeChunk(SymbolTable &symtab, Chunk *dir) {
     return make<TailMergeChunkARM64>(dir, helper);
   case IMAGE_FILE_MACHINE_R4000:
     return make<TailMergeChunkMIPS>(ctx, dir, helper);
+  case IMAGE_FILE_MACHINE_POWERPC:
+    return make<TailMergeChunkPPC>(ctx, dir, helper);
   default:
     llvm_unreachable("unsupported machine type");
   }
@@ -1589,6 +1760,8 @@ Chunk *DelayLoadContents::newTailMergePDataChunk(SymbolTable &symtab,
     return make<TailMergePDataChunkARM>(tm, symtab.tailMergeUnwindInfoChunk);
   case IMAGE_FILE_MACHINE_R4000:
     return make<TailMergePDataChunkMIPS>(ctx, tm);
+  case IMAGE_FILE_MACHINE_POWERPC:
+    return make<TailMergePDataChunkPPC>(ctx, tm);
   default:
     return nullptr; // Just don't generate unwind info.
   }
@@ -1608,6 +1781,8 @@ Chunk *DelayLoadContents::newThunkChunk(DefinedImportData *s,
     return make<ThunkChunkARM64>(s, tailMerge);
   case IMAGE_FILE_MACHINE_R4000:
     return make<ThunkChunkMIPS>(ctx, s, tailMerge);
+  case IMAGE_FILE_MACHINE_POWERPC:
+    return make<ThunkChunkPPC>(ctx, s, tailMerge);
   default:
     llvm_unreachable("unsupported machine type");
   }

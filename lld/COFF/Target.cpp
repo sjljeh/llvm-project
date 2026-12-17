@@ -23,6 +23,24 @@ using namespace llvm::COFF;
 
 namespace lld::coff {
 
+void writePPC32(uint8_t *off, uint32_t v, bool isLE) {
+  if (isLE)
+    write32le(off, v);
+  else
+    write32be(off, v);
+}
+
+static void writePPC16(uint8_t *off, uint16_t v, bool isLE) {
+  if (isLE)
+    write16le(off, v);
+  else
+    write16be(off, v);
+}
+
+void applyPPCImm16(uint8_t *off, uint16_t v, bool isLE) {
+  writePPC16(off, v, isLE);
+}
+
 void TargetInfo::applyRelocation(const SectionChunk &section, uint8_t *off,
                                  const coff_relocation &rel, OutputSection *os,
                                  uint64_t s, uint64_t p) const {
@@ -933,6 +951,345 @@ public:
   }
 };
 
+static uint16_t readPPC16(uint8_t *off, bool isLE) {
+  return isLE ? read16le(off) : read16be(off);
+}
+
+static uint32_t readPPC32(const uint8_t *off, bool isLE) {
+  return isLE ? read32le(off) : read32be(off);
+}
+
+static void applyPPCAddr24(uint8_t *off, uint64_t v, bool isLE) {
+  uint32_t inst = readPPC32(off, isLE);
+  writePPC32(off, (inst & 0xfc000003) | (v & 0x03fffffc), isLE);
+}
+
+static void applyPPCAddr14(uint8_t *off, uint64_t v, bool isLE) {
+  uint32_t inst = readPPC32(off, isLE);
+  writePPC32(off, (inst & 0xffff0003) | (v & 0x0000fffc), isLE);
+}
+
+static std::optional<uint64_t> getPPCTocRVA(const SectionChunk *sec) {
+  Symbol *toc = sec->file->symtab.ctx.symtab.find(".toc");
+  if (auto *d = dyn_cast_or_null<Defined>(toc))
+    return d->getRVA();
+
+  error("PowerPC TOC-relative relocation without .toc definition in " +
+        toString(sec->file));
+  return std::nullopt;
+}
+
+static std::optional<uint32_t> getPPCImportGlueInst(COFFLinkerContext &ctx,
+                                                    Symbol *sym) {
+  // Synthesized glue saves the caller's TOC at 4(r1).
+  if (auto *thunk = dyn_cast_or_null<DefinedImportThunk>(sym))
+    if (thunk->getChunk()->getMachine() == IMAGE_FILE_MACHINE_POWERPC)
+      return 0x80410004; // lwz r2,4(r1)
+
+  if (!sym)
+    return std::nullopt;
+  auto it = ctx.ppcImglueInsts.find(sym);
+  if (it != ctx.ppcImglueInsts.end())
+    return it->second;
+  return std::nullopt;
+}
+
+static void applyRelPPC(COFFLinkerContext &ctx, const TargetInfo &target,
+                        const SectionChunk &sec, uint8_t *off,
+                        const coff_relocation &rel, OutputSection *os,
+                        uint64_t s, uint64_t p, uint64_t imageBase) {
+  bool isLE = sec.getArch() == Triple::ppcle;
+  uint16_t type = rel.Type & IMAGE_REL_PPC_TYPEMASK;
+  bool fNeg = (rel.Type & IMAGE_REL_PPC_NEG) != 0;
+  uint64_t va = s + imageBase;
+  auto *sym =
+      dyn_cast_or_null<Defined>(sec.file->getSymbol(rel.SymbolTableIndex));
+  bool isAbsolute = isa_and_nonnull<DefinedAbsolute>(sym);
+
+  auto checkNegRelocatable = [&]() -> bool {
+    if (fNeg && !isAbsolute && ctx.config.relocatable) {
+      error("PowerPC NEG relocation against relocatable symbol requires /fixed in " +
+            toString(sec.file));
+      return false;
+    }
+    return true;
+  };
+  auto applyBranchHint = [&](uint32_t inst, int64_t disp) -> uint32_t {
+    if (rel.Type & IMAGE_REL_PPC_BRTAKEN) {
+      if (disp >= 0)
+        inst |= 0x00200000;
+      else
+        inst &= ~0x00200000u;
+    } else if (rel.Type & IMAGE_REL_PPC_BRNTAKEN) {
+      if (disp < 0)
+        inst |= 0x00200000;
+      else
+        inst &= ~0x00200000u;
+    }
+    return inst;
+  };
+
+  switch (type) {
+  case IMAGE_REL_PPC_ABSOLUTE:
+  case IMAGE_REL_PPC_PAIR:
+  case IMAGE_REL_PPC_IMGLUE:
+    break;
+  case IMAGE_REL_PPC_IFGLUE:
+    if (std::optional<uint32_t> inst = getPPCImportGlueInst(
+            ctx, sec.file->getSymbol(rel.SymbolTableIndex)))
+      writePPC32(off, *inst, isLE);
+    break;
+  case IMAGE_REL_PPC_ADDR64:
+    if (checkNegRelocatable())
+      add64(off, fNeg ? -int64_t(va) : int64_t(va));
+    break;
+  case IMAGE_REL_PPC_ADDR32:
+    if (checkNegRelocatable())
+      writePPC32(off,
+                 fNeg ? readPPC32(off, isLE) - va : readPPC32(off, isLE) + va,
+                 isLE);
+    break;
+  case IMAGE_REL_PPC_ADDR32NB:
+    writePPC32(off, fNeg ? readPPC32(off, isLE) - s : readPPC32(off, isLE) + s,
+               isLE);
+    break;
+  case IMAGE_REL_PPC_ADDR16:
+    if (checkNegRelocatable())
+      applyPPCImm16(
+          off,
+          (fNeg ? readPPC16(off, isLE) - va : readPPC16(off, isLE) + va) &
+              0xffff,
+          isLE);
+    break;
+  case IMAGE_REL_PPC_ADDR24:
+    if (!isAbsolute && ctx.config.relocatable) {
+      error("PowerPC ADDR24 relocation against relocatable symbol requires "
+            "/fixed in " +
+            toString(sec.file));
+      break;
+    }
+    {
+      int64_t base = SignExtend64<26>(readPPC32(off, isLE) & 0x03fffffc);
+      int64_t v = fNeg ? base - int64_t(va) : base + int64_t(va);
+      if (v & 3)
+        error("PowerPC ADDR24 relocation is not four-byte aligned");
+      if (!isInt<26>(v))
+        error("PowerPC ADDR24 relocation out of range");
+      applyPPCAddr24(off, v, isLE);
+    }
+    break;
+  case IMAGE_REL_PPC_ADDR14:
+    if (!isAbsolute && ctx.config.relocatable) {
+      error("PowerPC ADDR14 relocation against relocatable symbol requires "
+            "/fixed in " +
+            toString(sec.file));
+      break;
+    }
+    {
+      uint32_t inst = readPPC32(off, isLE);
+      int64_t base = SignExtend64<16>(inst & 0x0000fffc);
+      int64_t v = fNeg ? base - int64_t(va) : base + int64_t(va);
+      if (v & 3)
+        error("PowerPC ADDR14 relocation is not four-byte aligned");
+      if (!isInt<16>(v))
+        error("PowerPC ADDR14 relocation out of range");
+      inst = applyBranchHint(inst, v);
+      writePPC32(off, (inst & 0xffff0003) | (v & 0x0000fffc), isLE);
+    }
+    break;
+  case IMAGE_REL_PPC_REL24: {
+    int64_t sectionStart =
+        static_cast<int64_t>(p) - static_cast<int64_t>(rel.VirtualAddress);
+    int64_t encoded = SignExtend64<26>(readPPC32(off, isLE) & 0x03fffffc);
+    int64_t delta = static_cast<int64_t>(s) - sectionStart;
+    int64_t value = fNeg ? encoded - delta : encoded + delta;
+    if (!isInt<26>(value))
+      error("PowerPC REL24 relocation out of range");
+    if (value & 3)
+      error("PowerPC REL24 relocation is not four-byte aligned");
+    applyPPCAddr24(off, value, isLE);
+    break;
+  }
+  case IMAGE_REL_PPC_REL14: {
+    uint32_t inst = readPPC32(off, isLE);
+    int64_t sectionStart =
+        static_cast<int64_t>(p) - static_cast<int64_t>(rel.VirtualAddress);
+    int64_t encoded = SignExtend64<16>(inst & 0x0000fffc);
+    int64_t delta = static_cast<int64_t>(s) - sectionStart;
+    int64_t value = fNeg ? encoded - delta : encoded + delta;
+    if (!isInt<16>(value))
+      error("PowerPC REL14 relocation out of range");
+    if (value & 3)
+      error("PowerPC REL14 relocation is not four-byte aligned");
+    inst = applyBranchHint(inst, value);
+    writePPC32(off, (inst & 0xffff0003) | (value & 0x0000fffc), isLE);
+    break;
+  }
+  case IMAGE_REL_PPC_TOCREL16:
+  case IMAGE_REL_PPC_TOCREL14:
+    if (std::optional<uint64_t> tocRVA = getPPCTocRVA(&sec)) {
+      uint64_t targetRVA = s;
+      if (!(rel.Type & IMAGE_REL_PPC_TOCDEFN)) {
+        auto it = sym ? ctx.ppcTocOffsets.find(sym) : ctx.ppcTocOffsets.end();
+        if (!ctx.ppcTocChunk || it == ctx.ppcTocOffsets.end()) {
+          error("missing PowerPC synthesized TOC entry in " +
+                toString(sec.file));
+          break;
+        }
+        targetRVA = ctx.ppcTocChunk->getRVA() + it->second;
+      }
+      int64_t ibToc =
+          static_cast<int64_t>(targetRVA) - static_cast<int64_t>(*tocRVA);
+      int64_t addend =
+          type == IMAGE_REL_PPC_TOCREL16
+              ? SignExtend64<16>(readPPC16(off, isLE))
+              : SignExtend64<16>(readPPC32(off, isLE) & 0x0000fffc);
+      int64_t v = fNeg ? addend - ibToc : addend + ibToc;
+      if (!isInt<16>(v)) {
+        error("PowerPC TOC-relative relocation out of range in " +
+              toString(sec.file));
+        break;
+      }
+      if (type == IMAGE_REL_PPC_TOCREL14) {
+        if (v & 3) {
+          error("PowerPC TOCREL14 relocation is not four-byte aligned in " +
+                toString(sec.file));
+          break;
+        }
+        applyPPCAddr14(off, v, isLE);
+      } else {
+        applyPPCImm16(off, v, isLE);
+      }
+    }
+    break;
+  case IMAGE_REL_PPC_REFHI: {
+    if (checkNegRelocatable()) {
+      uint64_t addend =
+          (uint64_t(SignExtend64<16>(readPPC16(off, isLE))) << 16) +
+          uint64_t(target.getPairAddend(sec, rel));
+      uint64_t v = fNeg ? addend - va : addend + va;
+      applyPPCImm16(off, ((v + 0x8000) >> 16) & 0xffff, isLE);
+    }
+    break;
+  }
+  case IMAGE_REL_PPC_REFLO:
+    if (checkNegRelocatable()) {
+      uint64_t addend = SignExtend64<16>(readPPC16(off, isLE));
+      uint64_t v = fNeg ? addend - va : addend + va;
+      applyPPCImm16(off, v & 0xffff, isLE);
+    }
+    break;
+  case IMAGE_REL_PPC_SECTION:
+    applySecIdx(off, os, ctx.outputSections.size());
+    break;
+  case IMAGE_REL_PPC_SECREL:
+    applySecRel(&sec, off, os, s);
+    break;
+  case IMAGE_REL_PPC_SECREL16:
+    if (checkSecRel(&sec, os)) {
+      int64_t secRel = static_cast<int64_t>(s - os->getRVA());
+      int64_t addend = SignExtend64<16>(readPPC16(off, isLE));
+      int64_t v = fNeg ? addend - secRel : addend + secRel;
+      if (!isInt<16>(v))
+        error("PowerPC SECREL16 relocation out of range in " +
+              toString(sec.file));
+      applyPPCImm16(off, v & 0xffff, isLE);
+    }
+    break;
+  case IMAGE_REL_PPC_SECRELLO:
+    if (checkSecRel(&sec, os)) {
+      uint64_t secRel = s - os->getRVA();
+      uint64_t addend = SignExtend64<16>(readPPC16(off, isLE));
+      uint64_t v = fNeg ? addend - secRel : addend + secRel;
+      applyPPCImm16(off, v & 0xffff, isLE);
+    }
+    break;
+  case IMAGE_REL_PPC_SECRELHI:
+    if (checkSecRel(&sec, os)) {
+      uint64_t secRel = s - os->getRVA();
+      uint64_t addend =
+          (uint64_t(SignExtend64<16>(readPPC16(off, isLE))) << 16) +
+          uint64_t(target.getPairAddend(sec, rel));
+      uint64_t v = fNeg ? addend - secRel : addend + secRel;
+      applyPPCImm16(off, ((v + 0x8000) >> 16) & 0xffff, isLE);
+    }
+    break;
+  default:
+    error("unsupported relocation type 0x" + Twine::utohexstr(rel.Type) +
+          " in " + toString(sec.file));
+  }
+}
+
+static std::optional<BaserelInfo>
+getBaserelPPC(COFFLinkerContext &ctx, const TargetInfo &target,
+              const SectionChunk &sec, const coff_relocation &rel,
+              uint64_t targetRVA, std::optional<uint16_t> relocationValue) {
+  if (rel.Type & IMAGE_REL_PPC_NEG)
+    return std::nullopt;
+  switch (rel.Type & IMAGE_REL_PPC_TYPEMASK) {
+  case IMAGE_REL_PPC_ADDR64:
+    return BaserelInfo{rel.VirtualAddress, IMAGE_REL_BASED_DIR64};
+  case IMAGE_REL_PPC_ADDR32:
+    return BaserelInfo{rel.VirtualAddress, IMAGE_REL_BASED_HIGHLOW};
+  case IMAGE_REL_PPC_REFHI: {
+    if (!relocationValue)
+      return std::nullopt;
+    uint64_t v = targetRVA + ctx.config.imageBase +
+                 (uint64_t(SignExtend64<16>(*relocationValue)) << 16) +
+                 target.getPairAddend(sec, rel);
+    return BaserelInfo{rel.VirtualAddress, IMAGE_REL_BASED_HIGHADJ,
+                       uint16_t(v & 0xffff)};
+  }
+  case IMAGE_REL_PPC_REFLO:
+  case IMAGE_REL_PPC_ADDR16:
+    return BaserelInfo{rel.VirtualAddress, IMAGE_REL_BASED_LOW};
+  default:
+    return std::nullopt;
+  }
+}
+
+class PPCTargetInfo final : public TargetInfo {
+public:
+  using TargetInfo::TargetInfo;
+
+  bool isMetadataRelocation(const coff_relocation &rel) const override {
+    uint16_t type = rel.Type & IMAGE_REL_PPC_TYPEMASK;
+    return type == IMAGE_REL_PPC_PAIR || type == IMAGE_REL_PPC_IMGLUE;
+  }
+
+  bool isAddendRelocation(const coff_relocation &rel) const override {
+    return (rel.Type & IMAGE_REL_PPC_TYPEMASK) == IMAGE_REL_PPC_PAIR;
+  }
+
+  int64_t getPairAddend(const SectionChunk &sec,
+                        const coff_relocation &rel) const override {
+    assert((rel.Type & IMAGE_REL_PPC_TYPEMASK) == IMAGE_REL_PPC_REFHI ||
+           (rel.Type & IMAGE_REL_PPC_TYPEMASK) == IMAGE_REL_PPC_SECRELHI);
+    ArrayRef<coff_relocation> relocs = sec.getRelocs();
+    const coff_relocation *next = &rel + 1;
+    if (&rel < relocs.data() || next >= relocs.end() ||
+        (next->Type & IMAGE_REL_PPC_TYPEMASK) != IMAGE_REL_PPC_PAIR) {
+      error("PowerPC HI16 relocation without matching PAIR relocation in " +
+            toString(sec.file));
+      return 0;
+    }
+    return SignExtend64<16>(next->SymbolTableIndex & 0xffff);
+  }
+
+  void applyRelocation(const SectionChunk &sec, uint8_t *off,
+                       const coff_relocation &rel, OutputSection *os,
+                       uint64_t s, uint64_t p) const override {
+    applyRelPPC(ctx, *this, sec, off, rel, os, s, p, ctx.config.imageBase);
+  }
+
+  std::optional<BaserelInfo>
+  getBaserel(const SectionChunk &sec, const coff_relocation &rel,
+             uint64_t targetRVA,
+             std::optional<uint16_t> relocationValue) const override {
+    return getBaserelPPC(ctx, *this, sec, rel, targetRVA, relocationValue);
+  }
+};
+
 } // namespace
 
 std::unique_ptr<TargetInfo> createTargetInfo(COFFLinkerContext &ctx,
@@ -950,6 +1307,8 @@ std::unique_ptr<TargetInfo> createTargetInfo(COFFLinkerContext &ctx,
     return std::make_unique<ARM64TargetInfo>(ctx);
   case IMAGE_FILE_MACHINE_R4000:
     return std::make_unique<MIPSTargetInfo>(ctx);
+  case IMAGE_FILE_MACHINE_POWERPC:
+    return std::make_unique<PPCTargetInfo>(ctx);
   default:
     llvm_unreachable("unknown machine type");
   }

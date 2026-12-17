@@ -1,0 +1,108 @@
+# REQUIRES: ppc
+# RUN: split-file %s %t
+# RUN: llvm-mc -triple=powerpcle-pc-windows -filetype=obj %t/big.s -o %t/big.obj
+# RUN: yaml2obj %t/stub.yaml -o %t/stub.obj
+# RUN: yaml2obj %t/tocd.yaml -o %t/tocd.obj
+
+# Without .tocd: even with 128 KB of .rdata, PPCTocChunk and .idata$5 are placed
+# contiguously at the start of .rdata so both [toc] and [tocv] __imp_ accesses
+# stay within the signed 16-bit TOC window.
+# RUN: lld-link /machine:ppc /entry:entry_fn /subsystem:console /nodefaultlib \
+# RUN:   /base:0x00400000 /out:%t/no-tocd.exe %t/big.obj %t/stub.obj
+# RUN: llvm-objdump -d --no-show-raw-insn %t/no-tocd.exe | \
+# RUN:   FileCheck %s --check-prefix=NO-TOCD
+
+# With .tocd and /align:131072 (128 KB section alignment): PPCTocChunk, .tocd,
+# and .idata$5 are all placed contiguously in .tocd, keeping [toc], [tocv] .tocd,
+# and [tocv] __imp_ accesses within the 64 KB TOC window.
+# RUN: lld-link /machine:ppc /entry:entry_fn /subsystem:console /nodefaultlib \
+# RUN:   /base:0x00400000 /align:131072 /out:%t/with-tocd.exe \
+# RUN:   %t/big.obj %t/stub.obj %t/tocd.obj
+# RUN: llvm-objdump -d --no-show-raw-insn %t/with-tocd.exe | \
+# RUN:   FileCheck %s --check-prefix=WITH-TOCD
+
+# NO-TOCD: lwz 3, -32768(2)
+# NO-TOCD: lwz 11, -32764(2)
+
+# WITH-TOCD: lwz 3, -32768(2)
+# WITH-TOCD: lwz 11, -32756(2)
+
+#--- big.s
+.text
+.globl ..entry_fn
+..entry_fn:
+  blr
+
+.section .rdata,"dr"
+.globl entry_fn
+entry_fn:
+  .long ..entry_fn
+  .long .toc
+.globl big_blob
+big_blob:
+  .space 0x20000
+.globl ext_data
+ext_data:
+  .long 0x12345678
+
+#--- stub.yaml
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_POWERPC
+  Characteristics: []
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    # lwz r3, [toc]ext_data(r2); lwz r11, [tocv]__imp_extfn(r2); blr
+    SectionData:     00006280000062812000804e
+    Relocations:
+      - VirtualAddress:  0
+        SymbolName:      ext_data
+        Type:            8 # IMAGE_REL_PPC_TOCREL16
+      - VirtualAddress:  4
+        SymbolName:      __imp_extfn
+        Type:            2056 # IMAGE_REL_PPC_TOCREL16 | IMAGE_REL_PPC_TOCDEFN
+  - Name:            .idata$5
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE ]
+    Alignment:       4
+    SectionData:     00000000
+symbols:
+  - Name:            ..stub_fn
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            __imp_extfn
+    Value:           0
+    SectionNumber:   2
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            ext_data
+    Value:           0
+    SectionNumber:   0
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...
+
+#--- tocd.yaml
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_POWERPC
+  Characteristics: []
+sections:
+  - Name:            .tocd
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE ]
+    Alignment:       8
+    SectionData:     78563412
+symbols:
+  - Name:            toc_var
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...

@@ -90,6 +90,9 @@ void applyArm64Imm(uint8_t *off, uint64_t imm, uint32_t rangeLimit);
 void applyArm64Ldr(uint8_t *off, uint64_t imm);
 void applyArm64Branch26(uint8_t *off, int64_t v);
 
+void writePPC32(uint8_t *off, uint32_t v, bool isLE);
+void applyPPCImm16(uint8_t *off, uint16_t v, bool isLE);
+
 } // namespace lld::coff
 
 #endif

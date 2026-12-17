@@ -1063,8 +1063,16 @@ MachineTypes ObjFile::getMachineType() const {
 }
 
 ArrayRef<uint8_t> ObjFile::getDebugSection(StringRef secName) {
-  if (SectionChunk *sec = SectionChunk::findByName(debugChunks, secName))
+  if (SectionChunk *sec = SectionChunk::findByName(debugChunks, secName)) {
+    ArrayRef<uint8_t> contents = sec->getContents();
+    // Legacy PowerPC COFF libraries may carry CodeView C7 streams (signature 1)
+    // which LLD does not consume; skip them quietly during linking.
+    if (getMachineType() == IMAGE_FILE_MACHINE_POWERPC &&
+        contents.size() >= sizeof(uint32_t) &&
+        support::endian::read32le(contents.data()) == 1)
+      return {};
     return sec->consumeDebugMagic();
+  }
   return {};
 }
 
@@ -1373,6 +1381,8 @@ ImportThunkChunk *ImportFile::makeImportThunk() {
     return make<ImportThunkChunkARM>(symtab.ctx, impSym);
   case IMAGE_FILE_MACHINE_R4000:
     return make<ImportThunkChunkMIPS>(symtab.ctx, impSym);
+  case IMAGE_FILE_MACHINE_POWERPC:
+    return make<ImportThunkChunkPPC>(symtab.ctx, impSym);
   }
   llvm_unreachable("unknown machine type");
 }
@@ -1464,7 +1474,24 @@ void ImportFile::parse() {
   // address pointed by the __imp_ symbol. (This allows you to call
   // DLL functions just like regular non-DLL functions.)
   if (isCode) {
-    if (!symtab.isEC()) {
+    if (hdr->Machine == IMAGE_FILE_MACHINE_POWERPC) {
+      // Calls reference the "..name" code entry, while "name" denotes the
+      // function descriptor. A member pulled in only for its __imp_ symbol
+      // must not clash with an object that already defines the function:
+      // that definition keeps serving direct calls.
+      auto addThunk = [&](StringRef symName, auto makeChunk) -> Defined * {
+        Symbol *existing = symtab.find(symName);
+        if (existing && isa<Defined>(existing) &&
+            !isa<DefinedImportThunk>(existing))
+          return nullptr;
+        return symtab.addImportThunk(symName, impSym, makeChunk());
+      };
+      thunkSym = addThunk(saver().save(".." + name),
+                          [&]() { return makeImportThunk(); });
+      auxThunkSym = addThunk(name, [&]() {
+        return make<ImportDescriptorChunkPPC>(symtab.ctx, impSym);
+      });
+    } else if (!symtab.isEC()) {
       thunkSym = symtab.addImportThunk(name, impSym, makeImportThunk());
     } else {
       thunkSym = symtab.addImportThunk(
@@ -1606,6 +1633,8 @@ MachineTypes BitcodeFile::getMachineType(const llvm::lto::InputFile *obj) {
     return ARMNT;
   case Triple::mipsel:
     return IMAGE_FILE_MACHINE_R4000;
+  case Triple::ppcle:
+    return IMAGE_FILE_MACHINE_POWERPC;
   case Triple::aarch64:
     return t.isWindowsArm64EC() ? ARM64EC : ARM64;
   default:
