@@ -167,11 +167,14 @@ void *EHScopeStack::pushCleanup(CleanupKind Kind, size_t Size) {
   // terminate (or an MSVC C++ EH noexcept boundary without /EHa) is the current
   // EH scope, we may skip adding any EH cleanup scopes. Under /EHa,
   // asynchronous SEH faults unwind through noexcept frames instead of calling
-  // terminate, so C++ destructor cleanups must be preserved.
-  if ((InnermostEHScope != stable_end() &&
-       find(InnermostEHScope)->getKind() == EHScope::Terminate) ||
-      (InnermostEHScope == stable_end() && CGF->MSVCXXNoexcept &&
-       !CGF->getLangOpts().EHAsynch))
+  // terminate, so C++ destructor cleanups must be preserved. SEH __finally
+  // cleanups must likewise never be elided because SEH faults and longjmp
+  // unwind through noexcept functions.
+  if (!IsSEHFinallyCleanup &&
+      ((InnermostEHScope != stable_end() &&
+        find(InnermostEHScope)->getKind() == EHScope::Terminate) ||
+       (InnermostEHScope == stable_end() && CGF->MSVCXXNoexcept &&
+        !CGF->getLangOpts().EHAsynch)))
     IsEHCleanup = false;
 
   EHCleanupScope *Scope =

@@ -123,7 +123,9 @@ static llvm::Constant *getOpaquePersonalityFn(CodeGenModule &CGM,
 
 static bool useMSVCXXNoexceptMetadata(CodeGenFunction &CGF) {
   const EHPersonality &Personality = getEHPersonality(CGF);
-  if (&Personality == &EHPersonality::MSVC_CxxFrameHandler4)
+  if (&Personality == &EHPersonality::MSVC_CxxFrameHandler4 ||
+      &Personality == &EHPersonality::MSVC_C_specific_handler_noexcept ||
+      &Personality == &EHPersonality::MSVC_except_handler_noexcept)
     return true;
   if (&Personality == &EHPersonality::MSVC_CxxFrameHandler3) {
     const llvm::Triple &TT = CGF.getTarget().getTriple();
@@ -427,8 +429,9 @@ void CodeGenFunction::EmitStartEHSpec(const Decl *D) {
       return;
     // noexcept functions are simple terminate scopes. Under -EHa, a terminate
     // cleanuppad would wrongly intercept asynchronous hardware faults, so only
-    // enforce noexcept via FuncInfo3/FuncInfo4 NoExcept metadata (which only
-    // terminates on C++ exceptions and lets SEH faults unwind to outer frames).
+    // enforce noexcept via FuncInfo3/FuncInfo4 NoExcept metadata or MSVC's
+    // noexcept SEH personalities (which only terminate on C++ exceptions and
+    // let SEH faults unwind to outer frames).
     if (!getLangOpts().EHAsynch || useMSVCXXNoexceptMetadata(*this))
       beginNoexceptScope(*this);
   }

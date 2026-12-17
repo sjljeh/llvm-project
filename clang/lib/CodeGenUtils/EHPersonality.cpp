@@ -39,8 +39,12 @@ const EHPersonality EHPersonality::GNUstep_ObjC = {
     "__gnustep_objc_personality_v0", nullptr};
 const EHPersonality EHPersonality::MSVC_except_handler = {"_except_handler3",
                                                           nullptr};
+const EHPersonality EHPersonality::MSVC_except_handler_noexcept = {
+    "_except_handler3_noexcept", nullptr};
 const EHPersonality EHPersonality::MSVC_C_specific_handler = {
     "__C_specific_handler", nullptr};
+const EHPersonality EHPersonality::MSVC_C_specific_handler_noexcept = {
+    "__C_specific_handler_noexcept", nullptr};
 const EHPersonality EHPersonality::MSVC_CxxFrameHandler3 = {
     "__CxxFrameHandler3", nullptr};
 const EHPersonality EHPersonality::MSVC_CxxFrameHandler4 = {
@@ -161,10 +165,38 @@ static const EHPersonality &getObjCXXPersonality(const TargetInfo &Target,
   llvm_unreachable("bad runtime kind");
 }
 
-static const EHPersonality &getSEHPersonalityMSVC(const llvm::Triple &T) {
+static bool isMSVCSEHNoexceptFunction(const TargetInfo &Target,
+                                      const LangOptions &LangOpts,
+                                      const FunctionDecl *FD) {
+  if (!FD || !LangOpts.CXXExceptions)
+    return false;
+  const llvm::Triple &T = Target.getTriple();
+  if (!T.isWindowsMSVCEnvironment())
+    return false;
+  if (!T.isX86() && !T.isAArch64() && !T.isARM() && !T.isThumb())
+    return false;
+  if (LangOpts.isCompatibleWithMSVC() &&
+      !LangOpts.isCompatibleWithMSVC(LangOptions::MSVC2017))
+    return false;
+  const auto *Proto = FD->getType()->getAs<FunctionProtoType>();
+  if (!Proto || Proto->canThrow() != CT_Cannot)
+    return false;
+  ExceptionSpecificationType EST = Proto->getExceptionSpecType();
+  if (EST == EST_NoThrow || (EST == EST_DynamicNone && !LangOpts.CPlusPlus17))
+    return false;
+  return true;
+}
+
+static const EHPersonality &getSEHPersonalityMSVC(const TargetInfo &Target,
+                                                  const LangOptions &LangOpts,
+                                                  const FunctionDecl *FD) {
+  const llvm::Triple &T = Target.getTriple();
+  bool Noexcept = isMSVCSEHNoexceptFunction(Target, LangOpts, FD);
   if (T.getArch() == llvm::Triple::x86)
-    return EHPersonality::MSVC_except_handler;
-  return EHPersonality::MSVC_C_specific_handler;
+    return Noexcept ? EHPersonality::MSVC_except_handler_noexcept
+                    : EHPersonality::MSVC_except_handler;
+  return Noexcept ? EHPersonality::MSVC_C_specific_handler_noexcept
+                  : EHPersonality::MSVC_C_specific_handler;
 }
 
 const EHPersonality &getEHPersonality(const TargetInfo &Target,
@@ -173,7 +205,7 @@ const EHPersonality &getEHPersonality(const TargetInfo &Target,
                                       const FunctionDecl *FD) {
   // Functions using SEH get an SEH personality.
   if (FD && FD->usesSEHTry())
-    return getSEHPersonalityMSVC(Target.getTriple());
+    return getSEHPersonalityMSVC(Target, LangOpts, FD);
 
   if (LangOpts.ObjC)
     return LangOpts.CPlusPlus ? getObjCXXPersonality(Target, CGOpts, LangOpts)
