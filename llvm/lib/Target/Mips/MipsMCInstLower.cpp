@@ -123,6 +123,12 @@ MCOperand MipsMCInstLower::LowerSymbolOperand(const MachineOperand &MO,
   case MipsII::MO_CALL_LO16:
     TargetKind = Mips::S_CALL_LO16;
     break;
+  case MipsII::MO_SECREL_HI:
+    TargetKind = Mips::S_SECREL_HI;
+    break;
+  case MipsII::MO_SECREL_LO:
+    TargetKind = Mips::S_SECREL_LO;
+    break;
   case MipsII::MO_JALR:
     return MCOperand();
   }

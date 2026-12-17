@@ -5,6 +5,7 @@ define void @f() {
 ; MIPSEL:       # %bb.0: # %entry
 ; MIPSEL-NEXT:    addiu $sp, $sp, -24
 ; MIPSEL-NEXT:    sw $ra, 20($sp)
+; MIPSEL-NEXT:    .seh_endprologue
 ; MIPSEL-NEXT:    jal LeaveFoo
 ; MIPSEL-NEXT:    nop
 ; MIPSEL-NEXT:    jal LocalBar

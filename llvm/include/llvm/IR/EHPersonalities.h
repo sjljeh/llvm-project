@@ -152,6 +152,13 @@ inline bool isNoOpWithoutInvoke(EHPersonality Pers) {
 /// when the callee can throw, so this inspects the callee as well.
 LLVM_ABI bool mayThrowInMSVCXXNoexcept(const CallBase &CB);
 
+/// Return true if \p Name is the original MSVC C++ personality used by
+/// Windows NT 4.0 on Alpha, MIPS, and PowerPC (__CxxFrameHandler on MIPS and
+/// PowerPC, _CxxFrameHandler on Alpha).
+inline bool isLegacyMSVCCXXPersonalityName(StringRef Name) {
+  return Name == "__CxxFrameHandler" || Name == "_CxxFrameHandler";
+}
+
 LLVM_ABI bool canSimplifyInvokeNoUnwind(const Function *F);
 
 typedef TinyPtrVector<BasicBlock *> ColorVector;

@@ -302,6 +302,12 @@ public:
     return CurrentWinFrameInfo && !CurrentWinFrameInfo->End;
   }
 
+  void setCurrentWinEHHandlerDataSymbol(MCSymbol *Symbol) {
+    assert(CurrentWinFrameInfo && !CurrentWinFrameInfo->End &&
+           "missing active WinEH frame");
+    CurrentWinFrameInfo->Symbol = Symbol;
+  }
+
   MCStreamer(const MCStreamer &) = delete;
   MCStreamer &operator=(const MCStreamer &) = delete;
   virtual ~MCStreamer();

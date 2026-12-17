@@ -13,6 +13,7 @@
 
 #include "MipsSERegisterInfo.h"
 #include "Mips.h"
+#include "MipsFrameLowering.h"
 #include "MipsMachineFunction.h"
 #include "MipsSEInstrInfo.h"
 #include "MipsSubtarget.h"
@@ -22,6 +23,7 @@
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/TargetFrameLowering.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
+#include "llvm/CodeGen/WinEHFuncInfo.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Type.h"
 #include "llvm/Support/Debug.h"
@@ -166,18 +168,35 @@ void MipsSERegisterInfo::eliminateFI(MachineBasicBlock::iterator II,
   // getFrameRegister() returns.
   unsigned FrameReg;
 
+  const auto *TFI = static_cast<const MipsFrameLowering *>(
+      MF.getSubtarget().getFrameLowering());
+
   if ((FrameIndex >= MinCSFI && FrameIndex <= MaxCSFI) || EhDataRegFI ||
       IsISRRegFI)
     FrameReg = ABI.GetStackPtr();
   else if (RegInfo->hasStackRealignment(MF)) {
-    if (MFI.hasVarSizedObjects() && !MFI.isFixedObjectIndex(FrameIndex))
+    // In a realigned frame, fixed objects (incoming args, CatchObj, UnwindHelp)
+    // stay at unaligned CFA offsets addressed from $fp, whereas non-fixed
+    // locals and Windows llvm.localaddress (CFA & -MaxAlign) are addressed from
+    // the aligned base ($s7 when hasBP, else $sp).
+    bool IsLocalAddr = FrameIndex == MipsFI->getWinEHLocalAddressFI();
+    if (TFI->hasBP(MF) && (!MFI.isFixedObjectIndex(FrameIndex) || IsLocalAddr))
       FrameReg = ABI.GetBasePtr();
-    else if (MFI.isFixedObjectIndex(FrameIndex))
+    else if (MFI.isFixedObjectIndex(FrameIndex) && !IsLocalAddr)
       FrameReg = getFrameRegister(MF);
     else
       FrameReg = ABI.GetStackPtr();
   } else
     FrameReg = getFrameRegister(MF);
+
+  bool IsWinEHFunclet = false;
+  if (MF.hasEHFunclets() &&
+      MF.getSubtarget<MipsSubtarget>().getTargetTriple().isOSWindows()) {
+    const auto &Scopes = MF.getWinEHFuncInfo()->EHScopeMembership;
+    auto ScopeIt = Scopes.find(MI.getParent());
+    IsWinEHFunclet =
+        ScopeIt != Scopes.end() && ScopeIt->second != MF.front().getNumber();
+  }
 
   // Calculate final offset.
   // - There is no need to change the offset if the frame object is one of the
@@ -189,7 +208,19 @@ void MipsSERegisterInfo::eliminateFI(MachineBasicBlock::iterator II,
   bool IsKill = false;
   int64_t Offset;
 
-  Offset = SPOffset + (int64_t)StackSize;
+  Offset = SPOffset;
+  if (uint64_t SaveArea = MipsFI->getWinPrologueSaveAreaSize();
+      SaveArea && MI.getFlag(MachineInstr::FrameSetup) &&
+      FrameIndex >= MinCSFI && FrameIndex <= MaxCSFI)
+    // A callee-saved register spill in a two-step Windows prologue runs
+    // before the second allocation step (see emitPrologue).
+    Offset += (int64_t)SaveArea;
+  else if (!IsWinEHFunclet || FrameReg != ABI.GetFramePtr())
+    Offset += (int64_t)StackSize;
+  else
+    // A funclet's $fp is the parent's NT establisher frame: the incoming $sp
+    // less any first allocation step (see MipsSEFrameLowering::emitPrologue).
+    Offset += (int64_t)MipsFI->getWinPrologueSaveAreaSize();
   Offset += MI.getOperand(OpNo + 1).getImm();
 
   LLVM_DEBUG(errs() << "Offset     : " << Offset << "\n"

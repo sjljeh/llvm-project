@@ -319,7 +319,7 @@ bool MipsInstrInfo::isBranchOffsetInRange(unsigned BranchOpc,
   case Mips::BC1T:
   case Mips::BC1TL:
   case Mips::BEQ:     case Mips::BEQ64:
-  case Mips::BEQL:
+  case Mips::BEQL:    case Mips::BEQL64:
   case Mips::BGEZ:    case Mips::BGEZ64:
   case Mips::BGEZL:
   case Mips::BGEZAL:
@@ -1041,9 +1041,19 @@ MipsInstrInfo::getSerializableDirectMachineOperandTargetFlags() const {
     {MO_GOT_LO16,     "mips-got-lo16"},
     {MO_CALL_HI16,    "mips-call-hi16"},
     {MO_CALL_LO16,    "mips-call-lo16"},
-    {MO_JALR,         "mips-jalr"}
+    {MO_JALR,         "mips-jalr"},
+    {MO_SECREL_HI,    "mips-secrel-hi"},
+    {MO_SECREL_LO,    "mips-secrel-lo"}
   };
  return ArrayRef(Flags);
+}
+
+bool MipsInstrInfo::isSchedulingBoundary(const MachineInstr &MI,
+                                         const MachineBasicBlock *MBB,
+                                         const MachineFunction &MF) const {
+  if (MI.getOpcode() == Mips::SEH_PrologEnd)
+    return true;
+  return TargetInstrInfo::isSchedulingBoundary(MI, MBB, MF);
 }
 
 std::optional<ParamLoadedValue>
