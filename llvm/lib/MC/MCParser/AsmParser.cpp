@@ -592,7 +592,8 @@ private:
   bool parseDirectiveSet(StringRef IDVal, AssignmentKind Kind);
   bool parseDirectiveOrg(); // ".org"
   // ".align{,32}", ".p2align{,w,l}"
-  bool parseDirectiveAlign(bool IsPow2, uint8_t ValueSize);
+  bool parseDirectiveAlign(bool IsPow2, uint8_t ValueSize,
+                           bool IsAlignDirective = false);
   bool parseDirectivePrefAlign();
 
   // ".file", ".line", ".loc", ".loc_label", ".stabs"
@@ -1710,6 +1711,12 @@ static unsigned getGNUBinOpPrecedence(const MCAsmInfo &MAI,
 
 unsigned AsmParser::getBinOpPrecedence(AsmToken::TokenKind K,
                                        MCBinaryExpr::Opcode &Kind) {
+  if (getTargetParser().useSingleAngleBracketShiftOperators()) {
+    if (K == AsmToken::Less)
+      K = AsmToken::LessLess;
+    else if (K == AsmToken::Greater)
+      K = AsmToken::GreaterGreater;
+  }
   bool ShouldUseLogicalShr = MAI.shouldUseLogicalShr();
   return IsDarwin ? getDarwinBinOpPrecedence(K, Kind, ShouldUseLogicalShr)
                   : getGNUBinOpPrecedence(MAI, K, Kind, ShouldUseLogicalShr);
@@ -2167,7 +2174,8 @@ bool AsmParser::parseStatement(ParseStatementInfo &Info,
       return parseDirectiveRealValue(IDVal, APFloat::IEEEdouble());
     case DK_ALIGN: {
       bool IsPow2 = !getContext().getAsmInfo().getAlignmentIsInBytes();
-      return parseDirectiveAlign(IsPow2, /*ExprSize=*/1);
+      return parseDirectiveAlign(IsPow2, /*ExprSize=*/1,
+                                 /*IsAlignDirective=*/true);
     }
     case DK_ALIGN32: {
       bool IsPow2 = !getContext().getAsmInfo().getAlignmentIsInBytes();
@@ -3467,10 +3475,34 @@ bool AsmParser::parseDirectiveReloc(SMLoc DirectiveLoc) {
 bool AsmParser::parseDirectiveValue(StringRef IDVal, unsigned Size) {
   uint64_t StructSize = 0;
   auto parseOp = [&]() -> bool {
+    if (StructOffset && Size == 1 && IDVal == ".byte" &&
+        getTargetParser().usePASMAlignDirective() &&
+        getLexer().is(AsmToken::String)) {
+      std::string Data;
+      SMLoc StrLoc = getTok().getLoc();
+      if (parseEscapedString(Data))
+        return true;
+      if (Data.size() > uint64_t(std::numeric_limits<int64_t>::max()) - StructSize)
+        return Error(StrLoc, "'.struct' offset overflow");
+      StructSize += Data.size();
+      return false;
+    }
+
     const MCExpr *Value;
     SMLoc ExprLoc = getLexer().getLoc();
-    if ((!StructOffset && checkForValidSection()) ||
-        getTargetParser().parseDataExpr(Value))
+    if (!StructOffset && checkForValidSection())
+      return true;
+
+    if (!StructOffset) {
+      ParseStatus Result =
+          getTargetParser().tryParseDataDirectiveOperand(IDVal, Size);
+      if (Result.isSuccess())
+        return false;
+      if (Result.isFailure())
+        return true;
+    }
+
+    if (getTargetParser().parseDataExpr(Value))
       return true;
 
     if (StructOffset) {
@@ -3483,6 +3515,13 @@ bool AsmParser::parseDirectiveValue(StringRef IDVal, unsigned Size) {
       StructSize += Size;
       return false;
     }
+
+    ParseStatus Result =
+        getTargetParser().tryEmitDataDirectiveValue(Value, Size, ExprLoc);
+    if (Result.isSuccess())
+      return false;
+    if (Result.isFailure())
+      return true;
 
     // Special case constant expressions to match code generator.
     if (const MCConstantExpr *MCE = dyn_cast<MCConstantExpr>(Value)) {
@@ -3804,7 +3843,8 @@ bool AsmParser::parseDirectiveOrg() {
 
 /// parseDirectiveAlign
 ///  ::= {.align, ...} expression [ , expression [ , expression ]]
-bool AsmParser::parseDirectiveAlign(bool IsPow2, uint8_t ValueSize) {
+bool AsmParser::parseDirectiveAlign(bool IsPow2, uint8_t ValueSize,
+                                    bool IsAlignDirective) {
   SMLoc AlignmentLoc = getLexer().getLoc();
   int64_t Alignment;
   SMLoc MaxBytesLoc;
@@ -3812,10 +3852,14 @@ bool AsmParser::parseDirectiveAlign(bool IsPow2, uint8_t ValueSize) {
   int64_t FillExpr = 0;
   int64_t MaxBytesToFill = 0;
   SMLoc FillExprLoc;
+  bool IsPASMAlign =
+      IsAlignDirective && getTargetParser().usePASMAlignDirective();
 
   auto parseAlign = [&]() -> bool {
     if (parseAbsoluteExpression(Alignment))
       return true;
+    if (IsPASMAlign)
+      return parseEOL();
     if (parseOptionalToken(AsmToken::Comma)) {
       // The fill expression can be omitted while specifying a maximum number of
       // alignment bytes, e.g:
@@ -3847,6 +3891,12 @@ bool AsmParser::parseDirectiveAlign(bool IsPow2, uint8_t ValueSize) {
   bool ReturnVal = false;
 
   // Compute alignment in bytes.
+  if (IsPASMAlign && (Alignment < 0 || Alignment > 31)) {
+    ReturnVal |=
+        Error(AlignmentLoc, "expected alignment exponent between 0 and 31");
+    Alignment = std::clamp<int64_t>(Alignment, 0, 31);
+  }
+  int64_t AlignmentExponent = Alignment;
   if (IsPow2) {
     if (Alignment < 0 || Alignment >= 32) {
       ReturnVal |= Error(AlignmentLoc, "invalid alignment value");
@@ -3900,7 +3950,13 @@ bool AsmParser::parseDirectiveAlign(bool IsPow2, uint8_t ValueSize) {
     return ReturnVal;
   }
 
-  const MCSection *Section = getStreamer().getCurrentSectionOnly();
+  if (IsPASMAlign && getStreamer().hasRawTextSupport()) {
+    getStreamer().emitRawText(
+        (Twine("\t.align\t") + Twine(AlignmentExponent)).str());
+    return ReturnVal;
+  }
+
+  MCSection *Section = getStreamer().getCurrentSectionOnly();
   assert(Section && "must have section to emit alignment");
 
   if (HasFillExpr && FillExpr != 0 && Section->isBssSection()) {
@@ -3910,9 +3966,11 @@ bool AsmParser::parseDirectiveAlign(bool IsPow2, uint8_t ValueSize) {
     FillExpr = 0;
   }
 
+  Align SectionAlignment = Section->getAlign();
+
   // Check whether we should use optimal code alignment for this .align
   // directive.
-  if (Section->isText() && !HasFillExpr) {
+  if (!IsPASMAlign && Section->isText() && !HasFillExpr) {
     getStreamer().emitCodeAlignment(Align(Alignment),
                                     getTargetParser().getSTI(), MaxBytesToFill);
   } else {
@@ -3920,6 +3978,8 @@ bool AsmParser::parseDirectiveAlign(bool IsPow2, uint8_t ValueSize) {
     getStreamer().emitValueToAlignment(Align(Alignment), FillExpr, ValueSize,
                                        MaxBytesToFill);
   }
+  if (IsPASMAlign)
+    Section->setAlignment(SectionAlignment);
 
   return ReturnVal;
 }

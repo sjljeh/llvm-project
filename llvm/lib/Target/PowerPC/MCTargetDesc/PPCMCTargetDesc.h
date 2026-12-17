@@ -20,16 +20,20 @@
 #include "llvm/Support/MathExtras.h"
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 namespace llvm {
 
 class MCAsmBackend;
 class MCCodeEmitter;
 class MCContext;
+class MCFragment;
 class MCInstrDesc;
 class MCInstrInfo;
+class MCObjectWriter;
 class MCObjectTargetWriter;
 class MCRegisterInfo;
+class MCStreamer;
 class MCSubtargetInfo;
 class MCTargetOptions;
 class Target;
@@ -50,7 +54,21 @@ const char *stripRegisterPrefix(const char *RegName);
 MCRegister getRegNumForOperand(const MCInstrDesc &Desc, MCRegister Reg,
                                unsigned OpNo);
 
+void markBigEndianFixup(MCAsmBackend &MAB, const MCFragment *F,
+                        uint32_t Offset);
+void markPASMBranchHint(MCAsmBackend &MAB, const MCFragment *F,
+                        uint32_t Offset, bool IsTaken);
+std::optional<bool> getPASMBranchHint(const MCAsmBackend &MAB,
+                                      uint32_t Offset);
+void setPPCWinCOFFBigEndian(MCStreamer &S, bool IsBigEndian);
+void setPPCWinCOFFPendingBranchHint(MCStreamer &S,
+                                    std::optional<bool> IsTaken);
+
 } // namespace PPC
+
+namespace PPC_MC {
+void initLLVMToCVRegMapping(MCRegisterInfo *MRI);
+} // namespace PPC_MC
 
 MCCodeEmitter *createPPCMCCodeEmitter(const MCInstrInfo &MCII,
                                       MCContext &Ctx);
@@ -65,6 +83,13 @@ std::unique_ptr<MCObjectTargetWriter> createPPCELFObjectWriter(bool Is64Bit,
 
 /// Construct a PPC XCOFF object writer.
 std::unique_ptr<MCObjectTargetWriter> createPPCXCOFFObjectWriter(bool Is64Bit);
+
+std::unique_ptr<MCObjectTargetWriter> createPPCWinCOFFObjectWriter();
+
+MCStreamer *createPPCWinCOFFStreamer(MCContext &C,
+                                     std::unique_ptr<MCAsmBackend> &&AB,
+                                     std::unique_ptr<MCObjectWriter> &&OW,
+                                     std::unique_ptr<MCCodeEmitter> &&CE);
 
 /// Returns true iff Val consists of one contiguous run of 1s with any number of
 /// 0s on either side.  The 1s are allowed to wrap from LSB to MSB, so
