@@ -158,6 +158,9 @@ ARMCOFFMCAsmInfoMicrosoft::ARMCOFFMCAsmInfoMicrosoft(
   MaxInstLength = 6;
 
   initializeAtSpecifiers(atSpecifiers);
+  // CommentString is "@", so use foo(imgrel) instead of foo@imgrel.
+  UseAtForSpecifier = false;
+  UseParensForSpecifier = true;
 
   SpecifierExprPrintFn = printSpecifierExpr;
   SpecifierExprEvaluateFn = [](const MCSpecifierExpr &E, MCValue &Res,
