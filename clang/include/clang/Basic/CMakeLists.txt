@@ -127,6 +127,10 @@ clang_tablegen(BuiltinsHexagon.inc -gen-clang-builtins
   SOURCE BuiltinsHexagon.td
   TARGET ClangBuiltinsHexagon)
 
+clang_tablegen(BuiltinsIA64.inc -gen-clang-builtins
+  SOURCE BuiltinsIA64.td
+  TARGET ClangBuiltinsIA64)
+
 clang_tablegen(BuiltinsNVPTX.inc -gen-clang-builtins
   SOURCE BuiltinsNVPTX.td
   TARGET ClangBuiltinsNVPTX)

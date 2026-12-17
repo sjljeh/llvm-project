@@ -507,7 +507,7 @@ def TargetItaniumCXXABI : TargetSpec {
 
 def TargetMicrosoftCXXABI : TargetArch<["x86", "x86_64", "arm", "thumb",
                                         "aarch64", "ppc", "ppcle", "mips",
-                                        "mipsel", "alpha", "alpha32"]> {
+                                        "mipsel", "alpha", "alpha32", "ia64"]> {
   let CustomCode = [{ Target.getCXXABI().isMicrosoft() }];
 }
 
@@ -518,7 +518,7 @@ def TargetMicrosoftCXXABI : TargetArch<["x86", "x86_64", "arm", "thumb",
 def TargetMicrosoftRecordLayout : TargetArch<["x86", "x86_64", "arm", "thumb",
                                               "aarch64", "ppc", "ppcle",
                                               "mips", "mipsel", "alpha",
-                                              "alpha32",
+                                              "alpha32", "ia64",
                                               "amdgpu", "nvptx",
                                               "nvptx64", "spirv", "spirv32",
                                               "spirv64"]> {

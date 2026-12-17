@@ -7046,11 +7046,12 @@ static bool canPassInRegisters(Sema &S, CXXRecordDecl *D,
     // how we pass large POD types.
 
     // Note: This permits small classes with nontrivial destructors to be
-    // passed in registers, which is non-conforming. On Windows ARM32, MSVC
-    // passes any record with a trivial copy constructor by value (in r0..r3
-    // and/or stack) regardless of size, with the callee destroying it.
+    // passed in registers, which is non-conforming. On Windows ARM32 and IA-64,
+    // MSVC passes any record with a trivial copy constructor by value (in
+    // argument registers and/or stack) regardless of size, with the callee
+    // destroying it.
     const llvm::Triple &TT = S.Context.getTargetInfo().getTriple();
-    if (CopyCtorIsTrivial && (TT.isARM() || TT.isThumb()))
+    if (CopyCtorIsTrivial && (TT.isARM() || TT.isThumb() || TT.isIA64()))
       return true;
     uint64_t TypeSize = TT.isAArch64() ? 128 : 64;
 

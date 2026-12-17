@@ -504,12 +504,24 @@ namespace clang {
   };
   } // namespace AVR
 
+  /// IA64 builtins
+  namespace IA64 {
+  enum {
+    LastTIBuiltin = clang::Builtin::FirstTSBuiltin - 1,
+#define GET_BUILTIN_ENUMERATORS
+#include "clang/Basic/BuiltinsIA64.inc"
+#undef GET_BUILTIN_ENUMERATORS
+    LastTSBuiltin
+  };
+  } // namespace IA64
+
   static constexpr uint64_t LargestBuiltinID = std::max<uint64_t>(
-      {ARM::LastTSBuiltin, AArch64::LastTSBuiltin, BPF::LastTSBuiltin,
-       PPC::LastTSBuiltin, NVPTX::LastTSBuiltin, AMDGPU::LastTSBuiltin,
-       X86::LastTSBuiltin, VE::LastTSBuiltin, RISCV::LastTSBuiltin,
-       Hexagon::LastTSBuiltin, Mips::LastTSBuiltin, XCore::LastTSBuiltin,
-       SystemZ::LastTSBuiltin, WebAssembly::LastTSBuiltin, AVR::LastTSBuiltin});
+      {ARM::LastTSBuiltin, AArch64::LastTSBuiltin, Alpha::LastTSBuiltin,
+       BPF::LastTSBuiltin, PPC::LastTSBuiltin, NVPTX::LastTSBuiltin,
+       AMDGPU::LastTSBuiltin, X86::LastTSBuiltin, VE::LastTSBuiltin,
+       RISCV::LastTSBuiltin, Hexagon::LastTSBuiltin, IA64::LastTSBuiltin,
+       Mips::LastTSBuiltin, XCore::LastTSBuiltin, SystemZ::LastTSBuiltin,
+       WebAssembly::LastTSBuiltin, AVR::LastTSBuiltin});
 
 } // end namespace clang.
 
