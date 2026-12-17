@@ -543,7 +543,8 @@ uint32_t SectionChunk::getSectionNumber() const {
   return s.getIndex() + 1;
 }
 
-CommonChunk::CommonChunk(const COFFSymbolRef s) : live(false), sym(s) {
+CommonChunk::CommonChunk(COFFLinkerContext &ctx, const COFFSymbolRef s)
+    : live(false), ctx(ctx), sym(s) {
   // The value of a common symbol is its size. Align all common symbols smaller
   // than 32 bytes naturally, i.e. round the size up to the next power of two.
   // This is what MSVC link.exe does.
@@ -551,9 +552,21 @@ CommonChunk::CommonChunk(const COFFSymbolRef s) : live(false), sym(s) {
   hasData = false;
 }
 
+bool CommonChunk::isAlphaSmallData() const {
+  return isAnyAlpha(ctx.config.machine) &&
+         ctx.config.alphaGpSize != 0 && sym.getValue() <= ctx.config.alphaGpSize;
+}
+
+StringRef CommonChunk::getSectionName() const {
+  return isAlphaSmallData() ? ".sdata" : ".bss";
+}
+
 uint32_t CommonChunk::getOutputCharacteristics() const {
-  return IMAGE_SCN_CNT_UNINITIALIZED_DATA | IMAGE_SCN_MEM_READ |
-         IMAGE_SCN_MEM_WRITE;
+  uint32_t flags = IMAGE_SCN_CNT_UNINITIALIZED_DATA | IMAGE_SCN_MEM_READ |
+                   IMAGE_SCN_MEM_WRITE;
+  if (isAlphaSmallData())
+    flags |= IMAGE_SCN_GPREL;
+  return flags;
 }
 
 void StringChunk::writeTo(uint8_t *buf) const {
@@ -615,6 +628,44 @@ void ImportThunkChunkARM::writeTo(uint8_t *buf) const {
   memcpy(buf, importThunkARM, sizeof(importThunkARM));
   // Fix mov.w and mov.t operands.
   applyMOV32T(buf, impSymbol->getRVA() + ctx.config.imageBase);
+}
+
+void ImportThunkChunkAlpha::getBaserels(std::vector<Baserel> *res) {
+  uint32_t va = impSymbol->getRVA() + ctx.config.imageBase;
+  res->emplace_back(rva + 0, IMAGE_REL_BASED_HIGHADJ, va & 0xffff);
+  res->emplace_back(rva + 4, IMAGE_REL_BASED_LOW);
+}
+
+void ImportThunkChunkAlpha::writeTo(uint8_t *buf) const {
+  uint32_t va = impSymbol->getRVA() + ctx.config.imageBase;
+  uint16_t hi = ((va + 0x8000) >> 16) & 0xffff;
+  uint16_t lo = va & 0xffff;
+  write32le(buf + 0, 0x277f0000 | hi); // ldah $27, hi(IAT)($31)
+  write32le(buf + 4, 0xa37b0000 | lo); // ldl  $27, lo(IAT)($27)
+  write32le(buf + 8, 0x6bfb0000);      // jmp  $31, ($27), 0
+}
+
+void ImportThunkChunkAlpha64::getBaserels(std::vector<Baserel> *res) {
+  res->emplace_back(rva + 16, IMAGE_REL_BASED_DIR64);
+}
+
+void ImportThunkChunkAlpha64::writeTo(uint8_t *buf) const {
+  uint64_t va = impSymbol->getRVA() + ctx.config.imageBase;
+  write32le(buf + 0, 0xc3600000);  // br   $27, .+4
+  write32le(buf + 4, 0xa77b000c);  // ldq  $27, 12($27)
+  write32le(buf + 8, 0xa77b0000);  // ldq  $27, 0($27)
+  write32le(buf + 12, 0x6bfb0000); // jmp  $31, ($27), 0
+  write64le(buf + 16, va);
+}
+
+int64_t SectionChunk::getAlphaBranchAddend(const coff_relocation &rel) const {
+  assert(isAnyAlpha(getMachine()));
+  assert(rel.Type == IMAGE_REL_ALPHA_BRADDR);
+  ArrayRef<uint8_t> contents = getContents();
+  assert(contents.size() >= sizeof(uint32_t) &&
+         rel.VirtualAddress <= contents.size() - sizeof(uint32_t));
+  uint32_t inst = read32le(contents.data() + rel.VirtualAddress);
+  return SignExtend64<21>(inst & 0x1fffff) * 4;
 }
 
 void ImportThunkChunkMIPS::getBaserels(std::vector<Baserel> *res) {
@@ -782,6 +833,43 @@ void RangeExtensionThunkARM::writeTo(uint8_t *buf) const {
   applyMOV32T(buf, uint32_t(offset));
 }
 
+void RangeExtensionThunkAlpha::getBaserels(std::vector<Baserel> *res) {
+  uint32_t destination =
+      static_cast<uint32_t>(ctx.config.imageBase + target->getRVA() + addend);
+  res->emplace_back(rva + 0, IMAGE_REL_BASED_HIGHADJ, destination & 0xffff);
+  res->emplace_back(rva + 4, IMAGE_REL_BASED_LOW);
+}
+
+void RangeExtensionThunkAlpha::writeTo(uint8_t *buf) const {
+  int64_t destinationRVA = int64_t(target->getRVA()) + addend;
+  if (destinationRVA < 0 || (destinationRVA & 3))
+    error("Alpha range-extension thunk target is invalid or misaligned");
+  uint32_t destination =
+      static_cast<uint32_t>(ctx.config.imageBase + destinationRVA);
+  uint16_t hi = ((destination + 0x8000) >> 16) & 0xffff;
+  uint16_t lo = destination & 0xffff;
+  write32le(buf + 0, 0x279f0000 | hi); // ldah $28, hi(Target)($31)
+  write32le(buf + 4, 0x239c0000 | lo); // lda  $28, lo(Target)($28)
+  write32le(buf + 8, 0x6bfc0000);      // jmp  $31, ($28), 0
+  write32le(buf + 12, 0x2ffe0000);     // unop
+}
+
+void RangeExtensionThunkAlpha64::getBaserels(std::vector<Baserel> *res) {
+  res->emplace_back(rva + 16, IMAGE_REL_BASED_DIR64);
+}
+
+void RangeExtensionThunkAlpha64::writeTo(uint8_t *buf) const {
+  int64_t destinationRVA = int64_t(target->getRVA()) + addend;
+  if (destinationRVA < 0 || (destinationRVA & 3))
+    error("Alpha64 range-extension thunk target is invalid or misaligned");
+  uint64_t destination = ctx.config.imageBase + destinationRVA;
+  write32le(buf + 0, 0xc3800000);  // br   $28, .+4
+  write32le(buf + 4, 0xa79c000c);  // ldq  $28, 12($28)
+  write32le(buf + 8, 0x6bfc0000);  // jmp  $31, ($28), 0
+  write32le(buf + 12, 0x2ffe0000); // unop
+  write64le(buf + 16, destination);
+}
+
 size_t RangeExtensionThunkMIPS::getSize() const { return 16; }
 
 static uint32_t getMipsThunkDestination(const COFFLinkerContext &ctx,
@@ -905,6 +993,9 @@ uint16_t getAddr32NBRelocType(MachineTypes machine) {
     return IMAGE_REL_ARM64_ADDR32NB;
   case ARMNT:
     return IMAGE_REL_ARM_ADDR32NB;
+  case IMAGE_FILE_MACHINE_ALPHA:
+  case IMAGE_FILE_MACHINE_ALPHA64:
+    return IMAGE_REL_ALPHA_REFLONGNB;
   case IMAGE_FILE_MACHINE_R4000:
     return IMAGE_REL_MIPS_REFWORDNB;
   case IMAGE_FILE_MACHINE_POWERPC:

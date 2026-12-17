@@ -59,6 +59,7 @@ def export  : P<"export", "Export a function">;
 // No help text because /failifmismatch is not intended to be used by the user.
 def failifmismatch : P<"failifmismatch", "">;
 def filealign : P<"filealign", "Section alignment in the output file">;
+def gpsize : P<"gpsize", "Maximum Alpha64 common symbol size for .sdata">;
 def exportpadmin : F<"exportpadmin">;
 def exportpadmin_opt : P<"exportpadmin",
     "Prepares exported functions in an image for hotpatching">;

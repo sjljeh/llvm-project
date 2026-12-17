@@ -1,0 +1,84 @@
+# RUN: yaml2obj %s -o %t.obj
+# RUN: lld-link /machine:alpha64 /entry:entry /subsystem:native /nodefaultlib \
+# RUN:   /align:4194304 /verbose /out:%t.exe %t.obj 2>&1 | \
+# RUN:   FileCheck %s --check-prefix=VERBOSE
+# RUN: llvm-readobj --sections --hex-dump=.text --hex-dump=.far \
+# RUN:   --coff-basereloc %t.exe | FileCheck %s --check-prefix=LINKED
+
+# Alpha64 emits 24-byte PC-relative indirect-jump thunks (br $28,.+4;
+# ldq $28,12($28); jmp $31,($28),0; unop; .quad target) for overflowing
+# BRADDR relocations. Placing target at .far+4 makes its displacement from
+# the first branch beyond signed 21-word branch reach.
+#
+# The second branch has source addend A=8 encoded as two words in its
+# instruction. It must branch to a separate nearby thunk which jumps to
+# target+8. Both thunks carry DIR64 base relocations for their 64-bit targets.
+
+# VERBOSE: Added {{[0-9]+}} thunks with margin {{[0-9]+}} in 1 passes
+
+# LINKED:      Name: .text
+# LINKED-NEXT: VirtualSize: 0x48
+# LINKED:      Name: .far
+# LINKED-NEXT: VirtualSize: 0x10
+# LINKED:      Hex dump of section '.text':
+# LINKED-NEXT: {{.*}} 030040d3 0a0040d3 0000fe2f 0000fe2f
+# LINKED-NEXT: {{.*}} 000080c3 0c009ca7 0000fc6b 0000fe2f
+# LINKED-NEXT: {{.*}} 0400c040 01000000 0000fe2f 0000fe2f
+# LINKED-NEXT: {{.*}} 000080c3 0c009ca7 0000fc6b 0000fe2f
+# LINKED-NEXT: {{.*}} 0c00c040 01000000
+# LINKED:      Hex dump of section '.far':
+# LINKED-NEXT: {{.*}} 00000000 00000000 00000000 00000000
+# LINKED:      BaseReloc [
+# LINKED:      Type: DIR64
+# LINKED-NEXT: Address: 0x400020
+# LINKED:      Type: DIR64
+# LINKED-NEXT: Address: 0x400040
+
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_ALPHA64
+  Characteristics: []
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       16
+    SectionData:     000040D3020040D3
+    Relocations:
+      - VirtualAddress:  0
+        SymbolName:      target
+        Type:            IMAGE_REL_ALPHA_BRADDR # A=0
+      - VirtualAddress:  4
+        SymbolName:      target
+        Type:            IMAGE_REL_ALPHA_BRADDR # A=8
+  - Name:            .far
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       16
+    SectionData:     00000000000000000000000000000000
+  - Name:            .pdata
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ ]
+    Alignment:       8
+    SectionData:     00000000000000000800000000000000000000000000000000000000000000000000000000000000
+    Relocations:
+      - VirtualAddress:  0
+        SymbolName:      entry
+        Type:            IMAGE_REL_ALPHA_REFQUAD
+      - VirtualAddress:  8
+        SymbolName:      entry
+        Type:            IMAGE_REL_ALPHA_REFQUAD
+      - VirtualAddress:  32
+        SymbolName:      entry
+        Type:            IMAGE_REL_ALPHA_REFQUAD
+symbols:
+  - Name:            entry
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            target
+    Value:           4
+    SectionNumber:   2
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...
