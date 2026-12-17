@@ -43,6 +43,10 @@ class MCSectionCOFF final : public MCSection {
   /// Two COMDAT sections are merged if they have the same COMDAT symbol.
   MCSymbol *COMDATSymbol;
 
+  /// Whether the section should use the linker's machine-dependent default
+  /// alignment when its MC alignment remains one byte.
+  bool OmitAlignment = false;
+
   /// This is the Selection field for the section symbol, if it is a COMDAT
   /// section (Characteristics & IMAGE_SCN_LNK_COMDAT) != 0
   mutable int Selection;
@@ -68,6 +72,8 @@ private:
 
 public:
   unsigned getCharacteristics() const { return Characteristics; }
+  bool shouldOmitAlignment() const { return OmitAlignment; }
+  void setOmitAlignment() { OmitAlignment = true; }
   MCSymbol *getCOMDATSymbol() const { return COMDATSymbol; }
   int getSelection() const { return Selection; }
 
