@@ -57,7 +57,14 @@ SectionChunk::SectionChunk(ObjFile *f, const coff_section *h, Kind k)
   sectionNameData = sectionName.data();
   sectionNameSize = sectionName.size();
 
-  setAlignment(header->getAlignment());
+  uint32_t align = header->getAlignment();
+  // Import directory entries (.idata$2) and their null terminator (.idata$3)
+  // are 32-bit word structures (IMAGE_IMPORT_DESCRIPTOR). Legacy long-format
+  // import libraries may mark them 1-byte aligned; enforce at least 4-byte
+  // alignment so the import directory table is always word-aligned.
+  if (sectionName == ".idata$2" || sectionName == ".idata$3")
+    align = std::max(align, 4u);
+  setAlignment(align);
 
   hasData = !(header->Characteristics & IMAGE_SCN_CNT_UNINITIALIZED_DATA);
 
@@ -367,6 +374,14 @@ static int getRuntimePseudoRelocSize(uint16_t type, Triple::ArchType arch) {
     default:
       return 0;
     }
+  case Triple::mipsel:
+    switch (type) {
+    case IMAGE_REL_MIPS_REFWORD:
+    case IMAGE_REL_MIPS_REFWORDNB:
+      return 32;
+    default:
+      return 0;
+    }
   case Triple::aarch64:
     switch (type) {
     case IMAGE_REL_ARM64_ADDR64:
@@ -568,6 +583,30 @@ void ImportThunkChunkARM::writeTo(uint8_t *buf) const {
   applyMOV32T(buf, impSymbol->getRVA() + ctx.config.imageBase);
 }
 
+void ImportThunkChunkMIPS::getBaserels(std::vector<Baserel> *res) {
+  uint32_t va = impSymbol->getRVA() + ctx.config.imageBase;
+  res->emplace_back(rva, IMAGE_REL_BASED_HIGHADJ, va & 0xffff);
+  res->emplace_back(rva + 4, IMAGE_REL_BASED_LOW);
+}
+
+void ImportThunkChunkMIPS::writeTo(uint8_t *buf) const {
+  uint32_t va = impSymbol->getRVA() + ctx.config.imageBase;
+  write32le(buf + 0, 0x3c080000 | (((va + 0x8000) >> 16) & 0xffff)); // lui $t0, %hi(__imp)
+  write32le(buf + 4, 0x8d080000 | (va & 0xffff));                    // lw  $t0, %lo(__imp)($t0)
+  write32le(buf + 8, 0x01000008);                                    // jr  $t0
+  write32le(buf + 12, 0x00000000);                                   // nop
+}
+
+int64_t SectionChunk::getMipsJmpAddrAddend(const coff_relocation &rel) const {
+  assert(getMachine() == IMAGE_FILE_MACHINE_R4000);
+  assert(rel.Type == IMAGE_REL_MIPS_JMPADDR);
+  ArrayRef<uint8_t> contents = getContents();
+  assert(contents.size() >= sizeof(uint32_t) &&
+         rel.VirtualAddress <= contents.size() - sizeof(uint32_t));
+  uint32_t inst = read32le(contents.data() + rel.VirtualAddress);
+  return int64_t(inst & 0x03ffffff) * 4;
+}
+
 void ImportThunkChunkARM64::writeTo(uint8_t *buf) const {
   int64_t off = impSymbol->getRVA() & 0xfff;
   memcpy(buf, importThunkARM64, sizeof(importThunkARM64));
@@ -614,6 +653,35 @@ void RangeExtensionThunkARM::writeTo(uint8_t *buf) const {
     memcpy(buf, armInterworkingThunk, sizeof(armInterworkingThunk));
   }
   applyMOV32T(buf, uint32_t(offset));
+}
+
+size_t RangeExtensionThunkMIPS::getSize() const { return 16; }
+
+static uint32_t getMipsThunkDestination(const COFFLinkerContext &ctx,
+                                        Defined *target, int64_t addend) {
+  uint32_t destinationRVA = static_cast<uint32_t>(target->getRVA() + addend);
+  uint64_t destination = ctx.config.imageBase + destinationRVA;
+  if (!isUInt<32>(destination)) {
+    error("MIPS range-extension thunk target does not fit in 32 bits");
+    return 0;
+  }
+  if (destination & 3)
+    error("MIPS range-extension thunk target is not four-byte aligned");
+  return static_cast<uint32_t>(destination);
+}
+
+void RangeExtensionThunkMIPS::getBaserels(std::vector<Baserel> *res) {
+  uint32_t destination = getMipsThunkDestination(ctx, target, addend);
+  res->emplace_back(rva + 0, IMAGE_REL_BASED_HIGHADJ, destination & 0xffff);
+  res->emplace_back(rva + 4, IMAGE_REL_BASED_LOW);
+}
+
+void RangeExtensionThunkMIPS::writeTo(uint8_t *buf) const {
+  uint32_t destination = getMipsThunkDestination(ctx, target, addend);
+  write32le(buf + 0, 0x3c010000 | (((destination + 0x8000) >> 16) & 0xffff));
+  write32le(buf + 4, 0x24210000 | (destination & 0xffff));
+  write32le(buf + 8, 0x00200008);
+  write32le(buf + 12, 0x00000000);
 }
 
 // A position independent ARM64 adrp+add thunk, with a maximum range of
@@ -690,6 +758,8 @@ uint16_t getAddr32NBRelocType(MachineTypes machine) {
     return IMAGE_REL_ARM64_ADDR32NB;
   case ARMNT:
     return IMAGE_REL_ARM_ADDR32NB;
+  case IMAGE_FILE_MACHINE_R4000:
+    return IMAGE_REL_MIPS_REFWORDNB;
   default:
     llvm_unreachable("unsupported image machine");
   }
