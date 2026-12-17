@@ -1,4 +1,7 @@
 // RUN: %clang_cc1 -std=c++20 -verify %s -fcxx-exceptions -fexceptions -triple x86_64-windows-msvc -fms-extensions
+// RUN: %clang_cc1 -std=c++20 -verify %s -triple x86_64-windows-msvc -fms-extensions
+// RUN: %clang_cc1 -std=c++20 -verify %s -triple aarch64-windows-msvc -fms-extensions
+// RUN: %clang_cc1 -std=c++20 -verify %s -triple thumbv7-windows-msvc -fms-extensions
 namespace std {
 template <typename... T> struct coroutine_traits;
 
@@ -31,7 +34,31 @@ template <> struct std::coroutine_traits<void> {
 };
 
 void SEH_used() {
-  __try { // expected-error {{cannot use SEH '__try' in a coroutine when C++ exceptions are enabled}}
+  __try { // expected-error {{cannot use SEH '__try' in a coroutine}}
     co_return; // expected-note {{function is a coroutine due to use of 'co_return' here}}
   } __except(0) {}
 }
+
+void SEH_finally_after_await() {
+  co_await suspend_always{}; // expected-note {{function is a coroutine due to use of 'co_await' here}}
+  __try { // expected-error {{cannot use SEH '__try' in a coroutine}}
+  } __finally {}
+}
+
+#ifndef __cpp_exceptions
+struct NoUnhandledTask {};
+template <> struct std::coroutine_traits<NoUnhandledTask> {
+  struct promise_type {
+    NoUnhandledTask get_return_object() noexcept;
+    suspend_always initial_suspend() noexcept;
+    suspend_always final_suspend() noexcept;
+    void return_void() noexcept;
+  };
+};
+
+NoUnhandledTask SEH_without_unhandled_exception() {
+  __try { // expected-error {{cannot use SEH '__try' in a coroutine}}
+    co_return; // expected-note {{function is a coroutine due to use of 'co_return' here}}
+  } __finally {}
+}
+#endif
