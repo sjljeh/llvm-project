@@ -41,8 +41,8 @@ static constexpr llvm::StringLiteral ValidCPUNames[] = {
     {"mips64"},     {"mips64r2"},  {"mips64r3"}, {"mips64r5"}, {"mips64r6"},
     {"octeon"},     {"octeon+"},   {"p5600"},    {"r5900"},    {"i6400"},
     {"i6500"},      {"r2000"},     {"r3000"},    {"r6000"},    {"r4000"},
-    {"r4400"},      {"r4600"},     {"orion"},    {"r4700"},    {"vr4300"},
-    {"loongson2e"}, {"loongson2f"}};
+    {"r4200"},      {"r4400"},     {"r4600"},    {"orion"},    {"r4700"},
+    {"vr4300"},     {"loongson2e"}, {"loongson2f"}, {"r10000"}};
 
 bool MipsTargetInfo::isValidCPUName(StringRef Name) const {
   return llvm::is_contained(ValidCPUNames, Name);
@@ -57,23 +57,27 @@ StringRef MipsTargetInfo::getISAForCPU(StringRef CPU) {
   return llvm::StringSwitch<StringRef>(CPU)
       .Cases({"r2000", "r3000"}, "mips1")
       .Case("r6000", "mips2")
-      .Cases({"r4000", "r4400", "r4600", "orion", "r4700", "vr4300"}, "mips3")
+      .Cases({"r4000", "r4200", "r4400", "r4600", "orion", "r4700", "vr4300"},
+             "mips3")
+      .Case("r10000", "mips4")
       .Default(CPU);
 }
 
 // Clang does not expand the features implied by a CPU feature, so p5600,
-// i6400, i6500, r5900 and the Loongson 2 CPUs are listed with the ISA they
-// imply.
+// i6400, i6500, r3000, r4000, r4200, r4400, r4600, r5900, r10000 and the
+// Loongson 2 CPUs are listed with the ISA they imply.
 void MipsTargetInfo::setISAFromFeatures(
     const std::vector<std::string> &Features) {
   ISALevel = ISARev = 0;
   for (const auto &Feature : Features) {
     auto [Level, Rev] =
         llvm::StringSwitch<std::pair<unsigned, unsigned>>(Feature)
-            .Case("+mips1", {1, 0})
+            .Cases({"+mips1", "+r3000"}, {1, 0})
             .Case("+mips2", {2, 0})
-            .Cases({"+mips3", "+r5900", "+loongson2e", "+loongson2f"}, {3, 0})
-            .Case("+mips4", {4, 0})
+            .Cases({"+mips3", "+r5900", "+loongson2e", "+loongson2f", "+r4000",
+                    "+r4200", "+r4400", "+r4600"},
+                   {3, 0})
+            .Cases({"+mips4", "+r10000"}, {4, 0})
             .Case("+mips5", {5, 0})
             .Case("+mips32", {32, 1})
             .Case("+mips32r2", {32, 2})
@@ -342,8 +346,10 @@ bool MipsTargetInfo::validateTarget(DiagnosticsEngine &Diags) const {
     Diags.Report(diag::err_opt_not_valid_with_opt) << "-mfp32" << CPU;
     return false;
   }
-  // Option -mfp64 permitted on Mips32 iff revision 2 or higher is present
-  if (FPMode == FP64 && ISARev < 2 && ABI == "o32") {
+  // Option -mfp64 is permitted on O32 for MIPS III/IV/V, MIPS64, and
+  // MIPS32 revision 2 or higher.
+  if (FPMode == FP64 && (ISALevel < 3 || (ISALevel == 32 && ISARev < 2)) &&
+      ABI == "o32") {
     Diags.Report(diag::err_mips_fp64_req) << "-mfp64";
     return false;
   }
@@ -384,7 +390,14 @@ WindowsMipsTargetInfo::WindowsMipsTargetInfo(const llvm::Triple &Triple,
 
 void WindowsMipsTargetInfo::getVisualStudioDefines(
     const LangOptions &Opts, MacroBuilder &Builder) const {
-  Builder.defineMacro("_M_MRX000", "4000");
+  StringRef MR = llvm::StringSwitch<StringRef>(getCPU())
+                     .Cases({"mips1", "r3000"}, "3000")
+                     .Case("r4200", "4200")
+                     .Case("r4400", "4400")
+                     .Case("r4600", "4600")
+                     .Cases({"mips4", "r10000"}, "10000")
+                     .Default("4000");
+  Builder.defineMacro("_M_MRX000", MR);
 }
 
 TargetInfo::BuiltinVaListKind
@@ -417,6 +430,7 @@ MicrosoftMipsTargetInfo::MicrosoftMipsTargetInfo(const llvm::Triple &Triple,
                                                  const TargetOptions &Opts)
     : WindowsMipsTargetInfo(Triple, Opts) {
   TheCXXABI.set(TargetCXXABI::Microsoft);
+  HasMicrosoftRecordLayout = true;
 }
 
 void MicrosoftMipsTargetInfo::getTargetDefines(const LangOptions &Opts,
