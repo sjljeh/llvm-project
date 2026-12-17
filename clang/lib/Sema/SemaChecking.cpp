@@ -1784,6 +1784,12 @@ void Sema::checkFortifiedLibcArgument(FunctionDecl *FD, CallExpr *TheCall) {
       << ExtraStr;
 }
 
+static bool isSEHScopeBoundary(const Scope *S) {
+  return S->getFlags() & (Scope::FnScope | Scope::ClassScope |
+                          Scope::BlockScope | Scope::ObjCMethodScope |
+                          Scope::FunctionPrototypeScope | Scope::LambdaScope);
+}
+
 static bool BuiltinSEHScopeCheck(Sema &SemaRef, CallExpr *TheCall,
                                  Scope::ScopeFlags NeededScopeFlags,
                                  unsigned DiagID) {
@@ -1794,8 +1800,13 @@ static bool BuiltinSEHScopeCheck(Sema &SemaRef, CallExpr *TheCall,
     return false;
 
   Scope *S = SemaRef.getCurScope();
-  while (S && !S->isSEHExceptScope())
+  while (S && !S->isSEHExceptScope()) {
+    if (isSEHScopeBoundary(S)) {
+      S = nullptr;
+      break;
+    }
     S = S->getParent();
+  }
   if (!S || !(S->getFlags() & NeededScopeFlags)) {
     auto *DRE = cast<DeclRefExpr>(TheCall->getCallee()->IgnoreParenCasts());
     SemaRef.Diag(TheCall->getExprLoc(), DiagID)
@@ -1803,6 +1814,31 @@ static bool BuiltinSEHScopeCheck(Sema &SemaRef, CallExpr *TheCall,
     return true;
   }
 
+  return false;
+}
+
+static bool BuiltinSEHFinallyScopeCheck(Sema &SemaRef, CallExpr *TheCall) {
+  if (SemaRef.inTemplateInstantiation())
+    return false;
+
+  Scope *Found = nullptr;
+  if (!SemaRef.CurrentSEHFinally.empty()) {
+    Scope *InnermostFinally = SemaRef.CurrentSEHFinally.back();
+    for (Scope *S = SemaRef.getCurScope(); S; S = S->getParent()) {
+      if (S == InnermostFinally) {
+        Found = S;
+        break;
+      }
+      if (isSEHScopeBoundary(S))
+        break;
+    }
+  }
+  if (!Found) {
+    auto *DRE = cast<DeclRefExpr>(TheCall->getCallee()->IgnoreParenCasts());
+    SemaRef.Diag(TheCall->getExprLoc(), diag::err_seh___finally_block)
+        << DRE->getDecl()->getIdentifier();
+    return true;
+  }
   return false;
 }
 
@@ -3878,6 +3914,11 @@ Sema::CheckBuiltinFunctionCall(FunctionDecl *FDecl, unsigned BuiltinID,
   case Builtin::BI_exception_info:
     if (BuiltinSEHScopeCheck(*this, TheCall, Scope::SEHFilterScope,
                              diag::err_seh___except_filter))
+      return ExprError();
+    break;
+  case Builtin::BI__abnormal_termination:
+  case Builtin::BI_abnormal_termination:
+    if (BuiltinSEHFinallyScopeCheck(*this, TheCall))
       return ExprError();
     break;
   case Builtin::BI__GetExceptionInfo:
