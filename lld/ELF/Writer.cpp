@@ -138,7 +138,10 @@ static Defined *addOptionalRegular(Ctx &ctx, StringRef name, OutputSection *sec,
 // The linker is expected to define some symbols depending on
 // the linking result. This function defines such symbols.
 void elf::addReservedSymbols(Ctx &ctx) {
-  if (ctx.arg.emachine == EM_MIPS) {
+  if (ctx.arg.emachine == EM_ALPHA || ctx.arg.emachine == EM_ALPHA_STD) {
+    ctx.sym.alphaGp = addOptionalRegular(ctx, "_gp", ctx.out.elfHeader.get(),
+                                         0x8000, STV_HIDDEN);
+  } else if (ctx.arg.emachine == EM_MIPS) {
     auto addAbsolute = [&](StringRef name) {
       Symbol *sym =
           ctx.symtab->addSymbol(Defined{ctx.internalFile, name, STB_GLOBAL,
@@ -591,6 +594,14 @@ static bool isRelroSection(Ctx &ctx, const OutputSection *sec) {
   // .got contains pointers to external symbols. They are resolved by
   // the dynamic linker when a module is loaded into memory, and after
   // that they are not expected to change. So, it can be in RELRO.
+  // Alpha addresses both .got and SHF_ALPHA_GPREL sections through a signed
+  // 16-bit displacement from _gp. Keep .got adjacent to small data rather than
+  // isolating it in a separate RELRO page outside the 64 KB GPREL window.
+  if ((ctx.arg.emachine == EM_ALPHA || ctx.arg.emachine == EM_ALPHA_STD) &&
+      ((ctx.in.got && sec == ctx.in.got->getParent()) ||
+       (ctx.in.gotPlt && sec == ctx.in.gotPlt->getParent())))
+    return false;
+
   if (ctx.in.got && sec == ctx.in.got->getParent())
     return true;
 
@@ -757,6 +768,25 @@ unsigned elf::getSectionRank(Ctx &ctx, OutputSection &osec) {
       rank |= 2;
   }
 
+  if ((ctx.arg.emachine == EM_ALPHA || ctx.arg.emachine == EM_ALPHA_STD) &&
+      isWrite && !isExec) {
+    // Place .got, .got.plt, small initialized data, and small BSS contiguously
+    // after regular .data so they stay within the signed 16-bit GPREL window
+    // around _gp (.got + 0x8000), matching elf64alpha layout.
+    bool isGpRel = (osec.flags & SHF_ALPHA_GPREL) || osec.name == ".sdata" ||
+                   osec.name == ".sbss";
+    if (osec.type == SHT_NOBITS) {
+      if (!isGpRel)
+        rank |= 1;
+    } else if (osec.name == ".got") {
+      rank |= 1;
+    } else if (osec.name == ".got.plt") {
+      rank |= 2;
+    } else if (isGpRel) {
+      rank |= 3;
+    }
+  }
+
   if (ctx.arg.emachine == EM_MIPS) {
     if (osec.name != ".got")
       rank |= 1;
@@ -906,6 +936,11 @@ void Writer::setReservedSymbolSections() {
         ctx.arg.emachine == EM_RISCV ? findSection(ctx, ".sbss") : nullptr;
     OutputSection *bss = sbss ? sbss : findSection(ctx, ".bss");
     ctx.sym.bss->section = bss ? &bss->anchor : nullptr;
+  }
+
+  if (ctx.sym.alphaGp) {
+    ctx.sym.alphaGp->section = ctx.in.got.get();
+    ctx.sym.alphaGp->value = 0x8000;
   }
 
   // Setup MIPS _gp_disp/__gnu_local_gp symbols which should
