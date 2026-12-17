@@ -278,6 +278,7 @@ tools.extend(
         "llvm-exegesis",
         "llvm-extract",
         "llvm-extract-bundle-entry",
+        "llvm-ias",
         "llvm-ir2vec",
         "llvm-isel-fuzzer",
         "llvm-ifs",
