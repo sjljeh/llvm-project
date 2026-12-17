@@ -237,6 +237,9 @@ WinCOFFWriter::WinCOFFWriter(WinCOFFObjectWriter &OWriter,
                              raw_pwrite_stream &OS, DwoMode Mode)
     : OWriter(OWriter), W(OS, llvm::endianness::little), Mode(Mode) {
   Header.Machine = OWriter.TargetObjectWriter->getMachine();
+  if (Header.Machine == COFF::IMAGE_FILE_MACHINE_POWERPC)
+    Header.Characteristics =
+        COFF::IMAGE_FILE_32BIT_MACHINE | COFF::IMAGE_FILE_BYTES_REVERSED_LO;
   // Some relocations on ARM64 (the 21 bit ADRP relocations) have a slightly
   // limited range for the immediate offset (+/- 1 MB); create extra offset
   // label symbols with regular intervals to allow referencing a
@@ -350,7 +353,8 @@ void WinCOFFWriter::defineSection(const MCSectionCOFF &MCSec) {
 
   // Set section alignment.
   Section->Header.Characteristics = MCSec.getCharacteristics();
-  Section->Header.Characteristics |= getAlignment(MCSec);
+  if (!MCSec.shouldOmitAlignment() || MCSec.getAlign() > Align(1))
+    Section->Header.Characteristics |= getAlignment(MCSec);
 
   // Bind internal COFF section to MC section.
   Section->MCSection = &MCSec;
@@ -808,8 +812,16 @@ void WinCOFFWriter::assignFileOffsets() {
 
       for (auto &Relocation : Sec->Relocations) {
         assert(Relocation.Symb->getIndex() != -1);
-        if (Header.Machine != COFF::IMAGE_FILE_MACHINE_R4000 ||
-            Relocation.Data.Type != COFF::IMAGE_REL_MIPS_PAIR) {
+        if (!((Header.Machine == COFF::IMAGE_FILE_MACHINE_R4000 &&
+               Relocation.Data.Type == COFF::IMAGE_REL_MIPS_PAIR) ||
+              (Header.Machine == COFF::IMAGE_FILE_MACHINE_POWERPC &&
+               Relocation.Data.Type == COFF::IMAGE_REL_PPC_PAIR) ||
+              ((Header.Machine == COFF::IMAGE_FILE_MACHINE_ALPHA ||
+                Header.Machine == COFF::IMAGE_FILE_MACHINE_ALPHA64) &&
+               (Relocation.Data.Type == COFF::IMAGE_REL_ALPHA_PAIR ||
+                Relocation.Data.Type == COFF::IMAGE_REL_ALPHA_MATCH)) ||
+              (Header.Machine == COFF::IMAGE_FILE_MACHINE_IA64 &&
+               Relocation.Data.Type == COFF::IMAGE_REL_IA64_ADDEND))) {
           Relocation.Data.SymbolTableIndex = Relocation.Symb->getIndex();
         }
       }
@@ -939,6 +951,22 @@ void WinCOFFWriter::recordRelocation(const MCFragment &F, const MCFixup &Fixup,
     }
   }
 
+  bool IsIA64PCRel = false;
+  if (Header.Machine == COFF::IMAGE_FILE_MACHINE_IA64 && !Target.getSubSym()) {
+    switch (Reloc.Data.Type) {
+    case COFF::IMAGE_REL_IA64_PCREL21B:
+    case COFF::IMAGE_REL_IA64_PCREL21M:
+    case COFF::IMAGE_REL_IA64_PCREL21F:
+    case COFF::IMAGE_REL_IA64_PCREL60X:
+    case COFF::IMAGE_REL_IA64_PCREL60B:
+    case COFF::IMAGE_REL_IA64_PCREL60F:
+    case COFF::IMAGE_REL_IA64_PCREL60I:
+    case COFF::IMAGE_REL_IA64_PCREL60M:
+      IsIA64PCRel = true;
+      break;
+    }
+  }
+
   bool NeedsSecRelSymbol = false;
   bool UseSectionSymbol = A.isTemporary() && !SymbolMap.lookup(&A);
   uint64_t SecRelSymbolOffset = 0;
@@ -948,6 +976,18 @@ void WinCOFFWriter::recordRelocation(const MCFragment &F, const MCFixup &Fixup,
       SecRelFixedValue += Asm->getSymbolOffset(A);
     NeedsSecRelSymbol = !isUInt<12>(SecRelFixedValue);
     SecRelSymbolOffset = Asm->getSymbolOffset(A) + FixedValue;
+  } else if (IsIA64PCRel && A.isInSection()) {
+    // On Windows IA-64 COFF, IMAGE_REL_IA64_ADDEND is not legal on PCREL21* or
+    // PCREL60* branch relocations. Materialize a COFF LABEL symbol at the
+    // target offset whenever folding into a section symbol or applying an
+    // offset would require a non-zero addend.
+    uint64_t EffectiveAddend = FixedValue;
+    if (UseSectionSymbol)
+      EffectiveAddend += Asm->getSymbolOffset(A);
+    if (EffectiveAddend != 0) {
+      NeedsSecRelSymbol = true;
+      SecRelSymbolOffset = Asm->getSymbolOffset(A) + FixedValue;
+    }
   }
 
   if (NeedsSecRelSymbol) {
@@ -1053,15 +1093,64 @@ void WinCOFFWriter::recordRelocation(const MCFragment &F, const MCFixup &Fixup,
   if (Fixup.getKind() == FK_SecRel_2)
     FixedValue = 0;
 
+  if (IsIA64PCRel && FixedValue != 0) {
+    --Reloc.Symb->Relocations;
+    getContext().reportError(
+        Fixup.getLoc(),
+        "IA-64 COFF branch relocation does not support non-zero addends on "
+        "external or non-section symbols");
+    return;
+  }
+
   if (OWriter.TargetObjectWriter->recordRelocation(Fixup)) {
+    bool EmitIA64Addend = OWriter.TargetObjectWriter->needsTrailingAddend(
+        Reloc.Data.Type, FixedValue);
+    if (EmitIA64Addend && !isInt<32>(static_cast<int64_t>(FixedValue))) {
+      --Reloc.Symb->Relocations;
+      getContext().reportError(Fixup.getLoc(),
+                               "IA-64 COFF relocation addend out of range");
+      return;
+    }
     Sec->Relocations.push_back(Reloc);
-    if (Header.Machine == COFF::IMAGE_FILE_MACHINE_R4000 &&
-        (Reloc.Data.Type == COFF::IMAGE_REL_MIPS_REFHI ||
-         Reloc.Data.Type == COFF::IMAGE_REL_MIPS_SECRELHI)) {
-      // IMAGE_REL_MIPS_REFHI and IMAGE_REL_MIPS_SECRELHI *must*
-      // be followed by IMAGE_REL_MIPS_PAIR
+    if (EmitIA64Addend) {
+      auto RelocAddend = Reloc;
+      RelocAddend.Data.Type = COFF::IMAGE_REL_IA64_ADDEND;
+      RelocAddend.Data.VirtualAddress = static_cast<uint32_t>(FixedValue);
+      RelocAddend.Data.SymbolTableIndex =
+          static_cast<int64_t>(FixedValue) < 0 ? 0xFFFFFFFFU : 0U;
+      Sec->Relocations.push_back(RelocAddend);
+      FixedValue = 0;
+    } else if ((Header.Machine == COFF::IMAGE_FILE_MACHINE_R4000 &&
+                (Reloc.Data.Type == COFF::IMAGE_REL_MIPS_REFHI ||
+                 Reloc.Data.Type == COFF::IMAGE_REL_MIPS_SECRELHI)) ||
+               (Header.Machine == COFF::IMAGE_FILE_MACHINE_POWERPC &&
+                ((Reloc.Data.Type & COFF::IMAGE_REL_PPC_TYPEMASK) ==
+                     COFF::IMAGE_REL_PPC_REFHI ||
+                 (Reloc.Data.Type & COFF::IMAGE_REL_PPC_TYPEMASK) ==
+                     COFF::IMAGE_REL_PPC_SECRELHI)) ||
+               ((Header.Machine == COFF::IMAGE_FILE_MACHINE_ALPHA ||
+                 Header.Machine == COFF::IMAGE_FILE_MACHINE_ALPHA64) &&
+                (Reloc.Data.Type == COFF::IMAGE_REL_ALPHA_REFHI ||
+                 Reloc.Data.Type == COFF::IMAGE_REL_ALPHA_SECRELHI ||
+                 Reloc.Data.Type == COFF::IMAGE_REL_ALPHA_GPRELHI ||
+                 Reloc.Data.Type == COFF::IMAGE_REL_ALPHA_REFQ3 ||
+                 Reloc.Data.Type == COFF::IMAGE_REL_ALPHA_REFQ2))) {
+      // Paired high relocations must be followed by a PAIR record carrying the
+      // low addend in SymbolTableIndex (full low 32 bits for ALPHA REFQ3, low
+      // 16 bits for all other paired high relocations).
       auto RelocPair = Reloc;
-      RelocPair.Data.Type = COFF::IMAGE_REL_MIPS_PAIR;
+      if (Header.Machine == COFF::IMAGE_FILE_MACHINE_R4000)
+        RelocPair.Data.Type = COFF::IMAGE_REL_MIPS_PAIR;
+      else if (Header.Machine == COFF::IMAGE_FILE_MACHINE_POWERPC)
+        RelocPair.Data.Type = COFF::IMAGE_REL_PPC_PAIR;
+      else
+        RelocPair.Data.Type = COFF::IMAGE_REL_ALPHA_PAIR;
+      bool IsFull32Addend =
+          Header.Machine == COFF::IMAGE_FILE_MACHINE_ALPHA64 &&
+          Reloc.Data.Type == COFF::IMAGE_REL_ALPHA_REFQ3;
+      RelocPair.Data.SymbolTableIndex =
+          IsFull32Addend ? static_cast<uint32_t>(FixedValue)
+                         : (FixedValue & 0xffff);
       Sec->Relocations.push_back(RelocPair);
     }
   }
