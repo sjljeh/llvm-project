@@ -29,6 +29,23 @@ namespace llvm {
     const MCExpr *getDebugThreadLocalSymbol(const MCSymbol *Sym) const override;
   };
 
+  /// PPCWinCOFFTargetObjectFile - Target object file lowering for Windows
+  /// PowerPC COFF. Keys non-associative function .text COMDAT sections on the
+  /// "..func" code entry symbol so function descriptors live in .rdata.
+  class PPCWinCOFFTargetObjectFile : public TargetLoweringObjectFileCOFF {
+    MCSection *rekeyFunctionComdatSection(MCSection *Sec,
+                                          const GlobalObject *GO,
+                                          SectionKind Kind) const;
+
+  public:
+    MCSection *SelectSectionForGlobal(const GlobalObject *GO, SectionKind Kind,
+                                      const TargetMachine &TM) const override;
+
+    MCSection *getExplicitSectionGlobal(const GlobalObject *GO,
+                                        SectionKind Kind,
+                                        const TargetMachine &TM) const override;
+  };
+
 }  // end namespace llvm
 
 #endif

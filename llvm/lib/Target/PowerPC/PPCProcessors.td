@@ -44,9 +44,9 @@ def : Processor<"620", G3Itineraries, [Directive620,
 def : ProcessorModel<"750", PPC750Model, [Directive750,
                                           FeatureFRES, FeatureFRSQRTE,
                                           FeatureSTFIWX]>;
-def : ProcessorModel<"g3", PPC750Model, [Directive750,
-                                         FeatureFRES, FeatureFRSQRTE,
-                                         FeatureSTFIWX]>;
+def : Processor<"g3", G3Itineraries, [Directive750,
+                                      FeatureFRES, FeatureFRSQRTE,
+                                      FeatureMFTB]>;
 def : Processor<"7400", G4Itineraries, [Directive7400, FeatureAltivec,
                                         FeatureFRES, FeatureFRSQRTE,
                                         FeatureMFTB]>;

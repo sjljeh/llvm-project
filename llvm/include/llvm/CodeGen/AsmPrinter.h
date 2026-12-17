@@ -393,6 +393,13 @@ public:
 
   MCSymbol *getSymbol(const GlobalValue *GV) const;
 
+  /// Return the symbol used to describe a function's executable code in debug
+  /// and direct-entry metadata. Descriptor-based targets override this to
+  /// return the direct code entry point symbol rather than the descriptor.
+  virtual MCSymbol *getFunctionSymbolForDebug(const GlobalValue *GV) const {
+    return getSymbol(GV);
+  }
+
   /// Similar to getSymbol() but preferred for references. On ELF, this uses a
   /// local symbol if a reference to GV is guaranteed to be resolved to the
   /// definition in the same module.

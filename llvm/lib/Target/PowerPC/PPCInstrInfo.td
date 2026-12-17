@@ -1506,7 +1506,7 @@ def PPCLocalRecover : SDNode<"ISD::LOCAL_RECOVER",
                                                   SDTCisInt<1>]>>;
 let isCodeGenOnly = 1, hasSideEffects = 0, hasNoSchedulingInfo = 1, Size = 8 in
 def SEH_RecoverFrameOffset : PPCEmitTimePseudo<
-    (outs gprc:$dst), (ins i32imm:$offset), "#SEH_RecoverFrameOffset",
+    (outs gprc_nor0:$dst), (ins i32imm:$offset), "#SEH_RecoverFrameOffset",
     [(set i32:$dst, (PPCLocalRecover mcsym:$offset))]>;
 
 let isTerminator = 1, hasSideEffects = 1, isBarrier = 1, hasCtrlDep = 1,
@@ -2203,6 +2203,17 @@ def STWAT : XForm_base_r3xo_memOp<31, 710, (outs), (ins gprc:$RST, ptr_rc_nor0:$
 
 let isTrap = 1, hasCtrlDep = 1 in
 def TRAP  : XForm_24<31, 4, (outs), (ins), "trap", IIC_LdStLoad, [(trap)]>;
+
+// Windows PowerPC debug breakpoint uses unconditional twi 31, 0, 22 (0x0FE00016).
+let isTrap = 1, hasCtrlDep = 1, hasSideEffects = 1, isCodeGenOnly = 1,
+    hasNoSchedulingInfo = 1 in
+def DEBUGTRAP_WIN : DForm_base<3, (outs), (ins), "twi 31, 0, 22",
+                               IIC_IntTrapW, [(debugtrap)]>,
+                    Requires<[IsWin32ABI]> {
+  let RST = 31;
+  let RA = 0;
+  let D = 22;
+}
 
 def TWI : DForm_base<3, (outs), (ins u5imm:$RST, gprc:$RA, s16imm:$D, variable_ops),
                      "twi $RST, $RA, $D", IIC_IntTrapW, []>;
