@@ -23,8 +23,8 @@ using namespace clang;
 using namespace llvm::opt;
 
 // Returns false if an error is diagnosed.
-static bool getArchFeatures(const Driver &D, StringRef Arch,
-                            std::vector<StringRef> &Features,
+static bool getArchFeatures(const Driver &D, const llvm::Triple &Triple,
+                            StringRef Arch, std::vector<StringRef> &Features,
                             const ArgList &Args) {
   bool EnableExperimentalExtensions =
       Args.hasArg(options::OPT_menable_experimental_extensions);
@@ -39,9 +39,39 @@ static bool getArchFeatures(const Driver &D, StringRef Arch,
     return false;
   }
 
+  if (Triple.isOSWindows() &&
+      ((*ISAInfo)->hasExtension("zcmp") || (*ISAInfo)->hasExtension("zcmt"))) {
+    D.Diag(diag::err_drv_invalid_riscv_arch_name)
+        << Arch << "Zcmp and Zcmt extensions are not supported on Windows";
+    return false;
+  }
+
   for (const std::string &Str : (*ISAInfo)->toFeatures(/*AddAllExtension=*/true,
                                                        /*IgnoreUnknown=*/false))
     Features.push_back(Args.MakeArgString(Str));
+
+  if (Triple.isOSWindows() && Triple.isRISCV64()) {
+    bool HasShadowStack = false;
+    for (const Arg *A : Args.filtered(options::OPT__SLASH_guard)) {
+      StringRef GuardArgs = A->getValue();
+      if (GuardArgs.equals_insensitive("shadowstack"))
+        HasShadowStack = true;
+      else if (GuardArgs.equals_insensitive("shadowstack-"))
+        HasShadowStack = false;
+    }
+    if (HasShadowStack) {
+      if ((*ISAInfo)->hasExtension("zimop") &&
+          (*ISAInfo)->hasExtension("zcmop")) {
+        Features.push_back("+zicfiss");
+      } else {
+        D.Diag(diag::err_drv_unsupported_opt_for_target)
+            << "/guard:shadowstack"
+            << (Triple.str() +
+                " without zimop and zcmop (requires /arch:RVA23)");
+        return false;
+      }
+    }
+  }
 
   if (EnableExperimentalExtensions)
     Features.push_back(Args.MakeArgString("+experimental"));
@@ -68,9 +98,21 @@ static bool isValidRISCVCPU(const Driver &D, const Arg *A,
 void riscv::getRISCVTargetFeatures(const Driver &D, const llvm::Triple &Triple,
                                    const ArgList &Args,
                                    std::vector<StringRef> &Features) {
+  if (Triple.isOSWindows() && Triple.isRISCV64() &&
+      !Args.hasArg(options::OPT_march_EQ)) {
+    if (const Arg *A = Args.getLastArg(options::OPT__SLASH_arch)) {
+      StringRef V = A->getValue();
+      if (!V.equals_insensitive("RVA22") && !V.equals_insensitive("RVA23")) {
+        D.Diag(clang::diag::err_drv_unsupported_option_argument)
+            << A->getSpelling() << V;
+        return;
+      }
+    }
+  }
+
   std::string MArch = getRISCVArch(Args, Triple);
 
-  if (!getArchFeatures(D, MArch, Features, Args))
+  if (!getArchFeatures(D, Triple, MArch, Features, Args))
     return;
 
   bool CPUFastScalarUnaligned = false;
@@ -138,7 +180,10 @@ void riscv::getRISCVTargetFeatures(const Driver &D, const llvm::Triple &Triple,
 #undef RESERVE_REG
 
   // -mrelax is default, unless -mno-relax is specified.
-  if (Args.hasFlag(options::OPT_mrelax, options::OPT_mno_relax, true))
+  // Byte-deleting linker relaxation is strictly prohibited on COFF targets.
+  if (Triple.isOSBinFormatCOFF())
+    Features.push_back("-relax");
+  else if (Args.hasFlag(options::OPT_mrelax, options::OPT_mno_relax, true))
     Features.push_back("+relax");
   else
     Features.push_back("-relax");
@@ -357,6 +402,17 @@ std::string riscv::getRISCVArch(const llvm::opt::ArgList &Args,
     }
   }
 
+  // 1b. On Windows RISC-V64, support MSVC /arch:RVA22 and /arch:RVA23.
+  if (!HasMArch && Triple.isOSWindows() && Triple.isRISCV64()) {
+    if (const Arg *A = Args.getLastArg(options::OPT__SLASH_arch)) {
+      StringRef MSVCArch = A->getValue();
+      if (MSVCArch.equals_insensitive("RVA22"))
+        return "rva22u64";
+      if (MSVCArch.equals_insensitive("RVA23"))
+        return "rva23u64";
+    }
+  }
+
   // 2. Get march (isa string) based on `-mcpu=`. This is only used if `-march=`
   // was not specified, so a `-march=native` that failed to determine the host
   // ISA string above does not fall back to `-mcpu=`.
@@ -385,6 +441,8 @@ std::string riscv::getRISCVArch(const llvm::opt::ArgList &Args,
     if (MABI.starts_with_insensitive("ilp32"))
       return "rv32imafdc";
     if (MABI.starts_with_insensitive("lp64")) {
+      if (Triple.isOSWindows())
+        return "rva22u64";
       if (Triple.isAndroid())
         return "rv64imafdcv_zba_zbb_zbs";
       if (Triple.isOSFuchsia())
@@ -404,6 +462,8 @@ std::string riscv::getRISCVArch(const llvm::opt::ArgList &Args,
     return "rv32imafdc";
   }
 
+  if (Triple.isOSWindows())
+    return "rva22u64";
   if (Triple.getOS() == llvm::Triple::UnknownOS)
     return "rv64imac";
   if (Triple.isAndroid())

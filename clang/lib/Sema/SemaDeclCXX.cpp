@@ -7053,7 +7053,7 @@ static bool canPassInRegisters(Sema &S, CXXRecordDecl *D,
     const llvm::Triple &TT = S.Context.getTargetInfo().getTriple();
     if (CopyCtorIsTrivial && (TT.isARM() || TT.isThumb() || TT.isIA64()))
       return true;
-    uint64_t TypeSize = TT.isAArch64() ? 128 : 64;
+    uint64_t TypeSize = (TT.isAArch64() || TT.isRISCV64()) ? 128 : 64;
 
     if (CopyCtorIsTrivial && S.getASTContext().getTypeSize(
                                  S.Context.getCanonicalTagType(D)) <= TypeSize)

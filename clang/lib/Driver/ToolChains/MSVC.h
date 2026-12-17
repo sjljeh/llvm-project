@@ -64,6 +64,11 @@ public:
 
   UnwindTableLevel
   getDefaultUnwindTableLevel(const llvm::opt::ArgList &Args) const override;
+  const char *getDefaultLinker() const override {
+    if (getTriple().isRISCV64())
+      return "lld-link";
+    return "link";
+  }
   bool isPICDefault() const override;
   bool isPIEDefault(const llvm::opt::ArgList &Args) const override;
   bool isPICDefaultForced() const override;

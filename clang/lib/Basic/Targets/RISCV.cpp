@@ -201,8 +201,11 @@ void RISCVTargetInfo::getTargetDefines(const LangOptions &Opts,
     Builder.defineMacro("__GCC_HAVE_SYNC_COMPARE_AND_SWAP_1");
     Builder.defineMacro("__GCC_HAVE_SYNC_COMPARE_AND_SWAP_2");
     Builder.defineMacro("__GCC_HAVE_SYNC_COMPARE_AND_SWAP_4");
-    if (Is64Bit)
+    if (Is64Bit) {
       Builder.defineMacro("__GCC_HAVE_SYNC_COMPARE_AND_SWAP_8");
+      if (ISAInfo->hasExtension("zacas"))
+        Builder.defineMacro("__GCC_HAVE_SYNC_COMPARE_AND_SWAP_16");
+    }
   }
 
   if (FLen) {
@@ -243,7 +246,8 @@ void RISCVTargetInfo::getTargetDefines(const LangOptions &Opts,
       Builder.defineMacro("__riscv_32e");
   }
 
-  if (Opts.CFProtectionReturn && ISAInfo->hasExtension("zimop"))
+  if (Opts.CFProtectionReturn && ISAInfo->hasExtension("zimop") &&
+      (!getTriple().isOSWindows() || ISAInfo->hasExtension("zcmop")))
     Builder.defineMacro("__riscv_shadow_stack");
 
   if (Opts.CFProtectionBranch) {
@@ -339,6 +343,21 @@ RISCVTargetInfo::getTargetBuiltins() const {
   };
 }
 
+static std::vector<std::string>
+prependWindowsRVA22Defaults(const llvm::Triple &Triple,
+                            const std::vector<std::string> &FeaturesVec) {
+  if (!Triple.isOSWindows() || !Triple.isRISCV64())
+    return FeaturesVec;
+  auto RVA22 = llvm::RISCVISAInfo::parseArchString(
+      "rva22u64", /*EnableExperimentalExtension=*/false);
+  if (!RVA22)
+    return FeaturesVec;
+  std::vector<std::string> Result =
+      (*RVA22)->toFeatures(/*AddAllExtensions=*/false);
+  llvm::append_range(Result, FeaturesVec);
+  return Result;
+}
+
 bool RISCVTargetInfo::initFeatureMap(
     llvm::StringMap<bool> &Features, DiagnosticsEngine &Diags, StringRef CPU,
     const std::vector<std::string> &FeaturesVec) const {
@@ -352,8 +371,9 @@ bool RISCVTargetInfo::initFeatureMap(
     Features["32bit"] = true;
   }
 
-  std::vector<std::string> AllFeatures = FeaturesVec;
-  auto ParseResult = llvm::RISCVISAInfo::parseFeatures(XLen, FeaturesVec);
+  std::vector<std::string> EffectiveFeatures =
+      prependWindowsRVA22Defaults(getTriple(), FeaturesVec);
+  auto ParseResult = llvm::RISCVISAInfo::parseFeatures(XLen, EffectiveFeatures);
   if (!ParseResult) {
     std::string Buffer;
     llvm::raw_string_ostream OutputErrMsg(Buffer);
@@ -364,6 +384,15 @@ bool RISCVTargetInfo::initFeatureMap(
     return false;
   }
 
+  if (getTriple().isOSWindows() &&
+      ((*ParseResult)->hasExtension("zcmp") ||
+       (*ParseResult)->hasExtension("zcmt"))) {
+    Diags.Report(diag::err_invalid_feature_combination)
+        << "Zcmp and Zcmt extensions are not supported on Windows";
+    return false;
+  }
+
+  std::vector<std::string> AllFeatures = std::move(EffectiveFeatures);
   // Append all features, not just new ones, so we override any negatives.
   llvm::append_range(AllFeatures, (*ParseResult)->toFeatures());
   return TargetInfo::initFeatureMap(Features, Diags, CPU, AllFeatures);
@@ -414,7 +443,9 @@ bool RISCVTargetInfo::hasFeature(StringRef Feature) const {
 bool RISCVTargetInfo::handleTargetFeatures(std::vector<std::string> &Features,
                                            DiagnosticsEngine &Diags) {
   unsigned XLen = getTriple().isArch64Bit() ? 64 : 32;
-  auto ParseResult = llvm::RISCVISAInfo::parseFeatures(XLen, Features);
+  std::vector<std::string> EffectiveFeatures =
+      prependWindowsRVA22Defaults(getTriple(), Features);
+  auto ParseResult = llvm::RISCVISAInfo::parseFeatures(XLen, EffectiveFeatures);
   if (!ParseResult) {
     std::string Buffer;
     llvm::raw_string_ostream OutputErrMsg(Buffer);
@@ -425,6 +456,13 @@ bool RISCVTargetInfo::handleTargetFeatures(std::vector<std::string> &Features,
     return false;
   } else {
     ISAInfo = std::move(*ParseResult);
+  }
+
+  if (getTriple().isOSWindows() &&
+      (ISAInfo->hasExtension("zcmp") || ISAInfo->hasExtension("zcmt"))) {
+    Diags.Report(diag::err_invalid_feature_combination)
+        << "Zcmp and Zcmt extensions are not supported on Windows";
+    return false;
   }
 
   if (ABI.empty())
@@ -665,4 +703,75 @@ bool RISCVTargetInfo::checkCFBranchLabelSchemeSupported(
     return false;
   }
   return TargetInfo::checkCFBranchLabelSchemeSupported(Scheme, Diags);
+}
+
+WindowsRISCV64TargetInfo::WindowsRISCV64TargetInfo(const llvm::Triple &Triple,
+                                                   const TargetOptions &Opts)
+    : WindowsTargetInfo<RISCV64TargetInfo>(Triple, Opts) {
+  // This is an LLP64 platform.
+  // int:4, long:4, long long:8, long double:8.
+  IntWidth = IntAlign = 32;
+  LongWidth = LongAlign = 32;
+  PointerWidth = PointerAlign = 64;
+  DoubleAlign = LongLongAlign = 64;
+  LongDoubleWidth = LongDoubleAlign = 64;
+  LongDoubleFormat = &llvm::APFloat::IEEEdouble();
+  IntMaxType = SignedLongLong;
+  Int64Type = SignedLongLong;
+  SizeType = UnsignedLongLong;
+  PtrDiffType = SignedLongLong;
+  IntPtrType = SignedLongLong;
+  DefaultAlignForAttributeAligned = 128;
+  AddrSpaceMap = &RISCVAddrSpaceMap;
+  resetDataLayout();
+}
+
+TargetInfo::BuiltinVaListKind
+WindowsRISCV64TargetInfo::getBuiltinVaListKind() const {
+  return TargetInfo::CharPtrBuiltinVaList;
+}
+
+TargetInfo::CallingConvCheckResult
+WindowsRISCV64TargetInfo::checkCallingConvention(CallingConv CC) const {
+  switch (CC) {
+  case CC_X86StdCall:
+  case CC_X86ThisCall:
+  case CC_X86FastCall:
+    return CCCR_Ignore;
+  case CC_X86VectorCall:
+  case CC_Win64:
+  case CC_PreserveMost:
+  case CC_PreserveAll:
+  case CC_PreserveNone:
+  case CC_Swift:
+  case CC_SwiftAsync:
+    return CCCR_OK;
+  default:
+    return RISCV64TargetInfo::checkCallingConvention(CC);
+  }
+}
+
+MicrosoftRISCV64TargetInfo::MicrosoftRISCV64TargetInfo(
+    const llvm::Triple &Triple, const TargetOptions &Opts)
+    : WindowsRISCV64TargetInfo(Triple, Opts) {
+  TheCXXABI.set(TargetCXXABI::Microsoft);
+}
+
+void MicrosoftRISCV64TargetInfo::getTargetDefines(const LangOptions &Opts,
+                                                  MacroBuilder &Builder) const {
+  WindowsRISCV64TargetInfo::getTargetDefines(Opts, Builder);
+  Builder.defineMacro("_M_RISCV64", "100");
+}
+
+TargetInfo::CallingConvKind
+MicrosoftRISCV64TargetInfo::getCallingConvKind(bool ClangABICompat4) const {
+  return CCK_MicrosoftWin64;
+}
+
+unsigned
+MicrosoftRISCV64TargetInfo::getMinGlobalAlign(uint64_t TypeSize,
+                                              bool HasNonWeakDef) const {
+  unsigned Align =
+      WindowsRISCV64TargetInfo::getMinGlobalAlign(TypeSize, HasNonWeakDef);
+  return std::max(Align, Microsoft64BitMinGlobalAlign(TypeSize));
 }
