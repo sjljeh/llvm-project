@@ -78,7 +78,7 @@ public:
     if ((ISALevel == 32 && ISARev == 6) || ABI == "n32" || ABI == "n64" ||
         ABI == "64")
       return FP64;
-    else if (ISALevel == 1)
+    else if (ISALevel == 1 || getTriple().isOSWindows())
       return FP32;
     else
       return FPXX;

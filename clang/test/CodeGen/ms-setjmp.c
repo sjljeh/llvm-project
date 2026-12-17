@@ -3,6 +3,7 @@
 // RUN: %clang_cc1 -fms-extensions -DDECLARE_SETJMP -triple aarch64-windows-msvc -emit-llvm %s -o - | FileCheck --check-prefix=AARCH64 %s
 // RUN: %clang_cc1 -fms-extensions -DDECLARE_SETJMP -triple thumbv7-windows-msvc -emit-llvm %s -o - | FileCheck --check-prefix=ARM32 %s
 // RUN: %clang_cc1 -fms-extensions -DDECLARE_SETJMP -triple armv7-windows-msvc   -emit-llvm %s -o - | FileCheck --check-prefix=ARM32 %s
+// RUN: %clang_cc1 -fms-extensions -DDECLARE_SETJMP -triple mipsel-windows-msvc  -emit-llvm %s -o - | FileCheck --check-prefix=LEGACY %s
 // RUN: %clang_cc1 -fms-extensions -triple i686-windows-msvc -Wno-implicit-function-declaration -emit-llvm %s -o - | FileCheck --check-prefix=I386 %s
 // RUN: %clang_cc1 -fms-extensions -triple x86_64-windows-msvc -Wno-implicit-function-declaration -emit-llvm %s -o - | FileCheck --check-prefix=X64 %s
 // RUN: %clang_cc1 -fms-extensions -triple aarch64-windows-msvc -Wno-implicit-function-declaration -emit-llvm %s -o - | FileCheck --check-prefix=AARCH64 %s
@@ -37,6 +38,11 @@ int test_setjmp(void) {
   // ARM32:       %[[addr:.*]] = call ptr @llvm.sponentry.p0()
   // ARM32:       %[[call:.*]] = call arm_aapcs_vfpcc i32 @_setjmp(ptr @jb, ptr %[[addr]])
   // ARM32-NEXT:  ret i32 %[[call]]
+
+  // LEGACY-LABEL: define dso_local {{.*}}i32 @test_setjmp
+  // LEGACY-NOT:   llvm.frameaddress
+  // LEGACY:       %[[call:.*]] = call {{.*}}i32 @setjmp(ptr @jb)
+  // LEGACY-NEXT:  ret i32 %[[call]]
 }
 
 int test_setjmpex(void) {
@@ -55,4 +61,9 @@ int test_setjmpex(void) {
   // ARM32:       %[[addr:.*]] = call ptr @llvm.sponentry.p0()
   // ARM32:       %[[call:.*]] = call arm_aapcs_vfpcc i32 @_setjmpex(ptr @jb, ptr %[[addr]])
   // ARM32-NEXT:  ret i32 %[[call]]
+
+  // LEGACY-LABEL: define dso_local {{.*}}i32 @test_setjmpex
+  // LEGACY:       %[[addr:.*]] = call ptr @llvm.frameaddress.p0(i32 0)
+  // LEGACY:       %[[call:.*]] = call {{.*}}i32 @_setjmpex(ptr @jb, ptr %[[addr]])
+  // LEGACY-NEXT:  ret i32 %[[call]]
 }
