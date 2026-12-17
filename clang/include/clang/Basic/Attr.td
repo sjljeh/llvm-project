@@ -506,7 +506,8 @@ def TargetItaniumCXXABI : TargetSpec {
 }
 
 def TargetMicrosoftCXXABI : TargetArch<["x86", "x86_64", "arm", "thumb",
-                                        "aarch64", "mips", "mipsel"]> {
+                                        "aarch64", "ppc", "ppcle", "mips",
+                                        "mipsel"]> {
   let CustomCode = [{ Target.getCXXABI().isMicrosoft() }];
 }
 
@@ -515,7 +516,8 @@ def TargetMicrosoftCXXABI : TargetArch<["x86", "x86_64", "arm", "thumb",
 // environment on Windows 2. an offloading target e.g. amdgcn or nvptx with
 // a host target in MSVC environment on Windows.
 def TargetMicrosoftRecordLayout : TargetArch<["x86", "x86_64", "arm", "thumb",
-                                              "aarch64", "mips", "mipsel",
+                                              "aarch64", "ppc", "ppcle",
+                                              "mips", "mipsel",
                                               "amdgpu", "nvptx",
                                               "nvptx64", "spirv", "spirv32",
                                               "spirv64"]> {
