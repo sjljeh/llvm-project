@@ -54,6 +54,7 @@
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalValue.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Type.h"
 #include "llvm/IR/Value.h"
@@ -337,7 +338,13 @@ MipsTargetLowering::MipsTargetLowering(const MipsTargetMachine &TM,
   setOperationAction(ISD::CTTZ,              MVT::i64,   Expand);
   setOperationAction(ISD::ROTL,              MVT::i32,   Expand);
   setOperationAction(ISD::ROTL,              MVT::i64,   Expand);
-  setOperationAction(ISD::DYNAMIC_STACKALLOC, MVT::i32,  Expand);
+  // Windows o32 probes alloca'd stack when the function asks for inline
+  // probes; lowerDYNAMIC_STACKALLOC otherwise defers to the expansion.
+  setOperationAction(ISD::DYNAMIC_STACKALLOC, MVT::i32,
+                     Subtarget.getTargetTriple().isOSWindows() &&
+                             !Subtarget.getABI().IsN64()
+                         ? Custom
+                         : Expand);
   setOperationAction(ISD::DYNAMIC_STACKALLOC, MVT::i64,  Expand);
 
   if (!Subtarget.hasMips32r2())
@@ -420,6 +427,9 @@ MipsTargetLowering::MipsTargetLowering(const MipsTargetMachine &TM,
   }
 
   setOperationAction(ISD::TRAP, MVT::Other, Legal);
+  if (Subtarget.isTargetWindows() && !Subtarget.inMips16Mode() &&
+      !Subtarget.inMicroMipsMode())
+    setOperationAction(ISD::DEBUGTRAP, MVT::Other, Legal);
 
   setTargetDAGCombine({ISD::SDIVREM, ISD::UDIVREM, ISD::SELECT, ISD::AND,
                        ISD::OR, ISD::ADD, ISD::SUB, ISD::AssertZext, ISD::SHL,
@@ -1354,6 +1364,8 @@ LowerOperation(SDValue Op, SelectionDAG &DAG) const
   case ISD::LOAD:               return lowerLOAD(Op, DAG);
   case ISD::STORE:              return lowerSTORE(Op, DAG);
   case ISD::EH_DWARF_CFA:       return lowerEH_DWARF_CFA(Op, DAG);
+  case ISD::DYNAMIC_STACKALLOC:
+    return lowerDYNAMIC_STACKALLOC(Op, DAG);
   case ISD::STRICT_FP_TO_SINT:
     return lowerSTRICT_FP_TO_SINT(Op, DAG);
   case ISD::GET_ROUNDING:
@@ -1630,6 +1642,8 @@ MipsTargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
   case Mips::PseudoD_SELECT_I:
   case Mips::PseudoD_SELECT_I64:
     return emitPseudoD_SELECT(MI, BB);
+  case Mips::PROBED_ALLOCA_NT:
+    return emitProbedAlloca(MI, BB);
   case Mips::LDR_W:
     return emitLDR_W(MI, BB);
   case Mips::LDR_D:
@@ -2529,13 +2543,15 @@ SDValue MipsTargetLowering::lowerGlobalAddress(SDValue Op,
   }
 
   if (!isPositionIndependent()) {
-    const MipsTargetObjectFile *TLOF =
-        static_cast<const MipsTargetObjectFile *>(
-            getTargetMachine().getObjFileLowering());
-    const GlobalObject *GO = GV->getAliaseeObject();
-    if (Subtarget.useSmallSection() && GO && TLOF->IsGlobalInSmallSection(GO))
-      // %gp_rel relocation
-      return getAddrGPRel(N, SDLoc(N), Ty, DAG, ABI.IsN64());
+    if (Subtarget.useSmallSection() && Subtarget.isTargetELF()) {
+      const MipsTargetObjectFile *TLOF =
+          static_cast<const MipsTargetObjectFile *>(
+              getTargetMachine().getObjFileLowering());
+      const GlobalObject *GO = GV->getAliaseeObject();
+      if (GO && TLOF->IsGlobalInSmallSection(GO))
+        // %gp_rel relocation
+        return getAddrGPRel(N, SDLoc(N), Ty, DAG, ABI.IsN64());
+    }
 
                                 // %hi/%lo relocation
     return Subtarget.hasSym32() ? getAddrNonPIC(N, SDLoc(N), Ty, DAG)
@@ -2595,6 +2611,47 @@ lowerGlobalTLSAddress(SDValue Op, SelectionDAG &DAG) const
   SDLoc DL(GA);
   const GlobalValue *GV = GA->getGlobal();
   EVT PtrVT = getPointerTy(DAG.getDataLayout());
+
+  if (Subtarget.getTargetTriple().isOSWindows()) {
+    // Windows NT MIPS maps the user-mode PCR at 0x7ffff000 with PCR->Teb at
+    // offset 0x4a8 (0x7ffff4a8). TEB->ThreadLocalStoragePointer at offset 0x2c
+    // holds the per-module TLS block array indexed by _tls_index, and each TLS
+    // variable resides at its .tls$ section-relative offset in that block.
+    SDValue Chain = DAG.getEntryNode();
+    SDValue PcrTebAddr = DAG.getConstant(0x7ffff4a8, DL, PtrVT);
+    SDValue Teb =
+        DAG.getLoad(PtrVT, DL, Chain, PcrTebAddr, MachinePointerInfo());
+    SDValue TlsArrayAddr =
+        DAG.getNode(ISD::ADD, DL, PtrVT, Teb, DAG.getConstant(0x2c, DL, PtrVT));
+    SDValue TlsArray =
+        DAG.getLoad(PtrVT, DL, Chain, TlsArrayAddr, MachinePointerInfo());
+
+    SDValue IndexHi =
+        DAG.getTargetExternalSymbol("_tls_index", PtrVT, MipsII::MO_ABS_HI);
+    SDValue IndexLo =
+        DAG.getTargetExternalSymbol("_tls_index", PtrVT, MipsII::MO_ABS_LO);
+    SDValue IndexAddr =
+        DAG.getNode(ISD::ADD, DL, PtrVT,
+                    DAG.getNode(MipsISD::Hi, DL, PtrVT, IndexHi),
+                    DAG.getNode(MipsISD::Lo, DL, PtrVT, IndexLo));
+    SDValue Index =
+        DAG.getLoad(MVT::i32, DL, Chain, IndexAddr, MachinePointerInfo());
+    SDValue Slot = DAG.getNode(ISD::SHL, DL, PtrVT, Index,
+                               DAG.getConstant(2, DL, MVT::i32));
+    SDValue TlsBlock =
+        DAG.getLoad(PtrVT, DL, Chain,
+                    DAG.getNode(ISD::ADD, DL, PtrVT, TlsArray, Slot),
+                    MachinePointerInfo());
+
+    SDValue OffsetHi = DAG.getTargetGlobalAddress(
+        GV, DL, PtrVT, GA->getOffset(), MipsII::MO_SECREL_HI);
+    SDValue OffsetLo = DAG.getTargetGlobalAddress(
+        GV, DL, PtrVT, GA->getOffset(), MipsII::MO_SECREL_LO);
+    SDValue Hi = DAG.getNode(MipsISD::TlsHi, DL, PtrVT, OffsetHi);
+    SDValue Lo = DAG.getNode(MipsISD::Lo, DL, PtrVT, OffsetLo);
+    SDValue BaseHi = DAG.getNode(ISD::ADD, DL, PtrVT, TlsBlock, Hi);
+    return DAG.getNode(ISD::ADD, DL, PtrVT, BaseHi, Lo);
+  }
 
   TLSModel::Model model = getTargetMachine().getTLSModel(GV);
 
@@ -2680,14 +2737,17 @@ lowerConstantPool(SDValue Op, SelectionDAG &DAG) const
   EVT Ty = Op.getValueType();
 
   if (!isPositionIndependent()) {
-    const MipsTargetObjectFile *TLOF =
-        static_cast<const MipsTargetObjectFile *>(
-            getTargetMachine().getObjFileLowering());
+    if (Subtarget.isTargetELF()) {
+      const MipsTargetObjectFile *TLOF =
+          static_cast<const MipsTargetObjectFile *>(
+              getTargetMachine().getObjFileLowering());
 
-    if (TLOF->IsConstantInSmallSection(DAG.getDataLayout(), N->getConstVal(),
-                                       &DAG.getMachineFunction().getFunction()))
-      // %gp_rel relocation
-      return getAddrGPRel(N, SDLoc(N), Ty, DAG, ABI.IsN64());
+      if (TLOF->IsConstantInSmallSection(
+              DAG.getDataLayout(), N->getConstVal(),
+              &DAG.getMachineFunction().getFunction()))
+        // %gp_rel relocation
+        return getAddrGPRel(N, SDLoc(N), Ty, DAG, ABI.IsN64());
+    }
 
     return Subtarget.hasSym32() ? getAddrNonPIC(N, SDLoc(N), Ty, DAG)
                                 : getAddrNonPICSym64(N, SDLoc(N), Ty, DAG);
@@ -3002,10 +3062,24 @@ lowerFRAMEADDR(SDValue Op, SelectionDAG &DAG) const {
     return SDValue();
   }
 
-  MachineFrameInfo &MFI = DAG.getMachineFunction().getFrameInfo();
+  MachineFunction &MF = DAG.getMachineFunction();
+  MachineFrameInfo &MFI = MF.getFrameInfo();
   MFI.setFrameAddressIsTaken(true);
   EVT VT = Op.getValueType();
   SDLoc DL(Op);
+  if (Subtarget.getTargetTriple().isOSWindows()) {
+    // On Windows NT MIPS, llvm.frameaddress(0) (used by _setjmp/_setjmpex)
+    // must return the NT establisher frame (incoming $sp in single-step frames,
+    // or incoming $sp - WinSaveArea in two-step frames) rather than $fp at the
+    // bottom of the frame.
+    auto *MipsFI = MF.getInfo<MipsFunctionInfo>();
+    int FI = MipsFI->getWinEHFrameAddrFI();
+    if (FI == INT_MAX) {
+      FI = MFI.CreateFixedObject(ABI.ArePtrs64bit() ? 8 : 4, 0, false);
+      MipsFI->setWinEHFrameAddrFI(FI);
+    }
+    return DAG.getFrameIndex(FI, VT);
+  }
   SDValue FrameAddr = DAG.getCopyFromReg(
       DAG.getEntryNode(), DL, ABI.IsN64() ? Mips::FP_64 : Mips::FP, VT);
   return FrameAddr;
@@ -3346,6 +3420,202 @@ SDValue MipsTargetLowering::lowerEH_DWARF_CFA(SDValue Op,
   EVT ValTy = Op->getValueType(0);
   int FI = MFI.CreateFixedObject(Op.getValueSizeInBits() / 8, 0, false);
   return DAG.getFrameIndex(FI, ValTy);
+}
+
+bool MipsTargetLowering::hasInlineStackProbe(const MachineFunction &MF) const {
+  if (!Subtarget.getTargetTriple().isOSWindows() || Subtarget.getABI().IsN64())
+    return false;
+  const Function &F = MF.getFunction();
+  return F.hasFnAttribute("probe-stack") &&
+         F.getFnAttribute("probe-stack").getValueAsString() == "inline-asm";
+}
+
+unsigned
+MipsTargetLowering::getStackProbeSize(const MachineFunction &MF) const {
+  unsigned StackAlign = Subtarget.getFrameLowering()->getStackAlign().value();
+  unsigned Size =
+      MF.getFunction().getFnAttributeAsParsedInteger("stack-probe-size", 4096);
+  Size = std::min(Size, 16384u) & ~(StackAlign - 1);
+  return std::max(Size, StackAlign);
+}
+
+// NT grows a stack only through the guard page directly below its committed
+// part, so an alloca must touch each page it skips before $sp moves past
+// it, down to the new bottom. In Windows EH functions, the outgoing call frame
+// stays reserved at [0($sp), MaxCallFrameSize($sp)) so throwing calls never
+// move $sp across a catch continuation; keep that area below the dynamic
+// allocation as well.
+SDValue MipsTargetLowering::lowerDYNAMIC_STACKALLOC(SDValue Op,
+                                                    SelectionDAG &DAG) const {
+  MachineFunction &MF = DAG.getMachineFunction();
+  bool NeedsProbe = hasInlineStackProbe(MF);
+  bool PreserveCallFrame = MF.hasEHFunclets();
+  if (!NeedsProbe && !PreserveCallFrame)
+    return SDValue();
+
+  SDLoc DL(Op);
+  EVT VT = Op.getValueType();
+  SDValue Chain = Op.getOperand(0);
+  SDValue Size = Op.getOperand(1);
+  MaybeAlign Alignment =
+      cast<ConstantSDNode>(Op.getOperand(2))->getMaybeAlignValue();
+  bool OverAligned =
+      Alignment && *Alignment > Subtarget.getFrameLowering()->getStackAlign();
+
+  // Bracket with CALLSEQ_START/CALLSEQ_END so SelectionDAG cannot schedule
+  // this stack-pointer adjustment inside an active call sequence.
+  Chain = DAG.getCALLSEQ_START(Chain, 0, 0, DL);
+
+  SDValue OldSP = DAG.getCopyFromReg(Chain, DL, ABI.GetStackPtr(), VT);
+  Chain = OldSP.getValue(1);
+
+  SDValue DynOff;
+  if (PreserveCallFrame)
+    DynOff = DAG.getNode(MipsISD::DYNAREA_OFF, DL, VT);
+
+  SDValue NewSP;
+  SDValue Result;
+  if (PreserveCallFrame && OverAligned) {
+    // Keep the reserved outgoing call frame [NewSP, NewSP + DynOff) below the
+    // over-aligned allocation Result = ((OldSP + DynOff) - Size) & -Alignment.
+    SDValue UsableTop = DAG.getNode(ISD::ADD, DL, VT, OldSP, DynOff);
+    SDValue RawPtr = DAG.getNode(ISD::SUB, DL, VT, UsableTop, Size);
+    Result = DAG.getNode(ISD::AND, DL, VT, RawPtr,
+                         DAG.getSignedConstant(-Alignment->value(), DL, VT));
+    NewSP = DAG.getNode(ISD::SUB, DL, VT, Result, DynOff);
+  } else {
+    NewSP = DAG.getNode(ISD::SUB, DL, VT, OldSP, Size);
+    if (OverAligned)
+      NewSP = DAG.getNode(ISD::AND, DL, VT, NewSP,
+                          DAG.getSignedConstant(-Alignment->value(), DL, VT));
+  }
+
+  if (NeedsProbe) {
+    // Saturate NewSP to 0 on unsigned underflow (Size > OldSP or wraparound)
+    // so huge dynamic allocas still probe down into the guard page and fault
+    // with STATUS_STACK_OVERFLOW rather than wrapping above OldSP and skipping
+    // probes.
+    SDValue Underflow = DAG.getSetCC(DL, VT, OldSP, Size, ISD::SETULT);
+    if (PreserveCallFrame && OverAligned) {
+      SDValue Wrapped = DAG.getSetCC(DL, VT, OldSP, NewSP, ISD::SETULT);
+      Underflow = DAG.getNode(ISD::OR, DL, VT, Underflow, Wrapped);
+    }
+    SDValue Mask = DAG.getNode(ISD::ADD, DL, VT, Underflow,
+                               DAG.getSignedConstant(-1, DL, VT));
+    NewSP = DAG.getNode(ISD::AND, DL, VT, NewSP, Mask);
+    Chain = DAG.getNode(MipsISD::PROBED_ALLOCA, DL, MVT::Other, Chain, NewSP);
+  } else {
+    Chain = DAG.getCopyToReg(Chain, DL, ABI.GetStackPtr(), NewSP);
+  }
+
+  if (!Result)
+    Result = PreserveCallFrame ? DAG.getNode(ISD::ADD, DL, VT, NewSP, DynOff)
+                               : NewSP;
+
+  Chain = DAG.getCALLSEQ_END(Chain, 0, 0, SDValue(), DL);
+  return DAG.getMergeValues({Result, Chain}, DL);
+}
+
+// Probe the pages between $sp and NewSP, top to bottom, then set $sp:
+//
+//   [MBB]   old = $sp; lim = new + PS; cur = old - PS
+//           beq (lim <u old), $zero, Last
+//   [Loop]  sw $zero, 0(cur); c = lim <u cur; cur -= PS; bne c, $zero, Loop
+//   [Last]  beq (new <u old), $zero, Done
+//   [Touch] sw $zero, 0(new)
+//   [Done]  $sp = new
+//
+// Every probe lies less than one page below the previous one (or below the old
+// $sp), and the page holding the new $sp is touched. The decrement comes last
+// in the loop, so it is what the delay slot filler moves under the branch.
+MachineBasicBlock *
+MipsTargetLowering::emitProbedAlloca(MachineInstr &MI,
+                                     MachineBasicBlock *MBB) const {
+  MachineFunction &MF = *MBB->getParent();
+  const TargetInstrInfo &TII = *Subtarget.getInstrInfo();
+  MachineRegisterInfo &MRI = MF.getRegInfo();
+  const TargetRegisterClass *RC = &Mips::GPR32RegClass;
+  DebugLoc DL = MI.getDebugLoc();
+  Register NewSP = MI.getOperand(0).getReg();
+  int64_t ProbeSize = getStackProbeSize(MF);
+
+  const BasicBlock *LLVMBB = MBB->getBasicBlock();
+  MachineFunction::iterator InsertPt = std::next(MBB->getIterator());
+  MachineBasicBlock *LoopMBB = MF.CreateMachineBasicBlock(LLVMBB);
+  MachineBasicBlock *LastMBB = MF.CreateMachineBasicBlock(LLVMBB);
+  MachineBasicBlock *TouchMBB = MF.CreateMachineBasicBlock(LLVMBB);
+  MachineBasicBlock *DoneMBB = MF.CreateMachineBasicBlock(LLVMBB);
+  MF.insert(InsertPt, LoopMBB);
+  MF.insert(InsertPt, LastMBB);
+  MF.insert(InsertPt, TouchMBB);
+  MF.insert(InsertPt, DoneMBB);
+  DoneMBB->splice(DoneMBB->begin(), MBB,
+                  std::next(MachineBasicBlock::iterator(MI)), MBB->end());
+  DoneMBB->transferSuccessorsAndUpdatePHIs(MBB);
+
+  Register OldSP = MRI.createVirtualRegister(RC);
+  Register Lim = MRI.createVirtualRegister(RC);
+  Register Start = MRI.createVirtualRegister(RC);
+  Register C0 = MRI.createVirtualRegister(RC);
+  BuildMI(*MBB, MI, DL, TII.get(TargetOpcode::COPY), OldSP)
+      .addReg(ABI.GetStackPtr());
+  BuildMI(*MBB, MI, DL, TII.get(Mips::ADDiu), Lim)
+      .addReg(NewSP)
+      .addImm(ProbeSize);
+  BuildMI(*MBB, MI, DL, TII.get(Mips::ADDiu), Start)
+      .addReg(OldSP)
+      .addImm(-ProbeSize);
+  BuildMI(*MBB, MI, DL, TII.get(Mips::SLTu), C0).addReg(Lim).addReg(OldSP);
+  BuildMI(*MBB, MI, DL, TII.get(Mips::BEQ))
+      .addReg(C0)
+      .addReg(Mips::R0)
+      .addMBB(LastMBB);
+  MBB->addSuccessor(LoopMBB);
+  MBB->addSuccessor(LastMBB);
+
+  Register Cur = MRI.createVirtualRegister(RC);
+  Register Next = MRI.createVirtualRegister(RC);
+  Register C = MRI.createVirtualRegister(RC);
+  BuildMI(LoopMBB, DL, TII.get(TargetOpcode::PHI), Cur)
+      .addReg(Start)
+      .addMBB(MBB)
+      .addReg(Next)
+      .addMBB(LoopMBB);
+  BuildMI(LoopMBB, DL, TII.get(Mips::SW))
+      .addReg(Mips::R0)
+      .addReg(Cur)
+      .addImm(0);
+  BuildMI(LoopMBB, DL, TII.get(Mips::SLTu), C).addReg(Lim).addReg(Cur);
+  BuildMI(LoopMBB, DL, TII.get(Mips::ADDiu), Next)
+      .addReg(Cur)
+      .addImm(-ProbeSize);
+  BuildMI(LoopMBB, DL, TII.get(Mips::BNE))
+      .addReg(C)
+      .addReg(Mips::R0)
+      .addMBB(LoopMBB);
+  LoopMBB->addSuccessor(LoopMBB);
+  LoopMBB->addSuccessor(LastMBB);
+
+  Register C2 = MRI.createVirtualRegister(RC);
+  BuildMI(LastMBB, DL, TII.get(Mips::SLTu), C2).addReg(NewSP).addReg(OldSP);
+  BuildMI(LastMBB, DL, TII.get(Mips::BEQ))
+      .addReg(C2)
+      .addReg(Mips::R0)
+      .addMBB(DoneMBB);
+  LastMBB->addSuccessor(TouchMBB);
+  LastMBB->addSuccessor(DoneMBB);
+
+  BuildMI(TouchMBB, DL, TII.get(Mips::SW))
+      .addReg(Mips::R0)
+      .addReg(NewSP)
+      .addImm(0);
+  TouchMBB->addSuccessor(DoneMBB);
+
+  BuildMI(*DoneMBB, DoneMBB->begin(), DL, TII.get(TargetOpcode::COPY),
+          ABI.GetStackPtr())
+      .addReg(NewSP);
+  MI.eraseFromParent();
+  return DoneMBB;
 }
 
 SDValue MipsTargetLowering::lowerFP_TO_SINT(SDValue Op,
@@ -4233,6 +4503,48 @@ static SDValue UnpackFromArgumentSlot(SDValue Val, const CCValAssign &VA,
 //===----------------------------------------------------------------------===//
 //             Formal Arguments Calling Convention Implementation
 //===----------------------------------------------------------------------===//
+static const AllocaInst *
+findWinVarArgParamHomeAlloca(const Function &Func, const Argument *Arg) {
+  const BasicBlock &Entry = Func.getEntryBlock();
+  for (const Instruction &I : Entry) {
+    const auto *SI = dyn_cast<StoreInst>(&I);
+    if (!SI || SI->isVolatile() || SI->isAtomic())
+      continue;
+    if (SI->getValueOperand() != Arg)
+      continue;
+    const auto *AI = dyn_cast<AllocaInst>(SI->getPointerOperand());
+    if (!AI || !AI->isStaticAlloca() || AI->getParent() != &Entry)
+      continue;
+    bool UsedBeforeStore = false;
+    for (auto It = AI->getIterator(); &*It != SI; ++It) {
+      if (&*It == AI)
+        continue;
+      if (llvm::is_contained(It->operands(), AI)) {
+        UsedBeforeStore = true;
+        break;
+      }
+    }
+    if (!UsedBeforeStore)
+      return AI;
+  }
+  return nullptr;
+}
+
+static int getO32ArgHomeOffset(Register ArgReg) {
+  switch (ArgReg.id()) {
+  case Mips::R4:
+    return 0;
+  case Mips::R5:
+    return 4;
+  case Mips::R6:
+    return 8;
+  case Mips::R7:
+    return 12;
+  default:
+    return -1;
+  }
+}
+
 /// LowerFormalArguments - transform physical registers into virtual registers
 /// and generate load operations for arguments places on the stack.
 SDValue MipsTargetLowering::LowerFormalArguments(
@@ -4335,8 +4647,10 @@ SDValue MipsTargetLowering::LowerFormalArguments(
       assert(VA.isMemLoc());
 
       // The stack pointer offset is relative to the caller stack frame.
-      int FI = MFI.CreateFixedObject(LocVT.getSizeInBits() / 8,
-                                     VA.getLocMemOffset(), true);
+      int FI = MFI.CreateFixedObject(
+          LocVT.getSizeInBits() / 8, VA.getLocMemOffset(),
+          /*IsImmutable=*/!(Subtarget.isTargetWindows() && IsVarArg),
+          /*isAliased=*/Subtarget.isTargetWindows() && IsVarArg);
 
       // Create load nodes to retrieve arguments from the stack
       SDValue FIN = DAG.getFrameIndex(FI, getPointerTy(DAG.getDataLayout()));
@@ -4349,6 +4663,50 @@ SDValue MipsTargetLowering::LowerFormalArguments(
           UnpackFromArgumentSlot(ArgValue, VA, Ins[InsIdx].ArgVT, DL, DAG);
 
       InVals.push_back(ArgValue);
+    }
+
+    // On Windows MIPS O32, standard <stdarg.h> implementations compute
+    // va_start(ap, v) from &v + sizeof(v). Map entry-block parameter home
+    // allocas of variadic functions directly onto the caller's contiguous
+    // argument home area (incoming $sp + 0..12 and incoming stack slots).
+    if (Subtarget.isTargetWindows() && ABI.IsO32() && IsVarArg &&
+        Ins[InsIdx].isOrigArg() && Ins[InsIdx].PartOffset == 0 &&
+        !Flags.isSRet() && !Flags.isByVal()) {
+      int HomeOffset =
+          IsRegLoc ? getO32ArgHomeOffset(VA.getLocReg()) : VA.getLocMemOffset();
+      if (HomeOffset >= 0) {
+        if (const AllocaInst *AI =
+                findWinVarArgParamHomeAlloca(Func, &*FuncArg)) {
+          const DataLayout &DL = DAG.getDataLayout();
+          TypeSize AllocSize =
+              AI->getAllocationSize(DL).value_or(TypeSize::getZero());
+          uint64_t ArgSlotSize =
+              alignTo(DL.getTypeAllocSize(FuncArg->getType()), 4);
+          if (!AllocSize.isScalable() && AllocSize.getKnownMinValue() > 0 &&
+              AllocSize.getKnownMinValue() <= ArgSlotSize &&
+              AI->getAlign().value() <= 8 &&
+              (HomeOffset % AI->getAlign().value()) == 0) {
+            int LocalFI = -1;
+            for (int ObjFI = 0, EndFI = MFI.getObjectIndexEnd(); ObjFI < EndFI;
+                 ++ObjFI) {
+              if (MFI.getObjectAllocation(ObjFI) == AI) {
+                LocalFI = ObjFI;
+                break;
+              }
+            }
+            if (LocalFI >= 0 && LocalFI != MFI.getStackProtectorIndex() &&
+                llvm::none_of(MipsFI->getWinVarArgParamHomes(),
+                              [LocalFI](const std::pair<int, int> &P) {
+                                return P.first == LocalFI;
+                              })) {
+              int FixedFI = MFI.CreateFixedObject(
+                  ArgSlotSize, HomeOffset, /*IsImmutable=*/false,
+                  /*isAliased=*/true);
+              MipsFI->addWinVarArgParamHome(LocalFI, FixedFI);
+            }
+          }
+        }
+      }
     }
   }
 
@@ -5173,7 +5531,10 @@ void MipsTargetLowering::writeVarArgRegs(std::vector<SDValue> &OutChains,
 
   // Record the frame index of the first variable argument
   // which is a value necessary to VASTART.
-  int FI = MFI.CreateFixedObject(RegSizeInBytes, VaArgOffset, true);
+  bool IsWindows = Subtarget.isTargetWindows();
+  int FI = MFI.CreateFixedObject(RegSizeInBytes, VaArgOffset,
+                                 /*IsImmutable=*/!IsWindows,
+                                 /*isAliased=*/IsWindows);
   MipsFI->setVarArgsFrameIndex(FI);
 
   // Copy the integer registers that have not been used for argument passing
@@ -5184,7 +5545,9 @@ void MipsTargetLowering::writeVarArgRegs(std::vector<SDValue> &OutChains,
        ++I, VaArgOffset += RegSizeInBytes) {
     unsigned Reg = addLiveIn(MF, ArgRegs[I], RC);
     SDValue ArgValue = DAG.getCopyFromReg(Chain, DL, Reg, RegTy);
-    FI = MFI.CreateFixedObject(RegSizeInBytes, VaArgOffset, true);
+    FI = MFI.CreateFixedObject(RegSizeInBytes, VaArgOffset,
+                               /*IsImmutable=*/!IsWindows,
+                               /*isAliased=*/IsWindows);
     SDValue PtrOff = DAG.getFrameIndex(FI, getPointerTy(DAG.getDataLayout()));
     SDValue Store =
         DAG.getStore(Chain, DL, ArgValue, PtrOff, MachinePointerInfo());

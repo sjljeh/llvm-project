@@ -51,6 +51,8 @@ EHPersonality llvm::classifyEHPersonality(const Value *Pers) {
       .Case("_except_handler4_noexcept", EHPersonality::MSVC_X86SEH)
       .Case("__C_specific_handler", EHPersonality::MSVC_TableSEH)
       .Case("__C_specific_handler_noexcept", EHPersonality::MSVC_TableSEH)
+      .Case("_CxxFrameHandler", EHPersonality::MSVC_CXX)
+      .Case("__CxxFrameHandler", EHPersonality::MSVC_CXX)
       .Case("__CxxFrameHandler3", EHPersonality::MSVC_CXX)
       .Case("__CxxFrameHandler4", EHPersonality::MSVC_CXX)
       .Case("ProcessCLRException", EHPersonality::CoreCLR)

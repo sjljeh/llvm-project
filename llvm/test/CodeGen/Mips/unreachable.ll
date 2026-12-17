@@ -4,6 +4,7 @@
 define void @unreachable() {
 ; MIPSEL-LABEL: unreachable:
 ; MIPSEL:       # %bb.0: # %entry
+; MIPSEL-NEXT:    .seh_endprologue
 ; MIPSEL-NEXT:    .insn
 ; MIPSEL-NEXT:    nop
 

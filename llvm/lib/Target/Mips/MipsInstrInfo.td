@@ -274,6 +274,7 @@ def HasVirt  : Predicate<"Subtarget->hasVirt()">,
                AssemblerPredicate<(all_of FeatureVirt)>;
 def HasGINV  : Predicate<"Subtarget->hasGINV()">,
                AssemblerPredicate<(all_of FeatureGINV)>;
+def IsWindows : Predicate<"Subtarget->isTargetWindows()">;
 //===----------------------------------------------------------------------===//
 // Mips GPR size adjectives.
 // They are mutually exclusive.
@@ -2303,6 +2304,8 @@ let AdditionalPredicates = [NotInMicroMips] in {
   def SYSCALL : MMRel, SYS_FT<"syscall", uimm20>, SYS_FM<0xc>,
                 ISA_MIPS1;
   def TRAP : TrapBase<BREAK>, ISA_MIPS1_NOT_MIPS2;
+  let AdditionalPredicates = [IsWindows, NotInMicroMips] in
+  def : MipsPat<(debugtrap), (BREAK 22, 0)>, ISA_MIPS1;
   def SDBBP : MMRel, SYS_FT<"sdbbp", uimm20>, SDBBP_FM,
               ISA_MIPS32_NOT_32R6_64R6;
 
@@ -2427,6 +2430,57 @@ class PseudoReturnBase<RegisterOperand RO> : MipsPseudo<(outs), (ins RO:$rs),
 }
 
 def PseudoReturn : PseudoReturnBase<GPR32Opnd>;
+
+let isCodeGenOnly = 1, hasSideEffects = 1, hasNoSchedulingInfo = 1,
+    isMeta = 1 in
+def SEH_PrologEnd : MipsPseudo<(outs), (ins), []>;
+
+// Windows stack probes. PROBED_ALLOCA_NT touches each page between $sp and
+// the new $sp, then sets $sp (MipsTargetLowering::emitProbedAlloca).
+// NT_PROBE_STACK marks where the prologue probes the fixed frame; its
+// operands are the current and final $sp, as offsets below the incoming $sp
+// (MipsSEFrameLowering::inlineStackProbe).
+def MipsProbedAlloca : SDNode<"MipsISD::PROBED_ALLOCA",
+                              SDTypeProfile<0, 1, [SDTCisVT<0, i32>]>,
+                              [SDNPHasChain, SDNPMayStore]>;
+let isCodeGenOnly = 1, hasSideEffects = 1, hasNoSchedulingInfo = 1,
+    usesCustomInserter = 1, Defs = [R29], Uses = [R29] in
+def PROBED_ALLOCA_NT : MipsPseudo<(outs), (ins GPR32Opnd:$newsp),
+                                  [(MipsProbedAlloca GPR32Opnd:$newsp)]>;
+let isCodeGenOnly = 1, hasSideEffects = 1, hasNoSchedulingInfo = 1,
+    Uses = [R29] in
+def NT_PROBE_STACK : MipsPseudo<(outs), (ins i32imm:$cur, i32imm:$final), []>;
+
+// Offset from $sp to the dynamic alloca area when the outgoing call frame is
+// reserved at the bottom of the stack; expanded in expandPostRAPseudo once PEI
+// finalizes MaxCallFrameSize.
+def MipsDynAreaOff : SDNode<"MipsISD::DYNAREA_OFF",
+                            SDTypeProfile<1, 0, [SDTCisVT<0, i32>]>>;
+let isCodeGenOnly = 1, hasSideEffects = 0, isReMaterializable = 1,
+    hasNoSchedulingInfo = 1 in
+def LOAD_DYNAREA_OFF : MipsPseudo<(outs GPR32Opnd:$dst), (ins),
+                                  [(set GPR32Opnd:$dst, (MipsDynAreaOff))]>;
+
+// The assembler-time offset from a parent function's NT establisher frame to
+// its llvm.localaddress, used by llvm.eh.recoverfp in SEH filters.
+def MipsLocalRecover : SDNode<"ISD::LOCAL_RECOVER",
+                              SDTypeProfile<1, 1, [SDTCisSameAs<0, 1>,
+                                                   SDTCisInt<1>]>>;
+let isCodeGenOnly = 1, hasSideEffects = 0, hasNoSchedulingInfo = 1,
+    Size = 8 in
+def SEH_RecoverFrameOffset : MipsPseudo<
+    (outs GPR32Opnd:$dst), (ins i32imm:$offset),
+    [(set GPR32Opnd:$dst, (MipsLocalRecover mcsym:$offset))]>;
+
+let isTerminator = 1, hasSideEffects = 1, isBarrier = 1, hasCtrlDep = 1,
+    isCodeGenOnly = 1, isReturn = 1, isEHScopeReturn = 1,
+    hasNoSchedulingInfo = 1 in {
+  let Size = 16 in
+  def CLEANUPRET : MipsPseudo<(outs), (ins), [(cleanupret bb)]>;
+  let Size = 24 in
+  def CATCHRET : MipsPseudo<(outs), (ins brtarget:$dst, brtarget:$from),
+                            [(catchret bb:$dst, bb:$from)]>;
+}
 
 // Exception handling related node and instructions.
 // The conversion sequence is:
@@ -2638,6 +2692,7 @@ class CacheOp<string instr_asm, Operand MemOpnd> :
 let AdditionalPredicates = [NotInMicroMips] in {
   def CACHE : MMRel, CacheOp<"cache", mem_simmptr>, CACHEOP_FM<0b101111>,
               INSN_MIPS3_32_NOT_32R6_64R6;
+  let mayLoad = 1, mayStore = 1 in
   def PREF :  MMRel, CacheOp<"pref", mem_simmptr>, CACHEOP_FM<0b110011>,
               INSN_MIPS3_32_NOT_32R6_64R6;
 }
@@ -3388,6 +3443,23 @@ let AdditionalPredicates = [NotInMicroMips] in {
   // peepholes
   def : MipsPat<(store (i32 0), (addr MemBase:$dst_base, iPTR:$dst_offset)),
                 (SW R0, $dst_base, $dst_offset)>, ISA_MIPS1;
+
+  // Data prefetch lowering for MIPS IV / MIPS32 (pre-R6).
+  def : MipsPat<(prefetch (addr MemBase:$base, iPTR:$offset), (i32 0), (i32 0),
+                          (i32 timm)),
+                (PREF $base, $offset, 4)>, INSN_MIPS4_32_NOT_32R6_64R6;
+  def : MipsPat<(prefetch (addr MemBase:$base, iPTR:$offset), (i32 1), (i32 0),
+                          (i32 timm)),
+                (PREF $base, $offset, 5)>, INSN_MIPS4_32_NOT_32R6_64R6;
+  def : MipsPat<(prefetch (addr MemBase:$base, iPTR:$offset), (i32 0), (i32 timm),
+                          (i32 timm)),
+                (PREF $base, $offset, 0)>, INSN_MIPS4_32_NOT_32R6_64R6;
+  def : MipsPat<(prefetch (addr MemBase:$base, iPTR:$offset), (i32 1), (i32 timm),
+                          (i32 timm)),
+                (PREF $base, $offset, 1)>, INSN_MIPS4_32_NOT_32R6_64R6;
+  def : MipsPat<(prefetch (addr MemBase:$base, iPTR:$offset), (i32 timm),
+                          (i32 timm), (i32 timm)),
+                (PREF $base, $offset, 0)>, INSN_MIPS4_32_NOT_32R6_64R6;
 }
 
 // brcond patterns

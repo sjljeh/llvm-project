@@ -4716,6 +4716,42 @@ def Mips16CompilerRt : LibcallLibrary<"compiler-rt",
   (add Mips16HardFloatLibcalls), isMips16HardFloat>;
 
 //===----------------------------------------------------------------------===//
+// MIPS Windows MSVC Runtime Libcalls
+//===----------------------------------------------------------------------===//
+
+def isMIPS32WindowsMSVC
+    : RuntimeLibcallAvailability<(all_of IsMIPS32, IsWindowsMSVCEnv)>;
+
+// Windows MSVC MIPS CRT 64-bit integer division/remainder and 64-bit integer
+// <-> IEEE floating-point conversion helpers.
+defset list<RuntimeLibcallImpl> MipsWindowsMSVC64Libcalls = {
+  def __ll_div : RuntimeLibcallImpl<SDIV_I64>;
+  def __ll_rem : RuntimeLibcallImpl<SREM_I64>;
+  def __ull_div : RuntimeLibcallImpl<UDIV_I64>;
+  def __ull_rem : RuntimeLibcallImpl<UREM_I64>;
+  def __ll_to_d : RuntimeLibcallImpl<SINTTOFP_I64_F64>;
+  def __ull_to_d : RuntimeLibcallImpl<UINTTOFP_I64_F64>;
+  def __ll_to_f : RuntimeLibcallImpl<SINTTOFP_I64_F32>;
+  def __ull_to_f : RuntimeLibcallImpl<UINTTOFP_I64_F32>;
+  def __d_to_ll : RuntimeLibcallImpl<FPTOSINT_F64_I64>;
+  def __d_to_ull : RuntimeLibcallImpl<FPTOUINT_F64_I64>;
+  def __f_to_ll : RuntimeLibcallImpl<FPTOSINT_F32_I64>;
+  def __f_to_ull : RuntimeLibcallImpl<FPTOUINT_F32_I64>;
+}
+
+defvar MipsWindowsMSVC64Overrides = [
+  __divdi3, __moddi3, __udivdi3, __umoddi3,
+  __floatdidf, __floatundidf, __floatdisf, __floatundisf,
+  __fixdfdi, __fixunsdfdi, __fixsfdi, __fixunssfdi
+];
+
+def MipsWindowsMSVCCompilerRt : LibcallLibrary<"compiler-rt",
+  (add MipsWindowsMSVC64Libcalls), isMIPS32WindowsMSVC>;
+
+def : LibraryExclusion<"compiler-rt", isMIPS32WindowsMSVC,
+                       MipsWindowsMSVC64Overrides>;
+
+//===----------------------------------------------------------------------===//
 // MSP430 Runtime Libcalls
 //===----------------------------------------------------------------------===//
 

@@ -163,6 +163,13 @@ inline bool isNoOpWithoutInvoke(EHPersonality Pers) {
 /// when the callee can throw, so this inspects the callee as well.
 LLVM_ABI bool mayThrowInMSVCXXNoexcept(const CallBase &CB);
 
+/// Return true if \p Name is the original MSVC C++ personality used by
+/// Windows NT 4.0 on Alpha, MIPS, and PowerPC (__CxxFrameHandler on MIPS and
+/// PowerPC, _CxxFrameHandler on Alpha).
+inline bool isLegacyMSVCCXXPersonalityName(StringRef Name) {
+  return Name == "__CxxFrameHandler" || Name == "_CxxFrameHandler";
+}
+
 /// Return true if \p F contains any dynamic alloca not used with `inalloca`.
 /// WinEH funclets cannot safely host such allocas because their frame pointer
 /// belongs to the parent function and their outgoing call frame is pre-reserved
