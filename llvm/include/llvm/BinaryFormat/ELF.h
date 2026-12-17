@@ -246,6 +246,30 @@ enum {
 #include "ELFRelocs/AArch64.def"
 };
 
+// Alpha-specific e_flags.
+enum : unsigned {
+  EF_ALPHA_32BIT = 0x00000001U,
+  EF_ALPHA_CANRELAX = 0x00000002U,
+};
+
+// ELF relocation types for Alpha.
+enum {
+#include "ELFRelocs/Alpha.def"
+};
+
+// Alpha st_other values and literal-use relocation addends.
+enum {
+  STO_ALPHA_NOPV = 0x80,
+  STO_ALPHA_STD_GPLOAD = 0x88,
+  LITUSE_ALPHA_ADDR = 0,
+  LITUSE_ALPHA_BASE = 1,
+  LITUSE_ALPHA_BYTOFF = 2,
+  LITUSE_ALPHA_JSR = 3,
+  LITUSE_ALPHA_TLSGD = 4,
+  LITUSE_ALPHA_TLSLDM = 5,
+  LITUSE_ALPHA_JSRDIRECT = 6,
+};
+
 // Special values for the st_other field in the symbol table entry for AArch64.
 enum {
   // Symbol may follow different calling convention than base PCS.
@@ -943,6 +967,24 @@ enum {
 #include "ELFRelocs/NanoMips.def"
 };
 
+// Intel IA-64 specific e_flags.
+enum : unsigned {
+  EF_IA_64_MASKOS = 0x0000000f,
+  EF_IA_64_BE = 0x00000008,
+  EF_IA_64_ABI64 = 0x00000010,
+  EF_IA_64_REDUCEDFP = 0x00000020,
+  EF_IA_64_CONS_GP = 0x00000040,
+  EF_IA_64_NOFUNCDESC_CONS_GP = 0x00000080,
+  EF_IA_64_ABSOLUTE = 0x00000100,
+  EF_IA_64_ARCH = 0xff000000,
+  EF_IA_64_ARCHVER_1 = 0x01000000,
+};
+
+// ELF Relocation types for Intel IA-64
+enum {
+#include "ELFRelocs/IA64.def"
+};
+
 #undef ELF_RELOC
 
 // Section header.
@@ -1083,6 +1125,9 @@ enum : unsigned {
 
   SHT_HEXAGON_ATTRIBUTES = 0x70000003U,
 
+  SHT_IA_64_EXT = 0x70000000,
+  SHT_IA_64_UNWIND = 0x70000001,
+
   SHT_HIPROC = 0x7fffffff, // Highest processor arch-specific type.
   SHT_LOUSER = 0x80000000, // Lowest type reserved for applications.
   SHT_HIUSER = 0xffffffff  // Highest type reserved for applications.
@@ -1159,6 +1204,9 @@ enum : unsigned {
   // section that does not set this flag.
   SHF_X86_64_LARGE = 0x10000000,
 
+  // Section contributes to Alpha's GP-relative data area.
+  SHF_ALPHA_GPREL = 0x10000000,
+
   // All sections with the GPREL flag are grouped into a global data area
   // for faster accesses
   SHF_HEX_GPREL = 0x10000000,
@@ -1192,7 +1240,13 @@ enum : unsigned {
   SHF_ARM_PURECODE = 0x20000000,
 
   // Section contains only program instructions and no program data.
-  SHF_AARCH64_PURECODE = 0x20000000
+  SHF_AARCH64_PURECODE = 0x20000000,
+
+  // Section contains short data referenced via GP-relative offsets.
+  SHF_IA_64_SHORT = 0x10000000,
+
+  // Section contains speculative code without recovery code.
+  SHF_IA_64_NORECOV = 0x20000000
 };
 
 // Section Group Flags
@@ -1459,6 +1513,10 @@ enum {
 
   // RISCV program header types.
   PT_RISCV_ATTRIBUTES = 0x70000003,
+
+  // IA-64 program header types.
+  PT_IA_64_ARCHEXT = 0x70000000, // Platform architecture compatibility info
+  PT_IA_64_UNWIND = 0x70000001,  // Stack unwind tables
 };
 
 // Segment flag bits.
@@ -1467,7 +1525,9 @@ enum : unsigned {
   PF_W = 2,                // Write
   PF_R = 4,                // Read
   PF_MASKOS = 0x0ff00000,  // Bits for operating system-specific semantics.
-  PF_MASKPROC = 0xf0000000 // Bits for processor-specific semantics.
+  PF_MASKPROC = 0xf0000000, // Bits for processor-specific semantics.
+  PF_IA_64_NORECOV = 0x80000000 // Segment contains code with speculative
+                                // instructions without recovery code.
 };
 
 // Dynamic table entry for ELF32.
