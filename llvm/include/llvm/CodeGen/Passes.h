@@ -318,6 +318,16 @@ LLVM_ABI extern char &StackFrameLayoutAnalysisPassID;
 /// IfConverter - This pass performs machine code if conversion.
 LLVM_ABI extern char &IfConverterID;
 
+/// MachinePredicateRenamer - Locally renames scratch predicate live ranges to
+/// break false WAR/WAW dependencies before post-RA scheduling and bundling.
+LLVM_ABI extern char &MachinePredicateRenamerID;
+
+/// MachineRegionScheduler - Pre-RA pure-SSA acyclic region wavefront global
+/// scheduler that hoists safe ALU, compares, and fault-free loads into open
+/// issue slots of dominating blocks.
+LLVM_ABI extern char &MachineRegionSchedulerID;
+LLVM_ABI MachineFunctionPass *createMachineRegionSchedulerPass();
+
 LLVM_ABI FunctionPass *
 createIfConverterLegacyPass(std::function<bool(const MachineFunction &)> Ftor);
 

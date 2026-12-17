@@ -65,6 +65,7 @@
 #include "llvm/CodeGen/RegisterPressure.h"
 #include "llvm/CodeGen/ScheduleDAG.h"
 #include "llvm/CodeGen/ScheduleDAGMutation.h"
+#include "llvm/CodeGen/SlotIndexes.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/CodeGen/TargetOpcodes.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
@@ -371,12 +372,14 @@ bool MachinePipelinerLegacy::runOnMachineFunction(MachineFunction &MF) {
 PreservedAnalyses
 MachinePipelinerPass::run(MachineFunction &MF,
                           MachineFunctionAnalysisManager &MFAM) {
+  bool QueriedLIS = false;
   if (!runMachinePipeliner(
           MF,
           [&]() -> const MachineLoopInfo & {
             return MFAM.getResult<MachineLoopAnalysis>(MF);
           },
           [&]() -> LiveIntervals & {
+            QueriedLIS = true;
             return MFAM.getResult<LiveIntervalsAnalysis>(MF);
           },
           [&]() -> AAResults & {
@@ -393,8 +396,18 @@ MachinePipelinerPass::run(MachineFunction &MF,
           },
           [&]() -> MachineDominatorTree * {
             return MFAM.getCachedResult<MachineDominatorTreeAnalysis>(MF);
-          }))
-    return PreservedAnalyses::all();
+          })) {
+    if (!QueriedLIS)
+      return PreservedAnalyses::all();
+    // MachinePipeliner runs while the function is still in SSA form (before
+    // PHIElimination). Abandon any lazily computed SSA-form LiveIntervals and
+    // SlotIndexes so downstream non-SSA passes (such as RAGreedy) recompute
+    // fresh post-PHI intervals, matching the legacy pass manager.
+    PreservedAnalyses PA = PreservedAnalyses::all();
+    PA.abandon<LiveIntervalsAnalysis>();
+    PA.abandon<SlotIndexesAnalysis>();
+    return PA;
+  }
 
   PreservedAnalyses PA = getMachineFunctionPassPreservedAnalyses();
   PA.preserve<MachineRegisterClassAnalysis>();
@@ -438,7 +451,10 @@ bool MachinePipelinerImpl::scheduleLoop(MachineLoop &L) {
   if (useSwingModuloScheduler())
     Changed = swingModuloScheduler(L);
 
-  if (useWindowScheduler(Changed))
+  if (Changed && !RegClassInfo->hasCurrentReservedRegs())
+    RegClassInfo->updateReservedRegs(MF->getRegInfo().getReservedRegs());
+
+  if (useWindowScheduler(Changed) && !LI.LoopPipelinerInfo->isWhileLoop())
     Changed = runWindowScheduler(L);
 
 #ifdef EXPENSIVE_CHECKS
@@ -954,11 +970,9 @@ void SwingSchedulerDAG::schedule() {
     });
     return;
   }
-  // Check that the maximum stage count is less than user-defined limit.
-  if (Opts.pipeliner_max_stages > -1 &&
-      (int)numStages > Opts.pipeliner_max_stages) {
-    LLVM_DEBUG(dbgs() << "numStages:" << numStages << ">"
-                      << Opts.pipeliner_max_stages
+  // Check that the maximum stage count is less than user-defined/policy limit.
+  if (Policy.MaxStages > -1 && (int)numStages > Policy.MaxStages) {
+    LLVM_DEBUG(dbgs() << "numStages:" << numStages << ">" << Policy.MaxStages
                       << " : too many stages, abort\n");
     NumFailLargeMaxStage++;
     ORE->emit([&]() {
@@ -966,7 +980,7 @@ void SwingSchedulerDAG::schedule() {
                  DEBUG_TYPE, "schedule", Loop.getStartLoc(), Loop.getHeader())
              << "Too many stages in schedule: "
              << ore::NV("numStages", (int)numStages) << " > "
-             << ore::NV("SwpMaxStages", Opts.pipeliner_max_stages)
+             << ore::NV("SwpMaxStages", Policy.MaxStages)
              << ". Refer to -pipeliner-max-stages.";
     });
     return;
@@ -1005,6 +1019,20 @@ void SwingSchedulerDAG::schedule() {
     MSTI.annotate();
     return;
   }
+  // Allow targets with hardware rotating registers (e.g., IA-64 br.ctop/br.wtop)
+  // to emit a single predicated kernel without software prolog/epilog copies.
+  if (NewInstrChanges.empty() &&
+      LoopPipelinerInfo->expandModuloSchedule(MF, MS, LIS, MDT)) {
+    ++NumPipelined;
+    return;
+  }
+  if (LoopPipelinerInfo->isWhileLoop()) {
+    LLVM_DEBUG(dbgs() << "While-loop requires target custom modulo schedule "
+                         "expander, abort pipelining\n");
+    Scheduled = false;
+    return;
+  }
+
   // ModuloScheduleExpander cannot rotate a chained loop-carried PHI recurrence
   // through the epilog and would emit a stale value on the last iteration.
   // The PeelingModuloScheduleExpander handles such loops correctly, but it
@@ -2852,6 +2880,7 @@ void SwingSchedulerDAG::initPolicy() {
   // After subtarget overrides, apply command line options.
   Policy.ShouldLimitRegPressure =
       valueOr(Opts.pipeliner_register_pressure, Policy.ShouldLimitRegPressure);
+  Policy.MaxStages = Opts.pipeliner_max_stages.value_or(Policy.MaxStages);
 }
 
 /// Process the nodes in the computed order and create the pipelined schedule
@@ -2870,6 +2899,32 @@ bool SwingSchedulerDAG::schedulePipeline(SMSchedule &Schedule) {
         std::make_unique<HighRegisterPressureDetector>(Loop.getHeader(), MF);
     HRPDetector->init(RegClassInfo);
   }
+  // For while-loops whose exit-condition compare must land in Stage 0, collect
+  // the intra-iteration (distance 0) ancestor chain feeding the loop-closing
+  // compare so backward scheduling does not push it to LateStart (= II - 1),
+  // which would force the compare into Stage 1 at every candidate II.
+  SmallPtrSet<SUnit *, 16> WhileCmpChain;
+  if (LoopPipelinerInfo->isWhileLoop()) {
+    SmallVector<SUnit *, 16> Worklist;
+    for (SUnit &SU : SUnits) {
+      if (SU.isInstr() &&
+          LoopPipelinerInfo->shouldIgnoreForPipelining(SU.getInstr()) &&
+          WhileCmpChain.insert(&SU).second)
+        Worklist.push_back(&SU);
+    }
+    while (!Worklist.empty()) {
+      SUnit *Cur = Worklist.pop_back_val();
+      for (const auto &IE : DDG->getInEdges(Cur)) {
+        if (IE.getDistance() != 0)
+          continue;
+        SUnit *Src = IE.getSrc();
+        if (Src && Src->isInstr() && !Src->getInstr()->isPHI() &&
+            WhileCmpChain.insert(Src).second)
+          Worklist.push_back(Src);
+      }
+    }
+  }
+
   // Keep increasing II until a valid schedule is found.
   for (unsigned II = MII; II <= MAX_II && !scheduleFound; ++II) {
     Schedule.reset();
@@ -2900,10 +2955,20 @@ bool SwingSchedulerDAG::schedulePipeline(SMSchedule &Schedule) {
       else if (EarlyStart != INT_MIN && LateStart == INT_MAX)
         scheduleFound =
             Schedule.insert(SU, EarlyStart, EarlyStart + (int)II - 1, II);
-      else if (EarlyStart == INT_MIN && LateStart != INT_MAX)
-        scheduleFound =
-            Schedule.insert(SU, LateStart, LateStart - (int)II + 1, II);
-      else if (EarlyStart != INT_MIN && LateStart != INT_MAX) {
+      else if (EarlyStart == INT_MIN && LateStart != INT_MAX) {
+        if (WhileCmpChain.contains(SU)) {
+          int MinC = LateStart - static_cast<int>(II) + 1;
+          int EarlyC = std::clamp(
+              Schedule.getFirstCycle() + static_cast<int>(getASAP(SU)), MinC,
+              LateStart);
+          scheduleFound = Schedule.insert(SU, EarlyC, LateStart, II);
+          if (!scheduleFound && EarlyC > MinC)
+            scheduleFound = Schedule.insert(SU, EarlyC - 1, MinC, II);
+        } else {
+          scheduleFound =
+              Schedule.insert(SU, LateStart, LateStart - (int)II + 1, II);
+        }
+      } else if (EarlyStart != INT_MIN && LateStart != INT_MAX) {
         LateStart = std::min(LateStart, EarlyStart + (int)II - 1);
         // When scheduling a Phi it is better to start at the late cycle and
         // go backwards. The default order may insert the Phi too far away
@@ -2911,8 +2976,9 @@ bool SwingSchedulerDAG::schedulePipeline(SMSchedule &Schedule) {
         // Also, do backward search when all scheduled predecessors are
         // loop-carried output/order dependencies. Empirically, there are also
         // cases where scheduling becomes possible with backward search.
-        if (SU->getInstr()->isPHI() ||
-            Schedule.onlyHasLoopCarriedOutputOrOrderPreds(SU, this->getDDG()))
+        if (!WhileCmpChain.contains(SU) &&
+            (SU->getInstr()->isPHI() ||
+             Schedule.onlyHasLoopCarriedOutputOrOrderPreds(SU, this->getDDG())))
           scheduleFound = Schedule.insert(SU, LateStart, EarlyStart, II);
         else
           scheduleFound = Schedule.insert(SU, EarlyStart, LateStart, II);
@@ -2925,8 +2991,8 @@ bool SwingSchedulerDAG::schedulePipeline(SMSchedule &Schedule) {
       // Even if we find a schedule, make sure the schedule doesn't exceed the
       // allowable number of stages. We keep trying if this happens.
       if (scheduleFound)
-        if (Opts.pipeliner_max_stages > -1 &&
-            Schedule.getMaxStageCount() > (unsigned)Opts.pipeliner_max_stages)
+        if (Policy.MaxStages > -1 &&
+            Schedule.getMaxStageCount() > (unsigned)Policy.MaxStages)
           scheduleFound = false;
 
       LLVM_DEBUG({
@@ -2954,13 +3020,27 @@ bool SwingSchedulerDAG::schedulePipeline(SMSchedule &Schedule) {
     if (scheduleFound && HRPDetector)
       scheduleFound =
           !HRPDetector->detect(this, Schedule, Schedule.getMaxStageCount());
+
+    // When target policy requests retry-on-reject, evaluate the target filter
+    // inside the II search loop so schedules that exceed rotating-register or
+    // stage-ordering budgets at a tight II can succeed at a slightly larger II.
+    if (scheduleFound && Policy.RetryOnTargetReject) {
+      if (Schedule.getMaxStageCount() == 0) {
+        scheduleFound = false;
+        break;
+      }
+      scheduleFound = LoopPipelinerInfo->shouldUseSchedule(*this, Schedule);
+      if (!scheduleFound)
+        LLVM_DEBUG(dbgs() << "Target rejected schedule at II=" << II
+                          << ", retrying larger II\n");
+    }
   }
 
   LLVM_DEBUG(dbgs() << "Schedule Found? " << scheduleFound
                     << " (II=" << Schedule.getInitiationInterval()
                     << ")\n");
 
-  if (scheduleFound) {
+  if (scheduleFound && !Policy.RetryOnTargetReject) {
     scheduleFound = LoopPipelinerInfo->shouldUseSchedule(*this, Schedule);
     if (!scheduleFound)
       LLVM_DEBUG(dbgs() << "Target rejected schedule\n");
@@ -3645,6 +3725,18 @@ SmallPtrSet<SUnit *, 8> SMSchedule::computeUnpipelineableNodes(
 // and ensure that they are in stage 0.  If unable to do so, return false.
 bool SMSchedule::normalizeNonPipelinedInstructions(
     SwingSchedulerDAG *SSD, TargetInstrInfo::PipelinerLoopInfo *PLI) {
+  // For while-loops whose continuation predicate is computed inside the loop
+  // body, keep the loop-closing compare inside the DAG with full latencies and
+  // simply require it to be scheduled in Stage 0 so no iteration executes
+  // speculatively past loop exit.
+  if (PLI->isWhileLoop()) {
+    for (SUnit &SU : SSD->SUnits)
+      if (SU.isInstr() && PLI->shouldIgnoreForPipelining(SU.getInstr()) &&
+          stageScheduled(&SU) != 0)
+        return false;
+    return true;
+  }
+
   SmallPtrSet<SUnit *, 8> DNP = computeUnpipelineableNodes(SSD, PLI);
 
   int NewLastCycle = INT_MIN;

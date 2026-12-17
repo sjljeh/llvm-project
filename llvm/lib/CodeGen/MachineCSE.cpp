@@ -814,11 +814,13 @@ bool MachineCSEImpl::isPRECandidate(MachineInstr *MI,
     return false;
 
   for (const MachineOperand &MO : MI->operands()) {
-    if (MO.isReg() && !MO.getReg().isVirtual()) {
+    if (MO.isReg() && MO.getReg() && !MO.getReg().isVirtual()) {
       if (MO.isDef())
         return false;
-      else
-        PhysRefs.insert(MO.getReg());
+      MCRegister Reg = MO.getReg().asMCReg();
+      if (!TRI->isCallerPreservedPhysReg(Reg, *MI->getMF()) &&
+          !TRI->isConstantPhysReg(Reg))
+        PhysRefs.insert(Reg);
     }
   }
 
