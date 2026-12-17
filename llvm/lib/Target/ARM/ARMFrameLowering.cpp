@@ -120,6 +120,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/CodeGen/Analysis.h"
 #include "llvm/CodeGen/CFIInstBuilder.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
 #include "llvm/CodeGen/MachineConstantPool.h"
@@ -3646,7 +3647,17 @@ MachineBasicBlock::iterator ARMFrameLowering::eliminateCallFramePseudoInstr(
                               : (ARMCC::CondCodes)I->getOperand(PIdx).getImm();
   unsigned PredReg = TII.getFramePred(*I);
 
-  if (!hasReservedCallFrame(MF)) {
+  bool ReserveCallFrame = hasReservedCallFrame(MF);
+  if (!ReserveCallFrame && isInWinEHFunclet(MF, MBB)) {
+    // Windows ARM32 EH funclets never execute dynamic allocas and always
+    // pre-allocate MaxCallFrameSize in their prologue (via
+    // getWinEHFuncletFrameSize). Emitting post-prologue sub/add sp inside a
+    // funclet violates ARMNT .xdata unwinding because the funclet has no
+    // frame pointer record.
+    ReserveCallFrame = true;
+  }
+
+  if (!ReserveCallFrame) {
     // Bail early if the callee is expected to do the adjustment.
     if (IsDestroy && CalleePopAmount != -1U)
       return MBB.erase(I);
