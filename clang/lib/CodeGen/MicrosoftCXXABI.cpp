@@ -930,6 +930,7 @@ MicrosoftCXXABI::getRecordArgABI(const CXXRecordDecl *RD) const {
   case llvm::Triple::thumb:
   case llvm::Triple::x86_64:
   case llvm::Triple::aarch64:
+  case llvm::Triple::riscv64:
     return RAA_Indirect;
   }
 
@@ -1252,8 +1253,12 @@ bool MicrosoftCXXABI::classifyReturnType(CGFunctionInfo &FI) const {
       CGM.getABIInfo().isHomogeneousAggregate(FI.getReturnType(), Base,
                                               NumElts) &&
       isa<VectorType>(Base);
+  bool isRISCV64HFA =
+      Triple.isRISCV64() && !FI.isVariadic() && isTrivialForABI &&
+      CGM.getABIInfo().isHomogeneousAggregate(FI.getReturnType(), Base,
+                                              NumElts);
   bool isIndirectReturn = !isVectorCallHVA && !isARM32HFAOrHVA &&
-                          !isAArch64HVA &&
+                          !isAArch64HVA && !isRISCV64HFA &&
                           (!isTrivialForABI || FI.isInstanceMethod());
 
   if (isIndirectReturn) {
@@ -4671,15 +4676,20 @@ bool MicrosoftCXXABI::isPermittedToBeHomogeneousAggregate(
     }
     return true;
   }
-  // All aggregates are permitted to be HFA on other non-ARM platforms.
-  if (!Triple.isAArch64() &&
+  // All aggregates are permitted to be HFA on other non-ARM/RISCV64 platforms.
+  if (!Triple.isAArch64() && !Triple.isRISCV64() &&
       (Compat23 || (!Triple.isARM() && !Triple.isThumb())))
     return true;
-  // MSVC Windows on Arm32/Arm64 has its own rules for determining if a type is
-  // HFA that are inconsistent with the AAPCS/AAPCS64 ABI.
+  // MSVC Windows on Arm32/Arm64/RISCV64 has its own rules for determining if a
+  // type is HFA.
   if (RD->isEmpty())
     return false;
   if (RD->isPolymorphic())
+    return false;
+  if (Triple.isRISCV64() &&
+      (RD->hasProtectedFields() || RD->hasPrivateFields() ||
+       RD->hasNonTrivialCopyConstructor() ||
+       RD->hasNonTrivialMoveConstructor()))
     return false;
   if (RD->hasNonTrivialCopyAssignment() ||
       (!Compat23 && RD->hasNonTrivialMoveAssignment()))
@@ -4709,7 +4719,8 @@ bool MicrosoftCXXABI::isPermittedToBeHomogeneousAggregate(
   }
   if (!Compat23) {
     for (const FieldDecl *FD : RD->fields()) {
-      if ((Triple.isARM() || Triple.isThumb() || Triple.isAArch64()) &&
+      if ((Triple.isARM() || Triple.isThumb() || Triple.isAArch64() ||
+           Triple.isRISCV64()) &&
           FD->isAnonymousStructOrUnion())
         return false;
       if (const CXXRecordDecl *FRD =

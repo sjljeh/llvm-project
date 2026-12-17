@@ -3474,7 +3474,8 @@ Sema::CheckBuiltinFunctionCall(FunctionDecl *FDecl, unsigned BuiltinID,
   case Builtin::BI_interlockedbittestandreset_nf:
     if (CheckBuiltinTargetInSupported(
             *this, TheCall,
-            {llvm::Triple::arm, llvm::Triple::thumb, llvm::Triple::aarch64}))
+            {llvm::Triple::arm, llvm::Triple::thumb, llvm::Triple::aarch64,
+             llvm::Triple::riscv64}))
       return ExprError();
     break;
 
@@ -3488,7 +3489,8 @@ Sema::CheckBuiltinFunctionCall(FunctionDecl *FDecl, unsigned BuiltinID,
     if (CheckBuiltinTargetInSupported(
             *this, TheCall,
             {llvm::Triple::x86_64, llvm::Triple::arm, llvm::Triple::thumb,
-             llvm::Triple::aarch64, llvm::Triple::amdgpu}))
+             llvm::Triple::aarch64, llvm::Triple::riscv64,
+             llvm::Triple::amdgpu}))
       return ExprError();
     break;
 
@@ -3500,7 +3502,9 @@ Sema::CheckBuiltinFunctionCall(FunctionDecl *FDecl, unsigned BuiltinID,
   case Builtin::BI_interlockedbittestandreset16:
   case Builtin::BI_interlockedbittestandset16:
     if (CheckBuiltinTargetInSupported(
-            *this, TheCall, {llvm::Triple::x86_64, llvm::Triple::aarch64}))
+            *this, TheCall,
+            {llvm::Triple::x86_64, llvm::Triple::aarch64,
+             llvm::Triple::riscv64}))
       return ExprError();
     break;
 
@@ -3518,7 +3522,8 @@ Sema::CheckBuiltinFunctionCall(FunctionDecl *FDecl, unsigned BuiltinID,
   case Builtin::BI_interlockedbittestandset64_acq:
   case Builtin::BI_interlockedbittestandset64_rel:
   case Builtin::BI_interlockedbittestandset64_nf:
-    if (CheckBuiltinTargetInSupported(*this, TheCall, {llvm::Triple::aarch64}))
+    if (CheckBuiltinTargetInSupported(
+            *this, TheCall, {llvm::Triple::aarch64, llvm::Triple::riscv64}))
       return ExprError();
     break;
 

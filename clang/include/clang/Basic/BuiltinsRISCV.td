@@ -18,6 +18,13 @@ class RISCVBuiltin<string prototype, string features = ""> : TargetBuiltin {
   let Features = features;
 }
 
+class RISCVMSBuiltin<string prototype> : TargetLibBuiltin {
+  let Spellings = [NAME];
+  let Prototype = prototype;
+  let Header = "intrin.h";
+  let Languages = "ALL_MS_LANGUAGES";
+}
+
 let Attributes = [NoThrow, Const] in {
 //===----------------------------------------------------------------------===//
 // Zbb extension.
@@ -731,3 +738,149 @@ include "clang/Basic/BuiltinsRISCVXAndes.td"
 // MIPS extensions.
 //===----------------------------------------------------------------------===//
 include "clang/Basic/BuiltinsRISCVXMIPS.td"
+
+//===----------------------------------------------------------------------===//
+// Microsoft MSVC Windows Intrinsics
+//===----------------------------------------------------------------------===//
+let Attributes = [NoThrow, RequireDeclaration] in {
+  def _BitScanForward : RISCVMSBuiltin<"unsigned char(msuint32_t *, msuint32_t)">;
+  def _BitScanReverse : RISCVMSBuiltin<"unsigned char(msuint32_t *, msuint32_t)">;
+  def _BitScanForward64 : RISCVMSBuiltin<"unsigned char(msuint32_t *, unsigned long long int)">;
+  def _BitScanReverse64 : RISCVMSBuiltin<"unsigned char(msuint32_t *, unsigned long long int)">;
+
+  def _InterlockedAdd : RISCVMSBuiltin<"msint32_t(msint32_t volatile *, msint32_t)">;
+  def _InterlockedAdd64 : RISCVMSBuiltin<"long long int(long long int volatile *, long long int)">;
+  def _InterlockedAnd64 : RISCVMSBuiltin<"long long int(long long int volatile *, long long int)">;
+  def _InterlockedDecrement64 : RISCVMSBuiltin<"long long int(long long int volatile *)">;
+  def _InterlockedExchange64 : RISCVMSBuiltin<"long long int(long long int volatile *, long long int)">;
+  def _InterlockedExchangeAdd64 : RISCVMSBuiltin<"long long int(long long int volatile *, long long int)">;
+  def _InterlockedExchangeSub64 : RISCVMSBuiltin<"long long int(long long int volatile *, long long int)">;
+  def _InterlockedIncrement64 : RISCVMSBuiltin<"long long int(long long int volatile *)">;
+  def _InterlockedOr64 : RISCVMSBuiltin<"long long int(long long int volatile *, long long int)">;
+  def _InterlockedXor64 : RISCVMSBuiltin<"long long int(long long int volatile *, long long int)">;
+
+  def _InterlockedAdd_acq : RISCVMSBuiltin<"msint32_t(msint32_t volatile *, msint32_t)">;
+  def _InterlockedAdd_rel : RISCVMSBuiltin<"msint32_t(msint32_t volatile *, msint32_t)">;
+  def _InterlockedAdd_nf : RISCVMSBuiltin<"msint32_t(msint32_t volatile *, msint32_t)">;
+  def _InterlockedAdd64_acq : RISCVMSBuiltin<"long long int(long long int volatile *, long long int)">;
+  def _InterlockedAdd64_rel : RISCVMSBuiltin<"long long int(long long int volatile *, long long int)">;
+  def _InterlockedAdd64_nf : RISCVMSBuiltin<"long long int(long long int volatile *, long long int)">;
+
+  def _InterlockedExchangeAdd_acq : RISCVMSBuiltin<"msint32_t(msint32_t volatile *, msint32_t)">;
+  def _InterlockedExchangeAdd_rel : RISCVMSBuiltin<"msint32_t(msint32_t volatile *, msint32_t)">;
+  def _InterlockedExchangeAdd_nf : RISCVMSBuiltin<"msint32_t(msint32_t volatile *, msint32_t)">;
+  def _InterlockedExchangeAdd8_acq : RISCVMSBuiltin<"char(char volatile *, char)">;
+  def _InterlockedExchangeAdd8_rel : RISCVMSBuiltin<"char(char volatile *, char)">;
+  def _InterlockedExchangeAdd8_nf : RISCVMSBuiltin<"char(char volatile *, char)">;
+  def _InterlockedExchangeAdd16_acq : RISCVMSBuiltin<"short(short volatile *, short)">;
+  def _InterlockedExchangeAdd16_rel : RISCVMSBuiltin<"short(short volatile *, short)">;
+  def _InterlockedExchangeAdd16_nf : RISCVMSBuiltin<"short(short volatile *, short)">;
+  def _InterlockedExchangeAdd64_acq : RISCVMSBuiltin<"long long int(long long int volatile *, long long int)">;
+  def _InterlockedExchangeAdd64_rel : RISCVMSBuiltin<"long long int(long long int volatile *, long long int)">;
+  def _InterlockedExchangeAdd64_nf : RISCVMSBuiltin<"long long int(long long int volatile *, long long int)">;
+
+  def _InterlockedExchange8_acq : RISCVMSBuiltin<"char(char volatile *, char)">;
+  def _InterlockedExchange8_nf : RISCVMSBuiltin<"char(char volatile *, char)">;
+  def _InterlockedExchange8_rel : RISCVMSBuiltin<"char(char volatile *, char)">;
+  def _InterlockedExchange16_acq : RISCVMSBuiltin<"short(short volatile *, short)">;
+  def _InterlockedExchange16_nf : RISCVMSBuiltin<"short(short volatile *, short)">;
+  def _InterlockedExchange16_rel : RISCVMSBuiltin<"short(short volatile *, short)">;
+  def _InterlockedExchange_acq : RISCVMSBuiltin<"msint32_t(msint32_t volatile *, msint32_t)">;
+  def _InterlockedExchange_nf : RISCVMSBuiltin<"msint32_t(msint32_t volatile *, msint32_t)">;
+  def _InterlockedExchange_rel : RISCVMSBuiltin<"msint32_t(msint32_t volatile *, msint32_t)">;
+  def _InterlockedExchange64_acq : RISCVMSBuiltin<"long long int(long long int volatile *, long long int)">;
+  def _InterlockedExchange64_nf : RISCVMSBuiltin<"long long int(long long int volatile *, long long int)">;
+  def _InterlockedExchange64_rel : RISCVMSBuiltin<"long long int(long long int volatile *, long long int)">;
+  def _InterlockedExchangePointer_acq : RISCVMSBuiltin<"void *(void * volatile *, void *)">;
+  def _InterlockedExchangePointer_nf : RISCVMSBuiltin<"void *(void * volatile *, void *)">;
+  def _InterlockedExchangePointer_rel : RISCVMSBuiltin<"void *(void * volatile *, void *)">;
+
+  def _InterlockedCompareExchange8_acq : RISCVMSBuiltin<"char(char volatile *, char, char)">;
+  def _InterlockedCompareExchange8_nf : RISCVMSBuiltin<"char(char volatile *, char, char)">;
+  def _InterlockedCompareExchange8_rel : RISCVMSBuiltin<"char(char volatile *, char, char)">;
+  def _InterlockedCompareExchange16_acq : RISCVMSBuiltin<"short(short volatile *, short, short)">;
+  def _InterlockedCompareExchange16_nf : RISCVMSBuiltin<"short(short volatile *, short, short)">;
+  def _InterlockedCompareExchange16_rel : RISCVMSBuiltin<"short(short volatile *, short, short)">;
+  def _InterlockedCompareExchange_acq : RISCVMSBuiltin<"msint32_t(msint32_t volatile *, msint32_t, msint32_t)">;
+  def _InterlockedCompareExchange_nf : RISCVMSBuiltin<"msint32_t(msint32_t volatile *, msint32_t, msint32_t)">;
+  def _InterlockedCompareExchange_rel : RISCVMSBuiltin<"msint32_t(msint32_t volatile *, msint32_t, msint32_t)">;
+  def _InterlockedCompareExchange64_acq : RISCVMSBuiltin<"long long int(long long int volatile *, long long int, long long int)">;
+  def _InterlockedCompareExchange64_nf : RISCVMSBuiltin<"long long int(long long int volatile *, long long int, long long int)">;
+  def _InterlockedCompareExchange64_rel : RISCVMSBuiltin<"long long int(long long int volatile *, long long int, long long int)">;
+  def _InterlockedCompareExchangePointer_acq : RISCVMSBuiltin<"void *(void * volatile *, void *, void *)">;
+  def _InterlockedCompareExchangePointer_rel : RISCVMSBuiltin<"void *(void * volatile *, void *, void *)">;
+
+  def _InterlockedCompareExchange128 : RISCVMSBuiltin<"unsigned char(long long int volatile *, long long int, long long int, long long int *)">;
+  def _InterlockedCompareExchange128_acq : RISCVMSBuiltin<"unsigned char(long long int volatile *, long long int, long long int, long long int *)">;
+  def _InterlockedCompareExchange128_nf : RISCVMSBuiltin<"unsigned char(long long int volatile *, long long int, long long int, long long int *)">;
+  def _InterlockedCompareExchange128_rel : RISCVMSBuiltin<"unsigned char(long long int volatile *, long long int, long long int, long long int *)">;
+
+  def _InterlockedOr8_acq : RISCVMSBuiltin<"char(char volatile *, char)">;
+  def _InterlockedOr8_nf : RISCVMSBuiltin<"char(char volatile *, char)">;
+  def _InterlockedOr8_rel : RISCVMSBuiltin<"char(char volatile *, char)">;
+  def _InterlockedOr16_acq : RISCVMSBuiltin<"short(short volatile *, short)">;
+  def _InterlockedOr16_nf : RISCVMSBuiltin<"short(short volatile *, short)">;
+  def _InterlockedOr16_rel : RISCVMSBuiltin<"short(short volatile *, short)">;
+  def _InterlockedOr_acq : RISCVMSBuiltin<"msint32_t(msint32_t volatile *, msint32_t)">;
+  def _InterlockedOr_nf : RISCVMSBuiltin<"msint32_t(msint32_t volatile *, msint32_t)">;
+  def _InterlockedOr_rel : RISCVMSBuiltin<"msint32_t(msint32_t volatile *, msint32_t)">;
+  def _InterlockedOr64_acq : RISCVMSBuiltin<"long long int(long long int volatile *, long long int)">;
+  def _InterlockedOr64_nf : RISCVMSBuiltin<"long long int(long long int volatile *, long long int)">;
+  def _InterlockedOr64_rel : RISCVMSBuiltin<"long long int(long long int volatile *, long long int)">;
+
+  def _InterlockedXor8_acq : RISCVMSBuiltin<"char(char volatile *, char)">;
+  def _InterlockedXor8_nf : RISCVMSBuiltin<"char(char volatile *, char)">;
+  def _InterlockedXor8_rel : RISCVMSBuiltin<"char(char volatile *, char)">;
+  def _InterlockedXor16_acq : RISCVMSBuiltin<"short(short volatile *, short)">;
+  def _InterlockedXor16_nf : RISCVMSBuiltin<"short(short volatile *, short)">;
+  def _InterlockedXor16_rel : RISCVMSBuiltin<"short(short volatile *, short)">;
+  def _InterlockedXor_acq : RISCVMSBuiltin<"msint32_t(msint32_t volatile *, msint32_t)">;
+  def _InterlockedXor_nf : RISCVMSBuiltin<"msint32_t(msint32_t volatile *, msint32_t)">;
+  def _InterlockedXor_rel : RISCVMSBuiltin<"msint32_t(msint32_t volatile *, msint32_t)">;
+  def _InterlockedXor64_acq : RISCVMSBuiltin<"long long int(long long int volatile *, long long int)">;
+  def _InterlockedXor64_nf : RISCVMSBuiltin<"long long int(long long int volatile *, long long int)">;
+  def _InterlockedXor64_rel : RISCVMSBuiltin<"long long int(long long int volatile *, long long int)">;
+
+  def _InterlockedAnd8_acq : RISCVMSBuiltin<"char(char volatile *, char)">;
+  def _InterlockedAnd8_nf : RISCVMSBuiltin<"char(char volatile *, char)">;
+  def _InterlockedAnd8_rel : RISCVMSBuiltin<"char(char volatile *, char)">;
+  def _InterlockedAnd16_acq : RISCVMSBuiltin<"short(short volatile *, short)">;
+  def _InterlockedAnd16_nf : RISCVMSBuiltin<"short(short volatile *, short)">;
+  def _InterlockedAnd16_rel : RISCVMSBuiltin<"short(short volatile *, short)">;
+  def _InterlockedAnd_acq : RISCVMSBuiltin<"msint32_t(msint32_t volatile *, msint32_t)">;
+  def _InterlockedAnd_nf : RISCVMSBuiltin<"msint32_t(msint32_t volatile *, msint32_t)">;
+  def _InterlockedAnd_rel : RISCVMSBuiltin<"msint32_t(msint32_t volatile *, msint32_t)">;
+  def _InterlockedAnd64_acq : RISCVMSBuiltin<"long long int(long long int volatile *, long long int)">;
+  def _InterlockedAnd64_nf : RISCVMSBuiltin<"long long int(long long int volatile *, long long int)">;
+  def _InterlockedAnd64_rel : RISCVMSBuiltin<"long long int(long long int volatile *, long long int)">;
+
+  def _InterlockedIncrement16_acq : RISCVMSBuiltin<"short(short volatile *)">;
+  def _InterlockedIncrement16_nf : RISCVMSBuiltin<"short(short volatile *)">;
+  def _InterlockedIncrement16_rel : RISCVMSBuiltin<"short(short volatile *)">;
+  def _InterlockedIncrement_acq : RISCVMSBuiltin<"msint32_t(msint32_t volatile *)">;
+  def _InterlockedIncrement_nf : RISCVMSBuiltin<"msint32_t(msint32_t volatile *)">;
+  def _InterlockedIncrement_rel : RISCVMSBuiltin<"msint32_t(msint32_t volatile *)">;
+  def _InterlockedIncrement64_acq : RISCVMSBuiltin<"long long int(long long int volatile *)">;
+  def _InterlockedIncrement64_nf : RISCVMSBuiltin<"long long int(long long int volatile *)">;
+  def _InterlockedIncrement64_rel : RISCVMSBuiltin<"long long int(long long int volatile *)">;
+
+  def _InterlockedDecrement16_acq : RISCVMSBuiltin<"short(short volatile *)">;
+  def _InterlockedDecrement16_nf : RISCVMSBuiltin<"short(short volatile *)">;
+  def _InterlockedDecrement16_rel : RISCVMSBuiltin<"short(short volatile *)">;
+  def _InterlockedDecrement_acq : RISCVMSBuiltin<"msint32_t(msint32_t volatile *)">;
+  def _InterlockedDecrement_nf : RISCVMSBuiltin<"msint32_t(msint32_t volatile *)">;
+  def _InterlockedDecrement_rel : RISCVMSBuiltin<"msint32_t(msint32_t volatile *)">;
+  def _InterlockedDecrement64_acq : RISCVMSBuiltin<"long long int(long long int volatile *)">;
+  def _InterlockedDecrement64_nf : RISCVMSBuiltin<"long long int(long long int volatile *)">;
+  def _InterlockedDecrement64_rel : RISCVMSBuiltin<"long long int(long long int volatile *)">;
+
+  def _ReadWriteBarrier : RISCVMSBuiltin<"void()">;
+  def _ReadBarrier : RISCVMSBuiltin<"void()">;
+  def _WriteBarrier : RISCVMSBuiltin<"void()">;
+  def _AddressOfReturnAddress : RISCVMSBuiltin<"void *()">;
+  def __mulh : RISCVMSBuiltin<"signed long long int(signed long long int, signed long long int)">;
+  def __umulh : RISCVMSBuiltin<"unsigned long long int(unsigned long long int, unsigned long long int)">;
+  def __yield : RISCVMSBuiltin<"void()">;
+  def _mm_pause : RISCVMSBuiltin<"void()">;
+  def _mm_prefetch : RISCVMSBuiltin<"void(char const *, _Constant int)">;
+}

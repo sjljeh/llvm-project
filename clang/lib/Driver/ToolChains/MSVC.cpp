@@ -88,6 +88,8 @@ void visualstudio::Linker::ConstructJob(Compilation &C, const JobAction &JA,
     CmdArgs.push_back("-machine:mips");
   else if (TC.getTriple().getArch() == llvm::Triple::ppcle)
     CmdArgs.push_back("-machine:ppc");
+  else if (TC.getTriple().isRISCV64())
+    CmdArgs.push_back("-machine:riscv64");
 
   if (const Arg *A = Args.getLastArg(options::OPT_fveclib)) {
     StringRef V = A->getValue();
@@ -304,6 +306,7 @@ void visualstudio::Linker::ConstructJob(Compilation &C, const JobAction &JA,
   Args.AddAllArgValues(CmdArgs, options::OPT__SLASH_link);
 
   // Control Flow Guard checks
+  bool HasShadowStack = false;
   for (const Arg *A : Args.filtered(options::OPT__SLASH_guard)) {
     StringRef GuardArgs = A->getValue();
     if (GuardArgs.equals_insensitive("cf") ||
@@ -316,6 +319,19 @@ void visualstudio::Linker::ConstructJob(Compilation &C, const JobAction &JA,
       CmdArgs.push_back("-guard:ehcont");
     } else if (GuardArgs.equals_insensitive("ehcont-")) {
       CmdArgs.push_back("-guard:ehcont-");
+    } else if (GuardArgs.equals_insensitive("shadowstack")) {
+      HasShadowStack = true;
+    } else if (GuardArgs.equals_insensitive("shadowstack-")) {
+      HasShadowStack = false;
+    }
+  }
+  if (TC.getTriple().isRISCV64()) {
+    if (HasShadowStack)
+      CmdArgs.push_back("-cetcompat");
+    if (const Arg *A = Args.getLastArg(options::OPT_fcf_protection_EQ)) {
+      StringRef Val = A->getValue();
+      if (Val == "branch" || Val == "full")
+        CmdArgs.push_back("-forwardcficompat");
     }
   }
 
@@ -358,7 +374,8 @@ void visualstudio::Linker::ConstructJob(Compilation &C, const JobAction &JA,
     if (Args.hasArg(options::OPT_gdwarf, options::OPT_gdwarf_2,
                     options::OPT_gdwarf_3, options::OPT_gdwarf_4,
                     options::OPT_gdwarf_5, options::OPT_gdwarf_6,
-                    options::OPT_marm64x))
+                    options::OPT_marm64x) ||
+        TC.getTriple().isRISCV64())
       Linker = "lld-link";
     else
       Linker = "link";
@@ -601,8 +618,9 @@ MSVCToolChain::getDefaultUnwindTableLevel(const ArgList &Args) const {
   // the ones that are actually implemented.
   if (getArch() == llvm::Triple::x86_64 || getArch() == llvm::Triple::arm ||
       getArch() == llvm::Triple::thumb || getArch() == llvm::Triple::aarch64 ||
-      getTriple().isAlpha() || getArch() == llvm::Triple::ia64 ||
-      getArch() == llvm::Triple::mipsel || getArch() == llvm::Triple::ppcle)
+      getArch() == llvm::Triple::riscv64 || getTriple().isAlpha() ||
+      getArch() == llvm::Triple::ia64 || getArch() == llvm::Triple::mipsel ||
+      getArch() == llvm::Triple::ppcle)
     return UnwindTableLevel::Asynchronous;
 
   return UnwindTableLevel::None;
@@ -611,6 +629,7 @@ MSVCToolChain::getDefaultUnwindTableLevel(const ArgList &Args) const {
 bool MSVCToolChain::isPICDefault() const {
   return getArch() == llvm::Triple::x86_64 ||
          getArch() == llvm::Triple::aarch64 ||
+         getArch() == llvm::Triple::riscv64 ||
          getArch() == llvm::Triple::ia64;
 }
 
@@ -621,6 +640,7 @@ bool MSVCToolChain::isPIEDefault(const llvm::opt::ArgList &Args) const {
 bool MSVCToolChain::isPICDefaultForced() const {
   return getArch() == llvm::Triple::x86_64 ||
          getArch() == llvm::Triple::aarch64 ||
+         getArch() == llvm::Triple::riscv64 ||
          getArch() == llvm::Triple::ia64;
 }
 

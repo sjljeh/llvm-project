@@ -13,6 +13,7 @@
 #ifndef LLVM_CLANG_LIB_BASIC_TARGETS_RISCV_H
 #define LLVM_CLANG_LIB_BASIC_TARGETS_RISCV_H
 
+#include "OSTargets.h"
 #include "clang/Basic/TargetInfo.h"
 #include "clang/Basic/TargetOptions.h"
 #include "llvm/IR/DerivedTypes.h"
@@ -23,6 +24,14 @@
 
 namespace clang {
 namespace targets {
+
+enum class RISCVAddrSpace { ptr32_sptr = 270, ptr32_uptr = 271, ptr64 = 272 };
+
+static constexpr LangASMap RISCVAddrSpaceMap = {
+    {LangAS::ptr32_sptr, static_cast<unsigned>(RISCVAddrSpace::ptr32_sptr)},
+    {LangAS::ptr32_uptr, static_cast<unsigned>(RISCVAddrSpace::ptr32_uptr)},
+    {LangAS::ptr64, static_cast<unsigned>(RISCVAddrSpace::ptr64)},
+};
 
 // RISC-V Target
 class RISCVTargetInfo : public TargetInfo {
@@ -148,7 +157,8 @@ public:
 
   bool
   checkCFProtectionReturnSupported(DiagnosticsEngine &Diags) const override {
-    if (ISAInfo->hasExtension("zimop"))
+    if (ISAInfo->hasExtension("zimop") &&
+        (!getTriple().isOSWindows() || ISAInfo->hasExtension("zcmop")))
       return true;
     return TargetInfo::checkCFProtectionReturnSupported(Diags);
   }
@@ -220,10 +230,50 @@ public:
   void setMaxAtomicWidth() override {
     MaxAtomicPromoteWidth = 128;
 
-    // "a" implies "zalrsc" which is sufficient to inline atomics
+    // "a" implies "zalrsc" which is sufficient to inline up to 64-bit atomics.
+    // "zacas" adds 128-bit amocas.q on RV64.
     if (ISAInfo->hasExtension("zalrsc"))
-      MaxAtomicInlineWidth = 64;
+      MaxAtomicInlineWidth = ISAInfo->hasExtension("zacas") ? 128 : 64;
   }
+};
+
+class LLVM_LIBRARY_VISIBILITY WindowsRISCV64TargetInfo
+    : public WindowsTargetInfo<RISCV64TargetInfo> {
+public:
+  WindowsRISCV64TargetInfo(const llvm::Triple &Triple,
+                           const TargetOptions &Opts);
+
+  BuiltinVaListKind getBuiltinVaListKind() const override;
+
+  CallingConvCheckResult checkCallingConvention(CallingConv CC) const override;
+
+  uint64_t getPointerWidthV(LangAS AddrSpace) const override {
+    if (AddrSpace == LangAS::ptr32_sptr || AddrSpace == LangAS::ptr32_uptr)
+      return 32;
+    if (AddrSpace == LangAS::ptr64)
+      return 64;
+    return PointerWidth;
+  }
+
+  uint64_t getPointerAlignV(LangAS AddrSpace) const override {
+    return getPointerWidthV(AddrSpace);
+  }
+};
+
+// Windows RISC-V 64-bit, MS (C++) ABI
+class LLVM_LIBRARY_VISIBILITY MicrosoftRISCV64TargetInfo
+    : public WindowsRISCV64TargetInfo {
+public:
+  MicrosoftRISCV64TargetInfo(const llvm::Triple &Triple,
+                             const TargetOptions &Opts);
+
+  void getTargetDefines(const LangOptions &Opts,
+                        MacroBuilder &Builder) const override;
+
+  CallingConvKind getCallingConvKind(bool ClangABICompat4) const override;
+
+  unsigned getMinGlobalAlign(uint64_t TypeSize,
+                             bool HasNonWeakDef) const override;
 };
 } // namespace targets
 } // namespace clang

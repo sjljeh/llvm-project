@@ -64,7 +64,8 @@ static const EHPersonality &getCPersonality(const TargetInfo &Target,
       return EHPersonality::MSVC_CxxFrameHandler_Alpha;
     if (T.isMIPS() || T.isPPC32())
       return EHPersonality::MSVC_CxxFrameHandler;
-    if (T.getArch() == llvm::Triple::x86_64 && CGOpts.MSVCCXXEH4)
+    if (T.getArch() == llvm::Triple::riscv64 ||
+        (T.getArch() == llvm::Triple::x86_64 && CGOpts.MSVCCXXEH4))
       return EHPersonality::MSVC_CxxFrameHandler4;
     return EHPersonality::MSVC_CxxFrameHandler3;
   }

@@ -1265,6 +1265,7 @@ static bool isSignedCharDefault(const llvm::Triple &Triple) {
     return false;
 
   case llvm::Triple::ppcle:
+  case llvm::Triple::riscv64:
     return Triple.isOSWindows();
 
   case llvm::Triple::csky:
@@ -1272,7 +1273,6 @@ static bool isSignedCharDefault(const llvm::Triple &Triple) {
   case llvm::Triple::msp430:
   case llvm::Triple::ppc64le:
   case llvm::Triple::riscv32:
-  case llvm::Triple::riscv64:
   case llvm::Triple::riscv32be:
   case llvm::Triple::riscv64be:
   case llvm::Triple::systemz:
@@ -9390,10 +9390,11 @@ void Clang::AddClangCLArgs(const ArgList &Args, types::ID InputType,
   bool HasCFGuard = false;
   bool HasCFGuardNoChecks = false;
   bool HasSignRet = false;
+  bool HasShadowStack = false;
   for (const Arg *A : Args.filtered(options::OPT__SLASH_guard)) {
     StringRef GuardArgs = A->getValue();
     // Valid options are "cf", "cf,nochecks", "cf-", "ehcont", "ehcont-",
-    // "signret", and "signret-".
+    // "signret", "signret-", "shadowstack", and "shadowstack-".
     if (GuardArgs.equals_insensitive("cf")) {
       // Emit CFG instrumentation and the table of address-taken functions.
       HasCFGuard = true;
@@ -9409,6 +9410,10 @@ void Clang::AddClangCLArgs(const ArgList &Args, types::ID InputType,
       HasSignRet = true;
     } else if (GuardArgs.equals_insensitive("signret-")) {
       HasSignRet = false;
+    } else if (GuardArgs.equals_insensitive("shadowstack")) {
+      HasShadowStack = true;
+    } else if (GuardArgs.equals_insensitive("shadowstack-")) {
+      HasShadowStack = false;
     } else if (GuardArgs.equals_insensitive("cf-")) {
       HasCFGuard = false;
       HasCFGuardNoChecks = false;
@@ -9430,6 +9435,17 @@ void Clang::AddClangCLArgs(const ArgList &Args, types::ID InputType,
     } else {
       D.Diag(diag::err_drv_unsupported_opt_for_target)
           << "/guard:signret" << getToolChain().getTriple().str();
+    }
+  }
+
+  if (HasShadowStack) {
+    if (getToolChain().getTriple().isRISCV64()) {
+      if (!Args.hasArgNoClaim(options::OPT_fcf_protection_EQ,
+                              options::OPT_fcf_protection))
+        CmdArgs.push_back("-fcf-protection=return");
+    } else {
+      D.Diag(diag::err_drv_unsupported_opt_for_target)
+          << "/guard:shadowstack" << getToolChain().getTriple().str();
     }
   }
 

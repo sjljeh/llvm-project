@@ -53,8 +53,14 @@ public:
   void computeInfo(CGFunctionInfo &FI) const override;
 
   ABIArgInfo classifyArgumentType(QualType Ty, bool IsFixed, int &ArgGPRsLeft,
-                                  int &ArgFPRsLeft, unsigned ABIVLen) const;
-  ABIArgInfo classifyReturnType(QualType RetTy, unsigned ABIVLen) const;
+                                  int &ArgFPRsLeft, unsigned ABIVLen,
+                                  bool IsVariadicFn) const;
+  ABIArgInfo classifyReturnType(QualType RetTy, unsigned ABIVLen,
+                                bool IsVariadicFn) const;
+
+  bool isHomogeneousAggregateBaseType(QualType Ty) const override;
+  bool isHomogeneousAggregateSmallEnough(const Type *Base,
+                                         uint64_t Members) const override;
 
   RValue EmitVAArg(CodeGenFunction &CGF, Address VAListAddr, QualType Ty,
                    AggValueSlot Slot) const override;
@@ -153,8 +159,9 @@ void RISCVABIInfo::computeInfo(CGFunctionInfo &FI) const {
 #undef CC_VLS_CASE
   }
   QualType RetTy = FI.getReturnType();
+  bool IsVariadicFn = FI.isVariadic();
   if (!getCXXABI().classifyReturnType(FI))
-    FI.getReturnInfo() = classifyReturnType(RetTy, ABIVLen);
+    FI.getReturnInfo() = classifyReturnType(RetTy, ABIVLen, IsVariadicFn);
 
   // IsRetIndirect is true if classifyArgumentType indicated the value should
   // be passed indirect, or if the type size is a scalar greater than 2*XLen
@@ -181,7 +188,7 @@ void RISCVABIInfo::computeInfo(CGFunctionInfo &FI) const {
   for (auto &ArgInfo : FI.arguments()) {
     bool IsFixed = ArgNum < NumFixedArgs;
     ArgInfo.info = classifyArgumentType(ArgInfo.type, IsFixed, ArgGPRsLeft,
-                                        ArgFPRsLeft, ABIVLen);
+                                        ArgFPRsLeft, ABIVLen, IsVariadicFn);
     ArgNum++;
   }
 }
@@ -736,11 +743,31 @@ ABIArgInfo RISCVABIInfo::coerceVLSVector(QualType Ty, unsigned ABIVLen) const {
   return ABIArgInfo::getDirect(ResType);
 }
 
+bool RISCVABIInfo::isHomogeneousAggregateBaseType(QualType Ty) const {
+  if (!getTarget().getTriple().isOSWindows() || !FLen)
+    return false;
+  if (const BuiltinType *BT = Ty->getAs<BuiltinType>()) {
+    if (BT->getKind() == BuiltinType::Float)
+      return FLen >= 32;
+    if (BT->getKind() == BuiltinType::Double ||
+        BT->getKind() == BuiltinType::LongDouble)
+      return FLen >= 64;
+  }
+  return false;
+}
+
+bool RISCVABIInfo::isHomogeneousAggregateSmallEnough(const Type *Base,
+                                                     uint64_t Members) const {
+  return Members <= 4;
+}
+
 ABIArgInfo RISCVABIInfo::classifyArgumentType(QualType Ty, bool IsFixed,
                                               int &ArgGPRsLeft,
                                               int &ArgFPRsLeft,
-                                              unsigned ABIVLen) const {
+                                              unsigned ABIVLen,
+                                              bool IsVariadicFn) const {
   assert(ArgGPRsLeft <= NumArgGPRs && "Arg GPR tracking underflow");
+  const bool IsWindows = getTarget().getTriple().isOSWindows();
   Ty = useFirstFieldIfTransparentUnion(Ty);
 
   // Structures with either a non-trivial destructor or a non-trivial
@@ -769,7 +796,8 @@ ABIArgInfo RISCVABIInfo::classifyArgumentType(QualType Ty, bool IsFixed,
 
   // Complex types for the hard float ABI must be passed direct rather than
   // using CoerceAndExpand.
-  if (IsFixed && Ty->isComplexType() && FLen && ArgFPRsLeft >= 2) {
+  if (IsFixed && (!IsWindows || !IsVariadicFn) && Ty->isComplexType() && FLen &&
+      ArgFPRsLeft >= 2) {
     QualType EltTy = Ty->castAs<ComplexType>()->getElementType();
     if (getContext().getTypeSize(EltTy) <= FLen) {
       ArgFPRsLeft -= 2;
@@ -777,7 +805,26 @@ ABIArgInfo RISCVABIInfo::classifyArgumentType(QualType Ty, bool IsFixed,
     }
   }
 
-  if (IsFixed && FLen && Ty->isStructureOrClassType()) {
+  if (IsWindows) {
+    // Windows on RISC-V64 uses homogeneous-only 1-4 element FP HFAs for named
+    // non-variadic arguments and non-variadic returns. Mixed {int, float}
+    // structs are NOT split across GPR+FPR. Always emit the HFA directly as an
+    // array of its base FP type; the backend handles consecutive FPR allocation
+    // and, on overflow, marks remaining FPRs consumed and passes the HFA wholly
+    // on the stack without consuming GPRs.
+    if (IsFixed && !IsVariadicFn && FLen && isAggregateTypeForABI(Ty)) {
+      const Type *Base = nullptr;
+      uint64_t Members = 0;
+      if (isHomogeneousAggregate(Ty, Base, Members)) {
+        if (Members <= static_cast<uint64_t>(ArgFPRsLeft))
+          ArgFPRsLeft -= Members;
+        else
+          ArgFPRsLeft = 0;
+        return ABIArgInfo::getDirect(llvm::ArrayType::get(
+            CGT.ConvertType(QualType(Base, 0)), Members));
+      }
+    }
+  } else if (IsFixed && FLen && Ty->isStructureOrClassType()) {
     llvm::Type *Field1Ty = nullptr;
     llvm::Type *Field2Ty = nullptr;
     CharUnits Field1Off = CharUnits::Zero();
@@ -806,13 +853,14 @@ ABIArgInfo RISCVABIInfo::classifyArgumentType(QualType Ty, bool IsFixed,
 
   uint64_t NeededAlign = getContext().getTypeAlign(Ty);
   // Determine the number of GPRs needed to pass the current argument
-  // according to the ABI. 2*XLen-aligned varargs are passed in "aligned"
-  // register pairs, so may consume 3 registers.
+  // according to the ABI. 2*XLen-aligned varargs (and named arguments on
+  // Windows) are passed in "aligned" even-odd register pairs, so may consume
+  // 3 registers.
   // TODO: To be compatible with GCC's behaviors, we don't align registers
   // currently if we are using ILP32E calling convention. This behavior may be
   // changed when RV32E/ILP32E is ratified.
   int NeededArgGPRs = 1;
-  if (!IsFixed && NeededAlign == 2 * XLen)
+  if ((!IsFixed || IsWindows) && NeededAlign == 2 * XLen)
     NeededArgGPRs = 2 + (EABI ? 0 : (ArgGPRsLeft % 2));
   else if (Size > XLen && Size <= 2 * XLen)
     NeededArgGPRs = 2;
@@ -883,18 +931,18 @@ ABIArgInfo RISCVABIInfo::classifyArgumentType(QualType Ty, bool IsFixed,
       /*ByVal=*/false);
 }
 
-ABIArgInfo RISCVABIInfo::classifyReturnType(QualType RetTy,
-                                            unsigned ABIVLen) const {
+ABIArgInfo RISCVABIInfo::classifyReturnType(QualType RetTy, unsigned ABIVLen,
+                                            bool IsVariadicFn) const {
   if (RetTy->isVoidType())
     return ABIArgInfo::getIgnore();
 
   int ArgGPRsLeft = 2;
-  int ArgFPRsLeft = FLen ? 2 : 0;
+  int ArgFPRsLeft = FLen ? (getTarget().getTriple().isOSWindows() ? 4 : 2) : 0;
 
   // The rules for return and argument types are the same, so defer to
   // classifyArgumentType.
   return classifyArgumentType(RetTy, /*IsFixed=*/true, ArgGPRsLeft, ArgFPRsLeft,
-                              ABIVLen);
+                              ABIVLen, IsVariadicFn);
 }
 
 RValue RISCVABIInfo::EmitVAArg(CodeGenFunction &CGF, Address VAListAddr,
@@ -1197,11 +1245,39 @@ public:
     Fn->addFnAttr("interrupt", Kind);
   }
 };
+
+class WindowsRISCVTargetCodeGenInfo : public RISCVTargetCodeGenInfo {
+public:
+  WindowsRISCVTargetCodeGenInfo(CodeGen::CodeGenTypes &CGT, unsigned XLen,
+                                unsigned FLen, bool EABI)
+      : RISCVTargetCodeGenInfo(CGT, XLen, FLen, EABI) {}
+
+  void setTargetAttributes(const Decl *D, llvm::GlobalValue *GV,
+                           CodeGen::CodeGenModule &CGM) const override {
+    RISCVTargetCodeGenInfo::setTargetAttributes(D, GV, CGM);
+    if (GV->isDeclaration())
+      return;
+    addStackProbeTargetAttributes(D, GV, CGM);
+  }
+
+  void getDependentLibraryOption(llvm::StringRef Lib,
+                                 llvm::SmallString<24> &Opt) const override {
+    Opt = "/DEFAULTLIB:" + qualifyWindowsLibrary(Lib);
+  }
+
+  void getDetectMismatchOption(llvm::StringRef Name, llvm::StringRef Value,
+                               llvm::SmallString<32> &Opt) const override {
+    Opt = "/FAILIFMISMATCH:\"" + Name.str() + "=" + Value.str() + "\"";
+  }
+};
 } // namespace
 
 std::unique_ptr<TargetCodeGenInfo>
 CodeGen::createRISCVTargetCodeGenInfo(CodeGenModule &CGM, unsigned XLen,
                                       unsigned FLen, bool EABI) {
+  if (CGM.getTarget().getTriple().isOSWindows())
+    return std::make_unique<WindowsRISCVTargetCodeGenInfo>(CGM.getTypes(), XLen,
+                                                           FLen, EABI);
   return std::make_unique<RISCVTargetCodeGenInfo>(CGM.getTypes(), XLen, FLen,
                                                   EABI);
 }

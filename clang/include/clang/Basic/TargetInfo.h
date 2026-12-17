@@ -1706,6 +1706,7 @@ public:
     return getTriple().isOSWindows() &&
            (getTriple().isX86() ||
             getTriple().getArch() == llvm::Triple::aarch64 ||
+            getTriple().getArch() == llvm::Triple::riscv64 ||
             getTriple().isThumb() || getTriple().isIA64() ||
             (getTriple().isWindowsMSVCEnvironment() &&
              (getTriple().getArch() == llvm::Triple::ppcle ||
