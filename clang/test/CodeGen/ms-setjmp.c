@@ -5,6 +5,8 @@
 // RUN: %clang_cc1 -fms-extensions -DDECLARE_SETJMP -triple armv7-windows-msvc   -emit-llvm %s -o - | FileCheck --check-prefix=ARM32 %s
 // RUN: %clang_cc1 -fms-extensions -DDECLARE_SETJMP -triple mipsel-windows-msvc  -emit-llvm %s -o - | FileCheck --check-prefix=LEGACY %s
 // RUN: %clang_cc1 -fms-extensions -DDECLARE_SETJMP -triple powerpcle-windows-msvc -emit-llvm %s -o - | FileCheck --check-prefix=LEGACY %s
+// RUN: %clang_cc1 -fms-extensions -DDECLARE_SETJMP -triple alpha-windows-msvc   -emit-llvm %s -o - | FileCheck --check-prefix=LEGACY %s
+// RUN: %clang_cc1 -fms-extensions -DDECLARE_SETJMP -triple alpha64-windows-msvc -emit-llvm %s -o - | FileCheck --check-prefix=LEGACY %s
 // RUN: %clang_cc1 -fms-extensions -triple i686-windows-msvc -Wno-implicit-function-declaration -emit-llvm %s -o - | FileCheck --check-prefix=I386 %s
 // RUN: %clang_cc1 -fms-extensions -triple x86_64-windows-msvc -Wno-implicit-function-declaration -emit-llvm %s -o - | FileCheck --check-prefix=X64 %s
 // RUN: %clang_cc1 -fms-extensions -triple aarch64-windows-msvc -Wno-implicit-function-declaration -emit-llvm %s -o - | FileCheck --check-prefix=AARCH64 %s

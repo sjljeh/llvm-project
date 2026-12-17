@@ -772,6 +772,10 @@ std::string Linux::getDynamicLinker(const ArgList &Args) const {
     Loader = "ld.so.1";
     break;
   }
+  case llvm::Triple::alpha:
+    LibDir = "lib";
+    Loader = "ld-linux.so.2";
+    break;
   }
 
   if (Distro == Distro::Exherbo &&

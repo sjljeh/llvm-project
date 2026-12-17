@@ -14,6 +14,7 @@
 #include "Targets.h"
 
 #include "Targets/AArch64.h"
+#include "Targets/Alpha.h"
 #include "Targets/AMDGPU.h"
 #include "Targets/ARC.h"
 #include "Targets/ARM.h"
@@ -134,6 +135,31 @@ std::unique_ptr<TargetInfo> AllocateTarget(const llvm::Triple &Triple,
 
   case llvm::Triple::lanai:
     return std::make_unique<LanaiTargetInfo>(Triple, Opts);
+
+  case llvm::Triple::alpha32:
+    if (Triple.isKnownWindowsMSVCEnvironment())
+      return std::make_unique<MicrosoftAlpha32TargetInfo>(Triple, Opts);
+    if (os == llvm::Triple::Win32)
+      return std::make_unique<WindowsAlpha32TargetInfo>(Triple, Opts);
+    return std::make_unique<Alpha32TargetInfo>(Triple, Opts);
+
+  case llvm::Triple::alpha:
+    switch (os) {
+    case llvm::Triple::Win32:
+      if (Triple.isKnownWindowsMSVCEnvironment())
+        return std::make_unique<MicrosoftAlpha64TargetInfo>(Triple, Opts);
+      return std::make_unique<WindowsAlpha64TargetInfo>(Triple, Opts);
+    case llvm::Triple::Linux:
+      return std::make_unique<LinuxTargetInfo<Alpha64TargetInfo>>(Triple, Opts);
+    case llvm::Triple::NetBSD:
+      return std::make_unique<NetBSDTargetInfo<Alpha64TargetInfo>>(Triple,
+                                                                   Opts);
+    case llvm::Triple::OpenBSD:
+      return std::make_unique<OpenBSDTargetInfo<Alpha64TargetInfo>>(Triple,
+                                                                    Opts);
+    default:
+      return std::make_unique<Alpha64TargetInfo>(Triple, Opts);
+    }
 
   case llvm::Triple::aarch64_32:
     if (Triple.isOSDarwin())
