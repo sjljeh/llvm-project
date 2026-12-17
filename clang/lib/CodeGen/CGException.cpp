@@ -2002,6 +2002,18 @@ struct CaptureFinder : ConstStmtVisitor<CaptureFinder> {
     if (E->refersToEnclosingVariableOrCapture())
       Captures.insert(ParentThis);
 
+    if (const auto *BD = dyn_cast<BindingDecl>(E->getDecl())) {
+      if (const auto *DD = dyn_cast_or_null<VarDecl>(BD->getDecomposedDecl()))
+        if (DD->isLocalVarDeclOrParm() && DD->hasLocalStorage())
+          Captures.insert(DD);
+      if (const VarDecl *HV = BD->getHoldingVar())
+        if (HV->isLocalVarDeclOrParm() && HV->hasLocalStorage())
+          Captures.insert(HV);
+      if (const Expr *Binding = BD->getBinding())
+        Visit(Binding);
+      return;
+    }
+
     const auto *D = dyn_cast<VarDecl>(E->getDecl());
     if (D && D->isLocalVarDeclOrParm() && D->hasLocalStorage())
       Captures.insert(D);
