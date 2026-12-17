@@ -55,6 +55,8 @@ public:
     aarch64,     // AArch64 (little endian): aarch64
     aarch64_be,  // AArch64 (big endian): aarch64_be
     aarch64_32,  // AArch64 (little endian) ILP32: aarch64_32
+    alpha,       // Alpha (64-bit): alpha, alpha64, axp64
+    alpha32,     // Alpha (32-bit Windows NT): alpha32, alpha-*-windows-*
     arc,         // ARC: Synopsys ARC
     avr,         // AVR: Atmel AVR microcontroller
     bpfel,       // eBPF or extended BPF or 64-bit BPF (little endian)
@@ -62,6 +64,7 @@ public:
     csky,        // CSKY: csky
     dxil,        // DXIL 32-bit DirectX bytecode
     hexagon,     // Hexagon: hexagon
+    ia64,        // IA-64 (Itanium, little endian): ia64
     loongarch32, // LoongArch (32-bit): loongarch32
     loongarch64, // LoongArch (64-bit): loongarch64
     m68k,        // M68k: Motorola 680x0 family
@@ -1125,6 +1128,16 @@ public:
   }
 
   bool isAVR() const { return getArch() == Triple::avr; }
+
+  bool isAlpha() const {
+    return getArch() == Triple::alpha || getArch() == Triple::alpha32;
+  }
+
+  bool isAlpha32() const { return getArch() == Triple::alpha32; }
+
+  bool isAlpha64() const { return getArch() == Triple::alpha; }
+
+  bool isIA64() const { return getArch() == Triple::ia64; }
 
   /// Tests whether the target is 32-bit LoongArch.
   bool isLoongArch32() const { return getArch() == Triple::loongarch32; }

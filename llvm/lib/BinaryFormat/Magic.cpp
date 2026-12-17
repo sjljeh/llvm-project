@@ -53,8 +53,8 @@ file_magic llvm::identify_magic(StringRef Magic) {
     if (Magic.size() >= sizeof(COFF::WinResMagic) &&
         memcmp(Magic.data(), COFF::WinResMagic, sizeof(COFF::WinResMagic)) == 0)
       return file_magic::windows_resource;
-    // 0x0000 = COFF unknown machine type
-    if (Magic[1] == 0)
+    // 0x0000 = COFF unknown machine type, 0x0200 = IA-64 Windows COFF
+    if (Magic[1] == 0 || Magic[1] == 0x02)
       return file_magic::coff_object;
     if (startswith(Magic, "\0asm"))
       return file_magic::wasm_object;
@@ -216,6 +216,8 @@ file_magic llvm::identify_magic(StringRef Magic) {
     [[fallthrough]];
 
   case 0x4c: // 80386 Windows
+  case 0xc0: // ARM Windows
+  case 0xc2: // Thumb Windows
   case 0xc4: // ARMNT Windows
     if (Magic[1] == 0x01)
       return file_magic::coff_object;
@@ -243,7 +245,14 @@ file_magic llvm::identify_magic(StringRef Magic) {
     break;
 
   case 0x64: // x86-64 or ARM64 Windows.
-    if (Magic[1] == char(0x86) || Magic[1] == char(0xaa))
+    // 0x5064 is the Windows COFF machine value for RISC-V 64.
+    if (Magic[1] == char(0x86) || Magic[1] == char(0xaa) ||
+        Magic[1] == char(0x50))
+      return file_magic::coff_object;
+    break;
+
+  case 0x32: // RISC-V 32-bit Windows.
+    if (Magic[1] == char(0x50))
       return file_magic::coff_object;
     break;
 

@@ -25,6 +25,14 @@ using namespace object;
 StringRef llvm::object::getELFRelocationTypeName(uint32_t Machine,
                                                  uint32_t Type) {
   switch (Machine) {
+  case ELF::EM_ALPHA:
+  case ELF::EM_ALPHA_STD:
+    switch (Type) {
+#include "llvm/BinaryFormat/ELFRelocs/Alpha.def"
+    default:
+      break;
+    }
+    break;
   case ELF::EM_68K:
     switch (Type) {
 #include "llvm/BinaryFormat/ELFRelocs/M68k.def"
@@ -86,6 +94,13 @@ StringRef llvm::object::getELFRelocationTypeName(uint32_t Machine,
   case ELF::EM_HEXAGON:
     switch (Type) {
 #include "llvm/BinaryFormat/ELFRelocs/Hexagon.def"
+    default:
+      break;
+    }
+    break;
+  case ELF::EM_IA_64:
+    switch (Type) {
+#include "llvm/BinaryFormat/ELFRelocs/IA64.def"
     default:
       break;
     }
@@ -231,6 +246,8 @@ uint32_t llvm::object::getELFRelativeRelocationType(uint32_t Machine) {
     break;
   case ELF::EM_HEXAGON:
     return ELF::R_HEX_RELATIVE;
+  case ELF::EM_IA_64:
+    return ELF::R_IA_64_REL64LSB;
   case ELF::EM_LANAI:
     break;
   case ELF::EM_PPC:
@@ -278,6 +295,12 @@ StringRef llvm::object::getELFSectionTypeName(uint32_t Machine, unsigned Type) {
     switch (Type) {
       STRINGIFY_ENUM_CASE(ELF, SHT_HEX_ORDERED);
       STRINGIFY_ENUM_CASE(ELF, SHT_HEXAGON_ATTRIBUTES);
+    }
+    break;
+  case ELF::EM_IA_64:
+    switch (Type) {
+      STRINGIFY_ENUM_CASE(ELF, SHT_IA_64_EXT);
+      STRINGIFY_ENUM_CASE(ELF, SHT_IA_64_UNWIND);
     }
     break;
   case ELF::EM_X86_64:
@@ -567,6 +590,23 @@ std::string ELFFile<ELFT>::getDynamicTagAsString(unsigned Arch,
     }
     break;
 
+  case ELF::EM_ALPHA:
+  case ELF::EM_ALPHA_STD:
+    switch (Type) {
+#define ALPHA_DYNAMIC_TAG(name, value) DYNAMIC_STRINGIFY_ENUM(name, value)
+#include "llvm/BinaryFormat/DynamicTags.def"
+#undef ALPHA_DYNAMIC_TAG
+    }
+    break;
+
+  case ELF::EM_IA_64:
+    switch (Type) {
+#define IA64_DYNAMIC_TAG(name, value) DYNAMIC_STRINGIFY_ENUM(name, value)
+#include "llvm/BinaryFormat/DynamicTags.def"
+#undef IA64_DYNAMIC_TAG
+    }
+    break;
+
   case ELF::EM_MIPS:
     switch (Type) {
 #define MIPS_DYNAMIC_TAG(name, value) DYNAMIC_STRINGIFY_ENUM(name, value)
@@ -623,6 +663,8 @@ std::string ELFFile<ELFT>::getDynamicTagAsString(unsigned Arch,
 #define AARCH64_DYNAMIC_TAG(name, value)
 #define MIPS_DYNAMIC_TAG(name, value)
 #define HEXAGON_DYNAMIC_TAG(name, value)
+#define ALPHA_DYNAMIC_TAG(name, value)
+#define IA64_DYNAMIC_TAG(name, value)
 #define PPC_DYNAMIC_TAG(name, value)
 #define PPC64_DYNAMIC_TAG(name, value)
 #define RISCV_DYNAMIC_TAG(name, value)
@@ -636,6 +678,8 @@ std::string ELFFile<ELFT>::getDynamicTagAsString(unsigned Arch,
 #undef AARCH64_DYNAMIC_TAG
 #undef MIPS_DYNAMIC_TAG
 #undef HEXAGON_DYNAMIC_TAG
+#undef ALPHA_DYNAMIC_TAG
+#undef IA64_DYNAMIC_TAG
 #undef PPC_DYNAMIC_TAG
 #undef PPC64_DYNAMIC_TAG
 #undef RISCV_DYNAMIC_TAG

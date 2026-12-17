@@ -73,10 +73,66 @@ EnumStrings<uint16_t> getRegisterNames(CPUType Cpu) {
   static constexpr auto RegisterNames_ARM64 =
       BUILD_ENUM_STRINGS(RegisterNameDefs_ARM64);
 
+  constexpr EnumStringDef<uint16_t> RegisterNameDefs_MIPS[] = {
+#define CV_REGISTERS_MIPS
+#define CV_REGISTER(name, val) CV_ENUM_CLASS_ENT(RegisterId, name),
+#include "llvm/DebugInfo/CodeView/CodeViewRegisters.def"
+#undef CV_REGISTER
+#undef CV_REGISTERS_MIPS
+  };
+  static constexpr auto RegisterNames_MIPS =
+      BUILD_ENUM_STRINGS(RegisterNameDefs_MIPS);
+
+  constexpr EnumStringDef<uint16_t> RegisterNameDefs_ALPHA[] = {
+#define CV_REGISTERS_ALPHA
+#define CV_REGISTER(name, val) CV_ENUM_CLASS_ENT(RegisterId, name),
+#include "llvm/DebugInfo/CodeView/CodeViewRegisters.def"
+#undef CV_REGISTER
+#undef CV_REGISTERS_ALPHA
+  };
+  static constexpr auto RegisterNames_ALPHA =
+      BUILD_ENUM_STRINGS(RegisterNameDefs_ALPHA);
+
+  constexpr EnumStringDef<uint16_t> RegisterNameDefs_PPC[] = {
+#define CV_REGISTERS_PPC
+#define CV_REGISTER(name, val) CV_ENUM_CLASS_ENT(RegisterId, name),
+#include "llvm/DebugInfo/CodeView/CodeViewRegisters.def"
+#undef CV_REGISTER
+#undef CV_REGISTERS_PPC
+  };
+  static constexpr auto RegisterNames_PPC =
+      BUILD_ENUM_STRINGS(RegisterNameDefs_PPC);
+
+  constexpr EnumStringDef<uint16_t> RegisterNameDefs_IA64[] = {
+#define CV_REGISTERS_IA64
+#define CV_REGISTER(name, val) CV_ENUM_CLASS_ENT(RegisterId, name),
+#include "llvm/DebugInfo/CodeView/CodeViewRegisters.def"
+#undef CV_REGISTER
+#undef CV_REGISTERS_IA64
+  };
+  static constexpr auto RegisterNames_IA64 =
+      BUILD_ENUM_STRINGS(RegisterNameDefs_IA64);
+
   if (Cpu == CPUType::ARMNT) {
     return RegisterNames_ARM;
   } else if (Cpu == CPUType::ARM64) {
     return RegisterNames_ARM64;
+  } else if (Cpu == CPUType::MIPS || Cpu == CPUType::MIPS16 ||
+             Cpu == CPUType::MIPS32 || Cpu == CPUType::MIPS64 ||
+             Cpu == CPUType::MIPSI || Cpu == CPUType::MIPSII ||
+             Cpu == CPUType::MIPSIII || Cpu == CPUType::MIPSIV ||
+             Cpu == CPUType::MIPSV) {
+    return RegisterNames_MIPS;
+  } else if (Cpu == CPUType::Alpha || Cpu == CPUType::Alpha21164 ||
+             Cpu == CPUType::Alpha21164A || Cpu == CPUType::Alpha21264 ||
+             Cpu == CPUType::Alpha21364) {
+    return RegisterNames_ALPHA;
+  } else if (Cpu == CPUType::PPC601 || Cpu == CPUType::PPC603 ||
+             Cpu == CPUType::PPC604 || Cpu == CPUType::PPC620 ||
+             Cpu == CPUType::PPCFP || Cpu == CPUType::PPCBE) {
+    return RegisterNames_PPC;
+  } else if (Cpu == CPUType::Ia64 || Cpu == CPUType::Ia64_2) {
+    return RegisterNames_IA64;
   }
   return RegisterNames_X86;
 }

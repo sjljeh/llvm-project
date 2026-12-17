@@ -1355,6 +1355,11 @@ StringRef ELFObjectFile<ELFT>::getFileFormatName() const {
       return "elf64-ve";
     case ELF::EM_LOONGARCH:
       return "elf64-loongarch";
+    case ELF::EM_ALPHA:
+    case ELF::EM_ALPHA_STD:
+      return "elf64-alpha";
+    case ELF::EM_IA_64:
+      return (IsLittleEndian ? "elf64-ia64-little" : "elf64-ia64-big");
     default:
       return "elf64-unknown";
     }
@@ -1367,6 +1372,9 @@ StringRef ELFObjectFile<ELFT>::getFileFormatName() const {
 template <class ELFT> Triple::ArchType ELFObjectFile<ELFT>::getArch() const {
   bool IsLittleEndian = ELFT::Endianness == llvm::endianness::little;
   switch (EF.getHeader().e_machine) {
+  case ELF::EM_ALPHA:
+  case ELF::EM_ALPHA_STD:
+    return Triple::alpha;
   case ELF::EM_68K:
     return Triple::m68k;
   case ELF::EM_386:
@@ -1382,6 +1390,8 @@ template <class ELFT> Triple::ArchType ELFObjectFile<ELFT>::getArch() const {
     return Triple::avr;
   case ELF::EM_HEXAGON:
     return Triple::hexagon;
+  case ELF::EM_IA_64:
+    return Triple::ia64;
   case ELF::EM_LANAI:
     return Triple::lanai;
   case ELF::EM_MIPS:
