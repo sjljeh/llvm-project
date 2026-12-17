@@ -49,9 +49,11 @@ enum class EncodingType {
   Alpha64, /// Windows AXP64
   ARM,     /// Windows NT (Windows on ARM)
   CE,      /// Windows CE ARM, PowerPC, SH3, SH4
+  IA64,    /// Windows Itanium (IA-64) SCRA unwind descriptors
   Itanium, /// Windows x64, Windows Itanium (IA-64)
+  MIPS,    /// Windows NT MIPS
+  PPC,     /// Windows NT PowerPC
   X86,     /// Windows x86, uses no CFI, just EH tables
-  MIPS = Alpha,
 };
 
 } // end namespace WinEH
