@@ -815,6 +815,28 @@ std::string tools::getCPUName(const Driver &D, const ArgList &Args,
   case llvm::Triple::mipsel:
   case llvm::Triple::mips64:
   case llvm::Triple::mips64el: {
+    if (D.IsCLMode()) {
+      if (const Arg *A = Args.getLastArg(options::OPT__SLASH_QM)) {
+        A->claim();
+        StringRef Value = A->getValue();
+        std::string CPU = llvm::StringSwitch<std::string>(Value.lower())
+                              .Case("mips1", "mips1")
+                              .Case("mips2", "mips2")
+                              .Case("mips3", "mips3")
+                              .Case("mips4", "mips4")
+                              .Case("r3000", "r3000")
+                              .Case("r4000", "r4000")
+                              .Case("r4200", "r4200")
+                              .Case("r4400", "r4400")
+                              .Case("r4600", "r4600")
+                              .Case("r10000", "r10000")
+                              .Default("");
+        if (CPU.empty())
+          D.Diag(diag::err_drv_invalid_value) << A->getAsString(Args) << Value;
+        else
+          return CPU;
+      }
+    }
     StringRef CPUName;
     StringRef ABIName;
     mips::getMipsCPUAndABI(Args, T, CPUName, ABIName);

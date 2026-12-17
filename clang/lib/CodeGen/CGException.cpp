@@ -2085,6 +2085,13 @@ Address CodeGenFunction::recoverAddrOfEscapedLocal(CodeGenFunction &ParentCGF,
   return ParentVar.withPointer(ChildVar, KnownNonNull);
 }
 
+/// Windows NT MIPS enters an SEH filter via a runtime helper whose registers
+/// hold (ExceptionPointers, FilterAddress, EstablisherFrame) in ($a0, $a1, $a2)
+/// while also mirroring EstablisherFrame in $v0.
+static bool sehFilterFrameIsThirdArg(const llvm::Triple &T) {
+  return T.isOSWindows() && T.isMIPS32();
+}
+
 void CodeGenFunction::EmitCapturedLocals(CodeGenFunction &ParentCGF,
                                          const Stmt *OutlinedStmt,
                                          bool IsFilter) {
@@ -2104,13 +2111,16 @@ void CodeGenFunction::EmitCapturedLocals(CodeGenFunction &ParentCGF,
 
   llvm::Value *EntryFP = nullptr;
   CGBuilderTy Builder(CGM, AllocaInsertPt);
-  if (IsFilter && CGM.getTarget().getTriple().getArch() == llvm::Triple::x86) {
+  const llvm::Triple &Triple = CGM.getTarget().getTriple();
+  if (IsFilter && Triple.getArch() == llvm::Triple::x86) {
     // 32-bit SEH filters need to be careful about FP recovery.  The end of the
     // EH registration is passed in as the EBP physical register.  We can
     // recover that with llvm.frameaddress(1).
     EntryFP = Builder.CreateCall(
         CGM.getIntrinsic(llvm::Intrinsic::frameaddress, AllocaInt8PtrTy),
         {Builder.getInt32(1)});
+  } else if (IsFilter && sehFilterFrameIsThirdArg(Triple)) {
+    EntryFP = CurFn->getArg(2);
   } else {
     // Otherwise, for x64 and 32-bit finally functions, the parent FP is the
     // second parameter.
@@ -2335,14 +2345,21 @@ void CodeGenFunction::startOutlinedSEHHelper(CodeGenFunction &ParentCGF,
   }
 
   FunctionArgList Args;
-  if (CGM.getTarget().getTriple().getArch() != llvm::Triple::x86 || !IsFilter) {
+  const llvm::Triple &Triple = CGM.getTarget().getTriple();
+  if (Triple.getArch() != llvm::Triple::x86 || !IsFilter) {
     // All SEH finally functions take two parameters. Win64 filters take two
-    // parameters. Win32 filters take no parameters.
+    // parameters. Win32 filters take no parameters. NT MIPS filters receive
+    // EstablisherFrame in the third argument ($a2).
     if (IsFilter) {
       Args.push_back(ImplicitParamDecl::Create(
           getContext(), /*DC=*/nullptr, StartLoc,
           &getContext().Idents.get("exception_pointers"),
           getContext().VoidPtrTy, ImplicitParamKind::Other));
+      if (sehFilterFrameIsThirdArg(Triple))
+        Args.push_back(ImplicitParamDecl::Create(
+            getContext(), /*DC=*/nullptr, StartLoc,
+            &getContext().Idents.get("filter_address"), getContext().VoidPtrTy,
+            ImplicitParamKind::Other));
     } else {
       Args.push_back(ImplicitParamDecl::Create(
           getContext(), /*DC=*/nullptr, StartLoc,
@@ -2598,11 +2615,13 @@ void CodeGenFunction::EnterSEHTryStmt(const SEHTryStmt &S) {
 
   // If the filter is known to evaluate to 1, then we can use the clause
   // "catch i8* null". We can't do this on x86 because the filter has to save
-  // the exception code.
+  // the exception code, nor on Windows NT MIPS because __C_specific_handler
+  // calls HandlerAddress unconditionally without checking for literal 1.
   llvm::Constant *C =
     ConstantEmitter(*this).tryEmitAbstract(Except->getFilterExpr(),
                                            getContext().IntTy);
-  if (CGM.getTarget().getTriple().getArch() != llvm::Triple::x86 && C &&
+  const llvm::Triple &Triple = CGM.getTarget().getTriple();
+  if (Triple.getArch() != llvm::Triple::x86 && !Triple.isMIPS() && C &&
       C->isOneValue()) {
     CatchScope->setCatchAllHandler(0, createBasicBlock("__except"));
   } else {
