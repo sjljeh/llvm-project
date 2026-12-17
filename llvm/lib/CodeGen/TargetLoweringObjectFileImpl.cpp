@@ -1741,11 +1741,14 @@ getCOFFSectionFlags(SectionKind K, const TargetMachine &TM) {
       COFF::IMAGE_SCN_CNT_UNINITIALIZED_DATA |
       COFF::IMAGE_SCN_MEM_READ |
       COFF::IMAGE_SCN_MEM_WRITE;
-  else if (K.isThreadLocal())
+  else if (K.isThreadLocal()) {
     Flags |=
       COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
       COFF::IMAGE_SCN_MEM_READ |
       COFF::IMAGE_SCN_MEM_WRITE;
+    if (TM.getTargetTriple().getArch() == Triple::ia64)
+      Flags |= COFF::IMAGE_SCN_GPREL;
+  }
   else if (K.isReadOnly() || K.isReadOnlyWithRel())
     Flags |=
       COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |

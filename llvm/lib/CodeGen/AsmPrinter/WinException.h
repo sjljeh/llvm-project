@@ -70,6 +70,7 @@ class LLVM_LIBRARY_VISIBILITY WinException : public EHStreamer {
   /// Win64 /GS unwind handler support.
   std::optional<int> getWin64X86GSCookieOffset(const MachineFunction &MF);
   std::optional<int> getWin64AArch64GSCookieOffset(const MachineFunction &MF);
+  std::optional<int> getWin64IA64GSCookieOffset(const MachineFunction &MF);
   std::optional<int> getWin64GSCookieOffset(const MachineFunction &MF);
   const MCSymbol *getWin64GSHandlerSymbol(StringRef Name);
   const MCSymbol *getWin64GSHandler(const Function &F);
