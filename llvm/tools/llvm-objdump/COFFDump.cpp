@@ -22,6 +22,7 @@
 #include "llvm/Object/COFFImportFile.h"
 #include "llvm/Object/ObjectFile.h"
 #include "llvm/Support/Format.h"
+#include "llvm/Support/IA64Unwind.h"
 #include "llvm/Support/ScopedPrinter.h"
 #include "llvm/Support/Win64EH.h"
 #include "llvm/Support/WithColor.h"
@@ -1058,7 +1059,290 @@ static void printRuntimeFunctionRels(const COFFObjectFile *Obj,
   }
 }
 
+namespace {
+
+struct IA64LocatedData {
+  ArrayRef<uint8_t> Contents;
+  const coff_section *Section = nullptr;
+  std::vector<RelocationRef> Relocations;
+  uint64_t Offset = 0;
+};
+
+static Expected<IA64LocatedData>
+locateIA64ObjectData(const COFFObjectFile *Obj,
+                     const std::vector<RelocationRef> &SourceRelocations,
+                     uint64_t RelocationOffset, uint32_t Value) {
+  SymbolRef Symbol;
+  if (Error E = resolveSymbol(SourceRelocations, RelocationOffset, Symbol))
+    return std::move(E);
+  Expected<section_iterator> SectionIt = Symbol.getSection();
+  if (!SectionIt)
+    return SectionIt.takeError();
+  if (*SectionIt == Obj->section_end())
+    return createStringError("IA-64 unwind relocation names no section");
+  const coff_section *Section = Obj->getCOFFSection(**SectionIt);
+  COFFSymbolRef COFFSym = Obj->getCOFFSymbol(Symbol);
+  uint64_t SymValue = COFFSym.getValue();
+  if (SymValue > UINT64_MAX - Value)
+    return createStringError("IA-64 unwind section offset overflows");
+  uint64_t Offset = SymValue + Value;
+  ArrayRef<uint8_t> Contents;
+  if (Error E = Obj->getSectionContents(Section, Contents))
+    return std::move(E);
+  if (Offset > Contents.size())
+    return createStringError(
+        "IA-64 unwind section offset is outside its section");
+
+  IA64LocatedData Result{Contents.drop_front(Offset), Section, {}, Offset};
+  append_range(Result.Relocations, (**SectionIt).relocations());
+  llvm::sort(Result.Relocations, isRelocAddressLess);
+  return Result;
+}
+
+static Expected<IA64LocatedData>
+locateIA64ImageData(const COFFObjectFile *Obj, uint32_t RVA,
+                    uint32_t MinimumSize, StringRef Description) {
+  for (const SectionRef &S : Obj->sections()) {
+    const coff_section *Section = Obj->getCOFFSection(S);
+    uint32_t SectionStart = Section->VirtualAddress;
+    if (RVA < SectionStart)
+      continue;
+    uint32_t OffsetIntoSection = RVA - SectionStart;
+    uint32_t SectionSize = Section->VirtualSize ? Section->VirtualSize
+                                                : Section->SizeOfRawData;
+    if (OffsetIntoSection >= SectionSize)
+      continue;
+    ArrayRef<uint8_t> Contents;
+    if (Error E = Obj->getSectionContents(Section, Contents))
+      return std::move(E);
+    uint64_t Bound = std::min<uint64_t>(Contents.size(), SectionSize);
+    if (OffsetIntoSection > Bound || MinimumSize > Bound - OffsetIntoSection)
+      return createStringError(
+          formatv("RVA 0x{0:X} for {1} exceeds section bounds", RVA,
+                  Description)
+              .str());
+    ArrayRef<uint8_t> Slice =
+        Contents.slice(OffsetIntoSection, Bound - OffsetIntoSection);
+    StringRef File = Obj->getData();
+    const uint8_t *FileBegin = reinterpret_cast<const uint8_t *>(File.begin());
+    const uint8_t *FileEnd = reinterpret_cast<const uint8_t *>(File.end());
+    if (Slice.begin() < FileBegin || Slice.end() > FileEnd)
+      return createStringError("IA-64 unwind pointer is outside the file");
+    return IA64LocatedData{Slice, nullptr, {}, RVA};
+  }
+  return createStringError(
+      formatv("RVA 0x{0:X} for {1} not found", RVA, Description).str());
+}
+
+static void printIA64Address(const IA64LocatedData &Data, StringRef Label,
+                             uint64_t RelativeOffset, uint32_t Value) {
+  outs() << Label << ": ";
+  if (Data.Section)
+    printCOFFSymbolAddress(outs(), Data.Relocations,
+                           Data.Offset + RelativeOffset, Value);
+  else
+    outs() << format("0x%X", Value);
+  outs() << "\n";
+}
+
+static void printIA64ScopeTable(const IA64LocatedData &Data) {
+  if (Data.Contents.size() < 4) {
+    outs() << "      Validation Error: truncated C scope-table count\n";
+    return;
+  }
+  uint32_t Count = support::endian::read32le(Data.Contents.data());
+  if (uint64_t(Count) * 16 + 4 > Data.Contents.size()) {
+    outs() << "      Validation Error: C scope table exceeds available data\n";
+    return;
+  }
+  outs() << format("      C Scope Table (%u records):\n", Count);
+  for (uint32_t Index = 0; Index != Count; ++Index) {
+    uint64_t Offset = 4 + uint64_t(Index) * 16;
+    outs() << format("        Scope %u:\n", Index);
+    uint32_t Begin = support::endian::read32le(Data.Contents.data() + Offset);
+    uint32_t End = support::endian::read32le(Data.Contents.data() + Offset + 4);
+    uint32_t Handler =
+        support::endian::read32le(Data.Contents.data() + Offset + 8);
+    uint32_t Target =
+        support::endian::read32le(Data.Contents.data() + Offset + 12);
+    printIA64Address(Data, "          Begin Address", Offset, Begin);
+    printIA64Address(Data, "          End Address", Offset + 4, End);
+    printIA64Address(Data, "          Handler Address", Offset + 8, Handler);
+    printIA64Address(Data, "          Jump Target", Offset + 12, Target);
+  }
+}
+
+static void printIA64UnwindInfoBlock(const COFFObjectFile *Obj,
+                                     const IA64LocatedData &Data,
+                                     bool Relocatable) {
+  using namespace IA64Unwind;
+  outs() << "  IA-64 Unwind Info:\n";
+
+  Expected<UnwindHeader> HdrOrErr = parseWinUnwindHeader(Data.Contents);
+  if (!HdrOrErr) {
+    outs() << "    Validation Error: " << toString(HdrOrErr.takeError())
+           << "\n\n";
+    return;
+  }
+
+  const UnwindHeader &Hdr = *HdrOrErr;
+  outs() << formatv("    Version: {0}\n", unsigned(Hdr.Version))
+         << formatv("    Flags: 0x{0:X} ({1})\n", unsigned(Hdr.Flags),
+                    formatFlags(Hdr.Flags))
+         << formatv("    Data Length: {0} qwords ({1} bytes)\n",
+                    Hdr.LengthQwords, Hdr.descriptorByteSize());
+
+  uint64_t DescBytes = Hdr.descriptorByteSize();
+  if (UnwindHeaderSize + DescBytes > Data.Contents.size()) {
+    outs() << "    Validation Error: IA-64 unwind descriptor payload is "
+              "truncated\n\n";
+    return;
+  }
+
+  ArrayRef<uint8_t> DescSlice =
+      Data.Contents.slice(UnwindHeaderSize, static_cast<size_t>(DescBytes));
+  uint32_t PaddingBytes = 0;
+  Expected<SmallVector<DecodedDescriptor, 16>> DescsOrErr =
+      parseSCRAUnwindDescriptors(DescSlice, &PaddingBytes);
+  if (!DescsOrErr) {
+    outs() << "    Validation Error: " << toString(DescsOrErr.takeError())
+           << "\n";
+  } else {
+    outs() << "    Unwind Descriptors:\n";
+    for (const DecodedDescriptor &D : *DescsOrErr)
+      outs() << format("      0x%02X: %s\n", D.Offset,
+                       formatDescriptor(D).c_str());
+    if (PaddingBytes)
+      outs() << format("      (%u zero padding bytes)\n", PaddingBytes);
+  }
+
+  if (Hdr.hasHandler()) {
+    uint64_t HandlerOff = UnwindHeaderSize + DescBytes;
+    if (HandlerOff + 4 > Data.Contents.size()) {
+      outs() << "    Validation Error: IA-64 exception handler RVA is "
+                "truncated\n\n";
+      return;
+    }
+    uint32_t HandlerRVA =
+        support::endian::read32le(Data.Contents.data() + HandlerOff);
+    bool IsCSpecificHandler = false;
+    if (Relocatable && Data.Section) {
+      SymbolRef HandlerSym;
+      if (Error E = resolveSymbol(Data.Relocations, Data.Offset + HandlerOff,
+                                  HandlerSym)) {
+        consumeError(std::move(E));
+      } else if (Expected<StringRef> Name = HandlerSym.getName()) {
+        IsCSpecificHandler = *Name == "__C_specific_handler";
+      } else {
+        consumeError(Name.takeError());
+      }
+    }
+    printIA64Address(Data, "    Exception Handler", HandlerOff, HandlerRVA);
+    if (HandlerOff + 8 <= Data.Contents.size()) {
+      uint32_t HandlerDataVal =
+          support::endian::read32le(Data.Contents.data() + HandlerOff + 4);
+      printIA64Address(Data, "    Exception Handler Data", HandlerOff + 4,
+                       HandlerDataVal);
+      if (IsCSpecificHandler) {
+        Expected<IA64LocatedData> ScopeData = locateIA64ObjectData(
+            Obj, Data.Relocations, Data.Offset + HandlerOff + 4,
+            HandlerDataVal);
+        if (ScopeData)
+          printIA64ScopeTable(*ScopeData);
+        else
+          consumeError(ScopeData.takeError());
+      }
+    }
+  }
+  outs() << "\n";
+}
+
+static void printIA64UnwindInfo(const COFFObjectFile *Obj) {
+  using namespace IA64Unwind;
+  bool Relocatable = !(Obj->getPE32Header() || Obj->getPE32PlusHeader());
+
+  auto PrintTable = [&](ArrayRef<uint8_t> Contents, const coff_section *PData,
+                        const std::vector<RelocationRef> &PDataRelocations) {
+    if (Contents.size() % WinRuntimeFunctionSize != 0) {
+      WithColor::warning(errs())
+          << "IA-64 .pdata size is not a multiple of 12\n";
+      return;
+    }
+    IA64LocatedData PDataLocation{Contents, Relocatable ? PData : nullptr,
+                                  PDataRelocations, 0};
+
+    for (uint64_t Offset = 0; Offset != Contents.size();
+         Offset += WinRuntimeFunctionSize) {
+      uint32_t BeginAddress =
+          support::endian::read32le(Contents.data() + Offset);
+      uint32_t EndAddress =
+          support::endian::read32le(Contents.data() + Offset + 4);
+      uint32_t UnwindInfoAddress =
+          support::endian::read32le(Contents.data() + Offset + 8);
+
+      if (!Relocatable && BeginAddress == 0 && EndAddress == 0 &&
+          UnwindInfoAddress == 0)
+        continue;
+
+      outs() << "IA-64 Function Table:\n";
+      printIA64Address(PDataLocation, "  Start Address", Offset, BeginAddress);
+      printIA64Address(PDataLocation, "  End Address", Offset + 4, EndAddress);
+      printIA64Address(PDataLocation, "  Unwind Info Address", Offset + 8,
+                       UnwindInfoAddress);
+
+      Expected<IA64LocatedData> Data =
+          Relocatable
+              ? locateIA64ObjectData(Obj, PDataRelocations, Offset + 8,
+                                     UnwindInfoAddress)
+              : locateIA64ImageData(Obj, UnwindInfoAddress, UnwindHeaderSize,
+                                    "IA-64 unwind record");
+      if (!Data) {
+        WithColor::warning(errs()) << toString(Data.takeError()) << "\n";
+        continue;
+      }
+      printIA64UnwindInfoBlock(Obj, *Data, Relocatable);
+    }
+  };
+
+  if (!Relocatable) {
+    const data_directory *Dir = Obj->getDataDirectory(COFF::EXCEPTION_TABLE);
+    if (Dir && Dir->Size) {
+      ArrayRef<uint8_t> Contents;
+      if (Error E = Obj->getRvaAndSizeAsBytes(
+              Dir->RelativeVirtualAddress, Dir->Size, Contents,
+              "IA-64 exception table")) {
+        reportError(std::move(E), Obj->getFileName());
+        return;
+      }
+      PrintTable(Contents, nullptr, {});
+      return;
+    }
+  }
+
+  for (const SectionRef &SectionRef : Obj->sections()) {
+    StringRef Name = unwrapOrError(SectionRef.getName(), Obj->getFileName());
+    if (Name != ".pdata" && !Name.starts_with(".pdata$"))
+      continue;
+    const coff_section *PData = Obj->getCOFFSection(SectionRef);
+    ArrayRef<uint8_t> Contents;
+    if (Error E = Obj->getSectionContents(PData, Contents)) {
+      reportError(std::move(E), Obj->getFileName());
+      continue;
+    }
+    std::vector<RelocationRef> PDataRelocations;
+    append_range(PDataRelocations, SectionRef.relocations());
+    llvm::sort(PDataRelocations, isRelocAddressLess);
+    PrintTable(Contents, PData, PDataRelocations);
+  }
+}
+
+} // namespace
+
 void objdump::printCOFFUnwindInfo(const COFFObjectFile *Obj) {
+  if (Obj->getMachine() == COFF::IMAGE_FILE_MACHINE_IA64) {
+    printIA64UnwindInfo(Obj);
+    return;
+  }
   if (Obj->getMachine() != COFF::IMAGE_FILE_MACHINE_AMD64) {
     WithColor::error(errs(), "llvm-objdump")
         << "unsupported image machine type "
