@@ -90,6 +90,10 @@ class LLVM_LIBRARY_VISIBILITY WinException : public EHStreamer {
                                     const MachineBasicBlock *CatchEntry,
                                     const MCSymbol *RangeEndSym);
 
+  /// Emit Windows NT PowerPC __CxxFrameHandler tables (28-byte FuncInfo,
+  /// 16-byte HandlerType, and shared parent FuncInfo for catch funclets).
+  void emitPPCCXXFrameHandlerTable(const MachineFunction *MF);
+
   /// Emit compact x64 C++ EH data for __CxxFrameHandler4.
   void emitCXXFrameHandler4Table(const MachineFunction *MF);
 

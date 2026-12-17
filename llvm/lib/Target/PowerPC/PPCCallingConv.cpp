@@ -8,6 +8,8 @@
 
 #include "PPCCallingConv.h"
 #include "PPCSubtarget.h"
+#include "llvm/Support/MathExtras.h"
+#include <algorithm>
 using namespace llvm;
 
 inline bool CC_PPC_AnyReg_Error(unsigned &, MVT &, MVT &,

@@ -23,6 +23,7 @@
 #include "PPCSelectionDAGInfo.h"
 #include "PPCSubtarget.h"
 #include "PPCTargetMachine.h"
+#include "PPCWin32ABIInfo.h"
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/APSInt.h"
@@ -575,8 +576,11 @@ PPCTargetLowering::PPCTargetLowering(const PPCTargetMachine &TM,
   setOperationAction(ISD::ConstantPool,  MVT::i64, Custom);
   setOperationAction(ISD::JumpTable,     MVT::i64, Custom);
 
-  // TRAP is legal.
+  // TRAP is legal. On Windows PowerPC, DEBUGTRAP uses twi 31, 0, 22 instead
+  // of falling back to generic trap.
   setOperationAction(ISD::TRAP, MVT::Other, Legal);
+  if (Subtarget.isWin32ABI())
+    setOperationAction(ISD::DEBUGTRAP, MVT::Other, Legal);
 
   // TRAMPOLINE is custom lowered.
   setOperationAction(ISD::INIT_TRAMPOLINE, MVT::Other, Custom);
@@ -585,7 +589,7 @@ PPCTargetLowering::PPCTargetLowering(const PPCTargetMachine &TM,
   // VASTART needs to be custom lowered to use the VarArgsFrameIndex
   setOperationAction(ISD::VASTART           , MVT::Other, Custom);
 
-  if (Subtarget.is64BitELFABI()) {
+  if (Subtarget.usesPPC64SVR4RegisterConvention()) {
     // VAARG always uses double-word chunks, so promote anything smaller.
     setOperationAction(ISD::VAARG, MVT::i1, Promote);
     AddPromotedToType(ISD::VAARG, MVT::i1, MVT::i64);
@@ -596,7 +600,19 @@ PPCTargetLowering::PPCTargetLowering(const PPCTargetMachine &TM,
     setOperationAction(ISD::VAARG, MVT::i32, Promote);
     AddPromotedToType(ISD::VAARG, MVT::i32, MVT::i64);
     setOperationAction(ISD::VAARG, MVT::Other, Expand);
-  } else if (Subtarget.is32BitELFABI()) {
+  } else if (Subtarget.usesWindowsVarArgs()) {
+    // Windows PowerPC uses a 4-byte char* va_list into the homed parameter
+    // stream; sub-word integers occupy full 4-byte parameter words.
+    setMinStackArgumentAlignment(Align(4));
+    setOperationAction(ISD::VAARG, MVT::i1, Promote);
+    AddPromotedToType(ISD::VAARG, MVT::i1, MVT::i32);
+    setOperationAction(ISD::VAARG, MVT::i8, Promote);
+    AddPromotedToType(ISD::VAARG, MVT::i8, MVT::i32);
+    setOperationAction(ISD::VAARG, MVT::i16, Promote);
+    AddPromotedToType(ISD::VAARG, MVT::i16, MVT::i32);
+    setOperationAction(ISD::VAARG, MVT::Other, Expand);
+    setOperationAction(ISD::VAARG, MVT::i64, Expand);
+  } else if (Subtarget.usesPPC32SVR4RegisterConvention()) {
     // VAARG is custom lowered with the 32-bit SVR4 ABI.
     setOperationAction(ISD::VAARG, MVT::Other, Custom);
     setOperationAction(ISD::VAARG, MVT::i64, Custom);
@@ -604,7 +620,8 @@ PPCTargetLowering::PPCTargetLowering(const PPCTargetMachine &TM,
     setOperationAction(ISD::VAARG, MVT::Other, Expand);
 
   // VACOPY is custom lowered with the 32-bit SVR4 ABI.
-  if (Subtarget.is32BitELFABI())
+  if (Subtarget.usesPPC32SVR4RegisterConvention() &&
+      !Subtarget.usesWindowsVarArgs())
     setOperationAction(ISD::VACOPY            , MVT::Other, Custom);
   else
     setOperationAction(ISD::VACOPY            , MVT::Other, Expand);
@@ -637,6 +654,8 @@ PPCTargetLowering::PPCTargetLowering(const PPCTargetMachine &TM,
   setOperationAction(ISD::INTRINSIC_WO_CHAIN, MVT::ppcf128, Custom);
   setOperationAction(ISD::INTRINSIC_WO_CHAIN, MVT::v4f32, Custom);
   setOperationAction(ISD::INTRINSIC_WO_CHAIN, MVT::v2f64, Custom);
+  if (Subtarget.isWin32ABI())
+    setOperationAction(ISD::INTRINSIC_WO_CHAIN, MVT::i32, Custom);
 
   // To handle counter-based loop conditions.
   setOperationAction(ISD::INTRINSIC_W_CHAIN, MVT::i1, Custom);
@@ -697,6 +716,20 @@ PPCTargetLowering::PPCTargetLowering(const PPCTargetMachine &TM,
     } else {
       setOperationAction(ISD::STRICT_FP_TO_UINT, MVT::i32, Expand);
       setOperationAction(ISD::FP_TO_UINT, MVT::i32, Expand);
+    }
+    // Windows PowerPC CRT provides double-precision 64-bit integer conversion
+    // helpers (__dtoi64, __dtou64, __i64tod, __u64tod); custom-lower i64 <->
+    // f32 conversions through f64 so f32 inputs are promoted and f32 outputs
+    // are rounded with frsp.
+    if (Subtarget.isWin32ABI()) {
+      setOperationAction(ISD::STRICT_FP_TO_SINT, MVT::i64, Custom);
+      setOperationAction(ISD::STRICT_FP_TO_UINT, MVT::i64, Custom);
+      setOperationAction(ISD::FP_TO_SINT, MVT::i64, Custom);
+      setOperationAction(ISD::FP_TO_UINT, MVT::i64, Custom);
+      setOperationAction(ISD::STRICT_SINT_TO_FP, MVT::i64, Custom);
+      setOperationAction(ISD::STRICT_UINT_TO_FP, MVT::i64, Custom);
+      setOperationAction(ISD::SINT_TO_FP, MVT::i64, Custom);
+      setOperationAction(ISD::UINT_TO_FP, MVT::i64, Custom);
     }
   }
 
@@ -1447,6 +1480,9 @@ PPCTargetLowering::PPCTargetLowering(const PPCTargetMachine &TM,
 
   setMinFunctionAlignment(Align(4));
   setMinCmpXchgSizeInBits(Subtarget.hasPartwordAtomics() ? 8 : 32);
+
+  if (Subtarget.isWin32ABI())
+    setMaxDivRemBitWidthSupported(64);
 
   auto CPUDirective = Subtarget.getCPUDirective();
   switch (CPUDirective) {
@@ -2655,7 +2691,8 @@ bool PPCTargetLowering::SelectAddressRegImm(
       assert(Disp.getOpcode() == ISD::TargetGlobalAddress ||
              Disp.getOpcode() == ISD::TargetGlobalTLSAddress ||
              Disp.getOpcode() == ISD::TargetConstantPool ||
-             Disp.getOpcode() == ISD::TargetJumpTable);
+             Disp.getOpcode() == ISD::TargetJumpTable ||
+             Disp.getOpcode() == ISD::TargetExternalSymbol);
       Base = N.getOperand(0);
       return true;  // [&g+r]
     }
@@ -3022,7 +3059,7 @@ SDValue PPCTargetLowering::LowerConstantPool(SDValue Op,
 
   // 64-bit SVR4 ABI and AIX ABI code are always position-independent.
   // The actual address of the GlobalValue is stored in the TOC.
-  if (Subtarget.is64BitELFABI() || Subtarget.isAIXABI()) {
+  if (Subtarget.usesPPC64SVR4RegisterConvention() || Subtarget.isAIXABI()) {
     if (Subtarget.isUsingPCRelativeCalls()) {
       SDLoc DL(CP);
       EVT Ty = getPointerTy(DAG.getDataLayout());
@@ -3039,7 +3076,7 @@ SDValue PPCTargetLowering::LowerConstantPool(SDValue Op,
   bool IsPIC = isPositionIndependent();
   getLabelAccessInfo(IsPIC, Subtarget, MOHiFlag, MOLoFlag);
 
-  if (IsPIC && Subtarget.isSVR4ABI()) {
+  if (IsPIC && Subtarget.usesSVR4RegisterConvention()) {
     SDValue GA =
         DAG.getTargetConstantPool(C, PtrVT, CP->getAlign(), PPCII::MO_PIC_FLAG);
     return getTOCEntry(DAG, SDLoc(CP), GA);
@@ -3117,7 +3154,7 @@ SDValue PPCTargetLowering::LowerJumpTable(SDValue Op, SelectionDAG &DAG) const {
 
   // 64-bit SVR4 ABI and AIX ABI code are always position-independent.
   // The actual address of the GlobalValue is stored in the TOC.
-  if (Subtarget.is64BitELFABI() || Subtarget.isAIXABI()) {
+  if (Subtarget.usesPPC64SVR4RegisterConvention() || Subtarget.isAIXABI()) {
     setUsesTOCBasePtr(DAG);
     SDValue GA = DAG.getTargetJumpTable(JT->getIndex(), PtrVT);
     return getTOCEntry(DAG, SDLoc(JT), GA);
@@ -3127,7 +3164,7 @@ SDValue PPCTargetLowering::LowerJumpTable(SDValue Op, SelectionDAG &DAG) const {
   bool IsPIC = isPositionIndependent();
   getLabelAccessInfo(IsPIC, Subtarget, MOHiFlag, MOLoFlag);
 
-  if (IsPIC && Subtarget.isSVR4ABI()) {
+  if (IsPIC && Subtarget.usesSVR4RegisterConvention()) {
     SDValue GA = DAG.getTargetJumpTable(JT->getIndex(), PtrVT,
                                         PPCII::MO_PIC_FLAG);
     return getTOCEntry(DAG, SDLoc(GA), GA);
@@ -3156,14 +3193,14 @@ SDValue PPCTargetLowering::LowerBlockAddress(SDValue Op,
 
   // 64-bit SVR4 ABI and AIX ABI code are always position-independent.
   // The actual BlockAddress is stored in the TOC.
-  if (Subtarget.is64BitELFABI() || Subtarget.isAIXABI()) {
+  if (Subtarget.usesPPC64SVR4RegisterConvention() || Subtarget.isAIXABI()) {
     setUsesTOCBasePtr(DAG);
     SDValue GA = DAG.getTargetBlockAddress(BA, PtrVT, BASDN->getOffset());
     return getTOCEntry(DAG, SDLoc(BASDN), GA);
   }
 
   // 32-bit position-independent ELF stores the BlockAddress in the .got.
-  if (Subtarget.is32BitELFABI() && isPositionIndependent())
+  if (Subtarget.usesPPC32SVR4RegisterConvention() && isPositionIndependent())
     return getTOCEntry(
         DAG, SDLoc(BASDN),
         DAG.getTargetBlockAddress(BA, PtrVT, BASDN->getOffset()));
@@ -3181,7 +3218,40 @@ SDValue PPCTargetLowering::LowerGlobalTLSAddress(SDValue Op,
   if (Subtarget.isAIXABI())
     return LowerGlobalTLSAddressAIX(Op, DAG);
 
+  if (Subtarget.isWin32ABI())
+    return LowerGlobalTLSAddressWindows(Op, DAG);
+
   return LowerGlobalTLSAddressLinux(Op, DAG);
+}
+
+SDValue PPCTargetLowering::LowerGlobalTLSAddressWindows(SDValue Op, SelectionDAG &DAG) const {
+  // Windows NT keeps the TEB in r13. TEB->ThreadLocalStoragePointer at offset
+  // 0x2C holds the per-image TLS blocks, indexed by the loader-assigned
+  // _tls_index. The variable lives at its .tls section offset in that block.
+  GlobalAddressSDNode *GA = cast<GlobalAddressSDNode>(Op);
+  const GlobalValue *GV = GA->getGlobal();
+  SDLoc DL(GA);
+  EVT PtrVT = getPointerTy(DAG.getDataLayout());
+  SDValue Chain = DAG.getEntryNode();
+
+  SDValue TEB = DAG.getRegister(PPC::R13, PtrVT);
+  SDValue TLSArrayAddr = DAG.getNode(ISD::ADD, DL, PtrVT, TEB, DAG.getConstant(0x2C, DL, PtrVT));
+  SDValue TLSArray = DAG.getLoad(PtrVT, DL, Chain, TLSArrayAddr, MachinePointerInfo());
+
+  SDValue IndexHi = DAG.getTargetExternalSymbol("_tls_index", PtrVT, PPCII::MO_HA);
+  SDValue IndexLo = DAG.getTargetExternalSymbol("_tls_index", PtrVT, PPCII::MO_LO);
+  SDValue IndexAddr = LowerLabelRef(IndexHi, IndexLo, false, DAG);
+  SDValue Index = DAG.getLoad(MVT::i32, DL, Chain, IndexAddr, MachinePointerInfo());
+  SDValue Slot = DAG.getNode(ISD::SHL, DL, PtrVT, Index, DAG.getConstant(2, DL, PtrVT));
+  SDValue TLSBlock = DAG.getLoad(PtrVT, DL, Chain, DAG.getNode(ISD::ADD, DL, PtrVT, TLSArray, Slot), MachinePointerInfo());
+
+  SDValue OffsetHi = DAG.getTargetGlobalAddress(GV, DL, PtrVT, GA->getOffset(), PPCII::MO_SECREL_HA);
+  SDValue OffsetLo = DAG.getTargetGlobalAddress(GV, DL, PtrVT, GA->getOffset(), PPCII::MO_SECREL_LO);
+  SDValue Zero = DAG.getConstant(0, DL, PtrVT);
+  SDValue Hi = DAG.getNode(PPCISD::Hi, DL, PtrVT, OffsetHi, Zero);
+  SDValue Lo = DAG.getNode(PPCISD::Lo, DL, PtrVT, OffsetLo, Zero);
+  SDValue BaseHi = DAG.getNode(ISD::ADD, DL, PtrVT, TLSBlock, Hi);
+  return DAG.getNode(ISD::ADD, DL, PtrVT, BaseHi, Lo);
 }
 
 /// updateForAIXShLibTLSModelOpt - Helper to initialize TLS model opt settings,
@@ -3511,7 +3581,7 @@ SDValue PPCTargetLowering::LowerGlobalAddress(SDValue Op,
 
   // 64-bit SVR4 ABI & AIX ABI code is always position-independent.
   // The actual address of the GlobalValue is stored in the TOC.
-  if (Subtarget.is64BitELFABI() || Subtarget.isAIXABI()) {
+  if (Subtarget.usesPPC64SVR4RegisterConvention() || Subtarget.isAIXABI()) {
     if (Subtarget.isUsingPCRelativeCalls()) {
       EVT Ty = getPointerTy(DAG.getDataLayout());
       if (isAccessedAsGotIndirect(Op)) {
@@ -3532,11 +3602,26 @@ SDValue PPCTargetLowering::LowerGlobalAddress(SDValue Op,
     return getTOCEntry(DAG, DL, GA);
   }
 
+  // A dllimport reference loads the address from the __imp_ IAT slot. For a
+  // function that address is the descriptor exported by the other image.
+  if (Subtarget.isWin32ABI() && GV->hasDLLImportStorageClass()) {
+    SmallString<128> Name("__imp_");
+    Name += getTargetMachine().getSymbol(GV)->getName();
+    const char *ImpName = DAG.getMachineFunction().createExternalSymbolName(Name);
+    SDValue ImpHi = DAG.getTargetExternalSymbol(ImpName, PtrVT, PPCII::MO_HA);
+    SDValue ImpLo = DAG.getTargetExternalSymbol(ImpName, PtrVT, PPCII::MO_LO);
+    SDValue ImpAddr = LowerLabelRef(ImpHi, ImpLo, false, DAG);
+    SDValue Addr = DAG.getLoad(PtrVT, DL, DAG.getEntryNode(), ImpAddr, MachinePointerInfo::getGOT(DAG.getMachineFunction()));
+    if (GSDN->getOffset())
+      Addr = DAG.getNode(ISD::ADD, DL, PtrVT, Addr, DAG.getConstant(GSDN->getOffset(), DL, PtrVT));
+    return Addr;
+  }
+
   unsigned MOHiFlag, MOLoFlag;
   bool IsPIC = isPositionIndependent();
   getLabelAccessInfo(IsPIC, Subtarget, MOHiFlag, MOLoFlag, GV);
 
-  if (IsPIC && Subtarget.isSVR4ABI()) {
+  if (IsPIC && Subtarget.usesSVR4RegisterConvention()) {
     SDValue GA = DAG.getTargetGlobalAddress(GV, DL, PtrVT,
                                             GSDN->getOffset(),
                                             PPCII::MO_PIC_FLAG);
@@ -3921,6 +4006,9 @@ SDValue PPCTargetLowering::LowerVASTART(SDValue Op, SelectionDAG &DAG) const {
 
   SDLoc dl(Op);
 
+  if (Subtarget.usesWindowsVarArgs())
+    return PPCWin32ABIInfo::lowerVASTART(Op, DAG);
+
   if (Subtarget.isPPC64() || Subtarget.isAIXABI()) {
     // vastart just stores the address of the VarArgsFrameIndex slot into the
     // memory location argument.
@@ -4137,10 +4225,10 @@ SDValue PPCTargetLowering::LowerFormalArguments(
   if (Subtarget.isAIXABI())
     return LowerFormalArguments_AIX(Chain, CallConv, isVarArg, Ins, dl, DAG,
                                     InVals);
-  if (Subtarget.is64BitELFABI())
+  if (Subtarget.usesPPC64SVR4RegisterConvention())
     return LowerFormalArguments_64SVR4(Chain, CallConv, isVarArg, Ins, dl, DAG,
                                        InVals);
-  assert(Subtarget.is32BitELFABI());
+  assert(Subtarget.usesPPC32SVR4RegisterConvention());
   return LowerFormalArguments_32SVR4(Chain, CallConv, isVarArg, Ins, dl, DAG,
                                      InVals);
 }
@@ -4182,6 +4270,7 @@ SDValue PPCTargetLowering::LowerFormalArguments_32SVR4(
   MachineFunction &MF = DAG.getMachineFunction();
   MachineFrameInfo &MFI = MF.getFrameInfo();
   PPCFunctionInfo *FuncInfo = MF.getInfo<PPCFunctionInfo>();
+  const bool IsWin = Subtarget.usesWindowsCallingConvention();
 
   EVT PtrVT = getPointerTy(MF.getDataLayout());
   // Potential tail calls could cause overwriting of argument stack slots.
@@ -4194,10 +4283,36 @@ SDValue PPCTargetLowering::LowerFormalArguments_32SVR4(
   CCState CCInfo(CallConv, isVarArg, DAG.getMachineFunction(), ArgLocs,
                  *DAG.getContext());
 
-  // Reserve space for the linkage area on the stack.
   unsigned LinkageSize = Subtarget.getFrameLowering()->getLinkageSize();
-  CCInfo.AllocateStack(LinkageSize, PtrAlign);
-  CCInfo.AnalyzeFormalArguments(Ins, CC_PPC32_SVR4);
+  if (IsWin) {
+    PPCWin32ABIInfo::analyzeFormalArguments(CCInfo, Ins);
+
+    // Record the caller parameter-area slot for every named formal argument in
+    // a variadic function so address-taken parameter allocas can be homed in
+    // place, contiguous with the vararg register spill slots.
+    if (isVarArg && !MFI.hasMustTailInVarArgFunc()) {
+      unsigned NextOffset = PPCWin32ABIInfo::ParameterAreaOffset;
+      SmallDenseMap<unsigned, std::pair<unsigned, unsigned>, 8> ArgSlots;
+      for (const ISD::InputArg &IA : Ins) {
+        unsigned Offset =
+            PPCWin32ABIInfo::allocateArgument(NextOffset, IA.VT, IA.Flags);
+        unsigned OrigArg = IA.getOrigArgIndex();
+        auto It = ArgSlots.find(OrigArg);
+        if (It == ArgSlots.end())
+          ArgSlots.try_emplace(OrigArg, Offset, NextOffset - Offset);
+        else
+          It->second.second = NextOffset - It->second.first;
+      }
+      for (const auto &[ArgNo, Slot] : ArgSlots)
+        FuncInfo->addWin32VarArgNamedSlot(ArgNo, Slot.first, Slot.second);
+      FuncInfo->setWin32VarArgNamedEndOffset(NextOffset);
+    }
+  } else {
+    CCInfo.AllocateStack(LinkageSize, PtrAlign);
+    CCInfo.AnalyzeFormalArguments(Ins, CC_PPC32_SVR4);
+  }
+
+  SmallVector<SDValue, 8> MemOps;
 
   for (unsigned i = 0, e = ArgLocs.size(); i != e; ++i) {
     CCValAssign &VA = ArgLocs[i];
@@ -4264,6 +4379,35 @@ SDValue PPCTargetLowering::LowerFormalArguments_32SVR4(
       }
 
       InVals.push_back(ArgValue);
+    } else if (IsWin && Ins[VA.getValNo()].Flags.isByVal()) {
+      // Windows NT PowerPC passes byval aggregates inline in the parameter
+      // stream (r3-r10 followed by the stack parameter area). Home any words
+      // passed in registers to the caller-allocated parameter save area.
+      unsigned Offset = VA.getLocMemOffset();
+      unsigned ByValSize = Ins[VA.getValNo()].Flags.getByValSize();
+      unsigned PaddedSize = alignTo(ByValSize, PPCWin32ABIInfo::WordSize);
+      int FI = MFI.CreateFixedObject(
+          std::max<unsigned>(PaddedSize, PPCWin32ABIInfo::WordSize), Offset,
+          /*IsImmutable=*/false, /*IsAliased=*/true);
+      SDValue FIN = DAG.getFrameIndex(FI, PtrVT);
+      unsigned NumWords = PaddedSize / PPCWin32ABIInfo::WordSize;
+      for (unsigned W = 0; W != NumWords; ++W) {
+        unsigned WordOffset = Offset + W * PPCWin32ABIInfo::WordSize;
+        MCRegister GPArgReg = PPCWin32ABIInfo::getArgumentGPR(WordOffset);
+        if (!GPArgReg)
+          break;
+        Register VReg = MF.getRegInfo().getLiveInVirtReg(GPArgReg);
+        if (!VReg)
+          VReg = MF.addLiveIn(GPArgReg, &PPC::GPRCRegClass);
+        SDValue Val = DAG.getCopyFromReg(Chain, dl, VReg, PtrVT);
+        SDValue Dst = DAG.getObjectPtrOffset(
+            dl, FIN, TypeSize::getFixed(W * PPCWin32ABIInfo::WordSize));
+        MemOps.push_back(DAG.getStore(
+            Val.getValue(1), dl, Val, Dst,
+            MachinePointerInfo::getFixedStack(MF, FI,
+                                              W * PPCWin32ABIInfo::WordSize)));
+      }
+      InVals.push_back(FIN);
     } else {
       // Argument stored in memory.
       assert(VA.isMemLoc());
@@ -4273,9 +4417,12 @@ SDValue PPCTargetLowering::LowerFormalArguments_32SVR4(
       // Get the actual size of the argument type
       unsigned ObjSize = VA.getValVT().getStoreSize();
       unsigned ArgOffset = VA.getLocMemOffset();
-      // Stack objects in PPC32 are right justified.
-      ArgOffset += ArgSize - ObjSize;
-      int FI = MFI.CreateFixedObject(ArgSize, ArgOffset, isImmutable);
+      // Big-endian stack objects in PPC32 are right justified.
+      if (!Subtarget.isLittleEndian())
+        ArgOffset += ArgSize - ObjSize;
+      int FI = MFI.CreateFixedObject(
+          ArgSize, ArgOffset, isImmutable && !(IsWin && isVarArg),
+          /*isAliased=*/IsWin && isVarArg);
 
       // Create load nodes to retrieve arguments from the stack.
       SDValue FIN = DAG.getFrameIndex(FI, PtrVT);
@@ -4294,11 +4441,14 @@ SDValue PPCTargetLowering::LowerFormalArguments_32SVR4(
   // Reserve stack space for the allocations in CCInfo.
   CCByValInfo.AllocateStack(CCInfo.getStackSize(), PtrAlign);
 
-  CCByValInfo.AnalyzeFormalArguments(Ins, CC_PPC32_SVR4_ByVal);
+  if (!IsWin)
+    CCByValInfo.AnalyzeFormalArguments(Ins, CC_PPC32_SVR4_ByVal);
 
   // Area that is at least reserved in the caller of this function.
   unsigned MinReservedArea = CCByValInfo.getStackSize();
-  MinReservedArea = std::max(MinReservedArea, LinkageSize);
+  MinReservedArea =
+      IsWin ? PPCWin32ABIInfo::ensureMinimumFrameSize(MinReservedArea)
+            : std::max(MinReservedArea, LinkageSize);
 
   // Set the size that is at least reserved in caller of this function.  Tail
   // call optimized function's reserved stack space needs to be aligned so that
@@ -4308,11 +4458,31 @@ SDValue PPCTargetLowering::LowerFormalArguments_32SVR4(
       EnsureStackAlignment(Subtarget.getFrameLowering(), MinReservedArea);
   FuncInfo->setMinReservedArea(MinReservedArea);
 
-  SmallVector<SDValue, 8> MemOps;
+  if (isVarArg && IsWin) {
+    if (MFI.hasMustTailInVarArgFunc()) {
+      auto &Forwards = FuncInfo->getForwardedMustTailRegParms();
+      for (MCPhysReg Reg : PPCWin32ABIInfo::getArgumentGPRs()) {
+        if (!CCInfo.isAllocated(Reg)) {
+          Register VReg = MF.addLiveIn(Reg, &PPC::GPRCRegClass);
+          Forwards.push_back(ForwardedRegister(VReg, Reg, MVT::i32));
+        }
+      }
+      if (!useSoftFloat() && !hasSPE()) {
+        for (MCPhysReg Reg : PPCWin32ABIInfo::getArgumentFPRs()) {
+          if (!CCInfo.isAllocated(Reg)) {
+            Register VReg = MF.addLiveIn(Reg, &PPC::F8RCRegClass);
+            Forwards.push_back(ForwardedRegister(VReg, Reg, MVT::f64));
+          }
+        }
+      }
+    } else {
+      PPCWin32ABIInfo::homeVarArgRegisters(Chain, dl, DAG, CCInfo, MemOps);
+    }
+  }
 
   // If the function takes variable number of arguments, make a frame index for
   // the start of the first vararg value... for expansion of llvm.va_start.
-  if (isVarArg) {
+  if (isVarArg && !IsWin) {
     static const MCPhysReg GPArgRegs[] = {
       PPC::R3, PPC::R4, PPC::R5, PPC::R6,
       PPC::R7, PPC::R8, PPC::R9, PPC::R10,
@@ -4378,6 +4548,23 @@ SDValue PPCTargetLowering::LowerFormalArguments_32SVR4(
       SDValue PtrOff = DAG.getConstant(MVT(MVT::f64).getSizeInBits()/8, dl,
                                          PtrVT);
       FIN = DAG.getNode(ISD::ADD, dl, PtrOff.getValueType(), FIN, PtrOff);
+    }
+  }
+
+  if (IsWin && MF.getFunction().hasStructRetAttr()) {
+    // Windows PowerPC ABI requires functions taking an sret parameter to
+    // return the sret pointer in r3.
+    for (unsigned i = 0, e = Ins.size(); i != e; ++i) {
+      if (Ins[i].Flags.isSRet()) {
+        assert(!FuncInfo->getSRetReturnReg() &&
+               "Duplicate sret argument in function");
+        Register Reg =
+            MF.getRegInfo().createVirtualRegister(&PPC::GPRCRegClass);
+        FuncInfo->setSRetReturnReg(Reg);
+        MemOps.push_back(
+            DAG.getCopyToReg(DAG.getEntryNode(), dl, Reg, InVals[i]));
+        break;
+      }
     }
   }
 
@@ -4878,7 +5065,7 @@ static bool callsShareTOCBase(const Function *Caller,
 static bool
 needStackSlotPassParameters(const PPCSubtarget &Subtarget,
                             const SmallVectorImpl<ISD::OutputArg> &Outs) {
-  assert(Subtarget.is64BitELFABI());
+  assert(Subtarget.usesPPC64SVR4RegisterConvention());
 
   const unsigned PtrByteSize = 8;
   const unsigned LinkageSize = Subtarget.getFrameLowering()->getLinkageSize();
@@ -5045,6 +5232,18 @@ bool PPCTargetLowering::IsEligibleForTailCallOptimization_64SVR4(
   return true;
 }
 
+/// Windows NT PowerPC avoids opportunistic sibling calls because
+/// reverse-execution unwinding expects a standard epilogue ending in blr, but
+/// musttail calls (such as C++ virtual member function pointer thunks) must be
+/// lowered as tail calls.
+bool PPCTargetLowering::IsEligibleForSibCall_Win32(
+    const GlobalValue *CalleeGV, CallingConv::ID CalleeCC,
+    CallingConv::ID CallerCC, const CallBase *CB, bool isVarArg,
+    const SmallVectorImpl<ISD::OutputArg> &Outs,
+    const Function *CallerFunc) const {
+  return CB && CB->isMustTailCall();
+}
+
 /// IsEligibleForTailCallOptimization - Check whether the call is eligible
 /// for tail call optimization. Targets which want to do tail call
 /// optimization should implement this function.
@@ -5057,6 +5256,11 @@ bool PPCTargetLowering::IsEligibleForTailCallOptimization(
 
   // Variable argument functions are not supported.
   if (isVarArg)
+    return false;
+
+  // A Windows callee outside this module may be import glue, which needs the
+  // caller's TOC restore after the call.
+  if (Subtarget.isWin32ABI() && (!CalleeGV || CalleeGV->isDeclarationForLinker()))
     return false;
 
   if (CalleeCC == CallingConv::Fast && CallerCC == CalleeCC) {
@@ -5258,6 +5462,15 @@ static bool isFunctionGlobalAddress(const GlobalValue *GV) {
   return false;
 }
 
+static CCAssignFn *getReturnAssignFn(const PPCSubtarget &Subtarget,
+                                     CallingConv::ID CallConv) {
+  if (Subtarget.usesWindowsCallingConvention())
+    return PPCWin32ABIInfo::getReturnAssignFn(CallConv);
+  return Subtarget.usesSVR4RegisterConvention() && CallConv == CallingConv::Cold
+             ? RetCC_PPC_Cold
+             : RetCC_PPC;
+}
+
 SDValue PPCTargetLowering::LowerCallResult(
     SDValue Chain, SDValue InGlue, CallingConv::ID CallConv, bool isVarArg,
     const SmallVectorImpl<ISD::InputArg> &Ins, const SDLoc &dl,
@@ -5266,10 +5479,7 @@ SDValue PPCTargetLowering::LowerCallResult(
   CCState CCRetInfo(CallConv, isVarArg, DAG.getMachineFunction(), RVLocs,
                     *DAG.getContext());
 
-  CCRetInfo.AnalyzeCallResult(
-      Ins, (Subtarget.isSVR4ABI() && CallConv == CallingConv::Cold)
-               ? RetCC_PPC_Cold
-               : RetCC_PPC);
+  CCRetInfo.AnalyzeCallResult(Ins, getReturnAssignFn(Subtarget, CallConv));
 
   // Copy all of the result registers out of their specified physreg.
   for (unsigned i = 0, e = RVLocs.size(); i != e; ++i) {
@@ -5346,10 +5556,10 @@ static bool isIndirectCall(const SDValue &Callee, SelectionDAG &DAG,
   return true;
 }
 
-// AIX and 64-bit ELF ABIs w/o PCRel require a TOC save/restore around calls.
+// Descriptor ABIs and 64-bit ELF without PC-relative calls require a TOC
+// save/restore around calls.
 static inline bool isTOCSaveRestoreRequired(const PPCSubtarget &Subtarget) {
-  return Subtarget.isAIXABI() ||
-         (Subtarget.is64BitELFABI() && !Subtarget.isUsingPCRelativeCalls());
+  return Subtarget.usesTOCBase() && !Subtarget.isUsingPCRelativeCalls();
 }
 
 static unsigned getCallOpcode(PPCTargetLowering::CallFlags CFlags,
@@ -5377,9 +5587,11 @@ static unsigned getCallOpcode(PPCTargetLowering::CallFlags CFlags,
       RetOpc = isTOCSaveRestoreRequired(Subtarget) ? PPCISD::BCTRL_LOAD_TOC
                                                    : PPCISD::BCTRL;
   } else if (Subtarget.isUsingPCRelativeCalls()) {
-    assert(Subtarget.is64BitELFABI() && "PC Relative is only on ELF ABI.");
+    assert(Subtarget.usesPPC64SVR4RegisterConvention() &&
+           "PC Relative is only on ELF ABI.");
     RetOpc = PPCISD::CALL_NOTOC;
-  } else if (Subtarget.isAIXABI() || Subtarget.is64BitELFABI()) {
+  } else if (Subtarget.isAIXABI() ||
+             Subtarget.usesPPC64SVR4RegisterConvention()) {
     // The ABIs that maintain a TOC pointer accross calls need to have a nop
     // immediately following the call instruction if the caller and callee may
     // have different TOC bases. At link time if the linker determines the calls
@@ -5392,6 +5604,13 @@ static unsigned getCallOpcode(PPCTargetLowering::CallFlags CFlags,
     const GlobalValue *GV = G ? G->getGlobal() : nullptr;
     RetOpc =
         callsShareTOCBase(&Caller, GV, TM) ? PPCISD::CALL : PPCISD::CALL_NOP;
+  } else if (Subtarget.isWin32ABI()) {
+    // A callee that is not defined in this module may resolve to import glue
+    // that switches to the TOC of another image. The call is followed by an
+    // IFGLUE nop that the linker turns into the TOC restore in that case.
+    auto *G = dyn_cast<GlobalAddressSDNode>(Callee);
+    const GlobalValue *GV = G ? G->getGlobal() : nullptr;
+    RetOpc = GV && !GV->isDeclarationForLinker() ? PPCISD::CALL : PPCISD::CALL_NOP;
   } else
     RetOpc = PPCISD::CALL;
   if (IsStrictFPCall) {
@@ -5441,7 +5660,7 @@ static SDValue transformCallee(const SDValue &Callee, SelectionDAG &DAG,
   // least) to force BSS-PLT, instead of secure-PLT, even if all objects are
   // built with secure-PLT.
   bool UsePlt =
-      Subtarget.is32BitELFABI() && !isLocalCallee() &&
+      Subtarget.usesPPC32SVR4RegisterConvention() && !isLocalCallee() &&
       Subtarget.getTargetMachine().getRelocationModel() == Reloc::PIC_;
 
   const auto getAIXFuncEntryPointSymbolSDNode = [&](const GlobalValue *GV) {
@@ -5531,13 +5750,12 @@ static void prepareDescriptorIndirectCall(SelectionDAG &DAG, SDValue &Callee,
                                           SDValue CallSeqStart,
                                           const CallBase *CB, const SDLoc &dl,
                                           bool hasNest,
-                                          const PPCSubtarget &Subtarget) {
-  // Function pointers in the 64-bit SVR4 ABI do not point to the function
-  // entry point, but to the function descriptor (the function entry point
-  // address is part of the function descriptor though).
-  // The function descriptor is a three doubleword structure with the
-  // following fields: function entry point, TOC base address and
-  // environment pointer.
+                                          const PPCSubtarget &Subtarget,
+                                          bool IsTailCall = false) {
+  // Function pointers in descriptor-based ABIs do not point to the function
+  // entry point, but to a descriptor containing the entry point and TOC base.
+  // ELFv1 and AIX descriptors also contain an environment pointer; Windows
+  // PowerPC descriptors contain only the first two words.
   // Thus for a call through a function pointer, the following actions need
   // to be performed:
   //   1. Save the TOC of the caller in the TOC save area of its stack
@@ -5545,8 +5763,8 @@ static void prepareDescriptorIndirectCall(SelectionDAG &DAG, SDValue &Callee,
   //   2. Load the address of the function entry point from the function
   //      descriptor.
   //   3. Load the TOC of the callee from the function descriptor into r2.
-  //   4. Load the environment pointer from the function descriptor into
-  //      r11.
+  //   4. For ABIs with a three-word descriptor, load the environment pointer
+  //      from the descriptor into r11.
   //   5. Branch to the function entry point address.
   //   6. On return of the callee, the TOC of the caller needs to be
   //      restored (this is done in FinishCall()).
@@ -5559,7 +5777,9 @@ static void prepareDescriptorIndirectCall(SelectionDAG &DAG, SDValue &Callee,
   // to incorrect code.
 
   // Start by loading the function address from the descriptor.
-  SDValue LDChain = getOutputChainFromCallSeq(CallSeqStart);
+  SDValue LDChain = CallSeqStart.getOpcode() == ISD::CALLSEQ_START
+                        ? getOutputChainFromCallSeq(CallSeqStart)
+                        : CallSeqStart;
   auto MMOFlags = Subtarget.hasInvariantFunctionDescriptors()
                       ? (MachineMemOperand::MODereferenceable |
                          MachineMemOperand::MOInvariant)
@@ -5567,13 +5787,15 @@ static void prepareDescriptorIndirectCall(SelectionDAG &DAG, SDValue &Callee,
 
   MachinePointerInfo MPI(CB ? CB->getCalledOperand() : nullptr);
 
+  const bool HasEnvironmentPointer =
+      Subtarget.functionDescriptorHasEnvironmentPointer();
+
   // Registers used in building the DAG.
-  const MCRegister EnvPtrReg = Subtarget.getEnvironmentPointerRegister();
   const MCRegister TOCReg = Subtarget.getTOCPointerRegister();
 
   // Offsets of descriptor members.
   const unsigned TOCAnchorOffset = Subtarget.descriptorTOCAnchorOffset();
-  const unsigned EnvPtrOffset = Subtarget.descriptorEnvironmentPointerOffset();
+
 
   const MVT RegVT = Subtarget.getScalarIntVT();
   const Align Alignment = Subtarget.isPPC64() ? Align(8) : Align(4);
@@ -5590,14 +5812,6 @@ static void prepareDescriptorIndirectCall(SelectionDAG &DAG, SDValue &Callee,
       DAG.getLoad(RegVT, dl, LDChain, AddTOC,
                   MPI.getWithOffset(TOCAnchorOffset), Alignment, MMOFlags);
 
-  // One for loading the environment pointer.
-  SDValue PtrOff = DAG.getIntPtrConstant(EnvPtrOffset, dl);
-  SDValue AddPtr = DAG.getNode(ISD::ADD, dl, RegVT, Callee, PtrOff);
-  SDValue LoadEnvPtr =
-      DAG.getLoad(RegVT, dl, LDChain, AddPtr,
-                  MPI.getWithOffset(EnvPtrOffset), Alignment, MMOFlags);
-
-
   // Then copy the newly loaded TOC anchor to the TOC pointer.
   SDValue TOCVal = DAG.getCopyToReg(Chain, dl, TOCReg, TOCPtr, Glue);
   Chain = TOCVal.getValue(0);
@@ -5607,10 +5821,27 @@ static void prepareDescriptorIndirectCall(SelectionDAG &DAG, SDValue &Callee,
   // place of the environment pointer.
   assert((!hasNest || !Subtarget.isAIXABI()) &&
          "Nest parameter is not supported on AIX.");
-  if (!hasNest) {
+  if (HasEnvironmentPointer && !hasNest) {
+    const MCRegister EnvPtrReg = Subtarget.getEnvironmentPointerRegister();
+    const unsigned EnvPtrOffset =
+        Subtarget.descriptorEnvironmentPointerOffset();
+    SDValue PtrOff = DAG.getIntPtrConstant(EnvPtrOffset, dl);
+    SDValue AddPtr = DAG.getNode(ISD::ADD, dl, RegVT, Callee, PtrOff);
+    SDValue LoadEnvPtr =
+        DAG.getLoad(RegVT, dl, LDChain, AddPtr,
+                    MPI.getWithOffset(EnvPtrOffset), Alignment, MMOFlags);
     SDValue EnvVal = DAG.getCopyToReg(Chain, dl, EnvPtrReg, LoadEnvPtr, Glue);
     Chain = EnvVal.getValue(0);
     Glue = EnvVal.getValue(1);
+  }
+
+  // For Windows PowerPC indirect tail calls (such as vcall thunks), pass the
+  // loaded entry-point address in a GPR to TCRETURNri_GPR, which emits mtctr
+  // right before bctr without saving/restoring r2 (the caller already saved
+  // r2 around its indirect call into the thunk).
+  if (IsTailCall && Subtarget.isWin32ABI()) {
+    Callee = LoadFuncPtr;
+    return;
   }
 
   // The rest of the indirect call sequence is the same as the non-descriptor
@@ -5668,7 +5899,7 @@ buildCallOperands(SmallVectorImpl<SDValue> &Ops,
     // operand: after the chain input but before any other variadic arguments.
     // For 64-bit ELFv2 ABI with PCRel, do not restore the TOC as it is not
     // saved or used.
-    if (isTOCSaveRestoreRequired(Subtarget)) {
+    if (isTOCSaveRestoreRequired(Subtarget) && !CFlags.IsTailCall) {
       const MCRegister StackPtrReg = Subtarget.getStackPointerRegister();
 
       SDValue StackPtr = DAG.getRegister(StackPtrReg, RegVT);
@@ -5679,14 +5910,14 @@ buildCallOperands(SmallVectorImpl<SDValue> &Ops,
     }
 
     // Add the register used for the environment pointer.
-    if (Subtarget.usesFunctionDescriptors() && !CFlags.HasNest)
+    if (Subtarget.functionDescriptorHasEnvironmentPointer() && !CFlags.HasNest)
       Ops.push_back(DAG.getRegister(Subtarget.getEnvironmentPointerRegister(),
                                     RegVT));
 
     // For tail calls, pass the callee address. It is only moved into CTR
     // after ISel, see TCRETURNri_GPR.
     if (CFlags.IsTailCall) {
-      assert(!Subtarget.usesFunctionDescriptors() &&
+      assert((!Subtarget.usesFunctionDescriptors() || Subtarget.isWin32ABI()) &&
              "Indirect tail calls through function descriptors unsupported");
       Ops.push_back(Callee);
     }
@@ -5704,12 +5935,13 @@ buildCallOperands(SmallVectorImpl<SDValue> &Ops,
   // We cannot add R2/X2 as an operand here for PATCHPOINT, because there is
   // no way to mark dependencies as implicit here.
   // We will add the R2/X2 dependency in EmitInstrWithCustomInserter.
-  if ((Subtarget.is64BitELFABI() || Subtarget.isAIXABI()) &&
-       !CFlags.IsPatchPoint && !Subtarget.isUsingPCRelativeCalls())
+  if (Subtarget.usesTOCBase() && !CFlags.IsPatchPoint &&
+      !Subtarget.isUsingPCRelativeCalls())
     Ops.push_back(DAG.getRegister(Subtarget.getTOCPointerRegister(), RegVT));
 
-  // Add implicit use of CR bit 6 for 32-bit SVR4 vararg calls
-  if (CFlags.IsVarArg && Subtarget.is32BitELFABI())
+  // Add implicit use of CR bit 6 for 32-bit SVR4 vararg calls.
+  if (CFlags.IsVarArg && Subtarget.usesPPC32SVR4RegisterConvention() &&
+      !Subtarget.usesWindowsVarArgs())
     Ops.push_back(DAG.getRegister(PPC::CR1EQ, MVT::i32));
 
   // Add a register mask operand representing the call-preserved registers.
@@ -5731,8 +5963,7 @@ SDValue PPCTargetLowering::FinishCall(
     unsigned NumBytes, const SmallVectorImpl<ISD::InputArg> &Ins,
     SmallVectorImpl<SDValue> &InVals, const CallBase *CB) const {
 
-  if ((Subtarget.is64BitELFABI() && !Subtarget.isUsingPCRelativeCalls()) ||
-      Subtarget.isAIXABI())
+  if (Subtarget.usesTOCBase() && !Subtarget.isUsingPCRelativeCalls())
     setUsesTOCBasePtr(DAG);
 
   unsigned CallOpc =
@@ -5750,7 +5981,8 @@ SDValue PPCTargetLowering::FinishCall(
       Callee = transformCallee(PtrGlueCallee, DAG, dl, Subtarget);
     } else {
       prepareDescriptorIndirectCall(DAG, Callee, Glue, Chain, CallSeqStart, CB,
-                                    dl, CFlags.HasNest, Subtarget);
+                                    dl, CFlags.HasNest, Subtarget,
+                                    CFlags.IsTailCall);
     }
   } else if (!CFlags.IsTailCall) {
     // Indirect tail calls take the callee address in a GPR. The move into CTR
@@ -5772,10 +6004,11 @@ SDValue PPCTargetLowering::FinishCall(
             Callee.getOpcode() == ISD::TargetExternalSymbol ||
             Callee.getOpcode() == ISD::TargetGlobalAddress ||
             isa<ConstantSDNode>(Callee) ||
-            (CFlags.IsIndirect && Subtarget.isUsingPCRelativeCalls())) &&
+            (CFlags.IsIndirect &&
+             (Subtarget.isUsingPCRelativeCalls() || Subtarget.isWin32ABI()))) &&
            "Expecting a global address, external symbol, absolute value, "
-           "register or an indirect tail call when PC Relative calls are "
-           "used.");
+           "register or an indirect tail call when PC Relative calls or "
+           "Win32 ABI are used.");
     // PC Relative calls also use TC_RETURN as the way to mark tail calls.
     assert(CallOpc == PPCISD::TC_RETURN &&
            "Unexpected call opcode for a tail call.");
@@ -5837,7 +6070,15 @@ bool PPCTargetLowering::isEligibleForTCO(
   if (Subtarget.useLongCalls() && !(CB && CB->isMustTailCall()))
     return false;
 
-  if (Subtarget.isSVR4ABI() && Subtarget.isPPC64())
+  if (Subtarget.isWin32ABI()) {
+    if (CB && CB->isMustTailCall())
+      return true;
+    if (!getTargetMachine().Options.GuaranteedTailCallOpt)
+      return IsEligibleForSibCall_Win32(CalleeGV, CalleeCC, CallerCC, CB,
+                                        isVarArg, Outs, CallerFunc);
+  }
+
+  if (Subtarget.usesSVR4RegisterConvention() && Subtarget.isPPC64())
     return IsEligibleForTailCallOptimization_64SVR4(
         CalleeGV, CalleeCC, CallerCC, CB, isVarArg, Outs, Ins, CallerFunc,
         isCalleeExternalSymbol);
@@ -5883,7 +6124,7 @@ PPCTargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
       // of a function pointer) or it may be a register copy (to move the
       // address of the callee from a function parameter into a virtual
       // register). It may also be an ExternalSymbolSDNode (ex memcopy).
-      assert((Subtarget.isUsingPCRelativeCalls() ||
+      assert((Subtarget.isUsingPCRelativeCalls() || Subtarget.isWin32ABI() ||
               isa<GlobalAddressSDNode>(Callee)) &&
              "Callee should be an llvm::Function object.");
 
@@ -5904,11 +6145,17 @@ PPCTargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
       !isTailCall)
     Callee = LowerGlobalAddress(Callee, DAG);
 
+  // Windows dllimport calls go through the imported function descriptor.
+  if (Subtarget.isWin32ABI())
+    if (auto *G = dyn_cast<GlobalAddressSDNode>(Callee))
+      if (G->getGlobal()->hasDLLImportStorageClass())
+        Callee = LowerGlobalAddress(Callee, DAG);
+
   CallFlags CFlags(
       CallConv, isTailCall, isVarArg, isPatchPoint,
       isIndirectCall(Callee, DAG, Subtarget, isPatchPoint),
       // hasNest
-      Subtarget.is64BitELFABI() &&
+      Subtarget.usesPPC64SVR4RegisterConvention() &&
           any_of(Outs, [](ISD::OutputArg Arg) { return Arg.Flags.isNest(); }),
       CLI.NoMerge);
 
@@ -5916,7 +6163,7 @@ PPCTargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
     return LowerCall_AIX(Chain, Callee, CFlags, Outs, OutVals, Ins, dl, DAG,
                          InVals, CB);
 
-  assert(Subtarget.isSVR4ABI());
+  assert(Subtarget.usesSVR4RegisterConvention());
   if (Subtarget.isPPC64())
     return LowerCall_64SVR4(Chain, Callee, CFlags, Outs, OutVals, Ins, dl, DAG,
                             InVals, CB);
@@ -5937,6 +6184,7 @@ SDValue PPCTargetLowering::LowerCall_32SVR4(
   const CallingConv::ID CallConv = CFlags.CallConv;
   const bool IsVarArg = CFlags.IsVarArg;
   const bool IsTailCall = CFlags.IsTailCall;
+  const bool IsWin = Subtarget.usesWindowsCallingConvention();
 
   assert((CallConv == CallingConv::C ||
           CallConv == CallingConv::Cold ||
@@ -5963,40 +6211,44 @@ SDValue PPCTargetLowering::LowerCall_32SVR4(
   SmallVector<CCValAssign, 16> ArgLocs;
   CCState CCInfo(CallConv, IsVarArg, MF, ArgLocs, *DAG.getContext());
 
-  // Reserve space for the linkage area on the stack.
-  CCInfo.AllocateStack(Subtarget.getFrameLowering()->getLinkageSize(),
-                       PtrAlign);
-
-  if (IsVarArg) {
-    // Handle fixed and variable vector arguments differently.
-    // Fixed vector arguments go into registers as long as registers are
-    // available. Variable vector arguments always go into memory.
-    unsigned NumArgs = Outs.size();
-
-    for (unsigned i = 0; i != NumArgs; ++i) {
-      MVT ArgVT = Outs[i].VT;
-      ISD::ArgFlagsTy ArgFlags = Outs[i].Flags;
-      bool Result;
-
-      if (!ArgFlags.isVarArg()) {
-        Result = CC_PPC32_SVR4(i, ArgVT, ArgVT, CCValAssign::Full, ArgFlags,
-                               Outs[i].OrigTy, CCInfo);
-      } else {
-        Result = CC_PPC32_SVR4_VarArg(i, ArgVT, ArgVT, CCValAssign::Full,
-                                      ArgFlags, Outs[i].OrigTy, CCInfo);
-      }
-
-      if (Result) {
-#ifndef NDEBUG
-        errs() << "Call operand #" << i << " has unhandled type "
-               << ArgVT << "\n";
-#endif
-        llvm_unreachable(nullptr);
-      }
-    }
+  if (IsWin) {
+    PPCWin32ABIInfo::analyzeCallOperands(CCInfo, Outs);
   } else {
-    // All arguments are treated the same.
-    CCInfo.AnalyzeCallOperands(Outs, CC_PPC32_SVR4);
+    // Reserve space for the linkage area on the stack.
+    CCInfo.AllocateStack(Subtarget.getFrameLowering()->getLinkageSize(),
+                         PtrAlign);
+
+    if (IsVarArg) {
+      // Handle fixed and variable vector arguments differently.
+      // Fixed vector arguments go into registers as long as registers are
+      // available. Variable vector arguments always go into memory.
+      unsigned NumArgs = Outs.size();
+
+      for (unsigned i = 0; i != NumArgs; ++i) {
+        MVT ArgVT = Outs[i].VT;
+        ISD::ArgFlagsTy ArgFlags = Outs[i].Flags;
+        bool Result;
+
+        if (!ArgFlags.isVarArg()) {
+          Result = CC_PPC32_SVR4(i, ArgVT, ArgVT, CCValAssign::Full, ArgFlags,
+                                 Outs[i].OrigTy, CCInfo);
+        } else {
+          Result = CC_PPC32_SVR4_VarArg(i, ArgVT, ArgVT, CCValAssign::Full,
+                                        ArgFlags, Outs[i].OrigTy, CCInfo);
+        }
+
+        if (Result) {
+#ifndef NDEBUG
+          errs() << "Call operand #" << i << " has unhandled type "
+                 << ArgVT << "\n";
+#endif
+          llvm_unreachable(nullptr);
+        }
+      }
+    } else {
+      // All arguments are treated the same.
+      CCInfo.AnalyzeCallOperands(Outs, CC_PPC32_SVR4);
+    }
   }
 
   // Assign locations to all of the outgoing aggregate by value arguments.
@@ -6006,20 +6258,33 @@ SDValue PPCTargetLowering::LowerCall_32SVR4(
   // Reserve stack space for the allocations in CCInfo.
   CCByValInfo.AllocateStack(CCInfo.getStackSize(), PtrAlign);
 
-  CCByValInfo.AnalyzeCallOperands(Outs, CC_PPC32_SVR4_ByVal);
+  if (!IsWin)
+    CCByValInfo.AnalyzeCallOperands(Outs, CC_PPC32_SVR4_ByVal);
 
   // Size of the linkage area, parameter list area and the part of the local
   // space variable where copies of aggregates which are passed by value are
   // stored.
   unsigned NumBytes = CCByValInfo.getStackSize();
+  if (IsWin)
+    NumBytes = PPCWin32ABIInfo::ensureMinimumFrameSize(NumBytes);
 
   // Calculate by how many bytes the stack has to be adjusted in case of tail
-  // call optimization.
-  int SPDiff = CalculateTailCallSPDiff(DAG, IsTailCall, NumBytes);
+  // call optimization. A sibling call (or Windows musttail call) reuses the
+  // caller's argument area and never moves the stack.
+  const bool IsSibCall =
+      IsTailCall &&
+      (IsWin || !getTargetMachine().Options.GuaranteedTailCallOpt);
+  int SPDiff = !IsSibCall && getTargetMachine().Options.GuaranteedTailCallOpt
+                   ? CalculateTailCallSPDiff(DAG, IsTailCall, NumBytes)
+                   : 0;
+
+  if (IsTailCall)
+    Chain = DAG.getStackArgumentTokenFactor(Chain);
 
   // Adjust the stack pointer for the new arguments...
   // These operations are automatically eliminated by the prolog/epilog pass
-  Chain = DAG.getCALLSEQ_START(Chain, NumBytes, 0, dl);
+  if (!IsSibCall)
+    Chain = DAG.getCALLSEQ_START(Chain, NumBytes, 0, dl);
   SDValue CallSeqStart = Chain;
 
   // Load the return address and frame pointer so it can be moved somewhere else
@@ -6036,6 +6301,7 @@ SDValue PPCTargetLowering::LowerCall_32SVR4(
   SmallVector<TailCallArgumentInfo, 8> TailCallArguments;
   SmallVector<SDValue, 8> MemOpChains;
 
+  unsigned WinArgOffset = PPCWin32ABIInfo::ParameterAreaOffset;
   bool seenFloatArg = false;
   // Walk the register/memloc assignments, inserting copies/loads.
   // i - Tracks the index into the list of registers allocated for the call
@@ -6047,6 +6313,97 @@ SDValue PPCTargetLowering::LowerCall_32SVR4(
     CCValAssign &VA = ArgLocs[i];
     SDValue Arg = OutVals[RealArgIdx];
     ISD::ArgFlagsTy Flags = Outs[RealArgIdx].Flags;
+
+    unsigned CurWinArgOffset = 0;
+    if (IsWin)
+      CurWinArgOffset = PPCWin32ABIInfo::allocateArgument(
+          WinArgOffset, Outs[RealArgIdx].VT, Flags);
+
+    if (IsWin && Flags.isByVal()) {
+      // Windows NT PowerPC passes byval aggregates inline in the parameter
+      // stream: words overlapping [24, 56) go in r3-r10, and any remaining
+      // bytes starting at max(Offset, 56) are copied to the outgoing stack.
+      unsigned Offset = VA.getLocMemOffset();
+      unsigned ByValSize = Flags.getByValSize();
+      unsigned StackStart =
+          std::max(Offset, PPCWin32ABIInfo::MinimumFrameSize);
+      unsigned EndOffset = Offset + ByValSize;
+      EVT PtrVT = getPointerTy(MF.getDataLayout());
+
+      if (EndOffset > StackStart) {
+        unsigned MemBytes = EndOffset - StackStart;
+        unsigned SrcSkip = StackStart - Offset;
+        SDValue DstPtr = DAG.getNode(ISD::ADD, dl, PtrVT, StackPtr,
+                                     DAG.getIntPtrConstant(StackStart, dl));
+        SDValue SrcPtr =
+            SrcSkip ? DAG.getNode(ISD::ADD, dl, PtrVT, Arg,
+                                  DAG.getIntPtrConstant(SrcSkip, dl))
+                    : Arg;
+        SDValue MemcpyCall = DAG.getMemcpy(
+            IsSibCall ? Chain : CallSeqStart.getNode()->getOperand(0), dl,
+            DstPtr, SrcPtr, DAG.getConstant(MemBytes, dl, MVT::i32), Align(4),
+            commonAlignment(Flags.getNonZeroByValAlign(), SrcSkip), false,
+            false, /*CI=*/nullptr, std::nullopt, MachinePointerInfo(),
+            MachinePointerInfo());
+
+        if (IsSibCall) {
+          Chain = CallSeqStart = MemcpyCall;
+        } else {
+          SDValue NewCallSeqStart = DAG.getCALLSEQ_START(
+              MemcpyCall, NumBytes, 0, SDLoc(MemcpyCall));
+          DAG.ReplaceAllUsesWith(CallSeqStart.getNode(),
+                                 NewCallSeqStart.getNode());
+          Chain = CallSeqStart = NewCallSeqStart;
+        }
+      }
+
+      unsigned NumWords = alignTo(ByValSize, PPCWin32ABIInfo::WordSize) /
+                          PPCWin32ABIInfo::WordSize;
+      for (unsigned W = 0; W != NumWords; ++W) {
+        unsigned WordOffset = Offset + W * PPCWin32ABIInfo::WordSize;
+        MCRegister Reg = PPCWin32ABIInfo::getArgumentGPR(WordOffset);
+        if (!Reg)
+          break;
+        unsigned ByteOff = W * PPCWin32ABIInfo::WordSize;
+        SDValue WordPtr =
+            ByteOff ? DAG.getNode(ISD::ADD, dl, PtrVT, Arg,
+                                  DAG.getIntPtrConstant(ByteOff, dl))
+                    : Arg;
+        unsigned Remaining = ByValSize - ByteOff;
+        SDValue WordVal;
+        if (Remaining >= 4) {
+          WordVal =
+              DAG.getLoad(MVT::i32, dl, Chain, WordPtr, MachinePointerInfo());
+        } else if (Remaining == 1) {
+          WordVal = DAG.getExtLoad(ISD::ZEXTLOAD, dl, MVT::i32, Chain, WordPtr,
+                                   MachinePointerInfo(), MVT::i8);
+        } else if (Remaining == 2) {
+          WordVal = DAG.getExtLoad(ISD::ZEXTLOAD, dl, MVT::i32, Chain, WordPtr,
+                                   MachinePointerInfo(), MVT::i16);
+        } else {
+          // Remaining == 3: load 2 bytes + 1 byte without reading past the end.
+          SDValue Lo16 = DAG.getExtLoad(ISD::ZEXTLOAD, dl, MVT::i32, Chain,
+                                        WordPtr, MachinePointerInfo(), MVT::i16);
+          SDValue HiPtr = DAG.getNode(ISD::ADD, dl, PtrVT, WordPtr,
+                                      DAG.getIntPtrConstant(2, dl));
+          SDValue Hi8 = DAG.getExtLoad(ISD::ZEXTLOAD, dl, MVT::i32, Chain,
+                                       HiPtr, MachinePointerInfo(), MVT::i8);
+          if (Subtarget.isLittleEndian()) {
+            Hi8 = DAG.getNode(ISD::SHL, dl, MVT::i32, Hi8,
+                              DAG.getConstant(16, dl, MVT::i32));
+            WordVal = DAG.getNode(ISD::OR, dl, MVT::i32, Lo16, Hi8);
+          } else {
+            Lo16 = DAG.getNode(ISD::SHL, dl, MVT::i32, Lo16,
+                               DAG.getConstant(16, dl, MVT::i32));
+            Hi8 = DAG.getNode(ISD::SHL, dl, MVT::i32, Hi8,
+                              DAG.getConstant(8, dl, MVT::i32));
+            WordVal = DAG.getNode(ISD::OR, dl, MVT::i32, Lo16, Hi8);
+          }
+        }
+        RegsToPass.emplace_back(Reg.id(), WordVal);
+      }
+      continue;
+    }
 
     if (Flags.isByVal()) {
       // Argument is an aggregate which is passed by value, thus we need to
@@ -6092,6 +6449,25 @@ SDValue PPCTargetLowering::LowerCall_32SVR4(
       Arg = DAG.getNode(Flags.isSExt() ? ISD::SIGN_EXTEND : ISD::ZERO_EXTEND,
                         dl, MVT::i32, Arg);
 
+    if (IsWin && IsVarArg && VA.isRegLoc() &&
+        Arg.getValueType().isFloatingPoint()) {
+      PPCWin32ABIInfo::duplicateVarArgFloatingPoint(
+          Arg, CurWinArgOffset, Subtarget.isLittleEndian(), Chain, dl, DAG,
+          RegsToPass, [&](SDValue Word, unsigned Offset) {
+            if (!IsTailCall) {
+              SDValue PtrOff = DAG.getIntPtrConstant(Offset, dl);
+              PtrOff =
+                  DAG.getNode(ISD::ADD, dl, getPointerTy(MF.getDataLayout()),
+                              StackPtr, PtrOff);
+              MemOpChains.push_back(
+                  DAG.getStore(Chain, dl, Word, PtrOff, MachinePointerInfo()));
+            } else {
+              CalculateTailCallArgDest(DAG, MF, false, Word, SPDiff, Offset,
+                                       TailCallArguments);
+            }
+          });
+    }
+
     if (VA.isRegLoc()) {
       seenFloatArg |= VA.getLocVT().isFloatingPoint();
       // Put argument in a physical register.
@@ -6126,8 +6502,30 @@ SDValue PPCTargetLowering::LowerCall_32SVR4(
     }
   }
 
+  if (IsWin && IsVarArg && CB && CB->isMustTailCall()) {
+    const auto &Forwards =
+        MF.getInfo<PPCFunctionInfo>()->getForwardedMustTailRegParms();
+    for (const ForwardedRegister &F : Forwards) {
+      SDValue Val = DAG.getCopyFromReg(Chain, dl, F.VReg, F.VT);
+      RegsToPass.emplace_back(F.PReg, Val);
+    }
+  }
+
   if (!MemOpChains.empty())
     Chain = DAG.getNode(ISD::TokenFactor, dl, MVT::Other, MemOpChains);
+
+  if (IsSibCall && !TailCallArguments.empty()) {
+    SmallVector<SDValue, 8> MemOpChains2;
+    StoreTailCallArgumentsToStackSlot(DAG, Chain, TailCallArguments,
+                                      MemOpChains2, dl);
+    if (!MemOpChains2.empty())
+      Chain = DAG.getNode(ISD::TokenFactor, dl, MVT::Other, MemOpChains2);
+  }
+
+  if (CFlags.IsIndirect && IsWin && !IsTailCall) {
+    setUsesTOCBasePtr(DAG);
+    Chain = PPCWin32ABIInfo::saveTOCBase(Chain, StackPtr, dl, DAG);
+  }
 
   // Build a sequence of copy-to-reg nodes chained together with token chain
   // and flag operands which copy the outgoing args into the appropriate regs.
@@ -6137,9 +6535,9 @@ SDValue PPCTargetLowering::LowerCall_32SVR4(
     InGlue = Chain.getValue(1);
   }
 
-  // Set CR bit 6 to true if this is a vararg call with floating args passed in
-  // registers.
-  if (IsVarArg) {
+  // Set CR bit 6 to true if this is an SVR4 vararg call with floating args
+  // passed in registers.
+  if (IsVarArg && !IsWin) {
     SDVTList VTs = DAG.getVTList(MVT::Other, MVT::Glue);
     SDValue Ops[] = { Chain, InGlue };
 
@@ -6149,7 +6547,7 @@ SDValue PPCTargetLowering::LowerCall_32SVR4(
     InGlue = Chain.getValue(1);
   }
 
-  if (IsTailCall)
+  if (IsTailCall && !IsSibCall)
     PrepareTailCall(DAG, InGlue, Chain, dl, SPDiff, NumBytes, LROp, FPOp,
                     TailCallArguments);
 
@@ -7840,10 +8238,7 @@ PPCTargetLowering::CanLowerReturn(CallingConv::ID CallConv,
                                   const Type *RetTy) const {
   SmallVector<CCValAssign, 16> RVLocs;
   CCState CCInfo(CallConv, isVarArg, MF, RVLocs, Context);
-  return CCInfo.CheckReturn(
-      Outs, (Subtarget.isSVR4ABI() && CallConv == CallingConv::Cold)
-                ? RetCC_PPC_Cold
-                : RetCC_PPC);
+  return CCInfo.CheckReturn(Outs, getReturnAssignFn(Subtarget, CallConv));
 }
 
 SDValue
@@ -7855,10 +8250,7 @@ PPCTargetLowering::LowerReturn(SDValue Chain, CallingConv::ID CallConv,
   SmallVector<CCValAssign, 16> RVLocs;
   CCState CCInfo(CallConv, isVarArg, DAG.getMachineFunction(), RVLocs,
                  *DAG.getContext());
-  CCInfo.AnalyzeReturn(Outs,
-                       (Subtarget.isSVR4ABI() && CallConv == CallingConv::Cold)
-                           ? RetCC_PPC_Cold
-                           : RetCC_PPC);
+  CCInfo.AnalyzeReturn(Outs, getReturnAssignFn(Subtarget, CallConv));
 
   SDValue Glue;
   SmallVector<SDValue, 4> RetOps(1, Chain);
@@ -7900,6 +8292,19 @@ PPCTargetLowering::LowerReturn(SDValue Chain, CallingConv::ID CallConv,
       Chain = DAG.getCopyToReg(Chain, dl, VA.getLocReg(), Arg, Glue);
     Glue = Chain.getValue(1);
     RetOps.push_back(DAG.getRegister(VA.getLocReg(), VA.getLocVT()));
+  }
+
+  if (Subtarget.usesWindowsCallingConvention() && RVLocs.empty()) {
+    const PPCFunctionInfo *FuncInfo =
+        DAG.getMachineFunction().getInfo<PPCFunctionInfo>();
+    if (Register SRetReg = FuncInfo->getSRetReturnReg()) {
+      SDValue Val = DAG.getCopyFromReg(Chain, dl, SRetReg,
+                                       getPointerTy(DAG.getDataLayout()));
+      Chain = DAG.getCopyToReg(Chain, dl, PPC::R3, Val, Glue);
+      Glue = Chain.getValue(1);
+      RetOps.push_back(
+          DAG.getRegister(PPC::R3, getPointerTy(DAG.getDataLayout())));
+    }
   }
 
   RetOps[0] = Chain;  // Update chain.
@@ -7966,11 +8371,14 @@ SDValue PPCTargetLowering::getReturnAddrFrameIndex(SelectionDAG &DAG) const {
   PPCFunctionInfo *FI = MF.getInfo<PPCFunctionInfo>();
   int RASI = FI->getReturnAddrSaveIndex();
 
-  // If the frame pointer save index hasn't been defined yet.
+  // If the return address save index hasn't been defined yet.
   if (!RASI) {
-    // Find out what the fix offset of the frame pointer save area.
-    int LROffset = Subtarget.getFrameLowering()->getReturnSaveOffset();
-    // Allocate the frame index for frame pointer save area.
+    // On Windows NT PowerPC, LR is saved in a callee-owned negative fixed slot
+    // whose final offset is assigned in processFunctionBeforeFrameFinalized.
+    int LROffset = Subtarget.isWin32ABI()
+                       ? -4
+                       : static_cast<int>(
+                             Subtarget.getFrameLowering()->getReturnSaveOffset());
     RASI = MF.getFrameInfo().CreateFixedObject(isPPC64? 8 : 4, LROffset, false);
     // Save the result.
     FI->setReturnAddrSaveIndex(RASI);
@@ -8462,6 +8870,28 @@ SDValue PPCTargetLowering::LowerFP_TO_INT(SDValue Op, SelectionDAG &DAG,
   if (SrcVT == MVT::f128)
     return Subtarget.hasP9Vector() ? Op : SDValue();
 
+  // On 32-bit Windows PowerPC, promote f32 -> i64 conversions to f64 so they
+  // use the CRT's __dtoi64 / __dtou64 helpers (f32 is already represented in
+  // double precision in PowerPC FPRs).
+  if (!Subtarget.has64BitSupport() && Subtarget.isWin32ABI() &&
+      DstVT == MVT::i64) {
+    if (SrcVT == MVT::f32) {
+      SDNodeFlags Flags;
+      Flags.setNoFPExcept(Op->getFlags().hasNoFPExcept());
+      if (IsStrict) {
+        SDValue Ext = DAG.getNode(ISD::STRICT_FP_EXTEND, dl,
+                                  DAG.getVTList(MVT::f64, MVT::Other),
+                                  {Op.getOperand(0), Src}, Flags);
+        return DAG.getNode(Op.getOpcode(), dl,
+                           DAG.getVTList(MVT::i64, MVT::Other),
+                           {Ext.getValue(1), Ext}, Flags);
+      }
+      SDValue Ext = DAG.getNode(ISD::FP_EXTEND, dl, MVT::f64, Src, Flags);
+      return DAG.getNode(Op.getOpcode(), dl, MVT::i64, Ext, Flags);
+    }
+    return SDValue();
+  }
+
   // Expand ppcf128 to i32 by hand for the benefit of llvm-gcc bootstrap on
   // PPC (the libcall is not available).
   if (SrcVT == MVT::ppcf128) {
@@ -8812,6 +9242,28 @@ SDValue PPCTargetLowering::LowerINT_TO_FP(SDValue Op,
   if (Subtarget.hasDirectMove() && directMoveIsProfitable(Op) &&
       Subtarget.isPPC64() && Subtarget.hasFPCVT())
     return LowerINT_TO_FPDirectMove(Op, DAG, dl);
+
+  // On 32-bit Windows PowerPC, lower i64 -> f32 through i64 -> f64 (__i64tod /
+  // __u64tod) followed by FP_ROUND (frsp) to produce a single-precision value.
+  if (!Subtarget.has64BitSupport() && Subtarget.isWin32ABI() &&
+      InVT == MVT::i64) {
+    if (OutVT == MVT::f32) {
+      if (IsStrict) {
+        SDValue DoubleVal = DAG.getNode(Op.getOpcode(), dl,
+                                        DAG.getVTList(MVT::f64, MVT::Other),
+                                        {Chain, Src}, Flags);
+        return DAG.getNode(ISD::STRICT_FP_ROUND, dl,
+                           DAG.getVTList(MVT::f32, MVT::Other),
+                           {DoubleVal.getValue(1), DoubleVal,
+                            DAG.getIntPtrConstant(0, dl, /*isTarget=*/true)},
+                           Flags);
+      }
+      SDValue DoubleVal = DAG.getNode(Op.getOpcode(), dl, MVT::f64, Src, Flags);
+      return DAG.getNode(ISD::FP_ROUND, dl, MVT::f32, DoubleVal,
+                         DAG.getIntPtrConstant(0, dl, /*isTarget=*/true));
+    }
+    return SDValue();
+  }
 
   assert((IsSigned || Subtarget.hasFPCVT()) &&
          "UINT_TO_FP is supported only with FPCVT");
@@ -11112,6 +11564,44 @@ SDValue PPCTargetLowering::LowerINTRINSIC_WO_CHAIN(SDValue Op,
   };
 
   switch (IntrinsicID) {
+  case Intrinsic::localaddress: {
+    const MachineFunction &MF = DAG.getMachineFunction();
+    const auto *FrameLowering = Subtarget.getFrameLowering();
+    Register Reg = FrameLowering->needsFP(MF) ? PPC::R31 : PPC::R1;
+    return DAG.getCopyFromReg(DAG.getEntryNode(), dl, Reg,
+                              Op.getSimpleValueType());
+  }
+
+  case Intrinsic::eh_recoverfp: {
+    SDValue FnOp = Op.getOperand(1);
+    SDValue IncomingFPOp = Op.getOperand(2);
+    GlobalAddressSDNode *GSD = dyn_cast<GlobalAddressSDNode>(FnOp);
+    auto *Fn = dyn_cast_or_null<Function>(GSD ? GSD->getGlobal() : nullptr);
+    if (!Fn || !Fn->hasPersonalityFn())
+      return IncomingFPOp;
+
+    StringRef FnName = GlobalValue::dropLLVMManglingEscape(Fn->getName());
+    MCContext &Ctx = DAG.getMachineFunction().getContext();
+    MCSymbol *OffsetSym = Ctx.getOrCreateParentFrameOffsetSymbol(FnName);
+    MVT PtrVT = IncomingFPOp.getValueType().getSimpleVT();
+    SDValue AlignedFP = IncomingFPOp;
+    if (Subtarget.isWin32ABI()) {
+      // A realigned parent aligns its incoming SP before allocating its frame
+      // and addressing escaped locals through r31. Apply the same alignment
+      // mask (-MaxAlign, or -1 if not realigned) before adding -FrameSize.
+      MCSymbol *MaskSym =
+          Ctx.getOrCreateSymbol(".L" + FnName + "$parent_frame_align_mask");
+      SDValue Mask = DAG.getNode(ISD::LOCAL_RECOVER, dl, PtrVT,
+                                 DAG.getMCSymbol(MaskSym, PtrVT));
+      AlignedFP = DAG.getNode(ISD::AND, dl, PtrVT, IncomingFPOp, Mask);
+    }
+    SDValue OffsetSymVal = DAG.getMCSymbol(OffsetSym, PtrVT);
+    SDValue Offset =
+        DAG.getNode(ISD::LOCAL_RECOVER, dl, PtrVT, OffsetSymVal);
+    return DAG.getNode(ISD::ADD, dl, Op.getSimpleValueType(), AlignedFP,
+                       Offset);
+  }
+
   case Intrinsic::thread_pointer:
     // Reads the thread pointer register, used for __builtin_thread_pointer.
     if (Subtarget.isPPC64())
@@ -13109,7 +13599,8 @@ void PPCTargetLowering::ReplaceNodeResults(SDNode *N,
     break;
   }
   case ISD::VAARG: {
-    if (!Subtarget.isSVR4ABI() || Subtarget.isPPC64())
+    if (!Subtarget.usesPPC32SVR4RegisterConvention() ||
+        Subtarget.usesWindowsVarArgs())
       return;
 
     EVT VT = N->getValueType(0);
@@ -13131,6 +13622,8 @@ void PPCTargetLowering::ReplaceNodeResults(SDNode *N,
         MVT::ppcf128)
       return;
     SDValue LoweredValue = LowerFP_TO_INT(SDValue(N, 0), DAG, dl);
+    if (!LoweredValue)
+      return;
     Results.push_back(LoweredValue);
     if (N->isStrictFPOpcode())
       Results.push_back(LoweredValue.getValue(1));
@@ -13265,6 +13758,10 @@ Instruction *PPCTargetLowering::emitTrailingFence(IRBuilderBase &Builder,
     if (isa<LoadInst>(Inst))
       return Builder.CreateIntrinsicWithoutFolding(Intrinsic::ppc_cfence,
                                                    {Inst->getType()}, {Inst});
+    // On pre-ISA-2.00 CPUs without lwsync (601/603/604/750), use isync after
+    // the conditional branch of an LL/SC loop to establish acquire ordering.
+    if (!Subtarget.hasLWSync() && !Subtarget.hasOnlyMSYNC())
+      return callIntrinsic(Builder, Intrinsic::ppc_isync);
     // FIXME: Can use isync for rmw operation.
     return callIntrinsic(Builder, Intrinsic::ppc_lwsync);
   }
@@ -13757,7 +14254,7 @@ PPCTargetLowering::emitEHSjLjSetJmp(MachineInstr &MI,
   Register LabelReg = MRI.createVirtualRegister(PtrRC);
   Register BufReg = MI.getOperand(1).getReg();
 
-  if (Subtarget.is64BitELFABI()) {
+  if (Subtarget.usesPPC64SVR4RegisterConvention()) {
     setUsesTOCBasePtr(*MBB->getParent());
     MIB = BuildMI(*thisMBB, MI, DL, TII->get(PPC::STD))
               .addReg(PPC::X2)
@@ -13846,11 +14343,11 @@ PPCTargetLowering::emitEHSjLjLongJmp(MachineInstr &MI,
   // Since FP is only updated here but NOT referenced, it's treated as GPR.
   unsigned FP  = (PVT == MVT::i64) ? PPC::X31 : PPC::R31;
   unsigned SP  = (PVT == MVT::i64) ? PPC::X1 : PPC::R1;
-  unsigned BP =
-      (PVT == MVT::i64)
-          ? PPC::X30
-          : (Subtarget.isSVR4ABI() && isPositionIndependent() ? PPC::R29
-                                                              : PPC::R30);
+  unsigned BP = (PVT == MVT::i64) ? PPC::X30
+                                  : (Subtarget.usesSVR4RegisterConvention() &&
+                                             isPositionIndependent()
+                                         ? PPC::R29
+                                         : PPC::R30);
 
   MachineInstrBuilder MIB;
 
@@ -13912,7 +14409,7 @@ PPCTargetLowering::emitEHSjLjLongJmp(MachineInstr &MI,
   MIB.cloneMemRefs(MI);
 
   // Reload TOC
-  if (PVT == MVT::i64 && Subtarget.isSVR4ABI()) {
+  if (PVT == MVT::i64 && Subtarget.usesSVR4RegisterConvention()) {
     setUsesTOCBasePtr(*MBB->getParent());
     MIB = BuildMI(*MBB, MI, DL, TII->get(PPC::LD), PPC::X2)
               .addImm(TOCOffset)
@@ -14590,7 +15087,8 @@ PPCTargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
     // way to mark the dependence as implicit there, and so the stackmap code
     // will confuse it with a regular operand. Instead, add the dependence
     // here.
-    if (Subtarget.is64BitELFABI() && !Subtarget.isUsingPCRelativeCalls())
+    if (Subtarget.usesPPC64SVR4RegisterConvention() &&
+        !Subtarget.isUsingPCRelativeCalls())
       MI.addOperand(MachineOperand::CreateReg(PPC::X2, false, true));
     return emitPatchPoint(MI, BB);
 
@@ -14634,9 +15132,17 @@ PPCTargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
     Register LoReg = MI.getOperand(0).getReg();
     Register HiReg = MI.getOperand(1).getReg();
 
-    BuildMI(BB, dl, TII->get(PPC::MFSPR), HiReg).addImm(269);
-    BuildMI(BB, dl, TII->get(PPC::MFSPR), LoReg).addImm(268);
-    BuildMI(BB, dl, TII->get(PPC::MFSPR), ReadAgainReg).addImm(269);
+    // PowerPC 601 implements a Real-Time Clock (RTCU=4, RTCL=5) rather than
+    // the PowerPC Time Base (TBU=269, TBL=268). Pre-ISA-2.03 CPUs without
+    // FeatureMFTB read TB via the mftb opcode rather than mfspr 268/269.
+    bool Is601 = Subtarget.getCPUDirective() == PPC::DIR_601;
+    unsigned ReadOpc =
+        (Is601 || Subtarget.isFeatureMFTB()) ? PPC::MFSPR : PPC::MFTB;
+    unsigned UpperSPR = Is601 ? 4 : 269;
+    unsigned LowerSPR = Is601 ? 5 : 268;
+    BuildMI(BB, dl, TII->get(ReadOpc), HiReg).addImm(UpperSPR);
+    BuildMI(BB, dl, TII->get(ReadOpc), LoReg).addImm(LowerSPR);
+    BuildMI(BB, dl, TII->get(ReadOpc), ReadAgainReg).addImm(UpperSPR);
 
     Register CmpReg = RegInfo.createVirtualRegister(&PPC::CRRCRegClass);
 
@@ -14764,6 +15270,25 @@ PPCTargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
       BB = emitAtomicCmpSwapHardware(MI, BB, TII, Subtarget);
     else
       BB = emitAtomicCmpSwapSoftware(MI, BB, TII, Subtarget);
+    break;
+  }
+  case PPC::DIVW_WIN:
+  case PPC::DIVWU_WIN: {
+    unsigned DivOpc =
+        MI.getOpcode() == PPC::DIVW_WIN ? PPC::DIVW : PPC::DIVWU;
+    Register Dest = MI.getOperand(0).getReg();
+    Register LHS = MI.getOperand(1).getReg();
+    Register RHS = MI.getOperand(2).getReg();
+    DebugLoc DL = MI.getDebugLoc();
+    BuildMI(*BB, MI, DL, TII->get(DivOpc), Dest).addReg(LHS).addReg(RHS);
+    // PowerPC divw/divwu does not raise a hardware exception on divide-by-zero.
+    // On Windows PowerPC, emit twi 6, $divisor, 0 (TO=6: EQ|LLT) immediately
+    // after the division so the OS trap handler raises
+    // STATUS_INTEGER_DIVIDE_BY_ZERO.
+    BuildMI(*BB, MI, DL, TII->get(PPC::TWI))
+        .addImm(6)
+        .addReg(RHS)
+        .addImm(0);
     break;
   }
   case PPC::FADDrtz: {
@@ -19258,6 +19783,10 @@ SDValue PPCTargetLowering::LowerRETURNADDR(SDValue Op,
   auto PtrVT = getPointerTy(MF.getDataLayout());
 
   if (Depth > 0) {
+    if (Subtarget.isWin32ABI())
+      // Windows NT PowerPC saves LR at a frame-dependent negative offset
+      // inside each callee's frame rather than at a fixed caller offset.
+      return DAG.getConstant(0, dl, PtrVT);
     // The link register (return address) is saved in the caller's frame
     // not the callee's stack frame. So we must get the caller's frame
     // address and load the return address at the LR offset from there.
@@ -19336,7 +19865,7 @@ Register PPCTargetLowering::getRegisterByName(const char *RegName, LLT VT,
 
 bool PPCTargetLowering::isAccessedAsGotIndirect(SDValue GA) const {
   // 32-bit SVR4 ABI access everything as got-indirect.
-  if (Subtarget.is32BitELFABI())
+  if (Subtarget.usesPPC32SVR4RegisterConvention())
     return true;
 
   // AIX accesses everything indirectly through the TOC, which is similar to
@@ -19530,6 +20059,17 @@ void PPCTargetLowering::getTgtMemIntrinsic(
 EVT PPCTargetLowering::getOptimalMemOpType(
     LLVMContext &Context, const MemOp &Op,
     const AttributeList &FuncAttributes) const {
+  // Windows NT PowerPC targets 32-bit little-endian processors (601/603/604/750)
+  // that use address munging and raise alignment exceptions on unaligned
+  // multi-byte accesses.
+  if (Subtarget.isWin32ABI()) {
+    if (Op.isAligned(Align(4)))
+      return MVT::i32;
+    if (Op.isAligned(Align(2)))
+      return MVT::i16;
+    return MVT::i8;
+  }
+
   if (getTargetMachine().getOptLevel() != CodeGenOptLevel::None) {
     // We should use Altivec/VSX loads and stores when available. For unaligned
     // addresses, unaligned VSX loads are only fast starting with the P8.
@@ -19623,6 +20163,12 @@ bool PPCTargetLowering::allowsMisalignedMemoryAccesses(EVT VT, unsigned, Align,
                                                        MachineMemOperand::Flags,
                                                        unsigned *Fast) const {
   if (!Subtarget.getCLOpts().unaligned)
+    return false;
+
+  // Windows NT PowerPC targets 32-bit PowerPC processors (601/603/604/750)
+  // that implement little-endian mode via address munging; any unaligned
+  // multi-byte access raises a hardware Alignment exception (0x00600).
+  if (Subtarget.isWin32ABI())
     return false;
 
   // PowerPC supports unaligned memory access for simple non-vector types.
@@ -20456,7 +21002,7 @@ SDValue PPCTargetLowering::combineFMALike(SDNode *N,
 
 bool PPCTargetLowering::mayBeEmittedAsTailCall(const CallInst *CI) const {
   // Only duplicate to increase tail-calls for the 64bit SysV ABIs.
-  if (!Subtarget.is64BitELFABI())
+  if (!Subtarget.usesPPC64SVR4RegisterConvention())
     return false;
 
   // If not a tail call then no need to proceed.
@@ -20968,7 +21514,8 @@ PPC::AddrMode PPCTargetLowering::SelectOptimalAddrMode(const SDNode *Parent,
       assert(Disp.getOpcode() == ISD::TargetGlobalAddress ||
              Disp.getOpcode() == ISD::TargetGlobalTLSAddress ||
              Disp.getOpcode() == ISD::TargetConstantPool ||
-             Disp.getOpcode() == ISD::TargetJumpTable);
+             Disp.getOpcode() == ISD::TargetJumpTable ||
+             Disp.getOpcode() == ISD::TargetExternalSymbol);
       Base = N.getOperand(0);
       break;
     }
@@ -21089,6 +21636,16 @@ PPCTargetLowering::shouldExpandAtomicCmpXchgInIR(
   unsigned Size = AI->getNewValOperand()->getType()->getPrimitiveSizeInBits();
   if (shouldInlineQuadwordAtomics() && Size == 128)
     return AtomicExpansionKind::MaskedIntrinsic;
+  // On pre-ISA-2.00 CPUs where a fence between lwarx and stwcx. clears the
+  // reservation (e.g., 601/603/604/750), lower strong cmpxchg via SelectionDAG
+  // ATOMIC_CMP_SWAP so AtomicExpandPass places release/acquire barriers
+  // outside the LL/SC reservation window. BookE CPUs with msync (e.g., e500)
+  // are excluded so IR LL/SC expansion remains active.
+  if (!Subtarget.fenceKeepsReservation() && !Subtarget.hasLWSync() &&
+      !Subtarget.hasOnlyMSYNC() && !AI->isWeak() &&
+      (Size == 8 || Size == 16 || Size == 32 ||
+       (Size == 64 && Subtarget.isPPC64())))
+    return AtomicExpansionKind::None;
   return AtomicExpansionKind::LLSC;
 }
 
