@@ -2383,6 +2383,11 @@ void Generic_GCC::GCCInstallationDetector::AddDefaultGCCPrefixes(
   static const char *const CSKYTriples[] = {
       "csky-linux-gnuabiv2", "csky-linux-uclibcabiv2", "csky-elf-noneabiv2"};
 
+  static const char *const IA64LibDirs[] = {"/lib", "/lib64"};
+  static const char *const IA64Triples[] = {
+      "ia64-linux-gnu", "ia64-unknown-linux-gnu", "ia64-redhat-linux",
+      "ia64-suse-linux"};
+
   static const char *const X86_64LibDirs[] = {"/lib64", "/lib"};
   static const char *const X86_64Triples[] = {
       "x86_64-linux-gnu",       "x86_64-unknown-linux-gnu",
@@ -2659,6 +2664,10 @@ void Generic_GCC::GCCInstallationDetector::AddDefaultGCCPrefixes(
   case llvm::Triple::csky:
     LibDirs.append(begin(CSKYLibDirs), end(CSKYLibDirs));
     TripleAliases.append(begin(CSKYTriples), end(CSKYTriples));
+    break;
+  case llvm::Triple::ia64:
+    LibDirs.append(begin(IA64LibDirs), end(IA64LibDirs));
+    TripleAliases.append(begin(IA64Triples), end(IA64Triples));
     break;
   case llvm::Triple::x86_64:
     if (TargetTriple.isX32()) {

@@ -2315,6 +2315,12 @@ CodeGenFunction::emitSEHFilterEntryFP(CGBuilderTy &EntryBuilder) {
         CGM.getIntrinsic(llvm::Intrinsic::frameaddress, AllocaInt8PtrTy),
         {EntryBuilder.getInt32(1)});
   }
+  if (Triple.isOSWindows() && Triple.isIA64()) {
+    // Windows IA-64 __C_specific_handler passes EstablisherFrame.MemoryStackFp
+    // in r32 (arg 0), BackingStoreFp in r33 (arg 1), ExceptionCode in r34
+    // (arg 2), and ExceptionPointers in r35 (arg 3).
+    return CurFn->getArg(0);
+  }
   if (sehFilterFrameIsThirdArg(Triple))
     return CurFn->getArg(2);
   auto AI = CurFn->arg_begin();
@@ -2668,7 +2674,29 @@ void CodeGenFunction::startOutlinedSEHHelper(CodeGenFunction &ParentCGF,
 
   FunctionArgList Args;
   const llvm::Triple &Triple = CGM.getTarget().getTriple();
-  if (Triple.getArch() != llvm::Triple::x86 || !IsFilter) {
+  if (IsFilter && Triple.isOSWindows() && Triple.isIA64()) {
+    // Windows IA-64 __C_specific_handler passes:
+    //   r32: EstablisherFrame.MemoryStackFp (frame_pointer)
+    //   r33: EstablisherFrame.BackingStoreFp (bsp_frame_pointer)
+    //   r34: ExceptionCode (exception_code)
+    //   r35: ExceptionPointers (exception_pointers)
+    Args.push_back(ImplicitParamDecl::Create(
+        getContext(), /*DC=*/nullptr, StartLoc,
+        &getContext().Idents.get("frame_pointer"), getContext().VoidPtrTy,
+        ImplicitParamKind::Other));
+    Args.push_back(ImplicitParamDecl::Create(
+        getContext(), /*DC=*/nullptr, StartLoc,
+        &getContext().Idents.get("bsp_frame_pointer"), getContext().VoidPtrTy,
+        ImplicitParamKind::Other));
+    Args.push_back(ImplicitParamDecl::Create(
+        getContext(), /*DC=*/nullptr, StartLoc,
+        &getContext().Idents.get("exception_code"),
+        getContext().UnsignedLongTy, ImplicitParamKind::Other));
+    Args.push_back(ImplicitParamDecl::Create(
+        getContext(), /*DC=*/nullptr, StartLoc,
+        &getContext().Idents.get("exception_pointers"), getContext().VoidPtrTy,
+        ImplicitParamKind::Other));
+  } else if (Triple.getArch() != llvm::Triple::x86 || !IsFilter) {
     // All SEH finally functions take two parameters. Win64 filters take two
     // parameters. Win32 filters take no parameters. NT MIPS filters receive
     // EstablisherFrame in the third argument ($a2).
@@ -2798,7 +2826,20 @@ void CodeGenFunction::EmitSEHExceptionCodeSave(CodeGenFunction &ParentCGF,
                                                llvm::Value *EntryFP) {
   // Get the pointer to the EXCEPTION_POINTERS struct. This is returned by the
   // __exception_info intrinsic.
-  if (CGM.getTarget().getTriple().getArch() != llvm::Triple::x86) {
+  const llvm::Triple &Triple = CGM.getTarget().getTriple();
+  if (Triple.isOSWindows() && Triple.isIA64()) {
+    // Windows IA-64 __C_specific_handler passes ExceptionCode directly in arg 2
+    // (r34) and ExceptionPointers in arg 3 (r35).
+    SEHInfo = CurFn->getArg(3);
+    SEHCodeSlotStack.push_back(
+        CreateMemTempWithoutCast(getContext().IntTy, "__exception_code"));
+    llvm::Value *Code = CurFn->getArg(2);
+    if (Code->getType() != Int32Ty)
+      Code = Builder.CreateIntCast(Code, Int32Ty, /*isSigned=*/false);
+    Builder.CreateStore(Code, SEHCodeSlotStack.back());
+    return;
+  }
+  if (Triple.getArch() != llvm::Triple::x86) {
     // On Win64, the info is passed as the first parameter to the filter.
     SEHInfo = &*CurFn->arg_begin();
     SEHCodeSlotStack.push_back(

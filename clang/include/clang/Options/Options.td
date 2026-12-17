@@ -5810,6 +5810,50 @@ def mmvi : Flag<["-"], "mmvi">, Group<m_Group>, Alias<mmax>,
   HelpText<"Enable Alpha MVI (motion video) extension">;
 def mno_mvi : Flag<["-"], "mno-mvi">, Group<m_Group>, Alias<mno_max>,
   HelpText<"Disable Alpha MVI (motion video) extension">;
+def mconstant_gp : Flag<["-"], "mconstant-gp">, Group<m_Group>,
+  HelpText<"Assume a single program-wide global pointer (gp) on IA-64">;
+def mno_constant_gp : Flag<["-"], "mno-constant-gp">, Group<m_Group>,
+  HelpText<"Do not assume a constant global pointer (gp) on IA-64">;
+def mauto_pic : Flag<["-"], "mauto-pic">, Group<m_Group>,
+  HelpText<"Generate constant-gp position-independent code without function descriptors on IA-64">;
+def mno_auto_pic : Flag<["-"], "mno-auto-pic">, Group<m_Group>,
+  HelpText<"Disable IA-64 auto-pic code generation">;
+def mvolatile_asm_stop : Flag<["-"], "mvolatile-asm-stop">, Group<m_Group>,
+  HelpText<"Emit stop bit before and after volatile inline assembly on IA-64">;
+def mno_volatile_asm_stop : Flag<["-"], "mno-volatile-asm-stop">, Group<m_Group>,
+  HelpText<"Do not emit stop bit around volatile inline assembly on IA-64">;
+def mfixed_range_EQ : Joined<["-"], "mfixed-range=">, Group<m_Group>,
+  HelpText<"Specify comma-separated IA-64 register ranges to mark fixed (e.g. f32-f127)">;
+def msdata : Flag<["-"], "msdata">, Group<m_Group>,
+  HelpText<"Place small globals in GP-relative short data sections on IA-64">;
+def mno_sdata : Flag<["-"], "mno-sdata">, Group<m_Group>,
+  HelpText<"Do not place small globals in GP-relative short data sections on IA-64">;
+def minline_float_divide_min_latency : Flag<["-"], "minline-float-divide-min-latency">, Group<m_Group>,
+  HelpText<"Inline IA-64 floating-point division optimized for minimum latency">;
+def minline_float_divide_max_throughput : Flag<["-"], "minline-float-divide-max-throughput">, Group<m_Group>,
+  HelpText<"Inline IA-64 floating-point division optimized for maximum throughput">;
+def mno_inline_float_divide : Flag<["-"], "mno-inline-float-divide">, Group<m_Group>,
+  HelpText<"Do not inline IA-64 floating-point division">;
+def minline_int_divide_min_latency : Flag<["-"], "minline-int-divide-min-latency">, Group<m_Group>,
+  HelpText<"Inline IA-64 integer division optimized for minimum latency">;
+def minline_int_divide_max_throughput : Flag<["-"], "minline-int-divide-max-throughput">, Group<m_Group>,
+  HelpText<"Inline IA-64 integer division optimized for maximum throughput">;
+def mno_inline_int_divide : Flag<["-"], "mno-inline-int-divide">, Group<m_Group>,
+  HelpText<"Do not inline IA-64 integer division">;
+def minline_sqrt_min_latency : Flag<["-"], "minline-sqrt-min-latency">, Group<m_Group>,
+  HelpText<"Inline IA-64 square root optimized for minimum latency">;
+def minline_sqrt_max_throughput : Flag<["-"], "minline-sqrt-max-throughput">, Group<m_Group>,
+  HelpText<"Inline IA-64 square root optimized for maximum throughput">;
+def mno_inline_sqrt : Flag<["-"], "mno-inline-sqrt">, Group<m_Group>,
+  HelpText<"Do not inline IA-64 square root">;
+def mregister_names : Flag<["-"], "mregister-names">, Group<m_Group>,
+  HelpText<"Use symbolic stacked register names (in/loc/out) in IA-64 assembly">;
+def mno_register_names : Flag<["-"], "mno-register-names">, Group<m_Group>,
+  HelpText<"Use raw r32..r127 register names in IA-64 assembly">;
+def mgnu_as : Flag<["-"], "mgnu-as">, Group<clang_ignored_m_Group>;
+def mno_gnu_as : Flag<["-"], "mno-gnu-as">, Group<clang_ignored_m_Group>;
+def mgnu_ld : Flag<["-"], "mgnu-ld">, Group<clang_ignored_m_Group>;
+def mno_gnu_ld : Flag<["-"], "mno-gnu-ld">, Group<clang_ignored_m_Group>;
 def minline_all_stringops : Flag<["-"], "minline-all-stringops">, Group<clang_ignored_m_Group>;
 def mno_inline_all_stringops : Flag<["-"], "mno-inline-all-stringops">, Group<clang_ignored_m_Group>;
 } // let Flags = [TargetSpecific]
@@ -10242,6 +10286,10 @@ def _SLASH_Zc_u8EscapeEncoding : CLIgnoredFlag<"Zc:u8EscapeEncoding">;
 def _SLASH_Zm : CLIgnoredJoined<"Zm">;
 def _SLASH_Zo : CLIgnoredFlag<"Zo">;
 def _SLASH_Zo_ : CLIgnoredFlag<"Zo-">;
+def _SLASH_QIPF_B : CLIgnoredFlag<"QIPF_B">;
+def _SLASH_QIPF_C : CLIgnoredFlag<"QIPF_C">;
+def _SLASH_typedil_ : CLIgnoredFlag<"typedil-">;
+def _SLASH_Zx : CLIgnoredFlag<"Zx">;
 
 
 // Unsupported:
@@ -10269,8 +10317,17 @@ def _SLASH_Fr : CLJoined<"Fr">;
 def _SLASH_FR : CLJoined<"FR">;
 def _SLASH_FU : CLJoinedOrSeparate<"FU">;
 def _SLASH_Fx : CLFlag<"Fx">;
-def _SLASH_G1 : CLFlag<"G1">;
-def _SLASH_G2 : CLFlag<"G2">;
+// Windows IA-64 (Itanium) compatibility flags handled by the IA-64 toolchain.
+def _SLASH_G1 : CLCompileFlag<"G1">,
+  HelpText<"Optimize for Intel Itanium 1 (Merced) processor">;
+def _SLASH_G2 : CLCompileFlag<"G2">,
+  HelpText<"Optimize for Intel Itanium 2 processor">;
+def _SLASH_QIPF_fr32 : CLCompileFlag<"QIPF_fr32">,
+  HelpText<"Do not use upper 96 floating-point registers (f32-f127) on IA-64">;
+def _SLASH_QIPF_noPIC : CLCompileFlag<"QIPF_noPIC">,
+  HelpText<"Disable position-independent code generation on IA-64">;
+def _SLASH_QIPF_restrict_plabels : CLCompileFlag<"QIPF_restrict_plabels">,
+  HelpText<"Assume no functions are created at run time on IA-64">;
 def _SLASH_Ge : CLFlag<"Ge">;
 def _SLASH_Gh : CLFlag<"Gh">;
 def _SLASH_GH : CLFlag<"GH">;
