@@ -1,0 +1,250 @@
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: split-file %s %t
+# RUN: llvm-pdbutil yaml2pdb %t/alpha.yaml --pdb=%t/alpha.pdb
+# RUN: llvm-pdbutil pdb2yaml -dbi-stream %t/alpha.pdb | FileCheck --check-prefix=ALPHA-YAML %s
+# RUN: llvm-pdbutil dump --symbols %t/alpha.pdb | FileCheck --check-prefix=ALPHA-DUMP %s
+# RUN: llvm-pdbutil yaml2pdb %t/alpha64.yaml --pdb=%t/alpha64.pdb
+# RUN: llvm-pdbutil pdb2yaml -dbi-stream %t/alpha64.pdb | FileCheck --check-prefix=ALPHA64-YAML %s
+# RUN: llvm-pdbutil yaml2pdb %t/mips.yaml --pdb=%t/mips.pdb
+# RUN: llvm-pdbutil dump --symbols %t/mips.pdb | FileCheck --check-prefix=MIPS-DUMP %s
+# RUN: llvm-pdbutil yaml2pdb %t/ppc.yaml --pdb=%t/ppc.pdb
+# RUN: llvm-pdbutil pdb2yaml -dbi-stream %t/ppc.pdb | FileCheck --check-prefix=PPC-YAML %s
+# RUN: llvm-pdbutil dump --symbols %t/ppc.pdb | FileCheck --check-prefix=PPC-DUMP %s
+# RUN: llvm-pdbutil yaml2pdb %t/ia64.yaml --pdb=%t/ia64.pdb
+# RUN: llvm-pdbutil dump --symbols %t/ia64.pdb | FileCheck --check-prefix=IA64-DUMP %s
+
+# ALPHA-YAML: MachineType: Alpha
+# ALPHA64-YAML: MachineType: Alpha64
+# PPC-YAML: MachineType: PowerPC
+
+# ALPHA-DUMP: local fp reg = ALPHA_SP, param fp reg = ALPHA_FP
+# ALPHA-DUMP: register = ALPHA_SP, offset = 16
+# ALPHA-DUMP: register = ALPHA_F16, may have no name = false
+
+# MIPS-DUMP: local fp reg = MIPS_SP, param fp reg = MIPS_S8
+# MIPS-DUMP: register = MIPS_SP, offset = 8
+
+# PPC-DUMP: local fp reg = PPC_GPR1, param fp reg = PPC_GPR31
+# PPC-DUMP: register = PPC_GPR31, offset = 32
+
+# IA64-DUMP: local fp reg = IA64_NOREG, param fp reg = IA64_NOREG
+# IA64-DUMP: register = IA64_GR12, offset = 16
+
+#--- alpha.yaml
+---
+DbiStream:
+  VerHeader:       V70
+  Age:             1
+  BuildNumber:     36363
+  Flags:           0
+  MachineType:     Alpha
+  Modules:
+    - Module:          'alpha.obj'
+      ObjFile:         'alpha.obj'
+      Modi:
+        Signature:       4
+        Records:
+          - Kind:            S_COMPILE3
+            Compile3Sym:
+              Flags:           []
+              Machine:         Alpha
+              FrontendMajor:   1
+              FrontendMinor:   0
+              FrontendBuild:   0
+              FrontendQFE:     0
+              BackendMajor:    1
+              BackendMinor:    0
+              BackendBuild:    0
+              BackendQFE:      0
+              Version:         'test'
+          - Kind:            S_FRAMEPROC
+            FrameProcSym:
+              TotalFrameBytes: 32
+              PaddingFrameBytes: 0
+              OffsetToPadding: 0
+              BytesOfCalleeSavedRegisters: 0
+              OffsetOfExceptionHandler: 0
+              SectionIdOfExceptionHandler: 0
+              Flags:           []
+              LocalFramePtrReg: StackPtr
+              ParamFramePtrReg: FramePtr
+          - Kind:            S_DEFRANGE_REGISTER_REL
+            DefRangeRegisterRelSym:
+              Register:        72
+              Flags:           0
+              BasePointerOffset: 16
+              Range:
+                OffsetStart:     0
+                ISectStart:      1
+                Range:           16
+              Gaps:            []
+          - Kind:            S_DEFRANGE_REGISTER
+            DefRangeRegisterSym:
+              Register:        26
+              MayHaveNoName:   0
+              Range:
+                OffsetStart:     0
+                ISectStart:      1
+                Range:           16
+              Gaps:            []
+...
+
+#--- alpha64.yaml
+---
+DbiStream:
+  VerHeader:       V70
+  Age:             1
+  BuildNumber:     36363
+  Flags:           0
+  MachineType:     Alpha64
+...
+
+#--- mips.yaml
+---
+DbiStream:
+  VerHeader:       V70
+  Age:             1
+  BuildNumber:     36363
+  Flags:           0
+  MachineType:     R4000
+  Modules:
+    - Module:          'mips.obj'
+      ObjFile:         'mips.obj'
+      Modi:
+        Signature:       4
+        Records:
+          - Kind:            S_COMPILE3
+            Compile3Sym:
+              Flags:           []
+              Machine:         MIPS
+              FrontendMajor:   1
+              FrontendMinor:   0
+              FrontendBuild:   0
+              FrontendQFE:     0
+              BackendMajor:    1
+              BackendMinor:    0
+              BackendBuild:    0
+              BackendQFE:      0
+              Version:         'test'
+          - Kind:            S_FRAMEPROC
+            FrameProcSym:
+              TotalFrameBytes: 24
+              PaddingFrameBytes: 0
+              OffsetToPadding: 0
+              BytesOfCalleeSavedRegisters: 0
+              OffsetOfExceptionHandler: 0
+              SectionIdOfExceptionHandler: 0
+              Flags:           []
+              LocalFramePtrReg: StackPtr
+              ParamFramePtrReg: FramePtr
+          - Kind:            S_DEFRANGE_REGISTER_REL
+            DefRangeRegisterRelSym:
+              Register:        39
+              Flags:           0
+              BasePointerOffset: 8
+              Range:
+                OffsetStart:     0
+                ISectStart:      1
+                Range:           16
+              Gaps:            []
+...
+
+#--- ppc.yaml
+---
+DbiStream:
+  VerHeader:       V70
+  Age:             1
+  BuildNumber:     36363
+  Flags:           0
+  MachineType:     PowerPC
+  Modules:
+    - Module:          'ppc.obj'
+      ObjFile:         'ppc.obj'
+      Modi:
+        Signature:       4
+        Records:
+          - Kind:            S_COMPILE3
+            Compile3Sym:
+              Flags:           []
+              Machine:         PPC604
+              FrontendMajor:   1
+              FrontendMinor:   0
+              FrontendBuild:   0
+              FrontendQFE:     0
+              BackendMajor:    1
+              BackendMinor:    0
+              BackendBuild:    0
+              BackendQFE:      0
+              Version:         'test'
+          - Kind:            S_FRAMEPROC
+            FrameProcSym:
+              TotalFrameBytes: 48
+              PaddingFrameBytes: 0
+              OffsetToPadding: 0
+              BytesOfCalleeSavedRegisters: 0
+              OffsetOfExceptionHandler: 0
+              SectionIdOfExceptionHandler: 0
+              Flags:           []
+              LocalFramePtrReg: StackPtr
+              ParamFramePtrReg: FramePtr
+          - Kind:            S_DEFRANGE_REGISTER_REL
+            DefRangeRegisterRelSym:
+              Register:        32
+              Flags:           0
+              BasePointerOffset: 32
+              Range:
+                OffsetStart:     0
+                ISectStart:      1
+                Range:           16
+              Gaps:            []
+...
+
+#--- ia64.yaml
+---
+DbiStream:
+  VerHeader:       V70
+  Age:             1
+  BuildNumber:     36363
+  Flags:           0
+  MachineType:     Ia64
+  Modules:
+    - Module:          'ia64.obj'
+      ObjFile:         'ia64.obj'
+      Modi:
+        Signature:       4
+        Records:
+          - Kind:            S_COMPILE3
+            Compile3Sym:
+              Flags:           []
+              Machine:         Ia64_2
+              FrontendMajor:   1
+              FrontendMinor:   0
+              FrontendBuild:   0
+              FrontendQFE:     0
+              BackendMajor:    1
+              BackendMinor:    0
+              BackendBuild:    0
+              BackendQFE:      0
+              Version:         'test'
+          - Kind:            S_FRAMEPROC
+            FrameProcSym:
+              TotalFrameBytes: 64
+              PaddingFrameBytes: 0
+              OffsetToPadding: 0
+              BytesOfCalleeSavedRegisters: 0
+              OffsetOfExceptionHandler: 0
+              SectionIdOfExceptionHandler: 0
+              Flags:           []
+              LocalFramePtrReg: None
+              ParamFramePtrReg: None
+          - Kind:            S_DEFRANGE_REGISTER_REL
+            DefRangeRegisterRelSym:
+              Register:        1036
+              Flags:           0
+              BasePointerOffset: 16
+              Range:
+                OffsetStart:     0
+                ISectStart:      1
+                Range:           16
+              Gaps:            []
+...

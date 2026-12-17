@@ -1949,6 +1949,10 @@ disassembleObject(ObjectFile &Obj, const ObjectFile &DbgObj,
         continue;
     }
 
+    if (Obj.isCOFF() &&
+        (cantFail(Symbol.getFlags()) & SymbolRef::SF_FormatSpecific))
+      continue;
+
     section_iterator SecI = unwrapOrError(Symbol.getSection(), FileName);
     if (SecI != Obj.section_end())
       AllSymbols[*SecI].push_back(createSymbolInfo(Obj, Symbol));

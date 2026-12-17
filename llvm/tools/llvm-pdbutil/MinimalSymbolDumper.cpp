@@ -320,13 +320,66 @@ static std::string formatRegisterId(RegisterId Id, CPUType Cpu) {
     default:
       break;
     }
-  } else if (Cpu == CPUType::ARM64) {
+  } else if (Cpu == CPUType::ARM64 || Cpu == CPUType::ARM64EC ||
+             Cpu == CPUType::ARM64X) {
     switch (Id) {
 #define CV_REGISTERS_ARM64
 #define CV_REGISTER(name, val) RETURN_CASE(RegisterId, name, #name)
 #include "llvm/DebugInfo/CodeView/CodeViewRegisters.def"
 #undef CV_REGISTER
 #undef CV_REGISTERS_ARM64
+
+    default:
+      break;
+    }
+  } else if (Cpu == CPUType::MIPS || Cpu == CPUType::MIPS16 ||
+             Cpu == CPUType::MIPS32 || Cpu == CPUType::MIPS64 ||
+             Cpu == CPUType::MIPSI || Cpu == CPUType::MIPSII ||
+             Cpu == CPUType::MIPSIII || Cpu == CPUType::MIPSIV ||
+             Cpu == CPUType::MIPSV) {
+    switch (Id) {
+#define CV_REGISTERS_MIPS
+#define CV_REGISTER(name, val) RETURN_CASE(RegisterId, name, #name)
+#include "llvm/DebugInfo/CodeView/CodeViewRegisters.def"
+#undef CV_REGISTER
+#undef CV_REGISTERS_MIPS
+
+    default:
+      break;
+    }
+  } else if (Cpu == CPUType::Alpha || Cpu == CPUType::Alpha21164 ||
+             Cpu == CPUType::Alpha21164A || Cpu == CPUType::Alpha21264 ||
+             Cpu == CPUType::Alpha21364) {
+    switch (Id) {
+#define CV_REGISTERS_ALPHA
+#define CV_REGISTER(name, val) RETURN_CASE(RegisterId, name, #name)
+#include "llvm/DebugInfo/CodeView/CodeViewRegisters.def"
+#undef CV_REGISTER
+#undef CV_REGISTERS_ALPHA
+
+    default:
+      break;
+    }
+  } else if (Cpu == CPUType::PPC601 || Cpu == CPUType::PPC603 ||
+             Cpu == CPUType::PPC604 || Cpu == CPUType::PPC620 ||
+             Cpu == CPUType::PPCFP || Cpu == CPUType::PPCBE) {
+    switch (Id) {
+#define CV_REGISTERS_PPC
+#define CV_REGISTER(name, val) RETURN_CASE(RegisterId, name, #name)
+#include "llvm/DebugInfo/CodeView/CodeViewRegisters.def"
+#undef CV_REGISTER
+#undef CV_REGISTERS_PPC
+
+    default:
+      break;
+    }
+  } else if (Cpu == CPUType::Ia64 || Cpu == CPUType::Ia64_2) {
+    switch (Id) {
+#define CV_REGISTERS_IA64
+#define CV_REGISTER(name, val) RETURN_CASE(RegisterId, name, #name)
+#include "llvm/DebugInfo/CodeView/CodeViewRegisters.def"
+#undef CV_REGISTER
+#undef CV_REGISTERS_IA64
 
     default:
       break;

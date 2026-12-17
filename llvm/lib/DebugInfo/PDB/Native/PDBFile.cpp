@@ -417,12 +417,21 @@ llvm::Expected<object::DXContainer &> PDBFile::getDXContainerStream() {
 
 uint32_t PDBFile::getPointerSize() {
   auto DbiS = getPDBDbiStream();
-  if (!DbiS)
+  if (!DbiS) {
+    consumeError(DbiS.takeError());
     return 0;
-  PDB_Machine Machine = DbiS->getMachineType();
-  if (Machine == PDB_Machine::Amd64)
+  }
+  switch (DbiS->getMachineType()) {
+  case PDB_Machine::Amd64:
+  case PDB_Machine::Alpha64:
+  case PDB_Machine::Arm64:
+  case PDB_Machine::Arm64EC:
+  case PDB_Machine::Arm64X:
+  case PDB_Machine::Ia64:
     return 8;
-  return 4;
+  default:
+    return 4;
+  }
 }
 
 bool PDBFile::hasPDBDbiStream() const {

@@ -574,6 +574,51 @@ RegisterId codeview::decodeFramePtrReg(EncodedFramePtrReg EncodedReg,
     case EncodedFramePtrReg::BasePtr:  return RegisterId::ARM64_X27;
     }
     llvm_unreachable("bad encoding");
+  case CPUType::MIPS:
+  case CPUType::MIPS16:
+  case CPUType::MIPS32:
+  case CPUType::MIPS64:
+  case CPUType::MIPSI:
+  case CPUType::MIPSII:
+  case CPUType::MIPSIII:
+  case CPUType::MIPSIV:
+  case CPUType::MIPSV:
+    switch (EncodedReg) {
+    case EncodedFramePtrReg::None:     return RegisterId::MIPS_NOREG;
+    case EncodedFramePtrReg::StackPtr: return RegisterId::MIPS_SP;
+    case EncodedFramePtrReg::FramePtr: return RegisterId::MIPS_S8;
+    case EncodedFramePtrReg::BasePtr:  return RegisterId::MIPS_NOREG;
+    }
+    llvm_unreachable("bad encoding");
+  case CPUType::Alpha:
+  case CPUType::Alpha21164:
+  case CPUType::Alpha21164A:
+  case CPUType::Alpha21264:
+  case CPUType::Alpha21364:
+    switch (EncodedReg) {
+    case EncodedFramePtrReg::None:     return RegisterId::ALPHA_NOREG;
+    case EncodedFramePtrReg::StackPtr: return RegisterId::ALPHA_SP;
+    case EncodedFramePtrReg::FramePtr: return RegisterId::ALPHA_FP;
+    case EncodedFramePtrReg::BasePtr:  return RegisterId::ALPHA_NOREG;
+    }
+    llvm_unreachable("bad encoding");
+  case CPUType::PPC601:
+  case CPUType::PPC603:
+  case CPUType::PPC604:
+  case CPUType::PPC620:
+  case CPUType::PPCFP:
+  case CPUType::PPCBE:
+    switch (EncodedReg) {
+    case EncodedFramePtrReg::None:     return RegisterId::PPC_NOREG;
+    case EncodedFramePtrReg::StackPtr: return RegisterId::PPC_GPR1;
+    case EncodedFramePtrReg::FramePtr: return RegisterId::PPC_GPR31;
+    case EncodedFramePtrReg::BasePtr:  return RegisterId::PPC_NOREG;
+    }
+    llvm_unreachable("bad encoding");
+  case CPUType::Ia64:
+  case CPUType::Ia64_2:
+    // Windows IA-64 debuggers do not decode S_FRAMEPROC base-pointer encodings.
+    return RegisterId::IA64_NOREG;
   }
   return RegisterId::NONE;
 }
@@ -639,6 +684,57 @@ EncodedFramePtrReg codeview::encodeFramePtrReg(RegisterId Reg, CPUType CPU) {
       break;
     }
     break;
+  case CPUType::MIPS:
+  case CPUType::MIPS16:
+  case CPUType::MIPS32:
+  case CPUType::MIPS64:
+  case CPUType::MIPSI:
+  case CPUType::MIPSII:
+  case CPUType::MIPSIII:
+  case CPUType::MIPSIV:
+  case CPUType::MIPSV:
+    switch (Reg) {
+    case RegisterId::MIPS_SP:
+      return EncodedFramePtrReg::StackPtr;
+    case RegisterId::MIPS_S8:
+      return EncodedFramePtrReg::FramePtr;
+    default:
+      break;
+    }
+    break;
+  case CPUType::Alpha:
+  case CPUType::Alpha21164:
+  case CPUType::Alpha21164A:
+  case CPUType::Alpha21264:
+  case CPUType::Alpha21364:
+    switch (Reg) {
+    case RegisterId::ALPHA_SP:
+      return EncodedFramePtrReg::StackPtr;
+    case RegisterId::ALPHA_FP:
+      return EncodedFramePtrReg::FramePtr;
+    default:
+      break;
+    }
+    break;
+  case CPUType::PPC601:
+  case CPUType::PPC603:
+  case CPUType::PPC604:
+  case CPUType::PPC620:
+  case CPUType::PPCFP:
+  case CPUType::PPCBE:
+    switch (Reg) {
+    case RegisterId::PPC_GPR1:
+      return EncodedFramePtrReg::StackPtr;
+    case RegisterId::PPC_GPR31:
+      return EncodedFramePtrReg::FramePtr;
+    default:
+      break;
+    }
+    break;
+  case CPUType::Ia64:
+  case CPUType::Ia64_2:
+    // Windows IA-64 debuggers do not decode S_FRAMEPROC base-pointer encodings.
+    return EncodedFramePtrReg::None;
   }
   return EncodedFramePtrReg::None;
 }

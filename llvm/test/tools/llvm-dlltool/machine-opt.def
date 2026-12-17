@@ -8,6 +8,16 @@
 ; RUN: llvm-readobj %t.a | FileCheck --check-prefix=ARM64 %s
 ; RUN: llvm-dlltool -m r4000 -d %s -l %t.a
 ; RUN: llvm-readobj %t.a | FileCheck --check-prefix=MIPS %s
+; RUN: llvm-dlltool -m mips -d %s -l %t.a
+; RUN: llvm-readobj %t.a | FileCheck --check-prefix=MIPS %s
+; RUN: llvm-dlltool -m alpha -d %s -l %t.a
+; RUN: llvm-readobj %t.a | FileCheck --check-prefix=ALPHA %s
+; RUN: llvm-dlltool -m alpha64 -d %s -l %t.a
+; RUN: llvm-readobj %t.a | FileCheck --check-prefix=ALPHA64 %s
+; RUN: llvm-dlltool -m ppc -d %s -l %t.a
+; RUN: llvm-readobj %t.a | FileCheck --check-prefix=PPC %s
+; RUN: llvm-dlltool -m ia64 -d %s -l %t.a
+; RUN: llvm-readobj %t.a | FileCheck --check-prefix=IA64 %s
 
 LIBRARY test.dll
 EXPORTS
@@ -18,3 +28,7 @@ TestFunction
 ; ARM: Format: COFF-ARM{{$}}
 ; ARM64: Format: COFF-ARM64
 ; MIPS: Format: COFF-MIPS
+; ALPHA: Format: COFF-Alpha{{$}}
+; ALPHA64: Format: COFF-Alpha64
+; PPC: Format: COFF-PowerPC
+; IA64: Format: COFF-IA64

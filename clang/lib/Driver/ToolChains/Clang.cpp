@@ -3966,6 +3966,24 @@ static void RenderSCPOptions(const ToolChain &TC, const ArgList &Args,
                              ArgStringList &CmdArgs) {
   const llvm::Triple &EffectiveTriple = TC.getEffectiveTriple();
 
+  if (EffectiveTriple.isOSWindows() &&
+      (EffectiveTriple.getArch() == llvm::Triple::ppcle ||
+       EffectiveTriple.getArch() == llvm::Triple::mipsel ||
+       EffectiveTriple.getArch() == llvm::Triple::alpha)) {
+    // Windows guard pages require every page of a growing stack to be touched.
+    // PowerPC, MIPS, and Alpha use inline stack probes by default.
+    bool Enable = true;
+    if (const Arg *A = Args.getLastArg(options::OPT_fstack_clash_protection,
+                                       options::OPT_fno_stack_clash_protection,
+                                       options::OPT_mstack_arg_probe,
+                                       options::OPT_mno_stack_arg_probe))
+      Enable = A->getOption().matches(options::OPT_fstack_clash_protection) ||
+               A->getOption().matches(options::OPT_mstack_arg_probe);
+    if (Enable)
+      CmdArgs.push_back("-fstack-clash-protection");
+    return;
+  }
+
   if (!EffectiveTriple.isOSFreeBSD() && !EffectiveTriple.isOSLinux() &&
       !EffectiveTriple.isOSFuchsia())
     return;
@@ -9123,9 +9141,13 @@ void Clang::AddClangCLArgs(const ArgList &Args, types::ID InputType,
     CmdArgs.push_back("-fno-rtti-data");
 
   // This controls whether or not we emit stack-protector instrumentation.
-  // In MSVC, Buffer Security Check (/GS) is on by default.
+  // In MSVC, Buffer Security Check (/GS) is on by default starting with
+  // MSVC 13.0 (VS .NET 2002); older CRTs (< 13.0) predate /GS and do not
+  // provide __security_cookie / __security_check_cookie.
+  VersionTuple MSVT = getToolChain().computeMSVCVersion(nullptr, Args);
+  bool DefaultGS = MSVT.empty() || MSVT.getMajor() >= 13;
   if (!isNVPTX && Args.hasFlag(options::OPT__SLASH_GS, options::OPT__SLASH_GS_,
-                               /*Default=*/true)) {
+                               /*Default=*/DefaultGS)) {
     CmdArgs.push_back("-stack-protector");
     CmdArgs.push_back(Args.MakeArgString(Twine(LangOptions::SSPStrong)));
   }
