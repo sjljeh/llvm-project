@@ -44,6 +44,9 @@ class LLVM_LIBRARY_VISIBILITY WinException : public EHStreamer {
   /// True if we are generating exception handling on Windows for ARM64.
   bool isAArch64 = false;
 
+  /// True if we are generating exception handling on Windows for RISC-V64.
+  bool isRISCV64 = false;
+
   /// The establisher-relative offset of the /GS cookie slot when the function's
   /// unwind handler checks the cookie (__GSHandlerCheck*).
   std::optional<int> GSCookieOffset;
@@ -70,6 +73,7 @@ class LLVM_LIBRARY_VISIBILITY WinException : public EHStreamer {
   /// Win64 /GS unwind handler support.
   std::optional<int> getWin64X86GSCookieOffset(const MachineFunction &MF);
   std::optional<int> getWin64AArch64GSCookieOffset(const MachineFunction &MF);
+  std::optional<int> getWin64RISCV64GSCookieOffset(const MachineFunction &MF);
   std::optional<int> getWin64IA64GSCookieOffset(const MachineFunction &MF);
   std::optional<int> getWin64GSCookieOffset(const MachineFunction &MF);
   const MCSymbol *getWin64GSHandlerSymbol(StringRef Name);

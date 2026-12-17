@@ -4429,3 +4429,926 @@ void llvm::Win64EH::ARMUnwindEmitter::EmitUnwindInfo(MCStreamer &Streamer,
   ARMEmitUnwindInfo(Streamer, info, /* TryPacked = */ !HandlerData,
                     HandlerData);
 }
+
+//===----------------------------------------------------------------------===//
+// RISC-V 64-bit Windows Unwind Information (.pdata / .xdata)
+//===----------------------------------------------------------------------===//
+
+static uint32_t
+RISCV64CountOfUnwindCodes(ArrayRef<WinEH::Instruction> Insns) {
+  uint32_t Count = 0;
+  for (const auto &I : Insns) {
+    switch (static_cast<Win64EH::UnwindOpcodes>(I.Operation)) {
+    default:
+      llvm_unreachable("Unsupported RISC-V64 Windows unwind code");
+    case Win64EH::UOP_RV_AllocSmallC:
+    case Win64EH::UOP_RV_AllocSmall:
+    case Win64EH::UOP_RV_SetFPC:
+    case Win64EH::UOP_RV_SetFP:
+    case Win64EH::UOP_RV_SaveNextC:
+    case Win64EH::UOP_RV_SaveNext:
+    case Win64EH::UOP_RV_SSPushRA:
+    case Win64EH::UOP_RV_SSPushRAC:
+    case Win64EH::UOP_RV_Lpad:
+    case Win64EH::UOP_RV_TrapFrame:
+    case Win64EH::UOP_RV_MachineFrame:
+    case Win64EH::UOP_RV_Context:
+    case Win64EH::UOP_RV_NopC:
+    case Win64EH::UOP_RV_Nop:
+    case Win64EH::UOP_RV_End:
+    case Win64EH::UOP_RV_EndChain:
+    case Win64EH::UOP_RV_ClearUnwoundToCall:
+    case Win64EH::UOP_RV_EndRetC:
+    case Win64EH::UOP_RV_EndRet:
+      Count += 1;
+      break;
+    case Win64EH::UOP_RV_SaveRegC:
+    case Win64EH::UOP_RV_SaveReg:
+    case Win64EH::UOP_RV_SaveFRegC:
+    case Win64EH::UOP_RV_SaveFReg:
+    case Win64EH::UOP_RV_AllocMedium:
+    case Win64EH::UOP_RV_AddFP:
+    case Win64EH::UOP_RV_AllocV:
+      Count += 2;
+      break;
+    case Win64EH::UOP_RV_SaveVReg:
+      Count += 3;
+      break;
+    case Win64EH::UOP_RV_SaveRegFar:
+    case Win64EH::UOP_RV_AllocLarge:
+    case Win64EH::UOP_RV_AllocChkStk:
+      Count += 4;
+      break;
+    }
+  }
+  return Count;
+}
+
+static uint32_t RISCV64CountOfInstructions(ArrayRef<WinEH::Instruction> Insns,
+                                           bool IsProlog) {
+  uint32_t Bytes = 0;
+  for (const auto &I : Insns) {
+    switch (static_cast<Win64EH::UnwindOpcodes>(I.Operation)) {
+    default:
+      llvm_unreachable("Unsupported RISC-V64 Windows unwind code");
+    case Win64EH::UOP_RV_AllocSmallC:
+    case Win64EH::UOP_RV_SaveRegC:
+    case Win64EH::UOP_RV_SaveFRegC:
+    case Win64EH::UOP_RV_SetFPC:
+    case Win64EH::UOP_RV_SaveNextC:
+    case Win64EH::UOP_RV_SSPushRAC:
+    case Win64EH::UOP_RV_NopC:
+      Bytes += 2;
+      break;
+    case Win64EH::UOP_RV_AllocSmall:
+    case Win64EH::UOP_RV_SaveReg:
+    case Win64EH::UOP_RV_SaveFReg:
+    case Win64EH::UOP_RV_SetFP:
+    case Win64EH::UOP_RV_SaveNext:
+    case Win64EH::UOP_RV_AllocChkStk:
+    case Win64EH::UOP_RV_SSPushRA:
+    case Win64EH::UOP_RV_AllocV:
+    case Win64EH::UOP_RV_SaveVReg:
+    case Win64EH::UOP_RV_Nop:
+      Bytes += 4;
+      break;
+    case Win64EH::UOP_RV_AllocMedium:
+    case Win64EH::UOP_RV_AddFP:
+      Bytes += I.Register ? 8 : 4;
+      break;
+    case Win64EH::UOP_RV_SaveRegFar:
+      Bytes += (I.Register2 & 2) ? 12 : 8;
+      break;
+    case Win64EH::UOP_RV_AllocLarge:
+      Bytes += 8;
+      break;
+    case Win64EH::UOP_RV_Lpad:
+      Bytes += IsProlog ? 4 : 0;
+      break;
+    case Win64EH::UOP_RV_EndRetC:
+      Bytes += IsProlog ? 0 : 2;
+      break;
+    case Win64EH::UOP_RV_EndRet:
+      Bytes += IsProlog ? 0 : 4;
+      break;
+    case Win64EH::UOP_RV_TrapFrame:
+    case Win64EH::UOP_RV_MachineFrame:
+    case Win64EH::UOP_RV_Context:
+    case Win64EH::UOP_RV_End:
+    case Win64EH::UOP_RV_EndChain:
+    case Win64EH::UOP_RV_ClearUnwoundToCall:
+      break;
+    }
+  }
+  return Bytes;
+}
+
+static bool isRISCV64Terminator(const WinEH::Instruction &Inst) {
+  switch (static_cast<Win64EH::UnwindOpcodes>(Inst.Operation)) {
+  case Win64EH::UOP_RV_End:
+  case Win64EH::UOP_RV_EndChain:
+  case Win64EH::UOP_RV_EndRetC:
+  case Win64EH::UOP_RV_EndRet:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static void RISCV64EmitUnwindCode(MCStreamer &Streamer,
+                                  const WinEH::Instruction &Inst) {
+  using namespace Win64EH::RISCV64;
+  switch (static_cast<Win64EH::UnwindOpcodes>(Inst.Operation)) {
+  default:
+    llvm_unreachable("Unsupported RISC-V64 Windows unwind code");
+  case Win64EH::UOP_RV_AllocSmallC: {
+    assert(Inst.Offset >= 16 && Inst.Offset <= 512 && (Inst.Offset % 16) == 0);
+    uint8_t B = OP_ALLOC_S_C_BASE | (((Inst.Offset / 16) - 1) & 0x1F);
+    Streamer.emitInt8(B);
+    break;
+  }
+  case Win64EH::UOP_RV_AllocSmall: {
+    assert(Inst.Offset >= 16 && Inst.Offset <= 512 && (Inst.Offset % 16) == 0);
+    uint8_t B = OP_ALLOC_S_BASE | (((Inst.Offset / 16) - 1) & 0x1F);
+    Streamer.emitInt8(B);
+    break;
+  }
+  case Win64EH::UOP_RV_SaveRegC: {
+    assert(Inst.Register <= 12 && (Inst.Offset % 8) == 0 &&
+           (Inst.Offset / 8) <= 63);
+    Streamer.emitInt8(OP_SAVE_REG_C_BASE | (Inst.Register & 0x0F));
+    Streamer.emitInt8((Inst.Offset / 8) & 0xFF);
+    break;
+  }
+  case Win64EH::UOP_RV_SaveReg: {
+    assert(Inst.Register <= 12 && (Inst.Offset % 8) == 0 &&
+           (Inst.Offset / 8) <= 255);
+    Streamer.emitInt8(OP_SAVE_REG_BASE | (Inst.Register & 0x0F));
+    Streamer.emitInt8((Inst.Offset / 8) & 0xFF);
+    break;
+  }
+  case Win64EH::UOP_RV_SaveFRegC: {
+    assert(Inst.Register <= 11 && (Inst.Offset % 8) == 0 &&
+           (Inst.Offset / 8) <= 63);
+    Streamer.emitInt8(OP_SAVE_FREG_C_BASE | (Inst.Register & 0x0F));
+    Streamer.emitInt8((Inst.Offset / 8) & 0xFF);
+    break;
+  }
+  case Win64EH::UOP_RV_SaveFReg: {
+    assert(Inst.Register <= 11 && (Inst.Offset % 8) == 0 &&
+           (Inst.Offset / 8) <= 255);
+    Streamer.emitInt8(OP_SAVE_FREG_BASE | (Inst.Register & 0x0F));
+    Streamer.emitInt8((Inst.Offset / 8) & 0xFF);
+    break;
+  }
+  case Win64EH::UOP_RV_AllocMedium: {
+    assert((Inst.Offset % 16) == 0 && (Inst.Offset / 16) <= 0x7FF);
+    uint32_t Scaled = Inst.Offset / 16;
+    uint8_t WideBit = Inst.Register ? 0x08 : 0x00;
+    Streamer.emitInt8(OP_ALLOC_M_BASE | WideBit | ((Scaled >> 8) & 0x07));
+    Streamer.emitInt8(Scaled & 0xFF);
+    break;
+  }
+  case Win64EH::UOP_RV_AddFP: {
+    assert((Inst.Offset % 8) == 0 && (Inst.Offset / 8) <= 0x7FF);
+    uint32_t Scaled = Inst.Offset / 8;
+    uint8_t WideBit = Inst.Register ? 0x08 : 0x00;
+    Streamer.emitInt8(OP_ADD_FP_BASE | WideBit | ((Scaled >> 8) & 0x07));
+    Streamer.emitInt8(Scaled & 0xFF);
+    break;
+  }
+  case Win64EH::UOP_RV_SetFPC:
+    Streamer.emitInt8(OP_SET_FP_C);
+    break;
+  case Win64EH::UOP_RV_SetFP:
+    Streamer.emitInt8(OP_SET_FP);
+    break;
+  case Win64EH::UOP_RV_SaveNextC:
+    Streamer.emitInt8(OP_SAVE_NEXT_C);
+    break;
+  case Win64EH::UOP_RV_SaveNext:
+    Streamer.emitInt8(OP_SAVE_NEXT);
+    break;
+  case Win64EH::UOP_RV_SaveRegFar: {
+    assert((Inst.Offset % 8) == 0 && (Inst.Offset / 8) <= 0xFFFF);
+    uint8_t WideBit = (Inst.Register2 & 2) ? 0x80 : 0x00;
+    uint8_t FPBit = (Inst.Register2 & 1) ? 0x40 : 0x00;
+    uint16_t Scaled = static_cast<uint16_t>(Inst.Offset / 8);
+    Streamer.emitInt8(OP_SAVE_REG_FAR);
+    Streamer.emitInt8(WideBit | FPBit | (Inst.Register & 0x1F));
+    Streamer.emitInt8(Scaled & 0xFF);
+    Streamer.emitInt8((Scaled >> 8) & 0xFF);
+    break;
+  }
+  case Win64EH::UOP_RV_AllocLarge: {
+    assert((Inst.Offset % 16) == 0 && (Inst.Offset / 16) <= 0xFFFFFF);
+    uint32_t Scaled = Inst.Offset / 16;
+    Streamer.emitInt8(OP_ALLOC_L);
+    Streamer.emitInt8(Scaled & 0xFF);
+    Streamer.emitInt8((Scaled >> 8) & 0xFF);
+    Streamer.emitInt8((Scaled >> 16) & 0xFF);
+    break;
+  }
+  case Win64EH::UOP_RV_AllocChkStk: {
+    assert((Inst.Offset % 16) == 0 && (Inst.Offset / 16) <= 0xFFFFFF);
+    uint32_t Scaled = Inst.Offset / 16;
+    Streamer.emitInt8(OP_ALLOC_CHKSTK);
+    Streamer.emitInt8(Scaled & 0xFF);
+    Streamer.emitInt8((Scaled >> 8) & 0xFF);
+    Streamer.emitInt8((Scaled >> 16) & 0xFF);
+    break;
+  }
+  case Win64EH::UOP_RV_SSPushRA:
+    Streamer.emitInt8(OP_SSPUSH_RA);
+    break;
+  case Win64EH::UOP_RV_SSPushRAC:
+    Streamer.emitInt8(OP_SSPUSH_RA_C);
+    break;
+  case Win64EH::UOP_RV_Lpad:
+    Streamer.emitInt8(OP_LPAD);
+    break;
+  case Win64EH::UOP_RV_AllocV:
+    assert(Inst.Offset <= 0xFF);
+    Streamer.emitInt8(OP_ALLOC_V);
+    Streamer.emitInt8(Inst.Offset & 0xFF);
+    break;
+  case Win64EH::UOP_RV_SaveVReg:
+    assert(Inst.Register <= 31 && Inst.Register2 <= 3 && Inst.Offset <= 0xFF);
+    Streamer.emitInt8(OP_SAVE_VREG);
+    Streamer.emitInt8(((Inst.Register2 & 0x03) << 6) | (Inst.Register & 0x1F));
+    Streamer.emitInt8(Inst.Offset & 0xFF);
+    break;
+  case Win64EH::UOP_RV_TrapFrame:
+    Streamer.emitInt8(OP_TRAP_FRAME);
+    break;
+  case Win64EH::UOP_RV_MachineFrame:
+    Streamer.emitInt8(OP_MACHINE_FRAME);
+    break;
+  case Win64EH::UOP_RV_Context:
+    Streamer.emitInt8(OP_CONTEXT);
+    break;
+  case Win64EH::UOP_RV_NopC:
+    Streamer.emitInt8(OP_NOP_C);
+    break;
+  case Win64EH::UOP_RV_Nop:
+    Streamer.emitInt8(OP_NOP);
+    break;
+  case Win64EH::UOP_RV_End:
+    Streamer.emitInt8(OP_END);
+    break;
+  case Win64EH::UOP_RV_EndChain:
+    Streamer.emitInt8(OP_END_CHAIN);
+    break;
+  case Win64EH::UOP_RV_ClearUnwoundToCall:
+    Streamer.emitInt8(OP_CLEAR_UNWOUND_TO_CALL);
+    break;
+  case Win64EH::UOP_RV_EndRetC:
+    Streamer.emitInt8(OP_END_RET_C);
+    break;
+  case Win64EH::UOP_RV_EndRet:
+    Streamer.emitInt8(OP_END_RET);
+    break;
+  }
+}
+
+static void checkRISCV64Instructions(MCStreamer &Streamer,
+                                     ArrayRef<WinEH::Instruction> Insns,
+                                     const MCSymbol *Begin, const MCSymbol *End,
+                                     StringRef Name, bool IsProlog) {
+  std::optional<int64_t> ActualBytes =
+      GetOptionalAbsDifference(Streamer, End, Begin);
+  if (!ActualBytes)
+    return;
+  uint32_t ExpectedBytes = RISCV64CountOfInstructions(Insns, IsProlog);
+  if (*ActualBytes != static_cast<int64_t>(ExpectedBytes)) {
+    Streamer.getContext().reportError(
+        SMLoc(), Twine(IsProlog ? "Prologue" : "Epilogue") + " in " + Name +
+                     " has " + Twine(*ActualBytes) +
+                     " bytes, but unwind codes describe " +
+                     Twine(ExpectedBytes) + " bytes");
+  }
+}
+
+static bool tryRISCV64PackedUnwind(MCStreamer &Streamer, WinEH::FrameInfo *Info,
+                                   uint32_t FuncLength) {
+  using namespace Win64EH::RISCV64;
+  if (Info->ExceptionHandler || FuncLength > 0xFFF ||
+      Info->EpilogMap.size() > 1)
+    return false;
+
+  const auto &Prolog = Info->Instructions;
+  if (Prolog.empty() || Prolog.front().Operation != Win64EH::UOP_RV_End)
+    return false;
+
+  bool HasEpilog = !Info->EpilogMap.empty();
+  if (HasEpilog) {
+    auto EpIt = Info->EpilogMap.begin();
+    std::optional<int64_t> EpEndDiff = GetOptionalAbsDifference(
+        Streamer, Info->FuncletOrFuncEnd, EpIt->second.End);
+    if (!EpEndDiff || *EpEndDiff != 0)
+      return false;
+  }
+
+  size_t Idx = 1;
+  bool HasZicfiss = false;
+  if (Idx < Prolog.size() &&
+      Prolog[Idx].Operation == Win64EH::UOP_RV_SSPushRAC) {
+    HasZicfiss = true;
+    ++Idx;
+  }
+
+  uint32_t FrameBytes = 0;
+  if (Idx < Prolog.size()) {
+    auto Op = static_cast<Win64EH::UnwindOpcodes>(Prolog[Idx].Operation);
+    if (Op == Win64EH::UOP_RV_AllocSmallC && Prolog[Idx].Offset >= 16 &&
+        Prolog[Idx].Offset <= 512 && (Prolog[Idx].Offset % 16) == 0) {
+      FrameBytes = Prolog[Idx].Offset;
+      ++Idx;
+    } else if (Op == Win64EH::UOP_RV_AllocMedium && Prolog[Idx].Register == 0 &&
+               Prolog[Idx].Offset >= 528 && Prolog[Idx].Offset <= 2032 &&
+               (Prolog[Idx].Offset % 16) == 0) {
+      FrameBytes = Prolog[Idx].Offset;
+      ++Idx;
+    }
+  }
+  if (FrameBytes > 2032 || (FrameBytes % 16) != 0)
+    return false;
+
+  auto IsCanonicalFRegSave = [](const WinEH::Instruction &I, unsigned FIdx,
+                                uint32_t ExpectedOff) -> bool {
+    if (I.Register != FIdx || I.Offset != ExpectedOff)
+      return false;
+    auto ExpectedOp = ExpectedOff <= 504 ? Win64EH::UOP_RV_SaveFRegC
+                                         : Win64EH::UOP_RV_SaveFReg;
+    return I.Operation == ExpectedOp;
+  };
+  auto IsCanonicalIntRegSave = [](const WinEH::Instruction &I, unsigned RIdx,
+                                  uint32_t ExpectedOff) -> bool {
+    if (I.Register != RIdx || I.Offset != ExpectedOff)
+      return false;
+    auto ExpectedOp = ExpectedOff <= 504 ? Win64EH::UOP_RV_SaveRegC
+                                         : Win64EH::UOP_RV_SaveReg;
+    return I.Operation == ExpectedOp;
+  };
+
+  // Scan FP saves (fs0..fs(RegF-1)), then int saves (s1..s(RegI)), then fp/ra.
+  uint32_t RegF = 0;
+  while (Idx < Prolog.size() &&
+         (Prolog[Idx].Operation == Win64EH::UOP_RV_SaveFRegC ||
+          Prolog[Idx].Operation == Win64EH::UOP_RV_SaveFReg)) {
+    if (RegF >= 12 || Prolog[Idx].Register != RegF)
+      return false;
+    ++RegF;
+    ++Idx;
+  }
+
+  uint32_t RegI = 0;
+  while (Idx < Prolog.size() &&
+         (Prolog[Idx].Operation == Win64EH::UOP_RV_SaveRegC ||
+          Prolog[Idx].Operation == Win64EH::UOP_RV_SaveReg) &&
+         Prolog[Idx].Register >= 2) {
+    if (RegI >= 11 || Prolog[Idx].Register != RegI + 2)
+      return false;
+    ++RegI;
+    ++Idx;
+  }
+
+  bool HasFP = false;
+  if (Idx < Prolog.size() &&
+      (Prolog[Idx].Operation == Win64EH::UOP_RV_SaveRegC ||
+       Prolog[Idx].Operation == Win64EH::UOP_RV_SaveReg) &&
+      Prolog[Idx].Register == 1) {
+    HasFP = true;
+    ++Idx;
+  }
+
+  bool HasRA = false;
+  if (Idx < Prolog.size() &&
+      (Prolog[Idx].Operation == Win64EH::UOP_RV_SaveRegC ||
+       Prolog[Idx].Operation == Win64EH::UOP_RV_SaveReg) &&
+      Prolog[Idx].Register == 0) {
+    HasRA = true;
+    ++Idx;
+  }
+
+  uint32_t CR = 0;
+  if (!HasRA && !HasFP && !HasZicfiss)
+    CR = CR_Leaf;
+  else if (HasRA && !HasFP && !HasZicfiss)
+    CR = CR_SaveRA;
+  else if (HasRA && HasFP && HasZicfiss)
+    CR = CR_ChainedZicfiss;
+  else if (HasRA && HasFP && !HasZicfiss)
+    CR = CR_Chained;
+  else
+    return false;
+
+  // Optional variadic homing of a0..a7 (8 NOP_C/NOP stores at [Top..N-8]).
+  uint32_t H = 0;
+  if (FrameBytes >= 64 && Idx + 8 <= Prolog.size()) {
+    bool MatchesHoming = true;
+    uint32_t HomeBase = FrameBytes - 64;
+    for (unsigned I = 0; I < 8; ++I) {
+      uint32_t Off = HomeBase + I * 8;
+      auto ExpectedOp = Off <= 504 ? Win64EH::UOP_RV_NopC : Win64EH::UOP_RV_Nop;
+      if (Prolog[Idx + I].Operation != ExpectedOp) {
+        MatchesHoming = false;
+        break;
+      }
+    }
+    if (MatchesHoming) {
+      H = 1;
+      Idx += 8;
+    }
+  }
+
+  int64_t Top = static_cast<int64_t>(FrameBytes) - (H ? 64 : 0);
+  int64_t FrameRecSize = (CR == CR_Leaf) ? 0 : (CR == CR_SaveRA) ? 8 : 16;
+  int64_t SaveBase = Top - FrameRecSize - 8 * static_cast<int64_t>(RegI + RegF);
+  if (SaveBase < 0)
+    return false;
+
+  // Verify exact canonical ascending offsets and shortest-legal encodings.
+  size_t SaveCheckIdx = 1 + (HasZicfiss ? 1 : 0) + (FrameBytes > 0 ? 1 : 0);
+  for (unsigned I = 0; I < RegF; ++I) {
+    uint32_t ExpectedOff = static_cast<uint32_t>(SaveBase + I * 8);
+    if (!IsCanonicalFRegSave(Prolog[SaveCheckIdx++], I, ExpectedOff))
+      return false;
+  }
+  for (unsigned I = 0; I < RegI; ++I) {
+    uint32_t ExpectedOff = static_cast<uint32_t>(SaveBase + (RegF + I) * 8);
+    if (!IsCanonicalIntRegSave(Prolog[SaveCheckIdx++], I + 2, ExpectedOff))
+      return false;
+  }
+  if (HasFP) {
+    if (!IsCanonicalIntRegSave(Prolog[SaveCheckIdx++], 1,
+                               static_cast<uint32_t>(Top - 16)))
+      return false;
+  }
+  if (HasRA) {
+    if (!IsCanonicalIntRegSave(Prolog[SaveCheckIdx++], 0,
+                               static_cast<uint32_t>(Top - 8)))
+      return false;
+  }
+
+  // Verify frame pointer setup iff CR == 10 or 11.
+  if (CR == CR_Chained || CR == CR_ChainedZicfiss) {
+    if (Idx >= Prolog.size())
+      return false;
+    uint32_t FPOffset = static_cast<uint32_t>(Top - 16);
+    if (FPOffset == 0) {
+      if (Prolog[Idx].Operation != Win64EH::UOP_RV_SetFPC)
+        return false;
+    } else {
+      if (Prolog[Idx].Operation != Win64EH::UOP_RV_AddFP ||
+          Prolog[Idx].Register != 0 || Prolog[Idx].Offset != FPOffset)
+        return false;
+    }
+    ++Idx;
+  }
+
+  if (Idx != Prolog.size())
+    return false;
+
+  // Verify canonical epilogue mirror when Flag == 0b01.
+  if (HasEpilog) {
+    const auto &Epilog = Info->EpilogMap.begin()->second.Instructions;
+    SmallVector<WinEH::Instruction, 16> Expected;
+    if (HasRA) {
+      uint32_t Off = static_cast<uint32_t>(Top - 8);
+      Expected.emplace_back(
+          Off <= 504 ? Win64EH::UOP_RV_SaveRegC : Win64EH::UOP_RV_SaveReg,
+          nullptr, 0, Off);
+    }
+    if (HasFP) {
+      uint32_t Off = static_cast<uint32_t>(Top - 16);
+      Expected.emplace_back(
+          Off <= 504 ? Win64EH::UOP_RV_SaveRegC : Win64EH::UOP_RV_SaveReg,
+          nullptr, 1, Off);
+    }
+    for (int I = static_cast<int>(RegI) - 1; I >= 0; --I) {
+      uint32_t Off = static_cast<uint32_t>(SaveBase + (RegF + I) * 8);
+      Expected.emplace_back(
+          Off <= 504 ? Win64EH::UOP_RV_SaveRegC : Win64EH::UOP_RV_SaveReg,
+          nullptr, I + 2, Off);
+    }
+    for (int I = static_cast<int>(RegF) - 1; I >= 0; --I) {
+      uint32_t Off = static_cast<uint32_t>(SaveBase + I * 8);
+      Expected.emplace_back(
+          Off <= 504 ? Win64EH::UOP_RV_SaveFRegC : Win64EH::UOP_RV_SaveFReg,
+          nullptr, I, Off);
+    }
+    if (FrameBytes > 0) {
+      if (FrameBytes <= 496)
+        Expected.emplace_back(Win64EH::UOP_RV_AllocSmallC, nullptr, -1,
+                              FrameBytes);
+      else if (FrameBytes == 512)
+        Expected.emplace_back(Win64EH::UOP_RV_AllocSmall, nullptr, -1,
+                              FrameBytes);
+      else
+        Expected.emplace_back(Win64EH::UOP_RV_AllocMedium, nullptr, 0,
+                              FrameBytes);
+    }
+    if (CR == CR_ChainedZicfiss)
+      Expected.emplace_back(Win64EH::UOP_RV_SSPushRAC, nullptr, -1, 0);
+    Expected.emplace_back(Win64EH::UOP_RV_EndRetC, nullptr, -1, 0);
+
+    if (Epilog.size() != Expected.size())
+      return false;
+    for (size_t I = 0; I < Expected.size(); ++I)
+      if (Epilog[I] != Expected[I])
+        return false;
+  }
+
+  uint32_t Flag = HasEpilog ? PF_Packed : PF_PackedFragment;
+  uint32_t FrameSizeUnits = FrameBytes / 16;
+  Info->PackedInfo = (FrameSizeUnits << 25) | (CR << 23) | (H << 22) |
+                     (RegF << 18) | (RegI << 14) | ((FuncLength & 0xFFF) << 2) |
+                     Flag;
+  return true;
+}
+
+static int getRISCV64OffsetInProlog(ArrayRef<WinEH::Instruction> Prolog,
+                                    ArrayRef<WinEH::Instruction> Epilog,
+                                    bool CanTweakProlog) {
+  if (Epilog.empty() || Epilog.size() > Prolog.size())
+    return -1;
+
+  // Prolog[0] is the terminator (emitted last in reverse order);
+  // Prolog[1..N-1] are the prologue ops in forward execution order.
+  // Epilog[0..M-2] are epilogue ops in forward execution order;
+  // Epilog[M-1] is the epilogue terminator.
+  const WinEH::Instruction &PrologTerm = Prolog.front();
+  const WinEH::Instruction &EpilogTerm = Epilog.back();
+  bool TermMatches = (PrologTerm == EpilogTerm);
+  if (!TermMatches) {
+    if (!CanTweakProlog || PrologTerm.Operation != Win64EH::UOP_RV_End ||
+        (EpilogTerm.Operation != Win64EH::UOP_RV_EndRetC &&
+         EpilogTerm.Operation != Win64EH::UOP_RV_EndRet))
+      return -1;
+  }
+
+  size_t M = Epilog.size();
+  for (size_t K = 0; K + 1 < M; ++K) {
+    if (Epilog[K] != Prolog[M - 1 - K])
+      return -1;
+  }
+
+  // Offset into the reversed prologue code stream is the byte size of all
+  // prologue ops before Prolog[M-1] (i.e. Prolog[M .. Prolog.size()-1]).
+  uint32_t Offset = 0;
+  for (size_t I = M; I < Prolog.size(); ++I)
+    Offset += RISCV64CountOfUnwindCodes(Prolog.slice(I, 1));
+  return static_cast<int>(Offset);
+}
+
+static void RISCV64EmitUnwindInfo(
+    MCStreamer &Streamer, WinEH::FrameInfo *Info, bool TryPacked = true,
+    bool HandlerData = false,
+    const DenseMap<const MCSymbol *, MCSymbol *> *ParentPDataSyms = nullptr) {
+  if (Info->Symbol)
+    return;
+  if (Info->empty()) {
+    Info->EmitAttempted = true;
+    return;
+  }
+  if (Info->EmitAttempted) {
+    Streamer.getContext().reportError(
+        SMLoc(), "Earlier .seh_handlerdata for " + Info->Function->getName() +
+                     " skipped due to no unwind info at the time");
+    return;
+  }
+
+  MCContext &Context = Streamer.getContext();
+  MCSymbol *Label = Context.createTempSymbol();
+  Info->Symbol = Label;
+
+  if (!Info->PrologEnd)
+    Context.reportError(SMLoc(), "Prologue in " + Info->Function->getName() +
+                                     " not correctly terminated");
+
+  if (Info->PrologEnd && !Info->Fragment)
+    checkRISCV64Instructions(Streamer, Info->Instructions, Info->Begin,
+                             Info->PrologEnd, Info->Function->getName(),
+                             /*IsProlog=*/true);
+
+  for (auto &I : Info->EpilogMap) {
+    MCSymbol *EpilogStart = I.first;
+    auto &Epilog = I.second;
+    for (const WinEH::Instruction &Inst : Epilog.Instructions) {
+      if (Inst.Operation == Win64EH::UOP_RV_AllocSmallC && Inst.Offset > 496) {
+        Context.reportError(
+            SMLoc(), "Illegal epilogue ALLOC_S_C size " + Twine(Inst.Offset) +
+                         " in " + Info->Function->getName() +
+                         " (maximum epilogue c.addi16sp size is 496)");
+      }
+    }
+    checkRISCV64Instructions(Streamer, Epilog.Instructions, EpilogStart,
+                             Epilog.End, Info->Function->getName(),
+                             /*IsProlog=*/false);
+    if (Epilog.Instructions.empty() ||
+        !isRISCV64Terminator(Epilog.Instructions.back()))
+      Context.reportError(SMLoc(), "Epilogue in " + Info->Function->getName() +
+                                       " not correctly terminated");
+  }
+
+  std::optional<int64_t> RawFuncLength;
+  const MCExpr *FuncLengthExpr = nullptr;
+  if (!Info->FuncletOrFuncEnd) {
+    report_fatal_error("FuncletOrFuncEnd not set");
+  } else {
+    RawFuncLength =
+        GetOptionalAbsDifference(Streamer, Info->FuncletOrFuncEnd, Info->Begin);
+    if (!RawFuncLength)
+      FuncLengthExpr =
+          GetSubDivExpr(Streamer, Info->FuncletOrFuncEnd, Info->Begin, 2);
+  }
+  if (RawFuncLength && (*RawFuncLength < 0 || *RawFuncLength > 0x7FFFE)) {
+    Info->Symbol = nullptr;
+    Info->EmitAttempted = true;
+    Context.reportError(SMLoc(), "Function " + Info->Function->getName() +
+                                     " length (" + Twine(*RawFuncLength) +
+                                     " bytes) exceeds maximum RISC-V64 SEH "
+                                     "unwind record size of 524286 bytes");
+    return;
+  }
+  uint32_t FuncLength = RawFuncLength ? static_cast<uint32_t>(*RawFuncLength / 2)
+                                      : 0;
+
+  const bool HasHandler = Info->ExceptionHandler != nullptr;
+  if (!HasHandler && RawFuncLength && FuncLength <= 0xFFF && TryPacked) {
+    if (tryRISCV64PackedUnwind(Streamer, Info, FuncLength))
+      return;
+  }
+
+  MCSection *XData = Streamer.getAssociatedXDataSection(Info->TextSection);
+  Streamer.switchSection(XData);
+  Streamer.emitValueToAlignment(Align(4));
+  Streamer.emitLabel(Label);
+
+  uint32_t PrologCodeBytes = RISCV64CountOfUnwindCodes(Info->Instructions);
+  uint32_t TotalCodeBytes = PrologCodeBytes;
+
+  MapVector<MCSymbol *, uint32_t> EpilogInfo;
+  std::vector<MCSymbol *> AddedEpilogs;
+  bool CanTweakProlog = true;
+
+  for (auto &I : Info->EpilogMap) {
+    MCSymbol *EpilogStart = I.first;
+    auto &EpilogInstrs = I.second.Instructions;
+    uint32_t CodeBytes = RISCV64CountOfUnwindCodes(EpilogInstrs);
+
+    MCSymbol *MatchingEpilog =
+        FindMatchingEpilog(EpilogInstrs, AddedEpilogs, Info);
+    int PrologOffset;
+    if (MatchingEpilog) {
+      assert(EpilogInfo.contains(MatchingEpilog) &&
+             "Duplicate epilog not found");
+      EpilogInfo[EpilogStart] = EpilogInfo.lookup(MatchingEpilog);
+      EpilogInstrs.clear();
+    } else if ((PrologOffset = getRISCV64OffsetInProlog(
+                    Info->Instructions, EpilogInstrs, CanTweakProlog)) >= 0) {
+      if (CanTweakProlog &&
+          Info->Instructions.front().Operation == Win64EH::UOP_RV_End &&
+          (EpilogInstrs.back().Operation == Win64EH::UOP_RV_EndRetC ||
+           EpilogInstrs.back().Operation == Win64EH::UOP_RV_EndRet)) {
+        Info->Instructions.front() = EpilogInstrs.back();
+        CanTweakProlog = false;
+      }
+      EpilogInfo[EpilogStart] = static_cast<uint32_t>(PrologOffset);
+      EpilogInstrs.clear();
+    } else {
+      EpilogInfo[EpilogStart] = TotalCodeBytes;
+      TotalCodeBytes += CodeBytes;
+      AddedEpilogs.push_back(EpilogStart);
+    }
+  }
+
+  uint32_t CodeWords = (TotalCodeBytes + 3) / 4;
+
+  // Pack single epilog into header (E=1) iff there is exactly 1 epilog at the
+  // very end of the function, its start index fits in 5 bits (<= 31), and
+  // CodeWords fits in 5 bits (<= 31).
+  int PackedEpilogIndex = -1;
+  if (Info->EpilogMap.size() == 1 && CodeWords <= 31) {
+    auto EpIt = Info->EpilogMap.begin();
+    std::optional<int64_t> EpEndDiff = GetOptionalAbsDifference(
+        Streamer, Info->FuncletOrFuncEnd, EpIt->second.End);
+    uint32_t EpStartIdx = EpilogInfo.lookup(EpIt->first);
+    if (EpEndDiff && *EpEndDiff == 0 && EpStartIdx <= 31)
+      PackedEpilogIndex = static_cast<int>(EpStartIdx);
+  }
+
+  uint32_t EpilogCount =
+      PackedEpilogIndex >= 0 ? static_cast<uint32_t>(PackedEpilogIndex)
+                             : static_cast<uint32_t>(Info->EpilogMap.size());
+  bool ExtensionWord =
+      PackedEpilogIndex < 0 && (EpilogCount > 31 || CodeWords > 31);
+
+  // Header Word:
+  //   [17:0]  FunctionLength/2
+  //   [19:18] Vers = 0
+  //   [20]    X (Exception Handler RVA present)
+  //   [21]    E (Single epilog packed in header)
+  //   [26:22] EpilogCount (or EpilogStartIndex if E=1)
+  //   [31:27] CodeWords
+  uint32_t Header = 0;
+  if (!ExtensionWord) {
+    Header |= (EpilogCount & 0x1F) << 22;
+    Header |= (CodeWords & 0x1F) << 27;
+  }
+  if (HasHandler)
+    Header |= 1u << 20;
+  if (PackedEpilogIndex >= 0)
+    Header |= 1u << 21;
+
+  if (RawFuncLength) {
+    Header |= FuncLength & 0x3FFFF;
+    Streamer.emitInt32(Header);
+  } else {
+    Streamer.emitValue(
+        MCBinaryExpr::createOr(FuncLengthExpr,
+                               MCConstantExpr::create(Header, Context),
+                               Context),
+        4);
+  }
+
+  // Optional Extended Header Word:
+  //   [15:0]  ExtendedEpilogCount
+  //   [23:16] ExtendedCodeWords
+  //   [31:24] Reserved = 0
+  if (ExtensionWord) {
+    if (CodeWords > 0xFF || EpilogCount > 0xFFFF)
+      report_fatal_error("RISC-V64 SEH unwind data exceeds extended header");
+    uint32_t ExtHeader =
+        ((CodeWords & 0xFF) << 16) | (EpilogCount & 0xFFFF);
+    Streamer.emitInt32(ExtHeader);
+  }
+
+  // Epilog Scope Array (iff E == 0):
+  //   [17:0]  EpilogStartOffset/2
+  //   [21:18] Reserved = 0
+  //   [31:22] EpilogStartIndex
+  if (PackedEpilogIndex < 0) {
+    for (auto &I : EpilogInfo) {
+      MCSymbol *EpilogStart = I.first;
+      uint32_t EpilogIndex = I.second;
+      std::optional<int64_t> MaybeEpilogOffset =
+          GetOptionalAbsDifference(Streamer, EpilogStart, Info->Begin);
+      uint32_t ScopeHi = (EpilogIndex & 0x3FF) << 22;
+      if (MaybeEpilogOffset) {
+        if (*MaybeEpilogOffset < 0 || *MaybeEpilogOffset > 0x7FFFE) {
+          Context.reportError(SMLoc(),
+                              "Epilogue offset in " +
+                                  Info->Function->getName() + " (" +
+                                  Twine(*MaybeEpilogOffset) +
+                                  " bytes) exceeds maximum RISC-V64 SEH "
+                                  "epilogue offset of 524286 bytes");
+          continue;
+        }
+        uint32_t EpilogOffset = static_cast<uint32_t>(*MaybeEpilogOffset / 2);
+        Streamer.emitInt32((EpilogOffset & 0x3FFFF) | ScopeHi);
+      } else {
+        const MCExpr *OffsetExpr =
+            GetSubDivExpr(Streamer, EpilogStart, Info->Begin, 2);
+        Streamer.emitValue(
+            MCBinaryExpr::createOr(OffsetExpr,
+                                   MCConstantExpr::create(ScopeHi, Context),
+                                   Context),
+            4);
+      }
+    }
+  }
+
+  // Track optional END_CHAIN parent symbol before popping Info->Instructions.
+  const MCSymbol *ChainParentSym = nullptr;
+  bool HasEndChain = false;
+  for (const WinEH::Instruction &Inst : Info->Instructions) {
+    if (Inst.Operation == Win64EH::UOP_RV_EndChain) {
+      HasEndChain = true;
+      if (Inst.Label)
+        ChainParentSym = Inst.Label;
+    }
+  }
+
+  // Emit prolog unwind codes in reverse order (body-to-entry).
+  for (const WinEH::Instruction &Inst : llvm::reverse(Info->Instructions))
+    RISCV64EmitUnwindCode(Streamer, Inst);
+  Info->Instructions.clear();
+
+  // Emit non-shared epilog unwind codes in forward order (body-to-return).
+  for (auto &I : Info->EpilogMap) {
+    for (const WinEH::Instruction &Inst : I.second.Instructions)
+      RISCV64EmitUnwindCode(Streamer, Inst);
+    I.second.Instructions.clear();
+  }
+
+  // Pad unwind code stream to 4-byte boundary with END (0xE5).
+  uint32_t PadBytes = CodeWords * 4 - TotalCodeBytes;
+  for (uint32_t I = 0; I < PadBytes; ++I)
+    Streamer.emitInt8(Win64EH::RISCV64::OP_END);
+
+  if (HasHandler) {
+    Streamer.emitValue(
+        MCSymbolRefExpr::create(Info->ExceptionHandler,
+                                MCSymbolRefExpr::VK_COFF_IMGREL32, Context),
+        4);
+  } else if (HasEndChain && ChainParentSym) {
+    const MCSymbol *TargetSym = ChainParentSym;
+    if (ParentPDataSyms) {
+      if (auto It = ParentPDataSyms->find(ChainParentSym);
+          It != ParentPDataSyms->end())
+        TargetSym = It->second;
+    }
+    Streamer.emitValue(
+        MCSymbolRefExpr::create(TargetSym, MCSymbolRefExpr::VK_COFF_IMGREL32,
+                                Context),
+        4);
+  }
+}
+
+static void RISCV64EmitRuntimeFunction(MCStreamer &Streamer,
+                                       const WinEH::FrameInfo *Info,
+                                       MCSymbol *PDataLabel = nullptr) {
+  MCContext &Context = Streamer.getContext();
+  Streamer.emitValueToAlignment(Align(4));
+  if (PDataLabel)
+    Streamer.emitLabel(PDataLabel);
+  EmitSymbolRefWithOfs(Streamer, Info->Begin, Info->Begin);
+  if (Info->PackedInfo)
+    Streamer.emitInt32(Info->PackedInfo);
+  else
+    Streamer.emitValue(
+        MCSymbolRefExpr::create(Info->Symbol, MCSymbolRefExpr::VK_COFF_IMGREL32,
+                                Context),
+        4);
+}
+
+void llvm::Win64EH::RISCV64UnwindEmitter::Emit(MCStreamer &Streamer) const {
+  MCContext &Context = Streamer.getContext();
+  // Map parent function/begin symbols referenced by .seh_end_chain to labels
+  // placed on their corresponding .pdata RUNTIME_FUNCTION entries so END_CHAIN
+  // emits the parent .pdata RVA per Spec §5.2/§5.4 (not the parent code RVA).
+  DenseMap<const MCSymbol *, MCSymbol *> ParentPDataSyms;
+  DenseMap<const WinEH::FrameInfo *, MCSymbol *> FramePDataLabels;
+  for (const auto &CFI : Streamer.getWinFrameInfos()) {
+    const WinEH::FrameInfo *Info = CFI.get();
+    for (const WinEH::Instruction &Inst : Info->Instructions) {
+      if (Inst.Operation != Win64EH::UOP_RV_EndChain || !Inst.Label)
+        continue;
+      if (ParentPDataSyms.contains(Inst.Label))
+        continue;
+      for (const auto &ParentCFI : Streamer.getWinFrameInfos()) {
+        const WinEH::FrameInfo *ParentInfo = ParentCFI.get();
+        if (ParentInfo->Function == Inst.Label ||
+            ParentInfo->Begin == Inst.Label) {
+          MCSymbol *PDataSym = FramePDataLabels.lookup(ParentInfo);
+          if (!PDataSym) {
+            PDataSym = Context.createTempSymbol();
+            FramePDataLabels[ParentInfo] = PDataSym;
+          }
+          ParentPDataSyms[Inst.Label] = PDataSym;
+          break;
+        }
+      }
+    }
+  }
+
+  for (const auto &CFI : Streamer.getWinFrameInfos()) {
+    WinEH::FrameInfo *Info = CFI.get();
+    if (Info->empty() || Info->EmitAttempted)
+      continue;
+    RISCV64EmitUnwindInfo(Streamer, Info, /*TryPacked=*/true,
+                          /*HandlerData=*/false, &ParentPDataSyms);
+  }
+
+  for (const auto &CFI : Streamer.getWinFrameInfos()) {
+    WinEH::FrameInfo *Info = CFI.get();
+    if (!Info->Symbol)
+      continue;
+    MCSection *PData = Streamer.getAssociatedPDataSection(CFI->TextSection);
+    Streamer.switchSection(PData);
+    RISCV64EmitRuntimeFunction(Streamer, Info, FramePDataLabels.lookup(Info));
+  }
+}
+
+void llvm::Win64EH::RISCV64UnwindEmitter::EmitUnwindInfo(
+    MCStreamer &Streamer, WinEH::FrameInfo *Info, bool HandlerData) const {
+  if (!Info->FuncletOrFuncEnd) {
+    Streamer.switchSection(Info->TextSection);
+    Info->FuncletOrFuncEnd = Streamer.emitCFILabel();
+  }
+  // Defer END_CHAIN frames until Emit() so ParentPDataSyms resolves the parent
+  // symbol to its .pdata RUNTIME_FUNCTION label (even for forward references).
+  if (!HandlerData &&
+      llvm::any_of(Info->Instructions, [](const WinEH::Instruction &Inst) {
+        return Inst.Operation == Win64EH::UOP_RV_EndChain;
+      }))
+    return;
+  if (HandlerData) {
+    MCSection *XData = Streamer.getAssociatedXDataSection(Info->TextSection);
+    Streamer.switchSection(XData);
+  }
+  RISCV64EmitUnwindInfo(Streamer, Info, /*TryPacked=*/!HandlerData,
+                        HandlerData);
+}

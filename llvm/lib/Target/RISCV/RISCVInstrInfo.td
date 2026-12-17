@@ -1982,6 +1982,51 @@ def PseudoRET_T0 : Pseudo<(outs), (ins), []>,
                    PseudoInstExpansion<(JALR X0, X5, 0)>;
 }
 
+// Pseudo instructions for Windows RISC-V64 SEH unwind information.
+let hasSideEffects = 1, mayLoad = 0, mayStore = 0, isCodeGenOnly = 1,
+    isPseudo = 1, Size = 0 in {
+  def SEH_StackAlloc : Pseudo<(outs), (ins i32imm:$size), []>;
+  def SEH_AllocChkStk : Pseudo<(outs), (ins i32imm:$size), []>;
+  def SEH_SaveReg : Pseudo<(outs), (ins i32imm:$reg, i32imm:$offs), []>;
+  def SEH_SaveFReg : Pseudo<(outs), (ins i32imm:$reg, i32imm:$offs), []>;
+  def SEH_SaveRegFar
+      : Pseudo<(outs), (ins i32imm:$reg, i32imm:$offs, i32imm:$flags), []>;
+  def SEH_SetFP : Pseudo<(outs), (ins), []>;
+  def SEH_AddFP : Pseudo<(outs), (ins i32imm:$offs), []>;
+  def SEH_SSPushRA : Pseudo<(outs), (ins), []>;
+  def SEH_Lpad : Pseudo<(outs), (ins), []>;
+  def SEH_AllocV : Pseudo<(outs), (ins i32imm:$count), []>;
+  def SEH_SaveVReg
+      : Pseudo<(outs), (ins i32imm:$reg, i32imm:$lmul_log2, i32imm:$offs), []>;
+  def SEH_Nop : Pseudo<(outs), (ins), []>;
+  let isNotDuplicable = 1 in
+    def SEH_PrologEnd : Pseudo<(outs), (ins), []>;
+  def SEH_EpilogStart : Pseudo<(outs), (ins), []>;
+  def SEH_EpilogEnd : Pseudo<(outs), (ins), []>;
+}
+
+// Pseudo instructions for Windows EH funclet returns and frame recovery.
+let isTerminator = 1, hasSideEffects = 1, mayLoad = 0, mayStore = 0,
+    isBarrier = 1, hasCtrlDep = 1, isCodeGenOnly = 1, isReturn = 1,
+    isEHScopeReturn = 1, isPseudo = 1, Size = 4 in {
+  def CLEANUPRET : Pseudo<(outs), (ins), [(cleanupret bb)]>,
+                   PseudoInstExpansion<(JALR X0, X1, 0)>;
+  let usesCustomInserter = 1 in
+    def CATCHRET
+        : Pseudo<(outs), (ins simm21_lsb0_jal:$dst, simm21_lsb0_jal:$src),
+                 [(catchret bb:$dst, bb:$src)]>,
+          PseudoInstExpansion<(JALR X0, X1, 0)>;
+}
+
+def riscv_local_recover
+    : SDNode<"ISD::LOCAL_RECOVER",
+             SDTypeProfile<1, 1, [SDTCisVT<0, XLenVT>, SDTCisVT<1, XLenVT>]>>;
+
+let hasSideEffects = 0, mayLoad = 0, mayStore = 0, Size = 8 in
+def PseudoMovMCSym : Pseudo<(outs GPR:$rd), (ins bare_symbol:$sym), []>;
+def : Pat<(XLenVT (riscv_local_recover (XLenVT mcsym:$sym))),
+          (PseudoMovMCSym mcsym:$sym)>;
+
 // PseudoTAIL is a pseudo instruction similar to PseudoCALL and will eventually
 // expand to auipc and jalr while encoding.
 // Define AsmString to print "tail" when compile with -S flag.

@@ -69,6 +69,42 @@ public:
   virtual void setFlagsFromFeatures(const MCSubtargetInfo &STI);
   bool hasRVC() const { return HasRVC; }
   bool hasTSO() const { return HasTSO; }
+
+  // Windows RISC-V 64-bit SEH unwind directives.
+  virtual void emitRISCVWinCFIAllocStackC(unsigned Size) {}
+  virtual void emitRISCVWinCFIAllocStack(unsigned Size) {}
+  virtual void emitRISCVWinCFIAllocStackW(unsigned Size) {}
+  virtual void emitRISCVWinCFIAllocStackL(unsigned Size) {}
+  virtual void emitRISCVWinCFIAllocChkStk(unsigned Size) {}
+  virtual void emitRISCVWinCFISaveRegC(unsigned RegIdx, unsigned Offset) {}
+  virtual void emitRISCVWinCFISaveReg(unsigned RegIdx, unsigned Offset) {}
+  virtual void emitRISCVWinCFISaveFRegC(unsigned FRegIdx, unsigned Offset) {}
+  virtual void emitRISCVWinCFISaveFReg(unsigned FRegIdx, unsigned Offset) {}
+  virtual void emitRISCVWinCFISaveRegFar(unsigned RegIdx, unsigned Offset,
+                                         bool IsFP, bool IsWide) {}
+  virtual void emitRISCVWinCFISaveNextC() {}
+  virtual void emitRISCVWinCFISaveNext() {}
+  virtual void emitRISCVWinCFISetFPC() {}
+  virtual void emitRISCVWinCFISetFP() {}
+  virtual void emitRISCVWinCFIAddFP(unsigned Offset, bool IsWide) {}
+  virtual void emitRISCVWinCFISSPushRAC() {}
+  virtual void emitRISCVWinCFISSPushRA() {}
+  virtual void emitRISCVWinCFILpad() {}
+  virtual void emitRISCVWinCFIAllocV(unsigned Count) {}
+  virtual void emitRISCVWinCFISaveVReg(unsigned VReg, unsigned LMULLog2,
+                                       unsigned VLenBOffset) {}
+  virtual void emitRISCVWinCFITrapFrame() {}
+  virtual void emitRISCVWinCFIMachineFrame() {}
+  virtual void emitRISCVWinCFIContext() {}
+  virtual void emitRISCVWinCFINopC() {}
+  virtual void emitRISCVWinCFINop() {}
+  virtual void emitRISCVWinCFIPrologEnd() {}
+  virtual void emitRISCVWinCFIEndChain(const MCSymbol *ParentSym) {}
+  virtual void emitRISCVWinCFIClearUnwoundToCall() {}
+  virtual void emitRISCVWinCFIEpilogStart() {}
+  virtual void emitRISCVWinCFIEpilogEnd() {}
+  virtual void emitRISCVWinCFIEpilogEndRetC() {}
+  virtual void emitRISCVWinCFIEpilogEndRet() {}
 };
 
 // This part is for ascii assembly output
@@ -96,6 +132,84 @@ public:
   void emitDirectiveOptionRVC() override;
   void emitDirectiveOptionNoRVC() override;
   void emitDirectiveVariantCC(MCSymbol &Symbol) override;
+
+  void emitRISCVWinCFIAllocStackC(unsigned Size) override;
+  void emitRISCVWinCFIAllocStack(unsigned Size) override;
+  void emitRISCVWinCFIAllocStackW(unsigned Size) override;
+  void emitRISCVWinCFIAllocStackL(unsigned Size) override;
+  void emitRISCVWinCFIAllocChkStk(unsigned Size) override;
+  void emitRISCVWinCFISaveRegC(unsigned RegIdx, unsigned Offset) override;
+  void emitRISCVWinCFISaveReg(unsigned RegIdx, unsigned Offset) override;
+  void emitRISCVWinCFISaveFRegC(unsigned FRegIdx, unsigned Offset) override;
+  void emitRISCVWinCFISaveFReg(unsigned FRegIdx, unsigned Offset) override;
+  void emitRISCVWinCFISaveRegFar(unsigned RegIdx, unsigned Offset, bool IsFP,
+                                 bool IsWide) override;
+  void emitRISCVWinCFISaveNextC() override;
+  void emitRISCVWinCFISaveNext() override;
+  void emitRISCVWinCFISetFPC() override;
+  void emitRISCVWinCFISetFP() override;
+  void emitRISCVWinCFIAddFP(unsigned Offset, bool IsWide) override;
+  void emitRISCVWinCFISSPushRAC() override;
+  void emitRISCVWinCFISSPushRA() override;
+  void emitRISCVWinCFILpad() override;
+  void emitRISCVWinCFIAllocV(unsigned Count) override;
+  void emitRISCVWinCFISaveVReg(unsigned VReg, unsigned LMULLog2,
+                               unsigned VLenBOffset) override;
+  void emitRISCVWinCFITrapFrame() override;
+  void emitRISCVWinCFIMachineFrame() override;
+  void emitRISCVWinCFIContext() override;
+  void emitRISCVWinCFINopC() override;
+  void emitRISCVWinCFINop() override;
+  void emitRISCVWinCFIPrologEnd() override;
+  void emitRISCVWinCFIEndChain(const MCSymbol *ParentSym) override;
+  void emitRISCVWinCFIClearUnwoundToCall() override;
+  void emitRISCVWinCFIEpilogStart() override;
+  void emitRISCVWinCFIEpilogEnd() override;
+  void emitRISCVWinCFIEpilogEndRetC() override;
+  void emitRISCVWinCFIEpilogEndRet() override;
+};
+
+class RISCVTargetWinCOFFStreamer : public RISCVTargetStreamer {
+  void emitWinUnwindCode(unsigned UnwindCode, int Reg, unsigned Offset,
+                         unsigned Reg2 = 0, const MCSymbol *Label = nullptr);
+
+public:
+  RISCVTargetWinCOFFStreamer(MCStreamer &S) : RISCVTargetStreamer(S) {}
+
+  void emitRISCVWinCFIAllocStackC(unsigned Size) override;
+  void emitRISCVWinCFIAllocStack(unsigned Size) override;
+  void emitRISCVWinCFIAllocStackW(unsigned Size) override;
+  void emitRISCVWinCFIAllocStackL(unsigned Size) override;
+  void emitRISCVWinCFIAllocChkStk(unsigned Size) override;
+  void emitRISCVWinCFISaveRegC(unsigned RegIdx, unsigned Offset) override;
+  void emitRISCVWinCFISaveReg(unsigned RegIdx, unsigned Offset) override;
+  void emitRISCVWinCFISaveFRegC(unsigned FRegIdx, unsigned Offset) override;
+  void emitRISCVWinCFISaveFReg(unsigned FRegIdx, unsigned Offset) override;
+  void emitRISCVWinCFISaveRegFar(unsigned RegIdx, unsigned Offset, bool IsFP,
+                                 bool IsWide) override;
+  void emitRISCVWinCFISaveNextC() override;
+  void emitRISCVWinCFISaveNext() override;
+  void emitRISCVWinCFISetFPC() override;
+  void emitRISCVWinCFISetFP() override;
+  void emitRISCVWinCFIAddFP(unsigned Offset, bool IsWide) override;
+  void emitRISCVWinCFISSPushRAC() override;
+  void emitRISCVWinCFISSPushRA() override;
+  void emitRISCVWinCFILpad() override;
+  void emitRISCVWinCFIAllocV(unsigned Count) override;
+  void emitRISCVWinCFISaveVReg(unsigned VReg, unsigned LMULLog2,
+                               unsigned VLenBOffset) override;
+  void emitRISCVWinCFITrapFrame() override;
+  void emitRISCVWinCFIMachineFrame() override;
+  void emitRISCVWinCFIContext() override;
+  void emitRISCVWinCFINopC() override;
+  void emitRISCVWinCFINop() override;
+  void emitRISCVWinCFIPrologEnd() override;
+  void emitRISCVWinCFIEndChain(const MCSymbol *ParentSym) override;
+  void emitRISCVWinCFIClearUnwoundToCall() override;
+  void emitRISCVWinCFIEpilogStart() override;
+  void emitRISCVWinCFIEpilogEnd() override;
+  void emitRISCVWinCFIEpilogEndRetC() override;
+  void emitRISCVWinCFIEpilogEndRet() override;
 };
 
 }
