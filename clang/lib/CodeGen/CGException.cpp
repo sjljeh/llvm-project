@@ -1969,6 +1969,16 @@ struct CaptureFinder : ConstStmtVisitor<CaptureFinder> {
   }
 
   void Visit(const Stmt *S) {
+    if (const auto *LE = dyn_cast<LambdaExpr>(S)) {
+      // Only visit capture initializers, which execute in this outlined SEH
+      // helper. Do not recurse into the lambda body: it is a separate function
+      // whose DeclRefExpr captures refer to the lambda's own closure object
+      // rather than ParentCGF's 'this'.
+      for (const Expr *Init : LE->capture_inits())
+        if (Init)
+          Visit(Init);
+      return;
+    }
     // See if this is a capture, then recurse.
     ConstStmtVisitor<CaptureFinder>::Visit(S);
     for (const Stmt *Child : S->children())
