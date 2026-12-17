@@ -254,6 +254,9 @@ defm dynamicbase : B<"dynamicbase", "Enable ASLR (default unless /fixed)",
                      "Disable ASLR (default when /fixed)">;
 defm fixed : B<"fixed", "Disable base relocations",
                "Enable base relocations (default)">;
+defm forwardcficompat : B<"forwardcficompat",
+                          "Mark executable image as compatible with hardware forward-edge CFI",
+                          "Don't mark executable image as compatible with hardware forward-edge CFI (default)">;
 defm highentropyva : B<"highentropyva",
                        "Enable 64-bit ASLR (default on 64-bit)",
                        "Disable 64-bit ASLR">;

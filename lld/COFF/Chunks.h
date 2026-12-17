@@ -334,6 +334,7 @@ public:
   int64_t getIA64BranchAddend(const coff_relocation &rel) const {
     return getIA64BranchAddend(rel, getRelocs());
   }
+  int64_t getRISCVBranchAddend(const coff_relocation &rel) const;
 
   // Reloc setter used by ARM range extension thunk insertion.
   void setRelocs(ArrayRef<coff_relocation> newRelocs) {
@@ -873,6 +874,23 @@ private:
   MachineTypes machine;
 };
 
+// Windows RISC-V 64-bit import thunk (12 B, zero base relocations):
+//   auipc t3, %pcrel_hi(__imp_Foo)
+//   ld    t3, %pcrel_lo(__imp_Foo)(t3)
+//   jr    t3
+class ImportThunkChunkRISCV64 : public ImportThunkChunk {
+public:
+  explicit ImportThunkChunkRISCV64(COFFLinkerContext &ctx, Defined *s)
+      : ImportThunkChunk(ctx, s) {
+    setAlignment(4);
+  }
+  size_t getSize() const override { return 12; }
+  void writeTo(uint8_t *buf) const override;
+  void getFixups(const COFFLinkerContext &ctx,
+                 std::vector<llvm::pdb::FixupRecord> &out) const override;
+  MachineTypes getMachine() const override { return RISCV64; }
+};
+
 // ARM64EC __impchk_* thunk implementation.
 // Performs an indirect call to an imported function pointer
 // using the __icall_helper_arm64ec helper function.
@@ -1014,6 +1032,27 @@ public:
   MachineTypes getMachine() const override {
     return llvm::COFF::IMAGE_FILE_MACHINE_IA64;
   }
+
+  Defined *target;
+  int64_t addend;
+};
+
+// Position-independent RISC-V 64-bit range-extension thunk (12 B) for JAL20
+// branches exceeding +/-1 MiB:
+//   auipc t2, %pcrel_hi(Target)
+//   addi  t2, t2, %pcrel_lo(Target)
+//   jr    t2
+class RangeExtensionThunkRISCV64 : public NonSectionCodeChunk {
+public:
+  RangeExtensionThunkRISCV64(Defined *target, int64_t addend = 0)
+      : target(target), addend(addend) {
+    setAlignment(4);
+  }
+  size_t getSize() const override { return 12; }
+  void writeTo(uint8_t *buf) const override;
+  void getFixups(const COFFLinkerContext &ctx,
+                 std::vector<llvm::pdb::FixupRecord> &out) const override;
+  MachineTypes getMachine() const override { return RISCV64; }
 
   Defined *target;
   int64_t addend;

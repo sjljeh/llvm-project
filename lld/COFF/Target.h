@@ -124,6 +124,13 @@ int64_t getIA64TrailingAddend(llvm::ArrayRef<llvm::object::coff_relocation> relo
 int64_t getIA64TrailingAddend(const SectionChunk &sec,
                               const llvm::object::coff_relocation &rel);
 
+// RISC-V 64-bit instruction immediate patching and decoding helpers.
+void applyRISCVUImm20(uint8_t *off, int64_t v);
+void applyRISCVIImm12(uint8_t *off, int64_t v);
+void applyRISCVSImm12(uint8_t *off, int64_t v);
+void applyRISCVPCRel32I(uint8_t *off, int64_t delta);
+int64_t readRISCVJalImm(const uint8_t *off);
+
 } // namespace lld::coff
 
 #endif

@@ -1506,6 +1506,8 @@ static codeview::CPUType toCodeViewMachine(COFF::MachineTypes machine) {
     return codeview::CPUType::PPC601;
   case COFF::IMAGE_FILE_MACHINE_R4000:
     return codeview::CPUType::MIPS;
+  case COFF::IMAGE_FILE_MACHINE_RISCV64:
+    return codeview::CPUType::RISCV64;
   default:
     llvm_unreachable("Unsupported CPU Type");
   }
@@ -1908,6 +1910,11 @@ static bool isSecrelReloc(Triple::ArchType arch, uint16_t type) {
     return type == COFF::IMAGE_REL_IA64_SECREL22 ||
            type == COFF::IMAGE_REL_IA64_SECREL64I ||
            type == COFF::IMAGE_REL_IA64_SECREL32;
+  case Triple::riscv64:
+    return type == COFF::IMAGE_REL_RISCV64_SECREL ||
+           type == COFF::IMAGE_REL_RISCV64_SECREL_HI20 ||
+           type == COFF::IMAGE_REL_RISCV64_SECREL_LO12I ||
+           type == COFF::IMAGE_REL_RISCV64_SECREL_LO12S;
   default:
     return false;
   }
@@ -2008,6 +2015,19 @@ static bool relocEmitsFixup(Triple::ArchType arch, uint16_t type) {
     case COFF::IMAGE_REL_IA64_UREL32:
     case COFF::IMAGE_REL_IA64_TOKEN:
     case COFF::IMAGE_REL_IA64_ADDEND:
+      return false;
+    }
+    break;
+  case Triple::riscv64:
+    switch (type) {
+    case COFF::IMAGE_REL_RISCV64_SECTION:
+    case COFF::IMAGE_REL_RISCV64_SECREL:
+    case COFF::IMAGE_REL_RISCV64_SECREL_HI20:
+    case COFF::IMAGE_REL_RISCV64_SECREL_LO12I:
+    case COFF::IMAGE_REL_RISCV64_SECREL_LO12S:
+    case COFF::IMAGE_REL_RISCV64_PAIR:
+    case COFF::IMAGE_REL_RISCV64_ADDEND:
+    case COFF::IMAGE_REL_RISCV64_TOKEN:
       return false;
     }
     break;
@@ -2309,6 +2329,8 @@ static uint32_t getSecrelReloc(Triple::ArchType arch) {
     return COFF::IMAGE_REL_PPC_SECREL;
   case Triple::aarch64:
     return COFF::IMAGE_REL_ARM64_SECREL;
+  case Triple::riscv64:
+    return COFF::IMAGE_REL_RISCV64_SECREL;
   default:
     llvm_unreachable("unknown machine type");
   }

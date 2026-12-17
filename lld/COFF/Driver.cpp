@@ -258,6 +258,8 @@ perTargetRuntimeDirForMachineType(MachineTypes mt) {
     return {"x86_64-pc-windows-msvc"};
   case IA64:
     return {"ia64-pc-windows-msvc"};
+  case RISCV64:
+    return {"riscv64-pc-windows-msvc"};
   case I386:
     return {"i686-pc-windows-msvc", "i386-pc-windows-msvc"};
   default:
@@ -2745,6 +2747,8 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
       OPT_cetipvalidationrelaxed, OPT_cetipvalidationrelaxed_no, false);
   config->cetCompatDynamicApisInProcOnly = args.hasFlag(
       OPT_cetdynamicapisinproc, OPT_cetdynamicapisinproc_no, false);
+  config->forwardCFICompat =
+      args.hasFlag(OPT_forwardcficompat, OPT_forwardcficompat_no, false);
   config->hotpatchCompat =
       args.hasFlag(OPT_hotpatchcompatible, OPT_hotpatchcompatible_no, false);
   config->nxCompat = args.hasFlag(OPT_nxcompat, OPT_nxcompat_no, true);
@@ -2994,10 +2998,11 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     parseExportPadMin(arg);
 
   // MS link.exe compatibility, at least 6 bytes of function padding is
-  // required if hotpatchable
-  if (config->hotpatchCompat && config->functionPadMin < 6)
-    Err(ctx)
-        << "/hotpatchcompatible: requires at least 6 bytes of /functionpadmin";
+  // required if hotpatchable (8 bytes on RISC-V64 for two 4-byte NOPs).
+  uint32_t minHotpatchPad = config->machine == RISCV64 ? 8 : 6;
+  if (config->hotpatchCompat && config->functionPadMin < minHotpatchPad)
+    Err(ctx) << "/hotpatchcompatible: requires at least " << minHotpatchPad
+             << " bytes of /functionpadmin";
 
   // Handle /dependentloadflag
   for (auto *arg :
@@ -3051,6 +3056,14 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     if (!config->osVersionSet) {
       config->majorOSVersion = 6;
       config->minorOSVersion = 2;
+    }
+  } else if (!config->mingw && !config->subsystemVersionSet &&
+             config->machine == RISCV64) {
+    config->majorSubsystemVersion = 10;
+    config->minorSubsystemVersion = 0;
+    if (!config->osVersionSet) {
+      config->majorOSVersion = 10;
+      config->minorOSVersion = 0;
     }
   } else if (!config->mingw && !config->subsystemVersionSet && isLegacyNT) {
     uint32_t defaultMajor = isLegacyNT4 ? 4 : 5;
