@@ -194,6 +194,7 @@ static bool hasMSVCXXNoexceptAttr(const Function &F) {
 
 /// Return the /GS-checking variant of the function's language handler:
 /// __GSHandlerCheck, __GSHandlerCheck_SEH (__C_specific_handler),
+/// __GSHandlerCheck_SEH_noexcept (__C_specific_handler_noexcept),
 /// __GSHandlerCheck_EH (__CxxFrameHandler3), or
 /// __GSHandlerCheck_EH4 (__CxxFrameHandler4).
 const MCSymbol *WinException::getWin64GSHandler(const Function &F) {
@@ -202,7 +203,9 @@ const MCSymbol *WinException::getWin64GSHandler(const Function &F) {
     EHPersonality Per =
         classifyEHPersonality(F.getPersonalityFn()->stripPointerCasts());
     if (Per == EHPersonality::MSVC_TableSEH)
-      Name = "__GSHandlerCheck_SEH";
+      Name = isNoexceptSEHPersonality(F.getPersonalityFn())
+                 ? "__GSHandlerCheck_SEH_noexcept"
+                 : "__GSHandlerCheck_SEH";
     else if (Per == EHPersonality::MSVC_CXX &&
              isMSVCXXFrameHandler4(F.getPersonalityFn()))
       Name = "__GSHandlerCheck_EH4";
@@ -252,6 +255,8 @@ void WinException::emitWin64GSHandlerData() {
                        });
       GSFlags = (IsExceptionHandler ? 0x1u : 0u) | 0x2u;
     } else if (Per == EHPersonality::MSVC_TableSEH) {
+      if (isNoexceptSEHPersonality(F.getPersonalityFn()))
+        GSFlags |= 0x1u;
       if (const WinEHFuncInfo *FuncInfo = MF.getWinEHFuncInfo()) {
         for (const SEHUnwindMapEntry &UME : FuncInfo->SEHUnwindMap)
           GSFlags |= UME.IsFinally ? 0x2u : 0x1u;
@@ -309,7 +314,9 @@ void WinException::beginFunction(const MachineFunction *MF) {
   // attribute even when the callee can throw, so inspect the callee.
   bool IsCXXNoexcept =
       F.hasPersonalityFn() && hasMSVCXXNoexceptAttr(F) &&
-      Per == EHPersonality::MSVC_CXX &&
+      (Per == EHPersonality::MSVC_CXX ||
+       (Per == EHPersonality::MSVC_TableSEH &&
+        isNoexceptSEHPersonality(PerFn))) &&
       llvm::any_of(F, [](const BasicBlock &BB) {
         return llvm::any_of(BB, [](const Instruction &I) {
           const auto *CB = dyn_cast<CallBase>(&I);
@@ -345,9 +352,12 @@ void WinException::beginFunction(const MachineFunction *MF) {
           GlobalValue::dropLLVMManglingEscape(MF->getFunction().getName());
       emitEHRegistrationOffsetLabel(FuncInfo, FLinkageName);
     }
-    shouldEmitLSDA = hasEHFunclets ||
-                     (Per == EHPersonality::MSVC_CXX &&
-                      F.hasFnAttribute(MSVCXXNoexceptAttr));
+    shouldEmitLSDA =
+        hasEHFunclets ||
+        ((Per == EHPersonality::MSVC_CXX ||
+          (Per == EHPersonality::MSVC_X86SEH &&
+           isNoexceptSEHPersonality(PerFn))) &&
+         F.hasFnAttribute(MSVCXXNoexceptAttr));
     shouldEmitPersonality = false;
     return;
   }
@@ -382,7 +392,8 @@ void WinException::endFunction(const MachineFunction *MF) {
   }
 
   // endFunclet will emit the necessary .xdata tables for table-based SEH.
-  if (Per == EHPersonality::MSVC_TableSEH && MF->hasEHFunclets())
+  if (Per == EHPersonality::MSVC_TableSEH &&
+      (MF->hasEHFunclets() || isNoexceptSEHPersonality(F.getPersonalityFn())))
     return;
 
   if (shouldEmitPersonality || shouldEmitLSDA) {
@@ -594,7 +605,10 @@ void WinException::endFuncletImpl() {
       Asm->OutStreamer->emitValue(create32bitRef(FuncInfoXData), 4);
       if (GSCookieOffset && !CurrentFuncletEntry->isEHFuncletEntry())
         emitWin64GSHandlerData();
-    } else if (Per == EHPersonality::MSVC_TableSEH && MF->hasEHFunclets() &&
+    } else if (Per == EHPersonality::MSVC_TableSEH &&
+               CurrentFuncletUsesPersonality &&
+               (MF->hasEHFunclets() ||
+                isNoexceptSEHPersonality(F.getPersonalityFn())) &&
                !CurrentFuncletEntry->isEHFuncletEntry()) {
       // Emit an UNWIND_INFO struct describing the prologue.
       Asm->OutStreamer->emitWinEHHandlerData();
@@ -992,7 +1006,7 @@ InvokeStateChangeIterator &InvokeStateChangeIterator::scan() {
 void WinException::emitCSpecificHandlerTable(const MachineFunction *MF) {
   auto &OS = *Asm->OutStreamer;
   MCContext &Ctx = Asm->OutContext;
-  const WinEHFuncInfo &FuncInfo = *MF->getWinEHFuncInfo();
+  const WinEHFuncInfo *FuncInfo = MF->getWinEHFuncInfo();
 
   bool VerboseAsm = OS.isVerboseAsm();
   auto AddComment = [&](const Twine &Comment) {
@@ -1008,7 +1022,7 @@ void WinException::emitCSpecificHandlerTable(const MachineFunction *MF) {
     MCSymbol *ParentFrameOffset =
         Ctx.getOrCreateParentFrameOffsetSymbol(FLinkageName);
     const MCExpr *MCOffset =
-        MCConstantExpr::create(FuncInfo.SEHSetFrameOffset, Ctx);
+        MCConstantExpr::create(FuncInfo ? FuncInfo->SEHSetFrameOffset : 0, Ctx);
     Asm->OutStreamer->emitAssignment(ParentFrameOffset, MCOffset);
   }
 
@@ -1033,23 +1047,25 @@ void WinException::emitCSpecificHandlerTable(const MachineFunction *MF) {
   // each range of invokes in the same state, we emit table entries for all
   // the actions that would be taken in that state. This means our tables are
   // slightly bigger, which is OK.
-  const MCSymbol *LastStartLabel = nullptr;
-  int LastEHState = -1;
-  // Break out before we enter into a finally funclet.
-  // FIXME: We need to emit separate EH tables for cleanups.
-  MachineFunction::const_iterator End = MF->end();
-  MachineFunction::const_iterator Stop = std::next(MF->begin());
-  while (Stop != End && !Stop->isEHFuncletEntry())
-    ++Stop;
-  for (const auto &StateChange :
-       InvokeStateChangeIterator::range(FuncInfo, MF->begin(), Stop)) {
-    // Emit all the actions for the state we just transitioned out of
-    // if it was not the null state
-    if (LastEHState != -1)
-      emitSEHActionsForRange(FuncInfo, LastStartLabel,
-                             StateChange.PreviousEndLabel, LastEHState);
-    LastStartLabel = StateChange.NewStartLabel;
-    LastEHState = StateChange.NewState;
+  if (FuncInfo) {
+    const MCSymbol *LastStartLabel = nullptr;
+    int LastEHState = -1;
+    // Break out before we enter into a finally funclet.
+    // FIXME: We need to emit separate EH tables for cleanups.
+    MachineFunction::const_iterator End = MF->end();
+    MachineFunction::const_iterator Stop = std::next(MF->begin());
+    while (Stop != End && !Stop->isEHFuncletEntry())
+      ++Stop;
+    for (const auto &StateChange :
+         InvokeStateChangeIterator::range(*FuncInfo, MF->begin(), Stop)) {
+      // Emit all the actions for the state we just transitioned out of
+      // if it was not the null state
+      if (LastEHState != -1)
+        emitSEHActionsForRange(*FuncInfo, LastStartLabel,
+                               StateChange.PreviousEndLabel, LastEHState);
+      LastStartLabel = StateChange.NewStartLabel;
+      LastEHState = StateChange.NewState;
+    }
   }
 
   OS.emitLabel(TableEnd);
@@ -1062,7 +1078,8 @@ void WinException::emitCSpecificHandlerTable(const MachineFunction *MF) {
         "$parent_frame_align_mask");
     Asm->OutStreamer->emitAssignment(
         ParentFrameAlignMask,
-        MCConstantExpr::create(FuncInfo.SEHFrameAlignMask, Ctx));
+        MCConstantExpr::create(FuncInfo ? FuncInfo->SEHFrameAlignMask : -1,
+                               Ctx));
   }
 }
 
@@ -1802,7 +1819,7 @@ void WinException::emitExceptHandlerTable(const MachineFunction *MF) {
   const auto *Per = cast<Function>(F.getPersonalityFn()->stripPointerCasts());
   StringRef PerName = Per->getName();
   int BaseState = -1;
-  if (PerName == "_except_handler4") {
+  if (PerName == "_except_handler4" || PerName == "_except_handler4_noexcept") {
     // The LSDA for _except_handler4 starts with this struct, followed by the
     // scope table:
     //
@@ -1857,7 +1874,8 @@ void WinException::emitExceptHandlerTable(const MachineFunction *MF) {
     BaseState = -2;
   }
 
-  assert(!FuncInfo.SEHUnwindMap.empty());
+  assert((!FuncInfo.SEHUnwindMap.empty() || isNoexceptSEHPersonality(Per)) &&
+         "expected SEH unwind map");
   for (const SEHUnwindMapEntry &UME : FuncInfo.SEHUnwindMap) {
     auto *Handler = cast<MachineBasicBlock *>(UME.Handler);
     const MCSymbol *ExceptOrFinally =

@@ -213,8 +213,11 @@ bool WinEHStateFnPassImpl::runOnFunction(Function &F) {
       break;
     }
   }
-  bool HasMSVCNoexcept = Personality == EHPersonality::MSVC_CXX &&
-                         F.hasFnAttribute(MSVCXXNoexceptAttr);
+  bool HasMSVCNoexcept =
+      (Personality == EHPersonality::MSVC_CXX ||
+       (Personality == EHPersonality::MSVC_X86SEH &&
+        isNoexceptSEHPersonality(PersonalityFn))) &&
+      F.hasFnAttribute(MSVCXXNoexceptAttr);
   if (!HasPads && !HasMSVCNoexcept)
     return false;
 
@@ -345,7 +348,8 @@ void WinEHStateFnPassImpl::emitExceptionRegistrationRecord(Function *F) {
     // If _except_handler4 is in use, some additional guard checks and prologue
     // stuff is required.
     StringRef PersonalityName = PersonalityFn->getName();
-    UseStackGuard = (PersonalityName == "_except_handler4");
+    UseStackGuard = (PersonalityName == "_except_handler4" ||
+                     PersonalityName == "_except_handler4_noexcept");
 
     // Allocate local structures.
     RegNodeTy = getSEHRegistrationType();

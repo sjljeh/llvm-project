@@ -46,8 +46,11 @@ EHPersonality llvm::classifyEHPersonality(const Value *Pers) {
       .Case("__gcc_personality_sj0", EHPersonality::GNU_C_SjLj)
       .Case("__objc_personality_v0", EHPersonality::GNU_ObjC)
       .Case("_except_handler3", EHPersonality::MSVC_X86SEH)
+      .Case("_except_handler3_noexcept", EHPersonality::MSVC_X86SEH)
       .Case("_except_handler4", EHPersonality::MSVC_X86SEH)
+      .Case("_except_handler4_noexcept", EHPersonality::MSVC_X86SEH)
       .Case("__C_specific_handler", EHPersonality::MSVC_TableSEH)
+      .Case("__C_specific_handler_noexcept", EHPersonality::MSVC_TableSEH)
       .Case("__CxxFrameHandler3", EHPersonality::MSVC_CXX)
       .Case("__CxxFrameHandler4", EHPersonality::MSVC_CXX)
       .Case("ProcessCLRException", EHPersonality::CoreCLR)
@@ -70,6 +73,20 @@ bool llvm::isMSVCXXFrameHandler4(const Value *Pers) {
   if (F->getParent()->getTargetTriple().isWindowsArm64EC())
     Name.consume_front("#");
   return Name == "__CxxFrameHandler4";
+}
+
+bool llvm::isNoexceptSEHPersonality(const Value *Pers) {
+  const GlobalValue *F =
+      Pers ? dyn_cast<GlobalValue>(Pers->stripPointerCasts()) : nullptr;
+  if (!F || !F->getValueType() || !F->getValueType()->isFunctionTy())
+    return false;
+
+  StringRef Name = F->getName();
+  if (F->getParent()->getTargetTriple().isWindowsArm64EC())
+    Name.consume_front("#");
+  return Name == "__C_specific_handler_noexcept" ||
+         Name == "_except_handler3_noexcept" ||
+         Name == "_except_handler4_noexcept";
 }
 
 bool llvm::mayThrowInMSVCXXNoexcept(const CallBase &CB) {

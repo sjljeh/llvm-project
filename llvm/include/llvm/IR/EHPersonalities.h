@@ -56,6 +56,11 @@ LLVM_ABI EHPersonality classifyEHPersonality(const Value *Pers);
 /// Returns true if \p Pers is the compact x64 Microsoft C++ personality.
 LLVM_ABI bool isMSVCXXFrameHandler4(const Value *Pers);
 
+/// Returns true if \p Pers is an MSVC noexcept SEH personality
+/// (__C_specific_handler_noexcept, _except_handler3_noexcept, or
+/// _except_handler4_noexcept).
+LLVM_ABI bool isNoexceptSEHPersonality(const Value *Pers);
+
 LLVM_ABI StringRef getEHPersonalityName(EHPersonality Pers);
 
 LLVM_ABI EHPersonality getDefaultEHPersonality(const Triple &T);
