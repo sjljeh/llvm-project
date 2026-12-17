@@ -793,6 +793,7 @@ public:
   const CGFunctionInfo *SEHFinallyParentFnInfo = nullptr;
   llvm::Value *SEHParentFP = nullptr;
   llvm::AllocaInst *SEHParentFPSlot = nullptr;
+  llvm::DenseMap<llvm::Value *, llvm::AllocaInst *> SEHSpilledPointerLocals;
 
   llvm::Instruction *CurrentFuncletPad = nullptr;
 

@@ -2063,27 +2063,65 @@ Address CodeGenFunction::getOrCreateSEHReturnValuePtrSlot() {
   return SEHFinallyReturnValuePtrSlot;
 }
 
+/// If \p Ptr is a nested SEH local recovery (either an `llvm.localrecover`
+/// call directly, or a load of a spilled pointer from an `llvm.localrecover`
+/// slot), return `{RecoverCall, OptionalLoad}`. Otherwise return `{nullptr,
+/// nullptr}` (indicating a pointer owned directly by the immediate parent).
+static std::pair<llvm::IntrinsicInst *, llvm::LoadInst *>
+findSEHLocalRecover(llvm::Value *Ptr) {
+  Ptr = Ptr->stripPointerCasts();
+  auto *Load = dyn_cast<llvm::LoadInst>(Ptr);
+  llvm::Value *Inner =
+      Load ? Load->getPointerOperand()->stripPointerCasts() : Ptr;
+  if (auto *II = dyn_cast<llvm::IntrinsicInst>(Inner);
+      II && II->getIntrinsicID() == llvm::Intrinsic::localrecover)
+    return {II, Load};
+  return {nullptr, nullptr};
+}
+
 Address CodeGenFunction::recoverAddrOfEscapedLocal(CodeGenFunction &ParentCGF,
                                                    Address ParentVar,
                                                    llvm::Value *ParentFP) {
   llvm::Value *RecoverCall = nullptr;
   CGBuilderTy Builder(CGM, AllocaInsertPt);
-  // We are currently handling the following case:
-  // ParentAlloca: An alloca for a local variable/direct argument
-  // ParentArg: An argument pointer, pointing to an argument passed indirectly
-  // Other case: A call to localrecover, if this is a nested __try.
-  auto *ParentAlloca =
-      dyn_cast_or_null<llvm::AllocaInst>(ParentVar.getBasePointer());
-  auto *ParentArg =
-      dyn_cast_or_null<llvm::Argument>(ParentVar.getBasePointer());
-  if (!ParentAlloca) {
-    if (ParentArg) {
-      llvm::BasicBlock &EntryBB = ParentCGF.CurFn->getEntryBlock();
-      llvm::IRBuilder<> ParentEntryBuilder(EntryBB.begin());
-      ParentAlloca = ParentEntryBuilder.CreateAlloca(
-          ParentArg->getType(), nullptr, ParentArg->getName() + ".spill");
-      ParentEntryBuilder.CreateStore(ParentArg, ParentAlloca);
+  // Handle:
+  // 1. ParentAlloca: An alloca for a local variable/direct argument in
+  //    ParentCGF.
+  // 2. ParentRecover: A call to llvm.localrecover (or a load of a spilled
+  //    pointer from one), if this is a nested SEH helper.
+  // 3. Other parent-owned pointer value (an indirect Argument, an x86-32
+  //    inalloca GEP, or an inalloca indirect Load): spill it into a static
+  //    entry-block alloca in ParentCGF, escape that spill slot, and reload it
+  //    here.
+  llvm::Value *BasePtr = ParentVar.getBasePointer();
+  if (!BasePtr)
+    BasePtr = ParentVar.emitRawPointer(*this);
+  BasePtr = BasePtr->stripPointerCasts();
+  auto *ParentAlloca = dyn_cast<llvm::AllocaInst>(BasePtr);
+  auto [ParentRecover, ParentLoad] =
+      ParentAlloca ? std::pair<llvm::IntrinsicInst *, llvm::LoadInst *>(nullptr,
+                                                                        nullptr)
+                   : findSEHLocalRecover(BasePtr);
+  bool ReloadSpilledPtr = false;
+  if (!ParentAlloca && !ParentRecover) {
+    ReloadSpilledPtr = true;
+    llvm::AllocaInst *&SpillSlot = ParentCGF.SEHSpilledPointerLocals[BasePtr];
+    if (!SpillSlot) {
+      llvm::IRBuilder<> AllocaBuilder(ParentCGF.AllocaInsertPt);
+      SpillSlot = AllocaBuilder.CreateAlloca(BasePtr->getType(), nullptr,
+                                             BasePtr->getName() + ".spill");
+      if (auto *BaseInst = dyn_cast<llvm::Instruction>(BasePtr)) {
+        assert(!BaseInst->isTerminator() &&
+               "unexpected terminator in LocalDeclMap");
+        llvm::IRBuilder<> StoreBuilder(std::next(BaseInst->getIterator()));
+        StoreBuilder.CreateStore(BasePtr, SpillSlot);
+      } else {
+        llvm::IRBuilder<> StoreBuilder(
+            std::next(ParentCGF.AllocaInsertPt->getIterator()));
+        StoreBuilder.CreateStore(BasePtr, SpillSlot);
+      }
     }
+    ParentAlloca = SpillSlot;
   }
 
   if (ParentAlloca) {
@@ -2098,23 +2136,18 @@ Address CodeGenFunction::recoverAddrOfEscapedLocal(CodeGenFunction &ParentCGF,
     RecoverCall = Builder.CreateCall(
         FrameRecoverFn, {ParentCGF.CurFn, ParentFP,
                          llvm::ConstantInt::get(Int32Ty, FrameEscapeIdx)});
-    if (ParentArg)
+    if (ReloadSpilledPtr)
       RecoverCall = Builder.CreateLoad(
-          Address(RecoverCall, ParentArg->getType(), getPointerAlign()));
+          Address(RecoverCall, BasePtr->getType(), getPointerAlign()));
   } else {
     // If the parent didn't have an alloca, we're doing some nested outlining.
     // Just clone the existing localrecover call, but tweak the FP argument to
     // use our FP value. All other arguments are constants. If the parent loaded
     // an indirect argument pointer from a localrecover slot, clone the
     // underlying localrecover and reload it here.
-    llvm::Value *ParentPtr =
-        ParentVar.emitRawPointer(*this)->stripPointerCasts();
-    auto *ParentLoad = dyn_cast<llvm::LoadInst>(ParentPtr);
-    auto *ParentRecover = cast<llvm::IntrinsicInst>(
-        ParentLoad ? ParentLoad->getPointerOperand()->stripPointerCasts()
-                   : ParentPtr);
-    assert(ParentRecover->getIntrinsicID() == llvm::Intrinsic::localrecover &&
-           "expected alloca or localrecover in parent LocalDeclMap");
+    assert(ParentRecover &&
+           "expected alloca, parent pointer, or localrecover in parent "
+           "LocalDeclMap");
     RecoverCall = ParentRecover->clone();
     cast<llvm::CallInst>(RecoverCall)->setArgOperand(1, ParentFP);
     cast<llvm::CallInst>(RecoverCall)
@@ -2265,16 +2298,11 @@ void CodeGenFunction::EmitCapturedLocals(CodeGenFunction &ParentCGF,
 
   auto getFPForParentVar = [&](Address ParentVar) -> llvm::Value * {
     llvm::Value *BasePtr = ParentVar.getBasePointer();
-    if (isa_and_nonnull<llvm::AllocaInst>(BasePtr) ||
-        isa_and_nonnull<llvm::Argument>(BasePtr))
+    if (!BasePtr)
+      BasePtr = ParentVar.emitRawPointer(*this);
+    auto [ParentRecover, ParentLoad] = findSEHLocalRecover(BasePtr);
+    if (!ParentRecover)
       return ImmediateParentFP;
-    llvm::Value *ParentPtr =
-        ParentVar.emitRawPointer(*this)->stripPointerCasts();
-    if (auto *ParentLoad = dyn_cast<llvm::LoadInst>(ParentPtr))
-      ParentPtr = ParentLoad->getPointerOperand()->stripPointerCasts();
-    auto *ParentRecover = cast<llvm::IntrinsicInst>(ParentPtr);
-    assert(ParentRecover->getIntrinsicID() == llvm::Intrinsic::localrecover &&
-           "expected alloca, argument, or localrecover in parent LocalDeclMap");
     auto *OwnerFn = cast<llvm::Function>(
         ParentRecover->getArgOperand(0)->stripPointerCasts());
     CodeGenFunction *OwnerCGF = &ParentCGF;
