@@ -1175,6 +1175,8 @@ StringRef COFFObjectFile::getFileFormatName() const {
     return "COFF-MIPS";
   case COFF::IMAGE_FILE_MACHINE_POWERPC:
     return "COFF-PowerPC";
+  case COFF::IMAGE_FILE_MACHINE_RISCV64:
+    return "COFF-riscv64";
   default:
     return "COFF-<unknown arch>";
   }
@@ -1194,6 +1196,13 @@ Expected<SubtargetFeatures> COFFObjectFile::getFeatures() const {
   SubtargetFeatures Features;
   if (getMachine() == COFF::IMAGE_FILE_MACHINE_R4000)
     Features.AddFeature("mips3");
+  else if (getMachine() == COFF::IMAGE_FILE_MACHINE_RISCV64) {
+    // Default RVA22U64 baseline disassembly features for Windows on RISC-V.
+    for (StringRef F :
+         {"m", "a", "f", "d", "c", "zba", "zbb", "zbs", "zicbom", "zicbop",
+          "zicboz", "zfhmin", "zihintpause", "zkt"})
+      Features.AddFeature(F);
+  }
   return Features;
 }
 
@@ -1389,7 +1398,10 @@ symbol_iterator COFFObjectFile::getRelocationSymbol(DataRefImpl Rel) const {
       (Machine == COFF::IMAGE_FILE_MACHINE_POWERPC &&
        (R->Type & COFF::IMAGE_REL_PPC_TYPEMASK) == COFF::IMAGE_REL_PPC_PAIR) ||
       (Machine == COFF::IMAGE_FILE_MACHINE_IA64 &&
-       R->Type == COFF::IMAGE_REL_IA64_ADDEND))
+       R->Type == COFF::IMAGE_REL_IA64_ADDEND) ||
+      (Machine == COFF::IMAGE_FILE_MACHINE_RISCV64 &&
+       (R->Type == COFF::IMAGE_REL_RISCV64_PAIR ||
+        R->Type == COFF::IMAGE_REL_RISCV64_ADDEND)))
     return symbol_end();
   if (R->SymbolTableIndex >= getNumberOfSymbols())
     return symbol_end();
@@ -1645,6 +1657,33 @@ StringRef object::getCOFFRelocationTypeName(Triple::ArchType Arch,
       LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_MIPS_JMPADDR16);
       LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_MIPS_REFWORDNB);
       LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_MIPS_PAIR);
+    default:
+      return "Unknown";
+    }
+    break;
+  case Triple::riscv64:
+    switch (Type) {
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV64_ABSOLUTE);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV64_ADDR64);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV64_ADDR32);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV64_ADDR32NB);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV64_REL32);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV64_SECTION);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV64_SECREL);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV64_SECREL_HI20);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV64_SECREL_LO12I);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV64_SECREL_LO12S);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV64_BRANCH12);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV64_JAL20);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV64_CALL);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV64_PCREL32_I);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV64_PCREL32_S);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV64_PCREL_HI20);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV64_PCREL_LO12I);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV64_PCREL_LO12S);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV64_PAIR);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV64_ADDEND);
+      LLVM_COFF_SWITCH_RELOC_TYPE_NAME(IMAGE_REL_RISCV64_TOKEN);
     default:
       return "Unknown";
     }

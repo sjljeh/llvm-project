@@ -211,6 +211,11 @@ struct ScalarEnumerationTraits<COFF::RelocationTypesPPC> {
 };
 
 template <>
+struct ScalarEnumerationTraits<COFF::RelocationTypeRISCV64> {
+  LLVM_ABI static void enumeration(IO &IO, COFF::RelocationTypeRISCV64 &Value);
+};
+
+template <>
 struct ScalarEnumerationTraits<COFF::WindowsSubsystem> {
   LLVM_ABI static void enumeration(IO &IO, COFF::WindowsSubsystem &Value);
 };

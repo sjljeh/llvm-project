@@ -113,6 +113,18 @@ EnumStrings<uint16_t> getRegisterNames(CPUType Cpu) {
   static constexpr auto RegisterNames_IA64 =
       BUILD_ENUM_STRINGS(RegisterNameDefs_IA64);
 
+  constexpr EnumStringDef<uint16_t> RegisterNameDefs_RISCV64[] = {
+#define CV_REGISTERS_RISCV64
+#define CV_REGISTER(name, val) CV_ENUM_CLASS_ENT(RegisterId, name),
+#define CV_REGISTER_ALIAS(name, val) CV_ENUM_CLASS_ENT(RegisterId, name),
+#include "llvm/DebugInfo/CodeView/CodeViewRegisters.def"
+#undef CV_REGISTER_ALIAS
+#undef CV_REGISTER
+#undef CV_REGISTERS_RISCV64
+  };
+  static constexpr auto RegisterNames_RISCV64 =
+      BUILD_ENUM_STRINGS(RegisterNameDefs_RISCV64);
+
   if (Cpu == CPUType::ARMNT) {
     return RegisterNames_ARM;
   } else if (Cpu == CPUType::ARM64) {
@@ -133,6 +145,8 @@ EnumStrings<uint16_t> getRegisterNames(CPUType Cpu) {
     return RegisterNames_PPC;
   } else if (Cpu == CPUType::Ia64 || Cpu == CPUType::Ia64_2) {
     return RegisterNames_IA64;
+  } else if (Cpu == CPUType::RISCV64) {
+    return RegisterNames_RISCV64;
   }
   return RegisterNames_X86;
 }
@@ -343,6 +357,7 @@ EnumStrings<unsigned> getCPUTypeNames() {
       CV_ENUM_CLASS_ENT(CPUType, HybridX86ARM64),
       CV_ENUM_CLASS_ENT(CPUType, ARM64EC),
       CV_ENUM_CLASS_ENT(CPUType, ARM64X),
+      CV_ENUM_CLASS_ENT(CPUType, RISCV64),
       CV_ENUM_CLASS_ENT(CPUType, Unknown),
       CV_ENUM_CLASS_ENT(CPUType, D3D11_Shader),
   };

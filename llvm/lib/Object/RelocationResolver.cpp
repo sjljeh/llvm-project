@@ -858,6 +858,35 @@ static uint64_t resolveCOFFAlpha(uint64_t Type, uint64_t Offset, uint64_t S,
   }
 }
 
+static bool supportsCOFFRISCV64(uint64_t Type) {
+  switch (Type) {
+  case COFF::IMAGE_REL_RISCV64_ADDR64:
+  case COFF::IMAGE_REL_RISCV64_ADDR32:
+  case COFF::IMAGE_REL_RISCV64_ADDR32NB:
+  case COFF::IMAGE_REL_RISCV64_REL32:
+  case COFF::IMAGE_REL_RISCV64_SECREL:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static uint64_t resolveCOFFRISCV64(uint64_t Type, uint64_t Offset, uint64_t S,
+                                   uint64_t LocData, int64_t /*Addend*/) {
+  switch (Type) {
+  case COFF::IMAGE_REL_RISCV64_ADDR64:
+    return S + LocData;
+  case COFF::IMAGE_REL_RISCV64_ADDR32:
+  case COFF::IMAGE_REL_RISCV64_ADDR32NB:
+  case COFF::IMAGE_REL_RISCV64_SECREL:
+    return (S + LocData) & 0xFFFFFFFF;
+  case COFF::IMAGE_REL_RISCV64_REL32:
+    return (S + LocData - Offset) & 0xFFFFFFFF;
+  default:
+    llvm_unreachable("Invalid relocation type");
+  }
+}
+
 static bool supportsMachOX86_64(uint64_t Type) {
   return Type == MachO::X86_64_RELOC_UNSIGNED;
 }
@@ -969,6 +998,8 @@ getRelocationResolver(const ObjectFile &Obj) {
       return {supportsCOFFMIPS, resolveCOFFMIPS};
     case Triple::ppcle:
       return {supportsCOFFPPC, resolveCOFFPPC};
+    case Triple::riscv64:
+      return {supportsCOFFRISCV64, resolveCOFFRISCV64};
     default:
       return {nullptr, nullptr};
     }

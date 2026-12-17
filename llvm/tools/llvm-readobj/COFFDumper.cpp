@@ -88,6 +88,8 @@ public:
         Types(100) {
     if (Obj->getMachine() == COFF::IMAGE_FILE_MACHINE_IA64)
       CompilationCPUType = CPUType::Ia64_2;
+    else if (Obj->getMachine() == COFF::IMAGE_FILE_MACHINE_RISCV64)
+      CompilationCPUType = CPUType::RISCV64;
   }
 
   void printFileHeaders() override;
@@ -380,6 +382,9 @@ constexpr EnumStringDef<COFF::MachineTypes> ImageFileMachineTypeDefs[] = {
     LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_FILE_MACHINE_POWERPC),
     LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_FILE_MACHINE_POWERPCFP),
     LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_FILE_MACHINE_R4000),
+    LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_FILE_MACHINE_RISCV32),
+    LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_FILE_MACHINE_RISCV64),
+    LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_FILE_MACHINE_RISCV128),
     LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_FILE_MACHINE_SH3),
     LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_FILE_MACHINE_SH3DSP),
     LLVM_READOBJ_ENUM_ENT(COFF, IMAGE_FILE_MACHINE_SH4),
@@ -1859,6 +1864,11 @@ void COFFDumper::printRelocation(const SectionRef &Section,
 
     SymbolName = *SymbolNameOrErr;
     SymbolIndex = Obj->getSymbolIndex(Obj->getCOFFSymbol(*Symbol));
+  } else if (Obj->getMachine() == COFF::IMAGE_FILE_MACHINE_RISCV64 &&
+             (RelocType == COFF::IMAGE_REL_RISCV64_PAIR ||
+              RelocType == COFF::IMAGE_REL_RISCV64_ADDEND)) {
+    SymbolIndex =
+        static_cast<int32_t>(Obj->getCOFFRelocation(Reloc)->SymbolTableIndex);
   }
 
   if (opts::ExpandRelocs) {

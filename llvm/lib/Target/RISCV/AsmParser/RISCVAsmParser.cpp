@@ -885,7 +885,8 @@ public:
     RISCV::Specifier VK = RISCV::S_None;
     return RISCVAsmParser::classifySymbolRef(getExpr(), VK) &&
            (VK == RISCV::S_LO || VK == RISCV::S_PCREL_LO ||
-            VK == RISCV::S_TPREL_LO || VK == ELF::R_RISCV_TLSDESC_LOAD_LO12 ||
+            VK == RISCV::S_TPREL_LO || VK == RISCV::S_SECREL_LO ||
+            VK == ELF::R_RISCV_TLSDESC_LOAD_LO12 ||
             VK == ELF::R_RISCV_TLSDESC_ADD_LO12);
   }
 
@@ -956,7 +957,8 @@ public:
 
     RISCV::Specifier VK = RISCV::S_None;
     return RISCVAsmParser::classifySymbolRef(getExpr(), VK) &&
-           (VK == ELF::R_RISCV_HI20 || VK == ELF::R_RISCV_TPREL_HI20);
+           (VK == ELF::R_RISCV_HI20 || VK == ELF::R_RISCV_TPREL_HI20 ||
+            VK == RISCV::S_SECREL_HI);
   }
 
   bool isUImm20AUIPC() const {
@@ -2202,10 +2204,13 @@ ParseStatus RISCVAsmParser::parseBareSymbol(OperandVector &Operands) {
   SMLoc S = getLoc();
   const MCExpr *Res;
 
-  if (getLexer().getKind() != AsmToken::Identifier)
+  if (getLexer().getKind() != AsmToken::Identifier &&
+      getLexer().getKind() != AsmToken::String)
     return ParseStatus::NoMatch;
 
   StringRef Identifier = getTok().getIdentifier();
+  if (Identifier.empty())
+    return ParseStatus::NoMatch;
   MCSymbol *Sym = getContext().getOrCreateSymbol(Identifier);
 
   if (Sym->isVariable()) {
@@ -2226,9 +2231,13 @@ ParseStatus RISCVAsmParser::parseCallSymbol(OperandVector &Operands) {
   SMLoc S = getLoc();
   const MCExpr *Res;
 
-  if (getLexer().getKind() != AsmToken::Identifier)
+  if (getLexer().getKind() != AsmToken::Identifier &&
+      getLexer().getKind() != AsmToken::String)
     return ParseStatus::NoMatch;
   std::string Identifier(getTok().getIdentifier());
+  if (Identifier.empty())
+    return ParseStatus::NoMatch;
+  SMLoc E = getTok().getEndLoc();
 
   if (getLexer().peekTok().is(AsmToken::At)) {
     Lex();
@@ -2260,9 +2269,13 @@ ParseStatus RISCVAsmParser::parseTailCallSymbol(OperandVector &Operands) {
   SMLoc S = getLoc();
   const MCExpr *Res;
 
-  if (getLexer().getKind() != AsmToken::Identifier)
+  if (getLexer().getKind() != AsmToken::Identifier &&
+      getLexer().getKind() != AsmToken::String)
     return ParseStatus::NoMatch;
   std::string Identifier(getTok().getIdentifier());
+  if (Identifier.empty())
+    return ParseStatus::NoMatch;
+  SMLoc E = getTok().getEndLoc();
 
   if (getLexer().peekTok().is(AsmToken::At)) {
     Lex();

@@ -9,6 +9,9 @@
 #include "RISCVAsmBackend.h"
 #include "RISCVFixupKinds.h"
 #include "llvm/ADT/APInt.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/BinaryFormat/COFF.h"
 #include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCAssembler.h"
 #include "llvm/MC/MCContext.h"
@@ -46,8 +49,35 @@ RISCVAsmBackend::RISCVAsmBackend(const MCSubtargetInfo &STI, uint8_t OSABI,
   };
   static constexpr auto RelocKinds = BUILD_ENUM_STRINGS(RelocKindDefs);
 
+  constexpr EnumStringDef<uint16_t> COFFRelocKindDefs[] = {
+      {{"IMAGE_REL_RISCV64_ABSOLUTE"}, COFF::IMAGE_REL_RISCV64_ABSOLUTE},
+      {{"IMAGE_REL_RISCV64_ADDR64"}, COFF::IMAGE_REL_RISCV64_ADDR64},
+      {{"IMAGE_REL_RISCV64_ADDR32"}, COFF::IMAGE_REL_RISCV64_ADDR32},
+      {{"IMAGE_REL_RISCV64_ADDR32NB"}, COFF::IMAGE_REL_RISCV64_ADDR32NB},
+      {{"IMAGE_REL_RISCV64_REL32"}, COFF::IMAGE_REL_RISCV64_REL32},
+      {{"IMAGE_REL_RISCV64_SECTION"}, COFF::IMAGE_REL_RISCV64_SECTION},
+      {{"IMAGE_REL_RISCV64_SECREL"}, COFF::IMAGE_REL_RISCV64_SECREL},
+      {{"IMAGE_REL_RISCV64_SECREL_HI20"}, COFF::IMAGE_REL_RISCV64_SECREL_HI20},
+      {{"IMAGE_REL_RISCV64_SECREL_LO12I"}, COFF::IMAGE_REL_RISCV64_SECREL_LO12I},
+      {{"IMAGE_REL_RISCV64_SECREL_LO12S"}, COFF::IMAGE_REL_RISCV64_SECREL_LO12S},
+      {{"IMAGE_REL_RISCV64_BRANCH12"}, COFF::IMAGE_REL_RISCV64_BRANCH12},
+      {{"IMAGE_REL_RISCV64_JAL20"}, COFF::IMAGE_REL_RISCV64_JAL20},
+      {{"IMAGE_REL_RISCV64_CALL"}, COFF::IMAGE_REL_RISCV64_CALL},
+      {{"IMAGE_REL_RISCV64_PCREL32_I"}, COFF::IMAGE_REL_RISCV64_PCREL32_I},
+      {{"IMAGE_REL_RISCV64_PCREL32_S"}, COFF::IMAGE_REL_RISCV64_PCREL32_S},
+      {{"IMAGE_REL_RISCV64_PCREL_HI20"}, COFF::IMAGE_REL_RISCV64_PCREL_HI20},
+      {{"IMAGE_REL_RISCV64_PCREL_LO12I"}, COFF::IMAGE_REL_RISCV64_PCREL_LO12I},
+      {{"IMAGE_REL_RISCV64_PCREL_LO12S"}, COFF::IMAGE_REL_RISCV64_PCREL_LO12S},
+      {{"IMAGE_REL_RISCV64_PAIR"}, COFF::IMAGE_REL_RISCV64_PAIR},
+      {{"IMAGE_REL_RISCV64_ADDEND"}, COFF::IMAGE_REL_RISCV64_ADDEND},
+      {{"IMAGE_REL_RISCV64_TOKEN"}, COFF::IMAGE_REL_RISCV64_TOKEN},
+  };
+  static constexpr auto COFFRelocKinds = BUILD_ENUM_STRINGS(COFFRelocKindDefs);
+
   if (STI.getTargetTriple().isOSBinFormatELF())
     TargetRelocKinds = RelocKinds;
+  else if (STI.getTargetTriple().isOSBinFormatCOFF())
+    TargetRelocKinds = COFFRelocKinds;
 }
 
 MCFixupKindInfo RISCVAsmBackend::getFixupKindInfo(MCFixupKind Kind) const {
@@ -70,6 +100,13 @@ MCFixupKindInfo RISCVAsmBackend::getFixupKindInfo(MCFixupKind Kind) const {
       {"fixup_riscv_rvc_imm", 0, 16, 0},
       {"fixup_riscv_call", 0, 64, 0},
       {"fixup_riscv_call_plt", 0, 64, 0},
+
+      // Windows COFF fixups
+      {"fixup_riscv_pcrel32_i", 0, 64, 0},
+      {"fixup_riscv_pcrel32_s", 0, 64, 0},
+      {"fixup_riscv_secrel_hi20", 12, 20, 0},
+      {"fixup_riscv_secrel_lo12_i", 20, 12, 0},
+      {"fixup_riscv_secrel_lo12_s", 0, 32, 0},
 
       // Qualcomm fixups
       {"fixup_riscv_qc_e_branch", 0, 48, 0},
@@ -345,7 +382,8 @@ void RISCVAsmBackend::relaxInstruction(MCFragment &F) const {
   case RISCV::PseudoLongQC_E_BGEUI:
   case RISCV::PseudoLongCV_BEQIMM:
   case RISCV::PseudoLongCV_BNEIMM:
-    if (STI.hasFeature(RISCV::FeatureRelax)) {
+    if (STI.hasFeature(RISCV::FeatureRelax) &&
+        !STI.getTargetTriple().isOSBinFormatCOFF()) {
       // F must be linker-relaxable, or the skip would resolve to a constant.
       assert(F.isLinkerRelaxable() && F.getNext());
       MCSymbol *Skip = getContext().createTempSymbol();
@@ -553,9 +591,12 @@ static uint64_t adjustFixupValue(const MCFixup &Fixup, uint64_t Value,
   case FK_Data_4:
   case FK_Data_8:
   case FK_Data_leb128:
+  case FK_SecRel_2:
+  case FK_SecRel_4:
     return Value;
   case RISCV::fixup_riscv_lo12_i:
   case RISCV::fixup_riscv_pcrel_lo12_i:
+  case RISCV::fixup_riscv_secrel_lo12_i:
     return Value & 0xfff;
   case RISCV::fixup_riscv_12_i:
     if (!isInt<12>(Value)) {
@@ -565,9 +606,11 @@ static uint64_t adjustFixupValue(const MCFixup &Fixup, uint64_t Value,
     return Value & 0xfff;
   case RISCV::fixup_riscv_lo12_s:
   case RISCV::fixup_riscv_pcrel_lo12_s:
+  case RISCV::fixup_riscv_secrel_lo12_s:
     return (((Value >> 5) & 0x7f) << 25) | ((Value & 0x1f) << 7);
   case RISCV::fixup_riscv_hi20:
   case RISCV::fixup_riscv_pcrel_hi20:
+  case RISCV::fixup_riscv_secrel_hi20:
     // Add 1 if bit 11 is 1, to compensate for low 12 bits being negative.
     return ((Value + 0x800) >> 12) & 0xfffff;
   case RISCV::fixup_riscv_jal: {
@@ -607,13 +650,25 @@ static uint64_t adjustFixupValue(const MCFixup &Fixup, uint64_t Value,
     return Value;
   }
   case RISCV::fixup_riscv_call:
-  case RISCV::fixup_riscv_call_plt: {
-    // Jalr will add UpperImm with the sign-extended 12-bit LowerImm,
+  case RISCV::fixup_riscv_call_plt:
+  case RISCV::fixup_riscv_pcrel32_i: {
+    if (Ctx.getTargetTriple().isOSBinFormatCOFF() &&
+        !isInt<32>(static_cast<int64_t>(Value) + 0x800LL))
+      Ctx.reportError(Fixup.getLoc(), "fixup value out of range");
+    // Jalr/I-type will add UpperImm with the sign-extended 12-bit LowerImm,
     // we need to add 0x800ULL before extract upper bits to reflect the
     // effect of the sign extension.
     uint64_t UpperImm = (Value + 0x800ULL) & 0xfffff000ULL;
     uint64_t LowerImm = Value & 0xfffULL;
     return UpperImm | ((LowerImm << 20) << 32);
+  }
+  case RISCV::fixup_riscv_pcrel32_s: {
+    if (!isInt<32>(static_cast<int64_t>(Value) + 0x800LL))
+      Ctx.reportError(Fixup.getLoc(), "fixup value out of range");
+    uint64_t UpperImm = (Value + 0x800ULL) & 0xfffff000ULL;
+    uint64_t LowerImm =
+        (((Value >> 5) & 0x7fULL) << 25) | ((Value & 0x1fULL) << 7);
+    return UpperImm | (LowerImm << 32);
   }
   case RISCV::fixup_riscv_rvc_jump: {
     if (!isInt<12>(Value))
@@ -1075,6 +1130,153 @@ public:
   }
 };
 
+class WinCOFFRISCVAsmBackend : public RISCVAsmBackend {
+  using FixupKey = std::pair<const MCFragment *, uint32_t>;
+  DenseSet<const MCSection *> AnalyzedSections;
+  DenseMap<FixupKey, MCFixupKind> FusedHiToLoKind;
+  DenseSet<FixupKey> FusedLoKeys;
+
+  void analyzeSection(const MCSection *Sec) {
+    if (!Sec || !AnalyzedSections.insert(Sec).second)
+      return;
+    struct ConsumerInfo {
+      unsigned Count = 0;
+      const MCFragment *LoFrag = nullptr;
+      uint32_t LoOffset = 0;
+      MCFixupKind LoKind = FirstTargetFixupKind;
+    };
+    DenseMap<FixupKey, ConsumerInfo> Consumers;
+    for (const MCFragment &Frag : *Sec) {
+      for (const MCFixup &Fx : Frag.getFixups()) {
+        MCFixupKind Kind = Fx.getKind();
+        if (Kind != RISCV::fixup_riscv_pcrel_lo12_i &&
+            Kind != RISCV::fixup_riscv_pcrel_lo12_s)
+          continue;
+        const auto *SpecExpr = dyn_cast_or_null<MCSpecifierExpr>(Fx.getValue());
+        if (!SpecExpr)
+          continue;
+        const MCFragment *HiFrag = nullptr;
+        const MCFixup *HiFx = getPCRelHiFixup(*SpecExpr, &HiFrag);
+        if (!HiFx || !HiFrag || HiFrag->getParent() != Sec)
+          continue;
+        auto &Info = Consumers[{HiFrag, HiFx->getOffset()}];
+        ++Info.Count;
+        if (Info.Count == 1) {
+          Info.LoFrag = &Frag;
+          Info.LoOffset = Fx.getOffset();
+          Info.LoKind = Kind;
+        }
+      }
+    }
+    for (const auto &Entry : Consumers) {
+      const FixupKey &HiKey = Entry.first;
+      const ConsumerInfo &Info = Entry.second;
+      if (Info.Count == 1 && Info.LoFrag == HiKey.first &&
+          Info.LoOffset == HiKey.second + 4) {
+        FusedHiToLoKind[HiKey] = Info.LoKind;
+        FusedLoKeys.insert({Info.LoFrag, Info.LoOffset});
+      }
+    }
+  }
+
+public:
+  WinCOFFRISCVAsmBackend(const MCSubtargetInfo &STI, uint8_t OSABI,
+                         bool Is64Bit, bool IsLittleEndian,
+                         const MCTargetOptions &Options)
+      : RISCVAsmBackend(STI, OSABI, Is64Bit, IsLittleEndian, Options) {}
+
+  std::unique_ptr<MCObjectTargetWriter>
+  createObjectTargetWriter() const override {
+    return createRISCVWinCOFFObjectWriter(STI.getTargetTriple());
+  }
+
+  // Byte-deleting linker relaxation (R_RISCV_ALIGN / R_RISCV_RELAX) is
+  // strictly prohibited on Windows COFF.
+  bool relaxAlign(MCFragment &, unsigned &) override { return false; }
+
+  bool addReloc(const MCFragment &F, const MCFixup &Fixup,
+                const MCValue &Target, uint64_t &FixedValue,
+                bool IsResolved) override {
+    if (!IsResolved)
+      Asm->getWriter().recordRelocation(F, Fixup, Target, FixedValue);
+    return IsResolved;
+  }
+
+  std::optional<bool> evaluateFixup(const MCFragment &F, MCFixup &Fixup,
+                                    MCValue &Target, uint64_t &Value) override {
+    MCFixupKind Kind = Fixup.getKind();
+    if (Kind != RISCV::fixup_riscv_pcrel_lo12_i &&
+        Kind != RISCV::fixup_riscv_pcrel_lo12_s)
+      return {};
+
+    const MCFragment *AUIPCDF = nullptr;
+    const MCFixup *AUIPCFixup =
+        getPCRelHiFixup(cast<MCSpecifierExpr>(*Fixup.getValue()), &AUIPCDF);
+    if (!AUIPCFixup || !AUIPCDF) {
+      getContext().reportError(Fixup.getLoc(),
+                               "could not find corresponding %pcrel_hi");
+      return true;
+    }
+    if (AUIPCDF->getParent() != F.getParent()) {
+      getContext().reportError(
+          Fixup.getLoc(),
+          "%pcrel_lo must be in the same section as its paired %pcrel_hi");
+      return true;
+    }
+
+    MCValue AUIPCTarget;
+    if (!AUIPCFixup->getValue()->evaluateAsRelocatable(AUIPCTarget, Asm))
+      return true;
+    if (!AUIPCTarget.getAddSym())
+      return false;
+
+    // Direct-symbol COFF model: rewrite %pcrel_lo's target directly to the
+    // symbol and addend referenced by its paired AUIPC.
+    Target = AUIPCTarget;
+    const MCSymbol &SA = *AUIPCTarget.getAddSym();
+    bool IsResolved =
+        !AUIPCTarget.getSubSym() && !SA.isUndefined() && !SA.isAbsolute() &&
+        Asm->getWriter().isSymbolRefDifferenceFullyResolvedImpl(
+            SA, *AUIPCDF, /*InSet=*/false, /*IsPCRel=*/true);
+    if (!IsResolved)
+      return false;
+
+    Value = Asm->getSymbolOffset(SA) + AUIPCTarget.getConstant();
+    Value -= Asm->getFragmentOffset(*AUIPCDF) + AUIPCFixup->getOffset();
+    return true;
+  }
+
+  void applyFixup(const MCFragment &F, const MCFixup &Fixup,
+                  const MCValue &Target, uint8_t *Data, uint64_t Value,
+                  bool IsResolved) override {
+    analyzeSection(F.getParent());
+    FixupKey Key{&F, Fixup.getOffset()};
+    if (!IsResolved) {
+      if ((Fixup.getKind() == RISCV::fixup_riscv_pcrel_lo12_i ||
+           Fixup.getKind() == RISCV::fixup_riscv_pcrel_lo12_s) &&
+          FusedLoKeys.contains(Key)) {
+        return;
+      }
+      if (Fixup.getKind() == RISCV::fixup_riscv_pcrel_hi20) {
+        auto It = FusedHiToLoKind.find(Key);
+        if (It != FusedHiToLoKind.end()) {
+          MCFixupKind CompoundKind =
+              It->second == RISCV::fixup_riscv_pcrel_lo12_i
+                  ? MCFixupKind(RISCV::fixup_riscv_pcrel32_i)
+                  : MCFixupKind(RISCV::fixup_riscv_pcrel32_s);
+          MCFixup CompoundFixup = MCFixup::create(
+              Fixup.getOffset(), Fixup.getValue(), CompoundKind,
+              /*PCRel=*/true);
+          RISCVAsmBackend::applyFixup(F, CompoundFixup, Target, Data, Value,
+                                      /*IsResolved=*/false);
+          return;
+        }
+      }
+    }
+    RISCVAsmBackend::applyFixup(F, Fixup, Target, Data, Value, IsResolved);
+  }
+};
+
 MCAsmBackend *llvm::createRISCVAsmBackend(const Target &T,
                                           const MCSubtargetInfo &STI,
                                           const MCRegisterInfo &MRI,
@@ -1084,6 +1286,9 @@ MCAsmBackend *llvm::createRISCVAsmBackend(const Target &T,
   if (TT.isOSBinFormatMachO())
     return new DarwinRISCVAsmBackend(STI, OSABI, TT.isArch64Bit(),
                                      TT.isLittleEndian(), Options);
+  if (TT.isOSBinFormatCOFF())
+    return new WinCOFFRISCVAsmBackend(STI, OSABI, TT.isArch64Bit(),
+                                      TT.isLittleEndian(), Options);
 
   return new RISCVAsmBackend(STI, OSABI, TT.isArch64Bit(), TT.isLittleEndian(),
                              Options);

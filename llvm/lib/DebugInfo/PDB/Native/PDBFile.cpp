@@ -428,6 +428,7 @@ uint32_t PDBFile::getPointerSize() {
   case PDB_Machine::Arm64EC:
   case PDB_Machine::Arm64X:
   case PDB_Machine::Ia64:
+  case PDB_Machine::RiscV64:
     return 8;
   default:
     return 4;

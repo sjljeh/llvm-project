@@ -1,0 +1,29 @@
+# REQUIRES: riscv-registered-target
+# RUN: llvm-mc -triple=riscv64-pc-windows-msvc \
+# RUN:   -mattr=+m,+a,+f,+d,+c,+zba,+zbb,+zbs,+zicbom,+zicbop,+zicboz,+zfhmin,+zihintpause,+zkt \
+# RUN:   -filetype=obj %s -o %t.obj
+# RUN: llvm-objdump -d --no-show-raw-insn %t.obj | FileCheck %s
+
+# Verify llvm-objdump decodes mandatory RVA22U64 instructions by default on
+# COFF-riscv64 without requiring explicit --mattr flags.
+# CHECK:      file format coff-riscv64
+# CHECK:      sh3add t3, t4, t3
+# CHECK-NEXT: bext t5, t5, t6
+# CHECK-NEXT: rev8 a0, a0
+# CHECK-NEXT: cbo.zero (a0)
+# CHECK-NEXT: pause
+# CHECK-NEXT: flh fa0, 0x0(a0)
+# CHECK-NEXT: ebreak
+# CHECK-NEXT: ret
+
+  .text
+  .globl rva22_probe
+rva22_probe:
+  sh3add t3, t4, t3
+  bext   t5, t5, t6
+  rev8   a0, a0
+  cbo.zero 0(a0)
+  pause
+  flh    fa0, 0(a0)
+  c.ebreak
+  c.jr   ra

@@ -48,6 +48,18 @@ enum Fixups {
   // pair composed of adjacent auipc+jalr instructions.
   fixup_riscv_call_plt,
 
+  // Windows COFF specific fixups:
+  // Adjacent 8-byte AUIPC + I-type (ADDI/LD/LW/FLD) PC-relative pair
+  fixup_riscv_pcrel32_i,
+  // Adjacent 8-byte AUIPC + S-type (SD/SW/FSD) PC-relative pair
+  fixup_riscv_pcrel32_s,
+  // 20-bit section-relative high fixup (%secrel_hi) for LUI
+  fixup_riscv_secrel_hi20,
+  // 12-bit section-relative low fixup (%secrel_lo) for I-type instructions
+  fixup_riscv_secrel_lo12_i,
+  // 12-bit section-relative low fixup (%secrel_lo) for S-type instructions
+  fixup_riscv_secrel_lo12_s,
+
   // Qualcomm specific fixups
   // 12-bit fixup for symbol references in the 48-bit Xqcibi branch immediate
   // instructions

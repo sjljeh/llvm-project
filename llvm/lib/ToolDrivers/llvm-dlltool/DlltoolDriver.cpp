@@ -72,6 +72,7 @@ MachineTypes getEmulation(StringRef S) {
       .Cases({"mips", "r4000"}, IMAGE_FILE_MACHINE_R4000)
       .Cases({"ppc", "powerpc"}, IMAGE_FILE_MACHINE_POWERPC)
       .Case("ia64", IMAGE_FILE_MACHINE_IA64)
+      .Case("riscv64", IMAGE_FILE_MACHINE_RISCV64)
       .Default(IMAGE_FILE_MACHINE_UNKNOWN);
 }
 
@@ -97,6 +98,8 @@ MachineTypes getMachine(Triple T) {
     return COFF::IMAGE_FILE_MACHINE_POWERPC;
   case Triple::ia64:
     return COFF::IMAGE_FILE_MACHINE_IA64;
+  case Triple::riscv64:
+    return COFF::IMAGE_FILE_MACHINE_RISCV64;
   default:
     return COFF::IMAGE_FILE_MACHINE_UNKNOWN;
   }
