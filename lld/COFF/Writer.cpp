@@ -17,6 +17,7 @@
 #include "PDB.h"
 #include "SymbolTable.h"
 #include "Symbols.h"
+#include "Target.h"
 #include "lld/Common/ErrorHandler.h"
 #include "lld/Common/Memory.h"
 #include "lld/Common/Timer.h"
@@ -369,6 +370,8 @@ private:
   size_t addEntryToStringTable(StringRef str);
 
   OutputSection *findSection(StringRef name);
+  bool hasAbsolutePdata() const;
+  void orderAbsolutePdata(OutputSection *sec, std::vector<Baserel> &v);
   void addBaserels();
   void addBaserelBlocks(std::vector<Baserel> &v);
   void createDynamicRelocs();
@@ -418,6 +421,7 @@ private:
 
   uint32_t dosStubSize;
   uint32_t coffHeaderOffset;
+  std::vector<uint32_t> pdataOrder;
   uint32_t peHeaderOffset;
   uint32_t dataDirOffset64;
 
@@ -551,6 +555,21 @@ bool Writer::isInRange(uint16_t relType, uint64_t s, uint64_t p, int margin,
     default:
       return true;
     }
+  } else if (machine == IMAGE_FILE_MACHINE_R4000) {
+    if (relType != IMAGE_REL_MIPS_JMPADDR)
+      return true;
+    uint64_t base = ctx.config.imageBase;
+    uint64_t pVA = base + p + 4;
+    uint64_t sVA = base + s;
+    if ((pVA & 0xf0000000ULL) != (sVA & 0xf0000000ULL))
+      return false;
+    if (margin > 0) {
+      uint64_t pEnd = pVA + margin;
+      uint64_t sEnd = sVA + margin;
+      if ((pEnd & 0xf0000000ULL) != (sEnd & 0xf0000000ULL))
+        return false;
+    }
+    return true;
   } else {
     return true;
   }
@@ -563,20 +582,31 @@ Writer::getThunk(DenseMap<std::pair<uint64_t, int64_t>, Defined *> &lastThunks,
                  Defined *target, int64_t addend, uint64_t p, uint16_t type,
                  int margin, MachineTypes machine) {
   Defined *&lastThunk = lastThunks[{target->getRVA(), addend}];
-  if (lastThunk && isInRange(type, lastThunk->getRVA(), p, margin, machine))
-    return {lastThunk, false};
-  Chunk *c;
-  switch (getMachineArchType(machine)) {
-  case Triple::thumb:
-    c = make<RangeExtensionThunkARM>(ctx, target, addend);
-    break;
-  case Triple::aarch64:
-    c = make<RangeExtensionThunkARM64>(machine, target);
-    break;
-  default:
-    llvm_unreachable("Unexpected architecture");
+  if (lastThunk) {
+    uint64_t lastThunkRVA = lastThunk->getRVA();
+    if (machine == IMAGE_FILE_MACHINE_R4000 || machine == ARMNT)
+      lastThunkRVA = static_cast<uint32_t>(lastThunkRVA + addend);
+    if (isInRange(type, lastThunkRVA, p, margin, machine))
+      return {lastThunk, false};
   }
-  Defined *d = make<DefinedSynthetic>("range_extension_thunk", c);
+  Chunk *c;
+  if (machine == IMAGE_FILE_MACHINE_R4000) {
+    c = make<RangeExtensionThunkMIPS>(ctx, target, addend);
+  } else {
+    switch (getMachineArchType(machine)) {
+    case Triple::thumb:
+      c = make<RangeExtensionThunkARM>(ctx, target, addend);
+      break;
+    case Triple::aarch64:
+      c = make<RangeExtensionThunkARM64>(machine, target);
+      break;
+    default:
+      llvm_unreachable("Unexpected architecture");
+    }
+  }
+  bool hasEncodedAddend = machine == IMAGE_FILE_MACHINE_R4000;
+  uint32_t symbolOffset = hasEncodedAddend ? uint32_t(-addend) : 0;
+  Defined *d = make<DefinedSynthetic>("range_extension_thunk", c, symbolOffset);
   lastThunk = d;
   return {d, true};
 }
@@ -595,12 +625,15 @@ Writer::getThunk(DenseMap<std::pair<uint64_t, int64_t>, Defined *> &lastThunks,
 bool Writer::createThunks(OutputSection *os, int margin) {
   bool addressesChanged = false;
   DenseMap<std::pair<uint64_t, int64_t>, Defined *> lastThunks;
+  DenseMap<std::pair<uint64_t, int64_t>, Defined *> preLastThunks;
   DenseMap<std::pair<ObjFile *, Defined *>, uint32_t> thunkSymtabIndices;
   size_t thunksSize = 0;
   // Append thunks without repeatedly shifting the remaining chunks.
   std::vector<Chunk *> newChunks;
   newChunks.reserve(os->chunks.size());
   for (Chunk *c : os->chunks) {
+    size_t scStartPos = newChunks.size();
+    std::vector<Chunk *> preThunks;
     newChunks.push_back(c);
     SectionChunk *sc = dyn_cast<SectionChunk>(c);
     if (!sc) {
@@ -623,6 +656,11 @@ bool Writer::createThunks(OutputSection *os, int margin) {
         file->getCOFFObj()->getRelocations(sc->header);
     for (size_t j = 0, e = originalRelocs.size(); j < e; ++j) {
       const coff_relocation &rel = originalRelocs[j];
+      if (ctx.target->isMetadataRelocation(rel))
+        continue;
+      if (machine == IMAGE_FILE_MACHINE_R4000 &&
+          rel.Type != IMAGE_REL_MIPS_JMPADDR)
+        continue;
       Symbol *relocTarget = file->getSymbol(rel.SymbolTableIndex);
 
       // The estimate of the source address P should be pretty accurate,
@@ -644,6 +682,10 @@ bool Writer::createThunks(OutputSection *os, int margin) {
         addend = getARMBranchAddend(
             rel.Type, sc->getContents().data() + rel.VirtualAddress);
         s = static_cast<uint32_t>(s + addend);
+      } else if (machine == IMAGE_FILE_MACHINE_R4000 &&
+                 rel.Type == IMAGE_REL_MIPS_JMPADDR) {
+        addend = sc->getMipsJmpAddrAddend(rel);
+        s = static_cast<uint32_t>(s + addend);
       }
 
       // A target in the relocation's own chunk needs no margin: thunks are
@@ -657,14 +699,38 @@ bool Writer::createThunks(OutputSection *os, int margin) {
       if (isInRange(rel.Type, s, p, margin, machine))
         continue;
 
+      // For MIPS, a chunk may itself straddle a 256 MB segment boundary so
+      // that a thunk placed after sc lies in the next segment while a thunk
+      // placed before sc stays in the caller's segment.
+      bool placeBefore = false;
+      if (machine == IMAGE_FILE_MACHINE_R4000) {
+        uint64_t base = ctx.config.imageBase;
+        uint64_t callerSeg = (base + p + 4) & 0xf0000000ULL;
+        uint64_t afterSeg = (base + thunkInsertionRVA) & 0xf0000000ULL;
+        if (callerSeg != afterSeg) {
+          uint64_t beforeRVA = sc->getRVA() + thunksSize;
+          uint64_t beforeSeg = (base + beforeRVA) & 0xf0000000ULL;
+          if (callerSeg == beforeSeg)
+            placeBefore = true;
+          else
+            continue;
+        }
+      }
+
       // If the target isn't in range, hook it up to an existing or new thunk.
+      auto &thunkMap = placeBefore ? preLastThunks : lastThunks;
       auto [thunk, wasNew] =
-          getThunk(lastThunks, sym, addend, p, rel.Type, margin, machine);
+          getThunk(thunkMap, sym, addend, p, rel.Type, margin, machine);
       if (wasNew) {
         Chunk *thunkChunk = thunk->getChunk();
-        thunkChunk->setRVA(
-            thunkInsertionRVA); // Estimate of where it will be located.
-        newChunks.push_back(thunkChunk);
+        if (placeBefore) {
+          thunkChunk->setRVA(sc->getRVA() + thunksSize);
+          preThunks.push_back(thunkChunk);
+        } else {
+          thunkChunk->setRVA(
+              thunkInsertionRVA); // Estimate of where it will be located.
+          newChunks.push_back(thunkChunk);
+        }
         thunksSize += thunkChunk->getSize();
         thunkInsertionRVA += thunkChunk->getSize();
         addressesChanged = true;
@@ -679,6 +745,10 @@ bool Writer::createThunks(OutputSection *os, int margin) {
         thunkSymbolIndex = file->addRangeThunkSymbol(thunk);
       relocReplacements.emplace_back(j, thunkSymbolIndex);
     }
+
+    if (!preThunks.empty())
+      newChunks.insert(newChunks.begin() + scStartPos, preThunks.begin(),
+                       preThunks.end());
 
     // Get a writable copy of this section's relocations so they can be
     // modified. If the relocations point into the object file, allocate new
@@ -768,6 +838,11 @@ bool Writer::verifyRanges(const std::vector<Chunk *> chunks) {
 
     ArrayRef<coff_relocation> relocs = sc->getRelocs();
     for (const coff_relocation &rel : relocs) {
+      if (ctx.target->isMetadataRelocation(rel))
+        continue;
+      if (machine == IMAGE_FILE_MACHINE_R4000 &&
+          rel.Type != IMAGE_REL_MIPS_JMPADDR)
+        continue;
       Symbol *relocTarget = sc->file->getSymbol(rel.SymbolTableIndex);
 
       Defined *sym = dyn_cast_or_null<Defined>(relocTarget);
@@ -784,6 +859,9 @@ bool Writer::verifyRanges(const std::vector<Chunk *> chunks) {
         s = static_cast<uint32_t>(
             s + getARMBranchAddend(rel.Type, sc->getContents().data() +
                                                  rel.VirtualAddress));
+      else if (machine == IMAGE_FILE_MACHINE_R4000 &&
+               rel.Type == IMAGE_REL_MIPS_JMPADDR)
+        s = static_cast<uint32_t>(s + sc->getMipsJmpAddrAddend(rel));
 
       if (!isInRange(rel.Type, s, p, 0, machine))
         return false;
@@ -795,7 +873,8 @@ bool Writer::verifyRanges(const std::vector<Chunk *> chunks) {
 // Assign addresses and add thunks if necessary.
 void Writer::finalizeAddresses() {
   assignAddresses();
-  if (ctx.config.machine != ARMNT && !isAnyArm64(ctx.config.machine))
+  if (ctx.config.machine != ARMNT && !isAnyArm64(ctx.config.machine) &&
+      ctx.config.machine != IMAGE_FILE_MACHINE_R4000)
     return;
 
   size_t origNumChunks = 0;
@@ -852,9 +931,13 @@ void Writer::finalizeAddresses() {
         addressesChanged |= createThunks(sec, margin);
     }
     // If the verification above thought we needed thunks, we should have
-    // added some.
-    assert(addressesChanged);
-    (void)addressesChanged;
+    // added some. On MIPS, a single monolithic chunk spanning > 256 MB may
+    // have no reachable thunk boundary; return so relocation application
+    // diagnoses the 256 MB boundary crossing cleanly.
+    if (!addressesChanged) {
+      assert(ctx.config.machine == IMAGE_FILE_MACHINE_R4000);
+      return;
+    }
 
     // Recalculate the layout for the whole image (and verify the ranges at
     // the start of the next round).
@@ -924,6 +1007,12 @@ void Writer::run() {
     layoutSections();
     populateVolatileMetadata();
     finalizeAddresses();
+    if (ctx.config.machine == IMAGE_FILE_MACHINE_R4000) {
+      if (auto *gp = dyn_cast_or_null<Defined>(ctx.symtab.find("_gp"))) {
+        if (gp->getChunk() || isa<DefinedAbsolute>(gp))
+          ctx.mipsGlobalPointerRVA = gp->getRVA();
+      }
+    }
     removeEmptySections();
     assignOutputSectionIndices();
     setECSymbols();
@@ -1052,8 +1141,26 @@ bool Writer::fixGnuImportChunks() {
   fixPartialSectionChars(".idata", rdata);
 
   bool hasIdata = false;
+  DenseMap<const ObjFile *, size_t> objOrder;
+  for (size_t i = 0, e = ctx.objFileInstances.size(); i != e; ++i)
+    objOrder[ctx.objFileInstances[i]] = i;
+
+  auto getIdataRank = [](const SectionChunk *sc) -> int {
+    if (sc->getSize() == 0)
+      return 0; // Empty head anchor from the import descriptor object.
+    if (sc->getRelocs().empty() &&
+        (!sc->hasData ||
+         llvm::all_of(sc->getContents(), [](uint8_t b) { return b == 0; })))
+      return 2; // Null-terminator trailer (zero bytes, no relocations).
+    return 1;   // Regular import entry (by-name relocation or non-zero ordinal).
+  };
+
   // Sort all .idata$* chunks, grouping chunks from the same library,
   // with alphabetical ordering of the object files within a library.
+  // For COFF long-format import libraries whose archive members all share the
+  // same member name (e.g. "FOO.dll"), order .idata$4 and .idata$5 chunks by
+  // role (head anchor -> regular entries -> null terminator) and preserve
+  // deterministic ObjFile order so ILT and IAT remain in 1-to-1 lockstep.
   for (auto it : partialSections) {
     PartialSection *pSec = it.second;
     if (!pSec->name.starts_with(".idata"))
@@ -1061,6 +1168,7 @@ bool Writer::fixGnuImportChunks() {
 
     if (!pSec->chunks.empty())
       hasIdata = true;
+    bool isIltOrIat = pSec->name == ".idata$4" || pSec->name == ".idata$5";
     llvm::stable_sort(pSec->chunks, [&](Chunk *s, Chunk *t) {
       SectionChunk *sc1 = dyn_cast<SectionChunk>(s);
       SectionChunk *sc2 = dyn_cast<SectionChunk>(t);
@@ -1076,7 +1184,16 @@ bool Writer::fixGnuImportChunks() {
           (sc1->file->parentName + "/" + sc1->file->getName()).str();
       std::string key2 =
           (sc2->file->parentName + "/" + sc2->file->getName()).str();
-      return key1 < key2;
+      if (key1 != key2)
+        return key1 < key2;
+      if (isIltOrIat) {
+        int rank1 = getIdataRank(sc1);
+        int rank2 = getIdataRank(sc2);
+        if (rank1 != rank2)
+          return rank1 < rank2;
+        return objOrder.lookup(sc1->file) < objOrder.lookup(sc2->file);
+      }
+      return false;
     });
   }
   return hasIdata;
@@ -1440,6 +1557,77 @@ void Writer::createMiscChunks() {
 
   // Create thunks for locally-dllimported symbols.
   ctx.forEachSymtab([&](SymbolTable &symtab) {
+    if (symtab.machine == IMAGE_FILE_MACHINE_R4000) {
+      if (auto *gp = dyn_cast_or_null<DefinedSynthetic>(symtab.find("_gp"))) {
+        bool gpUsed = false;
+        for (ObjFile *file : ctx.objFileInstances) {
+          for (Chunk *c : file->getChunks()) {
+            auto *sc = dyn_cast<SectionChunk>(c);
+            if (!sc || !sc->live)
+              continue;
+            for (const coff_relocation &rel : sc->getRelocs()) {
+              if (ctx.target->isMetadataRelocation(rel))
+                continue;
+              if (rel.Type == IMAGE_REL_MIPS_GPREL ||
+                  rel.Type == IMAGE_REL_MIPS_LITERAL ||
+                  file->getSymbol(rel.SymbolTableIndex) == gp) {
+                gpUsed = true;
+                break;
+              }
+            }
+            if (gpUsed)
+              break;
+          }
+          if (gpUsed)
+            break;
+        }
+
+        OutputSection *sdataSec = nullptr;
+        OutputSection *sbssSec = nullptr;
+        OutputSection *gprelSec = nullptr;
+        auto hasData = [](OutputSection *sec) {
+          return sec && llvm::any_of(sec->chunks, [](Chunk *c) {
+                   return c->getSize() != 0;
+                 });
+        };
+        for (OutputSection *sec : ctx.outputSections) {
+          if (!hasData(sec))
+            continue;
+          if (sec->name == ".sdata") {
+            if (!sdataSec)
+              sdataSec = sec;
+            else {
+              sdataSec->merge(sec);
+              sdataSec->header.Characteristics |= sec->header.Characteristics;
+            }
+          } else if (sec->name == ".sbss") {
+            if (!sbssSec)
+              sbssSec = sec;
+            else {
+              sbssSec->merge(sec);
+              sbssSec->header.Characteristics |= sec->header.Characteristics;
+            }
+          } else if ((sec->header.Characteristics & IMAGE_SCN_GPREL) &&
+                     !gprelSec) {
+            gprelSec = sec;
+          }
+        }
+        if (sdataSec && sbssSec) {
+          sdataSec->merge(sbssSec);
+          sbssSec = nullptr;
+        }
+        OutputSection *gpSec =
+            sdataSec ? sdataSec : (sbssSec ? sbssSec : gprelSec);
+        if (!gpSec && gpUsed)
+          gpSec = hasData(dataSec) ? dataSec : rdataSec;
+        if (gpSec) {
+          auto *gpAnchor = make<EmptyChunk>();
+          gpSec->insertChunkAtStart(gpAnchor);
+          replaceSymbol<DefinedSynthetic>(gp, gp->getName(), gpAnchor, 0x8000);
+        }
+      }
+    }
+
     if (!symtab.localImportChunks.empty()) {
       for (Chunk *c : symtab.localImportChunks)
         rdataSec->addChunk(c);
@@ -2379,6 +2567,8 @@ template <typename PEHeaderTy> void Writer::writeHeader() {
     dir[DEBUG_DIRECTORY].RelativeVirtualAddress = debugDirectory->getRVA();
     dir[DEBUG_DIRECTORY].Size = debugDirectory->getSize();
   }
+  if (ctx.mipsGlobalPointerRVA)
+    dir[GLOBAL_PTR].RelativeVirtualAddress = *ctx.mipsGlobalPointerRVA;
   if (symtab.loadConfigSym) {
     dir[LOAD_CONFIG_TABLE].RelativeVirtualAddress =
         symtab.loadConfigSym->getRVA();
@@ -3562,10 +3752,32 @@ void Writer::sortExceptionTables() {
 
     auto sortKey() const { return std::tie(begin, unwind); }
   };
+  struct EntryAbsolutePData32 {
+    ulittle32_t begin, end, handler, handlerData, prologEnd;
+
+    auto sortKey() const {
+      return std::tie(begin, end, handler, handlerData, prologEnd);
+    }
+  };
 
   switch (ctx.config.machine) {
   case AMD64:
     sortExceptionTable<EntryX64>(pdata);
+    break;
+  case IMAGE_FILE_MACHINE_R4000:
+    if (pdataOrder.empty()) {
+      sortExceptionTable<EntryAbsolutePData32>(pdata);
+      break;
+    }
+    {
+      OutputSection *os = ctx.getOutputSection(pdata.first);
+      auto *entries = reinterpret_cast<EntryAbsolutePData32 *>(
+          buffer->getBufferStart() + os->getFileOff() + pdata.first->getRVA() -
+          os->getRVA());
+      std::vector<EntryAbsolutePData32> original(entries, entries + pdataOrder.size());
+      for (size_t i = 0, e = pdataOrder.size(); i != e; ++i)
+        entries[i] = original[pdataOrder[i]];
+    }
     break;
   case ARM64EC:
   case ARM64X:
@@ -3651,10 +3863,87 @@ uint32_t Writer::getSizeOfUninitializedData() {
   return res;
 }
 
+bool Writer::hasAbsolutePdata() const {
+  return ctx.config.machine == IMAGE_FILE_MACHINE_R4000;
+}
+
+void Writer::orderAbsolutePdata(OutputSection *sec, std::vector<Baserel> &v) {
+  constexpr uint32_t entrySize = 20;
+  constexpr uint32_t addrSize = 4;
+  uint32_t begin = pdata.first->getRVA();
+  uint32_t end = pdata.last->getRVA() + pdata.last->getSize();
+  if ((end - begin) % entrySize != 0)
+    Fatal(ctx) << "unexpected .pdata size: " << (end - begin)
+               << " is not a multiple of " << entrySize;
+
+  uint32_t count = (end - begin) / entrySize;
+  std::vector<std::pair<uint64_t, uint32_t>> keys(count);
+  for (uint32_t i = 0; i != count; ++i)
+    keys[i] = {0, i};
+  bool inRange = false;
+  for (Chunk *c : sec->chunks) {
+    if (c == pdata.first)
+      inRange = true;
+    if (!inRange)
+      continue;
+    if ((c->getRVA() - begin) % entrySize != 0 || c->getSize() % entrySize != 0)
+      Fatal(ctx) << "misaligned .pdata chunk; cannot synchronize base "
+                    "relocations";
+    uint32_t base = (c->getRVA() - begin) / entrySize;
+    if (auto *sc = dyn_cast<SectionChunk>(c)) {
+      ArrayRef<uint8_t> contents = sc->getContents();
+      if (contents.size() % entrySize != 0)
+        Fatal(ctx) << "misaligned .pdata section contents; cannot synchronize "
+                      "base relocations";
+      for (uint32_t off = 0; off + entrySize <= contents.size();
+           off += entrySize)
+        keys[base + off / entrySize].first = read32le(contents.data() + off);
+      for (const coff_relocation &rel : sc->getRelocs()) {
+        if (ctx.target->isMetadataRelocation(rel) ||
+            rel.Type != IMAGE_REL_MIPS_REFWORD)
+          continue;
+        if (rel.VirtualAddress % entrySize != 0 ||
+            rel.VirtualAddress + addrSize > contents.size())
+          continue;
+        auto *target =
+            dyn_cast_or_null<Defined>(sc->file->getSymbol(rel.SymbolTableIndex));
+        if (!target || isa<DefinedAbsolute>(target))
+          continue;
+        uint64_t addend = read32le(contents.data() + rel.VirtualAddress);
+        uint64_t va = ctx.config.imageBase + target->getRVA() + addend;
+        keys[base + rel.VirtualAddress / entrySize].first = uint32_t(va);
+      }
+    } else if (auto *nsc = dyn_cast<NonSectionChunk>(c)) {
+      std::optional<uint64_t> beginVA =
+          nsc->getAbsolutePdataBegin(ctx.config.imageBase);
+      if (!beginVA || c->getSize() != entrySize)
+        Fatal(ctx) << "unsupported synthetic .pdata chunk; cannot synchronize "
+                      "base relocations";
+      keys[base].first = uint32_t(*beginVA);
+    }
+    if (c == pdata.last)
+      break;
+  }
+
+  llvm::stable_sort(
+      keys, [](const auto &a, const auto &b) { return a.first < b.first; });
+  std::vector<uint32_t> position(count);
+  pdataOrder.resize(count);
+  for (uint32_t i = 0; i != count; ++i) {
+    pdataOrder[i] = keys[i].second;
+    position[keys[i].second] = i;
+  }
+  for (Baserel &r : v)
+    if (r.rva >= begin && r.rva < end)
+      r.rva = begin + position[(r.rva - begin) / entrySize] * entrySize +
+              (r.rva - begin) % entrySize;
+}
+
 // Add base relocations to .reloc section.
 void Writer::addBaserels() {
   if (!ctx.config.relocatable)
     return;
+  pdataOrder.clear();
   std::vector<Baserel> v;
   for (OutputSection *sec : ctx.outputSections) {
     uint32_t chars = sec->header.Characteristics;
@@ -3668,6 +3957,9 @@ void Writer::addBaserels() {
     // Collect all locations for base relocations.
     for (Chunk *c : sec->chunks)
       c->getBaserels(&v);
+    if (hasAbsolutePdata() && pdata.first &&
+        llvm::is_contained(sec->chunks, pdata.first))
+      orderAbsolutePdata(sec, v);
     // Add the addresses to .reloc section.
     if (!v.empty())
       addBaserelBlocks(v);
