@@ -27,12 +27,14 @@
 #include "clang/AST/OSLog.h"
 #include "clang/AST/StmtVisitor.h"
 #include "clang/Basic/DiagnosticFrontend.h"
+#include "clang/Basic/TargetBuiltins.h"
 #include "clang/Basic/TargetInfo.h"
 #include "clang/CodeGenUtils/TargetUtils.h"
 #include "llvm/ADT/APFloat.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/Instruction.h"
 #include "llvm/IR/Intrinsics.h"
+#include "llvm/IR/IntrinsicsAlpha.h"
 #include "llvm/IR/IntrinsicsX86.h"
 #include "llvm/IR/MatrixBuilder.h"
 #include "llvm/Support/ConvertUTF.h"
@@ -70,6 +72,145 @@ static bool shouldEmitBuiltinAsIR(unsigned BuiltinID,
     }
   }
   return false;
+}
+
+static Value *EmitAlphaBuiltinExpr(CodeGenFunction &CGF, unsigned BuiltinID,
+                                   const CallExpr *E) {
+  auto EmitIntrinsic0 = [&](Intrinsic::ID ID) -> Value * {
+    return CGF.Builder.CreateCall(CGF.CGM.getIntrinsic(ID));
+  };
+  auto EmitIntrinsic1 = [&](Intrinsic::ID ID) -> Value * {
+    Value *X = CGF.EmitScalarExpr(E->getArg(0));
+    return CGF.Builder.CreateCall(CGF.CGM.getIntrinsic(ID), {X});
+  };
+  auto EmitIntrinsic2 = [&](Intrinsic::ID ID) -> Value * {
+    Value *X = CGF.EmitScalarExpr(E->getArg(0));
+    Value *Y = CGF.EmitScalarExpr(E->getArg(1));
+    return CGF.Builder.CreateCall(CGF.CGM.getIntrinsic(ID), {X, Y});
+  };
+  auto EmitCallPalImm = [&](uint64_t Func) -> Value * {
+    Function *F = CGF.CGM.getIntrinsic(Intrinsic::alpha_callpal);
+    return CGF.Builder.CreateCall(
+        F, {llvm::ConstantInt::get(CGF.Int64Ty, Func)});
+  };
+
+  using MSVCIntrin = CodeGenFunction::MSVCIntrin;
+  switch (BuiltinID) {
+  default:
+    return nullptr;
+
+  case Alpha::BI_rdteb:
+  case Alpha::BI__pal_rdteb: {
+    Value *Raw = EmitIntrinsic0(Intrinsic::alpha_rdteb);
+    llvm::Type *RetTy = CGF.ConvertType(E->getType());
+    if (RetTy->isPointerTy()) {
+      llvm::Type *IntPtrTy = CGF.CGM.getDataLayout().getIntPtrType(RetTy);
+      if (Raw->getType() != IntPtrTy)
+        Raw = CGF.Builder.CreateTrunc(Raw, IntPtrTy);
+      return CGF.Builder.CreateIntToPtr(Raw, RetTy);
+    }
+    return CGF.Builder.CreateZExtOrTrunc(Raw, RetTy);
+  }
+  case Alpha::BI__MB:
+  case Alpha::BI__builtin_alpha_mb:
+    return EmitIntrinsic0(Intrinsic::alpha_mb);
+  case Alpha::BI__WMB:
+  case Alpha::BI__builtin_alpha_wmb:
+    return EmitIntrinsic0(Intrinsic::alpha_wmb);
+  case Alpha::BI__TRAPB:
+  case Alpha::BI__builtin_alpha_trapb:
+    return EmitIntrinsic0(Intrinsic::alpha_trapb);
+  case Alpha::BI__EXCB:
+  case Alpha::BI__builtin_alpha_excb:
+    return EmitIntrinsic0(Intrinsic::alpha_excb);
+  case Alpha::BI__RPCC:
+  case Alpha::BI__builtin_alpha_rpcc:
+    return EmitIntrinsic0(Intrinsic::alpha_rpcc);
+  case Alpha::BI__PAL_IMB:
+  case Alpha::BI__pal_imb:
+  case Alpha::BI__builtin_alpha_imb:
+    return EmitCallPalImm(0x86);
+  case Alpha::BI__PAL_BPT:
+  case Alpha::BI__pal_bpt:
+  case Alpha::BI__builtin_alpha_bpt:
+    return EmitCallPalImm(0x80);
+  case Alpha::BI__PAL_BUGCHK:
+  case Alpha::BI__pal_bugchk:
+  case Alpha::BI__builtin_alpha_bugchk:
+    return EmitCallPalImm(0x81);
+  case Alpha::BI__PAL_GENTRAP:
+  case Alpha::BI__pal_gentrap:
+  case Alpha::BI__builtin_alpha_gentrap: {
+    Value *Code = CGF.EmitScalarExpr(E->getArg(0));
+    if (Code->getType() != CGF.Int64Ty)
+      Code = CGF.Builder.CreateSExt(Code, CGF.Int64Ty);
+    Function *F = CGF.CGM.getIntrinsic(Intrinsic::alpha_gentrap);
+    return CGF.Builder.CreateCall(F, {Code});
+  }
+  case Alpha::BI__builtin_alpha_call_pal: {
+    llvm::APSInt Val = E->getArg(0)->EvaluateKnownConstInt(CGF.getContext());
+    return EmitCallPalImm(Val.getZExtValue());
+  }
+  case Alpha::BI__builtin_alpha_umulh:
+  case Alpha::BI__umulh:
+  case Alpha::BI__UMULH:
+    return EmitIntrinsic2(Intrinsic::alpha_umulh);
+  case Alpha::BI__builtin_alpha_amask:
+    return EmitIntrinsic1(Intrinsic::alpha_amask);
+  case Alpha::BI__builtin_alpha_implver:
+    return EmitIntrinsic0(Intrinsic::alpha_implver);
+  case Alpha::BI__builtin_alpha_cmpbge:
+    return EmitIntrinsic2(Intrinsic::alpha_cmpbge);
+  case Alpha::BI__builtin_alpha_zap:
+    return EmitIntrinsic2(Intrinsic::alpha_zap);
+  case Alpha::BI__builtin_alpha_zapnot:
+    return EmitIntrinsic2(Intrinsic::alpha_zapnot);
+  case Alpha::BI__builtin_alpha_minub8:
+    return EmitIntrinsic2(Intrinsic::alpha_minub8);
+  case Alpha::BI__builtin_alpha_minsb8:
+    return EmitIntrinsic2(Intrinsic::alpha_minsb8);
+  case Alpha::BI__builtin_alpha_minuw4:
+    return EmitIntrinsic2(Intrinsic::alpha_minuw4);
+  case Alpha::BI__builtin_alpha_minsw4:
+    return EmitIntrinsic2(Intrinsic::alpha_minsw4);
+  case Alpha::BI__builtin_alpha_maxub8:
+    return EmitIntrinsic2(Intrinsic::alpha_maxub8);
+  case Alpha::BI__builtin_alpha_maxsb8:
+    return EmitIntrinsic2(Intrinsic::alpha_maxsb8);
+  case Alpha::BI__builtin_alpha_maxuw4:
+    return EmitIntrinsic2(Intrinsic::alpha_maxuw4);
+  case Alpha::BI__builtin_alpha_maxsw4:
+    return EmitIntrinsic2(Intrinsic::alpha_maxsw4);
+  case Alpha::BI__builtin_alpha_perr:
+    return EmitIntrinsic2(Intrinsic::alpha_perr);
+  case Alpha::BI__builtin_alpha_pklb:
+    return EmitIntrinsic1(Intrinsic::alpha_pklb);
+  case Alpha::BI__builtin_alpha_pkwb:
+    return EmitIntrinsic1(Intrinsic::alpha_pkwb);
+  case Alpha::BI__builtin_alpha_unpkbl:
+    return EmitIntrinsic1(Intrinsic::alpha_unpkbl);
+  case Alpha::BI__builtin_alpha_unpkbw:
+    return EmitIntrinsic1(Intrinsic::alpha_unpkbw);
+  case Alpha::BI_InterlockedAdd:
+  case Alpha::BI_InterlockedAdd64:
+    return CGF.EmitMSVCBuiltinExpr(MSVCIntrin::_InterlockedAdd, E);
+  case Alpha::BI_InterlockedAnd64:
+    return CGF.EmitMSVCBuiltinExpr(MSVCIntrin::_InterlockedAnd, E);
+  case Alpha::BI_InterlockedDecrement64:
+    return CGF.EmitMSVCBuiltinExpr(MSVCIntrin::_InterlockedDecrement, E);
+  case Alpha::BI_InterlockedExchange64:
+    return CGF.EmitMSVCBuiltinExpr(MSVCIntrin::_InterlockedExchange, E);
+  case Alpha::BI_InterlockedExchangeAdd64:
+    return CGF.EmitMSVCBuiltinExpr(MSVCIntrin::_InterlockedExchangeAdd, E);
+  case Alpha::BI_InterlockedExchangeSub64:
+    return CGF.EmitMSVCBuiltinExpr(MSVCIntrin::_InterlockedExchangeSub, E);
+  case Alpha::BI_InterlockedIncrement64:
+    return CGF.EmitMSVCBuiltinExpr(MSVCIntrin::_InterlockedIncrement, E);
+  case Alpha::BI_InterlockedOr64:
+    return CGF.EmitMSVCBuiltinExpr(MSVCIntrin::_InterlockedOr, E);
+  case Alpha::BI_InterlockedXor64:
+    return CGF.EmitMSVCBuiltinExpr(MSVCIntrin::_InterlockedXor, E);
+  }
 }
 
 static Value *EmitTargetArchBuiltinExpr(CodeGenFunction *CGF,
@@ -133,6 +274,9 @@ static Value *EmitTargetArchBuiltinExpr(CodeGenFunction *CGF,
     [[fallthrough]];
   case llvm::Triple::spirv:
     return CGF->EmitSPIRVBuiltinExpr(BuiltinID, E);
+  case llvm::Triple::alpha:
+  case llvm::Triple::alpha32:
+    return EmitAlphaBuiltinExpr(*CGF, BuiltinID, E);
   case llvm::Triple::avr:
     return CGF->EmitAVRBuiltinExpr(BuiltinID, E);
   default:
@@ -1789,10 +1933,10 @@ enum class MSVCSetJmpKind {
 
 /// MSVC handles setjmp a bit differently on different platforms. On 32-bit x86
 /// extra parameters can be passed as variadic arguments, but we always pass
-/// none. On Windows MIPS and PowerPC, setjmp takes a single jmp_buf argument.
-/// Everywhere else a frame value is passed: the stack pointer as it was on
-/// entry to the function for AArch64 and 32-bit Arm, and the frame address
-/// for the rest.
+/// none. On Windows MIPS, PowerPC, and Alpha, setjmp takes a single jmp_buf
+/// argument. Everywhere else a frame value is passed: the stack pointer as it
+/// was on entry to the function for AArch64 and 32-bit Arm, and the frame
+/// address for the rest.
 static RValue EmitMSVCRTSetJmp(CodeGenFunction &CGF, MSVCSetJmpKind SJKind,
                                const CallExpr *E) {
   llvm::Value *Arg1 = nullptr;
@@ -3506,6 +3650,11 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
   case Builtin::BI__va_start:
   case Builtin::BI__builtin_c23_va_start:
   case Builtin::BI__builtin_va_end: {
+    if (BuiltinID == Builtin::BI__builtin_va_start &&
+        CGM.getTarget().getTriple().isAlpha() &&
+        CGM.getTarget().getTriple().isWindowsMSVCEnvironment() &&
+        E->getNumArgs() == 3)
+      CurFn->addFnAttr("alpha-ms-va-list");
     Value *VAList = BuiltinID == Builtin::BI__va_start
                         ? EmitScalarExpr(E->getArg(0))
                         : EmitVAListRef(E->getArg(0)).emitRawPointer(*this);
@@ -6747,7 +6896,7 @@ RValue CodeGenFunction::EmitBuiltinExpr(const GlobalDecl GD, unsigned BuiltinID,
       else if (T.getArch() == llvm::Triple::aarch64)
         return EmitMSVCRTSetJmp(*this, MSVCSetJmpKind::_setjmpex, E);
       else if (T.getArch() == llvm::Triple::mipsel ||
-               T.getArch() == llvm::Triple::ppcle)
+               T.getArch() == llvm::Triple::ppcle || T.isAlpha())
         return EmitMSVCRTSetJmp(*this, MSVCSetJmpKind::plain_setjmp, E);
       return EmitMSVCRTSetJmp(*this, MSVCSetJmpKind::_setjmp, E);
     }

@@ -2297,11 +2297,11 @@ Address CodeGenFunction::recoverAddrOfEscapedLocal(CodeGenFunction &ParentCGF,
   return ParentVar.withPointer(ChildVar, KnownNonNull);
 }
 
-/// Windows NT MIPS enters an SEH filter via a runtime helper whose registers
-/// hold (ExceptionPointers, FilterAddress, EstablisherFrame) in ($a0, $a1, $a2)
-/// while also mirroring EstablisherFrame in $v0.
+/// Windows NT Alpha and MIPS enter an SEH filter via a runtime helper whose
+/// registers hold (ExceptionPointers, FilterAddress, EstablisherFrame) in the
+/// first three argument registers.
 static bool sehFilterFrameIsThirdArg(const llvm::Triple &T) {
-  return T.isOSWindows() && T.isMIPS32();
+  return T.isOSWindows() && (T.isAlpha() || T.isMIPS32());
 }
 
 llvm::Value *
@@ -2958,7 +2958,7 @@ void CodeGenFunction::EnterSEHTryStmt(const SEHTryStmt &S) {
                                            getContext().IntTy);
   const llvm::Triple &Triple = CGM.getTarget().getTriple();
   if (Triple.getArch() != llvm::Triple::x86 && !Triple.isMIPS() &&
-      !Triple.isPPC32() && C && C->isOneValue()) {
+      !Triple.isPPC32() && !Triple.isAlpha() && C && C->isOneValue()) {
     CatchScope->setCatchAllHandler(0, createBasicBlock("__except"));
   } else {
     // In general, we have to emit an outlined filter function. Use the function

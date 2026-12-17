@@ -3971,7 +3971,7 @@ static void RenderSCPOptions(const ToolChain &TC, const ArgList &Args,
   if (EffectiveTriple.isOSWindows() &&
       (EffectiveTriple.getArch() == llvm::Triple::ppcle ||
        EffectiveTriple.getArch() == llvm::Triple::mipsel ||
-       EffectiveTriple.getArch() == llvm::Triple::alpha)) {
+       EffectiveTriple.isAlpha())) {
     // Windows guard pages require every page of a growing stack to be touched.
     // PowerPC, MIPS, and Alpha use inline stack probes by default.
     bool Enable = true;
@@ -9135,6 +9135,30 @@ void Clang::AddClangCLArgs(const ArgList &Args, types::ID InputType,
     CmdArgs.push_back("--show-includes");
     if (ShowIncludes->getOption().matches(options::OPT__SLASH_showIncludes))
       CmdArgs.push_back("-sys-header-deps");
+  }
+
+  if (getToolChain().getTriple().isAlpha()) {
+    const Arg *LastIEEEArg = nullptr;
+    for (const Arg *A : Args.filtered(options::OPT__SLASH_QA)) {
+      StringRef Value = A->getValue();
+      if (Value.equals_insensitive("ieee") ||
+          Value.equals_insensitive("ieee0") ||
+          Value.equals_insensitive("ieee1") ||
+          Value.equals_insensitive("ieee2")) {
+        A->claim();
+        LastIEEEArg = A;
+      }
+    }
+    if (LastIEEEArg) {
+      StringRef Value = LastIEEEArg->getValue();
+      if (Value.equals_insensitive("ieee0")) {
+        CmdArgs.push_back("-ffp-exception-behavior=ignore");
+        CmdArgs.push_back("-fdenormal-fp-math=positive-zero");
+      } else {
+        CmdArgs.push_back("-ffp-exception-behavior=strict");
+        CmdArgs.push_back("-fdenormal-fp-math=ieee");
+      }
+    }
   }
 
   // This controls whether or not we emit RTTI data for polymorphic types.

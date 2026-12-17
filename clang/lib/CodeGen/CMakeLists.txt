@@ -142,6 +142,7 @@ add_clang_library(clangCodeGen
   TargetBuiltins/X86.cpp
   TargetInfo.cpp
   Targets/AArch64.cpp
+  Targets/Alpha.cpp
   Targets/AMDGPU.cpp
   Targets/ARC.cpp
   Targets/ARM.cpp

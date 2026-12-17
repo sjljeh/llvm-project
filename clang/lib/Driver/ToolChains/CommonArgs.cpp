@@ -580,6 +580,12 @@ void tools::AddLinkerInputs(const ToolChain &TC, const InputInfoList &Inputs,
 
 const char *tools::getLDMOption(const llvm::Triple &T, const ArgList &Args) {
   switch (T.getArch()) {
+  case llvm::Triple::alpha:
+    if (T.isOSNetBSD())
+      return "elf64alpha_nbsd";
+    if (T.isOSOpenBSD())
+      return "elf64alpha_obsd";
+    return "elf64alpha";
   case llvm::Triple::x86:
     if (T.isOSIAMCU())
       return "elf_iamcu";
@@ -799,6 +805,53 @@ static StringRef getWebAssemblyTargetCPU(const ArgList &Args) {
   return "generic";
 }
 
+static std::string normalizeAlphaCPUName(StringRef Value) {
+  return llvm::StringSwitch<std::string>(Value.lower())
+      .Case("generic", "generic")
+      .Cases({"ev4", "21064", "21066", "21068"}, "ev4")
+      .Cases({"ev45", "21064a", "21066a", "21068a"}, "ev45")
+      .Cases({"ev5", "21164"}, "ev5")
+      .Cases({"ev56", "21164a"}, "ev56")
+      .Cases({"pca56", "21164pc", "pca57"}, "pca56")
+      .Cases({"ev6", "21264"}, "ev6")
+      .Cases({"ev67", "21264a"}, "ev67")
+      .Cases({"ev68", "21264b", "21264c", "21264d", "ev68a", "ev68al", "ev68cb",
+              "ev68dc"},
+             "ev68")
+      .Cases({"ev7", "21364", "ev79"}, "ev7")
+      .Cases({"ev8", "21464"}, "ev8")
+      .Default("");
+}
+
+static std::string getAlphaTargetCPU(const Driver &D, const ArgList &Args) {
+  const Arg *LastCPUArg = nullptr;
+  for (const Arg *A : Args.filtered(options::OPT_mcpu_EQ, options::OPT_march_EQ,
+                                    options::OPT__SLASH_QA)) {
+    if (A->getOption().matches(options::OPT__SLASH_QA)) {
+      StringRef Value = A->getValue();
+      if (Value.equals_insensitive("ieee") ||
+          Value.equals_insensitive("ieee0") ||
+          Value.equals_insensitive("ieee1") ||
+          Value.equals_insensitive("ieee2"))
+        continue;
+    }
+    A->claim();
+    LastCPUArg = A;
+  }
+  if (!LastCPUArg)
+    return "";
+
+  StringRef Value = LastCPUArg->getValue();
+  std::string CPU = normalizeAlphaCPUName(Value);
+  if (LastCPUArg->getOption().matches(options::OPT__SLASH_QA)) {
+    if (CPU.empty())
+      D.Diag(diag::err_drv_invalid_value)
+          << LastCPUArg->getAsString(Args) << Value;
+    return CPU;
+  }
+  return CPU.empty() ? Value.str() : CPU;
+}
+
 std::string tools::getCPUName(const Driver &D, const ArgList &Args,
                               const llvm::Triple &T, bool FromAs) {
   Arg *A;
@@ -806,6 +859,10 @@ std::string tools::getCPUName(const Driver &D, const ArgList &Args,
   switch (T.getArch()) {
   default:
     return "";
+
+  case llvm::Triple::alpha:
+  case llvm::Triple::alpha32:
+    return getAlphaTargetCPU(D, Args);
 
   case llvm::Triple::aarch64:
   case llvm::Triple::aarch64_32:
@@ -958,6 +1015,25 @@ void tools::getTargetFeatures(const Driver &D, const llvm::Triple &Triple,
   std::vector<StringRef> Features;
   switch (Triple.getArch()) {
   default:
+    break;
+  case llvm::Triple::alpha:
+  case llvm::Triple::alpha32:
+    if (const Arg *A =
+            Args.getLastArg(options::OPT_mbwx, options::OPT_mno_bwx))
+      Features.push_back(A->getOption().matches(options::OPT_mbwx) ? "+bwx"
+                                                                   : "-bwx");
+    if (const Arg *A =
+            Args.getLastArg(options::OPT_mfix, options::OPT_mno_fix))
+      Features.push_back(A->getOption().matches(options::OPT_mfix) ? "+fix"
+                                                                   : "-fix");
+    if (const Arg *A =
+            Args.getLastArg(options::OPT_mcix, options::OPT_mno_cix))
+      Features.push_back(A->getOption().matches(options::OPT_mcix) ? "+cix"
+                                                                   : "-cix");
+    if (const Arg *A =
+            Args.getLastArg(options::OPT_mmax, options::OPT_mno_max))
+      Features.push_back(A->getOption().matches(options::OPT_mmax) ? "+max"
+                                                                   : "-max");
     break;
   case llvm::Triple::mips:
   case llvm::Triple::mipsel:
