@@ -2528,8 +2528,10 @@ void CodeGenFunction::EmitSEHExceptionCodeSave(CodeGenFunction &ParentCGF,
     // load the pointer.
     SEHInfo = Builder.CreateConstInBoundsGEP1_32(Int8Ty, EntryFP, -20);
     SEHInfo = Builder.CreateAlignedLoad(Int8PtrTy, SEHInfo, getPointerAlign());
+    assert(SEHFilterCodeSlotParentAlloca.isValid() &&
+           "missing parent exception code slot for x86 SEH filter");
     SEHCodeSlotStack.push_back(recoverAddrOfEscapedLocal(
-        ParentCGF, ParentCGF.SEHCodeSlotStack.back(), ParentFP));
+        ParentCGF, SEHFilterCodeSlotParentAlloca, ParentFP));
   }
 
   // Save the exception code in the exception slot to unify exception access in
@@ -2652,8 +2654,13 @@ void CodeGenFunction::EnterSEHTryStmt(const SEHTryStmt &S) {
   const SEHExceptStmt *Except = S.getExceptHandler();
   assert(Except);
   EHCatchScope *CatchScope = EHStack.pushCatch(1);
-  SEHCodeSlotStack.push_back(
-      CreateMemTempWithoutCast(getContext().IntTy, "__exception_code"));
+  // Allocate the exception code slot now so x86-32 filter helpers can write to
+  // it, but defer pushing it onto SEHCodeSlotStack until entering the __except
+  // block in ExitSEHTryStmt. That way GetExceptionCode() inside this __try body
+  // (or a nested __finally) still reads any enclosing __except block's code.
+  Address CodeSlot =
+      CreateMemTempWithoutCast(getContext().IntTy, "__exception_code");
+  SEHPendingCodeSlots.emplace_back(&S, CodeSlot);
 
   // If the filter is known to evaluate to 1, then we can use the clause
   // "catch i8* null". We can't do this on x86 because the filter has to save
@@ -2667,6 +2674,7 @@ void CodeGenFunction::EnterSEHTryStmt(const SEHTryStmt &S) {
   } else {
     // In general, we have to emit an outlined filter function. Use the function
     // in place of the RTTI typeinfo global that C++ EH uses.
+    HelperCGF.SEHFilterCodeSlotParentAlloca = CodeSlot;
     llvm::Function *FilterFunc =
         HelperCGF.GenerateSEHFilterFunction(*this, *Except);
     CatchScope->setHandler(0, FilterFunc, createBasicBlock("__except.ret"));
@@ -2737,6 +2745,11 @@ void CodeGenFunction::ExitSEHTryStmt(const SEHTryStmt &S) {
   const SEHExceptStmt *Except = S.getExceptHandler();
   assert(Except && "__try must have __finally xor __except");
   EHCatchScope &CatchScope = cast<EHCatchScope>(*EHStack.begin());
+  assert(!SEHPendingCodeSlots.empty() &&
+         SEHPendingCodeSlots.back().first == &S &&
+         "missing pending SEH exception code slot");
+  Address CodeSlot = SEHPendingCodeSlots.back().second;
+  SEHPendingCodeSlots.pop_back();
 
   // Don't emit the __except block if the __try block is unreachable.
   if (!CatchScope.hasEHBranches()) {
@@ -2753,7 +2766,6 @@ void CodeGenFunction::ExitSEHTryStmt(const SEHTryStmt &S) {
                     VD->getLocation(), diag::err_seh_object_unwinding);
     CatchScope.clearHandlerBlocks();
     EHStack.popCatch();
-    SEHCodeSlotStack.pop_back();
     return;
   }
 
@@ -2780,6 +2792,9 @@ void CodeGenFunction::ExitSEHTryStmt(const SEHTryStmt &S) {
   llvm::BasicBlock *ExceptBB = createBasicBlock("__except");
   Builder.CreateCatchRet(CPI, ExceptBB);
   EmitBlock(ExceptBB);
+
+  // Activate this __except block's exception code slot.
+  SEHCodeSlotStack.push_back(CodeSlot);
 
   // On Win64, the exception code is returned in EAX. Copy it into the slot.
   if (CGM.getTarget().getTriple().getArch() != llvm::Triple::x86) {

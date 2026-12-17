@@ -67,3 +67,43 @@ void test_except_in_toplevel_finally(void) {
 // CHECK-LABEL: define internal {{.*}}void @"?fin$0@0@test_except_in_toplevel_finally@@"(
 // CHECK-NOT:   @llvm.localrecover
 // CHECK:       call {{.*}}void @sink(i32
+
+// __exception_code() inside an inner __try (or a __finally nested inside that
+// inner __try) within an outer __except must read the outer __except's code
+// slot, not the inner __try's uninitialized slot.
+void test_code_in_inner_try_within_except(void) {
+  __try {
+    may_fault();
+  } __except (1) {
+    sink(__exception_code());
+    __try {
+      sink(__exception_code());
+      __try {
+        may_fault();
+      } __finally {
+        sink(__exception_code());
+      }
+    } __except (1) {
+      sink(__exception_code());
+    }
+    sink(__exception_code());
+  }
+}
+
+// CHECK-LABEL: define dso_local {{.*}}void @test_code_in_inner_try_within_except(
+// CHECK:       %[[OUTER_SLOT:__exception_code[0-9]*]] = alloca i32
+// CHECK:       %[[INNER_SLOT:__exception_code[0-9]+]] = alloca i32
+// CHECK:       __except{{[0-9]*}}:
+// CHECK:       %[[BEFORE:[0-9]+]] = load i32, ptr %[[OUTER_SLOT]],
+// CHECK-NEXT:  call {{.*}}void @sink(i32 noundef %[[BEFORE]])
+// CHECK:       %[[INSIDE:[0-9]+]] = load volatile i32, ptr %[[OUTER_SLOT]],
+// CHECK-NEXT:  invoke {{.*}}void @sink(i32 noundef %[[INSIDE]])
+// CHECK:       %[[INNER_EXC:[0-9]+]] = load i32, ptr %[[INNER_SLOT]],
+// CHECK-NEXT:  call {{.*}}void @sink(i32 noundef %[[INNER_EXC]])
+// CHECK:       %[[AFTER:[0-9]+]] = load i32, ptr %[[OUTER_SLOT]],
+// CHECK-NEXT:  call {{.*}}void @sink(i32 noundef %[[AFTER]])
+
+// CHECK-LABEL: define internal {{.*}}void @"?fin$0@0@test_code_in_inner_try_within_except@@"(
+// CHECK:       %[[FIN_SLOT:__exception_code[0-9]*]] = call ptr @llvm.localrecover(ptr @test_code_in_inner_try_within_except, ptr %frame_pointer, i32 0)
+// CHECK:       %[[FIN_CODE:[0-9]+]] = load i32, ptr %[[FIN_SLOT]]
+// CHECK-NEXT:  call {{.*}}void @sink(i32 noundef %[[FIN_CODE]])

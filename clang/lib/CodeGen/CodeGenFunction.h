@@ -858,6 +858,14 @@ public:
   /// a value from the top of the stack.
   SmallVector<Address, 1> SEHCodeSlotStack;
 
+  /// Pending exception code slots created on __try entry and pushed onto
+  /// SEHCodeSlotStack only when entering the corresponding __except block.
+  SmallVector<std::pair<const SEHTryStmt *, Address>, 2> SEHPendingCodeSlots;
+
+  /// Parent frame's pending exception code slot when outlining an x86-32
+  /// __except filter function.
+  Address SEHFilterCodeSlotParentAlloca = Address::invalid();
+
   /// Value returned by __exception_info intrinsic.
   llvm::Value *SEHInfo = nullptr;
 
