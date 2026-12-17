@@ -155,6 +155,12 @@ public:
   // an explicit _gp symbol). Used by IMAGE_REL_MIPS_GPREL / LITERAL and PE's
   // GLOBAL_PTR directory.
   std::optional<uint32_t> mipsGlobalPointerRVA;
+
+  // PowerPC synthesized TOC slots for non-TOCDEFN TOCREL16/TOCREL14 relocs
+  // and pre-indexed IMGLUE restore instructions for live sections.
+  Chunk *ppcTocChunk = nullptr;
+  llvm::DenseMap<Defined *, uint32_t> ppcTocOffsets;
+  llvm::DenseMap<Symbol *, uint32_t> ppcImglueInsts;
 };
 
 } // namespace lld::coff
