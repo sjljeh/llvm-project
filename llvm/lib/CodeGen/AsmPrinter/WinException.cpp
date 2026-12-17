@@ -53,15 +53,27 @@ static bool usesPPCWindowsEH(const AsmPrinter &Asm) {
   return Asm.MAI.getWinEHEncodingType() == WinEH::EncodingType::PPC;
 }
 
+static bool usesAlpha32WindowsEH(const AsmPrinter &Asm) {
+  return Asm.MAI.getWinEHEncodingType() == WinEH::EncodingType::Alpha;
+}
+
+static bool usesAlpha64WindowsEH(const AsmPrinter &Asm) {
+  return Asm.MAI.getWinEHEncodingType() == WinEH::EncodingType::Alpha64;
+}
+
+static bool usesAlphaWindowsEH(const AsmPrinter &Asm) {
+  return usesAlpha32WindowsEH(Asm) || usesAlpha64WindowsEH(Asm);
+}
 static bool usesAbsolutePointerWinEH(const AsmPrinter &Asm) {
   return Asm.TM.getTargetTriple().getArch() == Triple::x86 ||
-         usesMIPSWindowsEH(Asm) || usesPPCWindowsEH(Asm);
+         usesMIPSWindowsEH(Asm) || usesPPCWindowsEH(Asm) ||
+         usesAlphaWindowsEH(Asm);
 }
 
 WinException::WinException(AsmPrinter *A) : EHStreamer(A) {
   // Modern Windows architectures use 32-bit image-relative relocations in EH
-  // tables; 32-bit x86, Windows NT MIPS, and Windows NT PowerPC use absolute
-  // virtual addresses.
+  // tables; 32-bit x86 and legacy Windows NT MIPS, PowerPC, and Alpha64 use
+  // absolute virtual addresses.
   useImageRel32 = !usesAbsolutePointerWinEH(*A);
   isAArch64 = Asm->TM.getTargetTriple().isAArch64();
 }
@@ -106,6 +118,13 @@ void WinException::endModule() {
       if (OS.isVerboseAsm())
         OS.AddComment("blr");
       OS.emitInt32(0x4e800020);
+    } else if (usesAlphaWindowsEH(*Asm)) {
+      if (OS.isVerboseAsm())
+        OS.AddComment("lda $0, 1($31)");
+      OS.emitInt32(0x201f0001);
+      if (OS.isVerboseAsm())
+        OS.AddComment("ret $31, ($26), 1");
+      OS.emitInt32(0x6bfa8001);
     }
     CatchAllFilterSym = nullptr;
   }
@@ -438,13 +457,15 @@ void WinException::endFunction(const MachineFunction *MF) {
   }
 
   // endFunclet will emit the necessary .xdata tables for table-based SEH
-  // and Windows NT MIPS/PowerPC __CxxFrameHandler.
+  // and legacy Windows NT MIPS/PowerPC/Alpha C++ EH.
   if (Per == EHPersonality::MSVC_TableSEH &&
       (MF->hasEHFunclets() || isNoexceptSEHPersonality(F.getPersonalityFn()) ||
-       usesMIPSWindowsEH(*Asm) || usesPPCWindowsEH(*Asm)))
+       usesMIPSWindowsEH(*Asm) || usesPPCWindowsEH(*Asm) ||
+       usesAlphaWindowsEH(*Asm)))
     return;
   if (Per == EHPersonality::MSVC_CXX && isLegacyMSVCCXXPersonality(F) &&
-      (usesMIPSWindowsEH(*Asm) || usesPPCWindowsEH(*Asm)))
+      (usesMIPSWindowsEH(*Asm) || usesPPCWindowsEH(*Asm) ||
+       usesAlphaWindowsEH(*Asm)))
     return;
 
   if (shouldEmitPersonality || shouldEmitLSDA) {
@@ -570,6 +591,8 @@ void WinException::beginFunclet(const MachineBasicBlock &MBB, MCSymbol *Sym) {
   }
 
   CurrentFuncletUsesPersonality = shouldEmitPersonality;
+  if (usesAlphaWindowsEH(*Asm) && MBB.isEHFuncletEntry())
+    CurrentFuncletUsesPersonality = false;
   bool IsExceptionHandler = true;
   if (CurrentFuncletUsesPersonality &&
       isMSVCXXFrameHandler4(F.getPersonalityFn())) {
@@ -671,6 +694,16 @@ void WinException::endFuncletImpl() {
         }
       }
     } else if (Per == EHPersonality::MSVC_CXX &&
+               isLegacyMSVCCXXPersonality(F) && usesAlphaWindowsEH(*Asm)) {
+      if (CurrentFuncletUsesPersonality && MF->getWinEHFuncInfo() &&
+          !CurrentFuncletEntry->isEHFuncletEntry()) {
+        // Windows Alpha32/Alpha64 .pdata HandlerData points directly to FuncInfo.
+        Asm->OutStreamer->setCurrentWinEHHandlerDataSymbol(
+            getCXXFuncInfoSymbol(MF->front()));
+        Asm->OutStreamer->emitWinEHHandlerData();
+        emitAlphaCXXFrameHandlerTable(MF);
+      }
+    } else if (Per == EHPersonality::MSVC_CXX &&
                CurrentFuncletUsesPersonality &&
                !CurrentFuncletEntry->isCleanupFuncletEntry()) {
       // Emit an UNWIND_INFO struct describing the prologue.
@@ -694,7 +727,8 @@ void WinException::endFuncletImpl() {
                CurrentFuncletUsesPersonality &&
                (MF->hasEHFunclets() ||
                 isNoexceptSEHPersonality(F.getPersonalityFn()) ||
-                usesMIPSWindowsEH(*Asm) || usesPPCWindowsEH(*Asm)) &&
+                usesMIPSWindowsEH(*Asm) || usesPPCWindowsEH(*Asm) ||
+                usesAlphaWindowsEH(*Asm)) &&
                !CurrentFuncletEntry->isEHFuncletEntry()) {
       // Emit an UNWIND_INFO struct describing the prologue.
       Asm->OutStreamer->emitWinEHHandlerData();
@@ -773,9 +807,11 @@ int WinException::getFrameIndexOffset(int FrameIndex,
     // parent's establisher frame.
     return TFI.getFrameIndexReferenceFromSP(*Asm->MF, FrameIndex).getFixed() +
            TFI.getWinEHParentFrameOffset(*Asm->MF);
-  if (usesPPCWindowsEH(*Asm) || TT.isARM() || TT.isThumb())
-    // Windows NT PowerPC and ARM32 establish frames at incoming SP, so
-    // CatchObjOffset displacements are signed offsets from incoming SP.
+  if (usesPPCWindowsEH(*Asm) || usesAlphaWindowsEH(*Asm) || TT.isARM() ||
+      TT.isThumb())
+    // Windows NT PowerPC, Alpha, and ARM32 establish frames at incoming SP,
+    // so CatchObjOffset and UnwindHelp displacements are signed offsets from
+    // incoming SP.
     return Asm->MF->getFrameInfo().getObjectOffset(FrameIndex);
 
   Register UnusedReg;
@@ -1123,10 +1159,15 @@ void WinException::emitCSpecificHandlerTable(const MachineFunction *MF) {
   MCSymbol *TableEnd =
       Ctx.createTempSymbol("lsda_end", /*AlwaysAddSuffix=*/true);
   const MCExpr *LabelDiff = getOffset(TableEnd, TableBegin);
-  const MCExpr *EntrySize = MCConstantExpr::create(16, Ctx);
+  const bool IsAlpha64 = usesAlpha64WindowsEH(*Asm);
+  const MCExpr *EntrySize = MCConstantExpr::create(IsAlpha64 ? 32 : 16, Ctx);
   const MCExpr *EntryCount = MCBinaryExpr::createDiv(LabelDiff, EntrySize, Ctx);
   AddComment("Number of call sites");
   OS.emitValue(EntryCount, 4);
+  if (IsAlpha64) {
+    AddComment("Alignment padding");
+    OS.emitInt32(0);
+  }
 
   OS.emitLabel(TableBegin);
 
@@ -1184,6 +1225,12 @@ void WinException::emitSEHActionsForRange(const WinEHFuncInfo &FuncInfo,
       OS.AddComment(Comment);
   };
 
+  const bool IsAlpha64 = usesAlpha64WindowsEH(*Asm);
+  const unsigned PtrSize = IsAlpha64 ? 8 : 4;
+  const bool NeedsLeafCatchAllFilter =
+      usesMIPSWindowsEH(*Asm) || usesPPCWindowsEH(*Asm) ||
+      usesAlphaWindowsEH(*Asm);
+
   assert(BeginLabel && EndLabel);
   while (State != -1) {
     const SEHUnwindMapEntry &UME = FuncInfo.SEHUnwindMap[State];
@@ -1195,7 +1242,7 @@ void WinException::emitSEHActionsForRange(const WinEHFuncInfo &FuncInfo,
       ExceptOrNull = MCConstantExpr::create(0, Ctx);
     } else {
       // For an except, the filter can be 1 (catch-all) or a function
-      // label. Windows NT MIPS and PowerPC __C_specific_handler call
+      // label. Legacy Windows NT __C_specific_handler implementations call
       // HandlerAddress unconditionally, so synthesize a leaf filter returning 1.
       MCSymbol *Filter = nullptr;
       if (UME.Filter) {
@@ -1204,7 +1251,7 @@ void WinException::emitSEHActionsForRange(const WinEHFuncInfo &FuncInfo,
         Filter = usesPPCWindowsEH(*Asm)
                      ? Asm->getFunctionSymbolForDebug(UME.Filter)
                      : Asm->getSymbol(UME.Filter);
-      } else if (usesMIPSWindowsEH(*Asm) || usesPPCWindowsEH(*Asm)) {
+      } else if (NeedsLeafCatchAllFilter) {
         if (!CatchAllFilterSym)
           CatchAllFilterSym = Ctx.createTempSymbol("seh_catch_all_filter");
         Filter = CatchAllFilterSym;
@@ -1215,17 +1262,16 @@ void WinException::emitSEHActionsForRange(const WinEHFuncInfo &FuncInfo,
     }
 
     AddComment("LabelStart");
-    OS.emitValue(getLabel(BeginLabel), 4);
+    OS.emitValue(getLabel(BeginLabel), PtrSize);
     AddComment("LabelEnd");
-    OS.emitValue(getLabel(EndLabel), 4);
+    OS.emitValue(getLabel(EndLabel), PtrSize);
     AddComment(UME.IsFinally ? "FinallyFunclet"
-                             : (UME.Filter || usesMIPSWindowsEH(*Asm) ||
-                                usesPPCWindowsEH(*Asm))
+                             : (UME.Filter || NeedsLeafCatchAllFilter)
                                    ? "FilterFunction"
                                    : "CatchAll");
-    OS.emitValue(FilterOrFinally, 4);
+    OS.emitValue(FilterOrFinally, PtrSize);
     AddComment(UME.IsFinally ? "Null" : "ExceptionHandler");
-    OS.emitValue(ExceptOrNull, 4);
+    OS.emitValue(ExceptOrNull, PtrSize);
 
     assert(UME.ToState < State && "states should decrease");
     State = UME.ToState;
@@ -2320,6 +2366,155 @@ void WinException::emitPPCCXXFrameHandlerTable(const MachineFunction *MF) {
       OS.emitValue(IPStatePair.first, 4);
       AddComment("ToState");
       OS.emitInt32(IPStatePair.second);
+    }
+  }
+}
+
+void WinException::emitAlphaCXXFrameHandlerTable(const MachineFunction *MF) {
+  const Function &F = MF->getFunction();
+  auto &OS = *Asm->OutStreamer;
+  const WinEHFuncInfo &FuncInfo = *MF->getWinEHFuncInfo();
+  const unsigned PtrSize = usesAlpha32WindowsEH(*Asm) ? 4 : 8;
+  StringRef FuncLinkageName = GlobalValue::dropLLVMManglingEscape(F.getName());
+
+  MCSymbol *FuncInfoXData =
+      Asm->OutContext.getOrCreateSymbol(Twine("$cppxdata$", FuncLinkageName));
+  MCSymbol *UnwindMapXData =
+      FuncInfo.CxxUnwindMap.empty()
+          ? nullptr
+          : Asm->OutContext.getOrCreateSymbol(
+                Twine("$stateUnwindMap$", FuncLinkageName));
+  MCSymbol *TryBlockMapXData =
+      FuncInfo.TryBlockMap.empty()
+          ? nullptr
+          : Asm->OutContext.getOrCreateSymbol(Twine("$tryMap$", FuncLinkageName));
+
+  int EHContextDelta = 0;
+  if (FuncInfo.EHRegNodeFrameIndex != std::numeric_limits<int>::max())
+    EHContextDelta =
+        MF->getFrameInfo().getObjectOffset(FuncInfo.EHRegNodeFrameIndex);
+  assert((EHContextDelta != 0 || FuncInfo.CxxUnwindMap.empty()) &&
+         "Alpha C++ EH states without an EH context record");
+
+  bool VerboseAsm = OS.isVerboseAsm();
+  auto AddComment = [&](const Twine &Comment) {
+    if (VerboseAsm)
+      OS.AddComment(Comment);
+  };
+
+  // Windows Alpha FuncInfo (#pragma pack(4), 32 bytes on Alpha32 / 44 bytes on
+  // Alpha64, absolute VAs):
+  //   uint32_t           MagicNumber;     // 0x19930520
+  //   int32_t            MaxState;
+  //   UnwindMapEntry    *UnwindMap;       // PtrSize bytes
+  //   uint32_t           NumTryBlocks;
+  //   TryBlockMapEntry  *TryBlockMap;     // PtrSize bytes
+  //   int32_t            EHContextDelta;
+  //   uint32_t           IPMapEntries;    // always 0
+  //   IPToStateMapEntry *IPToStateMap;    // always 0, PtrSize bytes
+  OS.emitValueToAlignment(Align(4));
+  OS.emitLabel(FuncInfoXData);
+  AddComment("MagicNumber");
+  OS.emitInt32(0x19930520);
+  AddComment("MaxState");
+  OS.emitInt32(FuncInfo.CxxUnwindMap.size());
+  AddComment("UnwindMap");
+  OS.emitValue(create32bitRef(UnwindMapXData), PtrSize);
+  AddComment("NumTryBlocks");
+  OS.emitInt32(FuncInfo.TryBlockMap.size());
+  AddComment("TryBlockMap");
+  OS.emitValue(create32bitRef(TryBlockMapXData), PtrSize);
+  AddComment("EHContextDelta");
+  OS.emitInt32(EHContextDelta);
+  AddComment("IPMapEntries");
+  OS.emitInt32(0);
+  AddComment("IPToStateXData");
+  OS.emitIntValue(0, PtrSize);
+
+  // UnwindMapEntry (#pragma pack(4), 8 bytes on Alpha32 / 12 bytes on Alpha64):
+  //   int32_t ToState;
+  //   void  (*Action)(); // PtrSize bytes
+  if (UnwindMapXData) {
+    OS.emitLabel(UnwindMapXData);
+    for (const CxxUnwindMapEntry &UME : FuncInfo.CxxUnwindMap) {
+      MCSymbol *CleanupSym = getMCSymbolForMBB(
+          Asm, dyn_cast_if_present<MachineBasicBlock *>(UME.Cleanup));
+      AddComment("ToState");
+      OS.emitInt32(UME.ToState);
+      AddComment("Action");
+      OS.emitValue(create32bitRef(CleanupSym), PtrSize);
+    }
+  }
+
+  // TryBlockMapEntry (#pragma pack(4), 16 bytes on Alpha32 / 20 bytes on
+  // Alpha64; omits CatchHigh on Alpha):
+  //   int32_t      TryLow;
+  //   int32_t      TryHigh;
+  //   int32_t      NumCatches;
+  //   HandlerType *HandlerArray; // PtrSize bytes
+  if (TryBlockMapXData) {
+    OS.emitLabel(TryBlockMapXData);
+    SmallVector<MCSymbol *, 1> HandlerMaps;
+    for (size_t I = 0, E = FuncInfo.TryBlockMap.size(); I != E; ++I) {
+      const WinEHTryBlockMapEntry &TBME = FuncInfo.TryBlockMap[I];
+      MCSymbol *HandlerMapXData = nullptr;
+      if (!TBME.HandlerArray.empty())
+        HandlerMapXData =
+            Asm->OutContext.getOrCreateSymbol(Twine("$handlerMap$")
+                                                  .concat(Twine(I))
+                                                  .concat("$")
+                                                  .concat(FuncLinkageName));
+      HandlerMaps.push_back(HandlerMapXData);
+
+      assert(0 <= TBME.TryLow && "bad trymap interval");
+      assert(TBME.TryLow <= TBME.TryHigh && "bad trymap interval");
+      assert(TBME.TryHigh < TBME.CatchHigh && "bad trymap interval");
+      assert(TBME.CatchHigh < int(FuncInfo.CxxUnwindMap.size()) &&
+             "bad trymap interval");
+
+      AddComment("TryLow");
+      OS.emitInt32(TBME.TryLow);
+      AddComment("TryHigh");
+      OS.emitInt32(TBME.TryHigh);
+      AddComment("NumCatches");
+      OS.emitInt32(TBME.HandlerArray.size());
+      AddComment("HandlerArray");
+      OS.emitValue(create32bitRef(HandlerMapXData), PtrSize);
+    }
+
+    // HandlerType (#pragma pack(4), 16 bytes on Alpha32 / 24 bytes on Alpha64):
+    //   uint32_t        Adjectives;
+    //   TypeDescriptor *Type;           // PtrSize bytes
+    //   int32_t         CatchObjOffset; // signed offset from VirtualFP
+    //   void          (*Handler)();     // PtrSize bytes
+    for (size_t I = 0, E = FuncInfo.TryBlockMap.size(); I != E; ++I) {
+      const WinEHTryBlockMapEntry &TBME = FuncInfo.TryBlockMap[I];
+      MCSymbol *HandlerMapXData = HandlerMaps[I];
+      if (!HandlerMapXData)
+        continue;
+      OS.emitLabel(HandlerMapXData);
+      for (const WinEHHandlerType &HT : TBME.HandlerArray) {
+        const MCExpr *FrameAllocOffsetRef = nullptr;
+        if (HT.CatchObj.FrameIndex != INT_MAX) {
+          int Offset = getFrameIndexOffset(HT.CatchObj.FrameIndex, FuncInfo);
+          assert(Offset != 0 && "Illegal offset for catch object!");
+          FrameAllocOffsetRef = MCConstantExpr::create(Offset, Asm->OutContext);
+        } else {
+          FrameAllocOffsetRef = MCConstantExpr::create(0, Asm->OutContext);
+        }
+
+        MCSymbol *HandlerSym = getMCSymbolForMBB(
+            Asm, dyn_cast_if_present<MachineBasicBlock *>(HT.Handler));
+
+        AddComment("Adjectives");
+        OS.emitInt32(HT.Adjectives);
+        AddComment("Type");
+        OS.emitValue(create32bitRef(HT.TypeDescriptor), PtrSize);
+        AddComment("CatchObjOffset");
+        OS.emitValue(FrameAllocOffsetRef, 4);
+        AddComment("Handler");
+        OS.emitValue(create32bitRef(HandlerSym), PtrSize);
+      }
     }
   }
 }
