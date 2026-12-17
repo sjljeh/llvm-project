@@ -1,0 +1,269 @@
+# REQUIRES: ppc
+# RUN: split-file %s %t
+
+# 1) IMAGE_REL_PPC_SECREL16 sign-extends the 16-bit addend, honors NEG, and
+# validates signed 16-bit range.
+# RUN: yaml2obj %t/secrel16-ok.yaml -o %t/secrel16-ok.obj
+# RUN: lld-link /machine:ppc /entry:entry /subsystem:native /nodefaultlib \
+# RUN:   /out:%t/secrel16-ok.exe %t/secrel16-ok.obj
+# RUN: llvm-readobj --hex-dump=.text %t/secrel16-ok.exe | \
+# RUN:   FileCheck %s --check-prefix=SECREL16-OK
+
+# RUN: llvm-mc -triple=powerpcle-pc-windows -filetype=obj %t/bigdata.s -o %t/bigdata.obj
+# RUN: yaml2obj %t/secrel16-ovf.yaml -o %t/secrel16-ovf.obj
+# RUN: not lld-link /machine:ppc /entry:entry /subsystem:native /nodefaultlib \
+# RUN:   /out:%t/secrel16-ovf.exe %t/secrel16-ovf.obj %t/bigdata.obj 2>&1 | \
+# RUN:   FileCheck %s --check-prefix=SECREL16-OVF
+
+# 2) IMAGE_REL_PPC_ADDR24 and IMAGE_REL_PPC_ADDR14 reject relocatable symbols
+# without /fixed, succeed with /fixed (when in range), and succeed for absolute
+# symbols without /fixed.
+# RUN: yaml2obj %t/addr-reloc.yaml -o %t/addr-reloc.obj
+# RUN: not lld-link /machine:ppc /entry:entry /subsystem:native /nodefaultlib \
+# RUN:   /base:0x00010000 /out:%t/addr-fail.exe %t/addr-reloc.obj 2>&1 | \
+# RUN:   FileCheck %s --check-prefix=ADDR-ERR
+# RUN: yaml2obj %t/addr24-fixed.yaml -o %t/addr24-fixed.obj
+# RUN: lld-link /machine:ppc /entry:entry /subsystem:native /nodefaultlib \
+# RUN:   /fixed /base:0x00010000 /out:%t/addr-fixed.exe %t/addr24-fixed.obj
+# RUN: llvm-readobj --hex-dump=.text %t/addr-fixed.exe | \
+# RUN:   FileCheck %s --check-prefix=ADDR-FIXED
+
+# RUN: yaml2obj %t/addr-abs.yaml -o %t/addr-abs.obj
+# RUN: lld-link /machine:ppc /entry:entry /subsystem:native /nodefaultlib \
+# RUN:   /out:%t/addr-abs.exe %t/addr-abs.obj
+# RUN: llvm-readobj --hex-dump=.text %t/addr-abs.exe | \
+# RUN:   FileCheck %s --check-prefix=ADDR-ABS
+
+# 3) IMAGE_REL_PPC_REL24 and IMAGE_REL_PPC_REL14 honor IMAGE_REL_PPC_NEG.
+# RUN: yaml2obj %t/rel-neg.yaml -o %t/rel-neg.obj
+# RUN: lld-link /machine:ppc /entry:entry /subsystem:native /nodefaultlib \
+# RUN:   /out:%t/rel-neg.exe %t/rel-neg.obj
+# RUN: llvm-readobj --hex-dump=.text %t/rel-neg.exe | \
+# RUN:   FileCheck %s --check-prefix=REL-NEG
+
+# SECREL16-OK:      Hex dump of section '.text':
+# SECREL16-OK-NEXT: {{.*}} 0c006438 f0ff8438 2000804e
+
+# SECREL16-OVF: error: PowerPC SECREL16 relocation out of range
+
+# ADDR-ERR-DAG: error: PowerPC ADDR24 relocation against relocatable symbol requires /fixed
+# ADDR-ERR-DAG: error: PowerPC ADDR14 relocation against relocatable symbol requires /fixed
+
+# target is at 0x10000 + 0x1000 + 0x4 = 0x11004:
+#   ba 0x11004 -> 0x48011006 (06 10 01 48)
+# ADDR-FIXED:      Hex dump of section '.text':
+# ADDR-FIXED-NEXT: {{.*}} 06100148 2000804e
+
+# abs_target = 0x100:
+#   ba 0x100   -> 0x48000102 (02 01 00 48)
+#   beqa 0x100 -> 0x41820102 (02 01 82 41)
+# ADDR-ABS:      Hex dump of section '.text':
+# ADDR-ABS-NEXT: {{.*}} 02010048 02018241 2000804e
+
+# target is at offset 0x10 in .text (delta = +0x10):
+#   REL24|NEG with E=0 -> disp = -0x10 -> 0x4bfffff0 (f0 ff ff 4b)
+#   REL14|NEG with E=0 -> disp = -0x10 -> 0x4182fff0 (f0 ff 82 41)
+# REL-NEG:      Hex dump of section '.text':
+# REL-NEG-NEXT: {{.*}} f0ffff4b f0ff8241 2000804e 00000000
+
+#--- secrel16-ok.yaml
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_POWERPC
+  Characteristics: []
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    # addi r3, r4, -4 (0x3864fffc); addi r4, r4, 0 (0x38840000); blr
+    SectionData:     fcff6438000084382000804e
+    Relocations:
+      - VirtualAddress:  0
+        SymbolName:      data_sym
+        Type:            15 # IMAGE_REL_PPC_SECREL16
+      - VirtualAddress:  4
+        SymbolName:      data_sym
+        Type:            271 # IMAGE_REL_PPC_SECREL16 | IMAGE_REL_PPC_NEG
+  - Name:            .data
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE ]
+    Alignment:       4
+    SectionData:     0000000000000000000000000000000001000000
+symbols:
+  - Name:            entry
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            data_sym
+    Value:           16
+    SectionNumber:   2
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...
+
+#--- bigdata.s
+.data
+  .space 0x8000
+.globl far_sym
+far_sym:
+  .long 1
+
+#--- secrel16-ovf.yaml
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_POWERPC
+  Characteristics: []
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     000064382000804e
+    Relocations:
+      - VirtualAddress:  0
+        SymbolName:      far_sym
+        Type:            15 # IMAGE_REL_PPC_SECREL16
+symbols:
+  - Name:            entry
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            far_sym
+    Value:           0
+    SectionNumber:   0
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...
+
+#--- addr-reloc.yaml
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_POWERPC
+  Characteristics: []
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    # ba 0 (0x48000002); beqa 0 (0x41820002); blr
+    SectionData:     02000048020082412000804e
+    Relocations:
+      - VirtualAddress:  0
+        SymbolName:      target
+        Type:            3 # IMAGE_REL_PPC_ADDR24
+      - VirtualAddress:  4
+        SymbolName:      target
+        Type:            5 # IMAGE_REL_PPC_ADDR14
+symbols:
+  - Name:            entry
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            target
+    Value:           8
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...
+
+#--- addr24-fixed.yaml
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_POWERPC
+  Characteristics: []
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    # ba 0 (0x48000002); blr
+    SectionData:     020000482000804e
+    Relocations:
+      - VirtualAddress:  0
+        SymbolName:      target
+        Type:            3 # IMAGE_REL_PPC_ADDR24
+symbols:
+  - Name:            entry
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            target
+    Value:           4
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...
+
+#--- addr-abs.yaml
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_POWERPC
+  Characteristics: []
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    # ba 0 (0x48000002); beqa 0 (0x41820002); blr
+    SectionData:     02000048020082412000804e
+    Relocations:
+      - VirtualAddress:  0
+        SymbolName:      abs_target
+        Type:            3 # IMAGE_REL_PPC_ADDR24
+      - VirtualAddress:  4
+        SymbolName:      abs_target
+        Type:            5 # IMAGE_REL_PPC_ADDR14
+symbols:
+  - Name:            entry
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            abs_target
+    Value:           256
+    SectionNumber:   -1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...
+
+#--- rel-neg.yaml
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_POWERPC
+  Characteristics: []
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    # b 0 (0x48000000); beq 0 (0x41820000); blr; .long 0; blr
+    SectionData:     00000048000082412000804e000000002000804e
+    Relocations:
+      - VirtualAddress:  0
+        SymbolName:      target
+        Type:            262 # IMAGE_REL_PPC_REL24 | IMAGE_REL_PPC_NEG
+      - VirtualAddress:  4
+        SymbolName:      target
+        Type:            263 # IMAGE_REL_PPC_REL14 | IMAGE_REL_PPC_NEG
+symbols:
+  - Name:            entry
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            target
+    Value:           16
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_FUNCTION
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...

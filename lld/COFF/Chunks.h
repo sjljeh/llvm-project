@@ -327,6 +327,7 @@ public:
   }
 
   int64_t getMipsJmpAddrAddend(const coff_relocation &rel) const;
+  int64_t getPPCBranchAddend(const coff_relocation &rel) const;
 
   // Reloc setter used by ARM range extension thunk insertion.
   void setRelocs(ArrayRef<coff_relocation> newRelocs) {
@@ -626,6 +627,30 @@ public:
   MachineTypes getMachine() const override { return ARMNT; }
 };
 
+// Windows NT PowerPC import glue. Callers branch to "..name" and follow the
+// call with an IFGLUE nop that the linker turns into "lwz r2,4(r1)".
+static const uint32_t importThunkPPC[] = {
+    0x3d600000, // lis   r11, __imp_name@ha
+    0x816b0000, // lwz   r11, __imp_name@l(r11)
+    0x818b0000, // lwz   r12, 0(r11)
+    0x90410004, // stw   r2, 4(r1)
+    0x7d8903a6, // mtctr r12
+    0x804b0004, // lwz   r2, 4(r11)
+    0x4e800420, // bctr
+};
+
+// Code of a Windows NT PowerPC import descriptor. A caller that enters through
+// a descriptor has already saved its TOC: a pointer call keeps its own, and
+// glue in another image saved it at 4(r1). This code must not overwrite it.
+static const uint32_t importDescriptorThunkPPC[] = {
+    0x3d600000, // lis   r11, __imp_name@ha
+    0x816b0000, // lwz   r11, __imp_name@l(r11)
+    0x818b0000, // lwz   r12, 0(r11)
+    0x7d8903a6, // mtctr r12
+    0x804b0004, // lwz   r2, 4(r11)
+    0x4e800420, // bctr
+};
+
 class ImportThunkChunkMIPS : public ImportThunkChunk {
 public:
   explicit ImportThunkChunkMIPS(COFFLinkerContext &ctx, Defined *s)
@@ -638,6 +663,87 @@ public:
   MachineTypes getMachine() const override {
     return llvm::COFF::IMAGE_FILE_MACHINE_R4000;
   }
+};
+
+class ImportThunkChunkPPC : public ImportThunkChunk {
+public:
+  explicit ImportThunkChunkPPC(COFFLinkerContext &ctx, Defined *s)
+      : ImportThunkChunk(ctx, s) {
+    setAlignment(4);
+  }
+  size_t getSize() const override { return sizeof(importThunkPPC); }
+  void getBaserels(std::vector<Baserel> *res) override;
+  void writeTo(uint8_t *buf) const override;
+  MachineTypes getMachine() const override {
+    return llvm::COFF::IMAGE_FILE_MACHINE_POWERPC;
+  }
+};
+
+// Windows NT PowerPC 20-byte .pdata glue entry for ImportThunkChunkPPC.
+// Signals to RtlVirtualUnwind that the glue saves the caller's TOC (r2) at
+// 4(r1) before switching to the imported DLL's TOC.
+class ImportThunkPDataChunkPPC : public NonSectionChunk {
+public:
+  ImportThunkPDataChunkPPC(COFFLinkerContext &ctx, Chunk *thunk)
+      : ctx(ctx), thunk(thunk) {
+    setAlignment(4);
+  }
+  size_t getSize() const override { return 20; }
+  MachineTypes getMachine() const override {
+    return llvm::COFF::IMAGE_FILE_MACHINE_POWERPC;
+  }
+  std::optional<uint64_t>
+  getAbsolutePdataBegin(uint64_t imageBase) const override {
+    return static_cast<uint32_t>(thunk->getRVA() + imageBase);
+  }
+  void getBaserels(std::vector<Baserel> *res) override;
+  void writeTo(uint8_t *buf) const override;
+
+private:
+  COFFLinkerContext &ctx;
+  Chunk *thunk;
+};
+
+// The {code entry, TOC} descriptor that the plain function name denotes on
+// Windows NT PowerPC, followed by its code.
+class ImportDescriptorChunkPPC : public ImportThunkChunk {
+public:
+  ImportDescriptorChunkPPC(COFFLinkerContext &ctx, Defined *s)
+      : ImportThunkChunk(ctx, s) {
+    setAlignment(4);
+  }
+  size_t getSize() const override {
+    return 8 + sizeof(importDescriptorThunkPPC);
+  }
+  void getBaserels(std::vector<Baserel> *res) override;
+  void writeTo(uint8_t *buf) const override;
+  MachineTypes getMachine() const override {
+    return llvm::COFF::IMAGE_FILE_MACHINE_POWERPC;
+  }
+};
+
+// Linker-synthesized PowerPC TOC slot table for non-TOCDEFN TOCREL16/TOCREL14
+// relocations. Placed at the start of .tocd or .rdata so the biased .toc anchor
+// reaches both synthesized slots and adjacent constants.
+class PPCTocChunk : public NonSectionChunk {
+public:
+  explicit PPCTocChunk(COFFLinkerContext &ctx) : ctx(ctx) { setAlignment(4); }
+  size_t getSize() const override {
+    if (!entries.empty())
+      return entries.size() * sizeof(uint32_t);
+    return keepNonEmpty ? sizeof(uint32_t) : 0;
+  }
+  void getBaserels(std::vector<Baserel> *res) override;
+  void writeTo(uint8_t *buf) const override;
+  MachineTypes getMachine() const override {
+    return llvm::COFF::IMAGE_FILE_MACHINE_POWERPC;
+  }
+
+  std::vector<Defined *> entries;
+  bool keepNonEmpty = false;
+
+private:
+  COFFLinkerContext &ctx;
 };
 
 class ImportThunkChunkARM64 : public ImportThunkChunk {
@@ -720,6 +826,24 @@ public:
 
 private:
   COFFLinkerContext &ctx;
+};
+
+// A position-independent PowerPC range extension thunk. It preserves the
+// caller's link register and TOC pointer and tail-branches through CTR.
+class RangeExtensionThunkPPC : public NonSectionCodeChunk {
+public:
+  RangeExtensionThunkPPC(Defined *target, int64_t addend)
+      : target(target), addend(addend) {
+    setAlignment(4);
+  }
+  size_t getSize() const override;
+  void writeTo(uint8_t *buf) const override;
+  MachineTypes getMachine() const override {
+    return llvm::COFF::IMAGE_FILE_MACHINE_POWERPC;
+  }
+
+  Defined *target;
+  int64_t addend;
 };
 
 // A ragnge extension thunk used for both ARM64EC and ARM64 machine types.

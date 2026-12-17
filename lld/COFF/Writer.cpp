@@ -325,6 +325,7 @@ private:
   bool verifyRanges(const std::vector<Chunk *> chunks);
   void createECCodeMap();
   void finalizeAddresses();
+  void validatePPCToc();
   void removeEmptySections();
   void assignOutputSectionIndices();
   void createSymbolAndStringTable();
@@ -393,6 +394,7 @@ private:
   StringTableBuilder strtab;
   std::vector<llvm::object::coff_symbol16> outputSymtab;
   std::vector<ECCodeMapEntry> codeMap;
+  SmallVector<Chunk *, 0> ppcTocChunks;
   IdataContents idata;
   Chunk *importTableStart = nullptr;
   uint64_t importTableSize = 0;
@@ -570,6 +572,12 @@ bool Writer::isInRange(uint16_t relType, uint64_t s, uint64_t p, int margin,
         return false;
     }
     return true;
+  } else if (machine == IMAGE_FILE_MACHINE_POWERPC) {
+    if ((relType & IMAGE_REL_PPC_TYPEMASK) != IMAGE_REL_PPC_REL24)
+      return true;
+    int64_t diff = static_cast<int64_t>(s) - static_cast<int64_t>(p);
+    diff += diff < 0 ? -margin : margin;
+    return isInt<26>(diff);
   } else {
     return true;
   }
@@ -584,7 +592,8 @@ Writer::getThunk(DenseMap<std::pair<uint64_t, int64_t>, Defined *> &lastThunks,
   Defined *&lastThunk = lastThunks[{target->getRVA(), addend}];
   if (lastThunk) {
     uint64_t lastThunkRVA = lastThunk->getRVA();
-    if (machine == IMAGE_FILE_MACHINE_R4000 || machine == ARMNT)
+    if (machine == IMAGE_FILE_MACHINE_R4000 ||
+        machine == IMAGE_FILE_MACHINE_POWERPC || machine == ARMNT)
       lastThunkRVA = static_cast<uint32_t>(lastThunkRVA + addend);
     if (isInRange(type, lastThunkRVA, p, margin, machine))
       return {lastThunk, false};
@@ -592,6 +601,8 @@ Writer::getThunk(DenseMap<std::pair<uint64_t, int64_t>, Defined *> &lastThunks,
   Chunk *c;
   if (machine == IMAGE_FILE_MACHINE_R4000) {
     c = make<RangeExtensionThunkMIPS>(ctx, target, addend);
+  } else if (machine == IMAGE_FILE_MACHINE_POWERPC) {
+    c = make<RangeExtensionThunkPPC>(target, addend);
   } else {
     switch (getMachineArchType(machine)) {
     case Triple::thumb:
@@ -604,7 +615,8 @@ Writer::getThunk(DenseMap<std::pair<uint64_t, int64_t>, Defined *> &lastThunks,
       llvm_unreachable("Unexpected architecture");
     }
   }
-  bool hasEncodedAddend = machine == IMAGE_FILE_MACHINE_R4000;
+  bool hasEncodedAddend = machine == IMAGE_FILE_MACHINE_R4000 ||
+                          machine == IMAGE_FILE_MACHINE_POWERPC;
   uint32_t symbolOffset = hasEncodedAddend ? uint32_t(-addend) : 0;
   Defined *d = make<DefinedSynthetic>("range_extension_thunk", c, symbolOffset);
   lastThunk = d;
@@ -685,6 +697,10 @@ bool Writer::createThunks(OutputSection *os, int margin) {
       } else if (machine == IMAGE_FILE_MACHINE_R4000 &&
                  rel.Type == IMAGE_REL_MIPS_JMPADDR) {
         addend = sc->getMipsJmpAddrAddend(rel);
+        s = static_cast<uint32_t>(s + addend);
+      } else if (machine == IMAGE_FILE_MACHINE_POWERPC &&
+                 (rel.Type & IMAGE_REL_PPC_TYPEMASK) == IMAGE_REL_PPC_REL24) {
+        addend = sc->getPPCBranchAddend(rel);
         s = static_cast<uint32_t>(s + addend);
       }
 
@@ -862,6 +878,9 @@ bool Writer::verifyRanges(const std::vector<Chunk *> chunks) {
       else if (machine == IMAGE_FILE_MACHINE_R4000 &&
                rel.Type == IMAGE_REL_MIPS_JMPADDR)
         s = static_cast<uint32_t>(s + sc->getMipsJmpAddrAddend(rel));
+      else if (machine == IMAGE_FILE_MACHINE_POWERPC &&
+               (rel.Type & IMAGE_REL_PPC_TYPEMASK) == IMAGE_REL_PPC_REL24)
+        s = static_cast<uint32_t>(s + sc->getPPCBranchAddend(rel));
 
       if (!isInRange(rel.Type, s, p, 0, machine))
         return false;
@@ -874,7 +893,8 @@ bool Writer::verifyRanges(const std::vector<Chunk *> chunks) {
 void Writer::finalizeAddresses() {
   assignAddresses();
   if (ctx.config.machine != ARMNT && !isAnyArm64(ctx.config.machine) &&
-      ctx.config.machine != IMAGE_FILE_MACHINE_R4000)
+      ctx.config.machine != IMAGE_FILE_MACHINE_R4000 &&
+      ctx.config.machine != IMAGE_FILE_MACHINE_POWERPC)
     return;
 
   size_t origNumChunks = 0;
@@ -947,6 +967,23 @@ void Writer::finalizeAddresses() {
   }
 }
 
+void Writer::validatePPCToc() {
+  // PowerPC NT uses signed 16-bit TOC-relative displacements around the
+  // biased .toc anchor (start + 0x8000), capping the contiguous TOC window
+  // ([.toc, .tocd, .idata$5, local imports]) at 64 KB.
+  if (!ctx.ppcTocChunk || ppcTocChunks.empty())
+    return;
+  uint64_t tocStart = ctx.ppcTocChunk->getRVA();
+  uint64_t tocEnd = tocStart;
+  for (Chunk *c : ppcTocChunks) {
+    if (c->getSize() != 0)
+      tocEnd = std::max<uint64_t>(tocEnd, c->getRVA() + c->getSize());
+  }
+  if (tocEnd > tocStart && (tocEnd - tocStart) > 0x10000)
+    Err(ctx) << "PowerPC TOC size (" << (tocEnd - tocStart)
+             << " bytes) exceeds 64 KB limit";
+}
+
 void Writer::writePEChecksum() {
   if (!ctx.config.writeCheckSum) {
     return;
@@ -1013,6 +1050,8 @@ void Writer::run() {
           ctx.mipsGlobalPointerRVA = gp->getRVA();
       }
     }
+    if (ctx.config.machine == IMAGE_FILE_MACHINE_POWERPC)
+      validatePPCToc();
     removeEmptySections();
     assignOutputSectionIndices();
     setECSymbols();
@@ -1481,6 +1520,14 @@ void Writer::createSections() {
         (pSec->name == ".idata$5" || pSec->name == ".idata$9"))
       continue;
 
+    // On Windows PowerPC, import stubs address .idata$5 (IAT) directly via
+    // TOC-relative relocations (IMAGE_REL_PPC_TOCREL16|TOCDEFN). Defer adding
+    // .idata$5 until createMiscChunks() so it is placed contiguously with the
+    // synthesized TOC and .tocd inside the 64 KB TOC window.
+    if (ctx.config.machine == IMAGE_FILE_MACHINE_POWERPC &&
+        pSec->name == ".idata$5")
+      continue;
+
     OutputSection *sec = createSection(name, outChars);
     for (Chunk *c : pSec->chunks)
       sec->addChunk(c);
@@ -1557,6 +1604,125 @@ void Writer::createMiscChunks() {
 
   // Create thunks for locally-dllimported symbols.
   ctx.forEachSymtab([&](SymbolTable &symtab) {
+    if (symtab.machine == IMAGE_FILE_MACHINE_POWERPC) {
+      // Collect IMAGE_REL_PPC_IMGLUE stubs regardless of whether .toc is
+      // linker-synthesized or explicitly defined in an object file.
+      for (ObjFile *file : ctx.objFileInstances) {
+        for (Chunk *c : file->getChunks()) {
+          auto *sc = dyn_cast<SectionChunk>(c);
+          if (!sc || !sc->live)
+            continue;
+          for (const coff_relocation &rel : sc->getRelocs()) {
+            if ((rel.Type & IMAGE_REL_PPC_TYPEMASK) == IMAGE_REL_PPC_IMGLUE) {
+              if (Symbol *s = file->getSymbol(rel.SymbolTableIndex))
+                ctx.ppcImglueInsts.try_emplace(s, rel.VirtualAddress);
+            }
+          }
+        }
+      }
+      if (auto *toc = dyn_cast_or_null<DefinedSynthetic>(symtab.find(".toc"))) {
+        auto *tocChunk = make<PPCTocChunk>(ctx);
+        bool tocReferenced = false;
+        for (ObjFile *file : ctx.objFileInstances) {
+          for (Chunk *c : file->getChunks()) {
+            auto *sc = dyn_cast<SectionChunk>(c);
+            if (!sc || !sc->live)
+              continue;
+            for (const coff_relocation &rel : sc->getRelocs()) {
+              uint16_t type = rel.Type & IMAGE_REL_PPC_TYPEMASK;
+              if (type == IMAGE_REL_PPC_IMGLUE ||
+                  ctx.target->isMetadataRelocation(rel))
+                continue;
+              Symbol *s = file->getSymbol(rel.SymbolTableIndex);
+              if (s == toc)
+                tocReferenced = true;
+              if ((type == IMAGE_REL_PPC_TOCREL16 ||
+                   type == IMAGE_REL_PPC_TOCREL14) &&
+                  !(rel.Type & IMAGE_REL_PPC_TOCDEFN)) {
+                if (auto *def = dyn_cast_or_null<Defined>(s)) {
+                  auto [it, inserted] = ctx.ppcTocOffsets.try_emplace(
+                      def, tocChunk->entries.size() * sizeof(uint32_t));
+                  if (inserted)
+                    tocChunk->entries.push_back(def);
+                }
+              }
+            }
+          }
+        }
+        OutputSection *tocdSec = nullptr;
+        for (OutputSection *sec : ctx.outputSections) {
+          if (sec->name != ".tocd")
+            continue;
+          if (!tocdSec) {
+            tocdSec = sec;
+          } else {
+            tocdSec->merge(sec);
+            tocdSec->header.Characteristics |= sec->header.Characteristics;
+          }
+        }
+        bool hasTocd = tocdSec && llvm::any_of(tocdSec->chunks, [](Chunk *c) {
+                         return c->getSize() != 0;
+                       });
+        OutputSection *tocTargetSec = hasTocd ? tocdSec : rdataSec;
+        const uint32_t rdata =
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+        PartialSection *ppcIatSec = findPartialSection(".idata$5", rdata);
+        if (hasTocd) {
+          // Place .idata$5 and locally dllimported __imp_ pointers right after
+          // .tocd so [PPCTocChunk, .tocd, .idata$5] stay contiguous in the
+          // 64 KB TOC window.
+          if (ppcIatSec) {
+            for (Chunk *c : ppcIatSec->chunks)
+              tocdSec->addChunk(c);
+            tocdSec->addContributingPartialSection(ppcIatSec);
+          }
+          for (Chunk *c : symtab.localImportChunks)
+            tocdSec->addChunk(c);
+          ppcTocChunks.append(tocdSec->chunks.begin(), tocdSec->chunks.end());
+        } else {
+          // Without .tocd, place [PPCTocChunk, .idata$5, localImportChunks]
+          // at the start of .rdata before arbitrary read-only data so
+          // TOC-relative IAT references stay in range even when .rdata > 64 KB.
+          if (!symtab.localImportChunks.empty()) {
+            rdataSec->chunks.insert(rdataSec->chunks.begin(),
+                                    symtab.localImportChunks.begin(),
+                                    symtab.localImportChunks.end());
+            ppcTocChunks.append(symtab.localImportChunks.begin(),
+                                symtab.localImportChunks.end());
+          }
+          if (ppcIatSec) {
+            rdataSec->chunks.insert(rdataSec->chunks.begin(),
+                                    ppcIatSec->chunks.begin(),
+                                    ppcIatSec->chunks.end());
+            rdataSec->contribSections.insert(rdataSec->contribSections.begin(),
+                                             ppcIatSec);
+            ppcTocChunks.append(ppcIatSec->chunks.begin(),
+                                ppcIatSec->chunks.end());
+          }
+        }
+        bool targetHasData = llvm::any_of(tocTargetSec->chunks, [](Chunk *c) {
+          return c->getSize() != 0;
+        });
+        if (tocReferenced && tocChunk->entries.empty() && !targetHasData)
+          tocChunk->keepNonEmpty = true;
+        ctx.ppcTocChunk = tocChunk;
+        ppcTocChunks.push_back(tocChunk);
+        tocTargetSec->insertChunkAtStart(tocChunk);
+        // The NT PowerPC ABI uses r2 as a biased TOC anchor (+0x8000), allowing
+        // signed 16-bit offsets to address data before and after the anchor.
+        replaceSymbol<DefinedSynthetic>(toc, toc->getName(), tocChunk, 0x8000);
+        symtab.localImportChunks.clear();
+      } else {
+        const uint32_t rdata =
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+        if (PartialSection *ppcIatSec = findPartialSection(".idata$5", rdata)) {
+          for (Chunk *c : ppcIatSec->chunks)
+            idataSec->addChunk(c);
+          idataSec->addContributingPartialSection(ppcIatSec);
+        }
+      }
+    }
+
     if (symtab.machine == IMAGE_FILE_MACHINE_R4000) {
       if (auto *gp = dyn_cast_or_null<DefinedSynthetic>(symtab.find("_gp"))) {
         bool gpUsed = false;
@@ -1785,8 +1951,11 @@ void Writer::appendImportThunks() {
         Fatal(ctx) << file->symtab.printSymbol(file->thunkSym)
                    << " was replaced";
       auto *chunk = cast<DefinedImportThunk>(file->thunkSym)->getChunk();
-      if (chunk->live)
+      if (chunk->live) {
         textSec->addChunk(chunk);
+        if (chunk->getMachine() == IMAGE_FILE_MACHINE_POWERPC)
+          pdataSec->addChunk(make<ImportThunkPDataChunkPPC>(ctx, chunk));
+      }
     }
 
     if (file->auxThunkSym) {
@@ -3609,6 +3778,7 @@ void Writer::sortExceptionTables() {
   case AMD64:
     sortExceptionTable<EntryX64>(pdata);
     break;
+  case IMAGE_FILE_MACHINE_POWERPC:
   case IMAGE_FILE_MACHINE_R4000:
     if (pdataOrder.empty()) {
       sortExceptionTable<EntryAbsolutePData32>(pdata);
@@ -3709,7 +3879,8 @@ uint32_t Writer::getSizeOfUninitializedData() {
 }
 
 bool Writer::hasAbsolutePdata() const {
-  return ctx.config.machine == IMAGE_FILE_MACHINE_R4000;
+  return ctx.config.machine == IMAGE_FILE_MACHINE_R4000 ||
+         ctx.config.machine == IMAGE_FILE_MACHINE_POWERPC;
 }
 
 void Writer::orderAbsolutePdata(OutputSection *sec, std::vector<Baserel> &v) {
@@ -3744,8 +3915,14 @@ void Writer::orderAbsolutePdata(OutputSection *sec, std::vector<Baserel> &v) {
            off += entrySize)
         keys[base + off / entrySize].first = read32le(contents.data() + off);
       for (const coff_relocation &rel : sc->getRelocs()) {
-        if (ctx.target->isMetadataRelocation(rel) ||
-            rel.Type != IMAGE_REL_MIPS_REFWORD)
+        if (ctx.target->isMetadataRelocation(rel))
+          continue;
+        bool isAbsPdataReloc =
+            (sc->getMachine() == IMAGE_FILE_MACHINE_R4000 &&
+             rel.Type == IMAGE_REL_MIPS_REFWORD) ||
+            (sc->getMachine() == IMAGE_FILE_MACHINE_POWERPC &&
+             (rel.Type & IMAGE_REL_PPC_TYPEMASK) == IMAGE_REL_PPC_ADDR32);
+        if (!isAbsPdataReloc)
           continue;
         if (rel.VirtualAddress % entrySize != 0 ||
             rel.VirtualAddress + addrSize > contents.size())
