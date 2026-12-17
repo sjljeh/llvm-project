@@ -45,6 +45,7 @@ static const auto ARM64EC = llvm::COFF::IMAGE_FILE_MACHINE_ARM64EC;
 static const auto ARM64X = llvm::COFF::IMAGE_FILE_MACHINE_ARM64X;
 static const auto ARMNT = llvm::COFF::IMAGE_FILE_MACHINE_ARMNT;
 static const auto I386 = llvm::COFF::IMAGE_FILE_MACHINE_I386;
+static const auto IA64 = llvm::COFF::IMAGE_FILE_MACHINE_IA64;
 static const auto ALPHA = llvm::COFF::IMAGE_FILE_MACHINE_ALPHA;
 static const auto ALPHA64 = llvm::COFF::IMAGE_FILE_MACHINE_ALPHA64;
 
