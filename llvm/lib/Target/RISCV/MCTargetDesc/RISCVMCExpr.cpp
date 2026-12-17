@@ -38,6 +38,10 @@ RISCV::Specifier RISCV::parseSpecifierName(StringRef name) {
       .Case("tlsdesc_call", ELF::R_RISCV_TLSDESC_CALL)
       .Case("qc.abs20", RISCV::S_QC_ABS20)
       .Case("qc.access", RISCV::S_QC_ACCESS)
+      // Windows COFF specifiers
+      .Case("secrel_hi", RISCV::S_SECREL_HI)
+      .Case("secrel_lo", RISCV::S_SECREL_LO)
+      .Case("imgrel", RISCV::S_IMGREL)
       // Used in data directives
       .Case("pltpcrel", ELF::R_RISCV_PLT32)
       .Case("gotpcrel", ELF::R_RISCV_GOT32_PCREL)
@@ -88,6 +92,12 @@ StringRef RISCV::getSpecifierName(Specifier S) {
     return "qc.abs20";
   case RISCV::S_QC_ACCESS:
     return "qc.access";
+  case RISCV::S_SECREL_HI:
+    return "secrel_hi";
+  case RISCV::S_SECREL_LO:
+    return "secrel_lo";
+  case RISCV::S_IMGREL:
+    return "imgrel";
   }
   llvm_unreachable("Invalid ELF symbol kind");
 }

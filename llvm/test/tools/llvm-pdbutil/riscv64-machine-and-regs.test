@@ -1,0 +1,118 @@
+# RUN: llvm-pdbutil yaml2pdb %s --pdb=%t.pdb
+# RUN: llvm-pdbutil dump --symbols %t.pdb | FileCheck --check-prefix=DUMP %s
+# RUN: llvm-pdbutil pdb2yaml --dbi-stream --module-syms %t.pdb > %t.yaml
+# RUN: FileCheck --input-file=%t.yaml --check-prefix=ROUNDTRIP %s
+
+# DUMP:      S_COMPILE3
+# DUMP-NEXT:   machine = riscv64
+# DUMP:      S_FRAMEPROC
+# DUMP:        local fp reg = RISCV64_X2, param fp reg = RISCV64_X8
+# DUMP:      S_FRAMEPROC
+# DUMP:        local fp reg = RISCV64_X9, param fp reg = RISCV64_NOREG
+# DUMP:      S_REGISTER {{.*}} `gpr_arg`
+# DUMP-NEXT:   register = RISCV64_X10, type = 0x0074 (int)
+# DUMP:      S_REGISTER {{.*}} `fp64_arg`
+# DUMP-NEXT:   register = RISCV64_F10, type = 0x0041 (double)
+# DUMP:      S_REGISTER {{.*}} `fp32_arg`
+# DUMP-NEXT:   register = RISCV64_F10_32, type = 0x0040 (float)
+# DUMP:      S_REGISTER {{.*}} `fp16_arg`
+# DUMP-NEXT:   register = RISCV64_F10_16, type = 0x0073 (unsigned __int16)
+# DUMP:      S_REGISTER {{.*}} `rvv_arg`
+# DUMP-NEXT:   register = RISCV64_V8, type = 0x0074 (int)
+# DUMP:      S_REGISTER {{.*}} `ssp_reg`
+# DUMP-NEXT:   register = RISCV64_SSP, type = 0x0603 (void*)
+
+# ROUNDTRIP:      MachineType:     RiscV64
+# ROUNDTRIP:      Machine:         RISCV64
+# ROUNDTRIP:      LocalFramePtrReg: StackPtr
+# ROUNDTRIP-NEXT: ParamFramePtrReg: FramePtr
+# ROUNDTRIP:      LocalFramePtrReg: BasePtr
+# ROUNDTRIP-NEXT: ParamFramePtrReg: None
+# ROUNDTRIP:      Seg:             RISCV64_X10
+# ROUNDTRIP:      Seg:             RISCV64_F10
+# ROUNDTRIP:      Seg:             RISCV64_F10_32
+# ROUNDTRIP:      Seg:             RISCV64_F10_16
+# ROUNDTRIP:      Seg:             RISCV64_V8
+# ROUNDTRIP:      Seg:             RISCV64_SSP
+
+---
+DbiStream:
+  VerHeader:       V70
+  Age:             1
+  BuildNumber:     36363
+  PdbDllVersion:   0
+  PdbDllRbld:      0
+  Flags:           0
+  MachineType:     RiscV64
+  Modules:
+    - Module:          'riscv64_test.obj'
+      ObjFile:         'riscv64_test.obj'
+      Modi:
+        Signature:       4
+        Records:
+          - Kind:            S_COMPILE3
+            Compile3Sym:
+              Flags:           [ SecurityChecks ]
+              Machine:         RISCV64
+              FrontendMajor:   19
+              FrontendMinor:   0
+              FrontendBuild:   0
+              FrontendQFE:     0
+              BackendMajor:    19
+              BackendMinor:    0
+              BackendBuild:    0
+              BackendQFE:      0
+              Version:         'clang version 19.0.0'
+          - Kind:            S_FRAMEPROC
+            FrameProcSym:
+              TotalFrameBytes: 64
+              PaddingFrameBytes: 0
+              OffsetToPadding: 0
+              BytesOfCalleeSavedRegisters: 0
+              OffsetOfExceptionHandler: 0
+              SectionIdOfExceptionHandler: 0
+              Flags:           [ GuardCfg ]
+              LocalFramePtrReg: StackPtr
+              ParamFramePtrReg: FramePtr
+          - Kind:            S_FRAMEPROC
+            FrameProcSym:
+              TotalFrameBytes: 128
+              PaddingFrameBytes: 0
+              OffsetToPadding: 0
+              BytesOfCalleeSavedRegisters: 0
+              OffsetOfExceptionHandler: 0
+              SectionIdOfExceptionHandler: 0
+              Flags:           [ HasAlloca ]
+              LocalFramePtrReg: BasePtr
+              ParamFramePtrReg: None
+          - Kind:            S_REGISTER
+            RegisterSym:
+              Type:            116
+              Seg:             RISCV64_X10
+              Name:            gpr_arg
+          - Kind:            S_REGISTER
+            RegisterSym:
+              Type:            65
+              Seg:             RISCV64_F10
+              Name:            fp64_arg
+          - Kind:            S_REGISTER
+            RegisterSym:
+              Type:            64
+              Seg:             RISCV64_F10_32
+              Name:            fp32_arg
+          - Kind:            S_REGISTER
+            RegisterSym:
+              Type:            115
+              Seg:             RISCV64_F10_16
+              Name:            fp16_arg
+          - Kind:            S_REGISTER
+            RegisterSym:
+              Type:            116
+              Seg:             RISCV64_V8
+              Name:            rvv_arg
+          - Kind:            S_REGISTER
+            RegisterSym:
+              Type:            1539
+              Seg:             RISCV64_SSP
+              Name:            ssp_reg
+...

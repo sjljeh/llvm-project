@@ -67,6 +67,8 @@ StringRef COFFImportFile::getFileFormatName() const {
     return "COFF-import-file-MIPS";
   case COFF::IMAGE_FILE_MACHINE_POWERPC:
     return "COFF-import-file-PowerPC";
+  case COFF::IMAGE_FILE_MACHINE_RISCV64:
+    return "COFF-import-file-riscv64";
   default:
     return "COFF-import-file-<unknown arch>";
   }
@@ -169,6 +171,8 @@ static uint16_t getImgRelRelocation(MachineTypes Machine) {
     return IMAGE_REL_MIPS_REFWORDNB;
   case IMAGE_FILE_MACHINE_POWERPC:
     return IMAGE_REL_PPC_ADDR32NB;
+  case IMAGE_FILE_MACHINE_RISCV64:
+    return IMAGE_REL_RISCV64_ADDR32NB;
   }
 }
 

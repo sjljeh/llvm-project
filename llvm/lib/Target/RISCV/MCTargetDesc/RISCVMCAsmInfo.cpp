@@ -11,12 +11,18 @@
 //===----------------------------------------------------------------------===//
 
 #include "RISCVMCAsmInfo.h"
+#include "llvm/ADT/Enum.h"
 #include "llvm/BinaryFormat/Dwarf.h"
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/TargetParser/Triple.h"
 using namespace llvm;
+
+constexpr EnumStringDef<MCAsmInfo::AtSpecifierKind> COFFAtSpecifierDefs[] = {
+    {{"IMGREL"}, MCSymbolRefExpr::VK_COFF_IMGREL32},
+};
+constexpr auto COFFAtSpecifiers = BUILD_ENUM_STRINGS(COFFAtSpecifierDefs);
 
 static void printSpecifierExpr(const MCAsmInfo &MAI, raw_ostream &OS,
                                const MCSpecifierExpr &Expr) {
@@ -62,5 +68,38 @@ RISCVMCAsmInfoDarwin::RISCVMCAsmInfoDarwin(const MCTargetOptions &Options)
   Data16bitsDirective = "\t.half\t";
   Data32bitsDirective = "\t.word\t";
 
+  SpecifierExprPrintFn = printSpecifierExpr;
+}
+
+RISCVMCAsmInfoMicrosoftCOFF::RISCVMCAsmInfoMicrosoftCOFF(
+    const MCTargetOptions &Options)
+    : MCAsmInfoMicrosoft(Options) {
+  IsLittleEndian = true;
+  CodePointerSize = CalleeSaveStackSlotSize = 8;
+  InternalSymbolPrefix = ".L";
+  CommentString = "#";
+  AlignmentIsInBytes = false;
+  SupportsDebugInformation = true;
+  Data16bitsDirective = "\t.half\t";
+  Data32bitsDirective = "\t.word\t";
+  WinEHEncodingType = WinEH::EncodingType::Itanium;
+
+  initializeAtSpecifiers(COFFAtSpecifiers);
+  SpecifierExprPrintFn = printSpecifierExpr;
+}
+
+RISCVMCAsmInfoGNUCOFF::RISCVMCAsmInfoGNUCOFF(const MCTargetOptions &Options)
+    : MCAsmInfoGNUCOFF(Options) {
+  IsLittleEndian = true;
+  CodePointerSize = CalleeSaveStackSlotSize = 8;
+  InternalSymbolPrefix = ".L";
+  CommentString = "#";
+  AlignmentIsInBytes = false;
+  SupportsDebugInformation = true;
+  Data16bitsDirective = "\t.half\t";
+  Data32bitsDirective = "\t.word\t";
+  WinEHEncodingType = WinEH::EncodingType::Itanium;
+
+  initializeAtSpecifiers(COFFAtSpecifiers);
   SpecifierExprPrintFn = printSpecifierExpr;
 }

@@ -237,8 +237,12 @@ void COFFDumper::dumpSections(unsigned NumSections) {
            reloc->Type == COFF::IMAGE_REL_ALPHA_ABSOLUTE);
       bool IsIA64Addend = Obj.getMachine() == COFF::IMAGE_FILE_MACHINE_IA64 &&
                           reloc->Type == COFF::IMAGE_REL_IA64_ADDEND;
+      bool IsRISCV64Meta =
+          Obj.getMachine() == COFF::IMAGE_FILE_MACHINE_RISCV64 &&
+          (reloc->Type == COFF::IMAGE_REL_RISCV64_PAIR ||
+           reloc->Type == COFF::IMAGE_REL_RISCV64_ADDEND);
       if (IsMipsPair || IsPPCPair || IsAlphaPair || IsIA64Addend ||
-          Sym == Obj.symbol_end()) {
+          IsRISCV64Meta || Sym == Obj.symbol_end()) {
         Rel.SymbolTableIndex = reloc->SymbolTableIndex;
         Rel.VirtualAddress = reloc->VirtualAddress;
         Rel.Type = reloc->Type;

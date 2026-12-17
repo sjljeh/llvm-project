@@ -1,0 +1,32 @@
+# RUN: rm -rf %t && split-file %s %t
+
+# RUN: llvm-lib /machine:riscv64 /def:%t/test.def /out:%t/riscv64.lib
+# RUN: llvm-readobj %t/riscv64.lib | FileCheck %s --check-prefix=RISCV64
+
+# RUN: llvm-as %t/rv64.ll -o %t/rv64.bc
+# RUN: llvm-lib /machine:riscv64 /out:%t/rv64.lib %t/rv64.bc
+# RUN: not llvm-lib /machine:x64 /out:%t/bad.lib %t/rv64.bc 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=MISMATCH-X64
+
+# RISCV64:      File: test.dll
+# RISCV64-NEXT: Format: COFF-import-file-riscv64
+# RISCV64-NEXT: Type: code
+# RISCV64-NEXT: Name type: name
+# RISCV64-NEXT: Export name: foo
+# RISCV64-NEXT: Symbol: __imp_foo
+# RISCV64-NEXT: Symbol: foo
+
+# MISMATCH-X64: file machine type riscv64 conflicts with library machine type x64
+
+#--- test.def
+LIBRARY test.dll
+EXPORTS
+        foo
+
+#--- rv64.ll
+target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-p:64:64-i64:64-i128:128-n32:64-S128"
+target triple = "riscv64-pc-windows-msvc"
+
+define void @foo() {
+  ret void
+}

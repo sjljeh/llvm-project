@@ -13,6 +13,7 @@
 #ifndef LLVM_LIB_TARGET_RISCV_MCTARGETDESC_RISCVMCASMINFO_H
 #define LLVM_LIB_TARGET_RISCV_MCTARGETDESC_RISCVMCASMINFO_H
 
+#include "llvm/MC/MCAsmInfoCOFF.h"
 #include "llvm/MC/MCAsmInfoDarwin.h"
 #include "llvm/MC/MCAsmInfoELF.h"
 #include "llvm/MC/MCFixup.h"
@@ -39,6 +40,10 @@ enum {
   S_TPREL_LO,
   S_CALL_PLT,
   S_GOT_HI,
+  // Windows COFF specifiers.
+  S_SECREL_HI,
+  S_SECREL_LO,
+  S_IMGREL,
   // Vendor-specific relocation types might conflict across vendors.
   // Refer to them using Specifier constants.
   S_QC_ABS20,
@@ -52,6 +57,16 @@ StringRef getSpecifierName(Specifier Kind);
 class RISCVMCAsmInfoDarwin : public MCAsmInfoDarwin {
 public:
   explicit RISCVMCAsmInfoDarwin(const MCTargetOptions &Options);
+};
+
+class RISCVMCAsmInfoMicrosoftCOFF : public MCAsmInfoMicrosoft {
+public:
+  explicit RISCVMCAsmInfoMicrosoftCOFF(const MCTargetOptions &Options);
+};
+
+class RISCVMCAsmInfoGNUCOFF : public MCAsmInfoGNUCOFF {
+public:
+  explicit RISCVMCAsmInfoGNUCOFF(const MCTargetOptions &Options);
 };
 
 } // namespace llvm
