@@ -65,7 +65,10 @@ static bool expandAtomicCmpSwapSubword(MachineBasicBlock &BB,
 
   unsigned ZERO = Mips::R0;
   unsigned BNE = Mips::BNE;
-  unsigned BEQ = Mips::BEQ;
+  unsigned BEQ = (STI->fixR10000() && !STI->hasMips32r6() &&
+                  !STI->hasMips64r6())
+                     ? Mips::BEQL
+                     : Mips::BEQ;
   unsigned SEOp =
       I->getOpcode() == Mips::ATOMIC_CMP_SWAP_I8_POSTRA ? Mips::SEB : Mips::SEH;
 
@@ -210,7 +213,9 @@ static bool expandAtomicCmpSwap(MachineBasicBlock &BB,
                ? (ArePtrs64bit ? Mips::SC64_R6 : Mips::SC_R6)
                : (ArePtrs64bit ? Mips::SC64 : Mips::SC);
       BNE = Mips::BNE;
-      BEQ = Mips::BEQ;
+      BEQ = (STI->fixR10000() && !STI->hasMips32r6() && !STI->hasMips64r6())
+                ? Mips::BEQL
+                : Mips::BEQ;
     }
 
     ZERO = Mips::R0;
@@ -220,7 +225,8 @@ static bool expandAtomicCmpSwap(MachineBasicBlock &BB,
     SC = STI->hasMips64r6() ? Mips::SCD_R6 : Mips::SCD;
     ZERO = Mips::R0_64;
     BNE = Mips::BNE64;
-    BEQ = Mips::BEQ64;
+    BEQ = (STI->fixR10000() && !STI->hasMips64r6()) ? Mips::BEQL64
+                                                    : Mips::BEQ64;
     MOVE = Mips::OR64;
   }
 
@@ -295,7 +301,10 @@ static bool expandAtomicBinOpSubword(MachineBasicBlock &BB,
   DebugLoc DL = I->getDebugLoc();
 
   unsigned LL, SC, SLT, SLTu, OR, MOVN, MOVZ, SELNEZ, SELEQZ;
-  unsigned BEQ = Mips::BEQ;
+  unsigned BEQ = (STI->fixR10000() && !STI->hasMips32r6() &&
+                  !STI->hasMips64r6())
+                     ? Mips::BEQL
+                     : Mips::BEQ;
   unsigned SEOp = Mips::SEH;
 
   if (STI->inMicroMipsMode()) {
@@ -722,7 +731,9 @@ static bool expandAtomicBinOp(MachineBasicBlock &BB,
       SC = STI->hasMips32r6()
                ? (ArePtrs64bit ? Mips::SC64_R6 : Mips::SC_R6)
                : (ArePtrs64bit ? Mips::SC64 : Mips::SC);
-      BEQ = Mips::BEQ;
+      BEQ = (STI->fixR10000() && !STI->hasMips32r6() && !STI->hasMips64r6())
+                ? Mips::BEQL
+                : Mips::BEQ;
       SLT = Mips::SLT;
       SLTu = Mips::SLTu;
       OR = Mips::OR;
@@ -737,7 +748,8 @@ static bool expandAtomicBinOp(MachineBasicBlock &BB,
     LL = STI->hasMips64r6() ? Mips::LLD_R6 : Mips::LLD;
     SC = STI->hasMips64r6() ? Mips::SCD_R6 : Mips::SCD;
     ZERO = Mips::R0_64;
-    BEQ = Mips::BEQ64;
+    BEQ = (STI->fixR10000() && !STI->hasMips64r6()) ? Mips::BEQL64
+                                                    : Mips::BEQ64;
     SLT = Mips::SLT64;
     SLTu = Mips::SLTu64;
     OR = Mips::OR64;

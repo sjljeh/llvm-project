@@ -60,6 +60,11 @@ class LLVM_LIBRARY_VISIBILITY WinException : public EHStreamer {
   /// The list of symbols to add to the ehcont section
   std::vector<const MCSymbol *> EHContTargets;
 
+  /// Synthesized leaf filter returning EXCEPTION_EXECUTE_HANDLER (1) for
+  /// Windows NT targets whose __C_specific_handler calls HandlerAddress
+  /// unconditionally without checking for literal 1.
+  MCSymbol *CatchAllFilterSym = nullptr;
+
   void emitCSpecificHandlerTable(const MachineFunction *MF);
 
   /// Win64 /GS unwind handler support.
@@ -77,6 +82,12 @@ class LLVM_LIBRARY_VISIBILITY WinException : public EHStreamer {
   /// Emit the EH table data for 32-bit and 64-bit functions using
   /// the __CxxFrameHandler3 personality.
   void emitCXXFrameHandler3Table(const MachineFunction *MF);
+
+  /// Emit Windows NT MIPS __CxxFrameHandler tables (40-byte FuncInfo, 20-byte
+  /// HandlerType, and per-catch-funclet FuncInfo records).
+  void emitMIPSCXXFrameHandlerTable(const MachineFunction *MF,
+                                    const MachineBasicBlock *CatchEntry,
+                                    const MCSymbol *RangeEndSym);
 
   /// Emit compact x64 C++ EH data for __CxxFrameHandler4.
   void emitCXXFrameHandler4Table(const MachineFunction *MF);
