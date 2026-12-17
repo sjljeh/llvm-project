@@ -160,6 +160,10 @@ void validate(const Triple &TT, const FeatureBitset &FeatureBits) {
   if (FeatureBits[RISCV::Feature32Bit] &&
       FeatureBits[RISCV::Feature64Bit])
     reportFatalUsageError("RV32 and RV64 can't be combined");
+  if (TT.isOSWindows() && (FeatureBits[RISCV::FeatureStdExtZcmp] ||
+                           FeatureBits[RISCV::FeatureStdExtZcmt]))
+    reportFatalUsageError(
+        "Zcmp and Zcmt extensions are prohibited on Windows");
 }
 
 llvm::Expected<std::unique_ptr<RISCVISAInfo>>

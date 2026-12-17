@@ -5187,8 +5187,14 @@ def : LibraryExclusion<"libc", isPPC, [memcpy]>;
 
 def isRISCV : RuntimeLibcallAvailability<(all_of IsRISCV)>;
 def isRISCV64 : RuntimeLibcallAvailability<(all_of IsRISCV64)>;
+def isWindowsRISCV64 : RuntimeLibcallAvailability<(all_of IsRISCV64, IsOSWindows)>;
+
+def __riscv_cas128 : RuntimeLibcallImpl<ATOMIC_COMPARE_EXCHANGE_16>;
 
 def RISCVLibc : LibcallLibrary<"libc", (add __riscv_flush_icache), isRISCV>;
+def WindowsCRTLibcRISCV64 : LibcallLibrary<"libc", (add __chkstk), isWindowsRISCV64>;
+def WindowsRISCV64Libatomic : LibcallLibrary<"libatomic",
+    (add __riscv_cas128), isWindowsRISCV64>;
 
 // FIXME: libgcc only provides the 1 and 2 byte operations, without
 // __sync_lock_test_and_set. The user provides the rest with +forced-atomics.
@@ -5201,6 +5207,9 @@ def RISCVSystemLibrary
     : SystemRuntimeLibrary<isRISCV,
                            ["compiler-rt", "libatomic", "llvm-client-runtime",
                             "libm", "libc", "unwind", "clang_rt.asan"]>;
+
+def : LibraryExclusion<"libatomic", isWindowsRISCV64,
+                       [__atomic_compare_exchange_16]>;
 
 //===----------------------------------------------------------------------===//
 // SPARC Runtime Libcalls

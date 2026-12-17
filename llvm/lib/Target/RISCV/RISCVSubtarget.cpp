@@ -77,7 +77,23 @@ RISCVSubtarget::initializeSubtargetDependencies(const Triple &TT, StringRef CPU,
     TuneInfo = RISCVTuneInfoTable::getRISCVTuneInfo("generic");
   assert(TuneInfo && "TuneInfo shouldn't be nullptr!");
 
+  std::string EffectiveFS;
+  if (TT.isOSWindows() && TT.isRISCV64()) {
+    EffectiveFS = "+rva22u64";
+    if (!FS.empty()) {
+      EffectiveFS += ',';
+      EffectiveFS += FS;
+    }
+    FS = EffectiveFS;
+  }
+
   ParseSubtargetFeatures(CPU, TuneCPU, FS);
+
+  // Byte-deleting linker relaxation is strictly prohibited on COFF targets.
+  if (TT.isOSBinFormatCOFF() && hasFeature(RISCV::FeatureRelax)) {
+    ToggleFeature(RISCV::FeatureRelax);
+    EnableLinkerRelax = false;
+  }
 
   RISCV::updateCZceFeatureImplications(*this);
 

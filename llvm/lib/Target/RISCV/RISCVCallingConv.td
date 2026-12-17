@@ -100,3 +100,9 @@ def CSR_XLEN_F64_V_Interrupt_RVE: CalleeSavedRegs<(sub CSR_XLEN_F64_V_Interrupt,
 def CSR_RT_MostRegs : CalleeSavedRegs<(sub CSR_Interrupt, X5, X6, X7, X28)>;
 def CSR_RT_MostRegs_RVE : CalleeSavedRegs<(sub CSR_RT_MostRegs,
                                                (sequence "X%u", 16, 31))>;
+
+// Windows Control Flow Guard check helper preserves all registers except
+// t3..t6 (x28..x31) and ra (x1, overwritten by jalr ra, 0(t3)).
+def CSR_Win_CFGuard_Check
+    : CalleeSavedRegs<(add (sequence "X%u", 5, 27),
+                       (sequence "F%u_D", 0, 31))>;

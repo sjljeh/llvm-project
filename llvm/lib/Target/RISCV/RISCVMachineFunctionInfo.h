@@ -15,6 +15,7 @@
 
 #include "RISCVSubtarget.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/CodeGen/CallingConvLower.h"
 #include "llvm/CodeGen/MIRYamlMapping.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -73,6 +74,14 @@ private:
   /// cleared between basic blocks, and musttail calls may be in non-entry
   /// blocks.
   DenseMap<unsigned, Register> IncomingIndirectArgs;
+
+  /// Unallocated argument registers forwarded across variadic musttail calls
+  /// (e.g. Microsoft C++ ABI vcall thunks).
+  SmallVector<ForwardedRegister, 16> ForwardedMustTailRegParms;
+
+  /// Virtual register holding the incoming sret pointer on Windows so void
+  /// functions with sret can return it in a0 per the Windows ABI.
+  Register SRetReturnReg;
 
   /// Is there any vector argument or return?
   bool IsVectorCall = false;
@@ -303,6 +312,17 @@ public:
   void setDynamicAllocation() { HasDynamicAllocation = true; }
 
   bool hasCFProtectionBranch() const { return CFProtectionBranch; }
+
+  SmallVectorImpl<ForwardedRegister> &getForwardedMustTailRegParms() {
+    return ForwardedMustTailRegParms;
+  }
+  const SmallVectorImpl<ForwardedRegister> &
+  getForwardedMustTailRegParms() const {
+    return ForwardedMustTailRegParms;
+  }
+
+  Register getSRetReturnReg() const { return SRetReturnReg; }
+  void setSRetReturnReg(Register Reg) { SRetReturnReg = Reg; }
 };
 
 } // end namespace llvm

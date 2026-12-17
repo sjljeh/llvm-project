@@ -97,6 +97,7 @@ add_llvm_target(RISCVCodeGen
   LINK_COMPONENTS
   Analysis
   AsmPrinter
+  CFGuard
   CodeGen
   CodeGenTypes
   Core

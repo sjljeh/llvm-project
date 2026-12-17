@@ -313,6 +313,16 @@ createRISCVMCSubtargetInfo(const Triple &TT, StringRef CPU, StringRef FS) {
   if (CPU.empty() || CPU == "generic")
     CPU = TT.isArch64Bit() ? "generic-rv64" : "generic-rv32";
 
+  std::string EffectiveFS;
+  if (TT.isOSWindows() && TT.isRISCV64() && CPU != "help") {
+    EffectiveFS = "+rva22u64";
+    if (!FS.empty()) {
+      EffectiveFS += ',';
+      EffectiveFS += FS;
+    }
+    FS = EffectiveFS;
+  }
+
   MCSubtargetInfo *X =
       createRISCVMCSubtargetInfoImpl(TT, CPU, /*TuneCPU*/ CPU, FS);
 
@@ -327,6 +337,9 @@ createRISCVMCSubtargetInfo(const Triple &TT, StringRef CPU, StringRef FS) {
       Features.set(RISCV::Feature32Bit);
     X->setFeatureBits(Features);
   }
+
+  if (TT.isOSBinFormatCOFF() && X->hasFeature(RISCV::FeatureRelax))
+    X->ToggleFeature(RISCV::FeatureRelax);
 
   RISCV::updateCZceFeatureImplications(*X);
 

@@ -877,3 +877,7 @@ let Predicates = [HasStdExtZcd] in {
   def : CompressPat<(FSD FPR64:$rs2, SPMem:$rs1, uimm9_lsb000:$imm),
                     (C_FSDSP FPR64:$rs2, SPMem:$rs1, uimm9_lsb000:$imm)>;
 } // Predicates = [HasStdExtZcd]
+
+// On Windows, software breakpoints are strictly 2-byte c.ebreak (0x9002).
+let Predicates = [IsWindows, HasStdExtZca], AddedComplexity = 1 in
+def : Pat<(debugtrap), (C_EBREAK)>;
