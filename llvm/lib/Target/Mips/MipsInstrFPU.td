@@ -955,6 +955,16 @@ def LDC1_M1 : MipsAsmPseudoInst<(outs AFGR64Opnd:$fd),
                                 "l.d\t$fd, ${offset}(${base})">,
               FGR_32, ISA_MIPS1, HARDFLOAT;
 
+def PseudoMFC1_D32 : MipsAsmPseudoInst<(outs GPR32Opnd:$rt),
+                                       (ins AFGR64Opnd:$fs),
+                                       "mfc1.d\t$rt, $fs">,
+                     FGR_32, HARDFLOAT;
+
+def PseudoMTC1_D32 : MipsAsmPseudoInst<(outs AFGR64Opnd:$fs),
+                                       (ins GPR32Opnd:$rt),
+                                       "mtc1.d\t$rt, $fs">,
+                     FGR_32, HARDFLOAT;
+
 //===----------------------------------------------------------------------===//
 // InstAliases.
 //===----------------------------------------------------------------------===//

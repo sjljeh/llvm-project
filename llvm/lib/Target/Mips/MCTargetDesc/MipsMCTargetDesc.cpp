@@ -168,9 +168,43 @@ void MIPS_MC::initLLVMToCVRegMapping(MCRegisterInfo *MRI) {
       {codeview::RegisterId::MIPS_SP, Mips::SP},
       {codeview::RegisterId::MIPS_S8, Mips::FP},
       {codeview::RegisterId::MIPS_RA, Mips::RA},
-      {codeview::RegisterId::MIPS_LO, Mips::HI0},
-      {codeview::RegisterId::MIPS_HI, Mips::LO0},
-      {codeview::RegisterId::MIPS_Fir, Mips::FCR0},
+      {codeview::RegisterId::MIPS_ZERO, Mips::R0_64},
+      {codeview::RegisterId::MIPS_AT, Mips::R1_64},
+      {codeview::RegisterId::MIPS_V0, Mips::R2_64},
+      {codeview::RegisterId::MIPS_V1, Mips::R3_64},
+      {codeview::RegisterId::MIPS_A0, Mips::R4_64},
+      {codeview::RegisterId::MIPS_A1, Mips::R5_64},
+      {codeview::RegisterId::MIPS_A2, Mips::R6_64},
+      {codeview::RegisterId::MIPS_A3, Mips::R7_64},
+      {codeview::RegisterId::MIPS_T0, Mips::R8_64},
+      {codeview::RegisterId::MIPS_T1, Mips::R9_64},
+      {codeview::RegisterId::MIPS_T2, Mips::R10_64},
+      {codeview::RegisterId::MIPS_T3, Mips::R11_64},
+      {codeview::RegisterId::MIPS_T4, Mips::R12_64},
+      {codeview::RegisterId::MIPS_T5, Mips::R13_64},
+      {codeview::RegisterId::MIPS_T6, Mips::R14_64},
+      {codeview::RegisterId::MIPS_T7, Mips::R15_64},
+      {codeview::RegisterId::MIPS_S0, Mips::R16_64},
+      {codeview::RegisterId::MIPS_S1, Mips::R17_64},
+      {codeview::RegisterId::MIPS_S2, Mips::R18_64},
+      {codeview::RegisterId::MIPS_S3, Mips::R19_64},
+      {codeview::RegisterId::MIPS_S4, Mips::R20_64},
+      {codeview::RegisterId::MIPS_S5, Mips::R21_64},
+      {codeview::RegisterId::MIPS_S6, Mips::R22_64},
+      {codeview::RegisterId::MIPS_S7, Mips::R23_64},
+      {codeview::RegisterId::MIPS_T8, Mips::R24_64},
+      {codeview::RegisterId::MIPS_T9, Mips::R25_64},
+      {codeview::RegisterId::MIPS_K0, Mips::R26_64},
+      {codeview::RegisterId::MIPS_K1, Mips::R27_64},
+      {codeview::RegisterId::MIPS_GP, Mips::GP_64},
+      {codeview::RegisterId::MIPS_SP, Mips::SP_64},
+      {codeview::RegisterId::MIPS_S8, Mips::FP_64},
+      {codeview::RegisterId::MIPS_RA, Mips::RA_64},
+      {codeview::RegisterId::MIPS_LO, Mips::LO0},
+      {codeview::RegisterId::MIPS_HI, Mips::HI0},
+      {codeview::RegisterId::MIPS_LO, Mips::LO0_64},
+      {codeview::RegisterId::MIPS_HI, Mips::HI0_64},
+      {codeview::RegisterId::MIPS_Fir, Mips::PC},
       {codeview::RegisterId::MIPS_Psr, Mips::COP012}, // CP0.Status
       {codeview::RegisterId::MIPS_F0, Mips::F0},
       {codeview::RegisterId::MIPS_F1, Mips::F1},
@@ -204,18 +238,61 @@ void MIPS_MC::initLLVMToCVRegMapping(MCRegisterInfo *MRI) {
       {codeview::RegisterId::MIPS_F29, Mips::F29},
       {codeview::RegisterId::MIPS_F30, Mips::F30},
       {codeview::RegisterId::MIPS_F31, Mips::F31},
+      // AFGR64 double-precision register pairs (D0..D15 -> even F0..F30).
+      {codeview::RegisterId::MIPS_F0, Mips::D0},
+      {codeview::RegisterId::MIPS_F2, Mips::D1},
+      {codeview::RegisterId::MIPS_F4, Mips::D2},
+      {codeview::RegisterId::MIPS_F6, Mips::D3},
+      {codeview::RegisterId::MIPS_F8, Mips::D4},
+      {codeview::RegisterId::MIPS_F10, Mips::D5},
+      {codeview::RegisterId::MIPS_F12, Mips::D6},
+      {codeview::RegisterId::MIPS_F14, Mips::D7},
+      {codeview::RegisterId::MIPS_F16, Mips::D8},
+      {codeview::RegisterId::MIPS_F18, Mips::D9},
+      {codeview::RegisterId::MIPS_F20, Mips::D10},
+      {codeview::RegisterId::MIPS_F22, Mips::D11},
+      {codeview::RegisterId::MIPS_F24, Mips::D12},
+      {codeview::RegisterId::MIPS_F26, Mips::D13},
+      {codeview::RegisterId::MIPS_F28, Mips::D14},
+      {codeview::RegisterId::MIPS_F30, Mips::D15},
+      // FGR64 double-precision registers (D0_64..D31_64 -> F0..F31).
+      {codeview::RegisterId::MIPS_F0, Mips::D0_64},
+      {codeview::RegisterId::MIPS_F1, Mips::D1_64},
+      {codeview::RegisterId::MIPS_F2, Mips::D2_64},
+      {codeview::RegisterId::MIPS_F3, Mips::D3_64},
+      {codeview::RegisterId::MIPS_F4, Mips::D4_64},
+      {codeview::RegisterId::MIPS_F5, Mips::D5_64},
+      {codeview::RegisterId::MIPS_F6, Mips::D6_64},
+      {codeview::RegisterId::MIPS_F7, Mips::D7_64},
+      {codeview::RegisterId::MIPS_F8, Mips::D8_64},
+      {codeview::RegisterId::MIPS_F9, Mips::D9_64},
+      {codeview::RegisterId::MIPS_F10, Mips::D10_64},
+      {codeview::RegisterId::MIPS_F11, Mips::D11_64},
+      {codeview::RegisterId::MIPS_F12, Mips::D12_64},
+      {codeview::RegisterId::MIPS_F13, Mips::D13_64},
+      {codeview::RegisterId::MIPS_F14, Mips::D14_64},
+      {codeview::RegisterId::MIPS_F15, Mips::D15_64},
+      {codeview::RegisterId::MIPS_F16, Mips::D16_64},
+      {codeview::RegisterId::MIPS_F17, Mips::D17_64},
+      {codeview::RegisterId::MIPS_F18, Mips::D18_64},
+      {codeview::RegisterId::MIPS_F19, Mips::D19_64},
+      {codeview::RegisterId::MIPS_F20, Mips::D20_64},
+      {codeview::RegisterId::MIPS_F21, Mips::D21_64},
+      {codeview::RegisterId::MIPS_F22, Mips::D22_64},
+      {codeview::RegisterId::MIPS_F23, Mips::D23_64},
+      {codeview::RegisterId::MIPS_F24, Mips::D24_64},
+      {codeview::RegisterId::MIPS_F25, Mips::D25_64},
+      {codeview::RegisterId::MIPS_F26, Mips::D26_64},
+      {codeview::RegisterId::MIPS_F27, Mips::D27_64},
+      {codeview::RegisterId::MIPS_F28, Mips::D28_64},
+      {codeview::RegisterId::MIPS_F29, Mips::D29_64},
+      {codeview::RegisterId::MIPS_F30, Mips::D30_64},
+      {codeview::RegisterId::MIPS_F31, Mips::D31_64},
       {codeview::RegisterId::MIPS_Fsr, Mips::FCR31},
   };
   for (const auto &I : RegMap)
     MRI->mapLLVMRegToCVReg(I.Reg, static_cast<int>(I.CVReg));
 }
-
-namespace {
-class MipsWinCOFFTargetStreamer : public MipsTargetStreamer {
-public:
-  MipsWinCOFFTargetStreamer(MCStreamer &S) : MipsTargetStreamer(S) {}
-};
-} // end namespace
 
 /// Select the Mips CPU for the given triple and cpu name.
 StringRef MIPS_MC::selectMipsCPU(const Triple &TT, StringRef CPU) {
@@ -229,7 +306,7 @@ StringRef MIPS_MC::selectMipsCPU(const Triple &TT, StringRef CPU) {
       if (TT.isNanoMips())
         CPU = "nanomips";
       else if (TT.isMIPS32())
-        CPU = "mips32";
+        CPU = TT.isOSBinFormatCOFF() ? "r4000" : "mips32";
       else
         CPU = "mips64";
     }
@@ -260,7 +337,11 @@ void MIPS_MC::setDefaultRegisterSizes(MCSubtargetInfo &STI, StringRef FS) {
   bool Mips3 = STI.hasFeature(Mips::FeatureMips3);
   if (!ExplicitGP64 && Mips3 && !STI.hasFeature(Mips::FeatureGP64Bit))
     STI.ToggleFeature(Mips::FeatureGP64Bit);
-  if (!ExplicitFP64 && (Mips3 || STI.hasFeature(Mips::FeatureMips32r6)) &&
+  const Triple &TT = STI.getTargetTriple();
+  if (!ExplicitFP64 &&
+      (STI.hasFeature(Mips::FeatureMips32r6) ||
+       (Mips3 && (!TT.isOSBinFormatCOFF() || !TT.isMIPS32() || TT.isABIN32() ||
+                  STI.hasFeature(Mips::FeatureMips32r2)))) &&
       !STI.hasFeature(Mips::FeatureFP64Bit))
     STI.ToggleFeature(Mips::FeatureFP64Bit);
 }
@@ -280,7 +361,7 @@ static MCAsmInfo *createMipsMCAsmInfo(const MCRegisterInfo &MRI,
   MCAsmInfo *MAI;
 
   if (TT.isOSBinFormatCOFF())
-    MAI = new MipsCOFFMCAsmInfo(Options);
+    MAI = new MipsCOFFMCAsmInfo(TT, Options);
   else
     MAI = new MipsELFMCAsmInfo(TT, Options);
 
