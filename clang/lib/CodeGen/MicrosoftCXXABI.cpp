@@ -1268,9 +1268,10 @@ bool MicrosoftCXXABI::classifyReturnType(CGFunctionInfo &FI) const {
     FI.getReturnInfo().setSRetAfterThis(FI.isInstanceMethod() &&
                                         isSRetParameterAfterThis());
 
-    // On AArch64, use the `inreg` attribute if the object is considered to not
-    // be trivially copyable, or if this is an instance method struct return.
-    FI.getReturnInfo().setInReg(CGM.getTarget().getTriple().isAArch64());
+    // On AArch64 and IA-64, use the `inreg` attribute if the object is
+    // considered to not be trivially copyable, or if this is an instance method
+    // struct return.
+    FI.getReturnInfo().setInReg(Triple.isAArch64() || Triple.isIA64());
 
     return true;
   }
@@ -4640,6 +4641,33 @@ bool MicrosoftCXXABI::isPermittedToBeHomogeneousAggregate(
       if (const CXXRecordDecl *FRD = FD->getType()->getAsCXXRecordDecl())
         if (!isPermittedToBeHomogeneousAggregate(FRD))
           return false;
+    }
+    return true;
+  }
+  // Windows MSVC IA-64 disqualifies empty records, empty base classes,
+  // polymorphic records, records with virtual bases or non-trivial copy/move
+  // constructors, and anonymous nested structs/unions from HFA classification.
+  // Unions, non-empty non-virtual bases, non-public fields, user default/param
+  // constructors, user assignment operators, and user destructors (with
+  // trivial copy) remain eligible HFAs.
+  if (Triple.isIA64()) {
+    if (RD->isEmpty() || RD->isPolymorphic() || RD->getNumVBases() > 0 ||
+        RD->hasNonTrivialCopyConstructor() ||
+        RD->hasNonTrivialMoveConstructor())
+      return false;
+    for (const CXXBaseSpecifier &B : RD->bases()) {
+      if (const CXXRecordDecl *BRD = B.getType()->getAsCXXRecordDecl())
+        if (!isPermittedToBeHomogeneousAggregate(BRD))
+          return false;
+    }
+    for (const FieldDecl *FD : RD->fields()) {
+      if (FD->isAnonymousStructOrUnion())
+        return false;
+      if (const CXXRecordDecl *FRD =
+              FD->getType()->getBaseElementTypeUnsafe()->getAsCXXRecordDecl()) {
+        if (!isPermittedToBeHomogeneousAggregate(FRD))
+          return false;
+      }
     }
     return true;
   }
