@@ -257,7 +257,7 @@ public:
   public:
     symbol_iterator() = default;
 
-    Symbol *operator*() const { return file->getSymbol(I->SymbolTableIndex); }
+    Symbol *operator*() const;
   };
 
   SectionChunk(ObjFile *file, const coff_section *header, Kind k = SectionKind);
@@ -285,16 +285,6 @@ public:
   void getBaserels(std::vector<Baserel> *res);
   bool isCOMDAT() const;
   void applyRelocation(uint8_t *off, const coff_relocation &rel) const;
-  void applyRelX64(uint8_t *off, uint16_t type, OutputSection *os, uint64_t s,
-                   uint64_t p, uint64_t imageBase) const;
-  void applyRelX86(uint8_t *off, uint16_t type, OutputSection *os, uint64_t s,
-                   uint64_t p, uint64_t imageBase) const;
-  void applyRelARM(uint8_t *off, uint16_t type, OutputSection *os, Defined *sym,
-                   uint64_t s, uint64_t p, uint64_t imageBase) const;
-  void applyRelARM64(uint8_t *off, uint16_t type, OutputSection *os, uint64_t s,
-                     uint64_t p, uint64_t imageBase) const;
-  void applyRelMIPS(uint8_t *off, uint16_t type, OutputSection *os, uint64_t s,
-                    uint64_t p, uint64_t imageBase) const;
 
   void getRuntimePseudoRelocs(std::vector<RuntimePseudoReloc> &res);
 
@@ -807,13 +797,16 @@ private:
 
 class Baserel {
 public:
-  Baserel(uint32_t v, uint8_t ty) : rva(v), type(ty) {}
+  Baserel(uint32_t v, uint8_t ty, uint16_t extra = 0, uint16_t extra2 = 0)
+      : rva(v), type(ty), extra(extra), extra2(extra2) {}
   explicit Baserel(uint32_t v, llvm::COFF::MachineTypes machine)
       : Baserel(v, getDefaultType(machine)) {}
   static uint8_t getDefaultType(llvm::COFF::MachineTypes machine);
 
   uint32_t rva;
   uint8_t type;
+  uint16_t extra;
+  uint16_t extra2;
 };
 
 // This is a placeholder Chunk, to allow attaching a DefinedSynthetic to a

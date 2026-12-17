@@ -15,6 +15,7 @@
 #include "MapFile.h"
 #include "SymbolTable.h"
 #include "Symbols.h"
+#include "Target.h"
 #include "TypeMerger.h"
 #include "Writer.h"
 #include "lld/Common/Timer.h"
@@ -851,6 +852,9 @@ void DebugSHandler::advanceRelocIndex(SectionChunk *sc,
   assert(vaBegin > 0);
   auto relocs = sc->getRelocs();
   for (; nextRelocIndex < relocs.size(); ++nextRelocIndex) {
+    if (sc->file->symtab.ctx.target->isMetadataRelocation(
+            relocs[nextRelocIndex]))
+      continue;
     if (relocs[nextRelocIndex].VirtualAddress >= (uint32_t)vaBegin)
       break;
   }
