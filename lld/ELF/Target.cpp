@@ -68,6 +68,10 @@ void elf::setTarget(Ctx &ctx) {
     return setAVRTargetInfo(ctx);
   case EM_HEXAGON:
     return setHexagonTargetInfo(ctx);
+  case EM_IA_64:
+    if (ctx.arg.ekind != ELF64LEKind)
+      Fatal(ctx) << "IA-64 only supports little-endian ELF64";
+    return setIA64TargetInfo(ctx);
   case EM_LOONGARCH:
     return setLoongArchTargetInfo(ctx);
   case EM_MIPS:

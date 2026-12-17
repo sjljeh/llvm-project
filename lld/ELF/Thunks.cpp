@@ -613,6 +613,26 @@ public:
   }
 };
 
+// IA-64 long branch range-extension thunk: a single 16-byte MLX bundle
+// executing `brl.cond.sptk.many target` (60-bit bundle displacement).
+class IA64LongBranchThunk final : public Thunk {
+public:
+  IA64LongBranchThunk(Ctx &ctx, Symbol &dest, int64_t addend, bool usePlt)
+      : Thunk(ctx, dest, addend), usePlt(usePlt) {
+    alignment = 16;
+  }
+  uint32_t size() override { return 16; }
+  void writeTo(uint8_t *buf) override;
+  void addSymbols(ThunkSection &isec) override;
+  bool isCompatibleWith(const InputSection &isec,
+                        const Relocation &rel) const override {
+    return usePlt == (rel.expr == R_PLT_PC);
+  }
+
+private:
+  bool usePlt;
+};
+
 } // end anonymous namespace
 
 Defined *Thunk::addSymbol(StringRef name, uint8_t type, uint64_t value,
@@ -1591,6 +1611,19 @@ void HexagonThunk::addSymbols(ThunkSection &isec) {
       STT_FUNC, 0, isec);
 }
 
+void IA64LongBranchThunk::writeTo(uint8_t *buf) {
+  uint64_t s = (usePlt && destination.isInPlt(ctx))
+                   ? destination.getPltVA(ctx)
+                   : destination.getVA(ctx, addend);
+  uint64_t p = getThunkTargetSym()->getVA(ctx);
+  writeIA64LongBranchThunk(ctx, buf, p, s);
+}
+
+void IA64LongBranchThunk::addSymbols(ThunkSection &isec) {
+  addSymbol(ctx.saver.save("__IA64LongBranchThunk_" + destination.getName()),
+            STT_FUNC, 0, isec);
+}
+
 Thunk::Thunk(Ctx &ctx, Symbol &d, int64_t a)
     : ctx(ctx), destination(d), addend(a), offset(0) {
   destination.thunkAccessed = true;
@@ -1853,9 +1886,12 @@ std::unique_ptr<Thunk> elf::addThunk(Ctx &ctx, const InputSection &isec,
     return addThunkPPC64(ctx, rel.type, s, a);
   case EM_HEXAGON:
     return addThunkHexagon(ctx, isec, rel, s);
+  case EM_IA_64:
+    return std::make_unique<IA64LongBranchThunk>(ctx, s, a,
+                                                 rel.expr == R_PLT_PC);
   default:
     llvm_unreachable(
-        "add Thunk only supported for ARM, AVR, Hexagon, Mips and PowerPC");
+        "add Thunk only supported for ARM, AVR, Hexagon, IA64, Mips and PowerPC");
   }
 }
 
